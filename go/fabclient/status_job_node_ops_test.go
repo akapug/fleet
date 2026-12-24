@@ -287,3 +287,25 @@ func TestFormatBookLineAndMaintLineMatchParsers(t *testing.T) {
 		t.Fatalf("FormatMaintLine empty reason = %q, want (none)", emptyReason)
 	}
 }
+
+// The one line that says why a job waits says too what it has left of its declared wall, as fabd's own reply spells it.
+func TestAWaitingJobSaysWhatItHasLeftOfItsWall(t *testing.T) {
+	n := func(s string) json.Number { return json.Number(s) }
+	line := func(extra map[string]any) string {
+		doc := map[string]any{"state": "ACCEPTED", "job_id": "job", "reason": "node_loaded: a", "queue": map[string]any{"waited_s": n("2783")}}
+		for k, v := range extra {
+			doc[k] = v
+		}
+		return QueueSummary(doc)
+	}
+	sentBack := line(map[string]any{"declared_wall_ms": n("2400000"), "yield_wall_left_ms": n("2334789")})
+	if want := "queued age 2783s since submission; wall 2334 of 2400 s left, not running while it waits; "; !strings.Contains(sentBack, want) {
+		t.Fatalf("missing %q in %q", want, sentBack)
+	}
+	if got, want := line(map[string]any{"declared_wall_ms": n("900000")}), "wall 900 of 900 s left"; !strings.Contains(got, want) {
+		t.Fatalf("a job that never started: missing %q in %q", want, got)
+	}
+	if got := line(nil); strings.Contains(got, "wall") {
+		t.Fatalf("no wall was declared: %q", got)
+	}
+}

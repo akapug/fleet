@@ -50,61 +50,6 @@ impl Default for WireConfig {
 /// The frame is fleetd-infra's (one copy with the chat room relay's fabd client).
 pub use fleetd_infra::frame::{read_frame, write_frame, WireFrameError};
 
-// ---------------------------------------------------------------------------
-// Chunked raw byte stream helpers (kept for internal streaming utilities)
-// ---------------------------------------------------------------------------
-
-/// Write raw bytes as `u32` BE length-prefixed chunks terminated by a `0u32` EOF sentinel.
-pub fn write_raw_stream<W: Write>(
-    writer: &mut W,
-    data: &[u8],
-    chunk_bytes: usize,
-    max_frame_bytes: usize,
-) -> Result<(), WireFrameError> {
-    let effective_chunk = chunk_bytes.clamp(1, max_frame_bytes);
-    for chunk in data.chunks(effective_chunk) {
-        let len_be = (chunk.len() as u32).to_be_bytes();
-        writer.write_all(&len_be)?;
-        writer.write_all(chunk)?;
-    }
-    writer.write_all(&0u32.to_be_bytes())?;
-    writer.flush()?;
-    Ok(())
-}
-
-/// Read raw bytes from `u32` BE length-prefixed chunks until the `0u32` EOF sentinel.
-pub fn read_raw_stream<R: Read>(
-    reader: &mut R,
-    max_frame_bytes: usize,
-    max_total_bytes: usize,
-) -> Result<Vec<u8>, WireFrameError> {
-    let mut out = Vec::new();
-    loop {
-        let mut len_buf = [0u8; 4];
-        reader.read_exact(&mut len_buf)?;
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len == 0 {
-            break;
-        }
-        if len > max_frame_bytes {
-            return Err(WireFrameError::FrameTooLarge {
-                len,
-                max: max_frame_bytes,
-            });
-        }
-        if out.len().saturating_add(len) > max_total_bytes {
-            return Err(WireFrameError::FrameTooLarge {
-                len: out.len().saturating_add(len),
-                max: max_total_bytes,
-            });
-        }
-        let start = out.len();
-        out.resize(start + len, 0);
-        reader.read_exact(&mut out[start..])?;
-    }
-    Ok(out)
-}
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelloRequest {
@@ -228,6 +173,24 @@ fn fail_hello<S: Write>(
     });
     write_frame(stream, &refusal, cfg.max_frame_bytes)?;
     Err(err)
+}
+
+/// A connection a second thread may read while its owner writes, as a `job.wait.mux` stream is served.
+pub trait WireStream: Read + Write {
+    /// The read half. It waits as long as the caller stays silent: the stream's owner bounds an idle one.
+    fn reader(&self) -> std::io::Result<Box<dyn Read + Send>>;
+    /// End the reads, a waiting one too.
+    fn end_reads(&self);
+}
+
+impl WireStream for std::os::unix::net::UnixStream {
+    fn reader(&self) -> std::io::Result<Box<dyn Read + Send>> {
+        self.set_read_timeout(None)?;
+        Ok(Box::new(self.try_clone()?))
+    }
+    fn end_reads(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Read); // a peer that closed first left nothing to end
+    }
 }
 
 /// - `DRAINING` is returned as a `hello` refusal (`{"ok": false, "error": "DRAINING", "wait_s": N, "detail": "..."}`).
@@ -408,9 +371,13 @@ where
             // it writes, so nothing of the reply is on the stream yet.
             match write_frame(stream, &reply, cfg.max_frame_bytes) {
                 Err(WireFrameError::FrameTooLarge { len, max }) => {
+                    let less = match op.as_str() {
+                        "job.log" => "read it in pages: `fab job log JOB --offset 0 | grep -n PATTERN`",
+                        _ => "ask for less (--limit N, or a narrower --project or filter)",
+                    };
                     let err = FabError::new(
                         ErrorCode::TooLarge,
-                        format!("the {op} reply is {len} bytes, past the {max}-byte frame, so fabd sent none of it; ask for less (--limit N, or a narrower --project or filter)"),
+                        format!("the {op} reply is {len} bytes, past the {max}-byte frame, so fabd sent none of it; {less}"),
                     );
                     write_frame(stream, &err.to_wire_json(), cfg.max_frame_bytes)?;
                     return Ok(());

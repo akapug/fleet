@@ -24,21 +24,19 @@ pub struct PostOptions {
     pub kind: Option<String>,
 }
 
-/// Extract `@mentions` from message text (lowercased, deduplicated, preserving order).
+/// Extract `@mentions` from message text outside code spans (lowercased, deduplicated, preserving order).
+/// Reuses `address::addressee_tokens` so leading-punctuation prose fragments (`@-notification`, `@-address`)
+/// and email addresses (`x@y`) never mint recipients.
 pub fn extract_mentions(text: &str) -> Vec<String> {
+    let clean = crate::address::strip_code_spans(text);
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for token in text.split_whitespace() {
-        const WRAP_CHARS: &[char] = &['(', ')', '[', ']', '"', '\''];
-        let trimmed = token.trim_matches(WRAP_CHARS);
-        if let Some(rest) = trimmed.strip_prefix('@') {
-            let clean = rest
-                .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.');
-            if !clean.is_empty() && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
-                let norm = clean.to_lowercase();
-                if seen.insert(norm.clone()) {
-                    out.push(norm);
-                }
+    for token in crate::address::addressee_tokens(&clean) {
+        let tok = token.trim_end_matches('.');
+        if crate::names::is_seat_token(tok) {
+            let norm = tok.to_lowercase();
+            if seen.insert(norm.clone()) {
+                out.push(norm);
             }
         }
     }
@@ -677,6 +675,16 @@ mod failopen_hardening_tests {
             ),
             Err(ChatError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn extract_mentions_rejects_hyphen_prose_fragments_and_code_spans() {
+        let prose = "owner @-notification LIVE on main; check @-address and `@inline` and\n```\n@fenced\n```\nfor @worker-a.";
+        assert_eq!(extract_mentions(prose), vec!["worker-a".to_string()]);
+        assert_eq!(
+            extract_mentions("(@Alice), [@Bob]! email x@y @-no @.dot @_under"),
+            vec!["alice".to_string(), "bob".to_string()]
+        );
     }
 }
 

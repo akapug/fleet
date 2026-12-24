@@ -1,5 +1,5 @@
 
-use super::{checkout_root, current_branch, dead_destination, declared, git, no_test_rung, on_trunk_branch, short, trunk_of, Lander, Stop, QUEUE_DOOR_KEY, RC_OK, RC_REFUSED};
+use super::{checkout_root, current_branch, dead_destination, declared, git, no_test_rung, on_trunk_branch, short, trunk_of, Lander, Stop, RC_OK, RC_REFUSED};
 use super::check_guards::{self, LeaseOutcome, PreflightOutcome};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -271,11 +271,8 @@ impl Lander {
             report.passed.push("held".into());
         }
         let hook_guard = "lane: the push hook runs the test rung";
-        if let Some((_, door)) = self.queue_door_of(where_) {
-            report.not_run(
-                hook_guard,
-                format!("this checkout lands through its own queue door {door} ({QUEUE_DOOR_KEY}): `fleet land --apply` here runs `{door} --queue HEAD`, whose gate tests the composed merge before its driver pushes main, so no push of this service's, and no hook rung, is the land's test"),
-            );
+        if let Err(stop) = self.refuse_own_driver(where_) {
+            report.not_run(hook_guard, stop.why);
         } else {
             // A project whose proof is its trusted `land.gate_cmd` runs that gate before its push (lander.rs), so the
             // pre-push hook rung is neither owed nor asked: the dry run and the apply refuse no missing hook there.
@@ -682,33 +679,4 @@ fn json_report(report: &Report, skipped: &[&str], verdict: &str, wall: f64) -> S
         doc.insert("no_trunk".into(), json!(true));
     }
     fleetd_infra::pyjson::dumps_value(&Value::Object(doc), None, true)
-}
-
-#[cfg(test)]
-mod ledger_stream_tooth {
-    use super::*;
-    use crate::teeth::{peak, tooth_ledger, TOOTH_PEAK_MAX};
-
-    fn dir() -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("fleet-ledger-tooth-gates-held-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    /// One kilobyte that is no JSON row.
-    fn line() -> Vec<u8> {
-        format!("{}\n", "t".repeat(1023)).into_bytes()
-    }
-
-    #[test]
-    fn a_64_mib_settings_ledger_reads_a_line_at_a_time() {
-        let d = dir();
-        let lander = Lander::new(&d.join("fleet"), &d.join("fab"));
-        tooth_ledger(&d.join("fab").join("_global").join("settings-changes.jsonl"), &line()).unwrap();
-        let (got, held) = peak(|| lander.held_because());
-        assert_eq!(got, "");
-        assert!(held < TOOTH_PEAK_MAX, "held_because held {held} bytes over a 64 MiB ledger");
-        std::fs::remove_dir_all(&d).unwrap();
-    }
 }

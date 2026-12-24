@@ -17,6 +17,14 @@ pub struct Seat<'a> {
     pub running: Option<i64>,
     /// At rest, refused, or its live word reads it stopped: it keeps no constant lane (`lane_plan.seat_floor_lanes`).
     pub parked: bool,
+    /// The helpers its work asks for (those it ran over the last hour and the ready rows it holds or is offered); None is
+    /// unread, and the seat then takes the even share.
+    pub need: Option<i64>,
+    /// A standing `subagent_cap.by_family` word of its own: its share is the even one, and the split that follows its work
+    /// is only printed beside it (`Ceiling::would`).
+    pub word: bool,
+    /// The share one `capacity.lane_step_max` cut is measured from: what the board last gave it, held for one dwell.
+    pub step_from: Option<i64>,
 }
 
 impl Seat<'_> {
@@ -40,6 +48,8 @@ pub struct Ceiling {
     pub mode: Option<String>,
     pub measured_at: Option<f64>,
     pub fallback: bool,
+    /// For a seat with its own word: what the split that follows the work would give it.
+    pub would: Option<i64>,
 }
 
 impl Ceiling {
@@ -56,17 +66,49 @@ impl Ceiling {
     }
 
     pub fn to_json(&self, running: Option<i64>) -> Value {
-        json!({"cap": self.cap, "state": self.state(running), "why": self.why, "pool_id": self.pool_id, "source": self.source,
-               "mode": self.mode, "measured_at": self.measured_at, "fallback": self.fallback})
+        let mut out = json!({"cap": self.cap, "state": self.state(running), "why": self.why, "pool_id": self.pool_id,
+                             "source": self.source, "mode": self.mode, "measured_at": self.measured_at, "fallback": self.fallback});
+        if let Some(would) = self.would {
+            out["planner_would_give"] = json!(would);
+        }
+        out
     }
 }
 
-pub fn free_of(effective: Option<i64>, running: Option<i64>) -> Option<i64> {
-    Some((effective? - running?).max(0))
+/// How many times its width a seat's working and parked helpers may reach together (`subagent_cap.waiting_ceiling_x`); 1 where a
+/// parked one holds a lane (`subagent_cap.waiting_holds_lane`).
+pub fn parked_x(s: &crate::settings::Settings) -> f64 {
+    if s.flag("subagent_cap.waiting_holds_lane") { 1.0 } else { s.number("subagent_cap.waiting_ceiling_x").unwrap_or(1.0).max(1.0) }
 }
 
-pub fn over_of(effective: Option<i64>, running: Option<i64>) -> Option<i64> {
-    Some((running? - effective?).max(0))
+/// The most helpers a seat of `effective` lanes may have alive, parked ones with the working (rules/subagent_cap.ts `over`).
+pub fn alive_limit(effective: i64, parked_x: f64) -> i64 {
+    effective.max((effective as f64 * parked_x) as i64)
+}
+
+/// AVAILABLE: the ceiling less the helpers that work, as the spawn door counts them, and never past the limit on all alive. A
+/// parked helper, one that only waits for a machine, fills no lane. None when the ceiling or the count did not read.
+pub fn free_of(effective: Option<i64>, running: Option<i64>, parked: Option<i64>, parked_x: f64) -> Option<i64> {
+    let (effective, running) = (effective?, running?);
+    let working = running - parked.unwrap_or(0);
+    Some((effective - working).min(alive_limit(effective, parked_x) - running).max(0))
+}
+
+/// The places a seat's helpers take of `effective`, the other side of [`free_of`]: every one that works, and the parked ones
+/// only as far as the limit on all alive leaves no place. THE judge of a helper's place for whoever counts places taken.
+pub fn taken_of(effective: i64, running: i64, parked: Option<i64>, parked_x: f64) -> i64 {
+    let running = running.max(0);
+    if parked_x <= 1.0 {
+        return running;
+    }
+    let parked = parked.unwrap_or(0).clamp(0, running);
+    let free = free_of(Some(effective), Some(running), Some(parked), parked_x).unwrap_or(0);
+    (running - parked).max(effective - free).max(0)
+}
+
+pub fn over_of(effective: Option<i64>, running: Option<i64>, parked: Option<i64>, parked_x: f64) -> Option<i64> {
+    let (effective, running) = (effective?, running?);
+    Some((running - parked.unwrap_or(0) - effective).max(running - alive_limit(effective, parked_x)).max(0))
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -132,9 +174,7 @@ pub fn seat_caps(seats: &[Seat<'_>], pools: Result<(), &str>, modes: &BTreeMap<S
                 };
                 let axes = &pool["axes"];
                 let shares: Vec<f64> = ["uncached_input", "output"].iter().filter_map(|a| axes[*a]["peak_share"].as_f64()).collect();
-                // A method call on the settings handle, not the local closure: the duty-9 reader scan (fleetd-chat
-                // tests/duty9_ledger_routes.rs readers()) counts `.number("key")` accessor calls, and duty9.jsonl routes
-                // this key here. A null value still restores the shipped number, as the closure above does.
+                // A null value still restores the shipped number, as the closure above does.
                 let fill = s.number("planpace.headroom_cut_share")
                     .or_else(|| Settings::empty().number("planpace.headroom_cut_share"))
                     .unwrap_or_default();
@@ -161,24 +201,36 @@ at planpace.headroom_cut_share {fill}", axes["minutes"], rows.len(), if rows.len
                                      row.basis, row.why);
                 let ev = Ceiling { source: Some(source), pool_id: Some(row.pool.clone()), mode: Some(row.mode.clone()),
                                    measured_at: row.read_at, ..Ceiling::default() };
-                let mut alloc = water_fill(&live, lanes, |name| modes::main_burst(name, s, row.at).is_some());
+                let burst = |name: &str| modes::main_burst(name, s, row.at).is_some();
                 // A family in WALLED, EMPTY or RESERVED admits no lane, and a parked seat or one with no live memo keeps none.
-                if admits && seat_floor > 0 {
-                    for x in &live {
-                        let got = alloc.entry(x.name).or_default();
-                        *got = (*got).max(x.cap.map_or(seat_floor, |c| c.min(seat_floor)));
-                    }
+                let floor_of = |x: &Seat<'_>| {
+                    let constant = if admits { seat_floor } else { 0 };
+                    let lead = lead_floor.filter(|_| x.role == Some("lead")).unwrap_or(0);
+                    let most = constant.max(lead);
+                    x.cap.map_or(most, |c| c.min(most))
+                };
+                let mut even = water_fill(&live, lanes, burst);
+                for x in &live {
+                    let got = even.entry(x.name).or_default();
+                    *got = (*got).max(floor_of(x));
                 }
-                if let Some(f) = lead_floor {
-                    for x in live.iter().filter(|x| x.role == Some("lead")) {
-                        let want = x.cap.map_or(f, |c| c.min(f));
-                        let got = alloc.entry(x.name).or_default();
-                        *got = (*got).max(want);
-                    }
-                }
+                // The even share is where each seat starts; the split then follows the work. A wall or an empty window
+                // takes every share at once, so no step bounds it.
+                let step = number("capacity.lane_step_max").filter(|n| *n >= 1.0).map(|n| n as i64);
+                let follow = |words_stand: bool| if admits && lanes > 0 {
+                    follow_work(&live, lanes, &even, &floor_of, step, words_stand, &burst)
+                } else {
+                    even.clone()
+                };
+                let alloc = follow(true);
+                let would = live.iter().any(|x| x.word).then(|| follow(false));
                 for x in &rows {
                     let mut c = ev.clone();
                     c.cap = Some(alloc.get(x.name).copied().unwrap_or(0));
+                    c.would = would.as_ref().filter(|_| x.word).map(|w| w.get(x.name).copied().unwrap_or(0));
+                    if let (Some(need), false, true) = (x.need, x.word, x.takes_lanes()) {
+                        c.source = c.source.map(|said| format!("{said}; its share follows its work: need {need}"));
+                    }
                     out.insert(x.name.to_owned(), c);
                 }
                 continue;
@@ -226,6 +278,65 @@ pub fn unmetered_room(family: &str, seats: &[String]) -> Value {
     json!({"name": format!("{family} pool (unmetered)"), "family": family, "unmetered": true, "quota_known": false,
            "left_pct": null, "reset_h": null, "burn_pct_h": null, "capacity_pct": null, "seats": [], "declared_seats": seats,
            "says": format!("no meter reads the {family} pool; its declared seats are placed by family only")})
+}
+
+/// The window's `lanes` by need. Every live seat starts at the most of its floor and what it runs now (bounded by its
+/// authorized cap, which a seat's own word is not once it is asked what it would get). Remaining `lanes` then fill:
+/// first each non-follower (need unread, or standing word while `words_stand`) up to its `even` share, next each
+/// follower up to one `step` under its `step_from` cushion, then each follower up to its need, and any rest goes to
+/// followers that need any. Bounding both `even` and the step cushion by remaining `lanes` keeps the family sum at or
+/// under `lanes` whenever floors and running lanes themselves fit.
+fn follow_work<'a>(live: &[&Seat<'a>], lanes: i64, even: &BTreeMap<&'a str, i64>, floor: &dyn Fn(&Seat<'a>) -> i64,
+                   step: Option<i64>, words_stand: bool, burst: &dyn Fn(&str) -> bool) -> BTreeMap<&'a str, i64> {
+    let mut alloc: BTreeMap<&'a str, i64> = BTreeMap::new();
+    let mut steady: Vec<Seat<'a>> = Vec::new();
+    let mut follow: Vec<Seat<'a>> = Vec::new();
+    for x in live {
+        let is_follower = x.need.is_some() && !(words_stand && x.word);
+        let cap = x.cap.filter(|_| !(is_follower && x.word));
+        let bound = |n: i64| cap.map_or(n, |c| n.min(c));
+        alloc.insert(x.name, floor(x).max(bound(x.running.unwrap_or(0))));
+        let seat = Seat { cap, ..(*x).clone() };
+        if is_follower {
+            follow.push(seat);
+        } else {
+            steady.push(seat);
+        }
+    }
+    let mut left = lanes - alloc.values().sum::<i64>();
+    let fill = |alloc: &mut BTreeMap<&'a str, i64>, left: &mut i64, room: Vec<Seat<'a>>| {
+        if *left <= 0 || room.is_empty() {
+            return;
+        }
+        for (name, more) in water_fill(&room.iter().collect::<Vec<_>>(), *left, burst) {
+            *alloc.entry(name).or_default() += more;
+            *left -= more;
+        }
+    };
+    let room: Vec<Seat<'a>> = steady.iter().map(|x| {
+        let has = alloc.get(x.name).copied().unwrap_or(0);
+        let want = even.get(x.name).copied().unwrap_or(0);
+        Seat { cap: Some((want - has).max(0)), ..x.clone() }
+    }).collect();
+    fill(&mut alloc, &mut left, room);
+    if let Some(s) = step {
+        let room: Vec<Seat<'a>> = follow.iter().filter_map(|x| {
+            let had = x.step_from?;
+            let has = alloc.get(x.name).copied().unwrap_or(0);
+            let top = x.cap.map_or(had - s, |c| (had - s).min(c));
+            Some(Seat { cap: Some((top - has).max(0)), ..x.clone() })
+        }).collect();
+        fill(&mut alloc, &mut left, room);
+    }
+    for up_to_need in [true, false] {
+        let room: Vec<Seat<'a>> = follow.iter().filter(|x| up_to_need || x.need > Some(0)).map(|x| {
+            let has = alloc.get(x.name).copied().unwrap_or(0);
+            let top = if up_to_need { x.need.map(|n| x.cap.map_or(n, |c| n.min(c))) } else { x.cap };
+            Seat { cap: top.map(|t| (t - has).max(0)), ..x.clone() }
+        }).collect();
+        fill(&mut alloc, &mut left, room);
+    }
+    alloc
 }
 
 fn water_fill<'a>(rows: &[&Seat<'a>], budget: i64, burst: impl Fn(&str) -> bool) -> BTreeMap<&'a str, i64> {
@@ -293,6 +404,9 @@ fn window_lanes(fam: &str, row: &Mode) -> Result<i64, String> {
         Some(n) if stated => Ok(n.max(0)),
         Some(_) => Err(format!("mode {fam} {}: its pace per lane is unmeasured ({}), so its lanes are no ceiling", row.mode,
                                Some(row.basis.as_str()).filter(|b| !b.is_empty()).unwrap_or("no basis"))),
+        // A free meter at full room states no pace, but its vendor plan states a count (crate::modes `plan_filled`). A
+        // refusal walls the meter above, so an unread pace never silences a seat's declared width.
+        None if row.lanes_why.starts_with("plan constant ") => Ok(row.lanes.unwrap_or(0).max(0)),
         None => Err(format!("mode {fam} {} states no lane count ({})", row.mode, row.lanes_why)),
     }
 }
@@ -326,7 +440,7 @@ mod tests {
     fn seat<'a>(name: &'a str, cap: Option<i64>, role: Option<&'a str>) -> Seat<'a> {
         // Live seats, so the window splits over them; the teeth that read the split alone set lane_plan.seat_floor_lanes 0
         // (no_floor), so their seats keep no constant lane (seat_floor reads the floor).
-        Seat { name, family: Some("codex"), project: Some("p"), role, cap, uncapped: false, running: Some(0), parked: false }
+        Seat { name, family: Some("codex"), project: Some("p"), role, cap, running: Some(0), ..Default::default() }
     }
 
     /// `doc` with the constant lane off: the split alone.
@@ -511,12 +625,37 @@ mod tests {
         assert_eq!(got["a"].cap, Some(4));
         assert!(got["a"].fallback);
         assert!(got["a"].why.as_deref().unwrap().contains("missing: a pool meter"), "{:?}", got["a"]);
-        assert_eq!(free_of(got["a"].cap, Some(1)), Some(3));
-        assert_eq!(over_of(Some(2), Some(5)), Some(3));
-        assert_eq!(free_of(None, Some(1)), None);
+        assert_eq!(free_of(got["a"].cap, Some(1), None, 2.0), Some(3));
+        assert_eq!(over_of(Some(2), Some(5), None, 2.0), Some(3));
+        assert_eq!(free_of(None, Some(1), None, 2.0), None);
+        // 19 alive of a width of 16, 12 of them parked: 7 work, so 9 lanes are free; the 32 alive at most bound the rest.
+        assert_eq!((free_of(Some(16), Some(19), Some(12), 2.0), over_of(Some(16), Some(19), Some(12), 2.0)), (Some(9), Some(0)));
+        assert_eq!((free_of(Some(16), Some(30), Some(28), 2.0), over_of(Some(16), Some(19), Some(12), 1.0)), (Some(2), Some(3)));
         let unread = seat_caps(&[a], Err("no record"), &BTreeMap::new(), &Value::Null, &s);
         assert_eq!(unread["a"].cap, None, "an unread pool publication proves no seat unmetered: {:?}", unread["a"]);
         assert!(!unread["a"].fallback);
+    }
+
+    #[test]
+    fn taken_of_respects_alive_limit_parked_x_one_over_cap_and_edge_cases() {
+        // alive_limit binding under parked_x > 1.0: taken + free == effective.
+        assert_eq!(taken_of(3, 5, Some(4), 2.0), 2);
+        assert_eq!(taken_of(3, 6, Some(5), 2.0), 3);
+        assert_eq!(taken_of(16, 30, Some(28), 2.0), 14);
+        // Normal working + parked under alive_limit: parked takes no lane.
+        assert_eq!(taken_of(4, 4, Some(3), 2.0), 1);
+        assert_eq!(taken_of(4, 4, Some(4), 2.0), 0);
+        // Rollback switch (parked_x == 1.0, waiting_holds_lane = true): every helper holds a lane even over cap.
+        assert_eq!(taken_of(3, 5, Some(2), 1.0), 5);
+        assert_eq!(taken_of(3, 2, Some(2), 1.0), 2);
+        assert_eq!(taken_of(0, 2, Some(2), 1.0), 2);
+        // waiting > running clamps cleanly.
+        assert_eq!(taken_of(4, 2, Some(5), 2.0), 0);
+        assert_eq!(taken_of(4, 2, Some(5), 1.0), 2);
+        // effective == 0: working helpers still take lanes; under parked_x == 1.0 all alive helpers take lanes.
+        assert_eq!(taken_of(0, 3, Some(2), 2.0), 1);
+        assert_eq!(taken_of(0, 3, Some(3), 2.0), 0);
+        assert_eq!(taken_of(0, 3, Some(2), 1.0), 3);
     }
 }
 

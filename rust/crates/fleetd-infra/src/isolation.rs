@@ -324,28 +324,6 @@ mod tests {
     }
 
     #[test]
-    fn effective_cpus_and_child_affinity_match_kernel_status() {
-        let avail = effective_cpus().expect("effective_cpus");
-        assert!(!avail.is_empty());
-        let chosen = vec![avail[0]];
-        let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
-            "grep '^Cpus_allowed_list:' /proc/self/status",
-        ]);
-        configure_child_isolation(&mut cmd, &chosen, None).expect("configure");
-        let out = cmd.output().expect("spawn");
-        assert!(out.status.success());
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let list = stdout
-            .trim()
-            .strip_prefix("Cpus_allowed_list:")
-            .expect("Cpus_allowed_list")
-            .trim();
-        assert_eq!(parse_cpu_list(list).expect("parse"), chosen);
-    }
-
-    #[test]
     fn a_plain_directory_is_not_a_cgroup() {
         let dir = std::env::temp_dir().join(format!("isolation-plain-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");

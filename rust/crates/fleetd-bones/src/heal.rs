@@ -139,7 +139,18 @@ pub struct HealSettings {
     pub guard_source_paths: Vec<String>,
 }
 
+/// The heal settings as they stand at each read, bound at mount (`HealSettings::now`).
+pub(crate) type HealNow = Arc<dyn Fn() -> HealSettings + Send + Sync>;
+
 impl HealSettings {
+    /// The settings now. `window_days` narrows at once and widens at the next start: the tails that fed the fold read no
+    /// row further back than the start's window.
+    pub(crate) fn now(live: &crate::settings::Live, start: &crate::settings::Settings) -> HealSettings {
+        let mut s = HealSettings::from_values(&live.now().values);
+        s.window_days = s.window_days.min(start.heal_window.as_secs_f64() / 86_400.0);
+        s
+    }
+
     pub fn from_values(values: &Map<String, Value>) -> HealSettings {
         // A words key reads its named default when the file does not name it, as `num` does for a number.
         let words = |key: &str| {

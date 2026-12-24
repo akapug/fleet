@@ -1,10 +1,12 @@
 
+use fleetd_infra::filecache::FileStamp;
 use serde_json::{Map, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Named default file-count cap for the `/trace` incremental transcript Shape cache (`trace.cache_max_files`).
-pub const DEFAULT_TRACE_CACHE_MAX_FILES: usize = 256;
+pub const DEFAULT_TRACE_CACHE_MAX_FILES: usize = 2048;
 /// Named default heap-byte cap for the `/trace` incremental transcript Shape cache (`trace.cache_max_bytes`).
 pub const DEFAULT_TRACE_CACHE_MAX_BYTES: usize = 67_108_864;
 
@@ -205,6 +207,14 @@ const SPECS: &[Spec] = &[
         key: "stack.hub.births_seat_cure",
         kind: Kind::Text { default: "batch it: one git cat-file --batch / one git log, or run it on fab" },
     },
+    // Per-parent births bar inside one seat's cgroup: catches a single spawning loop (19-28/s) under the 100/s
+    // whole-seat bar without tripping on normal multi-helper seat work (~20/s total, <=6/s per parent).
+    Spec { key: "stack.hub.births_parent_bar_per_s", kind: Kind::Number { default: 12.0, min: 0.0, max: 1_000_000.0 } },
+    Spec { key: "stack.hub.births_parent_stop", kind: Kind::Bool { default: false } },
+    // Short-window arm beside the 60 s long window: catches a 12-08-class 20 s storm (372 git in 20 s = 18.6/s, 558
+    // python3 in 20 s = 27.9/s) that finishes under 60 s without tripping on brief 2-5 s bursts (<100).
+    Spec { key: "stack.hub.births_parent_short_bar_per_s", kind: Kind::Number { default: 15.0, min: 0.0, max: 1_000_000.0 } },
+    Spec { key: "stack.hub.births_parent_short_window_s", kind: Kind::Count { default: 20, min: 0, max: 86_400 } },
     Spec {
         key: "bones.conflict.unanswered_min",
         kind: Kind::Count {
@@ -305,7 +315,8 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.hub.deadline_min_count", kind: Kind::Count { default: 3, min: 1, max: 100_000 } },
     Spec { key: "front.attempt_age_max_s", kind: Kind::Number { default: 1800.0, min: 1.0, max: 86_400.0 } },
     Spec { key: "bones.cost.window_s", kind: Kind::Count { default: 600, min: 60, max: 86_400 } },
-    Spec { key: "bones.cost.family_calls", kind: Kind::Count { default: 3, min: 1, max: 1000 } },
+    // A clock job or an obligation family is judged on cost per call from this many calls in the window.
+    Spec { key: "bones.cost.family_calls", kind: Kind::Count { default: 5, min: 1, max: 1000 } },
     Spec { key: "bones.cost.share_pct", kind: Kind::Number { default: 5.0, min: 0.1, max: 100.0 } },
     Spec { key: "stack.hub.load_per_core", kind: Kind::Number { default: 1.5, min: 0.1, max: 100.0 } },
     Spec { key: "stack.hub.psi_cpu_pct", kind: Kind::Number { default: 40.0, min: 0.0, max: 100.0 } },
@@ -347,9 +358,8 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.fab.queue_wait_max_min", kind: Kind::Number { default: 10.0, min: 0.0, max: 10_080.0 } },
     Spec { key: "stack.fab.disk_fill_max_pct", kind: Kind::Number { default: 95.0, min: 1.0, max: 100.0 } },
     Spec { key: "stack.fab.infra_fail_max_pct", kind: Kind::Number { default: 10.0, min: 0.0, max: 100.0 } },
-    Spec { key: "stack.land.red_max_min", kind: Kind::Number { default: 30.0, min: 0.0, max: 10_080.0 } },
-    Spec { key: "stack.land.verdict_max_min", kind: Kind::Number { default: 120.0, min: 1.0, max: 10_080.0 } },
-    Spec { key: "stack.land.p50_max_min", kind: Kind::Number { default: 60.0, min: 1.0, max: 10_080.0 } },
+    Spec { key: "stack.land.p50_max_min", kind: Kind::Number { default: 5.0, min: 1.0, max: 10_080.0 } },
+    Spec { key: "stack.land.oldest_wait_max_min", kind: Kind::Number { default: 120.0, min: 1.0, max: 10_080.0 } },
     Spec { key: "stack.live.max_behind_min", kind: Kind::Number { default: 240.0, min: 1.0, max: 100_000.0 } },
     Spec { key: "stack.routes.max_old", kind: Kind::Count { default: 0, min: 0, max: 100_000 } },
     Spec { key: "stack.fab_look_s", kind: Kind::Count { default: 60, min: 10, max: 3600 } },
@@ -358,14 +368,10 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.fab.held_cores_max_pct", kind: Kind::Number { default: 25.0, min: 0.0, max: 100.0 } },
     Spec { key: "stack.fab.held_excludes_stated_bookings", kind: Kind::Bool { default: true } },
     Spec { key: "stack.fab.idle_claimed_max_pct", kind: Kind::Number { default: 90.0, min: 0.0, max: 100.0 } },
-    Spec { key: "stack.land.oldest_wait_max_min", kind: Kind::Number { default: 120.0, min: 1.0, max: 10_080.0 } },
-    Spec { key: "stack.land.bounce_max_pct", kind: Kind::Number { default: 50.0, min: 0.0, max: 100.0 } },
-    Spec { key: "stack.land.bounce_min_answers", kind: Kind::Count { default: 6, min: 1, max: 100_000 } },
-    Spec { key: "stack.land.window_h", kind: Kind::Count { default: 6, min: 1, max: 24 } },
-    Spec { key: "stack.land.no_land_max_min", kind: Kind::Number { default: 30.0, min: 1.0, max: 10_080.0 } },
-    Spec { key: "stack.land.part_price_max_ratio", kind: Kind::Number { default: 1.5, min: 1.0, max: 100.0 } },
     Spec { key: "stack.work.abandoned_after_h", kind: Kind::Number { default: 24.0, min: 1.0, max: 8760.0 } },
     Spec { key: "stack.work.abandoned_max", kind: Kind::Count { default: 0, min: 0, max: 100_000 } },
+    Spec { key: "stack.work.landed_rooms_max", kind: Kind::Number { default: 0.0, min: 0.0, max: 100_000.0 } },
+    Spec { key: "stack.work.gc_ok_max_h", kind: Kind::Number { default: 4.0, min: 1.0, max: 8760.0 } },
     Spec { key: "stack.work.census_max_age_h", kind: Kind::Number { default: 24.0, min: 1.0, max: 8760.0 } },
     Spec { key: "stack.work.lane_refs", kind: Kind::Words { default: &["refs/remotes/origin/lane/"] } },
     Spec { key: "stack.andon.enabled", kind: Kind::Bool { default: true } },
@@ -489,54 +495,9 @@ pub(crate) fn timed_value(values: &Map<String, Value>, key: &str, now: f64) -> R
 
 const FILE_VALUES_CACHE_CAP: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileValuesStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-}
-
-impl FileValuesStamp {
-    #[cfg(unix)]
-    fn from_meta(md: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt as _;
-        Self {
-            dev: md.dev(),
-            ino: md.ino(),
-            len: md.len(),
-            mtime: md.mtime(),
-            mtime_nsec: md.mtime_nsec(),
-            ctime: md.ctime(),
-            ctime_nsec: md.ctime_nsec(),
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn from_meta(md: &std::fs::Metadata) -> Self {
-        let (s, ns) = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
-        Self {
-            dev: 0,
-            ino: 0,
-            len: md.len(),
-            mtime: s,
-            mtime_nsec: ns,
-            ctime: s,
-            ctime_nsec: ns,
-        }
-    }
-}
-
 struct CachedFileValues {
     path: std::path::PathBuf,
-    stamp: FileValuesStamp,
+    stamp: FileStamp,
     values: Map<String, Value>,
 }
 
@@ -575,7 +536,7 @@ pub(crate) fn now_secs() -> f64 {
 pub(crate) fn file_values(state_root: &Path) -> Map<String, Value> {
     let path = state_root.join("settings.json");
     let pre_stamp = match std::fs::symlink_metadata(&path) {
-        Ok(md) if md.file_type().is_file() => Some(FileValuesStamp::from_meta(&md)),
+        Ok(md) if md.file_type().is_file() => Some(FileStamp::from_meta(&md)),
         _ => None,
     };
     if let Some(stamp) = pre_stamp {
@@ -587,7 +548,7 @@ pub(crate) fn file_values(state_root: &Path) -> Map<String, Value> {
     }
     let parsed: Option<Map<String, Value>> = match std::fs::read(&path).map(|b| fleetd_infra::json::decode::<Value>(&b)) {
         Ok(Ok(Value::Object(mut map))) => {
-            by_word(&mut map);
+            fleetd_infra::settings_keyed::merge_shipped(&mut map, fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")));
             Some(map)
         }
         _ => None,
@@ -595,18 +556,14 @@ pub(crate) fn file_values(state_root: &Path) -> Map<String, Value> {
     if let Some(map) = parsed {
         if let Some(stamp) = pre_stamp {
             let still_same = std::fs::symlink_metadata(&path)
-                .is_ok_and(|md| md.file_type().is_file() && FileValuesStamp::from_meta(&md) == stamp);
+                .is_ok_and(|md| md.file_type().is_file() && FileStamp::from_meta(&md) == stamp);
             if still_same {
                 if let Ok(mut held) = file_values_cache().lock() {
-                    held.retain(|e| e.path != path);
-                    if held.len() >= FILE_VALUES_CACHE_CAP {
-                        held.remove(0);
-                    }
-                    held.push(CachedFileValues {
+                    fleetd_infra::filecache::hold_newest(&mut held, FILE_VALUES_CACHE_CAP, CachedFileValues {
                         path,
                         stamp,
                         values: map.clone(),
-                    });
+                    }, |a, b| a.path == b.path);
                 }
             }
         }
@@ -618,30 +575,35 @@ pub(crate) fn file_values(state_root: &Path) -> Map<String, Value> {
     Map::new()
 }
 
-/// Merge each keyed words setting in `values` over its shipped default by word, as `fleet settings get` answers it. A
-/// keyed key the override does not list, or whose value does not read as a list of words, stands as written.
-fn by_word(values: &mut Map<String, Value>) {
-    static CATALOG: std::sync::OnceLock<Option<Map<String, Value>>> = std::sync::OnceLock::new();
-    let catalog = CATALOG.get_or_init(|| {
-        serde_json::from_str::<Value>(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))
+#[derive(Clone, Debug)]
+pub struct Live(Arc<LiveCell>);
+
+#[derive(Debug)]
+struct LiveCell {
+    root: PathBuf,
+    held: Mutex<(Option<FileStamp>, Arc<Settings>)>,
+}
+
+impl Live {
+    pub(crate) fn new(root: &Path, start: &Settings) -> Live {
+        Live(Arc::new(LiveCell { root: root.to_path_buf(), held: Mutex::new((None, Arc::new(start.clone()))) }))
+    }
+
+    pub fn now(&self) -> Arc<Settings> {
+        let stamp = std::fs::symlink_metadata(self.0.root.join("settings.json"))
             .ok()
-            .and_then(|v| v.get("keys").and_then(Value::as_object).cloned())
-    });
-    let Some(catalog) = catalog else { return };
-    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
-    for (key, over) in values.iter_mut() {
-        let Some(entry) = catalog.get(key) else { continue };
-        if entry.get("keyed").and_then(Value::as_bool) != Some(true) {
-            continue;
+            .filter(|md| md.file_type().is_file())
+            .map(|md| FileStamp::from_meta(&md));
+        let mut held = self.0.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stamp.is_some() && held.0 == stamp {
+            return Arc::clone(&held.1);
         }
-        let Some(over_words) = words(over) else { continue };
-        let Some(base) = entry.get("default").and_then(words) else { continue };
-        *over = Value::Array(
-            fleetd_infra::settings_keyed::merge_words(&base, &over_words)
-                .into_iter()
-                .map(Value::String)
-                .collect(),
-        );
+        match Settings::load(&self.0.root) {
+            Ok(read) => held.1 = Arc::new(read),
+            Err(why) => eprintln!("bones settings: the last settings that read stay in force: {why}"),
+        }
+        held.0 = stamp;
+        Arc::clone(&held.1)
     }
 }
 
@@ -895,7 +857,7 @@ mod tests {
         let defaults = Settings::defaults();
         assert_eq!(defaults.trace_cache_max_files, DEFAULT_TRACE_CACHE_MAX_FILES);
         assert_eq!(defaults.trace_cache_max_bytes, DEFAULT_TRACE_CACHE_MAX_BYTES);
-        assert_eq!(defaults.trace_cache_max_files, 256);
+        assert_eq!(defaults.trace_cache_max_files, 2048);
         assert_eq!(defaults.trace_cache_max_bytes, 67_108_864);
 
         let empty = Map::new();
@@ -903,7 +865,7 @@ mod tests {
             value(&empty, "trace.cache_max_files")
                 .expect("trace.cache_max_files must be declared")
                 .as_u64(),
-            Some(256)
+            Some(2048)
         );
         assert_eq!(
             value(&empty, "trace.cache_max_bytes")

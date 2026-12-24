@@ -1,6 +1,6 @@
 //! Capability gates come before any vault I/O: put, rotate and remove need `tool_secrets.put`; bind and unbind
 //! `tool_secrets.grant`; run `tool_secrets.use`. A refused gate writes nothing, its audit row included.
-use crate::secrets_notify::{fleet_settings, SecretRedactor};
+use crate::secrets_notify::fleet_settings;
 use crate::Duty14Context;
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_infra::duty::CliAnswer;
@@ -10,10 +10,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use fleetd_infra::json::truthy;
 
@@ -25,7 +23,6 @@ const IDENTITY_NAME: &str = "age-identity.txt";
 const AGE_OVERHEAD: usize = 65536;
 const ADMIN_KEY_FILE: &str = "admin-key.json";
 const OUTPUT_MODES: [&str; 2] = ["none", "redacted"];
-const MAX_RUNNING_KEY: &str = "tool_secrets.max_running";
 const RECIPIENTS_KEY: &str = "tool_secrets.age_recipients";
 const BACKEND_KEY: &str = "tool_secrets.backend";
 const LOG_KEY: &str = "tool_secrets.log";
@@ -36,8 +33,6 @@ const FROM_FILE_ALLOW_KEY: &str = "tool_secrets.from_file_allow";
 const FROM_FILE_MAX_KEY: &str = "tool_secrets.from_file_max_bytes";
 /// The fingerprint a `--from-file` store prints: this many hex characters of the value's sha256.
 const FINGERPRINT_HEX: usize = 12;
-/// toolsecrets.py `KEY_FILE_SUFFIX`.
-const KEY_FILE_SUFFIX: &str = "_FILE";
 /// toolsecrets.py `Vault.lock` waits `pk.DEFAULT_LOCK_WAIT_S` for the vault directory's flock.
 const VAULT_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// `_audit_log` reads at most this tail of the audit file.
@@ -58,9 +53,6 @@ pub const USAGE: &str = "usage: fleet secrets run REF [--env NAME] -- /ABS/TOOL 
        fleet secrets log      (the newest tool_secrets.log_lines audit rows: who, reference, tool, verdict; never a value)
        fleet secrets id [--mint]   (this node's age public key; --mint generates one if missing/corrupt)
        fleet secrets list      (references and the bindings that name them; never a value)";
-
-/// `Verb._running`: the `run`s launched and not yet ended, against `tool_secrets.max_running`.
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Verb {
@@ -189,6 +181,7 @@ impl Call<'_> {
     }
 
     /// `Verb._record`: one metadata line, keys sorted, `ts` to the millisecond; never a value, and fail-open.
+    // writes: fleet's own
     fn record(&self, extra: &[(&str, Value)]) {
         let mut row = self.who();
         for (k, v) in extra {
@@ -278,10 +271,6 @@ struct Conf {
     identity_path: Value,
     age_timeout: Value,
     log: PathBuf,
-    run_path: Value,
-    run_timeout: Value,
-    output_bytes: Value,
-    max_running: Value,
     log_lines: Value,
     from_file_allow: Value,
     from_file_max: Value,
@@ -293,7 +282,7 @@ impl Conf {
     }
 
     fn read_at(global: &Path, state_root: &Path) -> Conf {
-        const KEYS: [&str; 15] = [
+        const KEYS: [&str; 11] = [
             "vault",
             "max_bytes",
             "backend",
@@ -302,10 +291,6 @@ impl Conf {
             "age_identity_path",
             "age_timeout_s",
             "log",
-            "run_path",
-            "run_timeout_s",
-            "output_bytes",
-            "max_running",
             "log_lines",
             "from_file_allow",
             "from_file_max_bytes",
@@ -337,32 +322,12 @@ impl Conf {
             identity_path: if truthy(&identity_path) { identity_path } else { Value::Null },
             age_timeout: get("age_timeout_s"),
             log,
-            run_path: get("run_path"),
-            run_timeout: get("run_timeout_s"),
-            output_bytes: get("output_bytes"),
-            max_running: get("max_running"),
             log_lines: get("log_lines"),
             from_file_allow: get("from_file_allow"),
             from_file_max: get("from_file_max_bytes"),
         }
     }
 
-    /// `Verb._limits`: the run path's bounds.
-    fn limits(&self) -> Result<Limits, Refuse> {
-        let path = self.run_path.as_str().filter(|p| !p.is_empty()).ok_or(POLICY)?.to_string();
-        let (timeout, timeout_text) = seconds(&self.run_timeout).ok_or(POLICY)?;
-        let output_bytes = positive_int(&self.output_bytes).ok_or(POLICY)?;
-        let max_running = positive_int(&self.max_running).ok_or(POLICY)?;
-        Ok(Limits { path, timeout, timeout_text, output_bytes, max_running })
-    }
-}
-
-struct Limits {
-    path: String,
-    timeout: f64,
-    timeout_text: String,
-    output_bytes: usize,
-    max_running: usize,
 }
 
 struct AgeConf {
@@ -540,6 +505,7 @@ impl Vault<'_> {
     }
 
     /// `_mint`: age-keygen into a dotfile temp beside the identity, 0600, then renamed into place and the dir synced.
+    // writes: fleet's own
     fn mint(&self, conf: &AgeConf, path: &Path) -> Result<(), Refuse> {
         let parent = path.parent().ok_or(UNSAFE)?.to_path_buf();
         let vault_dir = self.dir(true)?;
@@ -678,6 +644,7 @@ impl Vault<'_> {
     }
 
     /// `_write_raw`: a 0600 temp beside the target, written and fsynced, renamed over it, the directory synced.
+    // writes: fleet's own
     fn write_raw(&self, name: &str, raw: &[u8]) -> Result<(), Refuse> {
         let root = self.dir(true)?;
         let (tmp, mut file) = loop {
@@ -722,6 +689,7 @@ impl Vault<'_> {
     }
 
     /// `settle`'s remove: both backends' files of the reference go, then the directory is synced.
+    // writes: fleet's own
     fn sweep(&self, reference: &str) -> Result<(), Refuse> {
         let root = self.dir(false)?;
         for one in [self.name(reference)?, self.other_name(reference)?] {
@@ -1392,9 +1360,6 @@ fn run(call: &Call, args: &[&str]) -> CliAnswer {
     if !call.ctx.cwd.as_ref().is_some_and(|c| c.is_absolute() && c.is_dir()) {
         return refused("fleet secrets run: secret_cwd_invalid (run it from a directory fleetd can see)", 1);
     }
-    if let Err(Refuse(why)) = call.conf.limits() {
-        return refused(&format!("fleet secrets run: {why}"), 1);
-    }
     for key in ["team_id", "project_id", "repo_id", "principal_id"] {
         if call.field(key).is_empty() {
             call.record(&row("secret_scope_denied"));
@@ -1403,155 +1368,6 @@ fn run(call: &Call, args: &[&str]) -> CliAnswer {
     }
     call.record(&row(BIND_UNSERVED));
     refused(&format!("fleet secrets run: {BIND_UNSERVED} ({reference} for {tool}); {BIND_UNSERVED_WHY}"), 1)
-}
-
-/// What a committed binding hands the run: the reference, the tool and its words, the env name, the binding's output
-/// mode, and the caller's stdin.
-pub struct BoundRun<'a> {
-    pub reference: &'a str,
-    /// The tool's absolute path, already judged sealed and canonical.
-    pub tool: &'a str,
-    pub args: &'a [&'a str],
-    pub name: &'a str,
-    /// `none` or `redacted`.
-    pub output: &'a str,
-}
-
-/// `_key_file`: a 0600 file holding the value in a fresh 0700 directory on this user's tmpfs (`/run/user/<uid>`, then
-/// `/dev/shm`, then the temp dir), removed with its directory on drop.
-struct KeyFile {
-    dir: PathBuf,
-    path: PathBuf,
-}
-
-impl KeyFile {
-    fn new(value: &[u8]) -> std::io::Result<KeyFile> {
-        let uid = euid();
-        let base = [format!("/run/user/{uid}"), "/dev/shm".to_string()]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|root| fs::symlink_metadata(root).is_ok_and(|st| st.file_type().is_dir() && st.uid() == uid))
-            .unwrap_or_else(std::env::temp_dir);
-        let dir = loop {
-            let dir = base.join(format!("fleet-secret-{}", random_hex(4)));
-            match fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => break dir,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        };
-        let key = KeyFile { path: dir.join("value"), dir };
-        // fail-open-allow: an exclusive create in a fresh private dir; the error propagates.
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&key.path)?;
-        file.write_all(value)?;
-        Ok(key)
-    }
-}
-
-impl Drop for KeyFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
-/// Decrements `RUNNING` on every way out of a launched run.
-struct Running;
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        RUNNING.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// `Verb.answer`'s run half after the binding: the `tool_secrets.max_running` bound, then TOOL launched in the caller's
-/// cwd with exactly PATH (`tool_secrets.run_path`), `LANG=C.UTF-8`, NAME=<value> and NAME_FILE=<a 0600 key file holding
-/// it>, the caller's stdin, its group killed past `tool_secrets.run_timeout_s` (exit 124); a signal N is exit 128+N.
-/// The answer is the tool's exit code, and its output only where the binding says `redacted` (the value redacted in
-/// five encodings, at most `tool_secrets.output_bytes`). The key file is gone when this returns.
-pub fn launch_bound(run: &BoundRun, value: &str, ctx: &Duty14Context) -> CliAnswer {
-    let Some(caller) = ctx.caller.as_ref().filter(|c| c.is_object()) else {
-        return refused("fleet secrets run: no attested caller; every secrets word needs one", 1);
-    };
-    let call = Call { caller, conf: Conf::read(ctx), ctx };
-    let (reference, tool, name) = (run.reference, run.tool, run.name);
-    let Some(cwd) = ctx.cwd.as_ref().filter(|c| c.is_absolute() && c.is_dir()) else {
-        return refused("fleet secrets run: secret_cwd_invalid (run it from a directory fleetd can see)", 1);
-    };
-    let limits = match call.conf.limits() {
-        Ok(limits) => limits,
-        Err(Refuse(why)) => return refused(&format!("fleet secrets run: {why}"), 1),
-    };
-    let row = |verdict: &str| {
-        vec![("op", json!("run")), ("reference", json!(reference)), ("tool", json!(tool)), ("verdict", json!(verdict))]
-    };
-    if RUNNING.fetch_add(1, Ordering::SeqCst) >= limits.max_running {
-        RUNNING.fetch_sub(1, Ordering::SeqCst);
-        call.record(&row("secret_busy"));
-        return refused(&format!("fleet secrets run: secret_busy ({} runs already; {MAX_RUNNING_KEY})", limits.max_running), 1);
-    }
-    let running = Running;
-    let body = ctx.stdin.as_str();
-    let ran = KeyFile::new(value.as_bytes()).and_then(|key| {
-        let mut cmd = Command::new(tool);
-        cmd.args(run.args)
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", &limits.path)
-            .env("LANG", "C.UTF-8")
-            .env(name, value)
-            .env(format!("{name}{KEY_FILE_SUFFIX}"), &key.path);
-        let timeout = fleetd_infra::time::safe_duration_secs(limits.timeout.min(86_400.0));
-        let got = fleetd_infra::child::bounded(&mut cmd, (!body.is_empty()).then_some(body.as_bytes()), timeout);
-        drop(key);
-        got
-    });
-    drop(running);
-    let ran = match ran {
-        Ok(ran) => ran,
-        Err(e) => {
-            call.record(&row("secret_launch_failed"));
-            return refused(&format!("fleet secrets run: secret_launch_failed ({e})"), 1);
-        }
-    };
-    let timed_out = !ran.finished();
-    let rc = match ran.status {
-        None => 124,
-        Some(status) => status.code().or_else(|| status.signal().map(|n| 128 + n)).unwrap_or(1),
-    };
-    let mut kept = ran.out;
-    kept.extend_from_slice(&ran.err);
-    let size = kept.len();
-    let mut extra = row(if timed_out { "timeout" } else { "ran" });
-    extra.extend([("env", json!(name)), ("output", json!(run.output)), ("rc", json!(rc)), ("bytes", json!(size))]);
-    call.record(&extra);
-    let lines = if run.output == "redacted" {
-        let mut redactor = SecretRedactor::new();
-        redactor.register(name, value);
-        let mut shown = redactor.redact(&String::from_utf8_lossy(&kept)).replace(&format!("[REDACTED:{name}]"), "[secret]");
-        if shown.len() > limits.output_bytes {
-            let mut cut = limits.output_bytes;
-            while !shown.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            shown.truncate(cut);
-        }
-        shown.lines().map(String::from).collect()
-    } else {
-        Vec::new()
-    };
-    let how = if run.output != "redacted" {
-        " (binding output=none: withheld)".to_string()
-    } else if size > limits.output_bytes {
-        format!(" (redacted; first {} shown)", limits.output_bytes)
-    } else {
-        " (redacted)".to_string()
-    };
-    let what = if timed_out { format!("timed out after {}s running", limits.timeout_text) } else { "ran".to_string() };
-    let note = format!(
-        "fleet secrets: {what} {tool} for {reference}: exit {rc}, {size} output bytes{how}; {name} and {name}{KEY_FILE_SUFFIX} handed to the tool, stdin {}",
-        if body.is_empty() { "empty" } else { "handed" }
-    );
-    CliAnswer { lines, notes: vec![note], rc }
 }
 
 /// `fleet secrets list`: each stored reference, never a value; no binding is served (module doc), so each is unbound;

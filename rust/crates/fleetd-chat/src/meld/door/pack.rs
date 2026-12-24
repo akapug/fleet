@@ -146,8 +146,8 @@ fn marker_of(row: &Row) -> Option<String> {
 }
 
 #[derive(Clone)]
-struct Take { i: i64, seat: String, text: String, hold: bool, ts: Option<String>, kind: &'static str }
-struct Owner { i: i64, seat: String, text: String, ts: Option<String> }
+struct Take { i: i64, row_id: Option<String>, seat: String, text: String, hold: bool, ts: Option<String>, kind: &'static str }
+struct Owner { i: i64, row_id: Option<String>, seat: String, text: String, ts: Option<String>, daemon_origin: bool }
 struct Bound { i: i64, tip: Option<String> }
 struct Gathered {
     seed: String, seed_i: i64, parties: Vec<String>, blind: bool, revealed: bool,
@@ -248,9 +248,13 @@ impl Door<'_> {
     fn pack_enabled(&self) -> bool { crate::render::truthy(Some(&self.pack_setting(SETTING_ON))) }
 
     /// `_is_owner_row`: a row the owner wrote, or one a seat marked as his words.
+    /// Only genuine owner origins (`web`, `tui`, `telegram`, `approved-window`) count — never
+    /// daemon rows like `origin: "fleetd"` (`ask-close`, `auto-meld`, `meetings`).
     fn owner_row(&self, row: &Row, body: &str, markers: &[Regex]) -> bool {
         let from = rows_text(row, "from").trim().to_lowercase();
-        crate::render::truthy(row.get("origin"))
+        row.get("origin")
+            .and_then(Value::as_str)
+            .is_some_and(crate::needs_act::owner_message_origin)
             || (!from.is_empty() && (from == OWNER || self.poster.owner_names().contains(&from)))
             || markers.iter().any(|m| m.is_match(body))
     }
@@ -266,7 +270,7 @@ impl Door<'_> {
     /// `_diagnoses` (the pack's): each party's newest blind-room diagnosis row at `epoch`, its stored text whole.
     fn pack_diagnoses(&self, room: &str, epoch: i64, parties: &[String], pending: &[Row]) -> Vec<Take> {
         let make = |seat: &str, r: &Row| Take {
-            i: -1, seat: seat.to_string(), text: rows_text(r, "text"), hold: false,
+            i: -1, row_id: rstr(r, "id").map(str::to_string), seat: seat.to_string(), text: rows_text(r, "text"), hold: false,
             ts: rstr(r, "ts").map(str::to_string), kind: "diagnosis",
         };
         let mut out = Vec::new();
@@ -309,12 +313,17 @@ impl Door<'_> {
             }
             if from == converge::SENDER || ready_stamp(&text).is_some() || text.contains("[MELD-INVITE e:") || converge::is_sealed(&text, epoch) { continue; }
             let ts = rstr(row, "ts").map(str::to_string);
+            let row_id = rstr(row, "id").map(str::to_string);
             if self.owner_row(row, strip_prefix(&text), &markers) {
-                owner.push(Owner { i, seat: from, text: strip_door(&text), ts });
+                let daemon_origin = row
+                    .get("origin")
+                    .and_then(Value::as_str)
+                    .is_some_and(|o| !crate::needs_act::owner_message_origin(o));
+                owner.push(Owner { i, row_id, seat: from, text: strip_door(&text), ts, daemon_origin });
                 continue;
             }
             let hold = rstr(row, "meld_marker") == Some("HOLD") || text.trim_end().ends_with("[HOLD]");
-            takes.push(Take { i, seat: from.clone(), text: strip_door(&text), hold, ts, kind: "take" });
+            takes.push(Take { i, row_id, seat: from.clone(), text: strip_door(&text), hold, ts, kind: "take" });
             if let Some(tip) = posts_tip(&text, marker_of(row).as_deref()) {
                 if low.contains(&cf(&from)) && seen_tips.insert(tip.clone()) { bounds.push(Bound { i, tip: Some(tip) }); }
             }
@@ -562,6 +571,331 @@ impl Door<'_> {
             }
         }
     }
+
+    /// Gather all insights/cases from a converge or hunt meld epoch (including optional
+    /// `closing_row`), merge any existing disk `--place`/`--refuse` dispositions for cases that are
+    /// still `open` in chat rows, write the canonical JSONL cases file atomically under
+    /// `<global_dir>/meld-cases/`, and return the disk-read [`cases::OwnerSummary`]. Returns
+    /// `Ok(None)` when the epoch contains no typed `CASE:` lines, `CONTEST: finding` lines, or
+    /// genuine owner rows.
+    pub(super) fn write_close_cases(
+        &self,
+        room: &str,
+        epoch: i64,
+        rows: &[Row],
+        closing_row: Option<&Row>,
+        explicit_project: Option<&str>,
+    ) -> Result<Option<cases::OwnerSummary>, String> {
+        let pending = closing_row.map(std::slice::from_ref).unwrap_or(&[]);
+        let got = self
+            .gather(room, rows, epoch, pending)
+            .map_err(|u| u.0)?;
+        let default_project = explicit_project
+            .or(self.poster.me.project_id.as_deref())
+            .filter(|p| !p.trim().is_empty())
+            .map(str::to_string);
+
+        struct RawRow<'a> {
+            i: i64,
+            is_owner: bool,
+            daemon_origin: bool,
+            row_id: Option<&'a str>,
+            text: &'a str,
+        }
+        let mut all_rows: Vec<RawRow<'_>> = got
+            .takes
+            .iter()
+            .map(|t| RawRow { i: t.i, is_owner: false, daemon_origin: false, row_id: t.row_id.as_deref(), text: &t.text })
+            .chain(got.owner.iter().map(|o| RawRow {
+                i: o.i,
+                is_owner: true,
+                daemon_origin: o.daemon_origin,
+                row_id: o.row_id.as_deref(),
+                text: &o.text,
+            }))
+            .collect();
+        all_rows.sort_by_key(|r| r.i);
+
+        let mut ordered: Vec<cases::CaseLine> = Vec::new();
+        let mut by_id: BTreeMap<String, usize> = BTreeMap::new();
+        let mut plain_owner_rows: Vec<(i64, String, String)> = Vec::new();
+
+        for row in &all_rows {
+            let src = row
+                .row_id
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("row:{}", row.i));
+            let parsed = cases::extract_case_lines_with_owner_default(row.text, row.is_owner && !row.daemon_origin)?;
+            if row.is_owner && !row.daemon_origin && parsed.is_empty() {
+                let body = strip_prefix(row.text).trim();
+                if !body.is_empty() && !is_prior_asks(body) {
+                    plain_owner_rows.push((row.i, src.clone(), body.to_string()));
+                }
+            }
+            for mut case in parsed {
+                case.room = Some(room.to_string());
+                case.epoch = Some(epoch);
+                if case.plan_rev.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    case.plan_rev = Some(format!("e{epoch}"));
+                }
+                if case.project.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    case.project = default_project.clone();
+                }
+                if case.source_row.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    case.source_row = Some(src.clone());
+                }
+                if let Some(&idx) = by_id.get(&case.id) {
+                    let prev_owner = ordered[idx].owner_point;
+                    let prev_project = ordered[idx].project.clone();
+                    case.owner_point = prev_owner || case.owner_point;
+                    if case.project.is_none() {
+                        case.project = prev_project;
+                    }
+                    ordered[idx] = case;
+                } else {
+                    by_id.insert(case.id.clone(), ordered.len());
+                    ordered.push(case);
+                }
+            }
+            if !row.is_owner {
+                for fact in converge::contest_lines(row.text).unwrap_or_default() {
+                    if mstr(&fact, "kind") != Some("finding") {
+                        continue;
+                    }
+                    let (Some(id), Some(text)) = (mstr(&fact, "id"), mstr(&fact, "text")) else {
+                        continue;
+                    };
+                    if by_id.contains_key(id) {
+                        continue;
+                    }
+                    let case = cases::CaseLine {
+                        id: id.to_string(),
+                        insight: text.to_string(),
+                        part: "unassigned".to_string(),
+                        owner_point: false,
+                        state: cases::CaseState::Open,
+                        placed_at: None,
+                        refused_why: None,
+                        guard: None,
+                        project: default_project.clone(),
+                        room: Some(room.to_string()),
+                        epoch: Some(epoch),
+                        plan_rev: Some(format!("e{epoch}")),
+                        source_row: Some(src.clone()),
+                    };
+                    by_id.insert(case.id.clone(), ordered.len());
+                    ordered.push(case);
+                }
+            }
+        }
+
+        let any_explicit_owner_case = ordered.iter().any(|c| c.owner_point);
+        for (i, src, body) in plain_owner_rows {
+            let referenced = ordered
+                .iter()
+                .any(|c| c.source_row.as_deref() == Some(src.as_str()));
+            if referenced || any_explicit_owner_case {
+                continue;
+            }
+            let id = format!("owner-row-{i}");
+            if by_id.contains_key(&id) {
+                continue;
+            }
+            let case = cases::CaseLine {
+                id: id.clone(),
+                insight: body,
+                part: "unassigned".to_string(),
+                owner_point: true,
+                state: cases::CaseState::Open,
+                placed_at: None,
+                refused_why: None,
+                guard: None,
+                project: default_project.clone(),
+                room: Some(room.to_string()),
+                epoch: Some(epoch),
+                plan_rev: Some(format!("e{epoch}")),
+                source_row: Some(src),
+            };
+            by_id.insert(id, ordered.len());
+            ordered.push(case);
+        }
+
+        if ordered.is_empty() {
+            return Ok(None);
+        }
+        let path = cases::cases_path(&self.store.global_dir, room, epoch);
+        // Preserve existing disk-recorded `--place` / `--refuse` dispositions when a subsequent
+        // seat closes a multi-seat meld or runs `cases --build`. Fails closed if the existing file
+        // is unreadable, symlinked, or malformed rather than silently overwriting it.
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot stat existing cases file {}: {e}", path.display())),
+            Ok(_) => {
+                let existing = cases::parse_cases_file(&path)?;
+                let prev_by_id: BTreeMap<&str, &cases::CaseLine> =
+                    existing.iter().map(|c| (c.id.as_str(), c)).collect();
+                for case in &mut ordered {
+                    if case.state != cases::CaseState::Open {
+                        continue;
+                    }
+                    let Some(prev) = prev_by_id.get(case.id.as_str()) else {
+                        continue;
+                    };
+                    match prev.state {
+                        cases::CaseState::Placed
+                            if prev.placed_at.as_deref().is_some_and(|s| !s.trim().is_empty()) =>
+                        {
+                            case.state = cases::CaseState::Placed;
+                            case.placed_at = prev.placed_at.clone();
+                            case.refused_why = None;
+                        }
+                        cases::CaseState::Refused
+                            if prev.refused_why.as_deref().is_some_and(|s| !s.trim().is_empty()) =>
+                        {
+                            case.state = cases::CaseState::Refused;
+                            case.refused_why = prev.refused_why.clone();
+                            case.placed_at = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        cases::write_cases_file(&path, &ordered)?;
+        cases::owner_list(&path).map(Some)
+    }
+
+    /// `cases (<room[@epoch]> | --file PATH | --project PROJECT) [--build] [--part PART]
+    ///        [--place ID --at WHERE | --refuse ID --why REASON] [--json]`:
+    /// Read the owner list directly from disk (never cached/told), build/refresh a room's cases
+    /// file on demand (`--build`), or update one case's placement/refusal.
+    pub(super) fn cases_verb(&self, args: Vec<String>) -> R<Answer> {
+        let usage = || self.refuse("cases_usage", &[kv("via", &self.via)]);
+        let mut rest = args[1..].to_vec();
+        let json_out = switch(&mut rest, "--json");
+        let build = switch(&mut rest, "--build");
+        let file = flag(&mut rest, "--file");
+        let project = flag(&mut rest, "--project");
+        let part = flag(&mut rest, "--part");
+        let place_id = flag(&mut rest, "--place");
+        let place_at = flag(&mut rest, "--at");
+        let refuse_id = flag(&mut rest, "--refuse");
+        let refuse_why = flag(&mut rest, "--why");
+
+        if place_id.is_some() && refuse_id.is_some() {
+            return Err(usage());
+        }
+        if (place_id.is_some() != place_at.is_some()) || (refuse_id.is_some() != refuse_why.is_some()) {
+            return Err(usage());
+        }
+        if (place_id.is_some() || refuse_id.is_some()) && part.is_some() {
+            return Err(usage());
+        }
+        if build && (file.is_some() || project.is_some() || part.is_some() || place_id.is_some() || refuse_id.is_some()) {
+            return Err(usage());
+        }
+        let target_sources = usize::from(file.is_some()) + usize::from(project.is_some()) + usize::from(!rest.is_empty());
+        if target_sources != 1 || rest.len() > 1 || rest.first().is_some_and(|r| r.is_empty() || r.starts_with("--")) {
+            return Err(usage());
+        }
+
+        if build {
+            let (room_name, want_epoch) = room_ref(&rest[0], &self.via)?;
+            if !agreement::is_valid_room(&room_name) {
+                return Err(refused(format!("fleet chat {}: invalid room name {room_name:?}", self.via)));
+            }
+            let room = Room::read(self.store, &room_name)?;
+            let epoch = match want_epoch {
+                Some(e) => {
+                    room.named_seed(&room_name, e, &self.via)?;
+                    e
+                }
+                None => room
+                    .seed(None, false)
+                    .0
+                    .ok_or_else(|| self.refuse("no_seed", &[kv("room", &room_name)]))?,
+            };
+            return match self.write_close_cases(&room_name, epoch, &room.rows, None, None) {
+                Ok(Some(summary)) => self.render_cases_summary(&summary, json_out),
+                Ok(None) => Err(self.refuse("cases_empty", &[kv("room", &room_name), kv("epoch", epoch)])),
+                Err(why) => Err(refused(format!("fleet chat {}: {why}", self.via))),
+            };
+        }
+
+        let path = if let Some(file_path) = file {
+            std::path::PathBuf::from(file_path)
+        } else if let Some(proj) = project {
+            let found = cases::find_project_cases(&self.store.global_dir, &proj)
+                .map_err(|why| refused(format!("fleet chat {}: {why}", self.via)))?;
+            found.into_iter().next().ok_or_else(|| {
+                refused(format!("fleet chat {}: no cases file found for project {proj:?}", self.via))
+            })?
+        } else {
+            let (room_name, epoch) = room_ref(&rest[0], &self.via)?;
+            if !agreement::is_valid_room(&room_name) {
+                return Err(refused(format!("fleet chat {}: invalid room name {room_name:?}", self.via)));
+            }
+            match epoch {
+                Some(e) => cases::cases_path(&self.store.global_dir, &room_name, e),
+                None => cases::latest_cases_path(&self.store.global_dir, &room_name)
+                    .map_err(|why| refused(format!("fleet chat {}: {why}", self.via)))?,
+            }
+        };
+
+        if let (Some(id), Some(at)) = (place_id, place_at) {
+            let summary = cases::place_case(&path, &id, &at)
+                .map_err(|why| refused(format!("fleet chat {}: {why}", self.via)))?;
+            return self.render_cases_summary(&summary, json_out);
+        }
+        if let (Some(id), Some(why_text)) = (refuse_id, refuse_why) {
+            let summary = cases::refuse_case(&path, &id, &why_text)
+                .map_err(|why| refused(format!("fleet chat {}: {why}", self.via)))?;
+            return self.render_cases_summary(&summary, json_out);
+        }
+        if let Some(part_name) = part {
+            let open = cases::open_cases_for_part(&path, &part_name)
+                .map_err(|why| refused(format!("fleet chat {}: {why}", self.via)))?;
+            if json_out {
+                let doc = json!({
+                    "path": path.to_string_lossy(),
+                    "part": part_name,
+                    "open_count": open.len(),
+                    "open_cases": open,
+                });
+                return Ok(said_lines(vec![doc.to_string()]));
+            }
+            let mut lines = vec![format!(
+                "PLAN CASES PART {part_name} (from {}): open={}",
+                path.display(),
+                open.len()
+            )];
+            for item in &open {
+                lines.push(format!("  - [{}] {}: {}", item.id, item.insight, item.reasons.join("; ")));
+            }
+            return Ok(said_lines(lines));
+        }
+        let summary = cases::owner_list(&path)
+            .map_err(|why| refused(format!("fleet chat {}: {why}", self.via)))?;
+        self.render_cases_summary(&summary, json_out)
+    }
+
+    fn render_cases_summary(&self, summary: &cases::OwnerSummary, json_out: bool) -> R<Answer> {
+        if json_out {
+            let encoded = serde_json::to_string(summary)
+                .map_err(|e| refused(format!("fleet chat {}: failed to serialize summary: {e}", self.via)))?;
+            return Ok(said_lines(vec![encoded]));
+        }
+        Ok(said_lines(summary.render().lines().map(str::to_string).collect()))
+    }
+}
+
+/// True when a row is a `PRIOR ASKS` search dump (useful context in a round pack, never a
+/// planning-session owner point for `meld-cases`).
+fn is_prior_asks(body: &str) -> bool {
+    body.trim_start().strip_prefix("PRIOR ASKS").is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with(':')
+    })
 }
 
 /// One citation of a span: (first line, last line, the citing row's index, its seat).
@@ -626,7 +960,7 @@ mod tests {
             });
         let review = |_: &str, _: &[String]| BTreeMap::new();
         let door = Door { store: &store, poster: &poster, seat: "tester".into(), via: "meld".into(), client: json!({}), session: None, review: &review };
-        let take = Take { i: 1, seat: "tester".into(), text: "see src/a.rs:1".into(), hold: false, ts: None, kind: "take" };
+        let take = Take { i: 1, row_id: None, seat: "tester".into(), text: "see src/a.rs:1".into(), hold: false, ts: None, kind: "take" };
         let (spans, unread) = door.spans(&[take], "", &|_| (Some("feature/aééé".into()), String::new()), 2, 10);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(spans.is_empty());

@@ -8,7 +8,6 @@ use crate::fleetdrain as fd;
 use crate::wake::rest::RestRecord;
 use crate::wake::Reader;
 use fleetd_infra::duty::{Call, CliAnswer};
-use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
@@ -151,10 +150,6 @@ fn listing_failed(census: &crate::census::Census) -> bool {
 /// Non-negative floor for sleep durations passed to `safe_duration_secs`.
 const SLEEP_FLOOR_S: f64 = 0.0;
 
-fn now_unix() -> f64 {
-    UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0)
-}
-
 fn serve_status(duty: &crate::duty::SeatsDuty, verb: &str, json_mode: bool) -> CliAnswer {
     match fd::read_latest(duty.global()) {
         Reader::Read(m) => {
@@ -228,7 +223,7 @@ fn serve_drain(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[S
         Some(b) => b.trim().to_owned(),
         None => "whole-fleet drain".to_owned(),
     };
-    let now = now_unix();
+    let now = crate::record::now_epoch();
     let until = match until_word {
         Some(word) => match crate::lifecycle::parse_until(&word, now) {
             (Some(ts), None) => Some(ts),
@@ -251,7 +246,7 @@ fn serve_drain(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[S
         Err(why) => return CliAnswer::refuse(1, format!("{label}: {why}")),
     };
     let by = call.and_then(|c| c.caller_text("name")).unwrap_or("owner").to_owned();
-    let ports = DutyDrainPorts { duty, by: by.clone() };
+    let ports = DutyDrainPorts { duty, by: by.clone(), one: OneRead::over(duty), dry };
     let req = fd::DrainRequest { by, because, until, scope, dry };
     match fd::drain(&ports, duty.global(), &req, &cfg) {
         Ok(manifest) => {
@@ -340,6 +335,39 @@ fn serve_wake(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[St
 struct DutyDrainPorts<'a> {
     duty: &'a crate::duty::SeatsDuty,
     by: String,
+    one: OneRead,
+    /// A dry run stops nothing, so [`OneRead`] answers all of it.
+    dry: bool,
+}
+
+/// Every seat's state from one process walk and one pass over the shared files. A drain asked each seat alone (a walk, the
+/// beacon index and the pane list again for every one): 158 seats, most of them long gone, cost 38 CPU seconds and passed
+/// the front's 30 s handler deadline, so a drain could not even be rehearsed.
+struct OneRead {
+    census: crate::census::Census,
+    states: std::cell::RefCell<BTreeMap<String, Result<String, String>>>,
+}
+
+impl OneRead {
+    fn over(duty: &crate::duty::SeatsDuty) -> Self {
+        let seats: Vec<String> = duty.records().map(|r| r.into_keys().collect()).unwrap_or_default();
+        let census = duty.walk_census();
+        let states = duty.verdicts_with_census(&seats, &census, duty.proc_root());
+        Self { census, states: std::cell::RefCell::new(states) }
+    }
+}
+
+fn seat_state(word: &str) -> fd::SeatState {
+    let dead = matches!(
+        word,
+        crate::state::ASLEEP | crate::state::SAVED_ONLY | crate::state::CRASHED | crate::state::GONE | crate::state::RETIRED
+    );
+    fd::SeatState {
+        state: word.to_owned(),
+        live: !dead,
+        busy: matches!(word, crate::state::WORKING | crate::state::FROZEN | crate::state::STUCK),
+        retired: word == crate::state::RETIRED,
+    }
 }
 
 impl fd::DrainPorts for DutyDrainPorts<'_> {
@@ -348,14 +376,20 @@ impl fd::DrainPorts for DutyDrainPorts<'_> {
     }
 
     fn state(&self, seat: &str) -> Result<fd::SeatState, String> {
+        if self.dry {
+            let read = self.one.states.borrow().get(seat).cloned();
+            return read.unwrap_or_else(|| Err("no seat record".to_owned())).map(|word| seat_state(&word));
+        }
+        // Live: the one read answers a seat with no process, once. A seat that runs, and every later look (the one right
+        // before a stop above all), is read fresh, since a turn may have started meanwhile.
+        if let Some(Ok(word)) = self.one.states.borrow_mut().remove(seat) {
+            let read = seat_state(&word);
+            if !read.live {
+                return Ok(read);
+            }
+        }
         let (v, _) = self.duty.verdict_with_fresh_panes(seat)?;
-        let busy = matches!(v.state, crate::state::WORKING | crate::state::FROZEN | crate::state::STUCK);
-        let retired = v.state == crate::state::RETIRED;
-        let dead = matches!(
-            v.state,
-            crate::state::ASLEEP | crate::state::SAVED_ONLY | crate::state::CRASHED | crate::state::GONE | crate::state::RETIRED
-        );
-        Ok(fd::SeatState { state: v.state.to_owned(), live: !dead, busy, retired })
+        Ok(seat_state(v.state))
     }
 
     fn rest(&self, seat: &str) -> Reader<RestRecord> {
@@ -363,7 +397,7 @@ impl fd::DrainPorts for DutyDrainPorts<'_> {
     }
 
     fn mark_rest(&self, seat: &str, because: &str, until: Option<f64>, epoch: &str) -> Result<RestRecord, String> {
-        let at = now_unix();
+        let at = crate::record::now_epoch();
         let mut extra = Map::new();
         extra.insert(fd::DRAIN_REST_FIELD.into(), json!({"epoch": epoch}));
         let rec = crate::wake::rest::mark_with(self.duty.global(), seat, because, &self.by, "integrator", until, at, extra)?;
@@ -372,8 +406,14 @@ impl fd::DrainPorts for DutyDrainPorts<'_> {
     }
 
     fn is_live(&self, seat: &str, record: &Map<String, Value>) -> Option<bool> {
-        let census = self.duty.walk_census();
-        match crate::wake::relaunch::process_gone(seat, record, &census, self.duty.proc_root()) {
+        let walked;
+        let census = if self.dry {
+            &self.one.census
+        } else {
+            walked = self.duty.walk_census();
+            &walked
+        };
+        match crate::wake::relaunch::process_gone(seat, record, census, self.duty.proc_root()) {
             crate::wake::relaunch::ProcessGone::Live => Some(true),
             crate::wake::relaunch::ProcessGone::Gone => Some(false),
             crate::wake::relaunch::ProcessGone::Unknown => None,
@@ -389,7 +429,7 @@ impl fd::DrainPorts for DutyDrainPorts<'_> {
     }
 
     fn now(&self) -> f64 {
-        now_unix()
+        crate::record::now_epoch()
     }
 
     fn sleep(&self, seconds: f64) {
@@ -408,14 +448,14 @@ impl fd::WakePorts for DutyWakePorts<'_> {
     }
 
     fn mark_rest(&self, seat: &str, because: &str, until: Option<f64>) -> Result<RestRecord, String> {
-        let at = now_unix();
+        let at = crate::record::now_epoch();
         let rec = crate::wake::rest::mark_with(self.duty.global(), seat, because, &self.by, "integrator", until, at, Map::new())?;
         let _ = crate::notes::leave_rest(self.duty.global(), seat, &self.by, because, at);
         Ok(rec)
     }
 
     fn end_rest(&self, seat: &str, because: &str) -> Result<(), String> {
-        self.duty.rest_end(seat, &self.by, "integrator", Some(because), now_unix())?;
+        self.duty.rest_end(seat, &self.by, "integrator", Some(because), crate::record::now_epoch())?;
         let _ = crate::notes::forget_rest(self.duty.global(), seat);
         Ok(())
     }
@@ -459,7 +499,7 @@ impl fd::WakePorts for DutyWakePorts<'_> {
         }
         if !idle {
             let proc = crate::census::RealProc { root: self.duty.proc_root().to_path_buf() };
-            match crate::census::seat_waiter_with_lazy_options(&proc, seat, || self.duty.walk_options()) {
+            match crate::census::seat_waiter_with_lazy_options(&proc, Some(self.duty.global()), seat, || self.duty.walk_options()) {
                 Ok(Some(_)) => {}
                 Ok(None) => return Err(format!("{seat}: its chat waiter is not armed (census seat_waiter)")),
                 Err(e) => return Err(format!("{seat}: whether its chat waiter is armed is UNKNOWN ({e})")),
@@ -469,7 +509,7 @@ impl fd::WakePorts for DutyWakePorts<'_> {
     }
 
     fn now(&self) -> f64 {
-        now_unix()
+        crate::record::now_epoch()
     }
 
     fn sleep(&self, seconds: f64) {

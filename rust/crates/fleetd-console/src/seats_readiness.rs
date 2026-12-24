@@ -14,7 +14,6 @@ use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_UPSTREAM_FRESH_S: f64 = 2400.0;
 const FUTURE_CLOCK_SLACK_S: f64 = 60.0;
@@ -35,11 +34,7 @@ const IN_FLIGHT: &[&str] = &[
     "fleet-shared-ff.UNKNOWN.json",
 ];
 
-fn now_s() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
-}
+use fleetd_infra::time::now_epoch as now_s;
 
 fn st_in(s: &str, list: &[&str]) -> bool {
     list.iter().any(|&x| x.eq_ignore_ascii_case(s))
@@ -255,7 +250,7 @@ fn families_signal(global_dir: &Path, cfg: &SettingsView<'_>, now: f64) -> (&'st
 }
 
 fn own_release_home_repo() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = fleetd_infra::proc::own_exe().ok()?;
     if exe.file_name().and_then(OsStr::to_str) != Some("fleetd") {
         return None;
     }
@@ -718,6 +713,10 @@ pub(crate) fn enrich_readiness(
             down_i += 1;
             continue;
         }
+        // A seat on another computer is not this box's to prove up.
+        if st == fleetd_seats::state::ELSEWHERE {
+            continue;
+        }
         owed += 1;
         if st_in(&st, &["unknown", "gone", "cut off", "crashed"]) {
             if st_in(&st, &["cut off", "crashed"]) {
@@ -794,7 +793,7 @@ pub(crate) fn enrich_readiness(
 #[cfg(all(test, target_os = "linux"))]
 mod readiness_cache_tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn thread_rchar() -> u64 {
         fleetd_infra::proc::thread_read_bytes().expect("/proc/thread-self/io readable")

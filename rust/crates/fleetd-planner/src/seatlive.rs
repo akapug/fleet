@@ -21,6 +21,7 @@
 //! memo removed.
 
 use serde_json::{json, Map, Value};
+use crate::census::LiveSplit;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -118,6 +119,10 @@ pub trait Readers: Send + Sync {
     fn now(&self) -> f64;
     /// `stopguard.slots_memo_s` and `stopguard.spawn_recount_s`.
     fn number(&self, key: &str) -> f64;
+    /// How many times a seat's width its working and parked helpers may reach together (`ceilings::parked_x`).
+    fn parked_x(&self) -> f64 {
+        1.0
+    }
     /// Where the memos are.
     fn state_dir(&self) -> PathBuf;
     fn sessions_dir(&self) -> PathBuf {
@@ -129,8 +134,13 @@ pub trait Readers: Send + Sync {
     /// The seat's project and provider word, as its memo says them.
     fn project(&self, seat: &str) -> Value;
     fn provider(&self, seat: &str) -> Value;
-    /// The session's live subagents (the spawn door's count), or None when it did not read.
-    fn count(&self, payload: &Map<String, Value>, now: f64) -> Option<i64>;
+    /// The session's live subagents (the spawn door's count), how many of them only wait for a machine and which have
+    /// reported, or None when it did not read.
+    fn count(&self, payload: &Map<String, Value>, now: f64) -> Option<LiveSplit>;
+    /// The helpers fleet itself runs for the seat (`Resident::helpers`), or None when it did not read.
+    fn helpers(&self, _seat: &str) -> Option<i64> {
+        Some(0)
+    }
     /// The start ticks of `pid`, or None when it is gone or does not read.
     fn start_of(&self, pid: i64) -> Option<String>;
     /// The register's records, or why they did not read.
@@ -193,6 +203,14 @@ struct Seat {
     census_payload: Option<Value>,
     harness: Option<Harness>,
     running: Option<i64>,
+    /// How many of `running` fleet itself started for the seat (`Resident::helpers`).
+    helpers: i64,
+    /// How many of `running` only wait for a machine; None where the count does not say.
+    waiting: Option<i64>,
+    /// Those that have reported and still count as open though nothing of their own runs.
+    reported: Vec<Value>,
+    /// The background tasks that have printed nothing for `subagent_cap.quiet_task_s`.
+    quiet: Vec<Value>,
     doc: Option<Value>,
     written: f64,
     recounts: VecDeque<f64>,
@@ -217,6 +235,11 @@ impl Seat {
     }
     fn own_unread(&self) -> bool {
         self.agy.is_some() && self.agy == self.harness && self.own().is_none()
+    }
+    /// Whether `doc` says the count last taken.
+    fn same_count(&self, doc: &Value) -> bool {
+        doc["running"] == json!(self.running) && doc["helpers"].as_i64().unwrap_or(0) == self.helpers && doc["waiting"] == json!(self.waiting) && doc["reported"] == json!(self.reported)
+            && doc["quiet"].as_array().map(Vec::as_slice).unwrap_or_default() == self.quiet
     }
     fn is_devin(&self) -> bool {
         matches!(self.devin, Some(Some(_)))
@@ -405,6 +428,24 @@ impl<R: Readers> SeatLive<R> {
         }
         let now = self.readers.now();
         let seat = self.seat_now(&n.seat, now);
+        if n.payload.contains_key("_fleet_helper") {
+            // A headless helper of the seat fired it: its session is not the seat's. Counted here it would stand in for the
+            // seat's own lanes, and its end would drop the seat's memo. The process is still filed with its session, and
+            // the helper itself is counted beside them (`recount`): at its start, and once its process has ended.
+            if n.event == "SessionStart" {
+                self.file_session(&seat, &mut Seat::default(), n.harness.as_ref(), n.payload.get("session_id").and_then(Value::as_str));
+            }
+            let mut seats = self.seats.lock().unwrap_or_else(|p| p.into_inner());
+            match (n.event.as_str(), seats.get_mut(&seat)) {
+                ("SessionStart", Some(rec)) => {
+                    self.recount(&seat, rec, now);
+                    self.write_slots(&seat, rec, now, true, false);
+                }
+                ("SessionEnd", Some(rec)) => rec.recounts.push_back(now + self.readers.number("stopguard.spawn_recount_s")),
+                _ => {}
+            }
+            return;
+        }
         let mut seats = self.seats.lock().unwrap_or_else(|p| p.into_inner());
         let rec = seats.entry(seat.clone()).or_default();
         if n.harness.is_some() {
@@ -550,7 +591,21 @@ impl<R: Readers> SeatLive<R> {
         self.recount_with_rows(seat, rec, now, &mut None);
     }
 
+    /// The seat's lanes in use: its own live subagents, and the helpers fleet runs for it. Either unread is UNKNOWN.
     fn recount_with_rows(
+        &self,
+        seat: &str,
+        rec: &mut Seat,
+        now: f64,
+        tick_rows: &mut Option<BTreeMap<String, Vec<Value>>>,
+    ) {
+        self.recount_own(seat, rec, now, tick_rows);
+        let helpers = rec.running.and_then(|_| self.readers.helpers(seat));
+        rec.running = rec.running.zip(helpers).map(|(own, helpers)| own + helpers);
+        rec.helpers = helpers.unwrap_or(0);
+    }
+
+    fn recount_own(
         &self,
         seat: &str,
         rec: &mut Seat,
@@ -562,7 +617,10 @@ impl<R: Readers> SeatLive<R> {
             rec.tried = now;
         }
         if let Some(Some((store, worktree))) = rec.devin.clone() {
-            // A Devin seat's lanes are its store's, bound to its one live process's start and its own worktree.
+            // A Devin seat's lanes are its store's, bound to its one live process's start and its own worktree; its count
+            // says nothing of waits or reports, so a record that resolved to Devin after a transcript count must not keep
+            // that count's parked helpers and reported rows on the memo.
+            (rec.waiting, rec.reported, rec.quiet) = (None, Vec::new(), Vec::new());
             let since = rec.harness.as_ref().and_then(|h| self.devin_since_with_rows(seat, h, tick_rows));
             let worktree = worktree.as_deref().filter(|w| w.starts_with('/'));
             let (Some(since), Some(worktree)) = (since, worktree) else {
@@ -612,7 +670,9 @@ impl<R: Readers> SeatLive<R> {
             rec.devin_cache = None;
             return;
         }
-        rec.running = if rec.own_unread() { None } else { rec.payload.as_ref().and_then(|p| self.readers.count(p, now)) };
+        let got = if rec.own_unread() { None } else { rec.payload.as_ref().and_then(|p| self.readers.count(p, now)) };
+        (rec.running, rec.waiting) = (got.as_ref().map(|n| n.live), got.as_ref().map(|n| n.waiting));
+        (rec.reported, rec.quiet) = got.map(|n| (n.reported, n.quiet)).unwrap_or_default();
     }
 
     /// Check both identities after reading the ancestry and epoch: either PID may have been reused since the hook or
@@ -662,7 +722,7 @@ impl<R: Readers> SeatLive<R> {
 
     fn write_slots(&self, seat: &str, rec: &mut Seat, now: f64, force: bool, payload_changed: bool) {
         let half = self.half();
-        if !force && !payload_changed && rec.doc.as_ref().is_some_and(|d| d["running"] == json!(rec.running)) && now - rec.written < half {
+        if !force && !payload_changed && rec.doc.as_ref().is_some_and(|d| rec.same_count(d)) && now - rec.written < half {
             return; // nothing an event moved, and not yet due: a plain tool call costs no read at all
         }
         let cap = match self.readers.limit(seat) {
@@ -683,14 +743,20 @@ impl<R: Readers> SeatLive<R> {
         // A recount that moved neither the count nor the cap, on the same session and not yet due, writes nothing and
         // reads no roster.
         if !payload_changed
-            && rec.doc.as_ref().is_some_and(|d| d["running"] == json!(running) && d["effective"] == json!(cap))
+            && rec.doc.as_ref().is_some_and(|d| rec.same_count(d) && d["effective"] == json!(cap))
             && now - rec.written < half
         {
             return;
         }
-        let mut doc = json!({"seat": seat, "free": cap.map(|c| (c - running).max(0)), "running": running, "effective": cap,
+        let mut doc = json!({"seat": seat, "free": crate::ceilings::free_of(cap, Some(running), rec.waiting, self.readers.parked_x()), "running": running, "waiting": rec.waiting, "reported": rec.reported, "effective": cap,
                              "subagents": rec.census_payload, "project": self.readers.project(seat),
                              "family": self.readers.provider(seat), "offers": [], "offers_why": OFFERS_WHY, "by": WRITER});
+        if !rec.quiet.is_empty() {
+            doc["quiet"] = json!(rec.quiet);
+        }
+        if rec.helpers > 0 {
+            doc["helpers"] = json!(rec.helpers);
+        }
         // `since`: when this running count and cap began, carried from the memo on disk across a resident restart.
         let path = memo_path(&self.readers.state_dir(), seat);
         let prior = rec.doc.clone().or_else(|| {
@@ -832,7 +898,8 @@ impl<R: Readers> SeatLive<R> {
         let session = row["session"].as_str().filter(|s| !s.is_empty())?;
         let home = row["home"].as_str().filter(|h| !h.is_empty())?;
         // One transcript reader below every seat reader (fleetd-infra transcript.rs), so adoption and the model column agree.
-        let path = fleetd_infra::transcript::newest_transcript(home, session)?.to_string_lossy().into_owned();
+        // A packed one names no path its process writes: nothing to follow until it writes the plain file again.
+        let path = fleetd_infra::transcript::newest_transcript(home, session).filter(|p| !fleetd_infra::transcript::is_packed(p))?.to_string_lossy().into_owned();
         let mut payload = Map::new();
         payload.insert("session_id".into(), json!(session));
         payload.insert("transcript_path".into(), json!(path));
@@ -887,6 +954,9 @@ impl Readers for Wired {
     fn number(&self, key: &str) -> f64 {
         self.settings().number(key).unwrap_or_default()
     }
+    fn parked_x(&self) -> f64 {
+        crate::ceilings::parked_x(&self.settings())
+    }
     fn words(&self, key: &str) -> Vec<String> {
         self.settings().words(key)
     }
@@ -935,9 +1005,12 @@ impl Readers for Wired {
             Err(_) => "UNKNOWN".to_owned(),
         })
     }
-    fn count(&self, payload: &Map<String, Value>, _now: f64) -> Option<i64> {
+    fn helpers(&self, seat: &str) -> Option<i64> {
+        self.resident.helpers(seat).ok()
+    }
+    fn count(&self, payload: &Map<String, Value>, _now: f64) -> Option<LiveSplit> {
         wired_count_cached(idle_count_cache(), &self.root, payload, || {
-            self.resident.live_count(&Value::Object(payload.clone()))
+            self.resident.live_split(&Value::Object(payload.clone()))
         })
     }
     fn start_of(&self, pid: i64) -> Option<String> {
@@ -1035,24 +1108,24 @@ fn idle_count_stamps(root: &Path, payload: &Map<String, Value>) -> Option<(PathB
     Some((transcript, IdleStamps(stamps)))
 }
 
-fn wired_count_cached(
+fn wired_count_cached<T: Default + PartialEq>(
     cache: &IdleCountCache,
     root: &Path,
     payload: &Map<String, Value>,
-    fetch: impl FnOnce() -> Option<i64>,
-) -> Option<i64> {
+    fetch: impl FnOnce() -> Option<T>,
+) -> Option<T> {
     let before = idle_count_stamps(root, payload);
     if let Some((ref transcript, ref stamps)) = before {
         let key = (root.to_path_buf(), transcript.clone());
         let hit = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) == Some(stamps);
         if hit {
-            return Some(0);
+            return Some(T::default());
         }
     }
     let got = fetch();
     if let Some((transcript, stamps)) = before {
         let key = (root.to_path_buf(), transcript);
-        if got == Some(0) && idle_count_stamps(root, payload).as_ref().is_some_and(|(_, after)| after == &stamps) {
+        if got == Some(T::default()) && idle_count_stamps(root, payload).as_ref().is_some_and(|(_, after)| after == &stamps) {
             let mut held = cache.lock().unwrap_or_else(|p| p.into_inner());
             if held.len() >= IDLE_COUNT_CACHE_MAX && !held.contains_key(&key) {
                 held.clear();
@@ -1216,7 +1289,7 @@ fn run<R: Readers>(
             if periodic {
                 next_tick = now + period();
             }
-            live.tick(!periodic);
+            fleetd_infra::dutyio::fold("planner-seatlive", || live.tick(!periodic));
             continue;
         }
         match rx.recv_timeout(wait_duration(due - now)) {
@@ -1225,6 +1298,7 @@ fn run<R: Readers>(
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
+                fleetd_infra::dutyio::fold("planner-seatlive", || {
                 let generation = live.readers.generation();
                 if generation.is_none() || vendored.as_ref().is_none_or(|(g, _)| Some(*g) != generation) {
                     let set: BTreeSet<String> = live
@@ -1236,6 +1310,7 @@ fn run<R: Readers>(
                 }
                 n.harness = prove(n.harness.as_ref(), vendored.as_ref().map(|(_, v)| v).expect("set above"));
                 live.note(&n);
+                });
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if stop.load(Ordering::Acquire) {
@@ -1246,7 +1321,7 @@ fn run<R: Readers>(
                 if periodic {
                     next_tick = now + period();
                 }
-                live.tick(!periodic);
+                fleetd_infra::dutyio::fold("planner-seatlive", || live.tick(!periodic));
             }
         }
     }
@@ -1281,16 +1356,16 @@ mod tests {
             })
         }
 
-        /// Wait up to 2 s for the worker thread to enter `FakeReaders::count()` and reach `state.gate`
+        /// Wait for the worker thread to enter `FakeReaders::count()` and reach `state.gate`
         /// (caller holds `state.gate`, so `entered > exited` holds iff the worker is paused inside `count()`).
         fn wait_paused_in_count(&self, min_entered: usize) {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let deadline = std::time::Instant::now() + crate::testwait::HANG;
             let (lock, cv) = &self.count_sync;
             let mut sync = lock.lock().unwrap();
             while !(sync.entered >= min_entered && sync.entered > sync.exited) {
                 let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
                     panic!(
-                        "worker did not enter count() within 2 s (entered={}, exited={}, min_entered={min_entered})",
+                        "hung: worker did not enter count() (entered={}, exited={}, min_entered={min_entered})",
                         sync.entered, sync.exited
                     );
                 };
@@ -1326,7 +1401,7 @@ mod tests {
         fn provider(&self, _seat: &str) -> Value {
             json!("claude")
         }
-        fn count(&self, _payload: &Map<String, Value>, _now: f64) -> Option<i64> {
+        fn count(&self, _payload: &Map<String, Value>, _now: f64) -> Option<LiveSplit> {
             {
                 let (lock, cv) = &self.0.count_sync;
                 let mut sync = lock.lock().unwrap();
@@ -1341,7 +1416,7 @@ mod tests {
                 sync.exited += 1;
                 cv.notify_all();
             }
-            Some(1)
+            Some(LiveSplit { live: 1, ..LiveSplit::default() })
         }
         fn start_of(&self, _pid: i64) -> Option<String> {
             self.0.log.lock().unwrap().push("tick");
@@ -1415,13 +1490,9 @@ mod tests {
         drop(hold);
         // After the first note finishes (`log[0] == "count"`), `now >= due` must run `tick` (`log[1] == "tick"`)
         // BEFORE draining any of the queued `SubagentStart` notes.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while state.log.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        crate::testwait::until("the first note and the due tick", || state.log.lock().unwrap().len() >= 2);
         {
             let log = state.log.lock().unwrap();
-            assert!(log.len() >= 2, "expected first note + due tick: {log:?}");
             assert_eq!(log[0], "count", "first note ran: {log:?}");
             assert_eq!(log[1], "tick", "due tick ran before queued notes: {log:?}");
         }
@@ -1463,7 +1534,7 @@ mod tests {
             fn limit(&self, seat: &str) -> Result<Option<i64>, Unread> { self.inner.limit(seat) }
             fn project(&self, seat: &str) -> Value { self.inner.project(seat) }
             fn provider(&self, seat: &str) -> Value { self.inner.provider(seat) }
-            fn count(&self, payload: &Map<String, Value>, now: f64) -> Option<i64> { self.inner.count(payload, now) }
+            fn count(&self, payload: &Map<String, Value>, now: f64) -> Option<LiveSplit> { self.inner.count(payload, now) }
             fn start_of(&self, pid: i64) -> Option<String> { self.inner.start_of(pid) }
             fn members(&self) -> Result<BTreeMap<String, Value>, String> { self.inner.members() }
             fn rows(&self) -> BTreeMap<String, Vec<Value>> { self.inner.rows() }
@@ -1537,10 +1608,10 @@ mod tests {
         fn provider(&self, _seat: &str) -> Value {
             json!("claude")
         }
-        fn count(&self, payload: &Map<String, Value>, _now: f64) -> Option<i64> {
+        fn count(&self, payload: &Map<String, Value>, _now: f64) -> Option<LiveSplit> {
             self.counts.fetch_add(1, Ordering::SeqCst);
             let s2 = payload.get("session_id") == Some(&json!("s2"));
-            (!self.unread).then_some(if s2 { 0 } else { 1 })
+            (!self.unread).then_some(LiveSplit { live: if s2 { 0 } else { 1 }, ..LiveSplit::default() })
         }
         fn start_of(&self, _pid: i64) -> Option<String> {
             Some("100".into())
@@ -1733,7 +1804,7 @@ mod devin_acp_tests {
         fn provider(&self, _seat: &str) -> Value {
             json!("devin")
         }
-        fn count(&self, _payload: &Map<String, Value>, _now: f64) -> Option<i64> {
+        fn count(&self, _payload: &Map<String, Value>, _now: f64) -> Option<LiveSplit> {
             None
         }
         fn start_of(&self, pid: i64) -> Option<String> {

@@ -2,8 +2,8 @@
 use crate::citenote::CitationNotes;
 use crate::names::recipient_matches;
 use crate::render::{
-    ack_runs, cut_line, empty_room_line, field, fmt, is_row_id, run_line, whole, Budget, Index, Line, Prefix, Row,
-    Verifier,
+    ack_runs, cut_line, empty_room_line, field, fmt, is_row_id, run_line, short_line, whole, Budget, Index, Line, Prefix,
+    Row, Verifier, SHORT_CHARS,
 };
 use crate::rows::{read_checked, Checked};
 use crate::settings::Settings;
@@ -21,7 +21,7 @@ fn append_citation_note(line: &mut Line, run: &[(usize, &Row)], cites: &mut Cita
     }
 }
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Instant;
 
@@ -117,10 +117,7 @@ pub fn now_epoch() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// `time.time()`: seconds since the epoch, with the fraction.
-pub fn now_epoch_f64() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
+pub use fleetd_infra::time::now_epoch as now_epoch_f64;
 
 /// ops.py since_secs: seconds back a `--recent` names, a duration with units or an ISO UTC instant.
 fn since_secs(spec: &str, now: i64) -> Option<f64> {
@@ -509,7 +506,7 @@ pub fn home_room(r: &Reader, client: Option<&Value>) -> Result<String, String> {
     if let Some(cwd) = client.and_then(|c| c.get("cwd")).and_then(Value::as_str).filter(|c| !c.is_empty()) {
         return Ok(room_of_inner(r.root, cwd)?.unwrap_or_else(|| "main".into()));
     }
-    let roster = crate::roster::load_roster_doc(r.store);
+    let roster = crate::roster::load_roster_shared(r.store);
     Ok(roster
         .iter()
         .find(|(k, _)| recipient_matches(k, r.seat))
@@ -1189,7 +1186,13 @@ pub fn read_answer(
     let runs = ack_runs(&selected);
     let cwd = std::env::current_dir().ok();
     let mut cites = CitationNotes::new(cwd.as_deref());
+    let owed = reads_short(r, req).then(|| Owed::of(r, &room, &room_path, session));
+    let shortened = std::cell::RefCell::new(BTreeSet::new());
     let render = |run: &[(usize, &Row)]| {
+        if let Some(line) = owed.as_ref().filter(|o| !o.keeps(run[0].1)).and_then(|_| short_line(run, &prefix, Some(&idx), &v)) {
+            shortened.borrow_mut().insert(run[0].0);
+            return line;
+        }
         let rendered = run_line(run, &prefix, Some(&idx), &v);
         cut_line(run, &prefix, Some(&idx), rendered, full, r.settings, &v)
     };
@@ -1283,12 +1286,81 @@ pub fn read_answer(
         let left = selected_total.saturating_sub(printed.len());
         lines.push(page.more(left, "row", &spell.join(" ")));
     }
+    let cut = printed.iter().filter(|(i, _, line)| line.is_some() && shortened.borrow().contains(i)).count();
+    if cut > 0 {
+        lines.push(format!(
+            "fleet chat: {cut} row{} cut at {SHORT_CHARS} characters (\u{2026} [+K chars]); fleet chat read --id <id> --full prints one whole",
+            if cut == 1 { "" } else { "s" }
+        ));
+    }
     let _ = asked;
     let receipts = if own { json!([{"room": room, "receipt": receipt(&printed)}]) } else { json!([]) };
     Ok(with(
         answer(lines, notes, 0),
         &[("total", json!(total)), ("fault", json!(fault)), ("room", json!(room)), ("receipts", receipts)],
     ))
+}
+
+/// parts/short.py mode: `--short` asks, `--full` refuses, and with neither a reader whose model family chat.short_read_families
+/// names reads short. The client sends the family its launch stamped; it chooses a rendering and authorizes nothing.
+fn reads_short(r: &Reader, req: &Map<String, Value>) -> bool {
+    if flag(req, "short") || flag(req, "full") { return flag(req, "short"); }
+    let word = |k: &str| req.get("client").and_then(|c| c.get(k)).and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+    let family = word("family");
+    !family.is_empty() && word("backend") != "native" && r.settings.words("chat.short_read_families").contains(&family)
+}
+
+/// parts/short.py keeper: which rows a short read still prints whole. A row owed to the reader, an owner's row and a row the
+/// wake cursor holds are never cut, and an input that does not read keeps every row.
+struct Owed<'a> {
+    r: &'a Reader<'a>,
+    room: &'a str,
+    scope: crate::deliverable::Scope,
+    /// The ids of the held rows, or None when every row is kept: a DM lane, or a cursor or hold that does not read.
+    held: Option<BTreeSet<String>>,
+}
+
+impl<'a> Owed<'a> {
+    fn of(r: &'a Reader<'a>, room: &'a str, path: &Path, session: Option<&str>) -> Self {
+        let held = if room.starts_with(DM_PREFIX) { None } else {
+            match crate::cursor::checked(r.store, room, r.seat, session, true) {
+                (_, Some(_)) => None,
+                (wake, None) => held_ids(path, wake.as_ref()).ok(),
+            }
+        };
+        Self { r, room, scope: crate::delivery::seat_scope(r.store, r.seat), held }
+    }
+
+    fn keeps(&self, m: &Row) -> bool {
+        let Some(held) = &self.held else { return true };
+        crate::render::truthy(m.get("dm"))
+            || m.get("origin").and_then(Value::as_str).is_some_and(|o| crate::owneraway::OWNER_RAILS.contains(&o))
+            || held.contains(&field(m, "id", ""))
+            || crate::deliverable::deliverable(self.r.settings, m, self.r.seat, self.room, &self.scope, true, false)
+    }
+}
+
+/// The ids of the rows a wake cursor holds, read at their offsets in the room's file. A hold that names no row there (the
+/// file was replaced, or the offset is inside a row) is an error, never an absent hold.
+fn held_ids(path: &Path, wake: Option<&Value>) -> std::io::Result<BTreeSet<String>> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let Some(held) = wake.and_then(|w| w.get("held")).and_then(Value::as_array).filter(|h| !h.is_empty()) else {
+        return Ok(BTreeSet::new());
+    };
+    let unknown = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)?;
+    let at = file.metadata()?;
+    let mut file = BufReader::new(file);
+    held.iter().map(|token| {
+        let (dev, ino, start) = token.as_str().and_then(crate::cursor::occurrence_parts).ok_or_else(unknown)?;
+        if (dev, ino) != (at.dev(), at.ino()) { return Err(unknown()); }
+        file.seek(SeekFrom::Start(start))?;
+        let mut line = Vec::new();
+        file.read_until(b'\n', &mut line)?;
+        let row: Row = serde_json::from_slice(&line)?;
+        Ok(field(&row, "id", ""))
+    }).collect()
 }
 
 fn cursor_checked(r: &Reader, room: &str, session: Option<&str>) -> (Option<Map<String, Value>>, Option<crate::cursor::Fault>) {
@@ -1342,6 +1414,8 @@ fn read_row(
     }
     let aliases = crate::roster::aliases_for(r.store, r.seat);
     let my_lanes: std::collections::BTreeSet<String> = aliases.iter().map(|n| dm_room(n)).collect();
+    // The lanes whose rows this reader may read: his private words are shown to nobody else.
+    let may = |room: &str| read_any_lane || dm_lane_allowed_for(r.store, &my_lanes, room);
     let mut any_foreign = false;
     let mut resolved_items: Vec<(String, String, std::path::PathBuf, bool)> = Vec::with_capacity(found.len());
     for (id, room) in &found {
@@ -1502,6 +1576,15 @@ fn read_row(
             break;
         }
         lines.push(out.clone());
+        if let Some(proof) = offset.is_none().then(|| crate::ownerproof::shown(r.store, r.settings, &here, &may)).flatten() {
+            let proof = if full { crate::render::wrap(&proof, r.settings.usize("chat.full_wrap_cols")) } else { proof };
+            // One row's proof is always printed; in a list it takes its place in the page as a row does.
+            if resolved_items.len() == 1 || page.admit(&proof) {
+                lines.push(proof);
+            } else {
+                notes.push(format!("fleet chat: {id} quotes the owner; fleet chat read --id {id} prints the proof"));
+            }
+        }
         printed.push((room.clone(), i, here.clone(), Line { text: out, partial: line.partial }, *own_room));
     }
     if !left.is_empty() {

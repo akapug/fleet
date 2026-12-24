@@ -55,11 +55,12 @@ fn evict_owed_cache(path: &Path) {
     owed_cache().remove(path);
 }
 
-/// The settings the ledger reads (`chat.owed_ask_after_s`, `chat.owed_ask_horizon_s`, `chat.owed_ask_scan_every_s`,
-/// `chat.scan_cap_bytes`, `chat.owed_ask_lock_wait_s`).
+/// The settings the ledger reads (`chat.owed_ask_after_s`, `chat.owed_ask_seen_after_s`, `chat.owed_ask_horizon_s`,
+/// `chat.owed_ask_scan_every_s`, `chat.scan_cap_bytes`, `chat.owed_ask_lock_wait_s`).
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub after_s: i64,
+    pub seen_after_s: i64,
     pub horizon_s: i64,
     pub scan_every_s: i64,
     pub scan_cap_bytes: u64,
@@ -72,6 +73,7 @@ impl Settings {
         let s = store.settings();
         Self {
             after_s: s.int("chat.owed_ask_after_s"),
+            seen_after_s: s.int("chat.owed_ask_seen_after_s"),
             horizon_s: s.int("chat.owed_ask_horizon_s"),
             scan_every_s: s.int("chat.owed_ask_scan_every_s"),
             scan_cap_bytes: s.int("chat.scan_cap_bytes").max(0) as u64,
@@ -739,12 +741,15 @@ pub fn scan(store: &ChatStore, seat: &str, names: &[String], state: &mut Map<Str
     Ok(Scanned { read, floor })
 }
 
-/// `_locked`: the seat's ledger lock, waited for at most `wait` seconds; None past it, or when the file won't open.
-fn locked(store: &ChatStore, seat: &str, wait: f64) -> Option<LockGuard> {
+/// `_locked`: the seat's ledger lock, waited for at most `wait` seconds. Err past it, or when the file won't open, in words.
+fn locked(store: &ChatStore, seat: &str, wait: f64) -> Result<LockGuard, String> {
     let path = ledger_path(store, seat, "lock");
-    make_dir(path.parent()?).ok()?;
+    if let Some(parent) = path.parent() {
+        make_dir(parent).map_err(|e| format!("its ledger folder {} would not be made ({e})", parent.display()))?;
+    }
     let wait = if wait.is_finite() { wait.clamp(0.0, 60.0) } else { 0.0 };
-    LockGuard::exclusive_until(&path, Instant::now() + fleetd_infra::time::safe_duration_secs(wait), Duration::from_millis(20)).ok()
+    LockGuard::exclusive_until(&path, Instant::now() + fleetd_infra::time::safe_duration_secs(wait), Duration::from_millis(20))
+        .map_err(|e| fleetd_infra::fs::lock_refusal(&path, &e, "its ledger lock was not had"))
 }
 
 /// `_owed_work`'s one pass over the seat's ledger under its lock: the scan when `scan_asked` and the ledger is
@@ -756,7 +761,8 @@ pub fn work(store: &ChatStore, seat: &str, names: &[String], marks: &[String], s
     if seat.is_empty() || (marks.is_empty() && !scan_asked) {
         return Ok(false);
     }
-    let Some(_lock) = locked(store, seat, s.lock_wait_s) else {
+    // A lock not had leaves the work owed; the next pass tries again.
+    let Ok(_lock) = locked(store, seat, s.lock_wait_s) else {
         return Ok(false);
     };
     let path = ledger_path(store, seat, "owed");
@@ -814,9 +820,12 @@ pub fn redact_ask(store: &ChatStore, s: &Settings, row_id: &str, tombstone: &str
         }
     }
     for seat in seats {
-        let Some(_lock) = locked(store, &seat, s.lock_wait_s) else {
-            failed.push(format!("owed.{seat}: its ledger lock was not had"));
-            continue;
+        let _lock = match locked(store, &seat, s.lock_wait_s) {
+            Ok(held) => held,
+            Err(why) => {
+                failed.push(format!("owed.{seat}: {why}"));
+                continue;
+            }
         };
         let path = dir.join(format!("owed.{seat}"));
         let scrubbed = load(&path).and_then(|mut state| {
@@ -865,6 +874,19 @@ fn row_id(aid: &str) -> bool {
     (8..=64).contains(&aid.len()) && aid.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// An invite to a meeting that has ended is not due: `meld::meeting_ended` reads the same lifecycle `fleet chat
+/// meld status` reads, at the room and epoch the invite row stamped (its own `room=` when the kept text carries
+/// the stamp, the ask's room otherwise). A room, epoch or seat part that cannot be read — and a live meeting —
+/// keeps the reminder (fail-safe toward reminding). Asked only of an invite already due and unacked, never per
+/// room scan.
+fn invite_over(store: &ChatStore, seat: &str, ask: &Map<String, Value>, now: f64) -> bool {
+    let (room, epoch) = match str_of(ask.get("text")).and_then(crate::meld::invite_ref) {
+        Some((e, r)) => (r, Some(e)),
+        None => (text_or(ask.get("room"), ""), None),
+    };
+    crate::meld::meeting_ended(store, &store.settings(), seat, &room, epoch, now as i64) == Some(true)
+}
+
 /// `"%s" % (v or default)` of a ledger field.
 fn text_or(v: Option<&Value>, default: &str) -> String {
     match v {
@@ -875,6 +897,61 @@ fn text_or(v: Option<&Value>, default: &str) -> String {
 
 /// One due row: the ask's id (None for the unread-span line) and the line `due` words for it.
 pub type DueRow = (Option<String>, String);
+
+struct Engagement<'a> {
+    store: &'a ChatStore,
+    seat: &'a str,
+    last_seen: Option<f64>,
+    edge: Option<Option<f64>>,
+    cursors: std::collections::HashMap<String, Option<(u64, u64, u64)>>,
+    now: f64,
+}
+
+impl<'a> Engagement<'a> {
+    fn new(store: &'a ChatStore, seat: &'a str, now: f64) -> Self {
+        let (rows, _) = crate::roster::roster_checked_shared(store);
+        let row = crate::roster::seat_row(seat, &rows);
+        Self {
+            store,
+            seat,
+            last_seen: crate::roster::last_seen(store, seat, row),
+            edge: None,
+            cursors: std::collections::HashMap::new(),
+            now,
+        }
+    }
+
+    /// Whether the seat has seen this ledger ask: its read cursor in the ask's room stands at or
+    /// past the row's spot, or a presence beat postdates the row's ts (the consume_state "seen" rule).
+    fn seen(&mut self, ask: &Map<String, Value>) -> bool {
+        if let (Some(room), Some(spot)) = (str_of(ask.get("room")), triple(ask.get("spot"))) {
+            let cur = self
+                .cursors
+                .entry(room.to_string())
+                .or_insert_with(|| crate::wait::seen_through(self.store, room, self.seat));
+            if let Some((dev, ino, off)) = *cur {
+                if dev == spot[0] && ino == spot[1] && off >= spot[2] {
+                    return true;
+                }
+            }
+        }
+        match (self.last_seen, epoch(ask.get("ts"))) {
+            (Some(ls), Some(t)) => ls as i64 > t,
+            _ => false,
+        }
+    }
+
+    /// Seen, and the seat's own hook record dates work after the row's ts.
+    fn engaged(&mut self, ask: &Map<String, Value>) -> bool {
+        if !self.seen(ask) {
+            return false;
+        }
+        let Some(ts) = epoch(ask.get("ts")) else { return false };
+        self.edge
+            .get_or_insert_with(|| crate::roster::seat_work_edge(self.store, self.seat, self.now))
+            .is_some_and(|e| e > ts as f64)
+    }
+}
 
 /// `due(seat, names, now, scan_first=False, report)`: the seat's due rows in `due`'s order and `report["stale"]` (whether a scan is owed).
 pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, now: f64, s: &Settings)
@@ -903,10 +980,27 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
     order.sort_by_key(|(_, m)| m.get("ts").filter(|t| truthy(Some(t))).map(py_str).unwrap_or_default());
     let proofs = ledger_map(&state, "proofs")?;
     let mut rooms: BTreeMap<String, Arc<Acks>> = BTreeMap::new();
+    let ask_zone = crate::askdue::zone(&store.settings());
+    let mut engagement: Option<Engagement<'_>> = None;
     for (aid, ask) in order {
         let Some(at) = epoch(ask.get("ts")).map(|e| e as f64) else { continue };
         let told = float_or_zero(ask.get("told")).ok_or("ValueError: an owed ask's told is not a number")?;
-        if now - at < after || now - told < after {
+        let from = if str_of(ask.get("kind")) == Some("invite") {
+            at + after
+        } else {
+            let engaged = engagement
+                .get_or_insert_with(|| Engagement::new(store, seat, now))
+                .engaged(ask);
+            crate::askdue::owed_from_engaged(
+                &text_or(ask.get("text"), ""),
+                at as i64,
+                s.after_s,
+                s.seen_after_s,
+                &ask_zone,
+                engaged,
+            ) as f64
+        };
+        if now < from || now - told < after {
             continue;
         }
         let room = text_or(ask.get("room"), "");
@@ -915,6 +1009,9 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
         }
         let by = rooms.entry(room.clone()).or_insert_with(|| ack_map(store, &room)).get(aid.as_str());
         if acked(by, ask.get("from"), &known) {
+            continue;
+        }
+        if str_of(ask.get("kind")) == Some("invite") && invite_over(store, seat, ask, now) {
             continue;
         }
         let place = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { format!("#{room}") };
@@ -973,11 +1070,17 @@ mod tests {
     }
 
     fn limits(scan_every_s: i64) -> Settings {
-        Settings { after_s: 1800, horizon_s: 86_400, scan_every_s, scan_cap_bytes: 1 << 20, lock_wait_s: 1.0 }
+        Settings { after_s: 1800, seen_after_s: 7200, horizon_s: 86_400, scan_every_s, scan_cap_bytes: 1 << 20, lock_wait_s: 1.0 }
     }
 
     fn asks(store: &ChatStore) -> Map<String, Value> {
         load(&ledger_path(store, "bob", "owed")).unwrap().get("asks").and_then(Value::as_object).cloned().unwrap_or_default()
+    }
+
+    fn due_ids(store: &ChatStore, seat: &str, now: f64) -> Vec<String> {
+        let none = || -> Vec<String> { vec![] };
+        due(store, seat, none, now, &limits(60)).unwrap().0.iter()
+            .filter_map(|(id, _)| id.clone()).collect()
     }
 
     #[test]
@@ -1054,6 +1157,8 @@ mod tests {
             "asks": {
                 "aaaa0002": {"room": "fleet", "from": "lead", "ts": "2026-09-21T13:00:00Z", "text": "review it", "generation": 7},
                 "aaaa0001": {"room": "dm-lead", "from": "lead", "ts": "2026-09-21T12:00:00Z", "kind": "invite", "text": "join", "generation": 3},
+                "aaaa0006": {"room": "meld-100-ended", "from": "lead", "ts": "2026-09-21T12:30:00Z", "kind": "invite",
+                             "text": "@seat-a [MELD-INVITE e:100] room=meld-100-ended JOIN: fleet chat meld join meld-100-ended@100 THEN: fleet chat meld recv meld-100-ended || topic: ended sync", "generation": 3},
                 "aaaa0003": {"room": "fleet", "from": "boss\u{7}", "ts": "2026-09-21T13:00:00Z", "bound": true, "generation": 7.0},
                 "zz": {"room": "fleet", "from": null, "ts": "2026-09-21T13:00:00Z", "generation": 9},
                 "aaaa0004": {"room": "fleet", "from": "lead", "ts": "2026-09-21T13:00:00Z", "generation": 7},
@@ -1061,9 +1166,16 @@ mod tests {
             },
             "gaps": ["fleet", "the room listing"],
             "proofs": {"fleet": {"availability": "observed", "generation": 7, "complete": true},
-                       "dm-lead": {"availability": "observed", "generation": 3}},
+                       "dm-lead": {"availability": "observed", "generation": 3},
+                       "meld-100-ended": {"availability": "observed", "generation": 3}},
             "scanned": NOW - 100.0,
         }).to_string()).unwrap();
+        append_room(&root, "meld-100-ended", &json!({"id": "s100", "from": "lead", "ts": "2026-09-21T12:00:00Z",
+            "text": "[MELD e:100] PROBLEM: ended sync | convener=lead invited=seat-a | NORMS: style=standup stall=30m abandon=24h quote=off | MELD DISCIPLINE: reply FAST with what you already know; a fork that needs research is NOT a meld — close [DONE] with the async continuation. [HOLD]"}));
+        append_room(&root, "meld-100-ended", &json!({"id": "i100", "from": "lead", "ts": "2026-09-21T12:01:00Z",
+            "text": "@seat-a [MELD-INVITE e:100] room=meld-100-ended JOIN: fleet chat meld join meld-100-ended@100 THEN: fleet chat meld recv meld-100-ended || topic: ended sync"}));
+        append_room(&root, "meld-100-ended", &json!({"id": "x100", "from": "lead", "ts": "2026-09-21T12:42:00Z",
+            "text": "@seat-a [MELD e:100] calling it [ABORT]"}));
         fs::create_dir_all(store.ack_path("fleet").parent().unwrap()).unwrap();
         fs::write(store.ack_path("fleet"), concat!(
             r#"{"row":"aaaa0004","seat":"@Old-A","state":"done"}"#, "\n",
@@ -1081,6 +1193,65 @@ mod tests {
         assert_eq!(rows, want);
         fs::write(&path, "[1]").unwrap();
         assert!(due(&store, "seat-a", none, NOW, &limits(60)).unwrap_err().starts_with("ValueError: "));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_ask_naming_its_due_is_not_re_told_before_the_due() {
+        let (root, store) = chat("duegate");
+        let path = ledger_path(&store, "seat-a", "owed");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, json!({
+            "asks": {
+                "aaaa0d01": {"room": "fleet", "from": "lead", "ts": "2026-12-24T08:33:27Z",
+                             "text": "@seat-a [ACT] by 12-24 6 PM PT, small: ship it", "generation": 7, "told": 0},
+                "aaaa0d02": {"room": "fleet", "from": "lead", "ts": "2026-12-24T08:30:00Z",
+                             "text": "@seat-a [ACT] answer me", "generation": 7, "told": 0},
+            },
+            "proofs": {"fleet": {"availability": "observed", "generation": 7, "complete": true}},
+            "scanned": NOW - 100.0,
+        }).to_string()).unwrap();
+        let at_page = fleetd_infra::time::strict_ts_epoch("2026-12-24T09:13:27Z").unwrap();
+        assert_eq!(due_ids(&store, "seat-a", at_page), ["aaaa0d02"], "the due-named ask was re-told before its due");
+        // Past the due both read owed, in ts order (the plain ask sorts first).
+        let past_due = fleetd_infra::time::strict_ts_epoch("2026-12-25T02:30:00Z").unwrap();
+        assert_eq!(due_ids(&store, "seat-a", past_due), ["aaaa0d02", "aaaa0d01"], "the due-named ask stayed silent past its due");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_seen_ask_a_working_seat_is_not_re_told_before_the_seen_span() {
+        let (root, store) = chat("seengate");
+        let path = ledger_path(&store, "seat-a", "owed");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // seat-a's last presence beat is NOW-3000 and its hook record's newest edge NOW-4500: asks
+        // stamped before the beat read seen; the edge postdates only the oldest one.
+        crate::testkit::write_roster(&store, json!({
+            "seat-a": {"last_seen": NOW - 3000.0, "session": "sess-a"},
+        }));
+        crate::testkit::write_hook_edges(&store, "sess-a", json!({"call-at": NOW - 4500.0}));
+        fs::write(&path, json!({
+            "asks": {
+                // seen (ts < last_seen) and worked (edge NOW-4500 > ts NOW-5000): silent until ts + 7200.
+                "aaaa0e01": {"room": "fleet", "from": "lead", "ts": ts(NOW - 5000.0),
+                             "text": "@seat-a [ACT] answer me", "generation": 7, "told": 0},
+                // seen but the seat stands still (edge NOW-4500 < ts NOW-4000): due at ts + 1800.
+                "aaaa0e02": {"room": "fleet", "from": "lead", "ts": ts(NOW - 4000.0),
+                             "text": "@seat-a [ACT] answer me", "generation": 7, "told": 0},
+                // unseen (ts NOW-2000 > last_seen NOW-3000): due at ts + 1800.
+                "aaaa0e03": {"room": "fleet", "from": "lead", "ts": ts(NOW - 2000.0),
+                             "text": "@seat-a [ACT] answer me", "generation": 7, "told": 0},
+            },
+            "proofs": {"fleet": {"availability": "observed", "generation": 7, "complete": true}},
+            "scanned": NOW - 100.0,
+        }).to_string()).unwrap();
+        // NOW: the stands-still and the unseen asks are past 1800 s; the engaged one owes from
+        // NOW-5000+7200 = NOW+2200 and stays silent.
+        assert_eq!(due_ids(&store, "seat-a", NOW), ["aaaa0e02", "aaaa0e03"],
+            "a seen ask its seat worked past was re-told inside chat.owed_ask_seen_after_s");
+        // Past the seen span all three read owed, in ts order.
+        assert_eq!(due_ids(&store, "seat-a", NOW + 2300.0), ["aaaa0e01", "aaaa0e02", "aaaa0e03"],
+            "the engaged ask stayed silent past chat.owed_ask_seen_after_s");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1414,7 +1585,7 @@ mod tests {
         let held = json!({"asks": {"0000000000a1": {"room": "main", "from": "carol", "ts": at, "spot": spot, "text": "held", "told": 0}}});
         save(&ledger_path(&store, "bob", "owed"), &serde_json::from_value(held).unwrap()).unwrap();
 
-        let capped = Settings { after_s: 1800, horizon_s: 86_400, scan_every_s: 0, scan_cap_bytes: 4096, lock_wait_s: 1.0 };
+        let capped = Settings { after_s: 1800, seen_after_s: 7200, horizon_s: 86_400, scan_every_s: 0, scan_cap_bytes: 4096, lock_wait_s: 1.0 };
         for pass in 0..4 {
             assert!(work(&store, "bob", &names, &[], true, NOW + 100.0 * f64::from(pass + 1), &capped).unwrap());
             assert_eq!(ask_keys(&store), ["0000000000a1"], "pass {pass} refiled history");
@@ -1450,6 +1621,7 @@ mod tests {
         let names = vec!["bob".to_string()];
         let cap_lim = Settings {
             after_s: 1800,
+            seen_after_s: 7200,
             horizon_s: 86_400,
             scan_every_s: 0,
             scan_cap_bytes: 4096,
@@ -1516,6 +1688,7 @@ mod tests {
         let names = vec!["bob".to_string()];
         let big_lim = Settings {
             after_s: 1800,
+            seen_after_s: 7200,
             horizon_s: 86_400,
             scan_every_s: 0,
             scan_cap_bytes: 1 << 20,

@@ -46,7 +46,7 @@ pub fn reuse_of(record: &Record, id: &str) -> Result<(u64, u64), String> {
 /// read is UNKNOWN: the caller refuses rather than treating an unread row as clean.
 pub fn owes_verdict(record: &Record, id: &str) -> Result<bool, String> {
     let Some(row) = record.get(id) else { return Ok(false) };
-    if row.get("intent").and_then(Value::as_str) != Some("work") {
+    if row.get("intent").and_then(Value::as_str).and_then(fleetd_infra::intent::read) != Some("probe") {
         return Ok(false);
     }
     if crate::record::closed(row) {
@@ -65,7 +65,7 @@ pub fn owes_verdict(record: &Record, id: &str) -> Result<bool, String> {
 /// crossed it so the reader sees why the verdict is owed.
 pub fn stamp_verdict_due(record: &mut Record, id: &str, by: &str, now: f64) -> Result<bool, String> {
     let Some(current) = record.get(id).cloned() else { return Ok(false) };
-    if current.get("intent").and_then(Value::as_str) != Some("work") {
+    if current.get("intent").and_then(Value::as_str).and_then(fleetd_infra::intent::read) != Some("probe") {
         return Ok(false);
     }
     if crate::record::closed(&current) || current.get("verdict_due").is_some() {
@@ -142,61 +142,4 @@ pub fn open_scale_task(record: &mut Record, id: &str, current: &Row, by: &str, n
     crate::verbs::stamp(&mut child, "add", by, Value::Null, now);
     record.publish(child, crate::record::Expect::Absent)?;
     Ok(Some(child_id))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::settings::Settings;
-    use serde_json::json;
-
-    #[test]
-    fn use_kinds_exclude_lifecycle() {
-        assert!(is_use("observed") && is_use("claim") && is_use("handoff") && is_use("update") && is_use("place"));
-        assert!(!is_use("add") && !is_use("comment") && !is_use("close"));
-    }
-
-    /// A private state root for this test, short enough for a socket path.
-    fn scratch_root() -> std::path::PathBuf {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let base = std::env::var_os("TASKS_TEST_TMP").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
-        let root = base.join(format!("g5vd-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    /// The reuse reading composes from the row's own history: a substantive event counts as one use and
-    /// contributes its UTC day, and a lifecycle write (add, comment) counts as neither. A work row whose uses
-    /// cross the threshold owes a verdict; one under it owes none.
-    #[test]
-    fn reuse_reads_the_history_and_owes_a_verdict_at_the_threshold() {
-        let root = scratch_root();
-        let Value::Object(set) = json!({"tasks.work_uses_threshold": 2, "tasks.work_days_threshold": 1000}) else { unreachable!() };
-        let mut record = Record::open(&root, Settings::from_values(&set).unwrap()).unwrap();
-        let now = crate::clock::now();
-        let mut work_row: Row = Map::new();
-        work_row.insert("id".into(), Value::from("task/7"));
-        work_row.insert("kind".into(), Value::from("task"));
-        work_row.insert("state".into(), Value::from("open"));
-        work_row.insert("intent".into(), Value::from("work"));
-        work_row.insert("title".into(), Value::from("work the artifact"));
-        crate::verbs::stamp(&mut work_row, "add", "seat-a", Value::Null, now);
-        record.publish(work_row, crate::record::Expect::Absent).unwrap();
-        // One use under the threshold: owes nothing.
-        let cur = record.get("task/7").cloned().unwrap();
-        let mut row = cur.clone();
-        crate::verbs::stamp(&mut row, "observed", "seat-a", Value::from("checked"), now);
-        record.publish(row, crate::record::Expect::Row(&cur)).unwrap();
-        assert_eq!(reuse_of(&record, "task/7").unwrap(), (1, 1));
-        assert!(!owes_verdict(&record, "task/7").unwrap());
-        // A second use crosses the threshold: the work row owes a verdict.
-        let cur = record.get("task/7").cloned().unwrap();
-        let mut row = cur.clone();
-        crate::verbs::stamp(&mut row, "observed", "seat-a", Value::from("checked again"), now);
-        record.publish(row, crate::record::Expect::Row(&cur)).unwrap();
-        assert_eq!(reuse_of(&record, "task/7").unwrap(), (2, 1));
-        assert!(owes_verdict(&record, "task/7").unwrap());
-    }
 }

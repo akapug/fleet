@@ -34,7 +34,7 @@ func TestLandTrainsShowsPrioritySourceTextAndJSON(t *testing.T) {
 	if err := os.MkdirAll(station, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	wantSource := "land.run.train_priority lane/p@2026-12-05T19:40Z"
+	wantSource := "the lead, lane/p@2026-12-05T19:40Z"
 	row := map[string]any{
 		"kind":   "train",
 		"start":  1796274488.5,

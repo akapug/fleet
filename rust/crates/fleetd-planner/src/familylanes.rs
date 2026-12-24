@@ -33,7 +33,7 @@ pub trait RestDoor: Send + Sync {
     /// End the rest this job wrote.
     fn end(&self, seat: &str, because: &str) -> Result<(), String>;
     fn busy(&self, seat: &str) -> Option<String>;
-    fn relaunch(&self, seat: &str) -> Result<(), String>;
+    fn after_rest(&self, seat: &str) -> fleetd_seats::duty::AfterRest;
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -763,6 +763,9 @@ impl Rest {
         let inputs = Inputs::load(&self.root, now);
         let fams = inputs.fams();
         let mut rested = self.rested().map_err(|e| format!("family rest did not read: {e}"))?;
+        // A seat whose process did not read when its rest ended (`wake`) is out of the plan, and asked again after its steps.
+        let waiting: Vec<(String, Value)> = rested.iter().filter(|(_, e)| e.get("wake").is_some()).map(|(s, e)| (s.clone(), e.clone())).collect();
+        rested.retain(|_, e| e.get("wake").is_none());
         let current = |seat: &str| match fleetd_seats::lifecycle::read_rest(&self.root, seat) {
             fleetd_seats::lifecycle::RestReading::Read(rec) => Ok(rec.map(|r| Held {
                 over: fleetd_seats::wake::rest::over(&r, now), by: Some(r.by), because: Some(r.because),
@@ -793,13 +796,27 @@ impl Rest {
                     Ok(()) => {
                         rested.remove(seat);
                         done += 1;
-                        if let Err(e) = self.door.relaunch(seat) {
-                            whys.push(format!("{seat} woken by no relaunch: {e}"));
+                        let after = self.door.after_rest(seat);
+                        whys.extend(after.left_down().map(|e| format!("{seat} {e}")));
+                        if after.unread() {
+                            rested.insert(seat.clone(), json!({"family": family, "at": now, "wake": true}));
                         }
                     }
                     Err(e) => whys.push(format!("{seat}'s rest not ended: {e}")),
                 },
             }
+        }
+        // One the plan wants at rest, now or once it is idle, waits as it is.
+        let stays = |seat: &str| steps.iter().any(|(step, name, _, _)| name == seat && matches!(step, Step::Rest | Step::Defer));
+        for (seat, entry) in waiting {
+            if rested.contains_key(&seat) { continue; }
+            if stays(&seat) {
+                rested.insert(seat, entry);
+                continue;
+            }
+            let after = self.door.after_rest(&seat);
+            whys.extend(after.left_down().map(|e| format!("{seat} {e}")));
+            if after.unread() { rested.insert(seat, entry); }
         }
         let wait = safe_duration(num(s, "planner.settings_lock_wait_s", 5.0), 0.0, 3600.0, 5.0);
         if let Err(e) = fleetd_bones::lane_passes::save_family_rest(&self.root.join(".state"), &rested, wait) {
@@ -839,7 +856,7 @@ mod hardening_w3_tests {
         fn rest(&self, _: &str, _: &str) -> Result<(), String> { Err("no seat domain in this test".into()) }
         fn end(&self, _: &str, _: &str) -> Result<(), String> { Err("no seat domain in this test".into()) }
         fn busy(&self, _: &str) -> Option<String> { Some("no seat domain in this test".into()) }
-        fn relaunch(&self, _: &str) -> Result<(), String> { Err("no seat domain in this test".into()) }
+        fn after_rest(&self, _: &str) -> fleetd_seats::duty::AfterRest { fleetd_seats::duty::AfterRest::Left("no seat domain in this test".into()) }
     }
 
     #[test]
@@ -854,6 +871,45 @@ mod hardening_w3_tests {
             let rest = Rest::new(&dir, Arc::new(NoSeats));
             let res = rest.tick(&s, 1_700_000_000.0);
             assert!(res.is_ok(), "Rest::tick must not panic for wait={bad}: {res:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A door whose rests do not write, over seats that read idle or not; it notes each seat asked to go on.
+    struct Refusing { busy: bool, asked: std::sync::Mutex<Vec<String>> }
+    impl RestDoor for Refusing {
+        fn rest(&self, _: &str, _: &str) -> Result<(), String> { Err("the disk is full".into()) }
+        fn end(&self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+        fn busy(&self, _: &str) -> Option<String> { self.busy.then(|| "its turn does not read".into()) }
+        fn after_rest(&self, seat: &str) -> fleetd_seats::duty::AfterRest {
+            self.asked.lock().unwrap().push(seat.into());
+            fleetd_seats::duty::AfterRest::Started
+        }
+    }
+
+    // danger: lost-data: a seat its family has no lane for is started because its rest did not write
+    #[test]
+    fn a_seat_the_plan_wants_at_rest_is_not_started_by_the_second_look() {
+        let dir = std::env::temp_dir().join(format!("g5-fam-second-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in [".state", "seats", "chat"] { std::fs::create_dir_all(dir.join(sub)).unwrap(); }
+        let put = |name: &str, doc: Value| std::fs::write(dir.join(name), doc.to_string()).unwrap();
+        put(crate::settings::OVERRIDES, json!({"subagent_cap.family_lanes": ["flash=6:split=a/2+b/2+c/2"]}));
+        put("chat/.roster.json", json!({"a": {}, "b": {}, "c": {}}));
+        for seat in ["a", "b", "c"] { put(&format!("seats/{seat}.json"), json!({"v": 1, "seat": seat, "harness": "vendor-cli", "family": "flash"})); }
+        let now = 1_800_000_000.0;
+        // The family is tight, so `a` is to rest; or it has room. `a` waits to be read since its last rest ended.
+        for (lanes, tight, busy) in [(3, true, false), (3, true, true), (6, false, false)] {
+            put(".state/family-lanes-derived.json", json!({"v": 1, "at": now, "every_s": 3600, "families": {"flash": {"lanes": lanes, "state": "derived",
+                "top": {"seat": "b", "row": "task/1"}, "pace_read": {"burn_pct_h": 2.0, "allowed": 1.0, "tight": tight}}}}));
+            put(".state/family-rest.json", json!({"v": 1, "seats": {"a": {"family": "flash", "at": 1.0, "wake": true}}}));
+            let door = Arc::new(Refusing { busy, asked: std::sync::Mutex::default() });
+            let rest = Rest::new(&dir, door.clone());
+            let (_, whys) = rest.tick(&Settings::load(&dir).unwrap(), now).unwrap();
+            let asked = door.asked.lock().unwrap().clone();
+            assert_eq!(whys.iter().any(|w| w.starts_with("a not rested")), tight && !busy, "{whys:?}");
+            assert_eq!(asked, if tight { vec![] } else { vec!["a".to_owned()] }, "lanes={lanes} busy={busy}: {whys:?}");
+            assert_eq!(rest.rested().unwrap().get("a").is_some_and(|e| e["wake"] == true), tight, "it waits as it was, or is done");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

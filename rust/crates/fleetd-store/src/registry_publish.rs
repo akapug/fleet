@@ -3,14 +3,14 @@ pub mod visibility;
 
 use crate::registry_read::{
     apply_bindings, authority_record, checked_value, merge_in_place, name_is_malformed,
-    py_error_name, Resolutions, AUTHORED_FIELDS,
+    Resolutions, AUTHORED_FIELDS,
 };
 use fleetd_infra::fs::{read_regular, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::time::UtcTimestamp;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: fleetd tick registry_publish run [--state-root DIR] [--json]";
 
@@ -24,7 +24,7 @@ struct Report {
 }
 
 fn py_err(e: io::Error) -> String {
-    format!("{}: {e}", py_error_name(&e))
+    format!("{}: {e}", fleetd_infra::unit_census::io_class(&e))
 }
 
 fn val_err(e: impl std::fmt::Display) -> String {
@@ -70,8 +70,8 @@ pub fn tick_main(
         return fail(2, "registrytick: no fab home: set FAB_HOME\n".into());
     };
     let report = publish(
-        &abs_path(&root).join("registry.json"),
-        &abs_path(&fab).join("_global").join("registry-authored.json"),
+        &fleetd_infra::fs::abs_path(&root).join("registry.json"),
+        &fleetd_infra::fs::abs_path(&fab).join("_global").join("registry-authored.json"),
     );
     // The hourly project pass already has both homes. Never hold registry.lock across a forge read,
     // or let an unavailable forge change the result of publishing the registry.
@@ -107,23 +107,6 @@ pub fn tick_main(
     let s = if report.projects == 1 { "" } else { "s" };
     let ts = report.generated_ts.as_deref().unwrap_or("");
     (0, format!("fleet projects publish: {} project{s} published at {ts}\n", report.projects), notes)
-}
-
-fn abs_path(path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
-    };
-    let mut out = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => { out.pop(); }
-            c => out.push(c.as_os_str()),
-        }
-    }
-    out
 }
 
 fn empty_registry() -> PyJson {

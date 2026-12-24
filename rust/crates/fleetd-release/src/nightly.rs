@@ -160,7 +160,9 @@ fn git_cmd(dir: &Path, args: &[&str], timeout_s: u64, extra_env: &[(&str, &str)]
     }
 }
 
-fn repo_state_dir(fab: &Path, root: &Path) -> PathBuf {
+/// The repo state directory under the fab home (`<repo base>-<identity[..8]>`), where the trunk keeper and the revert
+/// rehearsal write. A legacy `<base>` directory serves only while its `.repo-id` still names this identity.
+pub fn repo_state_dir(fab: &Path, root: &Path) -> PathBuf {
     let base = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let ident = fleetd_infra::routeread::project_identity(root);
     let keyed = fab.join(format!("{base}-{}", &sha256_hex(ident.as_bytes())[..8]));
@@ -622,6 +624,7 @@ fn keeper_step(root: &Path, tip: &str, judged: &Map<String, Value>, history: &[M
     (fact.colour, reason, Some(fact.tip))
 }
 
+// writes: fleet's own
 fn append_log(log: &Path, text: &str) {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
@@ -735,6 +738,7 @@ fn last_build_work(log: &Path) -> Option<f64> {
     Some(speed.map_or(wall, |s| wall * s))
 }
 
+// writes: fleet's own
 fn record_build_wall(log: &Path, sha: &str, node: Option<&str>, wall: f64, now_secs: u64) {
     let path = walls_path(log);
     let mut rows: Vec<Value> = read_regular(&path).ok().and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
@@ -784,6 +788,7 @@ fn build_step(root: &Path, sha: &str, work: &Path, log: &Path, conf: &FabConf, n
     (GREEN, format!("fleetc, fabc, fleetd-core-smoke and fleetd-rs of {} built on fabd's choice{replaced}", short12(sha)), Some(found.remove(0)))
 }
 
+// writes: fleet's own
 fn stage_private_inputs(hub_dir: &str, work: &Path, host_dir: Option<&str>) -> Result<PathBuf, &'static str> {
     let dest = match host_dir {
         Some(hd) => {
@@ -954,6 +959,7 @@ fn no_symlink_parents(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// writes: fleet's own
 fn append_verdict(path: &Path, row: &Value) -> bool {
     (|| -> Result<(), String> {
         if let Some(p) = path.parent() { fs::create_dir_all(p).map_err(|e| e.to_string())?; }
@@ -1032,6 +1038,7 @@ fn well_formed_row(row: &Value) -> bool {
     }
 }
 
+// writes: fleet's own
 fn run_one(kw: &TargetKwargs, source: &str, conf: &FabConf, settings: &ReleaseSettings, now_secs: u64) -> (Value, Option<bool>, PathBuf) {
     let (began, started) = (Instant::now(), now_secs as i64);
     let root = release_repo(kw.repo.as_deref(), conf, settings);
@@ -1071,7 +1078,10 @@ fn run_one(kw: &TargetKwargs, source: &str, conf: &FabConf, settings: &ReleaseSe
     let mut lo = OpenOptions::new();
     lo.create(true).append(true);
     match open_no_follow(&log, &mut lo, false) {
-        Ok(mut fh) => { let _ = writeln!(fh, "fab release nightly: {source} run of {} ({trunk_ref}) from {}", root.display(), deploy_tree.display()); }
+        Ok(mut fh) => {
+            let line = format!("fab release nightly: {source} run of {} ({trunk_ref}) from {}\n", root.display(), deploy_tree.display());
+            let _ = fh.write_all(line.as_bytes());
+        }
         Err(e) => return finish(UNKNOWN, Some("source"), format!("cannot create the night's log: {e}"), &mut steps, &trunk_sha, &cand_sha, &host),
     }
     let sha = match refresh_release_trunk(&root, trunk_ref) {

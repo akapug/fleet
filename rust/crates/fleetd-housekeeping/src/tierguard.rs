@@ -218,30 +218,29 @@ impl Guard {
         let mut result: Option<bool> = None;
         let frozen = freeze(&path, true);
         let max_rounds = self.int("tierguard.max_rounds").max(1) as u32;
-        let mut ancestor: Option<String> = None;
+        // The capped slice goes in the call that puts the first scope in it. Asked for alone it is an empty slice, and
+        // the manager stopped 4 in 5 of them before the scope's call came: the unit stayed, and every look tried again.
+        let parent = ancestor_name(&stem, &to_slice);
+        let mut lines = Some(carried(&path));
         for _ in 0..max_rounds {
             let pids = members(&path);
             if pids.is_empty() {
                 break;
             }
-            if ancestor.is_none() {
-                ancestor = self.ancestor(name, &stem, &to_slice, &carried(&path), run);
-                if ancestor.is_none() {
-                    result = Some(false);
-                    break;
-                }
-            }
             let n = self.rounds.get(name).copied().unwrap_or(0);
             self.rounds.insert(name.to_owned(), n + 1);
             let unit = if n == 0 { format!("{stem}.scope") } else { format!("{stem}-{}.scope", n + 1) };
-            let parent = ancestor.clone().unwrap_or_default();
             let line = if is_tool_scope(&self.words("box_weight.tool_scopes"), &unit) {
                 tool_props(self.int("box_weight.tool_memory_high_mb"), self.int("box_weight.tool_io_weight"))
             } else {
                 Vec::new()
             };
-            let argv = adopt_argv(&unit, &pids, &parent, &line);
+            let argv = adopt_argv(&unit, &pids, &parent, &line, lines.as_deref());
             let (rc, err) = run(&argv);
+            // A slice that stands is refused by name when it is asked for again; the next round moves into it.
+            if rc == 0 || err.contains("already loaded") {
+                lines = None;
+            }
             if rc == 0 {
                 result = Some(true);
                 gone(&path, &pids, MOVE_WAIT);
@@ -257,20 +256,6 @@ impl Guard {
             self.moved += 1;
         }
         result
-    }
-
-    fn ancestor(
-        &self,
-        _name: &str,
-        stem: &str,
-        to_slice: &str,
-        props: &[(String, String, String)],
-        run: &mut dyn FnMut(&[String]) -> (i32, String),
-    ) -> Option<String> {
-        let unit = ancestor_name(stem, to_slice);
-        let argv = slice_argv(&unit, props);
-        let (rc, _) = run(&argv);
-        if rc == 0 { Some(unit) } else { None }
     }
 }
 
@@ -419,20 +404,14 @@ fn push_one(argv: &mut Vec<String>, name: &str, sig: &str, value: &str) {
     argv.push(value.to_owned());
 }
 
-fn slice_argv(unit: &str, props: &[(String, String, String)]) -> Vec<String> {
-    let mut argv = bus_head("StartTransientUnit", "ssa(sv)a(sa(sv))");
-    argv.push(unit.to_owned());
-    argv.push("fail".to_owned());
-    argv.push((1 + props.len()).to_string());
-    push_one(&mut argv, "CollectMode", "s", "inactive-or-failed");
-    for (name, sig, value) in props {
-        push_one(&mut argv, name, sig, value);
-    }
-    argv.push("0".to_owned());
-    argv
-}
-
-fn adopt_argv(unit: &str, pids: &[u32], parent: &str, props: &[(String, String, String)]) -> Vec<String> {
+/// One call: the scope `unit` over `pids` in the slice `parent`, and, with `slice_lines`, that slice made by the same call.
+fn adopt_argv(
+    unit: &str,
+    pids: &[u32],
+    parent: &str,
+    props: &[(String, String, String)],
+    slice_lines: Option<&[(String, String, String)]>,
+) -> Vec<String> {
     let mut argv = bus_head("StartTransientUnit", "ssa(sv)a(sa(sv))");
     argv.push(unit.to_owned());
     argv.push("fail".to_owned());
@@ -448,7 +427,15 @@ fn adopt_argv(unit: &str, pids: &[u32], parent: &str, props: &[(String, String, 
     for (name, sig, value) in props {
         push_one(&mut argv, name, sig, value);
     }
-    argv.push("0".to_owned());
+    let Some(slice_lines) = slice_lines else {
+        argv.push("0".to_owned());
+        return argv;
+    };
+    argv.extend(["1".to_owned(), parent.to_owned(), (1 + slice_lines.len()).to_string()]);
+    push_one(&mut argv, "CollectMode", "s", "inactive-or-failed");
+    for (name, sig, value) in slice_lines {
+        push_one(&mut argv, name, sig, value);
+    }
     argv
 }
 

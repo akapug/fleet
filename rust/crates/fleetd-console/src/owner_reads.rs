@@ -8,8 +8,9 @@ use crate::decisions::DecisionStore;
 use fleetd_chat::rows::read_checked;
 use fleetd_chat::store::ChatStore;
 use fleetd_infra::crypto::{hex_encode, sha256};
+use fleetd_infra::fs::configwrite;
 use fleetd_infra::time::UtcTimestamp;
-use fleetd_store::settings::{rungs::RUNGS_KEY, val};
+use fleetd_store::settings::{products::Product, rungs::RUNGS_KEY, val};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -71,6 +72,7 @@ pub(crate) const STORE_SUBDIRS: [&str; 6] = ["premises", "heuristics", "lexicon"
 pub(crate) fn read_api(store: &DecisionStore, path: &str, param: &str) -> Option<Result<Value, (u16, String)>> {
     let res = match path {
         "/api/owner/accounts" => read_accounts(store, param),
+        "/api/owner/break-glass" => store.break_glass("read", Map::new()).map_err(|why| (503, why)),
         "/api/owner/burn/families" => read_burn_families(store),
         "/api/owner/capacity" => read_capacity(store, param),
         "/api/owner/codex-reset" => read_codex_reset(store, param),
@@ -438,32 +440,63 @@ pub(crate) fn resolve_estate_config_path(
     Ok((path, canon, kind))
 }
 
-pub(crate) fn has_mixed_newlines(content: &str) -> bool {
-    let has_crlf = content.contains("\r\n");
-    let has_bare_lf = content.as_bytes().windows(2).any(|w| w[0] != b'\r' && w[1] == b'\n') || content.starts_with('\n');
-    has_crlf && has_bare_lf
+/// The config writer's backups dir — `owner_web.config_backups_dir`, `~` the fleet home's user as a seat's start and `fleet configs edit` resolve it — the one dir whose `.write-<hash>.lock` every writer of a file takes.
+pub(crate) fn config_backups_dir(store: &DecisionStore) -> PathBuf {
+    const DEFAULT: &str = "~/.cache/fleet/config-backups";
+    let raw = read_settings_map(store)
+        .ok()
+        .and_then(|map| {
+            map.get("owner_web.config_backups_dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(str::to_owned)
+        })
+        .filter(|word| !word.is_empty())
+        .unwrap_or_else(|| DEFAULT.to_owned());
+    configwrite::expand_path(&raw, fleet_home_root(store).and_then(Path::parent))
 }
 
-pub(crate) fn read_config_backups(store: &DecisionStore, target_path: &str) -> Vec<Value> {
-    let base = store.global_dir().join("config-backups");
-    let Ok(entries) = fs::read_dir(&base) else { return Vec::new() };
-    let mut names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".orig")).collect();
-    names.sort_by(|a, b| b.cmp(a));
-    let mut out = Vec::new();
-    for name in names {
-        let Ok(Some((doc, _))) = read_json_opt(&base.join(&name), 65_536) else { continue };
-        if doc.get("orig").and_then(Value::as_str) == Some(target_path) {
+pub(crate) fn read_config_backups(store: &DecisionStore, display_path: &str, canon_path: &Path) -> Vec<Value> {
+    let canon_str = canon_path.display().to_string();
+    let legacy = store.global_dir().join("config-backups");
+    let mut dirs = vec![config_backups_dir(store)];
+    if legacy != dirs[0] {
+        dirs.push(legacy);
+    }
+    let mut seen = HashSet::new();
+    let mut found: Vec<(String, Value)> = Vec::new();
+    for base in dirs {
+        let Ok(entries) = fs::read_dir(&base) else { continue };
+        let mut names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".orig")).collect();
+        names.sort_by(|a, b| b.cmp(a));
+        for name in names {
+            let Ok(Some((doc, _))) = read_json_opt(&base.join(&name), 65_536) else { continue };
+            let orig = doc.get("orig").and_then(Value::as_str).unwrap_or("");
+            // Writers name the file as they reached it; the same file under another spelling
+            // still counts when it still stands at the canon path.
+            let same = orig == display_path
+                || orig == canon_str
+                || (Path::new(orig).file_name() == canon_path.file_name()
+                    && fs::canonicalize(orig).ok().as_deref() == Some(canon_path));
+            if !same { continue; }
             let stamp = name.split("__").next().unwrap_or("").split('-').next().unwrap_or("");
             let at = if stamp.len() >= 13 {
                 format!("{}-{}-{} {}:{} UTC", &stamp[0..4], &stamp[4..6], &stamp[6..8], &stamp[9..11], &stamp[11..13])
             } else { stamp.to_owned() };
-            let bname = name.trim_end_matches(".orig");
-            out.push(json!({"backup": base.join(bname).display().to_string(), "at": at}));
-            if out.len() >= CONFIG_BACKUPS_SHOWN { break; }
+            let backup = base.join(name.trim_end_matches(".orig"));
+            if !seen.insert(backup.clone()) { continue; }
+            found.push((name, json!({"backup": backup.display().to_string(), "at": at})));
         }
     }
-    out
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    let shown = read_settings_map(store)
+        .ok()
+        .and_then(|m| m.get("owner_web.config_backups_shown").and_then(Value::as_u64))
+        .filter(|&n| (1..=200).contains(&n))
+        .map(|n| n as usize)
+        .unwrap_or(CONFIG_BACKUPS_SHOWN);
+    found.into_iter().take(shown).map(|(_, v)| v).collect()
 }
 
 fn read_config(store: &DecisionStore, raw_path: &str) -> Result<Value, (u16, String)> {
@@ -473,75 +506,37 @@ fn read_config(store: &DecisionStore, raw_path: &str) -> Result<Value, (u16, Str
         "Not opened",
         "say which file: its full path as Configs lists it",
     )?;
-    let bytes = match read_regular(&canon, store.max_bytes()) {
-        Ok(Some(b)) => b,
-        Ok(None) => return Err((400, format!("Not opened: {} does not exist", path.display()))),
-        Err(why) => return Err((400, format!("Not opened: {why}"))),
-    };
-    let content = String::from_utf8(bytes.clone()).map_err(|_| (400, "Not opened: file is not valid UTF-8".into()))?;
+    let got = configwrite::read(&canon).map_err(|e| (400, format!("Not opened: {}", e.message)))?;
+    if !got.exists {
+        return Err((400, format!("Not opened: {} does not exist", path.display())));
+    }
+    let path_str = path.display().to_string();
     let (editable, reason) = if is_project_modules_json(store, &path) || is_project_modules_json(store, &canon) {
         (false, "fleet's per-project module config; use `fleet modules apply` for its schema and change log")
-    } else if has_mixed_newlines(&content) {
+    } else if got.newline == configwrite::Newline::Mixed {
         (false, "a file with mixed newline styles is read only")
     } else { (true, "") };
-    let path_str = path.display().to_string();
-    Ok(json!({"path": path_str, "type": kind, "editable": editable, "reason": reason, "content": content,
-        "revision": hex_encode(&sha256(&[&bytes])), "backups": read_config_backups(store, &path_str)}))
+    Ok(json!({"path": path_str, "type": kind, "editable": editable, "reason": reason, "content": got.content,
+        "revision": got.revision, "backups": read_config_backups(store, &path_str, &canon)}))
 }
 
-pub(crate) fn read_task_map(store: &DecisionStore) -> Result<BTreeMap<String, Value>, String> {
-    let Some((doc, _)) = read_json_opt(&store.global_dir().join("task-fold.json"), store.max_bytes())? else { return Ok(BTreeMap::new()) };
-    let mut rows = BTreeMap::new();
-    let mut push_arr = |list: Vec<Value>| {
-        for item in list { if let Some(id) = item.get("id").and_then(Value::as_str) { rows.insert(id.to_owned(), item); } }
-    };
-    match doc {
-        Value::Object(mut map) => match map.remove("tasks") {
-            Some(Value::Object(tmap)) => rows.extend(tmap),
-            Some(Value::Array(list)) => push_arr(list),
-            Some(_) => return Err("task-fold.json tasks field is malformed".into()),
-            None => for (k, v) in map { if v.is_object() { rows.insert(k, v); } },
-        },
-        Value::Array(list) => push_arr(list),
-        _ => return Err("task-fold.json is not a JSON object or array".into()),
-    }
-    Ok(rows)
-}
-
-fn lookup_task<'a>(rows: &'a BTreeMap<String, Value>, rid: &str) -> Option<&'a Value> {
-    rows.get(rid).or_else(|| rows.get(&format!("task/{}", rid.trim_start_matches('#'))))
-}
-
-fn show_task_live(store: &DecisionStore, rid: &str) -> Option<Result<Option<Value>, String>> {
-    let op = store.ops()?;
+/// The row as duty 8 reads it, live or closed; None when no ledger holds it.
+pub(crate) fn show_task(store: &DecisionStore, rid: &str) -> Result<Option<Value>, String> {
+    let op = store.ops().ok_or("duty 8's task record is not bound to this door")?;
     let digits = rid.strip_prefix('#').unwrap_or(rid);
     let id = if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) { format!("task/{digits}") } else { rid.to_owned() };
-    let verb = match crate::live::task_verb(op, "task.show", &[&id, "--json"]) {
-        Ok(v) => v,
-        Err(why) => return Some(Err(why)),
-    };
-    if verb.exit == 1 {
-        return Some(Ok(None));
-    }
-    Some(crate::live::verb_json(&verb).map(Some))
+    let verb = crate::live::task_verb(op, "task.show", &[&id, "--json"])?;
+    if verb.exit == 1 { return Ok(None); }
+    crate::live::verb_json(&verb).map(Some)
 }
 
 fn read_force_move(store: &DecisionStore, row: &str) -> Result<Value, (u16, String)> {
     let rid = row.trim();
     if rid.is_empty() { return Err((400, "name the row".into())); }
-    let owned_task;
-    let task = if let Some(res) = show_task_live(store, rid) {
-        owned_task = match res {
-            Ok(Some(t)) => t,
-            Ok(None) => return Err((503, format!("Not read: no record {rid}"))),
-            Err(why) => return Err((503, format!("Not read: {why}"))),
-        };
-        &owned_task
-    } else {
-        let rows = read_task_map(store).map_err(|e| (503, format!("Not read: {e}")))?;
-        let Some(t) = lookup_task(&rows, rid) else { return Err((404, format!("Not read: no such task {rid}"))) };
-        owned_task = t.clone();
-        &owned_task
+    let task = match show_task(store, rid) {
+        Ok(Some(task)) => task,
+        Ok(None) => return Err((404, format!("Not read: no such task {rid}"))),
+        Err(why) => return Err((503, format!("Not read: {why}"))),
     };
     let claimed = task.get("refs").and_then(Value::as_array).into_iter().flatten()
         .filter_map(Value::as_str).find(|r| r.starts_with("claimed:")).map(|s| json!(s)).unwrap_or(Value::Null);
@@ -961,24 +956,16 @@ fn read_store_review(store: &DecisionStore) -> Value {
 fn read_task_notes(store: &DecisionStore, raw_id: &str) -> Result<Value, (u16, String)> {
     let rid = raw_id.trim();
     if rid.is_empty() { return Err((400, "id is required".into())); }
-    let owned_row;
-    let row = if let Some(res) = show_task_live(store, rid) {
-        owned_row = match res {
-            Ok(Some(r)) => r,
-            Ok(None) => return Err((404, format!("{rid} does not exist"))),
-            Err(why) => return Ok(json!({"unavailable": true, "why": why})),
-        };
-        &owned_row
-    } else {
-        let rows = match read_task_map(store) { Ok(r) => r, Err(why) => return Ok(json!({"unavailable": true, "why": why})) };
-        let Some(r) = lookup_task(&rows, rid) else { return Err((404, format!("{rid} does not exist"))) };
-        owned_row = r.clone();
-        &owned_row
+    let row = &match show_task(store, rid) {
+        Ok(Some(row)) => row,
+        Ok(None) => return Err((404, format!("{rid} does not exist"))),
+        Err(why) => return Ok(json!({"unavailable": true, "why": why})),
     };
     let tid = row.get("id").and_then(Value::as_str).unwrap_or(rid);
     let comments: Vec<Value> = row.get("comments").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object).map(|c| {
         let ts = c.get("ts").and_then(Value::as_str).unwrap_or("");
-        let ts_epoch = c.get("ts_epoch").and_then(Value::as_i64).or_else(|| UtcTimestamp::parse_iso_utc(ts).map(|t| t.unix_parts().0));
+        // The native record stamps a comment with `at`, the routed ledgers with `ts`.
+        let ts_epoch = c.get("ts_epoch").or_else(|| c.get("at")).and_then(Value::as_f64).map(|at| at as i64).or_else(|| UtcTimestamp::parse_iso_utc(ts).map(|t| t.unix_parts().0));
         let by = c.get("by").and_then(Value::as_str).filter(|s| !s.is_empty());
         let author = c.get("author").and_then(Value::as_str).filter(|s| !s.is_empty()).or(by).unwrap_or("legacy");
         let mut item = json!({"ts": ts, "ts_epoch": ts_epoch, "by": by, "author": author, "text": c.get("text").and_then(Value::as_str).unwrap_or("")});
@@ -997,6 +984,15 @@ fn read_task_notes(store: &DecisionStore, raw_id: &str) -> Result<Value, (u16, S
         json!({"room": room, "total": total, "lines": lines})
     } else { Value::Null };
     Ok(json!({"id": tid, "comments": comments, "note": s_of(row, "note"), "meld": meld}))
+}
+
+/// Each switch as it stands: his override, else the catalog's own default. The Switches page and the door's form read it.
+pub(crate) fn toggle_rows<'s>(settings: &Map<String, Value>, product: Option<&Product>, specs: impl IntoIterator<Item = &'s ToggleSpec>) -> Map<String, Value> {
+    let ga = match settings.get("actuators.enabled") { None => Ok(true), Some(Value::Bool(b)) => Ok(*b), Some(_) => Err(()) };
+    specs.into_iter().map(|spec| {
+        let cat_default = if settings.contains_key(spec.key) { None } else { product.and_then(|p| p.lookup(spec.key, None)).map(|(v, _)| val::to_serde(&v)) };
+        (spec.name.to_owned(), eval_toggle(spec, settings, ga, cat_default))
+    }).collect()
 }
 
 fn eval_toggle(spec: &ToggleSpec, settings: &Map<String, Value>, ga: Result<bool, ()>, cat_default: Option<Value>) -> Value {
@@ -1025,16 +1021,11 @@ pub(crate) fn read_toggle(store: &DecisionStore, name: &str) -> Result<Value, (u
             if hook_member.is_some() { toggles.insert(name.to_owned(), unk("judge.rungs")); }
         }
         Ok(settings) => {
-            let ga = match settings.get("actuators.enabled") { None => Ok(true), Some(Value::Bool(b)) => Ok(*b), Some(_) => Err(()) };
             let product = crate::owner_writes::settings_product(store).ok();
-            for spec in requested {
-                let cat_default = if settings.contains_key(spec.key) { None }
-                else { product.as_ref().and_then(|p| p.lookup(spec.key, None)).map(|(v, _)| val::to_serde(&v)) };
-                toggles.insert(spec.name.to_owned(), eval_toggle(spec, &settings, ga, cat_default));
-            }
+            toggles = toggle_rows(&settings, product.as_ref(), requested);
             if let Some(member) = hook_member {
                 // No override is the shipped list, which the judge runs; never no rung.
-                let shipped = || crate::owner_writes::settings_product(store).ok().and_then(|p| p.lookup(RUNGS_KEY, None)).map(|(v, _)| val::to_serde(&v));
+                let shipped = || product.as_ref().and_then(|p| p.lookup(RUNGS_KEY, None)).map(|(v, _)| val::to_serde(&v));
                 let raw = settings.get(RUNGS_KEY).cloned().or_else(shipped).unwrap_or_default();
                 let entry = match raw.as_array() {
                     Some(arr) if arr.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty())) =>

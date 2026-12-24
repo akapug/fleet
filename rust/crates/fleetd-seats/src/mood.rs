@@ -1,12 +1,12 @@
 
+use fleetd_infra::filecache::FileStamp;
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fleetd_infra::duty::{CliAnswer, Roster};
-use fleetd_infra::fs::{chain, replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::{chain, lock_refusal, replace_atomic, ReplaceOptions};
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
@@ -27,6 +27,8 @@ const WORD_MAX: usize = 24;
 const LINE_MAX: usize = 200;
 const KUDOS_KIND: &str = "kudos";
 const LIMIT_KIND: &str = "limit";
+/// A `--blocker` that says there is none: recorded as none, so it pages nobody.
+const NO_BLOCKER: [&str; 5] = ["none", "no", "nothing", "n/a", "-"];
 /// One seat file read whole, and one history file (the live one or its `.1` roll), as the hooks' reader bounds them.
 const SEAT_FILE_MAX: u64 = 1 << 20;
 const HISTORY_MAX: u64 = 32 << 20;
@@ -308,7 +310,7 @@ fn set_verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
     };
     let get = |k: &str| values.get(k).map(String::as_str);
     let checked = check(&words[0], get("--rating"), get("--why"), get("--win")).and_then(|mut fields| {
-        fields.blocker = line(get("--blocker").filter(|b| !b.is_empty()), "--blocker")?;
+        fields.blocker = line(get("--blocker").filter(|b| !b.is_empty()), "--blocker")?.filter(|b| !NO_BLOCKER.contains(&b.to_lowercase().trim_end_matches('.')));
         fields.axes = check_axes(&axis_specs, &evidence_specs, &ctx.knobs.axes)?;
         match get("--lane") {
             Some(lane) if !is_lane(lane) => Err("--lane is one token of 64 characters or fewer (letters, digits, . _ / -)".to_owned()),
@@ -393,9 +395,10 @@ fn record(state_dir: &Path, seat: &str, f: &Fields, knobs: &Knobs, now: f64) -> 
     let lock_deadline = Instant::now()
         .checked_add(knobs.lock_wait.min(Duration::from_secs(86_400)))
         .unwrap_or_else(Instant::now);
-    let Ok(_held) = chain::lock(&dir.join(format!("{key}.checkin")), lock_deadline, LOCK_POLL) else {
-        return Err("the seat's check-in lock could not be had; retry the check-in".into());
-    };
+    let checkin = dir.join(format!("{key}.checkin"));
+    let _held = chain::lock(&checkin, lock_deadline, LOCK_POLL).map_err(|e| {
+        lock_refusal(&sibling(&checkin, ".lock"), &e, "the seat's check-in lock is held by another writer; retry the check-in")
+    })?;
     if f.lane.as_deref().is_none_or(str::is_empty) {
         let text = pyjson::dumps_indented_utf8(&row, 2) + "\n";
         replace_atomic(&dir.join(format!("{key}.json")), text.as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| written(&e))?;
@@ -440,9 +443,8 @@ fn append(dest: &Path, row: &PyJson, knobs: &Knobs) -> Result<(), String> {
     let lock_deadline = Instant::now()
         .checked_add(knobs.lock_wait.min(Duration::from_secs(86_400)))
         .unwrap_or_else(Instant::now);
-    let Ok(_held) = chain::lock(dest, lock_deadline, LOCK_POLL) else {
-        return Err("the mood ledger's lock was never held".into());
-    };
+    let _held = chain::lock(dest, lock_deadline, LOCK_POLL)
+        .map_err(|e| lock_refusal(&sibling(dest, ".lock"), &e, "the mood ledger's lock is held by another writer"))?;
     if std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file() && m.len() > knobs.roll_bytes) {
         let rolled = sibling(dest, ".1");
         if std::fs::rename(dest, &rolled).is_ok() {
@@ -506,11 +508,8 @@ fn ts_epoch(text: &str) -> Option<i64> {
     UtcTimestamp::parse_rfc3339(text).or_else(|| UtcTimestamp::parse_iso_utc(text)).map(|t| t.as_unix_f64().floor() as i64)
 }
 
-type FileStamp = (u64, u64, u64, i128, i128);
 type HistoryKey = [Option<FileStamp>; 2];
 
-/// Racy-clean window matching `fleetd_infra::filecache::RACY_NS` (2 s).
-const HISTORY_RACY_NS: i128 = 2_000_000_000;
 
 struct CachedHistory {
     path: PathBuf,
@@ -536,14 +535,6 @@ fn history_cache() -> &'static Mutex<Vec<CachedHistory>> {
     })
 }
 
-fn meta_stamp(meta: &std::fs::Metadata) -> (FileStamp, bool) {
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-    let settled = fleetd_infra::time::unix_now_ns()
-        .is_some_and(|now| now - mtime_ns.max(ctime_ns) > HISTORY_RACY_NS);
-    ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
-}
-
 /// The history's rows, the rolled `.1` before the live file, each whole JSON line that is an object; and why a file did
 /// not read, when one did not. Backed by a racy-clean stat-keyed parsed cache over streaming `Lines` reads so steady-state
 /// polls read zero disk bytes while cold or changed files over 32 MiB still stream unbounded.
@@ -555,7 +546,7 @@ fn history_rows(state_dir: &Path) -> (Arc<Vec<Map<String, Value>>>, Option<Strin
     for (idx, path) in paths.iter().enumerate() {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_file() => {
-                let (stamp, settled) = meta_stamp(&meta);
+                let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
                 pre_stamps[idx] = Some(stamp);
                 if !settled {
                     all_settled = false;
@@ -573,10 +564,7 @@ fn history_rows(state_dir: &Path) -> (Arc<Vec<Map<String, Value>>>, Option<Strin
                 e.path == state_dir && e.why.is_none() && e.key == pre_stamps
             }) {
                 let rows = Arc::clone(&held[pos].rows);
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return (rows, None);
             }
         }
@@ -603,7 +591,7 @@ fn history_rows(state_dir: &Path) -> (Arc<Vec<Map<String, Value>>>, Option<Strin
                 continue;
             }
         };
-        let (stamp, _) = meta_stamp(&meta);
+        let (stamp, _) = fleetd_infra::filecache::meta_stamp(&meta);
         post_stamps[idx] = Some(stamp);
         let read = fleetd_infra::lines::Lines::new(&file, 0).for_each(|line| {
             if !line.terminated || line.over_long {
@@ -623,16 +611,12 @@ fn history_rows(state_dir: &Path) -> (Arc<Vec<Map<String, Value>>>, Option<Strin
     let rows = Arc::new(rows);
     if why.is_none() && all_settled && post_stamps == pre_stamps {
         if let Ok(mut held) = history_cache().lock() {
-            held.retain(|e| e.path != state_dir);
-            while held.len() >= MOOD_HISTORY_CACHE_MAX {
-                held.remove(0);
-            }
-            held.push(CachedHistory {
+            fleetd_infra::filecache::hold_newest(&mut held, MOOD_HISTORY_CACHE_MAX, CachedHistory {
                 path: state_dir.to_path_buf(),
                 key: post_stamps,
                 rows: Arc::clone(&rows),
                 why: None,
-            });
+            }, |a, b| a.path == b.path);
         }
     }
     (rows, why)
@@ -1052,8 +1036,14 @@ mod hardening_w2_tests {
             axes: BTreeMap::new(),
         };
         let res = record(&dir, "alpha", &fields, &knobs, 1_700_000_000.0);
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_ok(), "record must not panic on Duration::MAX lock_wait: {res:?}");
+        // A lock no wait can get names its reason and the act, never "retry".
+        let lock = std::fs::read_dir(mood_dir(&dir)).unwrap().flatten().map(|e| e.path())
+            .find(|p| p.to_string_lossy().ends_with(".checkin.lock")).unwrap();
+        std::fs::hard_link(&lock, dir.join("second-name")).unwrap();
+        let why = record(&dir, "alpha", &fields, &knobs, 1_700_000_001.0).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(why.contains("2 names") && why.contains("-samefile") && !why.contains("retry the check-in"), "{why}");
     }
 
     #[test]

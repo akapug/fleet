@@ -68,7 +68,7 @@ claim_parent_current() {
     [ "$(stat -c '%d:%i %u %a' -- "$parent" 2>/dev/null)" = "$QROOT_ID $ME_U 700" ]
 }
 
-# Keep the node's hot job marker (docker_gc::job_state) as well as the legacy log marker.
+# Keep the node's hot job marker as well as the legacy log marker.
 socket_retained(){ local S="${2:-$H/jobs/$1}/socket-retained"
   [ -e "$S" ] || [ -L "$S" ] || [ -e "$L/$1.socket-retained" ] || [ -L "$L/$1.socket-retained" ]; }
 
@@ -85,7 +85,7 @@ claimed_eligible() {
     LEFT="the entry at the judged name is not the judged dir (dev:inode $DI)"; return 1
   fi
   MT=$(stat -c '%Y' -- "$Q" 2>/dev/null) || { LEFT="the claimed directory age did not read"; return 1; }
-  if ! [ "$MT" -lt "$(class_cutoff "$C")" ] || [ -e "$D" ] || [ -L "$D" ] || [ -e "$Q/.fab-keep" ] || [ -L "$Q/.fab-keep" ] ||
+  if ! class_due "$C" "$Q" "$MT" || [ -e "$D" ] || [ -L "$D" ] || [ -e "$Q/.fab-keep" ] || [ -L "$Q/.fab-keep" ] ||
     { [ "$C" = out ] && { [ -e "$Q/.fab-gate-authority" ] || [ -L "$Q/.fab-gate-authority" ] || socket_retained "$B"; }; } ||
     { [ "$C" = hot ] && { [ -e "$R/claims/$B" ] || [ -L "$R/claims/$B" ] || socket_retained "$B" "$Q"; }; } ||
     { [ -e "$L/$B.spec" ] && [ ! -e "$L/$B.exit" ]; }; then
@@ -226,7 +226,109 @@ reap_dir() {
 NOW=$(date +%s 2>/dev/null || echo 0)
 CUTOFF=$((NOW - DAYS * 86400))
 OUT_CUTOFF=$((NOW - (DAYS + 1) * 86400))
-class_cutoff(){ if [ "$1" = out ]; then echo "$OUT_CUTOFF"; else echo "$CUTOFF"; fi; }
+class_due(){ if [ "$1" = out ]; then out_due "$2" "$3"; else [ "$3" -lt "$CUTOFF" ]; fi; }
+# Run a command holding directory $1's own exclusive lock, which nothing that uses the directory shares: a job holds the
+# shared one on its home for its life (SANDBOX_SH), and an attempt's output is held while it is collected, read or marked
+# (REMOTE_RUN_SH, REMOTE_ARTIFACTS_TAR_SH, MARK_FETCHED_SH). 75, with LOCK_WHY, when it was not just taken on the directory at that
+# name, or on a filesystem not known to keep its locks on this box alone: over a network one another box's jobs would not show.
+lock_dir(){ local D=$1 T FD RC; shift
+  [ ! -L "$D" ] && [ -d "$D" ] || { LOCK_WHY="not a plain directory"; return 75; }
+  { exec {FD}<"$D"; } 2>/dev/null || { LOCK_WHY="it does not open"; return 75; }
+  T=$(stat -f -c %T -- "/proc/self/fd/$FD" 2>/dev/null)
+  case "$T" in ext2/ext3|btrfs|xfs|tmpfs|zfs|f2fs|bcachefs) ;; *)
+    exec {FD}<&-; LOCK_WHY="other boxes may not see locks on ${T:-an unread filesystem}"; return 75;; esac
+  if flock -xn "$FD" 2>/dev/null && [ ! -L "$D" ] && [ "$D" -ef "/proc/self/fd/$FD" ]; then "$@"; RC=$?
+  else LOCK_WHY="in use"; RC=75; fi
+  exec {FD}<&-
+  return "$RC"
+}
+CGRACE="${25:-3600}"; case "$CGRACE" in ''|*[!0-9]*) CGRACE=3600;; esac
+att_live(){ local P= M= CT=
+  case "$1" in ''|.*|*/*) return 1;; esac
+  if [ -e "$R/claims/$1" ] && [ ! -e "$L/$1.exit" ]; then
+    read -r P < "$L/$1.pid" 2>/dev/null
+    case "$P" in ''|*[!0-9]*) P=;; esac
+    [ -n "$P" ] && kill -0 "$P" 2>/dev/null && return 0
+    # REMOTE_RUN_SH still collects artifacts after wait. As in REMOTE_ADOPT_SH's _fab_alive,
+    # an old monitor pid is not enough: its argv must still name this attempt.
+    if [ -r "$L/$1.mpid" ] && read -r M < "$L/$1.mpid"; then
+      case "$M" in ''|*[!0-9]*) return 0;; esac
+      if [ -r "/proc/$M/cmdline" ] && tr '\0' '\n' < "/proc/$M/cmdline" 2>/dev/null | grep -Fxq -- "$1"; then return 0; fi
+    fi
+    # No payload pid yet: live within the grace, measured from the claim's making. An age that does not read is live.
+    if [ -z "$P" ]; then
+      CT=$(stat -c %Y -- "$R/claims/$1" 2>/dev/null) || return 0
+      case "$CT" in ''|*[!0-9]*) return 0;; esac
+      [ "$NOW" -gt 0 ] && [ $((NOW - CT)) -ge "$CGRACE" ] || return 0
+    fi
+  fi
+  [ -e "$L/$1.spec" ] && [ ! -e "$L/$1.exit" ] && [ ! -e "$L/$1.orphaned" ]; }
+case "${6:-}" in ''|*[!0-9]*) OUT_IDLE_S=900;; *) OUT_IDLE_S=$6;; esac
+# Output its receiver has need not wait out the keep. $29, node.gc_out_fetched_h (0 is off): it goes that many hours after its
+# receipt. $30, node.gc_out_cap_gb (0 is no cap): over it, received output goes, longest received first. The receipt is
+# .fab-fetched (MARK_FETCHED_SH), made only once the job's submitter unpacked the delivery, checked every file and named the
+# manifest it holds. A tar that was sent, or a manifest that was read, is none: output nobody received keeps its days.
+# .fab-project, which the collector writes, names the repo in the lines below.
+FETCH_H="${29:-0}"; OUT_CAP_GB="${30:-0}"
+case "$FETCH_H" in ''|*[!0-9]*) FETCH_H=0;; esac
+case "$OUT_CAP_GB" in ''|*[!0-9]*) OUT_CAP_GB=0;; esac
+OUT_EARLY=0; TAB=$(printf '\t')
+out_fetched(){ local M="$1/.fabd-artifacts.json" F="$1/.fab-fetched" T  # when entry $1 was received; 1 when no mark says it was
+  [ -f "$M" ] && [ ! -L "$M" ] && [ -f "$F" ] && [ ! -L "$F" ] && [ ! "$F" -ot "$M" ] || return 1
+  T=$(stat -c %Y -- "$F" 2>/dev/null)
+  case "$T" in ''|*[!0-9]*) return 1;; esac
+  echo "$T"
+}
+out_due(){ local T  # may entry $1, last changed $2, go: past its days, or received before OUT_EARLY
+  [ "$2" -lt "$OUT_CUTOFF" ] && return 0
+  [ "$OUT_EARLY" -gt 0 ] && T=$(out_fetched "$1") && [ -n "$T" ] && [ "$T" -lt "$OUT_EARLY" ]
+}
+out_held(){ local B=${1##*/}
+  [ -L "$1" ] || [ ! -d "$1" ] || ! out_key_ok "$B" || [ -e "$1/.fab-gate-authority" ] || [ -e "$1/.fab-keep" ] || socket_retained "$B" || att_live "$B" ||
+    { [ -e "$L/$B.spec" ] && [ ! -e "$L/$B.exit" ]; }
+}
+out_reap_locked(){ local D=$1 ST MT
+  ! out_held "$D" || { LOCK_WHY="held"; return 75; }
+  ST=$(stat -c '%Y %d:%i' -- "$D" 2>/dev/null) || { LOCK_WHY="unreadable"; return 75; }
+  MT=${ST%% *}
+  out_due "$D" "$MT" || { LOCK_WHY="no longer due"; return 75; }
+  reap_dir out "$D" "${ST#* }"
+}
+out_reap(){ lock_dir "$1" out_reap_locked "$1"; local RC=$?
+  if [ "$RC" = 75 ]; then echo "class out: kept ${1##*/}: $LOCK_WHY"
+  elif [ "$RC" = 0 ]; then OUT_N=$((OUT_N + 1)); fi
+  return "$RC"; }
+gib(){ awk -v b="$1" 'BEGIN { printf "%.1fG", b / 1073741824 }'; }
+out_cap(){ local CAP=$((OUT_CAP_GB << 30)) ALL= SZ D T P UB=0 GONE=0 WHO ROWS UNF
+  ROWS=$(mktemp) && UNF=$(mktemp) || { echo "class out: UNKNOWN, no list could be made; nothing freed for node.gc_out_cap_gb"; return; }
+  du -b -d1 -- "$OUTD" > "$ROWS" 2>/dev/null
+  ALL=$(awk -F '\t' -v d="$OUTD" '$2 == d { print $1 }' "$ROWS")
+  case "$ALL" in ''|*[!0-9]*) echo "class out: UNKNOWN size of $OUTD; nothing freed for node.gc_out_cap_gb"; rm -f -- "$ROWS" "$UNF"; return;; esac
+  if [ "$ALL" -gt "$CAP" ]; then
+    OUT_EARLY=$((NOW - OUT_IDLE_S))
+    while IFS="$TAB" read -r SZ D; do
+      [ "$D" != "$OUTD" ] && ! out_held "$D" || continue
+      if T=$(out_fetched "$D") && [ -n "$T" ]; then [ "$T" -ge "$OUT_EARLY" ] || printf '%s\t%s\t%s\n' "$T" "$SZ" "$D"
+      else
+        P=; [ -L "$D/.fab-project" ] || read -r P < "$D/.fab-project"
+        case "$P" in ''|*[!A-Za-z0-9._-]*) P="no project recorded";; esac
+        UB=$((UB + SZ)); printf '%s\t%s\n' "$SZ" "$P" >> "$UNF"
+      fi
+    done < "$ROWS" 2>/dev/null > "$ROWS.fetched"
+    if [ "$UB" -gt "$CAP" ]; then
+      WHO=$(awk -F '\t' '{ s[$2] += $1 } END { for (p in s) printf "%.0f\t%s\n", s[p], p }' "$UNF" | sort -rn | head -5 | awk -F '\t' '{ printf "%s%s %.1fG", (NR > 1 ? ", " : ""), $2, $1 / 1073741824 }')
+      echo "class out: $(gib "$UB") that nobody received is over node.gc_out_cap_gb $OUT_CAP_GB by itself, so nothing went for it: $WHO"
+    else
+      while IFS="$TAB" read -r T SZ D; do
+        [ $((ALL - GONE)) -gt "$CAP" ] || break
+        P=$(stat -c '%d:%i' -- "$D" 2>/dev/null) && out_reap "$D" "$P" && GONE=$((GONE + SZ))
+      done < <(sort -n "$ROWS.fetched")
+      [ $((ALL - GONE)) -le "$CAP" ] || echo "class out: STILL OVER node.gc_out_cap_gb $OUT_CAP_GB: $(gib $((ALL - GONE))) left, $(gib "$UB") of it received by nobody; the rest is held, in use or received within ${OUT_IDLE_S}s"
+    fi
+    OUT_EARLY=0
+  fi
+  rm -f -- "$ROWS" "$ROWS.fetched" "$UNF"
+}
 DGC="${12:-0}"; DGRACE="${13:-900}"
 case "$DGRACE" in ''|*[!0-9]*) DGRACE=900;; esac
 if [ -d "$L" ]; then
@@ -277,18 +379,19 @@ if { [ -e "$OUTD" ] || [ -L "$OUTD" ]; } && ! out_root_ok; then
   echo "class out: left every entry ($OUT_WHY)"
   FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="out: $OUT_WHY"
 elif [ -d "$OUTD" ]; then
+  OUT_N=0; OUT_B0=$FREED_ALL
+  if [ "$FETCH_H" -gt 0 ]; then
+    OUT_EARLY=$((FETCH_H * 3600)); [ "$OUT_EARLY" -ge "$OUT_IDLE_S" ] || OUT_EARLY=$OUT_IDLE_S
+    OUT_EARLY=$((NOW - OUT_EARLY))
+  fi
   for D in "$OUTD/"*; do
-    [ -e "$D" ] || continue
-    [ -L "$D" ] && continue
-    BASE=${D##*/}
-    out_key_ok "$BASE" || continue
-    [ -e "$D/.fab-gate-authority" ] && continue
-    [ -e "$D/.fab-keep" ] && continue
-    socket_retained "$BASE" && continue
-    [ -e "$L/$BASE.spec" ] && [ ! -e "$L/$BASE.exit" ] && continue
+    out_held "$D" && continue
     ST=$(stat -c '%Y %d:%i' -- "$D" 2>/dev/null || echo "$NOW -"); MT=${ST%% *}
-    [ "$MT" -lt "$OUT_CUTOFF" ] && reap_dir out "$D" "${ST#* }"
+    out_due "$D" "$MT" && out_reap "$D" "${ST#* }"
   done
+  OUT_EARLY=0
+  [ "$OUT_CAP_GB" -eq 0 ] || out_cap
+  [ "$OUT_N" = 0 ] || echo "class out: freed $((FREED_ALL - OUT_B0)) bytes in $OUT_N tree(s)"
 fi
 if [ -d "$H/jobs" ]; then
   for D in "$H/jobs/"*; do
@@ -312,7 +415,7 @@ case "$CACHE_CAP_GB" in ''|*[!0-9]*) CACHE_CAP_GB=0;; esac
 case "$FLOOR_MB" in ''|*[!0-9]*) FLOOR_MB=0;; esac
 case "$FILL_CAP" in ''|*[!0-9]*) FILL_CAP=0;; esac
 T="$H/target"
-TAB=$(printf '\t')
+SLOTS="${27:-0}"; case "$SLOTS" in ''|*[!0-9]*) SLOTS=0;; esac
 CUT=$((NOW - IDLE_S))
 # node.gc_slot_idle_s ($26): a whole warm slot used within it goes only to pressure (the fill line, a waiting job) that older
 # slots and idle caches did not relieve, never to the target cap. REAP_CUT is the pass's cut for whole slots.
@@ -321,27 +424,9 @@ SLOT_IDLE_S="${26:-$IDLE_S}"; case "$SLOT_IDLE_S" in ''|*[!0-9]*) SLOT_IDLE_S=$I
 REAP_CUT=$((NOW - SLOT_IDLE_S))
 # _ct_lease appends only canonical positive integers. In particular, repo.0 and repo.01 are keys, not numbered slots.
 slot_repo(){ local N=${1##*/}; case "${N##*.}" in "$N"|''|0*|*[!0-9]*) echo "$N";; *) echo "${N%.*}";; esac; }
-CGRACE="${25:-3600}"; case "$CGRACE" in ''|*[!0-9]*) CGRACE=3600;; esac
-att_live(){ local P= M= CT=
-  case "$1" in ''|.*|*/*) return 1;; esac
-  if [ -e "$R/claims/$1" ] && [ ! -e "$L/$1.exit" ]; then
-    read -r P < "$L/$1.pid" 2>/dev/null
-    case "$P" in ''|*[!0-9]*) P=;; esac
-    [ -n "$P" ] && kill -0 "$P" 2>/dev/null && return 0
-    # REMOTE_RUN_SH still collects artifacts after wait. As in REMOTE_ADOPT_SH's _fab_alive,
-    # an old monitor pid is not enough: its argv must still name this attempt.
-    if [ -r "$L/$1.mpid" ] && read -r M < "$L/$1.mpid"; then
-      case "$M" in ''|*[!0-9]*) return 0;; esac
-      if [ -r "/proc/$M/cmdline" ] && tr '\0' '\n' < "/proc/$M/cmdline" 2>/dev/null | grep -Fxq -- "$1"; then return 0; fi
-    fi
-    # No payload pid yet: live within the grace, measured from the claim's making. An age that does not read is live.
-    if [ -z "$P" ]; then
-      CT=$(stat -c %Y -- "$R/claims/$1" 2>/dev/null) || return 0
-      case "$CT" in ''|*[!0-9]*) return 0;; esac
-      [ "$NOW" -gt 0 ] && [ $((NOW - CT)) -ge "$CGRACE" ] || return 0
-    fi
-  fi
-  [ -e "$L/$1.spec" ] && [ ! -e "$L/$1.exit" ] && [ ! -e "$L/$1.orphaned" ]; }
+# The same for a slot of $T, whose own lease tells slot 0 of a key that ends in a number (<key>.0) from another repo's slot. Only
+# a lease that names a holder tells it: slot_reap opens, and so makes, an empty one for every slot it has tried to take.
+held_repo(){ local N=${1##*/}; if [ -s "$T/.lease/$N.0" ]; then echo "$N"; else slot_repo "$N"; fi; }
 slot_held(){ local O=; read -r O < "$1" 2>/dev/null; att_live "$O"; }
 slot_reap() (
   local N=${1##*/} DIR=${1%/*}/.lease K FD; shift
@@ -389,16 +474,17 @@ reap_target(){
 # The cold units of slot $1 as "<last use>\t<bytes>\t<path in the slot>", least recently used first: each Cargo unit
 # (<profile>/build/<package>/<16 hex>, or under a <target triple>/) and each <profile>/incremental/<session dir> whose
 # newest mtime, and newest atime of a regular file, is older than $2 seconds; at most enough of them to free $3 bytes
-# (0: all). One find over the slot, never following a link or leaving its filesystem.
+# (0: all). One find over the slot, never following a link or leaving its filesystem. With $4 set, the incremental session
+# dirs alone.
 units_of(){
-  find "$1" -xdev -mindepth 3 -printf '%y\t%T@\t%A@\t%s\t%P\n' 2>/dev/null | awk -F '\t' -v OFS='\t' -v cut="$((NOW - $2))" -v need="$3" '
+  find "$1" -xdev -mindepth 3 -printf '%y\t%T@\t%A@\t%s\t%P\n' 2>/dev/null | awk -F '\t' -v OFS='\t' -v cut="$((NOW - $2))" -v only="${4:-}" '
     function h16(x) { return x ~ /^[0-9a-f]+$/ && length(x) == 16 }
     { n = split($5, s, "/"); k = ""
       if (n >= 4 && s[2] == "build" && h16(s[4])) k = s[1] "/build/" s[3] "/" s[4]
       else if (n >= 5 && s[3] == "build" && h16(s[5])) k = s[1] "/" s[2] "/build/" s[4] "/" s[5]
       else if (n >= 3 && s[2] == "incremental") k = s[1] "/incremental/" s[3]
       else if (n >= 4 && s[3] == "incremental") k = s[1] "/" s[2] "/incremental/" s[4]
-      if (k == "") next
+      if (k == "" || (only != "" && k !~ /\/incremental\//)) next
       t = $2 + 0; if ($1 == "f" && $3 + 0 > t) t = $3 + 0
       if (!(k in M) || t > M[k]) M[k] = t
       if ($1 != "d") B[k] += $4 }
@@ -425,7 +511,7 @@ apply_units(){
   echo "$N $B"
   return "$RC"
 }
-# Sweep slot $1's units colder than $2 seconds, enough to free $3 bytes (0: all), holding its lease. Sets SN and SB to
+# Sweep slot $1's units colder than $2 seconds, enough to free $3 bytes (0: all), holding its lease ($4 as units_of). Sets SN and SB to
 # the units and bytes gone; 1 when the slot is kept (SW_WHY says why).
 sweep_slot(){
   local D=$1 PLAN OUT RC=0
@@ -434,7 +520,7 @@ sweep_slot(){
   [ -d "$D" ] && [ ! -L "$D" ] || return 1
   if [ -n "$(find "$D" -xdev -name .fab-keep -print -quit 2>/dev/null)" ]; then SW_WHY=".fab-keep protected"; return 1; fi
   PLAN=$(mktemp) || return 1
-  units_of "$D" "$2" "$3" > "$PLAN"
+  units_of "$D" "$2" "$3" "${4:-}" > "$PLAN"
   if [ -s "$PLAN" ]; then
     OUT=$(slot_reap "$D" apply_units "$D" "$PLAN") || RC=$?
     if [ "$RC" = 75 ]; then SW_WHY="a job holds its lease"; rm -f -- "$PLAN"; return 1; fi
@@ -460,11 +546,11 @@ slot_used(){
   done; done
   echo "$M"
 }
-# Every warm slot as "<newest stamp>\t<bytes>\t<slot>" in $ROWS, and in $ROWS.order least recently used first but never a
-# repo's slot ahead of a higher one (each slot sorts at the newest stamp of itself and every higher slot of its repo).
+# Every warm slot as "<newest stamp>\t<bytes>\t<slot>" in $ROWS, and in $ROWS.order least recently used first, whatever its
+# number: a job leases the slot closest to its commit (node_runner _ct_order), so a low number can lie idle for hours.
 TOTAL=0; ROWS=
 slot_rows(){
-  local D MT SZ N S USED
+  local D MT SZ USED
   ROWS=$(mktemp) || return 1
   for D in "$T"/*; do
     [ -d "$D" ] && [ ! -L "$D" ] || continue
@@ -474,12 +560,7 @@ slot_rows(){
     TOTAL=$((TOTAL + SZ))
     printf '%s\t%s\t%s\n' "$MT" "$SZ" "$D" >> "$ROWS"
   done
-  while IFS="$TAB" read -r MT SZ D; do
-    N=${D##*/}; S=0; [ "$(slot_repo "$N")" = "$N" ] || S=${N##*.}
-    printf '%s\t%s\t%s\t%s\t%s\n' "$(slot_repo "$N")" "$S" "$MT" "$SZ" "$D"
-  done < "$ROWS" | sort -t "$TAB" -k1,1 -k2,2nr |
-    awk -F '\t' -v OFS='\t' '$1 != k {k = $1; m = 0} $3 > m {m = $3} {print m, $2, $3, $4, $5}' |
-    sort -t "$TAB" -k1,1n -k2,2nr | cut -f3- > "$ROWS.order"
+  sort -t "$TAB" -k1,1n -k3,3r "$ROWS" > "$ROWS.order"
 }
 # The trim rooms of the warm-target root $T, then its slot rows (slot_rows).
 trim_rows(){
@@ -503,17 +584,36 @@ trim_rows(){
   slot_rows
 }
 # Hold $T's slot rows to the target cap, least recently used first, its lines starting with $1.
+# SLOTS ($27, 0 is off): the warm slots job.target_slots_max lets a repo hold on this node. A slot numbered past them, which no
+# job can lease, goes first, and the cap is then SLOTS times what each repo's fullest slot holds, never $5's figure: a node
+# keeps the slots it is allowed, and only its fill line and a waiting job take from them.
 cap_rows(){
-  local PFX=$1 MT SZ D
-  CAP=$((CAP_GB * 1073741824)); LIVE_B=0
+  local PFX=$1 MT SZ D N CAP_GB=$CAP_GB
+  if [ "$SLOTS" -gt 0 ]; then
+    while IFS="$TAB" read -r MT SZ D; do
+      N=${D##*/}; [ "$(held_repo "$N")" != "$N" ] && [ "${N##*.}" -ge "$SLOTS" ] || continue
+      reap_target "$MT" "$SZ" "$D" && { TOTAL=$((TOTAL - SZ)); echo "$PFX: $D is past this node's $SLOTS slots (job.target_slots_max)"; }
+    done < "$ROWS.order"
+    CAP_GB=$(while IFS="$TAB" read -r MT SZ D; do [ ! -d "$D" ] || printf '%s\t%s\n' "$(held_repo "$D")" "$SZ"; done < "$ROWS.order" |
+      awk -F '\t' -v n="$SLOTS" '$2 > m[$1] {m[$1] = $2} END {for (k in m) s += m[k]; s = s * n / 1073741824; printf "%d\n", (s == int(s) ? s : int(s) + 1)}')
+  fi
+  CAP=$((CAP_GB * 1073741824)); LIVE_B=0; WARM_B=0
   # Track which slots contributed: a lease may end before the unit sweep.
   declare -A LIVE_SLOTS=()
+  # Which of them a JOB's lease holds, so a swept unit comes off the holder that actually kept it.
+  declare -A LEASED_SLOTS=()
   if [ "$TOTAL" -gt "$CAP" ]; then
     echo "$PFX: $((TOTAL >> 30))G > ${CAP_GB}G: LRU-reaping idle targets"
     while IFS="$TAB" read -r MT SZ D; do
       [ "$TOTAL" -le "$CAP" ] && break
       if reap_target "$MT" "$SZ" "$D"; then TOTAL=$((TOTAL - SZ))
-      else case "$KEPT_WHY" in fresh|leased) LIVE_SLOTS[$D]=1; LIVE_B=$((LIVE_B + SZ));; esac; fi
+      else case "$KEPT_WHY" in
+             # The two holders are counted apart because they are held by DIFFERENT settings and a reader
+             # who sees one number reads it as running work. `leased` is a job's lease; `fresh` is a warm
+             # folder kept only by node.gc_slot_idle_s (SLOT_IDLE_S), with no job in it at all.
+             leased) LIVE_SLOTS[$D]=1; LEASED_SLOTS[$D]=1; LIVE_B=$((LIVE_B + SZ)) ;;
+             fresh)  LIVE_SLOTS[$D]=1; WARM_B=$((WARM_B + SZ)) ;;
+           esac; fi
     done < "$ROWS.order"
     if [ "$TOTAL" -gt "$CAP" ] && [ "$SWEEP_D" -gt 0 ]; then
       while IFS="$TAB" read -r MT SZ D; do
@@ -526,12 +626,16 @@ cap_rows(){
         [ "$SN" -gt 0 ] || continue
         echo "$PFX: swept $SN build output unit(s) older than ${SWEEP_D}d from $D ($((SB >> 30))G)"
         TOTAL=$((TOTAL - SB))
-        if [ -n "${LIVE_SLOTS[$D]:-}" ]; then LIVE_B=$((LIVE_B - (SB < SZ ? SB : SZ))); fi
+        if [ -n "${LIVE_SLOTS[$D]:-}" ]; then
+          # A swept unit came out of whichever holder kept this slot, so it comes off that holder's count.
+          if [ -n "${LEASED_SLOTS[$D]:-}" ]; then LIVE_B=$((LIVE_B - (SB < SZ ? SB : SZ)))
+          else WARM_B=$((WARM_B - (SB < SZ ? SB : SZ))); fi
+        fi
       done < "$ROWS.order"
     fi
     if [ "$TOTAL" -le "$CAP" ]; then echo "$PFX: now $((TOTAL >> 30))G within ${CAP_GB}G"
-    elif [ $((TOTAL - LIVE_B)) -le "$CAP" ]; then
-      echo "$PFX: now $((TOTAL >> 30))G STILL OVER ${CAP_GB}G: live jobs hold $((LIVE_B >> 30))G (leased or used within node.gc_idle_s), without them within"
+    elif [ $((TOTAL - LIVE_B - WARM_B)) -le "$CAP" ]; then
+      echo "$PFX: now $((TOTAL >> 30))G STILL OVER ${CAP_GB}G: running jobs hold $((LIVE_B >> 30))G (leased within node.gc_idle_s), warm folders used within node.gc_slot_idle_s ($SLOT_IDLE_S s) hold $((WARM_B >> 30))G, without them within"
     else echo "$PFX: now $((TOTAL >> 30))G STILL OVER ${CAP_GB}G"; fi
   else
     echo "$PFX: $((TOTAL >> 30))G within ${CAP_GB}G"
@@ -572,7 +676,7 @@ dk(){ timeout 60 docker "$@" 2>&1; }
 dk_label(){ local F=.Labels; [ "$1" != container ] || F=.Config.Labels
   dk "$1" inspect -f "{{range \$k, \$v := $F}}{{if eq \$k \"$3\"}}={{json \$v}}{{end}}{{end}}" "$2"; }
 dk_unquote(){ local V=${1#=}; V=${V#\"}; echo "${V%\"}"; }
-# Like docker_gc::Loops::mounted, check the loop and its partitions by device number:
+# Check the loop and its partitions by device number:
 # a mount source need not be /dev/loopN, and a device-mapper holder is not a mount.
 dk_loop_idle(){
   local TOP=$1 PART NUM HOLDER
@@ -697,6 +801,12 @@ cache_rows(){
     END { for (k in K) if (k in M) printf "%d\t%d\t%d\t%s\n", M[k], B[k] + 0, (K[k] || (k in KP)), k }' | sort -t "$TAB" -k1,1n -k4,4 > "$CROWS"
   CTOT=$(awk -F '\t' '{t += $2} END {printf "%d", t}' "$CROWS")
 }
+# $31, node.gc_cache_hold: <name>|<seconds> lines. An entry of a folder so named (<repo>/<name>), used within its seconds, is
+# in use to the cap and to a disk short of room: a standing job's builds outlive the time between two of its runs. Only
+# `cache_evict floor`, the pass's last step with less free than the placement floor, takes one.
+declare -A HOLD=()
+while IFS='|' read -r HOLD_N HOLD_S; do case "$HOLD_S" in ''|*[!0-9]*) ;; *) HOLD[$HOLD_N]=$HOLD_S;; esac; done <<< "${31:-}"
+under_floor(){ [ "$FLOOR_MB" -gt 0 ] && df -Pk -- "$H" 2>/dev/null | awk -v f="$FLOOR_MB" 'NR==2 && $4 ~ /^[0-9]+$/ { u = ($4 < f * 1024) } END { exit !u }'; }
 # Evict idle cache entries least recently used first: $1 cap until the cache is within its cap; $1 fill while the
 # hot store is under pressure (fill_now: its fill line, the placement floor or a waiting job). Under fill the
 # live-job keep is per repo: never an entry of a repo whose live job's worktree reads its mirror (cm_scan's
@@ -704,7 +814,8 @@ cache_rows(){
 # node-wide keep (used since the oldest live job here started less an hour) would let one claim that never ends
 # hold every repo's cache.
 cache_evict(){
-  local MODE=$1 PFX="  " LU SZ KP E CP LK RC A K S ST LIVE_SINCE=
+  local MODE=$1 PFX="  " LU SZ KP E CP LK RC A K S ST LIVE_SINCE= FLOOR=
+  if [ "$MODE" = floor ]; then FLOOR=1; MODE=fill; fi
   if [ "$MODE" = fill ]; then PFX="fill: cache "; cm_scan; fi
   # An explicit workdir or no tip skips the Git checkout, not FAB_CACHE_HOME. For a running attempt
   # we cannot bind to a mirror, keep the cap's use window even under pressure. Only att_live decides
@@ -721,14 +832,16 @@ cache_evict(){
     ST=$(stat -c %Y -- "$S" 2>/dev/null) || ST=0
     if [ -z "$LIVE_SINCE" ] || [ "$ST" -lt "$LIVE_SINCE" ]; then LIVE_SINCE=$ST; fi
   done
-  KN_KEEP=0; KB_KEEP=0; KN_LIVE=0; KB_LIVE=0; KN_IDLE=0; KB_IDLE=0; KN_LOCK=0; KB_LOCK=0; KN_REPO=0; KB_REPO=0
+  KN_KEEP=0; KB_KEEP=0; KN_LIVE=0; KB_LIVE=0; KN_IDLE=0; KB_IDLE=0; KN_LOCK=0; KB_LOCK=0; KN_REPO=0; KB_REPO=0; KN_HELD=0; KB_HELD=0
   while IFS="$TAB" read -r LU SZ KP E; do
-    if [ "$MODE" = cap ]; then [ "$CTOT" -le "$CCAP" ] && break; else pressure || break; fi
+    if [ "$MODE" = cap ]; then [ "$CTOT" -le "$CCAP" ] && break; elif [ -n "$FLOOR" ]; then under_floor || break; else pressure || break; fi
     CP="$C/$E"
     [ -e "$CP" ] || [ -L "$CP" ] || continue
     if [ "$KP" = 1 ]; then KN_KEEP=$((KN_KEEP + 1)); KB_KEEP=$((KB_KEEP + SZ)); continue; fi
     if [ "$MODE" = fill ] && [ -n "${CM_LIVE[${E%%/*}]:-}" ]; then KN_REPO=$((KN_REPO + 1)); KB_REPO=$((KB_REPO + SZ)); continue; fi
     if [ -n "$LIVE_SINCE" ] && [ "$LU" -ge $((LIVE_SINCE - 3600)) ]; then KN_LIVE=$((KN_LIVE + 1)); KB_LIVE=$((KB_LIVE + SZ)); continue; fi
+    A=${E#*/}; A=${HOLD[${A%%/*}]:-}
+    if [ -n "$A" ] && [ -z "$FLOOR" ] && [ "$LU" -gt $((NOW - A)) ]; then KN_HELD=$((KN_HELD + 1)); KB_HELD=$((KB_HELD + SZ)); continue; fi
     if [ "$LU" -gt "$CUT" ]; then KN_IDLE=$((KN_IDLE + 1)); KB_IDLE=$((KB_IDLE + SZ)); continue; fi
     LK="$CP.lock"; RC=0
     if [ -f "$LK" ] && [ ! -L "$LK" ]; then
@@ -745,6 +858,7 @@ cache_evict(){
   [ "$KN_REPO" = 0 ] || echo "${PFX}kept $KN_REPO entr(ies) ($((KB_REPO >> 30))G): a live job of its repo runs"
   [ "$KN_LIVE" = 0 ] || echo "${PFX}kept $KN_LIVE entr(ies) ($((KB_LIVE >> 30))G): a live job may use it"
   [ "$KN_IDLE" = 0 ] || echo "${PFX}kept $KN_IDLE entr(ies) ($((KB_IDLE >> 30))G): used within ${IDLE_S}s"
+  [ "$KN_HELD" = 0 ] || echo "${PFX}kept $KN_HELD entr(ies) ($((KB_HELD >> 30))G): node.gc_cache_hold names them, used within its hours"
   [ "$KN_LOCK" = 0 ] || echo "${PFX}kept $KN_LOCK entr(ies) ($((KB_LOCK >> 30))G): its lock is held"
 }
 if [ "$CACHE_CAP_GB" -gt 0 ] && [ -d "$C" ] && [ ! -L "$C" ]; then
@@ -756,35 +870,42 @@ if [ "$CACHE_CAP_GB" -gt 0 ] && [ -d "$C" ] && [ ! -L "$C" ]; then
     echo "cache-cap: now $((CTOT >> 30))G $([ "$CTOT" -le "$CCAP" ] && echo within || echo 'STILL OVER') ${CACHE_CAP_GB}G"
   fi
 fi
-BL="$R/hot/blobs"
+BL="$R/hot/blobs"; BB=0; BN=0
+BLOB_IS=(-type f -regextype posix-extended -regex '.*/[0-9a-f]{2}/[0-9a-f]{64}(\.x)?')
+# Count what a find that removed blobs printed ($2, "<links> <bytes>" a file) and say it when it failed ($1, its exit).
+blob_count(){
+  local N B E WHY
+  read -r N B E <<< "$(printf '%s\n' "$2" | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && NF == 2 { n++; if ($1 == 1) b += $2; next }
+    NF { e++ } END { printf "%d %.0f %d\n", n, b, e }')"
+  BN=$((BN + N)); BB=$((BB + B)); FREED_ALL=$((FREED_ALL + B))
+  if [ "$1" != 0 ] || [ "$E" -gt 0 ]; then
+    WHY=$(printf '%s\n' "$2" | awk 'NF != 2 || $1 !~ /^[0-9]+$/ { print; exit }')
+    echo "class blobs: FAILED (find exit $1: ${WHY:0:200})"
+    FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="blobs: ${WHY:0:200}"
+  fi
+}
 if [ -d "$BL" ] && [ ! -L "$BL" ]; then
   BCUT=$CUTOFF; [ "$CUT" -ge "$BCUT" ] || BCUT=$CUT
-  BOUT=$(LC_ALL=C find "$BL" -xdev -mindepth 2 -maxdepth 2 -type f -regextype posix-extended \
-    -regex '.*/[0-9a-f]{2}/[0-9a-f]{64}(\.x)?' ! -newermt "@$BCUT" -delete -printf '%n %s\n' 2>&1)
-  BRC=$?
-  read -r BN BB BERR <<< "$(printf '%s\n' "$BOUT" | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && NF == 2 { n++; if ($1 == 1) b += $2; next }
-    NF { e++ } END { printf "%d %d %d\n", n, b, e }')"
-  if [ "$BN" -gt 0 ]; then
-    FREED_ALL=$((FREED_ALL + BB))
-    echo "class blobs: freed $BB bytes in $BN tree(s)"
-  fi
-  if [ "$BRC" != 0 ] || [ "$BERR" -gt 0 ]; then
-    BOUT=$(printf '%s\n' "$BOUT" | awk 'NF != 2 || $1 !~ /^[0-9]+$/ { print; exit }')
-    echo "class blobs: FAILED (find exit $BRC: ${BOUT:0:200})"
-    FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="blobs: ${BOUT:0:200}"
-  fi
+  BOUT=$(LC_ALL=C find "$BL" -xdev -mindepth 2 -maxdepth 2 "${BLOB_IS[@]}" ! -newermt "@$BCUT" -delete -printf '%n %s\n' 2>&1)
+  blob_count "$?" "$BOUT"
 fi
 WAITER_MB=${11:-0}
 case "$WAITER_MB" in ''|*[!0-9]*) WAITER_MB=0;; esac
-fill_now(){ df -Pk -- "$H" 2>/dev/null | awk -v fill="$FILL_CAP" -v floor_mb="$FLOOR_MB" -v waiter="$WAITER_MB" -v cap="$CAP_GB" -v ram="$RAM_MB" -v u0="$RAM_U0" '
+# The most KiB a waiting job may be short of and still be helped: half of $CAP_GB; with SLOTS, whose slots outgrow that figure,
+# what the slots past node.gc_idle_s hold now when that is more. 0 is no bound.
+SHORT_MAX=$((CAP_GB * 524288))
+if [ "$SHORT_MAX" -gt 0 ] && [ "$SLOTS" -gt 0 ] && [ -n "$ROWS" ]; then
+  SHORT_MAX=$(awk -F '\t' -v cut="$CUT" -v m="$SHORT_MAX" '$1 <= cut {s += $2} END {s = int(s / 1024); printf "%.0f\n", (s > m ? s : m)}' "$ROWS")
+fi
+fill_now(){ df -Pk -- "$H" 2>/dev/null | awk -v fill="$FILL_CAP" -v floor_mb="$FLOOR_MB" -v waiter="$WAITER_MB" -v most="$SHORT_MAX" -v ram="$RAM_MB" -v u0="$RAM_U0" '
   NR==2 && $3 ~ /^[0-9]+$/ && $4 ~ /^-?[0-9]+$/ && (t = $3 + $4) > 0 {
     p = $3 * 100 / t; e = fill
     if (floor_mb > 0) { e = int((t - floor_mb * 1024) * 100 / t); if (e < 1) e = 1; if (e > fill) e = fill }
     gap = waiter * 1024 - $4
-    if (waiter == 0 || waiter * 1024 > t || gap < 0 || (cap > 0 && gap > cap * 524288)) gap = 0
+    if (waiter == 0 || waiter * 1024 > t || gap < 0 || (most > 0 && gap > most)) gap = 0
     # Concurrent writes since the baseline can take an initially eligible RAM gap past half the cap.
     rgap = ram * 1024 - (u0 - $3)
-    if (ram == 0 || rgap < 0 || (cap > 0 && rgap > cap * 524288)) rgap = 0
+    if (ram == 0 || rgap < 0 || (most > 0 && rgap > most)) rgap = 0
     printf "%d %d %.0f %.0f\n", (p == int(p) ? p : int(p) + 1), e, gap, rgap; found = 1 }
   END { if (!found) print -1, fill, 0, 0 }'; }
 pressure(){ [ "$P" -ge "$EFF" ] || [ "$GAP_KIB" -gt 0 ] || [ "$RAM_KIB" -gt 0 ]; }
@@ -937,6 +1058,141 @@ if [ "$CM_PCT" -gt 0 ] && [ -d "$MD" ] && [ ! -L "$MD" ]; then
     fi
   fi
 fi
+# <root>/open-home/<repo key>, the home a repo's jobs share (SANDBOX_SH binds it and holds its shared lock for the job's life),
+# is emptied once nothing in it was written or read for DAYS, and never within node.gc_idle_s ($28, node.gc_open_homes, 1 is
+# on). Only under its exclusive lock: no clock and no record of the job is asked whether one runs. What is in it moves to the
+# quarantine under that lock and is removed from there; the directory stays, so a job that waits for the lock binds the home
+# it opened. What does not read, or carries a time still to come, keeps the home. It moves under the name open-home-part.*, and
+# only a home emptied whole takes the name open-home.*, which alone is swept: what a failed move or a pass cut short left
+# under the first belongs to the home still, and goes back there under its lock.
+home_back(){ local D=$1 T=$2 X  # what $2 holds goes back into home $1; 1 when a part of it cannot
+  for X in "$T"/* "$T"/.[!.]* "$T"/..?*; do
+    [ -e "$X" ] || [ -L "$X" ] || continue
+    mv --no-copy -nT -- "$X" "$D/${X##*/}" 2>/dev/null || :
+  done
+  rmdir -- "$T" 2>/dev/null && return 0
+  for X in "$T"/* "$T"/.[!.]* "$T"/..?*; do
+    [ -e "$X" ] || [ -L "$X" ] || continue
+    # A name the home holds again was made anew since: this one is old.
+    [ -e "$D/${X##*/}" ] || [ -L "$D/${X##*/}" ] || { echo "  kept $T: ${X##*/} does not go back into $D"; return 1; }
+  done
+  mv --no-copy -nT -- "$T" "$Q/open-home.${T##*/open-home-part.}" 2>/dev/null
+}
+# Is anything mounted inside home $1? It would leave with its directory and be busy in the quarantine. An unread table is a yes.
+home_mounted(){ local RP TABLE AT
+  RP=$(realpath -e -- "$1" 2>/dev/null) && TABLE=$(cat /proc/self/mountinfo 2>/dev/null) && [ -n "$TABLE" ] || { echo "  left $1: the mount table does not read"; return 0; }
+  while read -r _ _ _ _ AT _; do
+    printf -v AT '%b' "$AT"
+    case "$AT" in "$RP"/*) echo "  left $1: $AT is mounted inside it"; return 0;; esac
+  done <<< "$TABLE"
+  return 1
+}
+home_empty(){ local D=$1 T=$2 AT CUT_H E M S N=0 OK=1
+  [ ! -L "$D" ] && [ -d "$D" ] && [ ! -e "$D/.fab-keep" ] && [ ! -L "$D/.fab-keep" ] || return 1
+  AT=$(date +%s) || return 1
+  CUT_H=$((AT - DAYS * 86400)); [ $((AT - IDLE_S)) -ge "$CUT_H" ] || CUT_H=$((AT - IDLE_S))
+  S=$(find "$D" -xdev \( -newermt "@$CUT_H" -o ! -type d -newerat "@$CUT_H" \) -print -quit 2>/dev/null) && [ -z "$S" ] || return 1
+  ! home_mounted "$D" || return 1
+  for E in "$D"/* "$D"/.[!.]* "$D"/..?*; do
+    [ -e "$E" ] || [ -L "$E" ] || continue
+    [ "$N" -gt 0 ] || mkdir -m 0700 -- "$T" 2>/dev/null || { FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="open-home: cannot create aside dir $T"; return 1; }
+    N=$((N + 1))
+    if ! mv --no-copy -nT -- "$E" "$T/${E##*/}" 2>/dev/null; then
+      OK=0
+      if [ ! -L "$E" ] && [ -d "$E" ] && [ "$(stat -c %u -- "$E" 2>/dev/null)" = "$ME_U" ] && [ ! -w "$E" ]; then
+        M=$(stat -c %a -- "$E" 2>/dev/null)
+        if [ -n "$M" ] && chmod u+w -- "$E" 2>/dev/null; then
+          if mv --no-copy -nT -- "$E" "$T/${E##*/}" 2>/dev/null; then OK=1
+          else chmod "$M" -- "$E" 2>/dev/null || :; fi
+        fi
+      fi
+      if [ "$OK" = 0 ]; then
+        echo "  left $D: cannot set $E aside"
+        home_back "$D" "$T"
+        FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="open-home: failed to set $E aside"
+        return 1
+      fi
+    fi
+  done
+  [ "$N" = 0 ] || mv --no-copy -nT -- "$T" "$Q/open-home.${T##*/open-home-part.}" 2>/dev/null || {
+    home_back "$D" "$T"; FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="open-home: failed to set $D aside"; return 1; }
+}
+Q="$R/gc-quarantine"
+if [ "${28:-0}" = 1 ] && [ -d "$R/open-home" ] && [ ! -L "$R/open-home" ]; then
+  HOME_B=0; HOME_N=0
+  [ -e "$Q" ] || [ -L "$Q" ] || mkdir -m 0700 -- "$Q" 2>/dev/null
+  if [ ! -L "$Q" ] && [ -d "$Q" ] && [ "$(stat -c '%u %a' -- "$Q" 2>/dev/null)" = "$ME_U 700" ]; then
+    for E in "$Q"/open-home-part.*; do
+      [ -d "$E" ] && [ ! -L "$E" ] || continue
+      D=${E##*/open-home-part.}; D=${D#*.}; D="$R/open-home/${D#*.}"
+      lock_dir "$D" home_back "$D" "$E"
+      [ "$?" != 75 ] || echo "  kept $E: $D: $LOCK_WHY"
+    done
+    for D in "$R"/open-home/*; do
+      [ -d "$D" ] && [ ! -L "$D" ] || continue
+      lock_dir "$D" home_empty "$D" "$Q/open-home-part.$NOW.$$.${D##*/}"
+      [ "$?" != 75 ] || echo "  kept $D: $LOCK_WHY"
+    done
+    # Also a home an earlier pass emptied whole and was cut short in sweeping: no job can reach it here.
+    for D in "$Q"/open-home.*; do
+      [ -d "$D" ] && [ ! -L "$D" ] || continue
+      SZ=$(du -sb -- "$D" 2>/dev/null | awk '{print $1}'); SZ=${SZ:-0}
+      if rm_tree "$D"; then HOME_B=$((HOME_B + SZ)); HOME_N=$((HOME_N + 1)); echo "  emptied open-home ${D##*/open-home.} ($SZ bytes)"
+      else FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="open-home: failed to remove $D"; fi
+    done
+  fi
+  FREED_ALL=$((FREED_ALL + HOME_B))
+  echo "class home: freed $HOME_B bytes in $HOME_N tree(s)"
+fi
+MR_SEEN="$R/state/mirror-refs-counted"; MR_N=0; MR_M=0; MR_ON=0
+[ ! -e "$MR_SEEN" ] || MR_ON=1
+push_waits(){ local I; I=$(stat -c %i -- "$1") && awk -v i="$I" '$2 == "->" { n = split($7, a, ":"); if (a[n] == i) w = 1 } END { exit !w }' /proc/locks 2>/dev/null; }
+mirror_refs(){ # key
+  local M="$MD/$1.git" FD TS REF OID K PT NEWEST=1 N=0 RC=0 T B
+  local -x GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  exec {FD}>>"$M.lock" || return 1
+  if ! flock -n "$FD"; then exec {FD}>&-; echo "class mirror-refs: kept $1: a push holds it"; return 0; fi
+  T=$(mktemp -d) || { exec {FD}>&-; return 1; }
+  PT=$(stat -c %Y -- "$M/packed-refs" 2>/dev/null) || PT=$NOW
+  touch -d "@$CUTOFF" -- "$T/cut" && (
+    set -o pipefail
+    { { [ ! -d "$M/refs/fab" ] || find "$M/refs/fab" -type f -printf 'F %T@ refs/fab/%P\n' 2>/dev/null; } &&
+      git -C "$M" for-each-ref --format='R %(objectname) %(refname)' refs/fab/; } |
+      awk -v pt="$PT" '$1 == "F" { T[$3] = $2; next } { printf "%d %s %s\n", (($3 in T) ? T[$3] : pt), $3, $2 }' | sort -rn
+  ) > "$T/list" || { exec {FD}>&-; rm -rf -- "$T"; return 1; }
+  while read -r TS REF OID; do
+    if [ "$NEWEST" = 1 ]; then NEWEST=0; continue; fi
+    [ "$TS" -lt "$CUTOFF" ] || continue
+    K=${REF##*/}
+    [ ! -e "$H/jobs/$K" ] && [ ! -L "$H/jobs/$K" ] && ! socket_retained "$K" && ! att_live "$K" || continue
+    [ ! -e "$L/$K.exit" ] || [ "$L/$K.exit" -ot "$T/cut" ] || continue
+    printf 'delete %s %s\n' "$REF" "$OID"
+  done < "$T/list" > "$T/old"
+  split -l 500 -- "$T/old" "$T/batch." || RC=1
+  for B in "$T"/batch.*; do
+    [ "$RC" = 0 ] && [ -f "$B" ] || break
+    if [ "$MR_ON" = 1 ]; then
+      if [ "$N" -gt 0 ] && push_waits "$M.lock"; then echo "class mirror-refs: stopped in $1: a push waits"; break; fi
+      git -C "$M" update-ref --stdin < "$B" || { RC=1; break; }
+    fi
+    N=$((N + $(wc -l < "$B")))
+  done
+  exec {FD}>&-; rm -rf -- "$T"
+  [ "$N" = 0 ] || { MR_N=$((MR_N + N)); MR_M=$((MR_M + 1)); }
+  return "$RC"
+}
+if [ "$DAYS" -gt 0 ] && [ -d "$MD" ] && [ ! -L "$MD" ]; then
+  for M in "$MD"/*.git; do
+    [ -f "$M/HEAD" ] || continue
+    K=${M##*/}; K=${K%.git}
+    mirror_refs "$K" || { FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="mirror-refs: the old refs of mirror $K could not be listed or removed"; }
+  done
+  if [ "$MR_ON" = 1 ]; then [ "$MR_N" = 0 ] || echo "class mirror-refs: removed $MR_N ref(s) of finished attempts in $MR_M mirror(s)"
+  else
+    echo "class mirror-refs: $MR_N ref(s) of finished attempts older than ${DAYS}d in $MR_M mirror(s), counted only; the next pass removes them"
+    mkdir -p -- "$R/state" && : > "$MR_SEEN" || echo "class mirror-refs: cannot write $MR_SEEN, so no pass removes one"
+  fi
+fi
 # The whole store's size is read only when the pass ends over its fill line or a job waits on the node: it tells a store
 # that fills its disk from a disk full of something else. The root's du does not follow a hot store linked out of it
 # (<root>/hot -> a tmpfs or another disk), so that store is sized by its own real path, once.
@@ -950,29 +1206,56 @@ size_store(){ local RR HR HB
   HB=$(du -sb -- "$HR/" 2>/dev/null | awk '{print $1}')
   STORE_B=$((STORE_B + ${HB:-0}))
 }
+# Under pressure an input blob need not wait out keep_days: it is sent again when a job wants it, and a warm slot
+# is built again. Unused for node.gc_idle_s and at least two hours, least recently used first, until the pressure
+# is gone. A blob a job's input still links frees nothing, so it stays. Each batch's find tests age and links
+# again just before it unlinks.
+blob_fill(){
+  local BCUT=$((NOW - (IDLE_S > 7200 ? IDLE_S : 7200))) SZ F SUM WANT OUT N0=$BN B0=$BB; local -a BATCH=()
+  [ -d "$BL" ] && [ ! -L "$BL" ] && [ "$(stat -c %d -- "$BL")" = "$(stat -c %d -- "$H/.")" ] || return 0
+  while pressure; do
+    # One batch: what a waiting job is short of, at most 1 GiB and 4000 files.
+    BATCH=(); SUM=0; WANT=$((1 << 30))
+    [ "$P" -ge "$EFF" ] || WANT=$(( (GAP_KIB > RAM_KIB ? GAP_KIB : RAM_KIB) * 1024 ))
+    [ "$WANT" -le $((1 << 30)) ] || WANT=$((1 << 30))
+    while [ "$SUM" -lt "$WANT" ] && [ "${#BATCH[@]}" -lt 4000 ] && read -r _ SZ F; do BATCH+=("$F"); SUM=$((SUM + SZ)); done
+    [ "${#BATCH[@]}" -gt 0 ] || break
+    OUT=$(LC_ALL=C find "${BATCH[@]}" -maxdepth 0 -type f -links 1 ! -newermt "@$BCUT" -delete -printf '%n %s\n' 2>&1)
+    blob_count "$?" "$OUT"
+    read -r P EFF GAP_KIB RAM_KIB <<< "$(fill_now)"
+  done < <(LC_ALL=C find "$BL" -xdev -mindepth 2 -maxdepth 2 "${BLOB_IS[@]}" -links 1 ! -newermt "@$BCUT" -printf '%T@ %s %p\n' 2>/dev/null | sort -n)
+  [ "$BN" = "$N0" ] || echo "fill: took $((BN - N0)) idle input blob(s), least recently used first ($(gib $((BB - B0))))"
+}
+# Sweep the slots' units not used for $1 seconds, least recently used slot first, until the pressure is gone ($2 as units_of's $4).
+fill_sweep(){
+  local MT SZ D NEED
+  while IFS="$TAB" read -r MT SZ D; do
+    pressure || break
+    NEED=0
+    [ "$P" -ge "$EFF" ] || NEED=$(( (GAP_KIB > RAM_KIB ? GAP_KIB : RAM_KIB) * 1024 ))
+    if ! sweep_slot "$D" "$1" "$NEED" "$2"; then
+      [ -z "$SW_WHY" ] || echo "fill: sweep left $D ($SW_WHY)"
+      continue
+    fi
+    [ "$SN" -gt 0 ] || continue
+    echo "fill: swept $SN $3 older than ${1}s from $D ($((SB >> 30))G)"
+    read -r P EFF GAP_KIB RAM_KIB <<< "$(fill_now)"
+  done < "$ROWS.order"
+}
 if [ "$FILL_CAP" -gt 0 ]; then
   read -r P EFF GAP_KIB RAM_KIB <<< "$(fill_now)"
   if [ "$P" -lt 0 ]; then echo "fill: UNKNOWN, df of $H unreadable; nothing freed for fill"
   elif pressure; then
     if [ "$P" -ge "$EFF" ]; then
       [ "$EFF" -ge "$FILL_CAP" ] || echo "fill: hot storage $P% >= $EFF%, where free space meets the placement floor $FLOOR_MB MB (under $FILL_CAP%)"
-      echo "fill: hot storage $P% >= $EFF%: cold Cargo children, then unleased slots, least recently used first"
+      echo "fill: hot storage $P% >= $EFF%: idle input blobs, cold Cargo children, then unleased slots, least recently used first"
     elif [ "$GAP_KIB" -gt 0 ]; then echo "fill: waiting job short $GAP_KIB KiB of $WAITER_MB MiB"
-    else echo "memory: a job waiting on this node's RAM is short $RAM_KIB KiB of the $RAM_MB MiB asked; the hot store is memory-backed: cold Cargo children, then unleased slots, least recently used first"; fi
-    if [ -n "$ROWS" ] && [ "$CHILD_AGE" -gt 0 ]; then
-      while IFS="$TAB" read -r MT SZ D; do
-        pressure || break
-        NEED=0
-        [ "$P" -ge "$EFF" ] || NEED=$(( (GAP_KIB > RAM_KIB ? GAP_KIB : RAM_KIB) * 1024 ))
-        if ! sweep_slot "$D" "$CHILD_AGE" "$NEED"; then
-          [ -z "$SW_WHY" ] || echo "fill: sweep left $D ($SW_WHY)"
-          continue
-        fi
-        [ "$SN" -gt 0 ] || continue
-        echo "fill: swept $SN cold unit(s) older than ${CHILD_AGE}s from $D ($((SB >> 30))G)"
-        read -r P EFF GAP_KIB RAM_KIB <<< "$(fill_now)"
-      done < "$ROWS.order"
-    fi
+    else echo "memory: a job waiting on this node's RAM is short $RAM_KIB KiB of the $RAM_MB MiB asked; the hot store is memory-backed: idle input blobs, cold Cargo children, then unleased slots, least recently used first"; fi
+    blob_fill
+    [ -z "$ROWS" ] || [ "$CHILD_AGE" -eq 0 ] || fill_sweep "$CHILD_AGE" "" "cold unit(s)"
+    # Then the incremental data of every slot no job holds, before any whole slot: a build without it only runs longer
+    # once, and one without its slot builds from nothing.
+    [ -z "$ROWS" ] || fill_sweep "$IDLE_S" incremental "incremental folder(s)"
     if [ -n "$ROWS" ]; then
       while IFS="$TAB" read -r MT SZ D; do
         pressure || break
@@ -998,6 +1281,12 @@ if [ "$FILL_CAP" -gt 0 ]; then
         reap_target "$MT" "$SZ" "$D" && read -r P EFF GAP_KIB RAM_KIB <<< "$(fill_now)"
       done < "$ROWS.order"
     fi
+    # With less free than the placement floor no job lands at all: a held cache folder goes too, never one used within node.gc_idle_s.
+    if [ "${#HOLD[@]}" -gt 0 ] && [ -d "$C" ] && [ ! -L "$C" ] && under_floor; then
+      cache_rows
+      echo "fill: under the placement floor $FLOOR_MB MB: held cache folders too"
+      cache_evict floor
+    fi
     echo "fill: hot storage now $P%"
     [ "$GAP_KIB" -eq 0 ] || echo "fill: waiting job still short $GAP_KIB KiB; live, protected or fresh targets kept"
     [ "$RAM_KIB" -eq 0 ] || echo "memory: waiting job still short $RAM_KIB KiB of RAM; live, protected or fresh targets kept"
@@ -1010,6 +1299,7 @@ if [ "$FILL_CAP" -gt 0 ]; then
 fi
 # A pass a waiting job called sizes the store too, over its fill line or not: what it could not free is what that job waits on.
 if [ "$STORE_B" -lt 0 ] && { [ "$WAITER_MB" -gt 0 ] || [ "$RAM_MB" -gt 0 ]; }; then size_store; fi
+[ "$BN" = 0 ] || echo "class blobs: freed $BB bytes in $BN tree(s)"
 [ -z "$ROWS" ] || echo "class target: freed $TGT_B bytes in $TGT_N tree(s)"
 [ -z "$CROWS" ] || { echo "class cache: freed $CACHE_B bytes in $CACHE_N tree(s)"; rm -f -- "$ENT" "$CROWS"; }
 [ -z "$ROWS" ] || rm -f -- "$ROWS" "$ROWS.order"

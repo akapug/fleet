@@ -269,10 +269,6 @@ pub mod waiters {
         }
     }
 
-    pub fn terminal_major(major: u32) -> bool {
-        matches!(major, 4 | 5 | 136..=143)
-    }
-
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct SidProof {
         /// The session id, when it read.
@@ -330,7 +326,7 @@ pub mod waiters {
     pub const ONE_SHOT_EXPIRY: &str = "one-shot: a wake ends with exactly one live waiter; if the duplicate guard says one is live, that is the re-arm; never on NO RE-ARM DUE; never record its ID";
     /// How a follower is re-armed: its rows reach the seat as Monitor events while it runs, so nothing re-arms per row,
     /// and only the Monitor's own timeout (the harness's lease, `beacons.lease_s`) ends it.
-    pub const WARM_EXPIRY: &str = "WARM: each row reaches you as a Monitor event while it runs, so nothing re-arms per row; arm the same Monitor again only when it reports its timeout; never record its ID";
+    pub const WARM_EXPIRY: &str = "WARM: each row reaches you as a Monitor event while it runs, so nothing re-arms per row; arm the same Monitor again only when it reports its timeout; after a timeout that brought almost no events, run the same command without --follow in the background instead, which ends only when a row comes; never record its ID";
 
     /// Whether an arm command follows (`--follow` without `--once`): it prints each row and keeps waiting, so only a
     /// streaming reader (Claude Code's Monitor) holds it; a background task read on exit never would (the wait refuses it,
@@ -353,12 +349,26 @@ pub mod waiters {
         pub warm: bool,
         /// How it is re-armed: [`WARM_EXPIRY`] or [`ONE_SHOT_EXPIRY`].
         pub expiry: &'static str,
+        /// The most rows a Monitor window may bring and still be called quiet (`beacons.quiet_rows`; [`Arm::quiet`]).
+        pub quiet_rows: i64,
     }
 
     impl Arm {
         /// The arm inside a sentence ("re-arm {said}"), the words every line typed or said to a seat uses.
         pub fn said(&self) -> String {
             arm_said(&self.command)
+        }
+
+        /// What a seat whose Monitor just timed out after `rows` rows is told: a quiet one waits in the background until its next row, because each Monitor timeout costs it a turn and the background wait has none.
+        pub fn quiet(&self, rows: usize) -> Option<String> {
+            if !self.warm || i64::try_from(rows).map_or(true, |rows| rows > self.quiet_rows) {
+                return None;
+            }
+            let command: Vec<&str> = self.command.split_whitespace().filter(|w| *w != "--follow").collect();
+            let (command, s) = (command.join(" "), if rows == 1 { "" } else { "s" });
+            Some(format!(
+                "[fleet beacon] Quiet: that Monitor brought {rows} row{s}. Do not arm it again now; run `{command}` in the background instead: Bash with run_in_background: true, or, only in a REPL, which refuses that, await $`{command}`.timeout(3000), which moves it there and leaves it running. It ends only when a row comes, so a \"still running\" notice about it needs nothing. When it ends, arm the Monitor again."
+            ))
         }
     }
 
@@ -390,34 +400,26 @@ pub mod waiters {
         arm_follows(&arm_recipe_of(names, seat, &shipped_arm_recipes()))
     }
 
-    /// The seat's [`Arm`] from its settings: `beacons.arm_recipes` (a recipe with `--follow` is the WARM beacon, the shipped default for the Claude Code harnesses, whose Monitor streams it), `seats_advice.beacon_mode` (`burst` makes the arm follow for a seat of the following class, [`burst_follows`]) and `beacons.lease_s` (the Monitor's `timeout_ms`).
+    /// The seat's [`Arm`] from its settings: `beacons.quiet_rows` ([`Arm::quiet`]), `beacons.arm_recipes` (a recipe with `--follow` is the WARM beacon, the shipped default for the Claude Code harnesses, whose Monitor streams it), `seats_advice.beacon_mode` (`burst` makes the arm follow for a seat of the following class, [`burst_follows`]) and `beacons.lease_s` (the Monitor's `timeout_ms`).
     pub fn beacon_arm(names: &[&str], seat: &str, setting: &dyn Fn(&str) -> Option<serde_json::Value>) -> Arm {
-        // Read each key through one named accessor, so the ledger's reader scan (fleetd-chat duty9_ledger_routes) sees
-        // this file read beacons.arm_recipes, seats_advice.beacon_mode and beacons.lease_s.
-        struct Settings<'a>(&'a dyn Fn(&str) -> Option<serde_json::Value>);
-        impl Settings<'_> {
-            fn get(&self, key: &str) -> Option<serde_json::Value> {
-                (self.0)(key)
-            }
-        }
-        let settings = Settings(setting);
-        let recipes: Vec<String> = settings.get("beacons.arm_recipes")
+        let recipes: Vec<String> = setting("beacons.arm_recipes")
             .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()))
             .unwrap_or_default();
         let mut command = arm_recipe_of(names, seat, &recipes);
-        let burst = settings.get("seats_advice.beacon_mode").is_some_and(|v| v.as_str() == Some("burst"));
+        let burst = setting("seats_advice.beacon_mode").is_some_and(|v| v.as_str() == Some("burst"));
         if burst && !arm_follows(&command) && burst_follows(names, seat) {
             command.push_str(" --follow");
         }
         let warm = arm_follows(&command);
         let quoted = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
         let call = if warm {
-            let lease_s = settings.get("beacons.lease_s").and_then(|v| v.as_u64()).unwrap_or(1800);
+            let lease_s = setting("beacons.lease_s").and_then(|v| v.as_u64()).unwrap_or(1800);
             format!("Monitor(command: {}, description: {}, timeout_ms: {})", quoted(&command), quoted(BEACON_DESCRIPTION), lease_s.saturating_mul(1000))
         } else {
             format!("Bash(command: {}, run_in_background: true)", quoted(&command))
         };
-        Arm { command, call, warm, expiry: if warm { WARM_EXPIRY } else { ONE_SHOT_EXPIRY } }
+        let quiet_rows = setting("beacons.quiet_rows").and_then(|v| v.as_i64()).unwrap_or(1);
+        Arm { command, call, warm, expiry: if warm { WARM_EXPIRY } else { ONE_SHOT_EXPIRY }, quiet_rows }
     }
 
     pub fn prints_whole(fd1: FdKind) -> bool {
@@ -566,7 +568,38 @@ pub mod rest {
         pub because: Option<String>,
     }
 
+    pub fn owner_names(global_dir: &std::path::Path) -> Vec<String> {
+        use crate::host::Settings;
+        // The one reader every seats duty resolves a setting by, never a second walk of the file.
+        let words = crate::duty::DutyHostSettings { global: global_dir, state_root: global_dir }.words("chat.owner_names").unwrap_or_default();
+        let configured: Vec<String> = words.iter().map(|name| name.trim().to_lowercase()).filter(|name| !name.is_empty()).collect();
+        if !configured.is_empty() {
+            return configured;
+        }
+        for var in ["LOGNAME", "USER", "LNAME", "USERNAME"] {
+            if let Ok(name) = std::env::var(var) {
+                let name = name.trim().to_lowercase();
+                if !name.is_empty() {
+                    return vec![name];
+                }
+            }
+        }
+        vec!["owner".to_owned()]
+    }
+
+    /// Is `by` one of the owner's own names? The word `owner` always counts (the CLI's and tests' default
+    /// recorder), beside whatever [`owner_names`] resolved for the home.
+    pub fn is_owner_name(by: &str, owners: &[String]) -> bool {
+        let by = by.trim();
+        by.eq_ignore_ascii_case("owner") || owners.iter().any(|name| name.eq_ignore_ascii_case(by))
+    }
+
     pub fn kind_words(record: &RestRecord) -> String {
+        kind_words_named(record, &[])
+    }
+
+    /// [`kind_words`] with the home's owner names: the fallback word depends on WHO recorded the rest.
+    pub fn kind_words_named(record: &RestRecord, owners: &[String]) -> String {
         if let Some(word) = record
             .kind
             .as_deref()
@@ -577,7 +610,11 @@ pub mod rest {
         if record.role.as_deref() == Some("derived") {
             return format!("derived rest by {}", record.by);
         }
-        "owner pause".to_owned()
+        if is_owner_name(&record.by, owners) {
+            "owner pause".to_owned()
+        } else {
+            format!("rest set by {}", record.by)
+        }
     }
 
     pub fn invalid(rec: &serde_json::Value, seat: &str) -> Option<String> {
@@ -686,11 +723,46 @@ pub mod rest {
             && !record.rest.contains_key(crate::nodedrain::MAINTENANCE)
     }
 
+    /// The field a rest for pace carries while its seat still answers the asks put to it (fleetd-planner autoswitch/pace.rs): it
+    /// has no work, but its watch stays armed and nothing written to it goes to another seat. A pace rest over a pool that is
+    /// walled, empty or at its hard reserve carries none: a whole rest.
+    pub const ANSWERS_ONLY: &str = "answers_only";
+
+    /// Whether `record` is a rest whose seat answers asks only ([`ANSWERS_ONLY`]).
+    pub fn answers_only(record: &RestRecord) -> bool {
+        record.rest.get(ANSWERS_ONLY).and_then(Value::as_bool) == Some(true)
+    }
+
+    /// How the words for such a rest begin, and with nothing else: the one mark by which a reader of a rest's words tells it.
+    const ANSWERS_HEAD: &str = "Answers only";
+
+    /// What every page and command calls a rest whose seat answers asks only ("Answers only until T (past its pace)"), or None for
+    /// a rest that holds the seat whole. The one place that names it.
+    pub fn answers_words(record: &RestRecord) -> Option<String> {
+        let until = record.until.map(|until| format!(" until {}", epoch_ts(until))).unwrap_or_default();
+        answers_only(record).then(|| format!("{ANSWERS_HEAD}{until} (past its pace)"))
+    }
+
+    /// Whether `why`, a rest's words as [`phrase_named`] or a holder's "it is ..." says them, tells of a seat that answers asks.
+    pub fn says_answers(why: &str) -> bool { why.strip_prefix("it is ").unwrap_or(why).starts_with(ANSWERS_HEAD) }
+
+    /// Whether `why` is a standing rest's words ([`phrase_named`]).
+    pub fn is_phrase(why: &str) -> bool { why.starts_with("RESTING (") || says_answers(why) }
+
     pub fn phrase(record: &RestRecord) -> String {
+        phrase_named(record, &[])
+    }
+
+    /// [`phrase`] with the home's owner names ([`owner_names`]): "owner pause" is said only when the recorder is
+    /// one of them; any other hand's rest names its setter instead.
+    pub fn phrase_named(record: &RestRecord, owners: &[String]) -> String {
+        if let Some(words) = answers_words(record) {
+            return format!("{words}: \"{}\"; recorded by {}", clip(&record.because, PHRASE_BECAUSE_MAX), clip(&record.by, PHRASE_BY_MAX));
+        }
         let until = record.until.map(|until| format!("; until {}", epoch_ts(until))).unwrap_or_default();
         format!(
             "RESTING ({} since {}: \"{}\"; recorded by {}{until})",
-            kind_words(record),
+            kind_words_named(record, owners),
             epoch_ts(record.at),
             clip(&record.because, PHRASE_BECAUSE_MAX),
             clip(&record.by, PHRASE_BY_MAX),
@@ -718,7 +790,11 @@ pub mod rest {
     /// `fleet seat resume` comes back on. An unknown field to every other reader, it round-trips through an end.
     pub const CLOSED: &str = "closed";
 
+    /// The reason a `fleet seat rest` records when its caller said none.
+    pub const UNSAID: &str = "resting";
+
     /// Write `record` whole as `seat`'s rest record (rest.py `atomic_json(path(home, seat), ...)`).
+    // writes: fleet's own
     fn write(global_dir: &std::path::Path, seat: &str, record: &RestRecord) -> Result<(), String> {
         let doc = serde_json::to_value(record).map_err(|err| format!("{seat}'s rest record did not encode ({err})"))?;
         super::write_atomic_json(&crate::lifecycle::rest_path(global_dir, seat), &doc)
@@ -812,6 +888,15 @@ pub mod rest {
         mark(global_dir, seat, because, by, role, until, now).map_err(Unwritten::Failed)
     }
 
+    /// The rest `expected` given an end: its writer, its reason and every other field stay, read again just before the write
+    /// (as [`mark_over`]).
+    pub fn date_over(global_dir: &std::path::Path, seat: &str, expected: &RestRecord, until: f64) -> Result<RestRecord, Unwritten> {
+        still(global_dir, seat, expected)?;
+        let dated = RestRecord { until: Some(until), ..expected.clone() };
+        write(global_dir, seat, &dated).map_err(Unwritten::Failed)?;
+        Ok(dated)
+    }
+
     /// [`end`] of the rest `expected` only, read again just before the write (as [`mark_over`]).
     pub fn end_over(global_dir: &std::path::Path, seat: &str, expected: &RestRecord, by: &str, role: &str, because: Option<&str>, now: f64) -> Result<(), Unwritten> {
         still(global_dir, seat, expected)?;
@@ -880,12 +965,12 @@ pub mod policy {
     /// if held and not rest.over(held):
     ///     return None, None, rest.phrase(held)           # refuse while resting
     /// ```
-    pub fn resume_hold(rest: &Reader<RestRecord>, now: f64) -> ResumeHold {
+    pub fn resume_hold(rest: &Reader<RestRecord>, now: f64, owners: &[String]) -> ResumeHold {
         match rest {
             Reader::Unknown(why) => ResumeHold::Refused { why: format!("rest UNKNOWN: {why}"), unreadable: true },
             Reader::Absent => ResumeHold::Admitted,
             Reader::Read(record) if rest::over(record, now) => ResumeHold::Admitted,
-            Reader::Read(record) => ResumeHold::Refused { why: rest::phrase(record), unreadable: false },
+            Reader::Read(record) => ResumeHold::Refused { why: rest::phrase_named(record, owners), unreadable: false },
         }
     }
 
@@ -893,7 +978,7 @@ pub mod policy {
     pub enum ResumeHold { Admitted, Refused { why: String, unreadable: bool } }
 
     /// THE RELAUNCH'S REST GATE.
-    pub fn standing_rest(rest: &Reader<RestRecord>, seat: &str, now: f64, keep_rest: bool) -> Option<String> {
+    pub fn standing_rest(rest: &Reader<RestRecord>, seat: &str, now: f64, keep_rest: bool, owners: &[String]) -> Option<String> {
         match rest {
             Reader::Unknown(why) => Some(format!("the rest record for {seat} will not read ({why})")),
             Reader::Absent => None,
@@ -901,26 +986,21 @@ pub mod policy {
             Reader::Read(record) if keep_rest && record.role.as_deref() == Some("derived") && record.kind.is_none() => None,
             Reader::Read(record) => Some(format!(
                 "{seat} is {}; `fleet seat rest {seat} --end` ends it{}",
-                rest::phrase(record),
+                rest::phrase_named(record, owners),
                 if keep_rest { " (--keep-rest passes only a derived rest, whose end relaunches the seat)" } else { "" }
             )),
         }
+    }
+
+    /// Why the seat's desired-down mark (`fleet seat down`) holds it from a start, or `None`.
+    pub fn marked_down(record: &serde_json::Map<String, serde_json::Value>, seat: &str) -> Option<String> {
+        rest::down_of(record).map(|down| format!("{seat} is {}; `fleet seat up {seat}` clears it", rest::describe_down(&down)))
     }
 
     pub fn rests(rest: &Reader<RestRecord>, now: f64) -> bool {
         matches!(rest, Reader::Read(record) if !rest::over(record, now))
     }
     impl ResumeHold { pub fn admits(&self) -> bool { matches!(self, ResumeHold::Admitted) } }
-
-    /// THE PANE TYPER'S HOLD, at the hold gate.
-    pub fn pane_hold(rest: &Reader<RestRecord>, now: f64) -> Option<String> {
-        match rest {
-            Reader::Unknown(why) => Some(format!("its rest record does not read: {why}")),
-            Reader::Absent => None,
-            Reader::Read(record) if rest::over(record, now) => None,
-            Reader::Read(record) => Some(format!("it is {}", rest::phrase(record))),
-        }
-    }
 
     /// THE BEACON CENSUS'S REST WORD.
     ///
@@ -934,12 +1014,12 @@ pub mod policy {
     ///
     /// An unreadable rest is UNPROVEN on the reachability ladder (not a wake, not DEAF, not an all-clear); a standing
     /// rest is RESTING. This never decides to WAKE a seat; it decides how the census REPORTS one.
-    pub fn census_rest_word(rest: &Reader<RestRecord>, now: f64) -> (&'static str, String) {
+    pub fn census_rest_word(rest: &Reader<RestRecord>, now: f64, owners: &[String]) -> (&'static str, String) {
         match rest {
             Reader::Unknown(_) => ("UNPROVEN", "rest record UNKNOWN".to_owned()),
             Reader::Absent => ("", String::new()),
             Reader::Read(record) if rest::over(record, now) => ("", String::new()),
-            Reader::Read(record) => ("RESTING", rest::phrase(record)),
+            Reader::Read(record) => ("RESTING", rest::phrase_named(record, owners)),
         }
     }
 
@@ -984,12 +1064,12 @@ pub mod policy {
     ///
     /// An unreadable rest keeps `paused` UNKNOWN (the classifier then answers Unknown for `paused`); an absent or over
     /// rest is `paused=False`. `false` and `unknown` never collapse into one [`crate::Fact`].
-    pub fn rest_facts(rest: &Reader<RestRecord>, now: f64) -> (crate::Fact, Option<String>) {
+    pub fn rest_facts(rest: &Reader<RestRecord>, now: f64, owners: &[String]) -> (crate::Fact, Option<String>) {
         match rest {
             Reader::Unknown(why) => (crate::Fact::Unknown, Some(why.clone())),
             Reader::Absent => (crate::Fact::Bool(false), None),
             Reader::Read(record) if rest::over(record, now) => (crate::Fact::Bool(false), None),
-            Reader::Read(record) => (crate::Fact::Bool(true), Some(rest::phrase(record))),
+            Reader::Read(record) => (crate::Fact::Bool(true), Some(rest::phrase_named(record, owners))),
         }
     }
 }
@@ -1067,18 +1147,6 @@ pub mod rebootplan {
     pub const IDLE: &str = "idle";
     pub const DOWN: &str = "down";
     pub const CHOICES: [&str; 3] = [RESUME, IDLE, DOWN];
-
-    pub const PRESETS: [(&str, &str, &str, &str); 4] = [
-        ("as-is", "All active, as is", "every seat up now comes back as it is; seats down now stay down", RESUME),
-        ("standing", "Standing roster", "the standing roster's seats come back as they are; the rest stay down", DOWN),
-        ("leads", "Leads only", "each project's lead comes back as it is; the rest stay down", DOWN),
-        ("down", "Everything down", "every seat stays down", DOWN),
-    ];
-    pub const DEFAULT_PRESET: &str = "as-is";
-
-    pub fn preset_others(preset: &str) -> Option<&'static str> {
-        PRESETS.iter().find(|(id, _, _, _)| *id == preset).map(|(_, _, _, others)| *others)
-    }
 
     #[derive(Debug, Clone, PartialEq)]
     pub struct Plan { pub preset: Option<String>, pub seats: BTreeMap<String, String>, pub others: String, pub saved_at: Option<f64>, pub used_at: Option<f64>, pub used_epoch: Option<String>, pub used_boot: Option<String> }
@@ -1207,7 +1275,7 @@ pub mod boot {
         pub act: bool,
     }
 
-    pub fn is_rest_refusal(why: &str) -> bool { why.starts_with("RESTING (") }
+    pub fn is_rest_refusal(why: &str) -> bool { crate::wake::rest::is_phrase(why) }
 
     pub fn is_quiet(why: &str) -> bool {
         !why.contains("UNKNOWN") && (is_rest_refusal(why) || ["rest", "desired-down", "stood down", "retired", "paused or frozen"].iter().any(|w| why.contains(w)))
@@ -1253,27 +1321,19 @@ pub mod boot {
         Some(match choice { RESUME => RESUME, IDLE => IDLE, _ => DOWN })
     }
 
-    pub fn ends_drain_rest(pick: Option<&str>, refusal: Option<&str>, drain_rest: Option<f64>) -> bool {
-        drain_rest.is_some() && matches!(pick, Some(RESUME) | Some(IDLE)) && refusal.is_some_and(is_rest_refusal)
-    }
-
     /// The rest reader's answer for a seat, as the boot pass's rest gate needs it (`None` may proceed, else the refusal
-    /// line), built by [`super::policy::resume_hold`].
-    pub fn rest_gate(rest: &Reader<RestRecord>, now: f64) -> Option<String> {
-        match super::policy::resume_hold(rest, now) {
+    /// line), built by [`super::policy::resume_hold`]. `owners` is [`super::rest::owner_names`] of the home the pass
+    /// reads, so "owner pause" is said only of the owner's own hand.
+    pub fn rest_gate(rest: &Reader<RestRecord>, now: f64, owners: &[String]) -> Option<String> {
+        match super::policy::resume_hold(rest, now, owners) {
             super::policy::ResumeHold::Admitted => None,
             super::policy::ResumeHold::Refused { why, .. } => Some(why),
         }
     }
 
-    /// The default preset, re-exported for the boot pass's caller.
-    pub use super::rebootplan::DEFAULT_PRESET;
-
     pub const TRIES_KEY: &str = "fleet_wake.resume_tries_per_boot";
-    pub const PROOF_KEY: &str = "fleet_wake.live_proof_s";
     pub const UNDRAINED_PREFIX: &str = "undrained:";
     pub const OUTSIDE_PREFIX: &str = "it runs outside its fleet start";
-    pub const HANDS: [&str; 6] = ["refused", "unknown", "failed", "capped", "unproven", "outside"];
 
     #[derive(Debug, Clone)]
     pub struct PassConfig { pub btime: Option<f64>, pub now: f64, pub resume_tries_per_boot: usize, pub reattach_orphans: bool, pub held: bool, pub has_drain_manifest: bool }
@@ -1389,6 +1449,7 @@ pub mod boot {
         }
     }
 
+    // writes: fleet's own
     fn reserve_try(global_dir: &std::path::Path, boot: &str, seat: &str, by: &str, cap: usize, now: f64) -> Reserve {
         let state_dir = global_dir.join(".state");
         let _guard = match crate::home::create_private_dir(&state_dir).map_err(|e| e.to_string()).and_then(|()| super::lock_file(&state_dir.join(format!("{}.lock", super::live_set::RECORD)))) {
@@ -1418,6 +1479,11 @@ pub mod boot {
     }
 
     pub fn resolve_undrained_plan(global_dir: &std::path::Path, boot: &str, btime: Option<f64>, now: f64) -> Result<Option<Plan>, String> {
+        resolve_undrained_plan_with_stamp(global_dir, boot, btime, now, true)
+    }
+
+    // writes: fleet's own
+    fn resolve_undrained_plan_with_stamp(global_dir: &std::path::Path, boot: &str, btime: Option<f64>, now: f64, stamp: bool) -> Result<Option<Plan>, String> {
         let path = global_dir.join(super::rebootplan::PLAN_NAME);
         let Some(bytes) = super::read::read_regular(&path).map_err(|w| format!("the owner's reboot plan does not read: {w}"))? else { return Ok(None); };
         let mut raw: serde_json::Value = fleetd_infra::json::decode(&bytes).map_err(|e| format!("the owner's reboot plan does not read: {e}"))?;
@@ -1430,6 +1496,7 @@ pub mod boot {
             return Err(format!("the owner's reboot plan is saved and unused, but {} does not read, so whether it is this boot's is UNKNOWN", if plan.saved_at.is_none() { "its save time" } else { "this boot's start" }));
         };
         if saved >= btime { return Ok(None); }
+        if !stamp { return Ok(Some(plan)); }
         let _guard = super::lock_file(&global_dir.join(format!("{}.lock", super::rebootplan::PLAN_NAME))).map_err(|e| format!("the owner's reboot plan lock failed: {e}"))?;
         if let Some(obj) = raw.as_object_mut() {
             obj.insert("used_at".into(), serde_json::json!(now));
@@ -1447,8 +1514,11 @@ pub mod boot {
 
     pub fn run_pass_with_mode(global_dir: &std::path::Path, boot: &str, by: &str, cfg: &PassConfig, apply: bool, members: &[String], hooks: &mut impl PassHooks) -> Vec<PassRow> {
         if !cfg.held { hooks.rebind(by); }
+        // Only an active, unheld boot pass stamps `reboot-plan.json` on disk; dry runs (`!apply`), held passes, and
+        // non-boot hand/own-seat passes (`by == "hand"`) read without consuming the estate's reboot plan.
+        let stamp = apply && !cfg.held && by != "hand";
         let plan = if cfg.has_drain_manifest { None } else {
-            match resolve_undrained_plan(global_dir, boot, cfg.btime, cfg.now) {
+            match resolve_undrained_plan_with_stamp(global_dir, boot, cfg.btime, cfg.now, stamp) {
                 Ok(p) => p,
                 Err(why) => return members.iter().map(|s| PassRow { seat: s.clone(), action: Action::Unknown, why: why.clone() }).collect(),
             }
@@ -1457,7 +1527,7 @@ pub mod boot {
         for seat in members {
             let mut ev = hooks.eval_seat(seat);
             if ev.resume_refusal.is_none() {
-                ev.resume_refusal = rest_gate(&super::read::rest_record(global_dir, seat), cfg.now);
+                ev.resume_refusal = rest_gate(&super::read::rest_record(global_dir, seat), cfg.now, &rest::owner_names(global_dir));
             }
             let (action, why) = judge(&JudgeInputs { has_record: ev.has_record, record_error: ev.record_error, pick: pick_for(plan.as_ref(), seat), state: &ev.state, state_reason: &ev.state_reason, resume_refusal: ev.resume_refusal.as_deref(), drain_rest: ev.drain_rest, act: apply && !cfg.held });
             let (action, why) = if !matches!(action, Action::Resume | Action::ResumeAfterDraining) { (action, why) }
@@ -1634,6 +1704,7 @@ pub mod rebind {
     /// THE RECORD FOLLOWS THE PROCESS, not only the start that made it.
     pub fn refresh_process(register: &Register, seat: &str, census: &Census, proc_root: &Path) -> Result<Refreshed, String> {
         let Some(record) = register.get_map(seat).map_err(|e| e.to_string())? else { return Ok(Refreshed::Unchanged) };
+        note_where_it_runs(register, seat, &record, census, proc_root)?;
         let (fields, outcome) = match process_fields(&record, seat, census, proc_root) {
             Ok(moved) => moved,
             Err(stands) => return Ok(stands),
@@ -1646,6 +1717,17 @@ pub mod rebind {
             true
         }).map_err(|e| e.to_string())?;
         Ok(if written { outcome } else { Refreshed::Unchanged })
+    }
+
+    /// Stamp where `seat` really runs ([`crate::rehome::note_ran`]) from its one main process that names it, proven by its birth: a
+    /// start fleet handed to a shell or a restored pane is proven here, never at its answer.
+    fn note_where_it_runs(register: &Register, seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path) -> Result<(), String> {
+        let mut mains = census.rows.iter().filter(|r| !r.child && !r.headless && r.seat.as_deref() == Some(seat));
+        let (Some(row), None) = (mains.next(), mains.next()) else { return Ok(()) };
+        let (Some(home), identity) = (row.home.as_deref(), format!("proc:{}", row.starttime)) else { return Ok(()) };
+        let at = crate::record::now_epoch();
+        if !crate::rehome::note_ran(&mut record.clone(), home, row.pid, &identity, at) || proc_birth_identity(proc_root, row.pid).as_deref() != Some(identity.as_str()) { return Ok(()); }
+        register.update_map(seat, |current| crate::rehome::note_ran(current, home, row.pid, &identity, at)).map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// The session `seat`'s one live main process is in NOW, where it is not the one `record` names: the session
@@ -1728,7 +1810,7 @@ pub mod rebind {
     #[derive(Debug, Clone, PartialEq)]
     pub(crate) struct Proven { pub pid: i32, pub identity: String, pub session: Option<String> }
 
-    pub(crate) struct Launch<'a> { pub handle: &'a str, pub pane_key: Option<&'a str>, pub by: &'a str, pub session: Option<&'a str>, pub role: Option<&'a str> }
+    pub(crate) struct Launch<'a> { pub handle: &'a str, pub pane_key: Option<&'a str>, pub by: &'a str, pub session: Option<&'a str>, pub role: Option<&'a str>, pub started: Option<&'a crate::rehome::Started> }
 
     #[cfg(test)]
     pub(crate) fn record_start(register: &Register, seat: &str, prior: &Map<String, Value>, launch: &Launch<'_>, process: Option<Proven>) -> Result<(), String> {
@@ -1774,6 +1856,7 @@ pub mod rebind {
                 None => { current.remove(crate::record::RELEASE_COMMIT_FIELD); }
             }
             current.remove("launched_home");
+            if let (Some(p), Some(on)) = (&process, launch.started) { on.note(current, p.pid, &p.identity, started); }
             true
         }).map_err(|e| format!("{seat}: {e}"))?;
         if written { Ok(()) } else { Err(format!("{seat}: launch record changed or disappeared during start")) }
@@ -1822,11 +1905,6 @@ pub mod panewake {
         if registered { return format!("[fleet] a waiter of {seat} is registered and running and is not reaching it: run `fleet chat wait --down --seat {seat}` first, then arm {arm}"); }
         let state = if owed { "a row to you waits unread and no live beacon reaches you" } else { "no live beacon reaches you" };
         format!("[fleet] {state}: arm {arm} now; if that is refused duplicate_beacon, a waiter of this seat is registered and is not reaching you: run `fleet chat wait --down --seat {seat}` first, then arm again")
-    }
-
-    pub fn lane_fill_line(rows: &[String], cap: Option<&str>) -> String {
-        let cap = cap.map(|c| format!(" ({c})")).unwrap_or_default();
-        format!("[fleet] you are running under your lane budget{cap} and {} owned row(s) are queued. Start them as PARALLEL subagents now, one lane each, instead of one at a time: {}.", rows.len(), rows.join(", "))
     }
 
     #[derive(Debug, Clone, Default, PartialEq)]
@@ -1962,7 +2040,27 @@ pub mod panewake {
         settings: &dyn crate::recipe::Settings, ledger: &mut Ledger, line: &str, key: &str,
         now: &mut dyn FnMut() -> f64, sleep: &mut dyn FnMut(f64),
     ) -> ContinueOutcome {
+        continue_pane_over(seat, record, fresh_record, pane_host, handle, live_pane, turn_state, holds, host, settings, ledger, line, key, now, sleep, None)
+    }
+
+    /// [`continue_pane`] for a CLI that puts a refused prompt back in its input box. `refused` is that prompt, read
+    /// from the CLI's own store: it was sent once already, so when the box holds exactly it, whitespace aside, the
+    /// continue is its Enter and `line` is not typed over it. Any other words in the box are a person's and hold.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn continue_pane_over(
+        seat: &str, record: &serde_json::Map<String, serde_json::Value>,
+        fresh_record: &dyn Fn() -> Option<serde_json::Map<String, serde_json::Value>>,
+        pane_host: &str, handle: &str,
+        live_pane: &dyn Fn(&serde_json::Map<String, serde_json::Value>) -> Option<(String, String)>,
+        turn_state: &dyn Fn(&serde_json::Map<String, serde_json::Value>) -> Result<(String, String), String>,
+        holds: Option<&dyn crate::host::Holds>, host: &dyn crate::host::PaneHost,
+        settings: &dyn crate::recipe::Settings, ledger: &mut Ledger, line: &str, key: &str,
+        now: &mut dyn FnMut() -> f64, sleep: &mut dyn FnMut(f64), refused: Option<&str>,
+    ) -> ContinueOutcome {
         let out = |status: &'static str, why: String| ContinueOutcome { status, why };
+        let bare = |text: &str| text.split_whitespace().collect::<String>();
+        let refused = refused.map(bare).filter(|text| !text.is_empty());
+        let resend = std::cell::Cell::new(false);
         let ended = |r: &serde_json::Map<String, serde_json::Value>| {
             matches!(turn_state(r), Ok((t, _)) if crate::state::ENDED_TURNS.contains(&t.as_str()))
         };
@@ -1985,6 +2083,12 @@ pub mod panewake {
         // matching `foldresume.rs:1020,1071` (`continue_delivery` never trusts `Missing` without probing).
         let probe_allowed = host.reads_composer() && !crate::host::draft_counts(harness);
         let draft_refusal = || match host.draft(handle) {
+            Some(Ok((t, crate::host::DraftState::String))) if refused.as_ref().is_some_and(|r| *r == bare(&t)) => {
+                resend.set(true);
+                (None, false)
+            }
+            // The words of before are gone from the box: whoever took them out may be typing.
+            _ if resend.get() => (Some(out("held", "its input box changed while it was read; nothing was typed".into())), false),
             Some(Ok((t, crate::host::DraftState::String))) if !t.trim().is_empty() => (Some(out("held", "its input box holds a draft; nothing was typed".into())), false),
             Some(Ok((_, crate::host::DraftState::Missing))) if probe_allowed => (None, true),
             Some(Ok((_, state))) if !state.is_string() => (Some(out("held", format!("its input box is not proved empty ({state:?}); nothing was typed"))), false),
@@ -2057,7 +2161,7 @@ pub mod panewake {
             }
             if let crate::host::Hold::Held { why, .. } = crate::host::hold_gate(holds, seat) { return out("held-seat", why); }
         }
-        if let Err(err) = host.send(handle, line, true) {
+        if let Err(err) = host.send(handle, if resend.get() { "" } else { line }, true) {
             return out("held", format!("the pane host refused the continue ({err})"));
         }
         ledger.record(key, serde_json::json!(now()));
@@ -2178,6 +2282,7 @@ pub(crate) fn lock_file(path: &std::path::Path) -> Result<fleetd_infra::fs::Lock
     fleetd_infra::fs::LockGuard::exclusive_until(path, std::time::Instant::now() + std::time::Duration::from_secs(10), std::time::Duration::from_millis(5)).map_err(|e| e.to_string())
 }
 
+// writes: fleet's own
 pub(crate) fn write_atomic_json(path: &std::path::Path, value: &serde_json::Value) -> Result<(), String> {
     if let Some(parent) = path.parent() { crate::home::create_private_dir(parent).map_err(|e| e.to_string())?; }
     let bytes = fleetd_infra::json::encode(value).map_err(|e| e.to_string())?;
@@ -2278,6 +2383,7 @@ pub mod relaunch {
         }
     }
 
+    // writes: fleet's own
     pub fn write_intent(records_dir: &Path, seat: &str, args: &[String], by: &str, now_mode: bool, resident: &ResidentMark) -> Result<PathBuf, String> {
         if !super::safe_segment(seat) {
             return Err(format!("invalid seat name {seat:?}"));
@@ -2289,6 +2395,7 @@ pub mod relaunch {
         Ok(path)
     }
 
+    // writes: fleet's own
     pub fn append_log(records_dir: &Path, seat: &str, text: &str) {
         if !super::safe_segment(seat) {
             return;
@@ -2299,7 +2406,8 @@ pub mod relaunch {
         let mut opts = std::fs::OpenOptions::new();
         opts.create(true).append(true).mode(0o600);
         if let Ok(mut f) = fleetd_infra::fs::open_no_follow(&log_path, &mut opts, false) { // fail-open-allow: append-only diagnostic relaunch log
-            let _ = writeln!(f, "{} {text}", now_ts());
+            let line = format!("{} {text}\n", now_ts());
+            let _ = f.write_all(line.as_bytes());
         }
     }
 
@@ -2384,6 +2492,7 @@ pub mod relaunch {
         flags.and_then(|v| u32::from_str_radix(v, 8).ok()).is_some_and(|f| f & 0o3 == 0)
     }
 
+    // writes: fleet's own
     pub fn replay_lost<C, F>(records_dir: &Path, register: &Register, proc_root: &Path, mut read_census: C, mut relaunch: F) -> Vec<String>
     where C: FnMut() -> Census, F: FnMut(&str, &[String]) -> Result<String, String> {
         let Ok(it) = std::fs::read_dir(records_dir) else { return Vec::new(); };
@@ -2438,11 +2547,33 @@ pub mod relaunch {
         said
     }
 
+    /// The agy conversations process `pid` holds open ([`agy_presence`]); none where its open files do not read, for a caller
+    /// that wants the proof of one. A door that ends the process asks [`agy_presence`] itself.
     pub fn agy_all_held_sessions(proc_root: &Path, pid: i32) -> BTreeSet<String> {
-        std::fs::read_dir(proc_root.join(pid.to_string()).join("fd")).ok().into_iter().flatten().flatten()
-            .filter_map(|e| std::fs::read_link(e.path()).ok())
-            .filter_map(|t| t.to_str()?.rsplit_once("/presence/")?.1.strip_suffix(".lock").filter(|s| !s.is_empty() && !s.contains('/')).map(str::to_owned))
-            .collect()
+        agy_presence(proc_root, pid).unwrap_or_default().into_keys().collect()
+    }
+
+    /// {conversation: the agy homes} of the presence locks (`<home>/presence/<id>.lock`) process `pid` holds open. Err when its
+    /// open files do not list or one of them does not read, which is never "it holds none"; a process or a file gone
+    /// meanwhile holds nothing.
+    pub fn agy_presence(proc_root: &Path, pid: i32) -> Result<BTreeMap<String, BTreeSet<PathBuf>>, String> {
+        let mut held: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+        let unread = |e: std::io::Error| if crate::gather::gone(&e) { None } else { Some(format!("the open files of process {pid} did not read ({e})")) };
+        let entries = match std::fs::read_dir(proc_root.join(pid.to_string()).join("fd")) {
+            Ok(entries) => entries,
+            Err(e) => return unread(e).map_or(Ok(held), Err),
+        };
+        for entry in entries {
+            let target = match entry.and_then(|e| std::fs::read_link(e.path())) {
+                Ok(target) => target,
+                Err(e) => match unread(e) { Some(why) => return Err(why), None => continue },
+            };
+            let lock = target.to_str().and_then(|t| t.rsplit_once("/presence/")).and_then(|(home, name)| Some((home, name.strip_suffix(".lock")?)));
+            if let Some((home, id)) = lock.filter(|(_, id)| !id.is_empty() && !id.contains('/')) {
+                held.entry(id.to_owned()).or_default().insert(PathBuf::from(home));
+            }
+        }
+        Ok(held)
     }
 
     pub fn prove_within<T>(window_s: f64, poll_s: f64, clock: &mut crate::host::BoxClock<'_>, mut probe: impl FnMut() -> Result<T, String>) -> Result<T, String> {

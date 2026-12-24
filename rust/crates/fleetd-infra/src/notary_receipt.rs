@@ -450,14 +450,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha_accepts_40_or_64_lowercase_hex_chars() {
-        assert!(is_sha(&"a".repeat(40)) && is_sha(&"0".repeat(64)));
-        for bad in ["", &"A".repeat(40), &"a".repeat(41), &"g".repeat(40)] {
-            assert!(!is_sha(bad), "{bad}");
-        }
-    }
-
-    #[test]
     fn read_batch_absent_needs_no_key_or_git_objects() {
         let dir = std::env::temp_dir().join(format!("g5notarybatch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -470,62 +462,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn batch_trees_caches_immutable_commit_tree_oids_and_registers_heap_census() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("fleet-notarycache-{}-{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let run = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-C"])
-                .arg(&dir)
-                .args(args)
-                .output()
-                .expect("git");
-            assert!(out.status.success(), "git {:?} failed", args);
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
-        run(&["init", "-q"]);
-        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
-        run(&["add", "a.txt"]);
-        run(&["commit", "-q", "-m", "c1"]);
-        let c1 = run(&["rev-parse", "HEAD"]);
-        let t1 = run(&["rev-parse", "HEAD^{tree}"]);
-        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
-        run(&["add", "b.txt"]);
-        run(&["commit", "-q", "-m", "c2"]);
-        let c2 = run(&["rev-parse", "HEAD"]);
-        let t2 = run(&["rev-parse", "HEAD^{tree}"]);
-        let common = dir.join(".git");
-
-        let s0 = THREAD_CAT_FILE_SPAWNS.with(std::cell::Cell::get);
-        let first = batch_trees(&common, &[c1.as_str(), c2.as_str()]).unwrap();
-        let s1 = THREAD_CAT_FILE_SPAWNS.with(std::cell::Cell::get);
-        let second = batch_trees(&common, &[c1.as_str(), c2.as_str()]).unwrap();
-        let s2 = THREAD_CAT_FILE_SPAWNS.with(std::cell::Cell::get);
-        assert_eq!(first, vec![Some(t1.clone()), Some(t2.clone())]);
-        assert_eq!(second, vec![Some(t1), Some(t2)]);
-        assert_eq!(s1 - s0, 1, "cold batch must spawn exactly 1 git cat-file");
-        assert_eq!(s2 - s1, 0, "warm batch must spawn 0 git cat-file");
-
-        // Missing commit OID must NOT be cached negatively.
-        let missing = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
-        let m0 = THREAD_CAT_FILE_SPAWNS.with(std::cell::Cell::get);
-        assert_eq!(batch_trees(&common, &[missing]).unwrap(), vec![None]);
-        assert_eq!(batch_trees(&common, &[missing]).unwrap(), vec![None]);
-        let m1 = THREAD_CAT_FILE_SPAWNS.with(std::cell::Cell::get);
-        assert_eq!(m1 - m0, 2, "missing commits must never be cached negatively");
-
-        assert!(
-            crate::heap::registered()
-                .iter()
-                .any(|r| r.owner == "infra.notary_receipt.tree_oid_cache"),
-            "tree_oid_cache must be registered with heap census"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

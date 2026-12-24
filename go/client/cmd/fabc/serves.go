@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-func servesWords(words []string, repoDir string) (map[string]any, error) {
+func servesWords(words []string, repoDir, ref string) (map[string]any, error) {
 	out := map[string]any{}
 	land := map[string]any{}
 	for _, word := range words {
@@ -32,8 +32,8 @@ func servesWords(words []string, repoDir string) (map[string]any, error) {
 		}
 	}
 	if _, named := out["lane"]; !named {
-		if branch := supersedeBranch(repoDir); branch != "" {
-			out["lane"] = branch
+		if lane, _ := submitLane(repoDir, ref); lane != "" {
+			out["lane"] = lane
 		}
 	}
 	if len(out) == 0 {

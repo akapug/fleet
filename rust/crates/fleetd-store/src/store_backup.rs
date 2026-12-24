@@ -7,15 +7,6 @@ use crate::store_obs;
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::time::UtcTimestamp;
 
-/// Shipped settings read by `fleet store backup` (matches `shipped_fleet.json`).
-pub(crate) const DEFAULTS: &str = r#"{"keys":{
-    "store_backup.list": {"type":"text", "default":"", "empty_ok":true},
-    "store_backup.state_dir": {"type":"text", "default":"", "empty_ok":true},
-    "store_backup.tool": {"type":"text", "default":"", "empty_ok":true},
-    "store_backup.timeout_s": {"type":"number", "default":10, "min":1, "max":300},
-    "store_backup.max_age_s": {"type":"number", "default":7200, "min":60, "max":2592000}
-}}"#;
-
 const USAGE: &str =
     "usage: fleet store backup  (the age of the rules store's last good backup copy, and its restore command)";
 const HEADER: &str = "# repo-backup entries 1";

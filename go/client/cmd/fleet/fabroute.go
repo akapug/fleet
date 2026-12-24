@@ -70,8 +70,7 @@ func fabBinding(product, verb, route string, args []string) (bool, error) {
 			"set a client root, or unset it", strings.Join(partial, " and "))
 	}
 	// Exact fabc child routes still use their noun's project enrollment, as
-	// they did before routes.json named the child separately. Script owners
-	// such as fab ci trunk returned above and never borrow that enrollment.
+	// they did before routes.json named the child separately.
 	if fabVerbs[verb] {
 		verb = strings.Join(strings.Fields(verb)[:2], " ")
 	}

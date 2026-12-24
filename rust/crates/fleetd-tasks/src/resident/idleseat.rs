@@ -6,6 +6,8 @@
 //!   sub `idle-seat-wake`    each such worker seat past `bones.idleseat.after_min` with room and a row to name opens
 //!   `idle-seat/<seat>@<since>` on itself, due at once, once per empty stretch.
 //!   remedy `idle-seat-wake` the seat's one DM; each stale claim offered beside it tells its holder in one line.
+//!
+//! A row a live seat holds is never offered.
 
 use super::{secs, values_arc, Rows, Tell};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
@@ -28,6 +30,11 @@ pub const REMEDY: &str = "idle-seat-wake";
 const LISTENING: &str = "Listening";
 const UNKNOWN: &str = "Unknown";
 
+pub const ADVISORY_KEY: &str = "bones.idleseat.advisory_modes";
+pub const ADVISORY_DEFAULT: [&str; 1] = ["codex=SIP"];
+/// The mode word of a pool whose mode did not read; the order stays in force on it.
+pub const MODE_UNREAD: &str = "UNKNOWN";
+
 /// One registered seat as duty 2 reads it: its state word (`Listening`, `Unknown`, ...) or why it did not read, and its
 /// record's project and role (None: did not read, never a guess).
 pub struct SeatFacts {
@@ -35,6 +42,19 @@ pub struct SeatFacts {
     pub project: Option<String>,
     pub role: Option<String>,
 }
+
+/// How a Listening seat stands to its family's capacity order now, as the front binds it: the family word, the pool that
+/// word maps to and the mode of the pool the seat draws. `mode` [`MODE_UNREAD`] when the read did not answer (the order
+/// stays in force), None when no mode row reads the family (the order lifts).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeatScope {
+    pub family: Option<String>,
+    pub pool: Option<String>,
+    pub mode: Option<String>,
+}
+
+/// The scope of each named seat at an instant; a seat it does not name did not read and is offered every row.
+pub type SeatScopes = Arc<dyn Fn(&[String], f64) -> BTreeMap<String, SeatScope> + Send + Sync>;
 
 /// One seat's idle-seat wake headroom: free lanes (`None` when unread), measured running helpers and effective cap
 /// (from `subagent_cap`, via the seat's fresh slots memo), and expiring API credit unlocked for drain.
@@ -365,12 +385,27 @@ struct Knobs {
     row_limit: usize,
     stale_s: Option<f64>,
     retry_s: f64,
+    /// `bones.idleseat.advisory_modes` words as `(family, modes)`; empty is no advisory order.
+    advisory: Vec<(String, Vec<String>)>,
+    /// `tasks.standdown.principal_lift_max_h` in seconds, as [`crate::actuator::standdown_hold`] takes it: the one bound
+    /// the idle-assigned sweep and the lane-fill door read for the same hold (task/6062).
+    lift_s: f64,
 }
 
 impl Knobs {
     fn of(v: &Map<String, Value>) -> Result<Knobs, String> {
-        use crate::settings::{count, number, switch};
+        use crate::settings::{count, list, number, switch};
         let hours = number(v, "task.stale_claim_h", 2.0, 0.0, 168.0)?;
+        let advisory = list(v, ADVISORY_KEY, &ADVISORY_DEFAULT)?
+            .iter()
+            .filter_map(|w| {
+                let (family, modes) = w.split_once('=')?;
+                Some((
+                    family.trim().to_owned(),
+                    modes.split('+').map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect(),
+                ))
+            })
+            .collect();
         Ok(Knobs {
             enabled: switch(v, "bones.idleseat.enabled", true)?,
             after_min: count(v, "bones.idleseat.after_min", 5, 1, 1440)?,
@@ -378,6 +413,8 @@ impl Knobs {
             row_limit: count(v, "bones.idleseat.row_limit", 5, 1, 50)? as usize,
             stale_s: (hours > 0.0).then_some(hours * 3600.0),
             retry_s: number(v, "bones.idleseat.retry_s", 60.0, 1.0, 86_400.0)?,
+            advisory,
+            lift_s: super::idleassigned::standdown_lift_s(v),
         })
     }
 
@@ -388,6 +425,13 @@ impl Knobs {
 
 fn not_a_build_slot(role: Option<&str>) -> bool {
     role.map(str::trim).is_some_and(|r| !r.is_empty() && !r.eq_ignore_ascii_case("worker"))
+}
+
+/// Whether `seat` already holds `row`, by claim or as its owner: its own rows are never filtered by its scope.
+fn holds(row: &Map<String, Value>, seat: &str) -> bool {
+    row.get("owner").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case(seat))
+        || row.get("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+            .any(|r| r.split_once(':').is_some_and(|(k, who)| k.eq_ignore_ascii_case("claimed") && who.eq_ignore_ascii_case(seat)))
 }
 
 /// The last plan answer: when, and per seat the unclaimed rows and stale claims a wake would name.
@@ -490,7 +534,15 @@ struct Tick {
     half: Option<Half>,
     clock: Option<Clock>,
     acks: Option<BlockerAcks>,
+    scopes: Option<SeatScopes>,
     cached_index: Option<CachedIndex>,
+}
+
+/// Whether `owner` is a registered seat that can still act on a row it holds; a verdict that did not read counts as live.
+fn live_holder(seats: &BTreeMap<String, SeatFacts>, aliases: &BTreeMap<String, String>, owner: &str) -> bool {
+    let name = aliases.get(&owner.to_lowercase()).map_or(owner, String::as_str);
+    seats.iter().find(|(seat, _)| seat.eq_ignore_ascii_case(name))
+        .is_some_and(|(_, f)| !matches!(&f.state, Ok(s) if crate::handoff::DEAD_SEAT_STATES.contains(&s.as_str())))
 }
 
 impl Body for Tick {
@@ -507,8 +559,13 @@ impl Body for Tick {
         let seats = (self.seats)().unwrap_or_default();
         let seat_aliases = fleetd_seats::record::current_names(&self.root);
         let root = &self.root;
+        let prefetched = (self.rows)();
+        let rows_for_index: Rows = {
+            let prefetched = prefetched.clone();
+            Arc::new(move || prefetched.clone())
+        };
         let index = resolve_idle_index_with_aliases(
-            &self.rows,
+            &rows_for_index,
             &seat_aliases,
             &mut self.cached_index,
             k.stale_s.is_some(),
@@ -525,6 +582,42 @@ impl Body for Tick {
                 IdleIndex::build_maps_resolved(rows, stale, &seat_aliases, |a, b| a == b || canon(a) == canon(b))
             },
         );
+        let listeners: Vec<String> = seats
+            .iter()
+            .filter(|(_, f)| matches!(&f.state, Ok(s) if s == LISTENING) && !not_a_build_slot(f.role.as_deref()))
+            .map(|(seat, _)| seat.clone())
+            .collect();
+        let scopes = self
+            .scopes
+            .as_ref()
+            .filter(|_| !listeners.is_empty() && !k.advisory.is_empty())
+            .map(|s| s(&listeners, now))
+            .unwrap_or_default();
+        let advisory = |seat: &str| -> bool {
+            if k.advisory.is_empty() {
+                return false;
+            }
+            let Some(scope) = scopes.get(seat) else {
+                return false;
+            };
+            let mode = scope.mode.as_deref().unwrap_or("");
+            k.advisory.iter().any(|(family, modes)| {
+                [&scope.pool, &scope.family]
+                    .iter()
+                    .any(|f| f.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(family)))
+                    && (mode == MODE_UNREAD || modes.iter().any(|m| m.eq_ignore_ascii_case(mode)))
+            })
+        };
+        let view = prefetched.as_ref().ok();
+        let row_of = |rid: &str| view.and_then(|rows| rows.get(rid));
+        let takes = |seat: &str, rid: &str| {
+            !advisory(seat)
+                || row_of(rid).is_some_and(|row| fleetd_bones::seat_passes::lifecycle::read_only_row(row))
+        };
+        let offer_rules = super::offer::Rules::of_root(root).with_lift_s(k.lift_s);
+        let stood_down = |rid: &str| {
+            row_of(rid).is_some_and(|row| offer_rules.held_why(row, now).is_some())
+        };
         let mut candidates = BTreeSet::new();
         let mut w = hold(&self.watch);
         for (seat, facts) in &seats {
@@ -534,7 +627,10 @@ impl Body for Tick {
             };
             let (held, rows, why) = match index {
                 Some(ix) => {
-                    let (held, rows) = ix.unclaimed(seat, k.row_limit, facts.project.as_deref());
+                    // An advisory seat reads every candidate so the filter can keep the read-only ones within row_limit.
+                    let lim = if advisory(seat) { usize::MAX } else { k.row_limit };
+                    let (held, all) = ix.unclaimed(seat, lim, facts.project.as_deref());
+                    let rows = all.into_iter().filter(|rid| takes(seat, rid)).take(k.row_limit).collect();
                     (Some(held), rows, None)
                 }
                 None => (None, Vec::new(), Some("the task fold answered nothing")),
@@ -573,6 +669,9 @@ impl Body for Tick {
                     if not_a_build_slot(facts.role.as_deref()) {
                         continue;
                     }
+                    if offer_rules.seat_held_why(&seat, now).is_some() {
+                        continue;
+                    }
                     let listening = matches!(&facts.state, Ok(s) if s == LISTENING);
                     let Some(slot) = room.get(&seat).copied() else {
                         continue;
@@ -584,13 +683,20 @@ impl Body for Tick {
                             continue;
                         }
                         let draining = slot.is_draining_credit();
-                        let (_, mine) = ix.unclaimed_with_drain(&seat, k.row_limit, facts.project.as_deref(), draining);
+                        let held_free = ix.free_held_by(facts.project.as_deref(), |m| live_holder(&seats, &seat_aliases, m));
+                        let (_, all) = ix.unclaimed_with_drain(&seat, usize::MAX, facts.project.as_deref(), draining);
+                        let mine: Vec<String> = all.into_iter().filter(|rid| takes(&seat, rid) && !held_free.contains(rid) && !stood_down(rid)).take(k.row_limit).collect();
                         if draining {
                             if let Some(entry) = w.proj.seats.get_mut(&seat) {
                                 entry.rows = mine.clone();
                             }
                         }
-                        let theirs = ix.stale_claims(&seat, k.row_limit, facts.project.as_deref(), k.stale_s.map(|s| now - s));
+                        // A live holder's row is its own, however long it stands: only a row nobody can act on is offered.
+                        let theirs: Vec<(String, String, f64)> = ix.stale_claims(&seat, usize::MAX, facts.project.as_deref(), k.stale_s.map(|s| now - s))
+                            .into_iter()
+                            .filter(|(rid, owner, _)| takes(&seat, rid) && !live_holder(&seats, &seat_aliases, owner) && !stood_down(rid))
+                            .take(k.row_limit)
+                            .collect();
                         if !mine.is_empty() {
                             brief.rows.insert(seat.clone(), mine);
                         }
@@ -599,7 +705,19 @@ impl Body for Tick {
                         }
                     } else if let Some((running, cap)) = undercap_pair {
                         let draining = slot.is_draining_credit();
-                        let waiting = ix.waiting_rows(&seat, k.row_limit, facts.project.as_deref(), draining);
+                        let held_free = ix.free_held_by(facts.project.as_deref(), |m| live_holder(&seats, &seat_aliases, m));
+                        let waiting_all = ix.waiting_rows(&seat, usize::MAX, facts.project.as_deref(), draining);
+                        // A seat's own held rows are never filtered by its scope; the rest must be rows it may take, a live
+                        // holder's row is its own, and a stand-down holds the row until its `until` passes (task/6062).
+                        let waiting: Vec<(String, Option<String>)> = waiting_all
+                            .into_iter()
+                            .filter(|(rid, _)| {
+                                !held_free.contains(rid)
+                                    && !stood_down(rid)
+                                    && (row_of(rid).is_some_and(|row| holds(row, &seat)) || takes(&seat, rid))
+                            })
+                            .take(k.row_limit)
+                            .collect();
                         if !waiting.is_empty() {
                             let since = w.undercap.get(&seat).map_or(now, |prev| prev.since);
                             w.undercap.insert(
@@ -970,6 +1088,21 @@ pub fn mount_with_acks(
     clock: Option<Clock>,
     acks: Option<BlockerAcks>,
 ) -> Result<(), String> {
+    mount_with_scopes(bones, seats, rows, headroom, tell, half, clock, acks, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mount_with_scopes(
+    bones: &Bones,
+    seats: Seats,
+    rows: Rows,
+    headroom: Headroom,
+    tell: Tell,
+    half: Option<Half>,
+    clock: Option<Clock>,
+    acks: Option<BlockerAcks>,
+    scopes: Option<SeatScopes>,
+) -> Result<(), String> {
     let watch: Held = Arc::default();
     let root = bones.state_root().to_path_buf();
     let mount = |inputs, at_start, doc: &str, body: Box<dyn Body>| Mount { inputs, due_in: None, at_start, doc: doc.into(), body };
@@ -985,7 +1118,7 @@ pub fn mount_with_acks(
     bones.project("idle-seat", 8, mount(Vec::new(), false, doc, Box::new(Query(reader))))?;
     let sub = Wake { watch: Arc::clone(&watch), opener: bones.opener(), root: root.clone(), clock: clock.clone(), acks: acks.clone() };
     bones.mount(SUB, mount(vec![Input::Job(TICK.into())], false, "each idle worker seat with room and rows opens idle-seat/<seat>@<since>", Box::new(sub)))?;
-    let tick = Tick { watch, seats, rows, headroom, root, half, clock, acks, cached_index: None };
+    let tick = Tick { watch, seats, rows, headroom, root, half, clock, acks, scopes, cached_index: None };
     bones.mount(TICK, mount(Vec::new(), true, "each seat's state, held rows and the rows it could take, every bones.idleseat.look_s", Box::new(tick)))
 }
 

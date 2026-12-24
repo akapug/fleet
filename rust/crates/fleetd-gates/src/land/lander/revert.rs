@@ -52,12 +52,12 @@ impl Lander {
             } else {
                 row.insert("outcome".into(), json!(format!("refused:{}", stop.stage)));
                 row.insert("why".into(), json!(stop.why));
-                row.insert("constructive_refusal".into(), stop.witness);
                 out.notes.push(if stop.stage == "infra" {
                     format!("fleet land: REFUSED (infra) — {}", stop.why)
                 } else {
-                    format!("fleet land: REFUSED at {} — {}", stop.stage, stop.why)
+                    stop.said()
                 });
+                row.insert("constructive_refusal".into(), stop.witness);
             }
         }
         let outcome = row.get("outcome").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -86,7 +86,7 @@ impl Lander {
         row: &mut Map<String, Value>,
         say: &mut Vec<String>,
     ) -> Result<(), Stop> {
-        self.refuse_own_driver(where_, None)?;
+        self.refuse_own_driver(where_)?;
         let s = self.settings();
         let reference = trunk_ref(root, s.git_timeout).map_err(|why| Stop::new("trunk", why))?;
         let (remote, branch) = split_ref(&reference);
@@ -161,7 +161,7 @@ impl Lander {
             subject(where_, &full, s.git_timeout)
         );
         let identity = super::commit_identity(where_, req.seat, s.git_timeout);
-        let new = revert_commit(where_, &parent, &full, &tip, &message, "", &identity, s.git_timeout)?;
+        let new = revert_commit(where_, &parent, &full, &tip, &message, &identity, s.git_timeout)?;
         row.insert("revert".into(), json!(new));
         if !req.apply {
             row.insert("outcome".into(), json!("dry-run"));
@@ -315,7 +315,6 @@ fn revert_commit(
     culprit: &str,
     onto: &str,
     message: &str,
-    trailers: &str,
     identity: &[(&'static str, String)],
     bound: Duration,
 ) -> Result<String, Stop> {
@@ -348,10 +347,6 @@ fn revert_commit(
             books.admitted.join(", ")
         ));
     }
-    // Trailers stay the message's last paragraph, after any bookkeeping, so git (and scripts/land) still reads them.
-    if !trailers.trim().is_empty() {
-        message.push_str(&format!("\n{}\n", trailers.trim()));
-    }
     let tree = books.tree;
     let env: Vec<(&str, &str)> = identity.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let made = git::run_input(where_, &["commit-tree", &tree, "-p", onto, "-F", "-"], bound, &env, Some(message.as_bytes()));
@@ -362,76 +357,7 @@ fn revert_commit(
     Ok(sha.to_owned())
 }
 
-/// Outcome of building a plain revert commit for the trunk keeper.
-pub(crate) enum MakeRevert {
-    Commit(String),
-    Conflict(String),
-    Error(String),
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn make_revert_checked(
-    where_: &Path,
-    before: &str,
-    culprit: &str,
-    onto: &str,
-    message: &str,
-    trailers: &str,
-    seat: Option<&str>,
-    bound: Duration,
-) -> MakeRevert {
-    let identity = super::commit_identity(where_, seat, bound);
-    match revert_commit(where_, before, culprit, onto, message, trailers, &identity, bound) {
-        Ok(sha) => MakeRevert::Commit(sha),
-        Err(stop) if stop.stage == "revert" => MakeRevert::Conflict(stop.why),
-        Err(stop) => MakeRevert::Error(stop.why),
-    }
-}
-
-#[derive(Debug)]
-pub(crate) enum RevertPush {
-    Pushed,
-    Refused(String),
-    Uncertain(String),
-}
-
-/// Push `sha` to `reference` as a plain fast-forward of `old` through the normal land door (`FAB_PUSH_IS_LAND=1`, `FLEET_CHAT_NAME=<by>`).
-pub(crate) fn push_revert(
-    top: &Path,
-    reference: &str,
-    sha: &str,
-    old: &str,
-    by: &str,
-    git_timeout: Duration,
-    push_timeout: Duration,
-) -> RevertPush {
-    let (remote, branch) = split_ref(reference);
-    if let Some(r) = remote {
-        let Some(url) = push_url(top, r, git_timeout) else {
-            return RevertPush::Refused(format!("remote outcome UNKNOWN: {r} has no single readable push destination"));
-        };
-        let spec = format!("{sha}:refs/heads/{branch}");
-        let pushed = pinned_push(top, &url, &spec, &[], Some(by), false, push_timeout, push_timeout);
-        if pushed.expired.is_some() {
-            return RevertPush::Uncertain(format!("git push of revert {} timed out; whether {reference} moved is UNKNOWN", short(sha)));
-        }
-        if pushed.code != 0 {
-            return RevertPush::Refused(last_line(&pushed.lines.join("\n"), pushed.code));
-        }
-        if let Err(why) = fetch(top, r, branch, reference, git_timeout) {
-            return RevertPush::Uncertain(format!("post-push fetch of {reference} failed: {why}"));
-        }
-        RevertPush::Pushed
-    } else {
-        let ran = git::run(top, &["update-ref", reference, sha, old], git_timeout, &[]);
-        if !ran.ok() {
-            let text = if ran.err.trim().is_empty() { &ran.out } else { &ran.err };
-            return RevertPush::Refused(last_line(text, ran.code));
-        }
-        RevertPush::Pushed
-    }
-}
-
+/// The last line git said, at most 300 characters, else its exit.
 fn last_line(text: &str, code: i32) -> String {
     text.trim().lines().last().map(|l| l.chars().take(300).collect()).unwrap_or_else(|| format!("exit {code}"))
 }
@@ -458,41 +384,6 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    }
-
-    fn tip_of(bare: &std::path::Path) -> String {
-        git(bare, &["rev-parse", "refs/heads/main"])
-    }
-
-    /// A sha that does not descend from the remote tip must be refused, and the remote must stay. A child of that tip
-    /// is a plain fast-forward and is the only publish. This is the case `--force-with-lease=<branch>:<old>` accepts
-    /// and a plain push refuses.
-    #[test]
-    fn revert_push_refuses_a_non_fast_forward_and_publishes_a_child() {
-        let root = std::env::temp_dir().join(format!("revert-push-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let bare = root.join("origin.git");
-        let work = root.join("work");
-        git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
-        git(&root, &["init", "-q", "-b", "main", "work"]);
-        fs::write(work.join("base.txt"), "base\n").unwrap();
-        git(&work, &["add", "base.txt"]);
-        git(&work, &["commit", "-qm", "base"]);
-        git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
-        git(&work, &["push", "-q", "origin", "main"]);
-        let old = tip_of(&bare);
-        let tree = git(&work, &["write-tree"]);
-        let orphan = git(&work, &["commit-tree", &tree, "-m", "not a descendant"]);
-        let bound = Duration::from_secs(30);
-        let refused = push_revert(&work, "refs/remotes/origin/main", &orphan, &old, "trunk-keeper", bound, bound);
-        assert!(matches!(refused, RevertPush::Refused(_)), "a non-fast-forward revert was published: {refused:?}");
-        assert_eq!(tip_of(&bare), old, "a refused revert moved the trunk");
-        let child = git(&work, &["commit-tree", &tree, "-p", &old, "-m", "plain child"]);
-        let pushed = push_revert(&work, "refs/remotes/origin/main", &child, &old, "trunk-keeper", bound, bound);
-        assert!(matches!(pushed, RevertPush::Pushed), "a child of the tip was refused: {pushed:?}");
-        assert_eq!(tip_of(&bare), child, "the plain push did not publish the child");
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -621,9 +512,8 @@ mod tests {
         let onto = git(&work, &["rev-parse", "HEAD"]);
 
         let bound = Duration::from_secs(30);
-        let MakeRevert::Commit(sha) = make_revert_checked(&work, &parent, &culprit, &onto, "revert: culprit\n", "", Some("trunk-keeper"), bound) else {
-            panic!("the revert was not made");
-        };
+        let by = |seat| super::super::commit_identity(&work, seat, bound);
+        let sha = revert_commit(&work, &parent, &culprit, &onto, "revert: culprit\n", &by(Some("seat-a")), bound).expect("the revert was not made");
         assert_eq!(
             git(&work, &["show", &format!("{sha}:checks/admissions/budget/culprit-raise.json")]),
             culprit_admission.trim_end(),
@@ -658,9 +548,7 @@ mod tests {
         git(&work, &["add", "note.txt"]);
         git(&work, &["commit", "-qm", "note"]);
         let note = git(&work, &["rev-parse", "HEAD"]);
-        let MakeRevert::Commit(plain) = make_revert_checked(&work, &plain_parent, &note, &note, "revert: note\n", "", None, bound) else {
-            panic!("the plain revert was not made");
-        };
+        let plain = revert_commit(&work, &plain_parent, &note, &note, "revert: note\n", &by(None), bound).expect("the plain revert was not made");
         assert_eq!(git(&work, &["rev-parse", &format!("{plain}^{{tree}}")]), git(&work, &["rev-parse", &format!("{onto}^{{tree}}")]));
         assert_eq!(git(&work, &["log", "-1", "--format=%B", &plain]), "revert: note");
         let _ = fs::remove_dir_all(&root);

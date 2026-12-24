@@ -1,9 +1,15 @@
+//! A test that asserts a wall time is marked by its author: a `//` comment at the left margin of its file saying
+//! `FLEET_TEST_QUIET = <why>`. The marked file's tests leave their target's unit for a quiet unit, which runs them one at a
+//! time (`--test-threads=1`) in the part of the rung that asks a quiet node; a marked target file is quiet as a whole.
+//!
 //! It reads the pushed commit's tree only (git), never the disk, as cargodomain's Tree does.
 
 use super::super::git;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
+
+const QUIET_NAME: &str = "FLEET_TEST_QUIET";
 
 /// The workspace root and its crates (cargodomain RUST, CRATES).
 const CRATES: &str = "rust/crates/";
@@ -54,6 +60,14 @@ fn holds(root: &Path, rev: &str, path: &str, bound: Duration) -> bool {
     git::run(root, &["cat-file", "-e", &format!("{rev}:{path}")], bound, &crate::gate_reuse::PINNED_GIT).ok()
 }
 
+/// What a quiet unit cut from a larger target adds to that target's name (`CRATE::suite@quiet`).
+const QUIET_PART: &str = "@quiet";
+
+/// The unit name its tests are known by: a quiet unit's are its target's own, so a red has one id wherever it ran.
+pub fn target_of(unit: &str) -> &str {
+    unit.strip_suffix(QUIET_PART).unwrap_or(unit)
+}
+
 /// One unit the rung runs: its name (no spaces: the refusal line lists names by whitespace), the runner's arguments for
 /// it (None for the tree audit), and its tier.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +77,8 @@ pub struct Unit {
     pub audit: bool,
     pub mandatory: bool,
     pub path: String,
+    /// Its tests assert wall time (their author marked them), so it runs one test at a time in a quiet part.
+    pub quiet: bool,
 }
 
 /// The units picked in one tier: {name: (runner arguments, target path)}.
@@ -157,25 +173,59 @@ fn reads(file: &str, text: &str, crate_dir: &str) -> Vec<String> {
     out
 }
 
-/// Submodule paths included by a test target file (`#[path = "..."]` and `mod name;`).
-fn test_includes(file: &str, text: &str) -> Vec<String> {
+/// Submodules a test target file includes (`#[path = "..."]` and `mod name;`): (path, module name).
+fn test_includes(file: &str, text: &str) -> Vec<(String, String)> {
     let dir = file.rsplit_once('/').map_or("", |(d, _)| d);
-    let mut out = Vec::new();
+    let (mut out, mut at) = (Vec::new(), None);
     for line in text.lines().map(str::trim) {
         if line.starts_with("#[path") {
-            if let Some(rel) = line.split_once('=').and_then(|(_, r)| r.split('"').nth(1)) {
-                out.extend(joined(dir, rel));
-            }
+            at = line.split_once('=').and_then(|(_, r)| r.split('"').nth(1)).and_then(|rel| joined(dir, rel));
         }
         let rest = line.strip_prefix("pub ").unwrap_or(line);
         if let Some(m) = rest.strip_prefix("mod ").and_then(|r| r.strip_suffix(';')) {
             if !m.is_empty() && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                out.extend(joined(dir, &format!("{m}.rs")));
-                out.extend(joined(dir, &format!("{m}/mod.rs")));
+                let paths = at.take().into_iter().chain(joined(dir, &format!("{m}.rs"))).chain(joined(dir, &format!("{m}/mod.rs")));
+                out.extend(paths.map(|p| (p, m.to_owned())));
             }
         }
     }
     out
+}
+
+/// Whether a source file carries its author's wall-time mark (the module doc's comment line).
+fn marked(text: &str) -> bool {
+    text.lines().any(|l| {
+        let said = l.strip_prefix("//").and_then(|r| r.strip_prefix('!').unwrap_or(r).trim_start().strip_prefix(QUIET_NAME));
+        said.is_some_and(|r| r.trim_start().starts_with('='))
+    })
+}
+
+/// The units that compile the file `rel` of crate `c` (at `dir`), each with the test path its tests start with there: ""
+/// for a target's own file, else `module::`. A suite whose module list build.rs writes names each file by its stem.
+fn holders(c: &Crate, dir: &str, rel: &str, blobs: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    let unit = |target: &str| format!("{}::{target}", c.package);
+    if c.lib && rel == "src/lib.rs" {
+        return vec![(unit("lib"), String::new())];
+    }
+    if let Some((t, _)) = c.tests.iter().find(|(_, p)| p == rel) {
+        return vec![(unit(t), String::new())];
+    }
+    let module = rel.strip_suffix(".rs").map_or(rel, |m| m.strip_suffix("/mod").unwrap_or(m));
+    if let Some(m) = module.strip_prefix("src/").filter(|m| c.lib && *m != "main" && !m.starts_with("bin/")) {
+        return vec![(unit("lib"), format!("{}::", m.replace('/', "::")))];
+    }
+    let Some(stem) = module.strip_prefix("tests/") else { return Vec::new() };
+    let file = format!("{dir}/{rel}");
+    let roots: Vec<(&str, String, &String)> =
+        c.tests.iter().filter_map(|(t, p)| joined(dir, p).and_then(|at| blobs.get(&at).map(|text| (t.as_str(), at, text)))).collect();
+    let named: Vec<(String, String)> = roots
+        .iter()
+        .flat_map(|(t, at, text)| test_includes(at, text).into_iter().filter(|(p, _)| *p == file).map(|(_, m)| (unit(t), format!("{m}::"))))
+        .collect();
+    if !named.is_empty() || stem.contains('/') {
+        return named;
+    }
+    roots.iter().filter(|(_, _, text)| text.contains("env!(\"OUT_DIR\")")).map(|(t, _, _)| (unit(t), format!("{stem}::"))).collect()
 }
 
 /// The package name, autotests flag, declared `[[test]]` targets and path dependencies a crate's Cargo.toml names.
@@ -307,9 +357,20 @@ pub fn select(root: &Path, base: &str, head: &str, audit: Option<&str>, bound: D
         let Some(dir) = crate_of(file) else { continue };
         let rel = &file[dir.len() + 1..];
         if let Some((t, _)) = crates[&dir].tests.iter().find(|(_, p)| p == rel) {
-            for inc in test_includes(file, text) {
+            for (inc, _) in test_includes(file, text) {
                 owners.entry(inc).or_default().insert((dir.clone(), t.clone()));
             }
+        }
+    }
+    let mut quiet: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (file, _) in blobs.iter().filter(|(_, text)| marked(text)) {
+        let Some(dir) = crate_of(file) else { continue };
+        let held = holders(&crates[&dir], &dir, &file[dir.len() + 1..], &blobs);
+        if held.is_empty() && changed.contains(file) {
+            return Err(format!("{file} says {QUIET_NAME}, but no test target compiles it, so it marks no test: mark the file the timed test is in"));
+        }
+        for (unit, tests) in held {
+            quiet.entry(unit).or_default().insert(tests);
         }
     }
     let mut readers: Vec<(String, String, Option<String>)> = Vec::new();
@@ -366,12 +427,23 @@ pub fn select(root: &Path, base: &str, head: &str, audit: Option<&str>, bound: D
             put(&mut wider, units_of(dir, false));
         }
     }
-    let mut out: Vec<Unit> = audit.map(|path| Unit { name: AUDIT.into(), args: None, audit: true, mandatory: true, path: path.to_owned() }).into_iter().collect();
-    for (name, (args, path)) in &mandatory {
-        out.push(Unit { name: name.clone(), args: Some(args.clone()), audit: false, mandatory: true, path: path.clone() });
-    }
-    for (name, (args, path)) in wider.iter().filter(|(n, _)| !mandatory.contains_key(*n)) {
-        out.push(Unit { name: name.clone(), args: Some(args.clone()), audit: false, mandatory: false, path: path.clone() });
+    let mut out: Vec<Unit> = audit
+        .map(|path| Unit { name: AUDIT.into(), args: None, audit: true, mandatory: true, path: path.to_owned(), quiet: false })
+        .into_iter()
+        .collect();
+    let importers = wider.iter().filter(|(n, _)| !mandatory.contains_key(*n)).map(|u| (u, false));
+    for ((name, (args, path)), mandatory) in mandatory.iter().map(|u| (u, true)).chain(importers) {
+        let mut put = |name: String, args: String, quiet: bool| out.push(Unit { name, args: Some(args), audit: false, mandatory, path: path.clone(), quiet });
+        match quiet.get(name) {
+            None => put(name.clone(), args.clone(), false),
+            Some(tests) if tests.contains("") => put(name.clone(), format!("{args} -- --test-threads=1"), true),
+            // libtest reads a filter and a --skip alike (a part of the test's path), so the two units split the target exactly.
+            Some(tests) => {
+                let (skips, only): (String, String) = (tests.iter().map(|t| format!(" --skip {t}")).collect(), tests.iter().map(|t| format!(" {t}")).collect());
+                put(name.clone(), format!("{args} --{skips}"), false);
+                put(format!("{name}{QUIET_PART}"), format!("{args} --{only} --test-threads=1"), true);
+            }
+        }
     }
     Ok(out)
 }

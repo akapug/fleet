@@ -153,18 +153,18 @@ pub fn read_state(fleet_global: &Path) -> (Option<Value>, Option<String>) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return (None, Some("no proxy-address record yet (the watcher has not started, or no address has left this node)".into()));
         }
-        Err(e) => return read_fault(io_exc_name(&e)),
+        Err(e) => return read_fault(crate::doctor_estate::io_class(&e)),
     };
     let target = if meta.file_type().is_symlink() {
         match fs::metadata(&path) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return read_fault("FileNotFoundError"),
-            Err(e) => return read_fault(io_exc_name(&e)),
+            Err(e) => return read_fault(crate::doctor_estate::io_class(&e)),
         }
     } else { meta };
     if target.is_dir() { return read_fault("IsADirectoryError"); }
     if !target.is_file() { return read_fault("NotRegularFile"); }
-    let bytes = match fs::read(&path) { Ok(b) => b, Err(e) => return read_fault(io_exc_name(&e)) };
+    let bytes = match fs::read(&path) { Ok(b) => b, Err(e) => return read_fault(crate::doctor_estate::io_class(&e)) };
     let Ok(text) = String::from_utf8(bytes) else { return read_fault("UnicodeDecodeError"); };
     match parse_json_no_dup_keys(&text) {
         Err(JsonStrictErr::DuplicateKey) => read_fault("ValueError"),
@@ -211,16 +211,6 @@ fn parse_json_no_dup_keys(text: &str) -> Result<Value, JsonStrictErr> {
     }
     serde_json::from_str::<UniqueValue>(text).map(|u| u.0)
         .map_err(|e| if e.to_string().contains("DUPLICATE_KEY") { JsonStrictErr::DuplicateKey } else { JsonStrictErr::Syntax })
-}
-
-fn io_exc_name(e: &io::Error) -> &'static str {
-    match e.kind() {
-        io::ErrorKind::NotFound => "FileNotFoundError",
-        io::ErrorKind::PermissionDenied => "PermissionError",
-        io::ErrorKind::IsADirectory => "IsADirectoryError",
-        io::ErrorKind::NotADirectory => "NotADirectoryError",
-        _ => "OSError",
-    }
 }
 
 fn format_hms_utc(epoch_s: i64) -> String {

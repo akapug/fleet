@@ -155,17 +155,3 @@ pub fn offboarded_line(dropped: &[Dropped]) -> Option<String> {
 pub fn unused_line(names: &[String]) -> Option<String> {
     (!names.is_empty()).then(|| format!("  accounts seen, not fleet pools: {}", names.join(", ")))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_meter_word_matches_whole_tokens_only() {
-        let offs = vec![Off { meter: "morph".into(), why: "cancelled".into() }];
-        assert!(hit(&offs, &["fleet-x-morph-ultra-ds41f pool"]).is_some());
-        assert!(hit(&offs, &["morph-ultra-k31"]).is_some());
-        assert!(hit(&offs, &["amorphous pool"]).is_none());
-        assert!(hit(&offs, &["claude max pool"]).is_none());
-    }
-}

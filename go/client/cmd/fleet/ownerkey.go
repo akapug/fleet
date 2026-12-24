@@ -50,7 +50,7 @@ func ownerKey(cgroup, global, stateRoot string, getenv func(string) string, term
 			return ""
 		}
 	}
-	if unitOf(cgroup) != "" {
+	if unitOf(cgroup) != "" || movedScopeOf(cgroup) != "" {
 		return ""
 	}
 	if place := seatPlace(cgroup); place != "" && (strings.HasPrefix(place, seatSlicePrefix) || len(placeSeats(global, place)) > 0) {

@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use fleetd_infra::fs::configwrite;
+use fleetd_infra::fs::configwrite::{self, Unsaved};
 use fleetd_infra::regex::Regex;
 use serde_json::{Map, Value};
 
@@ -24,12 +24,20 @@ pub const ROLE_SECTION: &str = "subagent_roles";
 pub const DESCRIPTION_CHARS_KEY: &str = "culture.agent_description_chars";
 pub const PROMPT_CHARS_KEY: &str = "culture.agent_prompt_chars";
 pub const SNIPPETS: &str = "snippets";
-pub const SLOT_KEYS: [(&str, &str); 4] = [
+pub const SLOT_KEYS: [(&str, &str); 7] = [
     ("commit_author", "culture.commit_author"),
     ("tool_feedback", "culture.tool_feedback_seat"),
     ("lane_brief", "culture.lane_brief"),
     ("tool_guide", "culture.tool_guide"),
+    ("land_by_lander", LAND_BY_LANDER_KEY),
+    ("land_by_self", LAND_BY_SELF_KEY),
+    // A seat guide's own slot: crate::guide fills it with the page, and any other text that names it gets nothing.
+    (crate::guide::PAGE_ONE_SLOT, crate::guide::CONSTITUTION_PATH_KEY),
 ];
+/// How finished work reaches main, said once for a guide, a role and a started helper ([`land_words`]): in a project one
+/// lander lands (`land.next.projects` holds it), `{room}` standing for its room, and in any other.
+pub const LAND_BY_LANDER_KEY: &str = "land.words_by_lander";
+pub const LAND_BY_SELF_KEY: &str = "land.words_by_self";
 const ROLES_PART: &str = "agents.json";
 const BACKGROUND_STARTERS: [&str; 1] = ["Bash"];
 const BACKGROUND_DOORS: [&str; 2] = ["TaskStop", "TaskOutput"];
@@ -205,11 +213,8 @@ pub fn load(culture: &Path) -> Result<Option<Catalog>, String> {
             let doc: Value = fleetd_infra::json::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
             let parsed = parse(&doc).map_err(|e| format!("{}: {e}", path.display()))?;
             if let Ok(mut held) = roles_cache().lock() {
-                held.retain(|(p, _, _)| *p != path);
-                while held.len() >= ROLES_CACHE_MAX {
-                    held.remove(0);
-                }
-                held.push((path, bytes, std::sync::Arc::new(parsed.clone())));
+                let entry = (path, bytes, std::sync::Arc::new(parsed.clone()));
+                fleetd_infra::filecache::hold_newest(&mut held, ROLES_CACHE_MAX, entry, |a, b| a.0 == b.0);
             }
             Ok(Some(parsed))
         }
@@ -218,13 +223,21 @@ pub fn load(culture: &Path) -> Result<Option<Catalog>, String> {
     }
 }
 
+/// Which file brings a helper the fleet's own tool guide ([`prepare`]): a rules file its home loads, or its recipe. The guide
+/// files always hold it ([`crate::guide::Reads::slots`]); a recipe leaves the slot empty only for a home whose rules file is
+/// seen to hold the words ([`crate::guide::home_says`]).
+pub const GUIDE_ROUTE: &str = "guide";
+pub const RECIPE_ROUTE: &str = "recipe";
+
 pub fn slot_values(settings: &Map<String, Value>) -> BTreeMap<String, String> {
     SLOT_KEYS.iter().map(|(slot, key)| {
         let v = settings.get(*key).and_then(Value::as_str).unwrap_or("").trim();
         let ok = !v.is_empty() && !v.contains(['\n', '\r', '\u{60}']);
         let text = match (*slot, ok) {
+            (crate::guide::PAGE_ONE_SLOT, _) => String::new(),
             ("tool_guide", _) if v.is_empty() => String::new(),
             ("tool_guide", _) => format!("{v}\n"),
+            ("land_by_lander" | "land_by_self", _) => v.replace("{room}", "<the project's room>"),
             ("commit_author", true) => format!("author {v}"),
             ("commit_author", false) => "authored as the repo's own git config names".to_owned(),
             ("tool_feedback", true) => format!("the tool feedback contact: \u{60}fleet dm {v} -- <the call and its output>\u{60}"),
@@ -238,6 +251,16 @@ pub fn slot_values(settings: &Map<String, Value>) -> BTreeMap<String, String> {
         };
         ((*slot).to_owned(), text)
     }).collect()
+}
+
+/// How work reaches main in the project whose origin is `url` and whose room is `room`, in this fleet's words.
+pub fn land_words(settings: &Map<String, Value>, url: Option<&str>, room: &str) -> String {
+    let url = url.map(fleetd_infra::routeread::normalize_remote).filter(|u| !u.is_empty());
+    let landed = settings.get("land.next.projects").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+        .filter_map(|row| serde_json::from_str::<Value>(row.split_once('=')?.1).ok()?.get("url")?.as_str().map(fleetd_infra::routeread::normalize_remote))
+        .any(|of| Some(of) == url);
+    let words = settings.get(if landed { LAND_BY_LANDER_KEY } else { LAND_BY_SELF_KEY }).and_then(Value::as_str).unwrap_or("");
+    words.trim().replace("{room}", if room.is_empty() { "<the project's room>" } else { room })
 }
 
 fn fill_values(text: &str, slots: &BTreeMap<String, String>) -> Result<String, String> {
@@ -561,6 +584,7 @@ pub fn plan(cdir: &Path, roles: &BTreeMap<String, Role>, values: &BTreeMap<Strin
     Ok((dir, changes))
 }
 
+// writes: <claude home>/agents; named seatconfig.claude_homes
 pub fn apply(dir: &Path, changes: &[(String, Option<String>)], backups: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for (leaf, body) in changes {
@@ -571,8 +595,8 @@ pub fn apply(dir: &Path, changes: &[(String, Option<String>)], backups: &Path) -
                 _ => {}
             },
             Some(body) => {
-                let got = configwrite::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                configwrite::write(&path, body, &got.revision, "markdown", backups).map_err(|e| format!("{}: {e}", path.display()))?;
+                let change = |got: &configwrite::Read| Ok((got.content != *body).then(|| body.clone()));
+                configwrite::update(&path, "markdown", backups, change).map_err(|e: Unsaved<String>| format!("{}: {e}", path.display()))?;
             }
         }
     }
@@ -581,9 +605,12 @@ pub fn apply(dir: &Path, changes: &[(String, Option<String>)], backups: &Path) -
 
 /// The render a pass writes into every home: the selected culture's catalog with its slots filled, each role's values over
 /// the overlay, and the guard. Ok(None) when the culture carries no roles; Err names every fault, so nothing is written.
-pub fn prepare(culture: &Path, global: &Path, settings: &Map<String, Value>) -> Result<Option<Render>, String> {
+/// [`GUIDE_ROUTE`] leaves [`tool_guide`]'s slot to the seat's rules file, the route a Claude program reads (its helpers read
+/// it too); [`RECIPE_ROUTE`] carries the words here, for a program with no rules file of its own.
+pub fn prepare(culture: &Path, global: &Path, settings: &Map<String, Value>, route: &'static str) -> Result<Option<Render>, String> {
     let Some(catalog) = load(culture)? else { return Ok(None) };
-    let slots = slot_values(settings);
+    let mut slots = slot_values(settings);
+    if route == GUIDE_ROUTE { slots.insert("tool_guide".to_owned(), String::new()); }
     let roles = render_roles(&catalog, &slots)?;
     let num = |k: &str, d: u64| settings.get(k).and_then(Value::as_u64).unwrap_or(d);
     let mut faults = overlong(&catalog.roles, num(DESCRIPTION_CHARS_KEY, 180), num(PROMPT_CHARS_KEY, 7600));

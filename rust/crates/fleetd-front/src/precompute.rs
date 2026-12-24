@@ -34,7 +34,7 @@ impl PrecomputeDuty {
     fn answer(&self, args: Vec<String>, left: Duration) -> CliAnswer {
         let (tx, rx) = mpsc::sync_channel::<PrecomputeAnswer>(1);
         let refresher = Arc::clone(&self.refresher);
-        if let Err(e) = std::thread::Builder::new().name("precompute-verb".into()).spawn(move || { let _ = tx.send(refresher.serve(&args, None)); }) {
+        if let Err(e) = std::thread::Builder::new().name("precompute-verb".into()).spawn(move || { let _ = tx.send(fleetd_infra::dutyio::fold("precompute-verb", || refresher.serve(&args, None))); }) {
             return CliAnswer::refuse(1, format!("fleet precompute: the pass did not start: {e}"));
         }
         match rx.recv_timeout(left.saturating_sub(ANSWER_MARGIN)) {
@@ -83,13 +83,6 @@ impl Duty for PrecomputeDuty {
     }
 }
 
-pub fn refresher(
-    global: &Path, chat_dir: &Path, state_root: &Path,
-    seats: Arc<fleetd_seats::SeatsDuty>, settings: Arc<fleetd_store::SettingsDuty>,
-) -> Arc<PrecomputeRefresher> {
-    refresher_with_homes(global, chat_dir, state_root, seats, settings, SharedHomes::default())
-}
-
 pub fn refresher_with_homes(
     global: &Path, chat_dir: &Path, state_root: &Path,
     seats: Arc<fleetd_seats::SeatsDuty>, settings: Arc<fleetd_store::SettingsDuty>,
@@ -97,6 +90,7 @@ pub fn refresher_with_homes(
 ) -> Arc<PrecomputeRefresher> {
     let setting = crate::residentpasses::Setting::from_duty(settings);
     let setting: SettingsFn = Arc::new(move |key: &str| setting.found(key));
+    let helper_duty = Arc::clone(&seats);
     type Memo = Option<(Instant, Arc<BTreeMap<String, Map<String, Value>>>)>;
     let memo: Arc<Mutex<Memo>> = Arc::new(Mutex::new(None));
     let read = Arc::new(move || -> Arc<BTreeMap<String, Map<String, Value>>> {
@@ -108,6 +102,7 @@ pub fn refresher_with_homes(
     });
     let names_read = Arc::clone(&read);
     let seat_names: SeatNamesFn = Arc::new(move || names_read().keys().cloned().collect());
+    let helpers: fleetd_bones::precompute::HelpersFn = Arc::new(move |seat: &str| helpers_of(&helper_duty, seat));
     let seat_record: SeatRecordFn = Arc::new(move |seat: &str| read().get(seat).cloned());
     let (tell, target_setting) = (crate::landtell::bones(chat_dir, state_root), Arc::clone(&setting));
     let post: PostFn = Arc::new(move |text: &str, key: &str| {
@@ -115,7 +110,15 @@ pub fn refresher_with_homes(
         pick("precompute.notify_seat").or_else(|| pick("tasks.trunk_keeper.escalation_seat")).is_some_and(|to| tell(&to, text, key).is_ok())
     });
     let user_home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
-    Arc::new(PrecomputeRefresher::new(global.to_path_buf(), user_home, setting, seat_names, seat_record, post).with_shared_homes(shared_homes))
+    let (arm_setting, arm_global) = (Arc::clone(&setting), global.to_path_buf());
+    let arm: fleetd_bones::precompute::ArmFn = Arc::new(move |seat: &str, record: &Map<String, Value>| {
+        use fleetd_infra::scoped_words::{ARMS, PROFILES, PROFILE_OF};
+        let held: Map<String, Value> = [ARMS, PROFILES, PROFILE_OF].iter().filter_map(|k| Some(((*k).to_owned(), arm_setting(k)?))).collect();
+        let native = arm_setting("seats.native_family");
+        let named = fleetd_seats::profiles::Named::of(&arm_global, seat, record, native.as_ref().and_then(Value::as_str));
+        fleetd_seats::profiles::arm(|k| held.get(k), named.who()).map(|(f, _)| f)
+    });
+    Arc::new(PrecomputeRefresher::new(global.to_path_buf(), user_home, setting, seat_names, seat_record, post).with_shared_homes(shared_homes).with_arm(arm).with_helpers(helpers))
 }
 
 /// Whom a refused latch relaunch pages: the seat `bones.latch.page_seat` names, else the keeper's escalation lead.
@@ -125,16 +128,6 @@ fn latch_page_to(named: Option<String>, lead: impl FnOnce() -> Result<Option<Str
         Some(to) => Ok(to),
         None => lead()?.filter(set).ok_or_else(|| "no page seat is named and the keeper names no escalation lead".to_string()),
     }
-}
-
-pub fn latch(
-    bones: &fleetd_bones::Bones,
-    global: &Path,
-    seats: Arc<fleetd_seats::SeatsDuty>,
-    setting: &crate::residentpasses::Setting,
-    tell: fleetd_bones::bnw::Tell,
-) -> Result<(), String> {
-    latch_with_homes(bones, global, seats, setting, tell, SharedHomes::default())
 }
 
 pub fn latch_with_homes(
@@ -222,7 +215,12 @@ pub fn latch_with_homes(
     };
     // The same door Seams.relaunch uses (lib.rs seat_bodies): no flags, so the verb runs at the end of the turn.
     let relaunch: fleetd_bones::latch::Relaunch = Arc::new(move |seat: &str| {
-        let (rc, said) = door.relaunch_by_kernel(seat, &[]);
+        let (rc, mut said) = door.relaunch_by_kernel(seat, &[]);
+        // The refusal goes into a page: with helpers running (or unknown) its reader must not run the verb again by hand.
+        let helpers = if rc == Some(0) { Some(0) } else { helpers_of(&door, seat) };
+        if helpers != Some(0) {
+            said = format!("{said}. Do not force it: {}; look at `fleet seat state {seat}`", fleetd_bones::seat_passes::keep_up(helpers));
+        }
         (rc, Some(said))
     });
     let lead = crate::escalation_lead(global);
@@ -242,6 +240,10 @@ pub fn latch_with_homes(
         outcome_window: Arc::new(move || window.num("bones.latch.outcome_window").unwrap_or(6.0)),
     };
     fleetd_bones::latch::mount(bones, every, detect, seat_record, read_turn, confirm, relaunch, limit, page)
+}
+
+fn helpers_of(seats: &fleetd_seats::SeatsDuty, seat: &str) -> Option<usize> {
+    seats.records().ok().and_then(|mut all| all.remove(seat)).and_then(|record| seats.helpers_running(&record))
 }
 
 /// The source asks for one reader per poll. Resolve each session as before; only the

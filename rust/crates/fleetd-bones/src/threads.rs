@@ -2,6 +2,22 @@
 //!
 //! A seat's head is wiped at every fold; this record is the head that is not.
 //!
+//! RECORDS ONLY, ONE COMPUTER. Threads are computed from records other owners already write:
+//! - board (`bones.threads.board`): the board's data.json (`bones.threads.board_path`): a row reading UNKNOWN, or measured
+//!   longer ago than `bones.threads.board_stale_s`, is a thread `board:<row key>`; a board whose data.json is older than
+//!   `bones.threads.board_data_stale_s` is one thread, `board:data`. The row reading a fresh value closes it.
+//! - flakes (`bones.threads.flakes`): a test that answered both red and green on one head, as the log of the landing says
+//!   it ([`Place::flaked`]), keyed `flake:<test>@<sha12>`; a commit on main naming the test closes it.
+//! - cures (`bones.threads.cures`): a commit on main saying `cures <board row key>`; once the live release carries it and
+//!   `bones.threads.cure_settle_s` has passed, a row still reading what it read before is `cure:<row key>@<sha12>`.
+//! - unfiled (`bones.threads.unfiled`): a lane under `bones.threads.lane_refs` whose commits in
+//!   `bones.threads.unfiled_window_s` name no row id (`task/N`, [`names_row`]), with no `branch.<lane>.fabTask` binding
+//!   is `lane:<lane>` owned by its newest commit's `Fleet-Seat` trailer
+//!   (else UNOWNED); its owner gets the one mention ([`unfiled_dm`]), and it closes on the lane's next commit naming a
+//!   row, a binding, its land, or its commits leaving the window ([`unfiled_closes`]). Its row records every commit in
+//!   the window (`commits`); a lane the log never reached (past `bones.threads.unfiled_git_max`, [`refs_to_read`]) is
+//!   never judged closed.
+//!
 //! A source that cannot be read is itself a thread, `unread:<source>`, closed by its next read. A NOTE NEVER CLOSES A
 //! THREAD: a thread closes only on a reading, recorded in `closed_by`. ONE ROW PER THREAD in one jsonl
 //! (`bones.threads.path`), rewritten whole each look, cursors beside it in `<path>.state.json`. ONE MENTION: an open owned
@@ -22,50 +38,39 @@ use std::time::{Duration, UNIX_EPOCH};
 pub const UNOWNED: &str = "UNOWNED";
 pub const OPEN: &str = "open";
 pub const CLOSED: &str = "closed";
-pub const SOURCES: [&str; 5] = ["board", "flakes", "cures", "verbs", "unfiled"];
+pub const SOURCES: [&str; 4] = ["board", "flakes", "cures", "unfiled"];
 /// Sources whose observation is the current state of something (re-seen after a close reopens it), as against a
 /// historical event at a sha (a flake, a cure), which stays closed when the same record is read again.
-pub const LIVE: [&str; 4] = ["board", "verbs", "unread", "unfiled"];
-/// A contention thread's key prefix (fleetd-gates keeper/flakes.rs CONTENTION): the keeper names the colliding modules,
-/// never a test or a commit, so one contention event is one thread however many tests and commits it reddened.
-pub const CONTENTION: &str = "contention:";
+pub const LIVE: [&str; 3] = ["board", "unread", "unfiled"];
+/// A key the retired trunk keeper filed under. An open one closes at the next look: nothing reads its source any more.
+const CONTENTION: &str = "contention:";
 
-/// Whether a thread is current state that reopens when seen after a close: a live source's, or a contention thread
-/// (open while the keeper's window holds a sighting of it).
-fn is_live(source: &str, key: &str) -> bool {
-    LIVE.contains(&source) || key.starts_with(CONTENTION)
-}
 /// The keyed delivery's prefix: `loose-thread:<thread key>`.
 pub const MENTION_PREFIX: &str = "loose-thread:";
 
-pub const DEFAULTS: [(&str, &str); 27] = [
+pub const DEFAULTS: [(&str, &str); 22] = [
     ("bones.threads.look_s", "300"),
     ("bones.threads.path", "\"{global}/.state/loose-threads.jsonl\""),
     ("bones.threads.board", "true"),
     ("bones.threads.flakes", "true"),
     ("bones.threads.cures", "true"),
-    ("bones.threads.verbs", "true"),
     ("bones.threads.board_path", "\"\""),
     ("bones.threads.board_stale_s", "21600"),
     ("bones.threads.board_data_stale_s", "600"),
-    ("bones.threads.ratchet_path", "\"{global}/.state/scoreboard-follow/ratchet-state.json\""),
     ("bones.threads.release_link", "\"{global}/artifacts/fleet/runtime/live\""),
-    ("bones.threads.flap_changes", "3"),
-    ("bones.threads.flap_settle_runs", "5"),
     ("bones.threads.cure_settle_s", "3600"),
     ("bones.threads.git_first_n", "200"),
-    ("bones.threads.tail_first_bytes", "262144"),
     ("bones.threads.closed_keep_s", "604800"),
     ("bones.threads.history_horizon_s", "604800"),
     ("bones.threads.age_bar_s", "7200"),
     ("bones.threads.mention", "true"),
     ("bones.threads.mentions_per_look", "5"),
     ("bones.threads.owners", "[]"),
+    (fleetd_infra::duties::SETTING, "[]"),
     ("bones.threads.unfiled", "true"),
     ("bones.threads.unfiled_window_s", "86400"),
     ("bones.threads.unfiled_git_max", "5000"),
     ("bones.threads.lane_refs", "[\"refs/remotes/origin/lane/\"]"),
-    ("bones.threads.land_queue", "\"~/.local/state/current-land\""),
 ];
 
 /// The record: thread key -> its row.
@@ -85,12 +90,20 @@ pub type GitFn = Arc<dyn Fn(&Path, &[&str]) -> Result<String, String> + Send + S
 /// The lanes the task rows record (a row's lane, branch or ref), as `lane/<name>`: a lane a row names is filed.
 pub type LanesFn = Arc<dyn Fn() -> Result<BTreeSet<String>, String> + Send + Sync>;
 
-/// Where the git-fed sources read: the measured checkout, its trunk ref and the keeper's record.
+/// A test that answered both ways on one head of main: its whole name, the commit, and when that was found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Flaked {
+    pub test: String,
+    pub sha: String,
+    pub at: f64,
+}
+
+/// Where the git-fed sources read: the measured checkout, its trunk ref and the flakes the log of its landing holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Place {
     pub repo: PathBuf,
     pub trunk_ref: String,
-    pub keeper_record: PathBuf,
+    pub flaked: Vec<Flaked>,
 }
 
 /// One sighting of a thread this look.
@@ -155,40 +168,6 @@ fn sha12(sha: &str) -> String {
     sha.chars().take(12).collect()
 }
 
-fn py_type(v: &Value) -> &'static str {
-    match v {
-        Value::Null => "'NoneType'",
-        Value::Bool(_) => "'bool'",
-        Value::Number(n) if n.is_f64() => "'float'",
-        Value::Number(_) => "'int'",
-        Value::String(_) => "'str'",
-        Value::Array(_) => "'list'",
-        Value::Object(_) => "'dict'",
-    }
-}
-
-/// Python `for x in v or ()` over a JSON value: a list's items, a text's characters, a dict's keys; Err for a truthy
-/// value that does not iterate.
-fn py_iter(v: Option<&Value>) -> Result<Vec<Value>, String> {
-    match v {
-        Some(x) if !truthy_opt(Some(x)) => Ok(Vec::new()),
-        None => Ok(Vec::new()),
-        Some(Value::Array(a)) => Ok(a.clone()),
-        Some(Value::String(t)) => Ok(t.chars().map(|c| s(c.to_string())).collect()),
-        Some(Value::Object(m)) => Ok(m.keys().map(|k| s(k.clone())).collect()),
-        Some(other) => Err(format!("TypeError: {} object is not iterable", py_type(other))),
-    }
-}
-
-/// Python `(v or {}).get`'s dict: a falsy value reads as empty, a truthy non-dict is an AttributeError.
-fn as_dict<'a>(v: Option<&'a Value>, empty: &'a Map<String, Value>) -> Result<&'a Map<String, Value>, String> {
-    match v {
-        Some(Value::Object(m)) => Ok(m),
-        Some(x) if truthy_opt(Some(x)) => Err(format!("AttributeError: {} object has no attribute 'get'", py_type(x))),
-        _ => Ok(empty),
-    }
-}
-
 /// Python `a or b`.
 fn or(a: Option<&Value>, b: Value) -> Value {
     match a {
@@ -221,17 +200,37 @@ pub fn owner_map(words: Option<&Value>) -> BTreeMap<String, String> {
     out
 }
 
+/// `owner_map` of the older `bones.threads.owners` words under `incidents.board_owners`' own `thread:<key or source>` words
+/// (a table key is lowercased, so `owner_of` asks for it so).
+fn owners_under(older: Option<&Value>, table: Option<&Value>) -> BTreeMap<String, String> {
+    let mut out = owner_map(older);
+    out.extend(fleetd_infra::duties::parse(table).into_iter().filter(|(duty, _)| duty.starts_with("thread:")));
+    out
+}
+
 /// (owner, basis): the record's own owner, else the setting's for the key, else for the source, else UNOWNED.
 pub fn owner_of(seen: &Obs, owners: &BTreeMap<String, String>) -> (Value, Value) {
     if truthy_opt(Some(&seen.owner)) {
         return (seen.owner.clone(), or(Some(&seen.basis), s("the record names it")));
     }
     for name in [&seen.key, &seen.source] {
+        let duty = format!("thread:{}", name.to_ascii_lowercase());
+        if let Some(seat) = owners.get(&duty) {
+            return (s(seat.clone()), s(format!("{} {duty}", fleetd_infra::duties::SETTING)));
+        }
         if let Some(seat) = owners.get(name.as_str()) {
             return (s(seat.clone()), s(format!("bones.threads.owners {name}")));
         }
     }
     (s(UNOWNED), s("no record or setting names an owner"))
+}
+
+#[cfg(test)]
+#[test]
+fn the_duty_table_names_a_threads_owner_before_the_older_words() {
+    let owners = owners_under(Some(&serde_json::json!(["board=old", "verbs=old"])), Some(&serde_json::json!(["thread:board=new", "layer:hub=x"])));
+    assert_eq!(owners.get("thread:board").map(String::as_str), Some("new"));
+    assert_eq!((owners.get("verbs").map(String::as_str), owners.get("layer:hub")), (Some("old"), None));
 }
 
 fn is_unowned(v: Option<&Value>) -> bool {
@@ -278,7 +277,7 @@ pub fn merge(rows: &Rows, seen: &[Obs], closes: &Closes, now: f64, owners: &BTre
             continue;
         };
         if state_of(row) == Some(CLOSED) {
-            if !is_live(&sg.source, &sg.key) {
+            if !LIVE.contains(&sg.source.as_str()) {
                 continue; // the same historical record read again: it stays closed
             }
             let last = row.get("closed_by").cloned().unwrap_or(Value::Null);
@@ -307,7 +306,7 @@ pub fn merge(rows: &Rows, seen: &[Obs], closes: &Closes, now: f64, owners: &BTre
     }
     for (key, closed_by) in closes {
         let Some(row) = out.get_mut(key) else { continue };
-        let live = row.get("source").and_then(Value::as_str).is_some_and(|src| is_live(src, key));
+        let live = row.get("source").and_then(Value::as_str).is_some_and(|src| LIVE.contains(&src));
         if state_of(row) != Some(OPEN) || (seen_keys.contains(key) && live) {
             continue;
         }
@@ -340,35 +339,6 @@ pub fn names_row(msg: &str) -> bool {
         let Some(digits) = tok.strip_prefix("task/") else { return false };
         !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
     })
-}
-
-/// The lane and tip lines the land queue's tickets hold: `Queued { lanes, tips }`.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Queued {
-    /// The `lane` line of each ticket (`lane/<lane>`, as scripts/land writes it).
-    pub lanes: BTreeSet<String>,
-    /// The `tip` line of each ticket (the commit it lands).
-    pub tips: BTreeSet<String>,
-}
-
-/// The land queue's index from its tickets, each file's whole text: the `lane` and `tip` lines, one per line as
-/// scripts/land writes them (`lane lane/<x>`, `tip <sha>`).
-pub fn queue_index<'a>(tickets: impl IntoIterator<Item = &'a str>) -> Queued {
-    let mut out = Queued::default();
-    for text in tickets {
-        for line in text.lines() {
-            if let Some(lane) = line.strip_prefix("lane ") {
-                if !lane.trim().is_empty() {
-                    out.lanes.insert(lane.trim().to_string());
-                }
-            } else if let Some(tip) = line.strip_prefix("tip ") {
-                if !tip.trim().is_empty() {
-                    out.tips.insert(tip.trim().to_string());
-                }
-            }
-        }
-    }
-    out
 }
 
 pub fn bound_lanes(config: &str) -> BTreeMap<String, String> {
@@ -449,15 +419,13 @@ fn lane_commits(log: &str) -> Vec<LaneCommit> {
 }
 
 /// The unfiled readings over one lane log, and why each lane that dropped out of the report did, by lane name:
-/// (sightings `lane:<lane>`, {lane: named|bound|queued|aged}). A commit's lane is the ref git reached it from
+/// (sightings `lane:<lane>`, {lane: named|bound|aged}). A commit's lane is the ref git reached it from
 /// ([`lane_of_source`]); a commit on several lane refs (a lane and its rescue copy) counts once, under its first ref in
 /// sorted order. A lane with a commit in the window is filed when any of them names a row ([`names_row`]), the checkout
-/// binds it ([`bound_lanes`]), or a ticket holds its lane or a commit ([`Queued`]); a lane with none in the window is
-/// `aged`. Owner: the newest commit's `Fleet-Seat` trailer, else UNOWNED.
+/// or a task row binds it ([`bound_lanes`]); a lane with none in the window is `aged`. Owner: the newest commit's `Fleet-Seat` trailer, else UNOWNED.
 pub fn unfiled_readings(
     log: &str,
     prefixes: &[String],
-    queued: &Queued,
     bound: &BTreeMap<String, String>,
     window_s: f64,
     now: f64,
@@ -491,17 +459,13 @@ pub fn unfiled_readings(
             why.insert(lane, "bound".to_string());
             continue;
         }
-        if queued.lanes.contains(&refname) || inside.iter().any(|c| queued.tips.contains(&c.sha)) {
-            why.insert(lane, "queued".to_string());
-            continue;
-        }
         let owner = fleet_seat(&newest.msg);
         let mut o = obs(
             key,
             "unfiled",
             num(newest.at),
             format!(
-                "{refname}: {} commit(s) since {} name no row id, no row is bound to it (branch.<lane>.fabTask), and no land ticket holds it (newest {} {})",
+                "{refname}: {} commit(s) since {} name no row id, and no row is bound to it (branch.<lane>.fabTask) (newest {} {})",
                 inside.len(),
                 crate::seat_passes::clock_day_hm(now - window_s),
                 sha12(&newest.sha),
@@ -526,12 +490,12 @@ pub fn unfiled_readings(
 /// in the row's evidence, never here.
 pub fn unfiled_dm(lane: &str, owner: &str) -> String {
     format!(
-        "[loose thread] lane/{lane} has commits naming no task row and no land ticket holds it: name the row in your next commit (task/N), or bind it (fab work claim lane/{lane} --task task/N). Yours open: fleet q threads --owner {owner}"
+        "[loose thread] lane/{lane} has commits naming no task row: name the row in your next commit (task/N), or bind it (fab work claim lane/{lane} --task task/N). Yours open: fleet q threads --owner {owner}"
     )
 }
 
 /// {key: closed_by} for open unfiled threads this look did not re-see, each with the reason `unfiled_readings` gave for
-/// its lane (`named`, `bound`, `queued`, `aged`), or landed when it is no longer in the log at all. The caller drops the
+/// its lane (`named`, `bound`, `aged`), or landed when it is no longer in the log at all. The caller drops the
 /// lanes this look did not read (past the ref cap, [`refs_to_read`]): a lane never read is never closed.
 pub fn unfiled_closes(rows: &Rows, seen: &BTreeSet<String>, why: &BTreeMap<String, String>) -> Closes {
     let mut closes = Closes::new();
@@ -543,7 +507,6 @@ pub fn unfiled_closes(rows: &Rows, seen: &BTreeSet<String>, why: &BTreeMap<Strin
         let (reason, how) = match why.get(lane).map(String::as_str) {
             Some("named") => ("named", "a commit on the lane names a row id (task/N)".to_string()),
             Some("bound") => ("bound", "a row is bound to the lane (branch.<lane>.fabTask)".to_string()),
-            Some("queued") => ("queued", "a land ticket holds the lane or its tip".to_string()),
             Some("aged") => ("aged", "no commit on the lane inside bones.threads.unfiled_window_s".to_string()),
             _ => ("landed", "no commit on the lane off the trunk: it landed, or its ref is gone".to_string()),
         };
@@ -613,115 +576,6 @@ pub fn board_values(doc: &Value) -> BTreeMap<String, Value> {
     out
 }
 
-fn iso(ts: Option<&Value>) -> Option<f64> {
-    ts.and_then(Value::as_str).and_then(fleetd_infra::time::strict_ts_epoch)
-}
-
-fn sha_of(v: Option<&Value>) -> Result<String, String> {
-    match v {
-        Some(Value::String(t)) => Ok(sha12(t)),
-        Some(other) => Err(format!("TypeError: {} object is not subscriptable", py_type(other))),
-        None => Err("KeyError: 'sha'".into()),
-    }
-}
-
-/// One sighting of a test red ALONE: a keeper host flake (red on its raw host, whole on another) or a FLAKED row.
-struct Alone {
-    test: String,
-    sha: String,
-    module: String,
-    at: Value,
-    evidence: String,
-    owner: Value,
-    basis: Value,
-}
-
-/// The red-alone sightings in the keeper's flakes.events and the FLAKED rows of flakes.jsonl, in that order.
-fn alone_sightings(flakes: &Map<String, Value>, flaked: &[Value], now: f64) -> Result<Vec<Alone>, String> {
-    let mut out = Vec::new();
-    let mut contended: BTreeSet<(String, String)> = BTreeSet::new();
-    if flakes.get("thread_commits").and_then(number).is_some() {
-        for e in py_iter(flakes.get("contention"))? {
-            let Some(m) = e.as_object() else { continue };
-            if !truthy_opt(m.get("sha")) {
-                continue;
-            }
-            let sha = sha_of(m.get("sha"))?;
-            for test in py_iter(m.get("tests"))? {
-                contended.insert((py_str(&test), sha.clone()));
-            }
-        }
-    }
-    for e in py_iter(flakes.get("events"))? {
-        let Some(m) = e.as_object() else { continue };
-        if !truthy_opt(m.get("test")) || !truthy_opt(m.get("sha")) {
-            continue;
-        }
-        let sha = sha_of(m.get("sha"))?;
-        let test = str_of(m.get("test"));
-        let module = m.get("module").and_then(Value::as_str).filter(|t| !t.is_empty()).map_or_else(|| module_of(&test), str::to_string);
-        out.push(Alone {
-            evidence: format!(
-                "red on {}, passed on {} at {} (log {})",
-                str_of(m.get("raw_host")),
-                str_of(m.get("confirm_host")),
-                sha,
-                str_of(m.get("log"))
-            ),
-            test,
-            sha,
-            module,
-            at: or(m.get("at"), num(now)),
-            owner: m.get("owner").cloned().unwrap_or(Value::Null),
-            basis: m.get("owner_basis").cloned().unwrap_or(Value::Null),
-        });
-    }
-    for r in flaked {
-        let Some(m) = r.as_object() else { continue };
-        if m.get("event").and_then(Value::as_str) != Some("FLAKED") || !truthy_opt(m.get("sha")) {
-            continue;
-        }
-        let sha = sha_of(m.get("sha"))?;
-        let at = iso(m.get("ts")).filter(|t| *t != 0.0).map_or(num(now), num);
-        for test in py_iter(m.get("tests"))? {
-            let test = py_str(&test);
-            if contended.contains(&(test.clone(), sha.clone())) {
-                continue;
-            }
-            out.push(Alone {
-                evidence: format!(
-                    "FLAKED at {} on {}, cause {} ({})",
-                    sha,
-                    str_of(m.get("node")),
-                    str_of(m.get("cause")),
-                    str_of(m.get("by"))
-                ),
-                module: module_of(&test),
-                test,
-                sha: sha.clone(),
-                at: at.clone(),
-                owner: Value::Null,
-                basis: Value::Null,
-            });
-        }
-    }
-    Ok(out)
-}
-
-/// The module a unittest id sits in: its dotted segments up to the first that starts upper-case (a TestCase class); a
-/// module-level id is its own module.
-pub fn module_of(test: &str) -> String {
-    let parts: Vec<&str> = test.split('.').collect();
-    let n = parts.iter().position(|p| p.chars().next().is_some_and(char::is_uppercase)).unwrap_or(parts.len());
-    parts[..n.max(1)].join(".")
-}
-
-/// Whether a per-test flake thread's evidence is a red-alone sighting's (`alone_sightings`' words), not a red in a part
-/// that was green alone ("red, then green alone ...").
-fn alone_words(evidence: &str) -> bool {
-    evidence.starts_with("red on ") || evidence.starts_with("FLAKED at ")
-}
-
 /// (test, sha12) of a `flake:<test>@<sha12>` key.
 fn flake_id(key: &str) -> Option<(String, String)> {
     let (test, sha) = key.strip_prefix("flake:")?.rsplit_once('@')?;
@@ -738,195 +592,12 @@ fn add_entry(row: &mut Map<String, Value>, field: &str, entry: &str) {
     }
 }
 
-pub struct FlakeIndex {
-    /// A test red alone at this many distinct commits or more is its own thread at each (the keeper's setting).
-    pub thread_commits: usize,
-    /// {test: the commits (sha12) it was red alone at}: this record's sightings, the per-test threads already filed from
-    /// red-alone words, and the red-alone sightings contention threads hold (`alone`).
-    pub alone_at: BTreeMap<String, BTreeSet<String>>,
-    /// {(test, sha12): contention key} as the keeper's contention events name them.
-    pub contention_of: BTreeMap<(String, String), String>,
-}
-
-pub fn flake_index(keeper: &Value, flaked: &[Value], rows: &Rows, now: f64) -> Result<Option<FlakeIndex>, String> {
-    let empty = Map::new();
-    let keeper = as_dict(Some(keeper), &empty)?;
-    let flakes = as_dict(keeper.get("flakes"), &empty)?;
-    let Some(n) = flakes.get("thread_commits").and_then(number) else { return Ok(None) };
-    let mut alone_at: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for a in alone_sightings(flakes, flaked, now)? {
-        alone_at.entry(a.test).or_default().insert(a.sha);
-    }
-    for (key, row) in rows {
-        if let Some((test, sha)) = flake_id(key) {
-            if alone_words(&str_of(row.get("evidence"))) {
-                alone_at.entry(test).or_default().insert(sha);
-            }
-        } else if let (true, Some(Value::Array(items))) = (key.starts_with(CONTENTION), row.get("alone")) {
-            for (test, sha) in items.iter().filter_map(Value::as_str).filter_map(|e| e.rsplit_once('@')) {
-                alone_at.entry(test.to_string()).or_default().insert(sha.to_string());
-            }
-        }
-    }
-    let mut contention_of = BTreeMap::new();
-    for e in py_iter(flakes.get("contention"))? {
-        let Some(m) = e.as_object() else { continue };
-        let Some(key) = m.get("key").and_then(Value::as_str).filter(|k| k.starts_with(CONTENTION)) else { continue };
-        if !truthy_opt(m.get("sha")) {
-            continue;
-        }
-        let sha = sha_of(m.get("sha"))?;
-        for test in py_iter(m.get("tests"))? {
-            contention_of.insert((py_str(&test), sha.clone()), key.to_string());
-        }
-    }
-    Ok(Some(FlakeIndex { thread_commits: n.max(1.0) as usize, alone_at, contention_of }))
-}
-
-/// Sightings of reds that passed on a rerun at the same sha: the keeper record and the FLAKED rows of flakes.jsonl, and
-/// the contention keys seen (the ones open while the keeper's window holds them). With no `index` every sighting is
-/// keyed `flake:<test>@<sha12>`; with one, see [`FlakeIndex`].
-pub fn flake_readings(
-    keeper: &Value,
-    flaked: &[Value],
-    now: f64,
-    index: Option<&FlakeIndex>,
-) -> Result<(Vec<Obs>, BTreeSet<String>), String> {
-    let empty = Map::new();
-    let mut seen = Vec::new();
-    let mut live = BTreeSet::new();
-    let keeper = as_dict(Some(keeper), &empty)?;
-    let judged = as_dict(keeper.get("judged"), &empty)?;
-    let flakes = as_dict(keeper.get("flakes"), &empty)?;
-    let alone = alone_sightings(flakes, flaked, now)?;
-    if index.is_some() {
-        for e in py_iter(flakes.get("contention"))? {
-            let Some(m) = e.as_object() else { continue };
-            let Some(key) = m.get("key").and_then(Value::as_str).filter(|k| k.starts_with(CONTENTION)) else { continue };
-            if !truthy_opt(m.get("sha")) {
-                continue;
-            }
-            let sha = sha_of(m.get("sha"))?;
-            let tests: Vec<String> = py_iter(m.get("tests"))?.iter().map(py_str).collect();
-            let beside: Vec<String> = py_iter(m.get("with"))?.iter().map(py_str).collect();
-            let mut g = obs(
-                key,
-                "flakes",
-                or(m.get("at"), num(now)),
-                format!(
-                    "{} red in its part on {} beside {}, green when its job ran it again alone, at {}: {} (log {})",
-                    str_of(m.get("module")),
-                    str_of(m.get("node")),
-                    if beside.is_empty() { "no module its record names".to_string() } else { beside.join(", ") },
-                    sha,
-                    tests.join(", "),
-                    str_of(m.get("log"))
-                ),
-            );
-            g.owner = m.get("owner").cloned().unwrap_or(Value::Null);
-            g.basis = m.get("owner_basis").cloned().unwrap_or(Value::Null);
-            g.adds = tests.iter().map(|t| ("flakes".to_string(), format!("{t}@{sha}"))).collect();
-            live.insert(key.to_string());
-            seen.push(g);
-        }
-    }
-    if let Some(Value::String(sha)) = judged.get("sha").filter(|v| truthy_opt(Some(v))) {
-        let at = or(judged.get("published_at"), or(judged.get("at"), num(now)));
-        let sha = sha12(sha);
-        for test in py_iter(judged.get("flaky"))? {
-            let test = py_str(&test);
-            let evidence = format!("red, then green alone at {} in the keeper's judgement (log {})", sha, str_of(judged.get("log")));
-            let Some(ix) = index else {
-                seen.push(obs(format!("flake:{test}@{sha}"), "flakes", at.clone(), evidence));
-                continue;
-            };
-            let id = (test.clone(), sha.clone());
-            // A red alone is filed below; one a contention event holds was filed above.
-            if ix.contention_of.contains_key(&id) || alone.iter().any(|a| a.test == test && a.sha == sha) {
-                continue;
-            }
-            let key = format!("{CONTENTION}{}", module_of(&test));
-            let mut g = obs(key.clone(), "flakes", at.clone(), evidence);
-            g.adds.push(("flakes".into(), format!("{test}@{sha}")));
-            live.insert(key);
-            seen.push(g);
-        }
-    }
-    for a in alone {
-        let own = index.is_none_or(|ix| ix.alone_at.get(&a.test).map_or(0, BTreeSet::len) >= ix.thread_commits);
-        let mut g = if own {
-            obs(format!("flake:{}@{}", a.test, a.sha), "flakes", a.at, a.evidence)
-        } else {
-            let key = format!("{CONTENTION}{}", a.module);
-            live.insert(key.clone());
-            let mut g = obs(key, "flakes", a.at, format!("{}: {}", a.test, a.evidence));
-            g.adds.push(("alone".into(), format!("{}@{}", a.test, a.sha)));
-            g
-        };
-        g.owner = a.owner;
-        g.basis = a.basis;
-        seen.push(g);
-    }
-    Ok((seen, live))
-}
-
-/// Folds each open per-test flake thread that `ix` files elsewhere into that thread, and returns how many it
-/// folded: a red in a part that was green alone into its contention thread (the keeper's key, else its module's), a
-/// red-alone test below `thread_commits` into its module's. The folded row closes (`{kind: folded, into}`) and the
-/// thread it joined lists it in `folded` and its flake id in `flakes` or `alone`, so a revert can reopen each by
-/// name. A thread the fold makes takes the earliest first_seen and any mention already made of what it holds (no
-/// second page), and closes as quiet in the same look when the keeper's window holds no sighting of it. Idempotent:
-/// a folded row is closed, so the next look finds nothing to fold.
-pub fn fold(rows: &mut Rows, ix: &FlakeIndex, now: f64) -> usize {
-    let keys: Vec<String> = open_of(rows, "flakes").map(|(k, _)| k.clone()).filter(|k| k.starts_with("flake:")).collect();
-    let mut folded = 0;
-    for key in keys {
-        let Some((test, sha)) = flake_id(&key) else { continue };
-        let Some(row) = rows.get(&key).cloned() else { continue };
-        let alone = alone_words(&str_of(row.get("evidence")));
-        let target = if alone {
-            if ix.alone_at.get(&test).map_or(0, BTreeSet::len) >= ix.thread_commits {
-                continue;
-            }
-            format!("{CONTENTION}{}", module_of(&test))
-        } else {
-            ix.contention_of.get(&(test.clone(), sha.clone())).cloned().unwrap_or_else(|| format!("{CONTENTION}{}", module_of(&test)))
-        };
-        let into = rows.entry(target.clone()).or_insert_with(|| {
-            let mut made = row.clone();
-            made.retain(|k, _| ["first_seen", "last_seen", "owner", "owner_basis", "mentioned_at"].contains(&k.as_str()));
-            made.insert("key".into(), s(target.clone()));
-            made.insert("source".into(), s("flakes"));
-            made.insert("evidence".into(), s("folded from the per-test flake threads it lists in `folded`"));
-            made.insert("state".into(), s(OPEN));
-            made.insert("closed_by".into(), Value::Null);
-            made.insert("closed_at".into(), Value::Null);
-            made.insert("notes".into(), Value::Array(Vec::new()));
-            made
-        });
-        let first = |r: &Map<String, Value>, k: &str| r.get(k).and_then(number);
-        if let (Some(a), Some(b)) = (first(into, "first_seen"), first(&row, "first_seen")) {
-            into.insert("first_seen".into(), num(a.min(b)));
-        }
-        if let (Some(a), Some(b)) = (first(into, "last_seen"), first(&row, "last_seen")) {
-            into.insert("last_seen".into(), num(a.max(b)));
-        }
-        if !truthy_opt(into.get("mentioned_at")) && truthy_opt(row.get("mentioned_at")) {
-            into.insert("mentioned_at".into(), row["mentioned_at"].clone());
-        }
-        add_entry(into, "folded", &key);
-        add_entry(into, if alone { "alone" } else { "flakes" }, &format!("{test}@{sha}"));
-        if let Some(r) = rows.get_mut(&key) {
-            r.insert("state".into(), s(CLOSED));
-            r.insert(
-                "closed_by".into(),
-                obj(&[("kind", s("folded")), ("into", s(target)), ("how", s("one thread per contention event, not per test per commit"))]),
-            );
-            r.insert("closed_at".into(), num(now));
-        }
-        folded += 1;
-    }
-    folded
+/// One sighting for each flake of the log.
+pub fn flake_readings(flaked: &[Flaked]) -> Vec<Obs> {
+    flaked.iter().map(|f| {
+        let sha = sha12(&f.sha);
+        obs(format!("flake:{}@{sha}", f.test), "flakes", num(f.at), format!("red and green on one head, {sha}"))
+    }).collect()
 }
 
 /// The names a commit message may use for a test: its full id and Class.method.
@@ -936,6 +607,8 @@ pub fn test_names(test: &str) -> BTreeSet<String> {
     if parts.len() >= 3 {
         out.insert(parts[parts.len() - 2..].join("."));
     }
+    // A Rust test: `<package> <program> <module>::<function>`.
+    out.extend(test.rsplit_once("::").map(|(_, function)| function.to_owned()));
     out
 }
 
@@ -987,14 +660,10 @@ fn stranded_commits(git: &GitFn, repo: &Path, since: &str, tip: &str, test: &str
 }
 
 /// The reading that closes a thread, in words its page names (stamped on each row as `closes_on`): one table beside the
-/// closers it describes ([`flake_closes`], [`cure_closes`], [`unfiled_closes`], [`board_readings`], [`verb_readings`] and
+/// closers it describes ([`flake_closes`], [`cure_closes`], [`unfiled_closes`], [`board_readings`] and
 /// the look's read of a source). Never a note.
 pub fn closes_on(key: &str, source: &str) -> String {
     match source {
-        "flakes" if key.starts_with(CONTENTION) => format!(
-            "the keeper's flake window (tasks.trunk_keeper.flake_window_s) passing with no contention sighting of {}",
-            &key[CONTENTION.len()..]
-        ),
         "flakes" => {
             let test = named(key, "flake:");
             match test_names(&test).into_iter().find(|n| *n != test) {
@@ -1005,10 +674,6 @@ pub fn closes_on(key: &str, source: &str) -> String {
         "cures" => format!("board row {} reading a value other than the one it read when the cure was claimed", named(key, "cure:")),
         "board" if key == "board:data" => "the board's data.json written fresh again (its generator running)".into(),
         "board" => format!("board row {} reading a fresh measured value", key.strip_prefix("board:").unwrap_or(key)),
-        "verbs" => format!(
-            "the last bones.threads.flap_settle_runs smoke runs of {} all reading ok",
-            key.strip_prefix("verb:").unwrap_or(key)
-        ),
         "unread" => format!("the {} source reading again", key.strip_prefix("unread:").unwrap_or(key)),
         "unfiled" => format!(
             "a commit on {} naming a row id (task/N), a row bound to it (branch.<lane>.fabTask), its land, or no commit on it inside bones.threads.unfiled_window_s",
@@ -1245,26 +910,6 @@ pub fn cure_closes(rows: &Rows, values: &BTreeMap<String, Value>) -> Closes {
     closes
 }
 
-/// (sightings, closes) of the ratchet state's verb_history {verb: [status, ...]}.
-pub fn verb_readings(history: &Map<String, Value>, flap_changes: i64, settle_runs: i64, at: f64) -> (Vec<Obs>, Closes) {
-    let mut seen = Vec::new();
-    let mut closes = Closes::new();
-    for (verb, hist) in history {
-        let Some(hist) = hist.as_array().filter(|h| !h.is_empty()) else { continue };
-        let changes = hist.windows(2).filter(|w| !py_eq(&w[0], &w[1])).count() as i64;
-        let n = settle_runs.max(0) as usize;
-        let tail = if n == 0 { &hist[..] } else { &hist[hist.len().saturating_sub(n)..] };
-        if tail.len() as i64 >= settle_runs && tail.iter().all(|v| v.as_str() == Some("ok")) {
-            closes.insert(format!("verb:{verb}"), obj(&[("kind", s("settled")), ("value", s(format!("ok x{settle_runs}")))]));
-        } else if changes >= flap_changes {
-            let runs = hist.iter().map(py_str).collect::<Vec<_>>().join(" ");
-            let ev = format!("smoke verb {verb} flapped {changes} times in its last {} runs: {runs}", hist.len());
-            seen.push(obs(format!("verb:{verb}"), "verbs", num(at), ev));
-        }
-    }
-    (seen, closes)
-}
-
 // -- the record ----------------------------------------------------------------------------------------------------------
 
 fn os_err(path: &Path, e: &std::io::Error) -> String {
@@ -1318,25 +963,6 @@ fn read_json(path: &Path) -> Result<Value, String> {
     fleetd_infra::json::decode::<Value>(text.as_bytes()).map_err(|e| format!("JSONDecodeError: {e}"))
 }
 
-/// (rows, new offset): the whole JSON lines appended to `path` past `offset` (None: a first read of the last
-/// `first_bytes`). A file shorter than the offset was rotated and is read from its start.
-pub fn tail_lines(path: &Path, offset: Option<u64>, first_bytes: u64) -> Result<(Vec<Value>, u64), String> {
-    let size = std::fs::metadata(path).map_err(|e| os_err(path, &e))?.len();
-    let start = match offset {
-        None => size.saturating_sub(first_bytes),
-        Some(o) if size < o => 0,
-        Some(o) => o,
-    };
-    let (data, _) = fleetd_infra::fs::read_no_follow(path, size - start, true).map_err(|e| os_err(path, &e))?;
-    let end = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-    let mut lines: Vec<&[u8]> = data[..end].split(|b| *b == b'\n').collect();
-    if offset.is_none() && start > 0 && !lines.is_empty() {
-        lines.remove(0); // the first line of a mid-file start is partial
-    }
-    let rows = lines.into_iter().filter_map(|l| fleetd_infra::json::decode::<Value>(l).ok()).collect();
-    Ok((rows, start + end as u64))
-}
-
 /// A path setting: `{global}` the fleet global dir, `{fleet}` the fleet home, `{fab}` the fab home, `~` expanded.
 pub fn expand(raw: &str, global: &Path, fab_home: Option<&Path>) -> PathBuf {
     let g = global.to_string_lossy();
@@ -1354,9 +980,6 @@ pub fn expand(raw: &str, global: &Path, fab_home: Option<&Path>) -> PathBuf {
 fn is_hex40(t: &str) -> bool {
     t.len() == 40 && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-
-/// Most bytes read of one land ticket (the land queue's own reader, fleetd-gates queue_metrics MAX_TICKET_BYTES).
-const MAX_TICKET_BYTES: u64 = 64 * 1024;
 
 pub fn settings_from(values: Map<String, Value>) -> SettingFn {
     Arc::new(move |key: &str| values.get(key).cloned().or_else(|| default_of(key)))
@@ -1551,7 +1174,7 @@ impl Looker {
             Ok(Value::Object(m)) => m,
             _ => Map::new(),
         };
-        let mut rows = read_rows(&path)?;
+        let rows = read_rows(&path)?;
         let mut seen: Vec<Obs> = Vec::new();
         let mut closes = Closes::new();
         let mut status = Map::new();
@@ -1610,7 +1233,7 @@ impl Looker {
                 Ok(shut) => closes.extend(shut),
                 Err(why) => unread(&mut seen, &mut status, "git", why),
             }
-            match self.flakes(&mut state, &mut rows, &commits, now) {
+            match self.flakes(&rows, &commits) {
                 Ok((got, shut)) => {
                     seen.extend(got);
                     closes.extend(shut);
@@ -1651,17 +1274,6 @@ impl Looker {
             }
         }
 
-        if self.on("bones.threads.verbs") {
-            match self.verbs() {
-                Ok((got, shut, n)) => {
-                    seen.extend(got);
-                    closes.extend(shut);
-                    read_ok(&mut closes, &mut status, "verbs", format!("{n} verbs"));
-                }
-                Err(why) => unread(&mut seen, &mut status, "verbs", why),
-            }
-        }
-
         if self.on("bones.threads.unfiled") {
             match self.unfiled(&rows, now) {
                 Ok((got, shut, note)) => {
@@ -1691,7 +1303,7 @@ impl Looker {
                 || rows.contains_key(&g.key)
                 || number(&g.at).filter(|a| *a != 0.0).unwrap_or(now) >= horizon
         });
-        let owners = owner_map(self.get("bones.threads.owners").as_ref());
+        let owners = owners_under(self.get("bones.threads.owners").as_ref(), self.get(fleetd_infra::duties::SETTING).as_ref());
         let mut new = merge(&rows, &seen, &closes, now, &owners, self.float("bones.threads.closed_keep_s")?);
         for (key, row) in new.iter_mut() {
             let closer = closes_on(key, &str_of(row.get("source")));
@@ -1705,59 +1317,12 @@ impl Looker {
         Ok(new)
     }
 
-    fn flakes(&self, state: &mut Map<String, Value>, rows: &mut Rows, commits: &[Commit], now: f64) -> Result<(Vec<Obs>, Closes), String> {
-        let Some(place) = self.place.as_ref() else {
-            return Err("LookupError: no measured checkout is bound, so no keeper record is named".into());
-        };
-        let record = place().map_err(|e| format!("RuntimeError: {e}"))?.keeper_record;
-        let keeper = read_json(&record)?;
-        let mut flaked = Vec::new();
-        let mut read_end: Option<u64> = None;
-        let fpath = record.parent().map_or_else(|| PathBuf::from("flakes.jsonl"), |d| d.join("flakes.jsonl"));
-        if fpath.exists() {
-            let offset = state.get("flakes_offset").and_then(number).map(|f| f.max(0.0) as u64);
-            let (got, end) = tail_lines(&fpath, offset, self.int("bones.threads.tail_first_bytes")?.max(0) as u64)?;
-            flaked = got;
-            // The cursor moves only once the rows it read are judged: a read that failed after them (an unreadable
-            // event in the keeper record) leaves it where it was, or those rows, append-only, are never read again.
-            read_end = Some(end);
-        }
-        let index = flake_index(&keeper, &flaked, rows, now)?;
-        let (seen, live) = flake_readings(&keeper, &flaked, now, index.as_ref())?;
-        if let Some(end) = read_end {
-            state.insert("flakes_offset".into(), Value::from(end));
-        }
+    fn flakes(&self, rows: &Rows, commits: &[Commit]) -> Result<(Vec<Obs>, Closes), String> {
+        let place = self.place.as_ref().ok_or("LookupError: no measured checkout is bound, so no log of its landing is named")?;
         let mut closes = flake_closes(rows, commits);
-        if let Some(ix) = index.as_ref() {
-            fold(rows, ix, now);
-            for (key, _) in open_of(rows, "flakes").filter(|(k, _)| k.starts_with(CONTENTION) && !live.contains(*k)) {
-                closes.insert(
-                    key.clone(),
-                    obj(&[("kind", s("quiet")), ("how", s("the keeper's flake window holds no contention sighting of it"))]),
-                );
-            }
-        }
-        Ok((seen, closes))
-    }
-
-    fn verbs(&self) -> Result<(Vec<Obs>, Closes, usize), String> {
-        let rpath = self.path("bones.threads.ratchet_path")?;
-        let doc = read_json(&rpath)?;
-        let empty = Map::new();
-        let doc = as_dict(Some(&doc), &empty)?;
-        let history = as_dict(doc.get("verb_history"), &empty)?;
-        let mtime = std::fs::metadata(&rpath)
-            .and_then(|m| m.modified())
-            .map_err(|e| os_err(&rpath, &e))?
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64());
-        let (got, shut) = verb_readings(
-            history,
-            self.int("bones.threads.flap_changes")?,
-            self.int("bones.threads.flap_settle_runs")?,
-            mtime,
-        );
-        Ok((got, shut, history.len()))
+        let retired = open_of(rows, "flakes").filter(|(k, _)| k.starts_with(CONTENTION));
+        closes.extend(retired.map(|(k, _)| (k.clone(), obj(&[("kind", s("quiet")), ("how", s("the trunk keeper that filed it is retired"))]))));
+        Ok((flake_readings(&place().map_err(|e| format!("RuntimeError: {e}"))?.flaked), closes))
     }
 
     /// One delivery per owned open thread past the age bar, recorded in mentioned_at; never a second. An unfiled
@@ -1792,8 +1357,8 @@ impl Looker {
         Ok(())
     }
 
-    /// The unfiled source's look: the lane log off the trunk, the checkout's bindings, the land queue's tickets and the
-    /// lanes the task rows record. -> (sightings, closes, the read's note).
+    /// The unfiled source's look: the lane log off the trunk, the checkout's bindings and the lanes the task
+    /// rows record. -> (sightings, closes, the read's note).
     fn unfiled(&self, rows: &Rows, now: f64) -> Result<(Vec<Obs>, Closes, String), String> {
         let (Some(git), Some(place)) = (self.git.as_ref(), self.place.as_ref()) else {
             return Err("LookupError: no measured checkout is bound, so no lane is read".into());
@@ -1807,10 +1372,6 @@ impl Looker {
                 return Err(format!("RuntimeError: invalid lane ref prefix {p:?}"));
             }
         }
-        let raw_queue = match self.get("bones.threads.land_queue") {
-            Some(Value::String(raw)) if !raw.trim().is_empty() => raw,
-            _ => return Err("bones.threads.land_queue names no queue directory".into()),
-        };
         let place = place().map_err(|e| format!("RuntimeError: {e}"))?;
         let trunk = if place.trunk_ref.is_empty() { "origin/main".to_string() } else { place.trunk_ref.clone() };
         if trunk.starts_with('-') {
@@ -1855,12 +1416,9 @@ impl Looker {
                 bound.entry(lane).or_insert_with(|| "a task row records it".to_string());
             }
         }
-        // The queue is read only when there is a lane to judge: a look with no lane commit still closes the rows whose
-        // lanes left the log, and touches nothing outside the checkout.
-        let queued = if log.trim().is_empty() { Queued::default() } else { self.queued(&raw_queue)? };
-        let (seen, why) = unfiled_readings(&log, &prefixes, &queued, &bound, window, now);
+        let (seen, why) = unfiled_readings(&log, &prefixes, &bound, window, now);
         // A lane whose ref this look did not read (past the cap, [`refs_to_read`]) keeps its row: never closed on a read
-        // that never saw it. The lane's own reading closes it otherwise (named, bound, queued, aged, or landed).
+        // that never saw it. The lane's own reading closes it otherwise (named, bound, aged, or landed).
         let read_lanes: BTreeSet<String> = refs.iter().filter_map(|r| lane_of_source(r, &prefixes)).collect();
         let keys: BTreeSet<String> = seen.iter().map(|g| g.key.clone()).collect();
         let mut closes = unfiled_closes(rows, &keys, &why);
@@ -1872,33 +1430,6 @@ impl Looker {
         Ok((seen, closes, format!("{} lanes, {} refs{capped}, {commits} commits", keys.len(), refs.len())))
     }
 
-    /// The land queue's tickets: `<bones.threads.land_queue>/tickets`, each visible regular file read bounded (the
-    /// queue's own reader, fleetd-gates queue_metrics). A missing tickets dir holds none; a dir that cannot be read is
-    /// Err, which the look reads as no ticket held (the lane is then named, never silently dropped).
-    fn queued(&self, raw_queue: &str) -> Result<Queued, String> {
-        let dir = expand(raw_queue, &self.global, None).join("tickets");
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Queued::default()),
-            Err(e) => return Err(os_err(&dir, &e)),
-        };
-        let mut tickets = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("tickets dir entry: {e}"))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            let path = entry.path();
-            match std::fs::symlink_metadata(&path) {
-                Ok(meta) if meta.file_type().is_file() => {}
-                _ => continue,
-            }
-            let Ok((raw, _)) = fleetd_infra::fs::read_no_follow(&path, MAX_TICKET_BYTES, false) else { continue };
-            tickets.push((name, String::from_utf8_lossy(&raw).into_owned()));
-        }
-        Ok(queue_index(tickets.iter().map(|(_, text)| text.as_str())))
-    }
 }
 
 pub fn page(key: &str, row: &Map<String, Value>, now: f64) -> String {
@@ -2144,7 +1675,7 @@ mod hardening_tests {
             Ok(Place {
                 repo: PathBuf::from("/fake/repo"),
                 trunk_ref: "origin/main".to_owned(),
-                keeper_record: PathBuf::from("/fake/keeper"),
+                flaked: Vec::new(),
             })
         });
         let dir = std::env::temp_dir().join(format!("fleetd-bones-threads-opt-{}", std::process::id()));
@@ -2189,7 +1720,6 @@ mod hardening_tests {
         // Arm 1: empty board_path (shipped default) skips board & cures with zero unread threads.
         let mut vals = Map::new();
         vals.insert("bones.threads.flakes".into(), json!(false));
-        vals.insert("bones.threads.verbs".into(), json!(false));
         let looker = Looker::new(settings_from(vals), dir.clone());
         let report = looker.look(1_796_000_000.0).unwrap();
         let rows = read_rows(&dir.join(".state/loose-threads.jsonl")).unwrap();
@@ -2200,7 +1730,6 @@ mod hardening_tests {
         let mut vals2 = Map::new();
         vals2.insert("bones.threads.board_path".into(), json!(dir.join("missing-board.json").to_string_lossy()));
         vals2.insert("bones.threads.flakes".into(), json!(false));
-        vals2.insert("bones.threads.verbs".into(), json!(false));
         let looker2 = Looker::new(settings_from(vals2), dir.clone());
         let _ = looker2.look(1_796_000_010.0).unwrap();
         let rows2 = read_rows(&dir.join(".state/loose-threads.jsonl")).unwrap();

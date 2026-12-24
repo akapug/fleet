@@ -19,10 +19,10 @@ The script names any missing tool before it writes anything, builds the server a
 To build only the server and Fab by hand:
 
 ```sh
-( cd rust && cargo build --locked -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+( cd rust && cargo build --locked --features fleetd-infra/text-compiled-in -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
 ```
 
-`docs/install.md` shows how to stage and link those two programs yourself.
+`docs/install.md` shows how to stage and link those two programs yourself. It also says how the running server keeps the clone you installed from on `main`, and how to stop that. Use a second clone for your own branches, or turn it off.
 
 ## Where things are
 
@@ -34,7 +34,7 @@ To build only the server and Fab by hand:
 | `rust/crates/fleetd-seats` | agents: start, stop, resume, fold, keys |
 | `rust/crates/fleetd-chat`, `fleetd-tasks`, `fleetd-planner` | rooms and melds; tasks and lanes; accounts and quota |
 | `rust/crates/fleetd-hooks`, `fleetd-store`, `fleetd-bones` | hook rules; saved facts and settings; timers and background checks |
-| `rust/crates/fleetd-gates`, `fleetd-judge`, `fleetd-release`, `fleetd-housekeeping`, `fleetd-actuators`, `fleetd-infra` | testing and landing; releases; health and cleanup; phone, secrets and fixes; shared code |
+| `rust/crates/fleetd-gates`, `fleetd-land`, `fleetd-judge`, `fleetd-release`, `fleetd-housekeeping`, `fleetd-actuators`, `fleetd-infra` | testing and landing; releases; health and cleanup; phone, secrets and fixes; shared code |
 | `go/client` | the Go command line, built as `fleetc` |
 | `rules/` | hook rules (TypeScript), listed in `rules/files.txt` |
 | `culture/`, `contrib/cultures/` | rule sets and team styles |
@@ -71,7 +71,13 @@ The `fleet` and `fab` commands live in `go/client`. Edit them there, then build 
 ( out="$PWD/out" && cd go/client && go build -o "$out/fleetc" ./cmd/fleet )
 ```
 
-To build both `cmd/fleet` and `cmd/fabc`, run `( cd go/client && go build ./... )`. Then run your change and note the result in the pull request. `go/README.md` describes the command line folders and the protocol between the command line and the servers.
+To build both programs, `out/fleet` and `out/fabc`:
+
+```sh
+( out="$PWD/out" && mkdir -p "$out" && cd go/client && go build -o "$out/" ./cmd/fleet ./cmd/fabc )
+```
+
+Then run your change and note the result in the pull request. `go/README.md` describes the command line folders and the protocol between the command line and the servers.
 
 ## Send a change
 

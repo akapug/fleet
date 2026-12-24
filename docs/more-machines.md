@@ -95,14 +95,14 @@ Free space on the node's hot disk must meet these limits:
 
 If a job waits, read its `disk_blocked` status line. It names the placement floor or the job's scratch requirement. If machine B has a smaller disk, you can lower the defaults in `"policy"`, for example `{"node.min_free_gb": 5, "node.expected_disk_gb": 4}`. That lowers the floor to 9 GiB, but the job still needs room for scratch space and the reserve.
 
-**The device map**, the setting `console.worker_devices`. Fab enrols a new machine only when this says which Tailscale device it is, so the console can tell it from your own laptop or phone. The ID is read from machine B itself; keep any pairs the setting already holds:
+**The device map**, the setting `console.worker_devices`. Fab enrols a new machine only when this says which Tailscale device it is, so the console can tell it from your own laptop or phone. The ID is read from machine B itself, and `--add` keeps the pairs the setting already holds:
 
 ```sh
 ID=$(ssh fab-b tailscale status --self --json | jq -er .Self.ID) && \
-  fleet settings set console.worker_devices "fab-b/$ID" --because "the device fab-b is"
+  fleet settings set console.worker_devices --add "fab-b/$ID" --because "the device fab-b is"
 ```
 
-For a machine with no Tailscale, set `fab-b/no-tailnet-fab-b` instead. Without the pair `fabd` prints `node fab-b is not enrolled` with the command to run, and enrols the machine within 30 seconds of the setting being written.
+For a machine with no Tailscale, add `fab-b/no-tailnet-fab-b` instead. Without the pair `fabd` prints `node fab-b is not enrolled` with the command to run, and enrols the machine within 30 seconds of the setting being written.
 
 ### Restart Fab
 
@@ -161,7 +161,53 @@ Both values must be tailnet addresses; anything else is refused at the next star
 
 For a personal laptop or phone, either name your Tailscale login in `console.owner_logins`, which admits every personal device on that login, or enroll one device's `login/stable-node-ID` in `console.owner_devices`. In `console.worker_devices`, list every machine Fab uses (`SSH-alias/stable-node-ID`) and any other shared machine, so none of them can sign in. Do not enroll a machine that runs agents. An IP address alone never grants write access. On an enrolled device open **On You**, then press **Sign in on this device**. Device sessions last up to 90 days and renew with use. To end this browser session, press **Sign out** on **Home** or **On You**. Signing out leaves the device enrolled. Remove its entry from `console.owner_devices`, and its login from `console.owner_logins` if set, to stop further sign-ins and writes. If you changed `console.write_routes`, the sign-in does not add anything to your list. The console stays read-only if it cannot check Tailscale, the device, or Fab's list of machines. On machine A itself you still sign in with the link `fleet door` prints.
 
-An enrolled device can sign in and write over `http://A:7433`; Tailscale encrypts that traffic. To use HTTPS as well, set `console.tls_cert` and `console.tls_key` to your PEM certificate and key files, set `console.tls` to `true`, and restart `fleetd`. Then open `https://<tailnet name>:7443` (`console.tls_port`). It needs `console.tailnet_bind` and `console.tailnet_peers` too. On a Tailscale network `tailscale cert <your tailnet name>` makes a certificate the browser trusts. Browsers allow the microphone only over HTTPS or on the same machine, so a voice call from a phone needs this.
+An enrolled device can sign in and write over `http://A:7433`; Tailscale encrypts that traffic. To use HTTPS as well, set `console.tls_cert` and `console.tls_key` to your PEM certificate and key files, set `console.tls` to `true`, and restart `fleetd`. Then open `https://<tailnet name>:7443` (`console.tls_port`). For an address without a port, set `console.tls_port` to `443` and restart `fleetd`; on Linux an administrator first allows it, by putting `net.ipv4.ip_unprivileged_port_start=443` in a file under `/etc/sysctl.d/` and running `sudo sysctl --system`. The `:7443` address then stops answering. The page at `http://A:7433` links to the HTTPS address, or says in one line why there is none. It needs `console.tailnet_bind` and `console.tailnet_peers` too. On a Tailscale network `tailscale cert <your tailnet name>` makes a certificate the browser trusts. Browsers allow the microphone only over HTTPS or on the same machine, so a voice call from a phone needs this.
+
+For a full walkthrough of working from a thin client against an always-on box (or laptop-only) with Orca, herdr, or tmux—and the memory budgets for each side—see [Thin client, always-on box, and laptop-only setups](thin-client-and-box.md).
+
+## A project with several people
+
+Another person, with their own computer account and their own Claude, can work on one of your projects without Fleet, and without an account on your machine. They need the repo and a way to push a branch.
+
+1. **Put the project in a private repo** on GitHub or another host. Look through the whole history first, not only today's files: a clone carries every old commit. If an old commit holds a key or private data, start the shared repo from one new commit of today's files and keep the old history at home.
+2. **Write the rules into the repo**, where every person's agent reads them: `CONTRIBUTING.md` for the flow, a short `CLAUDE.md` and `AGENTS.md` that point to it, and one list of what is wanted. A rule that is only in a chat is not read.
+3. **Work by branch and pull request.** Each person works on `NAME/short-slug`. Somebody other than the author reviews and merges, for example the project's own lead seat. The reviewer hands back a fix as a commit, not a list of complaints. Have changes to money, sign-in or stored data read twice before the merge.
+4. **Give the repo one quick check**, a script that installs, builds and tests, and a `pre-push` hook in the repo that runs it and refuses a push to `main`. Each clone turns the hook on once with `git config core.hooksPath .githooks`. Keep the check under ten minutes, and let the run that decides be on one of your build machines, with `fab test`, not on a contributor's computer.
+5. **Ask people, not only their agents.** An agent on somebody else's machine cannot be woken from yours.
+6. **Protect `main` on the host if you can.** GitHub offers branch protection for a private repo only on a paid plan. Without it, anybody who can push can push to `main`, and the hook stops only a clone that turned it on.
+
+**Access** is one of two things:
+
+- **A GitHub account** added to the repo as a collaborator with write access. Their agent can open pull requests with `gh` and read the reviews there.
+- **A deploy key**, for someone without an account. It opens that one repo only. They make it on their own machine, keep the private half there and send you the public half:
+
+  ```sh
+  ssh-keygen -t ed25519 -N '' -f ~/.ssh/project -C "sam on their laptop"
+  ```
+
+  You add it, then they clone with it:
+
+  ```sh
+  gh repo deploy-key add project.pub --repo OWNER/PROJECT --title "sam on their laptop" --allow-write
+  git clone -c core.sshCommand="ssh -l git -i ~/.ssh/project -o IdentitiesOnly=yes" github.com:OWNER/PROJECT.git
+  ```
+
+  A deploy key pushes branches but cannot open a pull request, so the reviewer opens it. To end the access, remove the key with `gh repo deploy-key delete ID --repo OWNER/PROJECT`.
+
+Their Claude login is theirs. Do not copy it to your machine or add it to Fleet's accounts.
+
+### If they work on one of your machines: also a seat
+
+The repo is enough to work together. A person whose own user account is on a machine that can reach yours over SSH can also have a seat, so that their Claude reads and writes the project's room and tasks.
+
+- **Record the seat on your machine, and let it rest.** Use `fleet seat add` with the project and room, then `fleet seat rest SEAT --because "runs elsewhere, under its own user"`, so that Fleet never starts it. Join it to the room once, as that seat, with `fleet chat join --seat SEAT --room ROOM`; until then, messages to it do not reach its inbox. Its signing key stays on your machine.
+- **Give their SSH key one program, not a shell.** In your `authorized_keys`, put `restrict`, `from="THEIR MACHINE"` and `command="..."` in front of the key. The program reads the words in `SSH_ORIGINAL_COMMAND`, accepts a short list (read the room, post to it, list this project's tasks, comment on one), and builds each `fleet` or `fab` command itself. It takes text only on standard input, never passes a word on as an option, and checks a task's project in the task's own record. Fleet does not ship this program yet.
+- **Do not run your Fleet hooks for them.** Hooks judge a command as if your machine ran it and take the person at the keyboard for you. On their side, one hook that fetches new messages at the start of a session and at each prompt is enough, and it need not send the prompt.
+- **Have somebody else read the program before you add the key.** It is a login.
+
+This was tried on 22 December 2026 with such a program and a new Linux user on a second machine: the room and the project's tasks worked over SSH, and a shell, a file copy, port forwarding and another project's task were refused.
+
+This section was tried on 22 December 2026 with a new Linux user on a second machine and a deploy key: the clone and a branch push worked, the push to `main` was refused by the hook, and another private repo of the same owner was not readable.
 
 ## What this guide was tested on
 

@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 const KIND: &str = "outbound.asked";
 const ANSWERED: &str = "outbound.answered";
@@ -137,7 +137,8 @@ fn apply(
                         since: d.get("since").and_then(Value::as_f64),
                         gates: strs(d.get("gates")),
                         cause: opt_str(d, "cause"),
-                        rested: opt_str(d, "rested"),
+                        // A seat that rests for pace answers its asks: for one who waits on it, it is not held.
+                        rested: opt_str(d, "rested").filter(|_| d.get("answers_only").and_then(Value::as_bool) != Some(true)),
                         reading: opt_str(d, "reading"),
                     },
                 ),
@@ -387,10 +388,6 @@ impl Watch {
     }
 }
 
-fn instant(at: f64) -> SystemTime {
-    crate::clock::safe_system_time(at)
-}
-
 impl Body for Watch {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
@@ -417,7 +414,7 @@ impl Body for Watch {
             let ob = Obligation {
                 id: format!("{PREFIX}{aid}/{target}/{n}"),
                 owner: from.clone(),
-                deadline: instant(at),
+                deadline: crate::clock::safe_system_time(at),
                 remedy: REMEDY.into(),
                 args: json!({"seat": from, "ask": aid, "target": target, "n": n, "late_read": late}),
                 why: format!(
@@ -643,15 +640,6 @@ mod hardening_tests {
     }
 
     #[test]
-    fn instant_does_not_panic_on_huge_or_infinite_epochs() {
-        for bad in [1e30_f64, 1e19_f64, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -5.0] {
-            let _ = instant(bad);
-        }
-        assert_eq!(instant(f64::NAN), std::time::UNIX_EPOCH);
-        assert!(instant(1_700_000_000.0) > std::time::UNIX_EPOCH);
-    }
-
-    #[test]
     fn fold_run_does_not_panic_on_huge_poll_s_setting() {
         let dir = std::env::temp_dir().join(format!("fleetd-bones-outbound-poll-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -662,6 +650,7 @@ mod hardening_tests {
         let waiter = fleetd_infra::wait::Waiter::new(4096).unwrap();
         let shared = Arc::new(Shared {
             settings: Settings::defaults(),
+            live: crate::settings::Live::new(Path::new("/nonexistent"), &crate::settings::Settings::defaults()),
             book: Mutex::new(Book {
                 jobs: BTreeMap::new(),
                 inputs: BTreeMap::new(),

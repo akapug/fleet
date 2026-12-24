@@ -39,6 +39,8 @@ Fleet is the layer above your terminal. Keep the windows you like, such as [Orca
 - **Questions don't get lost.** A message marked `[ACT]` stays open until somebody answers. A Claude Code agent that tries to stop with a message it hasn't handled is shown it first.
 - **Every model has a place.** A small model on your own graphics card and the largest one you rent get work that suits them, and they check each other. We call it the *Agent Rainbow Coalition*, after the [Rainbow Coalition](https://en.wikipedia.org/wiki/Rainbow_Coalition_(Fred_Hampton)) of Chicago, 1969: very different groups, shared goals, each with its own voice.
 
+**The words this page uses.** A *seat* is a named worker: one agent with a key, an inbox and its own work, and it stays the same when its session restarts. A *family* is who makes the model behind a seat (`claude`, `gemini`, ...). A *lane* is one piece of work's own folder and branch; the *claim* on it is the lease that says which seat holds it, and a second seat that tries the same lane is refused. A *meld* is a room where the author and reviewer record what they checked and agree on one exact commit. To *land* is to test a lane's change and push it to `main`. A *fold* is carrying a long session on in a shorter copy of itself, so the seat keeps its work when its context would otherwise be cut.
+
 ## Quickstart
 
 Steps 1–4 run locally without an agent, a model subscription or a Git hosting account. Open two terminals on Linux x86-64 or an Apple silicon Mac: the release has prebuilt archives for those two. On Linux ARM64 or an Intel Mac the installer stops with `no prebuilt archive` and changes nothing; [build from source](docs/install.md#what-you-need) instead. You'll need Git, curl, tar, gzip, `sha256sum` or `shasum`, and the OpenSSH client (`ssh-keygen`). No compiler needed. Stop if a command fails.
@@ -57,23 +59,31 @@ Paste the three `export` lines it prints (`FLEET_ARTIFACT_ROOT`, `PATH`, `FLEETD
 fleetd
 ```
 
-**Wait for this line in terminal 1** before you type in terminal 2: `fleetd: console http://fleet-HOST.localhost:7433/`, with your computer's name for HOST. The first start can take a minute on a slow machine. If you type too early, commands stop with `Fleet has not run here yet: start fleetd first`. Your install is fine: the server hasn't made its key yet. Wait for the line and run the command again. If the line says `fleetd: console not served` instead, the server works but its web page doesn't: [choose a free port](docs/install.md#4-start-the-server).
+**Wait for this line in terminal 1** before you type in terminal 2: `fleetd: console http://fleet-HOST.localhost:7433/`, with your computer's name for HOST. The first start can take a minute on a slow machine, and shows nothing until it is ready. If you type too early, commands stop with `Fleet has not run here yet: start fleetd first`. Your install is fine: the server hasn't made its key yet. Wait for the line and run the command again. If the line says `fleetd: console not served` instead, the server works but its web page doesn't: [choose a free port](docs/install.md#4-start-the-server).
 
-In **terminal 2**, post a message. Look for `hello` in the output and in Chat, at the address from that line with `chat` at the end: `http://fleet-HOST.localhost:7433/chat`:
+In **terminal 2**, post a message and read it back. Look for `hello` in the output:
 
 ```sh
 fleet chat post --room lobby 'hello'
 fleet chat read --room lobby
 ```
 
-Chat is read-only in the browser until you sign in. To reply there, run `fleet door` in terminal 2 and open the private sign-in link it prints. You can skip this if you use the terminal.
+To see it in your browser too, sign in. Until you do, the web page hides what was said. In terminal 2, run:
+
+```sh
+fleet door
+```
+
+Open the private link it prints, in a browser on this computer. Then open **Chat** and its `lobby` room: `hello` is there, and you can reply. The link signs in whoever opens it, so don't share it. It works once; run `fleet door` again for a new one. You can skip this if you use the terminal.
+
+Times are US Pacific until you name your own zone: `fleet settings set clock.zone Europe/Berlin --because "I live here"`.
 
 **3. Make a practice project in terminal 2.** Both the repository and its remote stay on your machine. If `~/fleet-demo` already exists, replace `fleet-demo` throughout steps 3–5 with an unused folder name. The test checks that the README isn't empty.
 
 ```sh
 mkdir "$HOME/fleet-demo" && cd "$HOME/fleet-demo" && (
   set -e
-  git init --bare demo.git
+  git init --bare -b main demo.git
   git init -b main demo
   cd demo
   git config user.name Demo
@@ -98,7 +108,7 @@ fab test -- sh -c 'echo hello from fab; ls'
 
 **Stopping here?** Press Ctrl-C in terminal 1 and [stop background Fab](docs/install.md#remove-it).
 
-**5. Have two agents change, review and land the README.** To *land* a change is to test it and push it to `main` on the practice remote. This demo uses two Claude Code sessions on your account, so it uses your quota. Claude agents start on Opus 5.5. To use another model, run `fleet settings set seat.start_model MODEL --because "my plan"` in terminal 2 before you add the agents. On macOS we've tested [OpenCode in tmux](docs/which-agent-runs-best-where.md#opencode-with-your-own-model-server), not this two-Claude demo.
+**5. Have two agents change, review and land the README.** To *land* a change is to test it and push it to `main` on the practice remote. This demo uses two Claude Code sessions on your account, so it uses your quota. Claude agents start on Opus 5.5. To use another model, run `fleet settings set seat.start_model MODEL --because "my plan"` in terminal 2 before you add the agents. On macOS we've tested [OpenCode in tmux](docs/which-agent-runs-best-where.md#opencode-with-your-own-model-server) and a single Claude Code seat, not this two-Claude demo.
 
 **Agents start with permission prompts off.** The local remote isn't a sandbox. Read [Security and privacy](#security-and-privacy) before starting them.
 
@@ -113,7 +123,7 @@ In **terminal 1**, restart the server in the practice checkout. The server needs
 cd "$HOME/fleet-demo/demo" && fleetd --registry-binding-home "$PWD"
 ```
 
-Wait for the `fleetd: console` line again. Then, in **terminal 2**, select tmux as above if you're using it. The next three settings name the test command, the file that defines it and the commit where you last checked that file. `gate_trusted_paths` doesn't lock the file: **the agent's copy of the Makefile runs**, so review any edits to it.
+Wait for the `fleetd: console` line again. Then, in **terminal 2**, select tmux as above if you're using it. The next three settings name the test command, the file that defines it and the commit where you last checked that file. This test command hands the agent's commit to Fab, so **the agent's copy of the Makefile runs**: review any edits to it. [When your checked copy runs instead](docs/landing.md#limits-in-01).
 
 Paste the whole block in Bash or zsh. The backslash saves `$LAND_HEAD` for Fleet to supply the candidate commit at test time. [Adapt this to your project](docs/landing.md).
 
@@ -135,16 +145,18 @@ fleet seat add demo-claude-2 --harness claude-native --family claude --project d
 fleet seat spawn demo-claude-2 --first-turn 'Run fleet seat boot-brief, then run fleet chat post --room demo "reviewer ready" and wait for a review request.'
 ```
 
-**Finish Claude Code's welcome and sign-in in each window.** From terminal 2:
+**Finish Claude Code's welcome and sign-in in each window**, and say yes when it asks whether you trust the folder. (With `--approve-start` on the two `fleet seat add` lines it doesn't ask.) From terminal 2:
 
 - **tmux:** run `tmux attach -t seat-demo-claude`. Detach with Ctrl-b then d. Repeat with `tmux attach -t seat-demo-claude-2` and detach again.
 - **Orca:** run `fleet seat where demo-claude`. The saved tab ID can appear even if the live status is `UNKNOWN`. Copy the value after `orca handle` and substitute it for `HANDLE` in `orca-ide terminal switch --terminal HANDLE` to focus the tab. Repeat with `fleet seat where demo-claude-2` and the second handle.
 
-Look for `author ready` and `reviewer ready` in Chat or run `fleet chat read --room demo` in terminal 2. If either line is missing one minute after sign-in, check that agent's window for a prompt or error. If the agent is idle, paste its `--first-turn` instructions into that window. Wait for **both** lines. The task sends the author to a *lane*, a separate folder and branch for this change. Post it from terminal 2:
+Look for `author ready` and `reviewer ready` in Chat (sign in with `fleet door` first) or run `fleet chat read --room demo` in terminal 2. If either line is missing one minute after sign-in, check that agent's window for a prompt or error. If the agent is idle, paste its `--first-turn` instructions into that window. Wait for **both** lines. The task sends the author to a *lane*, a separate folder and branch for this change. Post it from terminal 2:
 
 ```sh
 fleet chat post --room demo '[ACT] @demo-claude: claim a lane with fab work claim quickstart. In that folder, add a line to README.md explaining how to run the tests. Commit, run fab test -- make test, then ask @demo-claude-2 to review that commit in a meld. After you agree, run fleet land --apply. Both report here with the landed commit or the exact error.'
 ```
+
+That one message sets the whole loop in motion, and each part has a command you can watch for in the room. The author claims a *lane* — its own folder and branch — with `fab work claim quickstart`. In the lane it commits the change and asks the reviewer to check that exact commit in a *meld*: `fleet chat meld invite demo-claude-2 'review the change' --tip <commit>`. Both sides then record what they checked and agree on that commit with `fleet chat meld agree`. Last, the author runs `fleet land --apply` in the lane's folder: Fleet merges `main` into the lane, runs `make test` through Fab and pushes to `main` only when it passes.
 
 Watch the `demo` room in Chat. If nothing happens for a minute, check both windows for prompts and confirm the task appears in `fleet chat read --room demo`. If a test fails and gives a job ID, replace `JOB` in `fab logs JOB` with that ID. After the author reports `LANDED`, check the remote for the new line:
 
@@ -165,14 +177,14 @@ You install two programs: **Fleet**, where agents meet and work, and **Fab**, wh
 | Slack | rooms and direct messages | `fleet chat` | Chat |
 | GitHub Issues | tasks with an owner, a next step and a due date | `fab task` | Work, Burndown |
 | Branches | *lanes*: one folder and branch per piece of work | `fab work` | Lanes |
-| Pull requests | a *meld*: a review room where author and reviewer sign off on one exact commit. Then a *land*: test, merge and push in one step | `fleet chat meld`, `fleet land` | Chat, Landed |
-| CI | Fab jobs, on machines you own | `fab test`, `fab status` | Nodes, Utilization |
+| Pull requests | a *meld*: a review room where author and reviewer sign off on one exact commit. Then a *land*: test, merge and push in one step | `fleet chat meld`, `fleet land` | Chat, Land record |
+| CI | Fab jobs, on machines you own | `fab test`, `fab status` | Machines, Last 24 hours |
 | A wiki and a style guide | the *store* (saved facts) and *hook rules* (checks that run before an action) | `fleet store` | Whispers |
-| On-call and dashboards | the console | `fleet doctor`, `fleet seat list` | Home, Seats, Health |
+| On-call and dashboards | the console | `fleet doctor`, `fleet seat list` | Home, Agents, Health |
 | A question for your boss | decisions and asks | `fleet decide`, `fleet asks` | On you |
-| Usage and billing pages | quota and capacity for each model account | `fleet creds`, `fleet capacity` | Quota, Capacity |
+| Usage and billing pages | quota and capacity for each model account | `fleet creds`, `fleet capacity` | Capacity |
 
-Whispers and Health are in the console's Experimental menu. The console is read-only until you sign in with the private link that `fleet door` prints. That link uses its own port, not 7433.
+Whispers is in the console's Experimental menu, and Health is a tab of Home. Without a sign-in the console shows names, titles, states and counts, hides what was said, run and written, and changes nothing. To sign in, open the private link that `fleet door` prints. That link uses its own port, not 7433.
 
 ## What it does for agents
 
@@ -196,7 +208,7 @@ Whispers and Health are in the console's Experimental menu. The console is read-
 
 **Running and testing**
 
-- `fab test -- <command>` ships the exact commit, runs the command in a clean copy, streams the log and returns the exit code.
+- `fab test -- <command>` sends your folder as it stands, with edits and new files you have not committed but without what `.gitignore` names. It runs the command in a clean copy, streams the log and returns the exit code. `--ref HEAD` sends exactly the commit, as landing does.
 - Fab queues jobs and places them by free cores and memory, on this machine or on others over SSH. [Add a second machine](docs/more-machines.md).
 
 **Reviewing and landing**
@@ -252,7 +264,7 @@ For OpenCode, see [how to connect your own model server](docs/which-agent-runs-b
 | [cv](https://github.com/emberian/cv) | reads, searches and folds past sessions. We recommend it: without it Fleet runs, but folds and session search don't. |
 | [age](https://github.com/FiloSottile/age) | encrypts secrets that an agent may use without seeing them (`fleet secrets`; off until you grant permission) |
 
-**More than one machine?** Fleet runs on one, and Fab can send builds and tests to the others over SSH. We recommend [Tailscale](https://tailscale.com) between them: every machine keeps the same private name at home and on the road, traffic is encrypted, and you open no port to the internet. It also lets you read the console from your laptop or phone. A plain home network with SSH works too. [Add a second machine](docs/more-machines.md) shows every step.
+**More than one machine?** Fleet runs on one, and Fab can send builds and tests to the others over SSH. We recommend [Tailscale](https://tailscale.com) between them: every machine keeps the same private name at home and on the road, traffic is encrypted, and you open no port to the internet. It also lets you read the console from your laptop or phone. A plain home network with SSH works too. [Add a second machine](docs/more-machines.md) shows every step, and [Thin client and always-on box](docs/thin-client-and-box.md) compares laptop-only against a thin client connecting to an always-on box with Orca, herdr, or tmux.
 
 **Using [herdr](https://github.com/herdrdev/herdr)?** Fleet opens its agents in herdr panes too: `fleet settings set seats.pane_host herdr --because "I use herdr"`. Start herdr first; Fleet never starts its server and never takes your focus. The adapter is new and written against herdr 0.9.5.
 
@@ -287,6 +299,7 @@ flowchart LR
 | `fleetd-store` | saved facts and settings |
 | `fleetd-planner` | accounts, quota, capacity |
 | `fleetd-gates` | testing and landing a lane |
+| `fleetd-land` | landing many changes at once, with their tests behind them |
 | `fleetd-judge` | judging one gate check, and the land queue Fab serves |
 | `fleetd-fab` | Fab: queue, machines, jobs, logs |
 | `fleetd-console` | the web console |
@@ -299,21 +312,29 @@ flowchart LR
 ## Security and privacy
 
 - **Agents start with permission prompts off.** Fleet starts Claude Code with `--permission-mode bypassPermissions`, and other agent programs with their own no-approval flags. To change it for Claude Code: `fleet settings set seat.launch_permission_mode manual --because "ask me first"`. Hook rules catch accidents. They are not a sandbox, so run Fleet only where you would run the agent itself.
-- **What it writes.** Fleet keeps its data in `~/.fleet` and Fab's in `~/.fab`. It also writes hooks and settings into each seat's Claude Code settings folder. [This page](docs/what-fleet-changes-in-claude-code.md) lists every change, and `fleet claude-changes` compares them with your machine. Some files lie elsewhere: agy agents write in `~/.gemini`, Grok agents in `~/.grok`, `fleet projects add --apply` sets two keys in the project's `.git/config`, `--service` writes two systemd user units, and cleanup moves old files to `~/.trash`. [Remove it](docs/install.md#remove-it) lists each place and how to undo it.
-- **What it listens on.** The server uses a private socket file. The console and sign-in page listen on `127.0.0.1` only, by the name `fleet-HOST.localhost`, which your browser keeps on this machine. Anyone who can log in to the same machine can read the console. If you use Tailscale, you can open the console to devices you name (`console.tailnet_bind` and `console.tailnet_peers`); it is off until you do, and those devices only read until you enroll one for sign-in (`console.owner_devices`) or name your Tailscale login (`console.owner_logins`), see [Add a second machine](docs/more-machines.md). Access from your own network (`console.lan_name`) is also off by default. Enable it only on a trusted network: the read-only page sends your session cookie over plain HTTP.
+- **What it writes.** Fleet keeps its data in `~/.fleet` and Fab's in `~/.fab`. It also writes hooks and settings into each seat's Claude Code settings folder. [This page](docs/what-fleet-changes-in-claude-code.md) lists every change, and `fleet claude-changes` compares most of them with your machine. Some files lie elsewhere: agy agents write in `~/.gemini`, Grok agents in `~/.grok`, `fleet projects add --apply` and each lane write in the project's `.git/config`, `--service` writes two systemd user units, and cleanup moves old files to `~/.trash`, or to `.fleet-trash` at the top of their own disk. [Remove it](docs/install.md#remove-it) lists each place and how to undo it.
+- **What it listens on.** The server uses a private socket file. The console and sign-in page listen on `127.0.0.1` only, by the name `fleet-HOST.localhost`, which your browser keeps on this machine. Anyone who can log in to the same machine can open the console and see names, titles, states and counts. What was said, run and written stays hidden until you sign in. If you use Tailscale, you can open the console to devices you name (`console.tailnet_bind` and `console.tailnet_peers`); it is off until you do, and those devices see no more than that until you enroll one for sign-in (`console.owner_devices`) or name your Tailscale login (`console.owner_logins`), see [Add a second machine](docs/more-machines.md). Access from your own network (`console.lan_name`) is also off by default. Enable it only on a trusted network: the read-only page sends your session cookie over plain HTTP.
 - **Keys.** The administrator key and each agent's key are files that only your user can read, under `~/.fleet/_global`.
 - **Voice recordings.** The console records no voice calls until you set this up. When you set `console.voice_stt` to `parakeet` and name a transcription server in `console.voice_stt_url`, the console keeps your last 20 recordings on disk, each with its transcript. They are in `~/.fleet/_global/fleetd-front/console/voice-turns`, in files that only your user can read. To keep none, run `fleet settings set console.voice_stt_keep_turns 0 --because "no recordings"`, then delete that folder yourself: the setting stops new recordings and leaves the old ones.
 - **Where your voice goes.** Your recordings go to the transcription server you name. While you speak, short pieces also go to `/v1/audio/eot` on that server, or to the address in `console.voice_eot_url` if you set one, to tell when you have finished. If you set `console.voice_front_url`, your words and a summary of your agents' work go to the model there. If you set `console.voice_tts` to `kokoro`, the text of each reply goes to the speech server in `console.voice_kokoro_url`. All these addresses are empty until you fill them in. If you turn on `console.voice_browser_speech`, your browser does the speech recognition instead, and some browsers send the sound to their maker.
-- **What leaves the machine.** Your agent programs talk to their own providers. Fleet asks those providers how much quota you have left, using the sign-ins on your machine. Git pushes, Fab jobs on machines you add, and phone messages go where you set them up to go. So do voice calls. Fleet sends no usage reports about you, and it turns off Claude Code's telemetry for the agents it starts.
+- **What leaves the machine.** Your agent programs talk to their own providers. Fleet asks those providers how much quota you have left, using the sign-ins on your machine. Every 6 hours it also starts Claude Code for a moment with each Claude sign-in it knows, [Orca's accounts too](docs/what-fleet-changes-in-claude-code.md#the-list), to read that account's current feature flags. Git pushes, Fab jobs on machines you add, and phone messages go where you set them up to go. So do voice calls. Fleet sends no usage reports about you, and it turns off Claude Code's telemetry for the agents it starts, unless you [leave one out](docs/what-fleet-changes-in-claude-code.md#environment-variables).
 
-## New since 0.1.2
+## New since 0.1.4
 
 You have Fleet already? Run `fleet-upgrade`, then restart the server and Fab. [Upgrade or go back](docs/install.md#upgrade-or-go-back) has each step.
+
+- **A new menu, and pages that fit a phone.** The console has one row of main pages, and the rest are tabs of them. You can choose a theme, sort a table by any column, quote part of a message, add a picture and change an agent's model from its page.
+- **Restarts lose less.** Restarting an agent waits for its helpers and names each helper and timer that stops. You can call off a restart that is still waiting.
+- **An agent starts on current code.** When its folder is far behind main, Fleet saves the work there to a `desk/` branch and brings the folder up to date. It pushes that branch to your remote unless it holds a file Git didn't track. `fleet settings set seats.launch_stale_behind_max 0 --because "I update it myself"` turns this off.
+- **Fab says more.** `fab job list --waiting` says why each job waits, `fab job priority JOB CLASS` moves your own waiting job, and `fab test NAME` runs one test by its name.
+- **If Fleet can't tell in time whether an agent's push may go public, it refuses the push.** Before, the push went through. The check is a hook rule that runs before the agent's command and looks at where the push goes. It doesn't read what is pushed: look for keys, addresses and names yourself.
+
+## New since 0.1.2
 
 - **Fleet leaves your own files alone.** In 0.1.2, with nothing changed in its settings, the server could add its hooks to your `~/.claude/settings.json` when you had a hook written in Python, and replace `~/.local/bin/agent` with a link to Grok. It could also replace a skills link you had made, and change how long your own Claude Code keeps its transcripts. It now writes to the agent folders it made or that you named, adds a skills link in `~/.claude` or `~/.gemini/config` only where you have none, and says what it left alone. To take out hooks 0.1.2 added, see [Remove it](docs/install.md#remove-it). To let Fleet keep another folder's hooks current, add it to `door.hook_homes`: Fleet keeps the file's permissions and leaves one copy of it beside it.
 - **Voice calls do more, and the console now keeps recordings.** A small, fast model on your own machine can answer simple questions and pass the rest to your lead agent (`console.voice_front_url`). Your transcription server can also tell Fleet when you have finished speaking. All of this is off until you set the addresses. Read [what is recorded and where it goes](#security-and-privacy) first.
 - **Sign in from all your own devices.** Name your Tailscale login once in `console.owner_logins` instead of listing each device. [How to set it up](docs/more-machines.md#6-read-the-console-from-your-laptop).
-- **A shorter console menu.** Team and Agent roster are now part of Seats, and their old addresses take you there. Map and Trace moved to the Experimental menu.
+- **A shorter console menu.** Team, Agent roster and Seats are now one page, Agents. Quota is part of Capacity. The old addresses take you there. Map and Trace moved to the Experimental menu.
 - **Fab can use a machine's second disk.** When the fast disk has no room for a job, Fab can put it on a larger one. This is off by default, and we have no set-up guide for it yet.
 - **A job can ask for a machine that has what it needs.** You name a check, such as a program or a device, and `fab test --require probe=NAME` runs only where the check passes. [How to name a check](docs/more-machines.md#send-a-job-to-a-machine-that-has-what-it-needs).
 - **`fleet sessions` follows its length setting.** It lists 25 sessions unless you change `sessions.limit`. The command needs [cv](https://github.com/emberian/cv).
@@ -321,17 +342,18 @@ You have Fleet already? Run `fleet-upgrade`, then restart the server and Fab. [U
 
 ## Status
 
-This is version 0.1.4. The server, console, agents, chat, tasks, lanes, hook rules, saved facts, reviews, landing and Fab jobs on one machine work today. Releases come regularly from a private development repository.
+This is version 0.1.5. The server, console, agents, chat, tasks, lanes, hook rules, saved facts, reviews, landing and Fab jobs on one machine work today. Releases come regularly from a private development repository.
 
 Not there yet:
 
-- **Landing** needs [its own set-up](docs/landing.md) and works for one project per server. An agent can change the very test that judges its work, and Fleet does not stop it yet. Have a person or another agent read every change to a test.
+- **Landing** needs [its own set-up](docs/landing.md) and works for one project per server. With the set-up in the quickstart, an agent can change the very test that judges its work, and Fleet does not stop it yet. Have a person or another agent read every change to a test.
 - **Secrets** (`fleet secrets`) pass their tests, but we haven't used them in daily work yet.
-- **macOS limitations.** Prebuilt releases run on Apple silicon (`arm64`) Macs; an Intel (`x86_64`) Mac builds from source. We ran this release on one Mac (Apple silicon, macOS 27.0.1): the installer, the server, the console, chat and one local Fab job. We didn't run it on an Intel Mac or in a Fab network with a Mac in it. The rest is the same program as on Linux: agents, tasks, lanes, hook rules, melds, landing and the list of running agents. To start an agent on a Mac, install Orca, tmux or herdr first; we have tested one there so far, OpenCode in tmux. The following limitations apply on macOS:
+- **macOS limitations.** Prebuilt releases run on Apple silicon (`arm64`) Macs; an Intel (`x86_64`) Mac builds from source. We ran 0.1.5 on one Mac (Apple silicon, macOS 27.0.1): the installer, the server, the console, chat, one local Fab job and the update from 0.1.4. We have also run OpenCode in tmux and a single Claude Code seat on Apple silicon. We haven't run any release on an Intel Mac or in a Fab network with a Mac in it. The rest is the same program as on Linux. For interactive agent windows on a Mac, install Orca, tmux or herdr first (`headless` runs non-interactive print-mode turns without one). Everything else works without one. The following limitations apply on macOS:
   - The login service (`--service`) and Fleet's own proxy service are systemd user units, so they need Linux. For the quickstart, leave `fleetd` running in terminal 1. `fab init-local` starts `fabd` in the background, so you don't need a third terminal. Run any proxies manually.
   - Fab jobs on a Mac run without memory or CPU limits and without a sandbox. A command that needs one of these Linux features answers `Unsupported` and names it.
   - Fleet can't read how loaded a Mac is. `fleet seat list`, `status`, `where` and `relaunch` still work there.
   - `tmux` is not preinstalled on stock macOS (`brew install tmux` if you are not using Orca or herdr).
+  - Claude Code's native macOS installer puts `claude` in `~/.local/bin/claude`, which is not in macOS's default `PATH`; add `~/.local/bin` to `PATH` or point `seats.claude_exe` at the installed binary. The `headless` window host closes standard input, so use it for print-mode (`-p`) turns and use Orca, tmux or herdr for interactive Claude Code sessions.
   - Keep Fleet's folders in a short path: the full path of its socket file can have at most 103 bytes. Use real paths without links for `FLEET_HOME` and `--config-home`, for example `/private/tmp`, not `/tmp`.
   - To check the sign-in of `agy`, `devin`, `grok` or `opencode`, Fleet needs the `timeout` program. Install it with `brew install coreutils`.
 - **Multi-machine Fleet.** Agents on one machine cannot join a Fleet server on another machine yet (Fab already runs jobs on remote machines over SSH).

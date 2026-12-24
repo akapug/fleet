@@ -21,8 +21,10 @@ pub(crate) fn thread_git_execs() -> usize {
 }
 
 /// Run `f` with this thread's `git` invocations routed to `bin` (when `Some`), restoring the prior
-/// binding on return or panic. Leaves sibling threads untouched.
-pub(crate) fn with_bin<T>(bin: Option<&Path>, f: impl FnOnce() -> T) -> T {
+/// binding on return or panic. Leaves sibling threads untouched. This is the binding the estate itself sets
+/// (`Settings.git_bin` through `with_scoped_bin`), so a caller that names a git here routes the read the way the
+/// estate routes it, not through a hook made for one caller.
+pub fn with_bin<T>(bin: Option<&Path>, f: impl FnOnce() -> T) -> T {
     let Some(bin) = bin else { return f() };
     struct Restore(Option<PathBuf>);
     impl Drop for Restore {
@@ -69,6 +71,11 @@ impl Git {
     pub fn run_remote(&self, dir: &Path, args: &[&str]) -> Ran { self.run_with(dir, args, true) }
 
     fn run_with(&self, dir: &Path, args: &[&str], remote: bool) -> Ran {
+        if !remote {
+            if let Some(ran) = crate::gitfiles::answer_config_get(dir, args, 1 << 20) {
+                return ran;
+            }
+        }
         self.exec(command(dir, args, remote, std::env::var_os("GIT_CONFIG_GLOBAL").as_deref()), args, How::default())
     }
 

@@ -80,7 +80,7 @@ impl World {
         record::put_map(&self.register, SEAT, &mut record).unwrap();
     }
     fn waker<'a>(&'a self, host: &'a FakeHost<'_>, settings: &'a DutyRecipeSettings<'a>) -> DutyWaker<'a> {
-        DutyWaker { duty: &self.duty, register: &self.register, host_name: "orca", host, settings, now: NOW, waking: None }
+        DutyWaker { duty: &self.duty, register: &self.register, host_name: "orca", host, settings, now: NOW, waking: None, asking: None }
     }
     /// One due-park pass of the wall-park actuator (wall_turns' `wall_park_due`) with this world's host as its waker.
     fn tick_opt(&self, host: &FakeHost<'_>) -> Option<String> {
@@ -210,7 +210,7 @@ fn an_expired_integrator_dose_no_longer_steers_the_wake() {
 fn an_ordinary_hold_read_takes_the_one_freeze_read_and_an_unknown_freeze_dir_holds() {
     let hold = |world: &World| {
         world.edit(|r| { r.remove(PARK_FIELD); });
-        let holds = DutyHolds { duty: &world.duty, register: &world.register, waking: None };
+        let holds = DutyHolds { duty: &world.duty, register: &world.register, waking: None, asking: None };
         crate::host::Holds::hold_episode(&holds, SEAT).unwrap()
     };
     let control = World::new();
@@ -324,10 +324,10 @@ fn continue_waker_refuses_dead_cli_and_unproved_draft_box() {
     record::put_map(&register, SEAT, record.as_object_mut().unwrap()).unwrap();
     let settings = DutyRecipeSettings { global: &global };
     let host = FakeHost { on_draft: None, draft: "", sends: Cell::new(0) };
-    let dead_waker = DutyWaker { duty: &dead_duty, register: &register, host_name: "orca", host: &host, settings: &settings, now: NOW, waking: None };
-    let (status, why) = dead_waker.resume(SEAT, "[fleet seat-health] continue", "seat-health-continue/dead@1").unwrap().unwrap();
-    assert_ne!(status, "sent", "must not type into a dead CLI's pane: {status}: {why}");
-    assert_eq!(host.sends.get(), 0, "zero sends into a dead CLI's pane: {status}: {why}");
+    let dead_waker = DutyWaker { duty: &dead_duty, register: &register, host_name: "orca", host: &host, settings: &settings, now: NOW, waking: None, asking: None };
+    let dead_res = dead_waker.resume(SEAT, "[fleet seat-health] continue", "seat-health-continue/dead@1").unwrap();
+    assert_eq!(dead_res, None, "a dead CLI (NOT_RUNNING) returns None so wall-door falls through to resume and nothing types: {dead_res:?}");
+    assert_eq!(host.sends.get(), 0, "zero sends into a dead CLI's pane: {dead_res:?}");
 
     // Case 2: live CLI process, but host.draft returns DraftState::Unknown (unrendered screen / unproved empty box).
     struct UnknownDraftHost { sends: Cell<usize> }
@@ -356,7 +356,7 @@ fn continue_waker_refuses_dead_cli_and_unproved_draft_box() {
         .with_runtime(root.join("proc"), Arc::new(move |_| live_census.clone()), Arc::new(|| Ok(vec![])));
     let live_register = live_duty.register();
     let unknown_host = UnknownDraftHost { sends: Cell::new(0) };
-    let live_waker = DutyWaker { duty: &live_duty, register: &live_register, host_name: "orca", host: &unknown_host, settings: &settings, now: NOW, waking: None };
+    let live_waker = DutyWaker { duty: &live_duty, register: &live_register, host_name: "orca", host: &unknown_host, settings: &settings, now: NOW, waking: None, asking: None };
     let (status, why) = live_waker.resume(SEAT, "[fleet seat-health] continue", "seat-health-continue/unknown@1").unwrap().unwrap();
     assert_eq!(status, "held", "must refuse DraftState::Unknown: {status}: {why}");
     assert_eq!(unknown_host.sends.get(), 0, "zero sends when input box is unproved: {status}: {why}");
@@ -391,7 +391,7 @@ fn continue_waker_refuses_dead_cli_and_unproved_draft_box() {
         }
     }
     let empty_host = EmptyOrcaHost { box_text: RefCell::new(String::new()), sends: Cell::new(0) };
-    let empty_waker = DutyWaker { duty: &live_duty, register: &live_register, host_name: "orca", host: &empty_host, settings: &settings, now: NOW, waking: None };
+    let empty_waker = DutyWaker { duty: &live_duty, register: &live_register, host_name: "orca", host: &empty_host, settings: &settings, now: NOW, waking: None, asking: None };
     let (status, why) = empty_waker.resume(SEAT, "[fleet seat-health] continue", "seat-health-continue/missing@1").unwrap().unwrap();
     assert!(!why.contains("not proved empty"), "an empty Orca box (Missing) is the empty box, never unproved: {status}: {why}");
     assert_eq!(status, "sent", "an empty Orca box takes the continue: {status}: {why}");
@@ -484,7 +484,7 @@ fn continue_waker_proves_missing_orca_composer_via_probe_and_refuses_hidden_or_v
 
     // 1. Live empty Orca Claude composer: Missing -> probe("x") sees String("x") -> Backspace -> proved empty -> sent.
     let empty_claude = OrcaComposerHost { box_text: RefCell::new(String::new()), hidden: false, omit_initial: Cell::new(false), submitted: Cell::new(0), raw_sends: Cell::new(0) };
-    let waker = DutyWaker { duty: &duty, register: &register, host_name: "orca", host: &empty_claude, settings: &settings, now: NOW, waking: None };
+    let waker = DutyWaker { duty: &duty, register: &register, host_name: "orca", host: &empty_claude, settings: &settings, now: NOW, waking: None, asking: None };
     let (status, why) = waker.resume(SEAT, "[fleet seat-health] continue", "seat-health-continue/probe-empty@1").unwrap().unwrap();
     assert_eq!(status, "sent", "live empty Orca Claude composer must be proved empty and sent: {status}: {why}");
     assert_eq!(empty_claude.submitted.get(), 1);
@@ -492,14 +492,14 @@ fn continue_waker_proves_missing_orca_composer_via_probe_and_refuses_hidden_or_v
 
     // 2. Unrendered / dialog Orca Claude pane (`hidden = true`, Missing persists even after probe "x"): must refuse.
     let hidden_claude = OrcaComposerHost { box_text: RefCell::new(String::new()), hidden: true, omit_initial: Cell::new(false), submitted: Cell::new(0), raw_sends: Cell::new(0) };
-    let waker = DutyWaker { duty: &duty, register: &register, host_name: "orca", host: &hidden_claude, settings: &settings, now: NOW, waking: None };
+    let waker = DutyWaker { duty: &duty, register: &register, host_name: "orca", host: &hidden_claude, settings: &settings, now: NOW, waking: None, asking: None };
     let (status, why) = waker.resume(SEAT, "[fleet seat-health] continue", "seat-health-continue/probe-hidden@1").unwrap().unwrap();
     assert_eq!(status, "held", "unrendered/dialog Orca Missing must NOT send without probe proof: {status}: {why}");
     assert_eq!(hidden_claude.submitted.get(), 0, "zero submits on unproved Missing pane: {status}: {why}");
 
     // 3. Box holding human text ("wip") where initial draft read returned Missing: probe sees "wipx" != "x", restores "wip", refuses.
     let drafted_claude = OrcaComposerHost { box_text: RefCell::new("wip".into()), hidden: false, omit_initial: Cell::new(true), submitted: Cell::new(0), raw_sends: Cell::new(0) };
-    let waker = DutyWaker { duty: &duty, register: &register, host_name: "orca", host: &drafted_claude, settings: &settings, now: NOW, waking: None };
+    let waker = DutyWaker { duty: &duty, register: &register, host_name: "orca", host: &drafted_claude, settings: &settings, now: NOW, waking: None, asking: None };
     let (status, why) = waker.resume(SEAT, "[fleet seat-health] continue", "seat-health-continue/probe-draft@1").unwrap().unwrap();
     assert_eq!(status, "held", "hidden draft revealed by probe must refuse: {status}: {why}");
     assert_eq!(drafted_claude.submitted.get(), 0);
@@ -509,10 +509,64 @@ fn continue_waker_proves_missing_orca_composer_via_probe_and_refuses_hidden_or_v
     let mut vendor_rec = json!({"seat": SEAT, "harness": "vendor-cli", "cli": "devin", "family": "devin", "session": session, "pane_host": "orca", "handle": "term_1"});
     record::put_map(&register, SEAT, vendor_rec.as_object_mut().unwrap()).unwrap();
     let vendor_missing = OrcaComposerHost { box_text: RefCell::new(String::new()), hidden: true, omit_initial: Cell::new(false), submitted: Cell::new(0), raw_sends: Cell::new(0) };
-    let waker = DutyWaker { duty: &duty, register: &register, host_name: "orca", host: &vendor_missing, settings: &settings, now: NOW, waking: None };
+    let waker = DutyWaker { duty: &duty, register: &register, host_name: "orca", host: &vendor_missing, settings: &settings, now: NOW, waking: None, asking: None };
     let (status, why) = waker.resume(SEAT, "[fleet seat-health] continue", "seat-health-continue/vendor-missing@1").unwrap().unwrap();
     assert_eq!(status, "held", "vendor-cli with Missing must refuse immediately: {status}: {why}");
     assert_eq!(vendor_missing.raw_sends.get(), 0, "zero keys sent into vendor-cli with Missing box: {status}: {why}");
 
     let _ = fs::remove_dir_all(&root);
+}
+
+/// The parent's own turn stopped on the limit its helpers ended on: the one line that continues it names them, and they are
+/// recorded told only when that line was sent (never when a human draft holds it, and never on a login-probe ask).
+#[test]
+fn the_continue_after_a_wall_names_the_helpers_the_limit_ended() {
+    #[derive(Default)]
+    struct Heard { draft: &'static str, sent: RefCell<Vec<String>> }
+    impl PaneHost for Heard {
+        fn name(&self) -> &str { "orca" }
+        fn present(&self) -> bool { true }
+        fn list(&self, _: Option<f64>) -> Result<Vec<Pane>, HostError> { Ok(vec![]) }
+        fn start(&self, _: &Start) -> Result<String, HostError> { panic!("no launch") }
+        fn tail(&self, _: &str, _: usize) -> Result<String, HostError> { Ok(String::new()) }
+        fn stop(&self, _: &str) -> Result<(), HostError> { panic!("no stop") }
+        fn draft(&self, _: &str) -> Option<Draft> { Some(Ok((self.draft.into(), DraftState::String))) }
+        fn send(&self, _: &str, text: &str, _: bool) -> Result<(), HostError> { self.sent.borrow_mut().push(text.to_owned()); Ok(()) }
+    }
+    for (draft, sent) in [("", 1), ("a person's draft", 0)] {
+        let world = World::new();
+        let told = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&told);
+        world.duty.bind_helpers(Arc::new(move |seat, record| {
+            assert_eq!((seat, record.get("session").and_then(Value::as_str)), (SEAT, Some("bound-session")));
+            let count = Arc::clone(&count);
+            Some(HelpersOwed { words: "a-1 (\"lane one\"), a-2".into(), told: Box::new(move || { count.fetch_add(1, Ordering::SeqCst); }) })
+        }));
+        let host = Heard { draft, ..Heard::default() };
+        let settings = DutyRecipeSettings { global: &world.duty.global_dir };
+        let waker = DutyWaker { duty: &world.duty, register: &world.register, host_name: "orca", host: &host, settings: &settings, now: NOW, waking: None, asking: None };
+        let free = || Some(false);
+        let seams = ParkSeams::new(&world.duty, &world.register, Some(&free), Some(waker), None, NOW);
+        let said = world.duty.wall_park_due(&seams, SEAT, &world.read(), NOW);
+        let lines = host.sent.borrow().iter().filter(|t| t.ends_with(" a-1 (\"lane one\"), a-2")).count();
+        assert_eq!((lines, told.load(Ordering::SeqCst)), (sent, sent as u64), "{said:?} {:?}", host.sent.borrow());
+    }
+    // A login-probe ask while the rest still stands must send the probe without appending helpers or marking them told.
+    let world = World::new();
+    world.edit(|r| { r.remove(PARK_FIELD); });
+    let told = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&told);
+    world.duty.bind_helpers(Arc::new(move |_, _| {
+        let count = Arc::clone(&count);
+        Some(HelpersOwed { words: "a-1".into(), told: Box::new(move || { count.fetch_add(1, Ordering::SeqCst); }) })
+    }));
+    let rest_at = NOW - 60.0;
+    let _ = crate::wake::rest::mark(&world.duty.global_dir, SEAT, "wall", "walldoor", "system", Some(NOW + 600.0), rest_at).unwrap();
+    let host = Heard { draft: "", ..Heard::default() };
+    let settings = DutyRecipeSettings { global: &world.duty.global_dir };
+    let waker = DutyWaker { duty: &world.duty, register: &world.register, host_name: "orca", host: &host, settings: &settings, now: NOW, waking: None, asking: None };
+    let asked = waker.ask(SEAT, "[fleet wall door] login probe", "wall-door/login-probe", rest_at).unwrap().unwrap();
+    assert_eq!(asked.0, "sent", "login probe itself should send: {asked:?}");
+    assert_eq!(host.sent.borrow().as_slice(), ["[fleet wall door] login probe"]);
+    assert_eq!(told.load(Ordering::SeqCst), 0, "login probe must not mark helpers told");
 }

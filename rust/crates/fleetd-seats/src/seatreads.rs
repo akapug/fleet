@@ -1,7 +1,6 @@
 
 use super::{asks_help, json_answer, named_seat_facts, not_served_flag, parse, refuse_lines, Scan, SeatsDuty};
 use crate::identity::{FaceRow, FacesRead};
-use crate::lifecycle::{self, RestReading};
 use crate::pytext::{clip, epoch_ts, py_str, truthy};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::time::UtcTimestamp;
@@ -25,17 +24,14 @@ pub(super) fn availability(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat availability: the register did not read: {err}")),
     };
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
-    let (resting, why) = match lifecycle::read_rest(&duty.global_dir, seat) {
-        RestReading::Read(Some(rec)) if !crate::wake::rest::over(&rec, now) => (Some(crate::wake::rest::phrase(&rec)), None),
-        RestReading::Read(_) => (None, None),
-        RestReading::Unreadable(why) => (None, Some(why)),
-    };
-    let availability = if resting.is_some() { "RESTING" } else { verdict.state };
+    let said_now = crate::seatwords::availability(&duty.global_dir, seat, verdict.state, now);
+    let (availability, resting, why) = (said_now.word.as_str(), said_now.rest.as_deref(), said_now.rest_unreadable.as_deref());
     if flags.contains("--json") {
         return json_answer(&json!({"seat": seat, "availability": availability, "state": verdict.state, "reason": verdict.reason,
             "rest": resting, "rest_unreadable": why}));
     }
-    let mut lines = vec![format!("{seat}: {availability} \u{2014} {}", resting.as_deref().unwrap_or(&verdict.reason))];
+    let said = resting.unwrap_or(&verdict.reason);
+    let mut lines = vec![if said_now.answers { format!("{seat}: {said}") } else { format!("{seat}: {availability} \u{2014} {said}") }];
     lines.extend(why.map(|why| format!("  rest record: UNKNOWN ({why})")));
     CliAnswer::out(0, lines)
 }
@@ -276,11 +272,11 @@ pub(super) fn check(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
 /// `fleet seat land-rate`'s usage.
 const LAND_RATE_USAGE: &str = "usage: fleet seat land-rate <seat> [--json]   (the seat's land share over land.seat_rate.window_s; under land.seat_rate.read_first_below it asks for another family's read first; always exits 0)";
 
-/// `fleet seat land-rate <seat> [--json]`: the one line scripts/land prints at `--queue` — the seat's land share
-/// over the window, and under the bar an ask to have another model family read the tip first. The share is the
-/// console's (fleetd-console land_share::seat_doc, the seat card's `lands`), reached through the front-bound reader
-/// as [`check`] reaches the roster. It always exits 0: a nudge with a measure, never a block, so an unbound reader,
-/// an unread ledger or a malformed call says why on stderr and still exits 0.
+/// `fleet seat land-rate <seat> [--json]`: in one line the seat's land share over the window, and under the bar an
+/// ask to have another model family read the tip first. The share is the console's (fleetd-console
+/// land_share::seat_doc, the seat card's `lands`), reached through the front-bound reader as [`check`] reaches the
+/// roster. It always exits 0: a nudge with a measure, never a block, so an unbound reader, an unread ledger or a
+/// malformed call says why on stderr and still exits 0.
 pub(super) fn land_rate(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let nudge = |note: String| CliAnswer { lines: Vec::new(), notes: vec![note], rc: 0 };
     let (words, flags) = match parse(rest, &["--json"]) {

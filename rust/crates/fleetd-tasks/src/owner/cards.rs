@@ -3,16 +3,22 @@ use super::{now_ts, pop_valued, say_line, sorted_rows, tail, Chat, OwnerNotifier
 use crate::ledger::Row;
 use crate::text::repr;
 use crate::verbs::Say;
+use fleetd_chat::askedbefore::{self, Asker, Found};
 use fleetd_chat::owner_cards::{
     card_rev, claimed, close_tail, filed_by_owner, objects, options, or, parse_body, pushed, py, pyrepr, s, sub, truthy,
     By, Refused, ANSWERED, CLAIM, DISMISSED, NO_CHAT, WITHDRAWN,
 };
 use serde_json::{json, Value};
 
+/// A card that hands the owner a command to paste is refused with 2, as `fleet asks` and `fab goal` refuse it.
+fn refused(say: Say, why: &str) -> Say {
+    say.fail(if why.starts_with("REFUSED") { 2 } else { 1 }, &format!("fleet decide: {why}"))
+}
+
 fn card_done<T>(say: Say, res: Result<T, Refused>, ok: impl FnOnce(&mut Say, T)) -> Say {
     match res {
         Err(Refused::Same(line)) => say_line(&line),
-        Err(why) => say.fail(1, &format!("fleet decide: {}", why.text())),
+        Err(why) => refused(say, why.text()),
         Ok(val) => {
             let mut say = say;
             ok(&mut say, val);
@@ -28,6 +34,7 @@ pub(crate) fn command(
     args: &[String],
     seat: Option<&str>,
     body: Option<&str>,
+    asker_is: &Asker,
 ) -> Say {
     let mut say = Say::default();
     let Some((verb, rest)) = args.split_first() else {
@@ -40,6 +47,7 @@ pub(crate) fn command(
         "file" => {
             let asker = pop_valued(&mut rest, "--asker");
             let source = pop_valued(&mut rest, "--source");
+            let why_not = pop_valued(&mut rest, "--asked-before").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
             let mut refs = Vec::new();
             while rest.iter().any(|w| w == "--ref") {
                 if let Some(r) = pop_valued(&mut rest, "--ref").filter(|r| !r.is_empty()) {
@@ -50,7 +58,7 @@ pub(crate) fn command(
             if title.is_empty() {
                 return say.fail(2, DECIDE_USAGE);
             }
-            let (context, options) = match parse_body(body.unwrap_or(""), q.settings.max_options) {
+            let (mut context, options) = match parse_body(body.unwrap_or(""), q.settings.max_options) {
                 Ok(parsed) => parsed,
                 Err(why) => return fail(say, 2, &why),
             };
@@ -58,9 +66,29 @@ pub(crate) fn command(
                 return fail(say, 2, "no seat identity in this process — pass --asker <your seat> so the verdict has a return address");
             };
             let source = source.filter(|s| !s.is_empty()).or_else(|| seat.map(str::to_owned));
+            // What he already said is read here and shown to the asker. A match never holds the card: it is a pointer that can be
+            // wrong, never a grant.
+            let mut beside = None;
+            if askedbefore::enabled(&asker_is.global) {
+                let asked = format!("{title}\n{context}");
+                match askedbefore::look(asker_is, &asked, None) {
+                    Found::Said { lines, ids } => {
+                        beside = Some(format!("fleet decide: what the owner said before that may be on this; if it answers the card, withdraw the card:\n{lines}"));
+                        refs.extend(ids.iter().map(|id| format!("owner-words:{id}")));
+                        if let Some(why) = &why_not {
+                            context = format!("{context}\n\nDifferent from what you said before: {why}").trim().to_owned();
+                        }
+                    }
+                    Found::Nothing | Found::NoRecord => {}
+                    Found::NotChecked(why) => beside = Some(format!("fleet decide: the owner's earlier words: not checked ({why}); the card is filed")),
+                }
+            }
             match q.cards.file_decision(&title, &context, options, &asker, refs, source) {
-                Err(why) => fail(say, 1, &why),
+                Err(why) => refused(say, &why),
                 Ok(row) => {
+                    if let Some(line) = &beside {
+                        say.err(line);
+                    }
                     say.out(&format!(
                         "decision {} filed for the owner: {} ({}) — verdict will DM {}",
                         s(&row, "id"),
@@ -255,7 +283,7 @@ pub(crate) fn card_push_body(row: &Row) -> String {
     lines.join("\n")
 }
 
-fn notify_owner(q: &mut Queues, notifier: Option<&dyn OwnerNotifier>, row: &Row, say: &mut Say) {
+pub(super) fn notify_owner(q: &mut Queues, notifier: Option<&dyn OwnerNotifier>, row: &Row, say: &mut Say) {
     let Some(notifier) = notifier else {
         say.err(&format!("fleet decide: {NO_PUSH}"));
         return;
@@ -270,17 +298,22 @@ fn notify_owner(q: &mut Queues, notifier: Option<&dyn OwnerNotifier>, row: &Row,
         say.err("fleet decide: owner push failed — no transport accepted it; this card waits in the web queue");
         return;
     }
-    if let Some(_held) = q.cards.book.lock() {
-        if q.cards.book.read().is_ok() {
-            if let Some(current) = q.cards.book.rows.get(id).cloned() {
-                if s(&current, "status") == "open" && card_rev(&current) == card_rev(row) {
-                    let ts = now_ts();
-                    let mut stamped = current;
-                    stamped.insert("owner_pushed_ts".into(), json!(ts));
-                    stamped.insert(CLAIM.into(), Value::Null);
-                    stamped.insert("last_updated".into(), json!(ts));
-                    let _ = q.cards.book.append(&stamped);
-                }
+    let _held = match q.cards.book.lock() {
+        Ok(held) => held,
+        Err(why) => {
+            say.err(&format!("fleet decide: the push left, but card {id} is not marked as pushed, so it can be pushed again: {why}"));
+            return;
+        }
+    };
+    if q.cards.book.read().is_ok() {
+        if let Some(current) = q.cards.book.rows.get(id).cloned() {
+            if s(&current, "status") == "open" && card_rev(&current) == card_rev(row) {
+                let ts = now_ts();
+                let mut stamped = current;
+                stamped.insert("owner_pushed_ts".into(), json!(ts));
+                stamped.insert(CLAIM.into(), Value::Null);
+                stamped.insert("last_updated".into(), json!(ts));
+                let _ = q.cards.book.append(&stamped);
             }
         }
     }

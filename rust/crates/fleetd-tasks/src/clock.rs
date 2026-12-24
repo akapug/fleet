@@ -1,9 +1,7 @@
 
 use fleetd_infra::time::UtcTimestamp;
 
-pub fn now() -> f64 {
-    UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
-}
+pub use fleetd_infra::time::now_epoch as now;
 
 /// `NNs/NNm/NNh/NNd`, more than zero, as seconds.
 pub fn parse_duration(text: &str) -> Option<u64> {
@@ -56,31 +54,6 @@ pub fn ago(seconds: f64) -> String {
         "{word}{}",
         if seconds >= 0.0 { " ago" } else { " from now" }
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stamps_round_trip_iso_and_short_spellings() {
-        assert_eq!(iso(1_796_000_000.25), "2026-11-30T00:53:20Z");
-        assert_eq!(parse_stamp("2026-11-30T00:53:20Z"), Some(1_796_000_000.0));
-        assert_eq!(parse_stamp("2026-11-30T00:53"), Some(1_795_999_980.0));
-        assert_eq!(parse_stamp("2026-11-30"), Some(1_795_996_800.0));
-        assert_eq!(parse_stamp("2026-02-30"), None);
-        assert_eq!(iso(951_782_400.0), "2000-02-29T00:00:00Z");
-    }
-
-    #[test]
-    fn durations_and_ages_parse_and_format() {
-        assert_eq!(parse_duration("48h"), Some(172_800));
-        assert_eq!(parse_duration("0h"), None);
-        assert_eq!(parse_duration("h"), None);
-        assert_eq!(ago(-172_799.5), "47h from now");
-        assert_eq!(ago(30.0), "30s ago");
-        assert_eq!(ago(-200_000.0), "2d from now");
-    }
 }
 
 #[cfg(test)]

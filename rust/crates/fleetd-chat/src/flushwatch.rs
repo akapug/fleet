@@ -308,7 +308,9 @@ pub fn deliver(store: &ChatStore, settings: &Settings, wake: &WakePlane, text: &
         if let Some(ref seat) = to {
             if let Some(canon) = names::canonical(seat) {
                 let seed = agreement::load_machine_seed(store).ok().flatten();
-                if post::machine_row(store, &dm_room(&canon), who, text, seed.as_ref(), key).is_ok() && membership == "JOINED" {
+                let lane = store.resolve_dm_target(&dm_room(&canon)).unwrap_or_else(|_| dm_room(&canon));
+                let addressed = crate::store::address_dm_text(&canon, text);
+                if post::machine_row(store, &lane, who, &addressed, seed.as_ref(), key).is_ok() && membership == "JOINED" {
                     return true;
                 }
             }
@@ -788,19 +790,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn thread_io() -> (u64, u64) {
-        let text = fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
-        let mut rchar = 0u64;
-        let mut syscr = 0u64;
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("rchar:") {
-                rchar = v.trim().parse().unwrap_or(0);
-            } else if let Some(v) = line.strip_prefix("syscr:") {
-                syscr = v.trim().parse().unwrap_or(0);
-            }
-        }
-        (rchar, syscr)
-    }
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testsupport/thread_io.rs"));
 
     /// Hub Phase 5 regression + A/B `/proc/thread-self/io` proof for `timer:pass:chat-flush`:
     /// Appending 1 row to a >2 MiB in-window room must flush incrementally and skip full-room window

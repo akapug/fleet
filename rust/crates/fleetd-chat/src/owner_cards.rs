@@ -1,14 +1,15 @@
 
+use crate::pasted::{Reader, RIGHT_WAY};
 use crate::post::{dm as chat_dm, PostOptions};
 use crate::rows::read_checked;
 use crate::store::ChatStore;
 use fleetd_infra::child::capped;
-use fleetd_infra::fs::{chain, effective_settings_root, read_regular, shared_target, LockGuard};
+use fleetd_infra::fs::{chain, effective_settings_root, lock_refusal, read_regular, shared_target, LockGuard};
 use fleetd_infra::ledger::{Bounds, Fault, Ledger};
 pub use fleetd_infra::ledger::Row;
 use fleetd_infra::text::repr;
 use fleetd_infra::time::{strict_ts_epoch, UtcTimestamp};
-use fleetd_store::settings::catalog::{Catalog, SHIPPED_FLEET_JSON};
+use fleetd_store::settings::catalog::{Catalog, shipped_fleet_json};
 use fleetd_store::settings::products::Product;
 use fleetd_store::settings::products_write::{SetOpts, WordApply, WordOp};
 use fleetd_store::settings::wordgrammar;
@@ -94,26 +95,12 @@ pub fn or<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value> {
 
 /// A value as Python's `%s` prints it.
 pub fn py(v: Option<&Value>) -> String {
-    match v {
-        None | Some(Value::Null) => "None".into(),
-        Some(Value::String(s)) => s.clone(),
-        other => pyrepr(other),
-    }
+    v.map_or_else(|| "None".into(), fleetd_infra::json::py_str)
 }
 
 /// A value as Python's `%r` prints it.
 pub fn pyrepr(v: Option<&Value>) -> String {
-    match v {
-        None | Some(Value::Null) => "None".into(),
-        Some(Value::Bool(true)) => "True".into(),
-        Some(Value::Bool(false)) => "False".into(),
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::String(s)) => repr(s),
-        Some(Value::Array(items)) => format!("[{}]", items.iter().map(|i| pyrepr(Some(i))).collect::<Vec<_>>().join(", ")),
-        Some(Value::Object(o)) => {
-            format!("{{{}}}", o.iter().map(|(k, v)| format!("{}: {}", repr(k), pyrepr(Some(v)))).collect::<Vec<_>>().join(", "))
-        }
-    }
+    v.map_or_else(|| "None".into(), fleetd_infra::json::py_repr)
 }
 
 /// A member that is an object, or an empty one (Python's `row.get(k) or {}`).
@@ -159,9 +146,7 @@ pub fn now_ts() -> String {
     iso(now())
 }
 
-fn now() -> f64 {
-    UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
-}
+use fleetd_infra::time::now_epoch as now;
 
 fn iso(epoch: f64) -> String {
     UtcTimestamp::from_unix_parts(epoch.floor() as i64, 0).map_or_else(String::new, UtcTimestamp::format_utc_seconds)
@@ -224,35 +209,13 @@ pub fn request_options() -> Vec<Value> {
     ]
 }
 
-/// Python's `str.splitlines()`.
-fn splitlines(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut chars = text.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if matches!(c, '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}') {
-            out.push(&text[start..i]);
-            let mut end = i + c.len_utf8();
-            if c == '\r' && chars.peek().is_some_and(|(_, n)| *n == '\n') {
-                chars.next();
-                end += 1;
-            }
-            start = end;
-        }
-    }
-    if start < text.len() {
-        out.push(&text[start..]);
-    }
-    out
-}
-
-fn first_chars(s: &str, n: usize) -> String {
+pub fn first_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
 pub fn parse_body(body: &str, max_options: usize) -> Result<(String, Vec<Value>), String> {
     let (mut context, mut opts): (Vec<&str>, Vec<Value>) = (Vec::new(), Vec::new());
-    for line in splitlines(body) {
+    for line in fleetd_infra::attribution::py_splitlines(body) {
         let st = line.trim();
         if !st.starts_with('*') {
             if !opts.is_empty() && !st.is_empty() {
@@ -373,14 +336,7 @@ fn parse_grant(spec: &str) -> Result<Value, String> {
 }
 
 fn shipped_fleet_catalog() -> Option<&'static Row> {
-    static CATALOG: OnceLock<Option<Row>> = OnceLock::new();
-    CATALOG
-        .get_or_init(|| {
-            serde_json::from_str::<Value>(SHIPPED_FLEET_JSON)
-                .ok()
-                .and_then(|v| v.get("keys").and_then(Value::as_object).cloned())
-        })
-        .as_ref()
+    fleetd_infra::json::compiled_in(shipped_fleet_json()).get("keys").and_then(Value::as_object)
 }
 
 fn is_owner_only_setting(entry: &Row) -> bool {
@@ -589,6 +545,50 @@ fn already_closed(r: &Row, rid: &str, kind: &str, default_by: Option<&Value>) ->
     let c = sub(r, kind);
     let state = format!("{kind} (by {} at {})", py(or(c.get("by"), default_by)), py(or(c.get("ts"), r.get("last_updated"))));
     same(&format!("card {rid}"), &state)
+}
+
+/// Which of his two ledgers holds a card.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnerLedger { Decisions, Asks }
+
+impl OwnerLedger {
+    /// Its name on the page and in a press.
+    pub fn kind(self) -> &'static str { match self { Self::Decisions => "decision", Self::Asks => "ask" } }
+
+    pub fn of_kind(kind: &str) -> Option<Self> { [Self::Decisions, Self::Asks].into_iter().find(|l| l.kind() == kind) }
+}
+
+/// What he presses on a card that waits for him: it is over, with his words if he wrote any, or it comes back later.
+#[derive(Clone, Copy, Debug)]
+pub enum Press<'a> {
+    Done(&'a str),
+    /// His own words for an ask: they go to the seat that asked and the ask closes with them. A decision card takes them
+    /// as a verdict instead.
+    Answer(&'a str),
+    /// `until` is when it waits for him again; `back` says that in his own clock.
+    NotNow { until: i64, back: &'a str },
+}
+
+/// The seat to tell about an ask: the one that filed it (`seat`), else a `source` that is a seat's own name. A task id,
+/// a quote's stamp and `cli` name none.
+pub fn asker_of(row: &Row) -> Option<String> {
+    ["seat", "source"].into_iter().filter_map(|k| canonical(row.get(k)?.as_str()?).ok()).find(|name| name != "cli")
+}
+
+/// The member a row of either ledger carries once he pressed Not now.
+const PUT_OFF: &str = "put_off";
+
+/// When a row he put off waits for him again, while that is still ahead.
+pub fn back_at(row: &Row) -> Option<i64> {
+    row.get(PUT_OFF)?.get("until")?.as_i64().filter(|until| *until as f64 > now())
+}
+
+fn put_off_row(mut row: Row, until: i64, door: &str) -> Result<Row, Refused> {
+    if back_at(&row) == Some(until) { return Err(same(&format!("card {}", sk(&row, "id")), "put off until then")); }
+    let ts = now_ts();
+    row.insert("last_updated".into(), json!(ts));
+    row.insert(PUT_OFF.into(), json!({"by": OWNER, "door": door, "ts": ts, "until": until}));
+    Ok(row)
 }
 
 fn arr_of(r: &Row, key: &str) -> Vec<Value> {
@@ -865,12 +865,16 @@ impl Book {
         Err(unreadable(&path, fault))
     }
 
-    pub fn lock(&mut self) -> Option<LockGuard> {
+    pub fn lock(&mut self) -> Result<LockGuard, String> {
         if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return None;
+            return Err(format!("{} is a symlink, and the ledger must be a file", self.path.display()));
         }
         // The web fold's existing-card arms then do their bounded read under this lock.
-        chain::lock(&self.path, Instant::now() + self.bounds.lock_wait, self.bounds.lock_poll).ok()
+        chain::lock(&self.path, Instant::now() + self.bounds.lock_wait, self.bounds.lock_poll).map_err(|e| {
+            let mut file = self.path.clone().into_os_string();
+            file.push(".lock");
+            lock_refusal(Path::new(&file), &e, "another writer holds its lock")
+        })
     }
 
     /// Append one whole row. The seat fold catches up eagerly; the web fold catches up at its next bounded read.
@@ -880,11 +884,9 @@ impl Book {
         written && (self.web_read_bytes.is_some() || self.read().is_ok())
     }
 
-    pub fn append_locked(&mut self, row: &Row) -> bool {
-        match self.lock() {
-            Some(_held) => self.append(row),
-            None => false,
-        }
+    pub fn append_locked(&mut self, row: &Row) -> Result<(), String> {
+        let _held = self.lock()?;
+        if self.append(row) { Ok(()) } else { Err("the row could not be written, or not read back".into()) }
     }
 }
 
@@ -905,6 +907,14 @@ pub trait Chat: Send + Sync {
     }
     /// Dispatches are verified machine rows, never a plain DM using a subsystem name.
     fn dispatch_notice(&self, _to: &str, _text: &str, _key: &str) -> Result<(), String> {
+        Err(NO_CHAT.into())
+    }
+    /// Close dispatch ask `id` for `seat`, whose recorded verdict on `tip` answered it.
+    fn close_ask(&self, _seat: &str, _id: &str, _tip: &str) -> Result<(), String> {
+        Err(NO_CHAT.into())
+    }
+    /// Post one keyed, signed `ask-close` state-change notice to the asking seat's DM lane.
+    fn ask_state_notice(&self, _change: &crate::ackop::AskStateChange<'_>) -> Result<bool, String> {
         Err(NO_CHAT.into())
     }
     fn dm_present(&self, to: &str, id: &str) -> Option<bool>;
@@ -973,6 +983,21 @@ impl Chat for StoreChat {
             .map(drop).map_err(|e| e.to_string())
     }
 
+    /// `fleet chat ack ID done --sha TIP` as `seat`: the one ack door, so the ask stops counting as owed everywhere at once.
+    fn close_ask(&self, seat: &str, id: &str, tip: &str) -> Result<(), String> {
+        let store = self.store();
+        // The ack's evidence is a sha of at most 40 hex; a dispatch may name a 64-hex tip.
+        let sha = tip.get(..40).unwrap_or(tip).to_owned();
+        let args = [id.to_owned(), "done".to_owned(), "--sha".to_owned(), sha];
+        let (_, notes, rc) = crate::ackop::Acker { store: &store, settings: &store.settings() }.render(&args, seat, None, None);
+        if rc == 0 { Ok(()) } else { Err(notes.join("; ")) }
+    }
+
+    fn ask_state_notice(&self, change: &crate::ackop::AskStateChange<'_>) -> Result<bool, String> {
+        let store = self.store();
+        crate::ackop::tell_ask_state(&store, change, None)
+    }
+
     fn dm_present(&self, to: &str, id: &str) -> Option<bool> {
         if to.is_empty() || id.is_empty() {
             return Some(false);
@@ -981,10 +1006,14 @@ impl Chat for StoreChat {
         let Ok(target) = store.resolve_dm_target(&crate::store::dm_room(to)) else {
             return None;
         };
-        // An oversized DM room (past `chat.rows_hold_bytes`) streams whole on every `read_checked`; the presence answer
-        // is held by the lane file's settled stamp (2 s racy-clean), so a warm `/home` draw pays one stat per
-        // delivered card, never the room's bytes. A change to the file moves its stamp and the answer is re-read.
         let path = store.room_path(&target);
+        // Fail closed on symlinks or non-regular files (matching `read_checked`'s `open_no_follow`).
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_file() => {}
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+            Err(_) => return None,
+        }
         let pre = crate::statkey::settled(&path);
         let key = |stamp: crate::statkey::Stamp| (path.clone(), stamp, id.to_owned());
         if let Some(stamp) = pre {
@@ -992,14 +1021,23 @@ impl Chat for StoreChat {
                 return Some(present);
             }
         }
-        let checked = read_checked(&store, &target);
-        if checked.fault.is_some() {
-            return None;
-        }
-        let present = !checked.matching(id).is_empty();
+        let tids = std::collections::BTreeSet::from([id.to_owned()]);
+        let present = match crate::rowindex::scan_room(&store, &target, &tids, &[]) {
+            crate::rowindex::RoomScan::Covered { found, fault } => {
+                if fault.is_some() {
+                    return None;
+                }
+                !found.is_empty()
+            }
+            crate::rowindex::RoomScan::Suspect => {
+                let checked = read_checked(&store, &target);
+                if checked.fault.is_some() {
+                    return None;
+                }
+                !checked.matching(id).is_empty()
+            }
+        };
         if let Some(one) = pre {
-            // Only an answer read from a settled lane is held: the read and the check are separated by the lane's
-            // full read, so a second stat must still match, and a lane written inside the racy window re-reads.
             if crate::statkey::settled(&path) == Some(one) {
                 if let Ok(mut held) = dm_present_hold().lock() {
                     if held.len() >= DM_PRESENT_CACHE_MAX {
@@ -1094,6 +1132,10 @@ pub struct Cards {
     pub citations: bool,
     /// `owner_asks.update_due_h`: the hours a citer has to follow a close.
     pub citation_due_h: u64,
+    /// `asks.refuse_pasted_command` and `asks.needs_command_words`: whether a seat's card that hands the owner a command to
+    /// paste is refused, and the words that name one (None: the shipped ones).
+    refuse_commands: bool,
+    command_words: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for Cards {
@@ -1111,7 +1153,32 @@ impl Cards {
             max_options: MAX_OPTIONS,
             citations: true,
             citation_due_h: 24,
+            refuse_commands: true,
+            command_words: None,
         }
+    }
+
+    /// The fleet's own settings for [`Self::pasted_command`].
+    pub fn set_command_words(&mut self, refuse: bool, words: &[String]) {
+        self.refuse_commands = refuse;
+        self.command_words = Some(words.to_vec());
+    }
+
+    /// Why a seat's card may not be written: its title, body or an option hands the owner a command to paste. The card
+    /// writers ask it themselves; a door asks first only when it writes something else before its card.
+    pub fn pasted_command<'a>(&self, title: &str, context: &str, options: &'a [Value]) -> Option<String> {
+        static SHIPPED: OnceLock<Vec<String>> = OnceLock::new();
+        let words = self.command_words.as_deref().unwrap_or_else(|| {
+            SHIPPED.get_or_init(|| {
+                let row = shipped_fleet_catalog().and_then(|keys| keys.get("asks.needs_command_words"));
+                let words = row.and_then(|r| r.get("default")).and_then(Value::as_array).into_iter().flatten();
+                words.filter_map(Value::as_str).map(str::to_owned).collect()
+            })
+        });
+        let half = |o: &'a Value, key: &str| o.get(key).and_then(Value::as_str).unwrap_or_default();
+        let options: Vec<(&str, &str)> = options.iter().map(|o| (half(o, "label"), half(o, "consequence"))).collect();
+        (self.refuse_commands && Reader(words).card(title, context, &options))
+            .then(|| format!("REFUSED — {RIGHT_WAY} A card says what each choice leads to; the agent runs what he picks."))
     }
 
     pub fn set_owner_names<I: IntoIterator<Item = String>>(&mut self, names: I) {
@@ -1141,7 +1208,7 @@ impl Cards {
 
     pub fn waiting_on_him(&mut self) -> usize {
         let _ = self.book.read();
-        self.book.rows.values().filter(|r| s(r, "status") == "open" && !filed_by_owner(r)).count()
+        self.book.rows.values().filter(|r| s(r, "status") == "open" && !filed_by_owner(r) && back_at(r).is_none()).count()
     }
 
     fn locked<T>(
@@ -1151,9 +1218,8 @@ impl Cards {
         write: impl FnOnce(&mut Cards, Row) -> Result<T, Refused>,
     ) -> Result<T, Refused> {
         let path = self.book.path();
-        let Some(_held) = self.book.lock() else {
-            return Err(Refused::No(format!("ledger unwritable ({path}) — {what} NOT recorded")));
-        };
+        let _held = self.book.lock()
+            .map_err(|why| Refused::No(format!("ledger unwritable ({path}) — {what} NOT recorded: {why}")))?;
         self.book.read().map_err(|why| {
             let text = format!("decision ledger unavailable: {why}");
             if self.book.web_read_bytes.is_some() { Refused::Unavailable(text) } else { Refused::No(text) }
@@ -1207,7 +1273,7 @@ impl Cards {
         if self.is_owner(asker) {
             return Err(format!("asker {} is one of the owner's own names — the asker is the SEAT the verdict returns to; filed under his name, the card would announce itself in his voice and DM his ruling back to himself", repr(asker)));
         }
-        if let Some(why) = grant_error(&options) {
+        if let Some(why) = grant_error(&options).or_else(|| self.pasted_command(&title, context, &options)) {
             return Err(why);
         }
         let options = if options.is_empty() { default_options() } else { options };
@@ -1219,9 +1285,8 @@ impl Cards {
             "owner_pushed_ts": null, "delivered_ref": null, "last_updated": ts, "rev": 1, "revisions": [], "rev_ts": ts,
             "answering_comment_ts": null, CLAIM: null,
         }));
-        if !self.book.append_locked(&row) {
-            return Err(format!("ledger unwritable ({}) — card NOT recorded", self.book.path()));
-        }
+        self.book.append_locked(&row)
+            .map_err(|why| format!("ledger unwritable ({}) — card NOT recorded: {why}", self.book.path()))?;
         Ok(row)
     }
 
@@ -1260,9 +1325,8 @@ impl Cards {
             "status": "open", "verdict": null, "comments": [], "owner_pushed_ts": ts, CLAIM: null, "delivered_ref": null,
             "last_updated": ts, "rev": 1, "revisions": [], "rev_ts": ts, "answering_comment_ts": null,
         }));
-        if !self.book.append_locked(&row) {
-            return Err(format!("ledger unwritable ({}) — card NOT recorded", self.book.path()));
-        }
+        self.book.append_locked(&row)
+            .map_err(|why| format!("ledger unwritable ({}) — card NOT recorded: {why}", self.book.path()))?;
         let problem = chat.dm(to, &request_text(&row), &owner).err().map(|e| {
             format!("the card is on the ledger, but telling {to} failed: {e} — it reads it at its next inbox (fleet decide show {})", s(&row, "id"))
         });
@@ -1540,7 +1604,8 @@ impl Cards {
         if door && options.iter().any(|o| o.get("authorize").is_some_and(Value::is_object)) {
             return Err(Refused::No("a request card the owner files to a seat carries no typed grant: a seat's answer mints nothing (typed grants on cards are owner-deferred). Nothing was recorded".into()));
         }
-        if let Some(why) = grant_error(&options) {
+        let pasted = || self.pasted_command(title, context, &options).filter(|_| !door);
+        if let Some(why) = grant_error(&options).or_else(pasted) {
             return Err(Refused::No(why));
         }
         let row = self.locked(rid, "revision", |cards, r| {
@@ -1719,6 +1784,89 @@ impl Cards {
         Ok((row, problem))
     }
 
+    /// His press on a card that waits for him, in the ledger the card names. The two ledgers mint their ids apart, so one id
+    /// may stand in both: a caller that names no ledger is refused then, and never closes the other one. A press that changes
+    /// nothing writes nothing and tells nobody.
+    pub fn press(&mut self, asks: &mut Book, chat: &dyn Chat, ledger: Option<OwnerLedger>, rid: &str, press: Press<'_>, by: By<'_>) -> Result<(Row, Option<String>), Refused> {
+        let (_, door) = self.require_owner_door(by, "close or put off a card", &format!("press on card {rid}"), &dismiss_door())?;
+        let ledger = match ledger {
+            Some(named) => named,
+            None => {
+                asks.read().map_err(|why| Refused::Unavailable(format!("owner-ask ledger unavailable: {why}")))?;
+                self.book.read().map_err(|why| Refused::Unavailable(format!("decision ledger unavailable: {why}")))?;
+                match (asks.rows.contains_key(rid), self.book.rows.contains_key(rid)) {
+                    (true, true) => return Err(Refused::No(format!("{rid} is a decision card and an ask: name its kind. Nothing was recorded"))),
+                    (true, false) => OwnerLedger::Asks,
+                    (false, _) => OwnerLedger::Decisions,
+                }
+            }
+        };
+        match (ledger, press) {
+            (OwnerLedger::Asks, press) => self.press_ask(asks, chat, rid, press, &door),
+            (OwnerLedger::Decisions, Press::Done(words)) => self.dismiss(chat, rid, if words.trim().is_empty() { "pressed Done" } else { words }, by),
+            (OwnerLedger::Decisions, Press::NotNow { until, back }) => self.put_off(chat, rid, until, back, &door),
+            (OwnerLedger::Decisions, Press::Answer(_)) => Err(Refused::No(format!("card {rid} takes his words as its verdict. Nothing was recorded"))),
+        }
+    }
+
+    fn put_off(&mut self, chat: &dyn Chat, rid: &str, until: i64, back: &str, door: &str) -> Result<(Row, Option<String>), Refused> {
+        let row = self.locked(rid, "Not now", |cards, r| {
+            if filed_by_owner(&r) || s(&r, "status") != "open" {
+                return Err(closed_refusal(&r).unwrap_or_else(|| Refused::No(format!("card {rid} does not wait for the owner. Nothing was recorded"))));
+            }
+            let row = put_off_row(r, until, door)?;
+            cards.put(&row, "Not now")?;
+            Ok(row)
+        })?;
+        let note = format!("[decision {rid}] the owner pressed Not now on {}: it stays open and comes back to him {back}", repr(&sk(&row, "title")));
+        let problem = self.tell(chat, &sk(&row, "asker"), &note);
+        Ok((row, problem))
+    }
+
+    fn press_ask(&self, asks: &mut Book, chat: &dyn Chat, rid: &str, press: Press<'_>, door: &str) -> Result<(Row, Option<String>), Refused> {
+        let unwritable = |path: String| Refused::No(format!("ledger unwritable ({path}), so the press was NOT recorded"));
+        let _held = asks.lock().map_err(unwritable)?;
+        asks.read().map_err(|why| Refused::Unavailable(format!("owner-ask ledger unavailable: {why}")))?;
+        let Some(r) = asks.rows.get(rid).cloned() else { return Err(Refused::No(format!("no such ask: {rid}"))) };
+        if s(&r, "status") != "open" { return Err(same(&format!("ask {rid}"), "closed")); }
+        let told = asker_of(&r);
+        let (row, did) = match press {
+            Press::Answer(words) => {
+                let words = words.trim();
+                if words.is_empty() { return Err(Refused::No("write your answer first. Nothing was recorded".into())); }
+                if told.is_none() { return Err(Refused::No(format!("no agent's name is on ask {rid}, so nobody would get your answer. Say it in Chat. Nothing was recorded"))); }
+                let mut row = r;
+                row.insert("status".into(), json!("reported"));
+                row.insert("done_ref".into(), json!(format!("the owner answered ({door}): {words}")));
+                row.insert("report_ref".into(), json!(format!("his own press ({door})")));
+                row.insert("last_updated".into(), json!(now_ts()));
+                (row, format!("Send. His answer: {words}\nIt is closed. Your ask"))
+            }
+            Press::Done(words) => {
+                let (mut row, words) = (r, collapse(words));
+                let said = if words.is_empty() { String::new() } else { format!(": {words}") };
+                // He closed it himself, so nobody owes him a report of it.
+                row.insert("status".into(), json!("reported"));
+                row.insert("done_ref".into(), json!(format!("the owner pressed Done ({door}){said}")));
+                row.insert("report_ref".into(), json!(format!("his own press ({door})")));
+                row.insert("last_updated".into(), json!(now_ts()));
+                (row, format!("Done{said}. It is closed"))
+            }
+            Press::NotNow { until, back } => (put_off_row(r, until, door)?, format!("Not now. It stays open and comes back to him {back}")),
+        };
+        if !asks.append(&row) { return Err(unwritable(asks.path())); }
+        let what = match sk(&row, "do") { what if what.is_empty() => sk(&row, "ask"), what => what };
+        let note = format!("[ask {rid}] the owner pressed {did}: {}", repr(&first_chars(&collapse(&what), 160)));
+        let problem = told.and_then(|to| self.tell(chat, &to, &note));
+        Ok((row, problem))
+    }
+
+    /// One line to the seat that asked. A row no seat wrote (a machine's, a quote's) has nobody to tell.
+    fn tell(&self, chat: &dyn Chat, to: &str, note: &str) -> Option<String> {
+        let to = canonical(to).ok()?;
+        chat.dm(&to, note, &self.owner_name()).err().map(|e| format!("recorded, but telling {to} failed: {e}"))
+    }
+
     pub fn answer(
         &mut self,
         chat: &dyn Chat,
@@ -1779,6 +1927,14 @@ impl Cards {
     }
 
     pub fn web_queue(&mut self, chat: &dyn Chat) -> Value {
+        self.web_queue_inner(Some(chat))
+    }
+
+    pub fn open_queue(&mut self) -> Value {
+        self.web_queue_inner(None)
+    }
+
+    fn web_queue_inner(&mut self, chat: Option<&dyn Chat>) -> Value {
         if let Err(why) = self.book.read() {
             return json!({"unavailable": true, "why": why});
         }
@@ -1787,19 +1943,28 @@ impl Cards {
         let mut sent: Vec<&Row> = Vec::new();
         for r in self.book.rows.values() {
             if filed_by_owner(r) {
-                requests.push(r);
+                if chat.is_some() {
+                    requests.push(r);
+                }
                 continue;
             }
             if matches!(s(r, "status"), WITHDRAWN | DISMISSED) {
-                closed.push(r);
+                if chat.is_some() {
+                    closed.push(r);
+                }
                 continue;
             }
             let delivered = s(r, "status") == "delivered";
-            let lost = delivered && decision_recent(r, now) && chat.dm_present(&sk(r, "asker"), &sk(r, "delivered_ref")) == Some(false);
-            if !delivered || lost {
-                rows.push((r, lost));
-            } else if decision_recent(r, now) {
-                sent.push(r);
+            if delivered {
+                let Some(chat) = chat else { continue };
+                let lost = decision_recent(r, now) && chat.dm_present(&sk(r, "asker"), &sk(r, "delivered_ref")) == Some(false);
+                if lost {
+                    rows.push((r, true));
+                } else if decision_recent(r, now) {
+                    sent.push(r);
+                }
+            } else {
+                rows.push((r, false));
             }
         }
         rows.sort_by_key(|(r, _)| (sk(r, "ts"), sk(r, "id")));
@@ -1832,6 +1997,7 @@ impl Cards {
                     "dm_lost": lost, "rev": rev(r), "revised_after_comment": truthy(r.get("answering_comment_ts")),
                 });
                 if !everyday_card(r) { entry["device_required"] = json!(true); }
+                if let Some(at) = back_at(r) { entry["back_at"] = json!(at); }
                 entry
             })
             .collect();
@@ -1868,7 +2034,7 @@ impl Cards {
                     "choice": sk(&v, "choice"), "label": sk(&v, "label"), "comment": sk(&v, "comment")})
             })
             .collect();
-        let open = entries.iter().filter(|e| e["status"] == "open").count();
+        let open = entries.iter().filter(|e| e["status"] == "open" && e["back_at"].is_null()).count();
         let undelivered = entries.iter().filter(|e| e["status"] == "decided" || e["dm_lost"] == true).count();
         let asked_n = asked.iter().filter(|e| e["status"] == "open").count();
         json!({"entries": entries, "requests": asked, "closed": recent, "sent": sent,
@@ -2068,7 +2234,7 @@ mod tests {
     #[test]
     fn a_split_keeps_the_rest_whole() {
         assert_eq!(split5("authorize settings set k [1, 2]"), vec!["authorize", "settings", "set", "k", "[1, 2]"]);
-        assert_eq!(splitlines("a\r\nb\rc\n"), vec!["a", "b", "c"]);
+        assert_eq!(fleetd_infra::attribution::py_splitlines("a\r\nb\rc\n"), vec!["a", "b", "c"]);
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -2079,6 +2245,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("owner-cards-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn deliver_decision(cards: &mut Cards, chat: &StoreChat, title: &str, asker: &str) -> String {
+        let filed = cards
+            .file_decision(title, "Need review.", default_options(), asker, Vec::new(), None)
+            .unwrap();
+        let rid = s(&filed, "id").to_owned();
+        cards.decide(&rid, "approve", "go", By::Owner("web"), Some(1)).unwrap();
+        let (done, unchanged) = cards.deliver(chat, &rid).unwrap();
+        assert!(!unchanged);
+        s(&done, "delivered_ref").to_owned()
     }
 
     #[test]
@@ -2098,14 +2275,8 @@ mod tests {
 
         // Delivered card must leave web_queue immediately (not dm_lost) and deliver() must be re-entrant.
         let mut cards = Cards::new(root.join(DECISIONS_LEDGER), Bounds::default());
-        let filed = cards
-            .file_decision("Ship cure?", "Need review.", default_options(), "seat-neon", Vec::new(), None)
-            .unwrap();
-        let rid = s(&filed, "id").to_owned();
-        cards.decide(&rid, "approve", "go", By::Owner("web"), Some(1)).unwrap();
-        let (first, unchanged_first) = cards.deliver(&chat, &rid).unwrap();
-        assert!(!unchanged_first);
-        let first_dm = s(&first, "delivered_ref").to_owned();
+        let first_dm = deliver_decision(&mut cards, &chat, "Ship cure?", "seat-neon");
+        let rid = cards.book.rows.keys().next().unwrap().clone();
         let q = cards.web_queue(&chat);
         assert_eq!(q["entries"].as_array().map(Vec::len), Some(0), "delivered card falsely marked dm_lost: {q}");
         assert_eq!(q["counts"]["undelivered"], 0, "delivered card falsely counted undelivered: {q}");
@@ -2130,6 +2301,115 @@ mod tests {
             None,
             "redirect loop must fail closed as UNKNOWN (None), never Some(false)"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn web_queue_and_dm_present_use_incremental_rowindex_not_full_dm_rescan() {
+        use std::io::Write as _;
+        let root = temp_dir("dm-present-rchar");
+        let chat_dir = root.join("chat");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        // Bound `chat.rows_hold_bytes` below the DM lane's size to reproduce live hub pressure where `rows::HOLD`
+        // cannot pin the full parsed JSON rows of oversized DM lanes.
+        std::fs::write(root.join("settings.json"), json!({"chat.rows_hold_bytes": 524_288}).to_string()).unwrap();
+        let chat = StoreChat::new(&chat_dir, &root).with_settings_root(&root);
+        let store = ChatStore::new(&chat_dir, &root).with_settings_root(&root);
+
+        // Seed 25 delivered decision cards to `seat-meta` + 1 open card.
+        let mut cards = Cards::new(root.join(DECISIONS_LEDGER), Bounds::default());
+        let mut delivered_dms = Vec::new();
+        for i in 0..25 {
+            delivered_dms.push(deliver_decision(&mut cards, &chat, &format!("Ship cure {i}?"), "seat-meta"));
+        }
+        let _open = cards
+            .file_decision("Still waiting?", "Open card.", default_options(), "seat-meta", Vec::new(), None)
+            .unwrap();
+
+        // Pad `seat-meta`'s DM lane past `chat.rows_hold_bytes` (~2.3 MiB).
+        let lane = crate::store::dm_room("seat-meta");
+        let lane_path = store.room_path(&lane);
+        let pad = "p".repeat(1024);
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&lane_path).unwrap();
+            for j in 0..2200 {
+                writeln!(
+                    f,
+                    "{}",
+                    json!({"id": format!("pad-{j:04}"), "from": "peer", "ts": "2026-12-23T00:00:00Z", "text": &pad})
+                )
+                .unwrap();
+            }
+        }
+        let lane_size = std::fs::metadata(&lane_path).unwrap().len();
+        assert!(lane_size > 2_200_000, "DM lane fixture must exceed 2 MiB, got {lane_size}");
+
+        // Cold pass warms the index/caches.
+        let q0 = cards.web_queue(&chat);
+        assert_eq!(q0["entries"].as_array().map(Vec::len), Some(1), "only the 1 open card should be in entries");
+        assert_eq!(q0["counts"]["undelivered"], 0);
+
+        // Append 1 new DM row (~200 B) so the lane's stat stamp changes, just like live DM traffic.
+        let fresh_id = chat.dm("seat-meta", "one more ping", "owner").unwrap();
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        let q1 = cards.web_queue(&chat);
+        let r1 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        let warm_rchar = r1.saturating_sub(r0);
+        eprintln!("TASK14093_DM_PRESENT: lane_size={lane_size} B, warm_web_queue_rchar={warm_rchar} B");
+
+        assert_eq!(q1["entries"].as_array().map(Vec::len), Some(1));
+        assert_eq!(q1["counts"]["undelivered"], 0);
+        assert_eq!(chat.dm_present("seat-meta", &fresh_id), Some(true));
+        assert_eq!(chat.dm_present("seat-meta", "no-such-id"), Some(false));
+        assert!(
+            warm_rchar < 512 * 1024,
+            "web_queue over 25 delivered cards after 1 DM append on a {lane_size} B DM lane read {warm_rchar} B (expected < 512 KiB)"
+        );
+
+        // `open_queue()` skips all delivered DM checks and returns the same open entry + count with ~0 B read.
+        let or0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        let qo = cards.open_queue();
+        let or1 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        assert_eq!(qo["entries"], q1["entries"]);
+        assert_eq!(qo["counts"]["open"], q1["counts"]["open"]);
+        assert!(
+            or1.saturating_sub(or0) < 16 * 1024,
+            "open_queue() must not read DM lanes, read {} B",
+            or1.saturating_sub(or0)
+        );
+
+        // Atomic replace dropping the first delivered DM row must invalidate immediately and report dm_lost.
+        let dropped = &delivered_dms[0];
+        let kept_lines: String = std::fs::read_to_string(&lane_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.contains(dropped.as_str()))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let tmp_lane = lane_path.with_extension("jsonl.new");
+        std::fs::write(&tmp_lane, kept_lines).unwrap();
+        std::fs::rename(&tmp_lane, &lane_path).unwrap();
+        assert_eq!(chat.dm_present("seat-meta", dropped), Some(false), "dropped DM must read Some(false) after atomic replace");
+        assert_eq!(chat.dm_present("seat-meta", &delivered_dms[1]), Some(true), "retained DM must still read Some(true)");
+        let q2 = cards.web_queue(&chat);
+        assert_eq!(q2["counts"]["undelivered"], 1, "dropped DM must surface as undelivered/dm_lost");
+
+        // Torn line in DM lane must fail closed (None), never Some(false).
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&lane_path).unwrap();
+            writeln!(f, "{{not-valid-json").unwrap();
+        }
+        assert_eq!(chat.dm_present("seat-meta", dropped), None, "torn DM lane must fail closed as None");
+
+        // Symlink replacement of DM lane must fail closed (None).
+        let decoy = root.join("decoy-dm.jsonl");
+        std::fs::write(&decoy, format!("{}\n", json!({"id": dropped, "from": "owner", "text": "ok"}))).unwrap();
+        std::fs::remove_file(&lane_path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &lane_path).unwrap();
+        assert_eq!(chat.dm_present("seat-meta", dropped), None, "symlinked DM lane must fail closed as None");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2609,9 +2889,9 @@ mod tests {
         let mut earlier_delivered = earlier.clone();
         earlier_delivered.insert("status".into(), json!("delivered"));
 
-        assert!(cards.book.append_locked(&earlier));
-        assert!(cards.book.append_locked(&later));
-        assert!(cards.book.append_locked(&earlier_delivered));
+        cards.book.append_locked(&earlier).unwrap();
+        cards.book.append_locked(&later).unwrap();
+        cards.book.append_locked(&earlier_delivered).unwrap();
 
         // Verify both incremental read and a cold reopen agree on the newer verdict's words.
         let want: BTreeSet<String> = [word_first.to_owned(), word_second.to_owned()].into_iter().collect();

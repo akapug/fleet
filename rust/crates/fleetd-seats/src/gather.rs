@@ -26,7 +26,7 @@ type PaneLists = BTreeMap<Option<String>, Result<Vec<Pane>, String>>;
 /// Per-walk pane tail memo keyed by `(host, handle, lines)`, recording whether the cached read was fresh.
 type PaneTails = BTreeMap<(Option<String>, String, usize), (bool, Result<String, String>)>;
 /// Per-walk `.state/beacons` directory index grouped by lowercased seat name.
-pub(crate) type BeaconIndex = Result<BTreeMap<String, Vec<PathBuf>>, String>;
+pub type BeaconIndex = Result<BTreeMap<String, Vec<PathBuf>>, String>;
 
 /// state.py `LOST_TAIL_LINES`: how many of a pane's last non-empty lines hold its CLI's live status.
 const LOST_TAIL_LINES: usize = 12;
@@ -219,6 +219,18 @@ impl<'a> Gatherer<'a> {
                 }
             } else {
                 self.live_facts(seat, rec, typed.as_ref(), row, &mut f, &mut det);
+                // Same folder_gone check as SeatsDuty::read_saved (duty/observations.rs): a stopped local seat whose
+                // worktree is gone is refused by every start, so the console's walk never calls it wakeable either.
+                if f.program == Fact::word(state::NOT_RUNNING) && remote_node(rec).is_none() {
+                    if let Some(why) = rec
+                        .and_then(|r| r.get("worktree"))
+                        .and_then(Value::as_str)
+                        .filter(|w| !w.is_empty())
+                        .and_then(|w| crate::duty::folder_gone(seat, Path::new(w)))
+                    {
+                        det.insert("folder".to_owned(), why);
+                    }
+                }
             }
         }
         set("expected", &mut f.expected, self.expected(seat, row), &mut det);
@@ -227,6 +239,9 @@ impl<'a> Gatherer<'a> {
         }
         det.retain(|_, why| !why.is_empty());
         f.details = det;
+        crate::duty::elsewhere(&mut f, self.inst.settings.get(crate::duty::GUEST_SESSIONS_KEY).ok(), &[seat], now, || {
+            self.inst.chat.last_seen(seat, row.unwrap_or(&Rows::new()))
+        });
         f
     }
 
@@ -396,7 +411,7 @@ impl<'a> Gatherer<'a> {
         // A hookless seat's pane keeps its spinner after the process is gone. The recorded
         // process (pid and start time) decides before the pane is allowed to.
         if let Some(answer) = self.hookless_process(rec, mine) {
-            return answer;
+            return self.never_gone_unproven(seat, census, answer);
         }
         let census = match census {
             Ok(census) => *census,
@@ -432,10 +447,19 @@ impl<'a> Gatherer<'a> {
             claimed: self.roster.as_ref().ok().map(|_| &self.claimed),
             vendor_names: rec.map(crate::census::vendor_names).unwrap_or_default(),
         });
-        match verdict {
+        let answer = match verdict {
             Liveness::Running { why } => (Fact::word(state::RUNNING), Some(why)),
             Liveness::NotRunning { why } => (Fact::word(state::NOT_RUNNING), Some(why)),
             Liveness::Unknown { why } => (Fact::Unknown, Some(why)),
+        };
+        self.never_gone_unproven(seat, &Ok(census), answer)
+    }
+
+    /// A seat whose process set the census could not prove ([`Census::names_unproven`]) is UNKNOWN where it would read gone.
+    fn never_gone_unproven(&self, seat: &str, census: &Result<&Census, String>, answer: Pair) -> Pair {
+        match census.as_ref().ok().and_then(|c| c.names_unproven.get(seat)) {
+            Some(why) if is_word(&answer.0, state::NOT_RUNNING) => (Fact::Unknown, Some(why.clone())),
+            _ => answer,
         }
     }
 
@@ -460,9 +484,10 @@ impl<'a> Gatherer<'a> {
     /// The recorded process of a hookless seat, before any pane frame is believed.
     ///
     /// `None` — the pid is alive and its start time is the one recorded, or no pid is recorded and the
-    /// census holds no main process of the seat's own, so the ordinary rule judges. No recorded pid with
-    /// the seat's own main process in the census is Running on that row. Anything else is the answer:
-    /// gone, a different process, or a stat that would not read.
+    /// census holds no main process of the seat's own, so the ordinary rule judges. No recorded pid, or a stale one
+    /// (gone, or another process now), with the seat's own main process in the census is Running on that row: the
+    /// record did not follow a relaunch, as [`turn_alive`] reads it. Anything else is the answer: gone, a different
+    /// process, or a stat that would not read.
     fn hookless_process(&self, rec: Option<&Rows>, mine: &[&Row]) -> Option<Pair> {
         // A node seat's pid lives on its node; this box's /proc proves nothing about it.
         if !hookless_seat(rec) || remote_node(rec).is_some() {
@@ -470,12 +495,13 @@ impl<'a> Gatherer<'a> {
         }
         let rec = rec?;
         let pid = rec.get("session_pid").filter(|v| !v.is_boolean()).and_then(Value::as_i64).filter(|p| *p > 0);
+        let own = |record_says: String| mine.iter().find(|row| !row.child && !row.headless).map(|row| (
+            Fact::word(state::RUNNING),
+            Some(format!("{record_says}, and the census holds this seat's own main process (pid {})", row.pid)),
+        ));
         let Some(pid) = pid else {
-            if let Some(row) = mine.iter().find(|row| !row.child && !row.headless) {
-                return Some((
-                    Fact::word(state::RUNNING),
-                    Some(format!("no session_pid is recorded, and the census holds this seat's own main process (pid {})", row.pid)),
-                ));
+            if let Some(running) = own("no session_pid is recorded".to_owned()) {
+                return Some(running);
             }
             // Else the ordinary rule judges (its own window in the census, a session holder, the vendor proof), and its
             // pane counts only when the host names an agent running in it (`program`), never its frame alone.
@@ -483,10 +509,10 @@ impl<'a> Gatherer<'a> {
         };
         let ident = rec.get("session_pid_identity").and_then(Value::as_str).unwrap_or("");
         match self.inst.stat.stat(pid) {
-            lifecycle::StatRead::Gone => Some((
+            lifecycle::StatRead::Gone => own(format!("its recorded process {pid} is gone")).or_else(|| Some((
                 Fact::word(state::NOT_RUNNING),
                 Some(format!("its recorded process {pid} is gone")),
-            )),
+            ))),
             lifecycle::StatRead::Unread => Some((
                 Fact::Unknown,
                 Some(format!("its recorded process {pid}'s stat would not read, which proves nothing about it")),
@@ -500,10 +526,8 @@ impl<'a> Gatherer<'a> {
                 if ident == got {
                     None
                 } else {
-                    Some((
-                        Fact::word(state::NOT_RUNNING),
-                        Some(format!("its recorded process {pid} is {got}, not {ident}, so this pid is a different process")),
-                    ))
+                    let why = format!("its recorded process {pid} is {got}, not {ident}, so this pid is a different process");
+                    own(why.clone()).or(Some((Fact::word(state::NOT_RUNNING), Some(why))))
                 }
             }
         }
@@ -605,12 +629,7 @@ impl<'a> Gatherer<'a> {
             let dir = self.inst.global_dir.join(".state").join("beacons");
             *self.beacons.borrow_mut() = Some(index_beacons(&dir));
         }
-        let guard = self.beacons.borrow();
-        let index = guard.as_ref().expect("beacons initialized").as_ref().map_err(String::clone)?;
-        let Some(paths) = index.get(&seat.to_lowercase()) else {
-            return Ok(None);
-        };
-        Ok(rearm_gap_paths(paths, self.inst.now, bound))
+        rearm_gap(self.beacons.borrow().as_ref().expect("beacons initialized"), seat, self.inst.now, bound)
     }
 }
 
@@ -750,6 +769,10 @@ impl LiveReads<'_> {
                     // A full-screen CLI that waits for a person writes nothing either: an old frame is no proof of a turn
                     // where the screen itself says none is under way.
                     if q >= stale && !self.no_turn_on_screen(rec, pane) {
+                        // A live tool call or a fresh model call is a turn whatever the frame's age: a long build draws nothing.
+                        if let Some(working) = self.pane_working(rec, pane, false) {
+                            return (Fact::word(state::TURN_MID), Some(format!("{quiet}, but {working}")));
+                        }
                         return (Fact::Unknown, Some(format!(
                             "its pane has shown nothing new for {} (seats.frame_stale_s {})",
                             age(q),
@@ -933,7 +956,7 @@ impl LiveReads<'_> {
         }
         let lines = self.settings.count(keys::PANE_TAIL_LINES).ok()? as usize;
         let tail = self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, false).ok()?;
-        crate::cliprompt::at_idle_prompt(&tail, &markers).map(|hit| crate::cliprompt::idle(&hit))
+        crate::cliprompt::at_idle_prompt(&tail, &markers, &crate::cliprompt::chrome(self.settings)).map(|hit| crate::cliprompt::idle(&hit))
     }
 
     /// Whether a local pane's last rows show its CLI's input box with no turn under way (crate::recipe `Family::no_turn`).
@@ -943,7 +966,7 @@ impl LiveReads<'_> {
         let Some(word) = recipe::program_row(rec).and_then(|f| f.no_turn).filter(|_| remote_node(Some(rec)).is_none()) else { return false };
         let Ok(lines) = self.settings.count(keys::PANE_TAIL_LINES) else { return false };
         self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines as usize, false)
-            .is_ok_and(|tail| crate::cliprompt::at_idle_prompt(&tail, &[word.to_owned()]).is_some())
+            .is_ok_and(|tail| crate::cliprompt::at_idle_prompt(&tail, &[word.to_owned()], &crate::cliprompt::chrome(self.settings)).is_some())
     }
 
     /// One pane tail a walk per (host, handle, lines); a fresh read is never served a stale one.
@@ -1019,10 +1042,16 @@ impl LiveReads<'_> {
             }
             unwatched = format!("{why}; ");
         }
+        let pattern = self.wall_pattern(rec);
+        // An OpenCode seat's own store says its newest turn was refused and until when, whatever its screen still shows.
+        if let Some(wall) = rec.and_then(|r| crate::opencodestore::wall(self.global_dir, seat, r, pattern.as_ref().ok()?.as_deref(), self.now)) {
+            let (word, why) = crate::health::own_wall_state(&wall);
+            return (Fact::word(word), Some(clip(&why, 220)));
+        }
         let Some(pane) = pane else {
             return (Fact::Unknown, Some(format!("{unwatched}no pane read: the only other line instrument")));
         };
-        let pattern = match self.wall_pattern(rec) {
+        let pattern = match pattern {
             Err(why) => return (Fact::Unknown, Some(why)),
             Ok(None) => {
                 return (Fact::word(state::LINE_CLEAR), Some(format!(
@@ -1656,6 +1685,23 @@ pub fn hook_edges(global: &Path, session: &str, now: f64) -> Option<(Option<f64>
     hook_record(global, Some(session)).0.map(|counters| edges(&counters, now))
 }
 
+/// When the seat's hooks dated its latest turn end, one that completed: None for an unread record, one that dates none,
+/// or a turn that ended in an API error.
+pub(crate) fn hook_turn_ended(global: &Path, session: &str, now: f64) -> Option<f64> {
+    let counters = hook_record(global, Some(session)).0?;
+    if pytext::py_truthy(counters.get("turn-ended-error")) { return None; }
+    edges(&counters, now).2
+}
+
+/// The same record's times as they stand, with a call after the turn's end kept: [`edges`] reads that call as no edge of the
+/// seat's own turn, and it is a helper of the seat at work (its `call-at` or `helper-call-at`). Read by a door that must
+/// not speak while a helper calls (fleetd-chat reach.rs `free_now`).
+pub fn hook_times(global: &Path, session: &str, now: f64) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
+    let counters = hook_record(global, Some(session)).0?;
+    let at = |key: &str| edge(counters.get(key), now);
+    Some(([at("call-at"), at("helper-call-at")].into_iter().flatten().reduce(f64::max), at("turn-opened-at"), at("turn-ended-at")))
+}
+
 /// state.py `last_turn` (447): (the newest edge of the seat's own hook record, why). A call, a turn start or a turn end;
 /// None when the record does not read or dates no edge at all, which is UNKNOWN, never "no turn ever".
 pub(crate) fn last_edge(global: &Path, session: &str, now: f64) -> (Option<f64>, String) {
@@ -1667,6 +1713,14 @@ pub(crate) fn last_edge(global: &Path, session: &str, now: f64) -> (Option<f64>,
         None => (None, "its hook record dates no call, no turn start and no turn end".to_owned()),
         Some(newest) => (Some(newest), format!("its own hooks last saw it turn {} ago", age(now - newest))),
     }
+}
+
+/// Whether the seat's own turn is over by its hooks, normally or with an error, whatever its helpers and background shells
+/// still do. Only for a caller that looks at those itself (a seat's home, crate::desk); a closer asks [`hook_word`].
+pub(crate) fn own_turn_over(global: &Path, session: &str, now: f64, record: &Rows, bars: crate::working::Bars) -> bool {
+    let Some(counters) = hook_record(global, Some(session)).0 else { return false };
+    let (call, opened, ended) = edges(&counters, now);
+    ended.is_some_and(|e| [call, opened].into_iter().flatten().all(|a| a <= e) && !crate::working::own_work_after(record, session, &counters, e, now, bars))
 }
 
 /// The one reader of a session's hook turn (state.py `hook_turn`, 551): (BUSY | IDLE | ERRORED | WORKING | None, why).
@@ -1859,10 +1913,38 @@ fn errored_repeating(at: f64, text: &str, streak: usize, now: f64) -> (Option<&'
 }
 
 const SIDECAR_RACY_NS: i64 = 2_000_000_000;
+const DIR_RACY_SUBSEC_NS: i64 = 50_000_000;
 const BEACON_CACHE_CAP: usize = 4096;
+const BEACON_INDEX_CACHE_CAP: usize = 32;
 const WATCHED_CACHE_CAP: usize = 128;
 const STATED_CACHE_CAP: usize = 128;
 const HOOKED_FAILURES_CACHE_CAP: usize = 256;
+
+#[derive(Clone, PartialEq, Eq)]
+struct DirStamp {
+    dev: u64,
+    ino: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+}
+
+fn dir_stamp_at(path: &Path, now_ns: i64) -> Option<(DirStamp, bool)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
+    let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
+    let margin = if meta.mtime_nsec() == 0 && meta.ctime_nsec() == 0 {
+        SIDECAR_RACY_NS
+    } else {
+        DIR_RACY_SUBSEC_NS
+    };
+    let settled = now_ns.saturating_sub(mtime_ns) >= margin
+        && now_ns.saturating_sub(ctime_ns) >= margin;
+    Some((DirStamp { dev: meta.dev(), ino: meta.ino(), mtime_ns, ctime_ns }, settled))
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct FileStamp {
@@ -1890,15 +1972,34 @@ fn file_stamp(path: &Path) -> Option<(FileStamp, bool)> {
 
 type SidecarCache<V> = std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (FileStamp, V)>>>;
 
+pub type BeaconIndexMap = BTreeMap<String, Vec<PathBuf>>;
+type BeaconIndexCache = std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (DirStamp, BeaconIndexMap)>>>;
+
 static BEACON_CACHE: SidecarCache<Option<(f64, bool)>> = std::sync::OnceLock::new();
+static BEACON_INDEX_CACHE: BeaconIndexCache = std::sync::OnceLock::new();
 static WATCHED_CACHE: SidecarCache<Watched> = std::sync::OnceLock::new();
 static STATED_CACHE: SidecarCache<Vec<Stated>> = std::sync::OnceLock::new();
 static HOOKED_FAILURES_CACHE: SidecarCache<bool> = std::sync::OnceLock::new();
 
+#[cfg(test)]
+static BEACON_INDEX_READDIRS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Non-blocking heap census readings for `gather.rs` stat-stamped sidecar caches.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     use fleetd_infra::heap::Reading;
-    let mut out = Vec::with_capacity(5);
+    let mut out = Vec::with_capacity(6);
+    let bi = Reading::new("seats.gather.beacon_index_cache", "gather.rs:BEACON_INDEX_CACHE", "beacons directory listing cache")
+        .bound(BEACON_INDEX_CACHE_CAP)
+        .bound_bytes(4 << 20);
+    out.push(match BEACON_INDEX_CACHE.get() {
+        Some(m) => bi.read(m, |r, c| {
+            let bytes: u64 = c.values().map(|(_, idx)| {
+                idx.iter().map(|(k, v)| k.capacity() as u64 + (v.len() as u64) * 96 + 48).sum::<u64>() + 128
+            }).sum();
+            r.entries(c.len()).bytes(bytes).estimate()
+        }),
+        None => bi.entries(0).bytes(0),
+    });
     let b = Reading::new("seats.gather.beacon_cache", "gather.rs:BEACON_CACHE", "beacon stat cache")
         .bound(BEACON_CACHE_CAP)
         .bound_bytes((BEACON_CACHE_CAP as u64) * 192);
@@ -2102,12 +2203,49 @@ fn store_tail_entry(path: &Path, mut entry: TailEntry) {
     cache.entries.insert(path.to_path_buf(), entry);
 }
 
+/// [`tail_window`] of a packed transcript: decoded whole once, then served from the held window while the file is the one
+/// it was read from (`end` counts plain bytes), so a pass over the seats does not decode it again.
+fn packed_window(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let has_plain_twin = fleetd_infra::transcript::is_packed(path)
+        && std::fs::symlink_metadata(fleetd_infra::transcript::plain_name(path)).is_ok();
+    let nanos = |s: i64, ns: i64| s.saturating_mul(1_000_000_000).saturating_add(ns);
+    let (mtime_ns, ctime_ns) = (nanos(meta.mtime(), meta.mtime_nsec()), nanos(meta.ctime(), meta.ctime_nsec()));
+    let mut entry = if has_plain_twin {
+        None
+    } else {
+        let mut cache = tail_cache().lock().unwrap_or_else(|p| p.into_inner());
+        cache.seq = cache.seq.wrapping_add(1);
+        let seq = cache.seq;
+        cache.entries.get_mut(path)
+            .filter(|e| (e.dev, e.ino, e.mtime_ns, e.ctime_ns) == (meta.dev(), meta.ino(), mtime_ns, ctime_ns) && e.window.len() as u64 >= limit.min(e.end))
+            .map(|e| { e.seq = seq; e.clone() })
+    };
+    if entry.is_none() {
+        // fail-open-allow: tail_lines answers None for a transcript that does not read, and each caller says it did not
+        let (window, end) = fleetd_infra::transcript::tail_and_length(path, limit).ok()?;
+        let window = Arc::from(window);
+        let read = TailEntry { dev: meta.dev(), ino: meta.ino(), end, mtime_ns, ctime_ns, limit_cap: limit.min(TAIL_WINDOW_CAP), window, seq: 0 };
+        if !has_plain_twin && limit.min(end) <= TAIL_WINDOW_CAP {
+            store_tail_entry(path, read.clone());
+        }
+        entry = Some(read);
+    }
+    let entry = entry?;
+    let want = limit.min(entry.end) as usize;
+    Some((entry.window[entry.window.len() - want..].to_vec(), entry.end > limit))
+}
+
 /// The file's last `limit` bytes (the whole file when smaller) and whether it was cut, as
 /// [`fleetd_infra::fs::read_no_follow`]'s tail read answers them — served from [`TAIL_CACHE`] when the transcript
 /// only grew since the held read.
 fn tail_window(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     use std::os::unix::fs::MetadataExt as _;
+    if fleetd_infra::transcript::is_packed(path) {
+        return packed_window(path, limit);
+    }
     // fail-open-allow: transcripts.py's tail answers no lines for a file that will not read, as the read_no_follow call this replaces did
     let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).ok()?;
     let meta = file.metadata().ok()?;
@@ -2118,6 +2256,9 @@ fn tail_window(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
     let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
     let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
     let cut = file_len > limit;
+    if fleetd_infra::transcript::tail_is_packed(path, cut) {
+        return packed_window(path, limit);
+    }
     let needed_start = file_len.saturating_sub(limit);
     let want = file_len - needed_start;
 
@@ -2378,6 +2519,11 @@ fn gate_join(command: &str) -> bool {
 /// ({ppid: [pid]}, {pid: ppid}): one pass over a process table.
 type ProcTable = (BTreeMap<i64, Vec<i64>>, BTreeMap<i64, i64>);
 
+/// Whether a /proc read failed because the process, or its open file, is gone.
+pub(crate) fn gone(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(3) // ESRCH: it ended between the open and the read
+}
+
 fn children_map(proc_root: &Path) -> Option<ProcTable> {
     let (mut children, mut ppids): ProcTable = (BTreeMap::new(), BTreeMap::new());
     for entry in std::fs::read_dir(proc_root).ok()?.flatten() {
@@ -2421,8 +2567,15 @@ fn proven_waiter(proc_root: &Path, pid: i64) -> bool {
 
 pub fn open_calls(proc_root: &Path, pid: i64) -> Option<Vec<(i64, String)>> {
     let (children, parent) = children_map(proc_root)?;
-    let lines: BTreeMap<i64, String> = pane_tree(&children, pid).into_iter().filter(|m| *m != pid)
-        .map(|m| (m, proc_cmdline(proc_root, m))).collect();
+    // fail-open-allow: it fails closed: any error but a process gone makes the whole answer None, which its callers hold on
+    let unread = |pid: i64, name: &str| std::fs::read(proc_root.join(pid.to_string()).join(name)).is_err_and(|e| !gone(&e));
+    // A process left out of the table for a stat that does not read may be a call of this tree: whose it is nobody can say.
+    // fail-open-allow: an unlisted table is None here, which every caller holds on as UNKNOWN
+    let listed = std::fs::read_dir(proc_root).ok()?.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok());
+    if listed.filter(|p| !parent.contains_key(p)).any(|p| unread(p, "stat")) { return None; }
+    let tree: Vec<i64> = pane_tree(&children, pid).into_iter().filter(|m| *m != pid).collect();
+    if tree.iter().any(|m| unread(*m, "cmdline")) { return None; }
+    let lines: BTreeMap<i64, String> = tree.into_iter().map(|m| (m, proc_cmdline(proc_root, m))).collect();
     let wrapped: BTreeSet<i64> = lines.iter().filter(|(_, line)| call_sh_end(line).is_some()).map(|(m, _)| *m).collect();
     let mut out = Vec::new();
     for &call in &wrapped {
@@ -2454,7 +2607,8 @@ pub fn open_tool(proc_root: &Path, leader: Option<i64>, now: f64, bar: f64) -> O
         let command = proc_cmdline(proc_root, *pid);
         call_sh_end(&command).is_some() || gate_join(&command)
     }).collect();
-    let outer: Vec<i64> = matched.iter().copied().filter(|pid| !ppids.get(pid).is_some_and(|p| matched.contains(p))).collect();
+    let outer: Vec<i64> = matched.iter().copied().filter(|pid| !ppids.get(pid).is_some_and(|p| matched.contains(p)))
+        .filter(|pid| !pane_tree(&children, *pid).into_iter().any(|m| proven_waiter(proc_root, m))).collect();
     let [pid] = outer[..] else { return None };
     let (_, ticks) = proc_stat(proc_root, pid)?;
     let held = now - crate::census::started_at(proc_root, ticks)?;
@@ -2563,6 +2717,7 @@ fn epoch_iso(at: f64) -> String {
 
 /// Run `f` over the clock's document under its file lock, writing it back when `f` says it changed. A lock or a write
 /// that fails is no write: the clock under-reads a stall, never over-reads it.
+// writes: fleet's own
 fn with_progress(global: &Path, f: impl FnOnce(&mut Map<String, Value>) -> bool) -> Map<String, Value> {
     let path = progress_path(global);
     let mut lock = path.as_os_str().to_os_string();
@@ -2678,10 +2833,33 @@ pub fn held_subagent(tail: &str) -> Option<(i64, String)> {
     None
 }
 
-pub(crate) fn index_beacons(dir: &Path) -> BeaconIndex {
+pub fn index_beacons(dir: &Path) -> BeaconIndex {
+    let now_ns = fleetd_infra::time::unix_now_ns()
+        .map_or(0, |ns| ns.clamp(0, i128::from(i64::MAX)) as i64);
+    index_beacons_at(dir, now_ns)
+}
+
+fn index_beacons_at(dir: &Path, now_ns: i64) -> BeaconIndex {
+    let stamp = dir_stamp_at(dir, now_ns);
+    if let Some((ref key, true)) = stamp {
+        if let Ok(guard) = BEACON_INDEX_CACHE.get_or_init(Default::default).lock() {
+            if let Some((held, index)) = guard.get(dir) {
+                if held == key {
+                    return Ok(index.clone());
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    BEACON_INDEX_READDIRS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut guard) = BEACON_INDEX_CACHE.get_or_init(Default::default).lock() {
+                guard.remove(dir);
+            }
+            return Ok(BTreeMap::new());
+        }
         Err(e) => return Err(format!("{} would not list ({e})", dir.display())),
     };
     let mut index: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
@@ -2693,10 +2871,18 @@ pub(crate) fn index_beacons(dir: &Path) -> BeaconIndex {
             }
         }
     }
+    if let Some((key, true)) = stamp {
+        if let Ok(mut guard) = BEACON_INDEX_CACHE.get_or_init(Default::default).lock() {
+            if guard.len() >= BEACON_INDEX_CACHE_CAP && !guard.contains_key(dir) {
+                guard.clear();
+            }
+            guard.insert(dir.to_path_buf(), (key, index.clone()));
+        }
+    }
     Ok(index)
 }
 
-pub(crate) fn rearm_gap_paths(paths: &[PathBuf], now: f64, bound: f64) -> Option<f64> {
+fn rearm_gap_paths(paths: &[PathBuf], now: f64, bound: f64) -> Option<f64> {
     let mut newest: Option<(f64, bool)> = None;
     for path in paths {
         let stamp = file_stamp(path);
@@ -2742,18 +2928,15 @@ pub(crate) fn rearm_gap_paths(paths: &[PathBuf], now: f64, bound: f64) -> Option
     newest.filter(|(a, once)| *once && *a <= bound).map(|(a, _)| a.max(0.0))
 }
 
-/// state.py `_rearm_gap` (1324) over the beacon registry rows `<seat>.<pid>.json`: the age of the seat's NEWEST wait end
+/// state.py `_rearm_gap` (1324) over the beacon registry's rows `<seat>.<pid>.json`: the age of the seat's NEWEST wait end
 /// when it is a `once`/`warm-expiry` no older than `bound` (a newer or equal-age other end vetoes it). Err when the registry will
-/// not list (an absent one is empty).
-pub fn rearm_gap(dir: &Path, seat: &str, now: f64, bound: f64) -> Result<Option<f64>, String> {
+/// not list (an absent one is empty). A walk lists the registry once ([`index_beacons`]) and asks this per seat.
+pub fn rearm_gap(beacons: &BeaconIndex, seat: &str, now: f64, bound: f64) -> Result<Option<f64>, String> {
     if bound <= 0.0 {
         return Ok(None);
     }
-    let index = index_beacons(dir)?;
-    let Some(paths) = index.get(&seat.to_lowercase()) else {
-        return Ok(None);
-    };
-    Ok(rearm_gap_paths(paths, now, bound))
+    let index = beacons.as_ref().map_err(String::clone)?;
+    Ok(index.get(&seat.to_lowercase()).and_then(|paths| rearm_gap_paths(paths, now, bound)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3145,21 +3328,13 @@ mod flight_teeth {
         std::thread::spawn(move || {
             let _ = done.send(pane_flight(&m, 1, false, || 7));
         });
-        let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut parked = false;
-        while std::time::Instant::now() < wait_deadline {
-            if map
+        crate::testwait::until("the follower parks on the leader's slot", || {
+            map
                 .lock()
                 .unwrap()
                 .get(&1)
                 .is_some_and(|(_, slot)| slot.0.lock().unwrap().waiters > 0)
-            {
-                parked = true;
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert!(parked, "follower never parked on leader slot");
+        });
         let _ = release.send(());
         assert!(leader.join().is_err(), "the leader unwound");
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(7), "the follower leads a fresh read once the leader unwinds");
@@ -3202,6 +3377,7 @@ mod flight_teeth {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("stat"), format!("{pid} ({comm}) S {ppid} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0 0 0\n")).unwrap();
             std::fs::write(dir.join("cmdline"), argv.iter().map(|w| format!("{w}\0")).collect::<String>()).unwrap();
+            std::fs::write(dir.join("environ"), "").unwrap();
         }
         root
     }
@@ -3336,6 +3512,50 @@ mod flight_teeth {
         let _ = std::fs::remove_dir_all(&global);
     }
 
+    // danger: stuck: a person is told to kill the seat's own waiter.
+    /// The seat's own background waiter is no tool call ([`open_calls`]'s rule): alone it is no arrest, whose words would
+    /// tell a person to kill the seat's beacon, and beside one held call it does not hide that call.
+    #[test]
+    fn the_seats_waiter_is_no_open_tool_call() {
+        const WAIT_CALL: &[&str] = &["/bin/bash", "/g/.state/hooks/.state/hub-cost/scripts/call_9f3a02.sh", "fleet", "chat", "wait", "--seat", "dv"];
+        const WAIT: &[&str] = &["fleet", "chat", "wait", "--seat", "dv"];
+        let alone = fake_proc("waiter-alone", &[(100, 1, "devin", &["devin"], 0), (200, 100, "bash", WAIT_CALL, 0), (300, 200, "fleet", WAIT, 10)]);
+        assert_eq!(open_tool(&alone, Some(100), 4600.0, 1200.0), None, "a waiter is no held call");
+        let beside = fake_proc("waiter-beside", &[(100, 1, "devin", &["devin"], 0), (200, 100, "bash", WAIT_CALL, 0), (300, 200, "fleet", WAIT, 10),
+            (400, 100, "bash", CALL, 0), (500, 400, "fab", JOIN, 10)]);
+        assert_eq!(open_tool(&beside, Some(100), 4600.0, 1200.0).map(|(pid, ..)| pid), Some(400), "the one held call is still named");
+        let _ = std::fs::remove_dir_all(&alone);
+        let _ = std::fs::remove_dir_all(&beside);
+    }
+
+    // danger: lost-data: an agent in a long build reads UNKNOWN and is typed into.
+    /// A build of 15 minutes draws nothing on its pane, and seats.frame_stale_s is 10: the live tool process is the turn,
+    /// whatever the frame's age. With no tool process the old frame stays Unknown.
+    #[test]
+    fn a_stale_frame_over_a_live_tool_process_reads_mid_turn() {
+        for (tag, child, want, said) in [("live", Some(CALL), Fact::word(state::TURN_MID), "a live tool process"), ("none", None, Fact::Unknown, "has shown nothing new")] {
+            let mut rows: Vec<(i64, i64, &str, &[&str], u64)> = vec![(100, 1, "grok", &["grok"], 0)];
+            rows.extend(child.map(|argv| (200, 100, "bash", argv, 0)));
+            let proc = fake_proc(&format!("stale-{tag}"), &rows);
+            for (pid, kids) in [(100, if child.is_some() { "200 " } else { "" }), (200, "")] {
+                let task = proc.join(format!("{pid}/task/{pid}"));
+                std::fs::create_dir_all(&task).unwrap();
+                std::fs::write(task.join("children"), kids).unwrap();
+            }
+            let global = proc.join("global");
+            std::fs::create_dir_all(&global).unwrap();
+            let rec = serde_json::json!({"seat": "gk", "harness": "vendor-cli", "cli": "grok", "pane_host": "orca", "handle": "h1"});
+            let pane = Pane { handle: "h1".into(), alive: true, last_output_s: Some(900.0), leader: Some(100), ..Pane::default() };
+            let (panes, cache) = (Still("cargo build\n"), LiveCache::default());
+            let reads = LiveReads { global_dir: &global, proc_root: &proc, settings: &StreamKeys, panes: &panes, now: 4600.0, cache: &cache, chat: None };
+            let (turn, why) = reads.turn(rec.as_object(), Some(&pane), None, Some(true));
+            let why = why.unwrap_or_default();
+            assert_eq!(turn, want, "{tag}: {why}");
+            assert!(why.contains(said), "{tag}: {why}");
+            let _ = std::fs::remove_dir_all(&proc);
+        }
+    }
+
     struct PromptKeys(Value);
     impl crate::host::Settings for PromptKeys {
         fn get(&self, key: &str) -> Result<Value, String> {
@@ -3357,7 +3577,7 @@ mod flight_teeth {
         }
     }
 
-    const DEVIN_RESUME: &str = " Resume this session from which directory?\n \u{276d} 1 Session's original directory\n     ~/dev/akapug/fleet-main-wt/seats/dv\n   2 Use current directory once\n   3 Remember current directory\n \u{2191}\u{2193} select \u{b7} \u{21b5} confirm \u{b7} esc cancel\n";
+    const DEVIN_RESUME: &str = " Resume this session from which directory?\n \u{276d} 1 Session's original directory\n     ~/work/demo/seats/devin-a\n   2 Use current directory once\n   3 Remember current directory\n \u{2191}\u{2193} select \u{b7} \u{21b5} confirm \u{b7} esc cancel\n";
 
     /// TOOTH: a quiet hookless pane showing a `seats.blocking_prompts` question reads its turn jammed, naming the question; with no table the same pane reads as before (the stale frame's Unknown).
     #[test]
@@ -3392,6 +3612,7 @@ mod flight_teeth {
         fn get(&self, key: &str) -> Result<Value, String> {
             match key {
                 "seats.vendor_cli_idle_marker" => Ok(self.0.clone()),
+                crate::cliprompt::KEY => Ok(crate::duty::shipped_defaults()[crate::cliprompt::KEY].clone()),
                 other => StreamKeys.get(other),
             }
         }
@@ -3406,7 +3627,7 @@ mod flight_teeth {
          Tasks 13665/13667 stay open until their shas reach trunk (close requires commit-on-main proof) \u{2014}\n\
          I'll close them when the land RESULTs arrive. Report posted in-room ( d3e1308c345c ), beacon\n\
          alive. Standing by for land results.\n\
-         \u{25cf} ~/dev/akapug/fleet-wt/seats/fleet-main-devin-swe21\n\
+         \u{25cf} ~/work/demo/seats/devin-b\n\
         \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500} Read brief and DMs, then start task 130\u{2026} \u{2500}\n\
         \u{276d} Ask Devin to build features, fix bugs, or work on your code\n\
         \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\
@@ -3424,6 +3645,7 @@ mod flight_teeth {
             ("mid-moving", mid, devin.clone(), 1.0, Fact::word(state::TURN_JAMMED), "only its spinner and timer redraw"),
             ("off-moving", DEVIN_IDLE.to_owned(), serde_json::json!([]), 1.0, Fact::word(state::TURN_JAMMED), "only its spinner and timer redraw"),
             ("off-quiet", DEVIN_IDLE.to_owned(), serde_json::json!([]), 18_600.0, Fact::Unknown, "has shown nothing new"),
+            ("helper-page", crate::cliprompt::tests::HelperPane::finished(), devin.clone(), 4_800.0, Fact::word(state::TURN_JAMMED), "stands in a helper's page"),
             ("other-cli", DEVIN_IDLE.to_owned(), serde_json::json!(["grok=\u{276d} Ask Devin"]), 1.0, Fact::word(state::TURN_JAMMED), "only its spinner and timer redraw"),
         ];
         for (tag, screen, table, quiet, want, said) in cases {
@@ -3654,17 +3876,6 @@ mod tail_growth {
         f.write_all(bytes).unwrap();
     }
 
-    /// This thread's read bytes (`/proc/thread-self/io` `rchar`, the fleetd-seats read-rate tests' measure): only
-    /// what `tail_lines` itself reads counts, never a sibling test's.
-    fn thread_rchar() -> u64 {
-        std::fs::read_to_string("/proc/thread-self/io")
-            .unwrap()
-            .lines()
-            .find_map(|l| l.strip_prefix("rchar:"))
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap()
-    }
-
     #[test]
     fn tail_lines_growth_serves_the_same_lines_as_the_full_read() {
         let (dir, path) = scratch("same");
@@ -3750,16 +3961,16 @@ mod tail_growth {
 
         // 1 KiB appended: the second call reads the seam proof and the delta, under 8 KiB.
         append(&path, format!("appended-pad={}\n", "z".repeat(1000)).as_bytes());
-        let before = thread_rchar();
+        let before = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar");
         let got = tail_lines(&path, limit).unwrap();
-        let read = thread_rchar().saturating_sub(before);
+        let read = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar").saturating_sub(before);
         assert!(read < 8 * 1024, "second tail_lines call read {read} bytes, bound 8 KiB");
         assert_eq!(got, oracle(&path, limit).unwrap(), "the growth read answers the full read's lines");
 
         // Nothing appended: the stamps answer it, under the same bound.
-        let before = thread_rchar();
+        let before = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar");
         let _ = tail_lines(&path, limit);
-        let read = thread_rchar().saturating_sub(before);
+        let read = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar").saturating_sub(before);
         assert!(read < 8 * 1024, "unchanged tail_lines call read {read} bytes, bound 8 KiB");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3816,5 +4027,79 @@ mod tail_creep {
     fn append_growth(path: &Path, bytes: &[u8]) {
         let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         f.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn index_beacons_caches_settled_dir_and_invalidates_on_add_or_remove() {
+        let dir = std::env::temp_dir().join(format!("beacon-index-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..40 {
+            std::fs::write(dir.join(format!("seat-{i:02}.{}.json", 1000 + i)), b"{}").unwrap();
+        }
+        let future_now = fleetd_infra::time::unix_now_ns()
+            .map_or(0, |ns| ns.clamp(0, i128::from(i64::MAX)) as i64)
+            .saturating_add(10_000_000_000);
+
+        let before = BEACON_INDEX_READDIRS.load(std::sync::atomic::Ordering::SeqCst);
+        let first = index_beacons_at(&dir, future_now).expect("first index");
+        assert_eq!(first.len(), 40);
+        for _ in 0..10 {
+            let hit = index_beacons_at(&dir, future_now).expect("cached index");
+            assert_eq!(hit.len(), 40);
+        }
+        let after_hits = BEACON_INDEX_READDIRS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            after_hits - before,
+            1,
+            "10 repeated settled index_beacons_at calls must execute read_dir only once"
+        );
+
+        // Adding a beacon file bumps dir mtime/ctime (or falls inside the racy settle window) -> immediately visible.
+        let added = dir.join("fresh-seat.9999.json");
+        std::fs::write(&added, b"{}").unwrap();
+        let after_add = index_beacons(&dir).expect("after add");
+        assert_eq!(after_add.len(), 41);
+        assert!(after_add.contains_key("fresh-seat"));
+
+        // Removing the beacon file bumps dir mtime/ctime (or falls inside the racy settle window) -> immediately gone.
+        std::fs::remove_file(&added).unwrap();
+        let after_rm = index_beacons(&dir).expect("after remove");
+        assert_eq!(after_rm.len(), 40);
+        assert!(!after_rm.contains_key("fresh-seat"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packed_window_invalidates_when_plain_file_appears_beside_packed() {
+        let dir = std::env::temp_dir().join(format!("fleet-gather-packed-join-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("sess-1.jsonl");
+        let packed = dir.join("sess-1.jsonl.zst");
+        let old = b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n";
+        let head = (u32::try_from(old.len()).unwrap() << 3 | 1).to_le_bytes();
+        let frame = [&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38], &head[..3], old.as_slice()].concat();
+        std::fs::write(&packed, &frame).unwrap();
+
+        let (first, _) = tail_window(&packed, 4096).unwrap();
+        assert_eq!(first, old);
+
+        let newer = b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"second\"}}\n";
+        std::fs::write(&plain, newer).unwrap();
+        let (joined, _) = tail_window(&packed, 4096).unwrap();
+        assert_eq!(joined, [old.as_slice(), newer.as_slice()].concat(), "packed cache must not hide a newly created plain twin");
+
+        // An unfinished plain copy longer than the window is not the transcript's end.
+        let row = String::from("{\"type\":\"user\",\"pad\":\"") + &"x".repeat(200) + "\"}\n";
+        let whole = row.repeat(100) + "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"the last words\"}}\n";
+        let head = (u32::try_from(whole.len()).unwrap() << 3 | 1).to_le_bytes();
+        std::fs::write(&packed, [&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38], &head[..3], whole.as_bytes()].concat()).unwrap();
+        std::fs::write(&plain, row.repeat(50)).unwrap();
+        for name in [&plain, &packed] {
+            assert_eq!(tail_window(name, 4096).unwrap(), (whole.as_bytes()[whole.len() - 4096..].to_vec(), true));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

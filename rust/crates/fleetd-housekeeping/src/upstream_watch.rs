@@ -660,6 +660,7 @@ fn replay_dedup(
 }
 
 /// Run one Claude Code upstream-watch pass with injectable HTTP fetcher and row poster.
+// writes: fleet's own
 pub fn run_claude_pass<F, P>(
     fleet_global: &Path,
     settings: &UpstreamWatchSettings,

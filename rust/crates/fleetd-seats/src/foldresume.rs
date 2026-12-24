@@ -195,7 +195,7 @@ impl Stamp {
     }
 }
 
-fn now_ns() -> i64 {
+pub(crate) fn now_ns() -> i64 {
     fleetd_infra::time::unix_now_ns()
         .map_or(0, |ns| ns.clamp(0, i128::from(i64::MAX)) as i64)
 }
@@ -957,6 +957,7 @@ pub fn way_back_path(global_dir: &Path, session: &str) -> PathBuf {
 
 /// register.atomic_json: one receipt written whole, sorted keys, one trailing newline, private from creation, its
 /// folder made 0700.
+// writes: fleet's own
 fn atomic_json(path: &Path, value: &Value) -> Result<(), Error> {
     use std::os::unix::fs::DirBuilderExt;
     let parent = path.parent().ok_or_else(|| Error::unreadable("the way back has no folder"))?;

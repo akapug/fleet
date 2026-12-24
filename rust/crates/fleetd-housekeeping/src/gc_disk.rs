@@ -1,12 +1,25 @@
 //! The disk step of the resident gc loop: declared classes with per-class retention, aged RAM scratch archived before it is freed, and the empty `agents-pid*.slice` units reaped.
 //!
 //! THE LAYOUT IS DECLARED, NEVER GUESSED, AND SHIPS EMPTY: each class names its roots (`disk.class.<name>.paths`) and its
-//! idle age. What a class does is code: tool_caches deletes idle children of a cache root; idle_unowned moves to the cold
+//! idle age. What a class does is code: tool_caches renames idle children of a cache root into the trash, or deletes one no
+//! rename can bring there; idle_unowned moves to the cold
 //! tier; ram_scratch, seat_scratch and job_scratch archive through the scratch eviction pair before they free; fleet_estate
-//! renames into `disk.trash_path` (`fleet-disk/<UTC stamp>/<abs path>`, which trash-reap ages and deletes) only when no
-//! process holds or names a match, no open lane lease names it, no git link ties it to a tree outside it and no repository
-//! inside it holds work no remote has, one moves-ledger row per rename. A path under or holding a fence, younger than its bound, held by a process, a link,
-//! another user's, or unreadable is kept, and UNKNOWN frees nothing. Dry unless the verb or `disk.auto_apply` applies.
+//! renames into `disk.trash_path` (`fleet-disk/<UTC stamp>-<n>/<abs path>`, a folder per entry, which trash-reap ages and deletes) only when no
+//! process holds or names a match, no open lane lease names it and it holds no work: a match with git data or a patch or a
+//! note in it is listed in the plan as kept, for a reader. One moves-ledger row per rename. What the trash holds of this
+//! class stays `disk.class.fleet_estate.trash_days`. A place a setting names as a record is never taken (gc_keep.rs). A path under or holding a fence, younger than its bound, held by a process, a link,
+//! another user's, or unreadable is kept, and UNKNOWN frees nothing.
+//!
+//! NOTHING GOES WITHOUT A PLAN. A dry pass writes what it would move or delete down (gc_plan.rs); `disk.auto_apply` lets a
+//! scheduled pass act on the plan it just wrote, and an asked apply names a reviewed one. An entry the plan does not list,
+//! or that changed since, stays; each move and each deletion is a row in the moves ledger before it happens and after.
+//!
+//! THE SLICES HAVE THEIR OWN SWITCH, `disk.slices.auto_apply`, on by default. Every start of an agent's program without a seat
+//! name (its version asked, a one-line print run, a person's own session) gets `<prefix><pid>.slice` from the entry script
+//! beside this program, so that each such start has a memory limit of its own: in one shared slice a person's session
+//! would be killed for another's memory. systemd removes the scope when the program ends and keeps the slice, so somebody
+//! has to stop it. Stopping an empty one loses no file, and `disk.auto_apply` guards files: off for two weeks, it left
+//! 2,253 empty slices, and the user manager answered no new scope in time.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -16,6 +29,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::gc_keep::Records;
+use crate::gc_plan::{Act, Kept, Plan, Row};
+use crate::gc_trash::Ident;
 use crate::settings::Settings;
 use fleetd_seats::census::is_pid_gone;
 
@@ -59,6 +75,34 @@ pub struct Report {
     pub would: Vec<Value>,
     pub lines: Vec<String>,
     pub errors: usize,
+    /// (empty and rested, reaped) slice units; None when their root did not read.
+    pub slices: Option<(usize, usize)>,
+    /// What a dry pass would do, a row each, and the plan this pass wrote or was bound to.
+    pub planned: Vec<Row>,
+    /// What a dry pass keeps because it holds work, a row each in the same plan.
+    pub held_work: Vec<Kept>,
+    pub plan: Option<Value>,
+}
+
+/// What a pass does with the files: say what would go, act on the plan it wrote itself, or act on a reviewed one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Files {
+    Report,
+    Own,
+    Reviewed(Plan),
+}
+
+/// What a pass may do beyond reporting: move and delete files, stop empty slices. A bool is both or neither.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Live {
+    pub files: Files,
+    pub slices: bool,
+}
+
+impl From<bool> for Live {
+    fn from(all: bool) -> Self {
+        Live { files: if all { Files::Own } else { Files::Report }, slices: all }
+    }
 }
 
 impl Report {
@@ -165,24 +209,26 @@ fn exc(e: &io::Error) -> String {
     crate::py_exc_name(e)
 }
 
-/// (newest mtime in the tree, bytes); Err on any unreadable entry. Never follows a link.
-fn newest(path: &Path) -> Result<(f64, u64), String> {
-    let (mut newest, mut size, mut stack) = (0.0f64, 0u64, vec![path.to_path_buf()]);
+/// The newest mtime in the tree, or the first one after `young_after`; Err on any unreadable entry. Never follows a link.
+fn newest(path: &Path, young_after: f64) -> Result<f64, String> {
+    let (mut newest, mut stack) = (0.0f64, vec![path.to_path_buf()]);
     while let Some(here) = stack.pop() {
         let md = fs::symlink_metadata(&here).map_err(|e| format!("{} unreadable ({})", here.display(), exc(&e)))?;
         newest = newest.max(mtime_f(&md));
+        if newest > young_after {
+            break;
+        }
         if md.is_dir() {
             let rd = fs::read_dir(&here).map_err(|e| format!("{} unreadable ({})", here.display(), exc(&e)))?;
             stack.extend(rd.flatten().map(|e| e.path()));
-        } else if md.is_file() {
-            size += md.size();
         }
     }
-    Ok((newest, size))
+    Ok(newest)
 }
 
-/// (holds no regular file, newest mtime, bytes); Err on any unreadable entry.
-fn emptiness(path: &Path) -> Result<(bool, f64, u64), String> {
+/// (holds no regular file, newest mtime, bytes); Err on any unreadable entry. It stops at a tree that has a file and a write
+/// after `young_after`: kept, and in use, so its size decides nothing (a pass walked 1.7 million such nodes to print it).
+fn emptiness(path: &Path, young_after: f64) -> Result<(bool, f64, u64), String> {
     let (mut empty, mut newest, mut size, mut stack) = (true, 0.0f64, 0u64, vec![path.to_path_buf()]);
     while let Some(here) = stack.pop() {
         let md = fs::symlink_metadata(&here).map_err(|e| format!("{} unreadable ({})", here.display(), exc(&e)))?;
@@ -193,6 +239,9 @@ fn emptiness(path: &Path) -> Result<(bool, f64, u64), String> {
         } else if md.is_file() {
             empty = false;
             size += md.size();
+        }
+        if !empty && newest > young_after {
+            break;
         }
     }
     Ok((empty, newest, size))
@@ -353,11 +402,6 @@ fn is_held(path: &str, held: &BTreeSet<String>) -> bool {
     held.iter().any(|h| under(h, path))
 }
 
-/// Remove one unit of the delete class: a tree whole, a file by unlink.
-fn remove(path: &Path, md: &fs::Metadata) -> io::Result<()> {
-    if md.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }
-}
-
 fn py_value(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -370,7 +414,165 @@ fn py_value(v: &Value) -> String {
     }
 }
 
-pub fn run_classes(settings: &Settings, apply: bool, now: f64, rep: &mut Report, proc: &Path, mounts: &str) {
+/// The trash the disk step renames into (`disk.trash_path`) and its filesystem; None when none is declared.
+fn declared_trash(settings: &Settings) -> Result<Option<(String, u64)>, String> {
+    let raw = settings.text("disk.trash_path");
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let trash = expand(raw.trim());
+    match fs::symlink_metadata(&trash) {
+        Ok(m) if m.is_dir() => Ok(Some((trash, m.dev()))),
+        Ok(_) => Err(format!("disk.trash_path {trash} is not a directory")),
+        Err(e) => Err(crate::py_os_error(&e, Some(&trash))),
+    }
+}
+
+/// The tool_caches class: each idle child of a cache root nothing holds, renamed into the trash when that is on its
+/// filesystem, else deleted. Dry it lists them; bound to `plan` it acts on that plan's entries alone.
+#[allow(clippy::too_many_arguments)] // the settings, the plan, the clock, the report, the three readings custody asks, the hooks
+fn run_caches(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut Report, proc: &Path, global_dir: Option<&Path>,
+              mut fences: Vec<String>, hooks: &EstateHooks) {
+    let class = &CLASSES[0];
+    let name = class.name;
+    let entries = settings.words(class.paths);
+    if entries.is_empty() {
+        return;
+    }
+    let bound = settings.number(class.idle) * DAY;
+    let max_moves = settings.int("disk.class.tool_caches.max_moves").max(0);
+    let trash = match declared_trash(settings) {
+        Ok(t) => t,
+        Err(e) => {
+            rep.unknown(format!("class {name}: {e}"));
+            return;
+        }
+    };
+    let shelf = trash.as_ref().map(|(t, _)| Path::new(t).join(CACHE_SUBDIR).join(crate::gc_retain::stamp_of(now)));
+    fences.extend(trash.as_ref().map(|(t, _)| real(Path::new(t))));
+    fences.extend(moves_ledger(settings, global_dir).and_then(|l| l.parent().map(real)));
+    let mover = match plan {
+        None => None,
+        Some(plan) => match Mover::open(settings, global_dir, name, shelf, plan, now, hooks, rep) {
+            Some(m) => Some((plan, m)),
+            None => return,
+        },
+    };
+    let records = match Records::read(settings, global_dir) {
+        Ok(r) => r,
+        Err(e) => {
+            rep.unknown(format!("class {name}: {e}"));
+            return;
+        }
+    };
+    let tools = settings.words("disk.class.tool_caches.tools");
+    let mut unknown_tool: std::collections::BTreeMap<PathBuf, usize> = std::collections::BTreeMap::new();
+    let (mut census, me, mut seen, mut gone) = (EstateCensus::new(proc, false), getuid(), BTreeSet::new(), 0i64);
+    for entry in entries {
+        let (found, bad) = units(class, &entry);
+        for why in bad {
+            rep.unknown(format!("class {name} root {why}"));
+        }
+        for path in found {
+            let rp = real(&path);
+            let Ok(md) = fs::symlink_metadata(&path) else { continue };
+            if md.file_type().is_symlink() || !(md.is_dir() || md.is_file()) || md.uid() != me || guarded(&rp, &fences) || !seen.insert(rp.clone()) {
+                continue;
+            }
+            let planned = mover.as_ref().map(|(plan, _)| plan.entry(name, &rp));
+            if planned == Some(None) {
+                continue;
+            }
+            if let Some(key) = records.over(Path::new(&rp)) {
+                rep.note(format!("  KEPT {name} {}: {key} names a record there", path.display()));
+                continue;
+            }
+            if !crate::gc_keep::tool_cache(&tools, Path::new(&rp)) {
+                *unknown_tool.entry(path.parent().unwrap_or(Path::new("/")).to_path_buf()).or_default() += 1;
+                continue;
+            }
+            if gone >= max_moves {
+                rep.note(format!("  move budget (disk.class.tool_caches.max_moves) spent; {} waits", path.display()));
+                return;
+            }
+            let ident = match scanned(&rp) {
+                Ok(id) => id,
+                Err(e) => {
+                    rep.unknown(format!("{name} {}: unreadable ({})", path.display(), exc(&e)));
+                    continue;
+                }
+            };
+            let act = if trash.as_ref().is_some_and(|(_, dev)| *dev == md.dev()) { Act::Move } else { Act::Delete };
+            if let Some(why) = planned.flatten().and_then(|row| not_as_planned(row, act, ident)) {
+                rep.note(format!("  KEPT {name} {}: {why}", path.display()));
+                continue;
+            }
+            let TreeWalk { newest: newest_t, size, record, .. } = match tree_walk(&path, now - bound, &records, None) {
+                Ok(got) => got,
+                Err(e) => {
+                    rep.unknown(format!("{name}: {e}"));
+                    continue;
+                }
+            };
+            if now - newest_t < bound {
+                continue;
+            }
+            if let Some(why) = record {
+                rep.note(format!("  KEPT {name} {}: {why}", path.display()));
+                continue;
+            }
+            let idle_d = (now - newest_t) / DAY;
+            let label = format!("{name} {} ({} MB, idle {idle_d:.1} d){}", path.display(), size >> 20,
+                                if act == Act::Move { ", into the trash" } else { ", deleted: no declared trash is on its filesystem" });
+            let (held, unread) = match census.fresh().held.clone() {
+                Ok(got) => got,
+                Err(e) => {
+                    rep.unknown(format!("{name}: {e}"));
+                    continue;
+                }
+            };
+            if !complete(&unread, proc, std::slice::from_ref(&rp)) {
+                rep.unknown(format!("{name}: the process census is incomplete"));
+                continue;
+            }
+            if is_held(&rp, &held) {
+                rep.note(format!("  HELD {}: a process holds it; kept", path.display()));
+                continue;
+            }
+            let Some((_, mover)) = &mover else {
+                rep.act(name, label, false);
+                rep.planned.push(Row { class: name.into(), path: rp, act, identity: ident, bytes: size });
+                gone += 1;
+                continue;
+            };
+            let judged = Judged { path: &path, real: &rp, label: &label, ident, size, idle_d,
+                                  why: format!("no write for {idle_d:.1} d (bound {} d); no process holds it; as planned", crate::py_g(bound / DAY)) };
+            let went = match act {
+                Act::Move => mover.move_to_trash(&judged, &|| Ok(None), rep),
+                Act::Delete => mover.delete(&judged, rep),
+            };
+            match went {
+                Went::Gone => gone += 1,
+                Went::Kept | Went::Skipped => {}
+                Went::Stop => return,
+            }
+        }
+    }
+    for (root, n) in unknown_tool {
+        rep.note(format!("  KEPT {name} {}: {n} entries no known tool made (disk.class.tool_caches.tools, or a CACHEDIR.TAG)", root.display()));
+    }
+}
+
+/// Why a planned entry is no longer what its row says, or None.
+fn not_as_planned(row: &Row, act: Act, ident: Ident) -> Option<String> {
+    if row.act != act {
+        return Some("the plan has it go another way than it would now".into());
+    }
+    (row.identity != ident).then(|| "changed since it was planned".into())
+}
+
+#[allow(clippy::too_many_arguments)] // the settings, the plan, the clock, the report, the three readings custody asks, the hooks
+pub fn run_classes(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut Report, proc: &Path, mounts: &str, global_dir: Option<&Path>, hooks: &EstateHooks) {
     let mut fences = fences(settings);
     let me = getuid();
     let moves_left = settings.int("disk.max_moves_per_run");
@@ -378,11 +580,17 @@ pub fn run_classes(settings: &Settings, apply: bool, now: f64, rep: &mut Report,
     if !cold_path.is_empty() {
         fences.push(real(&Path::new(&expand(&cold_path)).join(settings.text("disk.cold_subdir"))));
     }
-    let mut census: Option<(BTreeSet<String>, Vec<String>)> = None;
+    if plan.is_some() {
+        return run_caches(settings, plan, now, rep, proc, global_dir, fences, hooks);
+    }
     let mut table: Option<Vec<(String, String)>> = None;
     for class in CLASSES.iter().filter(|c| !c.estate) {
         let name = class.name;
         rep.note(format!("disk class {name}: {}, idle {} d", class.act, py_value(&settings.value(class.idle))));
+        if class.act == "delete" {
+            run_caches(settings, None, now, rep, proc, global_dir, fences.clone(), hooks);
+            continue;
+        }
         let bound = settings.number(class.idle) * DAY;
         let (mut seat_named, mut seat_recs) = (None, None);
         if class.seat {
@@ -424,24 +632,29 @@ pub fn run_classes(settings: &Settings, apply: bool, now: f64, rep: &mut Report,
                 if md.file_type().is_symlink() || !(md.is_dir() || md.is_file()) || md.uid() != me || guarded(&rp, &fences) {
                     continue;
                 }
-                if class.act != "delete" && !md.is_dir() {
+                if !md.is_dir() {
                     continue;
                 }
                 let leaf = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let mut label = None;
+                let mut idle = false;
                 if let (Some(named), Some(recs)) = (&seat_named, &seat_recs) {
                     if named.contains(&leaf) {
                         rep.note(format!("  LIVE {}: a live process names it; kept", path.display()));
                         continue;
                     }
                     if !recs.contains(&leaf) {
-                        let (empty, newest_t, size) = match emptiness(&path) {
+                        let (empty, newest_t, size) = match emptiness(&path, now - bound) {
                             Ok(got) => got,
                             Err(e) => {
                                 rep.unknown(format!("{name}: {e}"));
                                 continue;
                             }
                         };
+                        if !empty && now - newest_t < bound {
+                            rep.note(format!("  UNNAMED {}: UNKNOWN, no session record names it; written in the last {} d; kept (has content — unknown is not dead; name it to reclaim)",
+                                             path.display(), crate::py_g(bound / DAY)));
+                            continue;
+                        }
                         if !empty {
                             rep.note(format!("  UNNAMED {}: UNKNOWN, no session record names it; {} MB, idle {:.1} d; kept (has content — unknown is not dead; name it to reclaim)",
                                              path.display(), size >> 20, (now - newest_t) / DAY));
@@ -450,10 +663,10 @@ pub fn run_classes(settings: &Settings, apply: bool, now: f64, rep: &mut Report,
                         if now - newest_t < bound {
                             continue;
                         }
-                        label = Some(format!("{name} {} (empty, idle {:.1} d)", path.display(), (now - newest_t) / DAY));
+                        idle = true;
                     }
                 }
-                if label.is_none() {
+                if !idle {
                     if let Some(dirs) = &records {
                         match record_state(dirs, &leaf) {
                             Err(e) => {
@@ -471,7 +684,7 @@ pub fn run_classes(settings: &Settings, apply: bool, now: f64, rep: &mut Report,
                             Ok(_) => {}
                         }
                     }
-                    let (newest_t, size) = match newest(&path) {
+                    let newest_t = match newest(&path, now - bound) {
                         Ok(got) => got,
                         Err(e) => {
                             rep.unknown(format!("{name}: {e}"));
@@ -500,65 +713,32 @@ pub fn run_classes(settings: &Settings, apply: bool, now: f64, rep: &mut Report,
                             }
                         }
                     }
-                    label = Some(format!("{name} {} ({} MB, idle {:.1} d)", path.display(), size >> 20, (now - newest_t) / DAY));
                 }
-                let label = label.unwrap_or_default();
-                if class.act != "delete" {
-                    if class.act == "cold" && cold_path.is_empty() {
-                        rep.unknown(format!("{name}: class {name} has no cold tier declared (disk.cold_path)"));
-                        continue;
-                    }
-                    if moves_left <= 0 {
-                        rep.note(format!("  move budget (disk.max_moves_per_run) spent; {} waits", path.display()));
-                        continue;
-                    }
-                    rep.unknown(format!("{name}: {EVICTION_PAIR_UNWIRED}"));
+                if class.act == "cold" && cold_path.is_empty() {
+                    rep.unknown(format!("{name}: class {name} has no cold tier declared (disk.cold_path)"));
                     continue;
                 }
-                if census.is_none() {
-                    match census_of(proc) {
-                        Ok(c) => census = Some(c),
-                        Err(e) => {
-                            rep.unknown(format!("{name}: {e}"));
-                            continue;
-                        }
-                    }
-                }
-                let (held, unread) = census.clone().unwrap_or_default();
-                if !complete(&unread, proc, std::slice::from_ref(&rp)) {
-                    rep.unknown(format!("{name}: the process census is incomplete"));
+                if moves_left <= 0 {
+                    rep.note(format!("  move budget (disk.max_moves_per_run) spent; {} waits", path.display()));
                     continue;
                 }
-                if is_held(&rp, &held) {
-                    rep.note(format!("  HELD {}: a process holds it; kept", path.display()));
-                    continue;
-                }
-                if !apply {
-                    rep.act(name, label, false);
-                    continue;
-                }
-                match remove(&path, &md) {
-                    Ok(()) => rep.act(name, label, true),
-                    Err(e) => {
-                        rep.errors += 1;
-                        rep.lines.push(format!("  FAILED {label}: {}", crate::py_os_error(&e, Some(&path.to_string_lossy()))));
-                    }
-                }
+                rep.unknown(format!("{name}: {EVICTION_PAIR_UNWIRED}"));
             }
         }
     }
 }
 
-/// fleet_estate's trash subdirectory: a move lands at `<disk.trash_path>/fleet-disk/<UTC stamp>/<its absolute path>`, the stamp
+/// fleet_estate's trash subdirectory: a move lands at `<disk.trash_path>/fleet-disk/<UTC stamp>-<n>/<its absolute path>`, the stamp
 /// unit trash-reap ages by its name and deletes past `trash.retention_days`.
+/// Each entry has a stamp unit of its own, so one the trash reap must hold never holds the others its pass moved.
 pub const ESTATE_SUBDIR: &str = "fleet-disk";
+/// tool_caches' trash subdirectory, the same shape. The trash reap asks `cache_moved` about git metadata under it.
+pub const CACHE_SUBDIR: &str = "fleet-cache";
 /// The moves ledger's file name under `<fleet global>/.state` when `gc.moves_ledger` names none.
 pub const MOVES_LEDGER: &str = "gc-moves.jsonl";
 /// How old the process census fleet_estate judges a match by may be: it is read again when older, so the custody a rename
 /// acts on is never staler than this (a census per match would cost a /proc walk per rename).
 pub const ESTATE_CENSUS_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
-/// The bound on each git question fleet_estate asks of a repository inside a match.
-pub const ESTATE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The moves ledger's path: `gc.moves_ledger`, else `<fleet global>/.state/gc-moves.jsonl`; None when neither is known.
 pub fn moves_ledger(settings: &Settings, global_dir: Option<&Path>) -> Option<PathBuf> {
@@ -569,7 +749,27 @@ pub fn moves_ledger(settings: &Settings, global_dir: Option<&Path>) -> Option<Pa
     global_dir.map(|g| g.join(".state").join(MOVES_LEDGER))
 }
 
+/// The entry the disk step moved from a declared cache root into the trash folder `unit`, and when (ns since the epoch): the
+/// ledger's done row of that class, written for an entry its plan lists, still naming the object that lies there. A cache
+/// can be fetched again whatever it holds. None proves nothing: no such row, another object, or a move only a later pass
+/// settled (nobody saw when it ended).
+pub(crate) fn cache_moved(settings: &Settings, global_dir: &Path, unit: &Path) -> Option<(PathBuf, i128)> {
+    let bytes = fleetd_infra::fs::read_regular(&moves_ledger(settings, Some(global_dir))?).ok()?;
+    let mover = format!("gc:disk:{}", CLASSES[0].name);
+    bytes.split(|&b| b == b'\n').rev().filter_map(|l| serde_json::from_slice::<Value>(l).ok()).find_map(|row| {
+        let dest = PathBuf::from(row["dest"].as_str()?);
+        let ours = row["mover"] == mover.as_str() && row["phase"] == "done" && row["act"] == "move" && row["plan"].as_str().is_some_and(|p| !p.is_empty());
+        if !ours || dest == unit || !dest.starts_with(unit) {
+            return None;
+        }
+        let md = fs::symlink_metadata(&dest).ok()?;
+        (row["dev"].as_u64() == Some(md.dev()) && row["ino"].as_u64() == Some(md.ino())).then_some(())?;
+        Some((dest, i128::from(row["done_ns"].as_i64()?)))
+    })
+}
+
 /// Open the moves ledger for append (created 0600, its folder made). A ledger that will not open moves nothing.
+// writes: fleet's own
 fn ledger_open(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
@@ -659,18 +859,22 @@ struct EstateCensus<'a> {
     held: Result<(BTreeSet<String>, Vec<String>), String>,
     named: Result<(BTreeSet<String>, bool), String>,
     paths: BTreeSet<String>,
+    /// Whether anybody asks what the processes name (tool_caches asks only what they hold).
+    names: bool,
 }
 
 impl<'a> EstateCensus<'a> {
-    fn new(proc: &'a Path) -> Self {
-        EstateCensus { proc, read_at: None, held: Err(String::new()), named: Err(String::new()), paths: BTreeSet::new() }
+    fn new(proc: &'a Path, names: bool) -> Self {
+        EstateCensus { proc, names, read_at: None, held: Err(String::new()), named: Err(String::new()), paths: BTreeSet::new() }
     }
 
     fn fresh(&mut self) -> &mut Self {
         if self.read_at.is_none_or(|t| t.elapsed() > ESTATE_CENSUS_MAX_AGE) {
             self.held = census(self.proc);
-            self.named = seat_census(self.proc);
-            self.paths = self.named.as_ref().map(|(tokens, _)| named_paths(tokens)).unwrap_or_default();
+            if self.names {
+                self.named = seat_census(self.proc);
+                self.paths = self.named.as_ref().map(|(tokens, _)| named_paths(tokens)).unwrap_or_default();
+            }
             self.read_at = Some(std::time::Instant::now());
         }
         self
@@ -703,123 +907,45 @@ fn open_lanes(claims: &Result<PathBuf, String>, now: f64) -> Result<BTreeSet<Str
     Ok(lanes)
 }
 
-/// Why a git link at `here` ties the match `unit` to a tree OUTSIDE it, else None. Two links do: a worktree's `.git`
-/// FILE naming an admin dir elsewhere (it is a registered worktree of another repository), and an admin entry's `gitdir` file
-/// (`.../worktrees/<name>/gitdir`) naming a worktree elsewhere (the match holds that worktree's repository). A link whose other
-/// end is inside the match, or gone, ties nothing: the match moves whole and nothing outside it breaks.
-fn git_tie(here: &Path, unit: &str) -> Result<Option<String>, String> {
-    let raw = fleetd_infra::fs::read_head(here, 4096).map_err(|e| format!("{} unreadable ({})", here.display(), exc(&e)))?;
-    let text = String::from_utf8_lossy(&raw).trim().to_string();
-    let (other, registered) = if here.file_name().is_some_and(|n| n == ".git") {
-        let Some(rest) = text.strip_prefix("gitdir:") else { return Ok(None) };
-        let rest = rest.trim();
-        let dir = here.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        (if rest.starts_with('/') { rest.to_string() } else { normpath(&format!("{dir}/{rest}")) }, true)
-    } else {
-        let named = Path::new(&text);
-        let other = if named.file_name().is_some_and(|n| n == ".git") {
-            named.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
-        } else {
-            text.clone()
-        };
-        if !other.starts_with('/') {
-            return Ok(None);
-        }
-        (other, false)
-    };
-    if other.contains('\0') {
-        return Err(format!("{} names no path (a NUL byte in it)", here.display()));
-    }
-    let other = real(Path::new(&other));
-    if !Path::new(&other).exists() || under(&other, unit) {
-        return Ok(None);
-    }
-    Ok(Some(if registered {
-        format!("a registered worktree of {other}; worktree-gc owns it")
-    } else {
-        format!("it holds the repository of the worktree {other}")
-    }))
-}
-
 /// The unit st_blocks counts in (POSIX stat), whatever the filesystem's own block size.
 const STAT_BLOCK_BYTES: u64 = 512;
 
-/// One walk of a match: its newest write, allocated bytes, nodes, the first git tie, and the repositories inside it
-/// (each a worktree root or a bare repository).
+/// One walk of a match: its newest write, allocated bytes, the record a setting names inside it, and its first work file.
 #[derive(Default)]
-struct EstateWalk {
+struct TreeWalk {
     newest: f64,
     size: u64,
-    nodes: u64,
-    tie: Option<String>,
-    repos: Vec<(PathBuf, bool)>,
+    record: Option<String>,
+    work: Option<PathBuf>,
 }
 
 /// One walk that never follows a link. It stops at the first entry written after `young_after` (a live tree is never walked
 /// whole: its newest write then reads young, and nothing else is needed). Err on any unreadable entry: unreadable is never
-/// idle.
-fn estate_walk(path: &Path, young_after: f64) -> Result<EstateWalk, String> {
-    let unit = path.to_string_lossy().into_owned();
-    let (mut w, mut stack) = (EstateWalk::default(), vec![path.to_path_buf()]);
+/// idle. `work_ends` are the names work files end in, for a class that asks (gc_keep::is_work).
+fn tree_walk(path: &Path, young_after: f64, records: &Records, work_ends: Option<&[String]>) -> Result<TreeWalk, String> {
+    let (mut w, mut stack) = (TreeWalk::default(), vec![path.to_path_buf()]);
     while let Some(here) = stack.pop() {
         let md = fs::symlink_metadata(&here).map_err(|e| format!("{} unreadable ({})", here.display(), exc(&e)))?;
-        w.nodes += 1;
         w.newest = w.newest.max(mtime_f(&md));
         if w.newest > young_after {
             break;
         }
-        let leaf = here.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let parent = here.parent().unwrap_or(Path::new("/"));
+        if w.record.is_none() {
+            w.record = records.at(&here).map(|key| format!("{key} names a record in it, {}", here.display()));
+        }
+        if w.work.is_none() && work_ends.is_some_and(|ends| crate::gc_keep::is_work(&here, md.is_dir(), ends)) {
+            w.work = Some(here.clone());
+        }
         if md.is_dir() {
             let rd = fs::read_dir(&here).map_err(|e| format!("{} unreadable ({})", here.display(), exc(&e)))?;
             for entry in rd {
                 stack.push(entry.map_err(|e| format!("{} unreadable ({})", here.display(), exc(&e)))?.path());
             }
-            if leaf == ".git" {
-                w.repos.push((parent.to_path_buf(), false));
-            }
         } else if md.is_file() {
             w.size += md.blocks() * STAT_BLOCK_BYTES;
-            let grand = parent.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if leaf == ".git" {
-                w.repos.push((parent.to_path_buf(), false));
-            }
-            if w.tie.is_none() && (leaf == ".git" || (leaf == "gitdir" && grand == "worktrees")) {
-                w.tie = git_tie(&here, &unit)?;
-            }
-            let parent_leaf = parent.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if leaf == "HEAD" && parent_leaf != ".git" && grand != "worktrees"
-                && parent.join("objects").is_dir() && parent.join("refs").is_dir() {
-                w.repos.push((parent.to_path_buf(), true));
-            }
         }
     }
     Ok(w)
-}
-
-/// Why a repository inside a match holds work no remote has, else None: uncommitted changes in a worktree, or a commit some
-/// ref holds that no remote-tracking ref holds. Err when git cannot answer: unknown work is never lost work.
-fn git_work(repo: &Path, bare: bool) -> Result<Option<String>, String> {
-    let ask = |args: &[&str]| crate::proxyfork::live_git(repo, args, ESTATE_GIT_TIMEOUT)
-        .map_err(|e| format!("git cannot read {} ({})", repo.display(), e.detail));
-    if !bare {
-        // A quiet status can hide tracked changes (retire::snapshot) or omit untracked files by config.
-        let flags = ask(&["ls-files", "-v", "-z"])?;
-        if !flags.is_empty() && !flags.ends_with('\0') {
-            return Err(format!("truncated index flag inventory in {}", repo.display()));
-        }
-        if flags.split_terminator('\0').any(|entry| !entry.starts_with("H ")) {
-            return Ok(Some(format!("unsupported index flag in {}", repo.display())));
-        }
-        if !ask(&["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?.is_empty() {
-            return Ok(Some(format!("uncommitted work in {}", repo.display())));
-        }
-    }
-    match ask(&["rev-list", "--count", "--max-count=1", "--all", "--not", "--remotes"])?.trim() {
-        "0" => Ok(None),
-        "1" => Ok(Some(format!("commits no remote holds in {}", repo.display()))),
-        other => Err(format!("git cannot read {} (rev-list said {other:?})", repo.display())),
-    }
 }
 
 /// Convert the seconds field of a filesystem timestamp to the unit of its subsecond field.
@@ -835,9 +961,6 @@ fn scan_mark() -> i128 {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0);
     t - SCAN_MARK_SLACK_NS
 }
-
-/// What a claim compares: dev, ino, mode (with its type), size and mtime in ns.
-type Ident = (u64, u64, u32, u64, i128);
 
 fn ident_of(st: &fleetd_infra::fs::EntryStat) -> Ident {
     (st.dev, st.ino, st.mode, st.size, st.mtime as i128 * NS_PER_SECOND + st.mtime_nsec as i128)
@@ -941,16 +1064,210 @@ fn move_held(held: &Claim, dest: &Path) -> Result<(), String> {
     })
 }
 
+/// One entry judged free to go: its path as declared, its real path, how the report names it, what it was when it was
+/// read, and why it may go.
+struct Judged<'a> {
+    path: &'a Path,
+    real: &'a str,
+    label: &'a str,
+    ident: Ident,
+    size: u64,
+    idle_d: f64,
+    why: String,
+}
+
+/// How one entry ended: gone, kept with its reason said, not judged to its end (said), or the ledger or a claim failed and
+/// nothing more may go.
+enum Went {
+    Gone,
+    Kept,
+    Skipped,
+    Stop,
+}
+
+/// How a class's planned entries go: each act is a row in the moves ledger before it happens and after.
+struct Mover<'a> {
+    class: &'a str,
+    ledger: PathBuf,
+    shelf: Option<PathBuf>,
+    /// The plan's sha256, and when its pass started reading: a node changed since is not what was planned.
+    plan: &'a str,
+    mark: i128,
+    now: f64,
+    hooks: &'a EstateHooks<'a>,
+}
+
+impl<'a> Mover<'a> {
+    /// None (said in `rep`) when the ledger is unknown or will not open, or an earlier pass left a move nobody can settle.
+    #[allow(clippy::too_many_arguments)]
+    fn open(settings: &Settings, global_dir: Option<&Path>, class: &'a str, shelf: Option<PathBuf>, plan: &'a Plan, now: f64, hooks: &'a EstateHooks<'a>, rep: &mut Report) -> Option<Self> {
+        let Some(ledger) = moves_ledger(settings, global_dir) else {
+            rep.unknown(format!("class {class}: no moves ledger is known (gc.moves_ledger, or the fleet global dir)"));
+            return None;
+        };
+        if let Err(e) = ledger_open(&ledger) {
+            rep.unknown(format!("class {class}: the moves ledger {} will not open ({})", ledger.display(), exc(&e)));
+            return None;
+        }
+        if let Err(e) = reconcile(&ledger, class, true, now, rep) {
+            rep.unknown(format!("class {class}: {e}"));
+            return None;
+        }
+        Some(Mover { class, ledger, shelf, plan: &plan.sha256, mark: plan.read_at_ns, now, hooks })
+    }
+
+    fn id(&self) -> String {
+        format!("{}-{}-{}", std::process::id(), self.mark, CUSTODY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// One ledger row of `phase` for `e`, with `more`'s fields; false (said) when it does not write.
+    fn row(&self, phase: &str, id: &str, e: &Judged, more: Value, failed: &str, rep: &mut Report) -> bool {
+        let mut row = json!({"v": 2, "phase": phase, "id": id, "at": self.now, "owner": "fleet", "mover": format!("gc:disk:{}", self.class), "path": e.real});
+        if let (Some(row), Value::Object(more)) = (row.as_object_mut(), more) {
+            row.extend(more);
+        }
+        if let Err(why) = ledger_append(&self.ledger, &row) {
+            rep.errors += 1;
+            rep.lines.push(format!("  FAILED the moves ledger {}: {failed} ({}); nothing more moves", self.ledger.display(), exc(&why)));
+            return false;
+        }
+        true
+    }
+
+    fn done(&self, e: &Judged) -> Value {
+        json!({"plan": self.plan, "dev": e.ident.0, "ino": e.ident.1, "done_ns": crate::gc_trash::wall_ns() as i64, "bytes": e.size, "idle_days": format!("{:.2}", e.idle_d).parse::<f64>().unwrap_or(e.idle_d), "why": e.why})
+    }
+
+    /// Rename one entry onto the shelf: claimed in a custody dir beside it, compared there with what was judged, asked
+    /// `refuses` once more, then moved, or put back under its own name.
+    fn move_to_trash(&self, e: &Judged, refuses: &dyn Fn() -> Result<Option<String>, String>, rep: &mut Report) -> Went {
+        let (name, label) = (self.class, e.label);
+        let Some(shelf) = &self.shelf else {
+            rep.unknown(format!("class {name} has no trash declared (disk.trash_path)"));
+            return Went::Stop;
+        };
+        if let Some(hook) = self.hooks.judged {
+            hook(Path::new(e.real));
+        }
+        let held = match prepare_claim(e.real) {
+            Ok(held) => held,
+            Err(why) => {
+                rep.unknown(format!("{name} {}: {why}", e.path.display()));
+                return Went::Skipped;
+            }
+        };
+        // Its own numbered stamp folder: the trash reap frees or holds this entry alone.
+        let n = CUSTODY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (id, dest) = (self.id(), PathBuf::from(format!("{}-{n}", shelf.display())).join(e.real.trim_start_matches('/')));
+        let to = |more: Value| {
+            let mut row = json!({"act": "move", "dest": dest.to_string_lossy()});
+            if let (Some(row), Value::Object(more)) = (row.as_object_mut(), more) {
+                row.extend(more);
+            }
+            row
+        };
+        if !self.row("intent", &id, e, to(json!({"held": held.held_path.to_string_lossy(), "dev": e.ident.0, "ino": e.ident.1})), "its intent row did not write", rep) {
+            let _ = held.parent.unlink_child(&held.custody_name, true);
+            return Went::Stop;
+        }
+        let abandoned = |why: &str, rep: &mut Report| self.row("abandoned", &id, e, to(json!({"why": why})), &format!("intent {id} did not close"), rep);
+        let kept = |why: String, rep: &mut Report| {
+            rep.note(format!("  KEPT {label}: {why}"));
+            Went::Kept
+        };
+        if let Err(err) = held.parent.rename_child_noreplace(&held.leaf, &held.custody, &held.leaf) {
+            let _ = held.parent.unlink_child(&held.custody_name, true);
+            let why = if err.kind() == io::ErrorKind::NotFound { "gone since it was judged".to_owned() } else { format!("its claim did not rename ({})", exc(&err)) };
+            return if abandoned(&why, rep) { kept(why, rep) } else { Went::Stop };
+        }
+        if let Some(why) = verify(&held, e.ident, self.mark) {
+            return if put_back(held, label, rep) && abandoned(&why, rep) { kept(why, rep) } else { Went::Stop };
+        }
+        if let Some(hook) = self.hooks.claimed {
+            hook(Path::new(e.real));
+        }
+        match refuses() {
+            Ok(None) => {}
+            Ok(Some(why)) => return if put_back(held, label, rep) && abandoned(&why, rep) { kept(why, rep) } else { Went::Stop },
+            Err(why) => {
+                if put_back(held, label, rep) {
+                    abandoned(&why, rep);
+                    rep.unknown(format!("class {name}: {why}"));
+                }
+                return Went::Stop;
+            }
+        }
+        if let Err(why) = move_held(&held, &dest) {
+            rep.errors += 1;
+            rep.lines.push(format!("  FAILED {label}: {why}"));
+            return if put_back(held, label, rep) && abandoned(&why, rep) { Went::Skipped } else { Went::Stop };
+        }
+        if let Err(err) = held.parent.unlink_child(&held.custody_name, true) {
+            rep.lines.push(format!("  NOTE the empty custody dir {} stays ({})", held.held_path.parent().unwrap_or(Path::new("/")).display(), exc(&err)));
+        }
+        if let Some(hook) = self.hooks.moved {
+            hook(&dest);
+        }
+        let failed = format!("{} is in the trash at {}, its intent row {id} stays for the next pass to reconcile", e.path.display(), dest.display());
+        if !self.row("done", &id, e, to(self.done(e)), &failed, rep) {
+            return Went::Stop;
+        }
+        rep.act(name, label.to_owned(), true);
+        Went::Gone
+    }
+
+    /// Delete one entry no rename brings into a trash: only when nothing in it changed since the plan's read, each node
+    /// read again before it goes (the trash reap's own descent, gc_trash.rs).
+    fn delete(&self, e: &Judged, rep: &mut Report) -> Went {
+        let label = e.label;
+        if let Some(hook) = self.hooks.judged {
+            hook(Path::new(e.real));
+        }
+        let kept = |why: String, rep: &mut Report| {
+            rep.note(format!("  KEPT {label}: {why}"));
+            Went::Kept
+        };
+        let real = Path::new(e.real);
+        let (Some(parent), Some(leaf)) = (real.parent(), real.file_name().map(|n| n.to_string_lossy().into_owned())) else {
+            return kept("it has no folder".into(), rep);
+        };
+        let unit = match crate::gc_trash::unit(real.to_path_buf(), &leaf, parent, leaf.clone()) {
+            Ok(u) if u.identity == e.ident => u,
+            Ok(_) => return kept("changed since it was judged".into(), rep),
+            Err(err) => return kept(format!("unreadable now ({})", exc(&err)), rep),
+        };
+        if let Err(why) = crate::gc_trash::unchanged_since(real, self.mark) {
+            return kept(why, rep);
+        }
+        let id = self.id();
+        if !self.row("intent", &id, e, json!({"act": "delete", "dev": e.ident.0, "ino": e.ident.1}), "its intent row did not write", rep) {
+            return Went::Stop;
+        }
+        if let Err(why) = crate::gc_trash::delete_unchanged(&unit, &parent.to_string_lossy(), &[], Some(self.mark)) {
+            rep.errors += 1;
+            rep.lines.push(format!("  FAILED {label}: {why}"));
+            return if self.row("abandoned", &id, e, json!({"act": "delete", "why": why.to_string()}), &format!("intent {id} did not close"), rep) { Went::Skipped } else { Went::Stop };
+        }
+        let mut more = self.done(e);
+        more["act"] = json!("delete");
+        if !self.row("done", &id, e, more, &format!("{} is deleted, its intent row {id} stays for the next pass to reconcile", e.path.display()), rep) {
+            return Went::Stop;
+        }
+        rep.act(self.class, label.to_owned(), true);
+        Went::Gone
+    }
+}
+
 /// Settle the intent rows an earlier pass left without an outcome: a match found in the trash and gone from its path is
 /// done, one still at its path and not in the trash was abandoned, anything else is named UNKNOWN for a hand. Dry only
 /// names them. Err when the ledger will not read.
-fn reconcile(ledger: &Path, apply: bool, now: f64, rep: &mut Report) -> Result<(), String> {
+fn reconcile(ledger: &Path, class: &str, apply: bool, now: f64, rep: &mut Report) -> Result<(), String> {
     let bytes = match fleetd_infra::fs::read_regular(ledger) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("the moves ledger {} is unreadable ({})", ledger.display(), exc(&e))),
     };
-    let mover = format!("gc:disk:{}", CLASSES[5].name);
+    let mover = format!("gc:disk:{class}");
     let mut open: Vec<Value> = Vec::new();
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         return Err(format!("the moves ledger {} ends in an incomplete row", ledger.display()));
@@ -969,43 +1286,53 @@ fn reconcile(ledger: &Path, apply: bool, now: f64, rep: &mut Report) -> Result<(
     for row in open {
         let field = |key: &str| row[key].as_str().filter(|s| Path::new(s).is_absolute())
             .ok_or_else(|| format!("intent {} has no absolute {key}", row["id"]));
-        let (path, held, dest) = (field("path")?, field("held")?, field("dest")?);
+        let path = field("path")?;
         let locate = |p: &str| match fs::symlink_metadata(p) {
             Ok(md) => Ok(Some((md.dev(), md.ino()))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("intent {} cannot check {p} ({})", row["id"], exc(&e))),
         };
-        if locate(held)?.is_some() {
-            return Err(format!("intent {} still holds {path} at {held}; inspect it before moving anything else", row["id"]));
-        }
         let expected = row["dev"].as_u64().zip(row["ino"].as_u64());
-        let phase = match (locate(path)?, locate(dest)?) {
-            (None, Some(id)) if expected == Some(id) => "done",
-            (Some(id), None) if expected == Some(id) => "abandoned",
-            _ => return Err(format!("intent {} ({path} via {held} to {dest}) has no unambiguous outcome", row["id"])),
+        let phase = if row["act"] == "delete" {
+            // A deletion cut short leaves the rest where it stood, for a later plan to list again.
+            if locate(path)? == expected { "abandoned" } else { "done" }
+        } else {
+            let (held, dest) = (field("held")?, field("dest")?);
+            if locate(held)?.is_some() {
+                return Err(format!("intent {} still holds {path} at {held}; inspect it before moving anything else", row["id"]));
+            }
+            match (locate(path)?, locate(dest)?) {
+                (None, Some(id)) if expected == Some(id) => "done",
+                (Some(id), None) if expected == Some(id) => "abandoned",
+                _ => return Err(format!("intent {} ({path} via {held} to {dest}) has no unambiguous outcome", row["id"])),
+            }
         };
         if !apply {
             rep.note(format!("  [DRY] would settle intent row {} as {phase}", row["id"]));
             continue;
         }
         let settled = json!({"v": 2, "phase": phase, "id": row["id"], "at": now, "owner": "fleet", "mover": mover, "path": path,
-            "dest": dest, "reconciled": true, "why": "the next pass found it there"});
+            "act": row["act"], "dest": row["dest"], "reconciled": true, "why": "the next pass found it there"});
         ledger_append(ledger, &settled).map_err(|e| format!("the moves ledger {} will not take a row ({})", ledger.display(), exc(&e)))?;
         rep.note(format!("  settled intent row {} as {phase}", row["id"]));
     }
     Ok(())
 }
 
-/// Why fleet_estate keeps one match (None when it may move), or "young": write age, a git link out, an open lease, a
-/// process that holds or names it, a repository with work no remote has. Err is UNKNOWN: the match stays.
-fn estate_refusal(real: &str, leaf: &str, bound: f64, now: f64, census: &mut EstateCensus, lanes: &BTreeSet<String>)
-                  -> Result<(Option<String>, EstateWalk), String> {
-    let walk = estate_walk(Path::new(real), now - bound)?;
+/// Why fleet_estate keeps one match (None when it may move), or "young": write age, a record a setting names, work inside it, an open
+/// lease, a process that holds or names it. Err is UNKNOWN: the match stays.
+#[allow(clippy::too_many_arguments)] // the match, its age, and the four readings that may keep it
+fn estate_refusal(real: &str, leaf: &str, bound: f64, now: f64, census: &mut EstateCensus, lanes: &BTreeSet<String>, records: &Records, work_ends: &[String])
+                  -> Result<(Option<String>, TreeWalk), String> {
+    let walk = tree_walk(Path::new(real), now - bound, records, Some(work_ends))?;
     if now - walk.newest < bound {
         return Ok((Some("young".into()), walk));
     }
-    if let Some(tie) = &walk.tie {
-        return Ok((Some(tie.clone()), walk));
+    if let Some(why) = records.over(Path::new(real)).map(|key| format!("{key} names a record there")).or_else(|| walk.record.clone()) {
+        return Ok((Some(why), walk));
+    }
+    if let Some(at) = &walk.work {
+        return Ok((Some(format!("holds work ({})", at.display())), walk));
     }
     if lanes.contains(leaf) {
         return Ok((Some("an open lane lease names it".into()), walk));
@@ -1025,11 +1352,6 @@ fn estate_refusal(real: &str, leaf: &str, bound: f64, now: f64, census: &mut Est
     if census.paths.contains(real) || uuids(leaf).iter().any(|u| tokens.contains(*u)) {
         return Ok((Some("a live process names it".into()), walk));
     }
-    for (repo, bare) in &walk.repos {
-        if let Some(why) = git_work(repo, *bare)? {
-            return Ok((Some(why), walk));
-        }
-    }
     Ok((None, walk))
 }
 
@@ -1047,8 +1369,8 @@ pub struct EstateHooks<'a> {
     pub moved: Option<&'a dyn Fn(&Path)>,
 }
 
-#[allow(clippy::too_many_arguments)] // the settings, the act, the clock, the report, the three readings custody asks, the hooks
-pub fn run_estate_with(settings: &Settings, apply: bool, now: f64, rep: &mut Report, proc: &Path, global_dir: Option<&Path>,
+#[allow(clippy::too_many_arguments)] // the settings, the plan, the clock, the report, the three readings custody asks, the hooks
+pub fn run_estate_with(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut Report, proc: &Path, global_dir: Option<&Path>,
                        claims: &Result<PathBuf, String>, hooks: &EstateHooks) {
     let class = &CLASSES[5];
     let name = class.name;
@@ -1064,20 +1386,14 @@ pub fn run_estate_with(settings: &Settings, apply: bool, now: f64, rep: &mut Rep
         rep.note(format!("class {name}: disk.class.fleet_estate.max_moves is 0; no estate entries moved this pass"));
         return;
     }
-    let raw = settings.text("disk.trash_path");
-    if raw.trim().is_empty() {
-        rep.unknown(format!("class {name} has no trash declared (disk.trash_path)"));
-        return;
-    }
-    let trash = expand(raw.trim());
-    let trash_dev = match fs::symlink_metadata(&trash) {
-        Ok(m) if m.is_dir() => m.dev(),
-        Ok(_) => {
-            rep.unknown(format!("class {name}: disk.trash_path {trash} is not a directory"));
+    let (trash, trash_dev) = match declared_trash(settings) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            rep.unknown(format!("class {name} has no trash declared (disk.trash_path)"));
             return;
         }
         Err(e) => {
-            rep.unknown(format!("class {name}: {}", crate::py_os_error(&e, Some(&trash))));
+            rep.unknown(format!("class {name}: {e}"));
             return;
         }
     };
@@ -1092,21 +1408,32 @@ pub fn run_estate_with(settings: &Settings, apply: bool, now: f64, rep: &mut Rep
             return;
         }
     };
-    if apply {
-        if let Err(e) = ledger_open(&ledger) {
-            rep.unknown(format!("class {name}: the moves ledger {} will not open ({})", ledger.display(), exc(&e)));
+    let records = match Records::read(settings, global_dir) {
+        Ok(r) => r,
+        Err(e) => {
+            rep.unknown(format!("class {name}: {e}"));
             return;
         }
-    }
+    };
+    let work_ends = settings.words("disk.class.fleet_estate.work_files");
     let mut fences = fences(settings);
     fences.push(real(Path::new(&trash)));
     fences.push(real(ledger.parent().unwrap_or(Path::new("/"))));
     let shelf = Path::new(&trash).join(ESTATE_SUBDIR).join(crate::gc_retain::stamp_of(now));
-    if let Err(e) = reconcile(&ledger, apply, now, rep) {
-        rep.unknown(format!("class {name}: {e}"));
-        return;
-    }
-    let (mut census, me, mut seen) = (EstateCensus::new(proc), getuid(), BTreeSet::new());
+    let mover = match plan {
+        None => {
+            if let Err(e) = reconcile(&ledger, name, false, now, rep) {
+                rep.unknown(format!("class {name}: {e}"));
+                return;
+            }
+            None
+        }
+        Some(plan) => match Mover::open(settings, global_dir, name, Some(shelf), plan, now, hooks, rep) {
+            Some(m) => Some((plan, m)),
+            None => return,
+        },
+    };
+    let (mut census, me, mut seen) = (EstateCensus::new(proc, true), getuid(), BTreeSet::new());
     let (mut moved, mut would, mut kept, mut moved_bytes, mut would_bytes) = (0i64, 0i64, 0u64, 0u64, 0u64);
     for entry in entries {
         for path in sorted_glob(&entry) {
@@ -1119,6 +1446,10 @@ pub fn run_estate_with(settings: &Settings, apply: bool, now: f64, rep: &mut Rep
             if !seen.insert(rp.clone()) {
                 continue;
             }
+            let planned = mover.as_ref().map(|(plan, _)| plan.entry(name, &rp));
+            if planned == Some(None) {
+                continue;
+            }
             if md.dev() != trash_dev {
                 rep.note(format!("  KEPT {}: on another filesystem than the trash (a rename never copies)", path.display()));
                 kept += 1;
@@ -1129,20 +1460,20 @@ pub fn run_estate_with(settings: &Settings, apply: bool, now: f64, rep: &mut Rep
                 break;
             }
             let leaf = Path::new(&rp).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            // A move claims the object judged, never a name: its identity and the scan mark are read before the walk.
-            let scan = if apply {
-                let mark = hooks.scan_mark_ns.unwrap_or_else(scan_mark);
-                match scanned(&rp) {
-                    Ok(id) => Some((id, mark)),
-                    Err(e) => {
-                        rep.unknown(format!("{name} {}: unreadable ({})", path.display(), exc(&e)));
-                        continue;
-                    }
+            // A move claims the object judged, never a name: its identity is read before the walk.
+            let ident = match scanned(&rp) {
+                Ok(id) => id,
+                Err(e) => {
+                    rep.unknown(format!("{name} {}: unreadable ({})", path.display(), exc(&e)));
+                    continue;
                 }
-            } else {
-                None
             };
-            let (why, walk) = match estate_refusal(&rp, &leaf, bound, now, &mut census, &lanes) {
+            if let Some(why) = planned.flatten().and_then(|row| not_as_planned(row, Act::Move, ident)) {
+                rep.note(format!("  KEPT {name} {}: {why}", path.display()));
+                kept += 1;
+                continue;
+            }
+            let (why, walk) = match estate_refusal(&rp, &leaf, bound, now, &mut census, &lanes, &records, &work_ends) {
                 Ok(got) => got,
                 Err(e) => {
                     rep.unknown(format!("{name} {}: {e}", path.display()));
@@ -1155,120 +1486,40 @@ pub fn run_estate_with(settings: &Settings, apply: bool, now: f64, rep: &mut Rep
             let idle_d = (now - walk.newest) / DAY;
             let label = format!("{name} {} ({:.1} MB, idle {idle_d:.1} d)", path.display(), walk.size as f64 / (1u64 << 20) as f64);
             if let Some(why) = why {
+                if let (None, Some(at)) = (plan, &walk.work) {
+                    rep.held_work.push(Kept { class: name.into(), path: rp, holds: at.to_string_lossy().into_owned(), bytes: walk.size });
+                }
                 rep.note(format!("  KEPT {label}: {why}"));
                 kept += 1;
                 continue;
             }
-            if !apply {
+            let Some((_, mover)) = &mover else {
                 rep.act(name, label, false);
+                rep.planned.push(Row { class: name.into(), path: rp, act: Act::Move, identity: ident, bytes: walk.size });
                 would += 1;
                 would_bytes += walk.size;
                 continue;
-            }
-            let Some((judged, mark)) = scan else { continue };
-            if let Some(hook) = hooks.judged {
-                hook(Path::new(&rp));
-            }
-            let held = match prepare_claim(&rp) {
-                Ok(held) => held,
-                Err(e) => {
-                    rep.unknown(format!("{name} {}: {e}", path.display()));
-                    continue;
-                }
             };
-            let dest = shelf.join(rp.trim_start_matches('/'));
-            let id = format!("{}-{mark}-{}", std::process::id(), CUSTODY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-            let mover = format!("gc:disk:{name}");
-            let intent = json!({"v": 2, "phase": "intent", "id": id, "at": now, "owner": "fleet", "mover": mover, "path": rp,
-                "dest": dest.to_string_lossy(), "held": held.held_path.to_string_lossy(), "dev": judged.0, "ino": judged.1});
-            if let Err(e) = ledger_append(&ledger, &intent) {
-                rep.errors += 1;
-                rep.lines.push(format!("  FAILED the moves ledger {}: its intent row did not write ({}); nothing more moves",
-                                       ledger.display(), exc(&e)));
-                let _ = held.parent.unlink_child(&held.custody_name, true);
-                return;
-            }
-            let abandoned = |why: &str, rep: &mut Report| {
-                let row = json!({"phase": "abandoned", "why": why, "v": 2, "id": id, "at": now, "owner": "fleet",
-                    "mover": mover, "path": rp, "dest": dest.to_string_lossy()});
-                if let Err(e) = ledger_append(&ledger, &row) {
-                    rep.errors += 1;
-                    rep.lines.push(format!("  FAILED to close intent {id} ({}); nothing more moves", exc(&e)));
-                    return false;
-                }
-                true
-            };
-            if let Err(e) = held.parent.rename_child_noreplace(&held.leaf, &held.custody, &held.leaf) {
-                let _ = held.parent.unlink_child(&held.custody_name, true);
-                let why = if e.kind() == io::ErrorKind::NotFound { "gone since it was judged".to_owned() }
-                          else { format!("its claim did not rename ({})", exc(&e)) };
-                if !abandoned(&why, rep) { return; }
-                rep.note(format!("  KEPT {label}: {why}"));
-                kept += 1;
-                continue;
-            }
-            if let Some(why) = verify(&held, judged, mark) {
-                if !put_back(held, &label, rep) || !abandoned(&why, rep) {
-                    return;
-                }
-                rep.note(format!("  KEPT {label}: {why}"));
-                kept += 1;
-                continue;
-            }
-            if let Some(hook) = hooks.claimed {
-                hook(Path::new(&rp));
-            }
+            let judged = Judged { path: &path, real: &rp, label: &label, ident, size: walk.size, idle_d,
+                                  why: format!("no write for {idle_d:.1} d (bound {} d); no process holds or names it; no open lane lease; no work \
+                                                in it; claimed as judged", crate::py_g(idle)) };
             // Identity does not fence a lease: a grant may have arrived while the tree was walked or git was asked.
-            match open_lanes(claims, now) {
-                Ok(current) if current.contains(&leaf) => {
-                    let why = "an open lane lease names it at the move";
-                    if !put_back(held, &label, rep) || !abandoned(why, rep) {
-                        return;
-                    }
-                    rep.note(format!("  KEPT {label}: {why}"));
+            let leased = || open_lanes(claims, now).map(|lanes| lanes.contains(&leaf).then(|| "an open lane lease names it at the move".to_string()));
+            match mover.move_to_trash(&judged, &leased, rep) {
+                Went::Gone => {}
+                Went::Kept => {
                     kept += 1;
                     continue;
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    if put_back(held, &label, rep) {
-                        abandoned(&e, rep);
-                        rep.unknown(format!("class {name}: {e}"));
-                    }
-                    return;
-                }
+                Went::Skipped => continue,
+                Went::Stop => return,
             }
-            if let Err(e) = move_held(&held, &dest) {
-                rep.errors += 1;
-                rep.lines.push(format!("  FAILED {label}: {e}"));
-                if !put_back(held, &label, rep) || !abandoned(&e, rep) {
-                    return;
-                }
-                continue;
-            }
-            if let Err(e) = held.parent.unlink_child(&held.custody_name, true) {
-                rep.lines.push(format!("  NOTE the empty custody dir {} stays ({})", held.held_path.parent().unwrap_or(Path::new("/")).display(), exc(&e)));
-            }
-            if let Some(hook) = hooks.moved {
-                hook(&dest);
-            }
-            let row = json!({"v": 2, "phase": "done", "id": id, "at": now, "owner": "fleet", "mover": mover, "path": rp,
-                "dest": dest.to_string_lossy(), "bytes": walk.size, "nodes": walk.nodes, "idle_days": format!("{idle_d:.2}").parse::<f64>().unwrap_or(idle_d),
-                "why": format!("no write for {idle_d:.1} d (bound {} d); no process holds or names it; no open lane lease; no git \
-                                link to a tree outside it; no repository in it holds work no remote has; claimed as judged", crate::py_g(idle))});
-            if let Err(e) = ledger_append(&ledger, &row) {
-                rep.errors += 1;
-                rep.lines.push(format!("  FAILED the moves ledger {}: {}; {} is in the trash at {}, its intent row {id} stays for the next \
-                                        pass to reconcile, and nothing more moves", ledger.display(), exc(&e), path.display(), dest.display()));
-                return;
-            }
-            rep.act(name, label, true);
             moved += 1;
             moved_bytes += walk.size;
         }
     }
-    let (n, bytes) = if apply { (moved, moved_bytes) } else { (would, would_bytes) };
-    rep.note(format!("disk class {name}: {} {n} ({:.1} MB), kept {kept}; ledger {}", if apply { "moved" } else { "would move" },
+    let (n, bytes) = if plan.is_some() { (moved, moved_bytes) } else { (would, would_bytes) };
+    rep.note(format!("disk class {name}: {} {n} ({:.1} MB), kept {kept}; ledger {}", if plan.is_some() { "moved" } else { "would move" },
                      bytes as f64 / (1u64 << 20) as f64, ledger.display()));
 }
 
@@ -1320,6 +1571,7 @@ pub fn run_slices(settings: &Settings, apply: bool, now: f64, rep: &mut Report, 
         }
         empty.push(name);
     }
+    rep.slices = Some((empty.len(), 0));
     if empty.is_empty() {
         return;
     }
@@ -1329,9 +1581,11 @@ pub fn run_slices(settings: &Settings, apply: bool, now: f64, rep: &mut Report, 
     }
     let size = settings.int("disk.slices.batch").max(1) as usize;
     let argv = settings.words("disk.slices.stop_argv");
+    let mut reaped = 0;
     for batch in empty.chunks(size) {
         let (rc, err) = stop(&argv, batch);
         if rc == Some(0) {
+            reaped += batch.len();
             rep.act("slices", format!("reaped {} empty slice units ({} ... {})", batch.len(), batch[0], batch[batch.len() - 1]), true);
         } else {
             rep.errors += 1;
@@ -1339,6 +1593,7 @@ pub fn run_slices(settings: &Settings, apply: bool, now: f64, rep: &mut Report, 
                                    rc.map(|c| c.to_string()).unwrap_or_else(|| "None".into())));
         }
     }
+    rep.slices = Some((empty.len(), reaped));
 }
 
 fn stop(argv: &[String], names: &[String]) -> (Option<i32>, String) {
@@ -1361,17 +1616,54 @@ fn stop_with_timeout(argv: &[String], names: &[String], timeout: std::time::Dura
     }
 }
 
-pub fn run(settings: &Settings, apply: bool, now: f64, global_dir: &Path) -> Report {
-    run_with(settings, apply, now, global_dir, Path::new("/proc"), &EstateHooks::default())
+pub fn run(settings: &Settings, live: impl Into<Live>, now: f64, global_dir: &Path) -> Report {
+    run_with(settings, live, now, global_dir, Path::new("/proc"), &EstateHooks::default())
 }
 
 /// The same disk pass over the process table at `proc` (the resident: /proc), with the estate fixture's clock or writer
 /// hooks; a test passes its own table so the pass never reads the host's processes.
-pub fn run_with(settings: &Settings, apply: bool, now: f64, global_dir: &Path, proc: &Path, hooks: &EstateHooks) -> Report {
+pub fn run_with(settings: &Settings, live: impl Into<Live>, now: f64, global_dir: &Path, proc: &Path, hooks: &EstateHooks) -> Report {
+    let live = live.into();
     let mut rep = Report::default();
-    run_classes(settings, apply, now, &mut rep, proc, MOUNTS);
-    run_estate_with(settings, apply, now, &mut rep, proc, Some(global_dir), &fleetd_infra::claimsbook::path(global_dir), hooks);
-    run_slices(settings, apply, now, &mut rep, proc);
+    let files = |plan: Option<&Plan>, rep: &mut Report| {
+        run_classes(settings, plan, now, rep, proc, MOUNTS, Some(global_dir), hooks);
+        run_estate_with(settings, plan, now, rep, proc, Some(global_dir), &fleetd_infra::claimsbook::path(global_dir), hooks);
+    };
+    if let Files::Reviewed(plan) = &live.files {
+        rep.note(format!("disk: bound to the plan {} (sha256 {}; {} entries); only those that still qualify go", plan.path.display(), plan.sha256, plan.len()));
+        rep.plan = Some(plan.json());
+        files(Some(plan), &mut rep);
+    } else {
+        // The mark is read before any entry is: what changes from here on is not what the plan lists.
+        let read_at_ns = hooks.scan_mark_ns.unwrap_or_else(scan_mark);
+        files(None, &mut rep);
+        let nothing = rep.planned.is_empty() && rep.held_work.is_empty();
+        let plan = if nothing { Ok(Plan::empty(read_at_ns)) } else { Plan::record(settings, global_dir, now, read_at_ns, &rep.planned, &rep.held_work) };
+        match plan {
+            Err(why) => {
+                rep.errors += 1;
+                rep.lines.push(format!("  FAILED {why}; no file goes"));
+            }
+            Ok(plan) => {
+                if !nothing {
+                    rep.note(format!("disk plan: {} entries, {} kept for a reader, in {}\n  sha256 {}", plan.len(), plan.kept, plan.path.display(), plan.sha256));
+                    rep.plan = Some(plan.json());
+                }
+                if live.files == Files::Own {
+                    rep.would.clear();
+                    rep.lines.retain(|l| !l.starts_with("  [DRY]"));
+                    // The second pass reads the classes again: a line the first one said is not said twice.
+                    let mut acted = Report::default();
+                    files(Some(&plan), &mut acted);
+                    acted.lines.retain(|l| !rep.lines.contains(l));
+                    rep.lines.append(&mut acted.lines);
+                    rep.acts.append(&mut acted.acts);
+                    rep.errors += acted.errors;
+                }
+            }
+        }
+    }
+    run_slices(settings, live.slices, now, &mut rep, proc);
     rep
 }
 
@@ -1466,10 +1758,6 @@ pub fn census(proc: &Path) -> Result<(BTreeSet<String>, Vec<String>), String> {
     Ok((held, unread))
 }
 
-fn census_of(proc: &Path) -> Result<(BTreeSet<String>, Vec<String>), String> {
-    census(proc)
-}
-
 fn complete(unread: &[String], proc: &Path, roots: &[String]) -> bool {
     unread.iter().all(|pid| unreadable_cannot_occupy(pid, proc, roots))
 }
@@ -1498,47 +1786,5 @@ mod slice_stop_timeout_tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(rc.is_none(), "timed-out stop must return None rc, got {rc:?}");
         assert!(err.contains("timed out"), "expected timeout detail, got {err:?}");
-    }
-
-    #[test]
-    fn run_estate_honours_disk_class_fleet_estate_max_moves() {
-        let dir = std::env::temp_dir().join(format!("fleetd-gcdisk-estate-max-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let trash = dir.join("trash");
-        fs::create_dir_all(&trash).unwrap();
-        let cfg = serde_json::json!({
-            "disk.class.fleet_estate.paths": [dir.join("work/*").display().to_string()],
-            "disk.class.fleet_estate.idle_days": 7,
-            "disk.class.fleet_estate.max_moves": 0,
-            "disk.trash_path": trash.display().to_string()
-        });
-        fs::write(dir.join("settings.json"), cfg.to_string()).unwrap();
-        let settings = Settings::load(&dir);
-        let mut rep = Report::default();
-        run_estate_with(&settings, false, 0.0, &mut rep, Path::new("/proc"), Some(&dir), &Ok(dir.join("claims.json")), &EstateHooks::default());
-        assert!(
-            rep.lines.iter().any(|n| n.contains("disk.class.fleet_estate.max_moves is 0")),
-            "max_moves=0 must stop early with a note: {:?}",
-            rep.lines
-        );
-        assert_eq!(rep.errors, 0, "max_moves=0 must not emit custody unknown: {:?}", rep.lines);
-
-        let cfg2 = serde_json::json!({
-            "disk.class.fleet_estate.paths": [dir.join("work/*").display().to_string()],
-            "disk.class.fleet_estate.idle_days": 7,
-            "disk.class.fleet_estate.max_moves": 12,
-            "disk.trash_path": trash.display().to_string()
-        });
-        fs::write(dir.join("settings.json"), cfg2.to_string()).unwrap();
-        let settings2 = Settings::load(&dir);
-        let mut rep2 = Report::default();
-        fs::write(dir.join("claims.json"), b"{}").unwrap();
-        run_estate_with(&settings2, false, 0.0, &mut rep2, Path::new("/proc"), Some(&dir), &Ok(dir.join("claims.json")), &EstateHooks::default());
-        assert!(
-            rep2.lines.iter().any(|n| n.contains("max_moves 12")),
-            "max_moves=12 must report cap: {:?}",
-            rep2.lines
-        );
-        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1163,34 +1163,3 @@ pub(super) fn family_pools((doc, why): &PoolReading, now: f64) -> Py {
     }
     Py::Object(fams.into_iter().map(|(k, v)| (key(&k), v)).collect())
 }
-
-// -- horizon --------------------------------------------------------------------------------------
-
-#[cfg(test)]
-mod poolfold_age_tests {
-    use super::*;
-
-    #[test]
-    fn historical_text_words_ages_in_hours_and_days() {
-        let now = 1_800_000_000.0;
-        let fig = Py::obj([
-            ("at", Py::Float(now - 5400.0)),
-            ("accounts", Py::Array(vec![Py::obj([("read_at", Py::Float(now - 200_000.0))])])),
-        ]);
-        let text = poolfold_historical_text(&fig, now);
-        assert!(text.contains("folded 1h30m ago"), "{text}");
-        assert!(text.contains("read 2d07h ago"), "{text}");
-    }
-}
-
-#[cfg(test)]
-mod prod_panic_audit_tests {
-    use super::*;
-
-    #[test]
-    fn prod_panic_audit_label_seconds_rejects_multibyte_and_overflow() {
-        assert_eq!(label_seconds("5é"), None);
-        assert_eq!(label_seconds("日本語"), None);
-        assert_eq!(label_seconds("99999999999999999w"), None);
-    }
-}

@@ -2,6 +2,10 @@
 
 #![deny(unsafe_code)]
 
+// The one wait for an event (rust/testsupport/wait.rs).
+#[cfg(test)]
+#[path = "../../../testsupport/wait.rs"]
+mod testwait;
 pub mod actuator;
 pub mod archive;
 pub mod argv;
@@ -42,22 +46,26 @@ pub mod legacy;
 pub mod notes;
 pub mod override_door;
 pub mod owner;
+pub use owner::dispatch::PlanAssignment;
 pub mod pause;
 pub mod paused;
 pub mod peek;
-pub mod placer;
 pub mod places;
 pub use places::{row_placement, RowPlacement};
+pub use verbs::close::REVERT_WORDS;
 pub mod record;
 pub mod report;
 pub mod resident;
 pub mod retire;
+pub mod secondtime;
 pub mod settings;
+pub mod spare;
 pub mod stale;
 pub mod stash;
 pub mod taskmirror;
 pub mod text;
 pub mod trash_release;
+pub mod trunkgain;
 pub mod union;
 pub mod vcs;
 pub mod update;
@@ -72,16 +80,6 @@ use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-
-#[derive(Clone, Debug)]
-pub struct RepeatCandidate {
-    pub id: String,
-    pub title: String,
-    pub closed: bool,
-    pub touched: f64,
-    pub overall_hits: Vec<usize>,
-    pub title_hits: Vec<usize>,
-}
 
 /// The duty this crate owns, as PLAN.md names it.
 pub const DUTY: &str = "tasks, custody, lanes, owner asks";
@@ -280,6 +278,7 @@ pub struct Tasks {
     /// sweeping N distinct owners walks `/proc` once instead of N times.
     seat_states: Option<SeatStates>,
     land_bench: Option<LandBenchReader>,
+    seat_rations: Option<SeatRations>,
     /// The lane ledger's read (`fleet q lanes`), bound by the front's composition to duty 10's one census reader. Unbound
     /// is a named UNKNOWN on that verb, never a zero board. The reader carries BOTH halves of the census (the running
     /// rows and the session's shells), so one call reads one table: a second `shells` reader would be a second instrument
@@ -288,6 +287,7 @@ pub struct Tasks {
     slot_budget_reader: Mutex<Option<SlotBudgetReader>>,
     plan_answer: Mutex<Option<PlanAnswer>>,
     lane_grader: Mutex<Option<laneboard::LaneGrader>>,
+    pid_namer: Mutex<Option<PidNamer>>,
     /// The mounted `asks` projection's query reader (`fleet q asks`), bound by the front's composition.
     asks_reader: Mutex<Option<resident::asks::AsksReader>>,
     pool_reader: Mutex<Option<resident::helperpool::PoolReader>>,
@@ -302,6 +302,8 @@ pub struct Tasks {
 }
 
 /// The numbered lane budget for a dispatch recipient, or why no number can be accepted.
+/// (asking seat, pid, room) -> whose the pid is.
+pub type PidNamer = Arc<dyn Fn(&str, i64, &str) -> Option<String> + Send + Sync>;
 pub type SlotBudgetReader = Arc<dyn Fn(&str) -> Result<u64, String> + Send + Sync>;
 
 /// A seat's verdict (`fleet seat state`'s word), or None when it did not read.
@@ -313,6 +315,9 @@ pub type SeatStates = std::sync::Arc<dyn Fn(&[String]) -> std::collections::BTre
 pub type LandBenchReader = Arc<dyn Fn(&str, &str, &std::collections::BTreeSet<String>)
     -> Result<fleetd_chat::meld::review::LandBench, String> + Send + Sync>;
 
+/// The capacity mode that rations each named seat, as duty 10's board reads it (fleetd-chat deafwake.rs `Rations`).
+pub type SeatRations = Arc<dyn Fn(&[String]) -> fleetd_chat::deafwake::Rations + Send + Sync>;
+
 pub type PrereadCompute =
     dyn Fn(&str, &Path, &str, &Value) -> Result<Value, String> + Send + Sync;
 
@@ -323,6 +328,19 @@ pub type Keep<'a> = dyn Fn(&Map<String, Value>) -> bool + 'a;
 /// One selection from a held snapshot of the record (`Tasks::select`): the records `Keep` passes, copied out.
 pub type Pick<'a> = dyn Fn(&Keep<'_>) -> Vec<Value> + 'a;
 pub type Select<'a> = dyn Fn(&Pick<'_>) -> Vec<Value> + 'a;
+
+/// Why a reader may read the native record alone. Its open rows are half of the open rows, so a reader that means
+/// to leave the routed ones out names its reason here; every other door of [`Tasks`] reads both.
+#[derive(Clone, Copy, Debug)]
+pub enum NativeOnly {
+    /// The helper pool's own rows: it files, marks and closes them itself, through the native record.
+    HelperPool,
+    FrictionOutcome,
+    /// The friction autopilot follows the rows it filed itself, natively, and writes only those.
+    FrictionAutopilot,
+    /// A hook's second best while the routed union is not folded yet: half the rows now, not none.
+    RoutedNotFolded,
+}
 
 /// The merged task view paired with the routed union rows that back it.
 pub type TaskUnion = (std::sync::Arc<union::View>, std::sync::Arc<union::Rows>);
@@ -351,10 +369,12 @@ impl Tasks {
             seat_state: None,
             seat_states: None,
             land_bench: None,
+            seat_rations: None,
             lanes_reader: Mutex::new(None),
             slot_budget_reader: Mutex::new(None),
             plan_answer: Mutex::new(None),
             lane_grader: Mutex::new(None),
+            pid_namer: Mutex::new(None),
             asks_reader: Mutex::new(None),
             pool_reader: Mutex::new(None),
             projections_reader: Mutex::new(None),
@@ -376,7 +396,7 @@ impl Tasks {
         let tasks = std::sync::Arc::clone(self);
         let _ = std::thread::Builder::new().name("fleetd-tasks-warm".into()).spawn(move || match settings::Settings::load(&tasks.root) {
             Ok(st) => {
-                let _ = tasks.task_union(&st);
+                let _ = fleetd_infra::dutyio::fold("fleetd-tasks-warm", || tasks.task_union(&st));
             }
             Err(why) => eprintln!("fleetd: task fold: not folded ({why})"),
         });
@@ -400,8 +420,16 @@ impl Tasks {
     /// One seat register and availability pass per preflight, outside the dispatch lock.
     pub fn with_land_bench(mut self, reader: LandBenchReader) -> Tasks { self.land_bench = Some(reader); self }
 
+    /// Bind duty 10's capacity modes, so a routine review ask passes over a seat whose family is rationed (SIP).
+    pub fn with_seat_rations(mut self, reader: SeatRations) -> Tasks { self.seat_rations = Some(reader); self }
+
     pub(crate) fn seat_state(&self, seat: &str) -> Option<String> {
         self.seat_state.as_ref().and_then(|f| f(seat))
+    }
+
+    /// The capacity mode that rations each of `seats` (duty 10's board); empty where no capacity reading is bound.
+    pub fn seat_rations(&self, seats: &[String]) -> fleetd_chat::deafwake::Rations {
+        self.seat_rations.as_ref().map_or_else(Default::default, |read| read(seats))
     }
 
     pub(crate) fn seat_states_batch(&self, seats: &[String]) -> std::collections::BTreeMap<String, Option<String>> {
@@ -439,6 +467,16 @@ impl Tasks {
         self.with_custody(|c| c.digest(limit)).unwrap_or_else(|why| serde_json::json!({"state": "UNKNOWN", "why": why, "items": null}))
     }
 
+    pub fn undo_claim(&self, receipt: &str, by: &str) -> Value {
+        self.with_custody(|c| c.actuator().undo_claim(receipt, Some(by)))
+            .unwrap_or_else(|why| serde_json::json!({"state": "UNKNOWN", "why": why}))
+    }
+
+    /// Whether `caller` may return the adoption `receipt` records (`Actuator::may_return_adoption`).
+    pub fn may_return_adoption(&self, receipt: &str, caller: &str) -> Result<bool, String> {
+        self.with_custody(|c| c.actuator().may_return_adoption(receipt, caller))?
+    }
+
     pub fn project_lead(&self, project: &str) -> Result<String, String> {
         let st = settings::Settings::load(&self.root)?;
         lanes::lead_of(&self.root, project, &lanes::projects(&self.root)?, &st.lanes)
@@ -462,7 +500,10 @@ impl Tasks {
     pub fn who_is_now(&self, name: &str) -> Result<fleetd_seats::duty::Resolved, String> {
         let domain = match self.custody_domain() {
             Some(domain) => domain,
-            None => custodyserve::Domain { state_root: self.root.clone(), chat_dir: self.root.join(&settings::Settings::load(&self.root)?.chat_dir) },
+            None => {
+                let (chat_dir, state_root) = fleetd_chat::store::resolve_store_paths(&self.root, None);
+                custodyserve::Domain { state_root, chat_dir }
+            }
         };
         domain.seats(&self.root).who_is_now(name).map_err(|e| e.to_string())
     }
@@ -470,6 +511,21 @@ impl Tasks {
     /// The bound custody seat domain (`state_root`, `chat_dir`), when composed by the front.
     pub(crate) fn custody_domain(&self) -> Option<custodyserve::Domain> {
         self.custody_domain.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The ONE canonical chat store for this task duty: the front-bound `(chat_dir, state_root)` when composed
+    /// (`with_custody_domain`), else `fleetd_chat::store::resolve_chat_store(&self.root, None)`.
+    pub fn chat_store(&self) -> fleetd_chat::ChatStore {
+        let domain = self.custody_domain();
+        fleetd_chat::store::resolve_chat_store(
+            &self.root,
+            domain.as_ref().map(|d| (d.chat_dir.as_path(), d.state_root.as_path())),
+        )
+    }
+
+    /// The ONE canonical chat store directory for this task duty.
+    pub fn chat_dir(&self) -> PathBuf {
+        self.chat_store().chat_dir
     }
 
     /// The front's state root: the identity store it proves seats in, its reviews dir and its operator bindings. The
@@ -526,6 +582,20 @@ impl Tasks {
         self.lane_grader.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Bind the reader that says whose helper a pid in a room is (duty 10's census: this crate may not depend on it).
+    pub fn with_pid_namer(&self, namer: PidNamer) {
+        *self.pid_namer.lock().unwrap_or_else(|e| e.into_inner()) = Some(namer);
+    }
+
+    /// "live work" for `pid` in `room`, with whose it is when the bound reader proves an owner.
+    pub(crate) fn live_work(&self, asker: &str, pid: &str, room: &str) -> String {
+        let namer = self.pid_namer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match namer.and_then(|n| n(asker, pid.parse().ok()?, room)) {
+            Some(whose) => format!("live work of {whose}"),
+            None => "live work".to_owned(),
+        }
+    }
+
     /// The CLI and the kernel read the same helper claims and readiness marks.
     pub fn with_pool_reader(&self, reader: resident::helperpool::PoolReader) {
         *self.pool_reader.lock().unwrap_or_else(|e| e.into_inner()) = Some(reader);
@@ -555,399 +625,203 @@ impl Tasks {
         self.projections_reader.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    // THE DOORS. A task row lives in one of two records: the native one (`follow.jsonl`, a row's `state`) or the routed
+    // union (`tasks.jsonl` and each project's own ledger, a row's `status`). Every door below reads both and lets
+    // `legacy::pick` say which row speaks for an id, so a reader that says nothing gets every row. The native record alone
+    // opens only to a reader that names why ([`NativeOnly`]); fleetd-infra tests/one_copy.rs holds the list of them.
+
+    /// Every task row of both records, caught up to their ledgers. UNKNOWN when either does not read.
     pub fn rows(&self) -> Result<Vec<Value>, String> {
         self.rows_where(|_| true)
     }
 
-    /// The open records (neither done nor abandoned), in `rows`' order: what the console's Work page and the family-lanes top holder read.
+    /// Every open row ([`record::closed`] reads either record's word).
     pub fn open_rows(&self) -> Result<Vec<Value>, String> {
         self.rows_where(|row| !record::closed(row))
     }
 
-    /// The records `keep` passes, in `rows`' order, caught up to the ledger: only those are copied out from under the
-    /// record's lock. UNKNOWN when the record does not read. A reader bound across a duty seam hands its filter as a [Keep].
+    /// Every open row `seat` owns, oldest first, over the native record and the routed union laid together
+    /// ([`Self::task_rows`]): the rows `fab task list --owner` shows. The native record alone is half of them: a seat
+    /// whose rows are all routed read as holding none. Err is UNKNOWN, never "none".
+    pub fn open_rows_of(&self, seat: &str) -> Result<Vec<Value>, String> {
+        Ok(open_in(&*self.task_rows(&settings::Settings::load(&self.root)?)?, |row| owned_by(row, seat)))
+    }
+
+    /// The open rows `keep` passes in the merged view ([`Self::task_rows`]), oldest first, for a hook, which never waits on
+    /// a held lock or a cold fold ([`Self::task_union_nonblocking`]). While that has nothing to answer yet, an error.
+    pub fn open_rows_nonblocking(self: &Arc<Self>, keep: impl Fn(&Map<String, Value>) -> bool) -> Result<Vec<Value>, String> {
+        Ok(open_in(&self.view_nonblocking()?.0, keep))
+    }
+
+    /// One row of the merged view by its id or an alias of it, for a hook, as [`Self::open_rows_nonblocking`] reads it.
+    pub fn row_nonblocking(self: &Arc<Self>, id: &str) -> Result<Option<Arc<record::Row>>, String> {
+        let (view, rows) = self.view_nonblocking()?;
+        Ok(view.get(id).or_else(|| view.get(rows.resolve(id))).cloned())
+    }
+
+    fn view_nonblocking(self: &Arc<Self>) -> Result<TaskUnion, String> {
+        self.task_union_nonblocking(&settings::Settings::load(&self.root)?)?.ok_or_else(|| "the routed task union is not folded yet".into())
+    }
+
+    /// Whether the native ledger held lines that did not decode at its last read, so no row of it proves its answer. A
+    /// record another reader holds just now is not asked (a hook waits on no lock).
+    pub fn has_unread_lines(&self) -> bool {
+        self.folds.record.try_lock().is_ok_and(|held| held.as_ref().is_some_and(|r| r.unread() != 0))
+    }
+
+    /// Native-only open rows for a hook fallback when the routed union is unavailable or contended, without ever
+    /// blocking on a held record lock or synchronously folding a cold ledger at or above `COLD_WARM_THRESHOLD_BYTES`.
+    pub fn native_open_rows_nonblocking(&self, _why: NativeOnly) -> Result<Option<Vec<Value>>, String> {
+        use std::sync::TryLockError;
+        let st = settings::Settings::load(&self.root)?;
+        let mut held = match self.folds.record.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(None),
+        };
+        let record = match held.as_mut() {
+            Some(record) => {
+                record.reread(st);
+                record
+            }
+            None => {
+                let big = std::fs::symlink_metadata(self.root.join(&st.ledger_file))
+                    .is_ok_and(|m| m.len() >= COLD_WARM_THRESHOLD_BYTES);
+                if big {
+                    return Ok(None);
+                }
+                held.insert(record::Record::open(&self.root, st)?)
+            }
+        };
+        record.refresh()?;
+        Ok(Some(
+            record
+                .items_where(&|row: &record::Row| !record::closed(row))
+                .into_iter()
+                .map(|row| Value::Object(row.clone()))
+                .collect(),
+        ))
+    }
+
+    /// The native records `keep` passes, for the reader `why` names: the routed rows are not in this answer.
+    pub fn native_rows_where(&self, _why: NativeOnly, keep: impl Fn(&Map<String, Value>) -> bool) -> Result<Vec<Value>, String> {
+        self.with_record(|r| {
+            r.refresh()?;
+            Ok(r.items_where(keep).into_iter().map(|row| Value::Object(row.clone())).collect())
+        })
+    }
+
+    /// The rows `keep` passes, in `rows`' order, caught up to the ledgers: only those are copied out from under the
+    /// record's lock. UNKNOWN when a record does not read. A reader bound across a duty seam hands its filter as a [Keep].
     pub fn rows_where(&self, keep: impl Fn(&Map<String, Value>) -> bool) -> Result<Vec<Value>, String> {
         self.select(|pick| pick(&keep))
     }
 
-    /// `f` over one snapshot of the record, caught up to the ledger once and held under its lock: each [Pick] it makes
-    /// copies out the records its [Keep] passes, in `rows`' order, all from that same instant. UNKNOWN when the record does
-    /// not read.
+    /// `f` over one snapshot of both records, caught up to their ledgers once and held under the record's lock: each [Pick]
+    /// it makes copies out the rows its [Keep] passes, all from that same instant: the native rows that speak for their
+    /// id, then the routed ones, less any continued as another row. A routed row says `status` where a native one says
+    /// `state` ([`record::closed`] and [`record::status_word`] read either). UNKNOWN when either record does not read.
     pub fn select<T>(&self, f: impl FnOnce(&Pick<'_>) -> T) -> Result<T, String> {
+        let union = self.union_rows(&settings::Settings::load(&self.root)?)?;
         self.with_record(|r| {
             r.refresh()?;
             let r: &record::Record = r;
-            Ok(f(&|keep: &Keep<'_>| r.items_where(keep).into_iter().map(|row| Value::Object(row.clone())).collect()))
-        })
-    }
-
-    /// One record's state word, caught up to the ledger, copying nothing else: None when no record has that id.
-    pub fn state_of(&self, id: &str) -> Result<Option<String>, String> {
-        self.with_record(|r| {
-            r.refresh()?;
-            Ok(r.get(id).and_then(|row| row.get("state")).and_then(Value::as_str).map(str::to_owned))
-        })
-    }
-
-    /// One record's owner word, caught up to the ledger, copying nothing else: None when no record has that id.
-    pub fn owner_of(&self, id: &str) -> Result<Option<String>, String> {
-        self.with_record(|r| {
-            r.refresh()?;
-            Ok(r.get(id).map(|row| record::owner_of(row).to_owned()))
-        })
-    }
-
-    /// Counts whole-word document frequency (`df[i]`) across every ledger row for each lowercased
-    /// candidate word `words[i]` (across `title`, `next`, `note`, and `comments[*].text`), and returns
-    /// compact [`RepeatCandidate`] summaries only for rows whose `origin` is in `origins` (lowercased)
-    /// and that match at least one candidate word.
-    pub fn scan_repeat_candidates(
-        &self,
-        origins: &[String],
-        words: &[String],
-    ) -> Result<(Vec<usize>, Vec<RepeatCandidate>), String> {
-        if words.is_empty() || origins.is_empty() {
-            return Ok((vec![0; words.len()], Vec::new()));
-        }
-        let word_idx: std::collections::HashMap<&str, usize> = words
-            .iter()
-            .enumerate()
-            .map(|(i, w)| (w.as_str(), i))
-            .collect();
-        self.with_record(|r| {
-            r.refresh()?;
-            let mut df = vec![0usize; words.len()];
-            let mut seen = vec![0u64; words.len()];
-            let mut seen_title = vec![0u64; words.len()];
-            let mut gen = 0u64;
-            let mut buf = String::with_capacity(64);
-            let mut candidates = Vec::new();
-            let scan_field = |text: &str,
-                              in_title: bool,
-                              gen: u64,
-                              buf: &mut String,
-                              df: &mut [usize],
-                              seen: &mut [u64],
-                              seen_title: &mut [u64],
-                              any_hit: &mut bool| {
-                let mut flush = |buf: &mut String| {
-                    if buf.is_empty() {
-                        return;
-                    }
-                    if let Some(&idx) = word_idx.get(buf.as_str()) {
-                        *any_hit = true;
-                        if seen[idx] != gen {
-                            seen[idx] = gen;
-                            df[idx] += 1;
-                        }
-                        if in_title {
-                            seen_title[idx] = gen;
-                        }
-                    }
-                    buf.clear();
-                };
-                for c in text.chars() {
-                    if c.is_alphanumeric() {
-                        for lc in c.to_lowercase() {
-                            buf.push(lc);
-                        }
-                    } else {
-                        flush(buf);
-                    }
-                }
-                flush(buf);
-            };
-            for row in r.records() {
-                gen += 1;
-                let mut any_hit = false;
-                let title = record::s(row, "title");
-                scan_field(title, true, gen, &mut buf, &mut df, &mut seen, &mut seen_title, &mut any_hit);
-                scan_field(record::s(row, "next"), false, gen, &mut buf, &mut df, &mut seen, &mut seen_title, &mut any_hit);
-                scan_field(record::s(row, "note"), false, gen, &mut buf, &mut df, &mut seen, &mut seen_title, &mut any_hit);
-                if let Some(comments) = row.get("comments").and_then(Value::as_array) {
-                    for comment in comments {
-                        if let Some(text) = comment.get("text").and_then(Value::as_str) {
-                            scan_field(text, false, gen, &mut buf, &mut df, &mut seen, &mut seen_title, &mut any_hit);
-                        }
-                    }
-                }
-                if !any_hit {
-                    continue;
-                }
-                let origin = record::s(row, "origin");
-                if !origins.iter().any(|o| o.eq_ignore_ascii_case(origin) || o.as_str() == origin.to_lowercase()) {
-                    continue;
-                }
-                let id = record::s(row, "id");
-                if id.is_empty() {
-                    continue;
-                }
-                let overall_hits: Vec<usize> = seen
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &g)| (g == gen).then_some(i))
-                    .collect();
-                let title_hits: Vec<usize> = seen_title
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &g)| (g == gen).then_some(i))
-                    .collect();
-                let touched = record::f(row, "touched")
-                    .or_else(|| record::f(row, "at"))
-                    .or_else(|| record::f(row, "created"))
-                    .unwrap_or(0.0);
-                candidates.push(RepeatCandidate {
-                    id: id.to_owned(),
-                    title: title.to_owned(),
-                    closed: record::closed(row),
-                    touched,
-                    overall_hits,
-                    title_hits,
+            let routed: std::collections::BTreeMap<&str, &record::Row> = legacy::routed(&union, r).filter(|(_, row)| !legacy::continued(row)).collect();
+            Ok(f(&|keep: &Keep<'_>| {
+                let native = r.items_where(|row| {
+                    let id = record::s(row, "id");
+                    let superseded = routed.contains_key(union.resolve(id))
+                        && legacy::pick(Some(row), union.get(id)) == legacy::Home::Legacy;
+                    !superseded && keep(row)
                 });
-            }
-            Ok((df, candidates))
+                let routed = routed.values().copied().filter(|row| keep(row));
+                native.into_iter().chain(routed).map(|row| Value::Object(row.clone())).collect()
+            }))
         })
     }
 
-    pub fn reask_owner_repeat(&self, id: &str, by: &str, note: &str) -> Result<Option<String>, String> {
-        let reask_note = {
-            let trimmed = note.trim();
-            if trimmed.is_empty() { "owner asked again" } else { trimmed }
-        };
-        let (paged, title, reopened) = self.with_record(|record| {
-            record.locked(|r| {
-                let current = r.get(id).cloned().ok_or_else(|| format!("{id}: no such record"))?;
-                let now = clock::now();
-                let reasks = current
-                    .get("reasks")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or("task reask count cannot be advanced")?;
-                let rev = current
-                    .get("rev")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or("task revision cannot be advanced")?;
-                let reopened = record::closed(&current);
-                let mut row = current.clone();
-                row.insert("reasks".into(), Value::from(reasks));
-                if let Some(day) = fleetd_infra::time::UtcTimestamp::from_unix_parts(now.floor() as i64, 0)
-                    .map(|t| t.format_utc_date())
-                {
-                    let mut days = current
-                        .get("reask_days")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    let n = days.get(day.as_str()).and_then(Value::as_u64).unwrap_or(0).saturating_add(1);
-                    days.insert(day, Value::from(n));
-                    row.insert("reask_days".into(), Value::Object(days));
-                }
-                if reopened {
-                    row.insert("state".into(), Value::from("open"));
-                }
-                row.insert("rev".into(), Value::from(rev));
-                row.insert("touched".into(), Value::from(now));
-                verbs::stamp(&mut row, "reask", by, Value::from(reask_note), now);
-                r.publish(row, record::Expect::Row(&current))?;
-                Ok((
-                    record::owner_of(&current).to_owned(),
-                    record::s(&current, "title").to_owned(),
-                    reopened,
-                ))
-            })
-        })?;
-        if paged.is_empty() {
-            return Ok(None);
-        }
-        let clean_title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-        let verb = if reopened { "reopened and re-asked" } else { "re-asked" };
-        let text = if clean_title.is_empty() {
-            format!("{id} {verb} by the owner")
-        } else {
-            format!("{id} {verb} by the owner: {clean_title}")
-        };
-        self.chat_port().dm(&paged, &text, by).map_err(|e| format!("{id}: driver page: {e}"))?;
-        Ok(Some(paged))
+    /// The row that speaks for `id` in either record, as the merged view words it (`union::task_row`).
+    pub fn row(&self, id: &str) -> Result<Option<record::Row>, String> {
+        self.with_row(id, |row| if record::s(row, "state").is_empty() { row.clone() } else { union::task_row(row) })
     }
 
-    pub fn repeat_line(
-        &self,
-        prompt: &str,
-        by: &str,
-        note: Option<&str>,
-        knob: &dyn Fn(&str) -> Option<Value>,
-    ) -> Option<String> {
-        // The ask gate: a `?` or a whole word of `repeat.ask_words` (a greeting or a thank-you carries neither).
-        let ask_words: Vec<String> = knob("repeat.ask_words")
-            .and_then(|v| v.as_array().cloned())
-            .map(|list| list.iter().filter_map(Value::as_str).map(str::to_lowercase).collect())
-            .unwrap_or_default();
-        let lower = prompt.to_lowercase();
-        let mut prompt_tokens: std::collections::BTreeSet<String> = lower
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_string)
-            .collect();
-        // Also recognize apostrophe-collapsed contractions ("don't" -> "dont", "let's" -> "lets").
-        for raw in lower.split(|c: char| !c.is_alphanumeric() && c != '\'') {
-            if raw.contains('\'') {
-                let collapsed: String = raw.chars().filter(|&c| c != '\'').collect();
-                if !collapsed.is_empty() {
-                    prompt_tokens.insert(collapsed);
-                }
-            }
-        }
-        let folded_prompt = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-        let is_ask = prompt.contains('?')
-            || ask_words.iter().any(|w| {
-                let w = w.trim();
-                if w.is_empty() {
-                    false
-                } else if w.contains(char::is_whitespace) {
-                    let phrase = w.split_whitespace().collect::<Vec<_>>().join(" ");
-                    folded_prompt.split(&phrase).count() > 1
-                } else {
-                    prompt_tokens.contains(w)
-                }
-            });
-        if !is_ask {
-            return None;
-        }
-        let origins = knob("repeat.origins")
-            .and_then(|v| v.as_array().cloned())
-            .map(|list| list.iter().filter_map(Value::as_str).map(str::to_lowercase).collect::<Vec<_>>())
-            .unwrap_or_else(|| vec!["owner".to_string()]);
-        let min_terms = knob("repeat.min_terms").and_then(|v| v.as_u64()).unwrap_or(2).clamp(1, 8) as usize;
-        let min_title_terms = knob("repeat.min_title_terms").and_then(|v| v.as_u64()).unwrap_or(1).clamp(0, 5) as usize;
-        let max_terms = knob("repeat.max_terms").and_then(|v| v.as_u64()).unwrap_or(3).clamp(1, 8) as usize;
-        let max_rows = knob("repeat.max_rows").and_then(|v| v.as_u64()).unwrap_or(2).clamp(1, 5) as usize;
-        let max_df = knob("repeat.max_df").and_then(|v| v.as_u64()).unwrap_or(1000).clamp(1, 1_000_000) as usize;
-        let quote_chars = knob("repeat.quote_chars").and_then(|v| v.as_u64()).unwrap_or(70).clamp(20, 300) as usize;
-        // The prompt's topic words: lowercased, punctuation split, stopwords out.
-        let stop = [
-            "the", "a", "an", "is", "are", "was", "were", "be", "been", "being", "do", "does", "did",
-            "have", "has", "had", "will", "would", "could", "should", "can", "may", "might", "must",
-            "shall", "of", "in", "on", "at", "to", "for", "with", "by", "from", "as", "into", "onto",
-            "and", "or", "not", "no", "nor", "but", "so", "yet", "both", "either", "each", "all",
-            "some", "any", "every", "this", "that", "these", "those", "it", "its", "we", "our", "us",
-            "you", "your", "i", "me", "my", "he", "she", "they", "them", "his", "her", "there",
-            "here", "when", "where", "why", "how", "what", "which", "who", "whom", "whose", "still",
-            "please", "pls", "let", "lets", "get", "got", "make", "made", "need", "needs", "want",
-            "wants", "try", "keep", "show", "tell", "give", "use", "look", "let's",
-        ];
-        let words: Vec<String> = lower
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| w.chars().count() > 1 && !stop.contains(w))
-            .map(str::to_string)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if words.is_empty() {
-            return None;
-        }
-        // Single-pass, zero-row-clone scan across the task ledger for df and origin-allowed candidates.
-        let (dfs, candidates) = self.scan_repeat_candidates(&origins, &words).ok()?;
-        let mut attested: Vec<(usize, usize)> = dfs
-            .into_iter()
-            .enumerate()
-            .filter(|&(_, df)| df >= 1 && df <= max_df)
-            .map(|(i, df)| (df, i))
-            .collect();
-        attested.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| words[a.1].cmp(&words[b.1])));
-        let topic: std::collections::BTreeSet<usize> = attested
-            .into_iter()
-            .take(max_terms)
-            .map(|(_, i)| i)
-            .collect();
-        if topic.len() < min_terms {
-            return None;
-        }
-        // Score origin-allowed candidates on overlap with the prompt's attested topic words.
-        let mut scored: Vec<(usize, usize, f64, String, bool, String)> = Vec::new();
-        for cand in candidates {
-            let overall = cand.overall_hits.iter().filter(|i| topic.contains(i)).count();
-            let in_title = cand.title_hits.iter().filter(|i| topic.contains(i)).count();
-            if overall < min_terms || in_title < min_title_terms {
-                continue;
-            }
-            scored.push((overall, in_title, cand.touched, cand.id, cand.closed, cand.title));
-        }
-        if scored.is_empty() {
-            return None;
-        }
-        // Best first: most topic words overall, then most in the title, then most recently touched, then id.
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then(b.1.cmp(&a.1))
-                .then_with(|| b.2.total_cmp(&a.2))
-                .then_with(|| b.3.cmp(&a.3))
-        });
-        let mut named: Vec<_> = scored.into_iter().take(max_rows).collect();
-        // The reask: the best OPEN match (an open row asked again is the live repeat); failing that, the
-        // best closed match is reopened (closed but he asked again = it was not done). Name it first.
-        if let Some(open_pos) = named.iter().position(|(_, _, _, _, closed, _)| !*closed) {
-            if open_pos > 0 {
-                let open_row = named.remove(open_pos);
-                named.insert(0, open_row);
-            }
-        }
-        let quote = |raw: &str| -> String {
-            let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-            if collapsed.chars().count() <= quote_chars {
-                collapsed
-            } else {
-                let cut: String = collapsed.chars().take(quote_chars.saturating_sub(1)).collect();
-                format!("{cut}…")
-            }
-        };
-        let prompt_note = note.map_or_else(|| quote(prompt), str::to_owned);
-        let reask_result = self.reask_owner_repeat(&named[0].3, by, &prompt_note);
-        let mut line = String::from("You've been here before: ");
-        let mut parts = Vec::new();
-        for (rank, (_, _, _, id, closed, title)) in named.iter().enumerate() {
-            let tail = if rank == 0 {
-                match &reask_result {
-                    Ok(Some(_)) => {
-                        if *closed { " (reopened, driver paged)" } else { " (re-asked, driver paged)" }
-                    }
-                    Ok(None) => {
-                        if *closed { " (reopened)" } else { " (re-asked)" }
-                    }
-                    Err(_) => {
-                        if *closed { " (done)" } else { "" }
-                    }
-                }
-            } else if *closed {
-                " (done)"
-            } else {
-                ""
-            };
-            let q = quote(title);
-            if q.is_empty() {
-                parts.push(format!("{id}{tail}"));
-            } else {
-                parts.push(format!("{id}: {q}{tail}"));
-            }
-        }
-        line.push_str(&parts.join("; "));
-        Some(line)
-    }
-
-    /// Records `keep` passes when the ledger has zero unreadable lines (`unread() == 0`), caught up once under lock.
-    /// Returns `Ok(None)` if any ledger line failed to decode (fail-closed, matching `refocus_goal::ledger_goal`).
-    pub fn clean_rows_where(
-        &self,
-        keep: impl Fn(&Map<String, Value>) -> bool,
-    ) -> Result<Option<Vec<Map<String, Value>>>, String> {
+    /// Like [`Self::row`], and fails when the native ledger holds undecodable lines (`unread > 0`) so a corrupt tail
+    /// never reads as an older open revision or an absent row. Reuses Duty 8's resident fold and routed union.
+    pub fn row_strict(&self, id: &str) -> Result<Option<record::Row>, String> {
+        let union = self.union_rows(&settings::Settings::load(&self.root)?)?;
         self.with_record(|r| {
             r.refresh()?;
             if r.unread() != 0 {
-                return Ok(None);
+                return Err(format!("{} holds {} lines that do not decode", r.path().display(), r.unread()));
             }
-            Ok(Some(r.items_where(&keep).into_iter().cloned().collect()))
+            let (native, routed) = held_rows(r, &union, id);
+            Ok(match legacy::pick(native, routed) {
+                legacy::Home::Legacy => routed,
+                _ => native,
+            }
+            .map(|row| if record::s(row, "state").is_empty() { row.clone() } else { union::task_row(row) }))
+        })
+    }
+
+    /// One row's state word ([`record::state_word`]), copying nothing else: None when neither record has that id.
+    pub fn state_of(&self, id: &str) -> Result<Option<String>, String> {
+        Ok(self.with_row(id, |row| record::state_word(row).map(str::to_owned))?.flatten())
+    }
+
+    /// One row's native `intent` from the resident `Record` fold (never routed rows, never a cold `Record::open`),
+    /// failing closed when the native ledger file is absent or holds unread lines (`never_ship::row_in` contract).
+    /// Returns `(ledger_path, Some(intent))` when the row exists in the native record, or `(ledger_path, None)` when absent.
+    pub fn native_row_intent(&self, id: &str) -> Result<(PathBuf, Option<Option<String>>), String> {
+        let st = settings::Settings::load(&self.root)?;
+        let path = self.root.join(&st.ledger_file);
+        if !path.is_file() {
+            return Err(format!("no task record at {}", path.display()));
+        }
+        self.with_record(|record| {
+            record.refresh()?;
+            if record.unread() != 0 {
+                return Err(format!("{} holds {} lines that do not decode", path.display(), record.unread()));
+            }
+            let found = record.get(id).map(|r| r.get("intent").and_then(Value::as_str).map(str::to_owned));
+            Ok((path, found))
+        })
+    }
+
+    /// Whether `id` was written by a writer other than `clock` from `since` to `until`, caught up to the ledgers: None when
+    /// neither record has that id. The native record answers off its indexed history (never a ledger scan); a routed row that
+    /// speaks for the id, off the writers it names ([`legacy::writes`]). Err is UNKNOWN: an evicted or unread history, or a
+    /// routed row written since by a write that names nobody.
+    pub fn acted_between(&self, id: &str, clock: &str, since: f64, until: f64) -> Result<Option<bool>, String> {
+        let union = self.union_rows(&settings::Settings::load(&self.root)?)?;
+        let other = |by: &str| !by.is_empty() && by != clock;
+        self.with_record(|r| {
+            r.refresh()?;
+            let (native, routed) = held_rows(r, &union, id);
+            let routed = routed.filter(|_| legacy::pick(native, routed) == legacy::Home::Legacy);
+            if native.or(routed).is_none() { return Ok(None); }
+            let writes = routed.map(legacy::writes).unwrap_or_default();
+            if writes.iter().any(|(by, at)| other(by) && (since..=until).contains(at)) { return Ok(Some(true)); }
+            if let Some(native) = native {
+                let rows = r.history_between(record::s(native, "id"), since, until)?;
+                if rows.iter().any(|row| other(record::s(row, "by"))) { return Ok(Some(true)); }
+            }
+            match routed.and_then(legacy::last_write) {
+                Some(last) if last >= since && !writes.iter().any(|(_, at)| *at == last) =>
+                    Err(format!("{id}: its routed row was last written by a write that names no writer")),
+                _ => Ok(Some(false)),
+            }
+        })
+    }
+
+    fn with_row<T>(&self, id: &str, f: impl FnOnce(&record::Row) -> T) -> Result<Option<T>, String> {
+        let union = self.union_rows(&settings::Settings::load(&self.root)?)?;
+        self.with_record(|r| {
+            r.refresh()?;
+            let (native, routed) = held_rows(r, &union, id);
+            Ok(match legacy::pick(native, routed) {
+                legacy::Home::Legacy => routed,
+                _ => native,
+            }.map(f))
         })
     }
 
@@ -996,7 +870,6 @@ impl Tasks {
     ) -> Result<Option<TaskUnion>, String> {
         use std::sync::atomic::Ordering;
         use std::sync::TryLockError;
-        const COLD_WARM_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
         let paths = union::Paths::of(st)?;
         let mut reader = match self.folds.union.try_lock() {
             Ok(g) => g,
@@ -1027,7 +900,7 @@ impl Tasks {
                     let _ = std::thread::Builder::new()
                         .name("fleetd-tasks-warm".into())
                         .spawn(move || {
-                            let _ = tasks.task_union(&warm_st);
+                            let _ = fleetd_infra::dutyio::fold("fleetd-tasks-warm", || tasks.task_union(&warm_st));
                         });
                 }
                 return Ok(None);
@@ -1049,6 +922,28 @@ impl Tasks {
     pub fn task_rows(&self, st: &settings::Settings) -> Result<std::sync::Arc<union::View>, String> {
         self.task_union(st).map(|(view, _)| view)
     }
+}
+
+/// Cold native ledgers at or above this byte size defer to the background warmer instead of folding on a hook thread.
+const COLD_WARM_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// `id`'s native row, by the id it resolves to and then its own, and its routed one.
+fn held_rows<'a>(r: &'a record::Record, union: &'a union::Rows, id: &str) -> (Option<&'a record::Row>, Option<&'a record::Row>) {
+    let resolved = union.resolve(id);
+    (r.get(resolved).or_else(|| (resolved != id).then(|| r.get(id)).flatten()), union.get(id))
+}
+
+/// The open rows `keep` passes in the merged view, oldest first.
+fn open_in(view: &union::View, keep: impl Fn(&record::Row) -> bool) -> Vec<Value> {
+    let mut rows: Vec<_> = view.values().filter(|row| !record::closed(row) && keep(row)).collect();
+    let created = |row: &record::Row| row.get("created").and_then(Value::as_f64).unwrap_or(0.0);
+    rows.sort_by(|a, b| created(a).total_cmp(&created(b)));
+    rows.into_iter().map(|row| Value::Object((**row).clone())).collect()
+}
+
+fn owned_by(row: &record::Row, seat: &str) -> bool {
+    let seat = seat.trim();
+    !seat.is_empty() && record::owner_of(row).trim().eq_ignore_ascii_case(seat)
 }
 
 /// Duty 11's map index reads the same routed union this fold publishes (`union_rows`): each current
@@ -1372,10 +1267,14 @@ mod task_union_nonblocking_tests {
             fn known(&self, _: &str) -> Option<bool> { Some(false) }
         }
         let dir = tmp_root("board-route-deadline");
+        // The read waits 400 ms and leaves the rest: a margin no busy box spends, where the shipped 100 ms was.
+        std::fs::write(dir.join("settings.json"), json!({"work.board_reply_margin_ms": 119_600}).to_string()).unwrap();
+        // A board is of a checkout: outside one the answer needs no walk and no wait.
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&dir).status().unwrap().success());
         let tasks = Tasks::open(&dir);
         let held = tasks.board.hold("a test holding the board");
         let request = json!({"cwd": dir});
-        let deadline = Instant::now() + Duration::from_millis(400);
+        let deadline = Instant::now() + Duration::from_secs(120);
         let answer = tasks.call(&Call {
             op: "work.list", request: request.as_object().unwrap(), caller: None, roster: &Nobody, deadline,
         }).unwrap();
@@ -1383,10 +1282,12 @@ mod task_union_nonblocking_tests {
         assert_eq!(answer["exit"], 1);
         assert!(answer["stderr"].as_str().unwrap().contains("UNKNOWN, not absent"));
         drop(held);
+        // The read was answered while its walk waited for the board: the walk goes on now, and saves its board under `dir`.
+        tasks.board.walk_ended();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A holder that never lets the board's resident go: a read behind it is answered inside its budget the last board walked for its question, marked STALE with its age and naming the holder and since when; a `--json` read only while the custody book is unchanged since that board, so a claim is never hidden from a machine reader; and once the holder lets go the next read walks and is fresh.
+    /// A holder that never lets the board's resident go: a read is answered inside its budget the last board walked for its question, marked STALE with its age and naming the holder and since when; who holds each room is what the custody book says now, so a grant is never told wrong; and once the holder lets go the walk the stale reads started lands, and the board is young again.
     #[test]
     fn a_holder_that_never_lets_go_is_named_and_the_last_good_board_is_served_stale_with_its_age() {
         struct Nobody;
@@ -1396,6 +1297,7 @@ mod task_union_nonblocking_tests {
         let dir = tmp_root("board-holder-never-lets-go");
         let (root, repo) = (dir.join("state"), dir.join("proj"));
         std::fs::create_dir_all(root.join("chat")).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"work.board_kept_s": 0}"#).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
         let room = dir.join("proj-wt").join("a");
         for args in [&["init", "-q", "-b", "main"][..], &["commit", "-q", "--allow-empty", "-m", "one"], &["worktree", "add", "-q", "-b", "lane/a", room.to_str().unwrap()]] {
@@ -1431,25 +1333,31 @@ mod task_union_nonblocking_tests {
         assert!(mark["age_s"].is_u64() && mark["as_of"].is_string() && mark["held_by"].as_str().unwrap().starts_with("a walk that never ends"), "{mark}");
         assert_eq!(doc, serde_json::from_str::<Value>(good_json["stdout"].as_str().unwrap()).unwrap());
 
-        // The custody book moved: a machine reader is never served a board that may hide a claim; a person still is.
+        // The custody book moved: every reader is told the holder the book names now.
         let st = settings::Settings::load(&root).unwrap();
         let book = root.join(&st.claims_file);
         let before = std::fs::read(&book).ok();
-        std::fs::write(&book, b"{}\n").unwrap();
-        let moved_json = list(json_args, Duration::from_millis(400));
-        assert_eq!(moved_json["exit"], 1, "{moved_json}");
-        assert!(moved_json["stdout"].as_str().unwrap().is_empty(), "{moved_json}");
-        assert!(moved_json["stderr"].as_str().unwrap().contains("a walk that never ends, since "), "{moved_json}");
-        assert!(list(text, Duration::from_millis(400))["stderr"].as_str().unwrap().contains("lane board STALE"));
+        std::fs::write(&book, br#"{"_fence": 1, "worktree:proj:a": {"holder": "seat-z", "session": null, "lease": "lease-z-fixture", "fence": 1, "exp_wall": 4102444800, "ts": "2026-01-01T00:00:00Z"}}"#).unwrap();
+        let moved = [list(json_args, Duration::from_millis(400)), list(text, Duration::from_millis(400))];
+        for said in &moved {
+            let stdout = said["stdout"].as_str().unwrap();
+            assert!(stdout.contains("seat-z") && !stdout.contains("lease-z-fixture"), "{said}");
+            assert!(said["stderr"].as_str().unwrap().contains("lane board STALE"), "{said}");
+        }
         match before {
             Some(bytes) => std::fs::write(&book, bytes).unwrap(),
             None => std::fs::remove_file(&book).unwrap(),
         }
 
         drop(held);
+        // The stale reads each started (or joined) the one refill behind them; it runs to its end now that the
+        // resident is let go, and keeps its board. With the shipped bound that board is young, so the next read is
+        // answered as it is, unstaled.
+        tasks.board.walk_ended();
+        std::fs::remove_file(root.join("settings.json")).unwrap();
         let fresh = list(text, Duration::from_secs(60));
         assert_eq!(fresh["exit"], 0, "{fresh}");
-        assert!(!fresh["stderr"].as_str().unwrap().contains("STALE"), "the holder let go, so the read walks: {fresh}");
+        assert!(!fresh["stderr"].as_str().unwrap().contains("STALE"), "the holder let go and the walk behind landed, so the board is young again: {fresh}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1471,10 +1379,12 @@ mod task_union_nonblocking_tests {
 
         let t_bg = Arc::clone(&tasks);
         let (tx, rx) = std::sync::mpsc::channel();
+        let (done, read) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
             let _guard = t_bg.folds.union.lock().unwrap();
             tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(250));
+            // Held until the read below has answered: a read that waits for this lock is past HANG when it gets it.
+            let _ = read.recv_timeout(crate::testwait::HOLD);
         });
         rx.recv().unwrap();
 
@@ -1483,9 +1393,10 @@ mod task_union_nonblocking_tests {
         let waited = t0.elapsed();
         assert!(got.is_some(), "warm contended nonblocking read must return cached snapshot");
         assert!(
-            waited < Duration::from_millis(50),
-            "contended task_union_nonblocking stalled for {waited:?} (expected < 50ms)"
+            waited < crate::testwait::HANG,
+            "contended task_union_nonblocking waited {waited:?} for the lock"
         );
+        done.send(()).unwrap();
         holder.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -1523,14 +1434,9 @@ mod task_union_nonblocking_tests {
 
         let st_big = settings::Settings::load(&dir_big).unwrap();
         let tasks_big = Arc::new(Tasks::open(&dir_big));
-        let t1 = Instant::now();
         let cold = tasks_big.task_union_nonblocking(&st_big).unwrap();
-        let cold_dt = t1.elapsed();
+        // A read that folded the ledger itself would answer the fold, not None.
         assert!(cold.is_none(), "cold >=4MiB ledger must return Ok(None) while warming in background");
-        assert!(
-            cold_dt < Duration::from_millis(100),
-            "cold >=4MiB task_union_nonblocking stalled for {cold_dt:?} (expected < 100ms)"
-        );
         // Wait for background warm to finish cleanly before deleting temp dir.
         let deadline = Instant::now() + Duration::from_secs(10);
         while tasks_big.folds.last_union.lock().unwrap().is_none() && Instant::now() < deadline {

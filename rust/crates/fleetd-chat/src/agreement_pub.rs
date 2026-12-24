@@ -364,7 +364,6 @@ impl Publisher {
     }
 
     pub fn set_backoff_cap_s(&self, seconds: f64) { self.inner.state.lock().expect("lock").backoff_cap_s = seconds; }
-    pub fn set_park_s(&self, seconds: f64) { self.inner.state.lock().expect("lock").park_s = seconds; }
     pub fn publish_failures(&self) -> BTreeMap<String, u64> { self.inner.state.lock().expect("lock").publish_failures.clone() }
     pub fn is_busy(&self) -> bool { self.inner.state.lock().expect("lock").busy.is_some() }
     pub fn queue_len(&self) -> usize { self.inner.state.lock().expect("lock").queue.len() }
@@ -477,10 +476,10 @@ fn drain_loop(inner: Arc<PublisherInner>) {
                 }
             }
         };
-        let got = match (inner.sign_hook)(&inner.root, &item.record) {
+        let got = fleetd_infra::dutyio::fold("agreement-publish", || match (inner.sign_hook)(&inner.root, &item.record) {
             Ok(sig) => (inner.publish_hook)(&item.settings, &SignedPayload { record: item.record.clone(), signature: sig }, Some(&item.project)),
             Err(exc) => fail_out(format!("SignError: {exc}")),
-        };
+        });
         let mut st = inner.state.lock().expect("lock");
         st.busy = None;
         if got.sent {

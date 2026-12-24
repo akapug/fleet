@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::{read_regular, replace_atomic, LockGuard, ReplaceOptions};
@@ -156,20 +156,6 @@ pub struct ResolvedMirror {
     pub url: String,
     pub repo: Option<PathBuf>,
     pub ensure: String,
-}
-
-fn now_unix_f64() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
-
-fn shlex_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || "@%+=:,./-".contains(c))
-    {
-        return s.to_string();
-    }
-    format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
 pub fn mirror_name(url: &str) -> String {
@@ -350,7 +336,7 @@ pub fn resolve(cfg: &MirrorConfig, target: Option<&str>, cwd: Option<&Path>) -> 
             name,
             url: t.to_string(),
             repo: None,
-            ensure: format!("fab mirror ensure --repo {}", shlex_quote(t)),
+            ensure: format!("fab mirror ensure --repo {}", fleetd_infra::shell::quote(t)),
         });
     }
     let dir_target = match target {
@@ -377,7 +363,7 @@ pub fn resolve(cfg: &MirrorConfig, target: Option<&str>, cwd: Option<&Path>) -> 
                         name,
                         url,
                         repo: None,
-                        ensure: format!("fab mirror ensure --repo {}", shlex_quote(t)),
+                        ensure: format!("fab mirror ensure --repo {}", fleetd_infra::shell::quote(t)),
                     });
                 }
                 return Err(format!("{t} is not a git checkout"));
@@ -395,7 +381,7 @@ pub fn resolve(cfg: &MirrorConfig, target: Option<&str>, cwd: Option<&Path>) -> 
             path: cfg.root.join(format!("{name}{SUFFIX}")),
             name,
             url,
-            ensure: format!("fab mirror ensure --repo {}", shlex_quote(&repo.to_string_lossy())),
+            ensure: format!("fab mirror ensure --repo {}", fleetd_infra::shell::quote(&repo.to_string_lossy())),
             repo: Some(repo),
         });
     }
@@ -424,7 +410,7 @@ pub fn resolve(cfg: &MirrorConfig, target: Option<&str>, cwd: Option<&Path>) -> 
     let path = have.get(&name).cloned().unwrap_or_default();
     let url = read_record(&path).get("url").and_then(Value::as_str).unwrap_or("").to_string();
     Ok(ResolvedMirror {
-        ensure: format!("fab mirror ensure --repo {}", shlex_quote(&name)),
+        ensure: format!("fab mirror ensure --repo {}", fleetd_infra::shell::quote(&name)),
         name,
         path,
         url,
@@ -511,7 +497,7 @@ pub fn describe(name: &str, path: &Path, now: Option<f64>) -> Value {
     let rec = read_record(path);
     let at_raw = rec.get("refreshed").cloned();
     let at = rec.get("refreshed").and_then(Value::as_f64);
-    let age_s = at.map(|t| (now.unwrap_or_else(now_unix_f64) - t) as i64);
+    let age_s = at.map(|t| (now.unwrap_or_else(fleetd_infra::time::now_epoch) - t) as i64);
     let mut row = json!({
         "name": name,
         "path": path.to_string_lossy(),
@@ -877,13 +863,16 @@ fn dump_sorted_row(row: &Value) -> String {
     fleetd_infra::pyjson::dumps_value(row, None, true)
 }
 
+// writes: fleet's own
 fn append_probe(cfg: &MirrorConfig, row: &Value) {
     if let Some(p) = cfg.probe_ledger.parent() {
         let _ = fs::create_dir_all(p);
     }
     // fail-open-allow: append-only fab src probe measurement ledger
     if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&cfg.probe_ledger) {
-        let _ = writeln!(fh, "{}", dump_sorted_row(row));
+        let mut line = dump_sorted_row(row);
+        line.push('\n');
+        let _ = fh.write_all(line.as_bytes());
     }
 }
 
@@ -927,7 +916,7 @@ fn run_src(cfg: &MirrorConfig, argv: &[String], now: Option<f64>, cwd: Option<&P
         return SrcResult::fail(1, verb.clone(), Some(where_m.name), format!("fab src: no store mirror for {label} at {}; create it: {}", where_m.path.display(), where_m.ensure));
     }
     let at = read_record(&where_m.path).get("refreshed").and_then(Value::as_f64);
-    let ts = now.unwrap_or_else(now_unix_f64);
+    let ts = now.unwrap_or_else(fleetd_infra::time::now_epoch);
     let age = at.map(|t| ts - t);
     if age.is_none_or(|a| a > cfg.stale_s as f64) {
         let age_s = age.map(|a| format!("{}s ago", a as i64)).unwrap_or_else(|| "never".into());
@@ -959,7 +948,7 @@ pub fn cmd_src(cfg: &MirrorConfig, argv: &[String], seat: &str, now: Option<f64>
             "outcome": if res.rc == 0 { "ok" } else { "failed" },
             "rc": res.rc,
             "seat": seat,
-            "ts": now.unwrap_or_else(now_unix_f64),
+            "ts": now.unwrap_or_else(fleetd_infra::time::now_epoch),
             "verb": res.verb,
         }),
     );
@@ -1050,6 +1039,7 @@ impl NetBudget {
     }
 }
 
+// writes: fleet's own
 fn write_record(path: &Path, rec: &Map<String, Value>) -> Result<(), String> {
     let mut text = fleetd_infra::pyjson::dumps_value(&Value::Object(rec.clone()), Some(1), true);
     text.push('\n');
@@ -1067,10 +1057,11 @@ fn mirror_hook_text(shown: &Path, prefix: &str) -> String {
     let why = format!("this mirror accepts pushes only to {prefix}<name>, because every other ref is refreshed from origin by fab mirror ensure and is what every reader on this host reads. Next: git push {} HEAD:{short}<name>", shown.display());
     format!(
         "#!/bin/sh\n# fab mirror pre-receive (task/7137). This mirror is shared by every reader on\n# the host: a push may write only {prefix}<name>. main and every other ref\n# move only when `fab mirror ensure` refreshes them from origin.\nrc=0\nwhile read -r old new ref; do\n  case \"$ref\" in\n    {prefix}?*) ;;\n    *) echo \"fab mirror: refused $ref:\" {} >&2; rc=1 ;;\n  esac\ndone\nexit $rc\n",
-        shlex_quote(&why)
+        fleetd_infra::shell::quote(&why)
     )
 }
 
+// writes: fleet's own
 fn configure_mirror(path: &Path, url: &str, shown: &Path, hook_prefix: Option<&str>) -> Result<usize, String> {
     let mut have = BTreeMap::new();
     match git_cmd_capped(&["config".into(), "--local".into(), "--list".into()], Some(path), None, MIRROR_LOCAL_GIT_TIMEOUT, MIRROR_GIT_MAX_BYTES) {
@@ -1226,6 +1217,7 @@ pub fn refresh_mirror(path: &Path, url: &str) -> Result<RefreshStats, String> {
     refresh_core(path, url, &NetBudget::default_refresh(), config_writes, None).map(|out| out.stats).map_err(|e| e.why)
 }
 
+// writes: fleet's own
 fn ensure_at(cfg: &MirrorConfig, where_m: &ResolvedMirror, now: Option<f64>) -> (i32, Vec<String>, bool) {
     if !is_valid_ref_prefix(&cfg.lane_prefix) {
         return (1, vec![format!("fab mirror: fab.store.lane_prefix {:?} is not a ref prefix like refs/heads/lane/", cfg.lane_prefix)], false);
@@ -1257,7 +1249,7 @@ fn ensure_at(cfg: &MirrorConfig, where_m: &ResolvedMirror, now: Option<f64>) -> 
     } else {
         path.clone()
     };
-    let ts = now.unwrap_or_else(now_unix_f64);
+    let ts = now.unwrap_or_else(fleetd_infra::time::now_epoch);
     let budget = NetBudget::for_ensure(cfg, made);
     let outcome = configure_mirror(&work, &where_m.url, path, Some(&cfg.lane_prefix))
         .map_err(|why| RefreshError { why, unreachable: false })
@@ -1300,7 +1292,7 @@ fn ensure_verb(cfg: &MirrorConfig, rest: &[String], now: Option<f64>, cwd: Optio
         let (mut rc, mut failed, mut lines) = (0i32, 0usize, Vec::new());
         for (name, path) in &have {
             let url = read_record(path).get("url").and_then(Value::as_str).unwrap_or("").to_string();
-            let where_m = ResolvedMirror { ensure: format!("fab mirror ensure --repo {}", shlex_quote(name)), name: name.clone(), path: path.clone(), url, repo: None };
+            let where_m = ResolvedMirror { ensure: format!("fab mirror ensure --repo {}", fleetd_infra::shell::quote(name)), name: name.clone(), path: path.clone(), url, repo: None };
             let (one, mut out, unreachable) = ensure_at(cfg, &where_m, now);
             if one != 0 { failed += 1; }
             if one != 0 && unreachable {
@@ -1371,7 +1363,6 @@ pub fn cmd_mirror(cfg: &MirrorConfig, argv: &[String], now: Option<f64>, cwd: Op
 #[cfg(test)]
 mod hang_timeout_cure_teeth {
     use super::*;
-    use crate::docker_gc::{CommandError, CommandRunner, SystemCommandRunner};
     use crate::wire::verify_ssh_signature_with;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
@@ -1476,17 +1467,21 @@ mod hang_timeout_cure_teeth {
             .expect("git init --bare");
         assert!(init.success(), "git init --bare failed");
 
-        let names: Vec<String> = (1..=3000).map(|i| format!("{i:040x}")).collect();
-        let bare_cl = bare.clone();
-        let names_cl = names.clone();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = tx.send(missing_refs(&bare_cl, &names_cl));
-        });
-        let lost = rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("missing_refs deadlocked >3s on 3,000-ref batch pipe");
-        assert_eq!(lost.len(), names.len(), "all synthetic refs must report missing");
+        let kept = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .arg(format!("--git-dir={}", bare.display()))
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("git hash-object");
+        assert!(kept.status.success(), "git hash-object failed");
+        let kept = String::from_utf8(kept.stdout).expect("an object name").trim().to_owned();
+
+        // Both ways the batch is past a pipe's 64 KiB. missing_refs calls every name missing when git never answered, so the
+        // one object that is there tells an answer from a pipe that stood still, however long a loaded node takes.
+        let absent: Vec<String> = (1..=3000).map(|i| format!("{i:040x}")).collect();
+        let names: Vec<String> = absent.iter().cloned().chain([kept]).collect();
+        assert_eq!(missing_refs(&bare, &names), absent, "git answered for every name, and only the absent ones are missing");
     }
 
     #[test]
@@ -1555,15 +1550,13 @@ mod hang_timeout_cure_teeth {
         let script = format!("sleep 60 & echo $! > {}; echo early; exit 0", pid_file.display());
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let runner = SystemCommandRunner::default();
-            let args = vec!["-c".to_owned(), script];
-            let _ = tx.send(runner.run("sh", &args, Duration::from_millis(250)));
+            let _ = tx.send(fleetd_infra::child::capped(Command::new("sh").args(["-c", &script]), None, Duration::from_millis(250), 4096));
         });
         let res = match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(r) => r,
             Err(_) => {
                 kill_pid_if_present(&pid_file);
-                panic!("SystemCommandRunner::run hung >2s waiting on grandchild holding stdout");
+                panic!("child::capped hung >2s waiting on grandchild holding stdout");
             }
         };
         let pid = read_pid(&pid_file, Duration::from_secs(1)).expect("grandchild pid recorded");
@@ -1572,7 +1565,7 @@ mod hang_timeout_cure_teeth {
             let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
         }
         assert!(
-            matches!(res, Err(CommandError::TimedOut(_))),
+            matches!(&res, Ok(got) if got.status.is_none()),
             "grandchild holding stdout past deadline must time out, got: {res:?}"
         );
         assert!(dead, "grandchild {pid} must be killed at timeout");

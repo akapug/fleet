@@ -64,10 +64,6 @@ pub enum MergeOutcome {
 }
 
 impl MergeOutcome {
-    pub fn is_refused(&self) -> bool {
-        matches!(self, Self::Refused(_))
-    }
-
     pub fn merged(&self) -> Option<&str> {
         match self {
             Self::Merged(content) => Some(content.as_str()),
@@ -291,8 +287,8 @@ pub fn merge_append_only(base: &str, ours: &str, theirs: &str) -> MergeOutcome {
 /// Keyed JSONL 3-way merge (`ledger/*.jsonl`).
 ///
 /// Parses every non-empty line as a JSON object with a non-empty string at `key_field`.
-/// Rejects malformed JSON, non-object rows, missing/invalid keys, and duplicate keys
-/// within any single side. Preserves `base` key order, then new `ours` keys in order,
+/// Rejects malformed JSON, non-object rows, missing/invalid keys, and two different rows
+/// under one key within any single side (the same row twice is one row). Preserves `base` key order, then new `ours` keys in order,
 /// then new `theirs` keys in order.
 pub fn merge_keyed_jsonl(key_field: &str, base: &str, ours: &str, theirs: &str) -> MergeOutcome {
     if key_field.trim().is_empty() {
@@ -394,16 +390,6 @@ pub fn merge_keyed_jsonl(key_field: &str, base: &str, ours: &str, theirs: &str) 
     MergeOutcome::Merged(out)
 }
 
-/// Validate `prior_commit` in a manifest JSON document is an exact 40-hex lowercase SHA.
-pub fn validate_prior_commit_pin(manifest_json: &str) -> Result<String, String> {
-    validate_manifest_pin_field(manifest_json, DEFAULT_MANIFEST_PIN_FIELD)
-}
-
-/// Validate and 3-way merge `prior_commit` across `base`, `ours`, and `theirs` manifests.
-pub fn merge_manifest_prior_pin(base: &str, ours: &str, theirs: &str) -> MergeOutcome {
-    merge_manifest_pin_field(base, ours, theirs, DEFAULT_MANIFEST_PIN_FIELD)
-}
-
 pub(super) fn validate_manifest_pin_field(manifest_json: &str, pin_field: &str) -> Result<String, String> {
     let doc = fleetd_infra::json::decode_strict(manifest_json.as_bytes())
         .map_err(|err| format!("manifest_prior_pin: invalid JSON: {err}"))?;
@@ -468,6 +454,7 @@ fn merge_manifest_pin_field(
 }
 
 struct KeyedRow {
+    line_no: usize,
     raw: String,
     value: Value,
 }
@@ -504,9 +491,14 @@ fn parse_keyed_jsonl(side: &str, key_field: &str, input: &str) -> Result<KeyedDo
                 "keyed_jsonl: {side} line {line_no} key field '{key_field}' must be non-empty"
             ));
         }
-        if rows.contains_key(key) {
+        if let Some(KeyedRow { line_no: first, value: held, .. }) = rows.get(key) {
+            // The same row twice is one row: refusing it strands a lane whose base an earlier merge doubled. Two different
+            // rows under one key have no one row to decide for them, and keeping either would lose the other.
+            if *held == value {
+                continue;
+            }
             return Err(format!(
-                "keyed_jsonl: duplicate key '{key}' in {side} at line {line_no}"
+                "keyed_jsonl: duplicate key '{key}' in {side} at lines {first} and {line_no}, and the two rows differ"
             ));
         }
         let key_owned = key.to_string();
@@ -514,6 +506,7 @@ fn parse_keyed_jsonl(side: &str, key_field: &str, input: &str) -> Result<KeyedDo
         rows.insert(
             key_owned,
             KeyedRow {
+                line_no,
                 raw: line.to_string(),
                 value,
             },
@@ -636,7 +629,7 @@ mod hardening_w4_tests {
         );
         let outcome = merge_keyed_jsonl("id", "", &dup_row, "");
         assert!(
-            outcome.is_refused(),
+            matches!(outcome, MergeOutcome::Refused(_)),
             "keyed_jsonl must refuse duplicate object keys, got {outcome:?}"
         );
 

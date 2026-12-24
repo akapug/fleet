@@ -1,0 +1,205 @@
+//! A project as its settings give it: where its main is, and the commands that judge a change of it.
+//!
+//! Two keys hold every project: land.next.projects has one row per project, NAME={"url":..,"trunk":..,"types":[..],..}
+//! with the fields of kinds::Project, and land.next.on names those that enter by this system. A row alone changes nothing.
+
+use crate::kinds::{Answer, Check, Fault, Place, Project};
+use crate::right::Entry;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub const PROJECTS: &str = "land.next.projects";
+pub const ON: &str = "land.next.on";
+
+const SHAPE: &str = r#"'NAME={"url":"..","trunk":"main","secrets":[..],"types":[..],"test":[..],"proof":"..","tests":[..],"parts":[..],"dangers":{..},"door_core_ms":N,"chosen_core_ms":N,"joined":"behind","readers":"fleet"}'"#;
+
+/// The project as its settings have it now, for whoever sends its commands.
+pub type Now = Arc<dyn Fn() -> Arc<Project> + Send + Sync>;
+
+/// One whose settings nobody reads again.
+pub fn fixed(project: Project) -> Now {
+    let project = Arc::new(project);
+    Arc::new(move || Arc::clone(&project))
+}
+
+/// The project of this name out of the rows of land.next.projects. The refusal says which setting to write.
+pub fn named(name: &str, rows: &[String]) -> Result<Project, Fault> {
+    let row = rows.iter().filter_map(|r| r.split_once('=')).find(|(n, _)| n.trim() == name).map(|(_, v)| v.trim());
+    let Some(row) = row.filter(|r| !r.is_empty()) else {
+        return Err(Fault(format!("project {name} has no entry in {PROJECTS}, so how to check and publish a change of it is unknown. Next: fleet settings set {PROJECTS} --add {SHAPE} --because TEXT")));
+    };
+    let unread = |e: String| Fault(format!("the entry of project {name} in {PROJECTS} does not read: {e}. Next: write it again as {SHAPE}"));
+    let mut doc: serde_json::Map<String, serde_json::Value> = serde_json::from_str(row).map_err(|e| unread(e.to_string()))?;
+    doc.insert("name".into(), name.into());
+    let project: Project = serde_json::from_value(doc.into()).map_err(|e| unread(e.to_string()))?;
+    if project.url.is_empty() || project.trunk.is_empty() || name.contains('/') || name.starts_with('.') {
+        return Err(unread("url and trunk must be named, and the name must be one word a file can have".into()));
+    }
+    Ok(project)
+}
+
+/// A change is published only where the right to publish was judged: the address and branch of the registered checkout. When
+/// the settings name another place, neither is chosen.
+pub fn goes_where(project: &Project, judged: &Entry) -> Result<(), Fault> {
+    if (&project.url, &project.trunk) == (&judged.url, &judged.branch) {
+        return Ok(());
+    }
+    Err(Fault(format!(
+        "{} publishes to {} {}, but {PROJECTS} says {} {}. Next: make the two the same",
+        judged.root.display(), judged.url, judged.branch, project.url, project.trunk
+    )))
+}
+
+/// Whether changes of this project enter by this system now: None, or what it says that it is off, with the write that took
+/// it out of the list, for one that is off without a name behind it is noticed by nobody.
+pub fn off(name: &str, on: &[String], history: impl FnOnce() -> Vec<String>) -> Option<String> {
+    if on.iter().any(|n| n.trim() == name) {
+        return None;
+    }
+    let quoted = format!("'{name}'");
+    let took_out = |row: &&String| row.split_once(" -> ").is_some_and(|(before, after)| before.contains(&quoted) && !after.split(" by ").next().unwrap_or_default().contains(&quoted));
+    let by = history().iter().rev().find(took_out).map_or_else(|| "nobody has turned it on yet".to_owned(), |row| format!("the write that turned it off: {row}"));
+    Some(format!("the landing engine is off for {name}: {ON} does not name it ({by}). Next: its owner turns it on with: fleet settings set {ON} --add {name} --because TEXT"))
+}
+
+/// The words the job of this check is sent with.
+pub fn job<'a>(project: &'a Project, check: &Check) -> &'a [String] {
+    let own = match check {
+        Check::Secrets => &project.jobs.secrets,
+        Check::Types(_) => &project.jobs.types,
+        Check::Lints => &project.jobs.lints,
+        Check::Test(_) => &project.jobs.test,
+    };
+    own.as_ref().unwrap_or(&project.job)
+}
+
+/// A setting's text with the place and the test put in. Each word is put in once, by its place in the setting: a test's name
+/// that itself holds "{commit}" stays as it is.
+fn filled(text: &str, place: &Place, [part, program, name]: [&str; 3]) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find('{') {
+        let (before, tail) = rest.split_at(at);
+        out.push_str(before);
+        let words = [("{commit}", place.commit.as_str()), ("{parent}", place.parent.as_str()), ("{part}", part), ("{program}", program), ("{name}", name)];
+        let (word, value) = words.into_iter().find(|(w, _)| tail.starts_with(w)).unwrap_or(("{", "{"));
+        out.push_str(value);
+        rest = &tail[word.len()..];
+    }
+    out + rest
+}
+
+/// The rows that a project's `tests` command printed. The tools it runs write to the same output, so a row may begin in the
+/// middle of a line and have their words behind it. One that does not read is said loudly and costs no other row; where none
+/// reads that is a fault. `by` names the output.
+pub fn rows<T: DeserializeOwned>(by: &str, printed: &str) -> Result<Vec<T>, Fault> {
+    const ROW: &str = "{\"test\"";
+    let (mut rows, mut unread) = (Vec::new(), Vec::new());
+    for line in printed.lines() {
+        let mut rest = line;
+        while let Some(at) = rest.find(ROW) {
+            rest = &rest[at..];
+            let mut read = serde_json::Deserializer::from_str(rest).into_iter::<T>();
+            let next = match read.next() {
+                Some(Ok(row)) => {
+                    rows.push(row);
+                    read.byte_offset()
+                }
+                Some(Err(e)) => {
+                    unread.push(format!("{e}: {line}"));
+                    ROW.len()
+                }
+                None => break,
+            };
+            rest = &rest[next..];
+        }
+    }
+    let Some(first) = unread.first() else { return Ok(rows) };
+    let why = format!("{by}: {} rows of tests do not read and {} do. The first: {first}", unread.len(), rows.len());
+    if rows.is_empty() {
+        return Err(Fault(why));
+    }
+    eprintln!("!!!! {why}");
+    Ok(rows)
+}
+
+/// How the reason begins of a job that ran no such test: it is not there any more, or it skips itself.
+pub(crate) const RAN_NOTHING: &str = "ran nothing: it ended without an error";
+
+/// The answer of a check whose command ended without an error and printed this. A test passed only where the project's own
+/// words for a pass of it stand in its output (`Project::proof`); any other check has passed.
+pub fn passed(project: &Project, check: &Check, place: &Place, printed: &str) -> Answer {
+    let Check::Test(test) = check else { return Answer::Passed };
+    let [part, program, name] = test.clone().into();
+    let words = filled(&project.proof, place, [&part, &program, &name]);
+    if words.trim().is_empty() {
+        return Answer::NotAnswered(format!("ran nothing that shows: the row of {} has no \"proof\", the words of its output when a test passed. Next: add them in {PROJECTS}", project.name));
+    }
+    if printed.lines().any(|line| line.starts_with(&words)) {
+        return Answer::Passed;
+    }
+    Answer::NotAnswered(format!("{RAN_NOTHING}, and no line of its output begins with {words:?}. The test is not there, or skipped itself"))
+}
+
+/// The project's own command for one check on one place, or None when it has none, or none for these parts.
+/// {commit} and {parent} are the place; an argument with {part} is repeated once per part of a type check.
+pub fn command(project: &Project, check: &Check, place: &Place) -> Option<Vec<String>> {
+    let one = |arg: &String, ids: [&str; 3]| filled(arg, place, ids);
+    let argv: Vec<String> = match check {
+        Check::Secrets => project.secrets.iter().map(|a| one(a, [""; 3])).collect(),
+        Check::Lints => project.lints.iter().map(|a| one(a, [""; 3])).collect(),
+        Check::Types(parts) => {
+            let by_part = |a: &String| a.contains("{part}");
+            if parts.is_empty() && project.types.iter().any(by_part) {
+                return None;
+            }
+            let each = |a: &String| if by_part(a) { parts.iter().map(|p| one(a, [p, "", ""])).collect() } else { vec![one(a, [""; 3])] };
+            project.types.iter().flat_map(each).collect()
+        }
+        Check::Test(test) => {
+            let [part, program, name] = test.clone().into();
+            project.test.iter().map(|a| one(a, [&part, &program, &name])).collect()
+        }
+    };
+    (!argv.is_empty()).then_some(argv)
+}
+
+/// Where a project's log is and how old a proof may be: the settings file of its standing runner, which holds both.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Kept {
+    pub project: Project,
+    pub log: PathBuf,
+    #[serde(default)]
+    pub engine: Numbers,
+    #[serde(default)]
+    pub door: DoorNumbers,
+}
+
+/// What a reader wants of the door's numbers.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DoorNumbers {
+    #[serde(default)]
+    pub red_flows: crate::joined::RedFlows,
+}
+
+/// What a reader wants of the engine's numbers.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Numbers {
+    #[serde(default)]
+    pub out: OutNumbers,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OutNumbers {
+    #[serde(default)]
+    pub tests_at: Vec<String>,
+}
+
+impl Kept {
+    pub fn read(settings: &Path) -> Result<Self, Fault> {
+        let said = |e: String| Fault(format!("{}: {e}", settings.display()));
+        let text = std::fs::read(settings).map_err(|e| said(e.to_string()))?; // fail-open-allow: the error goes out with its path
+        serde_json::from_slice(&text).map_err(|e| said(e.to_string()))
+    }
+}

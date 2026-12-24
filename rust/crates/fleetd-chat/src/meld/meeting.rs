@@ -557,7 +557,8 @@ fn owed(spoken: &[Spoken], parties: &BTreeSet<String>, joined: &BTreeSet<String>
 
 /// `meeting.lifecycle(spoken, parties, now, n, record)`.
 pub fn lifecycle(spoken: &[Spoken], parties: &[String], now: i64, n: &Norms, record: Option<&RoomRecord>) -> Life {
-    let parties: BTreeSet<String> = parties.iter().filter(|p| !p.is_empty()).cloned().collect();
+    // A machine sender opens meetings and can answer nothing: it is never a seat whose move it is.
+    let parties: BTreeSet<String> = parties.iter().filter(|p| !p.is_empty() && !crate::store::is_machine(p)).cloned().collect();
     let last = spoken.iter().filter_map(|r| r.at).max();
     let idle_m = match last {
         Some(l) => (now - l).div_euclid(60),
@@ -604,6 +605,22 @@ pub fn lifecycle(spoken: &[Spoken], parties: &[String], now: i64, n: &Norms, rec
         return Life {
             state: "abandoned".into(),
             why: if unagreed.is_empty() { "every side closed with no agreement".into() } else { unagreed },
+            idle_m,
+            owed: vec![],
+        };
+    }
+    if n.converge == Some(true) && silent_reveal(spoken, &parties) {
+        return Life {
+            state: "abandoned".into(),
+            why: "a silent converge round produced no diagnosis".into(),
+            idle_m,
+            owed: vec![],
+        };
+    }
+    if let Some(why) = auto_closed(spoken, &parties) {
+        return Life {
+            state: "closed".into(),
+            why,
             idle_m,
             owed: vec![],
         };
@@ -827,28 +844,94 @@ fn quoted(block: &str) -> Vec<String> {
     out
 }
 
-/// `quote_check_lines(text, lines, paths)`: (the text with every numbered finding that quotes no line of the change
-/// dropped, how many were dropped). Prose that is not a numbered finding stays.
+/// What a numbered finding that quotes no line of the change is marked with, at the end of its first line.
+const UNQUOTED: &str = "[no line of the change quoted]";
+
+/// `quote_check_lines(text, lines, paths)`: (the whole text with every numbered finding that quotes no line of the
+/// change marked, how many were marked). Nothing is cut: a reader sees what was said and what it does not rest on.
 pub fn quote_check_lines(text: &str, lines: &BTreeSet<String>, paths: &BTreeSet<String>) -> (String, usize) {
-    let (mut kept, mut dropped) = (Vec::new(), 0);
+    let (mut kept, mut unquoted) = (Vec::new(), 0);
     for block in findings(text) {
-        if !numbered(block) {
-            kept.push(block);
-            continue;
-        }
         let quotes: Vec<String> = quoted(block).into_iter().map(|q| q.trim().to_string()).filter(|q| !paths.contains(q)).collect();
-        if quotes.iter().any(|q| lines.contains(q) || lines.iter().any(|l| l.contains(q.as_str()))) {
-            kept.push(block);
+        if !numbered(block) || quotes.iter().any(|q| lines.contains(q) || lines.iter().any(|l| l.contains(q.as_str()))) {
+            kept.push(block.to_string());
         } else {
-            dropped += 1;
+            unquoted += 1;
+            let (first, rest) = block.split_at(block.find('\n').unwrap_or(block.len()));
+            kept.push(format!("{first} {UNQUOTED}{rest}"));
         }
     }
-    (kept.join("\n"), dropped)
+    (kept.join("\n"), unquoted)
 }
 
 /// Is any block of `text` a numbered finding (`_NUMBERED.search(text) or _FINDING.search(text)`).
 pub fn has_finding(text: &str) -> bool {
     numbered(text) || findings(text).len() > 1
+}
+
+/// Is `r` a timer-posted converge REVEAL header showing 0 diagnoses (`door.rs` `reveal_row` via `door/stallwake.rs`)?
+/// Matches only the meeting timer's first-line `[MELD e:<epoch>] REVEAL converge round ...): 0 diagnosis(es)` header so
+/// party prose quoting REVEAL text can never falsely abandon an active or stalled meld.
+fn is_silent_reveal_row(r: &Spoken) -> bool {
+    if r.from != WAKE_SENDER {
+        return false;
+    }
+    let Some(first_line) = r.text.lines().next() else {
+        return false;
+    };
+    let head = first_line.trim_end();
+    let has_tag = head.match_indices("[MELD e:").any(|(i, _)| {
+        let after = &head[i + "[MELD e:".len()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && after[digits..].starts_with("] REVEAL converge round ")
+    });
+    has_tag && head.ends_with("): 0 diagnosis(es)")
+}
+
+/// Did this converge round end with a timer-posted 0-diagnosis REVEAL and no subsequent marked party turn reviving it?
+fn silent_reveal(spoken: &[Spoken], parties: &BTreeSet<String>) -> bool {
+    let Some(idx) = spoken.iter().rposition(is_silent_reveal_row) else {
+        return false;
+    };
+    !spoken[idx + 1..]
+        .iter()
+        .any(|r| r.marker.is_some() && parties.contains(&r.from))
+}
+
+/// Is a row a timer-posted auto-close (`door/stallwake.rs`)? Matches only `meetings`'s sealed
+/// `<fact kind="meld-stall" ... is="closed" .../>` tag so party prose can never forge a close.
+pub(crate) fn auto_close_why(from: &str, text: &str) -> Option<String> {
+    if from != WAKE_SENDER {
+        return None;
+    }
+    let els = crate::tags::parse(text).ok()??;
+    let closed = els.iter().any(|(tag, attrs, _)| {
+        tag == "fact"
+            && attrs.iter().any(|(k, v)| k == "kind" && v == "meld-stall")
+            && attrs.iter().any(|(k, v)| k == "is" && v == "closed")
+    });
+    if !closed {
+        return None;
+    }
+    let body = els
+        .iter()
+        .find_map(|(tag, _, body)| (tag == "say").then(|| body.as_deref().unwrap_or("").trim().to_string()))
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| "closed by meeting timer (waiting only on resting seat)".into());
+    Some(body)
+}
+
+/// Did the meeting timer close this epoch (lead posted an outcome, waiting only on resting seat(s)) with no subsequent
+/// marked party turn reviving it?
+fn auto_closed(spoken: &[Spoken], parties: &BTreeSet<String>) -> Option<String> {
+    let idx = spoken.iter().rposition(|r| auto_close_why(&r.from, &r.text).is_some())?;
+    if spoken[idx + 1..]
+        .iter()
+        .any(|r| r.marker.is_some() && parties.contains(&r.from))
+    {
+        return None;
+    }
+    auto_close_why(&spoken[idx].from, &spoken[idx].text)
 }
 
 #[cfg(test)]

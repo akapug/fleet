@@ -30,26 +30,39 @@ pub fn lead_for(global: &Path, chat_dir: Option<&Path>, record: &Map<String, Val
     candidates(global, chat_dir, record, setting, now).into_iter().next()
 }
 
+/// What takes `name` out of answering now: a word for it, and the note its record carries. An unreadable record is no proof
+/// the seat is gone.
+fn standing(global: &Path, name: &str, now: f64) -> Option<(&'static str, String)> {
+    if let RestReading::Read(Some(rec)) = lifecycle::read_rest(global, name) {
+        if !crate::wake::rest::over(&rec, now) {
+            return Some((if rec.kind.as_deref() == Some("wall") { "walled" } else { "resting" }, rec.because));
+        }
+    }
+    let filed = record::archive_read(global, name).ok().flatten().filter(|rec| !record::archive_over(rec))?;
+    Some(("archived", filed.get("because").and_then(Value::as_str).unwrap_or_default().to_owned()))
+}
+
+/// Why `name` cannot answer a page now: "resting", "walled", "archived", or "gone" from the chat roster. None: it can, or
+/// no record that reads says otherwise.
+pub fn away(global: &Path, chat_dir: &Path, name: &str, now: f64) -> Option<String> {
+    let gone = || {
+        let live = record::read_roster_view(chat_dir, now as i64).ok()?.live;
+        (!live.is_empty() && !live.iter().any(|s| s.eq_ignore_ascii_case(name))).then_some("gone")
+    };
+    standing(global, name, now).map(|(word, _)| word).or_else(gone).map(str::to_owned)
+}
+
 fn standing_in(global: &Path, roster: Option<&RosterView>, name: &str, now: f64) -> Option<String> {
     let (mut seen, mut current) = (Vec::new(), name.to_owned());
     loop {
-        let rest = match lifecycle::read_rest(global, &current) {
-            RestReading::Read(Some(rec)) if !crate::wake::rest::over(&rec, now) => Some(rec),
-            _ => None,
-        };
-        let filed = record::archive_read(global, &current).ok().flatten().filter(|rec| !record::archive_over(rec));
-        let because = match (&rest, &filed) {
-            (Some(rec), _) => Some(rec.because.clone()),
-            (None, Some(rec)) => rec.get("because").and_then(Value::as_str).map(str::to_owned),
-            (None, None) => return Some(current),
-        };
+        let Some((_, because)) = standing(global, &current, now) else { return Some(current) };
         seen.push(current.to_lowercase());
         let roster = roster?;
         if seen.len() > STAND_IN_HOPS {
             return None;
         }
         let moved = record::renamed_to(global, &current, roster).ok().flatten().filter(|m| !seen.contains(&m.to_lowercase()));
-        current = moved.or_else(|| named_in(because.as_deref().unwrap_or(""), roster, &seen))?;
+        current = moved.or_else(|| named_in(&because, roster, &seen))?;
     }
 }
 

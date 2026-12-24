@@ -2,7 +2,7 @@
 pub use crate::agreement_pub::*;
 
 use crate::error::{ChatError, Result};
-use crate::holdclass::{self, HeardAgreed, Hold};
+use crate::holdclass::{self, HeardAgreed, Hold, RoomHoldsState};
 use crate::meld::block::{self as meldblock, Outcome};
 use crate::store::{canonical_json_bytes, now_ts, slug, ChatStore};
 use fleetd_infra::crypto;
@@ -12,9 +12,10 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
-pub const NAMESPACE: &str = "fleetd.meld/1";
 pub const SIGNATURE_NAMESPACE: &str = "fabd-agreement/1";
 pub const SIGNATURE_NAMESPACE_V2: &str = "fabd-agreement/2";
 pub const DELTA_ALGORITHM: &str = "git-diff-binary-full-index-no-renames-v1";
@@ -273,13 +274,126 @@ pub struct RoomRecord {
     #[serde(skip)] pub blocking_holds: Vec<Hold>, #[serde(skip)] pub follow_up_holds: Vec<Hold>,
 }
 
+const ROOM_HOLDS_CACHE_CAP: usize = 64;
+const ROOM_HOLDS_MAX_BYTES: usize = 4 << 20;
+
+#[derive(Default)]
+struct CachedRoomHolds {
+    dev: u64,
+    ino: u64,
+    off: u64,
+    probe: Vec<u8>,
+    state: RoomHoldsState,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct RoomHoldsCache {
+    seq: u64,
+    bytes: usize,
+    by_path: BTreeMap<PathBuf, (u64, CachedRoomHolds)>,
+}
+
+impl RoomHoldsCache {
+    fn evict(&mut self, path: &Path) -> Option<CachedRoomHolds> {
+        let (_, entry) = self.by_path.remove(path)?;
+        self.bytes = self.bytes.saturating_sub(entry.bytes);
+        Some(entry)
+    }
+
+    fn store(&mut self, path: PathBuf, entry: CachedRoomHolds) {
+        self.evict(&path);
+        if entry.bytes > ROOM_HOLDS_MAX_BYTES {
+            return;
+        }
+        while self.by_path.len() >= ROOM_HOLDS_CACHE_CAP
+            || self.bytes.saturating_add(entry.bytes) > ROOM_HOLDS_MAX_BYTES
+        {
+            let Some(victim) = self.by_path.iter().min_by_key(|(_, (s, _))| *s).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            self.evict(&victim);
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.bytes = self.bytes.saturating_add(entry.bytes);
+        self.by_path.insert(path, (self.seq, entry));
+    }
+}
+
+static ROOM_HOLDS_CACHE: OnceLock<Mutex<RoomHoldsCache>> = OnceLock::new();
+
+fn room_holds_cache() -> &'static Mutex<RoomHoldsCache> {
+    ROOM_HOLDS_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let cache = ROOM_HOLDS_CACHE.get()?;
+            let r = fleetd_infra::heap::Reading::new(
+                "chat.agreement.room_holds",
+                "agreement.rs:ROOM_HOLDS_CACHE",
+                "ROOM_HOLDS_CACHE_CAP / ROOM_HOLDS_MAX_BYTES",
+            )
+            .bound(ROOM_HOLDS_CACHE_CAP)
+            .bound_bytes(ROOM_HOLDS_MAX_BYTES as u64);
+            Some(vec![r.read(cache, |r, c| r.entries(c.by_path.len()).bytes(c.bytes as u64))])
+        });
+        Mutex::new(RoomHoldsCache::default())
+    })
+}
+
+fn folded_room_holds(store: &ChatStore, room: &str) -> RoomHoldsState {
+    let Ok(resolved) = store.resolve_dm_target(room) else { return RoomHoldsState::default() };
+    let path = store.room_path(&resolved);
+    let Ok(Some(file)) = crate::read::open_room(&path) else {
+        room_holds_cache().lock().unwrap_or_else(|e| e.into_inner()).evict(&path);
+        return RoomHoldsState::default();
+    };
+    let Ok(meta) = file.metadata() else {
+        room_holds_cache().lock().unwrap_or_else(|e| e.into_inner()).evict(&path);
+        return RoomHoldsState::default();
+    };
+    let (dev, ino, len) = (meta.dev(), meta.ino(), meta.len());
+    let prior = room_holds_cache().lock().unwrap_or_else(|e| e.into_inner()).evict(&path);
+    let mut cached = match prior {
+        Some(c)
+            if c.dev == dev
+                && c.ino == ino
+                && c.off <= len
+                && crate::search_cache::file_probe(&file, c.off).as_deref() == Some(c.probe.as_slice()) =>
+        {
+            c
+        }
+        _ => CachedRoomHolds { dev, ino, ..CachedRoomHolds::default() },
+    };
+    let mut trailing: Option<RoomHoldsState> = None;
+    if len > cached.off {
+        let Ok(new_off) = crate::read::each_object_from(&file, cached.off, |terminated, obj| {
+            if terminated {
+                cached.state.feed_row(&obj);
+            } else {
+                trailing.get_or_insert_with(|| cached.state.clone()).feed_row(&obj);
+            }
+        }) else {
+            return RoomHoldsState::default();
+        };
+        if new_off != cached.off {
+            cached.off = new_off;
+            cached.probe = crate::search_cache::file_probe(&file, cached.off).unwrap_or_default();
+            cached.bytes = std::mem::size_of::<CachedRoomHolds>()
+                + path.as_os_str().len()
+                + cached.probe.capacity()
+                + cached.state.approx_bytes();
+        }
+    }
+    let out = trailing.unwrap_or_else(|| cached.state.clone());
+    room_holds_cache().lock().unwrap_or_else(|e| e.into_inner()).store(path, cached);
+    out
+}
+
 pub fn room_holds(store: &ChatStore, room: &str, rows: &[MeldBlockRow]) -> Vec<Hold> {
-    let chat = crate::rows::read_checked(store, room);
-    if chat.rows.is_empty() { return Vec::new(); }
+    let state = folded_room_holds(store, room);
     let heard: Vec<HeardAgreed> = rows.iter()
         .filter(|r| meldblock::reported_outcome(&r.text).and_then(|b| b.get("outcome").cloned()).as_deref() == Some("AGREED"))
         .map(|r| HeardAgreed { seat: r.seat.clone(), at: fleetd_infra::time::UtcTimestamp::parse_iso_utc(&r.ts).map(|t| t.as_unix_f64() as i64) }).collect();
-    holdclass::extract_room_holds(&chat.rows, &heard)
+    state.finish(&heard)
 }
 
 fn evaluate_rows(store: &ChatStore, settings: &AgreementSettings, ctx: &TargetContext<'_>, room: &str, rows: &[MeldBlockRow]) -> (Option<Verdict>, Vec<AgreementEntry>) {
@@ -565,23 +679,6 @@ pub fn sshsig_sign_ed25519(seed: &[u8; 32], namespace: &str, msg: &[u8]) -> Stri
     pem
 }
 
-fn read_ssh_strs<const N: usize>(buf: &[u8], mut pos: usize) -> Option<[&[u8]; N]> {
-    let mut out = [b"".as_slice(); N];
-    for slot in &mut out { *slot = read_ssh_str(buf, &mut pos)?; }
-    (pos == buf.len()).then_some(out)
-}
-
-pub fn verify_sshsig_ed25519(pk: &[u8; 32], namespace: &str, msg: &[u8], pem: &str) -> bool {
-    let lines: Vec<&str> = pem.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    if lines.len() < 3 || lines[0] != "-----BEGIN SSH SIGNATURE-----" || lines[lines.len() - 1] != "-----END SSH SIGNATURE-----" { return false; }
-    let Some(blob) = decode_b64_strict(&lines[1..lines.len() - 1].concat()) else { return false; };
-    if blob.get(..10) != Some(b"SSHSIG\x00\x00\x00\x01".as_slice()) { return false; }
-    let Some([pkb, ns, res, alg, sb]) = read_ssh_strs(&blob, 10) else { return false; };
-    if pkb != openssh_ed25519_blob(pk).as_slice() || ns != namespace.as_bytes() || !res.is_empty() || alg != b"sha512" { return false; }
-    let Some([kind, raw]) = read_ssh_strs(sb, 0) else { return false; };
-    kind == b"ssh-ed25519" && raw.try_into().ok().is_some_and(|sig| crypto::ed25519_verify(pk, &sshsig_signing_data(namespace, msg), &sig))
-}
-
 pub fn record_namespace(text: &str) -> Result<&'static str> {
     Ok(if validate_record_inner(text, false)?.0 == 2 { SIGNATURE_NAMESPACE_V2 } else { SIGNATURE_NAMESPACE })
 }
@@ -593,4 +690,86 @@ pub fn sign_record_for_root(root: &Path, text: &str) -> Result<String> {
 
 pub fn signer_public_key_for_root(root: &Path) -> Result<String> {
     Ok(openssh_public_key_for_pk(&crypto::ed25519_public_key(&crate::machinekey::ensure(root)?)))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod room_holds_rchar_tests {
+    use super::*;
+
+    #[test]
+    fn room_holds_scans_room_incrementally_across_meld_blocks() {
+        let root = std::env::temp_dir().join(format!("g5-chat-room-holds-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (chat_dir, global_dir) = (root.join("chat"), root.join("global"));
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::create_dir_all(&global_dir).unwrap();
+        // Cap rows::read_checked at 256 KiB so the 3 MiB fixture mirrors an oversized live room.
+        std::fs::write(global_dir.join("settings.json"), r#"{"chat.rows_hold_bytes":262144}"#).unwrap();
+        let store = ChatStore::new(&chat_dir, &global_dir);
+        let room_path = store.room_path("work-room");
+
+        let pad = "z".repeat(1200);
+        let append_row = |path: &Path, from: &str, ts: &str, text: &str, marker: Option<&str>| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            let mut f = fleetd_infra::fs::open_no_follow(path, &mut opts, false).unwrap();
+            let mut obj = json!({"from": from, "ts": ts, "text": text});
+            if let Some(m) = marker {
+                obj["meld_marker"] = json!(m);
+            }
+            writeln!(f, "{obj}").unwrap();
+        };
+        {
+            let mut f = std::fs::File::create(&room_path).unwrap();
+            for i in 0..2500u64 {
+                writeln!(
+                    f,
+                    "{}",
+                    json!({"from": "seat-a", "ts": "2026-12-23T10:00:00Z", "text": format!("chatter {i} {pad}")})
+                )
+                .unwrap();
+            }
+        }
+        append_row(&room_path, "seat-a", "2026-12-23T11:00:00Z", "@seat-b [MELD e:5] PROBLEM: review x [HOLD]", None);
+        append_row(&room_path, "seat-b", "2026-12-23T11:01:00Z", "@seat-a [MELD e:5] HOLD class=silent: missing check [HOLD]", Some("HOLD"));
+        let len = std::fs::metadata(&room_path).unwrap().len();
+        assert!(len > 3_000_000, "fixture too small: {len}");
+
+        let cold = room_holds(&store, "work-room", &[]);
+        assert_eq!(cold.len(), 1);
+        assert!(cold[0].blocking && cold[0].hold_class == holdclass::SILENT);
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        // 2 unchanged warm calls
+        assert_eq!(room_holds(&store, "work-room", &[]), cold);
+        assert_eq!(room_holds(&store, "work-room", &[]), cold);
+        // Append follow-up hold
+        append_row(&room_path, "seat-c", "2026-12-23T11:02:00Z", "@seat-a [MELD e:5] HOLD class=follow-up: tidy later [HOLD]", Some("HOLD"));
+        let after_fu = room_holds(&store, "work-room", &[]);
+        assert_eq!(after_fu.len(), 2);
+        // Append DONE AGREED from seat-b -> clears blocking hold, keeps follow-up
+        append_row(&room_path, "seat-b", "2026-12-23T11:03:00Z", "@seat-a [MELD e:5] MELD OUTCOME: AGREED | BAR: ok [DONE]", Some("DONE"));
+        let after_done = room_holds(&store, "work-room", &[]);
+        assert_eq!(after_done.len(), 1);
+        assert!(!after_done[0].blocking && after_done[0].hold_class == holdclass::FOLLOW_UP);
+        // Append new PROBLEM seed + new IRREVERSIBLE hold -> resets prior follow-up
+        append_row(&room_path, "seat-a", "2026-12-23T11:04:00Z", "@seat-b [MELD e:6] PROBLEM: new topic [HOLD]", None);
+        append_row(&room_path, "seat-b", "2026-12-23T11:05:00Z", "@seat-a [MELD e:6] HOLD class=irreversible: drops data [HOLD]", Some("HOLD"));
+        let after_seed = room_holds(&store, "work-room", &[]);
+        assert_eq!(after_seed.len(), 1);
+        assert!(after_seed[0].blocking && after_seed[0].hold_class == holdclass::IRREVERSIBLE);
+
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(
+            warm_rchar < 256 * 1024,
+            "5 incremental room_holds calls over {len}-byte room read {warm_rchar} B (must be < 256 KiB)"
+        );
+
+        // Truncation/rewrite must reset cached holds cleanly.
+        std::fs::write(&room_path, "").unwrap();
+        append_row(&room_path, "seat-a", "2026-12-23T12:00:00Z", "@seat-b [MELD e:7] PROBLEM: fresh [HOLD]", None);
+        assert!(room_holds(&store, "work-room", &[]).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -17,6 +17,8 @@ var doorSettings = map[string]string{
 	"server_alive_s":         "client.ssh_server_alive_s",
 	"server_alive_count":     "client.ssh_server_alive_count",
 	"mux_answer_s":           "client.ssh_mux_answer_s",
+	"master_unit_s":          "client.ssh_master_unit_s",
+	"wait_carrier_s":         "client.wait_carrier_s",
 	"follow_patience_s":      "client.follow_patience_s",
 	"keep_on_loss":           "client.keep_on_loss",
 	"door_probe_s":           "client.door_probe_s",

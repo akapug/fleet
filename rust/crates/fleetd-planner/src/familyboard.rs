@@ -21,9 +21,6 @@ pub struct SeatFact {
     pub live_why: Option<String>,
     pub cap: Option<(Value, Option<String>)>,
     pub held: Option<i64>,
-    /// The next rows in the shared rank, and why they did not read (UNKNOWN) when they did not.
-    pub next_up: Vec<String>,
-    pub next_up_why: Option<String>,
     /// The key's last answer; None is not read on this path.
     pub last: Option<Last>,
 }
@@ -167,7 +164,7 @@ pub fn rows(b: &Board) -> Vec<Value> {
                 "slots": if got.live == Some(false) { 0 } else { share },
                 "slots_why": if got.live == Some(false) { json!(got.live_why) } else { Value::Null },
                 "effective": effective, "source": source, "running": got.running, "held": got.held,
-                "next_up": got.next_up.iter().take(3).collect::<Vec<_>>(), "next_up_why": got.next_up_why, "idle": fam.idle.get(seat), "last_final": last_final,
+                "idle": fam.idle.get(seat), "last_final": last_final,
                 "last_why": last_why}));
         }
         if !shared { (running, queued) = (None, None); }
@@ -243,17 +240,11 @@ pub fn lines(rows: &[Value]) -> Vec<String> {
         let members = str_list(&r["members"]);
         let mut parts: Vec<String> = seats.iter().map(|s| {
             let note = if s["effective"] == s["share"] { String::new() } else { format!(", OVERRIDDEN: cap {} from {}", py(&s["effective"]), py(&s["source"])) };
-            let next = str_list(&s["next_up"]);
-            let nxt = match s["next_up_why"].as_str() {
-                Some(why) => format!(" next UNKNOWN ({why})"),
-                None if !next.is_empty() => format!(" next {}", next.join(", ")),
-                None => String::new(),
-            };
             let slots = s["slots_why"].as_str().map_or_else(String::new, |w| format!(", 0 slots: {w}"));
             let member = if members.contains(&s["seat"].as_str().unwrap_or_default()) { " member" } else { "" };
             let idle = s["idle"].as_str().map_or_else(String::new, |w| format!(", IDLE ({w}): 0 until it spends"));
             let key = s["last_why"].as_str().map_or_else(String::new, |w| format!(", key UNKNOWN ({w})"));
-            format!("{} {} ({}{member}): {} running, {} queued{slots}{idle}{key}{note}{nxt}", s["project"].as_str().unwrap_or("-"),
+            format!("{} {} ({}{member}): {} running, {} queued{slots}{idle}{key}{note}", s["project"].as_str().unwrap_or("-"),
                 py(&s["share"]), py(&s["seat"]), q(&s["running"]), q(&s["held"]))
         }).collect();
         // The members are the family's own seats; a model-family read that failed is said, never silent.
@@ -283,22 +274,9 @@ pub fn model_families(held: &Value) -> Result<BTreeMap<String, BTreeSet<String>>
 }
 
 pub fn held_by(rows: &[Value], seat: &str) -> i64 {
-    rows.iter().filter(|r| !matches!(r["state"].as_str(), Some("done" | "abandoned")))
+    rows.iter().filter(|r| r.as_object().is_some_and(|r| !fleetd_tasks::record::closed(r)))
         .filter(|r| r["refs"].as_array().into_iter().flatten().filter_map(Value::as_str).find_map(|x| x.strip_prefix("claimed:")) == Some(seat))
         .count() as i64
-}
-
-/// The task rows the family board reads, the only ones copied out of duty 8's fold: the open records (each seat's queued rows, `held_by`, and the rank's listed rows) and the closed records their `needs` and `blocked_on` name, which the rank reads settled (`FoldRank::deps`).
-pub(crate) fn rank_rows(read: &crate::board::TaskReader) -> Result<Vec<Value>, String> {
-    read(&|pick| {
-        let mut rows = pick(&|r| !fleetd_tasks::record::closed(r));
-        let deps = fleetd_tasks::placer::FoldRank::deps(&rows);
-        if !deps.is_empty() {
-            let named = |r: &Map<String, Value>| r.get("id").and_then(Value::as_str).is_some_and(|id| deps.contains(id));
-            rows.extend(pick(&|r| fleetd_tasks::record::closed(r) && named(r)));
-        }
-        rows
-    })
 }
 
 pub fn serve(call: &crate::Verb, held: &crate::resident::Held, rest: &[String]) -> CliAnswer {
@@ -306,7 +284,7 @@ pub fn serve(call: &crate::Verb, held: &crate::resident::Held, rest: &[String]) 
         return CliAnswer::refuse(2, format!("fleet q family-lanes: unknown argument {w:?}; it takes none"));
     }
     if !rest.is_empty() {
-        return CliAnswer::out(0, vec!["fleet q family-lanes: per family, the fleet-wide lane budget, its per-project split, running, queued and next up".into()]);
+        return CliAnswer::out(0, vec!["fleet q family-lanes: per family, the fleet-wide lane budget, its per-project split, running and queued".into()]);
     }
     let (now, inputs) = (call.now, &held.inputs);
     let s = match &inputs.settings {
@@ -319,12 +297,12 @@ pub fn serve(call: &crate::Verb, held: &crate::resident::Held, rest: &[String]) 
     let memos = held.room.fresh(s, now);
     if let Err((_, why)) = &memos { header_unread.push(format!("running UNKNOWN where no fresh memo reads (free-slots memos: {why})")); }
     let memos: Vec<&crate::reading::Memo> = memos.unwrap_or_default();
-    let tasks = call.sources.tasks.as_ref().map_or_else(|| Err("not bound on this front".to_owned()), rank_rows);
+    let tasks = call.sources.tasks.as_ref().map_or_else(|| Err("not bound on this front".to_owned()),
+        // The open records alone are copied out of duty 8's fold: each seat's queued rows.
+        |read| read(&|pick| pick(&|r| !fleetd_tasks::record::closed(r))));
     if let Err(why) = &tasks { header_unread.push(format!("queued UNKNOWN (task fold: {why})")); }
     let program = call.sources.program.as_ref().map(|read| read(&seats));
-    let rank = tasks.as_ref().ok().map(|rows| fleetd_tasks::placer::FoldRank::new(rows, now));
-    let (switched, register) = (s.words("places.projects"), inputs.register.as_ref().ok());
-    let (on, _) = fleetd_tasks::placer::switched_on(&switched);
+    let register = inputs.register.as_ref().ok();
     let records: Vec<(String, Option<&Value>)> = seats.iter()
         .map(|seat| (seat.clone(), register.and_then(|r| r.get(seat)).and_then(|x| x.record.as_ref()))).collect();
     let mut last = crate::proxy429::last_answers(call.state_root, s, &records, now);
@@ -347,15 +325,7 @@ pub fn serve(call: &crate::Verb, held: &crate::resident::Held, rest: &[String]) 
             Ok(cap) => (cap_value(&cap.limit), Some(cap.source)),
             Err(raised) => (Value::Null, Some(format!("cap did not read ({})", raised.kind))),
         });
-        let projects: Vec<String> = on.iter().filter(|(_, names)| names.iter().any(|n| n == seat)).map(|(p, _)| p.clone()).collect();
-        match (&tasks, &rank) {
-            (Ok(rows), Some(rank)) => {
-                got.held = Some(held_by(rows, seat));
-                if !projects.is_empty() { got.next_up = rank.next_up(seat, &projects); }
-            }
-            (Err(why), _) if !projects.is_empty() => got.next_up_why = Some(format!("task fold: {why}")),
-            _ => {}
-        }
+        got.held = tasks.as_ref().ok().map(|rows| held_by(rows, seat));
         facts.insert(seat.clone(), got);
     }
     let (rooms, models) = (held.room.pools.as_ref().ok().map(Vec::as_slice), model_families(&held.pace.held));

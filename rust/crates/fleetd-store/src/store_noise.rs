@@ -820,10 +820,9 @@ pub fn cmd_noise(
                 if spare.len() == 1 { "needs" } else { "need" }
             ));
         }
-        let suffix = format!(
-            " --project {}",
-            crate::store_backup::quote(project.unwrap_or("*"))
-        );
+        // Pin the project lens when scoped to a registered project; omit `--project` for the global
+        // inventory (`valid_project("*")` is false, so `--project '*'` would be refused as printed).
+        let suffix = crate::store_cmd_argv::project_flag(project);
         let drags: &[StoreEntry] = if every {
             &r.drags
         } else {

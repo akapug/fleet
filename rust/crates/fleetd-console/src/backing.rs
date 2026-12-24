@@ -59,6 +59,20 @@ pub type SigningSeats = Arc<dyn Fn() -> Value + Send + Sync>;
 /// Single seat-notary entry reader callback bound from `fleetd-front` (`NotaryDuty`), serving `/signing?entry=SEAT:SEQ`.
 pub type SigningEntry = Arc<dyn Fn(&str, u64) -> Value + Send + Sync>;
 
+/// Fresh `fab capacity --json` reader callback bound from `fleetd-front` (`fleetd-bones`'s `stack-fab` look),
+/// returning `Some(doc)` when the resident already holds a fresh reading for `argv` so `/nodes`, `/pulse`, and
+/// `/supply` avoid spawning duplicate `fab capacity --json` subprocesses.
+pub type FabCapacity = Arc<dyn Fn(&[String]) -> Option<Value> + Send + Sync>;
+
+#[derive(Clone)]
+struct FabCapacityReader(FabCapacity);
+
+impl std::fmt::Debug for FabCapacityReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FabCapacityReader(..)")
+    }
+}
+
 #[derive(Clone)]
 struct SigningSeatsReader(SigningSeats);
 
@@ -96,10 +110,12 @@ pub struct BackingStore {
     follow_rows: Option<FollowRowsReader>,
     signing_seats: Option<SigningSeatsReader>,
     signing_entry: Option<SigningEntryReader>,
+    fab_capacity: Option<FabCapacityReader>,
     signing_seats_cache: Arc<Mutex<Option<(std::time::Instant, Value)>>>,
     signing_seats_refreshing: Arc<AtomicBool>,
     /// The front's map index behind `/map` and Home's Map tile (crate::map_page), bound by `Console::with_map`.
     map: Option<Arc<crate::map_page::MapReader>>,
+    settings: ConsoleSettings,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -161,7 +177,10 @@ impl PageData {
     pub(crate) fn found_nothing(&self) -> bool {
         let absent = ReadError::NotFound.to_string();
         let no_source = !self.sources.is_empty() && self.sources.iter().all(|s| s.state == "unknown" && s.why.as_deref() == Some(absent.as_str()));
-        no_source || self.facts.get("records").and_then(Value::as_array).is_some_and(Vec::is_empty)
+        // Not read yet is no answer either: the next draw asks again.
+        let not_yet = self.facts.get("lands").is_some_and(|l| l["pending"] == true)
+            || self.sources.iter().any(|s| s.why.as_deref() == Some(crate::engine_lands::STILL_READING));
+        no_source || not_yet || self.facts.get("records").and_then(Value::as_array).is_some_and(Vec::is_empty)
     }
 
     pub fn ready(reports: Vec<SourceReport>, facts: Map<String, Value>) -> Self {
@@ -224,14 +243,22 @@ impl BackingStore {
             follow_rows: None,
             signing_seats: None,
             signing_entry: None,
+            fab_capacity: None,
             signing_seats_cache: Arc::new(Mutex::new(None)),
             signing_seats_refreshing: Arc::new(AtomicBool::new(false)),
             map: None,
+            settings: ConsoleSettings::default(),
         }
     }
 
     pub fn with_global_root(mut self, global: impl Into<PathBuf>) -> Self {
         self.global_root = Some(global.into());
+        self
+    }
+
+    /// Bind the console's own settings, so a reader whose count is the owner's day reads its zone from them.
+    pub fn with_settings(mut self, settings: ConsoleSettings) -> Self {
+        self.settings = settings;
         self
     }
 
@@ -258,6 +285,17 @@ impl BackingStore {
     pub fn with_signing_entry(mut self, reader: SigningEntry) -> Self {
         self.signing_entry = Some(SigningEntryReader(reader));
         self
+    }
+
+    /// Bind a fresh in-process `fab capacity --json` reader (from `fleetd-bones`'s `stack-fab` look)
+    /// so `/nodes`, `/pulse`, and `/supply` reuse the resident's reading instead of spawning `fab` again.
+    pub fn with_fab_capacity(mut self, reader: FabCapacity) -> Self {
+        self.fab_capacity = Some(FabCapacityReader(reader));
+        self
+    }
+
+    pub(crate) fn read_fab_capacity_if_bound(&self, argv: &[String]) -> Option<Value> {
+        self.fab_capacity.as_ref().and_then(|r| (r.0)(argv))
     }
 
     pub(crate) fn read_signing_seats_if_bound(&self) -> Option<Value> {
@@ -293,7 +331,7 @@ impl BackingStore {
                             fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
                         }
                         let _clear = Clear(flag);
-                        let fresh = reader();
+                        let fresh = fleetd_infra::dutyio::fold("signing-seats-refresh", || reader());
                         *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), fresh));
                     });
                     if spawned.is_err() {
@@ -359,6 +397,8 @@ impl BackingStore {
     }
 
     pub fn read_page(&self, page: &Page, arg: &str, query: &Map<String, Value>) -> PageData {
+        // The console's own settings, for the one reader that names a count in the owner's day.
+        let settings = &self.settings;
         match page.source {
             // Home and Work have no file of their own: the console reads them through its bound readers
             // (crate::home_work), and a store asked for them directly says so.
@@ -386,6 +426,12 @@ impl BackingStore {
                 &self.root,
                 true,
                 "read through the console's bound duty-8 stamped-row reader (crate::due_truth), never a file of its own",
+            )),
+            SourceKind::Dropped => PageData::unknown(SourceReport::unknown(
+                page.key,
+                &self.root,
+                true,
+                "a static list the console draws itself (crate::dropped_sections), never a file of its own",
             )),
             // The chat page reads duty 9's store through chat::ChatPage, bound by the composition; a console without it
             // says so rather than reading a room file of its own.
@@ -462,39 +508,25 @@ impl BackingStore {
             SourceKind::Trace => self.read_jsonl_page("trace index", self.global("trace-index.jsonl")),
             SourceKind::Landed => self.read_jsonl_page("land ledger", self.global("lands.jsonl")),
             SourceKind::Signing => self.read_signing_with_query(query),
+            // The Rainbow Compact's read: the weekly friction census `fleet friction --days 7 --json`
+            // (console.friction_argv) with the three counts beside it, the console's own settings naming the
+            // owner's day. `settings` is what `read_page` hands every reader that needs one.
+            SourceKind::RainbowCompact => crate::estate_readers::read_compact(self, settings),
             SourceKind::Pulse => self.read_jsonl_page("pulse", self.global("pulse.jsonl")),
         }
     }
 
+    /// `/signing?part=receipts`: the receipts fab keeps for its jobs, which nothing hands this console.
     pub fn read_signing_receipts(&self) -> PageData {
-        let path = self.global(".state/events.jsonl");
-        let fallback = self.global("events.jsonl");
-        let target = if path.exists() { path } else { fallback };
-        match read_jsonl_tail::<EventReceipt>(
-            &target,
-            self.limits.events_tail_bytes,
-            self.limits.signing_rows_shown,
-        ) {
-            Ok((rows, bytes)) => {
-                let report = SourceReport::ready("fab receipts journal", &target, true, bytes);
-                let mut facts = Map::new();
-                facts.insert("part".into(), Value::String("receipts".into()));
-                facts.insert("count".into(), Value::from(rows.len()));
-                facts.insert("rows".into(), serde_json::to_value(rows).unwrap_or(Value::Null));
-                PageData::ready(vec![report], facts)
-            }
-            Err(why) => {
-                let mut data = PageData::unknown(SourceReport::unknown(
-                    "fab receipts journal",
-                    &target,
-                    true,
-                    why.to_string(),
-                ));
-                data.facts.insert("part".into(), Value::String("receipts".into()));
-                data.facts.insert("rows".into(), Value::Null);
-                data
-            }
-        }
+        let mut data = PageData::unknown(SourceReport::unknown(
+            "fab receipts",
+            Path::new("records.list"),
+            true,
+            "not connected: fab in this release answers no receipts to this console; read one job's with `fab job get JOB`",
+        ));
+        data.facts.insert("part".into(), Value::String("receipts".into()));
+        data.facts.insert("rows".into(), Value::Null);
+        data
     }
 
     pub fn sensors_generation(&self, seat: &str) -> Option<u64> {
@@ -676,6 +708,10 @@ impl BackingStore {
                         assistant_name: walked_culture.assistant_name,
                         hook_rows: Some(std::sync::Arc::new(fleetd_seats::seathooks::HookRows::of_estate(global))),
                         guides: walked_culture.guides,
+                        names: Some(std::sync::Arc::new(
+                            fleetd_seats::record::judge_names(global, named.iter().map(|(seat, map)| (seat.as_str(), Ok(Some(map)))))
+                                .into_iter().map(|row| (row.seat.clone(), row)).collect(),
+                        )),
                     };
                     (culture, snap)
                 });
@@ -714,6 +750,10 @@ impl BackingStore {
                             obj.insert("state".into(), Value::String(state));
                             obj.insert("reason".into(), Value::String(reason));
                         }
+                        if !obj.get("state").and_then(Value::as_str).is_some_and(|s| ["gone", "archived", "retired"].iter().any(|dead| s.eq_ignore_ascii_case(dead))) {
+                            let global = books.as_ref().map(|(global, _, _)| *global).or(self.global_root.as_deref());
+                            obj.insert("behind".into(), fleetd_seats::seathome::home_of(global, seat, map).behind.into());
+                        }
                         if let Some((global, faces, _)) = &books {
                             let waiter = match walked.as_ref().and_then(|w| w.waiters.as_ref()) {
                                 Some(map) => match map.get(seat) {
@@ -734,6 +774,7 @@ impl BackingStore {
                                 Some((c, s)) => (c.clone(), s.as_ref()),
                                 None => (crate::seat_culture::Culture::default(), None),
                             };
+                            // One reading: `walked_state` is the state this row states, and it is what the waiter badge reads too.
                             let live = crate::seat_culture::Live { waiter, culture, max_bytes: self.limits.max_json_document_bytes };
                             let mut traits = crate::seat_card::traits_cached(
                                 (seat, &stems[i], map),
@@ -760,6 +801,7 @@ impl BackingStore {
                 let report = SourceReport::ready("seat records", &path, true, bytes);
                 let mut facts = Map::new();
                 facts.insert("count".into(), Value::from(rows.len()));
+                facts.insert("compaction_check".into(), crate::seat_carry::daily_check(&self.root, self.limits.max_json_document_bytes));
                 if let Err(why) = lands {
                     facts.insert("lands_error".into(), Value::String(why));
                 }
@@ -802,6 +844,13 @@ impl BackingStore {
                 data.facts.insert("records".into(), Value::Null);
                 (data, None)
             }
+        }
+    }
+
+    /// The agents' newest words on the seat records (crate::sensors::enrich_said).
+    pub(crate) fn enrich_said(&self, data: &mut PageData, only: Option<&str>) {
+        if let Some(records) = data.facts.get_mut("records").and_then(Value::as_array_mut) {
+            crate::sensors::enrich_said(records, &self.root, &self.global_dir(), &self.limits, only);
         }
     }
 
@@ -1019,20 +1068,6 @@ pub struct OwnerAsk {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EventReceipt {
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub ts: Option<String>,
-    #[serde(default)]
-    pub op: Option<String>,
-    #[serde(default)]
-    pub actor: Option<String>,
-    #[serde(default, flatten)]
-    pub extra: Map<String, Value>,
-}
-
 /// A state file opened for reading without following a symlink at its last component, and only when it is a regular
 /// file: a planted link or a FIFO is an unreadable source, never another file's bytes or a hung read.
 pub(crate) fn open_read(path: &Path) -> std::io::Result<File> {
@@ -1056,19 +1091,18 @@ const FILE_CACHE_MAX_BYTES: usize = 64 << 20;
 /// every draw re-read the 4 MiB from disk. Keeping it pinned at 4 MiB even when `FILE_CACHE_MAX_BYTES` rises to 64
 /// MiB preserves `seats_readiness`'s > 4.5 MiB packed-refs exclusion.
 const FILE_CACHE_MAX_ITEM_BYTES: usize = 4 << 20;
-const FILE_CACHE_RACY_NS: i64 = 2_000_000_000;
 const FILE_CACHE_TAIL_PROBE_BYTES: usize = 64;
 
-pub(crate) type FileStamp = (u64, u64, u64, i64, i64);
+pub(crate) use fleetd_infra::filecache::FileStamp;
 
-/// Settled `(dev, ino, len, mtime_ns, ctime_ns)` for a regular non-symlink file, or `None` when
-/// missing, symlinked, non-regular, or still inside the racy-clean window (`FILE_CACHE_RACY_NS`).
+/// The settled stamp of a regular non-symlink file, or `None` when
+/// missing, symlinked, non-regular, or still inside the racy-clean window (`FileStamp::settled`).
 pub(crate) fn settled_file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
-    let (stamp, settled) = meta_stamp(&meta);
+    let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
     settled.then_some(stamp)
 }
 
@@ -1079,7 +1113,7 @@ pub(crate) fn settled_dir_stamp(path: &Path) -> Option<FileStamp> {
     if !meta.is_dir() {
         return None;
     }
-    let (stamp, settled) = meta_stamp(&meta);
+    let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
     settled.then_some(stamp)
 }
 
@@ -1087,7 +1121,7 @@ pub(crate) fn settled_dir_stamp(path: &Path) -> Option<FileStamp> {
 /// or inside the racy-clean window.
 pub(crate) fn settled_link_stamp(path: &Path) -> Option<FileStamp> {
     let meta = fs::symlink_metadata(path).ok()?;
-    let (stamp, settled) = meta_stamp(&meta);
+    let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
     settled.then_some(stamp)
 }
 
@@ -1187,23 +1221,6 @@ pub fn file_cache_census() -> fleetd_infra::heap::Reading {
     r.read(cache, |r, st| r.entries(st.entries.len()).bytes(st.bytes as u64))
 }
 
-fn meta_stamp(meta: &fs::Metadata) -> (FileStamp, bool) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
-        let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
-        let now_ns = fleetd_infra::time::unix_now_ns().and_then(|ns| i64::try_from(ns).ok());
-        let settled = now_ns
-            .is_some_and(|now| i128::from(now) - i128::from(mtime_ns.max(ctime_ns)) > i128::from(FILE_CACHE_RACY_NS));
-        ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
-    }
-    #[cfg(not(unix))]
-    {
-        ((0, 0, meta.len(), 0, 0), false)
-    }
-}
-
 /// Stat-keyed, symlink-safe bounded whole-file read returning shared bytes (`Arc<[u8]>`).
 /// Preserves `open_read` / `read_bounded_file` semantics on symlinks, FIFOs, missing, and oversize files.
 pub(crate) fn read_cached_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Arc<[u8]>, ReadError> {
@@ -1216,7 +1233,7 @@ pub(crate) fn read_cached_bounded_bytes(path: &Path, max_bytes: usize) -> Result
                 }
                 return Err(ReadError::TooLarge);
             }
-            let (stamp, settled) = meta_stamp(&meta);
+            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
             if settled {
                 if let Ok(mut c) = file_cache().lock() {
                     if c.entries.get(&key).is_some_and(|e| e.stamp == stamp) {
@@ -1250,7 +1267,7 @@ pub(crate) fn read_cached_bounded_bytes(path: &Path, max_bytes: usize) -> Result
     let post_meta = file.metadata().map_err(map_io)?;
     let bytes = read_bounded_file(file, max_bytes)?;
     let arc: Arc<[u8]> = Arc::from(bytes);
-    let (post_stamp, post_settled) = meta_stamp(&post_meta);
+    let (post_stamp, post_settled) = fleetd_infra::filecache::meta_stamp(&post_meta);
     if pre == Some(post_stamp) && post_settled {
         if let Ok(mut c) = file_cache().lock() {
             c.insert(key, post_stamp, 0, Arc::clone(&arc), Vec::new());
@@ -1266,35 +1283,20 @@ struct TailAppendCandidate {
     probe: Vec<u8>,
 }
 
-/// Stat-keyed, symlink-safe bounded tail read returning `(raw_tail_bytes, start_offset)`.
-/// Reuses cache only on exact settled stat hits; any size/mtime/ctime change performs a full
-/// bounded tail re-read so in-place edits anywhere inside the file reload cleanly.
-pub(crate) fn read_cached_tail_bytes(path: &Path, max_bytes: usize) -> Result<(Arc<[u8]>, u64), ReadError> {
-    read_cached_tail_bytes_inner(path, max_bytes, false)
-}
-
-/// Stat-keyed, symlink-safe bounded tail read strictly for proven append-only or atomic-replace
-/// ledgers (`read_jsonl_tail`, `read_events_tail_rows`, `owner-words.jsonl`, `land_runs.jsonl`).
+/// Stat-keyed, symlink-safe bounded tail read returning `(raw_tail_bytes, start_offset)`, for proven append-only or
+/// atomic-replace ledgers (`read_jsonl_tail`, `read_events_tail_rows`, `owner-words.jsonl`).
 /// On strict append-only growth (`len > prev_len`, same `(dev, ino)`, `delta < max_bytes`),
 /// verifies a 64-byte boundary probe at `prev_len - 64..prev_len` and reads only the appended
 /// delta instead of re-reading multi-MiB tails. Fails closed to a full tail re-read on
 /// probe mismatch, truncation, rotation, same-length edits, or symlinks; because the boundary
 /// probe checks `prev_len - 64..prev_len`, files that may be edited in-place before `prev_len - 64`
-/// MUST use `read_cached_tail_bytes` instead.
+/// must not be read through it.
 pub(crate) fn read_cached_append_tail_bytes(path: &Path, max_bytes: usize) -> Result<(Arc<[u8]>, u64), ReadError> {
-    read_cached_tail_bytes_inner(path, max_bytes, true)
-}
-
-fn read_cached_tail_bytes_inner(
-    path: &Path,
-    max_bytes: usize,
-    allow_append_slide: bool,
-) -> Result<(Arc<[u8]>, u64), ReadError> {
     let key = (path.to_path_buf(), CacheSlice::Tail(max_bytes as u64));
     let mut append_candidate: Option<TailAppendCandidate> = None;
     let pre = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => {
-            let (stamp, settled) = meta_stamp(&meta);
+            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
             if let Ok(mut c) = file_cache().lock() {
                 if let Some(entry) = c.entries.get(&key) {
                     if settled && entry.stamp == stamp {
@@ -1306,23 +1308,21 @@ fn read_cached_tail_bytes_inner(
                         }
                         return Ok(out);
                     }
-                    if allow_append_slide {
-                        let same_inode = entry.stamp.0 == stamp.0 && entry.stamp.1 == stamp.1;
-                        let grew = stamp.2 > entry.stamp.2;
-                        let delta = stamp.2.saturating_sub(entry.stamp.2);
-                        let same_unsettled = stamp == entry.stamp;
-                        if same_inode
-                            && (same_unsettled || (grew && delta < max_bytes as u64))
-                            && !entry.tail_probe.is_empty()
-                            && entry.stamp.2 >= entry.tail_probe.len() as u64
-                        {
-                            append_candidate = Some(TailAppendCandidate {
-                                stamp: entry.stamp,
-                                start: entry.start,
-                                bytes: Arc::clone(&entry.bytes),
-                                probe: entry.tail_probe.clone(),
-                            });
-                        }
+                    let same_inode = entry.stamp.dev == stamp.dev && entry.stamp.ino == stamp.ino;
+                    let grew = stamp.len > entry.stamp.len;
+                    let delta = stamp.len.saturating_sub(entry.stamp.len);
+                    let same_unsettled = stamp == entry.stamp;
+                    if same_inode
+                        && (same_unsettled || (grew && delta < max_bytes as u64))
+                        && !entry.tail_probe.is_empty()
+                        && entry.stamp.len >= entry.tail_probe.len() as u64
+                    {
+                        append_candidate = Some(TailAppendCandidate {
+                            stamp: entry.stamp,
+                            start: entry.start,
+                            bytes: Arc::clone(&entry.bytes),
+                            probe: entry.tail_probe.clone(),
+                        });
                     }
                 }
             }
@@ -1352,23 +1352,23 @@ fn read_cached_tail_bytes_inner(
         return Err(ReadError::Io("not a regular file".into()));
     }
     let len = post_meta.len();
-    let (post_stamp, _) = meta_stamp(&post_meta);
+    let (post_stamp, _) = fleetd_infra::filecache::meta_stamp(&post_meta);
 
     if let Some(TailAppendCandidate { stamp: prev_stamp, start: prev_start, bytes: prev_bytes, probe: prev_probe }) = append_candidate {
-        let same_inode = post_stamp.0 == prev_stamp.0 && post_stamp.1 == prev_stamp.1;
+        let same_inode = post_stamp.dev == prev_stamp.dev && post_stamp.ino == prev_stamp.ino;
         let probe_len = prev_probe.len();
         if same_inode
-            && len == prev_stamp.2
+            && len == prev_stamp.len
             && post_stamp == prev_stamp
             && probe_len > 0
-            && prev_stamp.2 >= probe_len as u64
+            && prev_stamp.len >= probe_len as u64
         {
-            let read_start = prev_stamp.2 - probe_len as u64;
+            let read_start = prev_stamp.len - probe_len as u64;
             let mut probe = vec![0u8; probe_len];
             if file.seek(SeekFrom::Start(read_start)).is_ok()
                 && file.read_exact(&mut probe).is_ok()
                 && probe == prev_probe
-                && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && meta_stamp(&m).0 == post_stamp)
+                && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && fleetd_infra::filecache::meta_stamp(&m).0 == post_stamp)
             {
                 if let Ok(mut c) = file_cache().lock() {
                     if c.entries.get(&key).is_some_and(|e| e.stamp == prev_stamp) {
@@ -1381,11 +1381,11 @@ fn read_cached_tail_bytes_inner(
                 }
                 return Ok((prev_bytes, prev_start));
             }
-        } else if same_inode && len > prev_stamp.2 && probe_len > 0 && prev_stamp.2 >= probe_len as u64 {
-            let delta = len - prev_stamp.2;
+        } else if same_inode && len > prev_stamp.len && probe_len > 0 && prev_stamp.len >= probe_len as u64 {
+            let delta = len - prev_stamp.len;
             let new_start = len.saturating_sub(max_bytes as u64);
             if delta < max_bytes as u64 && prev_start <= new_start {
-                let read_start = prev_stamp.2 - probe_len as u64;
+                let read_start = prev_stamp.len - probe_len as u64;
                 if let Ok(need) = usize::try_from(len - read_start) {
                     let mut patch = vec![0u8; need];
                     if file.seek(SeekFrom::Start(read_start)).is_ok()
@@ -1405,7 +1405,7 @@ fn read_cached_tail_bytes_inner(
                             let keep_probe = FILE_CACHE_TAIL_PROBE_BYTES.min(out.len());
                             let new_probe = out[out.len() - keep_probe..].to_vec();
                             let arc: Arc<[u8]> = Arc::from(out);
-                            if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && meta_stamp(&m).0 == post_stamp) {
+                            if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && fleetd_infra::filecache::meta_stamp(&m).0 == post_stamp) {
                                 if let Ok(mut c) = file_cache().lock() {
                                     c.insert(key, post_stamp, new_start, Arc::clone(&arc), new_probe);
                                 }
@@ -1434,7 +1434,7 @@ fn read_cached_tail_bytes_inner(
     let tail_probe = bytes[bytes.len() - keep_probe..].to_vec();
     let arc: Arc<[u8]> = Arc::from(bytes);
     if pre == Some(post_stamp)
-        && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && meta_stamp(&m).0 == post_stamp)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && fleetd_infra::filecache::meta_stamp(&m).0 == post_stamp)
     {
         if let Ok(mut c) = file_cache().lock() {
             c.insert(key, post_stamp, start, Arc::clone(&arc), tail_probe);
@@ -1572,7 +1572,7 @@ pub(crate) fn read_json_dir_named<T: for<'de> Deserialize<'de>>(
     let mut names = Vec::new();
     for entry in entries.take(max_records + 1) {
         let entry = entry.map_err(map_io)?;
-        if entry.path().extension().and_then(|x| x.to_str()) == Some("json") {
+        if entry.file_name().to_str().and_then(fleetd_infra::seat_name::record_of).is_some() {
             names.push(entry.path());
         }
     }
@@ -1916,6 +1916,21 @@ mod p3_read_rate_tests {
     }
 
     #[test]
+    fn a_helper_list_beside_a_record_is_no_seat() {
+        let root = std::env::temp_dir().join(format!("g5-console-helper-list-{}", std::process::id()));
+        let seats_dir = root.join("seats");
+        fs::create_dir_all(&seats_dir).unwrap();
+        fs::write(seats_dir.join("me.json"), r#"{"seat":"me","config_home":"/h"}"#).unwrap();
+        fs::write(fleetd_seats::helperdoor::path(&seats_dir, "me"), r#"{"seat":"me","phase":"done","helpers":[]}"#).unwrap();
+
+        let (rows, _) = read_json_dir_named::<Map<String, Value>>(&seats_dir, 512, 1 << 20).unwrap();
+        let register = fleetd_seats::record::Register::new(&seats_dir, root.join("_global/seats"));
+        let (shown, named) = (rows.into_iter().map(|(stem, _)| stem).collect::<Vec<_>>(), register.own_names().unwrap());
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!((shown, named), (vec!["me".to_owned()], vec!["me".to_owned()]));
+    }
+
+    #[test]
     fn p3_console_file_cache_drops_steady_state_rchar_and_preserves_edit_symlink_and_census_invariants() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("g5-console-rr-p3-{}-{nanos}", std::process::id()));
@@ -1986,13 +2001,10 @@ mod p3_read_rate_tests {
 
         // Control 3: heap_census reports bounded owner in both direct reading and fleetd_infra::heap::registered().
         // file_cache_census uses try_lock() so a concurrent test holding FILE_CACHE returns skipped with entries == 0;
-        // retry briefly on lock contention so this assertion measures cache state rather than try_lock timing.
-        let mut reading = file_cache_census();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-        while reading.skipped.is_some() && std::time::Instant::now() < deadline {
-            std::thread::yield_now();
-            reading = file_cache_census();
-        }
+        // look again on lock contention so this assertion measures cache state rather than try_lock timing.
+        let reading = crate::testwait::until("a census that finds the file cache's lock free", || {
+            Some(file_cache_census()).filter(|r| r.skipped.is_none())
+        });
         assert_eq!(reading.owner, "console.backing.file_cache");
         assert!(reading.entries >= 49, "expected >= 49 cached entries, got {} (skipped={:?})", reading.entries, reading.skipped);
         assert_eq!(reading.bound, Some(FILE_CACHE_MAX_ENTRIES));
@@ -2007,7 +2019,7 @@ mod p3_read_rate_tests {
     }
 
     /// Gate 2 resident read rate, console `/on-you` and `/`: `read_owner_words` reads the owner's record through
-    /// `read_cached_tail_bytes` with the live `console.decisions_read_bytes` (4 MiB shipped), and the 6.9 MB
+    /// `read_cached_append_tail_bytes` with the live `console.decisions_read_bytes` (4 MiB shipped), and the 6.9 MB
     /// `owner-words.jsonl` makes that a 4 MiB tail. The file cache's per-item ceiling was 2 MiB, so the insert was
     /// silently dropped and the whole 4 MiB tail was re-read on EVERY console draw that touched `/on-you` or `/home`
     /// (measured 4.19 MB a draw by syscall sampling). A settled tail of 4 MiB must be held like any other stat-keyed
@@ -2031,12 +2043,12 @@ mod p3_read_rate_tests {
 
         let settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
         let cap = 4 << 20;
-        let (first, start0) = read_cached_tail_bytes(&path, cap).unwrap();
+        let (first, start0) = read_cached_append_tail_bytes(&path, cap).unwrap();
         assert_eq!(first.len(), cap);
         assert_eq!(start0 as usize, buf.len() - cap);
 
         let b0 = thread_rchar();
-        let (second, start1) = read_cached_tail_bytes(&path, cap).unwrap();
+        let (second, start1) = read_cached_append_tail_bytes(&path, cap).unwrap();
         let warm = thread_rchar().saturating_sub(b0);
         drop(settled);
         assert_eq!(second, first, "the cached tail is the same bytes");
@@ -2050,7 +2062,7 @@ mod p3_read_rate_tests {
         let edited = buf.replacen("\"w\":\"w", "\"w\":\"W", 1);
         let old = buf.len();
         fs::write(&path, edited.as_bytes()).unwrap();
-        let (third, _) = read_cached_tail_bytes(&path, cap).unwrap();
+        let (third, _) = read_cached_append_tail_bytes(&path, cap).unwrap();
         assert_eq!(third.len(), cap);
         assert_eq!(&third[..], &edited.as_bytes()[old - cap..], "an in-place edit is read again");
 
@@ -2067,7 +2079,7 @@ mod p3_read_rate_tests {
         let root = std::env::temp_dir().join(format!("g5-console-tail-inc-{}-{nanos}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let path = root.join("land_runs.jsonl");
+        let path = root.join("rows.jsonl");
 
         let pad = "r".repeat(400);
         let seed_line = format!("{}\n", serde_json::json!({"outcome": "pushed", "pad": pad}));
@@ -2146,35 +2158,6 @@ mod p3_read_rate_tests {
         fs::remove_file(&path).unwrap();
         symlink(&secret, &path).unwrap();
         assert!(read_cached_append_tail_bytes(&path, cap).is_err(), "symlink must fail closed");
-
-        // Generic `read_cached_tail_bytes` (non-append-only callers): in-place edit at prev_len - 128
-        // (strictly before the 64-byte boundary probe) + append MUST still reload the edited byte!
-        let generic_path = root.join("mutable.txt");
-        let mut generic_bytes = vec![b'm'; 4096];
-        fs::write(&generic_path, &generic_bytes).unwrap();
-        let (g0, g0_start) = read_cached_tail_bytes(&generic_path, cap).unwrap();
-        assert_eq!(g0_start, 0);
-        assert_eq!(&g0[..], &generic_bytes[..]);
-
-        let edit_pos = generic_bytes.len() - 128;
-        generic_bytes[edit_pos] = b'X';
-        let tail_add = b"appended-after-inplace-edit\n";
-        generic_bytes.extend_from_slice(tail_add);
-        {
-            let mut f = fs::OpenOptions::new().read(true).write(true).open(&generic_path).unwrap();
-            f.seek(SeekFrom::Start(edit_pos as u64)).unwrap();
-            f.write_all(b"X").unwrap();
-            f.seek(SeekFrom::End(0)).unwrap();
-            f.write_all(tail_add).unwrap();
-            f.flush().unwrap();
-        }
-        let (g1, g1_start) = read_cached_tail_bytes(&generic_path, cap).unwrap();
-        assert_eq!(g1_start, 0);
-        assert_eq!(
-            &g1[..],
-            &generic_bytes[..],
-            "generic read_cached_tail_bytes must reload in-place edit at prev_len - 128 + append"
-        );
 
         let _ = fs::remove_dir_all(&root);
     }

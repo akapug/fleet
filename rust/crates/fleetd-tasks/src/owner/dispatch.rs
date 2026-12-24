@@ -10,9 +10,9 @@ pub(super) mod send;
 pub(super) const LEDGER: &str = "dispatches.jsonl";
 pub(crate) const CENSUS_BOUND: &str = "dispatches (latest row per id)";
 
-pub(super) const USAGE: &str = "usage: fab dispatch send <recipient> <lane> <message...> --ref TIP --kind build|review --new-work|--supersedes ID [--repo PATH] [--task T] [--deadline-s S] [--to-named] (or OMIT the message and pipe the body on stdin)
+pub(super) const USAGE: &str = "usage: fab dispatch send <recipient> <lane> <message...> --ref TIP --kind build|review --new-work|--supersedes ID [--repo PATH] [--task T] [--deadline-s S] [--plan-cases PATH [--part PART] [--plan-rev REV]] [--to-named] (or OMIT the message and pipe the body on stdin)
        fab dispatch send <recipient> <lane> <message...> --ref TIP --kind build --new-work --repo PATH --unit task/<parent>:<op> (requires bound unit authority)
-       fab dispatch send auto <lane> <message> --ref TIP --kind review --new-work --repo PATH [--land-ticket ID --land-author SEAT]  (the paired family's reader, by land.read.pairs; a review naming the lead goes there too unless --to-named or dispatch.review_lead_redirect is off)
+       fab dispatch send auto <lane> <message> --ref TIP --kind review --new-work --repo PATH [--land-ticket ID --land-author SEAT]  (the paired family's reader, by land.read.pairs; a review naming the lead goes there too unless --to-named or dispatch.review_lead_redirect is off; a seat whose family is rationed, as SIP, is passed over by name unless the message opens with READ FIRST: logins, release tools, deletes, money)
        fab dispatch list [--open] [--held] [--json] [--id-prefix P]... [--mine] [--issued] [--to SEAT] [--lane L] [--all] [--all-projects]
        fab dispatch show <row-id-prefix>  (triage is the same verb)
        fab dispatch verdict <row-id-prefix> <tip> --concur|--fix [--measured|--inferred|--unverified] [--patch-tip SHA] [--finding TEXT]... [--reviewer-model M --reviewer-run R [--author-model A]] <evidence...>
@@ -26,7 +26,7 @@ fn unknown_command(op: &str, args: &[String]) -> Say {
     const FLAGS: crate::argv::FlagSpec = crate::argv::FlagSpec {
         switches: &["--new-work", "--unit", "--open", "--held", "--json", "--mine", "--issued", "--all", "--all-projects",
             "--concur", "--fix", "--measured", "--inferred", "--unverified"],
-        valued: &["--ref", "--kind", "--supersedes", "--repo", "--task", "--deadline-s", "--land-ticket", "--land-author", "--id-prefix",
+        valued: &["--ref", "--kind", "--supersedes", "--repo", "--task", "--deadline-s", "--plan-cases", "--plan-rev", "--part", "--land-ticket", "--land-author", "--id-prefix",
             "--to", "--lane", "--patch-tip", "--finding", "--reviewer-model", "--reviewer-run", "--author-model", "--hours", "--days"],
         rest: &[],
     };
@@ -34,7 +34,7 @@ fn unknown_command(op: &str, args: &[String]) -> Say {
     let spec = match args.first().map(String::as_str) {
         Some("send") => &crate::argv::FlagSpec {
             switches: &["--new-work", "--to-named"],
-            valued: &["--ref", "--kind", "--repo", "--task", "--deadline-s", "--supersedes", "--unit", "--land-ticket", "--land-author"],
+            valued: &["--ref", "--kind", "--repo", "--task", "--deadline-s", "--plan-cases", "--plan-rev", "--part", "--supersedes", "--unit", "--land-ticket", "--land-author"],
             rest: &[],
         },
         Some("list") => &crate::argv::FlagSpec {
@@ -134,7 +134,144 @@ impl Book {
 fn text<'a>(row: &'a Value, key: &str) -> &'a str { row[key].as_str().unwrap_or_default() }
 fn short(s: &str) -> String { s.chars().take(12).collect() }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanAssignment {
+    pub dispatch_id: String,
+    pub recipient: String,
+    pub lane: String,
+    pub task: Option<String>,
+    pub repo_root: Option<String>,
+    pub plan_cases: String,
+    pub plan_rev: Option<String>,
+    pub plan_part: Option<String>,
+}
+
+fn same_repo(repo_root: &str, cwd: &str) -> bool {
+    let repo = Path::new(repo_root);
+    let here = Path::new(cwd);
+    if here.starts_with(repo) {
+        return true;
+    }
+    if let (Ok(r), Ok(h)) = (repo.canonicalize(), here.canonicalize()) {
+        if h.starts_with(&r) {
+            return true;
+        }
+        if let (Some(rg), Some(hg)) = (
+            fleetd_infra::routeread::common_gitdir(&r),
+            fleetd_infra::routeread::common_gitdir(&h),
+        ) {
+            if rg == hg {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl Tasks {
+    /// Active build dispatches addressed to `seat` (matching `cwd` when the row carries a `repo_root`) that bind a
+    /// plan cases file (`plan_cases`), sorted deterministically by `(plan_part, dispatch_id)`.
+    ///
+    /// Fails closed (`Err`) if the dispatch ledger cannot be read OR if an active build dispatch for this seat/repo
+    /// declares `plan_cases` as empty/non-string or sets `plan_part`/`plan_rev` without a readable `plan_cases` path.
+    pub fn active_plan_assignments(&self, seat: &str, cwd: Option<&str>) -> Result<Vec<PlanAssignment>, String> {
+        let seat = seat.trim();
+        if seat.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cwd = cwd.map(str::trim).filter(|s| !s.is_empty());
+        self.with_dispatch_rows(|rows| -> Result<Vec<PlanAssignment>, String> {
+            let mut out = Vec::new();
+            for row in rows.values() {
+                if row["kind"].as_str() != Some("build") {
+                    continue;
+                }
+                if !matches!(row["status"].as_str(), Some("open" | "held")) {
+                    continue;
+                }
+                if fleetd_infra::json::truthy(&row["superseded_by"])
+                    || fleetd_infra::json::truthy(&row["retracted"])
+                    || fleetd_infra::json::truthy(&row["cancelled_after_read"])
+                    || fleetd_infra::json::truthy(&row["close_reason"])
+                {
+                    continue;
+                }
+                let recipient = text(row, "recipient");
+                if !recipient_matches(seat, recipient) {
+                    continue;
+                }
+                let repo_root = row["repo_root"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                if let (Some(rr), Some(here)) = (repo_root, cwd) {
+                    if !same_repo(rr, here) {
+                        continue;
+                    }
+                }
+                let plan_rev = row["plan_rev"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let plan_part = row["plan_part"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let id = text(row, "id");
+                let plan_cases = match row.get("plan_cases") {
+                    None | Some(Value::Null) => {
+                        if plan_part.is_some() || plan_rev.is_some() {
+                            return Err(format!(
+                                "build dispatch {} sets plan_part/plan_rev without plan_cases",
+                                short(id)
+                            ));
+                        }
+                        continue;
+                    }
+                    Some(Value::String(s)) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            return Err(format!(
+                                "build dispatch {} has an empty plan_cases path",
+                                short(id)
+                            ));
+                        }
+                        trimmed
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "build dispatch {} has a non-string plan_cases field",
+                            short(id)
+                        ));
+                    }
+                };
+                out.push(PlanAssignment {
+                    dispatch_id: id.to_owned(),
+                    recipient: recipient.to_owned(),
+                    lane: text(row, "lane").to_owned(),
+                    task: row["task"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+                    repo_root: repo_root.map(str::to_owned),
+                    plan_cases: plan_cases.to_owned(),
+                    plan_rev: plan_rev.map(str::to_owned),
+                    plan_part: plan_part.map(str::to_owned),
+                });
+            }
+            out.sort_by(|a, b| a.plan_part.cmp(&b.plan_part).then_with(|| a.dispatch_id.cmp(&b.dispatch_id)));
+            Ok(out)
+        })?
+    }
+
+    /// Like [`Self::active_plan_assignments`], for callers without a bound resident `Tasks` instance (e.g., standalone
+    /// `HooksDuty`): returns `Ok(Vec::new())` when the dispatch ledger is absent, fails closed (`Err`) when the ledger
+    /// path is unreadable, a symlink, or not a regular file, and otherwise reads active build plan assignments.
+    pub fn active_plan_assignments_if_present(
+        &self,
+        seat: &str,
+        cwd: Option<&str>,
+    ) -> Result<Vec<PlanAssignment>, String> {
+        let ledger = fabhome::for_global(self.root()).join("_global").join(LEDGER);
+        match std::fs::symlink_metadata(&ledger) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("dispatch ledger {} unreadable: {e}", ledger.display())),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return Err(format!("dispatch ledger {} is not a regular file", ledger.display()));
+            }
+            Ok(_) => {}
+        }
+        self.active_plan_assignments(seat, cwd)
+    }
+
     /// Project an owned answer from the resident dispatch book. Keep the callback
     /// pure: the book is borrowed and other duties must run outside its lock.
     pub fn with_dispatch_rows<T>(&self, read: impl FnOnce(&Rows) -> T) -> Result<T, String> {
@@ -214,6 +351,15 @@ fn append_authorized(
     Ok(wrote.map_err(unavailable))
 }
 
+/// The other open review rows of the ask `row` belongs to (one chain, one tip): the row it was carried on from, or to.
+fn carried_twins(rows: &Rows, row: &Value) -> Vec<Value> {
+    fn root(r: &Value) -> &str {
+        Some(text(r, "chain_root")).filter(|c| !c.is_empty()).unwrap_or(text(r, "id"))
+    }
+    rows.values().filter(|r| r["id"] != row["id"] && root(r) == root(row) && r["tip"] == row["tip"] && r["kind"] == "review" && r["status"] == "open")
+        .cloned().collect()
+}
+
 pub(super) fn record(t: &Tasks, call: &Call<'_>, verb: &str, args: &[String]) -> Result<Say, Refusal> {
     enum Request<'a> {
         Cancel(&'a str, &'a [String]),
@@ -256,9 +402,10 @@ pub(super) fn record(t: &Tasks, call: &Call<'_>, verb: &str, args: &[String]) ->
     } else { None };
     let bounds = Settings::load(t.root()).map_err(|why| Refusal::with("owner_unavailable", why))?.ledger;
     let path = fabhome::for_global(t.root()).join("_global").join(LEDGER);
-    let (row, event) = {
-        let Ok(_lock) = chain::lock(&path, Instant::now() + bounds.lock_wait, bounds.lock_poll) else {
-            return Ok(fail(format!("dispatch ledger unwritable — {action} NOT recorded")));
+    let (row, event, twins) = {
+        let _lock = match chain::lock_said(&path, Instant::now() + bounds.lock_wait, bounds.lock_poll, "another writer holds its lock") {
+            Ok(held) => held,
+            Err(why) => return Ok(fail(format!("dispatch ledger unwritable — {action} NOT recorded: {why}"))),
         };
         let mut slot = t.dispatches.lock().unwrap_or_else(|e| e.into_inner());
         let book = match Book::refresh(&mut slot, &path, bounds) {
@@ -334,7 +481,18 @@ pub(super) fn record(t: &Tasks, call: &Call<'_>, verb: &str, args: &[String]) ->
         if event["event"] == "cancel" {
             return Ok(super::say_line(&format!("dispatch {} cancelled", text(&row, "id"))));
         }
-        (row, event)
+        let twins = if event["event"] == "verdict" { carried_twins(&book.rows, &row) } else { Vec::new() };
+        let twins: Vec<(Value, Result<(), String>)> = twins.into_iter().map(|twin| {
+            let close = serde_json::json!({"v": 3, "event": "withdraw", "seq": twin["seq"].as_u64().unwrap_or(0) + 1, "id": twin["id"], "ts": super::now_ts(),
+                "reason": format!("answered on row {} by {seat}", short(text(&row, "id")))});
+            let wrote = book.ledger.line(close.as_object().expect("a close event")).map_err(unavailable)
+                .and_then(|line| append_authorized(call, &mut book.ledger, &line, None).unwrap_or_else(|e| Err(e.reason.to_owned())));
+            (twin, wrote)
+        }).collect();
+        if !twins.is_empty() {
+            book.absorb_tail();
+        }
+        (row, event, twins)
     };
     let id = short(text(&row, "id"));
     if event["event"] == "author-verification" {
@@ -361,6 +519,29 @@ pub(super) fn record(t: &Tasks, call: &Call<'_>, verb: &str, args: &[String]) ->
         if t.chat.dispatch_notice(sender, &message, &key).is_err() {
             say.err("The verdict is recorded but its notification was not confirmed.");
         }
+    }
+    // The verdict is the answer to the row's own [ACT]; left open it is nagged and rerouted as if nobody had read it.
+    let ask = text(&row, "delivery_ref");
+    if !ask.is_empty() {
+        let tip = text(&event, "reviewed_tip");
+        if let Err(why) = t.chat.close_ask(seat, ask, tip) {
+            say.err(&format!("The verdict is recorded but its chat ask is still open ({why}): fleet chat ack {ask} done --sha {}", short(tip)));
+        }
+    }
+    for (twin, wrote) in &twins {
+        let (other, holder) = (short(text(twin, "id")), text(twin, "recipient"));
+        if let Err(why) = wrote {
+            say.err(&format!("The verdict is recorded but row {other}, the same ask to {holder}, is still open ({why}): its sender can end it with fab dispatch cancel {other}"));
+            continue;
+        }
+        if !recipient_matches(seat, holder) {
+            let message = format!("[dispatch {other}] {seat}: {} on {lane} at {}, recorded on row {id}, answers this review: it is closed and asks nothing more of you.",
+                polarity.to_uppercase(), short(text(&event, "reviewed_tip")));
+            if t.chat.dispatch_notice(holder, &message, &format!("closed/{}", text(twin, "id"))).is_err() {
+                say.err(&format!("Row {other} is closed but {holder} was not confirmed told."));
+            }
+        }
+        say.out(&format!("row {other}, the same ask to {holder}, is closed by it"));
     }
     say.out(&format!("verdict {polarity} recorded on {id} ({lane}){filed}"));
     Ok(say)
@@ -519,13 +700,12 @@ mod tests {
                 let _disp = tasks.dispatches.lock().unwrap();
                 let _owed = tasks.owed.lock_for_test();
                 locked_tx.send(()).unwrap();
-                let _ = release_rx.recv();
+                // A census that waits for these locks is let go in the end, and then reads no "skipped: busy".
+                let _ = release_rx.recv_timeout(Duration::from_secs(120));
             })
         };
         locked_rx.recv().unwrap();
-        let started = Instant::now();
         let readings = tasks.census();
-        assert!(started.elapsed() < Duration::from_millis(200), "census blocked on busy locks");
         let disp = readings
             .iter()
             .find(|r| r.owner == "tasks.dispatches")

@@ -930,6 +930,33 @@ func computeBind(release string, args []string) {
 	routeFail("cannot exec %s: %v", binary, err)
 }
 
+// settingsRoot is the client root `fab whoami` binds here (the checkout's project, else the box), for the fab settings only
+// fabd reads; "" when none is found: every other key needs none, so nothing is refused here.
+func settingsRoot(release string) string {
+	if slices.ContainsFunc(routePartialEnv, func(name string) bool { return os.Getenv(name) != "" }) {
+		return ""
+	}
+	s, err := newRouteState(release)
+	if err != nil {
+		return ""
+	}
+	if checkout := repoOf(nil); checkout != "" {
+		if project, err := s.projectOf(checkout); err != nil {
+			return ""
+		} else if project != "" {
+			root, _, refused, err := s.resolve(project, false)
+			if err != nil || refused != "" {
+				return ""
+			}
+			return root
+		}
+	}
+	if box, err := s.boxRoot(); err == nil && holdsClient(box) {
+		return box
+	}
+	return ""
+}
+
 func routeStateOrExit(release string) *routeState {
 	s, err := newRouteState(release)
 	if err != nil {

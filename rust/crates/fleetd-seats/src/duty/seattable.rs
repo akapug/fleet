@@ -36,8 +36,8 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
         verb("who", "<seat> [--json]", Answer(|d, c, r| Ok(crate::who::seat_serve(d, c, r)))),
         verb("availability", "<seat> [--json]", Answer(|d, _, r| Ok(seatreads::availability(d, r)))),
         verb("check", "<seat> [--json]", Answer(|d, _, r| Ok(seatreads::check(d, r)))),
-        // The console's seat land share (the seat card's `lands`), bound by the front like `check`; scripts/land prints
-        // its one line at --queue. Always exit 0: a nudge with a measure, never a block.
+        // The console's seat land share (the seat card's `lands`), bound by the front like `check`, in
+        // one line. Always exit 0: a nudge with a measure, never a block.
         verb("land-rate", "<seat> [--json]", Answer(|d, _, r| Ok(seatreads::land_rate(d, r)))),
         verb("doctor", "[<seat>...] [--json]", Elsewhere),
         verb("board", "[--json]", Answer(|d, _, r| Ok(roster::seat_board(d, r)))),
@@ -51,7 +51,9 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
     ("the seat", &[
         verb("boot-brief", "[--rearm]", Answer(|d, c, r| Ok(d.boot_brief(c, r)))),
         verb("face", "<glyph>", Answer(|d, c, r| Ok(face(d, c, r)))),
+        verb("best", "[<seat>]|add VALUE --date D --source ID --reached TEXT --killed TEXT|drop N", Answer(|d, c, r| Ok(best::seat_best(d, c, r)))),
         verb("mood", "[<seat>]|set <word> [--rating 1-5]|rank|kudos <seat> <sticker>", Answer(|d, c, r| Ok(seat_mood(d, c, r)))),
+        verb("refresh", "[--dry-run]", Answer(|d, c, r| Ok(desk::seat_refresh(d, c, r)))),
         verb("rest", "<seat> --because TEXT [--until T] [--end]", Answer(|d, c, r| Ok(seat_rest(d, c, r)))),
         verb("helper", "add <seat> <name> --brief FILE [--model M]", Answer(|d, c, r| Ok(helpers::seat_helper(d, c, r)))),
         verb("learn", "slice|undo RECEIPT", Answer(|d, c, r| Ok(match &d.learn {
@@ -91,7 +93,7 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
         verb("spawn", "<seat>", Start(StartMode::Spawn)),
         verb("resume", "<seat>", Start(StartMode::Resume)),
         verb("relaunch", "<seat> [--now [WHY]] [--dry-run]", Answer(|d, c, r| Ok(seat_relaunch(d, c, r)))),
-        verb("stop", "<seat> [--reason R] [--dry-run]", Answer(|d, c, r| Ok(seat_stop(d, c, r)))),
+        verb("stop", "<seat> [--reason R] [--force] [--dry-run]", Answer(|d, c, r| Ok(seat_stop(d, c, r)))),
         verb("down", "<seat> [--reason R] [--print]", Answer(|d, c, r| Ok(downup::seat_down(d, c, r)))),
         verb("up", "<seat> [--print]", Answer(|d, c, r| Ok(downup::seat_up(d, c, r)))),
         verb("close", "<seat> --because TEXT [--force]", Answer(|d, c, r| Ok(seat_close(d, c, r)))),
@@ -104,7 +106,7 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
             _ => seat_fold(d, c, r),
         }))),
         verb("autocompact", "--dry-run [--seat S] [--json]", Answer(|d, _, r| Ok(seat_autocompact(d, r)))),
-        verb("supervise", "[--boot] [--apply]", Answer(|d, c, r| Ok(seat_supervise(d, c, r)))),
+        verb("supervise", "[FLAGS] [seats...]", Answer(|d, c, r| Ok(seat_supervise(d, c, r)))),
         verb("restore-launch", "[--nul] -- <argv>", Answer(|d, c, r| Ok(restorelaunch::serve_words(d, c.request, r)))),
         verb("scrub-env", "", Answer(|_, c, r| Ok(crate::seatwords::seat_scrub_env(c, r)))),
     ]),

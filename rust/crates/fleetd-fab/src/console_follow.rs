@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use fleetd_infra::fs::{read_regular, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
@@ -92,7 +91,7 @@ pub trait ConsoleFollowHost {
     }
     /// Canonical regular-file path to the hub's `fleetd` binary to ship to the Fab node via `--input`.
     fn fleetd_bin(&self, _estate: &Path, _live: &str) -> Option<PathBuf> {
-        std::env::current_exe()
+        fleetd_infra::proc::own_exe()
             .ok()
             .and_then(|p| fs::canonicalize(p).ok())
             .filter(|p| p.is_file())
@@ -101,10 +100,6 @@ pub trait ConsoleFollowHost {
 
 fn short12(s: &str) -> &str {
     &s[..s.floor_char_boundary(12)]
-}
-
-fn now_unix_f64() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
 fn day_stamp(epoch: f64) -> String {
@@ -139,6 +134,7 @@ fn sorted_json(v: &Value) -> String {
     s
 }
 
+// writes: fleet's own
 pub fn save_state(where_dir: &Path, state: &Value) {
     let _ = fs::create_dir_all(where_dir);
     let _ = replace_atomic(&where_dir.join(STATE_NAME), sorted_json(state).as_bytes(), ReplaceOptions { mode: 0o644 });
@@ -542,19 +538,16 @@ pub fn passing_browser_leg(path: &Path) -> Option<(String, Map<String, Value>)> 
     Some((origin.to_string(), browser.clone()))
 }
 
+/// The release a walk receipt with a browser leg names; None when it does not read or holds no such leg.
+fn browser_walk_release(path: &Path) -> Option<Option<String>> {
+    let doc: Value = serde_json::from_slice(&read_regular(path).ok()?).ok()?;
+    let walked = doc.get("detail")?.get("walked")?.as_object()?;
+    walked.get("browser").filter(|b| b.is_object())?;
+    Some(walked.get("release").and_then(Value::as_str).map(str::to_owned))
+}
+
 fn prior_has_other_release_browser(path: &Path, live: &str) -> bool {
-    let Ok(bytes) = read_regular(path) else { return false };
-    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else { return false };
-    let Some(walked) = doc.get("detail").and_then(|d| d.get("walked")).and_then(Value::as_object) else {
-        return false;
-    };
-    if !walked.get("browser").is_some_and(Value::is_object) {
-        return false;
-    }
-    walked
-        .get("release")
-        .and_then(Value::as_str)
-        .is_none_or(|rel| !same_release(rel, live))
+    browser_walk_release(path).is_some_and(|rel| rel.is_none_or(|rel| !same_release(&rel, live)))
 }
 
 pub fn attach_carried_browser(doc: &mut Value, mut browser: Map<String, Value>, origin_release: &str) {
@@ -583,18 +576,7 @@ fn strip_carried_from(doc: &mut Value) {
 }
 
 pub fn keeps_browser_receipt(path: &Path, live: &str) -> bool {
-    let Ok(bytes) = read_regular(path) else { return false };
-    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else { return false };
-    let Some(walked) = doc.get("detail").and_then(|d| d.get("walked")).and_then(Value::as_object) else {
-        return false;
-    };
-    if !walked.get("browser").is_some_and(Value::is_object) {
-        return false;
-    }
-    walked
-        .get("release")
-        .and_then(Value::as_str)
-        .is_some_and(|rel| same_release(rel, live))
+    browser_walk_release(path).flatten().is_some_and(|rel| same_release(&rel, live))
 }
 
 pub fn canary_settling(estate: &Path, live: &str) -> Option<String> {
@@ -676,7 +658,7 @@ fn due_inner(
             ),
         );
     }
-    let now = now.unwrap_or_else(now_unix_f64);
+    let now = now.unwrap_or_else(fleetd_infra::time::now_epoch);
     match ts {
         RestartTs::Malformed(raw) => {
             return (
@@ -840,19 +822,6 @@ pub fn walk_argv(repo: &str, live: &str, cfg: &ConsoleFollowConfig, port: u16, l
     argv
 }
 
-fn shlex_quote(s: &str) -> String {
-    if s.is_empty() {
-        return "''".to_string();
-    }
-    if s.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')
-    }) {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\"'\"'"))
-    }
-}
-
 /// Build the `fab test` command that runs the native Rust headless browser walk on a node
 /// discovered via `node_browsers()`, shipping the hub's `fleetd` binary via `--input` (mounted
 /// read-only at `$FAB_INPUT_DIR/<basename>` inside `bwrap`), bounding CPU cores, forwarding the
@@ -874,7 +843,7 @@ pub fn node_browser_walk_argv(
         .unwrap_or("fleetd");
     let launch = format!(
         r#"b="$FAB_INPUT_DIR/"{}; [ -x "$b" ] || {{ echo "console_follow[node]: FAB_INPUT_DIR carries no executable binary ($b)" >&2; exit 97; }}; exec "$b" "$@""#,
-        shlex_quote(bin_name),
+        fleetd_infra::shell::quote(bin_name),
     );
     let mut argv = vec![
         "fab".into(), "test".into(),
@@ -984,6 +953,7 @@ fn log_tail(path: &Path, since: usize) -> String {
     trimmed[start..].to_string()
 }
 
+// writes: fleet's own
 pub fn run(
     estate: &Path,
     global_dir: &Path,
@@ -993,7 +963,7 @@ pub fn run(
     host: &mut dyn ConsoleFollowHost,
     now: Option<f64>,
 ) -> Value {
-    let now = now.unwrap_or_else(now_unix_f64);
+    let now = now.unwrap_or_else(fleetd_infra::time::now_epoch);
     let where_dir = state_dir(global_dir);
     let _ = fs::create_dir_all(&where_dir);
     let lock_path = where_dir.join(LOCK_NAME);

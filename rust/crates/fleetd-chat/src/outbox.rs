@@ -293,9 +293,9 @@ fn run(root: &Path, key_of: &KeyOf, stop: &AtomicBool) {
     let mut said: Option<String> = None;
     while !stop.load(Ordering::SeqCst) {
         let seen = KICK.0.lock().map(|n| *n).unwrap_or(0);
-        let (wait, got) = match settings(root) {
+        let (wait, got) = match fleetd_infra::dutyio::fold("room-outbox", || settings(root)) {
             Ok(conf) => {
-                let got = conf.writer.is_some().then(|| drain(root, key_of, &call).unwrap_or_else(|e| json!({"drained": false, "why": e.to_string()})));
+                let got = conf.writer.is_some().then(|| fleetd_infra::dutyio::fold("room-outbox", || drain(root, key_of, &call)).unwrap_or_else(|e| json!({"drained": false, "why": e.to_string()})));
                 (conf.poll_s, got)
             }
             Err(e) => (10.0, Some(json!({"drained": false, "why": e.to_string()}))),

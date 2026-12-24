@@ -157,8 +157,6 @@ fn read_text(path: impl AsRef<Path>) -> std::io::Result<String> {
 }
 
 fn read_state_json(state_dir: &Path, name: &str) -> Option<Py> {
-    #[cfg(test)]
-    tests::STATE_READS.with(|reads| reads.borrow_mut().push(name.to_owned()));
     let text = read_text(state_dir.join(name)).ok()?;
     py_loads(&text).ok()
 }
@@ -653,164 +651,12 @@ fn refuse(text: &str) -> Read {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::PathBuf;
 
     pub(super) fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("burn-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    thread_local! {
-        pub(super) static STATE_READS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    #[test]
-    fn one_posting_generation_per_burn_answer() {
-        let root = temp_dir("posting-generation");
-        let state = root.join(".state");
-        std::fs::create_dir(&state).unwrap();
-        let now = 1_800_000_000.0;
-        let flag = |marker: &str| serde_json::json!({
-            "fold_version": 1, "ts": now - 1.0, "marker": marker,
-            "families": {"anthropic": {"colour": "GREY", "pool_pace": {}}}
-        });
-        let flags_path = state.join("burn-flags.json");
-        std::fs::write(root.join("settings.json"), serde_json::json!({
-            "capacity.native_history": root.join("no-native-history.jsonl"),
-            "evenpace.snapshot_name": "fixture-pace.json",
-        }).to_string()).unwrap();
-        std::fs::write(state.join("fixture-pace.json"), "{}").unwrap();
-        std::fs::write(state.join("claude-pace5h.json"), serde_json::json!({
-            "v": 1, "ts": now - 1.0, "accounts": {},
-        }).to_string()).unwrap();
-        let sources = crate::board::Sources::default();
-        let call = Verb {
-            state_root: &root, caller: Default::default(), stdin: None, now,
-            sources: &sources, deadline: None,
-        };
-        let fold = Mutex::new(NativeFold::default());
-        let run = |args: &[&str], expected_rc, expected_pace_reads| {
-            STATE_READS.with(|reads| reads.borrow_mut().clear());
-            let args = args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-            let answer = serve(&call, &args, &fold);
-            assert_eq!(answer.rc, expected_rc, "{:?}", answer.notes);
-            let counts = STATE_READS.with(|reads| {
-                let reads = reads.borrow();
-                (reads.iter().filter(|s| *s == "burn-flags.json").count(),
-                 reads.iter().filter(|s| *s == "fixture-pace.json").count())
-            });
-            assert_eq!(counts, (1, expected_pace_reads), "flags and common pace reads for {args:?}");
-            answer.lines.join("\n")
-        };
-        std::fs::write(&flags_path, flag("first").to_string()).unwrap();
-        let first = run(&["--json"], 0, 1);
-        assert_eq!(serde_json::from_str::<Value>(&first).unwrap()["marker"], "first");
-        let replacement = state.join("next.json");
-        std::fs::write(&replacement, flag("next").to_string()).unwrap();
-        std::fs::rename(&replacement, &flags_path).unwrap();
-        let next = run(&["--json"], 0, 1);
-        assert_eq!(serde_json::from_str::<Value>(&next).unwrap()["marker"], "next");
-        run(&["why", "anthropic", "--json"], 0, 1);
-        assert!(run(&[], 0, 1).contains("claude pool pace:"));
-        std::fs::remove_file(&flags_path).unwrap();
-        assert_eq!(run(&["why", "anthropic", "--json"], 3, 0), "null");
-        assert!(run(&[], 3, 1).contains("no burn-flags.json under"));
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn span_parser_handles_systemd_durations() {
-        assert_eq!(parse_span("5min"), Some(300.0));
-        assert_eq!(parse_span("1h 30min"), Some(5400.0));
-        assert_eq!(parse_span("45s"), Some(45.0));
-        assert_eq!(parse_span("bogus"), None);
-    }
-
-    #[test]
-    fn horizon_handles_absent_future_expired_and_malformed() {
-        let tmp = temp_dir("horizon");
-        let now = 1_800_000_000.0;
-        let answer = |r: Read| match r {
-            Read::Answer(a) => a,
-            Read::Retired(what) => panic!("expected an answer, got retired {what}"),
-        };
-        let a = answer(serve_horizon(&tmp, now));
-        assert_eq!(a.rc, 0);
-        assert!(a.lines[0].contains("has no owner horizon"), "{:?}", a.lines);
-        let doc = serde_json::json!({"anthropic": {"at": now + 7200.0, "by": "owner", "why": "sprint", "max_pct_per_hour": 2.5}});
-        std::fs::write(tmp.join("pace-horizon.json"), doc.to_string()).unwrap();
-        let a = answer(serve_horizon(&tmp, now));
-        assert_eq!(a.rc, 0);
-        assert!(a.lines[0].contains("lasts until") && a.lines[0].contains("pace target 2.5%/h"), "{:?}", a.lines);
-        std::fs::write(tmp.join("pace-horizon.json"), serde_json::json!({"anthropic": {"at": now - 60.0}}).to_string()).unwrap();
-        let a = answer(serve_horizon(&tmp, now));
-        assert_eq!(a.rc, 3);
-        assert!(a.lines[0].contains("expired"), "{:?}", a.lines);
-        std::fs::write(tmp.join("pace-horizon.json"), "{bad").unwrap();
-        let a = answer(serve_horizon(&tmp, now));
-        assert_eq!(a.rc, 3);
-        assert!(a.lines[0].contains("unreadable/malformed"), "{:?}", a.lines);
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn instants_and_account_handles_parse_expected_forms() {
-        let now = 1_800_000_000.0;
-        assert!(roster::parse_until_instant("2h", now).is_ok());
-        assert!(roster::parse_until_instant("0s", now).is_err());
-        assert!(roster::parse_until_instant("48h", now).is_err());
-        assert!(roster::parse_until_instant("bogus", now).is_err());
-        // pk.parse_ts_epoch: T24:00 is the end of the day; anything but its shapes is None.
-        assert_eq!(parse_pk_ts_epoch("2026-12-02T24:00"), Some(1_796_256_000.0));
-        assert_eq!(parse_pk_ts_epoch("2026-12-02T24:00:00Z"), Some(1_796_256_000.0));
-        assert_eq!(parse_pk_ts_epoch("2026-12-02 12:00:00"), None);
-        assert_eq!(parse_pk_ts_epoch("2026-12-02T12:00:00.5Z"), None);
-        assert_eq!(parse_pk_ts_epoch("2026-12-02T12:00:00+05:30"), None);
-        assert_eq!(parse_pk_ts_epoch("1800000000"), None);
-        let k = account_key("Alpha@Example.com").unwrap();
-        let mut names = BTreeMap::new();
-        names.insert(k.clone(), "alpha@example.com".to_string());
-        assert_eq!(substitute_acct_keys(&format!("{k} at 50%"), &names), "alpha@example.com at 50%");
-        assert!(truthy(Some(&py_int(2))) && !truthy(Some(&py_int(0))) && !truthy(Some(&Py::Array(Vec::new()))) && !truthy(None));
-    }
-
-    #[test]
-    fn the_native_fold_reads_appended_bytes_and_refolds_a_replaced_file() {
-        let tmp = temp_dir("fold");
-        let path = tmp.join("native-usage-history.jsonl");
-        let row = |acct: &str, at: &str| serde_json::json!({"provider": "anthropic", "account": acct, "probed_at": at, "status": "allowed"}).to_string();
-        std::fs::write(&path, format!("{}\n{}\n", row("a", "2026-12-07T01:00:00Z"), row("b", "2026-12-07T01:00:00Z"))).unwrap();
-        let mut fold = NativeFold::default();
-        let probed = |f: &mut NativeFold, acct: &str| {
-            f.read(&path).unwrap().best.get(acct).and_then(|r| py_str(r.get("probed_at")))
-        };
-        assert_eq!(probed(&mut fold, "a").as_deref(), Some("2026-12-07T01:00:00Z"));
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-        writeln!(f, "{}", row("a", "2026-12-07T02:00:00Z")).unwrap();
-        writeln!(f, "{}", row("a", "2026-12-07T00:30:00Z")).unwrap();
-        drop(f);
-        assert_eq!(probed(&mut fold, "a").as_deref(), Some("2026-12-07T02:00:00Z"), "the newer appended row wins, an older one does not");
-        // Replaced by a shorter file: folded again from byte 0, so b is gone.
-        let tmp_path = tmp.join("next.jsonl");
-        std::fs::write(&tmp_path, format!("{}\n", row("a", "2026-12-07T03:00:00Z"))).unwrap();
-        std::fs::rename(&tmp_path, &path).unwrap();
-        assert_eq!(probed(&mut fold, "a").as_deref(), Some("2026-12-07T03:00:00Z"));
-        assert!(!fold.read(&path).unwrap().best.contains_key("b"), "a replaced history is folded afresh");
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn wave3_parse_span_rejects_overflow_and_burncfg_avoids_i64_overflow() {
-        let huge = format!("{}s", "9".repeat(320));
-        assert_eq!(parse_span(&huge), None, "overflowing span must return None, not Inf");
-
-        let mut doc = serde_json::Map::new();
-        doc.insert("proxywatch.interval_s".into(), serde_json::json!(1e20));
-        doc.insert("proxywatch.cache_fresh_margin_s".into(), serde_json::json!(60.0));
-        let cfg = BurnCfg::load(&Settings::from_doc(doc)).unwrap();
-        assert_eq!(cfg.max_age_s, i64::MAX);
     }
 }

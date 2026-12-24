@@ -108,36 +108,6 @@ pub fn iso_epoch(raw: &str) -> Option<f64> {
     Some(total as f64 + frac)
 }
 
-/// Parse a relative duration (`30s`, `15m`, `2h`, `7d`, `1w`) into seconds.
-pub fn parse_duration_secs(spec: &str) -> Option<f64> {
-    let s = spec.trim();
-    if s.len() < 2 || !s.is_ascii() {
-        return None;
-    }
-    let (num, unit) = s.split_at(s.len() - 1);
-    let n: f64 = num.parse().ok()?;
-    if !n.is_finite() || n <= 0.0 {
-        return None;
-    }
-    let mult = match unit {
-        "s" | "S" => 1.0,
-        "m" | "M" => 60.0,
-        "h" | "H" => 3600.0,
-        "d" | "D" => 86_400.0,
-        "w" | "W" => 604_800.0,
-        _ => return None,
-    };
-    Some(n * mult)
-}
-
-/// Parse an `--until` argument as either an absolute ISO-8601 timestamp or a relative duration from `now`.
-pub fn parse_until_epoch(spec: &str, now_secs: f64) -> Option<f64> {
-    if let Some(ts) = iso_epoch(spec) {
-        return Some(ts);
-    }
-    parse_duration_secs(spec).map(|delta| now_secs + delta)
-}
-
 // The caller has checked the ten ASCII bytes and separators. Preserve fields
 // that Rust's integer parser historically admitted (e.g. +970 or +1) and
 // carry whole cycles back after letting the shared calendar validate the date.
@@ -217,8 +187,7 @@ mod tests {
         ] {
             assert_eq!(iso_epoch(stamp), None, "{stamp}");
         }
-        let expiry = parse_until_epoch("0.5s", -0.75).unwrap();
-        assert_eq!(iso_utc(expiry).as_deref(), Some("1969-12-31T23:59:59Z"));
+        assert_eq!(iso_utc(-0.25).as_deref(), Some("1969-12-31T23:59:59Z"));
     }
 
     #[test]
@@ -297,7 +266,6 @@ mod tests {
 
     #[test]
     fn corrupt_timestamps_never_fall_back_to_now() {
-        let now_secs = 1_796_289_938.0_f64;
         for corrupt in [
             "",
             "   ",
@@ -319,11 +287,6 @@ mod tests {
                 "iso_epoch({corrupt:?}) must stay None"
             );
             assert_eq!(
-                parse_until_epoch(corrupt, now_secs),
-                None,
-                "parse_until_epoch({corrupt:?}) must stay None, never now"
-            );
-            assert_eq!(
                 UtcTimestamp::parse_rfc3339(corrupt),
                 None,
                 "parse_rfc3339({corrupt:?}) must stay None"
@@ -334,20 +297,5 @@ mod tests {
                 "parse_iso_utc({corrupt:?}) must stay None"
             );
         }
-    }
-
-    #[test]
-    fn duration_parsing() {
-        assert_eq!(parse_duration_secs("30s"), Some(30.0));
-        assert_eq!(parse_duration_secs("2h"), Some(7200.0));
-        assert_eq!(parse_duration_secs("7d"), Some(604_800.0));
-        assert_eq!(parse_duration_secs("bad"), None);
-    }
-
-    #[test]
-    fn prod_panic_audit_duration_rejects_multibyte_utf8() {
-        assert_eq!(parse_duration_secs("10é"), None);
-        assert_eq!(parse_duration_secs("€"), None);
-        assert_eq!(parse_until_epoch("10é", 1_700_000_000.0), None);
     }
 }

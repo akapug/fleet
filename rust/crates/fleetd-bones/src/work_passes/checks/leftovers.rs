@@ -339,6 +339,7 @@ pub fn page_text(item: &LeftoverItem, acted: bool) -> String {
     format!("{head} Not stopped: only you know whether it still has a purpose; stop it if it has none.")
 }
 
+// writes: fleet's own
 fn do_act(
     item: &LeftoverItem,
     state_root: &Path,
@@ -418,6 +419,7 @@ fn do_act(
     }
 }
 
+// writes: fleet's own
 fn fire(
     state_root: &Path,
     proc: &Path,

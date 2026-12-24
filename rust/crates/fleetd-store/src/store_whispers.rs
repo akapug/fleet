@@ -246,24 +246,6 @@ fn read_tail_sha256(file: &mut std::fs::File, end_offset: u64) -> std::io::Resul
     Ok(fleetd_infra::crypto::sha256(&[&buf[..tail_len]]))
 }
 
-fn read_bounded_at(file: &mut std::fs::File, offset: u64, limit: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-    if offset >= limit {
-        return Ok(0);
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let want = usize::try_from(limit - offset).unwrap_or(buf.len()).min(buf.len());
-    let mut got = 0usize;
-    while got < want {
-        match file.read(&mut buf[got..want]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(got)
-}
-
 /// Fast extractor for `"t": <unix_seconds>` on one JSONL fire-log line without full JSON parse.
 fn find_whisper_t(buf: &[u8]) -> Option<f64> {
     const NEEDLE: &[u8] = b"\"t\":";
@@ -305,7 +287,7 @@ fn probe_whisper_ts(file: &mut std::fs::File, offset: u64, limit: u64) -> Option
         if pos >= limit {
             break;
         }
-        let Ok(n) = read_bounded_at(file, pos, limit, &mut buf) else {
+        let Ok(n) = fleetd_infra::fs::read_bounded_at(file, pos, limit, &mut buf) else {
             return None;
         };
         if n == 0 {
@@ -368,13 +350,13 @@ fn seek_whisper_since(file: &mut std::fs::File, limit: u64, target: f64) -> u64 
         return 0;
     }
     let mut prev = [0u8; 1];
-    if read_bounded_at(file, lo - 1, lo, &mut prev).ok() == Some(1) && prev[0] == b'\n' {
+    if fleetd_infra::fs::read_bounded_at(file, lo - 1, lo, &mut prev).ok() == Some(1) && prev[0] == b'\n' {
         return lo.min(limit);
     }
     let mut scan = [0u8; 4096];
     let mut pos = lo;
     while pos < limit {
-        let Ok(n) = read_bounded_at(file, pos, limit, &mut scan) else {
+        let Ok(n) = fleetd_infra::fs::read_bounded_at(file, pos, limit, &mut scan) else {
             return 0;
         };
         if n == 0 {

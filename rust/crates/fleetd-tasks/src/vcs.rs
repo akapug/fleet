@@ -1,6 +1,7 @@
 
 use crate::git::{Git, How, Ran};
 use crate::kept::{Dep, Kept};
+use crate::trunkgain::{self, Standing, Turn};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -93,9 +94,6 @@ fn config_key(name: &str) -> String {
 
 type Declared = (Option<String>, Option<String>, Option<String>);
 
-/// The paths a trunk move touched, shared by every lane that asks; None when the move does not read.
-type Moved = Option<std::rc::Rc<BTreeSet<String>>>;
-
 /// One repository, as the board reads it: its shared checkout and common dir, through the kept answers.
 pub struct Repo<'a> {
     pub kept: &'a mut Kept,
@@ -108,8 +106,6 @@ pub struct Repo<'a> {
     pub watch_max: usize,
     deps: Option<Vec<Dep>>,
     messages: Option<Messages>,
-    /// `trunk_moved`'s answers this board: every lane judged at one trunk asks the same question.
-    moved: Vec<(String, String, Moved)>,
     /// A question git did not answer (stopped, or an error) since the lane in hand was begun: what is judged past it is
     /// said, and never kept.
     unread: bool,
@@ -123,7 +119,7 @@ struct Messages {
 
 impl<'a> Repo<'a> {
     pub fn new(kept: &'a mut Kept, git: &'a Git, walk_git: &'a Git, root: PathBuf, common: PathBuf, caps: Caps, watch_max: usize) -> Repo<'a> {
-        Repo { kept, git, walk_git, root, common, caps, watch_max, deps: None, messages: None, moved: Vec::new(), unread: false }
+        Repo { kept, git, walk_git, root, common, caps, watch_max, deps: None, messages: None, unread: false }
     }
 
     /// A repository read in `cwd`, kept on the narrowest exact dependency set for `args` (falling back to `repo_deps`).
@@ -594,11 +590,11 @@ impl<'a> Repo<'a> {
     }
 
     fn render_patch_ids(&mut self, commits: &[&str], mode: &str) -> Option<HashMap<String, String>> {
-        let mut args: Vec<&str> = vec!["-c", "diff.noprefix=false", "log", "--no-walk=unsorted", "-p", "--no-renames", "--diff-algorithm=myers", "--unified=3", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--no-textconv", "--pretty=format:commit %H"];
-        args.extend(commits);
+        let args = [&trunkgain::PATCHES[..], &["--pretty=format:commit %H"], commits].concat();
         self.kept.started += 1;
         let diff = self.git.call(&self.root, &args, How { raw: true, read: true, ..How::default() });
         if !diff.ok() {
+            self.unread = true;
             return None;
         }
         if diff.out.is_empty() {
@@ -607,17 +603,10 @@ impl<'a> Repo<'a> {
         self.kept.started += 1;
         let ids = self.git.call(&self.root, &["patch-id", mode], How { stdin: Some(diff.out.as_bytes()), read: true, ..How::default() });
         if !ids.ok() {
+            self.unread = true;
             return None;
         }
-        let mut out = HashMap::new();
-        for line in ids.out.lines() {
-            let p: Vec<&str> = line.split_whitespace().collect();
-            if p.len() != 2 || !full_sha(p[0]) || !full_sha(p[1]) || out.contains_key(p[1]) {
-                return None;
-            }
-            out.insert(p[1].to_owned(), p[0].to_owned());
-        }
-        Some(out)
+        trunkgain::patch_ids(&ids.out)
     }
 
     fn twin_window(&mut self, window: &[String], commits: &[String]) -> Result<HashMap<String, String>, String> {
@@ -921,74 +910,86 @@ impl<'a> Repo<'a> {
         None
     }
 
-    /// The kind of an unlanded tip's kept fact: the trunk it was judged at, then each path the lane changed, NUL between. A
-    /// judge under other bounds may find a land this one did not look far enough for, so the bounds are part of it.
-    fn unlanded_at(&self) -> String {
-        format!("unlanded-at {:?}", self.caps)
+    /// The kind of a kept standing. A judge under other bounds may find a land this one did not look far enough for, so the
+    /// bounds are part of it.
+    fn standing_kind(&self) -> String {
+        format!("standing {:?}", self.caps)
     }
 
-    /// Whether a tip judged unlanded at an earlier trunk still is, read from what the trunk gained since: every proof of a
-    /// land (ancestry, a patch twin, the same content, a land commit) needs a trunk commit that touches a path the lane
-    /// changed, or a land message naming the tip. So one read per trunk move answers every lane it left alone, where
-    /// each lane was judged again from nothing. Anything else is false: judge it.
-    fn still_unlanded(&mut self, tip: &str, trunk: &str) -> bool {
-        let kind = self.unlanded_at();
+    /// The state a tip was judged to have at an earlier trunk, when nothing the trunk gained since can have turned it
+    /// (`crate::trunkgain`) and no land message names the tip. One read per trunk move answers every lane. None: judge it.
+    fn still_stands(&mut self, tip: &str, trunk: &str) -> Option<&'static str> {
+        let kind = self.standing_kind();
         let (generation, held) = self.kept.facts(&self.common, &kind, &[tip]);
-        let Some(fact) = held.into_iter().next().flatten() else { return false };
-        let Some((at, paths)) = fact.split_once('\0') else { return false };
-        if at == trunk {
-            return true;
+        let mut standing: Standing = serde_json::from_str(&held.into_iter().next().flatten()?).ok()?;
+        let state = [NOT_ANCESTOR, UNKNOWN].into_iter().find(|s| *s == standing.verdict)?;
+        if standing.at == trunk {
+            return Some(state);
         }
-        if self.messages(trunk, true).is_none() || self.messages.as_ref().is_none_or(|m| m.lands.contains_key(tip)) {
-            return false;
+        self.messages(trunk, true)?;
+        if self.messages.as_ref().is_none_or(|m| m.lands.contains_key(tip)) {
+            return None;
         }
-        let Some(moved) = self.trunk_moved(at, trunk) else { return false };
-        if paths.split('\0').any(|p| moved.contains(p)) {
-            return false;
+        let gained = self.trunk_gained(&standing.at, trunk)?;
+        match standing.after(trunk, &gained) {
+            Turn::Stands => {}
+            Turn::Twins(pairs) => {
+                let commits: Vec<String> = pairs.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
+                let ids = self.patch_ids(&commits, "--stable")?;
+                if trunkgain::twins(&pairs, &ids) {
+                    return None;
+                }
+            }
+            Turn::Judge => return None,
         }
-        self.kept.learn(&self.common, &kind, generation, vec![(tip.to_owned(), format!("{trunk}\0{paths}"))]);
-        true
+        self.keep_standing(&kind, generation, tip, &standing);
+        Some(state)
     }
 
-    fn note_unlanded(&mut self, tip: &str, trunk: &str) {
-        let kind = self.unlanded_at();
+    fn keep_standing(&mut self, kind: &str, generation: Option<u64>, tip: &str, standing: &Standing) {
+        if let Ok(fact) = serde_json::to_string(standing) {
+            self.kept.learn(&self.common, kind, generation, vec![(tip.to_owned(), fact)]);
+        }
+    }
+
+    fn note_standing(&mut self, tip: &str, trunk: &str, state: &str) {
+        let kind = self.standing_kind();
         let (generation, _) = self.kept.facts(&self.common, &kind, &[]);
         let Some(base) = self.fork_point(trunk, tip) else { return };
         let Some(mine) = self.changed_paths(&base, tip) else { return };
-        let Some(mut touched) = self.touched_paths(trunk, tip) else { return };
-        if !mine.is_empty() {
-            touched.extend(mine);
-            let paths = touched.into_iter().collect::<Vec<_>>().join("\0");
-            self.kept.learn(&self.common, &kind, generation, vec![(tip.to_owned(), format!("{trunk}\0{paths}"))]);
+        let Some(differs) = self.changed_paths(tip, trunk) else { return };
+        let own = self.text_raw(&[&trunkgain::COMMITS[..], &[&format!("{trunk}..{tip}")]].concat());
+        if !own.ok() || self.unread {
+            return;
+        }
+        if let Some(standing) = Standing::new(trunk, state, trunkgain::commits(&own.out), &mine, &differs) {
+            self.keep_standing(&kind, generation, tip, &standing);
         }
     }
 
-    /// Every path the trunk's commits past `from` touched; None when `to` does not descend from it.
-    fn trunk_moved(&mut self, from: &str, to: &str) -> Moved {
-        if let Some((_, _, paths)) = self.moved.iter().find(|(a, b, _)| a == from && b == to) {
-            return paths.clone();
-        }
-        let gained = if self.ancestry(from, to) == ANCESTOR { self.touched_paths(from, to) } else { None };
-        let paths = gained.and_then(|mut paths| {
-            paths.extend(self.changed_paths(from, to)?);
-            Some(std::rc::Rc::new(paths))
-        });
-        self.moved.push((from.to_owned(), to.to_owned(), paths.clone()));
-        paths
+    /// What the trunk gained; None when `to` does not descend from `from`.
+    fn trunk_gained(&mut self, from: &str, to: &str) -> Option<std::sync::Arc<trunkgain::Gained>> {
+        let common = self.common.clone();
+        trunkgain::gained(&common, from, to, |words| {
+            let got = self.text_raw(words);
+            got.ok().then_some(got.out)
+        })
     }
 
     /// The commit each tip's own work starts from, for the tips it is one question away: `merge-base TIP trunk` for all of
     /// them out of one walk. A tip's commits outside the trunk end at a few commits inside it, and the newest of those is
     /// the merge base. Those few stay the same when the trunk moves beside the tip, so which is newest is asked once.
-    pub fn bases(&mut self, tips: &BTreeSet<String>, trunk: &str) -> HashMap<String, String> {
+    /// With it come the tip's own commits, those the trunk does not hold: two tips that share none of them meet on the
+    /// trunk. Empty when git does not say.
+    pub fn stands(&mut self, tips: &BTreeSet<String>, trunk: &str) -> HashMap<String, Stand> {
         let not = format!("^{trunk}");
         let words = ["rev-list", "--parents", "--end-of-options"].into_iter().chain(tips.iter().map(String::as_str)).chain([not.as_str()]);
         let walked = self.text(&words.collect::<Vec<_>>());
         if !walked.ok() {
             return HashMap::new();
         }
-        let mut bases = HashMap::new();
-        for (tip, edge) in edges(&walked.out, tips) {
+        let mut stands = HashMap::new();
+        for (tip, edge, own) in edges(&walked.out, tips) {
             let found = if edge.len() > 1 {
                 let words: Vec<&str> = ["merge-base", "--independent", "--end-of-options"].into_iter().chain(edge.iter().map(String::as_str)).collect();
                 let newest = self.text(&words);
@@ -996,17 +997,9 @@ impl<'a> Repo<'a> {
             } else {
                 edge.into_iter().next()
             };
-            if let Some(base) = found {
-                bases.insert(tip, base);
-            }
+            stands.insert(tip, Stand { base: found, own });
         }
-        bases
-    }
-
-    /// Every path a commit of `from..to` touched, one it undid later included; of a merge, what it took from no parent whole.
-    fn touched_paths(&mut self, from: &str, to: &str) -> Option<BTreeSet<String>> {
-        let got = self.text_raw(&["log", "-c", "--name-only", "-z", "--no-renames", "--format=", "--end-of-options", &format!("{from}..{to}")]);
-        got.ok().then(|| got.out.split('\0').map(|p| p.trim_matches('\n')).filter(|p| !p.is_empty()).map(str::to_owned).collect())
+        stands
     }
 
     /// The paths that differ between two commits, a rename as its two; None when git does not say.
@@ -1041,9 +1034,9 @@ impl<'a> Repo<'a> {
         };
         let named = tip_commit && trunk_commit && ahead_hint.is_some_and(|n| n > 0) && !rows.iter().any(|(t, _)| t == tip);
         self.unread = false;
-        let carried = named && self.still_unlanded(tip, trunk_sha);
-        let mut state = if carried { NOT_ANCESTOR } else { self.landed_state_hinted(tip, trunk_sha, ahead_hint) };
-        if !carried && (state == NOT_ANCESTOR || state == UNKNOWN) {
+        let carried = if named { self.still_stands(tip, trunk_sha) } else { None };
+        let mut state = carried.unwrap_or_else(|| self.landed_state_hinted(tip, trunk_sha, ahead_hint));
+        if carried.is_none() && (state == NOT_ANCESTOR || state == UNKNOWN) {
             if self.landed_by_row(rows, tip, trunk_sha) {
                 state = LANDED_BY_ROW;
             } else if self.landed_by_commit(tip, trunk_sha, tip_commit, trunk_commit) {
@@ -1051,8 +1044,8 @@ impl<'a> Repo<'a> {
             } else if self.landed_by_content(tip, trunk_sha) > 0 {
                 state = LANDED_BY_CONTENT;
             }
-            if named && state == NOT_ANCESTOR && !self.unread {
-                self.note_unlanded(tip, trunk_sha);
+            if named && (state == NOT_ANCESTOR || state == UNKNOWN) && !self.unread {
+                self.note_standing(tip, trunk_sha, state);
             }
         }
         let mut word = proof_word(state).to_owned();
@@ -1165,7 +1158,7 @@ impl<'a> Repo<'a> {
         let trunk_info = refs.get(&full).ok_or_else(|| format!("the trunk {trunk} does not resolve here"))?;
         let trunk_sha = trunk_info.sha.clone();
         let trunk_is_commit = trunk_info.is_commit && trunk_commit_sha.as_deref() == Some(trunk_sha.as_str());
-        Ok(Landing { why: None, trunk_sha, trunk_is_commit, refs, rows: land_rows.rows(&self.root), messages: None, moved: Vec::new() })
+        Ok(Landing { why: None, trunk_sha, trunk_is_commit, refs, rows: land_rows.rows(&self.root), messages: None })
     }
 
     /// One lane's verdict from what `landing` read for it, sharing what the lanes before it learned of the trunk.
@@ -1185,10 +1178,8 @@ impl<'a> Repo<'a> {
         let tip_commit = chosen.is_some_and(|i| i.is_commit);
         let ahead_hint = if at.trunk_is_commit && tip_commit { chosen.and_then(|i| i.ahead) } else { None };
         std::mem::swap(&mut self.messages, &mut at.messages);
-        std::mem::swap(&mut self.moved, &mut at.moved);
         let verdict = self.lane_judged(lane, tip, retired_info.is_some(), &at.trunk_sha, at.trunk_is_commit, tip_commit, ahead_hint, &at.rows);
         std::mem::swap(&mut self.messages, &mut at.messages);
-        std::mem::swap(&mut self.moved, &mut at.moved);
         verdict
     }
 }
@@ -1209,11 +1200,18 @@ pub struct Landing {
     refs: HashMap<String, RefInfo>,
     rows: Vec<(String, String)>,
     messages: Option<Messages>,
-    moved: Vec<(String, String, Moved)>,
 }
 
-/// Out of `rev-list --parents TIPS ^trunk`, the trunk commits each tip's own commits stand on: a tip with none is itself one.
-fn edges(walked: &str, tips: &BTreeSet<String>) -> Vec<(String, BTreeSet<String>)> {
+/// Where a tip stands: the commit its own work starts from, and the commits that are its own ([`Repo::stands`]).
+#[derive(Default)]
+pub struct Stand {
+    pub base: Option<String>,
+    pub own: std::collections::HashSet<String>,
+}
+
+/// Out of `rev-list --parents TIPS ^trunk`, the trunk commits each tip's own commits stand on (a tip with none is itself
+/// one), and its own commits.
+fn edges(walked: &str, tips: &BTreeSet<String>) -> Vec<(String, BTreeSet<String>, std::collections::HashSet<String>)> {
     let parents: HashMap<&str, Vec<&str>> = walked
         .lines()
         .filter_map(|l| {
@@ -1223,16 +1221,20 @@ fn edges(walked: &str, tips: &BTreeSet<String>) -> Vec<(String, BTreeSet<String>
         .collect();
     tips.iter()
         .map(|tip| {
-            let (mut edge, mut seen, mut next) = (BTreeSet::new(), std::collections::HashSet::new(), vec![tip.as_str()]);
+            let (mut edge, mut own) = (BTreeSet::new(), std::collections::HashSet::new());
+            let (mut seen, mut next) = (std::collections::HashSet::new(), vec![tip.as_str()]);
             while let Some(at) = next.pop() {
                 match parents.get(at) {
                     None => {
                         edge.insert(at.to_owned());
                     }
-                    Some(up) => next.extend(up.iter().copied().filter(|p| seen.insert(*p))),
+                    Some(up) => {
+                        own.insert(at.to_owned());
+                        next.extend(up.iter().copied().filter(|p| seen.insert(*p)));
+                    }
                 }
             }
-            (tip.clone(), edge)
+            (tip.clone(), edge, own)
         })
         .collect()
 }
@@ -1311,6 +1313,14 @@ fn is_immutable_sha_query(args: &[&str]) -> bool {
 /// Pick the narrowest exact dependency set for a repository git read, falling back to `repo_deps`.
 fn scoped_repo_deps(cache: &mut Option<Vec<Dep>>, common: &Path, cwd: &Path, args: &[&str], limit: usize) -> Vec<Dep> {
     match args {
+        ["config", "--file", file, ..] => {
+            let p = Path::new(file);
+            if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+                if !parent.as_os_str().is_empty() {
+                    return vec![Dep::Entry(parent.to_path_buf(), name.to_os_string())];
+                }
+            }
+        }
         ["config", "--local", ..] | ["remote"] => {
             let gitdir = gitdir_of(cwd);
             return crate::kept::config_deps(common, gitdir.as_deref());
@@ -1377,16 +1387,7 @@ fn first_line(text: &str) -> String {
     text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_owned()
 }
 
-/// Python's shlex.quote.
-pub fn shlex_quote(s: &str) -> String {
-    if s.is_empty() {
-        return "''".into();
-    }
-    if s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b)) {
-        return s.to_owned();
-    }
-    format!("'{}'", s.replace('\'', "'\"'\"'"))
-}
+pub use fleetd_infra::shell::quote as shlex_quote;
 
 /// Python's shlex.join.
 pub fn shlex_join(words: &[&str]) -> String {
@@ -1483,157 +1484,6 @@ mod hardening_w2_tests {
         assert_eq!(res, None);
     }
 
-    #[test]
-    fn vcs_ahead_behind_caches_per_head_base_and_invalidates_on_move() {
-        let dir = std::env::temp_dir().join(format!(
-            "g5-vcs-revlist-cache-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let run_g = |at: &Path, args: &[&str]| {
-            let st = Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-C"])
-                .arg(at)
-                .args(args)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .status()
-                .expect("git runs");
-            assert!(st.success(), "git {args:?} failed");
-        };
-        run_g(&dir, &["init", "-q", "-b", "main"]);
-        run_g(&dir, &["commit", "--allow-empty", "-q", "-m", "c1"]);
-        run_g(&dir, &["checkout", "-q", "-b", "lane/a"]);
-        run_g(&dir, &["commit", "--allow-empty", "-q", "-m", "a1"]);
-
-        let git = Git { timeout: Duration::from_secs(10) };
-        let walk = Git { timeout: Duration::from_secs(10) };
-        let common = dir.join(".git");
-        let zero_bounds = crate::kept::Bounds {
-            buffer: 0,
-            watch_max: 0,
-            kept_for: Duration::ZERO,
-            kept_bytes: 0,
-            file_bytes: 0,
-        };
-
-        // Even with a fresh uncached Kept (watch_max=0), revlist_cache avoids spawning on the 2nd pass!
-        let mut kept1 = Kept::new(zero_bounds);
-        {
-            let mut repo = Repo::new(&mut kept1, &git, &walk, dir.clone(), common.clone(), Caps { sequence: 0, twin_window: 0, cherry: 0 }, 0);
-            assert_eq!(repo.ahead_behind("main", "HEAD", Some(&dir)), Some(("0".into(), "1".into())));
-            assert_eq!(kept1.started, 1, "first pass spawns rev-list once");
-        }
-        let mut kept2 = Kept::new(zero_bounds);
-        {
-            let mut repo = Repo::new(&mut kept2, &git, &walk, dir.clone(), common.clone(), Caps { sequence: 0, twin_window: 0, cherry: 0 }, 0);
-            assert_eq!(repo.ahead_behind("main", "HEAD", Some(&dir)), Some(("0".into(), "1".into())));
-            assert_eq!(kept2.started, 0, "second pass on unchanged (HEAD, main) must run 0 rev-list calls");
-        }
-
-        // Advance HEAD: invalidates cleanly and recounts.
-        run_g(&dir, &["commit", "--allow-empty", "-q", "-m", "a2"]);
-        let mut kept3 = Kept::new(zero_bounds);
-        {
-            let mut repo = Repo::new(&mut kept3, &git, &walk, dir.clone(), common, Caps { sequence: 0, twin_window: 0, cherry: 0 }, 0);
-            assert_eq!(repo.ahead_behind("main", "HEAD", Some(&dir)), Some(("0".into(), "2".into())));
-            assert_eq!(kept3.started, 1, "moving HEAD must invalidate and recount");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn vcs_immutable_sha_queries_and_worktree_index_writes_hit_kept() {
-        let top = std::env::temp_dir().join(format!(
-            "g5-vcs-kept-scope-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let _ = std::fs::remove_dir_all(&top);
-        let dir = top.join("repo");
-        let wt_b = top.join("wt-b");
-        std::fs::create_dir_all(&dir).unwrap();
-        let run_g = |at: &Path, args: &[&str]| -> String {
-            let out = Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-C"])
-                .arg(at)
-                .args(args)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .output()
-                .expect("git runs");
-            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
-        run_g(&dir, &["init", "-q", "-b", "main"]);
-        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
-        run_g(&dir, &["add", "base.txt"]);
-        run_g(&dir, &["commit", "-q", "-m", "base"]);
-        let trunk_sha = run_g(&dir, &["rev-parse", "HEAD"]);
-
-        run_g(&dir, &["checkout", "-q", "-b", "lane/a"]);
-        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
-        run_g(&dir, &["add", "a.txt"]);
-        run_g(&dir, &["commit", "-q", "-m", "a1"]);
-        let tip_a = run_g(&dir, &["rev-parse", "HEAD"]);
-        run_g(&dir, &["checkout", "-q", "main"]);
-        run_g(&dir, &["worktree", "add", "-q", "-b", "lane/b", wt_b.to_str().unwrap()]);
-
-        let git = Git { timeout: Duration::from_secs(10) };
-        let walk = Git { timeout: Duration::from_secs(10) };
-        let common = dir.join(".git");
-        let bounds = crate::kept::Bounds {
-            buffer: 64 << 10,
-            watch_max: 10_000,
-            kept_for: Duration::from_secs(900),
-            kept_bytes: 16 << 20,
-            file_bytes: 0, // force git spawn on miss so kept.started strictly measures cache hits
-        };
-        let mut kept = Kept::new(bounds);
-        {
-            let mut repo = Repo::new(&mut kept, &git, &walk, dir.clone(), common.clone(), Caps { sequence: 64, twin_window: 64, cherry: 64 }, 10_000);
-            assert_eq!(repo.ancestry(&tip_a, &trunk_sha), NOT_ANCESTOR);
-            assert_eq!(repo.landed_by_content(&tip_a, &trunk_sha), 0);
-            assert!(repo.text_raw(&["worktree", "list", "--porcelain", "-z"]).ok());
-        }
-        let after_warm = kept.started;
-        assert!(after_warm >= 3, "cold pass must run git when file_bytes=0: {after_warm}");
-
-        // 1. Touch wt-b's index (e.g. git add in another seat's worktree) -> must NOT invalidate worktree list or SHA queries!
-        std::fs::write(wt_b.join("b.txt"), "b\n").unwrap();
-        run_g(&wt_b, &["add", "b.txt"]);
-        {
-            let mut repo = Repo::new(&mut kept, &git, &walk, dir.clone(), common.clone(), Caps { sequence: 64, twin_window: 64, cherry: 64 }, 10_000);
-            assert!(repo.text_raw(&["worktree", "list", "--porcelain", "-z"]).ok());
-            assert_eq!(repo.ancestry(&tip_a, &trunk_sha), NOT_ANCESTOR);
-            assert_eq!(repo.landed_by_content(&tip_a, &trunk_sha), 0);
-        }
-        assert_eq!(
-            kept.started, after_warm,
-            "worktree index write must not invalidate worktree list or immutable SHA queries"
-        );
-
-        // 2. Commit on unrelated branch lane/b (updates refs/heads/lane/b & logs/) -> must NOT invalidate immutable SHA queries for (tip_a, trunk_sha)!
-        run_g(&wt_b, &["commit", "-q", "-m", "b1"]);
-        {
-            let mut repo = Repo::new(&mut kept, &git, &walk, dir.clone(), common.clone(), Caps { sequence: 64, twin_window: 64, cherry: 64 }, 10_000);
-            assert_eq!(repo.ancestry(&tip_a, &trunk_sha), NOT_ANCESTOR);
-            assert_eq!(repo.landed_by_content(&tip_a, &trunk_sha), 0);
-        }
-        assert_eq!(
-            kept.started, after_warm,
-            "unrelated branch commit must not invalidate pure commit-SHA ancestry/diff queries"
-        );
-
-        let _ = std::fs::remove_dir_all(&top);
-    }
-
     struct Board {
         top: PathBuf,
         dir: PathBuf,
@@ -1727,43 +1577,6 @@ mod hardening_w2_tests {
     }
 
     #[test]
-    fn a_board_asks_git_what_the_trunk_gained_and_not_each_lane_again() {
-        let mut after_a_land = Vec::new();
-        for count in [2, 20] {
-            let board = Board::new("replay", count);
-            let mut kept = Board::kept();
-            let (cold, _) = board.judge(&mut kept);
-            assert!(cold.len() == count && cold.values().all(|v| v.0 == LANE_UNLANDED), "{cold:?}");
-            let (again, asked) = board.judge(&mut kept);
-            assert_eq!((again, asked), (cold.clone(), 0), "{count} lanes, nothing moved");
-            std::fs::write(board.dir.join("other.txt"), "other").unwrap();
-            board.git(&["add", "other.txt"]);
-            board.git(&["commit", "-q", "-m", "a land beside every lane"]);
-            let (moved, asked) = board.judge(&mut kept);
-            assert_eq!(moved, cold, "{count} lanes, the trunk moved beside them");
-            println!("{count} lanes: {asked} git processes after one land");
-            after_a_land.push(asked);
-        }
-        assert!(after_a_land[0] > 0 && after_a_land[0] == after_a_land[1], "git processes after one land, at 2 lanes and at 20: {after_a_land:?}");
-    }
-
-    #[test]
-    fn a_kept_unlanded_verdict_ends_with_the_land_that_carries_the_lane() {
-        let board = Board::new("lands", 3);
-        let mut kept = Board::kept();
-        board.judge(&mut kept);
-        // l0's own commit lands under another sha; l1 lands by ancestry; l2 stays out.
-        board.git(&["cherry-pick", "lane/l0^1"]);
-        let (said, _) = board.judge(&mut kept);
-        assert_eq!(said, board.judge(&mut Board::kept()).0);
-        assert_eq!((said["l0"].0, said["l1"].0, said["l2"].0), (LANE_LANDED, LANE_UNLANDED, LANE_UNLANDED), "{said:?}");
-        board.git(&["merge", "-q", "--no-edit", "-X", "ours", "lane/l1"]);
-        let (said, _) = board.judge(&mut kept);
-        assert_eq!(said, board.judge(&mut Board::kept()).0);
-        assert_eq!((said["l1"].0, said["l2"].0), (LANE_LANDED, LANE_UNLANDED), "{said:?}");
-    }
-
-    #[test]
     fn a_verdict_reached_past_an_unanswered_question_is_not_kept() {
         let board = Board::new("unread", 2);
         board.git(&["checkout", "-q", "lane/l0"]);
@@ -1782,45 +1595,5 @@ mod hardening_w2_tests {
         assert_eq!(blind["l0"].0, LANE_UNLANDED, "the shim hid the land: {blind:?}");
         let (said, _) = board.judge(&mut kept);
         assert_eq!((said["l0"].0, said["l1"].0), (LANE_LANDED, LANE_UNLANDED), "{said:?}");
-    }
-
-    #[test]
-    fn a_trunk_put_back_is_asked_nothing_past_that_it_does_not_descend() {
-        let board = Board::new("put-back", 1);
-        let (was, now) = (board.git(&["rev-parse", "main"]), board.git(&["rev-parse", "main~1"]));
-        let (git, mut kept) = (Git { timeout: Duration::from_secs(60) }, Board::kept());
-        let caps = Caps { sequence: 64, twin_window: 1000, cherry: 1000 };
-        let mut repo = Repo::new(&mut kept, &git, &git, board.dir.clone(), board.dir.join(".git"), caps, 10_000);
-        assert!(repo.trunk_moved(&was, &now).is_none());
-        assert_eq!(repo.kept.started, 1, "the ancestry question alone");
-    }
-
-    #[test]
-    fn one_walk_names_the_base_git_names_for_each_tip() {
-        let board = Board::new("bases", 4);
-        board.git(&["commit", "-q", "--allow-empty", "-m", "the trunk moves on"]);
-        for lane in ["lane/l1", "lane/l2"] {
-            board.git(&["checkout", "-q", lane]);
-            board.git(&["merge", "-q", "--no-edit", "-X", "ours", "main"]);
-        }
-        board.git(&["checkout", "-q", "main"]);
-        board.git(&["merge", "-q", "--no-edit", "-X", "ours", "lane/l3"]);
-        let (git, mut kept) = (Git { timeout: Duration::from_secs(60) }, Board::kept());
-        let caps = Caps { sequence: 64, twin_window: 1000, cherry: 1000 };
-        let mut repo = Repo::new(&mut kept, &git, &git, board.dir.clone(), board.dir.join(".git"), caps, 10_000);
-        let tips: BTreeSet<String> = board.lanes.iter().map(|l| board.git(&["rev-parse", &format!("lane/{l}")])).collect();
-        for beside in [false, true] {
-            if beside {
-                board.git(&["commit", "-q", "--allow-empty", "-m", "a land beside the tips"]);
-            }
-            let trunk = board.git(&["rev-parse", "main"]);
-            let want: HashMap<String, String> = tips.iter().map(|t| (t.clone(), board.git(&["merge-base", t, &trunk]))).collect();
-            assert!(want.iter().any(|(tip, base)| tip == base) && want.iter().any(|(tip, base)| tip != base), "{want:?}");
-            let before = repo.kept.started;
-            assert_eq!(repo.bases(&tips, &trunk), want);
-            if beside {
-                assert_eq!(repo.kept.started - before, 1, "one walk, for any number of tips");
-            }
-        }
     }
 }

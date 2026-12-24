@@ -234,8 +234,6 @@ pub(crate) struct Asked {
 #[derive(Clone, Debug)]
 pub(crate) struct Request {
     pub since: f64,
-    #[allow(dead_code)]
-    pub until: f64,
     pub tail_bytes: u64,
     pub seats: Vec<Asked>,
     pub offsets: BTreeMap<String, u64>,
@@ -384,13 +382,7 @@ fn valid_alias(node: &str) -> bool {
     !node.is_empty() && !node.starts_with('-') && node.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
 }
 
-/// One shell word, single-quoted unless it needs none (Python `shlex.quote`).
-fn quote(w: &str) -> String {
-    if !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c)) {
-        return w.to_owned();
-    }
-    format!("'{}'", w.replace('\'', "'\"'\"'"))
-}
+use fleetd_infra::shell::quote;
 
 /// The words a node runs for `request`: `sh -c NODE_SCRIPT sh <args>`.
 pub(crate) fn script_words(request: &Request) -> Vec<String> {
@@ -621,11 +613,10 @@ impl Folds {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::super::proxylog::io_kind;
     use super::*;
 
     pub(crate) fn file_minutes(path: &Path, since: f64, until: f64, tail_bytes: Option<u64>) -> Result<Minutes4, String> {
-        let size = std::fs::metadata(path).map_err(|e| format!("{} did not read ({})", path.display(), io_kind(&e)))?.len();
+        let size = std::fs::metadata(path).map_err(|e| format!("{} did not read ({})", path.display(), fleetd_infra::unit_census::io_class(&e)))?.len();
         let start = tail_bytes.map_or(0, |t| size.saturating_sub(t));
         let mut fold = FileFold::at(start);
         fold.feed(&read_range(path, start, size)?);
@@ -637,7 +628,7 @@ pub(crate) mod tests {
 
     pub(crate) fn seat_minutes(home: &Path, seat_dir: Option<&Path>, since: f64, until: f64, tail_bytes: Option<u64>) -> SeatAnswer {
         let tail = tail_bytes.unwrap_or(u64::MAX / 4);
-        let request = Request { since, until, tail_bytes: tail, offsets: BTreeMap::new(),
+        let request = Request { since, tail_bytes: tail, offsets: BTreeMap::new(),
             seats: vec![Asked { seat: "seat".into(), home: home.to_string_lossy().into_owned(), dir: seat_dir.map(|d| d.to_string_lossy().into_owned()) }] };
         let mut folds = Folds::default();
         folds.apply(HUB, &local_answer(&request), until);
@@ -720,7 +711,6 @@ mod hardening_w3_tests {
         offsets.insert("/bad/a.jsonl\n0 /victim/b.jsonl".into(), 10u64);
         let req = Request {
             since: 1_700_000_000.0,
-            until: 1_700_000_600.0,
             tail_bytes: 1024,
             seats: vec![],
             offsets,

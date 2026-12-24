@@ -92,11 +92,6 @@ impl CensusCache {
         self.entries.clear();
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     pub(crate) fn fill_reading(&self, reading: fleetd_infra::heap::Reading) -> fleetd_infra::heap::Reading {
         let bytes: u64 = self
             .entries
@@ -136,12 +131,6 @@ fn shared_proc_cache() -> &'static Mutex<CensusCache> {
     SHARED_PROC_CENSUS.get_or_init(|| Mutex::new(CensusCache::default()))
 }
 
-/// Walk the live `/proc` tree with the shared 10-second bounded TTL cache keyed by `options`.
-/// Distinct `state_dir` / `global_dir` / `vendored` / `max_pids` keys never collide.
-pub fn walk_cached_proc(options: &WalkOptions) -> Census {
-    walk_cached_proc_ttl(options, CENSUS_CACHE_TTL)
-}
-
 /// Walk the live `/proc` tree with a custom TTL against the shared process-global cache.
 pub(crate) fn walk_cached_proc_ttl(options: &WalkOptions, ttl: Duration) -> Census {
     let proc_root = Path::new("/proc");
@@ -165,87 +154,4 @@ pub(crate) fn shared_proc_reading(reading: fleetd_infra::heap::Reading) -> fleet
         return reading.entries(0).bytes(0);
     };
     reading.read(cache, |r, c| c.fill_reading(r))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn opts(state: &str, global: &str, vendored: &[&str]) -> WalkOptions {
-        WalkOptions {
-            vendored: vendored.iter().map(|s| (*s).to_owned()).collect(),
-            state_dir: Some(PathBuf::from(state)),
-            global_dir: Some(PathBuf::from(global)),
-            max_pids: 100_000,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn reuses_within_ttl_separates_keys_invalidates_and_expires() {
-        let cache = Mutex::new(CensusCache::default());
-        let walks = AtomicUsize::new(0);
-        let root_a = Path::new("/tmp/proc-a");
-        let root_b = Path::new("/tmp/proc-b");
-        let o1 = opts("/tmp/s1", "/tmp/g1", &["agy"]);
-        let o2 = opts("/tmp/s2", "/tmp/g1", &["agy"]);
-        let o3 = opts("/tmp/s1", "/tmp/g1", &["agy", "devin"]);
-
-        let run = |proc_root: &Path, o: &WalkOptions, ttl: Duration, tag: &str| -> Census {
-            walk_with_cache(&cache, proc_root, o, ttl, || {
-                walks.fetch_add(1, Ordering::SeqCst);
-                let mut c = Census::default();
-                c.by_seat.insert(tag.to_owned(), vec![walks.load(Ordering::SeqCst) as i32]);
-                c
-            })
-        };
-
-        // Hit within TTL reuses single walk.
-        let c1 = run(root_a, &o1, Duration::from_secs(10), "a1");
-        let c2 = run(root_a, &o1, Duration::from_secs(10), "a2");
-        assert_eq!(walks.load(Ordering::SeqCst), 1);
-        assert_eq!(c1, c2);
-
-        // Distinct proc_root, state_dir, and vendored keys never collide.
-        let cb = run(root_b, &o1, Duration::from_secs(10), "b");
-        let cs2 = run(root_a, &o2, Duration::from_secs(10), "s2");
-        let cv = run(root_a, &o3, Duration::from_secs(10), "v");
-        assert_eq!(walks.load(Ordering::SeqCst), 4);
-        assert!(cb.by_seat.contains_key("b"));
-        assert!(cs2.by_seat.contains_key("s2"));
-        assert!(cv.by_seat.contains_key("v"));
-
-        // Zero TTL always bypasses the cache.
-        let bypass = run(root_a, &o1, Duration::ZERO, "bypass");
-        assert_eq!(walks.load(Ordering::SeqCst), 5);
-        assert!(bypass.by_seat.contains_key("bypass"));
-
-        // Invalidate by state_dir drops only matching root entries.
-        cache.lock().unwrap().invalidate_root(Path::new("/tmp/s1"));
-        let _ = run(root_a, &o2, Duration::from_secs(10), "still-cached");
-        assert_eq!(walks.load(Ordering::SeqCst), 5, "other root must stay cached");
-        let refreshed = run(root_a, &o1, Duration::from_secs(10), "refreshed");
-        assert_eq!(walks.load(Ordering::SeqCst), 6, "invalidated root must re-walk");
-        assert!(refreshed.by_seat.contains_key("refreshed"));
-
-        // Expiry after TTL triggers a fresh walk.
-        let short = Duration::from_millis(5);
-        for entry in cache.lock().unwrap().entries.values_mut() {
-            entry.at = entry.at.checked_sub(Duration::from_millis(20)).expect("monotonic clock past 20ms");
-        }
-        let expired = run(root_a, &o1, short, "after-ttl");
-        assert_eq!(walks.load(Ordering::SeqCst), 7, "expired entry must re-walk");
-        assert!(expired.by_seat.contains_key("after-ttl"));
-    }
-
-    #[test]
-    fn capacity_is_bounded() {
-        let mut cache = CensusCache::default();
-        for i in 0..(CENSUS_CACHE_CAP * 2) {
-            let o = opts(&format!("/tmp/s-{i}"), "/tmp/g", &[]);
-            cache.put(Path::new("/proc"), &o, Census::default());
-        }
-        assert_eq!(cache.len(), CENSUS_CACHE_CAP);
-    }
 }

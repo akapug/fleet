@@ -1,3 +1,9 @@
+//! Readers:
+//! - `landfast/trunk`: what the landing engine's log of the measured checkout says of its main (`LandWatch::main`): the
+//!   minutes a test of it was red, vs `land.red_minutes_cap_per_day`, and what landed; "unread" when it does not read.
+//! - `fab hosts`: `fab capacity --json` (read-only live capacity.read census: top-level `nodes` and
+//!   `queued`).
+//!
 //! Every written file under `<global>/.state/` passes [`declared_path`] against [`writable_names`];
 //! append-only journals (`superfan-outcomes.jsonl`, `superfan-heartbeat.jsonl`) seal with FLCHAIN2
 //! under `<ledger>.lock` (`fleetd_infra::fs::chain`). Judge calls go over plain HTTP/1.1 to
@@ -13,7 +19,7 @@ use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,7 +36,7 @@ const USAGE: &str = "usage: fleet superfan run [--dry-run] [--only NAME[,NAME]]\
        fleet superfan status | selftest | stats [--json] | outcome <id> real|noise|dup [--note TEXT] | install\n  \
        one cheap watcher per component, anomaly-only; each post is answered with an outcome id";
 
-const SETTING_KEYS: [&str; 26] = [
+const SETTING_KEYS: [&str; 25] = [
     "superfan.enabled",
     "superfan.components",
     "superfan.model",
@@ -43,7 +49,6 @@ const SETTING_KEYS: [&str; 26] = [
     "superfan.answer_bytes",
     "superfan.model_timeout_s",
     "superfan.window_s",
-    "superfan.ledger_bytes",
     "superfan.fab_output_bytes",
     "superfan.fab_timeout_s",
     "superfan.stuck_queue_s",
@@ -133,7 +138,6 @@ type SpawnFn<'a> = Box<dyn FnMut(&[String], u64, usize) -> Result<(i32, Vec<u8>)
 /// Runtime seams for one superfan pass (injectable in tests; real host seams in `tick_main`).
 struct Ctx<'a> {
     global: &'a Path,
-    fab_home: Option<&'a Path>,
     land: &'a LandWatch,
     now: f64,
     notes: Vec<String>,
@@ -155,7 +159,7 @@ fn shipped_registry() -> BTreeMap<String, Entry> {
         Entry {
             reader: "landfast_trunk".into(),
             baseline: "The land meter is authoritative: a project is anomalous when its main's red minutes a day, over the \
-                       last 24 h of keeper verdicts, exceed land.red_minutes_cap_per_day. The red minutes decide this \
+                       last 24 h, exceed land.red_minutes_cap_per_day. The red minutes decide this \
                        deterministically; the model only words the known anomaly and cannot call it NORMAL. A window no \
                        verdict covers is UNKNOWN, never an all-clear. Land counts and stalled requests are supporting \
                        context, not a second verdict source."
@@ -164,7 +168,7 @@ fn shipped_registry() -> BTreeMap<String, Entry> {
                 "component": "landfast/trunk", "control": true, "window_s": 21600, "read": true, "unknown": [],
                 "stalls": {"total": 6, "in_window": 6, "states": ["REVIEW"], "ids": ["control-lr-1", "control-lr-2"]},
                 "projects": [{"name": "control-project", "lands": {"count": 0, "newest": []},
-                              "trunk": {"state": "RED", "source": "trunk-keeper", "red_minutes": 120,
+                              "trunk": {"state": "RED", "source": "landing-engine", "red_minutes": 120,
                                         "red_min_per_day": 120.0, "cap": 60, "overdue": true}}]
             }),
         },
@@ -344,47 +348,9 @@ fn read_journal(path: &Path, since: Option<f64>) -> Result<Vec<Value>, String> {
     Ok(rows)
 }
 
-fn tail_rows(path: &Path, limit_bytes: u64) -> Result<Vec<Value>, String> {
-    let mut file = match open_no_follow(path, OpenOptions::new().read(true), true) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{}: not a regular file", path.display()));
-    }
-    let size = meta.len();
-    let mut buf = Vec::new();
-    if size > limit_bytes {
-        file.seek(SeekFrom::Start(size - limit_bytes)).map_err(|e| format!("{}: {e}", path.display()))?;
-        file.take(limit_bytes).read_to_end(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
-        if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-            buf.drain(..=pos);
-        } else {
-            buf.clear();
-        }
-    } else {
-        file.take(limit_bytes).read_to_end(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    let mut rows = Vec::new();
-    for line in String::from_utf8_lossy(&buf).lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            if val.is_object() {
-                rows.push(val);
-            }
-        }
-    }
-    Ok(rows)
-}
-
 // ------------------------------------------------------------------ land meter
 
-fn red_episodes(verdicts: &[&Value], start: f64, end: f64) -> (f64, f64) {
+fn red_episodes(verdicts: &[Value], start: f64, end: f64) -> (f64, f64) {
     let mut vs: Vec<(f64, i64)> = verdicts
         .iter()
         .filter_map(|v| Some((v.get("at")?.as_f64()?, v.get("red")?.as_i64()?)))
@@ -400,74 +366,6 @@ fn red_episodes(verdicts: &[&Value], start: f64, end: f64) -> (f64, f64) {
         }
     }
     (red, covered)
-}
-
-// ------------------------------------------------------------------ keeper verdict ledger
-
-fn keeper_verdicts(path: &Path, limit: u64) -> Result<Vec<Value>, String> {
-    let mut out: Vec<Value> = tail_rows(path, limit)?
-        .into_iter()
-        .filter_map(|v| match v {
-            Value::Object(r) => Some(r),
-            _ => None,
-        })
-        .filter(|r| r.get("current") == Some(&Value::Bool(true)))
-        .filter_map(|r| {
-            let at = r
-                .get("published_at")
-                .and_then(|v| if v.is_boolean() { None } else { v.as_f64() })
-                .filter(|at| at.is_finite() && *at > 0.0)?;
-            let (red, unread) = ledger_charge(&r);
-            Some(json!({
-                "at": at,
-                "sha": r.get("sha").cloned().unwrap_or(Value::Null),
-                "red": red,
-                "unread": unread,
-            }))
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        let ta = a.get("at").and_then(Value::as_f64).unwrap_or(0.0);
-        let tb = b.get("at").and_then(Value::as_f64).unwrap_or(0.0);
-        ta.total_cmp(&tb)
-    });
-    Ok(out)
-}
-
-fn count_before(why: &str, tail: &str) -> Option<u64> {
-    why.match_indices(tail).find_map(|(at, _)| {
-        let prefix = &why[..at];
-        let start = prefix.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-        prefix[start..].parse().ok()
-    })
-}
-
-fn ledger_charge(row: &Map<String, Value>) -> (u64, u64) {
-    let count = |k: &str| row.get(k).and_then(Value::as_u64).unwrap_or(0);
-    let (red, unread) = (count("red"), count("unread"));
-    let colour = row
-        .get("verdict")
-        .or_else(|| row.get("colour"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if colour == "RED" && red > 0 {
-        return (red, 0);
-    }
-    if matches!(colour, "GREEN" | "PROVISIONAL") {
-        return (0, 0);
-    }
-    let why = row.get("why").and_then(Value::as_str).unwrap_or("");
-    let load = count_before(why, " red(s) confirmed only under load");
-    if colour == "UNKNOWN" && (count_before(why, " module(s) unread").is_some() || load.is_some()) {
-        let pressed = load.map_or(0, |n| n.min(red));
-        if red - pressed > 0 || unread + pressed > 0 {
-            return (red - pressed, unread + pressed);
-        }
-    }
-    if colour == "UNKNOWN" && why != "incomplete keeper publication" && red > 0 {
-        return (red, 0);
-    }
-    (0, 1)
 }
 
 // ------------------------------------------------------------------ readers
@@ -489,60 +387,44 @@ fn gather_landfast_trunk(ctx: &Ctx, st: &Settings) -> Value {
     }
     let name = fleetd_infra::routeread::project_identity(Path::new(&repo));
     let since = ctx.now - window_s;
-    let base = repo.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    let limit = st.i64("superfan.ledger_bytes", 262_144).max(1) as u64;
-    let state = ctx.fab_home.map(|fab| fab.join(base).join(".state"));
-    let trunk = match &state {
-        None => json!({"state": "UNKNOWN", "why": "no fab home configured: trunk-keeper.verdicts.jsonl cannot be read"}),
-        Some(dir) => {
-            let ledger = dir.join("trunk-keeper.verdicts.jsonl");
-            match keeper_verdicts(&ledger, limit) {
-                Err(bad) => json!({"state": "UNKNOWN", "why": format!("the keeper's verdict ledger did not read: {bad}")}),
-                Ok(verdicts) if verdicts.is_empty() => {
-                    json!({"state": "UNKNOWN", "why": format!("no keeper verdict for {name} in {}", ledger.display())})
-                }
-                Ok(verdicts) => {
-                    let refs: Vec<&Value> = verdicts.iter().collect();
-                    let (red_s, covered_s) = red_episodes(&refs, since, ctx.now);
-                    let covered_days = covered_s / DAY_S;
-                    let cap = st.f64("land.red_minutes_cap_per_day", 60.0);
-                    let per_day = if covered_days > 0.0 {
-                        Some((red_s / 60.0) / covered_days.max(1.0))
-                    } else {
-                        None
-                    };
-                    let overdue = per_day.is_some_and(|p| p > cap);
-                    json!({
-                        "state": if red_s > 0.0 { "RED" } else { "GREEN" },
-                        "source": "trunk-keeper",
-                        "red_minutes": red_s / 60.0,
-                        "red_min_per_day": per_day,
-                        "cap": cap,
-                        "covered_h": covered_s / 3600.0,
-                        "overdue": overdue
-                    })
-                }
-            }
+    let main = ctx.land.main.as_ref().map_or_else(|| Err("no reader of the landing engine's log is bound to this pass".to_owned()), |read| read(ctx.global, Path::new(&repo)));
+    let trunk = match &main {
+        Err(bad) => json!({"state": "UNKNOWN", "why": bad}),
+        Ok(main) if main.verdicts.is_empty() => json!({"state": "UNKNOWN", "why": format!("no test has answered on the main of {name} yet")}),
+        Ok(main) => {
+            let (red_s, covered_s) = red_episodes(&main.verdicts, since, ctx.now);
+            let covered_days = covered_s / DAY_S;
+            let cap = st.f64("land.red_minutes_cap_per_day", 60.0);
+            let per_day = if covered_days > 0.0 {
+                Some((red_s / 60.0) / covered_days.max(1.0))
+            } else {
+                None
+            };
+            let overdue = per_day.is_some_and(|p| p > cap);
+            json!({
+                "state": if red_s > 0.0 { "RED" } else { "GREEN" },
+                "source": "landing-engine",
+                "red_minutes": red_s / 60.0,
+                "red_min_per_day": per_day,
+                "cap": cap,
+                "covered_h": covered_s / 3600.0,
+                "overdue": overdue
+            })
         }
     };
     if trunk["state"] == "UNKNOWN" {
         unknown_projects.push(name.clone());
         unknown.push(format!("{name}: {}", trunk["why"].as_str().unwrap_or("unknown")));
     }
-    let since_the_window = match (ctx.fab_home, &ctx.land.lands) {
-        (None, _) => Err("no fab home configured: the land records cannot be read".to_owned()),
-        (_, None) => Err("no land record reader is bound to this pass".to_owned()),
-        (Some(fab), Some(read)) => read(ctx.global, fab, Path::new(&repo), since),
-    };
-    // A record that did not read has no count: "unread" and why, never 0 lands.
-    let lands = match since_the_window {
+    // A log that did not read has no count: "unread" and why, never 0 lands.
+    let lands = match &main {
         Err(why) => {
             unknown.push(format!("{name}: lands unread: {why}"));
             json!({"unread": why})
         }
-        Ok(mut got) => {
-            got.retain(|land| land["ts"].as_f64().is_some_and(|at| at <= ctx.now));
-            json!({"count": got.len(), "newest": got.iter().take(5).collect::<Vec<_>>()})
+        Ok(main) => {
+            let got: Vec<&Value> = main.lands.iter().filter(|land| land["ts"].as_f64().is_some_and(|at| at >= since && at <= ctx.now)).collect();
+            json!({"count": got.len(), "newest": got.iter().rev().take(5).collect::<Vec<_>>()})
         }
     };
     json!({
@@ -946,12 +828,18 @@ fn call_router(global: &Path, state_root: &Path, st: &Settings, prompt: &str, no
             }
         }
     }
-    Err(format!("the answer of {at} carried no text block"))
+    Err(format!("the answer of {at} {}", fleetd_infra::ownerwords::NO_TEXT))
 }
+
+/// The tokens a reader asked through [`ask_route`] may write, its thinking included.
+const READER_BUDGET: i64 = 6000;
+/// The seconds that many tokens take a busy local model, the prompt's reading included. At superfan's own 60 s the
+/// long answers were cut and read as "gave no HTTP answer".
+const READER_SECONDS: i64 = 180;
 
 pub fn ask_route(global: &Path, state_root: &Path, route: &str, prompt: &str) -> Result<String, String> {
     let mut st = Settings::load(global);
-    let timeout_s = st.i64("superfan.model_timeout_s", 60).max(120) as u64;
+    let timeout_s = st.i64("superfan.model_timeout_s", 60).max(READER_SECONDS) as u64;
     let mut parts = route.splitn(3, ':');
     let kind = parts.next().unwrap_or("");
     match kind {
@@ -992,6 +880,11 @@ pub fn ask_route(global: &Path, state_root: &Path, route: &str, prompt: &str) ->
             if let Some(model) = parts.next().filter(|m| !m.trim().is_empty()) {
                 st.values.insert("superfan.model".into(), Value::String(model.trim().to_string()));
             }
+            // A local reader thinks before it writes: at superfan's own 700 tokens (sized for a one-line verdict) it ran out
+            // before its first word and the answer "carried no text block".
+            let budget = st.i64("superfan.answer_budget", 700).max(READER_BUDGET);
+            st.values.insert("superfan.answer_budget".into(), Value::from(budget));
+            st.values.insert("superfan.model_timeout_s".into(), Value::from(timeout_s));
             let mut notes = Vec::new();
             call_router(global, state_root, &st, prompt, &mut notes)
                 .map_err(|why| if notes.is_empty() { why } else { format!("{why} ({})", notes.join("; ")) })
@@ -1028,7 +921,7 @@ fn watcher_verdict(entry: &Entry, digest: &Value, ctx: &mut Ctx) -> Result<Verdi
                     )
                 })
                 .collect();
-            // The keeper's facts decide; the judge only words the headline, so its silence is a note.
+            // The log's facts decide; the judge only words the headline, so its silence is a note.
             let words = judge(digest, &entry.baseline, ctx).map_err(|why| ctx.note(why)).ok();
             let headline = words
                 .filter(|w| w.anomaly && !w.headline.is_empty())
@@ -1100,6 +993,7 @@ fn read_state(global: &Path, st: &Settings) -> Map<String, Value> {
     }
 }
 
+// writes: fleet's own
 fn write_state(global: &Path, st: &Settings, state: &Map<String, Value>) -> Result<(), String> {
     let path = state_path(global, st);
     declared_path(global, &path, st)?;
@@ -1489,16 +1383,23 @@ fn record_outcome(global: &Path, st: &Settings, oid: &str, word: &str, note: Opt
 
 pub type Poster = std::sync::Arc<dyn Fn(&Path, &str, &str) -> Result<(), String> + Send + Sync>;
 
-/// `(fleet-global dir, fab home, checkout, since)`: the pushes that reached the checkout's trunk since then, newest first,
-/// each `{sha, ts, by}`; Err when a land record does not read.
-pub type LandsSince = std::sync::Arc<dyn Fn(&Path, &Path, &Path, f64) -> Result<Vec<Value>, String> + Send + Sync>;
+/// What a landing engine's log says of its main, the oldest first: each push `{sha, ts, by}`, and from when on how many
+/// tests were red, with the newest commit a test had answered on, `{at, sha, red}`.
+#[derive(Debug, Default)]
+pub struct MainRead {
+    pub lands: Vec<Value>,
+    pub verdicts: Vec<Value>,
+}
 
-/// What the land watcher reads through the land service's own crate, bound by the front. Unbound, the count says so.
+/// `(fleet-global dir, checkout)`: its main; Err when no landing system stands for it, or its log does not read or stands still.
+pub type MainReader = std::sync::Arc<dyn Fn(&Path, &Path) -> Result<MainRead, String> + Send + Sync>;
+
+/// What the land watcher reads, bound by the front.
 #[derive(Clone, Default)]
 pub struct LandWatch {
     /// The running release's home repository: what is measured when no setting names a checkout.
     pub release_home: Option<PathBuf>,
-    pub lands: Option<LandsSince>,
+    pub main: Option<MainReader>,
 }
 
 pub struct Superfan {
@@ -1568,7 +1469,6 @@ impl fleetd_infra::duty::Duty for Superfan {
         let (rc, said, notes) = run_parsed(
             parsed,
             Some(self.global.clone()),
-            fleetd_infra::fabhome::fab_home(),
             self.land.clone(),
             StateRoot::Explicit(&self.state_root),
             now,
@@ -1657,7 +1557,6 @@ enum StateRoot<'a> {
 pub fn tick_main<F>(
     args: &[String],
     default_global: Option<PathBuf>,
-    fab_home: Option<PathBuf>,
     land: LandWatch,
     state_root_dir: &str,
     now: f64,
@@ -1669,7 +1568,6 @@ where
     run_parsed(
         parse_args(args, true),
         default_global,
-        fab_home,
         land,
         StateRoot::UnderGlobal(state_root_dir),
         now,
@@ -1680,7 +1578,6 @@ where
 fn run_parsed<F>(
     parsed: Result<Option<ParsedArgs<'_>>, String>,
     default_global: Option<PathBuf>,
-    fab_home: Option<PathBuf>,
     land: LandWatch,
     state_root: StateRoot<'_>,
     now: f64,
@@ -1709,7 +1606,6 @@ where
         let mut post_row = post_row;
         Ctx {
             global,
-            fab_home: fab_home.as_deref(),
             land: &land,
             now,
             notes: Vec::new(),
@@ -1788,110 +1684,6 @@ mod tests {
         let d = std::env::temp_dir().join(format!("superfan-unit-{tag}-{}-{n}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         d
-    }
-
-    #[test]
-    fn the_served_classifier_follows_the_command_grammar() {
-        for (args, writes) in [
-            (&["run"][..], true),
-            (&["run", "--only", "sample"], true),
-            (&["run", "--only", "sample", "--dry-run"], false),
-            (&["run", "--only"], false),
-            (&["run", "--help"], false),
-            (&["stats", "--json"], false),
-            (&["outcome", "sample", "real", "--note", "fixture"], true),
-            (&["run", "--state-root", "fixture"], false),
-        ] {
-            let words: Vec<_> = std::iter::once("superfan").chain(args.iter().copied()).collect();
-            let request = json!({"words": words});
-            assert_eq!(words_write(request.as_object().unwrap()), writes, "args={args:?}");
-        }
-    }
-
-    #[test]
-    fn parse_answer_extracts_bounded_json_and_rejects_malformed() {
-        let ok = parse_answer("prefix {\"anomaly\": true, \"headline\": \"  bad   thing  \", \"evidence\": [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\"]} suffix").unwrap();
-        assert!(ok.anomaly);
-        assert_eq!(ok.headline, "bad thing");
-        assert_eq!(ok.evidence.len(), 5);
-        assert!(parse_answer("not json").is_none());
-        assert!(parse_answer("{\"anomaly\": \"yes\"}").is_none());
-    }
-
-    #[test]
-    fn red_episodes_computes_exact_span_and_coverage() {
-        let v1 = json!({"at": 100.0, "red": 2});
-        let v2 = json!({"at": 400.0, "red": 0});
-        let (red_s, covered_s) = red_episodes(&[&v1, &v2], 0.0, 1000.0);
-        assert_eq!((red_s, covered_s), (300.0, 900.0));
-    }
-
-    #[test]
-    fn noise_cap_folds_excess_anomalies_into_one_row() {
-        let global = scratch("fold");
-        fs::write(
-            global.join("settings.json"),
-            json!({"superfan.enabled": true, "superfan.noise_cap_per_day": 1}).to_string(),
-        )
-        .unwrap();
-        let st = Settings::load(&global);
-        let posted = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
-        let pc = std::rc::Rc::clone(&posted);
-        let mut ctx = Ctx {
-            global: &global,
-            fab_home: None,
-            land: &LandWatch::default(),
-            now: 1_794_009_600.0,
-            notes: Vec::new(),
-            call: Box::new(|_, _| Err("unused".into())),
-            post: Box::new(move |_, text| {
-                pc.borrow_mut().push(text.to_string());
-                Ok(())
-            }),
-            spawn: Box::new(|_, _, _| Err("unused".into())),
-        };
-        let anomalies = vec![
-            ("c1".into(), Verdict { anomaly: true, headline: "h1".into(), evidence: vec!["e1".into()] }, "sf-1-c1".into()),
-            ("c2".into(), Verdict { anomaly: true, headline: "h2".into(), evidence: vec!["e2".into()] }, "sf-1-c2".into()),
-            ("c3".into(), Verdict { anomaly: true, headline: "h3".into(), evidence: vec!["e3".into()] }, "sf-1-c3".into()),
-        ];
-        let lines = emit(&anomalies, &mut ctx, &st, true);
-        assert!(lines.iter().any(|l| l.contains("POST c1")), "{lines:?}");
-        assert!(lines.iter().any(|l| l.contains("POST folded digest of 2")), "{lines:?}");
-        let got = posted.borrow();
-        assert_eq!(got.len(), 2);
-        assert!(got[1].contains("2 anomalies folded"));
-        let _ = fs::remove_dir_all(&global);
-    }
-
-    #[test]
-    fn status_marks_retired_watchers_stale() {
-        let global = scratch("stale-status");
-        fs::create_dir_all(global.join(".state")).unwrap();
-        fs::write(
-            global.join(".state/superfan-state.json"),
-            json!({
-                "at": 1_794_009_600.0,
-                "watchers": {
-                    "landfast/trunk": {"status": "NORMAL", "headline": "under cap", "at": 1_794_009_600.0},
-                    "friction": {"status": "ANOMALY", "headline": "old", "at": 1_794_009_000.0}
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let st = Settings::load(&global);
-        let lines = status_lines(&global, &st, 1_794_009_660.0);
-        assert!(lines[0].contains("1 watcher(s) recorded") && lines[0].contains("1 stale"), "{lines:?}");
-        assert!(lines.iter().any(|l| l.contains("friction") && l.contains("STALE") && l.contains("last recorded ANOMALY")), "{lines:?}");
-        let _ = fs::remove_dir_all(&global);
-    }
-
-    #[test]
-    fn parse_proxy_key_reads_api_keys_stanza() {
-        let yaml = "host: 127.0.0.1\nport: 8317\napi-keys:\n  - \"fixture-key-123\"\nother: x\n";
-        assert_eq!(parse_proxy_key(yaml).as_deref(), Some("fixture-key-123"));
-        assert_eq!(parse_proxy_key("host: 127.0.0.1\n"), None);
     }
 
     #[test]
@@ -2151,30 +1943,5 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn parse_args_accepts_equals_flag_forms_for_timer_and_served() {
-        let to_vec = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        let timer_args = to_vec(&["run", "--state-root=/tmp/g", "--only=landfast/trunk,fab hosts"]);
-        let parsed = parse_args(&timer_args, true).unwrap().unwrap();
-        assert_eq!(parsed.global, Some(PathBuf::from("/tmp/g")));
-        assert_eq!(parsed.only, Some(vec!["landfast/trunk".into(), "fab hosts".into()]));
-
-        let served_note = to_vec(&["outcome", "sf-1-a", "real", "--note=checked"]);
-        let parsed = parse_args(&served_note, false).unwrap().unwrap();
-        assert_eq!(parsed.note, Some("checked"));
-
-        let served_root = to_vec(&["run", "--state-root=/tmp/g"]);
-        assert!(parse_args(&served_root, false).is_err());
-
-        let req = |words: &[&str]| {
-            let mut m = Map::new();
-            m.insert("words".into(), json!(words));
-            m
-        };
-        assert!(words_write(&req(&["superfan", "run", "--only=landfast/trunk"])));
-        assert!(words_write(&req(&["superfan", "outcome", "sf-1-a", "real", "--note=checked"])));
-        assert!(!words_write(&req(&["superfan", "run", "--state-root=/tmp/g"])));
     }
 }

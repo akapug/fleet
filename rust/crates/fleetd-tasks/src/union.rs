@@ -4,6 +4,7 @@
 //! A read with nothing moved costs one stat per file and returns the published union itself.
 
 use crate::ledger::{Bounds, Fault, Ledger, Row};
+use crate::legacy;
 use crate::record::{s, Record};
 use crate::settings::Settings;
 use fleetd_infra::checkpoint::{self, Cursor};
@@ -487,6 +488,12 @@ pub fn task_row(record: &Row) -> Row {
 pub fn current(rows: &Rows, native: &HashMap<&str, &Row>) -> View {
     let mut merged = BTreeMap::new();
     for (key, row) in &rows.rows {
+        // A copy the native record's close does not win over stands ([`legacy::pick`]), unless continued elsewhere.
+        let own = native.get(key.as_str()).copied();
+        if own.is_some() && !row.get(CONTINUED_AS).is_some_and(truthy) && legacy::pick(own, Some(row)) == legacy::Home::Legacy {
+            merged.insert(key.clone(), Arc::clone(row));
+            continue;
+        }
         let onward = row.get(CONTINUED_AS).and_then(Value::as_str);
         let (successor, link) = match native.get(key.as_str()) {
             Some(n) => (Some(n), key.as_str()),
@@ -677,7 +684,10 @@ impl Union {
         let absent = || format!("{id} is not in {}", ledger.display());
         self.read(paths, bounds)?;
         let _held = self.member(ledger).and_then(|m| m.ledger.as_ref()).ok_or_else(absent)?
-            .lock().map_err(|_| format!("{} is locked by another writer", ledger.display()))?;
+            .lock().map_err(|f| match f {
+                Fault::Busy => format!("{} is locked by another writer", ledger.display()),
+                other => fault(ledger, other),
+            })?;
         self.read(paths, bounds)?;
         let member = self.member(ledger).ok_or_else(absent)?;
         let prev = member.rows.get(id).ok_or_else(absent)?;

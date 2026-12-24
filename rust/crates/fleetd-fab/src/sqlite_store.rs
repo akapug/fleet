@@ -1,23 +1,37 @@
+//! `node_under_holds` (NODE_UNDER_HOLDS_SQL) holds the plain holds under each node's node_holds one, in order
+//! (StoreSnapshot::under_holds). An older fabd never names it, so a revert reads the strictest alone.
+//!
+//! `node_more_bookings` (NODE_MORE_BOOKINGS_SQL) holds the bookings of a node past the first in force and the first displaced,
+//! which stay in node_holds and node_displaced (one row a node each), in the same row shape. An older fabd never names the
+//! table: after a revert it reads and ends a node's first booking only, and the others hold nothing until a fabd that reads
+//! the table opens it again; one whose place was given away meanwhile then waits displaced. Dropping the table ends them.
+//!
 //! `node_probe_refusals` holds only the workers refused by the last definite reachability result. Dispatch starts
 //! before the probe loop. Restore this refusal, not a reading or an administrative down_at. Dropping the table
 //! restores the old startup behavior; as with wall samples, open recreates it empty.
 
 use crate::store::{
-    classify_failure, AttemptRecord, AuditEntry, BookingEndRecord, BookingState, FabStore, Grant, JobRecord, JobState, NodeBooking, NodeHold, NodeRecord, NodeStatus, Principal,
-    PrincipalKey, PrincipalToken, Project, Receipt, Repo, StateLease, StoreSnapshot, WallSample, ATTEMPT_SEQ_KEY,
+    classify_failure, AttemptRecord, AuditEntry, BookingEndRecord, Bookings, BookingState, FabStore, Grant, JobRecord, JobState, NodeBooking, NodeHold, NodeRecord, NodeStatus, Principal,
+    PrincipalKey, PrincipalToken, Project, Receipt, Repo, RoomDelivery, RoomGrant, StateLease, StoreSnapshot, WallSample, ATTEMPT_SEQ_KEY, REVOKED_KEY,
 };
+use crate::rows::{Before, Rows};
 use crate::{now_ms, ErrorCode, FabConfig, FabError, DEFAULT_LOCK_FILE_NAME};
 use fleetd_infra::crypto::{hex_decode_lower, hex_encode, random_bytes, sha256_hex};
 use fleetd_infra::fs::LockGuard;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::Hasher;
 use std::io::ErrorKind;
+use std::ops::Bound;
 use std::path::Path;
 
 pub const FABD_DB_FILE_NAME: &str = "fabd.sqlite3";
+/// The database under a state root.
+pub fn database_in(state_root: &Path) -> std::path::PathBuf { state_root.join(FABD_DB_FILE_NAME) }
 pub fn check_domain(state_root: &Path) -> Result<Value, String> {
-    let path = state_root.join(FABD_DB_FILE_NAME);
+    let path = database_in(state_root);
     let meta = path.symlink_metadata().map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.file_type().is_file() {
         return Err(format!("{} is not a regular file", path.display()));
@@ -49,10 +63,31 @@ pub fn prior_effect_key_for(domain_id: &str, job_id: &str) -> String {
 }
 const SCHEMA_SQL: &str = include_str!("schema16.sql");
 
+/// An additive table (see the module doc): one document per record, by kind and id, in the order they were first written.
+const RECORD_EXTRAS_SQL: &str = "CREATE TABLE IF NOT EXISTS record_extras (
+    kind TEXT NOT NULL, id TEXT NOT NULL, doc TEXT NOT NULL,
+    PRIMARY KEY (kind, id)
+) STRICT";
 const NODE_PROBE_REFUSALS_SQL: &str = "CREATE TABLE IF NOT EXISTS node_probe_refusals (
     executor_id TEXT NOT NULL, node_id TEXT NOT NULL,
     PRIMARY KEY (executor_id, node_id),
     FOREIGN KEY (executor_id, node_id) REFERENCES nodes (executor_id, node_id) ON DELETE CASCADE
+) STRICT";
+/// An additive table (see the module doc): each node's RED hold, a node_holds row with no book.
+const NODE_RED_HOLDS_SQL: &str = "CREATE TABLE IF NOT EXISTS node_red_holds (
+    executor_id TEXT NOT NULL, node_id TEXT NOT NULL, until INTEGER NOT NULL, reason TEXT NOT NULL,
+    PRIMARY KEY (executor_id, node_id)
+) STRICT";
+/// An additive table (see the module doc): the plain holds under a node's node_holds one, strictest first by `place`.
+const NODE_UNDER_HOLDS_SQL: &str = "CREATE TABLE IF NOT EXISTS node_under_holds (
+    executor_id TEXT NOT NULL, node_id TEXT NOT NULL, place INTEGER NOT NULL, until INTEGER NOT NULL, reason TEXT NOT NULL,
+    PRIMARY KEY (executor_id, node_id, place)
+) STRICT";
+/// An additive table (see the module doc): a node's further bookings, each a node_holds row with its book.
+const NODE_MORE_BOOKINGS_SQL: &str = "CREATE TABLE IF NOT EXISTS node_more_bookings (
+    executor_id TEXT NOT NULL, node_id TEXT NOT NULL, seq INTEGER NOT NULL, displaced INTEGER NOT NULL,
+    until INTEGER NOT NULL, reason TEXT NOT NULL, book TEXT NOT NULL,
+    PRIMARY KEY (executor_id, node_id, seq)
 ) STRICT";
 pub const CURRENT_WALL_SAMPLES_TABLE: &str = "current_wall_samples";
 const CURRENT_WALL_SAMPLES_SQL: &str = "CREATE TABLE IF NOT EXISTS current_wall_samples (
@@ -94,10 +129,10 @@ pub const DEFAULT_RECEIPTS_MAX: u64 = 50_000;
 
 /// The two bounds on current_receipts, as the config sets them.
 #[derive(Clone, Copy)]
-struct ReceiptBounds { keep_ms: u64, max: u64 }
+pub(crate) struct ReceiptBounds { pub keep_ms: u64, pub max: u64 }
 
 impl ReceiptBounds {
-    fn of(config: &FabConfig) -> Self {
+    pub fn of(config: &FabConfig) -> Self {
         let read = |key: &str, default: u64| config.extra.get(key).and_then(Value::as_u64).unwrap_or(default);
         Self { keep_ms: read(RECEIPTS_KEEP_DAYS, DEFAULT_RECEIPTS_KEEP_DAYS).saturating_mul(86_400_000), max: read(RECEIPTS_MAX, DEFAULT_RECEIPTS_MAX) }
     }
@@ -169,28 +204,45 @@ fn sha256_raw(bytes: &[u8]) -> Vec<u8> {
     hex_decode_lower(&sha256_hex(bytes)).unwrap_or_default()
 }
 
-/// One node's hold, booking and displaced booking, as `Tx::holds` writes them.
-type NodeRows<'a> = (Option<&'a NodeHold>, Option<&'a NodeBooking>, Option<&'a NodeBooking>);
+/// One node's hold, bookings and displaced bookings, as `Tx::holds` writes them.
+#[derive(Clone, Copy)]
+struct NodeRows<'a> { hold: Option<&'a NodeHold>, bookings: &'a [NodeBooking], displaced: &'a [NodeBooking] }
+
+impl<'a> NodeRows<'a> {
+    /// The booking node_displaced keeps: one a hold took the node from, else one a higher booking displaced.
+    fn under(self) -> Option<&'a NodeBooking> { if self.hold.is_some() { self.bookings.first().or(self.displaced.first()) } else { self.displaced.first() } }
+    /// The bookings neither node_holds nor node_displaced has room for, each with whether it is displaced.
+    fn more(self) -> Vec<(bool, &'a NodeBooking)> {
+        let shown = [self.bookings.first(), self.under()];
+        self.bookings.iter().map(|b| (false, b)).chain(self.displaced.iter().map(|b| (true, b)))
+            .filter(|(_, b)| !shown.iter().flatten().any(|s| std::ptr::eq(*s, *b))).collect()
+    }
+}
 
 use crate::engine::booking_notice::attempt_key;
 
 type PendingEnds = BTreeMap<usize, (i64, Option<Value>)>;
 
+/// The snapshot parts the database rows back, as last written: each commit writes only what differs from these. The jobs and the
+/// attempts, thousands of them, say themselves which records a commit has to look at (crate::rows).
 #[derive(Clone, Default)]
 struct Written {
     principals: BTreeMap<String, Principal>,
     projects: BTreeMap<String, Project>,
     repos: BTreeMap<String, Repo>,
     grants: BTreeMap<String, Grant>,
-    jobs: BTreeMap<String, JobRecord>,
-    attempts: BTreeMap<String, AttemptRecord>,
     nodes: BTreeMap<String, NodeRecord>,
     state_leases: BTreeMap<String, StateLease>,
     holds: BTreeMap<String, NodeHold>,
-    bookings: BTreeMap<String, NodeBooking>,
-    displaced: BTreeMap<String, NodeBooking>,
+    red_holds: BTreeMap<String, NodeHold>,
+    under_holds: BTreeMap<String, Vec<NodeHold>>,
+    bookings: Bookings,
+    displaced: Bookings,
     /// How many of the snapshot's booking ends are rows already (node_book_ends); the rest are written next commit.
     ends: usize,
+    room_grants: Vec<RoomGrant>,
+    /// How many of the snapshot's room operations are written; there are only ever more.
+    room_ops: usize,
     pending_ends: PendingEnds,
     /// The wall samples as current_wall_samples holds them, oldest first.
     walls: Vec<WallSample>,
@@ -200,9 +252,10 @@ impl Written {
     fn of(snap: &StoreSnapshot, pending_ends: PendingEnds) -> Self {
         Self {
             principals: snap.principals.clone(), projects: snap.projects.clone(), repos: snap.repos.clone(),
-            grants: snap.grants.iter().map(|g| (g.id.clone(), g.clone())).collect(), jobs: snap.jobs.clone(),
-            attempts: snap.attempts.clone(), nodes: snap.nodes.clone(), state_leases: snap.state_leases.clone(), holds: snap.node_holds.clone(),
+            grants: snap.grants.iter().map(|g| (g.id.clone(), g.clone())).collect(),
+            nodes: snap.nodes.clone(), state_leases: snap.state_leases.clone(), holds: snap.node_holds.clone(), red_holds: snap.red_holds.clone(), under_holds: snap.under_holds.clone(),
             bookings: snap.bookings.clone(), displaced: snap.displaced_bookings.clone(), ends: snap.booking_ends.len(), pending_ends,
+            room_grants: snap.room_grants.clone(), room_ops: snap.room_ops.len(),
             walls: snap.wall_samples.clone(),
         }
     }
@@ -215,7 +268,6 @@ const EPHEMERAL_JOB_EXTRA_KEYS: &[&str] = &[
     crate::engine::PLACEMENT_MEMORY_KEY,
     "disk_reading",
     "disk_hw",
-    "disk_family_p50_bytes",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,7 +323,7 @@ fn job_write_plan(old: &JobRecord, new: &JobRecord) -> JobWritePlan {
         && extra_eq_ignoring(
             &old.extra,
             &new.extra,
-            &["last_reason", "placement_disk", crate::engine::PLACEMENT_MEMORY_KEY, "disk_reading", "disk_hw", "disk_family_p50_bytes"],
+            &["last_reason", "placement_disk", crate::engine::PLACEMENT_MEMORY_KEY, "disk_reading", "disk_hw"],
         )
     {
         return JobWritePlan::QueueReasonOnly;
@@ -311,7 +363,102 @@ enum Change<'a, V> {
     Gone(&'a V),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The rows this thread's commits have looked at.
+    static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn look(_rows: usize) {
+    #[cfg(test)]
+    LOOKED_AT.with(|n| n.set(n.get() + _rows));
+}
+
+/// What `changes` reads, of the touched records alone: `before` holds each as the last commit left it.
+fn changes_among<'a, V: PartialEq>(before: &'a Before<V>, new: &'a BTreeMap<String, V>) -> Vec<(&'a String, Change<'a, V>)> {
+    look(before.len());
+    let put = before.iter().filter_map(|(k, was)| {
+        let (k, v) = new.get_key_value(k)?;
+        (was.as_ref() != Some(v)).then_some((k, Change::Put(was.as_ref(), v)))
+    });
+    let gone = before.iter().filter_map(|(k, was)| was.as_ref().filter(|_| !new.contains_key(k)).map(|v| (k, Change::Gone(v))));
+    put.chain(gone).collect()
+}
+
+/// How many records of each set a commit re-reads beside the touched ones, the next ones each time.
+const RECHECKED_PER_COMMIT: usize = 8;
+
+/// A digest of every record as last written, which catches a change no writer noted: each commit reads the next few records
+/// against theirs, and all of them when the set itself was replaced or its size does not add up.
+struct Digests {
+    of: BTreeMap<String, u64>,
+    set: u64,
+    next: String,
+}
+
+fn digest<V: Serialize>(record: &V) -> Result<u64, FabError> {
+    struct Sink(std::hash::DefaultHasher);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> { self.0.write(bytes); Ok(bytes.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut sink = Sink(std::hash::DefaultHasher::new());
+    serde_json::to_writer(&mut sink, record)?;
+    Ok(sink.0.finish())
+}
+
+impl Digests {
+    fn of<V: Clone + Serialize>(rows: &mut Rows<V>) -> Result<Self, FabError> {
+        rows.take_before();
+        let of = rows.iter().map(|(k, v)| Ok((k.clone(), digest(v)?))).collect::<Result<_, FabError>>()?;
+        Ok(Self { of, set: rows.id(), next: String::new() })
+    }
+
+    /// The keys whose record changed and no writer noted it.
+    fn unnoted<V: Clone + Serialize>(&mut self, rows: &mut Rows<V>) -> Result<Vec<String>, FabError> {
+        let differs = |key: &String| Ok::<_, FabError>(rows.get(key).map(digest).transpose()? != self.of.get(key).copied());
+        let replaced = rows.id() != self.set;
+        let added = rows.touched().keys().filter(|k| rows.contains_key(*k) && !self.of.contains_key(*k)).count();
+        let gone = rows.touched().keys().filter(|k| !rows.contains_key(*k) && self.of.contains_key(*k)).count();
+        if replaced || self.of.len() + added != rows.len() + gone {
+            look(rows.len());
+            let all: BTreeSet<&String> = self.of.keys().chain(rows.keys()).collect();
+            let mut out = Vec::new();
+            for key in all { if (replaced || !rows.touched().contains_key(key)) && differs(key)? { out.push(key.clone()); } }
+            if replaced { rows.take_before(); }
+            self.set = rows.id();
+            return Ok(out);
+        }
+        let turn: Vec<&String> = self.of.range::<str, _>((Bound::Excluded(self.next.as_str()), Bound::Unbounded)).chain(&self.of)
+            .map(|(k, _)| k).take(RECHECKED_PER_COMMIT.min(self.of.len())).collect();
+        look(turn.len());
+        let mut out = Vec::new();
+        for key in &turn { if !rows.touched().contains_key(*key) && differs(key)? { out.push((*key).clone()); } }
+        let next = turn.last().map(|k| (*k).clone());
+        if let Some(next) = next { self.next = next; }
+        Ok(out)
+    }
+
+    /// Drop records from memory alone, their digests too: no commit reads that as their removal, so their rows stay.
+    fn forget<V: Clone>(&mut self, rows: &mut Rows<V>, gone: impl Fn(&String, &V) -> bool) {
+        rows.forget(|k, v| {
+            let gone = gone(k, v);
+            if gone { self.of.remove(k); }
+            gone
+        });
+    }
+
+    /// Keep the written records' digests.
+    fn written<V: Clone + Serialize>(&mut self, before: &Before<V>, rows: &Rows<V>) -> Result<(), FabError> {
+        for key in before.keys() {
+            match rows.get(key) { Some(v) => self.of.insert(key.clone(), digest(v)?), None => self.of.remove(key) };
+        }
+        Ok(())
+    }
+}
+
 fn changes<'a, V: PartialEq>(old: &'a BTreeMap<String, V>, new: &'a BTreeMap<String, V>) -> Vec<(&'a String, Change<'a, V>)> {
+    look(new.len());
     let mut out = Vec::new();
     for (k, v) in new {
         match old.get(k) {
@@ -334,11 +481,14 @@ pub struct SqliteStore {
     held_instance: String,
     snapshot: StoreSnapshot,
     written: Written,
+    jobs_written: Digests,
+    attempts_written: Digests,
     root: std::path::PathBuf,
     /// current_receipts: its bounds, how many rows it holds, and the receipt the commit under way writes (`commit_receipt`).
     receipt_bounds: ReceiptBounds,
     receipts_held: u64,
     receipt_due: Option<String>,
+    finished: FinishedWindow,
 }
 
 fn connect(path: &Path, create: bool) -> Result<Connection, FabError> {
@@ -379,18 +529,15 @@ impl SqliteStore {
     pub fn initialize(state_root: &Path, domain_name: &str) -> Result<String, FabError> {
         std::fs::create_dir_all(state_root)?;
         let path = state_root.join(FABD_DB_FILE_NAME);
-        if path.symlink_metadata().is_ok() {
-            return Err(refused(format!("{} already holds a domain", path.display())));
-        }
+        let taken = || refused(format!("{} already holds a domain", path.display()));
+        if path.symlink_metadata().is_ok_and(|m| !m.file_type().is_file()) { return Err(taken()); }
         let _lock = take_lock(state_root)?;
         let conn = connect(&path, true)?;
-        let domain = new_id("dom")?;
-        let mut script = String::from("BEGIN;\n");
-        script.push_str(SCHEMA_SQL);
-        script.push_str("\nCOMMIT;");
-        conn.execute_batch(&script).map_err(sql_err("create the fabd schema"))?;
         let ctx = sql_err("seed the fabd domain");
+        if conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| r.get(0)).map_err(&ctx)? { return Err(taken()); }
+        let domain = new_id("dom")?;
         conn.execute_batch("BEGIN IMMEDIATE").map_err(&ctx)?;
+        conn.execute_batch(SCHEMA_SQL).map_err(sql_err("create the fabd schema"))?;
         conn.execute("INSERT INTO authority VALUES (1,?,0,'init','current',?,?,1)", params![domain, PRIOR_SCHEMA_VERSION, PRIOR_STATE_MODEL_FLOOR]).map_err(&ctx)?;
         conn.execute("INSERT INTO commit_counter VALUES (1,0)", []).map_err(&ctx)?;
         conn.execute("INSERT INTO teams VALUES (?,?)", params![new_id("team")?, domain_name]).map_err(&ctx)?;
@@ -440,6 +587,12 @@ impl SqliteStore {
         add_wall_columns(&conn).map_err(&ctx)?;
         conn.execute_batch(CURRENT_RECEIPTS_SQL).map_err(&ctx)?;
         conn.execute_batch(NODE_PROBE_REFUSALS_SQL).map_err(&ctx)?;
+        conn.execute_batch(crate::spec_text::TABLE_SQL).map_err(&ctx)?;
+        conn.execute_batch(RECORD_EXTRAS_SQL).map_err(&ctx)?;
+        conn.execute_batch(NODE_RED_HOLDS_SQL).map_err(&ctx)?;
+        conn.execute_batch(NODE_UNDER_HOLDS_SQL).map_err(&ctx)?;
+        conn.execute_batch(NODE_MORE_BOOKINGS_SQL).map_err(&ctx)?;
+        move_red_rows(&conn).map_err(&ctx)?;
         let receipt_bounds = ReceiptBounds::of(config);
         let receipts = conn.query_row(&format!("SELECT COUNT(*) FROM {CURRENT_RECEIPTS_TABLE}"), [], |r| r.get::<_, i64>(0)).map_err(&ctx)?;
         let receipts_held = receipt_bounds.prune(&conn, u64::try_from(receipts).unwrap_or(0)).map_err(&ctx)?;
@@ -448,10 +601,12 @@ impl SqliteStore {
         snapshot.schema_version = PRIOR_SCHEMA_VERSION as u32;
         snapshot.principals.clear();
         let finished_bytes = config.extra.get("store.finished_jobs_load_bytes").and_then(Value::as_u64).unwrap_or(DEFAULT_FINISHED_JOBS_LOAD_BYTES);
-        let pending_ends = load(&conn, root, &mut snapshot, finished_bytes).map_err(|e| refused(format!("the fab database {} does not read: {e}", db_path.display())))?;
+        let (pending_ends, finished) = load(&conn, root, &mut snapshot, finished_bytes).map_err(|e| refused(format!("the fab database {} does not read: {e}", db_path.display())))?;
+        load_extras(&conn, &mut snapshot).map_err(|e| refused(format!("the record_extras rows of {} do not read: {e}", db_path.display())))?;
         load_walls(&conn, &mut snapshot).map_err(|e| refused(format!("the {CURRENT_WALL_SAMPLES_TABLE} rows of {} do not read: {e}", db_path.display())))?;
         let written = Written::of(&snapshot, pending_ends);
-        Ok(Self { conn, _lock: lock, held_epoch, held_instance, snapshot, written, root: root.clone(), receipt_bounds, receipts_held, receipt_due: None })
+        let (jobs_written, attempts_written) = (Digests::of(&mut snapshot.jobs)?, Digests::of(&mut snapshot.attempts)?);
+        Ok(Self { conn, _lock: lock, held_epoch, held_instance, snapshot, written, jobs_written, attempts_written, root: root.clone(), receipt_bounds, receipts_held, receipt_due: None, finished })
     }
 
     fn check_fence(conn: &Connection, epoch: u64, instance: &str) -> Result<(), FabError> {
@@ -464,26 +619,59 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// One fenced writer transaction on rows the snapshot does not hold, or holds as they read before and after; how many.
+    fn retire(&self, what: &str, delete: impl FnOnce(&Connection) -> rusqlite::Result<usize>) -> Result<u64, FabError> {
+        let conn = &self.conn;
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(sql_err(what))?;
+        let gone = Self::check_fence(conn, self.held_epoch, &self.held_instance)
+            .and_then(|()| delete(conn).map_err(sql_err(what)))
+            .and_then(|gone| conn.execute_batch("COMMIT").map(|()| gone as u64).map_err(sql_err(what)));
+        if gone.is_err() { let _ = conn.execute_batch("ROLLBACK"); }
+        gone
+    }
+
+    /// Note every change to a job or an attempt that went past the notes (Digests), as its rows still read, and say it: a
+    /// row nobody writes is lost at the next restart. Production code has no way to make one but a whole new set.
+    fn note_unnoted(&mut self) -> Result<(), FabError> {
+        let ctx = sql_err("read a row changed without a note");
+        for id in self.jobs_written.unnoted(&mut self.snapshot.jobs)? {
+            eprintln!("fabd: store: job {id} changed and no writer noted it; it is written now");
+            let was = load_job(&self.conn, &self.root, &id).map_err(&ctx)?.and_then(|mut s| s.jobs.remove(&id));
+            self.snapshot.jobs.note(id, was);
+        }
+        for id in self.attempts_written.unnoted(&mut self.snapshot.attempts)? {
+            eprintln!("fabd: store: attempt {id} changed and no writer noted it; it is written now");
+            let job = match self.snapshot.attempts.get(&id) {
+                Some(a) => Some(a.job_id.clone()),
+                None => self.conn.query_row("SELECT job_id FROM attempts WHERE attempt_id=?1", params![id], |r| r.get(0)).optional().map_err(&ctx)?,
+            };
+            let was = job.map(|job| load_job(&self.conn, &self.root, &job).map_err(&ctx)).transpose()?.flatten().and_then(|mut s| s.attempts.remove(&id));
+            self.snapshot.attempts.note(id, was);
+        }
+        Ok(())
+    }
+
     /// Put back every snapshot part a failed write changed, so memory never runs ahead of the database.
-    fn restore(&mut self) {
+    fn restore(&mut self, jobs: Before<JobRecord>, attempts: Before<AttemptRecord>, posts: Before<RoomDelivery>) {
+        self.snapshot.room_deliveries.put_back(posts);
+        self.snapshot.jobs.put_back(jobs);
+        self.snapshot.attempts.put_back(attempts);
         let w = &self.written;
         let s = &mut self.snapshot;
         s.principals = w.principals.clone();
         s.projects = w.projects.clone();
         s.repos = w.repos.clone();
         s.grants = w.grants.values().cloned().collect();
-        if s.jobs != w.jobs {
-            s.jobs = w.jobs.clone();
-        }
-        if s.attempts != w.attempts {
-            s.attempts = w.attempts.clone();
-        }
         s.nodes = w.nodes.clone();
         s.state_leases = w.state_leases.clone();
         s.node_holds = w.holds.clone();
+        s.red_holds = w.red_holds.clone();
+        s.under_holds = w.under_holds.clone();
         s.bookings = w.bookings.clone();
         s.displaced_bookings = w.displaced.clone();
         s.booking_ends.truncate(w.ends);
+        s.room_grants = w.room_grants.clone();
+        s.room_ops.truncate(w.room_ops);
         for (&i, (_, attempt)) in &w.pending_ends {
             s.booking_ends[i].notice = "pending".to_owned();
             if let Some(last) = attempt { s.extra.insert(attempt_key(i), last.clone()); }
@@ -494,10 +682,14 @@ impl SqliteStore {
 }
 
 
-fn load(conn: &Connection, root: &Path, snap: &mut StoreSnapshot, finished_bytes: u64) -> rusqlite::Result<PendingEnds> {
+fn load(conn: &Connection, root: &Path, snap: &mut StoreSnapshot, finished_bytes: u64) -> rusqlite::Result<(PendingEnds, FinishedWindow)> {
+    // A deleted principal's row stays, for the receipts that name it, with no name, key, token or grant left
+    // (Tx::principal): it is nobody, and its id is free to be added again.
     let mut st = conn.prepare(
-        "SELECT p.principal_id, p.display_name, f.fleet, f.name, EXISTS(SELECT 1 FROM domain_admins d WHERE d.principal_id=p.principal_id)
-         FROM principals p LEFT JOIN principal_fleets f ON f.principal_id=p.principal_id",
+        "SELECT p.principal_id, p.display_name, f.fleet, f.name, EXISTS(SELECT 1 FROM domain_admins d WHERE d.principal_id=p.principal_id) AS admin
+         FROM principals p LEFT JOIN principal_fleets f ON f.principal_id=p.principal_id
+         WHERE f.name IS NOT NULL OR admin OR EXISTS(SELECT 1 FROM ssh_keys k WHERE k.principal_id=p.principal_id)
+            OR EXISTS(SELECT 1 FROM credentials c WHERE c.principal_id=p.principal_id) OR EXISTS(SELECT 1 FROM grants g WHERE g.principal_id=p.principal_id)",
     )?;
     let rows = st.query_map([], |r| {
         let (id, display): (String, String) = (r.get(0)?, r.get(1)?);
@@ -574,7 +766,7 @@ fn load(conn: &Connection, root: &Path, snap: &mut StoreSnapshot, finished_bytes
     })? {
         snap.grants.push(row?);
     }
-    let floor = load_jobs(conn, root, snap, finished_bytes)?;
+    let (floor, window) = load_jobs(conn, root, snap, finished_bytes)?;
     load_attempts(conn, snap, floor)?;
     let mut st = conn.prepare("SELECT executor_id, node_id, boot_id, fence, observed_at, down_at, u.node_id IS NOT NULL
         FROM nodes LEFT JOIN node_probe_refusals u USING (executor_id, node_id) ORDER BY executor_id, node_id")?;
@@ -605,7 +797,37 @@ fn load(conn: &Connection, root: &Path, snap: &mut StoreSnapshot, finished_bytes
         snap.state_leases.insert(lease.key.clone(), lease);
     }
     load_holds(conn, snap)?;
-    load_ends(conn, snap)
+    Ok((load_ends(conn, snap)?, window))
+}
+
+/// What `Tx::keep` wrote: the room relay, and what is put back on the records it belongs to. A record with no document reads as its own row alone.
+fn load_extras(conn: &Connection, snap: &mut StoreSnapshot) -> Result<(), String> {
+    let mut st = conn.prepare("SELECT kind, id, doc FROM record_extras ORDER BY rowid").map_err(|e| e.to_string())?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| e.to_string())?;
+    let mut grants: BTreeMap<String, &mut Grant> = snap.grants.iter_mut().map(|g| (g.id.clone(), g)).collect();
+    let mut posts = BTreeMap::<String, RoomDelivery>::new();
+    for row in rows {
+        let (kind, id, doc): (String, String, String) = row.map_err(|e| e.to_string())?;
+        let bad = |e: serde_json::Error| format!("{kind} {id}: {e}");
+        let doc: Value = serde_json::from_str(&doc).map_err(bad)?;
+        let text = |key: &str| doc[key].as_str().unwrap_or_default().to_owned();
+        let created_ms = doc["created_ms"].as_u64().unwrap_or(0);
+        match kind.as_str() {
+            "principal" => if let Some(p) = snap.principals.get_mut(&id) {
+                (p.active, p.created_ms) = (doc["active"] == true, created_ms);
+                if doc["revoked"].is_object() { p.extra.insert(REVOKED_KEY.to_owned(), doc["revoked"].clone()); }
+            },
+            "project" => if let Some(p) = snap.projects.get_mut(&id) { (p.description, p.created_ms) = (text("description"), created_ms); },
+            "repo" => if let Some(r) = snap.repos.get_mut(&id) { (r.default_branch, r.created_ms) = (text("default_branch"), created_ms); },
+            "grant" => if let Some(g) = grants.get_mut(&id) { (g.shared, g.granted_by, g.created_ms) = (doc["shared"] == true, text("granted_by"), created_ms); },
+            "room_grant" => snap.room_grants.push(serde_json::from_value(doc).map_err(bad)?),
+            "room_op" => snap.room_ops.push(serde_json::from_value(doc).map_err(bad)?),
+            "room_post" => { posts.insert(id.clone(), serde_json::from_value(doc).map_err(bad)?); }
+            _ => {}
+        }
+    }
+    snap.room_deliveries = posts.into();
+    Ok(())
 }
 
 const PRIOR_MAINT_PREFIX: &str = "fab-maint/1:";
@@ -637,25 +859,49 @@ fn wall_delta<'a>(was: &[WallSample], now: &'a [WallSample]) -> (usize, &'a [Wal
 
 fn executor_of(host: &str, snap: &StoreSnapshot, w: &Written) -> String {
     let named = |extra: Option<&BTreeMap<String, Value>>| extra.and_then(|x| x.get("executor")).and_then(Value::as_str).map(str::to_owned);
-    [snap.node_holds.get(host).map(|h| &h.extra), snap.bookings.get(host).map(|b| &b.extra), snap.displaced_bookings.get(host).map(|b| &b.extra),
-        w.holds.get(host).map(|h| &h.extra), w.bookings.get(host).map(|b| &b.extra), w.displaced.get(host).map(|b| &b.extra)]
+    let books = |a: &'_ Bookings, b: &'_ Bookings| a.on(host).iter().chain(b.on(host)).find_map(|b| named(Some(&b.extra)));
+    [snap.node_holds.get(host).map(|h| &h.extra), snap.red_holds.get(host).map(|h| &h.extra), snap.under_holds.get(host).and_then(|u| u.first()).map(|h| &h.extra)]
         .into_iter().find_map(named)
+        .or_else(|| books(&snap.bookings, &snap.displaced_bookings))
+        .or_else(|| [w.holds.get(host).map(|h| &h.extra), w.red_holds.get(host).map(|h| &h.extra), w.under_holds.get(host).and_then(|u| u.first()).map(|h| &h.extra)]
+            .into_iter().find_map(named))
+        .or_else(|| books(&w.bookings, &w.displaced))
         .or_else(|| snap.nodes.get(host).and_then(|n| n.executor.clone()))
         .or_else(|| w.nodes.get(host).and_then(|n| n.executor.clone()))
         .unwrap_or_else(|| "local".to_owned())
 }
 
+/// Move each RED hold an older fabd kept as its node's node_holds row to node_red_holds; the booking it kept waiting in
+/// node_displaced goes back to node_holds.
+fn move_red_rows(conn: &Connection) -> rusqlite::Result<()> {
+    let mut st = conn.prepare("SELECT executor_id, node_id, until, reason FROM node_holds WHERE book IS NULL")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (executor, host, until, reason) in rows {
+        if !crate::node_drain::is_red(&stored_hold(&executor, &host, until, reason.clone())) { continue; }
+        let key = params![executor, host];
+        conn.execute("INSERT OR REPLACE INTO node_red_holds (executor_id, node_id, until, reason) VALUES (?,?,?,?)", params![executor, host, until, reason])?;
+        conn.execute("DELETE FROM node_holds WHERE executor_id=? AND node_id=?", key)?;
+        conn.execute("INSERT INTO node_holds (executor_id, node_id, until, reason, book) SELECT executor_id, node_id, until, reason, book FROM node_displaced WHERE executor_id=? AND node_id=?", key)?;
+        conn.execute("DELETE FROM node_displaced WHERE executor_id=? AND node_id=?", key)?;
+    }
+    Ok(())
+}
+
 fn load_holds(conn: &Connection, snap: &mut StoreSnapshot) -> rusqlite::Result<()> {
     let now = secs(now_ms());
-    // A holder name to the one principal it names (None where two fleets use the name).
-    let mut owners: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for p in snap.principals.values() {
-        if let Some(name) = p.extra.get("fleet_name").and_then(Value::as_str) {
-            owners.entry(name.to_owned()).and_modify(|o| *o = None).or_insert_with(|| Some(p.name.clone()));
-        }
+    let mut st = conn.prepare("SELECT executor_id, node_id, until, reason FROM node_red_holds WHERE until>?")?;
+    for row in st.query_map(params![now], |r| Ok(stored_hold(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, r.get(2)?, r.get(3)?)))? {
+        let hold = row?;
+        snap.red_holds.insert(hold.host.clone(), hold);
+    }
+    let mut st = conn.prepare("SELECT executor_id, node_id, until, reason FROM node_under_holds WHERE until>? ORDER BY executor_id, node_id, place")?;
+    for row in st.query_map(params![now], |r| Ok(stored_hold(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, r.get(2)?, r.get(3)?)))? {
+        let hold = row?;
+        snap.under_holds.entry(hold.host.clone()).or_default().push(hold);
     }
     for table in ["node_holds", "node_displaced"] {
-        let mut st = conn.prepare(&format!("SELECT executor_id, node_id, until, reason, book FROM {table} WHERE until>? ORDER BY executor_id, node_id"))?;
+        let mut st = conn.prepare(&format!("SELECT executor_id, node_id, until, reason, book FROM {table} WHERE until>? OR book IS NOT NULL ORDER BY executor_id, node_id"))?;
         let rows = st.query_map(params![now], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?))
         })?;
@@ -664,14 +910,25 @@ fn load_holds(conn: &Connection, snap: &mut StoreSnapshot) -> rusqlite::Result<(
             match book.as_deref().map(serde_json::from_str::<Map<String, Value>>) {
                 Some(Ok(book)) => {
                     let into = if table == "node_holds" || snap.node_holds.contains_key(&host) { &mut snap.bookings } else { &mut snap.displaced_bookings };
-                    into.entry(host.clone()).or_insert_with(|| prior_booking(&executor, &host, until, &reason, book, &owners));
+                    if into.on(&host).is_empty() { into.add(stored_booking(&executor, &host, until, &reason, book, &snap.principals)); }
                 }
                 Some(Err(_)) => {}
                 None => {
-                    snap.node_holds.entry(host.clone()).or_insert_with(|| prior_hold(&executor, &host, until, reason));
+                    snap.node_holds.entry(host.clone()).or_insert_with(|| stored_hold(&executor, &host, until, reason));
                 }
             }
         }
+    }
+    let mut st = conn.prepare("SELECT executor_id, node_id, until, reason, book, displaced FROM node_more_bookings WHERE until>? ORDER BY executor_id, node_id, seq")?;
+    let mut rows = st.query(params![now])?;
+    while let Some(r) = rows.next()? {
+        let (executor, host, until, reason): (String, String, i64, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        let Ok(book) = serde_json::from_str::<Map<String, Value>>(&r.get::<_, String>(4)?) else { continue };
+        let b = stored_booking(&executor, &host, until, &reason, book, &snap.principals);
+        if snap.bookings.on(&host).iter().chain(snap.displaced_bookings.on(&host)).any(|kept| kept.key() == b.key()) { continue; }
+        // An older fabd may have given its place away while it could not read this row.
+        let waits = r.get::<_, bool>(5)? || snap.bookings.refusal(&b, snap.nodes.get(&host), now_ms()).is_some();
+        if waits { snap.displaced_bookings.add(b) } else { snap.bookings.add(b) }
     }
     Ok(())
 }
@@ -698,7 +955,7 @@ fn load_ends(conn: &Connection, snap: &mut StoreSnapshot) -> rusqlite::Result<Pe
     Ok(pending)
 }
 
-fn prior_hold(executor: &str, host: &str, until: i64, reason: String) -> NodeHold {
+fn stored_hold(executor: &str, host: &str, until: i64, reason: String) -> NodeHold {
     let meta = reason.strip_prefix(PRIOR_MAINT_PREFIX).and_then(|doc| serde_json::from_str::<Value>(doc).ok())
         .filter(|m| m.get("holders").is_some_and(Value::is_object) && m.get("asks").is_some_and(Value::is_object));
     let shown = meta.as_ref().and_then(|m| m.get("reason")).and_then(Value::as_str).map_or_else(|| reason.clone(), str::to_owned);
@@ -720,9 +977,21 @@ fn prior_hold(executor: &str, host: &str, until: i64, reason: String) -> NodeHol
     }
 }
 
-fn prior_booking(executor: &str, host: &str, until: i64, reason: &str, mut book: Map<String, Value>, owners: &BTreeMap<String, Option<String>>) -> NodeBooking {
+/// The book key of an owner its holder's name does not lead back to (`named_owner`).
+const OWNER_KEY: &str = "owner";
+
+/// Who a `book` naming only its holder belongs to: the one principal of that fleet name, else the holder's text itself.
+fn named_owner(holder: &str, principals: &BTreeMap<String, Principal>) -> String {
+    let mut named = principals.values().filter(|p| p.extra.get("fleet_name").and_then(Value::as_str) == Some(holder));
+    match (named.next(), named.next()) {
+        (Some(p), None) => p.name.clone(),
+        _ => holder.to_owned(),
+    }
+}
+
+fn stored_booking(executor: &str, host: &str, until: i64, reason: &str, mut book: Map<String, Value>, principals: &BTreeMap<String, Principal>) -> NodeBooking {
     let holder = book.get("holder").and_then(Value::as_str).map(str::to_owned).unwrap_or_default();
-    let owner = owners.get(&holder).cloned().flatten().unwrap_or_else(|| holder.clone());
+    let owner = book.remove(OWNER_KEY).and_then(|o| o.as_str().map(str::to_owned)).unwrap_or_else(|| named_owner(&holder, principals));
     let state = if book.remove("state").as_ref().and_then(Value::as_str) == Some("DRAINING") { BookingState::Draining } else { BookingState::Active };
     let ttl_secs = book.get("hours").and_then(Value::as_f64).map_or(0, |h| (h * 3600.0).round().max(0.0) as u64);
     let created_ms = ms(book.get("at").and_then(Value::as_i64));
@@ -740,11 +1009,14 @@ pub(crate) fn holder_name(who: &str, principals: &BTreeMap<String, Principal>) -
     principals.get(who).and_then(|p| p.extra.get("fleet_name")).and_then(Value::as_str).unwrap_or(who).to_owned()
 }
 
-fn prior_book(b: &NodeBooking, principals: &BTreeMap<String, Principal>) -> (String, Value) {
+fn stored_book(b: &NodeBooking, principals: &BTreeMap<String, Principal>) -> (String, Value) {
     let mut book: Map<String, Value> = b.extra.clone().into_iter().collect();
     book.remove("executor");
     let holder = book.remove("holder").and_then(|h| h.as_str().map(str::to_owned)).unwrap_or_else(|| b.owner.clone());
-    book.insert("holder".to_owned(), json!(holder_name(&holder, principals)));
+    let holder = holder_name(&holder, principals);
+    // A booking made under a seat's name (`--holder`) is that name's, not its principal's, and stays so over a restart.
+    if named_owner(&holder, principals) != b.owner { book.insert(OWNER_KEY.to_owned(), json!(b.owner)); }
+    book.insert("holder".to_owned(), json!(holder));
     let purpose = book.get("purpose").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_owned)
         .unwrap_or_else(|| b.reason.strip_prefix("book: ").unwrap_or(if b.reason == "book" { "" } else { &b.reason }).to_owned());
     book.insert("purpose".to_owned(), json!(purpose));
@@ -762,10 +1034,10 @@ fn prior_book(b: &NodeBooking, principals: &BTreeMap<String, Principal>) -> (Str
     (reason, Value::Object(book))
 }
 
-fn prior_hold_row(h: &NodeHold) -> (String, i64) {
+fn stored_hold_row(h: &NodeHold) -> (String, i64) {
     let until = h.expires_ms.map_or(PRIOR_HOLD_NO_END, secs);
     if let Some(raw) = h.extra.get("prior_reason").and_then(Value::as_str) {
-        if prior_hold("", &h.host, until, raw.to_owned()).reason == h.reason {
+        if stored_hold("", &h.host, until, raw.to_owned()).reason == h.reason {
             return (raw.to_owned(), until);
         }
     }
@@ -807,31 +1079,82 @@ const PRIOR_TERMINAL: &str = "('SUCCEEDED','FAILED','CANCELLED')";
 const PRIOR_UNFINISHED: &str = "('ACCEPTED','DISPATCHED','RUNNING','UNKNOWN','CANCEL_REQUESTED')";
 pub const DEFAULT_FINISHED_JOBS_LOAD_BYTES: u64 = 64 << 20;
 
+/// How long a job stays in memory after it ended, whatever the window's size: the round that ended it, its waiters and a
+/// client that asks what became of it all read it there.
+const FINISHED_STAY_MS: u64 = 3_600_000;
+
+/// The finished jobs in memory, oldest first, each with its spec's bytes: `store.finished_jobs_load_bytes` bounds
+/// what a running store holds as it bounds what an open loads. A job past it reads from its rows
+/// (`job_beyond_snapshot`), as one past the load does.
+struct FinishedWindow {
+    bound: u64,
+    held: u64,
+    jobs: VecDeque<(String, u64)>,
+}
+
+impl FinishedWindow {
+    fn push(&mut self, job: &JobRecord) {
+        let bytes = serde_json::to_vec(job).map_or(0, |spec| spec.len() as u64);
+        self.held = self.held.saturating_add(bytes);
+        self.jobs.push_back((job.job_id.clone(), bytes));
+    }
+
+    /// The jobs to drop at `now`, oldest first: none until the window is a sixteenth past its bound, so the attempts are
+    /// walked once a batch and not once a commit. A job that ran again since it entered enters again when it ends.
+    fn past(&mut self, jobs: &BTreeMap<String, JobRecord>, now: u64) -> BTreeSet<String> {
+        let mut gone = BTreeSet::new();
+        if self.held <= self.bound.saturating_add(self.bound / 16) { return gone; }
+        while self.held > self.bound {
+            let Some((id, bytes)) = self.jobs.front() else { break };
+            if let Some(job) = jobs.get(id).filter(|j| j.state.is_terminal()) {
+                if job.finished_ms.unwrap_or(job.updated_ms).saturating_add(FINISHED_STAY_MS) > now { break; }
+                gone.insert(id.clone());
+            }
+            self.held = self.held.saturating_sub(*bytes);
+            self.jobs.pop_front();
+        }
+        gone
+    }
+}
+
 /// Every unfinished job, and the newest finished ones whose specs fit in `finished_bytes` together.
-/// Returns the `jobs.rowid` floor so `load_attempts` reads the exact same bounded job window.
-fn load_jobs(conn: &Connection, root: &Path, snap: &mut StoreSnapshot, finished_bytes: u64) -> rusqlite::Result<i64> {
+/// Returns the `jobs.rowid` floor so `load_attempts` reads the exact same bounded job window, and that window.
+fn load_jobs(conn: &Connection, root: &Path, snap: &mut StoreSnapshot, finished_bytes: u64) -> rusqlite::Result<(i64, FinishedWindow)> {
     // The oldest finished row that still fits, walking back from the newest: `+j.state` disqualifies
     // `jobs_queue(state)` so SQLite walks `jobs` in `rowid DESC` order and stops at the bound instead
     // of sorting every historical row in a temp B-tree.
     let mut st = conn.prepare(&format!(
-        "SELECT j.rowid, length(s.spec) FROM jobs j JOIN job_specs s ON s.project_id=j.project_id AND s.job_id=j.job_id
-         WHERE +j.state IN {PRIOR_TERMINAL} ORDER BY j.rowid DESC"
+        // A cut spec counts as long as it was (spec_text.rs), so a cut moves no job into the window, nor its kind into
+        // what is learned from it.
+        "SELECT j.rowid, length(s.spec) + CASE WHEN instr(s.spec, CAST('\"{cut}\":' AS BLOB))>0 AND json_valid(CAST(s.spec AS TEXT))
+                THEN COALESCE(json_extract(CAST(s.spec AS TEXT), '$.{cut}'), 0) ELSE 0 END, j.job_id
+         FROM jobs j JOIN job_specs s ON s.project_id=j.project_id AND s.job_id=j.job_id
+         WHERE +j.state IN {PRIOR_TERMINAL} ORDER BY j.rowid DESC", cut = crate::spec_text::CUT_KEY
     ))?;
     let mut walk = st.query([])?;
-    let (mut used, mut floor) = (0u64, i64::MAX);
+    let mut window = FinishedWindow { bound: finished_bytes, held: 0, jobs: VecDeque::new() };
+    let (mut floor, mut cut) = (i64::MAX, false);
     while let Some(r) = walk.next()? {
-        used = used.saturating_add(u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0));
-        if used > finished_bytes {
+        let bytes = u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
+        if window.held.saturating_add(bytes) > finished_bytes {
+            cut = true;
             break;
         }
+        window.held += bytes;
+        window.jobs.push_front((r.get(2)?, bytes));
         floor = r.get(0)?;
     }
     drop(walk);
     let mut st = conn.prepare(&format!(
         "{JOB_SELECT} WHERE j.rowid>=?1 UNION ALL {JOB_SELECT} WHERE j.state IN {PRIOR_UNFINISHED} AND j.rowid<?1"
     ))?;
-    read_job_rows(st.query(params![floor])?, root, snap)?;
-    Ok(floor)
+    read_job_rows(conn, st.query(params![floor])?, root, snap)?;
+    if cut {
+        // Row order is submit order, so the oldest finished job read marks where the held record begins.
+        let oldest = snap.jobs.values().filter(|j| j.state.is_terminal()).map(|j| j.created_ms).min();
+        snap.finished_held_since_ms = Some(oldest.unwrap_or_else(crate::now_ms));
+    }
+    Ok((floor, window))
 }
 
 /// One job row as `read_job_rows` reads it, before its WHERE.
@@ -854,9 +1177,26 @@ const JOB_SELECT: &str = "SELECT j.project_id, j.job_id, j.repo_id, j.state, j.r
          LEFT JOIN job_results r ON r.project_id=j.project_id AND r.job_id=j.job_id
          LEFT JOIN job_queue q ON q.project_id=j.project_id AND q.job_id=j.job_id";
 
-fn read_job_rows(mut rows: rusqlite::Rows<'_>, root: &Path, snap: &mut StoreSnapshot) -> rusqlite::Result<()> {
+/// Put a cut spec's texts back (spec_text.rs): `(was_cut, first_missing_sha)`.
+/// When `first_missing_sha` is `Some(sha)`, that note stayed in place because `job_spec_texts` lacked its row.
+pub fn whole_spec(conn: &Connection, spec: &mut Value) -> rusqlite::Result<(bool, Option<String>)> {
+    let mut failed = Ok(());
+    let mut missing = None;
+    let was_cut = crate::spec_text::restore(spec, |sha| {
+        let got = conn.prepare_cached("SELECT text FROM job_spec_texts WHERE sha256=?1").and_then(|mut st| st.query_row(params![sha], |r| r.get(0)).optional());
+        match got {
+            Ok(Some(text)) => Some(text),
+            Ok(None) => { if missing.is_none() { missing = Some(sha.to_owned()); } None }
+            Err(e) => { failed = Err(e); None }
+        }
+    });
+    failed.map(|()| (was_cut, missing))
+}
+
+fn read_job_rows(conn: &Connection, mut rows: rusqlite::Rows<'_>, root: &Path, snap: &mut StoreSnapshot) -> rusqlite::Result<()> {
     while let Some(r) = rows.next()? {
-        let spec: Value = serde_json::from_slice(&r.get::<_, Vec<u8>>(11)?).unwrap_or(Value::Null);
+        let mut spec: Value = serde_json::from_slice(&r.get::<_, Vec<u8>>(11)?).unwrap_or(Value::Null);
+        whole_spec(conn, &mut spec)?;
         let state = state_of(&r.get::<_, String>(3)?);
         let node: Option<String> = r.get(9)?;
         let exit: Option<i64> = r.get(14)?;
@@ -1121,7 +1461,7 @@ fn load_job(conn: &Connection, root: &Path, job_id: &str) -> rusqlite::Result<Op
     let Some(project) = project else { return Ok(None) };
     let mut snap = StoreSnapshot::new("", 0, String::new());
     let mut st = conn.prepare(&format!("{JOB_SELECT} WHERE j.project_id=?1 AND j.job_id=?2"))?;
-    read_job_rows(st.query(params![project, job_id])?, root, &mut snap)?;
+    read_job_rows(conn, st.query(params![project, job_id])?, root, &mut snap)?;
     let mut st = conn.prepare(&format!("{ATTEMPT_SELECT} WHERE j.project_id=?1 AND j.job_id=?2 ORDER BY 1, 2, 5, 4"))?;
     read_attempt_rows(st.query(params![project, job_id])?, &mut snap)?;
     Ok(Some(snap))
@@ -1268,12 +1608,26 @@ impl Tx<'_> {
         self.conn.execute(sql, args).map_err(|e| FabError::internal(format!("fab store write ({}): {e}", sql.split_whitespace().take(3).collect::<Vec<_>>().join(" "))))
     }
 
+    /// Keep what `kind`'s own table has no column for (record_extras).
+    fn keep(&self, kind: &str, id: &str, doc: &Value) -> Result<(), FabError> {
+        self.exec("INSERT INTO record_extras VALUES (?,?,?) ON CONFLICT(kind, id) DO UPDATE SET doc=excluded.doc", params![kind, id, doc.to_string()])?;
+        Ok(())
+    }
+
+    /// A principal or project that goes takes its document with it, and those of its grants, whose rows go too.
+    fn forget(&self, kind: &str, id: &str) -> Result<(), FabError> {
+        self.exec(&format!("DELETE FROM record_extras WHERE (kind=? AND id=?) OR (kind='grant' AND id IN (SELECT grant_id FROM grants WHERE {kind}_id=?))"),
+            params![kind, id, id])?;
+        Ok(())
+    }
+
     fn principal(&self, change: Change<'_, Principal>) -> Result<(), FabError> {
         let (prev, p) = match change {
             Change::Gone(p) => {
                 if p.domain_admin {
                     return Err(FabError::bad_request(format!("INVALID: a domain admin stays ({})", p.name)));
                 }
+                self.forget("principal", &p.name)?;
                 for table in ["grants", "ssh_keys", "credentials", "principal_fleets"] {
                     self.exec(&format!("DELETE FROM {table} WHERE principal_id=?"), params![p.name])?;
                 }
@@ -1284,6 +1638,7 @@ impl Tx<'_> {
         let display = p.extra.get("display_name").and_then(Value::as_str).unwrap_or(&p.name);
         self.exec("INSERT INTO principals VALUES (?,?) ON CONFLICT(principal_id) DO UPDATE SET display_name=excluded.display_name",
             params![p.name, display])?;
+        self.keep("principal", &p.name, &json!({"active": p.active, "created_ms": p.created_ms, "revoked": p.extra.get(REVOKED_KEY)}))?;
         if let (Some(fleet), Some(name)) = (p.extra.get("fleet").and_then(Value::as_str), p.extra.get("fleet_name").and_then(Value::as_str)) {
             self.exec("INSERT INTO principal_fleets VALUES (?,?,?) ON CONFLICT(principal_id) DO UPDATE SET fleet=excluded.fleet, name=excluded.name",
                 params![p.name, fleet, name])?;
@@ -1323,6 +1678,7 @@ impl Tx<'_> {
     fn project(&self, change: Change<'_, Project>) -> Result<(), FabError> {
         match change {
             Change::Gone(p) => {
+                self.forget("project", &p.name)?;
                 for table in ["grants", "job_queue", "job_results", "source_tips", "project_configs", "agreements", "agreement_signers", "forge_credentials"] {
                     self.exec(&format!("DELETE FROM {table} WHERE project_id=?"), params![p.name])?;
                 }
@@ -1334,6 +1690,7 @@ impl Tx<'_> {
                     "INSERT INTO projects VALUES (?,(SELECT team_id FROM teams LIMIT 1),?) ON CONFLICT(project_id) DO UPDATE SET display_name=excluded.display_name",
                     params![p.name, display],
                 )?;
+                self.keep("project", &p.name, &json!({"description": p.description, "created_ms": p.created_ms}))?;
                 let revision = |x: &Project| x.extra.get(crate::kind_identity::PROJECT_CONFIG_REVISION_KEY).and_then(Value::as_u64);
                 if let (Some(rev), Some(doc)) = (revision(p), p.extra.get(crate::kind_identity::PROJECT_CONFIG_KEY)) {
                     if prev.and_then(revision) != Some(rev) {
@@ -1355,7 +1712,7 @@ impl Tx<'_> {
                 let display = r.extra.get("display_name").and_then(Value::as_str).unwrap_or(&r.name);
                 self.exec("INSERT INTO repos VALUES (?,?,?) ON CONFLICT(project_id, repo_id) DO UPDATE SET display_name=excluded.display_name",
                     params![r.project, r.name, display])?;
-                Ok(())
+                self.keep("repo", &format!("{}/{}", r.project, r.name), &json!({"default_branch": r.default_branch, "created_ms": r.created_ms}))
             }
         }
     }
@@ -1369,6 +1726,9 @@ impl Tx<'_> {
                 let project = g.project.as_deref().ok_or_else(|| FabError::bad_request(format!(
                     "grant {} names no project; fab grants are project-scoped (a domain admin needs none)", g.id
                 )))?;
+                if !self.principals.contains_key(&g.principal) {
+                    return Err(FabError::new(ErrorCode::Forbidden, format!("DENIED: no principal '{}' here to grant to", g.principal)));
+                }
                 let has = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<bool, FabError> {
                     self.conn.query_row(sql, args, |r| r.get(0)).map_err(sql_err("read the grant's project and repo"))
                 };
@@ -1382,6 +1742,7 @@ impl Tx<'_> {
                 }
                 self.exec("INSERT INTO grants VALUES (?,?,?,?,?,1,?)",
                     params![g.id, g.principal, project, g.repo, g.capability, g.revoked.then_some(self.now)])?;
+                self.keep("grant", &g.id, &json!({"shared": g.shared, "granted_by": g.granted_by, "created_ms": g.created_ms}))?;
             }
             Change::Put(Some(_), g) => {
                 self.exec(
@@ -1440,10 +1801,11 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// One node's rows after its hold or bookings changed: the hold in force in node_holds, else the first booking; in node_displaced the booking under a hold, else the one a higher booking displaced (server.py _displace).
     fn holds(&self, host: &str, executor: &str, was: NodeRows<'_>, now: NodeRows<'_>) -> Result<(), FabError> {
-        let in_force = match (now.0, now.1) {
-            (Some(h), _) => Some((prior_hold_row(h), None)),
-            (None, Some(b)) => Some((prior_book(b, self.principals), b.expires_ms)).map(|((reason, book), until)| ((reason, secs(until)), Some(book))),
+        let in_force = match (now.hold, now.bookings.first()) {
+            (Some(h), _) => Some((stored_hold_row(h), None)),
+            (None, Some(b)) => Some((stored_book(b, self.principals), b.expires_ms)).map(|((reason, book), until)| ((reason, secs(until)), Some(book))),
             (None, None) => None,
         };
         match in_force {
@@ -1460,12 +1822,9 @@ impl Tx<'_> {
                 )?;
             }
         }
-        fn under(rows: NodeRows<'_>) -> Option<&NodeBooking> {
-            if rows.0.is_some() { rows.1.or(rows.2) } else { rows.2 }
-        }
-        match under(now) {
+        match now.under() {
             Some(b) => {
-                let (reason, book) = prior_book(b, self.principals);
+                let (reason, book) = stored_book(b, self.principals);
                 self.exec(
                     "INSERT INTO node_displaced (executor_id, node_id, until, reason, book) VALUES (?,?,?,?,?)
                      ON CONFLICT(executor_id, node_id) DO UPDATE SET until=excluded.until, reason=excluded.reason, book=excluded.book
@@ -1473,10 +1832,41 @@ impl Tx<'_> {
                     params![executor, host, secs(b.expires_ms), reason, String::from_utf8_lossy(&canon_encode(&book)).into_owned()],
                 )?;
             }
-            None if under(was).is_some() => {
+            None if was.under().is_some() => {
                 self.exec("DELETE FROM node_displaced WHERE executor_id=? AND node_id=?", params![executor, host])?;
             }
             None => {}
+        }
+        let more = now.more();
+        if was.more() != more {
+            self.exec("DELETE FROM node_more_bookings WHERE executor_id=? AND node_id=?", params![executor, host])?;
+            for (seq, (displaced, b)) in (0i64..).zip(more) {
+                let (reason, book) = stored_book(b, self.principals);
+                self.exec("INSERT INTO node_more_bookings (executor_id, node_id, seq, displaced, until, reason, book) VALUES (?,?,?,?,?,?,?)",
+                    params![executor, host, seq, displaced, secs(b.expires_ms), reason, String::from_utf8_lossy(&canon_encode(&book)).into_owned()])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One node's RED hold after it changed (node_red_holds).
+    fn red_hold(&self, host: &str, executor: &str, now: Option<&NodeHold>) -> Result<(), FabError> {
+        match now {
+            Some(h) => {
+                let (reason, until) = stored_hold_row(h);
+                self.exec("INSERT OR REPLACE INTO node_red_holds (executor_id, node_id, until, reason) VALUES (?,?,?,?)", params![executor, host, until, reason])?;
+            }
+            None => { self.exec("DELETE FROM node_red_holds WHERE executor_id=? AND node_id=?", params![executor, host])?; }
+        }
+        Ok(())
+    }
+
+    /// One node's plain holds under its node_holds one, after they changed (node_under_holds).
+    fn under_holds(&self, host: &str, executor: &str, now: &[NodeHold]) -> Result<(), FabError> {
+        self.exec("DELETE FROM node_under_holds WHERE executor_id=? AND node_id=?", params![executor, host])?;
+        for (place, h) in now.iter().enumerate() {
+            let (reason, until) = stored_hold_row(h);
+            self.exec("INSERT INTO node_under_holds (executor_id, node_id, place, until, reason) VALUES (?,?,?,?,?)", params![executor, host, place as i64, until, reason])?;
         }
         Ok(())
     }
@@ -1969,6 +2359,14 @@ impl FabStore for SqliteStore {
         load_job(&self.conn, &self.root, job_id).map_err(sql_err("read a job beyond the load window"))
     }
 
+    fn jobs_starting(&self, project: &str, start: &str) -> Result<Vec<String>, FabError> {
+        let ctx = sql_err("read the jobs whose id starts so");
+        // An id is hex after job_, and 'g' comes right after 'f': a range of the primary key, never a scan.
+        let mut st = self.conn.prepare("SELECT job_id FROM jobs WHERE project_id=?1 AND job_id>=?2 AND job_id<?2||'g' LIMIT 2").map_err(&ctx)?;
+        let ids = st.query_map(params![project, start], |r| r.get(0)).map_err(&ctx)?.collect::<rusqlite::Result<_>>().map_err(&ctx)?;
+        Ok(ids)
+    }
+
     fn receipt_beyond_snapshot(&self, principal: &str, op: &str, idempotency_key: &str) -> Result<Option<Receipt>, FabError> {
         let ctx = sql_err("read a receipt");
         let row: Option<(String, i64, String)> = self.conn
@@ -1981,6 +2379,42 @@ impl FabStore for SqliteStore {
         Ok(Some(receipt))
     }
 
+    /// The bounds the rows keep, so the process forgets a receipt as soon as its row is gone.
+    fn receipt_window(&self) -> (u64, u64) { (self.receipt_bounds.keep_ms, self.receipt_bounds.max) }
+
+    fn rewrite_specs(&mut self, rows: &[crate::spec_text::Rewrite]) -> Result<u64, FabError> {
+        self.retire("rewrite old specs", |conn| {
+            let mut keep = conn.prepare_cached("INSERT OR IGNORE INTO job_spec_texts (sha256, text) VALUES (?1,?2)")?;
+            let mut put = conn.prepare_cached(&format!("UPDATE job_specs SET spec=?1 WHERE project_id=?2 AND job_id=?3 AND spec=?4
+                AND EXISTS (SELECT 1 FROM jobs j WHERE j.project_id=?2 AND j.job_id=?3 AND j.state IN {PRIOR_TERMINAL})"))?;
+            let mut done = 0;
+            for row in rows {
+                for (sha, text) in &row.texts { keep.execute(params![sha, text])?; }
+                done += put.execute(params![row.now, row.project, row.job, row.was])?;
+            }
+            Ok(done)
+        })
+    }
+
+    fn retire_results(&mut self, jobs: &[(String, String)], before: i64) -> Result<u64, FabError> {
+        self.retire("remove old results", |conn| {
+            let mut st = conn.prepare_cached(&format!("DELETE FROM job_results WHERE project_id=?1 AND job_id=?2 AND finished_at<?3
+                AND EXISTS (SELECT 1 FROM jobs j WHERE j.project_id=?1 AND j.job_id=?2 AND j.state IN {PRIOR_TERMINAL})"))?;
+            let mut gone = 0;
+            for (project, job) in jobs { gone += st.execute(params![project, job, before])?; }
+            Ok(gone)
+        })
+    }
+
+    fn retire_outbox(&mut self, before: i64, through: i64, limit: usize) -> Result<u64, FabError> {
+        self.retire("remove old outbox rows", |conn| {
+            conn.prepare_cached("DELETE FROM audit_outbox WHERE seq<(SELECT MAX(seq) FROM audit_outbox) AND seq IN (SELECT a.seq
+                FROM (SELECT seq, project_id, op_id FROM audit_outbox WHERE seq<=?3 ORDER BY seq) a
+                CROSS JOIN operations o ON o.project_id=a.project_id AND o.op_id=a.op_id WHERE o.created_at<?1 LIMIT ?2)")?
+                .execute(params![before, i64::try_from(limit).unwrap_or(i64::MAX), through])
+        })
+    }
+
     fn commit_receipt(&mut self, lookup: &str) -> Result<(), FabError> {
         self.receipt_due = self.snapshot.receipts.get(lookup).is_some_and(Receipt::lasts).then(|| lookup.to_owned());
         let done = self.commit();
@@ -1989,25 +2423,38 @@ impl FabStore for SqliteStore {
     }
 
     fn commit(&mut self) -> Result<(), FabError> {
-        let grants: BTreeMap<String, Grant> = self.snapshot.grants.iter().map(|g| (g.id.clone(), g.clone())).collect();
+        if let Err(err) = self.note_unnoted() {
+            // What was found may be half noted: the next commit reads every record.
+            (self.jobs_written.set, self.attempts_written.set) = (0, 0);
+            let (jobs, attempts) = (self.snapshot.jobs.take_before(), self.snapshot.attempts.take_before());
+            let posts = self.snapshot.room_deliveries.take_before();
+            self.restore(jobs, attempts, posts);
+            return Err(err);
+        }
+        let posts_before = self.snapshot.room_deliveries.take_before();
+        let (jobs_before, attempts_before) = (self.snapshot.jobs.take_before(), self.snapshot.attempts.take_before());
+        let same_grants = self.snapshot.grants.len() == self.written.grants.len() && self.snapshot.grants.iter().all(|g| self.written.grants.get(&g.id) == Some(g));
+        let grants: Option<BTreeMap<String, Grant>> = (!same_grants).then(|| self.snapshot.grants.iter().map(|g| (g.id.clone(), g.clone())).collect());
         let (snap, w) = (&self.snapshot, &self.written);
         let principals = changes(&w.principals, &snap.principals);
         let projects = changes(&w.projects, &snap.projects);
         let repos = changes(&w.repos, &snap.repos);
-        let grant_changes = changes(&w.grants, &grants);
-        let jobs = changes(&w.jobs, &snap.jobs);
-        let attempts = changes(&w.attempts, &snap.attempts);
+        let grant_changes = grants.as_ref().map(|now| changes(&w.grants, now)).unwrap_or_default();
+        let jobs = changes_among(&jobs_before, &snap.jobs);
+        let attempts = changes_among(&attempts_before, &snap.attempts);
         let nodes = changes(&w.nodes, &snap.nodes);
         let leases = changes(&w.state_leases, &snap.state_leases);
         let hold_hosts: BTreeSet<String> = changes(&w.holds, &snap.node_holds).into_iter().map(|(k, _)| k.clone())
-            .chain(changes(&w.bookings, &snap.bookings).into_iter().map(|(k, _)| k.clone()))
-            .chain(changes(&w.displaced, &snap.displaced_bookings).into_iter().map(|(k, _)| k.clone()))
+            .chain(changes(w.bookings.by_node(), snap.bookings.by_node()).into_iter().map(|(k, _)| k.clone()))
+            .chain(changes(w.displaced.by_node(), snap.displaced_bookings.by_node()).into_iter().map(|(k, _)| k.clone()))
             .collect();
+        let red_hosts: Vec<String> = changes(&w.red_holds, &snap.red_holds).into_iter().map(|(k, _)| k.clone()).collect();
+        let under_hosts: Vec<String> = changes(&w.under_holds, &snap.under_holds).into_iter().map(|(k, _)| k.clone()).collect();
         fn keys<V>(v: &[(&String, Change<'_, V>)]) -> Vec<String> {
             v.iter().map(|(k, _)| (*k).clone()).collect()
         }
         let now = secs(now_ms());
-        let touched = (keys(&principals), keys(&projects), keys(&repos), keys(&grant_changes), keys(&jobs), keys(&attempts), keys(&nodes), keys(&leases));
+        let touched = (keys(&principals), keys(&projects), keys(&repos), keys(&grant_changes), keys(&nodes), keys(&leases));
         let db_jobs: Vec<_> = jobs.into_iter().filter(|(_, c)| match c {
             Change::Put(Some(old), new) => job_write_plan(old, new) != JobWritePlan::Skip,
             _ => true,
@@ -2021,6 +2468,9 @@ impl FabStore for SqliteStore {
                 .then(|| (i, *seq, attempt.clone(), snap.booking_ends[i].notice.clone()))
         }).collect();
         let (walls_gone, walls_new) = wall_delta(&w.walls, &snap.wall_samples);
+        let room_grants: Vec<&RoomGrant> = snap.room_grants.iter().enumerate().filter(|&(i, g)| w.room_grants.get(i) != Some(g)).map(|(_, g)| g).collect();
+        let room_ops = snap.room_ops.get(w.room_ops..).unwrap_or_default();
+        let posts = changes_among(&posts_before, &snap.room_deliveries);
         let receipt = self.receipt_due.as_ref().and_then(|lookup| snap.receipts.get(lookup));
         let mut receipts_held = self.receipts_held;
         if receipt.is_none()
@@ -2033,15 +2483,19 @@ impl FabStore for SqliteStore {
             && db_nodes.is_empty()
             && leases.is_empty()
             && hold_hosts.is_empty()
+            && red_hosts.is_empty()
+            && under_hosts.is_empty()
             && ends.is_empty()
             && notices.is_empty()
             && walls_gone == 0
             && walls_new.is_empty()
+            && room_grants.is_empty()
+            && room_ops.is_empty()
+            && posts.is_empty()
         {
-            let (_, _, _, _, jk, _, nk, _) = touched;
-            sync(&mut self.written.jobs, &self.snapshot.jobs, jk);
+            let (_, _, _, _, nk, _) = touched;
             sync(&mut self.written.nodes, &self.snapshot.nodes, nk);
-            return Ok(());
+            return self.jobs_written.written(&jobs_before, &self.snapshot.jobs);
         }
         let conn = &self.conn;
         let mut cancelled = Vec::new();
@@ -2059,11 +2513,13 @@ impl FabStore for SqliteStore {
             leases.into_iter().try_for_each(|(_, c)| tx.lease(c))?;
             for host in &hold_hosts {
                 let executor = executor_of(host, snap, w);
-                tx.holds(host, &executor, (w.holds.get(host), w.bookings.get(host), w.displaced.get(host)),
-                    (snap.node_holds.get(host), snap.bookings.get(host), snap.displaced_bookings.get(host)))?;
+                tx.holds(host, &executor, NodeRows { hold: w.holds.get(host), bookings: w.bookings.on(host), displaced: w.displaced.on(host) },
+                    NodeRows { hold: snap.node_holds.get(host), bookings: snap.bookings.on(host), displaced: snap.displaced_bookings.on(host) })?;
             }
+            for host in &red_hosts { tx.red_hold(host, &executor_of(host, snap, w), snap.red_holds.get(host))?; }
+            for host in &under_hosts { tx.under_holds(host, &executor_of(host, snap, w), snap.under_holds.get(host).map_or(&[], Vec::as_slice))?; }
             for (offset, end) in ends.iter().enumerate() {
-                let kept = [w.bookings.get(&end.node), w.displaced.get(&end.node), snap.bookings.get(&end.node)].into_iter().flatten()
+                let kept = w.bookings.on(&end.node).iter().chain(w.displaced.on(&end.node)).chain(snap.bookings.on(&end.node))
                     .find(|b| b.book_id() == Some(end.book_id.as_str()) || b.prior_id() == end.book_id);
                 let executor = kept.and_then(|b| b.extra.get("executor")).and_then(Value::as_str)
                     .map_or_else(|| executor_of(&end.node, snap, w), str::to_owned);
@@ -2076,29 +2532,45 @@ impl FabStore for SqliteStore {
                 if n != 1 { return Err(FabError::internal("booking end notice no longer pending")); }
             }
             tx.walls(walls_gone, walls_new)?;
+            for g in room_grants { tx.keep("room_grant", &g.grant_id, &json!(g))?; }
+            for op in room_ops { tx.keep("room_op", &op.op_id, &json!(op))?; }
+            for (op_id, change) in posts {
+                if let Change::Put(_, post) = change { tx.keep("room_post", op_id, &json!(post))?; }
+            }
             if let Some(r) = receipt { receipts_held = tx.keep_receipt(r, self.receipt_bounds, receipts_held)?; }
             conn.execute_batch("COMMIT").map_err(sql_err("commit the writer transaction"))
         })();
         if let Err(err) = written {
             let _ = self.conn.execute_batch("ROLLBACK");
-            self.restore();
+            self.restore(jobs_before, attempts_before, posts_before);
             return Err(err);
         }
         for job in cancelled { self.snapshot.jobs.insert(job.job_id.clone(), job); }
-        let (pk, prk, rk, gk, jk, ak, nk, lk) = touched;
+        self.snapshot.jobs.take_before();
+        self.jobs_written.written(&jobs_before, &self.snapshot.jobs)?;
+        self.attempts_written.written(&attempts_before, &self.snapshot.attempts)?;
+        let ended = |job: Option<&JobRecord>| job.is_some_and(|j| j.state.is_terminal());
+        for (id, was) in &jobs_before {
+            if ended(self.snapshot.jobs.get(id)) && !ended(was.as_ref()) { self.finished.push(&self.snapshot.jobs[id]); }
+        }
+        let (pk, prk, rk, gk, nk, lk) = touched;
         sync(&mut self.written.principals, &self.snapshot.principals, pk);
         sync(&mut self.written.projects, &self.snapshot.projects, prk);
         sync(&mut self.written.repos, &self.snapshot.repos, rk);
-        sync(&mut self.written.grants, &grants, gk);
-        sync(&mut self.written.jobs, &self.snapshot.jobs, jk);
-        sync(&mut self.written.attempts, &self.snapshot.attempts, ak);
+        if let Some(now) = &grants { sync(&mut self.written.grants, now, gk); }
         sync(&mut self.written.nodes, &self.snapshot.nodes, nk);
         sync(&mut self.written.state_leases, &self.snapshot.state_leases, lk);
         let hosts: Vec<String> = hold_hosts.into_iter().collect();
-        sync(&mut self.written.holds, &self.snapshot.node_holds, hosts.clone());
-        sync(&mut self.written.bookings, &self.snapshot.bookings, hosts.clone());
-        sync(&mut self.written.displaced, &self.snapshot.displaced_bookings, hosts);
+        if !hosts.is_empty() {
+            self.written.bookings.clone_from(&self.snapshot.bookings);
+            self.written.displaced.clone_from(&self.snapshot.displaced_bookings);
+        }
+        sync(&mut self.written.holds, &self.snapshot.node_holds, hosts);
+        sync(&mut self.written.red_holds, &self.snapshot.red_holds, red_hosts);
+        sync(&mut self.written.under_holds, &self.snapshot.under_holds, under_hosts);
         self.written.ends = self.snapshot.booking_ends.len();
+        self.written.room_grants.clone_from(&self.snapshot.room_grants);
+        self.written.room_ops = self.snapshot.room_ops.len();
         for (i, seq, attempt, state) in notices {
             if state == "pending" { new_pending.insert(i, (seq, Some(attempt))); }
             else { self.written.pending_ends.remove(&i); }
@@ -2106,6 +2578,14 @@ impl FabStore for SqliteStore {
         self.written.pending_ends.append(&mut new_pending);
         self.written.walls.clone_from(&self.snapshot.wall_samples);
         self.receipts_held = receipts_held;
+        let gone = self.finished.past(&self.snapshot.jobs, now_ms());
+        if !gone.is_empty() {
+            // Jobs leave in the order they ended, so what is still whole begins after the last-submitted one that left.
+            let left = gone.iter().filter_map(|id| self.snapshot.jobs.get(id)).map(|j| j.created_ms.saturating_add(1)).max();
+            self.snapshot.finished_held_since_ms = self.snapshot.finished_held_since_ms.max(left);
+            self.jobs_written.forget(&mut self.snapshot.jobs, |id, _| gone.contains(id));
+            self.attempts_written.forget(&mut self.snapshot.attempts, |_, a| gone.contains(&a.job_id));
+        }
         Ok(())
     }
 
@@ -2140,7 +2620,7 @@ pub fn read_jobs(data_dir: &Path, max_bytes: u64) -> Result<Vec<JobRecord>, Stri
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let mut snap = StoreSnapshot::new("", 0, String::new());
     let _ = load_jobs(&conn, data_dir, &mut snap, max_bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(snap.jobs.into_values().collect())
+    Ok(snap.jobs.into_iter().map(|(_, j)| j).collect())
 }
 
 #[cfg(test)]
@@ -2156,13 +2636,271 @@ mod drain_hold_tests {
             ("prior_reason".to_owned(), json!(crate::node_lifecycle::encode_drain_reason("ram swap", "prn_a", until, "d1797105606679-6fbcd6", "maintain"))),
         ]);
         let hold = NodeHold { host: "n1".to_owned(), holder: "prn_a".to_owned(), reason: "ram swap".to_owned(), created_ms: 1, expires_ms: None, extra };
-        let (reason, until) = prior_hold_row(&hold);
-        let back = prior_hold("nodes", "n1", until, reason);
+        let (reason, until) = stored_hold_row(&hold);
+        let back = stored_hold("nodes", "n1", until, reason);
         assert_eq!(crate::node_drain::gen_of(&back), crate::node_drain::gen_of(&hold), "{back:?}");
         assert_eq!(back.extra.get(crate::node_drain::KIND_KEY), Some(&json!("maintain")));
         assert_eq!((back.holder.as_str(), back.reason.as_str(), back.expires_ms), ("prn_a", "ram swap", None));
-        let plain = prior_hold("nodes", "n1", until, crate::node_lifecycle::encode_maint_reason("bios", "prn_a", "prn_a", until));
+        let plain = stored_hold("nodes", "n1", until, crate::node_lifecycle::encode_maint_reason("bios", "prn_a", "prn_a", until));
         assert_eq!(crate::node_drain::gen_of(&plain), None, "a plain fab maint row reloads without a generation");
+    }
+}
+
+#[cfg(test)]
+mod more_bookings_rows_tests {
+    use super::*;
+
+    const NODE: &str = "n1";
+
+    struct Root(std::path::PathBuf);
+    impl Drop for Root { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    impl Root {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("fabd-bookings-{tag}-{}", hex_encode(&random_bytes::<8>().unwrap())));
+            std::fs::create_dir_all(&dir).unwrap();
+            SqliteStore::initialize(&dir, "d").unwrap();
+            Self(dir)
+        }
+        fn open(&self) -> SqliteStore { SqliteStore::open(&FabConfig::for_dir(&self.0)).unwrap() }
+        fn sql(&self) -> Connection { Connection::open(database_in(&self.0)).unwrap() }
+    }
+
+    fn booking(id: &str, purpose: &str, cores: u64) -> NodeBooking {
+        let at = now_ms() / 1000 * 1000;
+        serde_json::from_value(json!({
+            "host": NODE, "owner": id, "reason": format!("book: {purpose}"), "state": "ACTIVE", "ttl_secs": 7200, "created_ms": at, "active_since_ms": at,
+            "expires_ms": at + 7_200_000, "displaced_jobs": [], "id": id, "holder": id, "purpose": purpose, "cores": cores, "prio": 0, "hours": 2, "start": "now",
+        })).unwrap()
+    }
+
+    fn ids(b: &Bookings) -> Vec<String> { b.on(NODE).iter().map(NodeBooking::key).collect() }
+
+    /// Every booking of a node outlives a restart, under a hold too, and each ends alone in the rows; an older reader of
+    /// node_holds still finds the first.
+    #[test]
+    fn a_nodes_bookings_survive_a_restart_and_end_apart() {
+        let r = Root::new("all");
+        let mut s = r.open();
+        for (id, purpose) in [("b1", "cards=x1"), ("b2", "cards=x2"), ("b3", "cards=x3")] { s.snapshot_mut().bookings.add(booking(id, purpose, 2)); }
+        for id in ["d1", "d2"] { s.snapshot_mut().displaced_bookings.add(booking(id, "cards=x1", 2)); }
+        s.commit().unwrap();
+        let first: String = r.sql().query_row("SELECT book FROM node_holds WHERE node_id=?", [NODE], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&first).unwrap()["id"], "b1");
+        drop(s);
+        let mut s = r.open();
+        assert_eq!((ids(&s.snapshot().bookings), ids(&s.snapshot().displaced_bookings)), (vec!["b1".into(), "b2".into(), "b3".into()], vec!["d1".into(), "d2".into()]));
+        s.snapshot_mut().node_holds.insert(NODE.to_owned(), stored_hold("local", NODE, 4_000_000_000, crate::node_lifecycle::encode_maint_reason("disk swap", "prn_a", "prn_a", 4_000_000_000)));
+        s.commit().unwrap();
+        drop(s);
+        let mut s = r.open();
+        assert!(s.snapshot().node_holds.contains_key(NODE));
+        assert_eq!((ids(&s.snapshot().bookings), ids(&s.snapshot().displaced_bookings)), (vec!["b1".into(), "b2".into(), "b3".into()], vec!["d1".into(), "d2".into()]), "the hold ends none of them");
+        s.snapshot_mut().node_holds.remove(NODE);
+        s.snapshot_mut().bookings.remove(NODE, "b1");
+        s.snapshot_mut().displaced_bookings.remove(NODE, "d2");
+        s.commit().unwrap();
+        drop(s);
+        let mut s = r.open();
+        assert_eq!((ids(&s.snapshot().bookings), ids(&s.snapshot().displaced_bookings)), (vec!["b2".into(), "b3".into()], vec!["d1".into()]));
+        for id in ["b2", "b3"] { s.snapshot_mut().bookings.remove(NODE, id); }
+        s.snapshot_mut().displaced_bookings.remove(NODE, "d1");
+        s.commit().unwrap();
+        let left: i64 = r.sql().query_row("SELECT (SELECT COUNT(*) FROM node_holds) + (SELECT COUNT(*) FROM node_displaced) + (SELECT COUNT(*) FROM node_more_bookings)", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// A revert and back: the older fabd saw the first booking only, ended it and booked a card a further row holds.
+    #[test]
+    fn a_booking_whose_card_an_older_fabd_gave_away_waits_displaced() {
+        let r = Root::new("revert");
+        let mut s = r.open();
+        for (id, purpose) in [("b1", "cards=x1"), ("b2", "cards=x2"), ("b3", "cards=x3")] { s.snapshot_mut().bookings.add(booking(id, purpose, 2)); }
+        s.commit().unwrap();
+        drop(s);
+        let (_, newer) = stored_book(&booking("b9", "cards=x2", 2), &BTreeMap::new());
+        r.sql().execute("UPDATE node_holds SET book=?, reason='book: cards=x2' WHERE node_id=?", params![newer.to_string(), NODE]).unwrap();
+        let s = r.open();
+        assert_eq!((ids(&s.snapshot().bookings), ids(&s.snapshot().displaced_bookings)), (vec!["b9".into(), "b3".into()], vec!["b2".into()]));
+    }
+}
+
+#[cfg(test)]
+mod red_hold_rows_tests {
+    use super::*;
+
+    struct Root(std::path::PathBuf);
+    impl Drop for Root { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+    fn root(tag: &str) -> Root {
+        let dir = std::env::temp_dir().join(format!("fabd-red-hold-{tag}-{}", hex_encode(&random_bytes::<8>().unwrap())));
+        std::fs::create_dir_all(&dir).unwrap();
+        SqliteStore::initialize(&dir, "d").unwrap();
+        Root(dir)
+    }
+
+    fn open(root: &Root) -> SqliteStore { SqliteStore::open(&FabConfig::for_dir(&root.0)).unwrap() }
+
+    /// A fixed end far off, so two readings of one hold are equal.
+    const UNTIL: i64 = 4_000_000_000;
+
+    fn hold(red: bool) -> NodeHold {
+        stored_hold("nodes", "n1", UNTIL, if red {
+            crate::node_lifecycle::encode_drain_reason("node-red: test", "prn_a", UNTIL, "d1-aa", crate::node_drain::RED_KIND)
+        } else {
+            crate::node_lifecycle::encode_maint_reason("desk-play: a game runs", "prn_a", "prn_a", UNTIL)
+        })
+    }
+
+    #[test]
+    fn an_init_killed_before_its_commit_can_be_run_again() {
+        let dir = std::env::temp_dir().join(format!("fabd-half-init-{}", hex_encode(&random_bytes::<8>().unwrap())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = Root(dir);
+        let killed = connect(&root.0.join(FABD_DB_FILE_NAME), true).unwrap();
+        killed.execute_batch(&format!("BEGIN IMMEDIATE;{SCHEMA_SQL}")).unwrap();
+        drop(killed);
+        let domain = SqliteStore::initialize(&root.0, "d").unwrap();
+        assert_eq!(open(&root).snapshot().domain_id, domain);
+        assert!(SqliteStore::initialize(&root.0, "d").unwrap_err().message.contains("already holds a domain"));
+        assert_eq!(open(&root).snapshot().domain_id, domain);
+    }
+
+    #[test]
+    fn a_red_hold_and_a_plain_hold_survive_a_restart_and_end_apart() {
+        let r = root("both");
+        let mut s = open(&r);
+        s.snapshot_mut().red_holds.insert("n1".to_owned(), hold(true));
+        s.snapshot_mut().node_holds.insert("n1".to_owned(), hold(false));
+        s.commit().unwrap();
+        drop(s);
+        let mut s = open(&r);
+        assert_eq!(s.snapshot().red_holds["n1"], hold(true));
+        assert_eq!(s.snapshot().node_holds["n1"], hold(false));
+        s.snapshot_mut().node_holds.remove("n1");
+        s.commit().unwrap();
+        drop(s);
+        let mut s = open(&r);
+        assert!(s.snapshot().red_holds.contains_key("n1") && s.snapshot().node_holds.is_empty(), "the plain hold's end leaves the RED one");
+        s.snapshot_mut().red_holds.remove("n1");
+        s.commit().unwrap();
+        drop(s);
+        assert!(open(&r).snapshot().red_holds.is_empty());
+    }
+
+    /// The holds under a node's own outlive a restart in their order, and one that rose or ended never comes back.
+    #[test]
+    fn the_holds_under_a_nodes_own_survive_a_restart_in_order() {
+        let r = root("under");
+        let named = |reason: &str| NodeHold { reason: reason.to_owned(), ..hold(false) };
+        let mut s = open(&r);
+        s.snapshot_mut().node_holds.insert("n1".to_owned(), hold(false));
+        s.snapshot_mut().under_holds.insert("n1".to_owned(), vec![named("second"), named("third")]);
+        s.commit().unwrap();
+        drop(s);
+        let shown = |s: &SqliteStore| s.snapshot().under_holds.get("n1").map(|u| u.iter().map(|h| crate::node_lifecycle::display_maint_reason(&h.reason).to_string()).collect::<Vec<_>>());
+        let mut s = open(&r);
+        assert_eq!(shown(&s), Some(vec!["second".to_owned(), "third".to_owned()]));
+        crate::node_drain::end(s.snapshot_mut(), "n1", |_| true, 0);
+        s.commit().unwrap();
+        drop(s);
+        let mut s = open(&r);
+        assert_eq!(crate::node_lifecycle::display_maint_reason(&s.snapshot().node_holds["n1"].reason), "second");
+        assert_eq!(shown(&s), Some(vec!["third".to_owned()]));
+        s.snapshot_mut().under_holds.clear();
+        s.commit().unwrap();
+        drop(s);
+        assert_eq!(shown(&open(&r)), None);
+    }
+
+    /// The way down: with the table gone (a revert never reads it) the database opens, reads each node's strictest hold
+    /// from node_holds and makes the table anew, empty.
+    #[test]
+    fn without_the_table_of_holds_under_a_nodes_own_the_strictest_is_still_read() {
+        let r = root("down");
+        let mut s = open(&r);
+        s.snapshot_mut().node_holds.insert("n1".to_owned(), hold(false));
+        s.snapshot_mut().under_holds.insert("n1".to_owned(), vec![NodeHold { reason: "second".to_owned(), ..hold(false) }]);
+        s.commit().unwrap();
+        drop(s);
+        Connection::open(r.0.join("fabd.sqlite3")).unwrap().execute_batch("DROP TABLE node_under_holds").unwrap();
+        let mut s = open(&r);
+        assert_eq!(s.snapshot().node_holds["n1"], hold(false));
+        assert!(s.snapshot().under_holds.is_empty());
+        s.snapshot_mut().node_holds.remove("n1");
+        s.commit().unwrap();
+        drop(s);
+        assert!(open(&r).snapshot().node_holds.is_empty(), "no hold comes back from the dropped table");
+    }
+
+    /// A RED hold an older fabd wrote to node_holds is read as the RED hold it is, and the booking it kept waiting in
+    /// node_displaced is the node's booking again, in node_holds; the row it left never brings the hold back.
+    #[test]
+    fn a_red_row_an_older_fabd_left_in_node_holds_moves_once() {
+        let r = root("older");
+        let red = hold(true);
+        let (reason, until) = stored_hold_row(&red);
+        let conn = Connection::open(r.0.join("fabd.sqlite3")).unwrap();
+        conn.execute("INSERT INTO node_holds VALUES ('nodes','n1',?,?,NULL)", params![until, reason]).unwrap();
+        let book = json!({"id": "bk_1", "holder": "prn_a", "hours": 1.0, "at": UNTIL - 3600, "state": "ACTIVE", "whole": true}).to_string();
+        conn.execute("INSERT INTO node_displaced VALUES ('nodes','n1',?,'a card window',?)", params![until, book]).unwrap();
+        conn.execute("INSERT INTO node_holds VALUES ('nodes','n2',?,?,NULL)", params![UNTIL, crate::node_lifecycle::encode_maint_reason("bios", "prn_a", "prn_a", UNTIL)]).unwrap();
+        let mut s = open(&r);
+        let snap = s.snapshot();
+        assert_eq!(snap.red_holds["n1"], red);
+        assert_eq!(snap.node_holds.keys().collect::<Vec<_>>(), ["n2"], "a plain hold stays where it was");
+        assert_eq!(snap.bookings.on("n1")[0].reason, "a card window");
+        assert!(snap.displaced_bookings.is_empty());
+        let (held, waiting): (i64, i64) = conn.query_row("SELECT (SELECT COUNT(*) FROM node_holds WHERE node_id='n1' AND book IS NOT NULL), (SELECT COUNT(*) FROM node_displaced)", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((held, waiting), (1, 0));
+        s.snapshot_mut().red_holds.remove("n1");
+        s.commit().unwrap();
+        drop(s);
+        assert!(open(&r).snapshot().red_holds.is_empty(), "a returned RED hold stays returned");
+    }
+
+    fn service(root: &Root) -> crate::FabService { crate::FabService::open(FabConfig::for_dir(&root.0)).unwrap() }
+
+    fn ask(svc: &crate::FabService, op: &str, params: Value) -> Value { svc.dispatch("root", op, params).unwrap_or_else(|e| panic!("{op}: {e:?}")) }
+
+    /// Every record of a booking that ran out while no fabd ran: in force, still draining, and displaced.
+    // danger: stuck: a booking that ran out while fabd was down has no end on record, and its holder is never told.
+    #[test]
+    fn a_booking_that_ran_out_while_no_fabd_ran_is_ended_and_told() {
+        let r = root("lapsed");
+        let conn = Connection::open(r.0.join("fabd.sqlite3")).unwrap();
+        let until = secs(now_ms()) - 60;
+        for (table, host, state) in [("node_holds", "n1", "ACTIVE"), ("node_holds", "n2", "DRAINING"), ("node_displaced", "n3", "ACTIVE")] {
+            let book = json!({"id": format!("bk_{host}"), "holder": "seat-a", "hours": 1.0, "at": until - 3600, "state": state, "whole": "all of it"}).to_string();
+            conn.execute(&format!("INSERT INTO {table} VALUES ('nodes',?,?,'book',?)"), params![host, until, book]).unwrap();
+        }
+        let svc = service(&r);
+        svc.engine().tick().unwrap();
+        let mut ended: Vec<String> = svc.store().lock().unwrap().snapshot().booking_ends.iter().map(|e| e.book_id.clone()).collect();
+        ended.sort();
+        assert_eq!(ended, ["bk_n1", "bk_n2", "bk_n3"], "a booking that ran out has its end on record");
+        let left: i64 = conn.query_row("SELECT (SELECT COUNT(*) FROM node_holds)+(SELECT COUNT(*) FROM node_displaced)", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "its row goes with it");
+    }
+
+    // danger: stuck: after a restart a holder can no longer end the booking made under its own name.
+    #[test]
+    fn a_bookings_holder_is_the_same_after_a_restart() {
+        let r = root("holder");
+        let svc = service(&r);
+        ask(&svc, "admin.principal.add", json!({"principal": "prn_a"}));
+        {
+            let store = svc.store();
+            let mut guard = store.lock().unwrap();
+            guard.snapshot_mut().principals.get_mut("prn_a").unwrap().extra.insert("fleet_name".to_owned(), json!("seat-a"));
+            guard.commit().unwrap();
+        }
+        for host in ["n1", "n2"] {
+            ask(&svc, "node.register", json!({"host": host, "total_cores": 8}));
+            ask(&svc, "node.book", json!({"host": host, "action": "set", "hours": 1, "cores": 2, "holder": "seat-a"}));
+        }
+        ask(&svc, "node.book", json!({"host": "n1", "action": "end", "holder": "seat-a"}));
+        drop(svc);
+        ask(&service(&r), "node.book", json!({"host": "n2", "action": "end", "holder": "seat-a"}));
     }
 }
 
@@ -2193,18 +2931,209 @@ mod wall_column_tests {
     }
 }
 
+/// A running fabd and the fabd started after it answer the same (each test asks before and after a reopen).
+#[cfg(test)]
+mod restart_agrees_tests {
+    use super::*;
+    use crate::FabService;
+
+    struct Root(std::path::PathBuf);
+    impl Drop for Root { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+    fn root(tag: &str) -> Root {
+        let dir = std::env::temp_dir().join(format!("fabd-restart-{tag}-{}", hex_encode(&random_bytes::<8>().unwrap())));
+        std::fs::create_dir_all(&dir).unwrap();
+        SqliteStore::initialize(&dir, "d").unwrap();
+        Root(dir)
+    }
+
+    fn open(root: &Root) -> FabService { FabService::open(FabConfig::for_dir(&root.0)).unwrap() }
+
+    fn ask(svc: &FabService, op: &str, params: Value) -> Value { svc.dispatch("root", op, params).unwrap_or_else(|e| panic!("{op}: {e:?}")) }
+
+    // danger: login: a login an admin deleted is back in the list after a restart, and its name cannot be used again.
+    #[test]
+    fn a_deleted_principal_stays_deleted_after_a_restart() {
+        let r = root("deleted");
+        let svc = open(&r);
+        ask(&svc, "admin.principal.add", json!({"principal": "seat-a"}));
+        ask(&svc, "admin.principal.add", json!({"principal": "seat-b"}));
+        ask(&svc, "admin.principal.delete", json!({"principal": "seat-a"}));
+        drop(svc);
+        let svc = open(&r);
+        {
+            let store = svc.store();
+            let guard = store.lock().unwrap();
+            assert!(guard.get_principal("seat-b").is_some(), "a principal with no key, token or grant yet is kept");
+            assert!(guard.get_principal("seat-a").is_none(), "the deleted principal is back");
+        }
+        ask(&svc, "admin.principal.add", json!({"principal": "seat-a"}));
+    }
+
+    /// Principals, projects, repos and grants as they read before a restart and after it.
+    // danger: login: a login an admin switched off is on again after a restart, and nobody is told.
+    #[test]
+    fn what_a_record_says_is_the_same_after_a_restart() {
+        let r = root("said");
+        let svc = open(&r);
+        for name in ["seat-a", "seat-b", "seat-c"] { ask(&svc, "admin.principal.add", json!({"principal": name})); }
+        ask(&svc, "admin.credential.revoke", json!({"principal": "seat-b"}));
+        ask(&svc, "admin.project.add", json!({"project": "p", "description": "the first one"}));
+        ask(&svc, "admin.repo.add", json!({"project": "p", "repo": "r", "default_branch": "trunk"}));
+        ask(&svc, "admin.grant.add", json!({"principal": "seat-a", "project": "p", "capabilities": ["grant.share"]}));
+        let share = |to: &str| svc.dispatch("seat-a", "grant.share", json!({"principal": to, "project": "p", "capability": "job.read"})).unwrap()["grant"]["id"].as_str().unwrap().to_owned();
+        let shared = share("seat-c");
+        ask(&svc, "grant.unshare", json!({"grant_id": share("root")}));
+        let said = |svc: &FabService| {
+            let store = svc.store();
+            let guard = store.lock().unwrap();
+            let s = guard.snapshot();
+            let mut out: Vec<String> = s.principals.values().filter(|p| p.name != "root").map(|p| format!("{} active={} revoked={:?} made={}", p.name, p.active, p.extra.get(REVOKED_KEY), p.created_ms)).collect();
+            out.extend(s.projects.values().map(|p| format!("{} {:?} made={}", p.name, p.description, p.created_ms)));
+            out.extend(s.repos.iter().map(|(id, r)| format!("{id} on {} made={}", r.default_branch, r.created_ms)));
+            out.extend(s.grants.iter().map(|g| format!("{} shared={} by={} revoked={} made={}", g.id, g.shared, g.granted_by, g.revoked, g.created_ms)));
+            out
+        };
+        let before = said(&svc);
+        assert!(before[1].starts_with("seat-b active=false revoked=Some") && before[1].contains("root"), "who revoked it is on it: {}", before[1]);
+        drop(svc);
+        let svc = open(&r);
+        assert_eq!(said(&svc), before);
+        svc.dispatch("seat-a", "grant.unshare", json!({"grant_id": shared})).expect("the one who shared a grant takes it back after a restart");
+        // The id of a principal that went is free again, and its next holder starts afresh.
+        ask(&svc, "admin.principal.delete", json!({"principal": "seat-b"}));
+        ask(&svc, "admin.principal.add", json!({"principal": "seat-b"}));
+        drop(svc);
+        assert!(open(&r).store().lock().unwrap().get_principal("seat-b").unwrap().active);
+    }
+
+    /// A share, a post not drained yet and the key it was sent under; then a post that was drained, and an unshare.
+    // danger: lost-data: a share and the posts not read yet are gone after a restart, and nobody is told.
+    #[test]
+    fn a_shared_room_and_its_posts_are_there_after_a_restart() {
+        let r = root("rooms");
+        let svc = open(&r);
+        ask(&svc, "admin.project.add", json!({"project": "p"}));
+        ask(&svc, "admin.principal.add", json!({"principal": "bob", "fleet": "other"}));
+        ask(&svc, "admin.grant.add", json!({"principal": "root", "project": "p", "capabilities": ["room.share"]}));
+        ask(&svc, "room.share", json!({"project": "p", "room": "yard", "principal": "bob", "key": "share-0001"}));
+        let post = |svc: &FabService, n: u8| svc.dispatch("bob", "room.post", json!({"project": "p", "room": "yard", "text": format!("post {n}"), "key": format!("post-000{n}")})).unwrap();
+        let sent = post(&svc, 1);
+        post(&svc, 2);
+        drop(svc);
+        let svc = open(&r);
+        assert_eq!((&post(&svc, 1)["op"], &post(&svc, 1)["replayed"]), (&sent["op"], &json!(true)), "the key sent again is the post it was");
+        let pull = |svc: &FabService| ask(svc, "room.pull", json!({"project": "p"}))["posts"].as_array().unwrap().clone();
+        let posts = pull(&svc);
+        assert_eq!(posts.iter().map(|p| &p["text"]).collect::<Vec<_>>(), ["post 1", "post 2"], "in the order they were sent");
+        ask(&svc, "room.ack", json!({"project": "p", "post": posts[0]["op"], "payload_hash": posts[0]["payload_hash"], "row_id": "0123456789ab"}));
+        drop(svc);
+        let svc = open(&r);
+        assert_eq!(pull(&svc).len(), 1, "a post acknowledged before the restart is not handed out again");
+        ask(&svc, "room.unshare", json!({"project": "p", "room": "yard", "principal": "bob"}));
+        drop(svc);
+        let again = open(&r).dispatch("bob", "room.post", json!({"project": "p", "room": "yard", "text": "post 3", "key": "post-0003"}));
+        assert!(again.is_err(), "a room no longer shared is shared again: {again:?}");
+    }
+
+    // danger: login: the last admin is switched off, and fabd does not start again without one.
+    #[test]
+    fn the_last_active_domain_admin_stays() {
+        let r = root("last");
+        let svc = open(&r);
+        for op in ["admin.credential.revoke", "admin.domain.admin.remove"] {
+            assert!(svc.dispatch("root", op, json!({"principal": "root"})).is_err(), "{op} took the last admin");
+        }
+        ask(&svc, "admin.principal.add", json!({"principal": "second", "domain_admin": true}));
+        ask(&svc, "admin.credential.revoke", json!({"principal": "root"}));
+        assert!(svc.dispatch("second", "admin.domain.admin.remove", json!({"principal": "second"})).is_err(), "an inactive admin does not count");
+    }
+
+    /// Every write that gives a named principal something: a right, a credential, a seat among the admins, a room.
+    // danger: login: a right given to a deleted login brings it back at the next restart.
+    #[test]
+    fn a_deleted_or_revoked_principal_is_given_nothing() {
+        let r = root("given");
+        let svc = open(&r);
+        for name in ["seat-a", "gone", "out"] { ask(&svc, "admin.principal.add", json!({"principal": name})); }
+        ask(&svc, "admin.project.add", json!({"project": "p"}));
+        ask(&svc, "admin.grant.add", json!({"principal": "seat-a", "project": "p", "capabilities": ["grant.share"]}));
+        ask(&svc, "admin.grant.add", json!({"principal": "root", "project": "p", "capabilities": ["room.share"]}));
+        ask(&svc, "admin.principal.delete", json!({"principal": "gone"}));
+        ask(&svc, "admin.credential.revoke", json!({"principal": "out"}));
+        let mut given = Vec::new();
+        for (n, to) in ["gone", "out"].into_iter().enumerate() {
+            for (actor, op, params) in [
+                ("root", "admin.grant.add", json!({"principal": to, "project": "p", "capability": "job.read"})),
+                ("seat-a", "grant.share", json!({"principal": to, "project": "p", "capability": "job.read"})),
+                ("root", "admin.key.add", json!({"principal": to, "public_key_hex": format!("{n}a").repeat(32)})),
+                ("root", "admin.token.add", json!({"principal": to, "token": format!("a token for {to}")})),
+                ("root", "admin.domain.admin.add", json!({"principal": to})),
+                ("root", "room.share", json!({"project": "p", "room": "yard", "principal": to, "key": format!("share-to-{to}")})),
+                ("root", "room.share", json!({"project": "p", "room": "yard", "principal": "seat-a", "consumer": to, "key": format!("drain-by-{to}")})),
+            ] {
+                if svc.dispatch(actor, op, params.clone()).is_ok() { given.push(format!("{op} {params}")); }
+            }
+        }
+        assert_eq!(given, Vec::<String>::new());
+        drop(svc);
+        assert!(open(&r).store().lock().unwrap().get_principal("gone").is_none(), "the deleted principal is back");
+    }
+
+    /// The store's own word, whatever an op forgot to ask.
+    // danger: login: an op that forgot to ask gives a right to a deleted login, and it is back at the next restart.
+    #[test]
+    fn the_store_takes_no_grant_for_a_principal_that_is_not_there() {
+        let r = root("no-one");
+        let svc = open(&r);
+        ask(&svc, "admin.project.add", json!({"project": "p"}));
+        ask(&svc, "admin.principal.add", json!({"principal": "gone"}));
+        ask(&svc, "admin.principal.delete", json!({"principal": "gone"}));
+        let store = svc.store();
+        let mut guard = store.lock().unwrap();
+        guard.snapshot_mut().grants.push(Grant {
+            id: "gr_1".to_owned(), principal: "gone".to_owned(), capability: "job.read".to_owned(), project: Some("p".to_owned()), repo: None,
+            granted_by: "root".to_owned(), shared: false, revoked: false, created_ms: 1, extra: BTreeMap::new(),
+        });
+        assert!(guard.commit().is_err());
+        assert!(guard.snapshot().grants.is_empty(), "a refused grant is not kept in memory");
+    }
+
+    // danger: login: whoever gets a deleted name next has the rights and rooms of the one before it.
+    #[test]
+    fn a_principal_added_again_has_nothing_the_one_before_it_had() {
+        let r = root("again");
+        let svc = open(&r);
+        ask(&svc, "admin.project.add", json!({"project": "p"}));
+        ask(&svc, "admin.principal.add", json!({"principal": "bob"}));
+        ask(&svc, "admin.grant.add", json!({"principal": "bob", "project": "p", "capability": "job.read"}));
+        ask(&svc, "admin.grant.add", json!({"principal": "root", "project": "p", "capability": "room.share"}));
+        ask(&svc, "room.share", json!({"project": "p", "room": "yard", "principal": "bob", "key": "share-0001"}));
+        ask(&svc, "admin.principal.delete", json!({"principal": "bob"}));
+        ask(&svc, "admin.principal.add", json!({"principal": "bob"}));
+        let has = |svc: &FabService| {
+            let grants = svc.store().lock().unwrap().snapshot().grants.iter().filter(|g| g.principal == "bob" && !g.revoked).count();
+            // The store's lock goes with the line above: the post takes it too.
+            (grants, svc.dispatch("bob", "room.post", json!({"project": "p", "room": "yard", "text": "hello", "key": "post-0001"})).is_ok())
+        };
+        assert_eq!(has(&svc), (0, false), "before a restart");
+        drop(svc);
+        assert_eq!(has(&open(&r)), (0, false), "and after it");
+    }
+}
+
 #[cfg(test)]
 mod perf_cure_tests {
     use super::*;
 
-    struct TempRoot(std::path::PathBuf);
+    pub(super) struct TempRoot(pub(super) std::path::PathBuf);
     impl Drop for TempRoot {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    fn temp_root(tag: &str) -> TempRoot {
+    pub(super) fn temp_root(tag: &str) -> TempRoot {
         let nonce = hex_encode(&random_bytes::<8>().unwrap());
         let dir = std::env::temp_dir().join(format!("fabd-sqlite-perf-{tag}-{nonce}"));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2224,7 +3153,7 @@ mod perf_cure_tests {
         node
     }
 
-    fn seed_store(root: &Path) -> SqliteStore {
+    pub(super) fn seed_store(root: &Path) -> SqliteStore {
         SqliteStore::initialize(root, "perf-domain").unwrap();
         let mut store = SqliteStore::open(&FabConfig::for_dir(root)).unwrap();
         let snap = store.snapshot_mut();
@@ -2240,7 +3169,7 @@ mod perf_cure_tests {
         store
     }
 
-    fn sample_job(id: &str) -> JobRecord {
+    pub(super) fn sample_job(id: &str) -> JobRecord {
         JobRecord {
             job_id: id.to_owned(), project: "prj_demo".to_owned(), repo: "rep_app".to_owned(),
             submitted_by: "root".to_owned(), command: vec!["cargo".to_owned(), "test".to_owned(), "x".repeat(4096)],
@@ -2360,12 +3289,11 @@ mod perf_cure_tests {
         let v1 = data_version(&reader);
         assert!(v1 > v0, "state transition must commit");
 
-        // Watchdog disk_reading / disk_hw / disk_family_p50_bytes updates emit zero SQLite writes.
+        // Watchdog disk_reading / disk_hw updates emit zero SQLite writes.
         {
             let j = store.snapshot_mut().jobs.get_mut("job_1").unwrap();
             j.extra.insert("disk_reading".to_owned(), json!({"attempt": "att_1", "at_ms": 15_000, "room_bytes": 1024}));
             j.extra.insert("disk_hw".to_owned(), json!({"attempt": "att_1", "room": 1024, "total": 2048}));
-            j.extra.insert("disk_family_p50_bytes".to_owned(), json!(4096));
         }
         store.commit().unwrap();
         assert_eq!(data_version(&reader), v1, "disk_reading/disk_hw-only commit wrote to SQLite");
@@ -2472,5 +3400,243 @@ mod perf_cure_tests {
             "attempt_project must search jobs by PK: {proj_plan:?}");
         assert!(!proj_plan.iter().any(|p| p.contains("SCAN jobs") || p.contains("SCAN j")),
             "attempt_project must not scan jobs: {proj_plan:?}");
+    }
+}
+
+/// What a commit looks at, and that what it writes is every change there was.
+#[cfg(test)]
+mod commit_rows_tests {
+    use super::perf_cure_tests::{sample_job, seed_store, temp_root, TempRoot};
+    use super::*;
+
+    /// One commit's work as fabd does it: a job admitted, told why it waits, placed, run, its reading kept, ended; every
+    /// third is cancelled while it runs, every fourth goes back to the queue first.
+    fn step(snap: &mut StoreSnapshot, n: usize) {
+        let (i, id, att) = (n / 6, format!("job_{:03}", n / 6), format!("att_{:03}", n / 6));
+        let at = 20_000 + n as u64 * 1_000;
+        if n.is_multiple_of(6) {
+            snap.jobs.insert(id.clone(), sample_job(&id));
+            return;
+        }
+        let job = snap.jobs.get_mut(&id).unwrap();
+        match n % 6 {
+            1 => { job.extra.insert("last_reason".to_owned(), json!("no node is free")); }
+            2 => {
+                (job.state, job.assigned_host, job.allocated_cores) = (JobState::Running, Some("box-a".to_owned()), 2);
+                (job.current_attempt_id, job.attempt_count, job.revision, job.updated_ms) = (Some(att.clone()), 1, job.revision + 1, at);
+                snap.attempts.insert(att.clone(), AttemptRecord {
+                    attempt_id: att, job_id: id, attempt_num: 1, host: "box-a".to_owned(), cores: 2, state: JobState::Running,
+                    exit_code: None, reason: None, log_path: None, started_ms: at, finished_ms: None, extra: BTreeMap::new(),
+                });
+            }
+            3 => { job.extra.insert("disk_reading".to_owned(), json!({ "at_ms": at })); snap.attempts.get_mut(&att).unwrap().cores = 4; }
+            4 if i.is_multiple_of(3) => {
+                (job.state, job.revision) = (JobState::CancelRequested, job.revision + 1);
+                job.extra.insert("cancel_request".to_owned(), json!({ "actor": "root", "key": format!("cancel-{i}"), "detail": { "was": "RUNNING" } }));
+            }
+            4 if i % 4 == 1 => {
+                (job.state, job.assigned_host, job.current_attempt_id, job.requeue_count) = (JobState::Accepted, None, None, 1);
+                job.revision += 1;
+                snap.attempts.get_mut(&att).unwrap().state = JobState::Unknown;
+            }
+            4 => job.extra.insert("note".to_owned(), json!("still runs")).map_or((), drop),
+            _ => {
+                let state = if i.is_multiple_of(3) { JobState::Cancelled } else if i.is_multiple_of(2) { JobState::Failed } else { JobState::Succeeded };
+                (job.state, job.exit_code, job.finished_ms, job.updated_ms, job.revision) = (state, Some(i as i32 % 2), Some(at), at, job.revision + 1);
+                let a = snap.attempts.get_mut(&att).unwrap();
+                (a.state, a.exit_code, a.finished_ms) = (state, Some(i as i32 % 2), Some(at));
+            }
+        }
+    }
+
+    fn finished(store: &mut SqliteStore, from: usize, to: usize) {
+        for n in from * 6..to * 6 { step(store.snapshot_mut(), n); if matches!(n % 6, 0 | 5) { store.commit().unwrap(); } }
+    }
+
+    fn looked_at(store: &mut SqliteStore, id: &str) -> usize {
+        store.snapshot_mut().jobs.get_mut(id).unwrap().extra.insert("note".to_owned(), json!(now_ms()));
+        LOOKED_AT.with(|n| n.set(0));
+        store.commit().unwrap();
+        LOOKED_AT.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_commit_with_one_changed_row_looks_at_as_many_rows_however_many_jobs_have_finished() {
+        let root = temp_root("rows-looked-at");
+        let mut store = seed_store(&root.0);
+        finished(&mut store, 0, 20);
+        let few = looked_at(&mut store, "job_003");
+        finished(&mut store, 20, 120);
+        let many = looked_at(&mut store, "job_003");
+        assert_eq!(few, many, "rows looked at with 20 finished jobs and with 120");
+    }
+
+    /// The window's bytes are what it counts: a job counted twice pushes others out early, one never counted never leaves.
+    #[test]
+    fn a_job_enters_the_finished_window_once_with_the_commit_that_ends_it() {
+        let root = temp_root("finished-window");
+        let mut store = seed_store(&root.0);
+        let window = |s: &SqliteStore| s.finished.jobs.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        let end = |j: &mut JobRecord| (j.state, j.finished_ms, j.exit_code) = (JobState::Succeeded, Some(now_ms()), Some(0));
+        for id in ["job_a", "job_b"] { store.snapshot_mut().jobs.insert(id.to_owned(), sample_job(id)); }
+        store.commit().unwrap();
+        assert!(window(&store).is_empty(), "a waiting job is not in it");
+        end(store.snapshot_mut().jobs.get_mut("job_a").unwrap());
+        store.commit().unwrap();
+        assert_eq!(window(&store), ["job_a"]);
+        // Another job's commit, then a change to the ended job itself.
+        store.snapshot_mut().jobs.get_mut("job_b").unwrap().extra.insert("note".to_owned(), json!("other"));
+        store.commit().unwrap();
+        store.snapshot_mut().jobs.get_mut("job_a").unwrap().extra.insert("note".to_owned(), json!("late"));
+        store.commit().unwrap();
+        assert_eq!(window(&store), ["job_a"], "an ended job is counted once");
+        let mut born_ended = sample_job("job_c");
+        end(&mut born_ended);
+        store.snapshot_mut().jobs.insert("job_c".to_owned(), born_ended);
+        store.commit().unwrap();
+        assert_eq!(window(&store), ["job_a", "job_c"], "new and ended in one commit");
+    }
+
+    #[test]
+    fn a_change_no_writer_noted_is_found_and_written() {
+        let root = temp_root("unnoted");
+        let mut store = seed_store(&root.0);
+        finished(&mut store, 0, 30);
+        let on_disk = |store: &SqliteStore, id: &str| load_job(&store.conn, &store.root, id).unwrap().unwrap();
+        store.snapshot.jobs.behind_its_back().get_mut("job_017").unwrap().extra.insert("note".to_owned(), json!("silent"));
+        store.snapshot.attempts.behind_its_back().get_mut("att_004").unwrap().cores = 9;
+        // Each commit reads the next few records again, so a full turn has read them all.
+        for _ in 0..30usize.div_ceil(RECHECKED_PER_COMMIT) + 1 { store.commit().unwrap(); }
+        assert_eq!(on_disk(&store, "job_017").jobs["job_017"].extra["note"], "silent");
+        assert_eq!(on_disk(&store, "job_004").attempts["att_004"].cores, 9);
+
+        // A set replaced as a whole carries no notes at all, and one more or fewer record is seen by the count: both at once.
+        let mut jobs = store.snapshot.jobs.clone();
+        jobs.behind_its_back().get_mut("job_002").unwrap().extra.insert("note".to_owned(), json!("replaced"));
+        store.snapshot.jobs = jobs;
+        store.snapshot.attempts.behind_its_back().remove("att_006");
+        store.commit().unwrap();
+        assert_eq!(on_disk(&store, "job_002").jobs["job_002"].extra["note"], "replaced");
+        assert!(!on_disk(&store, "job_006").attempts.contains_key("att_006"), "the row of a removed attempt goes");
+    }
+
+    /// Every row of every table, with what a second run can never repeat (new ids, the hashes over them, now) made even.
+    fn dump(store: &SqliteStore) -> Vec<String> {
+        let (mut ids, now) = (Vec::<String>::new(), secs(now_ms()));
+        let mut even = |text: &str| {
+            text.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_').map(|part| {
+                let word = part.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                let even = if ["op_", "rcpt_", "evt_", "inst_"].iter().any(|p| word.starts_with(p)) {
+                    let at = ids.iter().position(|w| w == word).unwrap_or_else(|| { ids.push(word.to_owned()); ids.len() - 1 });
+                    format!("id{at}")
+                } else if word.parse::<i64>().is_ok_and(|n| (n - now).abs() < 1_000 || (n / 1_000 - now).abs() < 1_000) { "now".to_owned() } else { word.to_owned() };
+                even + &part[word.len()..]
+            }).collect::<String>()
+        };
+        let tables: Vec<String> = store.conn.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        let mut out = Vec::new();
+        for table in tables {
+            let mut st = store.conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let columns: Vec<String> = st.column_names().iter().map(|c| (*c).to_owned()).collect();
+            let mut rows = st.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                let cells: Vec<String> = columns.iter().enumerate().filter(|(_, c)| !matches!(c.as_str(), "event_hash" | "previous_hash")).map(|(i, c)| {
+                    use rusqlite::types::ValueRef;
+                    let cell = match r.get_ref(i).unwrap() {
+                        ValueRef::Text(b) | ValueRef::Blob(b) => std::str::from_utf8(b).map_or_else(|_| hex_encode(b), str::to_owned),
+                        ValueRef::Integer(n) => n.to_string(),
+                        other => format!("{other:?}"),
+                    };
+                    format!("{c}={}", even(&cell))
+                }).collect();
+                out.push(format!("{table}: {}", cells.join(" ")));
+            }
+        }
+        out
+    }
+
+    fn note_by_comparison<V: Clone + PartialEq>(rows: &mut Rows<V>, copy: &BTreeMap<String, V>) {
+        rows.take_before();
+        let keys: BTreeSet<String> = copy.keys().chain(rows.keys()).cloned().collect();
+        for k in keys { if copy.get(&k) != rows.get(&k) { rows.note(k.clone(), copy.get(&k).cloned()); } }
+    }
+
+    /// The same work, once written from the writers' own notes and once from a comparison of every record.
+    #[test]
+    fn the_noted_rows_leave_the_same_database_as_a_comparison_of_every_row() {
+        let (noted, compared) = (temp_root("noted"), temp_root("compared"));
+        drop(seed_store(&noted.0));
+        std::fs::copy(noted.0.join("fabd.sqlite3"), compared.0.join("fabd.sqlite3")).unwrap();
+        let open = |root: &TempRoot| SqliteStore::open(&FabConfig::for_dir(&root.0)).unwrap();
+        let (mut a, mut b) = (open(&noted), open(&compared));
+        let (mut jobs, mut attempts) = (BTreeMap::new(), BTreeMap::new());
+        for n in 0..12 * 6 {
+            step(a.snapshot_mut(), n);
+            a.commit().unwrap();
+            step(b.snapshot_mut(), n);
+            note_by_comparison(&mut b.snapshot.jobs, &jobs);
+            note_by_comparison(&mut b.snapshot.attempts, &attempts);
+            b.commit().unwrap();
+            jobs.clone_from(&b.snapshot.jobs);
+            attempts.clone_from(&b.snapshot.attempts);
+            let (a, b) = (dump(&a), dump(&b));
+            if let Some((x, y)) = a.iter().zip(&b).find(|(x, y)| x != y) { panic!("after step {n}:\n{x}\n{y}"); }
+            assert_eq!(a.len(), b.len(), "after step {n}");
+        }
+        // In memory too, but for the cancels' receipts, whose ids are new each run.
+        let held = |s: &SqliteStore| -> Vec<JobRecord> {
+            s.snapshot.jobs.values().cloned().map(|mut j| { j.extra.remove("cancel_request"); j }).collect()
+        };
+        assert_eq!(held(&a), held(&b));
+    }
+
+    #[test]
+    fn a_commit_that_fails_puts_every_touched_record_back() {
+        let root = temp_root("put-back");
+        let mut store = seed_store(&root.0);
+        finished(&mut store, 0, 5);
+        let was = serde_json::to_string(store.snapshot()).unwrap();
+        store.conn.execute_batch("CREATE TRIGGER no_writes BEFORE UPDATE ON job_specs BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
+        let snap = store.snapshot_mut();
+        snap.jobs.get_mut("job_001").unwrap().extra.insert("note".to_owned(), json!("lost"));
+        snap.attempts.get_mut("att_001").unwrap().cores = 7;
+        snap.jobs.insert("job_new".to_owned(), sample_job("job_new"));
+        snap.attempts.remove("att_002");
+        store.commit().unwrap_err();
+        assert_eq!(serde_json::to_string(store.snapshot()).unwrap(), was);
+        store.conn.execute_batch("DROP TRIGGER no_writes").unwrap();
+        let looked = looked_at(&mut store, "job_003");
+        assert!(looked < 30, "a failed commit leaves no record touched: {looked}");
+    }
+
+    /// The database as a crash leaves it: its file and its log, copied while the store holds them open.
+    fn crashed(root: &Path) -> TempRoot {
+        let copy = temp_root("crashed");
+        for name in ["fabd.sqlite3", "fabd.sqlite3-wal"] { std::fs::copy(root.join(name), copy.0.join(name)).unwrap(); }
+        copy
+    }
+
+    fn reopened(root: &Path) -> String {
+        let store = SqliteStore::open(&FabConfig::for_dir(root)).unwrap();
+        let s = store.snapshot();
+        serde_json::to_string_pretty(&json!([s.jobs, s.attempts, s.projects, s.repos, s.nodes, s.principals])).unwrap()
+    }
+
+    #[test]
+    fn a_crash_between_two_commits_reopens_to_the_last_ones_state_byte_for_byte() {
+        let root = temp_root("crash");
+        let mut store = seed_store(&root.0);
+        for n in 0..8 * 6 {
+            step(store.snapshot_mut(), n);
+            store.commit().unwrap();
+            let committed = reopened(&crashed(&root.0).0);
+            // The next change is made in memory and its commit never runs.
+            step(store.snapshot_mut(), n + 1);
+            assert_eq!(reopened(&crashed(&root.0).0), committed, "after step {n}");
+            assert!(committed.contains(&format!("job_{:03}", n / 6)), "the commit's own job is there");
+            let (jobs, attempts) = (store.snapshot.jobs.take_before(), store.snapshot.attempts.take_before());
+            store.restore(jobs, attempts, Before::new());
+        }
     }
 }

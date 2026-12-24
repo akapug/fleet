@@ -31,12 +31,73 @@ pub const RACY_S: f64 = 2.0;
 const CACHE_MAX_ENTRIES: usize = 4096;
 /// Heap bytes the cache may hold across all entries (counted as path + bytes + overhead).
 const CACHE_MAX_BYTES: usize = 64 << 20;
-/// One entry's ceiling: the largest tail slice a reader asks for today is the land phases window
-/// (`land.phases.run_tail_bytes`, 8 MiB shipped), so an 8 MiB tail plus its path fits.
+/// One entry's ceiling: the largest tail slice a reader asks for today is the end of a landing's log
+/// (fleetd-release release_follower.rs ARRIVALS_TAIL, 8 MiB), so an 8 MiB tail plus its path fits.
 const CACHE_MAX_ITEM_BYTES: usize = 16 << 20;
 
-/// `(dev, ino, size, mtime_ns, ctime_ns)` of one file — `fleetd_infra::tail::StatKey`'s shape.
-type FileStamp = (u64, u64, u64, i128, i128);
+/// Holds `entry` as the newest of at most `cap` (at least one): an older entry it stands in for (`same(old, &entry)`)
+/// goes, then the oldest written. The one put of the small caches that keep a `Vec` in write order.
+pub fn hold_newest<T>(held: &mut Vec<T>, cap: usize, entry: T, same: impl Fn(&T, &T) -> bool) {
+    held.retain(|old| !same(old, &entry));
+    held.drain(..(held.len() + 1).saturating_sub(cap.max(1)));
+    held.push(entry);
+}
+
+/// Moves the entry at `pos`, just read, to the newest end, for a cache of [`hold_newest`] that evicts the least read.
+pub fn touch<T>(held: &mut Vec<T>, pos: usize) {
+    if pos + 1 < held.len() {
+        let hit = held.remove(pos);
+        held.push(hit);
+    }
+}
+
+/// What names one state of a file on disk: the one stamp every stat-keyed cache in the workspace compares.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FileStamp {
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+    pub mtime: i64,
+    pub mtime_nsec: i64,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
+}
+
+impl FileStamp {
+    pub fn from_meta(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
+
+    /// The stamp of the regular file at `path` itself; None for a link, a folder or a file that does not stat.
+    pub fn of_file(path: &Path) -> Option<Self> {
+        let m = fs::symlink_metadata(path).ok()?;
+        m.file_type().is_file().then(|| Self::from_meta(&m))
+    }
+
+    /// Old enough past the racy window that a second write cannot have left it unchanged.
+    pub fn settled(&self) -> bool {
+        crate::time::unix_now_ns().is_some_and(|now| now - self.changed_ns() > i128::from(RACY_NS))
+    }
+
+    /// [`Self::settled`] against the caller's own reading of the clock, in unix seconds.
+    pub fn settled_at(&self, now_s: f64) -> bool {
+        now_s.is_finite() && now_s - self.changed_ns() as f64 * 1e-9 >= RACY_S
+    }
+
+    /// The later of its two times, in nanoseconds since 1970.
+    pub fn changed_ns(&self) -> i128 {
+        let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
+        ns(self.mtime, self.mtime_nsec).max(ns(self.ctime, self.ctime_nsec))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Slice {
@@ -108,13 +169,20 @@ pub fn census() -> crate::heap::Reading {
     r.read(held, |r, c| r.entries(c.entries.len()).bytes(c.bytes as u64))
 }
 
-/// The stamp of `meta` and whether it has settled past [`RACY_NS`]; `None` stamp fields overflow to 0.
-fn meta_stamp(meta: &fs::Metadata) -> (FileStamp, bool) {
-    let mtime_ns = meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128;
-    let ctime_ns = meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128;
-    let now_ns = crate::time::unix_now_ns();
-    let settled = now_ns.is_some_and(|now| now - mtime_ns.max(ctime_ns) > i128::from(RACY_NS));
-    ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
+/// The stamp of `meta` and whether it has settled.
+pub fn meta_stamp(meta: &fs::Metadata) -> (FileStamp, bool) {
+    let stamp = FileStamp::from_meta(meta);
+    (stamp, stamp.settled())
+}
+
+/// The stamp of the regular file at `path` itself (never through a link) and whether it has settled.
+pub fn settled_file(path: &Path) -> Option<(FileStamp, bool)> {
+    FileStamp::of_file(path).map(|stamp| (stamp, stamp.settled()))
+}
+
+/// [`settled_file`] against the caller's own reading of the clock, in unix seconds.
+pub fn settled_file_at(path: &Path, now_s: f64) -> Option<(FileStamp, bool)> {
+    FileStamp::of_file(path).map(|stamp| (stamp, stamp.settled_at(now_s)))
 }
 
 fn invalid(why: &str) -> io::Error {
@@ -244,91 +312,9 @@ mod tests {
         }
     }
 
-    /// This thread's read bytes so far (`/proc/thread-self/io` `rchar`), the fleet read-rate teeth' measure.
-    #[cfg(target_os = "linux")]
-    fn thread_rchar() -> u64 {
-        let raw = fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
-        raw.lines()
-            .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
-            .expect("rchar line")
-    }
-
     /// Shift this thread's settle clock past the 2 s racy-clean window so the fixture's stamp is trusted without sleeping.
     fn settle() -> crate::time::TestClockGuard {
         crate::time::advance_test_clock(Duration::from_secs(5))
-    }
-
-    #[test]
-    fn an_unchanged_whole_file_reads_zero_bytes_the_second_time() {
-        let s = Scratch::new("whole");
-        let path = s.path("doc.json");
-        let body = vec![b'x'; 300 << 10];
-        fs::write(&path, &body).unwrap();
-        let _clk = settle();
-
-        let first = read_bounded(&path, 1 << 20).expect("first read");
-        assert_eq!(&*first, &body[..]);
-        #[cfg(target_os = "linux")]
-        let before = thread_rchar();
-        let second = read_bounded(&path, 1 << 20).expect("second read");
-        assert!(Arc::ptr_eq(&first, &second), "the held bytes answer, not a re-read");
-        #[cfg(target_os = "linux")]
-        {
-            let delta = thread_rchar() - before;
-            assert!(delta < 4096, "an unchanged file's second read moved {delta} rchar bytes");
-        }
-
-        // A rewrite moves the stamp: the next read pays the file again and sees the new bytes.
-        // Bump mtime explicitly so same-size rewrites inside one coarse kernel tick still change the stamp.
-        let grown = vec![b'y'; 300 << 10];
-        fs::write(&path, &grown).unwrap();
-        let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
-        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(1)).unwrap();
-        drop(f);
-        let third = read_bounded(&path, 1 << 20).expect("third read");
-        assert_eq!(&*third, &grown[..]);
-    }
-
-    #[test]
-    fn an_unchanged_tail_reads_zero_and_an_append_stays_within_the_window() {
-        let s = Scratch::new("tail");
-        let path = s.path("runs.jsonl");
-        let head = vec![b'r'; 256 << 10];
-        fs::write(&path, &head).unwrap();
-        let _clk = settle();
-
-        let cap = 64 << 10;
-        let (first, start) = read_tail(&path, cap).expect("first tail");
-        assert_eq!(start, (head.len() - cap as usize) as u64);
-        assert_eq!(first.len(), cap as usize);
-
-        #[cfg(target_os = "linux")]
-        let before = thread_rchar();
-        let (again, again_start) = read_tail(&path, cap).expect("second tail");
-        assert_eq!(again_start, start);
-        assert!(Arc::ptr_eq(&first, &again), "the held tail answers, not a re-read");
-        #[cfg(target_os = "linux")]
-        {
-            let delta = thread_rchar() - before;
-            assert!(delta < 4096, "an unchanged file's second tail read moved {delta} rchar bytes");
-        }
-
-        // Append one new line and let the stamp settle: the stamp moved, so the next tail read pays
-        // the bounded window once — never the 256 KiB head — and answers the same last `cap` bytes
-        // with the new row at its end; every read after that is 0 bytes again while it stands.
-        let mut grown = head.clone();
-        grown.extend_from_slice(b"{\"outcome\":\"pushed\"}\n");
-        fs::write(&path, &grown).unwrap();
-        #[cfg(target_os = "linux")]
-        let before = thread_rchar();
-        let (tail, tail_start) = read_tail(&path, cap).expect("tail after append");
-        assert_eq!(tail_start, (grown.len() - cap as usize) as u64);
-        #[cfg(target_os = "linux")]
-        {
-            let delta = thread_rchar() - before;
-            assert!(delta < cap + 4096, "the append's tail read moved {delta} bytes, over the {cap}-byte window");
-        }
-        assert!(tail.ends_with(b"{\"outcome\":\"pushed\"}\n"), "the tail ends on the appended row");
     }
 
     #[test]

@@ -401,11 +401,14 @@ func TestJobListRunningAsksLiveAndRefusesOtherWords(t *testing.T) {
 func TestResizeFields(t *testing.T) {
 	for _, bad := range [][]string{{}, {"--cores", "0"}, {"--cores", "x"}, {"--wall-min", "0"}, {"--wall-min", "-3"},
 		{"--wall-min", "nan"}, {"--wall-min", "inf"}, {"--wall-min", "x"}, {"--wall-min"}} {
-		if _, err := resizeFields(bad); err == nil {
+		if _, _, err := resizeFields(bad); err == nil {
 			t.Fatalf("resizeFields(%v) accepted", bad)
 		}
 	}
-	got, err := resizeFields([]string{"--wall-min", "180"})
+	if _, rest, err := resizeFields([]string{"--cores", "2", "--nope"}); err == nil || !strings.Contains(fmt.Sprint(err), "--nope") {
+		t.Fatalf("resizeFields with an unknown option = %v %v, want a refusal naming --nope", rest, err)
+	}
+	got, _, err := resizeFields([]string{"--wall-min", "180"})
 	if err != nil || len(got) != 1 || got["wall_ms"] != int64(180*60000) {
 		t.Fatalf("--wall-min 180 = %v, %v", got, err)
 	}

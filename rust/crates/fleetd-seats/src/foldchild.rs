@@ -96,6 +96,10 @@ pub fn answer_for(job: serde_json::Value) -> serde_json::Value {
         Err(why) => return json!({"why": why}),
     };
     let carried = job.get("carried").and_then(serde_json::Value::as_str).map(str::to_owned);
+    let withdrawn_ctx = match crate::foldwithdraw::Ctx::of(&job) {
+        Ok(ctx) => ctx,
+        Err(why) => return json!({"why": why}),
+    };
     let place = crate::foldplace::Place::of(&job);
     let place = match place {
         Ok(place) => place,
@@ -105,7 +109,7 @@ pub fn answer_for(job: serde_json::Value) -> serde_json::Value {
         return json!({"why": format!("REFUSED - {stale}")});
     }
     let draft = place.is_some();
-    let made = match crate::foldprocess::fold_source(std::path::Path::new(path), carried, inputs, new_id, made_at, &knobs, draft) {
+    let made = match crate::foldprocess::fold_source(std::path::Path::new(path), carried, inputs, new_id, made_at, &knobs, draft, withdrawn_ctx.as_ref()) {
         Ok(made) => made,
         Err(crate::foldprocess::Refused::OverBound(over)) => return json!({"why": over.why, "over_bound": over.numbers}),
         Err(crate::foldprocess::Refused::Why(why)) => return json!({"why": why}),
@@ -125,7 +129,8 @@ pub fn answer_for(job: serde_json::Value) -> serde_json::Value {
             let mut report = json!({
                 "records": made.records.len(), "harness_size": made.size.harness_size, "estimate": made.estimate,
                 "threshold": made.size.threshold, "bound": made.size.bound, "violation_count": 0, "written": made.records,
-                "new_session": new_id, "out": out,
+                "new_session": new_id, "out": out, "withheld": made.withheld,
+                "withdrawn": {"count": made.withdrawn.len(), "ids": made.withdrawn.keys().collect::<Vec<_>>()},
             });
             if let Some(w) = &made.window {
                 report["source_tail_bytes"] = json!(w.tail_bytes);

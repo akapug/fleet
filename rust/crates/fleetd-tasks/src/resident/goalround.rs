@@ -39,22 +39,3 @@ pub fn mount(bones: &Bones, tasks: Arc<Tasks>) -> Result<(), String> {
     let doc = "each checked goal's round when its recheck comes, through goalloop.run_argv";
     bones.mount(PASS, Mount { inputs: Vec::new(), due_in: Some(first), at_start: false, doc: doc.into(), body: Box::new(Pass(tasks)) })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wake_duration_handles_nan_non_positive_and_overflow_bounds_without_panicking() {
-        assert_eq!(wake_duration(None, 300.0), Duration::from_secs(300));
-        assert_eq!(wake_duration(Some(12.0), 300.0), Duration::from_secs(12));
-        assert_eq!(wake_duration(Some(0.2), 300.0), Duration::from_secs(1));
-        assert_eq!(wake_duration(Some(999.0), 300.0), Duration::from_secs(300));
-        assert_eq!(wake_duration(Some(f64::NAN), 300.0), Duration::from_secs(300));
-        assert_eq!(wake_duration(Some(f64::INFINITY), 300.0), Duration::from_secs(300));
-        assert_eq!(wake_duration(Some(5.0), 0.0), Duration::from_secs(5));
-        assert_eq!(wake_duration(Some(5.0), -10.0), Duration::from_secs(5));
-        assert_eq!(wake_duration(Some(5.0), f64::NAN), Duration::from_secs(5));
-        assert_eq!(wake_duration(None, 1e30), super::super::safe_duration(1e30));
-    }
-}

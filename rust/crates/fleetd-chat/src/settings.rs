@@ -1,37 +1,11 @@
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const CATALOG: &str = include_str!("settings.json");
 const MEETINGS: &str = include_str!("meetings.json");
-
-const RUNTIME_KEYS: &[(&str, &str, f64, f64, f64, &str)] = &[
-    ("chat.rows_page_bytes", "int", 262_144.0, 4096.0, 16_777_216.0, "default page size in bytes for reading room rows"),
-    ("chat.rows_page_floor_bytes", "int", 4096.0, 512.0, 16_777_216.0, "minimum page size in bytes for reading room rows"),
-    ("chat.rows_rooms_max", "int", 512.0, 1.0, 65_536.0, "maximum number of rooms included in a single rows feed read"),
-    ("chat.lock_poll_ms", "int", 10.0, 1.0, 1000.0, "poll interval in milliseconds when waiting on a room try-lock"),
-    ("chat.wait_poll_ms", "int", 250.0, 1.0, 60_000.0, "poll interval in milliseconds for rechecking the chat wake plane"),
-    ("chat.wait_final_fence_reserve_ms", "int", 1000.0, 1.0, 30_000.0, "time reserved at the end of a bound wait for its fenced final look"),
-    ("chat.wait_rings_max", "int", 4096.0, 1.0, 1_048_576.0, "maximum unrung rings held by the wait plane"),
-    ("chat.wake_marks_max", "int", 4096.0, 1.0, 1_048_576.0, "room files (device, inode) whose restore-marker offset one process keeps (crate::wake::mark); past it every kept offset is dropped and read again. A rotated room leaves its old inode's entry behind, so the count, not the rooms, bounds it"),
-    ("chat.ack_tails_max", "int", 512.0, 1.0, 65_536.0, "rooms whose ack records one process keeps parsed with the offset it read them to (crate::pending::ack_acts); past it the least-recently-used tail is evicted"),
-    ("chat.ack_tails_hold_bytes", "int", 33_554_432.0, 0.0, 1_073_741_824.0, "ack-tail cache heap bytes one process keeps parsed between reads (crate::pending::ack_acts), least recently read dropped first alongside chat.ack_tails_max and idle TTL; an ack file whose parsed heap exceeds it is read without caching"),
-    ("chat.rows_hold_bytes", "int", 33_554_432.0, 0.0, 1_073_741_824.0, "room-log bytes one process keeps parsed between reads (crate::rows::read_checked), least recently read dropped first; a room larger than it is read whole every call"),
-    ("chat.room_summaries_held", "int", 8192.0, 1.0, 1_048_576.0, "rooms whose summary (row count, fault, newest row) one process keeps with the offset it summed each to (crate::rows::summary, used by the console Chat page, Home tile, and fleet chat rooms); past it the least recently read is dropped and summed again whole"),
-    ("chat.rowindex_hold_bytes", "int", 16_777_216.0, 0.0, 1_073_741_824.0, "row-id index bytes one process keeps parsed with the offset it read each idx file to (crate::rowindex); past it every held parse is dropped and read again"),
-    ("chat.wait_pass_read_margin_bytes", "int", 4096.0, 0.0, 1_048_576.0, "the bytes one chat-wait pass may read past what changed (cursor files and a byte of each tail's seam) to stay O(change)"),
-    ("beacons.census_rooms_from_index", "int", 1.0, 0.0, 1.0, "1 reads only the rooms the owed index files a row for the seat in (its names, a broadcast, its DM lane, an owner row in its home), its standing rooms and its pins; 0 falls back to scanning every recent room for every seat and session"),
-    ("fleetd.max_response_bytes", "int", 16_777_216.0, 512.0, 16_777_216.0, "the front's maximum response size in bytes, which a read fits its lines inside"),
-];
-
-const RUNTIME_CHOICES: &[(&str, &str, &[&str], &str)] = &[(
-    "fleetd.identity_enforcement",
-    "report",
-    &["off", "report", "on"],
-    "fleetd.identity_enforcement: off and report answer another seat's lane, on refuses it",
-)];
 
 fn catalog() -> &'static Map<String, Value> {
     static PARSED: OnceLock<Map<String, Value>> = OnceLock::new();
@@ -40,15 +14,14 @@ fn catalog() -> &'static Map<String, Value> {
         let mut keys = doc.get("keys").and_then(Value::as_object).cloned().expect("the catalog holds keys");
         let meetings: Value = serde_json::from_str(MEETINGS).expect("meetings settings catalog is valid JSON");
         keys.extend(meetings.get("keys").and_then(Value::as_object).cloned().expect("the meetings catalog holds keys"));
-        for (key, kind, default, min, max, why) in RUNTIME_KEYS {
-            let def = if *kind == "int" { json!(*default as i64) } else { json!(*default) };
-            keys.insert((*key).to_string(), json!({"type": kind, "default": def, "min": min, "max": max, "doc": why}));
-        }
-        for (key, default, choices, why) in RUNTIME_CHOICES {
-            keys.insert((*key).to_string(), json!({"type": "choice", "default": default, "choices": choices, "doc": why}));
-        }
         keys
     })
+}
+
+/// A number's shipped default, for a holder made before any state root is known.
+pub(crate) fn shipped_usize(key: &str) -> usize {
+    let row = catalog().get(key).unwrap_or_else(|| panic!("duty 9 reads {key}, which no catalog defines"));
+    row.get("default").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0)
 }
 
 /// State roots whose parsed overrides one process keeps: one in a duty, one per scratch root in a test run. A bound on
@@ -140,6 +113,12 @@ impl Settings {
     /// The override of a key another product's catalog owns (as `secret_guard.patterns`, fab's), unchecked here: the
     /// reader that uses it validates it and keeps its own default when it does not.
     pub fn foreign(&self, key: &str) -> Option<Value> { self.overrides().get(key).cloned() }
+
+    /// The rows of `seats.role_traits`, which the seats duty resolves (fleetd-seats `role_trait_rows`): what each role does.
+    pub fn role_traits(&self) -> Vec<String> {
+        let root = self.file.parent().unwrap_or(Path::new("."));
+        fleetd_seats::duty::role_trait_rows(fleetd_infra::fs::effective_settings_root(root))
+    }
 
     pub fn words(&self, key: &str) -> Vec<String> {
         self.value(key)

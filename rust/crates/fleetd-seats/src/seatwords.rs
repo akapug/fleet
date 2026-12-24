@@ -1,5 +1,6 @@
 
 use fleetd_infra::duty::{Call, CliAnswer};
+use fleetd_infra::role_traits;
 use serde_json::{Map, Value};
 use std::path::Path;
 
@@ -60,7 +61,7 @@ pub fn not_a_verb(word: &str, usage: &str) -> Option<CliAnswer> {
 
 pub const BOOT_BRIEF_USAGE: &str = "usage: fleet seat boot-brief [--rearm]";
 
-pub const CALLER_ENV: [&str; 2] = ["FLEET_SEAT_ROLE", "FLEET_CHAT_ROOM"];
+pub const CALLER_ENV: [&str; 1] = ["FLEET_CHAT_ROOM"];
 
 pub const SCRUB_ENV: [&str; 1] = ["LD_LIBRARY_PATH"];
 
@@ -134,10 +135,42 @@ pub fn registered_family<'a>(seat: &str, record: &'a Map<String, Value>) -> Opti
     names_a_family(seat, family).then_some(family)
 }
 
+/// The family whose eyes a seat reads with, for a cross-family read: `claude` when the register names a Claude model as the one that answers (`upstream_model`, else `model`), whatever program or key serves it, else its [`registered_family`].
+pub fn reading_family<'a>(seat: &str, record: &'a Map<String, Value>) -> Option<&'a str> {
+    let model = ["upstream_model", "model"].iter().find_map(|k| record.get(*k)?.as_str().map(str::trim).filter(|m| !m.is_empty()));
+    if model.is_some_and(|m| m.to_ascii_lowercase().rsplit('/').next().is_some_and(|m| m.starts_with("claude"))) {
+        return Some("claude");
+    }
+    registered_family(seat, record)
+}
+
 /// A word that names a family for `seat`: a family word, not `unknown`, and not the seat's own name. The one rule
 /// [`registered_family`] reads a record by and `fleet seat add --family` admits a word by.
 pub(crate) fn names_a_family(seat: &str, family: &str) -> bool {
     family_word(family) && family != UNKNOWN_WORD && !family.eq_ignore_ascii_case(seat)
+}
+
+/// Whether a seat of state `state` can hold work now: what a standing rest says, else the state itself.
+pub struct Availability {
+    /// The one word `fleet seat availability` prints first, and every page that asks who is down reads.
+    pub word: String,
+    pub rest: Option<String>,
+    /// The rest is one for pace, which says the seat answers asks.
+    pub answers: bool,
+    pub rest_unreadable: Option<String>,
+}
+
+/// The reading behind `fleet seat availability`, over a state the caller already classified.
+pub fn availability(global_dir: &Path, seat: &str, state: &str, now: f64) -> Availability {
+    let (rest, answers, rest_unreadable) = match crate::lifecycle::read_rest(global_dir, seat) {
+        crate::lifecycle::RestReading::Read(Some(rec)) if !crate::wake::rest::over(&rec, now) => {
+            (Some(crate::wake::rest::phrase_named(&rec, &crate::wake::rest::owner_names(global_dir))), crate::wake::rest::answers_words(&rec), None)
+        }
+        crate::lifecycle::RestReading::Read(_) => (None, None, None),
+        crate::lifecycle::RestReading::Unreadable(why) => (None, None, Some(why)),
+    };
+    let word = answers.clone().unwrap_or_else(|| if rest.is_some() { "RESTING".to_owned() } else { state.to_owned() });
+    Availability { word, rest, answers: answers.is_some(), rest_unreadable }
 }
 
 /// UNKNOWN is a reading, never a blank: a seat of no family answers [`UNKNOWN_WORD`], and a seat of no recorded model
@@ -348,32 +381,50 @@ pub struct WaiterProof {
     pub verdict: String,
 }
 
+/// The beacon a seat arms itself, as its harness makes the call; None for a pane-woken seat, which arms none.
+fn seat_arm(seat: &str, record: &Map<String, Value>, setting: &dyn Fn(&str) -> Option<Value>) -> Option<crate::wake::waiters::Arm> {
+    if crate::recipe::hookless(record.get("harness").and_then(Value::as_str).unwrap_or(""), Some(record)) { return None; }
+    let names = crate::recipe::arm_names(record);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    Some(crate::wake::waiters::beacon_arm(&names, seat, setting))
+}
+
+/// The `{beacon}` sentence of a start's first turn: the old process took its waiter with it, and a seat that must first
+/// find out how to arm is deaf until it has.
+pub(crate) fn beacon_step(seat: &str, record: &Map<String, Value>, setting: &dyn Fn(&str) -> Option<Value>) -> String {
+    match seat_arm(&shell_quote(seat), record, setting) {
+        Some(arm) if arm.warm => format!("First make this call, it arms your inbox beacon: {}.", arm.call),
+        Some(arm) => format!("First arm your inbox beacon: run `{}` with your native background tool, and again each time it ends.", arm.command),
+        None => "Arm no inbox beacon: fleet wakes you through your pane.".to_owned(),
+    }
+}
+
 pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
     let setting = |k: &str| (inp.setting)(k);
     let (seat, record) = (inp.seat, inp.record);
     let env_text = |k: &str| inp.env.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let rec_text = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-    // _role: the launch role picks only which roles arm the goal-refresh step; the brief is seat_role.brief_role's, "lead".
-    let launch = if env_text("FLEET_SEAT_ROLE").or_else(|| rec_text("role")).unwrap_or_else(|| "lead".into()) == "worker" { "worker" } else { "lead" };
+    // What the seat's recorded role does (seats.role_traits, the one resolver): the `brief` trait picks the posture lines.
+    // The role the brief NAMES is the recorded one, never another it behaves by, and a record with none says so.
+    let traits = role_traits::Traits::new(&list_of(setting(role_traits::KEY)), seat, rec_text("role").as_deref());
+    let pm = traits.get(role_traits::BRIEF).value != "worker";
     let room = env_text("FLEET_CHAT_ROOM").or_else(|| rec_text("room"));
-    let role = "lead";
-    let pane_woken = crate::recipe::hookless(record.get("harness").and_then(Value::as_str).unwrap_or(""), Some(record));
-    let names = crate::recipe::arm_names(record);
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let (arm, expiry) = if pane_woken {
-        (PANE_WOKEN_ARM.to_owned(), PANE_WOKEN_EXPIRY)
-    } else {
-        let beacon = crate::wake::waiters::beacon_arm(&names, seat, &setting);
-        (beacon.call, beacon.expiry)
-    };
+    let role = crate::keycheck::role_word(record).unwrap_or_else(|| "none recorded".into());
+    let beacon = seat_arm(seat, record, &setting);
+    let pane_woken = beacon.is_none();
+    let (arm, expiry) = beacon.map_or_else(|| (PANE_WOKEN_ARM.to_owned(), PANE_WOKEN_EXPIRY), |b| (b.call, b.expiry));
     let room_shown = room.clone().unwrap_or_else(|| "derived at join (`fleet chat seats` shows it)".into());
     let room_flag = match room.as_deref() { None | Some("main") => String::new(), Some(r) => format!(" --room {r}") };
-    let fields: [(&str, &str); 6] = [("seat", seat), ("role", role), ("room", &room_shown), ("room_flag", &room_flag), ("arm", &arm), ("expiry", expiry)];
-    let team_template = text_of(setting("seats.brief_team_line")).unwrap_or_default();
+    let fields: [(&str, &str); 6] = [("seat", seat), ("role", &role), ("room", &room_shown), ("room_flag", &room_flag), ("arm", &arm), ("expiry", expiry)];
     // The `{lanes}` field is retired with the lane-plan memo: an override that still names it renders the placeholder
     // as written, never a stale file's line.
-    let mut posture = vec![text_of(setting("seats.brief_pm_line")).unwrap_or_default(), team_template];
-    posture.extend(list_of(setting("seats.brief_pm_lines")));
+    let posture = if pm {
+        let mut lines = ["seats.brief_pm_line", "seats.brief_team_line"].map(|k| text_of(setting(k)).unwrap_or_default()).to_vec();
+        lines.extend(list_of(setting("seats.brief_pm_lines")));
+        lines
+    } else {
+        list_of(setting("seats.brief_worker_lines"))
+    };
     let steps = list_of(setting(if rearm { "seats.brief_rearm_steps" } else { "seats.brief_steps" }));
     let mut lines: Vec<String> = steps.iter().map(|l| pyfmt(l, &fields)).collect();
     if rearm {
@@ -384,14 +435,8 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
         lines.splice(at..at, posture);
     }
     let claude = matches!(record.get("harness").and_then(Value::as_str), Some(crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY));
-    if claude && list_of(setting("goals.refresh_roles")).iter().any(|r| r == launch) {
-        let mut periods: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-        for word in list_of(setting("goals.refresh_period_seats")) {
-            let (name, value) = word.split_once('=').unwrap_or((word.as_str(), ""));
-            if !name.trim().is_empty() && !value.trim().is_empty() { periods.insert(name.trim().to_owned(), value.trim().to_owned()); }
-        }
-        let base = setting("goals.refresh_period").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).unwrap_or_default();
-        let period = periods.get(seat).or_else(|| periods.get("*")).cloned().unwrap_or(base);
+    if claude && traits.on(role_traits::GOAL_LOOP) {
+        let period = traits.get(role_traits::GOAL_PERIOD).value;
         let prompt = text_of(setting("goals.refresh_prompt")).unwrap_or_default().replace("<room>", room.as_deref().unwrap_or("main")).replace("<seat>", seat);
         lines.push(pyfmt(&text_of(setting("seats.brief_goal_refresh_step")).unwrap_or_default(), &[("goal_period", &period), ("goal_prompt", &prompt)]));
     }
@@ -399,6 +444,7 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
         lines.push(recut_line(seat));
         if let Some(said) = connector_line(seat, record, &setting) { lines.push(said); }
     }
+    let mut face_ask = None;
     let ask = setting("face.ask_boot").is_none_or(|v| v.as_bool().unwrap_or(true) && !v.is_null());
     if ask {
         let worn = match crate::identity::faces_read(&crate::identity::path_for(&inp.global.join(".state"))) {
@@ -407,38 +453,34 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
         };
         if !worn {
             let template = text_of(setting("seats.brief_face_line")).unwrap_or_default();
-            lines.push(if template.contains("{seat}") { pyfmt(&template, &[("seat", seat)]) } else { template });
+            face_ask = Some(if template.contains("{seat}") { pyfmt(&template, &[("seat", seat)]) } else { template });
         }
     }
     let candidates = candidates(inp.global);
-    if pane_woken {
-        lines.push("This seat is pane-woken: arm no `fleet chat wait`; your CLI starts no turn when a background command ends. Fleet reaches you through your pane; read `fleet chat read --dm` and your room at the start of each turn and before you stop. Keep peer-wake arrival framing intact.".to_owned());
-    } else {
-        let beacon = crate::wake::waiters::beacon_arm(&names, &shell_quote(seat), &setting);
+    if let Some(beacon) = seat_arm(&shell_quote(seat), record, &setting) {
         lines.push(if beacon.warm {
             format!("At session start, arm `{}` with your native streaming monitor in this main conversation; each row arrives as its event, so re-arm only when it reports its timeout. Keep peer-wake arrival framing intact.", beacon.command)
         } else {
             format!("At session start, arm `{}` with your native background tool in this main conversation; re-arm after it exits. Keep peer-wake arrival framing intact.", beacon.command)
         });
+    } else {
+        lines.push("This seat is pane-woken: arm no `fleet chat wait`; your CLI starts no turn when a background command ends. Fleet reaches you through your pane; read `fleet chat read --dm` and your room at the start of each turn and before you stop. Keep peer-wake arrival framing intact.".to_owned());
     }
     let mut notes = Vec::new();
     if rearm && record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI) {
         notes.push("fleet seat boot-brief: its brief rendered, but no matching current first-turn intent was acknowledged; delivery remains UNKNOWN".to_owned());
     }
-    let mut out = CliAnswer::out(0, lines.into_iter().chain(candidates).collect());
+    let mut out = CliAnswer::out(0, lines.into_iter().chain(candidates).chain(face_ask).collect());
     if rearm && !pane_woken {
         match inp.waiter.as_ref() {
             Some(w) if w.live > 0 => notes.push(format!(
                 "re-armed: {} live waiter(s) for {seat} (census verdict {})",
                 w.live, w.verdict
             )),
-            Some(w) => {
-                out.rc = 1;
-                out.notes.push(format!(
-                    "NOT re-armed: no live waiter for {seat} (census verdict {}); run: {arm}",
-                    w.verdict
-                ));
-            }
+            Some(w) => out.lines.insert(0, format!(
+                "Your inbox beacon is NOT armed (census verdict {}), and only this conversation can arm it. Make this call now: {arm}",
+                w.verdict
+            )),
             None => {
                 out.rc = 1;
                 out.notes.push(format!(
@@ -451,11 +493,7 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
     out
 }
 
-/// Python `shlex.quote`.
-fn shell_quote(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c)) { return s.to_owned(); }
-    format!("'{}'", s.replace('\'', "'\"'\"'"))
-}
+use fleetd_infra::shell::quote as shell_quote;
 
 #[cfg(test)]
 mod tests {
@@ -517,25 +555,47 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("arm `fleet chat wait --seat seat-a`") && line.contains("re-arm after it exits")), "self-waking vendor brief lines: {lines:?}");
     }
 
+    /// The owner's sentence: what a role does is a setting, not a code change. No source names `front-door`; its row
+    /// alone decides its goal loop and its brief's lines, a seat's own row beats its role's, and a role with no row, or
+    /// a seat with no role, reads the default.
     #[test]
-    fn boot_brief_arms_a_claude_seat_warm_and_a_vendor_seat_one_shot() {
+    fn a_role_a_setting_alone_names_gets_its_brief_and_loop() {
         let setting = |key: &str| -> Option<Value> {
             match key {
-                "seats.brief_steps" => Some(serde_json::json!(["Start {seat}: {arm}", "Expiry: {expiry}"])),
-                "beacons.arm_recipes" => Some(serde_json::json!(["*=fleet chat wait --seat {seat}", "claude-native=fleet chat wait --seat {seat} --replace --follow"])),
-                "beacons.lease_s" => Some(serde_json::json!(600)),
+                "seats.role_traits" => Some(serde_json::json!(["*=goal_loop:on,goal_period:6h", "front-door=goal_loop:off,brief:worker", "seat:seat-b=goal_loop:on,goal_period:1h", "seat:seat-c=as:front-door"])),
+                "seats.brief_steps" => Some(serde_json::json!(["Seat {seat}, role {role}."])),
+                "seats.brief_pm_line" => Some(serde_json::json!("Own it.")),
+                "seats.brief_worker_lines" => Some(serde_json::json!(["Answer it."])),
+                "seats.brief_goal_refresh_step" => Some(serde_json::json!("LOOP {goal_period}")),
                 _ => None,
             }
         };
-        let claude = boot_lines_with_settings(serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE}), "warm-claude", false, &setting);
-        assert_eq!(claude[0], "Start seat-a: Monitor(command: \"fleet chat wait --seat seat-a --replace --follow\", description: \"inbox beacon\", timeout_ms: 600000)", "{claude:?}");
-        assert!(claude.iter().any(|l| l == &format!("Expiry: {}", crate::wake::waiters::WARM_EXPIRY)), "{claude:?}");
-        assert!(claude.iter().any(|l| l.contains("arm `fleet chat wait --seat seat-a --replace --follow` with your native streaming monitor") && l.contains("re-arm only when it reports its timeout")), "{claude:?}");
-        assert!(!claude.iter().any(|l| l.contains("run_in_background") || l.contains("re-arm after it exits")), "a warm seat is never taught the one-shot: {claude:?}");
-        let agy = boot_lines_with_settings(serde_json::json!({"harness": crate::recipe::VENDOR_CLI, "cli": "agy"}), "cold-agy", false, &setting);
-        assert_eq!(agy[0], "Start seat-a: Bash(command: \"fleet chat wait --seat seat-a\", run_in_background: true)", "{agy:?}");
-        assert!(agy.iter().any(|l| l == &format!("Expiry: {}", crate::wake::waiters::ONE_SHOT_EXPIRY)), "{agy:?}");
-        assert!(!agy.iter().any(|l| l.contains("Monitor(") || l.contains("--follow")), "a vendor seat keeps the one-shot: {agy:?}");
+        let brief = |seat: &str, role: Value| boot_lines_at_with_settings(serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "role": role}), "traits", seat, false, &setting);
+        let loops = |lines: &[String]| lines.iter().find(|l| l.starts_with("LOOP")).cloned();
+        let front = brief("seat-a", "front-door".into());
+        assert_eq!(loops(&front), None, "{front:?}");
+        assert!(front.contains(&"Answer it.".to_owned()) && !front.contains(&"Own it.".to_owned()), "{front:?}");
+        assert_eq!(front[0], "Seat seat-a, role front-door.");
+        assert_eq!(loops(&brief("seat-b", "front-door".into())).as_deref(), Some("LOOP 1h"));
+        // A seat that only behaves by a role is still told the role its record names.
+        let borrowed = brief("seat-c", "lead".into());
+        assert_eq!((loops(&borrowed), borrowed[0].as_str()), (None, "Seat seat-c, role lead."), "{borrowed:?}");
+        for role in ["lead", "worker", "piper"] {
+            let lines = brief("seat-a", role.into());
+            assert_eq!(loops(&lines).as_deref(), Some("LOOP 6h"), "{role}: {lines:?}");
+            assert!(lines.contains(&"Own it.".to_owned()), "{role}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_brief_names_the_recorded_role_and_says_when_none_is() {
+        let setting = |key: &str| (key == "seats.brief_steps" || key == "seats.brief_rearm_steps").then(|| serde_json::json!(["Seat {seat}, role {role}."]));
+        for (role, named) in [("expert".into(), "expert"), ("worker".into(), "worker"), ("lead".into(), "lead"), (Value::Null, "none recorded"), ("".into(), "none recorded")] {
+            for rearm in [false, true] {
+                let lines = boot_lines_at_with_settings(serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "role": role}), "named", "seat-a", rearm, &setting);
+                assert_eq!(lines[0], format!("Seat seat-a, role {named}."), "rearm {rearm}");
+            }
+        }
     }
 
     #[test]
@@ -558,8 +618,8 @@ mod tests {
             boot_brief(&inputs, true)
         };
         let dead = run(Some(WaiterProof { live: 0, verdict: "DEAF".into() }));
-        assert_eq!(dead.rc, 1, "no live waiter must exit non-zero: {dead:?}");
-        assert!(dead.notes.iter().any(|n| n.contains("NOT re-armed") && n.contains("fleet chat wait --seat seat-a")), "{:?}", dead.notes);
+        assert!(dead.rc == 0 && dead.lines[0].contains("NOT armed") && dead.lines[0].contains("Monitor(command: \"fleet chat wait --seat seat-a"), "{dead:?}");
+        assert!(!dead.notes.iter().any(|n| n.contains("re-armed")), "no waiter, no claim: {:?}", dead.notes);
         let unknown = run(None);
         assert_eq!(unknown.rc, 1, "an unread census is UNKNOWN, refused: {unknown:?}");
         assert!(unknown.notes.iter().any(|n| n.contains("UNKNOWN")), "{:?}", unknown.notes);
@@ -732,7 +792,7 @@ mod hardening_w3_tests {
         };
         let asks = |lines: &[String]| lines.iter().any(|l| l.contains("fleet seat face <glyph>"));
         let faceless = brief(None, "none");
-        assert!(asks(&faceless), "a new seat with no face is told to claim one: {faceless:?}");
+        assert!(asks(&faceless[faceless.len() - 1..]), "a new seat with no face is told to claim one, last: {faceless:?}");
         let worn = brief(Some(serde_json::json!({ key.clone(): {"name": "seat-a", "face": "(o_o)"} })), "worn");
         assert!(!asks(&worn), "a seat that wears a face is not told: {worn:?}");
         let other = brief(Some(serde_json::json!({ "d4".repeat(32): {"name": "seat-b", "face": "(o_o)"} })), "other");

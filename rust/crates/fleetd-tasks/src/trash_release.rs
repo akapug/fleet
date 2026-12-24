@@ -4,10 +4,12 @@
 //! only with a receipt written here, after work gc proves the room again as it lies in the trash:
 //!
 //! - the entry holds exactly `collect.json`, `worktree` and `admin`; the admin holds only what a finished linked
-//!   worktree leaves (`retire`'s set) plus `AUTO_MERGE`, no per-worktree ref, no lock, no sparse or other state;
+//!   worktree leaves (`retire`'s set) plus `AUTO_MERGE` and `retire::ADMIN_COMMITS`, no per-worktree ref, no lock and no other state
+//!   but the rules of a sparse checkout, which must be in force;
 //! - its repository's common store reads, with no git lock in it;
-//! - every commit the room names (its HEAD, both sides of each private HEAD reflog line, ORIG_HEAD) is a commit there,
+//! - every commit the room names (its HEAD, both sides of each private HEAD reflog line, ORIG_HEAD, `ADMIN_COMMITS`) is a commit there,
 //!   and AUTO_MERGE a tree;
+//! - each path the index marks as skipped is absent, and those rules leave it out (`retire::sparse_paths`, as for a live room);
 //! - the checkout is clean against that HEAD (index and tree), with no untracked file, no submodule, and no ignored file but
 //!   a regenerable cache (`work.regenerable_ignored`, `work.regenerable_suffixes`), exactly as `retire` asks of a live room;
 //!   a keepsake gets no receipt;
@@ -16,7 +18,7 @@
 //!
 //! The clock is read before the proof (`read_at_ns`), and the receipt binds the entry's real path, the room and
 //! collection its `collect.json` names, the identity of `worktree` and `admin` and the digests of the admin's HEAD,
-//! reflog, ORIG_HEAD, AUTO_MERGE and index. It lives beside the trash-reap records (`<fleet global>/.state/trash-releases`),
+//! reflog, ORIG_HEAD, AUTO_MERGE, index and sparse checkout. It lives beside the trash-reap records (`<fleet global>/.state/trash-releases`),
 //! never inside the entry, so writing it changes neither the entry's age nor anything under it; the reap
 //! (`verify`) checks the same binding and that every pin still resolves, and keeps the entry if any node under it
 //! changed after `read_at_ns`.
@@ -38,7 +40,7 @@ pub const SCHEMA: u64 = 1;
 /// The rescue namespace of a trashed room's pins.
 pub const PIN_NAMESPACE: &str = "refs/rescue/trash";
 /// The admin files whose bytes a receipt binds.
-const DIGESTED: [&str; 5] = ["HEAD", "ORIG_HEAD", "AUTO_MERGE", "index", "logs/HEAD"];
+const DIGESTED: [&str; 9] = ["HEAD", "ORIG_HEAD", "AUTO_MERGE", "index", "logs/HEAD", "REBASE_HEAD", "CLAUDE_BASE", "config.worktree", "info/sparse-checkout"];
 /// The most bytes one admin file or collect.json may hold for the proof.
 const SMALL: u64 = 64 << 20;
 /// A tick between the clock read and the proof, so a later change carries a later ctime.
@@ -185,9 +187,11 @@ pub fn prove(settings: &Settings, entry: &Path, read_at_ns: i128) -> Result<Proo
         (Some(r), Some(p), Some(at)) if doc["record_only"] == json!(false) => (r.to_owned(), p.to_owned(), at),
         _ => return Err("collect.json names no room, repository and collection time of a whole room".into()),
     };
-    // The admin holds only what a finished linked worktree leaves, and AUTO_MERGE, whose tree is pinned.
-    let known: BTreeSet<&str> = retire::ADMIN_PLAIN.iter().chain(retire::ADMIN_FIXED.iter()).chain(["AUTO_MERGE"].iter()).copied().collect();
-    if let Some(odd) = names(&admin)?.into_iter().find(|n| !known.contains(n.as_str())) {
+    // The admin holds only what a finished linked worktree leaves, and the files whose tree or commit is pinned below.
+    let known: BTreeSet<&str> = retire::ADMIN_PLAIN.iter().chain(retire::ADMIN_FIXED.iter()).chain(["AUTO_MERGE"].iter()).chain(retire::ADMIN_COMMITS.iter()).copied().collect();
+    let held = names(&admin)?;
+    let lean = held.contains("info");
+    if let Some(odd) = held.into_iter().find(|n| n != "info" && !known.contains(n.as_str())) {
         return Err(format!("its admin holds per-worktree state no proof covers: {odd}"));
     }
     if admin.join("refs").exists() && !tree_files(&admin.join("refs"))?.is_empty() {
@@ -248,8 +252,8 @@ pub fn prove(settings: &Settings, entry: &Path, read_at_ns: i128) -> Result<Proo
             }
         }
     };
-    if let Some(o) = one_oid("ORIG_HEAD")? {
-        roots.insert(o);
+    for file in ["ORIG_HEAD"].into_iter().chain(retire::ADMIN_COMMITS) {
+        roots.extend(one_oid(file)?);
     }
     let trees: BTreeSet<String> = one_oid("AUTO_MERGE")?.into_iter().collect();
     let (a, c, w) = (admin.to_string_lossy().into_owned(), common.clone(), worktree.to_string_lossy().into_owned());
@@ -265,17 +269,40 @@ pub fn prove(settings: &Settings, entry: &Path, read_at_ns: i128) -> Result<Proo
     if got != wanted {
         return Err("a commit or tree it names is not whole in its repository".into());
     }
+    // A room that leaves folders out: its rules read and are in force, by the reading a live room's release makes.
+    let read = |args: &[&str], stdin: Option<&[u8]>, missing: bool| -> Result<Option<String>, retire::Keep> {
+        match rg.call(&worktree, args, stdin)? {
+            (0, said) => Ok(Some(said)),
+            _ if missing => Ok(None),
+            _ => Err(format!("git {} did not answer", args[0]).into()),
+        }
+    };
+    let sparse = lean && {
+        retire::sparse_rules(&admin.join("info"), caps.output_bytes).map_err(|k| k.why().to_owned())?;
+        retire::private_config(caps.output_bytes, &admin, true, &read).map_err(|k| k.why().to_owned())?.1
+    };
     // The checkout is clean against its HEAD, as retire asks of a live room.
     rg.quiet(&worktree, &["diff-index", "--cached", "--quiet", "--no-ext-diff", "--ignore-submodules=none", &head, "--"], "its index differs from its HEAD")?;
     rg.quiet(&worktree, &["diff-files", "--quiet", "--no-ext-diff", "--ignore-submodules=none"], "its checkout differs from its index")?;
     // As in retire::snapshot, diff-files alone cannot see edits hidden by index flags.
-    // Unlike a live sparse room, no skipped path is proved here. No undo blobs are pinned either.
+    // Only a path the room's own rules leave out may be skipped. No undo blobs are pinned here.
+    let mut skipped = Vec::new();
     let staged = rg.inventory(&worktree, &["ls-files", "-v", "--stage", "-z"])?;
     for record in staged.split_terminator('\0') {
-        let meta = record.strip_prefix("H ").ok_or("unsupported index flag: assume-unchanged, skip-worktree or unmerged")?;
+        let meta = match record.split_at_checked(2) {
+            Some(("H ", meta)) => meta,
+            Some(("S ", meta)) if sparse => {
+                skipped.push(meta.split_once('\t').ok_or("an index record does not read")?.1.to_owned());
+                meta
+            }
+            _ => return Err("unsupported index flag: assume-unchanged, skip-worktree or unmerged".into()),
+        };
         if meta.starts_with("160000 ") {
             return Err("it holds a submodule".into());
         }
+    }
+    if !skipped.is_empty() {
+        retire::sparse_paths(&worktree, &skipped, &read).map_err(|k| k.why().to_owned())?;
     }
     if !rg.inventory(&worktree, &["ls-files", "--resolve-undo", "-z"])?.is_empty() {
         return Err("its index holds unpinned resolve-undo objects".into());
@@ -379,6 +406,7 @@ fn pinned(timeout: Duration, p: &Proof) -> Result<(), String> {
 
 /// Release one trashed room: prove it, pin what it names, prove it again unchanged, and write its receipt last. Err is why
 /// it keeps; nothing is written then but pins, which only keep objects.
+// writes: fleet's own
 pub fn release(settings: &Settings, global: &Path, entry: &Path) -> Result<Proof, String> {
     let read_at_ns = wall_ns();
     std::thread::sleep(READ_TICK);
@@ -419,7 +447,7 @@ pub fn verify(global: &Path, entry: &Path, timeout: Duration) -> Result<i128, St
     }
     for f in DIGESTED {
         let now = small(&real.join("admin").join(f))?.map(|b| sha256_hex(&b)).unwrap_or_default();
-        if p.digests.get(f) != Some(&now) {
+        if p.digests.get(f).map_or("", String::as_str) != now {
             return Err(format!("its admin {f} changed since its release receipt"));
         }
     }

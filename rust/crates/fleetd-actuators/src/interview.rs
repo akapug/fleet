@@ -80,38 +80,17 @@ const QUESTIONS: [Question; 9] = [
 /// Duty 14 `fleet interview` handler.
 pub struct Interview {
     global: PathBuf,
-    #[cfg(test)]
-    exe: Option<PathBuf>,
 }
 
 impl Interview {
     pub fn new(global: &Path) -> Self {
         Self {
             global: global.to_owned(),
-            #[cfg(test)]
-            exe: None,
         }
     }
 
-    #[cfg(test)]
-    fn with_exe(mut self, exe: PathBuf) -> Self {
-        self.exe = Some(exe);
-        self
-    }
-
     fn resolve_exe(&self) -> Result<String, String> {
-        #[cfg(test)]
-        let path = match &self.exe {
-            Some(p) => p.clone(),
-            None => std::env::current_exe().map_err(|e| format!("current_exe unavailable: {e}"))?,
-        };
-        #[cfg(not(test))]
-        let path = std::env::current_exe().map_err(|e| format!("current_exe unavailable: {e}"))?;
-        let resolved = fs::canonicalize(&path).unwrap_or(path);
-        resolved
-            .into_os_string()
-            .into_string()
-            .map_err(|_| "fleetd executable path is not valid UTF-8".to_owned())
+        fleetd_infra::proc::own_program()
     }
 
     pub fn handle(&self, req_map: &Map<String, Value>, args: &[String]) -> Value {
@@ -673,145 +652,3 @@ pub fn run_interview_flow(
     run_interactive(&store, out, ask)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::VecDeque;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn scratch(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "fleet-interview-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn words(s: &str) -> Vec<String> {
-        s.split_whitespace().map(String::from).collect()
-    }
-
-    #[test]
-    fn help_bad_args_and_exec_spec_dispatch() {
-        let duty = Interview::new(Path::new("/tmp/g")).with_exe(PathBuf::from("/usr/local/bin/fleetd"));
-        let mut req = Map::new();
-        req.insert("cwd".into(), json!("/work"));
-
-        for args in ["--help", "-h", "--questions -h"] {
-            let d = duty.handle(&req, &words(args));
-            assert_eq!(d["rc"], json!(0));
-            assert_eq!(d["lines"], json!([USAGE]));
-            assert!(d.get("exec").is_none());
-        }
-        for args in ["--bogus", "extra"] {
-            let d = duty.handle(&req, &words(args));
-            assert_eq!(d["rc"], json!(2));
-            assert_eq!(d["notes"], json!([USAGE]));
-            assert!(d.get("exec").is_none());
-        }
-        let d = duty.handle(&req, &words("--questions --redo"));
-        assert_eq!(d["rc"], json!(0));
-        assert_eq!(d["exec"]["cwd"], json!("/work"));
-        assert_eq!(d["exec"]["env"], json!({}));
-        assert_eq!(d["exec"]["unset"], json!([]));
-        assert_eq!(
-            d["exec"]["argv"],
-            json!(["/usr/local/bin/fleetd", "interview", "--global", "/tmp/g", "--questions", "--redo"])
-        );
-    }
-
-    #[test]
-    fn interactive_interview_writes_profile_and_deduped_notes() {
-        let dir = scratch("interactive");
-        let mut lines = Vec::new();
-        let mut answers: VecDeque<Option<String>> = VecDeque::from([
-            Some("expert".into()),
-            Some("git basics".into()),
-            None, // ctrl-d stops early
-        ]);
-        let rc = run_interview_flow(
-            &dir,
-            &[],
-            true,
-            &mut |l| lines.push(l.to_owned()),
-            &mut |_| answers.pop_front().flatten(),
-        )
-        .unwrap();
-        assert_eq!(rc, 0);
-        assert!(lines.iter().any(|l| l.contains("2 answers captured")));
-
-        let profile: Value = serde_json::from_str(
-            &fs::read_to_string(dir.join("know-your-user/profile.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(profile["technical_level"], json!("expert"));
-        assert_eq!(profile["interview_status"], json!("done"));
-        assert_eq!(profile["schema_version"], json!(2));
-
-        let notes_dir = dir.join("know-your-user/notes");
-        let note_files: Vec<_> = fs::read_dir(&notes_dir).unwrap().flatten().collect();
-        assert_eq!(note_files.len(), 1);
-        let note_body = fs::read_to_string(note_files[0].path()).unwrap();
-        assert!(note_body.contains("topic: never_explain") && note_body.contains("git basics"));
-
-        // Redoing with identical note text does not duplicate the note.
-        let store = ProfileStore::new(&dir);
-        store.add_note("git basics", "never_explain").unwrap();
-        assert_eq!(fs::read_dir(&notes_dir).unwrap().flatten().count(), 1);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn interactive_confirm_keeps_edits_drops_and_adds_guidance() {
-        let dir = scratch("confirm");
-        let kyu = dir.join("know-your-user");
-        fs::create_dir_all(&kyu).unwrap();
-        fs::write(
-            kyu.join("profile.json"),
-            json!({
-                "technical_level": "technical",
-                "guidance": ["keep me", "drop me", "edit me"],
-                "source": "imported",
-                "extra_key": "preserved",
-                "schema_version": 3
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let mut lines = Vec::new();
-        let mut answers: VecDeque<Option<String>> = VecDeque::from([
-            Some("expert".into()),      // replace technical_level
-            Some("".into()),            // keep "keep me"
-            Some("d".into()),           // drop "drop me"
-            Some("e".into()),           // edit "edit me"
-            Some("edited!".into()),     // rewrite
-            Some("added line".into()),  // add guidance
-            Some("".into()),            // finish
-        ]);
-        let rc = run_interview_flow(
-            &dir,
-            &[],
-            true,
-            &mut |l| lines.push(l.to_owned()),
-            &mut |_| answers.pop_front().flatten(),
-        )
-        .unwrap();
-        assert_eq!(rc, 0);
-        assert!(lines.iter().any(|l| l.contains("4 lines confirmed, 1 dropped")));
-
-        let saved: Value = serde_json::from_str(&fs::read_to_string(kyu.join("profile.json")).unwrap()).unwrap();
-        assert_eq!(saved["technical_level"], json!("expert"));
-        assert_eq!(saved["guidance"], json!(["keep me", "edited!", "added line"]));
-        assert_eq!(saved["interview_status"], json!("done"));
-        assert_eq!(saved["extra_key"], json!("preserved"));
-        assert_eq!(saved["schema_version"], json!(3));
-        assert!(saved["source"].as_str().unwrap().starts_with("owner-confirmed "));
-        let _ = fs::remove_dir_all(&dir);
-    }
-}

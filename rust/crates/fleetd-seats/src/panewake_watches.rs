@@ -139,9 +139,10 @@ where
     let guard = SeatGuard { queue, seat: seat.to_owned() };
     let row_id = format!("boot:{generation}");
     let step = poll.max(Duration::from_millis(5));
+    let duty = format!("panewake-boot-{seat}");
     let worker = thread::Builder::new()
-        .name(format!("panewake-boot-{seat}"))
-        .spawn(move || {
+        .name(duty.clone())
+        .spawn(move || fleetd_infra::dutyio::fold(&duty, || {
             let until = Instant::now().checked_add(deadline);
             let mut refused: Option<(String, u32)> = None;
             loop {
@@ -167,7 +168,7 @@ where
                 }
                 thread::sleep(until.map_or(step, |u| step.min(u.saturating_duration_since(Instant::now()))));
             }
-        })
+        }))
         .ok();
     StartedWatch { immediate: None, worker }
 }
@@ -217,9 +218,10 @@ where
             }
             let guard = SeatGuard { queue, seat: seat.to_owned() };
             let step = poll.max(Duration::from_millis(5));
+            let duty = format!("panewake-nag-{seat}");
             let worker = thread::Builder::new()
-                .name(format!("panewake-nag-{seat}"))
-                .spawn(move || {
+                .name(duty.clone())
+                .spawn(move || fleetd_infra::dutyio::fold(&duty, || {
                     let until = Instant::now().checked_add(until_idle);
                     loop {
                         if guard.queue.is_stopping() {
@@ -249,7 +251,7 @@ where
                         }
                         thread::sleep(until.map_or(step, |u| step.min(u.saturating_duration_since(Instant::now()))));
                     }
-                })
+                }))
                 .ok();
             StartedWatch { immediate: None, worker }
         }

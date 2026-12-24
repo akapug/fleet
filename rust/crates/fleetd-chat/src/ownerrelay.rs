@@ -19,11 +19,53 @@ pub fn relay_id(source_id: &str, recipient: &str) -> String {
     format!("rel-{}", &digest[..12])
 }
 
-struct OwnerRow {
-    id: String,
-    seat: Option<String>,
-    session: Option<String>,
-    text: String,
+pub(crate) struct OwnerRow {
+    pub(crate) id: String,
+    pub(crate) at: String,
+    pub(crate) seat: Option<String>,
+    pub(crate) session: Option<String>,
+    /// Who typed it, as the record names them: one name, or one per tagged segment; empty on a row older than the field.
+    pub(crate) speakers: Vec<String>,
+    /// The transcript message the prompt stands in, in its `session`.
+    pub(crate) place: String,
+    /// That transcript's file and the byte its line starts at, on rows the record places.
+    pub(crate) line: Option<(PathBuf, u64)>,
+    /// The chat room of a message he typed in his console, where `place` is the row, and the seat it was sent to.
+    pub(crate) console: Option<String>,
+    pub(crate) to: Option<String>,
+    /// A DM he typed in the console: only he and that seat are shown its words.
+    pub(crate) private: bool,
+    /// Whom the words are from when no trusted source gives them to a person: such a prompt backs nothing.
+    pub(crate) not_his: Option<&'static str>,
+    /// What a person typed of it; the whole of a prompt that is not his.
+    pub(crate) text: String,
+}
+
+impl OwnerRow {
+    /// A record line as a prompt; None without an id.
+    pub(crate) fn of(m: &Map<String, Value>) -> Option<Self> {
+        let id = m.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+        let given = fleetd_infra::ownerwords::attributed(m);
+        Some(OwnerRow {
+            not_his: given.as_ref().err().copied(),
+            id: id.to_string(),
+            at: m.get("at").and_then(Value::as_str).unwrap_or("").to_string(),
+            speakers: crate::askedbefore::speakers(m),
+            place: m.get("place").and_then(|p| p.get("record")).and_then(Value::as_str).unwrap_or(id).to_string(),
+            line: m.get("place").and_then(|p| Some((PathBuf::from(p.get("file")?.as_str()?), p.get("offset")?.as_u64()?))),
+            console: m.get("place").and_then(|p| p.get("room")).and_then(Value::as_str).map(str::to_owned),
+            private: fleetd_infra::ownerwords::private(m),
+            to: m.get("to").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+            seat: m.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+            session: m.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+            text: given.map_or_else(|_| m.get("text").and_then(Value::as_str).unwrap_or("").to_string(), |his| his.into_owned()),
+        })
+    }
+
+    /// The seat the prompt was typed at: the row's own, else the one its session is bound to in the directives file.
+    pub(crate) fn typed_at<'a>(&'a self, acts: &'a crate::ackop_cache::DirectiveActs) -> Option<&'a str> {
+        self.seat.as_deref().or_else(|| self.session.as_ref().and_then(|s| acts.sessions.get(s).map(String::as_str)))
+    }
 }
 
 fn read_record(record: &Path) -> Result<Vec<OwnerRow>, String> {
@@ -37,13 +79,7 @@ fn read_record(record: &Path) -> Result<Vec<OwnerRow>, String> {
     let mut rows = Vec::new();
     for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         let Ok(Value::Object(m)) = fleetd_infra::json::decode::<Value>(line) else { continue };
-        let Some(id) = m.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
-        rows.push(OwnerRow {
-            id: id.to_string(),
-            seat: m.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
-            session: m.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
-            text: m.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
-        });
+        rows.extend(OwnerRow::of(&m));
     }
     Ok(rows)
 }
@@ -107,18 +143,18 @@ pub fn resolve_owner_source(record: &Path, word: &str, sender: Option<&str>) -> 
     if row.text.trim().is_empty() {
         return Err(format!("owner record {ident} is missing or empty"));
     }
+    if let Some(from) = row.not_his {
+        return Err(format!("owner record {ident} is not proven to be the owner's: typed by {from}"));
+    }
     if let Some(sender) = sender {
         let acts_path = fleetd_infra::ownerwords::acts_path(record);
         let acts = load_directive_acts(&acts_path).map_err(|e| format!("the directives file {} does not read: {e}", acts_path.display()))?;
-        let owner_seat = row
-            .seat
-            .clone()
-            .or_else(|| row.session.as_ref().and_then(|s| acts.sessions.get(s).cloned()));
-        if owner_seat.as_deref() != Some(sender) {
+        let owner_seat = row.typed_at(&acts);
+        if owner_seat != Some(sender) {
             return Err(format!(
                 "sender {} is not authorized to relay owner record {ident} (owned by {})",
                 py_repr(&json!(sender)),
-                owner_seat.as_deref().map_or("None".to_string(), |s| py_repr(&json!(s)))
+                owner_seat.map_or("None".to_string(), |s| py_repr(&json!(s)))
             ));
         }
     }

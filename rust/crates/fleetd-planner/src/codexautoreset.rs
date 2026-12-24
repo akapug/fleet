@@ -557,6 +557,7 @@ fn tell(rep: &Report, told: &mut Told, sink: Option<&Sink<'_>>) {
     }
 }
 
+// writes: fleet's own
 fn write_state(root: &Path, now: f64, rep: &Report, told: &Told) {
     let path = root.join(".state").join(STATE_NAME);
     if let Some(parent) = path.parent() {
@@ -933,7 +934,7 @@ mod tests {
     }
 
     fn phone_kinds() -> Vec<String> {
-        let shipped: Value = serde_json::from_str(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")).unwrap();
+        let shipped: Value = serde_json::from_str(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))).unwrap();
         fn find<'v>(v: &'v Value, key: &str) -> Option<&'v Value> {
             v.as_object()?.iter().find_map(|(k, v)| if k == key { Some(v) } else { find(v, key) })
         }

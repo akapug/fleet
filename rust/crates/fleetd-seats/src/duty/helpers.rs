@@ -31,7 +31,7 @@ fn epoch_ts(stamp: Option<&Value>) -> Option<f64> {
 
 fn label(seat: &str, name: &str) -> String { format!("{name} for {seat}") }
 
-fn seat_of(name: &str) -> &str {
+pub(super) fn seat_of(name: &str) -> &str {
     name.strip_suffix(foldswitch::KEEPER_SUFFIX).unwrap_or(name)
 }
 
@@ -49,11 +49,14 @@ fn find(record: &Map<String, Value>, name: &str) -> Option<Value> {
     declared(record).into_iter().find(|h| h.get("name").and_then(Value::as_str) == Some(name))
 }
 
-fn read_state(global: &Path, seat: &str, name: &str) -> Map<String, Value> {
-    fleetd_infra::fs::read_regular(&state_path(global, seat, name)).ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+fn read_state(global: &Path, seat: &str, name: &str) -> Result<Map<String, Value>, String> {
+    let path = state_path(global, seat, name);
+    let unread = |why: String| format!("{}'s state {} did not read ({why}); nothing was changed", label(seat, name), path.display());
+    match fleetd_infra::fs::read_regular(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| unread(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(unread(e.to_string())),
+    }
 }
 
 fn locked<T>(global: &Path, seat: &str, name: &str, f: impl FnOnce(&mut Map<String, Value>) -> T) -> Result<(Map<String, Value>, T), String> {
@@ -64,7 +67,7 @@ fn locked<T>(global: &Path, seat: &str, name: &str, f: impl FnOnce(&mut Map<Stri
     let lock = PathBuf::from(format!("{}.lock", path.display()));
     let _guard = fleetd_infra::fs::LockGuard::exclusive_until(&lock, std::time::Instant::now() + std::time::Duration::from_secs(10), std::time::Duration::from_millis(10))
         .map_err(|e| format!("helper {seat}.{name} lock: {e}"))?;
-    let mut doc = read_state(global, seat, name);
+    let mut doc = read_state(global, seat, name)?;
     let before = doc.clone();
     doc.entry("seat".to_owned()).or_insert_with(|| json!(seat));
     doc.entry("name".to_owned()).or_insert_with(|| json!(name));
@@ -326,26 +329,26 @@ fn stop_clause(text: &str) -> Option<String> {
 }
 
 
-fn fenced_update(duty: &SeatsDuty, seat: &str, mutate: impl FnOnce(&mut Map<String, Value>)) -> Result<Map<String, Value>, CliAnswer> {
+pub(super) fn fenced_update(duty: &SeatsDuty, verb: &str, seat: &str, mutate: impl FnOnce(&mut Map<String, Value>)) -> Result<Map<String, Value>, CliAnswer> {
     let _fence = match duty.chat_dir.as_deref().map(|c| record::enter_custody(c, seat)).transpose() {
         Ok(fence) => fence,
-        Err(e) => return Err(CliAnswer::refuse(1, format!("fleet seat helper: {e}; nothing was written"))),
+        Err(e) => return Err(CliAnswer::refuse(1, format!("fleet seat {verb}: {e}; nothing was written"))),
     };
     let mut after = match duty.register().get_map(seat) {
         Ok(Some(rec)) if rec.get("error").is_none() => rec,
-        Ok(Some(rec)) => return Err(CliAnswer::refuse(1, format!("fleet seat helper: {seat}'s record does not read ({})", crate::pytext::py_str(rec.get("error"))))),
-        Ok(None) => return Err(CliAnswer::refuse(1, format!("fleet seat helper: unknown seat {}", crate::pytext::py_repr(seat)))),
-        Err(e) => return Err(CliAnswer::refuse(1, format!("fleet seat helper: {seat}'s record did not read: {e}"))),
+        Ok(Some(rec)) => return Err(CliAnswer::refuse(1, format!("fleet seat {verb}: {seat}'s record does not read ({})", crate::pytext::py_str(rec.get("error"))))),
+        Ok(None) => return Err(CliAnswer::refuse(1, format!("fleet seat {verb}: unknown seat {}", crate::pytext::py_repr(seat)))),
+        Err(e) => return Err(CliAnswer::refuse(1, format!("fleet seat {verb}: {seat}'s record did not read: {e}"))),
     };
     let before = after.clone();
     mutate(&mut after);
     if after != before {
-        record::put_map(&duty.register(), seat, &mut after).map_err(|e| CliAnswer::refuse(1, format!("fleet seat helper: {e}; nothing was written")))?;
+        record::put_map(&duty.register(), seat, &mut after).map_err(|e| CliAnswer::refuse(1, format!("fleet seat {verb}: {e}; nothing was written")))?;
     }
     Ok(before)
 }
 
-fn setting(duty: &SeatsDuty, raw: &Option<Map<String, Value>>, key: &str, default: Value) -> Value {
+pub(super) fn setting(duty: &SeatsDuty, raw: &Option<Map<String, Value>>, key: &str, default: Value) -> Value {
     if duty.fact_settings.is_some() {
         return duty.fold_setting(key).unwrap_or(default);
     }
@@ -388,21 +391,23 @@ fn serve_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], ack: Option<Help
             let Some(rec) = duty.register().get_map(&seat).ok().flatten() else { continue };
             for h in declared(&rec) {
                 let name = h.get("name").and_then(Value::as_str).unwrap_or("");
-                let doc = read_state(&duty.global_dir, &seat, name);
+                let (doc, unread) = match read_state(&duty.global_dir, &seat, name) { Ok(doc) => (doc, None), Err(e) => (Map::new(), Some(e)) };
                 let mut row = h.clone();
                 if let Some(m) = row.as_object_mut() {
                     m.insert("seat".into(), json!(seat));
+                    if let Some(why) = &unread { m.insert("error".into(), json!(why)); }
                     m.insert("owner_session".into(), doc.get("owner_session").cloned().unwrap_or(Value::Null));
                     m.insert("cursor".into(), doc.get("cursor").cloned().unwrap_or(Value::Null));
                 }
                 rows.push(row);
+                let none = if unread.is_some() { "UNREAD" } else { "none" };
                 let face = h.get("face").and_then(Value::as_str).map(|f| format!("{f} ")).unwrap_or_default();
                 out.push(format!("{face}{}  model {}  owns {}  owner {}  cursor {}",
                     label(&seat, name),
                     h.get("model").and_then(Value::as_str).unwrap_or("None"),
                     h.get("owns").and_then(Value::as_str).unwrap_or("None"),
-                    doc.get("owner_session").and_then(Value::as_str).unwrap_or("none"),
-                    doc.get("cursor").and_then(Value::as_str).unwrap_or("none")));
+                    doc.get("owner_session").and_then(Value::as_str).unwrap_or(none),
+                    doc.get("cursor").and_then(Value::as_str).unwrap_or(none)));
             }
         }
         if flags.contains_key("--json") {
@@ -459,7 +464,7 @@ fn serve_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], ack: Option<Help
         if let Some(f) = parent_face { entry["face"] = json!(f); }
         let mut kept: Vec<Value> = declared(&record).into_iter().filter(|h| h.get("name").and_then(Value::as_str) != Some(name.as_str())).collect();
         kept.push(entry.clone());
-        if let Err(a) = fenced_update(duty, &seat, |rec| { rec.insert(FIELD.into(), json!(kept)); }) { return a; }
+        if let Err(a) = fenced_update(duty, "helper", &seat, |rec| { rec.insert(FIELD.into(), json!(kept)); }) { return a; }
         let model_default = setting(duty, &raw, K_MODEL, json!("opus")).as_str().unwrap_or("opus").to_owned();
         return ok_lines(vec![
             format!("fleet seat helper add: {seat} declares {} (model {}, owns its {owns}, brief {path})", label(&seat, &name), entry["model"].as_str().unwrap_or("")),
@@ -467,14 +472,17 @@ fn serve_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], ack: Option<Help
             "  at a recut it hands over by itself and the lead is told to start the next one".to_owned(),
         ]);
     }
-    let Some(h) = find(&record, &name) else {
+    // A dropped helper's owner still hears the handover at its next beat, finishes the row it is on and releases.
+    let leaving = || matches!(sub, "beat" | "take" | "done" | "release")
+        && read_state(&duty.global_dir, &seat, &name).is_ok_and(|doc| doc.get("owner_session").and_then(Value::as_str).is_some_and(|o| Some(o) == call.session_id()));
+    let Some(h) = find(&record, &name).or_else(|| leaving().then(|| json!({"name": name}))) else {
         return CliAnswer::refuse(1, format!("{say}: {seat} declares no helper {} (`fleet seat helper list {seat}`)", crate::pytext::py_repr(name.as_str())));
     };
     let now = record::now_epoch();
     match sub {
         "drop" => {
             let kept: Vec<Value> = declared(&record).into_iter().filter(|h| h.get("name").and_then(Value::as_str) != Some(name.as_str())).collect();
-            if let Err(a) = fenced_update(duty, &seat, |rec| { rec.insert(FIELD.into(), json!(kept)); }) { return a; }
+            if let Err(a) = fenced_update(duty, "helper", &seat, |rec| { rec.insert(FIELD.into(), json!(kept)); }) { return a; }
             let line = match ask_handover(&duty.global_dir, &seat, &name, now, &format!("the helper was dropped by {ctx_name}")) { Ok(l) => l, Err(e) => return CliAnswer::refuse(1, format!("{say}: {e}")) };
             ok_lines(vec![format!("fleet seat helper drop: {seat} no longer declares {}; {line}", label(&seat, &name))])
         }
@@ -495,7 +503,7 @@ fn serve_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], ack: Option<Help
             ok_lines(body.split('\n').map(str::to_owned).collect())
         }
         "status" => {
-            let doc = read_state(&duty.global_dir, &seat, &name);
+            let doc = match read_state(&duty.global_dir, &seat, &name) { Ok(doc) => doc, Err(e) => return CliAnswer::refuse(1, format!("{say}: {e}")) };
             let stale_s = setting_f(duty, &raw, K_BEAT_STALE, 900.0).max(1.0);
             let beat_at = doc.get("beat").and_then(Value::as_f64);
             let beat_age_s = beat_at.map(|b| (now - b).max(0.0));

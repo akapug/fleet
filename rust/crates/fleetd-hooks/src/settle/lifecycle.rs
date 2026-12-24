@@ -17,7 +17,9 @@ use serde_json::{json, Value};
 
 const SEEN_KEEP: usize = 256;
 const MAX_TRANSCRIPT_SCAN_BYTES: u64 = 16 * 1024 * 1024;
-const SAECHO_PENDING_CACHE_MAX: usize = 128;
+const SAECHO_PENDING_CACHE_MAX: usize = 256;
+const SAECHO_PENDING_MAX_OWNER_ENTRIES: usize = 64;
+const SAECHO_PENDING_MAX_OWNER_BYTES: usize = 64 * 1024;
 const SAECHO_PENDING_PROBE_BYTES: u64 = 64;
 const SAECHO_PENDING_RACY_NS: i128 = 2_000_000_000;
 const SAECHO_SENDER: &str = "sa-echo";
@@ -70,9 +72,55 @@ fn transcript_candidates(agent: &str, session: &str, tpath: Option<&str>, atpath
     out
 }
 
+#[derive(Clone)]
 struct OwnerEntry {
     text: String,
     typed_at: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct CachedOwners {
+    entries: Vec<OwnerEntry>,
+    bytes: usize,
+    overflow: bool,
+}
+
+impl CachedOwners {
+    fn push(&mut self, entry: OwnerEntry) {
+        if self.overflow {
+            return;
+        }
+        let add = entry.text.len() + entry.typed_at.as_ref().map_or(0, String::len);
+        if self.entries.len() >= SAECHO_PENDING_MAX_OWNER_ENTRIES
+            || self.bytes.saturating_add(add) > SAECHO_PENDING_MAX_OWNER_BYTES
+        {
+            self.entries.clear();
+            self.entries.shrink_to_fit();
+            self.bytes = 0;
+            self.overflow = true;
+            return;
+        }
+        self.bytes += add;
+        self.entries.push(entry);
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<OwnerEntry>())
+            .saturating_add(self.bytes)
+    }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn extract_owner_entry(line: &[u8]) -> Option<OwnerEntry> {
+    if !contains_subslice(line, b"user") && !contains_subslice(line, b"\\u") {
+        return None;
+    }
+    serde_json::from_slice::<Value>(line).ok().and_then(|r| owner_entry(&r))
 }
 
 fn owner_entry(row: &Value) -> Option<OwnerEntry> {
@@ -191,6 +239,7 @@ struct SaechoPendingEntry {
     lines: usize,
     head_probe: Vec<u8>,
     tail_probe: Vec<u8>,
+    owners: CachedOwners,
 }
 
 #[derive(Default)]
@@ -259,16 +308,27 @@ fn saecho_verify_probes(file: &fs::File, entry: &SaechoPendingEntry) -> bool {
     head == entry.head_probe && tail == entry.tail_probe
 }
 
-fn count_complete_lines_in_slice(slice: &[u8]) -> (usize, usize) {
+fn count_complete_lines_in_slice(slice: &[u8], owners: &mut CachedOwners) -> (usize, usize) {
     let Some(last_nl) = slice.iter().rposition(|&b| b == b'\n') else {
         return (0, 0);
     };
     let complete = &slice[..=last_nl];
-    let count = complete.iter().filter(|&&b| b == b'\n').count();
+    let mut count = 0usize;
+    for line in complete[..last_nl].split(|&b| b == b'\n') {
+        count += 1;
+        if let Some(entry) = extract_owner_entry(line) {
+            owners.push(entry);
+        }
+    }
     (count, complete.len())
 }
 
-fn count_complete_lines_streaming(file: &mut fs::File, from: u64, limit: u64) -> Option<(usize, u64)> {
+fn count_complete_lines_streaming(
+    file: &mut fs::File,
+    from: u64,
+    limit: u64,
+    owners: &mut CachedOwners,
+) -> Option<(usize, u64)> {
     if from >= limit {
         return Some((0, from));
     }
@@ -285,9 +345,12 @@ fn count_complete_lines_streaming(file: &mut fs::File, from: u64, limit: u64) ->
             break;
         }
         cur += n as u64;
-        if buf.ends_with(b"\n") {
+        if let Some(line) = buf.strip_suffix(b"\n") {
             lines += 1;
             last_complete = cur;
+            if let Some(entry) = extract_owner_entry(line) {
+                owners.push(entry);
+            }
         }
     }
     Some((lines, last_complete))
@@ -316,7 +379,7 @@ pub(crate) fn saecho_pending_census() -> Reading {
     let base = Reading::new(
         "hooks.saecho.pending",
         "settle/lifecycle.rs:SAECHO_PENDING_CACHE",
-        "SAECHO_PENDING_CACHE_MAX (128) incremental subagent transcript line counts",
+        "SAECHO_PENDING_CACHE_MAX (256) incremental subagent transcript line counts and owner entries",
     )
     .bound(SAECHO_PENDING_CACHE_MAX);
     let Some(m) = SAECHO_PENDING_CACHE.get() else {
@@ -330,6 +393,7 @@ pub(crate) fn saecho_pending_census() -> Reading {
                 (p.as_os_str().len()
                     + e.head_probe.capacity()
                     + e.tail_probe.capacity()
+                    + e.owners.heap_bytes()
                     + std::mem::size_of::<SaechoPendingEntry>()) as u64
             })
             .fold(0u64, u64::saturating_add);
@@ -338,7 +402,7 @@ pub(crate) fn saecho_pending_census() -> Reading {
 }
 
 /// Exact complete-line count in `[start, min(size, start + MAX_TRANSCRIPT_SCAN_BYTES))` matching
-/// [`scan_transcript_lines`], served through a bounded incremental stat/probe cache and warm
+/// [`scan_transcript`], served through a bounded incremental stat/probe cache and warm
 /// `transcript_tail` reuse so repeated `chat-delivery` hooks never re-read multi-MiB subagent transcripts.
 pub(crate) fn count_pending_transcript_lines(
     path: &Path,
@@ -404,6 +468,7 @@ pub(crate) fn count_pending_transcript_lines(
                 lines: 0,
                 head_probe: Vec::new(),
                 tail_probe: Vec::new(),
+                owners: CachedOwners::default(),
             },
         );
         return Some(0);
@@ -421,6 +486,7 @@ pub(crate) fn count_pending_transcript_lines(
         (e.dev, e.ino, e.start) == (fdev, fino, fstart)
             && e.counted_end >= fstart
             && e.counted_end <= limit
+            && (fsize > e.size || (fsize == e.size && (fmtime_ns, fctime_ns) == (e.mtime_ns, e.ctime_ns)))
             && saecho_verify_probes(&f, e)
     }) {
         if entry.counted_end == limit {
@@ -446,13 +512,14 @@ pub(crate) fn count_pending_transcript_lines(
             .flatten()
             .filter(|t| (t.dev, t.ino) == (fdev, fino) && t.size == fsize && t.file_start <= entry.counted_end);
 
+        let mut owners = entry.owners;
         let (add_lines, new_end) = if let Some(ref tail) = warm_delta {
             let rel_from = (entry.counted_end - tail.file_start) as usize;
             let rel_to = (limit - tail.file_start) as usize;
-            let (n, used) = count_complete_lines_in_slice(&tail.as_slice()[rel_from..rel_to]);
+            let (n, used) = count_complete_lines_in_slice(&tail.as_slice()[rel_from..rel_to], &mut owners);
             (n, entry.counted_end + used as u64)
         } else {
-            count_complete_lines_streaming(&mut f, entry.counted_end, limit)?
+            count_complete_lines_streaming(&mut f, entry.counted_end, limit, &mut owners)?
         };
         let total_lines = entry.lines + add_lines;
         let probes = if new_end > entry.counted_end {
@@ -475,6 +542,7 @@ pub(crate) fn count_pending_transcript_lines(
                     lines: total_lines,
                     head_probe,
                     tail_probe,
+                    owners,
                 },
             );
         }
@@ -491,15 +559,16 @@ pub(crate) fn count_pending_transcript_lines(
         .flatten()
         .filter(|t| (t.dev, t.ino) == (fdev, fino) && t.size == fsize && t.file_start <= fstart);
 
+    let mut owners = CachedOwners::default();
     let (lines, counted_end, probes) = if let Some(ref tail) = warm_cold {
         let rel_from = (fstart - tail.file_start) as usize;
         let rel_to = (limit - tail.file_start) as usize;
-        let (n, used) = count_complete_lines_in_slice(&tail.as_slice()[rel_from..rel_to]);
+        let (n, used) = count_complete_lines_in_slice(&tail.as_slice()[rel_from..rel_to], &mut owners);
         let end = fstart + used as u64;
         let p = saecho_probes_from_slice(tail.as_slice(), fstart, end, tail.file_start);
         (n, end, p)
     } else {
-        let (n, end) = count_complete_lines_streaming(&mut f, fstart, limit)?;
+        let (n, end) = count_complete_lines_streaming(&mut f, fstart, limit, &mut owners)?;
         let p = saecho_probes_from_file(&f, fstart, end);
         (n, end, p)
     };
@@ -518,39 +587,75 @@ pub(crate) fn count_pending_transcript_lines(
                 lines,
                 head_probe,
                 tail_probe,
+                owners,
             },
         );
     }
     Some(lines)
 }
 
-/// Pending counts and the sweep parses the same complete rows. Bound the reader before buffering, keep only one row,
-/// and leave a partial tail (including one cut by the byte limit) for the next sweep. Discard results on read error.
-pub(crate) fn scan_transcript_lines(path: &Path, prior: (u64, u64), mut visit: impl FnMut(&[u8])) -> Option<(u64, u64)> {
-    let (mut f, meta) = open_transcript(path)?;
-    let mut off = scan_start(&meta, prior);
-    if off.0 == meta.len() { return Some(off); }
-    f.seek(SeekFrom::Start(off.0)).ok()?;
-    let mut reader = BufReader::new(f.take(MAX_TRANSCRIPT_SCAN_BYTES));
+fn scan_file_owner_entries(file: &mut fs::File, from: u64, limit: u64, out: &mut Vec<OwnerEntry>) -> Option<u64> {
+    if from >= limit {
+        return Some(from);
+    }
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, std::io::Read::by_ref(file).take(limit - from));
+    let mut cur = from;
     let mut row = Vec::new();
     loop {
         row.clear();
         let n = reader.read_until(b'\n', &mut row).ok()?;
-        let Some(line) = row.strip_suffix(b"\n") else { return Some(off) };
-        visit(line);
-        off.0 += n as u64;
+        let Some(line) = row.strip_suffix(b"\n") else { return Some(cur) };
+        if let Some(entry) = extract_owner_entry(line) {
+            out.push(entry);
+        }
+        cur += n as u64;
     }
 }
 
 fn scan_transcript(path: &Path, prior: (u64, u64)) -> (Vec<OwnerEntry>, (u64, u64), bool) {
-    let mut entries = Vec::new();
-    let cursor = scan_transcript_lines(path, prior, |line| {
-        if let Some(entry) = serde_json::from_slice::<Value>(line).ok().and_then(|r| owner_entry(&r)) {
-            entries.push(entry);
+    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let Some((mut f, meta)) = open_transcript(&real) else {
+        return (Vec::new(), prior, false);
+    };
+    let off = scan_start(&meta, prior);
+    let fsize = meta.len();
+    if off.0 == fsize {
+        return (Vec::new(), off, true);
+    }
+    let fdev = meta.dev();
+    let fino = meta.ino();
+    let (fmtime_ns, fctime_ns) = saecho_meta_ns(&meta);
+    let fstart = off.0;
+    let limit = fsize.min(fstart.saturating_add(MAX_TRANSCRIPT_SCAN_BYTES));
+
+    let cached = SAECHO_PENDING_CACHE
+        .get()
+        .and_then(|c| c.lock().unwrap_or_else(|e| e.into_inner()).entries.get(&real).cloned());
+    if let Some(entry) = cached.filter(|e| {
+        !e.owners.overflow
+            && (e.dev, e.ino, e.start) == (fdev, fino, fstart)
+            && e.counted_end >= fstart
+            && e.counted_end <= limit
+            && (fsize > e.size || (fsize == e.size && (fmtime_ns, fctime_ns) == (e.mtime_ns, e.ctime_ns)))
+            && ((fsize == e.size
+                && (fmtime_ns, fctime_ns) == (e.mtime_ns, e.ctime_ns)
+                && saecho_settled(fmtime_ns, fctime_ns))
+                || saecho_verify_probes(&f, e))
+    }) {
+        let mut entries = entry.owners.entries;
+        if fsize == entry.size {
+            return (entries, (entry.counted_end, fino), true);
         }
-    });
-    match cursor {
-        Some(off) => (entries, off, true),
+        return match scan_file_owner_entries(&mut f, entry.counted_end, limit, &mut entries) {
+            Some(end) => (entries, (end, fino), true),
+            None => (Vec::new(), prior, false),
+        };
+    }
+
+    let mut entries = Vec::new();
+    match scan_file_owner_entries(&mut f, fstart, limit, &mut entries) {
+        Some(end) => (entries, (end, fino), true),
         None => (Vec::new(), prior, false),
     }
 }
@@ -720,7 +825,33 @@ pub(crate) fn saecho_sweep_with_store(
 
     let tail = |v: Vec<Value>| v.into_iter().rev().take(SEEN_KEEP).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>();
     let doc = json!({ "agent": agent, "offset": [final_off.0, final_off.1], "seen": tail(seen), "seen_text": tail(seen_text), "session": session, "v": 2 });
-    replace_atomic(&spath, pyjson::dumps_spaced(&PyJson::from(&doc)).as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| format!("saecho save: {e}"))
+    replace_atomic(&spath, pyjson::dumps_spaced(&PyJson::from(&doc)).as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| format!("saecho save: {e}"))?;
+    if ok && final_off != prior {
+        let real = fs::canonicalize(&path).unwrap_or(path);
+        if let Ok(meta) = fs::symlink_metadata(&real) {
+            if meta.file_type().is_file() && meta.ino() == final_off.1 && meta.len() == final_off.0 {
+                let (mtime_ns, ctime_ns) = saecho_meta_ns(&meta);
+                saecho_cache_store(
+                    real,
+                    SaechoPendingEntry {
+                        tick: 0,
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                        size: final_off.0,
+                        mtime_ns,
+                        ctime_ns,
+                        start: final_off.0,
+                        counted_end: final_off.0,
+                        lines: 0,
+                        head_probe: Vec::new(),
+                        tail_probe: Vec::new(),
+                        owners: CachedOwners::default(),
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

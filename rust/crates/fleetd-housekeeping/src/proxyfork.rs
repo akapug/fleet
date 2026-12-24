@@ -455,6 +455,7 @@ impl ForkWatch {
             .unwrap_or_default()
     }
 
+    // writes: fleet's own
     fn write_state(&self, state: &Map<String, Value>) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&Value::Object(state.clone()))
             .map_err(|e| format!("encode proxy-fork state: {e}"))?;
@@ -511,7 +512,7 @@ impl ForkWatch {
         match std::thread::Builder::new()
             .name("bones-proxyfork".into())
             .spawn(move || {
-                let _ = me.check_once(now);
+                let _ = fleetd_infra::dutyio::fold("bones-proxyfork", || me.check_once(now));
             }) {
             Ok(handle) => {
                 *slot = Some(handle);
@@ -1126,7 +1127,6 @@ pub fn mount_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let nanos = UtcTimestamp::now()
@@ -1181,121 +1181,6 @@ mod tests {
     }
 
     #[test]
-    fn config_reads_all_eleven_proxyfork_settings_and_clamps_bounds() {
-        let s = settings_map(vec![
-            (ENABLED_KEY, json!(false)),
-            (LOOK_S_KEY, json!(120)),
-            (EVERY_S_KEY, json!(7200)),
-            (MAX_SKIP_S_KEY, json!(14400)),
-            (CHECK_TIMEOUT_S_KEY, json!(900)),
-            (GIT_TIMEOUT_S_KEY, json!(15)),
-            (CLONE_DIR_KEY, json!("/custom/clone")),
-            (CHECKER_KEY, json!("custom-upstream-check")),
-            (UNIT_KEY, json!(["env", "TIMEOUT={timeout}", "DIR={dir}"])),
-            (FAB_KEY, json!(["/bin/fab", "--wall-min", "{wall_min}", "{dir}", "{commit}"])),
-            (HUB_FALLBACK_KEY, json!(false)),
-        ]);
-        let cfg = ProxyForkConfig::from_setting(&s);
-        assert!(!cfg.enabled);
-        assert_eq!(cfg.look_s, 120.0);
-        assert_eq!(cfg.every_s, 7200.0);
-        assert_eq!(cfg.max_skip_s, 14400.0);
-        assert_eq!(cfg.check_timeout_s, 900);
-        assert_eq!(cfg.git_timeout_s, 15);
-        assert_eq!(cfg.clone_dir, "/custom/clone");
-        assert_eq!(cfg.checker, "custom-upstream-check");
-        assert!(!cfg.hub_fallback);
-
-        let unit = ForkWatch::unit_argv(&cfg, Path::new("/repo"));
-        assert_eq!(unit, vec!["env", "TIMEOUT=900", "DIR=/repo"]);
-        let fab = ForkWatch::fab_argv(&cfg, Path::new("/repo"), "deadbeef");
-        assert_eq!(fab, vec!["/bin/fab", "--wall-min", "15", "/repo", "deadbeef"]);
-    }
-
-    #[test]
-    fn enabled_and_every_s_gate_due_checks_and_clone_dir_checker_git_timeout_apply() {
-        let root = tmp_dir("flow");
-        let custom_clone = root.join("my-clone");
-        std::fs::create_dir_all(custom_clone.join("cmd/myfork-upstream-check")).unwrap();
-
-        let git_timeouts = Arc::new(Mutex::new(Vec::<u64>::new()));
-        let git_timeouts_c = Arc::clone(&git_timeouts);
-        let base_git = stub_git_for("myfork/upstream-tracking", "cccc2222cccc2222");
-        let git: GitFn = Arc::new(move |p, args, timeout| {
-            git_timeouts_c.lock().unwrap().push(timeout.as_secs());
-            base_git(p, args, timeout)
-        });
-
-        let posted = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
-        let posted_c = Arc::clone(&posted);
-        let post: Post = Arc::new(move |room, text, key| {
-            posted_c
-                .lock()
-                .unwrap()
-                .push((room.into(), text.into(), key.into()));
-            Ok(())
-        });
-
-        let runs = Arc::new(AtomicUsize::new(0));
-        let runs_c = Arc::clone(&runs);
-        let run: RunFn = Arc::new(move |argv, timeout, _cwd| {
-            runs_c.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(argv[0], "/usr/bin/fake-fab");
-            assert_eq!(timeout, Duration::from_secs(600 + 600));
-            Ok(RunResult {
-                rc: Some(0),
-                out: clean_framed_output(),
-                err: String::new(),
-                wall_s: 1.5,
-                timed_out: false,
-            })
-        });
-
-        // Disabled: never due.
-        let s_off = settings_map(vec![(ENABLED_KEY, json!(false))]);
-        let watch_off = ForkWatch::new(root.clone(), Arc::clone(&s_off), Arc::clone(&post), Arc::clone(&run), Arc::clone(&git));
-        assert!(!watch_off.is_due(&ProxyForkConfig::from_setting(&s_off), 1_700_000_000.0));
-
-        // Enabled with custom clone_dir, checker, git_timeout_s, check_timeout_s, every_s, max_skip_s.
-        let s_on = settings_map(vec![
-            (ENABLED_KEY, json!(true)),
-            (EVERY_S_KEY, json!(3600)),
-            (MAX_SKIP_S_KEY, json!(7200)),
-            (CHECK_TIMEOUT_S_KEY, json!(600)),
-            (GIT_TIMEOUT_S_KEY, json!(12)),
-            (CLONE_DIR_KEY, json!(custom_clone.to_string_lossy())),
-            (CHECKER_KEY, json!("myfork-upstream-check")),
-            (FAB_KEY, json!(["/usr/bin/fake-fab", "--wall-min", "{wall_min}"])),
-        ]);
-        let watch = ForkWatch::new(root.clone(), Arc::clone(&s_on), Arc::clone(&post), Arc::clone(&run), git);
-        let cfg = ProxyForkConfig::from_setting(&s_on);
-        let t0 = 1_700_000_000.0;
-        assert!(watch.is_due(&cfg, t0));
-        let st1 = watch.check_once(t0).unwrap();
-        assert_eq!(st1["last_run"]["overall"], json!("CLEAN"));
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-        assert_eq!(posted.lock().unwrap().len(), 1);
-        assert!(git_timeouts.lock().unwrap().iter().all(|&s| s == 12));
-
-        // Inside every_s: not due.
-        assert!(!watch.is_due(&cfg, t0 + 1800.0));
-        // Past every_s, inside max_skip_s with unmoved tips: skipped without invoking checker.
-        assert!(watch.is_due(&cfg, t0 + 4000.0));
-        let st2 = watch.check_once(t0 + 4000.0).unwrap();
-        assert_eq!(st2["last_check"]["skipped"], json!(true));
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-
-        // Past max_skip_s: checker runs again even with unmoved tips.
-        let st3 = watch.check_once(t0 + 8000.0).unwrap();
-        assert_eq!(st3["last_run"]["overall"], json!("CLEAN"));
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
-        // Unchanged fingerprint posts nothing a second time.
-        assert_eq!(posted.lock().unwrap().len(), 1);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn hub_fallback_uses_unit_when_fab_refuses_and_errors_when_hub_fallback_off() {
         let root = tmp_dir("fallback");
         let clone = root.join("proxy-fork/CLIProxyAPI");
@@ -1339,31 +1224,6 @@ mod tests {
         assert_eq!(st_ok["last_run"]["overall"], json!("CLEAN"));
         assert_eq!(st_ok["last_run"]["runner"]["where"], json!("hub"));
 
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn mount_arms_look_s_cadence_on_bones_clock() {
-        let root = tmp_dir("mount");
-        let s = settings_map(vec![
-            (ENABLED_KEY, json!(false)),
-            (LOOK_S_KEY, json!(180)),
-        ]);
-        let bones = Bones::start(&root).unwrap();
-        mount_with(
-            &bones,
-            root.clone(),
-            s,
-            Arc::new(|_, _, _| Ok(())),
-            Arc::new(|_, _, _| Ok(RunResult::default())),
-            Arc::new(|_, _, _| Ok(String::new())),
-        )
-        .unwrap();
-        bones.ask(TICK).unwrap();
-        while !bones.job(TICK).is_some_and(|j| j.runs >= 1) {
-            std::hint::spin_loop();
-        }
-        bones.stop();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -210,7 +210,7 @@ pub fn takes(state_root: &Path, ttl: f64, now: f64) -> Result<Vec<Take>, String>
     if !path.try_exists().map_err(|e| format!("{}: {e}", path.display()))? {
         return Ok(Vec::new());
     }
-    // Resident::live_count holds the census mutex here. A launch holds the file lock and then
+    // Resident::live_split holds the census mutex here. A launch holds the file lock and then
     // samples that same census. Report UNKNOWN on contention rather than waiting in reverse order.
     locked(&path, false, |takes| {
         takes.retain(|_, t| t.holds(now, ttl));

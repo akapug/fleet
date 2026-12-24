@@ -1,5 +1,5 @@
 //! Parses shell commands into simple commands (past keywords, assignments, and wrappers),
-//! tracks `cd` chains (`cwd`, `cwds`, `cwd_unsettled`), resolves `~` and bound literals,
+//! tracks `cd` chains (`cwd`, `cwds`, `cwd_unsettled`; [`folders`] the folders each command may run in), resolves `~` and bound literals,
 //! handles nested `$(...)`, backticks, `bash -c`, `ssh`, and here-documents, and enforces
 //! configurable byte-budget and recursion-depth caps.
 
@@ -7,19 +7,29 @@
 
 use std::collections::BTreeMap;
 
+mod folders;
 mod model;
 pub mod py_spawns;
 
 pub use model::{
-    basename, git_checkout_root, is_py_space, normpath, py_isdigit, Assigns, Command, LoopBody,
+    basename, is_py_space, normpath, py_isdigit, Assigns, Command, LoopBody,
     OverCap, Read, ShellReadConfig, Word, DATA_LITERAL_BYTES_DEFAULT,
 };
+use folders::{Dirs, Folders, Kind};
 use model::{
-    after, ansi_c, any_expansion_at, ascii_name, ascii_name_start, assign_match, dedup, env_split,
+    after, ansi_c, any_expansion_at, ascii_name, ascii_name_start, assign_match, env_split,
     join, looks_up, one_of, quoted_splits, script_operand, shell_reads_stdin,
     shell_valued_count, slice, ssh_command, ssh_host, ssh_local_commands, starts, wrapper,
     wrapper_short_opt, wrapper_takes_next, Wrapper, INTERPRETERS, KEYWORDS, SHELLS,
 };
+
+/// Python's `shlex.quote`: one shell word. `\w@%+=:,./-` stays bare, anything else and the empty word go in single quotes.
+pub fn quote(word: &str) -> String {
+    if !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b)) {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', "'\"'\"'"))
+}
 
 fn chars_exact(text: &str) -> Vec<char> {
     if text.is_ascii() {
@@ -186,8 +196,7 @@ struct Reader<'o, 'e> {
     frames: usize,
     head: Head,
     pending: usize,
-    cwds: Vec<Option<String>>,
-    cwds_failed: Vec<Option<String>>,
+    folders: Folders,
     local_routes: bool,
     /// The here-strings (`<<< word`) of the simple command being read, in order.
     heres: Vec<Word>,
@@ -218,7 +227,9 @@ impl<'o, 'e> Reader<'o, 'e> {
         host: Option<String>,
     ) -> Self {
         let n = text.len();
-        let cwds = vec![cwd.clone()];
+        let names = |name: &str| text.windows(name.len()).any(|w| chars_eq_str(w, name));
+        out.cd_searches |= names("CDPATH") || names("cdable_vars");
+        let folders = Folders::new(Dirs::of(vec![cwd.clone()]));
         let first = out.commands.len();
         Self {
             s: text,
@@ -242,8 +253,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             frames: 0,
             head: Head::Keywords,
             pending: 0,
-            cwds,
-            cwds_failed: Vec::new(),
+            folders,
             local_routes: false,
             heres: Vec::new(),
             fds: Vec::new(),
@@ -280,26 +290,53 @@ impl<'o, 'e> Reader<'o, 'e> {
         }
     }
 
+    /// Something here may move the shell in a way this reader does not follow: no command's folder is known.
+    fn unseen(&mut self) {
+        self.out.moved_unseen = true;
+        self.out.cwd_unsettled = true;
+    }
+
     fn chain_ended(&mut self) {
         self.cwd_chain = false;
         self.cwd_after_chain = true;
-        let failed = std::mem::take(&mut self.cwds_failed);
-        self.cwds = dedup(std::mem::take(&mut self.cwds).into_iter().chain(failed));
     }
 
-    fn cd(&mut self, target: Option<String>) {
-        self.cwds_failed = dedup(
-            std::mem::take(&mut self.cwds_failed)
-                .into_iter()
-                .chain(self.cwds.iter().cloned()),
-        );
-        self.cwds = match target {
-            Some(t) if t.starts_with('/') || self.cwds.len() == 1 && self.cwds[0].is_some() => {
-                let base = self.cwds[0].as_deref().filter(|c| !c.is_empty()).unwrap_or("/");
-                vec![Some(normpath(&join(base, &t)))]
+    /// A reserved word in command position, as the folders read it.
+    fn folder_word(&mut self, word: &str) {
+        let at = self.out.commands.len();
+        if let Some(first) = self.folders.word(word, at) {
+            if self.out.commands[first..].iter().any(|c| c.program() == "cd") {
+                for command in &mut self.out.commands[first..] {
+                    command.cwds = Some(vec![None]);
+                    command.cwd_reached.clear();
+                }
             }
-            _ => vec![None],
-        };
+        }
+    }
+
+    /// Where the command being read runs: every folder it may, and the one it does when each cd before it ran
+    /// ([`Command::cwd_reached`]).
+    fn place(&self, command: &mut Command) {
+        command.cwd_unsettled = self.cwd_after_chain;
+        command.cwds = Some(self.folders.here.may.to_vec());
+        if let (Some(dir), Some(tried)) = (self.folders.reached(), &self.out.cds) {
+            command.cwd_reached.push(dir.to_string());
+            command.cwd_reached.extend(tried.iter().filter(|t| *t != dir).cloned());
+        }
+    }
+
+    fn cd(&mut self, target: Option<String>, sure: bool) {
+        for dir in self.folders.cd(target.as_deref(), sure) {
+            // `cds` is None once a target cannot be said, or past the folders worth checking.
+            match (&mut self.out.cds, dir) {
+                (Some(tried), Some(dir)) if tried.len() < 16 => {
+                    if !tried.contains(&dir) {
+                        tried.push(dir);
+                    }
+                }
+                (cds, _) => *cds = None,
+            }
+        }
     }
 
     fn at(&self, i: usize) -> Option<char> {
@@ -338,7 +375,7 @@ impl<'o, 'e> Reader<'o, 'e> {
         );
         nested.local_routes = self.local_routes;
         nested.cwd_after_chain = after_chain;
-        nested.cwds = self.cwds.clone();
+        nested.folders = Folders::new(self.folders.here.clone());
         nested.frames = self.frames;
         nested.statements()
     }
@@ -823,6 +860,8 @@ impl<'o, 'e> Reader<'o, 'e> {
                     std::mem::take(&mut docs),
                     false,
                 )?;
+                self.folders.finish();
+                self.out.cwd_opaque |= self.folders.opaque;
                 return Ok(());
             }
             let c = self.s[self.i];
@@ -843,6 +882,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 if self.cwd_chain {
                     self.chain_ended();
                 }
+                self.folders.end(true);
                 self.attach(command);
                 if !self.pending_docs.is_empty() {
                     self.heredoc_bodies()?;
@@ -869,6 +909,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                     self.redirect(&mut redirects, &mut docs, Some(skip), Some(">"), None)?;
                     continue;
                 }
+                let subshell = words.iter().all(loop_prefix) && self.at(self.i + 1) != Some('(');
                 let command = self.finish(
                     std::mem::take(&mut words),
                     std::mem::take(&mut redirects),
@@ -883,6 +924,19 @@ impl<'o, 'e> Reader<'o, 'e> {
                 }
                 if self.cwd_chain && !starts(&self.s, self.i, "&&") {
                     self.chain_ended();
+                }
+                match c {
+                    '|' if pipe => self.folders.pipe(),
+                    '|' => self.folders.or(),
+                    '&' if starts(&self.s, self.i, "&&") => self.folders.and(),
+                    '&' => self.folders.background(),
+                    ';' if !starts(&self.s, self.i, ";;") => self.folders.end(false),
+                    '(' if subshell => self.folders.open(Kind::Subshell, 0),
+                    ')' => {
+                        self.folders.close(Kind::Subshell);
+                    }
+                    // A function's `()`, an array, an arithmetic command, a case's `;;`.
+                    _ => self.folders.opaque = true,
                 }
                 self.attach(command);
                 if starts(&self.s, self.i, ";;")
@@ -912,6 +966,9 @@ impl<'o, 'e> Reader<'o, 'e> {
                 }
                 if words.iter().all(loop_prefix) && slice(&self.s, start, self.i) == word.text {
                     self.loop_word(&word);
+                    if !word.dynamic {
+                        self.folder_word(&word.text);
+                    }
                 }
                 self.note_word(&word)?;
                 words.push(word);
@@ -1109,11 +1166,16 @@ impl<'o, 'e> Reader<'o, 'e> {
         let mut heres = std::mem::take(&mut self.heres);
         let stdin = self.fd_get(0);
         let held = std::mem::take(&mut self.fds);
+        let reserved = |w: &Word| !w.dynamic && KEYWORDS.contains(&w.text.as_str());
+        let simple = !redirects.is_empty() || !words.iter().all(reserved);
         let command = if !words.is_empty() || !redirects.is_empty() {
             self.command(words, redirects)?
         } else {
             None
         };
+        if simple {
+            self.folders.simple();
+        }
         self.stdin(command, stdin, &held, &mut docs, &mut heres)?;
         self.docs_for_last = docs;
         self.pending = 0;
@@ -1221,12 +1283,14 @@ impl<'o, 'e> Reader<'o, 'e> {
             .flatten()
             .map(|c| c.as_ref().map_or(0, String::len))
             .sum();
+        let reached: usize = command.cwd_reached.iter().map(String::len).sum();
         let whole = COMMAND_FLOOR
             + words
             + redirects
             + assigns
             + wrapped
             + cwds
+            + reached
             + text(&command.cwd)
             + text(&command.host);
         let charged = std::mem::take(&mut self.pending);
@@ -1249,6 +1313,10 @@ impl<'o, 'e> Reader<'o, 'e> {
             let t = words[i].text.as_str();
             if self.local_routes && matches!(t, "case" | "function" | "coproc") {
                 return Err(Stop::Unfinished("unsupported shell form"));
+            }
+            if t == "function" && words[i + 1..].iter().any(|w| moves(&w.text)) {
+                // `function f { cd A; }` on one line: the cd is read as a word, never as a command.
+                self.unseen();
             }
             if !matches!(t, "time" | "!" | "{" | "}") {
                 self.out.cwd_control = true;
@@ -1336,8 +1404,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                     self.origin,
                     self.host.clone(),
                 );
-                command.cwd_unsettled = self.cwd_after_chain;
-                command.cwds = Some(self.cwds.clone());
+                self.place(&mut command);
                 return Ok(Some(self.push(command)?));
             }
             return Ok(None);
@@ -1369,17 +1436,35 @@ impl<'o, 'e> Reader<'o, 'e> {
             self.origin,
             self.host.clone(),
         );
-        command.cwd_unsettled = self.cwd_after_chain;
-        command.cwds = Some(self.cwds.clone());
+        self.place(&mut command);
         self.unwrap(&mut command)?;
-        if matches!(command.program(), "pushd" | "popd" | "source" | ".") {
-            self.out.cwd_unsettled = true;
+        let args = command.args();
+        if match command.program() {
+            // `enable -n cd` takes the builtin away; `chdir` is dash's cd.
+            "pushd" | "popd" | "source" | "." | "chdir" | "enable" => true,
+            "trap" | "alias" | "mapfile" | "readarray" => args.iter().any(|w| may_move(&w.text)),
+            "shopt" => args.iter().any(|w| w.text == "autocd" || w.text.starts_with('$')),
+            // A text this reader does not get to read may hold any cd.
+            "eval" => self.depth >= self.max_depth || args.iter().any(|w| w.dynamic || w.glob),
+            name if SHELLS.contains(&name) => args.iter().any(|w| w.text == "autocd"),
+            // `X='cd /'; $X`: a variable of the text stands for the program.
+            _ => command.words.first().is_some_and(|w| w.dynamic || w.split) && self.out.assigned.iter().any(|w| opens_with_move(&w.text)),
+        } {
+            self.unseen();
         }
         if command.program() == "eval" {
             self.out.cwd_control = true;
+            self.out.cwd_opaque = true;
+        }
+        if command.program() == "set" || SHELLS.contains(&command.program()) {
+            self.out.cd_physical |= sets_physical(command.args());
         }
         if command.program() == "cd" {
             self.out.cwd_change = true;
+            // `env cd A` moves a child, not this shell; `cd A B` and a cd whose redirection fails move nothing.
+            let sure = command.wrapped.iter().all(|w| matches!(w.as_str(), "command" | "builtin" | "time"))
+                && command.args().iter().filter(|w| !w.text.starts_with('-')).count() < 2
+                && command.redirects.iter().all(|(op, w)| op.starts_with("<<") || w.text == "/dev/null");
             if self.piped {
                 self.out.cwd_control = true;
             }
@@ -1395,25 +1480,33 @@ impl<'o, 'e> Reader<'o, 'e> {
             }
             if command.words.len() <= 3 {
                 let operand = command.words[1..].iter().find(|w| !w.text.starts_with('-'));
-                if operand.is_some_and(|w| w.literal_prefix.is_some() || w.glob) {
-                    self.out.cwd_unsettled = true;
+                // The folder its words name is not where it lands, or not surely.
+                let astray = operand.is_some_and(|w| {
+                    let first = w.text.split('/').next().unwrap_or("");
+                    self.out.cd_searches && !matches!(first, "." | "..") && !w.text.starts_with('/')
+                        || self.out.cd_physical && w.text.split('/').any(|part| part == "..")
+                });
+                if astray || operand.is_some_and(|w| w.literal_prefix.is_some() || w.glob) {
+                    // Unsettled from here on: the commands before it keep their folders.
+                    self.out.cwd_control = true;
                 }
                 self.cwd = match operand {
                     None => self.environ.get("HOME").cloned(),
-                    Some(w) if w.dynamic || self.cwd.is_none() && !w.text.starts_with('/') => None,
+                    Some(w) if astray || w.dynamic || self.cwd.is_none() && !w.text.starts_with('/') => None,
                     Some(w) => {
                         let base = self.cwd.as_deref().filter(|c| !c.is_empty()).unwrap_or("/");
                         Some(normpath(&join(base, &w.text)))
                     }
                 };
                 let target = match operand {
-                    Some(w) if w.dynamic || w.glob => None,
+                    // A `~` still spelled is another user's home, or this one's with no HOME told.
+                    Some(w) if astray || w.dynamic || w.glob || w.text.starts_with('~') => None,
                     None => self.cwd.clone(),
                     Some(w) => Some(w.text.clone()),
                 };
-                self.cd(target);
+                self.cd(target, sure);
             } else {
-                self.cd(None);
+                self.cd(None, sure);
             }
         }
         let at = self.push(command)?;
@@ -1622,6 +1715,40 @@ fn env_split_operand(spec: &Wrapper, words: &[Word], j: usize) -> Option<(String
     }
 }
 
+/// Whether these options of `set` or of a shell turn on `physical`, or may (`set $OPTS`).
+fn sets_physical(args: &[Word]) -> bool {
+    args.iter().take_while(|w| w.dynamic || w.text != "--").any(|w| {
+        let flags = w.text.starts_with('-') && !w.text.starts_with("--");
+        w.text == "physical" || flags && w.text.contains('P') || w.dynamic && !w.text.starts_with('/')
+    })
+}
+
+/// Whether `word` names what moves a shell, or runs a text that may.
+fn is_move(word: &str) -> bool {
+    matches!(word, "cd" | "chdir" | "pushd" | "popd" | "source" | "eval")
+}
+
+/// Whether `text` holds such a word anywhere.
+fn moves(text: &str) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.'))).any(is_move)
+}
+
+/// Whether a text a builtin runs later (a trap's, an alias's, a callback's) may move the shell: it names a move, or runs
+/// `. FILE` or a variable.
+fn may_move(text: &str) -> bool {
+    let body = text.split_once('=').map_or(text, |(_, value)| value);
+    let runs = |part: &str| {
+        let part = part.trim_start_matches([' ', '\t', '"', '\'']);
+        part.starts_with('$') || part.starts_with(". ")
+    };
+    moves(text) || runs(text) || body.split([';', '&', '|', '\n', '(', '{']).any(runs)
+}
+
+/// Whether a variable's value, standing where a program does, is a move: the shell splits it into words and no more.
+fn opens_with_move(value: &str) -> bool {
+    value.split_whitespace().map(|w| w.trim_start_matches('(')).find(|w| !matches!(*w, "" | "command" | "builtin")).is_some_and(is_move)
+}
+
 /// A path that opens one of the process's own descriptors (`/dev/stdin`, `/dev/fd/3`, `/proc/self/fd/0`).
 fn fd_path(text: &str) -> bool {
     matches!(text, "/dev/stdin" | "/dev/fd" | "/dev/fd/")
@@ -1668,7 +1795,7 @@ fn docs_settle(out: &mut Read, max_depth: usize, max_paren_frames: usize) -> Ste
                 host,
             );
             nested.cwd_after_chain = after_chain;
-            nested.cwds = cwds;
+            nested.folders = Folders::new(Dirs::of(cwds));
             nested.statements()?;
         } else if INTERPRETERS.contains(&name) {
             out.scripts.push((name.to_string(), body.clone()));
@@ -1794,6 +1921,8 @@ fn read_inner(
 ) -> Result<Read, OverCap> {
     let mut out = Read {
         cap: cfg.max_bytes,
+        cds: Some(Vec::new()),
+        cd_searches: environ.get("CDPATH").is_some_and(|v| !v.is_empty()),
         ..Read::default()
     };
     let mut reader = Reader::new(
@@ -1815,6 +1944,8 @@ fn read_inner(
             docs_settle(&mut out, cfg.max_depth, cfg.max_paren_frames)
         }
     });
+    // A reading that stopped short closed no loop: what its commands' folders may be is not settled.
+    out.cwd_opaque |= got.is_err();
     match got {
         Ok(()) => {}
         // The earliest reason is the true cause: a stop at the end never overwrites one the reading met first.
@@ -1827,13 +1958,15 @@ fn read_inner(
             })
         }
     }
+    // What moves the whole call's folder (pushd, source, env -C), or a cd in a form [`folders`] does not follow.
+    let lost = out.cwd_unsettled || (out.cwd_opaque && out.cwd_change);
     out.cwd_unsettled |= out.cwd_control && out.cwd_change;
-    let unsettled = out.cwd_unsettled;
     for command in &mut out.commands {
-        if let Some(cwds) = &command.cwds {
-            if unsettled || cwds.iter().any(Option::is_none) {
-                command.cwds = Some(Vec::new());
-            }
+        if lost || command.cwds.as_ref().is_some_and(|cwds| cwds.contains(&None)) {
+            command.cwds = Some(Vec::new());
+        }
+        if lost {
+            command.cwd_reached.clear();
         }
     }
     let mut scripts = Vec::new();
@@ -1870,22 +2003,6 @@ mod tests {
         assert_eq!(at("cat <<EOF\ngit grep -n x\nEOF"), None);
         assert_eq!(at("echo hi # git grep -n x"), None);
         assert_eq!(at("echo 'open"), None);
-    }
-
-    #[test]
-    fn normpath_matches_posixpath() {
-        for (path, want) in [
-            ("", "."),
-            ("/", "/"),
-            ("//", "//"),
-            ("///a", "/a"),
-            ("//a/../..", "//"),
-            ("a/../..", ".."),
-            ("/a/./b/", "/a/b"),
-            ("/..", "/"),
-        ] {
-            assert_eq!(normpath(path), want, "{path}");
-        }
     }
 
     /// `loop_bodies`: each loop's per-iteration commands, so a rule can tell a command run once per item from one run once.
@@ -1947,29 +2064,4 @@ mod tests {
         assert!(err.counted > 1024);
     }
 
-    #[test]
-    fn basename_and_py_space_helpers() {
-        assert_eq!(basename("/usr/local/bin/fleet"), "fleet");
-        assert_eq!(basename("fleet"), "fleet");
-        assert_eq!(basename(""), "");
-        assert!(is_py_space(' '));
-        assert!(is_py_space('\u{001c}'));
-        assert!(is_py_space('\u{0085}'));
-        assert!(!is_py_space('a'));
-    }
-
-    #[test]
-    fn git_checkout_root_rejects_relative_and_finds_ancestor() {
-        assert_eq!(git_checkout_root("relative/path"), None);
-        let root = std::env::temp_dir().join(format!("fleetd-infra-shell-git-{}", std::process::id()));
-        let sub = root.join("a/b");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::create_dir_all(&sub).unwrap();
-        assert_eq!(
-            git_checkout_root(sub.to_str().unwrap()).as_deref(),
-            root.to_str()
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

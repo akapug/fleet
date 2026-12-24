@@ -226,6 +226,9 @@ pub fn activated() -> bool {
         && std::env::var_os("LISTEN_FDS").is_some()
 }
 
+/// The environment word naming the switcher's accept gate: the path of a Unix stream socket the switcher listens on
+/// while it hands the held socket from the front serving it to this one (go/staging/handover.go `handover`). Unset, the
+/// front starts as it always has.
 pub const ACCEPT_GATE_ENV: &str = "FLEETD_ACCEPT_GATE";
 
 /// The word a gated front reads on its gate before it takes a dial: anything else, or the gate closing, ends its start.
@@ -253,33 +256,50 @@ pub fn gate_opened() -> bool {
     GATE_OPENED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Wait at the gate: dial it, say `armed <pid>` once everything a start builds is built, and read one line. `go` opens
-/// it: the switcher has stopped the front that was serving (it closed its listener), so this one may take the dials
-/// queued on the held socket and say its phase. Any other line, or the gate closing, refuses the start: the switcher
-/// gave up the handover, and the front that was serving was never touched. No deadline of its own: the switcher bounds
-/// the handover and closes the gate past it, and a gate the switcher left behind reads closed.
-pub fn wait_gate(gate: &Path) -> Result<(), String> {
-    let mut conn = via_dir(gate, |p| UnixStream::connect(p))
-        .map_err(|e| format!("{ACCEPT_GATE_ENV} {}: {e}", gate.display()))?;
-    writeln!(conn, "armed {}", std::process::id())
-        .map_err(|e| format!("{ACCEPT_GATE_ENV} {}: {e}", gate.display()))?;
-    let mut line = String::new();
-    BufReader::new(conn.take(GATE_LINE_MAX))
-        .read_line(&mut line)
-        .map_err(|e| format!("{ACCEPT_GATE_ENV} {}: {e}", gate.display()))?;
-    match line.trim_end_matches('\n') {
-        GATE_GO => {
-            GATE_OPENED.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
+/// What the serving front says to a next front that armed `store`: it let the identity store go and still serves.
+pub const GATE_STORE: &str = "store";
+
+/// What that next front answers once it holds the store and answered its own calls: it can take the socket.
+pub const GATE_SERVES: &str = "serves";
+
+/// This start's side of its gate. It dials it and says `armed <pid>` once everything a start builds is built (`armed <pid>
+/// store` when it wants the store before the socket), then reads one word at a time. `go` opens the gate: the switcher
+/// has stopped the front that was serving (it closed its listener), so this one may take the dials queued on the held
+/// socket and say its phase. Any other word, or the gate closing, refuses the start: the switcher gave up the handover, and
+/// the front that was serving serves on. No deadline of its own: the switcher bounds the wait, and closing the gate ends it.
+pub struct Gate {
+    conn: BufReader<UnixStream>,
+    path: PathBuf,
+}
+
+impl Gate {
+    pub fn arm(path: &Path, store_first: bool) -> Result<Gate, String> {
+        let conn = via_dir(path, |p| UnixStream::connect(p)).map_err(|e| format!("{ACCEPT_GATE_ENV} {}: {e}", path.display()))?;
+        let mut gate = Gate { conn: BufReader::new(conn), path: path.to_path_buf() };
+        let word = if store_first { format!(" {GATE_STORE}") } else { String::new() };
+        gate.say(&format!("armed {}{word}", std::process::id()))?;
+        Ok(gate)
+    }
+
+    pub fn say(&mut self, word: &str) -> Result<(), String> {
+        writeln!(self.conn.get_mut(), "{word}").map_err(|e| format!("{ACCEPT_GATE_ENV} {}: {e}", self.path.display()))
+    }
+
+    /// Read the next word, which must be `want`.
+    pub fn expect(&mut self, want: &str) -> Result<(), String> {
+        let mut line = String::new();
+        let path = self.path.display();
+        (&mut self.conn).take(GATE_LINE_MAX).read_line(&mut line).map_err(|e| format!("{ACCEPT_GATE_ENV} {path}: {e}"))?;
+        match line.trim_end_matches('\n') {
+            said if said == want => {
+                if want == GATE_GO {
+                    GATE_OPENED.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            "" => Err(format!("the accept gate {path} closed before it said {want}: the switcher gave up the handover; not serving")),
+            said => Err(format!("the accept gate {path} said {said:?}, not {want}: not serving")),
         }
-        "" => Err(format!(
-            "the accept gate {} closed before it said {GATE_GO}: the switcher gave up the handover; not serving",
-            gate.display()
-        )),
-        said => Err(format!(
-            "the accept gate {} said {said:?}, not {GATE_GO}: not serving",
-            gate.display()
-        )),
     }
 }
 

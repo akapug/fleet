@@ -1,17 +1,21 @@
 //! The `FabStore` trait and its domain records.
 
 use crate::{base64_encode, now_ms, FabError, DEFAULT_SCHEMA_VERSION};
+use crate::rows::Rows;
 use fleetd_infra::crypto::{hex_decode_lower, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 // ---------------------------------------------------------------------------
 // Domain records
 // ---------------------------------------------------------------------------
+
+/// The principal extra that says who revoked it and when (`{by, at_ms}`).
+pub(crate) const REVOKED_KEY: &str = "revoked";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Principal {
@@ -113,7 +117,7 @@ pub const FAILURE_CLASS_KEY: &str = "failure_class";
 
 /// Classification of why a terminal `FAILED` job failed (`"infra"` vs `"test"`).
 ///
-/// Surfaces on `job.get`, `job.list`, and `finished_history` so callers (e.g. `fleet q stack` Layer 2
+/// Surfaces on `job.get` and `job.list` so callers (e.g. `fleet q stack` Layer 2
 /// "jobs failing for infrastructure") can separate fabric/infrastructure failures from user test failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -220,7 +224,35 @@ pub fn classify_failure(exit_code: Option<i32>, reason: Option<&str>) -> Failure
     FailureClass::Test
 }
 
+/// When a job's place in line began again, in ms: its own overrun put it back (JobEngine::try_overrun_requeue).
+pub const LINE_SINCE_KEY: &str = "line_since_ms";
+/// How long a job had waited in the queue in all when its attempt started; a requeue carries it on as what it waited before.
+pub const STARTED_WAITED_KEY: &str = "started_waited_ms";
+pub const WAITED_BEFORE_KEY: &str = "waited_before_ms";
+
 impl JobRecord {
+    /// When the job last entered the queue. The patiences count from it (a pin's, a speed floor's, a drain's, a collection's)
+    /// and so does its deadline: a requeue starts them again.
+    pub fn entered_ms(&self) -> u64 { if self.queued_ms > 0 { self.queued_ms } else { self.created_ms } }
+
+    /// Since when the job stands in line, its place among the waiting. A requeue fab caused (a reserve took its cores
+    /// back, its node stopped, filled up or was lost, fabd restarted) keeps the first entry, so work fab sent back
+    /// stands where it stood; its own overrun starts a new one.
+    pub fn line_since_ms(&self) -> u64 {
+        self.extra.get(LINE_SINCE_KEY).and_then(Value::as_u64)
+            .or((self.requeue_count > 0 && self.created_ms > 0).then_some(self.created_ms))
+            .map_or(self.entered_ms(), |since| since.min(self.entered_ms()))
+    }
+
+    /// How long it has waited in the queue at `now`, in ms, over every requeue fab caused: the wait people and alarms
+    /// read. Its runs are no wait.
+    pub fn waited_ms(&self, now: u64) -> u64 {
+        self.extra.get(WAITED_BEFORE_KEY).and_then(Value::as_u64).unwrap_or(0).saturating_add(now.saturating_sub(self.entered_ms()))
+    }
+
+    /// Queued with no attempt: it holds no grant, and its cores are only what it asks for.
+    pub(crate) fn waits_unplaced(&self) -> bool { self.state == JobState::Accepted && self.current_attempt_id.is_none() }
+
     /// Recorded failure class on a `FAILED` job (`None` for any non-`FAILED` job or if unrecorded).
     pub fn failure_class(&self) -> Option<FailureClass> {
         if self.state != JobState::Failed {
@@ -467,12 +499,89 @@ impl NodeBooking {
     /// booking.cards_hold_cpu false): it holds its cards and no CPU, so every core of its node stays fab's from its start.
     pub fn holds_cards_only(&self) -> bool { self.extra.get(CARDS_ONLY_KEY).and_then(Value::as_bool).unwrap_or(false) }
     pub fn book_id(&self) -> Option<&str> { self.extra.get("id").and_then(Value::as_str) }
+    /// What names this booking among its node's: its id, or for a record made without one, when it was made.
+    pub fn key(&self) -> String { self.book_id().map_or_else(|| format!("at{}", self.created_ms), str::to_owned) }
+    pub fn prio(&self) -> u64 { self.extra.get("prio").and_then(Value::as_u64).unwrap_or(0) }
+    /// What the run is for: the book's purpose, else the reason of a booking made with only that.
+    pub fn purpose(&self) -> &str {
+        self.extra.get("purpose").and_then(Value::as_str).filter(|p| !p.is_empty())
+            .unwrap_or_else(|| self.reason.strip_prefix("book: ").unwrap_or(if self.reason == "book" { "" } else { &self.reason }))
+    }
+    /// What the two hold that only one may have, or None: a card both name, or the node where one of them is whole. A whole
+    /// booking stands alone (mostly a timing run, and work on any card uses memory bandwidth, disk and CPU). Core and memory
+    /// counts add up instead (`Bookings::refusal`), and a yielded booking holds its cards only.
+    pub fn clash(&self, other: &Self) -> Option<String> {
+        let (mine, theirs) = (purpose_cards(self.purpose()), purpose_cards(other.purpose()));
+        // A name without its number (cards=x) means any of its kind (x-0, x-1).
+        let same = |a: &str, b: &str| a == b || a.strip_prefix(b).or_else(|| b.strip_prefix(a)).is_some_and(|rest| rest.starts_with('-'));
+        if let Some(card) = mine.iter().find(|a| theirs.iter().any(|b| same(a, b))) { return Some(format!("both name the card {card}")); }
+        let whole = |b: &Self| !b.is_yielded() && b.is_whole();
+        let holds = |b: &Self, cards: &BTreeSet<String>| !b.is_yielded() || !cards.is_empty();
+        ((whole(self) && holds(other, &theirs)) || (whole(other) && holds(self, &mine)))
+            .then(|| "a --whole booking takes the whole node, its cards too, and stands beside no other".to_owned())
+    }
+}
+
+/// The cards a booking's purpose names (`cards=A,B WHAT`), in lower case.
+pub fn purpose_cards(purpose: &str) -> BTreeSet<String> {
+    purpose.split(|c: char| c.is_whitespace() || c == ';')
+        .filter_map(|word| word.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case("cards")))
+        .flat_map(|(_, cards)| cards.split(',')).filter(|card| !card.is_empty()).map(str::to_ascii_lowercase).collect()
+}
+
+/// The bookings of every node, each in the order it was made. A node has one or more of them or no entry: two stand side by
+/// side unless they want the same thing (`refusal`), so every reader takes all of a node's, never "the" booking.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Bookings(BTreeMap<String, Vec<NodeBooking>>);
+
+impl Bookings {
+    pub fn on(&self, host: &str) -> &[NodeBooking] { self.0.get(host).map_or(&[], Vec::as_slice) }
+    pub fn on_mut(&mut self, host: &str) -> &mut [NodeBooking] { self.0.get_mut(host).map_or(&mut [], Vec::as_mut_slice) }
+    /// The bookings on `host` in force at `now`.
+    pub fn live_on<'a>(&'a self, host: &str, now: u64) -> impl Iterator<Item = &'a NodeBooking> { self.on(host).iter().filter(move |b| b.is_live_at(now)) }
+    /// Those of them that hold cores or memory now: a yielded one gave its own back.
+    pub fn holding<'a>(&'a self, host: &str, now: u64) -> impl Iterator<Item = &'a NodeBooking> { self.live_on(host, now).filter(|b| !b.is_yielded()) }
+    pub fn find_mut(&mut self, host: &str, key: &str) -> Option<&mut NodeBooking> { self.on_mut(host).iter_mut().find(|b| b.key() == key) }
+    pub fn values(&self) -> impl Iterator<Item = &NodeBooking> { self.0.values().flatten() }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut NodeBooking> { self.0.values_mut().flatten() }
+    /// The bookings past each node's first, "HOST ID of HOLDER" each: an older fabd reads the first only.
+    pub fn past_first(&self) -> Vec<String> {
+        self.0.iter().flat_map(|(host, list)| list.iter().skip(1).map(move |b| format!("{host} {} of {}", b.key(), b.owner))).collect()
+    }
+    pub fn by_node(&self) -> &BTreeMap<String, Vec<NodeBooking>> { &self.0 }
+    pub fn contains_key(&self, host: &str) -> bool { self.0.contains_key(host) }
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub fn add(&mut self, booking: NodeBooking) { self.0.entry(booking.host.clone()).or_default().push(booking); }
+    pub fn remove(&mut self, host: &str, key: &str) -> Option<NodeBooking> {
+        let list = self.0.get_mut(host)?;
+        let gone = list.iter().position(|b| b.key() == key).map(|i| list.remove(i));
+        if list.is_empty() { self.0.remove(host); }
+        gone
+    }
+    /// Every booking `host` carries goes with its record: the node's whole list, live or not.
+    pub fn remove_host(&mut self, host: &str) { self.0.remove(host); }
+    /// Why `new` cannot stand on its node beside the bookings in force there at `now`, and which of them is in its way, or
+    /// None: one clashes with it (`NodeBooking::clash`), or the cores or memory of all of them come to more than `node` has
+    /// (an unknown count refuses nothing). In the way of a sum is the lowest prio that holds any of it, the latest made first.
+    pub fn refusal<'a>(&'a self, new: &NodeBooking, node: Option<&NodeRecord>, now: u64) -> Option<(&'a NodeBooking, String)> {
+        if let Some(hit) = self.live_on(&new.host, now).filter_map(|b| new.clash(b).map(|why| (b, why))).max_by_key(|(b, _)| b.prio()) { return Some(hit); }
+        if new.is_yielded() { return None; }
+        let has = node.map_or((0, 0), |n| (u64::from(n.total_cores), n.memory_total_bytes / crate::BYTES_PER_GIB));
+        let cores: fn(&NodeBooking) -> Option<u64> = NodeBooking::booked_cores;
+        [(cores, has.0, "cores"), (NodeBooking::booked_mem_gb, has.1, "GB of memory")].into_iter().find_map(|(of, has, unit)| {
+            let want = of(new).filter(|_| has > 0)?;
+            let held: u64 = self.holding(&new.host, now).filter_map(of).sum();
+            let last = self.holding(&new.host, now).filter(|b| of(b).is_some()).min_by_key(|b| (b.prio(), std::cmp::Reverse(b.created_ms)))?;
+            (held.saturating_add(want) > has).then(|| (last, format!("bookings hold {held} of its {has} {unit}, and {want} more do not fit")))
+        })
+    }
 }
 
 /// The booking extra that marks a cards-only booking (NodeBooking::holds_cards_only).
 pub const CARDS_ONLY_KEY: &str = "cards_only";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoomGrant {
     pub grant_id: String, pub dest_fleet: String, pub project: String, pub room: String,
     pub grantee: String, pub consumer: String, pub granted_by: String, pub op_id: String,
@@ -483,7 +592,7 @@ pub struct RoomGrant {
 /// One relayed post and where it stands: `PENDING` until the consumer drains it, then `DELIVERED` (written as
 /// `row_id`), `DROPPED` (unwritable, with `reason`), or `UNKNOWN` (pulled, then unshared before any answer) —
 /// which expires at `final_ack_deadline_ms` and is never read as dropped.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoomDelivery {
     pub project: String, pub op_id: String, pub grant_id: String, pub sender: String, pub consumer: String,
     pub room: String, pub text: String, pub payload_hash: String, pub state: String,
@@ -520,11 +629,11 @@ pub struct Receipt {
 /// The keyed writes whose receipt outlives the process (sqlite_store's current_receipts): their whole effect is rows the
 /// store keeps, and it stands until another write changes it, so the answer given before a restart is still true after
 /// it. Every other keyed write runs again after a restart: its effect went with the process (a live setting, a registered
-/// node, the admission switch, a room row, the land bridge's records), ends by itself (a booking, a hold, a lease), or is
+/// node, the admission switch, the land bridge's records), ends by itself (a booking, a hold, a lease), or is
 /// an act on a node (gc, power), and an old receipt would claim what no longer holds. A cancel's receipt is on its job
-/// (`cancel_request`, read by server.rs authorized_receipt).
+/// (`cancel_request`, read by server.rs authorized_receipt), and a room write's is its operation (relay.rs replay_op).
 const LASTING_OPS: &[&str] = &[
-    "job.submit", "job.resize", "job.reconcile", "project.onboard", "grant.share", "grant.unshare",
+    "job.submit", "job.resize", "job.priority", "job.reconcile", "project.onboard", "grant.share", "grant.unshare",
     "admin.project.add", "admin.project.delete", "admin.repo.add", "admin.principal.add", "admin.principal.delete",
     "admin.key.add", "admin.token.add", "admin.credential.revoke", "admin.domain.admin.add", "admin.domain.admin.remove",
     "admin.grant.add", "admin.grant.revoke",
@@ -566,15 +675,26 @@ pub struct StoreSnapshot {
     pub schema_version: u32, pub domain_id: String, pub writer_epoch: u64, pub writer_instance: String,
     pub audit_seq: u64, pub audit_head_hash: String, pub settings: BTreeMap<String, Value>,
     pub principals: BTreeMap<String, Principal>, pub projects: BTreeMap<String, Project>, pub repos: BTreeMap<String, Repo>,
-    pub grants: Vec<Grant>, pub forge_keys: BTreeMap<String, ForgeKeyRecord>, pub jobs: BTreeMap<String, JobRecord>,
-    pub attempts: BTreeMap<String, AttemptRecord>, pub nodes: BTreeMap<String, NodeRecord>,
-    pub node_holds: BTreeMap<String, NodeHold>, pub bookings: BTreeMap<String, NodeBooking>,
-    #[serde(default)] pub displaced_bookings: BTreeMap<String, NodeBooking>,
+    pub grants: Vec<Grant>, pub forge_keys: BTreeMap<String, ForgeKeyRecord>, pub jobs: Rows<JobRecord>,
+    pub attempts: Rows<AttemptRecord>, pub nodes: BTreeMap<String, NodeRecord>,
+    /// The one hold a node is under: `fab maint`, a drain, a power or reboot transition.
+    pub node_holds: BTreeMap<String, NodeHold>, pub bookings: Bookings,
+    /// The node's RED hold (crate::node_drain), which stands beside any plain hold: it fences land and gate work only, so it
+    /// is no maintenance and a reader of `node_holds` never meets one.
+    #[serde(default)] pub red_holds: BTreeMap<String, NodeHold>,
+    /// The plain holds that stand under each node's `node_holds` one, strictest first: another setter's, which rises to its
+    /// place when that ends (crate::node_drain::stand).
+    #[serde(default)] pub under_holds: BTreeMap<String, Vec<NodeHold>>,
+    /// Bookings a higher one took their place from: each stands again once nothing on its node clashes with it.
+    #[serde(default)] pub displaced_bookings: Bookings,
     #[serde(default)] pub booking_ends: Vec<BookingEndRecord>,
-    #[serde(default)] pub room_grants: Vec<RoomGrant>, #[serde(default)] pub room_deliveries: BTreeMap<String, RoomDelivery>,
+    #[serde(default)] pub room_grants: Vec<RoomGrant>, #[serde(default)] pub room_deliveries: Rows<RoomDelivery>,
     #[serde(default)] pub room_ops: Vec<RoomOp>, pub state_leases: BTreeMap<String, StateLease>,
     pub witness_heads: BTreeMap<String, WitnessHead>, pub witness_history: BTreeMap<String, Vec<WitnessHead>>,
     pub receipts: BTreeMap<String, Receipt>, #[serde(default)] pub wall_samples: Vec<WallSample>,
+    /// Set once finished jobs are on disk alone, past `store.finished_jobs_load_bytes` at the open or since: every job
+    /// submitted since this moment is in `jobs`, an older finished one may not be. A read over an earlier window says so.
+    #[serde(skip)] pub finished_held_since_ms: Option<u64>,
     #[serde(flatten, default)] pub extra: BTreeMap<String, Value>,
 }
 
@@ -589,17 +709,70 @@ impl StoreSnapshot {
             schema_version: DEFAULT_SCHEMA_VERSION, domain_id: domain_id.to_owned(), writer_epoch, writer_instance,
             audit_seq: 0, audit_head_hash: ZERO_HASH.to_owned(), settings: BTreeMap::new(), principals,
             projects: BTreeMap::new(), repos: BTreeMap::new(), grants: Vec::new(), forge_keys: BTreeMap::new(),
-            jobs: BTreeMap::new(), attempts: BTreeMap::new(), nodes: BTreeMap::new(), node_holds: BTreeMap::new(),
-            bookings: BTreeMap::new(), displaced_bookings: BTreeMap::new(), booking_ends: Vec::new(), room_grants: Vec::new(), room_deliveries: BTreeMap::new(),
+            jobs: Rows::default(), attempts: Rows::default(), nodes: BTreeMap::new(), node_holds: BTreeMap::new(),
+            red_holds: BTreeMap::new(), under_holds: BTreeMap::new(),
+            bookings: Bookings::default(), displaced_bookings: Bookings::default(), booking_ends: Vec::new(), room_grants: Vec::new(), room_deliveries: Rows::default(),
             room_ops: Vec::new(), state_leases: BTreeMap::new(), witness_heads: BTreeMap::new(),
-            witness_history: BTreeMap::new(), receipts: BTreeMap::new(), wall_samples: Vec::new(), extra: BTreeMap::new(),
+            witness_history: BTreeMap::new(), receipts: BTreeMap::new(), wall_samples: Vec::new(), finished_held_since_ms: None,
+            extra: BTreeMap::new(),
         }
     }
 }
 
 impl StoreSnapshot {
+    /// A copy of the live work for a round that runs outside the store lock: the settings, the nodes with their holds
+    /// and bookings, each unfinished job and the attempt it runs. The finished jobs stay behind the lock: the snapshot
+    /// keeps every one it ever held, and a copy of them all is hundreds of MB. A round that reads history takes what it
+    /// needs from it under the lock.
+    pub(crate) fn live_work(&self) -> Self {
+        let jobs: Rows<JobRecord> = self.jobs.iter().filter(|(_, j)| j.state.is_live()).map(|(id, j)| (id.clone(), j.clone())).collect();
+        let attempts = jobs.values().filter_map(|j| self.attempts.get_key_value(j.current_attempt_id.as_deref()?))
+            .map(|(id, a)| (id.clone(), a.clone())).collect();
+        Self {
+            settings: self.settings.clone(), jobs, attempts, nodes: self.nodes.clone(), node_holds: self.node_holds.clone(),
+            red_holds: self.red_holds.clone(), bookings: self.bookings.clone(), displaced_bookings: self.displaced_bookings.clone(),
+            principals: BTreeMap::new(),
+            ..Self::new(&self.domain_id, self.writer_epoch, self.writer_instance.clone())
+        }
+    }
+
+    /// Forget the receipts past the store's bounds: older than `keep_ms` (0: none by age), and past the newest `max`
+    /// (0: no count bound), oldest first by creation, then by key. The bounds are what the store's own rows keep
+    /// (`store.receipts_keep_days`, `store.receipts_max`): a receipt the process holds answers no longer than the rows do.
+    pub fn prune_receipts(&mut self, keep_ms: u64, max: u64) {
+        if keep_ms > 0 {
+            let floor = now_ms().saturating_sub(keep_ms);
+            self.receipts.retain(|_, r| r.created_ms >= floor);
+        }
+        if max > 0 && (self.receipts.len() as u64) > max {
+            let drop = self.receipts.len() - max as usize;
+            let mut oldest: Vec<(u64, String)> = self.receipts.iter().map(|(k, r)| (r.created_ms, k.clone())).collect();
+            oldest.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, k) in oldest.iter().take(drop) { self.receipts.remove(k); }
+        }
+    }
+
+    /// The principal `name`, when it can be given something. A deleted one is nobody, though the database keeps its row for
+    /// the receipts that name it; a revoked one gets no new right or credential, which would outlive its revocation.
+    pub(crate) fn enrolled(&self, name: &str) -> Result<&Principal, FabError> {
+        let p = self.principals.get(name).ok_or_else(|| FabError::not_found(format!("principal '{name}' not found")))?;
+        if !p.active { return Err(FabError::forbidden(format!("principal '{name}' is revoked: nothing is given to it (delete it and add it again to enrol it anew)"))); }
+        Ok(p)
+    }
+
+    /// Refuses to take `name` out of the domain admins when no other active one is left: fabd acts as one and does not start
+    /// without it.
+    pub(crate) fn another_admin_than(&self, name: &str) -> Result<(), FabError> {
+        let is_admin = |p: &Principal| p.active && p.domain_admin;
+        if self.principals.get(name).is_some_and(is_admin) && !self.principals.values().any(|p| p.name != name && is_admin(p)) {
+            return Err(FabError::bad_request(format!("INVALID: the last active domain admin stays ({name}); add another first")));
+        }
+        Ok(())
+    }
+
     fn principal_for_bind(&mut self, actor: &str, taken: bool, err_msg: &str) -> Result<&mut Principal, FabError> {
         if taken { return Err(FabError::bad_request(err_msg)); }
+        self.enrolled(actor)?;
         self.principals.get_mut(actor).ok_or_else(|| FabError::not_found(format!("principal '{actor}' not found")))
     }
 
@@ -661,11 +834,33 @@ pub trait FabStore: Send {
         Ok(None)
     }
 
+    /// The jobs of `project` whose id starts with `start`, at most two: one, or more than one, is all a reader asks.
+    fn jobs_starting(&self, project: &str, start: &str) -> Result<Vec<String>, FabError> {
+        Ok(self.snapshot().jobs.values().filter(|j| j.project == project && j.job_id.starts_with(start)).take(2).map(|j| j.job_id.clone()).collect())
+    }
+
     /// A receipt the snapshot does not hold, read from the store's own rows: a keyed write answered before this process
     /// opened the store. A store that keeps none has none beyond its snapshot.
     fn receipt_beyond_snapshot(&self, _principal: &str, _op: &str, _idempotency_key: &str) -> Result<Option<Receipt>, FabError> {
         Ok(None)
     }
+
+    /// The receipt bounds the store's rows keep (`keep_ms`, `max`): the process forgets what the rows forget. A store
+    /// that keeps no rows of its own keeps every receipt for the process.
+    fn receipt_window(&self) -> (u64, u64) { (0, 0) }
+
+    /// Rewrite old specs whose bytes are still `was` and whose job is finished, each one's texts kept first, in one
+    /// transaction; how many were (spec_text.rs). This and the two below refuse where a store does not say how: a none would
+    /// end the round as done, its first pass with it, with every row still there.
+    fn rewrite_specs(&mut self, _rows: &[crate::spec_text::Rewrite]) -> Result<u64, FabError> { Err(FabError::internal("this store rewrites no specs")) }
+
+    /// Remove the result rows of `jobs` (project, job) that finished before the second `before`, in one transaction; how
+    /// many went (retention.rs).
+    fn retire_results(&mut self, _jobs: &[(String, String)], _before: i64) -> Result<u64, FabError> { Err(FabError::internal("this store removes no result rows")) }
+
+    /// Remove audit outbox rows up to seq `through` of operations made before the second `before`, from the oldest, at most
+    /// `limit` in one transaction; how many went. The newest row always stays: the next one links to its hash.
+    fn retire_outbox(&mut self, _before: i64, _through: i64, _limit: usize) -> Result<u64, FabError> { Err(FabError::internal("this store removes no outbox rows")) }
     fn append_audit(&mut self, actor: &str, op: &str, payload_hash: &str) -> Result<AuditEntry, FabError>;
     fn verify_audit_chain(&self) -> Result<u64, FabError>;
 
@@ -735,6 +930,8 @@ pub trait FabStore: Send {
             let receipts = &mut self.snapshot_mut().receipts;
             match was { Some(r) => receipts.insert(lookup, r), None => receipts.remove(&lookup) };
         }
+        let (keep_ms, max) = self.receipt_window();
+        self.snapshot_mut().prune_receipts(keep_ms, max);
         kept
     }
 }

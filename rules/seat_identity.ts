@@ -175,25 +175,72 @@ function label(record: { readonly [key: string]: Json }): string {
   return seat + " · " + family.toUpperCase() + " via " + provider.slice(0, 1).toUpperCase() + provider.slice(1);
 }
 
-/** The other seat a prompt typed at the owner's pane addresses by name: one it opens with (`@`, `hey` or `hi` before
+/*
+* The other seat a prompt typed at the owner's pane addresses by name: one it opens with (`@`, `hey` or `hi` before
  * it, `:` or `,` or the end after it) or one it tells this seat it is (`you are`, `you're`, `the` optional). A seat
- * merely named stays quiet: the owner names other seats all the time. */
+ * merely named stays quiet: the owner names other seats all the time.
+*/
 function addressedSeat(prompt: string, mine: string, names: Json): readonly [string, string] | null {
   if (!Array.isArray(names)) return null;
   const low = casefold(prompt);
   const own = casefold(mine.endsWith(".keeper") ? mine.slice(0, -".keeper".length) : mine);
-  const S = "[" + PY_S + "]";
-  const end = "(?![\\p{L}\\p{N}_-])";
+  const opening = openingStarts(low);
+  const told = toldStarts(low);
   for (const name of names) {
     if (typeof name !== "string" || !name) continue;
     const word = casefold(name);
     if (word === own) continue;
-    const seat = escape(word);
-    const said = new RegExp("^" + S + "*(?:(?:hey|hi)" + S + "+)?@?" + seat + end + S + "*(?:[:,]|$)|" +
-      "(?:you are|you're)" + S + "+(?:the" + S + "+)?" + seat + end, "u");
-    if (said.test(low)) return [word, "seat"];
+    if (opening.some((at) => endsAWord(low, at, word) && readAt(OPENING_TAIL, low, at + word.length) >= 0) ||
+        told.some((at) => endsAWord(low, at, word))) return [word, "seat"];
   }
   return null;
+}
+
+/** Spaces (Python's), one or more, read where `lastIndex` stands. */
+const SPACES = new RegExp("[" + PY_S + "]+", "uy");
+/** `the` and its spaces, read where `lastIndex` stands. */
+const THE = new RegExp("the[" + PY_S + "]+", "uy");
+/** `hey` or `hi` and its spaces, read where `lastIndex` stands. */
+const GREETING = new RegExp("(?:hey|hi)[" + PY_S + "]+", "uy");
+/** What may follow an opening seat name: spaces, then `:`, `,` or the end. */
+const OPENING_TAIL = new RegExp("[" + PY_S + "]*(?:[:,]|$)", "uy");
+/** A character that would carry a seat name on into a longer word. */
+const NAME_GOES_ON = /^[\p{L}\p{N}_-]/u;
+
+/** The end of a sticky pattern's match at `at`, or -1. */
+function readAt(pattern: RegExp, text: string, at: number): number {
+  pattern.lastIndex = at;
+  return pattern.test(text) ? pattern.lastIndex : -1;
+}
+
+/** Where `^S*(?:(?:hey|hi)S+)?@?` can leave a seat name to start. */
+function openingStarts(low: string): number[] {
+  const first = Math.max(readAt(SPACES, low, 0), 0);
+  const starts = [first];
+  const greeted = readAt(GREETING, low, first);
+  if (greeted >= 0) starts.push(greeted);
+  for (const at of starts.slice()) if (low.startsWith("@", at)) starts.push(at + 1);
+  return starts;
+}
+
+/** Where `(?:you are|you're)S+(?:theS+)?` can leave a seat name to start, anywhere in the prompt. */
+function toldStarts(low: string): number[] {
+  const starts: number[] = [];
+  for (const said of ["you are", "you're"]) {
+    for (let at = low.indexOf(said); at >= 0; at = low.indexOf(said, at + 1)) {
+      const spaced = readAt(SPACES, low, at + said.length);
+      if (spaced < 0) continue;
+      starts.push(spaced);
+      const the = readAt(THE, low, spaced);
+      if (the >= 0) starts.push(the);
+    }
+  }
+  return starts;
+}
+
+/** `word` stands at `at` and no letter, digit, `_` or `-` follows it. */
+function endsAWord(low: string, at: number, word: string): boolean {
+  return low.startsWith(word, at) && !NAME_GOES_ON.test(low.slice(at + word.length, at + word.length + 2));
 }
 
 function decide(host: Host): Verdict {

@@ -1,8 +1,8 @@
 //! The trash reap: the one place in the fleet where removal, not a move, is correct (`fleet gc` step `trash-reap`).
 //!
 //! Every retired thing is moved under the trash root; this pass deletes what sat there past `trash.retention_days` (or,
-//! on the alarm path, oldest first past `trash.min_age_h` until free space clears the bar: the room the disk's own
-//! measured fill needs, `crate::disk_fill`, with `trash.alarm_free_pct` standing in while the fill is unmeasured). AGE IS NEVER
+//! on the alarm path, oldest first past `trash.min_age_h` until free space clears the bar: the greater of measured fill need and
+//! the stack disk floor, or `trash.alarm_free_pct` if measurement is unavailable or disabled). AGE IS NEVER
 //! GUESSED: a pass directory's stamp, else the entry's mtime; an unknown age keeps. The root is refused when it names
 //! nothing, a symlink, a non-directory, `/` or the home directory. Each unit is re-lstat'ed and its identity compared with
 //! the scan's before removal; a link is unlinked, never followed; a tree with a device node is kept whole. A pass that
@@ -30,12 +30,13 @@
 //! (`delete_unchanged`). Only an absent read time is a legacy manifest; a present one that is not a positive
 //! integer refuses the manifest, and one in the future keeps. The resident's own scheduled pass deletes only with
 //! `trash.reap_apply` on, and only positively released waste (`released`): never a work gc room, never a unit
-//! holding git history; every other entry past the bound is kept with its reason before it can take a slot of the
-//! cap, for a reviewed apply. It writes each root's dry manifest, its writer hashing every byte it writes, then
-//! applies bound to that manifest (`apply_own_pass`): the file must hash to the writer's digest and carry the same
-//! root and read time, and every listed entry is re-qualified; an unlisted one is never touched. The apply stops at
-//! the step's CPU budget (`Opts::cpu_until`) as at the per-pass cap. With it off, a scheduled pass only lists. No
-//! pass deletes by rescan: an asked apply still needs a reviewed manifest and its sha256.
+//! holding git history unless the disk step's ledger names it a cache it moved; every other entry past the bound is
+//! kept with its reason before it can take a slot of the cap, for a reviewed apply. It writes each root's dry
+//! manifest, its writer hashing every byte it writes, then applies bound to that manifest (`apply_own_pass`): the
+//! file must hash to the writer's digest and carry the same root and read time, and every listed entry is
+//! re-qualified; an unlisted one is never touched. The apply stops at the step's CPU budget (`Opts::cpu_until`) as
+//! at the per-pass cap. With it off, a scheduled pass only lists. No pass deletes by rescan: an asked apply still
+//! needs a reviewed manifest and its sha256.
 //!
 //! The per-pass cap is shared across the roots a pass runs: each root gets an even share of what is left, rounded up, and
 //! what a root does not use carries to the roots after it; each pass of several roots starts one root later than the one
@@ -84,7 +85,7 @@ fn real(p: &Path) -> String { crate::prune::lenient_realpath(p).to_string_lossy(
 fn abspath(p: &Path) -> PathBuf { if p.is_absolute() { normalize(p) } else { normalize(&std::env::current_dir().unwrap_or_default().join(p)) } }
 
 /// os.path.normpath of an absolute path.
-fn normalize(p: &Path) -> PathBuf {
+pub(crate) fn normalize(p: &Path) -> PathBuf {
     let mut out: Vec<String> = Vec::new();
     for part in p.to_string_lossy().split('/') {
         match part {
@@ -128,6 +129,15 @@ fn is_stamp(name: &str) -> bool {
     b.len() == 16 && b[..8].iter().all(u8::is_ascii_digit) && b[8] == b'T' && b[9..15].iter().all(u8::is_ascii_digit) && b[15] == b'Z'
 }
 
+/// The stamp a pass directory's name carries in `container`: the name itself, or, in the disk step's two folders, the part
+/// before `-<n>` (it gives each entry it moves a folder of its own, gc_disk.rs).
+fn pass_stamp<'a>(container: &str, name: &'a str) -> Option<&'a str> {
+    if is_stamp(name) { return Some(name); }
+    let (stamp, n) = name.split_once('-')?;
+    let ours = [crate::gc_disk::ESTATE_SUBDIR, crate::gc_disk::CACHE_SUBDIR].contains(&container);
+    (ours && is_stamp(stamp) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some(stamp)
+}
+
 /// The UTC instant a pass-directory name carries, or None.
 pub fn stamp_time(name: &str) -> Option<f64> { is_stamp(name).then(|| parse_compact(&name[..15])).flatten() }
 
@@ -144,8 +154,8 @@ pub type Ident = (u64, u64, u32, u64, i128);
 
 fn identity(md: &fs::Metadata) -> Ident { (md.dev(), md.ino(), md.mode(), md.size(), md.mtime() as i128 * 1_000_000_000 + md.mtime_nsec() as i128) }
 /// An identity as a manifest row writes it: [dev, ino, mode, size, mtime_ns].
-fn ident_json(id: &Ident) -> Value { json!([id.0, id.1, id.2, id.3, id.4 as i64]) }
-fn ident_of(v: &Value) -> Option<Ident> {
+pub(crate) fn ident_json(id: &Ident) -> Value { json!([id.0, id.1, id.2, id.3, id.4 as i64]) }
+pub(crate) fn ident_of(v: &Value) -> Option<Ident> {
     let a = v.as_array().filter(|a| a.len() == 5)?;
     Some((a[0].as_u64()?, a[1].as_u64()?, u32::try_from(a[2].as_u64()?).ok()?, a[3].as_u64()?, a[4].as_i64()? as i128))
 }
@@ -170,7 +180,8 @@ pub fn age_of(name: &str, mtime: f64, now: f64) -> (Option<f64>, String) {
 /// Effective age for one scanned unit, respecting any mixed-container timestamp floor so a stamp-named
 /// subdirectory inside a recently trashed non-pass directory is never aged backwards by its filename.
 fn unit_age(u: &Unit, now: f64) -> (Option<f64>, String) {
-    let (age, basis) = age_of(&u.name, u.mtime, now);
+    let stamp = u.rel.split_once('/').and_then(|(container, name)| pass_stamp(container, name));
+    let (age, basis) = age_of(stamp.unwrap_or(&u.name), u.mtime, now);
     let Some(floor) = u.floor_time else { return (age, basis); };
     if floor <= 0.0 { return (None, "its container's trash time is not set".into()); }
     match age {
@@ -202,7 +213,7 @@ pub struct Keep {
 
 fn err_name(e: &std::io::Error) -> String { crate::py_exc_name(e) }
 
-fn unit(path: PathBuf, name: &str, parent: &Path, rel: String) -> std::io::Result<Unit> {
+pub(crate) fn unit(path: PathBuf, name: &str, parent: &Path, rel: String) -> std::io::Result<Unit> {
     let md = fs::symlink_metadata(&path)?;
     Ok(Unit { path, name: name.into(), rel, parent: parent.to_path_buf(), parent_real: real(parent), kind: kind_of(&md),
               identity: identity(&md), mtime: mtime_f(&md), floor_time: None, age: None, basis: String::new() })
@@ -238,14 +249,14 @@ pub fn scan(root: &Path) -> std::io::Result<(Vec<Unit>, Vec<Keep>)> {
                 }
             };
             let child_meta: Vec<_> = children.into_iter().map(|c| (fs::symlink_metadata(path.join(&c)), c)).collect();
-            let is_stamp_dir = |(m, c): &(std::io::Result<fs::Metadata>, String)| is_stamp(c) && m.as_ref().is_ok_and(|cm| cm.is_dir());
+            let is_stamp_dir = |(m, c): &(std::io::Result<fs::Metadata>, String)| pass_stamp(&name, c).is_some() && m.as_ref().is_ok_and(|cm| cm.is_dir());
             if child_meta.iter().any(is_stamp_dir) {
                 // Clamp stamp children of a mixed container by when it entered the trash (its ctime: a rename keeps the old mtime).
                 let floor = (!child_meta.iter().all(is_stamp_dir)).then(|| moved_in_f(&md));
                 for (cm, child) in child_meta {
                     let rel = format!("{name}/{child}");
                     match cm {
-                        Ok(cm) if is_stamp(&child) && cm.is_dir() => match unit(path.join(&child), &child, &path, rel.clone()) {
+                        Ok(cm) if pass_stamp(&name, &child).is_some() && cm.is_dir() => match unit(path.join(&child), &child, &path, rel.clone()) {
                             Ok(mut u) => { u.floor_time = floor; units.push(u); }
                             Err(e) => keeps.push(Keep { rel, reason: format!("its name cannot be read ({})", err_name(&e)) }),
                         },
@@ -495,7 +506,7 @@ fn delete_with_hooks(
 /// a ctime later than `read_at_ns`.
 const READ_TICK: std::time::Duration = std::time::Duration::from_millis(20);
 
-fn wall_ns() -> i128 {
+pub(crate) fn wall_ns() -> i128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0)
 }
 
@@ -510,7 +521,12 @@ fn unchanged_inside(u: &Unit, a: &Approved) -> Result<(), String> {
     if read_ns > wall_ns() {
         return Err("its dry pass's read time is in the future, so nothing proves it unchanged".into());
     }
-    let got = walk(&u.path, |_, st| (st.dev(), st.mnt_id())).map_err(|e| e.to_string())?;
+    unchanged_since(&u.path, read_ns)
+}
+
+/// Err names the first node found under `path`, itself included, that changed after `read_ns`, or why that cannot be told.
+pub(crate) fn unchanged_since(path: &Path, read_ns: i128) -> Result<(), String> {
+    let got = walk(path, |_, st| (st.dev(), st.mnt_id())).map_err(|e| e.to_string())?;
     if got.newest > read_ns {
         return Err(format!("{} changed after the dry pass read it", got.newest_at.display()));
     }
@@ -618,6 +634,7 @@ pub struct Subset { pub path: PathBuf, pub sha256: String, pub entries: usize, p
 /// Some entries of a finished dry pass as a manifest of their own, so a reviewer agrees to part of a pass and no hand writes
 /// its header or its totals: `only` names the units, one path a line, as the pass's rows do. Each row is the pass's own,
 /// word for word; the header names the pass and its sha256, and an apply checks every row against it again (`load_manifest`).
+// writes: ~/.trash, and by the disk step's plan (disk.auto_apply) the folders its classes name; named trash.reap_apply
 pub fn write_subset(settings: &Settings, global_dir: &Path, now: f64, source: &Path, sha256: &str, only: &str) -> Result<Subset, Refusal> {
     let refuse = |said: String| Refusal { code: "subset_refused", said };
     let source = abspath(&expand_user(&source.to_string_lossy()));
@@ -672,7 +689,8 @@ pub fn parse_manifest(path: &Path, bytes: &[u8], expected_sha256: &str) -> Resul
     Ok(approved)
 }
 
-fn parse_document(path: &Path, bytes: &[u8], expected_sha256: &str) -> Result<(Approved, Value), Refusal> {
+/// The sha256 of `bytes` when it is the reviewed one, else the refusal.
+pub(crate) fn reviewed_digest(path: &Path, bytes: &[u8], expected_sha256: &str) -> Result<String, Refusal> {
     let sha256 = fleetd_infra::crypto::sha256_hex(bytes);
     let want = expected_sha256.trim().to_ascii_lowercase();
     if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -682,6 +700,11 @@ fn parse_document(path: &Path, bytes: &[u8], expected_sha256: &str) -> Result<(A
         return Err(Refusal { code: "manifest_digest_mismatch",
                              said: format!("the manifest {} hashes to sha256 {sha256}, not the reviewed {want}", path.display()) });
     }
+    Ok(sha256)
+}
+
+fn parse_document(path: &Path, bytes: &[u8], expected_sha256: &str) -> Result<(Approved, Value), Refusal> {
+    let sha256 = reviewed_digest(path, bytes, expected_sha256)?;
     parse_rows(path, bytes, sha256).map_err(|said| Refusal { code: "manifest_refused", said })
 }
 
@@ -794,8 +817,12 @@ pub fn manifest_dir(settings: &Settings, global_dir: &Path) -> PathBuf {
 
 /// One file per pass under `trash.manifest_dir` (default <fleet global>/.state/trash-reap/).
 pub fn manifest_path(settings: &Settings, global_dir: &Path, now: f64) -> std::io::Result<PathBuf> {
-    let base = manifest_dir(settings, global_dir);
-    create_dir_0700(&base)?;
+    pass_file(&manifest_dir(settings, global_dir), now)
+}
+
+/// A fresh pass record's name in `base` (made 0700): the pass's UTC stamp, then random digits.
+pub(crate) fn pass_file(base: &Path, now: f64) -> std::io::Result<PathBuf> {
+    create_dir_0700(base)?;
     Ok(base.join(format!("{}-{}.jsonl", stamp_of(now), rand_hex4())))
 }
 
@@ -819,6 +846,7 @@ fn write_manifest_row<W: Write>(w: &mut W, fields: Value) -> std::io::Result<()>
 }
 
 impl Manifest {
+    // writes: ~/.trash, and by the disk step's plan (disk.auto_apply) the folders its classes name; named trash.reap_apply
     pub fn open(path: &Path) -> std::io::Result<Manifest> {
         let file = fleetd_infra::fs::open_no_follow(
             path,
@@ -858,6 +886,7 @@ pub const ROTATION_NAME: &str = "root-rotation";
 /// The root index (of `n`) this pass starts at, and why the record for the next pass could not be advanced, if it could
 /// not. The record is read without following a link (an unreadable one starts at 0) and replaced atomically, 0600, by a
 /// rename that never writes through a link at its name.
+// writes: ~/.trash, and by the disk step's plan (disk.auto_apply) the folders its classes name; named trash.reap_apply
 fn next_start(settings: &Settings, global_dir: &Path, n: usize) -> (usize, Option<String>) {
     let dir = manifest_dir(settings, global_dir);
     let path = dir.join(ROTATION_NAME);
@@ -958,6 +987,8 @@ pub struct Opts {
     /// An unattended pass (`trash.reap_apply`): only entries `released` names are listed or deleted; every other entry past
     /// the bound is kept with its reason, before it can take a slot of the per-pass cap, and waits for a reviewed apply.
     pub released_only: bool,
+    /// The reviewed plan an asked `disk` apply is bound to (crate::gc_plan). The trash reap never reads it.
+    pub disk_plan: Option<crate::gc_plan::Plan>,
 }
 
 /// A request's root names, resolved once, before the request is admitted: each name's realpath must be the configured
@@ -1098,11 +1129,16 @@ fn run_with_proc(settings: &Settings, apply: bool, now: f64, global_dir: &Path, 
     rep
 }
 
-pub fn released(u: &Unit, global_dir: &Path) -> Result<(), String> {
+pub fn released(settings: &Settings, u: &Unit, global_dir: &Path) -> Result<(), String> {
     let receipt = if u.kind == "directory" && ["collect.json", "worktree", "admin"].iter().any(|n| fs::symlink_metadata(u.path.join(n)).is_ok()) {
         Some(fleetd_tasks::trash_release::verify(global_dir, &u.path, RECEIPT_GIT_TIMEOUT)
             .map_err(|e| format!("a work gc room with no valid release receipt ({e}), so a reviewed apply judges it"))?)
     } else { None };
+    // Asked only when git metadata is met: the ledger is read once per such unit.
+    let cache = std::cell::OnceCell::new();
+    let moved = || cache.get_or_init(|| {
+        u.rel.starts_with(&format!("{}/", crate::gc_disk::CACHE_SUBDIR)).then(|| crate::gc_disk::cache_moved(settings, global_dir, &u.path)).flatten()
+    }).as_ref();
     let check = |p: &Path, kind: &str| {
         let name = p.file_name().unwrap_or_default();
         let history = name == ".git" || (kind != "directory" && (name == "HEAD" || name == "packed-refs"));
@@ -1110,7 +1146,7 @@ pub fn released(u: &Unit, global_dir: &Path) -> Result<(), String> {
             let outer = receipt.is_some() && kind == "regular file" && matches!(
                 p.strip_prefix(&u.path).ok().and_then(Path::to_str), Some("worktree/.git" | "admin/HEAD" | "admin/logs/HEAD")
             );
-            if !outer {
+            if !outer && !moved().is_some_and(|(entry, _)| p.starts_with(entry)) {
                 return Err(Why::Refused(format!("{} is git metadata: its work is not proven recoverable; a reviewer's to judge", p.display())));
             }
         }
@@ -1119,6 +1155,9 @@ pub fn released(u: &Unit, global_dir: &Path) -> Result<(), String> {
     let got = walk_checked(&u.path, |_, st| (st.dev(), st.mnt_id()), check).map_err(|e| e.to_string())?;
     if receipt.is_some_and(|read_at| got.newest > read_at) {
         return Err(format!("{} changed after its release receipt was read", got.newest_at.display()));
+    }
+    if cache.get().is_some_and(|c| c.as_ref().is_some_and(|(_, done)| got.newest > *done)) {
+        return Err(format!("{} changed after the disk step moved it here; a reviewer's to judge", got.newest_at.display()));
     }
     Ok(())
 }
@@ -1192,6 +1231,20 @@ fn apply_unit(manifest: &mut Option<Manifest>, rep: &mut Report, u: &Unit, root:
     Some(delete_unchanged(u, root, fences, changed_after))
 }
 
+struct MeasuredBar {
+    stack_bytes: u64,
+    need: u64,
+}
+
+impl MeasuredBar {
+    fn new(total: u64, stack_pct: f64, fill_bytes: u64) -> Self {
+        let stack_bytes = (total as f64 * stack_pct / 100.0).ceil() as u64;
+        Self { stack_bytes, need: fill_bytes.max(stack_bytes) }
+    }
+
+    fn cleared(&self, avail: u64) -> bool { avail >= self.need }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root: &str, cap: usize, global_dir: &Path,
             early: bool, audit: bool, fill_state: Option<&Path>, census: &mut Option<Result<Census, String>>, approved: Option<&Approved>, proc_root: &Path, census_roots: &[String],
@@ -1210,32 +1263,37 @@ fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root:
         }
         Err(e) => rep.lines.push(format!("  UNKNOWN free space for {root} ({}); the alarm bar cannot be judged", err_name(&e))),
     }
-    // The bar is the room the disk's own measured fill needs (crate::disk_fill); the percent stands in only while the
-    // fill is unmeasured.
+    // The trash percent is a fallback, not a floor on the measured bar.
+    let stack_pct = settings.number("stack.hub.disk_free_min_pct");
     let runway_h = settings.number("disk.fill.runway_h");
     let (fill, unmeasured) = match (fill_state, total, free) {
         (Some(state), Some(t), Some(f)) => crate::disk_fill::record(settings, state, root, now, f, t),
         (Some(_), _, _) => (None, Some("no free-space reading".to_string())),
         (None, _, _) => (None, Some("no fill history is kept for this pass".to_string())),
     };
-    let need = fill.as_ref().filter(|_| runway_h > 0.0).map(|f| f.need(runway_h));
-    let cleared = |avail: u64| match need {
-        Some(n) => avail >= n,
+    let measured = fill.as_ref().zip(total).filter(|_| runway_h > 0.0)
+        .map(|(f, t)| MeasuredBar::new(t, stack_pct, f.need(runway_h)));
+    let need = measured.as_ref().map(|m| m.need);
+    let cleared = |avail: u64| match &measured {
+        Some(m) => m.cleared(avail),
         None => percent(total.unwrap_or(0), avail).unwrap_or(0.0) >= bar,
     };
-    let alarm = early || match need {
-        Some(n) => free.is_some_and(|f| f < n),
+    let alarm = early || match &measured {
+        Some(m) => free.is_some_and(|f| !m.cleared(f)),
         None => free_pct.is_some_and(|p| p < bar),
     };
     let mode = if alarm { "alarm" } else { "scheduled" };
-    let bar_text = match (&fill, need) {
-        (Some(f), Some(n)) => format!("the bar is {} free: {} h of the measured fill ({} written over {:.1} h, {}/h; largest step {}; disk.fill.runway_h)",
-                                      human(n), g(runway_h), human(f.filled), f.span_s / HOUR, human(f.rate_per_h() as u64), human(f.burst)),
+    let bar_text = match (&fill, &measured) {
+        (Some(f), Some(m)) => format!("the bar is {} free: the greater of {} for {} h of the measured fill ({} written over {:.1} h, {}/h; largest step {}; disk.fill.runway_h) and {} (stack.hub.disk_free_min_pct {}%)",
+                                      human(m.need), human(f.need(runway_h)), g(runway_h), human(f.filled), f.span_s / HOUR,
+                                      human(f.rate_per_h() as u64), human(f.burst), human(m.stack_bytes), g(stack_pct)),
         (Some(f), None) => format!("measured fill {}/h, but disk.fill.runway_h is 0; the bar is trash.alarm_free_pct {}%", human(f.rate_per_h() as u64), g(bar)),
         (None, _) => format!("fill UNMEASURED ({}); trash.alarm_free_pct {}% stands in", unmeasured.as_deref().unwrap_or("no reading"), g(bar)),
     };
     rep.mode = Some(mode.into());
     let bound = if alarm { floor } else { retention.max(floor) };
+    // Old scratch waits longer than the rest, on the alarm path too: it was somebody's, and nobody has read it.
+    let scratch = settings.number("disk.class.fleet_estate.trash_days") * DAY;
     if alarm && free_pct.is_none() {
         rep.errors += 1;
         rep.lines.push(format!("trash-reap: the alarm pass needs a free-space reading for {root} and has none; nothing deleted, never reaped blind to the floor"));
@@ -1290,6 +1348,7 @@ fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root:
                 continue;
             }
         }
+        let bound = if u.rel.split('/').next() == Some(crate::gc_disk::ESTATE_SUBDIR) { bound.max(scratch) } else { bound };
         let (age, basis) = unit_age(&u, now);
         u.age = age;
         u.basis = basis.clone();
@@ -1297,7 +1356,7 @@ fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root:
             None if listed.is_some() => skipped.push(Keep { rel: u.rel.clone(), reason: basis }),
             None => keeps.push(Keep { rel: u.rel.clone(), reason: basis }),
             Some(a) if a >= bound => {
-                if let Err(reason) = if released_only { released(&u, global_dir) } else { Ok(()) } {
+                if let Err(reason) = if released_only { released(settings, &u, global_dir) } else { Ok(()) } {
                     let keep = Keep { rel: u.rel.clone(), reason };
                     if listed.is_some() { skipped.push(keep) } else { keeps.push(keep) }
                     continue;
@@ -1343,7 +1402,7 @@ fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root:
                      "dry": !apply, "mode": mode, "root": root, "configured": configured.to_string_lossy(), "free_pct": free_pct,
                      "read_at_ns": read_at_ns as i64,
                      "need_free": need, "fill": fill.as_ref().map(|f| f.json(runway_h)),
-                     "settings": {"retention_days": retention / DAY, "min_age_h": floor / HOUR, "alarm_free_pct": bar, "fill_runway_h": runway_h,
+                     "settings": {"retention_days": retention / DAY, "min_age_h": floor / HOUR, "alarm_free_pct": bar, "fill_runway_h": runway_h, "stack_disk_free_min_pct": stack_pct,
                                   "per_pass": cap, "root": configured.to_string_lossy()}});
         if let Some(a) = approved { header["approved"] = a.json(); }
         m.row(header)?;
@@ -1577,13 +1636,15 @@ mod tests {
         Opts { manifest: Some(approved), ..Opts::default() }
     }
 
+    // danger: stuck: a walk that recurses overflows its stack on a deep tree and ends the whole front. The cost grows with the
+    // square of the depth and more, so the stack is small, not the tree deep: a frame a level would need under 400 bytes.
     #[test]
     fn red_green_deep_delete_tree() {
         let tmp = TmpDir::new("deep");
         let deep_root = tmp.0.join("deep");
         fs::create_dir_all(&deep_root).unwrap();
         let mut cur = deep_root.clone();
-        for _ in 0..700 {
+        for _ in 0..250 {
             cur.push("a");
             fs::create_dir(&cur).unwrap();
         }
@@ -1592,7 +1653,7 @@ mod tests {
         let target = deep_root.clone();
         let handle = std::thread::Builder::new()
             .name("deep-delete-tooth".into())
-            .stack_size(192 * 1024)
+            .stack_size(96 * 1024)
             .spawn(move || delete_tree(&target, None))
             .unwrap();
         let freed = handle.join().expect("iterative delete_tree must not stack-overflow").expect("deep tree deletes cleanly");

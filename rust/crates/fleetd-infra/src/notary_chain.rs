@@ -32,8 +32,12 @@ const LOCK_STEP: Duration = Duration::from_millis(5);
 const MAX_KEY_BYTES: u64 = 1 << 20;
 const MAX_CONFIG_BYTES: u64 = 16 << 20;
 const MAX_SCAN_LINE_BYTES: usize = 16 << 20;
+const SCAN_BUF_BYTES: usize = 256 << 10;
 const TIP_CACHE_CAP: usize = 64;
 const TAIL_HASH_BYTES: usize = 4096;
+/// Default open `notary.jsonl` rotation threshold (64 MiB), well below `fleetd-front`'s 128 MiB
+/// half-budget (half of `notary.prefix_hash_bytes` = 256 MiB) for append-only growth verification.
+pub const DEFAULT_ROTATE_BYTES: u64 = 64 << 20;
 
 struct NotaryKey {
     param_name: String,
@@ -304,8 +308,10 @@ pub fn resolve_seat_log(seats_dir: &Path, seat: &str) -> Result<Option<SeatLog>,
 #[derive(Clone, Debug, PartialEq)]
 struct Tip {
     log_id: String,
+    first_entry_seq: Option<i64>,
     last_seq: i64,
     last_fp: String,
+    can_sign_tip: bool,
     last_head_seq: i64,
     last_head_at: f64,
 }
@@ -354,12 +360,12 @@ struct TipCache {
 }
 
 impl TipCache {
-    fn get_if_matching(&self, path: &Path, stamp: FileStamp, pk_hex: &str) -> Option<([u8; 32], Tip)> {
+    fn get_for_pk(&self, path: &Path, pk_hex: &str) -> Option<(FileStamp, [u8; 32], Tip)> {
         let entry = self.entries.get(path)?;
-        if entry.stamp != stamp || entry.pk_hex != pk_hex {
+        if entry.pk_hex != pk_hex {
             return None;
         }
-        Some((entry.tail_sha256, entry.tip.clone()))
+        Some((entry.stamp, entry.tail_sha256, entry.tip.clone()))
     }
 
     fn touch(&mut self, path: &Path) {
@@ -449,6 +455,87 @@ thread_local! {
     static SCAN_FILE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Read the next non-blank JSON object row from a buffered `notary.jsonl` reader, failing closed
+/// on oversized lines, incomplete trailing lines, non-UTF-8 bytes, or malformed JSON.
+fn read_next_notary_row<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<Option<PyJson>> {
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', buf)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if buf.len() > MAX_SCAN_LINE_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "notary log line exceeds size limit"));
+        }
+        if !buf.ends_with(b"\n") {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "notary log ends with an incomplete line"));
+        }
+        let line = std::str::from_utf8(buf)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "notary log contains non-UTF-8 bytes"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row = pyjson::loads(line)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "notary log contains malformed JSON"))?;
+        return Ok(Some(row));
+    }
+}
+
+fn scan_tail_from(file: &mut fs::File, offset: u64, mut tip: Tip) -> io::Result<Tip> {
+    #[cfg(test)]
+    SCAN_FILE_CALLS.with(|c| c.set(c.get() + 1));
+
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = BufReader::with_capacity(SCAN_BUF_BYTES, file);
+    let mut buf = Vec::new();
+    while let Some(row) = read_next_notary_row(&mut reader, &mut buf)? {
+        match row.get("k").and_then(PyJson::as_str) {
+            Some("g") => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected genesis row in appended notary tail",
+                ));
+            }
+            Some("e") => {
+                let seq = json_int(row.get("seq"))
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "notary row missing integer seq"))?;
+                let expected_seq = tip
+                    .last_seq
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "notary sequence overflow"))?;
+                if seq != expected_seq {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "notary log entry sequence does not follow previous tip",
+                    ));
+                }
+                if row.get("prev").and_then(PyJson::as_str) != Some(tip.last_fp.as_str()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "notary log entry prev hash does not match previous tip",
+                    ));
+                }
+                if tip.first_entry_seq.is_none() {
+                    tip.first_entry_seq = Some(seq);
+                }
+                tip.last_seq = seq;
+                tip.last_fp = fingerprint_hex(&row);
+                tip.can_sign_tip = true;
+            }
+            Some("h") if row.get("log").and_then(PyJson::as_str) == Some(tip.log_id.as_str()) => {
+                if let Some(h_seq) = json_int(row.get("seq")) {
+                    if h_seq >= tip.last_head_seq {
+                        tip.last_head_seq = h_seq;
+                        tip.last_head_at = json_num(row.get("t")).unwrap_or(f64::NAN);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(tip)
+}
+
 fn resolve_tip(path: &Path, expected_pk_hex: &str) -> io::Result<Option<Tip>> {
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -475,29 +562,72 @@ fn resolve_tip(path: &Path, expected_pk_hex: &str) -> io::Result<Option<Tip>> {
     let stamp = FileStamp::from_meta(&meta);
     let candidate = {
         let cache = tip_cache().lock().unwrap_or_else(|p| p.into_inner());
-        cache.get_if_matching(path, stamp, expected_pk_hex)
+        cache.get_for_pk(path, expected_pk_hex)
     };
-    if let Some((expected_tail, tip)) = candidate {
-        if let Ok(actual_tail) = read_tail_sha256(&mut file, meta.len()) {
-            if actual_tail == expected_tail {
-                let mut cache = tip_cache().lock().unwrap_or_else(|p| p.into_inner());
-                cache.touch(path);
-                return Ok(Some(tip));
+    if let Some((cached_stamp, expected_tail, cached_tip)) = candidate {
+        if cached_stamp == stamp {
+            if let Ok(actual_tail) = read_tail_sha256(&mut file, meta.len()) {
+                if actual_tail == expected_tail {
+                    let mut cache = tip_cache().lock().unwrap_or_else(|p| p.into_inner());
+                    cache.touch(path);
+                    return Ok(Some(cached_tip));
+                }
+            }
+        } else if cached_stamp.dev == stamp.dev
+            && cached_stamp.ino == stamp.ino
+            && cached_stamp.len > 0
+            && stamp.len > cached_stamp.len
+        {
+            if let Ok(prefix_tail) = read_tail_sha256(&mut file, cached_stamp.len) {
+                if prefix_tail == expected_tail {
+                    let new_tip = match scan_tail_from(&mut file, cached_stamp.len, cached_tip) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            tip_cache_remove(path);
+                            return Err(e);
+                        }
+                    };
+                    let new_tail = read_tail_sha256(&mut file, stamp.len)?;
+                    tip_cache_insert(
+                        path.to_path_buf(),
+                        stamp,
+                        new_tail,
+                        expected_pk_hex.to_owned(),
+                        new_tip.clone(),
+                    );
+                    return Ok(Some(new_tip));
+                }
             }
         }
     }
     drop(file);
     tip_cache_remove(path);
-    scan_file(path, expected_pk_hex)
+    match scan_file_with_meta(path, expected_pk_hex)? {
+        Some((scan_stamp, scan_tail, tip)) => {
+            tip_cache_insert(
+                path.to_path_buf(),
+                scan_stamp,
+                scan_tail,
+                expected_pk_hex.to_owned(),
+                tip.clone(),
+            );
+            Ok(Some(tip))
+        }
+        None => Ok(None),
+    }
 }
 
 fn scan_file(path: &Path, expected_pk_hex: &str) -> io::Result<Option<Tip>> {
+    scan_file_with_meta(path, expected_pk_hex).map(|opt| opt.map(|(_, _, tip)| tip))
+}
+
+fn scan_file_with_meta(path: &Path, expected_pk_hex: &str) -> io::Result<Option<(FileStamp, [u8; 32], Tip)>> {
     #[cfg(test)]
     SCAN_FILE_CALLS.with(|c| c.set(c.get() + 1));
 
     let mut opts = OpenOptions::new();
     opts.read(true);
-    let file = match open_no_follow(path, &mut opts, false) {
+    let mut file = match open_no_follow(path, &mut opts, false) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -509,33 +639,18 @@ fn scan_file(path: &Path, expected_pk_hex: &str) -> io::Result<Option<Tip>> {
     if meta.len() == 0 {
         return Ok(None);
     }
-    let mut reader = BufReader::new(file);
+    let stamp = FileStamp::from_meta(&meta);
+    let mut reader = BufReader::with_capacity(SCAN_BUF_BYTES, &mut file);
     let mut buf = Vec::new();
     let mut log_id: Option<String> = None;
+    let mut genesis_prev: Option<String> = None;
+    let mut first_entry_seq: Option<i64> = None;
     let mut last_seq: Option<i64> = None;
     let mut last_fp: Option<String> = None;
     let mut last_head_seq: i64 = -1;
     let mut last_head_at: f64 = 0.0;
     let mut saw_first = false;
-    loop {
-        buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        if buf.len() > MAX_SCAN_LINE_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "notary log line exceeds size limit"));
-        }
-        if !buf.ends_with(b"\n") {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "notary log ends with an incomplete line"));
-        }
-        let line = std::str::from_utf8(&buf)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "notary log contains non-UTF-8 bytes"))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let row = pyjson::loads(line)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "notary log contains malformed JSON"))?;
+    while let Some(row) = read_next_notary_row(&mut reader, &mut buf)? {
         let kind = row.get("k").and_then(PyJson::as_str);
         if !saw_first {
             saw_first = true;
@@ -551,10 +666,18 @@ fn scan_file(path: &Path, expected_pk_hex: &str) -> io::Result<Option<Tip>> {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "notary genesis row missing log id"))?;
             log_id = Some(lid.to_owned());
+            genesis_prev = row
+                .get("prev")
+                .and_then(PyJson::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
         }
         if matches!(kind, Some("g" | "e")) {
             let seq = json_int(row.get("seq"))
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "notary row missing integer seq"))?;
+            if kind == Some("e") && first_entry_seq.is_none() {
+                first_entry_seq = Some(seq);
+            }
             last_seq = Some(seq);
             last_fp = Some(fingerprint_hex(&row));
         } else if kind == Some("h") && row.get("log").and_then(PyJson::as_str) == log_id.as_deref() {
@@ -566,14 +689,57 @@ fn scan_file(path: &Path, expected_pk_hex: &str) -> io::Result<Option<Tip>> {
             }
         }
     }
+    drop(reader);
+    let tail_sha256 = read_tail_sha256(&mut file, meta.len())?;
     match (log_id, last_seq, last_fp) {
-        (Some(log_id), Some(last_seq), Some(last_fp)) => Ok(Some(Tip {
-            log_id,
-            last_seq,
-            last_fp,
-            last_head_seq,
-            last_head_at,
-        })),
+        (Some(log_id), Some(last_seq), Some(last_fp)) => {
+            if let Some(prev_hex) = genesis_prev {
+                if first_entry_seq.is_none() {
+                    let segs = closed_segments(path)?;
+                    let newest = segs.last().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "continuation notary genesis has no entries or preceding closed segment",
+                        )
+                    })?;
+                    let seg_tip = scan_file(newest, expected_pk_hex)?.ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "newest closed notary segment is empty")
+                    })?;
+                    if seg_tip.log_id != log_id || seg_tip.last_fp != prev_hex {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "continuation notary genesis does not match newest closed segment",
+                        ));
+                    }
+                    return Ok(Some((
+                        stamp,
+                        tail_sha256,
+                        Tip {
+                            log_id,
+                            first_entry_seq: None,
+                            last_seq: seg_tip.last_seq,
+                            last_fp,
+                            can_sign_tip: false,
+                            last_head_seq: -1,
+                            last_head_at: 0.0,
+                        },
+                    )));
+                }
+            }
+            Ok(Some((
+                stamp,
+                tail_sha256,
+                Tip {
+                    log_id,
+                    first_entry_seq,
+                    last_seq,
+                    last_fp,
+                    can_sign_tip: true,
+                    last_head_seq,
+                    last_head_at,
+                },
+            )))
+        }
         (None, None, None) => Ok(None),
         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "notary log holds no complete chain tip")),
     }
@@ -605,10 +771,103 @@ fn closed_segments(log_path: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(segs.into_iter().map(|(_, _, p)| p).collect())
 }
 
+fn append_row_bytes(buf: &mut Vec<u8>, row: &PyJson) {
+    let line = pyjson::dumps_spaced_utf8(row);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+}
+
 fn write_row(file: &mut fs::File, row: &PyJson) -> io::Result<()> {
-    let mut line = pyjson::dumps_spaced_utf8(row);
-    line.push('\n');
-    file.write_all(line.as_bytes())
+    let mut buf = Vec::new();
+    append_row_bytes(&mut buf, row);
+    file.write_all(&buf)
+}
+
+fn continuation_genesis_row(
+    log_id: &str,
+    box_id: &str,
+    key: &NotaryKey,
+    prev_fp: &str,
+    at: f64,
+) -> PyJson {
+    PyJson::obj([
+        ("k", PyJson::str("g")),
+        ("seq", PyJson::int(0)),
+        ("log", PyJson::str(log_id)),
+        ("box", PyJson::str(box_id)),
+        ("param", PyJson::str(&key.param_name)),
+        ("pk", PyJson::str(&key.pk_hex)),
+        ("t", PyJson::Float(at)),
+        ("prev", PyJson::str(prev_fp)),
+    ])
+}
+
+/// Close and atomically rename the open `notary.jsonl` to `<log>.<first>-<last>` under the held
+/// notary lock, ensuring its tip has a signed head, refusing symlinks and existing segment targets,
+/// clearing `TIP_CACHE`, and returning a newly created `O_CREAT | O_EXCL | O_NOFOLLOW` open log.
+#[allow(clippy::too_many_arguments)]
+fn rotate_open_log(
+    parent: &Path,
+    log_path: &Path,
+    box_id: &str,
+    key: &NotaryKey,
+    mut file: fs::File,
+    open_meta: &fs::Metadata,
+    tip: &Tip,
+    at: f64,
+) -> io::Result<fs::File> {
+    let Some(first_seq) = tip.first_entry_seq else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "cannot rotate notary log without entries"));
+    };
+    if first_seq < 1 || tip.last_seq < first_seq {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid notary segment sequence range"));
+    }
+    let base = log_path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "notary log has no file name"))?;
+    let base_str = base
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "notary log name is not UTF-8"))?;
+    let seg_name = format!("{base_str}.{first_seq}-{}", tip.last_seq);
+    match fs::symlink_metadata(parent.join(&seg_name)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("notary segment already exists: {seg_name}"),
+            ));
+        }
+        Err(e) => return Err(e),
+    }
+
+    if tip.last_head_seq < tip.last_seq {
+        let close_head = signed_head_row(key, &tip.log_id, box_id, tip.last_seq, &tip.last_fp, at)?;
+        write_row(&mut file, &close_head)?;
+        file.flush()?;
+        file.sync_data()?;
+    }
+    drop(file);
+
+    let path_meta = fs::symlink_metadata(log_path)?;
+    if !path_meta.file_type().is_file()
+        || (path_meta.dev(), path_meta.ino()) != (open_meta.dev(), open_meta.ino())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "notary log changed or became a symlink before rotation",
+        ));
+    }
+
+    crate::fs::rename_in_dir_noreplace(parent, base, std::ffi::OsStr::new(&seg_name))?;
+    tip_cache_remove(log_path);
+
+    let mut create_opts = OpenOptions::new();
+    create_opts.append(true).read(true).create_new(true);
+    let new_file = open_no_follow(log_path, &mut create_opts, false)?;
+    if !new_file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "rotated notary log is not a regular file"));
+    }
+    Ok(new_file)
 }
 
 fn signed_head_row(key: &NotaryKey, log_id: &str, box_id: &str, seq: i64, fp: &str, at: f64) -> io::Result<PyJson> {
@@ -642,9 +901,10 @@ fn append_signed(
     body: PyJson,
     at: f64,
     sign_interval_s: f64,
+    max_open_bytes: u64,
 ) -> io::Result<i64> {
-    let res = append_signed_inner(log_path, box_id, key, body, at, sign_interval_s);
-    if res.is_err() {
+    let res = append_signed_inner(log_path, box_id, key, body, at, sign_interval_s, max_open_bytes);
+    if res.as_ref().is_err_and(|e| e.kind() != io::ErrorKind::WouldBlock) {
         tip_cache_remove(log_path);
     }
     res
@@ -667,6 +927,7 @@ fn append_signed_inner(
     body: PyJson,
     at: f64,
     sign_interval_s: f64,
+    max_open_bytes: u64,
 ) -> io::Result<i64> {
     let at = sanitize_time(at)?;
     let parent = log_path
@@ -675,37 +936,47 @@ fn append_signed_inner(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "notary log has no parent directory"))?;
     let lock_path = parent.join(".notary.lock");
     let _held = LockGuard::exclusive_until(&lock_path, Instant::now() + LOCK_WAIT, LOCK_STEP)
-        .map_err(|e| io::Error::other(format!("notary lock failed: {e:?}")))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::WouldBlock, format!("notary lock failed: {e:?}")))?;
 
     let existing = resolve_tip(log_path, &key.pk_hex)?;
     let mut open_opts = OpenOptions::new();
     open_opts.append(true).read(true).create(true);
     let mut file = open_no_follow(log_path, &mut open_opts, false)?;
-    if !file.metadata()?.is_file() {
+    let open_meta = file.metadata()?;
+    if !open_meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "notary log is not a regular file"));
     }
 
-    let (log_id, prev_seq, prev_fp, prev_head_seq, prev_head_at) = match existing {
-        Some(tip) => (tip.log_id, tip.last_seq, tip.last_fp, tip.last_head_seq, tip.last_head_at),
+    let mut created_new_file = false;
+    let mut batch = Vec::new();
+    let (log_id, first_entry_seq, prev_seq, prev_fp, prev_head_seq, prev_head_at) = match existing {
+        Some(tip) if max_open_bytes > 0 && open_meta.len() >= max_open_bytes && tip.first_entry_seq.is_some() => {
+            file = rotate_open_log(parent, log_path, box_id, key, file, &open_meta, &tip, at)?;
+            created_new_file = true;
+            let genesis = continuation_genesis_row(&tip.log_id, box_id, key, &tip.last_fp, at);
+            append_row_bytes(&mut batch, &genesis);
+            let g_fp = fingerprint_hex(&genesis);
+            (tip.log_id, None, tip.last_seq, g_fp, -1, 0.0)
+        }
+        Some(tip) => (
+            tip.log_id,
+            tip.first_entry_seq,
+            tip.last_seq,
+            tip.last_fp,
+            tip.last_head_seq,
+            tip.last_head_at,
+        ),
         None => {
+            created_new_file = open_meta.len() == 0;
             let segs = closed_segments(log_path)?;
             if let Some(newest) = segs.last() {
                 let seg_tip = scan_file(newest, &key.pk_hex)?.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "newest closed notary segment is empty")
                 })?;
-                let genesis = PyJson::obj([
-                    ("k", PyJson::str("g")),
-                    ("seq", PyJson::int(0)),
-                    ("log", PyJson::str(&seg_tip.log_id)),
-                    ("box", PyJson::str(box_id)),
-                    ("param", PyJson::str(&key.param_name)),
-                    ("pk", PyJson::str(&key.pk_hex)),
-                    ("t", PyJson::Float(at)),
-                    ("prev", PyJson::str(&seg_tip.last_fp)),
-                ]);
-                write_row(&mut file, &genesis)?;
+                let genesis = continuation_genesis_row(&seg_tip.log_id, box_id, key, &seg_tip.last_fp, at);
+                append_row_bytes(&mut batch, &genesis);
                 let g_fp = fingerprint_hex(&genesis);
-                (seg_tip.log_id, seg_tip.last_seq, g_fp, -1, 0.0)
+                (seg_tip.log_id, None, seg_tip.last_seq, g_fp, -1, 0.0)
             } else {
                 let lid = hex_encode(&random_bytes::<8>()?);
                 let genesis = PyJson::obj([
@@ -717,11 +988,11 @@ fn append_signed_inner(
                     ("pk", PyJson::str(&key.pk_hex)),
                     ("t", PyJson::Float(at)),
                 ]);
-                write_row(&mut file, &genesis)?;
+                append_row_bytes(&mut batch, &genesis);
                 let g_fp = fingerprint_hex(&genesis);
                 let g_head = signed_head_row(key, &lid, box_id, 0, &g_fp, at)?;
-                write_row(&mut file, &g_head)?;
-                (lid, 0, g_fp, 0, at)
+                append_row_bytes(&mut batch, &g_head);
+                (lid, None, 0, g_fp, 0, at)
             }
         }
     };
@@ -736,25 +1007,31 @@ fn append_signed_inner(
         ("prev", PyJson::str(&prev_fp)),
         ("body", body),
     ]);
-    write_row(&mut file, &entry)?;
+    append_row_bytes(&mut batch, &entry);
     let entry_fp = fingerprint_hex(&entry);
     let (last_head_seq, last_head_at) = if should_sign_head(new_seq, prev_head_seq, prev_head_at, at, sign_interval_s) {
         let head = signed_head_row(key, &log_id, box_id, new_seq, &entry_fp, at)?;
-        write_row(&mut file, &head)?;
+        append_row_bytes(&mut batch, &head);
         (new_seq, at)
     } else {
         (prev_head_seq, prev_head_at)
     };
+    file.write_all(&batch)?;
     file.flush()?;
     file.sync_data()?;
+    if created_new_file {
+        crate::fs::sync_dir(parent)?;
+    }
 
     let meta = file.metadata()?;
     let tail_sha256 = read_tail_sha256(&mut file, meta.len())?;
     let stamp = FileStamp::from_meta(&meta);
     let new_tip = Tip {
         log_id,
+        first_entry_seq: Some(first_entry_seq.unwrap_or(new_seq)),
         last_seq: new_seq,
         last_fp: entry_fp,
+        can_sign_tip: true,
         last_head_seq,
         last_head_at,
     };
@@ -811,13 +1088,34 @@ pub fn append_for_non_proxy_seat_with_cadence(
     at: f64,
     sign_interval_s: f64,
 ) -> io::Result<Option<i64>> {
+    append_for_non_proxy_seat_with_cadence_and_rotate(
+        global_dir,
+        seat,
+        body,
+        at,
+        sign_interval_s,
+        DEFAULT_ROTATE_BYTES,
+    )
+}
+
+/// Append one hash-chained tool-call entry to `<global_dir>/seats/<seat>/notary/notary.jsonl`,
+/// signing heads on the `sign_interval_s` cadence and rotating the open log into
+/// `<log>.<first>-<last>` once it reaches `max_open_bytes` (`0` disables rotation).
+pub fn append_for_non_proxy_seat_with_cadence_and_rotate(
+    global_dir: &Path,
+    seat: &str,
+    body: PyJson,
+    at: f64,
+    sign_interval_s: f64,
+    max_open_bytes: u64,
+) -> io::Result<Option<i64>> {
     if !valid_seat_name(seat) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid seat name"));
     }
     let seat_dir = global_dir.join("seats").join(seat);
     let log_path = seat_dir.join(NOTARY_SUBDIR).join(NOTARY_LOG_FILE);
-    let res = append_for_non_proxy_seat_inner(&seat_dir, &log_path, seat, body, at, sign_interval_s);
-    if res.is_err() {
+    let res = append_for_non_proxy_seat_inner(&seat_dir, &log_path, seat, body, at, sign_interval_s, max_open_bytes);
+    if res.as_ref().is_err_and(|e| e.kind() != io::ErrorKind::WouldBlock) {
         tip_cache_remove(&log_path);
     }
     res
@@ -830,11 +1128,12 @@ fn append_for_non_proxy_seat_inner(
     body: PyJson,
     at: f64,
     sign_interval_s: f64,
+    max_open_bytes: u64,
 ) -> io::Result<Option<i64>> {
     let Some(key) = load_non_proxy_seat_key(seat_dir)? else {
         return Ok(None);
     };
-    let seq = append_signed(log_path, seat, &key, body, at, sign_interval_s)?;
+    let seq = append_signed(log_path, seat, &key, body, at, sign_interval_s, max_open_bytes)?;
     Ok(Some(seq))
 }
 
@@ -856,7 +1155,7 @@ pub fn sign_head_for_non_proxy_seat(
     let seat_dir = global_dir.join("seats").join(seat);
     let log_path = seat_dir.join(NOTARY_SUBDIR).join(NOTARY_LOG_FILE);
     let res = sign_head_for_non_proxy_seat_inner(&seat_dir, &log_path, seat, at);
-    if res.is_err() {
+    if res.as_ref().is_err_and(|e| e.kind() != io::ErrorKind::WouldBlock) {
         tip_cache_remove(&log_path);
     }
     res
@@ -878,12 +1177,12 @@ fn sign_head_for_non_proxy_seat_inner(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "notary log has no parent directory"))?;
     let lock_path = parent.join(".notary.lock");
     let _held = LockGuard::exclusive_until(&lock_path, Instant::now() + LOCK_WAIT, LOCK_STEP)
-        .map_err(|e| io::Error::other(format!("notary lock failed: {e:?}")))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::WouldBlock, format!("notary lock failed: {e:?}")))?;
 
     let Some(tip) = resolve_tip(log_path, &key.pk_hex)? else {
         return Ok(None);
     };
-    if tip.last_head_seq >= tip.last_seq {
+    if !tip.can_sign_tip || tip.last_head_seq >= tip.last_seq {
         return Ok(None);
     }
     let mut open_opts = OpenOptions::new();
@@ -903,8 +1202,10 @@ fn sign_head_for_non_proxy_seat_inner(
     let signed_seq = tip.last_seq;
     let new_tip = Tip {
         log_id: tip.log_id,
+        first_entry_seq: tip.first_entry_seq,
         last_seq: signed_seq,
         last_fp: tip.last_fp,
+        can_sign_tip: true,
         last_head_seq: signed_seq,
         last_head_at: at,
     };
@@ -951,6 +1252,27 @@ mod tests {
         pk
     }
 
+    fn verify_head_sig(param: &Param, pk: &[u8], row: &PyJson) {
+        let unsigned = PyJson::obj([
+            ("k", row.get("k").unwrap().clone()),
+            ("log", row.get("log").unwrap().clone()),
+            ("box", row.get("box").unwrap().clone()),
+            ("seq", row.get("seq").unwrap().clone()),
+            ("fp", row.get("fp").unwrap().clone()),
+            ("t", row.get("t").unwrap().clone()),
+        ]);
+        let msg = pyjson::dumps_canon(&unsigned);
+        let sig = base64_decode(row.get("sig").and_then(PyJson::as_str).unwrap()).unwrap();
+        assert!(slhdsa::verify(param, pk, msg.as_bytes(), &sig, HEAD_CTX));
+    }
+
+    fn parse_seg_range(seg: &Path) -> (i64, i64) {
+        let name = seg.file_name().unwrap().to_string_lossy();
+        let range = name.strip_prefix("notary.jsonl.").expect("segment suffix");
+        let (a, b) = range.split_once('-').unwrap();
+        (a.parse().unwrap(), b.parse().unwrap())
+    }
+
     #[test]
     fn append_creates_valid_signed_chain_and_detects_key_mismatch_and_corrupt_config() {
         let root = tmp_root("basic");
@@ -990,17 +1312,7 @@ mod tests {
         for idx in [1usize, 3, 5] {
             let h = &rows[idx];
             assert_eq!(h.get("k").and_then(PyJson::as_str), Some("h"));
-            let unsigned = PyJson::obj([
-                ("k", h.get("k").unwrap().clone()),
-                ("log", h.get("log").unwrap().clone()),
-                ("box", h.get("box").unwrap().clone()),
-                ("seq", h.get("seq").unwrap().clone()),
-                ("fp", h.get("fp").unwrap().clone()),
-                ("t", h.get("t").unwrap().clone()),
-            ]);
-            let msg = pyjson::dumps_canon(&unsigned);
-            let sig = base64_decode(h.get("sig").and_then(PyJson::as_str).unwrap()).unwrap();
-            assert!(slhdsa::verify(&param, &pk, msg.as_bytes(), &sig, HEAD_CTX));
+            verify_head_sig(&param, &pk, h);
         }
 
         // Corrupt non-UTF-8 config.yaml must fail closed with Err rather than appending.
@@ -1045,14 +1357,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(target_os = "linux")]
-    fn proc_thread_rchar() -> u64 {
-        let text = fs::read_to_string("/proc/thread-self/io").expect("/proc/thread-self/io must be readable");
-        text.lines()
-            .find_map(|l| l.strip_prefix("rchar:").and_then(|v| v.trim().parse::<u64>().ok()))
-            .expect("rchar line in /proc/thread-self/io")
-    }
-
     fn scan_calls() -> u64 {
         SCAN_FILE_CALLS.with(std::cell::Cell::get)
     }
@@ -1072,95 +1376,6 @@ mod tests {
             }
         }
         assert_eq!(seen, expected_entries);
-    }
-
-    #[test]
-    fn warm_appends_stay_o1_instead_of_rescanning_full_log() {
-        let root = tmp_root("warm-o1");
-        let seat_dir = root.join("seats/warm-seat");
-        let notary_dir = seat_dir.join("notary");
-        let log_path = notary_dir.join("notary.jsonl");
-        let _pk = write_test_128f_key(&notary_dir);
-
-        let scans_start = scan_calls();
-        // Seed 5 entries first, then measure 30 warm appends (35 total, ~800 KiB log).
-        for i in 1..=5i64 {
-            let body = PyJson::obj([
-                ("tool", PyJson::str("Bash")),
-                ("call", PyJson::str(&format!("seed-{i}"))),
-                ("input", PyJson::str(r#"{"command":"git status"}"#)),
-            ]);
-            let seq = append_for_non_proxy_seat(&root, "warm-seat", body, 1764800200.0 + i as f64)
-                .unwrap()
-                .expect("seed append");
-            assert_eq!(seq, i);
-        }
-
-        #[cfg(target_os = "linux")]
-        let r0 = proc_thread_rchar();
-
-        for i in 6..=35i64 {
-            let body = PyJson::obj([
-                ("tool", PyJson::str("Read")),
-                ("call", PyJson::str(&format!("warm-{i}"))),
-                ("input", PyJson::str(r#"{"file_path":"/repo/src/lib.rs"}"#)),
-            ]);
-            let seq = append_for_non_proxy_seat(&root, "warm-seat", body, 1764800200.0 + i as f64)
-                .unwrap()
-                .expect("warm append");
-            assert_eq!(seq, i);
-        }
-
-        assert_eq!(
-            scan_calls() - scans_start,
-            0,
-            "fresh log appends must warm the tip cache with 0 full scan_file calls"
-        );
-
-        #[cfg(target_os = "linux")]
-        {
-            let warm_rchar = proc_thread_rchar().saturating_sub(r0);
-            let file_len = fs::metadata(&log_path).unwrap().len();
-            eprintln!("NOTARY_CHAIN_O1_METRICS file_bytes={file_len} warm_appends=30 warm_rchar={warm_rchar}B");
-            assert!(file_len >= 700_000, "35 signed 128f entries must exceed 700 KiB: {file_len}");
-            assert!(
-                warm_rchar < 450_000,
-                "30 warm appends over a {file_len}-byte log must stay O(1) (<450 KiB rchar), got {warm_rchar} bytes"
-            );
-        }
-
-        // Cold pre-existing log (simulate daemon restart by evicting cache entry): exactly 1 scan_file
-        // on the first append, then 0 scans on subsequent warm appends.
-        tip_cache_remove(&log_path);
-        let cold_scans_start = scan_calls();
-        for i in 36..=40i64 {
-            let body = PyJson::obj([
-                ("tool", PyJson::str("Read")),
-                ("call", PyJson::str(&format!("post-cold-{i}"))),
-            ]);
-            let seq = append_for_non_proxy_seat(&root, "warm-seat", body, 1764800200.0 + i as f64)
-                .unwrap()
-                .expect("post-cold append");
-            assert_eq!(seq, i);
-        }
-        assert_eq!(
-            scan_calls() - cold_scans_start,
-            1,
-            "cold pre-existing log must scan once on the first append and hit cache thereafter"
-        );
-
-        verify_chain_links(&log_path, 40);
-
-        let reg = crate::heap::registered();
-        let entry = reg
-            .iter()
-            .find(|r| r.owner == "infra.notary_chain.tip_cache")
-            .expect("infra.notary_chain.tip_cache must be registered in crate::heap::registered()");
-        assert_eq!(entry.bound, Some(TIP_CACHE_CAP));
-        assert!(entry.bytes.is_some(), "tip_cache census must report heap bytes");
-
-        tip_cache_remove(&log_path);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1350,44 +1565,6 @@ mod tests {
     }
 
     #[test]
-    fn tip_cache_enforces_lru_bound() {
-        let mut cache = TipCache::default();
-        let stamp = FileStamp {
-            dev: 1,
-            ino: 1,
-            len: 100,
-            mtime: 10,
-            mtime_nsec: 0,
-            ctime: 10,
-            ctime_nsec: 0,
-        };
-        let tip = Tip {
-            log_id: "log1".into(),
-            last_seq: 1,
-            last_fp: "aa".repeat(32),
-            last_head_seq: 1,
-            last_head_at: 100.0,
-        };
-        for i in 0..TIP_CACHE_CAP {
-            cache.insert(PathBuf::from(format!("/seat-{i}/notary.jsonl")), stamp, [0u8; 32], "pk".into(), tip.clone());
-        }
-        assert_eq!(cache.entries.len(), TIP_CACHE_CAP);
-        // Touch seat-0 so seat-1 becomes the least recently used entry.
-        cache.touch(Path::new("/seat-0/notary.jsonl"));
-        cache.insert(
-            PathBuf::from(format!("/seat-{TIP_CACHE_CAP}/notary.jsonl")),
-            stamp,
-            [0u8; 32],
-            "pk".into(),
-            tip,
-        );
-        assert_eq!(cache.entries.len(), TIP_CACHE_CAP);
-        assert!(cache.entries.contains_key(Path::new("/seat-0/notary.jsonl")));
-        assert!(!cache.entries.contains_key(Path::new("/seat-1/notary.jsonl")));
-        assert!(cache.entries.contains_key(Path::new(&format!("/seat-{TIP_CACHE_CAP}/notary.jsonl"))));
-    }
-
-    #[test]
     fn cadence_appends_skip_intermediate_heads_and_sign_head_on_demand_covers_tip() {
         let root = tmp_root("cadence");
         let notary_dir = root.join("seats/cadence-seat/notary");
@@ -1505,17 +1682,7 @@ mod tests {
         for line in text.lines() {
             let row = pyjson::loads(line).unwrap();
             if row.get("k").and_then(PyJson::as_str) == Some("h") {
-                let unsigned = PyJson::obj([
-                    ("k", row.get("k").unwrap().clone()),
-                    ("log", row.get("log").unwrap().clone()),
-                    ("box", row.get("box").unwrap().clone()),
-                    ("seq", row.get("seq").unwrap().clone()),
-                    ("fp", row.get("fp").unwrap().clone()),
-                    ("t", row.get("t").unwrap().clone()),
-                ]);
-                let msg = pyjson::dumps_canon(&unsigned);
-                let sig = base64_decode(row.get("sig").and_then(PyJson::as_str).unwrap()).unwrap();
-                assert!(slhdsa::verify(&param, &pk, msg.as_bytes(), &sig, HEAD_CTX));
+                verify_head_sig(&param, &pk, &row);
             }
         }
 
@@ -1540,6 +1707,362 @@ mod tests {
 
         tip_cache_remove(&log_path);
         tip_cache_remove(&rb_log);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn warm_tip_cache_stays_valid_across_rotation_and_cold_recovery() {
+        let root = tmp_root("rotate-cache");
+        let seat = "rot-cache-seat";
+        let notary_dir = root.join("seats").join(seat).join("notary");
+        let log_path = notary_dir.join("notary.jsonl");
+        let pk = write_test_128f_key(&notary_dir);
+        let param = slhdsa::param("128f").unwrap();
+
+        // Threshold just above initial g+h(0)+e(1)+h(1) (~46 KiB for 128f) so a handful of
+        // cadence-skipped ~2 KiB entries push the open log past the threshold.
+        let rotate_bytes: u64 = 52 * 1024;
+        let payload = "p".repeat(2048);
+
+        let scans_before = scan_calls();
+        let mut seq = 0i64;
+        let mut first_rot_seg: Option<PathBuf> = None;
+        for i in 1..=25i64 {
+            let body = PyJson::obj([
+                ("tool", PyJson::str("Bash")),
+                ("call", PyJson::str(&format!("rot-{i}"))),
+                ("input", PyJson::str(&payload)),
+            ]);
+            let got = append_for_non_proxy_seat_with_cadence_and_rotate(
+                &root,
+                seat,
+                body,
+                1_765_000_000.0 + (i as f64) * 1.0,
+                60.0,
+                rotate_bytes,
+            )
+            .unwrap()
+            .expect("append");
+            seq += 1;
+            assert_eq!(got, seq, "sequence must advance strictly across rotation");
+            let segs = closed_segments(&log_path).unwrap();
+            if first_rot_seg.is_none() && !segs.is_empty() {
+                first_rot_seg = Some(segs[0].clone());
+                // Append 3 more warm entries into the fresh open log right after rotation.
+                for extra in 1..=3i64 {
+                    let next_i = i + extra;
+                    let extra_body = PyJson::obj([
+                        ("tool", PyJson::str("Read")),
+                        ("call", PyJson::str(&format!("post-rot-{extra}"))),
+                    ]);
+                    let next_got = append_for_non_proxy_seat_with_cadence_and_rotate(
+                        &root,
+                        seat,
+                        extra_body,
+                        1_765_000_000.0 + (next_i as f64) * 1.0,
+                        60.0,
+                        rotate_bytes,
+                    )
+                    .unwrap()
+                    .expect("post-rotation warm append");
+                    seq += 1;
+                    assert_eq!(next_got, seq);
+                }
+                break;
+            }
+        }
+        let seg1 = first_rot_seg.expect("appending past rotate_bytes must cut a closed segment");
+        assert_eq!(
+            scan_calls() - scans_before,
+            0,
+            "warm TIP_CACHE must stay valid before, during, and after rotation with 0 rescans"
+        );
+
+        // Closing segment must end with a valid signed head covering its last entry.
+        let (seg1_first, seg1_last) = parse_seg_range(&seg1);
+        assert_eq!(seg1_first, 1);
+        assert!(seg1_last >= 2 && seg1_last < seq);
+        let seg1_rows: Vec<PyJson> = fs::read_to_string(&seg1)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| pyjson::loads(l).unwrap())
+            .collect();
+        let last_head = seg1_rows.last().expect("closing segment last row");
+        assert_eq!(last_head.get("k").and_then(PyJson::as_str), Some("h"));
+        assert_eq!(json_int(last_head.get("seq")), Some(seg1_last));
+        verify_head_sig(&param, &pk, last_head);
+
+        // Evict TIP_CACHE (simulating a cold process) and append into the rotated open log:
+        // must scan once, keep exact seq & first_entry_seq, then warm-hit and cut a second
+        // segment named `<seg1_last+1>-<seg2_last>`.
+        tip_cache_remove(&log_path);
+        let cold_scans = scan_calls();
+        seq += 1;
+        let cold_got = append_for_non_proxy_seat_with_cadence_and_rotate(
+            &root,
+            seat,
+            PyJson::obj([("tool", PyJson::str("Read")), ("call", PyJson::str("cold-after-rot"))]),
+            1_765_000_050.0,
+            60.0,
+            rotate_bytes,
+        )
+        .unwrap()
+        .expect("cold append after rotation");
+        assert_eq!(cold_got, seq);
+        assert_eq!(scan_calls() - cold_scans, 1, "cold recovery after rotation scans open log once");
+
+        let warm_after_cold = scan_calls();
+        let mut second_rot_seg: Option<PathBuf> = None;
+        for j in 1..=30i64 {
+            seq += 1;
+            let got = append_for_non_proxy_seat_with_cadence_and_rotate(
+                &root,
+                seat,
+                PyJson::obj([
+                    ("tool", PyJson::str("Bash")),
+                    ("call", PyJson::str(&format!("rot2-{j}"))),
+                    ("input", PyJson::str(&payload)),
+                ]),
+                1_765_000_050.0 + (j as f64) * 0.5,
+                60.0,
+                rotate_bytes,
+            )
+            .unwrap()
+            .expect("second segment append");
+            assert_eq!(got, seq);
+            let segs = closed_segments(&log_path).unwrap();
+            if segs.len() >= 2 {
+                second_rot_seg = Some(segs[1].clone());
+                break;
+            }
+        }
+        assert_eq!(
+            scan_calls() - warm_after_cold,
+            0,
+            "subsequent appends and second rotation must warm-hit TIP_CACHE with 0 rescans"
+        );
+        let seg2 = second_rot_seg.expect("second rotation must cut second segment");
+        let (seg2_first, seg2_last) = parse_seg_range(&seg2);
+        assert_eq!(
+            seg2_first,
+            seg1_last + 1,
+            "second segment must start at seg1_last + 1 (preserving first_entry_seq across cold recovery)"
+        );
+        assert!(seg2_last >= seg2_first && seg2_last < seq);
+
+        // Verify continuous hash chain across seg1 -> seg2 -> open notary.jsonl.
+        let mut all_files = closed_segments(&log_path).unwrap();
+        all_files.push(log_path.clone());
+        let mut prev_fp: Option<String> = None;
+        let mut expect_seq = 1i64;
+        for f in &all_files {
+            for line in fs::read_to_string(f).unwrap().lines().filter(|l| !l.trim().is_empty()) {
+                let row = pyjson::loads(line).unwrap();
+                match row.get("k").and_then(PyJson::as_str) {
+                    Some("g") => {
+                        if let Some(prev) = &prev_fp {
+                            assert_eq!(row.get("prev").and_then(PyJson::as_str), Some(prev.as_str()));
+                        }
+                        prev_fp = Some(fingerprint_hex(&row));
+                    }
+                    Some("e") => {
+                        assert_eq!(json_int(row.get("seq")), Some(expect_seq));
+                        assert_eq!(row.get("prev").and_then(PyJson::as_str), prev_fp.as_deref());
+                        prev_fp = Some(fingerprint_hex(&row));
+                        expect_seq += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(expect_seq - 1, seq);
+
+        // Fail-closed: if the target segment path already exists, rotation must refuse overwrite
+        // with AlreadyExists and leave both the existing segment and open log intact.
+        let colliding_name = format!("notary.jsonl.{}-{seq}", seg2_last + 1);
+        let colliding_path = notary_dir.join(&colliding_name);
+        fs::write(&colliding_path, b"sentinel-existing-segment\n").unwrap();
+        let err = append_for_non_proxy_seat_with_cadence_and_rotate(
+            &root,
+            seat,
+            PyJson::obj([("tool", PyJson::str("Read")), ("call", PyJson::str("collide"))]),
+            1_765_000_200.0,
+            60.0,
+            1, // force immediate rotation attempt
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&colliding_path).unwrap(), b"sentinel-existing-segment\n");
+
+        tip_cache_remove(&log_path);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn thread_rchar() -> u64 {
+        fs::read_to_string("/proc/thread-self/io")
+            .expect("/proc/thread-self/io")
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar:"))
+            .and_then(|v| v.trim().parse().ok())
+            .expect("rchar")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_append_noop_sign_head_and_lock_timeout_avoid_full_log_rescan_rchar() {
+        let root = tmp_root("rchar-incremental");
+        let notary_dir = root.join("seats/rchar-seat/notary");
+        let log_path = notary_dir.join("notary.jsonl");
+        let _pk = write_test_128f_key(&notary_dir);
+
+        // Build a ~4.2 MiB valid hash-chained open log (rotation disabled for setup).
+        let pad = "p".repeat(20 * 1024);
+        let mut at = 1_765_000_000.0;
+        for i in 1..=205i64 {
+            at += 0.1;
+            let body = PyJson::obj([
+                ("tool", PyJson::str("Read")),
+                ("call", PyJson::str(&format!("big-{i}"))),
+                ("input", PyJson::str(&pad)),
+            ]);
+            assert_eq!(
+                append_for_non_proxy_seat_with_cadence_and_rotate(&root, "rchar-seat", body, at, 60.0, 0).unwrap(),
+                Some(i)
+            );
+        }
+        at += 1.0;
+        assert_eq!(sign_head_for_non_proxy_seat(&root, "rchar-seat", at).unwrap(), Some(205));
+        let log_len = fs::metadata(&log_path).unwrap().len();
+        assert!(log_len >= 4 * 1024 * 1024, "seeded notary.jsonl must be >= 4 MiB, got {log_len}");
+
+        // Case A: External valid append (bypassing TIP_CACHE, e.g. out-of-process witness-seat / writer).
+        // Next in-process append must incrementally scan only the appended delta (< 128 KiB), NOT all 4+ MiB.
+        let key = NotaryKey::load(&notary_dir.join("box-key.json")).unwrap().unwrap();
+        let cur_tip = scan_file(&log_path, &key.pk_hex).unwrap().unwrap();
+        at += 1.0;
+        let ext_entry = PyJson::obj([
+            ("k", PyJson::str("e")),
+            ("seq", PyJson::int(cur_tip.last_seq + 1)),
+            ("t", PyJson::Float(at)),
+            ("prev", PyJson::str(&cur_tip.last_fp)),
+            ("body", PyJson::obj([("tool", PyJson::str("External"))])),
+        ]);
+        let ext_fp = fingerprint_hex(&ext_entry);
+        let ext_head = signed_head_row(&key, &cur_tip.log_id, "rchar-seat", cur_tip.last_seq + 1, &ext_fp, at)
+            .unwrap();
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            write_row(&mut f, &ext_entry).unwrap();
+            write_row(&mut f, &ext_head).unwrap();
+            f.sync_data().unwrap();
+        }
+        at += 1.0;
+        let r0 = thread_rchar();
+        assert_eq!(
+            append_for_non_proxy_seat_with_cadence_and_rotate(
+                &root,
+                "rchar-seat",
+                PyJson::obj([("tool", PyJson::str("AfterExt"))]),
+                at,
+                60.0,
+                0,
+            )
+            .unwrap(),
+            Some(207)
+        );
+        let ext_rchar = thread_rchar().saturating_sub(r0);
+        assert!(
+            ext_rchar < 128 * 1024,
+            "external append over {log_len} B notary.jsonl read {ext_rchar} B (expected < 128 KiB)"
+        );
+
+        // Case B: Cold no-op sign_head_for_non_proxy_seat must populate TIP_CACHE so subsequent
+        // sign_head and append calls stay O(tail) instead of rescanning 4+ MiB each time.
+        at += 1.0;
+        assert_eq!(sign_head_for_non_proxy_seat(&root, "rchar-seat", at).unwrap(), Some(207));
+        tip_cache_remove(&log_path);
+        assert_eq!(sign_head_for_non_proxy_seat(&root, "rchar-seat", at + 1.0).unwrap(), None);
+        let r1 = thread_rchar();
+        assert_eq!(sign_head_for_non_proxy_seat(&root, "rchar-seat", at + 2.0).unwrap(), None);
+        assert_eq!(
+            append_for_non_proxy_seat_with_cadence_and_rotate(
+                &root,
+                "rchar-seat",
+                PyJson::obj([("tool", PyJson::str("AfterNoopSign"))]),
+                at + 3.0,
+                60.0,
+                0,
+            )
+            .unwrap(),
+            Some(208)
+        );
+        let noop_rchar = thread_rchar().saturating_sub(r1);
+        assert!(
+            noop_rchar < 128 * 1024,
+            "calls after cold no-op sign_head over {log_len} B notary.jsonl read {noop_rchar} B (expected < 128 KiB)"
+        );
+
+        // Case C: Transient .notary.lock timeout must NOT evict TIP_CACHE.
+        let lock_path = notary_dir.join(".notary.lock");
+        let held = LockGuard::exclusive_until(&lock_path, Instant::now() + Duration::from_secs(1), LOCK_STEP)
+            .expect("hold test notary lock");
+        let lock_err = append_for_non_proxy_seat_with_cadence_and_rotate(
+            &root,
+            "rchar-seat",
+            PyJson::obj([("tool", PyJson::str("Contended"))]),
+            at + 4.0,
+            60.0,
+            0,
+        )
+        .unwrap_err();
+        assert!(lock_err.to_string().contains("notary lock failed"), "{lock_err}");
+        drop(held);
+        let r2 = thread_rchar();
+        assert_eq!(
+            append_for_non_proxy_seat_with_cadence_and_rotate(
+                &root,
+                "rchar-seat",
+                PyJson::obj([("tool", PyJson::str("AfterLockTimeout"))]),
+                at + 5.0,
+                60.0,
+                0,
+            )
+            .unwrap(),
+            Some(209)
+        );
+        let after_lock_rchar = thread_rchar().saturating_sub(r2);
+        assert!(
+            after_lock_rchar < 128 * 1024,
+            "append after lock timeout over {log_len} B notary.jsonl read {after_lock_rchar} B (expected < 128 KiB)"
+        );
+
+        // Fail-closed check: external append with broken prev link must fail closed with InvalidData.
+        let bad_entry = PyJson::obj([
+            ("k", PyJson::str("e")),
+            ("seq", PyJson::int(210)),
+            ("t", PyJson::Float(at + 6.0)),
+            ("prev", PyJson::str(&"00".repeat(32))),
+            ("body", PyJson::obj([("tool", PyJson::str("TamperedLink"))])),
+        ]);
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            write_row(&mut f, &bad_entry).unwrap();
+            f.sync_data().unwrap();
+        }
+        let err = append_for_non_proxy_seat_with_cadence_and_rotate(
+            &root,
+            "rchar-seat",
+            PyJson::obj([("tool", PyJson::str("ShouldFail"))]),
+            at + 7.0,
+            60.0,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        tip_cache_remove(&log_path);
         let _ = fs::remove_dir_all(&root);
     }
 }

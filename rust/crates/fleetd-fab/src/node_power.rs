@@ -33,11 +33,10 @@ fn epoch_ms(epoch_s: i64) -> u64 { u64::try_from(epoch_s).unwrap_or(0).saturatin
 fn now_epoch_s() -> i64 { i64::try_from(now_ms() / 1000).unwrap_or(0) }
 fn on_executor(node: &NodeRecord, executor: &str) -> bool { node.executor.as_deref() == Some(executor) }
 fn is_down_or_maint(node: &NodeRecord) -> bool { matches!(node.status, NodeStatus::Down | NodeStatus::Maintenance) }
-fn job_wait_ms(job: &JobRecord) -> u64 { if job.queued_ms > 0 { job.queued_ms } else { job.created_ms } }
 
 fn held_at(snap: &StoreSnapshot, host: &str, now: u64) -> bool {
-    snap.node_holds.get(host).is_some_and(|h| h.expires_ms.is_none_or(|e| e > now))
-        || snap.bookings.get(host).is_some_and(|b| b.is_live_at(now))
+    crate::node_drain::plain(snap, host, now).is_some()
+        || snap.bookings.live_on(host, now).next().is_some()
 }
 
 /// The `node-power:` transition hold on the engine store's `node_holds`.
@@ -56,15 +55,19 @@ impl PowerHolds for StoreHolds {
         use crate::node_drain::{gen_of, live, running_jobs, KIND_KEY};
         use crate::node_lifecycle::{carry_drain, held_refusal};
         let mut guard = lock_unsafe(&self.store)?;
-        let snap = guard.snapshot();
         let now = epoch_ms(now_s);
-        if snap.bookings.get(node_id).is_some_and(|b| b.is_live_at(now)) {
+        // Else a drain under a hold that ran out would count as another's hold under itself.
+        crate::node_drain::rise(guard.snapshot_mut(), node_id, now);
+        let snap = guard.snapshot();
+        if snap.bookings.live_on(node_id, now).next().is_some() {
             return Err(held_refusal());
         }
         let mut extra = BTreeMap::from([("executor".to_owned(), json!(executor_id))]);
-        let token = if let Some(h) = snap.node_holds.get(node_id).filter(|h| live(h, now)) {
+        let token = if let Some(h) = crate::node_drain::plain(snap, node_id, now) {
             let generation = gen_of(h).ok_or_else(held_refusal)?;
-            if !matches!(h.extra.get(KIND_KEY).and_then(Value::as_str), Some("drain" | "maintain"))
+            // Another's hold under the drain (a desk user's reserve) keeps the node's power on, as it would alone.
+            if snap.under_holds.get(node_id).is_some_and(|u| u.iter().any(|u| live(u, now)))
+                || !matches!(h.extra.get(KIND_KEY).and_then(Value::as_str), Some("drain" | "maintain"))
                 || running_jobs(snap, node_id).next().is_some() {
                 return Err(held_refusal());
             }
@@ -91,7 +94,7 @@ impl PowerHolds for StoreHolds {
         if let Some(drain) = crate::node_lifecycle::prior_drain(token)? {
             guard.snapshot_mut().node_holds.insert(node_id.to_owned(), drain);
         } else {
-            guard.snapshot_mut().node_holds.remove(node_id);
+            crate::node_drain::end(guard.snapshot_mut(), node_id, |h| h.reason == token, now_ms());
         }
         guard.commit().map_err(|e| PowerUnsafe::new(format!("transition hold release not recorded: {}", e.message)))?;
         Ok(true)
@@ -307,14 +310,14 @@ impl NodePower {
     }
 
     pub fn wake_round(&self, epoch: i64) -> Vec<String> {
-        let Ok(snap) = self.store.lock().map(|g| g.snapshot().clone()) else { return Vec::new() };
+        let Ok(snap) = self.store.lock().map(|g| g.snapshot().live_work()) else { return Vec::new() };
         let now = epoch_ms(epoch);
         let wants = live_wants(&self.demand_dir, epoch, self.policy.demand_ttl_s, true).map(|w| w.demands).unwrap_or_default();
         let Ok(mut ledger) = self.ledger.lock() else { return Vec::new() };
         let mut queued: Vec<&JobRecord> = snap.jobs.values()
             .filter(|j| j.state == crate::store::JobState::Accepted && j.assigned_host.is_none() && j.displaced_by.is_none())
             .collect();
-        queued.sort_by(|a, b| job_wait_ms(a).cmp(&job_wait_ms(b)).then_with(|| a.job_id.cmp(&b.job_id)));
+        queued.sort_by(|a, b| a.line_since_ms().cmp(&b.line_since_ms()).then_with(|| a.job_id.cmp(&b.job_id)));
         let used = |host: &str| -> u32 {
             snap.jobs.values().filter(|j| j.assigned_host.as_deref() == Some(host) && j.state.is_live()).map(|j| j.allocated_cores).sum()
         };
@@ -332,7 +335,7 @@ impl NodePower {
                 let nodes: Vec<WakeCandidate> = candidates(&snap, job, executor).into_iter().map(candidate).collect();
                 if !nodes.iter().any(|c| c.dark) { continue; }
                 waiting.insert(job.job_id.clone());
-                let queued_s = i64::try_from(job_wait_ms(job) / 1000).unwrap_or(epoch);
+                let queued_s = i64::try_from(job.entered_ms() / 1000).unwrap_or(epoch);
                 if let Some(host) = want_awake(&mut ledger, &self.policy, &nodes, &job.job_id, job.min_cores, epoch, Some(epoch - queued_s)) {
                     wake.push(host);
                 }

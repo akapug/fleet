@@ -1,4 +1,5 @@
 
+use fleetd_infra::filecache::FileStamp;
 use crate::health::{ledger_reading, turn_reading, ApiReading, ApiRow, ApiState, FoldReceipt, LedgerInput};
 use crate::record::{archive_live, archive_phrase};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,34 +13,10 @@ use std::sync::Arc;
 
 const MAX_COUNTERS_BYTES: u64 = 1 << 20;
 const CALL_EDGES: i64 = 2;
-/// Race-safety settle window for stat-keyed file caches (matches `duty/settings.rs` `SETTINGS_RACY_S`):
-/// files whose mtime or ctime is younger than this are read straight from disk so same-second edits
-/// never serve stale cached values.
-const STAT_RACY_S: f64 = 2.0;
-
-pub(crate) type FileStamp = (u64, u64, u64, u32, i128, i128);
-
-fn file_stat(path: &Path, now: f64) -> Option<(FileStamp, bool)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(path).ok()?;
-    if !m.is_file() {
-        return None;
-    }
-    let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
-    let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
-    let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
-        .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    let settled = now.is_finite() && now - changed >= STAT_RACY_S;
-    Some(((m.dev(), m.ino(), m.len(), m.mode(), mtime_ns, ctime_ns), settled))
-}
-
-fn wall_now() -> f64 {
-    fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9)
-}
+use fleetd_infra::time::now_epoch as wall_now;
 
 /// Instance-owned, stat-keyed bounded file cache shared by seat-clock ticks (`seat-health`,
-/// `seat-harness`, `seat-memory`). Entries are validated against `(dev, ino, size, mode, mtime_ns,
-/// ctime_ns)` plus a `STAT_RACY_S` settle guard, never cache non-regular files, symlinks, or read
+/// `seat-harness`, `seat-memory`). Entries are validated against their `FileStamp` plus its settle guard, never cache non-regular files, symlinks, or read
 /// errors (preserving fail-closed UNKNOWN semantics), and are pruned to the active key set each pass.
 #[derive(Debug)]
 pub(crate) struct StatCache<T> {
@@ -56,7 +33,7 @@ impl<T: Clone> StatCache<T> {
     /// Check the cache for `key` at `path`. Returns `(hit, pre_read_stat)`.
     pub(crate) fn get_if_fresh(&self, key: &str, path: &Path) -> (Option<T>, Option<(FileStamp, bool)>) {
         let now = wall_now();
-        let before = file_stat(path, now);
+        let before = fleetd_infra::filecache::settled_file_at(path, now);
         if let Some((stamp, true)) = before {
             if let Some((cached_path, cached_stamp, val)) = self.entries.get(key) {
                 if cached_path == path && *cached_stamp == stamp {
@@ -77,7 +54,7 @@ impl<T: Clone> StatCache<T> {
     ) {
         if let Some((stamp, true)) = before {
             let now = wall_now();
-            if let Some((after_stamp, true)) = file_stat(path, now) {
+            if let Some((after_stamp, true)) = fleetd_infra::filecache::settled_file_at(path, now) {
                 if after_stamp == stamp {
                     self.entries.insert(key.to_owned(), (path.to_path_buf(), stamp, val));
                     return;
@@ -162,16 +139,8 @@ pub fn aside_for_seat(global_dir: &Path, seat: &str) -> Option<String> {
     }
 }
 
-fn sanitize_session_key(session: &str) -> String {
-    session
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .take(80)
-        .collect()
-}
-
 fn read_counters_json(global_dir: &Path, session: &str) -> Result<Option<Map<String, Value>>, String> {
-    let key = sanitize_session_key(session);
+    let key = crate::duty::handoff::safe_session_key(session);
     let path = global_dir
         .join(".state")
         .join("reflex-state")
@@ -467,7 +436,7 @@ fn wall_hold(records: &crate::wallstate::Records<'_>, seat: &str, now: f64) -> R
     use crate::wake::rest;
     use crate::wallstate::{wall_state, Hold, WallState};
     Ok(match wall_state(records, seat, now)? {
-        WallState::Open { hold: Hold::Rest(r), .. } => (true, Some(format!("it is {}", rest::phrase(&r)))),
+        WallState::Open { hold: Hold::Rest(r), .. } => (true, Some(format!("it is {}", rest::phrase_named(&r, &rest::owner_names(records.global))))),
         WallState::Open { hold: Hold::Park(e), .. } => {
             (false, Some(format!("it is walled: seat wall park {} is {}; unpark releases only this machine hold", e.id, e.phase)))
         }
@@ -873,7 +842,7 @@ impl HealthReadCache {
         if session.trim().is_empty() {
             return None;
         }
-        let key = sanitize_session_key(session);
+        let key = crate::duty::handoff::safe_session_key(session);
         let path = global.join(".state").join("reflex-state").join(&key).join("counters.json");
         let (hit, before) = self.counters.get_if_fresh(&key, &path);
         if let Some(counters) = hit {
@@ -939,7 +908,7 @@ impl HealthReadCache {
     }
 
     pub(crate) fn counter_key(session: &str) -> String {
-        sanitize_session_key(session)
+        crate::duty::handoff::safe_session_key(session)
     }
 
     pub(crate) fn fold_key(seat: &str, session: &str) -> String {
@@ -1045,43 +1014,47 @@ impl SeatPassCache {
         seat: &str,
         record: &Map<String, Value>,
     ) -> Vec<i64> {
-        let rows = self.with_census(duty, fallback, |c| {
-            if c.rows.is_empty() {
-                return Vec::new();
-            }
-            let by_seat_pids = if !c.by_seat.is_empty() {
-                match c.by_seat.get(seat).filter(|p| !p.is_empty()) {
-                    Some(pids) => Some(pids),
-                    None => return Vec::new(),
-                }
-            } else {
-                None
-            };
-            c.rows
-                .iter()
-                .filter(|r| match by_seat_pids {
-                    Some(pids) => pids.contains(&r.pid),
-                    None => r.seat.as_deref() == Some(seat),
-                })
-                .map(|r| crate::lifecycle::ProcessRow {
-                    pid: i64::from(r.pid),
-                    session: r.session.clone(),
-                    pane: r.pane.clone(),
-                    child: r.child,
-                    headless: r.headless,
-                    cli: r.cli,
-                    seat: r.seat.clone(),
-                    home: r.home.clone(),
-                    comm: Some(r.comm.clone()),
-                })
-                .collect::<Vec<_>>()
-        });
-        if rows.is_empty() {
-            return Vec::new();
-        }
-        let Ok(rec) = serde_json::from_value::<crate::SeatRecord>(Value::Object(record.clone())) else {
-            return Vec::new();
-        };
-        crate::lifecycle::own_window(&rec, &rows).unwrap_or_default()
+        self.with_census(duty, fallback, |c| mains_of(c, seat, record))
     }
+}
+
+/// The pids of `seat`'s own window (crate::lifecycle::own_window) among the processes `c` files under it; none where the
+/// census files none or the evidence proves no one window.
+pub(crate) fn mains_of(c: &crate::census::Census, seat: &str, record: &Map<String, Value>) -> Vec<i64> {
+    if c.rows.is_empty() {
+        return Vec::new();
+    }
+    let by_seat_pids = if !c.by_seat.is_empty() {
+        match c.by_seat.get(seat).filter(|p| !p.is_empty()) {
+            Some(pids) => Some(pids),
+            None => return Vec::new(),
+        }
+    } else {
+        None
+    };
+    let rows: Vec<crate::lifecycle::ProcessRow> = c.rows
+        .iter()
+        .filter(|r| match by_seat_pids {
+            Some(pids) => pids.contains(&r.pid),
+            None => r.seat.as_deref() == Some(seat),
+        })
+        .map(|r| crate::lifecycle::ProcessRow {
+            pid: i64::from(r.pid),
+            session: r.session.clone(),
+            pane: r.pane.clone(),
+            child: r.child,
+            headless: r.headless,
+            cli: r.cli,
+            seat: r.seat.clone(),
+            home: r.home.clone(),
+            comm: Some(r.comm.clone()),
+        })
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let Ok(rec) = serde_json::from_value::<crate::SeatRecord>(Value::Object(record.clone())) else {
+        return Vec::new();
+    };
+    crate::lifecycle::own_window(&rec, &rows).unwrap_or_default()
 }

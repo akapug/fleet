@@ -28,15 +28,7 @@ const READERS_SHOWN: usize = 3;
 
 const MISS_USAGE: &str = "usage: fleet store miss --said <the wrong sentence> --owner <the owner's verbatim correction> [--turn <session/turn>] [--transcript <path>] [--artifact <path> --claimer <seat> [--scope <scope>] [--side-artifact <path>]]\n";
 
-fn shlex_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/'))
-    {
-        return s.to_string();
-    }
-    format!("'{}'", s.replace('\'', "'\"'\"'"))
-}
+use fleetd_infra::shell::quote as shlex_quote;
 
 fn word_mass(matched: &[String]) -> usize {
     matched
@@ -397,7 +389,7 @@ pub(crate) fn cmd_miss(
     render_readers(&mut out, readers.as_ref());
     render_retro(&mut out, retro.as_ref());
     let _ = writeln!(out, "  next:");
-    let kw_add = |val: &str| format!("fleet store keywords {typed} --add {}", shlex_quote(val));
+    let kw_add = |val: &str| format!("fleet store keywords {typed} --add {}{pflag}", shlex_quote(val));
     let next_move = match state {
         "NOT MATCHED" => kw_add(if phrases.is_empty() { "<a 2-3 word phrase>" } else { &phrases_csv }),
         s if s == "WITHHELD" || cell.is_some_and(|c| !own.contains(c)) => {

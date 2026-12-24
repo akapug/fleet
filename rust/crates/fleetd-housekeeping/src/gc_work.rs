@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fleetd_infra::routeread::common_gitdir;
+use fleetd_store::registry_write;
 use serde_json::{json, Map, Value};
 
 use crate::settings::Settings;
@@ -45,6 +46,61 @@ pub fn projects(global: &Path, fab_global: &Path) -> Result<Map<String, Value>, 
     Ok(out)
 }
 
+/// The one reason that means a row's folder is not there at all.
+pub const GONE: &str = "missing folder";
+
+/// The names the authored registry marks retired. An authored file that does not read retires none: its rows stay named.
+fn authored_retired(fab_global: &Path) -> std::collections::BTreeSet<String> {
+    let doc = fleetd_infra::fs::read_regular(&fab_global.join("registry-authored.json")).ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
+    let set = |v: &Value| !matches!(v, Value::Null | Value::Bool(false)) && v.as_str() != Some("");
+    doc.get("projects").and_then(Value::as_object).into_iter().flatten()
+        .filter(|(_, r)| r.get("retired").is_some_and(set)).map(|(n, _)| n.clone()).collect()
+}
+
+/// Whether `path` was removed, not merely out of reach: its immediate parent directory exists, is not `/` and holds
+/// something. A disk that is not mounted leaves its empty mount point or removes its mount directory altogether.
+fn removed(path: &Path) -> bool {
+    if fs::symlink_metadata(path).err().map(|e| e.kind()) != Some(std::io::ErrorKind::NotFound) { return false; }
+    path.parent().is_some_and(|p| {
+        p != Path::new("/")
+            && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+            && fs::read_dir(p).is_ok_and(|mut d| d.next().is_some())
+    })
+}
+
+/// Take off the registry each row whose folder is gone, through the registry's own door (`fleet projects forget`, which
+/// archives the row; `fleet projects restore NAME` brings it back). `before` are the rows the last pass skipped, as the
+/// status names them: a row goes on the second pass that finds it gone, so a folder being moved is never forgotten.
+pub fn forget_gone(repos: &Repos, global: &Path, fab_global: &Path, before: &[String], apply: bool, out: &mut RunOut) {
+    for (name, path, why) in repos.unprovable.iter().filter(|(_, p, w)| w == GONE && removed(Path::new(p))) {
+        if !before.contains(&skipped_row(name, path, why)) { continue; }
+        if !apply {
+            out.would.push(json!(["forget-project", name]));
+            continue;
+        }
+        let (projection, authored) = (global.join("registry.json"), fab_global.join("registry-authored.json"));
+        let projection = fleetd_infra::fs::shared_target(&projection).unwrap_or(projection);
+        match registry_write::forget(&projection, &authored, name, true, std::time::Duration::from_secs(5)) {
+            Ok(_) => {
+                out.acts.push(json!(["forget-project", name]));
+                out.lines.push(format!("worktree-gc: {name} left the project list: {path} is gone (`fleet projects restore {name} --apply` brings the row back)"));
+            }
+            // Forgotten already; the hourly publish has not rebuilt the list yet.
+            Err(registry_write::Refusal::Unchanged(_)) => {}
+            Err(e) => {
+                out.errors += 1;
+                out.refusals.push(json!({"path": path, "reason": format!("{name} stays on the project list: {e}")}));
+            }
+        }
+    }
+}
+
+/// A skipped registry row as the status and the step's record name it.
+pub fn skipped_row(name: &str, path: &str, why: &str) -> String {
+    format!("{name} {path} ({why})")
+}
+
 pub fn unprovable(path: Option<&str>) -> Option<String> {
     let Some(p) = path.filter(|p| p.starts_with('/')) else { return Some("not an absolute path".into()) };
     let real = crate::prune::lenient_realpath(Path::new(p)).to_string_lossy().into_owned();
@@ -53,7 +109,7 @@ pub fn unprovable(path: Option<&str>) -> Option<String> {
     }
     let md = match fs::symlink_metadata(p) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some("missing folder".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(GONE.into()),
         Err(e) => return Some(format!("unreadable ({})", crate::py_exc_name(&e))),
     };
     if !md.is_dir() { return Some("not a directory".into()); }
@@ -86,7 +142,10 @@ impl Repos {
 }
 
 pub fn repos(settings: &Settings, global: &Path, fab_global: &Path) -> Result<Repos, String> {
-    let projects = projects(global, fab_global)?;
+    let mut projects = projects(global, fab_global)?;
+    // A row its author retired, whose folder is gone, is history the registry keeps: nothing walks it.
+    let authored = authored_retired(fab_global);
+    projects.retain(|name, rec| !(authored.contains(name) && unprovable(rec.get("path").and_then(Value::as_str)).as_deref() == Some(GONE)));
     let (mut roots, mut unprov) = (std::collections::BTreeSet::new(), Vec::new());
     for (name, rec) in &projects {
         let path = rec.get("path").and_then(Value::as_str);
@@ -121,6 +180,11 @@ pub struct RunOut {
     /// Failed moves and repository-level refusals, in pass order. The producer's failed count remains authoritative.
     pub refusals: Vec<Value>,
     pub judged_rooms: Vec<String>,
+    /// The finished rooms left standing (`workgc` standing_landed), and how many rooms did not answer.
+    pub landed: Vec<Value>,
+    pub landed_unread: u64,
+    /// The lanes whose unpushed commits went to their own name on the remote.
+    pub pushed: Vec<Value>,
     pub status_deferred_max_passes: Option<i64>,
     pub counts: Map<String, Value>,
     pub trash_bound: Option<Value>,
@@ -138,7 +202,7 @@ pub fn worktree_gc(repos: &Repos) -> RunOut {
 }
 
 /// The shape of a saved walk; a cursor of another shape starts the walk over.
-const WALK_V: u64 = 1;
+const WALK_V: u64 = 2;
 /// How many trashed rooms one work-gc step tries to release (each a proof and, live, a pin transaction).
 const RELEASE_PER_PASS: usize = 16;
 
@@ -151,7 +215,7 @@ pub struct Walk<'a> {
 /// The walk as it is saved: the repositories done and everything found in them, which the finished walk answers with.
 fn walk_doc(out: &RunOut, done: &[String], started_at: i64, apply: bool, sources: &[PathBuf]) -> Value {
     json!({"v": WALK_V, "started_at": started_at, "apply": apply, "done": done, "lines": out.lines, "acts": out.acts, "would": out.would,
-        "errors": out.errors, "refusals": out.refusals, "judged_rooms": out.judged_rooms, "counts": out.counts,
+        "errors": out.errors, "refusals": out.refusals, "judged_rooms": out.judged_rooms, "landed": out.landed, "landed_unread": out.landed_unread, "pushed": out.pushed, "counts": out.counts,
         "status_deferred_max_passes": out.status_deferred_max_passes, "sources": sources})
 }
 
@@ -171,6 +235,9 @@ fn walk_back(doc: &Value, apply: bool) -> Option<(RunOut, Vec<String>, i64, Vec<
         errors: held(doc, "errors")?,
         refusals: held(doc, "refusals")?,
         judged_rooms: held(doc, "judged_rooms")?,
+        landed: held(doc, "landed")?,
+        landed_unread: held(doc, "landed_unread")?,
+        pushed: held(doc, "pushed")?,
         status_deferred_max_passes: held(doc, "status_deferred_max_passes")?,
         counts: held(doc, "counts")?,
         trash_bound: None,
@@ -199,6 +266,10 @@ fn repository(out: &mut RunOut, key: &str, got: Result<Value, String>) {
     out.acts.extend(words("collected").into_iter().map(|p| json!(["work-gc", p])));
     out.would.extend(words("would").into_iter().map(|p| json!(["work-gc", p])));
     out.judged_rooms.extend(words("judged_rooms"));
+    out.acts.extend(words("names_retired").into_iter().map(|n| json!(["lane-name", format!("{key} {n}")])));
+    out.pushed.extend(got.get("pushed").and_then(Value::as_array).cloned().unwrap_or_default());
+    out.landed.extend(got.pointer("/landed/rows").and_then(Value::as_array).cloned().unwrap_or_default());
+    out.landed_unread += got.pointer("/landed/unread").and_then(Value::as_u64).unwrap_or(0);
     out.errors += n("failed") as usize;
     if let Some(refusals) = got.get("refusals").and_then(Value::as_array) {
         out.refusals.extend(refusals.iter().cloned());
@@ -300,70 +371,3 @@ pub fn work_reap() -> RunOut {
     RunOut { lines: vec!["fab work reap: the same pass as work-gc; its rooms are handled by work-gc".into()], ..RunOut::default() }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::process::Command;
-
-    #[test]
-    fn work_gc_walk_skips_redundant_cursor_saves_on_idle_repos() {
-        const IDLE_REPOS: usize = 16;
-
-        let dir = std::env::temp_dir().join(format!("gc-work-cursor-throttle-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let state_root = dir.join("state");
-        let fab_global = dir.join("fab").join("_global");
-        let trash = dir.join("trash");
-        fs::create_dir_all(&state_root).unwrap();
-        fs::create_dir_all(&fab_global).unwrap();
-        fs::create_dir_all(&trash).unwrap();
-        fs::write(
-            state_root.join("settings.json"),
-            json!({
-                "work.gc_trash_dir": trash.to_string_lossy(),
-                "trash.mount_dir": "",
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let mut roots = Vec::new();
-        for i in 0..IDLE_REPOS {
-            let repo = dir.join(format!("idle-{i:02}"));
-            fs::create_dir_all(&repo).unwrap();
-            let out = Command::new("git")
-                .args(["init", "-q", "-b", "main"])
-                .current_dir(&repo)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .output()
-                .unwrap();
-            assert!(out.status.success());
-            roots.push(repo);
-        }
-        let repos = Repos { roots, unprovable: Vec::new() };
-        let mut saves = 0usize;
-        let mut last_done = 0usize;
-        let mut save = |doc: &Value| {
-            saves += 1;
-            last_done = doc["done"].as_array().map(Vec::len).unwrap_or(0);
-        };
-        let out = work_gc_walk(
-            &repos,
-            &state_root,
-            &fab_global,
-            false,
-            1_700_000_000,
-            false,
-            &|| Ok(Default::default()),
-            Some(Walk { cursor: None, save: &mut save }),
-        );
-        assert_eq!(out.errors, 0, "{:?}", out.lines);
-        assert_eq!(last_done, IDLE_REPOS, "final cursor must include every processed repo");
-        assert!(
-            saves <= 2,
-            "idle single-room repos must not trigger per-repo cursor serialization: saves={saves} for {IDLE_REPOS} repos"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-}

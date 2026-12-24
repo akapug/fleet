@@ -1,6 +1,7 @@
 //!   tick `after-only-loss`  every `bones.afteronly.sample_s`: what each loss counter of this front's own `hook.stats` added since the
 //!   last pass of the same process, folded into the episode kept in `<fleet global>/.state/after-only-loss.json`.
 
+use crate::holder::{Asked, Away, Holders};
 use crate::clock::{Body, Ctx, Mount, Outcome};
 use crate::settings::{file_values, value};
 use crate::Bones;
@@ -78,24 +79,29 @@ pub struct AfterLossSettings {
     pub enabled: bool,
     pub sample_s: f64,
     pub clear_after_s: f64,
-    /// `bones.afteronly.page_seat`, else `incidents.lead_seat`, else none.
+    /// The seat that holds `afteronly` (holder.rs), else `incidents.lead_seat`, else none.
     pub seat: Option<String>,
+    /// Why the page came to the lead, when the holder cannot answer.
+    pub why: Option<String>,
 }
 
 impl AfterLossSettings {
     pub fn read(values: &Map<String, Value>) -> Result<AfterLossSettings, String> {
+        AfterLossSettings::read_at(values, &(Arc::new(|_: &str| None) as Away))
+    }
+
+    fn read_at(values: &Map<String, Value>, away: &Away) -> Result<AfterLossSettings, String> {
         let now = crate::settings::now_secs();
         let get = |key: &str| value(values, key);
-        let text = |key: &str| {
-            crate::settings::timed_value(values, key, now).map(|v| v.as_str().unwrap_or_default().to_owned())
-        };
-        let seat = Some(text("bones.afteronly.page_seat")?).filter(|s| !s.is_empty())
-            .or(Some(text("incidents.lead_seat")?).filter(|s| !s.is_empty()));
+        let lead = crate::settings::timed_value(values, "incidents.lead_seat", now)?;
+        let asked = Holders::read(values, now).ask("afteronly", away, || lead.as_str().map(str::to_owned));
+        let (seat, why) = asked.map_or((None, None), |a| (Some(a.seat), a.why));
         Ok(AfterLossSettings {
             enabled: get("bones.afteronly.enabled")?.as_bool().unwrap_or_default(),
             sample_s: get("bones.afteronly.sample_s")?.as_f64().unwrap_or_default(),
             clear_after_s: get("bones.afteronly.clear_after_s")?.as_f64().unwrap_or_default(),
             seat,
+            why,
         })
     }
 }
@@ -196,11 +202,12 @@ struct Tick {
     stats: Stats,
     tell: Tell,
     state_root: PathBuf,
+    away: Away,
 }
 
 impl Body for Tick {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let s = match AfterLossSettings::read(&file_values(&self.state_root)) {
+        let s = match AfterLossSettings::read_at(&file_values(&self.state_root), &self.away) {
             Ok(s) => s,
             Err(why) => {
                 ctx.wake_in(Duration::from_secs(60));
@@ -211,7 +218,10 @@ impl Body for Tick {
         let now = ctx.now.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let before = self.alarm.memo.get("episode").cloned();
         let tell = Arc::clone(&self.tell);
-        let mut deliver = |seat: Option<&str>, text: &str, key: &str| seat.is_some_and(|seat| tell(seat, text, key).is_ok());
+        let mut deliver = |seat: Option<&str>, text: &str, key: &str| seat.is_some_and(|seat| {
+            let why = s.why.clone().filter(|_| s.seat.as_deref() == Some(seat));
+            tell(seat, &Asked { seat: seat.to_owned(), why }.say(text), key).is_ok()
+        });
         self.alarm.step(lost_counts(&(self.stats)()), now, &s, &mut deliver);
         if self.alarm.memo.get("episode").cloned() == before { Outcome::Unchanged } else { Outcome::Changed }
     }
@@ -225,8 +235,8 @@ pub fn mount(bones: &Bones, stats: Stats, tell: Tell) -> Result<(), String> {
         inputs: Vec::new(),
         due_in: Some(safe_duration_secs(s.sample_s)),
         at_start: false,
-        doc: "each answered hook call whose after-work never reached the hook record (hook.stats settle_evicted, after_failed, after_only_*) pages bones.afteronly.page_seat once an episode".into(),
-        body: Box::new(Tick { alarm, stats, tell, state_root: root }),
+        doc: "each answered hook call whose after-work never reached the hook record (hook.stats settle_evicted, after_failed, after_only_*) pages the seat that holds `afteronly` once an episode".into(),
+        body: Box::new(Tick { alarm, stats, tell, state_root: root, away: bones.duties().away }),
     })
 }
 
@@ -276,6 +286,7 @@ mod hardening_w2_tests {
             sample_s: 60.0,
             clear_after_s: 1800.0,
             seat: Some("lead".into()),
+            why: None,
         };
         let mut counts = BTreeMap::new();
         counts.insert("after_failed".to_string(), 1);

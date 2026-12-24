@@ -42,14 +42,16 @@ pub(crate) fn pool_member(cfg: &Cfg, row: &Value) -> Option<bool> {
     if selected && row["plan_proven"] == false { None } else { Some(selected) }
 }
 
-pub fn window_rate(cfg: &Cfg, points: &[Point], now: f64) -> (Option<f64>, Option<String>) {
-    let got = super::fold::window_pace(points, now, &cfg.dry_window.0, cfg.dry_window.1, cfg.reset_tolerance_s, cfg.reset_drop_pct);
+pub fn window_rate(cfg: &Cfg, points: &[Point], now: f64, breaks: &[f64]) -> (Option<f64>, Option<String>) {
+    let got = super::fold::window_pace(
+        points, now, &cfg.dry_window.0, cfg.dry_window.1, cfg.reset_tolerance_s, cfg.reset_drop_pct, breaks,
+    );
     (n(&got["pct_per_h"]), got["why"].as_str().map(str::to_owned))
 }
 
 fn arr(v: &Value) -> &[Value] { v.as_array().map_or(&[], Vec::as_slice) }
-fn paced_rate(cfg: &Cfg, pts: &[Point], now: f64, ok: bool, stale: &str) -> (Option<f64>, Option<String>) {
-    if ok { window_rate(cfg, pts, now) } else { (None, Some(stale.into())) }
+fn paced_rate(cfg: &Cfg, pts: &[Point], now: f64, ok: bool, stale: &str, breaks: &[f64]) -> (Option<f64>, Option<String>) {
+    if ok { window_rate(cfg, pts, now, breaks) } else { (None, Some(stale.into())) }
 }
 
 fn codex_points(history: &[(f64, Value)], label: &Value) -> Vec<Point> {
@@ -83,15 +85,18 @@ pub fn codex(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
     let mut out = Vec::new();
     for rec in arr(&reading["accounts"]) {
         let (key, label) = (text(&rec["member"]), text(&rec["account"]));
+        let null = Value::Null;
+        let raw = bound.get(&key).copied().unwrap_or(&null);
+        let login_digest = rec["login_digest"].as_str().filter(|l| !l.is_empty()).map(str::to_owned)
+            .or_else(|| raw["email"].as_str().map(crate::credhomes::login_digest));
+        let breaks = crate::modes::multiplier_ends(&cfg.settings, "codex", Some(&key), Some(&label), login_digest.as_deref());
         let history = codex_epoch(by_member.get(&key).cloned().unwrap_or_default(), &rec["effective_plan"]);
         let (last_ts, points) = (history.last().map(|h| h.0), codex_points(&history, &rec["window"]));
         let mut end = evidence_until(cfg, &points, now, last_ts, CODEX_GATE_MAX_AGE_S);
-        let (mut rate, mut why) = paced_rate(cfg, &points, now, end.is_some_and(|e| e > now), "Codex reading stale or absent");
+        let (mut rate, mut why) = paced_rate(cfg, &points, now, end.is_some_and(|e| e > now), "Codex reading stale or absent", &breaks);
         facts.series.insert(key.clone(), points);
         let pane = rec["source"] == "pane host";
         let selected = if pane { Some(true) } else { pool_member(cfg, rec) };
-        let null = Value::Null;
-        let raw = bound.get(&key).copied().unwrap_or(&null);
         let state = raw["state"].as_str().unwrap_or_default();
         let usable = if plan_actionable(raw, now) && matches!(state, "ok" | "near") { Some(true) }
                      else if matches!(state, "exhausted" | "auth-failed" | "disabled") { Some(false) } else { None };
@@ -114,7 +119,7 @@ pub fn codex(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
         for lw in arr(&live["windows"]).iter().filter(|lw| lw["label"] != rec["window"]) {
             let samples = codex_points(&history, &lw["label"]);
             let until = evidence_until(cfg, &samples, now, last_ts, CODEX_GATE_MAX_AGE_S);
-            let (slope, unread) = paced_rate(cfg, &samples, now, until.is_some_and(|u| u > now), "Codex constrained-window reading stale or absent");
+            let (slope, unread) = paced_rate(cfg, &samples, now, until.is_some_and(|u| u > now), "Codex constrained-window reading stale or absent", &breaks);
             if let (Some(u), Some(e)) = (until, end) { end = Some(e.min(u)); }
             wins.push(window(&lw["label"], n(&lw["used_pct"]), n(&lw["reset_at"]), slope, unread));
         }
@@ -130,8 +135,6 @@ pub fn codex(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
         // The owner names a promised reset by the account's login (its email); only its one-way digest is carried —
         // the runway account's login_digest, else the bound row's email digested here — and the pool publishes
         // member_logins (digest -> key) beside the opaque member key. The raw login never leaves the producer.
-        let login_digest = rec["login_digest"].as_str().filter(|l| !l.is_empty()).map(str::to_owned)
-            .or_else(|| raw["email"].as_str().map(crate::credhomes::login_digest));
         if let Some(d) = login_digest { acct["login_digest"] = json!(d); }
         acct["credit_pct"] = json!(scale.filter(|_| worth != 0.0).map_or(0.0, |s| worth / s));
         acct["credit_unread"] = json!(unread_credit.contains(&label) || entries.iter().any(|p| n(&p["value_tokens"]).is_none()) || (worth != 0.0 && scale.is_none()));
@@ -170,7 +173,9 @@ pub fn kimi(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
         let row = bind_plan(rec, Value::Null, false, &facts.policies, now, json!({"class": rec["plan"]}));
         let history = points.get(&key).cloned().unwrap_or_default();
         facts.series.insert(key.clone(), history.clone());
-        let (rate, mut why) = paced_rate(cfg, &history, now, ok, "Kimi reading stale or absent");
+        let label = format!("kimi {key}");
+        let breaks = crate::modes::multiplier_ends(&cfg.settings, "kimi", Some(&key), Some(&label), None);
+        let (rate, mut why) = paced_rate(cfg, &history, now, ok, "Kimi reading stale or absent", &breaks);
         let status = rec["status"].as_str().unwrap_or_default();
         let usable = match (ok, status) { (true, "ok") => Some(true), (true, "exhausted") => Some(false), _ => None };
         let unread = (ok && !MONEY_READ.contains(&status)).then(|| format!("kimi usage unread: {} ({status})", kimi_unread(&rec["error"])));
@@ -236,7 +241,9 @@ pub fn devin(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
             history.retain(|p| n(&policy["effective_from"]).is_none_or(|f| p.0 >= f));
         }
         facts.series.insert(key.clone(), history.clone());
-        let (rate, why) = paced_rate(cfg, &history, now, ok, "Devin reading stale or absent");
+        let label = format!("devin {key}");
+        let breaks = crate::modes::multiplier_ends(&cfg.settings, "devin", Some(&key), Some(&label), None);
+        let (rate, why) = paced_rate(cfg, &history, now, ok, "Devin reading stale or absent", &breaks);
         let (free_fams, free_seats) = devin_free(cfg, rec, now);
         // One account split by model: each meter's pool names its catalog pool word and the free words in force, so a seat
         // reads the meter its model spends even under a name the reader's credential directories do not carry.
@@ -262,7 +269,7 @@ pub fn devin(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
                 let field = text(&m["field"]);
                 if field == "7d" { return window(&json!("7d"), ok.then(|| n(&w["used_percent"])).flatten(), n(&w["reset_at"]), rate, why.clone()); }
                 let mpoints = paid_points.get(&field).and_then(|p| p.get(&key)).cloned().unwrap_or_default();
-                let (mrate, mwhy) = paced_rate(cfg, &mpoints, now, ok, "Devin reading stale or absent");
+                let (mrate, mwhy) = paced_rate(cfg, &mpoints, now, ok, "Devin reading stale or absent", &breaks);
                 window(&json!(field), ok.then(|| n(&m["used_pct"])).flatten(), n(&m["reset_at"]), mrate, if m["state"] == "READ" { mwhy } else { m["why"].as_str().map(str::to_owned) })
             }).collect();
             let mut acct = bound_account(&row, &format!("devin {key}"), &key, wins, &name, usable, actionable, reason, json!({}), paid, None, Some(true),
@@ -278,7 +285,7 @@ pub fn devin(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
             let fw = arr(&rec["windows"]).iter().find(|x| x["label"] == DEVIN_FREE).cloned().unwrap_or(Value::Null);
             let (fpoints, fkey) = (free_points.get(&key).cloned().unwrap_or_default(), format!("{key}:{DEVIN_FREE}"));
             facts.series.insert(fkey.clone(), fpoints.clone());
-            let (frate, fwhy) = paced_rate(cfg, &fpoints, now, ok, "Devin reading stale or absent");
+            let (frate, fwhy) = paced_rate(cfg, &fpoints, now, ok, "Devin reading stale or absent", &breaks);
             let (fused, freset) = (ok.then(|| n(&fw["used_percent"])).flatten(), n(&fw["reset_at"]).filter(|r| *r > now));
             let fusable = fused.map(|u| u < 100.0);
             let fwall = (fusable == Some(false)).then(|| freset.map_or_else(|| "the free-limit meter is walled".into(), |r| format!("the free-limit meter is walled until {}", super::epoch_ts(r))));
@@ -331,12 +338,13 @@ pub fn longtail(cfg: &Cfg, facts: &mut Facts, now: f64, provider: &str) -> Adapt
     for (group, meters) in orcaread::groups_of(reading) {
         let lower = group.to_lowercase();
         let (key, mut wins, mut walled) = (measured_key(&format!("{provider}:{lower}")), Vec::new(), Vec::new());
+        let breaks = crate::modes::multiplier_ends(&cfg.settings, provider, Some(&key), Some(&lower), None);
         for m in &meters {
             let mut points = history_points(&facts.longtail_rows, &text(&m["label"]), provider, &["ok"]).remove(&group).unwrap_or_default();
             if let (None, Some(o), Some(u)) = (&stale, observed, n(&m["used_pct"])) {
                 if points.last().is_none_or(|p| o > p.0) { points.push((o, u, n(&m["reset_at"]))); }
             }
-            let (rate, why) = if stale.is_none() { window_rate(cfg, &points, now) } else { (None, stale.clone()) };
+            let (rate, why) = if stale.is_none() { window_rate(cfg, &points, now, &breaks) } else { (None, stale.clone()) };
             let used = stale.is_none().then(|| n(&m["used_pct"])).flatten();
             wins.push(window(&m["label"], used, n(&m["reset_at"]), rate, why));
             if kernel::label_hours(&m["label"]) == Some(hours) { facts.series.insert(key.clone(), points); }

@@ -694,7 +694,9 @@ pub fn close(store: &ChatStore, room: &str, st: &Rapid, plane: &WakePlane) -> Re
         let mut opts = std::fs::OpenOptions::new();
         opts.create(true).append(true);
         let mut fh = fleetd_infra::fs::open_no_follow(&path, &mut opts, false).map_err(|e| e.to_string())?;
-        writeln!(fh, "{}", serde_json::to_string(&rec).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let mut line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+        line.push('\n');
+        fh.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
     }
     drop(_lock);
     if st.recorded.is_none() {

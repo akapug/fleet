@@ -634,6 +634,7 @@ impl Posture<'_> {
         }
     }
 
+    // writes: fleet's own
     fn add_note(&self, text: &str, topic: &str, supersedes: &str) -> Result<String, Halt> {
         if let Some(same) = self
             .notes()

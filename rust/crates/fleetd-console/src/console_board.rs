@@ -1,15 +1,15 @@
 //! THE REQUEST PATH SPAWNS NOTHING. A page read reads files, /proc and cgroupfs, and this front's own gauges (the Health
 //! page's PageData), duty 8's tasks and duty 5's q main / q lands projections through in-process ops. What currentgen read with git (release vs
-//! main, recent lands, the ledger instrument, gate tips on main, ticket line counts) is measured by a background thread
+//! main, recent lands, the ledger instrument, gate tips on main) is measured by a background thread
 //! with the shared bounded runner (fleetd_infra::child), only when the key it answers for (origin/main, the release,
-//! the resident's serving commit, the tips) moves; a read serves the last measurement with the key it was taken at.
+//! the tips) moves; a read serves the last measurement with the key it was taken at.
 //! systemd's own unit state (NRestarts) has no file, so it reads UNKNOWN rather than spawn systemctl.
 
-use crate::backing::{open_read, read_cached_bounded_bytes, read_cached_tail_bytes, PageData, ReadError, SourceReport};
+use crate::backing::{open_read, read_cached_bounded_bytes, PageData, ReadError, SourceReport};
 use crate::live::LocalOp;
 use fleetd_infra::fs::{fadvise_dontneed_range, read_no_follow, COLD_FADVISE_BYTES};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,10 +30,9 @@ pub const ALIAS_PATH: &str = "/current";
 pub static PAGE: crate::registry::Page = crate::registry::Page {
     key: "progress",
     path: PATH,
-    title: "Progress board",
-    group: "",
+    title: "Activity",
     state: "experimental",
-    cli: "this page with ?format=json; the host file <global>/current-board.json names its sources",
+    cli: "fleet q board progress; the host file <global>/current-board.json names its sources",
     reader: "console_board.read",
     source: crate::registry::SourceKind::Progress,
     supports_stream: false,
@@ -43,10 +42,9 @@ pub static PAGE: crate::registry::Page = crate::registry::Page {
 pub static ALIAS_PAGE: crate::registry::Page = crate::registry::Page {
     key: "current",
     path: ALIAS_PATH,
-    title: "Progress board",
-    group: "",
+    title: "Activity",
     state: "experimental",
-    cli: "this page with ?format=json; the host file <global>/current-board.json names its sources",
+    cli: "fleet q board progress; the host file <global>/current-board.json names its sources",
     reader: "console_board.read",
     source: crate::registry::SourceKind::Progress,
     supports_stream: false,
@@ -58,22 +56,12 @@ const FILE_CAP: u64 = 8 << 20;
 const UNANSWERED_CAP: u64 = 2 << 20;
 /// The kept client's NO ANSWER ledger under the estate's global dir.
 const UNANSWERED_FILE: &str = "fleetd-front/hooks-unanswered.jsonl";
-const LAND_RUNS_CAP: u64 = 4 << 20;
-const LAND_RUNS_RECENT: usize = 8;
-const RESULTS_MAX: usize = 400;
-const RESIDENT_STALE_S: f64 = 1800.0;
 const RSS_RING_S: f64 = 5400.0;
 const RSS_EVERY: Duration = Duration::from_secs(60);
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_CAP: usize = 64 << 20;
-const TIPS_PER_PASS: usize = 12;
-const TIP_LINES_CACHE_MAX: usize = 512;
-const RECHECK_CACHE_MAX: usize = 512;
-const BASE_UNITS_CACHE_MAX: usize = 256;
-const FULL_SHA_LEN: usize = 40;
 const RECENT_LANDS: usize = 25;
 const SUBJECT_CAP: usize = 90;
-const IDS_CAP: usize = 60;
 const CENSUS_LANES_MAX: usize = 24;
 const CENSUS_LANES_DRAW_MAX: usize = 5;
 /// Max characters for a Release gates `Why` cell in HTML (full summary stays in JSON facts and card).
@@ -82,7 +70,6 @@ const GATE_WHY_HTML_MAX: usize = 280;
 const CENSUS_CASES_PER_LANE: usize = 6;
 /// Duty names kept per lane row (the census's own duty list is already short; the bound is for a hand-edited cache).
 const CENSUS_DUTIES_MAX: usize = 16;
-const BUILT_GUIDANCE: &str = "Before routing a build, look here: if it is in this list, land or merge it forward; do not rebuild.";
 /// First-word verdicts (case-insensitive) in a verdicts TSV that settle a gate lane tip.
 const SETTLED_VERDICTS: &[&str] = &["SUPERSEDED", "SUPERSEDED-BY", "MERGED-FORWARD"];
 const CONSOLE_PASS_KEY: &str = "bones.goal.console_pass_file";
@@ -90,14 +77,12 @@ const CONSOLE_PASS_DEFAULT: &str = "staging/console-pass.json";
 const CONSOLE_WALK_WIDTHS_KEY: &str = "bones.goal.console_walk_widths";
 const CONSOLE_WALK_WIDTHS_DEFAULT: &[&str] = &["1440", "1024", "390"];
 const CONSOLE_WALK_MAX_RELEASES_BEHIND_KEY: &str = "bones.goal.console_walk_max_releases_behind";
-const STAGING_OLDEST_WAIT_MAX_MIN_KEY: &str = "goal.main.staging_oldest_wait_max_min";
-const STAGING_OLDEST_WAIT_MAX_MIN_DEFAULT: f64 = 60.0;
 /// Same setting and default (1800 s) that `q stack` (`fleetd-bones/src/stack_pass/watch.rs`) uses to exclude
 /// post-start cache/arena warm-up from resident memory growth; 0 judges from process start.
 const GROWTH_WARMUP_S_KEY: &str = "stack.hub.resident_growth_warmup_s";
 const GROWTH_WARMUP_S_DEFAULT: u64 = 1800;
 const GROWTH_WARMUP_S_MAX: u64 = 86_400;
-const BOARD_OWNERS_KEY: &str = "incidents.board_owners";
+const BOARD_OWNERS_KEY: &str = fleetd_infra::duties::SETTING;
 
 fn unknown(why: impl Into<String>) -> Value {
     json!({"state": "UNKNOWN", "why": why.into()})
@@ -141,12 +126,6 @@ const TAIL_CACHE_MAX_FILES: usize = 64;
 const TAIL_CACHE_MAX_BYTES: usize = 16 << 20;
 const TAIL_PROBE_BYTES: usize = 64;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum TailKind {
-    Unanswered,
-    LandRuns,
-}
-
 #[derive(Clone, Debug)]
 struct UnansweredRow {
     line_start: u64,
@@ -174,78 +153,22 @@ impl UnansweredRow {
 /// yet serve that caller's next call.
 pub const SOCKET_TIMEOUT: &str = "i/o timeout";
 
-#[derive(Clone, Debug)]
-struct LandRunRow {
-    line_start: u64,
-    ts_epoch: f64,
-    outcome: String,
-    builder_gate: String,
-    tip: String,
-    lane: String,
-}
-
-impl LandRunRow {
-    fn approx_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            .saturating_add(self.outcome.capacity())
-            .saturating_add(self.builder_gate.capacity())
-            .saturating_add(self.tip.capacity())
-            .saturating_add(self.lane.capacity())
-    }
-}
-
-enum TailRows {
-    Unanswered {
-        lines: VecDeque<UnansweredRow>,
-        trailing: Option<UnansweredRow>,
-    },
-    LandRuns {
-        lines: VecDeque<LandRunRow>,
-        trailing: Option<LandRunRow>,
-    },
+#[derive(Default)]
+struct TailRows {
+    lines: VecDeque<UnansweredRow>,
+    trailing: Option<UnansweredRow>,
 }
 
 impl TailRows {
-    fn empty(kind: TailKind) -> Self {
-        match kind {
-            TailKind::Unanswered => Self::Unanswered { lines: VecDeque::new(), trailing: None },
-            TailKind::LandRuns => Self::LandRuns { lines: VecDeque::new(), trailing: None },
-        }
-    }
-
     fn approx_bytes(&self) -> usize {
-        match self {
-            Self::Unanswered { lines, trailing } => {
-                let extra_cap = lines.capacity().saturating_sub(lines.len()).saturating_mul(std::mem::size_of::<UnansweredRow>());
-                let used: usize = lines.iter().map(UnansweredRow::approx_bytes).fold(0, usize::saturating_add);
-                used.saturating_add(extra_cap).saturating_add(trailing.as_ref().map_or(0, UnansweredRow::approx_bytes))
-            }
-            Self::LandRuns { lines, trailing } => {
-                let extra_cap = lines.capacity().saturating_sub(lines.len()).saturating_mul(std::mem::size_of::<LandRunRow>());
-                let used: usize = lines.iter().map(LandRunRow::approx_bytes).fold(0, usize::saturating_add);
-                used.saturating_add(extra_cap).saturating_add(trailing.as_ref().map_or(0, LandRunRow::approx_bytes))
-            }
-        }
+        let extra_cap = self.lines.capacity().saturating_sub(self.lines.len()).saturating_mul(std::mem::size_of::<UnansweredRow>());
+        let used: usize = self.lines.iter().map(UnansweredRow::approx_bytes).fold(0, usize::saturating_add);
+        used.saturating_add(extra_cap).saturating_add(self.trailing.as_ref().map_or(0, UnansweredRow::approx_bytes))
     }
 
     fn append_from(&mut self, mut other: Self) {
-        match (self, &mut other) {
-            (
-                Self::Unanswered { lines, trailing },
-                Self::Unanswered { lines: new_lines, trailing: new_trailing },
-            ) => {
-                lines.append(new_lines);
-                *trailing = new_trailing.take();
-            }
-            (
-                Self::LandRuns { lines, trailing },
-                Self::LandRuns { lines: new_lines, trailing: new_trailing },
-            ) => {
-                lines.append(new_lines);
-                *trailing = new_trailing.take();
-            }
-            _ => {}
-        }
+        self.lines.append(&mut other.lines);
+        self.trailing = other.trailing;
     }
 
     fn trim_to_cap(&mut self, file_len: u64, cap: u64) {
@@ -253,23 +176,11 @@ impl TailRows {
             return;
         }
         let keep_floor = file_len.saturating_sub(cap).saturating_add(1);
-        match self {
-            Self::Unanswered { lines, trailing } => {
-                while lines.front().is_some_and(|r| r.line_start < keep_floor) {
-                    lines.pop_front();
-                }
-                if trailing.as_ref().is_some_and(|r| r.line_start < keep_floor) {
-                    *trailing = None;
-                }
-            }
-            Self::LandRuns { lines, trailing } => {
-                while lines.front().is_some_and(|r| r.line_start < keep_floor) {
-                    lines.pop_front();
-                }
-                if trailing.as_ref().is_some_and(|r| r.line_start < keep_floor) {
-                    *trailing = None;
-                }
-            }
+        while self.lines.front().is_some_and(|r| r.line_start < keep_floor) {
+            self.lines.pop_front();
+        }
+        if self.trailing.as_ref().is_some_and(|r| r.line_start < keep_floor) {
+            self.trailing = None;
         }
     }
 }
@@ -304,22 +215,22 @@ impl TailCacheEntry {
 struct ConsoleTailCache {
     tick: u64,
     bytes: usize,
-    entries: HashMap<(PathBuf, TailKind), TailCacheEntry>,
+    entries: HashMap<PathBuf, TailCacheEntry>,
 }
 
 impl ConsoleTailCache {
-    fn remove_key(&mut self, key: &(PathBuf, TailKind)) {
+    fn remove_key(&mut self, key: &Path) {
         if let Some(old) = self.entries.remove(key) {
             self.bytes = self.bytes.saturating_sub(old.approx_bytes);
         }
     }
 
-    fn evict_over_budget(&mut self, keep: Option<&(PathBuf, TailKind)>) {
+    fn evict_over_budget(&mut self, keep: Option<&Path>) {
         while self.entries.len() > TAIL_CACHE_MAX_FILES || self.bytes > TAIL_CACHE_MAX_BYTES {
             let victim = self
                 .entries
                 .iter()
-                .filter(|(k, _)| keep.is_none_or(|kept| *k != kept))
+                .filter(|(k, _)| keep.is_none_or(|kept| k.as_path() != kept))
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| k.clone())
                 .or_else(|| {
@@ -333,8 +244,8 @@ impl ConsoleTailCache {
         }
     }
 
-    fn insert_entry(&mut self, key: (PathBuf, TailKind), mut entry: TailCacheEntry) {
-        entry.recompute_approx_bytes(&key.0);
+    fn insert_entry(&mut self, key: PathBuf, mut entry: TailCacheEntry) {
+        entry.recompute_approx_bytes(&key);
         if entry.approx_bytes > TAIL_CACHE_MAX_BYTES {
             self.remove_key(&key);
             return;
@@ -354,7 +265,7 @@ fn progress_tail_cache_census() -> fleetd_infra::heap::Reading {
     let base = fleetd_infra::heap::Reading::new(
         "console.console_board.tails",
         "console_board.rs:PROGRESS_TAIL_CACHE",
-        "incremental parsed tail cache for unanswered and land_runs ledgers",
+        "incremental parsed tail cache for the unanswered ledger",
     )
     .bound(TAIL_CACHE_MAX_FILES)
     .bound_bytes(TAIL_CACHE_MAX_BYTES as u64);
@@ -371,10 +282,10 @@ fn progress_tail_cache() -> &'static Mutex<ConsoleTailCache> {
     })
 }
 
-fn evict_progress_tail(path: &Path, kind: TailKind) {
+fn evict_progress_tail(path: &Path) {
     if let Some(lock) = PROGRESS_TAIL_CACHE.get() {
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        guard.remove_key(&(path.to_path_buf(), kind));
+        guard.remove_key(path);
     }
 }
 
@@ -430,34 +341,19 @@ fn parse_unanswered_line(line: &str, line_start: u64) -> Option<UnansweredRow> {
     })
 }
 
-fn parse_land_run_line(line: &str, line_start: u64) -> Option<LandRunRow> {
-    let r = serde_json::from_str::<Value>(line).ok()?;
-    let ts = r.get("ts").and_then(Value::as_str)?;
-    let ts_epoch = fleetd_infra::time::UtcTimestamp::parse_iso_utc(&format!("{}Z", clip(ts, 19)))?.as_unix_f64();
-    let outcome = match r.get("outcome") {
-        Some(Value::String(s)) => s.clone(),
-        Some(v) => v.to_string(),
-        None => "None".into(),
-    };
-    let builder_gate = r.get("builder_gate").and_then(Value::as_str).unwrap_or_default().to_string();
-    let tip = r.get("tip").and_then(Value::as_str).unwrap_or_default().to_string();
-    let lane = r.get("lane").and_then(Value::as_str).unwrap_or_default().to_string();
-    Some(LandRunRow { line_start, ts_epoch, outcome, builder_gate, tip, lane })
-}
-
 struct ParsedTailChunk {
     rows: TailRows,
     next_offset: u64,
     skip_until_nl: bool,
 }
 
-fn parse_tail_chunk(buf: &[u8], seek_off: u64, skip_first_line: bool, kind: TailKind) -> ParsedTailChunk {
+fn parse_tail_chunk(buf: &[u8], seek_off: u64, skip_first_line: bool) -> ParsedTailChunk {
     let (slice, base_off) = if skip_first_line {
         match buf.iter().position(|&b| b == b'\n') {
             Some(nl) => (&buf[nl + 1..], seek_off.saturating_add(nl as u64).saturating_add(1)),
             None => {
                 return ParsedTailChunk {
-                    rows: TailRows::empty(kind),
+                    rows: TailRows::default(),
                     next_offset: seek_off.saturating_add(buf.len() as u64),
                     skip_until_nl: true,
                 };
@@ -467,28 +363,15 @@ fn parse_tail_chunk(buf: &[u8], seek_off: u64, skip_first_line: bool, kind: Tail
         (buf, seek_off)
     };
 
-    let mut rows = TailRows::empty(kind);
+    let mut rows = TailRows::default();
     let push_line = |rows: &mut TailRows, raw: &[u8], line_start: u64, is_trailing: bool| {
         let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
         let text = String::from_utf8_lossy(trimmed);
-        match rows {
-            TailRows::Unanswered { lines, trailing } => {
-                if let Some(parsed) = parse_unanswered_line(&text, line_start) {
-                    if is_trailing {
-                        *trailing = Some(parsed);
-                    } else {
-                        lines.push_back(parsed);
-                    }
-                }
-            }
-            TailRows::LandRuns { lines, trailing } => {
-                if let Some(parsed) = parse_land_run_line(&text, line_start) {
-                    if is_trailing {
-                        *trailing = Some(parsed);
-                    } else {
-                        lines.push_back(parsed);
-                    }
-                }
+        if let Some(parsed) = parse_unanswered_line(&text, line_start) {
+            if is_trailing {
+                rows.trailing = Some(parsed);
+            } else {
+                rows.lines.push_back(parsed);
             }
         }
     };
@@ -537,19 +420,18 @@ struct AppendCandidate {
 fn read_cached_tail<R>(
     path: &Path,
     cap: u64,
-    kind: TailKind,
     visit: impl FnOnce(&TailRows, u64) -> R,
 ) -> Result<R, String> {
-    let key = (path.to_path_buf(), kind);
+    let key = path.to_path_buf();
     let smeta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) => {
-            evict_progress_tail(path, kind);
+            evict_progress_tail(path);
             return Err(format!("{}: {e}", path.display()));
         }
     };
     if !smeta.file_type().is_file() {
-        evict_progress_tail(path, kind);
+        evict_progress_tail(path);
         return match open_read(path) {
             Ok(_) => Err(format!("{}: not a regular file", path.display())),
             Err(e) => Err(format!("{}: {e}", path.display())),
@@ -599,18 +481,18 @@ fn read_cached_tail<R>(
     let mut file = match open_read(path) {
         Ok(f) => f,
         Err(e) => {
-            evict_progress_tail(path, kind);
+            evict_progress_tail(path);
             return Err(format!("{}: {e}", path.display()));
         }
     };
     let fmeta = match file.metadata() {
         Ok(m) if m.is_file() => m,
         Ok(_) => {
-            evict_progress_tail(path, kind);
+            evict_progress_tail(path);
             return Err(format!("{}: not a regular file", path.display()));
         }
         Err(e) => {
-            evict_progress_tail(path, kind);
+            evict_progress_tail(path);
             return Err(format!("{}: {e}", path.display()));
         }
     };
@@ -639,7 +521,7 @@ fn read_cached_tail<R>(
                     fadvise_dontneed_range(&file, read_start, buf.len() as u64);
                 }
                 let delta = &buf[probe_len as usize..];
-                let chunk = parse_tail_chunk(delta, cand.offset, cand.skip_until_nl, kind);
+                let chunk = parse_tail_chunk(delta, cand.offset, cand.skip_until_nl);
                 let new_probe = probe_slice(&buf, read_start, chunk.next_offset);
 
                 let mut guard = progress_tail_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -692,7 +574,7 @@ fn read_cached_tail<R>(
         fadvise_dontneed_range(&file, start, buf.len() as u64);
     }
     let actual_end = start.saturating_add(buf.len() as u64);
-    let chunk = parse_tail_chunk(&buf, start, cut, kind);
+    let chunk = parse_tail_chunk(&buf, start, cut);
     let out = visit(&chunk.rows, actual_end);
 
     if actual_end == fstamp.len {
@@ -714,7 +596,7 @@ fn read_cached_tail<R>(
         let mut guard = progress_tail_cache().lock().unwrap_or_else(|p| p.into_inner());
         guard.insert_entry(key, entry);
     } else {
-        evict_progress_tail(path, kind);
+        evict_progress_tail(path);
     }
     Ok(out)
 }
@@ -735,22 +617,10 @@ fn is_hex(s: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn now_s() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
+use fleetd_infra::time::now_epoch as now_s;
 
 fn iso(t: f64) -> String {
     fleetd_infra::time::UtcTimestamp::from_unix_parts(t as i64, 0).map(|u| u.format_utc_seconds()).unwrap_or_default()
-}
-
-/// A "RESULT <verdict> <sha>" match anywhere in a line: (verdict, sha).
-fn result_word(text: &str) -> Option<(String, String)> {
-    let at = text.find("RESULT ")?;
-    let mut words = text[at + 7..].split_whitespace();
-    let verdict = words.next()?;
-    let sha = words.next()?;
-    (verdict.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && is_hex(sha, 7, 64))
-        .then(|| (verdict.to_owned(), sha.to_owned()))
 }
 
 /// Where the board reads: the estate's global dir and the host's process, cgroup and home roots. Production uses
@@ -762,7 +632,6 @@ pub struct ConsoleSources {
     pub proc_self: PathBuf,
     pub cgroup_root: PathBuf,
     pub home: Option<PathBuf>,
-    pub state_home: Option<PathBuf>,
 }
 
 impl ConsoleSources {
@@ -774,7 +643,6 @@ impl ConsoleSources {
             proc_self: PathBuf::from("/proc/self"),
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
             home: env("HOME"),
-            state_home: env("XDG_STATE_HOME"),
         }
     }
 }
@@ -786,10 +654,6 @@ struct Config {
     journal: Option<PathBuf>,
     verdicts: Option<PathBuf>,
     goal: Option<String>,
-    land: PathBuf,
-    land_basis: String,
-    catchup: PathBuf,
-    catchup_basis: String,
     why: Option<String>,
 }
 
@@ -828,31 +692,11 @@ impl Config {
             }
         };
         let p = |k: &str| doc.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(expand);
-        // The land queue's own default (fleetd-gates land/lander/queue_metrics.rs, scripts/land, scripts/catchup).
-        let (land, land_basis) = match (p("land"), &src.state_home, &src.home) {
-            (Some(l), _, _) => (l, format!("land in {}", neutral_path(&path))),
-            (None, Some(x), _) => (x.join("current-land"), "XDG_STATE_HOME/current-land (the land queue's default)".into()),
-            (None, None, Some(h)) => (h.join(".local/state/current-land"), "~/.local/state/current-land (the land queue's default)".into()),
-            (None, None, None) => (PathBuf::new(), "no land in the config, no XDG_STATE_HOME and no HOME".into()),
-        };
-        // The catch-up train's own default (the same state home as the land queue, beside it). Its
-        // directory name carries the migration word, assembled at run time like neutral_text's.
-        let cu = migration_word();
-        let (catchup, catchup_basis) = match (p("catchup"), &src.state_home, &src.home) {
-            (Some(c), _, _) => (c, format!("catchup in {}", neutral_path(&path))),
-            (None, Some(x), _) => (x.join(format!("{cu}-catchup")), format!("XDG_STATE_HOME/{cu}-catchup (the catch-up train's default)")),
-            (None, None, Some(h)) => (h.join(format!(".local/state/{cu}-catchup")), format!("~/.local/state/{cu}-catchup (the catch-up train's default)")),
-            (None, None, None) => (PathBuf::new(), "no catchup in the config, no XDG_STATE_HOME and no HOME".into()),
-        };
         Self {
             repo: p("repo"),
             journal: p("journal"),
             verdicts: p("verdicts"),
             goal: doc.get("goal").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
-            land,
-            land_basis,
-            catchup,
-            catchup_basis,
             why,
             path,
         }
@@ -879,12 +723,7 @@ struct Want {
     repo: PathBuf,
     main: String,
     release: Option<String>,
-    serving: Option<String>,
     seed_tips: Vec<String>,
-    ticket_tips: Vec<String>,
-    /// (tip, base the ticket was last judged green on): whether main moved since that base in units the tip's own
-    /// change touches (scripts/land `moved_under`: the driver pre-gates it again alone before any train takes it).
-    rechecks: Vec<(String, String)>,
 }
 
 /// One measurement of the shared checkout at one origin/main. Every field is its reading or why it did not read.
@@ -898,21 +737,10 @@ struct GitFacts {
     commits: HashMap<String, Option<String>>,
     on_main: Result<HashSet<String>, String>,
     release: Result<(u64, u64), String>,
-    serving_behind: Result<u64, String>,
-    /// The waiting steps counted on MAIN's first-parent line only (`rev-list --first-parent serving..main`): the steps
-    /// main holds that serving does not, counting each merge as one step, never its lane commits. `serving_behind`
-    /// (rev-list --left-right --count, no --first-parent) counts every commit on both sides, so a lane merge on main
-    /// counts as many there; grading the wait on that number reads steps serving already has as waiting and goes falsely
-    /// red. This is the count the wait is graded on.
-    serving_behind_first_parent: Result<u64, String>,
     recent: Result<Vec<(String, i64, String)>, String>,
     first_parent: Result<Vec<i64>, String>,
     instrument: Result<Value, String>,
     ledger_gap: Result<u64, String>,
-    main_tree: Result<String, String>,
-    tip_lines: HashMap<String, Result<(u64, u64, u64), String>>,
-    /// tip -> Ok((pending recheck, units main moved in that the tip's change touches)) or why not measured.
-    recheck: HashMap<String, Result<(bool, Vec<String>), String>>,
 }
 
 struct Git<'a> {
@@ -948,9 +776,8 @@ impl Git<'_> {
         self.run(args, None).map(|b| String::from_utf8_lossy(&b).into_owned())
     }
 
-    /// A git call whose first line is the merged tree oid even when it exits 1: `git merge-tree --write-tree` reports
-    /// conflicts on stdout after the tree, and rc 1 is a conflict, not a failure. Returns (code, stdout). Same bounded
-    /// runner, environment and timeout as [`Self::run`]; it tolerates rc 1 as the vcs.rs merge-tree pattern does.
+    /// A question git answers by its exit code (`merge-base --is-ancestor`): (code, stdout). Same bounded runner,
+    /// environment and timeout as [`Self::run`].
     fn run_tree(&mut self, args: &[&str]) -> Result<(Option<i32>, String), String> {
         self.calls += 1;
         let mut cmd = Command::new("git");
@@ -966,94 +793,18 @@ impl Git<'_> {
         if !got.finished() {
             return Err(format!("{what} ran past {} s", GIT_TIMEOUT.as_secs()));
         }
-        let code = got.code();
-        Ok((code, String::from_utf8_lossy(&got.out).into_owned()))
+        Ok((got.code(), String::from_utf8_lossy(&got.out).into_owned()))
     }
 }
 
-/// git cat-file --batch output -> (name asked, Some(bytes) | None when missing), in order.
-fn parse_batch(out: &[u8], asked: &[String]) -> Vec<(String, Option<Vec<u8>>)> {
-    let (mut at, mut res) = (0usize, Vec::new());
-    for name in asked {
-        let Some(nl) = out[at.min(out.len())..].iter().position(|b| *b == b'\n') else { break };
-        let header = String::from_utf8_lossy(&out[at..at + nl]).into_owned();
-        at += nl + 1;
-        let size = header.rsplit(' ').next().and_then(|s| s.parse::<usize>().ok());
-        match size {
-            Some(n) if !header.ends_with(" missing") && at + n <= out.len() => {
-                res.push((name.clone(), Some(out[at..at + n].to_vec())));
-                at += n + 1;
-            }
-            _ => res.push((name.clone(), None)),
-        }
-    }
-    res
-}
-
-type TipLineKey = (PathBuf, String, String);
-type TipLineVal = Result<(u64, u64, u64), String>;
-type RecheckKey = (PathBuf, String, String, String);
-type RecheckVal = (bool, Vec<String>);
-type BaseUnitsKey = (PathBuf, String, String);
-
-#[derive(Default)]
-struct TipGitCache {
-    tick: u64,
-    tip_lines: HashMap<TipLineKey, (u64, TipLineVal)>,
-    rechecks: HashMap<RecheckKey, (u64, RecheckVal)>,
-    base_units: HashMap<BaseUnitsKey, (u64, Option<std::collections::BTreeSet<String>>)>,
-}
-
-impl TipGitCache {
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
-    }
-
-    fn bound_map<K: Eq + std::hash::Hash + Clone, V>(map: &mut HashMap<K, (u64, V)>, max: usize) {
-        while map.len() >= max {
-            let Some(oldest) = map.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) else {
-                break;
-            };
-            map.remove(&oldest);
-        }
-    }
-}
-
-static TIP_GIT_CACHE: OnceLock<Mutex<TipGitCache>> = OnceLock::new();
-
-fn tip_git_cache() -> &'static Mutex<TipGitCache> {
-    TIP_GIT_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let bound = TIP_LINES_CACHE_MAX + RECHECK_CACHE_MAX + BASE_UNITS_CACHE_MAX;
-            let r = Reading::new(
-                "console.board.tip_git_cache",
-                "board:TIP_GIT_CACHE",
-                "per-tip git merge-tree and recheck memo cache",
-            )
-            .bound(bound);
-            let Some(held) = TIP_GIT_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.tip_lines.len() + c.rechecks.len() + c.base_units.len()))])
-        });
-        Mutex::new(TipGitCache::default())
-    })
-}
-
-/// The heavy pass: every git reading the board shows, at one want. Bounded to a handful of calls plus one diff per new
-/// ticket tip (at most TIPS_PER_PASS a pass); per-tip line counts and rechecks memoize by immutable commit SHAs so
-/// moving one ticket never re-runs git on unchanged tickets.
+/// The heavy pass: every git reading the board shows, at one want, in a handful of calls.
 fn measure(want: &Want, prior: Option<&GitFacts>) -> GitFacts {
     let t0 = Instant::now();
     let mut g = Git { repo: &want.repo, calls: 0 };
     let main = want.main.clone();
     let mut asked: Vec<String> = vec![main.clone()];
     asked.extend(want.release.iter().cloned());
-    asked.extend(want.serving.iter().cloned());
     asked.extend(want.seed_tips.iter().cloned());
-    asked.extend(want.ticket_tips.iter().cloned());
     asked.sort();
     asked.dedup();
     let mut commits = HashMap::new();
@@ -1083,7 +834,6 @@ fn measure(want: &Want, prior: Option<&GitFacts>) -> GitFacts {
         Ok(_) if commits.get(&main).cloned().flatten().is_none() => Err(gone("origin/main", &main)),
         Ok(_) => Ok(()),
     };
-    let full_main = commits.get(&main).cloned().flatten();
     let same_main = prior.filter(|p| p.want.main == main && p.want.repo == want.repo);
     let on_main = match same_main.and_then(|p| p.on_main.as_ref().ok()) {
         Some(prev) => Ok(prev.clone()),
@@ -1109,23 +859,6 @@ fn measure(want: &Want, prior: Option<&GitFacts>) -> GitFacts {
         count(g, &full)
     };
     let release = side(&mut g, &want.release, "the release");
-    let serving_behind = side(&mut g, &want.serving, "the resident's serving commit").map(|(b, _)| b);
-    // The waiting steps on main's first-parent line only: the count the staging wait is graded on. serving_behind
-    // counts every commit on both sides, so a main step that carries several lane commits counts once here and many
-    // times there.
-    let serving_behind_first_parent = match main_ok.clone() {
-        Err(ref e) => Err(e.clone()),
-        Ok(()) => match want.serving.clone() {
-            None => Err("the resident's serving commit is unread; no waiting step can be counted".into()),
-            Some(ref sha) => match commits.get(sha).cloned().flatten() {
-                None => Err(gone("the resident's serving commit", sha)),
-                Some(full) => fleetd_infra::revlist_cache::count_one_way(g.repo, &full, &main, || {
-                    let out = g.text(&["rev-list", "--first-parent", "--count", &format!("{full}..{main}")])?;
-                    out.trim().parse::<u64>().map_err(|_| format!("rev-list --first-parent --count printed {:?}", clip(out.trim(), 80)))
-                }),
-            },
-        },
-    };
     let recent = match same_main.and_then(|p| p.recent.as_ref().ok()) {
         Some(prev) => Ok(prev.clone()),
         None => main_ok.clone().and_then(|_| {
@@ -1152,175 +885,10 @@ fn measure(want: &Want, prior: Option<&GitFacts>) -> GitFacts {
             Err(e) => (Err(e.clone()), Err(e)),
         },
     };
-    let main_tree = match same_main.and_then(|p| p.main_tree.as_ref().ok()) {
-        Some(prev) => Ok(prev.clone()),
-        None => main_ok.clone().and_then(|_| g.text(&["rev-parse", &format!("{main}^{{tree}}")]).map(|s| s.trim().to_owned())),
-    };
-    let mut tip_lines = HashMap::new();
-    if let Some(p) = same_main {
-        tip_lines.extend(p.tip_lines.iter().filter(|(_, v)| v.is_ok()).map(|(k, v)| (k.clone(), v.clone())));
-    }
-    let mut measured = 0;
-    for tip in &want.ticket_tips {
-        if tip_lines.contains_key(tip) {
-            continue;
-        }
-        let cache_key = full_main
-            .as_ref()
-            .zip(commits.get(tip).and_then(|c| c.as_ref()))
-            .map(|(fm, ft)| (want.repo.clone(), fm.clone(), ft.clone()));
-        if let Some(ref key) = cache_key {
-            if let Ok(mut c) = tip_git_cache().lock() {
-                if c.tip_lines.contains_key(key) {
-                    let tick = c.next_tick();
-                    if let Some(entry) = c.tip_lines.get_mut(key) {
-                        entry.0 = tick;
-                        tip_lines.insert(tip.clone(), entry.1.clone());
-                        continue;
-                    }
-                }
-            }
-        }
-        if measured >= TIPS_PER_PASS {
-            tip_lines.insert(tip.clone(), Err(format!("not measured this pass ({TIPS_PER_PASS} tips a pass); the next pass measures it")));
-            continue;
-        }
-        let mut cacheable = false;
-        let v = main_ok.clone().and_then(|_| {
-            commits.get(tip).cloned().flatten().ok_or_else(|| gone("tip", tip))?;
-            measured += 1;
-            // Count what merging this tip would change: the tree the merge produces, diffed against main. `git diff
-            // --shortstat main...tip` picks ONE merge base when a tip has several, so a tip forked from an older main
-            // counts work already on main and overstates the delta. merge-tree --write-tree prints the merged tree
-            // first whatever the merge-base count (rc 1 is a conflict, still a valid tree), and the diff against main
-            // is exactly the merge delta.
-            let (code, out) = g.run_tree(&["merge-tree", "--write-tree", "--no-messages", &main, tip])?;
-            let tree = out.lines().next().unwrap_or("").trim();
-            if !is_hex(tree, 40, 40) {
-                return Err(format!("merge-tree {tip} printed no tree: {:?}", clip(tree, 60)));
-            }
-            let conflict = code == Some(1);
-            let delta = g.text(&["diff", "--shortstat", &main, tree]).map(|s| parse_shortstat(&s))?;
-            cacheable = true;
-            // A conflicted merge still has a delta (the tree is valid), but the landing decision needs more than the
-            // size: keep the number and say it merges with conflicts.
-            if conflict { Err(format!("merges with conflicts (tree {}): {} files, +{} -{}", clip(tree, 12), delta.0, delta.1, delta.2)) } else { Ok(delta) }
-        });
-        if cacheable {
-            if let Some(key) = cache_key {
-                if let Ok(mut c) = tip_git_cache().lock() {
-                    TipGitCache::bound_map(&mut c.tip_lines, TIP_LINES_CACHE_MAX);
-                    let tick = c.next_tick();
-                    c.tip_lines.insert(key, (tick, v.clone()));
-                }
-            }
-        }
-        tip_lines.insert(tip.clone(), v);
-    }
-    let mut recheck = HashMap::new();
-    let mut checked = 0usize;
-    for (tip, base) in &want.rechecks {
-        let recheck_key = full_main
-            .as_ref()
-            .zip(commits.get(tip).and_then(|c| c.as_ref()))
-            .filter(|_| is_hex(base, FULL_SHA_LEN, FULL_SHA_LEN))
-            .map(|(fm, ft)| (want.repo.clone(), fm.clone(), ft.clone(), base.clone()));
-        if let Some(ref key) = recheck_key {
-            if let Ok(mut c) = tip_git_cache().lock() {
-                if c.rechecks.contains_key(key) {
-                    let tick = c.next_tick();
-                    if let Some(entry) = c.rechecks.get_mut(key) {
-                        entry.0 = tick;
-                        recheck.insert(tip.clone(), Ok(entry.1.clone()));
-                        continue;
-                    }
-                }
-            }
-        }
-        if checked >= TIPS_PER_PASS {
-            recheck.insert(tip.clone(), Err(format!("not measured this pass ({TIPS_PER_PASS} rechecks a pass); the next pass measures it")));
-            continue;
-        }
-        checked += 1;
-        let v = main_ok.clone().and_then(|_| {
-            let full_tip = commits.get(tip).cloned().flatten().ok_or_else(|| gone("tip", tip))?;
-            if base == &main { return Ok((false, Vec::new())); }
-            let base_key = full_main
-                .as_ref()
-                .filter(|_| is_hex(base, FULL_SHA_LEN, FULL_SHA_LEN))
-                .map(|fm| (want.repo.clone(), fm.clone(), base.clone()));
-            let cached_base = base_key.as_ref().and_then(|key| {
-                let mut c = tip_git_cache().lock().ok()?;
-                if c.base_units.contains_key(key) {
-                    let tick = c.next_tick();
-                    let entry = c.base_units.get_mut(key)?;
-                    entry.0 = tick;
-                    Some(entry.1.clone())
-                } else {
-                    None
-                }
-            });
-            let theirs_u = match cached_base {
-                Some(Some(units)) => units,
-                Some(None) => return Ok((false, Vec::new())),
-                None => {
-                    let (anc, anc_out) = g.run_tree(&["merge-base", "--is-ancestor", base.as_str(), main.as_str()])?;
-                    match anc {
-                        Some(0) => {
-                            let theirs = g.text(&["diff", "--name-only", base.as_str(), main.as_str()])?;
-                            let units = restack_units(&theirs);
-                            if let Some(key) = base_key {
-                                if let Ok(mut c) = tip_git_cache().lock() {
-                                    TipGitCache::bound_map(&mut c.base_units, BASE_UNITS_CACHE_MAX);
-                                    let tick = c.next_tick();
-                                    c.base_units.insert(key, (tick, Some(units.clone())));
-                                }
-                            }
-                            units
-                        }
-                        Some(1) => {
-                            if let Some(key) = base_key {
-                                if let Ok(mut c) = tip_git_cache().lock() {
-                                    TipGitCache::bound_map(&mut c.base_units, BASE_UNITS_CACHE_MAX);
-                                    let tick = c.next_tick();
-                                    c.base_units.insert(key, (tick, None));
-                                }
-                            }
-                            return Ok((false, Vec::new()));
-                        }
-                        other => return Err(format!("merge-base --is-ancestor {} {} exited {:?}: {}", clip(base, 12), clip(&main, 12), other, clip(anc_out.trim(), 120))),
-                    }
-                }
-            };
-            let mb = g.text(&["merge-base", full_tip.as_str(), main.as_str()])?.trim().to_owned();
-            if !is_hex(&mb, 40, 40) { return Err(format!("merge-base {tip} {main} printed {:?}", clip(&mb, 60))); }
-            let ours = g.text(&["diff", "--name-only", mb.as_str(), full_tip.as_str()])?;
-            let ours_u = restack_units(&ours);
-            let hit: Vec<String> = theirs_u.intersection(&ours_u).cloned().collect();
-            Ok((!hit.is_empty(), hit))
-        });
-        if let (Ok(ref ok_val), Some(key)) = (&v, recheck_key) {
-            if let Ok(mut c) = tip_git_cache().lock() {
-                TipGitCache::bound_map(&mut c.rechecks, RECHECK_CACHE_MAX);
-                let tick = c.next_tick();
-                c.rechecks.insert(key, (tick, ok_val.clone()));
-            }
-        }
-        recheck.insert(tip.clone(), v);
-    }
     GitFacts {
         want: want.clone(), at: now_s(), took_ms: t0.elapsed().as_millis() as u64, calls: g.calls, commits,
-        on_main, release, serving_behind, serving_behind_first_parent, recent, first_parent, instrument, ledger_gap, main_tree, tip_lines, recheck,
+        on_main, release, recent, first_parent, instrument, ledger_gap,
     }
-}
-
-/// "N files changed, A insertions(+), D deletions(-)" -> (files, added, removed); an empty diff is (0, 0, 0).
-fn parse_shortstat(text: &str) -> (u64, u64, u64) {
-    let num = |word: &str| -> u64 {
-        text.split(',').find(|part| part.contains(word))
-            .and_then(|part| part.split_whitespace().next()?.parse().ok()).unwrap_or(0)
-    };
-    (num("changed"), num("insertion"), num("deletion"))
 }
 
 /// ledger/rows.jsonl and ledger/manifest.json (the instrument's cross-check) and ledger/duty<N>.jsonl (the gap rows) at
@@ -1377,6 +945,25 @@ fn ledger_reads(g: &mut Git, main: &str) -> Result<LedgerReads, String> {
         Ok(gap)
     })();
     Ok((instrument, gap))
+}
+
+/// git cat-file --batch output -> (name asked, Some(bytes) | None when missing), in order.
+fn parse_batch(out: &[u8], asked: &[String]) -> Vec<(String, Option<Vec<u8>>)> {
+    let (mut at, mut res) = (0usize, Vec::new());
+    for name in asked {
+        let Some(nl) = out[at.min(out.len())..].iter().position(|b| *b == b'\n') else { break };
+        let header = String::from_utf8_lossy(&out[at..at + nl]).into_owned();
+        at += nl + 1;
+        let size = header.rsplit(' ').next().and_then(|s| s.parse::<usize>().ok());
+        match size {
+            Some(n) if !header.ends_with(" missing") && at + n <= out.len() => {
+                res.push((name.clone(), Some(out[at..at + n].to_vec())));
+                at += n + 1;
+            }
+            _ => res.push((name.clone(), None)),
+        }
+    }
+    res
 }
 
 /// True when a duty-ledger row is an open Gate 4 gap: `status == "gap"` and not explicitly deferred (`v01 == "post"`)
@@ -1711,15 +1298,13 @@ fn read_unanswered(path: &Path, now: f64) -> Value {
     let older = PathBuf::from(format!("{}.1", path.display()));
     let cutoff = now - 3600.0;
     for (i, p) in [path.to_path_buf(), older].iter().enumerate() {
-        let (size, first) = match read_cached_tail(p, UNANSWERED_CAP, TailKind::Unanswered, |cached, size| {
+        let (size, first) = match read_cached_tail(p, UNANSWERED_CAP, |cached, size| {
             let mut first: Option<f64> = None;
-            if let TailRows::Unanswered { lines, trailing } = cached {
-                for r in lines.iter().chain(trailing.iter()) {
-                    let t = r.ts_ms / 1000.0;
-                    first = Some(first.map_or(t, |f| f.min(t)));
-                    if t >= cutoff {
-                        rows.push(r.clone());
-                    }
+            for r in cached.lines.iter().chain(cached.trailing.iter()) {
+                let t = r.ts_ms / 1000.0;
+                first = Some(first.map_or(t, |f| f.min(t)));
+                if t >= cutoff {
+                    rows.push(r.clone());
                 }
             }
             (size, first)
@@ -1765,20 +1350,6 @@ fn read_unanswered(path: &Path, now: f64) -> Value {
 /// routes layer), so both read one count.
 pub fn unanswered_at(global: &Path, now: f64) -> Value {
     read_unanswered(&global.join(UNANSWERED_FILE), now)
-}
-
-/// The agreed lane tips with no land ticket, as the auto-queue tick's agreed-owed leg last wrote them
-/// (fleetd-tasks resident/agreedowed.rs). `n` is null and `why` says so while nothing has written the file.
-fn read_agreed_owed(global: &Path, now: f64) -> Value {
-    let doc = match read_json(&global.join(".state/autoqueue/owed.json")) {
-        Ok(d) => d,
-        Err(e) => return json!({"n": null, "why": format!("agreed tips unread: {e}")}),
-    };
-    let Some(owed) = doc.get("owed").and_then(Value::as_array) else {
-        return json!({"n": null, "why": "agreed tips unread: the file names no owed list"});
-    };
-    json!({"n": owed.len(), "oldest": owed.first(), "after_h": doc["after_h"],
-        "age_s": doc.get("at").and_then(Value::as_f64).map(|at| (now - at) as i64)})
 }
 
 /// The owed census cache as the board reads it (its host file names the journal), for the stack's work layer. No main
@@ -2508,8 +2079,6 @@ fn read_goal(cfg: &Config, op: Option<&LocalOp>) -> Value {
 }
 
 const FLEET_TASK_PROJECTS: &[&str] = &["fleet", "fleet-main", "fleet"];
-const TASK_PRE01_LABELS: &[&str] = &["v01:pre", "pre-0.1"];
-const TASK_POST01_LABELS: &[&str] = &["v01:post", "post-0.1"];
 const TASK_CLOSED_STATES: &[&str] = &["done", "abandoned", "met", "closed", "cancelled", "canceled"];
 
 /// One goal row's drawn form: its id, state and title, and the project it belongs to.
@@ -2552,23 +2121,12 @@ fn task_project(row: &Value) -> Option<&str> {
         .or_else(|| row.get("about").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()))
 }
 
-fn task_has_label(row: &Value, wanted: &[&str]) -> bool {
-    row.get("labels")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(|l| wanted.contains(&l.trim())))
-}
-
 fn classify_open_tasks(rows: &[Value]) -> Value {
     let mut all_open = 0u64;
     let mut fleet_open = 0u64;
-    let mut pre01_open = 0u64;
-    let mut post01_open = 0u64;
-    let mut untagged_open = 0u64;
     let mut no_owner = 0u64;
     let mut no_project = 0u64;
     let mut other_projects_open = 0u64;
-    let mut pre01_ids: Vec<String> = Vec::new();
-    let mut post01_items: Vec<(String, String, String)> = Vec::new();
 
     for row in rows {
         if task_state_closed(row) {
@@ -2588,39 +2146,7 @@ fn classify_open_tasks(rows: &[Value]) -> Value {
         if owner.is_empty() || owner == "UNOWNED" {
             no_owner += 1;
         }
-        let id = row.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("").to_owned();
-        let has_pre = task_has_label(row, TASK_PRE01_LABELS);
-        let has_post = task_has_label(row, TASK_POST01_LABELS);
-        if has_pre {
-            pre01_open += 1;
-            if !id.is_empty() {
-                pre01_ids.push(id);
-            }
-        } else if has_post {
-            post01_open += 1;
-            let title = format!("{}{}", intent_prefix_txt(row), clip(row.get("title").and_then(Value::as_str).unwrap_or("").trim(), SUBJECT_CAP));
-            post01_items.push((id, proj.to_owned(), title));
-        } else {
-            untagged_open += 1;
-        }
     }
-
-    pre01_ids.sort();
-    post01_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let pre01_truncated = pre01_ids.len() > IDS_CAP;
-    let pre01_ids_capped: Vec<String> = pre01_ids.into_iter().take(IDS_CAP).collect();
-    let post01_truncated = post01_items.len() > IDS_CAP;
-    let post01_ids: Vec<String> = post01_items
-        .iter()
-        .filter(|(id, _, _)| !id.is_empty())
-        .take(IDS_CAP)
-        .map(|(id, _, _)| id.clone())
-        .collect();
-    let post01_rows: Vec<Value> = post01_items
-        .into_iter()
-        .take(IDS_CAP)
-        .map(|(id, project, title)| json!({"id": id, "project": project, "title": title}))
-        .collect();
 
     json!({
         "n": all_open,
@@ -2628,18 +2154,10 @@ fn classify_open_tasks(rows: &[Value]) -> Value {
         "fleet": {
             "projects": FLEET_TASK_PROJECTS,
             "open": fleet_open,
-            "pre01_open": pre01_open,
-            "pre01_ids": pre01_ids_capped,
-            "pre01_truncated": pre01_truncated,
-            "post01_open": post01_open,
-            "post01_ids": post01_ids,
-            "post01_rows": post01_rows,
-            "post01_truncated": post01_truncated,
-            "untagged": untagged_open,
             "no_owner": no_owner,
             "no_project": no_project,
         },
-        "basis": "fab task list --json --all-projects through duty 8's task.list, in process; fleet scope matches fleet task projects; pre-0.1 labels: v01:pre or pre-0.1; post-0.1 labels: v01:post or post-0.1; closed states excluded",
+        "basis": "fab task list --json --all-projects through duty 8's task.list, in process; fleet scope matches fleet task projects; closed states excluded",
     })
 }
 
@@ -2669,462 +2187,18 @@ fn read_task_list(op: Option<&LocalOp>) -> Value {
 
 // ------------------------------------------------------------------ land
 
-#[derive(Clone, Debug, Default)]
-struct Ticket {
-    name: String,
-    seat: Option<String>,
-    lane: Option<String>,
-    base: Option<String>,
-    tip: Option<String>,
-    msg: Option<String>,
-    pregate: Option<String>,
-    restacked: Option<String>,
-    /// The priority line scripts/land writes: what the ticket's author SUBMITTED (asked_priority), never what the
-    /// driver will drive it at (that is land.run.train_priority / land.run.author_p0, read live).
-    priority: Option<String>,
-    author_p0: Option<String>,
-}
-
-fn read_tickets(land: &Path) -> Result<Vec<Ticket>, String> {
-    let dir = land.join("tickets");
-    let mut out = Vec::new();
-    for name in names(&dir)? {
-        let p = dir.join(&name);
-        if !p.is_file() {
-            continue;
-        }
-        let mut t = Ticket { name, ..Default::default() };
-        for line in read_text(&p, 1 << 20)?.lines() {
-            let (k, v) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
-            let v = Some(v.to_owned());
-            match k {
-                "tip" => t.tip = v,
-                "msg" => t.msg = v,
-                "seat" => t.seat = v,
-                "lane" => t.lane = v,
-                "base" => t.base = v,
-                "pregate" => t.pregate = v,
-                "restacked" => t.restacked = v,
-                "priority" if t.priority.is_none() => t.priority = v,
-                "author_p0" if t.author_p0.is_none() => t.author_p0 = v,
-                _ => {}
-            }
-        }
-        out.push(t);
-    }
-    Ok(out)
-}
-
-/// Where the driver's priority policy lives: the fab settings file `<fab_home>/_global/settings.json`, read live by
-/// scripts/land under the same fabhome rule (fleetd_infra::fabhome). A planted (test) estate never reads the host's
-/// FAB_HOME or home: its fab sits beside its own home.
-const TRAIN_PRIORITY_KEY: &str = "land.run.train_priority";
-const TRAIN_PRIORITY_MAX_AGE_KEY: &str = "land.run.train_priority_max_age_s";
-const TRAIN_PRIORITY_MAX_AGE_DEFAULT: f64 = 7200.0;
-const AUTHOR_P0_KEY: &str = "land.run.author_p0";
-
-fn fab_settings_path(global: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let fleet_home = global.parent().unwrap_or(global);
-    let env_home = std::env::var_os("HOME").map(PathBuf::from);
-    let live = env_home.as_deref().is_some_and(|h| {
-        home == Some(h) && fleetd_infra::fabhome::same(fleet_home, &h.join(fleetd_infra::fabhome::FLEET_ROOT))
-    });
-    let fab = if live {
-        fleetd_infra::fabhome::for_global_in(global, &|k| std::env::var(k).ok())
-    } else {
-        home.map(|h| h.join(fleetd_infra::fabhome::FAB_ROOT)).unwrap_or_else(|| fleet_home.to_path_buf())
-    };
-    let p = fab.join("_global/settings.json");
-    p.is_file().then_some(p)
-}
-
-/// One live `land.run.train_priority` entry (scripts/land `lead_entries`): WORD@WHEN, WORD a lane line or a tip
-/// prefix, WHEN an RFC 3339 instant, live while now - WHEN <= land.run.train_priority_max_age_s (60..172800, 7200).
-struct LivePriority { word: String, entry: String }
-
-fn live_train_priority(settings: &Map<String, Value>, now: f64) -> (Vec<LivePriority>, Vec<String>) {
-    let (mut live, mut ignored) = (Vec::new(), Vec::new());
-    let age = settings.get(TRAIN_PRIORITY_MAX_AGE_KEY).and_then(Value::as_f64).filter(|v| v.is_finite())
-        .map(|v| v.clamp(60.0, 172_800.0)).unwrap_or(TRAIN_PRIORITY_MAX_AGE_DEFAULT);
-    let entries: Vec<&str> = match settings.get(TRAIN_PRIORITY_KEY) {
-        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
-        Some(Value::String(s)) => s.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()).collect(),
-        _ => Vec::new(),
-    };
-    for raw in entries {
-        let e = raw.replace(['\t', '\n', '\r'], " ").trim().to_owned();
-        if e.is_empty() { continue; }
-        let Some((word, rest)) = e.split_once('@') else { ignored.push(format!("{e}: names no instant (WORD@WHEN)")); continue; };
-        let word = word.replace(' ', "");
-        let when_text = rest.replace(' ', "");
-        let lane_word = word.starts_with("lane/") && word.len() > 5 && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b));
-        let tip_word = (7..=64).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_hexdigit());
-        if !lane_word && !tip_word { ignored.push(format!("{e}: names no lane (lane/...) or tip (7-64 hex)")); continue; }
-        let Some(when) = fleetd_infra::time::UtcTimestamp::parse_rfc3339(&when_text).map(|t| t.as_unix_f64()) else {
-            ignored.push(format!("{e}: WHEN is not an RFC 3339 instant")); continue;
-        };
-        if now - when > age { ignored.push(format!("{e}: expired ({} s past the max age {age:.0} s)", (now - when) as i64)); continue; }
-        live.push(LivePriority { word, entry: e });
-    }
-    (live, ignored)
-}
-
-/// The priority a queued ticket is DRIVEN at, beside the one its author submitted: scripts/land `queues_as_p0` and
-/// `name_first` drive a ticket p0 only when a live land.run.train_priority entry names its tip prefix or its lane
-/// line, or when land.run.author_p0=honor and the author asked p0; every other ticket is driven normal.
-fn driver_priority(t: &Ticket, fab: Option<&Map<String, Value>>, now: f64) -> (String, Option<String>, String) {
-    let submitted_p0 = t.priority.as_deref() == Some("p0");
-    let Some(settings) = fab else {
-        return (if submitted_p0 { "p0".into() } else { "normal".into() }, None, "fab settings unread: driver priority unknown, submitted shown".into());
-    };
-    let honor = settings.get(AUTHOR_P0_KEY).and_then(Value::as_str).is_some_and(|v| v.trim().eq_ignore_ascii_case("honor"));
-    if submitted_p0 && honor {
-        return ("p0".into(), None, format!("{AUTHOR_P0_KEY}=honor: the author's p0 rides as p0"));
-    }
-    let (live, ignored) = live_train_priority(settings, now);
-    if let Some(hit) = live.iter().find(|e| {
-        if e.word.starts_with("lane/") { t.lane.as_deref() == Some(e.word.as_str()) } else { t.tip.as_deref().is_some_and(|tip| tip.starts_with(e.word.as_str())) }
-    }) {
-        let named = format!("{TRAIN_PRIORITY_KEY} {}", hit.entry);
-        return ("p0".into(), Some(named.clone()), format!("{named} names it"));
-    }
-    let why = if submitted_p0 {
-        format!("submitted p0 is driven normal: {AUTHOR_P0_KEY}={} and no live {TRAIN_PRIORITY_KEY} entry names it", if honor { "honor" } else { "normal (default)" })
-    } else if ignored.is_empty() {
-        format!("no live {TRAIN_PRIORITY_KEY} entry names it")
-    } else {
-        format!("no live {TRAIN_PRIORITY_KEY} entry names it ({} ignored)", ignored.len())
-    };
-    ("normal".into(), None, why)
-}
-
-/// The base a ticket's stored green pre-gate was judged on (`pregate green job <sha> base=<40hex> gate=<64hex>`).
-fn green_base(word: Option<&str>) -> Option<String> {
-    let w = word?;
-    if !w.starts_with("green ") && !w.starts_with("restacked ") { return None; }
-    w.split_whitespace().find_map(|part| part.strip_prefix("base=")).filter(|b| is_hex(b, 40, 40)).map(str::to_owned)
-}
-
-/// The units scripts/land's `restack_units` treats a change as breaking beyond its text: a crate
-/// (`rust/crates/<n>`), a Go module (`go/<n>`), `checks/`, `scripts/land`. A ledger or doc is text only.
-fn restack_units(files: &str) -> BTreeSet<String> {
-    files.lines().filter_map(|line| {
-        let line = line.trim();
-        let parts: Vec<&str> = line.split('/').collect();
-        match parts.as_slice() {
-            ["rust", "crates", name, _, ..] if !name.is_empty() => Some(format!("rust/crates/{name}")),
-            ["go", name, _, ..] if !name.is_empty() => Some(format!("go/{name}")),
-            ["checks", ..] => Some("checks".into()),
-            _ if line.starts_with("scripts/land") => Some("scripts/land".into()),
-            _ => None,
-        }
-    }).collect()
-}
-
-/// A ticket file name "[.]<enqueue ns>-<pid>-<rand>" -> (enqueued epoch, pid, dot).
-fn ticket_age(name: &str) -> Option<(f64, u64, bool)> {
-    let dot = name.starts_with('.');
-    let mut parts = name.trim_start_matches('.').splitn(3, '-');
-    let ns = parts.next()?;
-    let pid = parts.next()?.parse::<u64>().ok()?;
-    parts.next()?;
-    ((16..=19).contains(&ns.len()) && ns.bytes().all(|b| b.is_ascii_digit())).then(|| (ns.parse::<f64>().unwrap_or(0.0) / 1e9, pid, dot))
-}
-
-fn read_verdict_counts(land: &Path) -> Value {
-    let dir = land.join("results");
-    let all = match names(&dir) {
-        Ok(n) => n,
-        Err(e) => return unknown(format!("land results unread: {e}")),
-    };
-    let mut files: Vec<(f64, PathBuf)> = all.iter().map(|n| dir.join(n)).filter(|p| p.is_file()).map(|p| (mtime(&p).unwrap_or(0.0), p)).collect();
-    files.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let (mut counts, mut read) = (BTreeMap::<String, u64>::new(), 0u64);
-    for (_, p) in files.iter().take(RESULTS_MAX) {
-        let Ok((bytes, _)) = read_cached_tail_bytes(p, 4096) else { continue };
-        read += 1;
-        if let Some((v, _)) = String::from_utf8_lossy(&bytes).lines().find_map(result_word) {
-            *counts.entry(v).or_default() += 1;
-        }
-    }
-    json!({"files": files.len(), "read": read, "counts": counts,
-           "basis": format!("the newest {RESULTS_MAX} files under {} by mtime, each one RESULT line", dir.display())})
-}
-
-/// currentgen.py read_catchup: the catch-up train's TSV counters — queue rows, answered rows by verdict,
-/// build-skipped rows, the regen job and the main it ran at. Each TSV is one bounded read; the first
-/// TSV_MAX lines count and a longer file reads truncated, as the generator's own cap does. A TSV that
-/// does not read fails the whole block UNKNOWN with its why, as the generator's safe() wrapper does.
-fn read_catchup(dir: &Path, basis: &str) -> Value {
-    const TSV_MAX: usize = 500;
-    const TSV_CAP: u64 = 1 << 20;
-    let tsv = |name: &str| -> Result<(Vec<String>, bool), String> {
-        let text = read_uncached_text(&dir.join(name), TSV_CAP)?;
-        let all: Vec<&str> = text.lines().collect();
-        let truncated = all.len() > TSV_MAX;
-        let rows = all.into_iter().take(TSV_MAX).filter(|l| !l.trim().is_empty()).map(str::to_owned).collect();
-        Ok((rows, truncated))
-    };
-    let built = (|| -> Result<Value, String> {
-        let (queue_rows, truncated) = tsv("queue.tsv")?;
-        let (answered_lines, _) = tsv("answered")?;
-        let (skipped_rows, _) = tsv("build-skipped.tsv")?;
-        let (mut answered, mut unparsed) = (0u64, 0u64);
-        let mut by_verdict = BTreeMap::<String, u64>::new();
-        for line in &answered_lines {
-            // `<sha> <verdict>` space-separated (currentgen.py read_catchup); a line that does not split
-            // into a hex sha and a verdict is counted unparsed, never silently dropped.
-            let mut parts = line.split_whitespace();
-            match (parts.next(), parts.next()) {
-                (Some(sha), Some(v))
-                    if (7..=64).contains(&sha.len())
-                        && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
-                {
-                    answered += 1;
-                    *by_verdict.entry(v.to_owned()).or_default() += 1;
-                }
-                _ => unparsed += 1,
-            }
-        }
-        let small = |name: &str| {
-            read_uncached_text(&dir.join(name), TSV_CAP).ok().map(|t| t.trim().to_owned()).filter(|s| !s.is_empty())
-        };
-        Ok(json!({
-            "queue_rows": queue_rows.len(), "truncated": truncated,
-            "answered_rows": answered, "answered_by_verdict": by_verdict, "answered_unparsed": unparsed,
-            "build_skipped_rows": skipped_rows.len(),
-            "main": small("main"), "regen_job": small("regen.job"),
-            "basis": format!("{basis}: queue.tsv, answered and build-skipped.tsv under {} (main and regen.job when present)", neutral_path(dir)),
-        }))
-    })();
-    built.unwrap_or_else(|e| unknown(neutral_text(&e)))
-}
-
-/// currentlive.py read_land_queue: ticket ages, lands per hour/day off main's first-parent chain, driver verdicts per window.
-fn read_land_queue(land: &Path, tickets: &[Ticket], first_parent: Option<&Result<Vec<i64>, String>>, main12: &str, now: f64) -> Value {
-    let ages: Vec<f64> = tickets.iter().filter_map(|t| ticket_age(&t.name)).map(|(e, _, _)| (now - e).max(0.0)).collect();
-    let mut sorted = ages.clone();
-    sorted.sort_by(f64::total_cmp);
-    let median = (!sorted.is_empty()).then(|| {
-        let m = sorted.len() / 2;
-        if sorted.len() % 2 == 1 { sorted[m] } else { (sorted[m - 1] + sorted[m]) / 2.0 }
-    });
-    let queue = json!({"n": tickets.len(), "with_time": ages.len(), "median_age_s": median.map(|m| m as i64),
-        "oldest_age_s": sorted.last().map(|m| *m as i64),
-        "basis": format!("files under {}/tickets; a ticket's age is now minus the epoch in its file name", land.display())});
-    let lands = match first_parent {
+/// Lands per hour and day off main's first-parent chain.
+fn read_lands(first_parent: Option<&Result<Vec<i64>, String>>, main12: &str, now: f64) -> Value {
+    match first_parent {
         Some(Ok(cts)) => json!({"n_1h": cts.iter().filter(|c| **c as f64 >= now - 3600.0).count(),
             "n_24h": cts.iter().filter(|c| **c as f64 >= now - 86400.0).count(), "newest_epoch": cts.first(),
             "basis": format!("git log --first-parent on origin/main@{main12} (the newest 400), counted against now")}),
-        Some(Err(e)) => json!({"n_1h": null, "n_24h": null, "why": e}),
-        None => json!({"n_1h": null, "n_24h": null, "why": "the first-parent log of this main is not measured yet"}),
-    };
-    let runs_path = land.join("land_runs.jsonl");
-    let runs = match read_cached_tail(&runs_path, LAND_RUNS_CAP, TailKind::LandRuns, |cached, size| {
-        let (mut h1, mut h24) = (BTreeMap::<String, u64>::new(), BTreeMap::<String, u64>::new());
-        let (mut named24, mut total24) = (0u64, 0u64);
-        let mut recent: Vec<Value> = Vec::new();
-        if let TailRows::LandRuns { lines, trailing } = cached {
-            for r in lines.iter().chain(trailing.iter()) {
-                if r.ts_epoch >= now - 86400.0 {
-                    *h24.entry(r.outcome.clone()).or_default() += 1;
-                    total24 += 1;
-                    if !r.builder_gate.is_empty() { named24 += 1; }
-                }
-                if r.ts_epoch >= now - 3600.0 { *h1.entry(r.outcome.clone()).or_default() += 1; }
-            }
-            // The page's recent-verdicts table: the newest rows the tail carries, newest first.
-            let zone = fleetd_infra::time::Zone::local();
-            recent = lines.iter().chain(trailing.iter()).rev().take(LAND_RUNS_RECENT).map(|r| json!({
-                "ts_epoch": r.ts_epoch as i64, "local": local_time(&zone, r.ts_epoch as i64),
-                "outcome": r.outcome.clone(), "tip": clip(&r.tip, 12), "lane": r.lane.clone(),
-            })).collect();
-        }
-        json!({"window_s": 86400, "h1": h1, "h24": h24, "builder_gates": {"named": named24, "total": total24},
-               "recent": recent,
-               "basis": format!("{} outcome per driver verdict (last {} bytes of {size} read)", runs_path.display(), size.min(LAND_RUNS_CAP))})
-    }) {
-        Ok(v) => v,
-        Err(e) => json!({"window_s": 86400, "h1": {}, "h24": {}, "why": e}),
-    };
-    json!({"queue": queue, "lands": lands, "runs": runs})
-}
-
-// ------------------------------------------------------------------ staging, resident, census (the project journal)
-
-/// currentgen.py read_staging: the newest receipt SET (a dir holding staging-*.json) -> green | red | UNKNOWN, never per duty.
-fn read_staging(cfg: &Config, main: Option<&str>, main_tree: Option<&str>) -> Value {
-    let dir = match cfg.journal_file("staging") {
-        Ok(d) => d,
-        Err(e) => return unknown(e),
-    };
-    let mut sets: Vec<(f64, PathBuf, Vec<PathBuf>)> = Vec::new();
-    let mut probes = Vec::new();
-    let staged = |d: &Path| names(d).unwrap_or_default().into_iter().filter(|n| n.starts_with("staging-") && n.ends_with(".json")).map(|n| d.join(n)).collect::<Vec<_>>();
-    for name in names(&dir).unwrap_or_default() {
-        let d = dir.join(&name);
-        if !d.is_dir() {
-            continue;
-        }
-        let files = staged(&d);
-        probes.push(json!({"pattern": d.display().to_string(), "where": "receipt set", "found": files.len()}));
-        if !files.is_empty() {
-            sets.push((files.iter().filter_map(|f| mtime(f)).fold(0.0, f64::max), d, files));
-        }
-    }
-    if let Some(j) = &cfg.journal {
-        let files = staged(j);
-        probes.push(json!({"pattern": j.join("staging-*.json").display().to_string(), "where": "journal dir", "found": files.len()}));
-        if !files.is_empty() {
-            sets.push((files.iter().filter_map(|f| mtime(f)).fold(0.0, f64::max), j.clone(), files));
-        }
-    }
-    sets.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let Some((_, set_dir, files)) = sets.pop() else {
-        return json!({"state": "UNKNOWN", "status": "UNKNOWN", "probes": probes,
-            "why": format!("no machine-readable staging receipt: probed the sets under {} and the journal dir, found none", dir.display())});
-    };
-    let (mut receipts, mut unreadable) = (Vec::new(), Vec::new());
-    let mut files = files;
-    files.sort();
-    for f in &files {
-        let file = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match read_json(f) {
-            Ok(d) => receipts.push((file, d)),
-            Err(e) => unreadable.push(json!({"file": file, "why": clip(&e, 160)})),
-        }
-    }
-    if receipts.is_empty() {
-        return json!({"state": "UNKNOWN", "status": "UNKNOWN", "why": format!("every receipt file in {} was unreadable", set_dir.display()), "unreadable": unreadable});
-    }
-    let verdict = |d: &Value| d.get("verdict").and_then(Value::as_str).unwrap_or("").to_owned();
-    let failing: Vec<&(String, Value)> = receipts.iter().filter(|(_, d)| verdict(d) != "PASS").collect();
-    let (status, why) = if let Some((file, d)) = failing.first() {
-        let runs = d.get("runs").and_then(Value::as_array).cloned().unwrap_or_default();
-        let bad = runs.iter().find(|r| r.get("verdict").and_then(Value::as_str) != Some("PASS")).cloned().unwrap_or(Value::Null);
-        let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_owned);
-        let mut why = format!("{} of {} receipts FAIL; {file} says {} at {}: {}", failing.len(), receipts.len(),
-            s(&bad, "verdict").unwrap_or_else(|| "FAIL".into()), s(&bad, "failed_at").unwrap_or_else(|| "an unrecorded stage".into()),
-            clip(&s(d, "why").or_else(|| s(&bad, "why")).unwrap_or_else(|| "no why".into()), 300));
-        if failing.iter().any(|(f, _)| f == "staging-prior.json") {
-            why.push_str(" (the reference staging receipt must pass before the scenarios count as proven)");
-        }
-        ("red", neutral_text(&why))
-    } else {
-        ("green", format!("every receipt in the set reads PASS ({} of {})", receipts.len(), receipts.len()))
-    };
-    let primary = ["staging-current-seeded.json", "staging-current.json"].iter()
-        .find_map(|n| receipts.iter().find(|(f, _)| f == n)).unwrap_or(&receipts[0]);
-    let p = &primary.1;
-    let tree = p.get("tree_sha").and_then(Value::as_str);
-    json!({"status": status, "why": why, "probes": probes, "unreadable": unreadable, "receipt": {
-        "fab_job": p.get("fab_job"), "node": p.get("node"), "tree_sha": tree, "started": p.get("started"), "verdict": p.get("verdict"),
-        "set": {"dir": set_dir.display().to_string(), "verdicts": receipts.iter().map(|(f, d)| (f.clone(), Value::from(verdict(d)))).collect::<Map<_, _>>()},
-        "vs_main": {"main_commit": main, "main_tree": main_tree, "receipt_tree": tree,
-                    "matches_main": main_tree.is_some() && tree == main_tree},
-        "basis": format!("go/staging's --receipt JSON in {}; a receipt is per run (one scenario set), so it supports no per-duty claim", set_dir.display()),
-    }})
-}
-
-// A publish poll is evidence about the follower only. Allow one missed poll, never past
-// the original wait (STAGING_PUBLISH_WALL_MIN plus one STAGING_FOLLOW_POLL_S).
-fn pending_publish(path: &Path, tick: f64, now: f64) -> Option<String> {
-    let p = read_json(path).ok()?;
-    let job = s(&p, "job");
-    let stamp = |key| fleetd_infra::time::UtcTimestamp::parse_rfc3339(s(&p, key)).map(|u| u.as_unix_f64());
-    let since = stamp("since")?;
-    let beat = stamp("heartbeat")?;
-    let poll = p["poll_s"].as_f64()?;
-    let limit = p["limit_s"].as_f64()?;
-    if !is_hex(job.strip_prefix("job_")?, 24, 24) || since < tick || beat < since || beat > now
-        || poll <= 0.0 || limit <= poll || now - beat > (2.0 * poll).min(RESIDENT_STALE_S) || now - since >= limit {
-        return None;
-    }
-    Some(format!("pending {job} since {}", s(&p, "since")))
-}
-
-fn read_resident(src: &ConsoleSources, behind: Option<Result<u64, String>>, wait_steps: Option<Result<u64, String>>, staging: Option<&Result<Vec<i64>, String>>, bar_min: f64, now: f64) -> Value {
-    let path = src.global.join("current-resident-follow/table.json");
-    let mut out = json!({"path": path.display().to_string(), "stale_s": RESIDENT_STALE_S, "state": "missing", "why": null, "tick_epoch": null, "table": null});
-    let table = match read_json(&path) {
-        Ok(t) => t,
-        Err(e) => {
-            out["state"] = json!(if path.exists() { "unreadable" } else { "missing" });
-            out["why"] = json!(neutral_text(&e));
-            return out;
-        }
-    };
-    if table.get("schema").and_then(Value::as_str) != Some("current-resident-table/1") {
-        out["state"] = json!("unreadable");
-        out["why"] = json!(format!("schema {:?}, not current-resident-table/1", table.get("schema")));
-        return out;
-    }
-    let tick = table.get("tick").and_then(Value::as_str).and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339).map(|u| u.as_unix_f64());
-    out["table"] = table;
-    match tick {
-        None => {
-            out["state"] = json!("unreadable");
-            out["why"] = json!("the table's tick is no RFC 3339 time");
-        }
-        Some(t) if now - t > RESIDENT_STALE_S => {
-            out["state"] = json!("stale");
-            out["why"] = json!(format!("last tick {} s ago, over {} s", (now - t) as i64, RESIDENT_STALE_S as i64));
-            out["tick_epoch"] = json!(t as i64);
-        }
-        Some(t) => {
-            out["state"] = json!("ok");
-            out["tick_epoch"] = json!(t as i64);
-        }
-    }
-    if let Some(pending) = tick.and_then(|t| pending_publish(&path.with_file_name("publish-pending.json"), t, now)) {
-        out["pending"] = json!(pending);
-    }
-    match behind {
-        Some(Ok(b)) => out["serving_behind_main"] = json!(b),
-        Some(Err(ref e)) => out["serving_behind_main_why"] = json!(e),
-        None => out["serving_behind_main_why"] = json!("no git measurement of the serving commit yet"),
-    }
-    match wait_steps {
-        Some(Ok(n)) => out["waiting_steps_first_parent"] = json!(n),
-        Some(Err(ref e)) => out["waiting_steps_first_parent_why"] = json!(e),
-        None => out["waiting_steps_first_parent_why"] = json!("no git measurement of the waiting steps yet"),
-    }
-    out["staging_oldest_wait"] = staging_oldest_wait(wait_steps.as_ref(), staging, bar_min, now);
-    out
-}
-
-/// The age, in minutes, of the OLDEST main step that is not yet behind a staging verdict, graded against the bar.
-/// The waiting steps are the newest `wait_steps` entries of main's first-parent log, where `wait_steps` is the count
-/// of steps main holds that serving does not, counted on main's first-parent line only (`rev-list
-/// --first-parent serving..main`) — never the raw commit count, which counts a lane's commits inside a main merge.
-/// Their ages are now minus their commit times. When a step's age cannot be read — no git measurement, an unread
-/// log, or a log too short to hold `wait_steps` steps — the result is UNKNOWN, never a fabricated age.
-fn staging_oldest_wait(wait_steps: Option<&Result<u64, String>>, staging: Option<&Result<Vec<i64>, String>>, bar_min: f64, now: f64) -> Value {
-    match (wait_steps, staging) {
-        (Some(Ok(b)), Some(Ok(ages))) => staging_wait_from_steps(*b, ages, bar_min, now),
-        (Some(Err(ref e)), _) | (_, Some(Err(ref e))) => {
-            json!({"value": Value::Null, "ok": Value::Null, "why": format!("the git measurement failed: {e}")})
-        }
-        _ => {
-            json!({"value": Value::Null, "ok": Value::Null, "why": "no git measurement of the resident's serving commit yet"})
-        }
+        Some(Err(e)) => unknown(e.clone()),
+        None => unknown("the first-parent log of this main is not measured yet"),
     }
 }
 
-fn staging_wait_from_steps(b: u64, ages: &[i64], bar_min: f64, now: f64) -> Value {
-    if b == 0 {
-        // Serving is at main: nothing waits behind a staging verdict.
-        return json!({"value": 0, "ok": Value::from(true), "why": "serving is at main; no step waits"});
-    }
-    if ages.len() < b as usize {
-        return json!({"value": Value::Null, "ok": Value::Null,
-            "why": format!("the first-parent log holds {} steps, short of the {} the resident is behind", ages.len(), b)});
-    }
-    let step_ages: Vec<Option<f64>> = ages[..b as usize].iter()
-        .map(|ct| (*ct >= 0).then(|| ((now - *ct as f64) / 60.0).max(0.0)))
-        .collect();
-    staging_oldest_wait_verdict(&step_ages, bar_min)
-}
+// ------------------------------------------------------------------ census (the project journal)
 
 /// The owed census cache. Its writer was currentgen.py --census (ledger/owed_census.py, Python), retired with the board's
 /// Python service: the board reads the last cache, its age, and whether it was taken at this main. It never runs it.
@@ -3340,27 +2414,6 @@ fn resolve_console_pass_settings(src: &ConsoleSources, cfg: &Config, settings: &
         src.global.join(&expanded)
     };
     Ok((path, source, widths))
-}
-
-/// The land-flow scoreboard's file (crate::land_flow): the board setting's path expanded as the console pass's is, else
-/// the producer's default; with the words that say which.
-fn land_flow_source(src: &ConsoleSources, settings: Result<&Map<String, Value>, &String>) -> (PathBuf, String) {
-    let key = crate::land_flow::FILE_KEY;
-    let set = settings.ok().and_then(|m| m.get(key)).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    match (set, settings) {
-        (Some(raw), _) => (expand_console_path(raw, src), format!("{key} in {}", src.global.join("settings.json").display())),
-        (None, Ok(_)) => (expand_console_path(crate::land_flow::FILE_DEFAULT, src), format!("default {} ({key} unset)", crate::land_flow::FILE_DEFAULT)),
-        (None, Err(why)) => (expand_console_path(crate::land_flow::FILE_DEFAULT, src), format!("default {}: the settings are unread ({why})", crate::land_flow::FILE_DEFAULT)),
-    }
-}
-
-/// The land-flow scoreboard's file for a fleet global dir and home, resolved as the board's own draw resolves it
-/// (crate::land_flow::FILE_KEY in <global>/settings.json, else the producer's default), with the words that say which:
-/// fleetd fab-alarm's land-flow leg reads the file the board draws.
-pub fn land_flow_file(global: &Path, home: Option<&Path>) -> (PathBuf, String) {
-    let src = ConsoleSources { global: global.to_path_buf(), proc_root: PathBuf::new(), proc_self: PathBuf::new(), cgroup_root: PathBuf::new(),
-        home: home.map(Path::to_path_buf), state_home: None };
-    land_flow_source(&src, board_settings(&src).as_ref())
 }
 
 fn error_count(v: Option<&Value>) -> u64 {
@@ -3760,6 +2813,7 @@ fn read_console_pass(src: &ConsoleSources, cfg: &Config, live_release: Option<&s
         "pages": pages,
         "findings": findings,
         "majors_open": majors_open,
+        "experimental": agent.get("experimental").and_then(Value::as_u64),
         "widths_required": widths_required,
         "widths_walked": widths_walked,
         "widths_missing": widths_missing,
@@ -3795,31 +2849,9 @@ fn why_of(v: &Value) -> Option<String> {
     v.get("why").and_then(Value::as_str).map(str::to_owned)
 }
 
-/// The age, in minutes, of the OLDEST main step that is not yet behind a staging verdict, graded against the bar.
-/// `ages` is the waiting steps' ages (each the minutes it has waited since it landed on main; order does not matter —
-/// only the oldest counts); `bar_min` is the setting. The rule: a readable step over the bar is RED; else any unread
-/// step makes the leg UNKNOWN — the unread step may be the oldest, so its age is never silently dropped; only all-read
-/// and under the bar is GREEN. Pure over the numbers so the teeth call it directly.
-fn staging_oldest_wait_verdict(ages: &[Option<f64>], bar_min: f64) -> Value {
-    let mut oldest: Option<f64> = None;
-    let mut unread = 0usize;
-    for a in ages {
-        match a {
-            Some(m) => oldest = match oldest { Some(x) if x >= *m => Some(x), _ => Some(*m) },
-            None => unread += 1,
-        }
-    }
-    match oldest {
-        Some(m) if m > bar_min => json!({"value": m, "ok": Value::from(false), "bar_min": bar_min}),
-        Some(_) if unread > 0 => json!({"value": Value::Null, "ok": Value::Null,
-            "why": format!("{unread} waiting step(s)' age could not be read, so the oldest wait may be longer than the {} measured minutes; UNKNOWN", bar_min as i64)}),
-        Some(m) => json!({"value": m, "ok": Value::from(true), "bar_min": bar_min}),
-        None => json!({"value": Value::Null, "ok": Value::Null, "why": "no waiting step's age could be read"}),
-    }
-}
 
 /// Keep the headline and optional daily summary together from one read-only cli.run, not a
-/// child, a self-dial, or a second fold of the keeper and land ledgers.
+/// child, a self-dial, or a second fold of the landing's log.
 fn query_lines(op: Option<&LocalOp>, words: &[&str]) -> Result<(String, Option<String>), String> {
     let op = op.ok_or("console has no in-process query binding")?;
     let reply = op(fleetd_infra::duty::WORDS_OP, Map::from_iter([("words".into(), json!(words))]))?;
@@ -3867,7 +2899,6 @@ fn job_enabled_setting<'a>(j: &'a Value, name: &str) -> Option<(&'a str, Option<
         "pass:incidents" => Some(("incidents.enabled", Some(true))),
         "pass:gc" => Some(("gcloop.enabled", Some(true))),
         "pass:tierguard" => Some(("tierguard.enabled", Some(true))),
-        "kernel:tick:lane-slots" | "kernel:sub:lane-slot-empty" => Some(("bones.laneslots.enabled", Some(true))),
         "kernel:sub:outbound-watch" | "kernel:remedy:outbound-dm" => Some(("bones.outbound.enabled", Some(true))),
         "kernel:tick:seat-health" | "kernel:sub:seat-health-page" => Some(("bones.seathealth.enabled", Some(true))),
         "kernel:tick:idle-seat" | "kernel:sub:idle-seat-wake" => Some(("bones.idleseat.enabled", Some(true))),
@@ -4033,7 +3064,7 @@ fn read_jobs_guard(op: Option<&LocalOp>, settings: Option<&Map<String, Value>>, 
     })
 }
 
-/// fleetd-gates watch/views.rs main_lines: red and unknown are disjoint parts of covered time.
+/// fleetd-gates watch/stand.rs main_lines: red and unknown are disjoint parts of covered time.
 fn main_day(line: &str) -> Option<(u32, u32)> {
     let (red, rest) = line.strip_prefix("over 24h: red ")?.split_once(" min in ")?;
     let (episodes, rest) = rest.split_once(" episode(s), unknown ")?;
@@ -4061,11 +3092,11 @@ fn red_budget(summary: Result<Option<&str>, &str>, bars: &Value) -> Value {
     });
     let coverage = day.map_or_else(|| "coverage unread".into(), |(_, covered)| format!("covered {covered} of 1440 min"));
     crate::goal::keyed(reading(&format!("main red minutes, last 24 h ({coverage})"), json!(day.map(|(red, _)| red)), json!(ok), "fleet q main",
-        Some(clip(summary.err().unwrap_or("missing or invalid 24 h keeper coverage"), 200)),
+        Some(clip(summary.err().unwrap_or("missing or invalid 24 h coverage"), 200)),
         Some(&format!("<= {max} min a day (red budget); pass needs {cover_pct}% coverage"))), "goal.main.red_minutes_24h_max", json!(max))
 }
 
-fn keeper_readings(op: Option<&LocalOp>, settings: Option<&Map<String, Value>>, now: f64) -> Value {
+fn main_readings(op: Option<&LocalOp>, settings: Option<&Map<String, Value>>, now: f64) -> Value {
     let bars = Value::Object(crate::goal::bars(settings, now));
     let main = query_lines(op, &["q", "main"]);
     let red = red_budget(main.as_ref().map(|(_, day)| day.as_deref()).map_err(String::as_str), &bars);
@@ -4108,11 +3139,8 @@ fn keeper_readings(op: Option<&LocalOp>, settings: Option<&Map<String, Value>>, 
         && main_green == json!(true);
     let why = |reason: &Value, fallback: &str| Some(clip(lands.as_ref().err().map(String::as_str).or_else(|| reason.as_str()).unwrap_or(fallback), 240));
     let basis = "fleet q lands --json (24 h)";
-    // Information, not the leg: this meter times each MAIN MOVE from the oldest land call of the train it pushed (one
-    // sample per push, a train's slowest ticket) to when the measured clone saw it, so it reads above the per-call
-    // wait. The leg is `fleet q stack`'s land p50, each pushed ticket's own wait from its land call (land_runs.jsonl
-    // door_wait_s), which is what "land-call-to-main p50" means.
-    let latency = reading("land-call-to-main p50 per main move, 24 h (fleet q lands; information)", json!(latency),
+    // Information, not the leg: from ask to main, each change one sample.
+    let latency = reading("land-call-to-main p50 per change, 24 h (fleet q lands; information)", json!(latency),
         Value::Null, basis, why(&doc["unread_why"], "no land-call-to-main samples"), None);
     let rec_value = match recovery.map(|((p50, p90), n)| format!("p50 {p50:.1} min, p90 {p90:.1} min over {n} red episode(s)")) {
         Some(v) => Some(v),
@@ -4190,77 +3218,46 @@ fn settings_debt(stack: &Result<Vec<String>, String>) -> Value {
     fn decimal(text: &str) -> Option<u64> {
         text.bytes().all(|b| b.is_ascii_digit()).then(|| text.parse().ok()).flatten()
     }
+    /// The tree a stack item names, from its last `tree ` marker to the closing paren: the owed item reads
+    /// `N owed (tree origin/main <sha>)`, the default-off item `... (<source>, tree <tree>)` or `... (<source>; tree <tree>)`.
+    /// None when the item names no tree, which the board turns into UNKNOWN rather than a treeless number.
+    fn tree_of(text: &str) -> Option<&str> {
+        let (_, tail) = text.rsplit_once("tree ")?;
+        let tree = tail.strip_suffix(')')?.trim();
+        (!tree.is_empty()).then_some(tree)
+    }
     fn switches(text: &str) -> Option<Value> {
         if let Some((total, source)) = text.split_once(" switches, none overdue (") {
-            source.strip_suffix(')')?;
-            return Some(json!({"n": 0, "total": decimal(total)?}));
+            let tree = source.rsplit_once("; tree ").and_then(|(_, tail)| tail.strip_suffix(')'));
+            return Some(json!({"n": 0, "total": decimal(total.trim())?, "tree": tree}));
         }
         let (counts, _) = text.split_once(" overdue: ")?;
         let (n, total) = counts.split_once(" of ")?;
         let (n, total) = (decimal(n)?, decimal(total)?);
-        (n <= total).then(|| json!({"n": n, "total": total}))
+        (n <= total).then(|| json!({"n": n, "total": total, "tree": tree_of(text)}))
     }
     let count = |item: &str, parse: fn(&str) -> Option<Value>| {
         let row = stack_reading(stack, "work", item, item, "");
         let Some(text) = row["value"].as_str() else { return unknown(s(&row, "why")) };
-        parse(text).unwrap_or_else(|| unknown(format!("malformed {item}: {}", clip(text, 160))))
+        match parse(text) {
+            Some(v) => {
+                if v["tree"].is_null() {
+                    unknown(format!("{item} read no tree: its count says on which tree it was read"))
+                } else {
+                    v
+                }
+            }
+            None => unknown(format!("malformed {item}: {}", clip(text, 160))),
+        }
     };
     json!({
         "basis": "fleet q stack (work layer)",
-        "owed": count("settings owed", |text| Some(json!({"n": decimal(text.strip_suffix(" owed")?)?}))),
+        "owed": count("settings owed", |text| {
+            let n = decimal(text.split(" owed").next()?)?;
+            Some(json!({"n": n, "tree": tree_of(text)}))
+        }),
         "default_off_overdue": count("default-off switches", switches),
     })
-}
-
-fn gate_price_reading(stack: &Result<Vec<String>, String>) -> Value {
-    stack_reading(stack, "land", "gate part prices", "gate part prices & cost reader freshness (fleet q stack)",
-        "< 1.5 x main's last green gates on the same node; fresh within 120m of lands")
-}
-
-/// The resident follower's readings: the oldest step not yet behind a staging verdict is the leg; the table's
-/// freshness and the newest candidate are information.
-fn resident_readings(r: &Map<String, Value>) -> Vec<Value> {
-    let res = r.get("resident").cloned().unwrap_or(Value::Null);
-    let mut out = Vec::new();
-    if let Some(pending) = res.get("pending") {
-        out.push(reading("resident follower", pending.clone(), Value::from(true),
-            &format!("publish-pending.json poll only; table.json {} ({})", s(&res, "state"), s(&res["table"], "tick")), None, None));
-    } else {
-        out.push(reading("resident table", res["state"].clone(), Value::from(s(&res, "state") == "ok"), &format!("resident follower table.json tick, stale after {} s", RESIDENT_STALE_S as i64), why_of(&res), None));
-    }
-    let serving = res.pointer("/table/serving/commit").and_then(Value::as_str).unwrap_or("?");
-    let wait = &res["staging_oldest_wait"];
-    let wait_why = wait.get("why").and_then(Value::as_str).map(str::to_owned);
-    let behind_why = res.get("waiting_steps_first_parent_why").and_then(Value::as_str).map(str::to_owned);
-    let bar_text = wait["bar_min"].as_f64().map(|m| format!("the oldest step not yet behind a staging verdict waits at most {m} min"));
-    let mut leg = reading(&format!("resident serving {}, steps behind main", clip(serving, 12)), res["waiting_steps_first_parent"].clone(),
-        wait["ok"].clone(),
-        "git rev-list --first-parent serving..main counts the waiting steps (a main step that carries lane commits counts once); the oldest waiting step's wait grades the leg",
-        wait_why.clone().or_else(|| behind_why.clone()),
-        bar_text.as_deref());
-    // The count stays on the page as information even when the leg reads UNKNOWN, so `reading` keeps its
-    // value; an UNKNOWN leg must still say why, so render it when ok is null too.
-    if leg["ok"].is_null() && leg.get("why").is_none() {
-        leg["why"] = json!(wait_why.or(behind_why).unwrap_or_else(|| "unread".into()));
-    }
-    out.push(crate::goal::keyed(leg, STAGING_OLDEST_WAIT_MAX_MIN_KEY, wait["bar_min"].clone()));
-    let c = res.pointer("/table/candidate").cloned().unwrap_or(Value::Null);
-    let v = c.get("verdict").cloned().unwrap_or(Value::Null);
-    let ok = match v.as_str() {
-        Some(x) if x.starts_with("refused") || x == "FAIL" || c["status"] == "FAIL" => Value::from(false),
-        Some(_) if res["state"] == "ok" => Value::from(true),
-        _ => Value::Null,
-    };
-    out.push(reading(&format!("newest candidate {}", clip(c.get("commit").and_then(Value::as_str).unwrap_or("?"), 12)), v, ok, "table.json candidate.verdict and status", Some("no candidate in the table".into()), None));
-    // The follower binary holds with its own build's launch.sh: a go/staging fix on main is not live until it is rebuilt.
-    let h = res.pointer("/table/harness").cloned().unwrap_or(Value::Null);
-    let behind = h.get("go_staging_behind").cloned().unwrap_or(Value::Null);
-    let ok = behind.as_i64().map_or(Value::Null, |n| Value::from(n == 0));
-    let why = h.get("why").and_then(Value::as_str).map(str::to_owned)
-        .or_else(|| Some("table.json names no harness: the follower binary predates the reading".into()));
-    out.push(reading(&format!("follower harness {}, go/staging commits behind main", clip(s(&h, "rev"), 12)), behind, ok,
-        "table.json harness: git rev-list --count harness..STAGING_FOLLOW_REF -- go/staging (the bin/staging build)", why, Some("0")));
-    out
 }
 
 /// Live readings for gate n from this pass's sections (currentgates.py gate_readings).
@@ -4358,7 +3355,7 @@ fn gate_readings(n: u64, r: &Map<String, Value>) -> Vec<Value> {
                 out.push(keyed(reading("enabled watches not mounted", Value::Null, Value::Null, "fleet jobs list --json", why_of(&jg), Some("0 enabled watches unmounted")), "goal.bar.unmounted_watches_max"));
             }
         }
-        // Seat off the hub is pending retirement into a suite test: nothing live is graded under it.
+        // Seat off the hub is pending retirement into a suite test: nothing live is graded under it. Its
         3 => {}
         4 => {
             let within = |v: &Value, max: f64| v.as_u64().map_or(Value::Null, |x| Value::from(x as f64 <= max));
@@ -4389,38 +3386,8 @@ fn gate_readings(n: u64, r: &Map<String, Value>) -> Vec<Value> {
             let ot = g("open_tasks");
             match known(&ot) {
                 Some(t) => {
-                    let pre = t["fleet"]["pre01_open"].clone();
-                    let mut pre_r = keyed(reading(
-                        "open fleet rows tagged v01:pre / pre-0.1",
-                        pre.clone(),
-                        within(&pre, bar("goal.bar.pre_release_open_max")),
-                        s(t, "basis"),
-                        None,
-                        Some(&at_most("goal.bar.pre_release_open_max")),
-                    ), "goal.bar.pre_release_open_max");
-                    if let Some(obj) = pre_r.as_object_mut() {
-                        obj.insert("ids".into(), t["fleet"]["pre01_ids"].clone());
-                        obj.insert("truncated".into(), t["fleet"]["pre01_truncated"].clone());
-                    }
-                    out.push(pre_r);
-
-                    let mut post_r = reading(
-                        "open fleet rows tagged post-0.1 / v01:post (info: listed, not counted against bar 0)",
-                        t["fleet"]["post01_open"].clone(),
-                        Value::Null,
-                        s(t, "basis"),
-                        None,
-                        None,
-                    );
-                    if let Some(obj) = post_r.as_object_mut() {
-                        obj.insert("leg".into(), json!(false));
-                        obj.insert("ids".into(), t["fleet"]["post01_ids"].clone());
-                        obj.insert("rows".into(), t["fleet"]["post01_rows"].clone());
-                        obj.insert("truncated".into(), t["fleet"]["post01_truncated"].clone());
-                    }
-                    out.push(post_r);
-                    let untriaged = json!(t["fleet"]["no_owner"].as_u64().zip(t["fleet"]["untagged"].as_u64()).map(|(a, b)| a + b));
-                    out.push(keyed(reading("open fleet rows with no owner or no release tag", untriaged.clone(), within(&untriaged, bar("goal.bar.untriaged_rows_max")),
+                    let no_owner = t["fleet"]["no_owner"].clone();
+                    out.push(keyed(reading("open fleet rows with no owner", no_owner.clone(), within(&no_owner, bar("goal.bar.untriaged_rows_max")),
                         s(t, "basis"), None, Some(&at_most("goal.bar.untriaged_rows_max"))), "goal.bar.untriaged_rows_max"));
 
                     let mut all_r = reading(
@@ -4438,51 +3405,28 @@ fn gate_readings(n: u64, r: &Map<String, Value>) -> Vec<Value> {
                 }
                 None => {
                     out.push(keyed(reading(
-                        "open fleet rows tagged v01:pre / pre-0.1",
+                        "open fleet rows with no owner",
                         Value::Null,
                         Value::Null,
                         "",
                         why_of(&ot),
-                        Some(&at_most("goal.bar.pre_release_open_max")),
-                    ), "goal.bar.pre_release_open_max"));
+                        Some(&at_most("goal.bar.untriaged_rows_max")),
+                    ), "goal.bar.untriaged_rows_max"));
                 }
             }
             out.push(crate::goal::leg(gate4_ledger_check_reading(&g("ledger_check"))));
         }
         5 => {
-            if let Some(rows) = r.get("keeper_readings").and_then(Value::as_array) {
+            if let Some(rows) = r.get("main_readings").and_then(Value::as_array) {
                 out.extend(rows.iter().cloned());
             }
             if let Some(p50) = r.get("stack_land_p50").filter(|v| v.is_object()) {
                 out.push(p50.clone());
             }
-            out.extend(resident_readings(r));
-            let land = g("land_queue");
+            let lands = g("lands");
             let lands_min = bar("goal.main.lands_per_day_min");
-            if let Some(l) = known(&land) {
-                let n24 = l.pointer("/lands/n_24h").cloned().unwrap_or(Value::Null);
-                out.push(keyed(reading("lands on main, last 24 h (first-parent)", n24.clone(), n24.as_u64().map_or(Value::Null, |x| Value::from(x as f64 >= lands_min)), s(&l["lands"], "basis"), why_of(&l["lands"]), Some(&format!("at least {lands_min} a day"))), "goal.main.lands_per_day_min"));
-                let mut h: Vec<(String, u64)> = l.pointer("/runs/h24").and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0))).collect();
-                h.sort_by_key(|x| std::cmp::Reverse(x.1));
-                let text = if h.is_empty() { "none".to_owned() } else { h.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ") };
-                out.push(reading("driver verdicts, last 24 h", Value::from(text), Value::Null, s(&l["runs"], "basis"), None, None));
-                // The digest's builder-gate line: how many of the last 24 h's driver verdict rows (land_runs.jsonl, one per
-                // answer, so a ticket answered twice counts twice) came from a ticket that NAMED a builder gate (its
-                // builder_gate line, carried or found by `fleetd land-door receipts`). Named is not reused: the driver's
-                // builder_gate_check may still refuse it (door off, tip or tree differs, gate changed) and gate the tip.
-                let (bg_re, bg_to) = (l.pointer("/runs/builder_gates/named").and_then(Value::as_u64),
-                                      l.pointer("/runs/builder_gates/total").and_then(Value::as_u64));
-                match (bg_re, bg_to) {
-                    (Some(re), Some(to)) => out.push(reading("builder gates named, last 24 h",
-                        Value::from(format!("{re} of {to} driver verdicts")), Value::Null, s(&l["runs"], "basis"), None, None)),
-                    _ => out.push(reading("builder gates named, last 24 h", Value::Null, Value::Null, "", why_of(&l["runs"]), None)),
-                }
-            } else {
-                out.push(keyed(reading("lands on main, last 24 h (first-parent)", Value::Null, Value::Null, "", why_of(&land), None), "goal.main.lands_per_day_min"));
-            }
-            if let Some(gp) = r.get("gate_price_reading").filter(|v| v.is_object()) {
-                out.push(gp.clone());
-            }
+            let n24 = lands.get("n_24h").cloned().unwrap_or(Value::Null);
+            out.push(keyed(reading("lands on main, last 24 h (first-parent)", n24.clone(), n24.as_u64().map_or(Value::Null, |x| Value::from(x as f64 >= lands_min)), s(&lands, "basis"), why_of(&lands), Some(&format!("at least {lands_min} a day"))), "goal.main.lands_per_day_min"));
             let rel = g("release_vs_main");
             match known(&rel) {
                 Some(x) => out.push(keyed(reading(&format!("live release {}: behind / ahead of main", clip(s(x, "release"), 12)),
@@ -4490,6 +3434,7 @@ fn gate_readings(n: u64, r: &Map<String, Value>) -> Vec<Value> {
                     Some(&format!("ahead at most {}: the live release is a main commit (minted), not a hot-swap", bar("goal.bar.release_ahead_max")))), "goal.bar.release_ahead_max")),
                 None => out.push(keyed(reading("live release vs main", Value::Null, Value::Null, "", why_of(&rel), None), "goal.bar.release_ahead_max")),
             }
+            out.push(release_proof_reading(&g("release_proof"), bar(RELEASE_PROOF_MAX_AGE_KEY)));
         }
         8 => {
             let cp = g("console_pass");
@@ -4544,6 +3489,10 @@ fn gate_readings(n: u64, r: &Map<String, Value>) -> Vec<Value> {
                             .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(sep))
                             .unwrap_or_default()
                     };
+                    let findings_n = match c.get("experimental").and_then(Value::as_u64) {
+                        Some(n) if n > 0 => format!("{findings_n} findings ({n} on Experimental pages, not graded)"),
+                        _ => format!("{findings_n} findings"),
+                    };
                     let widths_walked = join_arr("widths_walked", ", ");
                     let widths_req = join_arr("widths_required", ", ");
                     let issues_txt = join_arr("issues", "; ");
@@ -4553,14 +3502,14 @@ fn gate_readings(n: u64, r: &Map<String, Value>) -> Vec<Value> {
                         None => "live unread".to_owned(),
                     };
                     let summary = match verdict {
-                        "PASS" => format!("PASS: widths [{widths_walked}], {pages_txt} pages, {findings_n} findings, {majors_n} majors_open (release {rel12}, {date}, {live_note})"),
-                        "STALE" => format!("STALE: walked {rel12} != live {} (widths [{widths_walked}], {pages_txt} pages, {findings_n} findings, {majors_n} majors_open, {date})", clip(s(c, "live_release"), 12)),
-                        _ => format!("FAIL: {issues_txt} (release {rel12}, {date}, {pages_txt} pages, {findings_n} findings, {majors_n} majors_open, {live_note})"),
+                        "PASS" => format!("PASS: widths [{widths_walked}], {pages_txt} pages, {findings_n}, {majors_n} majors_open (release {rel12}, {date}, {live_note})"),
+                        "STALE" => format!("STALE: walked {rel12} != live {} (widths [{widths_walked}], {pages_txt} pages, {findings_n}, {majors_n} majors_open, {date})", clip(s(c, "live_release"), 12)),
+                        _ => format!("FAIL: {issues_txt} (release {rel12}, {date}, {pages_txt} pages, {findings_n}, {majors_n} majors_open, {live_note})"),
                     };
                     let bar = format!("all required widths walked ({widths_req}), majors_open == 0, matching live release");
                     let mut walk_r = reading("agent walk, both widths", Value::from(summary), c["ok"].clone(), s(c, "basis"), None, Some(&bar));
                     if let Some(obj) = walk_r.as_object_mut() {
-                        for k in ["release", "date", "pages", "findings", "majors_open", "matches_live_release", "stale_vs_live", "widths_walked", "widths_missing"] {
+                        for k in ["release", "date", "pages", "findings", "majors_open", "experimental", "matches_live_release", "stale_vs_live", "widths_walked", "widths_missing"] {
                             obj.insert(k.into(), c.get(k).cloned().unwrap_or(Value::Null));
                         }
                         if c["ok"].as_bool() == Some(false) {
@@ -4577,7 +3526,7 @@ fn gate_readings(n: u64, r: &Map<String, Value>) -> Vec<Value> {
             }
         }
         9 => out.extend(crate::console_board_g9::gate9_readings(r)),
-        10 => out.push(crate::goal::leg(gate10_reboot_reading(&g("reboot_acceptance")))),
+        10 => out.extend([gate10_reboot_reading(&g("reboot_acceptance")), crate::console_board_g10::vm_boot_reading(&g("vm_boot"), bar(crate::console_board_g10::VM_BOOT_MAX_AGE_KEY))].map(crate::goal::leg)),
         _ => {}
     }
     out
@@ -4721,8 +3670,8 @@ pub struct ConsoleBoard {
 #[derive(Default)]
 struct HeldReads {
     python: Option<(String, Value)>,
-    verdicts: Option<(String, Value)>,
     tasks: Option<(String, Value)>,
+    goal: Option<(String, Value)>,
 }
 
 /// A directory's or file's change stamp: identity, size, mtime and ctime, nanosecond exact. None when the path is
@@ -4815,8 +3764,7 @@ impl ConsoleBoard {
         .or_else(|| src.home.as_ref().map(|h| h.join(".fab")));
     if let Some(fab) = fab_home {
         for (tag, rel) in [("union_routes", s("tasks.union_routes").unwrap_or_else(|| "_global/ledger-routes.json".into())),
-                           ("union_ledger", s("tasks.union_ledger").unwrap_or_else(|| "_global/tasks.jsonl".into())),
-                           ("fab_settings", "_global/settings.json".into())] {
+                           ("union_ledger", s("tasks.union_ledger").unwrap_or_else(|| "_global/tasks.jsonl".into()))] {
             if let Some(st) = path_stamp(&fab.join(rel)) { parts.push(format!("{tag}={st}")); }
         }
     }
@@ -4847,6 +3795,7 @@ impl ConsoleBoard {
             let (ring, threads_slot, proc_self) = (Arc::clone(&self.rss), Arc::clone(&self.threads), self.src.proc_self.clone());
             let (status, stat) = (proc_self.join("status"), proc_self.join("stat"));
             let _ = std::thread::Builder::new().name("progress-board-rss".into()).spawn(move || loop {
+                fleetd_infra::dutyio::fold("progress-board-rss", || {
                 let t = now_s();
                 let pid = read_uncached_text(&stat, 65536).ok().and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok());
                 if let (Some(pid), Some(kb)) = (pid, read_uncached_text(&status, 65536).ok().and_then(|s| status_kb(&s, "RssAnon:"))) {
@@ -4858,6 +3807,7 @@ impl ConsoleBoard {
                         *g = Some(ThreadSample { at: t, ticks, rendered: None });
                     }
                 }
+                });
                 std::thread::sleep(RSS_EVERY);
             });
         });
@@ -4882,7 +3832,7 @@ impl ConsoleBoard {
                 let spawned = std::thread::Builder::new().name("progress-board-git".into()).spawn(move || {
                     // The flag drops with the thread, so a measurement that panics never holds every later read stale.
                     let _clear = ClearOnDrop(flag);
-                    let f = Arc::new(measure(&want, held.as_deref()));
+                    let f = Arc::new(fleetd_infra::dutyio::fold("progress-board-git", || measure(&want, held.as_deref())));
                     if let Ok(mut g) = slot.lock() {
                         *g = Some(f);
                     }
@@ -4896,7 +3846,7 @@ impl ConsoleBoard {
         let status = match &facts {
             Some(f) => json!({"measured_main": f.want.main, "measured_at": iso(f.at), "took_ms": f.took_ms, "git_calls": f.calls, "fresh": fresh,
                 "refreshing": self.refreshing.load(Ordering::SeqCst),
-                "why": if fresh { Value::Null } else { Value::from("the key moved (main, release, serving commit or tips); these are the last measurement's numbers while the next runs off the request path") }}),
+                "why": if fresh { Value::Null } else { Value::from("the key moved (main, release or tips); these are the last measurement's numbers while the next runs off the request path") }}),
             None => json!({"fresh": false, "refreshing": self.refreshing.load(Ordering::SeqCst), "why": "no git measurement yet: the first runs off the request path from this read; the next read carries it"}),
         };
         (facts, status)
@@ -4985,32 +3935,15 @@ impl ConsoleBoard {
                 }
             }
         }
-        let tickets = read_tickets(&cfg.land).map_err(|e| format!("land tickets unread ({}): {e}", cfg.land_basis));
-        let resident_table = read_json(&self.src.global.join("current-resident-follow/table.json")).ok();
-        let serving = resident_table.as_ref().and_then(|t| t.pointer("/serving/commit")).and_then(Value::as_str).filter(|c| is_hex(c, 7, 40)).map(str::to_owned);
         let seed = cfg.journal_file("gates-seed.json").and_then(|p| read_json(&p).map(|d| (p, d)));
         let mut seed_tips: Vec<String> = seed.as_ref().ok().and_then(|(_, d)| d.get("gates")?.as_array().cloned()).into_iter().flatten()
             .flat_map(|g| g.get("tips").and_then(Value::as_array).cloned().unwrap_or_default())
             .filter_map(|t| t.get("tip")?.as_str().map(str::to_owned)).filter(|t| is_hex(t, 7, 40)).collect();
         seed_tips.sort();
         seed_tips.dedup();
-        let mut ticket_tips: Vec<String> = tickets.as_ref().map(|ts| ts.iter().filter_map(|t| t.tip.clone()).filter(|t| is_hex(t, 40, 40)).collect()).unwrap_or_default();
-        ticket_tips.sort();
-        ticket_tips.dedup();
-        // A queued ticket whose stored green pre-gate names a base older than main, whose own change touches a unit
-        // main moved in: scripts/land pre-gates it again alone on main before any train takes it (moved_under).
-        let mut rechecks: Vec<(String, String)> = tickets.as_ref().map(|ts| ts.iter().filter_map(|t| {
-            let tip = t.tip.clone().filter(|x| is_hex(x, 40, 40))?;
-            let base = green_base(t.pregate.as_deref()).or_else(|| green_base(t.restacked.as_deref()))?;
-            Some((tip, base))
-        }).collect()).unwrap_or_default();
-        rechecks.sort();
-        rechecks.dedup();
-        let fab_settings = fab_settings_path(&self.src.global, self.src.home.as_deref()).and_then(|p| read_json(&p).ok());
-        let fab_settings = fab_settings.and_then(|v| v.as_object().cloned());
         let want = match (&cfg.repo, &main_sha) {
             (Some(repo), Some(m)) => Some(Want { repo: repo.clone(), main: m.clone(), release: front.get("release").and_then(Value::as_str).map(str::to_owned),
-                serving: serving.clone(), seed_tips, ticket_tips, rechecks }),
+                seed_tips }),
             _ => None,
         };
         let (facts, git_status) = self.git_facts(want, inline_git);
@@ -5034,18 +3967,7 @@ impl ConsoleBoard {
             read_python(&self.src, cfg.repo.as_deref())
         });
         let hub = read_hub(&self.src);
-        let land_queue = match &tickets {
-            Ok(ts) => read_land_queue(&cfg.land, ts, facts.as_deref().map(|f| &f.first_parent), &main12, now),
-            Err(e) => unknown(e.clone()),
-        };
-        let behind = facts.as_deref().filter(|f| f.want.serving.is_some() && f.want.serving == serving).map(|f| f.serving_behind.clone());
-        let wait_steps = facts.as_deref().filter(|f| f.want.serving.is_some() && f.want.serving == serving).map(|f| f.serving_behind_first_parent.clone());
-        let wait_bar = settings.as_ref().ok()
-            .and_then(|m| m.get(STAGING_OLDEST_WAIT_MAX_MIN_KEY))
-            .and_then(Value::as_f64)
-            .filter(|m| m.is_finite() && *m >= 0.0 && *m <= 10_080.0)
-            .unwrap_or(STAGING_OLDEST_WAIT_MAX_MIN_DEFAULT);
-        let resident = read_resident(&self.src, behind, wait_steps, facts.as_deref().map(|f| &f.first_parent), wait_bar, now);
+        let lands = read_lands(facts.as_deref().map(|f| &f.first_parent), &main12, now);
         let console_pass = match &settings {
             Ok(m) => read_console_pass(&self.src, &cfg, front.get("release").and_then(Value::as_str), m),
             Err(why) => unknown(format!("no_sensor: {why}")),
@@ -5061,15 +3983,14 @@ impl ConsoleBoard {
             r.insert("stack_births".into(), crate::goal::keyed(stack_reading(&stack, "hub", "task births", "task births (fleet q stack)",
                 &format!("< {births_bar}/s")), "stack.hub.births_per_s_bar", json!(births_bar)));
             let p50_bar = crate::goal::bar(Some(&Value::Object(bars.clone())), "stack.land.p50_max_min");
-            r.insert("stack_land_p50".into(), crate::goal::keyed(stack_reading(&stack, "land", "land p50 24h",
-                "land-call-to-main p50, 24 h, each pushed land call (fleet q stack)", &format!("< {p50_bar}m")), "stack.land.p50_max_min", json!(p50_bar)));
-            r.insert("gate_price_reading".into(), gate_price_reading(&stack));
+            r.insert("stack_land_p50".into(), crate::goal::keyed(stack_reading(&stack, "land", "ask to main, half of 24h",
+                "ask to main, half of 24h (fleet q stack)", &format!("< {p50_bar}m")), "stack.land.p50_max_min", json!(p50_bar)));
             settings_debt(&stack)
         } else {
             settings_debt(&Err("fleet q stack not drawn: neither gate 1 nor gate 5 seeded".into()))
         };
         if seeded(5) {
-            r.insert("keeper_readings".into(), keeper_readings(op, settings.as_ref().ok(), now));
+            r.insert("main_readings".into(), main_readings(op, settings.as_ref().ok(), now));
         }
         r.insert("bars".into(), Value::Object(bars));
         // No op bound: the answer is UNKNOWN with its why (never a held count from a bound draw on this board).
@@ -5085,10 +4006,11 @@ impl ConsoleBoard {
         };
         let goals = goals_from_rows(&task_rows);
         for (k, v) in [("hub", &hub), ("front", &front), ("health", &health_v), ("unanswered", &unanswered), ("python", &python),
-            ("open_tasks", &open_tasks), ("release_vs_main", &release_vs_main), ("land_queue", &land_queue), ("resident", &resident), ("console_pass", &console_pass)] {
+            ("open_tasks", &open_tasks), ("release_vs_main", &release_vs_main), ("lands", &lands), ("console_pass", &console_pass)] {
             r.insert(k.into(), v.clone());
         }
         r.insert("main12".into(), json!(main12));
+        r.insert("release_proof".into(), read_release_proof(&self.src, settings.as_ref().ok(), front.get("release").and_then(Value::as_str), now));
         match facts.as_deref().map(|f| &f.ledger_gap) {
             Some(Ok(g)) => { r.insert("ledger_gap".into(), json!(g)); }
             Some(Err(e)) => { r.insert("ledger_gap_why".into(), json!(e)); }
@@ -5096,6 +4018,19 @@ impl ConsoleBoard {
         }
         let reboot_acceptance = read_reboot_acceptance(&self.src, front.get("release").and_then(Value::as_str), now);
         r.insert("reboot_acceptance".into(), reboot_acceptance.clone());
+        let under = |earlier: &str, live: &str| {
+            let repo = cfg.repo.as_deref().ok_or("no repository is named")?;
+            fleetd_infra::revlist_cache::is_ancestor(repo, earlier, live, || {
+                match (Git { repo, calls: 0 }).run_tree(&["merge-base", "--is-ancestor", earlier, live])? {
+                    (Some(0), _) => Ok(true),
+                    (Some(1), _) => Ok(false),
+                    (code, said) => Err(format!("merge-base exited {code:?}: {}", clip(said.trim(), 120))),
+                }
+            })
+        };
+        let vm_boot = crate::console_board_g10::read_vm_boot(&self.src.global, front.get("release").and_then(Value::as_str),
+            crate::goal::bar(r.get("bars"), crate::console_board_g10::VM_BOOT_MAX_AGE_KEY), now, &under);
+        r.insert("vm_boot".into(), vm_boot.clone());
         let ledger_check = read_ledger_check(&self.src, now);
         r.insert("ledger_check".into(), ledger_check.clone());
         let recent_commits: Vec<String> = facts
@@ -5145,18 +4080,7 @@ impl ConsoleBoard {
                 Err(e) => json!({"n": null, "basis": format!("git log on {}", at_main(f)), "why": e}),
             },
         };
-        let tickets_v = match &tickets {
-            Ok(ts) => json!({"n": ts.len(), "basis": format!("files under {}/tickets (one per queued land ticket; {})", cfg.land.display(), cfg.land_basis),
-                "ids": ts.iter().take(IDS_CAP).map(|t| t.name.clone()).collect::<Vec<_>>(), "truncated": ts.len() > IDS_CAP}),
-            Err(e) => json!({"n": null, "why": e}),
-        };
-        let land = json!({"tickets": tickets_v, "verdict_counts": match &tickets {
-            Ok(_) => self.held_walk(|h| &mut h.verdicts, path_stamp(&cfg.land.join("results")).map(|st| format!("results={st}")), || read_verdict_counts(&cfg.land)),
-            Err(e) => unknown(e.clone()) },
-            "recent_lands": recent, "queue": land_queue,
-            "catchup": read_catchup(&cfg.catchup, &cfg.catchup_basis)});
-        let main_tree = facts.as_deref().filter(|f| Some(&f.want.main) == main_sha.as_ref()).and_then(|f| f.main_tree.as_ref().ok().cloned());
-        let staging = read_staging(&cfg, main_sha.as_deref(), main_tree.as_deref());
+        let land = json!({"recent_lands": recent, "lands": lands});
         let instrument = match facts.as_deref() {
             None => unknown(none()),
             Some(f) => match &f.instrument {
@@ -5169,10 +4093,6 @@ impl ConsoleBoard {
                 Err(e) => unknown(e.clone()),
             },
         };
-        let queue = match &tickets {
-            Err(e) => json!({"n": null, "why": e}),
-            Ok(ts) => built_queue(&self.src, &cfg, ts, facts.as_deref(), fab_settings.as_ref(), now),
-        };
         let census = read_census(&cfg, main_sha.as_deref(), now);
         let main_v = match &main {
             Ok((sha, basis)) => json!({"sha": sha, "basis": basis}),
@@ -5182,27 +4102,31 @@ impl ConsoleBoard {
         facts_out.insert("schema".into(), json!(SCHEMA));
         facts_out.insert("at".into(), json!(iso(now)));
         facts_out.insert("at_epoch".into(), json!(now as i64));
-        facts_out.insert("config".into(), json!({"path": cfg.path.display().to_string(), "why": cfg.why, "repo": cfg.repo, "journal": cfg.journal, "verdicts": cfg.verdicts, "goal": cfg.goal, "land": cfg.land, "catchup": cfg.catchup}));
+        facts_out.insert("config".into(), json!({"path": cfg.path.display().to_string(), "why": cfg.why, "repo": cfg.repo, "journal": cfg.journal, "verdicts": cfg.verdicts, "goal": cfg.goal}));
         facts_out.insert("main".into(), main_v);
         facts_out.insert("live".into(), json!({"front": front, "health": health_v, "release_vs_main": release_vs_main, "unanswered": unanswered,
             "python": python, "open_tasks": open_tasks, "hub": hub, "seat_state_why": seat_state_why}));
         facts_out.insert("seats".into(), seats);
-        facts_out.insert("goal".into(), read_goal(&cfg, op));
+        let goal = match (op, &cfg.goal) {
+            (Some(_), Some(id)) => {
+                let stamp = self.task_source_stamp(settings.as_ref().ok()).map(|s| format!("goal={id};{s}"));
+                self.held_walk(|h| &mut h.goal, stamp, || read_goal(&cfg, op))
+            }
+            _ => read_goal(&cfg, op),
+        };
+        facts_out.insert("goal".into(), goal);
         facts_out.insert("goals".into(), goals);
         facts_out.insert("gates".into(), gates);
         facts_out.insert("land".into(), land);
-        facts_out.insert("staging".into(), staging);
         facts_out.insert("console_pass".into(), console_pass);
-        facts_out.insert("resident".into(), resident);
         facts_out.insert("instrument".into(), instrument);
         facts_out.insert("settings_debt".into(), debt);
-        facts_out.insert("built".into(), json!({"guidance": BUILT_GUIDANCE, "queue": queue, "census": census, "agreed": read_agreed_owed(&self.src.global, now)}));
+        facts_out.insert("built".into(), json!({"census": census}));
         facts_out.insert("reboot_acceptance".into(), reboot_acceptance);
+        facts_out.insert("vm_boot".into(), vm_boot);
         facts_out.insert("ledger_check".into(), ledger_check);
         facts_out.insert("export".into(), export_follow);
         facts_out.insert("naive_review".into(), naive_review);
-        let (land_flow_path, land_flow_basis) = land_flow_source(&self.src, settings.as_ref());
-        facts_out.insert("land_flow".into(), crate::land_flow::read(&land_flow_path, &land_flow_basis, now));
         facts_out.insert("git".into(), git_status);
         facts_out.insert("took_ms".into(), json!(t0.elapsed().as_millis() as u64));
         apply_board_owners(&mut facts_out, &self.src, settings.as_ref().ok(), now);
@@ -5217,73 +4141,6 @@ impl ConsoleBoard {
 
 // ------------------------------------------------------------------ board owner record (`incidents.board_owners`)
 
-fn normalize_board_owner_seat(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_start_matches('@');
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("none")
-        || trimmed.eq_ignore_ascii_case("unowned")
-        || trimmed.eq_ignore_ascii_case("null")
-        || trimmed == "?"
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-fn board_owner_slug(label: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in label.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
-}
-
-fn parse_board_owners(raw: Option<&Value>) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    match raw {
-        Some(Value::Array(items)) => {
-            for item in items {
-                let Some(word) = item.as_str() else { continue };
-                let Some((k, v)) = word.split_once('=') else { continue };
-                let key = k.trim().to_ascii_lowercase();
-                if key.is_empty() {
-                    continue;
-                }
-                if let Some(seat) = normalize_board_owner_seat(v) {
-                    out.insert(key, seat);
-                } else {
-                    out.remove(&key);
-                }
-            }
-        }
-        Some(Value::Object(map)) => {
-            for (k, v) in map {
-                let key = k.trim().to_ascii_lowercase();
-                if key.is_empty() {
-                    continue;
-                }
-                if let Some(seat) = v.as_str().and_then(normalize_board_owner_seat) {
-                    out.insert(key, seat);
-                } else {
-                    out.remove(&key);
-                }
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
 fn lookup_gate_owner<'a>(owners: &'a BTreeMap<String, String>, gn: &str) -> Option<&'a str> {
     let g = gn.trim().to_ascii_lowercase();
     for key in [format!("gate:{g}"), format!("gate {g}"), g] {
@@ -5297,7 +4154,7 @@ fn lookup_gate_owner<'a>(owners: &'a BTreeMap<String, String>, gn: &str) -> Opti
 fn lookup_reading_owner<'a>(owners: &'a BTreeMap<String, String>, gn: &str, label: &str) -> Option<&'a str> {
     let g = gn.trim().to_ascii_lowercase();
     let label_lc = label.trim().to_ascii_lowercase();
-    let slug = board_owner_slug(label);
+    let slug = fleetd_infra::text::board_owner_slug(label);
     for key in [
         format!("gate:{g}:reading:{label_lc}"),
         format!("gate:{g}:reading:{slug}"),
@@ -5333,18 +4190,17 @@ fn lookup_tip_owner<'a>(owners: &'a BTreeMap<String, String>, gn: &str, tip: &st
 
 fn section_linked_gate(section: &str) -> Option<&'static str> {
     match section {
-        "resident" => Some("3"),
         "ledger_check" => Some("4"),
         "console_pass" => Some("8"),
         "export" | "naive_review" => Some("9"),
-        "reboot_acceptance" | "hub_drain" | "node_drain" | "seat_culture" => Some("10"),
+        "reboot_acceptance" | "vm_boot" | "hub_drain" | "node_drain" | "seat_culture" => Some("10"),
         _ => None,
     }
 }
 
 fn lookup_section_owner<'a>(owners: &'a BTreeMap<String, String>, section: &str) -> Option<&'a str> {
     let sec = section.trim().to_ascii_lowercase();
-    let slug = board_owner_slug(section);
+    let slug = fleetd_infra::text::board_owner_slug(section);
     for key in [format!("section:{sec}"), sec.clone(), format!("section:{slug}"), slug] {
         if let Some(seat) = owners.get(&key) {
             return Some(seat.as_str());
@@ -5354,7 +4210,8 @@ fn lookup_section_owner<'a>(owners: &'a BTreeMap<String, String>, section: &str)
 }
 
 fn board_owner_is_rested(global: &Path, seat: &str, now: f64) -> bool {
-    match fleetd_seats::wake::read::rest_record(global, seat) {
+    let dir = crate::seat_rest::cached_rest_dir(global);
+    match fleetd_seats::wake::read::rest_record_in(&dir, seat) {
         fleetd_seats::wake::Reader::Read(rec) => !fleetd_seats::wake::rest::over(&rec, now),
         _ => false,
     }
@@ -5379,7 +4236,7 @@ fn stamp_recorded_owner(obj: &mut Map<String, Value>, seat: &str, global: &Path,
 
 fn apply_board_owners(facts: &mut Map<String, Value>, src: &ConsoleSources, settings: Option<&Map<String, Value>>, now: f64) {
     let raw = settings.and_then(|m| fleetd_infra::settings_until::over(m, BOARD_OWNERS_KEY, now));
-    let owners = parse_board_owners(raw);
+    let owners = fleetd_infra::duties::parse(raw);
     facts.insert("board_owners".into(), json!({"setting": BOARD_OWNERS_KEY, "owners": owners}));
 
     if let Some(rows) = facts.get_mut("gates").and_then(|g| g.get_mut("rows")).and_then(Value::as_array_mut) {
@@ -5400,7 +4257,7 @@ fn apply_board_owners(facts: &mut Map<String, Value>, src: &ConsoleSources, sett
                 for rd in readings {
                     let Some(rdobj) = rd.as_object_mut() else { continue };
                     let label = rdobj.get("label").and_then(Value::as_str).unwrap_or("").to_owned();
-                    let slug = board_owner_slug(&label);
+                    let slug = fleetd_infra::text::board_owner_slug(&label);
                     if !slug.is_empty() {
                         rdobj.insert("owner_key".into(), json!(format!("gate:{gn}:{slug}")));
                     }
@@ -5436,17 +4293,15 @@ fn apply_board_owners(facts: &mut Map<String, Value>, src: &ConsoleSources, sett
     }
 
     for sec in [
-        "resident",
-        "staging",
         "console_pass",
         "reboot_acceptance",
+        "vm_boot",
         "ledger_check",
         "export",
         "naive_review",
         "hub_drain",
         "node_drain",
         "seat_culture",
-        "land_flow",
     ] {
         if let Some(obj) = facts.get_mut(sec).and_then(Value::as_object_mut) {
             obj.insert("owner_key".into(), json!(format!("section:{sec}")));
@@ -5465,107 +4320,13 @@ pub(crate) fn local_time(zone: &fleetd_infra::time::Zone, t: i64) -> String {
     format!("{m:02}-{d:02} {}:{mi:02}{} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" }, zone.abbr_at(t))
 }
 
-/// A queued tip's break-glass receipt (scripts/land --selection TIP --run keeps `<land>/receipts/<tip>.json`): "green" or
-/// "red" as that file records, with its fab job; "unproven" when the tip is not 40 hex, or no receipt for that exact sha
-/// reads (missing, unreadable, another tip's, no job). The board shows the file's word; scripts/land's door re-reads the job
-/// from fab before it trusts one.
-fn ticket_receipt(land: &Path, tip: Option<&str>) -> (&'static str, Option<String>) {
-    let Some(tip) = tip.filter(|x| is_hex(x, 40, 40)) else { return ("unproven", None) };
-    let Ok(text) = read_text(&land.join("receipts").join(format!("{tip}.json")), 1 << 20) else { return ("unproven", None) };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else { return ("unproven", None) };
-    let job = v["job"].as_str().filter(|j| j.starts_with("job_")).map(str::to_owned);
-    match (v["tip"].as_str() == Some(tip), job, v["verdict"].as_str()) {
-        (true, Some(j), Some("green")) => ("green", Some(j)),
-        (true, Some(j), Some("red")) => ("red", Some(j)),
-        _ => ("unproven", None),
-    }
-}
-
-/// (a) of "built, not on main": every ticket, oldest first, its age, state and lines against main (currentgen land_waiting),
-/// and whether its tip carries a green break-glass receipt (ticket_receipt; "unproven" when not).
-fn built_queue(src: &ConsoleSources, cfg: &Config, tickets: &[Ticket], facts: Option<&GitFacts>, fab_settings: Option<&Map<String, Value>>, now: f64) -> Value {
-    let mut items: Vec<Value> = tickets.iter().map(|t| {
-        let age = ticket_age(&t.name);
-        let state = match age {
-            Some((_, pid, true)) => if src.proc_root.join(pid.to_string()).exists() { "pregating" } else { "stranded" },
-            _ => "queued",
-        };
-        let (driven, named, prio_why) = driver_priority(t, fab_settings, now);
-        // Submitted (the ticket's priority line) and driver-effective (land.run.train_priority / author_p0) are two
-        // facts shown apart; "priority" stays the submitted one for readers that already show it.
-        let mut it = json!({"ticket": t.name, "tip": t.tip, "short": t.tip.as_deref().map(|x| clip(x, 12)), "subject": t.msg.as_deref().map(|m| clip(m, 240)),
-            "priority": t.priority.clone(), "priority_submitted": t.priority, "author_p0": t.author_p0.as_deref().map(|p| clip(p, 120)),
-            "priority_driven": driven, "priority_named_by": named, "priority_why": prio_why,
-            "seat": t.seat, "lane": t.lane, "base": t.base,
-            "enqueued_epoch": age.map(|a| a.0 as i64), "age_s": age.map(|a| (now - a.0).max(0.0) as i64), "state": state,
-            "pregate": t.pregate.as_deref().map(|p| clip(p, 120)),
-            "pregate_base": t.pregate.as_deref().and_then(|p| green_base(Some(p))), "restacked": t.restacked.as_deref().map(|p| clip(p, 120))});
-        let (receipt, receipt_job) = ticket_receipt(&cfg.land, t.tip.as_deref());
-        it["receipt"] = json!(receipt);
-        it["receipt_job"] = json!(receipt_job);
-        match (t.tip.as_deref().filter(|x| is_hex(x, 40, 40)), facts) {
-            (None, _) => it["lines_why"] = json!("the ticket names no 40-hex tip"),
-            (Some(_), None) => it["lines_why"] = json!("no git measurement yet"),
-            (Some(tip), Some(f)) => {
-                let full = f.commits.get(tip).cloned().flatten();
-                let on_main = full.as_ref().and_then(|x| f.on_main.as_ref().ok().map(|set| set.contains(x)));
-                match f.tip_lines.get(tip) {
-                    Some(Ok((files, add, del))) => {
-                        it["files"] = json!(files);
-                        it["added"] = json!(add);
-                        it["removed"] = json!(del);
-                        it["on_main"] = json!(on_main);
-                    }
-                    Some(Err(e)) => it["lines_why"] = json!(e),
-                    None => it["lines_why"] = json!("not measured at this main yet"),
-                }
-                // Changed-base recheck: main moved since the base its stored green pre-gate was judged on, in a unit
-                // the ticket's own change touches -> scripts/land pre-gates it again alone before any train takes it.
-                let judged_base = green_base(t.pregate.as_deref()).or_else(|| green_base(t.restacked.as_deref()));
-                match (judged_base.as_deref(), full.as_deref()) {
-                    (None, _) => { it["recheck"] = json!(false); it["recheck_why"] = json!("no green pre-gate base stored on the ticket"); }
-                    (Some(b), Some(_)) if b == f.want.main.as_str() => { it["recheck"] = json!(false); it["recheck_why"] = json!("the stored green pre-gate was judged on this main"); }
-                    (Some(_), Some(_)) => match f.recheck.get(tip) {
-                        Some(Ok((pending, units))) => {
-                            it["recheck"] = json!(*pending);
-                            it["recheck_base"] = json!(judged_base);
-                            it["recheck_units"] = json!(units);
-                            it["recheck_why"] = json!(if *pending { format!("main moved since {} in {} the ticket's change touches: it pre-gates again alone on main before any train takes it (LAND_PREGATE_RESTACK)", clip(judged_base.as_deref().unwrap_or(""), 12), units.join(", ")) } else { format!("main moved since {}, none of its units overlap the ticket's change: it rides on its green", clip(judged_base.as_deref().unwrap_or(""), 12)) });
-                        }
-                        Some(Err(e)) => { it["recheck"] = Value::Null; it["recheck_why"] = json!(e); }
-                        None => { it["recheck"] = Value::Null; it["recheck_why"] = json!("not measured at this main yet"); }
-                    },
-                    (Some(_), None) => { it["recheck"] = Value::Null; it["recheck_why"] = json!("the ticket tip is not a commit in the checkout yet"); }
-                }
-            }
-        }
-        it
-    }).collect();
-    items.sort_by_key(|x| (x["age_s"].is_null(), -x["age_s"].as_i64().unwrap_or(0)));
-    let waiting: Vec<&Value> = items.iter().filter(|x| x["on_main"].as_bool() != Some(true)).collect();
-    let measured: Vec<&&Value> = waiting.iter().filter(|x| x.get("added").is_some()).collect();
-    let aged: Vec<i64> = waiting.iter().filter_map(|x| x["age_s"].as_i64()).collect();
-    let mut by_state = BTreeMap::<String, u64>::new();
-    for x in &waiting {
-        *by_state.entry(s(x, "state").to_owned()).or_default() += 1;
-    }
-    let unproven_n = waiting.iter().filter(|x| x["receipt"].as_str() != Some("green")).count();
-    let driven_p0_n = waiting.iter().filter(|x| x["priority_driven"].as_str() == Some("p0")).count();
-    let submitted_p0_n = waiting.iter().filter(|x| x["priority_submitted"].as_str() == Some("p0")).count();
-    let recheck_n = waiting.iter().filter(|x| x["recheck"].as_bool() == Some(true)).count();
-    json!({"n": items.len(), "waiting_n": waiting.len(), "on_main_n": items.len() - waiting.len(), "unproven_n": unproven_n,
-        "driven_p0_n": driven_p0_n, "submitted_p0_n": submitted_p0_n, "recheck_n": recheck_n,
-        "oldest_age_s": aged.iter().max(), "oldest_why": if !aged.is_empty() { Value::Null } else if waiting.is_empty() { Value::from("no ticket waits") } else { Value::from("no ticket name carries an epoch") },
-        "lines_added": measured.iter().filter_map(|x| x["added"].as_u64()).sum::<u64>(), "lines_removed": measured.iter().filter_map(|x| x["removed"].as_u64()).sum::<u64>(),
-        "lines_measured": measured.len(), "lines_unread": waiting.len() - measured.len(), "by_state": by_state, "items": items,
-        "basis": format!("files under {}/tickets; age is now minus the epoch in the file name; lines are the merge delta, git diff --shortstat main against git merge-tree --write-tree main tip in the shared checkout (the tree the merge produces, so the count is right whatever the merge-base count), kept per main; unproven is a waiting tip with no green receipt under {}/receipts (scripts/land --selection TIP --run)", cfg.land.display(), cfg.land.display())})
-}
-
 // ------------------------------------------------------------------ reboot-acceptance receipt (Gate 10)
 
 const REBOOT_ACCEPTANCE_REL_PATH: &str = ".state/reboot-acceptance/latest.json";
 const REBOOT_ACCEPTANCE_SCHEMA_V: u64 = 1;
-const REBOOT_ACCEPTANCE_MAX_AGE_S: f64 = 7.0 * 86400.0;
+const REBOOT_ACCEPTANCE_MAX_AGE_S: f64 = 30.0 * 86400.0;
+/// From this age on the reading says in words how old the real machine's proof is and what only a real restart shows.
+const REBOOT_ACCEPTANCE_TELL_AGE_S: f64 = 7.0 * 86400.0;
 const REBOOT_ACCEPTANCE_FUTURE_SKEW_S: f64 = 300.0;
 
 fn read_boot_epoch(proc_root: &Path) -> Option<f64> {
@@ -5574,6 +4335,63 @@ fn read_boot_epoch(proc_root: &Path) -> Option<f64> {
         .find_map(|l| l.strip_prefix("btime "))
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|&v| v.is_finite() && v > 0.0)
+}
+
+const RELEASE_PROOF_MAX_AGE_KEY: &str = "goal.main.release_proof_max_age_h";
+
+/// The served release's staging proof, from the release follower's record (fleetd-release release_follow_proof: rows
+/// {release, at, end}, and end "paged" once a red's page reached a seat). No record, or no verdict row, is a proof that
+/// never ran; a record that does not read is UNKNOWN.
+fn read_release_proof(src: &ConsoleSources, settings: Option<&Map<String, Value>>, release: Option<&str>, now: f64) -> Value {
+    const ROOT_KEY: &str = "release.follow.estate_root";
+    let Some(release) = release else { return unknown("the served release is unread") };
+    let catalog = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
+    let default = catalog.default_of(ROOT_KEY);
+    let Some(raw) = settings.and_then(|m| m.get(ROOT_KEY)).and_then(Value::as_str).map(str::to_owned)
+        .or_else(|| default.and_then(|v| v.as_str().map(str::to_owned))) else { return unknown(format!("{ROOT_KEY} is unread")) };
+    let global = src.global.to_string_lossy();
+    let fleet = src.global.parent().unwrap_or(&src.global).to_string_lossy();
+    let mut root = raw.replace("{global}", &global).replace("{fleet}", &fleet);
+    if let (Some(rest), Some(home)) = (root.strip_prefix("~/"), src.home.as_deref()) {
+        root = home.join(rest).to_string_lossy().into_owned();
+    }
+    let path = Path::new(&root).join("release-proof.jsonl");
+    let body = match read_cached_bounded_bytes(&path, FILE_CAP as usize) {
+        Ok(b) => b,
+        Err(ReadError::NotFound) => Default::default(),
+        Err(e) => return unknown(format!("{} unread: {e}", path.display())),
+    };
+    let (mut verdict, mut paged) = (None, false);
+    for row in String::from_utf8_lossy(&body).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|r| r["release"] == release) {
+        match row["end"].as_str() {
+            Some("paged") => paged = true,
+            Some("pass" | "red" | "none") => (verdict, paged) = (Some(row), false),
+            _ => {}
+        }
+    }
+    let age_h = verdict.as_ref().and_then(|r| r["at"].as_f64()).map(|at| (now - at).max(0.0) / 3600.0);
+    json!({"state": "ok", "release": release, "path": path.display().to_string(), "paged": paged, "age_h": age_h,
+        "end": verdict.as_ref().map(|r| r["end"].clone())})
+}
+
+/// Gate 5's leg: the served release has a green proof not older than the bar, or its proof is red and somebody was paged.
+/// A proof that never ran, or ended with no verdict, is red.
+fn release_proof_reading(proof: &Value, max_age_h: f64) -> Value {
+    let bar = format!("green at most {max_age_h} h old, or red with its page delivered");
+    let basis = "the release follower's release-proof.jsonl rows for the release this console runs from";
+    let label = "staging proof of the served release";
+    if is_unknown(proof) {
+        return crate::goal::keyed(reading(label, Value::Null, Value::Null, basis, why_of(proof), Some(&bar)), RELEASE_PROOF_MAX_AGE_KEY, json!(max_age_h));
+    }
+    let age = proof["age_h"].as_f64();
+    let (value, ok) = match (proof["end"].as_str(), age) {
+        (Some("pass"), Some(h)) => (format!("green, {h:.1} h old"), h <= max_age_h),
+        (Some("red"), _) if proof["paged"] == true => ("red, paged".to_owned(), true),
+        (Some("red"), _) => ("red, nobody paged".to_owned(), false),
+        (Some(_), _) => ("ended with no verdict".to_owned(), false),
+        (None, _) => ("never ran".to_owned(), false),
+    };
+    crate::goal::keyed(reading(label, Value::from(value), Value::from(ok), basis, None, Some(&bar)), RELEASE_PROOF_MAX_AGE_KEY, json!(max_age_h))
 }
 
 /// Gate 10 reboot-acceptance receipt (`<global>/.state/reboot-acceptance/latest.json`), fail-closed.
@@ -5702,24 +4520,22 @@ fn read_reboot_acceptance(src: &ConsoleSources, live_release: Option<&str>, now:
         _ => None,
     };
     let stale_vs_live = matches_live.map(|m| !m);
-    let stale_age = (now - ts_epoch) > REBOOT_ACCEPTANCE_MAX_AGE_S || ts_epoch > now + REBOOT_ACCEPTANCE_FUTURE_SKEW_S;
+    // The proof is as old as the restart it is of: a later run on the same boot renews nothing.
+    let proof_age_s = now - boot_epoch.map_or(ts_epoch, |boot| boot.min(ts_epoch));
+    let stale_age = proof_age_s > REBOOT_ACCEPTANCE_MAX_AGE_S || ts_epoch > now + REBOOT_ACCEPTANCE_FUTURE_SKEW_S;
 
     let mut stale_reasons: Vec<String> = Vec::new();
     if stale_before_boot == Some(true) {
         stale_reasons.push("receipt predates current host boot".into());
     }
-    if stale_vs_live == Some(true) {
-        stale_reasons.push(format!(
-            "release {} != live {}",
-            clip(release_sha.as_deref().unwrap_or("?"), 12),
-            clip(live_release.unwrap_or("?"), 12)
-        ));
-    }
-    if (now - ts_epoch) > REBOOT_ACCEPTANCE_MAX_AGE_S {
-        stale_reasons.push(format!("receipt is {age_s} s old (max {} s)", REBOOT_ACCEPTANCE_MAX_AGE_S as i64));
+    if proof_age_s > REBOOT_ACCEPTANCE_MAX_AGE_S {
+        stale_reasons.push(format!("this machine's last proven restart is {:.0} days ago (max {:.0})", (proof_age_s / 86400.0).floor(), REBOOT_ACCEPTANCE_MAX_AGE_S / 86400.0));
     } else if ts_epoch > now + REBOOT_ACCEPTANCE_FUTURE_SKEW_S {
         stale_reasons.push("receipt ts_utc is in the future".into());
     }
+    // The run judges the seats of whatever serves when it runs; what brought them back is what the boot pass recorded. That
+    // release may be an earlier one: each release's own proof is its boot in a virtual machine.
+    stale_reasons.extend(fleetd_seats::bootproof::unproven(doc.get("booted"), &src.global, &src.proc_root));
 
     let (verdict, ok) = if !issues.is_empty() {
         ("FAIL", false)
@@ -5742,11 +4558,13 @@ fn read_reboot_acceptance(src: &ConsoleSources, live_release: Option<&str>, now:
         "timeout_s": timeout_s,
         "elapsed_s": elapsed_s,
         "release_sha": release_sha,
+        "booted_release": doc.get("booted").and_then(|b| b.get("release")),
         "live_release": live_release,
         "matches_live_release": matches_live,
         "stale_vs_live": stale_vs_live,
         "stale_before_boot": stale_before_boot,
         "stale_age": stale_age,
+        "proof_age_s": proof_age_s as i64,
         "stale_why": stale_why,
         "seats": seats,
         "passed": passed_n,
@@ -5758,7 +4576,7 @@ fn read_reboot_acceptance(src: &ConsoleSources, live_release: Option<&str>, now:
 }
 
 fn gate10_reboot_reading(ra: &Value) -> Value {
-    const BAR: &str = "scripts/reboot-acceptance --observe/--apply PASS (failed == 0, no_dm == false, fresh since boot, matching live release)";
+    const BAR: &str = "scripts/reboot-acceptance --observe/--apply PASS after a real reboot of this machine (failed == 0, no_dm == false, of this boot, a restart at most 30 days ago, this machine's boot setup unchanged since: the settings as it reads them, its server's unit and what starts that)";
     match known(ra) {
         None => {
             let why = why_of(ra).unwrap_or_else(|| "no_sensor: reboot-acceptance receipt unread".into());
@@ -5767,7 +4585,7 @@ fn gate10_reboot_reading(ra: &Value) -> Value {
         Some(c) => {
             let verdict = s(c, "verdict");
             let mode = s(c, "mode");
-            let rel12 = c.get("release_sha").and_then(Value::as_str).map(|x| clip(x, 12)).unwrap_or_else(|| "?".into());
+            let rel12 = c.get("booted_release").or(c.get("release_sha")).and_then(Value::as_str).map(|x| clip(x, 12)).unwrap_or_else(|| "?".into());
             let ts = s(c, "ts_utc");
             let passed_n = c.get("passed").and_then(Value::as_u64).unwrap_or(0);
             let failed_n = c.get("failed").and_then(Value::as_u64).unwrap_or(0);
@@ -5779,13 +4597,18 @@ fn gate10_reboot_reading(ra: &Value) -> Value {
                 .unwrap_or_default();
             let stale_why = c.get("stale_why").and_then(Value::as_str).unwrap_or("");
             let summary = match verdict {
-                "PASS" => format!("PASS: {mode} {passed_n} passed, 0 failed in {elapsed}s (release {rel12}, {ts})"),
+                "PASS" => {
+                    let old = c["proof_age_s"].as_f64().filter(|age| *age >= REBOOT_ACCEPTANCE_TELL_AGE_S).map(|age| format!(
+                        ". This machine last proved a restart {:.0} days ago. Releases since then came back in a virtual machine, and only a real restart shows the rest: the real seat programs and their logins, this hardware, its other mounts, ports and units",
+                        (age / 86400.0).floor()));
+                    format!("PASS: {mode} {passed_n} passed, 0 failed in {elapsed}s (this machine's last real reboot, into release {rel12}, {ts}){}", old.unwrap_or_default())
+                }
                 "STALE" => format!("STALE: {stale_why} ({mode}, {passed_n} passed, {failed_n} failed, release {rel12}, {ts})"),
                 _ => format!("FAIL: {issues_txt} ({mode}, release {rel12}, {ts})"),
             };
             let mut r = reading("reboot-acceptance", Value::from(summary), c["ok"].clone(), s(c, "basis"), None, Some(BAR));
             if let Some(obj) = r.as_object_mut() {
-                for k in ["verdict", "mode", "no_dm", "ts_utc", "age_s", "elapsed_s", "timeout_s", "release_sha", "passed", "failed", "matches_live_release", "stale_vs_live", "stale_before_boot", "stale_age"] {
+                for k in ["verdict", "mode", "no_dm", "ts_utc", "age_s", "proof_age_s", "elapsed_s", "timeout_s", "release_sha", "passed", "failed", "matches_live_release", "stale_vs_live", "stale_before_boot", "stale_age"] {
                     obj.insert(k.into(), c.get(k).cloned().unwrap_or(Value::Null));
                 }
                 if c["ok"].as_bool() == Some(false) {
@@ -5949,13 +4772,6 @@ fn txt(v: &Value) -> String {
     }
 }
 
-fn intent_prefix_txt(v: &Value) -> String {
-    match v.get("intent").and_then(Value::as_str) {
-        Some("work") | Some("scale") => format!("[{}] ", v.get("intent").and_then(Value::as_str).unwrap_or("")),
-        _ => String::new(),
-    }
-}
-
 pub(crate) fn owner_badge(v: &Value) -> String {
     match v.get("owner").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
         Some(owner) => {
@@ -5975,7 +4791,7 @@ fn line(label: &str, v: &Value, body: impl FnOnce(&Value) -> String) -> String {
     let own = owner_badge(v);
     match known(v) {
         Some(v) => format!("<tr><th>{}</th><td data-l=\"{}\">{}{}</td></tr>", esc(label), esc(label), esc(&body(v)), esc(&own)),
-        None => format!("<tr><th>{}</th><td data-l=\"{}\" class=\"warn\">UNKNOWN: {}{}</td></tr>", esc(label), esc(label), esc(&why_of(v).unwrap_or_else(|| "unread".into())), esc(&own)),
+        None => format!("<tr><th>{}</th><td data-l=\"{}\" class=\"warn\">UNKNOWN: {}{}</td></tr>", esc(label), esc(label), esc(&neutral_text(&why_of(v).unwrap_or_else(|| "unread".into()))), esc(&own)),
     }
 }
 
@@ -6015,7 +4831,7 @@ fn abandoned_lanes_html(census: &Value) -> String {
         let evidence = l["verdict_evidence"].as_str().map(|s| clip(s, 300)).unwrap_or_default();
         let rescue = l["rescue"].as_str().filter(|s| !s.is_empty()).map(|r| format!(" <span class=\"sub\">{}</span>", esc(r))).unwrap_or_default();
         body.push_str(&format!(
-            "<tr><td data-l=\"Lane\"><code>{}</code>{}</td><td data-l=\"Age\">{} h</td><td data-l=\"Ahead\">{}</td><td data-l=\"Behind\">{}</td><td data-l=\"+Lines\">+{}</td><td data-l=\"Duties\">{}</td><td data-l=\"Cases\" title=\"{}\">{}</td><td data-l=\"Verdict\" title=\"{}\">{}{}</td></tr>",
+            "<tr><td data-l=\"Branch\"><code>{}</code>{}</td><td data-l=\"Age\">{} h</td><td data-l=\"Ahead\">{}</td><td data-l=\"Behind\">{}</td><td data-l=\"+Lines\">+{}</td><td data-l=\"Duties\">{}</td><td data-l=\"Cases\" title=\"{}\">{}</td><td data-l=\"Verdict\" title=\"{}\">{}{}</td></tr>",
             esc(&lane),
             if tip.is_empty() || tip == "UNKNOWN" { String::new() } else { format!(" <span class=\"sub\">{}</span>", esc(&tip)) },
             esc(&txt(&l["age_hours"])), esc(&ahead), esc(&txt(&l["behind_main"])), esc(&txt(&l["insertions"])),
@@ -6051,15 +4867,15 @@ fn abandoned_lanes_html(census: &Value) -> String {
     let doc_n = census["lanes_n"].as_u64().map(|n| n as usize).unwrap_or(lanes.len());
     let drawn = lanes.len().min(CENSUS_LANES_DRAW_MAX);
     let tail = if doc_n > drawn {
-        format!("<p class=\"sub\">…and {} more lanes (the whole census reads ?format=json).</p>", doc_n - drawn)
+        format!("<p class=\"sub\">…and {} more branches (the whole census reads ?format=json).</p>", doc_n - drawn)
     } else {
         String::new()
     };
-    format!("<h2>Abandoned lanes <small>{}</small></h2>{verdict_line}{meta}<div class=\"scroll\"><table><tr><th>Lane</th><th>Age</th><th>Ahead</th><th>Behind</th><th>+Lines</th><th>Duties</th><th>Cases</th><th>Verdict</th></tr>{body}</table></div>{tail}",
+    format!("<h2>Unlanded branches <small>{}</small></h2>{verdict_line}{meta}<div class=\"scroll\"><table><tr><th>Branch</th><th>Age</th><th>Ahead</th><th>Behind</th><th>+Lines</th><th>Duties</th><th>Cases</th><th>Verdict</th></tr>{body}</table></div>{tail}",
         esc(&head))
 }
 
-/// The fact at a two-level path of the reading ("/built/queue"); absent reads Null.
+/// The fact at a two-level path of the reading ("/built/census"); absent reads Null.
 fn fact(data: &PageData, top: &str, path: &str) -> Value {
     data.facts.get(top).and_then(|v| if path.is_empty() { Some(v) } else { v.pointer(path) }).cloned().unwrap_or(Value::Null)
 }
@@ -6068,7 +4884,7 @@ fn fact(data: &PageData, top: &str, path: &str) -> Value {
 /// (crate::activity_page::draw).
 #[cfg(test)]
 pub(crate) fn draw(data: &PageData) -> String {
-    [readings_html, gates_html, queue_html, crate::activity_page::landed_html, lanes_html].iter().map(|section| section(data)).collect()
+    [readings_html, gates_html, crate::activity_page::landed_html, lanes_html].iter().map(|section| section(data)).collect()
 }
 
 /// The Readings tab: one line per reading of the estate, or UNKNOWN and why.
@@ -6078,6 +4894,7 @@ pub(crate) fn readings_html(data: &PageData) -> String {
     let p = |path: &str| f.pointer(path).cloned().unwrap_or(Value::Null);
     let live = p("/live");
     let mut rows = String::new();
+    rows.push_str(&line("carry", &p("/carry"), crate::console_board_g10::draw_carry_summary));
     rows.push_str(&line("main", &p("/main"), |m| format!("{} ({})", txt(&m["sha"]), txt(&m["basis"]))));
     rows.push_str(&line("front", &live["front"], |x| format!("{} pid {} release {} up {} s, RssAnon {} kB, slope 10 min {} 60 min {} MB/min, cgroup {} B",
         txt(&x["active"]), txt(&x["pid"]), txt(&x["release"]), txt(&x["uptime_s"]), txt(&x["rss_anon_kb"]), txt(&x["rss_slope_mb_min"]["m10"]["n"]),
@@ -6105,8 +4922,8 @@ pub(crate) fn readings_html(data: &PageData) -> String {
     rows.push_str(&line("CLI verbs not served", &live["unanswered"], |x| format!("10 min {} / 60 min {}; top {}",
         txt(&x["windows"]["m10"]["verbs"]), txt(&x["windows"]["m60"]["verbs"]), top_pairs(&x["windows"]["m60"]["verbs_by_event"]))));
     rows.push_str(&line("python in fleet units", &live["python"], |x| format!("{} {}; enabled python units {}", txt(&x["n"]), x["by_unit"], txt(&x["units_enabled_python"]["n"]))));
-    rows.push_str(&line("open fleet tasks", &live["open_tasks"], |x| format!("v01:pre/pre-0.1 {} (post-0.1 {}, fleet {}, all projects {})",
-        txt(&x["fleet"]["pre01_open"]), txt(&x["fleet"]["post01_open"]), txt(&x["fleet"]["open"]), txt(&x["n"]))));
+    rows.push_str(&line("open fleet tasks", &live["open_tasks"], |x| format!("fleet {}, no owner {}, all projects {}",
+        txt(&x["fleet"]["open"]), txt(&x["fleet"]["no_owner"]), txt(&x["n"]))));
     rows.push_str(&line("hub", &live["hub"], |x| format!("load {}/{}/{}; app.slice cpu {}% memory {}%", txt(&x["load1"]), txt(&x["load5"]), txt(&x["load15"]),
         txt(&x["app_cpu_some_avg10"]), txt(&x["app_memory_some_avg10"]))));
     rows.push_str(&line("seats", &p("/seats"), |x| format!("{} by state {}; lanes {}/{}", txt(&x["n"]), x["by_state"], txt(&x["lanes_used_sum"]), txt(&x["lanes_cap_sum"]))));
@@ -6129,13 +4946,13 @@ pub(crate) fn readings_html(data: &PageData) -> String {
         }
         out
     }));
-    rows.push_str(&line("land", &p("/land/tickets"), |x| format!("{} tickets; recent lands {}", txt(&x["n"]), txt(&f["land"]["recent_lands"]["n"]))));
+    rows.push_str(&line("land", &p("/land/lands"), |x| format!("{} on main in the last hour, {} in 24 h", txt(&x["n_1h"]), txt(&x["n_24h"]))));
     if let Some(gate) = f["gates"]["rows"].as_array().and_then(|gs| gs.iter().find(|g| g["gate"] == 5)) {
         for leg in gate["readings"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|r| r["leg"] == true || s(r, "label").starts_with("gate part prices") || s(r, "label").starts_with("land-call-to-main p50 per main move"))
+            .filter(|r| r["leg"] == true || s(r, "label").starts_with("land-call-to-main p50 per change"))
         {
             let grade = match (leg["leg"] == true, leg["ok"].as_bool()) {
                 (false, _) => "INFO",
@@ -6147,38 +4964,10 @@ pub(crate) fn readings_html(data: &PageData) -> String {
             rows.push_str(&line(s(leg, "label"), leg, |_| format!("{grade}: {value} ({})", s(leg, "bar"))));
         }
     }
-    rows.push_str(&line("staging", &p("/staging"), |x| {
-        let mut out = format!("{}: {}", txt(&x["status"]), txt(&x["why"]));
-        if let Some(set) = x.pointer("/receipt/set/verdicts").and_then(Value::as_object) {
-            if !set.is_empty() {
-                let mut vs: Vec<String> = set.iter().take(8).map(|(f, v)| format!("{f}={}", txt(v))).collect();
-                if set.len() > 8 {
-                    vs.push(format!("+{} more", set.len() - 8));
-                }
-                out.push_str(&format!("; set {}", vs.join(", ")));
-            }
-        }
-        if let Some(vm) = x.pointer("/receipt/vs_main").filter(|v| v.is_object()) {
-            let tree = |k: &str| clip(&txt(&vm[k]), 12);
-            out.push_str(&match (vm["main_tree"].is_null(), vm["matches_main"].as_bool()) {
-                (true, _) => format!("; receipt tree {}; main's tree unread", tree("receipt_tree")),
-                (false, Some(true)) => format!("; receipt ran main's exact tree ({})", tree("main_tree")),
-                (false, _) => format!("; receipt ran tree {}, NOT main's tree {}: it proves that older tree", tree("receipt_tree"), tree("main_tree")),
-            });
-        }
-        out
-    }));
     rows.push_str(&line("console pass", &p("/console_pass"), |x| {
         format!("{} (release {}, {}, {} pages, {} findings, {} majors_open)",
             txt(&x["verdict"]), clip(&txt(&x["release"]), 12), txt(&x["date"]),
             txt(&x["pages"]), txt(&x["findings"]), txt(&x["majors_open"]))
-    }));
-    rows.push_str(&line("resident", &p("/resident"), |x| {
-        let table = format!("table {} {}", txt(&x["state"]), s(x, "why"));
-        match x.get("pending") {
-            Some(pending) => format!("follower {}; {table}", txt(pending)),
-            None => table,
-        }
     }));
     let git_v = p("/git");
     rows.push_str(&line("instrument", &p("/instrument"), |x| {
@@ -6195,19 +4984,9 @@ pub(crate) fn readings_html(data: &PageData) -> String {
         }
         out
     }));
-    rows.push_str(&line("built: land queue", &p("/built/queue"), |x| format!("{} waiting of {}, {} unproven, +{}/-{} lines; priority submitted p0 {} / driver-effective p0 {}; {} waiting a changed-base recheck", txt(&x["waiting_n"]), txt(&x["n"]), txt(&x["unproven_n"]), txt(&x["lines_added"]), txt(&x["lines_removed"]), txt(&x["submitted_p0_n"]), txt(&x["driven_p0_n"]), txt(&x["recheck_n"]))));
-    rows.push_str(&line("settings owed", &p("/settings_debt/owed"), |x| txt(&x["n"])));
-    rows.push_str(&line("default-off overdue", &p("/settings_debt/default_off_overdue"), |x| format!("{} of {}", txt(&x["n"]), txt(&x["total"]))));
-    rows.push_str(&line("agreed, not landed", &p("/built/agreed"), |x| {
-        let mut out = format!("{} agreed tips with no land ticket for {} h or more", txt(&x["n"]), txt(&x["after_h"]));
-        if x["oldest"].is_object() {
-            let o = &x["oldest"];
-            out.push_str(&format!("; oldest {} h: {} ({})", txt(&o["age_h"]), txt(&o["lane"]), txt(&o["author"])));
-        }
-        out.push_str(&format!("; read {} s ago", txt(&x["age_s"])));
-        out
-    }));
-    rows.push_str(&line("built: owed census", &p("/built/census"), |x| format!("no live count; the last cache said {} abandoned lanes; stale vs main {}; {}", txt(&x["n"]), txt(&x["stale_vs_main"]), txt(&x["producer"]))));
+    rows.push_str(&line("settings owed", &p("/settings_debt/owed"), |x| format!("{} (tree {})", txt(&x["n"]), txt(&x["tree"]))));
+    rows.push_str(&line("default-off overdue", &p("/settings_debt/default_off_overdue"), |x| format!("{} of {} (tree {})", txt(&x["n"]), txt(&x["total"]), txt(&x["tree"]))));
+    rows.push_str(&line("built: owed census", &p("/built/census"), |x| format!("{} abandoned lanes; stale vs main {}; {}", txt(&x["n"]), txt(&x["stale_vs_main"]), txt(&x["producer"]))));
     rows.push_str(&line("reboot acceptance", &p("/reboot_acceptance"), |x| {
         format!("{} ({}, {} passed, {} failed, release {}, {})",
             txt(&x["verdict"]), txt(&x["mode"]), txt(&x["passed"]), txt(&x["failed"]),
@@ -6297,21 +5076,7 @@ pub(crate) fn gates_html(data: &PageData) -> String {
     format!("<h2>Release gates</h2><p>{}</p>{gates}", esc(&release))
 }
 
-/// The Land queue tab: the land's own numbers and the tips that wait, what to look at before a build is routed.
-pub(crate) fn queue_html(data: &PageData) -> String {
-    let mut queue = fact(data, "built", "/queue");
-    let waiting: Vec<Value> = queue.get("items").and_then(Value::as_array).into_iter().flatten()
-        .filter(|x| x.get("on_main").and_then(Value::as_bool) != Some(true))
-        .take(crate::activity_page::QUEUE_ROWS_MAX).cloned().collect();
-    if let Some(facts) = queue.as_object_mut() {
-        facts.insert("rows".into(), Value::Array(waiting));
-    }
-    let flow = fact(data, "land_flow", "");
-    format!("<p>{}</p>{}{}", crate::render::esc(BUILT_GUIDANCE), crate::activity_page::queue_table(&queue),
-        crate::land_flow::draw(&flow, &owner_badge(&flow)))
-}
-
-/// The Lanes tab: the owed census's abandoned lanes, or that it names none.
+/// The Unlanded tab: the owed census's abandoned lanes, or that it names none.
 pub(crate) fn lanes_html(data: &PageData) -> String {
     let census = fact(data, "built", "/census");
     let drawn = abandoned_lanes_html(&census);
@@ -6319,10 +5084,10 @@ pub(crate) fn lanes_html(data: &PageData) -> String {
         return drawn;
     }
     let said = match (why_of(&census), census.get("n").and_then(Value::as_u64)) {
-        (None, Some(0)) => "<p class=\"sub\">None: every lane is on main or still held.</p>".to_owned(),
+        (None, Some(0)) => "<p class=\"sub\">None left behind: every branch is on main, or someone is still working on it.</p>".to_owned(),
         (why, _) => format!("<p class=\"notice warn\">UNKNOWN: {}</p>", crate::render::esc(&why.unwrap_or_else(|| "the owed census names no lanes".into()))),
     };
-    format!("<h2>Lanes</h2>{said}")
+    format!("<h2>Unlanded branches</h2>{said}")
 }
 
 #[cfg(test)]
@@ -6345,13 +5110,17 @@ mod reboot_acceptance_tests {
         let g = root.join("global");
         let journal = root.join("journal");
         let ps = root.join("proc/self");
-        put(&g.join(CONFIG_FILE), &json!({"journal": journal, "land": root.join("land")}).to_string());
+        put(&g.join(CONFIG_FILE), &json!({"journal": journal}).to_string());
         put(&ps.join("stat"), "4242 (fleetd) S 1 4242");
         put(&ps.join("status"), "Name:\tfleetd\nRssAnon:\t 2048 kB\n");
         std::os::unix::fs::symlink(format!("/x/artifacts/fleet/runtime/releases/{live_release}/bin/fleetd"), ps.join("exe")).unwrap();
         if let Some(b) = boot_epoch {
             put(&root.join("proc/stat"), &format!("cpu 0 0 0 0\nbtime {b}\n"));
         }
+        put(&root.join("proc/sys/kernel/random/boot_id"), "boot-1\n");
+        put(&root.join("etc/machine-id"), "machine-1\n");
+        put(&ps.join("cgroup"), "0::/user.slice/a-server.service\n");
+        put(&root.join("etc/systemd/user/a-server.service"), &format!("[Service]\nExecStart=/x/releases/{live_release}/bin/fleetd\n"));
         put(
             &journal.join("gates-seed.json"),
             &json!({
@@ -6380,7 +5149,6 @@ mod reboot_acceptance_tests {
             proc_self: ps,
             cgroup_root: root.join("cg"),
             home: Some(root.join("home")),
-            state_home: None,
         }
     }
 
@@ -6439,6 +5207,81 @@ mod reboot_acceptance_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// What the boot pass of `release` records on the machine of `src` as it stands.
+    fn booted(src: &ConsoleSources, release: &str) -> Value {
+        json!(fleetd_seats::bootproof::Booted::here(&src.global, &src.proc_root, Some(release.to_owned())))
+    }
+
+    /// The seats answered: that proves a reboot of this machine only for the boot it is in, with the boot setup it has now.
+    /// A release that took over since is fleet's change, which the release's own boot in a virtual machine answers for.
+    #[test]
+    fn gate10_receipt_stands_only_for_the_boot_machine_and_boot_setup_that_brought_the_seats_back() {
+        let root = tmp("booted");
+        let now = now_s();
+        let (live, before) = ("b".repeat(40), "a".repeat(40));
+        let src = plant_gate10(&root, &live, Some(now as i64 - 3600));
+        let (global, proc_root) = (src.global.clone(), src.proc_root.clone());
+        let set = |on: bool| put(&global.join("settings.json"), &json!({"seats.seat_wake": on}).to_string());
+        set(true);
+        let good = booted(&src, &live);
+        let earlier = booted(&src, &before);
+        let board = ConsoleBoard::new(src, false);
+        let read = |booted: &Value| {
+            put(
+                &global.join(REBOOT_ACCEPTANCE_REL_PATH),
+                &json!({"schema_version": 1, "ts_utc": iso(now - 60.0), "ok": true, "mode": "observe", "release_sha": live, "booted": booted,
+                    "passed": 1, "failed": 0, "checks": [{"status": "PASS", "ok": true, "message": "seat-a name: ok"}]})
+                .to_string(),
+            );
+            gate10_reading(&Value::Object(board.read_at(&ok_health(), None, now, true).facts)).clone()
+        };
+        let stale = |booted: &Value, why: &str| {
+            let r = read(booted);
+            assert_eq!((&r["verdict"], &r["ok"]), (&json!("STALE"), &json!(false)), "{why}: {r}");
+            assert!(r["why"].as_str().unwrap().contains(why), "{why}: {r}");
+        };
+        assert_eq!(read(&good)["verdict"], json!("PASS"));
+        stale(&Value::Null, "does not record what the machine booted with");
+        // The machine booted the release before, and the live one took over since: the reading names the one it booted.
+        let r = read(&earlier);
+        assert!(r["verdict"] == json!("PASS") && r["value"].as_str().unwrap().contains("into release aaaaaaaaaaaa"), "{r}");
+        put(&proc_root.with_file_name("etc").join("systemd/user/a-server.service.d/50.conf"), "[Service]\nExecStart=\n");
+        stale(&good, "the unit that starts the server");
+        std::fs::remove_dir_all(proc_root.with_file_name("etc").join("systemd/user/a-server.service.d")).unwrap();
+        set(false);
+        stale(&good, "seats.seat_wake");
+        set(true);
+        put(&proc_root.with_file_name("etc").join("machine-id"), "machine-2\n");
+        stale(&good, "this machine's");
+        put(&proc_root.with_file_name("etc").join("machine-id"), "machine-1\n");
+        put(&proc_root.join("sys/kernel/random/boot_id"), "boot-2\n");
+        stale(&good, "this boot");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The real proof's age is told from day 7 on and holds nothing before day 30; it counts from the restart, so a run of the
+    /// check today does not make an old restart new.
+    #[test]
+    fn gate10_tells_the_real_proofs_age_from_day_seven_and_a_later_run_on_the_same_boot_renews_nothing() {
+        let live = "b".repeat(40);
+        let now = now_s();
+        for (days, verdict, says) in [(6.0, "PASS", ""), (7.5, "PASS", "last proved a restart 7 days ago"), (31.0, "STALE", "last proven restart is 31 days ago")] {
+            let root = tmp("real-proof-age");
+            let src = plant_gate10(&root, &live, Some((now - days * 86400.0 - 60.0) as i64));
+            put(
+                &src.global.join(REBOOT_ACCEPTANCE_REL_PATH),
+                &json!({"schema_version": 1, "ts_utc": iso(now - 60.0), "ok": true, "mode": "observe", "release_sha": live, "booted": booted(&src, &live),
+                    "passed": 1, "failed": 0, "checks": [{"status": "PASS", "ok": true, "message": "seat-a name: ok"}]})
+                .to_string(),
+            );
+            let r = gate10_reading(&Value::Object(ConsoleBoard::new(src, false).read_at(&ok_health(), None, now, true).facts)).clone();
+            assert_eq!((&r["verdict"], &r["ok"]), (&json!(verdict), &json!(verdict == "PASS")), "{days} days: {r}");
+            let value = r["value"].as_str().unwrap();
+            assert!(value.contains(says) && value.contains("only a real restart shows") == (days == 7.5), "{days} days: {r}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
     #[test]
     fn gate10_passing_receipt_grades_pass_and_renders_html() {
         let root = tmp("pass");
@@ -6456,6 +5299,7 @@ mod reboot_acceptance_tests {
                 "timeout_s": 1200,
                 "elapsed_s": 18,
                 "release_sha": rel,
+                "booted": booted(&src, rel),
                 "seats": 2,
                 "passed": 10,
                 "failed": 0,
@@ -6560,18 +5404,17 @@ mod reboot_acceptance_tests {
         );
         let d_rel = Value::Object(board.read_at(&ok_health(), None, now, true).facts);
         let r_rel = gate10_reading(&d_rel);
-        assert_eq!(r_rel["ok"], json!(false), "release mismatch must be STALE: {r_rel}");
-        assert_eq!(r_rel["verdict"], json!("STALE"), "{r_rel}");
+        assert_eq!(r_rel["verdict"], json!("STALE"), "it records no boot: {r_rel}");
         assert_eq!(r_rel["stale_vs_live"], json!(true), "{r_rel}");
 
-        // Stale: older than max age (8 days) even without boot/release mismatch -> STALE (ok: false).
+        // Stale: older than max age (31 days) even without boot/release mismatch -> STALE (ok: false).
         let root_age = tmp("stale-age");
         let src_age = plant_gate10(&root_age, rel, None);
         put(
             &src_age.global.join(REBOOT_ACCEPTANCE_REL_PATH),
             &json!({
                 "schema_version": 1,
-                "ts_utc": iso(now - 8.0 * 86400.0),
+                "ts_utc": iso(now - 31.0 * 86400.0),
                 "ok": true,
                 "mode": "observe",
                 "timeout_s": 1200,
@@ -6677,7 +5520,7 @@ mod ledger_check_tests {
         let g = root.join("global");
         let journal = root.join("journal");
         let ps = root.join("proc/self");
-        put(&g.join(CONFIG_FILE), &json!({"journal": journal, "land": root.join("land")}).to_string());
+        put(&g.join(CONFIG_FILE), &json!({"journal": journal}).to_string());
         put(&ps.join("stat"), "4242 (fleetd) S 1 4242");
         put(&ps.join("status"), "Name:\tfleetd\nRssAnon:\t 2048 kB\n");
         std::os::unix::fs::symlink("/x/artifacts/fleet/runtime/releases/abc123def456/bin/fleetd", ps.join("exe")).unwrap();
@@ -6710,7 +5553,6 @@ mod ledger_check_tests {
             proc_self: ps,
             cgroup_root: root.join("cg"),
             home: Some(root.join("home")),
-            state_home: None,
         }
     }
 
@@ -6883,7 +5725,7 @@ mod tests {
 
     fn sources(root: &Path) -> ConsoleSources {
         ConsoleSources { global: root.join("global"), proc_root: root.join("proc"), proc_self: root.join("proc/self"),
-            cgroup_root: root.join("cg"), home: Some(root.join("home")), state_home: None }
+            cgroup_root: root.join("cg"), home: Some(root.join("home")) }
     }
 
     fn test_board(root: &Path) -> ConsoleBoard {
@@ -6927,7 +5769,7 @@ mod tests {
         let g = root.join("global");
         let journal = root.join("journal");
         let m = mgr();
-        put(&g.join(CONFIG_FILE), &json!({"repo": repo, "journal": journal, "goal": "goal/11", "land": root.join("land"),
+        put(&g.join(CONFIG_FILE), &json!({"repo": repo, "journal": journal, "goal": "goal/11",
             "verdicts": root.join("rescue-verdicts.tsv")}).to_string());
         let ps = root.join("proc/self");
         put(&ps.join("stat"), "4242 (fleetd) S 1 4242");
@@ -6956,22 +5798,10 @@ mod tests {
         put(&g.join(".state/rulehost/seat-facts.json"), &json!({"at": now - 30.0, "seats": {
             "a": {"family": "anthropic", "live": "Listening", "lanes_cap": 8, "lanes_used": 2},
             "b": {"family": "codex", "live": "Unknown", "lanes_cap": 4, "lanes_used": null}}}).to_string());
-        let tick = fleetd_infra::time::UtcTimestamp::from_unix_parts(now as i64 - 60, 0).unwrap().format_utc_seconds().replace('Z', "+00:00");
-        put(&g.join("current-resident-follow/table.json"), &json!({"schema": "current-resident-table/1", "tick": tick,
-            "serving": {"commit": c2}, "candidate": {"commit": lane, "verdict": "refused"}}).to_string());
-        let land = root.join("land");
-        let ns = ((now - 600.0) * 1e9) as u64;
-        put(&land.join(format!("tickets/{ns}-999999-1")), &format!("tip {lane}\ndest https://example.invalid/r\nmsg lane work\n"));
-        put(&land.join("results/r1"), "land: RESULT pushed abc1234 ok\n");
-        put(&land.join("results/r2"), "land: RESULT red abc1235\n");
-        let iso_ago = |ago: f64| fleetd_infra::time::UtcTimestamp::from_unix_parts((now - ago) as i64, 0).unwrap().format_utc_seconds();
-        put(&land.join("land_runs.jsonl"), &format!("{}\n{}\n", json!({"ts": iso_ago(60.0), "outcome": "pushed"}), json!({"ts": iso_ago(7200.0), "outcome": "red"})));
         put(&journal.join("gates-seed.json"), &json!({"source": "table.md", "measured": "12-07", "base_main": "abc", "gates": [
             {"gate": 1, "name": "hub usable", "verdict": "PARTIAL", "measured": "m", "items": 2, "a_main": 1, "a_lanes": 15, "b": 3, "c": 1, "unclassified": 0,
              "tips": [{"item": 1, "tip": &c1[..10], "lines": 10, "owner": "o"}, {"item": 2, "tip": &lane[..10], "lines": 5, "owner": "o"}]},
             {"gate": 2, "name": "nothing dies at scale", "verdict": "FAIL", "measured": "m", "items": 1, "a_main": 0, "a_lanes": 0, "b": 0, "c": 0, "unclassified": 0, "tips": []}]}).to_string());
-        put(&journal.join("staging/job_1/staging-current.json"), &json!({"verdict": "PASS", "tree_sha": "t", "fab_job": "job_1", "runs": []}).to_string());
-        put(&journal.join("staging/job_1/staging-prior.json"), &json!({"verdict": "FAIL", "runs": [{"verdict": "FAIL", "failed_at": "timers"}], "why": "rc 1"}).to_string());
         put(&journal.join("current-census.json"), &json!({"schema": "current-board-census/1", "ok": true, "main_sha": c1, "finished_epoch": now - 3600.0,
             "base_sha": "b".repeat(40), "took_s": 149.5,
             "min_age_hours": 12.0,
@@ -7001,7 +5831,7 @@ mod tests {
         let seen = std::sync::atomic::AtomicBool::new(false);
         let root = tmp("gate5");
         let journal = root.join("journal");
-        put(&root.join("global").join(CONFIG_FILE), &json!({"journal":journal, "land":root.join("land")}).to_string());
+        put(&root.join("global").join(CONFIG_FILE), &json!({"journal":journal}).to_string());
         put(&journal.join("gates-seed.json"), &json!({"gates":[{"gate":5, "name":"land keeps main green"}]}).to_string());
         let main = main.to_owned();
         let op: LocalOp = Arc::new(move |name, req| {
@@ -7013,8 +5843,8 @@ mod tests {
                     assert!(!seen.swap(true, std::sync::atomic::Ordering::Relaxed), "second stack draw");
                     let mut lines = vec![
                         "3 land    OK         land [read 2s ago]".into(),
-                        "    ok         gate part prices                 13 part(s) compared, none over the bar  (bar < 1.5 x main's last green gates on the same node)".into(),
-                        "    ok         settings owed                    0 owed  (bar 0 owed)".into(),
+                        "    ok         ask to main, half of 24h         2.3m  (bar < 5m)".into(),
+                        "    ok         settings owed                    0 owed (tree origin/main 0000000000)  (bar 0 owed)".into(),
                         "6 work    BROKEN     work [read 2s ago]".into(),
                     ];
                     lines.extend_from_slice(&work);
@@ -7033,23 +5863,52 @@ mod tests {
     fn settings_debt_uses_the_same_stack_draw_and_never_invents_zero() {
         let page = |items: &[&str]| gate5_with_work("main UNKNOWN", Value::Null, items);
         let measured = page(&[
-            "broken settings owed 541 owed  (bar 0 owed)",
-            "broken default-off switches 118 of 220 overdue: example (main)  (bar 0 overdue)",
+            "broken settings owed 541 owed (tree origin/main 780bab6f7d)  (bar 0 owed)",
+            "broken default-off switches 118 of 220 overdue: example (main, tree release ed1cb6e14f (this binary's baked catalogs))  (bar 0 overdue)",
         ]);
         let debt = &measured.facts["settings_debt"];
         assert_eq!(debt["owed"]["n"], 541);
+        assert_eq!(debt["owed"]["tree"], "origin/main 780bab6f7d");
         assert_eq!(debt["default_off_overdue"]["n"], 118);
+        assert_eq!(debt["default_off_overdue"]["tree"], "release ed1cb6e14f (this binary's baked catalogs)");
         let html = draw(&measured);
-        assert!(html.contains("settings owed</th><td data-l=\"settings owed\">541"));
-        assert!(html.contains("default-off overdue</th><td data-l=\"default-off overdue\">118 of 220"));
-        let zero = page(&["ok settings owed 0 owed", "ok default-off switches 220 switches, none overdue (main)"]);
+        assert!(html.contains("settings owed</th><td data-l=\"settings owed\">541 (tree origin/main 780bab6f7d)"));
+        assert!(html.contains("default-off overdue</th><td data-l=\"default-off overdue\">118 of 220 (tree release ed1cb6e14f (this binary&#39;s baked catalogs))"));
+        let zero = page(&[
+            "ok settings owed 0 owed (tree origin/main 780bab6f7d)",
+            "ok default-off switches 220 switches, none overdue (main; tree release ed1cb6e14f (this binary's baked catalogs))",
+        ]);
         for key in ["owed", "default_off_overdue"] {
             assert_eq!(zero.facts["settings_debt"][key]["n"], 0);
+            assert!(!zero.facts["settings_debt"][key]["tree"].is_null(), "{key} lost its tree");
         }
+        // The tooth BOTH WAYS: a count that stops naming its tree is UNKNOWN, never a treeless number beside another
+        // tree's. Each page stops ONE leg naming its tree, which is the case the old board passed silently; the other
+        // leg on the same page still names its own, so the page cannot pass by carrying one tree for both.
+        for (items, treeless) in [
+            (["broken settings owed 541 owed  (bar 0 owed)",
+              "broken default-off switches 118 of 220 overdue: example (main, tree release ed1cb6e14f (this binary's baked catalogs))  (bar 0 overdue)"],
+             "owed"),
+            (["broken settings owed 541 owed (tree origin/main 780bab6f7d)  (bar 0 owed)",
+              "broken default-off switches 118 of 220 overdue: example (main)  (bar 0 overdue)"],
+             "default_off_overdue"),
+            (["ok settings owed 0 owed  (bar 0 owed)",
+              "ok default-off switches 220 switches, none overdue (main; tree release ed1cb6e14f (this binary's baked catalogs))"],
+             "owed"),
+            (["ok settings owed 0 owed (tree origin/main 780bab6f7d)",
+              "ok default-off switches 220 switches, none overdue (main)"],
+             "default_off_overdue"),
+        ] {
+            let page = page(&items);
+            let item = &page.facts["settings_debt"][treeless];
+            assert!(is_unknown(item) && item["why"].as_str().is_some_and(|w| w.contains("read no tree")), "{treeless}: {item}");
+            let other = if treeless == "owed" { "default_off_overdue" } else { "owed" };
+            assert!(!is_unknown(&page.facts["settings_debt"][other]), "{other} went UNKNOWN with {treeless} treeless");
+        }
+        // A reading that is not a number is UNKNOWN with its why, never a number the board invented.
         for bad in [
             page(&[]),
-            page(&["ok settings owed +0 owed", "broken default-off switches 8 of 2 overdue: example"]),
-            page(&["broken settings owed 0 owed extra", "ok default-off switches unknown switches, none overdue (main)"]),
+            page(&["ok settings owed +0 owed (tree origin/main 780bab6f7d)", "broken default-off switches 8 of 2 overdue: example (main, tree release ed1cb6e14f (this binary's baked catalogs))"]),
             page(&["unmeasured settings owed 0 owed", "unmeasured default-off switches no census"]),
         ] {
             for key in ["owed", "default_off_overdue"] {
@@ -7065,20 +5924,44 @@ mod tests {
         rows.iter().find(|r| s(r, "label").starts_with(prefix)).unwrap_or_else(|| panic!("missing {prefix}: {rows:?}"))
     }
 
+    /// Gate 5's proof leg each way: never ran is red, a paged red is ok, a green older than the bar is red.
     #[test]
-    fn gate5_main_respects_keeper_freshness() {
+    fn gate5_served_release_needs_a_fresh_green_proof_or_a_paged_red() {
+        let root = tmp("gate5-proof");
+        let src = sources(&root);
+        let release = "a".repeat(40);
+        let estate = root.join("estate");
+        let settings = json!({"release.follow.estate_root": estate});
+        let now = 1_000_000.0;
+        let leg = |rows: &[(&str, f64)]| {
+            let body: String = rows.iter().map(|(end, age_h)| format!("{}\n", json!({"release": release, "at": now - age_h * 3600.0, "end": end}))).collect();
+            put(&estate.join("release-proof.jsonl"), &body);
+            let mut r = Map::new();
+            r.insert("release_proof".into(), read_release_proof(&src, settings.as_object(), Some(&release), now));
+            gate_readings(5, &r).into_iter().find(|x| s(x, "label").starts_with("staging proof of the served release")).expect("the proof leg")
+        };
+        for (rows, ok) in [(&[][..], false), (&[("red", 1.0)][..], false), (&[("red", 1.0), ("paged", 0.9)][..], true),
+                           (&[("pass", 25.0)][..], true), (&[("pass", 27.0)][..], false), (&[("none", 1.0)][..], false)] {
+            let got = leg(rows);
+            assert_eq!(got["ok"], ok, "{rows:?}: {got}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gate5_main_respects_the_watchs_freshness() {
         for (head, value, ok) in [
-            ("main green at abc123 (keeper verdict 9m old)", json!("GREEN"), json!(true)),
+            ("main green at abc123", json!("GREEN"), json!(true)),
             // fleet q main while the keeper judges a newer main and its last completed judgment is green and fresh.
             ("main green at abc123def456 (judging 0123456789ab, 5 min)", json!("GREEN"), json!(true)),
             ("main RED since 10:00 (2 min), first red verdict at abc123", json!("RED"), json!(false)),
-            ("main UNKNOWN (stale keeper verdict)", Value::Null, Value::Null),
+            ("main UNKNOWN (the watch has not looked for 9 min)", Value::Null, Value::Null),
         ] {
             let page = gate5_page(head, Value::Null);
             let r = gate5_leg(&page, "main now");
             assert_eq!(r["value"], value);
             assert_eq!(r["ok"], ok);
-            assert!(draw(&page).contains(if value.is_null() { "stale keeper verdict" } else { value.as_str().unwrap() }));
+            assert!(draw(&page).contains(if value.is_null() { "the watch has not looked for 9 min" } else { value.as_str().unwrap() }));
         }
     }
 
@@ -7091,7 +5974,7 @@ mod tests {
             assert!(!queried.swap(true, std::sync::atomic::Ordering::Relaxed), "q main queried twice");
             Ok(json!({"rc":0,"lines":lines}))
         });
-        let rows = keeper_readings(Some(&op), settings.as_object(), now_s());
+        let rows = main_readings(Some(&op), settings.as_object(), now_s());
         assert_eq!(rows[0]["ok"], true);
         rows.as_array().unwrap().iter().find(|r| s(r, "label").starts_with("main red minutes")).expect("missing red budget").clone()
     }
@@ -7140,14 +6023,14 @@ mod tests {
     fn gate5_land_call_is_not_commit_latency() {
         let page = gate5_page("main UNKNOWN: no verdict", json!({"hours":24.0, "unread_why":null,
             "land_call_to_main":{"p50_min":53.5,"samples":28}, "commit_to_main":{"p50_min":246.0,"samples":53}}));
-        // The q lands meter is shown, never graded: it times each main move from its train's oldest call.
-        let r = gate5_leg(&page, "land-call-to-main p50 per main move");
+        // The q lands meter is shown, never graded: it times each change from its call.
+        let r = gate5_leg(&page, "land-call-to-main p50 per change");
         assert_eq!(r["value"], 53.5);
         assert!(r["ok"].is_null() && r.get("leg").is_none(), "{r}");
         assert!(draw(&page).contains("53.5"));
-        // The leg is the stack's per-call p50; this page's stack names none, so it is UNKNOWN with the stack's why.
-        let leg = gate5_leg(&page, "land-call-to-main p50, 24 h, each pushed land call");
-        assert!(leg["ok"].is_null() && leg["leg"] == true && leg["bar_key"] == "stack.land.p50_max_min", "{leg}");
+        // The leg is the stack's own reading, each change from its ask.
+        let leg = gate5_leg(&page, "ask to main, half of 24h");
+        assert!(leg["ok"] == true && leg["value"] == "2.3m" && leg["leg"] == true && leg["bar_key"] == "stack.land.p50_max_min", "{leg}");
         assert!(gate5_leg(&page, "recovery p50")["ok"].is_null());
     }
 
@@ -7155,11 +6038,11 @@ mod tests {
     fn stack_reading_takes_the_item_line_never_its_source_line() {
         let page: Result<Vec<String>, String> = Ok(vec![
             "3 land    BROKEN     land [read 30s ago]".into(),
-            "    broken     land p50 24h                     92.9m land call to main (233 of 233 lands; the land record)  (bar < 60m)".into(),
-            "               from /state-root/.local/state/x-land/tickets and land_runs.jsonl".into(),
+            "    broken     ask to main, half of 24h         92.9m  (bar < 60m)".into(),
+            "               from /state-root/.local/state/x-land/log.jsonl".into(),
         ]);
-        let r = stack_reading(&page, "land", "land p50 24h", "land-call-to-main p50", "< 60m");
-        assert_eq!(r["value"], "92.9m land call to main (233 of 233 lands; the land record)", "{r}");
+        let r = stack_reading(&page, "land", "ask to main, half of 24h", "ask to main", "< 60m");
+        assert_eq!(r["value"], "92.9m", "{r}");
         assert_eq!(r["ok"], false, "{r}");
         assert!(!r.to_string().contains("/.local/state"), "{r}");
     }
@@ -7181,23 +6064,23 @@ mod tests {
         let op: LocalOp = Arc::new(|_, req| {
             if req["words"][1] == "main" {
                 return Ok(json!({"rc":1,"lines":["main green at abc123",
-                    "over 24h: red 41 min in 1 episode(s), unknown 0 min, covered 1440 of 1440 min"],"notes":["keeper refused"]}));
+                    "over 24h: red 41 min in 1 episode(s), unknown 0 min, covered 1440 of 1440 min"],"notes":["watch refused"]}));
             }
             let doc = json!({"hours":24, "land_call_to_main":{"p50_min":60.0,"samples":1},
                 "recovery":{"status":"ok","completed_episodes":4,"p50_min":30.0,"p90_min":120.01}});
             Ok(json!({"rc":0,"lines":[doc.to_string()]}))
         });
         let mut settings = Map::new();
-        let rows = keeper_readings(Some(&op), Some(&settings), now_s());
-        assert!(rows[0]["ok"].is_null() && rows[0]["why"] == "keeper refused");
-        assert!(rows[3]["ok"].is_null() && rows[3]["why"] == "keeper refused");
+        let rows = main_readings(Some(&op), Some(&settings), now_s());
+        assert!(rows[0]["ok"].is_null() && rows[0]["why"] == "watch refused");
+        assert!(rows[3]["ok"].is_null() && rows[3]["why"] == "watch refused");
         assert!(rows[1]["ok"].is_null(), "the q lands latency is information: {}", rows[1]);
         assert_eq!(rows[2]["ok"], false);
         settings.insert("goal.main.recovery_p90_min_max".into(), json!(120.01));
-        let raised = keeper_readings(Some(&op), Some(&settings), now_s());
+        let raised = main_readings(Some(&op), Some(&settings), now_s());
         assert_eq!(raised[2]["ok"], true);
         assert_eq!(raised[2]["bar_value"], json!([30.0, 120.01]));
-        let ungraded = keeper_readings(Some(&op), None, now_s());
+        let ungraded = main_readings(Some(&op), None, now_s());
         assert_eq!(ungraded[1]["value"], 60.0);
         assert!(ungraded[1]["ok"].is_null() && ungraded[2]["ok"].is_null());
     }
@@ -7217,7 +6100,7 @@ mod tests {
     /// PASSes, not an unread reading.
     #[test]
     fn gate5_zero_red_day_passes_when_the_window_was_judged_enough() {
-        let page = gate5_page("main green at abc123 (keeper verdict 9m old)", json!({"hours":24, "unread_why":null,
+        let page = gate5_page("main green at abc123", json!({"hours":24, "unread_why":null,
             "land_call_to_main":{"p50_min":26.4,"samples":55},
             "recovery":{"completed_episodes":0,"judged_lands":45,"newly_red_lands":0,"newly_red_pct":0.0,
                 "newly_red_share":0.0,"open_elapsed_min":null,"open_episodes":0,"p50_min":null,"p90_min":null,
@@ -7244,9 +6127,9 @@ mod tests {
         let mut missing = live.clone();
         missing["recovery"].as_object_mut().unwrap().remove("open_episodes");
         for (name, page) in [
-            ("open episode", gate5_page("main green at abc123 (keeper verdict 9m old)", open_ep)),
-            ("9 judged lands", gate5_page("main green at abc123 (keeper verdict 9m old)", few)),
-            ("missing open_episodes", gate5_page("main green at abc123 (keeper verdict 9m old)", missing)),
+            ("open episode", gate5_page("main green at abc123", open_ep)),
+            ("9 judged lands", gate5_page("main green at abc123", few)),
+            ("missing open_episodes", gate5_page("main green at abc123", missing)),
             ("red main", gate5_page("main RED since 10:00 (2 min), first red verdict at abc123", live.clone())),
         ] {
             let r = gate5_leg(&page, "recovery p50");
@@ -7258,7 +6141,7 @@ mod tests {
     fn every_field_group_reads_from_its_planted_source() {
         let root = tmp("fields");
         let now = now_s();
-        let (c1, c2, lane) = estate(&root, now);
+        let (c1, c2, _) = estate(&root, now);
         let board = test_board(&root);
         for i in 0..12 {
             note_rss(&board.rss, now - 660.0 + 60.0 * i as f64, 4242, 1024 + 1024 * i);
@@ -7309,9 +6192,9 @@ mod tests {
         let py = &d["live"]["python"];
         assert_eq!((py["n"].clone(), py["by_unit"].clone(), py["seat_call_scopes"].clone()), (json!(1), json!({"fleet-fabd.service": 1}), json!(1)), "{py}");
         assert_eq!(py["units_enabled_python"]["units"], json!(["fleet-x.service"]), "{py}");
-        // open tasks census: 1 fleet v01:pre, 1 fleet post-0.1, non-fleet excluded from fleet 0.1 leg.
+        // open tasks census: 2 fleet open rows (both owned), 1 non-fleet row counted only in the all-projects total.
         let ot = &d["live"]["open_tasks"];
-        assert_eq!((ot["n"].clone(), ot["fleet"]["pre01_open"].clone(), ot["fleet"]["post01_open"].clone()), (json!(3), json!(1), json!(1)), "{ot}");
+        assert_eq!((ot["n"].clone(), ot["fleet"]["open"].clone(), ot["fleet"]["no_owner"].clone(), ot["other_projects_open"].clone()), (json!(3), json!(2), json!(0), json!(1)), "{ot}");
         // hub load and pressure.
         let h = &d["live"]["hub"];
         assert_eq!((h["load5"].clone(), h["app_cpu_some_avg10"].clone(), h["app_cpu_some_avg300"].clone()), (json!(2.0), json!(1.5), json!(0.25)), "{h}");
@@ -7324,25 +6207,14 @@ mod tests {
         let g1 = &d["gates"]["rows"][0];
         assert_eq!((g1["a_lanes_left"].clone(), g1["a_landed_since_seed"].clone()), (json!(5), json!(10)), "{g1}");
         assert_eq!(d["gates"]["totals"]["a_lanes_left"], json!(5));
-        // land: tickets, verdict counts, recent lands, driver runs, first-parent lands.
-        assert_eq!(d["land"]["tickets"]["n"], json!(1));
-        assert_eq!(d["land"]["verdict_counts"]["counts"], json!({"pushed": 1, "red": 1}));
+        // land: recent lands, first-parent lands.
         assert_eq!(d["land"]["recent_lands"]["n"], json!(2), "{}", d["land"]["recent_lands"]);
         assert_eq!(d["land"]["recent_lands"]["items"][0]["subject"], json!("second land"));
-        assert_eq!((d["land"]["queue"]["runs"]["h1"].clone(), d["land"]["queue"]["lands"]["n_1h"].clone()), (json!({"pushed": 1}), json!(2)), "{}", d["land"]["queue"]);
-        assert_eq!(d["staging"]["status"], json!("red"));
-        assert!(d["staging"]["why"].as_str().unwrap().contains("reference staging receipt"), "{}", d["staging"]);
-        // resident: fresh tick, serving main.
-        assert_eq!((d["resident"]["state"].clone(), d["resident"]["serving_behind_main"].clone()), (json!("ok"), json!(0)), "{}", d["resident"]);
+        assert_eq!(d["land"]["lands"]["n_1h"], json!(2), "{}", d["land"]["lands"]);
         // instrument: rows against the manifest at main.
         let i = &d["instrument"];
         assert_eq!((i["agree"].clone(), i["rows_parsed"].clone(), i["manifest_total_rows"].clone(), i["per_duty_agree"].clone()), (json!(true), json!(3), json!(3), json!(true)), "{i}");
-        // built: the lane ticket waits with its lines measured; the census is an old main's.
-        let q = &d["built"]["queue"];
-        assert_eq!((q["waiting_n"].clone(), q["lines_added"].clone(), q["items"][0]["state"].clone()), (json!(1), json!(3), json!("queued")), "{q}");
-        assert_eq!(q["items"][0]["tip"], json!(lane));
-        // no receipt for the lane tip: unproven, on the item, the count and the board line.
-        assert_eq!((q["items"][0]["receipt"].clone(), q["unproven_n"].clone()), (json!("unproven"), json!(1)), "{q}");
+        // built: the census is an old main's.
         let c = &d["built"]["census"];
         assert_eq!((c["n"].clone(), c["stale_vs_main"].clone()), (json!(3), json!(true)), "{c}");
         assert_eq!(c["lanes"].as_array().unwrap().len(), 3, "{c}");
@@ -7363,24 +6235,17 @@ mod tests {
         // the HTML draws the same facts.
         let html = draw(&data);
         assert!(html.contains("host saturation") && !html.contains("PARTIAL") && html.contains(&c2), "{html}");
-        assert!(html.contains("1 waiting of 1, 1 unproven"), "{html}");
-        // The census's per-lane table under the land queue, and the staging row's receipt detail.
-        assert!(html.contains("Abandoned lanes"), "{html}");
+        // The census's per-lane table.
+        assert!(html.contains("Unlanded branches <small>"), "{html}");
         assert!(html.contains("lane/old-wallfront") && html.contains("lane/rescue-wallfront"), "{html}");
         assert!(html.contains("hotfix-a.json#0"), "{html}");
         assert!(html.contains("RESCUE"), "{html}");
         assert!(html.contains("cases still owed in all") && html.contains("census of main"), "{html}");
-        // The receipt file names are estate data; assembled so this file names no generation spelling.
-        let w3 = ["staging-ge", "n3.json"].concat();
-        let w5 = ["staging-ge", "n5.json"].concat();
-        assert!(html.contains(&format!("set {w3}=FAIL")) && html.contains(&format!("{w5}=PASS")), "{html}");
-        // The page's esc renders the apostrophe in "main's" as &#39;.
-        assert!(html.contains(&crate::render::esc("NOT main's tree")), "{html}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn the_board_draws_the_census_lanes_staging_detail_live_splits_and_instrument_residuals() {
+    fn the_board_draws_the_census_lanes_live_splits_and_instrument_residuals() {
         let page = |facts: Value| {
             let data = PageData { state: "ok".into(), sources: Vec::new(), facts: facts.as_object().cloned().unwrap() };
             draw(&data)
@@ -7404,11 +6269,6 @@ mod tests {
             "live": {"unanswered": {"windows": {
                 "m10": {"all": 3, "hooks": 2, "verbs": 1, "hooks_by_why": [["timeout", 2]], "verbs_by_event": [["fleet q stack", 1]]},
                 "m60": {"all": 5, "hooks": 4, "verbs": 1, "hooks_by_why": [["timeout", 4]], "verbs_by_event": [["fleet q stack", 1]]}}}},
-            "staging": {"status": "red", "why": "1 of 2 receipts FAIL; staging-b.json says FAIL at timers: rc 1",
-                "receipt": {"set": {"dir": "/j/staging/job_1",
-                        "verdicts": {"staging-a.json": "PASS", "staging-b.json": "FAIL"}},
-                    "vs_main": {"main_commit": "m".repeat(40), "main_tree": "a".repeat(40),
-                        "receipt_tree": "d".repeat(40), "matches_main": false}}},
             "instrument": {"agree": true, "rows_parsed": 3, "manifest_total_rows": 3, "commits_total": 42},
             "git": {"took_ms": 120, "git_calls": 9, "fresh": true},
             "built": {"census": {"n": 3, "lanes_n": 3, "stale_vs_main": true, "producer": "p", "min_age_hours": 12,
@@ -7422,7 +6282,7 @@ mod tests {
         facts["instrument"][["ge", "n3", "_commit"].concat().as_str()] = json!("0123456789abcdef0123456789abcdef01234567");
         let html = page(facts);
         // The census table: heading counts, one row per lane, verdicts and the cases' names in the title.
-        assert!(html.contains("Abandoned lanes"), "{html}");
+        assert!(html.contains("Unlanded branches <small>"), "{html}");
         assert!(html.contains("3 lanes older than 12 h, not merged to main, hold 4 still-owed cases; 5 cases still owed in all (owed 47, bindable 30)"), "{html}");
         assert!(html.contains("<code>lane/x</code>") && html.contains("<code>lane/y</code>") && html.contains("<code>lane/z</code>"), "{html}");
         assert!(html.contains("rescue verdicts (/v/rescue-verdicts.tsv): RESCUE 1 rescued"), "{html}");
@@ -7431,9 +6291,6 @@ mod tests {
         assert!(html.contains("main moved since"), "{html}");
         assert!(html.contains("hotfix-a.json#0"), "{html}");
         assert!(html.contains(">RESCUE <span class=\"sub\">lane/rescue-x") && html.contains(">unjudged</td>") && html.contains("no verdict read"), "{html}");
-        // The staging row carries the set's per-file verdicts and the tree-vs-main line.
-        assert!(html.contains("staging-a.json=PASS") && html.contains("staging-b.json=FAIL"), "{html}");
-        assert!(html.contains(&crate::render::esc("receipt ran tree dddddddddddd, NOT main's tree aaaaaaaaaaaa")), "{html}");
         // The live splits and the instrument residuals.
         assert!(html.contains("hooks let through unchecked") && html.contains("10 min 2 / 60 min 4"), "{html}");
         assert!(html.contains("by why timeout 4"), "{html}");
@@ -7443,200 +6300,13 @@ mod tests {
         // Graceful absence: no lanes, no receipt detail, no git measurement — UNKNOWN or nothing, never a broken row.
         let bare = page(json!({
             "live": {"unanswered": {"state": "UNKNOWN", "why": "the NO ANSWER ledger unread"}},
-            "staging": {"state": "UNKNOWN", "status": "UNKNOWN", "why": "no machine-readable staging receipt"},
             "instrument": {"state": "UNKNOWN", "why": "no repo"},
             "git": {"why": "no git measurement yet"},
             "built": {"census": {"n": null, "state": "UNKNOWN", "why": "census cache unread"}},
         }));
-        assert!(!bare.contains("Abandoned lanes"), "{bare}");
+        assert!(!bare.contains("Unlanded branches <small>"), "{bare}");
         assert!(bare.contains("hooks let through unchecked") && bare.contains("UNKNOWN: the NO ANSWER ledger unread"), "{bare}");
-        assert!(!bare.contains("; set "), "{bare}");
         assert!(!bare.contains("commits on main"), "{bare}");
-    }
-
-    #[test]
-    fn a_ticket_tip_is_proven_only_by_a_green_receipt_for_its_exact_sha() {
-        let root = tmp("receipt");
-        let land = root.join("land");
-        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
-        put(&land.join(format!("receipts/{a}.json")), &json!({"tip": a, "job": "job_r1", "verdict": "green"}).to_string());
-        put(&land.join(format!("receipts/{b}.json")), &json!({"tip": b, "job": "job_r2", "verdict": "red"}).to_string());
-        put(&land.join(format!("receipts/{c}.json")), &json!({"tip": a, "job": "job_r1", "verdict": "green"}).to_string());
-        assert_eq!(ticket_receipt(&land, Some(&a)), ("green", Some("job_r1".to_owned())));
-        assert_eq!(ticket_receipt(&land, Some(&b)), ("red", Some("job_r2".to_owned())));
-        assert_eq!(ticket_receipt(&land, Some(&c)), ("unproven", None), "another tip's receipt filed under this sha proves nothing");
-        assert_eq!(ticket_receipt(&land, Some(&"d".repeat(40))), ("unproven", None), "no receipt");
-        assert_eq!(ticket_receipt(&land, Some("abc")), ("unproven", None), "not a full sha");
-        assert_eq!(ticket_receipt(&land, None), ("unproven", None));
-        put(&land.join(format!("receipts/{a}.json")), "{not json");
-        assert_eq!(ticket_receipt(&land, Some(&a)), ("unproven", None), "unreadable");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn publish_polls_show_a_live_follower_not_a_fresh_verdict() {
-        let root = tmp("publish");
-        let src = sources(&root);
-        let dir = src.global.join("current-resident-follow");
-        let start = 1_800_000_000.0;
-        let tick = start - 600.0;
-        let now = start + 5300.0;
-        let job = "job_0000000000000000000000b1";
-        let table = json!({"schema": "current-resident-table/1", "tick": iso(tick),
-            "candidate": {"verdict": "kept old", "status": "FAIL"}});
-        put(&dir.join("table.json"), &table.to_string());
-        let check = |at: f64, beat: f64, job: &str, live: bool| {
-            put(&dir.join("publish-pending.json"), &json!({"job": job, "since": iso(start),
-                "heartbeat": iso(beat), "poll_s": 30, "limit_s": 5430}).to_string());
-            let res = read_resident(&src, Some(Ok(4)), Some(Ok(4)), None, 60.0, at);
-            assert_eq!(res["table"], table);
-            assert_eq!(res["state"], "stale");
-            assert_eq!(res["tick_epoch"], tick as i64);
-            let rows = resident_readings(&Map::from_iter([("resident".into(), res)]));
-            assert_eq!(rows[0]["ok"], live, "{rows:?}");
-            if live {
-                assert_eq!(rows[0]["value"], format!("pending {job} since {}", iso(start)));
-                assert!(s(&rows[0], "basis").contains("stale"));
-            } else {
-                assert_eq!(rows[0]["value"], "stale");
-            }
-            assert_eq!(rows[1]["value"], 4);
-            assert_eq!(rows[1]["ok"], Value::Null, "no git measurement: the wait leg is UNKNOWN, never a guess");
-            assert_eq!(rows[2]["value"], "kept old");
-            assert_eq!(rows[2]["ok"], false);
-            assert_eq!(rows[3]["ok"], Value::Null, "no harness in the table: UNKNOWN, never a pass");
-        };
-        check(now, now - 30.0, job, true);
-        check(now, now - 61.0, job, false);
-        check(start + 5430.0, start + 5429.0, job, false);
-        check(now, now + 1.0, job, false);
-        check(now, now, "not a job", false);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn gate5_names_a_follower_harness_behind_mains_go_staging() {
-        let rows = |table: Value| resident_readings(&Map::from_iter([("resident".into(), json!({"state": "ok", "table": table}))]));
-        let behind = rows(json!({"harness": {"rev": "c2b54bef13cac209c465d1f69128812aa5d53cb7", "ref": "refs/remotes/origin/main", "go_staging_behind": 92}}));
-        assert_eq!(behind[3]["value"], 92, "{behind:?}");
-        assert_eq!(behind[3]["ok"], false, "{behind:?}");
-        assert!(s(&behind[3], "label").contains("c2b54bef13ca"), "{behind:?}");
-        let current = rows(json!({"harness": {"rev": "02db9555e7d5255ae751756b65afedaa0e55d8c1", "go_staging_behind": 0}}));
-        assert_eq!(current[3]["ok"], true, "{current:?}");
-        let unread = rows(json!({"harness": {"rev": "02db9555e7d5255ae751756b65afedaa0e55d8c1", "go_staging_behind": null, "why": "git rev-list: bad revision"}}));
-        assert_eq!(unread[3]["ok"], Value::Null, "{unread:?}");
-        assert_eq!(unread[3]["why"], "git rev-list: bad revision", "{unread:?}");
-    }
-
-    #[test]
-    fn gate5_staging_oldest_wait_passes_when_fifteen_steps_aged_twenty_min() {
-        let ages: Vec<Option<f64>> = vec![Some(20.0); 15];
-        let v = staging_oldest_wait_verdict(&ages, 60.0);
-        assert_eq!(v["ok"], json!(true), "{v}");
-        assert_eq!(v["value"], json!(20.0), "{v}");
-    }
-
-    #[test]
-    fn gate5_staging_oldest_wait_fails_when_one_step_aged_sixtyone_min() {
-        let v = staging_oldest_wait_verdict(&[Some(5.0), Some(61.0), Some(3.0)], 60.0);
-        assert_eq!(v["ok"], json!(false), "{v}");
-        assert_eq!(v["value"], json!(61.0), "{v}");
-    }
-
-    #[test]
-    fn gate5_staging_oldest_wait_fails_when_steps_land_every_five_min_but_the_oldest_waits_61() {
-        // Steps land every 5 min; the oldest has waited 61 min, the rest 56, 51, ... down. The oldest is what grades.
-        let ages: Vec<Option<f64>> = (0..12).map(|i| Some(61.0 - 5.0 * i as f64)).collect();
-        let v = staging_oldest_wait_verdict(&ages, 60.0);
-        assert_eq!(v["ok"], json!(false), "{v}");
-        assert_eq!(v["value"], json!(61.0), "{v}");
-    }
-
-    #[test]
-    fn gate5_staging_oldest_wait_is_unknown_when_a_step_age_cannot_be_read() {
-        // One step's age unread (None): the readable ones still grade, but the unread step is not silently dropped —
-        // an all-unread page is UNKNOWN, never a fabricated age.
-        let unread = staging_oldest_wait_verdict(&[None, None], 60.0);
-        assert_eq!(unread["ok"], json!(null), "{unread}");
-        assert_eq!(unread["value"], json!(null), "{unread}");
-        assert!(unread["why"].as_str().unwrap().contains("age could be read"), "{unread}");
-        // A page where no step waits at all is also UNKNOWN, not a pass: nothing has been measured.
-        let empty = staging_oldest_wait_verdict(&[], 60.0);
-        assert_eq!(empty["ok"], json!(null), "{empty}");
-        // And the resident leg itself: no git measurement, the leg is UNKNOWN with a why, never a zero.
-        let res = json!({"waiting_steps_first_parent": 4, "staging_oldest_wait": staging_oldest_wait_verdict(&[None], 60.0)});
-        let rows = resident_readings(&Map::from_iter([("resident".into(), res)]));
-        assert_eq!(rows[1]["ok"], json!(null), "{rows:?}");
-        assert!(rows[1]["why"].as_str().unwrap().contains("age could be read"), "{rows:?}");
-    }
-
-    #[test]
-    fn gate5_staging_oldest_wait_is_unknown_when_one_readable_step_is_under_the_bar_and_another_is_unread() {
-        // The mixed case meta named: [None, Some(5)] passed before — the unread step may be the oldest, so a
-        // readable step under the bar never makes the leg green while any step is unread.
-        let mixed = staging_oldest_wait_verdict(&[None, Some(5.0)], 60.0);
-        assert_eq!(mixed["ok"], json!(null), "{mixed}");
-        assert_eq!(mixed["value"], json!(null), "{mixed}");
-        assert!(mixed["why"].as_str().unwrap().contains("could not be read"), "{mixed}");
-        // A readable step OVER the bar is red even with unread steps beside it: red outranks UNKNOWN.
-        let over = staging_oldest_wait_verdict(&[None, Some(61.0)], 60.0);
-        assert_eq!(over["ok"], json!(false), "{over}");
-        assert_eq!(over["value"], json!(61.0), "{over}");
-    }
-
-    #[test]
-    fn gate5_staging_wait_counts_main_steps_not_lane_commits() {
-        // A main step that carries several lane commits: raw rev-list --left-right --count counts 81 commits for
-        // 14 steps (meta's numbers); --first-parent serving..main counts the 14 steps. The wait grades on the steps,
-        // never the raw count, or steps serving already has count as waiting and the leg goes falsely red.
-        let root = tmp("staging-first-parent");
-        let repo = root.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        put(&repo.join("seed.txt"), "seed\n");
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-q", "-m", "seed"]);
-        let serving = git(&repo, &["rev-parse", "HEAD"]);
-        // One main step that carries several lane commits: a lane branch of 5 commits merged with --no-ff.
-        git(&repo, &["checkout", "-q", "-b", "lane"]);
-        for i in 0..5 {
-            put(&repo.join(format!("lane{i}.txt")), "x\n");
-            git(&repo, &["add", "-A"]);
-            let msg = format!("lane {i}");
-            git(&repo, &["commit", "-q", "-m", &msg]);
-        }
-        git(&repo, &["checkout", "-q", "main"]);
-        git(&repo, &["merge", "-q", "--no-ff", "-m", "merge the lane step", "lane"]);
-        // Two more plain main steps after the merge.
-        put(&repo.join("m2.txt"), "m2\n");
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-q", "-m", "main step two"]);
-        put(&repo.join("m3.txt"), "m3\n");
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-q", "-m", "main step three"]);
-        let main = git(&repo, &["rev-parse", "HEAD"]);
-
-        let want = Want { repo: repo.clone(), main: main.clone(), release: None, serving: Some(serving.clone()),
-            seed_tips: Vec::new(), ticket_tips: Vec::new(), rechecks: Vec::new() };
-        let f = measure(&want, None);
-        // The raw count sees every commit on both sides (seed..main: the merge's lane commits count many times);
-        // the first-parent count sees the 3 main steps only.
-        assert!(f.serving_behind.as_ref().ok().copied().unwrap_or(0) >= 8, "raw count should see the lane commits: {:?}", f.serving_behind);
-        assert_eq!(f.serving_behind_first_parent.as_ref().ok(), Some(&3), "first-parent counts main steps only: {:?}", f.serving_behind_first_parent);
-
-        // The wait grades on the 3 steps: three main steps aged 10 min each, bar 60 → green on the steps, and the
-        // raw count would have asked for >= 8 newest log entries — a log of 3 steps is short of it, which is how
-        // the false red arose. With the step count the log holds exactly the waiting steps.
-        let now = f.at + 600.0; // each step aged about 10 min (commit times are whole seconds, so not exactly 600)
-        let ages = vec![(now - 600.0) as i64; 3];
-        let v = staging_oldest_wait(Some(&f.serving_behind_first_parent), Some(&Ok(ages.clone())), 60.0, now);
-        assert_eq!(v["ok"], json!(true), "{v}");
-        let wait_min = v["value"].as_f64().unwrap();
-        assert!((9.0..=11.0).contains(&wait_min), "the steps aged about 10 min, got {wait_min}");
-        // And with the raw count the same log is short — the false red meta named.
-        let short = staging_oldest_wait(Some(&f.serving_behind), Some(&Ok(ages)), 60.0, now);
-        assert_eq!(short["ok"], json!(null), "{short}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -7648,15 +6318,13 @@ mod tests {
         let d = Value::Object(data.facts.clone());
         eprintln!("PROGRESS_BOARD_UNKNOWN_SAMPLE {}", d);
         assert!(d["main"]["sha"].is_null() && d["main"]["why"].as_str().unwrap().contains("repo"), "{}", d["main"]);
-        for path in ["/live/front", "/live/health", "/live/release_vs_main", "/live/hub", "/live/python", "/live/open_tasks", "/live/unanswered", "/seats", "/goal", "/gates", "/instrument", "/staging"] {
+        for path in ["/live/front", "/live/health", "/live/release_vs_main", "/live/hub", "/live/python", "/live/open_tasks", "/live/unanswered", "/seats", "/goal", "/gates", "/instrument"] {
             let v = d.pointer(path).unwrap();
             assert_eq!(v["state"], json!("UNKNOWN"), "{path}: {v}");
             assert!(!v["why"].as_str().unwrap_or("").is_empty(), "{path} names no why: {v}");
         }
-        assert!(d["land"]["tickets"]["n"].is_null() && d["land"]["tickets"]["why"].is_string(), "{}", d["land"]);
         assert!(d["land"]["recent_lands"]["n"].is_null(), "{}", d["land"]["recent_lands"]);
         assert!(d["built"]["census"]["n"].is_null() && d["built"]["census"]["why"].is_string(), "{}", d["built"]["census"]);
-        assert_eq!(d["resident"]["state"], json!("missing"));
         assert!(d["goal"]["why"].as_str().unwrap().contains("goal"), "{}", d["goal"]);
         assert!(!board.enabled(), "no host file, no page");
         let _ = std::fs::remove_dir_all(&root);
@@ -7687,10 +6355,7 @@ mod tests {
     }
 
     #[test]
-    fn shortstat_and_batch_parse() {
-        assert_eq!(parse_shortstat(" 2 files changed, 10 insertions(+), 3 deletions(-)"), (2, 10, 3));
-        assert_eq!(parse_shortstat(" 1 file changed, 1 deletion(-)"), (1, 0, 1));
-        assert_eq!(parse_shortstat(""), (0, 0, 0));
+    fn batch_parse() {
         let out = b"aaa blob 3\nabc\nmain:x missing\nbbb blob 0\n\n";
         let got = parse_batch(out, &["a".into(), "x".into(), "b".into()]);
         assert_eq!(got, vec![("a".into(), Some(b"abc".to_vec())), ("x".into(), None), ("b".into(), Some(Vec::new()))]);
@@ -7967,148 +6632,6 @@ mod tests {
     }
 
     #[test]
-    fn gate4_open_tasks_counts_fleet_v01_pre_and_lists_post_as_info() {
-        let root = tmp("g4-open-tasks");
-        let now = now_s();
-        estate(&root, now);
-        put(
-            &root.join("journal/gates-seed.json"),
-            &json!({
-                "source": "table.md",
-                "measured": "12-14",
-                "base_main": "abc",
-                "gates": [{
-                    "gate": 4,
-                    "name": "ledger burns to zero",
-                    "verdict": "FAIL",
-                    "measured": "m",
-                    "items": 1,
-                    "a_main": 0,
-                    "a_lanes": 0,
-                    "b": 0,
-                    "c": 0,
-                    "unclassified": 0,
-                    "tips": []
-                }]
-            })
-            .to_string(),
-        );
-        let board = test_board(&root);
-        let rows_cell: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let rows_for_op = Arc::clone(&rows_cell);
-        // The board holds duty 8's task.list until the task ledger moves, as the live fold is held to its file: each
-        // rows change in this fixture appends a line to global/follow.jsonl so the source stamp moves as it would live.
-        let move_ledger = |n: u32| {
-            put(&root.join("global/follow.jsonl"), &format!("{}\n", json!({"id": format!("task/{n}"), "kind": "task", "state": "open"})));
-        };
-        let op: LocalOp = Arc::new(move |name: &str, req: Map<String, Value>| -> Result<Value, String> {
-            match name {
-                "task.show" => Ok(json!({"exit": 0, "stderr": "", "stdout": json!({"id": "goal/11", "state": "active", "title": "Hub on current"}).to_string()})),
-                "task.list" => {
-                    assert_eq!(req["args"], json!(["--json", "--all-projects"]));
-                    let list = rows_for_op.lock().unwrap().clone();
-                    Ok(json!({"exit": 0, "stderr": "", "stdout": Value::Array(list).to_string()}))
-                }
-                other => Err(format!("unexpected op {other}")),
-            }
-        });
-        let gate4_readings = |data: &PageData| -> Vec<Value> {
-            data.facts["gates"]["rows"]
-                .as_array()
-                .expect("gates rows")
-                .iter()
-                .find(|g| g["gate"] == json!(4))
-                .expect("gate 4 row")["readings"]
-                .as_array()
-                .expect("gate 4 readings")
-                .clone()
-        };
-
-        // 1. Non-fleet project rows (even tagged v01:pre / pre-0.1), fleet v01:post / post-0.1 rows,
-        //    and closed fleet v01:pre rows must all count 0 on the graded leg; post-0.1 fleet rows
-        //    are listed as info (ok: null, leg: false).
-        *rows_cell.lock().unwrap() = vec![
-            json!({"id": "task/1001", "project": "otherproj", "state": "open", "owner": "other-lead", "labels": ["v01:pre"], "title": "non-fleet pre-tagged row"}),
-            json!({"id": "task/1002", "project": "otherproj-sub", "state": "active", "owner": "other-lead", "labels": [], "title": "non-fleet untagged row"}),
-            json!({"id": "task/1003", "about": "sideproj", "state": "open", "owner": "side-lead", "labels": ["pre-0.1"], "title": "sideproj row"}),
-            json!({"id": "task/2001", "project": "fleet", "state": "open", "owner": "builder", "labels": ["v01:post"], "title": "fleet deferred v01:post"}),
-            json!({"id": "task/2002", "project": "fleet-main", "state": "active", "owner": "builder", "labels": ["post-0.1"], "title": "fleet-main deferred post-0.1"}),
-            json!({"id": "task/2003", "about": "fleet", "state": "open", "owner": "builder", "labels": ["v01:post"], "title": "fleet deferred via about"}),
-            json!({"id": "task/2004", "project": "fleet", "state": "done", "owner": "builder", "labels": ["v01:pre"], "title": "closed done row"}),
-            json!({"id": "task/2005", "project": "fleet-main", "status": "abandoned(stale)", "owner": "builder", "labels": ["pre-0.1"], "title": "closed abandoned row"}),
-        ];
-        let d0 = board.read_at(&health(), Some(&op), now, true);
-        let r0 = gate4_readings(&d0);
-        let pre0 = r0
-            .iter()
-            .find(|r| r["label"] == json!("open fleet rows tagged v01:pre / pre-0.1"))
-            .unwrap_or_else(|| panic!("missing graded v01:pre leg in {r0:?}"));
-        assert_eq!(pre0["value"], json!(0), "non-fleet + fleet v01:post must count 0: {pre0}");
-        assert_eq!(pre0["ok"], json!(true), "{pre0}");
-        assert_eq!(pre0["bar"], json!("at most 0"), "{pre0}");
-        assert_eq!(pre0["bar_key"], json!("goal.bar.pre_release_open_max"), "{pre0}");
-        assert_eq!(pre0["leg"], json!(true), "{pre0}");
-        assert_eq!(pre0["ids"], json!([]), "{pre0}");
-
-        let post0 = r0
-            .iter()
-            .find(|r| r["label"].as_str().is_some_and(|l| l.contains("post-0.1") && l.contains("info")))
-            .unwrap_or_else(|| panic!("missing post-0.1 info reading in {r0:?}"));
-        assert_eq!(post0["value"], json!(3), "3 fleet post-0.1/v01:post rows: {post0}");
-        assert!(post0["ok"].is_null(), "post-0.1 info must not grade: {post0}");
-        assert_eq!(post0["leg"], json!(false), "{post0}");
-        assert_eq!(post0["ids"], json!(["task/2001", "task/2002", "task/2003"]), "{post0}");
-
-        let all0 = r0
-            .iter()
-            .find(|r| r["label"].as_str().is_some_and(|l| l.contains("every project")))
-            .unwrap_or_else(|| panic!("missing every-project info reading in {r0:?}"));
-        assert_eq!(all0["value"], json!(6), "6 open non-closed rows across all projects: {all0}");
-        assert!(all0["ok"].is_null() && all0["leg"] == json!(false), "{all0}");
-
-        // 2. Adding ONE fleet v01:pre row must count 1 and fail the bar 0 leg.
-        rows_cell.lock().unwrap().push(json!({
-            "id": "task/3001",
-            "project": "fleet",
-            "state": "open",
-            "owner": "builder",
-            "labels": ["v01:pre"],
-            "title": "fleet v01:pre blocker"
-        }));
-        move_ledger(1);
-        let d1 = board.read_at(&health(), Some(&op), now, true);
-        let r1 = gate4_readings(&d1);
-        let pre1 = r1.iter().find(|r| r["label"] == json!("open fleet rows tagged v01:pre / pre-0.1")).unwrap();
-        assert_eq!(pre1["value"], json!(1), "one fleet v01:pre row must count 1: {pre1}");
-        assert_eq!(pre1["ok"], json!(false), "{pre1}");
-        assert_eq!(pre1["ids"], json!(["task/3001"]), "{pre1}");
-
-        {
-            let mut list = rows_cell.lock().unwrap();
-            list.push(json!({"id": "task/3002", "project": "fleet-main", "state": "active", "owner": "builder", "labels": ["pre-0.1"], "title": "live pre-0.1 spelling"}));
-            list.push(json!({"id": "task/3003", "about": "fleet", "state": "open", "owner": "builder", "labels": ["v01:pre"], "title": "fleet v01:pre via about"}));
-        }
-        move_ledger(2);
-        let d3 = board.read_at(&health(), Some(&op), now, true);
-        let r3 = gate4_readings(&d3);
-        let pre3 = r3.iter().find(|r| r["label"] == json!("open fleet rows tagged v01:pre / pre-0.1")).unwrap();
-        assert_eq!(pre3["value"], json!(3), "expected 3 fleet pre-0.1/v01:pre rows: {pre3}");
-        assert_eq!(pre3["ok"], json!(false), "{pre3}");
-        assert_eq!(pre3["ids"], json!(["task/3001", "task/3002", "task/3003"]), "{pre3}");
-        let post3 = r3.iter().find(|r| r["label"].as_str().is_some_and(|l| l.contains("post-0.1") && l.contains("info"))).unwrap();
-        assert_eq!(post3["value"], json!(3), "{post3}");
-
-        // 4. Unbound op must read UNKNOWN (null), never a fake 0.
-        let du = board.read_at(&health(), None, now, true);
-        let ru = gate4_readings(&du);
-        let pre_u = ru.iter().find(|r| r["label"] == json!("open fleet rows tagged v01:pre / pre-0.1")).unwrap();
-        assert!(pre_u["value"].is_null() && pre_u["ok"].is_null(), "unbound op must not report 0: {pre_u}");
-        assert!(pre_u["why"].as_str().is_some_and(|w| !w.is_empty()), "{pre_u}");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn unanswered_classifies_fab_cli_events_as_verbs_not_hooks() {
         let root = tmp("unanswered-fab-verb");
         let now = now_s();
@@ -8195,7 +6718,7 @@ mod tests {
     }
 
     #[test]
-    fn measure_reuses_main_and_rev_list_counts_across_ticket_tip_changes_and_invalidates_on_move() {
+    fn measure_reuses_main_and_rev_list_counts_across_seed_tip_changes_and_invalidates_on_move() {
         let root = tmp("measure-cache");
         let now = now_s();
         let (c1, c2, tip) = estate(&root, now);
@@ -8205,25 +6728,19 @@ mod tests {
             repo: repo.clone(),
             main: c2.clone(),
             release: Some(c1.clone()),
-            serving: Some(c1.clone()),
             seed_tips: Vec::new(),
-            ticket_tips: Vec::new(),
-            rechecks: Vec::new(),
         };
         let f1 = measure(&want1, None);
         assert_eq!(f1.release.as_ref().ok(), Some(&(1, 0)));
-        assert_eq!(f1.serving_behind.as_ref().ok(), Some(&1));
 
-        // Second pass with a new ticket tip on the same (main, release, serving):
-        // reuses on_main/recent/first_parent/ledgers/main_tree AND hits revlist_cache for release/serving.
-        // Only `cat-file --batch-check` + `merge-tree` + `diff --shortstat` for the new tip run (3 calls total, 0 rev-list calls).
-        let want2 = Want { ticket_tips: vec![tip.clone()], ..want1.clone() };
+        // Second pass with a new seed tip on the same (main, release): one `cat-file --batch-check` for it,
+        // no rev-list and no main scan.
+        let want2 = Want { seed_tips: vec![tip.clone()], ..want1.clone() };
         let f2 = measure(&want2, Some(&f1));
         assert_eq!(f2.release.as_ref().ok(), Some(&(1, 0)));
-        assert_eq!(f2.serving_behind.as_ref().ok(), Some(&1));
         assert!(
-            f2.calls <= 3,
-            "second measure with unchanged (main, release, serving) must skip rev-list and main scans (calls={})",
+            f2.calls <= 1,
+            "second measure with unchanged (main, release) must skip rev-list and main scans (calls={})",
             f2.calls
         );
 
@@ -8236,157 +6753,6 @@ mod tests {
         let want3 = Want { main: c3, ..want2 };
         let f3 = measure(&want3, Some(&f2));
         assert_eq!(f3.release.as_ref().ok(), Some(&(2, 0)), "moving main must invalidate and recount");
-        assert_eq!(f3.serving_behind.as_ref().ok(), Some(&2));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn measure_memoizes_unchanged_ticket_tips_and_rechecks_when_one_ticket_moves() {
-        let root = tmp("measure-tip-memo");
-        let now = now_s();
-        let (c1, c2, tip1) = estate(&root, now);
-        let repo = root.join("repo");
-
-        // Create two more queued tips forked from c1 while main is at c2, so rechecks are non-trivial.
-        let make_tip = |branch: &str, file: &str| -> String {
-            git(&repo, &["checkout", "-q", "-b", branch, &c1]);
-            put(&repo.join(file), &format!("{branch}\n"));
-            git(&repo, &["add", "-A"]);
-            git(&repo, &["commit", "-q", "-m", branch]);
-            git(&repo, &["rev-parse", "HEAD"])
-        };
-        let tip2 = make_tip("lane-tip2", "rust/crates/fleetd-console/src/a.rs");
-        let tip3 = make_tip("lane-tip3", "rust/crates/fleetd-console/src/b.rs");
-        let tip4 = make_tip("lane-tip4", "rust/crates/fleetd-console/src/c.rs");
-
-        // Cold pass with 3 tips + 3 rechecks (all sharing base c1 against main c2).
-        let mut tips_a = vec![tip1.clone(), tip2.clone(), tip3.clone()];
-        tips_a.sort();
-        let mut rechecks_a = vec![
-            (tip1.clone(), c1.clone()),
-            (tip2.clone(), c1.clone()),
-            (tip3.clone(), c1.clone()),
-        ];
-        rechecks_a.sort();
-        let want_a = Want {
-            repo: repo.clone(),
-            main: c2.clone(),
-            release: Some(c1.clone()),
-            serving: Some(c1.clone()),
-            seed_tips: Vec::new(),
-            ticket_tips: tips_a,
-            rechecks: rechecks_a,
-        };
-        let f_a = measure(&want_a, None);
-        assert!(f_a.tip_lines.get(&tip1).is_some_and(Result::is_ok));
-        assert!(f_a.tip_lines.get(&tip2).is_some_and(Result::is_ok));
-        assert!(f_a.tip_lines.get(&tip3).is_some_and(Result::is_ok));
-        assert!(f_a.recheck.get(&tip1).is_some_and(Result::is_ok));
-        assert!(f_a.recheck.get(&tip2).is_some_and(Result::is_ok));
-        assert!(f_a.recheck.get(&tip3).is_some_and(Result::is_ok));
-
-        // Moving ONE ticket in the queue (drop tip3, add tip4) must NOT re-run git for tip1 or tip2,
-        // and must reuse cached base_units(c2, c1) for tip4's recheck.
-        // Expected git spawns: 1 cat-file (tip4) + 2 tip_lines (merge-tree + diff for tip4) + 2 recheck (merge-base + diff for tip4) = 5.
-        let mut tips_b = vec![tip1.clone(), tip2.clone(), tip4.clone()];
-        tips_b.sort();
-        let mut rechecks_b = vec![
-            (tip1.clone(), c1.clone()),
-            (tip2.clone(), c1.clone()),
-            (tip4.clone(), c1.clone()),
-        ];
-        rechecks_b.sort();
-        let want_b = Want { ticket_tips: tips_b, rechecks: rechecks_b, ..want_a.clone() };
-        let f_b = measure(&want_b, Some(&f_a));
-        assert_eq!(f_b.tip_lines.get(&tip1), f_a.tip_lines.get(&tip1));
-        assert_eq!(f_b.tip_lines.get(&tip2), f_a.tip_lines.get(&tip2));
-        assert_eq!(f_b.recheck.get(&tip1), f_a.recheck.get(&tip1));
-        assert_eq!(f_b.recheck.get(&tip2), f_a.recheck.get(&tip2));
-        assert!(f_b.tip_lines.get(&tip4).is_some_and(Result::is_ok));
-        assert!(f_b.recheck.get(&tip4).is_some_and(Result::is_ok));
-        assert!(
-            f_b.calls <= 5,
-            "adding 1 ticket beside 2 unchanged tips+rechecks must spawn <= 5 git calls (got {})",
-            f_b.calls
-        );
-
-        // Dropping 1 ticket (leaving only already-measured tips) must spawn 0 git calls!
-        let want_c = Want {
-            ticket_tips: vec![tip1.clone(), tip2.clone()],
-            rechecks: vec![(tip1.clone(), c1.clone()), (tip2.clone(), c1.clone())],
-            ..want_b.clone()
-        };
-        let f_c = measure(&want_c, Some(&f_b));
-        assert_eq!(f_c.calls, 0, "dropping a ticket with all remaining tips cached must spawn 0 git calls (got {})", f_c.calls);
-        assert_eq!(f_c.tip_lines.get(&tip1), f_a.tip_lines.get(&tip1));
-        assert_eq!(f_c.recheck.get(&tip2), f_a.recheck.get(&tip2));
-
-        // Moving main invalidates tip_lines and rechecks cleanly.
-        git(&repo, &["checkout", "-q", "main"]);
-        put(&repo.join("rust/crates/fleetd-console/src/a.rs"), "main touched console\n");
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-q", "-m", "main touches console"]);
-        let c3 = git(&repo, &["rev-parse", "HEAD"]);
-        let want_d = Want { main: c3, ..want_c };
-        let f_d = measure(&want_d, Some(&f_c));
-        assert_eq!(
-            f_d.recheck.get(&tip2),
-            Some(&Ok((true, vec!["rust/crates/fleetd-console".to_owned()]))),
-            "moving main into tip2's unit must invalidate recheck cache and flag pending recheck: {:?}",
-            f_d.recheck
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A tip whose history shares TWO merge bases with main (main merged a lane, then main merged this tip's first
-    /// commit, then the tip advanced): `git diff --shortstat main...tip` picks ONE merge base and counts work already
-    /// on main, so it over-counts. The merge delta (the tree `git merge-tree --write-tree main tip` produces, diffed
-    /// against main) is the size the merge would actually introduce.
-    #[test]
-    fn a_ticket_tip_with_several_merge_bases_counts_the_merge_delta_not_a_picked_base() {
-        let root = tmp("merge-base-count");
-        let repo = root.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        put(&repo.join("base.txt"), "base\n");
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-q", "-m", "base"]);
-        // lane1 forks from main with a 6-line file; that commit (c1) is the tip's ancestry.
-        git(&repo, &["checkout", "-q", "-b", "lane1"]);
-        put(&repo.join("a.txt"), "a1\na2\na3\na4\na5\na6\n");
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-q", "-m", "c1"]);
-        let c1 = git(&repo, &["rev-parse", "HEAD"]);
-        // main adds a 10-line file of its own.
-        git(&repo, &["checkout", "-q", "main"]);
-        put(&repo.join("b.txt"), "b1\nb2\nb3\nb4\nb5\nb6\nb7\nb8\nb9\nb10\n");
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-q", "-m", "main b"]);
-        let m2 = git(&repo, &["rev-parse", "HEAD"]);
-        // lane1 merges main's b commit, main merges lane1's c1 commit: the tip and main now share two merge bases.
-        git(&repo, &["checkout", "-q", "lane1"]);
-        git(&repo, &["merge", "-q", "-m", "lane1 merges main", &m2]);
-        git(&repo, &["checkout", "-q", "main"]);
-        git(&repo, &["merge", "-q", "-m", "main merges lane1", &c1]);
-        // The tip advances with two new lines on lane1 (the queued branch); main stays at its merge commit.
-        git(&repo, &["checkout", "-q", "lane1"]);
-        put(&repo.join("c.txt"), "c1line\nc2line\n");
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-q", "-m", "c3"]);
-        let tip = git(&repo, &["rev-parse", "lane1"]);
-
-        let main = git(&repo, &["rev-parse", "main"]);
-        let bases = git(&repo, &["merge-base", "--all", &main, &tip]);
-        assert_eq!(bases.lines().count(), 2, "the fixture must give two merge bases: {bases}");
-
-        let want = Want { repo: repo.clone(), main: main.clone(), release: None, serving: None,
-            seed_tips: Vec::new(), ticket_tips: vec![tip.clone()], rechecks: Vec::new() };
-        let f = measure(&want, None);
-        // The merge delta: one file, two added, nothing removed. The triple-dot path counts b.txt (already on main,
-        // 10 lines) plus c.txt because it picks the older merge base: 2 files, 12 insertions.
-        assert_eq!(f.tip_lines.get(&tip).cloned(), Some(Ok((1, 2, 0))), "{:?}", f.tip_lines);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -8437,8 +6803,7 @@ mod tests {
                 "repo": repo,
                 "journal": journal,
                 "verdicts": verdicts,
-                "goal": "goal/11",
-                "land": root.join("land")
+                "goal": "goal/11"
             })
             .to_string(),
         );
@@ -8510,8 +6875,7 @@ mod tests {
                 "repo": repo,
                 "journal": journal,
                 "verdicts": root.join("rescue/missing.tsv"),
-                "goal": "goal/11",
-                "land": root.join("land")
+                "goal": "goal/11"
             })
             .to_string(),
         );
@@ -9099,36 +7463,6 @@ lane/e\tdeadbeef0\tmerged-forward\tcase insensitive
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The digest's builder-gate line: of the last 24 h's land_runs rows, how many came from a ticket naming a builder gate.
-    /// N counts rows whose builder_gate is a non-empty string, M counts every row the window holds; a row older than
-    /// 24 h is in neither count.
-    #[test]
-    fn builder_gates_reuse_reading_counts_rows_with_a_builder_gate() {
-        let now = fleetd_infra::time::UtcTimestamp::parse_iso_utc("2026-12-14T00:00:00Z").unwrap().as_unix_f64();
-        let land = tmp("bg-reuse");
-        let row = |ts: &str, builder_gate: Option<&str>| {
-            let mut r = json!({"ts": ts, "outcome": "pushed", "ticket": format!("t-{ts}")});
-            if let Some(g) = builder_gate { r["builder_gate"] = json!(g); }
-            r.to_string()
-        };
-        put(&land.join("land_runs.jsonl"), &format!(
-            "{}\n{}\n{}\n",
-            row("2026-12-13T12:00:00.000Z", Some("job_aaa")),
-            row("2026-12-13T13:00:00.000Z", None),
-            row("2026-12-12T12:00:00.000Z", Some("job_bbb")),
-        ));
-        let lq = read_land_queue(&land, &[], None, "deadbeef", now);
-        assert_eq!(lq["runs"]["builder_gates"], json!({"named": 1, "total": 2}), "{lq}");
-        let r = Map::from_iter([("land_queue".into(), lq),
-            ("release_vs_main".into(), json!({"behind": 0, "ahead": 0, "release": "deadbeefcafe", "basis": "test"}))]);
-        let readings = gate_readings(5, &r);
-        let reading = readings
-            .iter()
-            .find(|x| x["label"] == json!("builder gates named, last 24 h"))
-            .unwrap_or_else(|| panic!("missing builder gates reading in {readings:?}"));
-        assert_eq!(reading["value"], json!("1 of 2 driver verdicts"), "{reading}");
-    }
-
     #[test]
     fn gate2_guard_turns_gate2_red_on_due_no_run_or_unmounted_enabled_watch() {
         let now = 1_800_000_000.0;
@@ -9518,124 +7852,12 @@ lane/e\tdeadbeef0\tmerged-forward\tcase insensitive
     }
 
     #[test]
-    fn gate5_board_surfaces_stale_gate_cost_reader_as_red() {
-        let run_gate5 = |stack_reply: Result<Vec<String>, String>| -> PageData {
-            let root = tmp("gate5-cost-reader");
-            let journal = root.join("journal");
-            put(&root.join("global").join(CONFIG_FILE), &json!({"journal": journal, "land": root.join("land")}).to_string());
-            put(&journal.join("gates-seed.json"), &json!({"gates": [{"gate": 5, "name": "land keeps main green"}]}).to_string());
-            let op: LocalOp = Arc::new(move |name, req| {
-                if name != fleetd_infra::duty::WORDS_OP {
-                    return Err("unbound in test".into());
-                }
-                match fleetd_infra::duty::words(&req).unwrap().join(" ").as_str() {
-                    "q main" => Ok(fleetd_infra::duty::CliAnswer::out(
-                        0,
-                        vec![
-                            "main green at abc123".into(),
-                            "over 24h: red 0 min in 0 episode(s), unknown 0 min, covered 1440 of 1440 min".into(),
-                        ],
-                    )
-                    .to_value()),
-                    "q lands --json" => Ok(fleetd_infra::duty::CliAnswer::out(
-                        0,
-                        vec![json!({
-                            "hours": 24,
-                            "unread_why": null,
-                            "land_call_to_main": {"p50_min": 35.0, "samples": 10},
-                            "recovery": {"status": "ok", "completed_episodes": 0, "open_episodes": 0, "judged_lands": 20}
-                        })
-                        .to_string()],
-                    )
-                    .to_value()),
-                    "q stack" => match &stack_reply {
-                        Ok(lines) => Ok(fleetd_infra::duty::CliAnswer::out(0, lines.clone()).to_value()),
-                        Err(why) => Ok(json!({"rc": 1, "lines": [], "notes": [why]})),
-                    },
-                    other => Err(format!("unexpected query {other}")),
-                }
-            });
-            let data = ConsoleBoard::new(sources(&root), false).read_at(&health(), Some(&op), now_s(), true);
-            std::fs::remove_dir_all(root).unwrap();
-            data
-        };
-
-        // 1. Fresh cost reader (ok) -> ok: true with reading and bar.
-        let ok_page = run_gate5(Ok(vec![
-            "lowest broken: none below the work".into(),
-            "3 land    OK         land [read 2s ago]".into(),
-            "    ok         gate part prices                 13 part(s) compared, none over the bar  (bar < 1.5 x main's last green gates on the same node)".into(),
-            "4 live    OK         release live [read 2s ago]".into(),
-        ]));
-        let r_ok = gate5_leg(&ok_page, "gate part prices");
-        assert_eq!(r_ok["ok"], json!(true), "{r_ok}");
-        assert_eq!(r_ok["value"], json!("13 part(s) compared, none over the bar"), "{r_ok}");
-        assert_eq!(r_ok["bar"], json!("< 1.5 x main's last green gates on the same node"), "{r_ok}");
-        assert!(r_ok.get("leg").is_none(), "must not alter the four keeper gate-5 legs: {r_ok}");
-
-        // 2. Stale cost reader older than 2h behind pushed lands -> RED (ok: false), naming age + gate-costs.jsonl.
-        let stale_page = run_gate5(Ok(vec![
-            "lowest broken: land: gate part prices".into(),
-            "3 land    BROKEN     land [read 2s ago]".into(),
-            "    broken     gate part prices                 no price written for 2h of lands: the last pushed land is that much newer than the newest row of gate-costs.jsonl  (bar < 1.5 x main's last green gates on the same node)".into(),
-        ]));
-        let r_stale = gate5_leg(&stale_page, "gate part prices");
-        assert_eq!(r_stale["ok"], json!(false), "{r_stale}");
-        assert!(s(r_stale, "value").contains("2h") && s(r_stale, "value").contains("gate-costs.jsonl"), "{r_stale}");
-        assert!(draw(&stale_page).contains("gate-costs.jsonl"));
-
-        // 3. Unreadable/missing cost file during active pushes -> RED (ok: false).
-        let missing_page = run_gate5(Ok(vec![
-            "3 land    BROKEN     land [read 2s ago]".into(),
-            "    broken     gate part prices                 lands pushed in the last hour but no gate price reads: gate-costs.jsonl: no such file  (bar < 1.5 x main's last green gates on the same node)".into(),
-        ]));
-        let r_missing = gate5_leg(&missing_page, "gate part prices");
-        assert_eq!(r_missing["ok"], json!(false), "{r_missing}");
-        assert!(s(r_missing, "value").contains("no gate price reads"), "{r_missing}");
-
-        // 4. Doubled part price -> RED (ok: false).
-        let dear_page = run_gate5(Ok(vec![
-            "3 land    BROKEN     land [read 2s ago]".into(),
-            "    broken     gate part prices                 checks on node-a 2.0x (480 s of CPU, 240 s before)  (bar < 1.5 x main's last green gates on the same node)".into(),
-        ]));
-        let r_dear = gate5_leg(&dear_page, "gate part prices");
-        assert_eq!(r_dear["ok"], json!(false), "{r_dear}");
-        assert!(s(r_dear, "value").contains("node-a 2.0x"), "{r_dear}");
-
-        // 5. Unmeasured stack item -> UNKNOWN (ok: null, value: null, why preserved).
-        let unm_page = run_gate5(Ok(vec![
-            "3 land    UNMEASURED land [read 2s ago]".into(),
-            "    unmeasured gate part prices                 no part has the five green gates on one node a comparison needs yet; read 2s ago; re-read with `fleet q` before acting  (bar < 1.5 x main's last green gates on the same node)".into(),
-        ]));
-        let r_unm = gate5_leg(&unm_page, "gate part prices");
-        assert!(r_unm["ok"].is_null() && r_unm["value"].is_null(), "{r_unm}");
-        assert!(s(r_unm, "why").contains("five green gates"), "{r_unm}");
-
-        // 6. Decoy item outside the land layer -> UNKNOWN (never reads another layer's line as land).
-        let decoy_page = run_gate5(Ok(vec![
-            "3 land    OK         land [read 2s ago]".into(),
-            "    ok         main                             main green  (bar green)".into(),
-            "6 work    OK         project and feature work [read 2s ago]".into(),
-            "    ok         gate part prices                 decoy  (bar -)".into(),
-        ]));
-        let r_decoy = gate5_leg(&decoy_page, "gate part prices");
-        assert!(r_decoy["ok"].is_null() && r_decoy["value"].is_null(), "{r_decoy}");
-        assert!(s(r_decoy, "why").contains("gate part prices"), "{r_decoy}");
-
-        // 7. Query failure -> UNKNOWN (fail-closed, never green).
-        let err_page = run_gate5(Err("stack projection unavailable".into()));
-        let r_err = gate5_leg(&err_page, "gate part prices");
-        assert!(r_err["ok"].is_null() && r_err["value"].is_null(), "{r_err}");
-        assert!(s(r_err, "why").contains("stack projection unavailable"), "{r_err}");
-    }
-
-    #[test]
     fn board_owners_setting_attaches_to_json_and_renders_in_html() {
         let root = tmp("board-owners");
         let now = 1_780_000_000.0;
         let journal = root.join("journal");
         let global = root.join("global");
-        put(&global.join(CONFIG_FILE), &json!({"journal": journal, "land": root.join("land")}).to_string());
+        put(&global.join(CONFIG_FILE), &json!({"journal": journal}).to_string());
         put(
             &journal.join("gates-seed.json"),
             &json!({
@@ -9783,10 +8005,6 @@ lane/e\tdeadbeef0\tmerged-forward\tcase insensitive
             journal: None,
             verdicts: None,
             goal: None,
-            land: root.join("land"),
-            land_basis: String::new(),
-            catchup: root.join("catchup"),
-            catchup_basis: String::new(),
         };
 
         // Default max_releases_behind=0: 1 release behind is STALE.
@@ -9824,7 +8042,7 @@ lane/e\tdeadbeef0\tmerged-forward\tcase insensitive
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn board_holds_its_three_walks_until_the_source_moves() {
+    fn board_holds_its_two_walks_until_the_source_moves() {
         use std::sync::atomic::AtomicUsize;
         let root = tmp("read-once");
         let now = now_s();
@@ -9843,7 +8061,7 @@ lane/e\tdeadbeef0\tmerged-forward\tcase insensitive
                         "q lands --json" => vec![json!({"hours":24, "unread_why":null, "land_call_to_main":{"p50_min":50.7,"samples":28},
                             "recovery":{"status":"ok","p50_min":41.8,"p90_min":41.8,"completed_episodes":1}}).to_string()],
                         "q stack" => vec!["3 land    OK         land [read 2s ago]".to_owned(),
-                            "    ok         gate part prices                 13 part(s) compared, none over the bar  (bar < 1.5 x main's last green gates on the same node)".to_owned()],
+                            "    ok         ask to main, half of 24h         2.3m  (bar < 5m)".to_owned()],
                         "jobs list --json" => vec![json!({"jobs": [], "units": null}).to_string()],
                         other => panic!("unexpected query {other}"),
                     };
@@ -9862,26 +8080,21 @@ lane/e\tdeadbeef0\tmerged-forward\tcase insensitive
         let d1 = board.read_at(&health(), Some(&op), now, true);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "first draw asks task.list once");
         assert_eq!(d1.facts["live"]["python"]["n"], json!(1), "estate's fabd python counts 1: {}", d1.facts["live"]["python"]);
-        assert_eq!(d1.facts["land"]["verdict_counts"]["counts"], json!({"pushed": 1, "red": 1}), "{}", d1.facts["land"]["verdict_counts"]);
-        assert_eq!(d1.facts["live"]["open_tasks"]["fleet"]["pre01_open"], json!(1), "{}", d1.facts["live"]["open_tasks"]);
+        assert_eq!(d1.facts["live"]["open_tasks"]["fleet"]["open"], json!(1), "{}", d1.facts["live"]["open_tasks"]);
 
-        // A second draw with nothing changed must not re-walk any of the three: every source is as the first draw saw it.
+        // A second draw with nothing changed must not re-walk either: every source is as the first draw saw it.
         let d2 = board.read_at(&health(), Some(&op), now, true);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "two draws with no change must run the task-ledger list once, not twice");
         assert_eq!(d2.facts["live"]["python"]["n"], json!(1), "two draws with no change must run the /proc python scan once, not twice");
-        assert_eq!(d2.facts["land"]["verdict_counts"]["counts"], json!({"pushed": 1, "red": 1}), "two draws with no change must run the verdict walk once, not twice");
-        assert_eq!(d2.facts["live"]["open_tasks"]["fleet"]["pre01_open"], json!(1), "two draws with no change must ask task.list once");
+        assert_eq!(d2.facts["live"]["open_tasks"]["fleet"]["open"], json!(1), "two draws with no change must ask task.list once");
 
-        // Move each source: a new result file, a new python process, an appended ledger. Each walk runs again.
-        put(&root.join("land/results/r3"), "land: RESULT red abc1236\n");
+        // Move each source: a new python process, an appended ledger. Each walk runs again.
         put(&root.join("proc/104/comm"), "python3\n");
         put(&root.join("proc/104/cgroup"), &format!("0::/{}/fleet.slice/fleet-new.service\n", mgr()));
         put(&root.join("global/follow.jsonl"), "{\"id\":\"task/1\"}\n{\"id\":\"task/2\"}\n");
         let d3 = board.read_at(&health(), Some(&op), now, true);
         assert_eq!(calls.load(Ordering::SeqCst), 2, "the task ledger moving must re-ask task.list");
         assert_eq!(d3.facts["live"]["python"]["n"], json!(2), "a new python process must re-run the /proc python scan");
-        assert_eq!(d3.facts["land"]["verdict_counts"]["counts"], json!({"pushed": 1, "red": 2}), "a new result file must re-run the verdict walk");
-        assert_eq!(d3.facts["land"]["verdict_counts"]["files"], json!(3), "{}", d3.facts["land"]["verdict_counts"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -9973,63 +8186,6 @@ lane/e\tdeadbeef0\tmerged-forward\tcase insensitive
     }
 
     #[test]
-    fn read_catchup_counts_the_tsves_and_truncates_at_the_cap() {
-        let dir = tmp("catchup-tsv");
-        put(&dir.join("queue.tsv"), "a\tb\n\nc\td\n");
-        put(&dir.join("answered"), "0123456789abcdef pushed\n0123456789abcde red\nnotasha verdict\n0123456789abcdef\n");
-        put(&dir.join("build-skipped.tsv"), "x\ty\nz\tw\n");
-        put(&dir.join("main"), "0123456789abcdef0123456789abcdef01234567\n");
-        put(&dir.join("regen.job"), "job_cu1\n");
-        let c = read_catchup(&dir, "test basis");
-        assert_eq!(c["queue_rows"], json!(2), "{c}");
-        assert_eq!(c["answered_rows"], json!(2), "{c}");
-        assert_eq!(c["answered_by_verdict"], json!({"pushed": 1, "red": 1}), "{c}");
-        assert_eq!(c["answered_unparsed"], json!(2), "{c}");
-        assert_eq!(c["build_skipped_rows"], json!(2), "{c}");
-        assert_eq!(c["main"], json!("0123456789abcdef0123456789abcdef01234567"), "{c}");
-        assert_eq!(c["regen_job"], json!("job_cu1"), "{c}");
-        assert_eq!(c["truncated"], json!(false), "{c}");
-        // A queue.tsv past the generator's 500-line cap reads truncated and counts only the first 500.
-        let big = dir.join("queue.tsv");
-        let text = (0..501).map(|i| format!("row{i}\n")).collect::<String>();
-        std::fs::write(&big, text).unwrap();
-        let c2 = read_catchup(&dir, "test basis");
-        assert_eq!(c2["queue_rows"], json!(500), "{c2}");
-        assert_eq!(c2["truncated"], json!(true), "{c2}");
-        // A missing TSV fails the whole block UNKNOWN with its why, never a partial guess.
-        let gone = read_catchup(&dir.join("absent"), "test basis");
-        assert_eq!(gone["state"], json!("UNKNOWN"), "{gone}");
-        assert!(gone["why"].as_str().unwrap().contains("queue.tsv"), "{gone}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn catchup_tsv_counters_reach_the_land_facts_and_the_page() {
-        let root = tmp("catchup-facts");
-        let now = now_s();
-        let _ = estate(&root, now);
-        // sources() gives the board HOME=root/home and no XDG_STATE_HOME, so the catch-up default is
-        // <home>/.local/state/<the catch-up dir> — the same sibling-of-the-land-queue layout the estate uses.
-        let cu = root.join(format!("home/.local/state/{}-catchup", migration_word()));
-        put(&cu.join("queue.tsv"), "t1\ts1\nt2\ts2\n");
-        put(&cu.join("answered"), "0123456789abcdef pushed\n0123456789abcde red\n");
-        put(&cu.join("build-skipped.tsv"), "b1\n");
-        put(&cu.join("main"), "0123456789abcdef0123456789abcdef01234567\n");
-        put(&cu.join("regen.job"), "job_cu9\n");
-        let data = test_board(&root).read_at(&health(), None, now, true);
-        let c = &data.facts["land"]["catchup"];
-        assert_eq!(c["queue_rows"], json!(2), "{c}");
-        assert_eq!(c["answered_rows"], json!(2), "{c}");
-        assert_eq!(c["build_skipped_rows"], json!(1), "{c}");
-        assert_eq!(c["regen_job"], json!("job_cu9"), "{c}");
-        let html = draw(&data);
-        assert!(html.contains("Catch-up train"), "{html}");
-        assert!(html.contains("queue rows 2") && html.contains("answered 2") && html.contains("build-skipped 1"), "{html}");
-        assert!(html.contains("job_cu9") && html.contains("0123456789ab"), "{html}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn census_at_skips_verdicts_tsv_while_keeping_summary_fields() {
         let root = tmp("census-at-skip-verdicts");
         let now = now_s();
@@ -10048,8 +8204,8 @@ lane/e\tdeadbeef0\tmerged-forward\tcase insensitive
         assert!(tsv.len() > 200_000);
         std::fs::write(&verdicts, &tsv).unwrap();
 
-        let census_name = format!("{}-census.json", migration_word());
-        let census_schema = format!("{}-board-census/1", migration_word());
+        let census_name = "current-census.json".to_string();
+        let census_schema = "current-board-census/1".to_string();
         put(
             &journal.join(&census_name),
             &json!({
@@ -10093,5 +8249,30 @@ lane/e\tdeadbeef0\tmerged-forward\tcase insensitive
         assert_eq!(full["lanes"].as_array().map(Vec::len), Some(1));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn carry_line_draws_the_carry_fact_first() {
+        let mut facts = Map::new();
+        facts.insert("carry".into(), json!({
+            "verdict": "red", "live_seats": 3, "judged": 3, "red": 1, "amber": 1, "green": 1, "unjudged": 0,
+            "red_seats": ["fleet-alpha"], "amber_seats": ["fleet-beta"],
+            "worst": {"seat": "fleet-alpha", "detail": "last compaction missed: score dropped", "age_s": 7200},
+            "summary": "RED: 1 of 3 live seats carry a red badge (fleet-alpha); worst fleet-alpha (2h): last compaction missed: score dropped",
+            "basis": "test"
+        }));
+        let page = PageData { state: "ok".into(), sources: Vec::new(), facts };
+        let html = draw(&page);
+        let carry_at = html.find("<th>carry</th>").expect("the carry line is drawn");
+        let main_at = html.find("<th>main</th>").expect("the main line is drawn");
+        assert!(carry_at < main_at, "the carry banner reads above main: {html}");
+        assert!(html.contains("RED: 1 of 3 live seats carry a red badge (fleet-alpha)"), "{html}");
+        assert!(html.contains("worst fleet-alpha (2h)"), "{html}");
+
+        let mut facts = Map::new();
+        facts.insert("carry".into(), json!({"state": "UNKNOWN", "why": "console seat cards not read this pass"}));
+        let html = draw(&PageData { state: "ok".into(), sources: Vec::new(), facts });
+        assert!(html.contains("<th>carry</th>"), "{html}");
+        assert!(html.contains("UNKNOWN: console seat cards not read this pass"), "{html}");
     }
 }

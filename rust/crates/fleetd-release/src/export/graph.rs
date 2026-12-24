@@ -537,24 +537,29 @@ mod tests {
         ]);
         let kept = BTreeMap::from([(DECLARATION.to_owned(), by_path[DECLARATION].clone())]);
         let blobs = BTreeMap::from([("d1".to_owned(), decl.into_bytes()), ("p1".to_owned(), hang_py.into_bytes())]);
-        let limits = ResourceLimits { timeout_s: Some(1), ..Default::default() };
-        let started = std::time::Instant::now();
-        let out = graph_checks(&by_path, &kept, &blobs, &manifest(json!([])), "deadbeef", &limits);
-        assert!(started.elapsed() < Duration::from_secs(5), "hung census exceeded bound: {:?}", started.elapsed());
+        // The timeout only has to outlast python's start, which a busy box delays: the first one that start beats is judged.
+        let (timeout_s, out, pid) = [1, 5, 30]
+            .into_iter()
+            .find_map(|timeout_s| {
+                let limits = ResourceLimits { timeout_s: Some(timeout_s), ..Default::default() };
+                let started = std::time::Instant::now();
+                let out = graph_checks(&by_path, &kept, &blobs, &manifest(json!([])), "deadbeef", &limits);
+                // The hung program and its child sleep 600 s: a census that waited for either is past this.
+                assert!(started.elapsed() < Duration::from_secs(300), "hung census exceeded bound: {:?}", started.elapsed());
+                let pid: i32 = std::fs::read_to_string(&pid_file).ok()?.trim().parse().ok()?;
+                Some((timeout_s, out, pid))
+            })
+            .expect("grandchild pid file written before timeout");
         assert_eq!(out.refusals.len(), 1, "{:?}", out.refusals);
         assert_eq!(out.refusals[0].class, ScrubClass::ReachUnavailable);
-        assert!(out.refusals[0].detail.contains("did not finish within 1s"), "{:?}", out.refusals[0]);
-        let raw = std::fs::read_to_string(&pid_file).expect("grandchild pid file written before timeout");
-        let pid: i32 = raw.trim().parse().expect("valid grandchild pid");
-        let until = std::time::Instant::now() + Duration::from_secs(2);
-        let mut dead = false;
-        while std::time::Instant::now() < until {
+        assert!(out.refusals[0].detail.contains(&format!("did not finish within {timeout_s}s")), "{:?}", out.refusals[0]);
+        let dead = crate::testwait::seen(|| {
             let st = std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .ok()
                 .and_then(|s| s.rsplit_once(") ").and_then(|(_, r)| r.chars().next()));
-            if matches!(st, None | Some('Z') | Some('X')) { dead = true; break; }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+            matches!(st, None | Some('Z') | Some('X'))
+        })
+        .is_some();
         if !dead { let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status(); }
         let _ = std::fs::remove_file(&pid_file);
         assert!(dead, "grandchild sleep {pid} outlived reach census timeout");

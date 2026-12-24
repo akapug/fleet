@@ -105,6 +105,8 @@ export const descriptor: RungDescriptor = {
     "setting:hub_cost.loop_burst",
     "setting:hub_cost.loop_burst_programs",
     "setting:hub_cost.loop_literal_max",
+    "setting:hub_cost.loop_silent_max",
+    "setting:hub_cost.loop_unbounded_action",
     "setting:hub_cost.loop_paced_sleep_s",
     "setting:hub_cost.ptrace_protected_units",
     "setting:hub_cost.test_reroute",
@@ -114,11 +116,14 @@ export const descriptor: RungDescriptor = {
     "setting:hub_cost.needs",
     "setting:hub_cost.fab_spellings",
     "setting:hub_cost.hub_only",
+    "setting:hub_cost.must_run",
     "setting:hub_cost.hub_only_cpu_s",
     "setting:hub_cost.hub_only_programs",
     "setting:tools.foreground_auto_background",
     "setting:hub_cost.launchers",
     "setting:hub_cost.shape_words",
+    "setting:hub_cost.command_groups",
+    "setting:hub_cost.named_paths_max",
     "setting:hub_cost.tree_bucket_doublings",
     "setting:hub_cost.start_heavy",
     "setting:hub_cost.start_light",
@@ -169,6 +174,7 @@ const PY_S = "\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\
 const WORD = "\\p{L}\\p{N}_";
 const PUNCTUATION = "();<>|&";
 const PIPE = " | ";
+const CALL = " ; "; // Between the members of a call priced as one (book.rs CALL).
 const V_H = 6; // hubcost.py: N_H,H,N_L,L,T_H,T_L,V_H,V_L,E_H,SEEN,E_W,E_R = range(12)
 const V_L = 7;
 
@@ -521,13 +527,39 @@ function hubOnlyRow(
     const lead = row.split(/\s+/).filter(Boolean);
     if (lead.length === 0 || command.program !== lead[0]) continue;
     const verbs: string[] = [];
-    for (const w of command.words.slice(1)) {
+    for (const w of command.words.slice(command.program === "git" ? gitVerbAt(command.words, 0) : 1)) {
       if (verbs.length === lead.length - 1 || w.dynamic) break;
       if (!w.text.startsWith("-")) verbs.push(w.text);
     }
     if (verbs.length === lead.length - 1 && verbs.every((v, i) => v === lead[i + 1])) return lead.join(" ");
   }
   return null;
+}
+
+const PROGRAM_PLACE = /(?:^|[^A-Za-z0-9])(?:PATH|HOME)\+?=/;
+const DECLARES: ReadonlySet<string> = new Set(["export", "declare", "typeset", "readonly", "local", "unset"]);
+const REBINDS: ReadonlySet<string> = new Set(["alias", "hash", "read", "mapfile", "readarray", "getopts"]);
+
+/** Whether a call says where programs are found, or what a name runs: an assignment to PATH, HOME or a program's own
+ *  `*_HOME` or `*_PATH`, an alias, git's `--exec-path`, or a declaration the reader cannot settle. The words of such a call
+ *  do not say what it starts. */
+function movesPrograms(parsed: ShellRead, text: string): boolean {
+  return PROGRAM_PLACE.test(text) || parsed.commands.some((c) => REBINDS.has(c.program)
+    || (c.program === "printf" && c.words.some((w) => w.text.startsWith("-v")))
+    || (DECLARES.has(c.program) && c.words.some((w) => w.dynamic || PROGRAM_PLACE.test(w.text + "=")))
+    || c.words.some((w) => w.text.startsWith("--exec-path")));
+}
+
+/** Whether the running stop gives a call `hub_cost.hub_only_cpu_s`: every command it starts is one `hub_cost.hub_only` names, a
+ *  `hub_cost.transport_helpers` helper or a word of the shell, and none is in a loop, went unread or may be another program than it reads (`movesPrograms`). Anything else beside a
+ *  named command, known dear or never measured, keeps the call under `hub_cost.heavy_cpu_s`. */
+function hubOnlyWhole(parsed: ShellRead, text: string, rows: readonly string[], helpers: readonly string[]): boolean {
+  let named = false;
+  for (const c of parsed.commands) {
+    if (hubOnlyRow(c, rows) !== null) named = true;
+    else if (c.words.length > 0 && !FREE_PROGRAMS.has(c.program) && hubOnlyRow(c, helpers) === null) return false;
+  }
+  return named && parsed.unread === null && parsed.loops === 0 && parsed.loop_bodies.length === 0 && !movesPrograms(parsed, text);
 }
 
 /** `no_node_form`: why a call has no node form, else null. */
@@ -773,6 +805,18 @@ function wantsHelp(words: readonly KeyedWord[]): boolean {
   return words.some((w) => w.text === "-h" || w.text === "--help");
 }
 
+function wantsHelpOrVersion(entry: KeyedCommand): boolean {
+  const args = entry.words.slice(1);
+  if (wantsHelp(args)) return true;
+  const prog = entry.program;
+  const isTscOrVitest = (prog === "tsc" || prog === "vitest") && args.length === 1;
+  for (const w of args) {
+    if (w.text === "--") break;
+    if (!w.dynamic && (w.text === "--version" || w.text === "-V" || (isTscOrVitest && w.text === "-v"))) return true;
+  }
+  return false;
+}
+
 /** `reroute`: (new command, the moved commands, the disclosure) when every test run can go to a node in place. */
 function reroute(
   call: { readonly command: string | null; readonly cwd: string | null; readonly tool: string | null },
@@ -782,16 +826,24 @@ function reroute(
   launchers: readonly string[],
   bare: boolean,
   realpath: (path: string) => string,
+  noNode?: (entry: KeyedCommand) => boolean,
 ): Reroute | null {
   if (leads.length === 0 || !template || call.tool !== "Bash" || call.command === null) return null;
   const moved: KeyedCommand[] = [];
+  const rels: string[] = [];
   const roots: string[] = [];
   for (const entry of found) {
     const spelled = entry.shape[0] || "";
     if (leads.some((lead) => spelled === lead || spelled.startsWith(lead + " "))) {
-      if (wantsHelp(entry.words.slice(1))) return null;
-      if (!entry.root || realpath(entry.cwd || call.cwd || "") !== realpath(entry.root)) return null;
+      if (wantsHelpOrVersion(entry)) return null;
+      if (!entry.root) return null;
+      if (noNode && noNode(entry)) return null;
+      const realRoot = realpath(entry.root);
+      const realCwd = realpath(entry.cwd || call.cwd || "");
+      if (realCwd !== realRoot && !realCwd.startsWith(realRoot + "/")) return null;
+      const rel = realCwd === realRoot ? "" : realCwd.slice(realRoot.length + 1);
       moved.push(entry);
+      rels.push(rel);
       if (!roots.includes(entry.root)) roots.push(entry.root);
     }
   }
@@ -824,16 +876,22 @@ function reroute(
     head = pyFormat(BARE_RUN, [prefix, FAB_OWN]);
     prefix = BARE_NAME + " ";
   }
+  const subFor = (rel: string): string => rel === "" ? "" : "sh -c 'cd \"$1\" && shift && exec \"$@\"' _ " + shQuote(rel) + " ";
+  const paired = spans
+    .slice()
+    .sort((a, b) => a[0] - b[0])
+    .map((span, i) => ({ span, rel: rels[i] ?? "" }));
   let out = text;
-  const order = spans.map((span, at) => ({ span, at })).sort((a, b) => b.span[0] - a.span[0]);
-  for (const { span } of order) {
+  const order = paired.slice().sort((a, b) => b.span[0] - a.span[0]);
+  for (const { span, rel } of order) {
     const start = span[0];
     const end = span[1];
     const assigns = out.slice(start, end);
-    out = out.slice(0, start) + prefix + (assigns ? "env " : "") + out.slice(start);
+    out = out.slice(0, start) + prefix + subFor(rel) + (assigns ? "env " : "") + out.slice(start);
   }
   typed.sort((a, b) => a[0] - b[0]);
-  return { command: head + out, moved, note: disclosure(typed.map((pair) => pair[1]), formatTemplate(template, { repo: shQuote(root) })) };
+  const spelledPrefix = formatTemplate(template, { repo: shQuote(root) }) + subFor(rels[0] ?? "");
+  return { command: head + out, moved, note: disclosure(typed.map((pair) => pair[1]), spelledPrefix) };
 }
 
 /* * `charged_keys`: one key per command, except that a pipeline's members are one key (shapes joined by PIPE, in order,
@@ -1234,11 +1292,51 @@ function costToken(text: string): string | null {
   return null;
 }
 
+const NO_GROUPS: ReadonlySet<string> = new Set();
+
+const GIT_VALUED = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source"]);
+
+function gitVerbAt(words: readonly { readonly text: string; readonly dynamic: boolean }[], at: number): number {
+  let i = at + 1;
+  while (i < words.length && !words[i].dynamic && words[i].text.startsWith("-") && words[i].text !== "--help" && words[i].text !== "--") {
+    i += GIT_VALUED.has(words[i].text) ? 2 : 1;
+  }
+  return Math.min(i, words.length);
+}
+
+const GIT_PATH_VERBS = new Set(["add", "checkout", "diff", "log", "restore"]);
+
+/** Whether a path names one file by its looks: a dot inside its last part, and nothing that spreads (a folder, a glob,
+ *  git's `:` magic). */
+function namesAFile(path: string): boolean {
+  return !path.startsWith(":") && !/[*?[]/.test(path) && path.slice(path.lastIndexOf("/") + 1).indexOf(".") > 0;
+}
+
+/** Whether the git call whose verb stands at `at` works on a few named files only: `checkout --theirs a.rs` is not the
+ *  checkout of a branch, so it has a price of its own (`@paths`). More than `most` files (hub_cost.named_paths_max), a
+ *  folder, a glob or a computed word is priced as the whole tree. */
+function fewNamedPaths(words: readonly ShellReadWord[], at: number, most: number): boolean {
+  if (at >= words.length || words[at].dynamic || !GIT_PATH_VERBS.has(words[at].text)) return false;
+  const verb = words[at].text;
+  const args = words.slice(at + 1);
+  if (args.some((w) => w.dynamic || w.glob || w.split || w.text.startsWith("--pathspec-from-file"))) return false;
+  const dash = args.findIndex((w) => w.text === "--");
+  let names: readonly ShellReadWord[];
+  if (dash >= 0) names = args.slice(dash + 1);
+  else if (verb === "add" || verb === "restore"
+    || (verb === "checkout" && args.some((w) => w.text === "--theirs" || w.text === "--ours"))) {
+    names = args.filter((w) => !w.text.startsWith("-"));
+  } else return false;
+  return names.length > 0 && names.length <= most && names.every((w) => namesAFile(w.text));
+}
+
 /** `hubcost.shape`: full port matching Python `hubcost.py`, returning `[spelled, at, end]` or null. */
 function nativeShape(
   c: ShellCommand,
   launchers: ReadonlySet<string>,
   want: number,
+  groups: ReadonlySet<string> = NO_GROUPS,
+  namedMax: number = 0,
 ): readonly [string, number, number] | null {
   const words = c.words;
   if (words.length === 0 || words[0].dynamic || FREE_PROGRAMS.has(c.program)) return null;
@@ -1269,8 +1367,14 @@ function nativeShape(
   const parts: string[] = spelled === "ls" ? [spelled, lsMode(words.slice(at + 1))] : [spelled];
   let kept = 0;
   let extra = 0;
-  let i = at + 1;
+  let i = spelled === "git" ? gitVerbAt(words, at) : at + 1;
   let end = at + 1;
+  // hub_cost.command_groups: a program (or program-verb) whose next word is the command keeps that word too, so
+  // `T sub scan` and `T sub refs` are priced apart under a group `T sub`.
+  const named: string[] = [spelled];
+  if (!isPy && groups.has(spelled)) want = Math.max(want, 1);
+  const fab = spelled === "fab";
+  let dashed = false;
   while (i < words.length && (kept < want || extra < 3)) {
     const w = words[i];
     const t = w.text;
@@ -1285,7 +1389,15 @@ function nativeShape(
       }
       break;
     }
-    const tok = costToken(t);
+    if (t === "--") {
+      if (fab) break; // The words behind it are the node's, and price nothing here.
+      dashed = true;
+      i += 1;
+      continue;
+    }
+    // `--help` before `--` (and never after `python -c <code>`) prints and exits: its own shape, priced by its own
+    // runs, never by the work the same command does without it. So is a `fab` call that sends (`--detach`) and does not wait.
+    const tok = !dashed && (t === "--help" || (fab && t === "--detach")) ? t : costToken(t);
     if (tok !== null) {
       if (extra < 3) {
         parts.push(tok);
@@ -1304,6 +1416,7 @@ function nativeShape(
       kept += 1;
       i += 2;
       end = i;
+      dashed = true;
     } else if (t.startsWith("-") || t.includes("=")) {
       i += 1;
     } else if (t.length > 0 && t.charCodeAt(0) >= 48 && t.charCodeAt(0) <= 57 && NUM_ONLY.test(t)) {
@@ -1318,11 +1431,14 @@ function nativeShape(
       kept += 1;
       i += 1;
       end = i;
+      named.push(t);
+      if (!isPy && kept >= want && groups.has(named.join(" "))) want = kept + 1;
     }
   }
   if (kept < want && c.stdin_body) {
     parts.push("<<" + shapeHashSpace(c.stdin_body[0]));
   }
+  if (namedMax > 0 && spelled === "git" && fewNamedPaths(words, gitVerbAt(words, at), namedMax)) parts.push("@paths");
   return [parts.join(" "), at, end];
 }
 
@@ -2318,7 +2434,7 @@ function nativeStartReason(
 
 /** `hubcost.family`: shape family matching Python `hubcost.py`. */
 function shapeFamily(text: string): string {
-  if (text.includes(PIPE)) return text;
+  if (text.includes(PIPE) || text.includes(CALL)) return text;
   if (text.startsWith("python -m ")) return text.split(" ").slice(0, 3).join(" ");
   if (text.startsWith("ls @directory") || text.startsWith("ls @recursive") || text.startsWith("ls @unknown")) {
     return text.split(" ").slice(0, 2).join(" ");
@@ -2475,6 +2591,60 @@ function braceExpansionCount(text: string): number {
   return total;
 }
 
+function braceWords(w: ScanWord, room: number): ScanWord[] | null {
+  if (!w.glob || w.dynamic || w.split || !w.text.includes("{") || w.text.includes("\\")) return null;
+  const count = braceExpansionCount(w.text);
+  if (count < 2 || count > room) return null;
+  const texts = braceTexts(w.text);
+  if (texts === null || texts.length > room) return null;
+  return texts.map((text) => ({ text, dynamic: false, glob: /[*?[]/.test(text), split: false, literal_prefix: null }));
+}
+
+/** The expansion of the first brace list in `text` and, recursively, of the ones after it; null when a brace is not a
+ *  comma list (see `braceWords`). */
+function braceTexts(text: string): string[] | null {
+  const open = text.indexOf("{");
+  if (open < 0) return [text];
+  let depth = 0;
+  let close = -1;
+  let commas = false;
+  for (let k = open; k < text.length; k++) {
+    const ch = text[k];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) { close = k; break; }
+    } else if (ch === "," && depth === 1) commas = true;
+  }
+  if (close < 0 || !commas) return null;
+  const head = text.slice(0, open);
+  const tail = text.slice(close + 1);
+  const out: string[] = [];
+  for (const alt of splitTopCommas(text.slice(open + 1, close))) {
+    const more = braceTexts(head + alt + tail);
+    if (more === null) return null;
+    out.push(...more);
+  }
+  return out;
+}
+
+/** A scanner's words with each literal brace list expanded (`braceWords`) within `room` names, and the names used. */
+function braceArgs(args: readonly ScanWord[], room: number): readonly [readonly ScanWord[], number] {
+  if (!args.some((w) => w.glob && w.text.includes("{"))) return [args, 0];
+  const out: ScanWord[] = [];
+  let used = 0;
+  for (const w of args) {
+    const words = braceWords(w, room - used);
+    if (words === null) {
+      out.push(w);
+    } else {
+      out.push(...words);
+      used += words.length;
+    }
+  }
+  return [out, used];
+}
+
 function pySpawnProgram(call: PyCall): string | null {
   const [words, rawText] = decodePySpawn(call);
   let argv: readonly string[] | null = null;
@@ -2490,10 +2660,218 @@ function pySpawnProgram(call: PyCall): string | null {
   return slash >= 0 ? raw.slice(slash + 1) : raw;
 }
 
-function pyIterSmallLiteral(iterToks: readonly PyTok[], literalMax: number): boolean {
-  if (iterToks.length === 0) return false;
-  const expr = parsePyExpr(iterToks);
-  return expr !== null && expr.k === "list" && expr.elts.length <= literalMax;
+interface PyLoopHit {
+  readonly what: string;
+  readonly hard: boolean;
+  readonly count: number | null;
+}
+
+const PY_UNSAFE_DYNAMIC_IDS: ReadonlySet<string> = new Set(["exec", "eval", "globals", "locals", "vars", "setattr"]);
+
+function pyHasStarredElt(part: readonly PyTok[]): boolean {
+  if (part.length === 0) return false;
+  if (part[0].k === "**") return true;
+  if (part[0].k === "other" && part.length > 1) {
+    const next = part[1].k;
+    if (next === "id" || next === "(" || next === "[" || next === "{" || next === "str" || next === "bytes" || next === "fstr") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function pyLiteralSeqLen(slice: readonly PyTok[]): number | null {
+  if (slice.length === 0) return null;
+  const first = slice[0].k;
+  if ((first === "[" || first === "(" || first === "{") && pyMatchingClose(slice, 0) === slice.length - 1) {
+    const inner = slice.slice(1, -1);
+    if (inner.length === 0) return 0;
+    if (pyHasTop(inner, "for")) return null;
+    if (first === "(" && !pyHasTop(inner, ",")) return pyLiteralSeqLen(inner);
+    const parts = pySplitTopCommas(inner);
+    for (const part of parts) {
+      if (part.length === 0 || pyHasStarredElt(part)) return null;
+    }
+    return parts.length;
+  }
+  return null;
+}
+
+function pySafeReadUse(toks: readonly PyTok[], j: number, lenShadowed: boolean): boolean {
+  const prev = j > 0 ? toks[j - 1] : null;
+  const next = j + 1 < toks.length ? toks[j + 1] : null;
+  if (prev !== null && prev.k === ".") return true;
+  if (prev !== null && prev.k === "id" && prev.v === "in") {
+    if (next === null) return true;
+    const nk = next.k;
+    if (nk === "other" || nk === "]" || nk === ")" || nk === "}" || nk === "nl" || nk === ";" || nk === ",") return true;
+    if (nk === "id" && (next.v === "if" || next.v === "for" || next.v === "and" || next.v === "or")) return true;
+    return false;
+  }
+  if (!lenShadowed && j >= 2 && prev !== null && prev.k === "(" && next !== null && next.k === ")"
+    && toks[j - 2].k === "id" && (toks[j - 2] as { readonly v: string }).v === "len") {
+    return true;
+  }
+  return false;
+}
+
+function pyCollectLiteralBindings(toks: readonly PyTok[], fexprs: readonly (readonly PyTok[])[]): Map<string, number> {
+  const out: Map<string, number> = new Map();
+  const n = toks.length;
+  let lenShadowed = false;
+  const candidates: Map<string, { readonly len: number; readonly bindAt: number }> = new Map();
+  const disqualified: Set<string> = new Set();
+
+  for (let i = 0; i < n; i++) {
+    const t = toks[i];
+    if (t.k !== "id") continue;
+    const name = t.v;
+    if (PY_UNSAFE_DYNAMIC_IDS.has(name)) return out;
+    if (name === "import" && i + 1 < n && toks[i + 1].k === "other") return out;
+    if ((name === "def" || name === "class") && i + 1 < n && toks[i + 1].k === "id"
+      && (toks[i + 1] as { readonly v: string }).v === "len") {
+      lenShadowed = true;
+    }
+    if (name === "len" && (
+      (i + 1 < n && toks[i + 1].k === "=")
+      || (i > 0 && toks[i - 1].k === "id" && ((toks[i - 1] as { readonly v: string }).v === "as" || (toks[i - 1] as { readonly v: string }).v === "for"))
+    )) {
+      lenShadowed = true;
+    }
+    if ((i === 0 || toks[i - 1].k === "nl" || toks[i - 1].k === ";") && i + 1 < n && toks[i + 1].k === "=") {
+      let end = i + 2;
+      let depth = 0;
+      while (end < n) {
+        const ek = toks[end].k;
+        if (ek === "(" || ek === "[" || ek === "{") depth += 1;
+        else if (ek === ")" || ek === "]" || ek === "}") depth = Math.max(0, depth - 1);
+        else if (depth === 0 && (ek === "nl" || ek === ";")) break;
+        end += 1;
+      }
+      if (candidates.has(name)) {
+        disqualified.add(name);
+      } else {
+        const len = pyLiteralSeqLen(toks.slice(i + 2, end));
+        if (len !== null) candidates.set(name, { len, bindAt: i });
+        else disqualified.add(name);
+      }
+    }
+  }
+  if (candidates.size === 0) return out;
+
+  for (let j = 0; j < n; j++) {
+    const t = toks[j];
+    if (t.k !== "id") continue;
+    const cand = candidates.get(t.v);
+    if (cand === undefined || j === cand.bindAt) continue;
+    if (!pySafeReadUse(toks, j, lenShadowed)) disqualified.add(t.v);
+  }
+  for (const fe of fexprs) {
+    for (let j = 0; j < fe.length; j++) {
+      const t = fe[j];
+      if (t.k !== "id" || !candidates.has(t.v)) continue;
+      if (!pySafeReadUse(fe, j, lenShadowed)) disqualified.add(t.v);
+    }
+  }
+  for (const [name, cand] of candidates) {
+    if (!disqualified.has(name)) out.set(name, cand.len);
+  }
+  return out;
+}
+
+function pyFindLargeLiteralBinding(src: string, name: string): number | null {
+  if (src.indexOf("exec(") >= 0 || src.indexOf("eval(") >= 0 || src.indexOf("globals(") >= 0
+    || src.indexOf("locals(") >= 0 || src.indexOf("vars(") >= 0 || src.indexOf("setattr(") >= 0
+    || src.indexOf("import *") >= 0) {
+    return null;
+  }
+  const n = src.length;
+  const nameLen = name.length;
+  let pos = 0;
+  let visits = 0;
+  let boundLen: number | null = null;
+  while (pos < n) {
+    const at = src.indexOf(name, pos);
+    if (at < 0) break;
+    pos = at + nameLen;
+    if (!pyWordAt(src, at, nameLen)) continue;
+    visits += 1;
+    if (visits > 64) return null;
+    const lineStart = at > 0 ? src.lastIndexOf("\n", at - 1) + 1 : 0;
+    let first = lineStart;
+    while (first < at && (src.charCodeAt(first) === 32 || src.charCodeAt(first) === 9)) first += 1;
+    if (first < at && src.charCodeAt(first) === 35) continue;
+    let before = at - 1;
+    while (before >= lineStart && (src.charCodeAt(before) === 32 || src.charCodeAt(before) === 9)) before -= 1;
+    let after = at + nameLen;
+    while (after < n && (src.charCodeAt(after) === 32 || src.charCodeAt(after) === 9)) after += 1;
+    const isLineStartAssign = (before < lineStart || src.charCodeAt(before) === 59)
+      && after < n && src.charCodeAt(after) === 61 && src.charCodeAt(after + 1) !== 61;
+    if (isLineStartAssign) {
+      if (boundLen !== null) return null;
+      let rhsStart = after + 1;
+      while (rhsStart < n && (src.charCodeAt(rhsStart) === 32 || src.charCodeAt(rhsStart) === 9)) rhsStart += 1;
+      const openCh = src[rhsStart];
+      if (openCh !== "[" && openCh !== "(" && openCh !== "{") return null;
+      let rhsEnd = rhsStart;
+      let depth = 0;
+      let q = "";
+      const limit = Math.min(n, rhsStart + PY_LOOP_SMALL_BYTES);
+      while (rhsEnd < limit) {
+        const c = src[rhsEnd];
+        if (q !== "") {
+          if (c === "\\") rhsEnd += 2;
+          else if (c === q) { q = ""; rhsEnd += 1; }
+          else rhsEnd += 1;
+          continue;
+        }
+        if (c === "#") {
+          const nl = src.indexOf("\n", rhsEnd);
+          rhsEnd = nl < 0 ? limit : nl + 1;
+          continue;
+        }
+        if (c === "'" || c === '"') { q = c; rhsEnd += 1; continue; }
+        if (c === "[" || c === "(" || c === "{") depth += 1;
+        else if (c === "]" || c === ")" || c === "}") {
+          depth -= 1;
+          if (depth === 0) { rhsEnd += 1; break; }
+        }
+        rhsEnd += 1;
+      }
+      if (depth !== 0) return null;
+      let trail = rhsEnd;
+      while (trail < n && (src.charCodeAt(trail) === 32 || src.charCodeAt(trail) === 9)) trail += 1;
+      if (trail < n && src[trail] !== "\n" && src[trail] !== "\r" && src[trail] !== ";" && src[trail] !== "#") return null;
+      const rhsLex = tokenizePy(src.slice(rhsStart, rhsEnd));
+      if (rhsLex === null) return null;
+      const len = pyLiteralSeqLen(rhsLex[0]);
+      if (len === null) return null;
+      boundLen = len;
+      pos = rhsEnd;
+      continue;
+    }
+    if (at > 0 && src.charCodeAt(at - 1) === 46) continue;
+    const prevSlice = src.slice(Math.max(lineStart, at - 6), at);
+    if (/(?:^|[\s(\[{])in[ \t]+$/.test(prevSlice)) {
+      const nextCh = after < n ? src[after] : "\n";
+      if (nextCh === ":" || nextCh === "]" || nextCh === ")" || nextCh === "}" || nextCh === "\n" || nextCh === "\r" || nextCh === ";" || nextCh === ",") {
+        continue;
+      }
+    }
+    return null;
+  }
+  return boundLen;
+}
+
+function pyIterLiteralCount(iterToks: readonly PyTok[], bindings?: ReadonlyMap<string, number>): number | null {
+  if (iterToks.length === 0) return null;
+  const direct = pyLiteralSeqLen(iterToks);
+  if (direct !== null) return direct;
+  if (bindings !== undefined && iterToks.length === 1 && iterToks[0].k === "id") {
+    const bound = bindings.get(iterToks[0].v);
+    if (bound !== undefined) return bound;
+  }
+  return null;
 }
 
 const PY_LOOP_SMALL_BYTES = 4096;
@@ -2526,9 +2904,13 @@ function pyCheckComprehensions(
   toks: readonly PyTok[],
   imports: Map<string, string>,
   spawns: (program: string) => boolean,
+  silentMax: number,
   literalMax: number,
+  unboundedRefuse: boolean,
   lang: string,
-): string | null {
+  bindings?: ReadonlyMap<string, number>,
+): PyLoopHit | null {
+  let advised: PyLoopHit | null = null;
   for (let i = 0; i < toks.length; i++) {
     const k = toks[i].k;
     if (k !== "[" && k !== "(" && k !== "{") continue;
@@ -2562,18 +2944,22 @@ function pyCheckComprehensions(
         break;
       }
     }
-    if (pyIterSmallLiteral(inner.slice(inAt + 1, iterEnd), literalMax)) continue;
+    const count = pyIterLiteralCount(inner.slice(inAt + 1, iterEnd), bindings);
+    if (count !== null && count <= silentMax && count <= literalMax) continue;
     const calls: PyCall[] = [];
     if (findPyCalls(inner.slice(0, forAt), imports, calls)) {
       for (const call of calls) {
         const prog = pySpawnProgram(call);
         if (prog !== null && spawns(prog)) {
-          return "`" + prog + "` once per item of a Python comprehension loop (`" + lang + "`)";
+          const what = "`" + prog + "` once per item of a Python comprehension loop (`" + lang + "`)";
+          const hard = (count !== null && count > literalMax) || (count === null && unboundedRefuse);
+          if (hard) return { what, hard: true, count };
+          if (advised === null) advised = { what, hard: false, count };
         }
       }
     }
   }
-  return null;
+  return advised;
 }
 
 function pyCollectLargeImports(src: string, imports: Map<string, string>): void {
@@ -2640,9 +3026,11 @@ function pyLoopBurstLarge(
   src: string,
   lang: string,
   spawns: (program: string) => boolean,
+  silentMax: number,
   literalMax: number,
+  unboundedRefuse: boolean,
   pacedS: number,
-): string | null {
+): PyLoopHit | null {
   // Fast native C `indexOf` gates keep large scripts (e.g. 120 KiB heredocs) well under QuickJS's step budget.
   if (src.indexOf("for") < 0 && src.indexOf("while") < 0) return null;
   if (src.indexOf("import") < 0) return null;
@@ -2655,6 +3043,7 @@ function pyLoopBurstLarge(
 
   const n = src.length;
   let tokCalls = 0;
+  let advised: PyLoopHit | null = null;
 
   // Comprehensions and statement `for` / `while` loops located via native `indexOf`, avoiding whole-file lex/split.
   for (const kw of ["for", "while"] as const) {
@@ -2689,8 +3078,11 @@ function pyLoopBurstLarge(
         tokCalls += 1;
         const lexed = tokenizePy(line);
         if (lexed !== null) {
-          const hit = pyCheckComprehensions(lexed[0], imports, spawns, literalMax, lang);
-          if (hit !== null) return hit;
+          const hit = pyCheckComprehensions(lexed[0], imports, spawns, silentMax, literalMax, unboundedRefuse, lang);
+          if (hit !== null) {
+            if (hit.hard) return hit;
+            if (advised === null) advised = hit;
+          }
         }
         continue;
       }
@@ -2700,10 +3092,18 @@ function pyLoopBurstLarge(
       const isFor = kw === "for" ? /^for\s+.+\bin\s+(.+):(.*)$/.exec(trimmed) : null;
       const isWhile = kw === "while" ? /^while\s+.+:(.*)$/.exec(trimmed) : null;
       if (isFor === null && isWhile === null) continue;
+      let count: number | null = null;
       if (isFor !== null) {
         tokCalls += 1;
         const iterLex = tokenizePy(isFor[1]);
-        if (iterLex !== null && pyIterSmallLiteral(iterLex[0], literalMax)) continue;
+        if (iterLex !== null) {
+          count = pyIterLiteralCount(iterLex[0]);
+          if (count === null && iterLex[0].length === 1 && iterLex[0][0].k === "id" && tokCalls < PY_LOOP_MAX_TOK_CALLS) {
+            tokCalls += 1;
+            count = pyFindLargeLiteralBinding(src, iterLex[0][0].v);
+          }
+        }
+        if (count !== null && count <= silentMax && count <= literalMax) continue;
       }
       const indent = at - lineStart;
       const tail = (isFor !== null ? isFor[2] : (isWhile as RegExpExecArray)[1]).trim();
@@ -2735,14 +3135,26 @@ function pyLoopBurstLarge(
       }
       if (bodyParts.length === 0) continue;
       tokCalls += 1;
-      const hit = pyCheckStmtBody(bodyParts.join("\n"), kw, imports, spawns, lang, pacedS);
-      if (hit !== null) return hit;
+      const what = pyCheckStmtBody(bodyParts.join("\n"), kw, imports, spawns, lang, pacedS);
+      if (what !== null) {
+        const hard = kw === "while" || (count !== null && count > literalMax) || (count === null && unboundedRefuse);
+        if (hard) return { what, hard: true, count };
+        if (advised === null) advised = { what, hard: false, count };
+      }
     }
   }
-  return null;
+  return advised;
 }
 
-function pyLoopBurst(parsed: ShellRead, spawns: (program: string) => boolean, literalMax: number, pacedS: number): string | null {
+function pyLoopBurst(
+  parsed: ShellRead,
+  spawns: (program: string) => boolean,
+  silentMax: number,
+  literalMax: number,
+  unboundedRefuse: boolean,
+  pacedS: number,
+): PyLoopHit | null {
+  let advised: PyLoopHit | null = null;
   for (const [lang, src] of parsed.scripts) {
     if (!lang.startsWith("python")) continue;
     const owner = parsed.commands.find((c) => c.origin !== "remote" && c.program === lang && (
@@ -2750,8 +3162,11 @@ function pyLoopBurst(parsed: ShellRead, spawns: (program: string) => boolean, li
     ));
     if (!owner) continue;
     if (src.length > PY_LOOP_SMALL_BYTES) {
-      const hit = pyLoopBurstLarge(src, lang, spawns, literalMax, pacedS);
-      if (hit !== null) return hit;
+      const hit = pyLoopBurstLarge(src, lang, spawns, silentMax, literalMax, unboundedRefuse, pacedS);
+      if (hit !== null) {
+        if (hit.hard) return hit;
+        if (advised === null) advised = hit;
+      }
       continue;
     }
     if (!pyMaySpawn(src) || !/\b(?:for|while)\b/.test(src)) continue;
@@ -2761,10 +3176,14 @@ function pyLoopBurst(parsed: ShellRead, spawns: (program: string) => boolean, li
     const imports: Map<string, string> = new Map();
     collectPyImports(toks, imports);
     if (imports.size === 0) continue;
+    const bindings = pyCollectLiteralBindings(toks, lexed[1]);
 
     // Comprehensions: `[subprocess.run(["git", ...]) for x in iter]`
-    const compHit = pyCheckComprehensions(toks, imports, spawns, literalMax, lang);
-    if (compHit !== null) return compHit;
+    const compHit = pyCheckComprehensions(toks, imports, spawns, silentMax, literalMax, unboundedRefuse, lang, bindings);
+    if (compHit !== null) {
+      if (compHit.hard) return compHit;
+      if (advised === null) advised = compHit;
+    }
 
     // Statement `for ... in ...:` / `while ...:` blocks
     const lines = src.split("\n");
@@ -2775,9 +3194,11 @@ function pyLoopBurst(parsed: ShellRead, spawns: (program: string) => boolean, li
       const isFor = /^for\s+.+\bin\s+(.+):(.*)$/.exec(trimmed);
       const isWhile = isFor === null ? /^while\s+.+:(.*)$/.exec(trimmed) : null;
       if (isFor === null && isWhile === null) continue;
+      let count: number | null = null;
       if (isFor !== null) {
         const iterLex = tokenizePy(isFor[1]);
-        if (iterLex !== null && pyIterSmallLiteral(iterLex[0], literalMax)) continue;
+        count = iterLex !== null ? pyIterLiteralCount(iterLex[0], bindings) : null;
+        if (count !== null && count <= silentMax && count <= literalMax) continue;
       }
       const indent = rawLine.length - rawLine.trimStart().length;
       const tail = (isFor !== null ? isFor[2] : (isWhile as RegExpExecArray)[1]).trim();
@@ -2792,42 +3213,322 @@ function pyLoopBurst(parsed: ShellRead, spawns: (program: string) => boolean, li
         bodyParts.push(bt);
       }
       if (bodyParts.length === 0) continue;
-      const hit = pyCheckStmtBody(bodyParts.join("\n"), isFor !== null ? "for" : "while", imports, spawns, lang, pacedS);
-      if (hit !== null) return hit;
+      const kind: "for" | "while" = isFor !== null ? "for" : "while";
+      const what = pyCheckStmtBody(bodyParts.join("\n"), kind, imports, spawns, lang, pacedS);
+      if (what !== null) {
+        const hard = kind === "while" || (count !== null && count > literalMax) || (count === null && unboundedRefuse);
+        if (hard) return { what, hard: true, count };
+        if (advised === null) advised = { what, hard: false, count };
+      }
+    }
+  }
+  return advised;
+}
+
+/** One command of a pipeline as its words, the program first. */
+type Stage = readonly string[];
+/** What a pipeline prints, as far as its text says: at most `lines` lines (null: nothing bounds them), and whether each
+ *  line is one word. A file name counts as one word, though it may hold a space. */
+interface Printed {
+  readonly lines: number | null;
+  readonly oneWord: boolean;
+}
+const UNSAID: Printed = { lines: null, oneWord: false };
+
+/** `-N`, `-n N`, `-nN`, and `--NAME=N` or `--NAME N`: the largest count the options before `--` set, null when none does. */
+function countOption(args: Stage, name: string): number | null {
+  let most: number | null = null;
+  for (const [i, a] of args.entries()) {
+    if (a === "--") break;
+    const own = a === "-n" || a === "--" + name ? args[i + 1] ?? "" : a.replace("--" + name + "=", "").replace(/^-n?(?=[0-9])/, "");
+    if (own !== a && /^[0-9]+$/.test(own)) most = Math.max(most ?? 0, Number(own));
+  }
+  return most;
+}
+
+/** The lines `head` or `tail` keeps: its literal count, 10 without one; null for bytes, all-but-N, from-N, -f, and for
+ *  files it prints that many of each (two words, a glob, a brace list, an expansion). */
+function keptLines(args: Stage): number | null {
+  const rest = args.join(" ").replace(/(^|\s)(?:-[0-9]+|-n ?[0-9]+|--lines[= ][0-9]+)(?=\s|$)/, "$1").trim();
+  if (rest.startsWith("-") || /[\s*?[\]{}$]/.test(rest)) return null;
+  return countOption(args, "lines") ?? 10;
+}
+
+/** A `grep -o` pattern that cannot match a space: no `.`, no negated class, no blank. */
+function matchesOneWord(args: Stage): boolean {
+  const pattern = args.filter((a) => !a.startsWith("-"));
+  return pattern.length > 0 && !/[\s.]|\[\^|\\[sSWDnt]/.test(pattern[0].replace(/\\\./g, ""));
+}
+
+const GIT_NAME_LISTS: Readonly<Record<string, RegExp>> = {
+  "ls-files": /^(?!-s$|--stage$|-u$|--unmerged$|-t$|-v$|-z$|--eol$|--debug$|--format)/,
+  "ls-tree": /^(?!-l$|--long$|-z$|--format)/,
+  "diff": /^--(?:name-only|cached|staged|no-renames|diff-filter=[A-Za-z]+)?$/,
+  "grep": /^(?!-z$|-c$|-n$|-h$|-O|--count$|-p$|-W$)/,
+  "rev-list": /^(?!--(?:parents|children|objects|timestamp|header|pretty|format|left-right|graph|count|bisect|boundary|cherry))/,
+};
+const GIT_ONE_ATOM = /^--(?:format|pretty)=(?:format:|tformat:)?%(?:[hH]|\((?:refname|refname:short|objectname|objectname:short)\))$/;
+
+/** What `git ARGS` prints. */
+function gitPrints(words: Stage): Printed {
+  let at = 0;
+  while (at < words.length && words[at].startsWith("-")) at += words[at] === "-C" || words[at] === "-c" ? 2 : 1;
+  const verb = words[at];
+  const args = words.slice(at + 1);
+  const plain = args.every((a) => /^[A-Za-z0-9_.\/~=-]+$/.test(a) && !a.includes(".."));
+  if (verb === "merge-base") return plain && !args.some((a) => a.startsWith("-")) ? { lines: 1, oneWord: true } : UNSAID;
+  if (verb === "rev-parse") {
+    const revs = args.filter((a) => !/^--(?:short(?:=[0-9]+)?|verify|quiet)$/.test(a));
+    return plain && !revs.some((a) => a.startsWith("-")) ? { lines: revs.length, oneWord: true } : UNSAID;
+  }
+  if (verb === "log") {
+    // A patch, a stat or a name list prints lines past the one the format does.
+    const extra = args.some((a) => /^(?:-p|-u|-U[0-9]*|-c|-cc|-m|-L.*|-z|--(?:patch|stat|numstat|shortstat|summary|raw|name-|graph|cc|dirstat|compact|show-).*)$/.test(a));
+    if (extra || !args.some((a) => GIT_ONE_ATOM.test(a))) return UNSAID;
+    return { lines: countOption(args, "max-count"), oneWord: true };
+  }
+  if (verb === "for-each-ref") return { lines: countOption(args, "count"), oneWord: args.some((a) => GIT_ONE_ATOM.test(a)) };
+  if (!Object.prototype.hasOwnProperty.call(GIT_NAME_LISTS, verb ?? "")) return UNSAID;
+  if (!args.every((a) => !a.startsWith("-") || GIT_NAME_LISTS[verb].test(a))) return UNSAID;
+  if ((verb === "ls-tree" || verb === "diff") && !args.includes("--name-only")) return UNSAID;
+  if (verb === "grep" && !args.some((a) => /^-[a-zA-Z]*l[a-zA-Z]*$/.test(a) || a === "--files-with-matches")) return UNSAID;
+  return { lines: verb === "rev-list" ? countOption(args, "max-count") : null, oneWord: true };
+}
+
+/** What a pipeline's first command prints; `listed` counts the files `ls` words name, null when it cannot. */
+function sourcePrints(stage: Stage, listed: (words: Stage, dirsAsNames: boolean) => number | null): Printed {
+  const [program, ...args] = stage;
+  const options = args.filter((a) => a.startsWith("-"));
+  switch (program.replace(/^.*\//, "")) {
+    case "head":
+    case "tail":
+      // Only what it keeps of a pipe is a bound a loop may count (filterPrints). Standing first it reads a file, or this
+      // hook's own input, and one line of either may hold any number of words.
+      return UNSAID;
+    case "git":
+      return gitPrints(args);
+    case "pgrep":
+      return { lines: null, oneWord: !options.some((a) => /^-[a-z]*[al]|^--list|^-d|^--del/.test(a)) };
+    case "ls":
+      if (!options.every((a) => /^-[1AadhrtuvSUc]+$/.test(a))) return UNSAID;
+      return { lines: listed(args.filter((a) => !a.startsWith("-")), options.some((a) => a.includes("d"))), oneWord: true };
+    case "grep":
+    case "rg":
+      return { lines: null, oneWord: options.some((a) => /^-[a-zA-Z]*l[a-zA-Z]*$/.test(a)) || (options.some((a) => /^-[a-zA-Z]*o[a-zA-Z]*$/.test(a))
+        && options.every((a) => /^-[ohinEPwFa]+$/.test(a)) && matchesOneWord(args)) };
+    case "find":
+      return { lines: null, oneWord: !options.some((a) => /^-(?:exec|ok|printf|print0|fprint|ls|fls)/.test(a)) };
+    default:
+      return UNSAID;
+  }
+}
+
+/** What a filter prints of what it reads. One it does not know may print any number of lines. */
+function filterPrints(stage: Stage, read: Printed): Printed {
+  const [program, ...args] = stage;
+  switch (program.replace(/^.*\//, "")) {
+    case "head":
+    case "tail": {
+      const kept = keptLines(args);
+      if (kept === null || args.some((a) => !a.startsWith("-") && !/^[0-9]+$/.test(a))) return UNSAID;
+      return { lines: read.lines === null ? kept : Math.min(kept, read.lines), oneWord: read.oneWord };
+    }
+    case "sort":
+      return args.every((a) => /^-?[bdfghikMnrRsuV0-9,.]+$/.test(a)) ? read : UNSAID;
+    case "uniq":
+      return args.every((a) => /^-[diu]+$/.test(a)) ? read : UNSAID;
+    case "tac":
+      return args.length === 0 ? read : UNSAID;
+    case "grep": {
+      let hasE = false;
+      let onlyMatch = false;
+      const pos: string[] = [];
+      let endOpts = false;
+      let maxCount: number | null = null;
+      for (let i = 0; i < args.length; i += 1) {
+        const a = args[i];
+        if (!endOpts && a === "--") { endOpts = true; continue; }
+        if (!endOpts && a.startsWith("-") && a.length > 1) {
+          if (a === "-e" || a === "--regexp") {
+            if (i + 1 >= args.length) return UNSAID;
+            hasE = true;
+            i += 1;
+            continue;
+          }
+          if (a.startsWith("-e") || a.startsWith("--regexp=")) { hasE = true; continue; }
+          if (a === "-m" || a === "--max-count") {
+            const next = args[i + 1] ?? "";
+            if (!/^[0-9]+$/.test(next)) return UNSAID;
+            maxCount = maxCount === null ? Number(next) : Math.min(maxCount, Number(next));
+            i += 1;
+            continue;
+          }
+          const mInline = /^(?:-m|--max-count=)([0-9]+)$/.exec(a);
+          if (mInline) {
+            const n = Number(mInline[1]);
+            maxCount = maxCount === null ? n : Math.min(maxCount, n);
+            continue;
+          }
+          if (/^-[vEFPiwxaIshnq]+$/.test(a)) continue;
+          if (/^-[oEPFiwa]+$/.test(a)) { onlyMatch = true; continue; }
+          return UNSAID;
+        }
+        pos.push(a);
+      }
+      if (hasE ? pos.length !== 0 : pos.length !== 1) return UNSAID;
+      if (!onlyMatch) {
+        const lines = maxCount === null ? read.lines : (read.lines === null ? maxCount : Math.min(read.lines, maxCount));
+        return { lines, oneWord: read.oneWord };
+      }
+      return { lines: null, oneWord: !hasE && matchesOneWord(pos) };
+    }
+    case "cut": {
+      const text = args.join(" ");
+      if (text.trim().length === 0 || !/^(?:-d ?(?:.| )|-f ?[0-9]+|(?:-[cb] ?|--(?:characters|bytes)[= ])(?:[0-9]+(?:-[0-9]*)?|-[0-9]+)(?:,(?:[0-9]+(?:-[0-9]*)?|-[0-9]+))*| )+$/.test(text)) return UNSAID;
+      // A field cut at spaces may still hold tabs, so it is one word only when its line was.
+      return read;
+    }
+    case "awk":
+      // One field of each line it prints: a field of the default separator is one word.
+      return args.length === 1 && /^[^{}]*\{ *print +\$(?:[1-9][0-9]*|NF) *;? *\}\s*$/.test(args[0]) ? { lines: read.lines, oneWord: true } : UNSAID;
+    default:
+      return UNSAID;
+  }
+}
+
+function pipelinePrints(stages: readonly Stage[], listed: (words: Stage, dirsAsNames: boolean) => number | null): Printed {
+  return stages.slice(1).reduce((read, stage) => filterPrints(stage, read), sourcePrints(stages[0], listed));
+}
+
+/** The commands of a one-line pipeline text, quotes read; null for a list, a group, a nested expansion or a redirect
+ *  other than `2>/dev/null` and `2>&1`. */
+function pipelineStages(text: string): Stage[] | null {
+  if (/[\n\x60]/.test(text)) return null;
+  const words = shlexWords(text);
+  if (words === null) return null;
+  const stages: string[][] = [[]];
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i];
+    if (w === "2" && ((words[i + 1] === ">" && words[i + 2] === "/dev/null") || (words[i + 1] === ">&" && words[i + 2] === "1"))) {
+      i += 2;
+    } else if (w === "|") {
+      stages.push([]);
+    } else if (isPunctuationRun(w)) {
+      return null;
+    } else if (stages[stages.length - 1].length > 0 || !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
+      stages[stages.length - 1].push(w);
+    }
+  }
+  return stages.every((s) => s.length > 0) ? stages : null;
+}
+
+/** How one loop's list is read: where its globs expand, and the call's own text for what a variable was set to. */
+interface LoopReading {
+  readonly host: Host;
+  /** Every directory the loop may start in; empty when that cannot be said. */
+  readonly cwds: readonly string[];
+  readonly globstar: boolean;
+  /** hub_cost.glob_max_entries. */
+  readonly budget: number;
+  /** hub_cost.loop_literal_max. */
+  readonly most: number;
+  /** hub_cost.loop_silent_max. */
+  readonly silentMax: number;
+  readonly command: string;
+}
+
+/** The names glob `word` matches, the most of any directory the loop may start in; null when one cannot be said. A glob
+ *  matching nothing is unknown, not one word: the call itself may make the files before the loop runs. */
+function globMatches(at: LoopReading, w: ScanWord): readonly string[] | null {
+  const word = starsAsBash(w, at.globstar);
+  if (!scanListable(word) || at.budget <= 0 || w.text.includes("{")) return null;
+  let most: readonly string[] | null = null;
+  for (const cwd of word.text.startsWith("/") ? ["/"] : at.cwds) {
+    const [names] = globNames(at.host, word, cwd, at.budget);
+    if (names === null) return null;
+    if (names.length === 1 && names[0] === word.text) continue;
+    if (most === null || names.length > most.length) most = names;
+  }
+  return most;
+}
+
+/** The lines `ls WORD...` prints when its words are files, or any names under -d; null when one may be a directory. */
+function listedFiles(at: LoopReading, words: Stage, dirsAsNames: boolean): number | null {
+  if (words.length === 0) return null;
+  let total = 0;
+  for (const text of words) {
+    if (/[$~{]/.test(text)) return null;
+    const glob = /[*?[]/.test(text);
+    const names = glob ? globMatches(at, { text, dynamic: false, glob, split: false, literal_prefix: null }) : [text];
+    if (names === null) return null;
+    total += names.length;
+    if (total > at.most) return total;
+    for (const name of dirsAsNames ? [] : names) {
+      for (const cwd of name.startsWith("/") ? ["/"] : at.cwds) {
+        if (at.host.fact("path.stat", { path: pyJoin(cwd, name), follow: true }).kind === "dir") return null;
+      }
+      if (at.cwds.length === 0 && !name.startsWith("/")) return null;
+    }
+  }
+  return total;
+}
+
+/** The `$(...)` that starts `text`, to its closing parenthesis; null when it does not close or hides one in quotes it
+ *  cannot read. */
+function leadingSubstitution(text: string, from = 0): string | null {
+  if (!text.startsWith("$(", from) || text.startsWith("$((", from)) return null;
+  let quote = "";
+  let depth = 0;
+  for (let i = from + 1; i < text.length; i += 1) {
+    const c = text[i];
+    if (c === "\\" && quote !== "'") i += 1;
+    else if (quote !== "") quote = c === quote ? "" : quote;
+    else if (c === "'" || c === '"') quote = c;
+    else if (c === "(") depth += 1;
+    else if (c === ")") {
+      depth -= 1;
+      if (depth === 0) return text.slice(from, i + 1);
     }
   }
   return null;
 }
 
-function forItemCount(host: Host, w: ShellReadWord, cwd: string | null, globstar: boolean, budget: number): number | null {
+/** The substitution variable `word` was set to, when the call's text sets it once, as a statement of its own; else null. */
+function assignedSubstitution(command: string, word: string): string | null {
+  const name = /^\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})$/.exec(word);
+  if (!name) return null;
+  const v = name[1] ?? name[2];
+  // Inside `bash -c '...'` a quote is spelled '\''.
+  const text = command.replaceAll("'\\''", "'");
+  if (new RegExp("\\b(?:(?:read|mapfile|readarray|getopts)\\b[^;\\n|]*|for\\s+|select\\s+)\\b" + v + "\\b").test(text)) return null;
+  const sets = [...text.matchAll(new RegExp("(?<![A-Za-z0-9_])" + v + "(?:\\[[^\\]]*\\])?\\+?=", "g"))];
+  if (sets.length !== 1 || !/(?:^|[;\n'"]|&&)\s*$/.test(text.slice(0, sets[0].index))) return null;
+  const value = text.slice(sets[0].index + sets[0][0].length).replace(/^"(?=\$\()/, "");
+  const found = sets[0][0] === v + "=" ? leadingSubstitution(value) : null;
+  return found !== null && /^"?(?:\s|;|&&|$)/.test(value.slice(found.length)) ? found : null;
+}
+
+function forItemCount(at: LoopReading, w: ShellReadWord): number | null {
   if (!w.dynamic && !w.glob && !w.split) return braceExpansionCount(w.text);
   // Quoting suppresses word splitting, but not the multiple elements of "$@" or "${array[@]}".
   if (w.dynamic && !w.glob && !w.split) {
     if (w.text.includes("$@") || /\$\{[^}]*@/.test(w.text)) return null;
     return braceExpansionCount(w.text);
   }
-  if (w.dynamic) return substitutionCount(w.text);
-  if (w.split || w.text.includes("{")) return null;
-  const word = starsAsBash(scanWordOf(w), globstar);
-  if (!scanListable(word) || budget <= 0) return null;
-  const [names] = globNames(host, word, cwd, budget);
-  if (names === null || (names.length === 1 && names[0] === word.text)) return null;
-  return names.length;
+  if (w.dynamic) return substitutionCount(at, assignedSubstitution(at.command, w.text) ?? w.text);
+  if (w.split) return null;
+  return globMatches(at, scanWordOf(w))?.length ?? null;
 }
 
 const SUBST_WHOLE = /^\$\(([\s\S]*)\)$/;
-// `head` limits lines, not words. Only credit the plain one-hash-per-line Git forms, including a simple pickaxe.
-const SUBST_HEAD = /^git[ \t]+log[ \t]+--format=%[hH](?:[ \t]+[A-Za-z0-9_./][A-Za-z0-9_./~-]*)?(?:[ \t]+-S[ \t]+(?:'[A-Za-z0-9_. /-]+'|[A-Za-z0-9_./-]+))?[ \t]*\|[ \t]*head[ \t]+(?:-n[ \t]*|--lines[= ]|-)([0-9]+)$/;
 const SUBST_SEQ = /^seq[ \t]+(?:(-?[0-9]+)[ \t]+)?(?:(-?[0-9]+)[ \t]+)?(-?[0-9]+)$/;
 const SUBST_ECHO = /^echo((?:[ \t]+[A-Za-z0-9_.:@\/+=,%-]+)+)$/;
 
 /** The words an unquoted command substitution yields, when its own text bounds them; null otherwise. */
-function substitutionCount(text: string): number | null {
+function substitutionCount(at: LoopReading, text: string): number | null {
   const whole = SUBST_WHOLE.exec(text);
   if (!whole) return null;
   const inner = whole[1].trim();
-  const head = SUBST_HEAD.exec(inner);
-  if (head) return Number(head[1]);
   const seq = SUBST_SEQ.exec(inner);
   if (seq) {
     const nums = [seq[1], seq[2], seq[3]].filter((x) => x !== undefined).map(Number);
@@ -2837,80 +3538,495 @@ function substitutionCount(text: string): number | null {
   }
   const echo = SUBST_ECHO.exec(inner);
   if (echo) return echo[1].trim().split(/[ \t]+/).length;
-  return null;
+  const stages = pipelineStages(inner);
+  if (stages === null) return null;
+  const printed = pipelinePrints(stages, (words, dirs) => listedFiles(at, words, dirs));
+  return printed.lines !== null && (printed.oneWord || printed.lines <= at.silentMax) ? printed.lines : null;
 }
 
-function loopBurstRefusal(burst: string): string {
-  return "Refused before exec: this call starts " + burst + " (hub_cost.loop_burst). A loop like it ran 372 git execs "
-    + "in 20 s on the hub (12-08) and starved the owner's window. Run one process over the whole set: "
+/** Whether every `xargs` the call spells takes one line an item (`-I`, `-i`, `-L`): with `-n`, `-d`, or an option not
+ *  known here, a line may be many items. The reader keeps the command an xargs runs, not its options, so the text says. */
+function xargsByLine(command: string): boolean {
+  const spelled = [...command.matchAll(/\bxargs\b((?:[ \t]+-(?:[IPL][ \t]+[^\s-]\S*|\S+))*)/g)];
+  return spelled.length > 0 && spelled.every((m) => {
+    const options = m[1].trim().replace(/-([IPL])[ \t]+/g, "-$1").split(/[ \t]+/);
+    return options.some((o) => /^-(?:I\S+|i\S*|L[0-9]+)$/.test(o)) && options.every((o) => /^-(?:I\S+|i\S*|L[0-9]+|P[0-9]+|r|t|rt|tr)$/.test(o));
+  });
+}
+
+/** The lines the pipe into command `index` carries (`... | head -n 5 | while read x`), when its text bounds them. */
+function pipedLines(at: LoopReading, commands: readonly ShellCommand[], index: number): Printed {
+  const stages: Stage[] = [];
+  for (let from = commands[index].piped_from; from !== null && from < index; from = commands[from].piped_from) {
+    const c = commands[from];
+    if (c.redirects.some(([op]) => op.includes("<"))) return UNSAID;
+    // Under xargs it may run many times over, each printing its own lines.
+    stages.unshift(c.wrapped.includes("xargs") ? ["xargs"] : c.words.map((w) => w.text));
+    index = from;
+  }
+  if (stages.length === 0 || stages.some((s) => s.length === 0)) return UNSAID;
+  return pipelinePrints(stages, (words, dirs) => listedFiles(at, words, dirs));
+}
+
+/** One word or operator of a call's own text, as typed: `raw` keeps its quotes, `op` an operator other than `2>/dev/null`. */
+interface TypedWord {
+  readonly raw: string;
+  readonly op: boolean;
+  readonly at: number;
+  readonly end: number;
+}
+
+/** The words of `text` as typed; null for what this does not read (a here-document, a backtick, a comment, a quote or a
+ *  `$(` left open), so no command is ever made of a text half read. */
+function typedWords(text: string): TypedWord[] | null {
+  const out: TypedWord[] = [];
+  const quietRe = /2>[ \t]*\/dev\/null(?=[\s;|&)]|$)/y;
+  const opRe = /(?:&&|\|\||;;|<<|>>|[;&|\n()<>])/y;
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === " " || text[i] === "\t") { i += 1; continue; }
+    quietRe.lastIndex = i;
+    const quiet = text[i] === "2" ? quietRe.exec(text) : null;
+    opRe.lastIndex = i;
+    const op = quiet ? null : opRe.exec(text);
+    if (op?.[0] === "<<" || text[i] === "#") return null;
+    if (quiet || op) {
+      const raw = (quiet ?? op ?? [""])[0];
+      out.push({ raw, op: op !== null, at: i, end: i + raw.length });
+      i += raw.length;
+      continue;
+    }
+    const at = i;
+    let quoted = false;
+    while (i < text.length && (quoted || !/[\s;&|()<>]/.test(text[i]))) {
+      const c = text[i];
+      if (c === "\x60") return null;
+      if (c === "\\") i += 2;
+      else if (c === "$" && text[i + 1] === "'" && !quoted) return null;
+      else if (c === "'" && !quoted) {
+        const close = text.indexOf("'", i + 1);
+        if (close < 0) return null;
+        i = close + 1;
+      } else if (c === "$" && text[i + 1] === "(") {
+        const inner = leadingSubstitution(text, i);
+        if (inner === null) return null;
+        i += inner.length;
+      } else {
+        if (c === '"') quoted = !quoted;
+        i += 1;
+      }
+    }
+    if (quoted || i === at || i > text.length) return null;
+    out.push({ raw: text.slice(at, i), op: false, at, end: i });
+  }
+  return out;
+}
+
+/** One `for x in LIST; do BODY; done` or `LIST | while read x; do BODY; done` of a call's text, or another shell loop
+ *  (`name` empty). `at`..`end` is what a command in its place replaces. */
+interface TypedLoop {
+  readonly name: string;
+  readonly list: readonly string[];
+  readonly body: readonly TypedWord[];
+  readonly at: number;
+  readonly end: number;
+  /** What reads its output: nothing past the call's own, a `| head`, or something that may count on its lines as they were. */
+  readonly read: "call" | "other";
+}
+
+/** The shell loops of `words`, the one that closes first first, as the reader's `loop_bodies` has them. */
+function typedLoops(text: string, words: readonly TypedWord[]): TypedLoop[] | null {
+  const heads: number[] = [];
+  const out: TypedLoop[] = [];
+  const starts = (i: number): boolean => i === 0 || words[i - 1].op && !/[<>]/.test(words[i - 1].raw) || /^(?:do|then|else|if|\{|!)$/.test(words[i - 1].raw);
+  for (const [i, w] of words.entries()) {
+    if (w.op || !starts(i)) continue;
+    if (/^(?:for|while|until|select)$/.test(w.raw)) heads.push(i);
+    if (w.raw !== "done") continue;
+    const h = heads.pop();
+    if (h === undefined) return null;
+    let open = -1;
+    for (let k = h + 1; k < i; k += 1) {
+      if (!words[k].op && words[k].raw === "do" && starts(k)) { open = k; break; }
+    }
+    if (open < 0) return null;
+    const head = words.slice(h, open).filter((x) => x.raw !== ";" && x.raw !== "\n");
+    const after = words.slice(i + 1, i + 3).map((x) => x.raw);
+    const read = after.length === 0 || /^[;\n]$/.test(after[0]) || after[0] === "|" && after[1] === "head" ? "call" as const : "other" as const;
+    const loop = { body: words.slice(open + 1, i), end: w.end, read };
+    const raw = head.map((x) => x.raw);
+    let from = h - 1;
+    while (from >= 0 && !(words[from].op && /^(?:;|\n|&&?|\|\||[()])$/.test(words[from].raw)) && !/^(?:do|then|else|\{)$/.test(words[from].raw)) from -= 1;
+    if (raw[0] === "for" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(raw[1] ?? "") && raw[2] === "in" && raw.length > 3 && !head.some((x) => x.op)) {
+      out.push({ ...loop, name: raw[1], list: raw.slice(3), at: words[h].at });
+    } else if (/^while read (?:-r )?[A-Za-z_][A-Za-z0-9_]*$/.test(raw.join(" ")) && words[h - 1]?.raw === "|") {
+      out.push({ ...loop, name: raw[raw.length - 1], list: ["$(" + text.slice(words[from + 1].at, words[h - 1].at).trim() + ")"], at: words[from + 1].at });
+    } else out.push({ ...loop, name: "", list: [], at: words[h].at });
+  }
+  return heads.length === 0 ? out : null;
+}
+
+/** Whether `word` is `$(...)` of programs that only read: what a ready command may run again. */
+function listsOnly(word: string): boolean {
+  if (leadingSubstitution(word) !== word) return false;
+  const stages = pipelineStages(word.slice(2, -1).trim());
+  return stages !== null && !/\$\(|[<>]\(/.test(word.slice(2)) && stages.every(([program, ...args]) => {
+    if (program === "git") {
+      const at = args[0] === "-C" ? 2 : 0;
+      return /^(?:ls-files|ls-tree|for-each-ref|rev-list|grep|diff|log)$/.test(args[at] ?? "") && !args.some((a) => /^(?:-O|--open|--output|--ext-diff|--textconv)/.test(a));
+    }
+    if (program === "sort") return !args.some((a) => /^-[a-zA-Z]*[oT]|^--(?:output|compress|temp)/.test(a));
+    if (program === "uniq") return args.every((a) => /^-[cdiu]+$/.test(a));
+    return ["cat", "ls", "grep", "cut", "head", "tail", "tr"].includes(program);
+  });
+}
+
+const READY_CALL_CHARS = 2000;
+
+const PLAIN_WORD = /^[A-Za-z0-9_.\/@:+=,-][A-Za-z0-9_.\/@:+=,~-]*$/;
+
+function readyCommand(command: string, index: number, count: number, most: number): string | null {
+  if (command.length > READY_CALL_CHARS) return null;
+  const shell = /^\s*bash\s+-c\s+'((?:[^']|'\\'')*)'\s*$/.exec(command);
+  const text = shell ? shell[1].replaceAll("'\\''", "'") : command;
+  const words = typedWords(text);
+  const loops = words && typedLoops(text, words);
+  if (!loops || loops.length !== count) return null;
+  const loop = loops[index];
+  // Inside a loop of its own that the text does not bound, one process is one a round.
+  let round = 1;
+  for (const outer of loops) {
+    if (outer === loop || outer.at > loop.at || outer.end < loop.end) continue;
+    if (outer.name === "" || !outer.list.every((w) => PLAIN_WORD.test(w))) return null;
+    round *= outer.list.length;
+  }
+  if (round > most || loop.name === "" || loop.body.length === 0) return null;
+  return quotedList(text, loop, Math.floor(most / round)) ?? (loop.read === "call" ? oneProcess(loop) : null);
+}
+
+/** The loop with each `$NAME` of its list in quotes, when the text sets NAME once to one plain word: the same words, now
+ *  as many as the text says. */
+function quotedList(text: string, loop: TypedLoop, most: number): string | null {
+  if (loop.list.length > most) return null;
+  const before = text.slice(0, loop.at);
+  const list = loop.list.map((w) => {
+    if (PLAIN_WORD.test(w)) return w;
+    const v = /^\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})(?:\/[A-Za-z0-9_.\/@:+-]*)?$/.exec(w);
+    const name = v?.[1] ?? v?.[2];
+    if (name === undefined || new RegExp("\\b(?:(?:read|mapfile|readarray|getopts|unset|eval|source)\\b[^;\\n|]*|(?:for|select)[ \\t]+)\\b" + name + "\\b").test(text)) return null;
+    const sets = [...text.matchAll(new RegExp("(?<![A-Za-z0-9_])" + name + "(?:\\[[^\\]]*\\])?\\+?=", "g"))];
+    return sets.length === 1 && new RegExp("(?:^|[;\\n]|&&)[ \\t]*" + name + "=([\"']?)[A-Za-z0-9_.\\/@:+-]+\\1[ \\t]*(?:;|\\n|&&)").test(before) ? '"' + w + '"' : null;
+  });
+  if (list.some((w) => w === null) || list.every((w, i) => w === loop.list[i])) return null;
+  const raw = text.slice(loop.at, loop.end);
+  const spelled = loop.list.join(" ");
+  const at = raw.indexOf(spelled);
+  return at < 0 ? null : raw.slice(0, at) + list.join(" ") + raw.slice(at + spelled.length);
+}
+
+/** The one process that prints what `loop` prints; see `readyCommand`. */
+function oneProcess(loop: TypedLoop): string | null {
+  const item = (w: string | undefined): boolean => w !== undefined && ["$" + loop.name, "${" + loop.name + "}", '"$' + loop.name + '"', '"${' + loop.name + '}"'].includes(w);
+  const names = (w: string): boolean => new RegExp("\\$(?:\\{[#!]?)?" + loop.name + "\\b").test(w);
+  /** The words of an `echo` with the item cut out, or null when it says more than plain text and the item, or has options. */
+  const said = (words: readonly string[]): string[] | null => {
+    if (words[0] !== "echo" || words.length < 2 || /^["']?-/.test(words[1])) return null;
+    const cut = words.slice(1).map((w) => /^"[^"\\]*"$/.test(w) ? w.slice(1, -1) : w).join(" ").split(new RegExp("\\$(?:" + loop.name + "\\b|\\{" + loop.name + "\\})"));
+    return cut.every((part) => /^[A-Za-z0-9_ .,:=()\/-]*$/.test(part)) ? cut : null;
+  };
+  const statements: TypedWord[][] = [[]];
+  for (const w of loop.body) {
+    if (w.op && (w.raw === ";" || w.raw === "\n")) statements.push([]);
+    else statements[statements.length - 1].push(w);
+  }
+  const all = statements.filter((s) => s.length > 0);
+  const header = all.length === 2 && all[0].every((w) => !w.op) ? said(all[0].map((w) => w.raw)) : null;
+  const last = all[all.length - 1];
+  if (!last || last.some((w) => w.op && !/^(?:\||&&|\|\|)$/.test(w.raw))) return null;
+  const list = loop.list.join(" ");
+  const substituted = loop.list.length === 1 && listsOnly(list);
+  const globbed = loop.list.every((w) => PLAIN_WORD.test(w.replace(/[*?]/g, "")));
+  const variable = loop.list.length === 1 && /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(list);
+  if (!substituted && !globbed && !variable && !(last[0].raw === "git" && last[1]?.raw === "merge-base")) return null;
+  const raw = last.map((w) => w.raw);
+  /** Whether a word always expands to one argument: no operator, no unquoted expansion, glob or brace, no `"$@"`, `"${@}"`
+   *  or `"${a[@]}"`. */
+  const singleWord = (word: string): boolean => {
+    if (word.length === 0) return false;
+    let dq = false;
+    for (let i = 0; i < word.length; i += 1) {
+      const c = word[i];
+      if (c === "\\") { if (i + 1 >= word.length) return false; i += 1; continue; }
+      if (c === "'" && !dq) {
+        const close = word.indexOf("'", i + 1);
+        if (close < 0) return false;
+        i = close;
+        continue;
+      }
+      if (c === '"') { dq = !dq; continue; }
+      if (dq) {
+        if (c === "$" && /^\$(?:@|\{[^}]*(?:@|\[\*\]))/.test(word.slice(i))) return false;
+        continue;
+      }
+      if (/[$*?\[{;&|<>()\s]/.test(c)) return false;
+    }
+    return !dq;
+  };
+  /** A `grep` of one pattern over the item, as [options, pattern, quiet]; `allowed` its option letters. */
+  const grepOf = (words: readonly string[], allowed: RegExp, over: (w: string | undefined) => boolean): [string[], string, string] | null => {
+    if (words[0] !== "grep") return null;
+    const quiet = words[words.length - 1] === "2>/dev/null" ? " 2>/dev/null" : "";
+    const body = quiet ? words.slice(0, -1) : words;
+    const options: string[] = [];
+    let i = 1;
+    for (; i < body.length && body[i].startsWith("-"); i += 1) {
+      if (/^-[ABC]$/.test(body[i]) && /^[0-9]+$/.test(body[i + 1] ?? "")) options.push(body[i], body[i += 1]);
+      else if (/^-[ABC][0-9]+$/.test(body[i]) || allowed.test(body[i])) options.push(body[i]);
+      else return null;
+    }
+    const pattern = body[i];
+    const rest = body.slice(i + 1);
+    if (pattern === undefined || !singleWord(pattern) || /^['"]?-/.test(pattern) || names(pattern) || /\$\(/.test(pattern) || !(over(undefined) ? rest.length === 0 : rest.length === 1 && over(rest[0]))) return null;
+    return [options, pattern, quiet];
+  };
+  const has = (options: readonly string[], letter: string): boolean => options.some((o) => /^-[a-zA-Z]+$/.test(o) && o.includes(letter));
+  const files = list + (globbed ? "" : " /dev/null");
+  // `grep -q P $f && echo $f`
+  if (all.length === 1 && raw.length > 4 && raw[raw.length - 3] === "&&" && raw[raw.length - 2] === "echo" && item(raw[raw.length - 1])) {
+    const g = grepOf(raw.slice(0, -3), /^-[qEFPiwxasv]+$/, item);
+    if (g && has(g[0], "q") && !g[0].some((o) => /^-[ABC]/.test(o))) {
+      const options = g[0].map((o) => o.replace("q", "")).filter((o) => o !== "-");
+      return ["grep -l", ...options, "-e", g[1], "--", files].join(" ") + g[2];
+    }
+  }
+  // `n=$(grep -c P "$f"); [ "$n" -gt 0 ] && echo "$n $f"`, and `echo "$f $(grep -c P $f)"`
+  if (globbed) {
+    const counted = all.length === 2 && all[0].length === 1 ? /^([A-Za-z_][A-Za-z0-9_]*)=\$\((grep [^]*)\)$/.exec(all[0][0].raw) : null;
+    const shown = all.length === 1 && last.length === 2 && raw[0] === "echo" ? /^"([^"$]*)\$\{?([A-Za-z_][A-Za-z0-9_]*)\}? \$\((grep [^]*)\)"$/.exec(raw[1]) : null;
+    const inner = counted?.[2] ?? (shown?.[2] === loop.name && shown[1] === "" ? shown[3] : null);
+    const g = inner ? grepOf((typedWords(inner) ?? []).map((w) => w.raw), /^-[cEFPiwxasv]+$/, item) : null;
+    if (g && has(g[0], "c") && !g[0].some((o) => /^-[ABC]/.test(o))) {
+      const line = ["grep -H", ...g[0], "-e", g[1], "--", files].join(" ") + g[2];
+      if (shown) return line;
+      if (counted && raw.join(" ") === '[ "$' + counted[1] + '" -gt 0 ] && echo "$' + counted[1] + " $" + loop.name + '"') return line + " | grep -v ':0$'";
+    }
+  }
+  // `git merge-base --is-ancestor $s REV && echo "ok $s" || echo "no $s"`: which of the commits REV holds.
+  if (all.length === 1 && raw.slice(0, 3).join(" ") === "git merge-base --is-ancestor" && item(raw[3]) && PLAIN_WORD.test(raw[4] ?? "") && !raw[4].startsWith("-")) {
+    const rest = raw.slice(raw[5] === "2>/dev/null" ? 6 : 5);
+    const or = rest.indexOf("||");
+    const yes = rest[0] === "&&" ? said(rest.slice(1, or < 0 ? undefined : or)) : null;
+    const no = or < 0 ? null : said(rest.slice(or + 1));
+    const source = substituted ? list.slice(2, -1).trim()
+      : loop.list.every((w) => PLAIN_WORD.test(w) || or < 0 && /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(w)) ? "printf '%s\\n' " + list : null;
+    if (yes && source && (or < 0 || no)) {
+      const print = (parts: readonly string[]): string => "print " + parts.flatMap((p, i) => [...(i > 0 ? ["s"] : []), ...(p ? ['"' + p + '"'] : [])]).join(" ");
+      return source + " | sed 's/.*/&^{commit} &/' | git cat-file --batch-check='%(objectname) %(rest)' | awk 'NR==FNR{m[$1];next}{s=$2;if(s==\"missing\"||s==\"ambiguous\"){s=$1;sub(/\\^.*/,\"\",s)}if($1 in m)"
+        + print(yes) + (no ? ";else " + print(no) : "") + "}' <(git rev-list " + raw[4] + " --) -";
+    }
+  }
+  if (all.length !== 1 && header === null || raw.includes("&&") || raw.includes("||")) return null;
+  // `git show REV:$f`, alone or into a grep.
+  const shown = raw[0] === "git" && raw[1] === "show" ? new RegExp("^\"?([A-Za-z0-9_.\\/][A-Za-z0-9_.\\/-]*):\\$\\{?" + loop.name + "\\}?\"?$").exec(raw[2] ?? "") : null;
+  if (shown && raw.length === 3 && header && header.length === 2 && substituted && !/[%'|&\\]/.test(header.join(""))) {
+    return list.slice(2, -1).trim() + " | sed 's|.*|" + shown[1] + ":& &|' | git cat-file --batch='" + header[0] + "%(rest)" + header[1] + "'";
+  }
+  // One grep, then what cuts its lines: a head is so many lines a file, a cut leaves room for the file's name.
+  const stages: string[][] = [[]];
+  for (const w of raw) {
+    if (w === "|") stages.push([]);
+    else stages[stages.length - 1].push(w);
+  }
+  let filters = "";
+  let kept = false;
+  const named = shown ? "$1 FS $2" : "$1";
+  for (const stage of stages.splice(shown ? 2 : 1)) {
+    const cut = /^cut -c ?1?-([0-9]+)$/.exec(stage.join(" "));
+    const head = /^head(?: -n ?| -)([0-9]+)$/.exec(stage.join(" "));
+    if (cut) filters += " | cut -c1-" + (Number(cut[1]) + 200);
+    else if (head) {
+      filters += " | awk -F: 'n[" + named + "]++<" + head[1] + "'";
+      kept = true;
+    } else return null;
+  }
+  const g = shown ? substituted && stages.length === 2 && raw[3] === "|" ? grepOf(stages[1], /^-[nEFiwcov]+$/, (w) => w === undefined) : null
+    : grepOf(stages[0], /^-[nEFPiwxaocsvHh]+$/, item);
+  if (!g || kept && g[0].some((o) => /^-[ABC]/.test(o))) return null;
+  // git grep with no path left searches them all, so a path that names nothing stands beside the list.
+  if (shown) return ["git grep", ...(has(g[0], "E") || has(g[0], "F") ? [] : ["-G"]), ...g[0], "-e", g[1], shown[1], "--", list, ":/no-such-file"].join(" ") + g[2] + filters;
+  if (has(g[0], "c") && !globbed) return null;
+  return ["grep", ...g[0], ...(has(g[0], "H") && !has(g[0], "h") ? [] : ["-H"]), "-e", g[1], "--", files].join(" ") + g[2] + filters;
+}
+
+/** The process starts a poll's round may hold for each second it sleeps: more is a burst that repeats without end. */
+const POLL_STARTS_PER_S = 4;
+
+/** A refused loop: what it starts, spelled with its shape, and the command that does its work in one process, if one is sure. */
+interface LoopHit {
+  readonly what: string;
+  readonly ready: string | null;
+}
+
+interface LoopJudgement {
+  readonly kind: "advise" | "refuse";
+  readonly hit?: LoopHit;
+  readonly note?: string;
+}
+
+const LOOP_LITERAL_MAX_DEFAULT = 300;
+const LOOP_SILENT_MAX_DEFAULT = 50;
+
+function finiteIntSetting(raw: Json, fallback: number): number {
+  return typeof raw === "number" && Number.isFinite(raw) ? Math.trunc(raw) : fallback;
+}
+
+function loopBurstAdvice(burst: LoopHit, count: number | null, silentMax: number, literalMax: number): string {
+  const form = burst.ready !== null
+    ? "Batched form: `" + burst.ready.replace(/\s+/g, " ").trim() + "`."
+    : "Consider batching in one process (`git rev-list --stdin`, `git cat-file --batch`, `git for-each-ref`, `find -exec ... +`, or one python/jq invocation) or a fab job (`fab test --repo . -- <cmd>`).";
+  if (count !== null) {
+    return "[fleet hub-cost] note: loop starts " + burst.what + " (" + count + " rounds, above hub_cost.loop_silent_max=" + silentMax + ", cap " + literalMax + "). " + form;
+  }
+  return "[fleet hub-cost] note: unbounded loop starts " + burst.what + " (hub_cost.loop_unbounded_action=advise; sequential loops are bounded only by the seat-births runtime brake above 100/s via stack.hub.births_seat_bar_per_s/births_seat_stop_s and below that rate by nothing; set hub_cost.loop_unbounded_action=refuse for static pre-exec refusal). " + form;
+}
+
+function loopBurstRefusal(burst: LoopHit, most: number): string {
+  const ready = burst.ready === null ? "" : "READY, your own words: send this in the loop's place, the rest of the call as it was "
+    + "(a line of a file names the file):\n" + burst.ready + "\n";
+  return "Refused before exec: this call starts " + burst.what + " (hub_cost.loop_burst). " + ready + "A loop like it ran 372 git execs "
+    + "in 20 s on the hub (12-08) and starved the owner's window. A loop whose own text bounds it to "
+    + most + " items (hub_cost.loop_literal_max) runs as written: `for x in a b c`, `for x in $(ls -t *.log | head -n N)`, "
+    + "`for x in $(git log --format=%h | head -n N)`, `... | head -n N | while read -r x`, `$(seq 1 N)`; so does one that "
+    + "sleeps at least hub_cost.loop_paced_sleep_s each time round. For the whole set run one process: "
     + "`git rev-list --stdin`, `git cat-file --batch`, `git for-each-ref`, one `git log` over the range, one `jq` over "
     + "many files, or a python script that loops internally; or move it off the hub as a fab job: "
-    + "`fab test --repo . -- <cmd>`. A `for` over at most hub_cost.loop_literal_max items (literal words, a quoted "
-    + "expansion, a glob of files that exist, `$(seq 1 N)`, `$(git log --format=%h | head -N)`), or a loop that "
-    + "sleeps at least hub_cost.loop_paced_sleep_s each time round, runs as written.";
+    + "`fab test --repo . -- <cmd>`.";
 }
 
-function loopBurst(host: Host, parsed: ShellRead, setting: (key: string) => Json): string | null {
+function loopBurst(host: Host, parsed: ShellRead, command: string, setting: (key: string) => Json): LoopJudgement | null {
   const programs = new Set(stringList(setting("hub_cost.loop_burst_programs"), "hub_cost.loop_burst_programs"));
   if (programs.size === 0) return null;
   const spawns = (program: string): boolean => programs.has(program) || (programs.has("python") && PYTHON_PROGRAM.test(program));
-  const literalMax = Math.trunc(Number(setting("hub_cost.loop_literal_max")));
+  const literalMax = finiteIntSetting(setting("hub_cost.loop_literal_max"), LOOP_LITERAL_MAX_DEFAULT);
+  const silentMax = finiteIntSetting(setting("hub_cost.loop_silent_max"), LOOP_SILENT_MAX_DEFAULT);
+  const unboundedRefuse = setting("hub_cost.loop_unbounded_action") === "refuse";
   const pacedS = Number(setting("hub_cost.loop_paced_sleep_s"));
   const commands = parsed.commands;
-  for (const body of parsed.loop_bodies || []) {
-    const each = commands.slice(body.first, body.end).filter((c) => c.origin !== "remote");
-    const hit = each.find((c) => spawns(c.program));
-    if (!hit) continue;
+  const bodies = parsed.loop_bodies || [];
+  let advice: string | null = null;
+  /** The seconds a loop's literal sleeps add up to each time round. */
+  const sleeps = (body: (typeof bodies)[number]): number => {
     let slept = 0;
-    for (const c of each) {
-      if (c.program !== "sleep") continue;
+    for (const c of commands.slice(body.first, body.end)) {
+      if (c.origin === "remote" || c.program !== "sleep") continue;
       for (const w of c.args) {
-        if (!w.dynamic && (w.text === "infinity" || w.text === "inf")) {
-          slept = Infinity;
-          break;
-        }
+        if (!w.dynamic && (w.text === "infinity" || w.text === "inf")) return Infinity;
         const m = w.dynamic ? null : SLEEP.exec(w.text);
         if (m) slept += pyNumber(m[1]) * UNIT[m[2]];
       }
-      if (!Number.isFinite(slept)) break;
     }
-    if (slept >= pacedS) continue;
-    let over: string;
+    return slept;
+  };
+  /** Endless loops with no finite collection (while true, while :, until false, while [ 1 ], until ..., C-style for ((...)))
+   *  ALWAYS refuse even when hub_cost.loop_unbounded_action="advise". */
+  const isEndless = (body: (typeof bodies)[number]): boolean => {
+    if (body.kind === "until") return true;
+    if (body.kind === "while") {
+      const first = commands[body.first];
+      return !(first && first.program === "read");
+    }
+    if (body.kind === "for" && body.items === null) {
+      return /\bfor[ \t]*\(\(/.test(command);
+    }
+    return false;
+  };
+  /** How often the loop goes round, its text's own bound; else what leaves it open, spelled. */
+  const rounds = (body: (typeof bodies)[number]): number | string => {
+    const first = commands[body.first];
+    const at: LoopReading = {
+      host, command, globstar: globstarNamed(commands), most: literalMax, silentMax, cwds: first ? first.cwds ?? [] : [],
+      budget: Math.trunc(Number(setting("hub_cost.glob_max_entries"))),
+    };
     if (body.kind === "for") {
-      if (body.items === null) {
-        over = "a `for` loop with no bounded literal list";
-      } else {
-        const first = commands[body.first];
-        const cwd = first && !first.cwd_unsettled ? first.cwd : null;
-        const budget = Math.trunc(Number(setting("hub_cost.glob_max_entries")));
-        const globstar = globstarNamed(commands);
-        let open: ShellReadWord | null = null;
-        let literal = true;
-        let totalItems = 0;
-        for (const w of body.items) {
-          const n = forItemCount(host, w, cwd, globstar, budget);
-          if (n === null) {
-            open = w;
-            break;
-          }
-          literal = literal && !w.dynamic && !w.glob && !w.split;
-          totalItems += n;
-        }
-        if (open) {
-          over = "a `for` over `" + open.text + "`, a list only the shell's expansion knows the length of";
-        } else if (totalItems > literalMax) {
-          over = "a `for` over " + totalItems + (literal ? " literal words" : " items") + ", over hub_cost.loop_literal_max ("
-            + literalMax + ")";
-        } else {
-          continue;
-        }
+      if (body.items === null) return "a `for` loop with no bounded literal list";
+      let total = 0;
+      for (const w of body.items) {
+        const n = forItemCount(at, w);
+        if (n === null) return "a `for` over `" + w.text + "`, a list only the shell's expansion knows the length of";
+        total += n;
       }
-    } else if (body.kind === "xargs") {
-      over = "`xargs` input (-I, -n <= 4 or -L <= 4 starts a process per item or tiny batch)";
-    } else {
-      over = "a `" + body.kind + "` loop" + (each.some((c) => c.program === "read") ? " that reads its input line by line" : " with no sleep of hub_cost.loop_paced_sleep_s (" + pyFloatStr(pacedS) + " s) in it");
+      return total;
     }
-    return "`" + hit.program + "` once per item of " + over;
+    if (body.kind === "xargs") {
+      const piped = pipedLines(at, commands, body.first);
+      if (piped.lines !== null && (piped.oneWord || xargsByLine(command))) return piped.lines;
+      return "`xargs` input (-I, -n <= 4 or -L <= 4 starts a process per item or tiny batch)";
+    }
+    // A `while read` goes round once per line piped in, when it reads that pipe and nothing else.
+    if (body.kind === "while" && first && first.program === "read" && first.redirects.length === 0
+      && first.args.every((w) => !w.text.startsWith("-") || w.text === "-r" || w.text === "-ra")) {
+      const { lines } = pipedLines(at, commands, body.first);
+      if (lines !== null) return lines;
+    }
+    return "a `" + body.kind + "` loop" + (commands.slice(body.first, body.end).some((c) => c.origin !== "remote" && c.program === "read")
+      ? " that reads its input line by line"
+      : " with no sleep of hub_cost.loop_paced_sleep_s (" + pyFloatStr(pacedS) + " s) in it");
+  };
+  const shellLoops = bodies.filter((b) => b.kind !== "xargs");
+  for (const [index, body] of bodies.entries()) {
+    const hit = commands.slice(body.first, body.end).find((c) => c.origin !== "remote" && spawns(c.program));
+    if (!hit || sleeps(body) >= pacedS) continue;
+    const own = rounds(body);
+    // The refusal stands whatever becomes of its help: a throw here would let the loop run.
+    const ready = (): string | null => {
+      try {
+        return body.kind === "xargs" ? null : readyCommand(command, shellLoops.indexOf(body), shellLoops.length, literalMax);
+      } catch {
+        return null;
+      }
+    };
+    if (typeof own === "string") {
+      const loopHit: LoopHit = { what: "`" + hit.program + "` once per item of " + own, ready: ready() };
+      if (isEndless(body) || unboundedRefuse) return { kind: "refuse", hit: loopHit };
+      if (advice === null) advice = loopBurstAdvice(loopHit, null, silentMax, literalMax);
+      continue;
+    }
+    // An inner loop closes first, so the loops around this one come after it; one nothing bounds is judged at its own turn.
+    let total = own;
+    let pace: number | null = null;
+    let outerUnbounded = false;
+    for (const outer of bodies.slice(index + 1)) {
+      if (outer.first > body.first || outer.end < body.end) continue;
+      const slept = sleeps(outer);
+      if (slept >= pacedS) {
+        // A poll holds the rate however often it goes round, unless each round is itself a burst.
+        if (total > slept * POLL_STARTS_PER_S) pace = slept;
+        break;
+      }
+      if (isEndless(outer)) {
+        return { kind: "refuse", hit: { what: "`" + hit.program + "` inside an endless `" + outer.kind + "` loop", ready: null } };
+      }
+      const times = rounds(outer);
+      if (typeof times === "number") total *= times;
+      else {
+        outerUnbounded = true;
+        break;
+      }
+    }
+    if (pace !== null || total > literalMax) {
+      const literal = body.kind === "for" && (body.items ?? []).every((w: ShellReadWord) => !w.dynamic && !w.glob && !w.split);
+      const what = "`" + hit.program + "` once per item of " + (body.kind === "xargs" ? "`xargs` input of " : "a `" + body.kind + "` over ")
+        + own + (literal ? " literal words" : " items") + (total > own ? " inside other loops, " + total + " in all" : "")
+        + (total > literalMax ? ", over hub_cost.loop_literal_max (" + literalMax + ")"
+          : " in a loop that sleeps " + pyFloatStr(pace ?? 0) + " s a round, over " + POLL_STARTS_PER_S + " a second slept");
+      return { kind: "refuse", hit: { what, ready: pace === null ? ready() : null } };
+    }
+    if (!outerUnbounded && total > silentMax) {
+      const literal = body.kind === "for" && (body.items ?? []).every((w: ShellReadWord) => !w.dynamic && !w.glob && !w.split);
+      const what = "`" + hit.program + "` once per item of " + (body.kind === "xargs" ? "`xargs` input of " : "a `" + body.kind + "` over ")
+        + own + (literal ? " literal words" : " items") + (total > own ? " inside other loops, " + total + " in all" : "");
+      if (advice === null) advice = loopBurstAdvice({ what, ready: ready() }, total, silentMax, literalMax);
+    }
   }
   for (const c of commands) {
     if (c.origin === "remote") continue;
@@ -2925,7 +4041,9 @@ function loopBurst(host: Host, parsed: ShellRead, setting: (key: string) => Json
           if (unwrapped.length > 0) {
             const prog = unwrapped[0].replace(/^.*\//, "");
             if (spawns(prog)) {
-              return "`" + prog + "` once per file of `find " + words[i] + " ... ;` (`+` hands it the whole list)";
+              const loopHit: LoopHit = { what: "`" + prog + "` once per file of `find " + words[i] + " ... ;` (`+` hands it the whole list)", ready: null };
+              if (unboundedRefuse) return { kind: "refuse", hit: loopHit };
+              if (advice === null) advice = loopBurstAdvice(loopHit, null, silentMax, literalMax);
             }
           }
         }
@@ -2933,7 +4051,13 @@ function loopBurst(host: Host, parsed: ShellRead, setting: (key: string) => Json
       }
     }
   }
-  return pyLoopBurst(parsed, spawns, literalMax, pacedS);
+  const inPython = pyLoopBurst(parsed, spawns, silentMax, literalMax, unboundedRefuse, pacedS);
+  if (inPython !== null) {
+    const loopHit: LoopHit = { what: inPython.what, ready: null };
+    if (inPython.hard) return { kind: "refuse", hit: loopHit };
+    if (advice === null) advice = loopBurstAdvice(loopHit, inPython.count, silentMax, literalMax);
+  }
+  return advice !== null ? { kind: "advise", note: advice } : null;
 }
 
 /** `hub_cost._PYSPY_ATTACH`: py-spy's verbs that attach to a running process. */
@@ -3518,9 +4642,14 @@ function cpuHeavy(cpu: number, wall: number, conf: BookConf, rate: number): bool
   return cpu >= conf.heavy_cpu_s;
 }
 
-function cellHeavy(cell: readonly number[], conf: BookConf): boolean {
-  return (cell[H_IDX] >= conf.min_runs && cell[H_IDX] >= conf.share * cell[N_H])
-    || cpuHeavy(cell[E_H], cell[E_W], conf, cell[E_R]);
+/* * Dear in most of its runs, or on its average price beside half a dear run of its own: calls that were not dear can
+ * average to one that is, and a refused command never runs to lower it. Dear runs
+ * wear out evenly over hub_cost.stale_s, so every price that refuses is tried again: one lone run after half of it. */
+function cellHeavy(cell: readonly number[], conf: BookConf, now: number): boolean {
+  const worn = conf.stale_s > 0 ? Math.max(0, now - cell[T_H]) / conf.stale_s : 0;
+  const dear = cell[H_IDX] * Math.max(0, 1 - worn);
+  return (dear >= conf.min_runs && cell[H_IDX] >= conf.share * cell[N_H])
+    || (dear >= conf.share && cpuHeavy(cell[E_H], cell[E_W], conf, cell[E_R]));
 }
 
 function cellCleared(
@@ -3606,12 +4735,12 @@ function bookHeavy(
     let [cell, measured] = judgedBucket(buckets, b, where, N_H, H_IDX, T_H, now, conf, "");
     if (!measured) {
       const [nodeCell] = judgedBucket(buckets, b, where, N_H, H_IDX, T_H, now, conf, "n:");
-      if (nodeCell !== null && cellHeavy(nodeCell, conf) && nodeHit === null) {
+      if (nodeCell !== null && cellHeavy(nodeCell, conf, now) && nodeHit === null) {
         nodeHit = { key, cell: nodeCell, why: "node" };
       }
       cell = null;
     }
-    if (cell !== null && cellHeavy(cell, conf)) return { key, cell, why: "measured" };
+    if (cell !== null && cellHeavy(cell, conf, now)) return { key, cell, why: "measured" };
     if (!measured && known && fam !== undefined
       && fam[H_IDX] >= conf.share * fam[N_H] && now - fam[T_H] <= conf.stale_s) {
       return { key, cell: fam, why: "family" };
@@ -3751,12 +4880,43 @@ function starsAsBash(w: ScanWord, globstar: boolean): ScanWord {
   return { ...w, text: w.text.replace(/\*{2,}/g, "*") };
 }
 
+/** A scan's plain bracket set (`t1[345]*`) as `?`: it names every path the set names and maybe more, and each is judged. */
+function setsAsAny(w: ScanWord): ScanWord {
+  if (!w.glob || w.dynamic || w.split || !w.text.includes("[")) return w;
+  return { ...w, text: w.text.replace(/\[[!^]?[A-Za-z0-9_.,-]+\]/g, "?") };
+}
+
+/** The filters that hand a list of names on whole: `git ls-files | grep x` still names files of this checkout. */
+const NAME_FILTERS: Readonly<Record<string, RegExp>> = {
+  grep: /^(?:-[EFviwx]+ )*[^-]\S*$/,
+  head: /^(?:-n ?)?-?[0-9]+$/,
+  tail: /^(?:-n ?)?-?[0-9]+$/,
+  sort: /^(?:-[ru]+)?$/,
+  uniq: /^$/,
+};
+
+/** `$(git ls-files ...)` as the folder it lists: every name is a tracked path of this checkout, and none at all leaves
+ *  `grep -r` the folder itself. Any other substitution stays unknown. */
+function trackedNames(w: ScanWord): ScanWord {
+  if (!w.dynamic || !w.split) return w;
+  const whole = SUBST_WHOLE.exec(w.text);
+  const stages = whole === null ? null : pipelineStages(whole[1].trim());
+  if (stages === null || stages[0][0] !== "git" || stages[0][1] !== "ls-files") return w;
+  if (stages[0].slice(2).some((a) => a.startsWith("-") && a !== "--")) return w;
+  const named = stages.slice(1).every(([program, ...args]) =>
+    Object.prototype.hasOwnProperty.call(NAME_FILTERS, program) && !args.some((a) => /\s/.test(a)) && NAME_FILTERS[program].test(args.join(" ")));
+  return named ? scanLiteral(".") : w;
+}
+
+/** The scanners whose glob words the scan lists itself (`expandScanGlobs`). */
+const GLOB_LISTED: ReadonlySet<string> = new Set(["rg", "grep", "du", "find"]);
+
 /** `_computed_operand`. */
 function computedOperand(args: readonly ScanWord[], at: number, program: string): boolean {
   const w = args[at];
   if (w.dynamic || w.split) return true;
   if (!w.glob) return false;
-  if ((program === "rg" || program === "grep") && scanExpandable(w)) return false;
+  if (GLOB_LISTED.has(program) && scanExpandable(w)) return false;
   return !w.text.startsWith("-") || args.slice(0, at).some((a) => a.text === "--");
 }
 
@@ -3769,7 +4929,16 @@ function partitionEq(text: string): readonly [string, string, string] {
 const FD_VALUES: ReadonlySet<string> = new Set([
   "-e", "--extension", "-t", "--type", "-E", "--exclude", "--and", "--ignore-file",
   "-j", "--threads", "--base-directory", "--changed-within", "--changed-before",
-  "--change-newer-than", "--change-older-than", "--owner",
+  "--change-newer-than", "--change-older-than", "--owner", "--min-depth", "--mindepth",
+  "-c", "--color", "-S", "--size",
+]);
+
+/** Safe fd flags that only filter/format output and never follow symlinks or execute commands. */
+const FD_SAFE_FLAGS: ReadonlySet<string> = new Set([
+  "-H", "--hidden", "-I", "--no-ignore", "--no-ignore-vcs", "-i", "--ignore-case",
+  "-s", "--case-sensitive", "-F", "--fixed-strings", "-g", "--glob", "-a", "--absolute-path",
+  "-p", "--full-path", "-0", "--print0", "-1", "-u", "--unrestricted", "--strip-cwd-prefix",
+  "-f", "--files",
 ]);
 
 /** `_parse_alternate_scan`: (roots, depths) of a bfs or fd argv. */
@@ -3800,7 +4969,6 @@ function parseAlternateScan(args: readonly ScanWord[], program: string): readonl
       }
       if (program === "fd" && text.startsWith("-d") && cpLenGt(text, 2)) {
         depths.push(text.slice(2));
-        unknown = true;
         i += 1;
         continue;
       }
@@ -3810,9 +4978,17 @@ function parseAlternateScan(args: readonly ScanWord[], program: string): readonl
         i += 2;
         continue;
       }
-      if (program === "fd" && FD_VALUES.has(option) && !equals) {
-        if (i + 1 >= args.length) return [[scanUnknown("$missing-option-value")], [null]];
+      if (program === "fd" && FD_VALUES.has(option)) {
+        if (!equals) {
+          if (i + 1 >= args.length) return [[scanUnknown("$missing-option-value")], [null]];
+          i += 1;
+        }
         i += 1;
+        continue;
+      }
+      if (program === "fd" && !equals && FD_SAFE_FLAGS.has(option)) {
+        i += 1;
+        continue;
       }
       unknown = true;
       i += 1;
@@ -3902,6 +5078,16 @@ function scanRoots(program: string, args: readonly ScanWord[]): readonly ScanWor
   if (program === "grep") {
     const [spelled, maybe] = grepRecursion(args);
     if (!spelled && !maybe) return null;
+  }
+  // One quoted word the shell fills in (`grep -rn "$w" src`, `grep -rl "\"$k\"" src`) is the pattern where a pattern
+  // stands. Were it an option, it could take the next word with it and leave the walk this folder, so the folder is
+  // judged too. As a root it is unknown.
+  const filled = program === "rg" || (program === "grep" && grepRecursion(args)[0])
+    ? args.findIndex((w) => w.dynamic && !w.split && !w.glob && w.text.includes("$") && !/\$[@*]|\$\{[^}]*[@*]\}/.test(w.text)) : -1;
+  if (filled >= 0) {
+    const stand = scanLiteral("$filled");
+    const roots = scanRoots(program, args.map((w, at) => at === filled ? stand : w));
+    return roots === null || roots.includes(stand) ? [scanUnknown("$computed")] : [...roots, scanLiteral(".")];
   }
   if (args.some((_, at) => computedOperand(args, at, program))
     || args.some((w) => w.text.startsWith("--files0-from") || w.text.startsWith("-files0-from"))) {
@@ -4125,6 +5311,29 @@ function globNames(
   return [found.length > 0 ? found.map(([s]) => s) : [w.text], read];
 }
 
+/** Expand a literal `~`, `~/...`, `$HOME`, `${HOME}`, `$HOME/...` or `${HOME}/...` path against `home`. */
+function expandHomeLiteral(word: ScanWord, home: string | null): string | null {
+  if (!home || word.glob || word.split) return null;
+  if (!word.dynamic) {
+    if (word.text === "~") return home;
+    if (word.text.startsWith("~/")) return home + word.text.slice(1);
+    return null;
+  }
+  const m = /^\$(?:HOME|\{HOME\})(\/[A-Za-z0-9_.\/+@%,-]*)?$/.exec(word.text);
+  return m ? home + (m[1] ?? "") : null;
+}
+
+/** Literal directory prefix before the first glob/brace metacharacter in `pattern`. */
+function globHeadAny(pattern: string): string {
+  const at = ["*", "?", "[", "{"].map((ch) => pattern.indexOf(ch)).filter((i) => i >= 0);
+  const cut = at.length ? Math.min(...at) : pattern.length;
+  const prefix = pattern.slice(0, cut);
+  if (prefix === "") return ".";
+  if (prefix === "/") return "/";
+  if (prefix.endsWith("/")) return prefix.slice(0, -1) || "/";
+  return pyDirname(prefix) || ".";
+}
+
 /** `_grep_file_globs`: count and check a non-recursive grep's shell globs natively. */
 function grepFileGlobs(
   host: Host,
@@ -4132,6 +5341,8 @@ function grepFileGlobs(
   cwds: readonly (string | null)[],
   cap: number,
   used: number,
+  protectedRootsFn: () => readonly string[],
+  advice: string[],
 ): readonly [string | null, number] {
   const operands = grepFileOperands(args);
   if (!operands || operands.length === 0) return [null, used];
@@ -4140,8 +5351,32 @@ function grepFileGlobs(
   const spelled = globs.map((w) => w.text).join(" ");
   const typed = "`grep -n -E PATTERN -- " + spelled + "`";
   const explicit = "`grep -n -E PATTERN -- /abs/dir/file1 /abs/dir/file2`";
-  if (globs.some((w) => w.text.includes("**") || w.text.includes("{"))) {
-    return ["`grep` names a shell glob this guard cannot expand (" + spelled + "). Type the files after --: " + explicit, used];
+  const unexpanded = globs.filter((w) => w.text.includes("**") || w.text.includes("{"));
+  if (unexpanded.length > 0) {
+    const pr = protectedRootsFn();
+    let targetsProtectedOrUnknown = false;
+    for (const w of unexpanded) {
+      const headText = globHeadAny(w.text);
+      const isAbsOrTilde = headText.startsWith("/") || headText === "~" || headText.startsWith("~/");
+      if (!isAbsOrTilde && cwds.includes(null)) {
+        targetsProtectedOrUnknown = true;
+        break;
+      }
+      const targets = isAbsOrTilde ? [null] : cwds;
+      for (const cwd of targets) {
+        const resolved = scanPath(host, scanLiteral(headText), cwd);
+        if (resolved === null || scanBroad(resolved, pr)) {
+          targetsProtectedOrUnknown = true;
+          break;
+        }
+      }
+      if (targetsProtectedOrUnknown) break;
+    }
+    if (targetsProtectedOrUnknown) {
+      return ["`grep` names a shell glob this guard cannot expand (" + spelled + "). Type the files after --: " + explicit, used];
+    }
+    advice.push("[fleet hub-cost] note: `grep` uses an unexpanded brace/glob pattern (" + spelled + "); prefer explicit paths after `--` or `git grep` inside a repo.");
+    return [null, used];
   }
   if (cwds.includes(null) && globs.some((w) => !w.text.startsWith("/"))) {
     // Adding -- only protects against option names. It cannot settle the cwd.
@@ -4179,8 +5414,7 @@ function grepFileGlobs(
 }
 
 /** `_cwd_candidates`. */
-function cwdCandidates(c: ShellCommand, readUnsettled: boolean): readonly (string | null)[] {
-  if (readUnsettled) return [null];
+function cwdCandidates(c: ShellCommand): readonly (string | null)[] {
   const cwds = c.cwds as readonly (string | null)[] | null | undefined;
   if (cwds !== null && cwds !== undefined) return cwds.length > 0 ? cwds : [null];
   return c.cwd_unsettled ? [null] : [c.cwd];
@@ -4196,10 +5430,18 @@ function scanBroad(path: string, protectedRoots: readonly string[]): boolean {
  *  lenient realpath on FileNotFoundError and returns None on any other OSError or ValueError (NUL byte, ELOOP,
  *  ENOTDIR, EACCES, ENAMETOOLONG). */
 function scanPath(host: Host, word: ScanWord, cwd: string | null): string | null {
-  if (word.dynamic || word.glob || word.split || word.text.startsWith("~") || (!cwd && !word.text.startsWith("/"))) return null;
-  const joined = pyJoin(cwd || "/", word.text);
+  let text = word.text;
+  if (word.text.startsWith("~") || word.text.startsWith("$HOME") || word.text.startsWith("${HOME}")) {
+    const expanded = expandHomeLiteral(word, stringOrNull(host.fact("env", "HOME")));
+    if (expanded === null) return null;
+    text = expanded;
+  } else if (word.dynamic || word.glob || word.split || (!cwd && !word.text.startsWith("/"))) {
+    return null;
+  }
+  const joined = pyJoin(cwd || "/", text);
   if (joined.includes("\u0000")) return null;
   const stat = host.fact("path.stat", { path: joined, follow: true });
+  if (stat.error === "ENOTDIR") return pyNormpath(joined);
   if (stat.error !== null && stat.error !== "ENOENT") return null;
   const real = host.fact("path.realpath", joined);
   if (typeof real !== "string") throw SCAN_DEFER;
@@ -4221,7 +5463,7 @@ function scanGlobParent(host: Host, word: ScanWord, cwd: string | null, protecte
   return parent !== null && scanBroad(parent, protectedRoots) ? parent : null;
 }
 
-/** `_expand_scan_globs`: expand rg/grep globs natively using bounded `path.listdir`. */
+/** `_expand_scan_globs`: expand rg, grep, du and find globs natively using bounded `path.listdir`. */
 function expandScanGlobs(
   host: Host,
   program: string,
@@ -4231,7 +5473,7 @@ function expandScanGlobs(
   used: number,
   protectedRoots: readonly string[],
 ): { readonly viewArgs: readonly ScanWord[] | null; readonly expanded: boolean; readonly names: readonly ScanWord[]; readonly used: number; readonly reason: string | null } {
-  if ((program !== "rg" && program !== "grep") || !args.some((w) => w.glob)) {
+  if (!GLOB_LISTED.has(program) || !args.some((w) => w.glob)) {
     return { viewArgs: args, expanded: false, names: [], used, reason: null };
   }
   const outArgs: ScanWord[] = [];
@@ -4267,7 +5509,8 @@ function expandScanGlobs(
         reason: "`" + program + "` expands `" + w.text + "` past " + String(cap) + " directory entries (hub_cost.glob_max_entries). Name the files or narrower roots",
       };
     }
-    if (spelled.some((name) => name.startsWith("-"))) {
+    // Past `--` a name that opens with a dash is a name (`grep -rn -- "$p" src --include=*.rs`).
+    if (!dashed && spelled.some((name) => name.startsWith("-"))) {
       return { viewArgs: null, expanded: false, names: [], used: curUsed, reason: null };
     }
     for (const name of spelled) {
@@ -4279,6 +5522,23 @@ function expandScanGlobs(
   return { viewArgs: outArgs, expanded: true, names, used: curUsed, reason: null };
 }
 
+/** First expression index of a `find` argv (past root paths and leading `-H`/`-L`/`-P`), or `-1`. */
+function findExprIndex(words: readonly ScanWord[]): number {
+  return words.findIndex((w) => (w.text.startsWith("-") && !["-H", "-L", "-P"].includes(w.text)) || w.text === "!" || w.text === "(");
+}
+
+/** Shared leading `-maxdepth` check for `shallowScan` (0/1, allowing a quoted dynamic root) and
+ *  `cleanProtectedDepth` (1/2 on `HOME`/`.fleet`/`.claude`/`.codex`, requiring literal non-following roots). */
+function findLeadingMaxDepth(words: readonly ScanWord[], allowed: readonly string[], strictRoots: boolean): number | null {
+  const at = findExprIndex(words);
+  if (at < 0 || at + 1 >= words.length || words[at].text !== "-maxdepth" || !allowed.includes(words[at + 1].text)) return null;
+  if (words.slice(0, at).some((w) => w.glob || w.split || (strictRoots && (w.dynamic || w.text === "-L" || w.text === "-H")))) return null;
+  if (words.slice(at).some((w) => w.dynamic || w.glob || w.split)) return null;
+  const after = ["-o", "-or", ",", "!", "-not", "-exec", "-execdir", "-ok", "-okdir", "-files0-from", "-maxdepth", "-L", "-H"];
+  if (words.slice(at + 2).some((w) => after.includes(w.text))) return null;
+  return Number(words[at + 1].text);
+}
+
 /** `_shallow_scan`. */
 function shallowScan(program: string, words: readonly ScanWord[]): number | null {
   if (program === "bfs" || program === "fd") {
@@ -4287,13 +5547,54 @@ function shallowScan(program: string, words: readonly ScanWord[]): number | null
       && !words.some((w) => w.text === "--files0-from" || w.text === "-files0-from") ? 0 : null;
   }
   if (program !== "find") return null;
-  let at = words.findIndex((w) => (w.text.startsWith("-") && !["-H", "-L", "-P"].includes(w.text)) || w.text === "!" || w.text === "(");
-  if (at < 0) at = words.length;
-  if (at + 1 >= words.length || words[at].text !== "-maxdepth" || !["0", "1"].includes(words[at + 1].text)) return null;
-  if (words.some((w) => w.dynamic || w.glob || w.split)) return null;
-  const after = ["-o", "-or", ",", "!", "-not", "-exec", "-execdir", "-ok", "-okdir", "-files0-from", "-maxdepth", "-L", "-H"];
-  if (words.slice(at + 2).some((w) => after.includes(w.text))) return null;
-  return Number(words[at + 1].text);
+  // A quoted non-split, non-glob dynamic root (`find "$(git rev-parse --git-common-dir)/hooks" -maxdepth 1`) cannot
+  // inject flags past `-maxdepth`; the options from `-maxdepth` onwards must still all be literal.
+  return findLeadingMaxDepth(words, ["0", "1"], false);
+}
+
+/** Predicates of `find` that consume one value argument that cannot alter traversal depth. */
+const FIND_VALUE_PREDS: ReadonlySet<string> = new Set(
+  "-name -iname -path -ipath -wholename -iwholename -regex -iregex -type -xtype -size -mtime -mmin -atime -amin -ctime -cmin -newermt -newer -anewer -cnewer -printf -fprintf -fprint -fprint0 -user -group -uid -gid -perm -mindepth -links -inum -samefile -fstype -regextype -ilname -lname -used -context".split(" "),
+);
+
+/** Explicit literal depth bound spelled on a `find`, `bfs`, or `fd` command, for bounded `path.walk` measurement.
+ *  GNU `find` treats `-maxdepth` as a global traversal option regardless of `-o`/`!`/`(`; taking `Math.max` when
+ *  repeated is conservatively safe (e.g. `-maxdepth 0 -maxdepth 9` => 9). Returns null whenever traversal depth is
+ *  unbounded, dynamic, or combined with `-exec`/`-ok`/`-files0-from`/`-L`/`-H`. */
+function explicitMaxDepth(program: string, words: readonly ScanWord[]): number | null {
+  if (program === "bfs" || program === "fd") {
+    if (words.some((w) => w.text === "--files0-from" || w.text === "-files0-from")) return null;
+    const depths = parseAlternateScan(words, program)[1];
+    if (depths.length === 0 || depths.some((d) => d === null || !/^[0-9]+$/.test(d))) return null;
+    return Math.max(...depths.map((d) => Number(d)));
+  }
+  if (program !== "find") return null;
+  const at = findExprIndex(words);
+  if (at < 0) return null;
+  if (words.slice(0, at).some((w) => w.text === "-L" || w.text === "-H")) return null;
+  const bad = new Set(["-exec", "-execdir", "-ok", "-okdir", "-files0-from", "-L", "-H"]);
+  const depths: number[] = [];
+  for (let i = at; i < words.length; i++) {
+    const w = words[i];
+    if (w.dynamic || w.glob || w.split) return null;
+    if (bad.has(w.text)) return null;
+    if (w.text === "-maxdepth") {
+      const val = words[i + 1];
+      if (!val || val.dynamic || val.glob || val.split || !/^[0-9]+$/.test(val.text)) return null;
+      depths.push(Number(val.text));
+      i += 1;
+      continue;
+    }
+    if (FIND_VALUE_PREDS.has(w.text)) {
+      if (i + 1 >= words.length) return null;
+      i += 1;
+    }
+  }
+  return depths.length > 0 ? Math.max(...depths) : null;
+}
+
+function cleanProtectedDepth(program: string, words: readonly ScanWord[]): number | null {
+  return program === "find" ? findLeadingMaxDepth(words, ["1", "2"], true) : null;
 }
 
 const JOURNAL_UNIT: ReadonlySet<string> = new Set(["-u", "--unit", "--user-unit"]);
@@ -4469,31 +5770,33 @@ function checkoutOf(host: Host, path: string, memo: Map<string, string | null>):
   return result;
 }
 
-/** `_walk_paths`: the roots a walk starts from where it runs; the directory every cd reaches, when it exists. */
+/** `_walk_paths`: the roots a walk starts from where it runs; the directory every cd reaches, when each it rests on
+ *  exists. The reader's `cwd_reached` says it; `cwd`, the last cd spelled, answers only for a record made before that. */
 function walkPaths(host: Host, c: ShellCommand, byCwd: ReadonlyMap<string | null, (string | null)[]>,
-  paths: readonly (string | null)[]): readonly (string | null)[] {
-  const cwd = c.cwd as string | null;
-  if (cwd !== null && byCwd.has(cwd) && byCwd.size > 1) {
-    const st = host.fact("path.stat", { path: cwd, follow: true });
-    const here = byCwd.get(cwd);
-    if (st.exists && st.kind === "dir" && here !== undefined) return here;
-  }
-  return paths;
+  paths: readonly (string | null)[], readUnsettled: boolean): readonly (string | null)[] {
+  const cds = c.cwd_reached ?? (readUnsettled || c.cwd === null ? [] : [c.cwd]);
+  const here = cds.length > 0 && byCwd.size > 1 ? byCwd.get(cds[0]) : undefined;
+  if (here === undefined) return paths;
+  const reached = cds.every((dir) => {
+    const st = host.fact("path.stat", { path: dir, follow: true });
+    return st.exists && st.kind === "dir";
+  });
+  return reached ? here : paths;
 }
 
 /** `_walk_reason`: a tree walk with no proven depth bound, judged by its roots. A walk the argv spells runs only from
  *  roots inside ONE git checkout; otherwise refused under hub_cost.unsettled_recursive=refuse, noted under =note. */
 function walkReason(host: Host, program: string, args: readonly ScanWord[], paths: readonly (string | null)[],
-  follows: boolean, setting: (key: string) => Json, unsettled: Unsettled[]): string | null {
+  follows: boolean, setting: (key: string) => Json, unsettled: Unsettled[], maxDepth: number | null = null): string | null {
   if (!recursionSpelled(program, args)) return null;
-  return rootsReason(host, program, paths, follows, setting, unsettled);
+  return rootsReason(host, program, paths, follows, setting, unsettled, maxDepth);
 }
 
 /** `_roots_reason`: THE ROOT RULE for a walk with no proven bound, the shell's and a built-in search tool's alike: it
  *  runs only from roots inside ONE git checkout; otherwise refused under hub_cost.unsettled_recursive=refuse, noted
  *  under =note. A root that walks nothing (missing, or an existing non-directory: a regular file) is not judged. */
 function rootsReason(host: Host, program: string, paths: readonly (string | null)[], follows: boolean,
-  setting: (key: string) => Json, unsettled: Unsettled[]): string | null {
+  setting: (key: string) => Json, unsettled: Unsettled[], maxDepth: number | null = null): string | null {
   // A root that does not exist walks nothing (`os.path.exists`), and an existing root that is not a directory walks
   // nothing either: the same rule searchToolReason applies (st.kind !== "dir" returns null). Only existing directory
   // roots and the unresolved null root are judged.
@@ -4524,7 +5827,7 @@ function rootsReason(host: Host, program: string, paths: readonly (string | null
     if (follows) unsettled.push(["recursive", unsettledWalk(program)]);
     return null;
   }
-  const measured = measuredWalk(host, program, checked, memo, follows, setting);
+  const measured = measuredWalk(host, program, checked, memo, follows, setting, maxDepth);
   if (measured === null) {
     if (follows) unsettled.push(["recursive", unsettledWalk(program)]);
     return null;
@@ -4549,7 +5852,7 @@ function rootsReason(host: Host, program: string, paths: readonly (string | null
 const WALK_CONTENT: ReadonlySet<string> = new Set(["grep", "rg", "Grep"]);
 
 function measuredWalk(host: Host, program: string, checked: readonly (string | null)[], memo: Map<string, string | null>,
-  follows: boolean, setting: (key: string) => Json): string | null {
+  follows: boolean, setting: (key: string) => Json, maxDepth: number | null = null): string | null {
   const maxEntries = Math.trunc(Number(setting("hub_cost.walk_max_entries")));
   if (!(maxEntries > 0) || checked.some((p) => p === null)) return "";
   const content = WALK_CONTENT.has(program);
@@ -4564,16 +5867,25 @@ function measuredWalk(host: Host, program: string, checked: readonly (string | n
   }
   if (inside.size > 1) return "";
   const bound = "hub_cost.walk_max_entries=" + String(maxEntries) + (content ? " or hub_cost.walk_max_bytes=" + String(maxBytes) : "");
+  // The bounds are the call's, shared by its roots: a list of roots (typed, a glob's names or a brace list's members)
+  // walks at most what one root may, so `rg x /big/{a,b,c}{a,b,c}{a,b,c}` cannot multiply the bound by 27.
+  let entriesLeft = maxEntries;
+  let bytesLeft = maxBytes;
   for (const root of outside) {
     if (root.includes("\u0000")) return "";
-    const ask = content
-      ? { path: root, follow: follows, cap: maxEntries, names: [], max_bytes: maxBytes }
-      : { path: root, follow: follows, cap: maxEntries, names: [] };
-    const walked = host.fact("path.walk", ask) as { ok?: boolean; overflow?: boolean; bytes?: number } | null;
+    const baseAsk = content
+      ? { path: root, follow: follows, cap: entriesLeft, names: [], max_bytes: bytesLeft, entries: true }
+      : { path: root, follow: follows, cap: entriesLeft, names: [], entries: true };
+    const ask = maxDepth !== null ? { ...baseAsk, max_depth: maxDepth } : baseAsk;
+    const walked = host.fact("path.walk", ask) as { ok?: boolean; overflow?: boolean; bytes?: number; entries?: number } | null;
     if (!walked || walked.ok !== true) {
-      return walked && walked.overflow ? " that holds more than " + bound + " (`" + root + "`)" : "";
+      return walked && walked.overflow ? " that holds more than " + bound + (outside.length > 1 ? " across its roots" : "") + " (`" + root + "`)" : "";
     }
     if (content && typeof walked.bytes !== "number") return "";
+    if (typeof walked.entries !== "number") return "";
+    entriesLeft -= walked.entries;
+    if (content) bytesLeft -= walked.bytes as number;
+    if (entriesLeft < 0 || bytesLeft < 0) return " that holds more than " + bound + " across its roots (`" + root + "`)";
   }
   return null;
 }
@@ -4684,11 +5996,215 @@ function literalCdDir(commands: readonly ShellCommand[], target: ShellCommand): 
   return null;
 }
 
+/** What the call's own text says about places: the variables it sets once to a plain path, and every
+ *  directory its commands can stand in when a loop or a group hides which one. */
+interface SaidPlaces {
+  readonly vars: readonly { readonly name: string; readonly value: string; readonly origins: readonly string[] }[];
+  /** The lists of `for NAME in WORD...` whose words are all plain, for each NAME nothing else in the text sets. */
+  readonly lists: ReadonlyMap<string, readonly (readonly string[])[]>;
+  readonly text: string;
+  /** Null when a command may stand somewhere the text does not say. */
+  readonly dirs: readonly string[] | null;
+  readonly own: ReadonlySet<ShellCommand>;
+  /** Straight-line resolved directory before each command index when no cd is in a loop/branch. */
+  readonly linearDir: ReadonlyMap<ShellCommand, string>;
+}
+
+const DIR_KEEPING_WRAPPERS = new Set(["timeout", "nice", "ionice", "time", "nohup", "command", "stdbuf"]);
+/** The programs whose words the reader reads as commands of their own; it does not hand those the wrappers above them. */
+const TEXT_RUNNERS = new Set(["bash", "sh", "zsh", "dash", "ksh", "eval", "ssh"]);
+/** A longer call is a pasted script: it keeps the reader's answer. */
+const SAID_MAX_CHARS = 16384;
+const SAID_SET = /(^|[;\n])[ \t]*([A-Za-z_][A-Za-z0-9_]*)=(["']?)((?:(?<==)~\/)?[A-Za-z0-9_.\/+@%,][A-Za-z0-9_.\/+@%,-]*)\3(?=[ \t]*(?:;|\n|&&))/g;
+const SAID_FOR = /\bfor[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+in((?:[ \t]+[A-Za-z0-9_.\/+@%,][A-Za-z0-9_.\/+@%,-]*)+)[ \t]*[;\n]/g;
+
+/** `text` with each quoted part empty; null when it ends inside a quote (`"the disk's size"` holds one quote, not two). */
+function unquoted(text: string): string | null {
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (c === "\\" && quote !== "'") {
+      if (quote === "") out += c;
+      i += 1;
+    } else if (quote !== "") quote = c === quote ? "" : quote;
+    else if (c === "'" || c === '"') quote = c;
+    else out += c;
+  }
+  return quote === "" ? out : null;
+}
+
+/** Read `SaidPlaces`. The reader binds a variable to the last literal it was given, in whatever branch, subshell or other
+ *  shell; a walk may start there only when the text proves the value: one assignment in all, a statement of its own that
+ *  nothing before it can skip, and no later way to change it. `Q=/x; bash -c 'rg y $Q/'` walks / (Q is not exported). */
+function saidPlaces(host: Host, parsed: ShellRead, command: string, cwd: string | null, home: string | null): SaidPlaces {
+  const vars: { name: string; value: string; origins: readonly string[] }[] = [];
+  const lists: Map<string, readonly (readonly string[])[]> = new Map();
+  const shell = /^[ \t]*bash[ \t]+-c[ \t]+'/.exec(command);
+  // Counted from the reader's words, not the text: `s""h -c '...'` is a shell too.
+  const shells = parsed.commands.filter((c) => TEXT_RUNNERS.has(c.program) && (c.program === "ssh" ? shell !== null
+    : c.program === "eval" || c.args.some((w) => w.dynamic || (/^-[^-]/.test(w.text) && w.text.includes("c"))))).length;
+  const text = (shell ? command.slice(shell[0].length) : command).replaceAll("'\\''", "'");
+  const hasDotSource = parsed.commands.some((c: ShellCommand) => c.program === ".") || /(?:^|[;&|\n])[ \t]*\.\s/.test(command);
+  if (parsed.unread === null && command.length <= SAID_MAX_CHARS && !/\b(?:eval|source|unset|IFS|alias)\b/.test(command) && !hasDotSource && shells === (shell ? 1 : 0)) {
+    for (const m of text.matchAll(SAID_SET)) {
+      const [whole, , name, , value] = m;
+      const before = unquoted(text.slice(0, m.index));
+      // A relative value is a plain word, which another variable may hold too: it is this one's when the text says it once.
+      const once = /^~?\//.test(value) || text.split(/[^A-Za-z0-9_.\/+@%,-]+/).filter((t) => t === value).length === 1;
+      const told = (text.match(new RegExp("(?<![A-Za-z0-9_])" + name + "(?:\\[[^\\]]*\\])?:?\\+?=", "g")) ?? []).length === 1
+        && !new RegExp("\\b(?:read|mapfile|readarray|getopts|for|select|printf|let|declare|typeset|local|export|readonly)\\b[^;\\n|]*\\b" + name + "\\b").test(text.replace(whole, ""));
+      if (told && once && before !== null && !/[(){}#\\]|<<|[&|]\s*$|(?:^|[\s;&|])(?:if|then|elif|else|case|while|until|for|do|select|function|coproc)\s/.test(before)) {
+        const origins = shell ? ["shell-c"] : ["top", "subst"];
+        vars.push({ name, value, origins });
+        if (value.startsWith("~/") && home) vars.push({ name, value: pyJoin(home, value.slice(2)), origins });
+      }
+    }
+    for (const [, name, list] of text.matchAll(SAID_FOR)) lists.set(name, [...lists.get(name) ?? [], list.trim().split(/[ \t]+/)]);
+    for (const [name, own] of [...lists]) {
+      const sets = (text.match(new RegExp("(?<![A-Za-z0-9_])" + name + "(?:\\[[^\\]]*\\])?:?\\+?=|\\b(?:for|select)[ \\t]+" + name + "\\b", "g")) ?? []).length;
+      if (sets !== own.length || new RegExp("\\b(?:read|mapfile|readarray|getopts|printf|let|declare|typeset|local|export|readonly)\\b[^;\\n|]*\\b" + name + "\\b").test(text)) lists.delete(name);
+    }
+  }
+  const dirs: Set<string> = new Set();
+  let known = parsed.unread === null && cwd !== null && !parsed.moved_unseen;
+  const hasCdPath = /\bCDPATH\b/.test(command);
+  const bodies = parsed.loop_bodies || [];
+  const inLoop = (idx: number): boolean => bodies.some((b: { readonly first: number; readonly end: number }) => idx >= b.first && idx < b.end);
+  const anyCdInControl = parsed.commands.some((c: ShellCommand, i: number) => c.program === "cd" && (c.origin !== "top" || inLoop(i)));
+  const strippedAll = unquoted(text);
+  // Only reject linearCur when control flow (`if`, `case`, `||`, `(`, `)`) could skip or branch around a `cd`.
+  // Check the unquoted text strictly before the last `cd` token so quoted `(parens)` or later `$(...)`/`if` never
+  // invalidate an unconditional leading `cd /abs/repo`.
+  let hasBranchBeforeCd = false;
+  if (parsed.commands.some((c: ShellCommand) => c.program === "cd")) {
+    if (strippedAll === null) {
+      hasBranchBeforeCd = true;
+    } else {
+      const cdMatches = [...strippedAll.matchAll(/(?:^|[\s;&|])cd(?=$|[\s;&|])/g)];
+      const lastCdAt = cdMatches.length > 0 ? (cdMatches[cdMatches.length - 1].index ?? 0) : strippedAll.length;
+      hasBranchBeforeCd = /\b(?:if|then|elif|else|case|function|coproc)\b|\|\||[()]/.test(strippedAll.slice(0, lastCdAt));
+    }
+  }
+  let linearCur: string | null = known && !hasCdPath && !anyCdInControl && !hasBranchBeforeCd ? cwd : null;
+  const linearDir: Map<ShellCommand, string> = new Map();
+  const checkoutMemo: Map<string, string | null> = new Map();
+  if (cwd !== null) dirs.add(cwd);
+  for (let idx = 0; idx < parsed.commands.length; idx++) {
+    const c = parsed.commands[idx];
+    if (c.origin === "remote") continue;
+    if (c.words.length === 0) continue;
+    const lead = c.words[0];
+    if (lead.dynamic || lead.split) {
+      known = false;
+      linearCur = null;
+    }
+    // `env -C / bash -c '...'`: what the inner shell runs stands where the wrapper put it.
+    if (TEXT_RUNNERS.has(c.program) && !c.wrapped.every((w: string) => DIR_KEEPING_WRAPPERS.has(w))) {
+      known = false;
+      linearCur = null;
+    }
+    if (linearCur !== null) linearDir.set(c, linearCur);
+    if (c.program !== "cd") continue;
+    const cdArgs = c.args.length > 0 && !c.args[0].dynamic && c.args[0].text === "--" ? c.args.slice(1) : c.args;
+    if (cdArgs.length === 0) {
+      if (home) {
+        dirs.add(pyNormpath(home));
+        linearCur = !inLoop(idx) && linearCur !== null ? pyNormpath(home) : null;
+      } else {
+        known = false;
+        linearCur = null;
+      }
+      continue;
+    }
+    const to = cdArgs[0];
+    if (cdArgs.length !== 1) {
+      known = false;
+      linearCur = null;
+      continue;
+    }
+    const expanded = expandHomeLiteral(scanWordOf(to), home);
+    const toplevelSubst = to.dynamic && !to.glob && SUBST_WHOLE.exec(to.text);
+    if (expanded !== null) {
+      const target = pyNormpath(expanded);
+      dirs.add(target);
+      linearCur = !inLoop(idx) && linearCur !== null ? target : null;
+    } else if (toplevelSubst && /^git[ \t]+rev-parse[ \t]+--show-toplevel$/.test(toplevelSubst[1].trim()) && linearCur !== null) {
+      const repoRoot = checkoutOf(host, linearCur, checkoutMemo);
+      if (repoRoot !== null) {
+        const target = pyNormpath(repoRoot);
+        dirs.add(target);
+        linearCur = !inLoop(idx) ? target : null;
+      } else {
+        known = false;
+        linearCur = null;
+      }
+    } else if (!to.dynamic && !to.glob && !to.split && to.literal_prefix === null) {
+      if (to.text.startsWith("/")) {
+        const target = pyNormpath(to.text);
+        dirs.add(target);
+        linearCur = !inLoop(idx) && linearCur !== null ? target : null;
+      } else {
+        const next = parsed.commands[idx + 1];
+        const readerSettled = next !== undefined && next.cwds && next.cwds.length > 0 && next.cwds.every((d: string | null) => d !== null);
+        if (!inLoop(idx) && !hasCdPath && to.text !== "-" && !to.text.includes("..") && linearCur !== null && readerSettled) {
+          const target = pyNormpath(pyJoin(linearCur, to.text));
+          dirs.add(target);
+          linearCur = target;
+        } else {
+          known = false;
+          linearCur = null;
+        }
+      }
+    } else {
+      known = false;
+      linearCur = null;
+    }
+  }
+  return { vars, lists, text, dirs: known ? [...dirs] : null, own: new Set(parsed.commands), linearDir: known ? linearDir : new Map() };
+}
+
+/** `w` with its unquoted `$NAME` settled, when `said` proves NAME's value and the word is `$NAME` or `$NAME/plain/path`:
+ *  such a value holds no space or glob, so the shell cannot split it. */
+function saidWord(said: SaidPlaces, c: ShellCommand, w: ScanWord): ScanWord {
+  if (!w.split || w.dynamic || w.literal_prefix !== "" || !said.own.has(c)) return w;
+  for (const v of said.vars) {
+    if (!v.origins.includes(c.origin) || !w.text.startsWith(v.value)) continue;
+    const rest = w.text.slice(v.value.length);
+    if (!(w.glob ? /^\/[A-Za-z0-9_.\/+@%,*?-]*$/ : /^(?:\/[A-Za-z0-9_.\/+@%,-]*)?$/).test(rest)) continue;
+    if (said.text.includes("$" + v.name + rest) || said.text.includes("${" + v.name + "}" + rest)) return { ...scanLiteral(w.text), glob: w.glob };
+  }
+  return w;
+}
+
+/** A word of a `for` body that is a plain path but for the loop's own variable, as the words it stands for in every round:
+ *  `for d in a b; do find $d/src; done` walks a/src and b/src. Judged together, they are judged no softer than one by one. */
+function loopWords(said: SaidPlaces, parsed: Pick<ShellRead, "commands" | "loop_bodies">, c: ShellCommand, w: ScanWord): readonly ScanWord[] {
+  if (!(w.dynamic || w.split) || w.glob || !said.own.has(c)) return [w];
+  const at = parsed.commands.indexOf(c);
+  for (const [name, own] of said.lists) {
+    const values = own.find((list) => (parsed.loop_bodies ?? []).some((b) => b.kind === "for" && at >= b.first && at < b.end
+      && b.items !== null && b.items.length === list.length && b.items.every((item, i) => !item.dynamic && !item.glob && item.text === list[i])));
+    if (values === undefined) continue;
+    const spelled = new RegExp("([A-Za-z0-9_./+@%,-]*)(?:\\$" + name + "(?![A-Za-z0-9_])|\\$\\{" + name + "\\})([A-Za-z0-9_./+@%,-]*)", "g");
+    for (const [whole, before, after] of said.text.matchAll(spelled)) {
+      // The reader settles the word on one item of one of this name's lists, or leaves it as typed.
+      if (before.startsWith("-") || (w.text !== whole && !own.some((list) => list.some((value) => w.text === before + value + after)))) continue;
+      return values.map((value) => scanLiteral(before + value + after));
+    }
+  }
+  return [w];
+}
+
 /** `scan_reason(scan_commands(call), call.environ, call.read.cwd_unsettled)` on the host's reads: the refusal reason,
  *  null when the scan passes, or SCAN_DEFER (thrown) where only a read this host does not make could say. */
-function nativeScanReason(host: Host, parsed: { readonly commands: readonly ShellCommand[]; readonly cwd_unsettled: boolean },
-  setting: (key: string) => Json, unsettled: Unsettled[], cv: { freeze: boolean; readonly rewritable: boolean }): string | null {
+function nativeScanReason(host: Host, parsed: Pick<ShellRead, "commands" | "loop_bodies" | "cwd_unsettled">, told: () => SaidPlaces,
+  setting: (key: string) => Json, unsettled: Unsettled[], cv: { freeze: boolean; readonly rewritable: boolean }, advice: string[]): string | null {
   let protectedRoots: string[] | null = null;
+  const getProtectedRoots = (): readonly string[] => {
+    if (protectedRoots === null) protectedRoots = protectedRootsOf(host);
+    return protectedRoots;
+  };
   let cap: number | null = null;
   let entriesCap = 0;
   let used = 0;
@@ -4706,16 +6222,22 @@ function nativeScanReason(host: Host, parsed: { readonly commands: readonly Shel
       continue;
     }
     if (!SCAN_PROGRAMS.has(c.program)) continue;
-    const args = c.args.map((w: ShellReadWord) => starsAsBash(scanWordOf(w), globstar));
-    const journal = journalReason(c.program, args);
-    if (journal) return journal;
-    const roots = scanRoots(c.program, args);
-    if (roots === null && c.program !== "grep") continue;
-    let cwds = cwdCandidates(c, parsed.cwd_unsettled);
     if (cap === null) {
       cap = Math.trunc(Number(setting("hub_cost.scan_max_entries")));
       entriesCap = Math.trunc(Number(setting("hub_cost.glob_max_entries")));
     }
+    // A literal brace list is the words bash makes of it, each judged as typed; its names count against the glob bound.
+    const [typed, braced] = braceArgs(c.args.flatMap((w: ShellReadWord) => {
+      const word = w.split ? trackedNames(saidWord(told(), c, scanWordOf(w))) : scanWordOf(w);
+      return (word.dynamic || word.split ? loopWords(told(), parsed, c, word) : [word]).map((one) => starsAsBash(one, globstar));
+    }), entriesCap - named);
+    named += braced;
+    const args = recursionSpelled(c.program, typed) ? typed.map(setsAsAny) : typed;
+    const journal = journalReason(c.program, args);
+    if (journal) return journal;
+    const roots = scanRoots(c.program, args);
+    if (roots === null && c.program !== "grep") continue;
+    let cwds = cwdCandidates(c);
     if (roots === null && c.program === "grep" && (cwds.length === 0 || (cwds.length === 1 && cwds[0] === null))) {
       const settled = literalCdDir(parsed.commands, c);
       if (settled !== null && cap > 0 && !settled.includes("\u0000")) {
@@ -4724,17 +6246,46 @@ function nativeScanReason(host: Host, parsed: { readonly commands: readonly Shel
       }
     }
     if (roots === null) {
-      const [reason, nextNamed] = grepFileGlobs(host, args, cwds, entriesCap, named);
+      const [reason, nextNamed] = grepFileGlobs(host, args, cwds, entriesCap, named, getProtectedRoots, advice);
       named = nextNamed;
       if (reason) return reason;
       continue;
     }
-    if (protectedRoots === null) protectedRoots = protectedRootsOf(host);
-    const pr = protectedRoots;
+    const pr = getProtectedRoots();
+    // A loop or a group after `cd /room` or `cd "$HOME/..."` leaves the reader no directory. Where straight-line `cd`
+    // resolves to an existing directory (with no cd inside loops/branches), use it directly; else judge every dir in `told().dirs`.
+    let anyOf: readonly string[] | null = null;
+    if (cwds.length === 1 && cwds[0] === null && c.wrapped.every((w: string) => DIR_KEEPING_WRAPPERS.has(w))) {
+      if (told().own.has(c)) {
+        const linear = told().linearDir.get(c);
+        if (linear !== undefined && !linear.includes("\u0000")) {
+          const st = host.fact("path.stat", { path: linear, follow: true });
+          if (st.exists && st.kind === "dir") cwds = [linear];
+          else anyOf = told().dirs;
+        } else {
+          anyOf = told().dirs;
+        }
+      } else if (c.cwd !== null && !c.cwd.includes("\u0000") && told().dirs !== null) {
+        // Spawned command (e.g. from python heredoc after straight-line `cd /repo\n`): `py_spawns` clears `cwds` when
+        // `cd` ended a chain without `&&`, while keeping `c.cwd` set (dynamic `cwd=` in Python sets `c.cwd = null`).
+        const normSpawn = pyNormpath(c.cwd);
+        const pyLinear = [...told().linearDir.entries()]
+          .filter(([cmd]) => cmd.program.startsWith("python"))
+          .map(([, dir]) => dir);
+        if (pyLinear.length > 0 && pyLinear.every((dir) => dir === normSpawn)) {
+          const st = host.fact("path.stat", { path: normSpawn, follow: true });
+          if (st.exists && st.kind === "dir") cwds = [normSpawn];
+          else anyOf = told().dirs;
+        } else if (told().dirs!.includes(normSpawn)) {
+          anyOf = told().dirs;
+        }
+      }
+    }
+    if (anyOf !== null) cwds = anyOf;
     const paths: (string | null)[] = [];
     const byCwd: Map<string | null, (string | null)[]> = new Map();
     for (const cwd of cwds) {
-      const exp = expandScanGlobs(host, c.program, args, cwd, entriesCap, named, protectedRoots);
+      const exp = expandScanGlobs(host, c.program, args, cwd, entriesCap, named, pr);
       named = exp.used;
       if (exp.reason !== null) return exp.reason;
       const here: readonly ScanWord[] = exp.viewArgs === null
@@ -4747,22 +6298,35 @@ function nativeScanReason(host: Host, parsed: { readonly commands: readonly Shel
     const follows = args.some((w) => w.text === "--follow" || w.text === "--dereference" || w.text === "--dereference-recursive"
       || (c.program === "grep" && w.text.startsWith("--") && cpLenGt(w.text, 3) && "--dereference-recursive".startsWith(w.text))
       || (w.text.startsWith("-") && !w.text.startsWith("--") && w.text.slice(1).includes(c.program === "grep" ? "R" : "L")));
-    let atProtected = paths.some((p) => p !== null && scanBroad(p, pr));
-    if (!atProtected && paths.some((p) => p === null)) {
+    const effective = anyOf !== null ? paths : walkPaths(host, c, byCwd, paths, parsed.cwd_unsettled);
+    let atProtected = effective.some((p) => p !== null && scanBroad(p, pr));
+    if (!atProtected && effective.some((p) => p === null)) {
       // Roots it cannot settle beside a literal word that names a protected root (`find ~ -maxdepth "$D"`,
       // `grep $OPTS needle ~/.fleet`): the walk it may spell is that root's, so it is judged as named.
       atProtected = cwds.some((cwd) => args.some((w) => scanNamesProtected(host, w, cwd, pr)));
     }
     const depth = shallowScan(c.program, args);
-    if (atProtected && (depth === null || paths.some((p) => p === null))) {
+    const maxDepth = depth === null ? explicitMaxDepth(c.program, args) : null;
+    if (atProtected && (depth === null || effective.some((p) => p === null))) {
+      // A clean leading `-maxdepth 2` on `HOME`/`.fleet`/`.claude`/`.codex` (never `/` or `/home`) is measured at
+      // depth 2 against `hub_cost.walk_max_entries`; anything deeper, dynamic, symlink-following, or over cap refuses.
+      const pDepth = !follows && !effective.some((p) => p === null)
+        && effective.every((p) => p !== null && p !== "/" && p !== "/home")
+        ? cleanProtectedDepth(c.program, args) : null;
+      if (pDepth !== null) {
+        const checked = effective.filter((p): p is string => p !== null);
+        if (measuredWalk(host, c.program, checked, new Map(), false, setting, pDepth) === null) continue;
+      }
       // A walk of a NAMED protected root (/, /home, HOME, its .fleet/.claude/.codex) whose bound is not proven is the
       // incident's own shape: a decision, refused.
       return protectedWalk(c.program);
     }
     if (depth === null) {
-      // A walk with no proven -maxdepth 0/1 bound: judged by where it starts (`walkReason`).
-      const walk = walkReason(host, c.program, args, walkPaths(host, c, byCwd, paths), follows, setting, unsettled);
-      if (walk !== null) return walk;
+      // A walk with no proven -maxdepth 0/1 bound: judged by where it starts (`walkReason`), bounded by `maxDepth` when spelled.
+      for (const starts of anyOf !== null ? [...byCwd.values()] : [effective]) {
+        const walk = walkReason(host, c.program, args, starts, follows, setting, unsettled, maxDepth);
+        if (walk !== null) return walk;
+      }
       continue;
     }
     if (paths.some((p) => p === null)) {
@@ -5623,10 +7187,14 @@ function pyScriptSpawns(host: Host, parsed: ShellRead, unsettled: Unsettled[], o
   for (const [index, [lang, src]] of parsed.scripts.entries()) {
     if (only !== undefined && !only.has(index)) continue;
     if (!lang.startsWith("python")) continue;
-    const owner = parsed.commands.find((c) => c.program === lang && (
+    const owners = parsed.commands.filter((c) => c.program === lang && (
       (c.stdin_body !== null && c.stdin_body[0] === src) || c.args.some((w) => w.text === src)
     ));
-    if (!owner) continue;
+    if (owners.length === 0) continue;
+    const owner = owners[0];
+    // As the reader's `script_spawns_one`: past control flow the body's folder is one only when every command holding it says so.
+    const ownerUnsettled = owner.cwd_unsettled || (parsed.cwd_unsettled
+      && !owners.every((c) => c.cwds.length === 1 && c.cwds[0] === owner.cwd));
     if (!pyMaySpawn(src)) continue;
     const lexed = tokenizePy(src);
     if (lexed === null) {
@@ -5647,7 +7215,7 @@ function pyScriptSpawns(host: Host, parsed: ShellRead, unsettled: Unsettled[], o
       const [words, rawText, replacedEnv] = decodePySpawn(call);
       if (words === null && rawText === null) continue;
       let spawnCwd: string | null = owner.cwd;
-      let cwdUnsettled = owner.cwd_unsettled;
+      let cwdUnsettled = ownerUnsettled;
       for (const [kw, val] of call.keywords) {
         if (kw === "cwd") {
           const p = pyExprAsWord(val);
@@ -5718,7 +7286,7 @@ function pyScriptSpawns(host: Host, parsed: ShellRead, unsettled: Unsettled[], o
   return out;
 }
 
-function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettled: Unsettled[]): Verdict {
+function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettled: Unsettled[], extraNotes: readonly string[]): Verdict {
   const readMemo = makeReadMemo();
   const settingCache: Map<string, Json> = new Map();
   const setting = (key: string): Json => {
@@ -5746,9 +7314,12 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   }
   // `refused = tail.measured("hub-cost/scan", scan_refusal, call)`: first, before any other part of the rung.
   let scanWhy: string | null = null;
+  let places: SaidPlaces | null = null;
+  const told = (): SaidPlaces => (places ??= saidPlaces(host, parsed, facts.command ?? "", facts.cwd, stringOrNull(host.fact("env", "HOME"))));
   const cv = { freeze: false, rewritable: facts.tool === "Bash" };
+  const scanAdvice: string[] = [];
   try {
-    scanWhy = nativeScanReason(host, { commands: scanCommands, cwd_unsettled: parsed.cwd_unsettled }, setting, unsettled, cv);
+    scanWhy = nativeScanReason(host, { commands: scanCommands, loop_bodies: parsed.loop_bodies, cwd_unsettled: parsed.cwd_unsettled }, told, setting, unsettled, cv, scanAdvice);
   } catch (raised) {
     if (raised === SCAN_DEFER) {
       unsettled.push(["scan", "filesystem metadata could not be read for scan precheck"]);
@@ -5809,10 +7380,13 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
 
   let found: KeyedCommand[] = [];
   const rawById: Map<number, ShellCommand> = new Map();
+  const groupsSaid = setting("hub_cost.command_groups");
+  const groups = new Set(Array.isArray(groupsSaid) ? stringList(groupsSaid, "hub_cost.command_groups").map((w) => w.trim()).filter(Boolean) : []);
+  const namedMax = Number(setting("hub_cost.named_paths_max"));
   for (let idx = 0; idx < commands.length; idx++) {
     const c = commands[idx];
     if (c.origin === "remote") continue;
-    const sh = nativeShape(c, launchers, want);
+    const sh = nativeShape(c, launchers, want, groups, namedMax);
     if (sh === null) continue;
     const spelled = sh[0];
     const info = lookupTree(c.cwd || facts.cwd);
@@ -5841,6 +7415,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   if (!hasNeeds && facts.tool === "Bash") {
     const rerouteLaunchers = stringList(setting("hub_cost.test_reroute_launchers"), "hub_cost.test_reroute_launchers")
       .map((w) => w.trim()).filter(Boolean);
+    const localProgs = localCommands.map((x) => x.program);
     const routed = reroute(
       facts,
       found,
@@ -5849,6 +7424,13 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       rerouteLaunchers,
       Boolean(setting("hub_cost.test_reroute_bare")),
       (p) => (!p || !p.startsWith("/") ? p : host.fact("path.realpath", p)),
+      (entry) => noNodeForm(
+        localProgs,
+        carriedText(entry, entry.root as string, facts.command),
+        entry.root,
+        host.fact("env", "HOME"),
+        stringList(setting("hub_cost.hub_only_programs"), "hub_cost.hub_only_programs"),
+      ) !== null,
     );
     if (routed !== null) {
       rewritten = routed.command;
@@ -5910,11 +7492,16 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   // `hub_only_row`: a command `hub_cost.hub_only` names is judged by its own bar; a charged pipeline by the command
   // that opens it, as Python's found list holds it.
   const onlyRows = stringList(setting("hub_cost.hub_only"), "hub_cost.hub_only");
+  // hub_cost.must_run: a step the work can't go without and no node can take is measured and told, whatever it cost
+  // last; the watch on the running call still bounds it.
+  const mustRows = stringList(setting("hub_cost.must_run"), "hub_cost.must_run");
+  const must: Key[] = [];
   const only: HubOnlyKey[] = [];
   const noteOnly = (key: Key, command: KeyedCommand, root: string | null): void => {
-    if (only.some((o) => sameKey(o.key, key))) return;
+    if (must.some((k) => sameKey(k, key)) || only.some((o) => sameKey(o.key, key))) return;
     const row = hubOnlyRow(command, onlyRows);
-    if (row !== null) only.push({ key, command, row, root });
+    if (hubOnlyRow(command, mustRows) !== null) must.push(key);
+    else if (row !== null) only.push({ key, command, row, root });
   };
   const foundKeySet: Set<string> = new Set();
   for (const f of found) {
@@ -5943,6 +7530,27 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       host: null,
     });
   }
+  // A call of several commands is judged by its own shape too, the one price a dear run of it left (book.rs credit). One
+  // that holds a hub_cost.hub_only or must_run command is not: that command's price is allowed here.
+  let whole: Key | null = null;
+  if (charged.length > 1 && only.length === 0 && must.length === 0) {
+    const first = charged[0];
+    whole = [charged.map((item) => item.key[0]).join(CALL), first.key[1], first.key[2]];
+    found.push({
+      id: -1 - found.length,
+      piped_from: null,
+      shape: [whole[0], 0, 0],
+      key: whole,
+      origin: "top",
+      root: first.command.root,
+      cwd: null,
+      program: first.command.program,
+      words: [],
+      stdin_body: null,
+      reason: null,
+      host: null,
+    });
+  }
   const keys: Key[] = [];
   const seenKeys: Set<string> = new Set();
   for (const c of found) {
@@ -5963,7 +7571,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       ? (toolInput as { readonly [key: string]: Json })
       : {};
   const background = facts.tool === "Monitor" || given.run_in_background === true;
-  const notes: string[] = [];
+  const notes: string[] = extraNotes.concat(scanAdvice);
   if (cv.freeze) {
     notes.push("[fleet] `cv search` runs index-only on the hub (CV_FROZEN=1 exported first, hub_cost.cv_search=frozen): the "
       + "unfrozen form measured 60 s+ and 5.4 GB written in cv's store bookkeeping, the frozen one 15.5 s. The index is at "
@@ -5972,7 +7580,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   let notedLong = false;
 
   if (keys.length > 0) {
-    const judgedKeys = keys.filter((k) => !only.some((o) => sameKey(o.key, k)));
+    const judgedKeys = keys.filter((k) => !must.some((m) => sameKey(m, k)) && !only.some((o) => sameKey(o.key, k)));
     const reading = host.fact("hubcost.book_entries", { shapes, families });
     // No usable samples: still judge configured family priors and charge this run.
     // With no cells there are no timestamps to compare against the clock.
@@ -5995,6 +7603,12 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       ? new Set(found.filter((c) => c.program === "fleet" || c.program === "fab").map((c) => c.shape[0]))
       : new Set();
     const limit = pyFloatStr(conf.heavy_cpu_s);
+    for (const key of must) {
+      const dear = bookHeavy([key], book, conf, now, priors);
+      if (dear === null || dear.why === "node") continue;
+      notes.push("[fleet] " + whyText(dear.why, dear.key, dear.cell) + ", over hub_cost.heavy_cpu_s (" + limit
+        + "). It runs all the same: it has no node form and the work can't go without it (hub_cost.must_run). This run is measured.");
+    }
     const judged: Key[] = judgedKeys.slice();
     let hit = judged.length > 0 ? bookHeavy(judged, book, conf, now, priors) : null;
     while (hit && hit.why !== "node") {
@@ -6066,7 +7680,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
         + "bounded at that line (hub_cost.cap).");
     }
     if (checkLong) {
-      const wallKeys = keys.filter((key) => key[0].split(PIPE).some((part) => !clientShapes.has(part)));
+      const wallKeys = keys.filter((key) => (whole === null || !sameKey(key, whole)) && key[0].split(PIPE).some((part) => !clientShapes.has(part)));
       const longHit = wallKeys.length > 0 ? bookLong(wallKeys, book, conf, now) : null;
       if (longHit) {
         notedLong = true;
@@ -6127,6 +7741,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
           cwd: facts.cwd,
           root: firstRoot,
           bg: background || loop,
+          ...(hubOnlyWhole(parsed, facts.command ?? "", onlyRows, transportHelpers) ? { hub_only: true } : {}),
         },
       });
     }
@@ -6179,10 +7794,16 @@ function judgePreTool(facts: Facts, host: Host, toolUseId: string | null, unsett
   const setting = (key: string): Json => host.fact("setting", key);
   if (facts.tool !== null && SEARCH_TOOLS.includes(facts.tool)) return judgeSearchTool(facts, host, setting, unsettled);
 
+  const loopNotes: string[] = [];
   if ((facts.tool === "Bash" || facts.tool === "Monitor") && Boolean(setting("hub_cost.loop_burst"))) {
-    const burst = loopBurst(host, host.fact("shell.parse"), setting);
+    const burst = loopBurst(host, host.fact("shell.parse"), facts.command ?? "", setting);
     if (burst !== null) {
-      return { kind: "refuse", reason: loopBurstRefusal(burst) };
+      if (burst.kind === "refuse" && burst.hit) {
+        return { kind: "refuse", reason: loopBurstRefusal(burst.hit, finiteIntSetting(setting("hub_cost.loop_literal_max"), LOOP_LITERAL_MAX_DEFAULT)) };
+      }
+      if (burst.kind === "advise" && burst.note) {
+        loopNotes.push(burst.note);
+      }
     }
   }
 
@@ -6226,7 +7847,7 @@ function judgePreTool(facts: Facts, host: Host, toolUseId: string | null, unsett
   // `tail.measured("hub-cost/scan", scan_refusal, call)`: Python's own two refusal texts around the resident's answer.
   const scan = host.fact("hubcost.scan");
   // The resident has a native load reader. A legacy deferral still needs that full check.
-  if (scan !== null && ("native" in scan || "not_moved" in scan)) return judgeNative(facts, host, toolUseId, unsettled);
+  if (scan !== null && ("native" in scan || "not_moved" in scan)) return judgeNative(facts, host, toolUseId, unsettled, loopNotes);
   if (scan !== null && scan.reason !== null && !(scan.reason.startsWith(CV_MARK) && setting("hub_cost.refuse") === "observe")) {
     return scanRefusal(scan.reason, scan.scan_max_entries, scan.glob_max_entries);
   }
@@ -6263,6 +7884,13 @@ function judgePreTool(facts: Facts, host: Host, toolUseId: string | null, unsett
     stringList(setting("hub_cost.test_reroute_launchers"), "hub_cost.test_reroute_launchers"),
     Boolean(setting("hub_cost.test_reroute_bare")),
     (path) => String(host.fact("path.realpath", path)),
+    (entry) => noNodeForm(
+      local.map((x: KeyedCommand) => x.program),
+      carriedText(entry, entry.root as string, facts.command),
+      entry.root,
+      host.fact("env", "HOME"),
+      stringList(setting("hub_cost.hub_only_programs"), "hub_cost.hub_only_programs"),
+    ) !== null,
   );
   let rewritten: string | null = null;
   let saidReroute: string | null = null;
@@ -6315,11 +7943,14 @@ function judgePreTool(facts: Facts, host: Host, toolUseId: string | null, unsett
   const charged = chargedKeys(found);
   // `hub_only_row` over `found`, a charged pipeline judged by the command that opens it, as Python's found list holds it.
   const onlyRows = stringList(setting("hub_cost.hub_only"), "hub_cost.hub_only");
+  const mustRows = stringList(setting("hub_cost.must_run"), "hub_cost.must_run");
+  const must: Key[] = [];
   const only: HubOnlyKey[] = [];
   const noteOnly = (key: Key, command: KeyedCommand, root: string | null): void => {
-    if (only.some((o) => sameKey(o.key, key))) return;
+    if (must.some((k) => sameKey(k, key)) || only.some((o) => sameKey(o.key, key))) return;
     const row = hubOnlyRow(command, onlyRows);
-    if (row !== null) only.push({ key, command, row, root });
+    if (hubOnlyRow(command, mustRows) !== null) must.push(key);
+    else if (row !== null) only.push({ key, command, row, root });
   };
   for (const c of found) if (c.key !== null) noteOnly(c.key, c, c.root);
   for (const item of charged) {
@@ -6333,7 +7964,7 @@ function judgePreTool(facts: Facts, host: Host, toolUseId: string | null, unsett
   }
   const keys: Key[] = [];
   for (const c of found) if (c.key !== null && !keys.some((k) => sameKey(k, c.key as Key))) keys.push(c.key);
-  const judgedKeys = keys.filter((k) => !only.some((o) => sameKey(o.key, k)));
+  const judgedKeys = keys.filter((k) => !must.some((m) => sameKey(m, k)) && !only.some((o) => sameKey(o.key, k)));
 
   const verdictOf = (asked: readonly Key[]): BookVerdict =>
     host.fact("hubcost.verdict", { keys: asked.map((k): Key => [k[0], k[1], k[2]]) });
@@ -6344,7 +7975,7 @@ function judgePreTool(facts: Facts, host: Host, toolUseId: string | null, unsett
       ? (toolInput as { readonly [key: string]: Json })
       : {};
   const background = facts.tool === "Monitor" || given.run_in_background === true;
-  const notes: string[] = loose.notes.slice();
+  const notes: string[] = loopNotes.concat(loose.notes);
 
   // Actual Fab transport is not recursively sent through Fab: its cost is noted, never recursively refused.
   const judged = judgedKeys.slice();

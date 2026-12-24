@@ -67,79 +67,6 @@ pub(crate) fn log_path(global_dir: &Path, settings: &std::collections::BTreeMap<
         .join(format!("{}.jsonl", seat_key(seat.filter(|s| !s.is_empty()))))
 }
 
-/// Case-sensitive glob matching (`fnmatch.fnmatchcase`: `*`, `?`, `[...]`).
-fn fnmatch_case(text: &str, pat: &str) -> bool {
-    let (t, p): (Vec<char>, Vec<char>) = (text.chars().collect(), pat.chars().collect());
-    let (mut ti, mut pi, mut star, mut match_ti) = (0usize, 0usize, None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            pi += 1;
-            match_ti = ti;
-        } else if pi < p.len() && p[pi] == '[' {
-            if let Some((matched, next_pi)) = match_class(t[ti], &p[pi + 1..]) {
-                if matched {
-                    ti += 1;
-                    pi += 1 + next_pi;
-                    continue;
-                }
-            }
-            let Some(sp) = star else { return false };
-            pi = sp + 1;
-            match_ti += 1;
-            ti = match_ti;
-        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            ti += 1;
-            pi += 1;
-        } else if let Some(sp) = star {
-            pi = sp + 1;
-            match_ti += 1;
-            ti = match_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-fn match_class(c: char, rest: &[char]) -> Option<(bool, usize)> {
-    let (neg, start) = match rest.first() {
-        Some('!') => (true, 1),
-        Some(_) => (false, 0),
-        None => return None,
-    };
-    let mut i = start;
-    if i < rest.len() && rest[i] == ']' {
-        i += 1;
-    }
-    while i < rest.len() && rest[i] != ']' {
-        i += 1;
-    }
-    if i >= rest.len() {
-        return None;
-    }
-    let body = &rest[start..i];
-    let mut hit = false;
-    let mut j = 0;
-    while j < body.len() {
-        if j + 2 < body.len() && body[j + 1] == '-' {
-            if body[j] <= c && c <= body[j + 2] {
-                hit = true;
-            }
-            j += 3;
-        } else {
-            if body[j] == c {
-                hit = true;
-            }
-            j += 1;
-        }
-    }
-    Some((if neg { !hit } else { hit }, i + 1))
-}
-
 fn fire_checks(env: &Env<'_>) -> Vec<(String, Regex)> {
     let Some(arr) = env
         .settings
@@ -207,7 +134,7 @@ pub(crate) fn record(env: &Env<'_>, turn: Turn<'_>) {
             let notes: Vec<(String, Regex)> = turn
                 .fired
                 .iter()
-                .filter_map(|note| checks.iter().find(|(g, _)| fnmatch_case(note, g)).map(|(_, rx)| (note.clone(), rx.clone())))
+                .filter_map(|note| checks.iter().find(|(g, _)| fleetd_infra::glob::fnmatch_case(note, g)).map(|(_, rx)| (note.clone(), rx.clone())))
                 .collect();
             if !notes.is_empty() {
                 arm(
@@ -249,7 +176,7 @@ pub fn close(env: &Env<'_>, session: &str) {
         table.iter().position(|(s, _)| s == session).map(|at| table.remove(at).1)
     };
     if let Some(p) = pending.filter(|p| p.calls > 0) {
-        let lines: String = p.notes.iter().map(|(note, _)| verdict(&p, note, "not matched", None)).collect();
+        let lines: String = p.notes.iter().map(|(note, _)| verdict(&p, session, note, "not matched", None)).collect();
         append(env, &p.path, &lines);
     }
 }
@@ -266,13 +193,15 @@ fn action_text(payload: &Map<String, Value>) -> String {
     format!("{}: {what}", field(payload, "tool_name"))
 }
 
-fn verdict(p: &Pending, note: &str, verdict: &str, tool: Option<&str>) -> String {
+/// One check line; its session tells it from the other sessions that have a turn of the same number.
+fn verdict(p: &Pending, session: &str, note: &str, verdict: &str, tool: Option<&str>) -> String {
     let t = UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64);
     let mut out = PyJson::obj([
         ("t", PyJson::Float((t * 1000.0).round() / 1000.0)),
         ("kind", PyJson::str("check")),
         ("seat", PyJson::opt(p.seat.as_deref())),
         ("turn", PyJson::from(&p.turn)),
+        ("session", PyJson::str(session)),
         ("note", PyJson::str(note)),
         ("verdict", PyJson::str(verdict)),
         ("calls", PyJson::int(p.calls as i64)),
@@ -305,7 +234,7 @@ pub fn followed(env: &Env<'_>, payload: &Map<String, Value>) {
         let mut left = Vec::new();
         for (note, rx) in notes {
             if rx.is_match(&text) {
-                lines.push_str(&verdict(p, &note, "matched", Some(&tool)));
+                lines.push_str(&verdict(p, &session, &note, "matched", Some(&tool)));
             } else {
                 left.push((note, rx));
             }
@@ -315,7 +244,7 @@ pub fn followed(env: &Env<'_>, payload: &Map<String, Value>) {
         if p.calls >= window || p.notes.is_empty() {
             let p = table.remove(at).1;
             for (note, _) in &p.notes {
-                lines.push_str(&verdict(&p, note, "not matched", None));
+                lines.push_str(&verdict(&p, &session, note, "not matched", None));
             }
         }
         (lines, path)

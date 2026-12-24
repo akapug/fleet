@@ -280,8 +280,11 @@ pub struct Made {
     pub per_sig: f64,
     /// Set when the fold read a tail window of an over-bound source instead of the whole file.
     pub window: Option<crate::foldnotice::SourceWindow>,
+    pub withheld: Option<crate::fold::WithholdReport>,
+    pub withdrawn: std::collections::BTreeMap<String, String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn fold_source(
     path: &Path,
     carried: Option<String>,
@@ -290,6 +293,7 @@ pub fn fold_source(
     made_at: &str,
     knobs: &crate::fold::FoldKnobs,
     draft: bool,
+    withdrawn_ctx: Option<&crate::foldwithdraw::Ctx>,
 ) -> Result<Made, Refused> {
     let bound = knobs.bound;
     crate::fold::fold_target(None, bound).map_err(|e| Refused::Why(e.to_string()))?;
@@ -301,13 +305,28 @@ pub fn fold_source(
     // ONE read of the source: the records and the seal of exactly the bytes they came from. An over-bound source names
     // a tail window (`knobs.source_tail_bytes`, the front's compaction.fold_source_tail_bytes): the last that many
     // bytes, cut at a line boundary, fold instead of the whole file, and the notice names where earlier owner words stay.
-    let (recs, stamp, window) = snapshot_tail(path, knobs.source_tail_bytes).map_err(Refused::Why)?;
+    let (mut recs, stamp, window) = snapshot_tail(path, knobs.source_tail_bytes).map_err(Refused::Why)?;
     if let Some(w) = &window {
         inputs.source_window = Some(w.clone());
     }
     if recs.is_empty() {
         return Err(Refused::Why("the session is empty".to_owned()));
     }
+    let withheld = crate::fold::withhold_refused_turn(&mut recs);
+    let carried = match withheld.as_ref().filter(|w| !w.lines.is_empty()) {
+        None => carried,
+        Some(w) => {
+            let note = format!(
+                "[fleet] The provider refused this session's last turn (content refusal: {}); this fold withheld its {} tool \
+                 result(s). Do not fetch them again and do not re-send them to this provider: the source session file still \
+                 holds them, and a provider refusal reroutes the work rather than holding it, so hand it to a seat or \
+                 subagent of another family pointed at that file.",
+                w.code,
+                w.lines.len()
+            );
+            Some(carried.filter(|c| !c.is_empty()).map_or(note.clone(), |c| format!("{c}\n{note}")))
+        }
+    };
     let read_lines = recs.last().map(|(line, _)| *line).unwrap_or(0);
     let tip = crate::fold::chain(&recs).last().and_then(|(_, d)| d.get("uuid")).and_then(Value::as_str).map(str::to_owned);
     let source_id =
@@ -316,8 +335,14 @@ pub fn fold_source(
     // (fold::history_take): the fold holds the session once. Its refusal still answers where the estimate stood, after
     // the fold's own.
     let source = crate::fold::source_size(&recs, 200_000.0, 93.0, 20_000);
+    let withdrawn = withdrawn_ctx.map(|ctx| crate::foldwithdraw::active(ctx, &source_id, &recs));
+    let tombstoned = match withdrawn.as_ref() {
+        Some(active) if !active.is_empty() => crate::foldwithdraw::apply_all(&mut recs, active),
+        _ => crate::foldwithdraw::Tombstoned::default(),
+    };
     let mut fold = crate::fold::Fold::new(recs, source_id.clone());
     knobs.apply(&mut fold);
+    fold.outcome_hints = true;
     let mut folded = match fold.run().map_err(|e| Refused::Why(format!("the fold: {e}")))? {
         crate::fold::FoldAnswer::Folded(recs) => {
             let (recs, moved, closed) = crate::fold::paired(&recs, &made_at.replace('Z', ".000Z"), !draft, &crate::fold::uuid4);
@@ -329,6 +354,12 @@ pub fn fold_source(
         }
         other => other,
     };
+    if tombstoned.items > 0 {
+        fold.stats.insert(
+            crate::fold::STAT_WITHDRAWN.to_owned(),
+            [tombstoned.items, tombstoned.orig_chars, tombstoned.tomb_chars],
+        );
+    }
     inputs.src = fold.src.clone();
     inputs.cut = fold.cut.clone();
     inputs.walk = fold.walk.clone();
@@ -470,6 +501,7 @@ pub fn fold_source(
         &walked,
         &condensed_replies,
         &condensed_owners,
+        &tombstoned.map,
     )
     .map_err(Refused::Why)?;
     let size = match crate::fold::check_bound(&out, per_char, bound).map_err(|e| Refused::Why(e.to_string()))? {
@@ -527,6 +559,8 @@ pub fn fold_source(
         per_char,
         per_sig: est.cal.per_sig,
         window,
+        withheld,
+        withdrawn: tombstoned.map,
     })
 }
 

@@ -438,7 +438,7 @@ mod tests {
         );
         let split_outcome = merge_mod_decls(base_entry, split_ours, &theirs);
         assert!(
-            split_outcome.is_refused(),
+            matches!(split_outcome, MergeOutcome::Refused(_)),
             "must refuse insertion between commented allow and its #[path]/mod: {split_outcome:?}"
         );
 
@@ -448,7 +448,7 @@ mod tests {
         );
         let cfg_outcome = merge_mod_decls(base_entry, &cfg_ours, &theirs);
         assert!(
-            cfg_outcome.is_refused(),
+            matches!(cfg_outcome, MergeOutcome::Refused(_)),
             "must still refuse arbitrary multi-line attributes: {cfg_outcome:?}"
         );
     }
@@ -456,7 +456,7 @@ mod tests {
 
 #[cfg(test)]
 mod hardening_w4_tests {
-    use super::{merge_mod_decls, mod_decl_ident};
+    use super::{merge_mod_decls, mod_decl_ident, MergeOutcome};
 
     #[test]
     fn mod_decl_ident_refuses_code_smuggled_via_attribute_literals_and_visibility() {
@@ -485,7 +485,7 @@ mod hardening_w4_tests {
         let theirs = format!("{base}mod ok;\n");
         let outcome = merge_mod_decls(base, &ours, &theirs);
         assert!(
-            outcome.is_refused(),
+            matches!(outcome, MergeOutcome::Refused(_)),
             "merge_mod_decls must refuse smuggled code, got {outcome:?}"
         );
 

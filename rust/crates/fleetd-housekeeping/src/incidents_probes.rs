@@ -4,6 +4,9 @@
 //! `fleetd_infra::child::bounded`. Linux-specific live readers (`/proc`, `/sys`, `systemctl`)
 //! compile cleanly on non-Linux hosts via `#[cfg(target_os = "linux")]` stubs.
 
+use crate::settings::FileStamp;
+use fleetd_infra::duties::seat_word;
+use fleetd_infra::text::board_owner_slug;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -17,63 +20,20 @@ const HOOK_DRIFT_CACHE_CAP: usize = 256;
 const LOGIN_EXPIRY_CACHE_CAP: usize = 64;
 const BASELOAD_LOG_CACHE_CAP: usize = 8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct StatStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    ctime_sec: i64,
-    ctime_nsec: i64,
-}
-
-#[cfg(unix)]
-fn stat_stamp_from_meta(m: &fs::Metadata) -> StatStamp {
-    use std::os::unix::fs::MetadataExt as _;
-    StatStamp {
-        dev: m.dev(),
-        ino: m.ino(),
-        len: m.len(),
-        mtime_sec: m.mtime(),
-        mtime_nsec: m.mtime_nsec(),
-        ctime_sec: m.ctime(),
-        ctime_nsec: m.ctime_nsec(),
-    }
-}
-
-#[cfg(not(unix))]
-fn stat_stamp_from_meta(m: &fs::Metadata) -> StatStamp {
-    let (s, ns) = m
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
-    StatStamp {
-        dev: 0,
-        ino: 0,
-        len: m.len(),
-        mtime_sec: s,
-        mtime_nsec: ns,
-        ctime_sec: s,
-        ctime_nsec: ns,
-    }
-}
-
-fn path_stamp(path: &Path) -> Option<StatStamp> {
+fn path_stamp(path: &Path) -> Option<FileStamp> {
     let m = fs::symlink_metadata(path).ok()?;
-    Some(stat_stamp_from_meta(&m))
+    Some(FileStamp::from_meta(&m))
 }
 
-fn regular_file_stamp(path: &Path) -> Option<StatStamp> {
+fn regular_file_stamp(path: &Path) -> Option<FileStamp> {
     let m = fs::symlink_metadata(path).ok()?;
-    m.file_type().is_file().then(|| stat_stamp_from_meta(&m))
+    m.file_type().is_file().then(|| FileStamp::from_meta(&m))
 }
 
 struct CachedReleaseUnits {
     root: PathBuf,
-    routes_stamp: Option<StatStamp>,
-    duties_stamp: Option<StatStamp>,
+    routes_stamp: Option<FileStamp>,
+    duties_stamp: Option<FileStamp>,
     rendered_timers: Vec<String>,
     dropped_units: BTreeSet<String>,
 }
@@ -81,22 +41,7 @@ struct CachedReleaseUnits {
 static RELEASE_UNITS_CACHE: OnceLock<Mutex<Vec<CachedReleaseUnits>>> = OnceLock::new();
 
 fn release_units_cache() -> &'static Mutex<Vec<CachedReleaseUnits>> {
-    RELEASE_UNITS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "housekeeping.incidents.release_units_cache",
-                "incidents_probes.rs:RELEASE_UNITS_CACHE",
-                "stat-keyed release routes.json and unit_duties.json cache",
-            )
-            .bound(INCIDENT_CACHE_MAX_ENTRIES);
-            let Some(held) = RELEASE_UNITS_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
-        Mutex::new(Vec::new())
-    })
+    crate::settings::file_cache(&RELEASE_UNITS_CACHE, ["housekeeping.incidents.release_units_cache", "incidents_probes.rs:RELEASE_UNITS_CACHE", "stat-keyed release routes.json and unit_duties.json cache"], INCIDENT_CACHE_MAX_ENTRIES)
 }
 
 fn load_release_units_cached(root: &Path) -> (Vec<String>, BTreeSet<String>) {
@@ -151,74 +96,40 @@ fn load_release_units_cached(root: &Path) -> (Vec<String>, BTreeSet<String>) {
         }
     }
     if let Ok(mut held) = release_units_cache().lock() {
-        held.retain(|e| e.root != root);
-        if held.len() >= INCIDENT_CACHE_MAX_ENTRIES {
-            held.remove(0);
-        }
-        held.push(CachedReleaseUnits {
+        fleetd_infra::filecache::hold_newest(&mut held, INCIDENT_CACHE_MAX_ENTRIES, CachedReleaseUnits {
             root: root.to_path_buf(),
             routes_stamp,
             duties_stamp,
             rendered_timers: rendered_timers.clone(),
             dropped_units: dropped_units.clone(),
-        });
+        }, |a, b| a.root == b.root);
     }
     (rendered_timers, dropped_units)
 }
 
 struct CachedSeatRecords {
     key: (PathBuf, Option<PathBuf>),
-    dir_stamps: Vec<(PathBuf, Option<StatStamp>)>,
-    file_stamps: Vec<(PathBuf, Option<StatStamp>)>,
+    dir_stamps: Vec<(PathBuf, Option<FileStamp>)>,
+    file_stamps: Vec<(PathBuf, Option<FileStamp>)>,
     records: BTreeMap<String, serde_json::Map<String, Value>>,
 }
 
 static ACTIVE_SEAT_RECORDS_CACHE: OnceLock<Mutex<Vec<CachedSeatRecords>>> = OnceLock::new();
 
 fn active_seat_records_cache() -> &'static Mutex<Vec<CachedSeatRecords>> {
-    ACTIVE_SEAT_RECORDS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "housekeeping.incidents.active_seat_records_cache",
-                "incidents_probes.rs:ACTIVE_SEAT_RECORDS_CACHE",
-                "stat-keyed active seat records cache for incidents probes",
-            )
-            .bound(INCIDENT_CACHE_MAX_ENTRIES);
-            let Some(held) = ACTIVE_SEAT_RECORDS_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
-        Mutex::new(Vec::new())
-    })
+    crate::settings::file_cache(&ACTIVE_SEAT_RECORDS_CACHE, ["housekeeping.incidents.active_seat_records_cache", "incidents_probes.rs:ACTIVE_SEAT_RECORDS_CACHE", "stat-keyed active seat records cache for incidents probes"], INCIDENT_CACHE_MAX_ENTRIES)
 }
 
 struct CachedBudgetsDuties {
     path: PathBuf,
-    stamp: Option<StatStamp>,
+    stamp: Option<FileStamp>,
     duties: Option<Vec<Value>>,
 }
 
 static BUDGETS_DUTIES_CACHE: OnceLock<Mutex<Vec<CachedBudgetsDuties>>> = OnceLock::new();
 
 fn budgets_duties_cache() -> &'static Mutex<Vec<CachedBudgetsDuties>> {
-    BUDGETS_DUTIES_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "housekeeping.incidents.budgets_duties_cache",
-                "incidents_probes.rs:BUDGETS_DUTIES_CACHE",
-                "stat-keyed checks/budgets.json duties cache",
-            )
-            .bound(INCIDENT_CACHE_MAX_ENTRIES);
-            let Some(held) = BUDGETS_DUTIES_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
-        Mutex::new(Vec::new())
-    })
+    crate::settings::file_cache(&BUDGETS_DUTIES_CACHE, ["housekeeping.incidents.budgets_duties_cache", "incidents_probes.rs:BUDGETS_DUTIES_CACHE", "stat-keyed checks/budgets.json duties cache"], INCIDENT_CACHE_MAX_ENTRIES)
 }
 
 fn load_budgets_duties_cached(repo: &Path) -> Option<Vec<Value>> {
@@ -234,15 +145,11 @@ fn load_budgets_duties_cached(repo: &Path) -> Option<Vec<Value>> {
         .and_then(|(bytes, _)| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|doc| doc.get("duties").and_then(Value::as_array).cloned());
     if let Ok(mut held) = budgets_duties_cache().lock() {
-        held.retain(|e| e.path != path);
-        if held.len() >= INCIDENT_CACHE_MAX_ENTRIES {
-            held.remove(0);
-        }
-        held.push(CachedBudgetsDuties {
+        fleetd_infra::filecache::hold_newest(&mut held, INCIDENT_CACHE_MAX_ENTRIES, CachedBudgetsDuties {
             path,
             stamp,
             duties: duties.clone(),
-        });
+        }, |a, b| a.path == b.path);
     }
     duties
 }
@@ -301,17 +208,10 @@ pub fn live_host_pressure() -> Option<PressureReading> {
 }
 
 /// Follow-symlink `(dev, ino)` identity (matches POSIX `[ a -ef b ]`).
-#[cfg(unix)]
 fn followed_dev_ino(path: &Path) -> std::io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let md = fs::metadata(path)?;
     Ok((md.dev(), md.ino()))
-}
-
-#[cfg(not(unix))]
-fn followed_dev_ino(path: &Path) -> std::io::Result<(u64, u64)> {
-    let _ = fs::metadata(path)?;
-    Ok((0, 0))
 }
 
 fn describe_stomper(local_bin: &Path) -> String {
@@ -399,6 +299,7 @@ fn read_agent_link(grok_bin: &Path, local_bin: &Path) -> ProbeReading {
 
 /// Atomic temp-symlink + `rename` repair for `agent-link-stomped`: refuses when `grok_bin` is absent, and touches nothing but
 /// Grok's own broken link ([`agent_link_is_ours`]).
+// writes: ~/.local/bin/agent, when it is Grok's own broken link; shipped incidents.effects_enabled
 pub fn repair_agent_link(grok_bin: &Path, local_bin: &Path) -> RepairResult {
     if !grok_bin.exists() {
         return RepairResult {
@@ -421,18 +322,10 @@ pub fn repair_agent_link(grok_bin: &Path, local_bin: &Path) -> RepairResult {
     let stamp = UtcTimestamp::now().map_or(0, |t| t.unix_parts().0);
     let tmp = parent.join(format!(".agent-link-tmp-{}-{stamp}", std::process::id()));
     let _ = fs::remove_file(&tmp);
-    #[cfg(unix)]
     if let Err(e) = std::os::unix::fs::symlink(grok_bin, &tmp) {
         return RepairResult {
             ok: false,
             detail: format!("symlink {}: {e}", tmp.display()),
-        };
-    }
-    #[cfg(not(unix))]
-    {
-        return RepairResult {
-            ok: false,
-            detail: "symlink repair unsupported on non-unix".into(),
         };
     }
     match fs::rename(&tmp, local_bin) {
@@ -452,29 +345,14 @@ pub fn repair_agent_link(grok_bin: &Path, local_bin: &Path) -> RepairResult {
 
 struct CachedHookDrift {
     path: PathBuf,
-    stamp: StatStamp,
+    stamp: FileStamp,
     drifted: Vec<String>,
 }
 
 static HOOK_DRIFT_CACHE: OnceLock<Mutex<Vec<CachedHookDrift>>> = OnceLock::new();
 
 fn hook_drift_cache() -> &'static Mutex<Vec<CachedHookDrift>> {
-    HOOK_DRIFT_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "housekeeping.incidents.hook_drift_cache",
-                "incidents_probes.rs:HOOK_DRIFT_CACHE",
-                "stat-keyed hook home settings.json drift cache",
-            )
-            .bound(HOOK_DRIFT_CACHE_CAP);
-            let Some(held) = HOOK_DRIFT_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
-        Mutex::new(Vec::new())
-    })
+    crate::settings::file_cache(&HOOK_DRIFT_CACHE, ["housekeeping.incidents.hook_drift_cache", "incidents_probes.rs:HOOK_DRIFT_CACHE", "stat-keyed hook home settings.json drift cache"], HOOK_DRIFT_CACHE_CAP)
 }
 
 /// Probe `door.hook_homes` `settings.json` files for hook commands an old fleet left there, by fleet's own paths; a hook
@@ -542,15 +420,11 @@ pub fn probe_hook_homes_drift(homes: &[PathBuf]) -> ProbeReading {
         if let Some(stamp) = pre_stamp {
             if regular_file_stamp(&cfg) == Some(stamp) {
                 if let Ok(mut held) = hook_drift_cache().lock() {
-                    held.retain(|e| e.path != cfg);
-                    if held.len() >= HOOK_DRIFT_CACHE_CAP {
-                        held.remove(0);
-                    }
-                    held.push(CachedHookDrift {
+                    fleetd_infra::filecache::hold_newest(&mut held, HOOK_DRIFT_CACHE_CAP, CachedHookDrift {
                         path: cfg,
                         stamp,
                         drifted: local_drifted.clone(),
-                    });
+                    }, |a, b| a.path == b.path);
                 }
             }
         }
@@ -590,13 +464,10 @@ fn decode_chunked(mut raw: &[u8]) -> Result<Vec<u8>, &'static str> {
     }
 }
 
-/// Structured error from `fetch_http_json` so callers can distinguish 404 (e.g. disabled optional
-/// board endpoint) and timeouts (subject to Rule 2 PSI pressure gating) from connection/parse errors.
-#[derive(Debug, Clone)]
-pub enum HttpJsonError {
+/// What an HTTP JSON read answers when it fails: a timeout (subject to Rule 2 PSI pressure gating) apart from the rest.
+enum HttpJsonError {
     InvalidAddr(String),
     Timeout(String),
-    NotFound(String),
     Failed(String),
 }
 
@@ -651,9 +522,6 @@ fn fetch_http_json_as<T: serde::de::DeserializeOwned>(
     if status_line.is_empty() {
         return Err(HttpJsonError::Failed(format!("{addr}{path} empty response")));
     }
-    if status_line.contains(" 404 ") || status_line.ends_with(" 404") {
-        return Err(HttpJsonError::NotFound(format!("{addr}{path} answered {status_line}")));
-    }
     if !(status_line.contains(" 200 ") || status_line.ends_with(" 200")) {
         return Err(HttpJsonError::Failed(format!("{addr}{path} answered {status_line}")));
     }
@@ -688,16 +556,6 @@ fn fetch_http_json_as<T: serde::de::DeserializeOwned>(
         .map_err(|e| HttpJsonError::Failed(format!("{addr}{path} 200 OK but invalid JSON: {e}")))
 }
 
-/// Bounded HTTP/1.1 JSON GET over TCP with `Transfer-Encoding: chunked` support.
-pub fn fetch_http_json(
-    addr: &str,
-    path: &str,
-    timeout: Duration,
-    max_bytes: u64,
-) -> Result<Value, HttpJsonError> {
-    fetch_http_json_as(addr, path, timeout, max_bytes)
-}
-
 /// Minimum byte cap for bounded HTTP JSON reads so response headers always fit.
 const MIN_HTTP_JSON_CAP_BYTES: u64 = 4096;
 
@@ -707,7 +565,7 @@ pub(crate) const DEFAULT_HTTP_JSON_MAX_BYTES: u64 = 4 * MIB;
 
 /// Bounded HTTP/1.1 JSON GET probe over TCP with an explicit byte cap.
 /// Validates JSON syntax via `serde::de::IgnoredAny` without allocating a full `Value` DOM.
-pub(crate) fn probe_http_json_bounded(
+pub fn probe_http_json_bounded(
     addr: &str,
     path: &str,
     timeout: Duration,
@@ -717,7 +575,7 @@ pub(crate) fn probe_http_json_bounded(
         Ok(_) => ProbeReading::green(format!("{addr}{path} 200 OK")),
         Err(HttpJsonError::InvalidAddr(msg)) => ProbeReading::unknown(msg),
         Err(HttpJsonError::Timeout(msg)) => ProbeReading::red_timeout(msg),
-        Err(HttpJsonError::NotFound(msg) | HttpJsonError::Failed(msg)) => ProbeReading::red(msg),
+        Err(HttpJsonError::Failed(msg)) => ProbeReading::red(msg),
     }
 }
 
@@ -731,29 +589,14 @@ pub fn probe_http_json(addr: &str, path: &str, timeout: Duration) -> ProbeReadin
 struct CachedBaseloadLog {
     path: PathBuf,
     tail_cap: u64,
-    stamp: StatStamp,
+    stamp: FileStamp,
     flagged: Option<(&'static str, String)>,
 }
 
 static BASELOAD_LOG_CACHE: OnceLock<Mutex<Vec<CachedBaseloadLog>>> = OnceLock::new();
 
 fn baseload_log_cache() -> &'static Mutex<Vec<CachedBaseloadLog>> {
-    BASELOAD_LOG_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "housekeeping.incidents.baseload_log_cache",
-                "incidents_probes.rs:BASELOAD_LOG_CACHE",
-                "stat-keyed autoswitch.log tail cache",
-            )
-            .bound(BASELOAD_LOG_CACHE_CAP);
-            let Some(held) = BASELOAD_LOG_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
-        Mutex::new(Vec::new())
-    })
+    crate::settings::file_cache(&BASELOAD_LOG_CACHE, ["housekeeping.incidents.baseload_log_cache", "incidents_probes.rs:BASELOAD_LOG_CACHE", "stat-keyed autoswitch.log tail cache"], BASELOAD_LOG_CACHE_CAP)
 }
 
 /// Bounded tail probe for `baseload-switch-log` (`<state>/<autoswitch.log_file>`).
@@ -789,7 +632,7 @@ pub fn probe_baseload_switch_log(path: &Path, max_age_s: f64, tail_bytes: u64, n
         .unwrap_or(0.0);
     let age_s = (now - mtime_s).max(0.0);
     let tail_cap = tail_bytes.clamp(256, MIB);
-    let pre_stamp = stat_stamp_from_meta(&md);
+    let pre_stamp = FileStamp::from_meta(&md);
 
     let cached_hit = baseload_log_cache().lock().ok().and_then(|held| {
         held.iter()
@@ -815,19 +658,15 @@ pub fn probe_baseload_switch_log(path: &Path, max_age_s: f64, tail_bytes: u64, n
                     .find(|&&needle| last_line.contains(needle))
                     .map(|&needle| (needle, last_line.to_owned()))
             });
-        let post_stamp = stat_stamp_from_meta(&fmeta);
+        let post_stamp = FileStamp::from_meta(&fmeta);
         if fmeta.file_type().is_file() && regular_file_stamp(path) == Some(post_stamp) {
             if let Ok(mut held) = baseload_log_cache().lock() {
-                held.retain(|e| !(e.path == path && e.tail_cap == tail_cap));
-                if held.len() >= BASELOAD_LOG_CACHE_CAP {
-                    held.remove(0);
-                }
-                held.push(CachedBaseloadLog {
+                fleetd_infra::filecache::hold_newest(&mut held, BASELOAD_LOG_CACHE_CAP, CachedBaseloadLog {
                     path: path.to_path_buf(),
                     tail_cap,
                     stamp: post_stamp,
                     flagged: found.clone(),
-                });
+                }, |a, b| a.path == b.path && a.tail_cap == b.tail_cap);
             }
         }
         found
@@ -1035,7 +874,7 @@ pub enum PauseRegistryLoad {
 
 struct CachedPauseRegistry {
     path: PathBuf,
-    stamp: StatStamp,
+    stamp: FileStamp,
     open: BTreeMap<String, f64>,
     malformed: usize,
 }
@@ -1043,22 +882,7 @@ struct CachedPauseRegistry {
 static PAUSE_REGISTRY_CACHE: OnceLock<Mutex<Vec<CachedPauseRegistry>>> = OnceLock::new();
 
 fn pause_registry_cache() -> &'static Mutex<Vec<CachedPauseRegistry>> {
-    PAUSE_REGISTRY_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "housekeeping.incidents.pause_registry_cache",
-                "incidents_probes.rs:PAUSE_REGISTRY_CACHE",
-                "stat-keyed pauses.jsonl cache",
-            )
-            .bound(INCIDENT_CACHE_MAX_ENTRIES);
-            let Some(held) = PAUSE_REGISTRY_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
-        Mutex::new(Vec::new())
-    })
+    crate::settings::file_cache(&PAUSE_REGISTRY_CACHE, ["housekeeping.incidents.pause_registry_cache", "incidents_probes.rs:PAUSE_REGISTRY_CACHE", "stat-keyed pauses.jsonl cache"], INCIDENT_CACHE_MAX_ENTRIES)
 }
 
 pub fn load_pause_registry(path: &Path) -> PauseRegistryLoad {
@@ -1130,16 +954,12 @@ pub fn load_pause_registry(path: &Path) -> PauseRegistryLoad {
     if let Some(stamp) = pre_stamp {
         if regular_file_stamp(path) == Some(stamp) {
             if let Ok(mut held) = pause_registry_cache().lock() {
-                held.retain(|e| e.path != path);
-                if held.len() >= INCIDENT_CACHE_MAX_ENTRIES {
-                    held.remove(0);
-                }
-                held.push(CachedPauseRegistry {
+                fleetd_infra::filecache::hold_newest(&mut held, INCIDENT_CACHE_MAX_ENTRIES, CachedPauseRegistry {
                     path: path.to_path_buf(),
                     stamp,
                     open: open.clone(),
                     malformed,
-                });
+                }, |a, b| a.path == b.path);
             }
         }
     }
@@ -1279,29 +1099,14 @@ enum CachedCredMeta {
 
 struct CachedLoginExpiry {
     path: PathBuf,
-    stamp: StatStamp,
+    stamp: FileStamp,
     meta: CachedCredMeta,
 }
 
 static LOGIN_EXPIRY_CACHE: OnceLock<Mutex<Vec<CachedLoginExpiry>>> = OnceLock::new();
 
 fn login_expiry_cache() -> &'static Mutex<Vec<CachedLoginExpiry>> {
-    LOGIN_EXPIRY_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "housekeeping.incidents.login_expiry_cache",
-                "incidents_probes.rs:LOGIN_EXPIRY_CACHE",
-                "stat-keyed non-secret credential expiry metadata cache",
-            )
-            .bound(LOGIN_EXPIRY_CACHE_CAP);
-            let Some(held) = LOGIN_EXPIRY_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
-        Mutex::new(Vec::new())
-    })
+    crate::settings::file_cache(&LOGIN_EXPIRY_CACHE, ["housekeeping.incidents.login_expiry_cache", "incidents_probes.rs:LOGIN_EXPIRY_CACHE", "stat-keyed non-secret credential expiry metadata cache"], LOGIN_EXPIRY_CACHE_CAP)
 }
 
 fn read_cred_meta_cached(path: &Path) -> Option<CachedCredMeta> {
@@ -1437,311 +1242,179 @@ pub fn probe_kernel_oom(slices: &[(&str, u64)], prev: &mut BTreeMap<String, u64>
     }
 }
 
-/// Read Linux cgroup v2 `memory.events` (`oom_kill + oom_group_kill`) for a slice name.
-#[cfg(target_os = "linux")]
-pub fn read_slice_oom_kills(slice: &str) -> Option<u64> {
-    let uid = fleetd_infra::fs::current_uid();
-    let candidates = [
-        PathBuf::from(format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{slice}/memory.events")),
-        PathBuf::from(format!("/sys/fs/cgroup/{slice}/memory.events")),
-    ];
-    for p in candidates {
-        if let Ok((bytes, _)) = read_no_follow(&p, 4096, false) {
-            let mut sum = 0u64;
-            let mut found = false;
-            for line in String::from_utf8_lossy(&bytes).lines() {
-                let mut parts = line.split_whitespace();
-                let (Some(k), Some(v)) = (parts.next(), parts.next()) else { continue };
-                if matches!(k, "oom_kill" | "oom_group_kill") {
-                    if let Ok(n) = v.parse::<u64>() {
-                        sum = sum.saturating_add(n);
-                        found = true;
-                    }
-                }
+/// The top slices fleet's own units (`fleet-*` and `fab-*` services) run in, read from the unit files and drop-ins as they
+/// are rendered in `unit_dir`: a service with no `Slice=` runs in the user manager's `app.slice`. A nested slice
+/// (`a-b.slice`) reads as its top one, whose counters hold its children's.
+pub fn fleet_unit_slices(unit_dir: &Path) -> std::io::Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for (path, body) in fleetd_infra::unit_census::blobs(unit_dir)? {
+        let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let drop_in = path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).filter(|n| n.ends_with(".service.d"));
+        let unit = drop_in.clone().unwrap_or(file);
+        if !(unit.starts_with("fleet-") || unit.starts_with("fab-")) || !(drop_in.is_some() || unit.ends_with(".service")) {
+            continue;
+        }
+        let named = body.lines().filter_map(|l| l.trim().strip_prefix("Slice=")).map(str::trim).rfind(|s| !s.is_empty());
+        match named {
+            Some(slice) => {
+                let top = slice.trim_end_matches(".slice").split('-').next().unwrap_or(slice);
+                out.insert(format!("{top}.slice"));
             }
-            if found {
-                return Some(sum);
+            None if drop_in.is_none() => {
+                out.insert("app.slice".to_string());
             }
+            None => {}
         }
     }
-    None
+    Ok(out)
+}
+
+/// The user unit dir the release door renders into: `$FLEET_USER_UNIT_DIR`, else `~/.config/systemd/user`.
+pub fn user_unit_dir() -> Option<PathBuf> {
+    let env = |k: &str| fleetd_infra::fabhome::process_env(k).filter(|v| !v.is_empty());
+    let home = env("HOME");
+    match env("FLEET_USER_UNIT_DIR") {
+        Some(dir) => Some(fleetd_infra::fabhome::absolute(&dir, home.as_deref(), None)),
+        None => home.map(|h| PathBuf::from(h).join(".config/systemd/user")),
+    }
+}
+
+/// `kernel-oom` over the slices the setting names and the ones fleet's units are rendered into (`rendered`), each
+/// read by `read`. A kill in any slice is RED; with none, a slice whose counters do not read, or units that do not,
+/// make it UNKNOWN by name; a slice the user manager has not loaded holds no process and is named as such.
+pub fn probe_slice_oom(
+    configured: &[String],
+    rendered: Result<BTreeSet<String>, String>,
+    read: &dyn Fn(&str) -> Result<Option<u64>, String>,
+    prev: &mut BTreeMap<String, u64>,
+) -> ProbeReading {
+    let (mut names, mut unread) = (configured.iter().cloned().collect::<BTreeSet<_>>(), Vec::new());
+    match rendered {
+        Ok(slices) => names.extend(slices),
+        Err(why) => unread.push(format!("the units' own slices ({why})")),
+    }
+    let (mut counts, mut unloaded) = (Vec::new(), Vec::new());
+    for name in &names {
+        match read(name) {
+            Ok(Some(n)) => counts.push((name.as_str(), n)),
+            Ok(None) => unloaded.push(name.as_str()),
+            Err(why) => unread.push(format!("{name} ({why})")),
+        }
+    }
+    let mut reading = probe_kernel_oom(&counts, prev);
+    if reading.status == Status::Red {
+        return reading;
+    }
+    if !unread.is_empty() {
+        return ProbeReading::unknown(format!("not read: {}", unread.join("; ")));
+    }
+    if !unloaded.is_empty() {
+        reading.detail.push_str(&format!("; not loaded here: {}", unloaded.join(", ")));
+    }
+    reading
+}
+
+/// Read Linux cgroup v2 `memory.events` (`oom_kill + oom_group_kill`) for a slice name: None when this host's manager
+/// has not loaded the slice, an error when its counters do not read or there is no cgroup v2 tree to ask.
+#[cfg(target_os = "linux")]
+pub fn read_slice_oom_kills(slice: &str) -> Result<Option<u64>, String> {
+    let uid = fleetd_infra::fs::current_uid();
+    let user = PathBuf::from(format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"));
+    for p in [user.join(slice).join("memory.events"), PathBuf::from(format!("/sys/fs/cgroup/{slice}/memory.events"))] {
+        let bytes = match read_no_follow(&p, 4096, false) {
+            Ok((bytes, _)) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let counts: Vec<u64> = text
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(k, _)| matches!(*k, "oom_kill" | "oom_group_kill"))
+            .filter_map(|(_, v)| v.trim().parse().ok())
+            .collect();
+        if counts.is_empty() {
+            return Err(format!("{} holds no oom_kill count", p.display()));
+        }
+        return Ok(Some(counts.iter().fold(0u64, |a, n| a.saturating_add(*n))));
+    }
+    if user.is_dir() { Ok(None) } else { Err(format!("no cgroup v2 tree at {}", user.display())) }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn read_slice_oom_kills(_slice: &str) -> Option<u64> {
-    None
+pub fn read_slice_oom_kills(_slice: &str) -> Result<Option<u64>, String> {
+    Err("no cgroups on this system".into())
 }
 
-/// The `land-flow-speed` bars, each a fleet setting (`incidents.land_flow.*`): the file's freshness
-/// bound, the queue-stall bar on `scoreboard.oldest_min`, the landed-per-hour floor on
-/// `scoreboard.h6.landed_per_h` (asked only while `scoreboard.depth` is nonzero), and the red-share
-/// ceiling on the train gates' red share — `gates.h6.train` when the script emits it, else the
-/// widest window it does (`h24`, then `h1`).
-#[derive(Debug, Clone, Copy)]
-pub struct LandFlowBars {
-    pub max_age_s: f64,
-    pub oldest_bar_min: f64,
-    pub landed_per_h_min: f64,
-    pub train_red_max: f64,
-}
+/// The end of the ledger a day's rows fit in many times over (about 270 KB a day at 300 starts).
+const START_HISTORY_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 
-fn land_flow_num(v: Option<&Value>) -> Option<f64> {
-    v.and_then(Value::as_f64).filter(|f| f.is_finite())
-}
-
-fn land_flow_fmt(v: f64) -> String {
-    let s = format!("{v}");
-    if s.ends_with(".0") { s[..s.len() - 2].to_string() } else { s }
-}
-
-struct CachedLandFlowFile {
-    path: PathBuf,
-    cap: u64,
-    stamp: StatStamp,
-    mtime_s: Option<f64>,
-    compact_doc: Value,
-}
-
-static LAND_FLOW_CACHE: OnceLock<Mutex<Vec<CachedLandFlowFile>>> = OnceLock::new();
-
-fn land_flow_cache() -> &'static Mutex<Vec<CachedLandFlowFile>> {
-    LAND_FLOW_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "housekeeping.incidents.land_flow_cache",
-                "incidents_probes.rs:LAND_FLOW_CACHE",
-                "stat-keyed compact land-flow.json summary cache",
-            )
-            .bound(INCIDENT_CACHE_MAX_ENTRIES);
-            let Some(held) = LAND_FLOW_CACHE.get() else {
-                return Some(vec![r.entries(0)]);
-            };
-            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
-        });
-        Mutex::new(Vec::new())
-    })
-}
-
-/// Extract only the tiny subset of fields [`probe_land_flow`] inspects so the cache never retains a
-/// multi-hundred-KiB JSON DOM in RAM.
-fn compact_land_flow_doc(doc: &Value) -> Value {
-    let mut out = serde_json::Map::new();
-    if let Some(v) = doc.get("now") {
-        out.insert("now".into(), v.clone());
-    }
-    if let Some(sb) = doc.get("scoreboard").and_then(Value::as_object) {
-        let mut csb = serde_json::Map::new();
-        if let Some(v) = sb.get("oldest_min") {
-            csb.insert("oldest_min".into(), v.clone());
-        }
-        if let Some(v) = sb.get("depth") {
-            csb.insert("depth".into(), v.clone());
-        }
-        if let Some(h6) = sb.get("h6").and_then(Value::as_object) {
-            let mut ch6 = serde_json::Map::new();
-            if let Some(v) = h6.get("landed_per_h") {
-                ch6.insert("landed_per_h".into(), v.clone());
-            }
-            csb.insert("h6".into(), Value::Object(ch6));
-        }
-        out.insert("scoreboard".into(), Value::Object(csb));
-    }
-    if let Some(gates) = doc.get("gates").and_then(Value::as_object) {
-        let mut cg = serde_json::Map::new();
-        for w in ["h6", "h24", "h1"] {
-            if let Some(train) = gates.get(w).and_then(|g| g.get("train")) {
-                let mut cw = serde_json::Map::new();
-                cw.insert("train".into(), train.clone());
-                cg.insert(w.into(), Value::Object(cw));
-            }
-        }
-        out.insert("gates".into(), Value::Object(cg));
-    }
-    Value::Object(out)
-}
-
-/// Stat-keyed reader for `land-flow-speed` (`incidents.rs`): caches the compact parsed fields by
-/// `(path, cap, StatStamp)` so unchanged passes read 0 bytes and run 0 JSON parses while always
-/// recomputing freshness against live `now`. Unreadable or invalid JSON is never cached.
-pub(crate) fn probe_land_flow_file_cached(
-    path: &Path,
-    cap: u64,
-    bars: &LandFlowBars,
-    now: f64,
-) -> ProbeReading {
-    if let Some(stamp) = regular_file_stamp(path) {
-        if let Ok(held) = land_flow_cache().lock() {
-            if let Some(hit) = held.iter().find(|e| e.path == path && e.cap == cap && e.stamp == stamp) {
-                let file_age_s = hit.mtime_s.map(|m| now - m);
-                return probe_land_flow(&hit.compact_doc, file_age_s, bars, now);
-            }
-        }
-    }
-    let (bytes, _cut, meta) = match fleetd_infra::fs::read_no_follow_meta(path, cap, false) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            if let Ok(mut held) = land_flow_cache().lock() {
-                held.retain(|e| e.path != path);
-            }
-            return ProbeReading::unknown(format!("not read: {} absent", path.display()));
-        }
-        Err(e) => {
-            if let Ok(mut held) = land_flow_cache().lock() {
-                held.retain(|e| e.path != path);
-            }
-            return ProbeReading::unknown(format!("not read: {}: {e}", path.display()));
-        }
+/// `start-history-silent` over the ledger fleetd-hooks `history.rs` keeps: RED when `min_starts` builders and fixers
+/// started inside `window_s` and none was told of earlier work. Every reading carries the one number that shows whether
+/// the search is worth its cost: started, told, and used what it was told, each a count of helpers over 24 hours.
+pub fn probe_start_history(ledger: &Path, window_s: f64, min_starts: usize, now: f64) -> ProbeReading {
+    let tail = || -> std::io::Result<(Vec<u8>, bool)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(ledger)?; // fail-open-allow: the error is carried out as an UNKNOWN reading
+        let start = file.metadata()?.len().saturating_sub(START_HISTORY_TAIL_BYTES);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(START_HISTORY_TAIL_BYTES).read_to_end(&mut bytes)?;
+        Ok((bytes, start > 0))
     };
-    let mtime_s = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs_f64());
-    let file_age_s = mtime_s.map(|m| now - m);
-    let doc: Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(_) => {
-            if let Ok(mut held) = land_flow_cache().lock() {
-                held.retain(|e| e.path != path);
-            }
-            return ProbeReading::unknown(format!("not read: {} is not JSON", path.display()));
-        }
+    let (bytes, cut) = match tail() {
+        Ok(read) => read,
+        Err(e) => return ProbeReading::unknown(format!("not read: {}: {e}", ledger.display())),
     };
-    if !doc.is_object() {
-        if let Ok(mut held) = land_flow_cache().lock() {
-            held.retain(|e| e.path != path);
-        }
-        return ProbeReading::unknown(format!("not read: {} is not a JSON object", path.display()));
+    // fail-open-allow: a line cut by the tail's start, or half written, is no row
+    let rows: Vec<Value> = bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect();
+    let at = |row: &Value| row["ts"].as_f64().unwrap_or(0.0);
+    let helpers = |event: &str, since: f64| -> BTreeSet<String> {
+        let these = rows.iter().filter(|r| r["event"] == event && at(r) >= since);
+        these.filter_map(|r| r["who"].as_str()).map(str::to_owned).collect()
+    };
+    let count = |since: f64| {
+        let started = helpers("started", since);
+        let of_them = |event: &str| helpers(event, since).intersection(&started).count();
+        (started.len(), of_them("told"), of_them("used"))
+    };
+    let (started, told, used) = count(now - 86_400.0);
+    let day = format!("24 h: {started} builders and fixers started, {told} were told of earlier work, {used} used it");
+    let (recent, recent_told, _) = count(now - window_s);
+    let watched = cut || rows.iter().map(at).fold(f64::INFINITY, f64::min) <= now - window_s;
+    let hours = window_s / 3600.0;
+    if watched && recent >= min_starts && recent_told == 0 {
+        let off = rows.iter().rev().find(|r| r["event"] == "started").is_some_and(|r| r["on"] == false);
+        let why = if off { "assistant.start_history is off" } else { "tools/start-history and tools/start-history --nothing say why" };
+        return ProbeReading::red(format!("silent: {recent} started in {hours} h and none was told of earlier work: {why}. {day}"));
     }
-    let compact = compact_land_flow_doc(&doc);
-    let stamp = stat_stamp_from_meta(&meta);
-    if meta.file_type().is_file() && regular_file_stamp(path) == Some(stamp) {
-        if let Ok(mut held) = land_flow_cache().lock() {
-            held.retain(|e| !(e.path == path && e.cap == cap));
-            if held.len() >= INCIDENT_CACHE_MAX_ENTRIES {
-                held.remove(0);
-            }
-            held.push(CachedLandFlowFile {
-                path: path.to_path_buf(),
-                cap,
-                stamp,
-                mtime_s,
-                compact_doc: compact.clone(),
-            });
-        }
-    }
-    probe_land_flow(&compact, file_age_s, bars, now)
+    ProbeReading::green(day)
 }
 
-/// `land-flow-speed` over the JSON `scripts/land-flow` writes: UNKNOWN when the document is stale
-/// (its `now` epoch, else the file's mtime age, older than `bars.max_age_s`), RED on the first bar
-/// that trips — "stall" (`oldest_min`), "p50" (`depth` > 0 and `h6.landed_per_h` under its floor),
-/// "eject" (the train gates' red share over its ceiling, `h6` window else the widest emitted) —
-/// else GREEN. The detail starts with the
-/// bar's word: `fleet tuning`'s brackets match `stall|p50` strict and `eject` loose on it.
-pub fn probe_land_flow(doc: &Value, file_age_s: Option<f64>, bars: &LandFlowBars, now: f64) -> ProbeReading {
-    let age_s = land_flow_num(doc.get("now")).map(|t| now - t).or(file_age_s);
-    let Some(age_s) = age_s else {
-        return ProbeReading::unknown("not read: land-flow.json carries no timestamp");
+/// `edit-clippy-blind` over the record fleetd-hooks `editcheck.rs` keeps: RED when `min_runs` or more Clippy runs after
+/// an edit ended inside `window_s` and not one gave a verdict on its crate. A check that is on, runs and answers
+/// nothing looks healthy by its run counts alone.
+pub fn probe_edit_clippy(counters: &Path, window_s: f64, min_runs: usize, now: f64) -> ProbeReading {
+    let doc: Value = match fleetd_infra::fs::read_regular(counters).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+        Ok(doc) => doc,
+        Err(e) => return ProbeReading::unknown(format!("not read: {}: {e}", counters.display())),
     };
-    if age_s > bars.max_age_s {
-        return ProbeReading::unknown(format!(
-            "not read: land-flow.json stale ({}s old > {}s bound)",
-            land_flow_fmt(age_s),
-            land_flow_fmt(bars.max_age_s)
-        ));
+    let row = &doc["clippy"];
+    let since = now - window_s;
+    let runs = row["unsettled"].as_array().map_or(0, |at| at.iter().filter_map(Value::as_f64).filter(|t| *t >= since).count());
+    if runs >= min_runs && row["settled_at"].as_f64().is_none_or(|t| t < since) {
+        let first = row["first"].as_str().unwrap_or("not recorded");
+        let hours = window_s / 3600.0;
+        return ProbeReading::red(format!("edit-check Clippy (edit_check.clippy) is blind: {runs} runs in {hours} h and none gave a verdict on its crate. First: {first}"));
     }
-    let scoreboard = &doc["scoreboard"];
-    let (Some(oldest_min), Some(depth)) = (
-        land_flow_num(scoreboard.get("oldest_min")).filter(|n| *n >= 0.0),
-        scoreboard.get("depth").and_then(Value::as_u64),
-    ) else {
-        return ProbeReading::unknown("not read: incomplete land-flow scoreboard");
-    };
-    let depth = depth as f64;
-    let landed_per_h = land_flow_num(scoreboard["h6"].get("landed_per_h")).filter(|n| *n >= 0.0);
-    if oldest_min < bars.oldest_bar_min && depth > 0.0 && landed_per_h.is_none() {
-        return ProbeReading::unknown("not read: queued work without h6.landed_per_h");
-    }
-    // scripts/land-flow emits gates.h1 and gates.h24 today; h6 is the window the bar names, so it
-    // wins when present and the widest emitted window stands in otherwise.
-    let gates = doc.get("gates");
-    let picked = ["h6", "h24", "h1"].iter().find_map(|w| {
-        gates
-            .and_then(|g| g.get(*w))
-            .and_then(|h| h.get("train"))
-            .map(|t| (*w, t))
-    });
-    // No train window is normal when no gate ran. An incomplete window is not a measurement.
-    let (window, train_n, train_green) = match picked {
-        Some((w, train)) => match (train["n"].as_u64(), train["green"].as_u64()) {
-            (Some(n), Some(green)) if green <= n => (Some(w), n, green),
-            _ => return ProbeReading::unknown("not read: inconsistent land-flow train counts"),
-        },
-        None => (None, 0, 0),
-    };
-    let train_red_share = (train_n > 0).then(|| (train_n - train_green) as f64 / train_n as f64);
-    let mut meta = serde_json::Map::new();
-    meta.insert("oldest_min".into(), Value::from(oldest_min));
-    meta.insert("depth".into(), Value::from(depth));
-    if let Some(lph) = landed_per_h {
-        meta.insert("h6_landed_per_h".into(), Value::from(lph));
-    }
-    if let Some(w) = window {
-        meta.insert("train_gates_window".into(), Value::from(w));
-    }
-    if let Some(share) = train_red_share {
-        meta.insert("train_red_share".into(), Value::from(share));
-    }
-    let with_meta = |mut r: ProbeReading| {
-        r.meta = Some(Value::Object(meta.clone()));
-        r
-    };
-    if oldest_min >= bars.oldest_bar_min {
-        return with_meta(ProbeReading::red(format!(
-            "stall oldest_min={} >= {} depth={}",
-            land_flow_fmt(oldest_min),
-            land_flow_fmt(bars.oldest_bar_min),
-            land_flow_fmt(depth)
-        )));
-    }
-    if depth > 0.0 {
-        if let Some(lph) = landed_per_h {
-            if lph < bars.landed_per_h_min {
-                return with_meta(ProbeReading::red(format!(
-                    "p50 h6 landed_per_h={} < {} depth={}",
-                    land_flow_fmt(lph),
-                    land_flow_fmt(bars.landed_per_h_min),
-                    land_flow_fmt(depth)
-                )));
-            }
-        }
-    }
-    if let Some(share) = train_red_share {
-        if share > bars.train_red_max {
-            return with_meta(ProbeReading::red(format!(
-                "eject {} train gates red share {} > {} (n={} green={})",
-                window.unwrap_or("?"),
-                land_flow_fmt(share),
-                land_flow_fmt(bars.train_red_max),
-                train_n,
-                train_green
-            )));
-        }
-    }
-    with_meta(ProbeReading::green(format!(
-        "green oldest_min={} depth={} h6 landed_per_h={}",
-        land_flow_fmt(oldest_min),
-        land_flow_fmt(depth),
-        landed_per_h.map(land_flow_fmt).unwrap_or_else(|| "unread".into())
-    )))
+    ProbeReading::green(format!("{runs} Clippy runs since the last verdict, inside the window"))
 }
 
 /// Probe `dead-lead` 3-arm check over lead seats:
 /// (a) trailing failed deliveries >= `failed_bar`,
 /// (b) newest turn is an API error / StopFailure,
 /// (c) context % > `ctx_pct_bar`.
+/// A running lead whose transcript did not read leaves the probe UNKNOWN when no other lead is dead.
 pub fn probe_dead_lead(leads: &[LeadSample], failed_bar: usize, ctx_pct_bar: f64) -> ProbeReading {
     if leads.is_empty() {
         return ProbeReading::unknown("not read: no lead seats registered");
@@ -1768,10 +1441,14 @@ pub fn probe_dead_lead(leads: &[LeadSample], failed_bar: usize, ctx_pct_bar: f64
             findings.push(format!("{} ({}) -> {action}", lead.seat, arms.join(", ")));
         }
     }
-    if findings.is_empty() {
+    if !findings.is_empty() {
+        return ProbeReading::red(findings.join("; "));
+    }
+    let unread: Vec<String> = leads.iter().filter_map(|l| Some(format!("{}: {}", l.seat, l.unread.as_deref()?))).collect();
+    if unread.is_empty() {
         ProbeReading::green(format!("{} lead seat(s) healthy", leads.len()))
     } else {
-        ProbeReading::red(findings.join("; "))
+        ProbeReading::unknown(format!("not read: {}", unread.join("; ")))
     }
 }
 
@@ -1867,12 +1544,33 @@ pub(crate) fn probe_chat_signing_gap_incremental(
     }
 }
 
-/// Pure parser for `systemctl show` restart-loop output enforcing `health.timer_output_max_bytes`
-/// and `health.timer_max_units`.
+/// What makes a restart loop: `max` automatic restarts inside `window_s`, on a unit that has not stayed up since.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RestartRule {
+    pub max: u64,
+    pub window_s: f64,
+}
+
+impl RestartRule {
+    pub(crate) fn from_settings(settings: &crate::settings::Settings) -> Self {
+        Self {
+            max: settings.int("timerhealth.restart_loop_max").max(1) as u64,
+            window_s: settings.int("incidents.restart_window_s").max(1) as f64,
+        }
+    }
+}
+
+/// Each unit's earlier NRestarts readings as (epoch seconds, count), back to the newest one a window old.
+pub(crate) type RestartHistory = BTreeMap<String, Vec<(f64, u64)>>;
+
+/// Pure parser for `systemctl show --timestamp=unix` restart-loop output enforcing `health.timer_output_max_bytes`
+/// and `health.timer_max_units`. NRestarts counts for the unit's whole life, so only its rise inside the window is
+/// judged, and not on a unit that has since been active for a window's share per restart (window / max).
 pub(crate) fn parse_service_restart_loop_output(
     out: &[u8],
-    prev_restarts: &mut BTreeMap<String, u64>,
-    max_delta: u64,
+    history: &mut RestartHistory,
+    rule: RestartRule,
+    now: f64,
     limits: TimerCensusLimits,
 ) -> ProbeReading {
     if out.len() > limits.output_max_bytes {
@@ -1882,50 +1580,37 @@ pub(crate) fn parse_service_restart_loop_output(
             limits.output_max_bytes
         ));
     }
-    let mut looping = Vec::new();
-    let mut id = String::new();
-    let mut sub = String::new();
-    let mut nrestarts = 0u64;
-    let mut seen_units = 0usize;
-    let mut blocks: Vec<(String, String, u64)> = Vec::new();
-    let push_block = |id: &str, sub: &str, n: u64, out: &mut Vec<(String, String, u64)>, seen: &mut usize| {
-        if id.is_empty() {
-            return;
-        }
-        *seen += 1;
-        out.push((id.to_string(), sub.to_string(), n));
-    };
-    for line in String::from_utf8_lossy(out).lines() {
-        if line.trim().is_empty() {
-            push_block(&id, &sub, nrestarts, &mut blocks, &mut seen_units);
-            id.clear();
-            sub.clear();
-            nrestarts = 0;
-            continue;
-        }
-        if let Some(v) = line.strip_prefix("Id=") {
-            id = v.to_string();
-        } else if let Some(v) = line.strip_prefix("SubState=") {
-            sub = v.to_string();
-        } else if let Some(v) = line.strip_prefix("NRestarts=") {
-            nrestarts = v.parse().unwrap_or(0);
-        }
-    }
-    push_block(&id, &sub, nrestarts, &mut blocks, &mut seen_units);
+    let text = String::from_utf8_lossy(out);
+    let blocks: Vec<BTreeMap<&str, &str>> = text
+        .split("\n\n")
+        .map(|b| b.lines().filter_map(|l| l.split_once('=')).collect::<BTreeMap<_, _>>())
+        .filter(|b| b.get("Id").is_some_and(|id| !id.is_empty()))
+        .collect();
+    let seen_units = blocks.len();
     if seen_units > limits.max_units {
         return ProbeReading::unknown(format!(
             "service restart census refused coverage: {seen_units} units exceed health.timer_max_units ({})",
             limits.max_units
         ));
     }
-    for (unit_id, unit_sub, n) in blocks {
-        let old = prev_restarts.insert(unit_id.clone(), n);
-        if unit_sub == "auto-restart" {
-            looping.push(format!("{unit_id} auto-restart (NRestarts={n})"));
-        } else if let Some(b) = old {
-            if n.saturating_sub(b) > max_delta {
-                looping.push(format!("{unit_id} NRestarts +{}(now {n})", n - b));
-            }
+    let settled_s = rule.window_s / rule.max as f64;
+    let mut looping = Vec::new();
+    for block in blocks {
+        let field = |key: &str| block.get(key).copied().unwrap_or_default();
+        let (id, n) = (field("Id"), field("NRestarts").parse::<u64>().unwrap_or(0));
+        let seen = history.entry(id.to_string()).or_default();
+        // A count that fell was reset by a start from outside systemd's own restart: begin again.
+        if seen.last().is_some_and(|&(_, last)| n < last) {
+            seen.clear();
+        }
+        seen.push((now, n));
+        let base = seen.iter().rposition(|&(at, _)| at <= now - rule.window_s).unwrap_or(0);
+        seen.drain(..base);
+        let risen = n.saturating_sub(seen[0].1);
+        let up_since = field("ActiveEnterTimestamp").strip_prefix('@').and_then(|t| t.parse::<f64>().ok());
+        let settled = field("ActiveState") == "active" && up_since.is_some_and(|at| now - at >= settled_s);
+        if risen >= rule.max && !settled {
+            looping.push(format!("{id} restarted {risen} times in {}s, {} (NRestarts={n})", rule.window_s, field("SubState")));
         }
     }
     if !looping.is_empty() {
@@ -1941,8 +1626,9 @@ pub(crate) fn parse_service_restart_loop_output(
 /// active/activating/failed/reloading/deactivating services when `live_units` is already available.
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_service_restart_loop(
-    prev_restarts: &mut BTreeMap<String, u64>,
-    max_delta: u64,
+    history: &mut RestartHistory,
+    rule: RestartRule,
+    now: f64,
     limits: TimerCensusLimits,
     live_units: Option<&BTreeMap<String, (String, String, String)>>,
 ) -> ProbeReading {
@@ -1981,7 +1667,8 @@ pub(crate) fn probe_service_restart_loop(
         cmd.args([
             "--user",
             "show",
-            "--property=Id,SubState,NRestarts",
+            "--property=Id,ActiveState,SubState,NRestarts,ActiveEnterTimestamp",
+            "--timestamp=unix",
             "--no-pager",
         ]);
         for s in svcs {
@@ -1993,7 +1680,8 @@ pub(crate) fn probe_service_restart_loop(
             "show",
             "--all",
             "--type=service",
-            "--property=Id,SubState,NRestarts",
+            "--property=Id,ActiveState,SubState,NRestarts,ActiveEnterTimestamp",
+            "--timestamp=unix",
             "--no-pager",
         ]);
     }
@@ -2002,13 +1690,14 @@ pub(crate) fn probe_service_restart_loop(
         Ok(_) => return ProbeReading::unknown("systemctl show did not finish cleanly"),
         Err(e) => return ProbeReading::unknown(format!("systemctl show failed: {e}")),
     };
-    parse_service_restart_loop_output(&out, prev_restarts, max_delta, limits)
+    parse_service_restart_loop_output(&out, history, rule, now, limits)
 }
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn probe_service_restart_loop(
-    _prev_restarts: &mut BTreeMap<String, u64>,
-    _max_delta: u64,
+    _history: &mut RestartHistory,
+    _rule: RestartRule,
+    _now: f64,
     _limits: TimerCensusLimits,
     _live_units: Option<&BTreeMap<String, (String, String, String)>>,
 ) -> ProbeReading {
@@ -2312,7 +2001,7 @@ pub(crate) fn discover_active_seat_records(
     flat_dirs.push(fleet_global.join("seats"));
     let archive_dir = fleet_global.join(".state").join("seat-archive");
 
-    let mut dir_stamps: Vec<(PathBuf, Option<StatStamp>)> =
+    let mut dir_stamps: Vec<(PathBuf, Option<FileStamp>)> =
         flat_dirs.iter().map(|d| (d.clone(), path_stamp(d))).collect();
     dir_stamps.push((archive_dir.clone(), path_stamp(&archive_dir)));
 
@@ -2329,7 +2018,7 @@ pub(crate) fn discover_active_seat_records(
     }
 
     let mut records: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
-    let mut file_stamps: Vec<(PathBuf, Option<StatStamp>)> = Vec::new();
+    let mut file_stamps: Vec<(PathBuf, Option<FileStamp>)> = Vec::new();
     let mut saw_dir = false;
     let mut seen_seats: BTreeSet<String> = BTreeSet::new();
 
@@ -2394,16 +2083,12 @@ pub(crate) fn discover_active_seat_records(
         return Err("not read: no seat homes yet".into());
     }
     if let Ok(mut held) = active_seat_records_cache().lock() {
-        held.retain(|e| e.key != cache_key);
-        if held.len() >= INCIDENT_CACHE_MAX_ENTRIES {
-            held.remove(0);
-        }
-        held.push(CachedSeatRecords {
+        fleetd_infra::filecache::hold_newest(&mut held, INCIDENT_CACHE_MAX_ENTRIES, CachedSeatRecords {
             key: cache_key,
             dir_stamps,
             file_stamps,
             records: records.clone(),
-        });
+        }, |a, b| a.key == b.key);
     }
     Ok(records)
 }
@@ -2512,18 +2197,9 @@ pub fn repair_seat_skills_links_live(
     }
 }
 
-pub fn is_lock_held(path: &Path) -> bool {
-    // fail-open-allow: an absent lock file means no release flip currently holds the lock.
-    let Ok(f) = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true) else {
-        return false;
-    };
-    fleetd_infra::fs::exclusive_lock_is_held(&f).unwrap_or(false)
-}
-
 /// Real front-socket liveness handshake for Tier-3 restart gating (`web-chat-down` / `console-tailnet-down`):
 /// connects to `sock_path`, completes a framed v1 `hello` + `ping` round-trip within `timeout`, and requires
 /// `ok: true` on both frames. A listening-but-silent or wedged accept loop times out and returns `false`.
-#[cfg(unix)]
 pub fn probe_front_socket_hello(sock_path: &Path, timeout: Duration) -> bool {
     use std::os::unix::net::UnixStream;
     let Ok(mut stream) = UnixStream::connect(sock_path) else {
@@ -2568,11 +2244,6 @@ pub fn probe_front_socket_hello(sock_path: &Path, timeout: Duration) -> bool {
         return false;
     };
     pong.get("ok") == Some(&Value::Bool(true))
-}
-
-#[cfg(not(unix))]
-pub fn probe_front_socket_hello(_sock_path: &Path, _timeout: Duration) -> bool {
-    false
 }
 
 /// The most processes one scan reads. Past it the scan says so instead of calling the unread rest clean.
@@ -2854,59 +2525,10 @@ pub struct BoardFinding {
     pub summary: String,
 }
 
-pub const BOARD_OWNERS_SETTING: &str = "incidents.board_owners";
-
-pub fn board_owner_slug(label: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in label.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
-}
-
-pub fn parse_board_owners(words: &[String]) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for word in words {
-        let Some((k, v)) = word.split_once('=') else { continue };
-        let key = k.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            continue;
-        }
-        if let Some(seat) = normalize_board_owner(Some(v)) {
-            out.insert(key, seat);
-        } else {
-            out.remove(&key);
-        }
-    }
-    out
-}
+pub const BOARD_OWNERS_SETTING: &str = fleetd_infra::duties::SETTING;
 
 fn merge_board_owners(board: &Value, setting_owners: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    if let Some(obj) = board
-        .get("board_owners")
-        .and_then(|v| v.get("owners"))
-        .and_then(Value::as_object)
-    {
-        for (k, v) in obj {
-            let key = k.trim().to_ascii_lowercase();
-            if !key.is_empty() {
-                if let Some(seat) = normalize_board_owner(v.as_str()) {
-                    out.insert(key, seat);
-                }
-            }
-        }
-    }
+    let mut out = fleetd_infra::duties::parse(board.get("board_owners").and_then(|v| v.get("owners")));
     for (k, v) in setting_owners {
         out.insert(k.clone(), v.clone());
     }
@@ -2919,7 +2541,7 @@ fn section_linked_gate(section: &str) -> Option<&'static str> {
         "ledger_check" => Some("4"),
         "console_pass" => Some("8"),
         "export" | "naive_review" => Some("9"),
-        "reboot_acceptance" | "node_drain" | "seat_culture" => Some("10"),
+        "reboot_acceptance" | "vm_boot" | "node_drain" | "seat_culture" => Some("10"),
         _ => None,
     }
 }
@@ -2988,21 +2610,8 @@ fn resolve_finding_owner(
     (None, false, false)
 }
 
-fn normalize_board_owner(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim().trim_start_matches('@');
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("none")
-        || trimmed.eq_ignore_ascii_case("unowned")
-        || trimmed.eq_ignore_ascii_case("null")
-        || trimmed == "?"
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
 fn opt_board_owner(v: &Value) -> Option<String> {
-    normalize_board_owner(v.get("owner").and_then(Value::as_str))
+    seat_word(v.get("owner")?.as_str()?)
 }
 
 fn is_marked_rested(v: &Value) -> bool {
@@ -3146,6 +2755,19 @@ fn push_generic_lines(
             }
         }
     }
+}
+
+/// Each gate reading that says ok or not ok outright, as `(gate:<n>:reading:<label>, ok)`; an UNKNOWN reading says neither.
+pub fn board_reading_oks(raw_doc: &Value) -> Vec<(String, bool)> {
+    let board = raw_doc.get("data").filter(|v| v.is_object()).unwrap_or(raw_doc);
+    let rows = board.pointer("/gates/rows").and_then(Value::as_array);
+    rows.into_iter().flatten().flat_map(|row| {
+        let gate = row.get("gate").and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_owned)));
+        row.get("readings").and_then(Value::as_array).into_iter().flatten().filter_map(move |rd| {
+            let label = rd.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+            Some((format!("gate:{}:reading:{label}", gate.as_deref()?), rd.get("ok").and_then(Value::as_bool)?))
+        })
+    }).collect()
 }
 
 /// Extract all `FAIL`, `DISAGREE`, `UNKNOWN`, and rested-owner findings from the board digest
@@ -3632,6 +3254,25 @@ mod timer_census_limit_tests {
     use crate::incidents::Status;
     use serde_json::json;
 
+    /// The bug that paged: services that restarted in a burst while their server was down, and were up again.
+    #[test]
+    fn restarts_page_only_while_the_unit_has_not_stayed_up() {
+        let settings = crate::settings::Settings::default();
+        let (rule, limits) = (RestartRule::from_settings(&settings), TimerCensusLimits::from_settings(&settings));
+        let read = |history: &mut RestartHistory, now: f64, n: u64, up_since: f64| {
+            let out = format!("Id=a.service\nActiveState=active\nSubState=running\nNRestarts={n}\nActiveEnterTimestamp=@{up_since}\n");
+            parse_service_restart_loop_output(out.as_bytes(), history, rule, now, limits).status
+        };
+        // 306 restarts in all and a burst since the last reading, then up for 10 minutes.
+        let mut recovered = RestartHistory::new();
+        read(&mut recovered, 1_000.0, 51, 100.0);
+        assert_eq!(read(&mut recovered, 1_300.0, 306, 700.0), Status::Green);
+        // 5 restarts in 5 minutes, the last start a moment ago.
+        let mut looping = RestartHistory::new();
+        read(&mut looping, 1_000.0, 0, 100.0);
+        assert_eq!(read(&mut looping, 1_300.0, 5, 1_290.0), Status::Red);
+    }
+
     #[test]
     fn health_timer_settings_control_limits_and_enforce_bounds() {
         let defaults = TimerCensusLimits::from_settings(&crate::settings::Settings::default());
@@ -3650,13 +3291,14 @@ mod timer_census_limit_tests {
 
         let two_units = b"Id=a.service\nSubState=running\nNRestarts=0\n\nId=b.service\nSubState=running\nNRestarts=0\n";
         let mut prev = BTreeMap::new();
-        let ok = parse_service_restart_loop_output(two_units, &mut prev, 3, custom);
+        let rule = RestartRule::from_settings(&crate::settings::Settings::default());
+        let ok = parse_service_restart_loop_output(two_units, &mut prev, rule, 0.0, custom);
         assert_eq!(ok.status, Status::Green, "{ok:?}");
 
         // Exceeding health.timer_output_max_bytes reads UNKNOWN, never GREEN.
         let mut small_bytes = custom;
         small_bytes.output_max_bytes = 20;
-        let oversize = parse_service_restart_loop_output(two_units, &mut prev, 3, small_bytes);
+        let oversize = parse_service_restart_loop_output(two_units, &mut prev, rule, 0.0, small_bytes);
         assert_eq!(oversize.status, Status::Unknown, "{oversize:?}");
         assert!(oversize.detail.contains("health.timer_output_max_bytes"), "{oversize:?}");
 
@@ -3664,7 +3306,7 @@ mod timer_census_limit_tests {
         let three_units = b"Id=a.service\nSubState=running\nNRestarts=0\n\nId=b.service\nSubState=running\nNRestarts=0\n\nId=c.service\nSubState=running\nNRestarts=0\n";
         let mut wide_bytes = custom;
         wide_bytes.output_max_bytes = 4096;
-        let over_units = parse_service_restart_loop_output(three_units, &mut prev, 3, wide_bytes);
+        let over_units = parse_service_restart_loop_output(three_units, &mut prev, rule, 0.0, wide_bytes);
         assert_eq!(over_units.status, Status::Unknown, "{over_units:?}");
         assert!(over_units.detail.contains("health.timer_max_units"), "{over_units:?}");
 
@@ -3682,139 +3324,6 @@ mod timer_census_limit_tests {
         );
         assert_eq!(res.status, Status::Unknown, "{res:?}");
         assert!(res.detail.contains("health.timer_max_units"), "{res:?}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn scan_hog_tool_children_cgroup_slice_matches_proc_fallback_and_skips_empty_slices() {
-        let root = std::env::temp_dir().join(format!(
-            "fleet-hog-slice-parity-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let proc_root = root.join("proc");
-        let slice_root = root.join("cgroup").join("agents.slice");
-        fs::create_dir_all(&proc_root).unwrap();
-        fs::create_dir_all(&slice_root).unwrap();
-        fs::write(proc_root.join("uptime"), "5000.00 1.00\n").unwrap();
-
-        let plant_proc = |pid: u32, ppid: u32, comm: &str, unit: &str| {
-            let dir = proc_root.join(pid.to_string());
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
-            fs::write(dir.join("cgroup"), format!("0::/user.slice/{unit}\n")).unwrap();
-            fs::write(
-                dir.join("stat"),
-                format!("{pid} ({comm}) R {ppid} 0 0 0 0 0 0 0 0 0 400000 0 0 0 0 0 0 0 0\n"),
-            )
-            .unwrap();
-        };
-
-        // Outside agents.slice (should be ignored by both paths)
-        plant_proc(700, 1, "systemd", "init.scope");
-        plant_proc(701, 700, "outside", "app.slice/other.scope");
-
-        // Empty interior slice leaf (nlink == 2) + populated seat scope + .service unit + non-adopted child
-        let empty_slice = slice_root.join("agents-pid999.slice");
-        let seat_scope = slice_root.join("agents-lead.slice").join("seat.scope");
-        let svc_dir = slice_root.join("forward.service");
-        fs::create_dir_all(&empty_slice).unwrap();
-        fs::create_dir_all(&seat_scope).unwrap();
-        fs::create_dir_all(&svc_dir).unwrap();
-
-        plant_proc(801, 700, "node (worker)", "agents.slice/agents-lead.slice/seat.scope");
-        plant_proc(802, 700, "ssh", "agents.slice/forward.service");
-        plant_proc(803, 801, "cargo", "agents.slice/agents-lead.slice/seat.scope");
-        fs::write(seat_scope.join("cgroup.procs"), "801\n803\n").unwrap();
-        fs::write(svc_dir.join("cgroup.procs"), "802\n").unwrap();
-
-        let via_proc = scan_hog_tool_children_with_slice(&proc_root, None, false).unwrap();
-        let via_cg2 =
-            scan_hog_tool_children_with_slice(&proc_root, Some(&slice_root), true).unwrap();
-        let via_non_cg2 =
-            scan_hog_tool_children_with_slice(&proc_root, Some(&slice_root), false).unwrap();
-
-        assert_eq!(via_cg2.len(), 1);
-        assert_eq!(via_cg2[0].pid, 801);
-        assert_eq!(via_cg2[0].label, "node (worker)");
-        assert_eq!(via_cg2[0].cpu_pct.round(), 80.0);
-        assert_eq!(via_proc.len(), via_cg2.len());
-        assert_eq!(via_proc[0].pid, via_cg2[0].pid);
-        assert_eq!(via_proc[0].label, via_cg2[0].label);
-        assert_eq!(via_non_cg2[0].pid, via_cg2[0].pid);
-
-        // Slice with only a .service process still counts as seen (clean, not Err).
-        fs::write(seat_scope.join("cgroup.procs"), "").unwrap();
-        let svc_only =
-            scan_hog_tool_children_with_slice(&proc_root, Some(&slice_root), true).unwrap();
-        assert!(svc_only.is_empty());
-
-        // Empty slice fails closed as "not read".
-        fs::write(svc_dir.join("cgroup.procs"), "").unwrap();
-        let err = scan_hog_tool_children_with_slice(&proc_root, Some(&slice_root), true)
-            .expect_err("empty slice must fail closed");
-        assert!(err.starts_with("not read"), "{err}");
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn pause_registry_load_serves_overdue_and_active_keys_without_reread() {
-        let root = std::env::temp_dir().join(format!(
-            "fleet-pause-single-read-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let pauses = root.join("pauses.jsonl");
-        fs::write(
-            &pauses,
-            concat!(
-                "{\"op\":\"add\",\"item\":\"alpha.timer\",\"due\":1500}\n",
-                "{\"op\":\"add\",\"item\":\"beta.timer\",\"due\":2500}\n",
-                "{\"op\":\"add\",\"item\":\"gamma.timer\",\"due\":1200}\n",
-                "{\"op\":\"resume\",\"item\":\"gamma.timer\"}\n",
-            ),
-        )
-        .unwrap();
-
-        let loaded = load_pause_registry(&pauses);
-        let active = active_pause_keys_from_loaded(&loaded, 2000.0);
-        assert_eq!(active, BTreeSet::from(["beta".to_string()]));
-
-        let reading = evaluate_paused_past_due(&loaded, 2000.0, None, &BTreeSet::new());
-        assert_eq!(reading.status, Status::Red);
-        assert!(reading.detail.contains("alpha overdue"), "{reading:?}");
-
-        let absent = load_pause_registry(&root.join("missing.jsonl"));
-        assert!(active_pause_keys_from_loaded(&absent, 2000.0).is_empty());
-        assert_eq!(
-            evaluate_paused_past_due(&absent, 2000.0, None, &BTreeSet::new()).status,
-            Status::Unknown
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn warm_read_sees_nested_record_and_keeps_legacy_fallback() {
-        let root = std::env::temp_dir().join(format!("fleet-inc-nested-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let nested = root.join("seats/bravo");
-        let front = root.join("fleetd-front/seats");
-        fs::create_dir_all(&nested).unwrap();
-        fs::create_dir_all(&front).unwrap();
-        fs::write(front.join("alpha.json"), "{").unwrap();
-        fs::write(root.join("seats/alpha.json"), r#"{"seat":"alpha"}"#).unwrap();
-        let read = || discover_active_seat_records(&root, None).unwrap().into_keys().collect::<Vec<_>>();
-        let before = read();
-        fs::write(nested.join("record.json"), r#"{"seat":"bravo"}"#).unwrap();
-        assert_eq!(before, ["alpha"]);
-        assert_eq!(read(), ["alpha", "bravo"]);
-        // A valid inactive front record, unlike a malformed one, overrides the legacy record.
-        fs::write(front.join("alpha.json"), r#"{"seat":"alpha","retired":true}"#).unwrap();
-        assert_eq!(read(), ["bravo"]);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3889,107 +3398,3 @@ mod timer_census_limit_tests {
     }
 }
 
-#[cfg(test)]
-mod land_flow_tests {
-    use super::*;
-    use crate::incidents::Status;
-    use serde_json::json;
-
-    const NOW: f64 = 1_800_000_000.0;
-
-    fn bars() -> LandFlowBars {
-        LandFlowBars {
-            max_age_s: 300.0,
-            oldest_bar_min: 60.0,
-            landed_per_h_min: 8.0,
-            train_red_max: 0.7,
-        }
-    }
-
-    fn doc(now: f64, scoreboard: Value, gates: Value) -> Value {
-        json!({"schema": 1, "now": now, "scoreboard": scoreboard, "gates": gates})
-    }
-
-    #[test]
-    fn land_flow_stale_missing_and_barred_readings() {
-        // A document older than max_age_s is UNKNOWN, never quiet.
-        let stale = doc(NOW - 400.0, json!({"oldest_min": 1, "depth": 0}), json!({}));
-        let r = probe_land_flow(&stale, None, &bars(), NOW);
-        assert_eq!(r.status, Status::Unknown, "{r:?}");
-        assert!(r.detail.contains("stale"), "{r:?}");
-
-        // No `now` and no mtime fallback is UNKNOWN too.
-        let no_ts = json!({"scoreboard": {"oldest_min": 1}});
-        let r = probe_land_flow(&no_ts, None, &bars(), NOW);
-        assert_eq!(r.status, Status::Unknown, "{r:?}");
-
-        // Missing readings are not an empty queue or a train with zero greens.
-        for partial in [
-            json!({"now": NOW}),
-            doc(NOW, json!({"oldest_min": 2, "depth": 3}), json!({})),
-            doc(NOW, json!({"oldest_min": 0, "depth": 0}), json!({"h24": {"train": {"n": 5}}})),
-            doc(NOW, json!({"oldest_min": 0, "depth": 0}), json!({"h1": {"train": {"n": 1, "green": 2}}})),
-        ] {
-            let r = probe_land_flow(&partial, None, &bars(), NOW);
-            assert_eq!(r.status, Status::Unknown, "{partial}: {r:?}");
-        }
-
-        let stall = doc(
-            NOW - 30.0,
-            json!({"oldest_min": 67, "depth": 9, "h6": {"landed_per_h": 13.3}}),
-            json!({"h24": {"train": {"n": 10, "green": 9}}}),
-        );
-        let r = probe_land_flow(&stall, None, &bars(), NOW);
-        assert_eq!(r.status, Status::Red, "{r:?}");
-        assert!(r.detail.starts_with("stall "), "{r:?}");
-        assert_eq!(r.meta.as_ref().unwrap()["oldest_min"], json!(67.0));
-
-        let p50 = doc(
-            NOW - 30.0,
-            json!({"oldest_min": 55, "depth": 7, "h6": {"landed_per_h": 5.0}}),
-            json!({"h24": {"train": {"n": 10, "green": 9}}}),
-        );
-        let r = probe_land_flow(&p50, None, &bars(), NOW);
-        assert_eq!(r.status, Status::Red, "{r:?}");
-        assert!(r.detail.starts_with("p50 "), "{r:?}");
-
-        // Train gates red share over the ceiling -> RED "eject" naming the window it read.
-        // scripts/land-flow emits gates.h1 and gates.h24 today; h6 wins when present.
-        let eject = doc(
-            NOW - 30.0,
-            json!({"oldest_min": 55, "depth": 0, "h6": {"landed_per_h": 12.0}}),
-            json!({"h24": {"train": {"n": 10, "green": 2}}, "h1": {"train": {"n": 4, "green": 4}}}),
-        );
-        let r = probe_land_flow(&eject, None, &bars(), NOW);
-        assert_eq!(r.status, Status::Red, "{r:?}");
-        assert!(r.detail.starts_with("eject h24 "), "{r:?}");
-        assert_eq!(r.meta.as_ref().unwrap()["train_gates_window"], json!("h24"));
-        assert_eq!(r.meta.as_ref().unwrap()["train_red_share"], json!(0.8));
-
-        let eject_h6 = doc(
-            NOW - 30.0,
-            json!({"oldest_min": 55, "depth": 0}),
-            json!({"h6": {"train": {"n": 5, "green": 1}}, "h24": {"train": {"n": 10, "green": 10}}}),
-        );
-        let r = probe_land_flow(&eject_h6, None, &bars(), NOW);
-        assert_eq!(r.status, Status::Red, "{r:?}");
-        assert!(r.detail.starts_with("eject h6 "), "{r:?}");
-
-        // Everything under its bar -> GREEN; depth 0 skips the landed_per_h arm entirely.
-        let green = doc(
-            NOW - 30.0,
-            json!({"oldest_min": 55, "depth": 7, "h6": {"landed_per_h": 12.8}}),
-            json!({"h24": {"train": {"n": 10, "green": 8}}}),
-        );
-        let r = probe_land_flow(&green, None, &bars(), NOW);
-        assert_eq!(r.status, Status::Green, "{r:?}");
-        assert!(r.detail.starts_with("green "), "{r:?}");
-
-        // mtime fallback freshness: no `now` in the doc, file_age_s inside the bound reads fine.
-        let no_now = json!({"scoreboard": {"oldest_min": 1, "depth": 0}});
-        let r = probe_land_flow(&no_now, Some(60.0), &bars(), NOW);
-        assert_eq!(r.status, Status::Green, "{r:?}");
-        let r = probe_land_flow(&no_now, Some(400.0), &bars(), NOW);
-        assert_eq!(r.status, Status::Unknown, "{r:?}");
-    }
-}

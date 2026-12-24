@@ -319,12 +319,6 @@ impl MapSettings {
         self.values.insert(key.to_owned(), value);
     }
 
-    /// Set `key` to a scoped `value` (a project overlay).
-    pub fn set_scoped(&mut self, key: &str, value: serde_json::Value) {
-        self.scoped.insert(key.to_owned());
-        self.values.insert(key.to_owned(), value);
-    }
-
     /// A map from `(key, value)` pairs.
     pub fn from_pairs(pairs: &[(&str, serde_json::Value)]) -> Self {
         let mut map = Self::new();
@@ -355,8 +349,6 @@ impl Settings for MapSettings {
 pub const DEFAULT_GRANTS: &str = "seats.default_grants";
 
 pub const DENIED_CAPABILITIES: &str = "seats.denied_capabilities";
-
-pub const DENY_ALL: &str = "all";
 
 fn words(value: Option<&serde_json::Value>, known: &BTreeSet<String>, must_be_nonempty: bool) -> Option<BTreeSet<String>> {
     let array = value?.as_array()?;
@@ -399,26 +391,14 @@ pub fn enrolment_grants(read: DefaultsRead) -> Result<BTreeSet<String>, Error> {
     }
 }
 
-/// The outcome of reading `seats.denied_capabilities`. Four answers, never collapsed.
+/// The outcome of reading `seats.denied_capabilities` ([`flat_deny_read`]), never collapsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DenyRead {
     /// A valid (possibly empty) deny set.
     Valid(BTreeSet<String>),
-    /// The setting is present but unprovable: malformed, an unknown token, a duplicate, or scoped.
+    /// The setting is present but unprovable: malformed, an unknown token, a duplicate, or scoped. A deny
+    /// list naming a capability this release does not know is never read as the subset it does know.
     Unreadable(String),
-    Unbound,
-}
-
-pub fn deny_read(settings: Option<&dyn Settings>, known: &BTreeSet<String>) -> DenyRead {
-    let Some(settings) = settings else {
-        return DenyRead::Unbound;
-    };
-    match words(settings.read(DENIED_CAPABILITIES).unqualified(), known, false) {
-        Some(set) => DenyRead::Valid(set),
-        None => DenyRead::Unreadable(format!(
-            "{DENIED_CAPABILITIES} is absent, scoped or not a provable capability list"
-        )),
-    }
 }
 
 /// The deny set a caller applies: `Words` names the denied capabilities, `All` denies everything.
@@ -434,7 +414,6 @@ pub fn deny_policy(read: DenyRead) -> Deny {
     match read {
         DenyRead::Valid(set) => Deny::Words(set),
         DenyRead::Unreadable(_) => Deny::All,
-        DenyRead::Unbound => Deny::Words(BTreeSet::new()),
     }
 }
 
@@ -787,13 +766,6 @@ pub fn enforcement_mode(read: &SettingRead) -> &'static str {
     MODES.iter().find(|mode| **mode == word).copied().unwrap_or("report")
 }
 
-pub fn enforcement_mode_fallible(
-    read: &mut dyn FnMut(&str) -> Result<SettingRead, Error>,
-) -> Result<&'static str, Error> {
-    let found = read(ENFORCEMENT)?;
-    Ok(enforcement_mode(&found))
-}
-
 // =============================================================================
 // Grant carry (seats/grantcarry.py). The comparison is store-agnostic: it takes a reader.
 // =============================================================================
@@ -1039,6 +1011,17 @@ pub fn pane_folder(record: &serde_json::Value, settings: Option<&dyn Settings>) 
     Some(expanduser(&folder))
 }
 
+/// The folder a project with no word in `seats.pane_project_folders` gets: its own registered checkout (the registry's
+/// `path`, its links resolved, since a host names a checkout by its real path), else a folder of its own beside the host's
+/// small pane folder ([`crate::host::orca::project_group`]), so a project nobody added never falls into another's group.
+/// `projects` is the registry's mapping, `small` `seats.orca_pane_folder`.
+pub fn default_pane_folder(project: &str, projects: &serde_json::Map<String, serde_json::Value>, small: &str) -> Option<String> {
+    let named = |(key, rec): &(&String, &serde_json::Value)| rec.get("name").and_then(|v| v.as_str()).filter(|n| !n.is_empty()).unwrap_or(key) == project;
+    let path = projects.iter().find(named).and_then(|(_, rec)| rec.get("path")).and_then(|v| v.as_str());
+    let checkout = path.and_then(|p| std::fs::canonicalize(expanduser(p)).ok()).filter(|p| p.join(".git").exists());
+    checkout.map(|p| p.to_string_lossy().into_owned()).or_else(|| crate::host::orca::project_group(small, &part(project)))
+}
+
 /// `os.path.expanduser` for the current user: a leading `~` alone or `~/` is `$HOME`; anything else is unchanged.
 fn expanduser(path: &str) -> String {
     match (path == "~" || path.starts_with("~/"), std::env::var("HOME")) {
@@ -1178,162 +1161,6 @@ pub fn pane_name(record: &serde_json::Value, settings: Option<&dyn Settings>) ->
 }
 
 
-/// A `\w` character as Python's `re` measures it for the words this guard sees (ASCII letters, digits,
-/// underscore). Family and role words are ASCII; a non-ASCII letter is treated as non-word, which only
-/// differs for exotic inputs.
-fn is_word_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
-}
-
-/// A `\b` boundary between the character before byte `at` and the character at `at`.
-fn boundary_at(low: &str, at: usize) -> bool {
-    let left = at > 0 && low[..at].chars().next_back().is_some_and(is_word_char);
-    let right = at < low.len() && low[at..].chars().next().is_some_and(is_word_char);
-    left != right
-}
-
-/// `\s`: Python's whitespace class.
-fn is_space(ch: char) -> bool {
-    ch.is_whitespace()
-}
-
-/// True when `word` STANDS ALONE in `low`: a name boundary before (start or a bracket/quote/space) and
-/// after (end, a closing bracket/quote/punctuation, or a digit for a version). Never inside a longer word.
-pub fn word_in(word: &str, low: &str) -> bool {
-    if word.is_empty() {
-        return false;
-    }
-    let bytes = low.as_bytes();
-    let mut start = 0;
-    while let Some(found) = low[start..].find(word) {
-        let pos = start + found;
-        let before_ok = pos == 0
-            || matches!(
-                bytes[pos - 1] as char,
-                ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '[' | '(' | '<' | '\'' | '"' | '`'
-            );
-        let end = pos + word.len();
-        let after_ok = end == low.len()
-            || matches!(
-                bytes[end] as char,
-                ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' | ']' | ')' | '>' | '\'' | '"' | ',' | '.' | ':' | ';' | '!' | '?'
-            )
-            || (bytes[end] as char).is_ascii_digit();
-        if before_ok && after_ok {
-            return true;
-        }
-        start = pos + word.len().max(1);
-    }
-    false
-}
-
-/// After consuming one-or-more whitespace and optional `the` + whitespace, does `word` match at `at`
-/// with a `\b` boundary after it? The common tail of both prefix triggers in `_role_in`.
-fn the_word_at(low: &str, mut at: usize, word: &str) -> bool {
-    // `\s+`
-    let begin = at;
-    while let Some(ch) = low[at..].chars().next().filter(|&c| is_space(c)) {
-        at += ch.len_utf8();
-    }
-    if at == begin {
-        return false;
-    }
-    // `(?:the\s+)?`
-    if low[at..].starts_with("the") {
-        let mut k = at + 3;
-        let after_the = k;
-        while let Some(ch) = low[k..].chars().next().filter(|&c| is_space(c)) {
-            k += ch.len_utf8();
-        }
-        if k > after_the {
-            at = k;
-        }
-    }
-    if !low[at..].starts_with(word) {
-        return false;
-    }
-    boundary_at(low, at + word.len())
-}
-
-/// True when `low` ADDRESSES the role `word` (`you are the X`, `as the X`, `the X seat`), not merely
-/// mentions it.
-pub fn role_in(word: &str, low: &str) -> bool {
-    if word.is_empty() {
-        return false;
-    }
-    // Alternative 1: a prefix trigger, then whitespace, optional `the`, then `word\b`.
-    for trigger in ["you are", "you're"] {
-        let mut start = 0;
-        while let Some(found) = low[start..].find(trigger) {
-            let pos = start + found;
-            if the_word_at(low, pos + trigger.len(), word) {
-                return true;
-            }
-            start = pos + trigger.len();
-        }
-    }
-    // `\bas`: the "as" must start on a word boundary.
-    let mut start = 0;
-    while let Some(found) = low[start..].find("as") {
-        let pos = start + found;
-        if boundary_at(low, pos) && the_word_at(low, pos + 2, word) {
-            return true;
-        }
-        start = pos + 2;
-    }
-    // Alternative 2: `\bword\s+seat\b`.
-    let mut start = 0;
-    while let Some(found) = low[start..].find(word) {
-        let pos = start + found;
-        if boundary_at(low, pos) {
-            let after = pos + word.len();
-            let mut k = after;
-            while let Some(ch) = low[k..].chars().next().filter(|&c| is_space(c)) {
-                k += ch.len_utf8();
-            }
-            if k > after && low[k..].starts_with("seat") && boundary_at(low, k + 4) {
-                return true;
-            }
-        }
-        start = pos + word.len().max(1);
-    }
-    false
-}
-
-/// A word the seat's own family, provider or role carries is its own. A role only counts when the text
-/// addresses it, so a brief that merely mentions one stays quiet.
-pub fn addressed_elsewhere(
-    text: &str,
-    record: &serde_json::Value,
-    families_list: &[&str],
-    roles: &[&str],
-) -> Option<(String, &'static str)> {
-    let low = py_casefold(text);
-    if low.is_empty() {
-        return None;
-    }
-    let own: BTreeSet<String> = ["family", "provider", "role"]
-        .iter()
-        .filter_map(|k| record.get(*k).and_then(|v| v.as_str()))
-        .filter(|s| !s.is_empty())
-        .map(py_casefold)
-        .collect();
-    for word in families_list {
-        let w = py_casefold(word);
-        if !w.is_empty() && !own.contains(&w) && word_in(&w, &low) {
-            return Some((w, "model family"));
-        }
-    }
-    for word in roles {
-        let w = py_casefold(word);
-        if !w.is_empty() && !own.contains(&w) && role_in(&w, &low) {
-            return Some((w, "role"));
-        }
-    }
-    None
-}
-
-
 pub const RECHOOSE_BEFORE: &str = "2026-11-22T21:45:00Z";
 
 /// A face's canonical form (the shared kaomoji id rule, [`crate::kaomoji_id`], RULE.md "Canonical form"):
@@ -1421,7 +1248,8 @@ pub fn state_dir_of(root: &Path) -> PathBuf {
 /// `rest` so a rewrite keeps them.
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct FaceRow {
-    /// The seat's name at claim time.
+    /// The seat's name at claim time, moved by a rename since ([`rename`]). A seat renamed before a rename moved it keeps
+    /// the old one here, so a claim is checked against the names the keys have now ([`Names`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// The face glyph.
@@ -1612,9 +1440,11 @@ pub enum FaceError {
     Taken {
         /// The namespace that issued the binding.
         namespace: String,
-        /// The holder's name, when the binding is the pair.
+        /// The holder's name now, when the binding is the pair.
         holder: Option<String>,
     },
+    /// Another key wears this face and the names the keys have now did not read, so the pair cannot be checked.
+    NamesUnread(String),
     /// A re-choice was already spent.
     RechooseUsed,
     /// The seat planted its face under the new rule and may not re-choose.
@@ -1635,6 +1465,7 @@ impl FaceError {
             FaceError::Unwritable => "faces_unwritable",
             FaceError::Immutable => "kaomoji_immutable",
             FaceError::Taken { .. } => "kaomoji_taken",
+            FaceError::NamesUnread(_) => "names_unread",
             FaceError::RechooseUsed => "rechoose_used",
             FaceError::RechooseTooLate => "rechoose_too_late",
             FaceError::RechooseSame => "rechoose_same",
@@ -1675,44 +1506,89 @@ fn wears(row: &FaceRow, value: &str, digest: &str) -> bool {
             .is_ok_and(|canonical| canonical == value)
 }
 
-/// The claimant's name skeleton when the namespace binds the pair, else `None`; a name with no skeleton is refused
-/// with the rule's word, because the pair cannot be checked without it.
-fn claim_skeleton(name: &str, rules: &FaceRules) -> Result<Option<String>, FaceError> {
-    match rules.binding {
-        Binding::Face => Ok(None),
-        Binding::Pair => crate::kaomoji_id::name_skeleton(crate::kaomoji_id::Received::Text(name), rules.max_passes)
-            .map(Some)
-            .map_err(FaceError::Invalid),
-    }
+/// The names a pair is checked under: the seat's own, and the name each key's seat has now.
+#[derive(Clone, Copy)]
+pub struct Names<'a> {
+    /// The name of the seat that claims, re-chooses or is renamed.
+    pub mine: &'a str,
+    /// The name each enrolled key (hex) has now, from the identity store. Asked under the faces lock, and only when another
+    /// key wears the face, so a rename made meanwhile is seen. A key it does not name keeps the name its claim stored.
+    pub now: &'a dyn Fn() -> Result<BTreeMap<String, String>, String>,
 }
 
-/// The refusal when another key's binding already holds this face (RULE.md "Binding", "Binding on the pair"), else
-/// `None`. Under the pair a holder whose name has no skeleton counts as a look-alike: an unknown name never frees a face.
-fn taken_by(
-    doc: &BTreeMap<String, FaceRow>,
-    key_hex: &str,
-    value: &str,
-    digest: &str,
-    skeleton: Option<&str>,
-    rules: &FaceRules,
-) -> Option<FaceError> {
-    let taken = |holder: Option<String>| FaceError::Taken { namespace: rules.namespace.clone(), holder };
-    for (key, row) in doc {
-        if key == key_hex || !wears(row, value, digest) {
-            continue;
-        }
-        let Some(mine) = skeleton else {
-            return Some(taken(None));
-        };
-        let theirs = row
-            .name
-            .as_deref()
-            .map(|n| crate::kaomoji_id::name_skeleton(crate::kaomoji_id::Received::Text(n), rules.max_passes));
-        if !matches!(theirs, Some(Ok(ref s)) if s != mine) {
-            return Some(taken(row.name.clone()));
+/// Whether `names.mine` may wear this face (RULE.md "Binding", "Binding on the pair"), else the refusal. Under the pair a
+/// name with no skeleton is refused with the rule's word, because the pair cannot be checked without it, and a holder whose
+/// name has none counts as a look-alike: an unknown name never frees a face.
+fn may_wear(doc: &BTreeMap<String, FaceRow>, key_hex: &str, value: &str, digest: &str, names: &Names<'_>, rules: &FaceRules) -> Result<(), FaceError> {
+    let skeleton = |name: &str| crate::kaomoji_id::name_skeleton(crate::kaomoji_id::Received::Text(name), rules.max_passes);
+    let mine = match rules.binding {
+        Binding::Face => None,
+        Binding::Pair => Some(skeleton(names.mine).map_err(FaceError::Invalid)?),
+    };
+    let taken = |holder: Option<String>| Err(FaceError::Taken { namespace: rules.namespace.clone(), holder });
+    let mut holders = doc.iter().filter(|(key, row)| *key != key_hex && wears(row, value, digest)).peekable();
+    if holders.peek().is_none() {
+        return Ok(());
+    }
+    let Some(mine) = mine else {
+        return taken(None);
+    };
+    let now = (names.now)().map_err(FaceError::NamesUnread)?;
+    for (key, row) in holders {
+        let holder = now.get(key).or(row.name.as_ref());
+        if holder.and_then(|name| skeleton(name).ok()).is_none_or(|theirs| theirs == mine) {
+            return taken(holder.cloned());
         }
     }
-    None
+    Ok(())
+}
+
+/// A rename's check of the face `key_hex` wears, before any write: the claim row, or None when it wears none. Under
+/// [`Binding::Pair`] the face with the new name (`names.mine`) must be free, as at a claim. Under [`Binding::Face`] the
+/// name is no part of the binding, so a claims file that does not read hides nothing and answers None.
+pub fn rename_check(state_dir: &Path, key_hex: &str, names: &Names<'_>, rules: &FaceRules) -> Result<Option<FaceRow>, FaceError> {
+    let doc = match (read_faces_for_write(&path_for(state_dir)), rules.binding) {
+        (Err(_), Binding::Face) => return Ok(None),
+        (doc, _) => doc?,
+    };
+    let Some(row) = for_key(&doc, key_hex) else {
+        return Ok(None);
+    };
+    if rules.binding == Binding::Pair {
+        let face = row.face.as_deref().unwrap_or("");
+        let value = validate(face, usize::MAX).unwrap_or_else(|_| face.to_owned());
+        may_wear(&doc, key_hex, &value, &sha256_hex(&value), names, rules)?;
+    }
+    Ok(Some(row))
+}
+
+/// The rename's own step: [`rename_check`] again under the faces lock, then the claim of `key_hex` reads by `names.mine`.
+/// The face, its id and every date stay. Answers the row as it was, which [`put_name`] puts back.
+pub fn rename(state_dir: &Path, key_hex: &str, names: &Names<'_>, rules: &FaceRules) -> Result<Option<FaceRow>, FaceError> {
+    let guard = lock_faces(&path_for(state_dir))?;
+    let Some(was) = rename_check(state_dir, key_hex, names, rules)? else {
+        return Ok(None);
+    };
+    name_row(state_dir, key_hex, Some(names.mine.to_owned()))?;
+    drop(guard);
+    Ok(Some(was))
+}
+
+/// Undo of [`rename`]: the claim of `key_hex` reads by `name` again. A claim that is gone since is left gone.
+pub fn put_name(state_dir: &Path, key_hex: &str, name: Option<String>) -> Result<(), FaceError> {
+    let _guard = lock_faces(&path_for(state_dir))?;
+    name_row(state_dir, key_hex, name)
+}
+
+/// Writes one claim's name; the caller holds the faces lock.
+fn name_row(state_dir: &Path, key_hex: &str, name: Option<String>) -> Result<(), FaceError> {
+    let path = path_for(state_dir);
+    let mut doc = read_faces_for_write(&path)?;
+    let Some(row) = doc.get_mut(key_hex) else {
+        return Ok(());
+    };
+    row.name = name;
+    write_faces(&path, &doc)
 }
 
 /// `key_hex` is the public half of an enrolled seat key (64 hex chars) — never a credential value; the
@@ -1720,7 +1596,7 @@ fn taken_by(
 pub fn claim(
     state_dir: &Path,
     key_hex: &str,
-    name: &str,
+    names: &Names<'_>,
     raw: &str,
     rules: &FaceRules,
     now: i64,
@@ -1742,12 +1618,9 @@ pub fn claim(
             return Err(FaceError::Immutable);
         }
     }
-    let skeleton = claim_skeleton(name, rules)?;
-    if let Some(refusal) = taken_by(&doc, key_hex, &value, &digest, skeleton.as_deref(), rules) {
-        return Err(refusal);
-    }
+    may_wear(&doc, key_hex, &value, &digest, names, rules)?;
     let mut row = FaceRow {
-        name: Some(name.to_owned()),
+        name: Some(names.mine.to_owned()),
         face: Some(value),
         face_hash: Some(digest),
         set_at: Some(epoch_ts(now)),
@@ -1766,7 +1639,7 @@ pub fn claim(
 pub fn rechoose(
     state_dir: &Path,
     key_hex: &str,
-    name: &str,
+    names: &Names<'_>,
     raw: &str,
     rules: &FaceRules,
     now: i64,
@@ -1795,10 +1668,7 @@ pub fn rechoose(
     if wears(&row, &value, &digest) {
         return Err(FaceError::RechooseSame);
     }
-    let skeleton = claim_skeleton(row.name.as_deref().unwrap_or(name), rules)?;
-    if let Some(refusal) = taken_by(&doc, key_hex, &value, &digest, skeleton.as_deref(), rules) {
-        return Err(refusal);
-    }
+    may_wear(&doc, key_hex, &value, &digest, names, rules)?;
     let mut updated = row.clone();
     updated.previous_face = row.face.clone();
     updated.previous_face_hash = row.face_hash.clone();
@@ -1821,6 +1691,7 @@ fn lock_faces(path: &Path) -> Result<fleetd_infra::fs::LockGuard, FaceError> {
         .map_err(|_| FaceError::Locked)
 }
 
+// writes: fleet's own
 fn write_faces(path: &Path, doc: &BTreeMap<String, FaceRow>) -> Result<(), FaceError> {
     let bytes = fleetd_infra::json::encode(doc).map_err(|_| FaceError::Unwritable)?;
     fleetd_infra::fs::replace_atomic(path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
@@ -2154,52 +2025,9 @@ fn unreadable_store(err: crate::identity::store::StoreError) -> Error {
     Error::unreadable(format!("identities_from_store: the identity store would not read ({})", err.text()))
 }
 
-
 // =============================================================================
 // The gaps this module still leaves open, each named for the caller.
 // =============================================================================
-
-/// A gated entry: a function this module does not ship and the live seam it waits on. None is blocked by a
-/// missing store — the store answers. Each names the dependency the store cannot supply on its own, or
-/// says the function is portable and simply not ported yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Gap {
-    pub function: &'static str,
-    /// Why it is not ported.
-    pub why: &'static str,
-}
-
-pub const STORE_GATED: &[Gap] = &[
-    Gap {
-        function: "session_open",
-        why: "retired: no program opens a session this way, and the client's word for it is gone; the permission \
-              of the same name stays, doors authorize by it",
-    },
-    Gap {
-        function: "ensure_owner",
-        why: "enrols the owner's own key as a seatless person (seatauth.py:643-679); the owner-key lifecycle \
-              (mint, then enrol) is the front's cold-root bootstrap (keys.rs), which today mints and enrols the \
-              admin key only and does not call this",
-    },
-    Gap {
-        function: "grant_carry_write",
-        why: "copies grants through `promote`; `identity.promote` ships, \
-              but the seat-start caller that decides which grants to carry is not wired yet",
-    },
-    Gap {
-        function: "machine_key_sign",
-        why: "agreement-key signing belongs to the resident process; its private half is the resident's own key \
-              in the resident's state root, not this module's",
-    },
-];
-
-/// `Unknown` for a function this module does not ship: a caller sees the seam it waits on, never a guess.
-pub fn store_gated(function: &str) -> Error {
-    match STORE_GATED.iter().find(|gap| gap.function == function) {
-        Some(gap) => Error::unreadable(format!("{function}: {}", gap.why)),
-        None => Error::unreadable(format!("{function}: not a function this module ships")),
-    }
-}
 
 #[cfg(test)]
 mod culture_deny_tests {
@@ -2257,7 +2085,7 @@ mod culture_deny_tests {
         assert!(reject_culture_deny_in_release(&global, &flat, Some(&release)).is_ok());
 
         // Real repo arc culture does not set seats.denied_capabilities.
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."); // not-tree-reader: contrib/cultures/arc
         flat.insert("fleet.culture".into(), serde_json::json!("arc"));
         assert!(reject_culture_deny_in_release(&global, &flat, Some(&repo)).is_ok());
         let _ = std::fs::remove_dir_all(&root);
@@ -2275,13 +2103,6 @@ mod folding_tests {
         }
     }
 
-    #[test]
-    fn a_family_word_folds_as_python_casefold_does() {
-        let own = |family: &str| serde_json::json!({ "family": family });
-        assert_eq!(addressed_elsewhere("this is for Stra\u{df}e only", &own("other"), &["strasse"], &[]), Some(("strasse".to_owned(), "model family")));
-        assert_eq!(addressed_elsewhere("this is for strasse only", &own("Stra\u{df}e"), &["STRASSE"], &[]), None, "its own family, in another spelling");
-    }
-
     /// A face is canonical (NFKC) before it is judged, so two widths of one face are one face.
     #[test]
     fn a_face_is_normalised_before_it_is_validated() {
@@ -2295,13 +2116,6 @@ mod folding_tests {
 mod hardening_w2_tests {
     use super::*;
     use std::os::unix::fs::symlink;
-
-    #[test]
-    fn role_in_handles_multibyte_unicode_whitespace_without_panicking() {
-        assert!(role_in("lead", "you are\u{00a0}lead"));
-        assert!(role_in("lead", "you are the\u{2003}lead"));
-        assert!(role_in("lead", "lead\u{3000}seat"));
-    }
 
     #[test]
     fn faces_read_and_seat_key_load_refuse_symlinks() {

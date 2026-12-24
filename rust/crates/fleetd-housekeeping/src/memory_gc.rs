@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use fleetd_infra::fs::configwrite::expand_path;
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_infra::text::repr as py_repr;
+use fleetd_store::notes::{is_index, split_frontmatter, telling_words, value_of, INDEX};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -33,9 +34,7 @@ const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 const O_NOFOLLOW: i32 = 0o400000;
 
-pub const INDEX: &str = "MEMORY.md";
 pub const TYPE: &str = "circumstance";
-pub const NEST_PARENT: &str = "metadata";
 pub const APPLY_REFUSAL: &str =
     "memory gc is report-only; archive and index writes are unavailable";
 pub const USAGE: &str = concat!(
@@ -46,27 +45,6 @@ pub const CHECK_HEADER: &str = "> At start and after a fold, run `fleet memory c
 const OLD_CHECK_HEADER: &str = "> At start and after a fold, run `fleet memory check`: it runs each circumstance's check below in your checkout. Trust a line only while its check holds; re-prove and renew a stale one, never re-derive it.";
 
 pub const CHECK_VERB: &str = "fleet memory check";
-
-fn is_common_word(w: &str) -> bool {
-    match w.len() {
-        3 => matches!(
-            w,
-            "the" | "and" | "for" | "not" | "are" | "was" | "its" | "but" | "one"
-        ),
-        4 => matches!(
-            w,
-            "that" | "this" | "with" | "from" | "when" | "seat" | "type" | "name" | "true"
-        ),
-        5 => matches!(w, "every" | "seats" | "owner" | "until" | "check"),
-        6 => w == "memory",
-        7 => w == "written",
-        8 => w == "metadata",
-        9 => w == "node_type",
-        11 => w == "description",
-        12 => w == "circumstance",
-        _ => false,
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryGcSettings {
@@ -194,7 +172,60 @@ fn verify_no_symlink_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Read one single-link regular file inside an already-verified directory using `O_NOFOLLOW | O_NONBLOCK`.
+/// A memory file's content identity: dev, ino, mtime, ctime, and size. Including ctime ensures
+/// a same-length in-place rewrite whose mtime is preserved (cp -p, rsync -t, backup restore) still
+/// moves the stamp and re-reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MemoryStamp {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    size: u64,
+}
+
+impl MemoryStamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            size: meta.len(),
+        }
+    }
+}
+
+/// The pass's content cache: a scheduled memory-gc re-read every `*.md` under every configured home
+/// (about 11 MB on this estate) though almost none move between hourly passes. An unchanged file now
+/// costs one `O_NOFOLLOW` open and `fstat` — the same single-link checks as before — and never its
+/// bytes; only a stamp that moved pays the read. Bounded so a runaway estate cannot grow it forever:
+/// past the caps the whole map resets and refills, which costs one cold pass, never a wrong answer.
+#[derive(Default)]
+struct MemoryTextCache {
+    map: HashMap<PathBuf, (MemoryStamp, String)>,
+    bytes: usize,
+}
+
+const MEMORY_CACHE_MAX_FILES: usize = 65_536;
+const MEMORY_CACHE_MAX_BYTES: usize = 256 << 20;
+
+static MEMORY_TEXT_CACHE: std::sync::OnceLock<std::sync::Mutex<MemoryTextCache>> = std::sync::OnceLock::new();
+
+fn memory_cache() -> &'static std::sync::Mutex<MemoryTextCache> {
+    MEMORY_TEXT_CACHE.get_or_init(|| std::sync::Mutex::new(MemoryTextCache::default()))
+}
+
+/// Test tooth: content reads the cached path actually performed (a cache hit reads nothing).
+#[cfg(test)]
+static MEMORY_CONTENT_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Read one single-link regular file inside an already-verified directory using `O_NOFOLLOW | O_NONBLOCK`,
+/// served from [`MEMORY_TEXT_CACHE`] while its stamp holds.
 fn read_single_link_file(dir: &Path, name: &str) -> io::Result<String> {
     let path = dir.join(name);
     let mut file = fleetd_infra::fs::open_no_follow(&path, OpenOptions::new().read(true), true)?;
@@ -202,9 +233,39 @@ fn read_single_link_file(dir: &Path, name: &str) -> io::Result<String> {
     if !meta.file_type().is_file() || meta.nlink() != 1 {
         return Err(io::Error::other("not a single-link regular memory file"));
     }
+    let stamp = MemoryStamp::of(&meta);
+    {
+        let cache = memory_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((held, text)) = cache.map.get(&path) {
+            if *held == stamp {
+                return Ok(text.clone());
+            }
+        }
+    }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    #[cfg(test)]
+    MEMORY_CONTENT_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // Only cache when the file did not change mid-read and fits inside the cache cap.
+    let stable = file
+        .metadata()
+        .is_ok_and(|after| MemoryStamp::of(&after) == stamp && bytes.len() as u64 == stamp.size);
+    if stable && text.len() <= MEMORY_CACHE_MAX_BYTES {
+        let mut cache = memory_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let old_len = cache.map.get(&path).map_or(0, |(_, prev)| prev.len());
+        let adding_key = !cache.map.contains_key(&path);
+        let next_bytes = cache.bytes.saturating_sub(old_len).saturating_add(text.len());
+        if (adding_key && cache.map.len() >= MEMORY_CACHE_MAX_FILES) || next_bytes > MEMORY_CACHE_MAX_BYTES {
+            cache.map.clear();
+            cache.bytes = 0;
+        } else {
+            cache.bytes = cache.bytes.saturating_sub(old_len);
+        }
+        cache.bytes += text.len();
+        cache.map.insert(path, (stamp, text.clone()));
+    }
+    Ok(text)
 }
 
 /// Build `{alias -> canonical, canonical -> canonical}` for configured Claude homes.
@@ -366,148 +427,6 @@ pub fn caller_folder(
 }
 
 
-fn value_of(raw: &str) -> String {
-    let text = raw.trim();
-    if text.is_empty() || text.starts_with('#') {
-        return String::new();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let quote = chars[0];
-    if quote == '\'' || quote == '"' {
-        let mut i = 1;
-        while i < chars.len() {
-            let ch = chars[i];
-            if quote == '"' && ch == '\\' && i + 1 < chars.len() {
-                i += 2;
-                continue;
-            }
-            if ch == quote {
-                if quote == '\'' && i + 1 < chars.len() && chars[i + 1] == '\'' {
-                    i += 2;
-                    continue;
-                }
-                let tail: String = chars[i + 1..].iter().collect();
-                let tail = tail.trim();
-                if tail.is_empty() || tail.starts_with('#') {
-                    return chars[1..i].iter().collect();
-                }
-                break;
-            }
-            i += 1;
-        }
-        return text.trim_matches(quote).to_string();
-    }
-    let bytes = text.as_bytes();
-    let mut cut = text.len();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b' ' || bytes[i] == b'\t' {
-            let mut j = i;
-            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'#' {
-                cut = i;
-                break;
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
-    text[..cut].trim_end().to_string()
-}
-
-fn key_at(line: &str, at: usize) -> Option<(&str, &str)> {
-    let body = &line[at..];
-    let first = body.chars().next()?;
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return None;
-    }
-    let end = body
-        .char_indices()
-        .find(|&(_, c)| !(c.is_alphanumeric() || c == '_' || c == '-'))
-        .map_or(body.len(), |(i, _)| i);
-    let key = &body[..end];
-    let after = body[end..].trim_start_matches([' ', '\t']);
-    let value = after
-        .strip_prefix(':')?
-        .trim_start_matches([' ', '\t'])
-        .trim_end_matches([' ', '\t']);
-    Some((key, value))
-}
-
-fn nested_key(line: &str) -> Option<(&str, &str)> {
-    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-    if indent == 0 {
-        return None;
-    }
-    key_at(line, indent)
-}
-
-/// Split a leading `---` frontmatter block into `(head, body)` slices without allocating.
-/// `head` holds the lines between opening and closing `---` (empty when there are none).
-fn frontmatter_head_and_body(text: &str) -> Option<(&str, &str)> {
-    let nl0 = text.find('\n')?;
-    if text[..nl0].trim() != "---" {
-        return None;
-    }
-    let head_start = nl0 + 1;
-    let mut pos = head_start;
-    loop {
-        let (line, line_end, next_pos) = match text[pos..].find('\n') {
-            Some(rel) => (&text[pos..pos + rel], pos + rel, pos + rel + 1),
-            None => (&text[pos..], text.len(), text.len()),
-        };
-        if line.trim() == "---" {
-            let head = if pos == head_start { "" } else { &text[head_start..pos - 1] };
-            return Some((head, &text[next_pos..]));
-        }
-        if line_end == text.len() {
-            return None;
-        }
-        pos = next_pos;
-    }
-}
-
-/// Split `---` frontmatter block (with `metadata:` nested fallback) and body.
-pub fn split_frontmatter(text: &str) -> (Option<HashMap<String, String>>, String) {
-    let Some((head, body)) = frontmatter_head_and_body(text) else {
-        return (None, text.to_string());
-    };
-    let mut fields: HashMap<String, String> = HashMap::new();
-    let mut nested: Vec<(String, String)> = Vec::new();
-    let mut parent: Option<String> = None;
-    if !head.is_empty() {
-        for line in head.split('\n') {
-            if let Some((key, value)) = key_at(line, 0) {
-                let key = key.to_lowercase();
-                parent = Some(key.clone());
-                if fields.get(&key).is_none_or(String::is_empty) {
-                    fields.insert(key, value_of(value));
-                }
-                continue;
-            }
-            if let Some((key, value)) =
-                nested_key(line).filter(|_| parent.as_deref() == Some(NEST_PARENT))
-            {
-                let key = key.to_lowercase();
-                match nested.iter_mut().find(|(k, _)| *k == key) {
-                    Some((_, held)) if held.is_empty() => *held = value_of(value),
-                    Some(_) => {}
-                    None => nested.push((key, value_of(value))),
-                }
-            }
-        }
-    }
-    for (key, value) in nested {
-        if fields.get(&key).is_none_or(String::is_empty) {
-            fields.insert(key, value);
-        }
-    }
-    (Some(fields), body.to_string())
-}
-
 /// Parse UTC timestamp in `memorygc.py`'s formats via `fleetd_infra::time::UtcTimestamp`.
 pub fn parse_when(text: &str) -> Option<f64> {
     let raw = value_of(text);
@@ -559,141 +478,6 @@ fn index_line(name: &str, fields: &HashMap<String, String>) -> String {
     } else {
         format!("- [until {when}, by {by}] [{title}]({name}) \u{2014} {desc}")
     }
-}
-
-fn eq_lower_ascii(s: &str, target: &str) -> bool {
-    if s.is_ascii() {
-        s.eq_ignore_ascii_case(target)
-    } else {
-        s.to_lowercase() == target
-    }
-}
-
-fn scan_lower_bytes(lower: &str, visit: &mut impl FnMut(&str)) {
-    let bytes = lower.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if !(b.is_ascii_lowercase() || b.is_ascii_digit()) {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        while j < bytes.len() {
-            let c = bytes[j];
-            if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-') {
-                break;
-            }
-            j += 1;
-        }
-        let w = &lower[i..j];
-        if j - i >= 3 && !is_common_word(w) {
-            visit(w);
-        }
-        i = j;
-    }
-}
-
-fn visit_segment(seg: &str, visit: &mut impl FnMut(&str)) {
-    if !seg.is_ascii() {
-        let lower = seg.to_lowercase();
-        scan_lower_bytes(&lower, visit);
-        return;
-    }
-    let bytes = seg.as_bytes();
-    let mut stack = [0u8; 64];
-    let mut heap = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if !b.is_ascii_alphanumeric() {
-            i += 1;
-            continue;
-        }
-        let mut upper = b.is_ascii_uppercase();
-        let mut j = i + 1;
-        while j < bytes.len() {
-            let c = bytes[j];
-            if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
-                break;
-            }
-            upper |= c.is_ascii_uppercase();
-            j += 1;
-        }
-        let len = j - i;
-        if len >= 3 {
-            let word: &str = if !upper {
-                &seg[i..j]
-            } else if len <= stack.len() {
-                for (dst, &src) in stack[..len].iter_mut().zip(&bytes[i..j]) {
-                    *dst = src.to_ascii_lowercase();
-                }
-                std::str::from_utf8(&stack[..len]).expect("ASCII slice is valid UTF-8")
-            } else {
-                heap.clear();
-                heap.push_str(&seg[i..j]);
-                heap.make_ascii_lowercase();
-                &heap
-            };
-            if !is_common_word(word) {
-                visit(word);
-            }
-        }
-        i = j;
-    }
-}
-
-pub fn visit_telling_words(text: &str, mut visit: impl FnMut(&str)) {
-    let set_if_empty = |slot: &mut Option<String>, val: &str| {
-        if slot.as_deref().is_none_or(str::is_empty) {
-            *slot = Some(value_of(val));
-        }
-    };
-    let (name, desc, body) = match frontmatter_head_and_body(text) {
-        None => (None, None, text),
-        Some((head, body)) => {
-            let (mut name, mut desc, mut nested_name, mut nested_desc) = (None, None, None, None);
-            let mut in_metadata = false;
-            for line in head.split('\n').filter(|_| !head.is_empty()) {
-                if let Some((key, value)) = key_at(line, 0) {
-                    in_metadata = eq_lower_ascii(key, NEST_PARENT);
-                    if eq_lower_ascii(key, "name") {
-                        set_if_empty(&mut name, value);
-                    } else if eq_lower_ascii(key, "description") {
-                        set_if_empty(&mut desc, value);
-                    }
-                } else if let Some((key, value)) = nested_key(line).filter(|_| in_metadata) {
-                    if eq_lower_ascii(key, "name") {
-                        set_if_empty(&mut nested_name, value);
-                    } else if eq_lower_ascii(key, "description") {
-                        set_if_empty(&mut nested_desc, value);
-                    }
-                }
-            }
-            (
-                name.filter(|s| !s.is_empty()).or(nested_name),
-                desc.filter(|s| !s.is_empty()).or(nested_desc),
-                body,
-            )
-        }
-    };
-    if let Some(name) = &name {
-        visit_segment(name, &mut visit);
-    }
-    if let Some(desc) = &desc {
-        visit_segment(desc, &mut visit);
-    }
-    visit_segment(body, &mut visit);
-}
-
-pub fn telling_words(text: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
-    visit_telling_words(text, |w| {
-        if !out.contains(w) {
-            out.insert(w.to_string());
-        }
-    });
-    out
 }
 
 pub fn find_duplicates(
@@ -779,17 +563,6 @@ fn parse_index_entry_filename(line: &str) -> Option<String> {
         return Some(fname.to_string());
     }
     None
-}
-
-pub fn is_index(name: &str, patterns: &[String]) -> bool {
-    let base = name.rsplit('/').next().unwrap_or(name);
-    base == INDEX
-        || patterns.iter().any(|p| {
-            p == base
-                || (p.chars().count() > 1
-                    && p.starts_with('*')
-                    && base.ends_with(&p[1..]))
-        })
 }
 
 fn md_links(line: &str) -> Vec<&str> {
@@ -1441,72 +1214,87 @@ pub fn serve_cli(
 mod tests {
     use super::*;
 
-    const REF_COMMON: &[&str] = &[
-        "the", "and", "for", "that", "this", "with", "not", "are", "was", "from", "its", "but",
-        "when", "every", "one", "seat", "seats", "owner", "type", "name", "description",
-        "circumstance", "until", "written", "check", "metadata", "node_type", "memory", "true",
-    ];
+    /// Serializes tests that assert deltas on the process-global `MEMORY_CONTENT_READS` counter.
+    static TEST_READ_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn reference_telling_words(text: &str) -> HashSet<String> {
-        let (fields, body) = split_frontmatter(text);
-        let fields = fields.unwrap_or_default();
-        let name = fields.get("name").map_or("", String::as_str);
-        let desc = fields.get("description").map_or("", String::as_str);
-        let said = format!("{name} {desc} {body}").to_lowercase();
-        let bytes = said.as_bytes();
-        let starts = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-        let goes_on = |b: u8| starts(b) || b == b'_' || b == b'-';
-        let mut out = HashSet::new();
-        let mut i = 0;
-        while i < bytes.len() {
-            if !starts(bytes[i]) {
-                i += 1;
-                continue;
-            }
-            let mut j = i + 1;
-            while j < bytes.len() && goes_on(bytes[j]) {
-                j += 1;
-            }
-            let w = &said[i..j];
-            if j - i >= 3 && !REF_COMMON.contains(&w) {
-                out.insert(w.to_string());
-            }
-            i = j;
-        }
-        out
+    fn test_mem_fixture(tag: &str, body: &str) -> (PathBuf, PathBuf, String, HashMap<String, String>) {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("memory-gc-{tag}-{}-{nanos}", std::process::id()));
+        let mem = home.join("projects").join("-work-proj").join("memory");
+        fs::create_dir_all(&mem).unwrap();
+        fs::write(mem.join(INDEX), "# Memory\n- [one.md](one.md)\n").unwrap();
+        let one = mem.join("one.md");
+        fs::write(&one, body).unwrap();
+        let home_s = home.to_string_lossy().into_owned();
+        let mut roots = HashMap::new();
+        roots.insert(home_s.clone(), home_s);
+        let folder = mem.to_string_lossy().into_owned();
+        (home, one, folder, roots)
     }
 
     #[test]
-    fn visit_telling_words_matches_reference_across_frontmatter_case_and_unicode() {
-        for &w in REF_COMMON {
-            assert!(is_common_word(w), "missing common word {w}");
-        }
-        let long_mixed = format!("SuperLongMixedCaseIdentifier_{}", "AbCdEf".repeat(14));
-        let cases = [
-            format!(
-                "---\nname: Alpha-One\ndescription: \"Beta_Two\" # ignored comment\ntype: circumstance\nuntil: 2026-12-20T00:00Z\n---\nThe quick Fox_99 and {long_mixed} go to AB 12 123.\n"
-            ),
-            "---\nname: \nmetadata:\n  name: NestedName\n  description: NestedDesc\n---\nBodyWord repeated bodyword\n"
-                .to_string(),
-            "---\r\nNAME: CrlfTitle\r\nDESCRIPTION: EmDash \u{2014} \u{212A}elvin \u{0130}stanbul\r\n---\r\nASCII_body 99bottles\r\n"
-                .to_string(),
-            "---\n---\nEmptyHeadBody\n".to_string(),
-            "---\n---".to_string(),
-            "---\nname: unclosed\nbody_without_fence\n".to_string(),
-            "Plain note without frontmatter: FooBar baz_qux-1 the memory circumstance".to_string(),
-            String::new(),
-        ];
-        for text in &cases {
-            let want = reference_telling_words(text);
-            let got = telling_words(text);
-            assert_eq!(got, want, "mismatch on {text:?}");
-        }
+    fn memory_pass_reads_each_file_once_until_its_stamp_moves() {
+        let _guard = TEST_READ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The resident pass re-plans every memory folder hourly; the stamp-keyed cache must serve an
+        // unchanged file without its bytes and pay the read again only when the stamp moves.
+        let (home, one, folder, roots) = test_mem_fixture(
+            "cache",
+            "---\nname: One\ntype: circumstance\nuntil: 2999-01-01T00:00Z\n---\nkept body\n",
+        );
+        let settings = MemoryGcSettings::default();
+        let reads = || MEMORY_CONTENT_READS.load(std::sync::atomic::Ordering::Relaxed);
 
-        // Verify zero-copy frontmatter split directly on boundary shapes.
-        assert_eq!(frontmatter_head_and_body("---\n---"), Some(("", "")));
-        assert_eq!(frontmatter_head_and_body("---\n---\nbody"), Some(("", "body")));
-        assert_eq!(frontmatter_head_and_body("---\nname: a\n---\n\n"), Some(("name: a", "\n")));
-        assert_eq!(frontmatter_head_and_body("---\nname: a\n"), None);
-        assert_eq!(frontmatter_head_and_body("plain"), None);
+        let before = reads();
+        let p1 = plan_folder(&folder, 1_800_000_000.0, &settings, &roots, None);
+        assert_eq!(reads() - before, 2, "first plan reads MEMORY.md and one.md once each");
+        assert!(p1.refused.is_none(), "{:?}", p1.refused);
+        assert!(p1.kept.contains(&"one.md".to_string()), "{:?}", p1.kept);
+
+        let before = reads();
+        let p2 = plan_folder(&folder, 1_800_000_000.0, &settings, &roots, None);
+        assert_eq!(reads() - before, 0, "an unchanged pass reads no memory file's bytes");
+        assert_eq!(p1, p2, "the cached pass answers what the cold pass did");
+
+        fs::write(&one, "---\nname: One\ntype: circumstance\nuntil: 2020-01-01T00:00Z\n---\nexpired body\n").unwrap();
+        let before = reads();
+        let p3 = plan_folder(&folder, 1_800_000_000.0, &settings, &roots, None);
+        assert_eq!(reads() - before, 1, "only the moved file re-reads; MEMORY.md still hits");
+        assert_eq!(p3.expired.len(), 1);
+        assert_eq!(p3.expired[0].file, "one.md");
+
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn memory_cache_rereads_same_length_mtime_preserving_rewrite() {
+        let _guard = TEST_READ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // A same-length in-place rewrite whose mtime is preserved (cp -p, rsync -t, backup restore)
+        // keeps (dev, ino, mtime, mtime_nsec, size) unchanged while advancing ctime; the stamp must
+        // include ctime so plan_folder never serves stale content.
+        let kept_text = "---\nname: One\ntype: circumstance\nuntil: 2999-01-01T00:00Z\n---\nsame-len body\n";
+        let expired_text = "---\nname: One\ntype: circumstance\nuntil: 2020-01-01T00:00Z\n---\nsame-len body\n";
+        assert_eq!(kept_text.len(), expired_text.len());
+        let (home, one, folder, roots) = test_mem_fixture("ctime", kept_text);
+        let orig_mtime = fs::metadata(&one).unwrap().modified().unwrap();
+        let settings = MemoryGcSettings::default();
+
+        let p1 = plan_folder(&folder, 1_800_000_000.0, &settings, &roots, None);
+        assert!(p1.kept.contains(&"one.md".to_string()), "{p1:?}");
+        assert!(p1.expired.is_empty(), "{p1:?}");
+
+        // Overwrite in place with exact same byte length and restore mtime: ctime still moves.
+        fs::write(&one, expired_text).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&one)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(orig_mtime))
+            .unwrap();
+
+        let p2 = plan_folder(&folder, 1_800_000_000.0, &settings, &roots, None);
+        assert_eq!(p2.expired.len(), 1, "same-length mtime-preserved rewrite must not hit stale cache: {p2:?}");
+        assert_eq!(p2.expired[0].file, "one.md");
+
+        fs::remove_dir_all(&home).unwrap();
     }
 }

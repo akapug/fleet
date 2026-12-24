@@ -7,10 +7,8 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-// With --compiler-use rust, the worker may put the target outside the checkout. Do not
-// reach that warm target if cargo failed: it can still hold another commit's binaries.
-const BUILD: &str = "cd rust && cargo build --release --locked -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fab-gate-mint || exit; T=; for d in \"${CARGO_TARGET_DIR:-}\" target /tmp/fab-sccache/target; do [ -n \"$d\" ] && [ -x \"$d/release/fleetd\" ] && T=$d && break; done; [ -n \"$T\" ] && mkdir -p ../out && cp \"$T/release/fleetd\" \"$T/release/fabd\" \"$T/release/fab-gate-mint\" ../out/";
-const ARTIFACT_BASE: &str = ".fab-artifacts";
+const BUILD: &str = "cd rust && cargo build --release --locked $(cat ships.args) || exit; T=; for d in \"${CARGO_TARGET_DIR:-}\" target /tmp/fab-sccache/target; do [ -n \"$d\" ] && [ -x \"$d/release/fleetd\" ] && T=$d && break; done; [ -n \"$T\" ] && mkdir -p ../out && cp \"$T/release/fleetd\" \"$T/release/fabd\" \"$T/release/fab-gate-mint\" ../out/";
+pub(super) const ARTIFACT_BASE: &str = ".fab-artifacts";
 /// The `Confirmed` state of a build that SUCCEEDED and whose files fab says it no longer holds.
 pub(super) const ARTIFACTS_GONE: &str = "SUCCEEDED, and fab no longer holds its artifacts";
 const BUILD_MAX_CORES: u64 = 64;
@@ -196,7 +194,9 @@ fn fetch(
         return Err(ARTIFACTS_GONE.to_owned());
     }
     if code != 0 {
-        return Err(format!("fab job artifacts exited {code}"));
+        // The client's last own line says why (its exit is one code for every trouble between it and fabd).
+        let why = text.lines().rev().find(|line| line.starts_with("fab")).unwrap_or("it said nothing");
+        return Err(format!("fab job artifacts exited {code}: {}", why.chars().take(300).collect::<String>()));
     }
     let published = format!("fab: artifacts in {ARTIFACT_BASE}/{}", receipt.job);
     if !text.lines().any(|line| line == published) {
@@ -343,8 +343,25 @@ pub(super) fn prebuild(
         .map_err(|detail| BuildFailure::Retryable { key, job: None, detail })
 }
 
-/// Best-effort cancellation of a superseded watch pre-build so it stops burning Fab cores
-/// once `origin/main` advances to a newer tip during the watch. Never blocks the new submit.
+/// Whether fab says this very pre-build ended without a release: failed or cancelled. An answer that does not read says no.
+pub(super) fn ended_red(mut run: impl FnMut(&[String], &Path) -> (i32, String), scratch: &Path, job: &str) -> bool {
+    let argv: Vec<String> = ["fab", "job", "get", job].into_iter().map(str::to_owned).collect();
+    let (code, text) = run(&argv, scratch);
+    (code == 0).then(|| first_json::<JobDoc>(&text)).flatten()
+        .is_some_and(|d| d.job_id == job && d.terminal && matches!(d.state, JobState::Failed | JobState::Cancelled))
+}
+
+/// When fab says this job ended, in epoch seconds. None while it lives, or when the answer does not read.
+pub(super) fn ended_at(mut run: impl FnMut(&[String], &Path) -> (i32, String), scratch: &Path, job: &str) -> Option<u64> {
+    let argv: Vec<String> = ["fab", "job", "get", job].into_iter().map(str::to_owned).collect();
+    let (code, text) = run(&argv, scratch);
+    let doc = (code == 0).then(|| first_json::<serde_json::Value>(&text)).flatten()?;
+    if doc["job_id"].as_str() != Some(job) { return None; }
+    doc["finished_ms"].as_u64().filter(|ms| *ms > 0).map(|ms| ms / 1000)
+}
+
+/// Best-effort cancellation of a pre-build that will not ship (a cure took its place, or main took a commit of it back) so
+/// it stops burning Fab cores. Never blocks the new submit.
 pub(super) fn cancel_prebuild(
     mut run: impl FnMut(&[String], &Path) -> (i32, String),
     scratch: &Path,
@@ -356,7 +373,7 @@ pub(super) fn cancel_prebuild(
     {
         return false;
     }
-    let argv: Vec<String> = ["fab", "job", "cancel", job].into_iter().map(str::to_owned).collect();
+    let argv: Vec<String> = ["fab", "job", "cancel", job, "--reason", "this pre-build will not ship"].into_iter().map(str::to_owned).collect();
     run(&argv, scratch).0 == 0
 }
 
@@ -439,6 +456,17 @@ pub(super) fn build(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_door_checks_what_the_release_builds() {
+        let ships = include_str!("../../../ships.args");
+        let rows = fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"));
+        assert!(rows.contains("cargo check --offline --locked $(cat ships.args) "), "the door's type check reads rust/ships.args");
+        assert!(super::BUILD.contains("cargo build --release --locked $(cat ships.args) "), "so does the release");
+        for name in ["fleetd", "fabd", "fab-gate-mint"] {
+            assert!(ships.contains(&format!("--bin {name}")) && super::BUILD.contains(&format!("\"$T/release/{name}\"")), "{name}");
+        }
+    }
+
     use super::*;
     use serde_json::json;
     use std::collections::VecDeque;
@@ -751,8 +779,8 @@ mod tests {
         let mut fake = Fake::new([submit(), ("get", 0, status(JOB, "SUCCEEDED", true)), ("artifacts", 97, gone(JOB))]);
         assert_eq!(fake.run_build(3), Err(BuildFailure::Confirmed { key: build_key(SHA, ask(0.5, 8), GENERATION), job: JOB.into(), state: ARTIFACTS_GONE }));
         for other in [gone("job_ffffffffffffffffffffffff"), format!("fab: artifact delivery FAILED for {JOB}: EXECUTOR_UNREACHABLE: gate-host-a\n")] {
-            let mut fake = Fake::new([submit(), ("get", 0, status(JOB, "SUCCEEDED", true)), ("artifacts", 97, other)]);
-            assert!(matches!(fake.run_build(1), Err(BuildFailure::Retryable { .. })));
+            let mut fake = Fake::new([submit(), ("get", 0, status(JOB, "SUCCEEDED", true)), ("artifacts", 97, other.clone())]);
+            assert!(matches!(fake.run_build(1), Err(BuildFailure::Retryable { detail, .. }) if detail.contains(other.trim())), "the line says why: {other}");
         }
     }
 

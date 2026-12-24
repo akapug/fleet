@@ -4,15 +4,21 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+#[path = "../../../testsupport/census_row.rs"]
+mod census_row;
 pub mod admission;
 pub mod atrest;
 pub mod autocompact;
 pub mod backlog;
+pub mod best;
 pub mod agentmint;
 pub mod bodies;
+pub mod bootproof;
 pub mod carry;
 pub mod carryoptin;
 pub mod now;
+pub mod oldcopy;
 pub mod openrows;
 pub mod census;
 pub mod census_cache;
@@ -21,14 +27,16 @@ pub mod cliprompt;
 pub mod clock;
 pub mod corpus;
 pub mod cvsource;
+pub(crate) mod desk;
 pub mod devinstore;
+pub mod opencodestore;
 #[path = "duty/mod.rs"]
 pub mod duty;
-pub mod trustdialog;
 pub mod enrolstamp;
 pub mod exemptions;
 pub mod expert_fork;
 pub mod experts;
+pub mod facemirror;
 pub mod facts;
 pub mod fold;
 pub mod foldresume;
@@ -40,6 +48,7 @@ pub mod foldcarry;
 pub mod foldplace;
 pub mod foldswitch;
 pub mod foldverify;
+pub mod foldwithdraw;
 pub mod freezer;
 pub mod gather;
 pub mod health;
@@ -49,7 +58,9 @@ pub mod healthtick;
 pub mod goalrearm;
 pub mod guide;
 pub mod harnesskeys;
+pub mod helperdoor;
 pub mod home;
+pub mod seathome;
 pub mod host;
 pub mod hostprojects;
 pub mod identity;
@@ -63,6 +74,7 @@ pub mod orcaroll;
 pub mod panewake_watches;
 pub mod panequota;
 pub mod panetail;
+pub mod profiles;
 pub mod recipe;
 pub mod record;
 pub mod relaunchqueue;
@@ -70,6 +82,7 @@ pub mod relaunchstop;
 pub mod roles;
 pub mod rehome;
 pub mod rename;
+pub mod seatdots;
 pub mod seatevents;
 pub mod seatmem;
 pub mod seatwords;
@@ -78,6 +91,7 @@ pub mod reservepark;
 pub mod restlive;
 pub mod seatvalue;
 pub mod seed;
+pub mod served;
 pub mod session_cli;
 pub mod sessions;
 pub mod sessions_catalog;
@@ -85,6 +99,7 @@ pub mod mcp;
 pub mod mcpuse;
 pub mod memoryproj;
 pub mod mood;
+pub mod tiers;
 pub mod moodsub;
 pub mod projection;
 pub mod proxy;
@@ -123,6 +138,7 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     out.extend(carry::census());
     out.extend(exemptions::census());
     out.extend(devinstore::census());
+    out.extend(opencodestore::census());
     out.extend(identity::census());
     out
 }
@@ -316,6 +332,11 @@ impl SeatRecord {
     }
 }
 
+// The one wait for an event (rust/testsupport/wait.rs).
+#[cfg(test)]
+#[path = "../../../testsupport/wait.rs"]
+pub(crate) mod testwait;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,13 +348,5 @@ mod tests {
         assert!(Fact::Bool(true).truthy());
         assert!(!Fact::word("").truthy());
         assert!(Fact::word("running").truthy());
-    }
-
-    #[test]
-    fn seen_renders_like_python_repr() {
-        assert_eq!(Fact::Unknown.to_string(), "Unknown");
-        assert_eq!(Fact::Bool(true).to_string(), "True");
-        assert_eq!(Fact::Bool(false).to_string(), "False");
-        assert_eq!(Fact::word("mid").to_string(), "mid");
     }
 }

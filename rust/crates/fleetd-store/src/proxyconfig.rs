@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 const HEAD_KEYS: &[&str] = &[
     "host", "port", "api-keys", "debug", "usage-statistics-enabled",
     "redis-usage-queue-retention-seconds", "remote-management", "nonstream-keepalive-interval",
-    "transient-error-cooldown-seconds", "streaming",
+    "transient-error-cooldown-seconds", "streaming", "codex-pool-policy-path",
 ];
 const RETRY_KEYS: &[&str] = &[
     "request-retry", "max-retry-interval", "disable-cooling", "per-minute-rate-limit-max-absorbs",
@@ -194,6 +194,7 @@ pub enum Published {
 /// The caller validates `dir` and keeps any coordination lock held. `spec.dir` supplies the logical
 /// seat name only; all seat-local reads and publication use the same held `dir`. An `Err` means the
 /// replacement did not happen; a post-rename sync failure is `Published::Written(Err(_))`.
+// writes: fleet's own
 pub fn render_proxy_held(
     spec: &ProxySpec<'_>,
     global_dir: &Path,
@@ -220,9 +221,12 @@ pub fn render_proxy_held(
         .map_err(|e| format!("the seat folder's bearer token did not read ({})", e.kind()))
         .and_then(read_token)?;
     let existing = config_text(read_held_regular(dir, "config.yaml"))?;
-    let dumped = compose(&record, global_dir, &token, existing.as_deref(), Some(key), || {
+    let (dumped, policy_path) = compose(&record, global_dir, &token, existing.as_deref(), Some(key), || {
         read_held_regular(dir, "spawn.json")
     })?;
+    if let Some(policy_path) = policy_path.as_deref() {
+        fleetd_infra::codex_pool_policy::ensure_valid(policy_path)?;
+    }
     if existing.as_deref() == Some(dumped.as_str()) {
         return Ok(Published::Unchanged);
     }
@@ -277,11 +281,11 @@ fn compose(
     existing: Option<&str>,
     seed: Option<&str>,
     read_spawn: impl FnOnce() -> io::Result<Vec<u8>>,
-) -> Result<String, String> {
+) -> Result<(String, Option<PathBuf>), String> {
     let mut existing = existing.map_or_else(|| Ok(Vec::new()), parse_yaml)?;
 
     let mut cat = SettingsCatalog::new();
-    cat.load_json_str("shipped_fleet.json", catalog::SHIPPED_FLEET_JSON)
+    cat.load_doc("shipped_fleet.json", fleetd_infra::json::compiled_in(catalog::shipped_fleet_json()))
         .map_err(|e| format!("shipped fleet catalog did not load: {e}"))?;
     let engine = SettingsEngine::new(global_dir, cat);
     let settings = Settings(&engine, crate::time::now());
@@ -309,10 +313,15 @@ fn compose(
             UPSTREAM_KEYS.join(", ")
         ));
     }
-    Ok(dump_yaml(&out))
+    let policy_path = map_get(&out, "codex-pool-policy-path")
+        .and_then(YamlVal::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    Ok((dump_yaml(&out), policy_path))
 }
 
 /// `ensure`'s half: the seat's bearer read from its folder, then the render written when it changed.
+// writes: fleet's own
 fn render_into(record: &Map<String, Value>, global_dir: &Path) -> Result<PathBuf, String> {
     let dir = record
         .get("directory")
@@ -326,9 +335,12 @@ fn render_into(record: &Map<String, Value>, global_dir: &Path) -> Result<PathBuf
     let token = read_token(token_bytes)?;
     let path = dir.join("config.yaml");
     let existing = config_text(read_regular(&path))?;
-    let dumped = compose(record, global_dir, &token, existing.as_deref(), None, || {
+    let (dumped, policy_path) = compose(record, global_dir, &token, existing.as_deref(), None, || {
         read_regular(&dir.join("spawn.json"))
     })?;
+    if let Some(policy_path) = policy_path.as_deref() {
+        fleetd_infra::codex_pool_policy::ensure_valid(policy_path)?;
+    }
     if existing.as_deref() != Some(dumped.as_str()) {
         replace_atomic(&path, dumped.as_bytes(), ReplaceOptions { mode: 0o600 })
             .map_err(|e| format!("config.yaml write failed: {e}"))?;
@@ -516,65 +528,6 @@ fn provider_card(global_dir: &Path, name: &str) -> ProviderCard {
     }
 }
 
-fn fnmatch_case(name: &str, pattern: &str) -> bool {
-    fn go(name: &[char], pat: &[char]) -> bool {
-        if pat.is_empty() {
-            return name.is_empty();
-        }
-        match pat[0] {
-            '*' => {
-                if go(name, &pat[1..]) {
-                    return true;
-                }
-                !name.is_empty() && go(&name[1..], pat)
-            }
-            '?' => !name.is_empty() && go(&name[1..], &pat[1..]),
-            '[' => {
-                if name.is_empty() {
-                    return false;
-                }
-                let (matched, consumed) = match_class(name[0], &pat[1..]);
-                match consumed {
-                    Some(rest) => matched && go(&name[1..], rest),
-                    None => name[0] == '[' && go(&name[1..], &pat[1..]),
-                }
-            }
-            other => !name.is_empty() && name[0] == other && go(&name[1..], &pat[1..]),
-        }
-    }
-    let name: Vec<char> = name.chars().collect();
-    let pat: Vec<char> = pattern.chars().collect();
-    go(&name, &pat)
-}
-
-/// Match one char against a `[...]` class; returns (matched, remaining pattern after `]`), or (false, None)
-/// when the class is unterminated (fnmatch treats a lone `[` literally).
-fn match_class(c: char, pat: &[char]) -> (bool, Option<&[char]>) {
-    let negate = matches!(pat.first(), Some('!') | Some('^'));
-    let mut i = if negate { 1 } else { 0 };
-    let mut matched = false;
-    let mut first = true;
-    while i < pat.len() {
-        if pat[i] == ']' && !first {
-            let ok = if negate { !matched } else { matched };
-            return (ok, Some(&pat[i + 1..]));
-        }
-        first = false;
-        if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
-            if pat[i] <= c && c <= pat[i + 2] {
-                matched = true;
-            }
-            i += 3;
-        } else {
-            if pat[i] == c {
-                matched = true;
-            }
-            i += 1;
-        }
-    }
-    (false, None)
-}
-
 fn extra_model_rows(words: &[String], named: &[String], taken: &[String]) -> Vec<(String, String)> {
     let mut seen: std::collections::BTreeSet<String> = taken.iter().cloned().collect();
     let mut rows = Vec::new();
@@ -583,7 +536,7 @@ fn extra_model_rows(words: &[String], named: &[String], taken: &[String]) -> Vec
             continue;
         };
         let glob = glob.trim();
-        if glob.is_empty() || !named.iter().any(|n| fnmatch_case(n, glob)) {
+        if glob.is_empty() || !named.iter().any(|n| fleetd_infra::glob::fnmatch_case(n, glob)) {
             continue;
         }
         for id in ids.split(',').map(str::trim) {
@@ -840,6 +793,10 @@ fn render(
     if has_alias(&out, "codex") || map_get(&out, "codex-api-key").is_some() {
         let buffering = s.bool("proxy.config_codex_stream_bootstrap_buffering")?;
         set_nested(&mut out, "codex", "stream-bootstrap-buffering", YamlVal::Bool(buffering));
+        if s.bool("proxy.codex_pool_policy_enabled")? {
+            let policy = fleetd_infra::codex_pool_policy::policy_path(global_dir);
+            map_set(&mut out, "codex-pool-policy-path", YamlVal::Str(policy.display().to_string()));
+        }
     }
 
     let retry_families: Vec<String> = s

@@ -190,6 +190,10 @@ mod tests {
         Tasks::open(&dir).with_seat_state(Arc::new(|_| panic!("a rename is not recipient admission")))
     }
 
+    fn native_owner(t: &Tasks, id: &str) -> Option<String> {
+        t.with_record(|r| r.refresh().map(|_| r.get(id).map(|row| owner_of(row).to_owned()))).unwrap()
+    }
+
     fn legacy_row(t: &Tasks) -> Row {
         t.union_rows(&Settings::load(t.root()).unwrap()).unwrap().get("task/1").unwrap().clone()
     }
@@ -203,7 +207,7 @@ mod tests {
         assert_eq!(row["owner"], "new");
         assert_eq!(row["rev"], 4);
         assert_eq!(row["refs"], json!(["claimed:new", "keep"]));
-        assert_eq!(t.owner_of("task/3").unwrap().unwrap(), "old");
+        assert_eq!(native_owner(&t, "task/3").unwrap(), "old");
         undo.rollback(&t).unwrap();
         let restored = t.rows().unwrap().into_iter().find(|r| r["id"] == "task/2").unwrap();
         assert_eq!(restored["owner"], "old");
@@ -212,7 +216,7 @@ mod tests {
             assert_eq!(snapshot["led"], json!({"at":50,"page_at":60}));
             assert_eq!(snapshot["paged"], json!({"at":60}));
         }
-        assert_eq!(t.owner_of("task/4").unwrap().unwrap(), "new");
+        assert_eq!(native_owner(&t, "task/4").unwrap(), "new");
         assert!(!t.root().join(Settings::load(t.root()).unwrap().chat_dir).exists());
         fs::remove_dir_all(t.root()).unwrap();
     }
@@ -225,7 +229,7 @@ mod tests {
         let undo = plan.apply(&t).unwrap();
         assert_eq!(legacy_row(&t)["owner"], "new");
         assert_eq!(legacy_row(&t)["refs"], json!(["claimed:new", "keep"]));
-        assert!(t.owner_of("task/1").unwrap().is_none());
+        assert!(native_owner(&t, "task/1").is_none(), "a routed row is renamed where it lives");
         let st = Settings::load(t.root()).unwrap();
         let paths = crate::union::Paths::of(&st).unwrap();
         t.legacy_amend(&st, &paths.ledger, "task/1", |prev| {
@@ -248,12 +252,12 @@ mod tests {
         let undo = plan_seat_rename(&t, "old", "new").unwrap().apply(&t).unwrap();
         let st = Settings::load(t.root()).unwrap();
         let rec = t.with_record(|r| Ok(r.get("task/2").unwrap().clone())).unwrap();
-        let moved = move_native(&t, &st, &rec, "other", "new", "another move".into(), crate::clock::now()).unwrap().unwrap();
+        let moved = move_native(&t, &st, &rec, "other", "new", Authority::Sweep, "another move".into(), crate::clock::now()).unwrap().unwrap();
         for key in ["told", "led", "paged"] {
             assert!(moved[key].is_null());
         }
         assert!(undo.rollback(&t).unwrap_err().contains("task/2"));
-        assert_eq!(t.owner_of("task/2").unwrap().unwrap(), "other");
+        assert_eq!(native_owner(&t, "task/2").unwrap(), "other");
         assert_eq!(legacy_row(&t)["owner"], "old");
         fs::remove_dir_all(t.root()).unwrap();
     }

@@ -1,5 +1,5 @@
 //! Typed store data model, flat YAML frontmatter parser/serializer, widest-first root merge,
-//! CAS writer (fleetd-infra directory fence + durable replace), and `fleet note` store.
+//! CAS writer (fleetd-infra directory fence + durable replace).
 
 use crate::store_jit::FileSig;
 use crate::time;
@@ -47,7 +47,6 @@ pub const STATUS_RETIRED: &str = "retired";
 pub const STATUS_RETRACTED: &str = "retracted";
 pub const STATUS_DELETE_ELIGIBLE: &str = "delete_eligible";
 pub const STATUS_SUPERSEDED: &str = "superseded";
-pub const STATUS_REJECTED: &str = "rejected";
 
 /// Built-in English generic keywords that alone cannot trigger a specific probe hit.
 pub const ENGLISH_GENERIC_KEYWORDS: [&str; 174] = [
@@ -1815,13 +1814,6 @@ pub fn lock_dir(dir: &Path, fence: Fence) -> Result<LockGuard, WriteError> {
     LockGuard::dir_until(dir, fence.deadline(), fence.poll).map_err(|e| lock_error(dir, e))
 }
 
-pub fn lock_file(path: &Path, fence: Fence) -> Result<LockGuard, WriteError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| WriteError::Io(e.to_string()))?;
-    }
-    LockGuard::exclusive_until(path, fence.deadline(), fence.poll).map_err(|e| lock_error(path, e))
-}
-
 /// Durably replace `target` with `bytes` through fleetd-infra (temp, fsync, rename, parent fsync).
 pub fn publish(target: &Path, bytes: &[u8], fence: Fence) -> Result<(), WriteError> {
     let parent = target
@@ -1891,131 +1883,6 @@ pub fn write_entry_cas(
     };
     let digest = publish_entry(&target, entry, &root, fence)?;
     Ok((target, digest))
-}
-
-// ---------------------------------------------------------------------------
-// `fleet note` store (`set`, `list`, `retire`, `restore`, `rm`)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NoteEntry {
-    pub id: String,
-    pub text: String,
-    pub status: String,
-    pub created_ts: String,
-    pub updated_ts: String,
-    pub until: String,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct NotesDoc {
-    notes: BTreeMap<String, NoteEntry>,
-}
-
-fn notes_path(state_root: &Path) -> PathBuf {
-    state_root.join(".state").join("notes.json")
-}
-
-fn load_notes_doc(state_root: &Path) -> Result<NotesDoc, WriteError> {
-    let path = notes_path(state_root);
-    let bytes = match fleetd_infra::fs::read_regular(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NotesDoc::default()),
-        Err(e) => return Err(WriteError::Io(format!("read {}: {e}", path.display()))),
-    };
-    fleetd_infra::json::decode::<NotesDoc>(&bytes)
-        .map_err(|e| WriteError::Io(format!("corrupt {}: {e}", path.display())))
-}
-
-fn mutate_notes<T>(
-    state_root: &Path,
-    f: impl FnOnce(&mut NotesDoc) -> (bool, T),
-) -> Result<T, WriteError> {
-    let fence = Fence::of(state_root);
-    let path = notes_path(state_root);
-    let _lock = lock_file(&path.with_extension("json.lock"), fence)?;
-    let mut doc = load_notes_doc(state_root)?;
-    let (dirty, out) = f(&mut doc);
-    if dirty {
-        let bytes = fleetd_infra::json::encode(&doc).map_err(|e| WriteError::Io(e.to_string()))?;
-        publish(&path, &bytes, fence)?;
-    }
-    Ok(out)
-}
-
-fn note_set_status(
-    state_root: &Path,
-    id: &str,
-    status: &str,
-    now: f64,
-) -> Result<Option<NoteEntry>, WriteError> {
-    mutate_notes(state_root, |doc| {
-        let Some(note) = doc.notes.get_mut(&slug(id)) else {
-            return (false, None);
-        };
-        note.status = status.to_string();
-        note.updated_ts = time::iso_utc(now).unwrap_or_default();
-        (true, Some(note.clone()))
-    })
-}
-
-pub fn note_set(
-    state_root: &Path,
-    id: &str,
-    text: &str,
-    until: Option<&str>,
-    now: f64,
-) -> Result<NoteEntry, WriteError> {
-    mutate_notes(state_root, |doc| {
-        let ts = time::iso_utc(now).unwrap_or_default();
-        let key = slug(id);
-        let created_ts = doc
-            .notes
-            .get(&key)
-            .map(|n| n.created_ts.clone())
-            .unwrap_or_else(|| ts.clone());
-        let note = NoteEntry {
-            id: key.clone(),
-            text: text.to_string(),
-            status: STATUS_LIVE.to_string(),
-            created_ts,
-            updated_ts: ts,
-            until: until.unwrap_or("").to_string(),
-        };
-        doc.notes.insert(key, note.clone());
-        (true, note)
-    })
-}
-
-pub fn note_list(
-    state_root: &Path,
-    include_retired: bool,
-    now: f64,
-) -> Result<Vec<NoteEntry>, WriteError> {
-    Ok(load_notes_doc(state_root)?
-        .notes
-        .into_values()
-        .filter(|n| include_retired || (n.status == STATUS_LIVE && !is_expired_until(&n.until, now)))
-        .collect())
-}
-
-pub fn note_retire(state_root: &Path, id: &str, now: f64) -> Result<Option<NoteEntry>, WriteError> {
-    note_set_status(state_root, id, STATUS_RETIRED, now)
-}
-
-pub fn note_restore(
-    state_root: &Path,
-    id: &str,
-    now: f64,
-) -> Result<Option<NoteEntry>, WriteError> {
-    note_set_status(state_root, id, STATUS_LIVE, now)
-}
-
-pub fn note_rm(state_root: &Path, id: &str) -> Result<bool, WriteError> {
-    mutate_notes(state_root, |doc| {
-        let removed = doc.notes.remove(&slug(id)).is_some();
-        (removed, removed)
-    })
 }
 
 #[cfg(test)]
@@ -2220,58 +2087,6 @@ mod tests {
         assert!(
             matches!(res_live, Err(WriteError::Io(_))),
             "live symlink must fail with WriteError::Io, got: {res_live:?}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn fail_open_note_set_refuses_corrupt_and_symlink_notes_json() {
-        use std::os::unix::fs::symlink;
-
-        let base = std::env::temp_dir().join(format!(
-            "fleet-store-notes-corrupt-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let state = base.join(".state");
-        fs::create_dir_all(&state).unwrap();
-        let notes_file = state.join("notes.json");
-
-        // 1. Corrupt JSON must return Err(WriteError::Io) and NEVER clobber existing bytes.
-        let corrupt = b"{not valid json";
-        fs::write(&notes_file, corrupt).unwrap();
-        let res = note_set(&base, "new-note", "should not wipe", None, 1_700_000_000.0);
-        assert!(
-            matches!(res, Err(WriteError::Io(_))),
-            "corrupt notes.json must return WriteError::Io, got: {res:?}"
-        );
-        assert!(
-            matches!(note_list(&base, true, 1_700_000_000.0), Err(WriteError::Io(_))),
-            "corrupt notes.json must fail note_list with WriteError::Io"
-        );
-        assert_eq!(
-            fs::read(&notes_file).unwrap(),
-            corrupt,
-            "corrupt notes.json must not be overwritten"
-        );
-
-        // 2. Symlink at notes.json must return Err(WriteError::Io).
-        fs::remove_file(&notes_file).unwrap();
-        assert_eq!(note_list(&base, true, 1_700_000_000.0).unwrap().len(), 0);
-        let outside = base.join("outside-notes.json");
-        fs::write(&outside, b"{\"notes\":{}}\n").unwrap();
-        symlink(&outside, &notes_file).unwrap();
-        let res_sym = note_set(&base, "new-note", "should not follow symlink", None, 1_700_000_000.0);
-        let res_list_sym = note_list(&base, true, 1_700_000_000.0);
-        let _ = fs::remove_dir_all(&base);
-        assert!(
-            matches!(res_sym, Err(WriteError::Io(_))),
-            "symlinked notes.json must return WriteError::Io, got: {res_sym:?}"
-        );
-        assert!(
-            matches!(res_list_sym, Err(WriteError::Io(_))),
-            "symlinked notes.json must fail note_list with WriteError::Io, got: {res_list_sym:?}"
         );
     }
 

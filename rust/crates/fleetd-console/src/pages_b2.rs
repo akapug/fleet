@@ -2,16 +2,20 @@
 
 use crate::backing::PageData;
 use crate::render::esc;
-use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
 
-pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> Option<String> {
+pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &Map<String, Value>, work_default: &str) -> Option<String> {
     match page_key {
         "sensors" => Some(crate::pages_sensors_util::draw_sensors(data, query)),
         "utilization" => Some(crate::pages_sensors_util::draw_utilization(data, query)),
         "roster" | "team" | "seats" | "trace" => Some(crate::pages_people_trace::draw(page_key, data, door, query)),
-        "plan" | "projects" | "pulse" | "quota" => Some(crate::pages_ops_supply::draw(page_key, data, door, query)),
-        "settings" | "signing" | "slice" | "whispers" | "work" => Some(crate::pages_tail::draw(page_key, data, door, query)),
+        // The "Who can take it" tab reads its own source, so it stands when the task list does not.
+        "work" if data.state != "unknown" || data.facts.contains_key("plan") => Some(crate::work_page::draw(data, door, query, work_default)),
+        "capacity" if data.state != "unknown" => Some(crate::capacity_page::draw(data, door, query)),
+        "work" => Some(crate::look_supply::unread_page(page_key, "/work", data, query)),
+        "capacity" => Some(crate::look_supply::unread_page(page_key, "/capacity", data, query)),
+        "projects" | "pulse" => Some(crate::pages_ops_supply::draw(page_key, data, door, query)),
+        "settings" | "slice" | "whispers" => Some(crate::pages_tail::draw(page_key, data, door, query)),
         _ => None,
     }
 }
@@ -20,8 +24,9 @@ pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &
 pub(crate) const READS_ONLY: &str = "This page only reads until you sign in: press Sign in on this device where a page shows it, or run <code>fleet door</code> on the computer fleet runs on.";
 
 /// A write control: a link onto the owner door's own origin, or nothing when the reader has no door.
-pub(crate) fn door_link(door: Option<&str>, path: &str, label: &str) -> String {
-    door.map_or_else(String::new, |d| format!(r#" <a class="pill" href="{}">{}</a>"#, esc(&format!("{d}{path}")), esc(label)))
+/// The link that opens one of the owner's forms (crate::owner_forms), where he may press it.
+pub(crate) fn form_link(door: Option<&str>, key: &str, value: &str, label: &str) -> String {
+    door.map_or_else(String::new, |_| format!(r#" <a class="pill" href="{}">{}</a>"#, esc(&crate::owner_forms::href(key, value)), esc(label)))
 }
 
 pub(crate) fn qenc(s: &str) -> String {
@@ -41,7 +46,7 @@ pub(crate) fn same_cli(cmds: &[&str]) -> String {
     format!(r#"<p class="same cli">Same facts from the CLI: {}</p>"#, cmds.iter().map(|c| format!("<code>{}</code>", esc(c))).collect::<Vec<_>>().join(", "))
 }
 
-pub(crate) fn now_epoch() -> f64 { UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64) }
+pub(crate) use fleetd_infra::time::now_epoch;
 
 /// The Nodes queue count as the pages draw it: fab's count when the queue read ("38 queued"), "queued unknown" when
 /// it did not, and the scope said when the count is only the readable rows (an older fab with no placement counts). A
@@ -82,6 +87,15 @@ pub(crate) fn val_str(v: &Value) -> String {
     }
 }
 
+pub(crate) fn kept_query(query: &Map<String, Value>, drop: &[&str]) -> String {
+    let mut parts: Vec<String> = query.iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "tab" | "format") && !drop.contains(&k.as_str()))
+        .filter_map(|(k, v)| { let s = val_str(v); (!s.is_empty()).then(|| format!("{}={}", qenc(k), qenc(&s))) })
+        .collect();
+    parts.sort();
+    parts.join("&")
+}
+
 pub(crate) fn row_window<'a, T>(rows: &'a [T], query: &Map<String, Value>, key: &str, path: &str, size: usize) -> (&'a [T], String) {
     if rows.len() <= size || size == 0 { return (rows, String::new()); }
     let last_p = (rows.len() - 1) / size;
@@ -94,7 +108,7 @@ pub(crate) fn row_window<'a, T>(rows: &'a [T], query: &Map<String, Value>, key: 
         qs.push(format!("{}={n}", qenc(key)));
         Some(format!(r#"<a href="{}?{}">{lbl}</a>"#, esc(path), esc(&qs.join("&"))))
     }).collect();
-    (&rows[start..end], format!(r#"<p class="notice">Rows {}-{end} of {}. {}</p>"#, start + 1, rows.len(), links.join(" | ")))
+    (&rows[start..end], format!(r#"<p class="sub pager">Rows {}-{end} of {}. {}</p>"#, start + 1, rows.len(), links.join(" | ")))
 }
 
 #[cfg(test)]

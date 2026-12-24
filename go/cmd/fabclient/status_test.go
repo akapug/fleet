@@ -23,7 +23,8 @@ func TestStatusWaitsAsksTheWindowAndPrintsTheSummary(t *testing.T) {
 			"rows": []any{
 				map[string]any{"job_id": "job_aaaaaaaaaaaaaaaaaaaaaaaa", "priority": "p0", "kind": "TEST", "state": "SUCCEEDED",
 					"node": "n001", "submitted_at": 1796746000.0, "admitted_at": 1796746003.0, "started_at": 1796746014.0,
-					"finished_at": 1796746100.0, "wait_s": 14.0, "submitted_by": "fleet/neon"},
+					"finished_at": 1796746100.0, "wait_s": 14.0, "submitted_by": "prn_bacbcf9eae8e0cf7fa5a1c46",
+					"serves": map[string]any{"seat": "fleet", "lane": "neon"}},
 				map[string]any{"job_id": "job_bbbbbbbbbbbbbbbbbbbbbbbb", "priority": "normal", "kind": nil, "state": "ACCEPTED",
 					"node": nil, "submitted_at": 1796748000.0, "admitted_at": nil, "started_at": nil, "finished_at": nil,
 					"wait_s": nil, "submitted_by": "fleet/other"},
@@ -49,7 +50,7 @@ func TestStatusWaitsAsksTheWindowAndPrintsTheSummary(t *testing.T) {
 		"p0         jobs=1 started=1 p50=14s p95=14s max=14s unstarted=0",
 		"normal     jobs=1 started=0 p50=- p95=- max=- unstarted=1 (oldest 1101s)",
 		"job_aaaaaaaaaaaaaaaaaaaaaaaa p0         TEST  SUCCEEDED n001     submitted=",
-		"wait=14s fleet/neon",
+		"wait=14s serves=fleet/neon",
 		"job_bbbbbbbbbbbbbbbbbbbbbbbb normal     -     ACCEPTED  -        submitted=",
 	} {
 		if !strings.Contains(out, want) {
@@ -70,6 +71,22 @@ func TestStatusWaitsAsksTheWindowAndPrintsTheSummary(t *testing.T) {
 	var doc map[string]any
 	if err := json.Unmarshal([]byte(out), &doc); err != nil || doc["scope"] != "all" || doc["waits"] == nil {
 		t.Fatalf("json doc %v (%v): %s", doc, err, out)
+	}
+}
+
+func TestStatusWaitsSaysTheWindowIsCut(t *testing.T) {
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	startFakeServer(t, rootDir, "demo", "repo", func(c net.Conn, req map[string]any) (map[string]any, bool) {
+		return map[string]any{"ok": true, "now": 1797969380.5, "scope": "all", "waits": map[string]any{
+			"since": 1797882980, "until": 1797969380, "window_s": 86400, "held_since": 1797918980.25, "rows": []any{}, "summary": map[string]any{},
+		}}, true
+	})
+	want := "fab status --waits: cut: fabd's record lists finished jobs submitted since 2026-12-22T05:56:21Z, and this window starts at 2026-12-21T19:56:20Z\n"
+	for _, more := range [][]string{nil, {"--json"}} {
+		code, out, errout := captureRun(append([]string{"status", "--waits", "--window-min", "1440", "--client-root", rootDir}, more...))
+		if code != 0 || errout != want {
+			t.Fatalf("%v: code=%d out=%q err=%q", more, code, out, errout)
+		}
 	}
 }
 

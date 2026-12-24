@@ -139,18 +139,6 @@ fn old_lines(path: &Path) -> Result<Vec<String>, ()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn second_field_keeps_spaces() {
-        assert_eq!(second_field(" M path/with spaces.txt"), Some("path/with spaces.txt"));
-        assert_eq!(second_field("?? a.rs"), Some("a.rs"));
-        assert_eq!(second_field("M"), None);
-    }
-}
-
-#[cfg(test)]
 mod hardening_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

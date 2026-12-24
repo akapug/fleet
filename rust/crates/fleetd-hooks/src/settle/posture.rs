@@ -36,7 +36,7 @@ pub(crate) fn chat_dir(global_dir: &Path, bound: Option<&Path>, env: &BTreeMap<S
     if let Some(bound) = bound {
         return bound.to_path_buf();
     }
-    global_dir.join("chat")
+    fleetd_chat::store::resolve_store_paths(global_dir, None).0
 }
 
 /// `away.marker_path()`: `<chat_dir>/owner-away`. `Err` is Python's `MarkerUnresolvable` — the

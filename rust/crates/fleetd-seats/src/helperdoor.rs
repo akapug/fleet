@@ -1,0 +1,919 @@
+//! 1. ASKED ([`open`]): from the ask on, a new helper of the seat is refused with the reason and the end time
+//!    ([`refusal`], the hooks' spawn gate).
+//! 2. LISTED ([`living`]) from Claude Code's own files, never from the seat's word: `agent-<id>.meta.json` is on disk from a
+//!    helper's start, outlives a SIGKILL, and says `finished` once it ended by itself (taken back when a message continues
+//!    it). So a crash without the door leaves the same list. Its transcript gives the brief, the folder and lane it works
+//!    in, its last act, the call it was inside and the last fab job it named.
+//! 3. WAITED FOR, at most `seats.restart_helpers_wait_s`, for those that end by themselves ([`step`]).
+//! 4. TOLD at their next tool call to commit and leave a two-line note ([`tell`]), within
+//!    `seats.restart_helpers_cut_s`; then the process ends, and what still ran is cut with it.
+//! 5. CONTINUED: the seat's first turn carries one list with the exact calls ([`first_turn`]). A message to a cut helper's
+//!    own id continues it with its context after a resume, from another home, folder or model too: measured on Claude Code
+//!    2.1.357 and held by scripts/helper-resume-toy, which turns red on the version that changes it.
+//!    UNKNOWN IS NEVER NOBODY: what does not read (a folder, a meta file, a transcript) is named in the record's `unread` and
+//!    holds the restart; its running time cuts helpers that are known and no others. Only `--now` by the owner or the seat's
+//!    lead goes past it, and the record names who did.
+//! 6. COUNTED from the transcripts after the restart ([`count`]): before = finished + continued + restarted, lost 0. The count
+//!    stands in the seat's relaunch log and in `fleet seat where`.
+//!
+//! One record per seat, `<seat>.helpers.json` beside its relaunch queue; at rest there is none and nothing is read.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use fleetd_infra::transcript::{in_folder, open_own};
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub const WAIT_S: &str = "seats.restart_helpers_wait_s";
+pub const CUT_S: &str = "seats.restart_helpers_cut_s";
+pub const BACK_S: &str = "seats.restart_helpers_back_s";
+/// Who fleet's own move of a seat off a walled account is by (fleetd-front `AUTOSWITCH_BY`): it goes past a count that does
+/// not read, as the wall has stopped that seat's helpers already.
+pub const WALL_SWITCH: &str = "fleet-autoswitch";
+/// The record's file under the seat records directory: `<seat>.helpers.json`.
+pub const FILE: &str = fleetd_infra::seat_name::HELPERS_FILE;
+/// What one look reads of a helper's transcript end: its last acts. A record is one line of any length (a tool's result), so
+/// an end that holds no whole one is read further back, to [`TAIL_MAX`]; past that the transcript did not read.
+const TAIL_BYTES: u64 = 256 * 1024;
+const TAIL_MAX: u64 = 64 * 1024 * 1024;
+/// What one look reads of its start: the brief is its first message.
+const HEAD_BYTES: u64 = 256 * 1024;
+const BRIEF_MAX: usize = 60_000;
+/// The tools a helper is started with (fleetd-hooks holds::DELEGATION_TOOLS).
+const SPAWNS: [&str; 3] = ["Agent", "Task", "Workflow"];
+
+/// The door's three bounds, in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Knobs { pub wait_s: f64, pub cut_s: f64, pub back_s: f64 }
+
+impl Knobs {
+    pub fn read(settings: &dyn crate::host::Settings) -> Knobs { Knobs::of(&|key| settings.number(key).ok()) }
+
+    pub fn of(setting: &dyn Fn(&str) -> Option<f64>) -> Knobs {
+        let number = |key: &str, or: f64| setting(key).filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(or);
+        Knobs { wait_s: number(WAIT_S, 900.0), cut_s: number(CUT_S, 120.0), back_s: number(BACK_S, 1800.0) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    /// Asked: no new helpers, and those that run may end by themselves until `until`.
+    Wait,
+    /// Each that still runs is told to commit and note where it is, until `until`.
+    Cut,
+    /// The process ended: the list is final.
+    Stopped,
+    /// The new process is proven: who came back is counted until `until`.
+    Started,
+    /// Counted.
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fate {
+    Running, Finished, Cut, Continued, Restarted, Lost,
+    /// Not seen back, but the files that would show it did not read.
+    Unread,
+}
+
+/// One helper, as Claude Code's own files name it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Helper {
+    pub id: String,
+    pub what: String,
+    pub kind: String,
+    pub model: String,
+    /// The helper that started it, for one a helper started.
+    pub parent: Option<String>,
+    pub brief: String,
+    pub folder: Option<String>,
+    pub lane: Option<String>,
+    /// Its last tool call, and whether that call had no answer yet.
+    pub last_act: Option<String>,
+    pub inside: bool,
+    /// The last fab job its last acts name. It runs on its node whatever happens to the helper; the door never cancels it.
+    pub job: Option<String>,
+    /// Its last words.
+    pub note: Option<String>,
+    pub told_at: Option<f64>,
+    pub fate: Fate,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Door {
+    pub seat: String,
+    pub session: String,
+    pub by: String,
+    pub phase: Phase,
+    pub asked_at: f64,
+    /// The end of the phase it is in; of a stopped one, when it was stopped.
+    pub until: f64,
+    /// When the process that is being ended started: a helper that wrote nothing since is an earlier process's.
+    pub since: f64,
+    pub started_at: Option<f64>,
+    /// Background work beside its helpers that held the restart (a shell), in the words it was read in.
+    pub work: Option<String>,
+    /// When a node's drain, which has no queue, last asked.
+    #[serde(default)]
+    pub drain_at: Option<f64>,
+    /// What the last look could not read of its helpers' files: each may hide one that runs.
+    #[serde(default)]
+    pub unread: Vec<String>,
+    pub helpers: Vec<Helper>,
+}
+
+impl Door {
+    /// A restart of the seat asked at `now`, taking over from `was` the helpers an earlier restart cut that never came back.
+    fn asked(was: Option<Door>, seat: &str, session: &str, by: &str, since: f64, now: f64) -> Door {
+        let helpers = was.into_iter().filter(|d| matches!(d.phase, Phase::Stopped | Phase::Started)).flat_map(|d| d.helpers).filter(|h| h.fate == Fate::Cut).collect();
+        Door { seat: seat.to_owned(), session: session.to_owned(), by: by.to_owned(), phase: Phase::Cut, asked_at: now, until: now, since, started_at: None, work: None, drain_at: None, unread: Vec::new(), helpers }
+    }
+    /// Whether it has anything to say: helpers, or a count that did not read.
+    pub fn speaks(&self) -> bool { !self.helpers.is_empty() || !self.unread.is_empty() }
+    /// Whether it is of the process now on `session`, whose helpers stand in `dirs` ([`folders`]): a compaction or a fold in
+    /// place moves a process to another session, and the one it left is named beside it.
+    fn of(&self, session: &str, dirs: &[PathBuf]) -> bool {
+        self.session == session || dirs.iter().any(|d| d.parent().and_then(Path::file_name).is_some_and(|left| left == self.session.as_str()))
+    }
+    pub fn coming(&self) -> bool { matches!(self.phase, Phase::Wait | Phase::Cut) }
+    /// Whether the ask still stands: a relaunch that was dropped or refused has no queue and holds nothing.
+    fn stands(&self, records_dir: &Path, now: f64) -> bool {
+        self.coming() && (self.drain_at.is_some_and(|at| now - at <= DRAIN_ASK_S) || crate::relaunchqueue::promised(records_dir, &self.seat))
+    }
+}
+
+/// Who asks for a restart, and how.
+#[derive(Clone, Copy, Debug)]
+pub struct Ask<'a> {
+    pub by: &'a str,
+    /// The background commands the seat's end would stop.
+    pub work: Option<&'a str>,
+    /// No wait is asked for.
+    pub at_once: bool,
+    /// A node's drain, which has no queue: it asks again at each of its own looks (crate::nodedrain).
+    pub drain: bool,
+}
+
+/// How long a drain's ask stands without being asked again; its look comes every bones.seat_wake.look_s.
+const DRAIN_ASK_S: f64 = 600.0;
+
+/// What the seat's restart may do now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Waits(String),
+    Due,
+    /// The time is up, and whether another helper runs is UNKNOWN: the restart stays asked.
+    Unread(String),
+}
+
+// -- the record ----------------------------------------------------------------------------------------------------
+
+pub fn path(records_dir: &Path, seat: &str) -> PathBuf { records_dir.join(format!("{seat}{FILE}")) }
+
+/// The seat's record; None when it has none or it does not read as one of that seat's.
+pub fn read(records_dir: &Path, seat: &str) -> Option<Door> {
+    if !crate::record::valid_name(seat) { return None; }
+    let bytes = fleetd_infra::fs::read_regular(&path(records_dir, seat)).ok()?;
+    serde_json::from_slice::<Door>(&bytes).ok().filter(|d| d.seat == seat)
+}
+
+/// Change the seat's record under its lock: `f` is given what stands and answers what shall stand.
+// writes: fleet's own
+fn change<T>(records_dir: &Path, seat: &str, f: impl FnOnce(Option<Door>) -> (Option<Door>, T)) -> Result<T, String> {
+    if !crate::record::valid_name(seat) { return Err(format!("{seat:?} is not a valid seat name")); }
+    crate::home::create_private_dir(records_dir).map_err(|e| e.to_string())?;
+    let at = path(records_dir, seat);
+    let lock = records_dir.join(format!("{seat}{FILE}.lock"));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let _held = fleetd_infra::fs::LockGuard::exclusive_until(&lock, end, std::time::Duration::from_millis(10)).map_err(|e| format!("{seat}'s helper list lock: {e}"))?;
+    let was = read(records_dir, seat);
+    let (now, said) = f(was.clone());
+    match now {
+        now if now == was => {}
+        Some(door) => crate::wake::write_atomic_json(&at, &serde_json::to_value(&door).map_err(|e| e.to_string())?)?,
+        None => std::fs::remove_file(&at).map_err(|e| format!("{}: {e}", at.display()))?,
+    }
+    Ok(said)
+}
+
+// -- the list ------------------------------------------------------------------------------------------------------
+
+/// The folder Claude Code keeps the helpers of `session` in, beside the newest transcript of it under the record's homes.
+pub fn helpers_dir(record: &serde_json::Map<String, Value>, session: &str) -> Option<PathBuf> {
+    let seconds = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    ["config_home", "launched_home", "rehomed_from"].iter()
+        .filter_map(|k| record.get(*k).and_then(Value::as_str).filter(|h| !h.is_empty()))
+        .filter_map(|home| crate::facts::newest_transcript(home, session))
+        .max_by_key(|p| seconds(p))
+        .map(|p| fleetd_infra::transcript::plain_name(&p).with_extension("").join("subagents"))
+}
+
+/// The folders the helpers of a process on `session` stand in: that session's own, then the one the process left in place
+/// (a fold, a /clear): the record's session when it is another, else its `session_prev` when it was left since `since`.
+pub fn folders(record: &serde_json::Map<String, Value>, session: &str, since: f64) -> Option<Vec<PathBuf>> {
+    let word = |key: &str| record.get(key).and_then(Value::as_str).filter(|s| !s.is_empty() && *s != session);
+    let left = record.get("session_prev_at").and_then(Value::as_f64).is_some_and(|at| at >= since);
+    let mut dirs = vec![helpers_dir(record, session)?];
+    dirs.extend([word("session"), word("session_prev").filter(|_| left)].into_iter().flatten().filter_map(|s| helpers_dir(record, s)));
+    Some(dirs)
+}
+
+fn epoch(record: &Value) -> Option<f64> {
+    fleetd_infra::time::UtcTimestamp::parse_iso_utc(record.get("timestamp")?.as_str()?).map(|t| t.as_unix_f64())
+}
+
+fn blocks(record: &Value) -> Vec<&Value> {
+    record.pointer("/message/content").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default()
+}
+
+/// The words a person or a parent wrote in a user record, with no tool results.
+fn said(record: &Value) -> String {
+    if let Some(text) = record.pointer("/message/content").and_then(Value::as_str) { return text.to_owned(); }
+    blocks(record).into_iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n")
+}
+
+/// The whole records of one end of `path`: its first `HEAD_BYTES`, or its last `tail` bytes, and whether that was all of
+/// it. A torn line is skipped.
+fn records(path: &Path, tail: Option<u64>) -> io::Result<(Vec<Value>, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = open_own(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")); }
+    let most = tail.unwrap_or(HEAD_BYTES);
+    file.seek(SeekFrom::Start(tail.map_or(0, |t| meta.len().saturating_sub(t))))?;
+    let mut bytes = Vec::new();
+    file.take(most).read_to_end(&mut bytes)?;
+    Ok((bytes.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect(), meta.len() <= most))
+}
+
+/// The first records of `path`: its brief is among them.
+fn first_records(path: &Path) -> io::Result<Vec<Value>> { records(path, None).map(|(found, _)| found) }
+
+/// The last records of `path`, a whole dated one among them unless it holds none at all.
+fn last_records(path: &Path) -> io::Result<Vec<Value>> {
+    let mut size = TAIL_BYTES;
+    loop {
+        let (found, whole) = records(path, Some(size))?;
+        if whole || found.iter().any(|r| epoch(r).is_some()) { return Ok(found); }
+        if size >= TAIL_MAX { return Err(io::Error::new(io::ErrorKind::InvalidData, format!("its last {TAIL_MAX} bytes hold no whole record"))); }
+        size *= 4;
+    }
+}
+
+/// The helpers' meta files under `dir`, None for one that does not read. A folder that is not there holds none; one that
+/// does not read, and each such file, is named in `unread` by whoever cannot do without it.
+fn metas(dir: &Path, unread: &mut Vec<String>) -> Vec<(String, Option<Value>)> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(why) => {
+            if why.kind() != io::ErrorKind::NotFound { unread.push(format!("{} ({why})", dir.display())); }
+            return Vec::new();
+        }
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = match entry { Ok(entry) => entry, Err(why) => { unread.push(format!("{} ({why})", dir.display())); continue } };
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|n| n.strip_prefix("agent-")?.strip_suffix(".meta.json")) else { continue };
+        match fleetd_infra::fs::read_regular(&entry.path()) {
+            Err(why) if why.kind() == io::ErrorKind::NotFound => {}
+            read => found.push((id.to_owned(), read.ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()))),
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+fn finished(meta: &Value) -> bool { meta.get("finished").and_then(Value::as_bool) == Some(true) }
+
+/// The git worktree the path stands in, and its branch, read from its own `.git` and HEAD.
+fn worktree(path: &str) -> Option<(String, Option<String>)> {
+    let root = Path::new(path).ancestors().take(24).find(|p| p.join(".git").exists())?;
+    let git = root.join(".git");
+    let dir = if git.is_dir() { git } else {
+        PathBuf::from(String::from_utf8_lossy(&fleetd_infra::fs::read_regular(&git).ok()?).trim().strip_prefix("gitdir:")?.trim())
+    };
+    let head = fleetd_infra::fs::read_regular(&dir.join("HEAD")).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    Some((root.to_string_lossy().into_owned(), head.and_then(|h| h.trim().strip_prefix("ref: refs/heads/").map(str::to_owned))))
+}
+
+/// The absolute paths `text` names, last first.
+fn paths_in(text: &str) -> Vec<&str> {
+    let mut found: Vec<&str> = text.split(|c: char| !(c.is_ascii_alphanumeric() || "/._-+@".contains(c))).filter(|w| w.len() > 1 && w.starts_with('/')).collect();
+    found.reverse();
+    found
+}
+
+fn job_in(text: &str) -> Option<String> {
+    text.rmatch_indices("job_").find_map(|(at, _)| {
+        let id: String = text[at + 4..].chars().take_while(char::is_ascii_hexdigit).collect();
+        (id.len() >= 12).then(|| format!("job_{id}"))
+    })
+}
+
+/// A tool call in one line: its command, its file, else its input.
+fn act(call: &Value) -> String {
+    let name = call.get("name").and_then(Value::as_str).unwrap_or("a tool");
+    let given = call.get("input").cloned().unwrap_or_default();
+    let what = ["command", "file_path", "code", "description", "prompt"].iter().find_map(|k| given.get(*k).and_then(Value::as_str).map(str::to_owned)).unwrap_or_else(|| given.to_string());
+    format!("{name}: {}", crate::pytext::clip(&what.split_whitespace().collect::<Vec<_>>().join(" "), 200))
+}
+
+fn helper(parts: &[PathBuf], id: &str, meta: &Value) -> Helper {
+    let word = |key: &str| meta.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let brief = parts.first().and_then(|p| first_records(p).ok()).unwrap_or_default().iter().find(|r| r.get("type").and_then(Value::as_str) == Some("user")).map(said).unwrap_or_default();
+    let last: Vec<Value> = parts.iter().filter_map(|p| last_records(p).ok()).flatten().collect();
+    let answered: BTreeSet<&str> = last.iter().flat_map(blocks).filter_map(|b| b.get("tool_use_id").and_then(Value::as_str)).collect();
+    let calls: Vec<&Value> = last.iter().flat_map(blocks).filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use")).collect();
+    let inside = calls.last().is_some_and(|c| c.get("id").and_then(Value::as_str).is_some_and(|i| !answered.contains(i)));
+    let cwd = last.iter().rev().find_map(|r| r.get("cwd").and_then(Value::as_str)).map(str::to_owned);
+    let home = cwd.as_deref().and_then(worktree);
+    // Where it works: its own isolated tree, else the last tree its calls name that is not the seat's own.
+    let own = word("worktreePath").and_then(|p| worktree(&p)).or_else(|| {
+        let mut seen = BTreeSet::new();
+        calls.iter().rev().find_map(|c| {
+            let given = c.get("input").map(Value::to_string).unwrap_or_default();
+            paths_in(&given).into_iter().filter(|p| seen.insert((*p).to_owned())).take(40).find_map(|p| worktree(p).filter(|w| home.as_ref().is_none_or(|h| h.0 != w.0)))
+        })
+    }).or(home);
+    let note = last.iter().rev().filter(|r| r.get("type").and_then(Value::as_str) == Some("assistant")).map(said).find(|t| !t.trim().is_empty());
+    Helper {
+        id: id.to_owned(),
+        what: word("description").unwrap_or_else(|| "a helper".to_owned()),
+        kind: word("agentType").unwrap_or_else(|| "general-purpose".to_owned()),
+        model: word("model").unwrap_or_default(),
+        parent: word("parentAgentId"),
+        brief: brief.chars().take(BRIEF_MAX).collect(),
+        folder: own.as_ref().map(|(root, _)| root.clone()).or(cwd),
+        lane: own.and_then(|(_, lane)| lane),
+        last_act: calls.last().map(|c| act(c)),
+        inside,
+        job: calls.iter().rev().take(20).find_map(|c| job_in(&c.get("input").map(Value::to_string).unwrap_or_default())),
+        note: note.map(|t| crate::pytext::clip(t.trim(), 400)),
+        told_at: None,
+        fate: Fate::Running,
+    }
+}
+
+/// THE ONE READER of the helpers of a session that have not ended: each `agent-<id>.meta.json` under `dir` not marked
+/// finished whose transcript was written since `since`. It reads the same whether their process runs, was ended or died.
+/// `dirs`: the session's own folder, then that of a session this process left in place, whose helpers run on there
+/// ([`folders`]); a helper that stands in both is read in the first. One that has written nothing yet is dated by its meta.
+/// One whose last record is an interruption was stopped by a person or its parent; the harness leaves its meta unfinished.
+pub fn living(dirs: &[PathBuf], since: f64) -> Reading {
+    let mut seen = BTreeSet::new();
+    let mut found = Reading::default();
+    for dir in dirs {
+        for (id, meta) in metas(dir, &mut found.unread) {
+            if !seen.insert(id.clone()) || meta.as_ref().is_some_and(finished) { continue; }
+            let parts = parts(dirs, &id);
+            let file = dir.join(format!("agent-{id}.meta.json"));
+            let written = match parts.iter().map(|p| tail_of(p)).collect::<io::Result<Vec<_>>>() {
+                Ok(all) if interrupted(&all) => continue,
+                Ok(all) => all.iter().flatten().filter_map(epoch).reduce(f64::max),
+                Err(why) => { found.unread.push(format!("the transcript of {id} ({why})")); continue }
+            };
+            let at = written.or_else(|| {
+                let made = std::fs::metadata(&file).and_then(|m| m.modified()).ok()?;
+                made.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64())
+            });
+            // An earlier process's, and counted then.
+            if at.is_some_and(|at| at < since) { continue; }
+            match meta {
+                Some(meta) => found.helpers.push(helper(&parts, &id, &meta)),
+                None => found.unread.push(file.display().to_string()),
+            }
+        }
+    }
+    found
+}
+
+/// What one look found: the helpers known to run, and what did not read and so may hide one more.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reading { pub helpers: Vec<Helper>, pub unread: Vec<String> }
+
+impl Reading {
+    /// Why it cannot say who runs, in the words every reader of a seat's background work holds on (crate::relaunchqueue).
+    pub fn unknown(&self) -> Option<String> { unknown(&self.unread) }
+}
+
+fn unknown(unread: &[String]) -> Option<String> {
+    (!unread.is_empty()).then(|| format!("{}: its helpers' files did not read: {}", crate::relaunchqueue::UNKNOWN, crate::pytext::clip(&unread.join("; "), 400)))
+}
+
+/// The helper's transcript, oldest part first: after a fold in place it stands in two ([`carry`]). A part that
+/// cannot be looked at is named, so that reading it says why. A session made from another one can hold a helper's
+/// meta alone: then it is the newest copy under the project's other sessions. Each is named as a plain file, also
+/// one a cold-file cleaner has packed: every read here opens it by [`open_own`].
+fn parts(dirs: &[PathBuf], id: &str) -> Vec<PathBuf> {
+    let (own, leaf) = (format!("agent-{id}"), format!("agent-{id}.jsonl"));
+    let held = |dir: &Path| in_folder(dir, &own).is_some();
+    let here: Vec<PathBuf> = dirs.iter().rev().filter(|dir| dir.join(&leaf).try_exists().unwrap_or(true) || held(dir)).map(|dir| dir.join(&leaf)).collect();
+    if !here.is_empty() { return here; }
+    let project = dirs.first().and_then(|own| own.parent()?.parent());
+    let others = project.and_then(|p| std::fs::read_dir(p).ok()).into_iter().flatten().flatten().map(|e| e.path());
+    let a_session = |folder: &PathBuf| folder.parent().zip(folder.file_name().and_then(|n| n.to_str())).is_some_and(|(project, name)| in_folder(project, name).is_some());
+    others.filter(a_session).map(|session| session.join("subagents")).filter(|dir| held(dir)).map(|dir| dir.join(&leaf)).max_by(|a, b| wrote(a).ok().flatten().unwrap_or(0.0).total_cmp(&wrote(b).ok().flatten().unwrap_or(0.0))).into_iter().collect()
+}
+
+/// The text the harness writes as the last user record of a helper that was stopped, where the subagent census reads it too
+/// (fleetd-planner census.rs, `subagent_cap.interrupt_marker`). The end of its process writes none (scripts/helper-resume-toy).
+const INTERRUPTED: &str = "[Request interrupted by user";
+
+fn interrupted(parts: &[Vec<Value>]) -> bool {
+    let spoke = |r: &&Value| matches!(r.get("type").and_then(Value::as_str), Some("user" | "assistant"));
+    parts.iter().flatten().rev().find(spoke).is_some_and(|r| r.get("type").and_then(Value::as_str) == Some("user") && said(r).trim_start().starts_with(INTERRUPTED))
+}
+
+/// A FOLD MOVES THE SEAT, NOT ITS HELPERS: `/resume` onto another session leaves a running helper's meta and what
+/// it wrote until then under the session that began it, and what it writes from then on goes under the new one,
+/// with no meta; a process resumed there answers "No transcript found for agent ID". With its meta and both parts
+/// in one file beside the new session it is continued. So each one still open is joined there before the next
+/// process starts. The folder it leaves is not written.
+// writes: <the agent's claude home>/projects/*/<its session>/subagents, its own cut helpers only; asked fleet seat relaunch
+fn carry(dirs: &[PathBuf], since: f64) -> std::io::Result<()> {
+    let Some((own, left)) = dirs.split_first() else { return Ok(()) };
+    for h in living(dirs, since).helpers {
+        let meta = own.join(format!("agent-{}.meta.json", h.id));
+        let whole = own.join(format!("agent-{}.jsonl", h.id));
+        let parts = parts(dirs, &h.id);
+        std::fs::create_dir_all(own)?;
+        // Its own folder's transcript is whole when it begins as the oldest part does: never left, copied whole, or joined
+        // already. Its meta there proves nothing: a session made from another one can hold the metas alone.
+        let oldest = parts.first().map(|p| first_line(p)).transpose()?;
+        if oldest.is_some() && !(whole.is_file() && Some(first_line(&whole)?) == oldest) {
+            let joined = own.join(format!(".agent-{}.joining", h.id));
+            let mut out = std::fs::File::create(&joined)?;
+            for part in parts {
+                let mut from = open_own(&part)?;
+                std::io::copy(&mut from, &mut out)?;
+            }
+            std::fs::rename(&joined, &whole)?;
+        }
+        if meta.exists() { continue; }
+        if let Some(from) = left.iter().filter_map(|d| Some(d.join(meta.file_name()?))).find(|p| p.exists()) { std::fs::copy(from, &meta)?; }
+    }
+    Ok(())
+}
+
+/// What [`bring`] did: the files it brought, their bytes, and what it left out and why.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Brought { pub files: Vec<String>, pub bytes: u64, pub left: Vec<String> }
+
+/// A session's helper folder, itself and the session's own folder no link: (its project's folder, the session, whether it is there).
+fn own_folder(dir: &Path) -> io::Result<(PathBuf, String, bool)> {
+    let refuse = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("{} {why}", dir.display()));
+    if dir.file_name().is_none_or(|n| n != "subagents") { return Err(refuse("is no helper folder")); }
+    let session = dir.parent().ok_or_else(|| refuse("has no session"))?;
+    let id = session.file_name().and_then(|n| n.to_str()).filter(|id| fleetd_infra::transcript::session_id(id)).ok_or_else(|| refuse("names no session"))?;
+    let stands = |at: &Path| match std::fs::symlink_metadata(at) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(refuse("is a link or no folder")),
+        Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(why) => Err(why),
+    };
+    Ok((std::fs::canonicalize(session.parent().ok_or_else(|| refuse("has no project"))?)?, id.to_owned(), stands(session)? && stands(dir)?))
+}
+
+/// The helper files in `dir` by the plain name Claude Code gives them: `agent-<id>.jsonl`, one a cold-file cleaner packed too,
+/// and `agent-<id>.meta.json`.
+fn helper_files(dir: &Path) -> io::Result<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let plain = name.strip_suffix(".zst").filter(|n| n.ends_with(".jsonl")).unwrap_or(name);
+        let id = plain.strip_prefix("agent-").and_then(|n| n.strip_suffix(".jsonl").or_else(|| n.strip_suffix(".meta.json")));
+        if id.is_some_and(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) { found.insert(plain.to_owned()); }
+    }
+    Ok(found)
+}
+
+fn stands_in(dir: &Path, name: &str) -> bool {
+    std::fs::symlink_metadata(dir.join(name)).is_ok() || name.strip_suffix(".jsonl").is_some_and(|stem| in_folder(dir, stem).is_some())
+}
+
+/// Whether Claude Code has ended its own copy of `old`'s helpers into `new`: every meta file came along, and it
+/// writes those of the oldest helpers last.
+pub fn copy_ended(old: &Path, new: &Path) -> bool {
+    helper_files(old).is_ok_and(|names| names.iter().filter(|n| n.ends_with(".meta.json")).all(|n| stands_in(new, n)))
+}
+
+/// A COPIED SESSION LEAVES MOST OF ITS HELPERS BEHIND: Claude Code takes every helper's meta along and of the
+/// transcripts only what fits in about 50 MiB, newest first, so 19 of 24 stayed, and a message to one whose meta
+/// came and whose transcript did not answers "No transcript found for agent ID". The caller proved that `new`'s
+/// session was copied from `old`'s. What `new` lacks is brought beside it: whole regular files, between two
+/// sessions of one project folder, no link followed, never over a name that is there. `old` is only read.
+// writes: <the agent's claude home>/projects/*/<its session>/subagents, helper files of the session it was copied from that are not there yet; named autoswitch.account_copy_auto_send
+pub fn bring(old: &Path, new: &Path) -> io::Result<Brought> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let ((project, from, there), (beside, to, made)) = (own_folder(old)?, own_folder(new)?);
+    if project != beside || from == to {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "they are not two sessions of one project folder"));
+    }
+    let mut done = Brought::default();
+    if !there { return Ok(done); }
+    if !made { std::fs::create_dir_all(new)?; }
+    for name in helper_files(old)? {
+        if stands_in(new, &name) { continue; }
+        let part = new.join(format!(".{name}.bringing"));
+        let one = || -> io::Result<Option<u64>> {
+            let mut from = open_own(&old.join(&name))?;
+            let meta = from.metadata()?;
+            if !meta.is_file() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")); }
+            // Only what stood whole when it was looked at: a helper may write on meanwhile.
+            let mut whole = meta.len();
+            if name.ends_with(".jsonl") {
+                let mut end = [0u8];
+                whole = from.seek(SeekFrom::End(-1))? + 1;
+                from.read_exact(&mut end)?;
+                if end != *b"\n" { return Err(io::Error::new(io::ErrorKind::InvalidData, "its last record is not whole")); }
+                from.rewind()?;
+            }
+            let _ = std::fs::remove_file(&part); // an earlier try's, cut off
+            let mut out = {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part)? // fail-open-allow: a new file is made to write to, and its error is carried out
+            };
+            let bytes = io::copy(&mut (&mut from).take(whole), &mut out)?;
+            if bytes != whole { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "it became shorter while it was read")); }
+            if let Ok(at) = meta.modified() { out.set_modified(at)?; }
+            // A link takes the name only when nobody has it, so a helper that went on meanwhile keeps its file.
+            match std::fs::hard_link(&part, new.join(&name)) {
+                Err(why) if why.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+                made => made.map(|()| Some(bytes)),
+            }
+        };
+        let took = one();
+        let _ = std::fs::remove_file(&part);
+        match took {
+            Ok(Some(bytes)) => { done.bytes += bytes; done.files.push(name); }
+            Ok(None) => {}
+            Err(why) => done.left.push(format!("{name} ({why})")),
+        }
+    }
+    Ok(done)
+}
+
+/// Whether helper `id` can be continued from `dir`: its meta and its transcript stand there.
+pub fn continues_in(dir: &Path, id: &str) -> bool {
+    stands_in(dir, &format!("agent-{id}.meta.json")) && in_folder(dir, &format!("agent-{id}")).is_some()
+}
+
+/// The helper `id` as its files in `dirs` name it, ended or not.
+pub fn named(dirs: &[PathBuf], id: &str) -> Option<Helper> {
+    let read = |dir: &PathBuf| fleetd_infra::fs::read_regular(&dir.join(format!("agent-{id}.meta.json"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    dirs.iter().find_map(read).map(|meta| helper(&parts(dirs, id), id, &meta))
+}
+
+fn first_line(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::BufRead as _;
+    let mut line = Vec::new();
+    io::BufReader::new(open_own(path)?).read_until(b'\n', &mut line)?;
+    Ok(line)
+}
+
+/// The transcript's last records, none when there is no such file, Err when it does not read.
+fn tail_of(transcript: &Path) -> io::Result<Vec<Value>> {
+    match last_records(transcript) {
+        Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => read,
+    }
+}
+
+/// When the helper's transcript last took a record, by the record's own time (a copied file keeps it).
+fn wrote(transcript: &Path) -> io::Result<Option<f64>> { tail_of(transcript).map(|found| found.iter().rev().find_map(epoch)) }
+
+// -- the steps -----------------------------------------------------------------------------------------------------
+
+/// The restart of `seat` is asked: its record stands from here, and no new helper starts. Asking again keeps the first
+/// ask's clock and who was told, in another session of the same process too. A record of an earlier restart is replaced, its helpers that never came back carried into
+/// this one.
+#[allow(clippy::too_many_arguments)] // the seat, its session's folder, who asks, the bounds and the clock
+pub fn open(records_dir: &Path, seat: &str, session: &str, dirs: &[PathBuf], since: f64, ask: Ask<'_>, knobs: Knobs, now: f64) -> Result<Door, String> {
+    let running = living(dirs, since);
+    change(records_dir, seat, |was| {
+        // An ask whose queue is gone was dropped: the next one starts its own clock.
+        let stands = was.as_ref().is_some_and(|d| d.of(session, dirs) && d.stands(records_dir, now));
+        let mut door = match was {
+            Some(d) if stands => d,
+            was => {
+                let mut d = Door::asked(was, seat, session, ask.by, since, now);
+                (d.phase, d.until) = (Phase::Wait, now + knobs.wait_s);
+                d
+            }
+        };
+        door.session = session.to_owned();
+        if ask.at_once { (door.phase, door.until) = (Phase::Cut, now); }
+        door.work = ask.work.map(str::to_owned);
+        door.drain_at = ask.drain.then_some(now);
+        merge(&mut door, running);
+        (Some(door.clone()), door)
+    })
+}
+
+/// Take a fresh reading into the record: one no longer running has finished by itself, unless it had been told to stop. While
+/// anything does not read, one that is missing may be what did not, so it still counts as running.
+fn merge(door: &mut Door, Reading { helpers: running, unread }: Reading) {
+    door.unread = unread;
+    for old in &mut door.helpers {
+        if door.unread.is_empty() && old.fate == Fate::Running && !running.iter().any(|h| h.id == old.id) {
+            old.fate = if old.told_at.is_some() { Fate::Cut } else { Fate::Finished };
+        }
+    }
+    for mut new in running {
+        match door.helpers.iter_mut().find(|h| h.id == new.id) {
+            Some(old) => { new.told_at = old.told_at; *old = new; }
+            None => door.helpers.push(new),
+        }
+    }
+}
+
+/// The door's look: `Due` once none runs or both bounds are past, else what it waits on; `Unread` when they are past and its
+/// helpers' files did not all read. `busy`: other background work of the seat still runs (a shell); it is waited for by the
+/// first bound alone, as nobody can be told.
+pub fn step(records_dir: &Path, seat: &str, dirs: &[PathBuf], busy: bool, knobs: Knobs, now: f64) -> Result<Step, String> {
+    change(records_dir, seat, |was| {
+        let Some(mut door) = was else { return (None, Step::Due) };
+        if !door.coming() { return (Some(door), Step::Due); }
+        let running = living(dirs, door.since);
+        merge(&mut door, running);
+        let left = door.helpers.iter().filter(|h| h.fate == Fate::Running).count();
+        if left > 0 && door.phase == Phase::Wait && now >= door.until {
+            (door.phase, door.until) = (Phase::Cut, now + knobs.cut_s);
+        }
+        let unread = unknown(&door.unread);
+        let step = match door.phase {
+            _ if left == 0 && now < door.until && (unread.is_some() || busy && door.phase == Phase::Wait) => Step::Waits(format!("{}it is waited for until {} ({WAIT_S})", unread.map(|why| format!("{why}; ")).unwrap_or_default(), clock(door.until))),
+            _ if left == 0 && unread.is_none() => Step::Due,
+            _ if left == 0 => Step::Unread(unread.unwrap_or_default()),
+            Phase::Wait => Step::Waits(format!("{left} helper(s) of it run; they may end by themselves until {} ({WAIT_S})", clock(door.until))),
+            _ if now < door.until => Step::Waits(format!("{left} helper(s) of it run; each is told to commit and note where it is, until {} ({CUT_S})", clock(door.until))),
+            _ => unread.map_or(Step::Due, Step::Unread),
+        };
+        (Some(door), step)
+    })
+}
+
+/// The list as the seat's end leaves it, writing nothing: what still ran is cut with the process. With no record standing
+/// (a crash, `fleet seat stop`, a drain of the whole fleet) it is made from the same files, so no end needs its own list.
+pub fn ending(was: Option<Door>, seat: &str, session: &str, dirs: &[PathBuf], since: f64, now: f64) -> Door {
+    let mut door = match was {
+        Some(d) if d.session == session && d.phase == Phase::Stopped || d.of(session, dirs) && d.coming() => Door { session: session.to_owned(), ..d },
+        was => Door::asked(was, seat, session, "the end of its process", since, now),
+    };
+    if door.phase != Phase::Stopped {
+        let running = living(dirs, door.since);
+        merge(&mut door, running);
+        for h in &mut door.helpers { if h.fate == Fate::Running { h.fate = Fate::Cut; } }
+        (door.phase, door.until) = (Phase::Stopped, now);
+    }
+    door
+}
+
+/// The queued restart was taken back: its record goes, unless a node's drain still asks. -> the helpers that were told to stop
+/// for it, or that an earlier restart cut and nobody continued: what the seat must continue itself.
+pub fn called_off(records_dir: &Path, seat: &str, now: f64) -> Result<Vec<String>, String> {
+    change(records_dir, seat, |was| {
+        let Some(door) = was.clone().filter(|d| d.coming() && !d.stands(records_dir, now)) else { return (was, Vec::new()) };
+        let left = door.helpers.iter().filter(|h| h.fate == Fate::Cut || h.fate == Fate::Running && h.told_at.is_some());
+        (None, left.map(|h| format!("{} ({})", h.what, h.id)).collect())
+    })
+}
+
+/// An end that did not come: `was`, the record that stood before it was asked, stands again. One whose process did end stays.
+pub fn kept(records_dir: &Path, seat: &str, was: Option<Door>) -> Result<(), String> {
+    change(records_dir, seat, |now| if now.as_ref().is_some_and(Door::coming) { (was, ()) } else { (now, ()) })
+}
+
+/// The process ended (or was found gone): the list is final and stands ([`ending`]).
+pub fn stopped(records_dir: &Path, seat: &str, session: &str, dirs: &[PathBuf], since: f64, now: f64) -> Result<Door, String> {
+    let carried = carry(dirs, since);
+    let door = change(records_dir, seat, |was| {
+        let door = ending(was, seat, session, dirs, since, now);
+        (Some(door.clone()), door)
+    })?;
+    carried.map(|()| door).map_err(|why| format!("a helper's files did not reach the session it moved to: {why}"))
+}
+
+/// The new process is proven: who comes back is counted from here. `now` is when it started: a start whose fleetd ended
+/// before it said so is said at the next look, by the seat's own record ([`counting`]).
+pub fn started(records_dir: &Path, seat: &str, knobs: Knobs, now: f64) -> Result<Option<Door>, String> {
+    change(records_dir, seat, |was| {
+        let Some(mut door) = was else { return (None, None) };
+        if door.phase == Phase::Stopped { (door.phase, door.started_at, door.until) = (Phase::Started, Some(now), now + knobs.back_s); }
+        (Some(door.clone()), Some(door))
+    })
+}
+
+/// THE COUNT, from the transcripts and never the seat's word: a cut helper is continued when its own transcript took a
+/// record after the restart, restarted when a helper begun after it carries its id in its brief, and lost when neither
+/// happened within `seats.restart_helpers_back_s`, or unread when the files that would show it did not read. -> the line to say, once, when none is open any more.
+pub fn count(records_dir: &Path, seat: &str, dirs: &[PathBuf], now: f64) -> Result<Option<String>, String> {
+    change(records_dir, seat, |was| {
+        let Some(mut door) = was else { return (None, None) };
+        let (Phase::Started, Some(at)) = (door.phase, door.started_at) else { return (Some(door), None) };
+        let known: BTreeSet<String> = door.helpers.iter().map(|h| h.id.clone()).collect();
+        let open = door.helpers.iter().any(|h| h.fate == Fate::Cut);
+        let mut unread = Vec::new();
+        let fresh: Vec<String> = if !open { Vec::new() } else {
+            let begun: Vec<PathBuf> = dirs.iter().flat_map(|dir| {
+                metas(dir, &mut unread).into_iter().filter(|(id, _)| !known.contains(id)).map(|(id, _)| dir.join(format!("agent-{id}.jsonl"))).collect::<Vec<_>>()
+            }).collect();
+            begun.iter().filter_map(|path| {
+                let head = match first_records(path) {
+                    Ok(head) => head,
+                    Err(why) => { if why.kind() != io::ErrorKind::NotFound { unread.push(format!("{} ({why})", path.display())); } return None }
+                };
+                (epoch(head.iter().find(|r| epoch(r).is_some())?)? >= at).then(|| head.iter().find(|r| r.get("type").and_then(Value::as_str) == Some("user")).map(said).unwrap_or_default())
+            }).collect()
+        };
+        for h in door.helpers.iter_mut().filter(|h| h.fate == Fate::Cut) {
+            let wrote: Vec<_> = dirs.iter().map(|dir| wrote(&dir.join(format!("agent-{}.jsonl", h.id)))).collect();
+            if wrote.iter().any(|w| matches!(w, Ok(Some(t)) if *t >= at)) { h.fate = Fate::Continued; }
+            else if fresh.iter().any(|brief| brief.contains(&h.id)) { h.fate = Fate::Restarted; }
+            else if now >= door.until { h.fate = if unread.is_empty() && wrote.iter().all(Result::is_ok) { Fate::Lost } else { Fate::Unread }; }
+        }
+        let over = !door.helpers.iter().any(|h| h.fate == Fate::Cut);
+        if over {
+            door.phase = Phase::Done;
+            // Counted: the briefs were kept for a helper that could not be continued.
+            for h in door.helpers.iter_mut().filter(|h| !matches!(h.fate, Fate::Lost | Fate::Unread)) { h.brief.clear(); }
+        }
+        let line = (over && !door.helpers.is_empty()).then(|| tally(&door));
+        (Some(door), line)
+    })
+}
+
+fn clock(at: f64) -> String { crate::record::epoch_ts(at).unwrap_or_else(|| "UNKNOWN".to_owned()) }
+
+/// The door in one line, for `fleet seat where` and the relaunch log.
+pub fn tally(door: &Door) -> String {
+    let n = |fate: Fate| door.helpers.iter().filter(|h| h.fate == fate).count();
+    let all = door.helpers.len();
+    let names = |fate: Fate| door.helpers.iter().filter(|h| h.fate == fate).map(|h| format!("{} ({})", h.what, h.id)).collect::<Vec<_>>().join(", ");
+    let line = match door.phase {
+        Phase::Wait | Phase::Cut => format!("restart asked at {} by {}: {all} helper(s), {} finished, {} still run; no new one starts until it is back", clock(door.asked_at), door.by, n(Fate::Finished), n(Fate::Running)),
+        Phase::Stopped => format!("stopped with {all} helper(s): {} finished, {} cut, to be continued when it is back", n(Fate::Finished), n(Fate::Cut)),
+        Phase::Started | Phase::Done => {
+            let (open, lost) = (n(Fate::Cut), n(Fate::Lost));
+            let mut line = format!("restarted {}: {all} helper(s) before = {} finished + {} continued + {} restarted, lost {lost}", clock(door.started_at.unwrap_or(door.asked_at)), n(Fate::Finished), n(Fate::Continued), n(Fate::Restarted));
+            if open > 0 { line.push_str(&format!("; {open} not back yet, counted until {}: {}", clock(door.until), names(Fate::Cut))); }
+            if lost > 0 { line.push_str(&format!(": {}", names(Fate::Lost))); }
+            if n(Fate::Unread) > 0 { line.push_str(&format!("; whether {} came back is UNKNOWN: {}", n(Fate::Unread), names(Fate::Unread))); }
+            line
+        }
+    };
+    unknown(&door.unread).map_or(line.clone(), |why| format!("{line}; {why}"))
+}
+
+// -- what a running seat meets ---------------------------------------------------------------------------------------
+
+/// Why this tool call of `seat` is refused, or None: a new helper while its restart is asked and still coming.
+pub fn refusal(records_dir: &Path, seat: &str, tool: &str, now: f64, knobs: Knobs) -> Option<String> {
+    if !SPAWNS.contains(&tool) || !path(records_dir, seat).exists() { return None; }
+    let door = read(records_dir, seat).filter(|d| d.stands(records_dir, now))?;
+    let end = if door.phase == Phase::Wait { door.until + knobs.cut_s } else { door.until }.max(now);
+    let last = unknown(&door.unread).map_or_else(|| format!("by {} at the latest waits on none", clock(end)), |why| format!("not before their files read ({why})"));
+    Some(format!("{seat} is being restarted (asked by {} at {}), so no new helper starts now: it would be cut. The restart comes at your turn's end once your helpers have ended, and {last}. Do this yourself, or start it after the restart; every helper that runs now is listed by fleet and your first turn back names how to continue it.", door.by, clock(door.asked_at)))
+}
+
+/// What the helper `agent` of `seat` is told at its next tool call once its time is up, one time.
+pub fn tell(records_dir: &Path, seat: &str, agent: &str, now: f64) -> Option<String> {
+    if !path(records_dir, seat).exists() { return None; }
+    let due = |d: &Door| d.phase == Phase::Cut && !d.helpers.iter().any(|h| h.id == agent && h.told_at.is_some());
+    let door = read(records_dir, seat).filter(|d| due(d) && d.stands(records_dir, now))?;
+    change(records_dir, seat, |was| {
+        let Some(mut d) = was else { return (None, false) };
+        if !due(&d) { return (Some(d), false); }
+        match d.helpers.iter_mut().find(|h| h.id == agent) {
+            Some(h) => { h.told_at = Some(now); (Some(d), true) }
+            None => (Some(d), false),
+        }
+    }).ok().filter(|told| *told)?;
+    Some(format!("Your seat {seat} restarts at {}. Commit what you have on your lane now, broken or not, then end your turn with a two-line note: what is done, and the very next step (name any fab job you wait for; it keeps running). You are continued with your context right after the restart.", clock(door.until)))
+}
+
+/// The one list a seat's first turn carries after its restart, with the exact calls, and who finished before it; None when
+/// no helper ran at the ask.
+pub fn first_turn(door: &Door, records_dir: &Path) -> Option<String> {
+    let cut: Vec<&Helper> = door.helpers.iter().filter(|h| h.fate == Fate::Cut || h.fate == Fate::Running).collect();
+    let work = door.work.as_ref().map(|w| format!("The old process also ended other background work of yours, which does not come back by itself: {w}."));
+    let unread = unknown(&door.unread).map(|why| format!("Who else ran when it ended is not known ({why}): look there yourself."));
+    let work = match (work, unread) { (Some(work), Some(unread)) => Some(format!("{work}\n{unread}")), (work, unread) => work.or(unread) };
+    let done: Vec<String> = door.helpers.iter().filter(|h| h.fate == Fate::Finished).map(|h| format!("{} ({})", h.what, h.id)).collect();
+    let done = (!done.is_empty()).then(|| format!("Finished by themselves before it: {}.", done.join(", ")));
+    if cut.is_empty() {
+        let done = done.map(|done| format!("This restart cut none of your {} helper(s). {done}", door.helpers.len()));
+        return match (done, work) { (Some(done), Some(work)) => Some(format!("{done}\n{work}")), (done, work) => done.or(work) };
+    }
+    let mut out = vec![format!("This restart cut {} of your {} helper(s). Fleet listed them and counts from their transcripts who is back. Continue each now, with exactly these calls; each keeps its id and its context:", cut.len(), door.helpers.len())];
+    for h in cut.iter().filter(|h| !h.parent.as_ref().is_some_and(|p| cut.iter().any(|o| o.id == *p))) {
+        let mut message = "Your seat was restarted and you were cut. Read your files again before you edit them.".to_owned();
+        if let Some(folder) = &h.folder { message.push_str(&format!(" You work in {folder}{}: check git status there first.", h.lane.as_ref().map(|l| format!(" (branch {l})")).unwrap_or_default())); }
+        if let (true, Some(call)) = (h.inside, &h.last_act) { message.push_str(&format!(" You were inside this call, its outcome is unknown, so check what it did before you run it again: {call}")); }
+        if let Some(job) = &h.job { message.push_str(&format!(" The restart did not cancel your fab job {job}: fab job get {job} says where it is.")); }
+        for child in door.helpers.iter().filter(|c| c.parent.as_deref() == Some(h.id.as_str()) && cut.iter().any(|o| o.id == c.id)) {
+            message.push_str(&format!(" Your own helper {} ({}) was cut too: continue it the same way.", child.id, child.what));
+        }
+        message.push_str(" Then go on with your brief.");
+        out.push(format!("- {} [{}]: SendMessage({})", h.what, h.model, serde_json::json!({"to": h.id, "summary": "continue after the restart", "message": message})));
+    }
+    out.push(format!("Only if a call answers that the agent cannot be resumed, start a fresh one with Agent: its brief, last words and folder are under its id in {}; put the old id in the new prompt, so that it is counted.", path(records_dir, &door.seat).display()));
+    out.extend(done);
+    out.extend(work);
+    Some(out.join("\n"))
+}
+
+/// The Claude Code seat whose record names pane `handle` and how many helpers it runs, or None when it runs none: a verb
+/// that ends a pane by its bare handle refuses it, as it could neither wait for them nor tell them. Err says what did not
+/// read, so that whether helpers run there is UNKNOWN: it refuses that too.
+pub fn in_pane(records_dir: &Path, handle: &str) -> Result<Option<(String, usize)>, String> {
+    let entries = match std::fs::read_dir(records_dir) {
+        Ok(entries) => entries,
+        Err(why) if why.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(why) => return Err(format!("the seat records did not read: {} ({why})", records_dir.display())),
+    };
+    let mut unread = None;
+    for entry in entries {
+        let entry = match entry { Ok(entry) => entry, Err(why) => { unread = Some(format!("a seat record did not read ({why})")); continue } };
+        let Some(seat) = entry.file_name().to_str().and_then(|n| n.strip_suffix(".json")).filter(|n| crate::record::valid_name(n)).map(str::to_owned) else { continue };
+        let record = match fleetd_infra::fs::read_regular(&entry.path()) {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes).map_err(|why| why.to_string()),
+            Err(why) if why.kind() == io::ErrorKind::NotFound => continue,
+            Err(why) => Err(why.to_string()),
+        };
+        let record = match record { Ok(record) => record, Err(why) => { unread = Some(format!("the record of {seat} did not read ({why}), and it may name this pane")); continue } };
+        let word = |key: &str| record.get(key).and_then(Value::as_str);
+        if word("handle") != Some(handle) || !crate::duty::claude_harness(&record) || crate::census::remote_node(&Value::Object(record.clone())).is_some() { continue; }
+        let since = record.get("started_at").and_then(Value::as_f64).unwrap_or(0.0);
+        let Some(dirs) = word("session").and_then(|s| folders(&record, s, since)) else {
+            unread = Some(format!("the pane is seat {seat}'s, and its record names no session whose transcript is found"));
+            continue;
+        };
+        let found = living(&dirs, since);
+        if !found.helpers.is_empty() { return Ok(Some((seat, found.helpers.len()))); }
+        if let Some(why) = found.unknown() { unread = Some(format!("the pane is seat {seat}'s: {why}")); }
+    }
+    unread.map_or(Ok(None), Err)
+}
+
+/// A seat whose asked restart still waits: how many helpers run, since when, and whether the door is past its own bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Waiting { pub running: usize, pub since: f64, pub late: bool }
+
+/// What a pass says of a restart that waits: the words, its reading for the next look, and the rows it writes.
+pub struct Told { pub said: String, pub reading: Value, pub rows: Vec<Value> }
+
+impl Waiting {
+    /// One row when the helpers it waits for changed since `was`, the last look's reading, and one page once it is late.
+    pub fn told(&self, seat: &str, pid: i64, was: Option<&Value>, page: impl Fn(&str, &str) -> String) -> Told {
+        let was = was.filter(|d| d["since"] == json!(self.since));
+        let paged = was.and_then(|d| d["paged"].as_bool()).unwrap_or(false);
+        let since = crate::record::epoch_ts(self.since).unwrap_or_default();
+        let said = format!("{seat} waits for {} helper(s), by the door, since {since}", self.running);
+        let mut rows = Vec::new();
+        if was.is_none_or(|d| d["helpers"] != json!(self.running)) {
+            rows.push(json!({"seat": seat, "action": "waits", "pid": pid, "helpers": self.running, "said": said}));
+        }
+        if self.late && !paged {
+            let page = page(&format!("{said}, past the door's own bounds, and it has not restarted: `fleet seat status {seat}` names what holds it."), &format!("bones/seat-harness/door/{seat}/{since}"));
+            rows.push(json!({"seat": seat, "action": "alarm", "pid": pid, "said": said, "page": page}));
+        }
+        Told { said, reading: json!({"helpers": self.running, "since": self.since, "paged": paged || self.late}), rows }
+    }
+}
+
+/// The restart of `seat` that is asked and has not come yet, for a pass that would ask for it again; None when none is. Late
+/// is two minutes past the last bound, so a look that comes just as the exit is typed calls nothing late.
+pub fn waiting(records_dir: &Path, seat: &str, now: f64) -> Option<Waiting> {
+    let door = read(records_dir, seat).filter(|d| d.stands(records_dir, now))?;
+    let running = door.helpers.iter().filter(|h| h.fate == Fate::Running).count();
+    Some(Waiting { running, since: door.asked_at, late: door.phase == Phase::Cut && now > door.until + 120.0 })
+}
+
+/// The seats whose helpers are being counted, or were cut and not seen started yet, by one listing; a record that did not change since is not read again.
+pub fn counting(records_dir: &Path) -> Vec<String> {
+    type Seen = std::collections::BTreeMap<PathBuf, (Option<std::time::SystemTime>, u64, bool)>;
+    static SEEN: std::sync::Mutex<Seen> = std::sync::Mutex::new(Seen::new());
+    let Ok(entries) = std::fs::read_dir(records_dir) else { return Vec::new() };
+    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries.flatten().filter_map(|e| {
+        let seat = e.file_name().to_str()?.strip_suffix(FILE)?.to_owned();
+        let (meta, at) = (e.metadata().ok()?, e.path());
+        let stamp = (meta.modified().ok(), meta.len());
+        let open = match seen.get(&at) {
+            Some((when, len, open)) if (*when, *len) == stamp => *open,
+            _ => read(records_dir, &seat).is_some_and(|d| matches!(d.phase, Phase::Stopped | Phase::Started)),
+        };
+        seen.insert(at, (stamp.0, stamp.1, open));
+        open.then_some(seat)
+    }).collect()
+}
+
+#[cfg(test)]
+#[path = "helperdoor_tests.rs"]
+mod tests;

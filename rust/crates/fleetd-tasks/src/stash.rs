@@ -55,7 +55,7 @@ pub fn stash(
     let root = tasks.root();
     let settings = Settings::load(root)?;
     let mut say = Say::default();
-    match run(&settings, args, cwd, caller) {
+    match run(&settings, root, args, cwd, caller) {
         Ok(lines) => say.out(&lines.join("\n")),
         Err(Stop::Refused(line, 0)) => say.out(&line),
         Err(Stop::Refused(line, code)) => say = say.fail(code, &line),
@@ -131,26 +131,32 @@ fn root_of(opts: &Opts, cwd: &str) -> Result<PathBuf, Stop> {
     Ok(std::fs::canonicalize(&root).unwrap_or(root))
 }
 
-fn lane_here(git: &Git, root: &Path, where_: Option<&Path>) -> Option<String> {
+fn lane_here(git: &Git, root: &Path, where_: Option<&Path>) -> Result<Option<String>, Stop> {
     let dir = where_.unwrap_or_else(|| Path::new("."));
     let top = git.run(dir, &["rev-parse", "--show-toplevel"]);
     if !top.ok() || top.out.is_empty() {
-        return None;
+        return Err(Stop::Unknown(format!(
+            "the toplevel of {} did not read ({}), so its lane is UNKNOWN; nothing was stashed",
+            dir.display(),
+            top.err.trim()
+        )));
     }
-    let top = std::fs::canonicalize(&top.out).ok()?;
+    // The read answered with a directory that does not canonicalize: UNKNOWN, not "no lane here".
+    let top =
+        std::fs::canonicalize(&top.out).map_err(|why| Stop::Unknown(format!("{} does not canonicalize ({why}); its lane is UNKNOWN; nothing was stashed", top.out)))?;
     let base = PathBuf::from(format!("{}-wt", root.display()));
     // `<root>-wt/<lane>`, or the seat shape `<root>-wt/seats/<lane>`.
     if top.parent() == Some(base.as_path()) {
-        return top.file_name().map(|n| n.to_string_lossy().into_owned());
+        return Ok(top.file_name().map(|n| n.to_string_lossy().into_owned()));
     }
     let seats = base.join("seats");
     if top.parent() == Some(seats.as_path()) {
-        return top.file_name().map(|n| n.to_string_lossy().into_owned());
+        return Ok(top.file_name().map(|n| n.to_string_lossy().into_owned()));
     }
-    None
+    Ok(None)
 }
 
-fn run(settings: &Settings, args: &[String], cwd: &str, caller: &Caller) -> Result<Vec<String>, Stop> {
+fn run(settings: &Settings, book_root: &Path, args: &[String], cwd: &str, caller: &Caller) -> Result<Vec<String>, Stop> {
     let (opts, pos) = parse(args)?;
     if actor(caller).is_empty() {
         return refused(
@@ -181,10 +187,11 @@ fn run(settings: &Settings, args: &[String], cwd: &str, caller: &Caller) -> Resu
         let root = root_of(&opts, cwd)?;
         let top = git.run(&venue, &["rev-parse", "--show-toplevel"]);
         if !top.ok() || top.out.is_empty() {
-            return refused(
-                format!("fab work stash: cannot read the toplevel of {} ({})", venue.display(), top.err),
-                2,
-            );
+            return Err(Stop::Unknown(format!(
+                "the toplevel of {} did not read ({}), so whether this is a lane room is UNKNOWN; nothing was stashed",
+                venue.display(),
+                top.err.trim()
+            )));
         }
         let top_real = std::fs::canonicalize(&top.out).unwrap_or_else(|_| PathBuf::from(&top.out));
         if top_real == root {
@@ -196,7 +203,9 @@ fn run(settings: &Settings, args: &[String], cwd: &str, caller: &Caller) -> Resu
                 2,
             );
         }
-        let Some(found) = lane_here(&git, &root, Some(Path::new(&top.out))) else {
+        // The lane's own name is a second read of the same directory; a failed one is UNKNOWN, and a read that
+        // answered and named no `<root>-wt` parent is a directory the lane does not live in.
+        let Some(found) = lane_here(&git, &root, Some(Path::new(&top.out)))? else {
             return refused(
                 format!(
                     "fab work stash: {} is not a lane room (`<root>-wt/<lane>`); the lane-private stash lives only in a lane's own room",
@@ -208,7 +217,8 @@ fn run(settings: &Settings, args: &[String], cwd: &str, caller: &Caller) -> Resu
         lane = found;
         venue = Path::new(&top.out).to_path_buf();
         if sub != "list" {
-            let holder = holder_of(settings, &root, &lane)?;
+            let token = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let holder = holder_of(settings, book_root, &token, &lane)?;
             if let Some(holder) = holder.filter(|h| h != &actor(caller)) {
                 if !opts.contains_key("--force") {
                     return refused(
@@ -302,19 +312,19 @@ fn actor(caller: &Caller) -> String {
     caller.name.unwrap_or_default().to_owned()
 }
 
-/// The live holder of the lane lease (`worktree:<token>:<lane>`), or None when the book carries no live grant. A book
-/// that does not read reads as no holder here: a forced/foreign check that cannot see the lease does not invent one, and
-/// the stash still only touches this room.
-fn holder_of(settings: &Settings, root: &Path, lane: &str) -> Result<Option<String>, Stop> {
-    let token = root
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+/// The live holder of the lane lease (`worktree:<token>:<lane>`), or None when the book carries no live grant.
+///
+/// `book_root` is the STATE root, where `Book::open` looks under `fleetd.chat_dir`; `token` names the checkout, which
+/// is what the grant's resource key carries. They are not the same directory: reading the book beneath the checkout
+/// found no file at all, which read as "no holder" and let a foreign stash write through.
+fn holder_of(settings: &Settings, book_root: &Path, token: &str, lane: &str) -> Result<Option<String>, Stop> {
     let res = format!("worktree:{token}:{lane}");
-    let book = Book::open(root, settings);
-    let Ok(grants) = book.read() else {
-        return Ok(None);
-    };
+    let book = Book::open(book_root, settings);
+    let grants = book.read().map_err(|why| {
+        Stop::Unknown(format!(
+            "the claims book does not read ({why}), so the holder of lane {lane} is UNKNOWN; a foreign stash write inside a holder's room is not proved"
+        ))
+    })?;
     Ok(grants
         .live(&res)
         .and_then(|g| g.get("holder"))

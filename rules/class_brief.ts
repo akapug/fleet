@@ -2,8 +2,8 @@
 // text. The one helper of another module the rung asks is `angles.named` (the `angles.named` fact, one ask per ANGLES
 // line); `angles.ANGLES_MIN` and `angles.RULE` are constants, written here, and the fixture's texts hold them equal.
 //
-// NOT EXPRESSED: the live-first note is counted in the friction ledger (`friction.record("argv-guard",
-// "note.live-first", ...)`) before it is said. No `EffectTable` op says a friction row yet, so the fixture counts the
+// NOT EXPRESSED: the angles note is counted in the friction ledger (`friction.record("argv-guard",
+// "note.angles", ...)`) before it is said. No `EffectTable` op says a friction row yet, so the fixture counts the
 // write as `unexpressed`; it waits on such an op.
 //
 // Python's `re` travels with the rule (RULES.md's table): `\b` and `\w` are Unicode word characters, `\s` and `.strip()`
@@ -20,7 +20,7 @@ export const descriptor: RungDescriptor = {
   facts: [
     "payload:tool_input", "payload:session_id", "setting:classbrief.mode", "setting:classbrief.agent_types",
     "setting:classbrief.prior_art_mode", "setting:classbrief.prior_art_history", "setting:classbrief.angles_mode",
-    "setting:classbrief.angles_agent_types", "angles.named", "lane.prior_art",
+    "setting:classbrief.angles_agent_types", "angles.named",
   ],
 };
 
@@ -33,9 +33,11 @@ const CLASS = /(?<![A-Za-z0-9_-])CLASS(?![\p{L}\p{N}_])[ \t]*:?[ \t]*([^\n]*)/gu
 const CURE = /(?<![A-Za-z0-9_-])CURE(?![\p{L}\p{N}_])[ \t:,|]*([^\n]*)/gu;
 const BRIDGE_LINE = /(?<![A-Za-z0-9_-])INSTANCE-BRIDGE:[ \t]*([^\n]*?)[ \t]*->[ \t]*([^\n]*)/gu;
 const PRIOR_ART = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?PR[iI\u0130\u0131]OR-ART`?[ \t]*:[ \t]*([^\n]*)/giu;
-const CRATES = /^[ \t]*(?:[-*][ \t]+)?`?CRATES`?[ \t]*:[ \t]*([^\r\n]*)/gimu;
+/** The label inside a line, in capitals as CLASS and CURE are read: a one-line brief has no line starts, and its answer
+ *  ends at the next label (`LAYER:`, `OPS:`). fleetd-hooks hosted/prior_art.rs reads the same forms. */
+const PRIOR_ART_INLINE = /(?<![A-Za-z0-9_-])PRIOR-ART`?[ \t]*:[ \t]*((?:(?!(?<=[ \t])(?!PRIOR-ART)[A-Z][A-Z-]{2,}:)[^\n])*)/gu;
 const SOURCE_WORD = /[^\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000`]+/gu;
-const SOURCE_LINE = /(?:[0-9a-fA-F]{7,40}:)?[^\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000:`<>]+:[1-9][0-9]*(?=$|[\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000`),;|-])/u;
+const SOURCE_LINE = /(?:[0-9a-fA-F]{7,40}:)?[^\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000:`<>]+:[1-9][0-9]*(?=$|[\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000`),;|'"\]-]|[.:][)'"\]]*$|:[0-9])/u;
 const EMPTY_SWEEP = /^none-found(?:[ \t]*[;,][ \t]*|[ \t]+)([^\n]+)(?=\n?$)/iu;
 const ANGLES = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?ANGLES`?[ \t]*:[ \t]*([^\n]*)/giu;
 const TARGET = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?TARGET`?[ \t]*:[ \t]*([^\n]*)/giu;
@@ -44,12 +46,10 @@ const DIAGNOSIS = /^[ \t]*(?:[\p{L}\p{N}_./#-]+:[ \t]*)?(?:d[iI\u0130\u0131]agno
 const OPS_LINE = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?OPS`?[ \t]*:[ \t]*([^\n]*)/giu;
 const ROLLBACK = /(?<![\p{L}\p{N}_])rollback(?![\p{L}\p{N}_])[ \t:=,-]*([^|\n]*)/iu;
 const COMMIT_ID = /(?<![A-Za-z0-9_./-])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}(?![A-Za-z0-9_-])/u;
+/** A commit id that stands by itself, not the head of a malformed `sha:path:line`. */
+const COMMIT_ALONE = /(?<![A-Za-z0-9_./-])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}(?![A-Za-z0-9_:-])/u;
 const HISTORY_SEARCH = /(?<![\p{L}\p{N}_])g[iI\u0130\u0131]t(?![\p{L}\p{N}_])(?:[ \t]+-C[ \t]+[^\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+)?[ \t]+(?:log|blame)(?![\p{L}\p{N}_])/iu;
 const SWEEP_PLACEHOLDER = /^(?:TODO|TBD|N\/?A|searched|pend[iI\u0130\u0131]ng|not[- ](?:run|searched)|\.{2,}|\u2026)(?:(?<=[\p{L}\p{N}_])(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?=[\p{L}\p{N}_])|(?=\n?$))/iu;
-const STANDIN_REHEARSAL = /(?:(?<=[\p{L}\p{N}_])(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?=[\p{L}\p{N}_]))(?:docker[- ]rehearsal|stand[- ]?[iI\u0130\u0131]n[- ]rehearsal|rehears(?:e|al|[iI\u0130\u0131]ng)(?:(?<=[\p{L}\p{N}_])(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?=[\p{L}\p{N}_]))[^\n]{0,80}(?:(?<=[\p{L}\p{N}_])(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?=[\p{L}\p{N}_]))(?:docker|conta[iI\u0130\u0131]ner|stand[- ]?[iI\u0130\u0131]n|stag[iI\u0130\u0131]ng|cut[- ]?over|fl[iI\u0130\u0131]p|roll[- ]?out|sw[iI\u0130\u0131]tch[- ]?over|m[iI\u0130\u0131]grat(?:e|[iI\u0130\u0131]on))|(?:docker|conta[iI\u0130\u0131]ner|stand[- ]?[iI\u0130\u0131]n|dry[- ]?run)(?:(?<=[\p{L}\p{N}_])(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?=[\p{L}\p{N}_]))[^\n]{0,80}(?:(?<=[\p{L}\p{N}_])(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?=[\p{L}\p{N}_]))(?:rehears(?:e|al|[iI\u0130\u0131]ng)|cut[- ]?over|fl[iI\u0130\u0131]p|roll[- ]?out|sw[iI\u0130\u0131]tch[- ]?over|m[iI\u0130\u0131]grat(?:e|[iI\u0130\u0131]on)))/iu;
-const IRREVERSIBLE = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?[iI\u0130\u0131]RREVERS[iI\u0130\u0131]BLE`?[ \t]*:[ \t]*([^\n]*)/giu;
-const IRREVERSIBLE_NONE = /^(?:none|n\/?a|noth[iI\u0130\u0131]ng|todo|tbd|revers[iI\u0130\u0131]ble|\.{2,}|\u2026)(?:(?<=[\p{L}\p{N}_])(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?=[\p{L}\p{N}_])|(?=\n?$))/iu;
-const LIVE_FIRST_SKIP_TYPES: readonly string[] = ["reviewer", "fleet-scoped-reader"];
 const RULES = ["second-bandaid-on-one-subsystem-means-the-design-failed", "a-diagnosis-of-one-instance-is-not-a-diagnosis-of-the-class"];
 const ANGLES_MIN = 3;
 const ANGLES_RULE = "heuristic:diagnosis-is-a-portfolio-of-angles-not-one-slow-instrument";
@@ -88,13 +88,6 @@ const BENCH_LINE: MissingLine = {
   paste: "BENCH: <the command a later reader runs to measure the result, and where its output is kept>",
   why: "A build or fix hand-off names the command that measures its result, so a green claim has a run behind it " +
     "(fleet ambition line from the Theo harvest B, DECISIONS 12-05; classbrief.mode=target).",
-};
-const LIVE_FIRST_LINE: MissingLine = {
-  check: "live-first",
-  paste: "IRREVERSIBLE: <the exact step a 1-command rollback cannot undo>",
-  why: "For any reversible change, prove it live on one seat with the 1-command rollback named first; a rehearsal or " +
-    "stand-in is allowed only for the exact step rollback cannot undo (or drop the rehearsal and run the 1-seat live " +
-    "flip with its 1-command rollback).",
 };
 const OPS_ALSO = "No repository edit (box setup, a measurement): `OPS: <which box> | <what changes> | rollback: <how it is undone>` " +
   "replaces CLASS and PRIOR-ART; read, explore and review hand-offs owe neither.";
@@ -237,6 +230,7 @@ function answersSource(answer: string): boolean {
     const command = strip(strip(sweep[1]).replace(QUOTE_STRIP, ""));
     return field(command) && !sticky(SWEEP_PLACEHOLDER, command);
   }
+  if (COMMIT_ALONE.test(answer)) return true;
   return all(SOURCE_WORD, answer).some((w) => sticky(SOURCE_LINE, w[0].replace(/^\(+/, "")) !== null);
 }
 
@@ -245,19 +239,11 @@ function namesHistory(answer: string): boolean {
 }
 
 function priorAnswers(text: string): string[] {
-  return all(PRIOR_ART, text).map((m) => strip(m[1]));
+  return [...all(PRIOR_ART, text), ...all(PRIOR_ART_INLINE, text)].map((m) => strip(m[1]));
 }
 
 function namesPriorArt(text: string): boolean {
   return priorAnswers(text).filter((a) => field(a)).some(answersSource);
-}
-
-function namesIrreversible(text: string): boolean {
-  for (const m of all(IRREVERSIBLE, text)) {
-    const answer = strip(strip(m[1]).replace(QUOTE_STRIP, ""));
-    if (field(answer) && !sticky(IRREVERSIBLE_NONE, answer)) return true;
-  }
-  return false;
 }
 
 /** True when the brief carries a `TARGET:` (or `BENCH:`) line with a concrete answer, not a placeholder. */
@@ -282,11 +268,6 @@ function targetBenchLines(text: string): MissingLine[] {
   if (!namesTarget(text)) lines.push(TARGET_LINE);
   if (!namesBench(text)) lines.push(BENCH_LINE);
   return lines;
-}
-
-function owesLiveFirst(kind: string, text: string): boolean {
-  if (LIVE_FIRST_SKIP_TYPES.includes(kind)) return false;
-  return STANDIN_REHEARSAL.test(text);
 }
 
 function namesAngles(host: Host, text: string): number {
@@ -355,14 +336,6 @@ function missingLines(host: Host, inputs: Inputs): Verdict | null {
   return { kind: "missing", lines, also, switches, name: "class-brief" };
 }
 
-function liveFirstNote(host: Host, inputs: Inputs): string | null {
-  if (said(host.fact("setting", "classbrief.mode")) === "off") return null;
-  const kind = said(inputs["subagent_type"]);
-  const text = said(inputs["description"]) + "\n" + said(inputs["prompt"]);
-  if (!owesLiveFirst(kind, text) || namesIrreversible(text)) return null;
-  return "[fleet class-brief] NOTE (" + LIVE_FIRST_LINE.check + "): " + LIVE_FIRST_LINE.paste + " \u2014 " + LIVE_FIRST_LINE.why;
-}
-
 /** The one line a read-only brief gets for the ANGLES line it lacks (Python `class_brief.angles_note`); null when it owes none. */
 function anglesNote(host: Host, inputs: Inputs): string | null {
   if (said(host.fact("setting", "classbrief.mode")) === "off") return null;
@@ -382,33 +355,18 @@ function targetBenchNote(host: Host, inputs: Inputs): string[] {
   return targetBenchLines(text).map((line) => "[fleet class-brief] NOTE (" + line.check + "): " + line.paste + " \u2014 " + line.why);
 }
 
-/** An explicit `CRATES: name[,name...]` asks for a lead, not a PRIOR-ART answer. Keep the fact out of missingLines. */
-function stalledPriorArtNote(host: Host, inputs: Inputs): string | null {
-  const text = said(inputs["description"]) + "\n" + said(inputs["prompt"]);
-  CRATES.lastIndex = 0;
-  const scope = CRATES.exec(text);
-  if (scope === null || said(host.fact("setting", "classbrief.mode")) === "off" ||
-      host.fact("setting", "classbrief.prior_art_mode") !== "on" ||
-      !member(said(inputs["subagent_type"]), host.fact("setting", "classbrief.agent_types")) || namesOpsWork(text)) return null;
-  const crates = CRATES.exec(text) === null ? scope[1].slice(0, 529) : ""; // 8 * (64 + 2) + one overflow byte
-  return "[fleet class-brief] NOTE (stalled-lane prior art): " + host.fact("lane.prior_art", crates);
-}
-
 export function judge(_facts: Facts, host: Host): Verdict {
   const raw = host.fact("payload", "tool_input");
   const inputs: Inputs = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? (raw as Inputs) : {};
   const missing = missingLines(host, inputs);
   if (missing !== null) return missing;
   const notes: string[] = [...targetBenchNote(host, inputs)];
-  for (const note of [liveFirstNote(host, inputs), anglesNote(host, inputs)]) {
-    if (note) {
-      // The friction row's own input (NOT EXPRESSED above): Python reads it as it records the note.
-      host.fact("payload", "session_id");
-      notes.push(note);
-    }
+  const angles = anglesNote(host, inputs);
+  if (angles) {
+    // The friction row's own input (NOT EXPRESSED above): Python reads it as it records the note.
+    host.fact("payload", "session_id");
+    notes.push(angles);
   }
-  const priorArt = stalledPriorArtNote(host, inputs);
-  if (priorArt !== null) notes.push(priorArt);
   if (notes.length) return { kind: "note", text: notes.join("\n") };
   return ABSTAIN;
 }

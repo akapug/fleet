@@ -8,8 +8,8 @@ use crate::readop::parse_ts_epoch;
 use crate::render::{field, Row};
 use fleetd_infra::heap::{over_budget, peek, Reading, Skip};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::fs::File;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,60 @@ const MAX_ROOM_BYTES: u64 = 24 * 1024 * 1024;
 const CHUNK_RAW_TARGET: usize = 64 * 1024;
 const CHUNK_SYNC_SEAL_MIN: usize = 8 * 1024;
 const TS_NONE: i64 = i64::MIN;
+
+/// One match kept in [`NewestHits`]: either an already-decoded row (uncached fallback stream) or a lazy
+/// byte span into the room file (cached scan), read from disk only if the row enters the rendered budget.
+pub(crate) enum HitRow {
+    Ready(Row),
+    Span { at: u64, len: u32 },
+}
+
+/// The newest matches of one search, at most `cap` of them, over every room it reads. A match older than all of them
+/// is counted and its row never read, so a common word costs no more than `cap` rows of a room walked newest first.
+pub(crate) struct NewestHits {
+    cap: usize,
+    /// The room being read, by its place in the search.
+    pub(crate) room: usize,
+    /// Every match met, kept or not.
+    pub(crate) total: usize,
+    /// (time, room, place in the room) to row or lazy span, so its order is time order.
+    pub(crate) kept: BTreeMap<(i64, usize, u64), HitRow>,
+}
+
+impl NewestHits {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self { cap: cap.max(1), room: 0, total: 0, kept: BTreeMap::new() }
+    }
+
+    /// Count the match at `at`, and say whether its row belongs with the newest.
+    fn wants(&mut self, ts: Option<i64>, at: u64) -> bool {
+        self.total += 1;
+        self.kept.len() < self.cap
+            || self.kept.first_key_value().is_some_and(|(oldest, _)| *oldest < (encode_ts_epoch(ts), self.room, at))
+    }
+
+    fn keep(&mut self, ts: Option<i64>, at: u64, row: HitRow) {
+        self.kept.insert((encode_ts_epoch(ts), self.room, at), row);
+        if self.kept.len() > self.cap {
+            self.kept.pop_first();
+        }
+    }
+
+    pub(crate) fn offer(&mut self, ts: Option<i64>, at: u64, row: Row) {
+        if self.wants(ts, at) {
+            self.keep(ts, at, HitRow::Ready(row));
+        }
+    }
+
+    pub(crate) fn offer_span(&mut self, ts: Option<i64>, at: u64, len: u32) -> bool {
+        if self.wants(ts, at) {
+            self.keep(ts, at, HitRow::Span { at, len });
+            true
+        } else {
+            false
+        }
+    }
+}
 
 fn encode_ts_epoch(ep: Option<i64>) -> i64 {
     match ep {
@@ -190,13 +244,62 @@ struct CachedRow {
     text_end: u32,
 }
 
+/// Where one sealed chunk's bytes live: in the room's heap ([`ChunkData::Mem`]) or in the room's
+/// spill file ([`ChunkData::Disk`]) once the room outgrows `MAX_ROOM_BYTES` of heap. A spilled room
+/// keeps only its row/seat index and chunk table in memory, so `chat.search` still answers it whole
+/// — reading back just the chunks a query's seat/since filters do not skip — instead of streaming
+/// the entire room JSONL from byte 0 on every call.
+enum ChunkData {
+    Mem(Box<[u8]>),
+    Disk { off: u64, len: u32 },
+}
+
 struct TextChunk {
     row_start: usize,
     row_end: usize,
     raw_len: usize,
     compressed: bool,
-    data: Box<[u8]>,
+    data: ChunkData,
     max_ts: i64,
+}
+
+/// An append-only file holding one oversized room's sealed chunk bytes, alongside the room's
+/// `state/` directory (tmpfs, so the bytes leave fleetd's heap without leaving memory).
+struct SpillFile {
+    path: PathBuf,
+    file: File,
+    next: u64,
+}
+
+/// The spill file for `room` under `spill_dir`: named by the room path's sha256 so two rooms can
+/// never share one, and stable across cache rebuilds of the same room.
+fn spill_file_path(spill_dir: &Path, room: &Path) -> PathBuf {
+    spill_dir.join(format!(
+        "{}.spill",
+        fleetd_infra::crypto::sha256_hex(room.as_os_str().as_encoded_bytes())
+    ))
+}
+
+/// Delete every `*.spill` in `dir` once per process per dir: spill files are pure derived cache, so
+/// any left by a crashed run are always safe to remove, and `Drop` already removes live ones.
+fn sweep_spill_dir(dir: &Path) {
+    static SWEPT: std::sync::OnceLock<Mutex<HashSet<PathBuf>>> = std::sync::OnceLock::new();
+    let mut swept = SWEPT
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !swept.insert(dir.to_path_buf()) {
+        return;
+    }
+    drop(swept);
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "spill") {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
 }
 
 struct TailRow {
@@ -232,10 +335,12 @@ struct HeldSearchRoom {
     torn: usize,
     key_heap_bytes: u64,
     heap_bytes: u64,
+    spill_path: Option<PathBuf>,
+    spill: Option<SpillFile>,
 }
 
 impl HeldSearchRoom {
-    fn new(dev: u64, ino: u64, line_cap: u64, key_heap_bytes: u64) -> Self {
+    fn new(dev: u64, ino: u64, line_cap: u64, key_heap_bytes: u64, spill_path: Option<PathBuf>) -> Self {
         let mut s = Self {
             dev,
             ino,
@@ -254,9 +359,77 @@ impl HeldSearchRoom {
             torn: 0,
             key_heap_bytes,
             heap_bytes: 0,
+            spill_path,
+            spill: None,
         };
         s.recompute_heap();
         s
+    }
+
+    /// The spill file goes away with the held room: evict, invalidation and a failed `fits` all drop
+    /// it, and an unlink of a still-open file leaves in-flight readers untouched.
+    fn drop_spill(&mut self) {
+        if let Some(spill) = self.spill.take() {
+            let _ = std::fs::remove_file(&spill.path);
+        }
+    }
+
+    /// Append `data` to the spill file when the room spills; `None` keeps it in heap as before.
+    fn spill_write(&mut self, data: &[u8]) -> Option<ChunkData> {
+        let spill = self.spill.as_mut()?;
+        let len = u32::try_from(data.len()).ok()?;
+        spill.file.write_all_at(data, spill.next).ok()?;
+        let disk = ChunkData::Disk { off: spill.next, len };
+        spill.next += data.len() as u64;
+        Some(disk)
+    }
+
+    /// Move every memory-held sealed chunk into the room's spill file so the room's heap drops to its
+    /// row/seat index; `false` when no spill dir was given or the file cannot be opened, in which
+    /// case the room stays memory-held and the caller degrades exactly as before. Best-effort: a
+    /// chunk that fails to write stays in heap, still counted, never lost.
+    fn migrate_to_spill(&mut self) -> bool {
+        if self.spill.is_none() {
+            let Some(spill_path) = self.spill_path.clone() else {
+                return false;
+            };
+            let Some(dir) = spill_path.parent().map(Path::to_path_buf) else {
+                return false;
+            };
+            if std::fs::create_dir_all(&dir).is_err() {
+                return false;
+            }
+            sweep_spill_dir(&dir);
+            let opened = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&spill_path); // fail-open-allow: a spill file that cannot be opened only loses the cache saving — migrate_to_spill answers false and the room degrades to the whole-file stream as before
+            let Ok(file) = opened else {
+                return false;
+            };
+            self.spill = Some(SpillFile { path: spill_path, file, next: 0 });
+        }
+        let Some(spill) = self.spill.as_mut() else {
+            return false;
+        };
+        for chunk in self.chunks.iter_mut() {
+            let ChunkData::Mem(data) = &chunk.data else {
+                continue;
+            };
+            let (Ok(len), dlen) = (u32::try_from(data.len()), data.len()) else {
+                continue;
+            };
+            let off = spill.next;
+            if spill.file.write_all_at(data, off).is_err() {
+                break;
+            }
+            spill.next += dlen as u64;
+            chunk.data = ChunkData::Disk { off, len };
+            self.sealed_chunk_bytes = self.sealed_chunk_bytes.saturating_sub(dlen);
+        }
+        true
     }
 
     fn intern_seat(&mut self, from: &str) -> Option<u16> {
@@ -284,13 +457,19 @@ impl HeldSearchRoom {
             Some(comp) => (comp, true),
             None => (self.tail_text.as_slice().into(), false),
         };
-        self.sealed_chunk_bytes = self.sealed_chunk_bytes.saturating_add(data.len());
+        let stored = match self.spill_write(&data) {
+            Some(disk) => disk,
+            None => {
+                self.sealed_chunk_bytes = self.sealed_chunk_bytes.saturating_add(data.len());
+                ChunkData::Mem(data)
+            }
+        };
         self.chunks.push(TextChunk {
             row_start: self.tail_row_start,
             row_end: self.rows.len(),
             raw_len,
             compressed,
-            data,
+            data: stored,
             max_ts: self.tail_max_ts,
         });
         self.tail_row_start = self.rows.len();
@@ -367,8 +546,15 @@ impl HeldSearchRoom {
             .saturating_add(self.sealed_chunk_bytes)
             .saturating_add(self.tail_text.capacity())
             .saturating_add(self.seats.capacity() * std::mem::size_of::<Box<str>>())
-            .saturating_add(seat_strings);
+            .saturating_add(seat_strings)
+            .saturating_add(self.spill_path.as_ref().map_or(0, |p| p.as_os_str().len()));
         self.heap_bytes = total as u64;
+    }
+}
+
+impl Drop for HeldSearchRoom {
+    fn drop(&mut self) {
+        self.drop_spill();
     }
 }
 
@@ -441,7 +627,7 @@ pub(crate) fn evict(path: &Path) {
         .drop_room(path, None);
 }
 
-fn file_probe(file: &File, len: u64) -> Option<Vec<u8>> {
+pub(crate) fn file_probe(file: &File, len: u64) -> Option<Vec<u8>> {
     if len == 0 {
         return Some(Vec::new());
     }
@@ -457,10 +643,16 @@ fn file_probe(file: &File, len: u64) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn read_exact_span(file: &File, at: u64, len: u32) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_row_span(file: &File, at: u64, len: u32) -> Result<Option<Row>, ()> {
     let mut buf = vec![0u8; len as usize];
-    file.read_exact_at(&mut buf, at)?;
-    Ok(buf)
+    file.read_exact_at(&mut buf, at).map_err(|_| ())?;
+    let Ok(text_line) = std::str::from_utf8(&buf) else {
+        return Ok(None);
+    };
+    let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text_line) else {
+        return Ok(None);
+    };
+    Ok(Some(m))
 }
 
 pub(crate) fn read_bounded_line(
@@ -503,8 +695,6 @@ pub(crate) enum CacheSearchOutcome {
 
 #[allow(clippy::too_many_arguments)]
 fn scan_row_range(
-    file: &File,
-    name: &str,
     rows: &[CachedRow],
     from_idxs: &[u16],
     row_start: usize,
@@ -514,13 +704,10 @@ fn scan_row_range(
     want_seat: Option<u16>,
     cutoff: Option<i64>,
     deadline: Instant,
-    on_match: &mut impl FnMut(&Row) -> bool,
-    faults: &mut Vec<String>,
+    hits: &mut NewestHits,
     room_stopped: &mut bool,
-    capped: &mut bool,
-) -> bool {
-    let mut unreadable = false;
-    for idx in row_start..row_end {
+) {
+    for idx in (row_start..row_end).rev() {
         if idx & 255 == 0 && Instant::now() >= deadline {
             *room_stopped = true;
             break;
@@ -544,23 +731,8 @@ fn scan_row_range(
         if !std::str::from_utf8(text).is_ok_and(|t| t.contains(lowered)) {
             continue;
         }
-        let Ok(raw) = read_exact_span(file, row.at, row.len) else {
-            faults.push(format!("{name} (unreadable)"));
-            unreadable = true;
-            break;
-        };
-        let Ok(text_line) = std::str::from_utf8(&raw) else {
-            continue;
-        };
-        let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text_line) else {
-            continue;
-        };
-        if on_match(&m) {
-            *capped = true;
-            break;
-        }
+        hits.offer_span(Some(row.ts_epoch), row.at, row.len);
     }
-    unreadable
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -575,8 +747,9 @@ pub(crate) fn search_room_cached(
     seat: Option<&str>,
     cutoff: Option<i64>,
     line_cap: u64,
+    spill_dir: Option<&Path>,
     deadline: Instant,
-    mut on_match: impl FnMut(&Row) -> bool,
+    hits: &mut NewestHits,
     faults: &mut Vec<String>,
 ) -> CacheSearchOutcome {
     let slot = {
@@ -598,7 +771,10 @@ pub(crate) fn search_room_cached(
             && h.len <= size
             && file_probe(file, h.len).as_ref() == Some(&h.probe)
     });
-    let mut h = kept.unwrap_or_else(|| HeldSearchRoom::new(dev, ino, line_cap, key_bytes));
+    let spill_path = spill_dir.map(|dir| spill_file_path(dir, path));
+    let mut h = kept.unwrap_or_else(|| {
+        HeldSearchRoom::new(dev, ino, line_cap, key_bytes, spill_path)
+    });
     let mut tail = TailOverlay::default();
     let mut synced_new = false;
     let mut overflowed = false;
@@ -672,8 +848,14 @@ pub(crate) fn search_room_cached(
                         break;
                     }
                     if h.live_payload_bytes() > MAX_ROOM_BYTES {
-                        overflowed = true;
-                        break;
+                        // Too big for the heap cap: move the sealed chunks to the room's spill file
+                        // and keep only the row index here, so the room still answers whole searches
+                        // instead of streaming its whole JSONL on every call. When spilling is
+                        // unavailable or the index alone still exceeds the cap, degrade as before.
+                        if !h.migrate_to_spill() || h.live_payload_bytes() > MAX_ROOM_BYTES {
+                            overflowed = true;
+                            break;
+                        }
                     }
                 } else {
                     if cap_exceeded {
@@ -725,16 +907,47 @@ pub(crate) fn search_room_cached(
     }
 
     let mut room_stopped = sync_stopped;
-    let mut capped = false;
     if sync_unreadable {
         faults.push(format!("{name} (unreadable)"));
     } else if !sync_stopped {
+        // Newest first: the unterminated last line, the unsealed rows, then the sealed chunks from the last.
+        if let Some(t) = &tail.row {
+            let matches_seat = seat.is_none_or(|s| t.from == s);
+            let matches_since = cutoff.is_none_or(|cut| t.ts_epoch.is_some_and(|ep| ep >= cut));
+            if matches_seat && matches_since && t.text_lower.contains(lowered) {
+                hits.offer_span(t.ts_epoch, t.at, t.len);
+            }
+        }
         let seat_idx = seat.map(|s| h.find_seat(s));
         if !matches!(seat_idx, Some(None)) {
             let want_seat = seat_idx.flatten();
             let mut scratch = Vec::new();
-            let mut unreadable = false;
-            for chunk in &h.chunks {
+            let mut cbuf: Vec<u8> = Vec::new();
+            if h.tail_row_start < h.rows.len() {
+                let tail_skip_cutoff =
+                    cutoff.is_some_and(|cut| h.tail_max_ts == TS_NONE || h.tail_max_ts < cut);
+                let tail_skip_seat =
+                    want_seat.is_some_and(|w| !h.from_idxs[h.tail_row_start..].contains(&w));
+                if !tail_skip_cutoff && !tail_skip_seat {
+                    scan_row_range(
+                        &h.rows,
+                        &h.from_idxs,
+                        h.tail_row_start,
+                        h.rows.len(),
+                        &h.tail_text,
+                        lowered,
+                        want_seat,
+                        cutoff,
+                        deadline,
+                        hits,
+                        &mut room_stopped,
+                    );
+                }
+            }
+            for chunk in h.chunks.iter().rev() {
+                if room_stopped {
+                    break;
+                }
                 if Instant::now() >= deadline {
                     room_stopped = true;
                     break;
@@ -747,19 +960,32 @@ pub(crate) fn search_room_cached(
                         continue;
                     }
                 }
+                let src: &[u8] = match &chunk.data {
+                    ChunkData::Mem(d) => d,
+                    ChunkData::Disk { off, len } => {
+                        cbuf.clear();
+                        cbuf.resize(*len as usize, 0);
+                        let read = h
+                            .spill
+                            .as_ref()
+                            .is_some_and(|s| s.file.read_exact_at(&mut cbuf, *off).is_ok());
+                        if !read {
+                            faults.push(format!("{name} (unreadable)"));
+                            break;
+                        }
+                        &cbuf
+                    }
+                };
                 let raw_buf: &[u8] = if chunk.compressed {
-                    if !lz4_decompress(&chunk.data, chunk.raw_len, &mut scratch) {
+                    if !lz4_decompress(src, chunk.raw_len, &mut scratch) {
                         faults.push(format!("{name} (unreadable)"));
-                        unreadable = true;
                         break;
                     }
                     &scratch
                 } else {
-                    &chunk.data
+                    src
                 };
-                if scan_row_range(
-                    file,
-                    name,
+                scan_row_range(
                     &h.rows,
                     &h.from_idxs,
                     chunk.row_start,
@@ -769,57 +995,9 @@ pub(crate) fn search_room_cached(
                     want_seat,
                     cutoff,
                     deadline,
-                    &mut on_match,
-                    faults,
+                    hits,
                     &mut room_stopped,
-                    &mut capped,
-                ) {
-                    unreadable = true;
-                    break;
-                }
-                if capped || room_stopped {
-                    break;
-                }
-            }
-            if !unreadable && !capped && !room_stopped && h.tail_row_start < h.rows.len() {
-                let tail_skip_cutoff =
-                    cutoff.is_some_and(|cut| h.tail_max_ts == TS_NONE || h.tail_max_ts < cut);
-                let tail_skip_seat =
-                    want_seat.is_some_and(|w| !h.from_idxs[h.tail_row_start..].contains(&w));
-                if !tail_skip_cutoff && !tail_skip_seat {
-                    let _ = scan_row_range(
-                        file,
-                        name,
-                        &h.rows,
-                        &h.from_idxs,
-                        h.tail_row_start,
-                        h.rows.len(),
-                        &h.tail_text,
-                        lowered,
-                        want_seat,
-                        cutoff,
-                        deadline,
-                        &mut on_match,
-                        faults,
-                        &mut room_stopped,
-                        &mut capped,
-                    );
-                }
-            }
-        }
-        if !capped && !room_stopped {
-            if let Some(t) = &tail.row {
-                let matches_seat = seat.is_none_or(|s| t.from == s);
-                let matches_since = cutoff.is_none_or(|cut| t.ts_epoch.is_some_and(|ep| ep >= cut));
-                if matches_seat && matches_since && t.text_lower.contains(lowered) {
-                    if let Ok(raw) = read_exact_span(file, t.at, t.len) {
-                        if let Ok(text_line) = std::str::from_utf8(&raw) {
-                            if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text_line) {
-                                let _ = on_match(&m);
-                            }
-                        }
-                    }
-                }
+                );
             }
         }
     }
@@ -984,10 +1162,11 @@ mod tests {
             fh.flush().unwrap();
         }
 
+        let spill_dir = dir.join("spill");
         let run_search = |pat: &str, seat: Option<&str>, cutoff: Option<i64>| -> Vec<String> {
             let file = File::open(&path).unwrap();
             let meta = file.metadata().unwrap();
-            let mut hits = Vec::new();
+            let mut hits = NewestHits::new(100);
             let mut faults = Vec::new();
             let outcome = search_room_cached(
                 &file,
@@ -1000,16 +1179,20 @@ mod tests {
                 seat,
                 cutoff,
                 1 << 20,
+                Some(&spill_dir),
                 Instant::now() + Duration::from_secs(60),
-                |row| {
-                    hits.push(field(row, "id", ""));
-                    false
-                },
+                &mut hits,
                 &mut faults,
             );
             assert!(matches!(outcome, CacheSearchOutcome::Done { room_stopped: false }));
             assert!(faults.is_empty(), "unexpected faults: {faults:?}");
-            hits
+            hits.kept
+                .values()
+                .filter_map(|hit| match hit {
+                    HitRow::Ready(row) => Some(field(row, "id", "")),
+                    HitRow::Span { at, len } => read_row_span(&file, *at, *len).ok().flatten().map(|row| field(&row, "id", "")),
+                })
+                .collect()
         };
 
         // Sealed early chunk hit, oversized chunk hit, recent tail hit, and cutoff/seat filters.
@@ -1102,5 +1285,209 @@ mod tests {
         h.evict_to_caps(&newer, 4, 3_000_000);
         assert!(h.total <= 3_000_000, "byte cap must hold: total={}", h.total);
         assert!(!h.rooms.contains_key(&big_a), "oldest large room evicted under byte cap");
+    }
+
+    fn thread_rchar() -> u64 {
+        let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+        io.lines()
+            .find_map(|l| l.strip_prefix("rchar:").and_then(|v| v.trim().parse().ok()))
+            .unwrap()
+    }
+
+    // A room whose held payload would pass MAX_ROOM_BYTES keeps only its row index in heap and
+    // spills its sealed text chunks to a per-room file: every row stays searchable, heap stays
+    // bounded, and warm searches read the spill file — never the whole JSONL again.
+    #[test]
+    fn oversized_room_spills_and_stays_correct_and_bounded() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-search-cache-spill-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("huge-room.jsonl");
+        let spill_dir = dir.join("spill");
+        let spill_file = spill_file_path(&spill_dir, &path);
+
+        // ~70 rows x ~520KB of mostly-random text: lz4 seals it to ~0.8x, so the held payload
+        // lands well past MAX_ROOM_BYTES while the JSONL on disk is only modestly larger.
+        const ROWS: usize = 70;
+        const ROW_TEXT: usize = 520_000;
+        {
+            // One random pool; each row takes a fresh slice so chunks stay incompressible.
+            let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+            let mut next = move || {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                rng.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56
+            };
+            let alpha = b"abcdefghijklmnopqrstuvwxyz0123456789 ";
+            let rand_len = ROW_TEXT * 3 / 4;
+            let pool_len = ROWS * rand_len + 16;
+            let pool: Vec<u8> = (0..pool_len).map(|_| alpha[(next() % 37) as usize]).collect();
+            let prose = "the quick brown fox jumps over the lazy dog. ".repeat(2600);
+            let mut fh = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            for i in 0..ROWS {
+                let mut text = String::with_capacity(ROW_TEXT + 64);
+                text.push_str(std::str::from_utf8(&pool[i * rand_len..i * rand_len + rand_len]).unwrap());
+                text.push_str(&prose);
+                let needle = if i == 3 {
+                    Some("needle-early")
+                } else if i == ROWS / 2 {
+                    Some("needle-mid")
+                } else if i == ROWS - 1 {
+                    Some("needle-late")
+                } else {
+                    None
+                };
+                if let Some(n) = needle {
+                    text.insert_str(0, n);
+                    text.push(' ');
+                }
+                let seat = if i == ROWS - 1 { "seat-beta" } else { "seat-alpha" };
+                let ts = if i + 5 >= ROWS {
+                    "2026-12-20T00:00:00Z"
+                } else {
+                    "2026-01-01T00:00:00Z"
+                };
+                let line = serde_json::to_string(&json!({
+                    "id": format!("h{i:05x}"),
+                    "ts": ts,
+                    "from": seat,
+                    "room": "huge-room",
+                    "text": text,
+                }))
+                .unwrap();
+                writeln!(fh, "{line}").unwrap();
+            }
+            fh.flush().unwrap();
+        }
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        assert!(file_len > 30 * 1024 * 1024, "test room must be large, got {file_len}");
+
+        let run_search = |pat: &str, seat: Option<&str>, cutoff: Option<i64>| -> (CacheSearchOutcome, Vec<String>) {
+            let file = File::open(&path).unwrap();
+            let meta = file.metadata().unwrap();
+            let mut hits = NewestHits::new(100);
+            let mut faults = Vec::new();
+            let outcome = search_room_cached(
+                &file,
+                &path,
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                "huge-room",
+                &pat.to_lowercase(),
+                seat,
+                cutoff,
+                1 << 20,
+                Some(&spill_dir),
+                Instant::now() + Duration::from_secs(120),
+                &mut hits,
+                &mut faults,
+            );
+            assert!(faults.is_empty(), "unexpected faults: {faults:?}");
+            let ids = hits
+                .kept
+                .values()
+                .filter_map(|hit| match hit {
+                    HitRow::Ready(row) => Some(field(row, "id", "")),
+                    HitRow::Span { at, len } => read_row_span(&file, *at, *len)
+                        .ok()
+                        .flatten()
+                        .map(|row| field(&row, "id", "")),
+                })
+                .collect();
+            (outcome, ids)
+        };
+
+        // Cold search: syncs the room, exceeds MAX_ROOM_BYTES, spills, and still answers.
+        let (outcome, ids) = run_search("needle-early", None, None);
+        assert!(
+            matches!(outcome, CacheSearchOutcome::Done { room_stopped: false }),
+            "cold search must complete from the spilled cache, not fall back"
+        );
+        assert_eq!(ids, vec!["h00003".to_string()]);
+
+        // The room must be held — not dropped to the stream fallback — with heap bounded and
+        // every sealed chunk on disk.
+        {
+            let held = hold().lock().unwrap();
+            let entry = held
+                .rooms
+                .get(&path)
+                .unwrap_or_else(|| panic!("oversized room must stay cached after spill"));
+            let slot = Arc::clone(&entry.0);
+            drop(held);
+            let guard = slot.lock().unwrap();
+            let h = guard.as_ref().expect("held slot must be populated");
+            assert!(
+                h.heap_bytes < MAX_ROOM_BYTES,
+                "spilled room heap {} must stay under MAX_ROOM_BYTES {}",
+                h.heap_bytes,
+                MAX_ROOM_BYTES
+            );
+            assert!(
+                h.chunks.iter().all(|c| matches!(c.data, ChunkData::Disk { .. })),
+                "every sealed chunk must be spilled"
+            );
+            assert!(!h.chunks.is_empty(), "spilled room must retain its chunk index");
+        }
+        assert!(spill_file.exists(), "spill file must exist at {}", spill_file.display());
+        let spill_len = std::fs::metadata(&spill_file).unwrap().len();
+        assert!(spill_len > 20 * 1024 * 1024, "spill file must hold the sealed text, got {spill_len}");
+
+        // Warm searches stay correct across seat and cutoff filters, and each one reads at
+        // most the spill bytes its chunks need — never the whole JSONL again.
+        let before = thread_rchar();
+        let (_, ids) = run_search("needle-mid", None, None);
+        assert_eq!(ids, vec!["h00023".to_string()]);
+        let unfiltered_read = thread_rchar() - before;
+        assert!(
+            unfiltered_read < file_len,
+            "unfiltered warm search read {unfiltered_read} bytes, must stay under room size {file_len}"
+        );
+
+        let (_, ids) = run_search("needle-late", Some("seat-alpha"), None);
+        assert!(ids.is_empty(), "seat filter must exclude seat-beta row: {ids:?}");
+        let (_, ids) = run_search("needle-late", Some("seat-beta"), None);
+        assert_eq!(ids, vec!["h00045".to_string()]);
+        let cutoff = parse_ts_epoch("2026-12-01T00:00:00Z");
+        let (_, ids) = run_search("needle-early", None, cutoff);
+        assert!(ids.is_empty(), "cutoff must exclude old rows: {ids:?}");
+
+        // A seat-filtered hit reads only the chunks that can hold the seat — a small slice
+        // of the spill, nowhere near the whole room file.
+        let before = thread_rchar();
+        let (_, ids) = run_search("needle-late", Some("seat-beta"), None);
+        assert_eq!(ids, vec!["h00045".to_string()]);
+        let filtered_read = thread_rchar() - before;
+        assert!(
+            filtered_read * 8 < file_len,
+            "seat-filtered search read {filtered_read} bytes, must stay under 1/8 of room size {file_len}"
+        );
+
+        // Appends keep working through the spill: a new row is found on the next search.
+        {
+            let mut fh = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let line = serde_json::to_string(&json!({
+                "id": "hfffff",
+                "ts": "2026-12-21T00:00:00Z",
+                "from": "seat-gamma",
+                "room": "huge-room",
+                "text": "needle-appended row",
+            }))
+            .unwrap();
+            writeln!(fh, "{line}").unwrap();
+        }
+        let (_, ids) = run_search("needle-appended", None, None);
+        assert_eq!(ids, vec!["hfffff".to_string()]);
+
+        // Eviction removes the spill file with the room.
+        evict(&path);
+        assert!(!spill_file.exists(), "spill file must be removed on eviction");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

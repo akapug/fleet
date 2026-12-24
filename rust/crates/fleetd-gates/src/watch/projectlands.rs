@@ -80,7 +80,10 @@ fn num(x: Option<f64>) -> String {
 
 /// Python's `%g` for the hours a line names.
 fn g(x: f64) -> String {
-    super::lands::fmt_g(x)
+    if (x - x.round()).abs() < 1e-12 {
+        return format!("{}", x.round() as i64);
+    }
+    format!("{x:.6}").trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 fn number(v: Option<&Value>) -> Option<f64> {

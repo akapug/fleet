@@ -31,7 +31,7 @@ func TestNoMuxNeverDiscoversOrDropsSharedControl(t *testing.T) {
 	if _, err := os.Stat(controlBase); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("private calls touched shared-control storage: %v", err)
 	}
-	if exits := d.lines(t, "exit"); len(exits) != 0 {
+	if exits := d.lines(t, "stop"); len(exits) != 0 {
 		t.Fatalf("private call retired a shared master: %v", exits)
 	}
 	dials := d.lines(t, "dial")

@@ -1,10 +1,13 @@
 # fleetd socket protocol — v1.1
 
-The contract between the compiled client (`client/`, Go) and fleetd
-(the paired reviewer seat's skeleton on staging). One writer per domain lives in fleetd;
+Some sections name Python functions (`compose`, `NativeRegistry`, `fabd.client`) of the earlier server this
+protocol was taken from. They describe behavior, and those files aren't in this repository.
+
+The contract between the compiled client (this folder, Go) and fleetd
+(the crate `fleetd-front`). One writer per domain lives in fleetd;
 the client carries no policy and no state.
 
-v1.1 cures the paired reviewer's BREAKs on v1 (a paired-review chat row): the handshake and
+v1.1 cures the breaks a review found in v1: the handshake and
 the one-request limit now share one connection explicitly, frame bounds and
 per-phase deadlines are named, socket resolution fails closed on an explicit
 state root, and hook failure semantics distinguish "no answer" from a
@@ -54,7 +57,7 @@ depth never breaks the socket and the endpoint stays where this names it.
 ## Pages
 
 A list answer can pass one frame (at 10x `fab task list --json` is 48.5 MB), so a list route answers in pages its
-client follows (`fleetd/pager.py`). The routes that do: `task.list`, `task.show`, `work.list` (their `stdout` streams)
+client follows. The routes that do: `task.list`, `task.show`, `work.list` (their `stdout` streams)
 and `owner.run` (`fab dispatch list`, `fab owed`: their `lines` stream).
 
 - The request carries `"pages": true`: this client follows pages. Any route takes the member, as it takes `auth`; only a
@@ -75,7 +78,7 @@ and `owner.run` (`fab dispatch list`, `fab owed`: their `lines` stream).
 A write a client retries after a try it gave up on carries one `"attempt"` (16 to 64 lowercase hex) on every try of it; `chatRetry`
 mints it once per call. The try given up on is still running in fleetd, so fleetd keeps one run per (caller, op, attempt, the
 request's digest): a later try joins that run and answers what it answers, and once it finished, a try answers from a memo of at
-most `attempt_memo` writes held `attempt_memo_timeout` seconds (`fleetd/server.py` Limits). A run that raised is not held. Any route
+most `attempt_memo` writes held `attempt_memo_timeout` seconds. A run that raised is not held. Any route
 takes the member; only a writing route joins on it. Another caller, or another request under a reused attempt, is its own write.
 A fleetd from before attempts answers `unsupported_field`, and the client sends the same request once more without it.
 
@@ -120,8 +123,7 @@ fleetd-seat-auth/1 \0 <domain_id> \0 <challenge> \0 <public_key_hex>
 The challenge is new per connection, so no extra round trip is spent and a
 captured proof answers nothing else. No `auth` means no caller: `ping`, `hook`
 and the `*.stats` counters still answer, and any other op refuses
-`authentication_required`. `tests/fleetd/test_seatauth.py` and
-the retired identity gate test recorded what this proves.
+`authentication_required`.
 
 Authorization failures keep `ok:false` and `error:"AUTH_DENIED"`. The canonical
 store check supplies `detail`: the missing capability or inactive scoped grant,
@@ -310,24 +312,18 @@ is refused, not revived. No service starts, pin changes, deploys or real LAND oc
 
 Health and budget probe. Cheapest possible round trip.
 
-### `ops.stats` (fleetd-rs only)
+### `ops.stats`
 
 ```json
 → {"op":"ops.stats"}
-← {"ok":true,"data":{"front":"fleetd-rs.native","pid":1,"at":1796000000,"started_at":1795990000,"uptime_s":10000,
-   "window_s":900,"bucket_edges_ms":[0.05,...],"totals":{"since_start":{...},"window":{...}},
-   "ops":{"chat.rows":{"since_start":{"calls":9,"answered":8,"forwarded":0,"refused":1,"error":0,
-   "p50_ms":1.0,"p99_ms":5.0,"p99_censored":false},"window":{...},"refusals":{"op_not_native":1}}}}}
+← {"ok":true,"data":{"pid":1,"uptime_s":10000,"totals":{"calls":9,...},
+   "ops":{"chat.rows":{"calls":9,"answered":8,"refused":1,"refusals":{"handler_deadline":1},
+   "p50_ms":1.0,"p99_ms":5.0,"max_ms":7.2,...},...},"memory":{...},...}}
 ```
 
-Which front answered: each fleetd-rs socket counts every call it took in, by op and by the answer that went on the
-wire (rust/crates/fleetd-core/src/opmeter.rs). `answered` is this socket's own handler; `forwarded` an ok answer a
-dispatch hook gave without one (the primary socket relaying the Python backend); `refused` any refusal, by reason
-(`op_not_native` hand-backs split `op_not_native:slow` / `op_not_native:saturated`); `error` `internal_error` or a
-panicked handler. p50/p99 are nearest-rank bucket upper edges over the answered and forwarded calls, since start and
-over the last `window_s`. Unauthenticated and served on both sockets whatever `--native-ops` names; the Python front
-has no such op (its per-call record is fleetd/frontrecord.py's `ok`). Read it with
-`python3 -c 'from fleetd import seatclient; import json; print(json.dumps(seatclient.call("<fleet global>/fleetd-front/run/fleetd-native.sock", None, {"op": "ops.stats"})))'`.
+What the server answered since it started, by op: `answered` calls, `refused`
+calls with each reason under `refusals`, and the time from the request read to the answer written. p50 and p99 are the
+upper edges of their buckets. It needs no proof: after the hello, any client of this protocol can ask.
 
 ### `hook`
 
@@ -401,13 +397,12 @@ the action goes ahead (https://code.claude.com/docs/en/hooks). A miss
 must be a non-blocking error: fleetd down may never arrest every hooked
 call. The residual is per-harness — only Claude Code's
 no-answer exit semantics are verified against its docs; codex and the
-others are unread — so the hook renderer (early's `spec_command`; here the release door's
-`_front_hook_command` in the release deploy script) renders
+others are unread — so the hook renderer renders
 `fleetc hook` only for a home whose harness `hooks.fleetc_harnesses` names.
 
 **The always-hold denials (explicit denials and nested-spawn
-refusal always hold).** Ahead of any miss fleetd publishes `<state root>/hook-holds.json`
-(fleetd/hooks/holds.py), the state root being the socket's grandparent, beside
+refusal always hold).** Ahead of any miss fleetd publishes `<state root>/hook-holds.json`,
+the state root being the socket's grandparent, beside
 `hooks-unanswered.jsonl`. On every NO ANSWER, and only then, the client reads
 that one file. Each hold is data: an `event`, a list of `when` clauses over the
 payload (`field`, dotted for a nested object, and one test: `in` a list of
@@ -450,8 +445,8 @@ Consequences, stated so neither side guesses:
   because it arrests the fleet; an unanswered call runs and is counted,
   loudly. Until a gate policy registers, fleetd has no answer for any
   event and every well-formed `hook` request is `ok:false
-  hook_unavailable`. The real policy (fleetd/hooks/policy.py, `python3 -S -m
-  fleetd`) answers the events `fleetd.hook_events` lists, each a function
+  hook_unavailable`. The real policy
+  answers the events `fleetd.hook_events` lists, each a function
   call in fleetd, and adds two reasons with the same meaning: `hook_failed` (the
   body crashed) and `hook_deadline` (past `fleetd.hook_policy_seconds`). A caller
   it cannot stand in for (another fleet home) is `hook_unavailable`, and so is a
@@ -459,8 +454,8 @@ Consequences, stated so neither side guesses:
   under that name in `hook.stats`): the client's cold tail runs it where one is
   rendered, and past that the call runs unchecked and counted. PreToolUse on Bash
   and Monitor, the refusals of the file tools, PostToolUse, PostToolUseFailure and
-  Stop are the judge (fleetd/hooks/judge.py): the rungs named in the `judge.rungs`
-  setting, each one file in fleetd/hooks/rungs/ naming the events it answers, over
+  Stop are the judge: the rungs named in the `judge.rungs`
+  setting, each naming the events it answers, over
   one read of the shell text. A rung that reaches what hasn't moved raises the
   not_moved answer above, so a stop that might hold goes to the old guard whole,
   and so does a Write or Edit the file checks pass. A rung that can't tell allows the call and counts it under
@@ -512,7 +507,7 @@ as `fleetd.hook_policy_seconds`), which the hook adapter — the thing
 that invokes `fleetc hook` — reads when it renders the command line and
 passes the event's value as an explicit `--timeout`. An event the
 setting does not name stays on fleet-hook; an explicit `--timeout`
-always wins over the default. A front seat's switched command (fleet 0.1's deploy script `_front_hook_command`) renders its `--timeout` from
+always wins over the default. A front seat's switched command renders its `--timeout` from
 `fleetd.hook_policy_seconds` itself, capped by the wrapper's budget and
 the harness's timeout, and carries it as `FLEET_HOOK_PATIENCE_MS` in the
 client's environment; the policy, which reads the caller's environment
@@ -577,7 +572,7 @@ appends ONE JSON line to `<state_root>/hooks-unanswered.jsonl`:
 ### Authenticated domain ops (staging)
 
 `session.whoami`, `settings.*` and `events.*` — the platform-settings
-domains (`fleetd/settingsops.py` serves the agreed contract). Every
+domains. Every
 one is AUTHENTICATED by the proof above. A request with no proof answers
 `{"ok":false,"error":"authentication_required"}`, and a key that did not
 sign this connection's challenge answers the same, exit 2 like any other
@@ -586,7 +581,7 @@ or `$FLEETD_KEY_FILE` and derives no seat's path from the socket, because a defa
 would be one seat's key for every seat. The one key it finds by itself is the
 owner's, `<state root>/owner-key.json`, and only for a process that is plainly
 his terminal: a tty on stdin, no seat or agent mark, no unit or seat cgroup
-(`client/cmd/fleet/ownerkey.go`). A read whose authority changed
+(`cmd/fleet/ownerkey.go`). A read whose authority changed
 while it ran answers `{"ok":false,"error":"authority_lost"}`. `ping`,
 `version` and `hook` stay proofless by design (hook must answer without identity).
 
@@ -645,8 +640,7 @@ checks still apply. Without it, the refusal reports the old count, not its conte
 intent ledger remain unchanged. Already-empty overrides are no-ops without the flag. A set or revert of
 `subagent_cap.by_family` that raises, uncaps, lets lapse or removes a standing 1-lane-class word (its premise or ledger
 reason says `one-lane`, `one lane` or `1-lane`) answers `refused`, nothing written, naming the word, its reason and
-`fleet capacity set <name> <n> --force`; no field of these ops overrides it (fleetd/capwordvalues.py `settings_refusal`;
-fleetd-rs defers to Python with `op_not_native` a word it reads narrower: not ASCII, or a count past i64). Revert takes `key` XOR `keys` XOR `all:true`; `all:true`
+`fleet capacity set <name> <n> --force`; no field of these ops overrides it. Revert takes `key` XOR `keys` XOR `all:true`; `all:true`
 answers invalid_request, not served (a proposed cut in the project's feature checklist). An
 unversioned mutation is a new operation on every call, even when its
 desired value repeats: A → B → A restores A. For lost-reply-safe
@@ -655,7 +649,7 @@ desired value repeats: A → B → A restores A. For lost-reply-safe
 requests replay their original receipt without remutation; unversioned
 requests cannot distinguish a retry from a new intention.
 
-A PROJECT LEAD holds `settings.scoped_set` instead of `settings.set` (fleetd/scopedsettings.py). Its
+A PROJECT LEAD holds `settings.scoped_set` instead of `settings.set`. Its
 `settings.set` and `settings.cli_write set` are admitted as that narrower verb and judged against the caller's own
 seat and its authored-team roster: it may write `subagent_cap.by_family` words naming its own seat or a roster seat,
 and the write is MERGED, so a word naming anyone else already standing rides through untouched. Any other key is
@@ -794,20 +788,11 @@ source factory must bind this request's cwd and proved seat; a daemon-global or
 previous caller's binding refuses before any lease token can be printed. The
 factory owns source lifetime. The handler never installs mutation providers.
 
-Default composition does not yet install task/work handlers: complete native
-source registration, effective settings, org selection, proof observations and
-priorities remain unfinished. The explicit offline work CLI uses captured
-settings/projects and is not proof of their live native acquisition.
-
 The staging-only copied-estate task reader, its task-facts join and its proof runner were retired on 11-22
 (litany #15): no shipped verb read a copied estate's tasks, and `fab task show|list` is the native task record's.
 
-`fab task priorities` is answered by the native task record (fleetd/follow.py), ranked by
-`tasks.priorities` through `taskrows.priorities`. The source-only priorities leaves moved from
-early (taskevidence, taskpriorities, priorityinputs: the evidence seam, the archive/stall policy
-projection and its gather inputs) were never composed into a verb and were removed on 11-19
-with the `tasks.archive.*`, `tasks.mix.*`, `tasks.top.*` and `tasks.stall_notify.*` keys only
-they read.
+`fab task priorities` is answered by the native task record, ranked by
+`tasks.priorities` through `taskrows.priorities`.
 
 `Owner.claim_history(rows)` is an explicit native claim-history capability over
 that same strict task owner and exact snapshot, not another ledger scanner.
@@ -894,12 +879,12 @@ caller's, and runs the owner-route refusal again. `SignRow` refuses bytes that d
 `chat.read`, `chat.post_prepare` and `chat.wait` take `client`: what only the calling process knows, as one field (`cwd`, `family`, `backend`,
 `sha_skip`, `shas`, `label`, and for `chat.wait` `release` and `replace`). A room named nowhere comes from `cwd`'s checkout. `family` and `backend` choose the short rendering, `label` is a child's
 advisory `display_from`, and `shas` is the padded-sha check as the client measured it in its own checkout: one
-`{"token", "prefix", "real"}` per 40-hex token of the call that the checkout can't name (client/cmd/fleet/chatsha.go); fleetd
+`{"token", "prefix", "real"}` per 40-hex token of the call that the checkout can't name (cmd/fleet/chatsha.go); fleetd
 judges it and runs no git. `chat.meld` also takes `stale` on an `invite --tip` or an `agree ROOM TIP`: whether the checkout holds later
-work on the tip's lane or task, and whether its trunk already holds the tip (client/cmd/fleet/chatstale.go), which fleetd prints as
+work on the tip's lane or task, and whether its trunk already holds the tip (cmd/fleet/chatstale.go), which fleetd prints as
 a STALE TIP or LANDED TIP warning, never a refusal. None of them authorizes anything. `chat.post_prepare` answers
 `notes`, printed before signing, with the padded-sha warnings. `--to-integrator` and a retired room's target are the server's. After a write,
-`fleetd/chatread/parts/rotate.py` cuts a room past `chat.room_size_cap_bytes` under the shared locks, and `notes` carries the rested and
+the server cuts a room past `chat.room_size_cap_bytes` under the shared locks, and `notes` carries the rested and
 no-beacon lines for each addressee.
 
 `chat.ack` takes `args`, `note` and `session` and answers lines. One record per room goes to `state/ack/<room>.jsonl`, never a row in the room.
@@ -930,9 +915,9 @@ the last twelve `i/o timeout` while `ping` answered in 3 ms).
 ← {"ok":true,"data":{"moved":true}}
 ```
 
-A wait from a seat with no chat roster row is refused before anything arms (`no_roster`, fleetd/chatread/ops.py `wait_op`). The
+A wait from a seat with no chat roster row is refused before anything arms (`no_roster`). The
 client answers that refusal with the `chat.join` that `fleet chat join` sends, once per process, and asks again
-(client/cmd/fleet/main.go `chatWaitNoRoster`); a shell with no `FLEET_CHAT_NAME`, or a wait for a seat the key does not
+(cmd/fleet/main.go `chatWaitNoRoster`); a shell with no `FLEET_CHAT_NAME`, or a wait for a seat the key does not
 prove, prints the refusal and joins nothing.
 
 - **A write tells the plane.** A commit notes its room, an inotify watch on the room directories notes a row another process appended, and a
@@ -959,7 +944,7 @@ prove, prints the refusal and joins nothing.
   For the key's own seat, `--replace` arms the newest wait and sends `client.replace: true`, which exempts it from the duplicate-beacon refusal
   (a second live arm on one command is refused, but the caller who asked to replace is not a duplicate).
 - **`chat.wait_carry` carries a moved seat's wait over, and ends nothing.** `{"op":"chat.wait_carry","release":"<release>"}`, asked with the
-  seat's own key (scripts/move_seat.py asks it for the seat it moves), marks the seat moved onto `<release>`, a directory name under the
+  seat's own key, marks the seat moved onto `<release>`, a directory name under the
   estate's `releases/`, and answers `{"seat","release","waits":[{"pid","kind","release"}]}`: the seat's waits as this fleetd last heard
   them. From then on each `chat.wait` of that seat whose `client.release` names another release answers `moved` before it looks, parked
   or at its next call, with the token it came with, so no ring is in flight. `fleetc chat wait` sends `client.release` (the release its
@@ -981,7 +966,7 @@ prove, prints the refusal and joins nothing.
 
 ### The resident's key: `meld.block`, `meld.signer` and `machine.key.rotate`
 
-One key per machine signs for every bot and every agreement, and only the resident holds it (`fleetd/machinekey.py`).
+One key per machine signs for every bot and every agreement, and only the resident holds it.
 A seat never signs as another: its `meld.block` names no seat (a `seat` field is `unsupported_field`), the resident
 takes the name from the connection's proof, and two seats' AGREED on one tip is a `fabd-agreement/1` record the
 resident signs (SSHSIG). A bot's row is signed by the same key with the bot's label stamped in `from`; a reader
@@ -1019,21 +1004,21 @@ revoked key's rows read BAD-SIG, and fabd's `admin.agreement.signer.revoke` unde
 Transport+exec consumes ~6–20% of the 50 ms bound by machine; fleetd's
 internal hook work is the residual. The domain-op row is the client
 test's asserted bound (generous for shared CI); measured round trips
-are logged by `go test ./internal/sock/ -run TestFleetdDomainOpsEndToEnd -v`.
+come from an end-to-end test that isn't in this copy.
 
 ## fabd — the job daemon (NO wire change; this is a port of the existing wire)
 
-`fabd` (fabd/server.py) is the job-state daemon
+`fabd` (the crate `fleetd-fab`) is the job-state daemon
 `fab test`, `fab build`, `fab job`, `fab config` and `fabc whoami` talk
 to. It speaks this document's transport and handshake with four deltas,
-all of which the compiled client (`client/cmd/fabc`, package
-`client/internal/fabd`) already implements — no protocol revision was
+all of which the compiled client (`cmd/fabc`, package
+`internal/fabd`) already implements — no protocol revision was
 needed, this section records what the port had to match.
 
 - **Admin-token hello carries a TOP-LEVEL `token`**, not
   `extensions.token`; key bindings omit it. `client` is `"fabc/0.1"`.
   `requires` is honored the same way (`MISSING_FEATURE` refusal).
-- **The ack is richer**: `{"ok":true,"proto":1,"server":"fabd/...",
+- **The ack is richer**: `{"ok":true,"proto":1,"server":"...",
   "min_proto":1,"max_proto":1,"domain_id","challenge","writer_epoch",
   "schema_version","state_model_floor","features":[...],"principal",
   "fleet","principal_name"}`. A local key binding signs this connection's
@@ -1055,7 +1040,7 @@ needed, this section records what the port had to match.
   rerun of the same DATA resumes there. A frame fabd sends before it has
   read a stream (a refusal) is read after the send fails, and the gateway
   bridge passes it on.
-  The Python client sends DATA file by file where fabd serves `input.have`
+  A client may send DATA file by file where fabd serves `input.have`
   (an older fabd answers UNKNOWN_OPERATION and gets the one tar above): the
   input's digest is the sha256 of a canonical manifest (`fabd-input-2`,
   nodejob.input_manifest) naming each path's kind, mode and the sha256 of a
@@ -1083,7 +1068,7 @@ needed, this section records what the port had to match.
   `INPUT_INCOMPLETE` means the raw stream ended early; checksum/authorization/
   size refusals are not transport retries. Only a complete SHA-256-checked blob
   is renamed to its read-only final path; a checksum mismatch drops the bad part.
-  After a cut or lost ACK the Python client asks `input.have` again before any
+  After a cut or lost ACK the client asks `input.have` again before any
   resend. Completed blobs are omitted and partial blobs start at the server's
   cursor. The existing `fabd.client.RETRY_DELAYS` (0.5, 1, 2, 4, 8 seconds) is
   the shared, finite no-answer retry budget for that upload and its reconciliation
@@ -1116,7 +1101,7 @@ Ops the in-scope verbs use: `whoami`, `config.get`, `config.set`,
 `job.submit`, `job.get`, `job.wait`, `job.list`, `job.log`, `job.cancel`,
 `job.resize`, `job.top`, `job.reconcile`, `status.read`, `capacity.read`, `source.check`,
 `source.put`, `land.log`, `land.status`, `land.resume`, `agreement.publish` (plus `ping` and the
-`admin.*` ops the Python client still owns). `job.resize` takes `{project, job, cores}`
+`admin.*` ops). `job.resize` takes `{project, job, cores}`
 and needs the `job.cancel` grant: it moves a RUNNING job's grant between 1 and
 its ask (its unit's CPUWeight, and CPUQuota where a cap holds it), replies
 `{cores, said}` with the kernel's read-back, and refuses `RESIZE_REFUSED`
@@ -1217,9 +1202,8 @@ L was reviewed. Budget exhaustion remains honest deferred work with the next
 action visible; it is neither a test failure nor a successful land. Unknown
 pushes are reconciled by the backend before a successor can be attempted.
 
-Both clients speak `input.check`, `input.put` and `job.artifacts`
-(`client/cmd/fabc/data.go`), though `bin/fabc` still sends a call
-carrying `--input` or `--artifact` to Python. `node.list` (`fab nodes`,
+The client speaks `input.check`, `input.put` and `job.artifacts`
+(`cmd/fabc/data.go`). `node.list` (`fab nodes`,
 `fab capacity`, and listing holds) and `admin.node.hold` (`fab maint`,
 `fab book`) are the node verbs' ops. `job.submit` takes `compiler_use`, `input` (a digest
 from `input.put`), `artifacts` (literal relative paths) and
@@ -1267,8 +1251,9 @@ charge move never sees one stream per waiting client of a key.
 
 `job.get`, `job.wait`, `job.list`, and the queued rows of `status.read` and
 `capacity.read` expose the existing queue evidence as `queue`: `waited_s`
-is elapsed seconds since submission (including retries, not a measurement of
-the current queue episode), `tries` is the recorded retry count,
+is the seconds the job has waited in the queue, summed over every requeue fab
+caused, its attempts' run time left out (an overrun of its own wall starts it
+again), `tries` is the recorded retry count,
 `next_attempt_at` is a future `job_queue.not_before` epoch second or null,
 and `placement_eta_s` is null. The retry deadline is only a **next attempt not
 before** bound, never a placement ETA: pressure and occupied cores do not
@@ -1278,7 +1263,7 @@ job outside ACCEPTED has `queue: null` and never inherits an old queue refusal.
 On `capacity.read` a queued row's `queue.blocker` is `{kind: "pin", host, node:
 "held"|"excluded", owner}` when the caller's own pin that never moves (strict, or
 `node.pin_fallback` queue) names a node fabd deliberately keeps from placement,
-else null (`fabd/engine.py` pin_blocker); `owner` names who keeps the hold, never
+else null; `owner` names who keeps the hold, never
 its reason. fleetd's "unplaced jobs" bar counts such a job apart, never as fab
 failing to place.
 `reason` preserves the entire native last refusal (including every node's
@@ -1324,7 +1309,7 @@ failure. `FABD_PROJECT` and `FABD_REPO` override labels, never server grants.
 
 The local request carries `auth: {public_key, signature}`: the first two
 fields of `identity.pub` and an OpenSSH SSHSIG from `ssh-keygen -Y sign`
-under `fabd/agreements.py`'s `PROOF_NAMESPACE` (`fabd-socket/1`), over
+under the namespace `fabd-socket/1`, over
 `domain_id + NUL + challenge + NUL + public_key` (UTF-8). This is not
 fleetd's `key`/`sig` proof. Every call signs its own hello, including retries
 and reconnects; no proof is cached, no key is created or registered, and no
@@ -1338,9 +1323,12 @@ A gateway conf names host, port, user, `identity`, `known_hosts`, `alias`,
 ordered list of addresses of the same gateway (same port, same pinned host
 key); `hosts` wins over `host`, and `host` keeps the first for older
 readers. With two or more, a call dials the address remembered within
-`door_remember_s` (default 60, `client.door_remember_s`; 0 probes every
-call) under `/tmp/fabc-UID/door/`, else the first in order that accepts a
-TCP connect within `door_probe_s` (default 2, `client.door_probe_s`). A
+`door_remember_s` (default 60, `client.door_remember_s`; 0 remembers none)
+under `/tmp/fabc-UID/door/`, else one a shared connection stands to, else
+the first in order. Choosing connects to nothing: ssh's dial finds whether
+the address answers, within `ssh_connect_timeout_s`, or where that is 0
+within `door_probe_s` (default 2, `client.door_probe_s`), since the door's
+sshd counts a bare connection as a login given up. A
 no-answer before fabd's hello forgets the remembered address and goes on to
 the next in order; once the request frame went out, a no-answer is UNKNOWN
 and is never sent down a second address. With none answering, the
@@ -1363,16 +1351,15 @@ exists on that path.
   exits 2.
 - 1 — usage and local failures (bad argv, git errors, unreadable files);
   2 — an unknown top-level verb or a refusal. `fabc admin` and
-  `fabc client-init` are NOT in the compiled client's scope and stay on
-  the Python client.
+  `fabc client-init` are not in this client.
 
 ### A call cut after its request
 
 A restart of fabd ends every connection in flight, the door's ssh
 channels too (ssh exits 255 and says nothing). The request may have
 been carried out, so no answer is UNKNOWN. Some ops leave the same
-state when they arrive twice. Both clients send these again when
-they get no answer (`transport.py RESEND_SAFE`, `fabd.go ResendSafe`),
+state when they arrive twice. The client sends these again when
+it gets no answer (`fabd.go`, `ResendSafe`),
 on `call_retrying`'s schedule (0.5/1/2/4/8 s). The ops are
 `job.artifacts` (a read), `source.put` (a bundle's objects are
 stored under their own ids, and the whole bundle is sent each time)
@@ -1387,18 +1374,17 @@ On SIGTERM fabd takes no new call and lets each call in flight answer
 within `service.drain_s` (30 s). A long poll (`job.wait`,
 `land.status`) answers what it holds at once. A call still running
 when the window ends is cut, as before, and fabd's log names its op.
-The door's unit stops fabd alone (`KillMode=mixed`, owned by
-`scripts/fabd_node.py`), so the gateway's ssh channels stay up through
+The door's unit stops fabd alone (`KillMode=mixed`), so the gateway's ssh channels stay up through
 the drain.
 
 A connection that has sent no request gets this hello answer:
 
     {"ok": false, "error": "DRAINING", "wait_s": N, "detail": "..."}
 
-Nothing was asked, so both clients dial again for every op
-(`transport.py _redialing`, `fabd.go dial`). They keep dialing through
+Nothing was asked, so the client dials again for every op
+(`fabd.go`, `dial`). It keeps dialing through
 each DRAINING answer and each no-answer that comes before the request
-(the old fabd gone, the next one not yet up). They stop when the
+(the old fabd gone, the next one not yet up). It stops when the
 first DRAINING answer's `wait_s` and 20 s more have passed (`DRAIN_START_S`:
 on 11-14 the next fabd answered 0.8 to 17.2 s after each stop). The
 dials are at most 2 s apart. `wait_s` is what is left of the drain,
@@ -1413,12 +1399,7 @@ end: `node.wake` and `disk.run` (300 s), land's git steps (600 s) and
 scans (300 s), and a slow `source.put`. `source.put`, `job.artifacts`
 and `node.gc` are sent again after a cut, as above.
 
-## The two fabc files in a minted release
+## The clients in a release
 
-A release holds `bin/fabc` and `bin/fabc-client`. `bin/fabc` is the tree's
-Python shim, which execs `bin/fabc-client`; `bin/fabc-client` is the compiled
-client built from `client/cmd/fabc`. The deploy door takes only a compiled
-binary as `--fabc` and refuses the shim ("not an ELF binary"). Anything that
-carries a release's clients forward, such as release follow when `client/` is
-unchanged, carries `bin/fleetc` and `bin/fabc-client`
-(`fabd/releasefollow.py` CARRIED_CLIENTS).
+A release holds `bin/fleetc`, which answers `fleet` and `fab`, and `bin/fabc-client`, the compiled
+client of fabd, both built from this folder.

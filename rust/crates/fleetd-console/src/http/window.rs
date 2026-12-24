@@ -1,7 +1,8 @@
 //! The hub gets a narrow, per-tab capability, never an owner session. The
 //! comparison code and request id are public labels; neither admits a write.
 use super::*;
-use crate::sessions::windows::Approved;
+use crate::sessions::windows::{Approved, APPROVED_MAX};
+use crate::settings::WINDOW_TTL;
 use fleetd_chat::owner_cards::{By, WINDOW_DOOR, WINDOW_REFUSAL};
 use serde_json::json;
 
@@ -47,6 +48,24 @@ impl Console {
                 .any(|p| p == VERDICT || CHAT.contains(&p.as_str()))
     }
 
+    /// How long the next approval counts, in seconds; 0: until he signs out. Read on use from the settings the owner writes, so
+    /// a choice made on Settings needs no restart. What does not read, or is out of range, is the shipped default.
+    pub(super) fn window_ttl(&self) -> u64 {
+        let Some(decisions) = &self.decisions else { return self.settings.window_ttl_s };
+        let stored = crate::owner_writes::settings_product(decisions).ok().and_then(|p| p.lookup(WINDOW_TTL, None));
+        let mut settings = crate::ConsoleSettings::default();
+        settings.apply_overrides(&stored.map(|(value, _)| (WINDOW_TTL.to_owned(), fleetd_store::settings::val::to_serde(&value))).into_iter().collect());
+        settings.window_ttl_s
+    }
+
+    /// End every window whose approving device the owner took off his list since, also when it is back on it. False: his lists
+    /// or their history did not read, so no window may write until they do, and none is ended.
+    fn end_untrusted(&self, time: u64) -> bool {
+        let global = self.decisions.as_ref().map_or_else(|| self.store.global_dir(), |d| d.global_dir().to_path_buf());
+        self.enrolment.read(&global, self.settings.max_json_document_bytes)
+            .is_ok_and(|lists| self.windows.end_gone(time, |binding, since| lists.gone(binding, since)).is_ok())
+    }
+
     // Look up the original approving peer again using the same current enrollment
     // and worker exclusion policy. Never take its identity from the requester.
     pub(super) fn active_window(&self, request: &HttpRequest) -> Option<Approved> {
@@ -54,12 +73,19 @@ impl Console {
         if !self.windows_enabled() {
             return None;
         }
+        if !self.end_untrusted(now()?) {
+            return None;
+        }
         let saved = self.windows.active(token, now()?).ok()??;
-        let DeviceMatch::Verified(current) = self.lookup_device(saved.peer)? else {
-            return None;
-        };
-        if current.binding != saved.binding {
-            return None;
+        match self.lookup_device(saved.peer)? {
+            DeviceMatch::Verified(current) if current.binding == saved.binding => {}
+            // The daemon and the lists both read: another device is at that address, or this one is not the owner's.
+            DeviceMatch::Verified(_) | DeviceMatch::NotEnrolled => {
+                let _ = self.windows.sign_out(&saved.binding, now()?);
+                return None;
+            }
+            // Nobody knows just now: refused, and nothing ends.
+            DeviceMatch::MissingWorker(_) | DeviceMatch::Unidentified(_) => return None,
         }
         // A concurrent End or expiry while the lookup ran wins.
         self.windows
@@ -79,10 +105,14 @@ impl Console {
     ) -> HttpResponse {
         let action = path.strip_prefix("/api/window/");
         let header = request.header(HEADER);
-        let local = listener == ListenerKind::Loopback
-            && self
-                .check_loopback_page(request, normalize_ip(addr.ip()))
-                .is_ok();
+        // A window of the hub, from this door's own page.
+        let peer = normalize_ip(addr.ip());
+        let local = self.drawn_on_hub(listener, peer)
+            && if listener == ListenerKind::Loopback {
+                self.check_loopback_page(request, peer).is_ok()
+            } else {
+                device::same_page(request, listener)
+            };
         let remote = matches!(listener, ListenerKind::Tailnet | ListenerKind::TailnetTls)
             && device.is_some()
             && header.is_none();
@@ -110,16 +140,13 @@ impl Console {
                 return denied();
             };
             let id = fields.get("id").and_then(Value::as_str).unwrap_or("");
+            self.end_untrusted(time);
             let mut response = match action {
                 Some("list") => result(self.windows.list(time)),
-                Some("approve") => result(self.windows.approve(
-                    id,
-                    &d.binding,
-                    &d.name,
-                    addr,
-                    time,
-                    self.settings.window_ttl_s,
-                )),
+                Some("approve") => match self.windows.approve(id, &d.binding, &d.name, addr, time, self.window_ttl()) {
+                    Ok(None) => HttpResponse::json(409, json!({"error": format!("{APPROVED_MAX} windows are approved already. End one first, then approve this one.")})),
+                    done => result(done.map(Option::unwrap_or_default)),
+                },
                 Some("decline") => result(self.windows.decline(id, time)),
                 Some("end") => result(self.windows.end(id, time)),
                 _ => return denied(),
@@ -157,11 +184,12 @@ impl Console {
                 ));
             }
             Some("status") => {
+                let stands = self.active_window(request).is_some();
                 let response = self.windows.status(token, time);
-                if response.as_ref().is_ok_and(|v| v["state"] == "approved")
-                    && self.active_window(request).is_none()
-                {
-                    return denied();
+                if !stands && response.as_ref().is_ok_and(|v| v["state"] == "approved") {
+                    // It stands, but its device could not be looked up just now. It writes nothing meanwhile, and the tab
+                    // keeps it: only an ended approval is told as ended.
+                    return unavailable();
                 }
                 return result(response);
             }
@@ -191,7 +219,7 @@ impl Console {
             return denied();
         }
         let Some(active) = self.active_window(request) else {
-            return denied();
+            return HttpResponse::json(403, json!({"error":"This window is not approved now. Nothing was recorded."}));
         };
         let _invalidator = PostWriteInvalidator::new(Arc::clone(&self.cache), path);
         // No fallback to the general writer. Each arm goes to the same domain

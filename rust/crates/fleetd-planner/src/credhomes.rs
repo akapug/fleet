@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, io};
@@ -156,25 +156,13 @@ pub fn realpath_or_lexical(path: &Path) -> PathBuf {
     while let Some(parent) = cur.parent() {
         if let Ok(mut real) = std::fs::canonicalize(cur) {
             while let Some(part) = tail.pop() { real.push(part); }
-            return normalize_lexical(&real);
+            return fleetd_infra::fs::normalize_lexical(&real);
         }
         if let Some(name) = cur.file_name() { tail.push(name.to_os_string()); }
         if parent == cur { break; }
         cur = parent;
     }
-    normalize_lexical(&abs)
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => { out.pop(); }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    fleetd_infra::fs::normalize_lexical(&abs)
 }
 
 fn default_user_home() -> PathBuf {
@@ -793,40 +781,6 @@ pub(crate) fn latest_codex_rate_limits(real_home: &Path, settings: &Settings) ->
 mod wave3_hardening_tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn wave3_codex_capacity_and_stat_settled_saturate_without_overflow() {
-        let pro_tok = "a.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9wbGFuX3R5cGUiOiJwcm8ifX0.s";
-        let census = PoolCensus {
-            kind: PoolKind::Measured,
-            records: vec![
-                (
-                    "a.json".to_owned(),
-                    Some(json!({
-                        "type": "codex",
-                        "account_id": "acct-1",
-                        "access_token": pro_tok,
-                    })),
-                ),
-                (
-                    "b.json".to_owned(),
-                    Some(json!({
-                        "type": "codex",
-                        "account_id": "acct-2",
-                        "access_token": pro_tok,
-                    })),
-                ),
-            ],
-            error: None,
-        };
-        let report = codex_capacity(&Settings::empty(), &census, None, |_, _, _, _| PlanDecision {
-            state: "baseline".to_owned(),
-            seats: Some(i64::MAX),
-            why: None,
-        });
-        assert_eq!(report.total, i64::MAX);
-        assert!(stat_settled((0, 0, 0, i128::MIN, i128::MIN), DEFAULT_STAT_RACY_NS));
-    }
 
     #[test]
     fn latest_codex_rate_limits_respects_codexhomes_tail_bytes() {

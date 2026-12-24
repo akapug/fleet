@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Lists a Cargo workspace's single tests for the landing system, or runs some: the "tests" command of a project's settings.
+
+usage: scripts/land-tests-cargo [DIR] [--run ROUNDS NAMES]    (DIR holds the workspace, the current folder if not given)
+
+It builds the test programs once and prints a JSON line for every test that is not ignored: its crate, its program, its
+name, the command that runs it alone and a digest of what its crate can read. A test under a "danger:" comment is marked.
+Documentation tests are not listed. With --run it builds only the crates of NAMES, a file with a JSON list of [crate, program, name],
+runs those tests ROUNDS times and prints a line with "passed" for every answer. A test without a line has no answer. A program runs
+from when it is linked, beside the others: 17,957 tests on 12 cores of one box, all crates built anew, took 370 s and 7,383
+core-seconds, against 1,356 s and 7,771 with up to twelve builds one after the other (12-23).
+
+BUILD says how it builds in a place that is kept warm: without incremental compile, so that what one job compiled is the
+next one's through the box's compile cache. Measured 12-23 on one box, 20 landings later, 13 crates changed: 970
+core-seconds incremental, 931 to 998 without when the cache has none of them, 529 when it has all, and 7.7 GB written
+against 2.8. Where no cache is, incremental is better: one line changed in every crate cost 850 against 2,661. Debug info
+is the workspace's own word (rust/Cargo.toml, [profile.dev]).
+"""
+import contextlib
+import hashlib
+import heapq
+import itertools
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+SAY_LOCK = threading.Lock()
+TELL_LOCK = threading.Lock()
+
+BUILD = {"CARGO_INCREMENTAL": "0"}
+FLAG_ENV = frozenset({
+    "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS",
+    "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_RUSTDOCFLAGS", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS",
+})
+
+
+def build_env():
+    """The environment cargo gets. BUILD wins over what the job runner's box says."""
+    return {**os.environ, **BUILD}
+
+
+def flag_digest(env):
+    """Digest of box-portable compiler-flag env vars as cargo gets them; values are never printed."""
+    h = hashlib.sha256()
+    for k, v in sorted(env.items()):
+        if k in FLAG_ENV or k.startswith(("CARGO_PROFILE_", "CARGO_CFG_")) or (k.startswith("CARGO_TARGET_") and k.endswith("_RUSTFLAGS")):
+            kb, vb = k.encode("utf-8", "surrogateescape"), v.encode("utf-8", "surrogateescape")
+            h.update(f"{len(kb)}:".encode() + kb + b"\0" + f"{len(vb)}:".encode() + vb + b"\0")
+    return h.hexdigest()
+
+INCLUDED = re.compile(r'^HEAD:([^:]+):include_(?:str|bytes)!\("([^"]+)"$')
+NAMED = re.compile(r"^[ \t]*//[/!]?[ \t]*danger:.*\n(?:[ \t]*(?://.*|#\[.*)\n)*[ \t]*(?:pub )?(?:async )?fn (\w+)", re.M)
+
+
+def say(row):
+    """Prints a row and its line end in one write: the compiler writes to the same place, and gets between two."""
+    line = json.dumps(row) + "\n"
+    with SAY_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def names(program, cwd, *more):
+    out = subprocess.run([program, "--list", "--format", "terse", *more], cwd=cwd, stdout=subprocess.PIPE, text=True, check=True).stdout
+    return [line[: -len(": test")] for line in out.splitlines() if line.endswith(": test")]
+
+
+def dangers(folder):
+    """The names of the marked test functions of one crate, each with the stem of its file."""
+    found = set()
+    for top, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if d not in ("target", "vendor")]
+        for f in files:
+            if f.endswith(".rs"):
+                with open(os.path.join(top, f), encoding="utf-8", errors="replace") as text:
+                    found.update((f[:-3], name) for name in NAMED.findall(text.read()))
+    return found
+
+
+LIB_KINDS = frozenset({"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"})
+
+
+def workspace_meta(top):
+    said = subprocess.run(["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1"], cwd=top, stdout=subprocess.PIPE, text=True, check=True).stdout
+    return json.loads(said)["packages"]
+
+
+def target_selectors(packages):
+    """{(crate_folder_name, target_name): (cargo_pkg_name, [cargo_target_flags])} for every testable target."""
+    out = {}
+    for p in packages:
+        crate = os.path.basename(os.path.dirname(p["manifest_path"]))
+        pkg = p["name"]
+        for t in p.get("targets", ()):
+            kinds = set(t.get("kind", ()))
+            if not (t.get("test") or "test" in kinds):
+                continue
+            name = t["name"]
+            flags = out.setdefault((crate, name), (pkg, []))[1]
+            for kind in ("test", "bin", "example", "bench"):
+                if kind in kinds:
+                    flags.extend((f"--{kind}", name))
+            if kinds & LIB_KINDS and "--lib" not in flags:
+                flags.append("--lib")
+    return out
+
+
+def reads(top, packages=None):
+    """By crate folder: a digest of its files, those of every crate it builds against, all files that are in no crate, and the
+    files of other crates its sources name: a test build reads those when it runs, and cargo builds nothing for them."""
+    if packages is None:
+        packages = workspace_meta(top)
+    needs = {}
+    for p in packages:
+        needs[os.path.dirname(p["manifest_path"])] = {d["path"] for d in p["dependencies"] if d.get("path")}
+    root = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=top, stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+    own = {folder: hashlib.sha256() for folder in needs}
+    rest = hashlib.sha256()
+    deep = sorted(((os.path.relpath(f, root) + "/", f) for f in needs), key=lambda x: -len(x[0]))
+    files = subprocess.run(["git", "ls-tree", "-r", "-z", "HEAD"], cwd=root, stdout=subprocess.PIPE, check=True).stdout
+    home = lambda path: next((f for start, f in deep if path.startswith(start)), None)
+    blobs = {}
+    for line in files.split(b"\0"):
+        path = line.partition(b"\t")[2].decode(errors="replace")
+        blobs[path] = line
+        own.get(home(path), rest).update(line + b"\0")
+    named = subprocess.run(["git", "grep", "-oE", r'include_(str|bytes)!\("[^"]+"', "HEAD", "--", "*.rs"], cwd=root, stdout=subprocess.PIPE, text=True).stdout
+    foreign = set()
+    for source, rel in filter(None, map(lambda x: (m := INCLUDED.match(x)) and m.groups(), named.splitlines())):
+        path = os.path.normpath(os.path.join(os.path.dirname(source), rel))
+        if path in blobs and home(source) and home(path) not in (None, home(source)):
+            foreign.add((home(source), path))
+    for folder, path in sorted(foreign):
+        own[folder].update(blobs[path] + b"\0")
+    flags = flag_digest(build_env())
+    out = {}
+    for folder in needs:
+        seen, todo = set(), [folder]
+        while todo:
+            f = todo.pop()
+            if f in needs and f not in seen:
+                seen.add(f)
+                todo.extend(needs[f])
+        text = flags + rest.hexdigest() + "".join(own[f].hexdigest() for f in sorted(seen))
+        out[folder] = hashlib.sha256(text.encode()).hexdigest()
+    return out
+
+
+def programs(top, only, targets=None):
+    """Builds the test programs of these crates (or specific targets of them), or of all, and gives (folder, target, program) of each as it is linked."""
+    which = [w for name in sorted(only) for w in ("--package", name)] if only else ["--workspace"]
+    if targets:
+        which.extend(targets)
+    build = ["cargo", "test", *which, "--no-run", "--offline", "--message-format", "json-render-diagnostics"]
+    built = subprocess.Popen(build, cwd=top, stdout=subprocess.PIPE, text=True, env=build_env())
+    done = False
+    try:
+        for line in built.stdout:
+            row = json.loads(line) if line.startswith("{") else {}
+            if row.get("reason") == "compiler-artifact" and row.get("executable") and row["profile"]["test"]:
+                yield os.path.dirname(row["manifest_path"]), row["target"]["name"], row["executable"]
+        done = True
+    finally:
+        if built.stdout is not None:
+            built.stdout.close()
+        if not done and built.poll() is None:
+            built.terminate()
+            try:
+                built.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                built.kill()
+                built.wait()
+    if built.wait():
+        sys.exit(3)
+
+
+FAILED = re.compile(r"^    (\S.*)$", re.M)
+HEADER = re.compile(r"^---- .+ stdout ----$", re.M)
+ALL_S, ONE_S = 600, 120
+
+
+def _make_writable(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    need = stat.S_IRWXU if stat.S_ISDIR(st.st_mode) else (stat.S_IRUSR | stat.S_IWUSR)
+    if (st.st_mode & need) != need:
+        try:
+            os.chmod(path, st.st_mode | need)
+        except OSError:
+            pass
+
+
+def _rmtree_force(root):
+    try:
+        shutil.rmtree(root)
+    except OSError:
+        _make_writable(root)
+        for dirpath, dirnames, filenames in os.walk(root):
+            _make_writable(dirpath)
+            for name in dirnames:
+                _make_writable(os.path.join(dirpath, name))
+            for name in filenames:
+                _make_writable(os.path.join(dirpath, name))
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def own_tmp():
+    """A TMPDIR for one run of one program, as others run beside it. Its name is one digit: a socket's path holds 107 bytes and
+    some tests use all but four, and one that turns its path into a name takes letters and digits as they are."""
+    for n in itertools.count():
+        own = os.path.join(tempfile.gettempdir(), str(n))
+        try:
+            os.mkdir(own, 0o700)
+            break
+        except FileExistsError:
+            continue
+    try:
+        yield own
+    finally:
+        _rmtree_force(own)
+
+
+def ask_timed(program, folder, tests, wall, test_threads=None):
+    """({name: passed}, per_test_core_ms) of one run of a program; (None, 0) if it did not end cleanly or cannot be parsed."""
+    env = dict(os.environ, CARGO_MANIFEST_DIR=folder, CARGO_PKG_NAME=os.path.basename(folder))
+    if test_threads is not None:
+        env["RUST_TEST_THREADS"] = str(test_threads)
+    t0 = time.monotonic()
+    deadline = t0 + wall
+    timed_out = False
+    with tempfile.TemporaryFile() as cap, own_tmp() as env["TMPDIR"]:
+        ran = subprocess.Popen(
+            [program, "--exact", *tests],
+            cwd=folder,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=cap,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        status = None
+        used = None
+        sleep_s = 0.002
+        try:
+            while True:
+                pid, st, ru = os.wait4(ran.pid, os.WNOHANG)
+                if pid:
+                    status, used = st, ru
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                time.sleep(sleep_s)
+                if sleep_s < 0.02:
+                    sleep_s = min(0.02, sleep_s * 2)
+        finally:
+            try:
+                os.killpg(ran.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if status is None:
+                try:
+                    _, status, used = os.wait4(ran.pid, 0)
+                except ChildProcessError:
+                    pass
+            ran.returncode = os.waitstatus_to_exitcode(status) if status is not None else -signal.SIGKILL
+        wall_ms = (time.monotonic() - t0) * 1000.0
+        if timed_out or ran.returncode not in (0, 101):
+            return None, 0
+        cap.seek(0)
+        out = cap.read().decode("utf-8", "replace")
+    cpu_ms = ((used.ru_utime + used.ru_stime) * 1000.0) if used is not None else 0.0
+    core_ms = max(1, int(round(max(cpu_ms, wall_ms) / max(1, len(tests)))))
+    if ran.returncode == 0:
+        # A name that is ignored by now is listed, does not run, and the program ends well all the same.
+        ok = re.findall(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored", out, re.M)
+        return (dict.fromkeys(tests, True), core_ms) if ok and ok[-1] == (str(len(tests)), "0", "0") else (None, 0)
+    body, _, tail = out.rpartition("\nfailures:\n")
+    red = set(FAILED.findall(tail)) & set(tests)
+    said = re.findall(r"^test result: FAILED\. (\d+) passed; (\d+) failed; (\d+) ignored", out, re.M)
+    if not said or said[-1][2] != "0" or int(said[-1][1]) != len(red) or int(said[-1][0]) + len(red) != len(tests):
+        return None, 0
+    crate = os.path.basename(folder)
+    err_lines = [f"| crate: {crate}\n"]
+    for name in sorted(red):
+        m = re.search(rf"^---- {re.escape(name)} stdout ----$", body, re.M)
+        if m:
+            nxt = HEADER.search(body, m.end())
+            end = nxt.start() if nxt else len(body)
+            err_lines.append(body[m.start() : min(end, m.start() + 3000)].rstrip("\n") + "\n")
+    err_lines.append(out[-20000:] + "\n")
+    with TELL_LOCK:
+        sys.stderr.write("".join(err_lines))
+        sys.stderr.flush()
+    return {t: t not in red for t in tests}, core_ms
+
+
+def ask(program, folder, tests, wall):
+    """{name: passed} of one run of a program, None if it did not end by itself or its answer can not be told."""
+    return ask_timed(program, folder, tests, wall)[0]
+
+
+EARLY = 128  # so many of the names first asked, the likely reds, have a run of their own before the rest of their program
+ONE_CALL_CRATES, ONE_CALL_TARGETS = 8, 12
+
+
+def flag_pairs(flags):
+    """{("--lib",), ("--test", name), ...} of the flags of one target."""
+    words = iter(flags)
+    return {(word,) if word == "--lib" else (word, next(words)) for word in words}
+
+
+def plan_builds(targets, selectors):
+    """[(packages, flags)] of the cargo calls that build these (crate, target)s, first asked first. A call selects its flags in
+    all of its packages. So many that the workspace is asked, more or less, are one call: cargo then uses all cores, where a
+    call for each crate waits for the chain of libraries under it on one. Of fewer, nothing is built that nobody asked."""
+    asked = {}
+    for crate, target in targets:
+        asked.setdefault(crate, set()).add(target)
+    has = {crate: {f for ct in selectors if ct[0] == crate for f in flag_pairs(selectors[ct][1])} for crate in asked}
+    wants = {crate: {f for t in names for f in flag_pairs(selectors[crate, t][1])} for crate, names in asked.items()}
+    package = {crate: selectors[crate, target][0] for crate, target in targets}
+    calls = []
+    for crate in asked:
+        for crates, chosen in calls:
+            both = chosen | wants[crate]
+            if len(asked) > ONE_CALL_CRATES or len(targets) > ONE_CALL_TARGETS or all(has[c] & both == wants[c] for c in [*crates, crate]):
+                crates.append(crate)
+                chosen |= wants[crate]
+                break
+        else:
+            calls.append(([crate], set(wants[crate])))
+    return [([package[c] for c in crates], [word for pair in sorted(chosen) for word in pair]) for crates, chosen in calls]
+
+
+def bulk_parallelism(target_count, cores=None):
+    """(concurrent binaries, RUST_TEST_THREADS per binary) of programs side by side: twice the cores, as most tests wait."""
+    if cores is None:
+        raw = os.environ.get("RUST_TEST_THREADS") or os.environ.get("FAB_THREADS") or ""
+        try:
+            cores = int(raw)
+        except ValueError:
+            cores = 0
+        if cores <= 0:
+            cores = os.cpu_count() or 1
+    cores = max(1, cores)
+    budget = cores * 2
+    jobs = min(max(1, budget // 4), 8, max(1, target_count))
+    threads = max(1, min(cores, 8, budget // jobs))
+    return jobs, threads
+
+
+class SideBySide:
+    """Runs what is added, the lowest key first, on so many threads, until the `with` block has ended and nothing is left."""
+
+    def __init__(self, hands, run):
+        self.run, self.ready, self.added, self.busy, self.broke, self.stopping = run, [], 0, 1, False, False
+        self.moved = threading.Condition()
+        self.hands = [threading.Thread(target=self.work) for _ in range(hands)]
+
+    def add(self, key, task):
+        with self.moved:
+            if self.stopping:
+                return
+            self.added += 1
+            heapq.heappush(self.ready, (key, self.added, task))
+            self.moved.notify()
+
+    def work(self):
+        while True:
+            with self.moved:
+                while not self.ready and self.busy:
+                    self.moved.wait()
+                if not self.ready:
+                    return
+                task = heapq.heappop(self.ready)[2]
+                self.busy += 1
+            try:
+                self.run(task)
+            except Exception:  # its tests have no answer, the others stand
+                traceback.print_exc()
+                self.broke = True
+            except BaseException:
+                self.broke = True
+                raise
+            finally:
+                self.done()
+
+    def done(self):
+        with self.moved:
+            self.busy -= 1
+            self.moved.notify_all()
+
+    def __enter__(self):
+        for hand in self.hands:
+            hand.start()
+        return self
+
+    def __exit__(self, exc_type, *_):
+        with self.moved:
+            if exc_type is not None:
+                self.stopping = True
+                self.ready.clear()
+            self.busy -= 1
+            self.moved.notify_all()
+        for hand in self.hands:
+            hand.join()
+
+
+def run_some(top, rounds, names_file):
+    """Builds what is asked in as few cargo calls as can be, and runs each program from when it is linked, side by side."""
+    with open(names_file, encoding="utf-8") as text:
+        ordered = list(dict.fromkeys(tuple(test) for test in json.load(text)))
+    if not ordered:
+        return 0
+    packages = workspace_meta(top)
+    digests = reads(top, packages)
+    selectors = target_selectors(packages)
+    asked = {}  # by (crate, target): the first rank, the names of the likely reds, the others
+    for rank, (crate, target, name) in enumerate(ordered):
+        if (crate, target) in selectors:
+            asked.setdefault((crate, target), (rank, [], []))[1 if rank < EARLY else 2].append(name)
+    jobs, threads = bulk_parallelism(len(asked))
+
+    def run_tests(task):
+        (crate, target), (folder, program), there, tests, then = task
+        if there is None:
+            # One that is ignored there would end without an error, and that is no pass.
+            there = set(names(program, folder)) - set(names(program, folder, "--ignored"))
+        tests = [t for t in tests if t in there]
+        for _ in range(rounds if tests else 0):
+            said, batch_ms = ask_timed(program, folder, tests, ALL_S, test_threads=threads)
+            if said is None:
+                alone = [(t, res, ms) for t in tests for res, ms in (ask_timed(program, folder, [t], ONE_S, test_threads=1),)]
+                said = {t: res[t] for t, res, _ in alone if res}
+                per_ms = {t: ms for t, res, ms in alone if res}
+            else:
+                per_ms = dict.fromkeys(said, batch_ms)
+            # The reds first, for who reads along.
+            for name in sorted((t for t in tests if t in said), key=lambda t: said[t]):
+                say({"test": [crate, target, name], "passed": said[name], "reads": digests[folder], "core_ms": per_ms[name]})
+        if then:
+            pool.add((1, -len(then)), ((crate, target), (folder, program), there, then, None))
+
+    linked = set()
+    linked_cts = set()
+
+    def build(only, flags):
+        try:
+            for folder, target, program in programs(top, only, flags):
+                ct = (os.path.basename(folder), target)
+                if ct in asked and (ct, program) not in linked:
+                    linked.add((ct, program))
+                    linked_cts.add(ct)
+                    rank, first, rest = asked[ct]
+                    pool.add((0, rank) if first else (1, -len(rest)), (ct, (folder, program), None, first or rest, rest if first else None))
+            return True
+        except SystemExit:
+            return False
+
+    whole = True
+    with SideBySide(jobs, run_tests) as pool:
+        for only, flags in plan_builds(list(asked), selectors):
+            if build(only, flags):
+                continue
+            # Cargo ends at the first target that does not compile. That costs its own tests and no others.
+            whole = False
+            pkgs = only if only else list(dict.fromkeys(selectors[ct][0] for ct in asked))
+            for package in pkgs:
+                left = [ct for ct in asked if selectors[ct][0] == package and ct not in linked_cts]
+                if not left:
+                    continue
+                if len(pkgs) > 1:
+                    if build([package], [f for ct in left for f in selectors[ct][1]]):
+                        continue
+                    left = [ct for ct in left if ct not in linked_cts]
+                if len(left) > 1:
+                    for ct in left:
+                        if ct not in linked_cts:
+                            build([package], selectors[ct][1])
+    return 0 if whole and not pool.broke else 3
+
+
+def main():
+    here = os.path.abspath(".")
+    args = sys.argv[1:]
+    top = os.path.abspath(args.pop(0) if args and not args[0].startswith("--") else ".")
+    if args[:1] == ["--run"]:
+        return run_some(top, int(args[1]), args[2])
+    digests = reads(top)
+    marked = {}
+    for folder, target, program in list(programs(top, None)):
+        if folder not in marked:
+            marked[folder] = dangers(folder)
+        ignored = set(names(program, folder, "--ignored"))
+        for name in names(program, folder):
+            if name in ignored:
+                continue
+            path = name.split("::")
+            danger = any(fn == path[-1] and (stem in path or stem in ("lib", "main", target)) for stem, fn in marked[folder])
+            run = ["env", "CARGO_MANIFEST_DIR=" + folder, "CARGO_PKG_NAME=" + os.path.basename(folder), program, "--exact", name]
+            test = [os.path.basename(folder), target, name]
+            say({"test": test, "run": run, "cwd": os.path.relpath(folder, here), "danger": danger, "reads": digests[folder]})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -97,7 +97,9 @@ pub fn apply_policy_entry(cfg: &mut GateCalmConfig, k: &str, v: &Value) -> Resul
     Ok(true)
 }
 
-/// Whether the node a waiting land gate could start on soonest takes no new ordinary start until it reads calm.
+/// The calm bar's setting, and so the pass-over rule of a gate refused by it (crate::pass_overs::rule_key).
+pub const RUNQ_KEY: &str = "placement.gate_max_runq_per_core";
+/// Whether the node a waiting land gate is expected to finish on soonest takes no new ordinary start until the gate starts.
 pub const CALM_HOLD_KEY: &str = "placement.gate_calm_hold";
 /// Whether the node kept for a waiting land gate also takes back what ordinary work there uses past its claim.
 pub const RECLAIM_LENT_KEY: &str = "placement.gate_reclaim_lent";
@@ -116,6 +118,11 @@ pub fn calm_hold_refusal(host: &str, gate: &str, waited_s: u64, per_thread: f64,
 /// The same refusal on a node that reads calm and lacks cores for the gate.
 pub fn cores_hold_refusal(host: &str, gate: &str, waited_s: u64, lacks: u32, least: u32, patience_s: u64) -> String {
     format!("{host} is {lacks} cores short of the {least} land gate {gate} needs and keeps what it frees for it, waiting {waited_s} s of at most {patience_s} ({CALM_HOLD_KEY})")
+}
+
+/// The same refusal on a node that reads calm with the cores open, where the gate's last pass was refused by `rule`.
+pub fn start_hold_refusal(host: &str, gate: &str, waited_s: u64, rule: &str, patience_s: u64) -> String {
+    format!("{host} refused land gate {gate} by {rule} and keeps what it frees for it, waiting {waited_s} s of at most {patience_s} ({CALM_HOLD_KEY})")
 }
 
 /// The hello feature of a fabd that takes a submit's `placement.quiet` (`fab test --quiet-node`) and records the calm

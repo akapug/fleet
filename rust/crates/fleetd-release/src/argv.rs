@@ -5,7 +5,6 @@
 
 use crate::door::Channel;
 use crate::follow::BreakGlassRequest;
-use fleetd_infra::breakglass::UNPROVED;
 use crate::ReleaseError;
 use fleetd_infra::argv::{
     self, Arity, FlagSpec, Grammar, NextValue, Parsed, Positionals, Repeat, Terminator,
@@ -122,11 +121,6 @@ const DOOR_GRAMMAR: Grammar<'static> = Grammar {
         val_flag("--scope", Repeat::Reject),
         val_flag("--unit-dir", Repeat::Reject),
         switch_flag("--bed", Repeat::Reject),
-        val_flag("--dest-key", Repeat::Reject),
-        val_flag("--repo-dir", Repeat::Reject),
-        val_flag("--queue-dir", Repeat::Reject),
-        val_flag("--tmpdir", Repeat::Reject),
-        switch_flag("--no-enable", Repeat::Reject),
         val_flag("--target", Repeat::Reject),
     ],
     positionals: Positionals::Intermixed,
@@ -153,8 +147,7 @@ pub enum ParsedReleaseCommand {
     FollowStatus,
     FollowRun { timer: bool, front_down: Option<String> },
     FollowBreakGlass(BreakGlassRequest),
-    /// `proof`: what proved `actor` (fleetd_infra::breakglass::Proof), here nothing yet.
-    FollowHandRollback { target_sha: String, actor: String, reason: String, proof: String },
+    FollowHandRollback { target_sha: String, actor: String, reason: String },
     NightlyStatus(NightlyOptions),
     NightlyRun(NightlyOptions),
     NightlyInstallTimer { host: Option<String> },
@@ -193,7 +186,7 @@ pub enum ParsedReleaseCommand {
     DoorGc { channel: Channel, dry_run: bool, force: bool, scheduled: bool, #[serde(default)] apply: bool, #[serde(default)] follower: GcFollower },
     DoorDrainCalls,
     DoorRestartResidents { units: Vec<String>, live_jobs: Option<usize>, batch_size: Option<usize> },
-    DoorHandRollback { channel: Channel, target_sha: String, actor: String, reason: String, proof: String },
+    DoorHandRollback { channel: Channel, target_sha: String, actor: String, reason: String },
     DoorRollbackHold { channel: Channel, target_sha: Option<String>, reason: Option<String>, expires_at: Option<u64>, clear: bool },
     DoorForkWatch { channel: Channel, forks_per_sec: Option<String> },
     DoorSettingCanaryOpen {
@@ -203,7 +196,6 @@ pub enum ParsedReleaseCommand {
     DoorSettingCanaryStatus,
     DoorInstallUnits { channel: Channel, sha: String, scope: Option<String>, unit_dir: Option<String> },
     DoorGateUnits { channel: Channel, sha: String, scope: Option<String>, unit_dir: Option<String>, bed: bool },
-    DoorInstallLandResident { dest_key: String, repo_dir: String, queue_dir: String, unit_dir: Option<String>, tmpdir: Option<String>, enable_boot: bool },
     DoorBoxWeight { apply: bool, settings_file: Option<String>, unit_dir: Option<String> },
     DoorPointCurrent { channel: Channel, sha: String },
     DoorReadOnly { subcommand: String },
@@ -283,7 +275,6 @@ fn parse_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
             target_sha,
             actor: flag_value(&parsed, "--actor").unwrap_or_default(),
             reason: flag_value(&parsed, "--reason").unwrap_or_default(),
-            proof: UNPROVED.to_owned(),
         });
     }
 
@@ -305,7 +296,6 @@ fn parse_follow(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
             actor: flag_value(&parsed, "--actor").unwrap_or_default(),
             reason: flag_value(&parsed, "--reason").unwrap_or_default(),
             ttl_secs,
-            proof: None,
         }));
     }
 
@@ -632,7 +622,6 @@ fn parse_door(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
                 target_sha: (*target_sha).to_owned(),
                 actor: flag_value(&parsed, "--actor").unwrap_or_default(),
                 reason: flag_value(&parsed, "--reason").unwrap_or_default(),
-                proof: UNPROVED.to_owned(),
             })
         }
         "rollback-hold" => Ok(ParsedReleaseCommand::DoorRollbackHold {
@@ -678,23 +667,6 @@ fn parse_door(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
                 return Err(ReleaseError::Usage("usage: fab release door gate-units [--channel prod|staging] [--scope SLUG] [--unit-dir DIR] [--bed] <sha>".to_owned()));
             };
             Ok(ParsedReleaseCommand::DoorGateUnits { channel, sha: (*sha).to_owned(), scope: flag_value(&parsed, "--scope"), unit_dir: flag_value(&parsed, "--unit-dir"), bed: has_flag(&parsed, "--bed") })
-        }
-        "install-land-resident" if rest.is_empty() => {
-            let Some(dest_key) = flag_value(&parsed, "--dest-key") else {
-                return Err(ReleaseError::Usage("usage: fab release door install-land-resident --dest-key DEST --repo-dir DIR --queue-dir DIR [--unit-dir DIR] [--tmpdir DIR] [--no-enable]".to_owned()));
-            };
-            let Some(repo_dir) = flag_value(&parsed, "--repo-dir") else {
-                return Err(ReleaseError::Usage("usage: fab release door install-land-resident --dest-key DEST --repo-dir DIR --queue-dir DIR [--unit-dir DIR] [--tmpdir DIR] [--no-enable]".to_owned()));
-            };
-            let Some(queue_dir) = flag_value(&parsed, "--queue-dir") else {
-                return Err(ReleaseError::Usage("usage: fab release door install-land-resident --dest-key DEST --repo-dir DIR --queue-dir DIR [--unit-dir DIR] [--tmpdir DIR] [--no-enable]".to_owned()));
-            };
-            Ok(ParsedReleaseCommand::DoorInstallLandResident {
-                dest_key, repo_dir, queue_dir,
-                unit_dir: flag_value(&parsed, "--unit-dir"),
-                tmpdir: flag_value(&parsed, "--tmpdir"),
-                enable_boot: !has_flag(&parsed, "--no-enable"),
-            })
         }
         "box-weight" if rest.is_empty() => Ok(ParsedReleaseCommand::DoorBoxWeight {
             apply: has_flag(&parsed, "--apply"),

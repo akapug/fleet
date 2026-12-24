@@ -388,7 +388,7 @@ func TestPhase2NativeReadOpsRouteWhenListedAndWritesStillRefused(t *testing.T) {
 
 func TestOpsPilotsRoutesOnlyNamedSeatAndKeepsNonPilotOnPython(t *testing.T) {
 	primary, native := liveRouteFixture(t)
-	canary := "fleet-main-morph-ultra-ds41f"
+	canary := "fleet-main-morph-demolc-ds41f"
 	other := "gemini-agy"
 
 	// Fleet-wide pilots is "*" for hook + chat.read, while chat.rooms is piloted ONLY for ds41f.

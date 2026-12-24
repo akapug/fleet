@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 pub struct FoldCfg {
     pub windows: Vec<(String, u64)>,
     pub dry_window: String,
+    /// The recent window (`capacity.pace.recent_window_s`, one of `windows`) whose pace `pace_basis` reads instead of the
+    /// dry window's when the two differ by more than `recent_ratio` either way; None reads the dry window alone.
+    pub recent: Option<(String, u64)>,
+    pub recent_ratio: f64,
     pub fresh_s: f64,
     pub tol_s: f64,
     pub drop_pct: f64,
@@ -15,6 +19,14 @@ pub struct FoldCfg {
     pub assume_max_age_s: f64,
     pub week_s: f64,
     pub min_refill_pct: f64,
+}
+
+/// Add one window to the pace windows, shortest first, unless it is there.
+pub fn add_window(windows: &mut Vec<(String, u64)>, window: &(String, u64)) {
+    if !windows.iter().any(|w| w.0 == window.0) {
+        windows.push(window.clone());
+        windows.sort_by_key(|w| w.1);
+    }
 }
 
 pub fn windows_s(words: &[String]) -> Vec<(String, u64)> {
@@ -35,19 +47,33 @@ pub fn named_window(word: &str) -> (String, u64) {
     windows_s(&[word.to_owned()]).pop().unwrap_or(("24h".into(), 86400))
 }
 
-type Point = (f64, f64, Option<f64>);
+pub(crate) type Point = (f64, f64, Option<f64>);
 
 fn same(a: Option<f64>, b: Option<f64>, tol: f64) -> bool {
     match (a, b) { (Some(a), Some(b)) => (a - b).abs() <= tol, (a, b) => a.is_none() && b.is_none() }
 }
 
-fn sorted(series: &[Point]) -> Vec<Point> {
+pub(crate) fn sorted(series: &[Point]) -> Vec<Point> {
     let mut pts: Vec<Point> = series.iter().filter(|p| p.0.is_finite() && p.1.is_finite()).cloned().collect();
     pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.unwrap_or(f64::NEG_INFINITY).total_cmp(&b.2.unwrap_or(f64::NEG_INFINITY))));
     pts
 }
 
-pub fn window_pace(series: &[Point], now: f64, word: &str, window_s: u64, tol: f64, drop: f64) -> Value {
+/// Whether `[a, b]` straddles any discontinuity timestamp in `breaks` (`a <= t <= b`). Inclusive on both endpoints so
+/// a reading landing right on a multiplier end is skipped regardless of which side of the instant the provider flipped.
+pub(crate) fn straddles_break(a: f64, b: f64, breaks: &[f64]) -> bool {
+    breaks.iter().any(|&t| t.is_finite() && a <= t && t <= b)
+}
+
+pub fn window_pace(
+    series: &[Point],
+    now: f64,
+    word: &str,
+    window_s: u64,
+    tol: f64,
+    drop: f64,
+    breaks: &[f64],
+) -> Value {
     let pts = sorted(series);
     let start = now - window_s as f64;
     let mut out = json!({"window": word, "seconds": window_s, "pct_per_h": null, "spent": null, "covered_h": null,
@@ -70,8 +96,16 @@ pub fn window_pace(series: &[Point], now: f64, word: &str, window_s: u64, tol: f
         return out;
     }
     let (mut spent, mut floor, mut level, mut tail) = (0.0, before.is_empty(), seq[0].1, false);
+    let (mut skipped_any, mut skipped_s, mut measured_pairs) = (false, 0.0, 0usize);
     for pair in seq.windows(2) {
         let (a, b) = (pair[0], pair[1]);
+        if straddles_break(a.0, b.0, breaks) {
+            skipped_any = true;
+            skipped_s += (b.0.min(now) - a.0.max(start)).max(0.0);
+            level = b.1;
+            continue;
+        }
+        measured_pairs += 1;
         let sliding = matches!((a.2, b.2), (Some(ar), Some(br)) if br > ar && ar > b.0 && ((br - ar) - (b.0 - a.0)).abs() <= tol)
             && b.1 >= level - drop;
         let inc = if (!same(a.2, b.2, tol) && !sliding) || b.1 < level - drop {
@@ -97,6 +131,13 @@ pub fn window_pace(series: &[Point], now: f64, word: &str, window_s: u64, tol: f
         spent += inc;
     }
     let from = if before.is_empty() { seq[0].0 } else { start };
+    let effective_s = (window_s as f64 - skipped_s).max(0.0);
+    if skipped_any && (measured_pairs == 0 || effective_s <= 0.0) {
+        out["last_at"] = json!(seq[seq.len() - 1].0);
+        out["covered_h"] = json!(0.0);
+        out["why"] = json!("readings only straddle a usage multiplier end");
+        return out;
+    }
     let mut floor_why = Vec::new();
     if before.is_empty() {
         floor_why.push(format!("readings start {}h into it", crate::rooms::g(round((seq[0].0 - start) / HOUR, 2))));
@@ -104,15 +145,43 @@ pub fn window_pace(series: &[Point], now: f64, word: &str, window_s: u64, tol: f
     if tail {
         floor_why.push("the spend around a reset it took is unread".to_owned());
     }
-    for (k, v) in [("pct_per_h", json!(round(spent / (window_s as f64 / HOUR), 3))), ("spent", json!(round(spent, 2))),
-                   ("covered_h", json!(round((seq[seq.len() - 1].0 - from) / HOUR, 2))), ("last_at", json!(seq[seq.len() - 1].0)),
+    let covered_s = ((seq[seq.len() - 1].0 - from) - skipped_s).max(0.0);
+    for (k, v) in [("pct_per_h", json!(round(spent / (effective_s / HOUR), 3))), ("spent", json!(round(spent, 2))),
+                   ("covered_h", json!(round(covered_s / HOUR, 2))), ("last_at", json!(seq[seq.len() - 1].0)),
                    ("floor", json!(floor)), ("floor_why", json!(floor_why))] {
         out[k] = v;
+    }
+    if skipped_s > 0.0 {
+        out["multiplier_skipped_h"] = json!(round(skipped_s / HOUR, 2));
     }
     out
 }
 
-fn taken(pts: &[Point], now: f64, week_s: f64, tol: f64, drop: f64) -> Vec<Value> {
+/// THE pace a forecast reads, one estimate for the board's "lasts", the pool's dry walk and the modes (`pools.rs` reads `dry`): over `dry_window`, unless the recent window's measured pace departs from it by more than `recent_ratio` either way (a burst or a lull the long window still averages away), then over the recent window.
+pub fn pace_basis<'a>(paces: &'a [Value], cfg: &FoldCfg) -> (Option<&'a Value>, Option<String>) {
+    let find = |w: &str| paces.iter().find(|p| p["window"] == w);
+    let long = find(&cfg.dry_window);
+    let Some((word, _)) = cfg.recent.as_ref().filter(|(w, _)| *w != cfg.dry_window) else { return (long, None) };
+    let Some(lr) = long.and_then(|p| n(&p["pct_per_h"])) else { return (long, None) };
+    let recent = find(word);
+    let Some((p, rr)) = recent.and_then(|p| Some((p, n(&p["pct_per_h"])?))).filter(|(p, _)| p["why"].is_null() && p["floor"] != true) else {
+        let why = recent.and_then(|p| p["why"].as_str().filter(|w| !w.is_empty()).map(str::to_owned)
+            .or_else(|| p["floor_why"].as_array().filter(|w| !w.is_empty())
+                .map(|w| w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")))
+            .or_else(|| (p["floor"] == true).then(|| "a floor".to_owned())))
+            .unwrap_or_else(|| "no reading".into());
+        return (long, Some(format!("its {word} pace unread: {why}")));
+    };
+    let k = cfg.recent_ratio.max(1.0);
+    let departs = if lr <= 0.0 { rr > 0.0 } else { rr / lr > k || rr / lr < 1.0 / k };
+    if !departs {
+        return (long, None);
+    }
+    let times = if lr > 0.0 { format!("{}x ", crate::rooms::g(round(rr / lr, 1))) } else { String::new() };
+    (Some(p), Some(format!("{times}its {} pace {lr:.2}%/h", cfg.dry_window)))
+}
+
+pub(crate) fn taken(pts: &[Point], now: f64, week_s: f64, tol: f64, drop: f64) -> Vec<Value> {
     let (mut out, mut level) = (Vec::new(), None::<f64>);
     for pair in pts.windows(2) {
         let (a, b) = (pair[0], pair[1]);
@@ -152,6 +221,8 @@ pub struct Account {
     pub stated: Option<Value>,
     /// The reset rule the member's meter states when its reading dates none (crate::meters `MeterRow::reset_rule`).
     pub reset_rule: Value,
+    /// End timestamps of matching `capacity.usage_multipliers` words: steps straddling one are artificial xN jumps.
+    pub multiplier_ends: Vec<f64>,
 }
 
 fn drawn_word(base: bool, drawn: &Value) -> &'static str {
@@ -197,7 +268,14 @@ fn account(a: &Account, now: f64, cfg: &FoldCfg, base_key: Option<&str>) -> Valu
         // The newest reading is a STATED one (crate::stated): labelled wherever the row shows.
         row["stated"] = json!({"source": said["source"], "by": said["by"]});
     }
-    row["pace"] = json!(cfg.windows.iter().map(|(w, s)| window_pace(&pts, now, w, *s, cfg.tol_s, cfg.drop_pct)).collect::<Vec<_>>());
+    let paces: Vec<Value> = cfg.windows.iter()
+        .map(|(w, s)| window_pace(&pts, now, w, *s, cfg.tol_s, cfg.drop_pct, &a.multiplier_ends))
+        .collect();
+    if cfg.recent.is_some() {
+        let (basis, note) = pace_basis(&paces, cfg);
+        row["basis"] = json!({"window": basis.map_or(Value::Null, |p| p["window"].clone()), "note": note});
+    }
+    row["pace"] = json!(paces);
     if let Some(r) = reset.filter(|r| *r <= now) {
         let last = row["taken"].as_array().and_then(|t| t.last()).and_then(|t| n(&t["at"])).unwrap_or(r);
         let wall = a.why.as_str().is_some_and(|w| w.starts_with("weekly_all") || w.starts_with("walled"));
@@ -236,7 +314,8 @@ fn size(r: &Value) -> f64 {
     n(&r["size"]).unwrap_or(1.0)
 }
 
-fn drawable(r: &Value) -> bool {
+/// Whether a row's room counts in its pool's sum and walk.
+pub(crate) fn drawable(r: &Value) -> bool {
     r["state"] != "unread" && !super::truthy(&r["excluded"]) && r["unsized"] != true && (r["takeable"] != false || r["state"] == "walled")
 }
 
@@ -280,7 +359,12 @@ pub fn fold(accounts: &[Account], now: f64, cfg: &FoldCfg, base: Option<Value>, 
                 short.push(json!({"label": r["label"], "covered_h": null, "why": why}));
                 continue;
             };
-            spent += size(r) * n(&p["spent"]).unwrap_or(0.0);
+            let acct_spent = if n(&p["multiplier_skipped_h"]).is_some_and(|h| h > 0.0) {
+                n(&p["pct_per_h"]).unwrap_or(0.0) * (*secs as f64 / HOUR)
+            } else {
+                n(&p["spent"]).unwrap_or(0.0)
+            };
+            spent += size(r) * acct_spent;
             measured += 1;
             if n(&p["covered_h"]) == Some(0.0) {
                 if r["base"] == true { stale_base.push(r["label"].clone()) } else { idle.push(r["label"].clone()) }
@@ -309,6 +393,15 @@ pub fn fold(accounts: &[Account], now: f64, cfg: &FoldCfg, base: Option<Value>, 
     };
     let mut reserve = json!({"weekly": 0, "fable": 0, "basis": null, "valid_until": null});
     for h in held {
+        // A declared reset seen taken (or one whose use cannot be told) is said once, whatever is left of its count.
+        let label = rows.iter().find(|r| r["key"] == h["key"]).map_or_else(|| json!("the pool"), |r| r["label"].clone());
+        for (field, said) in [("used", "used"), ("used_unknown", "used_unknown")] {
+            if h[field].is_null() { continue; }
+            if reserve[said].is_null() { reserve[said] = json!([]); }
+            if let Some(all) = reserve[said].as_array_mut() {
+                all.push(json!({"label": label, "held": h["declared"], (field): h[field]}));
+            }
+        }
         let Some(count) = h["count"].as_i64().filter(|c| *c > 0 && h["count"].is_i64()) else { continue };
         let until = n(&h["valid_until"]);
         if until.is_some_and(|u| u <= now) { continue; }
@@ -317,8 +410,14 @@ pub fn fold(accounts: &[Account], now: f64, cfg: &FoldCfg, base: Option<Value>, 
         reserve["basis"] = if reserve["basis"].is_null() || reserve["basis"] == h["basis"] { h["basis"].clone() } else { json!("mixed") };
         reserve["valid_until"] = match (n(&reserve["valid_until"]), until) { (None, u) | (u, None) => json!(u), (Some(a), Some(b)) => json!(a.min(b)) };
     }
-    let rate = pace.iter().find(|p| p["window"] == cfg.dry_window.as_str());
-    let dry = dry(&draw, rate, now, cfg, &reserve, !room["unread"].as_array().is_none_or(Vec::is_empty));
+    let (rate, note) = pace_basis(&pace, cfg);
+    let mut dry = dry(&draw, rate, now, cfg, &reserve, !room["unread"].as_array().is_none_or(Vec::is_empty));
+    if let Some(w) = rate.map(|r| r["window"].clone()).filter(Value::is_string) {
+        dry["window"] = w;
+    }
+    if let Some(note) = note {
+        dry["basis_note"] = json!(note);
+    }
     json!({"at": now, "accounts": rows, "base": base_fact, "room": room, "pace": pace, "next_reset": next, "sustainable": sustainable,
            "dry": dry, "reserve": reserve, "ledger": ledger,
            "readings_at": accounts.iter().flat_map(|a| a.series.iter().map(|p| p.0)).reduce(f64::max)})
@@ -330,7 +429,7 @@ fn dry(draw: &[&Value], rate: Option<&Value>, now: f64, cfg: &FoldCfg, reserve: 
     let window_h = cfg.week_s / HOUR;
     let Some(r) = rate.and_then(|r| n(&r["pct_per_h"])) else {
         if !draw.is_empty() && !quota_unread && draw.iter().all(|r| r["next_reset_at"].is_number()) {
-            let walk = refill_walk(draw, 0.0, now, window_h, 0.0, None, 0.0);
+            let walk = refill_walk(draw, 0.0, now, window_h, 0.0, &BTreeMap::new());
             out["through"] = walk["through"].clone();
             out["break_even_pct_per_h"] = walk["break_even_pct_per_h"].clone();
             out["quota_only"] = json!(true);
@@ -341,7 +440,7 @@ fn dry(draw: &[&Value], rate: Option<&Value>, now: f64, cfg: &FoldCfg, reserve: 
     out["pct_per_h"] = json!(r);
     out["floor"] = rate.map_or(json!(false), |x| x["floor"].clone());
     out["window_h"] = json!(window_h);
-    let walk = refill_walk(draw, r, now, window_h, 0.0, None, 0.0);
+    let walk = refill_walk(draw, r, now, window_h, 0.0, &BTreeMap::new());
     for (k, w) in [("known", "known"), ("at", "dry_at"), ("until", "dry_until"), ("label", "dry_label"), ("through", "through"),
                    ("why", "why"), ("break_even_pct_per_h", "break_even_pct_per_h")] {
         out[k] = walk.get(w).cloned().unwrap_or(Value::Null);
@@ -349,7 +448,7 @@ fn dry(draw: &[&Value], rate: Option<&Value>, now: f64, cfg: &FoldCfg, reserve: 
     out["known"] = json!(walk["known"] == true);
     let weekly = reserve["weekly"].as_i64().unwrap_or(0);
     if weekly != 0 && out["known"] == true {
-        let held = refill_walk(draw, r, now, window_h, 100.0 * weekly as f64, None, 0.0);
+        let held = refill_walk(draw, r, now, window_h, 100.0 * weekly as f64, &BTreeMap::new());
         out["reserve_at"] = held["dry_at"].clone();
         out["reserve_known"] = json!(held["known"] == true);
     }
@@ -357,15 +456,15 @@ fn dry(draw: &[&Value], rate: Option<&Value>, now: f64, cfg: &FoldCfg, reserve: 
 }
 
 pub(crate) fn refill_walk(draw: &[&Value], rate: f64, now: f64, window_h: f64, extra_credit: f64,
-                         base_key: Option<&str>, base_draw: f64) -> Value {
+                         debits: &BTreeMap<String, f64>) -> Value {
     let mut sizes = BTreeMap::new();
     let rows: Vec<kernel::Row> = draw.iter().map(|r| {
         let key = Some(text(&r["key"])).filter(|k| !k.is_empty()).unwrap_or_else(|| text(&r["label"]));
         let sz = size(r);
         sizes.insert(key.clone(), sz);
         let mut left = n(&r["left_pct"]).unwrap_or(0.0);
-        if base_draw != 0.0 && base_key.is_some_and(|k| r["key"].as_str() == Some(k)) && sz > 0.0 {
-            left = (left - base_draw / sz).max(0.0);
+        if let Some(debit) = debits.get(&key).filter(|d| **d != 0.0 && sz > 0.0) {
+            left = (left - debit / sz).max(0.0);
         }
         // The member's catalog reset rule rides along, so a walk no reading dates names the rule (kernel `no_horizon`).
         (json!({"key": key, "label": r["label"], "reset_rule": r["reset_rule"]}),
@@ -375,7 +474,8 @@ pub(crate) fn refill_walk(draw: &[&Value], rate: f64, now: f64, window_h: f64, e
     kernel::forecast(&rows, &sizes, Some(rate), now, window_h, 0.0, credit, None, None, &[], &[])
 }
 
-pub(crate) fn adjusted_forecast(fig: &Value, now: f64, rate: Option<f64>, promised: f64, base_draw: f64) -> crate::pools::Forecast {
+pub(crate) fn adjusted_forecast(fig: &Value, now: f64, rate: Option<f64>, promised: f64, debits: &BTreeMap<String, f64>)
+                                -> crate::pools::Forecast {
     use crate::pools::Forecast;
     let dry = &fig["dry"];
     let through = n(&dry["through"]);
@@ -384,16 +484,15 @@ pub(crate) fn adjusted_forecast(fig: &Value, now: f64, rate: Option<f64>, promis
         let (at, through) = (n(&fig["at"])?, through?);
         Some((through - at) / HOUR)
     }).unwrap_or(0.0);
-    let base_key = fig["base"]["key"].as_str().filter(|k| !k.is_empty());
     let drawable: Vec<&Value> = fig["accounts"].as_array().into_iter().flatten().filter(|r| drawable(r)).collect();
     let unread = rate.is_none() || dry["known"] != true || drawable.is_empty() || window_h <= 0.0
         || drawable.iter().any(|r| n(&r["next_reset_at"]).is_some_and(|at| at <= now))
-        || (base_draw != 0.0 && !base_key.is_some_and(|k| drawable.iter().any(|r| r["key"].as_str() == Some(k))));
+        || debits.iter().any(|(k, d)| *d != 0.0 && !drawable.iter().any(|r| r["key"].as_str() == Some(k.as_str())));
     if unread {
         return Forecast { through, why: Some("current refill inputs for quota adjustments unread".into()),
                           adjustment_unread: true, ..Forecast::default() };
     }
-    let walk = refill_walk(&drawable, rate.unwrap_or_default(), now, window_h, promised, base_key, base_draw);
+    let walk = refill_walk(&drawable, rate.unwrap_or_default(), now, window_h, promised, debits);
     Forecast {
         break_even: n(&walk["break_even_pct_per_h"]),
         dry_at: n(&walk["dry_at"]),
@@ -418,5 +517,110 @@ mod hardening_tests {
             windows_s(&["1h".to_owned(), "2d".to_owned()]),
             vec![("1h".to_owned(), 3600), ("2d".to_owned(), 172_800)]
         );
+    }
+}
+
+#[cfg(test)]
+mod recent_pace_tests {
+    use super::*;
+
+    const NOW: f64 = 1_798_000_000.0;
+
+    fn cfg() -> FoldCfg {
+        FoldCfg { windows: vec![("1h".into(), 3600), ("2h".into(), 7200), ("24h".into(), 86_400)], dry_window: "24h".into(),
+                  recent: Some(("2h".into(), 7200)), recent_ratio: 2.0, fresh_s: 900.0, tol_s: 3600.0, drop_pct: 5.0,
+                  assume_stale: true, assume_max_age_s: 86_400.0, week_s: 168.0 * HOUR, min_refill_pct: 0.0 }
+    }
+
+    fn member(series: Vec<Point>) -> Account {
+        Account { key: "k-a".into(), label: "member-a".into(), series, source: json!("native"), takeable: json!(true),
+                  why: Value::Null, size: Some(1.0), size_why: Value::Null, credit_pct: None, aged: false, drawn: json!(true),
+                  own_history: true, quota_read_issue: Value::Null, meters: vec![], stated: None, reset_rule: Value::Null,
+                  multiplier_ends: vec![] }
+    }
+
+    /// Used percent every 15 min over the last 30 h of a week that reset 9.35 h ago: `old(h)` and `used(h)` give the
+    /// old and the new week's level h hours before now.
+    fn series_of(old: impl Fn(f64) -> f64, used: impl Fn(f64) -> f64) -> Vec<Point> {
+        let (reset_old, reset_new) = (NOW - 9.35 * HOUR, NOW + (6.0 * 24.0 + 14.0) * HOUR);
+        (0..=120).rev().map(|i| {
+            let h = i as f64 * 0.25;
+            let at = NOW - h * HOUR;
+            if at < reset_old { (at, old(h), Some(reset_old)) } else { (at, used(h), Some(reset_new)) }
+        }).collect()
+    }
+
+    /// A slow old week, flat at 90% used before its reset.
+    fn series(used: impl Fn(f64) -> f64) -> Vec<Point> {
+        series_of(|_| 90.0, used)
+    }
+
+    fn lasts(fig: &Value) -> String {
+        let text = crate::rooms::fold_text(fig, NOW);
+        let from = text.find("lasts ").unwrap_or_else(|| panic!("no lasts in {text}"));
+        let tail = &text[from..];
+        tail[..tail.find(')').map_or(tail.len(), |i| i + 1)].to_owned()
+    }
+
+    /// Hours in an `age_dh` span word ("11h05m", "3d04h").
+    fn hours(said: &str) -> f64 {
+        let word = said.trim_start_matches("lasts ").trim_start_matches("at most ").split(' ').next().unwrap();
+        let (mut h, mut acc) = (0.0, String::new());
+        for c in word.chars() {
+            match c {
+                'd' => { h += acc.parse::<f64>().unwrap() * 24.0; acc.clear(); }
+                'h' => { h += acc.parse::<f64>().unwrap(); acc.clear(); }
+                'm' => { h += acc.parse::<f64>().unwrap() / 60.0; acc.clear(); }
+                c => acc.push(c),
+            }
+        }
+        h
+    }
+
+    fn burst(h: f64) -> f64 {
+        if h >= 3.5 { 0.0 } else if h >= 0.6 { 20.0 * (3.5 - h) / 2.9 } else { 20.0 + 4.0 * (0.6 - h) / 0.6 }
+    }
+
+    // danger: stuck: seats stop at a wall the board called three days away.
+    #[test]
+    fn a_burst_after_a_slow_day_lasts_at_its_recent_pace_and_says_both() {
+        // The tooth: the 24h pace alone (the board before this) read the same member as lasting days.
+        let before = fold(&[member(series(burst))], NOW, &FoldCfg { recent: None, ..cfg() }, None, &Value::Null, &[], json!({}));
+        let old = lasts(&before);
+        assert!(old.contains("at its 24h pace") && hours(&old) > 48.0, "the 24h pace lags the burst: {old}");
+        let fig = fold(&[member(series(burst))], NOW, &cfg(), None, &Value::Null, &[], json!({}));
+        let said = lasts(&fig);
+        assert!(said.contains("at its 2h pace") && said.contains("24h pace"), "the recent pace and the 24h beside it: {said}");
+        assert!(hours(&said) < 12.0, "76% at ~6.9%/h lasts about 11 h, not 3 days: {said}");
+        assert_eq!(fig["dry"]["window"], "2h", "the pool's dry walk reads the same pace: {}", fig["dry"]);
+        let line = crate::rooms::fold_text(&fig, NOW);
+        assert!(line.contains("at the 2h pace") && line.contains("its 24h pace"), "{line}");
+    }
+
+    #[test]
+    fn a_steady_day_keeps_its_24h_pace_and_says_nothing_more() {
+        // 1 point an hour all along, across the reset: the 2h pace is the 24h pace.
+        let fig = fold(&[member(series_of(|h| 95.0 - (h - 9.35), |h| 9.35 - h))], NOW, &cfg(), None, &Value::Null, &[], json!({}));
+        let said = lasts(&fig);
+        assert!(said.contains("at its 24h pace (") && !said.contains("2h"), "{said}");
+        assert_eq!(fig["dry"]["window"], "24h");
+    }
+
+    #[test]
+    fn too_few_recent_readings_keep_the_24h_pace_and_say_why() {
+        // Last read 2.5 h ago (fresh by this fold's bound): no reading inside the 2h window.
+        let mut pts = series(burst);
+        pts.retain(|p| p.0 <= NOW - 2.5 * HOUR);
+        let fig = fold(&[member(pts)], NOW, &FoldCfg { fresh_s: 86_400.0, ..cfg() }, None, &Value::Null, &[], json!({}));
+        let said = lasts(&fig);
+        assert!(said.contains("at its 24h pace") && said.contains("its 2h pace unread: no reading inside the window"), "{said}");
+    }
+
+    #[test]
+    fn a_lull_after_a_busy_day_lasts_at_its_recent_pace() {
+        // 2 points an hour until 2.5 h ago, still since.
+        let fig = fold(&[member(series(|h| 2.0 * (9.35 - h.max(2.5))))], NOW, &cfg(), None, &Value::Null, &[], json!({}));
+        let said = lasts(&fig);
+        assert!(said.contains("at its 2h pace (0.00%/h"), "{said}");
     }
 }

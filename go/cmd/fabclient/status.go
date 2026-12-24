@@ -185,6 +185,10 @@ func cmdStatusWaits(clientRoot, project, windowMin string, windowFound bool, unt
 		fmt.Fprintln(os.Stderr, "fab status --waits: this fabd's status.read carried no waits; it predates the read (queue_waits)")
 		return 1
 	}
+	if held, cut := fabclient.NumIntOK(doc["held_since"]); cut {
+		fmt.Fprintf(os.Stderr, "fab status --waits: cut: fabd's record lists finished jobs submitted since %s, and this window starts at %s\n",
+			dayClockZ(held+1), dayClockZ(fabclient.NumInt(doc["since"])))
+	}
 	if asJSON {
 		return printJSON(map[string]any{"v": 1, "now": reply["now"], "scope": reply["scope"], "waits": doc})
 	}
@@ -202,16 +206,17 @@ func cmdStatusWaits(clientRoot, project, windowMin string, windowFound bool, unt
 		}
 		fmt.Println(line)
 	}
+	printKindUse(doc["by_kind"])
 	for _, rowAny := range rows {
 		row, _ := rowAny.(map[string]any)
 		started := row["started_at"]
 		if started == nil {
 			started = row["admitted_at"]
 		}
-		fmt.Printf("  %s %-10s %-5s %-9s %-8s submitted=%s started=%s finished=%s wait=%s %s\n",
+		fmt.Printf("  %s %-10s %-5s %-9s %-8s submitted=%s started=%s finished=%s wait=%s serves=%s\n",
 			fabclient.Str(row["job_id"]), fabclient.Str(row["priority"]), dash(row["kind"]), fabclient.Str(row["state"]),
 			dash(row["node"]), clockZ(row["submitted_at"]), clockZ(started), clockZ(row["finished_at"]), seconds(row["wait_s"]),
-			fabclient.Str(row["submitted_by"]))
+			fabclient.ServedBy(row))
 	}
 	return 0
 }
@@ -414,7 +419,7 @@ func printStatusText(reply map[string]any, singleHost bool) int {
 					cores = fmt.Sprintf(", %d/%d cores", fabclient.NumInt(row["grant"]), max(1, fabclient.NumInt(row["cpu_millicores"])/1000))
 				}
 				fmt.Printf("  %-16s %s%s — %s, %ds%s\n", fabclient.PyStr(row["state"]), fabclient.PyStr(row["job_id"]),
-					detail, fabclient.PyStr(row["submitted_by"]), fabclient.NumInt(row["age_s"]), cores)
+					detail, fabclient.ServedBy(row), fabclient.NumInt(row["age_s"]), cores)
 			}
 		}
 	}
@@ -432,7 +437,7 @@ func printStatusText(reply map[string]any, singleHost bool) int {
 			reason := fabclient.QueueSummary(row)
 			fmt.Printf("  seq %-6s %s %s %d cores waited %ds %s %s\n", capNum(row["seq"]),
 				fabclient.PyStr(row["job_id"]), fabclient.PyStr(row["kind"]), fabclient.NumInt(row["cpu_millicores"])/1000,
-				fabclient.NumInt(row["waited_s"]), reason, fabclient.PyStr(row["submitted_by"]))
+				fabclient.NumInt(row["waited_s"]), reason, fabclient.ServedBy(row))
 		}
 	}
 	return 0
@@ -567,6 +572,9 @@ func clockZ(v any) string {
 	return time.Unix(int64(at), 0).UTC().Format("15:04:05Z")
 }
 
+// dayClockZ prints an epoch second with its day, for a moment that may lie on another one.
+func dayClockZ(at int64) string { return time.Unix(at, 0).UTC().Format(time.RFC3339) }
+
 // seconds prints a duration in whole seconds ("14s"), "-" when absent.
 func seconds(v any) string {
 	s, ok := number(v)
@@ -582,4 +590,25 @@ func dash(v any) string {
 		return s
 	}
 	return "-"
+}
+
+// printKindUse prints what each kind of work that ended in the window held, used and left idle, in core-hours, and the
+// same of the steps inside those jobs (fabd's queue_waits by_kind). A fabd without the table answers none and prints none.
+func printKindUse(byKind any) {
+	doc, _ := byKind.(map[string]any)
+	hours := func(v any) string {
+		s, ok := v.(float64)
+		if !ok {
+			return "-"
+		}
+		return fmt.Sprintf("%.2f", s/3600)
+	}
+	for _, part := range []struct{ key, name, count string }{{"jobs", "kind", "jobs"}, {"steps", "step", "steps"}} {
+		rows, _ := doc[part.key].(map[string]any)
+		for _, kind := range slices.Sorted(maps.Keys(rows)) {
+			row, _ := rows[kind].(map[string]any)
+			fmt.Printf("  %s %-22s %s=%d held=%s used=%s idle=%s core-h\n", part.name, kind, part.count,
+				fabclient.NumInt(row[part.count]), hours(row["held_core_s"]), hours(row["used_core_s"]), hours(row["idle_core_s"]))
+		}
+	}
 }

@@ -6,7 +6,6 @@ license.workspace = true
 description = "Duty 10: planner, capacity, creds, quota."
 autotests = false
 
-# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
 # Duty 5's clock: `fleet q code-mode` is a projection body this duty owns (codemode.rs).
@@ -20,6 +19,6 @@ serde_json = "=1.0.154"
 
 [dev-dependencies]
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
-fleetd-front = { path = "../fleetd-front" }
-# The body teeth read the keyed rows duty 10's passes deliver through the front's chat store.
+# No fleetd-front here: with it these tests are checked last at every change, after all the front stands on. A test that
+# starts a front stands in fleetd-front tests/planner.
 fleetd-chat = { path = "../fleetd-chat" }

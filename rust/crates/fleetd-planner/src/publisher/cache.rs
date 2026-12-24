@@ -1,49 +1,24 @@
 //! Stat-keyed caches for the capacity publisher: settled fact files (`FactsFileCache`), the producer's held
 //! `even-pace.json` record (`HeldPaceCache`), and per-tick `settings.json` deduplication (`SettingsDedup`).
 
+use fleetd_infra::filecache::FileStamp;
 use crate::settings::Settings;
 use serde_json::Value;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const FACTS_FILE_CACHE_MAX: usize = 32;
-pub(super) type RecordStamp = (u64, u64, u64, i64, i64, i64, i64);
-type PrivateStamp = (u64, u64, u64, i64, i64, i64, i64, u32, u64);
-type CachedJsonEntry = (PathBuf, u64, RecordStamp, Arc<Value>);
-type CachedStatedEntry = (PathBuf, RecordStamp, Vec<crate::stated::Reading>);
-type CachedCodexPolicyEntry = (PathBuf, Option<PrivateStamp>, Option<PrivateStamp>, super::Withdrawn);
+type CachedJsonEntry = (PathBuf, u64, FileStamp, Arc<Value>);
+type CachedStatedEntry = (PathBuf, FileStamp, Vec<crate::stated::Reading>);
+type CachedCodexPolicyEntry = (PathBuf, Option<FileStamp>, Option<FileStamp>, super::Withdrawn);
 pub(super) type HeldMeta = (f64, Option<f64>, Option<f64>);
-type HeldRecord = (PathBuf, RecordStamp, HeldMeta, Arc<Value>);
+type HeldRecord = (PathBuf, FileStamp, HeldMeta, Arc<Value>);
 
-fn wall_now_s() -> f64 {
-    fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9)
-}
+use fleetd_infra::time::now_epoch as wall_now_s;
 
-fn record_stat(path: &Path, now: f64) -> Option<(RecordStamp, bool)> {
-    let m = std::fs::symlink_metadata(path).ok()?;
-    if !m.is_file() {
-        return None;
-    }
-    let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-    let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    Some((stamp, now - changed >= fleetd_infra::filecache::RACY_S))
-}
-
-fn private_stat(path: &Path) -> Option<(PrivateStamp, bool)> {
-    let m = std::fs::symlink_metadata(path).ok()?;
-    if !m.is_file() {
-        return None;
-    }
-    let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.mode(), m.nlink());
-    let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    Some((stamp, wall_now_s() - changed >= fleetd_infra::filecache::RACY_S))
-}
-
-fn settings_stat(root: &Path) -> Option<RecordStamp> {
-    let m = std::fs::symlink_metadata(root.join(crate::settings::OVERRIDES)).ok()?;
-    m.is_file().then(|| (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+fn settings_stat(root: &Path) -> Option<FileStamp> {
+    FileStamp::of_file(&root.join(crate::settings::OVERRIDES))
 }
 
 /// Bounded stat-keyed cache of settled fact files read by `Facts::acquire` (`accounts.json`,
@@ -58,14 +33,11 @@ pub(crate) struct FactsFileCache {
 
 impl FactsFileCache {
     pub(crate) fn read_json(&mut self, path: &Path, max: u64) -> Result<Option<Value>, String> {
-        let stat = record_stat(path, wall_now_s());
+        let stat = fleetd_infra::filecache::settled_file_at(path, wall_now_s());
         if let Some((stamp, true)) = stat {
             if let Some(pos) = self.json_docs.iter().position(|(p, m, s, _)| *m == max && *s == stamp && p == path) {
                 let doc = Arc::clone(&self.json_docs[pos].3);
-                if pos + 1 < self.json_docs.len() {
-                    let hit = self.json_docs.remove(pos);
-                    self.json_docs.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut self.json_docs, pos);
                 return Ok(Some((*doc).clone()));
             }
         }
@@ -87,7 +59,7 @@ impl FactsFileCache {
     }
 
     pub(super) fn load_stated(&mut self, path: &Path) -> Vec<crate::stated::Reading> {
-        let stat = record_stat(path, wall_now_s());
+        let stat = fleetd_infra::filecache::settled_file_at(path, wall_now_s());
         if let Some((stamp, true)) = stat {
             if let Some((p, s, rows)) = self.stated.as_ref() {
                 if p == path && *s == stamp {
@@ -111,8 +83,8 @@ impl FactsFileCache {
     ) -> Result<super::Withdrawn, String> {
         let codex_dir = root.join("codex");
         let dir_ok = std::fs::symlink_metadata(&codex_dir).is_ok_and(|m| m.is_dir());
-        let pol_stat = private_stat(&codex_dir.join(super::CODEX_POLICY));
-        let state_stat = private_stat(&codex_dir.join(super::CODEX_STATE));
+        let pol_stat = fleetd_infra::filecache::settled_file(&codex_dir.join(super::CODEX_POLICY));
+        let state_stat = fleetd_infra::filecache::settled_file(&codex_dir.join(super::CODEX_STATE));
         let settled = dir_ok
             && (pol_stat.is_some() || state_stat.is_some())
             && pol_stat.is_none_or(|(_, s)| s)
@@ -179,7 +151,7 @@ pub(super) struct HeldPaceCache {
 
 impl HeldPaceCache {
     pub(super) fn load(&mut self, path: &Path, s: &Settings, now: f64) -> (Option<HeldMeta>, Option<Arc<Value>>) {
-        let stat = record_stat(path, now);
+        let stat = fleetd_infra::filecache::settled_file_at(path, now);
         match (&self.entry, stat) {
             (Some((p, st, meta, doc)), Some((cur, true))) if p == path && *st == cur => {
                 (Some(*meta), Some(Arc::clone(doc)))
@@ -203,7 +175,7 @@ impl HeldPaceCache {
     }
 
     pub(super) fn store(&mut self, path: &Path, now: f64, meta: HeldMeta, record: Value) {
-        self.entry = record_stat(path, now).map(|(cur, _)| (path.to_path_buf(), cur, meta, Arc::new(record)));
+        self.entry = fleetd_infra::filecache::settled_file_at(path, now).map(|(cur, _)| (path.to_path_buf(), cur, meta, Arc::new(record)));
     }
 }
 
@@ -212,7 +184,7 @@ impl HeldPaceCache {
 /// edited, created, or removed.
 #[derive(Default)]
 pub(super) struct SettingsDedup {
-    first: Option<(Option<RecordStamp>, Settings)>,
+    first: Option<(Option<FileStamp>, Settings)>,
 }
 
 impl SettingsDedup {

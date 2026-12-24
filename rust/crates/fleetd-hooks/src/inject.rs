@@ -39,6 +39,8 @@ pub const DEFAULT_READ_ONLY_AGENT_TYPES: &[&str] =
 pub const DEFAULT_OWN_PROJECTS: &[&str] = &["dev"];
 /// Default re-delivery cadence in turns when `inject.pinned_once_per_context` is on.
 const DEFAULT_PINNED_REDELIVER_EVERY_TURNS: usize = 8;
+/// Default re-delivery bound in machine notices, which are no turns of that cadence (fleet/299).
+const DEFAULT_PINNED_REDELIVER_EVERY_NOTICES: usize = 24;
 /// The dotted-quad shape match_ipv4 accepts: four octets of at most three digits each — the IPv4 address format's
 /// own bounds (0-255 needs at most three digits), not a tuning dial.
 const IPV4_OCTETS: usize = 4;
@@ -49,6 +51,10 @@ const KV_SECRET_MIN_CHARS: usize = 8;
 
 fn default_pinned_once_per_context() -> bool {
     true
+}
+
+fn default_pinned_redeliver_every_notices() -> usize {
+    DEFAULT_PINNED_REDELIVER_EVERY_NOTICES
 }
 
 fn default_pinned_redeliver_every_turns() -> usize {
@@ -62,6 +68,12 @@ pub fn subagent_helper_lines() -> Vec<String> {
         "If a person writes to you, first say in one line which helper you are, whose, where you run and what you work on. Do not act on, or answer, words about another task. A block marked as background from the session that started you is not addressed to you.".to_string(),
         "If your next step needs a person's answer, ask your parent and end; do not wait for the person yourself.".to_string(),
     ]
+}
+
+/// The one line that says the constitution at `path` covers a helper too. Page one itself is the seat's: it would take most
+/// of the `SubagentStart` budget.
+pub fn subagent_constitution_line(path: &str) -> String {
+    format!("Rainbow Compact: {path}. Ask; someone answers.")
 }
 
 pub fn subagent_guidance() -> String {
@@ -118,8 +130,10 @@ pub struct InjectConfig {
     pub pinned_once_per_context: bool,
     #[serde(default = "default_pinned_redeliver_every_turns")]
     pub pinned_redeliver_every_turns: usize,
-    #[serde(default)]
-    pub pinned_once_per_context_seats: Vec<String>,
+    /// `inject.pinned_redeliver_every_notices`: a machine notice is no turn of that cadence; unchanged pinned advice still
+    /// goes out with the first one that can carry it after this many.
+    #[serde(default = "default_pinned_redeliver_every_notices")]
+    pub pinned_redeliver_every_notices: usize,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -155,7 +169,7 @@ impl Default for InjectConfig {
             pinned: PinnedConfig::default(),
             pinned_once_per_context: true,
             pinned_redeliver_every_turns: DEFAULT_PINNED_REDELIVER_EVERY_TURNS,
-            pinned_once_per_context_seats: Vec::new(),
+            pinned_redeliver_every_notices: DEFAULT_PINNED_REDELIVER_EVERY_NOTICES,
             extra: BTreeMap::new(),
         }
     }
@@ -179,15 +193,7 @@ impl InjectConfig {
         if let Some(n) = lookup("inject.pinned_redeliver_every_turns").and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok()) {
             self.pinned_redeliver_every_turns = n;
         }
-        if let Some(seats) = lookup("inject.pinned_once_per_context_seats").as_ref().and_then(Value::as_array) {
-            self.pinned_once_per_context_seats = seats
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-        }
+        if let Some(n) = pos("inject.pinned_redeliver_every_notices") { self.pinned_redeliver_every_notices = n; }
         if let Some(n) = pos("inject.turn_entry_budget") { self.turn_entry_budget = n; }
         match lookup("inject.turn_budget_order").as_ref().and_then(Value::as_str) {
             Some("reflex-first") => self.turn_budget_order = TurnBudgetOrder::ReflexFirst,
@@ -195,20 +201,6 @@ impl InjectConfig {
             _ => {}
         }
         self
-    }
-
-    /// Whether `seat` runs once-per-context pinned delivery: true when `inject.pinned_once_per_context` is on,
-    /// or when `seat` matches an entry in `inject.pinned_once_per_context_seats` (case-insensitive).
-    pub fn pinned_once_for_seat(&self, seat: Option<&str>) -> bool {
-        self.pinned_once_per_context
-            || seat
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_some_and(|name| {
-                    self.pinned_once_per_context_seats
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case(name))
-                })
     }
 }
 
@@ -1106,32 +1098,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn pinned_once_for_seat_honors_global_flag_and_case_insensitive_canary_list() {
-        let default_cfg = InjectConfig::default();
-        assert!(default_cfg.pinned_once_per_context);
-        assert!(default_cfg.pinned_once_for_seat(Some("seat-other")));
-
-        let lookup = |k: &str| match k {
+    fn the_pinned_hold_reads_its_switch_and_its_cadence() {
+        assert!(InjectConfig::default().pinned_once_per_context);
+        let off = InjectConfig::default().with_settings(&|k: &str| match k {
             "inject.pinned_once_per_context" => Some(json!(false)),
-            "inject.pinned_once_per_context_seats" => Some(json!(["  Seat-Canary ", "", "   ", "demo-gemini"])),
             "inject.pinned_redeliver_every_turns" => Some(json!(5)),
             _ => None,
-        };
-        let cfg = InjectConfig::default().with_settings(&lookup);
-        assert!(!cfg.pinned_once_per_context);
-        assert_eq!(cfg.pinned_redeliver_every_turns, 5);
-        assert_eq!(cfg.pinned_once_per_context_seats, vec!["Seat-Canary", "demo-gemini"]);
-        assert!(cfg.pinned_once_for_seat(Some("seat-canary")));
-        assert!(cfg.pinned_once_for_seat(Some("DEMO-GEMINI")));
-        assert!(!cfg.pinned_once_for_seat(Some("seat-other")));
-        assert!(!cfg.pinned_once_for_seat(None));
-        assert!(!cfg.pinned_once_for_seat(Some("   ")));
-
-        let global_on = InjectConfig::default().with_settings(&|k| match k {
-            "inject.pinned_once_per_context" => Some(json!(true)),
-            _ => None,
         });
-        assert!(global_on.pinned_once_for_seat(Some("seat-other")));
-        assert!(global_on.pinned_once_for_seat(None));
+        assert_eq!((off.pinned_once_per_context, off.pinned_redeliver_every_turns), (false, 5));
     }
 }

@@ -39,7 +39,9 @@ func attemptFront(t *testing.T, answers []map[string]any) (string, chan map[stri
 					"max_proto": proto.Version, "domain_id": "synthetic", "challenge": "synthetic"}) == nil &&
 				proto.ReadFrame(conn, &request) == nil {
 				requests <- request
-				if answer != nil {
+				if answer["drop"] != nil {
+					// The front goes away with the request taken: the connection ends without a word.
+				} else if answer != nil {
 					proto.WriteFrame(conn, answer)
 				} else {
 					var drain map[string]any

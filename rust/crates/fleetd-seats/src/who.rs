@@ -8,17 +8,19 @@ use fleetd_infra::duty::{Call, CliAnswer};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
-/// The usage line and the two flags `fleet who` takes; `--census-metadata` is valid only beside `--json`.
-const USAGE: &str = "usage: fleet who [--json [--census-metadata]]";
+/// The usage line and the flags `fleet who` takes; `--census-metadata` is valid only beside `--json`. `--now` walks the
+/// process table for this call, never the held pass, for a caller that acts on the answer.
+const USAGE: &str = "usage: fleet who [--json [--census-metadata]] [--now]";
 
-fn flags(rest: &[String]) -> Result<(bool, bool), CliAnswer> {
+fn flags(rest: &[String]) -> Result<(bool, bool, bool), CliAnswer> {
     let usage = || CliAnswer::refuse(2, USAGE.to_owned());
-    let (mut json_mode, mut metadata, mut positional) = (false, false, false);
+    let (mut json_mode, mut metadata, mut now, mut positional) = (false, false, false, false);
     for (at, word) in rest.iter().enumerate() {
         match word.as_str() {
             "--help" | "-h" => return Err(usage()),
             "--json" => json_mode = true,
             "--census-metadata" => metadata = true,
+            "--now" => now = true,
             flag if flag.starts_with("--") => {
                 return Err(if asks_help(&rest[at..]) { usage() } else { not_served_flag(flag) });
             }
@@ -28,17 +30,17 @@ fn flags(rest: &[String]) -> Result<(bool, bool), CliAnswer> {
     if positional || (metadata && !json_mode) {
         return Err(usage());
     }
-    Ok((json_mode, metadata))
+    Ok((json_mode, metadata, now))
 }
 
 /// The whole `fleet who` verb, over a duty's census and register (its `SeatsDuty::who`): parse the flags, walk once,
 /// read the registered seat names and each seat's record, then [`report`]. Duty 1 owns the verb and returns this.
 pub(crate) fn serve(duty: &crate::duty::SeatsDuty, rest: &[String]) -> CliAnswer {
-    let (json_mode, metadata) = match flags(rest) {
+    let (json_mode, metadata, now) = match flags(rest) {
         Ok(flags) => flags,
         Err(refusal) => return as_help(rest, refusal),
     };
-    let census = duty.walk_census_cached();
+    let census = if now { duty.walk_census() } else { duty.walk_census_cached() };
     let seats: Vec<String> = match duty.register().names() {
         Ok(names) => names.into_iter().collect(),
         // An unreadable register names no seats; the census still answers, and its scan status carries whether it read.

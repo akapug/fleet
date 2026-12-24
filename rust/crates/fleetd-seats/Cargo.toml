@@ -27,5 +27,3 @@ unicode-normalization = "=0.1.25"
 # the guard reads the AST. Vendored (rust/vendor/syn), so the locked offline build resolves it.
 syn = { version = "2", features = ["full", "visit"] }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
-
-# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).

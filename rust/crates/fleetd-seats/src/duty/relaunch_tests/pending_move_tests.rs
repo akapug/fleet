@@ -108,6 +108,30 @@ fn a_running_seats_move_waits_pending_and_its_relaunch_starts_it_in_new() {
     assert!(r.told.lock().unwrap().is_empty(), "a move that applied tells nobody: {:?}", r.told.lock().unwrap());
 }
 
+/// A room among another repository's rooms: git moves no worktree there, so the restart makes a fresh one at that
+/// repository's main.
+// danger: lost-data: what stands uncommitted in the old home would go with a home that is moved or taken away
+#[test]
+fn a_move_to_another_repositorys_rooms_makes_a_fresh_one_and_leaves_the_old_home_whole() {
+    let mut r = Rooms::new("pend-other", true, false);
+    let other = r.env.root.join("other");
+    fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    git(&other, &["commit", "-q", "--allow-empty", "-m", "o"]);
+    git(&other, &["remote", "add", "origin", r.repo.to_str().unwrap()]);
+    git(&other, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    r.new = r.env.root.join("other-wt/seats/me").to_string_lossy().into_owned();
+    fs::write(Path::new(&r.old).join("note"), "mine").unwrap();
+    r.pend();
+    let (rc, text) = r.env.relaunch(&["--now"]);
+    assert_eq!(rc, 0, "{text}");
+    assert_eq!(r.start_cwds(), [r.new.as_str()], "{text}");
+    assert!(git(&other, &["worktree", "list", "--porcelain"]).contains(&r.new) && r.registered(&r.old), "{text}");
+    assert_eq!(fs::read_to_string(Path::new(&r.old).join("note")).unwrap(), "mine");
+    let rec = r.record();
+    assert!(rec["worktree"] == json!(r.new) && rec.get("pending_move").is_none() && r.told.lock().unwrap().is_empty(), "{rec}");
+}
+
 /// The Orca roll's path: a draining relaunch queues, the seat's own exit ends it, and the seat waker's look fires the
 /// queue; the fire finds the process gone and moves the room before it reads the cwd.
 #[test]

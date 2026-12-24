@@ -30,12 +30,14 @@ const helpText = `fab: run a test or any command on a node, in a git checkout's 
   fab test|build|run [flags] [-- COMMAND...]      a job, placed by fabd
   fab jest|vitest [flags] [-- ARGS...]            the same job, JS deps installed, runner's own flags
   fab js [flags] SCRIPT [-- ARGS...]              the same, a package.json script via the repo's own pm
-  fab NODE|ROLE [test|build|run] [flags] -- COMMAND...   the same, held there: a NODE waits for that node (a hard pin;
-                                                  --fallback makes it --host's preference), a ROLE runs on a node of it
+  fab NODE|ROLE [test|build|run] [flags] -- COMMAND...   the same, on NODE when it has room: a wish that may
+                                                  move, as --host is (--strict WHY holds it there); a ROLE runs on a node of it
+  fab maint|node|book|gc|wake|sleep|down|up|want NODE    a verb that acts on a node is bound to the one it names
   fab job get|wait|log|list|cancel|resize|artifacts ...  one job (fab job --help)
   fab status|tail|capacity|config|whoami
   fab maint [HOST [set] HOURS [reason] | HOST clear | clear HOST] [--if-reason-prefix P]
   fab maint reboot [HOST --when-idle [--reason R] | HOST cancel]
+  fab node remove NODE     drop the record of a node fab no longer has
   fab node drain|maintain|return|status NODE   take a node out of fab for hardware work and put it back (fab node --help)
                           each node's reboot state; a reboot when the node is idle and its window, booking and lock allow
   fab book [list [--hosts]] | HOST --hours N --cores N [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME]
@@ -70,12 +72,16 @@ const jobFlags = `job flags:
   --require KIND=VALUE --min-core-speed DECIMAL   what the job needs: capability goes here, never in --host
   --host NODE [--strict WHY]          a PREFERENCE, NOT A PIN: past node.pin_patience_s (60 s) on a full node it runs
                                       on the best node that fits, and the job's placement_note says "ran on X, not
-                                      NODE" (FAB_EXCLUDE_HOSTS the same); a recipe that needs NODE (a node cache,
-                                      timing, hardware A/B) says --strict WHY or fab NODE VERB, the hard pin, WHY
+                                      NODE"; a recipe that needs NODE (a node cache,
+                                      timing, hardware A/B) says --host NODE --strict WHY, the one form that holds it
+                                      (fab NODE VERB is a wish too: placement.verb_pin_is_preference); the WHY is
                                       recorded; fab NODE VERB --fallback is this preference
+  --exclude-host NODE[,NODE]          never run there, however long it waits; repeatable, and FAB_EXCLUDE_HOSTS says the
+                                      same; the job's reason names it. FAB_AVOID_HOSTS is the wish: it yields after
+                                      node.pin_patience_s when no other node fits
   --compiler-use none|rust --isolated-home --open-home
   --docker                            the node's docker socket for this job; needs the grant job.docker on the repo;
-                                      under the project setting fab.docker_requires_ask it is the only way a job gets it
+                                      a job gets it only this way, unless its project sets fab.docker_requires_ask false
   --isolated-network none             no network of its own (private network and pid namespaces), whatever the
                                       node's job.sandbox_network; the job reads FAB_JOB_NETWORK and FAB_JOB_PID
   --isolated-limits BYTES TASKS CPU_PERCENT   finite native job-unit limits
@@ -89,8 +95,11 @@ const jobFlags = `job flags:
   --input PATH --artifact SELECTOR    data for the job, and result files back; a link inside PATH stays a link
   --input-follow-outside              a link that leaves PATH goes as the file it names (refused otherwise)
   --detach --json --quiet --project P --fabd-repo R --client-root DIR
+      a detached background job still in line after 60 min (dispatch.overtaken_after_min) is cancelled once its
+      commit lands on main or its lane's newer head holds it; --no-supersede keeps it
   --cancel-on-exit                     bounded caller: TERM/INT cancels the job (push budget, timeout N fab test)
-      otherwise client loss keeps the job; fab job wait JOB re-follows, fab job cancel JOB explicitly cancels
+      a job goes on waiting without its client; once it runs, it is ended after client.lost_grace_s seconds
+      without a client; --detach keeps it always. fab job wait JOB re-follows, fab job cancel JOB cancels
       client.keep_on_loss defaults on; client.kept_wall_ms bounds an otherwise unbounded retained job (24h default)
   --priority CLASS | --p0 | --research   one priority option; fabd's configured class order
   --serves NAME=VALUE                   repeatable: what the job serves (seat session lane pass sha land_base land_head);
@@ -113,15 +122,17 @@ that reads none of its files.
 // verbHelp is one job verb's own page: what it runs, what it needs, and the flags.
 func verbHelp(verb string) string {
 	what := map[string]string{
-		"test":  "usage: fab test [job flags] [-- COMMAND...]\nfab test: run COMMAND on a node as a test job; with no COMMAND, the project's own test suite.\n",
+		"test": "usage: fab test [job flags] [NAME|FILE... | -- COMMAND...]\nfab test: run COMMAND on a node as a test job; with no COMMAND, the project's own test suite.\n" +
+			"  fab test NAME|FILE...   run these tests from any folder of a checkout: a test's name, `module::`, `Class.test`\n" +
+			"  or a test file (Rust, Go, Python, shell). fab finds the crate, package and runner; a name that runs 0 tests FAILS.\n",
 		"build": "usage: fab build [job flags] [cargo build flags] [-- COMMAND...]\nfab build: run COMMAND on a node as a build job; without COMMAND, cargo build plus remaining arguments.\n",
 		"run":   "usage: fab run [job flags] -- COMMAND...\nfab run: run COMMAND on a node, as a build job (fab build is the same verb).\n",
 	}[verb]
 	if what == "" {
 		return helpText
 	}
-	return what + "\n" + jobTree + "\nThe same job, other spellings: fab test|build|run, fab NODE|ROLE test|build|run (held there:\n" +
-		"a NODE waits for that node); fab --help lists every verb.\n\n" + jobFlags
+	return what + "\n" + jobTree + "\nThe same job, other spellings: fab test|build|run, fab NODE|ROLE test|build|run (NODE is\n" +
+		"a wish that may move, as --host is; --strict WHY holds it there); fab --help lists every verb.\n\n" + jobFlags
 }
 
 func wantsHelp(argv []string) bool {
@@ -205,6 +216,9 @@ func cmdPin(word string, argv []string) int {
 	case "jest", "vitest", "js":
 		jsVerb, rest = rest[0], rest[1:]
 	default:
+		if nodeVerbs[rest[0]] == boundToNode {
+			return die("fab: '" + word + " " + rest[0] + "': " + rest[0] + " acts on the node it names, so the node comes after it: fab " + rest[0] + " --help")
+		}
 		if !slices.Contains(rest, "--") {
 			return die("fab: '" + word + " " + rest[0] + "': no such verb here. To run a command on a node: fab " + word + " -- " + rest[0] + " ...")
 		}
@@ -230,9 +244,9 @@ func cmdPin(word string, argv []string) int {
 
 const nodeVerbWhy = "named node in the verb"
 
-// nodeVerbPin is the placement `fab NODE VERB` asks: a hard pin (--strict), so a job aimed at NODE waits for it
-// and follow prints the placer's reason, never runs elsewhere past node.pin_patience_s as a --host preference
-// does. The caller's own --strict WHY stands, and its --fallback keeps the movable preference it asks for.
+// nodeVerbPin is the placement `fab NODE VERB` asks: NODE, with nodeVerbWhy as its WHY, which fabd reads as a wish
+// that may move, as --host is (placement.verb_pin_is_preference, its default; false makes it a hard pin). The caller's
+// own --strict WHY stands and holds the job, and its --fallback sends no --strict at all.
 func nodeVerbPin(word string, rest []string) []string {
 	flags := rest
 	if i := slices.Index(rest, "--"); i >= 0 {
@@ -495,7 +509,7 @@ func bookList(binding *fabd.Binding, argv []string, use string) int {
 }
 
 func cmdBook(argv []string) int {
-	const use = "usage: fab book HOST --hours N --cores N [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME] [--started] | fab book HOST --hours N --whole WHY [--start now|drained] [--started] ... | fab book HOST end | fab book HOST started | fab book HOST touch --why TEXT | fab book [list [--hosts]]"
+	const use = "usage: fab book HOST --hours N --cores N [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME] [--started] | fab book HOST --hours N --whole WHY [--start now|drained] [--started] ... | fab book HOST end|started [--id B | --holder NAME] | fab book HOST touch [--id B | --holder NAME] --why TEXT | fab book [list [--hosts]]"
 	binding, err := nodeBinding(&argv)
 	if err != nil {
 		return die(err.Error())
@@ -508,9 +522,22 @@ func cmdBook(argv []string) int {
 	}
 	host := argv[0]
 	fields := map[string]any{"node": host}
+	if len(argv) > 1 && (argv[1] == "end" || argv[1] == "started" || argv[1] == "touch") {
+		// Which of the node's bookings: --id B, or its holder's name. With neither, fabd takes the caller's own or refuses.
+		for _, name := range []string{"id", "holder"} {
+			value, _, left, err := take(argv[2:], "--"+name)
+			if err != nil {
+				return die(err.Error())
+			}
+			if value != "" {
+				fields[name] = value
+			}
+			argv = append(append([]string{}, argv[:2]...), left...)
+		}
+	}
 	if len(argv) > 1 && argv[1] == "end" {
 		if len(argv) != 2 {
-			return die("fab book: end takes nothing after it (" + use + ")")
+			return die("fab book: end takes only --id B or --holder NAME (" + use + ")")
 		}
 		fields["action"] = "end"
 		reply, err := fabd.Call(binding, proto.Request{Op: "node.book", Fields: fields}, "", 0)
@@ -529,7 +556,7 @@ func cmdBook(argv []string) int {
 		// The booked run now uses the node: an unstarted booking that shows no work on the node is released
 		// after placement_health.hold_without_work_grace_s; a started one never is.
 		if len(argv) != 2 {
-			return die("fab book: started takes nothing after it (" + use + ")")
+			return die("fab book: started takes only --id B or --holder NAME (" + use + ")")
 		}
 		fields["action"] = "started"
 		reply, err := fabd.Call(binding, proto.Request{Op: "node.book", Fields: fields}, "", 0)
@@ -543,7 +570,7 @@ func cmdBook(argv []string) int {
 	if len(argv) > 1 && argv[1] == "touch" {
 		why, _, rest, err := take(argv[2:], "--why")
 		if err != nil || len(rest) > 0 {
-			return die("fab book: touch takes only --why (" + use + ")")
+			return die("fab book: touch takes only --why, --id B or --holder NAME (" + use + ")")
 		}
 		if strings.TrimSpace(why) == "" {
 			return die("fab book: touch needs --why, what uses " + host + " outside fab: fab book " + host + " touch --why 'model refill over nc'")
@@ -655,7 +682,7 @@ func bookSet(binding *fabd.Binding, host string, rest []string, use string) int 
 	}
 	fmt.Printf("  new placement on %s is refused from now on (DRAINING and ACTIVE both block it)\n", host)
 	if !started {
-		fmt.Printf("  until its run starts, fab warns its holder and maker when the node shows no work for it, then releases it; mark the start: fab book %s started (or book with --started)\n", host)
+		fmt.Printf("  until its run starts, fab warns its holder and maker when the node shows no work for it, then releases it; mark the start: fab book %s started --id %s (or book with --started)\n", host, fabd.Str(book["id"]))
 	}
 	jobs, _ := reply["jobs"].([]any)
 	if len(jobs) == 0 {

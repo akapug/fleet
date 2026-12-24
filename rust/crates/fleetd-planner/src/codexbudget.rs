@@ -780,7 +780,10 @@ fn runway_account(
             && num(rec["effective_plan"].get("effective_from")).is_none_or(|f| *at >= f)).cloned().collect()
     } else { series.to_vec() };
     let points = codex_points(&epoch_series, wlabel);
-    let (rate, rate_why) = window_rate(pace_cfg, &points, now);
+    let breaks = crate::modes::multiplier_ends(
+        &pace_cfg.settings, "codex", Some(member), Some(label), rec["login_digest"].as_str(),
+    );
+    let (rate, rate_why) = window_rate(pace_cfg, &points, now, &breaks);
     rec["points"] = json!(points.len());
     match rate {
         None => rec["why"] = json!(format!("no {} pace: {}", pace_cfg.dry_window.0, rate_why.unwrap_or_default())),
@@ -1429,6 +1432,7 @@ impl Budget {
         json!({"v": V, "id": format!("codex-budget:{now:.3}"), "ts": now, "accounts": accounts})
     }
 
+    // writes: fleet's own
     fn append_history(&self, s: &Settings, line: &Value) -> Result<(), String> {
         let path = self.state_path(HISTORY_NAME);
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?; }
@@ -1585,11 +1589,13 @@ impl Worker {
             let mut budget = Budget::new(&root, user_home.as_deref(), fetch);
             let mut delay = initial_delay(&root, UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64));
             while !wait_or_stop(&bg_gate, delay) {
-                let s = Settings::load(&root).unwrap_or_else(|_| Settings::empty());
-                if s.flag("proxywatch.pass_enabled") {
-                    let _ = budget.run(UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64));
-                }
-                delay = safe_duration_secs(pass_period_s(&s), 900.0, 10.0, MAX_WORKER_DELAY_S);
+                delay = fleetd_infra::dutyio::fold("fleetd-codexbudget", || {
+                    let s = Settings::load(&root).unwrap_or_else(|_| Settings::empty());
+                    if s.flag("proxywatch.pass_enabled") {
+                        let _ = budget.run(UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64));
+                    }
+                    safe_duration_secs(pass_period_s(&s), 900.0, 10.0, MAX_WORKER_DELAY_S)
+                });
             }
         }).map_err(|e| format!("codexbudget worker did not start: {e}"))?;
         Ok(Self { gate, handle: Some(handle) })

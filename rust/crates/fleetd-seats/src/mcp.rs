@@ -692,18 +692,6 @@ mod cache_tests {
         }
     }
 
-    fn thread_rchar() -> u64 {
-        let raw = fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
-        for line in raw.lines() {
-            if let Some(rest) = line.strip_prefix("rchar:") {
-                if let Ok(v) = rest.trim().parse::<u64>() {
-                    return v;
-                }
-            }
-        }
-        0
-    }
-
     #[test]
     fn mcp_inventory_caches_settled_documents_and_fails_closed_on_edit_symlink_and_oversize() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -752,13 +740,13 @@ mod cache_tests {
         assert_eq!(home_account(&rec, limit).unwrap().as_deref(), Some("test@example.com"));
 
         // 20 warm reads across seats sharing this config home must NOT re-read ~13.4 MB from disk.
-        let b0 = thread_rchar();
+        let b0 = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar");
         for _ in 0..20 {
             let warm = inventory(&rec, &cwd, limit, &EmptySettings, &root).unwrap();
             assert!(warm.servers.contains_key("alpha"));
             assert_eq!(home_account(&rec, limit).unwrap().as_deref(), Some("test@example.com"));
         }
-        let warm_rchar = thread_rchar().saturating_sub(b0);
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar").saturating_sub(b0);
         assert!(
             warm_rchar < 256_000,
             "20 warm mcp::inventory + home_account calls must hit cache (< 256 KB), got {warm_rchar} B"

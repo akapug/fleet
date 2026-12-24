@@ -1,5 +1,12 @@
 {
   "keys": {
+    "incidents.restart_window_s": {
+      "type": "int",
+      "default": 300,
+      "min": 1,
+      "max": 86400,
+      "doc": "Seconds over which the incident watch's restart-loop probe counts a service's automatic restarts against timerhealth.restart_loop_max. Readings further apart than this are compared with the one before."
+    },
     "incidents.clear_after_s": {
       "type": "int",
       "default": 1800,
@@ -118,36 +125,33 @@
       "type": "text",
       "doc": "Basename, under the fleet global dir, of the resident's published status: each incident's status and detail with the instant of the pass that wrote it. A reader outside the resident reads the watch's own verdict here without a socket or a second probe; a file older than the reader's own bound reads UNKNOWN, never quiet. Written by atomic replace on every pass."
     },
-    "incidents.land_flow.path": {
-      "type": "text",
-      "default": "~/.cache/pack-vitals/land-flow.json",
-      "doc": "Path of the JSON scripts/land-flow writes each tick (its scoreboard and gate windows); ~ expands to the home directory. The land-flow-speed incident reads it; a missing or stale file reads UNKNOWN, never quiet."
-    },
-    "incidents.land_flow.max_age_s": {
+    "incidents.start_history.window_s": {
       "type": "int",
-      "default": 300,
-      "min": 60,
-      "max": 86400,
-      "doc": "Seconds the land-flow-speed incident tolerates the land-flow JSON's own `now` (its mtime when the document carries none) before the reading is UNKNOWN: scripts/land-flow runs on a timer far inside this, so an older file means the writer stopped."
+      "default": 21600,
+      "min": 600,
+      "max": 604800,
+      "doc": "Seconds in which at least one starting builder or fixer has to be told of earlier work (assistant.start_history) before start-history-silent reads RED."
     },
-    "incidents.land_flow.oldest_bar_min": {
-      "type": "number",
-      "default": 60,
-      "min": 0,
-      "doc": "Minutes the oldest unanswered land ticket may sit before land-flow-speed reads RED \"stall\" (scoreboard.oldest_min): the queue is not draining."
+    "incidents.start_history.min_starts": {
+      "type": "int",
+      "default": 5,
+      "min": 1,
+      "max": 10000,
+      "doc": "Builders and fixers that must have started inside incidents.start_history.window_s before nothing told is a fault: about one in three starts on work nobody did before."
     },
-    "incidents.land_flow.landed_per_h_min": {
-      "type": "number",
-      "default": 8,
-      "min": 0,
-      "doc": "Landings per hour (scoreboard.h6.landed_per_h over the last 6 h) under which land-flow-speed reads RED \"p50\" while scoreboard.depth is nonzero: work waits and nothing lands."
+    "incidents.edit_clippy.window_s": {
+      "type": "int",
+      "default": 3600,
+      "min": 600,
+      "max": 604800,
+      "doc": "Seconds over which the Clippy check after an edit must have given at least one verdict on the edited crate before edit-clippy-blind reads RED."
     },
-    "incidents.land_flow.train_red_max": {
-      "type": "number",
-      "default": 0.7,
-      "min": 0,
-      "max": 1,
-      "doc": "Share of red train gates ((n - green) / n over the script's widest emitted train-gates window, h6 when present) above which land-flow-speed reads RED \"eject\": the whole-suite gates are failing often enough that looser land dials only feed them."
+    "incidents.edit_clippy.min_runs": {
+      "type": "int",
+      "default": 20,
+      "min": 1,
+      "max": 200,
+      "doc": "Clippy runs inside incidents.edit_clippy.window_s, none with a verdict on its crate, that make edit-clippy-blind read RED."
     },
     "incidents.cursor_bytes": {
       "default": 1048576,
@@ -243,6 +247,13 @@
       "max": 604800,
       "doc": "Seconds a FAIL, DISAGREE, UNKNOWN, or rested-owner line on the status board digest may stand before the board-unowned-red incident row grades RED and pages its named live owner or the lead. 0 pages on the first pass that observes the finding."
     },
+    "incidents.board_owned_red_after_s": {
+      "type": "int",
+      "default": 86400,
+      "min": 0,
+      "max": 604800,
+      "doc": "Seconds a red line with a live recorded owner (incidents.board_owners) may stand before the board-unowned-red incident pages that owner, once. 0 never pages an owned line."
+    },
     "incidents.board_owners": {
       "type": "words",
       "default": [],
@@ -252,7 +263,7 @@
       "authority": {
         "steers_nothing": "records the live owner seat for a status board line, shown on the status board and read by board-unowned-red; it grants or refuses no act"
       },
-      "doc": "Recorded owners for status board lines, as `<line_key>=<seat>` words (keyed merge: `<line_key>=` clears it). Written by the lead via `fleet settings set incidents.board_owners 'gate:2=seat-a,gate:2:due-jobs-with-no-run=seat-b,gate:4=seat-c'`. Keys match exact finding IDs, gates (`gate:N` or `N`), gate readings (`gate:N:<slug>` or `gate:N:reading:<label>`), gate tips (`gate:N:tip:<sha>`), sections (`section:<name>` or `<name>`), or `instrument` (optional leading `@` on seat names is trimmed). Shown on the status board (HTML and `?format=json`) and read by `board-unowned-red`: a red line with a live (non-rested) recorded owner is owned and stops paging the lead; if the recorded owner is rested or absent, `board-unowned-red` grades RED and pages the lead."
+      "doc": "Recorded owners for status board lines, as `<line_key>=<seat>` words (keyed merge: `<line_key>=` clears it). Written by the lead via `fleet settings set incidents.board_owners 'gate:2=seat-a,gate:2:due-jobs-with-no-run=seat-b,gate:4=seat-c'`. Keys match exact finding IDs, gates (`gate:N` or `N`), gate readings (`gate:N:<slug>` or `gate:N:reading:<label>`), gate tips (`gate:N:tip:<sha>`), sections (`section:<name>` or `<name>`), or `instrument` (optional leading `@` on seat names is trimmed). Shown on the status board (HTML and `?format=json`) and read by `board-unowned-red`: a red line with a live (non-rested) recorded owner is owned and stops paging the lead; if the recorded owner is rested or absent, `board-unowned-red` grades RED and pages the lead. The same table names who holds a DUTY, whom duty 5's pages and obligations ask (fleetd-bones holder.rs): `layer:<name>` for a stack layer (hub with its births storm, fab, land with the keeper's red-main pages, live or its other name release with the release follower's pages, routes, tokens, comms, memory, esteem, work), `sensors`, `heal`, `afteronly`, and `thread:<key or source>` for a loose thread. A layer's page goes to its holder while that seat can answer; when it rests, is walled, archived or gone it goes to the lead and says so. A duty with no word goes to the lead. Example: `fleet settings set incidents.board_owners 'layer:hub=seat-a,layer:release=seat-b,layer:land=seat-b'`."
     },
     "tmp_quota.argv": {
       "type": "words",
@@ -374,165 +385,13 @@
       "max": 100,
       "doc": "How many remedied tmp-quota passes may still read RED before the runtime module pushes the owner, once per episode: a remedy that held needs no page."
     },
-    "incidents.vitals.state_file": {
-      "type": "text",
-      "default": "incident-vitals.json",
-      "doc": "state file."
-    },
-    "incidents.vitals.state_max_bytes": {
-      "type": "int",
-      "default": 8388608,
-      "min": 1024,
-      "max": 67108864,
-      "doc": "state max bytes."
-    },
-    "incidents.vitals.units": {
-      "type": "words",
-      "default": [],
-      "empty_ok": true,
-      "doc": "Extra units to measure alongside the shipped resident route catalog.",
-      "not_a_switch": "An empty list adds no extra units; shipped route residents are always measured."
-    },
-    "incidents.vitals.units_max": {
-      "type": "int",
-      "default": 64,
-      "min": 1,
-      "max": 4096,
-      "doc": "units max."
-    },
     "incidents.vitals.slices": {
       "type": "words",
       "default": [
         "fleet.slice",
         "agents.slice"
       ],
-      "doc": "slices."
-    },
-    "incidents.vitals.sample_s": {
-      "type": "int",
-      "default": 300,
-      "min": 1,
-      "max": 3600,
-      "doc": "sample s."
-    },
-    "incidents.vitals.baseline_window_s": {
-      "type": "int",
-      "default": 604800,
-      "min": 60,
-      "max": 2592000,
-      "doc": "baseline window s."
-    },
-    "incidents.vitals.baseline_min_samples": {
-      "type": "int",
-      "default": 3,
-      "min": 1,
-      "max": 100000,
-      "doc": "baseline min samples."
-    },
-    "incidents.vitals.baseline_min_span_s": {
-      "type": "int",
-      "default": 86400,
-      "min": 0,
-      "max": 2592000,
-      "doc": "baseline min span s."
-    },
-    "incidents.vitals.samples_max": {
-      "type": "int",
-      "default": 2048,
-      "min": 1,
-      "max": 100000,
-      "doc": "samples max."
-    },
-    "incidents.vitals.anon_multiple": {
-      "type": "number",
-      "default": 2.0,
-      "min": 1.0,
-      "max": 1000.0,
-      "doc": "anon multiple."
-    },
-    "incidents.vitals.hook_multiple": {
-      "type": "number",
-      "default": 2.0,
-      "min": 1.0,
-      "max": 1000.0,
-      "doc": "hook multiple."
-    },
-    "incidents.vitals.hook_window_s": {
-      "type": "int",
-      "default": 900,
-      "min": 1,
-      "max": 3600,
-      "doc": "Seconds of the front's own hook calls (its in-memory ring) one resident-vitals hook p99 reading covers., MEASURED: at the front's ~29 calls a minute a 300 s window held ~145 calls, so its p99 was the second-slowest call, and one 611 ms UserPromptSubmit read as a 2x drift over a 289 ms baseline while the hour's p99 was the day's lowest. 900 s holds ~400 calls, inside the 512-call ring."
-    },
-    "incidents.vitals.hook_min_calls": {
-      "type": "int",
-      "default": 300,
-      "min": 1,
-      "max": 100000,
-      "doc": "The fewest calls a hook p99 reading needs, else it is UNKNOWN: at 300 the p99 is the fourth-slowest call, so one or two slow calls are not a drift (two calls of 640-730 ms in a 5-minute window of ~145 opened a RED on a quiet front)."
-    },
-    "incidents.vitals.oom_keep_s": {
-      "type": "int",
-      "default": 86400,
-      "min": 1,
-      "max": 604800,
-      "doc": "oom keep s."
-    },
-    "incidents.vitals.oom_pair_s": {
-      "type": "int",
-      "default": 5,
-      "min": 1,
-      "max": 300,
-      "doc": "oom pair s."
-    },
-    "incidents.vitals.journal_rows_max": {
-      "type": "int",
-      "default": 1024,
-      "min": 1,
-      "max": 100000,
-      "doc": "journal rows max."
-    },
-    "incidents.vitals.journal_overlap_s": {
-      "type": "int",
-      "default": 5,
-      "min": 1,
-      "max": 3600,
-      "doc": "journal overlap s."
-    },
-    "incidents.vitals.field_bytes": {
-      "type": "int",
-      "default": 65536,
-      "min": 1024,
-      "max": 1048576,
-      "doc": "field bytes."
-    },
-    "incidents.vitals.events_max": {
-      "type": "int",
-      "default": 256,
-      "min": 1,
-      "max": 100000,
-      "doc": "events max."
-    },
-    "incidents.changes_window_s": {
-      "type": "int",
-      "default": 86400,
-      "min": 1,
-      "doc": "Window (s).",
-      "max": 604800
-    },
-    "incidents.changes_max_rows": {
-      "type": "int",
-      "default": 40,
-      "min": 1,
-      "doc": "Row cap.",
-      "max": 4096
-    },
-    "incidents.changes_git_timeout_s": {
-      "type": "int",
-      "default": 5,
-      "min": 1,
-      "doc": "Timeout (s).",
-      "max": 300
+      "doc": "The slices whose kernel OOM counters the incident watch reads, besides the slices the installed fleet-* and fab-* unit files are rendered into (read from those files). A slice that does not read makes the reading UNKNOWN, by name."
     },
     "incidents.dead_lead_failed_deliveries": {
       "type": "int",

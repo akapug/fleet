@@ -1,22 +1,21 @@
-//! MAC-signed tree-keyed verdict store (`<verdict_store>/trees/<tree_oid>.json`)
-//! and `fleetd land-door verdict put|get` CLI handlers.
+//! MAC-signed tree-keyed verdict store (`<verdict_store>/trees/<tree_oid>.json`).
 
 use super::super::git;
 use super::super::lander::repogate;
 use super::retry;
 use crate::gate_reuse::PINNED_GIT;
 use fleetd_infra::fs::{
-    open_no_follow, read_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions,
+    open_no_follow, read_no_follow, replace_atomic, LockGuard, ReplaceOptions,
 };
 use fleetd_infra::notary_receipt;
 use fleetd_infra::pyjson::{self, PyJson};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub const TREES_DIR: &str = "trees";
 pub const READS_LOG: &str = "reads.jsonl";
@@ -25,7 +24,6 @@ pub const READS_LOG: &str = "reads.jsonl";
 pub const READS_LOG_MAX_BYTES: u64 = 16 << 20;
 pub const MAX_ENTRIES: usize = 16;
 pub const TREE_VERDICT_BYTES: u64 = 1 << 20;
-pub const DEFAULT_MAX_AGE_S: u64 = 86_400;
 
 const FILE_VERSION: u32 = 1;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -61,21 +59,6 @@ pub enum VerdictKind {
     Builder,
 }
 
-impl VerdictKind {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw {
-            "baseline" => Ok(Self::Baseline),
-            "pregate" => Ok(Self::Pregate),
-            "train" => Ok(Self::Train),
-            "receipt" => Ok(Self::Receipt),
-            "builder" => Ok(Self::Builder),
-            other => Err(format!(
-                "invalid verdict kind {other:?}: expected baseline|pregate|train|receipt|builder"
-            )),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureClass {
@@ -91,23 +74,6 @@ pub enum FailureClass {
 }
 
 impl FailureClass {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw {
-            "clean" => Ok(Self::Clean),
-            "change" => Ok(Self::Change),
-            "trunk" => Ok(Self::Trunk),
-            "flake" => Ok(Self::Flake),
-            "load" => Ok(Self::Load),
-            "node" => Ok(Self::Node),
-            "infra" => Ok(Self::Infra),
-            "could_not_measure" => Ok(Self::CouldNotMeasure),
-            "unanswered" => Ok(Self::Unanswered),
-            other => Err(format!(
-                "invalid failure class {other:?}: expected clean|change|trunk|flake|load|node|infra|could_not_measure|unanswered"
-            )),
-        }
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Clean => "clean",
@@ -206,13 +172,6 @@ pub enum TreeVerdictRead {
     Absent,
     Found(Box<TreeVerdictEntry>),
     Rejected(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParsedGateLog {
-    pub parts: BTreeMap<String, PartVerdict>,
-    pub gate_done: bool,
-    pub unanswered_marker: bool,
 }
 
 fn is_hex_digest(s: &str) -> bool {
@@ -315,134 +274,6 @@ pub fn compute_verdict(
     (deduped, normalized, verdict)
 }
 
-fn parse_part_exit_line(line: &str) -> Option<(&str, i32)> {
-    let rest = line.strip_prefix("land-gate: part ")?;
-    let (name, exit_str) = rest.split_once(" exit ")?;
-    if name.is_empty() || name.contains(char::is_whitespace) {
-        return None;
-    }
-    let code = exit_str.parse::<i32>().ok()?;
-    Some((name, code))
-}
-
-fn has_unanswered_marker(line: &str) -> bool {
-    line.contains("NOT CHECKED")
-        || line.contains("SELECT_JOB_UNANSWERED")
-        || line.starts_with("UNMEASURED ")
-        || (line.starts_with("ERROR ") && line.contains("could not measure"))
-}
-
-/// Parse a `land-gate` log extracting `land-gate: part <name> exit <code>`, `land-gate: done`,
-/// `NOT CHECKED`, `SELECT_JOB_UNANSWERED`, and `I ` / `U ` item lines.
-pub fn parse_land_gate_log(log: &str) -> ParsedGateLog {
-    let mut parts: BTreeMap<String, PartVerdict> = BTreeMap::new();
-    let mut pending_i: Vec<String> = Vec::new();
-    let mut pending_u: Vec<String> = Vec::new();
-    let mut pending_unanswered = false;
-    let mut global_unanswered = false;
-    let mut saw_done = false;
-    let mut protocol_invalid = false;
-
-    for raw_line in log.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if has_unanswered_marker(line) {
-            pending_unanswered = true;
-            global_unanswered = true;
-        }
-        if line == "land-gate: done" {
-            if saw_done {
-                protocol_invalid = true;
-            }
-            saw_done = true;
-            continue;
-        }
-        if let Some((name, code)) = parse_part_exit_line(line) {
-            if saw_done || parts.contains_key(name) {
-                protocol_invalid = true;
-            }
-            let part = if code == 0 {
-                if pending_unanswered || !pending_u.is_empty() || !pending_i.is_empty() {
-                    let items = if !pending_u.is_empty() {
-                        std::mem::take(&mut pending_u)
-                    } else {
-                        std::mem::take(&mut pending_i)
-                    };
-                    PartVerdict {
-                        status: VerdictStatus::NoAnswer,
-                        exit: Some(0),
-                        items,
-                    }
-                } else {
-                    PartVerdict {
-                        status: VerdictStatus::Pass,
-                        exit: Some(0),
-                        items: Vec::new(),
-                    }
-                }
-            } else if !pending_i.is_empty() && pending_u.is_empty() && !pending_unanswered {
-                PartVerdict {
-                    status: VerdictStatus::Fail,
-                    exit: Some(code),
-                    items: std::mem::take(&mut pending_i),
-                }
-            } else {
-                PartVerdict {
-                    status: VerdictStatus::NoAnswer,
-                    exit: Some(code),
-                    items: std::mem::take(&mut pending_u),
-                }
-            };
-            parts.entry(name.to_owned()).or_insert(part);
-            pending_i.clear();
-            pending_u.clear();
-            pending_unanswered = false;
-            continue;
-        }
-        if let Some(item) = line.strip_prefix("I ").map(str::trim).filter(|s| !s.is_empty()) {
-            pending_i.push(item.to_owned());
-        } else if let Some(item) = line.strip_prefix("U ").map(str::trim).filter(|s| !s.is_empty()) {
-            pending_u.push(item.to_owned());
-        }
-    }
-
-    // Apply any trailing `U part:<name>` lines appended after the part stream.
-    for u in &pending_u {
-        if let Some(name) = u.strip_prefix("part:") {
-            if let Some(pv) = parts.get_mut(name) {
-                pv.status = VerdictStatus::NoAnswer;
-                if !pv.items.contains(u) {
-                    pv.items.push(u.clone());
-                }
-            }
-        }
-    }
-
-    // Apply trailing `I <item>` lines when there is a single un-`U` non-zero part and no unanswered marker.
-    if !pending_i.is_empty() && !global_unanswered {
-        let candidates: Vec<String> = parts
-            .iter()
-            .filter(|(_, pv)| {
-                pv.exit.is_some_and(|c| c != 0)
-                    && pv.status == VerdictStatus::NoAnswer
-                    && pv.items.is_empty()
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        if candidates.len() == 1 {
-            if let Some(pv) = parts.get_mut(&candidates[0]) {
-                pv.status = VerdictStatus::Fail;
-                pv.items = pending_i;
-            }
-        }
-    }
-
-    ParsedGateLog {
-        parts,
-        gate_done: saw_done && !protocol_invalid && !global_unanswered,
-        unanswered_marker: global_unanswered,
-    }
-}
-
 /// Resolve `<verdict_store(root, fleet_home)>/trees`.
 pub fn tree_verdict_dir(root: &Path, fleet_home: &Path) -> Option<PathBuf> {
     retry::verdict_store(root, fleet_home).map(|store| store.join(TREES_DIR))
@@ -517,94 +348,12 @@ fn is_ancestor(root: &Path, fleet_home: &Path, old: &str, new: &str) -> bool {
         == 0
 }
 
-fn resolve_attribution(
-    verdict: VerdictStatus,
-    kind: VerdictKind,
-    head: &str,
-    class: Option<FailureClass>,
-    whose: Option<&str>,
-) -> (VerdictStatus, FailureClass, String, bool) {
-    // A caller that names a failure class for a log whose parts all read pass (receipt_run's red: the job exited
-    // non-zero after every part said exit 0 and "land-gate: done") holds two readings that disagree. Neither
-    // stands as a pass, and neither charges a tip: it is could_not_measure.
-    let contradicts_pass = verdict == VerdictStatus::Pass
-        && matches!(
-            class,
-            Some(
-                FailureClass::Change
-                    | FailureClass::Trunk
-                    | FailureClass::Node
-                    | FailureClass::Infra
-                    | FailureClass::Unanswered
-            )
-        );
-    let (class, whose) = if contradicts_pass {
-        (Some(FailureClass::CouldNotMeasure), Some("could_not_measure"))
-    } else {
-        (class, whose)
-    };
-    let explicit_whose = whose.map(str::trim).filter(|s| !s.is_empty());
-    let explicit_cnm = class == Some(FailureClass::CouldNotMeasure)
-        || explicit_whose == Some("could_not_measure");
-    // A could-not-measure outcome is its own kind: rerun once elsewhere, never bisect, never charge a tip.
-    let effective_verdict = if explicit_cnm {
-        VerdictStatus::NoAnswer
-    } else {
-        verdict
-    };
-    let resolved_class = match effective_verdict {
-        VerdictStatus::Pass => class.unwrap_or(FailureClass::Clean),
-        VerdictStatus::Fail => match class {
-            Some(c) if c != FailureClass::Clean => c,
-            _ if kind == VerdictKind::Baseline => FailureClass::Trunk,
-            _ => FailureClass::Change,
-        },
-        VerdictStatus::NoAnswer => match class {
-            Some(c) if c != FailureClass::Clean => c,
-            _ => FailureClass::CouldNotMeasure,
-        },
-    };
-    let resolved_whose = match explicit_whose {
-        Some(w) if !(effective_verdict != VerdictStatus::Pass && w == "none") => w.to_owned(),
-        _ => match resolved_class {
-            FailureClass::Clean => "none".to_owned(),
-            FailureClass::Trunk => "trunk".to_owned(),
-            FailureClass::Change => {
-                if head.is_empty() {
-                    "change".to_owned()
-                } else {
-                    format!("candidate:{}", git::short(head))
-                }
-            }
-            FailureClass::Flake => "flake".to_owned(),
-            FailureClass::Load => "load".to_owned(),
-            FailureClass::Node => "node".to_owned(),
-            FailureClass::CouldNotMeasure => "could_not_measure".to_owned(),
-            FailureClass::Infra | FailureClass::Unanswered => "infra".to_owned(),
-        },
-    };
-    let cnm = explicit_cnm || effective_verdict == VerdictStatus::NoAnswer;
-    (effective_verdict, resolved_class, resolved_whose, cnm)
-}
-
 /// Write a MAC-signed tree-keyed verdict entry into `<verdict_store>/trees/<tree>.json`.
 pub fn put_tree_verdict(
     root: &Path,
     fleet_home: &Path,
     fab_home: &Path,
     input: &PutTreeVerdict,
-) -> Result<(PathBuf, TreeVerdictEntry), String> {
-    put_tree_verdict_attributed(root, fleet_home, fab_home, input, None, None)
-}
-
-/// Write a MAC-signed tree-keyed verdict entry with explicit failure attribution (`class`, `whose`).
-pub fn put_tree_verdict_attributed(
-    root: &Path,
-    fleet_home: &Path,
-    fab_home: &Path,
-    input: &PutTreeVerdict,
-    class: Option<FailureClass>,
-    whose: Option<&str>,
 ) -> Result<(PathBuf, TreeVerdictEntry), String> {
     if !git::is_oid(&input.tree) {
         return Err(format!("invalid tree OID: {:?}", input.tree));
@@ -622,10 +371,16 @@ pub fn put_tree_verdict_attributed(
         return Err("verdict timestamp must be finite and non-negative".to_owned());
     }
     let cone = canonicalize_cone(&input.cone)?;
-    let (expected_parts, parts, raw_verdict) =
+    let (expected_parts, parts, verdict) =
         compute_verdict(&input.expected_parts, &input.parts, input.gate_done);
-    let (verdict, resolved_class, resolved_whose, could_not_measure) =
-        resolve_attribution(raw_verdict, input.kind, &input.head, class, whose);
+    let (class, whose) = match (verdict, input.kind) {
+        (VerdictStatus::Pass, _) => (FailureClass::Clean, "none".to_owned()),
+        (VerdictStatus::Fail, VerdictKind::Baseline) => (FailureClass::Trunk, "trunk".to_owned()),
+        (VerdictStatus::Fail, _) if input.head.is_empty() => (FailureClass::Change, "change".to_owned()),
+        (VerdictStatus::Fail, _) => (FailureClass::Change, format!("candidate:{}", git::short(&input.head))),
+        // A run that could not measure is its own kind: rerun once elsewhere, never bisect, never charge a tip.
+        (VerdictStatus::NoAnswer, _) => (FailureClass::CouldNotMeasure, "could_not_measure".to_owned()),
+    };
 
     let dir = tree_verdict_dir(root, fleet_home)
         .ok_or_else(|| "verdict store unavailable".to_owned())?;
@@ -658,9 +413,9 @@ pub fn put_tree_verdict_attributed(
         kind: input.kind,
         at: input.at,
         verdict,
-        class: Some(resolved_class),
-        whose: Some(resolved_whose),
-        could_not_measure,
+        class: Some(class),
+        whose: Some(whose),
+        could_not_measure: verdict == VerdictStatus::NoAnswer,
         expected_parts,
         parts,
     };
@@ -773,57 +528,6 @@ pub fn get_tree_verdict(
     TreeVerdictRead::Absent
 }
 
-/// Load and MAC-verify `<verdict_store>/trees/<tree>.json` and return the best verified `Pass`
-/// entry for `(tree, base)` (preferring exact `base`, then full cone `"*"`, then newest `at`).
-/// Fails closed (`None`) on absent, tampered, `Fail`, `NoAnswer`, or incomplete part verdicts.
-pub fn latest_verified_pass_for_tree(
-    root: &Path,
-    fleet_home: &Path,
-    fab_home: &Path,
-    tree: &str,
-    base: &str,
-) -> Option<TreeVerdictEntry> {
-    if !git::is_oid(tree) || !git::is_oid(base) {
-        return None;
-    }
-    let dir = tree_verdict_dir(root, fleet_home)?;
-    let path = dir.join(format!("{tree}.json"));
-    let LoadedFile::Valid(file) = load_and_verify_file(&path, fab_home, tree) else {
-        return None;
-    };
-    let mut best: Option<(bool, bool, f64, TreeVerdictEntry)> = None;
-    for entry in file.entries {
-        if entry.verdict != VerdictStatus::Pass
-            || entry.is_could_not_measure()
-            || entry.expected_parts.is_empty()
-            || entry.parts.is_empty()
-            || !entry.at.is_finite()
-        {
-            continue;
-        }
-        let (_, _, recomputed) = compute_verdict(&entry.expected_parts, &entry.parts, true);
-        if recomputed != VerdictStatus::Pass {
-            continue;
-        }
-        let exact_base = entry.base == base;
-        if !exact_base && !is_ancestor(root, fleet_home, &entry.base, base) {
-            continue;
-        }
-        let full_cone = entry.cone == "*";
-        let replace = match &best {
-            None => true,
-            Some((b_exact, b_full, b_at, _)) => {
-                (exact_base, full_cone) > (*b_exact, *b_full)
-                    || ((exact_base, full_cone) == (*b_exact, *b_full) && entry.at > *b_at)
-            }
-        };
-        if replace {
-            best = Some((exact_base, full_cone, entry.at, entry));
-        }
-    }
-    best.map(|(_, _, _, e)| e)
-}
-
 /// Append one structured JSONL reader log entry to `<verdict_store>/reads.jsonl` (best-effort,
 /// non-fatal, regular-file checked, outside `trees/`).
 pub fn log_tree_verdict_read(
@@ -902,300 +606,3 @@ pub fn log_tree_verdict_read(
     }
 }
 
-const VERDICT_USAGE: &str = "\
-usage: fleetd land-door verdict <put|get> [args...]
-  put --tree OID --base OID --cone CONE --gate-id HEX --kind baseline|pregate|train|receipt|builder
-      (--log PATH | --parts-json JSON) [--expected-part NAME ...] [--expected-parts CSV]
-      [--head OID] [--job-id ID] [--class clean|change|trunk|flake|load|node|infra|unanswered]
-      [--whose WHOSE] [--gate-done | --no-gate-done] [--now SECS]
-      [--repo PATH] [--fleet-home PATH] [--fab-home PATH]
-  get --tree OID --base OID --cone CONE --gate-id HEX [--reader NAME] [--max-age-s SECS]
-      [--ancestor-base] [--now SECS] [--repo PATH] [--fleet-home PATH] [--fab-home PATH]";
-
-fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, (i32, String)> {
-    *i += 1;
-    args.get(*i)
-        .map(String::as_str)
-        .ok_or_else(|| (2, format!("verdict: missing value for {flag}")))
-}
-
-fn req_flag<T>(v: Option<T>, cmd: &str, flag: &str) -> Result<T, (i32, String)> {
-    v.ok_or_else(|| (2, format!("verdict {cmd}: {flag} is required")))
-}
-
-fn parse_f64_flag(raw: &str, flag: &str) -> Result<f64, (i32, String)> {
-    raw.parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .ok_or_else(|| (2, format!("verdict: invalid number for {flag}: {raw:?}")))
-}
-
-fn parse_u64_flag(raw: &str, flag: &str) -> Result<u64, (i32, String)> {
-    raw.parse::<u64>()
-        .map_err(|_| (2, format!("verdict: invalid integer for {flag}: {raw:?}")))
-}
-
-fn now_unix_f64() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
-fn default_homes(fleet_home: Option<PathBuf>, fab_home: Option<PathBuf>) -> (PathBuf, PathBuf) {
-    let fleet = fleet_home.unwrap_or_else(|| super::env_home("FLEET_HOME", ".fleet"));
-    let fab = fab_home
-        .or_else(fleetd_infra::fabhome::fab_home)
-        .unwrap_or_else(|| super::env_home("FAB_HOME", ".fab"));
-    (fleet, fab)
-}
-
-fn write_json(out: &mut dyn Write, val: &Value) -> Result<(), (i32, String)> {
-    let encoded = serde_json::to_string(val)
-        .map_err(|e| (1, format!("verdict: json encode failed: {e}")))?;
-    writeln!(out, "{encoded}").map_err(|e| (1, format!("verdict: stdout write failed: {e}")))
-}
-
-/// CLI entrypoint for `fleetd land-door verdict <put|get> ...`.
-pub fn cli_run(args: &[String], stdout: &mut dyn Write) -> Result<i32, (i32, String)> {
-    let Some((sub, rest)) = args.split_first() else {
-        return Err((2, VERDICT_USAGE.to_owned()));
-    };
-    match sub.as_str() {
-        "--help" | "-h" => {
-            writeln!(stdout, "{VERDICT_USAGE}")
-                .map_err(|e| (1, format!("verdict: stdout write failed: {e}")))?;
-            Ok(0)
-        }
-        "put" => cli_put(rest, stdout),
-        "get" => cli_get(rest, stdout),
-        other => Err((2, format!("verdict: unknown subcommand {other:?}\n{VERDICT_USAGE}"))),
-    }
-}
-
-fn cli_put(args: &[String], stdout: &mut dyn Write) -> Result<i32, (i32, String)> {
-    let mut repo = PathBuf::from(".");
-    let mut fleet_home: Option<PathBuf> = None;
-    let mut fab_home: Option<PathBuf> = None;
-    let mut tree: Option<String> = None;
-    let mut base: Option<String> = None;
-    let mut cone: Option<String> = None;
-    let mut gate_id: Option<String> = None;
-    let mut head = String::new();
-    let mut job_id = String::new();
-    let mut kind: Option<VerdictKind> = None;
-    let mut class: Option<FailureClass> = None;
-    let mut whose: Option<String> = None;
-    let mut expected_parts: Vec<String> = Vec::new();
-    let mut log_path: Option<PathBuf> = None;
-    let mut parts_json: Option<String> = None;
-    let mut gate_done_flag: Option<bool> = None;
-    let mut at = now_unix_f64();
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--repo" => repo = PathBuf::from(next_val(args, &mut i, "--repo")?),
-            "--fleet-home" => fleet_home = Some(PathBuf::from(next_val(args, &mut i, "--fleet-home")?)),
-            "--fab-home" => fab_home = Some(PathBuf::from(next_val(args, &mut i, "--fab-home")?)),
-            "--tree" => tree = Some(next_val(args, &mut i, "--tree")?.to_owned()),
-            "--base" => base = Some(next_val(args, &mut i, "--base")?.to_owned()),
-            "--cone" => cone = Some(next_val(args, &mut i, "--cone")?.to_owned()),
-            "--gate-id" => gate_id = Some(next_val(args, &mut i, "--gate-id")?.to_owned()),
-            "--head" => head = next_val(args, &mut i, "--head")?.to_owned(),
-            "--job-id" => job_id = next_val(args, &mut i, "--job-id")?.to_owned(),
-            "--kind" => {
-                let raw = next_val(args, &mut i, "--kind")?;
-                kind = Some(VerdictKind::parse(raw).map_err(|e| (2, format!("verdict put: {e}")))?);
-            }
-            "--class" => {
-                let raw = next_val(args, &mut i, "--class")?;
-                class =
-                    Some(FailureClass::parse(raw).map_err(|e| (2, format!("verdict put: {e}")))?);
-            }
-            "--whose" => whose = Some(next_val(args, &mut i, "--whose")?.to_owned()),
-            "--could-not-measure" => {
-                class = Some(FailureClass::CouldNotMeasure);
-                whose = Some("could_not_measure".to_owned());
-            }
-            "--expected-part" => {
-                expected_parts.push(next_val(args, &mut i, "--expected-part")?.to_owned());
-            }
-            "--expected-parts" => {
-                let csv = next_val(args, &mut i, "--expected-parts")?;
-                for piece in csv.split(',') {
-                    let trimmed = piece.trim();
-                    if !trimmed.is_empty() {
-                        expected_parts.push(trimmed.to_owned());
-                    }
-                }
-            }
-            "--log" => log_path = Some(PathBuf::from(next_val(args, &mut i, "--log")?)),
-            "--parts-json" => parts_json = Some(next_val(args, &mut i, "--parts-json")?.to_owned()),
-            "--gate-done" => gate_done_flag = Some(true),
-            "--no-gate-done" => gate_done_flag = Some(false),
-            "--now" | "--at" => {
-                let flag = args[i].as_str();
-                at = parse_f64_flag(next_val(args, &mut i, flag)?, flag)?;
-            }
-            other => return Err((2, format!("verdict put: unknown arg {other:?}"))),
-        }
-        i += 1;
-    }
-
-    let tree = req_flag(tree, "put", "--tree")?;
-    let base = req_flag(base, "put", "--base")?;
-    let cone = req_flag(cone, "put", "--cone")?;
-    let gate_id = req_flag(gate_id, "put", "--gate-id")?;
-    let kind = req_flag(kind, "put", "--kind")?;
-
-    let (parts, gate_done) = match (log_path, parts_json) {
-        (Some(_), Some(_)) => {
-            return Err((2, "verdict put: --log and --parts-json are mutually exclusive".to_owned()));
-        }
-        (None, None) => {
-            return Err((2, "verdict put: one of --log or --parts-json is required".to_owned()));
-        }
-        (Some(path), None) => {
-            let bytes = read_regular(&path)
-                .map_err(|e| (1, format!("verdict put: read {}: {e}", path.display())))?;
-            let text = String::from_utf8_lossy(&bytes);
-            let parsed = parse_land_gate_log(&text);
-            // --gate-done can NEVER override a missing land-gate: done or unanswered marker in --log.
-            let done = parsed.gate_done && gate_done_flag != Some(false);
-            (parsed.parts, done)
-        }
-        (None, Some(raw)) => {
-            let parsed: BTreeMap<String, PartVerdict> = serde_json::from_str(&raw)
-                .map_err(|e| (2, format!("verdict put: invalid --parts-json: {e}")))?;
-            (parsed, gate_done_flag.unwrap_or(true))
-        }
-    };
-
-    let (fleet_home, fab_home) = default_homes(fleet_home, fab_home);
-    let input = PutTreeVerdict {
-        tree,
-        base,
-        cone,
-        gate_id,
-        head,
-        job_id,
-        kind,
-        at,
-        expected_parts,
-        parts,
-        gate_done,
-    };
-    let (path, entry) =
-        put_tree_verdict_attributed(&repo, &fleet_home, &fab_home, &input, class, whose.as_deref())
-            .map_err(|e| (1, format!("verdict put: {e}")))?;
-    write_json(
-        stdout,
-        &json!({
-            "status": "stored",
-            "path": path.to_string_lossy(),
-            "tree": entry.tree,
-            "verdict": entry.verdict.as_str(),
-            "entry": entry,
-        }),
-    )?;
-    Ok(0)
-}
-
-fn cli_get(args: &[String], stdout: &mut dyn Write) -> Result<i32, (i32, String)> {
-    let mut repo = PathBuf::from(".");
-    let mut fleet_home: Option<PathBuf> = None;
-    let mut fab_home: Option<PathBuf> = None;
-    let mut tree: Option<String> = None;
-    let mut base: Option<String> = None;
-    let mut cone: Option<String> = None;
-    let mut gate_id: Option<String> = None;
-    let mut max_age_s = DEFAULT_MAX_AGE_S;
-    let mut now = now_unix_f64();
-    let mut ancestor_base = false;
-    let mut reader = std::env::var("LAND_VERDICT_READER")
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "cli".to_owned());
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--repo" => repo = PathBuf::from(next_val(args, &mut i, "--repo")?),
-            "--fleet-home" => fleet_home = Some(PathBuf::from(next_val(args, &mut i, "--fleet-home")?)),
-            "--fab-home" => fab_home = Some(PathBuf::from(next_val(args, &mut i, "--fab-home")?)),
-            "--tree" => tree = Some(next_val(args, &mut i, "--tree")?.to_owned()),
-            "--base" => base = Some(next_val(args, &mut i, "--base")?.to_owned()),
-            "--cone" => cone = Some(next_val(args, &mut i, "--cone")?.to_owned()),
-            "--gate-id" => gate_id = Some(next_val(args, &mut i, "--gate-id")?.to_owned()),
-            "--reader" => reader = next_val(args, &mut i, "--reader")?.to_owned(),
-            "--max-age-s" => {
-                max_age_s = parse_u64_flag(next_val(args, &mut i, "--max-age-s")?, "--max-age-s")?;
-            }
-            "--now" => now = parse_f64_flag(next_val(args, &mut i, "--now")?, "--now")?,
-            "--ancestor-base" => ancestor_base = true,
-            other => return Err((2, format!("verdict get: unknown arg {other:?}"))),
-        }
-        i += 1;
-    }
-
-    let tree = req_flag(tree, "get", "--tree")?;
-    let base = req_flag(base, "get", "--base")?;
-    let cone = req_flag(cone, "get", "--cone")?;
-    let gate_id = req_flag(gate_id, "get", "--gate-id")?;
-    let (fleet_home, fab_home) = default_homes(fleet_home, fab_home);
-
-    let query = TreeVerdictQuery {
-        tree: &tree,
-        base: &base,
-        cone: &cone,
-        gate_id: &gate_id,
-        max_age_s,
-        now,
-        ancestor_base,
-    };
-    let res = get_tree_verdict(&repo, &fleet_home, &fab_home, &query);
-    log_tree_verdict_read(&repo, &fleet_home, &reader, &query, &res);
-
-    match res {
-        TreeVerdictRead::Found(entry) => {
-            let code = match entry.verdict {
-                VerdictStatus::Pass => 0,
-                VerdictStatus::Fail => 4,
-                VerdictStatus::NoAnswer => 5,
-            };
-            write_json(
-                stdout,
-                &json!({
-                    "found": true,
-                    "verdict": entry.verdict.as_str(),
-                    "could_not_measure": entry.is_could_not_measure(),
-                    "entry": entry,
-                }),
-            )?;
-            Ok(code)
-        }
-        TreeVerdictRead::Absent => {
-            write_json(
-                stdout,
-                &json!({
-                    "found": false,
-                    "verdict": "absent",
-                }),
-            )?;
-            Ok(3)
-        }
-        TreeVerdictRead::Rejected(reason) => {
-            write_json(
-                stdout,
-                &json!({
-                    "found": false,
-                    "rejected": true,
-                    "reason": reason,
-                }),
-            )?;
-            Ok(1)
-        }
-    }
-}

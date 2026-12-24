@@ -55,10 +55,13 @@ func (h *heldJob) watch(binding *fabd.Binding, project, jobID, key string, out i
 		return
 	case sig := <-h.sigs:
 		if !h.cancelOnExit {
-			errf("%s: KEPT job %s; re-follow with `fab job wait %s`; gates: `fab gate reconcile`", sig, jobID, jobID)
+			errf("%s: KEPT job %s (`fab job wait %s` follows it again): a job goes on waiting without its client; once it runs, it is ended after client.lost_grace_s seconds without a client; --detach keeps it always; gates: `fab gate reconcile`", sig, jobID, jobID)
 			h.exit(128 + int(sig.(syscall.Signal)))
 			return
 		}
+		// Whoever read these lines may be gone (its pipe closed). A write to it then must not end this client by SIGPIPE
+		// before its cancel is sent.
+		signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 		errf("%s: cancelling job %s; its log prints when it ends (a second signal prints it now)", sig, jobID)
 		// The cancel and the log ride connections of their own: a master started now would outlive this client.
 		endShared()
@@ -97,6 +100,7 @@ func submitRetrying(binding *fabd.Binding, fields map[string]any, key string) (m
 	var dropped []string
 	for _, word := range strings.Split(ref.Detail, ",") {
 		if (word == "attached" && fields["attached"] == true) || (word == "supersede_key" && fields["supersede_key"] != nil) ||
+			(word == "lane_head" && fields["lane_head"] != nil) ||
 			(word == "serves" && fields["serves"] != nil) {
 			dropped = append(dropped, word)
 		}

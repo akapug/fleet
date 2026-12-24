@@ -1,7 +1,8 @@
 //! THE CONSUMER. Each pass reads the task union (duty 8's fold, the `Rows` seam) and, for every open row naming seats,
 //! rests each one through the one rest writer (`wake::rest::mark`); when that row's go-live is recorded (its `landed`
 //! record carries a `go_live` step, an observation of THIS land is recorded, or it closed), the rest this consumer wrote
-//! is ENDED and the seat relaunched where a relaunch is bound. When another hand ends the rest, the seat is RELEASED: it
+//! is ENDED, and the seat let go on, or relaunched if its process is gone
+//! ([`crate::SeatsDuty::after_rest`]). When another hand ends the rest, the seat is RELEASED: it
 //! leaves the projection and is never rested again for that row.
 //!
 //! WHAT IS NEVER DONE. An owner's own rest is never overwritten and never ended: only a rest whose `by` is `affects` and
@@ -382,6 +383,8 @@ impl Pass for Watch {
                 return Vec::new();
             }
         };
+        // An ended rest whose seat did not read ([`crate::SeatsDuty::after_rest`]) is looked at again, beside the plan.
+        let waiting = Seams::unread(&mut rested);
         let rows = relevant_rows(&union, &rested);
         self.why = None;
         let global = self.duty.fleet_global().to_path_buf();
@@ -389,6 +392,8 @@ impl Pass for Watch {
         let steps = plan(&rows, &rested, &held, now, &standing);
         let mut whys = Vec::new();
         let holds: Vec<String> = steps.iter().filter(|s| s.0 == Act::Hold).map(|(_, seat, _, said)| format!("{seat} ({said})")).collect();
+        // A row that wants the seat rested, or a rest record that does not read: no second look starts it.
+        let stays: BTreeSet<String> = steps.iter().filter(|s| matches!(s.0, Act::Rest | Act::Hold)).map(|s| s.1.clone()).collect();
         let mut out = Vec::new();
         let mut mutated = !had_file || needs_rewrite;
         for (act, seat, rid, said) in steps {
@@ -430,16 +435,17 @@ impl Pass for Watch {
                         Ok(_) => {
                             rested.remove(&seat);
                             mutated = true;
-                            out.push(("seat.affected".into(), key, json!({"seat": seat, "row": rid, "action": "end", "said": said})));
-                            let (rc, line) = self.seams.relaunch(&seat, &[]);
-                            if rc.is_some_and(|rc| rc != 0) {
-                                whys.push(format!("{seat} woken by no relaunch: {line}"));
-                            }
+                            let done = self.seams.let_go(&self.duty, &seat, now, &mut whys);
+                            out.push(("seat.affected".into(), key, json!({"seat": seat, "row": rid, "action": "end", "said": said, "found": done.found()})));
+                            if done.unread() { rested.insert(seat, json!({"row": rid, "at": now, "wake": true})); }
                         }
                     }
                 }
             }
         }
+        let (held, ask): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|(seat, _)| stays.contains(seat) && !rested.contains_key(seat));
+        mutated |= !self.seams.look_again(&self.duty, ask, &mut rested, now, &mut whys).is_empty();
+        rested.extend(held);
         if mutated {
             if let Err(e) = keep_record(&self.path(), &json!({"v": 1, "seats": rested})) {
                 whys.push(format!("seat-affects record not written ({e})"));
@@ -480,166 +486,4 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams) -> Result<(), St
     crate::bodies::project(bones, "seat-affects", "seats rested for a row naming them, until its go-live step",
                            Arc::clone(&state), query)?;
     bones.mount(TICK, mount_of(Watch { duty, seams, why: None }, state))
-}
-
-#[cfg(test)]
-mod restlive_perf_tests {
-    use super::*;
-    use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    type RowMap = BTreeMap<String, Arc<Map<String, Value>>>;
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_home() -> (PathBuf, Arc<SeatsDuty>) {
-        let dir = std::env::temp_dir().join(format!(
-            "g5-restlive-perf-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let global = dir.join("global");
-        let state = dir.join("state");
-        std::fs::create_dir_all(global.join(".state")).unwrap();
-        std::fs::create_dir_all(&state).unwrap();
-        let duty = Arc::new(SeatsDuty::new(&global, &state, None));
-        (dir, duty)
-    }
-
-    #[test]
-    fn relevant_rows_filters_unaffected_union_and_matches_full_plan() {
-        let mut union: RowMap = BTreeMap::new();
-        for i in 0..500 {
-            let row = json!({
-                "id": format!("task/{i}"),
-                "status": "open",
-                "title": format!("ordinary task {i}"),
-            })
-            .as_object()
-            .unwrap()
-            .clone();
-            union.insert(format!("task/{i}"), Arc::new(row));
-        }
-        let affecting = json!({
-            "id": "task/900",
-            "status": "open",
-            "title": "deploy rollout",
-            "affects": ["seat-a"],
-            "go_live_down": "stop seat-a during rollout",
-            "affects_by": "owner",
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        union.insert("task/900".into(), Arc::new(affecting));
-        let closed_tracked = json!({
-            "id": "task/901",
-            "status": "done",
-            "title": "previous deploy",
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        union.insert("task/901".into(), Arc::new(closed_tracked));
-
-        let mut rested = Map::new();
-        rested.insert("seat-b".into(), json!({"row": "task/901", "at": 100.0, "released": true}));
-
-        let filtered = relevant_rows(&union, &rested);
-        assert_eq!(filtered.len(), 2, "only the affecting row and rested row should be materialized");
-        assert!(filtered.contains_key("task/900"));
-        assert!(filtered.contains_key("task/901"));
-
-        let full: BTreeMap<String, Value> = union
-            .iter()
-            .map(|(id, row)| (id.clone(), Value::Object(row.as_ref().clone())))
-            .collect();
-        let held = |_: &str| Reader::Absent;
-        assert_eq!(
-            plan(&filtered, &rested, &held, 200.0, &standing),
-            plan(&full, &rested, &held, 200.0, &standing),
-        );
-    }
-
-    #[test]
-    fn tick_skips_record_rewrite_when_unchanged_and_re_writes_on_go_live() {
-        let (dir, duty) = temp_home();
-        let shared_union: Arc<Mutex<RowMap>> = Arc::new(Mutex::new(BTreeMap::new()));
-        {
-            let mut u = shared_union.lock().unwrap();
-            for i in 0..200 {
-                let row = json!({"id": format!("task/{i}"), "status": "open", "title": "plain"})
-                    .as_object()
-                    .unwrap()
-                    .clone();
-                u.insert(format!("task/{i}"), Arc::new(row));
-            }
-            let aff = json!({
-                "id": "task/777",
-                "status": "open",
-                "title": "release-roll",
-                "affects": ["seat-a"],
-                "go_live_down": "stop seat-a",
-                "affects_by": "owner",
-            })
-            .as_object()
-            .unwrap()
-            .clone();
-            u.insert("task/777".into(), Arc::new(aff));
-        }
-
-        let rows_ref = Arc::clone(&shared_union);
-        let seams = Seams {
-            setting: Arc::new(|k: &str| {
-                if k == "bones.seat_affects.enabled" {
-                    json!(true)
-                } else {
-                    Value::Null
-                }
-            }),
-            relaunch: None,
-            tell: None,
-            rows: Some(Arc::new(move || Ok(Arc::new(rows_ref.lock().unwrap().clone())))),
-        };
-        let mut watch = Watch { duty: Arc::clone(&duty), seams, why: None };
-
-        // Tick 1: rests seat-a and writes seat-affects.json.
-        let out1 = watch.tick(1_000.0);
-        assert_eq!(out1.len(), 1);
-        assert_eq!(out1[0].2["action"], "rest");
-        let rec_path = duty.fleet_global().join(".state").join(RECORD);
-        let ino1 = std::fs::symlink_metadata(&rec_path).unwrap().ino();
-
-        // Tick 2: steady state -> no steps, no atomic rewrite (inode unchanged).
-        let out2 = watch.tick(1_060.0);
-        assert!(out2.is_empty());
-        let ino2 = std::fs::symlink_metadata(&rec_path).unwrap().ino();
-        assert_eq!(ino1, ino2, "steady-state tick must not atomically rewrite seat-affects.json");
-
-        // Tick 3: row records go_live -> ends rest and updates seat-affects.json.
-        {
-            let mut u = shared_union.lock().unwrap();
-            let done_row = json!({
-                "id": "task/777",
-                "status": "open",
-                "title": "release-roll",
-                "affects": ["seat-a"],
-                "go_live_down": "stop seat-a",
-                "affects_by": "owner",
-                "landed": {"sha": "abc1234", "go_live": "restarted"},
-            })
-            .as_object()
-            .unwrap()
-            .clone();
-            u.insert("task/777".into(), Arc::new(done_row));
-        }
-        let out3 = watch.tick(1_120.0);
-        assert_eq!(out3.len(), 1);
-        assert_eq!(out3[0].2["action"], "end");
-        let after: Value = serde_json::from_slice(&std::fs::read(&rec_path).unwrap()).unwrap();
-        assert!(after["seats"].as_object().unwrap().is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

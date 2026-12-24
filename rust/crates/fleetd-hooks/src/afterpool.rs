@@ -116,7 +116,8 @@ impl LanePool {
         };
         if need_worker {
             let shared = Arc::clone(&self.inner);
-            match thread::Builder::new().name(self.name.to_string()).spawn(move || worker_loop(&shared)) {
+            let name = self.name.to_string();
+            match thread::Builder::new().name(name.clone()).spawn(move || worker_loop(&shared, &name)) {
                 Ok(handle) => self.handles.lock().unwrap_or_else(|e| e.into_inner()).push(handle),
                 Err(_) => {
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,7 +147,7 @@ impl LanePool {
     }
 }
 
-fn worker_loop(shared: &Arc<(Mutex<LaneState>, Condvar)>) {
+fn worker_loop(shared: &Arc<(Mutex<LaneState>, Condvar)>, name: &str) {
     let (lock, cv) = &**shared;
     loop {
         let job = {
@@ -158,7 +159,7 @@ fn worker_loop(shared: &Arc<(Mutex<LaneState>, Condvar)>) {
             }
         };
         let Some(job) = job else { return };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold(name, job)));
         lock.lock().unwrap_or_else(|e| e.into_inner()).ran += 1;
     }
 }

@@ -47,13 +47,7 @@ pub fn now_ts() -> String {
     epoch_ts(now_epoch()).unwrap_or_default()
 }
 
-/// Seconds since the Unix epoch as `f64`, the shape `time.time()` returns.
-pub fn now_epoch() -> f64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_secs() as f64 + d.subsec_nanos() as f64 / 1e9,
-        Err(_) => 0.0,
-    }
-}
+pub use fleetd_infra::time::now_epoch;
 
 pub fn valid_time(value: &serde_json::Value) -> bool {
     let Some(number) = value.as_f64() else {
@@ -158,12 +152,42 @@ pub fn record_path(state_root: &Path, seat: &str) -> PathBuf {
     state_root.join("seats").join(format!("{seat}.json"))
 }
 
+/// Where `seat`'s record is read from by a reader that holds the two roots: `<state_root>/seats/<seat>.json`, the file
+/// `fleet seat where` reads; only when nothing stands there, the one a front or an import whose state root was the fleet
+/// global left at `<global>/seats/<seat>.json`. A record that stands but will not read is never passed over.
+pub fn record_file(global: &Path, state_root: &Path, seat: &str) -> PathBuf {
+    let own = record_path(state_root, seat);
+    if fs::symlink_metadata(&own).is_ok() { own } else { record_path(global, seat) }
+}
+
+/// Every seat either tree holds a record of, by name, each at the file [`record_file`] answers. A tree that does not list
+/// adds nothing.
+pub fn record_files(global: &Path, state_root: &Path) -> BTreeMap<String, PathBuf> {
+    [global, state_root].into_iter()
+        .flat_map(|root| read_dir_names(&root.join("seats")).unwrap_or_default())
+        .map(|seat| { let at = record_file(global, state_root, &seat); (seat, at) })
+        .collect()
+}
+
+/// The `<global>/seats` records that are passed by because the seat has its record under `state_root`.
+pub fn leftovers_passed_by(global: &Path, state_root: &Path) -> usize {
+    if global.join("seats") == state_root.join("seats") {
+        return 0;
+    }
+    read_dir_names(&global.join("seats")).unwrap_or_default().iter()
+        .filter(|seat| fs::symlink_metadata(record_path(state_root, seat)).is_ok())
+        .count()
+}
+
 /// Seat record field recording the live fleet release commit a seat launched on (`<state_root>/seats/<seat>.json`).
 /// Strictly additive: absent when no valid live release was resolved at launch time, never fabricated.
 pub const RELEASE_COMMIT_FIELD: &str = "release_commit";
 /// The record field naming the seat's pane for good: the host's lasting name of its place in the window
 /// (the pane host's `Pane::pane_key`), where `handle` is new after every restart of the host. A start goes back into it.
 pub const PANE_KEY: &str = "pane_key";
+/// The record field that remembers which group of its window the seat's tab was in, and whether a hand put it there
+/// (`duty/tiergroup.rs`).
+pub const TAB_GROUP: &str = "tab_group";
 
 /// True iff `s` is a canonical 40-character lowercase hex git commit SHA.
 pub fn is_release_commit(s: &str) -> bool {
@@ -414,6 +438,7 @@ fn read_json_value_strict(path: &Path) -> Result<Option<serde_json::Value>, Erro
 
 /// THE PRIVATE WRITER. This `fn` is deliberately not `pub`; `Register` is the only caller and
 /// `tests/sole_writer.rs` proves no other crate writes `<state>/seats/<seat>.json`.
+// writes: fleet's own
 fn write_json_object(path: &Path, map: &Map) -> Result<(), Error> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     make_private_dir(parent)?;
@@ -603,11 +628,6 @@ impl Register {
     /// Bind the reader an import fills a seat's launch words with ([`LaunchWords`]).
     pub fn with_launch_words(mut self, words: LaunchWords) -> Self {
         self.launch_words = Some(words);
-        self
-    }
-
-    pub fn with_native_family(mut self, family: Option<String>) -> Self {
-        self.native_family = family;
         self
     }
 
@@ -857,115 +877,6 @@ impl Register {
         }
     }
 
-    pub fn handle_holder(
-        &self,
-        handle: Option<&str>,
-        but: Option<&str>,
-    ) -> Result<Option<String>, Error> {
-        let Some(handle) = handle.filter(|h| !h.is_empty()) else {
-            return Ok(None);
-        };
-        let members = match self.members() {
-            Ok(members) => members,
-            // A register that will not read names no holder: it is no evidence of one.
-            Err(_) => return Ok(None),
-        };
-        for (seat, record) in &members {
-            if Some(seat.as_str()) == but {
-                continue;
-            }
-            let names_pane = record
-                .rest
-                .get("handle")
-                .and_then(|v| v.as_str())
-                .map(|h| h == handle)
-                .unwrap_or(false);
-            if !names_pane {
-                continue;
-            }
-            if let Ok((None, None)) = archive_live(&self.global_dir(), seat) {
-                return Ok(Some(seat.clone()));
-            }
-        }
-        Ok(None)
-    }
-
-    pub fn note_session(
-        &self,
-        seat: &str,
-        session: &str,
-        via: &str,
-        replace: bool,
-        read_at: Option<f64>,
-    ) -> Result<bool, Error> {
-        if !valid_name(seat) || session.is_empty() {
-            return Ok(false);
-        }
-        let Some((_guard, mut own)) = self.fenced_own(seat)? else {
-            return Ok(false);
-        };
-        let current = map_str(&own, "session").map(str::to_string);
-        if current.as_deref() == Some(session) {
-            return Ok(false);
-        }
-        if current.is_some() && !replace {
-            return Ok(false);
-        }
-        let seen = own
-            .get("session_seen")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let seen_at = seen.get("at").and_then(|v| v.as_f64());
-        if current.is_some() {
-            if let (Some(read_at), Some(seen_at)) = (read_at, seen_at) {
-                if seen_at > read_at {
-                    return Ok(false); // a hub write that lands mid-flight is the newer word.
-                }
-            }
-        }
-        own.insert("session".into(), session.into());
-        own.insert(
-            "session_seen".into(),
-            serde_json::json!({ "via": via, "at": now_epoch(), "was": current }),
-        );
-        self.write_map(seat, &mut own)?;
-        Ok(true)
-    }
-
-    pub fn note_pane(&self, seat: &str, handle: &str, via: &str) -> Result<bool, Error> {
-        if !valid_name(seat) || handle.is_empty() {
-            return Ok(false);
-        }
-        let Some((_guard, mut own)) = self.fenced_own(seat)? else {
-            return Ok(false);
-        };
-        let current = map_str(&own, "handle").map(str::to_string);
-        if current.as_deref() == Some(handle) {
-            return Ok(false);
-        }
-        own.insert("handle".into(), handle.into());
-        own.insert(
-            "pane_seen".into(),
-            serde_json::json!({ "via": via, "at": now_epoch(), "was": current }),
-        );
-        if let Some(serde_json::Value::Object(witness)) = own.get("antigravity_launch").cloned() {
-            let witness_handle = witness
-                .get("handle")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            if witness_handle.is_some() && witness_handle == current {
-                let mut moved = witness;
-                moved.insert("handle".into(), handle.into());
-                own.insert(
-                    "antigravity_launch".into(),
-                    serde_json::Value::Object(moved),
-                );
-            }
-        }
-        self.write_map(seat, &mut own)?;
-        Ok(true)
-    }
-
     pub fn update_map(&self, seat: &str, edit: impl FnOnce(&mut Map) -> bool) -> Result<bool, Error> {
         if !valid_name(seat) {
             return Err(Error::refused(format!("{seat:?} is not a seat name")));
@@ -979,32 +890,6 @@ impl Register {
             return Ok(false);
         }
         self.write_map(seat, &mut map)?;
-        Ok(true)
-    }
-
-    pub fn note_fold_recipe(
-        &self,
-        seat: &str,
-        recipe: &str,
-        topic: Option<&str>,
-    ) -> Result<bool, Error> {
-        if !valid_name(seat) || recipe.is_empty() {
-            return Ok(false);
-        }
-        let mut entry = Map::new();
-        entry.insert("recipe".into(), recipe.into());
-        if let Some(topic) = topic {
-            entry.insert("topic".into(), topic.trim().into());
-        }
-        let entry = serde_json::Value::Object(entry);
-        let Some((_guard, mut own)) = self.fenced_own(seat)? else {
-            return Ok(false);
-        };
-        if own.get("fold_recipe") == Some(&entry) {
-            return Ok(false);
-        }
-        own.insert("fold_recipe".into(), entry);
-        self.write_map(seat, &mut own)?;
         Ok(true)
     }
 
@@ -1067,6 +952,7 @@ impl Register {
     }
 
     /// The fenced write `put` and the note writers share: strip view fields, stamp `v`/`seat`/`updated`, write atomically.
+    // writes: fleet's own
     fn write_map(&self, seat: &str, map: &mut Map) -> Result<(), Error> {
         map.remove("source");
         map.remove("error");
@@ -1294,7 +1180,7 @@ fn read_dir_names(path: &Path) -> Result<Vec<String>, Error> {
                 .into_iter()
                 .filter_map(|e| {
                     let name = e.file_name().to_string_lossy().to_string();
-                    name.strip_suffix(".json").map(str::to_string)
+                    fleetd_infra::seat_name::record_of(&name).map(str::to_string)
                 })
                 .collect();
             out.sort();
@@ -1449,6 +1335,7 @@ pub fn archive_phrase(rec: &Map) -> String {
     )
 }
 
+// writes: fleet's own
 pub fn archive_mark(
     global_dir: &Path,
     seat: &str,
@@ -1474,6 +1361,7 @@ pub fn archive_mark(
     Ok(map)
 }
 
+// writes: fleet's own
 pub fn archive_end(
     global_dir: &Path,
     seat: &str,
@@ -1618,6 +1506,19 @@ pub struct NameRow {
     pub former: Vec<String>,
 }
 
+impl NameRow {
+    /// The row in words, as `fleet seat names --check` and the seat card's name dot both say it.
+    pub fn said(&self) -> String {
+        match self.proposed.as_deref() {
+            Some(_) if self.class == CANONICAL => format!("canonical name ({})", self.detail.as_deref().unwrap_or("")),
+            Some(name) if self.class == KEPT =>
+                format!("differs from pattern {name}; owner-chosen name (formerly {}), kept", self.former.join(", ")),
+            Some(name) if self.why.is_empty() => format!("differs from pattern {name} (kept)"),
+            _ => format!("UNKNOWN ({})", self.why.chars().filter(|&c| c == '\t' || !c.is_control()).collect::<String>()),
+        }
+    }
+}
+
 fn parse_family_pairs<'a>(words: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, String> {
     words.into_iter().filter_map(|w| w.split_once('=')).filter_map(|(l, r)| {
         let (l, r) = (l.trim(), r.trim());
@@ -1648,19 +1549,10 @@ pub fn name_families_table(global_dir: &Path) -> BTreeMap<String, String> {
 }
 
 fn keyed_merge_one(key: &str, over: &[String]) -> Vec<String> {
-    static CATALOG: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
-    let default = CATALOG.get_or_init(|| {
-        serde_json::from_str::<serde_json::Value>(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))
-            .ok()
-            .and_then(|v| v.get("keys").and_then(serde_json::Value::as_object).cloned())
-            .and_then(|keys| keys.get(key).cloned())
-            .and_then(|entry| entry.get("default").cloned())
-            .and_then(|d| d.as_array().map(|items| {
-                items.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect::<Vec<_>>()
-            }))
-    });
-    let Some(base) = default.as_ref() else { return over.to_vec() };
-    fleetd_infra::settings_keyed::merge_words(base, over)
+    let catalog = fleetd_infra::json::compiled_in(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")));
+    let Some(base) = catalog["keys"][key]["default"].as_array() else { return over.to_vec() };
+    let base: Vec<String> = base.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect();
+    fleetd_infra::settings_keyed::merge_words(&base, over)
 }
 
 /// The same table from a settings value already read (a caller holding its effective settings, as the hooks do):
@@ -1695,6 +1587,44 @@ fn look<'a>(words: &'a BTreeMap<String, String>, value: Option<&str>, prefix: bo
 /// [`family_word`] reads a record's family), else the word itself.
 pub fn trainer_word(family: &str, words: &BTreeMap<String, String>) -> String {
     look(words, Some(family), true).map(token).filter(|w| !w.is_empty()).unwrap_or_else(|| family.to_owned())
+}
+
+/// A model name's family: the word a vendor's names share (claude, openai, gemini, deepseek, qwen, ...).
+pub fn vendor_word(model: &str) -> String {
+    let low = model.trim().to_ascii_lowercase();
+    let low = low.rsplit('/').next().unwrap_or(&low);
+    const CLAUDE: [&str; 6] = ["claude", "anthropic", "opus", "sonnet", "haiku", "fable"];
+    if CLAUDE.iter().any(|w| low.contains(w)) {
+        return "claude".into();
+    }
+    if low.contains("gpt") || low.contains("codex") || low.starts_with("o1") || low.starts_with("o3") || low.starts_with("o4") {
+        return "openai".into();
+    }
+    low.split(|c: char| !c.is_ascii_alphabetic()).find(|w| !w.is_empty()).unwrap_or("").to_string()
+}
+
+/// The family that trained `model`, for a judgement that counts families: read from the model alone, never from the
+/// program, provider or family word beside it, which name a Claude model's seat after its harness. Claude and OpenAI names
+/// are known by [`vendor_word`]; any other by the words of `seats.name_families` its name holds, wherever they stand
+/// (morph-ds41f holds morph-ds). At one place the shortest word counts, so gemini-4-neon is gemini, whatever its seats are
+/// called. None for a model that holds no such word, or words of two families: it counts for no family.
+pub fn model_family(model: &str, words: &BTreeMap<String, String>) -> Option<String> {
+    let vendor = vendor_word(model);
+    if matches!(vendor.as_str(), "claude" | "openai") {
+        return Some(vendor);
+    }
+    let low = model_base(Some(model)).to_ascii_lowercase();
+    let letter = |c: Option<char>| c.is_some_and(char::is_alphabetic);
+    let found: BTreeSet<String> = low
+        .char_indices()
+        .filter(|&(i, _)| !letter(low[..i].chars().next_back()))
+        .filter_map(|(i, _)| {
+            let here = words.iter().filter(|(k, _)| low[i..].strip_prefix(k.as_str()).is_some_and(|rest| !letter(rest.chars().next())));
+            here.min_by_key(|(k, _)| k.len()).map(|(_, w)| vendor_word(w))
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if found.len() == 1 { found.into_iter().next() } else { None }
 }
 
 /// names.py `family_word`: model -> upstream_model -> family -> provider (prefix) -> harness (exact).
@@ -1782,18 +1712,30 @@ pub fn register_facts(register: &Register) -> Result<Vec<(String, NameFacts)>, E
 
 /// names.py `rows`: every seat the register knows beside its canonical `<project>-<family>` name.
 pub fn name_rows(global_dir: &Path, register: &Register) -> Result<Vec<NameRow>, Error> {
-    let mut records: Vec<(String, Option<String>, NameFacts, Option<String>)> = Vec::new();
-    for seat in register.names()? {
-        match register.get_map(&seat) {
-            Ok(Some(map)) => records.push((seat, map_str(&map, "family").map(str::to_owned), NameFacts::of_map(&map), None)),
-            Ok(None) => records.push((seat, None, NameFacts::default(), None)),
-            Err(err) => records.push((seat, None, NameFacts::default(), Some(format!("its record did not read: {err}")))),
-        }
+    let read: Vec<(String, Result<Option<Map>, String>)> = register.names()?.into_iter().map(|seat| {
+        let map = register.get_map(&seat).map_err(|err| format!("its record did not read: {err}"));
+        (seat, map)
+    }).collect();
+    Ok(judge_names(global_dir, read.iter().map(|(seat, map)| (seat.as_str(), map.as_ref().map(Option::as_ref).map_err(String::as_str)))))
+}
+
+/// THE ONE JUDGE OF SEAT NAMES over records already read (the console's seats page reads its own): each seat beside the name
+/// the canon gives it among them all, sorted by seat. A record that did not read is UNKNOWN for the reason it carries.
+pub fn judge_names<'a>(global_dir: &Path, seats: impl IntoIterator<Item = (&'a str, Result<Option<&'a Map>, &'a str>)>) -> Vec<NameRow> {
+    let mut records: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    let mut facts: Vec<(String, NameFacts)> = Vec::new();
+    for (seat, map) in seats {
+        let (family, of, err) = match map {
+            Ok(Some(map)) => (map_str(map, "family").map(str::to_owned), NameFacts::of_map(map), None),
+            Ok(None) => (None, NameFacts::default(), None),
+            Err(why) => (None, NameFacts::default(), Some(why.to_owned())),
+        };
+        facts.push((seat.to_owned(), of));
+        records.push((seat.to_owned(), family, err));
     }
-    let facts: Vec<(String, NameFacts)> = records.iter().map(|(s, _, f, _)| (s.clone(), f.clone())).collect();
     let assigned = assign_names(&facts, &name_families_table(global_dir), None);
     let lineage = read_lineage_opt(global_dir);
-    let mut out: Vec<NameRow> = records.into_iter().map(|(seat, family, _, read_err)| {
+    let mut out: Vec<NameRow> = records.into_iter().map(|(seat, family, read_err)| {
         let canon = read_err.map_or_else(|| assigned.get(&seat).cloned().unwrap_or_else(|| Err("UNKNOWN".into())), Err);
         let (proposed, detail, why) = match canon { Ok((n, d)) => (Some(n), Some(d), None), Err(w) => (None, None, Some(w)) };
         let former = former_names_with_lineage(&seat, &RosterView::default(), lineage.as_ref());
@@ -1802,7 +1744,7 @@ pub fn name_rows(global_dir: &Path, register: &Register) -> Result<Vec<NameRow>,
         NameRow { seat, family, proposed, detail, class, why: why.unwrap_or_default(), former }
     }).collect();
     out.sort_by(|a, b| a.seat.cmp(&b.seat));
-    Ok(out)
+    out
 }
 
 /// names.py `never_started`: true when a record carries none of `STARTED`.
@@ -1890,18 +1832,6 @@ pub fn admit_new_seat_mode(global_dir: &Path, register: &Register, seat: &str, r
     }
     if !dry_run { register.write_map(seat, record)?; }
     Ok(())
-}
-
-/// `seams::CanonCheck` implementation backed by `<project>-<family>` (names.py `rename_refusal`).
-pub struct RecordCanon<'a> { pub global_dir: &'a Path, pub register: &'a Register }
-
-impl seams::CanonCheck for RecordCanon<'_> {
-    fn refusal(&self, old: &str, new: &str) -> Option<String> {
-        if old == new { return None; }
-        let own = self.register.get_map(old).ok().flatten()?;
-        let peers: Vec<(String, NameFacts)> = register_facts(self.register).ok()?.into_iter().filter(|(s, _)| s != old).collect();
-        name_refusal(&name_families_table(self.global_dir), &peers, new, &NameFacts::of_map(&own))
-    }
 }
 
 pub fn room_project<'a>(room: &str, names: impl IntoIterator<Item = &'a str>) -> Option<String> {
@@ -2280,6 +2210,7 @@ impl<'a> RenameRecordSide<'a> {
         }
     }
 
+    // writes: fleet's own
     fn record_step(&self) -> Result<StepDone, Error> {
         let src = self.register.own_path(&self.old);
         let dst = self.register.own_path(&self.new);
@@ -2354,6 +2285,7 @@ impl<'a> RenameRecordSide<'a> {
         })
     }
 
+    // writes: fleet's own
     fn lineage_step(&self) -> Result<StepDone, Error> {
         let path = fleetd_infra::fs::shared_target(&lineage_path(self.global_dir))
             .map_err(|err| Error::refused(format!("the rename lineage {} will not resolve ({err})", lineage_path(self.global_dir).display())))?;
@@ -2480,6 +2412,7 @@ impl<'a> RenameRecordSide<'a> {
 }
 
 // Try both removals even if the first fails; never report a partial rollback as complete.
+// writes: fleet's own
 fn remove_record_outputs(dst: &Path, mark: Option<&Path>) -> Result<(), Error> {
     let mut failures = Vec::new();
     for path in mark.into_iter().chain([dst]) {
@@ -2582,7 +2515,6 @@ pub mod seams {
     pub trait CanonCheck {
         fn refusal(&self, old: &str, new: &str) -> Option<String>;
     }
-
 
 }
 
@@ -2721,5 +2653,60 @@ mod hardening_w2_tests {
         assert_eq!(lineage_name(&dir, "old-seat").as_deref(), Some("new-seat"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod model_family_tests {
+    use super::*;
+
+    /// danger: release: a public release goes out on one family's word
+    #[test]
+    fn the_family_is_the_models_and_an_unknown_model_has_none() {
+        let words = name_families_of(Some(&serde_json::Value::Array(
+            keyed_merge_one(NAME_FAMILIES_KEY, &["morph-ds=deepseek".to_owned()]).into_iter().map(serde_json::Value::String).collect(),
+        )));
+        for (model, family) in [
+            ("claude-opus-5-5", Some("claude")),
+            ("claude-opus-5-5-medium", Some("claude")),
+            ("claude-opus-5-6[1m]", Some("claude")),
+            ("anthropic/opus-5-5", Some("claude")),
+            ("gpt-6.3-astra", Some("openai")),
+            ("gemini-4-neon-high", Some("gemini")),
+            ("gemini-4-hydrogen-medium", Some("gemini")),
+            ("glm53", Some("glm")),
+            ("qwen4-35b-a3b", Some("qwen")),
+            ("accounts/morph/morph-ds41f", Some("deepseek")),
+            ("devin-gpt-6", Some("openai")),
+            ("devin-gemini-4", None),
+            ("morph-v3", None),
+            ("mystery-1", None),
+            ("unknown", None),
+            ("", None),
+        ] {
+            assert_eq!(model_family(model, &words).as_deref(), family, "{model}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod one_record_tests {
+    use super::*;
+
+    #[test]
+    fn a_leftover_is_read_only_for_a_seat_with_no_record_and_is_counted() {
+        let root = std::env::temp_dir().join(format!("one-record-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (global, state) = (root.join("_global"), root.join("_global/fleetd-front"));
+        for (dir, seat) in [(&global, "two"), (&state, "two"), (&global, "lone")] {
+            fs::create_dir_all(dir.join("seats")).unwrap();
+            fs::write(record_path(dir, seat), "{}").unwrap();
+        }
+        let files = record_files(&global, &state);
+        assert_eq!(files.get("two"), Some(&record_path(&state, "two")));
+        assert_eq!(files.get("lone"), Some(&record_path(&global, "lone")));
+        assert_eq!(leftovers_passed_by(&global, &state), 1);
+        assert_eq!(leftovers_passed_by(&global, &global), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }

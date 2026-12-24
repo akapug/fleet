@@ -23,7 +23,7 @@ pub fn verdict(hub: &Hub, now: f64) -> (Vec<LayerRow>, Option<usize>) {
         let items = match layer {
             "hub" => hub.items(now),
             "fab" => layers::fab_layer(&bars.fab, &ls, reads, now),
-            "land" => layers::land_layer(bars.land_red_max_min, bars.land_p50_max_min, &ls, reads, now),
+            "land" => layers::land_layer(&ls, reads, now),
             "live" => layers::live_layer(bars.live_max_behind_min, &ls, reads, now),
             "routes" => layers::routes_layer(bars.routes_max_old, &ls, reads, now),
             "tokens" => layers::tokens_layer(&ls, reads, now),

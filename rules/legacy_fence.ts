@@ -3,7 +3,7 @@ import type { Effect, Facts, Host, Json, RungDescriptor, ShellCommand, ShellRead
 
 export const descriptor: RungDescriptor = {
   id: "legacy-fence",
-  events: ["PreToolUse:Bash", "PreToolUse:Monitor"],
+  events: ["PreToolUse:Bash", "PreToolUse:Monitor", "PreToolUse:Read", "PreToolUse:read_file", "PreToolUse:view_file", "PreToolUse:Grep", "PreToolUse:Glob"],
   phase: "judge",
   cost: "cheap",
   facts: [
@@ -20,8 +20,12 @@ export const descriptor: RungDescriptor = {
     "env:HOME",
     "friction.bypass_prefix",
     "payload:session_id",
+    "payload:agent_id",
+    "payload:tool_input",
+    "copy.old",
+    "door.said",
   ],
-  effects: ["friction_record"],
+  effects: ["friction_record", "mark_scope_note"],
 };
 
 const TAG = "[fleet legacy-fence]";
@@ -42,6 +46,12 @@ const UNIT_STARTS: readonly string[] = ["start", "restart", "try-restart", "relo
 /** Cheap words one of which a call that can reach the door must hold, so most calls never parse. */
 const TRIGGERS: readonly string[] = ["deploy", "release"];
 const PATH_DIRS_MAX = 64;
+/** The tools that read by a path of their own, and where each keeps it. */
+const READ_TOOLS: readonly string[] = ["Read", "read_file", "view_file", "Grep", "Glob"];
+const PATH_KEYS: readonly string[] = ["file_path", "Path", "AbsolutePath", "path"];
+/** A shell command's text is searched for paths this far, and for this many. */
+const COPY_TEXT_MAX = 8000;
+const COPY_PATHS_MAX = 24;
 const PY = /^python[0-9.]*$/;
 
 type Hit = { readonly spelled: string; readonly root: string; readonly what: string };
@@ -166,9 +176,15 @@ function moduleFlagAt(rest: readonly string[]): number {
   return -1;
 }
 
-/** One command's reach into the legacy door. */
+/** Every folder a command may run in. Where `cwds` cannot name them (a cd to an expansion, in a loop, in a function):
+ *  the last cd spelled, the caller's own, and null for the rest, which leaves a relative script unsettled. */
+function foldersOf(c: ShellCommand, callCwd: string | null): readonly (string | null)[] {
+  return c.cwds && c.cwds.length > 0 ? c.cwds : Array.from(new Set([c.cwd, callCwd, null]));
+}
+
+/** One command's reach into the legacy door when it runs in `cwd`. */
 function judgeCommand(
-  host: Host, c: ShellCommand, home: string | null, cfg: {
+  host: Host, c: ShellCommand, cwd: string | null, home: string | null, cfg: {
     door: readonly string[]; follow: readonly string[]; markers: readonly string[]; units: readonly string[];
   }, bound: { readonly [name: string]: string }, hits: Hit[], unsettled: Unsettled[],
 ): void {
@@ -179,7 +195,6 @@ function judgeCommand(
     return;
   }
   const ws: readonly ShellReadWord[] = c.words;
-  const cwd = c.cwd;
   const spelled = ws.map((w) => w.text).join(" ");
   for (let i = 0; i < ws.length; i++) {
     const w = ws[i];
@@ -236,8 +251,88 @@ function judgeCommand(
   }
 }
 
+const FLEET_PROGRAMS: readonly string[] = ["fleet", "fab", "arc", "helm"];
+
+/** A helper's call that writes its seat's measured bests. */
+function helperWritesBest(host: Host, command: string): boolean {
+  if (!command.includes("best")) return false;
+  const agent = host.fact("payload", "agent_id");
+  if (typeof agent !== "string" || agent.trim() === "") return false;
+  return host.fact("shell.parse").commands.some((c) => {
+    const w = c.args.map((a) => a.text);
+    return c.origin !== "remote" && FLEET_PROGRAMS.includes(c.program) && w[0] === "seat" && w[1] === "best" &&
+      (w[2] === "add" || w[2] === "drop") && !hasAny(w, ["-h", "--help"]);
+  });
+}
+
 function refuse(reason: string): Verdict {
   return { kind: "refuse", reason, name: descriptor.id };
+}
+
+/** The paths a call may read by, absolute: the file tool's own, or the shell's folder and each word that looks like one. */
+function readPaths(facts: Facts, host: Host, home: string | null): readonly string[] {
+  const raw: string[] = [];
+  if (facts.command !== null) {
+    raw.push(".");
+    const ws = facts.command.slice(0, COPY_TEXT_MAX).split(/[\s'"=;|&()<>`]+/);
+    ws.forEach((w, i) => {
+      if ((w.includes("/") || w === ".." || ws[i - 1] === "cd") && !w.includes("$") && !w.includes("://")) raw.push(w);
+    });
+  } else {
+    const input = host.fact("payload", "tool_input");
+    if (input === null || typeof input !== "object" || Array.isArray(input)) return [];
+    const row = input as { readonly [key: string]: Json };
+    const named = PATH_KEYS.map((k) => row[k]).find((v) => typeof v === "string" && v !== "");
+    raw.push(typeof named === "string" ? named : ".");
+  }
+  const out: string[] = [];
+  for (const w of raw) {
+    const abs = absolute(w, facts.cwd, home);
+    if (abs !== null && !out.includes(abs)) out.push(abs);
+    if (out.length >= COPY_PATHS_MAX) break;
+  }
+  return out;
+}
+
+/** Whether a command runs in `root` or takes a path in it as a word (or an option's value). */
+function shellReads(host: Host, facts: Facts, home: string | null, root: string): boolean {
+  const inside = (word: string, cwd: string | null): boolean => {
+    const abs = absolute(word, cwd, home);
+    if (abs === null) return false;
+    const real = host.fact("path.realpath", abs);
+    return real === root || real.startsWith(root + "/");
+  };
+  return host.fact("shell.parse").commands.some((c) => {
+    if (c.origin === "remote") return false;
+    return foldersOf(c, facts.cwd).some((cwd) => (cwd !== null && inside(".", cwd)) ||
+      c.args.some((a) => !a.dynamic && (a.text.includes("/") || c.program === "cd") && inside(a.text.slice(a.text.startsWith("-") ? a.text.indexOf("=") + 1 : 0), cwd)));
+  });
+}
+
+/** The one line about an old copy this call reads, or abstain: never a refusal. */
+function oldCopyNote(facts: Facts, host: Host): Verdict {
+  const homeRaw = host.fact("env", "HOME");
+  const home = typeof homeRaw === "string" && homeRaw !== "" ? homeRaw : null;
+  const paths = readPaths(facts, host, home);
+  if (paths.length === 0) return ABSTAIN;
+  // Unread, or answered without a list: no copy is known, and a note never throws.
+  const found = host.fact("copy.old", { paths });
+  for (const copy of found?.copies ?? []) {
+    const steer = descriptor.id + ".old-copy:" + copy.root;
+    if (host.fact("door.said", { steer })) continue;
+    if (facts.command !== null && !shellReads(host, facts, home, copy.root)) continue;
+    const session = host.fact("payload", "session_id"), agent = host.fact("payload", "agent_id");
+    return {
+      kind: "note",
+      text: TAG + " NOTE: " + copy.root + " is an old copy of fleet" + (copy.date !== null ? " of " + copy.date : "") +
+        (copy.legacy ? ", in Python" : "") + "; nobody runs it. Today's code: " +
+        (found?.today ?? "the folder `fleet projects` names") + ". (Said once per session and folder; nothing is refused.)",
+      effects: typeof session === "string" && session.trim() !== ""
+        ? [{ op: "mark_scope_note", args: { session: session.trim(), agent: typeof agent === "string" && agent.trim() !== "" ? agent.trim() : null, steer } }]
+        : [],
+    };
+  }
+  return ABSTAIN;
 }
 
 function unsettledNote(host: Host, unsettled: readonly Unsettled[]): Verdict {
@@ -249,7 +344,7 @@ function unsettledNote(host: Host, unsettled: readonly Unsettled[]): Verdict {
   };
   return {
     kind: "note",
-    text: "[fleet argv-guard] NOTE: " + descriptor.id + " could not settle this call (" + unsettled.map((u) => u.why).join("; ") +
+    text: "[fleet argv-guard] NOTE: " + descriptor.id + " could not settle this call (" + Array.from(new Set(unsettled.map((u) => u.why))).join("; ") +
       "); call allowed, an unsettled guard never refuses. If it runs the retired release door, stop: that release tree takes no more deploys. Counted as " +
       reason + ".",
     effects: [effect],
@@ -257,9 +352,22 @@ function unsettledNote(host: Host, unsettled: readonly Unsettled[]): Verdict {
 }
 
 export function judge(facts: Facts, host: Host): Verdict {
+  const fence = judgeDoor(facts, host);
+  if (fence.kind !== "abstain" || facts.tool === null || !(READ_TOOLS.includes(facts.tool) || SHELL_TOOLS.includes(facts.tool))) return fence;
+  if (host.fact("setting", "legacy_fence.enabled") === false) return ABSTAIN;
+  return oldCopyNote(facts, host);
+}
+
+function judgeDoor(facts: Facts, host: Host): Verdict {
   if (facts.tool === null || !SHELL_TOOLS.includes(facts.tool)) return ABSTAIN;
   const command = facts.command;
   if (command === null) return ABSTAIN;
+  if (helperWritesBest(host, command)) {
+    return refuse(
+      TAG + " REFUSED before exec: you are a helper, and `fleet seat best` add and drop write your parent's own measured " +
+        "bests. Report the value, date, source, how it was reached and what killed it to your parent; reading the list is open.",
+    );
+  }
   const units = words(host, "legacy_fence.units");
   if (!TRIGGERS.some((t) => command.includes(t)) && !units.some((u) => command.includes(u))) return ABSTAIN;
   if (host.fact("setting", "legacy_fence.enabled") === false) return ABSTAIN;
@@ -273,7 +381,9 @@ export function judge(facts: Facts, host: Host): Verdict {
   const home = typeof homeRaw === "string" && homeRaw !== "" ? homeRaw : null;
   const hits: Hit[] = [], unsettled: Unsettled[] = [];
   const parsed = host.fact("shell.parse");
-  for (const c of parsed.commands) judgeCommand(host, c, home, cfg, parsed.bound, hits, unsettled);
+  for (const c of parsed.commands) {
+    for (const cwd of foldersOf(c, facts.cwd)) judgeCommand(host, c, cwd, home, cfg, parsed.bound, hits, unsettled);
+  }
   if (hits.length > 0) {
     const hit = hits[0];
     const instead = text(host, "legacy_fence.instead");

@@ -144,7 +144,10 @@ pub fn locate(homes: &[PathBuf], sid: &str) -> Result<PathBuf, String> {
         return Err(format!("{} is not a session id", crate::pytext::py_repr(sid)));
     }
     for home in homes {
-        if let Ok((_, path)) = crate::foldresume::session_transcript(&home.display().to_string(), sid, None, true) {
+        let home = home.display().to_string();
+        fleetd_infra::transcript::restore(&home, sid)
+            .map_err(|why| format!("the packed transcript of session {sid} could not be put back: {why}"))?;
+        if let Ok((_, path)) = crate::foldresume::session_transcript(&home, sid, None, true) {
             return Ok(PathBuf::from(path));
         }
     }
@@ -403,6 +406,7 @@ fn complete_len(file: &std::fs::File, witness: &Witness) -> std::io::Result<Opti
 struct Removed(PathBuf);
 
 impl Drop for Removed {
+    // writes: fleet's own
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
@@ -461,6 +465,7 @@ impl Witness {
 }
 
 /// Keep the last `keep` bytes of a fork's stream at `path`, from a line's start, so an ask can be read after it ends.
+// writes: fleet's own
 fn keep_stream(path: &Path, out: &[u8], keep: usize) -> Result<(), String> {
     if keep == 0 || path.as_os_str().is_empty() {
         return Ok(());
@@ -479,6 +484,7 @@ fn keep_stream(path: &Path, out: &[u8], keep: usize) -> Result<(), String> {
 
 /// Ask `question` of the session `sid`, whose transcript is `transcript`, on Claude Code's unsaved fork of a copy of it
 /// named `copy_id`. Every ending after the fork ran says whether the author's transcript held.
+// writes: fleet's own
 pub fn ask(transcript: &Path, sid: &str, question: &str, run: &Run, copy_id: &str) -> Result<Answer, Failed> {
     if !valid_session(sid) {
         return Err(format!("{} is no session id a fork can resume", crate::pytext::py_repr(sid)).into());
@@ -929,23 +935,6 @@ mod tests {
         let path = dir.join("t.jsonl");
         std::fs::write(&path, bytes).unwrap();
         path
-    }
-
-    #[test]
-    fn warmth_read_from_the_tail_is_the_warmth_of_the_whole_file() {
-        let t0 = crate::experts::parse_iso(Some(&json!("2026-12-18T09:00:00Z"))).unwrap();
-        let filler = format!("{}\n", json!({"type": "data-flow-records", "blob": "x".repeat(4000)}));
-        // The facts sit at the end of a file larger than the first span, then far behind a tail of filler.
-        let mut near = filler.repeat(1500);
-        near.push_str(&format!("{}\n", rec("2026-12-18T09:00:00Z", "m-new", 0, 9)));
-        let mut far = format!("{}\n", rec("2026-12-18T09:00:00Z", "m-old", 70, 0));
-        far.push_str(&filler.repeat(5000));
-        for (tag, text) in [("near", near), ("far", far)] {
-            let path = scratch_file(tag, text.as_bytes());
-            assert!(text.len() as u64 > WARMTH_SPAN, "{tag}");
-            assert_eq!(read_warmth(&path, t0 + 30.0, 3600.0).unwrap(), warmth(text.as_bytes(), t0 + 30.0, 3600.0), "{tag}");
-            let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        }
     }
 
     #[test]

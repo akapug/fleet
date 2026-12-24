@@ -93,7 +93,7 @@
       "default": 3,
       "min": 1,
       "max": 120,
-      "doc": "The trailing minutes `fleet capacity board` counts a seat's reached-seat 429s over. The owner's window, PT: \"why not the last 1-3 minutes? things change quickly\". A reading always prints this window and its request count beside the 429 count, because 13 of 180 is a different fleet from 13 of 13."
+      "doc": "The trailing minutes `fleet capacity board` counts a seat's reached-seat 429s over. Default 3 minutes so the window tracks rapid changes in rate-limit conditions. A reading always prints this window and its request count beside the 429 count, because 13 of 180 is a different fleet from 13 of 13."
     },
     "proxy429.journal": {
       "type": "bool",
@@ -168,41 +168,13 @@
       "min": 1,
       "max": 600,
       "doc": "The bound, in seconds, on the one credentialless HEAD that reads a vendor's clock Date when a gate is about to open (fleetd-planner offpeak.rs `Clock::from_settings`, `vendor_date`): previously hardcoded as `CLOCK_TIMEOUT_S = 5`, declared here so a deployment can widen or tighten it as a settings write, not a land. This is the per-HEAD bound; offpeak.timeout_s is the whole pass' systemd wall."
-    },
-    "proxyanswers.qualification_window_s": {
-      "type": "number",
-      "default": 1200,
-      "min": 60,
-      "max": 86400,
-      "doc": "S5 qualification controller: trailing seconds of final /v1/messages answers in the seat's own proxy log. policy: 13:20-13:39 had 35 reached-seat 429s, 13:40-14:10 had zero across about 1100 requests; an hour held width on stale errors. The existing incremental proxyanswers follower owns this read; no new watcher or per-prompt log scan. Empty, unreadable, incomplete coverage or zero calls is UNKNOWN, never evidence to raise."
-    },
-    "proxyanswers.qualification_step_s": {
-      "type": "number",
-      "default": 60,
-      "min": 1,
-      "max": 86400,
-      "doc": "Minimum seconds between S5 seat-width adjustments using new final-response evidence; repeated reads of one sample never change width. The qualified allocation is the floor; REST/PARKED and PROBATION do not grow."
-    },
-    "proxyanswers.qualification_raise_by": {
-      "type": "int",
-      "default": 1,
-      "min": 1,
-      "max": 64,
-      "doc": "Lanes added on a fresh positive-request sample with zero reached-seat 429s in qualification_window_s. policy: raise while recent 429s are zero."
-    },
-    "proxyanswers.qualification_drop_by": {
-      "type": "int",
-      "default": 1,
-      "min": 1,
-      "max": 64,
-      "doc": "Lanes removed when new reached-seat 429s repeat in the short window, never below the declared qualified floor; no worker is killed and replacements above the new cap refuse. policy: drop one lane when they repeat."
-    },
-    "proxyanswers.qualification_repeat_429s": {
-      "type": "int",
-      "default": 2,
-      "min": 2,
-      "max": 1000000,
-      "doc": "Reached-seat 429 count that constitutes repetition for S5's one-lane drop. A single isolated 429 holds, zero with positive requests can raise, and no requests is UNKNOWN. A consumed error cannot cause another drop on a clean request or a reread."
     }
+  },
+  "retired": {
+    "proxyanswers.qualification_drop_by": "retired 12-24 (task/14541): prior read it at fleetd/proxyanswers.py:455; no current source under rust/crates, go, rules, scripts or tools reads the name; the proxyanswers qualification controller stays unported, so no reader exists to wire and the key's act stays retired",
+    "proxyanswers.qualification_raise_by": "retired 12-24 (task/14541): prior read it at fleetd/proxyanswers.py:453; no current source under rust/crates, go, rules, scripts or tools reads the name; the proxyanswers qualification controller stays unported, so no reader exists to wire and the key's act stays retired",
+    "proxyanswers.qualification_repeat_429s": "retired 12-24 (task/14541): prior read it at fleetd/proxyanswers.py:454; no current source under rust/crates, go, rules, scripts or tools reads the name; the proxyanswers qualification controller stays unported, so no reader exists to wire and the key's act stays retired",
+    "proxyanswers.qualification_step_s": "retired 12-24 (task/14541): prior read it at fleetd/proxyanswers.py:450; no current source under rust/crates, go, rules, scripts or tools reads the name; the proxyanswers qualification controller stays unported, so no reader exists to wire and the key's act stays retired",
+    "proxyanswers.qualification_window_s": "retired 12-24 (task/14541): prior read it at fleetd/proxyanswers.py:394; no current source under rust/crates, go, rules, scripts or tools reads the name; the proxyanswers qualification controller stays unported, so no reader exists to wire and the key's act stays retired"
   }
 }

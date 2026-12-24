@@ -1,5 +1,6 @@
 
 use fleetd_infra::time::UtcTimestamp;
+use fleetd_infra::json::py_repr;
 pub(crate) use fleetd_infra::text::repr as py_str;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -175,7 +176,17 @@ pub const SPECS: &[Spec] = &[
     Spec {
         key: "fleetd.handover_arm_s",
         kind: Kind::Seconds { default: 120.0, min: 1.0, max: 3600.0 },
-        doc: "On a reload (SIGHUP, the unit's ExecReload), how long the serving front waits for the next front started beside it to build and arm at its accept gate. Past this, the next front is stopped and the serving front continues.",
+        doc: "On a reload (SIGHUP, the unit's ExecReload), how long the serving front waits for the next front started beside it to build and arm at its accept gate, open the identity store and answer a verb and a hook of its own. Past this, the next front is stopped, the serving front takes the store back and continues.",
+    },
+    Spec {
+        key: "fleetd.store_lock_wait_s",
+        kind: Kind::Seconds { default: 5.0, min: 0.0, max: 600.0 },
+        doc: "How long a start with no front to take over from waits for the identity store while another process holds it, before it refuses and names that process. A front that was killed can leave a child between fork and exec, which holds the store's writer lock until exec closes it. 0 refuses at once.",
+    },
+    Spec {
+        key: "fleetd.handover_call_wait_s",
+        kind: Kind::Seconds { default: 30.0, min: 1.0, max: 600.0 },
+        doc: "On a reload, how long a call that needs the identity store waits, from its own start, while the serving front has let the store go for the next one. Past this it is refused STORAGE_BUSY; a call that does not need the store never waits.",
     },
     Spec {
         key: "fleetd.handover_adopt_s",
@@ -338,6 +349,9 @@ pub struct Settings {
     pub handover_arm: Duration,
     /// How long a reload waits for the manager to read the next front as the main process.
     pub handover_adopt: Duration,
+    pub handover_call_wait: Duration,
+    /// How long a start with no front to take over from waits for a held identity store.
+    pub store_lock_wait: Duration,
     /// The systemd watchdog timeout the front arms from its accept loop; zero is off (`fleetd.watchdog_s`).
     pub watchdog: Duration,
     /// How long after ready the front asks its duties whether they are warm.
@@ -459,6 +473,8 @@ impl Settings {
         let heap_census = secs("fleetd.heap_census_s");
         let handover_arm = secs("fleetd.handover_arm_s");
         let handover_adopt = secs("fleetd.handover_adopt_s");
+        let handover_call_wait = secs("fleetd.handover_call_wait_s");
+        let store_lock_wait = secs("fleetd.store_lock_wait_s");
         let watchdog = secs("fleetd.watchdog_s");
         let stop_drain_fraction = get("fleetd.stop_drain_fraction")
             .as_f64()
@@ -505,6 +521,8 @@ impl Settings {
             page_held_bytes,
             handover_arm,
             handover_adopt,
+            handover_call_wait,
+            store_lock_wait,
             watchdog,
             ready_warm_wait,
             warm_poll,
@@ -620,31 +638,6 @@ fn py_bound(x: f64) -> String {
         format!("{}", x as i64)
     } else {
         format!("{x}")
-    }
-}
-
-fn py_repr(v: &Value) -> String {
-    match v {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::Number(n) => match (n.is_f64(), n.as_f64()) {
-            (true, Some(x)) if x.fract() == 0.0 && x.abs() < 1e16 => format!("{x:.1}"),
-            (true, Some(x)) => format!("{x}"),
-            _ => n.to_string(),
-        },
-        Value::String(s) => py_str(s),
-        Value::Array(items) => format!(
-            "[{}]",
-            items.iter().map(py_repr).collect::<Vec<_>>().join(", ")
-        ),
-        Value::Object(map) => format!(
-            "{{{}}}",
-            map.iter()
-                .map(|(k, v)| format!("{}: {}", py_str(k), py_repr(v)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
     }
 }
 

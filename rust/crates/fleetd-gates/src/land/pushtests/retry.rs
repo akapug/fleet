@@ -84,7 +84,7 @@ pub struct StoredVerdict {
 
 /// Write an authenticated v1 NOTARY receipt to the project's shared verdict store and carry its
 /// `(base, head)` commits into the project's store repo. Signed with `<fab_home>/_global/push-verdict.key`
-/// and the canonical `fleetd_infra::notary_receipt::sign_mac` format so both `check_verdict` and
+/// and the canonical `fleetd_infra::notary_receipt::sign_mac` format so
 /// `fleetd_infra::notary_receipt::read` (`fleet notary SHA`, `/landed`, `/signing`) verify the same file.
 pub fn keep_verdict(
     root: &Path,
@@ -97,7 +97,7 @@ pub fn keep_verdict(
 
 /// Write an authenticated v1 NOTARY receipt, optionally attaching a MAC-covered additive `"parts"`
 /// summary map (from `<verdict_store>/trees/<tree>.json`) while preserving full v1 compatibility
-/// with `fleetd_infra::notary_receipt::read`, `check_verdict`, and `sibling_verdicts`.
+/// with `fleetd_infra::notary_receipt::read`.
 pub fn keep_verdict_with_parts(
     root: &Path,
     fleet_home: &Path,
@@ -174,333 +174,6 @@ pub fn keep_verdict_with_parts(
     let path = folder.join(format!("{}.json", v.head));
     replace_atomic(&path, bytes, PRIVATE).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
-}
-
-/// Authenticate a stored verdict `<sha>.json` from the project's shared verdict store, carrying any
-/// missing commits from the canonical store repo ONLY after MAC, policy, and age verify.
-#[allow(clippy::too_many_arguments)]
-pub fn check_verdict(
-    root: &Path,
-    fleet_home: &Path,
-    fab_home: &Path,
-    destination: &str,
-    trunk_ref: &str,
-    entry: &str,
-    policy: &str,
-    max_age_s: u64,
-    now: f64,
-    sha: &str,
-) -> Option<StoredVerdict> {
-    use fleetd_infra::notary_receipt;
-    use fleetd_infra::pyjson::{self, PyJson};
-
-    if !git::is_oid(sha) {
-        return None;
-    }
-    let folder = verdict_store(root, fleet_home)?;
-    let path = folder.join(format!("{sha}.json"));
-    // fail-open-allow: a missing, unreadable, or tampered verdict grants no coverage and falls back to running tests.
-    let (raw, cut) = read_no_follow(&path, VERDICT_BYTES, false).ok()?;
-    if cut {
-        return None;
-    }
-    let text = std::str::from_utf8(&raw).ok()?;
-    let py_doc = pyjson::loads(text)?;
-    let key = notary_receipt::secret(fab_home)?;
-    let mac = py_doc.get("mac").and_then(PyJson::as_str)?;
-    let want = notary_receipt::sign_mac(&key, &py_doc);
-    if !repogate::constant_time_eq(mac.as_bytes(), want.as_bytes()) {
-        return None;
-    }
-    let Value::Object(doc) = serde_json::from_str::<Value>(text).ok()? else {
-        return None;
-    };
-    let get_str = |k: &str| doc.get(k).and_then(Value::as_str).map(str::to_owned);
-    let get_vec = |k: &str| {
-        doc.get(k)
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect::<Vec<_>>())
-            .unwrap_or_default()
-    };
-    let base = get_str("base")?;
-    let head = get_str("head")?;
-    let base_tree = get_str("base_tree")?;
-    let tree = get_str("tree")?;
-    let verdict = get_str("verdict")?;
-    let doc_dest = get_str("destination")?;
-    let doc_ref = get_str("trunk_ref")?;
-    let doc_entry = get_str("entry")?;
-    let doc_policy = get_str("policy")?;
-    let at = doc.get("at").and_then(Value::as_f64)?;
-    let moved = doc.get("moved").and_then(Value::as_bool).unwrap_or(false);
-    if head != sha
-        || doc_dest != destination
-        || doc_ref != trunk_ref
-        || doc_entry != entry
-        || doc_policy != policy
-        || !at.is_finite()
-        || now < at
-        || (now - at) > max_age_s as f64
-    {
-        return None;
-    }
-    // Carry missing commits out of the project's canonical store only after authentication passed.
-    let mut missing = Vec::new();
-    for oid in [base.as_str(), head.as_str()] {
-        if !git::run(root, &["cat-file", "-e", &format!("{oid}^{{commit}}")], BOUND, &PINNED_GIT).ok() {
-            missing.push(oid);
-        }
-    }
-    if !missing.is_empty() {
-        let _ = carry_commits(root, fleet_home, &missing, false);
-    }
-    for (oid, want_tree) in [(&base, &base_tree), (&head, &tree)] {
-        let got = git::run(root, &["rev-parse", "--verify", "-q", &format!("{oid}^{{tree}}")], BOUND, &PINNED_GIT);
-        if !got.ok() || git::py_strip(&got.out) != want_tree {
-            return None;
-        }
-    }
-    Some(StoredVerdict {
-        base,
-        head,
-        base_tree,
-        tree,
-        verdict,
-        reds: get_vec("reds"),
-        moved,
-        at,
-        modules: get_vec("modules"),
-        ran: get_vec("ran"),
-        destination: doc_dest,
-        trunk_ref: doc_ref,
-        entry: doc_entry,
-        policy: doc_policy,
-    })
-}
-
-pub fn clean_merge(root: &Path, theirs_head: &str, base: &str, push_head: &str) -> bool {
-    if !git::is_oid(theirs_head) || !git::is_oid(base) || !git::is_oid(push_head) {
-        return false;
-    }
-    let push_tree = git::run(root, &["rev-parse", "--verify", "-q", &format!("{push_head}^{{tree}}")], BOUND, &PINNED_GIT);
-    if !push_tree.ok() {
-        return false;
-    }
-    let merged = git::run(root, &["merge-tree", "--write-tree", theirs_head, base], BOUND, &PINNED_GIT);
-    if !merged.ok() {
-        return false;
-    }
-    let first = merged.out.lines().next().map(git::py_strip).unwrap_or("");
-    first == git::py_strip(&push_tree.out)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn sibling_verdicts(
-    root: &Path,
-    fleet_home: &Path,
-    fab_home: &Path,
-    destination: &str,
-    trunk_ref: &str,
-    base: &str,
-    head: &str,
-    policy: &str,
-    entry: &str,
-    max_age_s: u64,
-    now: f64,
-    limit: usize,
-    original: Option<&StoredVerdict>,
-) -> Vec<StoredVerdict> {
-    if limit == 0 || !git::is_oid(base) || !git::is_oid(head) {
-        return Vec::new();
-    }
-    let rev = git::run(root, &["rev-list", "--parents", "-n", "1", "--end-of-options", head], BOUND, &PINNED_GIT);
-    if !rev.ok() {
-        return Vec::new();
-    }
-    let words: Vec<&str> = rev.out.split_whitespace().collect();
-    if words.len() < 3 {
-        return Vec::new();
-    }
-    let mut lanes: BTreeSet<String> = words[1..].iter().map(|s| (*s).to_owned()).collect();
-    lanes.remove(base);
-    if lanes.is_empty() {
-        return Vec::new();
-    }
-    let mut excluded = BTreeSet::new();
-    excluded.insert(head.to_owned());
-    if let Some(orig) = original {
-        excluded.insert(orig.head.clone());
-        lanes.remove(&orig.head);
-    }
-    let Some(folder) = verdict_store(root, fleet_home) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(&folder) else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    for entry_res in entries.flatten() {
-        let name = entry_res.file_name().to_string_lossy().into_owned();
-        let Some(sha) = name.strip_suffix(".json") else { continue };
-        if excluded.contains(sha) || !git::is_oid(sha) {
-            continue;
-        }
-        found.push(sha.to_owned());
-    }
-    if found.is_empty() {
-        return Vec::new();
-    }
-    found.sort();
-
-    let mut parent_args: Vec<&str> = vec!["rev-list", "--no-walk", "--parents", "--ignore-missing"];
-    parent_args.extend(found.iter().map(String::as_str));
-    let local_run = git::run(root, &parent_args, BOUND, &PINNED_GIT);
-    let mut rows: Vec<Vec<String>> = if local_run.ok() {
-        local_run
-            .out
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| l.split_whitespace().map(str::to_owned).collect())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let local_seen: BTreeSet<String> = rows.iter().filter_map(|r| r.first().cloned()).collect();
-    let missing: Vec<&str> = found
-        .iter()
-        .filter(|sha| !local_seen.contains(sha.as_str()))
-        .map(String::as_str)
-        .collect();
-    if !missing.is_empty() {
-        if let Some(store_repo) = folder.parent() {
-            let mut store_args: Vec<&str> = vec!["rev-list", "--no-walk", "--parents", "--ignore-missing"];
-            store_args.extend(missing);
-            let store_run = git::run(store_repo, &store_args, BOUND, &PINNED_GIT);
-            if store_run.ok() {
-                rows.extend(
-                    store_run
-                        .out
-                        .lines()
-                        .filter(|l| !l.trim().is_empty())
-                        .map(|l| l.split_whitespace().map(str::to_owned).collect()),
-                );
-            }
-        }
-    }
-
-    let mut siblings = Vec::new();
-    for row in rows {
-        let Some(sha) = row.first() else { continue };
-        let parents = &row[1..];
-        let matches_lane = parents.iter().any(|p| lanes.contains(p));
-        let matches_orig_first_parent = original.is_some_and(|orig| {
-            parents.len() >= 2 && parents[0] == orig.head
-        });
-        if matches_lane || matches_orig_first_parent {
-            siblings.push(sha.clone());
-        }
-    }
-    if siblings.is_empty() {
-        return Vec::new();
-    }
-
-    let mut docs = Vec::new();
-    for sha in siblings {
-        let Some(doc) = check_verdict(
-            root,
-            fleet_home,
-            fab_home,
-            destination,
-            trunk_ref,
-            entry,
-            policy,
-            max_age_s,
-            now,
-            &sha,
-        ) else {
-            continue;
-        };
-        if doc.base == base {
-            continue;
-        }
-        if let Some(orig) = original {
-            if doc.at.partial_cmp(&orig.at).is_none_or(|o| o.is_lt())
-                || doc.base == orig.base
-                || doc.verdict != "PASS"
-                || !doc.reds.is_empty()
-                || doc.moved
-            {
-                continue;
-            }
-        }
-        docs.push(doc);
-    }
-
-    let has_orig = original.is_some();
-    docs.sort_by(|a, b| {
-        b.at.total_cmp(&a.at).then_with(|| {
-            if has_orig {
-                b.head.cmp(&a.head)
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-    });
-
-    let mut verified = Vec::new();
-    for doc in docs {
-        if ancestor(root, &doc.base, base) != Some(true) {
-            continue;
-        }
-        if let Some(orig) = original {
-            if ancestor(root, &orig.base, &doc.base) != Some(true) {
-                continue;
-            }
-        }
-        if clean_merge(root, &doc.head, base, head) {
-            verified.push(doc);
-            if verified.len() == limit {
-                break;
-            }
-        }
-    }
-    verified
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn retry_siblings(
-    root: &Path,
-    fleet_home: &Path,
-    fab_home: &Path,
-    destination: &str,
-    trunk_ref: &str,
-    base: &str,
-    head: &str,
-    policy: &str,
-    entry: &str,
-    max_age_s: u64,
-    now: f64,
-    original: &StoredVerdict,
-    limit: usize,
-) -> Vec<StoredVerdict> {
-    if limit == 0 || original.moved {
-        return Vec::new();
-    }
-    sibling_verdicts(
-        root,
-        fleet_home,
-        fab_home,
-        destination,
-        trunk_ref,
-        base,
-        head,
-        policy,
-        entry,
-        max_age_s,
-        now,
-        limit.min(crate::pushhook::select::RETRY_SIBLING_LIMIT_MAX),
-        Some(original),
-    )
 }
 
 // Bind local tools to their actual file generation, not just their spelling. The default runner
@@ -613,8 +286,7 @@ pub(super) struct Retry {
     history: Vec<Value>,
     at: u64,
     held: BTreeSet<String>,
-    /// The push's FLEET_TEST_QUIET units, its trunk ref and land.ticket.*: a quiet green stands only on a co-signed ticket.
-    quiet: BTreeSet<String>,
+    /// The push's trunk ref and land.ticket.*: a quiet unit's green stands only on a co-signed ticket.
     trunk_ref: String,
     tickets: TicketSettings,
 }
@@ -643,7 +315,7 @@ impl Retry {
         };
         if !enabled { return None; }
         Some(Self { path, nonce, scope, runtime: runtime(s)?, history, at: job::now() as u64, held: BTreeSet::new(),
-            quiet: s.quiet_units.clone(), trunk_ref: push.trunk_ref.to_owned(), tickets: s.tickets.clone() })
+            trunk_ref: push.trunk_ref.to_owned(), tickets: s.tickets.clone() })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -681,7 +353,7 @@ impl Retry {
             let mut plan = units.clone();
             let reds = row["red"].as_array()?;
             if reds.is_empty() || !reds.iter().all(|name| plan.iter().any(|u| name.as_str() == Some(u.name.as_str()))) { return None; }
-            let timing = self.timing_runs_again(root, base, old, row, greens, said);
+            let timing = self.timing_runs_again(root, base, old, row, greens, units, said);
             let mut kept = BTreeSet::new();
             plan.retain(|u| {
                 if u.audit || rerun.contains(&u.name) || timing.contains(&u.name) || !greens.contains(&json!(u.name)) { return true; }
@@ -700,11 +372,12 @@ impl Retry {
 
     pub(super) fn kept_count(&self) -> usize { self.held.len() }
 
-    fn timing_runs_again(&self, root: &Path, base: &str, old: &str, row: &Value, greens: &[Value], said: &mut Said) -> BTreeSet<String> {
+    #[allow(clippy::too_many_arguments)]
+    fn timing_runs_again(&self, root: &Path, base: &str, old: &str, row: &Value, greens: &[Value], units: &[Unit], said: &mut Said) -> BTreeSet<String> {
         if !self.tickets.enabled {
             return BTreeSet::new();
         }
-        let ran: BTreeSet<String> = greens.iter().filter_map(Value::as_str).filter(|g| self.quiet.contains(*g)).map(str::to_owned).collect();
+        let ran: BTreeSet<String> = greens.iter().filter_map(Value::as_str).filter(|g| units.iter().any(|u| u.quiet && u.name == *g)).map(str::to_owned).collect();
         if ran.is_empty() {
             return ran;
         }

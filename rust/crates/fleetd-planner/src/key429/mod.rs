@@ -21,7 +21,7 @@ pub(crate) mod walls;
 #[cfg(test)]
 mod tests;
 
-use proxylog::{answer, cred as cred_of, credentials_or_oauth, expand, io_kind, key_hold, limit_kind, minute, model_of, read_range, second,
+use proxylog::{answer, cred as cred_of, credentials_or_oauth, expand, key_hold, limit_kind, minute, model_of, read_range, second,
                stamp, window_offset, Kind, Run, Units, KEY_FILE, OVERLOAD as OVERLOAD_KIND};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -160,7 +160,7 @@ pub(crate) fn through_sidecar(base_url: Option<&str>, dir: Option<&Path>) -> boo
 
 fn pi_provider(models: &Path) -> Result<Value, String> {
     let doc = fleetd_infra::fs::read_no_follow(models, 1 << 20, true)
-        .map_err(|e| format!("pi models {} did not read ({})", models.display(), io_kind(&e)))
+        .map_err(|e| format!("pi models {} did not read ({})", models.display(), fleetd_infra::unit_census::io_class(&e)))
         .and_then(|(b, _)| serde_json::from_slice::<Value>(&b).map_err(|_| format!("pi models {} did not read (ValueError)", models.display())))?;
     doc["providers"].as_object().into_iter().flatten().map(|(_, p)| p)
         .find(|p| p["apiKey"].as_str().is_some_and(|k| !k.trim().is_empty())).cloned()
@@ -212,7 +212,7 @@ fn pi_key(models: &Path, agent_cmd: Option<&str>, provider: &Value) -> Result<St
         if let Some(path) = word.strip_prefix(&format!("{name}_FILE=")) {
             return fleetd_infra::fs::read_no_follow(&expand(path), 65_536, true)
                 .map(|(b, _)| cred_of(String::from_utf8_lossy(&b).trim()))
-                .map_err(|e| format!("pi key file for {name} did not read ({})", io_kind(&e)));
+                .map_err(|e| format!("pi key file for {name} did not read ({})", fleetd_infra::unit_census::io_class(&e)));
         }
         if let Some(value) = word.strip_prefix(&format!("{name}=")).filter(|v| !v.is_empty()) {
             return Ok(cred_of(value));
@@ -389,7 +389,7 @@ pub(crate) fn bucket(out: &mut Minutes, line: &str, lo: i64, hi: i64) -> Option<
 
 /// The file's size and mtime, or why it did not read.
 fn stat(path: &Path) -> Result<(u64, f64), String> {
-    let m = std::fs::metadata(path).map_err(|e| format!("{} did not read ({})", path.display(), io_kind(&e)))?;
+    let m = std::fs::metadata(path).map_err(|e| format!("{} did not read ({})", path.display(), fleetd_infra::unit_census::io_class(&e)))?;
     let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64());
     Ok((m.len(), mtime))
 }
@@ -406,7 +406,7 @@ fn whole_lines(bytes: &[u8], skip: bool) -> (&[u8], usize) {
 fn proxy_window(path: &Path, size: u64, since: f64, hi: i64, tail_bytes: Option<u64>) -> Result<(Minutes, u64), String> {
     let lo = (since / 60.0).floor() as i64;
     let start = tail_bytes.map_or(0, |t| size.saturating_sub(t));
-    let mut fh = proxylog::open_buffered(path).map_err(|e| format!("{} did not read ({})", path.display(), io_kind(&e)))?;
+    let mut fh = proxylog::open_buffered(path).map_err(|e| format!("{} did not read ({})", path.display(), fleetd_infra::unit_census::io_class(&e)))?;
     let at = window_offset(&mut fh, start, size, lo, 65_536);
     let bytes = read_range(path, at, size)?;
     let (body, skipped) = whole_lines(&bytes, at > start);
@@ -845,7 +845,7 @@ impl Reader {
         for (node, srcs) in by_node {
             let start = srcs.iter().filter_map(|s| cursors.get(&s.seats[0]).map(|c| c - CURSOR_SKEW_S)).fold(since, f64::min).max(now - CURSOR_LAG_S);
             let host = node.clone().unwrap_or_else(|| HUB.to_owned());
-            let request = Request { since: start, until: now, tail_bytes, offsets: self.folds.offsets(&host),
+            let request = Request { since: start, tail_bytes, offsets: self.folds.offsets(&host),
                 seats: srcs.iter().map(|s| Asked { seat: s.seats[0].clone(), home: s.home.clone().unwrap_or_default(), dir: s.dir.clone() }).collect() };
             let fresh = node.as_ref().is_none_or(|n| self.folds.asked(n).is_none_or(|at| !(0.0..self.node_every_s).contains(&(now - at))));
             let mut why: Option<String> = None;
@@ -1175,7 +1175,7 @@ pub(crate) fn read_memo(root: &Path) -> Result<Map<String, Value>, String> {
     let path = memo_path(root);
     match fleetd_infra::fs::read_no_follow(&path, 16 << 20, false) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("no pass recorded yet ({})", path.display())),
-        Err(e) => Err(format!("{} did not read ({})", path.display(), io_kind(&e))),
+        Err(e) => Err(format!("{} did not read ({})", path.display(), fleetd_infra::unit_census::io_class(&e))),
         Ok((raw, _)) => match serde_json::from_slice::<Value>(&raw) {
             Ok(Value::Object(m)) => Ok(m),
             Ok(_) => Err(format!("{} is not an object", path.display())),
@@ -1205,7 +1205,6 @@ fn py_num(x: f64) -> String {
     if x.fract() == 0.0 && x.abs() < 1e16 { format!("{x:.1}") } else { format!("{x}") }
 }
 
-#[allow(dead_code)]
 pub(crate) fn pct(x: Option<f64>) -> String {
     match x {
         None => "UNKNOWN".into(),
@@ -1214,7 +1213,6 @@ pub(crate) fn pct(x: Option<f64>) -> String {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn hhmm(t: Option<f64>) -> String {
     match t.filter(|t| *t != 0.0) {
         None => "?".into(),
@@ -1227,7 +1225,6 @@ pub(crate) fn hhmm(t: Option<f64>) -> String {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn key_line(row: &Row, alarm: Option<&Value>) -> String {
     let who = format!("{} {}", row.kind, if row.families.is_empty() { row.seats.join(",") } else { row.families.join(",") });
     let mut state;
@@ -1277,7 +1274,6 @@ pub(crate) fn key_line(row: &Row, alarm: Option<&Value>) -> String {
     format!("    cred:{} ({who}): {state}", row.cred)
 }
 
-#[allow(dead_code)]
 pub(crate) fn lines(memo: Result<&Map<String, Value>, &str>, now: f64, stale_s: f64) -> Vec<String> {
     let memo = match memo {
         Err(why) => return vec![format!("  key 429 alarm UNKNOWN: {why}")],

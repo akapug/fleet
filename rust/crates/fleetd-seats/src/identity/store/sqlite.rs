@@ -480,14 +480,21 @@ pub(super) fn project_repos_ro(root: &Path, limits: &Limits) -> Result<Option<su
     ))
 }
 
-/// The live row of `public_key_hex` (unrevoked key, ACTIVE session, ACTIVE incarnation if any), `None` when there is
-/// none, via a read-only SQLite open (`mode=ro`, never taking `writer.lock`). Any path, open, or query error returns
-/// `Err` so callers fail closed.
-pub(super) fn live_key_ro(root: &Path, limits: &Limits, public_key_hex: &str) -> Result<Option<super::shared::LiveKey>, StoreError> {
+/// Check whether `public_key_hex` is currently live (unrevoked key, ACTIVE session, ACTIVE incarnation if any,
+/// matching `principal_id`, `session_id`, and `incarnation_id`) via a read-only SQLite open (`mode=ro`, never
+/// taking `writer.lock`). Any path, open, or query error returns `Err` so callers fail closed.
+pub(super) fn key_is_live_ro(
+    root: &Path,
+    limits: &Limits,
+    public_key_hex: &str,
+    principal_id: &str,
+    session_id: &str,
+    incarnation_id: Option<&str>,
+) -> Result<bool, StoreError> {
     let conn = open_ro(root, limits)?;
     let row = rows_on(
         &conn,
-        "SELECT k.principal_id,k.session_id,s.incarnation_id,k.label \
+        "SELECT k.principal_id,k.session_id,s.incarnation_id \
          FROM identity_keys k JOIN sessions s USING (project_id,session_id) \
          JOIN projects p ON p.project_id=k.project_id \
          WHERE k.public_key_hex=? AND k.revoked=0 AND s.state='ACTIVE' \
@@ -498,8 +505,12 @@ pub(super) fn live_key_ro(root: &Path, limits: &Limits, public_key_hex: &str) ->
         true,
     )?
     .pop();
-    let text = |row: &[Sql], n: usize| row.get(n).and_then(Sql::as_text).map(str::to_owned);
-    Ok(row.map(|r| super::shared::LiveKey { principal_id: text(&r, 0), session_id: text(&r, 1), incarnation_id: text(&r, 2), label: text(&r, 3) }))
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    Ok(row.first().and_then(Sql::as_text) == Some(principal_id)
+        && row.get(1).and_then(Sql::as_text) == Some(session_id)
+        && row.get(2).and_then(Sql::as_text) == incarnation_id)
 }
 
 #[cfg(test)]

@@ -478,7 +478,7 @@ impl Readers for Live {
     fn standing(&self, seat: &str, now: f64) -> Option<String> {
         let global: &Path = self.duty.fleet_global();
         let rest = crate::wake::read::rest_record(global, seat);
-        if let Some(why) = crate::wake::policy::standing_rest(&rest, seat, now, false) {
+        if let Some(why) = crate::wake::policy::standing_rest(&rest, seat, now, false, &crate::wake::rest::owner_names(global)) {
             return Some(why);
         }
         match crate::walldoor::Door::new(global).walled_until(seat, now) {

@@ -5,13 +5,16 @@
 use fleetd_infra::child::capped;
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::fs::{read_no_follow, replace_atomic, LockGuard, ReplaceOptions};
-use fleetd_infra::pyjson::{dumps_value, float_repr};
+use crate::tick::expand;
+use fleetd_infra::json::py_str as py;
+use fleetd_infra::pyjson::dumps_value;
+use fleetd_infra::time::now_epoch;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const SCHEMA: &str = "fleet-utilization/1";
 pub(crate) const SENDER: &str = "fab-alarm";
@@ -83,33 +86,6 @@ impl Setting {
     }
 }
 
-pub fn expand(raw: &str, global: &Path) -> PathBuf {
-    let g = global.to_string_lossy();
-    let fleet = global.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let text = raw.replace("{global}", &g).replace("{fleet}", &fleet);
-    match text.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest)).unwrap_or_else(|| PathBuf::from(&text)),
-        None if text == "~" => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(&text)),
-        None => PathBuf::from(text),
-    }
-}
-
-/// Python's `%s` of a JSON value: None, True, an int's digits, a float's repr, a string as it is.
-fn py(v: &Value) -> String {
-    match v {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::Number(n) => match (n.as_i64(), n.as_u64()) {
-            (Some(i), _) => i.to_string(),
-            (_, Some(u)) => u.to_string(),
-            _ => float_repr(n.as_f64().unwrap_or(0.0)),
-        },
-        Value::String(s) => s.clone(),
-        other => dumps_value(other, None, false),
-    }
-}
-
 fn is_num(v: &Value) -> bool {
     v.is_number()
 }
@@ -121,19 +97,6 @@ fn f(v: f64) -> Value {
 /// Python's round(x, 1).
 fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
-}
-
-fn which(name: &str) -> Option<PathBuf> {
-    if name.is_empty() {
-        return None;
-    }
-    let exe = |p: &Path| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-    if name.contains('/') {
-        let p = PathBuf::from(name);
-        return exe(&p).then_some(p);
-    }
-    std::env::var_os("PATH")
-        .and_then(|path| std::env::split_paths(&path).map(|d| d.join(name)).find(|p| exe(p)))
 }
 
 /// One child read: (rc, stdout bytes), retaining at most `max_bytes` per stream.
@@ -564,10 +527,6 @@ fn parse(args: &[String]) -> Option<(&str, bool, bool, i64)> {
     Some((verb, as_json, dry, hours))
 }
 
-fn now_epoch() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
-
 pub fn serve(global: &Path, args: &[String], poster: Option<Poster<'_>>) -> CliAnswer {
     if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h") {
         return CliAnswer::out(0, USAGE.split('\n').map(str::to_owned).collect());
@@ -579,6 +538,6 @@ pub fn serve(global: &Path, args: &[String], poster: Option<Poster<'_>>) -> CliA
     if verb == "show" {
         return CliAnswer::out(0, show_lines(&show(&setting, global, hours, now_epoch()), as_json));
     }
-    let (rc, lines, report) = run(&setting, global, now_epoch(), dry, &run_child, poster, &which);
+    let (rc, lines, report) = run(&setting, global, now_epoch(), dry, &run_child, poster, &|name: &str| crate::fab_alarm::which(name).map(PathBuf::from));
     CliAnswer::out(rc, if as_json { vec![dumps_value(&report, Some(1), true)] } else { lines })
 }

@@ -21,6 +21,7 @@ pub mod registry_write;
 pub mod replica;
 pub mod map_duty;
 pub mod map_index;
+pub mod notes;
 pub mod resident;
 pub mod settings;
 pub mod settings_catalog;
@@ -32,6 +33,7 @@ mod store_cmd_miss;
 mod store_cmd_read;
 mod store_cmd_write;
 mod store_command;
+pub mod door_rules;
 mod store_coverage;
 mod store_miss_ledger;
 mod store_miss_readers;
@@ -66,8 +68,6 @@ pub use store_command::ResolveDuty;
 pub use store_scope::scope_table;
 pub mod time;
 
-use crate::settings_catalog::SettingsCatalog;
-use crate::settings_ops::SettingsEngine;
 use std::path::{Path, PathBuf};
 
 pub struct ProjectLens(store_scope::RegistryLens);
@@ -86,50 +86,6 @@ impl ProjectLens {
     /// An unreadable registry grants no roots. The caller resolves these paths before using them as a fence.
     pub fn project_paths(&self) -> Vec<PathBuf> {
         self.0.project_paths()
-    }
-}
-
-/// Facade mount for typed store operations bound to a `state_root`.
-#[derive(Clone, Debug)]
-pub struct StoreMount {
-    state_root: PathBuf,
-}
-
-impl StoreMount {
-    pub fn new(state_root: impl Into<PathBuf>) -> Self {
-        Self {
-            state_root: state_root.into(),
-        }
-    }
-
-    pub fn state_root(&self) -> &Path {
-        &self.state_root
-    }
-
-    pub fn dispatch(
-        &self,
-        verb: &str,
-        args: &serde_json::Value,
-        now: f64,
-    ) -> Result<serde_json::Value, store_verbs::VerbError> {
-        store_verbs::dispatch_store_command(&self.state_root, verb, args, now)
-    }
-}
-
-/// Facade mount for typed 4-layer settings operations.
-pub struct SettingsMount {
-    engine: SettingsEngine,
-}
-
-impl SettingsMount {
-    pub fn new(state_root: impl Into<PathBuf>, catalog: SettingsCatalog) -> Self {
-        Self {
-            engine: SettingsEngine::new(state_root, catalog),
-        }
-    }
-
-    pub fn engine(&self) -> &SettingsEngine {
-        &self.engine
     }
 }
 

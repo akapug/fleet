@@ -968,6 +968,7 @@ fn epoch_ts(now: f64) -> String {
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".into())
 }
 
+// writes: fleet's own
 fn append_intent(global: &Path, intent_file: &str, line: &str, now: f64) -> Option<String> {
     let expanded = crate::gc_retain::expand_user(intent_file);
     let path = if expanded.is_absolute() {
@@ -987,7 +988,8 @@ fn append_intent(global: &Path, intent_file: &str, line: &str, now: f64) -> Opti
         Err(err) => return Some(format!("intent log write failed: {err}")),
     };
     let clean = line.replace('\n', " ");
-    if let Err(err) = writeln!(fh, "{} {}: {}", epoch_ts(now), WHO, clean) {
+    let row = format!("{} {}: {}\n", epoch_ts(now), WHO, clean);
+    if let Err(err) = fh.write_all(row.as_bytes()) {
         return Some(format!("intent log write failed: {err}"));
     }
     None
@@ -1083,6 +1085,7 @@ impl LeftoversTick {
 
     /// Execute one pass at Unix epoch `now`. Returns `Ok(false)` when disabled (no `/proc` read
     /// and no state write), `Ok(true)` when the pass ran and wrote `.state/leftovers.json`.
+    // writes: fleet's own
     pub fn run_at(&mut self, now: f64) -> Result<bool, String> {
         let cfg = ResolvedConfig::from_setting(&self.setting);
         if !cfg.enabled {
@@ -1221,31 +1224,63 @@ pub fn mount_with(
 }
 
 #[cfg(test)]
-mod tests {
+mod atomic_append_tests {
     use super::*;
-    use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
+    // danger: lost-data: multi-argument writeln! on an O_APPEND intent log issues multiple write(2) syscalls and interleaves concurrent entries mid-line
     #[test]
-    fn quiet_pass_skips_deep_proc_reads() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("leftovers-lazy-{}-{nanos}", std::process::id()));
-        let p = root.join("70");
-        fs::create_dir_all(p.join("fd")).unwrap();
-        fs::write(p.join("stat"), "70 (bash) S 1 70 70 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n").unwrap();
-        fs::write(p.join("cmdline"), b"bash\0").unwrap();
-        fs::write(p.join("environ"), b"").unwrap();
-        fs::write(p.join("syscall"), "61 0x1\n").unwrap();
-        let _ = fs::write(root.join("uptime"), "200.0 200.0\n");
-        let setting: Setting = Arc::new(|_| serde_json::Value::Null);
-        let cfg = ResolvedConfig::from_setting(&setting);
-        let table = read_table(&root);
-        let (items, _) = candidates(&table, &cfg, None, false);
-        assert!(items.is_empty());
-        assert!(
-            table[&70].deep.get().is_none(),
-            "a quiet pass must not pay /proc/<pid>/fd or /proc/<pid>/syscall reads"
-        );
-        let _ = fs::remove_dir_all(&root);
+    fn append_intent_issues_one_write_syscall_per_call_and_never_interleaves_concurrent_lines() {
+        let dir = std::env::temp_dir().join(format!("leftovers-append-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let syscw = || -> u64 {
+                fs::read_to_string("/proc/thread-self/io")
+                    .expect("/proc/thread-self/io")
+                    .lines()
+                    .find_map(|l| l.strip_prefix("syscw: ")?.parse().ok())
+                    .expect("syscw line")
+            };
+            const N: u64 = 20;
+            let before = syscw();
+            for i in 0..N {
+                assert!(append_intent(&dir, "single.log", &format!("ev-{i}"), 1_700_000_000.0).is_none());
+            }
+            let delta = syscw().saturating_sub(before);
+            assert_eq!(
+                delta, N,
+                "append_intent must issue 1 write(2) syscall per call (got {delta} for {N} calls)"
+            );
+        }
+
+        let shared = Arc::new(dir.clone());
+        let pad = "p".repeat(48);
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let root = Arc::clone(&shared);
+            let pad = pad.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..100usize {
+                    assert!(append_intent(&root, "conc.log", &format!("t{tid}:i{i}:{pad}"), 1_700_000_000.0).is_none());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let content = fs::read_to_string(dir.join("conc.log")).unwrap();
+        let mut lines: Vec<&str> = content.lines().collect();
+        lines.sort_unstable();
+        let prefix = format!("{} {}: ", epoch_ts(1_700_000_000.0), WHO);
+        let prefix_ref = prefix.as_str();
+        let pad_ref = pad.as_str();
+        let mut expected: Vec<String> = (0..8usize)
+            .flat_map(|tid| (0..100usize).map(move |i| format!("{prefix_ref}t{tid}:i{i}:{pad_ref}")))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(lines, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
+

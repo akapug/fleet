@@ -64,7 +64,8 @@ impl ChatDuty {
         Ok(crate::postop::Poster::new(&self.store, &self.settings, &self.wake, me)
             .with_party(party)
             .with_seats(self.census.as_ref().map(|c| &**c.seats()))
-            .with_pane(self.census.as_ref().zip(self.pane.as_deref())))
+            .with_pane(self.census.as_ref().zip(self.pane.as_deref()))
+            .with_read_any_lane(caller_has_capability(call, "chat.read_any_lane")))
     }
 
     pub(crate) fn op_post_prepare(&self, call: &Call<'_>) -> Result<Value, Refusal> {
@@ -116,7 +117,9 @@ impl ChatDuty {
         let typed = req.get("typed").is_some_and(|m| crate::render::truthy(Some(m)));
         let to = req.get("to").and_then(Value::as_str);
         let poster = self.poster(call)?;
-        if meld {
+        // A sealed [DONE] closes a side by whichever call posts it, so its block is heard first here too.
+        let closes = row.get("meld_marker").and_then(Value::as_str) == Some("DONE");
+        if meld || closes {
             if let Some(why) = meld::heard_first_in(&self.store, poster.me.project_id.as_deref(), &poster.me.name, &row, room) {
                 return Ok(Value::Object(crate::readop::answer(Vec::new(), vec![why], 2)));
             }
@@ -158,7 +161,7 @@ impl ChatDuty {
         }
         if seats.is_empty() { return Vec::new(); }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        let roster_rows = crate::roster::load_roster_doc(&self.store);
+        let roster_rows = crate::roster::load_roster_shared(&self.store);
         let mut out = Vec::new();
         for seat in seats {
             let Some((state, saved, rec)) = poster.down_claim(&seat, Some(room), now) else { continue };
@@ -197,8 +200,9 @@ impl ChatDuty {
         let withdraw = text("withdraw", "chat.pending withdraw must be a string")?;
         let expire = text("expire_older", "chat.pending expire_older must be a string")?;
         let session = req.get("session").and_then(Value::as_str);
+        let store = self.store_for(call);
         let view = crate::pending::Pending {
-            store: &self.store,
+            store: &store,
             settings: &self.settings,
         };
         let answer = |(lines, notes, rc): (Vec<String>, Vec<String>, i64)| {
@@ -253,16 +257,22 @@ impl ChatDuty {
         };
         let note = text("note")?;
         let session = text("session")?;
-        let (lines, notes, rc) = if args.iter().any(|a| a == crate::ackbreakglass::FLAG) {
+        let for_others = args.iter().any(|a| a == crate::ackbreakglass::FLAG);
+        let (lines, notes, rc) = if for_others {
             let clean: Vec<String> = args.into_iter().filter(|a| a != crate::ackbreakglass::FLAG).collect();
             let ctx = crate::ackbreakglass::CallerContext { name: seat.clone(), principal_id: call.caller_text("principal_id").map(str::to_string) };
             let hooks = crate::ackbreakglass::DefaultHooks { store: &self.store };
             crate::ackbreakglass::serve(&self.store, &self.settings, &ctx, &clean, note, session, &hooks)
         } else {
-            let acker = crate::ackop::Acker { store: &self.store, settings: &self.settings };
+            let store = self.store_for(call);
+            let acker = crate::ackop::Acker { store: &store, settings: &self.settings };
             acker.render_with(&args, &seat, note, session, Some(&self.wake), None)
         };
-        if rc == 0 { self.wake.notify(); }
+        if rc == 0 && for_others {
+            self.wake.notify();
+        } else if rc == 0 {
+            self.wake.notify_seat(crate::roster::aliases_for(&self.store, &seat));
+        }
         Ok(Value::Object(crate::readop::answer(lines, notes, rc)))
     }
 
@@ -288,14 +298,15 @@ impl ChatDuty {
         let no_ack = opt_bool(req, "no_ack")?.unwrap_or(false);
         let session = opt_str(req, "session")?.filter(|s| !s.is_empty());
         let mut evidence: Vec<(String, String)> = Vec::new();
-        for (field, lower) in [("reply", false), ("sha", true), ("task", true)] {
+        for (field, lower) in [("reply", false), ("sha", true), ("task", false)] {
             if let Some(raw) = opt_str(req, field)?.map(str::trim).filter(|s| !s.is_empty()) {
                 let val = if lower { raw.to_lowercase() } else { raw.to_owned() };
                 evidence.push((field.to_owned(), val));
             }
         }
         let err_reply = |msg: String| Ok(Value::Object(crate::readop::answer(Vec::new(), vec![msg], 1)));
-        let acker = crate::ackop::Acker { store: &self.store, settings: &self.settings };
+        let store = self.store_for(call);
+        let acker = crate::ackop::Acker { store: &store, settings: &self.settings };
         if !evidence.is_empty() {
             if let Err(why) = acker.validate_evidence(&evidence, &seat) {
                 return err_reply(format!("fleet chat: {why}"));
@@ -387,7 +398,7 @@ impl ChatDuty {
         };
         self.wake.notify_room(&room);
         if acked {
-            self.wake.notify();
+            self.wake.notify_seat(crate::roster::aliases_for(&self.store, &seat));
         }
         let short: String = rid.chars().take(8).collect();
         let suffix = if un {
@@ -421,7 +432,7 @@ impl ChatDuty {
         }
         let session = opt_str(call.request, "session")?;
         let report = wait::caught_up(&self.store, &seat, session, room).map_err(map_err)?;
-        self.wake.notify();
+        self.wake.notify_seat(crate::roster::aliases_for(&self.store, &seat));
         Ok(Value::Object(crate::readop::answer(report.lines, report.notes, report.rc)))
     }
 
@@ -443,7 +454,7 @@ impl ChatDuty {
         };
         let whole_ids: Vec<String> = call.request.get("whole_ids").and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-        let report = wait::delivered(&self.store, room, &seat, session, receipt, cut, &whole_ids).map_err(map_err)?;
+        let report = wait::delivered(&self.store_for(call), room, &seat, session, receipt, cut, &whole_ids).map_err(map_err)?;
         Ok(Value::Object(crate::readop::answer(Vec::new(), report.notes, 0)))
     }
 
@@ -452,7 +463,10 @@ impl ChatDuty {
         let (lines, notes, rc, extra) = crate::redact::Redactor { store: &self.store }
             .answer_gated(call.request, &seat, &self.settings, &self.root)?;
         if extra.contains_key("redacted") && !extra.contains_key("unchanged") {
-            self.wake.notify();
+            match extra.get("room").and_then(Value::as_str) {
+                Some(room) => self.wake.notify_room(room),
+                None => self.wake.notify(),
+            }
         }
         let mut out = crate::readop::answer(lines, notes, rc);
         out.extend(extra);
@@ -586,7 +600,7 @@ impl ChatDuty {
             ).map_err(map_err)?;
             return Ok(Armed::Unproven);
         };
-        let carried = self.wake.carries_token(req.token.as_deref());
+        let carried = self.wake.carries_token(req.token.as_deref(), &req.seat);
         let record = json!({
             "examined": true, "ambient": req.ambient, "room": req.primary, "carried_token": carried,
             "resumes_from": if carried { req.token.as_deref() } else { None }, "resumed_inherited": false,
@@ -618,7 +632,7 @@ impl ChatDuty {
     pub(crate) fn op_rung(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let seat = resolve_seat(call)?;
         let ring = req_str(call.request, "ring")?;
-        let moved = self.wake.rung(&self.store, &seat, ring).map_err(map_err)?;
+        let moved = self.wake.rung(&self.store_for(call), &seat, ring).map_err(map_err)?;
         Ok(json!({ "moved": moved, "ring": ring }))
     }
 
@@ -796,7 +810,17 @@ impl ChatDuty {
         }
         let rooms = list_rooms(&self.store, true).map_err(map_err)?;
         let total_rows: usize = rooms.iter().map(|r| r.rows).sum();
-        Ok(json!({ "provider": "fleetd-chat-jsonl", "availability": "observed", "rooms": rooms.len(), "total_rows": total_rows, "window_s": window_s as u64 }))
+        let mut out = json!({
+            "provider": "fleetd-chat-jsonl",
+            "availability": "observed",
+            "rooms": rooms.len(),
+            "total_rows": total_rows,
+            "window_s": window_s as u64,
+        });
+        if let Some(why) = self.room_watch().watch_why() {
+            out["watch_why"] = json!(why);
+        }
+        Ok(out)
     }
 
     pub(crate) fn op_meld(&self, call: &Call<'_>) -> Result<Value, Refusal> {
@@ -866,7 +890,7 @@ impl ChatDuty {
                 eprintln!("fleetd: meld.block: the block of {} in #{} was not kept for the rooms' writer: {e}", sub.seat, sub.room);
             }
         }
-        self.wake.notify();
+        self.wake.notify_room(&sub.room);
         serde_json::to_value(&reply).map_err(|e| Refusal::with("internal_error", e.to_string()))
     }
 

@@ -7,7 +7,7 @@ export const descriptor: RungDescriptor = {
   cost: "cheap",
   facts: [
     "setting:lane_ledger.stop_quiet", "setting:lane_ledger.stop_quiet_min", "payload:tool_input",
-    "payload:session_id", "payload:agent_id", "lane.rows", "lane.dirty", "state.session",
+    "payload:session_id", "payload:agent_id", "lane.rows", "lane.dirty", "lane.stop_ordered", "state.session",
   ],
   effects: ["set_state"],
 };
@@ -75,12 +75,14 @@ function parseDirty(raw: Json): DirtyRead {
 function refusalText(row: LaneRow, window: number, dirty: DirtyRead): string {
   const age = typeof row.last_say_age_s === "number" ? Math.floor(row.last_say_age_s / 60) + " min" : "an unknown age";
   const said = !truthy(row.last_say_read) ? "?" : truthy(row.last_say) ? collapse(row.last_say ?? "", 80) : "(no assistant line yet)";
-  let about = "its worktree could not be read for uncommitted files, and stopping it may leave work uncommitted";
+  const folder = row.folder ?? row.worktree;
+  const where = folder ? " (it stands in " + folder + ")" : "";
+  let about = "its worktree could not be read for uncommitted files" + where + ", and stopping it may leave work uncommitted";
   if (dirty.kind === "dirty") {
     const shown = dirty.files.slice(0, 5);
     const more = dirty.count - shown.length;
     const names = shown.length > 0 ? " (" + shown.join(", ") + (more > 0 ? ", +" + more : "") + ")" : "";
-    about = "it has " + dirty.count + (dirty.count === 1 ? " uncommitted file" : " uncommitted files") + names + ", and stopping it leaves that work uncommitted";
+    about = "it has " + dirty.count + (dirty.count === 1 ? " uncommitted file" : " uncommitted files") + names + (folder ? " in " + folder : "") + ", and stopping it leaves that work uncommitted";
   }
   return (
     collapse(truthy(row.label) ? row.label : "?", 40) + " said something " + age +
@@ -129,6 +131,9 @@ export function judge(_facts: Facts, host: Host): Verdict {
   const window = winRaw === null ? 10 : Number(winRaw);
   const windowS = window * 60;
   if (row.last_say_age_s === null || row.last_say_age_s === undefined || row.last_say_age_s >= windowS) return ABSTAIN;
+  // The owner's own newest turn ordered this stop ("stop the dirty live helper now"): it goes through at once. A turn
+  // that orders nothing, or cannot be read, keeps the one-time refusal below.
+  if (truthy(host.fact("lane.stop_ordered"))) return ABSTAIN;
   const dirty = parseDirty(host.fact("lane.dirty", { agent: row.agent, fresh_clean: true }));
   if (dirty.kind === "clean") return ABSTAIN;
   const snap = host.fact("state.session", RULE);

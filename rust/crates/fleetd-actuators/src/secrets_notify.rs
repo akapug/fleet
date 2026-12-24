@@ -8,11 +8,6 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// Where a scrubbed ntfy topic ends in a log line: whitespace or one of these (shell quoting and punctuation).
-const TOKEN_END: &[char] = &['"', '\'', ')', ',', ';'];
-/// Where a scrubbed Bearer token ends: whitespace or one of these.
-const BEARER_END: &[char] = &['"', '\'', ')', ','];
-
 // ---------------------------------------------------------------------------
 // 5-Encoding Secret Redactor (raw, base64, base64url, hex, percent)
 // ---------------------------------------------------------------------------
@@ -67,33 +62,6 @@ fn percent_encode(bytes: &[u8], all: bool, upper: bool) -> String {
         else if upper { out.push_str(&format!("%{b:02X}")); }
         else { out.push_str(&format!("%{b:02x}")); }
     }
-    out
-}
-
-fn scrub_marked(out: &mut String, markers: &[&str], end_chars: &[char], tag: &str, scan_past: bool) {
-    for marker in markers {
-        let mut from = 0;
-        while let Some(rel) = out[from..].find(marker) {
-            let after = from + rel + marker.len();
-            if out[after..].starts_with("[REDACTED") { if !scan_past { break; } from = after + "[REDACTED".len(); continue; }
-            let end = out[after..].find(|c: char| c.is_whitespace() || end_chars.contains(&c)).map_or(out.len(), |r| after + r);
-            if end == after { if !scan_past { break; } from = after; continue; }
-            out.replace_range(after..end, tag);
-            if scan_past { from = after + tag.len(); }
-        }
-    }
-}
-
-/// Scrub `ntfy` topic URLs, bearer tokens, and explicit topic strings from logs/errors.
-pub fn scrub_urls_and_topics(input: &str, topic: Option<&str>) -> String {
-    let mut out = input.to_string();
-    if let Some(t) = topic.filter(|t| !t.is_empty()) {
-        let mut redactor = SecretRedactor::new();
-        redactor.register("ntfy-topic", t);
-        out = redactor.redact(&out);
-    }
-    scrub_marked(&mut out, &["https://ntfy.sh/", "http://ntfy.sh/"], TOKEN_END, "[REDACTED:ntfy-topic]", false);
-    scrub_marked(&mut out, &["Bearer ", "bearer "], BEARER_END, "[REDACTED:token]", true);
     out
 }
 

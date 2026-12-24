@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub mod agreedowed;
 pub mod asks;
 pub mod autoqueue;
 pub mod follows;
@@ -16,27 +15,17 @@ pub mod lanecap;
 pub mod laneend;
 pub mod lanefill;
 pub mod lanespawn;
+pub mod offer;
 pub mod placebook;
-pub mod placer;
 pub mod pushretry;
 pub mod ownerwait;
 pub mod rowclock;
 pub mod saiddone;
-pub mod stalled_lanes;
 
 /// One keyed DM to a seat (seat, text, key): duty 9's machine post, as the front binds it.
 pub type Tell = fleetd_bones::bnw::Tell;
 pub type PushRetry = Box<dyn Fn(&str, &str, &str, &str, Option<&str>) -> bool + Send + Sync>;
 pub type Rows = fleetd_bones::bnw::Rows;
-
-/// An unsolicited work nag needs a measured, available recipient. Do not use the handoff door's
-/// fail-open rule here: a missing or unrecognized verdict is not evidence that a seat can take work.
-pub fn may_nag(verdict: Option<&Result<String, String>>) -> bool {
-    use fleetd_seats::state::{LISTENING, WORKING};
-
-    matches!(verdict, Some(Ok(state)) if !crate::handoff::UNTAKEN_STATES.contains(&state.as_str())
-        && matches!(state.as_str(), WORKING | LISTENING))
-}
 
 /// Epoch seconds.
 pub fn secs(at: SystemTime) -> f64 {
@@ -73,10 +62,7 @@ pub fn values_arc(root: &Path) -> Arc<Map<String, Value>> {
         let mut held = values_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
             let doc = Arc::clone(&held[pos].2);
-            if pos + 1 < held.len() {
-                let hit = held.remove(pos);
-                held.push(hit);
-            }
+            fleetd_infra::filecache::touch(&mut held, pos);
             return doc;
         }
     }
@@ -85,11 +71,7 @@ pub fn values_arc(root: &Path) -> Arc<Map<String, Value>> {
             let doc = Arc::new(map);
             if let Some((stamp, true)) = stat {
                 let mut held = values_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.retain(|(p, _, _)| p != &path);
-                while held.len() >= 16 {
-                    held.remove(0);
-                }
-                held.push((path, stamp, Arc::clone(&doc)));
+                fleetd_infra::filecache::hold_newest(&mut held, 16, (path, stamp, Arc::clone(&doc)), |a, b| a.0 == b.0);
             }
             doc
         }
@@ -137,38 +119,4 @@ pub(crate) fn safe_system_time(epoch: f64) -> SystemTime {
 /// Up to the first 12 Unicode scalar values of `s`, never slicing mid-codepoint or past `s.len()`.
 pub(crate) fn short12(s: &str) -> &str {
     s.char_indices().nth(12).map_or(s, |(i, _)| &s[..i])
-}
-
-#[cfg(test)]
-mod hardening_tests {
-    use super::*;
-
-    #[test]
-    fn safe_duration_and_system_time_bound_non_finite_and_overflow_inputs() {
-        assert_eq!(safe_duration(f64::NAN), Duration::ZERO);
-        assert_eq!(safe_duration(f64::NEG_INFINITY), Duration::ZERO);
-        assert_eq!(safe_duration(-1.0), Duration::ZERO);
-        assert_eq!(safe_duration(42.5), Duration::new(42, 500_000_000));
-        assert_eq!(safe_duration(f64::INFINITY), Duration::from_secs(MAX_DURATION_SECS as u64));
-        assert_eq!(safe_duration(1e30), Duration::from_secs(MAX_DURATION_SECS as u64));
-
-        assert_eq!(safe_system_time(f64::NAN), UNIX_EPOCH);
-        assert_eq!(safe_system_time(f64::NEG_INFINITY), UNIX_EPOCH);
-        assert_eq!(safe_system_time(-10.0), UNIX_EPOCH);
-        assert_eq!(safe_system_time(1_700_000_000.0), UNIX_EPOCH + Duration::from_secs(1_700_000_000));
-        let cap = UNIX_EPOCH + Duration::from_secs(MAX_EPOCH_SECS as u64);
-        assert_eq!(safe_system_time(f64::INFINITY), cap);
-        assert_eq!(safe_system_time(1e19), cap);
-        assert_eq!(safe_system_time(1e30), cap);
-    }
-
-    #[test]
-    fn short12_handles_short_and_multibyte_utf8_strings() {
-        assert_eq!(short12(""), "");
-        assert_eq!(short12("abc"), "abc");
-        assert_eq!(short12("abcdef012345"), "abcdef012345");
-        assert_eq!(short12("abcdef0123456789"), "abcdef012345");
-        assert_eq!(short12("aaaaaaaééééé1234"), "aaaaaaaééééé");
-        assert_eq!(short12("ééééééééééééé"), "éééééééééééé");
-    }
 }

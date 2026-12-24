@@ -25,7 +25,10 @@ use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub(crate) fn may_move(root: &Path, st: &Settings, row: &Row, by: &str) -> bool {
-    let me = by.to_lowercase();
+    let me = by.trim().to_lowercase();
+    if me.is_empty() {
+        return false;
+    }
     if owner_of(row).to_lowercase() == me {
         return true;
     }
@@ -40,6 +43,30 @@ pub(crate) fn may_move(root: &Path, st: &Settings, row: &Row, by: &str) -> bool 
     };
     crate::lanes::lead_of(root, project, &pop, &st.lanes)
         .is_ok_and(|lead| lead.to_lowercase() == me)
+}
+
+/// The setting whose `task/N=PATH` words open protected files to a lane claimed for that task (rules/file_write.ts).
+const WRITE_GRANTS: &str = "judge.authorized_write_paths";
+
+fn write_granted(root: &Path, id: &str) -> bool {
+    use fleetd_store::settings::{catalog::Catalog, products::Product};
+    let grants = Product::fleet(root, None, Catalog::shipped_fleet_arc()).lookup(WRITE_GRANTS, None)
+        .and_then(|(v, _)| serde_json::from_str::<Value>(&fleetd_infra::pyjson::dumps(&v)).ok());
+    let words = grants.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    words.filter_map(|w| w.split_once('=')).any(|(task, _)| task.trim() == id)
+}
+
+/// Why `by` may not put `row` in `to`'s hands, or None. A write grant opens protected files to who may move its task
+/// (`work::task_shut`), so a move of such a row, by any verb, is asked of [`may_move`]: else a seat hands itself the task
+/// and then claims it. A row no grant names moves as freely as ever.
+pub(crate) fn grant_refusal(root: &Path, st: &Settings, row: &Row, by: &str, to: &str) -> Option<String> {
+    let id = s(row, "id");
+    if may_move(root, st, row, by) || !write_granted(root, id) {
+        return None;
+    }
+    let owner = Some(owner_of(row)).filter(|o| !o.is_empty()).unwrap_or("nobody");
+    Some(format!("{id} carries a write grant ({WRITE_GRANTS}), so only its owner ({owner}), its project's lead or the integrator may \
+                  move it, and {by} is none of them. Nothing was written: ask one of them to run `fab task handoff {id} {to}`"))
 }
 
 const SENDER: &str = "goal-steps";
@@ -199,7 +226,7 @@ pub fn handoff(
             }
             Ok(LegacyMoved::Moved { status, title }) => {
                 say.out(&format!("{rid} handoff [{status}]"));
-                say.out(&format!("  {}", tell_new_owner(t.root(), &st, &to, by, because, &[rid.as_str()], &format!("{rid} ({title})"))));
+                say.out(&format!("  {}", tell_new_owner(t, &to, by, because, &[rid.as_str()], &format!("{rid} ({title})"))));
                 say
             }
             Err(why) => say.fail(2, &format!("fab task handoff: {why}")),
@@ -212,18 +239,18 @@ pub fn handoff(
             let Some(rec) = rec else {
                 return Ok(say.fail(2, &format!("fab task handoff: no follow-through record {rid}")));
             };
-            match move_native(t, &st, rec, &to, by, notice.of(rid, &to), crate::clock::now()) {
+            match move_native(t, &st, rec, &to, by, Authority::Caller, notice.of(rid, &to), crate::clock::now()) {
                 Ok(Some(row)) => {
                     let _ = crate::automeld::after_native(t, &st, rid, "handoff", by);
                     say.out(&format!("{} {} [{}]", s(&row, "id"), s(&row, "ev"), s(&row, "state")));
-                    say.out(&format!("  {}", tell(t.root(), &st, &row, by, because)));
+                    say.out(&format!("  {}", tell(t, &row, by, because)));
                 }
                 Ok(None) => say.out(&verbs::said(&format!("fab task handoff {rid}"), &format!("{to}'s"))),
                 Err(why) => return Ok(say.fail(2, &format!("fab task handoff: {why}"))),
             }
             return Ok(say);
         }
-        return many(t, &st, &rids, &to, by, &notice).map(|(say, _)| say);
+        return many(t, &st, &rids, &to, by, Authority::Caller, &notice).map(|(say, _)| say);
     }
     let rows = union_rows.as_ref().expect("union read for legacy ids");
     let mut moved_legacy: Vec<(String, String)> = Vec::new();
@@ -247,7 +274,7 @@ pub fn handoff(
     let mut moved_native: Vec<Row> = Vec::new();
     if !native_ids.is_empty() {
         let notice = Notice { because, why: &BTreeMap::new(), act: false };
-        let (nat, moved) = many(t, &st, &native_ids, &to, by, &notice)?;
+        let (nat, moved) = many(t, &st, &native_ids, &to, by, Authority::Caller, &notice)?;
         moved_native = moved;
         for line in nat.lines() {
             say.out(line);
@@ -263,7 +290,7 @@ pub fn handoff(
         let ids: Vec<&str> = moved_legacy.iter().map(|(id, _)| id.as_str()).chain(moved_native.iter().map(|r| s(r, "id"))).collect();
         let entries: Vec<String> = moved_legacy.iter().map(|(id, title)| format!("{id} ({title})")).collect();
         let listed = [entries.join("; "), listing(&moved_native)].into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; ");
-        say.out(&format!("  {}", tell_new_owner(t.root(), &st, &to, by, because, &ids, &listed)));
+        say.out(&format!("  {}", tell_new_owner(t, &to, by, because, &ids, &listed)));
     }
     if !err_ids.is_empty() {
         say.code = 1;
@@ -353,6 +380,7 @@ fn legacy_handoff(
         comments.push(json!({"ts": now, "by": by, "text": text, "door": null}));
         let mut new = legacy::derived(prev, now);
         new.insert("owner".into(), Value::from(to));
+        new.insert("custody_updated".into(), Value::from(now));
         new.insert("refs".into(), Value::Array(refs));
         new.insert("comments".into(), Value::Array(comments));
         crate::automeld::prepare(&mut new, "handoff", by, st);
@@ -376,19 +404,22 @@ fn legacy_handoff(
 
 /// The one `[ACT]` notice a handoff call sends its new owner, naming every row it took (`listed`), and the line the caller
 /// prints about it; nobody is told when the actor hands rows to itself.
-fn tell_new_owner(root: &Path, st: &Settings, to: &str, by: &str, because: Option<&str>, ids: &[&str], listed: &str) -> String {
+fn tell_new_owner(t: &Tasks, to: &str, by: &str, because: Option<&str>, ids: &[&str], listed: &str) -> String {
     if to.eq_ignore_ascii_case(by) {
         return "you hold it yourself, so nobody is told".to_owned();
     }
     let because = because.map(|b| b.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|b| !b.is_empty());
-    post_with(root, st, to, &act_text(ids, by, because.as_deref(), listed))
+    post_with(t, to, &act_text(ids, by, because.as_deref(), listed))
 }
 
-fn post_with(root: &Path, st: &Settings, owner: &str, text: &str) -> String {
-    let store = fleetd_chat::ChatStore::new(root.join(&st.chat_dir), root);
+pub(crate) fn post_with(t: &Tasks, owner: &str, text: &str) -> String {
+    let store = t.chat_store();
     let seed = fleetd_chat::agreement::load_machine_seed(&store).ok().flatten();
-    let room = fleetd_chat::store::dm_room(owner);
-    match fleetd_chat::post::machine_row(&store, &room, SENDER, text, seed.as_ref(), None) {
+    let raw_room = fleetd_chat::store::dm_room(owner);
+    let room = store.resolve_dm_target(&raw_room).unwrap_or(raw_room);
+    // A machine row in a DM room reaches a seat's conversation only when it names the seat (fleetd_chat deliverable.rs).
+    let addressed = fleetd_chat::store::address_dm_text(owner, text);
+    match fleetd_chat::post::machine_row(&store, &room, SENDER, &addressed, seed.as_ref(), None) {
         Ok(row) => format!(
             "{owner} is told in its inbox (`fleet chat read --dm`), DM {}",
             row.id.unwrap_or_default()
@@ -442,18 +473,23 @@ fn resolve_owner(roster: &dyn Roster, to: &str) -> Result<String, String> {
 
 /// Single, bulk, mixed and sweep writes all take custody before the record. The snapshot used for routing or
 /// batch admission is also the CAS expectation: a later claim or owner change must not be overwritten.
+#[allow(clippy::too_many_arguments)] // the record, settings, row, recipient, actor, authority, note and clock
 fn move_native(
     t: &Tasks,
     st: &Settings,
     rec: &Row,
     to: &str,
     by: &str,
+    authority: Authority,
     note: String,
     now: f64,
 ) -> Result<Option<Row>, String> {
     let rid = s(rec, "id");
     if closed(rec) {
         return Err(format!("{rid} is {} — add it again to reopen", s(rec, "state")));
+    }
+    if let Some(why) = (authority == Authority::Caller).then(|| grant_refusal(t.root(), st, rec, by, to)).flatten() {
+        return Err(why);
     }
     Store::open(t.root(), st).task_handoff(rid, by, to, || {
         let mut new = rec.clone();
@@ -484,6 +520,7 @@ fn move_native(
             });
         }
         revise_owner(&mut new, to, by, note, now)?;
+        new.insert("custody_updated".into(), Value::from(now));
         // Only a real handoff starts a fresh reminder clock, not a seat rename or its undo.
         for key in ["told", "led", "paged"] {
             new.insert(key.into(), Value::Null);
@@ -528,7 +565,7 @@ impl Notice<'_> {
     }
 }
 
-fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, notice: &Notice<'_>) -> Result<(Say, Vec<Row>), String> {
+fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority: Authority, notice: &Notice<'_>) -> Result<(Say, Vec<Row>), String> {
     let mut say = Say::default();
     // Release the snapshot lock before taking custody for any row.
     let rows = t.with_record(|record| {
@@ -550,7 +587,7 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, notice: &
             errs.push((rid.clone(), format!("no follow-through record {rid}")));
             continue;
         };
-        match move_native(t, st, &rec, to, by, notice.of(rid, to), now) {
+        match move_native(t, st, &rec, to, by, authority, notice.of(rid, to), now) {
             Ok(None) => errs.push((rid.clone(), format!("{to}'s already"))),
             Ok(Some(row)) => {
                 let _ = crate::automeld::after_native(t, st, s(&row, "id"), "handoff", by);
@@ -579,14 +616,14 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, notice: &
         let ids: Vec<&str> = moved.iter().map(|r| s(r, "id")).collect();
         let listed: Vec<String> = moved.iter().map(|r| listing_for(r, notice.why)).collect();
         let text = act_text(&ids, by, notice.because, &listed.join("; "));
-        say.out(&format!("  {}", post_with(t.root(), st, to, &text)));
+        say.out(&format!("  {}", post_with(t, to, &text)));
     }
     // ONE notice per previous holder, naming every row it gave up.
     for (owner, rows) in &prev {
         let ids: Vec<&str> = rows.iter().map(|r| s(r, "id")).collect();
         let listed: Vec<String> = rows.iter().map(|r| listing_for(r, notice.why)).collect();
         let text = fyi_text(&ids, to, notice.because, &listed.join("; "));
-        say.out(&format!("  {}", post_with(t.root(), st, owner, &text)));
+        say.out(&format!("  {}", post_with(t, owner, &text)));
     }
     if !errs.is_empty() && moved.is_empty() {
         say.err(&format!(
@@ -654,7 +691,7 @@ fn listing_for(row: &Row, why: &BTreeMap<String, String>) -> String {
     format!("{} ({})", s(row, "id"), tail)
 }
 
-fn sentence(row: &Row) -> String {
+pub(crate) fn sentence(row: &Row) -> String {
     let step = verbs::label(row);
     let due = row.get("due").filter(|v| !v.is_null());
     match due {
@@ -695,7 +732,7 @@ fn invariants(rec: &Row) -> Result<(), String> {
     Ok(())
 }
 
-fn tell(root: &Path, st: &Settings, row: &Row, by: &str, because: Option<&str>) -> String {
+fn tell(t: &Tasks, row: &Row, by: &str, because: Option<&str>) -> String {
     let rid = s(row, "id");
     if s(row, "owner") == by {
         return "you hold it yourself, so nobody is told".to_owned();
@@ -705,7 +742,42 @@ fn tell(root: &Path, st: &Settings, row: &Row, by: &str, because: Option<&str>) 
         because.map(|b| format!(" ({b})")).unwrap_or_default(),
         sentence(row)
     );
-    post_with(root, st, s(row, "owner"), &text)
+    post_with(t, s(row, "owner"), &text)
+}
+
+pub fn hand_on(t: &Tasks, roster: &dyn Roster, measured: Option<&Path>, seen: &Value, to: &str, because: &str) -> Result<(), String> {
+    let rid = seen["id"].as_str().unwrap_or_default();
+    let from = seen["owner"].as_str().unwrap_or_default();
+    match routed_name(t, to)? {
+        (_, None) => {}
+        (_, Some(note)) => return Err(note),
+    }
+    let to = resolve_owner(roster, to)?;
+    if let Some(why) = recipient_refusal(t, &to) {
+        return Err(why);
+    }
+    let cutoff = crate::resident::rowclock::began_cutoff(&crate::resident::values(t.root()), seen["priority"].as_str(), crate::clock::now());
+    let because = match crate::resident::rowclock::started(t.root(), measured, seen.as_object().ok_or("the row did not read")?, cutoff)? {
+        crate::resident::rowclock::Began::Stands(why) => return Err(format!("it was started: {why}")),
+        crate::resident::rowclock::Began::Left(left) if left.is_empty() => because.to_owned(),
+        crate::resident::rowclock::Began::Left(left) => format!("{because}; {from} began it and left {}: look there before building", left.join(", ")),
+    };
+    let because = because.as_str();
+    let st = Settings::load(t.root())?;
+    let rec = t.with_record(|record| {
+        record.refresh()?;
+        Ok(record.get(rid).cloned())
+    })?;
+    let rec = rec.ok_or("it lives in its project's own ledger, not in this record")?;
+    if Some(&rec) != seen.as_object() {
+        return Err("it changed since the tick read it".to_owned());
+    }
+    let note = format!("{from} to {to}: {because}");
+    let row = move_native(t, &st, &rec, &to, SWEEP_BY, Authority::Sweep, note, crate::clock::now())?.ok_or("it is that seat's already")?;
+    let _ = crate::automeld::after_native(t, &st, rid, "handoff", SWEEP_BY);
+    tell(t, &row, SWEEP_BY, Some(because));
+    post_with(t, from, &fyi_text(&[rid], &to, Some(because), &listing(std::slice::from_ref(&row))));
+    Ok(())
 }
 
 // ---- the daily dead-seat sweep ---------------------------------------------------------------------------------------
@@ -757,16 +829,10 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
     return_rested_rows(t, &st, roster, &mut report)?;
     // One read of the record's open rows (each its id, owner and project tag). The record answers its rows newest first;
     // the sweep sorts them by id, so a lead is told of its rows in id order.
-    // The ids a live native record holds are read too: a carried-over row one of them supersedes is the native row's.
-    let (mut open, live_native) = t.with_record(|record| {
+    let swept = |id: &str, r: &Row| (id.to_owned(), owner_of(r).to_owned(), verbs::tagged_project(r).unwrap_or_default().to_owned());
+    let mut open = t.with_record(|record| {
         record.refresh()?;
-        let live: BTreeSet<String> = record.records().filter(|r| !closed(r)).map(|r| s(r, "id").to_owned()).collect();
-        let open = record
-            .records()
-            .filter(|r| !closed(r) && !owner_of(r).is_empty())
-            .map(|r| (s(r, "id").to_owned(), owner_of(r).to_owned(), verbs::tagged_project(r).unwrap_or_default().to_owned()))
-            .collect::<Vec<(String, String, String)>>();
-        Ok((open, live))
+        Ok(record.records().filter(|r| !closed(r) && !owner_of(r).is_empty()).map(|r| swept(s(r, "id"), r)).collect::<Vec<(String, String, String)>>())
     })?;
     // The carried-over rows: each open row that lives only in its own ledger of the routed union (`legacy::pick` reads it
     // Legacy), read with the record's lock free, as the handoff verb reads it. A union that does not read sweeps the
@@ -779,12 +845,10 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
         }
     };
     let mut carried_ids: BTreeSet<String> = BTreeSet::new();
-    for (id, row) in carried.iter().flat_map(|u| u.rows.iter()) {
-        if live_native.contains(id) || !legacy::open(row) || owner_of(row).is_empty() {
-            continue;
-        }
-        carried_ids.insert(id.clone());
-        open.push((id.clone(), owner_of(row).to_owned(), verbs::tagged_project(row).unwrap_or_default().to_owned()));
+    if let Some(rows) = &carried {
+        let routed = t.with_record(|record| Ok(legacy::routed_open(rows, record).filter(|(_, r)| !owner_of(r).is_empty()).map(|(id, r)| swept(id, r)).collect::<Vec<_>>()))?;
+        carried_ids.extend(routed.iter().map(|(id, _, _)| id.clone()));
+        open.extend(routed);
     }
     open.sort_by(|a, b| a.0.cmp(&b.0));
     // Every seat verdict the sweep reads is the task door's own (`Tasks::seat_state`, the word `fleet seat state` reads):
@@ -833,7 +897,7 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
                     if carried_row {
                         let rest = standing.entry(owner.clone()).or_insert_with(|| {
                             let read = fleetd_seats::wake::read::rest_record(t.root(), owner);
-                            fleetd_seats::wake::policy::standing_rest(&read, owner, now, false)
+                            fleetd_seats::wake::policy::standing_rest(&read, owner, now, false, &fleetd_seats::wake::rest::owner_names(t.root()))
                         });
                         if let Some(why) = rest {
                             report.stayed.push((id.to_owned(), format!("its owner {owner} is {state}, and {why}")));
@@ -929,7 +993,7 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
         let mut listed: Vec<String> = Vec::new();
         if !ids.is_empty() {
             let notice = Notice { because: None, why: &reasons, act: false };
-            let (say, moved) = many(t, &st, &ids, &to, SWEEP_BY, &notice)?;
+            let (say, moved) = many(t, &st, &ids, &to, SWEEP_BY, Authority::Sweep, &notice)?;
             report.moved += moved.len();
             report.said.extend(say.lines().iter().cloned());
             report.why.extend(say.notes().iter().cloned());
@@ -953,7 +1017,7 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
         if !moved_ids.is_empty() {
             let ids: Vec<&str> = moved_ids.iter().map(String::as_str).collect();
             let text = act_text(&ids, SWEEP_NOTICED_BY, None, &listed.join("; "));
-            report.said.push(post_with(t.root(), &st, &to, &text));
+            report.said.push(post_with(t, &to, &text));
         }
     }
     Ok(report)
@@ -992,7 +1056,7 @@ fn stopped_past(t: &Tasks, st: &Settings, seat: &str, state: &str, now: f64) -> 
         return None;
     }
     let rest = fleetd_seats::wake::read::rest_record(t.root(), seat);
-    if fleetd_seats::wake::policy::standing_rest(&rest, seat, now, false).is_some() {
+    if fleetd_seats::wake::policy::standing_rest(&rest, seat, now, false, &fleetd_seats::wake::rest::owner_names(t.root())).is_some() {
         return None;
     }
     Some(format!(
@@ -1103,14 +1167,14 @@ fn return_rested_rows(t: &Tasks, st: &Settings, roster: &dyn Roster, report: &mu
         let reason = format!("its rest ended; it returns to {to}, from whom the sweep took it");
         let reasons: BTreeMap<String, String> = ids.iter().map(|id| (id.clone(), reason.clone())).collect();
         let notice = Notice { because: None, why: &reasons, act: false };
-        let (say, moved) = many(t, st, &ids, &to, SWEEP_BY, &notice)?;
+        let (say, moved) = many(t, st, &ids, &to, SWEEP_BY, Authority::Sweep, &notice)?;
         report.returned += moved.len();
         report.said.extend(say.lines().iter().cloned());
         report.why.extend(say.notes().iter().cloned());
         if !moved.is_empty() {
             let ids: Vec<&str> = moved.iter().map(|r| s(r, "id")).collect();
             let listed: Vec<String> = moved.iter().map(|r| listing_for(r, &reasons)).collect();
-            report.said.push(post_with(t.root(), st, &to, &act_text(&ids, SWEEP_NOTICED_BY, None, &listed.join("; "))));
+            report.said.push(post_with(t, &to, &act_text(&ids, SWEEP_NOTICED_BY, None, &listed.join("; "))));
         }
     }
     Ok(())
@@ -1217,12 +1281,12 @@ mod legacy_handoff_tests {
         let native_text = std::fs::read_to_string(&follow).unwrap_or_default();
         assert!(native_text.trim().is_empty(), "must mint no native shadow: {native_text:?}");
 
-        // 3. New owner received the [ACT] DM in its inbox.
+        // 3. New owner received the [ACT] DM in its inbox (via the canonical chat store reader, addressed with @seat).
         let st = Settings::load(&dir).unwrap();
-        let store = fleetd_chat::ChatStore::new(dir.join(&st.chat_dir), &dir);
+        let store = t.chat_store();
         let dm_path = store.room_path(&fleetd_chat::store::dm_room("claude-seat"));
         let dm_text = std::fs::read_to_string(&dm_path).expect("DM written to claude-seat inbox");
-        assert!(dm_text.contains("[ACT] demo/101 is yours now: walled-seat handed it to you (walled)"), "{dm_text}");
+        assert!(dm_text.contains("@claude-seat [ACT] demo/101 is yours now: walled-seat handed it to you (walled)"), "{dm_text}");
 
         // 4. `fab task show` and paused-work merged sweep agree on the moved owner.
         let show = crate::verbs::task(&t, "show", &["demo/101".to_owned()], &caller, &TestRoster, None).unwrap();
@@ -1294,15 +1358,14 @@ mod legacy_handoff_tests {
         let caller = Caller { principal_id: "p-w", name: Some("walled-seat"), project_id: None, session_id: None };
         let args: Vec<String> = ["task/903", "task/904", "task/905", "claude-seat"].iter().map(|s| s.to_string()).collect();
         let say = handoff(&t, &args, &caller, &TestRoster).unwrap();
-        let st = Settings::load(&dir).unwrap();
-        let store = fleetd_chat::ChatStore::new(dir.join(&st.chat_dir), &dir);
+        let store = t.chat_store();
         let dm_text = std::fs::read_to_string(store.room_path(&fleetd_chat::store::dm_room("claude-seat"))).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(say.code, 0, "{:?} {:?}", say.lines(), say.notes());
         let acts: Vec<&str> = dm_text.lines().filter(|l| l.contains("[ACT]")).collect();
         assert_eq!(acts.len(), 1, "one notice for the whole call, never one per row: {dm_text}");
-        assert!(acts[0].contains("task/903, task/904, task/905 are yours now: walled-seat handed them to you"), "{dm_text}");
+        assert!(acts[0].contains("@claude-seat [ACT] task/903, task/904, task/905 are yours now: walled-seat handed them to you"), "{dm_text}");
         assert_eq!(say.lines().iter().filter(|l| l.contains("is told in its inbox")).count(), 1, "{:?}", say.lines());
     }
 
@@ -1415,7 +1478,7 @@ mod legacy_handoff_tests {
             .map(|(id, r)| (id.clone(), (s(r, "owner").to_owned(), r.get("refs").cloned().unwrap_or(Value::Null))))
             .collect();
         let follow = std::fs::read_to_string(dir.join("follow.jsonl")).unwrap_or_default();
-        let store = fleetd_chat::ChatStore::new(dir.join(&st.chat_dir), &dir);
+        let store = t.chat_store();
         let dm_text = std::fs::read_to_string(store.room_path(&fleetd_chat::store::dm_room("lead-seat"))).unwrap_or_default();
         // Another writer reassigns it or changes its project before the stale sweep takes the ledger lock.
         for (owner, project) in [("other-seat", "proj"), ("gone-seat", "elsewhere")] {
@@ -1447,6 +1510,90 @@ mod legacy_handoff_tests {
         assert!(follow.trim().is_empty(), "no native copy is minted: {follow:?}");
         let acts: Vec<&str> = dm_text.lines().filter(|l| l.contains("[ACT]")).collect();
         assert_eq!(acts.len(), 1, "one notice to the lead: {dm_text}");
-        assert!(acts[0].contains("task/901") && acts[0].contains("gone-seat is Gone"), "{dm_text}");
+        assert!(acts[0].contains("@lead-seat [ACT]") && acts[0].contains("task/901") && acts[0].contains("gone-seat is Gone"), "{dm_text}");
+    }
+
+    #[test]
+    fn handoff_with_split_front_chat_store_writes_addressed_dm_to_live_chat_not_global() {
+        let dir = std::env::temp_dir().join(format!("g5-handoff-split-chat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_root = dir.join(fleetd_chat::store::FRONT_STATE_DIR);
+        let live_chat = state_root.join("chat");
+        std::fs::create_dir_all(&live_chat).unwrap();
+        let now = crate::clock::now();
+        let row = json!({
+            "id": "task/950", "kind": "task", "state": "open", "title": "split chat",
+            "owner": "walled-seat", "refs": [], "next": "do it", "due": now + 3600.0,
+            "created": now - 60.0, "rev": 1, "ev": "add", "by": "walled-seat", "at": now - 30.0
+        });
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+
+        let t = Tasks::open(&dir).with_custody_domain(&state_root, &live_chat);
+        let caller = Caller { principal_id: "p-a", name: Some("walled-seat"), project_id: None, session_id: None };
+        let args: Vec<String> = ["task/950", "claude-seat"].iter().map(|s| s.to_string()).collect();
+        let say = handoff(&t, &args, &caller, &TestRoster).unwrap();
+        let store = fleetd_chat::store::resolve_chat_store(&dir, None);
+        let lane = fleetd_chat::store::dm_room("claude-seat");
+        let rows = fleetd_chat::read::read_room_all(&store, &lane).unwrap_or_default();
+        let stale_exists = dir.join("chat").join("dm").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(say.code, 0, "{:?} {:?}", say.lines(), say.notes());
+        assert!(!stale_exists, "must not write into stale <global>/chat/dm");
+        assert_eq!(rows.len(), 1, "DM must land in canonical live chat store: {rows:?}");
+        let text = rows[0].text.as_deref().unwrap_or_default();
+        assert!(text.starts_with("@claude-seat [ACT] task/950 is yours now:"), "{text:?}");
+    }
+
+    // danger: secret: a seat hands itself a task whose write grant opens protected files, then claims it
+    /// The other verbs that change who may move a row ask the same.
+    #[test]
+    fn only_who_may_move_a_row_with_a_write_grant_moves_it_and_every_other_row_stays_free() {
+        let dir = std::env::temp_dir().join(format!("g5-handoff-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), json!({"judge.authorized_write_paths": [" task/960 =deploy/*.yml", "task/963=a", "task/965=b", "docs/*.md"]}).to_string()).unwrap();
+        std::fs::write(dir.join("registry.json"), json!({"projects": {"elsewhere": {"path": "/nowhere"}}}).to_string()).unwrap();
+        let now = crate::clock::now();
+        let row = |id: &str, state: &str| json!({"id": id, "kind": "task", "state": state, "title": "t", "owner": "walled-seat", "refs": [], "next": "do it",
+            "due": now + 3600.0, "created": now - 60.0, "rev": 1, "ev": "add", "by": "walled-seat", "at": now - 30.0});
+        let rows = [("task/960", "open"), ("task/961", "open"), ("task/962", "open"), ("task/963", "done"), ("task/964", "done"), ("task/965", "open")];
+        std::fs::write(dir.join("follow.jsonl"), rows.map(|(id, state)| format!("{}\n", row(id, state))).concat()).unwrap();
+        let t = Tasks::open(&dir);
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let caller = |by: &'static str| Caller { principal_id: "p", name: Some(by), project_id: None, session_id: None };
+        let hand = |by: &'static str, w: &[&str]| handoff(&t, &words(w), &caller(by), &TestRoster).unwrap();
+        let step = |w: &[&str]| crate::goals::step(&t, &words(w), Some("claude-seat"), &TestRoster);
+        let project = |id: &str| crate::verbs::task(&t, "update", &words(&[id, "--project", "elsewhere", "--because", "it belongs there"]), &caller("claude-seat"), &TestRoster, None).unwrap();
+        let owner = |id: &str| t.with_record(|r| { r.refresh()?; Ok(owner_of(r.get(id).unwrap()).to_owned()) }).unwrap();
+        let refused = |what: &str, id: &str, say: &Say| {
+            let said = say.notes().join("\n");
+            assert!(say.code != 0 && said.contains("only its owner (walled-seat), its project's lead or the integrator") && said.contains(&format!("`fab task handoff {id} ")), "{what}: {said}");
+            assert_eq!(owner(id), "walled-seat", "{what}");
+        };
+
+        refused("a stranger takes it", "task/960", &hand("claude-seat", &["task/960", "claude-seat"]));
+        refused("a stranger gives it to a third seat", "task/960", &hand("claude-seat", &["task/960", "other-seat"]));
+        refused("step --owner", "task/960", &step(&["task/960", "--owner", "claude-seat"]));
+        refused("a move to another project, whose lead may then move it", "task/960", &project("task/960"));
+        refused("a closed row opened again", "task/963", &step(&["task/963", "--act", "again", "--due", "2h"]));
+        let batch = hand("claude-seat", &["task/960", "task/961", "claude-seat"]);
+        refused("in a batch", "task/960", &batch);
+
+        assert_eq!(owner("task/961"), "claude-seat", "a row with no grant is anybody's to take, in the same batch too: {:?}", batch.notes());
+        for (what, say) in [
+            ("step --owner", step(&["task/962", "--owner", "claude-seat"])),
+            ("a move to another project", project("task/962")),
+            ("a closed row opened again", step(&["task/964", "--act", "again", "--due", "2h"])),
+            ("its owner hands a granted row on", hand("walled-seat", &["task/960", "claude-seat"])),
+        ] {
+            assert_eq!(say.code, 0, "{what}: {:?}", say.notes());
+        }
+        assert_eq!(owner("task/960"), "claude-seat");
+        // As `hand_on` and the dead-seat sweep move one.
+        let (st, seen) = (Settings::load(&dir).unwrap(), t.with_record(|r| Ok(r.get("task/965").unwrap().clone())).unwrap());
+        move_native(&t, &st, &seen, "other-seat", SWEEP_BY, Authority::Sweep, "room".into(), now).expect("fleet's own movers ask nobody");
+        assert_eq!(owner("task/965"), "other-seat");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

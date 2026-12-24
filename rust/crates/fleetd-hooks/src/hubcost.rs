@@ -32,7 +32,12 @@ pub fn trap_root(global_dir: &Path) -> PathBuf {
 /// `bash '<trap_root>/.state/hub-cost/scripts/<id>.sh' '<cmd>'`, whose script ends `eval "$1"`, and Claude Code hands
 /// the rewritten line to PostToolUse and PostToolUseFailure as `tool_input.command`. Matched by shape and folder only:
 /// `sweep` deletes `<id>.sh` once the call ends, so the script is usually gone when the result is read.
+/// A chat proof the hook put in front of the command (fleetd_chat::delivery::own_call_prefix) is not part of it.
 pub fn trap_operand<'a>(trap_root: &Path, call: &'a shell::Command) -> Option<&'a str> {
+    raw_operand(trap_root, call).map(fleetd_chat::delivery::without_own_call)
+}
+
+fn raw_operand<'a>(trap_root: &Path, call: &'a shell::Command) -> Option<&'a str> {
     let [script, operand] = call.args() else { return None };
     if call.program() != "bash" || script.dynamic || operand.dynamic || !script.text.ends_with(".sh") {
         return None;
@@ -44,9 +49,22 @@ pub fn trap_operand<'a>(trap_root: &Path, call: &'a shell::Command) -> Option<&'
 
 /// [`trap_operand`] of a whole command line: the command the seat ran, or `None` when the line is not one trap call.
 pub fn trap_payload(trap_root: &Path, command: &str) -> Option<String> {
+    raw_payload(trap_root, command).map(|raw| fleetd_chat::delivery::without_own_call(&raw).to_owned())
+}
+
+/// `command` with `prefix` in front of what the seat asked for: inside the trap wrapper when it is one trap call, so the
+/// readers of that exact form still read it.
+pub(crate) fn prefixed(trap_root: &Path, command: &str, prefix: &str) -> String {
+    use crate::hosted::shell_quote;
+    raw_payload(trap_root, command)
+        .and_then(|inner| Some(format!("{}{}", command.strip_suffix(&shell_quote(&inner))?, shell_quote(&format!("{prefix}{inner}")))))
+        .unwrap_or_else(|| format!("{prefix}{command}"))
+}
+
+fn raw_payload(trap_root: &Path, command: &str) -> Option<String> {
     let read = shell::read(command, None, &BTreeMap::new(), 1);
     let [call] = read.commands.as_slice() else { return None };
-    (read.unread.is_none() && call.origin == "top").then(|| trap_operand(trap_root, call).map(str::to_owned))?
+    (read.unread.is_none() && call.origin == "top").then(|| raw_operand(trap_root, call).map(str::to_owned))?
 }
 
 /// Recorders attribute the exit and stderr to this operand, unlike a hint. Require the exact
@@ -60,8 +78,8 @@ pub(crate) fn recorded_operand(global_dir: &Path, id: &str, command: &str) -> Op
     let root = trap_root(global_dir);
     let script = root.join(TRAP_SCRIPTS).join(format!("{id}.sh"));
     let tail = args.strip_prefix(&shell_quote(script.to_str()?))?.strip_prefix(' ')?;
-    let inner = trap_payload(&root, command)?;
-    (tail == shell_quote(&inner)).then_some(inner)
+    let inner = raw_payload(&root, command)?;
+    (tail == shell_quote(&inner)).then(|| fleetd_chat::delivery::without_own_call(&inner).to_owned())
 }
 
 fn setting<'a>(settings: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a Value> {
@@ -365,5 +383,24 @@ mod hardening_w4_tests {
         assert_eq!(book_path(&global, &ok), global.join("custom/book.json"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    /// The chat proof goes inside the trap wrapper, and every reader of the wrapped line still reads the seat's own words.
+    #[test]
+    fn a_chat_proof_goes_inside_the_trap_and_no_recorder_reads_it() {
+        use crate::hosted::shell_quote;
+        let (global, asked) = (Path::new("/g"), "fleet chat read --id 'a b' | cut -c1-9");
+        let (root, prefix) = (trap_root(global), fleetd_chat::delivery::own_call_prefix("s-1"));
+        let head = format!("bash {} ", shell_quote(root.join(TRAP_SCRIPTS).join("toolu_1.sh").to_str().unwrap()));
+        let changed = prefixed(&root, &format!("{head}{}", shell_quote(asked)), &prefix);
+        assert_eq!(changed, format!("{head}{}", shell_quote(&format!("{prefix}{asked}"))));
+        assert_eq!(recorded_operand(global, "toolu_1", &changed).as_deref(), Some(asked));
+        assert_eq!(trap_payload(&root, &changed).as_deref(), Some(asked));
+        assert_eq!(prefixed(&root, asked, &prefix), format!("{prefix}{asked}"), "no trap: in front of the whole command");
     }
 }

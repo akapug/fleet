@@ -1,5 +1,3 @@
-//! The land driver follows too (release_follow_repin.rs): when the live release ships another scripts/land than the resident driver runs, its
-//! own `scripts/land --handover` moves the lock to it (`release.follow.land_repin`).
 
 use fleetd_infra::fs::InheritedLock;
 use serde::{Deserialize, Serialize};
@@ -7,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::release_follow_rehearse::{self, RevertRehearsal, RevertRehearsalSettings};
-use crate::release_follow_repin::{self, LandRepin, LandRepinSettings};
-use crate::release_follow_watch::{self, Baseline, Sample, Verdict, Watch, WatchOutcome, WatchSettings};
+use crate::release_follow_outputs::{self, OutputsSettings};
+use crate::release_follow_proof::{self, ReleaseProof};
+use crate::release_follow_watch::{self, Baseline, NoSample, Sample, Verdict, Watch, WatchOutcome, WatchSettings};
 use crate::releaselag::FollowFact;
 pub use crate::route_unit_install::{
     pinned_release_units, stale_resident_daemons_in, PinnedReleaseUnit, StaleResidentDaemon,
@@ -37,7 +35,7 @@ pub struct ReleaseFollowerSettings {
     /// host's local wall clock — the zone time.localtime reads, fleetd_infra Zone::local; the hub runs
     /// America/Los_Angeles) inside which [`choose`] starts no ordinary flip: a guaranteed swap-free leg each night
     /// for memory-leak measurement. Empty or equal ends are no window (off by default); a start past the end is an
-    /// overnight window (23:00-02:00). A cure (now_priorities land, break glass) passes it, as it passes quiet_s
+    /// overnight window (23:00-02:00). A cure (break glass) passes it, as it passes quiet_s
     /// and min_interval_s; a flip already in progress is never killed — the window gates only the decision to
     /// start one. An unparseable end reads as no window, never as midnight.
     #[serde(default)]
@@ -45,10 +43,9 @@ pub struct ReleaseFollowerSettings {
     #[serde(default)]
     pub quiet_end: String,
     pub canary_s: u64,
-    /// The land door's outcome ledger (`release.follow.land_runs`) and the priorities whose pushed lands skip quiet_s
-    /// and min_interval_s (`release.follow.now_priorities`).
-    pub land_runs: PathBuf,
-    pub now_priorities: Vec<String>,
+    /// The settings file of the project's landing (`release.follow.land_settings`): it names the log that says when each
+    /// commit came to main.
+    pub land_settings: PathBuf,
     /// How long a recorded break-glass intent stays owed to the follower (`release.follow.breakglass_ttl_s`).
     pub breakglass_ttl_s: u64,
     pub client_root: PathBuf,
@@ -92,12 +89,20 @@ pub struct ReleaseFollowerSettings {
     /// converges nothing.
     #[serde(default)]
     pub hook_homes: Option<PathBuf>,
-    /// The land driver's step (`release.follow.land_repin*`, crate::release_follow_repin); off when absent.
-    #[serde(default = "LandRepinSettings::off")]
-    pub land_repin: LandRepinSettings,
-    /// The revert rehearsal of the live release (`release.follow.revert_rehearsal`, crate::release_follow_rehearse); off when absent.
-    #[serde(default = "RevertRehearsalSettings::off")]
-    pub revert_rehearsal: RevertRehearsalSettings,
+    /// The land lead every page goes to: land.red_cap.lead, else release.lag_page_seat.
+    #[serde(default)]
+    pub page_seat: String,
+    /// Measure a release's cost beside the one before it on fab once its watch read it dearer or could not judge its cost
+    /// (`release.follow.cost_cleanroom`, crate::release_follow_cost): advice in the follow line; off when absent.
+    #[serde(default)]
+    pub cost_cleanroom: bool,
+    /// The fetched build folders in `scratch` a settled tick leaves (`release.follow.keep_outputs`, crate::release_follow_outputs).
+    #[serde(default = "OutputsSettings::off")]
+    pub outputs: OutputsSettings,
+    /// Staging proofs of live releases started in any 24 h (`release.follow.release_proof_per_day`, crate::release_follow_proof); 0 is off, as when absent.
+    #[serde(default)]
+    pub release_proof_per_day: u64,
+    /// The fab home the cost measurement runs under (crate::release_follow_cost); None reads the process's `$FAB_HOME`.
     #[serde(default)]
     pub fab_home: Option<PathBuf>,
 }
@@ -106,27 +111,36 @@ pub struct ReleaseFollowerSettings {
 pub struct LagPage {
     pub seat: String,
     pub page_after_s: u64,
-    pub page_after_commits: u64,
+    pub page_x: f64,
     pub escalate_x: f64,
+    /// The settings ledger that says who turned the follower off, and why.
+    #[serde(default)]
+    pub ledger: PathBuf,
+    /// Why these pages came to the lead: the seat that holds `layer:release` cannot answer (fleetd-bones holder.rs).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
 }
 
 impl LagPage {
-    pub const DEFAULT_PAGE_AFTER_S: u64 = 1200;
-    pub const DEFAULT_PAGE_AFTER_COMMITS: u64 = 30;
+    pub const DEFAULT_PAGE_AFTER_S: u64 = 5400;
+    pub const DEFAULT_PAGE_X: f64 = 2.0;
     pub const DEFAULT_ESCALATE_X: f64 = 2.0;
 
-    pub fn settings(&self, s: &ReleaseFollowerSettings) -> crate::releaselag::LagSettings {
-        crate::releaselag::LagSettings {
-            lag_page_after_secs: self.page_after_s, lag_keeper_pass_secs: 0,
-            min_interval_secs: s.min_interval_s.max(s.quiet_s), follower_tick_secs: TICK_S,
-            lag_page_after_commits: self.page_after_commits,
-        }
+    /// A page's body, with why it came to this seat.
+    fn said(&self, body: &str) -> String {
+        if self.why.is_empty() { body.to_owned() } else { format!("{body} {}", self.why) }
+    }
+
+    /// The lag bounds for this follower: its own wait is the longer of its quiet window and its flip spacing, plus one
+    /// timer tick ([`TICK_S`]); `page_after_s` is the time bar ([`lag_bar`]).
+    pub fn settings(&self, s: &ReleaseFollowerSettings, page_after_s: u64) -> crate::releaselag::LagSettings {
+        crate::releaselag::LagSettings { lag_page_after_secs: page_after_s, min_interval_secs: s.min_interval_s.max(s.quiet_s), follower_tick_secs: TICK_S }
     }
 }
 
 impl Default for LagPage {
     fn default() -> Self {
-        Self { seat: String::new(), page_after_s: Self::DEFAULT_PAGE_AFTER_S, page_after_commits: Self::DEFAULT_PAGE_AFTER_COMMITS, escalate_x: Self::DEFAULT_ESCALATE_X }
+        Self { seat: String::new(), page_after_s: Self::DEFAULT_PAGE_AFTER_S, page_x: Self::DEFAULT_PAGE_X, escalate_x: Self::DEFAULT_ESCALATE_X, ledger: PathBuf::new(), why: String::new() }
     }
 }
 
@@ -140,12 +154,14 @@ fn fab_setting(fab_home: Option<&Path>, global: &Path, key: &str) -> Option<serd
 /// The release-lag page's settings from the fab catalog; with no fab home, or a value of the wrong type, the defaults.
 pub fn lag_page(fab_home: Option<&Path>, global: &Path) -> LagPage {
     let d = LagPage::default();
-    let num = |k: &str, d: u64| fab_setting(fab_home, global, k).and_then(|v| v.as_u64()).unwrap_or(d);
+    let times = |k: &str, d: f64| fab_setting(fab_home, global, k).and_then(|v| v.as_f64()).filter(|x| x.is_finite()).unwrap_or(d);
     LagPage {
         seat: fab_setting(fab_home, global, "release.lag_page_seat").and_then(|v| v.as_str().map(|t| t.trim().to_owned())).unwrap_or_default(),
-        page_after_s: num("release.lag_page_after_s", d.page_after_s),
-        page_after_commits: num("release.lag_page_after_commits", d.page_after_commits),
-        escalate_x: fab_setting(fab_home, global, "release.lag_escalate_x").and_then(|v| v.as_f64()).filter(|x| x.is_finite()).unwrap_or(d.escalate_x),
+        page_after_s: fab_setting(fab_home, global, "release.lag_page_after_s").and_then(|v| v.as_u64()).unwrap_or(d.page_after_s),
+        page_x: times("release.lag_page_x", d.page_x),
+        escalate_x: times("release.lag_escalate_x", d.escalate_x),
+        ledger: global.join("settings-changes.jsonl"),
+        why: String::new(),
     }
 }
 
@@ -252,12 +268,16 @@ pub fn install(s: &ReleaseFollowerSettings, host: &mut dyn Host, release: &Path)
 }
 
 /// Point `<estate>/live` at `releases/<sha>` (a new link renamed over the old, never a gap).
+// writes: fleet's own
 pub fn point_live(estate_root: &Path, sha: &str) -> Result<(), String> {
     let tmp = estate_root.join(format!(".{LIVE_LINK}.{}", std::process::id()));
     if std::fs::symlink_metadata(&tmp).is_ok() { std::fs::remove_file(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?; }
     std::os::unix::fs::symlink(format!("releases/{sha}"), &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, estate_root.join(LIVE_LINK)).map_err(|e| format!("{}/{LIVE_LINK}: {e}", estate_root.display()))
 }
+
+/// The key of the page a split between the front and live owes.
+const SPLIT_KEY: &str = "release-split/";
 
 /// Reconcile `<estate>/live` with `releases/<live>` when the symlink is missing or drifted behind
 /// `30-front.conf` (for example after a hand mint or rollback), without replacing an existing link
@@ -270,7 +290,7 @@ fn reconcile_live_link(host: &mut dyn Host, s: &ReleaseFollowerSettings, live: &
         return Ok(());
     }
     if !estate_root.join(&want).is_dir() && std::fs::symlink_metadata(&link).is_ok() {
-        return Ok(());
+        return Err(format!("live not reconciled onto {}: {} is no directory", short(live), want.display()));
     }
     let release = estate_root.join(&want);
     require_route_scheduler_guard(s, host, &release)
@@ -392,6 +412,7 @@ pub fn certify_release(host: &mut dyn Host, rel: &Path, names: &[String], sock: 
 /// Where a --client release keeps its command links (`entry-points/<name> -> ../bin/fleetc`, scripts/stage-fleetd).
 pub const ENTRY_POINTS_DIR: &str = "entry-points";
 
+// writes: ~/.local/bin, links into fleet's older release only; shipped release.follow.hub_bin_dir
 pub fn adopt_hub_bin(bin_dir: &Path, names: &[String], estate: &Path) -> Result<usize, String> {
     let Ok(real_root) = std::fs::canonicalize(estate) else { return Ok(0) };
     // Inside the estate, with no ".." walking back out of it.
@@ -428,6 +449,7 @@ pub fn adopt_hub_bin(bin_dir: &Path, names: &[String], estate: &Path) -> Result<
     Ok(moved)
 }
 
+// writes: fleet's own
 pub fn adopt_skills_hub(hub: &Path, legacy_front: &Path, live: &Path) -> Result<usize, String> {
     let entries = match std::fs::read_dir(hub) {
         Ok(rd) => rd,
@@ -469,6 +491,7 @@ const CULTURE_INSTALLED_DIR_KEY: &str = "culture.installed_dir";
 /// Link each shipped skill the hub has no entry for, as `<hub>/<name>` -> its folder. An entry already there (current, a
 /// person's own, or dangling) is never replaced: that is `fleet skills sync`'s conflict to name, not a flip's to settle.
 /// No hub folder, no links. -> how many entries were made.
+// writes: fleet's own
 pub fn link_culture_skills(hub: &Path, shipped: &[(String, PathBuf)]) -> Result<usize, String> {
     if !hub.is_dir() {
         return Ok(0);
@@ -524,6 +547,22 @@ pub fn wake_argv(delay_s: u64, unit: &str) -> Vec<String> {
     ].map(str::to_owned).to_vec()
 }
 
+/// The `systemd-run` command of a unit that waits for fab job `job` and then starts the follower: a build the tick left
+/// running costs the cure no wait for the timer. Only a build that succeeded wakes it, so a wait that cannot attach never
+/// makes a loop of ticks; the timer's next tick reads that. One unit a job, whose name a second tick finds taken.
+pub fn wake_when_built_argv(job: &str) -> Vec<String> {
+    [
+        "systemd-run", "--user", "--quiet", "--collect",
+        "--slice=fleet.slice",
+        &format!("--unit={WAKE_UNIT_PREFIX}-{job}"),
+        "--property=RuntimeMaxSec=7200",
+        // The follower's own PATH: a transient unit expands no %h.
+        "--setenv=PATH",
+        "--",
+        "sh", "-c", "fab job wait \"$1\" >/dev/null && exec systemctl --user start --no-block \"$2\"", "sh", job, &format!("{UNIT_BASE}.service"),
+    ].map(str::to_owned).to_vec()
+}
+
 /// Where the tick runs a program: the real host, or a test's.
 pub trait Host {
     /// Run argv in cwd; its exit code (-1 when it could not start) and its stdout and stderr together.
@@ -543,10 +582,8 @@ pub trait Host {
     }
     /// The serving front's `ops.stats` data over its socket (release_follow_watch::dial_stats); a host that dials no front answers none.
     fn front_stats(&mut self, _sock: &Path) -> Result<serde_json::Value, String> { Err("this host dials no front".to_owned()) }
-    /// The wall clock in Unix seconds.
-    fn now(&mut self) -> u64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
-    }
+    /// The host's load5 a core, or None unread (which holds a health sample, never breaches on it).
+    fn load_ratio(&mut self) -> Option<f64> { None }
     /// Optional synthetic elapsed seconds counter added to [`TickClock::now`] (default: none).
     fn elapsed_clock(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
         None
@@ -569,6 +606,8 @@ pub trait Host {
     fn schedule_wake(&mut self, _delay_s: u64, _unit: &str) -> Result<bool, String> {
         Ok(false)
     }
+    /// Start the follower once when fab job `job` has succeeded; the same answers as [`Host::schedule_wake`].
+    fn wake_when_built(&mut self, _job: &str) -> Result<bool, String> { Ok(false) }
 }
 
 /// A [`Host`]'s four readings of the front's process, for a host that is not the box: `none` answers that no such process
@@ -642,6 +681,10 @@ impl Host for RealHost<'_> {
     }
     fn sleep(&mut self, secs: u64) { std::thread::sleep(std::time::Duration::from_secs(secs)); }
     fn front_stats(&mut self, sock: &Path) -> Result<serde_json::Value, String> { release_follow_watch::dial_stats(sock, 10) }
+    fn load_ratio(&mut self) -> Option<f64> {
+        let read = |p: &str| fleetd_infra::fs::read_regular(Path::new(p)).ok().and_then(|b| String::from_utf8(b).ok());
+        release_follow_watch::load_ratio(&read("/proc/loadavg")?, &read("/proc/stat")?)
+    }
     fn front_ready(&mut self, phase: &Path, pid: u32, exe: &Path) -> Result<(i64, String), String> {
         use std::os::unix::fs::MetadataExt;
         #[derive(Deserialize)]
@@ -689,6 +732,11 @@ impl Host for RealHost<'_> {
             Err(format!("systemd-run exit {code}: {}", out.trim()))
         }
     }
+    fn wake_when_built(&mut self, job: &str) -> Result<bool, String> {
+        let (code, out) = self.run_command(&wake_when_built_argv(job), &std::env::temp_dir(), None, 5);
+        // An earlier tick's wait for the same job still runs.
+        if code == 0 || out.contains("already loaded") { Ok(true) } else { Err(format!("systemd-run exit {code}: {}", out.trim())) }
+    }
 }
 
 impl RealHost<'_> {
@@ -696,6 +744,8 @@ impl RealHost<'_> {
         use std::io::Read;
         let Some((first, rest)) = argv.split_first() else { return (-1, "empty argv".to_owned()) };
         let mut command = std::process::Command::new(first);
+        // A group of its own, so the bound ends what the command started with it.
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         command.args(rest).current_dir(cwd).stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
         let child = match lock { Some(lock) => lock.spawn_holding(command), None => command.spawn() };
@@ -703,27 +753,67 @@ impl RealHost<'_> {
             Ok(c) => c,
             Err(e) => return (-1, format!("{first}: {e}")),
         };
-        let drain = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = r { let _ = r.read_to_end(&mut buf); }
-            buf
-        });
+        // Read into a shared buffer: a member that outlives the command can hold the pipe open, and what was said still counts.
+        let drain = |r: Option<Box<dyn Read + Send>>| {
+            let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let into = said.clone();
+            let reader = std::thread::spawn(move || {
+                let (Some(mut r), mut buf) = (r, [0u8; 8192]) else { return };
+                loop {
+                    match r.read(&mut buf) {
+                        Ok(0) => return,
+                        Ok(k) => into.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&buf[..k]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => return,
+                    }
+                }
+            });
+            (said, reader)
+        };
         let out = drain(child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
         let err = drain(child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
         let deadline = std::time::Instant::now() + fleetd_infra::time::safe_duration_secs(limit_s as f64);
-        let code = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st.code().unwrap_or(-1),
-                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(200)),
-                Ok(None) => { let _ = child.kill(); let _ = child.wait(); break -2; }
-                Err(_) => break -1,
+        // The leader is reaped last: until then its pid names its group and nothing else.
+        let ended = loop {
+            match fleetd_infra::child::exited_unreaped(&mut child) {
+                Ok(false) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(200)),
+                ended => break ended,
             }
         };
-        let text = format!("{}{}", String::from_utf8_lossy(&out.join().unwrap_or_default()), String::from_utf8_lossy(&err.join().unwrap_or_default()));
+        let drained = |until: std::time::Instant| loop {
+            if out.1.is_finished() && err.1.is_finished() { break true; }
+            if std::time::Instant::now() >= until { break false; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        // What the command left may still write, inside the same bound. Then it ends with the command: a member that lived on
+        // held the pipes, or follow.lock with no pipe, and every later tick found the lock taken.
+        let closed = matches!(ended, Ok(true)) && drained(deadline);
+        if !closed || lock.is_some() {
+            let _ = fleetd_infra::isolation::kill_process_group(child.id());
+            drained(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        }
+        let status = child.wait();
+        let code = match ended { Ok(true) => status.ok().and_then(|st| st.code()).unwrap_or(-1), Ok(false) => -2, Err(_) => -1 };
+        let said = |b: &std::sync::Mutex<Vec<u8>>| String::from_utf8_lossy(&b.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+        let text = said(&out.0) + &said(&err.0);
         if code == -2 { return (-2, format!("{first}: killed past its {limit_s} s bound; said: {text}")); }
         (code, text)
     }
 }
+
+/// A page to the land lead that has not arrived.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OwedPage {
+    pub body: String,
+    pub since: u64,
+    /// Why the last try reached nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// Owed pages kept; past it the oldest goes, so an estate with no lead does not grow its record with every release.
+const OWED_PAGES_KEPT: usize = 16;
 
 /// What the channel remembers between ticks (`<estate>/follow-state.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -744,16 +834,29 @@ pub struct FollowState {
     /// export follow takes the newest release whose watch passed from it, and the lag page reads the live release's pass.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch_ends: Vec<release_follow_watch::WatchEnd>,
+    /// Pages the land lead has not taken yet, by key: each is tried again on every tick, says why it did not arrive, and
+    /// stands on the health page until it does ([`unpaged`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub owed_pages: std::collections::BTreeMap<String, OwedPage>,
     /// The record before `watch_ends` (the live release's passed watch, cleared at every flip): read once and folded into
     /// `watch_ends` by load_state, never written.
     #[serde(default, rename = "passed_watch", skip_serializing)]
     pub legacy_passed_watch: Option<(String, u64)>,
-    /// Recent successful non-replayed Fab build waits, for a bounded lag allowance.
+    /// Since when main has waited for a release that stands its watch, for the lag page ([`waiting_since`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lag_waiting: Option<LagWaiting>,
+    /// Recent successful non-replayed Fab build waits: what a release's build usually takes ([`lag_bar`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_wait_s: Vec<u64>,
     /// The serving front as the last tick read it: the start of the next flip's pre-flip baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample: Option<Sample>,
+    /// What the serving version's calls cost by kind beside the version before it.
+    #[serde(default)]
+    pub kinds: release_follow_watch::CostByKind,
+    /// The pre-flip reading of the last release that passed its watch, and when it was taken ([`FollowState::judged_from`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed_baseline: Option<(u64, Baseline)>,
     /// The fab job of the last release build that did not ship (its failure or its unconfirmed wait), named in the
     /// release-lag page with its node, grant and queue wait; a green flip clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -762,18 +865,49 @@ pub struct FollowState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lag: Option<serde_json::Value>,
     /// The candidate whose release build was submitted while the watch held its follow
-    /// (`release.follow.prebuild_during_watch`): the next ordinary follow can reuse it only if it is still the tip.
+    /// (`release.follow.prebuild_during_watch`): the next ordinary follow takes it, however far main has moved ([`ordinary_pick`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prebuild: Option<Prebuild>,
-    /// The land driver's step: its tries for the live release and the lander it last saw settled.
+    /// The releases taken back in a row, and when the last one was: the wait an ordinary follow owes ([`choose`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setback: Option<Setback>,
+    /// The last release its watch took back, and for which units: written before live moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_back: Option<TakenBack>,
+    /// The delivered pages whose condition still stands: every tick sees it again, and it is news once ([`owe_standing`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub standing_paged: BTreeSet<String>,
+    /// The staging proof of the live release (release_follow_proof.rs).
     #[serde(default)]
-    pub land_repin: LandRepin,
-    /// The revert rehearsal's last start on the live release (release_follow_rehearse.rs).
-    #[serde(default)]
-    pub revert_rehearsal: RevertRehearsal,
+    pub release_proof: ReleaseProof,
     /// Unix timestamp of the currently scheduled one-shot wake timer, so repeated holds never double-arm it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_at: Option<u64>,
+}
+
+/// Main's wait for a release that stands: the one that stood last (its commit, and when its watch passed) and the wait's start.
+/// Kept, because a release that flips and is cut or taken back moves live and the arrivals, and is still none that stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LagWaiting { pub stood: Option<(String, u64)>, pub since: u64 }
+
+/// The last release the watch took back, for the services that followed it. fabd-node reads it (`kept_over_a_setback`): a
+/// release taken back for the front's own fault leaves fabd on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakenBack {
+    pub sha: String,
+    /// The release that serves in its place.
+    pub relief: String,
+    /// The units whose cores or crashes breached the watch; none when only the front did.
+    pub units: Vec<String>,
+    pub at: u64,
+}
+
+/// Releases that served and were taken back (a watch revert, a red canary, a flip that died) since the last watch passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setback {
+    pub count: u64,
+    /// When the last one was off the front again.
+    pub at: u64,
 }
 
 /// A release build submitted during the post-flip watch, under the key the follow's own build replays.
@@ -823,6 +957,56 @@ struct FrontIdentity {
     restarts: u64,
 }
 
+impl FrontIdentity {
+    /// No process served before the flip: nothing to hand over from, nothing to drain, and nothing a put-back must revive.
+    fn nobody() -> Self { Self { pid: 0, start_ticks: 0, boot_id: String::new(), restarts: 0 } }
+    fn is_nobody(&self) -> bool { self.pid == 0 }
+}
+
+impl Activation {
+    fn op_id(&self) -> String { format!("follow-{}-{}", self.at, short(&self.to)) }
+}
+
+impl FrontIdentity {
+    /// The identity a journal completion names: a pid alone comes round again, a pid's start tick within one boot does not.
+    fn instance(&self, selected_at: u64) -> crate::door::FrontInstance {
+        crate::door::FrontInstance { instance: format!("{}/{}/{}", self.boot_id, self.pid, self.start_ticks), epoch: selected_at }
+    }
+}
+
+/// Where a flip of the live front stands, for the estate journal's readers ([`crate::door::record_live_flip`]).
+enum FlipStep<'a> {
+    /// The front is about to be touched.
+    Opened,
+    /// `0` is proven serving the release the activation selected.
+    Served(&'a FrontIdentity),
+    /// The candidate was refused; `0` is the front that serves the release before it, put back or never gone.
+    PutBack(&'a FrontIdentity),
+}
+
+/// Write the flip's rows to `<fleet global>/artifacts/fleet/journal.jsonl`, where every reader looks for them. A record
+/// never decides a flip: a row that does not write is said on the tick's line. No fleet global named, no journal.
+fn journal_flip(s: &ReleaseFollowerSettings, a: &Activation, step: FlipStep<'_>, now: u64) -> String {
+    use crate::door::{record_live_flip, JournalEventKind as Row, LiveFlip};
+    let Some(global) = s.hook_homes.as_deref() else { return String::new() };
+    let (estate, door) = (global.join("artifacts").join("fleet"), crate::door::DoorSettings::default());
+    let op_id = a.op_id();
+    let flip = LiveFlip { op_id: &op_id, from: &a.from, to: &a.to };
+    let whole = [Row::FlipIntent, Row::RestartPending, Row::RestartComplete];
+    let wrote = match step {
+        FlipStep::Opened => record_live_flip(&estate, flip, &[Row::FlipIntent], None, &door, now),
+        FlipStep::Served(ready) => record_live_flip(&estate, flip, &whole, Some(&ready.instance(a.at)), &door, now),
+        FlipStep::PutBack(prior) => {
+            let back = format!("{op_id}-back");
+            record_live_flip(&estate, flip, &[Row::FlipOrphaned], None, &door, now).and_then(|()| {
+                if prior.is_nobody() { return Ok(()); }
+                record_live_flip(&estate, LiveFlip { op_id: &back, from: &a.to, to: &a.from }, &whole, Some(&prior.instance(a.at)), &door, now)
+            })
+        }
+    };
+    wrote.err().map(|e| format!("; the flip is not in the release journal: {e}")).unwrap_or_default()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision { Hold(String), Follow { sha: String, why: String } }
 
@@ -830,8 +1014,6 @@ pub enum Decision { Hold(String), Follow { sha: String, why: String } }
 pub enum Urgency {
     /// An open break-glass intent names the candidate.
     BreakGlass { actor: String },
-    /// A pushed land of a `release.follow.now_priorities` priority left `head` on main, in live..candidate.
-    Land { priority: String, head: String },
 }
 
 /// The pure choice of one tick. A cure (`urgent`) skips min_behind, quiet_s, min_interval_s and the quiet-hours
@@ -896,10 +1078,8 @@ fn choose(live: &str, main: &str, behind: u64, main_age_s: u64, now: u64, state:
     if state.tried.contains(main) { return hold(format!("{} was tried and rolled back; it is never deployed twice", short(main)), HoldClock::Unbounded); }
     let waits = format!("release.follow.quiet_s {} and min_interval_s {}", s.quiet_s, s.min_interval_s);
     let window = if quiet_window(s).is_some() { " and the quiet-hours window" } else { "" };
-    match urgent {
-        Some(Urgency::BreakGlass { actor }) => return follow(format!("break glass by {actor}: past {waits}{window}; the build, the certify and the canary still run")),
-        Some(Urgency::Land { priority, head }) => return follow(format!("a {priority} land ({}) is in the range: past {waits}{window}, so a cure ships on the next follow", short(head))),
-        None => {}
+    if let Some(Urgency::BreakGlass { actor }) = urgent {
+        return follow(format!("break glass by {actor}: past {waits}{window}; the build, the certify and the canary still run"));
     }
     // The quiet-hours window gates only the decision to START a flip, and only ordinary ones (a cure passed above);
     // a flip already in progress runs in the activation machine, which choose() never gates.
@@ -913,7 +1093,19 @@ fn choose(live: &str, main: &str, behind: u64, main_age_s: u64, now: u64, state:
         }
     }
     if behind < s.min_behind { return hold(format!("{behind} behind, under release.follow.min_behind {}", s.min_behind), HoldClock::Unbounded); }
-    if main_age_s < s.quiet_s { return hold(format!("main {} moved {main_age_s} s ago, under release.follow.quiet_s {}", short(main), s.quiet_s), HoldClock::Left(s.quiet_s - main_age_s)); }
+    // A head already built has nothing left to wait for: a main that lands every minute is never quiet, and [`ordinary_pick`]
+    // has dropped a build main took a commit of back since.
+    let built = state.prebuild.as_ref().is_some_and(|p| p.sha == main);
+    if !built && main_age_s < s.quiet_s { return hold(format!("main {} moved {main_age_s} s ago, under release.follow.quiet_s {}", short(main), s.quiet_s), HoldClock::Left(s.quiet_s - main_age_s)); }
+    // Main's next commit carries what was just taken back, and the way back itself made the backlog: neither the backlog nor
+    // the interval since the flip that failed answers for it. Each setback in a row waits one interval more.
+    if let Some(b) = &state.setback {
+        let wait = s.min_interval_s.saturating_mul(b.count);
+        let since = now.saturating_sub(b.at);
+        if since < wait {
+            return hold(format!("{} release(s) in a row were taken back, the last {since} s ago: the next ordinary follow waits {wait} s (release.follow.min_interval_s {} each)", b.count, s.min_interval_s), HoldClock::Left(wait - since));
+        }
+    }
     if let Some(at) = state.last_flip_at {
         let since = now.saturating_sub(at);
         if since < s.min_interval_s {
@@ -924,61 +1116,10 @@ fn choose(live: &str, main: &str, behind: u64, main_age_s: u64, now: u64, state:
             return hold(format!("last flip {since} s ago, under release.follow.min_interval_s {}{backlog}", s.min_interval_s), HoldClock::Left(s.min_interval_s - since));
         }
     }
-    follow(format!("quiet and past release.follow.min_interval_s {}", s.min_interval_s))
+    follow(format!("{} and past release.follow.min_interval_s {}", if built { "built" } else { "quiet" }, s.min_interval_s))
 }
 
 fn is_sha(text: &str) -> bool { text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
-
-/// The ref a pushed land must name to count: the main the follower follows.
-pub const PUSHED_REF: &str = "refs/heads/main";
-
-pub fn repo_id(url: &str) -> String {
-    let u = url.trim();
-    if u.starts_with("file://") || u.starts_with('/') || u.starts_with("./") || u.starts_with("../") || u.starts_with("repo:") {
-        return u.to_owned();
-    }
-    let (scheme, auth, path) = if let Some((scheme, rest)) = u.split_once("://") {
-        let (auth, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
-        (Some(scheme), auth, path.to_owned())
-    } else {
-        match u.split_once(':') {
-            Some((auth, path)) if !auth.contains('/') => (None, auth, format!(":{path}")),
-            _ => return u.to_owned(),
-        }
-    };
-    let auth = auth.rsplit('@').next().unwrap_or(auth);
-    let scheme = scheme.map(|s| format!("{}://", s.to_ascii_lowercase())).unwrap_or_default();
-    format!("{scheme}{}{}", auth.to_ascii_lowercase(), path.trim_end_matches('/'))
-}
-
-fn same_repo(a: &str, b: &str) -> bool {
-    !a.trim().is_empty() && a == b
-}
-
-/// The main commits pushed by a land of one of `priorities`: `land_runs.jsonl` rows (scripts/land) whose outcome is `pushed` and whose typed `pushed` result names `refs/heads/main` and a full sha.
-fn pushed_lands(path: &Path, priorities: &[String]) -> Result<Vec<(String, String, String)>, String> {
-    let mut out = Vec::new();
-    if priorities.is_empty() { return Ok(out); }
-    // Stat-keyed (gate-2 read rate): an unchanged ledger answers from the cache, so the follow pass's
-    // per-tick priority scan no longer re-reads the whole record. `u64::MAX` keeps read_regular's
-    // unbounded whole-file answer; over the cache's per-item budget the read simply is not held.
-    let raw = match fleetd_infra::filecache::read_bounded(path, u64::MAX) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(e) => return Err(format!("land priority unread ({}: {e}), so no land skips the waits", path.display())),
-    };
-    for line in raw.split(|b| *b == b'\n') {
-        let Ok(row) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
-        let text = |k: &str| row.get(k).and_then(serde_json::Value::as_str);
-        if text("outcome") != Some("pushed") { continue; }
-        let Some(priority) = text("priority").filter(|p| priorities.iter().any(|w| w == p)) else { continue };
-        let Some(pushed) = row.get("pushed") else { continue };
-        let field = |k: &str| pushed.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
-        if field("ref") != PUSHED_REF || !is_sha(field("sha")) { continue; }
-        out.push((field("repo").to_owned(), field("sha").to_owned(), priority.to_owned()));
-    }
-    Ok(out)
-}
 
 pub fn breakglass_ledger(s: &ReleaseFollowerSettings) -> PathBuf {
     s.estate_root.join(crate::follow::FollowSettings::DEFAULT_BREAK_GLASS_LEDGER_FILENAME)
@@ -996,7 +1137,7 @@ pub fn record_break_glass(s: &ReleaseFollowerSettings, req: &crate::follow::Brea
     let entry = BreakGlassLedgerEntry {
         ts: now, phase: BreakGlassPhase::Intent, sha: req.sha.clone(), actor: req.actor.clone(), reason: req.reason.clone(),
         ttl_secs: ttl, expires_at: now.saturating_add(ttl), succeeded: None, detail: Some("recorded for the release follow channel".to_owned()),
-        extra: req.proof_extra(),
+        extra: Default::default(),
     };
     crate::append_jsonl_line(&breakglass_ledger(s), &entry).map_err(|e| format!("break-glass ledger: {e}"))?;
     Ok(entry)
@@ -1026,44 +1167,27 @@ pub fn open_intent(s: &ReleaseFollowerSettings, now: u64) -> Result<Option<crate
 fn close_intent(s: &ReleaseFollowerSettings, intent: &crate::follow::BreakGlassLedgerEntry, now: u64, said: &Result<String, String>) -> Result<(), String> {
     let row = crate::follow::BreakGlassLedgerEntry {
         ts: now, phase: crate::follow::BreakGlassPhase::Outcome, succeeded: Some(said.is_ok()),
-        detail: Some(match said { Ok(l) | Err(l) => l.clone() }), ..intent.clone()
+        detail: Some(match said { Ok(l) | Err(l) => l.clone() }), extra: Default::default(), ..intent.clone()
     };
     crate::append_jsonl_line(&breakglass_ledger(s), &row).map_err(|e| format!("; break-glass outcome not recorded: {e}"))
 }
 
-/// What makes this tick's candidate a cure: an open break-glass intent on main's first-parent line ahead of live, else the
-/// newest pushed `now_priorities` land in live..tip. -> (the candidate, its urgency, the intent it deploys, a note). One git
-/// walk, and only when an intent or a priority land exists; unreadable evidence grants nothing and is said.
+/// What makes this tick's candidate a cure: an open break-glass intent on main's first-parent line ahead of live. -> (the
+/// candidate, its urgency, the intent it deploys, a note). One git walk, and only when an intent exists; unreadable evidence
+/// grants nothing and is said.
 #[allow(clippy::type_complexity)]
 fn urgency(host: &mut dyn Host, s: &ReleaseFollowerSettings, state: &FollowState, live: &str, settled: &str, tip: &str, now: u64)
     -> Result<(String, Option<Urgency>, Option<crate::follow::BreakGlassLedgerEntry>, String), String> {
     let (intent, mut note) = match open_intent(s, now) { Ok(i) => (i, String::new()), Err(e) => (None, format!("; {e}")) };
-    let lands = pushed_lands(&s.land_runs, &s.now_priorities).unwrap_or_else(|e| { note.push_str(&format!("; {e}")); Vec::new() });
-    // The destination a land must have pushed to: this repository's origin, the remote every tick fetches main from (read
-    // only when a typed priority land exists). Resolved the way the tick fetches origin (same process, same git config) and
-    // the way scripts/land resolves its remote (`git ls-remote --get-url`), then compared as a repo_id on both sides.
-    let origin = if lands.is_empty() { String::new() } else {
-        repo_id(&ok(host, &["git", "-C", &s.repo.display().to_string(), "ls-remote", "--get-url", "origin"], &s.repo)?)
-    };
-    let heads: std::collections::BTreeMap<String, String> = lands.into_iter().filter(|(repo, _, _)| same_repo(&repo_id(repo), &origin)).map(|(_, sha, p)| (sha, p)).collect();
-    if intent.is_none() && heads.is_empty() { return Ok((settled.to_owned(), None, None, note)); }
+    let Some(i) = intent else { return Ok((settled.to_owned(), None, None, note)) };
     let range = git(host, &s.repo, &["rev-list", "--first-parent", &format!("{live}..{tip}")])?;
     let range: Vec<&str> = range.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    if let Some(i) = intent {
-        if range.contains(&i.sha.as_str()) && !state.tried.contains(&i.sha) {
-            let sha = i.sha.clone();
-            return Ok((sha, Some(Urgency::BreakGlass { actor: i.actor.clone() }), Some(i), note));
-        }
-        note.push_str(&format!("; the break-glass intent for {} is not on main's first-parent line ahead of live, or was tried: not deployed", short(&i.sha)));
+    if range.contains(&i.sha.as_str()) && !state.tried.contains(&i.sha) {
+        let sha = i.sha.clone();
+        return Ok((sha, Some(Urgency::BreakGlass { actor: i.actor.clone() }), Some(i), note));
     }
-    // `range` runs newest first: the first priority land is the newest, and the candidate moves up to it only when it is
-    // newer than the settled pick (an older one is already inside live..settled, which then ships at once).
-    let Some((at, head)) = range.iter().enumerate().find(|(_, c)| heads.contains_key(**c) && !state.tried.contains(**c)) else {
-        return Ok((settled.to_owned(), None, None, note));
-    };
-    let urgent = Urgency::Land { priority: heads[*head].clone(), head: (*head).to_owned() };
-    let candidate = match range.iter().position(|c| *c == settled) { Some(si) if si < at => settled.to_owned(), _ => (*head).to_owned() };
-    Ok((candidate, Some(urgent), None, note))
+    note.push_str(&format!("; the break-glass intent for {} is not on main's first-parent line ahead of live, or was tried: not deployed", short(&i.sha)));
+    Ok((settled.to_owned(), None, None, note))
 }
 
 fn newer_intent(host: &mut dyn Host, s: &ReleaseFollowerSettings, sha: &str, clock: &TickClock) -> Option<String> {
@@ -1193,6 +1317,7 @@ fn tick_units(release_dir: &Path, base: &str, verb: &str, timeout: u64) -> (Stri
     (service, timer)
 }
 
+// writes: ~/.config/systemd/user; shipped release.follow.enabled
 fn write_units(s: &ReleaseFollowerSettings, rel: &Path) -> Result<(), String> {
     // The tick always passes the fleet global in hook_homes, even when route timer ownership is off.
     // Only the follower gets the build/deploy budget; lag must still page during a long build.
@@ -1222,7 +1347,7 @@ fn command_result(words: &[&str], (code, out): (i32, String)) -> Result<String, 
     if code == 0 { Ok(out) } else { Err(format!("{} exit {code}: {}", words.join(" "), out.trim().chars().rev().take(400).collect::<String>().chars().rev().collect::<String>())) }
 }
 
-/// Retry a timeout once, before deciding from main. Only the command, exit code and classified
+/// Ask once more after a timeout, or when another fetch beat this one to the ref, before deciding from main. Only the command, exit code and classified
 /// failure go to the pager: the local diagnostic can include a private remote URL.
 fn fetch_main(host: &mut dyn Host, repo: &Path, fact: &mut FollowFact) -> Result<(), String> {
     let path = repo.display().to_string();
@@ -1233,18 +1358,19 @@ fn fetch_main(host: &mut dyn Host, repo: &Path, fact: &mut FollowFact) -> Result
         code == -2 || lower.contains("timed out") || lower.contains("timeout")
     };
     let (mut code, mut output) = host.run(&args, repo);
+    let beaten = code != 0 && (output.contains("incorrect old value provided") || output.contains("cannot lock ref"));
     let retry = code != 0 && timed_out(code, &output);
-    if retry { (code, output) = host.run(&args, repo); }
+    if retry || beaten { (code, output) = host.run(&args, repo); }
     if code != 0 {
         let failure = if timed_out(code, &output) { "timed out" } else { "failed" };
-        let again = if retry { " after one timeout retry" } else { "" };
+        let again = if retry { " after one timeout retry" } else if beaten { " after another fetch beat it to the ref once" } else { "" };
         *fact = FollowFact::Other { name: "error".into(), why: Some(format!(
             "git fetch -q origin main exit {code}: {failure}{again}; lag uses cached origin/main")) };
     }
     command_result(&fetch, (code, output)).map(|_| ())
 }
 
-fn git(host: &mut dyn Host, repo: &Path, words: &[&str]) -> Result<String, String> {
+pub(crate) fn git(host: &mut dyn Host, repo: &Path, words: &[&str]) -> Result<String, String> {
     let mut all = vec!["env", "GIT_CONFIG_GLOBAL=/dev/null", "git", "-C"];
     let r = repo.display().to_string();
     all.push(&r);
@@ -1257,11 +1383,26 @@ fn unit_prop(host: &mut dyn Host, unit: &str, prop: &str, cwd: &Path) -> String 
 }
 
 impl FollowState {
-    /// When the watch that passed on `live` since its last flip was armed: None when no watch on it has passed since.
-    fn passed_watch_on(&self, live: &str) -> Option<u64> {
-        self.watch_ends.last()
-            .filter(|e| e.sha == live && e.outcome == release_follow_watch::WatchOutcome::Passed && self.last_flip_at.is_none_or(|f| e.ended_at >= f))
-            .map(|e| e.armed_at)
+    /// The pre-flip reading a flip away from `live` at `now` is judged against: `fresh`, live's own, when live passed its
+    /// watch, else the one the last passed release left. A release cut short vouches for nothing: read as the measure, a series
+    /// of them took a slow drift step by step. A day old, or with none on record, the fresh reading starts the record anew.
+    /// -> the reading, and a note when it is not live's own.
+    fn judged_from(&mut self, live: &str, fresh: Option<Baseline>, now: u64) -> (Option<Baseline>, String) {
+        let passed = self.watch.as_ref().is_none_or(|w| w.sha != live)
+            && self.watch_ends.iter().rev().find(|e| e.sha == live).is_some_and(|e| e.outcome == WatchOutcome::Passed);
+        if let Some((at, kept)) = self.passed_baseline.as_ref().filter(|(at, _)| !passed && at.saturating_add(release_follow_watch::READING_KEPT_S) > now) {
+            return (Some(kept.clone()), format!("; {} passed no watch, so the pre-flip reading is the one from {} s ago", short(live), now.saturating_sub(*at)));
+        }
+        if let Some(b) = &fresh { self.passed_baseline = Some((now, b.clone())); }
+        (fresh, String::new())
+    }
+
+    /// A clock that stepped back leaves stamps in the future, and every wait counted from one lasted until the clock
+    /// reached it again. A wait is counted from now at the latest.
+    fn no_stamp_after(&mut self, now: u64) {
+        for at in [self.last_flip_at.as_mut(), self.setback.as_mut().map(|b| &mut b.at), self.watch.as_mut().map(|w| &mut w.armed_at)].into_iter().flatten() {
+            *at = (*at).min(now);
+        }
     }
 }
 
@@ -1281,6 +1422,7 @@ fn save_state(path: &Path, state: &FollowState) -> Result<(), String> {
     save_json(path, state)
 }
 
+// writes: fleet's own
 fn save_json(path: &Path, state: &impl Serialize) -> Result<(), String> {
     let body = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
     fleetd_infra::fs::replace_atomic(path, &body, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| format!("write {}: {e}", path.display()))
@@ -1297,16 +1439,85 @@ fn pending_activation(s: &ReleaseFollowerSettings) -> Result<Option<Activation>,
     }
 }
 
+/// The release a front's executable (`releases/<sha>/bin/fleetd`) belongs to.
+fn release_of(exe: &Path) -> Option<&str> {
+    exe.ancestors().nth(2)?.file_name()?.to_str().filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn release_bin(s: &ReleaseFollowerSettings, sha: &str) -> PathBuf {
     s.estate_root.join("releases").join(sha).join("bin/fleetd")
 }
 
 fn require_drained(host: &mut dyn Host, front: &FrontIdentity) -> Result<(), String> {
+    if front.is_nobody() { return Ok(()); }
     if host.front_gone(front.pid, front.start_ticks, &front.boot_id)? { return Ok(()); }
     Err(format!("the previous front pid {} has not drained", front.pid))
 }
 
-fn rollback_prepared(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, a: &Activation) -> Result<(), String> {
+/// The accept gate a reloading front opens beside its socket and removes when the handover ends either way (fleetd-front
+/// handover.rs `GATE_SOCK`), under the front's state root.
+const FRONT_GATE_REL: &str = "run/gate.sock";
+
+/// Seconds a rollback's front-swap waits for the previous release to serve: the candidate still serves meanwhile.
+const ROLLBACK_SWAP_WAIT_S: &str = "60";
+
+/// The front that serves now, when it is ready, runs the recorded previous image, and is the pre-flip process or one that
+/// started after that process drained.
+fn previous_serves(s: &ReleaseFollowerSettings, host: &mut dyn Host, a: &Activation, exe: &Path) -> Option<FrontIdentity> {
+    if serves(host, s, &a.from, &s.repo) != Ok(true) { return None; }
+    let serving = sample_front(host, s, exe, &s.repo).ok()?;
+    let previous = host.running_image(serving.pid).is_ok_and(|image| image == a.prior_image) && (serving.pid == a.before.pid && serving.start_ticks == a.before.start_ticks || require_drained(host, &a.before).is_ok());
+    previous.then_some(serving)
+}
+
+/// Whether the unit manager's loaded `ExecStart` for `unit` names `exe` (exact argv word, with or without an
+/// `/usr/bin/env` wrapper). Systemd's `NeedDaemonReload` checks `st_mtim > dropin_mtime` (`unit.c`), so a put-back
+/// that moves an older mtime back (e.g. `front-swap`'s `cp -p` + `mv -f`) without completing `daemon-reload` reports
+/// `NeedDaemonReload=no` while the manager still holds the candidate's `ExecStart`.
+fn unit_exec_has(host: &mut dyn Host, unit: &str, exe: &Path, cwd: &Path) -> bool {
+    let exe = exe.to_string_lossy();
+    unit_prop(host, unit, "ExecStart", cwd)
+        .split_whitespace()
+        .any(|w| w == exe.as_ref() || w.strip_prefix("argv[]=") == Some(exe.as_ref()))
+}
+
+/// Seconds a rejected candidate that no longer serves is given to leave (its stop budget and exit tail, twice over).
+const CANDIDATE_DRAIN_S: u32 = 15;
+
+/// Whether no process of the front's unit runs the rejected candidate any more. Read from the unit's cgroup: a tick that
+/// died after the candidate gave the socket back left no record of its pid. What does not read is no proof.
+fn candidate_left(s: &ReleaseFollowerSettings, host: &mut dyn Host, a: &Activation) -> Result<bool, String> {
+    let group = unit_prop(host, &s.front_unit, "ControlGroup", &s.repo);
+    if !group.starts_with('/') { return Err(format!("{}'s cgroup did not read: {group:?}", s.front_unit)); }
+    let candidate = release_bin(s, &a.to);
+    let pids = ok(host, &["cat", &format!("/sys/fs/cgroup{group}/cgroup.procs")], &s.repo)?;
+    Ok(!pids.split_whitespace().filter_map(|p| p.parse().ok()).any(|pid| host.exe_of(pid).is_some_and(|exe| same_file(&exe, &candidate))))
+}
+
+/// Restart the front's unit. A unit that gave up starting (its start limit) refuses even a restart until it is reset.
+fn restart_front(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, cwd: &Path) -> Result<String, String> {
+    if let Err(e) = fenced(host, lock, &["systemctl", "--user", "reset-failed", "--", &s.front_unit], cwd) { eprintln!("release follow: {e}"); }
+    fenced(host, lock, &["systemctl", "--user", "restart", "--", &s.front_unit], cwd)
+}
+
+/// The way back when no front answers: there is no socket to hand over, and scripts/front-swap refuses a unit with no main
+/// process. The unit's own drop-in takes the release's binary in the place of the one before it, and the unit is
+/// restarted. [`rollback_prepared`] undoes it.
+// writes: ~/.config/systemd/user; shipped release.follow.enabled
+fn cold_start(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, a: &Activation, cwd: &Path) -> Result<String, String> {
+    let drop = front_drop_in_path(s);
+    let prior = std::str::from_utf8(&a.prior_drop_in).map_err(|e| format!("{}: {e}", drop.display()))?;
+    let (from, to) = (release_bin(s, &a.from).display().to_string(), release_bin(s, &a.to).display().to_string());
+    if !prior.contains(&from) { return Err(format!("{} does not name {from}", drop.display())); }
+    fleetd_infra::fs::replace_atomic(&drop, prior.replace(&from, &to).as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: a.prior_drop_in_mode })
+        .map_err(|e| format!("{}: {e}", drop.display()))?;
+    fenced(host, lock, &["systemctl", "--user", "daemon-reload"], cwd)?;
+    restart_front(s, host, lock, cwd)
+}
+
+/// Put the front back on the release before the flip. -> the front that serves it, or nobody when none did before.
+// writes: ~/.config/systemd/user; shipped release.follow.enabled
+fn rollback_prepared(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, a: &Activation) -> Result<FrontIdentity, String> {
     let cwd = &s.repo;
     let exe = release_bin(s, &a.from);
     let drop = front_drop_in_path(s);
@@ -1319,36 +1530,156 @@ fn rollback_prepared(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &In
             return Err(format!("{} was changed outside the pending activation", drop.display()));
         }
     }
+    let mut restored = false;
     if current != a.prior_drop_in || metadata.permissions().mode() & 0o777 != a.prior_drop_in_mode {
         fleetd_infra::fs::replace_atomic(&drop, &a.prior_drop_in, fleetd_infra::fs::ReplaceOptions { mode: a.prior_drop_in_mode })
             .map_err(|e| format!("restore {}: {e}", drop.display()))?;
+        restored = true;
     }
     // Put the configuration back independently of whether the previous image is still safe to start.
     if fleetd_infra::crypto::sha256_file(&exe).map_err(|e| format!("{}: {e}", exe.display()))? != a.prior_image {
         return Err(format!("{} no longer holds the previous running image; drop-in restored but manager not reloaded", exe.display()));
     }
-    // Even already-restored bytes need a manager reload: the previous tick may have died after the rename.
-    fenced(host, lock, &["systemctl", "--user", "daemon-reload"], cwd)?;
-    // A reload already delivered to the front can still be building a candidate while the old PID is ready.
-    // Restart with group-wide retirement, never a second HUP on that uncertain process. Refuse a unit that cannot drain it.
+    // Restored bytes always need a manager reload, and so does a manager whose loaded ExecStart does not name the
+    // previous release (NeedDaemonReload only checks st_mtim > dropin_mtime, so an older mtime put back before
+    // daemon-reload reports "no" while the manager still holds the candidate). A manager that already read this drop-in
+    // needs none (one takes seconds here, in which no call gets its scope).
+    if restored || unit_prop(host, &s.front_unit, "NeedDaemonReload", cwd) != "no" || !unit_exec_has(host, &s.front_unit, &exe, cwd) {
+        fenced(host, lock, &["systemctl", "--user", "daemon-reload"], cwd)?;
+    }
+    // While a handover's gate stands beside the socket, a reload already delivered can still be building a candidate, so
+    // the ready process is uncertain. With none open: a ready front of the previous image is the restored front
+    // (front-swap put it back, or the front never left), and only the record is left to settle.
+    let handover_open = s.front_state_root.join(FRONT_GATE_REL).exists();
+    if let Some(serving) = (!handover_open).then(|| previous_serves(s, host, a, &exe)).flatten() {
+        for _ in 0..CANDIDATE_DRAIN_S {
+            if candidate_left(s, host, a)? { return Ok(serving); }
+            host.sleep(1);
+        }
+        eprintln!("release follow: {} serves the previous release, and the rejected candidate still runs in it; it is restarted", s.front_unit);
+    }
+    // A ready candidate gives the socket back the way it took it, with no gap. One that does not (or has not drained
+    // after handing the socket back) is restarted below.
+    if !handover_open && serves(host, s, &a.to, cwd) == Ok(true) {
+        if let Ok(candidate) = sample_front(host, s, &release_bin(s, &a.to), cwd) {
+            let swap = fenced(host, lock, &["sh", "scripts/front-swap", "--unit", &s.front_unit, "--state-root", &s.front_state_root.display().to_string(),
+                "--wait", ROLLBACK_SWAP_WAIT_S, &exe.display().to_string()], cwd);
+            if fleetd_infra::fs::read_regular(&drop).ok().as_ref() != Some(&a.prior_drop_in) {
+                fleetd_infra::fs::replace_atomic(&drop, &a.prior_drop_in, fleetd_infra::fs::ReplaceOptions { mode: a.prior_drop_in_mode })
+                    .map_err(|e| format!("restore {}: {e}", drop.display()))?;
+                fenced(host, lock, &["systemctl", "--user", "daemon-reload"], cwd)?;
+            }
+            if let Some(serving) = previous_serves(s, host, a, &exe) {
+                if require_drained(host, &candidate).is_ok() { return Ok(serving); }
+            }
+            if let Err(e) = swap { eprintln!("release follow: the candidate did not hand the socket back ({e}); {} is restarted", s.front_unit); }
+        }
+    }
+    // Restart with group-wide retirement, never a second HUP on an uncertain process. Refuse a unit that cannot drain it.
     if unit_prop(host, &s.front_unit, "KillMode", cwd) != "control-group" {
         return Err("cannot recover an uncertain handover without KillMode=control-group".to_owned());
     }
-    fenced(host, lock, &["systemctl", "--user", "restart", "--", &s.front_unit], cwd)?;
-    let serving = sample_front(host, s, &exe, cwd)?;
+    let serving = match restart_front(s, host, lock, cwd).and_then(|_| sample_front(host, s, &exe, cwd)) {
+        Ok(serving) => serving,
+        // The release before was down before the flip: its configuration is back, and waiting for it to serve would hold
+        // every later cure behind this put-back.
+        Err(e) if a.before.is_nobody() => {
+            eprintln!("release follow: {} is back in {} and does not serve, as before the flip: {e}", short(&a.from), s.front_unit);
+            return Ok(FrontIdentity::nobody());
+        }
+        Err(e) => return Err(e),
+    };
     require_drained(host, &a.before)?;
     if host.running_image(serving.pid)? != a.prior_image || fleetd_infra::fs::read_regular(&drop).ok().as_ref() != Some(&a.prior_drop_in) {
         return Err("restored front or drop-in does not match the recorded preimage".to_owned());
     }
-    Ok(())
+    Ok(serving)
 }
 
-fn resolve_pending(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, a: &Activation, now: u64) -> Result<String, String> {
+/// Take a breached release back, once the front's drop-in names the relief release: the way out is forward, since undoing
+/// the flip would serve the breached release again. The relief release served before, and until it is linked the front and
+/// everything that reads live run two releases: it is certified at once, and a red answer (the breached release's load
+/// still drains) is asked again inside release.follow.canary_s. A handover left open, a front that does not serve the relief
+/// release and a breached process that does not drain are all settled by one restart onto it.
+/// -> the ready front and the seconds its probe waited, or why the relief release cannot be kept (the flip is undone then,
+/// so that a front serves).
+fn finish_revert(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, a: &Activation) -> Result<(FrontIdentity, u64), String> {
+    let (cwd, exe) = (&s.repo, release_bin(s, &a.to));
+    let gate = s.front_state_root.join(FRONT_GATE_REL);
+    // A tick that died before its swap: the breach still stands, and nothing judges it once this activation is closed.
+    if front_live_sha(s)? == a.from && !gate.exists() {
+        let swap = if a.before.is_nobody() { cold_start(s, host, lock, a, cwd) } else {
+            fenced(host, lock, &["sh", "scripts/front-swap", "--unit", &s.front_unit, "--state-root", &s.front_state_root.display().to_string(), &exe.display().to_string()], cwd)
+        };
+        if let Err(e) = swap { eprintln!("release follow: the swap back to {} said {e}; the serving front judges it", short(&a.to)); }
+    }
+    if front_live_sha(s)? != a.to { return Err("the front does not flip to it".to_owned()); }
+    let settled = (0..CANDIDATE_DRAIN_S).any(|_| {
+        let over = !gate.exists() && serves(host, s, &a.to, cwd) == Ok(true) && require_drained(host, &a.before).is_ok();
+        if !over { host.sleep(1); }
+        over
+    });
+    if !settled {
+        if unit_prop(host, &s.front_unit, "KillMode", cwd) != "control-group" {
+            return Err("an uncertain handover is not restarted without KillMode=control-group".to_owned());
+        }
+        fenced(host, lock, &["systemctl", "--user", "daemon-reload"], cwd)?;
+        restart_front(s, host, lock, cwd)?;
+    }
+    let serving = sample_front(host, s, &exe, cwd)?;
+    require_drained(host, &a.before)?;
+    let (rel, mut sat, mut asked) = (s.estate_root.join("releases").join(&a.to), 0, 0);
+    // A relief front the manager has had to start again may be in a crash loop, and nothing watches it once it is linked: it
+    // sits out the canary as the same process first. (A restart by hand sets the manager's count back to zero.)
+    let started_before = if settled { a.before.restarts } else { 0 };
+    if serving.restarts > started_before {
+        host.sleep(s.canary_s);
+        sat = s.canary_s;
+    }
+    while let Err(e) = certify_release(host, &rel, &s.hub_bin_names, &s.hook_sock) {
+        if asked >= s.canary_s { return Err(format!("release not certified: {e}")); }
+        let step = REVERT_PROBE_S.min(s.canary_s - asked);
+        host.sleep(step);
+        asked += step;
+    }
+    if sample_front(host, s, &exe, cwd)? != serving || front_live_sha(s)? != a.to {
+        return Err("the ready process or configured release changed while it was certified".to_owned());
+    }
+    Ok((serving, sat + asked))
+}
+
+/// Settle the activation a tick that died left open.
+fn recover_pending(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, a: &mut Activation, now: u64, clock: &TickClock) -> Result<String, String> {
+    let mut undone = String::new();
+    if a.reverts_breached_release && matches!(a.phase, ActivationPhase::Prepared) {
+        match finish_revert(s, host, lock, a) {
+            Ok((ready, _)) => {
+                a.phase = ActivationPhase::Committing { ready };
+                save_json(&activation_path(s), a)?;
+            }
+            Err(why) => undone = format!("; the revert could not be finished: {why}"),
+        }
+    }
+    resolve_pending(s, host, lock, state, a, now, clock).map(|l| format!("{l}{undone}")).map_err(|l| format!("{l}{undone}"))
+}
+
+fn resolve_pending(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, a: &Activation, now: u64, clock: &TickClock) -> Result<String, String> {
     let line = match &a.phase {
         ActivationPhase::Prepared => {
-            rollback_prepared(s, host, lock, a).map_err(|e| format!("activation {} still needs rollback: {e}", short(&a.to)))?;
+            let prior = rollback_prepared(s, host, lock, a).map_err(|e| format!("activation {} still needs rollback: {e}", short(&a.to)))?;
             state.tried.insert(if a.reverts_breached_release { a.from.clone() } else { a.to.clone() });
-            format!("recovered: rolled back {} to {}", short(&a.to), short(&a.from))
+            // A relief release that did not hold leaves the breached one serving: the way forward is not made to wait.
+            let (to, from) = (short(&a.to), short(&a.from));
+            let serves = if prior.is_nobody() { "does not serve either" } else { "serves" };
+            if a.reverts_breached_release {
+                end_breached_watch(state, &a.from, now);
+                owe_page(state, revert_failed_key(&a.from), format!("the flip back to {to} did not hold; {from}, which breached its watch, {serves}"), now);
+            } else {
+                note_setback(state, clock.now());
+                owe_page(state, format!("release-setback/{to}-rolled-back"), format!("release {to} did not pass its flip and was rolled back; {from} serves again"), now);
+            }
+            let note = journal_flip(s, a, FlipStep::PutBack(&prior), clock.now());
+            format!("recovered: rolled back {} to {}{note}", short(&a.to), short(&a.from))
         }
         ActivationPhase::Committing { ready } => {
             let exe = release_bin(s, &a.to);
@@ -1369,7 +1700,11 @@ fn resolve_pending(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &Inhe
                 return Err("the candidate's process or drop-in changed during finalization; the activation is still pending".to_owned());
             }
             serving = certified;
-            let note = complete_green(s, host, lock, state, a, rel, &s.repo, now)?;
+            let note = complete_green(s, host, lock, state, a, rel, &s.repo, now, clock)?;
+            if a.reverts_breached_release {
+                let (to, from) = (short(&a.to), short(&a.from));
+                owe_page(state, format!("release-setback/{from}-reverted"), format!("release {from} breached its watch and was taken back; {to} serves again"), now);
+            }
             return Ok(format!("followed: {} -> {}, canary green, pid {}{note}", short(&a.from), short(&a.to), serving.pid));
         }
     };
@@ -1378,12 +1713,24 @@ fn resolve_pending(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &Inhe
     Ok(line)
 }
 
+fn revert_failed_key(breached: &str) -> String { format!("release-setback/{}-revert-failed", short(breached)) }
+
+const ACTIVATION_KEY: &str = "release-activation/";
+
+/// The page an activation that is still open owes: one key and one text, whichever clock sends it.
+fn activation_page(a: &Activation) -> (String, String) {
+    let (to, from) = (short(&a.to), short(&a.from));
+    (format!("{ACTIVATION_KEY}{to}-{}", a.at),
+     format!("the flip {from} -> {to} is not settled: the front, live and the units can name two releases, and no release is followed until it settles. Read `fab release follow status` and the follower's journal"))
+}
+
 /// What a hold owes when main's tip is past the candidate: the tip, how many commits it runs ahead, and when the oldest
 /// of them (the next candidate) has sat `release.follow.quiet_s`. Empty when the candidate is the tip.
-/// -> the note, and the seconds until that next commit settles (None when the candidate is the tip).
-fn quiet_wait(host: &mut dyn Host, s: &ReleaseFollowerSettings, candidate: &str, tip: &str, now: u64) -> Result<(String, Option<u64>), String> {
+/// -> the note, and the seconds until that next commit settles (None when the candidate is the tip, or is built already).
+fn quiet_wait(host: &mut dyn Host, s: &ReleaseFollowerSettings, candidate: &str, tip: &str, built: bool, now: u64) -> Result<(String, Option<u64>), String> {
     if candidate == tip { return Ok((String::new(), None)); }
     let ahead = git(host, &s.repo, &["rev-list", "--count", &format!("{candidate}..{tip}")])?;
+    if built { return Ok((format!("; main tip {} is {ahead} ahead of the candidate, whose build is kept: they ride the next release", short(tip)), None)); }
     let next = git(host, &s.repo, &["rev-list", "--first-parent", "--reverse", &format!("{candidate}..{tip}")])?;
     let next = next.lines().next().unwrap_or(tip).to_owned();
     let next_at: u64 = git(host, &s.repo, &["log", "-1", "--format=%ct", &next])?.parse().map_err(|e| format!("commit time: {e}"))?;
@@ -1401,49 +1748,79 @@ fn lock_held(e: &std::io::Error) -> String {
     }
 }
 
+/// The live process holding follow.lock: its pid, how long it has run, and the step follow-state.json last recorded. None
+/// when the lock is free, or the process that took it is gone (a child that kept the descriptor is no follower).
+fn lock_holder_words(s: &ReleaseFollowerSettings) -> Option<String> {
+    let pid = fleetd_infra::fs::flock_holder(&s.estate_root.join("follow.lock"))?;
+    // /proc counts start times in hundredths of a second (USER_HZ).
+    let started = u64::try_from(fleetd_infra::proc::process_starttime(pid)?).ok()? / 100;
+    // fail-open-allow: an unread uptime names no holder, so the silence pages as it did with a free lock
+    let up = std::fs::read_to_string("/proc/uptime").ok()?.split(['.', ' ']).next()?.parse::<u64>().ok()?;
+    let last = load_state(&s.estate_root.join("follow-state.json")).ok().and_then(|state| state.last);
+    let step = last.map(|l| {
+        let sha = l["candidate"].as_str().or_else(|| l["live"].as_str()).unwrap_or("unknown");
+        format!(", last record: {} of {} at {}", l["action"].as_str().unwrap_or("unknown"), short(sha), l["at"])
+    }).unwrap_or_default();
+    Some(format!("follow.lock is held by pid {pid}, up {} s{step}", up.saturating_sub(started)))
+}
+
 pub fn run_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64) -> Result<String, String> {
     guard_estate(&s.estate_root)?;
     let lock = match InheritedLock::try_exclusive(&s.estate_root.join("follow.lock")) {
         Ok(g) => g,
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(format!("hold: {}", lock_held(&e))),
+        // The holder owns follow-state.json: this tick writes nothing, and the lag timer reads the lock's holder itself.
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(format!("hold: {}{}", lock_held(&e), lock_holder_words(s).map(|w| format!("; {w}")).unwrap_or_default())),
         Err(e) => return Err(format!("follow.lock: {e}")),
     };
     let state_path = s.estate_root.join("follow-state.json");
     let mut state = load_state(&state_path)?;
-    if let Some(pending) = pending_activation(s)? {
-        return resolve_pending(s, host, &lock, &mut state, &pending, now);
-    }
-    let mut fact = FollowFact::Other { name: "error".to_owned(), why: Some("could not determine the next release".to_owned()) };
+    state.no_stamp_after(now);
     let tick_clock = match host.elapsed_clock() {
         Some(extra) => TickClock::new_with(now, Some(extra)),
         None => TickClock::new(now),
     };
-    // Only this invocation can earn a repin hold. Two ticks can start in the same wall second;
-    // the persisted last forward pick is historical evidence, not this tick's decision.
-    // A cure this tick saw (a p0 land in the range, a break-glass intent) drops a repin wait that stands from earlier ticks.
-    let (mut ordinary_pick, mut urgent_seen) = (None, false);
-    let line = tick(s, host, &lock, &mut state, &state_path, &tick_clock, &mut fact, &mut ordinary_pick, &mut urgent_seen);
-    let mut note = release_lag(s, host, &mut state, fact, now);
-    // Last, on the release live now: the front is judged before its lander drives a land. A rollback still owed goes first.
-    if let (Ok(None), Ok(live)) = (pending_activation(s), front_live_sha(s)) {
-        let mut repin = std::mem::take(&mut state.land_repin);
-        let ordinary_at = ordinary_pick.filter(|(sha, _)| sha == &live).map(|(_, at)| at);
-        let word = release_follow_repin::RepinTick { now: ordinary_at.unwrap_or_else(|| tick_clock.now()), ordinary: ordinary_at.is_some(), urgent: urgent_seen };
-        note.push_str(&release_follow_repin::converge(s, host, &mut repin, &live, word, &mut |r| {
-            state.land_repin = r.clone();
-            save_state(&state_path, &state)
-        }));
-        state.land_repin = repin;
-        // Then the live release's revert rehearsal: started, never waited on; its row is the live revert proof.
-        let mut rehearsal = std::mem::take(&mut state.revert_rehearsal);
-        note.push_str(&release_follow_rehearse::converge(s, host, &mut rehearsal, &live, tick_clock.now(), &mut |r| {
-            state.revert_rehearsal = r.clone();
-            save_state(&state_path, &state)
-        }));
-        state.revert_rehearsal = rehearsal;
+    if let Some(mut pending) = pending_activation(s)? {
+        let line = recover_pending(s, host, &lock, &mut state, &mut pending, now, &tick_clock);
+        if line.is_err() { let (key, body) = activation_page(&pending); owe_standing(&mut state, key, body, now); }
+        return end_tick(s, host, &mut state, &state_path, line, String::new(), None);
     }
-    let saved = save_state(&state_path, &state);
-    drop(lock);
+    standing_ended(&mut state, ACTIVATION_KEY);
+    let held = named_jobs(&state);
+    let mut fact = FollowFact::Other { name: "error".to_owned(), why: Some("could not determine the next release".to_owned()) };
+    let line = tick(s, host, &lock, &mut state, &state_path, &tick_clock, &mut fact);
+    let mut note = release_lag(s, host, &mut state, fact, now);
+    if let (Ok(None), Ok(live)) = (pending_activation(s), front_live_sha(s)) {
+        note.push_str(&crate::release_follow_cost::said(s, tick_clock.now()));
+        // And the live release's staging proof: one background run per promoted release, started, never waited on.
+        let mut proof = std::mem::take(&mut state.release_proof);
+        let state_dir = state_path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let (said, red) = release_follow_proof::converge(s, host, &mut proof, &state_dir, &live, tick_clock.now(), &mut |r| {
+            state.release_proof = r.clone();
+            save_state(&state_path, &state)
+        });
+        note.push_str(&said);
+        state.release_proof = proof;
+        if let Some((sha, body)) = red { owe_page(&mut state, format!("release-proof:{sha}"), body, now); }
+    }
+    end_tick(s, host, &mut state, &state_path, line, note, Some(held))
+}
+
+/// The builds `state` names: its build and its prebuild.
+fn named_jobs(state: &FollowState) -> BTreeSet<String> {
+    state.build_job.iter().chain(state.prebuild.iter().filter_map(|p| p.job.as_ref())).cloned().collect()
+}
+
+/// Every tick that held the lock ends here: the owed pages go out, what is still owed is remembered, and the line says both.
+/// `held`: the builds the state named as the tick began; None, for a tick that settled an activation, prunes no output.
+fn end_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, path: &Path, line: Result<String, String>, mut note: String, held: Option<BTreeSet<String>>) -> Result<String, String> {
+    note.push_str(&deliver_owed(s, host, state));
+    let saved = save_state(path, state);
+    // Last, and only on a record that stands: what the state named as the tick began or names now stays, and an activation
+    // still pending keeps everything.
+    if let Some(mut held) = held.filter(|_| s.enabled && saved.is_ok() && matches!(pending_activation(s), Ok(None))) {
+        held.extend(named_jobs(state));
+        note.push_str(&release_follow_outputs::prune(&s.outputs, &s.scratch, &held));
+    }
     let line = line.map(|l| format!("{l}{note}")).map_err(|l| format!("{l}{note}"));
     match saved { Ok(()) => line, Err(e) => Err(match line { Ok(l) | Err(l) => format!("{l}; {e}") }) }
 }
@@ -1473,29 +1850,29 @@ impl TickClock {
 /// The tick under the lock, with no pending activation. `fact` is what it ended on, in the release-lag page's words.
 #[allow(clippy::too_many_arguments)]
 fn tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, state_path: &Path,
-    tick_clock: &TickClock, fact: &mut FollowFact, ordinary_pick: &mut Option<(String, u64)>, urgent_seen: &mut bool) -> Result<String, String> {
+    tick_clock: &TickClock, fact: &mut FollowFact) -> Result<String, String> {
     let live = front_live_sha(s)?;
-    // One reading of the serving front per tick: the watch on the last green flip judges it first (a release that made the
-    // hub unusable goes back before anything else moves), and it opens the next flip's pre-flip baseline.
-    let reading = (s.watch.window_s > 0).then(|| front_sample(host, s, &s.scratch));
-    let unit_names = state.watch.as_ref().map(|w| w.units.clone()).unwrap_or_default();
-    // An empty list still says `sampled 0 units` (a RED line in the tick): the bar is armed and judging nothing.
-    let unit_read = (s.watch.window_s > 0 && s.watch.unit_cores_max > 0.0).then(|| {
-        if unit_names.is_empty() { Some(std::collections::BTreeMap::new()) } else { read_release_units(host, &unit_names, &s.scratch) }
-    }).flatten();
-    let (watch_note, reverted) = watch_tick(s, host, lock, state, &live, reading.clone(), unit_read.as_ref(), tick_clock);
-    if let Some(line) = reverted {
-        // A breach drops the build the watch started: its candidate goes back to being an ordinary pick.
-        state.prebuild = None;
-        state.wake_at = None;
-        *fact = follow_fact(&line, "revert", &live);
-        state.last = Some(serde_json::json!({"at": tick_clock.now(), "action": "revert", "live": live, "said": match &line { Ok(l) | Err(l) => l.clone() }}));
-        save_state(state_path, state)?;
-        return line;
-    }
+    // The watch on the last green flip judges the serving front first (a release that made the hub unusable goes back before
+    // anything else moves), and the reading opens the next flip's pre-flip baseline.
+    let (reading, watch_note, reverted) = judge_live(s, host, lock, state, &live, tick_clock, false);
+    if let Some(line) = reverted { return taken_back(state, state_path, fact, &live, tick_clock, line); }
     let opening = reading.and_then(Result::ok);
     let prior = std::mem::replace(&mut state.sample, opening.clone());
-    let reconcile_note = reconcile_live_link(host, s, &live).err().map(|e| format!("; {e}")).unwrap_or_default();
+    let reconcile_note = match reconcile_live_link(host, s, &live) {
+        // Healed: the same split is news again.
+        Ok(()) => {
+            standing_ended(state, SPLIT_KEY);
+            // A flip moves the hooks itself; this finds what it could not move, and a release another hand put live.
+            s.hook_homes.as_deref().map(|global| converge_hooks(host, lock, &s.estate_root.join("releases").join(&live), global, &s.estate_root)).unwrap_or_default()
+        }
+        Err(e) => {
+            let linked = std::fs::read_link(s.estate_root.join(LIVE_LINK)).ok()
+                .and_then(|p| p.file_name().map(|n| short(&n.to_string_lossy()).to_owned())).unwrap_or_else(|| "nothing".to_owned());
+            owe_standing(state, format!("{SPLIT_KEY}{}-{linked}-{}", short(&live), state.last_flip_at.unwrap_or_default()),
+                format!("the front runs {} and live names {linked}, and live cannot move: the units and seats that read live run another release than the front. Read `fab release follow status` and the follower's journal", short(&live)), tick_clock.now());
+            format!("; {e}")
+        }
+    };
     fetch_main(host, &s.repo, fact)?;
     // Every judgement past the fetch reads the clock as it is now, not as the tick's caller handed it.
     let now = tick_clock.now();
@@ -1503,46 +1880,31 @@ fn tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, 
     let quiet_before = format!("--before=@{}", now.saturating_sub(s.quiet_s));
     let settled = git(host, &s.repo, &["rev-list", "-1", "--first-parent", &quiet_before, "origin/main"])?;
     let settled = if settled.is_empty() { tip.clone() } else { settled };
-    // A cure moves the candidate past the quiet pick: an open break-glass intent, or the newest pushed p0 land.
+    // A cure moves the candidate past the quiet pick: an open break-glass intent.
     let (main, urgent, intent, urgency_note) = urgency(host, s, state, &live, &settled, &tip, now)?;
-    *urgent_seen = urgent.is_some();
-    // A prebuild is a cache, not release authority. An ancestor can have been reverted on the first-parent
-    // path. Even ancestry alone cannot prove its contents survived. Recheck the actual tip against quiet_s.
     let prior_prebuild = state.prebuild.clone();
-    let (main, prebuilt_note) = match &prior_prebuild {
-        Some(p) if urgent.is_none() && p.sha != tip => {
-            // Keep the record while it is also the quiet pick: dropping it on a quiet hold would let
-            // the next tick select the reverted SHA as an ordinary follow before the tip settles.
-            if state.watch.is_none() && p.sha != main { state.prebuild = None; }
-            (tip.clone(), format!("; skipped stale pre-build {} for main {}", short(&p.sha), short(&tip)))
-        }
-        Some(p) if urgent.is_none() && p.sha == tip && main != tip => {
-            // The current tip was already pre-built during the watch: keep tip as the candidate
-            // (still rechecked against carries_live and quiet_s below) instead of falling back to an older quiet pick.
-            (tip.clone(), String::new())
-        }
-        _ => (main, String::new()),
-    };
+    let (main, prebuilt_note) = if urgent.is_none() { ordinary_pick(s, host, state, &live, main, &tip)? } else { (main, String::new()) };
     // A first-parent walk can enter a side branch when a land merged main into its tip.
     // Check the final pick (including a cure or replayed pre-build) before any build or flip.
     // The watch's explicit recovery above is deliberately not a forward deployment.
-    let (main, ancestry_note) = if carries_live(host, &s.repo, &live, &main)? {
+    let (main, ancestry_note) = if main == live || carries_live(host, &s.repo, &live, &main)? {
         (main, String::new())
     } else {
         if main == tip || !carries_live(host, &s.repo, &live, &tip)? {
             return Err(format!("main {} does not contain live {}; refusing a rollback", short(&tip), short(&live)));
         }
-        state.prebuild.take_if(|p| p.sha == main);
         let note = format!("; skipped {} without live {}; using main {}", short(&main), short(&live), short(&tip));
         (tip.clone(), note)
     };
     let reconcile_note = format!("{urgency_note}{prebuilt_note}{ancestry_note}{reconcile_note}{watch_note}");
     let behind: u64 = git(host, &s.repo, &["rev-list", "--count", &format!("{live}..{main}")])?.parse().map_err(|e| format!("rev-list count: {e}"))?;
     let main_at: u64 = git(host, &s.repo, &["log", "-1", "--format=%ct", &main])?.parse().map_err(|e| format!("commit time: {e}"))?;
-    let (decision, clock) = match choose(&live, &main, behind, now.saturating_sub(main_at), now, state, s, urgent.as_ref()) {
-        // One release is judged at a time: an ordinary follow waits for the open watch; a cure does not. The current
-        // tip's build runs meanwhile as a cache, so the watch and the next build overlap.
-        (Decision::Follow { .. }, _) if urgent.is_none() && state.watch.is_some() => {
+    let chosen = choose(&live, &main, behind, now.saturating_sub(main_at), now, state, s, urgent.as_ref());
+    let (decision, clock) = match chosen {
+        // An ordinary follow waits until the live release stood its watch (release_follow_watch::holds) or the watch ended; a
+        // cure does not. The current tip's build runs meanwhile as a cache, so the watch and the next build overlap.
+        (Decision::Follow { .. }, _) if urgent.is_none() && watch_holds(s, state, now).is_some() => {
+            let why = watch_holds(s, state, now).unwrap_or_default();
             // watch_tick kept this live release's watch open. Its next judgement is one tick away, not the
             // whole window (which can exceed quiet_s and min_interval_s). Never extend the original deadline
             // or the failure threshold; a future arm is not evidence of a scheduled wait.
@@ -1550,12 +1912,11 @@ fn tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, 
                 .filter(|&elapsed| elapsed < s.watch.window_s)
                 .map_or(HoldClock::Unbounded, |elapsed| HoldClock::Left(TICK_S.min(s.watch.window_s - elapsed)));
             let built = prebuild(s, host, state, &live, &tip, &main, behind, now);
-            (Decision::Hold(format!("the watch on {} is open for release.follow.watch_s {} after its flip: one release is judged at a time{built}",
+            (Decision::Hold(format!("the watch on {} is open for release.follow.watch_s {} after its flip and holds the next version: {why}{built}",
                 short(&live), s.watch.window_s)), clock)
         }
-        // A build is only a cache, not a flip: while the watch holds the flip anyway, pre-build the current tip as
-        // soon as a tick sees it without waiting for quiet_s or min_interval_s (those still hold the flip itself);
-        // enabled, carries_live, tried and min_behind still gate the pre-build.
+        // While the watch holds the flip anyway, main's tip is built as soon as a tick sees it, without waiting for quiet_s
+        // or min_interval_s; enabled, carries_live, tried and min_behind still gate the pre-build.
         (Decision::Hold(why), clock) if urgent.is_none() && state.watch.is_some() && s.prebuild_during_watch => {
             let built = prebuild(s, host, state, &live, &tip, &main, behind, now);
             (Decision::Hold(format!("{why}{built}")), clock)
@@ -1570,25 +1931,20 @@ fn tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, 
         Decision::Hold(why) => {
             // The candidate is main's newest QUIET first-parent commit, not its tip: a hold must say how far the tip runs
             // ahead of it, or "behind 0" reads as a stale main.
-            let (waiting, settles_in) = quiet_wait(host, s, &main, &tip, now)?;
+            let (waiting, settles_in) = quiet_wait(host, s, &main, &tip, state.prebuild.as_ref().is_some_and(|p| p.sha == main), now)?;
             let left = match clock { HoldClock::Unbounded => None, HoldClock::Next => settles_in, HoldClock::Left(l) => Some(l) };
             let wake_note = schedule_hold_wake(s, host, state, &live, &tip, left, now);
-            // Any non-urgent hold (settled, quiet_s, min_interval_s, watch_s, quiet window) is ordinary for the live
-            // release; choose() checks live == main before urgency, so urgent.is_none() still gates break glass.
-            if urgent.is_none() {
-                *ordinary_pick = Some((live.clone(), now));
-            }
-            state.last = Some(serde_json::json!({"at": now, "action": "hold", "live": live, "main": main, "tip": tip, "behind": behind, "why": why}));
+            // A tick's record carries the clock it ends at: the silence alarm counts from it.
+            state.last = Some(serde_json::json!({"at": tick_clock.now(), "action": "hold", "live": live, "main": main, "tip": tip, "behind": behind, "why": why}));
             save_state(state_path, state)?;
             // Only the hold itself, never appended command diagnostics, goes into a page.
             let summary = why.split_once(';').map_or(why.as_str(), |(hold, _)| hold);
-            *fact = FollowFact::Wait { wait_left_s: left.map(|l| i64::try_from(l).unwrap_or(i64::MAX)), why: Some(summary.to_owned()) };
+            *fact = FollowFact::Wait { why: Some(summary.to_owned()) };
             return Ok(format!("hold: {why} (release {} behind {behind}){waiting}{wake_note}{reconcile_note}", short(&live)));
         }
     };
     // Record the choice before consuming the pre-build. A later hold replaces `last`, not this evidence.
     let trigger = match &urgent {
-        Some(Urgency::Land { priority, head }) => serde_json::json!({"kind": "land", "priority": priority, "head": head}),
         Some(Urgency::BreakGlass { actor }) => serde_json::json!({"kind": "break_glass", "actor": actor,
             "sha": intent.as_ref().map(|i| &i.sha), "at": intent.as_ref().map(|i| i.ts)}),
         None => serde_json::json!({"kind": "ordinary"}),
@@ -1599,11 +1955,8 @@ fn tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, 
         "prebuild_enabled": s.prebuild_during_watch, "build_min_cores": s.build_min_cores, "build_strict": s.build_strict,
         "build_priority": s.build_priority,
     }));
-    if urgent.is_none() {
-        *ordinary_pick = Some((sha.clone(), now));
-    }
     // A follow takes the pre-build out of the state, so a red build or canary on it never pins the follower to it.
-    // A cure (p0 land or break-glass) for another commit also drops and best-effort cancels any superseded watch
+    // A cure for another commit also drops and best-effort cancels any superseded watch
     // pre-build before starting the cure's build so it stops sharing Fab cores with the cure.
     let why = match state.prebuild.take_if(|p| p.sha == sha) {
         Some(p) => format!("{why}; pre-built during the watch on {} ({})", short(&p.watched), p.job.as_deref().unwrap_or("already staged")),
@@ -1619,8 +1972,18 @@ fn tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, 
         None => why,
     };
     let mut build_fact = None;
-    let flip = Flip::Follow { opening: opening.as_ref(), prior: prior.as_ref(), build_fact: &mut build_fact };
-    let line = follow(s, host, lock, state, &live, &sha, behind, now, tick_clock, flip)
+    // A break-glass deploy waits for nothing; the watch it cuts pages when it judged nothing (arm_watch).
+    let ordinary = urgent.is_none();
+    let judge_first = s.prebuild_during_watch && ordinary;
+    let mut breached = false;
+    let flip = Flip::Follow { opening: opening.as_ref(), prior: prior.as_ref(), build_fact: &mut build_fact, judge_first, ordinary, breached: &mut breached };
+    let line = follow(s, host, lock, state, &live, &sha, behind, now, tick_clock, flip);
+    // The live release breached before the flip. An intent stays open, as after a breach at the tick's start.
+    if breached { return taken_back(state, state_path, fact, &live, tick_clock, line); }
+    // The new front is read as soon as its start-up is over, not at the timer's next tick.
+    let line = line.map(|l| if state.watch.as_ref().is_some_and(|w| w.sha == sha) { format!("{l}{}", schedule_hold_wake(s, host, state, &sha, &tip, None, tick_clock.now())) } else { l });
+    tell_refused(state, &sha, &line, build_fact.as_ref(), tick_clock.now());
+    let line = line
         .map(|l| format!("{l}; {why}{reconcile_note}"))
         .map_err(|l| format!("{l}; {why}{reconcile_note}"));
     // The deploy's outcome row closes the intent it served (a yield leaves it open for the next tick).
@@ -1629,13 +1992,83 @@ fn tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, 
         None => line,
     };
     *fact = build_fact.unwrap_or_else(|| follow_fact(&line, "deploy", &sha));
-    state.last = Some(serde_json::json!({"at": now, "action": "follow", "live": live, "candidate": sha, "behind": behind, "said": match &line { Ok(l) => l.clone(), Err(e) => e.clone() }}));
+    state.last = Some(serde_json::json!({"at": tick_clock.now(), "action": "follow", "live": live, "candidate": sha, "behind": behind, "said": match &line { Ok(l) => l.clone(), Err(e) => e.clone() }}));
+    save_state(state_path, state)?;
+    line
+}
+
+/// One reading of the serving front, judged by the open watch. `again` is a second one in the same tick: a dark front is
+/// counted in ticks, so within one tick's time it does not count twice. -> the reading, a note, and the tick's whole answer
+/// when the live release breached.
+#[allow(clippy::type_complexity)]
+fn judge_live(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, live: &str, clock: &TickClock, again: bool) -> (Option<Result<Sample, NoSample>>, String, Option<Result<String, String>>) {
+    let reading = (s.watch.window_s > 0).then(|| front_sample(host, s, &s.scratch));
+    let mut cost_note = String::new();
+    // Whose calls they are, the process says: the drop-in and the live link each name another release while a flip is under way.
+    if let Some(Ok(r)) = &reading {
+        let grew = host.exe_of(r.pid).as_deref().and_then(release_of).and_then(|ran| state.kinds.read(ran, r, &s.watch));
+        if let Some(grew) = grew { cost_note = name_dearer(s, host, state, &grew, clock.now()); }
+    }
+    let dark = match &reading { Some(Ok(r)) => r.up_s.is_none(), Some(Err(NoSample::NoProcess(_))) => true, _ => false };
+    if let Some(w) = state.watch.as_mut().filter(|_| again && dark && clock.now().saturating_sub(clock.start()) < TICK_S) {
+        w.unanswered = w.unanswered.saturating_sub(1);
+    }
+    let unit_names = state.watch.as_ref().map(|w| w.units.clone()).unwrap_or_default();
+    // An empty list still says `sampled 0 units` (a RED line in the tick): the bar is armed and judging nothing.
+    let unit_read = (s.watch.window_s > 0 && (s.watch.unit_cores_max > 0.0 || s.watch.unit_crashes > 0)).then(|| {
+        if unit_names.is_empty() { Some(std::collections::BTreeMap::new()) } else { read_release_units(host, &unit_names, &s.scratch) }
+    }).flatten();
+    // A paused follower starts no front that somebody stopped.
+    let judged = reading.clone().map(|r| r.map_err(|e| if s.enabled { e } else { format!("{e}; release.follow.enabled is off").into() }));
+    let (note, reverted) = watch_tick(s, host, lock, state, live, judged, unit_read.as_ref(), clock);
+    (reading, format!("{note}{cost_note}"), reverted)
+}
+
+/// Why the open watch still holds an ordinary follow; None with no watch open, or once its release stood.
+fn watch_holds(s: &ReleaseFollowerSettings, state: &FollowState, now: u64) -> Option<String> {
+    let open = state.watch.as_ref()?;
+    release_follow_watch::holds(open, &s.watch, s.min_interval_s, now)
+        .or_else(|| release_follow_watch::whole_due(&state.watch_ends, open, &s.watch, now))
+}
+
+/// A version whose calls cost more is named to the land lead and stays; fab measures the two beside each other when it is asked to.
+fn name_dearer(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, d: &release_follow_watch::Dearer, now: u64) -> String {
+    let (sha, before) = (short(&d.sha), short(&d.before));
+    owe_page(state, format!("release-dearer/{sha}"), format!("Release {sha} costs more than {before}, the version before it: {}. It stays live: cost takes no release back. \
+        Read what it changed for that kind of call.", d.grew), now);
+    format!("; {sha} costs more than {before}: {}{}", d.grew, crate::release_follow_cost::start(s, host, &d.before, &d.sha, now))
+}
+
+const REFUSED_KEY: &str = "release-refused/";
+
+/// A release that a step refused (its checkout, its build, its staging, its canary) is paged at the first refusal with the
+/// refusing line, once a candidate, not when main has waited the lag page's bar out. A build whose answer is only missing is asked again.
+fn tell_refused(state: &mut FollowState, sha: &str, line: &Result<String, String>, build: Option<&FollowFact>, now: u64) {
+    let Err(said) = line else {
+        if line.as_ref().is_ok_and(|l| !l.starts_with("yield:")) { standing_ended(state, REFUSED_KEY); }
+        return;
+    };
+    if matches!(build, Some(FollowFact::Follow { result, .. }) if result != "failed") { return; }
+    let lines = || said.lines().map(str::trim).filter(|l| !l.is_empty());
+    let why = lines().find(|l| ["REFUSED", "refus", "did not apply", "rror:"].iter().any(|w| l.contains(w))).or_else(|| lines().next_back()).unwrap_or("it said nothing");
+    // The front's own last line, where a front that would not start left one (scripts/front-swap).
+    let why = said.find("the next front would not start: ").map_or(why, |at| said[at..].lines().next().unwrap_or(why));
+    owe_standing(state, format!("{REFUSED_KEY}{}", short(sha)), format!("release {} did not go live, a step refused it: {why:.400}. The follower tries again at every tick; nothing newer goes live before it does", short(sha)), now);
+}
+
+/// The tick ends on a breach of the live release. It drops the build the watch started: its candidate goes back to being an
+/// ordinary pick.
+fn taken_back(state: &mut FollowState, state_path: &Path, fact: &mut FollowFact, live: &str, clock: &TickClock, line: Result<String, String>) -> Result<String, String> {
+    state.prebuild = None;
+    state.wake_at = None;
+    *fact = follow_fact(&line, "revert", live);
+    state.last = Some(serde_json::json!({"at": clock.now(), "action": "revert", "live": live, "said": match &line { Ok(l) | Err(l) => l.clone() }}));
     save_state(state_path, state)?;
     line
 }
 
 /// Only exit 1 means a proven non-descendant. Missing history and command errors must hold the release.
-fn carries_live(host: &mut dyn Host, repo: &Path, live: &str, candidate: &str) -> Result<bool, String> {
+pub(crate) fn carries_live(host: &mut dyn Host, repo: &Path, live: &str, candidate: &str) -> Result<bool, String> {
     if !is_sha(live) || !is_sha(candidate) { return Err("cannot check release ancestry without full commit ids".into()); }
     if live == candidate { return Ok(true); }
     let args = argv(&["env", "GIT_CONFIG_GLOBAL=/dev/null", "git", "-C", &repo.display().to_string(), "merge-base", "--is-ancestor", live, candidate]);
@@ -1646,19 +2079,83 @@ fn carries_live(host: &mut dyn Host, repo: &Path, live: &str, candidate: &str) -
     }
 }
 
-/// While the watch holds an ordinary follow, the current main tip is built as a cache
-/// (release.follow.prebuild_during_watch): its release build is submitted detached under the key the follow's own
-/// build replays and never waited on, so the watch keeps its tick rhythm and the flip after it replays a finished job.
-/// Nothing is staged, swapped or linked: one release is still judged at a time. A build is only a cache, so it does
-/// not wait for `quiet_s` or `min_interval_s` — those still hold the flip itself. `enabled`, `carries_live`,
-/// `state.tried` and `min_behind` still gate the pre-build; when `origin/main` advances to a newer tip during the
-/// watch, the pre-build refreshes to that tip and cancels the superseded Fab job best-effort.
+/// The candidate of an ordinary follow. One build at a time, and it is finished: the head the watch pre-built stays
+/// the candidate however many commits land after it, for a main that moves every minute would throw away each build
+/// for the next. What the quiet time held off was a head main took back right after its land. So a head, built or
+/// quiet, that carries a commit main has reverted since is not taken, nor is one that was tried, is not on main
+/// between live and the tip, or whose build ended red. Then main's newest quiet commit is the candidate, and its
+/// tip where that one is spoiled too. -> the candidate, and the note for the tick's line.
+fn ordinary_pick(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, live: &str, settled: String, tip: &str) -> Result<(String, String), String> {
+    let mut note = String::new();
+    if let Some(p) = state.prebuild.clone() {
+        let spoiled = if state.tried.contains(&p.sha) { Some("it was tried and rolled back".to_owned()) }
+            else if p.sha == live || !carries_live(host, &s.repo, live, &p.sha)? || !carries_live(host, &s.repo, &p.sha, tip)? { Some("it is not between live and main".to_owned()) }
+            else if let Some(undone) = reverted_since(host, &s.repo, live, &p.sha, tip)? { Some(undone) }
+            else if p.job.as_deref().is_some_and(|job| crate::release_follower_build::ended_red(|w, d| host.run(w, d), &s.scratch, job)) { Some("its build ended red".to_owned()) }
+            else { None };
+        let Some(why) = spoiled else { return Ok((p.sha, note)) };
+        let cancelled = p.job.as_deref().is_some_and(|job| crate::release_follower_build::cancel_prebuild(|w, d| host.run(w, d), &s.scratch, job));
+        state.prebuild = None;
+        note = format!("; dropped pre-build {}: {why}{}", short(&p.sha), if cancelled { ", its job cancelled" } else { "" });
+    }
+    if let Some(undone) = reverted_since(host, &s.repo, live, &settled, tip)? {
+        note.push_str(&format!("; passed {} by for main {}: {undone}", short(&settled), short(tip)));
+        return Ok((tip.to_owned(), note));
+    }
+    Ok((settled, note))
+}
+
+/// Why `head` is not to go live after what main took back between it and `tip`: it would bring a commit that was undone, or
+/// an undo there does not read, and then nobody can say what it undid. Two shapes are read: the line git, the land door's undo
+/// and the trunk keeper write, and the land engine's record ([`taken_out`]). The newest is read first, for an undo that was
+/// undone itself took nothing back. An undo of a commit live already runs, or that only a lane knew, spoils nothing.
+fn reverted_since(host: &mut dyn Host, repo: &Path, live: &str, head: &str, tip: &str) -> Result<Option<String>, String> {
+    if head == tip { return Ok(None); }
+    let said = git(host, repo, &["log", "--topo-order", "--format=%x01%H%n%B", "--grep=^This reverts commit ", &format!("--grep=^{LAND_RECORD}"), &format!("{head}..{tip}")])?;
+    let mut undone: Vec<String> = Vec::new();
+    for row in said.split('\u{1}') {
+        let (commit, message) = row.split_once('\n').unwrap_or((row, ""));
+        if undone.iter().any(|u| commit.starts_with(u.as_str())) { continue; }
+        undone.extend(message.lines().filter_map(|l| l.strip_prefix("This reverts commit "))
+            .map(|l| l.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or_default().to_owned()).filter(|sha| sha.len() >= 7));
+        match taken_out(message) {
+            Ok(gone) => undone.extend(gone),
+            Err(why) => return Ok(Some(format!("the land record of {} does not read ({why}), so what main took back is not known", short(commit)))),
+        }
+    }
+    if undone.is_empty() { return Ok(None); }
+    let carried = git(host, repo, &["rev-list", &format!("{live}..{head}")])?;
+    Ok(carried.lines().find(|c| undone.iter().any(|u| c.starts_with(u.as_str()))).map(|c| format!("main took {} back since", short(c))))
+}
+
+/// The row the land engine puts under every commit it makes on main.
+const LAND_RECORD: &str = "Land-Record: ";
+
+/// The commit a take-out of the land engine took from main: its record names the change that went out in `undoes`, and in
+/// `change` itself as "undo <the commit that landed it> of <that change>". A landing's record names none.
+fn taken_out(message: &str) -> Result<Option<String>, String> {
+    #[derive(Deserialize)]
+    struct Record { change: String, undoes: Option<String> }
+    let Some(row) = message.lines().rev().find_map(|l| l.strip_prefix(LAND_RECORD)) else { return Ok(None) };
+    let Record { change, undoes } = serde_json::from_str(row).map_err(|e| e.to_string())?;
+    let Some(gone) = undoes else { return Ok(None) };
+    change.strip_prefix("undo ").and_then(|c| c.split_once(" of ")).filter(|(commit, of)| is_sha(commit) && *of == gone)
+        .map(|(commit, _)| Some(commit.to_owned())).ok_or_else(|| format!("its change {change:.80} names no commit"))
+}
+
+/// While the watch holds an ordinary follow, main's tip is built (release.follow.prebuild_during_watch): its release
+/// build is submitted detached under the key the follow's own build replays and never waited on, so the watch keeps its tick
+/// rhythm and the flip after it replays a finished job. Nothing is staged, swapped or linked: one release is still judged at
+/// a time. `enabled`, `carries_live`, `state.tried` and `min_behind` gate it. A pre-build the state still names is kept
+/// ([`ordinary_pick`] drops a spoiled one first), so one build runs at a time and none is cancelled for a newer tip.
 /// -> the note for the hold's line.
 #[allow(clippy::too_many_arguments)]
 fn prebuild(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, live: &str, tip: &str, main: &str, main_behind: u64, now: u64) -> String {
-    if !s.enabled || !s.prebuild_during_watch || tip == live || state.tried.contains(tip) {
-        return String::new();
+    if !s.enabled || !s.prebuild_during_watch { return String::new(); }
+    if let Some(p) = &state.prebuild {
+        return format!("; {} pre-built meanwhile ({})", short(&p.sha), p.job.as_deref().unwrap_or("already staged"));
     }
+    if tip == live || state.tried.contains(tip) { return String::new(); }
     if main != tip {
         match carries_live(host, &s.repo, live, tip) {
             Ok(true) => {}
@@ -1682,10 +2179,6 @@ fn prebuild(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Follow
     if tip_behind < s.min_behind {
         return String::new();
     }
-    if let Some(p) = state.prebuild.as_ref().filter(|p| p.watched == live && p.sha == tip) {
-        return format!("; {} pre-built meanwhile ({})", short(&p.sha), p.job.as_deref().unwrap_or("already staged"));
-    }
-    let superseded = state.prebuild.as_ref().filter(|p| p.watched == live && p.sha != tip).cloned();
     let job = if s.estate_root.join("releases").join(tip).join("bin/fleetd").exists() { None } else {
         let generation = state.build_generation.get(tip).copied().unwrap_or_default();
         match crate::release_follower_build::prebuild(|w, d| host.run(w, d), &s.repo, &s.scratch, tip, s.build_ask(), generation) {
@@ -1693,23 +2186,13 @@ fn prebuild(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Follow
             Err(e) => return format!("; the pre-build of {} did not submit ({e}): the next tick submits it again", short(tip)),
         }
     };
-    let replaced = match superseded {
-        Some(old) => {
-            let cancelled = old.job.as_deref()
-                .filter(|old_job| job.as_deref() != Some(*old_job))
-                .is_some_and(|old_job| crate::release_follower_build::cancel_prebuild(|w, d| host.run(w, d), &s.scratch, old_job));
-            let cancel_note = if cancelled { ", old job cancelled" } else { "" };
-            format!(" (replacing stale pre-build {}{cancel_note})", short(&old.sha))
-        }
-        None => String::new(),
-    };
-    let said = format!("; pre-building {} meanwhile ({}, release.follow.prebuild_during_watch){replaced}", short(tip), job.as_deref().unwrap_or("already staged"));
+    let said = format!("; pre-building {} meanwhile ({}, release.follow.prebuild_during_watch)", short(tip), job.as_deref().unwrap_or("already staged"));
     state.prebuild = Some(Prebuild { sha: tip.to_owned(), job, at: now, watched: live.to_owned() });
     said
 }
 
 /// Compute the one-shot wake `(delay_s, wake_at)` for a hold tick so the follower fires right when
-/// the open watch or short hold ends instead of waiting up to `TICK_S` (300 s) for the periodic timer.
+/// the front's start-up, the interval, the open watch or a short hold ends instead of waiting up to `TICK_S` (300 s) for the periodic timer.
 /// Returns `None` (falling back to the periodic timer) when disabled, idle, tried, unbounded,
 /// past the watch deadline (e.g. `keep_open` for a late release unit), more than `TICK_S` away,
 /// or already scheduled at or before this deadline.
@@ -1721,16 +2204,23 @@ fn next_wake_deadline(
     hold_left: Option<u64>,
     now: u64,
 ) -> Option<(u64, u64)> {
-    if !s.enabled || tip == live || state.tried.contains(tip) {
-        return None;
-    }
+    if !s.enabled { return None; }
+    let waits = tip != live && !state.tried.contains(tip);
     let remaining = if let Some(w) = &state.watch {
         if s.watch.window_s == 0 || w.sha != live {
             return None;
         }
-        w.armed_at.saturating_add(s.watch.window_s).checked_sub(now)?
+        // The front's first judged reading is due as its start-up ends, whether or not a version waits; the next version, when
+        // the interval is over and that reading's first sample is long enough.
+        let bars = &s.watch.health;
+        let settled = (bars.samples > 0).then(|| state.sample.as_ref().filter(|r| r.pid == w.pid).and_then(|r| r.up_s)
+            .map_or(w.armed_at.saturating_add(bars.settle_s), |up| now.saturating_add(bars.settle_s.saturating_sub(up))));
+        let next = w.armed_at.saturating_add(s.min_interval_s).max(w.health.latency.at.saturating_add(s.watch.answer_sample_s));
+        let ends = w.armed_at.saturating_add(s.watch.window_s);
+        let due = settled.into_iter().chain([next, ends].into_iter().filter(|_| waits)).filter(|at| *at > now).min()?;
+        due - now
     } else {
-        hold_left?
+        hold_left.filter(|_| waits)?
     };
     if remaining == 0 || remaining > TICK_S {
         return None;
@@ -1771,7 +2261,7 @@ fn schedule_hold_wake(
 
 fn follow_fact(line: &Result<String, String>, step: &str, candidate: &str) -> FollowFact {
     match line {
-        Ok(l) if l.starts_with("yield:") => FollowFact::Wait { wait_left_s: Some(0), why: Some(l.clone()) },
+        Ok(l) if l.starts_with("yield:") => FollowFact::Wait { why: Some(l.clone()) },
         Ok(l) => FollowFact::Follow { candidate: Some(candidate.to_owned()), result: "followed".to_owned(), step: None, reason: None, why: Some(l.clone()) },
         Err(e) => {
             let reason = if e.starts_with("env GIT_CONFIG_GLOBAL=/dev/null git ") { "git worktree operation failed" }
@@ -1782,35 +2272,39 @@ fn follow_fact(line: &Result<String, String>, step: &str, candidate: &str) -> Fo
     }
 }
 
-/// scripts/land answers each ticket with the train head in `detail` (not the lane `tip`).
-/// Its first pushed answer dates the train even if several trains landed between polls.
-/// Read only a bounded tail before taking the page lock; absent evidence leaves first sight intact.
-fn pushed_arrivals(path: &Path, pending: &BTreeSet<&str>, now: i64) -> BTreeMap<String, i64> {
-    #[derive(Deserialize)]
-    struct Row { outcome: String, detail: String, ts: String }
+/// The end of the log that holds the lands still waiting: some hours of a busy day.
+const ARRIVALS_TAIL: u64 = 8 << 20;
 
-    let mut arrivals = BTreeMap::<String, i64>::new();
-    if pending.is_empty() { return arrivals; }
-    // Stat-keyed (gate-2 read rate): same 4 MiB tail, held while the stamp stands; `start > 0` is the
-    // old `cut` (the window began inside a record, so its first line is dropped).
-    let (raw, start) = match fleetd_infra::filecache::read_tail(path, 4 << 20) {
-        Ok(got) => got,
-        Err(_) => return arrivals,
-    };
-    for line in raw.split(|b| *b == b'\n').skip(usize::from(start > 0)) {
-        let Ok(row) = serde_json::from_slice::<Row>(line) else { continue };
-        if row.outcome != "pushed" { continue; }
-        // A baseline comparison or post-crash reconciliation can follow the full SHA.
-        let detail = row.detail.strip_suffix(" (reconciled post-crash)").unwrap_or(&row.detail);
-        let head = detail.split_once("; ").map_or(detail, |(sha, _)| sha);
-        if !pending.contains(head) { continue; }
-        let Some(ts) = fleetd_infra::time::UtcTimestamp::parse_utc_seconds(&row.ts) else { continue };
-        let at = ts.unix_parts().0;
-        if (0..=now).contains(&at) {
-            arrivals.entry(head.to_owned()).and_modify(|t| *t = (*t).min(at)).or_insert(at);
-        }
+/// When each of these commits came to main, by the log of the landing. Without evidence the first sight counts.
+fn arrivals(settings: &Path, pending: &BTreeSet<&str>, now: i64) -> BTreeMap<String, i64> {
+    #[derive(Deserialize)]
+    struct Row {
+        at_ms: u64,
+        event: Event,
     }
-    arrivals
+    #[derive(Deserialize)]
+    struct Event {
+        #[serde(default)]
+        landed: Option<Landed>,
+    }
+    #[derive(Deserialize)]
+    struct Landed {
+        place: Place,
+    }
+    #[derive(Deserialize)]
+    struct Place {
+        commit: String,
+    }
+    if pending.is_empty() { return BTreeMap::new(); }
+    let Ok(kept) = fleetd_land::project::Kept::read(settings) else { return BTreeMap::new() };
+    let tail = fleetd_infra::filecache::read_tail(&kept.log, ARRIVALS_TAIL).map(|(bytes, _)| bytes).unwrap_or_default();
+    let rows = String::from_utf8_lossy(&tail);
+    let landed = rows.lines().filter(|line| line.contains("\"landed\"")).filter_map(|line| {
+        let row = serde_json::from_str::<Row>(line).ok()?;
+        let l = row.event.landed?;
+        Some((l.place.commit, i64::try_from(row.at_ms / 1000).ok()?))
+    });
+    landed.filter(|(sha, at)| pending.contains(sha.as_str()) && (0..=now).contains(at)).collect()
 }
 
 /// A batch can spend longer than the page threshold in its gate before main moves. Each observation
@@ -1827,7 +2321,7 @@ fn lag_reading(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowS
     if !is_sha(&tip) || pending.iter().any(|sha| !is_sha(sha)) || (!pending.is_empty() && !pending.contains(tip.as_str())) {
         return Err("invalid release lag range".into());
     }
-    let mut seen = pushed_arrivals(&s.land_runs, &pending, now);
+    let mut seen = arrivals(&s.land_settings, &pending, now);
     // The timer can see another batch while the follower is blocked in Fab. Share observations
     // under the episode lock, never write the follower's in-flight checkpoint from the timer.
     let lock = page_lock(s, state)?;
@@ -1877,75 +2371,130 @@ fn page_lock(s: &ReleaseFollowerSettings, state: &FollowState) -> Result<fleetd_
     Ok(lock)
 }
 
-// Ten observations give the nearest-rank p90 one outlier of headroom. A cold start grants no invented build time.
+/// How many of the newest builds and watches say what a release usually takes, and the fewest that say anything.
 const BUILD_HISTORY: usize = 10;
+const LAG_RECORDS_MIN: usize = 3;
 
-/// Only the independent timer's build checkpoint can spend this allowance. A stale candidate, a different live
-/// release or a fabricated future clock must still page. A retry never advances the original watch deadline.
-fn build_wait_left(s: &ReleaseFollowerSettings, state: &FollowState, live: &str, tip: &str, now: u64) -> Option<i64> {
-    let last = state.last.as_ref()?;
-    if !s.enabled || s.watch.window_s == 0 || last["action"] != "build" || last["live"] != live
-        || last["candidate"] != tip || state.build_job.as_deref()?.is_empty() { return None; }
-    let began = last["at"].as_u64()?;
-    let armed = match &state.watch {
-        Some(w) if w.sha == live => w.armed_at,
-        Some(_) => return None,
-        None => state.passed_watch_on(live)?,
+/// The time bar and its words: release.lag_page_x times what a release usually takes from its build to the end of its watch
+/// (the median build wait on record, the trial, the median watch that passed), or the fixed release.lag_page_after_s while
+/// fewer than three of either are on record.
+fn lag_bar(s: &ReleaseFollowerSettings, state: &FollowState) -> (u64, String) {
+    let usual = |newest: Vec<u64>| {
+        let mut v: Vec<u64> = newest.into_iter().take(BUILD_HISTORY).collect();
+        v.sort_unstable();
+        (v.len() >= LAG_RECORDS_MIN).then(|| v[v.len() / 2])
     };
-    if armed > began || began > now { return None; }
-    let mut waits: Vec<_> = state.build_wait_s.iter().rev().take(BUILD_HISTORY).copied().collect();
-    waits.sort_unstable();
-    let p90 = waits.get((waits.len() * 9).div_ceil(10).saturating_sub(1)).copied().unwrap_or_default();
-    let deadline = armed.checked_add(s.watch.window_s)?.checked_add(s.quiet_s)?.checked_add(p90)?;
-    let left = deadline.checked_sub(now)?;
-    (left > 0).then_some(left.min(TICK_S) as i64)
+    let build = usual(state.build_wait_s.iter().rev().copied().collect());
+    let watch = if s.watch.window_s == 0 { Some(0) } else {
+        usual(state.watch_ends.iter().rev().filter(|e| e.outcome.stood()).map(|e| e.ended_at.saturating_sub(e.armed_at)).collect())
+    };
+    let (Some(build), Some(watch)) = (build, watch) else {
+        return (s.lag.page_after_s, format!("release.lag_page_after_s, with under {LAG_RECORDS_MIN} builds or watches on record"));
+    };
+    let whole = build.saturating_add(s.canary_s).saturating_add(watch).max(s.min_interval_s);
+    let bar = (whole as f64 * s.lag.page_x.max(1.0)) as u64;
+    (bar, format!("release.lag_page_x {} times the usual {} min: build {}, trial {}, watch {}", s.lag.page_x, whole / 60, build / 60, s.canary_s / 60, watch / 60))
 }
 
-/// A second clock covers the interval the follower cannot: `fab job wait` runs under follow.lock.
+/// Since when main has waited for a release that stands. A watch that passed ends the wait, and the next begins there, or at
+/// the first land after it. With no land waiting and no watch open there is no wait. Where nothing is watched, live stands.
+fn waiting_since(s: &ReleaseFollowerSettings, state: &mut FollowState, live: &str, arrival: Option<i64>, now: u64) -> Option<LagWaiting> {
+    let stood = if s.watch.window_s == 0 { Some((live.to_owned(), state.last_flip_at.unwrap_or(0))) } else {
+        state.watch_ends.iter().rev().find(|e| e.outcome.stood()).map(|e| (e.sha.clone(), e.ended_at))
+    };
+    let kept = state.lag_waiting.take();
+    if arrival.is_none() && state.watch.is_none() { return None; }
+    let waiting = kept.filter(|k| k.stood == stood).unwrap_or_else(|| {
+        let from = arrival.and_then(|at| u64::try_from(at).ok()).unwrap_or(now);
+        LagWaiting { since: stood.as_ref().map_or(from, |(_, at)| from.max(*at)), stood }
+    });
+    state.lag_waiting = Some(LagWaiting { since: waiting.since.min(now), ..waiting });
+    state.lag_waiting.clone()
+}
+
+const HELD_KEY: &str = "release-held/";
+
+/// A follower that is switched off is told at once, with who did it and why, and once until it is on again.
+fn tell_held(s: &ReleaseFollowerSettings, state: &mut FollowState, live: &str, behind: u64, now: u64) {
+    if s.enabled { return standing_ended(state, HELD_KEY); }
+    let told = |k: &String| k.starts_with(HELD_KEY);
+    if behind == 0 || state.owed_pages.keys().any(told) || state.standing_paged.iter().any(told) { return; }
+    let who = match crate::releaselag::read_declared_pause(&[&s.lag.ledger], "release.follow.enabled") {
+        Ok(Some(pause)) => pause.held_line(),
+        Ok(None) => "the settings ledger names nobody who did it".to_owned(),
+        Err(why) => format!("who did it does not read: {why}"),
+    };
+    owe_page(state, format!("{HELD_KEY}{now}"), format!("no release follows main: release.follow.enabled is off, {who}. Live release {} is {behind} commits behind main", short(live)), now);
+}
+
+/// A second clock covers the interval the follower cannot: `fab job wait` runs under follow.lock, and so does a tick or a hand
+/// mint that hangs, behind which every later tick only holds.
 /// Only the follower writes follow-state.json. Its completed decisions (including scheduled holds)
-/// keep their original facts and page at tick end; a build without watch evidence has no scheduled end.
+/// keep their original facts and page at tick end. A follower that left no record, or whose ticks stopped, is paged from here.
 pub fn run_lag_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64) -> Result<String, String> {
     guard_estate(&s.estate_root)?;
     let mut state = load_state(&s.estate_root.join("follow-state.json"))?;
-    let Some(last) = state.last.as_ref().filter(|l| l["action"] == "build") else {
-        return Ok("no build wait".to_owned());
+    // The follower's own longest wait and one tick: past it, a tick that has not ended is not working, whatever holds it.
+    let bound = s.lag.settings(s, 0).stuck_after_secs();
+    let stuck = match pending_activation(s) {
+        Ok(a) => a.filter(|a| now.saturating_sub(a.at) > bound).map_or(Ok(()), |a| {
+            let (key, body) = activation_page(&a);
+            page_lead(s, host, &key, &body).map_err(|e| format!("page {key} reached nobody: {e}"))
+        }),
+        Err(e) => Err(e),
     };
-    let job = state.build_job.as_deref().ok_or("build wait has no job")?;
-    let line = format!("waiting for release build {job} of {}", last["candidate"].as_str().unwrap_or("unknown"));
-    let fact = FollowFact::Wait { wait_left_s: None, why: Some(line.clone()) };
-    let note = release_lag(s, host, &mut state, fact, now);
-    let lag = state.lag.ok_or("no release-lag reading")?;
+    // An activation nobody was told of fails the tick, after the lag was asked.
+    let line = lag_clock(s, host, &mut state, bound, now);
+    match (stuck, line) {
+        (Ok(()), line) => line,
+        (Err(e), Ok(l) | Err(l)) => Err(format!("{e}; {l}")),
+    }
+}
+
+fn lag_clock(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, bound: u64, now: u64) -> Result<String, String> {
+    let building = state.last.as_ref().is_some_and(|l| l["action"] == "build");
+    let at = state.last.as_ref().and_then(|l| l["at"].as_u64());
+    // A build is a wait while its job lives. Once the job ended, its holder is silent from that end.
+    let ended = state.build_job.as_deref().filter(|_| building && at.is_some_and(|at| now.saturating_sub(at) > bound))
+        .and_then(|job| crate::release_follower_build::ended_at(|w, d| host.run(w, d), &s.scratch, job));
+    let from = ended.or(at);
+    let since = from.map(|at| now.saturating_sub(at));
+    // A follow started by name records no tick until it ends, and every scheduled tick holds behind it. While the process
+    // that holds the lock lives, that is a wait for as long as a tick and the watch it may run beside can take.
+    let holder = since.filter(|since| *since > bound).and_then(|_| lock_holder_words(s));
+    let held_bound = bound.saturating_add(s.watch.window_s);
+    let (line, fact) = match (&state.last, since) {
+        (Some(last), _) if building && ended.is_none_or(|at| now.saturating_sub(at) <= bound) => {
+            let job = state.build_job.as_deref().ok_or("build wait has no job")?;
+            let line = format!("waiting for release build {job} of {}", last["candidate"].as_str().unwrap_or("unknown"));
+            (line.clone(), FollowFact::Wait { why: Some(line) })
+        }
+        (_, Some(since)) if since <= held_bound && holder.is_some() => {
+            let line = format!("{}; no tick has ended for {since} s", holder.unwrap_or_default());
+            (line.clone(), FollowFact::Wait { why: Some(line) })
+        }
+        (_, Some(since)) if since > bound => {
+            let line = format!("no follow tick has ended for {since} s{}", holder.map(|w| format!("; {w}")).unwrap_or_default());
+            (line.clone(), FollowFact::Silent { since: from, why: line })
+        }
+        (None, _) => {
+            let line = "the release follower has left no record of a tick".to_owned();
+            (line.clone(), FollowFact::Silent { since: None, why: line })
+        }
+        _ => return Ok("no build wait".to_owned()),
+    };
+    let note = release_lag(s, host, state, fact, now);
+    let lag = state.lag.as_ref().ok_or("no release-lag reading")?;
     if lag["state"] == "UNKNOWN" || lag["delivery"] == "undelivered" {
         return Err(format!("{line}: {}", lag["why"]));
     }
     Ok(format!("{line}: {}{note}", lag["state"]))
 }
 
-/// When this live release's follower was first allowed to flip: the watch's end plus one tick.
-/// None when follow is off, the watch is not mandatory, the arm is still in the future, or this
-/// live release has no watch. A future arm is not cover.
-fn allowed_after_watch(s: &ReleaseFollowerSettings, state: &FollowState, live: &str, now: u64) -> Option<i64> {
-    if !s.enabled || s.watch.window_s == 0 { return None; }
-    let armed = match &state.watch {
-        Some(w) if w.sha == live => w.armed_at,
-        Some(_) => return None,
-        None => state.passed_watch_on(live)?,
-    };
-    if armed > now { return None; }
-    i64::try_from(armed.checked_add(s.watch.window_s)?.checked_add(TICK_S)?).ok()
-}
-
-/// The three inputs are the settings' own pieces, not the settings whole: every caller passes what it already holds,
-/// and the helper stays a name for this lookup rather than another face of the tick's configuration.
-fn keeper_record_at(fab_home: Option<&Path>, estate_root: &Path, live: &str) -> Option<crate::releaselag::KeeperRecord> {
-    let door = crate::door::DoorSettings::default();
-    crate::releaselag::keeper_record_for(fab_home, crate::releaselag::home_repo(estate_root, live, &door).as_deref())
-}
-
 /// Both clocks take the same page lock here. Only the follower persists its end-of-tick reading;
 /// the independent timer shares only arrival times and episode memory with the follower.
 fn release_lag(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, facts: FollowFact, now: u64) -> String {
-    use crate::releaselag::{evaluate_lag_after_allowance, plan_page, read_page_memory, LagInput, PageMemory, PageStep};
+    use crate::releaselag::{evaluate_lag_waiting, plan_page, read_page_memory, LagInput, PageMemory, PageStep, Waiting};
     let now_i = i64::try_from(now).unwrap_or(i64::MAX);
     let (LagReading { live, tip, behind, oldest: arrival, newest }, _page) = match lag_reading(s, host, state, now_i) {
         Ok(r) => r,
@@ -1954,36 +2503,31 @@ fn release_lag(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Fol
             return "; release lag deferred: reading unavailable".into();
         }
     };
-    let mut facts = facts;
-    if let FollowFact::Wait { wait_left_s: left @ None, .. } = &mut facts {
-        *left = build_wait_left(s, state, &live, &tip, now);
-    }
-    let settings = s.lag.settings(s);
-    // A build that has missed its own deadline (watch end + quiet + build p90) still pages on the
-    // land clock. The watch allowance must not grant that build another release.lag_page_after_s.
-    let build_deadline_missed = matches!(facts, FollowFact::Wait { wait_left_s: None, .. })
-        && state.last.as_ref().is_some_and(|last| last["action"] == "build");
-    let allowed = if build_deadline_missed { None } else { allowed_after_watch(s, state, &live, now) };
-    let decided_at = i64::try_from(now).ok();
-    let keeper_record = keeper_record_at(s.fab_home.as_deref(), &s.estate_root, &live);
+    tell_held(s, state, &live, behind, now);
+    let (bar, words) = lag_bar(s, state);
+    let waiting = waiting_since(s, state, &live, arrival, now);
     let input = LagInput {
         live: live.clone(), arrival_at: arrival, newest_at: newest, now: now_i, facts,
-        keeper_lock_began: None, keeper_record, decided_at, behind: Some(behind),
+        behind: Some(behind),
     };
-    let lag = evaluate_lag_after_allowance(&input, &settings, true, None, allowed);
+    let lag = evaluate_lag_waiting(&input, &s.lag.settings(s, bar), Waiting {
+        since: waiting.as_ref().map(|w| i64::try_from(w.since).unwrap_or(i64::MAX)),
+        stood: waiting.as_ref().and_then(|w| w.stood.as_ref()).map(|(sha, _)| sha.as_str()), bar: &words,
+    });
     let memory = s.estate_root.join(crate::releaselag::LAG_PAGE_NAME);
     let mut record = serde_json::to_value(&lag).unwrap_or_default();
     record["at"] = serde_json::json!(now);
     record["tip"] = serde_json::json!(tip);
-    let step = plan_page(&lag, read_page_memory(&memory).as_ref(), now_i, &s.lag.seat, crate::releaselag::escalate_after(s.lag.page_after_s, s.lag.escalate_x));
+    let step = plan_page(&lag, read_page_memory(&memory).as_ref(), now_i, &s.lag.seat, crate::releaselag::escalate_after(bar, s.lag.escalate_x));
     let note = match step {
         PageStep::Quiet => { record["delivery"] = "none".into(); String::new() }
         PageStep::NoRecipient => { record["delivery"] = "undelivered".into(); record["why"] = "release.lag_page_seat names no recipient".into(); String::new() }
         PageStep::Held(why) => { record["delivery"] = "held".into(); record["why"] = why.into(); String::new() }
         PageStep::Send { key, episode, escalated, first_at, retry_text } => {
-            let text = retry_text.unwrap_or_else(|| {
+            // A page not delivered to the seat that held this then is written again for the seat that holds it now.
+            let text = retry_text.filter(|t| t.contains(&format!("of=\"{}\"", s.lag.seat.trim()))).unwrap_or_else(|| {
                 let build = state.build_job.as_deref().map(|job| crate::release_follower_build::job_line(|w, d| host.run(w, d), &s.scratch, job)).unwrap_or_default();
-                crate::releaselag::render_page(&key, &s.lag.seat, &page_body(s, &lag, &tip, &input.facts, &build, escalated))
+                crate::releaselag::render_page(&key, &s.lag.seat, &s.lag.said(&page_body(s, &lag, &tip, &input.facts, &build, escalated)))
             });
             let posted = host.page_lag(s.lag.seat.trim(), &text, &key);
             let delivered = posted.is_ok();
@@ -2011,11 +2555,11 @@ fn page_body(s: &ReleaseFollowerSettings, lag: &crate::releaselag::LagRecord, ti
         FollowFact::Wait { why: Some(why), .. } => format!("The follower is waiting: {why:.200}. "),
         _ => String::new(), // The cause is already in lag.reason.
     };
-    let escalate = crate::releaselag::escalate_after(s.lag.page_after_s, s.lag.escalate_x);
-    format!("P0 fleet release {kind}{}: {}. Live release {} is {} commits behind main {} (first-parent count); the oldest unreleased arrival on main is {}s old, the newest {}s (the follower's own wait is {}s; backstops release.lag_page_after_s={} and release.lag_page_after_commits={}). {said}{build}{} Cure the cause and restore a qualified release.",
-        if escalated { " (escalated)" } else { "" }, lag.reason.as_deref().unwrap_or(""), short(&lag.release), lag.behind.unwrap_or(0), short(tip),
-        lag.age_s, lag.newest_age_s, lag.stuck_after_s, lag.page_after_s, lag.page_after_commits,
-        if escalated { "This is this episode's one escalation; it pages again only for a new release or arrival.".to_owned() } else { format!("This is this episode's one page until it outlives {escalate}s.") })
+    let escalate = crate::releaselag::escalate_after(lag.page_after_s, s.lag.escalate_x) / 60;
+    format!("P0 fleet release {kind}{}: {}. Main has waited {} min for a release that stands, {} min is the bar. Live release {} is {} commits behind main {} (first-parent count); the oldest unreleased arrival on main is {}s old, the newest {}s. {said}{build}{} Cure the cause and restore a qualified release.",
+        if escalated { " (escalated)" } else { "" }, lag.reason.as_deref().unwrap_or(""), lag.waiting_s / 60, lag.page_after_s / 60, short(&lag.release), lag.behind.unwrap_or(0), short(tip),
+        lag.age_s, lag.newest_age_s,
+        if escalated { "This is this episode's one escalation.".to_owned() } else { format!("This is this episode's one page until main has waited {escalate} min.") })
 }
 
 pub fn status(s: &ReleaseFollowerSettings) -> Result<serde_json::Value, String> {
@@ -2035,7 +2579,7 @@ pub fn status(s: &ReleaseFollowerSettings) -> Result<serde_json::Value, String> 
     Ok(serde_json::json!({
         "channel": "current", "estate": s.estate_root, "live": live,
         "last_follow_decision": state.last_follow_decision,
-        "last": state.last, "last_flip_at": state.last_flip_at, "build_job": state.build_job, "prebuild": state.prebuild, "wake_at": state.wake_at, "release_lag": state.lag, "land_repin": state.land_repin, "revert_rehearsal": state.revert_rehearsal,
+        "last": state.last, "last_flip_at": state.last_flip_at, "build_job": state.build_job, "prebuild": state.prebuild, "wake_at": state.wake_at, "release_lag": state.lag, "release_proof": state.release_proof, "watch_ends": state.watch_ends, "owed_pages": state.owed_pages, "page_seat": s.page_seat,
         "lag_page": crate::releaselag::read_page_memory(&s.estate_root.join(crate::releaselag::LAG_PAGE_NAME)),
         "lag_settings": s.lag,
         "pinned_release_units": pinned_units,
@@ -2044,8 +2588,12 @@ pub fn status(s: &ReleaseFollowerSettings) -> Result<serde_json::Value, String> 
 }
 
 enum Flip<'a> {
-    Follow { opening: Option<&'a Sample>, prior: Option<&'a Sample>, build_fact: &'a mut Option<FollowFact> },
-    Revert,
+    /// `judge_first`: a watch still open goes on judging while the build runs, so the tick never waits for it. `breached` is
+    /// set when the live release breached before the flip: the answer is its revert's, and nothing was flipped to. An
+    /// `ordinary` follow yields to a watch that holds it again.
+    Follow { opening: Option<&'a Sample>, prior: Option<&'a Sample>, build_fact: &'a mut Option<FollowFact>, judge_first: bool, ordinary: bool, breached: &'a mut bool },
+    /// Back to the release before: it waits for no other flip. `silent`: the front's process answers nobody.
+    Revert { silent: bool },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2061,23 +2609,29 @@ fn follow(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock
     said
 }
 
+const NO_FRONT: &str = "MainPID 0: no front runs";
+
 /// The front's main pid (> 0) and restart count, or why they did not read: an unread canary is a red one.
 fn front_reading(host: &mut dyn Host, unit: &str, cwd: &Path) -> Result<(u32, u64), String> {
     let pid: u32 = unit_prop(host, unit, "MainPID", cwd).parse().map_err(|e| format!("MainPID unread: {e}"))?;
-    if pid == 0 { return Err("MainPID 0: no front runs".to_owned()); }
+    if pid == 0 { return Err(NO_FRONT.to_owned()); }
     let restarts: u64 = unit_prop(host, unit, "NRestarts", cwd).parse().map_err(|e| format!("NRestarts unread: {e}"))?;
     Ok((pid, restarts))
 }
 
 /// One reading of the serving front for the watch: systemd's pid, restarts and unit CPU, and the front's own `ops.stats`
 /// uptime and calls (only when the process that answered is the one systemd names). An unread pid or restart count fails.
-fn front_sample(host: &mut dyn Host, s: &ReleaseFollowerSettings, cwd: &Path) -> Result<Sample, String> {
-    let (pid, restarts) = front_reading(host, &s.front_unit, cwd)?;
+fn front_sample(host: &mut dyn Host, s: &ReleaseFollowerSettings, cwd: &Path) -> Result<Sample, NoSample> {
+    let (pid, restarts) = match front_reading(host, &s.front_unit, cwd) {
+        Err(why) if why == NO_FRONT => return Err(NoSample::NoProcess(unit_prop(host, &s.front_unit, "ActiveState", cwd))),
+        read => read?,
+    };
     let cpu_ns = unit_prop(host, &s.front_unit, "CPUUsageNSec", cwd).parse().ok();
     let data = host.front_stats(&s.hook_sock).ok();
     let stats = data.as_ref().and_then(|d| release_follow_watch::stats_fields(d, pid));
     let answers = data.as_ref().and_then(|d| release_follow_watch::answers_fields(d, pid));
-    Ok(Sample { pid, restarts, cpu_ns, up_s: stats.map(|(up, _)| up), calls: stats.and_then(|(_, calls)| calls), answers })
+    Ok(Sample { pid, restarts, cpu_ns, up_s: stats.map(|(up, _)| up), calls: stats.and_then(|(_, calls)| calls), answers,
+        health: data.as_ref().and_then(|d| release_follow_watch::health_fields(d, pid)), kinds: data.as_ref().and_then(|d| release_follow_watch::kinds_fields(d, pid, cpu_ns)).unwrap_or_default() })
 }
 
 /// Measure the serving process through staging, ending just before the flip. For a short build use the
@@ -2107,28 +2661,39 @@ fn armed_watch_note(s: &WatchSettings, watch: Option<&Watch>) -> String {
 
 /// Judge the armed watch on this tick's reading. -> a note for the tick's line, and the tick's whole answer when it breached.
 #[allow(clippy::too_many_arguments)]
-fn watch_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, live: &str, reading: Option<Result<Sample, String>>, units: Option<&std::collections::BTreeMap<String, Option<release_follow_watch::UnitReading>>>, clock: &TickClock) -> (String, Option<Result<String, String>>) {
+fn watch_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, live: &str, reading: Option<Result<Sample, NoSample>>, units: Option<&std::collections::BTreeMap<String, Option<release_follow_watch::UnitReading>>>, clock: &TickClock) -> (String, Option<Result<String, String>>) {
     let Some(mut w) = state.watch.take() else { return (String::new(), None) };
     let now = clock.now();
     if w.sha != live {
-        release_follow_watch::record_end(&mut state.watch_ends, &w, now, WatchOutcome::Cut);
-        return (format!("; the watch on {} closed: the front runs {} (a later flip or a hand mint)", short(&w.sha), short(live)), None);
+        let never = cut_open_watch(s, state, &w, now, &format!("by another hand, to {},", short(live)));
+        let said = never.map_or_else(String::new, |why| format!(" not judged ({why})"));
+        return (format!("; the watch on {} closed{said}: the front runs {} (a later flip or a hand mint)", short(&w.sha), short(live)), None);
     }
     let Some(read) = reading else {
         release_follow_watch::record_end(&mut state.watch_ends, &w, now, WatchOutcome::Cut);
         return (format!("; the watch on {} closed: release.follow.watch_s is 0", short(&w.sha)), None)
     };
-    let (unit_breach, unit_note) = release_follow_watch::judge_units(&mut w, units, now, &s.watch);
+    let (crash_breach, crash_note) = release_follow_watch::judge_unit_crashes(&mut w, units, now, &s.watch);
+    let (cores_breach, cores_note) = release_follow_watch::judge_units(&mut w, units, now, &s.watch);
+    let at_fault: Vec<String> = w.units.iter().filter(|u| [&crash_breach, &cores_breach].into_iter().flatten().any(|b| b.split_whitespace().any(|word| word == u.as_str()))).cloned().collect();
+    let unit_breach = crash_breach.or(cores_breach);
+    let unit_note = [crash_note, cores_note].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
     let (answer_breach, answer_note) = match &read { Ok(r) => release_follow_watch::judge_answers(&mut w, r, &s.watch), Err(_) => (None, None) };
+    let (health_breach, health_note) = match &read {
+        Ok(r) => { let load = host.load_ratio(); release_follow_watch::judge_health(&mut w, r, load, now, &s.watch) }
+        Err(_) => (None, None),
+    };
+    let (answer_breach, answer_note) = (answer_breach.or(health_breach), [answer_note, health_note].into_iter().flatten().reduce(|a, b| format!("{a}; {b}")));
     let verdict = release_follow_watch::keep_open(release_follow_watch::judge(&mut w, read, now, &s.watch), &w, units, now, &s.watch);
     // The per-unit cores bar and the front-answer judge revert at any hub load and across any environment change; a
-    // front crash or a dark front is judged first, then the release units, then the fronts' own answers.
+    // front crash or a dark front is judged first, then the fronts' own answers and health, then the release units.
     let verdict = match (&verdict, answer_breach, unit_breach) {
         (release_follow_watch::Verdict::Breach(_), _, _) => verdict,
         (_, Some(why), _) => release_follow_watch::Verdict::Breach(why),
         (_, _, Some(why)) => release_follow_watch::Verdict::Breach(why),
         _ => verdict,
     };
+    let answer_note = [answer_note, owe_told(s, state, &mut w, now)].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
     match verdict {
         Verdict::Open(line) => {
             let extra = answer_note.map(|n| format!("; {n}")).unwrap_or_default() + &unit_note.map(|n| format!("; {n}")).unwrap_or_default();
@@ -2137,40 +2702,141 @@ fn watch_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &Inherited
             (note, None)
         }
         Verdict::Passed(line) => {
-            release_follow_watch::record_end(&mut state.watch_ends, &w, now, WatchOutcome::Passed);
+            let judged = release_follow_watch::health_judged(&w, &s.watch);
+            release_follow_watch::record_end(&mut state.watch_ends, &w, now, if judged { WatchOutcome::Passed } else { WatchOutcome::NotJudged });
+            // An unjudged window clears nothing: the next setback still counts as one more in a row.
+            if judged { state.setback = None; }
             let extra = answer_note.map(|n| format!("; {n}")).unwrap_or_default() + &unit_note.map(|n| format!("; {n}")).unwrap_or_default();
-            (format!("; watch on {} passed: {line}{extra}", short(&w.sha)), None)
+            let blind = release_follow_watch::health_never_judged(&w, &s.watch);
+            if let (false, Some(why)) = (judged, &blind) {
+                owe_page(state, not_judged_key(&w), format!("Release {}: its post-flip watch ended and {why}. \
+                    It stays live and the next release follows as usual, but this is no green window: the export does not take it. \
+                    Read the hub's load and the pre-flip reading in the follow line.", short(&w.sha)), now);
+            }
+            let blind = blind.map(|n| format!("; {n}")).unwrap_or_default();
+            (format!("; watch on {} {}: {line}{extra}{blind}", short(&w.sha), if judged { "passed" } else { "ended not judged" }), None)
         }
-        Verdict::Breach(why) => (String::new(), Some(revert(s, host, lock, state, w, &why, now, clock))),
+        Verdict::Breach(why) => {
+            let why = state.kinds.dearest(&w.sha).map_or(why.clone(), |t| format!("{why}; the front's cores by kind of call: {t}"));
+            (String::new(), Some(revert(s, host, lock, state, w, &why, at_fault, now, clock)))
+        }
     }
 }
+
+/// Owe the land lead a page, once a watch, for each op whose refusals passed their limit and do not revert the release.
+fn owe_told(s: &ReleaseFollowerSettings, state: &mut FollowState, w: &mut Watch, now: u64) -> Option<String> {
+    let mut said = Vec::new();
+    for (op, named) in w.health.named.iter_mut().filter(|(_, n)| !n.paged) {
+        named.paged = true;
+        said.push(format!("{op} goes to the land lead"));
+        owe_page(state, format!("release-refusals/{}/{op}", short(&w.sha)), format!("Release {}: {}. It is not rolled back, because {op} is not one of the ops everybody needs (release.follow.health_revert_ops: {}). \
+            If one caller made most of them, look at that caller first; if many did, at what the release changed for {op}.",
+            short(&w.sha), named.said, s.watch.health.revert_ops.join(", ")), now);
+    }
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+fn owe_page(state: &mut FollowState, key: String, body: String, now: u64) {
+    state.owed_pages.entry(key).or_insert(OwedPage { body, since: now, why: None });
+    while state.owed_pages.len() > OWED_PAGES_KEPT {
+        let Some(oldest) = state.owed_pages.iter().min_by_key(|(_, p)| p.since).map(|(k, _)| k.clone()) else { break };
+        state.owed_pages.remove(&oldest);
+    }
+}
+
+/// Owe a page for a condition every tick sees again: once, until [`standing_ended`] says it is over.
+fn owe_standing(state: &mut FollowState, key: String, body: String, now: u64) {
+    if !state.standing_paged.contains(&key) { owe_page(state, key, body, now); }
+}
+
+/// The condition under `prefix` is over: a page of it nobody got is no longer true, and the next one is news.
+fn standing_ended(state: &mut FollowState, prefix: &str) {
+    state.owed_pages.retain(|key, _| !key.starts_with(prefix));
+    state.standing_paged.retain(|key| !key.starts_with(prefix));
+}
+
+/// Hand the land lead one page.
+fn page_lead(s: &ReleaseFollowerSettings, host: &mut dyn Host, key: &str, body: &str) -> Result<(), String> {
+    let seat = s.page_seat.trim();
+    if seat.is_empty() { return Err("the project's roster names no active lead, and land.red_cap.lead and release.lag_page_seat name no seat".to_owned()); }
+    let body = &s.lag.said(body);
+    host.page_lag(seat, &crate::releaselag::render_page(key, seat, body), key)
+}
+
+/// Try every owed page. -> what this tick's line says of them; one that did not arrive stays owed with its reason.
+fn deliver_owed(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState) -> String {
+    let seat = s.page_seat.trim();
+    let mut said = String::new();
+    let standing = &mut state.standing_paged;
+    state.owed_pages.retain(|key, page| {
+        match page_lead(s, host, key, &page.body) {
+            Ok(()) => {
+                if [ACTIVATION_KEY, SPLIT_KEY, HELD_KEY, REFUSED_KEY].iter().any(|p| key.starts_with(p)) { standing.insert(key.clone()); }
+                said.push_str(&format!("; paged {seat} ({key})"));
+                if let Some(of) = key.strip_prefix("release-proof:") {
+                    if let Err(why) = release_follow_proof::record_paged(&s.estate_root, of) {
+                        said.push_str(&format!("; {why}"));
+                    }
+                }
+                false
+            }
+            Err(why) => { said.push_str(&format!("; page {key} reached nobody: {why}")); page.why = Some(why); true }
+        }
+    });
+    said
+}
+
+/// The follower's pages that reached nobody, from its record, for the health page: a page nobody gets is a fault that only
+/// a log would name. No record is no follower and no fault; one that does not read is said.
+pub fn unpaged(estate_root: &Path) -> Vec<String> {
+    let path = estate_root.join("follow-state.json");
+    let bytes = match fleetd_infra::filecache::read_bounded(&path, STATE_MAX_BYTES) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => return vec![format!("release follower record unread: {}: {e}", path.display())],
+    };
+    let state: FollowState = match serde_json::from_slice(&bytes) {
+        Ok(s) => s,
+        Err(e) => return vec![format!("release follower record unread: {}: {e}", path.display())],
+    };
+    let lag = state.lag.iter().filter(|l| l["delivery"] == "undelivered")
+        .map(|l| format!("release lag page reached nobody: {}", l["why"].as_str().unwrap_or("no reason recorded")));
+    state.owed_pages.iter().filter_map(|(key, p)| Some(format!("release page {key} reached nobody: {}", p.why.as_ref()?))).chain(lag).collect()
+}
+
+/// The most of follow-state.json the health page reads.
+const STATE_MAX_BYTES: u64 = 16 << 20;
 
 /// The watch's revert arm: the follower's own verified flip (activation journal, fenced front-swap, canary, certify, live,
 /// hub entries, units) back onto the previous release; the watched commit is marked tried, so it is never deployed again,
 /// and the why is posted to `release.follow.notice_room`. No release is deleted. With
 /// `release.follow.watch_revert` off the breach is said and posted, and nothing moves.
 #[allow(clippy::too_many_arguments)]
-fn revert(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, w: Watch, why: &str, now: u64, clock: &TickClock) -> Result<String, String> {
+fn revert(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, w: Watch, why: &str, units: Vec<String>, now: u64, clock: &TickClock) -> Result<String, String> {
     let (cur, prev) = (short(&w.sha).to_owned(), short(&w.previous).to_owned());
     let line = if !s.watch.revert {
         release_follow_watch::record_end(&mut state.watch_ends, &w, now, WatchOutcome::Breached);
+        owe_page(state, format!("release-setback/{cur}-kept"), format!("release {cur} breached its watch and still serves (release.follow.watch_revert is off): {why}"), now);
         Ok(format!("watch breach on {cur}, not reverted (release.follow.watch_revert off): {why}"))
     } else {
         state.tried.insert(w.sha.clone());
-        let flipped = follow(s, host, lock, state, &w.sha, &w.previous, 0, now, clock, Flip::Revert);
-        // A break-glass intent recorded meanwhile goes first; the watch stays armed and judges again next tick.
-        if let Ok(l) = flipped.as_ref() {
-            if l.starts_with("yield:") {
-                state.tried.remove(&w.sha);
-                let l = format!("{l}; the watch on {cur} breached ({why}) and judges again next tick");
-                state.watch = Some(w);
-                return Ok(l);
-            }
-        }
+        state.taken_back = Some(TakenBack { sha: w.sha.clone(), relief: w.previous.clone(), units, at: now });
+        // On disk before live moves, the watch still open: a pass of fabd-node beside the flip reads why it moved.
+        state.watch = Some(w.clone());
+        let unsaved = save_state(&s.estate_root.join("follow-state.json"), state).err();
+        state.watch = None;
+        if let Some(e) = unsaved { eprintln!("fleet release follow: why {cur} is taken back was not written before the flip ({e}): fabd may follow it"); }
+        let flipped = follow(s, host, lock, state, &w.sha, &w.previous, 0, now, clock, Flip::Revert { silent: s.watch.unanswered_ticks > 0 && w.unanswered >= s.watch.unanswered_ticks });
         release_follow_watch::record_end(&mut state.watch_ends, &w, now, WatchOutcome::Breached);
         match flipped {
-            Ok(l) => Ok(format!("reverted: {cur} -> {prev}: {why}; {l}")),
-            Err(e) => Err(format!("reverted: REVERT FAILED, read the front: {cur} {why}; the flip back to {prev} said: {e}")),
+            Ok(l) => {
+                owe_page(state, format!("release-setback/{cur}-reverted"), format!("release {cur} breached its watch and was taken back; {prev} serves again: {why}"), now);
+                Ok(format!("reverted: {cur} -> {prev}: {why}; {l}"))
+            }
+            Err(e) => {
+                owe_page(state, revert_failed_key(&w.sha), format!("release {cur} breached its watch and the flip back to {prev} FAILED, read the front: {why}"), now);
+                Err(format!("reverted: REVERT FAILED, read the front: {cur} {why}; the flip back to {prev} said: {e}"))
+            }
         }
     };
     let text = match &line { Ok(l) | Err(l) => format!("fleet release follow: {l}") };
@@ -2187,7 +2853,7 @@ fn revert(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock
 pub fn read_release_units(host: &mut dyn Host, names: &[String], cwd: &Path) -> Option<std::collections::BTreeMap<String, Option<crate::release_follow_watch::UnitReading>>> {
     use std::collections::BTreeMap;
     if names.is_empty() { return Some(BTreeMap::new()); }
-    let mut words: Vec<&str> = vec!["systemctl", "--user", "show", "-p", "Id,ActiveState,CPUUsageNSec,InactiveExitTimestampMonotonic", "--"];
+    let mut words: Vec<&str> = vec!["systemctl", "--user", "show", "-p", "Id,ActiveState,CPUUsageNSec,InactiveExitTimestampMonotonic,NRestarts,Type,Restart,RestartForceExitStatus,ExecStart", "--"];
     words.extend(names.iter().map(String::as_str));
     let (code, out) = host.run(&argv(&words), cwd);
     if code != 0 { return None; }
@@ -2195,25 +2861,51 @@ pub fn read_release_units(host: &mut dyn Host, names: &[String], cwd: &Path) -> 
     let mut got = BTreeMap::new();
     for block in out.split("\n\n") {
         let fields: BTreeMap<&str, &str> = block.lines().filter_map(|l| l.split_once('=')).collect();
-        if fields.get("ActiveState").is_none_or(|s| *s != "active") { continue; }
+        let restarts = crash_restarts(&fields);
+        let down = match fields.get("ActiveState").copied() {
+            Some("active") => false,
+            Some("activating" | "failed") if restarts.is_some_and(|n| n > 0) => true,
+            _ => continue,
+        };
         // Keep systemd's full unit id (`fleet-fabd.service`): release_unit_names keys the watch's list by unit file name.
         let unit = fields.get("Id").copied().unwrap_or("").trim().to_owned();
         if unit.is_empty() { continue; }
         // An ACTIVE unit whose CPU or start time did not parse is UNKNOWN (None), never a floor of 0: the read did not
         // name its CPU. A unit the show did not list at all is absent (it was not active), which is a unit new now.
+        let release = fields.get("ExecStart").and_then(|e| release_of_exec(e));
         let parsed = match (
             fields.get("CPUUsageNSec").copied().unwrap_or("").trim().parse::<u64>(),
             fields.get("InactiveExitTimestampMonotonic").copied().unwrap_or("").trim().parse::<u64>(),
         ) {
+            _ if down => Some(crate::release_follow_watch::UnitReading { restarts, release, ..Default::default() }),
             (Ok(cpu_ns), Ok(start_us)) if start_us > 0 => {
                 let up_s = now_mon - start_us as f64 / 1e6;
-                (up_s > 0.0).then_some(crate::release_follow_watch::UnitReading { cpu_s: cpu_ns as f64 / 1e9, up_s: up_s as u64 })
+                (up_s > 0.0).then_some(crate::release_follow_watch::UnitReading { cpu_s: cpu_ns as f64 / 1e9, up_s: up_s as u64, restarts, release })
             }
             _ => None,
         };
         got.insert(unit, parsed);
     }
     Some(got)
+}
+
+/// A unit's NRestarts when each one is a crash: a resident that systemd puts back only when it failed. A restart by a person
+/// or a flip counts none and starts the count again; a clean exit is not put back. A one-shot, a unit put back whatever its
+/// exit, and one whose exit code asks for another try (the busy-retry drop-in) restart on purpose: None.
+fn crash_restarts(fields: &std::collections::BTreeMap<&str, &str>) -> Option<u64> {
+    let is = |key: &str| fields.get(key).map(|v| v.trim());
+    let crash_only = is("Type")? != "oneshot" && matches!(is("Restart")?, "on-failure" | "on-abnormal" | "on-abort" | "on-watchdog") && is("RestartForceExitStatus")?.is_empty();
+    is("NRestarts")?.parse().ok().filter(|_| crash_only)
+}
+
+/// The release a systemd ExecStart's `path=` lies under: its 40 hex, or `live`.
+fn release_of_exec(exec: &str) -> Option<String> {
+    let parts: Vec<&str> = exec.split_once("path=")?.1.split_whitespace().next()?.split('/').collect();
+    parts.windows(2).find_map(|w| match w {
+        ["releases", sha] if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => Some((*sha).to_owned()),
+        ["live", "bin"] => Some("live".to_owned()),
+        _ => None,
+    })
 }
 
 fn release_units_for_watch(s: &ReleaseFollowerSettings) -> Vec<String> {
@@ -2335,8 +3027,11 @@ fn reconcile_manifest(
     }
 }
 
+/// Seconds between two certifications of the release a revert puts back, inside release.follow.canary_s.
+const REVERT_PROBE_S: u64 = 5;
+
 #[allow(clippy::too_many_arguments)]
-fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, live: &str, sha: &str, behind: u64, now: u64, clock: &TickClock, wt: &Path, flip: Flip<'_>) -> Result<String, String> {
+fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, live: &str, sha: &str, behind: u64, now: u64, clock: &TickClock, wt: &Path, mut flip: Flip<'_>) -> Result<String, String> {
     let rel = s.estate_root.join("releases").join(sha);
     let prev = s.estate_root.join("releases").join(live).join("bin/fleetd");
     if !wt.exists() {
@@ -2348,7 +3043,15 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
         let generation = state.build_generation.get(sha).copied().unwrap_or_default();
         let state_path = s.estate_root.join("follow-state.json");
         let started = std::time::Instant::now();
+        // A wait inside an open watch is the next tick's.
+        let watching = state.watch.is_some() && matches!(flip, Flip::Follow { judge_first: true, .. });
+        let (waited, left_building) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
         let before_wait = |job: &str| {
+            if watching {
+                left_building.set(true);
+                return Err("still building".to_owned());
+            }
+            waited.set(true);
             state.build_job = Some(job.to_owned());
             state.last = Some(serde_json::json!({"action": "build", "at": now, "live": live, "candidate": sha}));
             state.lag = None;
@@ -2358,16 +3061,27 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
             Ok(bin) => {
                 // A watch prebuild can replay instantly, which is not a sample of a cold wait.
                 let seconds = started.elapsed().as_secs();
-                if seconds > 0 && !state.last_follow_decision.as_ref().is_some_and(|d| d["prebuild_selected"] == true) {
+                if seconds > 0 && waited.get() && !state.last_follow_decision.as_ref().is_some_and(|d| d["prebuild_selected"] == true) {
                     state.build_wait_s.push(seconds);
                     let excess = state.build_wait_s.len().saturating_sub(BUILD_HISTORY);
                     state.build_wait_s.drain(..excess);
                 }
-                // The deploy/canary is not an overdue build. Retire the checkpoint before staging.
-                state.last = Some(serde_json::json!({"action": "deploy", "at": now, "live": live, "candidate": sha}));
+                // The deploy/canary is not an overdue build.
+                state.last = Some(serde_json::json!({"action": "deploy", "at": clock.now(), "live": live, "candidate": sha}));
                 save_state(&state_path, state)?;
                 bin
             },
+            Err(e) if left_building.get() => {
+                let job = e.job().map(str::to_owned);
+                let mut said = format!("yield: {} builds ({}) while the watch on {} judges it; the first tick after the build flips", short(sha), job.as_deref().unwrap_or("job unread"), short(live));
+                match job.as_deref().map(|j| host.wake_when_built(j)) {
+                    Some(Ok(true)) => said.push_str(", woken when it ends"),
+                    Some(Err(why)) => said.push_str(&format!(" (no wake at its end: {why})")),
+                    Some(Ok(false)) | None => {}
+                }
+                state.prebuild = Some(Prebuild { sha: sha.to_owned(), job, at: now, watched: live.to_owned() });
+                return Ok(said);
+            }
             Err(e) => {
                 // Keep typed evidence until the page fact is made. Never infer a failed job from a client exit
                 // or forward command output, and never attach an older candidate's job to a failed submit.
@@ -2406,32 +3120,53 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
         Flip::Follow { opening, prior, .. } if s.watch.window_s > 0 => pre_flip_baseline(s, host, *opening, *prior),
         _ => None,
     };
+    // The fetch, the build, the stage and the baseline ran since this tick judged the live release, and its watch ends
+    // with this flip. The candidate carries the live release, so a breach takes that back and stops the flip.
+    let mut judged_note = String::new();
+    if state.watch.is_some() {
+        if let Flip::Follow { breached, ordinary, .. } = &mut flip {
+            let (_, note, reverted) = judge_live(s, host, lock, state, live, clock, true);
+            if let Some(line) = reverted { **breached = true; return line; }
+            if let Some(why) = watch_holds(s, state, clock.now()).filter(|_| *ordinary) {
+                state.prebuild = Some(Prebuild { sha: sha.to_owned(), job: None, at: now, watched: live.to_owned() });
+                return Ok(format!("yield: the watch on {} holds {} again: {why}{note}", short(live), short(sha)));
+            }
+            judged_note = note;
+        }
+    }
     let flip_at = clock.now();
-    if let Some(why) = newer_intent(host, s, sha, clock) {
-        return Ok(why);
+    if !matches!(flip, Flip::Revert { .. }) {
+        if let Some(why) = newer_intent(host, s, sha, clock) { return Ok(why); }
     }
     if unit_prop(host, &s.front_unit, "KillMode", wt) != "control-group" {
         return Err("no verified rollback without KillMode=control-group; nothing flipped".to_owned());
     }
-    let before = sample_front(host, s, &prev, wt).map_err(|e| format!("the serving front did not read before the flip, nothing flipped: {e}"))?;
+    let serving = sample_front(host, s, &prev, wt);
+    // Only a way back replaces a front that is not there, or one that answers nobody.
+    let cold = matches!(flip, Flip::Revert { silent } if silent || serving.is_err());
+    let before = if cold { FrontIdentity::nobody() } else { serving.map_err(|e| format!("the serving front did not read before the flip, nothing flipped: {e}"))? };
     let (prior_drop_in, _, metadata) = fleetd_infra::fs::read_no_follow_meta(&front_drop_in_path(s), u64::MAX, false)
         .map_err(|e| format!("read prior drop-in: {e}"))?;
     let prior_drop_in_mode = metadata.permissions().mode() & 0o777;
     if drop_in_release(std::str::from_utf8(&prior_drop_in).map_err(|e| e.to_string())?).map(|p| p.join("bin/fleetd")).as_deref() != Some(prev.as_path()) {
         return Err("the previous drop-in does not name the verified serving release".to_owned());
     }
-    let prior_image = host.running_image(before.pid)?;
-    if prior_image != fleetd_infra::crypto::sha256_file(&prev).map_err(|e| format!("{}: {e}", prev.display()))? {
+    let on_disk = fleetd_infra::crypto::sha256_file(&prev).map_err(|e| format!("{}: {e}", prev.display()))?;
+    let prior_image = if cold { on_disk.clone() } else { host.running_image(before.pid)? };
+    if prior_image != on_disk {
         return Err("the serving binary differs from its on-disk image; no verified rollback".to_owned());
     }
     // The lock and journal cover the child even if the tick dies; recovery always precedes reconciliation.
     let mut activation = Activation {
         from: live.to_owned(), to: sha.to_owned(), at: flip_at, prior_drop_in, prior_drop_in_mode, prior_image, before,
-        reverts_breached_release: matches!(flip, Flip::Revert), watch: None, phase: ActivationPhase::Prepared,
+        reverts_breached_release: matches!(flip, Flip::Revert { .. }), watch: None, phase: ActivationPhase::Prepared,
     };
     save_json(&activation_path(s), &activation)?;
+    let opened_note = journal_flip(s, &activation, FlipStep::Opened, flip_at);
     let exe = rel.join("bin/fleetd");
-    let swap = fenced(host, lock, &["sh", "scripts/front-swap", "--unit", &s.front_unit, "--state-root", &s.front_state_root.display().to_string(), &exe.display().to_string()], wt);
+    let swap = if cold { cold_start(s, host, lock, &activation, wt) } else {
+        fenced(host, lock, &["sh", "scripts/front-swap", "--unit", &s.front_unit, "--state-root", &s.front_state_root.display().to_string(), &exe.display().to_string()], wt)
+    };
     // front-swap's exit is not the verdict: it can exit nonzero while the candidate serves. The serving executable is.
     let serving = serves(host, s, sha, wt);
     let swap_note = match (&swap, &serving) {
@@ -2447,7 +3182,8 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
         (Ok(_), Err(e)) => format!(" (front-swap returned 0; which release serves did not read ({e}), so the canary judges it)"),
         (Err(e), Err(u)) => return Err(format!("flip to {} did not prove drain; rollback is pending: {e}; which release serves after the swap did not read ({u})", short(sha))),
     };
-    let verdict = (|| {
+    // A new release sits out the canary before live and the units follow the front.
+    let verdict = if matches!(flip, Flip::Revert { .. }) { finish_revert(s, host, lock, &activation) } else { (|| {
         let first = sample_front(host, s, &exe, wt)?;
         require_drained(host, &activation.before)?;
         if first.restarts != activation.before.restarts { return Err("the manager restarted the front during the swap".to_owned()); }
@@ -2456,12 +3192,12 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
         if sample_front(host, s, &exe, wt)? != first || front_live_sha(s).ok().as_deref() != Some(sha) {
             return Err("the ready process or configured release changed during the canary".to_owned());
         }
-        Ok(first)
-    })();
-    let ready = match verdict {
-        Ok(ready) => ready,
+        Ok((first, s.canary_s))
+    })() };
+    let (ready, waited) = match verdict {
+        Ok(proven) => proven,
         Err(why) => {
-            let rollback = match resolve_pending(s, host, lock, state, &activation, now) {
+            let rollback = match resolve_pending(s, host, lock, state, &activation, now, clock) {
                 Ok(rolled_back) => rolled_back,
                 Err(e) => e,
             };
@@ -2472,27 +3208,37 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
         let units = release_units_for_watch(s);
         let floor_read = read_release_units(host, &units, &s.scratch);
         let unit_floor_known = floor_read.is_some();
+        let unit_restarts = floor_read.iter().flatten()
+            .filter_map(|(u, v)| Some((u.clone(), release_follow_watch::UnitRestarts { at: v.as_ref()?.restarts?, ..Default::default() }))).collect();
         // A rate for an active unit the read named; None (UNKNOWN) for one it saw active but could not read.
         let unit_floor = floor_read
             .map(|r| r.into_iter().map(|(u, v)| (u, v.filter(|v| v.up_s > 0).map(|v| v.cpu_s / v.up_s as f64))).collect())
             .unwrap_or_default();
+        let (baseline, from_note) = state.judged_from(live, baseline, clock.now());
+        judged_note.push_str(&from_note);
         activation.watch = Some(Watch {
-            sha: sha.to_owned(), previous: live.to_owned(), armed_at: host.now(),
+            sha: sha.to_owned(), previous: live.to_owned(), armed_at: clock.now(),
             pid: ready.pid, restarts: ready.restarts, baseline, points: Vec::new(), unanswered: 0,
-            units, unit_floor, unit_floor_known, unit_points: std::collections::BTreeMap::new(),
-            answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0,
+            units, unit_floor, unit_floor_known, unit_restarts, unit_points: std::collections::BTreeMap::new(),
+            answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0, health: Default::default(),
+            over: None,
         });
     }
     activation.phase = ActivationPhase::Committing { ready: ready.clone() };
     save_json(&activation_path(s), &activation)?;
-    let effects = complete_green(s, host, lock, state, &activation, &rel, wt, now)?;
-    Ok(format!("followed: {} -> {} ({behind} behind -> 0), canary green after {} s, pid {}{swap_note}{effects}", short(live), short(sha), s.canary_s, ready.pid))
+    let effects = complete_green(s, host, lock, state, &activation, &rel, wt, now, clock)?;
+    Ok(format!("followed: {} -> {} ({behind} behind -> 0), canary green after {waited} s, pid {}{swap_note}{opened_note}{effects}{judged_note}", short(live), short(sha), ready.pid))
+}
+
+/// How long a pass the selected release runs over the seats may take ([`RENDER_TIMEOUT_KEY`]).
+pub fn render_timeout_s(global: &Path) -> u64 {
+    fleet_setting(global, RENDER_TIMEOUT_KEY).and_then(|v| v.as_u64()).unwrap_or(crate::door::DoorSettings::DEFAULT_RENDER_TIMEOUT_SECS)
 }
 
 fn converge_homes(host: &mut dyn Host, lock: &InheritedLock, rel: &Path, global: &Path) -> String {
     let (bin, estate) = (rel.join("bin/fleetd").display().to_string(), global.display().to_string());
     let words = [bin.as_str(), "tick", "release", "follow", "seat-config", "--channel", "current", "--state-root", &estate];
-    let limit_s = fleet_setting(global, RENDER_TIMEOUT_KEY).and_then(|v| v.as_u64()).unwrap_or(crate::door::DoorSettings::DEFAULT_RENDER_TIMEOUT_SECS);
+    let limit_s = render_timeout_s(global);
     let said = command_result(&words, host.run_fenced_within(&argv(&words), rel, lock, limit_s));
     let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     match said {
@@ -2512,7 +3258,7 @@ fn converge_homes(host: &mut dyn Host, lock: &InheritedLock, rel: &Path, global:
 fn converge_units(host: &mut dyn Host, lock: &InheritedLock, rel: &Path, global: &Path) -> Result<String, String> {
     let (bin, estate) = (rel.join("bin/fleetd").display().to_string(), global.display().to_string());
     let words = [bin.as_str(), "tick", "release", "follow", "flip-units", "--channel", "current", "--state-root", &estate];
-    let limit_s = fleet_setting(global, RENDER_TIMEOUT_KEY).and_then(|v| v.as_u64()).unwrap_or(crate::door::DoorSettings::DEFAULT_RENDER_TIMEOUT_SECS);
+    let limit_s = render_timeout_s(global);
     let said = command_result(&words, host.run_fenced_within(&argv(&words), rel, lock, limit_s));
     let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     match said {
@@ -2526,18 +3272,123 @@ fn converge_units(host: &mut dyn Host, lock: &InheritedLock, rel: &Path, global:
     }
 }
 
-/// A green flip arms its own watch (or none). A watch still open here was cut short by this flip (a cure inside it, or
-/// the recovery of a revert it began), and is recorded so: its release was never live for a whole window.
-fn arm_watch(state: &mut FollowState, next: Option<Watch>, now: u64) {
+/// Move the commit and push guards onto the release `rel`, with its own binary: every guarded repository whose
+/// hooks name another release's programs, or the link `live`, or are not the text the installer left there. The
+/// repositories are the installer's record (fleetd-infra guardhooks.rs), the registered checkouts and those of the
+/// lease book; one with a guard that stands in no record is recorded here. A hook names the release that wrote it,
+/// so one that does not move goes on judging with that release, which the gc keeps; it is named here, and the next
+/// tick tries again. A repository with no guard is never given one, and none changes its profile. "" when every one
+/// is there.
+pub fn converge_hooks(host: &mut dyn Host, lock: &InheritedLock, rel: &Path, global: &Path, estate_root: &Path) -> String {
+    use fleetd_infra::guardhooks::{self, Guard};
+    let (fleetd, live) = (rel.join("bin/fleetd"), estate_root.join(LIVE_LINK).join("bin/fleetd"));
+    let all_name = |guards: &[Guard], program: &Path| guards.iter().all(|g| g.fleetd == program);
+    let mut note = String::new();
+    let mut repos = BTreeSet::new();
+    for read in [guardhooks::recorded(estate_root).map_err(|e| format!("the guard record: {e}")),
+        guardhooks::registered(global, &fleetd_infra::fabhome::for_global(global)),
+        fleetd_infra::claimsbook::repositories(global).map_err(|e| format!("the lease book: {e}"))] {
+        match read {
+            // By its real path, the one the installer records it under.
+            Ok(found) => repos.extend(found.into_iter().map(|repo| std::fs::canonicalize(&repo).unwrap_or(repo))),
+            Err(e) => note.push_str(&format!("; hooks NOT all read ({e})")),
+        }
+    }
+    let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (mut moved, mut healed, mut kept, mut why) = (0, 0, Vec::new(), String::new());
+    let mut stale = [("leak", Vec::new()), ("rail", Vec::new())];
+    for repo in repos {
+        let guards = match guardhooks::armed(&repo) {
+            Ok(guards) if guards.is_empty() => continue,
+            Ok(guards) => guards,
+            Err(e) => { why = e.to_string(); kept.push(repo); continue; }
+        };
+        if let Err(e) = guardhooks::record(estate_root, &repo) { note.push_str(&format!("; {} NOT recorded as guarded ({e})", repo.display())); }
+        if !all_name(&guards, &fleetd) || !guardhooks::as_written(estate_root, &repo, &guards) {
+            stale[usize::from(guards.iter().any(|g| g.rail))].1.push((repo, guards));
+        }
+    }
+    for (profile, repos) in stale {
+        if repos.is_empty() { continue; }
+        let mut words = argv(&[&fleetd.display().to_string(), "commit-guard", "install", "--apply", "--profile", profile]);
+        for (repo, _) in &repos { words.extend(["--repo".to_owned(), repo.display().to_string()]); }
+        let (code, said) = host.run_fenced_within(&words, rel, lock, render_timeout_s(global));
+        // Read back, never the exit code: a release from before the fixed path writes hooks that name live, and one from
+        // before the record of what it wrote leaves none.
+        for (repo, before) in repos {
+            let now = guardhooks::armed(&repo).unwrap_or_default();
+            let there = !now.is_empty() && all_name(&now, &fleetd);
+            if there && now == before && guardhooks::as_written(estate_root, &repo, &now) {
+                // The installer's text already, only not on record.
+            } else if now != before && (there || (!now.is_empty() && all_name(&now, &live))) {
+                *(if all_name(&before, &fleetd) { &mut healed } else { &mut moved }) += 1;
+            } else {
+                if why.is_empty() { why = line(said.lines().find(|l| l.contains("REFUSED")).or(said.lines().last()).unwrap_or(&format!("exit {code}, it said nothing"))); }
+                kept.push(repo);
+            }
+        }
+    }
+    if moved > 0 { note.push_str(&format!("; hooks: {moved} repositor(ies) moved onto this release")); }
+    if healed > 0 { note.push_str(&format!("; hooks: {healed} repositor(ies) held text this release did not write, put back (the found text is beside each, <hook>.{})", guardhooks::REPLACED)); }
+    if let Some(first) = kept.first() {
+        note.push_str(&format!("; hooks of {} repositor(ies) NOT moved, each still runs the release it names (first {}: {why})", kept.len(), first.display()));
+    }
+    note
+}
+
+fn not_judged_key(w: &Watch) -> String { format!("release-not-judged/{}-{}", short(&w.sha), w.armed_at) }
+
+/// Why a watch that ends with no breach is no green one: what it never judged. None is a judged release.
+fn never_judged(w: &Watch, s: &WatchSettings) -> Option<String> {
+    if release_follow_watch::health_judged(w, s) { return None; }
+    release_follow_watch::health_never_judged(w, s)
+}
+
+/// One more release taken back, at `now`.
+fn note_setback(state: &mut FollowState, now: u64) {
+    let count = state.setback.map_or(0, |b| b.count).saturating_add(1);
+    state.setback = Some(Setback { count, at: now });
+}
+
+/// The tick that judged the breach died before it recorded the watch's end: it ends red, whether or not the relief release
+/// held. Left open on a breached release that serves again, it could pass.
+fn end_breached_watch(state: &mut FollowState, breached: &str, now: u64) {
+    if let Some(open) = state.watch.take_if(|w| w.sha == breached) {
+        release_follow_watch::record_end(&mut state.watch_ends, &open, now, WatchOutcome::Breached);
+    }
+}
+
+/// A green flip arms its own watch (or none). A watch still open here was cut short by this flip (a cure inside it), and is
+/// recorded so by [`cut_open_watch`]: its release was never live for a whole window.
+fn arm_watch(s: &ReleaseFollowerSettings, state: &mut FollowState, next: Option<Watch>, now: u64) {
     // A recovery that replays this flip after its state was saved finds its own watch already armed: that is no cut.
     if let Some(open) = state.watch.take().filter(|o| next.as_ref().is_none_or(|n| n.sha != o.sha || n.armed_at != o.armed_at)) {
-        release_follow_watch::record_end(&mut state.watch_ends, &open, now, WatchOutcome::Cut);
+        cut_open_watch(s, state, &open, now, "");
     }
     state.watch = next;
 }
 
+/// A watch still open while its release stopped being the live one was cut short: its release was never live for a whole
+/// window. One cut before it judged anything is recorded not judged and paged, as at a window's end, whether this follower's
+/// own flip replaced it ([`arm_watch`]) or another hand did ([`watch_tick`]: a hand mint, a later flip it did not make).
+/// `how` says what replaced it, empty for this follower's own flip. -> why it was never judged, when it was not.
+fn cut_open_watch(s: &ReleaseFollowerSettings, state: &mut FollowState, open: &Watch, now: u64, how: &str) -> Option<String> {
+    let blind = never_judged(open, &s.watch);
+    let stood = blind.is_none() && release_follow_watch::holds(open, &s.watch, s.min_interval_s, now).is_none();
+    if stood { state.setback = None; }
+    release_follow_watch::record_end(&mut state.watch_ends, open, now, if blind.is_some() { WatchOutcome::NotJudged } else if stood { WatchOutcome::Stood } else { WatchOutcome::Cut });
+    if let Some(why) = &blind {
+        let after = now.saturating_sub(open.armed_at);
+        let replaced = if how.is_empty() { format!("was replaced {after} s after") } else { format!("was replaced {how} {after} s after") };
+        owe_page(state, not_judged_key(open), format!("Release {} {replaced} its flip, inside its post-flip watch, and {why}. \
+            Nothing says whether it was good; its burn may be in the pre-flip reading the next release is judged against.",
+            short(&open.sha)), now);
+    }
+    blind
+}
+
 #[allow(clippy::too_many_arguments)]
-fn complete_green(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, a: &Activation, rel: &Path, cwd: &Path, now: u64) -> Result<String, String> {
+fn complete_green(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, a: &Activation, rel: &Path, cwd: &Path, now: u64, clock: &TickClock) -> Result<String, String> {
     point_live(&s.estate_root, &a.to)?;
     let skills_adopted = adopt_legacy_skills_hub(s)
         .map_err(|e| format!("skills hub adoption still pending: {e}"))?;
@@ -2567,12 +3418,23 @@ fn complete_green(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &Inher
     // A new release is live (or a breached one gone): the next watch starts its own pre-build and wake.
     state.prebuild = None;
     state.wake_at = None;
-    if a.reverts_breached_release { state.tried.insert(a.from.clone()); }
-    arm_watch(state, a.watch.clone().filter(|_| s.watch.window_s > 0), now);
+    if a.reverts_breached_release {
+        state.tried.insert(a.from.clone());
+        note_setback(state, now);
+        end_breached_watch(state, &a.from, now);
+    }
+    // The replaced release left the front at the swap, a canary before this.
+    arm_watch(s, state, a.watch.clone().filter(|_| s.watch.window_s > 0), a.at);
     save_state(&s.estate_root.join("follow-state.json"), state)?;
+    let journal = match &a.phase {
+        ActivationPhase::Committing { ready } => journal_flip(s, a, FlipStep::Served(ready), clock.now()),
+        ActivationPhase::Prepared => String::new(),
+    };
     save_json(&activation_path(s), &Option::<Activation>::None)?;
     let watch = armed_watch_note(&s.watch, state.watch.as_ref());
-    Ok(format!("; skills: live -> {}, {skills_adopted} hub entr(ies) adopted from the prior front{culture_links}; {bins} hub bin entr(ies) moved onto live/{ENTRY_POINTS_DIR}{units}{homes}{watch}", short(&a.to)))
+    // Last, the flip on record: it starts git in every guarded repository, and one it does not reach keeps a guard that works.
+    let hooks = s.hook_homes.as_deref().map(|global| converge_hooks(host, lock, rel, global, &s.estate_root)).unwrap_or_default();
+    Ok(format!("; skills: live -> {}, {skills_adopted} hub entr(ies) adopted from the prior front{culture_links}; {bins} hub bin entr(ies) moved onto live/{ENTRY_POINTS_DIR}{units}{homes}{hooks}{journal}{watch}", short(&a.to)))
 }
 
 #[cfg(test)]
@@ -2673,6 +3535,211 @@ mod tests {
         std::fs::write(path, body).expect("write file");
     }
 
+    struct ProofUnits(Vec<Vec<String>>);
+    impl Host for ProofUnits {
+        front_process!(none);
+        fn sleep(&mut self, _: u64) {}
+        fn run(&mut self, argv: &[String], _: &Path) -> (i32, String) {
+            if argv[0] != "systemd-run" { return (3, "inactive".to_owned()); }
+            self.0.push(argv.to_vec());
+            (0, String::new())
+        }
+    }
+
+    fn proof_estate(tag: &str) -> (PathBuf, ReleaseFollowerSettings, [String; 3]) {
+        let root = std::env::temp_dir().join(format!("release-proof-{tag}-{}", std::process::id()));
+        let mut s = make_settings(&root, &"a".repeat(40));
+        (s.enabled, s.release_proof_per_day) = (true, 2);
+        (root, s, ["a", "b", "c"].map(|x| x.repeat(40)))
+    }
+
+    fn proof_row(root: &Path, release: &str, at: u64, end: &str) {
+        use std::io::Write;
+        let row = serde_json::json!({"release": release, "at": at, "exit": i32::from(end != "pass"), "job": "job_1", "end": end});
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(root.join(crate::release_follow_proof::RECORD)).unwrap();
+        writeln!(f, "{row}").unwrap();
+    }
+
+    /// One staging proof per promoted release and at most the day's number: 41 publish builds in a day came from proving
+    /// every landed commit. A release the limit passes over is said once.
+    #[test]
+    fn a_release_is_proven_once_and_only_so_many_start_a_day() {
+        use crate::release_follow_proof::{converge, ReleaseProof, RECORD};
+        let (root, s, [a, b, c]) = proof_estate("limit");
+        let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
+        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, live, now, &mut |_| Ok(()));
+        assert!(step(&a, 1_000).0.contains("started"));
+        proof_row(&root, &a, 1_500, "pass");
+        assert_eq!(step(&a, 2_000), (String::new(), None), "one run a release");
+        assert!(step(&b, 3_000).0.contains("started"));
+        proof_row(&root, &b, 3_500, "pass");
+        assert!(step(&c, 4_000).0.contains("release_proof_per_day 2"), "the day's two are spent");
+        assert_eq!(step(&c, 5_000), (String::new(), None), "passed over is said once");
+        assert_eq!(std::fs::read_to_string(root.join(RECORD)).unwrap().matches("passed_over").count(), 1);
+        assert!(step(&c, 1_000 + 86_400).0.contains("started"));
+        assert_eq!(host.0.len(), 3);
+        assert!(host.0[2].iter().any(|w| w.contains("launch.sh live")) && host.0[2].iter().any(|w| w.ends_with(&c)), "{:?}", host.0[2]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A red that comes after the next switch is still its release's red.
+    #[test]
+    fn a_release_proof_red_after_the_next_switch_is_paged() {
+        use crate::release_follow_proof::{converge, ReleaseProof};
+        let (root, s, [a, b, _]) = proof_estate("late");
+        let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
+        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, live, now, &mut |_| Ok(()));
+        step(&a, 1_000);
+        proof_row(&root, &a, 1_500, "red");
+        let page = step(&b, 2_000).1.expect("the red of a, with b live");
+        assert!(page.0 == a && page.1.contains("went red") && page.1.contains("job_1"), "{page:?}");
+        assert!(step(&b, 3_000).0.contains("started"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A unit that died (12 h limit, reboot, stop) leaves no row: one retry, then one page that blames no release.
+    #[test]
+    fn a_release_proof_with_no_row_is_retried_once_then_paged() {
+        use crate::release_follow_proof::{converge, ReleaseProof};
+        let (root, s, [a, ..]) = proof_estate("lost");
+        let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
+        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, live, now, &mut |_| Ok(()));
+        step(&a, 1_000);
+        assert!(step(&a, 2_000).0.contains("once more"));
+        let page = step(&a, 3_000).1.expect("no result, after the retry");
+        assert!(page.1.contains("no result") && !page.1.contains("went red"), "{page:?}");
+        assert_eq!(step(&a, 4_000), (String::new(), None));
+        assert_eq!(host.0.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The board reads "somebody was paged" from this row alone: it is written when the page arrives, never before.
+    #[test]
+    fn a_release_proof_page_that_arrives_is_recorded() {
+        use crate::release_follow_proof::RECORD;
+        struct Pager(Result<(), String>);
+        impl Host for Pager {
+            front_process!(none);
+            fn sleep(&mut self, _: u64) {}
+            fn run(&mut self, _: &[String], _: &Path) -> (i32, String) { (0, String::new()) }
+            fn page_lag(&mut self, _: &str, _: &str, _: &str) -> Result<(), String> { self.0.clone() }
+        }
+        let (root, mut s, [a, ..]) = proof_estate("paged");
+        s.page_seat = "lead".into();
+        let mut state = FollowState::default();
+        owe_page(&mut state, format!("release-proof:{a}"), "red".into(), 1);
+        deliver_owed(&s, &mut Pager(Err("nobody".into())), &mut state);
+        assert!(!s.estate_root.join(RECORD).exists(), "a page nobody got is no page");
+        deliver_owed(&s, &mut Pager(Ok(())), &mut state);
+        let row: serde_json::Value = serde_json::from_str(std::fs::read_to_string(s.estate_root.join(RECORD)).unwrap().trim()).unwrap();
+        assert_eq!((row["release"].as_str(), row["end"].as_str()), (Some(a.as_str()), Some("paged")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A lost run with the day's starts spent is paged at once, never left to block the next release in silence.
+    #[test]
+    fn a_release_proof_lost_with_the_day_spent_is_paged_at_once() {
+        use crate::release_follow_proof::{converge, ReleaseProof};
+        let (root, s, [a, b, c]) = proof_estate("spent");
+        let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
+        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, live, now, &mut |_| Ok(()));
+        step(&a, 1_000);
+        proof_row(&root, &a, 1_500, "pass");
+        assert!(step(&b, 2_000).0.contains("started"));
+        let page = step(&c, 3_000).1.expect("b left no row and no start is left for a retry");
+        assert!(page.0 == b && page.1.contains("no result"), "{page:?}");
+        assert!(step(&c, 4_000).0.contains("passed over"));
+        assert_eq!(host.0.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The proof's checks leg judges the release's tree against the release proved before it: the newest pass-or-red
+    /// row of the record for another release rides into the unit as STAGING_LIVE_CHECKS_BASE. A none, passed_over or
+    /// paged row, the live release's own rows and an empty record name no base (the leg is skipped then).
+    #[test]
+    fn a_release_proof_checks_base_is_the_release_proved_before() {
+        use crate::release_follow_proof::{converge, ReleaseProof};
+        let (root, s, [a, b, c]) = proof_estate("checksbase");
+        proof_row(&root, &a, 1_000, "pass");
+        proof_row(&root, &b, 2_000, "none");
+        proof_row(&root, &c, 3_000, "red");
+        proof_row(&root, &c, 3_100, "paged");
+        let d = "d".repeat(40);
+        let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
+        let (said, page) = converge(&s, &mut host, &mut state, &root, &d, 4_000, &mut |_| Ok(()));
+        assert!(said.contains("started"), "{said}");
+        assert!(page.is_none(), "{page:?}");
+        assert_eq!(host.0.len(), 1);
+        let base = host.0[0].iter().find_map(|w| w.strip_prefix("STAGING_LIVE_CHECKS_BASE=")).unwrap_or_default();
+        assert_eq!(base, c, "the newest judged release; a red proof still proved its tree");
+        // The first proof of all names none: an empty record gives the unit an empty base.
+        let (root2, s2, [e, ..]) = proof_estate("checksbase-first");
+        let (mut host2, mut state2) = (ProofUnits(Vec::new()), ReleaseProof::default());
+        converge(&s2, &mut host2, &mut state2, &root2, &e, 1_000, &mut |_| Ok(()));
+        let base2 = host2.0[0].iter().find_map(|w| w.strip_prefix("STAGING_LIVE_CHECKS_BASE=")).unwrap_or("");
+        assert_eq!(base2, "");
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root2).unwrap();
+    }
+
+    /// A release whose checks leg went red must never become the next proof's STAGING_LIVE_CHECKS_BASE: every
+    /// ratcheted check subtracts findings present in --base, so advancing past a checks-red release bleaches its
+    /// violation and turns the next unrelated release green. A release whose staging arm went red while checks
+    /// passed still proved its tree clean and advances the base.
+    #[test]
+    fn a_checks_red_release_does_not_become_the_next_proofs_checks_base() {
+        use crate::release_follow_proof::{converge, start_argv, ReleaseProof, RECORD};
+        let (root, s, [a, b, c]) = proof_estate("checks-no-bleach");
+        let (d, e) = ("d".repeat(40), "e".repeat(40));
+        let record = root.join(RECORD);
+        let run_unit = |rel: &str, body: &str| {
+            let argv = start_argv(&s, rel, &record, "");
+            let sh = &argv[argv.iter().position(|w| w == "--").unwrap() + 1..];
+            write_file(&s.repo.join("go/staging/launch.sh"), body);
+            std::process::Command::new(&sh[0]).args(&sh[1..]).current_dir(&s.repo).output().unwrap();
+        };
+        let next_base = |rel: &str, now: u64| {
+            let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
+            converge(&s, &mut host, &mut state, &root, rel, now, &mut |_| Ok(()));
+            host.0[0].iter().find_map(|w| w.strip_prefix("STAGING_LIVE_CHECKS_BASE=")).unwrap_or_default().to_owned()
+        };
+        // a passes both staging and checks; b fails checks alone -> c must still compare against a, not b.
+        run_unit(&a, "echo 'proof: checks passed'; echo 'proof: release passed'");
+        run_unit(&b, "echo 'fab: job job_0123456789abcdef01234567 ACCEPTED'; echo 'proof: checks red'; exit 1");
+        assert_eq!(next_base(&c, 4_000), a, "checks-red release b must not bleach its violation as c's base");
+        // c fails both staging and checks -> d must still compare against a, not c.
+        run_unit(&c, "echo 'fab: job job_0123456789abcdef01234567 ACCEPTED'; echo 'proof: checks red'; echo 'proof: release red'; exit 1");
+        assert_eq!(next_base(&d, 5_000), a, "release c failing both staging and checks must not advance the base");
+        // d fails staging while checks pass -> e advances its base to d.
+        run_unit(&d, "echo 'fab: job job_0123456789abcdef01234567 ACCEPTED'; echo 'proof: checks passed'; echo 'proof: release red'; exit 1");
+        assert_eq!(next_base(&e, 6_000), d, "staging-red release whose checks passed advances the checks base");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_release_proof_row_blames_the_release_only_on_its_own_verdict() {
+        use crate::release_follow_proof::{start_argv, RECORD};
+        let (root, s, [a, ..]) = proof_estate("row");
+        let record = root.join(RECORD);
+        let argv = start_argv(&s, &a, &record, "");
+        let sh = &argv[argv.iter().position(|w| w == "--").unwrap() + 1..];
+        for (body, end) in [
+            ("echo 'fab: job job_0123456789abcdef01234567 ACCEPTED'; echo 'proof: release red'; exit 1", "red"),
+            ("echo 'proof: release passed'", "pass"),
+            ("echo 'proof: release passed'; exit 1", "none"),
+            ("echo 'launch: refused'; exit 2", "none"),
+            ("echo 'fab: job job_0123456789abcdef01234567 ACCEPTED'; echo 'proof: checks red'; exit 1", "red"),
+        ] {
+            write_file(&s.repo.join("go/staging/launch.sh"), body);
+            std::process::Command::new(&sh[0]).args(&sh[1..]).current_dir(&s.repo).output().unwrap();
+            let rows = std::fs::read_to_string(&record).unwrap();
+            let row: serde_json::Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+            assert_eq!(row["end"], end, "{body}: {row}");
+            assert_eq!(row["job"] == "job_0123456789abcdef01234567", end == "red", "{row}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn make_settings(root: &Path, front_sha: &str) -> ReleaseFollowerSettings {
         let estate = root.join("estate/runtime");
         let units = root.join("units");
@@ -2704,8 +3771,7 @@ mod tests {
             quiet_start: String::new(),
             quiet_end: String::new(),
             canary_s: 300,
-            land_runs: root.join("land_runs.jsonl"),
-            now_priorities: vec!["p0".to_owned()],
+            land_settings: root.join("land/fleet.json"),
             breakglass_ttl_s: 7200,
             client_root: root.join("clients"),
             hub_bin_dir: root.join("bin"),
@@ -2720,8 +3786,10 @@ mod tests {
             build_min_core_speed: BUILD_MIN_CORE_SPEED_DEFAULT,
             lag: LagPage::default(),
             hook_homes: None,
-            land_repin: LandRepinSettings::off(),
-            revert_rehearsal: RevertRehearsalSettings::off(),
+            page_seat: String::new(),
+            cost_cleanroom: false,
+            outputs: OutputsSettings::off(),
+            release_proof_per_day: 0,
             fab_home: None,
         }
     }
@@ -2816,7 +3884,7 @@ mod tests {
             before: FrontIdentity { pid: 0, start_ticks: 0, boot_id: String::new(), restarts: 0 },
             reverts_breached_release: true, watch: None, phase: ActivationPhase::Prepared,
         };
-        let said = complete_green(&s, &mut host, &lock, &mut state, &activation, &rel, &s.estate_root, 1).expect("the flip stands");
+        let said = complete_green(&s, &mut host, &lock, &mut state, &activation, &rel, &s.estate_root, 1, &TickClock::new(1)).expect("the flip stands");
         assert!(said.contains("units child render failed") && said.contains("exit 2"), "{said}");
         let unit = std::fs::read_to_string(s.unit_dir.join(format!("{UNIT_BASE}.service"))).expect("the follower's unit");
         assert!(unit.contains(&format!("{}/bin/fleetd", rel.display())), "the units name the put-back release: {unit}");
@@ -2897,19 +3965,6 @@ mod tests {
     fn bare_settings() -> ReleaseFollowerSettings { make_settings(&std::env::temp_dir().join(format!("release-follower-decide-{}", std::process::id())), LIVE) }
 
     #[test]
-    fn a_p0_land_in_the_range_flips_inside_min_interval_and_quiet() {
-        let s = bare_settings();
-        let urgent = Urgency::Land { priority: "p0".to_owned(), head: P0.to_owned() };
-        match decide(LIVE, P0, 91, 60, NOW, &flipped_recently(), &s, Some(&urgent)) {
-            Decision::Follow { sha, why } => { assert_eq!(sha, P0); assert!(why.contains("p0 land") && why.contains("min_interval_s"), "{why}"); }
-            held => panic!("a p0 cure must ship on the next follow, got {held:?}"),
-        }
-        // A tried commit is never deployed twice, a cure or not.
-        let tried = FollowState { tried: [P0.to_owned()].into(), ..flipped_recently() };
-        assert!(matches!(decide(LIVE, P0, 91, 60, NOW, &tried, &s, Some(&urgent)), Decision::Hold(_)));
-    }
-
-    #[test]
     fn a_break_glass_intent_flips_inside_both_waits() {
         let s = bare_settings();
         let urgent = Urgency::BreakGlass { actor: "meta".to_owned() };
@@ -2917,6 +3972,9 @@ mod tests {
             Decision::Follow { sha, why } => { assert_eq!(sha, P0); assert!(why.starts_with("break glass by meta"), "{why}"); }
             held => panic!("break glass must not wait, got {held:?}"),
         }
+        // A tried commit is never deployed twice, a cure or not.
+        let tried = FollowState { tried: [P0.to_owned()].into(), ..flipped_recently() };
+        assert!(matches!(decide(LIVE, P0, 91, 60, NOW, &tried, &s, Some(&urgent)), Decision::Hold(_)));
     }
 
     #[test]
@@ -2928,6 +3986,11 @@ mod tests {
         }
         assert!(matches!(decide(LIVE, P0, 12, 60, NOW, &FollowState::default(), &s, None), Decision::Hold(w) if w.contains("quiet_s")));
         assert!(matches!(decide(LIVE, P0, 12, 5000, NOW, &FollowState::default(), &s, None), Decision::Follow { .. }));
+        // A head that is built waits for no quiet, and still for the interval; another head is as young as it was.
+        let built = |sha: &str, last_flip_at| FollowState { prebuild: Some(Prebuild { sha: sha.to_owned(), job: None, at: NOW, watched: LIVE.to_owned() }), last_flip_at, ..FollowState::default() };
+        assert!(matches!(decide(LIVE, P0, 12, 60, NOW, &built(P0, None), &s, None), Decision::Follow { sha, .. } if sha == P0));
+        assert!(matches!(decide(LIVE, P0, 12, 60, NOW, &built(P0, Some(NOW - 1527)), &s, None), Decision::Hold(w) if w.contains("min_interval_s")));
+        assert!(matches!(decide(LIVE, P0, 12, 60, NOW, &built(SETTLED, None), &s, None), Decision::Hold(w) if w.contains("quiet_s")));
     }
 
     #[test]
@@ -2978,9 +4041,6 @@ mod tests {
             Decision::Follow { sha, .. } => assert_eq!(sha, P0),
             held => panic!("break glass passes the window as it passes the waits, got {held:?}"),
         }
-        let land = Urgency::Land { priority: "p0".to_owned(), head: P0.to_owned() };
-        assert!(matches!(decide(LIVE, P0, 12, 5000, now, &FollowState::default(), &s, Some(&land)), Decision::Follow { .. }),
-            "a now_priorities land shares the break-glass bypass and passes the window too");
     }
 
     #[test]
@@ -3015,9 +4075,6 @@ mod tests {
         fn run(&mut self, argv: &[String], _cwd: &Path) -> (i32, String) {
             let has = |w: &str| argv.iter().any(|a| a == w);
             if has("fetch") { return (0, String::new()); }
-            // The effective URL (insteadOf applied, credentials and case as configured) answers ls-remote --get-url, the
-            // command the fetch's own config resolves; `remote get-url` under another config names another endpoint.
-            if has("ls-remote") && has("--get-url") { return (0, format!("{EFFECTIVE}\n")); }
             if has("merge-base") && has("--is-ancestor") { return (0, String::new()); }
             if has("rev-parse") { return (0, format!("{TIP}\n")); }
             if has("worktree") && has("add") { self.added.push(argv.last().cloned().unwrap_or_default()); return (1, "refused in test".to_owned()); }
@@ -3038,19 +4095,30 @@ mod tests {
 
     #[test]
     fn a_quiet_hold_cannot_resurrect_the_reverted_prebuild() {
+        /// Main, whose tip reverts SETTLED.
+        struct Reverted { range: RangeHost }
+        impl Host for Reverted {
+            fn run(&mut self, args: &[String], cwd: &Path) -> (i32, String) {
+                if args.iter().any(|a| a.starts_with("--grep=")) { return (0, format!("revert: a land\n\nThis reverts commit {SETTLED}.\n")); }
+                if args.last().is_some_and(|a| *a == format!("{LIVE}..{SETTLED}")) { return (0, format!("{SETTLED}\n")); }
+                self.range.run(args, cwd)
+            }
+            fn sleep(&mut self, _: u64) {}
+            front_process!(range);
+        }
         let root = test_dir();
         let s = ReleaseFollowerSettings { quiet_s: 120, ..make_settings(&root, LIVE) };
         let prebuild = Prebuild { sha: SETTLED.into(), job: Some(JOB.into()), at: NOW - 90, watched: LIVE.into() };
         save_state(&s.estate_root.join("follow-state.json"), &FollowState { prebuild: Some(prebuild), ..FollowState::default() }).unwrap();
-        let mut host = RangeHost { added: vec![] };
+        let mut host = Reverted { range: RangeHost { added: vec![] } };
         // TIP reverted SETTLED 60s ago. SETTLED is still the quiet pick on both ticks.
         for now in [NOW, NOW + 30] {
             let result = run_tick(&s, &mut host, now);
-            assert!(host.added.is_empty(), "a second tick revived the stale build: {:?} {result:?}", host.added);
+            assert!(host.range.added.is_empty(), "a second tick revived the stale build: {:?} {result:?}", host.range.added);
             assert!(result.unwrap().contains("under release.follow.quiet_s"));
         }
         let _ = run_tick(&s, &mut host, NOW + 61);
-        assert_eq!(host.added, [TIP]);
+        assert_eq!(host.range.added, [TIP]);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -3094,20 +4162,6 @@ mod tests {
         }
     }
 
-    const ORIGIN: &str = "https://example.com/akapug/fleet.git";
-    /// origin as git resolves it for this checkout's fetch: userinfo, upper case and a trailing slash, the same repository.
-    const EFFECTIVE: &str = "HTTPS://user:tok@example.com/akapug/fleet.git/";
-
-    fn land_row(priority: &str, head: &str) -> String {
-        land_row_to(priority, head, ORIGIN, &format!("{head}; sets: a.jsonl"))
-    }
-
-    /// A pushed row as scripts/land writes it now: the typed result, and a detail with diagnostics after the sha.
-    fn land_row_to(priority: &str, head: &str, repo: &str, detail: &str) -> String {
-        let pushed = serde_json::json!({"repo": repo, "ref": PUSHED_REF, "sha": head});
-        format!("{}\n", serde_json::json!({"ts": "2026-12-11T11:22:32Z", "outcome": "pushed", "priority": priority, "detail": detail, "pushed": pushed}))
-    }
-
     fn tick_with(s: &ReleaseFollowerSettings) -> (Result<String, String>, Vec<String>, FollowState) {
         save_state(&s.estate_root.join("follow-state.json"), &flipped_recently()).expect("seed state");
         let mut host = RangeHost { added: Vec::new() };
@@ -3116,24 +4170,64 @@ mod tests {
         (said, host.added, state)
     }
 
-    /// Through the tick: a p0 land 600 s old (younger than quiet_s) moves the candidate up to its main commit and skips the
-    /// interval; the same land at normal priority holds on the clock.
+    /// The bound is on the command, not on its first process: a member it left behind held the pipes, and the tick kept
+    /// follow.lock for as long as that member lived.
     #[test]
-    fn a_tick_moves_the_candidate_up_to_a_young_p0_land_and_skips_both_waits() {
-        let root = test_dir();
-        let s = ReleaseFollowerSettings { flip_at_behind: 100, ..make_settings(&root, LIVE) };
-        write_file(&s.land_runs, &land_row("normal", P0));
-        let (said, added, _) = tick_with(&s);
-        assert!(said.as_ref().is_ok_and(|l| l.starts_with("hold: last flip 1527 s ago")), "{said:?}");
-        assert!(added.is_empty(), "{added:?}");
+    fn a_command_is_bounded_even_when_a_member_it_left_holds_its_pipes() {
+        let host = RealHost { timeout_s: 600, lag_page: &|_, _, _| Ok(()) };
+        for (tail, code) in [("exec sleep 12", -2), ("exit 0", 0)] {
+            let root = test_dir();
+            let script = format!("echo half; (sleep 12; echo > outlived) & {tail}");
+            let (got, text) = host.run_command(&argv(&["sh", "-c", &script]), &root, None, 2);
+            assert!(!root.join("outlived").exists(), "{tail}: the call returned only after the member it left had ended");
+            assert!(got == code && text.contains("half"), "{tail}: {got} {text}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
 
-        write_file(&s.land_runs, &format!("{}{}", land_row("normal", SETTLED), land_row("p0", P0)));
-        let (said, added, state) = tick_with(&s);
-        assert_eq!(added, vec![P0.to_owned()], "{said:?}");
-        let said = said.expect_err("the test host refuses the worktree");
-        assert!(said.contains("a p0 land (4e0c03e00e8e) is in the range"), "{said}");
-        assert_eq!(state.last.and_then(|l| l.get("candidate").cloned()), Some(serde_json::json!(P0)));
-        let _ = std::fs::remove_dir_all(&root);
+    /// A command that ended normally can leave a member behind with follow.lock, with or without its pipes: no later tick got
+    /// the lock while that member lived.
+    #[test]
+    fn a_member_a_fenced_command_left_does_not_keep_the_lock() {
+        let host = RealHost { timeout_s: 600, lag_page: &|_, _, _| Ok(()) };
+        for output in ["", ">/dev/null 2>&1"] {
+            let root = test_dir();
+            let path = root.join("follow.lock");
+            let lock = InheritedLock::try_exclusive(&path).expect("the tick's lock");
+            let (code, text) = host.run_command(&argv(&["sh", "-c", &format!("echo said; sleep 30 {output} & exit 0")]), &root, Some(&lock), 1);
+            assert!(code == 0 && text.contains("said"), "{output:?}: {code} {text}");
+            drop(lock);
+            let next = fleetd_infra::fs::LockGuard::exclusive_until(&path, std::time::Instant::now() + std::time::Duration::from_secs(5), std::time::Duration::from_millis(5));
+            assert!(next.is_ok(), "{output:?}: the next tick finds the lock taken");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// The front and `live` on two releases, and live cannot move: a note on a hold line was all that said so.
+    #[test]
+    fn a_split_between_the_front_and_live_that_cannot_heal_pages_once() {
+        struct Paged { inner: HoldHost, pages: Vec<(String, String)> }
+        impl Host for Paged {
+            fn run(&mut self, argv: &[String], cwd: &Path) -> (i32, String) { self.inner.run(argv, cwd) }
+            fn sleep(&mut self, _secs: u64) {}
+            fn page_lag(&mut self, _: &str, text: &str, key: &str) -> Result<(), String> { self.pages.push((key.to_owned(), text.to_owned())); Ok(()) }
+            front_process!(none);
+        }
+        // A release directory that is gone, and one that is there but not fit for seats.
+        for (front, present) in [(MISSING, false), (LIVE, true)] {
+            let root = test_dir();
+            let mut s = make_settings(&root, front);
+            s.page_seat = "release-owner".to_owned();
+            if present { write_file(&s.estate_root.join("releases").join(front).join(SKILL), "unfit"); }
+            write_file(&s.estate_root.join("releases").join(OLD).join(SKILL), "old skill");
+            std::os::unix::fs::symlink(format!("releases/{OLD}"), s.estate_root.join(LIVE_LINK)).expect("seed live");
+            let mut host = Paged { inner: HoldHost { main: front, tip: None }, pages: vec![] };
+            for now in [6000, 6300] { run_tick(&s, &mut host, now).expect("a hold"); }
+            let split: Vec<_> = host.pages.iter().filter(|(key, _)| key.starts_with("release-split/")).collect();
+            assert_eq!(split.len(), 1, "{:?}", host.pages);
+            assert!(split[0].1.contains(short(front)) && split[0].1.contains(short(OLD)), "{split:?}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// Through the verb's ledger: an intent for a commit ahead of live deploys inside both waits, and its outcome row closes it.
@@ -3141,7 +4235,7 @@ mod tests {
     fn a_recorded_break_glass_intent_is_deployed_by_the_next_tick_and_closed() {
         let root = test_dir();
         let s = ReleaseFollowerSettings { flip_at_behind: 100, ..make_settings(&root, LIVE) };
-        let req = crate::follow::BreakGlassRequest { sha: TIP.to_owned(), actor: "meta".to_owned(), reason: "crash cure".to_owned(), ttl_secs: None, proof: None };
+        let req = crate::follow::BreakGlassRequest { sha: TIP.to_owned(), actor: "meta".to_owned(), reason: "crash cure".to_owned(), ttl_secs: None };
         record_break_glass(&s, &req, NOW - 30).expect("intent");
         assert!(record_break_glass(&s, &crate::follow::BreakGlassRequest { actor: String::new(), ..req.clone() }, NOW).is_err());
         assert_eq!(open_intent(&s, NOW).expect("ledger").map(|i| i.sha), Some(TIP.to_owned()));
@@ -3163,7 +4257,7 @@ mod tests {
     fn an_open_watch_holds_an_ordinary_follow() {
         let root = test_dir();
         let s = ReleaseFollowerSettings { watch: WatchSettings { window_s: 1200, unanswered_ticks: 2, ..WatchSettings::off() }, ..make_settings(&root, LIVE) };
-        let watch = Watch { sha: LIVE.to_owned(), previous: OLD.to_owned(), armed_at: NOW - 100, pid: 7, restarts: 0, baseline: None, points: vec![], unanswered: 0, units: vec![], unit_floor: std::collections::BTreeMap::new(), unit_floor_known: true, unit_points: std::collections::BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0 };
+        let watch = Watch { sha: LIVE.to_owned(), previous: OLD.to_owned(), armed_at: NOW - 100, pid: 7, restarts: 0, baseline: None, points: vec![], unanswered: 0, units: vec![], unit_floor: std::collections::BTreeMap::new(), unit_floor_known: true, unit_restarts: Default::default(), unit_points: std::collections::BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0, health: Default::default(), over: None };
         save_state(&s.estate_root.join("follow-state.json"), &FollowState { watch: Some(watch), ..FollowState::default() }).expect("seed state");
         let mut host = RangeHost { added: Vec::new() };
         let said = run_tick(&s, &mut host, NOW).expect("a hold");
@@ -3175,32 +4269,46 @@ mod tests {
     }
 
     fn watch_on(sha: &str, previous: &str, armed_at: u64) -> Watch {
-        Watch { sha: sha.to_owned(), previous: previous.to_owned(), armed_at, pid: 7, restarts: 0, baseline: None, points: vec![], unanswered: 0, units: vec![], unit_floor: std::collections::BTreeMap::new(), unit_floor_known: true, unit_points: std::collections::BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0 }
+        Watch { sha: sha.to_owned(), previous: previous.to_owned(), armed_at, pid: 7, restarts: 0, baseline: None, points: vec![], unanswered: 0, units: vec![], unit_floor: std::collections::BTreeMap::new(), unit_floor_known: true, unit_restarts: Default::default(), unit_points: std::collections::BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0, health: Default::default(), over: None }
     }
 
-    /// The record of ended watches outlives the flips after them (the export follow reads it), while the live release's
-    /// pass, as the lag page reads it, still ends at the next flip. A flip inside an open watch records that watch cut.
+    // danger: release: with every watch ended early by the next version, the public export never finds a release to take
+    #[test]
+    fn a_watch_runs_whole_when_none_did_for_whole_every_s() {
+        let s = WatchSettings { window_s: 1500, whole_every_s: 21_600, ..WatchSettings::off() };
+        let due = |ended: u64, outcome, armed: u64| {
+            let ends = [release_follow_watch::WatchEnd { sha: OLD.to_owned(), armed_at: ended - 1500, ended_at: ended, outcome }];
+            release_follow_watch::whole_due(&ends, &watch_on(LIVE, OLD, armed), &s, NOW).is_some()
+        };
+        assert!(!due(NOW - 3600, WatchOutcome::Passed, NOW - 700), "one ran whole an hour ago");
+        assert!(due(NOW - 21_600, WatchOutcome::Passed, NOW - 700), "the last whole one is six hours old");
+        assert!(due(NOW - 3600, WatchOutcome::Stood, NOW - 700), "one replaced early is no whole one");
+        assert!(!due(NOW - 21_600, WatchOutcome::Passed, NOW - 1500), "the window is over");
+    }
+
+    /// The record of ended watches outlives the flips after them (the export follow reads it). A flip inside an open watch
+    /// records that watch cut.
     #[test]
     fn a_passed_watch_outlives_the_next_flip_and_a_flip_inside_an_open_watch_cuts_it() {
         let mut state = FollowState { last_flip_at: Some(NOW - 2000), ..FollowState::default() };
         let w = watch_on(OLD, MISSING, NOW - 1900);
         release_follow_watch::record_end(&mut state.watch_ends, &w, NOW - 600, WatchOutcome::Passed);
-        assert_eq!(state.passed_watch_on(OLD), Some(NOW - 1900), "the live release's own pass");
+        let blind = FollowState { watch_ends: vec![release_follow_watch::WatchEnd { outcome: WatchOutcome::NotJudged, ..state.watch_ends[0].clone() }], ..FollowState::default() };
+        assert_eq!(release_follow_watch::passed_newest_first(&blind.watch_ends).count(), 0);
         // An ordinary flip OLD -> LIVE: no watch was open, so nothing is cut, and OLD's pass stays recorded.
         state.last_flip_at = Some(NOW - 500);
-        arm_watch(&mut state, Some(watch_on(LIVE, OLD, NOW - 400)), NOW - 400);
+        let off = bare_settings();
+        arm_watch(&off, &mut state, Some(watch_on(LIVE, OLD, NOW - 400)), NOW - 400);
         assert_eq!(state.watch_ends.len(), 1, "{:?}", state.watch_ends);
-        assert_eq!(state.passed_watch_on(OLD), None, "a pass before the last flip covers no lag");
-        assert_eq!(state.passed_watch_on(LIVE), None);
         // A cure flips LIVE -> TIP inside LIVE's open watch: LIVE was never live for its whole window.
         state.last_flip_at = Some(NOW - 100);
-        arm_watch(&mut state, Some(watch_on(TIP, LIVE, NOW - 50)), NOW - 50);
+        arm_watch(&off, &mut state, Some(watch_on(TIP, LIVE, NOW - 50)), NOW - 50);
         let ends: Vec<_> = state.watch_ends.iter().map(|e| (e.sha.as_str(), e.outcome)).collect();
         assert_eq!(ends, vec![(OLD, WatchOutcome::Passed), (LIVE, WatchOutcome::Cut)]);
         assert_eq!(release_follow_watch::passed_newest_first(&state.watch_ends).map(|e| e.sha.as_str()).collect::<Vec<_>>(), vec![OLD]);
         assert_eq!(state.watch.as_ref().map(|w| w.sha.as_str()), Some(TIP));
         // A recovery replaying that flip re-arms the same watch: nothing is cut.
-        arm_watch(&mut state, Some(watch_on(TIP, LIVE, NOW - 50)), NOW);
+        arm_watch(&off, &mut state, Some(watch_on(TIP, LIVE, NOW - 50)), NOW);
         assert_eq!(state.watch_ends.len(), 2, "{:?}", state.watch_ends);
         // The record is bounded.
         for i in 0..(release_follow_watch::WATCH_ENDS_KEPT as u64 + 5) {
@@ -3210,14 +4318,15 @@ mod tests {
         assert_eq!(state.watch_ends.last().map(|e| e.ended_at), Some(NOW + release_follow_watch::WATCH_ENDS_KEPT as u64 + 4));
     }
 
-    /// The one-slot record before `watch_ends` is read as the live release's pass, and never written again.
+    /// The one-slot record before `watch_ends` is read as the live release's pass, and never written again; what a follower wrote
+    /// of the landing engine's steps is passed over.
     #[test]
     fn a_legacy_passed_watch_reads_as_the_live_releases_pass() {
         let root = test_dir();
         let path = root.join("follow-state.json");
-        write_file(&path, &serde_json::json!({"last_flip_at": NOW - 900, "passed_watch": [LIVE, NOW - 800]}).to_string());
+        write_file(&path, &serde_json::json!({"last_flip_at": NOW - 900, "passed_watch": [LIVE, NOW - 800], "named": [{"sha": LIVE, "of": LIVE, "until": NOW}]}).to_string());
         let state = load_state(&path).expect("state");
-        assert_eq!(state.passed_watch_on(LIVE), Some(NOW - 800));
+        assert_eq!(state.watch_ends.last().map(|e| (e.sha.as_str(), e.armed_at)), Some((LIVE, NOW - 800)));
         let written = serde_json::to_value(&state).expect("json");
         assert!(written.get("passed_watch").is_none() && written["watch_ends"][0]["outcome"] == "passed", "{written}");
         let _ = std::fs::remove_dir_all(&root);
@@ -3226,20 +4335,24 @@ mod tests {
     /// The watch's pre-build, through the tick: tip TIP, the quiet pick `settled` (it moves between ticks), every range 91
     /// commits, every commit old enough, the front's pid 7 with `restarts` restarts, a keyed fab submit answered with JOB under
     /// the key it was asked (fab's replay: one key, one job), that job SUCCEEDED, and no artifact tree (the follow ends there).
-    /// A worktree add makes the candidate's go/client unless `refuse_worktree`.
-    struct PrebuildHost { tip: &'static str, settled: &'static str, job: &'static str, restarts: u64, refuse_worktree: bool, calls: Vec<Vec<String>> }
+    /// A worktree add makes the candidate's go/client unless `refuse_worktree`. `undone`: the commit main has reverted since,
+    /// itself the head of every range that ends on it.
+    struct PrebuildHost { tip: &'static str, settled: &'static str, job: &'static str, undone: Option<&'static str>, restarts: u64, refuse_worktree: bool, calls: Vec<Vec<String>> }
 
     const JOB: &str = "job_0123456789abcdef01234567";
     const JOB2: &str = "job_fedcba9876543210fedcba98";
 
     impl PrebuildHost {
-        fn new(settled: &'static str) -> Self { Self { tip: settled, settled, job: JOB, restarts: 0, refuse_worktree: false, calls: Vec::new() } }
+        fn new(settled: &'static str) -> Self { Self { tip: settled, settled, job: JOB, undone: None, restarts: 0, refuse_worktree: false, calls: Vec::new() } }
         fn submits(&self) -> Vec<String> {
             self.calls.iter().filter(|a| a.first().is_some_and(|w| w == "fab") && a.get(1).is_some_and(|w| w == "test"))
                 .map(|a| a.windows(2).find(|w| w[0] == "--key").map(|w| w[1].clone()).unwrap_or_default()).collect()
         }
         fn added(&self) -> Vec<String> {
             self.calls.iter().filter(|a| a.iter().any(|w| w == "worktree") && a.iter().any(|w| w == "add")).filter_map(|a| a.last().cloned()).collect()
+        }
+        fn cancelled(&self) -> Vec<String> {
+            self.calls.iter().filter(|a| a.len() > 3 && a[0] == "fab" && a[1] == "job" && a[2] == "cancel").map(|a| a[3].clone()).collect()
         }
         fn swapped_or_waited(&self) -> bool {
             self.calls.iter().any(|a| a.iter().any(|w| w == "scripts/front-swap" || w == "scripts/stage-fleetd")
@@ -3268,13 +4381,22 @@ mod tests {
             if argv.iter().any(|a| a.starts_with("FAB_ARTIFACT_DIR")) { return (1, "no artifact tree in test".to_owned()); }
             if has("fetch") { return (0, String::new()); }
             if has("merge-base") && has("--is-ancestor") { return (0, String::new()); }
+            if has("--git-common-dir") { return (0, format!("{}/.git\n", argv[4])); }
             if has("rev-parse") { return (0, format!("{}\n", self.tip)); }
-            if has("worktree") && has("remove") { return (0, String::new()); }
+            if has("worktree") && has("remove") {
+                // As git does: a checkout left behind would be taken for the next tick's own.
+                let _ = std::fs::remove_dir_all(argv.last().expect("a path"));
+                return (0, String::new());
+            }
             if has("worktree") && has("add") {
                 if self.refuse_worktree { return (1, "refused in test".to_owned()); }
                 let wt = PathBuf::from(&argv[argv.len() - 2]);
                 write_file(&wt.join("go/client/go.mod"), "module client\n");
                 return (0, String::new());
+            }
+            if let Some(undone) = self.undone {
+                if argv.iter().any(|a| a.starts_with("--grep=")) { return (0, format!("Revert \"a land\"\n\nThis reverts commit {}.\n", &undone[..10])); }
+                if has("rev-list") && !has("--count") && argv.last().is_some_and(|a| a.ends_with(&format!("..{undone}"))) { return (0, format!("{undone}\n")); }
             }
             if has("rev-list") && has("--topo-order") { return (0, self.tip.into()); }
             if has("rev-list") && has("--count") { return (0, "91\n".to_owned()); }
@@ -3290,11 +4412,40 @@ mod tests {
     /// An open watch on live (armed 100 s ago, window 1200 s, ops.stats unjudged), its flip 400 s ago: inside min_interval_s.
     fn watched(root: &Path) -> ReleaseFollowerSettings {
         let s = ReleaseFollowerSettings { min_interval_s: 900, flip_at_behind: 0, watch: WatchSettings { window_s: 1200, revert: true, unanswered_ticks: 0, ..WatchSettings::off() }, ..make_settings(root, LIVE) };
-        let watch = Watch { sha: LIVE.to_owned(), previous: OLD.to_owned(), armed_at: NOW - 100, pid: 7, restarts: 0, baseline: None, points: vec![], unanswered: 0, units: vec![], unit_floor: std::collections::BTreeMap::new(), unit_floor_known: true, unit_points: std::collections::BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0 };
+        let watch = Watch { sha: LIVE.to_owned(), previous: OLD.to_owned(), armed_at: NOW - 100, pid: 7, restarts: 0, baseline: None, points: vec![], unanswered: 0, units: vec![], unit_floor: std::collections::BTreeMap::new(), unit_floor_known: true, unit_restarts: Default::default(), unit_points: std::collections::BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0, health: Default::default(), over: None };
         // The steady state: the flip that armed the watch started its tick 400 s ago (a pre-built flip is its stage and
         // canary), so min_interval_s 900 still runs when the watch's first ticks come.
         save_state(&s.estate_root.join("follow-state.json"), &FollowState { watch: Some(watch), last_flip_at: Some(NOW - 400), ..FollowState::default() }).expect("seed state");
         s
+    }
+
+    /// What took a release back is on disk before live moves: the units that breached, and none when only the front did.
+    /// fabd-node reads it to leave fabd on a release taken back for another fault than fabd's.
+    #[test]
+    fn a_release_taken_back_says_which_units_were_at_fault() {
+        use release_follow_watch::UnitReading;
+        for (front, fabd, want) in [(true, false, vec![]), (true, true, vec!["fleet-fabd.service".to_owned()]), (false, true, vec!["fleet-fabd.service".to_owned()])] {
+            let root = test_dir();
+            let mut s = watched(&root);
+            s.watch.unit_crashes = 1;
+            let mut host = PrebuildHost::new(SETTLED);
+            host.refuse_worktree = true;
+            let lock = InheritedLock::try_exclusive(&root.join("follow.lock")).expect("lock");
+            let mut watch = watch_on(LIVE, OLD, NOW - 100);
+            watch.units = vec!["fleet-other.service".to_owned(), "fleet-fabd.service".to_owned()];
+            let mut state = FollowState { watch: Some(watch), ..FollowState::default() };
+            let unit = |restarts| Some(UnitReading { cpu_s: 1.0, up_s: 50, restarts: Some(restarts), release: Some(LIVE.to_owned()) });
+            let units = std::collections::BTreeMap::from([("fleet-other.service".to_owned(), unit(0)), ("fleet-fabd.service".to_owned(), unit(u64::from(fabd)))]);
+            let read = Sample { pid: 7, restarts: u64::from(front), ..Sample::default() };
+            let (_, ended) = watch_tick(&s, &mut host, &lock, &mut state, LIVE, Some(Ok(read)), Some(&units), &TickClock::new(NOW));
+            assert!(ended.is_some(), "front {front} fabd {fabd}: the watch breaches");
+            let on_disk = load_state(&s.estate_root.join("follow-state.json")).expect("the state written before the flip");
+            for back in [state.taken_back, on_disk.taken_back] {
+                assert_eq!(back, Some(TakenBack { sha: LIVE.to_owned(), relief: OLD.to_owned(), units: want.clone(), at: NOW }), "front {front} fabd {fabd}");
+            }
+            assert!(on_disk.watch.is_some_and(|w| w.sha == LIVE), "a tick that dies in the flip judges again");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// Release lag from serialized waits: the follow held for the whole watch and only then started its 610-1057 s
@@ -3341,15 +4492,15 @@ mod tests {
         // Both ancestry checks succeed, as on 8ab30e0084..7ba1bc6e51. Also cover a quiet pick that has not
         // caught up to the revert yet. The tip still passes through the ordinary quiet and ancestry guards:
         // (1) if the revert arrives after the watch (so prebuild is still SETTLED), SETTLED is skipped and TIP deploys;
-        // (2) if the revert settles during the watch, prebuild refreshes to TIP and SETTLED still never deploys.
+        // (2) if the revert lands during the watch, SETTLED's build is cancelled and TIP's takes its place.
         for settled in [SETTLED, TIP] {
             let root = test_dir();
             let s = watched(&root);
             let mut initial = PrebuildHost::new(SETTLED);
             run_tick(&s, &mut initial, NOW).unwrap();
             assert_eq!(initial.submits().len(), 1);
-            // Case 1: revert lands right as the watch closes; stale pre-build SETTLED must be skipped for TIP.
-            let mut late = PrebuildHost { tip: TIP, ..PrebuildHost::new(settled) };
+            // Case 1: revert lands right as the watch closes; the pre-built SETTLED must be skipped for TIP.
+            let mut late = PrebuildHost { tip: TIP, undone: Some(SETTLED), ..PrebuildHost::new(settled) };
             run_tick(&s, &mut late, NOW + 1200).expect_err("fixture publishes no artifacts");
             assert_eq!(late.added(), [TIP]);
             let pick = &status(&s).unwrap()["last_follow_decision"];
@@ -3358,13 +4509,14 @@ mod tests {
             assert_eq!(pick["candidate"], TIP);
             let _ = std::fs::remove_dir_all(root);
 
-            // Case 2: revert settles during the open watch; pre-build refreshes to TIP (never deploys SETTLED).
+            // Case 2: the revert lands during the open watch; TIP is pre-built instead (SETTLED never deploys).
             let root = test_dir();
             let s = watched(&root);
             let mut initial = PrebuildHost::new(SETTLED);
             run_tick(&s, &mut initial, NOW).unwrap();
-            let mut host = PrebuildHost { tip: TIP, ..PrebuildHost::new(settled) };
+            let mut host = PrebuildHost { tip: TIP, undone: Some(SETTLED), ..PrebuildHost::new(settled) };
             run_tick(&s, &mut host, NOW + 600).unwrap();
+            assert_eq!(host.cancelled(), [JOB]);
             assert_eq!(host.submits().len(), 1);
             assert!(host.submits()[0].starts_with(&format!("current-follow-{TIP}-")));
             assert!(host.added().is_empty());
@@ -3411,54 +4563,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn prebuild_refreshes_when_main_advances_during_watch_and_replays_new_tip_without_inline_rebuild() {
-        let root = test_dir();
-        let s = watched(&root);
-        let mut tick1 = PrebuildHost::new(SETTLED);
-        let said1 = run_tick(&s, &mut tick1, NOW).expect("watch hold");
-        assert_eq!(tick1.submits().len(), 1, "{said1}");
-        assert!(tick1.submits()[0].starts_with(&format!("current-follow-{SETTLED}-")));
-
-        // Main advances to TIP (already quiet) while the watch still has 500 s left.
-        let mut tick2 = PrebuildHost { job: JOB2, ..PrebuildHost::new(TIP) };
-        let said2 = run_tick(&s, &mut tick2, NOW + 600).expect("watch hold with refreshed prebuild");
-        let built_tip = tick2.submits();
-        assert_eq!(built_tip.len(), 1, "newer quiet tip must be pre-built during the watch: {said2}");
-        assert!(built_tip[0].starts_with(&format!("current-follow-{TIP}-")), "{built_tip:?}");
-        assert!(
-            tick2.calls.iter().any(|a| a.first().is_some_and(|w| w == "fab")
-                && a.get(1).is_some_and(|w| w == "job")
-                && a.get(2).is_some_and(|w| w == "cancel")
-                && a.get(3).is_some_and(|w| w == JOB)),
-            "stale pre-build job must be cancelled best-effort when superseded: {:?}",
-            tick2.calls
-        );
-        assert!(tick2.added().is_empty() && !tick2.swapped_or_waited());
-
-        // Another tick inside the watch with TIP unchanged: no duplicate submit.
-        let mut tick3 = PrebuildHost { job: JOB2, ..PrebuildHost::new(TIP) };
-        let said3 = run_tick(&s, &mut tick3, NOW + 900).expect("watch hold");
-        assert!(tick3.submits().is_empty(), "same tip must not be submitted twice: {said3}");
-        assert!(said3.contains("pre-built meanwhile"), "{said3}");
-
-        // Watch passes: TIP flips immediately by replaying the pre-built key with no `fab job wait`.
-        let mut tick4 = PrebuildHost { job: JOB2, ..PrebuildHost::new(TIP) };
-        let said4 = run_tick(&s, &mut tick4, NOW + 1200).expect_err("fixture publishes no artifacts");
-        assert_eq!(tick4.added(), vec![TIP.to_owned()], "{said4}");
-        assert_eq!(tick4.submits(), built_tip, "flip must replay the refreshed pre-build key");
-        assert!(
-            !tick4.calls.iter().any(|a| a.first().is_some_and(|w| w == "fab") && a.iter().any(|w| w == "wait")),
-            "finished pre-build must never call fab job wait: {:?}",
-            tick4.calls
-        );
-        let pick = &status(&s).unwrap()["last_follow_decision"];
-        assert_eq!(pick["prebuild_selected"], true);
-        assert_eq!(pick["prebuild"]["sha"], TIP);
-        assert_eq!(pick["candidate"], TIP);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     /// 12:54:47 incident + immediate-tip prebuild: when main tip is ahead of the quiet pick and still inside
     /// quiet_s during a watch, never pre-build the dead-on-arrival ancestor behind it — pre-build TIP immediately
     /// as a cache instead, and do not submit a second time once TIP settles.
@@ -3499,10 +4603,10 @@ mod tests {
     }
 
     /// Follow-up cure: a build is only a cache, so pre-building an unquiet tip during an open watch starts
-    /// immediately (saving quiet_s = 300 s and preventing empty pre-builds on a busy main), while quiet_s STILL
-    /// holds the flip itself once the watch closes.
+    /// immediately (saving quiet_s = 300 s and preventing empty pre-builds on a busy main), and quiet_s does not hold
+    /// the flip of what is built once the watch closes.
     #[test]
-    fn unquiet_tip_prebuilds_immediately_during_watch_while_flip_still_waits_for_quiet_s() {
+    fn unquiet_tip_prebuilds_immediately_during_watch_and_flips_as_the_watch_ends() {
         struct TimedTipHost { tip_at: u64, inner: PrebuildHost }
         impl Host for TimedTipHost {
             fn run(&mut self, argv: &[String], cwd: &Path) -> (i32, String) {
@@ -3533,15 +4637,8 @@ mod tests {
         assert!(host.inner.added().is_empty() && !host.inner.swapped_or_waited());
         assert_eq!(load_state(&s.estate_root.join("follow-state.json")).unwrap().prebuild.as_ref().map(|p| p.sha.as_str()), Some(TIP));
 
-        // Tick at NOW + 1101 (watch passes, but TIP is only 121 s old < quiet_s 300): MUST STILL REFUSE TO FLIP!
-        let said2 = run_tick(&s, &mut host, NOW + 1101).expect("quiet_s must still hold the flip");
-        assert!(said2.contains("under release.follow.quiet_s 300"), "flip must wait for quiet_s: {said2}");
-        assert!(host.inner.added().is_empty(), "must never flip an unquiet commit: {:?}", host.inner.added());
-        assert!(load_state(&s.estate_root.join("follow-state.json")).unwrap().watch.is_none());
-
-        // Tick at NOW + 1281 (TIP is now 301 s old >= quiet_s 300): flip replays the pre-built TIP without waiting.
-        host.inner.settled = TIP;
-        let said3 = run_tick(&s, &mut host, NOW + 1281).expect_err("fixture publishes no artifacts");
+        // Tick at NOW + 1101: the watch passes, TIP is only 121 s old, and its build is replayed without waiting.
+        let said3 = run_tick(&s, &mut host, NOW + 1101).expect_err("fixture publishes no artifacts");
         assert_eq!(host.inner.added(), vec![TIP.to_owned()], "{said3}");
         assert_eq!(host.inner.submits().last(), Some(&built[0]), "flip must replay the pre-built key");
         assert!(
@@ -3555,67 +4652,130 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// When an even newer unquiet tip arrives while an earlier unquiet pre-build is in flight during a watch,
-    /// cancel the superseded Fab job best-effort and immediately start pre-building the new tip (deduplicating
-    /// repeated ticks on the same tip so at most one pre-build job runs at a time).
+    /// An hour of that main: every watch ends in a flip of the one head built during it, and nothing is cancelled.
     #[test]
-    fn newer_unquiet_tip_cancels_in_flight_prebuild_and_starts_new_tip() {
-        const TIP2: &str = "7f8e9d0c1b2a3f4e5d6c7b8a9f0e1d2c3b4a5f6e";
-        struct RollingUnquietHost { tip_at: u64, inner: PrebuildHost }
-        impl Host for RollingUnquietHost {
+    fn a_main_that_moves_every_minute_still_flips_after_each_watch_with_one_build_each() {
+        /// Main's newest commit is named by its minute, and so is as old as the seconds past it.
+        struct BusyHost { now: u64, inner: PrebuildHost }
+        fn head(minute: u64) -> String { format!("{minute:040x}") }
+        impl Host for BusyHost {
             fn run(&mut self, argv: &[String], cwd: &Path) -> (i32, String) {
                 let has = |w: &str| argv.iter().any(|a| a == w);
-                if has("log") && has(self.inner.tip) {
-                    self.inner.calls.push(argv.to_vec());
-                    return (0, format!("{}\n", self.tip_at));
-                }
-                self.inner.run(argv, cwd)
+                let said = if has("rev-parse") || (has("rev-list") && has("--topo-order")) { head(self.now / 60) }
+                    else if has("rev-list") && has("-1") { head((self.now - 300) / 60) }
+                    else if has("log") && has("--format=%ct") { u64::from_str_radix(argv.last().unwrap(), 16).map_or(NOW - 4000, |minute| minute * 60).to_string() }
+                    else { return self.inner.run(argv, cwd) };
+                (0, said)
             }
-            fn sleep(&mut self, secs: u64) { self.inner.sleep(secs); }
+            fn sleep(&mut self, _: u64) {}
             front_process!(inner);
         }
         let root = test_dir();
-        let s = ReleaseFollowerSettings { quiet_s: 300, ..watched(&root) };
+        let mut s = ReleaseFollowerSettings { quiet_s: 300, ..watched(&root) };
+        let path = s.estate_root.join("follow-state.json");
+        let start = NOW - 100;
+        let mut host = BusyHost { now: start, inner: PrebuildHost::new(LIVE) };
+        let (mut flips, mut submits) = (Vec::new(), 0);
+        for now in (start..=start + 3600).step_by(TICK_S as usize) {
+            host.now = now;
+            let said = run_tick(&s, &mut host, now);
+            let Some(flipped) = host.inner.added().get(flips.len()).cloned() else {
+                assert!(said.as_ref().is_ok_and(|l| l.starts_with("hold:")), "{said:?}");
+                // One build while the watch is open, whatever has landed since.
+                assert_eq!(host.inner.submits().len(), submits + 1, "{said:?}");
+                continue;
+            };
+            // The flip replays the key of the build that ran, and is the head that was main's when it began.
+            let built = host.inner.submits();
+            assert_eq!(built.len(), submits + 2, "{said:?}");
+            assert_eq!(built[submits], built[submits + 1]);
+            assert!(built[submits].contains(&flipped), "{built:?} {flipped}");
+            submits += 2;
+            flips.push(flipped.clone());
+            // The fixture publishes no artifacts: say what a green flip leaves.
+            s = ReleaseFollowerSettings { quiet_s: s.quiet_s, min_interval_s: s.min_interval_s, watch: s.watch.clone(), ..make_settings(&root, &flipped) };
+            let mut state = load_state(&path).unwrap();
+            assert!(state.prebuild.is_none());
+            state.watch = Some(watch_on(&flipped, LIVE, now));
+            state.last_flip_at = Some(now);
+            save_state(&path, &state).unwrap();
+        }
+        assert_eq!(flips.len(), 3, "a watch of 1200 s ends three times in the hour: {flips:?}");
+        assert!(host.inner.cancelled().is_empty(), "{:?}", host.inner.cancelled());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
-        // Tick 1 at NOW: TIP is 20 s old (< quiet_s 300) => pre-build TIP immediately (JOB).
-        let mut tick1 = RollingUnquietHost {
-            tip_at: NOW - 20,
-            inner: PrebuildHost { tip: TIP, ..PrebuildHost::new(LIVE) },
-        };
-        let said1 = run_tick(&s, &mut tick1, NOW).expect("hold with TIP prebuild");
-        assert_eq!(tick1.inner.submits().len(), 1, "{said1}");
-        assert!(tick1.inner.submits()[0].starts_with(&format!("current-follow-{TIP}-")));
+    /// The land engine takes a change out of main in a commit that says so only in its own record, not in git's words. The two
+    /// take-outs below are what the engine wrote through its own door (Door::undo) in a store of its own, with the commits
+    /// named {gone}: a change taken out for a red test, and that take-out taken out by a word.
+    #[test]
+    fn a_take_out_of_the_land_engine_keeps_the_head_it_was_in_from_going_live() {
+        const LANDED: &str = r#"land lane/bad-1223
 
-        // Tick 2 at NOW + 60: newer unquiet TIP2 (20 s old) arrives => cancel JOB and start pre-building TIP2 (JOB2).
-        let mut tick2 = RollingUnquietHost {
-            tip_at: NOW + 40,
-            inner: PrebuildHost { tip: TIP2, job: JOB2, ..PrebuildHost::new(LIVE) },
-        };
-        let said2 = run_tick(&s, &mut tick2, NOW + 60).expect("hold with TIP2 prebuild");
-        let submits2 = tick2.inner.submits();
-        assert_eq!(submits2.len(), 1, "newer unquiet TIP2 must pre-build immediately: {said2}");
-        assert!(submits2[0].starts_with(&format!("current-follow-{TIP2}-")), "{submits2:?}");
-        assert!(
-            tick2.inner.calls.iter().any(|a| a.first().is_some_and(|w| w == "fab")
-                && a.get(1).is_some_and(|w| w == "job")
-                && a.get(2).is_some_and(|w| w == "cancel")
-                && a.get(3).is_some_and(|w| w == JOB)),
-            "superseded unquiet pre-build JOB must be cancelled best-effort: {:?}",
-            tick2.inner.calls
-        );
-        assert!(tick2.inner.added().is_empty() && !tick2.inner.swapped_or_waited());
-        let saved = load_state(&s.estate_root.join("follow-state.json")).unwrap().prebuild.unwrap();
-        assert_eq!(saved.sha, TIP2);
-        assert_eq!(saved.job.as_deref(), Some(JOB2));
+Land-Record: {"change":"lane/bad-1223","author":"ann","asked_at_ms":12,"undoes":null,"because":null}"#;
+        const OUT: &str = r#"take out lane/bad-1223: lib suite works is red
 
-        // Tick 3 at NOW + 120: TIP2 unchanged (still unquiet) => deduplicated, no second submit or cancel.
-        let mut tick3 = RollingUnquietHost {
-            tip_at: NOW + 40,
-            inner: PrebuildHost { tip: TIP2, job: JOB2, ..PrebuildHost::new(LIVE) },
+Land-Record: {"change":"undo {gone} of lane/bad-1223","author":"ann","asked_at_ms":34,"undoes":"lane/bad-1223","because":{"test":["lib","suite","works"]}}"#;
+        const BACK: &str = r#"take out undo {landed} of lane/bad-1223: ann said so
+
+Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":"ann","asked_at_ms":48,"undoes":"undo {landed} of lane/bad-1223","because":{"word":{"by":"ann","why":"it is slow"}}}"#;
+        struct RealGit;
+        impl Host for RealGit {
+            fn run(&mut self, argv: &[String], cwd: &Path) -> (i32, String) {
+                let out = std::process::Command::new(&argv[0]).args(&argv[1..]).current_dir(cwd).output().expect("git runs");
+                (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+            }
+            fn sleep(&mut self, _: u64) {}
+            front_process!(none);
+        }
+        let repo = test_dir().join("main");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&mut RealGit, &repo, &["init", "-q", "."]).unwrap();
+        let commit = |message: &str| {
+            git(&mut RealGit, &repo, &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", message]).unwrap();
+            git(&mut RealGit, &repo, &["rev-parse", "HEAD"]).unwrap()
         };
-        let said3 = run_tick(&s, &mut tick3, NOW + 120).expect("hold deduplicated");
-        assert!(tick3.inner.submits().is_empty(), "same unquiet tip must not re-submit: {said3}");
-        assert!(said3.contains("pre-built meanwhile"), "{said3}");
+        let [live, landed, head] = ["live", LANDED, "land another"].map(commit);
+        let out = commit(&OUT.replace("{gone}", &landed));
+        let after = commit("land a third");
+        let back = commit(&BACK.replace("{gone}", &out).replace("{landed}", &landed));
+        let since = |live: &str, head: &str, tip: &str| reverted_since(&mut RealGit, &repo, live, head, tip).unwrap();
+        let took_back = |sha: &str| Some(format!("main took {} back since", short(sha)));
+        for tip in [&out, &after] { assert_eq!(since(&live, &head, tip), took_back(&landed)); }
+        assert_eq!(since(&landed, &head, &after), None, "live runs the change already: this head does not bring it");
+        assert_eq!(since(&live, &live, &head), None, "a landing takes nothing back");
+        assert_eq!(since(&live, &head, &back), None, "the take-out was taken out: main carries the change");
+        assert_eq!(since(&live, &after, &back), took_back(&out), "and a head with that take-out is the one main left");
+        // A record that does not read may be a take-out of anything: the head waits, whatever it carries.
+        let whole = OUT.replace("{gone}", &landed);
+        for unread in [whole[..whole.len() - 9].to_owned(), whole.replace(&landed, "abc"), whole.replace(r#""undoes":"lane/bad"#, r#""undoes":"lane/other"#)] {
+            let tip = commit(&unread);
+            let said = since(&live, &back, &tip).expect("held");
+            assert!(said.contains(short(&tip)) && said.contains("does not read"), "{said}");
+            git(&mut RealGit, &repo, &["reset", "-q", "--hard", &back]).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// A pre-build that ended red does not hold the rest of its watch: main's newer tip is built instead.
+    #[test]
+    fn a_red_prebuild_gives_way_to_the_newer_tip() {
+        struct RedHost { inner: PrebuildHost }
+        impl Host for RedHost {
+            fn run(&mut self, argv: &[String], cwd: &Path) -> (i32, String) {
+                let (code, said) = self.inner.run(argv, cwd);
+                (code, if argv.iter().any(|a| a == "get") { said.replace("SUCCEEDED", "FAILED") } else { said })
+            }
+            fn sleep(&mut self, _: u64) {}
+            front_process!(inner);
+        }
+        let root = test_dir();
+        let s = watched(&root);
+        run_tick(&s, &mut PrebuildHost::new(SETTLED), NOW).unwrap();
+        let mut host = RedHost { inner: PrebuildHost { tip: TIP, ..PrebuildHost::new(SETTLED) } };
+        let said = run_tick(&s, &mut host, NOW + 600).unwrap();
+        assert!(said.contains("its build ended red"), "{said}");
+        assert_eq!(load_state(&s.estate_root.join("follow-state.json")).unwrap().prebuild.unwrap().sha, TIP);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3726,10 +4886,6 @@ mod tests {
                 self.inner.calls.push(argv.to_vec());
                 return (self.cancel_rc, String::new());
             }
-            if has("ls-remote") && has("--get-url") {
-                self.inner.calls.push(argv.to_vec());
-                return (0, format!("{EFFECTIVE}\n"));
-            }
             if has("rev-list") && has("--first-parent") && !has("-1") && !has("--reverse") && !has("--topo-order") && !has("--count") {
                 self.inner.calls.push(argv.to_vec());
                 return (0, format!("{TIP}\n{P0}\n{SETTLED}\n"));
@@ -3737,115 +4893,212 @@ mod tests {
             self.inner.run(argv, cwd)
         }
         fn sleep(&mut self, secs: u64) { self.inner.sleep(secs); }
+        fn front_stats(&mut self, _: &Path) -> Result<serde_json::Value, String> { Ok(serde_json::json!({"pid": 7, "uptime_s": 400})) }
         front_process!(inner);
     }
 
-    /// When a p0 land cure arrives for commit C while a watch pre-build for another commit B (B != C) is recorded,
-    /// cancel B's pre-build job best-effort and clear state.prebuild BEFORE starting C's build so B stops sharing
-    /// Fab cores with the cure (and a non-zero cancel exit still lets the cure proceed).
+    /// [`UrgentPrebuildHost`] whose release build still runs.
+    struct Building { inner: UrgentPrebuildHost }
+
+    impl Host for Building {
+        fn run(&mut self, argv: &[String], cwd: &Path) -> (i32, String) {
+            let said = self.inner.run(argv, cwd);
+            if argv.first().is_some_and(|w| w == "fab") && argv.iter().any(|w| w == "get") {
+                return (0, said.1.replace("\"terminal\":true", "\"terminal\":false").replace("SUCCEEDED", "RUNNING"));
+            }
+            said
+        }
+        fn sleep(&mut self, secs: u64) { self.inner.sleep(secs); }
+        fn front_stats(&mut self, sock: &Path) -> Result<serde_json::Value, String> { self.inner.front_stats(sock) }
+        front_process!(inner);
+    }
+
+    /// [`watched`], and that release has stood: every bar judged it and min_interval_s is over, so the next one may build.
+    fn stood(root: &Path) -> ReleaseFollowerSettings {
+        let mut s = watched(root);
+        s.min_interval_s = 0;
+        s.watch.health = release_follow_watch::HealthBars { samples: 1, p95_ms: 1e9, ..Default::default() };
+        let path = s.estate_root.join("follow-state.json");
+        let mut state = load_state(&path).expect("state");
+        state.watch.as_mut().expect("a watch").health.latency_judged = true;
+        state.watch.as_mut().expect("a watch").health.errors_judged = true;
+        save_state(&path, &state).expect("seed state");
+        s
+    }
+
+    /// The build runs beside the watch: a breach meanwhile takes the release back, and with none the first tick after
+    /// the build flips without a wait.
     #[test]
-    fn urgent_p0_land_cancels_superseded_prebuild_before_building_cure() {
+    fn a_build_runs_while_the_watch_goes_on_judging_the_live_release() {
+        for breach in [true, false] {
+            let root = test_dir();
+            let s = stood(&root);
+            let path = s.estate_root.join("follow-state.json");
+            let mut host = Building { inner: UrgentPrebuildHost::new(TIP, SETTLED, JOB) };
+            for at in [NOW, NOW + 300] {
+                let said = run_tick(&s, &mut host, at);
+                assert!(!host.inner.inner.swapped_or_waited(), "the tick must not wait for the build: {said:?}");
+                assert!(said.as_ref().is_ok_and(|l| l.starts_with("yield: ") && l.contains(JOB)), "{said:?}");
+                let state = load_state(&path).unwrap();
+                assert!(state.watch.is_some_and(|w| w.sha == LIVE) && state.build_wait_s.is_empty());
+                assert_eq!(state.prebuild.map(|p| p.sha).as_deref(), Some(SETTLED), "a cure can cancel it");
+            }
+            let mut host = UrgentPrebuildHost::new(TIP, SETTLED, JOB);
+            (host.inner.restarts, host.inner.refuse_worktree) = (u64::from(breach), breach);
+            let said = run_tick(&s, &mut host, NOW + 600).expect_err("the fixture completes neither flip");
+            assert_eq!(said.contains("the front crashed"), breach, "{said}");
+            assert_eq!(host.inner.added(), [if breach { OLD } else { SETTLED }], "{said}");
+            assert!(!host.inner.swapped_or_waited(), "{said}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// The next release pays no wait for the timer: the tick that leaves its build running asks to be woken when that very job ends.
+    #[test]
+    fn a_tick_that_leaves_a_build_running_is_woken_when_it_ends() {
+        struct Woken { inner: Building, asked: Vec<String> }
+        impl Host for Woken {
+            fn run(&mut self, argv: &[String], cwd: &Path) -> (i32, String) { self.inner.run(argv, cwd) }
+            fn sleep(&mut self, secs: u64) { self.inner.sleep(secs); }
+            fn front_stats(&mut self, sock: &Path) -> Result<serde_json::Value, String> { self.inner.front_stats(sock) }
+            fn wake_when_built(&mut self, job: &str) -> Result<bool, String> { self.asked.push(job.to_owned()); Ok(true) }
+            front_process!(inner);
+        }
+        let root = test_dir();
+        let s = stood(&root);
+        let mut host = Woken { inner: Building { inner: UrgentPrebuildHost::new(TIP, SETTLED, JOB) }, asked: Vec::new() };
+        let said = run_tick(&s, &mut host, NOW).expect("the build runs on");
+        assert_eq!(host.asked, [JOB], "{said}");
+        assert!(said.contains("woken when it ends"), "{said}");
+        let words = wake_when_built_argv(JOB);
+        assert!(words.contains(&format!("--unit={WAKE_UNIT_PREFIX}-{JOB}")), "one unit a job: {words:?}");
+        assert_eq!(words[words.len() - 2..], [JOB.to_owned(), format!("{UNIT_BASE}.service")], "{words:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A cure that replaces a release its watch never judged says so on the record and to the land lead; one that was judged
+    /// so far is only cut.
+    #[test]
+    fn a_cure_that_cuts_a_watch_which_judged_nothing_pages() {
+        let root = test_dir();
+        let mut s = watched(&root);
+        s.watch = WatchSettings { health: release_follow_watch::HealthBars::default(), ..WatchSettings::off() };
+        for judged in [false, true] {
+            let pages = !judged;
+            let mut open = watch_on(LIVE, OLD, NOW - 1300);
+            open.health.latency_judged = judged;
+            let mut state = FollowState { watch: Some(open), ..FollowState::default() };
+            arm_watch(&s, &mut state, Some(watch_on(TIP, LIVE, NOW)), NOW);
+            let end = state.watch_ends.last().expect("an end");
+            assert_eq!((end.outcome == WatchOutcome::NotJudged, end.ended_at), (pages, NOW), "judged {judged}");
+            let page = state.owed_pages.get(&format!("release-not-judged/{}-{}", short(LIVE), NOW - 1300));
+            assert_eq!(page.is_some_and(|p| p.body.contains("1300 s after its flip")), pages, "{:?}", state.owed_pages);
+        }
+    }
+
+    /// The same guarantee when another hand flips the front under an open watch (a hand mint, a later flip this follower did
+    /// not make): the tick finds the watched release no longer live and closes the watch; one that judged nothing is recorded
+    /// not judged and pages, and one already judged is only cut.
+    #[test]
+    fn a_flip_of_another_hand_that_cuts_a_watch_which_judged_nothing_pages_too() {
+        let root = test_dir();
+        let mut s = watched(&root);
+        s.watch = WatchSettings { health: release_follow_watch::HealthBars::default(), ..WatchSettings::off() };
+        let lock = InheritedLock::try_exclusive(&root.join("follow.lock")).expect("lock");
+        struct NoHost;
+        impl Host for NoHost {
+            fn run(&mut self, _argv: &[String], _cwd: &Path) -> (i32, String) { (0, String::new()) }
+            fn run_fenced(&mut self, _argv: &[String], _cwd: &Path, _lock: &InheritedLock) -> (i32, String) { (0, String::new()) }
+            fn run_fenced_within(&mut self, _argv: &[String], _cwd: &Path, _lock: &InheritedLock, _limit_s: u64) -> (i32, String) { (0, String::new()) }
+            fn sleep(&mut self, _secs: u64) {}
+            front_process!(none);
+        }
+        for judged in [false, true] {
+            let pages = !judged;
+            let mut open = watch_on(LIVE, OLD, NOW - 1300);
+            open.health.latency_judged = judged;
+            let mut state = FollowState { watch: Some(open), ..FollowState::default() };
+            let (note, reverted) = watch_tick(&s, &mut NoHost, &lock, &mut state, TIP, None, None, &TickClock::new(NOW));
+            assert!(reverted.is_none(), "{reverted:?}");
+            let end = state.watch_ends.last().expect("an end");
+            assert_eq!((end.outcome == WatchOutcome::NotJudged, end.ended_at), (pages, NOW), "judged {judged}");
+            let page = state.owed_pages.get(&format!("release-not-judged/{}-{}", short(LIVE), NOW - 1300));
+            assert_eq!(page.is_some_and(|p| p.body.contains("1300 s after") && p.body.contains(short(TIP))), pages, "{:?}", state.owed_pages);
+            assert!(note.contains("the front runs") && note.contains(short(TIP)), "{note}");
+            assert_eq!(note.contains("not judged"), pages, "{note}");
+        }
+    }
+
+    /// A break-glass cure targeting C while a watch pre-build for another commit B is recorded cancels B's job best-effort (a
+    /// non-zero cancel exit still lets the cure proceed) and clears state.prebuild before starting C's build.
+    #[test]
+    fn urgent_break_glass_cancels_superseded_prebuild_before_building_cure() {
         for cancel_rc in [0, 1] {
             let root = test_dir();
             let s = watched(&root);
             let mut tick1 = UrgentPrebuildHost::new(SETTLED, SETTLED, JOB);
-            let said1 = run_tick(&s, &mut tick1, NOW).expect("watch hold with prebuild");
-            assert_eq!(tick1.inner.submits().len(), 1, "{said1}");
-            assert_eq!(
-                load_state(&s.estate_root.join("follow-state.json")).unwrap().prebuild.as_ref().map(|p| (p.sha.as_str(), p.job.as_deref())),
-                Some((SETTLED, Some(JOB)))
-            );
+            run_tick(&s, &mut tick1, NOW).expect("watch hold with prebuild");
+            assert_eq!(tick1.inner.submits().len(), 1);
 
-            // P0 land arrives for P0 (!= SETTLED) while the watch is still open.
-            write_file(&s.land_runs, &land_row("p0", P0));
+            let req = crate::follow::BreakGlassRequest {
+                sha: TIP.to_owned(),
+                actor: "meta".to_owned(),
+                reason: "cure while prebuild runs".to_owned(),
+                ttl_secs: None,
+            };
+            record_break_glass(&s, &req, NOW + 250).expect("intent");
+
             let mut tick2 = UrgentPrebuildHost { cancel_rc, ..UrgentPrebuildHost::new(TIP, SETTLED, JOB2) };
             let said2 = run_tick(&s, &mut tick2, NOW + 300).expect_err("fixture publishes no artifacts");
-            let cancel_idx = tick2.cancel_pos(JOB).expect("must cancel superseded pre-build JOB on p0 cure");
-            let submit_idx = tick2.submit_pos(P0).expect("must submit p0 cure build");
-            assert!(cancel_idx < submit_idx, "cancel ({cancel_idx}) must run before urgent build submit ({submit_idx}): {:?}", tick2.inner.calls);
-            assert_eq!(tick2.inner.added(), vec![P0.to_owned()], "{said2}");
+            let cancel_idx = tick2.cancel_pos(JOB).expect("must cancel superseded pre-build JOB on break-glass cure");
+            let submit_idx = tick2.submit_pos(TIP).expect("must submit break-glass cure build");
+            assert!(cancel_idx < submit_idx, "cancel ({cancel_idx}) must run before break-glass build submit ({submit_idx}): {:?}", tick2.inner.calls);
+            assert_eq!(tick2.inner.added(), vec![TIP.to_owned()], "{said2}");
             assert!(load_state(&s.estate_root.join("follow-state.json")).unwrap().prebuild.is_none(), "stale prebuild must be cleared");
             let pick = &status(&s).unwrap()["last_follow_decision"];
             assert_eq!(pick["prebuild_selected"], false);
             assert_eq!(pick["prebuild"]["sha"], SETTLED);
-            assert_eq!(pick["candidate"], P0);
+            assert_eq!(pick["trigger"]["kind"], "break_glass");
+            assert_eq!(pick["candidate"], TIP);
             let _ = std::fs::remove_dir_all(&root);
         }
     }
 
-    /// Same guarantee for break-glass: a break-glass cure targeting C != B cancels B's superseded pre-build job
-    /// best-effort and clears state.prebuild before starting C's build.
+    /// When a cure targets the SAME commit already in state.prebuild,
+    /// it must NOT cancel that pre-build and must reuse it (same replay key, no fab job wait).
     #[test]
-    fn urgent_break_glass_cancels_superseded_prebuild_before_building_cure() {
+    fn urgent_targeting_same_prebuild_commit_reuses_it_without_cancelling() {
         let root = test_dir();
         let s = watched(&root);
         let mut tick1 = UrgentPrebuildHost::new(SETTLED, SETTLED, JOB);
         run_tick(&s, &mut tick1, NOW).expect("watch hold with prebuild");
-        assert_eq!(tick1.inner.submits().len(), 1);
+        let built = tick1.inner.submits();
+        assert_eq!(built.len(), 1);
 
         let req = crate::follow::BreakGlassRequest {
-            sha: TIP.to_owned(),
+            sha: SETTLED.to_owned(),
             actor: "meta".to_owned(),
-            reason: "cure while prebuild runs".to_owned(),
-            ttl_secs: None, proof: None,
+            reason: "cure matches prebuild".to_owned(),
+            ttl_secs: None,
         };
         record_break_glass(&s, &req, NOW + 250).expect("intent");
 
-        let mut tick2 = UrgentPrebuildHost::new(TIP, SETTLED, JOB2);
+        let mut tick2 = UrgentPrebuildHost::new(SETTLED, SETTLED, JOB);
         let said2 = run_tick(&s, &mut tick2, NOW + 300).expect_err("fixture publishes no artifacts");
-        let cancel_idx = tick2.cancel_pos(JOB).expect("must cancel superseded pre-build JOB on break-glass cure");
-        let submit_idx = tick2.submit_pos(TIP).expect("must submit break-glass cure build");
-        assert!(cancel_idx < submit_idx, "cancel ({cancel_idx}) must run before break-glass build submit ({submit_idx}): {:?}", tick2.inner.calls);
-        assert_eq!(tick2.inner.added(), vec![TIP.to_owned()], "{said2}");
-        assert!(load_state(&s.estate_root.join("follow-state.json")).unwrap().prebuild.is_none(), "stale prebuild must be cleared");
+        assert_eq!(tick2.cancel_pos(JOB), None, "matching pre-build must never be cancelled: {:?}", tick2.inner.calls);
+        assert_eq!(tick2.inner.added(), vec![SETTLED.to_owned()], "{said2}");
+        assert_eq!(tick2.inner.submits(), built, "cure must replay the matching pre-build key");
+        assert!(
+            !tick2.inner.calls.iter().any(|a| a.first().is_some_and(|w| w == "fab") && a.iter().any(|w| w == "wait")),
+            "reused finished pre-build must never wait: {:?}",
+            tick2.inner.calls
+        );
+        assert!(said2.contains("pre-built during the watch on"), "{said2}");
+        assert!(load_state(&s.estate_root.join("follow-state.json")).unwrap().prebuild.is_none());
         let pick = &status(&s).unwrap()["last_follow_decision"];
-        assert_eq!(pick["prebuild_selected"], false);
-        assert_eq!(pick["trigger"]["kind"], "break_glass");
-        assert_eq!(pick["candidate"], TIP);
+        assert_eq!(pick["prebuild_selected"], true);
+        assert_eq!(pick["candidate"], SETTLED);
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// When a cure (either p0 land or break-glass) targets the SAME commit already in state.prebuild,
-    /// it must NOT cancel that pre-build and must reuse it (same replay key, no fab job wait).
-    #[test]
-    fn urgent_targeting_same_prebuild_commit_reuses_it_without_cancelling() {
-        for is_break_glass in [false, true] {
-            let root = test_dir();
-            let s = watched(&root);
-            let mut tick1 = UrgentPrebuildHost::new(SETTLED, SETTLED, JOB);
-            run_tick(&s, &mut tick1, NOW).expect("watch hold with prebuild");
-            let built = tick1.inner.submits();
-            assert_eq!(built.len(), 1);
-
-            if is_break_glass {
-                let req = crate::follow::BreakGlassRequest {
-                    sha: SETTLED.to_owned(),
-                    actor: "meta".to_owned(),
-                    reason: "cure matches prebuild".to_owned(),
-                    ttl_secs: None, proof: None,
-                };
-                record_break_glass(&s, &req, NOW + 250).expect("intent");
-            } else {
-                write_file(&s.land_runs, &land_row("p0", SETTLED));
-            }
-
-            let mut tick2 = UrgentPrebuildHost::new(SETTLED, SETTLED, JOB);
-            let said2 = run_tick(&s, &mut tick2, NOW + 300).expect_err("fixture publishes no artifacts");
-            assert_eq!(tick2.cancel_pos(JOB), None, "matching pre-build must never be cancelled: {:?}", tick2.inner.calls);
-            assert_eq!(tick2.inner.added(), vec![SETTLED.to_owned()], "{said2}");
-            assert_eq!(tick2.inner.submits(), built, "cure must replay the matching pre-build key");
-            assert!(
-                !tick2.inner.calls.iter().any(|a| a.first().is_some_and(|w| w == "fab") && a.iter().any(|w| w == "wait")),
-                "reused finished pre-build must never wait: {:?}",
-                tick2.inner.calls
-            );
-            assert!(said2.contains("pre-built during the watch on"), "{said2}");
-            assert!(load_state(&s.estate_root.join("follow-state.json")).unwrap().prebuild.is_none());
-            let pick = &status(&s).unwrap()["last_follow_decision"];
-            assert_eq!(pick["prebuild_selected"], true);
-            assert_eq!(pick["candidate"], SETTLED);
-            let _ = std::fs::remove_dir_all(&root);
-        }
     }
 
     #[test]
@@ -3879,7 +5132,7 @@ mod tests {
         }
 
         let root = test_dir();
-        let s = ReleaseFollowerSettings { quiet_s: 120, ..watched(&root) };
+        let s = ReleaseFollowerSettings { quiet_s: 120, min_interval_s: 0, ..watched(&root) };
         // watched() armed at NOW - 100 with window_s = 1200 => watch_end = NOW + 1100.
         let watch_end = NOW + 1100;
         let mut host = WakeHost { inner: PrebuildHost::new(TIP), wakes: Vec::new(), tip_at: None, fetch_fail: false };
@@ -3942,7 +5195,7 @@ mod tests {
 
         // Tried/rolled-back tip and keep_open past watch_end (now >= watch_end): zero wake (no spin-loop).
         let tried_state = FollowState {
-            watch: Some(Watch { sha: LIVE.to_owned(), previous: OLD.to_owned(), armed_at: NOW - 100, pid: 7, restarts: 0, baseline: None, points: vec![], unanswered: 0, units: vec![], unit_floor: Default::default(), unit_floor_known: true, unit_points: Default::default(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0 }),
+            watch: Some(Watch { sha: LIVE.to_owned(), previous: OLD.to_owned(), armed_at: NOW - 100, pid: 7, restarts: 0, baseline: None, points: vec![], unanswered: 0, units: vec![], unit_floor: Default::default(), unit_floor_known: true, unit_restarts: Default::default(), unit_points: Default::default(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0, health: Default::default(), over: None }),
             tried: [TIP.to_owned()].into(),
             ..FollowState::default()
         };
@@ -3973,61 +5226,72 @@ mod tests {
         );
     }
 
+    // danger: release: release_follower::arrivals drops compact catalog-indexed Landed rows when chosen holds integer indices
     #[test]
-    fn priority_heads_reads_only_pushed_rows_with_a_main_sha() {
-        fn heads_for(path: &Path, prios: &[String]) -> Result<std::collections::BTreeMap<String, String>, String> {
-            Ok(pushed_lands(path, prios)?.into_iter().filter(|(r, _, _)| same_repo(r, ORIGIN)).map(|(_, s, p)| (s, p)).collect())
+    fn arrivals_reads_mixed_legacy_and_compact_landed_rows() {
+        use fleetd_land::kinds::{Answer, ChangeId, Check, Landed, Oid, Place, Proof, TestId, Touched};
+        use fleetd_land::log::{Entry, Event, Log, Rows};
+
+        let root = test_dir();
+        let log_path = root.join("toy.jsonl");
+        let settings_path = root.join("toy.json");
+        let settings = serde_json::json!({
+            "project": {
+                "name": "toy", "url": "https://example.invalid/repo", "trunk": "main",
+                "secrets": [], "types": [], "test": [], "parts": [], "tests": [], "proof": "",
+                "door_core_ms": 0, "chosen_core_ms": 0
+            },
+            "log": log_path,
+            "door": {"check_ms": 1, "swaps": 1, "names": 1, "road_after": 1},
+            "engine": {
+                "again_ms": 1,
+                "behind": {"round_ms": 1, "wall_ms": 1, "at_once": 1, "budget_ms": 1, "floor_ms": 1, "slow_ms": 1},
+                "out": {"apart_ms": 1, "wall_ms": 1, "flaky": 1}
+            }
+        });
+        std::fs::write(&settings_path, settings.to_string()).unwrap();
+
+        let oid = |c: char| Oid::try_from(c.to_string().repeat(40)).unwrap();
+        let place = |c: char, p: char| Place { commit: oid(c), tree: oid(c), parent: oid(p) };
+        let t1 = TestId::try_from(["crate-a".to_string(), "suite".into(), "a_one".into()]).unwrap();
+        let t2 = TestId::try_from(["crate-a".to_string(), "suite".into(), "a_two".into()]).unwrap();
+
+        // Write legacy rows first (inline TestId in chosen).
+        let legacy = [
+            Entry::new(1, 1_798_000_100_000, Event::Listed { place: place('1', 'a'), reads: vec![(t1.clone(), Some("d1".into())), (t2.clone(), Some("d2".into()))], guards: vec![], gone: vec![] }),
+            Entry::new(2, 1_798_000_200_000, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "a".into(), place: place('1', 'a'), touched: Touched::default(), chosen: vec![t1.clone()], asked_at_ms: 1_798_000_150_000, waited: vec![], undoes: None })),
+        ];
+        let mut raw = String::new();
+        for e in &legacy {
+            raw.push_str(&serde_json::to_string(e).unwrap());
+            raw.push('\n');
         }
-        let root = test_dir();
-        let path = root.join("land_runs.jsonl");
-        assert!(heads_for(&path, &["p0".to_owned()]).expect("missing is empty").is_empty());
-        let red = serde_json::json!({"outcome": "red", "priority": "p0", "detail": TIP});
-        let short = serde_json::json!({"outcome": "pushed", "priority": "p0", "detail": "short"});
-        write_file(&path, &format!("{}{}{}{red}\nnot json\n{short}\n", land_row("p0", P0), land_row("normal", SETTLED), land_row("p0", OLD)));
-        let heads = heads_for(&path, &["p0".to_owned()]).expect("read");
-        let mut want = vec![P0.to_owned(), OLD.to_owned()];
-        want.sort();
-        assert_eq!(heads.keys().cloned().collect::<Vec<_>>(), want);
-        assert!(heads.values().all(|p| p == "p0"));
-        assert!(heads_for(&path, &[]).expect("none enabled").is_empty());
-        // Another repository's queue, another ref, or a bare detail with no typed result grants nothing.
-        let bare = serde_json::json!({"outcome": "pushed", "priority": "p0", "detail": SETTLED});
-        write_file(&path, &format!("{}{}{bare}\n", land_row_to("p0", P0, "https://github.com/other/repo.git", P0),
-            land_row_to("p0", TIP, ORIGIN, TIP).replace(PUSHED_REF, "refs/heads/lane")));
-        assert!(heads_for(&path, &["p0".to_owned()]).expect("read").is_empty());
-        let _ = std::fs::remove_dir_all(&root);
-    }
+        std::fs::write(&log_path, raw).unwrap();
 
-    /// The same vectors scripts/land-test checks for `scripts/land --repo-id`.
-    #[test]
-    fn repo_id_drops_userinfo_and_lowercases_scheme_and_host_only() {
-        assert_eq!(repo_id(EFFECTIVE), ORIGIN);
-        assert_eq!(repo_id("git@ForgeHost:akapug/fleet.git"), "forgehost:akapug/fleet.git");
-        assert_eq!(repo_id("SSH://git@Host:2222/x/"), "ssh://host:2222/x");
-        assert_eq!(repo_id("/fixture/repo"), "/fixture/repo");
-        assert_ne!(repo_id("/fixture/repo"), repo_id("/fixture/repo.git"));
-        assert_eq!(repo_id(&repo_id(EFFECTIVE)), repo_id(EFFECTIVE));
-    }
+        // Append compact rows via default Rows::open (integer catalog indices in chosen + passed_batch).
+        {
+            let log = Rows::open(&log_path).unwrap();
+            log.append_all(
+                1_798_000_300_000,
+                vec![
+                    Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "b".into(), place: place('2', '1'), touched: Touched::default(), chosen: vec![t2.clone(), t1.clone()], asked_at_ms: 1_798_000_250_000, waited: vec![], undoes: None }),
+                    Event::Answered(Proof { check: Check::Test(t1.clone()), place: place('2', '1'), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j2".into(), started_ms: 1_798_000_300_000, ended_ms: 1_798_000_300_100, core_ms: 10 }),
+                    Event::Answered(Proof { check: Check::Test(t2.clone()), place: place('2', '1'), answer: Answer::Passed, inputs: Some("d2".into()), runner: "box".into(), job: "j2".into(), started_ms: 1_798_000_300_000, ended_ms: 1_798_000_300_100, core_ms: 10 }),
+                ],
+            )
+            .unwrap();
+        }
+        let disk = std::fs::read_to_string(&log_path).unwrap();
+        assert!(disk.contains("\"chosen\":[1,0]"), "compact landed row must carry catalog indices: {disk}");
+        assert!(disk.contains("\"passed_batch\""), "fixture must include passed_batch: {disk}");
 
-    #[test]
-    fn priority_land_needs_the_exact_destination_endpoint() {
-        assert!(same_repo("/fixture/repo.git", "/fixture/repo.git"));
-        assert!(!same_repo("/fixture/repo", "/fixture/repo.git"));
-        assert!(!same_repo("./repo.git", "/fixture/repo.git"));
-        assert!(!same_repo("", ""));
-    }
+        let s1 = "1".repeat(40);
+        let s2 = "2".repeat(40);
+        let pending: BTreeSet<&str> = [s1.as_str(), s2.as_str()].into();
+        let got = arrivals(&settings_path, &pending, 1_798_000_500);
+        assert_eq!(got.get(&s1), Some(&1_798_000_200), "legacy landed row missed: {got:?}");
+        assert_eq!(got.get(&s2), Some(&1_798_000_300), "compact landed row missed: {got:?}");
 
-    #[test]
-    fn only_a_typed_pushed_result_to_this_origin_and_main_skips_the_waits() {
-        let root = test_dir();
-        let s = ReleaseFollowerSettings { flip_at_behind: 100, ..make_settings(&root, LIVE) };
-        let bare = serde_json::json!({"outcome": "pushed", "priority": "p0", "detail": P0});
-        write_file(&s.land_runs, &format!("{bare}\n{}", land_row_to("p0", P0, "https://github.com/someone/else.git", P0)));
-        let (said, added, _) = tick_with(&s);
-        assert!(added.is_empty() && said.as_ref().is_ok_and(|l| l.starts_with("hold: last flip")), "{said:?} {added:?}");
-        write_file(&s.land_runs, &land_row_to("p0", P0, ORIGIN, &format!("{P0}; sets: tasks.jsonl")));
-        let (said, added, _) = tick_with(&s);
-        assert_eq!(added, vec![P0.to_owned()], "{said:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

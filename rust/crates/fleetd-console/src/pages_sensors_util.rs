@@ -1,7 +1,8 @@
 
 use crate::backing::PageData;
-use crate::pages_b2::{arr_field, bopt, fopt, now_epoch, qenc, qopt, qv, sopt, sv, unknown_panel, uopt, val_str};
+use crate::pages_b2::{arr_field, bopt, fopt, kept_query, now_epoch, qenc, qopt, qv, sopt, sv, unknown_panel, uopt, val_str};
 use crate::render::{ago_words, esc, shipped_js, utc_ymdhm};
+use crate::{look, navplan};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -22,35 +23,6 @@ const WINDOWS: &[(&str, u64)] = &[("1h", 1), ("6h", 6), ("24h", 24), ("7d", 168)
 
 static SENSORS_JS: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console_sensors.js")]));
 
-const SENSORS_STYLE: &str = ".sx{--glass:#0e1822;--panel:#122230;--rule:#22405a;--ink:#d3e1ea;--dim:#7c93a4;--live:#79d0e3;--stale:#e2a64c;--bad:#e5675a;--sealed:#9b86c9;background:var(--glass);color:var(--ink);border:1px solid var(--rule);border-radius:4px;padding:14px clamp(10px,2vw,22px);margin:-4px 0 0}\
-.sx h1{color:var(--ink);font-weight:600;letter-spacing:.01em}.sx h1 small{color:var(--dim)}\
-.sx a{color:var(--live)}.sx code{color:#bfd6e2}\
-.sx .seatbar{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0 12px}.sx .seatbar a{font:11px monospace;padding:1px 6px;border:1px solid var(--rule);border-radius:2px;color:var(--dim)}.sx .seatbar a.on{color:var(--glass);background:var(--live);border-color:var(--live)}\
-.sx .rack{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,520px),1fr));gap:12px}\
-.sx .ch{background:var(--panel);border:1px solid var(--rule);border-left:3px solid var(--live);padding:8px 10px 10px;min-width:0}\
-.sx .ch.stale{border-left-color:var(--stale);background:repeating-linear-gradient(135deg,var(--panel) 0 9px,#1a2a33 9px 11px)}\
-.sx .ch.unknown{border-left:3px dashed var(--bad)}.sx .ch.quiet{border-left-color:var(--rule);opacity:.8}.sx .ch.sealed{border-left-color:var(--sealed)}\
-.sx .ch>header{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;margin-bottom:6px}\
-.sx .ch>header b{font-size:13px}.sx .meta{font:11px monospace;color:var(--dim)}\
-.sx .age{font:11px monospace;margin-left:auto}.sx .stale .age{color:var(--stale)}.sx .unknown .age{color:var(--bad)}\
-.sx pre{font:11.5px/1.45 monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0;padding:6px 8px;background:#0a131b;border:1px solid #182e40;max-height:24em;overflow:auto;color:#cfe0ea}\
-.sx .ln{display:grid;grid-template-columns:minmax(7em,13em) 1fr;gap:0 10px;font:11px monospace;color:var(--dim)}\
-.sx .ln span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\
-.sx .item{border-top:1px solid #1c3448;padding-top:6px;margin-top:6px}.sx .item.new{box-shadow:inset 3px 0 0 var(--live)}\
-.sx .why{color:var(--stale);font:11px monospace}.sx .ladder{display:flex;gap:2px;align-items:flex-end;height:46px;margin:8px 0 2px}\
-.sx .ladder i{flex:1;background:var(--live);opacity:.85;min-height:1px}.sx .ladder i.z{background:var(--rule)}\
-.sx .ladderk{display:flex;gap:2px;font:10px monospace;color:var(--dim)}.sx .ladderk span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\
-.sx table{width:100%;border-collapse:collapse;font:11px monospace}.sx td,.sx th{text-align:left;padding:2px 6px 2px 0;border-bottom:1px solid #1c3448;vertical-align:top}.sx th{color:var(--dim);font-weight:400}\
-.sx td.off{color:var(--dim)}.sx details>summary{cursor:pointer;color:var(--dim);font:11px monospace}\
-.sx .limits ul{margin:4px 0 8px 18px;padding:0;font-size:12px;color:var(--dim)}\
-.sx .link{display:inline-block;width:.6em;height:.6em;border-radius:50%;background:var(--dim);margin-right:6px}\
-.sx .link.up{background:var(--live)}.sx .link.down{background:var(--bad)}.sx .verbs{columns:3 18em;font:11px monospace}.sx .verbs p{margin:0 0 6px;break-inside:avoid}";
-
-const UTIL_STYLE: &str = "svg.util{background:var(--panel,#111);border:1px solid #333}svg.util .avail{fill:#2a5d8a;opacity:.55}\
-svg.util .run{fill:none;stroke:#f0b429;stroke-width:2;vector-effect:non-scaling-stroke}svg.util .unk{fill:#888;opacity:.35}\
-svg.util .cells rect{fill:transparent}svg.util .cells rect.walled{fill:#a33;opacity:.18}svg.util .cells rect:hover{fill:#fff;opacity:.08}\
-svg.util .axis{fill:#999;font-size:9px}.util-key span{margin-right:1em}.util-key .a{color:#5b9bd5}.util-key .r{color:#f0b429}.util-key .u{color:#aaa}.util-key .w{color:#d66}";
-
 const LIMITS: &[&str] = &[
     "Over-sealing: a line that names any project outside this page's open projects is drawn as its size only, so a line about a non-client project (another team's own, for one) is sealed as if it were a client's.",
     "Not caught: client text that names no seat, room or project of its own is not recognised as a client's and is drawn. The seal reads names from the seat register; it does not read meaning. A closed name under 5 letters seals a chat row by its room or sender, and is not searched for inside other text.",
@@ -60,16 +32,24 @@ const LIMITS: &[&str] = &[
     "Empty by construction: a seat on another node, or on a harness whose transcript is not Claude Code's, reads empty in the fed sections.",
 ];
 
+pub(crate) const SENSORS_TABS: [(&str, &str); 5] = [
+    ("now", "Now"), ("fed", "Fed"), ("rules", "Rules and refusals"), ("readings", "Readings"), ("limits", "Limits"),
+];
+
 pub(crate) fn draw_sensors(data: &PageData, query: &Map<String, Value>) -> String {
     let arg_seat = qopt(&data.facts, "seat");
     let query_seat = qopt(query, "seat");
     if data.state == "unknown" {
         let why = data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("source unreadable");
-        let title = arg_seat.or(query_seat).map_or_else(|| "Seat sensors".into(), |s| format!("Seat sensors: {s}"));
-        return format!(
-            r#"<section class="panel" data-view="sensors"><style>{SENSORS_STYLE}</style><div class="sx" data-stream=""><h1>{} <span class="pill warn">UNKNOWN</span></h1><p class="notice warn">{}</p>{}</div></section>"#,
-            esc(&title), esc(why), sensors_limits()
+        let mut out = format!(
+            r#"<section class="panel" data-view="sensors"><h1>Seat sensors <span class="pill warn">UNKNOWN</span></h1><div class="sx" data-stream=""><p class="notice warn">{}</p>"#,
+            esc(why)
         );
+        // A named seat that is not in the register still gets the picker, so the way on is one click.
+        if arg_seat.or(query_seat).is_some() { out.push_str(&picker_body(&Value::Object(data.facts.clone()))); }
+        out.push_str(&sensors_limits());
+        out.push_str("</div></section>");
+        return out;
     }
 
     let facts_doc;
@@ -93,13 +73,15 @@ pub(crate) fn draw_sensors(data: &PageData, query: &Map<String, Value>) -> Strin
             }
         }
     }
-    let seat = requested
-        .or_else(|| sopt(doc, "seat"))
-        .or_else(|| seats.first().map(String::as_str))
-        .unwrap_or("");
+    let seat = requested.or_else(|| sopt(doc, "seat")).unwrap_or("");
     let inner_state = if data.state == "sealed" { "sealed" } else { doc.get("state").and_then(Value::as_str).unwrap_or("ok") };
     let sealed = inner_state == "sealed" || bopt(doc, "sealed");
-    let stream = if sealed || seat.is_empty() || doc.get("stream").is_some_and(Value::is_null) {
+
+    if seat.is_empty() {
+        return format!(r#"<section class="panel" data-view="sensors"><h1>Seat sensors</h1>{}</section>"#, picker_body(doc));
+    }
+
+    let stream = if sealed || doc.get("stream").is_some_and(Value::is_null) {
         String::new()
     } else if let Some(u) = doc.get("stream").and_then(Value::as_str) {
         u.to_owned()
@@ -107,79 +89,78 @@ pub(crate) fn draw_sensors(data: &PageData, query: &Map<String, Value>) -> Strin
         format!("/sensors/{}?stream=1", qenc(seat))
     };
 
-    let open_projs: Vec<&str> = arr_field(doc, "open_projects").iter().filter_map(Value::as_str).collect();
-    let open_label = if open_projs.is_empty() { "none: every text is sealed".into() } else { open_projs.join(", ") };
+    if inner_state != "ok" {
+        let why = doc.get("why").and_then(Value::as_str).unwrap_or("unavailable");
+        return format!(
+            r#"<section class="panel" data-view="sensors"><h1>Seat sensors: {}</h1><div class="sx" data-stream=""><p class="notice warn">{}</p>{}</div></section>"#,
+            esc(seat), esc(why), sensors_limits()
+        );
+    }
+
+    let on = look::tab_on(&SENSORS_TABS, query);
+    let route = format!("/sensors/{}", qenc(seat));
+    let keep = kept_query(query, &["seat"]);
+    let strip = navplan::experimental_strip("sensors", &route, navplan::Here { route: &route, on: Some(on), keep: &keep });
+    let only = query.get("only").and_then(Value::as_str).unwrap_or("all");
+    let show_quiet = query.get("quiet").and_then(Value::as_str) == Some("1");
+    let has_prior = doc.get("hooks").is_some() || doc.get("records").is_some() || doc.get("readings").is_some();
+    let body = match on {
+        "fed" if has_prior => fed_body(doc, now, only, show_quiet, &route),
+        "fed" => flat_fed(doc, seat, now, only),
+        "rules" => rules_body(doc, now),
+        "readings" => readings_body(doc, now),
+        "limits" => limits_body(doc),
+        _ => now_body(doc, now),
+    };
     let read_age = fopt(doc, "age_s")
         .or_else(|| doc.get("feed").and_then(|f| fopt(f, "read_at")).map(|t| (now - t).max(0.0)))
         .unwrap_or(0.0);
-    let other_seats = uopt(doc, "other_seats").unwrap_or(0);
-
-    let mut seatbar = String::new();
-    for s in &seats {
-        let on = if s == seat { "on" } else { "" };
-        let _ = write!(seatbar, r#"<a class="{on}" href="/sensors/{}">{}</a>"#, esc(&qenc(s)), esc(s));
-    }
-
-    let mut out = String::with_capacity(4096);
-    let _ = write!(
-        out,
-        r#"<section class="panel" data-view="sensors"><style>{SENSORS_STYLE}</style><div class="sx" data-stream="{}"><h1>Seat sensors: {} <small>what this seat is fed, as it is fed, with each source's producer, size and age. Open projects: {}. read {} ago</small></h1><p class="meta"><span class="link" id="sx-link"></span><span id="sx-state">static: this page redraws when you come back to it</span></p><details><summary>seats ({}; {} of other projects not listed)</summary><div class="seatbar">{seatbar}</div></details>"#,
-        esc(&stream), esc(if seat.is_empty() { "none" } else { seat }), esc(&open_label),
-        ago_words(read_age.max(0.0) as u64), seats.len(), other_seats
+    let live = format!(
+        r#"<p class="meta">read {} ago · <b>{}</b> <span class="link" id="sx-link"></span><span id="sx-state">static: this page redraws when you come back to it</span></p>"#,
+        ago_words(read_age.max(0.0) as u64), esc(seat)
     );
+    let script = if stream.is_empty() { String::new() } else { format!("<script>{}</script>", SENSORS_JS.as_str()) };
+    format!(
+        r#"<section class="panel" data-view="sensors">{strip}<div class="sx" data-stream="{}">{live}{}{script}</div></section>"#,
+        esc(&stream), look::sheet(on, &body)
+    )
+}
 
-    if inner_state != "ok" {
-        let why = doc.get("why").and_then(Value::as_str).unwrap_or("unavailable");
-        let _ = write!(out, r#"<p class="why">{}</p>{}</div></section>"#, esc(why), sensors_limits());
-        return out;
+/// The picker `/sensors` opens on: the most recently fed seats as one-tap links, then every open seat in a select,
+/// most recently fed first. `picker` rows carry `last_fed`; a read without them lists the roster by name.
+fn picker_body(doc: &Value) -> String {
+    let now = fopt(doc, "now").unwrap_or_else(now_epoch);
+    let mut rows: Vec<(String, Option<f64>, String)> = arr_field(doc, "picker").iter().filter_map(|p| {
+        Some((sopt(p, "seat")?.to_owned(), p.get("last_fed").and_then(Value::as_f64), sopt(p, "project").unwrap_or("").to_owned()))
+    }).collect();
+    if rows.is_empty() {
+        rows = arr_field(doc, "seats").iter().filter_map(|s| s.as_str().map(|s| (s.to_owned(), None, String::new()))).collect();
     }
-
-    let only = query.get("only").and_then(Value::as_str).unwrap_or("all");
-    let show_quiet = query.get("quiet").and_then(Value::as_str) == Some("1");
-    let base_href = if seat.is_empty() { "/sensors".to_owned() } else { format!("/sensors/{}", qenc(seat)) };
-    let mut fbar = String::from(r#"<p class="meta">Filter: "#);
-    for (k, label) in [("all", "all"), ("hooks", "hooks"), ("readings", "readings"), ("stale", "stale/unknown")] {
-        if k == only {
-            let _ = write!(fbar, "<b>{label}</b> ");
-        } else {
-            let mut qs = Vec::new();
-            if k != "all" { qs.push(format!("only={k}")); }
-            if show_quiet { qs.push("quiet=1".into()); }
-            let href = if qs.is_empty() { base_href.clone() } else { format!("{base_href}?{}", qs.join("&")) };
-            let _ = write!(fbar, r#"<a href="{}">{label}</a> "#, esc(&href));
-        }
+    rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
+    if rows.is_empty() {
+        return r#"<p class="notice">No seats registered.</p>"#.to_owned();
     }
-    let q_toggle = if show_quiet {
-        if only == "all" { base_href.clone() } else { format!("{base_href}?only={}", qenc(only)) }
-    } else if only == "all" {
-        format!("{base_href}?quiet=1")
-    } else {
-        format!("{base_href}?only={}&quiet=1", qenc(only))
-    };
-    let _ = write!(
-        fbar,
-        r#"&middot; <a href="{}">{}</a></p>"#,
-        esc(&q_toggle), if show_quiet { "hide quiet hooks" } else { "show quiet hooks" }
-    );
-    out.push_str(&fbar);
-
-    let has_prior = doc.get("hooks").is_some() || doc.get("records").is_some() || doc.get("readings").is_some();
-    if has_prior {
-        draw_sensors_prior(&mut out, doc, now, only, show_quiet);
-    } else {
-        draw_sensors_flat(&mut out, doc, seat, now, only);
+    let mut out = String::from(r#"<p class="sub">Most recently fed:</p><div class="chips">"#);
+    for (seat, _, _) in rows.iter().take(8) {
+        let _ = write!(out, r#"<a class="pill" href="/sensors/{}">{}</a>"#, esc(&qenc(seat)), esc(seat));
     }
-
-    out.push_str(&sensors_limits());
-    out.push_str(r#"<p class="same cli">Same facts: <code>?format=json</code> on this page; the transcript named above; <code>fleet q NAME</code> for each kernel reading.</p></div>"#);
-    if !stream.is_empty() {
-        let _ = write!(out, "<script>{}</script>", SENSORS_JS.as_str());
+    out.push_str("</div>");
+    let other = uopt(doc, "other_seats").unwrap_or(0);
+    if other > 0 {
+        let _ = write!(out, r#"<p class="sub">{} seats of other projects are not listed.</p>"#, other);
     }
-    out.push_str("</section>");
+    let _ = write!(out, r#"<form class="find" method="get" action="/sensors"><label for="sx-seat">Seat</label> <select name="seat" id="sx-seat">"#);
+    for (seat, fed, project) in &rows {
+        let when = fed.map_or_else(|| "never fed".to_owned(), |t| format!("fed {} ago", ago_words((now - t).max(0.0) as u64)));
+        let proj = if project.is_empty() { String::new() } else { format!(" · {project}") };
+        let _ = write!(out, r#"<option value="{}">{} — {}{}</option>"#, esc(&qenc(seat)), esc(seat), esc(&when), esc(&proj));
+    }
+    out.push_str(r#"</select> <button type="submit">Open</button></form>"#);
     out
 }
 
-fn draw_sensors_prior(out: &mut String, doc: &Value, now: f64, only: &str, show_quiet: bool) {
+/// The feed's own meta line: session, transcript, bytes read, items held, and why either did not read.
+fn feed_meta(doc: &Value) -> String {
     let b = doc.get("binding");
     let feed = doc.get("feed");
     let feedline = meta_pairs(&[
@@ -190,21 +171,99 @@ fn draw_sensors_prior(out: &mut String, doc: &Value, now: f64, only: &str, show_
     ]);
     let said: Vec<&str> = [b.and_then(|x| x.get("why")).and_then(Value::as_str), feed.and_then(|x| x.get("why")).and_then(Value::as_str)]
         .into_iter().flatten().filter(|s| !s.is_empty()).collect();
-    if !feedline.is_empty() || !said.is_empty() {
-        let _ = write!(out, r#"<p class="meta">{feedline}"#);
-        if !said.is_empty() { let _ = write!(out, r#" <span class="why">{}</span>"#, esc(&said.join(" "))); }
-        out.push_str("</p>");
-    }
+    if feedline.is_empty() && said.is_empty() { return String::new(); }
+    let mut out = format!(r#"<p class="meta">{feedline}"#);
+    if !said.is_empty() { let _ = write!(out, r#" <span class="why">{}</span>"#, esc(&said.join(" "))); }
+    out.push_str("</p>");
+    out
+}
 
+/// Now: what the seat was last fed, the bytes each hook point put in, the rules its turns sent and held, and the
+/// latest refusals — the four answers, with the detail one tab away.
+fn now_body(doc: &Value, now: f64) -> String {
+    let mut out = feed_meta(doc);
+    let records = doc.get("records");
+    if let Some(st) = records.and_then(|r| r.get("state")) {
+        let (_cls, html) = state_channel(st, now);
+        out.push_str(&html);
+    }
+    let hooks = arr_field(doc, "hooks");
+    let ats = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64);
+    let last_fed = hooks.iter().filter_map(|h| ats(h, "last_at"))
+        .chain(arr_field(doc, "chat").iter().filter_map(|c| ats(c, "at")))
+        .chain(arr_field(doc, "notices").iter().filter_map(|i| ats(i, "at")))
+        .chain(arr_field(doc, "prompts").iter().filter_map(|i| ats(i, "at")))
+        .chain(doc.get("spawn").and_then(|s| ats(s, "at")))
+        .chain(doc.get("feed").and_then(|f| ats(f, "last_fed")))
+        .fold(None, |acc: Option<f64>, t| Some(acc.map_or(t, |a| a.max(t))));
+    let _ = write!(
+        out,
+        r#"<h2>Last fed</h2><p>{}</p>"#,
+        last_fed.map_or_else(|| "nothing held in the transcript tail".to_owned(), |t| format!("{} ago ({})", ago_words((now - t).max(0.0) as u64), look::moment(t)))
+    );
+    if !hooks.is_empty() {
+        let mut rows = String::new();
+        for h in hooks {
+            let last = h.get("last_at").and_then(Value::as_f64);
+            let _ = write!(
+                rows,
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                esc(sv(h, "event")), uopt(h, "count").unwrap_or(0), size_str(uopt(h, "bytes").unwrap_or(0)),
+                last.map_or_else(|| "-".into(), |t| format!("{} ago", ago_words((now - t).max(0.0) as u64)))
+            );
+        }
+        out.push_str(r#"<h2>Bytes by hook <small>what each hook point put into the context, in the items held</small></h2><div class="scroll"><table class="cols"><tr><th>Hook</th><th>Items</th><th>Bytes</th><th>Last</th></tr>"#);
+        out.push_str(&rows);
+        out.push_str("</table></div>");
+    }
+    if let Some(rules) = records.and_then(|r| r.get("rules")) {
+        let val = rules.get("value");
+        let at_least = val.and_then(|v| v.get("at_least")).and_then(Value::as_bool) == Some(true);
+        let mark = |n: Option<u64>| n.map_or_else(|| "not read".to_owned(), |n| format!("{n}{}", if at_least { " (at least)" } else { "" }));
+        let _ = write!(
+            out,
+            r#"<h2>Rules <small>store notes this seat's turns fired and held back, last 24 h</small></h2><p>sent {}, held back {} — <a href="{}">the turns behind it</a></p>"#,
+            mark(val.and_then(|v| uopt(v, "fired"))), mark(val.and_then(|v| uopt(v, "held"))),
+            esc(&format!("/sensors/{}?tab=rules", qenc(sopt(doc, "seat").unwrap_or(""))))
+        );
+    }
+    if let Some(refusals) = records.and_then(|r| r.get("refusals")) {
+        let rows = refusals.get("value").and_then(|v| v.get("rows")).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+        let mut list = String::new();
+        for r in rows.iter().rev().take(6) {
+            let why: String = r.get("why").and_then(Value::as_str).unwrap_or("(no reason text kept)").chars().take(160).collect();
+            let _ = write!(
+                list,
+                "<li>{} · guard {} · rung {} — {}</li>",
+                esc(&r.get("ts").map(val_str).unwrap_or_default()),
+                esc(&r.get("guard").map(val_str).unwrap_or_default()),
+                esc(&r.get("reason").map(val_str).unwrap_or_default()),
+                esc(&why)
+            );
+        }
+        // An unreadable or empty ledger is still the latest word on refusals: say its why, never a silent gap.
+        if list.is_empty() {
+            let why = refusals.get("why").and_then(Value::as_str).unwrap_or("no refusal in the ledger's tail");
+            let _ = write!(out, r#"<h2>Refusals <small>the ledger's newest</small></h2><p class="why">{}</p>"#, esc(why));
+        } else {
+            let _ = write!(out, r#"<h2>Refusals <small>the ledger's newest {}</small></h2><ul class="lines">{list}</ul>"#, rows.len().min(6));
+        }
+    }
+    out
+}
+
+/// Fed: the hook ladder, then every channel the feed held — hooks with their newest items, chat rows, notices,
+/// prompts and the spawn reading — with the quiet-hook and stale filters.
+fn fed_body(doc: &Value, now: f64, only: &str, show_quiet: bool, route: &str) -> String {
+    let mut out = String::new();
     let hooks = arr_field(doc, "hooks");
     out.push_str(&draw_ladder(hooks));
+    out.push_str(&fed_filter(only, show_quiet, route));
     out.push_str(r#"<div class="rack">"#);
 
     let mut push_ch = |cat: &str, (cls, html): (String, String)| {
         if keep_ch(only, cat, &cls) { out.push_str(&html); }
     };
-    let records = doc.get("records");
-    if let Some(st) = records.and_then(|r| r.get("state")) { push_ch("records", state_channel(st, now)); }
     let mut quiet = Vec::new();
     for h in hooks {
         let count = uopt(h, "count").unwrap_or(0);
@@ -215,19 +274,76 @@ fn draw_sensors_prior(out: &mut String, doc: &Value, now: f64, only: &str, show_
     push_ch("fed", items_channel("Task notifications", "the harness, when a beacon, subagent or background shell ends", arr_field(doc, "notices"), now));
     push_ch("fed", items_channel("Prompts", "a person, or a program typing into the pane", arr_field(doc, "prompts"), now));
     push_ch("fed", spawn_channel(doc.get("spawn"), now));
-    if let Some(rules) = records.and_then(|r| r.get("rules")) { push_ch("records", rules_channel(rules, now)); }
-    if let Some(refusals) = records.and_then(|r| r.get("refusals")) { push_ch("records", refusals_channel(refusals, now)); }
-    for r in arr_field(doc, "readings") { push_ch("readings", reading_channel(r, now)); }
     out.push_str("</div>");
 
     if !quiet.is_empty() && !show_quiet {
         let list = quiet.iter().map(|e| format!("Hook: {}", esc(e))).collect::<Vec<_>>().join(", ");
         let _ = write!(out, r#"<p class="meta quiet">Quiet in the items held: {list}. Each answers through the hook body dispatcher.</p>"#);
     }
+    out
+}
+
+/// The Fed tab's filter line: all / hooks / stale, and the quiet-hook toggle; `only` and `quiet` ride the tab strip's
+/// `keep`, so the links stay on this tab.
+fn fed_filter(only: &str, show_quiet: bool, route: &str) -> String {
+    let href = |only: &str, quiet: bool| {
+        let mut qs = vec!["tab=fed".to_owned()];
+        if only != "all" { qs.push(format!("only={}", qenc(only))); }
+        if quiet { qs.push("quiet=1".into()); }
+        format!("{route}?{}", qs.join("&"))
+    };
+    let mut out = String::from(r#"<p class="meta">Filter: "#);
+    for (k, label) in [("all", "all"), ("hooks", "hooks"), ("stale", "stale/unknown")] {
+        if k == only { let _ = write!(out, "<b>{label}</b> "); }
+        else { let _ = write!(out, r#"<a href="{}">{label}</a> "#, esc(&href(k, show_quiet))); }
+    }
+    let _ = write!(out, r#"&middot; <a href="{}">{}</a></p>"#, esc(&href(only, !show_quiet)), if show_quiet { "hide quiet hooks" } else { "show quiet hooks" });
+    out
+}
+
+fn flat_fed(doc: &Value, seat: &str, now: f64, only: &str) -> String {
+    let mut out = String::new();
+    draw_sensors_flat(&mut out, doc, seat, now, only);
+    out
+}
+
+/// Rules and refusals: the store rules' fired/held turns, the friction ledger's refusals, and the hook rungs.
+fn rules_body(doc: &Value, now: f64) -> String {
+    let mut out = String::new();
+    let records = doc.get("records");
+    if let Some(rules) = records.and_then(|r| r.get("rules")) { let (_c, html) = rules_channel(rules, now); out.push_str(&html); }
+    if let Some(refusals) = records.and_then(|r| r.get("refusals")) { let (_c, html) = refusals_channel(refusals, now); out.push_str(&html); }
     if let Some(rungs) = records.and_then(|r| r.get("rungs")).and_then(Value::as_array) {
         out.push_str(&rungs_table(rungs));
     }
-    out.push_str(&verbs_section(doc.get("verbs"), arr_field(doc, "projections")));
+    out
+}
+
+/// Readings: every reading this console can answer, then one line naming what is not connected.
+fn readings_body(doc: &Value, now: f64) -> String {
+    let mut out = String::from(r#"<div class="rack">"#);
+    for r in arr_field(doc, "readings") {
+        let (_cls, html) = reading_channel(r, now);
+        out.push_str(&html);
+    }
+    out.push_str("</div>");
+    let off = arr_field(doc, "readings_off");
+    if !off.is_empty() {
+        let names: Vec<String> = off.iter().map(|r| {
+            let verb = sopt(r, "verb").unwrap_or("");
+            if verb.is_empty() { sv(r, "name").to_owned() } else { format!("{} ({verb})", sv(r, "name")) }
+        }).collect();
+        let _ = write!(out, r#"<p class="sub">Not connected: {}. Each answers from a shell; this console has no binding for them.</p>"#, esc(&names.join(", ")));
+    }
+    out
+}
+
+/// Limits: what this page does not read or cannot prove, and where the same facts come from.
+fn limits_body(doc: &Value) -> String {
+    let mut out = feed_meta(doc);
+    let _ = write!(out, r#"<h2>Known limits ({})</h2><ul class="lines">{}</ul>"#, LIMITS.len(), sensors_limits_items());
+    out.push_str(r#"<p class="same cli">Same facts: <code>?format=json</code> on this page; the transcript named above; <code>fleet q NAME</code> for each kernel reading.</p>"#);
+    out
 }
 
 fn draw_sensors_flat(out: &mut String, doc: &Value, seat: &str, now: f64, only: &str) {
@@ -373,7 +489,12 @@ fn hook_channel(h: &Value, now: f64) -> (String, String) {
         ("body", h.get("producer").map(val_str)),
         ("held", Some(format!("{count}, {}", size_str(bytes)))),
     ]);
-    channel_box(&format!("Hook: {ev}"), &meta, now, h.get("last_at").and_then(Value::as_f64), None, &body, "")
+    let cls = match h.get("status").and_then(Value::as_str) {
+        Some("stale") => "stale",
+        Some("quiet") => "quiet",
+        _ => "",
+    };
+    channel_box(&format!("Hook: {ev}"), &meta, now, h.get("last_at").and_then(Value::as_f64), None, &body, cls)
 }
 
 fn chat_channel(rows: &[Value], now: f64) -> (String, String) {
@@ -500,7 +621,13 @@ fn reading_channel(r: &Value, now: f64) -> (String, String) {
     ]);
     let extra = if r.get("state").and_then(Value::as_str) != Some("ok") { "unknown" } else { "" };
     let name = r.get("name").and_then(Value::as_str).unwrap_or("reading");
-    channel_box(&format!("Reading: {name}"), &meta, now, r.get("at").and_then(Value::as_f64), Some(READING_FRESH_S), &body, extra)
+    // A reading that says how long it stays fresh (its timer's interval) is held to that; the rest to the live ones' minute.
+    let at = r.get("at").and_then(Value::as_f64);
+    let fresh_s = match r.get("fresh_s") {
+        None => Some(READING_FRESH_S),
+        Some(own) => own.as_f64().or_else(|| at.is_none().then_some(READING_FRESH_S)),
+    };
+    channel_box(&format!("Reading: {name}"), &meta, now, at, fresh_s, &body, extra)
 }
 
 fn rungs_table(rungs: &[Value]) -> String {
@@ -520,34 +647,12 @@ fn rungs_table(rungs: &[Value]) -> String {
     format!(r#"<h2>Hook rungs <small>every file in fleetd/hooks/rungs: on when judge.rungs names it; refusals are this seat's in the ledger's tail</small></h2><table><tr><th>rung</th><th>judge.rungs</th><th>reads</th><th>refused</th></tr>{rows}</table>"#)
 }
 
-fn verbs_section(verbs: Option<&Value>, projections: &[Value]) -> String {
-    let tools = verbs.and_then(|v| v.get("tools")).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-    let mut t_html = String::new();
-    for t in tools {
-        let vs: Vec<String> = t.get("verbs").and_then(Value::as_array).map(|a| a.iter().map(val_str).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
-        if vs.is_empty() { continue; }
-        let _ = write!(t_html, "<p><b>{}</b> {}<br>{}</p>", esc(&t.get("tool").map(val_str).unwrap_or_default()), esc(&t.get("status").map(val_str).unwrap_or_default()), esc(&vs.join(" · ")));
-    }
-    if t_html.is_empty() {
-        let why = verbs.and_then(|v| v.get("why")).and_then(Value::as_str).unwrap_or("none read");
-        t_html = format!(r#"<p class="why">{}</p>"#, esc(why));
-    }
-    let mut p_html = String::new();
-    for p in projections {
-        if let Some(a) = p.as_array() {
-            let _ = write!(p_html, "<p>fleet q {} <small>{}</small></p>", esc(&a.first().map(val_str).unwrap_or_default()), esc(&a.get(1).map(val_str).unwrap_or_default()));
-        }
-    }
-    if p_html.is_empty() { p_html = r#"<p class="why">no bones kernel in this process</p>"#.into(); }
-    format!(
-        r#"<h2>Verbs this seat can call <small>the tools <code>fleet tools</code> lists, grouped by tool</small></h2><details><summary>{} tools</summary><div class="verbs">{t_html}</div></details><h2>Kernel readings <small>every <code>fleet q</code> projection, with the file that owns it</small></h2><details><summary>{}</summary><div class="verbs">{p_html}</div></details>"#,
-        tools.len(), projections.len()
-    )
+fn sensors_limits_items() -> String {
+    LIMITS.iter().map(|t| format!("<li>{}</li>", esc(t))).collect()
 }
 
 fn sensors_limits() -> String {
-    let items: String = LIMITS.iter().map(|t| format!("<li>{}</li>", esc(t))).collect();
-    format!(r#"<details class="limits"><summary>Known limits ({})</summary><ul>{items}</ul></details>"#, LIMITS.len())
+    format!(r#"<details class="limits"><summary>Known limits ({})</summary><ul>{}</ul></details>"#, LIMITS.len(), sensors_limits_items())
 }
 
 
@@ -650,7 +755,7 @@ pub(crate) fn draw_utilization(data: &PageData, query: &Map<String, Value>) -> S
     let mut out = String::with_capacity(4096);
     let _ = write!(
         out,
-        r#"<section class="panel" data-view="utilization"><style>{UTIL_STYLE}</style><h1>Utilization <small>lane capacity across the fleet and how much of it runs, read {read_age} ago</small></h1>"#
+        r#"<section class="panel" data-view="utilization"><h1>Utilization <small>lane capacity across the fleet and how much of it runs, read {read_age} ago</small></h1>"#
     );
 
     let picks = WINDOWS.iter().map(|&(w, _)| {
@@ -660,8 +765,8 @@ pub(crate) fn draw_utilization(data: &PageData, query: &Map<String, Value>) -> S
     let projs_html = util_picker(&all_projs, proj_filter, |p| util_link(win_word, fam_filter, Some(p)));
     let _ = write!(
         out,
-        r#"<p>Window: {picks} &middot; <a href="{}">all</a></p><p>Family: {fams_html}</p><p>Project: {projs_html}</p>"#,
-        util_link(win_word, None, None)
+        r#"<p>Window: {picks} &middot; <a href="{}">all</a></p><details{}><summary>One family or one project</summary><p>Family: {fams_html}</p><p>Project: {projs_html}</p></details><div class="util-grid">"#,
+        util_link(win_word, None, None), if fam_filter.or(proj_filter).is_some() { " open" } else { "" }
     );
     if covered_s + 60 < hours * 3600 {
         let cov = if covered_s < 7200 { format!("{} min", covered_s / 60) } else { format!("{:.1} h", covered_s as f64 / 3600.0) };
@@ -688,10 +793,11 @@ pub(crate) fn draw_utilization(data: &PageData, query: &Map<String, Value>) -> S
         let chart = if chart_buckets < f.pts.len() { util_chart(&downsample_pts(&f.pts, chart_buckets), hours) } else { util_chart(&f.pts, hours) };
         let _ = write!(
             out,
-            "<h2>{} <small>mean {} of {} lanes running ({}){mode_s}</small></h2>{chart}",
+            "<div><h2>{} <small>mean {} of {} lanes running ({}){mode_s}</small></h2>{chart}</div>",
             esc(&f.fam), fmt_num(f.mr), fmt_num(f.ma), fmt_pct(f.pct)
         );
     }
+    out.push_str("</div>");
     if !idle_families.is_empty() {
         let _ = write!(
             out,
@@ -719,16 +825,16 @@ pub(crate) fn draw_utilization(data: &PageData, query: &Map<String, Value>) -> S
         out.push_str("</table>");
     }
     if !seats_util.is_empty() {
-        out.push_str(r#"<h2>Seats <small>mean lanes running (own turn + subagents) of available (own lane + subagent cap), utilization, and peak running</small></h2><table><tr><th>seat</th><th>project</th><th>family</th><th>running</th><th>available</th><th>utilization</th><th>peak</th></tr>"#);
+        out.push_str(r#"<details><summary>Each seat <small>mean lanes running (its own turn and its helpers) of available, utilization, and peak</small></summary><table><tr><th>seat</th><th>project</th><th>family</th><th>running</th><th>available</th><th>utilization</th><th>peak</th></tr>"#);
         for s in seats_util.iter().take(60) {
             let _ = write!(
                 out, r#"<tr><td>{}</td><td>{}</td><td><a href="{}">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
                 esc(&s.seat), esc(&s.proj), util_link(win_word, Some(&s.fam), proj_filter), esc(&s.fam), fmt_num(s.mr), fmt_num(s.ma), fmt_pct(s.pct), fmt_num(s.peak)
             );
         }
-        out.push_str("</table>");
+        out.push_str("</table></details>");
     }
-    out.push_str(r#"<p class="sub">Also: <a href="/capacity">Capacity</a> (each seat's cap and load now), <a href="/quota">Quota</a> (each account's pool and its week).</p></section>"#);
+    out.push_str(r#"<p class="sub">Also: <a href="/capacity">Capacity</a> (each account pool, and each seat's cap and load now).</p></section>"#);
     out
 }
 
@@ -893,7 +999,7 @@ fn util_chart(points: &[Option<BucketPt>], hours: u64) -> String {
         }
     }
     format!(
-        r#"<svg class="util" viewBox="0 0 600 110" width="100%" height="110" preserveAspectRatio="none" role="img" aria-label="lanes available and running over {hours} hours">{area}{unk}{line}<g class="cells">{cells}</g><text x="2" y="10" class="axis">{}</text></svg>"#,
+        r#"<p class="sub">top of the chart: {} lanes</p><svg class="util" viewBox="0 0 600 110" width="100%" height="110" preserveAspectRatio="none" role="img" aria-label="lanes available and running over {hours} hours">{area}{unk}{line}<g class="cells">{cells}</g></svg>"#,
         fmt_num(top)
     )
 }

@@ -10,6 +10,11 @@
 //! absence; a re-add or UNKNOWN cancels it. Failed acts back off inside one sweep, at most `proxyaddr.retry_max` per
 //! seat/proxy incarnation episode, then one CRASHED alert, never a loop.
 //!
+//! A DEAD PROXY. Each sweep also asks for the running seats whose own proxy is gone ([`Parts::revive`], duty 2's
+//! `SeatsDuty::revive_proxies`) and has each started again: at most `proxyaddr.retry_max` sweeps in a row for one seat, then one
+//! CRASHED alert. A sweep that finds the seat's proxy up gives its tries back; a restart of the front does not (the record keeps
+//! them): each release restarts it, and a proxy that can not stand would be started and told as crashed at every one.
+//!
 //! WHAT IT DOES NOT DO. A proxy that is not unit-backed (a `run-*.scope`, a bare process) is named `unrestartable`, never
 //! killed. A process in a matching unit of a manager other than this uid's user manager is not a restart target.
 
@@ -94,10 +99,7 @@ pub fn monotonic() -> f64 {
     BASE.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
-/// Seconds since the epoch: what records are stamped with.
-pub fn wall() -> f64 {
-    fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64())
-}
+pub use fleetd_infra::time::now_epoch as wall;
 
 fn euid() -> u32 {
     fleetd_infra::peer::effective_uid()
@@ -418,19 +420,6 @@ pub fn argv_of(pid: u32, proc_root: &Path) -> Vec<String> {
     read_bytes(&proc_root.join(pid.to_string()).join("cmdline")).split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect()
 }
 
-/// The `-config` path on a proxy's argv.
-pub fn config_of(argv: &[String]) -> Option<String> {
-    for (at, word) in argv.iter().enumerate() {
-        if word == "-config" {
-            return argv.get(at + 1).cloned();
-        }
-        if let Some(rest) = word.strip_prefix("-config=") {
-            return Some(rest.to_owned());
-        }
-    }
-    None
-}
-
 /// The seat a configured service template names (one `%s`, ending `.service`); an arbitrary containing service is none.
 pub fn unit_seat(unit: Option<&str>, units: &[String]) -> Option<String> {
     let unit = unit?;
@@ -462,7 +451,7 @@ pub fn seat_of(pid: u32, units: &[String], processes: &[String], proc_root: &Pat
     }
     let comm = String::from_utf8_lossy(&read_bytes(&folder.join("comm"))).trim().to_owned();
     if processes.contains(&comm) {
-        let config = config_of(&argv_of(pid, proc_root))?;
+        let config = fleetd_seats::proxy::config_of(&argv_of(pid, proc_root))?;
         let seat = Path::new(&config).parent()?.file_name()?.to_string_lossy().into_owned();
         if !seat.is_empty() {
             return Some((seat, unit));
@@ -549,6 +538,8 @@ impl EventSock for UnixDatagram {
 
 pub type Restart = Box<dyn FnMut(&str) -> (i32, String) + Send>;
 pub type Addresses = Box<dyn FnMut() -> Option<HashSet<IpAddr>> + Send>;
+/// Start each dead seat proxy but those of the named seats, whose tries are used up; -> one row for each dead one.
+pub type Revive = Box<dyn FnMut(&BTreeSet<String>) -> Result<Vec<Value>, String> + Send>;
 pub type Notify = Box<dyn FnMut(&Value) -> Result<(), String> + Send>;
 pub type Clock = Box<dyn Fn() -> f64 + Send>;
 
@@ -559,6 +550,8 @@ pub struct Parts {
     pub proc_root: PathBuf,
     pub restart: Restart,
     pub addresses: Addresses,
+    /// None: dead proxies are not looked for.
+    pub revive: Option<Revive>,
     pub notify: Option<Notify>,
     pub now: Clock,
     pub clock: Clock,
@@ -573,6 +566,7 @@ impl Parts {
             proc_root: PathBuf::from("/proc"),
             restart: Box::new(|unit: &str| crate::proxywatch::systemctl_restart_unit(unit)),
             addresses: Box::new(|| current_addresses(Duration::from_secs(2))),
+            revive: None,
             notify: None,
             now: Box::new(monotonic),
             clock: Box::new(wall),
@@ -588,6 +582,9 @@ pub struct Core {
     proc_root: PathBuf,
     restart: Restart,
     addresses: Addresses,
+    revive: Option<Revive>,
+    /// How many sweeps in a row each seat's proxy was found dead and started; the record's `dead`, read at the start.
+    dead: BTreeMap<String, i64>,
     notify: Option<Notify>,
     now: Clock,
     clock: Clock,
@@ -612,6 +609,14 @@ pub struct Core {
     pub owner_walks: u64,
     /// A test's hook between discovery and the act: the window a re-add, a recycled pid or a dropped socket must not slip.
     pub after_discovery: Option<Box<dyn FnMut() + Send>>,
+}
+
+/// The record's `dead` as the watcher before this one left it; none where it does not read.
+fn kept_tries(global_dir: &Path) -> BTreeMap<String, i64> {
+    let raw = fleetd_infra::fs::read_regular(&global_dir.join(".state").join(STATE_NAME)).unwrap_or_default();
+    let doc: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let tries = doc["dead"].as_object().into_iter().flatten();
+    tries.filter_map(|(seat, n)| Some((seat.clone(), n.as_i64().filter(|n| *n > 0)?))).collect()
 }
 
 fn hold<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -784,10 +789,10 @@ impl Core {
         finish(row, seats, rows, why)
     }
 
-    /// Keep one row in the record and count it (an answers row is not an address removal).
+    /// Keep one row in the record and count it (an answers row or a dead proxy's is not an address removal).
     pub fn record(&mut self, row: Value) {
         let seats: Vec<String> = row["seats"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-        if !seats.is_empty() && row["family"] != "answers" {
+        if !seats.is_empty() && row["family"] != "answers" && row["family"] != "dead" {
             self.removals += 1;
             self.touched.extend(seats);
             let cut = self.touched.len().saturating_sub(KEEP_LAST);
@@ -834,8 +839,76 @@ impl Core {
         }
     }
 
-    /// One deterministic resident turn. A dirty batch never postpones the independent sweep deadline.
+    /// One deterministic resident turn: the addresses, then, on a sweep, the dead proxies.
     pub fn tick(&mut self, dirty: bool) {
+        let sweeping = (self.now)() >= self.sweep_at;
+        self.reconcile(dirty);
+        if sweeping {
+            self.revive_dead();
+        }
+    }
+
+    /// Have each dead seat proxy started, within `proxyaddr.retry_max` sweeps in a row for one seat.
+    fn revive_dead(&mut self) {
+        if self.closed() || self.piece_off().is_some() {
+            return;
+        }
+        let Some(revive) = self.revive.as_mut() else { return };
+        let retry_max = int(&self.setting, "proxyaddr.retry_max");
+        let spent: BTreeSet<String> = self.dead.iter().filter(|(_, tries)| **tries >= retry_max).map(|(seat, _)| seat.clone()).collect();
+        let rows = match revive(&spent) {
+            Ok(rows) => rows,
+            Err(why) => {
+                self.error = Some(format!("dead seat proxies were not looked for: {why}"));
+                self.save();
+                return;
+            }
+        };
+        let seat_of = |row: &Value| row["seat"].as_str().unwrap_or_default().to_owned();
+        let named: BTreeSet<String> = rows.iter().map(seat_of).collect();
+        let counted = self.dead.len();
+        self.dead.retain(|seat, _| named.contains(seat));
+        if self.dead.len() != counted {
+            self.save();
+        }
+        for row in rows {
+            let seat = seat_of(&row);
+            if spent.contains(&seat) {
+                continue;
+            }
+            let tries = self.dead.entry(seat.clone()).or_insert(0);
+            *tries += 1;
+            let tries = *tries;
+            self.record(json!({"at": round3((self.clock)()), "address": "its proxy was dead", "family": "dead", "seats": [seat], "rows": [row]}));
+            if tries >= retry_max {
+                let mut alert = row.as_object().cloned().unwrap_or_default();
+                alert.entry("err").or_insert_with(|| json!("each start came up and died again"));
+                self.crashed(alert, "dead", tries);
+                self.save();
+            }
+        }
+    }
+
+    /// One CRASHED alert: kept in the record, and told once.
+    fn crashed(&mut self, mut alert: Map<String, Value>, address: &str, attempts: i64) {
+        alert.insert("state".into(), json!("CRASHED"));
+        alert.insert("address".into(), json!(address));
+        alert.insert("attempts".into(), json!(attempts));
+        let alert = Value::Object(alert);
+        self.alerts.push(alert.clone());
+        let cut = self.alerts.len().saturating_sub(KEEP_LAST);
+        self.alerts.drain(..cut);
+        if !self.closed() {
+            if let Some(notify) = self.notify.as_mut() {
+                if let Err(why) = notify(&alert) {
+                    self.error = Some(format!("proxy recovery alert failed: {why}"));
+                }
+            }
+        }
+    }
+
+    /// The address half of a turn. A dirty batch never postpones the independent sweep deadline.
+    fn reconcile(&mut self, dirty: bool) {
         let now = (self.now)();
         if self.closed() || (!dirty && now < self.deadline()) {
             return;
@@ -919,21 +992,7 @@ impl Core {
                 let at = (failed && !exhausted).then(|| (self.now)() + self.backoff(count));
                 self.attempts.insert(key, Attempt { count, inodes: found.inodes.clone(), at });
                 if failed && exhausted {
-                    let mut alert = result.as_object().cloned().unwrap_or_default();
-                    alert.insert("state".into(), json!("CRASHED"));
-                    alert.insert("address".into(), json!(address.to_string()));
-                    alert.insert("attempts".into(), json!(count));
-                    let alert = Value::Object(alert);
-                    self.alerts.push(alert.clone());
-                    let cut = self.alerts.len().saturating_sub(KEEP_LAST);
-                    self.alerts.drain(..cut);
-                    if !self.closed() {
-                        if let Some(notify) = self.notify.as_mut() {
-                            if let Err(why) = notify(&alert) {
-                                self.error = Some(format!("proxy recovery alert failed: {why}"));
-                            }
-                        }
-                    }
+                    self.crashed(result.as_object().cloned().unwrap_or_default(), &address.to_string(), count);
                 }
             }
         }
@@ -956,6 +1015,7 @@ impl Core {
             "units": self.units(),
             "processes": self.processes(),
             "alerts": self.alerts,
+            "dead": self.dead,
             "answers": answers,
         })
     }
@@ -1023,12 +1083,15 @@ impl Watcher {
         let now = (parts.now)();
         let setting = Arc::clone(&parts.setting);
         let answers_status = parts.answers.as_ref().map_or(Value::Null, Answers::status);
+        let dead = kept_tries(&parts.global_dir);
         let core = Core {
             setting: parts.setting,
             global_dir: parts.global_dir,
             proc_root: parts.proc_root,
             restart: parts.restart,
             addresses: parts.addresses,
+            revive: parts.revive,
+            dead,
             notify: parts.notify,
             now: parts.now,
             clock: parts.clock,
@@ -1194,7 +1257,7 @@ fn run(core: &Mutex<Core>, closed: &AtomicBool, mut sock: Box<dyn EventSock>, be
     let mut dirty = false;
     let mut buf = vec![0u8; RECV_MAX];
     while !closed.load(Ordering::SeqCst) {
-        let (timeout, answers_fd) = {
+        let (timeout, answers_fd) = fleetd_infra::dutyio::fold("proxyaddr", || {
             let mut c = hold(core);
             c.tick(dirty);
             c.completed = Some((c.clock)());
@@ -1213,7 +1276,7 @@ fn run(core: &Mutex<Core>, closed: &AtomicBool, mut sock: Box<dyn EventSock>, be
                 }
             }
             (wait_duration(due, now), fd)
-        };
+        });
         let mut watched = vec![bell.as_raw_fd(), sock.raw_fd()];
         watched.extend(answers_fd);
         waits.fetch_add(1, Ordering::SeqCst);
@@ -1227,7 +1290,7 @@ fn run(core: &Mutex<Core>, closed: &AtomicBool, mut sock: Box<dyn EventSock>, be
         }
         // One ready batch, not one census per notification. Stop at the deadline even in a storm.
         while ready.contains(&sock.raw_fd()) && !closed.load(Ordering::SeqCst) {
-            match sock.recv(&mut buf) {
+            match fleetd_infra::dutyio::fold("proxyaddr", || sock.recv(&mut buf)) {
                 Ok(n) => dirty = dirty || n > 0,
                 Err(e) if netlink::is_overrun(&e) => {
                     dirty = true;

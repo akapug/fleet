@@ -42,6 +42,39 @@ func TestBookEndEarlyHintNamesReturnedID(t *testing.T) {
 	}
 }
 
+// A node may have several bookings: started and touch pass on the one their caller names, and --started books one that has
+// begun (it was refused as "one node at a time, no other words").
+func TestBookVerbsNameTheirBooking(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "client-root")
+	var got map[string]any
+	startFakeServer(t, root, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		got = req
+		return map[string]any{"ok": true, "book": map[string]any{"id": "b2", "holder": "seat-one", "state": "ACTIVE"}}, true
+	})
+	run := func(args ...string) string {
+		t.Helper()
+		code, stdout, stderr := captureRouted(append(append([]string{"book", "n002"}, args...), "--client-root", root))
+		if code != 0 || stderr != "" {
+			t.Fatalf("%v: code=%d stdout=%q stderr=%q", args, code, stdout, stderr)
+		}
+		return stdout
+	}
+	for _, args := range [][]string{{"started", "--id", "b2"}, {"touch", "--id=b2", "--why", "a copy"}} {
+		if out := run(args...); !strings.Contains(out, "book=b2") || got["action"] != args[0] || got["id"] != "b2" {
+			t.Fatalf("%v sent %v: %q", args, got, out)
+		}
+	}
+	if run("started", "--holder", "seat-one"); got["holder"] != "seat-one" || got["id"] != nil {
+		t.Fatalf("started --holder sent %v", got)
+	}
+	if out := run("--hours", "1", "--whole", "a run", "--started"); got["started"] != true || strings.Contains(out, "mark the start") {
+		t.Fatalf("--started sent %v: %q", got, out)
+	}
+	if out := run("--hours", "1", "--whole", "a run"); !strings.Contains(out, "fab book n002 started --id b2") {
+		t.Fatalf("the start's own command names the booking: %q", out)
+	}
+}
+
 func TestRow4BookEndIdThroughRunRouted(t *testing.T) {
 	rootDir := filepath.Join(t.TempDir(), "client-root")
 	var mu sync.Mutex

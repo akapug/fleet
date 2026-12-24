@@ -6,20 +6,24 @@ license.workspace = true
 description = "Duty 12: console."
 autotests = false
 
-# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).
 [dependencies]
 fleetd-chat = { path = "../fleetd-chat" }
 fleetd-infra = { path = "../fleetd-infra" }
+fleetd-land = { path = "../fleetd-land" }
 # A seat's rest record is the seat domain's ONE record (lifecycle::rest_path, wake::rest::mark/end); the console reads
 # and writes it there, never a store of its own.
+# What landed (Landed, the seat share), by the landing's own reader of its logs.
 fleetd-seats = { path = "../fleetd-seats" }
-fleetd-tasks = { path = "../fleetd-tasks" }
 # The one fleet settings writer (products_write `set_key`): an owner's press writes through it, never a file of the door's own.
 fleetd-store = { path = "../fleetd-store" }
+# The burndown's day file has one reader (`fleetd_tasks::burndown::rows`); fleetd-tasks never depends on this crate.
+fleetd-tasks = { path = "../fleetd-tasks" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
 rustls = { version = "=0.23.41", default-features = false, features = ["std", "ring"] }
 rustls-pki-types = { version = "=1.14.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+# seat_lands' test folds what it reads into seat value's projection.
+fleetd-bones = { path = "../fleetd-bones" }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

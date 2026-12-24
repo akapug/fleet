@@ -20,7 +20,7 @@
 //!
 //! Read-only: the register's own records, one census walk, the rest record and the settings the start reads.
 
-use super::{build_relaunch_start, paid_start_refusal, project_mcp, SeatsDuty};
+use super::{build_relaunch_start, account_at_start, paid_start_refusal, project_mcp, SeatsDuty, StartAsker};
 use crate::wake::relaunch::{process_gone, ProcessGone};
 use fleetd_infra::duty::{CliAnswer, Refusal};
 use fleetd_infra::time::UtcTimestamp;
@@ -134,7 +134,13 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>) -
     if let Err(why) = paid_start_refusal(duty, record, "fleet seat restore-launch") {
         return refused(format!("{say}: {why}"));
     }
-    let start = match build_relaunch_start(duty, seat, record, &cwd, Some(&session), None, &turn, false) {
+    let mut record = record.clone();
+    let account = match account_at_start(duty, seat, &mut record, "fleet seat restore-launch", StartAsker::Restore, false) {
+        Ok(said) => said,
+        Err(why) => return refused(format!("{say}: {why}")),
+    };
+    let record = &record;
+    let start = match build_relaunch_start(duty, seat, record, &cwd, Some(&session), None, &turn, false, true) {
         Ok(start) => start,
         Err(err) => return refused(format!("{say} is seat {seat}'s, and its start did not build ({err}); nothing started, so it never comes up bare: `fleet seat relaunch {seat}` names why")),
     };
@@ -148,10 +154,14 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>) -
     if argv.iter().any(|w| w.contains('\0') || (!nul && w.contains('\n'))) {
         return refused(format!("{say}: seat {seat}'s start has an unrepresentable character; nothing started"));
     }
+    // Its last process ended with the pane it is restored into: its helpers are listed and counted as after any restart.
+    super::relaunch::door_stopped(duty, seat, record, Some(&session));
+    super::relaunch::door_started(duty, seat);
     let mut out = CliAnswer::out(0, argv);
     out.notes.push(format!("{say} is seat {seat}'s; it starts as that seat (the start `fleet seat relaunch {seat}` plans)"));
+    out.notes.extend(account.map(|said| format!("{say}: {said}")));
     if let Some(r) = &rested {
-        out.notes.push(format!("{say}: seat {seat} is {}; it starts QUIET: the rest stands, so nothing wakes it, no work is offered and no delivery rings; `fleet seat rest {seat} --end` ends the rest", crate::wake::rest::phrase(r)));
+        out.notes.push(format!("{say}: seat {seat} is {}; it starts QUIET: the rest stands, so nothing wakes it, no work is offered and no delivery rings; `fleet seat rest {seat} --end` ends the rest", crate::wake::rest::phrase_named(r, &crate::wake::rest::owner_names(&duty.global_dir))));
     }
     let asked = env.and_then(|e| e.get("CLAUDE_CONFIG_DIR")).and_then(Value::as_str).filter(|s| !s.is_empty());
     let own = record.get("config_home").and_then(Value::as_str).filter(|s| !s.is_empty());

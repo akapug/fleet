@@ -9,7 +9,7 @@
  ▲ Something went wrong
    Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in
    37 minutes (at 22:01 UTC). Send a message to retry
- ● ~/dev/akapug/fleet-wt/seats/fleet-main-devin-swe21
+ ● ~/work/demo/seats/devin-b
 ───────────────────────────────────────────────────────────────────────────────── Rearm fleet seat, check inbox and tasks… ─
 ❭ Ask Devin to build features, fix bugs, or work on your code
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

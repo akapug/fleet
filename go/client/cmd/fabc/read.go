@@ -8,6 +8,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -216,7 +217,7 @@ func printStatus(reply map[string]any, singleHost bool) int {
 					cores = fmt.Sprintf(", %d/%d cores", fabd.NumInt(row["grant"]), max(1, fabd.NumInt(row["cpu_millicores"])/1000))
 				}
 				fmt.Printf("  %-16s %s%s — %s, %ds%s\n", fabd.PyStr(row["state"]), fabd.PyStr(row["job_id"]),
-					detail, fabd.PyStr(row["submitted_by"]), fabd.NumInt(row["age_s"]), cores)
+					detail, fabd.ServedBy(row), fabd.NumInt(row["age_s"]), cores)
 			}
 		}
 	}
@@ -234,7 +235,7 @@ func printStatus(reply map[string]any, singleHost bool) int {
 			reason := fabd.QueueSummary(row)
 			fmt.Printf("  seq %-6s %s %s %d cores waited %ds %s %s\n", pyNum(row["seq"]),
 				fabd.PyStr(row["job_id"]), fabd.PyStr(row["kind"]), fabd.NumInt(row["cpu_millicores"])/1000,
-				fabd.NumInt(row["waited_s"]), reason, fabd.PyStr(row["submitted_by"]))
+				fabd.NumInt(row["waited_s"]), reason, fabd.ServedBy(row))
 		}
 	}
 	return 0
@@ -378,6 +379,63 @@ func waitOnce(b *fabd.Binding, project, jobID string, seen any) (map[string]any,
 	return job, job["revision"], nil
 }
 
+// lastLines writes the log's last n lines, read backwards in pages, for a tail whose one reply would not fit a frame.
+// The same bytes as job.log's own `lines`: a line ends at its newline, and the log's last byte ends none before it.
+func lastLines(b *fabd.Binding, project, jobID string, n int, out io.Writer) error {
+	page := func(offset, limit int64) (map[string]any, []byte, error) {
+		reply, err := fabd.CallRetrying(b, proto.Request{Op: "job.log", Fields: map[string]any{
+			"project": project, "job": jobID, "offset": offset, "limit": limit,
+		}}, "")
+		if err != nil {
+			return nil, nil, err
+		}
+		data, err := fabd.B64Decode(fabd.Str(reply["text"]))
+		if err != nil {
+			return nil, nil, fmt.Errorf("fabd job.log page is not base64: %v", err)
+		}
+		return reply, data, nil
+	}
+	reply, _, err := page(0, 0)
+	if err != nil {
+		return err
+	}
+	total, ok := fabd.NumIntOK(reply["total"])
+	if !ok {
+		return fmt.Errorf("fabd job.log page carried no total")
+	}
+	var pages [][]byte // the newest first
+	for end, seen := total, 0; end > 0 && seen < n; {
+		start := max(0, end-1<<20)
+		var data []byte
+		for start+int64(len(data)) < end { // fabd's own page may be smaller than asked
+			_, more, err := page(start+int64(len(data)), end-start-int64(len(data)))
+			if err != nil {
+				return err
+			}
+			if len(more) == 0 {
+				return fmt.Errorf("fabd job.log ended at byte %d of %d", start+int64(len(data)), total)
+			}
+			data = append(data, more...)
+		}
+		for i := len(data) - 1; i >= 0; i-- {
+			if data[i] != '\n' || start+int64(i) == total-1 {
+				continue
+			}
+			if seen++; seen == n {
+				data = data[i+1:]
+				break
+			}
+		}
+		pages, end = append(pages, data), start
+	}
+	for i := len(pages) - 1; i >= 0; i-- {
+		if _, err := out.Write(pages[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 const logHelpText = `usage: fab log JOB [-n N] [--project P] [--client-root DIR]
        fab logs JOB [-n N] [--project P] [--client-root DIR]
        fab tail [HOST] JOB [-n N] [--project P] [--client-root DIR]
@@ -385,6 +443,7 @@ const logHelpText = `usage: fab log JOB [-n N] [--project P] [--client-root DIR]
 All three names read the same authorized job.log. A finished job prints its
 stored log and returns its exit status; a running job follows to completion.
 With -n N, print the last N lines now and return 0. fab status lists job IDs.
+To search a whole log: fab job log JOB --offset 0 | grep -n PATTERN
 `
 
 func cmdTail(argv []string) int {
@@ -432,6 +491,7 @@ func cmdTail(argv []string) int {
 	if doc == nil {
 		return die("fab: job.get reply carried no job")
 	}
+	id = readAs(id, doc)
 	state := fabd.PyStr(doc["state"])
 	if countFound {
 		n, perr := strconv.Atoi(strings.TrimSpace(count))
@@ -441,6 +501,10 @@ func cmdTail(argv []string) int {
 		page, err := fabd.CallRetrying(binding, proto.Request{Op: "job.log", Fields: map[string]any{
 			"project": project, "job": id, "lines": n,
 		}}, "")
+		var refused *fabd.Refused
+		if errors.As(err, &refused) && refused.Code == "TOO_LARGE" {
+			err = lastLines(binding, project, id, n, os.Stdout)
+		}
 		if err != nil {
 			return classifyJobErr(err)
 		}
@@ -587,6 +651,9 @@ func cmdCapacity(argv []string) int {
 		digest = "UNKNOWN"
 	}
 	fmt.Printf("fabd release %s policy %s\n", release, digest)
+	if note, _ := identity["live_note"].(string); note != "" {
+		fmt.Println(note)
+	}
 	if compact {
 		lines, _ := meter["lines"].([]any)
 		if len(lines) == 0 {

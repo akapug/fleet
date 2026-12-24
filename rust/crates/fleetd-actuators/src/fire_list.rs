@@ -1,3 +1,4 @@
+use crate::fire_stop_verb;
 use fleetd_infra::{
     duty::{Call, CliAnswer, Duty, Refusal, WORDS_OP, Writes},
     fs::{HeldDirectory, exclusive_lock_is_held},
@@ -48,11 +49,12 @@ impl Duty for FireList {
         }
         let words = call.words();
         if call.op == WORDS_OP && words.first().is_some_and(|v| v == "fire") && words.get(1).is_none_or(|w| w != "list") {
-            return Ok(if matches!(&words[1..], [flag] if flag == "--help" || flag == "-h") {
-                CliAnswer::out(0, vec![USAGE.into()])
+            let args = &words[1..];
+            return Ok(if args.first().is_some_and(|w| fire_stop_verb::WORDS.contains(&w.as_str())) || matches!(args, [flag] if flag == "--help" || flag == "-h") {
+                fire_stop_verb::answer(&self.global, args, call.seat())
             } else {
-                CliAnswer::refuse(2, "fleet fire: this front serves only fleet fire list; nothing ran".into())
-            }.to_value());
+                CliAnswer::refuse(2, "fleet fire: this front serves only fleet fire list, stops, stop and lift; nothing ran".into()).to_value()
+            });
         }
         if call.op != WORDS_OP
             || !matches!(words.as_slice(), [verb, child, ..] if verb == "fire" && child == "list")
@@ -434,6 +436,88 @@ fn record_line(
     line
 }
 
+/// Every stop in force under the fire home: an unreadable file as the stop on everything it is, and one whose file is
+/// gone while the ledger holds it.
+fn stops_under(fire: Option<&HeldDirectory>) -> io::Result<Vec<J>> {
+    let stops_dir = dir_child(fire, "stops")?;
+    let active = dir_child(stops_dir.as_ref(), "active")?;
+    let mut stops = Vec::new();
+    for name in names(active.as_ref())? {
+        if let Some(id) = name.strip_suffix(".json") {
+            stops.push(
+                active
+                    .as_ref()
+                    .and_then(|a| object(a, &name))
+                    .unwrap_or_else(|| {
+                        J::obj([
+                            ("id", J::str(id)),
+                            ("scope", J::str("all")),
+                            ("by", J::str("?")),
+                            ("why", J::str("an unreadable stop file holds everything")),
+                        ])
+                    }),
+            );
+        }
+    }
+    let gone = match stops_dir.as_ref().map(|dir| regular(dir, "ledger.jsonl")) {
+        Some(Ok(mut file)) => {
+            let mut rows = Vec::new();
+            file.read_to_end(&mut rows)?;
+            fleetd_infra::fire_stops::standing(&rows)
+        }
+        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => Vec::new(),
+    };
+    for stop in gone.into_iter().filter_map(|row| pyjson::loads(&Value::Object(row).to_string())) {
+        if stops.iter().all(|s| str_at(s, "id") != str_at(&stop, "id")) {
+            stops.push(stop);
+        }
+    }
+    Ok(stops)
+}
+
+/// [`stops_under`] for `fleet fire stops`.
+pub(crate) fn active_stops(global: &Path) -> io::Result<Vec<J>> {
+    stops_under(dir_child(dir(global)?.as_ref(), "fire")?.as_ref())
+}
+
+/// The last ten stops that ended by themselves, a line each: why, and the work given up with it.
+pub(crate) fn ended_lines(global: &Path) -> Vec<String> {
+    let rows = || {
+        let fire = dir_child(dir(global)?.as_ref(), "fire")?;
+        let mut rows = Vec::new();
+        if let Some(stops) = dir_child(fire.as_ref(), "stops")? {
+            regular(&stops, "ledger.jsonl")?.read_to_end(&mut rows)?;
+        }
+        Ok::<_, io::Error>(rows)
+    };
+    let rows = rows().unwrap_or_default();
+    let ended: Vec<String> = rows
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .filter(|row| row["kind"] == "ended")
+        .map(|row| {
+            let text = |key: &str| row[key].as_str().unwrap_or("?").to_owned();
+            let dead: Vec<&str> = row["dead"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let dead = if dead.is_empty() { String::new() } else { format!(" (given up: {})", dead.join(", ")) };
+            format!("{}  ended by itself at {}: {}{dead}", text("id"), text("at"), text("why"))
+        })
+        .collect();
+    ended[ended.len().saturating_sub(10)..].to_vec()
+}
+
+pub(crate) fn stop_line(s: &J) -> String {
+    format!(
+        "{}  {} {}  by {} at {}: {}",
+        text(s, "id"),
+        text(s, "scope"),
+        rel(s, "target", ""),
+        text(s, "by"),
+        rel(s, "at", "?"),
+        rel(s, "why", "")
+    )
+}
+
 fn list(global: &Path, opts: Options<'_>) -> io::Result<CliAnswer> {
     let global_fd = dir(global)?;
     let fire = dir_child(global_fd.as_ref(), "fire")?;
@@ -493,26 +577,7 @@ fn list(global: &Path, opts: Options<'_>) -> io::Result<CliAnswer> {
                 .collect(),
         ));
     }
-    let stops_dir = dir_child(fire.as_ref(), "stops")?;
-    let active = dir_child(stops_dir.as_ref(), "active")?;
-    let mut stops = Vec::new();
-    for name in names(active.as_ref())? {
-        if let Some(id) = name.strip_suffix(".json") {
-            stops.push(
-                active
-                    .as_ref()
-                    .and_then(|a| object(a, &name))
-                    .unwrap_or_else(|| {
-                        J::obj([
-                            ("id", J::str(id)),
-                            ("scope", J::str("all")),
-                            ("by", J::str("?")),
-                            ("why", J::str("an unreadable stop file holds everything")),
-                        ])
-                    }),
-            );
-        }
-    }
+    let stops = stops_under(fire.as_ref())?;
     let live = selected
         .iter()
         .filter(|r| !matches!(str_at(r, "state"), Some("done" | "failed" | "declined")))

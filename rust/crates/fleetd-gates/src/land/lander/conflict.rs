@@ -12,7 +12,7 @@
 //! conflict is one [ACT] DM to the author.
 
 use super::{checkout_root, common_gitdir, config_values, git, now, over, shell_quote, Lander};
-use crate::keeper::escalation::{seat_ok, KEY as ESCALATE_KEY};
+use crate::escalation::{seat_ok, KEY as ESCALATE_KEY};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use fleetd_infra::json::truthy_opt as truthy;
@@ -281,9 +281,9 @@ impl Lander {
         (None, format!("the lane's author is UNKNOWN: no lease holder and no {SEAT_TRAILER} trailer on its tip {}", short12(tip)))
     }
 
-    /// The project's routing seat for the repository `where_` is in: the keeper's one lookup (keeper::escalation).
+    /// The project's routing seat for the repository `where_` is in: the keeper's one lookup (escalation).
     fn escalation_seat(&self, where_: &Path) -> Option<String> {
-        crate::keeper::escalation::escalation_seat(&self.fleet_home, &self.fab_home, where_)
+        crate::escalation::escalation_seat(&self.fleet_home, &self.fab_home, where_)
     }
 
     fn actuators_enabled(&self) -> bool {

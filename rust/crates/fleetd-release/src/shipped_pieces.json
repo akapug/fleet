@@ -119,6 +119,7 @@
         "fab test",
         "fab test split",
         "fab capacity",
+        "fab config",
         "fab nodes",
         "fab job",
         "fab sleep",
@@ -688,6 +689,7 @@
         "fleet projects",
         "fab catalog",
         "fleet ship",
+        "fleet team",
         "fleet team set"
       ]
     },
@@ -1000,14 +1002,11 @@
         "push.zero_run_answer",
         "push.not_the_tree_answer",
         "push.rerun_after_merge",
-        "land.red_fix_window_min",
-        "land.red_curing_extension_min",
         "push.tests_",
         "push.fix_",
         "push.plain_tests",
         "push.plain_unchecked_answer",
         "push.red_answer_s",
-        "push.red_confirm_quiet",
         "push.answer_",
         "push.refusal_widen",
         "push.preflight_smoke",
@@ -1030,9 +1029,8 @@
         "land.read.",
         "land.held_refs",
         "land.bnw_lease",
-        "tasks.trunk_keeper.",
+        "tasks.trunk_keeper.escalation_seat",
         "gate.",
-        "land.phases.",
         "land.project_lands.",
         "push.removal_manifests"
       ],
@@ -1047,7 +1045,6 @@
         "fab train",
         "fab gate",
         "fab ci",
-        "fab ci trunk",
         "fab compose",
         "fab derive",
         "fab modules",
@@ -1437,20 +1434,6 @@
         ]
       }
     },
-    "stop-midland": {
-      "kind": "plug-in",
-      "doc": "the stop-midland rung: a TaskStop on a subagent whose lane has a land in flight is refused, naming the lane and the land's age; docs/hook-rungs.md says why it is on",
-      "needs": [
-        "hooks"
-      ],
-      "settings": [],
-      "routes": [],
-      "members": {
-        "judge.rungs": [
-          "stop-midland"
-        ]
-      }
-    },
     "stop-quiet": {
       "kind": "plug-in",
       "doc": "the stop-quiet rung: a TaskStop on a lane that said something inside lane_ledger.stop_quiet_min is refused, naming its last line and that line's age, unless the stop carries --force; docs/hook-rungs.md says why it is on",
@@ -1689,17 +1672,6 @@
           "refocus"
         ]
       }
-    },
-    "throughput": {
-      "kind": "plug-in",
-      "doc": "the launched-job reflex: `fleet throughput`'s open obligations, a transcript's rate readings and the measured reference per job class, both stores under this release's state root",
-      "needs": [
-        "seats"
-      ],
-      "settings": [],
-      "routes": [
-        "fleet throughput"
-      ]
     },
     "superfan": {
       "kind": "plug-in",

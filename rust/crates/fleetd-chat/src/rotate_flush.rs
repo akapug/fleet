@@ -7,7 +7,7 @@ use crate::store::{
     atomic_write, blake2b_hex, canonical_json_bytes, dsan, now_ts, slug, today_utc_date, ChatStore, DM_PREFIX,
     ROWHOME_FAMILY,
 };
-use crate::types::{AckRecord, ChatRow, FlushMark, FlushReport, RestoreReport, RetentionReport};
+use crate::types::{ChatRow, FlushMark, FlushReport, RestoreReport, RetentionReport};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -1135,17 +1135,33 @@ pub fn ensure_boot_restored(store: &ChatStore) -> std::result::Result<Option<Res
     Ok(Some(rep))
 }
 
+/// Why a flush over `store` must not write its journal, else None. Rooms that are not the account's own never write its live
+/// journal (`<passwd home>/.fleet/_global/journal`, which a moved HOME does not move), so a staging or shadow front whose
+/// settings root is the live estate cannot journal its scratch rooms into it.
 pub fn write_refusal(store: &ChatStore) -> Option<String> {
     let uid = fs::metadata("/proc/self").ok()?.uid();
     let home = fleetd_infra::account::home(fleetd_infra::account::Account::Uid(uid)).ok().flatten()?;
-    let live = fs::canonicalize(PathBuf::from(home).join(".fleet").join("_global").join("journal")).ok()?;
-    let mine = fs::canonicalize(store.journal_dir()).ok()?;
-    if mine != live || is_live_bus(&store.chat_dir) {
+    write_refusal_against(store, &PathBuf::from(home).join(".fleet").join("_global"), Path::new(LIVE_BUS))
+}
+
+/// [`write_refusal`] for the estate at `live_global`, whose rooms may stand on `live_bus`. The rooms prove they are the
+/// estate's own by where they stand: on the bus, or in the folder its front keeps them in (`fleetd-front/` + the estate's
+/// `fleetd.chat_dir`), which on a machine without the memory-disk link is a folder on disk. Whether a journal is there yet
+/// says nothing about whose rooms these are, so an absent one is neither a reason to refuse nor leave to write.
+pub fn write_refusal_against(store: &ChatStore, live_global: &Path, live_bus: &Path) -> Option<String> {
+    let live = resolve_realpath_lenient(&live_global.join("journal"))?;
+    if resolve_realpath_lenient(&store.journal_dir())? != live {
+        return None;
+    }
+    let rooms = crate::store::chat_dir_setting(live_global);
+    let own = live_global.join(crate::store::FRONT_STATE_DIR).join(rooms);
+    if is_live_bus_against(&store.chat_dir, live_bus) || is_live_bus_against(&store.chat_dir, &own) {
         return None;
     }
     Some(format!(
-        "chat dir {} is not the live bus but its journal is the live journal {}, so this flush writes nothing",
+        "chat dir {} is neither the live bus nor this estate's own rooms {}, but its journal is the live journal {}, so this flush writes nothing",
         store.chat_dir.display(),
+        own.display(),
         live.display()
     ))
 }
@@ -1790,26 +1806,8 @@ fn window_retention_with(
     }
     let _ = crate::rotate::record_reborn(store, &resolved, old, new, cut_byte);
 
-    // 4. Prune acks referencing dropped row IDs.
-    let mut acks_pruned = 0usize;
-    let acks = read_acks(store, &resolved)?;
-    if !acks.is_empty() && !dropped_ids.is_empty() {
-        let mut kept_acks = Vec::new();
-        for rec in acks {
-            let all_dropped = rec.all_rows().iter().all(|id| dropped_ids.contains(*id));
-            if all_dropped {
-                acks_pruned += 1;
-            } else {
-                kept_acks.push(rec);
-            }
-        }
-        let mut ack_bytes = Vec::new();
-        for rec in &kept_acks {
-            ack_bytes.extend_from_slice(&serde_json::to_vec(rec)?);
-            ack_bytes.push(b'\n');
-        }
-        atomic_write(&store.ack_path(&resolved), &ack_bytes)?;
-    }
+    // 4. Prune acks referencing dropped row IDs. A trim that fails keeps every record; the cut stands.
+    let acks_pruned = crate::pending::trim_acks(store, &resolved, &dropped_ids).unwrap_or(0);
 
     // 5. Update flush mark to match remaining flushed prefix.
     let new_mark_n = mark.n.saturating_sub(dropped_rows);
@@ -1836,19 +1834,6 @@ fn window_retention_with(
         cursors_remapped,
         acks_pruned,
     })
-}
-
-pub fn read_acks(store: &ChatStore, room: &str) -> Result<Vec<AckRecord>> {
-    let resolved = store.resolve_dm_target(room)?;
-    let bytes = match fleetd_infra::fs::read_regular(&store.ack_path(&resolved)) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(ChatError::Io(e)),
-    };
-    Ok(bytes
-        .split(|&b| b == b'\n')
-        .filter_map(|line| serde_json::from_slice::<AckRecord>(line).ok())
-        .collect())
 }
 
 #[cfg(test)]
@@ -2025,7 +2010,7 @@ mod flush_crash_tooth {
         );
         fs::remove_file(&mp).unwrap();
 
-        // 2. read_acks must refuse a symlinked ack file.
+        // 2. the ack trim must refuse a symlinked ack file.
         let real_acks = d.join("real-acks.jsonl");
         fs::write(&real_acks, b"").unwrap();
         let ap = store.ack_path("ops");
@@ -2034,8 +2019,8 @@ mod flush_crash_tooth {
         }
         std::os::unix::fs::symlink(&real_acks, &ap).unwrap();
         assert!(
-            read_acks(&store, "ops").is_err(),
-            "read_acks must refuse a symlinked ack file"
+            crate::pending::trim_acks(&store, "ops", &std::collections::BTreeSet::from(["x".to_string()])).is_err(),
+            "trim_acks must refuse a symlinked ack file"
         );
         fs::remove_file(&ap).unwrap();
 

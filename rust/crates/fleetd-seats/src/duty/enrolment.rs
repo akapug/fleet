@@ -1,20 +1,20 @@
 use super::*;
 
 const ADOPT_USAGE: &str = "usage: fleet seat add <seat> --adopt-launch PATH [--provider P] [--upstream-model M] [--model M] [--plan P] [--replace] [--dry-run]";
-const ADD_USAGE: &str = "usage: fleet seat add <seat> --harness claude-native|claude-proxy|vendor-cli --family F [--project P] [--model M] [--provider P] [--upstream-model M] [--plan P] [--proxy-port N | --proxy-dir DIR] [--cli CLI | --agent-cmd C] [--driver-state DIR] [--cwd DIR | --worktree DIR] [--pane-host H] [--role R] [--room R] [--config-home DIR] [--approve-start] [--title T] [--repo DIR] [--node N] [--replace] [--dry-run]\n  --approve-start (with an absolute --config-home and --cwd) lets the seat's first start trust that worktree and its repository and accept bypass-permissions in that home; without it a named home is seeded with preferences only";
+const ADD_USAGE: &str = "usage: fleet seat add <seat> --harness claude-native|claude-proxy|vendor-cli --family F [--project P] [--model M] [--provider P] [--upstream-model M] [--plan P] [--proxy-port N | --proxy-dir DIR] [--endpoint URL [--token-file PATH]] [--cli CLI | --agent-cmd C] [--driver-state DIR] [--cwd DIR | --worktree DIR] [--pane-host H] [--role R] [--room R] [--config-home DIR] [--approve-start] [--title T] [--repo DIR] [--node N] [--replace] [--dry-run]\n  --approve-start (with an absolute --config-home and --cwd) lets the seat's first start trust that worktree and its repository and accept bypass-permissions in that home; without it a named home is seeded with preferences only";
 
-const ADD_VALUED: [&str; 33] = [
+const ADD_VALUED: [&str; 35] = [
     "--harness", "--pane-host", "--cwd", "--role", "--room", "--project", "--model", "--config-home", "--title",
     "--driver-state", "--agent-cmd", "--cli", "--process", "--repo", "--worktree", "--usage-cmd", "--login-hint",
     "--post-cmd", "--until", "--require-cmd", "--mcp-inventory", "--limit-regex", "--limit-sleep-s", "--directory",
-    "--node", "--family", "--plan", "--proxy-port", "--proxy-dir", "--adopt-launch", "--provider", "--upstream-model",
-    "--upstream-key-file",
+    "--node", "--family", "--plan", "--proxy-port", "--proxy-dir", "--endpoint", "--token-file", "--adopt-launch",
+    "--provider", "--upstream-model", "--upstream-key-file",
 ];
-const ADD_RECORD_FLAGS: [&str; 29] = [
+const ADD_RECORD_FLAGS: [&str; 31] = [
     "--harness", "--pane-host", "--cwd", "--role", "--room", "--project", "--model", "--config-home", "--title",
     "--driver-state", "--agent-cmd", "--cli", "--process", "--repo", "--worktree", "--usage-cmd", "--login-hint",
     "--post-cmd", "--until", "--require-cmd", "--mcp-inventory", "--limit-regex", "--limit-sleep-s", "--directory",
-    "--node", "--family", "--plan", "--proxy-port", "--proxy-dir",
+    "--node", "--family", "--plan", "--proxy-port", "--proxy-dir", "--endpoint", "--token-file",
 ];
 const ADD_PROVENANCE: [&str; 4] = ["--provider", "--upstream-model", "--model", "--plan"];
 
@@ -178,13 +178,42 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
             return CliAnswer::refuse(1, "fleet seat add: --proxy-dir is a claude-proxy or vendor-cli seat's (it rides the proxy that folder serves)".into());
         }
     }
+    if let Some(url) = record.get("endpoint").and_then(Value::as_str) {
+        if let Err(why) = crate::proxytriple::valid_endpoint_url(url) {
+            return CliAnswer::refuse(1, format!("fleet seat add: --endpoint: {why}. Nothing was recorded"));
+        }
+        let harness = record.get("harness").and_then(Value::as_str);
+        if harness == Some(crate::recipe::CLAUDE_PROXY) || flags.contains_key("--proxy-port") || flags.contains_key("--proxy-dir") {
+            return CliAnswer::refuse(1, "fleet seat add: --endpoint is for a direct-endpoint seat (--harness claude-native --endpoint URL), not claude-proxy or --proxy-port/--proxy-dir. Nothing was recorded".into());
+        }
+    }
+    if let Some(path) = record.get("token_file").and_then(Value::as_str) {
+        let harness = record.get("harness").and_then(Value::as_str);
+        if !record.contains_key("endpoint") || !matches!(harness, Some("claude" | crate::recipe::CLAUDE_NATIVE)) {
+            return CliAnswer::refuse(1, "fleet seat add: --token-file requires --harness claude-native and --endpoint URL. Nothing was recorded".into());
+        }
+        if !Path::new(path).is_absolute() || path.chars().any(char::is_control) {
+            return CliAnswer::refuse(1, "fleet seat add: --token-file takes an absolute path. Nothing was recorded".into());
+        }
+        if let Some(url) = record.get("endpoint").and_then(Value::as_str) {
+            if let Err(why) = crate::proxytriple::valid_token_endpoint_url(url) {
+                return CliAnswer::refuse(1, format!("fleet seat add: --endpoint: {why}. Nothing was recorded"));
+            }
+        }
+    }
     match provenance(&flags) {
         Ok(fields) => record.extend(fields),
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat add: {err}")),
     }
     let cwd = record.remove("cwd").and_then(|v| v.as_str().map(str::to_owned));
-    let worktree = cwd
-        .or_else(|| record.get("worktree").and_then(Value::as_str).map(str::to_owned))
+    let named = cwd.or_else(|| record.get("worktree").and_then(Value::as_str).map(str::to_owned));
+    let (room, no_room) = match named.is_none().then(|| own_room(duty, seat, &record, call.request.get("cwd").and_then(Value::as_str))) {
+        Some(Ok(room)) => (room, None),
+        Some(Err(why)) => (None, Some(why)),
+        None => (None, None),
+    };
+    let worktree = named
+        .or_else(|| room.clone())
         .or_else(|| call.request.get("cwd").and_then(Value::as_str).map(str::to_owned));
     match worktree {
         Some(dir) => { record.insert("worktree".into(), json!(dir)); }
@@ -223,6 +252,15 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         return CliAnswer::refuse(1, format!(
             "fleet seat add: REFUSED - {seat}: record names no config home, and a {harness} seat starts only on a home of its own; name it with --config-home DIR (an absolute directory). Nothing was recorded"));
     }
+    let folder_port = matches!(&slot, record::AddSlot::Folder(base) if crate::proxytriple::start_port(base).is_some());
+    if record.get("harness").and_then(Value::as_str) == Some(crate::recipe::CLAUDE_PROXY)
+        && crate::proxytriple::start_port(&record).is_none()
+        && !folder_port
+    {
+        return CliAnswer::refuse(1, format!(
+            "fleet seat add: REFUSED - {seat}: a claude-proxy seat needs a proxy port (--proxy-port N, or --proxy-dir DIR / --directory DIR whose config.yaml names a port); for a seat talking straight to its vendor endpoint, use --harness claude-native --endpoint URL. Nothing was recorded"
+        ));
+    }
     // EXPLICIT APPROVAL, bound to this home and this worktree: the permission seed (folder trust, bypass acceptance) of a start
     // reads only this stamp (`home::minted_cwd`), so a named home gets preferences alone unless the operator says so.
     if flags.contains_key("--approve-start") {
@@ -258,6 +296,8 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
             Ok(map) => crate::keycheck::add_plan(&duty.global_dir, &|key| map.get(key).cloned().unwrap_or(Value::Null), &duty.proc_root, seat, &record),
             Err(why) => format!("signing key: not known before the add (the settings did not read: {why}); the seat_keys pass after the add decides"),
         }));
+        lines.extend(room.iter().map(|dir| format!("  its folder: {dir}, a room of its own in its project")));
+        lines.extend(no_room.iter().map(|why| format!("  {why}")));
         lines.extend(agentmint_plan_on_add(duty, &register, seat, &record).into_iter().map(|line| format!("  {line}")));
         return CliAnswer::out(0, lines);
     }
@@ -272,12 +312,57 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
             if crate::carryoptin::power_compact(None, record.get("harness").and_then(Value::as_str)) {
                 lines.push("  power compaction: on by default for a Claude-harness seat (the opt-in file only overrides)".to_owned());
             }
+            lines.extend(room.iter().map(|dir| format!("  {}", make_own_room(seat, dir))));
+            lines.extend(no_room.iter().map(|why| format!("  {why}")));
+            if let Some(dir) = record.get("worktree").and_then(Value::as_str) {
+                lines.extend(duty.start_trust_warning(seat, &record, Path::new(dir)).map(|words| format!("  {words}")));
+            }
             let mut answer = CliAnswer::out(0, lines);
             agentmint_on_add(duty, &register, seat, &record, &mut answer);
             answer
         }
         Err(crate::Error::Refused(why)) => CliAnswer::refuse(1, why),
         Err(err) => CliAnswer::refuse(1, format!("fleet seat add: {err}")),
+    }
+}
+
+/// The room a new Claude seat gets when its add names no folder and was asked from outside the seat's project:
+/// `<project>-wt/seats/<seat>`, where every seat's room lies. None when the add was asked from inside the project, or the
+/// project names no registered checkout: the request's own cwd stands then. So it does where the project's checkout is an
+/// old copy of the code ([`crate::oldcopy`]), and the line of the Err says so.
+fn own_room(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, asked_from: Option<&str>) -> Result<Option<String>, String> {
+    let Some((main, rooms)) = rooms_of(duty, record, asked_from) else { return Ok(None) };
+    let Ok(settings) = start_settings_map(&duty.global_dir) else { return Ok(None) };
+    let get = |key: &str| settings.get(key).cloned();
+    let Some(old) = crate::oldcopy::Known::read(&get).at(&main, &mut Default::default()) else {
+        return Ok(Some(rooms.join("seats").join(seat).to_string_lossy().into_owned()));
+    };
+    let today = crate::oldcopy::measured_repo(&get, crate::identity::running_release_root().as_deref());
+    let name = today.map_or("--cwd DIR, a room of today's code".to_owned(), |t| format!("--cwd {t}-wt/seats/{seat}, a room of today's code"));
+    Err(format!("no room of its own: its project's folder {} is an old copy{}; name {name}", old.root.display(), old.date.map(|d| format!(" of {d}")).unwrap_or_default()))
+}
+
+/// The seat's project's main checkout and the folder its rooms lie in; None as [`own_room`] says.
+fn rooms_of(duty: &SeatsDuty, record: &Map<String, Value>, asked_from: Option<&str>) -> Option<(PathBuf, PathBuf)> {
+    if !claude_harness(record) { return None; }
+    let project = record.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty())?;
+    let projects = crate::team::registered(&duty.global_dir).ok()?;
+    let (_, rec) = projects.iter().find(|(key, rec)| rec.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(key) == project)?;
+    let main = std::fs::canonicalize(rec.get("path").and_then(Value::as_str)?).ok().filter(|p| p.join(".git").is_dir())?;
+    let rooms = PathBuf::from(format!("{}-wt", main.display()));
+    let from = asked_from.filter(|c| !c.is_empty()).map(|c| std::fs::canonicalize(c).unwrap_or_else(|_| PathBuf::from(c)));
+    if from.is_some_and(|c| c.starts_with(&main) || c.starts_with(&rooms)) { return None; }
+    Some((main, rooms))
+}
+
+/// Make [`own_room`]'s folder, by the seat-room door `fleet seat set --cwd DIR --move` uses; one that is there stays as it is.
+fn make_own_room(seat: &str, dir: &str) -> String {
+    if std::fs::read_dir(dir).is_ok_and(|mut held| held.next().is_some()) {
+        return format!("its folder: {dir}, which was there");
+    }
+    match crate::seattree::plan_room_make(dir).and_then(|plan| crate::seattree::make_room(&plan).map(|()| plan)) {
+        Ok(plan) => format!("its folder: {dir}, a fresh worktree of {} at {}", plan.main.display(), plan.base),
+        Err(why) => format!("its folder: {dir}, which is NOT made ({why}); `fleet seat set {seat} --cwd {dir} --move` makes it"),
     }
 }
 

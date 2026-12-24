@@ -1,24 +1,13 @@
 
+use fleetd_infra::filecache::FileStamp;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Racy-clean guard window (2 s) so sub-second file writes never populate stale cached entries.
-const VERBS_CACHE_RACY_NS: i128 = 2_000_000_000;
 const SWITCH_CACHE_MAX: usize = 256;
 const LEDGER_CACHE_MAX: usize = 16;
 
-type FileStamp = (u64, u64, u64, i128, i128);
-
-fn verbs_file_stamp(meta: &fs::Metadata) -> (FileStamp, bool) {
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-    let settled = fleetd_infra::time::unix_now_ns()
-        .is_some_and(|now| now - mtime_ns.max(ctime_ns) > VERBS_CACHE_RACY_NS);
-    ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
-}
 
 struct CachedSwitchRecord {
     path: PathBuf,
@@ -458,7 +447,7 @@ fn state_whole_stamped(path: &Path) -> Option<(Vec<u8>, FileStamp)> {
     if !meta.is_file() {
         return None;
     }
-    let (stamp, _) = verbs_file_stamp(&meta);
+    let (stamp, _) = fleetd_infra::filecache::meta_stamp(&meta);
     let mut out = Vec::new();
     file.read_to_end(&mut out).ok()?;
     Some((out, stamp))
@@ -473,7 +462,7 @@ fn state_tail(path: &Path) -> Option<String> {
 fn read_switch_record(where_: &Path) -> Option<(String, Vec<String>)> {
     let (pre_stamp, pre_settled) = match fs::symlink_metadata(where_) {
         Ok(meta) if meta.file_type().is_file() => {
-            let (stamp, settled) = verbs_file_stamp(&meta);
+            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
             (Some(stamp), settled)
         }
         _ => (None, false),
@@ -482,10 +471,7 @@ fn read_switch_record(where_: &Path) -> Option<(String, Vec<String>)> {
         if let Ok(mut held) = switch_record_cache().lock() {
             if let Some(pos) = held.iter().position(|e| e.path == where_ && e.stamp == stamp) {
                 let ans = (held[pos].target_path.clone(), held[pos].seats.clone());
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return Some(ans);
             }
         }
@@ -500,16 +486,12 @@ fn read_switch_record(where_: &Path) -> Option<(String, Vec<String>)> {
         .unwrap_or_default();
     if pre_settled && pre_stamp == Some(post_stamp) {
         if let Ok(mut held) = switch_record_cache().lock() {
-            held.retain(|e| e.path != where_);
-            while held.len() >= SWITCH_CACHE_MAX {
-                held.remove(0);
-            }
-            held.push(CachedSwitchRecord {
+            fleetd_infra::filecache::hold_newest(&mut held, SWITCH_CACHE_MAX, CachedSwitchRecord {
                 path: where_.to_path_buf(),
                 stamp: post_stamp,
                 target_path: path.clone(),
                 seats: seats.clone(),
-            });
+            }, |a, b| a.path == b.path);
         }
     }
     Some((path, seats))
@@ -519,7 +501,7 @@ fn read_switch_target(path: &str) -> Option<Vec<String>> {
     let target = fleetd_infra::fs::shared_target(Path::new(path)).ok()?;
     let (pre_stamp, pre_settled) = match fs::symlink_metadata(&target) {
         Ok(meta) if meta.file_type().is_file() && meta.len() <= SWITCHED_MAX_BYTES => {
-            let (stamp, settled) = verbs_file_stamp(&meta);
+            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
             (Some(stamp), settled)
         }
         _ => (None, false),
@@ -528,10 +510,7 @@ fn read_switch_target(path: &str) -> Option<Vec<String>> {
         if let Ok(mut held) = switch_target_cache().lock() {
             if let Some(pos) = held.iter().position(|e| e.path == target && e.stamp == stamp) {
                 let events = held[pos].events.clone();
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return Some(events);
             }
         }
@@ -540,7 +519,7 @@ fn read_switch_target(path: &str) -> Option<Vec<String>> {
     let post_stamp = fs::symlink_metadata(&target)
         .ok()
         .filter(|m| m.file_type().is_file())
-        .map(|m| verbs_file_stamp(&m).0);
+        .map(|m| fleetd_infra::filecache::meta_stamp(&m).0);
     let doc = serde_json::from_slice::<Value>(&b).ok()?;
     let hooks = doc.as_object()?.get("hooks").cloned().unwrap_or(Value::Null);
     let events = match hooks.as_object() {
@@ -569,15 +548,11 @@ fn read_switch_target(path: &str) -> Option<Vec<String>> {
     if let (true, Some(stamp)) = (pre_settled, post_stamp) {
         if pre_stamp == Some(stamp) {
             if let Ok(mut held) = switch_target_cache().lock() {
-                held.retain(|e| e.path != target);
-                while held.len() >= SWITCH_CACHE_MAX {
-                    held.remove(0);
-                }
-                held.push(CachedSwitchTarget {
+                fleetd_infra::filecache::hold_newest(&mut held, SWITCH_CACHE_MAX, CachedSwitchTarget {
                     path: target,
                     stamp,
                     events: events.clone(),
-                });
+                }, |a, b| a.path == b.path);
             }
         }
     }
@@ -612,7 +587,7 @@ fn refused_rows(global_dir: &Path) -> Vec<PyJson> {
     let path = global_dir.join(".state").join(fleetd_store::settings::products::REFUSED_LEDGER);
     let (pre_stamp, pre_settled) = match fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_file() => {
-            let (stamp, settled) = verbs_file_stamp(&meta);
+            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
             (Some(stamp), settled)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -622,10 +597,7 @@ fn refused_rows(global_dir: &Path) -> Vec<PyJson> {
         if let Ok(mut held) = refused_rows_cache().lock() {
             if let Some(pos) = held.iter().position(|e| e.path == path && e.stamp == stamp) {
                 let rows = held[pos].rows.clone();
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return rows;
             }
         }
@@ -646,15 +618,11 @@ fn refused_rows(global_dir: &Path) -> Vec<PyJson> {
     }
     if pre_settled && pre_stamp == Some(post_stamp) {
         if let Ok(mut held) = refused_rows_cache().lock() {
-            held.retain(|e| e.path != path);
-            while held.len() >= LEDGER_CACHE_MAX {
-                held.remove(0);
-            }
-            held.push(CachedRefusedRows {
+            fleetd_infra::filecache::hold_newest(&mut held, LEDGER_CACHE_MAX, CachedRefusedRows {
                 path,
                 stamp: post_stamp,
                 rows: out.clone(),
-            });
+            }, |a, b| a.path == b.path);
         }
     }
     out
@@ -679,7 +647,7 @@ fn redacted(row: &PyJson) -> PyJson {
 fn read_unanswered_file(path: &Path) -> Option<UnansweredRows> {
     let (pre_stamp, pre_settled) = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => {
-            let (stamp, settled) = verbs_file_stamp(&meta);
+            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
             (Some(stamp), settled)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -689,10 +657,7 @@ fn read_unanswered_file(path: &Path) -> Option<UnansweredRows> {
         if let Ok(mut held) = unanswered_file_cache().lock() {
             if let Some(pos) = held.iter().position(|e| e.path == path && e.stamp == stamp) {
                 let rows = Arc::clone(&held[pos].rows);
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return Some(rows);
             }
         }
@@ -711,15 +676,11 @@ fn read_unanswered_file(path: &Path) -> Option<UnansweredRows> {
     let rows = Arc::new(parsed);
     if pre_settled && pre_stamp == Some(post_stamp) {
         if let Ok(mut held) = unanswered_file_cache().lock() {
-            held.retain(|e| e.path != path);
-            while held.len() >= LEDGER_CACHE_MAX {
-                held.remove(0);
-            }
-            held.push(CachedUnansweredFile {
+            fleetd_infra::filecache::hold_newest(&mut held, LEDGER_CACHE_MAX, CachedUnansweredFile {
                 path: path.to_path_buf(),
                 stamp: post_stamp,
                 rows: Arc::clone(&rows),
-            });
+            }, |a, b| a.path == b.path);
         }
     }
     Some(rows)
@@ -761,7 +722,7 @@ fn why_of(row: &Map<String, Value>) -> String {
 fn front_windows(journal: &Path) -> Option<Vec<(f64, f64)>> {
     let (pre_stamp, pre_settled) = match fs::symlink_metadata(journal) {
         Ok(meta) if meta.file_type().is_file() => {
-            let (stamp, settled) = verbs_file_stamp(&meta);
+            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
             (Some(stamp), settled)
         }
         _ => (None, false),
@@ -770,10 +731,7 @@ fn front_windows(journal: &Path) -> Option<Vec<(f64, f64)>> {
         if let Ok(mut held) = front_windows_cache().lock() {
             if let Some(pos) = held.iter().position(|e| e.path == journal && e.stamp == stamp) {
                 let windows = held[pos].windows.clone();
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return Some(windows);
             }
         }
@@ -782,7 +740,7 @@ fn front_windows(journal: &Path) -> Option<Vec<(f64, f64)>> {
     let post_stamp = fs::symlink_metadata(journal)
         .ok()
         .filter(|m| m.file_type().is_file())
-        .map(|m| verbs_file_stamp(&m).0);
+        .map(|m| fleetd_infra::filecache::meta_stamp(&m).0);
     let mut out = Vec::new();
     let mut opened: Option<f64> = None;
     for line in raw.lines() {
@@ -805,15 +763,11 @@ fn front_windows(journal: &Path) -> Option<Vec<(f64, f64)>> {
     if let (true, Some(stamp)) = (pre_settled, post_stamp) {
         if pre_stamp == Some(stamp) {
             if let Ok(mut held) = front_windows_cache().lock() {
-                held.retain(|e| e.path != journal);
-                while held.len() >= LEDGER_CACHE_MAX {
-                    held.remove(0);
-                }
-                held.push(CachedFrontWindows {
+                fleetd_infra::filecache::hold_newest(&mut held, LEDGER_CACHE_MAX, CachedFrontWindows {
                     path: journal.to_path_buf(),
                     stamp,
                     windows: out.clone(),
-                });
+                }, |a, b| a.path == b.path);
             }
         }
     }

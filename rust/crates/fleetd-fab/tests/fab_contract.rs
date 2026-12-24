@@ -209,7 +209,7 @@ impl RunningFabd {
             cmd.args(["--settings", sp.to_str().expect("utf8 settings")]);
         }
         let fleet = state_root.with_extension("fleet");
-        common::map_workers(&fleet, &["local-box", "gc-dry-fixture", "gc-worker-a", "gc-worker-b", "gc-worker-missing-root"]);
+        common::map_workers(&fleet, &["local-box", "gc-worker-a", "gc-worker-b", "gc-worker-missing-root"]);
         cmd.env("FLEET_HOME", &fleet);
         cmd.arg("serve")
             .stdin(Stdio::null())
@@ -272,6 +272,35 @@ impl RunningFabd {
             self.sock.display()
         );
     }
+}
+
+/// `alloc::bound` holds the front to four and nothing held fabd. glibc maps an arena's heap at a multiple of 64
+/// MiB.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn fabd_threads_share_a_bounded_set_of_arenas() {
+    let root = scratch_dir("arenas");
+    let fabd = RunningFabd::start(&root.join("fabd"), "test-arenas", None, None);
+    let io = Some(bounded_wait(Duration::from_millis(fabd.config.conn_io_timeout_ms), BUDGET_MULTIPLE));
+    let open: Vec<UnixStream> = (0..24).map(|_| {
+        let mut stream = UnixStream::connect(&fabd.sock).expect("connect fabd.sock");
+        stream.set_read_timeout(io).expect("read timeout");
+        write_frame(&mut stream, &json!({"proto": 1, "token": fabd.token}), MAX_FRAME).expect("write hello");
+        let hello: Value = read_frame(&mut stream, MAX_FRAME).expect("read hello");
+        assert_eq!(hello["ok"], json!(true), "{hello}");
+        stream
+    }).collect();
+    let maps = std::fs::read_to_string(format!("/proc/{}/maps", fabd.child.id())).expect("read fabd's maps");
+    let arenas = maps.lines().filter(|line| {
+        let mut words = line.split_whitespace();
+        let start = words.next().and_then(|range| range.split('-').next()).and_then(|a| u64::from_str_radix(a, 16).ok());
+        words.next() == Some("rw-p") && words.count() == 3 && start.is_some_and(|a| a % (64 << 20) == 0)
+    }).count();
+    let bound = usize::try_from(fleetd_infra::alloc::ARENA_MAX).unwrap();
+    assert!(arenas <= bound, "{} open connections made {arenas} arenas, over {bound}", open.len());
+    drop(open);
+    fabd.stop_and_assert_clean();
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -761,10 +790,12 @@ const LOCAL_PROBE_TELEMETRY_FIELDS: &[&str] = &[
     "probe_state",
     "no_answer",
     "probe_pending",
+    "probe_silence",
     "sampled_at",
     "boot_id",
     "compute_usage",
     "browsers",
+    "capabilities_unread",
     "reason",
     "load",
     "threads",
@@ -872,205 +903,6 @@ fn remote_reachability_does_not_feed_placement_health_load() {
 }
 
 #[test]
-fn dry_state_no_mutation_check_ignores_only_local_probe_telemetry_and_catches_real_mutations() {
-    use fleetd_fab::probe::{
-        apply_probe_outcome, CgroupWeightReading, CgroupWeightStatus, NodeProbeReading,
-        ProbeOutcome,
-    };
-    use fleetd_fab::store::NodeRecord;
-
-    let mut local_node: NodeRecord = serde_json::from_value(json!({
-        "host": "local", "total_cores": 17, "status": "online",
-        "pinned_project": null, "maintenance_reason": null, "down_reason": null,
-        "labels": {}, "last_seen_ms": 1000, "disk_total_bytes": 0, "disk_used_bytes": 0,
-        "gc_runs": 0
-    }))
-    .unwrap();
-    let worker_node: NodeRecord = serde_json::from_value(json!({
-        "host": "gc-worker-a", "total_cores": 4, "status": "online",
-        "pinned_project": null, "maintenance_reason": null, "down_reason": null,
-        "labels": {}, "last_seen_ms": 1001, "disk_total_bytes": 0, "disk_used_bytes": 0,
-        "gc_runs": 0
-    }))
-    .unwrap();
-    let base = json!({
-        "schema_version": 15,
-        "audit_seq": 5,
-        "jobs": {},
-        "receipts": {},
-        "nodes": {
-            "local": serde_json::to_value(&local_node).unwrap(),
-            "gc-worker-a": serde_json::to_value(&worker_node).unwrap()
-        }
-    });
-    let base_bytes = serde_json::to_vec(&base).unwrap();
-
-    // Background Measured + rust_target probe commit on `local` is accepted as non-mutating.
-    apply_probe_outcome(
-        &mut local_node,
-        &ProbeOutcome::Measured(NodeProbeReading {
-            host: "local".into(),
-            measured_at_ms: 2000,
-            measured_load_1m: Some(68.79),
-            measured_load_5m: Some(50.0),
-            measured_idle_pct: Some(18.8),
-            cpu_pressure_some_pct: Some(11.9),
-            threads: Some(128),
-            cgroup_weight: CgroupWeightReading {
-                status: CgroupWeightStatus::Ok,
-                fab_slice: Some("fab.slice".into()),
-                fab_weight: Some(100),
-                max_sibling_slice: None,
-                max_sibling_weight: Some(100),
-                siblings: BTreeMap::new(),
-                weight_drift: false,
-            },
-            io_pressure_full_pct: Some(0.0),
-            memory_pressure_full_pct: Some(0.0),
-            stall_source: Some("fab".into()),
-        }),
-    );
-    local_node
-        .extra
-        .insert("capabilities".into(), json!({ "rust_target": ["x86_64-unknown-linux-gnu"] }));
-    let mut after_measured = base.clone();
-    after_measured["nodes"]["local"] = serde_json::to_value(&local_node).unwrap();
-    assert_state_unchanged_except_local_probe(
-        &base_bytes,
-        &serde_json::to_vec(&after_measured).unwrap(),
-        "local Measured probe telemetry must not trip no-mutation check",
-    );
-
-    // Background TimedOut probe commit on `local` is also accepted as non-mutating.
-    apply_probe_outcome(&mut local_node, &ProbeOutcome::TimedOut { elapsed_ms: 5000, timeout_ms: 5000 });
-    let mut after_timeout = base.clone();
-    after_timeout["nodes"]["local"] = serde_json::to_value(&local_node).unwrap();
-    assert_state_unchanged_except_local_probe(
-        &base_bytes,
-        &serde_json::to_vec(&after_timeout).unwrap(),
-        "local TimedOut probe telemetry must not trip no-mutation check",
-    );
-
-    // Real mutations MUST still fail equality.
-    let norm_base = normalize_state_ignoring_local_probe(&base_bytes);
-    let assert_catches = |label: &str, mutate: fn(&mut Value)| {
-        let mut mutated = base.clone();
-        mutate(&mut mutated);
-        let norm_mut = normalize_state_ignoring_local_probe(&serde_json::to_vec(&mutated).unwrap());
-        assert_ne!(norm_base, norm_mut, "real mutation ({label}) must fail no-mutation check");
-    };
-    assert_catches("worker gc_runs increment", |d| d["nodes"]["gc-worker-a"]["gc_runs"] = json!(1));
-    assert_catches("local gc_runs increment", |d| d["nodes"]["local"]["gc_runs"] = json!(1));
-    assert_catches("idempotency receipt added", |d| d["receipts"]["k1"] = json!({"ok": true}));
-    assert_catches("audit_seq increment", |d| d["audit_seq"] = json!(6));
-    assert_catches("worker last_seen_ms change", |d| d["nodes"]["gc-worker-a"]["last_seen_ms"] = json!(9999));
-    assert_catches("non-probe local capability", |d| d["nodes"]["local"]["capabilities"] = json!({"gpu": true}));
-    assert_catches("local label mutation", |d| d["nodes"]["local"]["labels"] = json!({"role": "changed"}));
-}
-
-#[test]
-fn node_gc_dry_reports_the_worker_inventory_unknown_without_mutation_or_key_conflict() {
-    let root = scratch_dir("node-gc-dry-absent");
-    let state_root = root.join("fabd");
-    let daemon = RunningFabd::start(&state_root, "gc-dry-absent-domain", None, None);
-    let host = "gc-dry-fixture";
-
-    let node = daemon.rpc(
-        Some(&daemon.token),
-        &json!({ "op": "node.register", "host": host, "total_cores": 1 }),
-    );
-    assert_eq!(node["ok"], true, "node.register: {node}");
-    assert_eq!(node["node"]["gc_runs"], 0);
-
-    let before_state = persisted(&daemon, &state_root);
-
-    // Unauthenticated dry preview is refused UNAUTHORIZED.
-    let unauth = daemon.rpc(
-        None,
-        &json!({ "op": "node.gc", "host": host, "dry": true }),
-    );
-    assert_eq!(unauth["ok"], false, "unauthenticated node.gc: {unauth}");
-
-    // The hub holds no worker-owned inventory: the dry preview says UNKNOWN, with zero mutation.
-    let preview = daemon.rpc(
-        Some(&daemon.token),
-        &json!({ "op": "node.gc", "host": host, "dry": true }),
-    );
-    let readback = daemon.rpc(Some(&daemon.token), &json!({ "op": "node.list" }));
-    let after_state = persisted(&daemon, &state_root);
-
-    // Invalid days is refused BAD_REQUEST.
-    let bad_days = daemon.rpc(
-        Some(&daemon.token),
-        &json!({ "op": "node.gc", "host": host, "dry": true, "days": true }),
-    );
-    assert_eq!(bad_days["ok"], false, "bad days: {bad_days}");
-    assert_eq!(bad_days["error"], "BAD_REQUEST", "bad days code: {bad_days}");
-
-    // Ordinary keyed and explicit dry=false preserve ordinary GC path.
-    let ordinary = daemon.rpc(
-        Some(&daemon.token),
-        &json!({ "op": "node.gc", "host": host, "idempotency_key": "gc-ordinary-fixture-key" }),
-    );
-    let false_dry = daemon.rpc(
-        Some(&daemon.token),
-        &json!({ "op": "node.gc", "host": host, "dry": false }),
-    );
-    let after_writes_state = persisted(&daemon, &state_root);
-
-    // Keyed dry preview reusing the ordinary GC key must NOT collide (PAYLOAD_CONFLICT) or mutate state.
-    let keyed_dry = daemon.rpc(
-        Some(&daemon.token),
-        &json!({ "op": "node.gc", "host": host, "dry": true, "idempotency_key": "gc-ordinary-fixture-key" }),
-    );
-    let after_keyed_state = persisted(&daemon, &state_root);
-
-    daemon.stop_and_assert_clean();
-    let _ = std::fs::remove_dir_all(&root);
-
-    let row = readback["nodes"]
-        .as_array()
-        .and_then(|nodes| nodes.iter().find(|r| r["host"] == host))
-        .expect("registered node present");
-    assert_eq!(preview["ok"], true, "dry preview: {preview}");
-    assert_eq!(preview["gc_runs"], 0, "dry preview: {preview}");
-    assert_eq!(preview["old_logs"], json!(null), "no worker inventory is not zero: {preview}");
-    let report = preview["report"].as_str().expect("report text");
-    assert!(report.lines().any(|l| l.starts_with("inventory: UNKNOWN")), "{report}");
-    // Its zero is no reading of the node: it says what the node's last real pass did, here none.
-    assert!(report.lines().any(|l| l == "last pass (not this dry run): none recorded for this node"), "{report}");
-    assert_eq!(row["gc_runs"], 0, "gc_runs must remain 0");
-    assert_state_unchanged_except_local_probe(
-        &before_state,
-        &after_state,
-        "dry GC must not mutate the persisted state",
-    );
-    assert_ne!(
-        normalize_state_ignoring_local_probe(&before_state),
-        normalize_state_ignoring_local_probe(&after_writes_state),
-        "ordinary GC must be detected as a real mutation of the persisted state",
-    );
-
-    assert_eq!(ordinary["ok"], true, "ordinary GC: {ordinary}");
-    assert_eq!(ordinary["gc_runs"], 1, "ordinary GC counter: {ordinary}");
-    assert_eq!(ordinary["dry"], false, "ordinary GC dry flag: {ordinary}");
-    assert_eq!(ordinary["gc_preview"]["claim_preview_only"], false);
-    assert_eq!(ordinary["gc_preview"]["claimed_mb"], 0);
-
-    assert_eq!(false_dry["ok"], true, "dry=false GC: {false_dry}");
-    assert_eq!(false_dry["gc_runs"], 2, "dry=false GC counter: {false_dry}");
-    assert_eq!(false_dry["dry"], false);
-
-    assert_eq!(keyed_dry["ok"], true, "keyed dry GC must not collide with ordinary GC receipt (PAYLOAD_CONFLICT): {keyed_dry}");
-    assert_eq!(keyed_dry["gc_runs"], 2, "keyed dry must not increment gc_runs: {keyed_dry}");
-    assert_state_unchanged_except_local_probe(
-        &after_writes_state,
-        &after_keyed_state,
-        "keyed dry GC mutated the persisted state",
-    );
-}
-
-#[test]
 /// A worker's registered node_root names a path on that worker; the same path in the hub's filesystem is the hub's.
 fn node_gc_dry_never_attributes_a_hub_local_node_root_to_a_worker_and_the_node_pass_keeps_prior_counts() {
     let root = scratch_dir("node-gc-dry-inventory");
@@ -1169,8 +1001,16 @@ fn node_gc_dry_never_attributes_a_hub_local_node_root_to_a_worker_and_the_node_p
     assert_eq!(reg_a["ok"], true, "register worker a: {reg_a}");
     assert_eq!(reg_b["ok"], true, "register worker b: {reg_b}");
     assert_eq!(reg_missing["ok"], true, "register missing root: {reg_missing}");
+    assert_eq!(reg_missing["node"]["gc_runs"], 0);
 
     let before_state = persisted(&daemon, &state_root);
+
+    // A preview is asked by a proved caller, with a whole number of days.
+    let unauth = daemon.rpc(None, &json!({ "op": "node.gc", "host": "gc-worker-a", "dry": true }));
+    assert_eq!(unauth["ok"], false, "unauthenticated node.gc: {unauth}");
+    let bad_days = daemon.rpc(Some(&daemon.token), &json!({ "op": "node.gc", "host": "gc-worker-a", "dry": true, "days": true }));
+    assert_eq!(bad_days["ok"], false, "bad days: {bad_days}");
+    assert_eq!(bad_days["error"], "BAD_REQUEST", "bad days code: {bad_days}");
 
     let prev_missing = daemon.rpc(
         Some(&daemon.token),
@@ -1178,6 +1018,11 @@ fn node_gc_dry_never_attributes_a_hub_local_node_root_to_a_worker_and_the_node_p
     );
     assert_eq!(prev_missing["ok"], true, "the hub reads no node_root, present or not: {prev_missing}");
     assert_eq!(prev_missing["old_logs"], json!(null), "{prev_missing}");
+    assert_eq!(prev_missing["gc_runs"], 0, "dry preview: {prev_missing}");
+    let report = prev_missing["report"].as_str().expect("report text");
+    assert!(report.lines().any(|l| l.starts_with("inventory: UNKNOWN")), "{report}");
+    // Its zero is no reading of the node: it says what the node's last real pass did, here none.
+    assert!(report.lines().any(|l| l == "last pass (not this dry run): none recorded for this node"), "{report}");
 
     let prev_a = daemon.rpc(
         Some(&daemon.token),
@@ -1192,6 +1037,7 @@ fn node_gc_dry_never_attributes_a_hub_local_node_root_to_a_worker_and_the_node_p
         &json!({ "op": "node.gc", "host": "gc-worker-a", "dry": true, "days": 0 }),
     );
 
+    let readback = daemon.rpc(Some(&daemon.token), &json!({ "op": "node.list" }));
     let after_previews_state = persisted(&daemon, &state_root);
 
     // Ordinary keyed GC increments gc_runs without deleting worker files, and keyed dry preview never collides.
@@ -1205,6 +1051,8 @@ fn node_gc_dry_never_attributes_a_hub_local_node_root_to_a_worker_and_the_node_p
         &json!({ "op": "node.gc", "host": "gc-worker-a", "dry": true, "idempotency_key": "gc-worker-a-key-01" }),
     );
     let state_after_keyed_dry = persisted(&daemon, &state_root);
+    // dry false is the ordinary pass.
+    let false_dry = daemon.rpc(Some(&daemon.token), &json!({ "op": "node.gc", "host": "gc-worker-a", "dry": false }));
 
     // Assert every fixture file still exists on disk (strictly read-only preview + no live GC arming).
     for must_exist in [
@@ -1269,6 +1117,14 @@ fn node_gc_dry_never_attributes_a_hub_local_node_root_to_a_worker_and_the_node_p
     assert_eq!(ord_a["ok"], true, "ordinary a: {ord_a}");
     assert_eq!(ord_a["gc_runs"], 1);
     assert_eq!(ord_a["dry"], false);
+    assert_eq!(ord_a["gc_preview"]["claim_preview_only"], false);
+    assert_eq!(ord_a["gc_preview"]["claimed_mb"], 0);
+    assert_eq!(false_dry["ok"], true, "dry=false GC: {false_dry}");
+    assert_eq!(false_dry["gc_runs"], 2, "dry=false GC counter: {false_dry}");
+    assert_eq!(false_dry["dry"], false);
+    let rows = readback["nodes"].as_array().expect("node.list rows");
+    let row = rows.iter().find(|r| r["host"] == "gc-worker-a").expect("registered node present");
+    assert_eq!(row["gc_runs"], 0, "previews leave gc_runs at 0");
     assert_ne!(
         normalize_state_ignoring_local_probe(&before_state),
         normalize_state_ignoring_local_probe(&state_after_ord),

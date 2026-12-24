@@ -133,7 +133,7 @@ fn lock_latch(path: &Path) -> Result<fleetd_infra::fs::LockGuard, String> {
     }
     let lock = PathBuf::from(format!("{}.lock", path.display()));
     fleetd_infra::fs::LockGuard::exclusive_until(&lock, std::time::Instant::now() + std::time::Duration::from_secs(10), std::time::Duration::from_millis(10))
-        .map_err(|_| "silent-drop latch lock refused".to_owned())
+        .map_err(|e| fleetd_infra::fs::lock_refusal(&lock, &e, "silent-drop latch lock refused"))
 }
 
 fn drops_of(entry: &Value, row: &Finding, kept: i64) -> Vec<Value> {

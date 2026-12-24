@@ -79,9 +79,8 @@ impl StatMeta {
 }
 
 /// One file's stat identity: `PartialEq`/`Eq`/`Hash` compare `(path, len, mtime_ns, ino)` so warm
-/// `store_jit` lenses keep existing stat semantics, while `strict_eq`/`exact_key` also compare
-/// `(dev, ctime_ns, mode)` on Unix so fail-closed callers (`lane_read_strict`, `ParsedFileCache`)
-/// invalidate on `chmod` without reopening unchanged files.
+/// `store_jit` lenses keep existing stat semantics, while `exact_key` also compares `(dev, ctime_ns, mode)` on Unix so
+/// `ParsedFileCache` invalidates on `chmod` without reopening unchanged files.
 #[derive(Clone, Debug)]
 pub struct FileSig {
     path: PathBuf,
@@ -130,10 +129,6 @@ impl FileSig {
         self.path.as_os_str().len()
     }
 
-    fn strict_eq(&self, other: &Self) -> bool {
-        self.path == other.path && self.meta == other.meta
-    }
-
     /// Check whether an opened descriptor's `fstat` metadata matches this `FileSig`'s exact
     /// identity `(dev, ino, len, mtime_ns, ctime_ns, mode)` on Unix (and regular file type).
     pub(crate) fn matches_metadata(&self, meta: &fs::Metadata) -> bool {
@@ -154,12 +149,6 @@ struct RootSig {
 }
 
 impl RootSig {
-    fn strict_eq(&self, other: &Self) -> bool {
-        self.root == other.root
-            && self.files.len() == other.files.len()
-            && self.files.iter().zip(&other.files).all(|(a, b)| a.strict_eq(b))
-    }
-
     fn heap_bytes(&self) -> usize {
         std::mem::size_of::<RootSig>()
             + self.root.dir.as_os_str().len()
@@ -181,17 +170,6 @@ struct Content {
 }
 
 impl Content {
-    fn strict_eq(&self, other: &Self) -> bool {
-        self.state_root == other.state_root
-            && self.roots.len() == other.roots.len()
-            && self.roots.iter().zip(&other.roots).all(|(a, b)| a.strict_eq(b))
-            && match (&self.words, &other.words) {
-                (Some(a), Some(b)) => a.strict_eq(b),
-                (None, None) => true,
-                _ => false,
-            }
-    }
-
     fn heap_bytes(&self) -> u64 {
         let state_b = self.state_root.as_os_str().len();
         let roots_b = std::mem::size_of_val(self.roots.as_slice())
@@ -620,18 +598,6 @@ pub fn lane(state_root: &Path, project: Option<&str>, now: f64) -> Arc<store_res
 /// inputs existed but would not read. A caller that prints a verdict takes this, so an unread
 /// store never reads as an empty one.
 pub fn lane_read(state_root: &Path, project: Option<&str>, now: f64) -> LaneRead {
-    lane_read_inner(state_root, project, now, false)
-}
-
-/// Fail-closed variant of [`lane_read`]: reuses the same warm `Held` lane when it carries no saved
-/// unread errors and every file's full Unix stat identity `(dev, ino, len, mtime, ctime, mode)`
-/// still matches, and rebuilds on permission/ctime changes (e.g. `chmod 000`) or saved unread
-/// errors without poisoning the warm cache on unread errors.
-pub fn lane_read_strict(state_root: &Path, project: Option<&str>, now: f64) -> LaneRead {
-    lane_read_inner(state_root, project, now, true)
-}
-
-fn lane_read_inner(state_root: &Path, project: Option<&str>, now: f64, strict: bool) -> LaneRead {
     let roots = scoped_roots(state_root, &BTreeMap::new(), project);
     let (files, unread) = crate::store_model::scoped_walk(&roots);
     let lens: Lens = (state_root.to_path_buf(), project.map(str::to_string));
@@ -646,7 +612,7 @@ fn lane_read_inner(state_root: &Path, project: Option<&str>, now: f64, strict: b
         // The owners of this content's rows, if any view of it is held: they decide this lens's view without a parse.
         let known = guard
             .iter()
-            .find(|(k, _)| k.state_root == state_root && *k.content == content && (!strict || k.content.strict_eq(&content)))
+            .find(|(k, _)| k.state_root == state_root && *k.content == content)
             .map(|(k, h)| (k.content.clone(), h.owners.clone()));
         if let Some((shared, owners)) = known {
             let key = Key {
@@ -656,7 +622,7 @@ fn lane_read_inner(state_root: &Path, project: Option<&str>, now: f64, strict: b
             };
             if let Some(h) = guard
                 .get_mut(&key)
-                .filter(|h| now < h.until && (!strict || h.unread.is_empty()))
+                .filter(|h| now < h.until)
             {
                 h.used = time::now();
                 h.readers.insert(lens.clone());
@@ -705,7 +671,6 @@ fn lane_read_inner(state_root: &Path, project: Option<&str>, now: f64, strict: b
 
     let wall = time::now();
     if !read.unverified
-        && !(strict && !unread.is_empty())
         && !content
             .roots
             .iter()
@@ -721,7 +686,7 @@ fn lane_read_inner(state_root: &Path, project: Option<&str>, now: f64, strict: b
         // One copy of the content's signatures, however many views of it are held.
         let shared = guard
             .keys()
-            .find(|k| k.state_root == state_root && *k.content == content && (!strict || k.content.strict_eq(&content)))
+            .find(|k| k.state_root == state_root && *k.content == content)
             .map(|k| k.content.clone())
             .unwrap_or_else(|| Arc::new(content));
         let key = Key {
@@ -1211,9 +1176,7 @@ mod tests {
     }
 
     #[test]
-    fn r6_jit_lenses_share_entries_refresh_incrementally_and_invalidate_on_chmod() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn r6_jit_lenses_share_entries_and_refresh_incrementally() {
         let thread_rchar = || -> u64 {
             let io = fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
             io.lines()
@@ -1284,80 +1247,7 @@ mod tests {
             "1-file edit across 200-file store read {rchar_delta} bytes and parsed {parses_delta} files instead of incremental 1-file parse"
         );
 
-        // chmod 000 on a cached settled file must invalidate lane_read_strict (and ParsedFileCache)
-        // and surface unread (never fail open), while preserving non-strict FileSig semantics.
-        let target = &files[7];
-        fs::set_permissions(target, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read(target).is_err() {
-            let read = lane_read_strict(&state_root, Some("alpha"), now + 2.0);
-            fs::set_permissions(target, fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(
-                !read.unread.is_empty(),
-                "chmod 000 on a warm cached store file must invalidate lane_read_strict and report unread"
-            );
-        } else {
-            fs::set_permissions(target, fs::Permissions::from_mode(0o644)).unwrap();
-        }
-
         let _ = fs::remove_dir_all(fleet_home.parent().unwrap());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn r6_codex_6378_strict_lane_retries_held_unread_errors() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let (state_root, premises) = root("r6-codex-6378-strict-retry");
-        let ok_file = prior(&premises, "strict-retry-ok", "strictretrykw", "");
-        settle(&ok_file);
-        let heuristics = state_root.join("heuristics");
-        fs::create_dir_all(&heuristics).unwrap();
-
-        let now = time::now();
-        fs::set_permissions(&heuristics, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read_dir(&heuristics).is_ok() {
-            fs::set_permissions(&heuristics, fs::Permissions::from_mode(0o755)).unwrap();
-            let _ = fs::remove_dir_all(state_root.parent().unwrap().parent().unwrap());
-            return;
-        }
-
-        // Non-strict lane_read caches the Held lane along with the saved walk unread error.
-        let cached_err = lane_read(&state_root, None, now);
-        assert!(
-            !cached_err.unread.is_empty(),
-            "initial non-strict read with chmod 000 dir must record unread"
-        );
-
-        // Still unreadable: lane_read_strict must retry (not serve stale/duplicated h.unread).
-        let builds_before_still = stats_for(&state_root).builds;
-        let strict_still = lane_read_strict(&state_root, None, now + 0.5);
-        assert!(
-            stats_for(&state_root).builds > builds_before_still,
-            "lane_read_strict must retry when held lane carries saved unread errors"
-        );
-        assert_eq!(
-            strict_still.unread.len(),
-            1,
-            "live strict retry must report exact live unread without duplicating saved h.unread: {:?}",
-            strict_still.unread
-        );
-
-        // Restore directory readability (still empty so FileSig list is unchanged!):
-        // lane_read_strict must retry and recover cleanly with zero unread.
-        fs::set_permissions(&heuristics, fs::Permissions::from_mode(0o755)).unwrap();
-        let builds_before_recover = stats_for(&state_root).builds;
-        let strict_recovered = lane_read_strict(&state_root, None, now + 1.0);
-        let _ = fs::remove_dir_all(state_root.parent().unwrap().parent().unwrap());
-
-        assert!(
-            stats_for(&state_root).builds > builds_before_recover,
-            "lane_read_strict must retry cached lane with saved unread errors after dir recovers"
-        );
-        assert!(
-            strict_recovered.unread.is_empty(),
-            "lane_read_strict must clear stale saved unread errors once readable, got: {:?}",
-            strict_recovered.unread
-        );
     }
 
     fn lane_ids(state_root: &Path, project: &str, text: &str, now: f64) -> Vec<String> {

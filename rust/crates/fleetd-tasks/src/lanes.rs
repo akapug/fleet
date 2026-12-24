@@ -1,7 +1,7 @@
 
 use crate::git::{Git, How, Ran};
 use crate::kept::Kept;
-use crate::record::{self, RankKey, Row};
+use crate::record::{self, RankKey};
 use crate::settings::Settings;
 use crate::text;
 use crate::vcs::{trunk_ref_full, Caps, Repo};
@@ -21,7 +21,7 @@ pub const USAGE: &str = "usage: fleet lanes [read] [--project NAME] [--all] [--j
        fleet lanes set <seat> [task/N | [project:]lane/<name> ...]
        fleet lanes check <task/N | COMMIT> [--project NAME]
        fleet lanes blame <path> <line> [--rev REV] [--project NAME] [--json]
-Every registered project's lane branches, each joined to the task it serves and grouped by that task's owner seat. The default view keeps open tasks and tips from the last lanes.recent_days days; --all keeps every lane. `set` orders a seat's lanes ahead of task priority: your own seat, a project you lead, or any seat when lanes.order_writers names you. `check` answers, read-only and in one line, whether a row's work is ALREADY ON MAIN before a seat opens a lane: YES (exit 0), NO (exit 1: a readable trunk says this work is not on it) or UNKNOWN (exit 3: no readable trunk, not a git repo, an unreadable commit, or a source that would not read). UNKNOWN is never NO. `blame` answers who wrote one line: the commit git blame names, the lane that carried it (the land door's own record first, the branch's first-parent line next), the task that lane serves, and the land receipt (the trunk merge and the land_runs row at its tip). Read-only; a part that cannot be proven reads UNKNOWN and is named.";
+Every registered project's lane branches, each joined to the task it serves and grouped by that task's owner seat. The default view keeps open tasks and tips from the last lanes.recent_days days; --all keeps every lane. `set` orders a seat's lanes ahead of task priority: your own seat, a project you lead, or any seat when lanes.order_writers names you. `check` answers, read-only and in one line, whether a row's work is ALREADY ON MAIN before a seat opens a lane: YES (exit 0), NO (exit 1: a readable trunk says this work is not on it) or UNKNOWN (exit 3: no readable trunk, not a git repo, an unreadable commit, or a source that would not read). UNKNOWN is never NO. `blame` answers who wrote one line: the commit git blame names, the lane that carried it (the land door's own record first, the branch's first-parent line next), the task that lane serves, and the land receipt (the trunk merge and the landing log's row at its tip). Read-only; a part that cannot be proven reads UNKNOWN and is named.";
 const LANDED: &str = "YES";
 const NOT_LANDED: &str = "NO";
 const LANDED_UNKNOWN: &str = "UNKNOWN";
@@ -117,8 +117,8 @@ struct Source<'a> {
     lens: fleetd_store::ProjectLens,
 }
 
-/// The task fold: every row by id, or why it did not read.
-type Known = HashMap<String, Row>;
+/// Every task row of both records by id (`Tasks::task_rows`), or why it did not read.
+type Known = std::sync::Arc<crate::union::View>;
 
 impl Source<'_> {
     fn root(&self) -> &Path {
@@ -167,14 +167,11 @@ impl Source<'_> {
     }
 
     fn tasks(&self) -> Result<Known, String> {
-        self.tasks.with_record(|r| {
-            r.refresh()?;
-            Ok(r.records().map(|row| (record::s(row, "id").to_owned(), row.clone())).collect())
-        })
+        self.tasks.task_rows(self.st)
     }
 
     fn roster(&self) -> (Map<String, Value>, bool) {
-        let store = fleetd_chat::store::ChatStore::new(self.root().join(&self.st.chat_dir), self.root());
+        let store = self.tasks.chat_store();
         fleetd_chat::roster::roster_checked(&store)
     }
 
@@ -542,7 +539,7 @@ fn join(branch: &str, records: &Records, corrections: &Records, known: &Known) -
     }
     let mut by_task: BTreeMap<String, String> = BTreeMap::new();
     for value in records.get(name).into_iter().flatten() {
-        let Some(tid) = record::normalize_id(value) else {
+        let Some(tid) = record::row_id(value) else {
             return (None, None, Some(format!("lane {name}'s record holds {}, which is not a task id", text::repr(value))));
         };
         by_task.entry(tid).or_insert_with(|| format!("lane {name}'s record"));
@@ -877,7 +874,7 @@ impl Source<'_> {
             Ok(k) => (k, None),
             Err(why) => {
                 board.unavailable.push(format!("task ledger unreadable: {why}"));
-                (Known::new(), Some(why))
+                (Known::default(), Some(why))
             }
         };
         let retired = retired_names(&population, &self.lens, self.st.lanes.borrow_read_bytes);
@@ -1049,7 +1046,7 @@ fn order_problem(row: &Value, actors: &Value) -> Option<&'static str> {
             let (Some(project), Some(reference), Some(task)) = (word(entry, "project"), word(entry, "ref"), word(entry, "task")) else {
                 return Some("invalid lane-order branch identity/binding");
             };
-            if !reference.starts_with(LANE_REFS) || reference == LANE_REFS || record::normalize_id(task).as_deref() != Some(task) {
+            if !reference.starts_with(LANE_REFS) || reference == LANE_REFS || record::row_id(task).as_deref() != Some(task) {
                 return Some("invalid lane-order ref/task binding");
             }
             if !seen.insert((project, reference)) {
@@ -1193,7 +1190,10 @@ impl Source<'_> {
         let path = self.order_path()?;
         let bounds = crate::ledger::Bounds { lock_wait: self.st.lanes.order_lock_timeout, ..self.st.ledger };
         let mut ledger = crate::ledger::Ledger::open(path.clone(), bounds).map_err(|f| fault(&path, f))?;
-        let _held = ledger.lock().map_err(|_| "lane-order writer lock unavailable".to_owned())?;
+        let _held = ledger.lock().map_err(|f| match f {
+            crate::ledger::Fault::Busy => "lane-order writer lock unavailable: another writer holds it".to_owned(),
+            other => fault(&path, other),
+        })?;
         if !seat_ok(target) {
             return Err("lane-order target must be a nonempty canonical seat".into());
         }
@@ -1516,7 +1516,7 @@ impl Source<'_> {
         }
         let (known, task_bad) = match self.tasks() {
             Ok(k) => (k, None),
-            Err(why) => (Known::new(), Some(why)),
+            Err(why) => (Known::default(), Some(why)),
         };
         let holder = known.get(tid).map(|t| record::s(t, "project").to_owned()).filter(|p| !p.is_empty());
         let mut held_back = data.unavailable.clone();
@@ -1551,7 +1551,7 @@ impl Source<'_> {
             let (line, rc) = self.check_commit(token, project);
             return CliAnswer::out(rc, vec![line]);
         }
-        let Some(tid) = record::normalize_id(token) else {
+        let Some(tid) = record::row_id(token) else {
             return CliAnswer::refuse(2, format!("fleet lanes check: {} is neither a task id nor a commit id", text::repr(token)));
         };
         let (line, rc) = self.check_task(&tid, project);
@@ -1641,7 +1641,7 @@ fn blame_cited(name: &str) -> Vec<String> {
 }
 
 /// `refs/heads/lane/x` -> `lane/x`; `refs/remotes/origin/lane/x` -> `lane/x` (the remote's first
-/// path component dropped, as scripts/land's ticket_lane strips it); main, HEAD and the queue's
+/// path component dropped); main, HEAD and the queue's
 /// own land-queue/ refs name no lane, and only lane//review/ names are kept.
 fn blame_ref_name(reference: &str) -> Option<String> {
     let name = match reference.strip_prefix("refs/heads/") {
@@ -1660,7 +1660,7 @@ impl Source<'_> {
 /// The first-parent merge on `trunk_tip` that carried `sha` to the trunk: the first commit on the
 /// trunk's first-parent line that contains `sha` — its first parent cannot hold `sha` (the search's
 /// minimality), so `sha` entered through the second, and `tip` is that second parent, the lane tip
-/// the door merged (scripts/land lands every lane `--no-ff`, so the blamed commit keeps its sha on
+/// the door merged (every lane lands `--no-ff`, so the blamed commit keeps its sha on
 /// main). The first-parent chain is linear and its ancestry only grows along it, so binary search
 /// over `rev-list --first-parent --reverse` finds the carrier in ~log2(chain) merge-base reads.
 /// `--ancestry-path` cannot do this read: it answers empty whenever the chain from `sha` to the
@@ -1709,29 +1709,7 @@ fn land_merge(&mut self, root: &Path, sha: &str, trunk_tip: &str, budget: &Budge
     Ok(Some((carrier.to_owned(), second.to_owned())))
 }
 
-/// The land door's own `land_runs.jsonl` `pushed` row whose recorded tip IS `tip` — the receipt the
-/// merge's second parent names exactly (scripts/land `record_land_run`, read at `work.gc_land_record`).
-/// A missing, unreadable or empty-named record, or no row at that tip, answers None; the merge still
-/// stands as the git receipt. The read is the same bounded tail workgc's landed-lane check takes.
-fn land_run_for_tip(&self, tip: &str) -> Option<Value> {
-    let raw = self.st.gc_land_record.trim();
-    if raw.is_empty() || !full_id(tip) {
-        return None;
-    }
-    let path = PathBuf::from(crate::workgc::shellexpand_home(raw));
-    let (bytes, start) = fleetd_infra::filecache::read_tail(&path, 4 << 20).ok()?;
-    let tipb = tip.as_bytes();
-    bytes
-        .split(|b| *b == b'\n')
-        .skip(usize::from(start > 0))
-        .filter(|line| !line.is_empty() && line.windows(tipb.len()).any(|w| w == tipb))
-        .find_map(|line| {
-            let row: Value = fleetd_infra::json::decode(line).ok()?;
-            (row["outcome"].as_str() == Some("pushed") && row["tip"].as_str() == Some(tip)).then_some(row)
-        })
-}
-
-/// scripts/land's `ticket_lane`, for one blamed commit: the lane//review/ branch that wrote it — a
+/// For one blamed commit, the lane//review/ branch that wrote it — a
 /// branch pointing AT it first (local before remote), else the one whose own first-parent line
 /// holds it (a branch that only merged it in — a lane that merged main after the land — holds it
 /// off its own line and names nothing). Lane before review; several holders or a walk that does not
@@ -1848,9 +1826,9 @@ fn lane_holding(&mut self, root: &Path, sha: &str, budget: &Budget) -> Result<Va
 impl Source<'_> {
     /// `fleet lanes blame PATH LINE`: `git blame` the one line at REV (the project's trunk tip when
     /// --rev is absent), then join the blamed commit to the lane that wrote it (the land door's
-    /// `land_runs.jsonl` receipt first, the branch's own first-parent line next), that lane's task
+    /// landing log first, the branch's own first-parent line next), that lane's task
     /// (the same record binding and name citation `fleet lanes` joins), and the land receipt (the
-    /// first-parent merge that carried it plus the land_runs row at its tip). Read-only.
+    /// first-parent merge that carried it plus the landing log's row at its tip). Read-only.
     #[allow(clippy::too_many_arguments)] // the read's own inputs, each named once
     fn blame_project(
         &mut self,
@@ -1907,7 +1885,7 @@ impl Source<'_> {
             "commit": {"sha": bl.sha, "author": bl.author, "author_time": bl.author_time,
                        "summary": bl.summary, "content": bl.content},
         });
-        // The land receipt first: the trunk merge that carried the commit, then the land_runs row
+        // The land receipt first: the trunk merge that carried the commit, then the landing log's row
         // at its second parent — which also names the lane the door recorded.
         let mut land = json!({"trunk": trunk["ref"], "trunk_tip": trunk_tip, "on_trunk": Value::Null});
         let (mut lane_name, mut lane_via, mut lane_git) = (None, None, Value::Null);
@@ -1923,7 +1901,7 @@ impl Source<'_> {
                     Some((merge, merged_tip)) => {
                         land["merge"] = json!(merge);
                         land["tip"] = json!(merged_tip);
-                        if let Some(run) = self.land_run_for_tip(&merged_tip) {
+                        if let Some(run) = crate::workgc::land_of(self.st, &merged_tip) {
                             lane_name = run["lane"].as_str().map(str::to_owned);
                             lane_via = Some("land-run".to_owned());
                             land["land_run"] = run;
@@ -1983,7 +1961,7 @@ impl Source<'_> {
             match known.get(&t) {
                 Some(row) => {
                     task = json!({
-                        "id": t, "via": via, "status": record::status(row), "state": record::s(row, "state"),
+                        "id": t, "via": via, "status": record::status(row), "state": record::state_word(row),
                         "title": row.get("title").cloned().unwrap_or(Value::Null),
                         "owner": record::owner_of(row), "project": row.get("project").cloned().unwrap_or(Value::Null),
                         "landed": row.get("landed").cloned().unwrap_or(Value::Null),
@@ -2012,7 +1990,7 @@ impl Source<'_> {
         };
         let (known, task_bad) = match self.tasks() {
             Ok(k) => (k, None),
-            Err(why) => (Known::new(), Some(why)),
+            Err(why) => (Known::default(), Some(why)),
         };
         let (mut matches, mut skipped) = (Vec::new(), Vec::new());
         for (pname, root) in &roots {
@@ -2089,13 +2067,12 @@ fn render_blame(doc: &Value) -> Vec<String> {
                 let merge = land["merge"].as_str().map(|s| format!("merge {} ", crate::resident::short12(s))).unwrap_or_default();
                 let tip = land["tip"].as_str().map(|s| format!("tip {}", crate::resident::short12(s))).unwrap_or_default();
                 let run = land["land_run"].as_object().map(|r| {
-                    let pushed = r["pushed"]["sha"].as_str().map(|s| format!(" pushed {}", crate::resident::short12(s))).unwrap_or_default();
+                    let out = r.get("out").and_then(Value::as_str).map(|s| format!(", taken out again by {}", crate::resident::short12(s))).unwrap_or_default();
                     format!(
-                        "; land_runs ticket {} seat {} {}{}",
-                        r["ticket"].as_str().unwrap_or("?"),
+                        "; landed by {} at {}{}",
                         label(r["seat"].as_str().unwrap_or("?")),
-                        r["ts"].as_str().unwrap_or("?"),
-                        pushed
+                        r["at"].as_str().unwrap_or("?"),
+                        out
                     )
                 });
                 let mut receipt = format!("  landed on {trunk}: {merge}{tip}");
@@ -2271,6 +2248,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("lanes-fold-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("settings.json"), json!({"tasks.fab_home": root.join("fab").to_str().unwrap()}).to_string()).unwrap();
         let tasks = Tasks::open(&root);
         let st = Settings::load(&root).unwrap();
         let mut resident = crate::board::Resident::new(&st);
@@ -2282,6 +2260,43 @@ mod tests {
         let known = source.tasks().unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         assert!(known.contains_key("task/101"), "the board read the fold from before the append: {:?}", known.keys().collect::<Vec<_>>());
+    }
+
+    /// A lane's record may name a routed row by its own id.
+    #[test]
+    fn a_lane_recorded_on_a_routed_row_is_joined_to_it() {
+        let recorded = |id: &str| Records::from([("alpha".to_owned(), BTreeSet::from([id.to_owned()]))]);
+        let joined = |id: &str| join("lane/alpha", &recorded(id), &Records::new(), &Known::default());
+        assert_eq!(joined("proj/71"), (Some("proj/71".into()), Some("stored"), None));
+        assert_eq!(joined("#7").0.as_deref(), Some("task/7"));
+        assert!(joined("no id").2.is_some_and(|why| why.contains("is not a task id")));
+    }
+
+    /// Ordering a lane recorded on a routed row writes that routed id into `lanes-order.jsonl`, so `order_problem`
+    /// must accept canonical routed ids alongside `task/N` rather than poisoning the entire order ledger on the next read.
+    #[test]
+    fn a_lane_order_accepts_a_routed_row_id() {
+        let actors = json!({
+            "actors": {"act-1": {"actor_id": "act-1", "canonical_name": "seat-a", "aliases": []}},
+            "by_name": {"seat-a": "act-1"}
+        });
+        let event = |task: &str| {
+            let proof = json!({"by": "seat-a", "actor_id": "act-1", "revision": 1, "ts": 100.0, "scope": {"kind": "seat"}});
+            json!({
+                "v": SCHEMA, "event": "lanes_order", "id": "ev-1", "target": "seat-a",
+                "by": "seat-a", "actor_id": "act-1", "revision": 1, "ts": 100.0, "scope": {"kind": "seat"},
+                "orders": {
+                    "seat-a": {
+                        "entries": [{"project": "proj", "ref": "refs/heads/lane/alpha", "task": task}],
+                        "provenance": {"proj": proof}
+                    }
+                }
+            })
+        };
+        assert_eq!(order_problem(&event("proj/71"), &actors), None);
+        assert_eq!(order_problem(&event("task/7"), &actors), None);
+        assert_eq!(order_problem(&event("#7"), &actors), Some("invalid lane-order ref/task binding"));
+        assert_eq!(order_problem(&event("no id"), &actors), Some("invalid lane-order ref/task binding"));
     }
 
     #[test]
@@ -2311,6 +2326,7 @@ mod hardening_tests {
         let root = std::env::temp_dir().join(format!("g5-lanes-harden-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("settings.json"), json!({"tasks.fab_home": root.join("fab").to_str().unwrap()}).to_string()).unwrap();
         let tasks = Tasks::open(&root);
         let st = Settings::load(&root).unwrap();
         let mut resident = crate::board::Resident::new(&st);

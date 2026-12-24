@@ -14,24 +14,31 @@ pub mod alloc;
 pub mod account;
 pub mod argv;
 pub mod attribution;
-pub mod breakglass;
 #[cfg(unix)]
 pub mod checkpoint;
 pub mod child;
 pub mod claimsbook;
+#[cfg(unix)]
+pub mod codex_pool_policy;
 pub mod codexreset;
 pub mod crypto;
 pub mod device_map;
+pub mod duties;
 pub mod duty;
+pub mod dutyio;
 pub mod fabhome;
 /// A stat-keyed cache of whole and tail file reads: an unchanged file's second read moves 0 bytes.
 #[cfg(unix)]
 pub mod filecache;
+pub mod fire_stops;
 #[cfg(unix)]
 pub mod frame;
 pub mod friction;
 pub mod fs;
 pub mod glob;
+pub mod gitstore;
+#[cfg(unix)]
+pub mod guardhooks;
 #[cfg(unix)]
 pub mod hand_start;
 #[cfg(unix)]
@@ -40,12 +47,18 @@ pub mod http;
 pub mod install_kind;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod isolation;
+pub mod intent;
 pub mod json;
 #[cfg(unix)]
 pub mod ledger;
 #[cfg(unix)]
 pub mod ledger_resume;
 pub mod lines;
+pub mod localread;
+// The one wait for an event (rust/testsupport/wait.rs); `wait` is this crate's own module.
+#[cfg(test)]
+#[path = "../../../testsupport/wait.rs"]
+mod testwait;
 #[cfg(test)]
 #[path = "../tests/support/teeth.rs"]
 mod teeth;
@@ -55,6 +68,7 @@ mod teeth;
 pub mod test_file_open;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod managed_process;
+pub mod mask;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod netlink;
 #[cfg(unix)]
@@ -66,14 +80,19 @@ pub mod ownerwords;
 pub mod panetyped;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod proc;
+pub mod programtext;
 pub mod proc_events;
 pub mod pyjson;
+pub mod reading;
+pub mod seatkeeps;
 pub mod regex;
+pub mod release_flips;
 pub mod revlist_cache;
 pub mod routeread;
 pub mod scoped_env;
 pub mod seat_exemption;
 pub mod spawnreserve;
+pub mod role_traits;
 pub mod seat_name;
 pub mod session_gate;
 pub mod settings_keyed;
@@ -85,14 +104,21 @@ pub mod text;
 pub mod signals;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod sockdiag;
-pub mod stalled_lanes;
 #[cfg(unix)]
 pub mod tail;
+pub mod taskid;
+pub mod scoped_words;
 pub mod time;
+pub mod toolhint;
 pub mod transcript;
+pub mod treetext;
+pub mod trunk;
+pub mod twice;
 pub mod unit_census;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod wait;
+pub mod webpush;
+pub mod work_kinds;
 
 #[cfg(unix)]
 pub mod peer {

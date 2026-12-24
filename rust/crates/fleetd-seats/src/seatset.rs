@@ -18,9 +18,10 @@ writes it. A failure at any step moves everything back and writes nothing. NEW m
 is running is never moved under its process: the move is checked now and waits on its record (pending_move), and\n\
 its next relaunch or start applies it after the old process has ended and before the new one starts; a move that\n\
 fails there starts it in its old room, keeps the move pending and tells the integrator. --cwd OLD --move withdraws it.\n\
+NEW in another repository's <repo>-wt room directory gets a fresh room there the same way, and OLD stays as it is.\n\
 A room that is gone is made fresh by --cwd NEW --move (NEW may be the record's own path): a detached worktree at\n\
-origin/main of the repository whose <repo>-wt room directory holds NEW, the seat-room door (a hand-typed\n\
-`git worktree add` there is refused, and `fab work claim` makes lane rooms). NEW must not be there, or be empty.\n\
+origin/main of the repository whose <repo>-wt room directory holds NEW, the seat-room door\n\
+(`fab work claim` makes lane rooms). NEW must not be there, or be empty.\n\
 A running seat whose room is gone is refused: a missing room is no proof its process is gone, and nothing is written.\n\
 --launcher PATH records the seat's own launcher, an executable on the host this verb runs on: a start\n\
 runs `PATH --fleet SEAT CWD -- [--resume SESSION] [FIRST TURN]` in the seat's pane, and that script is its\n\
@@ -447,6 +448,15 @@ ask again once it rests (`fleet seat stop {seat}` ends it)")));
         return Err(unchanged(&format!("fleet seat set {seat}"), &format!("in its room {new}")));
     }
     let runs = runs()?;
+    // NEW among another repository's rooms: the seat gets a fresh room there, and OLD stays as it is with all it holds.
+    if crate::seattree::of_another_repo(&old, new) {
+        let (Some(by), Some(reads)) = (asker, runs) else { return room_make(duty, seat, &rec, &old, new) };
+        let made = crate::seattree::plan_room_make(new).map_err(|why| refuse(format!("{seat}'s room cannot move: {why}")))?;
+        if let Some(conflict) = destination_claimed(duty, seat, &made.new) { return Err(refuse(format!("{seat}'s room cannot move: {conflict}"))); }
+        cwd_fields(seat, &rec, &made.new)?;
+        transcript_move(&rec, &old, &made.new).map_err(|why| refuse(format!("{seat}'s room cannot move: {why}")))?;
+        return pend(duty, seat, &rec, &crate::seattree::RoomMove { main: made.main, old, new: made.new, nested: Vec::new() }, by, &reads);
+    }
     let plan = crate::seattree::plan_room_move(&old, new).map_err(|why| refuse(format!("{seat}'s room cannot move: {why}")))?;
     if let Some(conflict) = destination_claimed(duty, seat, &plan.new) {
         return Err(refuse(format!("{seat}'s room cannot move: {conflict}")));
@@ -505,7 +515,7 @@ fn pending_from(rec: &Map<String, Value>, old: &str) -> bool {
 
 /// A gone room made fresh at NEW, the seat-room door.
 fn room_make(duty: &SeatsDuty, seat: &str, rec: &Map<String, Value>, old: &str, new: &str) -> Result<String, CliAnswer> {
-    let plan = crate::seattree::plan_room_make(new).map_err(|why| refuse(format!("{seat}'s room {old} is not there, and none can be made at {new}: {why}")))?;
+    let plan = crate::seattree::plan_room_make(new).map_err(|why| refuse(format!("{seat}'s room {old} does not come along, and none can be made at {new}: {why}")))?;
     if let Some(conflict) = destination_claimed(duty, seat, &plan.new) {
         return Err(refuse(format!("{seat}'s room cannot be made: {conflict}")));
     }
@@ -553,7 +563,8 @@ fn room_make(duty: &SeatsDuty, seat: &str, rec: &Map<String, Value>, old: &str, 
         }
     }
     let talked = talk.map(|(from, to)| format!(", its transcript folder {} moved to {}", from.display(), to.display())).unwrap_or_default();
-    let made = format!("fleet seat set: {seat}'s room {old} was not there, so it was made fresh at {}: a detached worktree of {} at {} ({}){talked}",
+    let gone = if Path::new(old).is_dir() { "belongs to another repository and stays as it is" } else { "was not there" };
+    let made = format!("fleet seat set: {seat}'s room {old} {gone}, so it was made fresh at {}: a detached worktree of {} at {} ({}){talked}",
         plan.new, plan.main.display(), plan.base, &plan.sha[..plan.sha.len().min(12)]);
     Ok(if same {
         format!("{made}; its record already names it, and is unchanged")

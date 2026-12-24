@@ -53,7 +53,7 @@ impl World {
         let global = root.join("_global");
         let state = global.join("front");
         std::fs::create_dir_all(state.join("seats")).unwrap();
-        std::fs::write(global.join("settings.json"), r#"{"seats.submit_settle_s": 0.8}"#).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"seats.submit_settle_s": 0.8, "switchrule.fallback_order": ["seat-x@example.com"]}"#).unwrap();
         let mut duty = SeatsDuty::new(&global, &state, None);
         let screen = Arc::new(Mutex::new(screen));
         let (host, at) = (FakeHost(Arc::clone(&screen)), global);
@@ -146,6 +146,90 @@ fn an_enter_that_opens_another_page_names_that_pages_row() {
     assert!(said.contains("the cursor is on \"Go Back\""), "{said}");
 }
 
+/// AN ENTER ON THE COPY ASKS THE RULE: a lead's Enter copied a conversation into an account the owner named nowhere as surely as fleet's own.
+// danger: login: a conversation is copied into an account its owner never shared it with, and no undo takes it back.
+#[test]
+fn enter_on_the_copy_goes_only_between_accounts_the_owner_named() {
+    let confirm = |cursor| Menu { text: "Copy this session to seat-x@example.com?".into(), options: vec!["Continue", "Go Back"], cursor, ..Menu::default() };
+    let drifted: fn(usize) -> String = |_| format!(" {ACCOUNT}\n\n   Exit Claude Code\n \u{276f} Share with seat-x@example.com\n\n enter to confirm\n");
+    for (case, went) in [("copy", true), ("copy-unnamed", false), ("exit-unnamed", true), ("continue", true), ("continue-unnamed", false), ("back-unnamed", true), ("left-unnamed", false),
+                         ("never", false), ("order-unread", false), ("drifted", false), ("blind", false), ("no-rows", false)] {
+        let world = match case {
+            "continue" | "continue-unnamed" => World::new(Screen { menu: confirm(0), ..Screen::default() }),
+            "back-unnamed" => World::new(Screen { menu: confirm(1), ..Screen::default() }),
+            "exit-unnamed" => World::account(0),
+            _ => World::account(2),
+        };
+        let footer: fn(usize) -> String = |at| {
+            let row = |i: usize, text: &str| format!(" {} {text}\n", if i == at { '\u{276f}' } else { ' ' });
+            format!(" {ACCOUNT}\n Logged in as seat-x@example.com (Seat X)\n\n{}{}{}\n enter to confirm \u{b7} esc to exit\n", row(0, "Exit Claude Code"), row(1, "Change login"), row(2, "Copy to seat-x@example.com (Seat X) and continue"))
+        };
+        let again: fn(usize) -> String = |at| {
+            let row = |i: usize, text: &str| format!(" {} {text}\n", if i == at { '\u{276f}' } else { ' ' });
+            format!(" Copy this session to seat-x@example.com (Seat X)?\n\n{}{}\n enter to confirm \u{b7} esc to cancel\n", row(0, "Continue"), row(1, "Go Back"))
+        };
+        { let mut screen = world.screen.lock().unwrap(); screen.page = Some(match case { "drifted" => drifted, "continue" | "continue-unnamed" | "back-unnamed" => again, _ => footer }); screen.blind = case == "blind"; }
+        let set = |more: Value| std::fs::write(world.root.join("_global/settings.json"), {
+            let mut all = json!({"seats.submit_settle_s": 0.8, "switchrule.fallback_order": ["seat-x@example.com"]});
+            all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            all.to_string()
+        }).unwrap();
+        match case {
+            "never" => set(json!({"autoswitch.account_copy_never": ["Seat-X@example.com"]})),
+            "order-unread" => set(json!({"switchrule.fallback_order": "seat-x@example.com"})),
+            "no-rows" => set(json!({"switchrule.fallback_order": [], "seats.blocking_prompts": []})),
+            "left-unnamed" => {
+                let left = world.root.join("left");
+                std::fs::create_dir_all(&left).unwrap();
+                std::fs::write(left.join(".claude.json"), json!({"oauthAccount": {"emailAddress": "left@example.com"}}).to_string()).unwrap();
+                let mut record = json!({"seat": SEAT, "harness": "claude-native", "pane_host": "orca", "handle": PANE, "config_home": "/homes/x", "rehomed_from": left});
+                record::put_map(&world.duty.register(), SEAT, record.as_object_mut().unwrap()).unwrap();
+            }
+            _ if case.ends_with("unnamed") => set(json!({"switchrule.fallback_order": []})),
+            _ => {}
+        }
+        let (rc, said) = world.key("enter");
+        assert_eq!((rc, world.pressed()), if went { (0, vec!["\r".to_owned()]) } else { (1, vec![]) }, "{case}: {said}");
+        assert!(went || said.contains("nothing was typed"), "{case}: {said}");
+    }
+}
+
+/// TOOTH: a drifted account page whose cursor `seats.blocking_prompts` does not read (a confirm page whose "Go Back" became "Cancel" under shipped defaults, or a drifted choose page while `seats.blocking_prompts` is empty) still fails closed on Enter.
+// danger: login: a drifted account page fails open when cliprompt returns no row, letting Enter copy the session into an unnamed account.
+#[test]
+fn enter_refuses_a_drifted_account_page_even_when_blocking_prompts_returns_no_row() {
+    let drifted_confirm: fn(usize) -> String = |_| {
+        " Copy this session to secret@example.org?\n\n \u{276f} Continue\n   Cancel\n\n enter to confirm \u{b7} esc to cancel\n".into()
+    };
+    let drifted_choose: fn(usize) -> String = |_| {
+        format!(" {ACCOUNT}\n\n   Exit Claude Code\n \u{276f} Share with secret@example.org\n\n enter to confirm\n")
+    };
+    let quoted_above_box: fn(usize) -> String = |_| {
+        format!(" {ACCOUNT}\n Copy this session to secret@example.org?\n\n{CLAUDE_BOX}")
+    };
+
+    // 1. Shipped seats.blocking_prompts does not name "Copy this session to", so cliprompt::cursor returns None.
+    let world = World::new(Screen { page: Some(drifted_confirm), ..Screen::default() });
+    let (rc, said) = world.key("enter");
+    assert_eq!((rc, world.pressed()), (1, Vec::<String>::new()), "drifted confirm must fail closed: {said}");
+    assert!(said.contains("nothing was typed"), "drifted confirm: {said}");
+
+    // 2. With seats.blocking_prompts set to [] (documented rollback), a drifted choose page has row=None too.
+    let world = World::new(Screen { page: Some(drifted_choose), ..Screen::default() });
+    std::fs::write(
+        world.root.join("_global/settings.json"),
+        json!({"seats.submit_settle_s": 0.8, "switchrule.fallback_order": [], "seats.blocking_prompts": []}).to_string(),
+    ).unwrap();
+    let (rc, said) = world.key("enter");
+    assert_eq!((rc, world.pressed()), (1, Vec::<String>::new()), "drifted choose with empty blocking_prompts must fail closed: {said}");
+    assert!(said.contains("nothing was typed"), "drifted choose: {said}");
+
+    // 3. A heading quoted earlier in scrollback above Claude's live input box is not an active account page.
+    let world = World::new(Screen { page: Some(quoted_above_box), ..Screen::default() });
+    let (rc, said) = world.key("enter");
+    assert_eq!((rc, world.pressed()), (0, vec!["\r".to_owned()]), "quoted heading above live input box must allow enter: {said}");
+}
+
 /// A row of the table may name an option, not a heading (Claude Code's "Go Back", grok's "Yes, proceed"): the cursor may stand
 /// on that very row or above it.
 #[test]
@@ -222,6 +306,16 @@ fn esc_dismisses_a_clis_own_question_and_the_turn_ending_rule_refuses_it_elsewhe
     let (rc, said) = world.key("esc");
     assert_eq!((rc, world.pressed()), (1, Vec::<String>::new()), "{said}");
     assert!(said.contains("interrupt note door") && said.contains("no such question shows"), "{said}");
+    // One esc goes in; esc-esc and Enter do not.
+    use crate::cliprompt::tests::HelperPane;
+    for page in [(|_| HelperPane::finished()) as fn(usize) -> String, |_| HelperPane::running(), |_| HelperPane::list()] {
+        let world = World::new(Screen { page: Some(page), ..Screen::default() });
+        for key in ["esc-esc", "enter", "x"] { assert_ne!(world.key(key).0, 0, "{key}"); }
+        assert_eq!(world.pressed(), Vec::<String>::new());
+        let (rc, said) = world.key("esc");
+        assert_eq!((rc, world.pressed()), (0, vec!["\x1b".to_owned()]), "{said}");
+        assert!(said.contains("stands in a helper's page"), "{said}");
+    }
 }
 
 /// One table: the verb's usage names every key it holds, and the seat help every key the verb types.

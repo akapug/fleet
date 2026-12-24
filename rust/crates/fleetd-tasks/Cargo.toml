@@ -6,11 +6,6 @@ license.workspace = true
 description = "Duty 8: tasks, custody, lanes, owner asks."
 autotests = false
 
-[features]
-# The custody read counter (`custody::store_reads`) is test-only: unit tests read it through cfg(test). Nothing enables
-# this feature, so no production build carries the counter (an integration binary that ever needs it would ask for it).
-test-support = []
-
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
 # Duty 2's process census: whether an Agent/Workflow room's parent session is live (the lane board's harness read).
@@ -19,12 +14,21 @@ fleetd-chat = { path = "../fleetd-chat" }
 fleetd-store = { path = "../fleetd-store" }
 # Duty 5's clock: duty 8's resident jobs (`resident`) are bodies mounted on it, as duty 10's planner mounts its own.
 fleetd-bones = { path = "../fleetd-bones" }
+# What landed and what waits is duty 5's record, handed in bound (`workgc::bind_land_reader`): the landing crate stays
+# out, its type check is the cost every crate above this one pays for the room pass's one read.
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "=1.0.154"
 
+[features]
+# Opt-in only from integration-test dev dependencies, not a default runtime API.
+test-support = []
+
 [dev-dependencies]
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
-fleetd-front = { path = "../fleetd-front" }
+# Self dev-dep keeps fleetd-tasks' test-build feature set unified with `--workspace` for warm-slot reuse.
+fleetd-tasks = { path = ".", features = ["test-support"] }
+# No fleetd-front here: with it these tests are checked last at every change, after all the front stands on. A test that
+# starts a front stands in fleetd-front tests/tasks.
 # Duty 10's census, which the lane census takes its running verdicts from (lane_census::seat_rows' `running`), as the front
 # binds it: the unit and black-box teeth read through the same census the lane-end tick does.
 fleetd-planner = { path = "../fleetd-planner" }

@@ -32,26 +32,16 @@ struct HeldRows {
     lane: Option<Arc<PinnedLane>>,
 }
 
-fn slug_cap_str(s: &str, cap: usize) -> String {
-    let replaced: String = s
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
-        .collect();
-    let low = replaced.trim_matches('-').to_lowercase();
-    let cut: String = low.chars().take(cap).collect();
-    if cut.is_empty() { "default".to_string() } else { cut }
-}
-
 fn gate_target_slug(gid: &str, cap: usize) -> String {
     let g = gid.trim_matches(fleetd_infra::shell::is_py_space);
     if let Some((etype, rest)) = g.split_once(':') {
         let etype = etype.trim_matches(fleetd_infra::shell::is_py_space);
         let rest = rest.trim_matches(fleetd_infra::shell::is_py_space);
         if !etype.is_empty() && !rest.is_empty() {
-            return slug_cap_str(rest, cap);
+            return fleetd_infra::text::pk_slug(rest, cap);
         }
     }
-    slug_cap_str(g, cap)
+    fleetd_infra::text::pk_slug(g, cap)
 }
 
 /// Build the sorted [`PinnedLane`] directly from eligible [`StoreEntry`] refs, converting and retaining ONLY
@@ -71,7 +61,7 @@ fn prepare_pinned_lane(configured: &[PinnedEntry], rows: &[&StoreEntry], slug_ca
         let mut needed: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut frontier: Vec<String> = Vec::new();
         for e in &lane.always {
-            needed.insert(slug_cap_str(&e.id, slug_cap));
+            needed.insert(fleetd_infra::text::pk_slug(&e.id, slug_cap));
             for g in e.gates.iter().map(|s| s.trim_matches(fleetd_infra::shell::is_py_space)).filter(|s| !s.is_empty()) {
                 let target = gate_target_slug(g, slug_cap);
                 if needed.insert(target.clone()) {
@@ -81,11 +71,11 @@ fn prepare_pinned_lane(configured: &[PinnedEntry], rows: &[&StoreEntry], slug_ca
         }
         let mut by_slug_cfg: std::collections::HashMap<String, Vec<&PinnedEntry>> = std::collections::HashMap::new();
         for e in configured {
-            by_slug_cfg.entry(slug_cap_str(&e.id, slug_cap)).or_default().push(e);
+            by_slug_cfg.entry(fleetd_infra::text::pk_slug(&e.id, slug_cap)).or_default().push(e);
         }
         let mut by_slug_store: std::collections::HashMap<String, Vec<&StoreEntry>> = std::collections::HashMap::new();
         for e in rows {
-            by_slug_store.entry(slug_cap_str(&e.id, slug_cap)).or_default().push(e);
+            by_slug_store.entry(fleetd_infra::text::pk_slug(&e.id, slug_cap)).or_default().push(e);
         }
         while let Some(target) = frontier.pop() {
             if let Some(matches) = by_slug_cfg.get(&target) {
@@ -111,12 +101,12 @@ fn prepare_pinned_lane(configured: &[PinnedEntry], rows: &[&StoreEntry], slug_ca
         }
         let mut corpus = Vec::new();
         for e in configured {
-            if needed.contains(&slug_cap_str(&e.id, slug_cap)) {
+            if needed.contains(&fleetd_infra::text::pk_slug(&e.id, slug_cap)) {
                 corpus.push(e.clone());
             }
         }
         for e in rows {
-            if needed.contains(&slug_cap_str(&e.id, slug_cap)) {
+            if needed.contains(&fleetd_infra::text::pk_slug(&e.id, slug_cap)) {
                 corpus.push(pinned_entry(e));
             }
         }
@@ -230,10 +220,7 @@ impl PinnedSource {
                 h.lens == lens && now < h.until && h.roots == roots && h.files == sigs
             }) {
                 let lane = held[pos].lane.as_ref().map(Arc::clone);
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return Some(lane);
             }
         }
@@ -258,17 +245,13 @@ impl PinnedSource {
                 .filter(|n| (1..=4096).contains(n))
                 .unwrap_or(PINNED_LENS_CAP);
             let mut held = self.rows.lock().unwrap_or_else(|e| e.into_inner());
-            held.retain(|h| h.lens != lens);
-            while held.len() >= cap {
-                held.remove(0);
-            }
-            held.push(HeldRows {
+            fleetd_infra::filecache::hold_newest(&mut held, cap, HeldRows {
                 lens,
                 roots,
                 files: sigs,
                 until,
                 lane: prepared.as_ref().map(Arc::clone),
-            });
+            }, |a, b| a.lens == b.lens);
         }
         Some(prepared)
     }
@@ -292,12 +275,12 @@ impl PinnedSource {
         prepare_pinned_lane(&self.entries, &[], self.pinned.slug_cap)
     }
 
-    pub(crate) fn rules_restore(&self, payload: &Object) -> Result<String, String> {
+    pub(crate) fn rules_restore(&self, payload: &Object, laid: Option<&BTreeMap<String, Value>>) -> Result<String, String> {
         const RULES_HEAD: &str =
             "Standing rules you were injected every turn before this compaction, restored (the pinned lane, fleet store pinned):";
         const RULES_CHARS: &str = "compaction.rules_chars";
-        let budget = self
-            .settings
+        let budget = laid
+            .unwrap_or(&self.settings)
             .get(RULES_CHARS)
             .or_else(|| crate::facts::catalog_default(RULES_CHARS))
             .and_then(Value::as_i64)
@@ -764,7 +747,6 @@ mod hot25_round4_tests {
     #[test]
     fn r4_cure1_malformed_prompt_census_preserves_parent_indeterminacy() {
         use std::time::Instant;
-        use crate::chains::ChainConfig;
         use crate::duty::{HooksDuty, HooksDutyConfig};
         use fleetd_infra::duty::{Call, Duty, Roster};
 
@@ -812,7 +794,7 @@ mod hot25_round4_tests {
         };
 
         let eval_stop_clean = |attempt: &str| {
-            let mut config = ChainConfig::for_global(&dir);
+            let mut config = crate::rulewall::chain(&dir);
             config.rules_dir = Some(rules.clone());
             config.settings.insert("stop.inbox_enabled".into(), json!(false));
             config.settings.insert("stop.beacon_enabled".into(), json!(false));

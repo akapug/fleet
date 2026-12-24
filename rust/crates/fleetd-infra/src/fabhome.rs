@@ -38,6 +38,14 @@ pub fn named(env: &dyn Fn(&str) -> Option<String>) -> String {
     HOME_ENV.iter().find_map(|k| env(k)).unwrap_or_default()
 }
 
+pub fn fleet_home_in(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let (named, home) = (named(env), env("HOME").filter(|h| !h.is_empty()));
+    if named.is_empty() {
+        return home.map(|h| PathBuf::from(h).join(FLEET_ROOT));
+    }
+    Some(absolute(&named, home.as_deref(), std::env::current_dir().ok().as_deref()))
+}
+
 /// The fab home the environment `env` names (a caller's environ, or this process's through `fab_home`).
 pub fn fab_home_in(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let home = env("HOME");
@@ -277,33 +285,6 @@ mod tests {
         assert_eq!(fab_home_in(&env_of(&[("HOME", "")])), None);
     }
 
-    /// The composition rule: FAB_HOME, else beside; it agrees with leg 2 for the default fleet home.
-    #[test]
-    fn composed_is_fab_beside_the_fleet_home() {
-        let h = env_of(&[("HOME", "/h")]);
-        assert_eq!(composed_in(Path::new("/h/.fleet"), &h), PathBuf::from("/h/.fab"));
-        assert_eq!(composed_in(Path::new("/h/.fleet"), &h), beside_in(Path::new("/h/.fleet"), &h));
-        assert_eq!(composed_in(Path::new("/t/x/.fleet"), &h), PathBuf::from("/t/x/.fab"));
-        assert_eq!(composed_in(Path::new("/t/x/.fleet"), &env_of(&[("FAB_HOME", "/pin")])), PathBuf::from("/pin"));
-        assert_eq!(composed_in(Path::new("/"), &h), PathBuf::from("/.fab"));
-    }
-
-    #[test]
-    fn normalize_is_posix_normpath() {
-        assert_eq!(normalize(Path::new("/a/./b//c/../d/")), PathBuf::from("/a/b/d"));
-        assert_eq!(normalize(Path::new("/../a")), PathBuf::from("/a"));
-        assert_eq!(normalize(Path::new("/a/..")), PathBuf::from("/"));
-        assert_eq!(normalize(Path::new("/..")), PathBuf::from("/"));
-        assert_eq!(normalize(Path::new("a/../..")), PathBuf::from(".."));
-        assert_eq!(normalize(Path::new("a/..")), PathBuf::from("."));
-        assert_eq!(normalize(Path::new("a/../b")), PathBuf::from("b"));
-        assert_eq!(normalize(Path::new("x/y/../../z")), PathBuf::from("z"));
-        assert_eq!(normalize(Path::new("../../a")), PathBuf::from("../../a"));
-        assert_eq!(normalize(Path::new("../..")), PathBuf::from("../.."));
-        assert_eq!(normalize(Path::new(".")), PathBuf::from("."));
-        assert_eq!(normalize(Path::new("")), PathBuf::from("."));
-    }
-
     #[test]
     fn client_fab_home_prefers_box_client_binding_without_breaking_hub_or_sandbox() {
         let tmp = Scratch::new("client-box");
@@ -338,30 +319,5 @@ mod tests {
         std::fs::create_dir_all(fab.join("_global/fabd-client")).unwrap();
         std::fs::write(fab.join(BOX_CLIENT_REL), "{}").unwrap();
         assert_eq!(client_fab_home_in(&env), Some(fab));
-    }
-}
-
-#[cfg(test)]
-mod hardening_w3_tests {
-    use super::*;
-
-    #[test]
-    fn absolute_treats_empty_home_as_unset_and_keeps_root_home() {
-        assert_eq!(
-            absolute("~/fab", Some(""), Some(Path::new("/cwd"))),
-            PathBuf::from("/cwd/~/fab")
-        );
-        assert_eq!(
-            absolute("~", Some(""), Some(Path::new("/cwd"))),
-            PathBuf::from("/cwd/~")
-        );
-        assert_eq!(
-            absolute("~", Some("/"), Some(Path::new("/cwd"))),
-            PathBuf::from("/")
-        );
-        assert_eq!(
-            absolute("~/fab", Some("/"), Some(Path::new("/cwd"))),
-            PathBuf::from("/fab")
-        );
     }
 }

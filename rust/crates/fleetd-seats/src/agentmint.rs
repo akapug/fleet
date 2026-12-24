@@ -10,7 +10,8 @@
 //! A face claimed with `fleet seat face` is mirrored with the seat's OWN key through `profiles.patch_agent`
 //! {agent_id, kaomoji} (the agent service's workers/mcp-server/src/tools/grouped/identity.ts:74): claim-once there,
 //! as on fleet. `fleet seat agent-mint` mirrors the face a seat already holding a key wears, and `--faces` does that
-//! for every seat, so a face claimed before the mirror was on reaches its agent too.
+//! for every seat, so a face claimed before the mirror was on reaches its agent too. A face the service refuses never fails
+//! the seat ([`Unsent`]): one it may take later is kept in the record ([`UNSENT_FIELD`]) and sent again (crate::facemirror).
 //!
 //! The agent a key belongs to is stored in the seat record ([`AGENT_ID_FIELD`]) when the key is minted or first found
 //! held, and every read takes it before the id the seat's name derives: a rename moves the record whole and links the
@@ -30,6 +31,7 @@ pub type Setting<'a> = &'a dyn Fn(&str) -> Result<Value, String>;
 pub struct Knobs {
     pub mint_on_add: bool,
     pub face_mirror: bool,
+    pub face_retry_s: f64,
     pub rpc_url: String,
     pub owner: String,
     pub owner_key_file: String,
@@ -54,6 +56,7 @@ impl Knobs {
         Ok(Knobs {
             mint_on_add: flag("agentmint.mint_on_add")?,
             face_mirror: flag("agentmint.face_mirror")?,
+            face_retry_s: number(crate::facemirror::RETRY_KEY)?,
             rpc_url: text("agentmint.rpc_url")?,
             owner: text("agentmint.owner")?,
             owner_key_file: text("agentmint.owner_key_file")?,
@@ -359,19 +362,40 @@ pub fn mint(global: &Path, seat: &str, record: &Map<String, Value>, others: &BTr
     Err(redact(&why))
 }
 
+/// The seat record's field holding a face the agent service refused for now: {"face", "why"}.
+pub const UNSENT_FIELD: &str = "face_unsent";
+
+/// Why a face did not reach the seat's agent.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unsent {
+    /// It may be taken later: another agent holds it there, or the call did not go through.
+    ForNow(String),
+    /// It never will be: an agent's first face there is kept for good, so a face re-chosen here stays fleet's alone.
+    ForGood(String),
+}
+
 /// Mirror `face` to `seat`'s agent with the seat's own key (profiles.patch_agent). None when the mirror is off or the
 /// seat holds no key (it has no agent to wear it); Some(Ok(line)) when the agent service took it, Some(Err(why)) when not.
 /// `record` is the seat's, whose stored agent id goes first ([`agent_of`]). The same face again is no change there.
-pub fn mirror_face(global: &Path, seat: &str, record: &Map<String, Value>, face: &str, knobs: &Knobs) -> Option<Result<String, String>> {
+pub fn mirror_face(global: &Path, seat: &str, record: &Map<String, Value>, face: &str, knobs: &Knobs) -> Option<Result<String, Unsent>> {
     if !knobs.face_mirror { return None; }
-    let path = match knobs.key_path(global, seat) { Ok(p) => p, Err(why) => return Some(Err(why)) };
+    let path = match knobs.key_path(global, seat) { Ok(p) => p, Err(why) => return Some(Err(Unsent::ForNow(why))) };
     let token = match read_token(&path, knobs) {
         Ok(None) => return None,
         Ok(Some(t)) => t,
-        Err(why) => return Some(Err(format!("{}: {why}", path.display()))),
+        Err(why) => return Some(Err(Unsent::ForNow(format!("{}: {why}", path.display())))),
     };
-    let agent = match agent_of(seat, record) { Ok(agent) => agent, Err(why) => return Some(Err(why)) };
+    let agent = match agent_of(seat, record) { Ok(agent) => agent, Err(why) => return Some(Err(Unsent::ForNow(why))) };
     Some(rpc(knobs, &token, "profiles.patch_agent", json!({"agent_id": agent, "kaomoji": face}))
         .map(|_| format!("agentmint: {agent} wears {face}"))
-        .map_err(|why| format!("agentmint: {seat}'s face is not mirrored to {agent}: {why}")))
+        .map_err(|why| {
+            let not = format!("agentmint: {seat}'s face is not mirrored to {agent}");
+            if why.ends_with(": kaomoji_immutable") {
+                Unsent::ForGood(format!("{not}: {agent} keeps the first face it was given there (kaomoji_immutable), so {seat} wears {face} in fleet alone and it is not sent again"))
+            } else if why.ends_with(": kaomoji_taken") {
+                Unsent::ForNow(format!("{not}: another agent there wears {face} and the service does not let this one share it (kaomoji_taken); {seat} wears it in fleet all the same"))
+            } else {
+                Unsent::ForNow(format!("{not}: {why}"))
+            }
+        }))
 }

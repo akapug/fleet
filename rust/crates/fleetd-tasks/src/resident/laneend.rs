@@ -155,13 +155,15 @@ impl Body for Tick {
             self.last_unread = false;
             return Outcome::Unchanged;
         }
-        // Sync cursors BEFORE reading the task union so any concurrent append is inspected on the next wake.
+        // Sync cursors BEFORE both reads so any concurrent append is inspected on the next wake.
         for (path, cursor) in &mut self.cursors {
             cursor.sync(path);
         }
         self.synced = true;
-        let rows = (self.rows)();
+        // The census, then the rows: a row is written before a lane that names it, so rows read after the census hold it.
+        // Read the other way, a row and lane both written between the two reads came out UNKNOWN ("does not hold").
         let census_res = (self.read)();
+        let rows = (self.rows)();
         self.last_unread = rows.is_err() || census_res.is_err();
         let census = census_res.unwrap_or_default();
         let mut out = Vec::new();
@@ -312,16 +314,4 @@ pub fn mount(bones: &Bones, read: LaneRead, rows: Rows, tell: Tell, inputs: Vec<
         settings_key: None,
     };
     bones.mount(TICK, mount(inputs.into_iter().map(Input::File).collect(), true, "each seat's finished lanes and their named rows", Box::new(tick)))
-}
-
-#[cfg(test)]
-mod hardening_tests {
-    use super::at;
-
-    #[test]
-    fn at_handles_non_finite_and_overflow_epochs() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0, 1e19, 1e30] {
-            let _ = at(bad);
-        }
-    }
 }

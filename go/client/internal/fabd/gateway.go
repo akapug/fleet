@@ -139,17 +139,31 @@ func controlPath(door *Door) string {
 		return ""
 	}
 	where := fmt.Sprintf("%s|%s|%s|%s", door.User, door.Host, door.Port, routeSource(door.Host, door.Port))
+	// Calls that name a master of their own share one among themselves, apart from everyone else's.
+	if own := os.Getenv("FAB_DOOR_MASTER"); own != "" {
+		where += "|" + own
+	}
 	sum := sha256.Sum256([]byte(where))
 	return fmt.Sprintf("%s/%s-%s", control, name, hex.EncodeToString(sum[:])[:16])
 }
 
-// dropMasterWait bounds the ssh -O exit that ends a silent master: transport.py drop_master's timeout.
+// dropMasterWait bounds the ssh -O stop that retires a silent master: transport.py drop_master's timeout.
 const dropMasterWait = 5 * time.Second
 
-// dropMaster is transport.py's drop_master: end the master at path (ssh -O
-// exit on its own socket), and take the socket away if it would not go.
-func dropMaster(path string) {
-	cmd := exec.Command(sshPath, "-F", "none", "-o", "ControlPath="+path, "-O", "exit", "fabd-master")
+// dropMaster retires the master at path: ssh -O stop takes its socket away, so the next call makes a fresh one, and it
+// ends with its last channel. transport.py's drop_master sends exit, which cut every other caller's channel on it.
+func dropMaster(path string, was ...os.FileInfo) {
+	if path == "" || strings.ContainsAny(path, "\r\n\x00") {
+		return
+	}
+	var match os.FileInfo
+	if len(was) > 0 {
+		match = was[0]
+		if st, err := os.Lstat(path); err != nil || !os.SameFile(st, match) {
+			return
+		}
+	}
+	cmd := exec.Command(sshPath, "-F", "none", "-o", "ControlPath="+path, "-O", "stop", "fabd-master")
 	cmd.Dir = "/"
 	if cmd.Start() == nil {
 		done := make(chan struct{})
@@ -161,7 +175,9 @@ func dropMaster(path string) {
 			<-done
 		}
 	}
-	os.Remove(path)
+	if st, err := os.Lstat(path); err == nil && st.Mode()&os.ModeSocket != 0 && (match == nil || os.SameFile(st, match)) {
+		os.Remove(path)
+	}
 }
 
 // gateway is client.py's _Gateway: one ssh channel as a socket. fabd sees
@@ -185,7 +201,6 @@ type gateway struct {
 // both stdin and stdout (the same *os.File, exactly as Popen's
 // stdin=there/stdout=there), stderr to a temp file.
 func newGateway(door *Door, path string) (*gateway, error) {
-	argv := sshArgv(door, path)
 	errf, err := os.CreateTemp("", "fabc-ssh-")
 	if err != nil {
 		return nil, &Unreachable{Msg: fmt.Sprintf("ssh could not run: %v", err)}
@@ -207,12 +222,8 @@ func newGateway(door *Door, path string) (*gateway, error) {
 	here := os.NewFile(uintptr(fds[0]), "fabc-here")
 	there := os.NewFile(uintptr(fds[1]), "fabc-there")
 
-	cmd := exec.Command(sshPath, argv...)
-	cmd.Dir = "/"
-	cmd.Stdin = there
-	cmd.Stdout = there
-	cmd.Stderr = errf
-	if err := cmd.Start(); err != nil {
+	cmd, path, err := startSSH(door, path, there, errf)
+	if err != nil {
 		here.Close()
 		there.Close()
 		errf.Close()

@@ -23,7 +23,8 @@ const DEFAULT_CORRECTION_WORDS: [&str; 13] = [
     "no", "nope", "why did you", "why are you", "stop", "again",
     "i told you", "i said", "wrong", "don't", "dont", "not what i", "never",
 ];
-const SECRETISH_RE: &str = r"(sk-[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{8,}|[A-Za-z0-9+/=_-]{32,}|(?i:password|passwd|secret|token|api[_-]?key|bearer)\s*[:=])";
+/// What this pass drops beyond the shared masker: any 32-character run, short keys, and a secret said in words.
+const SECRETISH_RE: &str = r#"(sk-[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{8,}|[A-Za-z0-9+/=_-]{32,}|(?i:password|passwd|passphrase|secret|token|api[ _-]?key|bearer)["'\\]*\s*(?:[:=]|(?:is|was)\b))"#;
 
 struct Patterns {
     store_line: Regex, debug_head: Regex, debug_fired: Regex, store_in_note: Regex,
@@ -51,8 +52,11 @@ impl Patterns {
     }
 }
 
+/// Whether a text holds something that looks like a secret: this pass's own pattern, or anything the one masker
+/// (`fleetd_infra::mask`) would hide. A false hit costs an excerpt, a miss writes a key to disk.
 pub(crate) fn is_secretish(text: &str) -> bool {
-    py_regex(SECRETISH_RE).expect("re").is_match(text)
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| py_regex(SECRETISH_RE).expect("re")).is_match(text) || fleetd_infra::mask::mask_text(text) != text
 }
 
 pub(crate) fn line_time(raw: &[u8]) -> Option<i64> {
@@ -172,7 +176,7 @@ fn slug_text(text: &str, n: usize, pat: &Patterns) -> String {
 const MAX_SCAN_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WALK_DEPTH: usize = 32;
 
-fn excerpt(text: &str, word: &str, chars: usize, pat: &Patterns) -> Option<String> {
+fn excerpt(text: &str, word: &str, chars: usize) -> Option<String> {
     if word.is_empty() || text.is_empty() { return None; }
     let (low, wlow) = (text.to_lowercase(), word.to_lowercase());
     let char_idx = low[..low.find(&wlow)?].chars().count();
@@ -183,7 +187,7 @@ fn excerpt(text: &str, word: &str, chars: usize, pat: &Patterns) -> Option<Strin
     let cut: String = raw_slice.split_whitespace().collect::<Vec<_>>().join(" ");
     let wide_end = start.saturating_add(chars).saturating_add(160).min(t_chars.len());
     let wide: String = t_chars[start.saturating_sub(160)..wide_end].iter().collect();
-    (!cut.is_empty() && !pat.secretish.is_match(&wide)).then(|| cut.chars().take(chars).collect())
+    (!cut.is_empty() && !is_secretish(&wide)).then(|| cut.chars().take(chars).collect())
 }
 
 fn short_digest(word: &str) -> String { sha256_hex(word)[..12].to_string() }
@@ -540,7 +544,7 @@ impl<'a> Scanner<'a> {
         for ident in fired {
             let mut cell = cells.remove(&ident).unwrap_or_default();
             if cell.is_empty() { if let Some(st) = self.store { cell = st.probe_hits_for_id(&ident, &s.prompt); } }
-            let ex = (s.kind.as_deref() == Some("typed")).then(|| cell.iter().find_map(|w| excerpt(&s.prompt, w, self.case_chars, &self.pat))).flatten();
+            let ex = (s.kind.as_deref() == Some("typed")).then(|| cell.iter().find_map(|w| excerpt(&s.prompt, w, self.case_chars))).flatten();
             s.pending.push(json!({
                 "rule": format!("store:{ident}"), "force": WHISPER, "t": at, "turn": s.turn,
                 "cell": cell, "arrival": s.kind, "excerpt": ex, "calls": [], "spoke": false, "named": false
@@ -659,9 +663,12 @@ impl<'a> Scanner<'a> {
         if s.kind.as_deref() == Some("typed") && s.saw_assistant && strong_correction(&head120, &self.corr_words) {
             let at = line_time(raw);
             if self.census {
+                // danger: secret: a secret written here lands on disk in corrections.jsonl and no product reads it back,
+                // so the leak is never seen. The head is prompt text a seat typed; `is_secretish` answers only what the
+                // one masker hides, so a short secret with no label ("use hunter2") passes it and would be written. No
+                // version of this row carries prompt text: the count is the whole of what the census owes.
                 self.corrections.push(json!({
                     "t": at, "session": s.session, "project": s.project, "turn": s.turn,
-                    "head": text.chars().take(self.case_chars).collect::<String>(),
                 }));
             }
             if self.store.is_some() {
@@ -694,7 +701,7 @@ impl<'a> Scanner<'a> {
             if entry.id.is_empty() || before.contains(entry.id.as_str()) || !(matched.len() >= 2 || matched.iter().any(|m| m.contains(' '))) {
                 continue;
             }
-            let ex = matched.iter().find_map(|w| excerpt(text, w, self.case_chars, &self.pat));
+            let ex = matched.iter().find_map(|w| excerpt(text, w, self.case_chars));
             self.rows.push(json!({
                 "t": at, "session": s.session, "project": s.project, "turn": s.turn,
                 "rule": format!("store:{}", entry.id), "force": WHISPER, "label": "harmful-miss",
@@ -982,15 +989,20 @@ pub(crate) fn read_labels(cfg: &Cfg, since: f64) -> Vec<Value> {
 
 /// The ledger is append-only and the scan's resume state is a cursor file that can be lost (`cursor.json` deleted, a
 /// state dir rebuilt): a transcript scanned again re-appends its corrections. The count a caller reads must not depend
-/// on that, so the reader collapses the ledger to one row per (session, turn) — the last one written wins. `t` is part
-/// of the row, not of the key, so a re-count lands on the same day it did the first time.
+/// on that, so the reader collapses the ledger to one row per (session, `t`) — the first one written wins. The key is the
+/// prompt's own time, not its turn: a rescan of a large transcript starts at the window's edge (`first_offset`) and
+/// numbers its turns from there. A row with no time falls back to its turn.
 pub(crate) fn read_corrections(cfg: &Cfg) -> Vec<Value> {
     let bytes = match read_regular(&cfg.state_path("corrections.jsonl")) { Ok(b) => b, Err(_) => return Vec::new() };
-    let mut seen: BTreeSet<(String, String, i64)> = BTreeSet::new();
+    let mut seen: BTreeSet<(String, String, bool, i64)> = BTreeSet::new();
     let mut rows: Vec<Value> = bytes.split(|&b| b == b'\n').filter(|raw| !raw.is_empty())
         .filter_map(|raw| serde_json::from_slice::<Value>(raw).ok())
         .filter(|r| r.is_object() && r.get("t").is_some_and(|t| t.is_number() || t.is_null()))
-        .filter(|r| seen.insert((jstr(r, "project").to_string(), jstr(r, "session").to_string(), r.get("turn").and_then(Value::as_i64).unwrap_or(0))))
+        .filter(|r| {
+            let at = r.get("t").and_then(Value::as_i64);
+            let turn = r.get("turn").and_then(Value::as_i64).unwrap_or(0);
+            seen.insert((jstr(r, "project").to_string(), jstr(r, "session").to_string(), at.is_some(), at.unwrap_or(turn)))
+        })
         .collect();
     rows.sort_by(|a, b| jf64(a, "t").unwrap_or(0.0).partial_cmp(&jf64(b, "t").unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal));
     rows
@@ -1019,13 +1031,49 @@ mod hardening_tests {
 
     #[test]
     fn excerpt_handles_unicode_case_expansion_and_huge_chars_without_panic() {
-        let dir = std::env::temp_dir().join(format!("fleet-scan-hardening-{}", std::process::id()));
-        let cfg = Cfg::new(dir);
-        let pat = Patterns::new(&cfg);
         // 'İ' (U+0130) lowercases to 2 chars ("i\u{307}"), making low.chars().count() > text.chars().count().
         let text = format!("{} target word", "İ".repeat(25));
-        let _ = excerpt(&text, "target", 4, &pat);
-        let _ = excerpt(&text, "target", usize::MAX, &pat);
+        let _ = excerpt(&text, "target", 4);
+        let _ = excerpt(&text, "target", usize::MAX);
+    }
+
+    /// The excerpt is the one prompt text this scan still writes (labels.jsonl). The census teeth no longer reach its
+    /// secret check, the census row carrying no text: a made-up secret gives no excerpt, an ordinary line keeps one.
+    #[test]
+    fn excerpt_writes_nothing_beside_a_secret() {
+        let secret = [
+            concat!("No, use {\"pass", "word\": \"hush7xy\"} there"),
+            "No, clone https://me:hush7xy@example.invalid/x",
+            concat!("No, send Bea", "rer hush7xy to it"),
+            concat!("No, use glp", "at-hush7xy12345678901 now"),
+            "No, run mysql -u root -phush7xy db",
+            "No, run curl -u me:hush7xy x",
+            "No, run tool --password hush7xy -v",
+            "No, the password is hush7xy",
+            "No, DB_PASS='hush7xy' first",
+            "No, API_KEY=hush7xy first",
+        ];
+        let wrote: Vec<_> = secret.iter().filter_map(|t| excerpt(t, "no", 120)).collect();
+        assert!(wrote.is_empty(), "a secret reached an excerpt: {wrote:?}");
+        assert!(excerpt("No, the token count was wrong", "no", 120).is_some());
+    }
+
+    /// A lost cursor over a large transcript starts again at the window's edge, so the same prompt comes back with
+    /// another turn number, and another prompt with a turn number already used. The prompt's time tells them apart.
+    #[test]
+    fn the_census_counts_a_prompt_by_its_time_not_its_turn() {
+        let root = std::env::temp_dir().join(format!("fleet-scan-census-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = Cfg::new(root.clone());
+        let path = cfg.state_path("corrections.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let row = |t: i64, turn: i64| json!({"t": t, "session": "s", "project": "p", "turn": turn, "head": null}).to_string();
+        std::fs::write(&path, [row(1000, 40), row(2000, 41), row(1000, 1), row(3000, 40)].join("\n") + "\n").unwrap();
+        let times: Vec<i64> = read_corrections(&cfg).iter().filter_map(|r| r["t"].as_i64()).collect();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(times, vec![1000, 2000, 3000]);
     }
 
     #[test]

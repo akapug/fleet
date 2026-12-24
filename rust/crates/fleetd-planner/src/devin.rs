@@ -352,6 +352,19 @@ fn read_running(
     Ok((Some(live(con, &session, since, identity, state_dir)?), name, None))
 }
 
+/// How many subagents of `session` run now, for a door that ends its process (duty 2's crate::seatmem `processes_work`):
+/// [`live`] over the one session, the end scan's memo shared with the memo writer's. A store that does not read is Err.
+pub(crate) fn running_of(path: &Path, session: &str, since: Option<f64>) -> Result<u64, String> {
+    let unread = |_| format!("{} did not read (DatabaseError)", path.display());
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{} did not read ({})", path.display(), e.kind()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let ino = (meta.dev(), meta.ino());
+    let db = open_cached(path, ino, path).map_err(unread)?;
+    live(&db.conn, &Sql::Text(session.to_owned()), since, Some((&db.real, ino)), None).map(|a| a.len() as u64).map_err(unread)
+}
+
 pub(crate) fn running(path: &Path, directory: Option<&str>, since: Option<f64>, state_dir: Option<&Path>) -> Running {
     let shown = path.to_string_lossy();
     let norm = PathBuf::from(abspath(&shown));
@@ -541,6 +554,7 @@ mod tests {
         let ended_res = running(&store, Some("/w"), None, Some(&state_dir));
         let end_read = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(before_end);
         assert_eq!(ended_res.0, Some(Vec::new()), "a1's end is read: {ended_res:?}");
+        assert_eq!(running_of(&store, "s1", None), Ok(0), "the relaunch door's count reads the end too");
         assert!(end_read < 512 << 10, "a node the store gains is read alone ({end_read} bytes)");
 
         let con = Connection::open(&store).unwrap();
@@ -553,6 +567,9 @@ mod tests {
         let s2 = running(&store, Some("/w"), None, Some(&state_dir));
         assert_eq!(s2.0, Some(vec!["a2".to_owned()]), "new session must invalidate data_version: {s2:?}");
         assert_eq!(s2.1.as_deref(), Some("s2"));
+        // The door that ends a process asks one session, and a head from before that process ran is not of it.
+        assert_eq!((running_of(&store, "s2", None), running_of(&store, "s2", Some(2_000_000_900.0))), (Ok(1), Ok(0)));
+        assert!(running_of(&dir.join("absent.db"), "s2", None).is_err(), "unread is never none");
 
         // 5. Watermark fail-closed: corrupt or symlinked devin-scans.json falls back cleanly to normal scan
         std::fs::write(&persist, b"{corrupt json").unwrap();

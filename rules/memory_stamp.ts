@@ -5,7 +5,7 @@
 // WHAT IT DOES, on a Write, Edit or MultiEdit of a repo memory FILE (an .md in projects/<slug>/memory at its real path,
 // not a link, not MEMORY.md or a name memory.index_names matches):
 //   - PreToolUse: the text the write would leave is read; a frontmatter type memory.refused_types names (a base rule)
-//     is refused toward fleet store add, and so is one with no check: while memory.require_check is on.
+//     is refused toward fleet store add; one with no check: is noted, not refused, while memory.require_check is on.
 //   - PostToolUse: the file gets whatever it lacks of type, written, by and until; an until later than the one the
 //     write replaced counts a renewal (renewed:); the seat is told what was stamped, which sibling it repeats
 //     (memory.gc.duplicate_similarity) and whether its until is past memory.max_ttl_h.
@@ -619,11 +619,14 @@ export function judge(facts: Facts, host: Host): Verdict {
       );
     }
     if (k.requireCheck && !fieldsOf(text).get("check")) {
-      return refusal(
-        "[memory] REFUSED: " + name + " carries no check:. Every repo memory circumstance names the command or " +
-          "evidence that re-proves it. `fleet memory check` only lists unverified notes; it runs nothing. Add a " +
-          "frontmatter line `check: <evidence>` and write it again at the moment of proof.",
-      );
+      // A note, never a stop: the missing line is debt the gc report lists and the next write can pay, and a refused write
+      // lost the fact it carried.
+      return {
+        kind: "note",
+        text: "[memory] " + name + " carries no check:. Every repo memory circumstance names the command or evidence that " +
+          "re-proves it; `fleet memory check` lists the ones that do not. Add a frontmatter line `check: <evidence>` at your " +
+          "next write of it.",
+      };
     }
     return ABSTAIN;
   }

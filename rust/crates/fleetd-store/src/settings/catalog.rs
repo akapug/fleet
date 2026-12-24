@@ -7,8 +7,15 @@ use super::hostbinding;
 use super::val::{self, Value};
 use super::wordgrammar;
 
-pub const SHIPPED_FLEET_JSON: &str = include_str!("shipped_fleet.json");
-pub const SHIPPED_FAB_JSON: &str = include_str!("shipped_fab.json");
+/// The shipped Fleet catalog's text.
+pub fn shipped_fleet_json() -> &'static str {
+    fleetd_infra::tree_text!(include_str!("shipped_fleet.json"))
+}
+
+/// The shipped fab catalog's text.
+pub fn shipped_fab_json() -> &'static str {
+    fleetd_infra::tree_text!(include_str!("shipped_fab.json"))
+}
 
 pub const TYPES: [&str; 7] = ["int", "number", "bool", "text", "choice", "words", "ranks"];
 pub const PROJECT_SCOPE: &str = "project";
@@ -19,22 +26,27 @@ pub struct Catalog {
     pub other: Option<String>,
     pub cross_read: Vec<String>,
     pub retired: BTreeMap<String, String>,
+    /// Settings a reader asks this door for that another place holds, with where: a project's own config document, a
+    /// daemon's policy file. No value of them is read or written here.
+    pub read_elsewhere: BTreeMap<String, String>,
     pub keys: BTreeMap<String, Value>,
     pub aliases: BTreeMap<String, String>,
+    /// Non-fatal `entry_error` warnings observed at load time (writes to malformed entries are still refused).
+    pub entry_warnings: Vec<String>,
 }
 
 impl Catalog {
     pub(crate) fn cached_fleet() -> &'static Arc<Self> {
         static CACHE: OnceLock<Arc<Catalog>> = OnceLock::new();
         CACHE.get_or_init(|| {
-            Arc::new(Self::from_json_str(SHIPPED_FLEET_JSON).expect("shipped fleet catalog is valid JSON"))
+            Arc::new(Self::from_json_str(shipped_fleet_json()).expect("shipped fleet catalog is valid JSON"))
         })
     }
 
     pub(crate) fn cached_fab() -> &'static Arc<Self> {
         static CACHE: OnceLock<Arc<Catalog>> = OnceLock::new();
         CACHE.get_or_init(|| {
-            Arc::new(Self::from_json_str(SHIPPED_FAB_JSON).expect("shipped fab catalog is valid JSON"))
+            Arc::new(Self::from_json_str(shipped_fab_json()).expect("shipped fab catalog is valid JSON"))
         })
     }
 
@@ -67,9 +79,9 @@ impl Catalog {
 
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
         let doc = val::loads_strict(raw)?;
-        let Some(pairs) = val::as_map(&doc) else {
+        if val::as_map(&doc).is_none() {
             return Err("catalog root must be a JSON object".to_string());
-        };
+        }
         let other = doc.get("other").and_then(Value::as_str).map(str::to_string);
         let cross_read = doc
             .get("cross_read")
@@ -81,30 +93,40 @@ impl Catalog {
                     .collect()
             })
             .unwrap_or_default();
-        let mut retired = BTreeMap::new();
-        if let Some(rmap) = doc.get("retired").and_then(val::as_map) {
-            for (k, v) in rmap {
-                if let Some(why) = v.as_str() {
-                    retired.insert(k.clone(), why.to_string());
-                }
-            }
-        }
+        let texts = |table: &str| -> BTreeMap<String, String> {
+            let rows = doc.get(table).and_then(val::as_map).into_iter().flatten();
+            rows.filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()
+        };
+        let (retired, read_elsewhere) = (texts("retired"), texts("read_elsewhere"));
         let mut keys = BTreeMap::new();
         let mut aliases = BTreeMap::new();
-        if let Some(kmap) = doc.get("keys").and_then(val::as_map) {
-            for (k, v) in kmap {
-                register_was(k, v, &mut aliases);
-                keys.insert(k.clone(), v.clone());
+        let mut entry_warnings = Vec::new();
+        // The keys move out of the document: they are nearly all of it.
+        let Value::Object(members) = doc else { unreachable!("an object, asked above") };
+        if let Some((_, Value::Object(entries))) = members.into_iter().find(|(name, _)| name == "keys") {
+            for (k, v) in entries {
+                if let Some(why) = entry_error(&k, &v) {
+                    eprintln!("fleetd-store: catalog entry warning: {why}");
+                    entry_warnings.push(why);
+                }
+                register_was(&k, &v, &mut aliases);
+                keys.insert(k, v);
             }
         }
-        let _ = pairs;
         Ok(Self {
             other,
             cross_read,
             retired,
+            read_elsewhere,
             keys,
             aliases,
+            entry_warnings,
         })
+    }
+
+    /// Non-fatal `entry_error` warnings observed while loading this catalog.
+    pub fn entry_warnings(&self) -> &[String] {
+        &self.entry_warnings
     }
 
     pub fn merge_cross_read(&mut self, other_cat: &Catalog) {
@@ -137,8 +159,23 @@ impl Catalog {
         self.retired.get(key).map(String::as_str)
     }
 
+    /// Why this door has no value of `key`: the place that does, else what retired it.
+    pub fn absent_why(&self, key: &str) -> Option<String> {
+        match self.read_elsewhere.get(key) {
+            Some(place) => Some(format!("not read here: {place}")),
+            None => self.retired_why(key).map(|why| format!("retired: {why}")),
+        }
+    }
+
     pub fn default_of(&self, key: &str) -> Option<&Value> {
         self.keys.get(key).and_then(|e| e.get("default"))
+    }
+
+    /// How fabd reads a key of which it is the one reader: `live` at each use, or `start` as it starts (catalog
+    /// `fabd_reads`). It takes such a key from its own settings (config.set over its policy file) and never reads this
+    /// host's override. None: the key is read here.
+    pub fn fabd_reads(&self, key: &str) -> Option<&str> {
+        self.entry(key).and_then(|e| e.get("fabd_reads")).and_then(Value::as_str)
     }
 
     pub fn is_cross_read(&self, key: &str) -> bool {
@@ -289,6 +326,9 @@ pub fn entry_error(key: &str, entry: &Value) -> Option<String> {
             return Some(format!("{key} authority.steers_nothing must say why, in words"));
         }
     }
+    if entry.get("fabd_reads").is_some_and(|r| !matches!(r.as_str(), Some("live" | "start"))) {
+        return Some(format!("{key} fabd_reads must be live or start"));
+    }
     let Some(default) = entry.get("default") else {
         return Some(format!("{key} is missing default"));
     };
@@ -328,7 +368,12 @@ pub(crate) use fleetd_infra::settings_keyed::merge_words as keyed_merge_words;
 pub(crate) fn keyed_merge(entry: &Value, base: &Value, over: &Value) -> Option<Value> {
     if entry.get("keyed") != Some(&Value::Bool(true)) { return None; }
     let strs = |v: &Value| val::as_list(v)?.iter().map(|w| w.as_str().map(str::to_string)).collect::<Option<Vec<_>>>();
-    Some(Value::Array(keyed_merge_words(&strs(base)?, &strs(over)?).into_iter().map(Value::Str).collect()))
+    let merged = if entry.get("word_grammar").and_then(Value::as_str) == Some("role_traits") {
+        fleetd_infra::role_traits::merge_rows(&strs(base)?, &strs(over)?)
+    } else {
+        keyed_merge_words(&strs(base)?, &strs(over)?)
+    };
+    Some(Value::Array(merged.into_iter().map(Value::Str).collect()))
 }
 
 pub fn value_error(

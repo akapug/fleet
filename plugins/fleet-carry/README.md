@@ -9,9 +9,9 @@ Claude Code compacts a conversation by replacing most of it with a summary. This
 
 Both are limited to a share of the window, and half of the window always stays free. If the person's words do not all fit, the newest ones go in, and one line names the file that holds the rest.
 
-After the words, the plugin adds two short cards when Fleet has written them: the standing permissions the person has given, and a table of the other agents on the team. A fact Fleet does not have reads `UNKNOWN`.
+The words open with the standing permissions the person has given, when there are any. After them the plugin adds a table of the other agents on the team, when Fleet has written one. A fact Fleet does not have reads `UNKNOWN`.
 
-If anything goes wrong, the conversation stays exactly as Claude Code compacted it. Each run is recorded in `<session>.carry.plugin.json` beside the session's file.
+If the plugin cannot add the current carry, it keeps the compacted conversation except for old plugin messages containing standing grants or rules. Those may have been withdrawn. Each run is recorded in `<session>.carry.plugin.json` beside the session's file.
 
 ## Turn it on
 

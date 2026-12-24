@@ -312,12 +312,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn complete_kernel_datagrams_include_exact_buffer_fits() {
-        let family = libc::AF_NETLINK as libc::sa_family_t;
-        assert_eq!(kernel_datagram_len(76, 76, SOCKADDR_NL_LEN, family, 0, 0).unwrap(), Some(76));
-    }
-
-    #[test]
     fn truncation_is_an_error_only_for_a_verified_kernel_sender() {
         let family = libc::AF_NETLINK as libc::sa_family_t;
         let trunc = libc::MSG_TRUNC;

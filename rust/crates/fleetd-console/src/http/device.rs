@@ -14,20 +14,54 @@ pub(super) const SIGN_IN: &str = "/api/owner/device";
 pub(super) const SIGN_OUT: &str = "/api/owner/signout";
 pub(super) const CONTROLS: &str = "/owner/";
 
-// Only the existing decisions page's owner actions. Never mount the loopback
-// door's auth, handoff, private data or credential-management interfaces here.
+// Never mount the loopback door's auth, handoff, private data or credential-management interfaces here.
 pub(super) fn control_post(path: &str) -> bool {
     matches!(
         path,
         SIGN_OUT
             | "/api/owner/settings"
             | "/api/owner/posture"
+            | "/api/owner/break-glass"
             | "/api/owner/seat"
             | "/api/owner/seat/rename"
             | "/api/owner/kudos"
             | "/api/owner/burn/declare"
             | "/api/owner/capacity/set"
     )
+}
+
+/// What the hub's own address presses in place: the above but for signing out, and every form of crate::owner_forms. Signing
+/// in, handing a session on and revoking one stay on the owner door alone.
+pub(super) fn hub_post(path: &str) -> bool {
+    path != SIGN_OUT && control_post(path)
+        || matches!(
+            path,
+            "/api/owner/accounts"
+                | "/api/owner/codex-reset"
+                | "/api/owner/config"
+                | "/api/owner/config/restore"
+                | "/api/owner/cwd"
+                | "/api/owner/force-move"
+                | "/api/owner/friction/dial"
+                | "/api/owner/furlough/recall"
+                | "/api/owner/homes"
+                | "/api/owner/inject/act"
+                | "/api/owner/launch"
+                | "/api/owner/modules/loo"
+                | "/api/owner/modules/preset"
+                | "/api/owner/modules/switch"
+                | "/api/owner/node"
+                | "/api/owner/piece"
+                | "/api/owner/projects/state"
+                | "/api/owner/projects/team"
+                | "/api/owner/prune"
+                | "/api/owner/reboot-plan"
+                | "/api/owner/ship/mode"
+                | "/api/owner/skill"
+                | "/api/owner/store/confirm"
+                | "/api/owner/store/reject"
+                | "/api/owner/task/comment"
+        )
 }
 
 pub(super) fn control_get(path: &str) -> bool {
@@ -44,6 +78,8 @@ pub(super) type Lookup = Arc<dyn Fn(SocketAddr) -> Option<DeviceMatch> + Send + 
 
 pub enum DeviceMatch {
     Verified(OwnerDevice),
+    /// The daemon named the device and the owner's lists read: it is not his, or it is a worker. Nothing admits on this variant.
+    NotEnrolled,
     MissingWorker(String),
     Unidentified(&'static str),
 }
@@ -52,6 +88,8 @@ pub struct OwnerDevice {
     pub(super) binding: String,
     /// The daemon's current name for it, to show its owner. It admits nothing: `binding` does.
     pub(super) name: String,
+    /// Registered workers whose device `console.worker_devices` does not state, none of them named like this device.
+    pub(super) unmapped: Vec<String>,
 }
 
 impl OwnerDevice {
@@ -62,36 +100,48 @@ impl OwnerDevice {
         workers: &BTreeSet<String>,
         (login, id, name): (String, String, String),
     ) -> Option<DeviceMatch> {
-        let owners = device_map::pairs(settings.get("console.owner_devices"));
-        let excluded = device_map::pairs(settings.get(device_map::KEY))?;
-        let hand_listed = owners.as_ref().is_some_and(|o| o.get(id.as_str()).copied() == Some(login.as_str()));
-        let owner_login = login_ok(settings, &login);
-        // The hand list stays an override: when `console.owner_devices` is set and malformed,
-        // the console refuses every device exactly as before the login list existed.
-        let list_malformed = settings.contains_key("console.owner_devices") && owners.is_none();
-        if list_malformed
-            || !(hand_listed || owner_login)
-            || excluded.contains_key(id.as_str())
-            || name.is_empty()
-            || name.len() > 255
-            || name.contains(char::is_control)
-        {
+        let binding = format!("{login}/{id}");
+        if !enrolled(settings, &binding)? {
+            return Some(DeviceMatch::NotEnrolled);
+        }
+        if name.is_empty() || name.len() > 255 || name.contains(char::is_control) {
             return None;
         }
-        // A new or offline worker with no owner-confirmed alias mapping closes the
-        // door rather than silently assuming that an SSH alias is a DNS identity.
-        let mapped: BTreeSet<_> = excluded.values().copied().collect();
-        if let Some(worker) = workers.iter().find(|w| !mapped.contains(w.as_str())) {
-            if worker.is_empty() || worker.len() > 255 || worker.contains(char::is_control) {
-                return None;
-            }
+        let excluded = device_map::pairs(settings.get(device_map::KEY))?;
+        let unmapped: Vec<String> = workers.iter().filter(|w| !device_map::states(&excluded, w)).cloned().collect();
+        let named_like = |worker: &String| {
+            let short = device_map::short_name(worker);
+            name.to_ascii_lowercase().strip_prefix(&short).is_some_and(|rest| {
+                rest.is_empty() || rest.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+        };
+        let set_up = excluded.values().any(|worker| device_map::states(&excluded, worker));
+        if let Some(worker) = unmapped.iter().find(|w| !set_up || named_like(w)) {
             return Some(DeviceMatch::MissingWorker(worker.clone()));
         }
         Some(DeviceMatch::Verified(Self {
-            binding: format!("{login}/{id}"),
+            binding,
             name,
+            unmapped,
         }))
     }
+}
+
+/// Whether the device `binding` (login/stable node ID) is on one of the owner's lists and on no worker's. None: a list that
+/// decides it does not read, so nobody knows. The hand list stays an override: while it is set and malformed, nobody
+/// knows of any device, whatever its login. `verified` asks it for a request, enrolment's ledger for a window's past,
+/// and the push sender (push.rs) before every send — crate-visible for that last reader.
+pub(crate) fn enrolled(settings: &Map<String, Value>, binding: &str) -> Option<bool> {
+    let (login, id) = binding.rsplit_once('/')?;
+    let listed = match settings.get("console.owner_devices") {
+        None => false,
+        list => device_map::pairs(list)?.get(id).copied() == Some(login),
+    };
+    if !listed && !login_ok(settings, login) {
+        let reads = settings.get("console.owner_logins").is_none_or(|v| v.as_array().is_some_and(|words| words.iter().all(Value::is_string)));
+        return reads.then_some(false);
+    }
+    Some(!device_map::pairs(settings.get(device_map::KEY))?.contains_key(id))
 }
 
 fn login_ok(settings: &Map<String, Value>, login: &str) -> bool {
@@ -141,9 +191,7 @@ impl Console {
     // The separate owner form is available with the shipped inline policy.
     // A restricted site must name each additional route explicitly.
     pub(super) fn default_inline_policy(&self) -> bool {
-        let routes = &self.settings.write_routes;
-        let defaults = crate::registry::CONSOLE_WRITE_ROUTES;
-        routes.len() == defaults.len() && defaults.iter().all(|path| routes.contains(*path))
+        &self.settings.write_routes == crate::registry::default_write_routes()
     }
 
     pub(super) fn device_cookie(
@@ -169,23 +217,17 @@ impl Console {
             return HttpResponse::plain(403, "Sign in on this device from the console first.");
         };
         let mut response = if target.path == CONTROLS {
-            // The shared door page opens sections from location.search. Only
-            // serve links whose controls are mounted on the device console.
-            if !target.query.keys().all(|key| {
-                matches!(key.as_str(), "setting" | "seat" | "held" | "action" | "because" | "until" | "cap" | "declare")
-            }) {
+            // Every form is on the page of its subject now; an old address leads there.
+            let Some(to) = crate::press::moved(&target.query) else {
                 return HttpResponse::plain(404, "No such device control.");
-            }
-            let Some(page) = self.authority.device_controls(&self.write_token) else {
-                return HttpResponse::plain(404, "no such page");
             };
-            HttpResponse {
-                status: 200,
-                content_type: "text/html; charset=utf-8".into(),
-                body: page.into_bytes(),
-                extra_headers: String::new(),
+            return HttpResponse {
+                status: 302,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: b"This is on its own page now.\n".to_vec(),
+                extra_headers: format!("Location: {to}\r\nSet-Cookie: {}\r\n", cookie_for_listener(&cookie, listener)),
                 head_only: false,
-            }
+            };
         } else {
             let name = target
                 .query
@@ -258,7 +300,7 @@ impl Console {
 // a present cross-site signal is never accepted. The scheme is the listener's
 // own: the TLS door's page origin is `https://host:tls_port`, the plaintext
 // tailnet door keeps `http://host:port` — Host already carries that port.
-fn same_page(request: &HttpRequest, listener: ListenerKind) -> bool {
+pub(super) fn same_page(request: &HttpRequest, listener: ListenerKind) -> bool {
     let (Some(host), Some(origin)) = (request.header("host"), request.header("origin")) else {
         return false;
     };
@@ -271,5 +313,5 @@ fn same_page(request: &HttpRequest, listener: ListenerKind) -> bool {
             .header("content-type")
             .and_then(|v| v.split(';').next())
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
-            || super::voice_audio_request(request))
+            || super::raw_body_request(request))
 }

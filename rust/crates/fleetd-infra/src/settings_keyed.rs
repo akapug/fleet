@@ -1,6 +1,7 @@
 //! The by-word merge of a keyed words setting (`<word>=<value>` rows), shared by every reader of the settings file: the
-//! store's resolver and duty 2's own read answer one override alike.
+//! store's resolver and each duty's own read answer one override alike.
 
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn merge_words(base: &[String], over: &[String]) -> Vec<String> {
@@ -29,4 +30,23 @@ pub fn merge_words(base: &[String], over: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+pub fn merge_shipped(values: &mut Map<String, Value>, catalog: &'static str) {
+    let Some(catalog) = crate::json::compiled_in(catalog).get("keys").and_then(Value::as_object) else { return };
+    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
+    for (key, over) in values.iter_mut() {
+        let Some(entry) = catalog.get(key) else { continue };
+        if entry.get("keyed").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(over_words) = words(over) else { continue };
+        let Some(base) = entry.get("default").and_then(words) else { continue };
+        let merged = if key == crate::role_traits::KEY {
+            crate::role_traits::merge_rows(&base, &over_words)
+        } else {
+            merge_words(&base, &over_words)
+        };
+        *over = Value::Array(merged.into_iter().map(Value::String).collect());
+    }
 }

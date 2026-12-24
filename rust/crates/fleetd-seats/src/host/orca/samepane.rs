@@ -5,6 +5,9 @@
 //! `terminal.create` with those two ids starts a command in that very pane, one half of a split included; the CLI's
 //! `terminal create` has no such option, so all of this goes over the runtime socket.
 //!
+//! A seat whose old tab stands under another folder than the one its start is placed in (its project got a group of its own)
+//! opens in the new folder, and its old tab is closed once the new one runs.
+//!
 //! Three rules hold everywhere here. A start ends a pane's process only when it is proven to be an idle shell. A seat never
 //! runs twice: after a create whose answer did not come, nothing else is started. And "not yet" is never "no": a stop takes
 //! time, and so does the list that shows it, so a pane told to end is looked at until it is empty or its bound is over.
@@ -25,7 +28,7 @@ pub(super) struct SamePane {
     /// `seats.orca_dead_tabs` is `close`.
     close_dead_tabs: bool,
     /// `seats.start_confirm_poll_s`: how often a shell that just woke is looked at again.
-    poll_s: f64,
+    pub(super) poll_s: f64,
     /// `seats.shell_prompts`, each with one or two spaces and text after it: a line typed and not sent.
     typed: Vec<Regex>,
 }
@@ -44,7 +47,7 @@ impl SamePane {
 }
 
 /// What the runtime made of one request.
-enum Asked {
+pub(super) enum Asked {
     Answered(Value),
     /// Orca answered no.
     Refused(HostError),
@@ -115,6 +118,13 @@ pub(super) fn dead(row: &Value) -> bool {
     (is(row, "connected", false) || text(row, "verdict") == "exited") && row.get("ptyId").is_some_and(Value::is_null)
 }
 
+/// Whether the pane of `row` stands under another folder than `place`. One whose folder Orca does not name is not elsewhere.
+fn elsewhere(row: &Value, place: Option<&str>) -> bool {
+    let Some(place) = place.filter(|p| !p.is_empty()) else { return false };
+    let named = Some(text(row, "worktreePath")).filter(|p| !p.is_empty()).map(str::to_owned).or_else(|| named_folder(row));
+    named.is_some_and(|at| normalize(&at) != normalize(place))
+}
+
 /// `line` run from the seat's own folder, whatever folder the pane opens in.
 pub(super) fn entered(cwd: &str, line: &str) -> String {
     format!("cd {} && {{ {line}; }}", shlex_quote(cwd))
@@ -147,7 +157,7 @@ fn left_behind(rows: &[Value], row: &Value, worktree: &str, used: &str, titles: 
 }
 
 impl Orca {
-    fn ask(&self, runtime: &Path, method: &str, params: Value) -> Asked {
+    pub(super) fn ask(&self, runtime: &Path, method: &str, params: Value) -> Asked {
         self.ask_within(runtime, method, params, self.host_timeout_s)
     }
 
@@ -166,7 +176,7 @@ impl Orca {
     }
 
     /// The runtime's fresh `terminal.list` reply and its rows, or None when it did not read.
-    fn look(&self, runtime: &Path, within_s: f64) -> Option<(Value, Vec<Value>)> {
+    pub(super) fn look(&self, runtime: &Path, within_s: f64) -> Option<(Value, Vec<Value>)> {
         let Asked::Answered(reply) = self.ask_within(runtime, "terminal.list", json!({"includeVisualLayouts": true}), within_s) else { return None };
         let rows = reply.get("terminals")?.as_array()?.clone();
         Some((reply, rows))
@@ -247,11 +257,12 @@ impl Orca {
 
     /// The seat's old pane with no process in it, ready to start in. An idle shell there is ended only after a screen read
     /// finds no known typed line. Retry a busy shell or unread screen within the existing host wait; otherwise leave it alone.
-    fn free_pane(&self, runtime: &Path, had: &HadPane) -> Option<Value> {
+    /// A pane `want` does not take is left alone too.
+    fn free_pane(&self, runtime: &Path, had: &HadPane, want: &dyn Fn(&Value) -> bool) -> Option<Value> {
         let deadline = Instant::now() + safe_duration_secs(start_wait_cap(self.host_timeout_s), 0.0);
         loop {
             let (row, leader) = self.look_at(runtime, &had.key, self.host_timeout_s)??;
-            if text(&row, "worktreeId").is_empty() {
+            if text(&row, "worktreeId").is_empty() || !want(&row) {
                 return None;
             }
             if dead(&row) {
@@ -296,11 +307,30 @@ impl Orca {
         }
     }
 
-    /// Start the seat in the pane its record names, when that pane is there and free.
+    /// Close the tab a seat left under another folder than the one it now runs in, pane `used`: only its own old pane, by
+    /// its lasting key, freed by the same proofs as for a start in it, alone in its tab, and only while the new pane runs.
+    pub(super) fn close_moved_from(&self, start: &Start, used: &str) -> Option<String> {
+        let had = start.had.as_ref().filter(|h| self.same_pane.reuse && self.same_pane.close_dead_tabs && !h.key.is_empty() && h.key != used)?;
+        let runtime = self.runtime()?;
+        let place = start.place.as_deref();
+        let (_, rows) = self.look(&runtime, self.host_timeout_s)?;
+        let runs = rows.iter().any(|r| tab_leaf(r).as_deref() == Some(used) && is(r, "connected", true) && !text(r, "ptyId").is_empty());
+        let tab = had.key.split(':').next().unwrap_or_default();
+        if !runs || rows.iter().filter(|r| text(r, "tabId") == tab).count() != 1 { return None; }
+        let row = self.free_pane(&runtime, had, &|row| elsewhere(row, place))?;
+        let from = text(&row, "worktreePath");
+        match self.ask(&runtime, "terminal.close", json!({"terminal": text(&row, "handle")})) {
+            Asked::Answered(_) => Some(format!("it moved here from {from}, where its old tab is closed")),
+            Asked::Refused(err) | Asked::Unknown(err) => Some(format!("it moved here from {from}, where its old tab did not close ({err})")),
+            Asked::Unsent => Some(format!("it moved here from {from}, where its old tab did not close (Orca's runtime did not answer)")),
+        }
+    }
+
+    /// Start the seat in the pane its record names, when that pane is there, free and under the folder this start is placed in.
     pub(super) fn start_in_place(&self, start: &Start) -> InPlace {
         let Some(had) = start.had.as_ref().filter(|h| self.same_pane.reuse && !h.key.is_empty()) else { return InPlace::NewTab };
         let Some(runtime) = self.runtime() else { return InPlace::NewTab };
-        let Some(row) = self.free_pane(&runtime, had) else { return InPlace::NewTab };
+        let Some(row) = self.free_pane(&runtime, had, &|row| !elsewhere(row, start.place.as_deref())) else { return InPlace::NewTab };
         forget_screens(&self.screen_key(), None);
         match self.ask(&runtime, "terminal.create", json!({
             "worktree": format!("id:{}", text(&row, "worktreeId")), "title": start.title, "command": entered(&start.cwd, &start.line),

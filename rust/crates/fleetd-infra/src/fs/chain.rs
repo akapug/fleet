@@ -121,6 +121,11 @@ pub fn lock(path: &Path, deadline: Instant, poll: Duration) -> io::Result<LockGu
     wait_lock(&sidecar(path, ".lock"), open, deadline, poll)
 }
 
+/// [`lock`], a refusal in words: `held` when another writer kept it, else what is wrong with the lock file and the act.
+pub fn lock_said(path: &Path, deadline: Instant, poll: Duration, held: &str) -> Result<LockGuard, String> {
+    lock(path, deadline, poll).map_err(|e| super::lock_refusal(&sidecar(path, ".lock"), &e, held))
+}
+
 /// Non-blocking probe for whether a writer currently holds `<ledger>.lock` ([`lock`]).
 /// Opens the existing lock file read-only without `O_CREAT` (emitting no `IN_CLOSE_WRITE`),
 /// tests `LOCK_SH | LOCK_NB`, and answers `false` when the lock file is absent or uncontended.
@@ -955,26 +960,4 @@ mod hardening_w3_tests {
         verify(&reopened, &ledger, &chain).unwrap();
     }
 
-    #[test]
-    fn verify_streams_large_segment_without_allocating_whole_segment() {
-        let scratch = Scratch::new();
-        let ledger = scratch.0.join("big.jsonl");
-        let chain = scratch.0.join("big.jsonl.chain");
-        {
-            let mut f = File::create(&ledger).unwrap();
-            let block = vec![b'a'; 64 << 10];
-            for _ in 0..256 {
-                f.write_all(&block).unwrap();
-            }
-            f.flush().unwrap();
-        }
-        let file = File::open(&ledger).unwrap();
-        let (res, peak) = crate::teeth::peak(|| verify(&file, &ledger, &chain));
-        let seal = res.unwrap();
-        assert_eq!(seal.end, 16 << 20);
-        assert!(
-            peak < (1 << 20),
-            "chain::verify allocated {peak} B peak for a 16 MiB segment (segment() must stream)"
-        );
-    }
 }

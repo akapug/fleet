@@ -1,4 +1,6 @@
 
+pub(crate) use fleetd_infra::attribution::py_space;
+use fleetd_infra::attribution::py_splitlines;
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::pyjson::{self, PyJson};
 use serde_json::Value;
@@ -119,26 +121,6 @@ pub fn family_of(argv: &[String]) -> Option<String> {
     None
 }
 
-/// Reserved words after which the shell reads a command, and those that start none of their own.
-const OPENS: [&str; 8] = ["if", "while", "until", "do", "then", "else", "elif", "!"];
-const NO_COMMAND: [&str; 10] = ["for", "case", "select", "function", "done", "fi", "esac", "{", "}", "[["];
-
-/// Scratch only: the program families of the commands a shell `-c` script runs, in order and each once, read as family_of reads its first one, except that the words are the shell's (compiler_use's split_shell_commands: quotes, comments, separators and `$(...)` as the shell reads them), a reserved word is no program, and a word that cannot name one (is_program) stands for none.
-pub fn script_families(argv: &[String]) -> Vec<String> {
-    if !(argv.len() > 2 && SHELLS.contains(&fleetd_infra::shell::basename(&argv[0])) && command_flag(&argv[1])) { return Vec::new(); }
-    let mut out: Vec<String> = Vec::new();
-    for tokens in crate::compiler_use::split_shell_commands(&argv[2]).unwrap_or_default() {
-        let lead = tokens.iter().take_while(|t| is_assign(t) || PREFIX.contains(&t.as_str()) || OPENS.contains(&t.as_str())).count();
-        let Some(first) = tokens.get(lead) else { continue };
-        if SETUP.contains(&first.as_str()) || NO_COMMAND.contains(&first.as_str()) || !is_program(first) { continue; }
-        let mut family = vec![first.as_str()];
-        family.extend(tokens.iter().skip(lead + 1).take(FAMILY_WORDS).map(String::as_str).take_while(|t| is_subword(t)));
-        let family = family.join(" ");
-        if !out.contains(&family) { out.push(family); }
-    }
-    out
-}
-
 /// Whether `word` can name a program: a command name or path, with no quote, mark, variable, redirect or comma, and
 /// not an option.
 pub fn is_program(word: &str) -> bool {
@@ -146,73 +128,8 @@ pub fn is_program(word: &str) -> bool {
         && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '+' | '-' | '@'))
 }
 
-pub fn wrapped_compiler_family(argv: &[String]) -> Option<String> {
-    use fleetd_infra::shell::{basename, read_local_routes, ShellReadConfig};
-    let (program, args) = argv.split_first()?;
-    let python = match basename(program) {
-        "python" | "python3" => true,
-        "sh" | "bash" | "dash" => false,
-        _ => return None,
-    };
-    let mut args = args.iter().map(String::as_str);
-    let flags = if python { "IBESsu" } else { "elux" };
-    loop {
-        let option = args.next()?.strip_prefix('-')?;
-        let prefix = option.strip_suffix('c').unwrap_or(option);
-        if option.is_empty() || !prefix.chars().all(|c| flags.contains(c)) { return None; }
-        if option.ends_with('c') { break; }
-    }
-    let script = args.next()?;
-    let cfg = ShellReadConfig::default();
-    if script.len() > cfg.max_bytes { return None; }
-    let compiler = |name: &str| matches!(name, "cargo" | "rustc" | "go" | "npm");
-    if python {
-        let mut words = literal_subprocess(script)?;
-        let program = basename(words.first()?).to_owned();
-        if !compiler(&program) { return None; }
-        words[0] = program;
-        return family_of(&words);
-    }
-    if script.contains(['$', '`']) { return None; }
-    let parsed = read_local_routes(script, cfg).ok()?;
-    if parsed.unread.is_some() || parsed.cwd_control() { return None; }
-    let mut found = None;
-    for cmd in parsed.commands.iter().filter(|cmd| compiler(cmd.program())) {
-        if cmd.origin != "top" || cmd.words.iter().any(|w| w.dynamic || w.glob || w.subst || w.text.is_empty() || w.text.contains(py_space)) { return None; }
-        let mut words = vec![cmd.program().to_owned()];
-        words.extend(cmd.args().iter().map(|w| w.text.clone()));
-        let family = family_of(&words)?;
-        if found.as_ref().is_some_and(|prev| prev != &family) { return None; }
-        found = Some(family);
-    }
-    found
-}
-
-/// One direct subprocess call with a flat, literal argv. The general shell spawn reader also
-/// reads scalar strings as shell text, which would turn `run("cargo test")` into a false hit.
-fn literal_subprocess(script: &str) -> Option<Vec<String>> {
-    let (imports, call) = script.trim().strip_prefix("import ")?.split_once([';', '\n'])?;
-    let modules: Vec<_> = imports.split(',').map(str::trim).collect();
-    if !modules.contains(&"subprocess") || !modules.iter().all(|m| matches!(*m, "subprocess" | "sys")) { return None; }
-    let call = call.trim().trim_end_matches(';').trim_end();
-    let call = match call.strip_prefix("sys.exit(") {
-        Some(inner) if modules.contains(&"sys") => inner.strip_suffix(')')?.trim(),
-        _ => call,
-    };
-    let (method, args) = call.strip_prefix("subprocess.")?.strip_suffix(')')?.split_once('(')?;
-    let (list, rest) = args.trim().strip_prefix('[')?.split_once(']')?;
-    match (method.trim_end(), rest.trim()) {
-        ("run" | "call" | "check_call" | "check_output" | "Popen", "") => (),
-        ("run", ", check=True" | ",check=True") => (),
-        _ => return None,
-    }
-    list.trim().strip_suffix(',').unwrap_or(list).split(',').map(|word| {
-        let word = word.trim();
-        let quote = word.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
-        let value = word.strip_prefix(quote)?.strip_suffix(quote)?;
-        (!value.is_empty() && !value.contains([quote, '\\']) && !value.contains(py_space)).then(|| value.to_owned())
-    }).collect()
-}
+/// One word with what varies between runs masked as `template` masks it (commits, paths, lists).
+pub(crate) fn masked_word(word: &str) -> String { word_template_in(word, None).0 }
 
 /// Codepoints accepted by Rust's `char::is_alphanumeric` (Unicode 16.0/17.0) but rejected by Python 3.14's `re` `\w`
 /// (`_` or `str.isalnum`, Unicode 16.0 `L*` / `N*`): `Other_Alphabetic` marks and symbols (nonspacing marks,
@@ -264,42 +181,23 @@ fn py_word(c: char) -> bool {
     }).is_err()
 }
 
-/// Python's str.isspace.
-fn py_space(c: char) -> bool { c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c) }
-
 /// Python's str.split().
 fn py_split(s: &str) -> Vec<&str> { s.split(py_space).filter(|w| !w.is_empty()).collect() }
 
-/// Python's str.splitlines(): \r\n is one break, and a break that ends the text opens no line.
-fn py_splitlines(s: &str) -> Vec<&str> {
-    let (mut out, mut start) = (Vec::new(), 0);
-    let mut it = s.char_indices().peekable();
-    while let Some((i, c)) = it.next() {
-        if matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}') {
-            out.push(&s[start..i]);
-            let mut end = i + c.len_utf8();
-            if c == '\r' && it.peek().is_some_and(|&(_, n)| n == '\n') { it.next(); end += 1; }
-            start = end;
-        }
-    }
-    if start < s.len() { out.push(&s[start..]); }
-    out
-}
-
 /// COMMAND_FLAG: `-c`, any short flag cluster holding `c` (`-lc`, `-Ic`), or `--command`.
-fn command_flag(w: &str) -> bool {
+pub(crate) fn command_flag(w: &str) -> bool {
     w == "--command" || w.strip_prefix('-').is_some_and(|r| r.contains('c') && r.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// ASSIGN.match: an assignment word (`A=1`).
-fn is_assign(t: &str) -> bool {
+pub(crate) fn is_assign(t: &str) -> bool {
     let mut cs = t.chars();
     if !cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') { return false; }
     cs.find(|c| !py_word(*c)) == Some('=')
 }
 
 /// SUBWORD: a subcommand word, no option, path, mark, quote, variable or redirect.
-fn is_subword(t: &str) -> bool {
+pub(crate) fn is_subword(t: &str) -> bool {
     let mut cs = t.chars();
     cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && cs.all(|c| py_word(c) || matches!(c, '.' | ':' | '@' | '+' | '-'))
 }
@@ -532,12 +430,13 @@ fn sorted(value: PyJson, base: Option<u32>) -> PyJson {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::programs::Programs;
 
     #[test]
     fn wrapped_compiler_family_uses_direct_family_only_for_scratch() {
         let shell = ["sh", "-c", "echo start; cargo test --locked"].map(String::from);
         assert_eq!(family_of(&shell).as_deref(), Some("echo start"));
-        assert_eq!(wrapped_compiler_family(&shell).as_deref(), Some("cargo test"));
+        assert_eq!(Programs::of(&shell).primary(), Some("cargo test"));
         for (argv, want) in [
             (vec!["python3", "-I", "-c", r#"import subprocess; subprocess.call(["cargo","test","--locked"])"#], "cargo test"),
             (vec!["python", "-c", "import subprocess\nsubprocess.run(['npm', 'run', 'build'], check=True)"], "npm run build"),
@@ -546,17 +445,16 @@ mod tests {
             (vec!["sh", "-c", "echo start\nexec /usr/bin/rustc main.rs"], "rustc"),
         ] {
             let args: Vec<_> = argv.iter().map(|s| s.to_string()).collect();
-            assert_eq!(wrapped_compiler_family(&args).as_deref(), Some(want), "{argv:?}");
+            assert_eq!(Programs::of(&args).primary(), Some(want), "{argv:?}");
         }
     }
 
     #[test]
     fn wrapped_compiler_family_rejects_data_and_ambiguous_commands() {
         for argv in [
-            ["cargo", "test", "--locked"], ["sh", "-nc", "cargo test"], ["python3", "script.py", "cargo test"],
             ["sh", "-c", "echo cargo test; printf 'start; go test'; # note; npm run build"],
             ["sh", "-c", "cat <<EOF\ncargo test\nEOF"], ["sh", "-c", "command -v cargo"],
-            ["sh", "-c", "echo start; cargo $action"], ["sh", "-c", "cargo test && go build"],
+            ["python3", "script.py", "cargo test"],
             ["python3", "-c", "import subprocess; print(\"subprocess.call(['cargo','test'])\")"],
             ["python3", "-c", "import subprocess; # subprocess.call(['cargo','test'])"],
             ["python3", "-c", "import subprocess; subprocess.run('cargo test')"],
@@ -564,7 +462,10 @@ mod tests {
             ["python3", "-c", "import subprocess; subprocess.run(['cargo', action])"],
             ["python3", "-c", "import subprocess; subprocess.run(['cargo','test'], executable='echo')"],
         ] {
-            assert_eq!(wrapped_compiler_family(&argv.map(String::from)), None, "{argv:?}");
+            let names = Programs::of(&argv.map(String::from)).names;
+            assert!(!names.iter().any(|n| n.starts_with("cargo") || n.starts_with("go ") || n.starts_with("npm")), "{argv:?}: {names:?}");
         }
+        // Two programs are both read, where one had to stand for the script before.
+        assert_eq!(Programs::of(&["sh", "-c", "cargo test && go build"].map(String::from)).names, ["cargo test", "go build"]);
     }
 }

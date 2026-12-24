@@ -9,7 +9,6 @@ use crate::nodedrain::{self as nd, Ports};
 use crate::wake::rest::RestRecord;
 use crate::wake::Reader;
 use fleetd_infra::duty::{Call, CliAnswer};
-use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -53,8 +52,6 @@ impl SeatsDuty {
             && hs.text(crate::waketick::BOOT_MODE).is_ok_and(|mode| mode == "auto")
     }
 }
-
-fn now() -> f64 { UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0) }
 
 /// The live system behind [`Ports`], acting as `by`.
 struct DutyPorts<'a> {
@@ -107,7 +104,7 @@ impl<'a> DutyPorts<'a> {
             // No vendor CLI is measured to hold a typed exit to its turn end, so it is stopped only between turns; the
             // next look asks again while its turn runs.
             between_turns(duty, seat).map_err(|why| format!("its turn has not ended ({why}); a vendor CLI is stopped only between turns, and the next look asks again"))?;
-            return end_seat_pane(duty, seat, record, "drain").map(|stopped| if stopped { "stopped between turns".to_owned() } else { "already stopped".to_owned() });
+            return end_seat_pane(duty, seat, record, "drain", &|| Ok(())).map(|stopped| if stopped { "stopped between turns".to_owned() } else { "already stopped".to_owned() });
         }
         let exit = crate::relaunchstop::exit_text(record, &self.settings());
         let census = self.census().clone();
@@ -133,7 +130,7 @@ fn hold_dir(hs: &DutyHostSettings<'_>) -> Result<PathBuf, String> {
 impl Ports for DutyPorts<'_> {
     fn hold(&mut self, node: &str) -> nd::NodeHold {
         match hold_dir(&self.settings()) {
-            Ok(dir) => nd::node_hold(&dir, node, now()),
+            Ok(dir) => nd::node_hold(&dir, node, crate::record::now_epoch()),
             Err(why) => nd::NodeHold::Unreadable(why),
         }
     }
@@ -166,7 +163,7 @@ impl Ports for DutyPorts<'_> {
                 recipe.insert(nd::CHECK_CARRY.into(), Value::Bool(carry));
             }
         }
-        let waiter = crate::census::seat_waiter_with_lazy_options(&crate::census::RealProc { root: self.duty.proc_root.clone() }, seat, || self.duty.walk_options());
+        let waiter = crate::census::seat_waiter_with_lazy_options(&crate::census::RealProc { root: self.duty.proc_root.clone() }, Some(&self.duty.global_dir), seat, || self.duty.walk_options());
         recipe.insert(nd::CHECK_WAITER.into(), Value::Bool(matches!(waiter, Ok(Some(_)))));
         let plan = as_kernel(&self.by, |call| seat_relaunch(self.duty, call, &[seat.to_owned(), "--dry-run".to_owned()]));
         recipe.insert("start".into(), Value::from(plan.lines.into_iter().chain(plan.notes).collect::<Vec<_>>().join(" ")));
@@ -174,7 +171,7 @@ impl Ports for DutyPorts<'_> {
     }
 
     fn mark_rest(&mut self, seat: &str, because: &str, maintenance: Value) -> Result<RestRecord, String> {
-        let at = now();
+        let at = crate::record::now_epoch();
         let mut extra = Map::new();
         extra.insert(nd::MAINTENANCE.into(), maintenance);
         let rec = crate::wake::rest::mark_with(&self.duty.global_dir, seat, because, &self.by, "owner", None, at, extra)?;
@@ -183,7 +180,7 @@ impl Ports for DutyPorts<'_> {
     }
 
     fn end_rest(&mut self, seat: &str, because: &str) -> Result<(), String> {
-        self.duty.rest_end(seat, &self.by, "owner", Some(because), now())?;
+        self.duty.rest_end(seat, &self.by, "owner", Some(because), crate::record::now_epoch())?;
         let _ = crate::notes::forget_rest(&self.duty.global_dir, seat);
         Ok(())
     }
@@ -211,7 +208,7 @@ impl Ports for DutyPorts<'_> {
         let mut failures = Vec::new();
         for check in checks {
             match check.as_str() {
-                nd::CHECK_WAITER if had(nd::CHECK_WAITER) => match crate::census::seat_waiter_with_lazy_options(&crate::census::RealProc { root: self.duty.proc_root.clone() }, seat, || self.duty.walk_options()) {
+                nd::CHECK_WAITER if had(nd::CHECK_WAITER) => match crate::census::seat_waiter_with_lazy_options(&crate::census::RealProc { root: self.duty.proc_root.clone() }, Some(&self.duty.global_dir), seat, || self.duty.walk_options()) {
                     Ok(Some(_)) => {}
                     Ok(None) => failures.push("its chat waiter is not armed (census seat_waiter)".to_owned()),
                     Err(e) => failures.push(format!("whether its chat waiter is armed is UNKNOWN ({e})")),
@@ -253,7 +250,7 @@ impl Ports for DutyPorts<'_> {
         failures
     }
 
-    fn now(&mut self) -> f64 { now() }
+    fn now(&mut self) -> f64 { crate::record::now_epoch() }
 }
 
 /// The words of one verb: the flags it takes, or a usage refusal.
@@ -400,13 +397,6 @@ mod drain_stop_tests {
         }
     }
 
-    fn thread_rchar() -> u64 {
-        let raw = std::fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
-        raw.lines()
-            .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
-            .expect("rchar line")
-    }
-
     struct DrainFixture {
         root: PathBuf,
         global: PathBuf,
@@ -430,7 +420,7 @@ mod drain_stop_tests {
             for d in [&global.join(".state"), &state.join("seats"), &proc_root.join(PID.to_string()), &proj_dir, &holds_dir] {
                 std::fs::create_dir_all(d).unwrap();
             }
-            // Write a >4 MiB transcript so any full rescan shows up clearly in thread_rchar().
+            // Write a >4 MiB transcript so any full rescan shows up clearly in this thread's read bytes.
             {
                 let mut f = std::fs::File::create(proj_dir.join(format!("{SESSION}.jsonl"))).unwrap();
                 let pad = "p".repeat(4096);
@@ -458,7 +448,7 @@ mod drain_stop_tests {
             // Active maintenance hold marker for NODE with a drain_gen far in the future.
             std::fs::write(
                 holds_dir.join(NODE),
-                format!("{} drain_gen={GEN} nightly rest [fabd node hold]\n", now() as i64 + 3600),
+                format!("{} drain_gen={GEN} nightly rest [fabd node hold]\n", crate::record::now_epoch() as i64 + 3600),
             ).unwrap();
             let mut rec = json!({
                 "v": 2,
@@ -559,7 +549,7 @@ mod drain_stop_tests {
         let mut ports = DutyPorts::new(&fx.duty, crate::waketick::SENDER);
         nd::drain(&mut ports, &fx.global, NODE, Some(GEN), "nightly rest", crate::waketick::SENDER, &cfg, false, false, Some(nd::OPENED_BY_HOLD)).unwrap();
         // Now an owner replaces the maintenance rest with their own pause.
-        crate::wake::rest::mark(&fx.global, SEAT, "owner debugging", "owner", "owner", None, now() + 1.0).unwrap();
+        crate::wake::rest::mark(&fx.global, SEAT, "owner debugging", "owner", "owner", None, crate::record::now_epoch() + 1.0).unwrap();
 
         // Step 1: must NOT type /exit through an owner's own rest (fail-closed!), and must walk census at most once.
         fx.walks.store(0, Ordering::SeqCst);
@@ -568,9 +558,9 @@ mod drain_stop_tests {
         assert!(fx.walks.load(Ordering::SeqCst) <= 1, "step() must reuse one census walk, got {}", fx.walks.load(Ordering::SeqCst));
 
         // Step 2: even when a member genuinely stays pending and retries, incremental transcript cache prevents full rescan.
-        let before = thread_rchar();
+        let before = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar");
         let _ = fx.duty.node_drains_as_kernel();
-        let read_bytes = thread_rchar().saturating_sub(before);
+        let read_bytes = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar").saturating_sub(before);
         assert!(
             read_bytes < 512 * 1024,
             "repeat pending step read {read_bytes} bytes (expected < 512 KiB, not a 4+ MiB transcript rescan)"

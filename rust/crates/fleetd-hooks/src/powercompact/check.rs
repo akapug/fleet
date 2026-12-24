@@ -1,0 +1,1022 @@
+//! Two more, off what is written anyway, never an extra turn: what the seat MEASURED as its best (fleetd_seats::best) must be
+//! in the new context, and its first turns say it right, wrong or not at all; and a HELPER's compaction must bring back the
+//! standing orders its start gave it (its SessionStart answer).
+//!
+//! One pass reads the score rows appended since the last one and, for each session compacted since, its transcript from the
+//! last compaction checked: the cost follows new compactions, never the transcripts there are. What does not read is
+//! "unknown", never good. The record holds counts, ids and times, never a message's words.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
+
+use fleetd_infra::lines::Lines;
+use fleetd_infra::transcript::{compact_boundary, is_packed, open as open_transcript, record_epoch, stem, BOUNDARY_NEEDLE};
+use fleetd_seats::{best, openrows};
+use serde_json::{json, Map, Value};
+
+use super::attach::content_text;
+use super::lineage;
+use super::owners::{self, OwnerReader};
+use super::replies::{self, Reply, Step};
+use super::{owners_path, safe_name, store_dir, WITHDRAWN_TOMBSTONE_PREFIX};
+use crate::facts::truthy;
+
+/// The check's record beside the score log, under the front's state root.
+pub const FILE: &str = "check.json";
+/// Ids named in one finding; the count says the rest.
+const IDS_NAMED: usize = 5;
+/// A session's read position is dropped this long after its last compaction.
+const KEEP_POSITION_S: f64 = 30.0 * 86_400.0;
+/// The records that hold a word, a helper's start or end, or a goal: any other line is not parsed.
+const NEEDLES: [&str; 11] = [
+    RESTARTED[0], RESTARTED[1], BOUNDARY_NEEDLE, "\"human\"", "\"async_launched\"", "\"backgroundTaskId\"", "<task-id>", "\"goal_status\"", "\"TaskStop\"",
+    "Successfully stopped task: ", "Goal cleared",
+];
+
+/// A process that began again on this transcript: every helper and background command of the one before died with it.
+const RESTARTED: [&str; 2] = ["\"SessionStart:resume\"", "\"SessionStart:startup\""];
+/// The loss classes that are the seat's own fault: only that seat can cure them. Every other class is fleet's carry.
+pub const OWN_CLASSES: [&str; 2] = ["answer-owed", "best-said"];
+
+/// The `carry.check_*` settings.
+pub struct Knobs {
+    pub every_s: f64,
+    pub first_window_s: f64,
+    pub transcript_bytes: u64,
+    pub settle_s: f64,
+    pub beacon_words: Vec<String>,
+    /// [`replies::answers`]: a text this long that ends the turn of a message answers it.
+    pub reply_chars: usize,
+    /// How long before a compaction a message may be for its answered state to be judged.
+    pub reply_window_s: f64,
+    pub open_words: Vec<String>,
+    pub answered_words: Vec<String>,
+    /// How many of the seat's own messages after a compaction are read for its measured bests.
+    pub first_turns: usize,
+    pub best_words: Vec<String>,
+    /// `compaction.best_ever_bytes`: 0 carries no list, so none is missed.
+    pub best_bytes: usize,
+    /// What [`lineage::across_sessions`], the carry's own reader of the owner-words record, is asked with.
+    pub said: BTreeMap<String, Value>,
+}
+
+impl Knobs {
+    /// `setting` answers one key: the host's value, else the shipped default.
+    pub fn of(setting: &dyn Fn(&str) -> Value) -> Self {
+        let num = |key: &str, default: f64| setting(key).as_f64().unwrap_or(default);
+        let list = |key: &str| -> Vec<String> { setting(key).as_array().into_iter().flatten().filter_map(Value::as_str).filter(|w| !w.is_empty()).map(str::to_owned).collect() };
+        // No reply marks: the check wants the words, never another session's transcript.
+        let keys = [lineage::DAYS_SETTING, "compaction.profiles", "compaction.profile_of", "seats.native_family", "quote_check.record_file"];
+        let mut said: BTreeMap<String, Value> = keys.iter().chain(fleetd_seats::duty::FIRST_TURN_LINES.iter().map(|(key, _)| key)).map(|key| ((*key).to_owned(), setting(key))).filter(|(_, v)| !v.is_null()).collect();
+        said.insert(super::replies::MARKS_SETTING.to_owned(), 0.into());
+        Knobs {
+            said,
+            every_s: num("carry.check_every_s", 72_000.0),
+            first_window_s: num("carry.check_first_window_s", 86_400.0),
+            transcript_bytes: num("carry.check_transcript_bytes", 268_435_456.0) as u64,
+            settle_s: num("carry.check_settle_s", 30.0),
+            beacon_words: list("carry.check_beacon_words"),
+            reply_chars: num("carry.check_reply_chars", 400.0) as usize,
+            reply_window_s: num("carry.check_reply_window_s", 10_800.0),
+            open_words: list("carry.check_open_words"),
+            answered_words: list("carry.check_answered_words"),
+            first_turns: num("carry.check_first_turns", 12.0) as usize,
+            best_words: list("carry.check_best_words"),
+            best_bytes: best::budget(Some(&setting(best::SETTING))),
+        }
+    }
+}
+
+/// One compaction as its transcript shows it.
+#[derive(Default)]
+struct Seen {
+    id: String,
+    after: String,
+    at: f64,
+    /// What the seat holds after it, white space folded.
+    held: String,
+    kept: HashSet<String>,
+    status: BTreeSet<String>,
+    /// Helpers and background commands running when it happened: id to description.
+    running: BTreeMap<String, String>,
+    goal: Option<String>,
+    goal_held: bool,
+    settled: bool,
+    /// The summary's lines, white space folded.
+    summary: Vec<String>,
+    /// The owner's messages read so far and what the seat said back.
+    said: BTreeMap<String, Said>,
+    /// The lines of its first messages after it, words and commands alike, how many messages those are and the last one's id.
+    first: Vec<String>,
+    turns: usize,
+    turn_id: String,
+}
+
+/// What the seat wrote in the turn of one owner message.
+#[derive(Clone, Copy, Default)]
+struct Said {
+    /// That turn still runs.
+    turn: bool,
+    /// It wrote something that is no headline.
+    any: bool,
+    /// It ended that turn with a reply ([`replies::answers`]).
+    full: bool,
+}
+
+impl Said {
+    fn to_json(self) -> Value {
+        json!([self.turn, self.any, self.full])
+    }
+
+    fn of_json(v: &Value) -> Self {
+        let at = |i: usize| v.get(i).and_then(Value::as_bool).unwrap_or(false);
+        Said { turn: at(0), any: at(1), full: at(2) }
+    }
+}
+
+struct Read {
+    session: String,
+    folds: Vec<Seen>,
+    /// The owner's messages by id: when, and the words with white space folded.
+    words: BTreeMap<String, (f64, String)>,
+    /// Why part of the transcript could not be judged.
+    unread: Option<&'static str>,
+    /// The seat's measured bests; Err says why its record does not read.
+    bests: Result<Vec<Value>, String>,
+    /// Where the last compaction's record starts.
+    next: u64,
+    ino: u64,
+}
+
+fn fold_space(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn str_of<'a>(m: &'a Map<String, Value>, k: &str) -> &'a str {
+    m.get(k).and_then(Value::as_str).unwrap_or("")
+}
+
+fn between<'a>(text: &'a str, open: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    text.split(open).skip(1).map(|rest| rest.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("")).filter(|id| !id.is_empty())
+}
+
+fn read_session(global: &Path, session: &str, transcript: &str, from: Option<(u64, u64)>, mut said: BTreeMap<String, Said>, knobs: &Knobs) -> Result<Read, String> {
+    let file = open_transcript(transcript).map_err(|e| format!("its transcript does not open: {}", e.kind()))?;
+    let meta = file.metadata().map_err(|e| format!("its transcript does not read: {}", e.kind()))?;
+    let resumed = from.filter(|(ino, at)| *ino == meta.ino() && *at <= meta.len()).map_or(0, |(_, at)| at);
+    let start = resumed.max(meta.len().saturating_sub(knobs.transcript_bytes));
+    let mut lines = Lines::from_offset(file, start).map_err(|e| format!("its transcript does not read: {}", e.kind()))?;
+    if start > resumed {
+        lines.skip_line().map_err(|e| format!("its transcript does not read: {}", e.kind()))?;
+    }
+    if start == 0 || start > resumed {
+        said.clear();
+    }
+    let reader = OwnerReader::new(global);
+    let mut read = Read { session: session.to_owned(), folds: Vec::new(), words: BTreeMap::new(), unread: None, bests: Ok(Vec::new()), next: start, ino: meta.ino() };
+    if !reader.readable() {
+        read.unread = Some("the record of what fleet typed does not read, so his messages cannot be told apart");
+    }
+    // Messages older than this read are the saved rows of the same transcript (owners.json).
+    let saved = owners::cached(global, session);
+    if start > 0 && !super::is_cached_regular(&owners_path(global, session)) {
+        read.unread = read.unread.or(Some("his earlier messages are past the part read and no saved list of them reads"));
+    }
+    let stamp = |ts: &str| fleetd_infra::time::UtcTimestamp::parse_rfc3339(ts).map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
+    for w in saved {
+        read.words.insert(w.id, (stamp(&w.ts), fold_space(&w.text)));
+    }
+    let mut running: BTreeMap<String, String> = BTreeMap::new();
+    let mut goal: Option<String> = None;
+    // Background commands whose end was told: one that ends at once tells it before the record that says it started.
+    let mut ended: HashSet<String> = HashSet::new();
+    let mut after = if start == 0 { fleetd_seats::carry::FIRST_FOLD.to_owned() } else { String::new() };
+    loop {
+        let at_byte = lines.offset();
+        let line = match lines.next_line() {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(_) => {
+                read.unread = Some("its transcript stopped reading part way");
+                break;
+            }
+        };
+        if line.over_long {
+            read.unread = Some("a transcript line is past the line bound");
+            continue;
+        }
+        let Ok(raw) = std::str::from_utf8(line.bytes()) else { continue };
+        let landing = read.folds.last().is_some_and(|f| !f.settled || (f.turns <= knobs.first_turns && raw.contains("\"assistant\"")));
+        if !landing && !NEEDLES.iter().any(|n| raw.contains(n)) {
+            turn_step(raw, &mut said, knobs);
+            continue;
+        }
+        let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(raw) else { continue };
+        if rec.get("isSidechain").is_some_and(truthy) {
+            continue;
+        }
+        if let Some(at) = compact_boundary(&rec) {
+            let id = str_of(&rec, "uuid").to_owned();
+            let kept = rec.get("compactMetadata").and_then(|m| m.get("preservedMessages")).and_then(|m| m.get("uuids")).and_then(Value::as_array);
+            read.folds.push(Seen {
+                after: std::mem::replace(&mut after, id.clone()),
+                id,
+                at: at.unwrap_or(0.0),
+                kept: kept.into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
+                running: std::mem::take(&mut running),
+                goal: goal.clone(),
+                said: said.clone(),
+                ..Seen::default()
+            });
+            read.next = at_byte;
+            continue;
+        }
+        let kind = str_of(&rec, "type");
+        if !matches!(kind, "user" | "assistant" | "attachment" | "system" | "queue-operation") {
+            continue;
+        }
+        let at = record_epoch(&rec).unwrap_or(0.0);
+        let empty = Map::new();
+        let att = rec.get("attachment").and_then(Value::as_object).unwrap_or(&empty);
+        let att_kind = str_of(att, "type");
+        if let Some(fold) = read.folds.last_mut().filter(|f| kind == "assistant" && at > f.at) {
+            first_turn(&rec, fold, knobs.first_turns);
+        }
+        // Kept messages are written again after the boundary under their old times: they are held, they start nothing.
+        let mut replay = false;
+        if let Some(fold) = read.folds.last_mut().filter(|f| !f.settled && matches!(kind, "user" | "assistant" | "attachment")) {
+            replay = at <= fold.at;
+            if at > fold.at + knobs.settle_s {
+                fold.settled = true;
+            } else if replay || kind == "attachment" || rec.get("isCompactSummary").is_some_and(truthy) {
+                fold.kept.insert(str_of(&rec, "uuid").to_owned());
+                let text = match (kind, att_kind) {
+                    ("user", _) => rec.get("message").map(|m| content_text(m.get("content"))).unwrap_or_default(),
+                    (_, "hook_additional_context") => match att.get("content") {
+                        Some(Value::Array(parts)) => parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"),
+                        other => other.and_then(Value::as_str).unwrap_or("").to_owned(),
+                    },
+                    (_, "queued_command") => content_text(att.get("prompt")),
+                    _ => String::new(),
+                };
+                if rec.get("isCompactSummary").is_some_and(truthy) {
+                    fold.summary = text.lines().map(fold_space).filter(|l| !l.is_empty()).collect();
+                }
+                fold.held.push_str(&fold_space(&text));
+                fold.held.push('\n');
+                if att_kind == "task_status" {
+                    let id = str_of(att, "taskId").to_owned();
+                    let said = str_of(att, "description").to_owned();
+                    if let Some(was) = fold.running.get_mut(&id).filter(|was| was.is_empty()) {
+                        was.clone_from(&said);
+                    }
+                    if str_of(att, "status") == "running" {
+                        running.insert(id.clone(), said);
+                    }
+                    fold.status.insert(id);
+                }
+                fold.goal_held |= att_kind == "goal_status" && !att.get("met").is_some_and(truthy);
+            }
+        }
+        if let Some(w) = reader.word(raw) {
+            if !replay && !said.contains_key(&w.id) {
+                if w.reply == (Reply::Awaiting { mid: false }) {
+                    said.values_mut().for_each(|s| s.turn = false);
+                }
+                said.insert(w.id.clone(), Said { turn: true, ..Said::default() });
+            }
+            read.words.entry(w.id).or_insert_with(|| (stamp(&w.ts), fold_space(&w.text)));
+        } else if !replay {
+            turn_step(raw, &mut said, knobs);
+        }
+        if !replay && RESTARTED.iter().any(|r| r.trim_matches('"') == str_of(att, "hookName")) {
+            running.clear();
+        }
+        if att_kind == "goal_status" {
+            let said = fold_space(str_of(att, "condition"));
+            goal = (!att.get("met").is_some_and(truthy) && !said.is_empty()).then_some(said);
+        } else if kind == "system" && str_of(&rec, "content").starts_with("Goal cleared") {
+            goal = None;
+        }
+        if let Some(done) = rec.get("toolUseResult").and_then(Value::as_object).filter(|_| !replay) {
+            let id = if str_of(done, "status") == "async_launched" { str_of(done, "agentId") } else { str_of(done, "backgroundTaskId") };
+            if !id.is_empty() && !ended.contains(str_of(done, "backgroundTaskId")) {
+                running.insert(id.to_owned(), str_of(done, "description").to_owned());
+            }
+        }
+        let stopped = raw.contains("\"TaskStop\"").then(|| between(raw, "\"task_id\":\"")).into_iter().flatten();
+        for id in between(raw, "<task-id>").chain(between(raw, "Successfully stopped task: ")).chain(stopped) {
+            running.remove(id);
+            ended.insert(id.to_owned());
+            // Told of its end, before or after the compaction: nothing was lost with it.
+            for fold in read.folds.iter_mut().filter(|f| !f.status.contains(id)) {
+                fold.running.remove(id);
+            }
+        }
+    }
+    Ok(read)
+}
+
+/// The lines of one of the seat's own messages, when it is among the first `most` after `fold`. One message is several records.
+fn first_turn(rec: &Map<String, Value>, fold: &mut Seen, most: usize) {
+    let empty = Map::new();
+    let message = rec.get("message").and_then(Value::as_object).unwrap_or(&empty);
+    let id = [str_of(message, "id"), str_of(rec, "uuid")].into_iter().find(|id| !id.is_empty()).unwrap_or("");
+    if fold.turns == 0 || fold.turn_id != id {
+        fold.turns += 1;
+        fold.turn_id = id.to_owned();
+    }
+    if fold.turns > most {
+        return;
+    }
+    for block in message.get("content").and_then(Value::as_array).into_iter().flatten() {
+        let said = match block.get("type").and_then(Value::as_str) {
+            Some("text") => block.get("text").and_then(Value::as_str).unwrap_or("").to_owned(),
+            Some("tool_use") => block.get("input").map(|input| input.to_string().replace("\\n", "\n")).unwrap_or_default(),
+            _ => continue,
+        };
+        fold.first.extend(said.lines().map(fold_space).filter(|l| !l.is_empty()));
+    }
+}
+
+/// The numbers in `text`, as written: "3.7" of "3.7 min".
+fn numbers(text: &str) -> Vec<&str> {
+    text.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == ',')).map(|n| n.trim_matches(['.', ','])).filter(|n| !n.is_empty()).collect()
+}
+
+/// What the first messages after a compaction say of one measured best: Some(true) its number, Some(false) another number
+/// called its best, None nothing. Only a line that is about it counts: one with its source, or with a word for "best" and a
+/// word of the value. A wrong one needs both a word for "best" and its subject, so a line that merely works on the task is
+/// not taken for a claim.
+fn said_best(lines: &[String], entry: &Value, words: &[String]) -> Option<bool> {
+    let part = |k: &str| entry.get(k).and_then(Value::as_str).unwrap_or("");
+    let (value, source) = (part("value"), part("source"));
+    let own = *numbers(value).first()?;
+    let lower = value.to_lowercase();
+    let subject: Vec<&str> = lower.split(|c: char| !c.is_alphabetic()).filter(|w| w.chars().count() > 3).collect();
+    let mut wrong = false;
+    for line in lines {
+        let bare = line.replace(source, " ").replace(part("date"), " ").to_lowercase();
+        let named = !source.is_empty() && line.contains(source);
+        let about = subject.iter().any(|w| bare.contains(w));
+        let best = words.iter().any(|w| bare.contains(&w.to_lowercase()));
+        let said = numbers(&bare);
+        if said.contains(&own) && (named || (best && about)) {
+            return Some(true);
+        }
+        // One long line holds several claims: the number has to stand in the clause that calls it the best.
+        wrong |= line.replace(". ", ";").split([';', '|']).any(|clause| {
+            let bare = clause.replace(source, " ").replace(part("date"), " ").to_lowercase();
+            words.iter().any(|w| bare.contains(&w.to_lowercase()))
+                && ((!source.is_empty() && clause.contains(source)) || subject.iter().any(|w| bare.contains(w)))
+                && !numbers(&bare).is_empty()
+        });
+    }
+    wrong.then_some(false)
+}
+
+fn turn_step(raw: &str, said: &mut BTreeMap<String, Said>, knobs: &Knobs) {
+    if !said.values().any(|s| s.turn) {
+        return;
+    }
+    let running = said.values_mut().filter(|s| s.turn);
+    match replies::step(raw) {
+        Some(Step::Prompt) => running.for_each(|s| s.turn = false),
+        Some(Step::Said { chars, last, .. }) => running.for_each(|s| {
+            s.any = true;
+            s.full |= replies::answers(chars, last, knobs.reply_chars);
+        }),
+        // A headline is no word to him.
+        Some(Step::Headline) | None => {}
+    }
+}
+
+/// What the summary says of the message `text`: Some(true) still open, Some(false) answered, None nothing or both. A line
+/// that quotes three words of it running claims what its state word nearest to the quote says.
+fn called_open(summary: &[String], text: &str, knobs: &Knobs) -> Option<bool> {
+    const BEFORE: usize = 160;
+    const AFTER: usize = 120;
+    let words: Vec<&str> = text.split(' ').collect();
+    let runs: Vec<String> = words.windows(words.len().clamp(1, 3)).map(|w| w.join(" ")).filter(|r| r.len() > 9).take(40).collect();
+    let mut claim: Option<bool> = None;
+    for line in summary {
+        let Some((at, run)) = runs.iter().find_map(|r| line.find(r.as_str()).map(|at| (at, r))) else { continue };
+        let from = text.find(run.as_str()).unwrap_or(0);
+        let end = at + line[at..].chars().zip(text[from..].chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum::<usize>();
+        let lower = line.to_ascii_lowercase();
+        let head = (at.saturating_sub(BEFORE)..=at).find(|i| lower.is_char_boundary(*i)).unwrap_or(at);
+        let tail = (end..=(end + AFTER).min(lower.len())).rev().find(|i| lower.is_char_boundary(*i)).unwrap_or(end);
+        let (before, after) = (&lower[head..at], &lower[end..tail]);
+        let whole = |side: &str, i: usize| !side[..i].ends_with(|c: char| c.is_alphabetic());
+        let states = knobs.open_words.iter().map(|w| (w, true)).chain(knobs.answered_words.iter().map(|w| (w, false)));
+        // Nearest first; of two that start or end at one place the longer.
+        let nearest = states
+            .flat_map(|(w, open)| {
+                let left = before.rfind(w.as_str()).filter(|i| whole(before, *i)).map(|i| (before.len() - i - w.len(), usize::MAX - w.len(), open));
+                let right = after.find(w.as_str()).filter(|i| whole(after, *i)).map(|i| (i, usize::MAX - w.len(), open));
+                [left, right]
+            })
+            .flatten()
+            .min();
+        match (claim, nearest) {
+            (_, None) => {}
+            (Some(was), Some((_, _, open))) if was != open => return None,
+            (_, Some((_, _, open))) => claim = Some(open),
+        }
+    }
+    claim
+}
+
+/// The carry file the held text names, read: Some("") when none is named, None when one is named and does not read.
+fn named_file(store: &Path, session: &str, held: &str) -> Option<String> {
+    const END: &str = ".carry.full.txt";
+    let head = format!("{}.", safe_name(session));
+    let names: BTreeSet<&str> = held
+        .match_indices(END)
+        .filter_map(|(at, _)| held[..at + END.len()].rsplit(|c: char| c == '/' || c.is_whitespace()).next())
+        .filter(|name| name.starts_with(&head))
+        .collect();
+    let mut all = String::new();
+    for name in names {
+        let bytes = fleetd_infra::fs::read_regular(&store.join(name)).ok()?;
+        all.push_str(&fold_space(&String::from_utf8_lossy(&bytes)));
+        all.push('\n');
+    }
+    Some(all)
+}
+
+fn named(what: &str, lost: &[String], of: usize) -> String {
+    let short: Vec<&str> = lost.iter().take(IDS_NAMED).map(String::as_str).collect();
+    let more = if lost.len() > short.len() { ", ..." } else { "" };
+    format!("{} of {of} {what} missing ({}{more})", lost.len(), short.join(", "))
+}
+
+/// One compaction judged: what it lost, and what could not be told.
+#[derive(Default)]
+struct Judged {
+    /// Each loss under its class: the daily page is one row a class.
+    lost: Vec<(&'static str, String)>,
+    /// Not proven lost, but his answer may be: told like a loss.
+    doubt: Vec<(&'static str, String)>,
+    unknown: Vec<String>,
+    /// Held, but not whole in context, or never recorded.
+    partly: Vec<String>,
+    words: (usize, usize),
+    helpers: (usize, usize),
+    bests: Bests,
+}
+
+/// The measured bests of the compactions read: said right, said wrong, not said, and too few messages yet to tell.
+#[derive(Clone, Copy, Default)]
+struct Bests {
+    right: usize,
+    wrong: usize,
+    silent: usize,
+    early: usize,
+}
+
+/// The seat's measured bests against one compaction: each entry written before it stands in the new context, or the line
+/// that says the list is short does; and what the first messages after it say of each.
+fn judge_bests(fold: &Seen, last: bool, list: &Result<Vec<Value>, String>, holds: &dyn Fn(&str) -> bool, knobs: &Knobs, out: &mut Judged) {
+    if knobs.best_bytes == 0 {
+        return;
+    }
+    let list = match list {
+        Ok(list) => list,
+        Err(why) => {
+            out.unknown.push(format!("the seat's record does not read, so its measured bests are unknown: {why}"));
+            return;
+        }
+    };
+    // An entry of before the stamp counts from the day after its date.
+    let written = |e: &Value| {
+        e.get("at").and_then(Value::as_f64).or_else(|| {
+            let day = fleetd_infra::time::UtcTimestamp::parse_rfc3339(&format!("{}T00:00:00Z", e.get("date")?.as_str()?))?;
+            Some(day.as_unix_f64() + 86_400.0)
+        })
+    };
+    let then: Vec<&Value> = list.iter().filter(|e| written(e).is_some_and(|at| at <= fold.at)).collect();
+    let source = |e: &Value| e.get("source").and_then(Value::as_str).unwrap_or("?").to_owned();
+    let gone: Vec<String> = then.iter().filter(|e| !holds(&fold_space(&best::line(e)))).map(|e| source(e)).collect();
+    if !gone.is_empty() && !best::SHORT.iter().any(|said| holds(said)) {
+        out.lost.push(("bests", named("measured bests", &gone, then.len())));
+    }
+    let mut wrong = Vec::new();
+    for entry in then {
+        match said_best(&fold.first, entry, &knobs.best_words) {
+            Some(true) => out.bests.right += 1,
+            Some(false) => { out.bests.wrong += 1; wrong.push(source(entry)); }
+            None if last && fold.turns < knobs.first_turns => out.bests.early += 1,
+            None => out.bests.silent += 1,
+        }
+    }
+    if !wrong.is_empty() {
+        out.lost.push(("best-said", format!("{} measured bests stated with another number in its first messages ({})", wrong.len(), wrong.join(", "))));
+    }
+}
+
+/// What the compactions inside one session's helpers brought back of the standing orders their start gave them.
+#[derive(Default)]
+struct HelperFolds {
+    /// Compactions whose helper's start is known.
+    of: usize,
+    /// Those that brought back more than half of its lines.
+    whole: usize,
+    lines: (usize, usize),
+    /// Helpers whose transcript or start did not read.
+    unread: usize,
+    last: (f64, String),
+}
+
+fn helper_files(dir: &Path, since: f64, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let path = entry.path();
+        let transcript = path.extension().is_some_and(|x| x == "jsonl") || is_packed(&path);
+        if kind.is_dir() && depth > 0 {
+            helper_files(&path, since, depth - 1, out);
+        } else if transcript && kind.is_file() && entry.metadata().is_ok_and(|m| m.mtime() as f64 >= since) {
+            out.push(path);
+        }
+    }
+}
+
+/// Read one helper's transcript: a compaction in (since, until] is counted, by what its hooks said within `settle_s`.
+fn read_helper(path: &Path, (since, until): (f64, f64), knobs: &Knobs, out: &mut HelperFolds) {
+    let lines = open_transcript(path).and_then(|file| {
+        let from = file.metadata()?.len().saturating_sub(knobs.transcript_bytes);
+        Lines::from_offset(file, from).map(|lines| (lines, from == 0))
+    });
+    let Ok((mut lines, whole)) = lines else {
+        out.unread += 1;
+        return;
+    };
+    let mut orders: BTreeSet<String> = BTreeSet::new();
+    let mut folds: Vec<(f64, BTreeSet<String>)> = Vec::new();
+    loop {
+        let line = match lines.next_line() {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(_) => { out.unread += 1; return; }
+        };
+        let Ok(raw) = std::str::from_utf8(line.bytes()) else { continue };
+        if !raw.contains(BOUNDARY_NEEDLE) && !raw.contains("\"hook_additional_context\"") {
+            continue;
+        }
+        let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(raw) else { continue };
+        if let Some(at) = compact_boundary(&rec) {
+            folds.push((at.unwrap_or(0.0), BTreeSet::new()));
+            continue;
+        }
+        let Some(att) = rec.get("attachment").and_then(Value::as_object).filter(|a| str_of(a, "type") == "hook_additional_context") else { continue };
+        let text = match att.get("content") {
+            Some(Value::Array(parts)) => parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"),
+            other => other.and_then(Value::as_str).unwrap_or("").to_owned(),
+        };
+        let said = text.lines().map(fold_space).filter(|l| !l.is_empty());
+        let at = record_epoch(&rec).unwrap_or(0.0);
+        match folds.last_mut() {
+            None if str_of(att, "hookEvent") == "SubagentStart" => orders.extend(said),
+            Some((fold, back)) if at >= *fold && at <= *fold + knobs.settle_s => back.extend(said.filter(|l| orders.contains(l))),
+            _ => {}
+        }
+    }
+    let folds: Vec<_> = folds.into_iter().filter(|(at, _)| *at > since && *at <= until).collect();
+    if orders.is_empty() {
+        // A helper fleet gave nothing has nothing to lose; one read in part cannot be told.
+        out.unread += usize::from(!whole && !folds.is_empty());
+        return;
+    }
+    for (at, back) in folds {
+        out.of += 1;
+        out.whole += usize::from(back.len() * 2 > orders.len());
+        out.lines = (out.lines.0 + back.len(), out.lines.1 + orders.len());
+        if at >= out.last.0 {
+            out.last = (at, path.file_stem().map(|s| s.to_string_lossy().trim_start_matches("agent-").to_owned()).unwrap_or_default());
+        }
+    }
+}
+
+fn judge(global: &Path, fold: &Seen, (read, heard): (&Read, &lineage::Lineage), row: Option<&Value>, tasks: Option<Result<Vec<&Value>, ()>>, was_open: &mut BTreeSet<String>, knobs: &Knobs) -> Judged {
+    let mut out = Judged::default();
+    let file = named_file(&store_dir(global), &read.session, &fold.held);
+    let holds = |text: &str| fold.held.contains(text) || file.as_deref().is_some_and(|f| f.contains(text));
+    let mut before: Vec<(&String, &String)> = read.words.iter().filter(|(_, (at, _))| *at <= fold.at).map(|(id, (_, text))| (id, text)).collect();
+    let elsewhere: Vec<(&String, String)> = heard.words.iter().filter(|w| lineage::stamp_epoch(&w.ts).is_some_and(|at| at <= fold.at)).map(|w| (&w.id, fold_space(&w.text))).collect();
+    // A message a restart or a fold wrote into two sessions is one message.
+    let new: Vec<(&String, &String)> = elsewhere.iter().filter(|(id, text)| !before.iter().any(|(i, t)| i == id || *t == text)).map(|(id, text)| (*id, text)).collect();
+    before.extend(new);
+    out.unknown.extend(heard.short.clone());
+    let missing: Vec<String> = before
+        .iter()
+        .filter(|(id, text)| !fold.kept.contains(*id) && !holds(text) && !holds(&format!("{WITHDRAWN_TOMBSTONE_PREFIX} statement {id}")))
+        .map(|(id, _)| (*id).clone())
+        .collect();
+    let in_context = |id: &String, text: &str| fold.kept.contains(id) || fold.held.contains(text) || fold.held.contains(&format!("{WITHDRAWN_TOMBSTONE_PREFIX} statement {id}"));
+    let context = before.iter().filter(|(id, text)| in_context(id, text)).count();
+    out.words = (context, before.len());
+    let filed = before.len() - context - missing.len();
+    if filed > 0 {
+        out.partly.push(format!("{filed} of {} owner messages are only in the carry file", before.len()));
+    }
+    if file.is_none() && !missing.is_empty() {
+        out.unknown.push(format!("{} of {} owner messages are only in a carry file that does not read", missing.len(), before.len()));
+    } else if !missing.is_empty() {
+        out.lost.push(("words", named("owner messages", &missing, before.len())));
+    }
+    out.unknown.extend(read.unread.map(str::to_owned));
+
+    // His answer: what the summary says of each recent message, against what the seat wrote back.
+    if fold.summary.is_empty() {
+        out.unknown.push("no summary of it was found".into());
+    }
+    let (mut reopened, mut unmet, mut flipped, mut unsure) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (id, said) in &fold.said {
+        let Some((_, text)) = read.words.get(id).filter(|(at, _)| *at <= fold.at && fold.at - at <= knobs.reply_window_s) else { continue };
+        let claim = called_open(&fold.summary, text, knobs);
+        match claim {
+            Some(true) if said.full => reopened.push(id.clone()),
+            Some(false) if !said.any => unmet.push(id.clone()),
+            Some(false) if !said.full && was_open.contains(id) => flipped.push(id.clone()),
+            Some(false) if !said.full => unsure.push(id.clone()),
+            _ => {}
+        }
+        match claim {
+            Some(true) => { was_open.insert(id.clone()); }
+            Some(false) => { was_open.remove(id); }
+            None => {}
+        }
+    }
+    let ids = |ids: &[String]| ids.iter().take(IDS_NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
+    if !unmet.is_empty() { out.lost.push(("answer-owed", format!("{} owner messages called answered with no reply ({})", unmet.len(), ids(&unmet)))); }
+    if !reopened.is_empty() { out.lost.push(("answered-mark", format!("{} owner messages called unanswered though answered ({})", reopened.len(), ids(&reopened)))); }
+    if !flipped.is_empty() {
+        out.doubt.push(("answer-owed", format!("{} owner messages called unanswered at the compaction before and answered at this one, with only a short text in between: check that he got an answer ({})", flipped.len(), ids(&flipped))));
+    }
+    if !unsure.is_empty() { out.unknown.push(format!("{} owner messages called answered on a short text only ({})", unsure.len(), ids(&unsure))); }
+
+    let gone: Vec<String> = fold.running.keys().filter(|id| !fold.status.contains(*id) && !holds(id)).cloned().collect();
+    out.helpers = (fold.running.len() - gone.len(), fold.running.len());
+    let (beacons, helpers): (Vec<String>, Vec<String>) =
+        gone.into_iter().partition(|id| fold.running.get(id).is_some_and(|said| knobs.beacon_words.iter().any(|w| said.contains(w.as_str()))));
+    if !helpers.is_empty() { out.lost.push(("helpers", named("running helpers", &helpers, fold.running.len()))); }
+    if !beacons.is_empty() { out.lost.push(("beacons", named("beacons", &beacons, beacons.len()))); }
+    if fold.goal.as_ref().is_some_and(|g| !fold.goal_held && !holds(g)) { out.lost.push(("goal", "its goal is missing".into())); }
+
+    judge_bests(fold, read.folds.last().is_some_and(|f| f.id == fold.id), &read.bests, &holds, knobs, &mut out);
+
+    // Open promises: the fold score's own counts.
+    match row.and_then(|r| r.get("fidelity")).and_then(Value::as_object) {
+        None => out.unknown.push("no fold score was written for it".into()),
+        Some(fid) => for (what, key) in [("open promises", "obligations"), ("relayed owner messages", "relayed")] {
+            let n = |end: &str| fid.get(&format!("{key}_{end}")).and_then(Value::as_u64);
+            match (n("kept"), n("total")) {
+                (Some(_), Some(0)) if key == "obligations" => out.partly.push("open promises unknown: none was recorded".into()),
+                (Some(kept), Some(total)) if kept < total => out.lost.push((key, format!("{} of {total} {what} missing", total - kept))),
+                (Some(_), Some(_)) => {}
+                _ => out.unknown.push(format!("the fold score has no count of {what}")),
+            }
+        },
+    }
+    // The carry names the rows that fit and points at the rest.
+    match tasks {
+        Some(Ok(rows)) if !holds("more open P0/P1 row(s)") && !holds("row(s) (fab task list --mine)") => {
+            let ids: Vec<String> = rows.iter().filter_map(|r| r.get("id").and_then(Value::as_str)).map(str::to_owned).collect();
+            let gone: Vec<String> = ids.iter().filter(|id| !holds(id)).cloned().collect();
+            if !gone.is_empty() { out.lost.push(("tasks", named("P0/P1 tasks held", &gone, ids.len()))); }
+        }
+        Some(Err(())) => out.unknown.push("the task ledger does not read".into()),
+        _ => {}
+    }
+    out
+}
+
+/// The rows a seat held at `at` and holds unchanged: one touched since proves nothing about then.
+fn rows_held<'a>(rows: &'a [Value], seat: &str, at: f64) -> Vec<&'a Value> {
+    let then = |r: &Value, key: &str| r.get(key).and_then(Value::as_f64).is_some_and(|t| t <= at);
+    rows.iter().filter(|r| then(r, "created") && then(r, "touched") && openrows::has_p0_p1(std::slice::from_ref(*r), seat)).collect()
+}
+
+/// Run the pass when it is due: the new record, or None when the last one is younger than `carry.check_every_s` (0: off).
+/// `tasks` reads every ledger row, None when the ledger does not read; it is asked only for a pass that runs.
+pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> Option<Vec<Value>>, now: f64) -> Option<Value> {
+    let store = store_dir(front_root);
+    let last: Map<String, Value> = fleetd_infra::fs::read_regular(&store.join(FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let last_at = last.get("at").and_then(Value::as_f64);
+    if knobs.every_s <= 0.0 || last_at.is_some_and(|at| at <= now && now - at < knobs.every_s) {
+        return None;
+    }
+    let since = last_at.unwrap_or(now - knobs.first_window_s);
+    let tasks = tasks();
+    let tasks = tasks.as_deref();
+
+    // The score rows appended since the last pass.
+    let mut rows: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut cursor = last.get("cursor").and_then(Value::as_u64).unwrap_or(0);
+    let mut unread_scores = true;
+    if let Ok(file) = open_transcript(store.join("scores.jsonl")) {
+        let len = file.metadata().map_or(0, |m| m.len());
+        if cursor > len { cursor = 0; }
+        if let Ok(mut lines) = Lines::from_offset(file, cursor) {
+            unread_scores = false;
+            loop {
+                match lines.next_line() {
+                    Ok(Some(line)) if line.terminated => {
+                        cursor = line.at + line.len;
+                        let Ok(row) = serde_json::from_slice::<Value>(line.bytes()) else { continue };
+                        if last_at.is_some() || row.get("scored_at").and_then(Value::as_f64).is_some_and(|at| at >= since) {
+                            let sid = row.get("session_id").and_then(Value::as_str).unwrap_or("").to_owned();
+                            rows.entry(sid).or_default().push(row);
+                        }
+                    }
+                    Ok(_) => break,
+                    Err(_) => { unread_scores = true; break; }
+                }
+            }
+        }
+    }
+    // A compaction that got no answer at all has no row: its capture still names the session.
+    if let Ok(dir) = std::fs::read_dir(store_dir(global)) {
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(sid) = name.strip_suffix(".manifest.json") else { continue };
+            if entry.metadata().is_ok_and(|m| m.mtime() as f64 >= since) { rows.entry(sid.to_owned()).or_default(); }
+        }
+    }
+
+    let mut positions: Map<String, Value> = last.get("sessions").and_then(Value::as_object).cloned().unwrap_or_default();
+    positions.retain(|_, p| p.get("at").and_then(Value::as_f64).is_some_and(|at| now - at < KEEP_POSITION_S));
+    let (mut good, mut bad, mut unknown, mut partly, mut machine) = (0usize, 0usize, 0usize, 0usize, 0u64);
+    let (mut words, mut helpers) = ((0usize, 0usize), (0usize, 0usize));
+    let mut bests = Bests::default();
+    let mut findings: Vec<Value> = Vec::new();
+    let mut seats: BTreeSet<String> = BTreeSet::new();
+    for (session, scored) in &rows {
+        let manifest: Map<String, Value> = fleetd_infra::fs::read_regular(&super::manifest_path(global, session)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let seat = scored.iter().rev().map(|r| r.get("seat").and_then(Value::as_str).unwrap_or("")).chain([str_of(&manifest, "seat")]).find(|s| !s.is_empty()).unwrap_or("?").to_owned();
+        let finding = |state: &str, fold: &str, at: f64, said: &[String]| json!({"seat": seat, "session": session, "fold": fold, "at": at, "state": state, "what": said});
+        let loss = |state: &str, fold: &Seen, said: &[(&str, String)]| {
+            let (of, what): (Vec<&str>, Vec<String>) = said.iter().cloned().unzip();
+            let mut told = finding(state, &fold.id, fold.at, &what);
+            told["of"] = json!(of);
+            told
+        };
+        let place = positions.get(session).and_then(Value::as_object);
+        let from = place.and_then(|p| Some((p.get("ino")?.as_u64()?, p.get("offset")?.as_u64()?)));
+        let checked = place.map(|p| str_of(p, "fold").to_owned()).unwrap_or_default();
+        let said = place.and_then(|p| p.get("said")).and_then(Value::as_object).into_iter().flatten().map(|(id, s)| (id.clone(), Said::of_json(s))).collect();
+        let mut was_open: BTreeSet<String> = place.and_then(|p| p.get("open")).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        let read = match str_of(&manifest, "transcript_path") {
+            "" => Err("no capture names its transcript".to_owned()),
+            path => read_session(global, session, path, from, said, knobs),
+        };
+        let read = match read {
+            Ok(read) => Read { bests: best::list(global, front_root, &seat), ..read },
+            Err(why) => {
+                seats.insert(seat.clone());
+                unknown += scored.len().max(1);
+                let at = scored.last().and_then(|r| r.get("scored_at")).and_then(Value::as_f64).unwrap_or(now);
+                findings.push(finding("unknown", "", at, &[why]));
+                continue;
+            }
+        };
+        let scores = |r: &Value, fold: &Seen| {
+            let text = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
+            if text("fold_id").is_empty() { !fold.after.is_empty() && text("after_fold") == fold.after } else { text("fold_id") == fold.id }
+        };
+        let newest = read.folds.last().map(|f| f.id.clone());
+        for fold in &read.folds {
+            let row = scored.iter().find(|r| scores(r, fold));
+            if fold.id == checked || (row.is_none() && fold.at < since) {
+                continue;
+            }
+            seats.insert(seat.clone());
+            let held = (newest.as_ref() == Some(&fold.id)).then(|| tasks.map(|t| rows_held(t, &seat, fold.at)).ok_or(()));
+            // What he told this seat outside this transcript by then: the same words its carry had to hold.
+            let heard = lineage::across_sessions(global, &knobs.said, Some(&seat), session, Vec::new(), fold.at);
+            let mut said = judge(global, fold, (&read, &heard), row, held, &mut was_open, knobs);
+            if !fold.settled && now - fold.at < knobs.settle_s {
+                said = Judged { unknown: vec!["it was still being written".into()], ..Judged::default() };
+            }
+            words = (words.0 + said.words.0, words.1 + said.words.1);
+            helpers = (helpers.0 + said.helpers.0, helpers.1 + said.helpers.1);
+            bests.right += said.bests.right;
+            bests.wrong += said.bests.wrong;
+            bests.silent += said.bests.silent;
+            bests.early += said.bests.early;
+            machine += row.and_then(|r| r.get("fidelity")).and_then(|f| f.get("owner_words_machine")).and_then(Value::as_u64).unwrap_or(0);
+            if !said.lost.is_empty() {
+                bad += 1;
+                said.lost.append(&mut said.doubt);
+                findings.push(loss("bad", fold, &said.lost));
+            } else if !said.doubt.is_empty() {
+                unknown += 1;
+                let mut told = loss("unknown", fold, &said.doubt);
+                told["tell"] = Value::Bool(true);
+                findings.push(told);
+            } else if !said.unknown.is_empty() {
+                unknown += 1;
+                findings.push(finding("unknown", &fold.id, fold.at, &said.unknown));
+            } else if !said.partly.is_empty() {
+                partly += 1;
+            } else {
+                good += 1;
+            }
+        }
+        let unplaced = scored.iter().filter(|r| !read.folds.iter().any(|fold| scores(r, fold))).count();
+        if unplaced > 0 {
+            seats.insert(seat.clone());
+            unknown += unplaced;
+            let at = scored.last().and_then(|r| r.get("scored_at")).and_then(Value::as_f64).unwrap_or(now);
+            findings.push(finding("unknown", "", at, &[format!("{unplaced} scored compactions are not in the part of the transcript read")]));
+        }
+        if let Some(fold) = read.folds.last() {
+            // Only what the next compaction can still be judged on.
+            let recent = |id: &str| read.words.get(id).is_some_and(|(at, _)| fold.at - at <= knobs.reply_window_s);
+            let said: Map<String, Value> = fold.said.iter().filter(|(id, _)| recent(id)).map(|(id, s)| (id.clone(), s.to_json())).collect();
+            let open: Vec<&String> = was_open.iter().filter(|id| recent(id)).collect();
+            positions.insert(session.clone(), json!({"ino": read.ino, "offset": read.next, "fold": fold.id, "at": fold.at, "said": said, "open": open}));
+        }
+    }
+    let (helper_folds, short) = helper_pass(global, (since - knobs.settle_s, now - knobs.settle_s), knobs, &mut findings);
+    if unread_scores {
+        unknown += 1;
+        findings.push(json!({"seat": "", "session": "", "fold": "", "at": now, "state": "unknown", "what": ["the fold score log does not read"]}));
+    }
+    // What its owner has not been told yet stays owed until a send succeeds.
+    let mut owed: Vec<Value> = last.get("owed").and_then(Value::as_array).cloned().unwrap_or_default();
+    owed.extend(findings.iter().filter(|f| f["state"] == "bad" || f["tell"] == true).cloned());
+    let state = if bad > 0 || short { "bad" } else if unknown > 0 { "unknown" } else if partly > 0 { "partly" } else { "good" };
+    let mut doc = json!({
+        "v": 1, "at": now, "since": since, "late_after": now + 2.0 * knobs.every_s, "state": state, "cursor": cursor, "sessions": positions,
+        "seats": seats.len(), "compactions": {"good": good, "bad": bad, "unknown": unknown, "partly": partly},
+        "words": {"held": words.0, "of": words.1}, "helpers": {"held": helpers.0, "of": helpers.1},
+        "bests": {"right": bests.right, "wrong": bests.wrong, "silent": bests.silent, "early": bests.early},
+        "helper_folds": {"of": helper_folds.of, "whole": helper_folds.whole, "lines": {"back": helper_folds.lines.0, "of": helper_folds.lines.1}, "unread": helper_folds.unread},
+        "machine_words": machine, "findings": findings, "owed": owed,
+    });
+    doc["line"] = Value::String(head(&doc));
+    Some(doc)
+}
+
+/// The compactions inside the helpers of every session fleet has captured, whether or not the session itself compacted:
+/// the counts, and one finding for each seat whose helpers got less than half of their standing orders back. True: some did.
+fn helper_pass(global: &Path, window: (f64, f64), knobs: &Knobs, findings: &mut Vec<Value>) -> (HelperFolds, bool) {
+    let (mut all, mut short) = (HelperFolds::default(), false);
+    let mut by_seat: BTreeMap<String, (String, HelperFolds)> = BTreeMap::new();
+    let mut read: BTreeSet<std::path::PathBuf> = BTreeSet::new();
+    for entry in std::fs::read_dir(store_dir(global)).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(session) = name.strip_suffix(".manifest.json") else { continue };
+        let manifest: Map<String, Value> = fleetd_infra::fs::read_regular(&entry.path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let transcript = Path::new(str_of(&manifest, "transcript_path"));
+        if transcript.extension().is_none_or(|x| x != "jsonl" && x != "zst") {
+            continue;
+        }
+        let mut files = Vec::new();
+        let Some(session_name) = transcript.file_name().and_then(|n| n.to_str()).and_then(stem) else { continue };
+        helper_files(&transcript.with_file_name(format!("{session_name}/subagents")), window.0, 3, &mut files);
+        let seat = by_seat.entry(str_of(&manifest, "seat").to_owned()).or_default();
+        session.clone_into(&mut seat.0);
+        for file in files {
+            if read.insert(file.clone()) {
+                read_helper(&file, window, knobs, &mut seat.1);
+            }
+        }
+    }
+    for (seat, (session, folds)) in by_seat {
+        all.of += folds.of;
+        all.whole += folds.whole;
+        all.lines = (all.lines.0 + folds.lines.0, all.lines.1 + folds.lines.1);
+        all.unread += folds.unread;
+        if folds.whole < folds.of {
+            short = true;
+            let what = format!(
+                "{} of {} compactions inside its helpers brought back less than half of their standing orders ({} of {} lines came back)",
+                folds.of - folds.whole, folds.of, folds.lines.0, folds.lines.1,
+            );
+            findings.push(json!({"seat": if seat.is_empty() { "?" } else { &seat }, "session": session, "fold": folds.last.1, "at": folds.last.0, "state": "bad", "what": [what], "of": ["helper-orders"]}));
+        }
+    }
+    (all, short)
+}
+
+/// Write the record whole.
+pub fn save(front_root: &Path, doc: &Value) -> std::io::Result<()> {
+    let store = store_dir(front_root);
+    std::fs::create_dir_all(&store)?;
+    fleetd_infra::fs::replace_atomic(&store.join(FILE), doc.to_string().as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map(|_| ()).map_err(std::io::Error::other)
+}
+
+/// The pass in one line of counts: the Agents page shows it as it is.
+fn head(doc: &Value) -> String {
+    let n = |k: &str| doc["compactions"][k].as_u64().unwrap_or(0);
+    let all = n("good") + n("bad") + n("unknown") + n("partly");
+    let of = |k: &str, part: &str| doc[k][part].as_u64().unwrap_or(0);
+    let mut tail = String::new();
+    if of("helper_folds", "of") > 0 {
+        tail.push_str(&format!(". Compactions inside helpers that brought their standing orders back: {} of {}", of("helper_folds", "whole"), of("helper_folds", "of")));
+    }
+    if of("helper_folds", "unread") > 0 {
+        tail.push_str(&format!(". Helpers whose transcript did not read: {}", of("helper_folds", "unread")));
+    }
+    let bests = |k: &str| of("bests", k);
+    if bests("right") + bests("wrong") + bests("silent") + bests("early") > 0 {
+        tail.push_str(&format!(
+            ". Measured bests in the first messages after it: {} right, {} wrong, {} not said, {} too early to tell",
+            bests("right"), bests("wrong"), bests("silent"), bests("early"),
+        ));
+    }
+    if all == 0 {
+        return format!("no compaction since the check before{tail}");
+    }
+    format!(
+        "{all} compactions of {} agents: {} lost something, {} could not be told, {} kept what was recorded but not all of it in context, {} kept everything. Owner messages in context: {} of {}. Running helpers kept: {} of {}. Machine lines counted as the owner's: {}{tail}",
+        doc["seats"], n("bad"), n("unknown"), n("partly"), n("good"), doc["words"]["held"], doc["words"]["of"], doc["helpers"]["held"], doc["helpers"]["of"], doc["machine_words"],
+    )
+}
+
+/// One finding: whose compaction, when, and what; counts and ids only.
+pub fn finding_line(f: &Value) -> String {
+    let what: Vec<&str> = f["what"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let fold: String = f["fold"].as_str().unwrap_or("").chars().take(8).collect();
+    let at = f["at"].as_f64().and_then(|at| fleetd_infra::time::UtcTimestamp::from_unix_parts(at as i64, 0)).map_or_else(String::new, |t| t.to_string());
+    format!("{} {fold} {at}: {}", f["seat"].as_str().unwrap_or(""), what.join("; "))
+}
+
+/// One page to send: the faults one seat made, or one class of loss with the seats it hit inside.
+pub struct Page {
+    /// None: the seat's own faults, under [`OWN_CLASSES`].
+    pub class: Option<String>,
+    /// The seat at fault; for a class, one of the seats it hit, whose lead stands in when nobody owns it.
+    pub seat: String,
+    /// The newest compaction in it.
+    pub fold: String,
+    /// The findings it tells, each cut to what this page is about: what stays owed when it does not send.
+    pub owed: Vec<Value>,
+}
+
+impl Page {
+    /// One line a seat: its newest compaction, and how many more say the same.
+    pub fn lines(&self) -> Vec<String> {
+        let mut by_seat: BTreeMap<&str, (&Value, usize)> = BTreeMap::new();
+        for f in &self.owed {
+            let seat = by_seat.entry(f["seat"].as_str().unwrap_or("")).or_insert((f, 0));
+            seat.1 += 1;
+            if f["at"].as_f64() >= seat.0["at"].as_f64() {
+                seat.0 = f;
+            }
+        }
+        by_seat
+            .into_values()
+            .map(|(f, n)| {
+                let more = if n > 1 { format!(" (and {} more compaction(s) of it)", n - 1) } else { String::new() };
+                format!("- {}{more}", finding_line(f))
+            })
+            .collect()
+    }
+}
+
+/// Which page a loss goes in: its class (None: the seat's own) and the seat (empty for a class).
+type PageKey = (Option<String>, String);
+
+/// What is owed, one page a class for its owner and one a seat for its own faults. A finding kept from a release that
+/// named no class goes under "other".
+pub fn pages(owed: &[Value]) -> Vec<Page> {
+    let mut by: BTreeMap<PageKey, Vec<Value>> = BTreeMap::new();
+    for f in owed {
+        let seat = f["seat"].as_str().unwrap_or("");
+        let mut parts: BTreeMap<PageKey, (Vec<Value>, Vec<Value>)> = BTreeMap::new();
+        for (i, what) in f["what"].as_array().into_iter().flatten().enumerate() {
+            let class = f["of"][i].as_str().unwrap_or("other");
+            let key = if OWN_CLASSES.contains(&class) { (None, seat.to_owned()) } else { (Some(class.to_owned()), String::new()) };
+            let part = parts.entry(key).or_default();
+            part.0.push(what.clone());
+            part.1.push(class.into());
+        }
+        for (key, (what, of)) in parts {
+            let mut told = f.clone();
+            told["what"] = what.into();
+            told["of"] = of.into();
+            by.entry(key).or_default().push(told);
+        }
+    }
+    by.into_iter()
+        .map(|((class, seat), owed)| {
+            let newest = owed.iter().max_by(|a, b| a["at"].as_f64().unwrap_or(0.0).total_cmp(&b["at"].as_f64().unwrap_or(0.0)));
+            let of = |k: &str| newest.and_then(|f| f[k].as_str()).unwrap_or("").to_owned();
+            let (seat, fold) = (if seat.is_empty() { of("seat") } else { seat }, of("fold"));
+            Page { class, seat, fold, owed }
+        })
+        .collect()
+}
+
+/// The pass for the timer's log: the counts, then each finding.
+pub fn report(doc: &Value) -> String {
+    let mut said = format!("compaction check {}: {}\n", doc["state"].as_str().unwrap_or("unknown"), doc["line"].as_str().unwrap_or(""));
+    for f in doc["findings"].as_array().into_iter().flatten() {
+        said.push_str(&format!("  {} {}\n", f["state"].as_str().unwrap_or(""), finding_line(f)));
+    }
+    said
+}

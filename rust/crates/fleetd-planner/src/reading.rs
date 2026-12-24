@@ -2,6 +2,7 @@
 //! in `resident::Held`); the reading is computed from them at the call, with the call's now, and the running count is the
 //! census's for the calling session. Nothing is rescanned per call.
 
+use fleetd_infra::filecache::FileStamp;
 use crate::capacity::Inputs;
 use crate::modes::{self, family_word, hours, RosterSeat, Spender};
 use crate::pools::{read_pools, vendor_pools, Pool};
@@ -28,12 +29,18 @@ pub struct Memo {
     pub project: Option<String>,
     pub free: Option<i64>,
     pub running: Option<i64>,
+    /// How many of `running` only wait for a machine; None where the memo does not say.
+    pub waiting: Option<i64>,
     pub cap: Value,
     pub at: f64,
+    pub session_id: Option<String>,
+    pub transcript_path: Option<String>,
 }
 
 /// Per `(base_family, project)` `(at, running_child_subagents)` series loaded from `.state/lane-capacity.jsonl`.
 pub(crate) type FamilyLaneSamples = BTreeMap<(String, String), Vec<(f64, f64)>>;
+/// Each seat's `(at, running_helpers)` series from the same ledger rows.
+pub(crate) type SeatHelperSamples = BTreeMap<String, Vec<(f64, f64)>>;
 
 /// One round's capacity inputs: the record's pools, the memos (or the state and why they did not read), the ledger's last
 /// row per family (an absent ledger has none; one that does not read is UNKNOWN, its holds unread).
@@ -54,6 +61,7 @@ pub struct Room {
     /// Recent `(at, running_child_lanes)` samples per `(base_family, project)` from `.state/lane-capacity.jsonl`,
     /// used for both window-average lane counts and marginal `Δburn / Δlanes` without re-reading the ledger.
     pub(crate) lane_samples: Arc<FamilyLaneSamples>,
+    pub(crate) seat_helpers: Arc<SeatHelperSamples>,
 }
 
 impl Room {
@@ -74,7 +82,7 @@ impl Room {
             Err(why) => {
                 let why = format!("settings unread ({why})");
                 return Room { pools: Err(why.clone()), memos: Err(("UNKNOWN", why.clone())), prev: Err(why.clone()), gone: BTreeSet::new(), unread: vec![why],
-                              offboarded: Vec::new(), unused_accounts: Vec::new(), agy_ambient_account: None, stated_seat_walls: BTreeMap::new(), lane_samples: Arc::new(BTreeMap::new()) };
+                              offboarded: Vec::new(), unused_accounts: Vec::new(), agy_ambient_account: None, stated_seat_walls: BTreeMap::new(), lane_samples: Arc::default(), seat_helpers: Arc::default() };
             }
         };
         let bound = |k: &str| s.number(k).unwrap_or_default() as u64;
@@ -173,14 +181,14 @@ impl Room {
         };
         unread.extend(stated_why.into_iter().filter(|w| !w.is_empty()));
         let prev = modes_ledger(root, s);
-        let lane_samples = match lane_capacity_samples(root, s, now) {
+        let (lane_samples, seat_helpers) = match lane_capacity_samples(root, s, now) {
             Ok(samples) => samples,
             Err(why) => {
                 unread.push(why);
-                Arc::new(BTreeMap::new())
+                Default::default()
             }
         };
-        Room { pools, memos: memos(&s.path(root, "planner.slots_dir"), s), prev, gone: BTreeSet::new(), unread, offboarded, unused_accounts, agy_ambient_account, stated_seat_walls, lane_samples }
+        Room { pools, memos: memos(&s.path(root, "planner.slots_dir"), s), prev, gone: BTreeSet::new(), unread, offboarded, unused_accounts, agy_ambient_account, stated_seat_walls, lane_samples, seat_helpers }
     }
 
     /// The memos that are fresh at `now` (`stopguard.slots_memo_s`), sorted by seat, or the state and why none is.
@@ -205,33 +213,9 @@ impl Room {
     }
 }
 
-const CACHE_RACY_S: f64 = 2.0;
 const LEDGER_CACHE_CAP: usize = 16;
 const MEMO_CACHE_CAP: usize = 512;
-type FileStamp = (u64, u64, u64, u32, i128, i128);
 type MemoCacheMap = HashMap<PathBuf, (FileStamp, u64, Memo)>;
-
-fn file_stat_settled(path: &Path) -> Option<(FileStamp, bool)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::symlink_metadata(path).ok()?;
-        if !m.is_file() {
-            return None;
-        }
-        let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
-        let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
-        let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
-        let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
-            .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-        Some(((m.dev(), m.ino(), m.len(), m.mode(), mtime_ns, ctime_ns), now - changed >= CACHE_RACY_S))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
-}
 
 /// Where one append-only ledger's whole read stands: the file it read (device, inode), the bytes consumed (whole lines
 /// only), and what the lines so far folded into, under the reader's `key` (a fold of other settings starts again).
@@ -344,28 +328,13 @@ struct LaneCursor {
     file: (u64, u64),
     offset: u64,
     samples: Arc<FamilyLaneSamples>,
-}
-
-/// Parse child subagent count from a `lane-capacity.jsonl` seat tuple
-/// `[seat, project, family, running_total, available, "turn T + S subagent(s)"]`.
-fn parse_seat_subagents(entry: &Value) -> Option<i64> {
-    let arr = entry.as_array()?;
-    if let Some(src) = arr.get(5).and_then(Value::as_str) {
-        if let Some((_, after)) = src.split_once('+') {
-            if let Some(word) = after.split_whitespace().next() {
-                if let Ok(subs) = word.parse::<i64>() {
-                    return Some(subs.max(0));
-                }
-            }
-        }
-    }
-    arr.get(3).and_then(Value::as_i64).map(|r| r.max(0))
+    seats: Arc<SeatHelperSamples>,
 }
 
 /// Recent `(at, total_child_subagents)` samples per `(base_family, project)` from `<root>/.state/lane-capacity.jsonl`.
 /// Cold start reads at most `LANE_CAPACITY_TAIL_BYTES` (4 MiB) from the tail; warm calls fold only appended
 /// bytes via an inode/offset cursor. Absent files return `Ok(empty)`; symlinks or I/O errors return `Err`.
-fn lane_capacity_samples(root: &Path, s: &Settings, now: f64) -> Result<Arc<FamilyLaneSamples>, String> {
+fn lane_capacity_samples(root: &Path, s: &Settings, now: f64) -> Result<(Arc<FamilyLaneSamples>, Arc<SeatHelperSamples>), String> {
     use std::io::{Read, Seek, SeekFrom};
     static CACHE: OnceLock<Mutex<Vec<LaneCursor>>> = OnceLock::new();
     let path = root.join(".state").join("lane-capacity.jsonl");
@@ -375,7 +344,7 @@ fn lane_capacity_samples(root: &Path, s: &Settings, now: f64) -> Result<Arc<Fami
     let (mut f, meta) = match opened {
         Ok(got) if got.1.is_file() => got,
         Ok(_) => return Err(format!("{} did not read (not a regular file)", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arc::new(BTreeMap::new())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(format!("{} did not read ({e})", path.display())),
     };
     #[cfg(unix)]
@@ -390,7 +359,7 @@ fn lane_capacity_samples(root: &Path, s: &Settings, now: f64) -> Result<Arc<Fami
         Some(c) if c.file == file && c.key == key && c.offset <= len => c,
         _ => {
             let start = len.saturating_sub(LANE_CAPACITY_TAIL_BYTES);
-            LaneCursor { path: path.clone(), key, file, offset: start, samples: Arc::new(BTreeMap::new()) }
+            LaneCursor { path: path.clone(), key, file, offset: start, samples: Arc::default(), seats: Arc::default() }
         }
     };
     if len > cur.offset {
@@ -401,6 +370,7 @@ fn lane_capacity_samples(root: &Path, s: &Settings, now: f64) -> Result<Arc<Fami
         let mut left = len - seek_start;
         let mut pos = seek_start;
         let map = Arc::make_mut(&mut cur.samples);
+        let each = Arc::make_mut(&mut cur.seats);
         let mut skip_partial = seek_start > 0 && map.is_empty();
         while left > 0 {
             let want = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
@@ -423,7 +393,10 @@ fn lane_capacity_samples(root: &Path, s: &Settings, now: f64) -> Result<Arc<Fami
                 for seat in row["seats"].as_array().into_iter().flatten() {
                     let Some(arr) = seat.as_array() else { continue };
                     let Some(raw_fam) = arr.get(2).and_then(Value::as_str).filter(|f| !f.is_empty() && *f != "-") else { continue };
-                    let Some(subs) = parse_seat_subagents(seat) else { continue };
+                    let Some(subs) = fleetd_bones::lanecap_sample::helpers_of(seat) else { continue };
+                    if let Some(name) = arr.first().and_then(Value::as_str) {
+                        each.entry(name.to_owned()).or_default().push((ts, subs as f64));
+                    }
                     let proj = arr.get(1).and_then(Value::as_str).unwrap_or_default().to_owned();
                     let fam = family_word(raw_fam, s);
                     *totals.entry((fam, proj)).or_insert(0) += subs;
@@ -437,11 +410,11 @@ fn lane_capacity_samples(root: &Path, s: &Settings, now: f64) -> Result<Arc<Fami
         }
         cur.offset = pos;
         let cutoff = now - LANE_CAPACITY_KEEP_S;
-        for pts in map.values_mut() {
+        for pts in map.values_mut().chain(each.values_mut()) {
             pts.retain(|(t, _)| *t >= cutoff);
         }
     }
-    let out = Arc::clone(&cur.samples);
+    let out = (Arc::clone(&cur.samples), Arc::clone(&cur.seats));
     held.push(cur);
     if held.len() > LANE_CAPACITY_CACHE_CAP {
         held.remove(0);
@@ -473,9 +446,11 @@ fn ledger(path: &Path, tail_bytes: u64, s: &Settings) -> Result<BTreeMap<String,
     }
 }
 
+/// [`memo_at`]'s per-file cache.
+static CACHE: OnceLock<Mutex<MemoCacheMap>> = OnceLock::new();
+
 /// Every memo in the state dir, each through the base crate's no-follow bounded read.
 fn memos(dir: &Path, s: &Settings) -> Result<Vec<Memo>, (&'static str, String)> {
-    static CACHE: OnceLock<Mutex<MemoCacheMap>> = OnceLock::new();
     let unread = |why: String| ("UNKNOWN", why);
     let listed = |e: std::io::Error| unread(format!("resident slots memos unreadable: {}", e.kind()));
     let mut names: Vec<(String, std::path::PathBuf)> = Vec::new();
@@ -491,8 +466,6 @@ fn memos(dir: &Path, s: &Settings) -> Result<Vec<Memo>, (&'static str, String)> 
         return Err(unread(format!("resident slots memos over budget: {} files", names.len())));
     }
     let max = s.number("planner.slots_memo_max_bytes").unwrap_or_default() as u64;
-    let int = |v: &Value| v.as_i64().filter(|_| v.is_i64() || v.is_u64());
-    let text = |v: &Value| v.as_str().filter(|t| !t.is_empty()).map(str::to_owned);
     let cache = CACHE.get_or_init(Default::default);
     let live_paths: BTreeSet<&Path> = names.iter().map(|(_, p)| p.as_path()).collect();
     {
@@ -501,71 +474,112 @@ fn memos(dir: &Path, s: &Settings) -> Result<Vec<Memo>, (&'static str, String)> 
     }
     let mut out = Vec::with_capacity(names.len());
     for (name, path) in &names {
-        let before = file_stat_settled(path);
-        if let Some((stamp, true)) = before {
-            if stamp.2 <= max {
-                let held = cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((cached_stamp, cached_max, memo)) = held.get(path) {
-                    if *cached_stamp == stamp && *cached_max == max {
-                        out.push(memo.clone());
-                        continue;
-                    }
+        match memo_at(path, max) {
+            Ok(memo) => out.extend(memo),
+            Err(why) => return Err(unread(format!("resident slots memo {name} {why}"))),
+        }
+    }
+    Ok(out)
+}
+
+/// One seat's memo file as every reader of it reads it: None when there is none, why when it does not read. Cached by
+/// the file's stamp.
+pub fn memo_at(path: &Path, max: u64) -> Result<Option<Memo>, String> {
+    let int = |v: &Value| v.as_i64().filter(|_| v.is_i64() || v.is_u64());
+    let text = |v: &Value| v.as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+    let cache = CACHE.get_or_init(Default::default);
+    let before = fleetd_infra::filecache::settled_file(path);
+    if let Some((stamp, true)) = before {
+        if stamp.len <= max {
+            let held = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_stamp, cached_max, memo)) = held.get(path) {
+                if *cached_stamp == stamp && *cached_max == max {
+                    return Ok(Some(memo.clone()));
                 }
             }
         }
-        let bad = |why: String| unread(format!("resident slots memo {name} {why}"));
-        let bytes = match fleetd_infra::fs::read_no_follow(path, max, false) {
-            Ok((bytes, _)) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
-                continue;
-            }
-            Err(e) => {
-                cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
-                return Err(bad(format!("did not read ({e})")));
-            }
-        };
-        let doc: Value = match fleetd_infra::json::decode(&bytes) {
-            Ok(doc) => doc,
-            Err(e) => {
-                cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
-                return Err(bad(format!("does not read ({e})")));
-            }
-        };
-        let Some(at) = doc["at"]
-            .as_f64()
-            .filter(|_| fleetd_infra::json::py_eq_int(doc.get("v"), MEMO_VERSION))
-        else {
+    }
+    let bytes = match fleetd_infra::fs::read_no_follow(path, max, false) {
+        Ok((bytes, _)) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
-            return Err(bad(format!("is not a version-{MEMO_VERSION} memo with a time")));
-        };
-        let stem = &name[MEMO_PREFIX.len()..name.len() - ".json".len()];
-        let memo = Memo {
-            name: text(&doc["seat"]).unwrap_or_else(|| stem.to_owned()),
-            // The stop-guard writes the literal UNKNOWN when it read no family: that is no family, and the register's stands.
-            family: text(&doc["family"]).filter(|f| f != "UNKNOWN"),
-            project: text(&doc["project"]),
-            free: int(&doc["free"]),
-            running: int(&doc["running"]),
-            cap: doc["effective"].clone(),
-            at,
-        };
-        if let Some((stamp, true)) = before {
-            if file_stat_settled(path).is_some_and(|(after, settled)| settled && after == stamp) {
-                let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-                if held.len() >= MEMO_CACHE_CAP && !held.contains_key(path) {
-                    held.clear();
-                }
-                held.insert(path.clone(), (stamp, max, memo.clone()));
-            } else {
-                cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+            return Ok(None);
+        }
+        Err(e) => {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+            return Err(format!("did not read ({e})"));
+        }
+    };
+    let doc: Value = match fleetd_infra::json::decode(&bytes) {
+        Ok(doc) => doc,
+        Err(e) => {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+            return Err(format!("does not read ({e})"));
+        }
+    };
+    let Some(at) = doc["at"]
+        .as_f64()
+        .filter(|_| fleetd_infra::json::py_eq_int(doc.get("v"), MEMO_VERSION))
+    else {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+        return Err(format!("is not a version-{MEMO_VERSION} memo with a time"));
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let stem = name.strip_prefix(MEMO_PREFIX).and_then(|n| n.strip_suffix(".json")).unwrap_or_default();
+    let memo = Memo {
+        name: text(&doc["seat"]).unwrap_or_else(|| stem.to_owned()),
+        // The stop-guard writes the literal UNKNOWN when it read no family: that is no family, and the register's stands.
+        family: text(&doc["family"]).filter(|f| f != "UNKNOWN"),
+        project: text(&doc["project"]),
+        free: int(&doc["free"]),
+        running: int(&doc["running"]),
+        waiting: int(&doc["waiting"]),
+        cap: doc["effective"].clone(),
+        at,
+        session_id: doc.get("subagents").and_then(|s| text(&s["session_id"])),
+        transcript_path: doc.get("subagents").and_then(|s| text(&s["transcript_path"])),
+    };
+    if let Some((stamp, true)) = before {
+        if fleetd_infra::filecache::settled_file(path).is_some_and(|(after, settled)| settled && after == stamp) {
+            let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if held.len() >= MEMO_CACHE_CAP && !held.contains_key(path) {
+                held.clear();
             }
+            held.insert(path.to_path_buf(), (stamp, max, memo.clone()));
         } else {
             cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
         }
-        out.push(memo);
+    } else {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
     }
-    Ok(out)
+    Ok(Some(memo))
+}
+
+/// The idle-lane sample's reading of a tick's seats (fleetd-tasks cannot name this crate, so the front binds it): loads
+/// planner settings once per tick (failing the pass when they do not read, never appending an empty row), then reads each
+/// seat's fresh or stale memo, the places its helpers take as the door and the board judge them (ceilings `taken_of`),
+/// and whether it is told to finish first.
+pub fn lane_places(global: &Path) -> fleetd_tasks::resident::lanecap::Places {
+    let global = global.to_path_buf();
+    std::sync::Arc::new(move |seats: &[String]| {
+        let s = Settings::load(&global)?;
+        let dir = s.path(&global, "planner.slots_dir");
+        let max = s.number("planner.slots_memo_max_bytes").unwrap_or_default() as u64;
+        let px = crate::ceilings::parked_x(&s);
+        let mut out = BTreeMap::new();
+        for seat in seats {
+            let Some(memo) = memo_at(&crate::pace::memo_path(&dir, seat), max).ok().flatten() else { continue };
+            let (Some(running), Some(effective)) = (memo.running, memo.cap.as_i64()) else { continue };
+            out.insert(seat.clone(), fleetd_tasks::resident::lanecap::SeatPlaces {
+                project: memo.project.unwrap_or_else(|| "-".to_string()),
+                taken: crate::ceilings::taken_of(effective, running, memo.waiting, px),
+                effective,
+                at: memo.at,
+                finishing: crate::board::finish_first(Some(running), memo.waiting, &s).is_some(),
+            });
+        }
+        Ok(out)
+    })
 }
 
 fn model_family(record: &Value, root: &Path, s: &Settings, cards: &Cards) -> Result<Option<String>, String> {
@@ -628,12 +642,6 @@ pub(crate) fn read_for_capacity_note(
     Value::Object(out)
 }
 
-/// The held room's pool rows as JSON (`reading["pools"]["rooms"]`), without running census,
-/// seat verdicts, or token-cost file reads.
-pub(crate) fn pool_rooms(room: &Room) -> Vec<Value> {
-    room.pools.as_deref().unwrap_or_default().iter().map(room_json).collect()
-}
-
 /// `read`, over the burn modes this look already read (`look_modes`), or reading them here when `look` is None.
 pub fn read_with(inputs: &Inputs, room: &Room, root: &Path, seat: &str, census: &Value, now: f64,
                  look: Option<&BTreeMap<String, modes::Mode>>) -> Value {
@@ -658,7 +666,7 @@ pub fn look_modes(inputs: &Inputs, room: &Room, now: f64) -> Option<BTreeMap<Str
     let fresh = room.fresh(s, now);
     let roster = fresh.is_ok().then(|| spend_roster(inputs, room, s)).flatten();
     let refused: Vec<Option<String>> = fresh.as_ref().map_or_else(|_| vec![], |m| m.iter().map(|m| refused_of(inputs, &m.name)).collect());
-    let spenders = fresh.as_ref().map_or_else(|_| vec![], |m| spenders(m, &refused));
+    let spenders = fresh.as_ref().map_or_else(|_| vec![], |m| spenders(m, &refused, s));
     let pools: &[Pool] = room.pools.as_deref().unwrap_or_default();
     Some(modes::modes_with_lanes(pools, &spenders, roster.as_deref(), room.prev.as_ref().map_err(String::as_str), &inputs.budgets, Some(room.lane_samples.as_ref()), s, now))
 }
@@ -785,9 +793,15 @@ impl<'a> Look<'a> {
             let counts: Vec<i64> = fresh.iter().filter(|x| x.family.as_deref().is_some_and(|f| family_word(f, s) == family_word(family, s)))
                 .filter_map(|x| x.running).collect();
             let in_budget = |b: &crate::words::Budget| inputs.members(b).iter().any(|(n, _)| n == seat);
-            let (budget, why) = modes::family_budget(family, own.project.as_deref(), Some(seat), in_budget, &inputs.budgets, &self.modes, s);
-            Some(json!({"family": family_word(family, s), "running": (!counts.is_empty()).then(|| counts.iter().sum::<i64>()),
-                        "budget": budget, "why": why}))
+            // `override`: the spend override over the mode's paced lanes, when one is in force and its pace does not say dry
+            // (modes::family_width); a reader states over-width beside it and never holds on it.
+            let (budget, why, over) = modes::family_width(family, own.project.as_deref(), Some(seat), in_budget, &inputs.budgets, &self.modes, s);
+            let mut lanes = json!({"family": family_word(family, s), "running": (!counts.is_empty()).then(|| counts.iter().sum::<i64>()),
+                                   "budget": budget, "why": why});
+            if let Some(over) = over {
+                lanes["override"] = json!(over);
+            }
+            Some(lanes)
         });
         Map::from_iter([
             ("at".into(), json!(now)), ("seat".into(), json!(seat)), ("running".into(), running), ("limit".into(), limit),
@@ -802,7 +816,7 @@ pub(crate) fn judge(inputs: &Inputs, room: &Room, prev: Result<&BTreeMap<String,
     let fresh = room.fresh(s, now);
     let roster = fresh.is_ok().then(|| spend_roster(inputs, room, s)).flatten();
     let refused: Vec<Option<String>> = fresh.as_ref().map_or_else(|_| vec![], |m| m.iter().map(|m| refused_of(inputs, &m.name)).collect());
-    let spenders = fresh.as_ref().map_or_else(|_| vec![], |m| spenders(m, &refused));
+    let spenders = fresh.as_ref().map_or_else(|_| vec![], |m| spenders(m, &refused, s));
     let pools: &[Pool] = room.pools.as_deref().unwrap_or_default();
     modes::judge_with_lanes(pools, &spenders, roster.as_deref(), prev, &inputs.budgets, Some(room.lane_samples.as_ref()), s, now, Some(unread))
 }
@@ -819,9 +833,18 @@ pub fn refused_of(inputs: &Inputs, seat: &str) -> Option<String> {
 }
 
 /// The fresh memos as the modes count them, each with its refusal (`refused`, by memo).
-pub fn spenders<'a>(memos: &[&'a Memo], refused: &'a [Option<String>]) -> Vec<Spender<'a>> {
-    memos.iter().zip(refused).map(|(m, r)| Spender { name: &m.name, family: m.family.as_deref(), project: m.project.as_deref(),
-                                                       running: m.running, refused: r.as_deref() }).collect()
+/// Counts place-taking helpers (`ceilings::taken_of`, or working helpers when uncapped) rather than all alive helpers,
+/// matching `lane-capacity.jsonl`'s `window_avg` unit so `modes::per_lane`'s fallback stays continuous below `wl.avg = 1.0`.
+pub fn spenders<'a>(memos: &[&'a Memo], refused: &'a [Option<String>], s: &Settings) -> Vec<Spender<'a>> {
+    let px = crate::ceilings::parked_x(s);
+    memos.iter().zip(refused).map(|(m, r)| {
+        let running = m.running.map(|run| match m.cap.as_i64() {
+            Some(eff) => crate::ceilings::taken_of(eff, run, m.waiting, px),
+            None if px <= 1.0 => run.max(0),
+            None => (run - m.waiting.unwrap_or(0).clamp(0, run.max(0))).max(0),
+        });
+        Spender { name: &m.name, family: m.family.as_deref(), project: m.project.as_deref(), running, refused: r.as_deref() }
+    }).collect()
 }
 
 fn spend_evidence(record: Option<&Value>, family: Option<&str>, agy_ambient: Option<&str>, s: &Settings) -> (bool, bool, Option<String>, Option<String>) {
@@ -909,11 +932,11 @@ pub(crate) fn spend_roster(inputs: &Inputs, room: &Room, s: &Settings) -> Option
 fn seat_row(m: &Memo, s: &Settings, verdicts: &BTreeMap<String, Result<String, String>>) -> Value {
     let (live, live_why) = live_of(verdicts, &m.name);
     json!({"name": m.name, "family": m.family, "family_word": m.family.as_deref().map(|f| family_word(f, s)),
-           "project": m.project, "room": m.free, "running": m.running, "cap": m.cap, "at": m.at, "live": live,
+           "project": m.project, "room": m.free, "running": m.running, "parked": m.waiting, "cap": m.cap, "at": m.at, "live": live,
            "live_why": live_why})
 }
 
-fn room_json(p: &Pool) -> Value {
+pub(crate) fn room_json(p: &Pool) -> Value {
     // `reset_walk` rides along (its accounts' refills and strand_pct, nothing else): the homed-waste clause reads the
     // room a homed pool's refill would strand from the same rows the modes judge (facts::homed_waste).
     let walk = p.room.get("reset_walk").filter(|w| w.is_object()).map(|w| json!({
@@ -922,7 +945,8 @@ fn room_json(p: &Pool) -> Value {
         })).collect::<Vec<Value>>(),
         "through": w["through"], "known": w["known"],
     }));
-    json!({"name": p.name, "family": p.family, "scope": p.scope, "left_pct": p.remaining_pct, "capacity_pct": p.capacity_pct,
+    json!({"name": p.name, "family": p.family, "scope": p.scope, "homed": p.homed, "project": p.project,
+           "left_pct": p.remaining_pct, "capacity_pct": p.capacity_pct,
            "credit_pct": p.credit_pct, "quota_known": p.quota_known, "burn_pct_h": p.burn_pct_h, "reset_h": p.reset_h,
            "pace_reset_h": p.pace_reset_h, "act": p.spent.then_some("spent"), "says": p.says, "reset_walk": walk})
 }
@@ -1287,9 +1311,14 @@ pub fn homed_pools<'a>(reading: &'a Value, homed: &BTreeMap<String, String>, pro
 pub fn refill_waste(room: &Value) -> Option<(f64, f64, String)> {
     let walk = room.get("reset_walk")?;
     walk["accounts"].as_array()?.iter()
-        .filter_map(|a| Some((a["reset_at"].as_f64()?, a["strand_pct"].as_f64()? * a["size"].as_f64().unwrap_or(1.0), a["label"].as_str()?.to_owned())))
+        .filter_map(|a| {
+            let at = a["reset_at"].as_f64().filter(|n| n.is_finite())?;
+            let strand = a["strand_pct"].as_f64().filter(|n| n.is_finite())?;
+            let size = a["size"].as_f64().filter(|n| n.is_finite() && *n > 0.0).unwrap_or(1.0);
+            Some((at, strand * size, a["label"].as_str()?.to_owned()))
+        })
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .filter(|(_, pct, _)| *pct > 0.0)
+        .filter(|(_, pct, _)| pct.is_finite() && *pct > 0.0)
         .map(|(at, pct, who)| (pct, at, who))
 }
 
@@ -1297,9 +1326,10 @@ pub fn refill_waste(room: &Value) -> Option<(f64, f64, String)> {
 /// arithmetic (`Mode::refill_waste`), read from a pool row instead of a judged mode: points / hours left / %/h per lane,
 /// rounded up, at least one. None when the refill has passed, the room has no capacity, or no rate is measured.
 pub fn waste_lanes(points: f64, at: f64, now: f64, capacity_pct: Option<f64>, rate_pct_h: Option<f64>) -> Option<i64> {
+    if !points.is_finite() || !at.is_finite() || !now.is_finite() { return None; }
     let to_refill = (at - now) / 3600.0;
-    let cap = capacity_pct.filter(|c| *c > 0.0)?;
-    let rate = rate_pct_h.filter(|r| *r > 0.0)?;
+    let cap = capacity_pct.filter(|c| c.is_finite() && *c > 0.0)?;
+    let rate = rate_pct_h.filter(|r| r.is_finite() && *r > 0.0)?;
     if to_refill <= 0.0 || points <= 0.0 || points > cap { return None; }
     Some((points / to_refill / rate).ceil().max(1.0) as i64)
 }
@@ -1424,7 +1454,13 @@ fn shared_half_opt(
         let names: Vec<String> = m.iter().map(|m| m.name.clone()).collect();
         inputs.verdicts.as_ref().map_or_else(BTreeMap::new, |ask| ask(&names))
     }).unwrap_or_default();
-    let seats: Vec<Value> = fresh.as_ref().map_or_else(|_| vec![], |m| m.iter().map(|m| seat_row(m, s, &verdicts)).collect());
+    let seats: Vec<Value> = fresh.as_ref().map_or_else(|_| vec![], |m| m.iter().map(|m| {
+        let mut row = seat_row(m, s, &verdicts);
+        // What its record says it is, for what that role does (seats.role_traits).
+        row["role"] = inputs.register.as_ref().ok().and_then(|r| r.get(&m.name)).and_then(|x| x.record.as_ref())
+            .map_or(Value::Null, |r| r["role"].clone());
+        row
+    }).collect());
     let roster_json: Option<Vec<Value>> = roster.as_ref().map(|r| r.iter().map(|x| {
         json!({"name": x.name, "family": x.family, "project": x.project, "parked": x.parked,
                "down": x.down, "gone": x.gone, "antigravity_group": x.antigravity_group, "account": x.account})
@@ -1662,7 +1698,7 @@ fn spawn_writer(inner: Arc<(Mutex<WriterState>, Condvar)>, fail_next: bool) -> R
                     None => { st.running = false; cv.notify_all(); return; }
                 }
             };
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(next));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || fleetd_infra::dutyio::fold("native-capacity-writer", next)));
             let (lock, cv) = &*inner;
             lock.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
             cv.notify_all();
@@ -1807,7 +1843,7 @@ mod v1_tests {
     #[test]
     fn a_seat_row_carries_its_verdict_as_true_false_or_null_with_a_reason() {
         let memo = Memo { name: "s1".into(), family: Some("anthropic".into()), project: Some("p".into()), free: Some(2),
-                          running: Some(0), cap: Value::Null, at: 5.0 };
+                          running: Some(0), waiting: None, cap: Value::Null, at: 5.0, session_id: None, transcript_path: None };
         let s = Settings::empty();
         let mut answers = BTreeMap::new();
         answers.insert("s1".to_owned(), Ok("Listening".to_owned()));
@@ -2307,6 +2343,96 @@ mod v1_tests {
         let only1 = [p_acct1_detail];
         let bound1 = modes::agy_seat_bound_pool(&seat_acct1, None, &only1, &s).unwrap();
         assert_eq!(bound1.name, "gemini models pool acct1");
+    }
+
+    #[test]
+    fn per_lane_fallback_below_one_window_avg_uses_taken_not_parked_helpers() {
+        let now = 1_800_000_000.0;
+        let pool = crate::pools::from_room(
+            &json!({
+                "name": "codex-pool",
+                "family": "codex",
+                "scope": "shared",
+                "left_pct": 60.0,
+                "capacity_pct": 100.0,
+                "burn_pct_h": 4.0,
+                "burn_window": "2h",
+                "reset_h": 20.0,
+                "age_s": 10.0,
+                "quota_known": true,
+                "forecast": {"break_even": 3.0, "through": now + 20.0 * 3600.0, "known": true}
+            }),
+            now,
+        )
+        .unwrap();
+        let make_room = |running: i64, waiting: i64, avg_taken: f64| {
+            let memo = Memo {
+                name: "seat-a".into(),
+                family: Some("codex".into()),
+                project: Some("fleet".into()),
+                free: Some(3),
+                running: Some(running),
+                waiting: Some(waiting),
+                cap: json!(4),
+                at: now - 10.0,
+                session_id: None,
+                transcript_path: None,
+            };
+            let mut samples: FamilyLaneSamples = BTreeMap::new();
+            samples.insert(
+                ("codex".into(), "fleet".into()),
+                vec![(now - 7200.0, avg_taken), (now - 3600.0, avg_taken), (now, avg_taken)],
+            );
+            Room {
+                pools: Ok(vec![pool.clone()]),
+                memos: Ok(vec![memo]),
+                prev: Ok(BTreeMap::new()),
+                gone: BTreeSet::new(),
+                unread: Vec::new(),
+                offboarded: Vec::new(),
+                unused_accounts: Vec::new(),
+                agy_ambient_account: None,
+                stated_seat_walls: BTreeMap::new(),
+                lane_samples: Arc::new(samples),
+                seat_helpers: Arc::default(),
+            }
+        };
+        let make_inputs = |waiting_holds_lane: bool| {
+            let mut doc = serde_json::Map::new();
+            doc.insert("subagent_cap.waiting_ceiling_x".into(), json!(2.0));
+            doc.insert("subagent_cap.waiting_holds_lane".into(), json!(waiting_holds_lane));
+            let s = Settings::from_doc(doc);
+            let mut inputs = Inputs::load(Path::new("/nonexistent-fleet-test-root"), now);
+            inputs.settings = Ok(s);
+            inputs
+        };
+
+        let inputs = make_inputs(false);
+        // At wl.avg = 1.0, per_lane divides burn by 1.0 taken helper -> 4.0%/h/lane.
+        let at_one = look_modes(&inputs, &make_room(4, 3, 1.0), now).unwrap();
+        assert_eq!(at_one["codex"].per_lane, Some(4.0));
+        // Just below 1.0 (wl.avg = 0.8), 1 working + 3 parked helpers must NOT divide burn by all 4 alive helpers.
+        let below_one = look_modes(&inputs, &make_room(4, 3, 0.8), now).unwrap();
+        assert_eq!(
+            below_one["codex"].per_lane,
+            Some(4.0),
+            "fallback below wl.avg=1.0 must divide by 1 taken helper, not 4 alive (got {:?}, basis={})",
+            below_one["codex"].per_lane,
+            below_one["codex"].basis
+        );
+        // When all 4 alive helpers are parked (0 taken), fallback divides by 1 working main session -> 4.0%/h/lane.
+        let all_parked = look_modes(&inputs, &make_room(4, 4, 0.8), now).unwrap();
+        assert_eq!(
+            all_parked["codex"].per_lane,
+            Some(4.0),
+            "all-parked seat must fall back to 1 working main session, not 4 parked (got {:?}, basis={})",
+            all_parked["codex"].per_lane,
+            all_parked["codex"].basis
+        );
+        // Rollback switch (waiting_holds_lane = true): all 4 alive helpers hold lanes -> 4.0 / 4 = 1.0%/h/lane.
+        let holds = make_inputs(true);
+        let rollback = look_modes(&holds, &make_room(4, 3, 0.8), now).unwrap();
+        assert_eq!(rollback["codex"].per_lane, Some(1.0));
     }
 
 }

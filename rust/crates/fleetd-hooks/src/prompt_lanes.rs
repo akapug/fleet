@@ -30,6 +30,7 @@ struct ReflexEntry {
     arrival: String,
     status: String,
     project: String,
+    route: String,
 }
 
 enum ReflexParse {
@@ -58,6 +59,7 @@ fn parse_reflex_frontmatter(text: &str) -> ReflexParse {
             "arrival" => entry.arrival = val,
             "status" => entry.status = val,
             "project" => entry.project = val,
+            "route" => entry.route = val,
             _ => {}
         }
     }
@@ -116,8 +118,16 @@ struct CachedReflex {
     id: String,
     project: String,
     arrivals: Vec<String>,
-    regex: Regex,
+    trigger: Trigger,
     line: String,
+}
+
+/// What a carried reflex fires on: the prompt's words, the seat's refusal streak (crate::refusaltell), or the acts its
+/// `route:` names (crate::door_index publishes those for the door).
+enum Trigger {
+    Prompt(Regex),
+    Refused,
+    Act(Vec<String>),
 }
 
 struct HeldReflexDir {
@@ -148,10 +158,7 @@ fn load_reflex_dir(global_dir: &Path, dir: &Path) -> std::sync::Arc<Vec<CachedRe
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held.iter().position(|h| h.dir == dir && h.files == files) {
             let entries = Arc::clone(&held[pos].entries);
-            if pos + 1 < held.len() {
-                let hit = held.remove(pos);
-                held.push(hit);
-            }
+            fleetd_infra::filecache::touch(&mut held, pos);
             return entries;
         }
     }
@@ -174,11 +181,22 @@ fn load_reflex_dir(global_dir: &Path, dir: &Path) -> std::sync::Arc<Vec<CachedRe
         };
         let status = entry.status.trim();
         let sig_str = entry.signal.trim();
-        let has_sig = sig_str.is_empty() || sig_str.split(',').any(|p| p.trim() == "prompt");
-        if !(status.is_empty() || status == "live") || !has_sig { continue; }
-        let pat = entry.pattern.trim();
-        if pat.is_empty() { continue; }
-        let Ok(regex) = compile_python_regex(&format!("(?i){pat}")) else { continue };
+        if !(status.is_empty() || status == "live") { continue; }
+        let has = |kind: &str| sig_str.split(',').any(|p| p.trim() == kind);
+        let trigger = if has("refused") {
+            Trigger::Refused
+        } else if sig_str.is_empty() || has("prompt") {
+            let pat = entry.pattern.trim();
+            if pat.is_empty() { continue; }
+            let Ok(regex) = compile_python_regex(&format!("(?i){pat}")) else { continue };
+            Trigger::Prompt(regex)
+        } else if has("act") {
+            let routes: Vec<String> = entry.route.split(',').map(str::trim).filter(|r| r.starts_with("act.")).map(str::to_string).collect();
+            if routes.is_empty() { continue; }
+            Trigger::Act(routes)
+        } else {
+            continue;
+        };
         let arrivals: Vec<String> = entry
             .arrival
             .split(',')
@@ -193,7 +211,7 @@ fn load_reflex_dir(global_dir: &Path, dir: &Path) -> std::sync::Arc<Vec<CachedRe
             id,
             project: entry.project.trim().to_string(),
             arrivals,
-            regex,
+            trigger,
             line: format!("{REFLEX_TAG}{steer_one}"),
         });
     }
@@ -204,11 +222,7 @@ fn load_reflex_dir(global_dir: &Path, dir: &Path) -> std::sync::Arc<Vec<CachedRe
     let racy = fleetd_store::store_jit::racy_s(global_dir);
     if cacheable && files.iter().all(|s| wall - s.changed_s() >= racy) {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|h| h.dir != dir);
-        while held.len() >= REFLEX_DIR_CACHE_CAP {
-            held.remove(0);
-        }
-        held.push(HeldReflexDir { dir: dir.to_path_buf(), files, entries: Arc::clone(&entries) });
+        fleetd_infra::filecache::hold_newest(&mut held, REFLEX_DIR_CACHE_CAP, HeldReflexDir { dir: dir.to_path_buf(), files, entries: Arc::clone(&entries) }, |a, b| a.dir == b.dir);
     }
     entries
 }
@@ -252,6 +266,59 @@ pub(crate) fn classify_prompt_arrival(payload: &serde_json::Map<String, Value>, 
     "typed"
 }
 
+/// The reflex folders a call of `project` reads: the global one, then the project's own.
+fn reflex_dirs(global_dir: &Path, project: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs = vec![global_dir.join("reflexes")];
+    if let (Some(proj), Some(fleet_home)) = (project.filter(|p| !p.is_empty()), global_dir.parent()) {
+        dirs.push(fleet_home.join(proj).join("reflexes"));
+    }
+    dirs
+}
+
+fn in_scope(entry: &CachedReflex, project: Option<&str>) -> bool {
+    let ep = entry.project.as_str();
+    ep.is_empty() || ep == "*" || ep == "fleet" || project == Some(ep)
+}
+
+/// One live `signal: act` reflex, as the door index publishes it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ActReflex {
+    pub id: String,
+    /// The project whose seats hear it; None is every seat.
+    pub project: Option<String>,
+    pub routes: Vec<String>,
+    pub line: String,
+}
+
+/// The live act reflexes of the global folder, by id. A project's own folder holds none (`fleet reflex add --verb` writes here).
+pub(crate) fn act_reflexes(global_dir: &Path) -> Vec<ActReflex> {
+    let entries = load_reflex_dir(global_dir, &global_dir.join("reflexes"));
+    let mut out: Vec<ActReflex> = entries
+        .iter()
+        .filter_map(|e| {
+            let Trigger::Act(routes) = &e.trigger else { return None };
+            Some(ActReflex {
+                id: e.id.clone(),
+                project: Some(e.project.as_str()).filter(|p| !matches!(*p, "" | "*" | "fleet")).map(str::to_string),
+                routes: routes.clone(),
+                line: e.line.trim_start_matches(REFLEX_TAG).to_string(),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// The live `signal: refused` entry this project's seats hear, as (id, line with its slots unfilled).
+pub(crate) fn refused_steer(global_dir: &Path, project: Option<&str>) -> Option<(String, String)> {
+    reflex_dirs(global_dir, project).iter().rev().find_map(|dir| {
+        load_reflex_dir(global_dir, dir)
+            .iter()
+            .find(|e| matches!(e.trigger, Trigger::Refused) && in_scope(e, project))
+            .map(|e| (e.id.clone(), e.line.clone()))
+    })
+}
+
 /// Render live reflexes matching `prompt` and `arrival` under `<global>/reflexes/reflex-*.md`
 /// (and `<fleet>/<project>/reflexes/`), returning the budget-fitted block plus the delivered
 /// `(id, line)` pairs in delivery order.
@@ -263,19 +330,14 @@ pub(crate) fn reflex_lane_items_for_arrival(
     budget: usize,
 ) -> Option<(String, Vec<(String, String)>)> {
     if budget == 0 || prompt.trim().is_empty() { return None; }
-    let mut dirs: Vec<PathBuf> = vec![global_dir.join("reflexes")];
-    if let (Some(proj), Some(fleet_home)) = (project.filter(|p| !p.is_empty()), global_dir.parent()) {
-        dirs.push(fleet_home.join(proj).join("reflexes"));
-    }
     let mut matched: Vec<(String, String)> = Vec::new();
-    for dir in dirs {
+    for dir in reflex_dirs(global_dir, project) {
         let entries = load_reflex_dir(global_dir, &dir);
         for entry in entries.iter() {
-            let ep = entry.project.as_str();
-            let in_scope = ep.is_empty() || ep == "*" || ep == "fleet" || project == Some(ep);
             let arrival_ok = entry.arrivals.is_empty()
                 || arrival.is_none_or(|a| entry.arrivals.iter().any(|allowed| allowed.eq_ignore_ascii_case(a)));
-            if !in_scope || !arrival_ok || !entry.regex.is_match(prompt) { continue; }
+            let Trigger::Prompt(regex) = &entry.trigger else { continue };
+            if !in_scope(entry, project) || !arrival_ok || !regex.is_match(prompt) { continue; }
             matched.push((entry.id.clone(), entry.line.clone()));
         }
     }
@@ -321,8 +383,17 @@ fn read_posture_doc(path: &Path) -> Option<Result<serde_json::Map<String, Value>
     }
 }
 
-/// Render what stands about the owner beside the prompt, from `<chat_dir>/owner-notice` and the away flag's read status, capped to `budget` UTF-8 bytes.
-pub(crate) fn posture_lane(global_dir: &Path, chat_dir: Option<&Path>, budget: usize) -> Option<String> {
+/// A rendered posture notice paired with its unclipped canonical lines, so cadence digesting detects edits past the
+/// byte-budget cut while the emitted prompt note remains strictly within `budget`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PostureRender {
+    pub(crate) block: String,
+    pub(crate) canonical: String,
+}
+
+/// Render what stands about the owner beside the prompt, from `<chat_dir>/owner-notice` and the away flag's read status,
+/// capped to `budget` UTF-8 bytes, alongside the unclipped canonical lines for cadence digesting.
+pub(crate) fn posture_lane_with_canonical(global_dir: &Path, chat_dir: Option<&Path>, budget: usize) -> Option<PostureRender> {
     if budget == 0 { return None; }
     let dir = chat_dir.map(Path::to_path_buf).unwrap_or_else(|| global_dir.join("chat"));
     let mut lines: Vec<String> = Vec::new();
@@ -339,7 +410,20 @@ pub(crate) fn posture_lane(global_dir: &Path, chat_dir: Option<&Path>, budget: u
             Err(line) => lines.push(line),
         }
     }
-    join_within_budget(&lines, budget)
+    let block = join_within_budget(&lines, budget)?;
+    let canonical = lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(PostureRender { block, canonical })
+}
+
+/// Render what stands about the owner beside the prompt, from `<chat_dir>/owner-notice` and the away flag's read status, capped to `budget` UTF-8 bytes.
+#[cfg(test)]
+pub(crate) fn posture_lane(global_dir: &Path, chat_dir: Option<&Path>, budget: usize) -> Option<String> {
+    posture_lane_with_canonical(global_dir, chat_dir, budget).map(|r| r.block)
 }
 
 /// The effective settings map as the identity module reads it.
@@ -393,9 +477,7 @@ pub(crate) fn ending_lane(
         .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(entry)));
     if !entry.is_empty() && headless { return Ending::default(); }
     let render = |line: String, memo| {
-        // A clipped line is still visible, but it must not count as heard.
-        let whole = line.len() <= budget;
-        Ending { block: join_within_budget(&[line], budget), memo: whole.then_some(memo), over_budget: None }
+        Ending { block: join_within_budget(&[line], budget), memo: Some(memo), over_budget: None }
     };
     let arrival = arrival();
     if arrival == Arrival::Present {
@@ -411,7 +493,7 @@ pub(crate) fn ending_lane(
     let directive = if crate::away_ending::has_explicit_directive_config(settings, mode) {
         crate::away_ending::ending_directive(settings, face.as_deref())
     } else {
-        match (mode, face) {
+        match (mode, face.as_deref()) {
             ("headline", Some(f)) => format!("End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face {f}"),
             ("headline", None) => "End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face".to_string(),
             (_, Some(f)) => format!("A passive turn's ending line ends with your face {f}."),
@@ -419,17 +501,24 @@ pub(crate) fn ending_lane(
         }
     };
     if arrival == Arrival::Pending {
+        // Most prompts he types arrive here. A context that heard the whole rule gets its short form; the next passive turn
+        // says the whole again.
+        let known = crate::away_ending::has_explicit_directive_config(settings, mode) && matches!(heard(), Ok(Some(_)));
+        let directive = if known { crate::away_ending::ending_short(settings, face.as_deref()) } else { directive };
         return render(
             format!("{POSTURE_TAG}pending: this prompt's source is recorded after this hook. If the owner wrote it, answer them and end normally; otherwise the passive ending: {directive}"),
             serde_json::json!(["pending", null]),
         );
     }
-    let fp = fleetd_infra::crypto::sha256_hex(format!("{mode}\0{directive}").as_bytes())[..16].to_string();
+    let line = format!("{POSTURE_TAG}passive ending: {directive}");
+    // What is remembered is what was said: a line cut to its room is one saying, and more room is another (fleet/299: a cut
+    // line left no memo, so it was said again on every notice).
+    let cut = if line.len() > budget { format!("\0cut:{budget}") } else { String::new() };
+    let fp = fleetd_infra::crypto::sha256_hex(format!("{mode}\0{directive}{cut}").as_bytes())[..16].to_string();
     let memo = serde_json::json!(["passive", fp]);
     if matches!(heard(), Ok(Some(ref prior)) if *prior == memo) {
         return Ending { block: None, memo: Some(memo), over_budget: None };
     }
-    let line = format!("{POSTURE_TAG}passive ending: {directive}");
     let past = crate::hooktext::over(&line, crate::hooktext::posture_line_chars(settings));
     let mut out = render(line, memo);
     if past > 0 {
@@ -564,7 +653,7 @@ fn fold_owed(line: &str, owed: usize) -> String {
     if owed == 0 {
         return line.to_string();
     }
-    let yours = format!("{owed} yours: fleet chat pending, fleet chat meld status, land_runs/tickets/Git/retirement receipts");
+    let yours = format!("{owed} yours: fleet chat pending, fleet chat meld status");
     const HEAD: &str = "obligations: ";
     if let Some(at) = line.find(HEAD) {
         let rest = &line[at + HEAD.len()..];
@@ -596,7 +685,7 @@ mod tests {
         );
         let clipped = render(16, None);
         assert_eq!(clipped.block.as_deref(), Some("[fleet posture]"));
-        assert!(clipped.memo.is_none(), "a fragment must not count as the full ending");
+        assert!(render(16, clipped.memo.clone()).block.is_none(), "the same cut line is said once, not on every notice");
         let heard = render(640, clipped.memo);
         assert!(heard.block.as_deref().is_some_and(|s| s.contains("passive ending: End a passive turn")));
         assert!(heard.memo.is_some(), "a complete directive must be remembered");
@@ -692,7 +781,6 @@ mod tests {
     }
 
     fn run_ups(global: &std::path::Path, payload: serde_json::Value) -> String {
-        use crate::duty::HooksDuty;
         use fleetd_infra::duty::{Call as DutyCall, Duty, Roster};
         use std::time::{Duration, Instant};
 
@@ -703,7 +791,7 @@ mod tests {
             }
         }
 
-        let duty = HooksDuty::open(global).expect("open hooks duty");
+        let duty = crate::rulewall::open(global).expect("open hooks duty");
         let mut env = serde_json::Map::new();
         env.insert("HOME".into(), serde_json::json!(global.to_string_lossy()));
         let req = serde_json::json!({
@@ -886,7 +974,7 @@ mod tests {
         );
         assert_eq!(
             owed.as_deref(),
-            Some("[fleet state] obligations: 3 open (3 yours: fleet chat pending, fleet chat meld status, land_runs/tickets/Git/retirement receipts) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
+            Some("[fleet state] obligations: 3 open (3 yours: fleet chat pending, fleet chat meld status) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
         );
     }
 
@@ -901,7 +989,7 @@ mod tests {
         assert_eq!(state_lane(&dir, 640, false, 0), None);
         assert_eq!(
             state_lane(&dir, 640, true, 2).as_deref(),
-            Some("[fleet state] obligations: 2 open (2 yours: fleet chat pending, fleet chat meld status, land_runs/tickets/Git/retirement receipts) \u{00b7} unread: bones pulse not published")
+            Some("[fleet state] obligations: 2 open (2 yours: fleet chat pending, fleet chat meld status) \u{00b7} unread: bones pulse not published")
         );
         let _ = fs::remove_dir_all(&dir);
     }

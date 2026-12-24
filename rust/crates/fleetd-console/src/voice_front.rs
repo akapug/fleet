@@ -15,7 +15,7 @@ use fleetd_chat::store::{slug, ChatStore};
 use fleetd_chat::wait::WakePlane;
 use fleetd_chat::wake::{PlaneSink, RoomWatch};
 use fleetd_infra::fs::read_regular;
-use fleetd_infra::time::{age_m_hm, UtcTimestamp};
+use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -60,14 +60,12 @@ const REGISTRY_FILE_MAX_BYTES: u64 = 64 * 1024;
 /// Maximum seats included in the dynamic routing table prompt block.
 const MAX_ROUTING_TABLE_SEATS: usize = 24;
 
-/// Maximum bytes read when sampling the land-flow scoreboard JSON cache.
-const LAND_FLOW_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// TTL for in-memory live briefing snapshots so rapid voice turns avoid redundant reads.
 pub(crate) const BRIEFING_CACHE_TTL: Duration = Duration::from_secs(15);
 
 const FRONT_SYSTEM_RULES: &str = "\
 You are the fast spoken triage front agent for Fleet. Keep every spoken reply plain, natural, intelligent, and concise for TTS (1-3 short sentences, no markdown, no code fences, no bullet lists).\n\
-ANSWER FIRST: You have a LIVE BRIEFING (stack status, land scoreboard, capacity load, lead headlines, open directives, top P0 tasks), a LIVE STATUS DIGEST, and a ROUTING TABLE.\n\
+ANSWER FIRST: You have a LIVE BRIEFING (stack status, capacity load, lead headlines, open directives, top P0 tasks), a LIVE STATUS DIGEST, and a ROUTING TABLE.\n\
 - Answer status questions, 'what is X', 'who is doing Y', greetings, or conversational check-ins YOURSELF in 1-3 concrete spoken sentences grounded in the briefing/digest. Never say only 'Asking the lead' when you can give a useful answer, and read 'bar < N' accurately (values above N are high/over-budget, not low).\n\
 - Forward ONLY when the owner asks for new engineering work, a bug fix, a seat/config change, an investigation of facts missing from the briefing, or a decision/ruling to route. If the briefing lacks the fact needed to answer, ALWAYS forward rather than answering 'I cannot confirm'.\n\
 ROLE BOUNDARIES (when forwarding):\n\
@@ -167,7 +165,6 @@ impl FrontConfig {
 #[derive(Clone, Debug, Default)]
 pub struct LiveBriefing {
     pub stack_top: Vec<String>,
-    pub land_scoreboard: String,
     pub capacity_load: String,
     pub open_directives: Vec<String>,
     pub top_p0_tasks: Vec<String>,
@@ -203,11 +200,6 @@ impl LiveDigest {
                 out.push_str(line);
                 out.push('\n');
             }
-        }
-        if !self.briefing.land_scoreboard.is_empty() {
-            out.push_str("Land scoreboard: ");
-            out.push_str(&self.briefing.land_scoreboard);
-            out.push('\n');
         }
         if !self.briefing.capacity_load.is_empty() {
             out.push_str("Capacity load: ");
@@ -363,7 +355,7 @@ impl VoiceFront {
         let spawned = std::thread::Builder::new().name("voice-front".into()).spawn(move || {
             let _guard = guard;
             let store = ChatStore::new(&chat_dir, &state_root).with_settings_root(&settings_root);
-            run_turn(&store, &owner_name, &utterance, &digest, &cfg, &closing);
+            fleetd_infra::dutyio::fold("voice-front", || run_turn(&store, &owner_name, &utterance, &digest, &cfg, &closing));
         });
         spawned.is_ok()
     }
@@ -572,66 +564,6 @@ pub(crate) fn summarize_stack_output(stdout: &str) -> Vec<String> {
     out
 }
 
-/// Read and summarize `<cache>/pack-vitals/land-flow.json`'s `scoreboard` section (bounded regular read).
-pub(crate) fn read_land_flow_scoreboard(path: Option<&Path>) -> String {
-    let owned_default = if path.is_none() { default_land_flow_path() } else { None };
-    let Some(target) = path.or(owned_default.as_deref()) else {
-        return String::new();
-    };
-    let Ok(meta) = std::fs::symlink_metadata(target) else {
-        return String::new();
-    };
-    if !meta.file_type().is_file() || meta.len() > LAND_FLOW_MAX_BYTES {
-        return String::new();
-    }
-    let Ok(bytes) = read_regular(target) else {
-        return String::new();
-    };
-    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
-        return String::new();
-    };
-    summarize_land_flow_doc(&doc)
-}
-
-fn default_land_flow_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        if !xdg.trim().is_empty() {
-            return Some(PathBuf::from(xdg).join("pack-vitals").join("land-flow.json"));
-        }
-    }
-    let home = std::env::var("HOME").ok()?;
-    if home.trim().is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(home).join(".cache").join("pack-vitals").join("land-flow.json"))
-}
-
-pub(crate) fn summarize_land_flow_doc(doc: &Value) -> String {
-    let Some(sb) = doc.get("scoreboard").and_then(Value::as_object) else {
-        return String::new();
-    };
-    let mut parts = Vec::new();
-    if let Some(d) = sb.get("open_tickets").or_else(|| sb.get("depth")).and_then(Value::as_u64) {
-        parts.push(format!("depth={d} tickets"));
-    }
-    if let Some(m) = sb.get("oldest_min").and_then(Value::as_f64) {
-        parts.push(format!("oldest={}", age_m_hm(m * 60.0)));
-    }
-    if let Some(l) = sb.get("landed_per_h").and_then(Value::as_f64) {
-        parts.push(format!("landed={l:.1}/h"));
-    }
-    if let Some(t) = sb.get("tickets_per_h").and_then(Value::as_f64) {
-        parts.push(format!("intake={t:.1}/h"));
-    }
-    if let Some(r) = sb.get("static_reds_per_landing").and_then(Value::as_f64) {
-        parts.push(format!("static_reds/land={r:.2}"));
-    }
-    if let Some(z) = sb.get("zeros_open").and_then(Value::as_u64) {
-        parts.push(format!("zeros_open={z}"));
-    }
-    parts.join(", ")
-}
-
 /// Summarize `fleet capacity board --json` into one compact load line (`family=MODE(lanes)`).
 pub(crate) fn summarize_capacity_board(doc: &Value) -> String {
     let mut parts = Vec::new();
@@ -699,8 +631,9 @@ pub(crate) fn summarize_p0_tasks(rows: &[Value]) -> Vec<String> {
     let mut p0: Vec<(bool, String, String, String)> = Vec::new();
     for r in rows {
         let prio = r.get("priority").and_then(Value::as_str).unwrap_or("");
-        let status = r.get("status").and_then(Value::as_str).unwrap_or("");
-        if !prio.eq_ignore_ascii_case("P0") || !matches!(status, "open" | "active") {
+        // A native record says `state`, a routed row `status`.
+        let status = r.get("status").or_else(|| r.get("state")).and_then(Value::as_str).unwrap_or("");
+        if !prio.eq_ignore_ascii_case("P0") || !matches!(status, "open" | "active" | "late" | "in_progress") {
             continue;
         }
         let id = r.get("id").and_then(Value::as_str).unwrap_or("").trim();
@@ -786,7 +719,7 @@ fn read_json_bounded(path: &Path) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Build the dynamic routing table from live chat roster, `<global>/seats/*.json`, and project
+/// Build the dynamic routing table from live chat roster, the seat records (`fleetd_seats::record::record_files`), and project
 /// team registries (`<fleet_home>/*/registry.json`), enriched with generic standing role duties.
 pub(crate) fn build_routing_table(
     store: &ChatStore,
@@ -794,43 +727,33 @@ pub(crate) fn build_routing_table(
     roster: &Map<String, Value>,
 ) -> Vec<String> {
     let mut meta_by_seat: BTreeMap<String, SeatRegistryMeta> = BTreeMap::new();
-    let seats_dir = store.fleet_global().join("seats");
-    if let Ok(entries) = std::fs::read_dir(&seats_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Some(val) = read_json_bounded(&path) else {
-                continue;
-            };
-            let archived = val.get("retired").and_then(Value::as_bool).unwrap_or(false)
-                || val.get("archived").and_then(Value::as_bool).unwrap_or(false);
-            let field = |k: &str| {
-                val.get(k)
-                    .and_then(Value::as_str)
-                    .map(|s| single_line(s.trim()))
-                    .unwrap_or_default()
-            };
-            let duty = ["duties", "duty", "description", "notes", "purpose"]
-                .iter()
-                .map(|k| field(k))
-                .find(|s| !s.is_empty())
-                .unwrap_or_default();
-            meta_by_seat.insert(
-                stem.to_ascii_lowercase(),
-                SeatRegistryMeta {
-                    role: field("role"),
-                    project: field("project"),
-                    family: field("family"),
-                    duty,
-                    archived,
-                },
-            );
-        }
+    for (stem, path) in fleetd_seats::record::record_files(store.fleet_global(), &store.global_dir) {
+        let Some(val) = read_json_bounded(&path) else {
+            continue;
+        };
+        let archived = val.get("retired").and_then(Value::as_bool).unwrap_or(false)
+            || val.get("archived").and_then(Value::as_bool).unwrap_or(false);
+        let field = |k: &str| {
+            val.get(k)
+                .and_then(Value::as_str)
+                .map(|s| single_line(s.trim()))
+                .unwrap_or_default()
+        };
+        let duty = ["duties", "duty", "description", "notes", "purpose"]
+            .iter()
+            .map(|k| field(k))
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        meta_by_seat.insert(
+            stem.to_ascii_lowercase(),
+            SeatRegistryMeta {
+                role: field("role"),
+                project: field("project"),
+                family: field("family"),
+                duty,
+                archived,
+            },
+        );
     }
 
     // Read sibling `<fleet_home>/*/registry.json` team roles when global dir lives under `<fleet_home>/_global`.
@@ -1375,6 +1298,8 @@ fn observed_stamp(read: Option<(u64, u64, u64)>, stamp: Option<RoomStamp>) -> Op
     stamp.filter(|&(dev, ino, len, _, _)| read == Some((dev, ino, len)))
 }
 
+static VOICE_WATCH_WARNED: AtomicBool = AtomicBool::new(false);
+
 /// Event-driven watcher over `room` using `RoomWatch` + `WakePlane`: waits until the room file's
 /// stamp changes, then reads only appended tail bytes (falling back to a full `read_checked` only
 /// on rotation/truncation), and speaks a short follow-up into `dm-<voice_front_seat>` when a reply
@@ -1389,7 +1314,13 @@ fn watch_and_followup(
 ) {
     let wake = Arc::new(WakePlane::new());
     let watch = RoomWatch::new(&store.chat_dir, Arc::new(PlaneSink(Arc::clone(&wake))));
-    let _watched = watch.start();
+    if watch.start() {
+        VOICE_WATCH_WARNED.store(false, Ordering::Relaxed);
+    } else if let Some(why) = watch.watch_why() {
+        if !VOICE_WATCH_WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!("fleetd-console: voice-front room watch unavailable, falling back to polling: {why}");
+        }
+    }
     let deadline = Instant::now() + fleetd_infra::time::safe_duration_secs(cfg.wait_s);
 
     // Initial bounded check + record the file identity and byte end offset right after our forward.
@@ -1532,7 +1463,7 @@ fn build_followup_speech(who: &str, reply_text: &str, cfg: &FrontConfig) -> Stri
     }
     let body = no_think_chat_body(
         &cfg.model,
-        cfg.max_tokens.min(120),
+        cfg.max_tokens,
         vec![
             json!({"role": "system", "content": FOLLOWUP_SYSTEM_RULES}),
             json!({"role": "user", "content": format!("{who}: {reply_text}")}),
@@ -1588,6 +1519,27 @@ fn clip_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two records of one seat: the routing line says the one `fleet seat where` reads, never the leftover in the fleet
+    /// global; a seat with only the old one is still said.
+    #[test]
+    fn routing_reads_the_seats_record_not_the_leftover() {
+        let root = std::env::temp_dir().join(format!("voice-one-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (global, state) = (root.join("_global"), root.join("_global/fleetd-front"));
+        for (dir, seat, project) in [(&global, "two", "stale-proj"), (&state, "two", "right-proj"), (&global, "lone", "old-proj")] {
+            let register = fleetd_seats::record::Register::new(dir.join("seats"), global.join("launch")).with_global_dir(&global);
+            let mut record = json!({"seat": seat, "project": project}).as_object().cloned().unwrap();
+            fleetd_seats::record::put_map(&register, seat, &mut record).unwrap();
+        }
+        let store = ChatStore::new(state.join("chat"), &state).with_settings_root(&global);
+        let cfg = FrontConfig::read(&ChatSettings::new(&state));
+        let roster = json!({"two": {}, "lone": {}}).as_object().cloned().unwrap();
+        let said = build_routing_table(&store, &cfg, &roster).join("\n");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(said.contains("right-proj") && !said.contains("stale-proj"), "{said}");
+        assert!(said.contains("old-proj"), "{said}");
+    }
 
     #[test]
     fn reply_appended_before_first_stat_still_needs_reading() {
@@ -1660,21 +1612,6 @@ mod tests {
         assert_eq!(stack.len(), 3, "{stack:?}");
         assert!(stack[0].contains("3.5 MB/s") && stack[2].contains("2 fab OK"));
 
-        let land = summarize_land_flow_doc(&json!({
-            "scoreboard": {"open_tickets": 6, "oldest_min": 22, "landed_per_h": 10.3, "tickets_per_h": 15.5, "static_reds_per_landing": 0.17, "zeros_open": 1}
-        }));
-        assert!(
-            land.contains("depth=6 tickets")
-                && land.contains("oldest=22m")
-                && land.contains("landed=10.3/h")
-                && land.contains("zeros_open=1"),
-            "{land}"
-        );
-        let land_long = summarize_land_flow_doc(&json!({
-            "scoreboard": {"oldest_min": 118}
-        }));
-        assert_eq!(land_long, "oldest=1h58m");
-
         let cap = summarize_capacity_board(&json!({
             "mode_lines": [
                 "  mode alpha MIDDLE auto why: x lanes 17/9 (pace)",
@@ -1690,6 +1627,13 @@ mod tests {
         ]);
         assert_eq!(p0.len(), 1);
         assert!(p0[0].contains("task/1") && p0[0].contains("demo-lander") && p0[0].contains("12-21T12:00"));
+        // As duty 8 hands them over: a native record says `state`, a routed row `status`.
+        let p0 = summarize_p0_tasks(&[
+            json!({"id": "task/3", "priority": "P0", "state": "late", "title": "native"}),
+            json!({"id": "proj/4", "priority": "P0", "status": "in_progress", "title": "routed"}),
+            json!({"id": "task/5", "priority": "P0", "state": "done", "title": "closed"}),
+        ]);
+        assert!(p0.len() == 2 && p0[0].starts_with("proj/4") && p0[1].starts_with("task/3"), "{p0:?}");
     }
 
     #[test]

@@ -2,8 +2,9 @@
 //! byte-exact `arc-chat-row/1\n` Ed25519 `ksig` signing/verification, keyring &
 //! `machine-keys.json`, 72 `SUBSYSTEMS`, and `verify` (RC 0/1/3).
 
+use fleetd_infra::filecache::FileStamp;
 use crate::error::{ChatError, Result, RC_CLEAN, RC_FINDING, RC_UNKNOWN};
-use crate::types::{ChatRow, Ksig, SigVerdict, VerifyRowResult, VerifySummary};
+use crate::types::{ChatRow, Ksig, VerifyRowResult, VerifySummary};
 use fleetd_infra::crypto;
 pub use fleetd_infra::crypto::{blake2b, blake2b_hex};
 use fleetd_infra::fs::LockGuard;
@@ -219,9 +220,83 @@ pub fn seat_key(seat: &str) -> String {
     format!("{}-{hash}", slug(seat))
 }
 
+/// The front's default state-root folder beneath `<fleet home>/_global`.
+pub const FRONT_STATE_DIR: &str = "fleetd-front";
+
 /// Canonical DM room name `dm-<seat_key>`.
 pub fn dm_room(to: &str) -> String {
     format!("{DM_PREFIX}{}", seat_key(to))
+}
+
+/// Read `fleetd.chat_dir` under `global`, confined to relative normal path components (default `"chat"`).
+/// An override that escapes the root (absolute path, `..`, or empty) reads as `"chat"`.
+pub fn chat_dir_setting(global: &Path) -> String {
+    let raw = crate::settings::Settings::new(global)
+        .foreign("fleetd.chat_dir")
+        .and_then(|v| v.as_str().map(str::to_owned));
+    match raw {
+        Some(s) => {
+            let trimmed = s.trim();
+            let p = Path::new(trimmed);
+            if trimmed.is_empty()
+                || p.is_absolute()
+                || p.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                "chat".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        None => "chat".to_owned(),
+    }
+}
+
+/// The ONE canonical reader of the chat store's `(chat_dir, state_root)` for an estate rooted at `global`.
+///
+/// 1. When `bound` (`(chat_dir, state_root)`) is supplied by the composed front, it is authoritative.
+/// 2. Otherwise, read `fleetd.chat_dir` under `global` (default `"chat"`). When `<global>/fleetd-front`
+///    exists as a directory (the live routed estate and split-root harnesses), `state_root` is
+///    `<global>/fleetd-front` and `chat_dir` is `<global>/fleetd-front/<rel>`.
+/// 3. Otherwise (coincident single-root staging or unit tests with no `fleetd-front` subtree),
+///    `state_root` is `global` and `chat_dir` is `<global>/<rel>`.
+pub fn resolve_store_paths(global: &Path, bound: Option<(&Path, &Path)>) -> (PathBuf, PathBuf) {
+    if let Some((chat_dir, state_root)) = bound {
+        return (chat_dir.to_path_buf(), state_root.to_path_buf());
+    }
+    let rel = chat_dir_setting(global);
+    let front = global.join(FRONT_STATE_DIR);
+    if front.is_dir() {
+        (front.join(rel), front)
+    } else {
+        (global.join(rel), global.to_path_buf())
+    }
+}
+
+/// The ONE canonical `ChatStore` constructor for an estate rooted at `global` (with optional front-bound
+/// `(chat_dir, state_root)`), always binding `settings_root` to `global`.
+pub fn resolve_chat_store(global: &Path, bound: Option<(&Path, &Path)>) -> ChatStore {
+    let (chat_dir, state_root) = resolve_store_paths(global, bound);
+    ChatStore::new(chat_dir, state_root).with_settings_root(global)
+}
+
+pub fn address_dm_text(seat: &str, text: &str) -> String {
+    let seat = seat.trim();
+    if seat.is_empty() {
+        return text.to_owned();
+    }
+    let trimmed = text.trim_start();
+    if let Some(after_at) = trimmed.strip_prefix('@') {
+        if after_at.len() >= seat.len()
+            && after_at[..seat.len()].eq_ignore_ascii_case(seat)
+            && after_at[seat.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '-'))
+        {
+            return text.to_owned();
+        }
+    }
+    format!("@{seat} {text}")
 }
 
 /// Sanitize control characters for display/diagnostics (`_dsan`).
@@ -578,6 +653,9 @@ pub struct ChatStore {
     pub chat_dir: PathBuf,
     pub global_dir: PathBuf,
     settings_root: Option<PathBuf>,
+    /// The harness session one call proved it is the seat's own run in ([`crate::delivery::OWN_CALL`]); None on every
+    /// store a call did not bind.
+    own_call: Option<String>,
 }
 
 /// Create `dir` (and any missing parents). When `dir` is a dangling symlink (e.g.
@@ -606,12 +684,18 @@ pub fn ensure_dir_following_dangling_link(dir: &Path) -> std::io::Result<()> {
 
 impl ChatStore {
     pub fn new(chat_dir: impl Into<PathBuf>, global_dir: impl Into<PathBuf>) -> Self {
-        Self { chat_dir: chat_dir.into(), global_dir: global_dir.into(), settings_root: None }
+        Self { chat_dir: chat_dir.into(), global_dir: global_dir.into(), settings_root: None, own_call: None }
     }
 
     /// Override the directory `settings.json` is read from when the front's state root (`global_dir`)
     /// sits beneath the estate's `_global` directory (`<global>/fleetd-front`).
     pub fn with_settings_root(mut self, settings_root: impl Into<PathBuf>) -> Self { self.settings_root = Some(settings_root.into()); self }
+
+    /// This store as one call sees it, with the session that call proved it is the seat's own run in.
+    pub fn with_own_call(mut self, session: Option<&str>) -> Self { self.own_call = session.filter(|s| !s.is_empty()).map(str::to_owned); self }
+
+    /// The session this store's call is proved the seat's own run in ([`Self::with_own_call`]).
+    pub fn own_call(&self) -> Option<&str> { self.own_call.as_deref() }
 
     /// The directory `settings.json` is read from (`settings_root` when bound, else `global_dir`).
     pub fn settings_root(&self) -> &Path { self.settings_root.as_deref().unwrap_or(&self.global_dir) }
@@ -1007,23 +1091,6 @@ impl ChatStore {
 
     pub fn load_machine_key_states(&self) -> Result<BTreeMap<String, String>> {
         crate::machinekey::states(&self.global_dir)
-    }
-
-    /// Verify a single raw JSON row value and return a typed `SigVerdict` + optional detail.
-    pub fn verify_row_ksig(
-        &self,
-        raw: &Value,
-        ring: &BTreeMap<String, String>,
-        machine_states: &BTreeMap<String, String>,
-        aliases: &BTreeMap<String, BTreeSet<String>>,
-    ) -> (SigVerdict, Option<String>) {
-        let (state, detail) = self.verify_row_value(raw, ring, machine_states, aliases);
-        let verdict = match state.as_str() {
-            STATE_VERIFIED => SigVerdict::Verified,
-            STATE_UNSIGNED => SigVerdict::Unsigned,
-            _ => SigVerdict::BadSig,
-        };
-        (verdict, detail)
     }
 
     /// Verify a single raw JSON row value against keyring, machine keys, and optional actor aliases.
@@ -1506,7 +1573,7 @@ impl ChatStore {
             }
         };
 
-        let stat = FileStatStamp::from_metadata(&md);
+        let stat = FileStamp::from_meta(&md);
         if cursor.initialized
             && cursor.stat == stat
             && cursor.offset == stat.len
@@ -1547,7 +1614,7 @@ impl ChatStore {
                 };
             }
         };
-        let fstat = FileStatStamp::from_metadata(&fmd);
+        let fstat = FileStamp::from_meta(&fmd);
         let mut bytes_read = 0u64;
 
         // Append-only fast path requires same (dev, ino), strict growth (`len > offset`),
@@ -2112,51 +2179,6 @@ impl VerifyContext {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct FileStatStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    ctime_sec: i64,
-    ctime_nsec: i64,
-}
-
-impl FileStatStamp {
-    #[cfg(unix)]
-    fn from_metadata(md: &fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            dev: md.dev(),
-            ino: md.ino(),
-            len: md.len(),
-            mtime_sec: md.mtime(),
-            mtime_nsec: md.mtime_nsec(),
-            ctime_sec: md.ctime(),
-            ctime_nsec: md.ctime_nsec(),
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn from_metadata(md: &fs::Metadata) -> Self {
-        let mtime = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
-        Self {
-            dev: 0,
-            ino: 0,
-            len: md.len(),
-            mtime_sec: mtime.0,
-            mtime_nsec: mtime.1,
-            ctime_sec: mtime.0,
-            ctime_nsec: mtime.1,
-        }
-    }
-}
-
 /// Summary verdict from [`ChatStore::verify_room_incremental_bounded`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncrementalRoomVerdict {
@@ -2175,7 +2197,7 @@ const MAX_TRACKED_FINDINGS_PER_ROOM: usize = 512;
 #[derive(Debug, Clone, Default)]
 pub struct RoomVerifyCursor {
     initialized: bool,
-    stat: FileStatStamp,
+    stat: FileStamp,
     offset: u64,
     proof_tail: Vec<u8>,
     ctx_fingerprint: [u8; 32],
@@ -2715,5 +2737,65 @@ mod incremental_seek_tests {
                 assert_eq!(fields.compute(), payload_for(&row), "payload mismatch on {s}");
             }
         }
+    }
+
+    #[test]
+    fn resolve_chat_store_prefers_bound_then_live_front_then_coincident_and_confines_setting() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("chat-resolve-{}-{stamp}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Coincident root (no fleetd-front subdir): falls back to <global>/chat.
+        let s0 = resolve_chat_store(&root, None);
+        assert_eq!(s0.chat_dir, root.join("chat"));
+        assert_eq!(s0.global_dir, root);
+        assert_eq!(s0.settings_root(), root.as_path());
+
+        // Split-root estate (<global>/fleetd-front exists): resolves <global>/fleetd-front/chat.
+        let front = root.join(FRONT_STATE_DIR);
+        fs::create_dir_all(&front).unwrap();
+        let s1 = resolve_chat_store(&root, None);
+        assert_eq!(s1.chat_dir, front.join("chat"));
+        assert_eq!(s1.global_dir, front);
+        assert_eq!(s1.settings_root(), root.as_path());
+
+        // Custom confined fleetd.chat_dir is honored beneath fleetd-front; escaping paths fall back to "chat".
+        fs::write(root.join("settings.json"), r#"{"fleetd.chat_dir":"talk"}"#).unwrap();
+        assert_eq!(resolve_chat_store(&root, None).chat_dir, front.join("talk"));
+        fs::write(root.join("settings.json"), r#"{"fleetd.chat_dir":"../escape"}"#).unwrap();
+        assert_eq!(resolve_chat_store(&root, None).chat_dir, front.join("chat"));
+
+        // Explicit front-bound (chat_dir, state_root) always wins.
+        let bound_chat = root.join("custom-bus");
+        let bound_state = root.join("custom-state");
+        let s2 = resolve_chat_store(&root, Some((&bound_chat, &bound_state)));
+        assert_eq!(s2.chat_dir, bound_chat);
+        assert_eq!(s2.global_dir, bound_state);
+        assert_eq!(s2.settings_root(), root.as_path());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn address_dm_text_prefixes_seat_once_and_makes_machine_dm_deliverable() {
+        assert_eq!(address_dm_text("seat-b", "[ACT] task/1 is yours now"), "@seat-b [ACT] task/1 is yours now");
+        assert_eq!(address_dm_text("seat-b", "@seat-b [ACT] already addressed"), "@seat-b [ACT] already addressed");
+        assert_eq!(address_dm_text("seat-b", "@SEAT-B: hi"), "@SEAT-B: hi");
+        assert_eq!(address_dm_text("seat-b", "@seat-b2 not me"), "@seat-b @seat-b2 not me");
+
+        let settings = crate::settings::Settings::new(Path::new("/nonexistent-store-for-tests"));
+        let scope = crate::deliverable::Scope::default();
+        let lane = dm_room("seat-b");
+        let bare = serde_json::json!({"from": "goal-steps", "text": "[ACT] task/1 is yours now"});
+        assert!(
+            !crate::deliverable::deliverable(&settings, bare.as_object().unwrap(), "seat-b", &lane, &scope, false, true),
+            "control: bare machine DM without @seat is not deliverable"
+        );
+        let addressed = serde_json::json!({"from": "goal-steps", "text": address_dm_text("seat-b", "[ACT] task/1 is yours now")});
+        assert!(
+            crate::deliverable::deliverable(&settings, addressed.as_object().unwrap(), "seat-b", &lane, &scope, false, true),
+            "addressed machine DM must be deliverable to seat-b"
+        );
     }
 }

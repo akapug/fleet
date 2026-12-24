@@ -1076,22 +1076,21 @@ mod tests {
         let beacons = registry_dir(&global);
         fs::create_dir_all(&beacons).unwrap();
         let settings = settings_at(&global);
-        let now = 1_000_000.0;
-        // A row whose pid is running (pid 1 always exists under /proc here) is kept however old.
-        fs::write(beacons.join("live.1.json"), b"{}").unwrap();
-        // A dead-pid row far past the horizon with no history budget is dropped.
-        fs::write(beacons.join("dead.999999.json"), b"{}").unwrap();
-        // Force the mtime of the dead row far in the past so age > horizon and > history.
-        let dead = beacons.join("dead.999999.json");
-        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs((now as u64).saturating_sub(10_000_000));
-        let f = fs::OpenOptions::new().write(true).open(&dead).unwrap();
-        f.set_modified(old).unwrap();
-        drop(f);
-        let (kept, dropped) = select(&beacons, None, now, Path::new("/proc"), &settings).unwrap();
+        // Both rows are too old for history. Only the fixture's process table can save one;
+        // PID 1 is deliberately absent here even though it exists on the host.
+        let proc = global.join("proc");
+        fs::create_dir_all(proc.join("4242")).unwrap();
+        let now = horizon_s(&settings).max(settings.number("beacons.history_s")) + 1.0;
+        for name in ["live.4242.json", "dead.1.json"] {
+            let path = beacons.join(name);
+            fs::write(&path, b"{}").unwrap();
+            fs::File::open(path).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        let (kept, dropped) = select(&beacons, None, now, &proc, &settings).unwrap();
         let kept_names: Vec<&str> = kept.iter().map(|r| r.name.as_str()).collect();
         let dropped_names: Vec<&str> = dropped.iter().map(|r| r.name.as_str()).collect();
-        assert!(kept_names.contains(&"live.1.json"), "a running pid keeps its row: {kept_names:?}");
-        assert!(dropped_names.contains(&"dead.999999.json"), "a dead pid past the horizon is dropped: {dropped_names:?}");
+        assert_eq!(kept_names, ["live.4242.json"]);
+        assert_eq!(dropped_names, ["dead.1.json"]);
         let _ = fs::remove_dir_all(&global);
     }
 

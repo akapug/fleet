@@ -1,48 +1,16 @@
 
 #![forbid(unsafe_code)]
 
+use fleetd_infra::filecache::FileStamp;
 use crate::seat_passes::{clock_day_hm, locked_write_json, parse_ts_epoch};
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-
-// ============================================================================
-// Shared glob matcher (`fnmatch.fnmatchcase` parity for widthresource / lanefill)
-// ============================================================================
-
-/// Case-sensitive glob matching (`*` and `?`), matching Python `fnmatch.fnmatchcase` for seat/resource patterns.
-pub fn fnmatch_case(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
 
 // ============================================================================
 // 1. Family Lanes (`familylanes.py`)
@@ -106,7 +74,8 @@ pub fn top_holder(records: &BTreeMap<String, Value>, seats: &[String]) -> TopHol
             .unwrap_or(seat_lower);
         let priority = rec.get("priority").and_then(Value::as_str).map(String::from);
         let rank = priority_rank(priority.as_deref());
-        let created = rec.get("created").and_then(parse_ts_epoch).unwrap_or(f64::INFINITY);
+        // A routed row carries no `created`; its `ts` is when it was filed.
+        let created = rec.get("created").or_else(|| rec.get("ts")).and_then(parse_ts_epoch).unwrap_or(f64::INFINITY);
         let title = rec.get("title").and_then(Value::as_str).map(String::from);
         let cand = RankedRow { rank, created, rid: rid.clone(), seat: seat_name, title, priority };
         let replace = match &best {
@@ -158,7 +127,7 @@ pub fn width_resource_binding(rules: &[String], seat: &str) -> Option<String> {
     let seat_low = seat.to_lowercase();
     for word in rules.iter().rev() {
         let Some((pat, src)) = word.split_once('=') else { continue };
-        if fnmatch_case(&pat.to_lowercase(), &seat_low) {
+        if fleetd_infra::glob::fnmatch_case(&seat_low, &pat.to_lowercase()) {
             return Some(src.to_string());
         }
     }
@@ -176,10 +145,17 @@ pub fn width_text(running: Option<i64>, effective: Option<i64>) -> String {
     }
 }
 
+/// A seat's lanes as its board line says them: the working helpers of its width, the parked ones (each only waits for a machine
+/// and fills no lane) apart, and the most it may have alive. With none parked, `width_text`.
+pub fn lanes_text(running: Option<i64>, effective: Option<i64>, parked: Option<i64>, limit: Option<i64>) -> String {
+    let Some(parked) = parked.filter(|p| *p > 0) else { return width_text(running, effective) };
+    let limit = limit.map_or_else(String::new, |n| format!(" (limit {n})"));
+    format!("{} working, {parked} parked{limit}", width_text(running.map(|r| r - parked), effective))
+}
+
 pub fn width_clause(
     under: bool,
-    running: Option<i64>,
-    effective: Option<i64>,
+    width: &str,
     held: Option<i64>,
     resource: Option<&str>,
 ) -> Option<String> {
@@ -189,28 +165,25 @@ pub fn width_clause(
     let h_str = held.map_or_else(|| "None".into(), |h| h.to_string());
     let plural = if held == Some(1) { "" } else { "s" };
     Some(format!(
-        "width {}, {h_str} row{plural} held; idle {}",
-        width_text(running, effective),
+        "width {width}, {h_str} row{plural} held; idle {}",
         resource.unwrap_or("None")
     ))
 }
 
-pub fn deficit_clause(running: Option<i64>, effective: Option<i64>, deficit: Option<&str>) -> Option<String> {
+pub fn deficit_clause(width: &str, deficit: Option<&str>) -> Option<String> {
     let said = deficit.filter(|s| !s.is_empty())?;
-    Some(format!("lanes {}: {said} (fleet capacity board)", width_text(running, effective)))
+    Some(format!("lanes {width}: {said} (fleet capacity board)"))
 }
 
 pub fn nowork_clause(
-    running: Option<i64>,
-    effective: Option<i64>,
+    width: &str,
     state: &str,
     why: Option<&str>,
     rows: &[(String, String)],
 ) -> Option<String> {
     if state == "unknown" {
         return Some(format!(
-            "lanes {}: NO WORK UNKNOWN, {} (fleet capacity board)",
-            width_text(running, effective),
+            "lanes {width}: NO WORK UNKNOWN, {} (fleet capacity board)",
             why.unwrap_or("unread")
         ));
     }
@@ -222,8 +195,7 @@ pub fn nowork_clause(
             .collect::<Vec<_>>()
             .join("; ");
         return Some(format!(
-            "lanes {}: PROVEN NO WORK, {} held row{plural}, none dispatchable: {joined} (fleet capacity board)",
-            width_text(running, effective),
+            "lanes {width}: PROVEN NO WORK, {} held row{plural}, none dispatchable: {joined} (fleet capacity board)",
             rows.len()
         ));
     }
@@ -234,6 +206,10 @@ pub fn nowork_clause(
 pub struct OwingRef {
     pub id: String,
     pub ts: f64,
+    /// Every held, not-running row behind the deficit, oldest first (`id` is the first): the `width.owing` fact's `held`,
+    /// which the owing stop names one unsaid row at a time. Empty only on an event older than the field.
+    #[serde(default)]
+    pub held: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -274,7 +250,14 @@ impl WidthState {
         let owing = data.get("owing").and_then(|v| {
             let id = v.get("id")?.as_str().filter(|s| !s.is_empty())?.to_string();
             let ts = v.get("ts")?.as_f64().filter(|x| x.is_finite())?;
-            Some(OwingRef { id, ts })
+            let held: Vec<String> = v
+                .get("held")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(String::from).collect())
+                .unwrap_or_default();
+            // An event older than `held` names only its oldest row: that row is the whole held set it knew.
+            let held = if held.is_empty() { vec![id.clone()] } else { held };
+            Some(OwingRef { id, ts, held })
         });
         let owing_until = data.get("owing_valid_until").and_then(Value::as_f64);
         let owing_fresh = owing.is_some() && owing_until.is_some_and(|u| u > ev_at);
@@ -410,14 +393,15 @@ impl WidthState {
     }
 
     /// The open lane deficits as a hook rule reads them: each seat with idle lanes beside a held, not-running row, as
-    /// `{seat, project, owes, task, since}` (`owes` the lanes it runs below its width, `task` its oldest such row), oldest
-    /// deficit first. The same rows `query` prints, so one measurement serves the lead's post and a spawn's note.
+    /// `{seat, project, owes, task, since, held}` (`owes` the lanes it runs below its width, `task` its oldest such row,
+    /// `held` every such row oldest first), oldest deficit first. The same rows `query` prints, so one measurement serves
+    /// the lead's post, a spawn's note and the seat's own stop.
     pub fn owing_facts(&self, now: f64) -> Vec<Value> {
         let mut rows: Vec<(f64, Value)> = self.seats.iter().filter(|(_, r)| r.owing_fresh(now)).filter_map(|(seat, r)| {
             let (ow, since) = (r.owing.as_ref()?, r.owing_since?);
             let (run, cap) = r.width.as_deref()?.split_once('/')?;
             let owes = cap.parse::<i64>().ok()? - run.parse::<i64>().ok()?;
-            (owes > 0).then(|| (since, json!({"seat": seat, "project": r.project, "owes": owes, "task": ow.id, "since": since})))
+            (owes > 0).then(|| (since, json!({"seat": seat, "project": r.project, "owes": owes, "task": ow.id, "since": since, "held": ow.held})))
         }).collect();
         rows.sort_by(|a, b| a.0.total_cmp(&b.0));
         rows.into_iter().map(|(_, v)| v).collect()
@@ -499,40 +483,9 @@ pub struct ContinuityInput<'a> {
 const CONTINUITY_CACHE_MAX: usize = 256;
 const CONTINUITY_RACY_S: f64 = 2.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ContinuityStamp {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-}
-
-impl ContinuityStamp {
-    fn from_meta(m: &std::fs::Metadata) -> Self {
-        Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.len(),
-            mtime: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-            ctime: m.ctime(),
-            ctime_nsec: m.ctime_nsec(),
-        }
-    }
-
-    fn is_settled(self, now_wall: f64) -> bool {
-        let mtime_s = self.mtime as f64 + self.mtime_nsec as f64 * 1e-9;
-        let ctime_s = self.ctime as f64 + self.ctime_nsec as f64 * 1e-9;
-        now_wall - mtime_s.max(ctime_s) >= CONTINUITY_RACY_S
-    }
-}
-
 struct ContinuityCacheEntry {
     tick: u64,
-    stamp: ContinuityStamp,
+    stamp: FileStamp,
     value: Option<Value>,
 }
 
@@ -543,7 +496,7 @@ struct ContinuityCache {
 }
 
 impl ContinuityCache {
-    fn get_matching(&mut self, path: &Path, stamp: ContinuityStamp) -> Option<Option<Value>> {
+    fn get_matching(&mut self, path: &Path, stamp: FileStamp) -> Option<Option<Value>> {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         let entry = self.entries.get_mut(path)?;
@@ -554,7 +507,7 @@ impl ContinuityCache {
         Some(entry.value.clone())
     }
 
-    fn insert(&mut self, path: PathBuf, stamp: ContinuityStamp, value: Option<Value>) {
+    fn insert(&mut self, path: PathBuf, stamp: FileStamp, value: Option<Value>) {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         if !self.entries.contains_key(&path) && self.entries.len() >= CONTINUITY_CACHE_MAX {
@@ -584,9 +537,7 @@ fn invalidate_width_continuity(path: &Path) {
     continuity_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(path);
 }
 
-fn wall_now_s() -> f64 {
-    fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9)
-}
+use fleetd_infra::time::now_epoch as wall_now_s;
 
 fn read_width_continuity_cached(path: &Path, now_wall: f64) -> (Option<Value>, u64) {
     let meta = match std::fs::symlink_metadata(path) {
@@ -596,8 +547,8 @@ fn read_width_continuity_cached(path: &Path, now_wall: f64) -> (Option<Value>, u
             return (None, 0);
         }
     };
-    let stamp = ContinuityStamp::from_meta(&meta);
-    let settled = stamp.is_settled(now_wall);
+    let stamp = FileStamp::from_meta(&meta);
+    let settled = now_wall - stamp.changed_ns() as f64 * 1e-9 >= CONTINUITY_RACY_S;
     if settled {
         let hit = continuity_cache()
             .lock()
@@ -617,7 +568,7 @@ fn read_width_continuity_cached(path: &Path, now_wall: f64) -> (Option<Value>, u
         let still_same = std::fs::symlink_metadata(path)
             .ok()
             .filter(std::fs::Metadata::is_file)
-            .is_some_and(|m| ContinuityStamp::from_meta(&m) == stamp);
+            .is_some_and(|m| FileStamp::from_meta(&m) == stamp);
         if still_same {
             continuity_cache()
                 .lock()
@@ -836,6 +787,22 @@ pub fn lanecap_offer_text(offer: &LaneCapOffer<'_>) -> String {
     )
 }
 
+/// The idle-lane offer for a seat with no unclaimed row of its project: the standing briefs in `offer.rows`, each written
+/// against its fixed measure.
+pub fn lanecap_standing_text(offer: &LaneCapOffer<'_>) -> String {
+    let briefs: Vec<&str> = offer.rows.iter().take(4).map(String::as_str).collect();
+    format!(
+        "[ACT] @{} idle-lane offer: {} ran {}% of its lanes for the last {} min with budget to draw (mode {}); you have {} idle lane(s) and no unclaimed row of your project waits. Start helpers on a standing workflow, one slice each, every slice written against the workflow's fixed measure; report the measure before and after, and a helper whose slice does not move it stops: {}. Optional work, said once an idle spell: nobody is paged if you leave it.",
+        offer.seat,
+        offer.fam,
+        offer.pct,
+        offer.window_s / 60,
+        offer.mode.unwrap_or("metered, no mode row"),
+        offer.effective.saturating_sub(offer.running),
+        briefs.join(" || ")
+    )
+}
+
 // ============================================================================
 // 4. Lane End & Reader (`laneend.py` + `laneendread.py`)
 // ============================================================================
@@ -922,8 +889,6 @@ pub fn laneend_wake_text(seat: &str, row: &str, label: Option<&str>, lane: &str)
 // 5. Lane Fill (`lanefill.py`)
 // ============================================================================
 
-pub const LANE_FILL_PREFIX: &str = "lane-fill/";
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaneFillDecision {
     Nudge(Vec<String>),
@@ -966,208 +931,6 @@ pub fn lanefill_decide(
         return LaneFillDecision::Page(rows.to_vec());
     }
     LaneFillDecision::Nudge(rows.to_vec())
-}
-
-// ============================================================================
-// 5b. Auto-queue: a seat's pushed, green lane tip is queued for it (red teeth only; the pass is the builder's)
-// ============================================================================
-//
-// Assumed interface, for the builder (the teeth do not change; see the head of `autoqueue_tests` for what moves):
-// - The receipt is a fab job record as `fab job get` prints it: `kind`, `state`, `exit_code`, `tip`, `serves`.
-//   Green for a tip = kind TEST, state SUCCEEDED, exit_code 0, `tip` that exact sha: the same test scripts/land's
-//   builder_gate_check applies to a ticket's builder_gate (scripts/land:5615-5620).
-// - Open tickets are `threads::Queued` (`queue_index` over the land queue's tickets/, threads.rs:407). An answered
-//   ticket (withdrawn, red, pushed, conflict) is a `land_runs.jsonl` row `{tip, outcome}` (scripts/land:4111, 5462).
-//   Any land_runs row for the tip means a ticket existed: never queue it again.
-// - "Red teeth only": every commit over the lane's base is a test commit. A test commit is a conventional `test`
-//   commit (`test:` or `test(...)`). The fixtures also make every test commit touch only test files and the cure
-//   commit touch src, so a path rule reads them the same way.
-// - The seat list is the setting `land.autoqueue_seats` (default `[]`: off).
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AutoQueueDecision {
-    /// Queue this tip for this seat (then post the ticket in the seat's room).
-    Queue { seat: String, lane: String, tip: String },
-    Skip(String),
-}
-
-/// One commit of a lane over its base (`git log base..tip`): its subject and the paths it changes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AutoQueueCommit {
-    pub sha: String,
-    pub subject: String,
-    pub paths: Vec<String>,
-}
-
-/// Whether a commit is a conventional test commit: subject `test:` or `test(...)` with only test paths.
-fn autoqueue_test_commit(c: &AutoQueueCommit) -> bool {
-    let subj = c.subject.trim_start();
-    let test_subject = subj.starts_with("test:") || subj.starts_with("test(");
-    let test_path = |p: &str| {
-        let low = p.to_ascii_lowercase();
-        low.contains("/tests/") || low.contains("/test/") || low.ends_with("_test.rs") || low.ends_with("_tests.rs") || low.contains("test_")
-    };
-    test_subject || (!c.paths.is_empty() && c.paths.iter().all(|p| test_path(p)))
-}
-
-/// Whether `jobs` holds a green receipt on `tip` itself: a fab TEST job SUCCEEDED with exit code 0 on that exact sha
-/// (the rule scripts/land's builder_gate_check applies to a ticket's builder_gate, scripts/land:5615-5620).
-fn autoqueue_green_receipt(jobs: &[serde_json::Value], tip: &str) -> bool {
-    jobs.iter().any(|j| {
-        j.get("kind").and_then(serde_json::Value::as_str) == Some("TEST")
-            && j.get("state").and_then(serde_json::Value::as_str) == Some("SUCCEEDED")
-            && j.get("exit_code").and_then(serde_json::Value::as_i64) == Some(0)
-            && j.get("tip").and_then(serde_json::Value::as_str) == Some(tip)
-    })
-}
-
-/// Pure auto-queue policy for one seat's pushed lane tip: Queue only when the seat is listed in `land.autoqueue_seats`,
-/// the tip has a green TEST receipt of its own, its commits over base are not red teeth only, and no ticket (open in
-/// `queued`, or answered in `land_runs`) already holds the tip.
-#[allow(clippy::too_many_arguments)]
-pub fn autoqueue_decide(
-    seat: &str,
-    lane: &str,
-    tip: &str,
-    commits: &[AutoQueueCommit],
-    jobs: &[serde_json::Value],
-    queued: &crate::threads::Queued,
-    land_runs: &[serde_json::Value],
-    autoqueue_seats: &[String],
-) -> AutoQueueDecision {
-    if !autoqueue_seats.iter().any(|s| s.trim() == seat) {
-        return AutoQueueDecision::Skip(format!("{seat} is not listed in land.autoqueue_seats"));
-    }
-    if commits.is_empty() {
-        return AutoQueueDecision::Skip(format!("{tip} names no commit over its base"));
-    }
-    if commits.iter().all(autoqueue_test_commit) {
-        return AutoQueueDecision::Skip(format!("{tip} is red teeth only (test commits): never queued"));
-    }
-    if !autoqueue_green_receipt(jobs, tip) {
-        return AutoQueueDecision::Skip(format!("{tip} has no green TEST receipt of its own"));
-    }
-    let bare = lane.strip_prefix("lane/").unwrap_or(lane);
-    if queued.tips.contains(tip) || queued.lanes.contains(lane) || queued.lanes.contains(&format!("lane/{bare}")) || queued.lanes.contains(bare) {
-        return AutoQueueDecision::Skip(format!("{tip} already has a ticket open"));
-    }
-    if land_runs.iter().any(|r| r.get("tip").and_then(serde_json::Value::as_str) == Some(tip)) {
-        return AutoQueueDecision::Skip(format!("{tip} already has an answered ticket in land_runs"));
-    }
-    AutoQueueDecision::Queue { seat: seat.to_owned(), lane: lane.to_owned(), tip: tip.to_owned() }
-}
-
-#[cfg(test)]
-mod autoqueue_tests {
-    use super::*;
-    use crate::threads::Queued;
-
-    // The pass's shapes, as the teeth assume them. The builder lifts these two types into the module beside
-    // `LaneFillDecision` and writes `autoqueue_decide`; a pub item no duty calls is refused today
-    // (REACH_CALLERS_DEAD), so they live here until the pass is mounted.
-    const SEAT: &str = "demo-qwen-2";
-    const LANE: &str = "lane/qwen2-14093-bones-clock-rchar";
-    const RED: &str = "2222222222222222222222222222222222222222";
-    const TIP: &str = "3d6cd864dd603d6cd864dd603d6cd864dd603d6c";
-
-    fn commit(sha: &str, subject: &str, paths: &[&str]) -> AutoQueueCommit {
-        AutoQueueCommit { sha: sha.into(), subject: subject.into(), paths: paths.iter().map(|p| p.to_string()).collect() }
-    }
-
-    /// The red parent: test commits only.
-    fn red_teeth() -> AutoQueueCommit {
-        commit(RED, "test(bones): red teeth for the clock rchar read", &["rust/crates/fleetd-bones/tests/clock.rs"])
-    }
-
-    /// The lane as qwen-2 left it: the cure over its red parent, newest first.
-    fn cured() -> Vec<AutoQueueCommit> {
-        vec![commit(TIP, "fix(bones): the clock reads rchar", &["rust/crates/fleetd-bones/src/clock.rs"]), red_teeth()]
-    }
-
-    /// A finished fab TEST job on `tip`, as `fab job get` prints it.
-    fn job(tip: &str, state: &str, exit_code: i64) -> Value {
-        json!({
-            "job_id": format!("job_{}", &tip[..8]), "kind": "TEST", "state": state, "exit_code": exit_code, "tip": tip,
-            "tree": "4d4fa698f2aeb0edf66895403373d6e918913140", "serves": {"lane": LANE, "seat": SEAT},
-        })
-    }
-
-    fn seats_on() -> Vec<String> {
-        vec![SEAT.to_string()]
-    }
-
-    fn decide(commits: &[AutoQueueCommit], tip: &str, jobs: &[Value], queued: &Queued, runs: &[Value], seats: &[String]) -> AutoQueueDecision {
-        super::autoqueue_decide(SEAT, LANE, tip, commits, jobs, queued, runs, seats)
-    }
-
-    fn queues(d: &AutoQueueDecision) -> bool {
-        matches!(d, AutoQueueDecision::Queue { .. })
-    }
-
-    /// Case 1 (RED on main: the pass does not exist, the stub skips).
-    #[test]
-    fn autoqueue_a_green_unqueued_tip_of_a_listed_seat_is_queued_exactly_once() {
-        let jobs = [job(TIP, "SUCCEEDED", 0)];
-        let d = decide(&cured(), TIP, &jobs, &Queued::default(), &[], &seats_on());
-        assert_eq!(
-            d,
-            AutoQueueDecision::Queue { seat: SEAT.into(), lane: LANE.into(), tip: TIP.into() },
-            "a listed seat's pushed tip, green on fab, with no ticket, is queued for it"
-        );
-        // The next pass sees the ticket this one made, open, then answered: it never queues the tip again.
-        let mut open = Queued::default();
-        open.lanes.insert(LANE.into());
-        open.tips.insert(TIP.into());
-        let again = decide(&cured(), TIP, &jobs, &open, &[], &seats_on());
-        assert!(!queues(&again), "an open ticket holds the tip: {again:?}");
-        let pushed = [json!({"tip": TIP, "outcome": "pushed", "seat": SEAT, "lane": LANE})];
-        let after = decide(&cured(), TIP, &jobs, &Queued::default(), &pushed, &seats_on());
-        assert!(!queues(&after), "an answered ticket holds the tip: {after:?}");
-    }
-
-    /// Case 2: red teeth only (test commits over the base, green or not): never queued.
-    #[test]
-    fn autoqueue_a_red_teeth_only_tip_is_not_queued() {
-        let jobs = [job(RED, "SUCCEEDED", 0)];
-        let d = decide(&[red_teeth()], RED, &jobs, &Queued::default(), &[], &seats_on());
-        assert!(!queues(&d), "a tip with only test commits over its base is red teeth, never a land: {d:?}");
-    }
-
-    /// Case 3: the tip's ticket was withdrawn: no requeue.
-    #[test]
-    fn autoqueue_a_tip_whose_ticket_was_withdrawn_is_not_requeued() {
-        let jobs = [job(TIP, "SUCCEEDED", 0)];
-        let runs = [json!({"tip": TIP, "outcome": "withdrawn", "detail": "withdrawn by its seat", "seat": SEAT, "lane": LANE})];
-        let d = decide(&cured(), TIP, &jobs, &Queued::default(), &runs, &seats_on());
-        assert!(!queues(&d), "a withdrawn ticket is the seat's word on that tip: {d:?}");
-    }
-
-    /// Case 4: setting off (`land.autoqueue_seats` = []) or the seat not listed: nothing.
-    #[test]
-    fn autoqueue_a_seat_not_listed_is_never_queued() {
-        let jobs = [job(TIP, "SUCCEEDED", 0)];
-        let off = decide(&cured(), TIP, &jobs, &Queued::default(), &[], &[]);
-        assert!(!queues(&off), "land.autoqueue_seats [] is off: {off:?}");
-        let other = decide(&cured(), TIP, &jobs, &Queued::default(), &[], &["fleet-claude-8".to_string()]);
-        assert!(!queues(&other), "a seat the setting does not name: {other:?}");
-    }
-
-    /// Case 5: no green receipt for that exact sha: green on the parent only, or the tip's own job failed or is running.
-    #[test]
-    fn autoqueue_a_tip_with_no_green_receipt_of_its_own_is_not_queued() {
-        let parent_only = [job(RED, "SUCCEEDED", 0)];
-        let d = decide(&cured(), TIP, &parent_only, &Queued::default(), &[], &seats_on());
-        assert!(!queues(&d), "green on the parent says nothing of the tip: {d:?}");
-        let failed = [job(RED, "SUCCEEDED", 0), job(TIP, "FAILED", 101)];
-        let d = decide(&cured(), TIP, &failed, &Queued::default(), &[], &seats_on());
-        assert!(!queues(&d), "the tip's own job is red: {d:?}");
-        let mut running = job(TIP, "RUNNING", 0);
-        running["exit_code"] = Value::Null;
-        let d = decide(&cured(), TIP, &[running], &Queued::default(), &[], &seats_on());
-        assert!(!queues(&d), "the tip's own job has not finished: {d:?}");
-        let none = decide(&cured(), TIP, &[], &Queued::default(), &[], &seats_on());
-        assert!(!queues(&none), "no receipt at all: {none:?}");
-    }
 }
 
 /// RED TEETH for lanefill's fourth decision, Start: an always-on local seat (demo-qwen-2, Qwen4 on a B70) reads the
@@ -1277,18 +1040,39 @@ pub fn lanefill_stopped_line(
 pub struct LaneFillRow {
     pub since: f64,
     pub at: f64,
+    /// The rows a telling names, best first.
     pub rows: Vec<String>,
+    /// How many owned rows are queued in all; a sample without it reads the count of `rows`.
+    pub queued_n: usize,
+    /// When the running count last fell between two looks: a helper ended and its place is empty.
+    pub ended_at: Option<f64>,
+    /// How long after a telling a look finds it unanswered (`bones.lanefill.answer_looks`); 0 never does.
+    pub answer_s: f64,
     pub cap: Option<i64>,
     pub running: Option<i64>,
+    /// How many of `running` are helpers fleet itself started; a sample without it reads none.
+    pub helpers: i64,
     pub why: Option<String>,
     pub queued_set: Option<String>,
     /// The seat allows headless helpers (`lanefill.headless_seats` names it `on`): an unanswered nudge Starts one.
     pub headless_helpers: bool,
+    /// The lanes free for a helper, parked ones aside; a sample without it reads the cap less the running count.
+    pub free: Option<i64>,
+    /// The most helpers started at one look (`lanefill.headless_per_look`); a sample without it reads 1.
+    pub headless_per_look: usize,
+    /// The queued rows a helper past the first may take, best first: startable now, with a done criterion. None: unread.
+    pub startable: Option<Vec<String>>,
+    /// The revision of each row in `rows` and `startable`: a started row waits for it to move.
+    pub revs: BTreeMap<String, String>,
+    /// How many helpers in a row may end with nothing moved before refilling stops (`lanefill.headless_fail_stop`).
+    pub headless_fail_stop: u64,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct LaneFillState {
     pub seats: BTreeMap<String, LaneFillRow>,
+    /// Every sampled seat's last running count that read, at its full width too.
+    pub running: BTreeMap<String, i64>,
 }
 
 impl LaneFillState {
@@ -1298,21 +1082,36 @@ impl LaneFillState {
         };
         let under = data.get("under").and_then(Value::as_bool).unwrap_or(false);
         let queued = data.get("queued").and_then(Value::as_bool).unwrap_or(false);
+        let running = data.get("running").and_then(Value::as_i64);
+        let was = running.and_then(|n| self.running.insert(seat.to_string(), n));
         if under && queued {
             let since = self.seats.get(seat).map_or(ev_at, |h| h.since);
-            let rows = data
-                .get("rows")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
-                .unwrap_or_default();
+            let ended_at = if was > running { Some(ev_at) } else { self.seats.get(seat).and_then(|h| h.ended_at) };
+            let words = |key: &str| -> Vec<String> {
+                data.get(key)
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+                    .unwrap_or_default()
+            };
+            let rows = words("rows");
             self.seats.insert(
                 seat.to_string(),
                 LaneFillRow {
                     since,
                     at: ev_at,
+                    queued_n: data.get("queued_n").and_then(Value::as_u64).map_or(rows.len(), |n| n as usize),
                     rows,
+                    ended_at,
+                    answer_s: data.get("answer_s").and_then(Value::as_f64).unwrap_or(0.0),
+                    free: data.get("free").and_then(Value::as_i64),
+                    headless_per_look: data.get("headless_per_look").and_then(Value::as_u64).map_or(1, |n| n.max(1) as usize),
+                    startable: data.get("startable").filter(|v| v.is_array()).map(|_| words("startable")),
+                    revs: data.get("revs").and_then(Value::as_object).into_iter().flatten()
+                        .filter_map(|(row, rev)| Some((row.clone(), rev.as_str()?.to_owned()))).collect(),
+                    headless_fail_stop: data.get("headless_fail_stop").and_then(Value::as_u64).unwrap_or(3),
                     cap: data.get("cap").and_then(Value::as_i64),
-                    running: data.get("running").and_then(Value::as_i64),
+                    running,
+                    helpers: data.get("helpers").and_then(Value::as_i64).unwrap_or(0),
                     why: data.get("why").and_then(Value::as_str).map(String::from),
                     queued_set: data.get("queued_set").and_then(Value::as_str).map(String::from),
                     headless_helpers: data.get("headless_helpers").and_then(Value::as_bool).unwrap_or(false),
@@ -1337,151 +1136,11 @@ impl LaneFillState {
             let why_s = r.why.as_deref().map_or_else(String::new, |w| format!(" ({w})"));
             out.push(format!(
                 "  {seat:<20} {r_s}/{c_s} lanes, {} row(s) queued since {}{why_s}",
-                r.rows.len(),
+                r.queued_n,
                 clock_day_hm(r.since)
             ));
         }
         out
-    }
-}
-
-// ============================================================================
-// 6. Lane Slots (`laneslots.py`)
-// ============================================================================
-
-const NOT_ON_DUTY: [&str; 8] = [
-    "asleep", "crashed", "down", "gone", "parked", "paused", "resting", "retired",
-];
-
-#[derive(Clone, Debug)]
-pub struct EmptySlot {
-    pub slot: i64,
-    pub since: f64,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct LaneSlotRow {
-    pub at: f64,
-    pub why: Option<String>,
-    pub cap: Option<i64>,
-    pub empty: Vec<EmptySlot>,
-    pub top: Option<String>,
-    pub pages: Option<bool>,
-    pub seat_state: Option<String>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct LaneSlotsState {
-    pub seats: BTreeMap<String, LaneSlotRow>,
-}
-
-impl LaneSlotsState {
-    pub fn apply(&mut self, ev_at: f64, data: &Value) {
-        let Some(seat) = data.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            return;
-        };
-        if let Some(why) = data.get("why").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            self.seats.insert(
-                seat.to_string(),
-                LaneSlotRow {
-                    at: ev_at,
-                    why: Some(why.to_string()),
-                    ..Default::default()
-                },
-            );
-            return;
-        }
-        let empty = data
-            .get("empty")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| {
-                Some(EmptySlot {
-                    slot: e.get("slot")?.as_i64()?,
-                    since: e.get("since")?.as_f64()?,
-                })
-            })
-            .collect();
-        self.seats.insert(
-            seat.to_string(),
-            LaneSlotRow {
-                at: ev_at,
-                why: None,
-                cap: data.get("cap").and_then(Value::as_i64),
-                empty,
-                top: data.get("top").and_then(Value::as_str).map(String::from),
-                pages: data.get("pages").and_then(Value::as_bool),
-                seat_state: data.get("seat_state").and_then(Value::as_str).map(String::from),
-            },
-        );
-    }
-
-    pub fn query(&self, now: f64) -> Vec<String> {
-        if self.seats.is_empty() {
-            return vec!["lane-slots: no seat read yet".into()];
-        }
-        let plural = if self.seats.len() == 1 { "" } else { "s" };
-        let mut out = vec![format!("lane-slots: {} seat{plural}", self.seats.len())];
-        for (seat, row) in &self.seats {
-            if let Some(ref why) = row.why {
-                out.push(format!("  {seat:<24} UNKNOWN ({why})"));
-                continue;
-            }
-            let cap_s = row.cap.map_or_else(|| "uncapped".into(), |c| c.to_string());
-            let e_plural = if row.empty.len() == 1 { "" } else { "s" };
-            let oldest = row
-                .empty
-                .iter()
-                .map(|e| now - e.since)
-                .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))));
-            let oldest_s = oldest.map_or_else(String::new, |o| format!(", oldest {}m", (o / 60.0).floor() as i64));
-            let top_s = row.top.as_deref().map_or_else(String::new, |t| format!(", top {t}"));
-            out.push(format!(
-                "  {seat:<24} cap {cap_s}, {} EMPTY slot{e_plural}{oldest_s}{top_s}",
-                row.empty.len()
-            ));
-        }
-        out
-    }
-
-    pub fn due(&self, empty_page_s: f64, lead_page_s: f64, now: f64) -> (Option<String>, Option<f64>) {
-        let mut keys = Vec::new();
-        let mut wake: Option<f64> = None;
-        for (seat, row) in &self.seats {
-            if row.why.is_some() || row.pages == Some(false) || row.top.is_none() {
-                continue;
-            }
-            let st_low = row.seat_state.as_deref().unwrap_or("").trim().to_ascii_lowercase();
-            if NOT_ON_DUTY.contains(&st_low.as_str()) {
-                continue;
-            }
-            let (mut seat_min, mut lead_min): (Option<f64>, Option<f64>) = (None, None);
-            for e in &row.empty {
-                let age = now - e.since;
-                let mut at = None;
-                if age >= lead_page_s {
-                    lead_min = Some(lead_min.map_or(e.since, |m| m.min(e.since)));
-                } else if age >= empty_page_s {
-                    seat_min = Some(seat_min.map_or(e.since, |m| m.min(e.since)));
-                    at = Some(e.since + lead_page_s);
-                } else {
-                    at = Some(e.since + empty_page_s);
-                }
-                if let Some(a) = at {
-                    if wake.is_none_or(|w| a < w) {
-                        wake = Some(a);
-                    }
-                }
-            }
-            if let Some(m) = seat_min {
-                keys.push(format!("{seat}@seat@{}", (m * 1e6) as i64));
-            }
-            if let Some(m) = lead_min {
-                keys.push(format!("{seat}@lead@{}", (m * 1e6) as i64));
-            }
-        }
-        ((!keys.is_empty()).then(|| keys.join(",")), wake)
     }
 }
 
@@ -1544,10 +1203,8 @@ mod hardening_w2_tests {
     }
 
     fn settled_wall(path: &Path) -> f64 {
-        let m = std::fs::symlink_metadata(path).unwrap();
-        let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
-            .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-        changed + CONTINUITY_RACY_S + 10.0
+        let changed = FileStamp::from_meta(&std::fs::symlink_metadata(path).unwrap()).changed_ns();
+        changed as f64 * 1e-9 + CONTINUITY_RACY_S + 10.0
     }
 
     #[test]

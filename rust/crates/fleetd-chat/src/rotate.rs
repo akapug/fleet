@@ -1497,52 +1497,6 @@ fn sorted_out(
     (retained, dropped, kept)
 }
 
-fn prune_acks(store: &ChatStore, room: &str, keep: &BTreeSet<String>) {
-    let path = store.ack_path(room);
-    let Ok(bytes) = fleetd_infra::fs::read_regular(&path) else {
-        return;
-    };
-    let mut acks: Vec<Map<String, Value>> = Vec::new();
-    for raw in bytes.split(|&b| b == b'\n') {
-        if raw.iter().all(|b| b.is_ascii_whitespace()) {
-            continue;
-        }
-        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(raw) else {
-            return;
-        };
-        if !map.get("row").is_some_and(Value::is_string) {
-            return;
-        }
-        acks.push(map);
-    }
-    let left: Vec<&Map<String, Value>> = acks
-        .iter()
-        .filter(|rec| {
-            let rows = rec.get("rows").and_then(Value::as_array);
-            match rows {
-                Some(arr) if !arr.is_empty() => arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|r| keep.contains(r)),
-                _ => rec
-                    .get("row")
-                    .and_then(Value::as_str)
-                    .is_some_and(|r| keep.contains(r)),
-            }
-        })
-        .collect();
-    if left.len() != acks.len() {
-        let mut out = Vec::new();
-        for rec in left {
-            if let Ok(line) = serde_json::to_vec(rec) {
-                out.extend_from_slice(&line);
-                out.push(b'\n');
-            }
-        }
-        let _ = atomic_write(&path, &out);
-    }
-}
-
 struct TempGuard(PathBuf);
 impl Drop for TempGuard {
     fn drop(&mut self) {
@@ -1660,7 +1614,9 @@ fn cut_held(
         }
     }
     if acted {
-        prune_acks(store, room, &kept);
+        let gone = dropped.iter().map(|(id, _)| id).filter(|id| !kept.contains(*id)).cloned().collect();
+        // A trim that fails keeps every record; the cut stands.
+        let _ = crate::pending::trim_acks(store, room, &gone);
     }
     committed
 }
@@ -1782,7 +1738,7 @@ fn drain_queue() {
             return;
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = after_post(&store, &room);
+            let _ = fleetd_infra::dutyio::fold("chat-rotate", || after_post(&store, &room));
         }));
     }
 }

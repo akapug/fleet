@@ -711,7 +711,7 @@ func jobDoc(state string, fields map[string]any) map[string]any {
 
 func FakeSSH(args []string) int {
 	opts := map[string]string{}
-	exit := false
+	stop := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "-o":
@@ -723,20 +723,20 @@ func FakeSSH(args []string) int {
 		case "-p", "-F":
 			i++
 		case "-O":
-			exit = i+1 < len(args) && args[i+1] == "exit"
+			stop = i+1 < len(args) && args[i+1] == "stop"
 			i++
 		}
 	}
 	path := opts["ControlPath"]
 	if logf, err := os.OpenFile(os.Getenv("FAKE_SSH_LOG"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
-		if exit {
-			fmt.Fprintf(logf, "exit %s\n", path)
+		if stop {
+			fmt.Fprintf(logf, "stop %s\n", path)
 		} else {
 			fmt.Fprintf(logf, "dial pid=%d path=%s\n", os.Getpid(), path)
 		}
 		logf.Close()
 	}
-	if exit {
+	if stop {
 		os.Remove(path)
 		return 0
 	}
@@ -795,10 +795,10 @@ func newFakeDoor(t *testing.T, door map[string]any) *fakeDoor {
 	t.Setenv("FABC_FAKE_SSH", "1")
 	t.Setenv("FAKE_SSH_LOG", log)
 	t.Setenv("FAKE_FABD", filepath.Join(root, "no-fabd.sock"))
-	savedSSH, savedBase, savedRoute := sshPath, controlBase, routeSource
-	sshPath, controlBase = os.Args[0], base
+	savedSSH, savedBase, savedRoute, savedUnit := sshPath, controlBase, routeSource, masterUnit
+	sshPath, controlBase, masterUnit = os.Args[0], base, func() []string { return nil }
 	routeSource = func(host, port string) string { return "wire" }
-	t.Cleanup(func() { sshPath, controlBase, routeSource = savedSSH, savedBase, savedRoute })
+	t.Cleanup(func() { sshPath, controlBase, routeSource, masterUnit = savedSSH, savedBase, savedRoute, savedUnit })
 	b, err := Bind(root)
 	if err != nil {
 		t.Fatalf("Bind: %v", err)
@@ -945,8 +945,9 @@ func fakeSharedRefused() bool {
 }
 
 // TestSharedChannelEndedBeforeHello: a channel on a standing shared master that ends before fabd's hello, ssh
-// saying nothing, sent nothing. A read asks again at once on a connection of its own, leaving the master to its
-// other channels; a write stays one call, and its error says nothing was sent.
+// saying nothing, sent nothing. A read asks again at once on a connection of its own; a write stays one call, and
+// its error says nothing was sent. The master is told to stop, never to exit: it keeps its other channels, and the
+// next call makes a new one.
 func TestSharedChannelEndedBeforeHello(t *testing.T) {
 	door := newFakeDoor(t, nil)
 	b := door.binding
@@ -973,6 +974,9 @@ func TestSharedChannelEndedBeforeHello(t *testing.T) {
 	if err != nil || reply["said"] != "job.list" {
 		t.Fatalf("a read whose shared channel ended before hello must ask again on its own connection: %v (%v)", reply, err)
 	}
+	if _, err := Call(b, Request{Op: "admin.node.return", Fields: map[string]any{"node": "n1"}}, "", 5*time.Second); err != nil {
+		t.Fatalf("the call after a full master makes a fresh one: %v", err)
+	}
 	if err := os.WriteFile(refuse, []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -981,10 +985,13 @@ func TestSharedChannelEndedBeforeHello(t *testing.T) {
 	if !errors.As(err, &un) || !un.Unsent || !un.SharedEnd || !strings.Contains(un.Msg, "nothing was sent") {
 		t.Fatalf("a write whose shared channel ended before hello is one call that says nothing was sent, got %v", err)
 	}
-	if got := bridges.Load(); got != 2 {
-		t.Fatalf("want the warm ping and the read's own connection at fabd, got %d", got)
+	if got := bridges.Load(); got != 3 {
+		t.Fatalf("want the warm ping, the read's own connection and the write on a fresh master at fabd, got %d", got)
 	}
-	if own := door.lines(t, "dial"); len(own) != 4 {
-		t.Fatalf("want 4 ssh starts (warm, refused read, its own connection, refused write), got %d: %v", len(own), own)
+	if own := door.lines(t, "dial"); len(own) != 5 {
+		t.Fatalf("want 5 ssh starts (warm, refused read, its own connection, fresh master, refused write), got %d: %v", len(own), own)
+	}
+	if stops := door.lines(t, "stop"); len(stops) != 2 {
+		t.Fatalf("want each full master retired once, got %v", stops)
 	}
 }

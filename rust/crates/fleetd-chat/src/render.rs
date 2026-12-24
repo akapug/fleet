@@ -1,4 +1,5 @@
 
+use crate::ownerclock::{OwnerClock, STAMP_MOST};
 use crate::settings::Settings;
 use crate::store::{dm_room, slug, today_utc_date, ChatStore, DM_PREFIX};
 use serde_json::{Map, Value};
@@ -22,35 +23,7 @@ pub const HEAD_BYTES: usize = 2 * 1024;
 
 const MONTHS: [&str; 13] = ["???", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-/// Python truthiness of a row field.
-pub fn py_str(v: &Value) -> String {
-    match v {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::String(s) => s.clone(),
-        Value::Number(n) => match n.as_f64().filter(|_| n.is_f64()) {
-            Some(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16 => format!("{f:.1}"),
-            Some(f) => format!("{f}"),
-            None => n.to_string(),
-        },
-        Value::Array(items) => format!("[{}]", items.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
-        Value::Object(map) => format!(
-            "{{{}}}",
-            map.iter()
-                .map(|(k, v)| format!("{}: {}", fleetd_infra::text::repr(k), py_repr(v)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
-
-pub fn py_repr(v: &Value) -> String {
-    match v {
-        Value::String(s) => fleetd_infra::text::repr(s),
-        other => py_str(other),
-    }
-}
+pub use fleetd_infra::json::{py_repr, py_str};
 
 /// `str(row.get(key) or default)`.
 pub fn field(row: &Row, key: &str, default: &str) -> String {
@@ -71,7 +44,8 @@ fn dsan_field(row: &Row, key: &str, default: &str) -> String {
     }
 }
 
-/// read.py _day_stamp: HH:MMZ for today's rows, "Mmm DD HH:MMZ" for another day, "--:--" when malformed.
+/// read.py _day_stamp: HH:MMZ for today's rows, "Mmm DD HH:MMZ" for another day, "--:--" when malformed. The console's page
+/// reads this form out of a line (its chat.rs split_stamp) and draws the time itself; an agent reads crate::ownerclock's.
 pub fn day_stamp(ts: &str) -> String {
     let chars: Vec<char> = ts.chars().collect();
     if chars.len() < 16 {
@@ -127,6 +101,8 @@ pub struct Verifier<'a> {
     ring: std::collections::BTreeMap<String, String>,
     machine: Result<std::collections::BTreeMap<String, String>, String>,
     aliases: std::sync::Arc<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+    /// The clock every row of this read is stamped on, made at the first row; None prints `day_stamp`.
+    clock: std::sync::OnceLock<Option<OwnerClock>>,
 }
 
 impl<'a> Verifier<'a> {
@@ -136,7 +112,26 @@ impl<'a> Verifier<'a> {
             ring: store.load_keyring(),
             machine: store.load_machine_key_states().map_err(|e| e.to_string()),
             aliases: crate::roster::load_alias_map(store),
+            clock: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The same verifier with its rows stamped in UTC (`day_stamp`), for a page that draws each time itself.
+    pub fn in_utc(self) -> Self {
+        Self { clock: None.into(), ..self }
+    }
+
+    fn clock(&self) -> Option<&OwnerClock> {
+        self.clock.get_or_init(|| Some(OwnerClock::of(&self.store.settings()))).as_ref()
+    }
+
+    fn stamp(&self, ts: &str) -> String {
+        self.clock().and_then(|c| c.stamp(ts)).unwrap_or_else(|| day_stamp(ts))
+    }
+
+    /// The time of a row another row answers: no age, since the line has one.
+    fn when(&self, ts: &str) -> String {
+        self.clock().and_then(|c| c.when(ts)).unwrap_or_else(|| day_stamp(ts))
     }
 
     /// sig.py verify: ("VERIFIED"|"UNSIGNED"|"BAD-SIG", detail).
@@ -308,10 +303,29 @@ fn snip(text: &str) -> String {
     }
 }
 
+/// The bytes of `text` that hold `row` as a read prints it, after its [n] and id, at `text`'s start; a printed space may be a
+/// wrapped line's end. The words must be the row's own to the last byte. Its stamp need only hold the row's own clock: the
+/// age beside it, and whether it names the day, were true when the line was printed and may not be now.
+pub fn printed(text: &[u8], row: &Row, v: &Verifier, idx: Option<&Index>) -> Option<usize> {
+    let ts = field(row, "ts", "");
+    let (line, stamp) = (fmt(row, v, idx, None), v.stamp(&ts));
+    let words = line.strip_prefix(stamp.as_str())?.as_bytes();
+    let clock = v.clock().and_then(|c| c.clock(&ts)).unwrap_or(stamp);
+    let same = |hay: &[u8], want: &[u8]| hay.len() >= want.len() && want.iter().zip(hay).all(|(&w, &g)| w == g || (w == b' ' && g == b'\n'));
+    (clock.len()..=STAMP_MOST.min(text.len()))
+        .find(|&n| same(&text[n..], words) && (0..=n - clock.len()).any(|i| same(&text[i..n], clock.as_bytes())))
+        .map(|n| n + words.len())
+}
+
 /// read.py _fmt: one row, rendered. `idx` renders the one-level thread; `body` prints in place of the text.
 pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> String {
-    let stamp = day_stamp(&field(m, "ts", ""));
-    let tag = display_note(m) + &foreign_note(m) + &v.tag(m);
+    let stamp = v.stamp(&field(m, "ts", ""));
+    let words = if truthy(m.get(crate::ownerproof::FIELD)) {
+        format!(" [quotes the owner: fleet chat read --id {} shows his prompt]", field(m, "id", "").chars().take(ID_SHOWN).collect::<String>())
+    } else {
+        String::new()
+    };
+    let tag = words + &display_note(m) + &foreign_note(m) + &v.tag(m);
     if truthy(m.get("react")) {
         return format!(
             "{stamp} {} {} {} -> {}@{}{tag}",
@@ -319,7 +333,7 @@ pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> St
             if truthy(m.get("un")) { "un-reacted" } else { "reacted" },
             py_str(&m["react"]),
             dsan_field(m, "tfrom", "?"),
-            day_stamp(&field(m, "tts", "")),
+            v.when(&field(m, "tts", "")),
         );
     }
     if truthy(m.get("ack")) {
@@ -344,7 +358,7 @@ pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> St
 pub fn fmt_acks(rows: &[&Row], v: &Verifier) -> String {
     let m = rows[0];
     let ids: Vec<String> = rows.iter().flat_map(|r| ack_ids(r)).collect();
-    let stamp = day_stamp(&field(m, "ts", ""));
+    let stamp = v.stamp(&field(m, "ts", ""));
     let mut notes: Vec<String> = Vec::new();
     for r in rows {
         if truthy(r.get("text")) {
@@ -587,6 +601,18 @@ pub fn cut_line(
     let rid = field(m, "id", "");
     let tail = cut_tail(&rid, dropped, unit, big, full.then_some("chat.read_full_row_preview_bytes"));
     Line { text: prefix.tag(i) + &fmt(m, v, idx, Some(&(body + &tail))), partial: true }
+}
+
+pub const SHORT_CHARS: usize = 160;
+
+/// parts/short.py line: one message row folded onto one line and cut at SHORT_CHARS, or None when the row is no message or
+/// fits there, so it prints as a full read prints it. The cut line is Partial: no read delivers it.
+pub fn short_line(run: &[(usize, &Row)], prefix: &Prefix, idx: Option<&Index>, v: &Verifier) -> Option<Line> {
+    let (i, m) = run[0];
+    if run.len() > 1 || truthy(m.get("react")) || truthy(m.get("ack")) { return None; }
+    let body = field(m, "text", "").split_whitespace().collect::<Vec<_>>().join(" ");
+    let (cut, dropped, unit) = clip(&body, Some(SHORT_CHARS), None);
+    (dropped > 0).then(|| Line { text: prefix.tag(i) + &fmt(m, v, idx, Some(&format!("{cut}\u{2026} [+{dropped} {unit}]"))), partial: true })
 }
 
 /// budget.py wrap: each line past `cols` characters broken at a space, that space becoming a newline; 0 wraps nothing.

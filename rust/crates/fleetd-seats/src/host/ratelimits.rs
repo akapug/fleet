@@ -6,6 +6,7 @@
 //! NO CREDENTIAL LEAVES HERE. The login file is read for its plan word and its `expiresAt` FIELD only; no token value is
 //! kept, returned or printed.
 
+use fleetd_infra::filecache::FileStamp;
 use super::{registry, HostError, Settings};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -13,31 +14,13 @@ use std::sync::{Mutex, OnceLock};
 
 /// Finite entry cap for the stat-stamped `.claude.json` / `oauth-account.json` identity cache.
 const IDENTITY_CACHE_CAP: usize = 128;
-/// Racy-clean settle window (seconds), matching `duty/settings.rs`: files modified within this window are re-read.
-const IDENTITY_RACY_S: f64 = 2.0;
 
-type IdentityStamp = (u64, u64, u64, u32, i128, i128);
 type IdentityValue = Option<(String, Map<String, Value>)>;
-type IdentityCacheEntry = (PathBuf, bool, IdentityStamp, IdentityValue);
+type IdentityCacheEntry = (PathBuf, bool, FileStamp, IdentityValue);
 
 fn identity_cache() -> &'static Mutex<Vec<IdentityCacheEntry>> {
     static CACHE: OnceLock<Mutex<Vec<IdentityCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
-}
-
-fn identity_stat(path: &Path) -> Option<(IdentityStamp, bool)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(path).ok()?;
-    if !m.is_file() {
-        return None;
-    }
-    let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
-    let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
-    let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
-    let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
-        .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    let settled = now - changed >= IDENTITY_RACY_S;
-    Some(((m.dev(), m.ino(), m.len(), m.mode(), mtime_ns, ctime_ns), settled))
 }
 
 fn identity_value_bytes(val: &IdentityValue) -> usize {
@@ -161,7 +144,7 @@ pub fn clean_email(value: &Value) -> Option<String> {
 /// racy-clean stat-stamped cache for settled files so unchanged ~200-300 KiB `.claude.json` files are not
 /// re-read and re-parsed on every tick.
 fn read_identity_file(path: &Path, nested: bool) -> IdentityValue {
-    let before = identity_stat(path)?;
+    let before = fleetd_infra::filecache::settled_file(path)?;
     if before.1 {
         let mut held = identity_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held
@@ -169,10 +152,7 @@ fn read_identity_file(path: &Path, nested: bool) -> IdentityValue {
             .position(|(p, n, s, _)| p == path && *n == nested && *s == before.0)
         {
             let value = held[pos].3.clone();
-            if pos + 1 < held.len() {
-                let hit = held.remove(pos);
-                held.push(hit);
-            }
+            fleetd_infra::filecache::touch(&mut held, pos);
             return value;
         }
     }
@@ -185,14 +165,11 @@ fn read_identity_file(path: &Path, nested: bool) -> IdentityValue {
         _ => None,
     };
     if before.1 {
-        if let Some((after_stamp, true)) = identity_stat(path) {
+        if let Some((after_stamp, true)) = fleetd_infra::filecache::settled_file(path) {
             if after_stamp == before.0 {
                 let mut held = identity_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.retain(|(p, n, _, _)| !(p == path && *n == nested));
-                while held.len() >= IDENTITY_CACHE_CAP {
-                    held.remove(0);
-                }
-                held.push((path.to_path_buf(), nested, before.0, result.clone()));
+                let entry = (path.to_path_buf(), nested, before.0, result.clone());
+                fleetd_infra::filecache::hold_newest(&mut held, IDENTITY_CACHE_CAP, entry, |a, b| a.0 == b.0 && a.1 == b.1);
             }
         }
     }

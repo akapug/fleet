@@ -18,7 +18,7 @@ use crate::health_passes::andon::{
 };
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::{clock_hm, secs, Answer, Breach, Obligation};
-use crate::lane_passes::fnmatch_case;
+use fleetd_infra::glob::fnmatch_case;
 use crate::settings::{file_values, value};
 use crate::{Bones, Opener};
 use serde_json::{json, Map, Value};
@@ -228,7 +228,7 @@ impl LookSettings {
 
     fn pane_want(&self, slice: &str) -> Option<(u64, Option<u64>)> {
         (slice.ends_with(".slice") && !slice.contains('/') && !slice.starts_with('-'))
-            .then(|| self.pane_rules().into_iter().find(|(p, _)| fnmatch_case(p, slice)).map(|(_, w)| (w, self.pane_high)))
+            .then(|| self.pane_rules().into_iter().find(|(p, _)| fnmatch_case(slice, p)).map(|(_, w)| (w, self.pane_high)))
             .flatten()
     }
 
@@ -248,7 +248,7 @@ impl LookSettings {
         name.ends_with(".scope")
             && !name.contains('/')
             && !name.starts_with('-')
-            && self.tool_scopes.iter().any(|g| !g.is_empty() && fnmatch_case(g, name))
+            && self.tool_scopes.iter().any(|g| !g.is_empty() && fnmatch_case(name, g))
     }
 }
 
@@ -362,7 +362,7 @@ pub fn sample_residents(
     let mut out = BTreeMap::new();
     for name in names
         .into_iter()
-        .filter(|n| look.resident_units.iter().any(|p| fnmatch_case(p, n)))
+        .filter(|n| look.resident_units.iter().any(|p| fnmatch_case(n, p)))
     {
         let unit = slice.join(&name);
         let Some(ps) = pids(&unit) else {
@@ -395,7 +395,11 @@ pub fn sample_residents(
                 .as_ref()
                 .and_then(|ids| ids.get(idx).map(|&(_, start)| start))
                 .or_else(|| start_ticks_of(proc, p));
+            // Off this process the kernel's sum with its finished children comes: they have their own line. Read before the sum,
+            // so a child that ends in between never takes the counter back.
+            let kids = if p == std::process::id() && proc == Path::new("/proc") { fleetd_infra::child::reaped_io() } else { (0, 0) };
             let (rc, wc) = io_counters(proc, p);
+            let (rc, wc) = (rc.map(|v| v.saturating_sub(kids.0)), wc.map(|v| v.saturating_sub(kids.1)));
             let vmrss = kb(proc, p, "status", "VmRSS");
             let smaps_rss = kb(proc, p, "smaps_rollup", "Rss");
             rchar.push(rc);
@@ -494,7 +498,7 @@ pub fn sample_pane_slices(manager: &Path, look: &LookSettings) -> Vec<PaneSliceR
     names
         .into_iter()
         .filter_map(|name| {
-            let &(_, want) = rules.iter().find(|(p, _)| fnmatch_case(p, &name))?;
+            let &(_, want) = rules.iter().find(|(p, _)| fnmatch_case(&name, p))?;
             let (cpu, io, memory_high) = pane_line(&manager.join(&name));
             Some(PaneSliceReading {
                 name,
@@ -615,6 +619,7 @@ pub struct SeatMark {
     pub since: f64,
     pub ask: bool,
     pub stop: bool,
+    pub would_stop: bool,
 }
 
 /// A seat cgroup's births ask that is not answered yet, over however many runs: when it was asked, its last look at or
@@ -626,6 +631,16 @@ pub struct SeatAsk {
     pub told: bool,
     pub looks: u64,
     pub kinds: births::Kinds,
+}
+
+/// Debug-printable wrapper around `births::Mains` so `Hub` keeps `#[derive(Debug)]` (matching `LandRoutes`).
+#[derive(Clone)]
+struct SeatMains(births::Mains);
+
+impl std::fmt::Debug for SeatMains {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SeatMains(..)")
+    }
 }
 
 /// What the latest look read, for the items, the obligations' discharges and the remedy.
@@ -666,6 +681,9 @@ pub struct Hub {
     pub seat_births: BTreeMap<String, SeatMark>,
     /// The seat bar's unanswered asks by seat cgroup. In memory only: a restart asks again and waits again.
     pub seat_asks: BTreeMap<String, SeatAsk>,
+    /// Count of parent-bar runs past `births_seat_stop_s` that would have been SIGSTOPped while
+    /// `stack.hub.births_parent_stop` is off (tell-only soak counter).
+    pub parent_would_stop: u64,
     last: Option<BTreeMap<String, ResidentUnitSample>>,
     onsets: BTreeMap<String, i64>,
     /// One look's remedy writes share `box_weight.pane_pass_s`: (the look, what its writes have left).
@@ -676,6 +694,10 @@ pub struct Hub {
     tool_pass: Option<(f64, Duration)>,
     /// Live reader for the front's oldest running write attempt, bound once the front starts.
     attempt_reader: Option<super::deadlines::AttemptRead>,
+    /// Whether a cited task holds a land breach's next notice (wake.rs), bound by the front over duty 8's record.
+    pub(super) land_routes: Option<super::wake::LandRoutes>,
+    /// Live seat-main PID reader (duty 2's seat census) so `births::seat_runs` excludes a seat's own main harness process from being flagged as a per-parent loop.
+    seat_mains: Option<SeatMains>,
     pub accept: super::acceptq::AcceptState,
     pub deadlines: super::deadlines::DeadlineState,
     /// The layers above the hub as the layers look last read them (layers.rs, on `timer:kernel:tick:stack-fab`).
@@ -699,7 +721,23 @@ pub fn bind_attempt_reader(hub: &Held, reader: super::deadlines::AttemptRead) {
     hold(hub).attempt_reader = Some(reader);
 }
 
+/// Bind the reader of the tasks that answer a land breach, so the stack wake waits for a routed cure.
+pub fn bind_land_routes(hub: &Held, routes: super::wake::LandRoutes) {
+    hold(hub).land_routes = Some(routes);
+}
+
+/// Bind the live seat-main PID reader (duty 2's seat census) so the per-parent births brake excludes each seat's own
+/// main harness process from being flagged as a loop while still catching child loops beneath it.
+pub fn bind_seat_mains(hub: &Held, mains: births::Mains) {
+    hold(hub).seat_mains = Some(SeatMains(mains));
+}
+
 impl Hub {
+    /// The measured land legs as the layers look last read them ([`super::layers::land_measures`]).
+    pub(super) fn land_measures(&self) -> BTreeMap<String, f64> {
+        super::layers::land_measures(&self.layers)
+    }
+
     pub fn items(&self, now: f64) -> Vec<StackItem> {
         let (Some(at), Some(look)) = (self.at, &self.settings) else {
             return vec![StackItem::new(
@@ -754,15 +792,40 @@ impl Hub {
             ));
             items.extend(self.residents.items(&look.residents));
             if let Some(b) = &self.births {
-                let born = births::items(&look.births, b, &items);
+                let mut born = births::items(&look.births, b, &items);
+                if self.parent_would_stop > 0 {
+                    if let Some(item) = born.first_mut() {
+                        item.reading.push_str(&format!("; parent bar would-stop: {}", self.parent_would_stop));
+                    }
+                }
                 items.extend(born);
             }
-            items.extend(hub::clock_items(self.clock.as_ref(), &look.cost));
+            let mut clock = hub::clock_items(self.clock.as_ref(), &look.cost);
+            if let Some(job) = clock.iter_mut().find(|i| i.reading.starts_with(super::layers::LOOK)) {
+                if !self.layers.costs.is_empty() {
+                    let dear: Vec<String> = self.layers.costs.iter().take(5).map(|c| format!("{} {:.0}ms", c.source, c.cpu_ms)).collect();
+                    let mut readers: Vec<(&'static str, u64)> = self.layers.costs.iter()
+                        .filter_map(|c| c.read_bytes.map(|b| (c.source, b)))
+                        .collect();
+                    readers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                    let mut suffix = format!("; its latest look: {}", dear.join(", "));
+                    if !readers.is_empty() {
+                        let reads = readers.iter().take(5)
+                            .map(|(s, b)| format!("{s} {}", super::hub::fmt_read_bytes(*b)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        suffix.push_str(&format!("; reads {reads}"));
+                    }
+                    job.reading.push_str(&suffix);
+                }
+            }
+            items.extend(clock);
             items.push(hub::service_slice_item(look.slice_cpu_weight, &self.service_slice));
             items.push(hub::timed_passes_item(&look.bars, self.timed_passes.as_deref(), at));
             items.push(hub::phone_door_item(self.phone_door.as_ref()));
             items.push(hub::console_pages_item(&look.bars, self.console_pages.as_deref()));
             items.push(hub::skills_item(look.look_s, self.skills.as_ref(), now));
+            items.extend(super::layers::seat_memory_leg(&self.layers, now));
             items
         };
         out.extend(pane_slice_items(look.look_s, at, &self.panes, now));
@@ -771,6 +834,24 @@ impl Hub {
         out.extend(super::acceptq::items(&self.accept, look, at));
         out.extend(super::deadlines::items(&self.deadlines, look, at));
         out
+    }
+
+    /// The hub under pressure as of `now`: its load, cpu, memory-pressure and free-memory items at or past their own
+    /// `stack.hub.*` bars, as [`Hub::items`] judged them. None is a hub with room; Err names what did not read.
+    pub fn pressure(&self, now: f64) -> Result<Option<String>, String> {
+        const PRESSURE: [&str; 4] = ["load5 per core", "cpu pressure avg60", "memory pressure avg60", "memory available"];
+        let items = self.items(now);
+        if let Some(unread) = items.iter().find(|i| i.item == "hub reading") {
+            return Err(format!("hub pressure: {}", unread.reading));
+        }
+        let gauges = || items.iter().filter(|i| PRESSURE.contains(&i.item.as_str()));
+        if let Some(over) = gauges().find(|i| i.state == LayerState::Broken) {
+            return Ok(Some(format!("the hub is under pressure: {} {} (bar {})", over.item, over.reading, over.bar)));
+        }
+        match gauges().find(|i| i.state == LayerState::Unmeasured) {
+            Some(unread) => Err(format!("hub pressure: {} {}", unread.item, unread.reading)),
+            None => Ok(None),
+        }
     }
 
     /// Fold one look's `sample`, taken at `at` under `look`; true when what it read moved.
@@ -934,7 +1015,8 @@ fn sample_in(
     let service_slice = sample_service_slice(manager.as_deref(), look);
     let uptime_s = sample_uptime(&roots.proc);
     let stall = super::stall::sample(&look.stall, release_root, global_dir, state_root);
-    let check_children = CheckChildrenSample::from_rows(&fleetd_infra::child::check_children());
+    let mut check_children = CheckChildrenSample::from_rows(&fleetd_infra::child::check_children());
+    check_children.own = fleetd_infra::child::reaped_io();
     Sample {
         reading: hub::sample_hub(roots, &look.bars, hook),
         service_slice,
@@ -1008,6 +1090,9 @@ pub struct FrontRead {
     pub discard_probe: Option<DiscardProbe>,
     pub skills_read: Option<SkillsRead>,
     pub dead_triggers: Option<DeadTriggersRead>,
+    pub door_notes: Option<hub::DoorNotesRead>,
+    /// The hook host's facts that passed their byte cap since it started.
+    pub guard_facts_over: Option<Arc<dyn Fn() -> Vec<hub::GuardFactOver> + Send + Sync>>,
 }
 
 type SettingsStamp = (u64, u64, u64, i64, i64, i64, i64);
@@ -1066,12 +1151,37 @@ struct Look {
     seat_of: Option<SeatOf>,
     births_slice: Option<births::SliceFn>,
     opener: Opener,
+    away: crate::holder::Away,
     pending_rises: PendingRises,
     open: Option<Opener>,
     front: Option<FrontRead>,
     andon: AndonHeld,
     /// Stat-keyed parsed `settings.json` cache so unchanged looks skip re-reading/parsing `settings.json`.
     settings_cache: SettingsCache,
+    /// The read of the busiest processes a look over a CPU bar started, on its own thread (births.rs `busiest`).
+    busiest: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Look {
+    /// Starts one read of the busiest processes; its names land in the held reading while that is still broken. One
+    /// read at a time: a look that finds the last one unfinished starts none.
+    fn read_busiest(&mut self, s: &BirthsSettings) {
+        if s.slice_s <= 0.0 || self.busiest.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let (proc, held, s) = (self.roots.proc.clone(), Arc::clone(&self.hub), s.clone());
+        let started = std::thread::Builder::new().name("stack-busiest".into()).spawn(move || {
+            let got = births::busiest(&proc, &s);
+            let mut hub = hold(&held);
+            if hub.settings.as_ref().is_some_and(|l| hub::cpu_broken(&l.bars, &hub.reading)) {
+                hub.reading.busiest = Some(got);
+            }
+        });
+        match started {
+            Ok(thread) => self.busiest = Some(thread),
+            Err(e) => hold(&self.hub).reading.busiest = Some(Err(format!("no thread to read them on: {e}"))),
+        }
+    }
 }
 
 impl Body for Look {
@@ -1097,6 +1207,8 @@ impl Body for Look {
         if let Some(read) = self.front.as_ref().and_then(|f| f.dead_triggers.as_ref()) {
             got.reading.dead_triggers = Some(read(&look.dead_trigger_ignore, look.units_read_timeout));
         }
+        got.reading.door_notes = self.front.as_ref().and_then(|f| f.door_notes.as_ref()).map(|read| read());
+        got.reading.guard_facts_over = self.front.as_ref().and_then(|f| f.guard_facts_over.as_ref()).map(|read| read());
         let store_opening = self.front.as_ref().and_then(|f| f.store_opening.as_ref()).and_then(|r| r());
         let hook_tail = self.front.as_ref().and_then(|f| f.hook_tail.as_ref()).map(|r| r());
         let phone_door = self.front.as_ref().and_then(|f| f.phone_door.as_ref()).and_then(|r| r());
@@ -1122,14 +1234,23 @@ impl Body for Look {
             .map(|r| SkillsSnapshot { at, reading: r() });
         let timed_passes = self.passes.as_ref().map(|read| read());
         let clock = self.cost.as_ref().and_then(|read| read(at, look.cost.window_s));
-        let before = hold(&self.hub).births.clone();
+        let (before, seat_mains) = {
+            let h = hold(&self.hub);
+            (h.births.clone(), h.seat_mains.clone())
+        };
         let mut born = match &self.births_slice {
             Some(slice) => {
                 births::look_with(&self.roots.proc, at, before.as_ref(), &look.births, slice.as_ref())
             }
             None => births::look(&self.roots.proc, at, before.as_ref(), &look.births),
         };
-        births::seat_runs(&mut born, before.as_ref(), &look.births, self.seat_of.as_ref());
+        births::seat_runs(
+            &mut born,
+            before.as_ref(),
+            &look.births,
+            self.seat_of.as_ref(),
+            seat_mains.as_ref().map(|m| &m.0),
+        );
         let births_s = look.births.clone();
         let watch = look.pane_watch;
         let tool_watch = look.tool_watch;
@@ -1215,6 +1336,11 @@ impl Body for Look {
             || hub.skills.as_ref().map(|s| &s.reading) != next_skills.as_ref().map(|s| &s.reading)
             || hub.hook_tail.as_ref().map(|t| (t.answered.count, t.handed_back.count, t.window.as_ref().map(|w| w.answered.count)))
                 != hook_tail.as_ref().map(|t| (t.answered.count, t.handed_back.count, t.window.as_ref().map(|w| w.answered.count)));
+        // Over a CPU bar the names the last look's read left stand until this look's read lands.
+        let cpu_broken = hub::cpu_broken(&look.bars, &got.reading);
+        if cpu_broken {
+            got.reading.busiest = hub.reading.busiest.clone();
+        }
         let changed = hub.absorb(at, look, got) || moved || health_changed;
         hub.clock = clock;
         hub.timed_passes = timed_passes;
@@ -1247,6 +1373,9 @@ impl Body for Look {
         };
         let manager = hub.manager.clone();
         drop(hub);
+        if cpu_broken {
+            self.read_busiest(&births_s);
+        }
         for ob in seat_obs {
             let id = ob.id.clone();
             if let Err(e) = self.opener.obligate(ob) {
@@ -1255,7 +1384,8 @@ impl Body for Look {
         }
         if !self.pending_rises.0.is_empty() {
             let route = super::wake::WakeSettings::load(&self.state_root);
-            if let Some(why) = self.pending_rises.open(route.seat(), ctx.now, |ob| self.opener.obligate(ob)) {
+            let asked = route.ask("hub", &self.away);
+            if let Some(why) = self.pending_rises.open(asked.as_ref().map(|a| a.seat.as_str()), ctx.now, |ob| self.opener.obligate(ob)) {
                 hold(&self.hub).error = Some(why);
             }
         }
@@ -1375,10 +1505,18 @@ pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obli
         }
         let Some(seat) = run.seat.clone() else { continue };
         let ran = run.seen - run.since;
-        let ask = ran >= s.seat_window_s && !held.ask;
-        let stop = s.seat_stop && run.spawner_held().is_some_and(|own| own >= s.seat_stop_s) && !held.stop;
+        let parent_only = run.is_parent_bar(s);
+        let short_due = run.parent_short_due(s);
+        let ask = (ran >= s.seat_window_s || short_due) && !held.ask;
+        let seat_stop_due = s.seat_stop && run.spawner_held().is_some_and(|own| own >= s.seat_stop_s);
+        let parent_held_stop = run.parent_held().is_some_and(|own| own >= s.seat_stop_s);
+        let parent_stop_due = s.parent_stop && parent_held_stop;
+        let stop = (seat_stop_due || parent_stop_due) && !held.stop;
+        let would_stop = !stop && !held.stop && !s.parent_stop && parent_held_stop && !held.would_stop;
+        let stop_on = if parent_only { s.parent_stop } else { s.seat_stop };
         held.ask |= ask;
         held.stop |= stop;
+        held.would_stop |= would_stop;
         if ask {
             hub.seat_asks.entry(unit.clone()).or_insert(SeatAsk { at: run.seen, ..SeatAsk::default() });
         }
@@ -1392,8 +1530,10 @@ pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obli
             }) {
                 births::add_kinds(&mut ask.kinds, read);
             }
-            ask.looks += 1;
-            if ran >= s.seat_window_s && run.seen - ask.at >= s.seat_lead_s && !ask.told {
+            if born.from.is_some() {
+                ask.looks += 1;
+            }
+            if (ran >= s.seat_window_s || short_due) && run.seen - ask.at >= s.seat_lead_s && !ask.told {
                 ask.told = true;
                 let commands = births::top_kinds(&ask.kinds, s.top);
                 unanswered = Some((ask.at, json!({"asked": ask.at, "looks": ask.looks, "commands": commands})));
@@ -1402,19 +1542,21 @@ pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obli
         let steps = [
             ("ask", ask.then_some((run.since, Value::Null))),
             ("stop", stop.then_some((run.since, Value::Null))),
+            ("would-stop", would_stop.then_some((run.since, Value::Null))),
             ("lead", unanswered),
         ];
         for (step, due) in steps {
             if let Some((at, lead)) = due {
                 let since = at as i64;
+                let bar_name = if parent_only { "births parent bar" } else { "births seat bar" };
                 obs.push(Obligation {
                     id: format!("stack/seat-births/{step}/{unit}/{since}"),
                     owner: seat.clone(),
                     deadline: crate::clock::safe_system_time(run.seen.max(0.0)),
                     remedy: WAKE_REMEDY.into(),
-                    args: json!({"seat": seat, "seat_births": step, "run": run, "stop_on": s.seat_stop, "lead": lead}),
+                    args: json!({"seat": seat, "seat_births": step, "run": run, "stop_on": stop_on, "lead": lead}),
                     why: format!(
-                        "{unit} over the births seat bar since {}: {step}",
+                        "{unit} over the {bar_name} since {}: {step}",
                         clock_hm(Some(at))
                     ),
                     keep_breached: false,
@@ -1843,11 +1985,13 @@ pub fn mount_seat(
         seat_of,
         births_slice,
         opener: bones.opener(),
+        away: bones.duties().away,
         pending_rises: PendingRises::default(),
         open,
         front,
         andon,
         settings_cache: SettingsCache::default(),
+        busiest: None,
     };
     bones.mount(
         LOOK,

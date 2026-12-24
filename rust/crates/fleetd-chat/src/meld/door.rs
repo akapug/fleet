@@ -1,6 +1,6 @@
 
 use super::block::{self as meldblock};
-use super::{converge, coordinate, meeting, standing};
+use super::{cases, converge, coordinate, meeting, standing};
 use crate::agreement::{self, RoomRecord};
 use crate::landing::{self, Landing};
 use crate::postop::{Poster, Refused};
@@ -21,6 +21,7 @@ mod pack;
 mod pair;
 mod rapid;
 mod stallwake;
+mod verdict;
 pub use dissent::lines as dissent_lines;
 pub use rapid::{commit_check as rapid_commit_check, lines as rapid_melds_lines, wait as rapid_wait};
 pub use stallwake::Watch;
@@ -289,29 +290,30 @@ pub fn finished(rows: Vec<Row>) -> bool {
         .filter(|s| s.epoch == Some(epoch) && matches!(s.marker, Some("DONE" | "ABORT")))
         .map(|s| s.from.clone())
         .collect();
-    parties.is_subset(&closed)
+    if parties.is_subset(&closed) {
+        return true;
+    }
+    let epoch_rows: Vec<&Said> = room.said().filter(|s| s.epoch == Some(epoch)).collect();
+    epoch_rows
+        .iter()
+        .rposition(|s| meeting::auto_close_why(&s.from, &s.text).is_some())
+        .is_some_and(|idx| !epoch_rows[idx + 1..].iter().any(|s| s.marker.is_some() && parties.contains(&s.from)))
 }
 
-/// Whether a minted meld room's newest epoch is closed: every party closed with a door-sealed
-/// `DONE` or `ABORT` ([`finished`]), or any party ended the epoch with `ABORT`.
-pub(crate) fn is_closed_room(rows: Vec<Row>) -> bool {
-    let room = Room::of(rows);
-    let (Some(epoch), Some(convener), seed) = room.seed(None, true) else { return false };
-    if convener.is_empty() {
-        return false;
-    }
-    let mut parties: BTreeSet<String> = invited(seed.as_deref().unwrap_or("")).into_iter().collect();
-    parties.insert(convener);
-    let mut closed = BTreeSet::new();
-    for s in room.said().filter(|s| s.epoch == Some(epoch)) {
-        if s.marker == Some("ABORT") && parties.contains(&s.from) {
-            return true;
-        }
-        if matches!(s.marker, Some("DONE" | "ABORT")) {
-            closed.insert(s.from.clone());
-        }
-    }
-    parties.is_subset(&closed)
+/// Whether a minted meld room's newest epoch is closed: every party closed its side ([`finished`]), or the meeting [`ended`].
+pub(crate) fn is_closed_room(store: &ChatStore, rows: Vec<Row>) -> bool {
+    let room = Room::of(rows.clone());
+    room.seed(None, true).0.is_some_and(|epoch| ended(store, &room, epoch)) || finished(rows)
+}
+
+/// Whether the meeting at `epoch` is over for one of its parties, so its door refuses that party's next row ([`over`]): no
+/// answer can come from it, and it waits on nobody. The one check the owed line, the stall wake, the inbox counts and
+/// `fleet chat pending` ask. An ABORT ends a meeting, and so does a party's row that hands the floor to a seat outside it.
+fn ended(store: &ChatStore, room: &Room, epoch: i64) -> bool {
+    let room = room.during(epoch);
+    let (_, convener, seed) = room.seed(Some(epoch), true);
+    let mut parties = convener.into_iter().chain(invited(seed.as_deref().unwrap_or(""))).filter(|seat| !seat.is_empty());
+    parties.any(|seat| over(&Side { store, seat: &seat }.state(&room, epoch, room.rows.len())))
 }
 
 pub fn standing_pair(rows: &[Row], carries: Option<&[Value]>) -> Vec<String> {
@@ -341,6 +343,17 @@ impl Room {
 
     fn with(&self, more: impl IntoIterator<Item = Row>) -> Self {
         Self::of(self.rows.iter().cloned().chain(more).collect())
+    }
+
+    /// The rows of `epoch`: those stamped with it, and the unstamped ones between its problem statement and the next
+    /// epoch's. A plain ABORT ends the meeting it was posted in, never one opened later in the same room.
+    fn during(&self, epoch: i64) -> Self {
+        let seeds = self.seeds();
+        let stamped = |s: &Option<Said>| s.as_ref().is_some_and(|s| s.epoch == Some(epoch));
+        let start = seeds.iter().filter(|s| s.0 == epoch).map(|s| s.3).max().or_else(|| self.said.iter().position(stamped)).unwrap_or(0);
+        let end = seeds.iter().filter(|s| s.3 > start && s.0 != epoch).map(|s| s.3).min().unwrap_or(self.said.len());
+        let kept = |i: usize, s: &Said| s.epoch.map_or(i >= start && i < end, |e| e == epoch);
+        Self::of(self.rows.iter().zip(&self.said).enumerate().filter(|(i, (_, s))| s.as_ref().is_some_and(|s| kept(*i, s))).map(|(_, (row, _))| row.clone()).collect())
     }
 
     fn said(&self) -> impl Iterator<Item = &Said> {
@@ -468,8 +481,32 @@ struct Door<'a> {
 }
 
 impl Door<'_> {
+    fn side(&self) -> Side<'_> {
+        Side { store: self.store, seat: &self.seat }
+    }
+
     fn state(&self, room: &Room, epoch: i64, idx: usize) -> St {
-        let seat = self.seat.as_str();
+        self.side().state(room, epoch, idx)
+    }
+
+    fn step(&self, st: &mut St, got: &Said) -> Option<(&'static str, Option<&'static str>, String)> {
+        self.side().step(st, got)
+    }
+
+    fn outside_mentions(&self, text: &str, members: &BTreeSet<String>) -> Vec<String> {
+        self.side().outside_mentions(text, members)
+    }
+}
+
+/// One seat's reading of a room, which needs no poster: the door and [`owed_melds`] judge a meeting's end by it alike.
+struct Side<'a> {
+    store: &'a ChatStore,
+    seat: &'a str,
+}
+
+impl Side<'_> {
+    fn state(&self, room: &Room, epoch: i64, idx: usize) -> St {
+        let seat = self.seat;
         let (_, convener, seed) = room.seed(Some(epoch), true);
         let seed = seed.unwrap_or_default();
         let invited = invited(&seed);
@@ -518,7 +555,7 @@ impl Door<'_> {
 
     /// `_step`: one row read by this seat -> what it is to the reader: None, or (kind, marker, sender).
     fn step(&self, st: &mut St, got: &Said) -> Option<(&'static str, Option<&'static str>, String)> {
-        let seat = self.seat.as_str();
+        let seat = self.seat;
         if got.from == seat || got.epoch.is_some_and(|e| e != st.epoch) {
             return None;
         }
@@ -572,8 +609,17 @@ impl Door<'_> {
     /// `_outside_mentions`: direct @addresses outside this meld's members. Only a token that can wake a seat is one, and an
     /// unreadable roster proves no token is prose.
     fn outside_mentions(&self, text: &str, members: &BTreeSet<String>) -> Vec<String> {
-        let (rows, failed) = crate::roster::roster_checked(self.store);
         let known: BTreeSet<String> = members.iter().filter(|m| !m.is_empty()).map(|m| cf(m)).collect();
+        let tokens: Vec<(String, String)> = at_tokens(&crate::address::strip_code_spans(text))
+            .into_iter()
+            .map(|token| (cf(&token), token))
+            .filter(|(low, token)| !known.contains(low) && !crate::address::broadcast_token(&format!("@{token}")))
+            .collect();
+        // The roster is read only for a row that names somebody else: most rows of a long meeting name its own members.
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        let (rows, failed) = crate::roster::roster_checked_shared(self.store);
         let keys: BTreeSet<String> = rows.keys().map(|k| cf(k)).collect();
         let now = now_s();
         let aliases: BTreeMap<String, String> = rows
@@ -581,11 +627,7 @@ impl Door<'_> {
             .flat_map(|(key, row)| crate::roster::rename_aliases(row.as_object(), now).into_iter().map(move |(old, _)| (cf(&old), cf(key))))
             .collect();
         let mut out: Vec<(String, String)> = Vec::new();
-        for token in at_tokens(&crate::address::strip_code_spans(text)) {
-            let low = cf(&token);
-            if known.contains(&low) || crate::address::broadcast_token(&format!("@{token}")) {
-                continue;
-            }
+        for (low, token) in tokens {
             let seat = if keys.contains(&low) { Some(low.clone()) } else { aliases.get(&low).cloned() };
             if (failed || seat.is_some_and(|s| !known.contains(&s))) && !out.iter().any(|(l, _)| *l == low) {
                 out.push((low, token));
@@ -610,6 +652,11 @@ fn status(st: &St) -> &'static str {
     } else {
         "active"
     }
+}
+
+/// Whether this seat's side is over: `say` refuses every row into it (`say_aborted`, `say_done-mutual`).
+fn over(st: &St) -> bool {
+    matches!(status(st), "aborted" | "done-mutual")
 }
 
 // ----------------------------------------------------------------------------------------------------- read positions
@@ -897,6 +944,9 @@ impl Door<'_> {
         if status == "done-mutual" {
             return if tip.is_none() { "sealed" } else { "sealed_review" }.into();
         }
+        if life.state == "closed" {
+            return "sealed".into();
+        }
         if matches!(life.state.as_str(), "abandoned" | "stalled") {
             return life.state;
         }
@@ -1165,7 +1215,9 @@ impl Door<'_> {
         let c = [kv("via", &self.via), kv("room", room_name)];
         let tail = self.ignored(ignored, &st.accept);
         let life = self.life(room_name, room, st);
-        let head: Vec<String> = if life.state == "abandoned" {
+        let head: Vec<String> = if life.state == "closed" {
+            vec![life.why]
+        } else if life.state == "abandoned" {
             vec![t("abandoned", &[c[0].clone(), c[1].clone(), kv("why", &life.why)])]
         } else if life.state == "stalled" {
             vec![t("stalled", &[c[0].clone(), c[1].clone(), kv("idle", life.idle_m), kv("why", &life.why)])]
@@ -1314,9 +1366,10 @@ fn flag(args: &mut Vec<String>, name: &str) -> Option<String> {
 }
 
 /// Strip and validate explicit foreign fab target flags (`--project`, `--fabd-repo`) before `--`.
-fn take_foreign_target(args: &mut Vec<String>, via: &str) -> R<()> {
+/// Returns the explicit `--project` value if supplied.
+fn take_foreign_target(args: &mut Vec<String>, via: &str) -> R<Option<String>> {
     let mut kept = Vec::with_capacity(args.len());
-    let (mut project, mut repo) = (false, false);
+    let (mut project, mut repo) = (None::<String>, false);
     let mut i = 0;
     while i < args.len() {
         let word = &args[i];
@@ -1324,38 +1377,42 @@ fn take_foreign_target(args: &mut Vec<String>, via: &str) -> R<()> {
             kept.extend_from_slice(&args[i..]);
             break;
         }
-        let (slot, flag_name, val) = if word == "--project" {
+        let (is_project, flag_name, val) = if word == "--project" {
             if i + 1 >= args.len() {
                 return Err(refused(format!("fleet chat {via}: --project wants a project name")));
             }
             i += 1;
-            (&mut project, "--project", args[i].as_str())
+            (true, "--project", args[i].as_str())
         } else if let Some(v) = word.strip_prefix("--project=") {
-            (&mut project, "--project", v)
+            (true, "--project", v)
         } else if word == "--fabd-repo" {
             if i + 1 >= args.len() {
                 return Err(refused(format!("fleet chat {via}: --fabd-repo wants a repository name")));
             }
             i += 1;
-            (&mut repo, "--fabd-repo", args[i].as_str())
+            (false, "--fabd-repo", args[i].as_str())
         } else if let Some(v) = word.strip_prefix("--fabd-repo=") {
-            (&mut repo, "--fabd-repo", v)
+            (false, "--fabd-repo", v)
         } else {
             kept.push(word.clone());
             i += 1;
             continue;
         };
-        if *slot {
+        if (is_project && project.is_some()) || (!is_project && repo) {
             return Err(refused(format!("fleet chat {via}: {flag_name} may be given at most once")));
         }
         if !agreement::is_valid_project(val) {
             return Err(refused(format!("fleet chat {via}: {flag_name} must name a valid fabd target, got {val:?}")));
         }
-        *slot = true;
+        if is_project {
+            project = Some(val.to_string());
+        } else {
+            repo = true;
+        }
         i += 1;
     }
     *args = kept;
-    Ok(())
+    Ok(project)
 }
 
 fn switch(args: &mut Vec<String>, name: &str) -> bool {
@@ -1530,7 +1587,7 @@ impl Door<'_> {
 
     fn reach(&self, seat: &str) -> Result<bool, String> {
         let now = crate::readop::now_epoch() as f64;
-        if self.poster.held_line(seat, now).is_some() {
+        if self.poster.rests_whole(seat, now) {
             return Err(format!("{seat} is resting"));
         }
         match self.poster.wake_verdict(seat, now) {
@@ -1876,9 +1933,33 @@ impl Door<'_> {
         if let Some(why) = why {
             return Err(self.refuse(why, &c));
         }
+        if converge::is_converge(seed) {
+            cases::extract_case_lines(text).map_err(|why| self.refuse("case_malformed", &[kv("why", why)]))?;
+        }
         let mention: String = parties.iter().filter(|p| **p != self.seat).map(|p| format!("@{} ", safe(p))).collect();
         let post = self.close_row(room_name, epoch, &mention, text, marker, seed, room)?;
-        Ok(Answer { lines: vec![t("past_said", &c)], posts: vec![post], ..Answer::default() })
+        let mut lines = vec![t("past_said", &c)];
+        if marker == "DONE" && converge::is_converge(seed) {
+            if let Some(closing_row) = post.get("row").and_then(Value::as_object) {
+                match self.write_close_cases(room_name, epoch, &room.rows, Some(closing_row), None) {
+                    Ok(Some(summary)) => lines.push(t(
+                        "cases_written",
+                        &[
+                            kv("path", &summary.path),
+                            kv("open", summary.open_count),
+                            kv("placed", summary.placed_count),
+                            kv("refused", summary.refused_count),
+                            kv("total", summary.total_count),
+                            kv("room", room_name),
+                            kv("via", &self.via),
+                        ],
+                    )),
+                    Ok(None) => {}
+                    Err(why) => lines.push(t("cases_unwritten", &[kv("room", room_name), kv("epoch", epoch), kv("why", why)])),
+                }
+            }
+        }
+        Ok(Answer { lines, posts: vec![post], ..Answer::default() })
     }
 
     /// `_converge_say`: a say in a blind converge meld's first round, as the answer it posts, or None for the say's ordinary
@@ -2005,6 +2086,10 @@ impl Door<'_> {
 
     /// `_say`: one chunk with its marker. A seat not yet in the meld joins it first.
     fn say(&self, reference: &str, marker: &str, raw: &str) -> R<Answer> {
+        self.say_in_project(reference, marker, raw, None)
+    }
+
+    fn say_in_project(&self, reference: &str, marker: &str, raw: &str, explicit_project: Option<&str>) -> R<Answer> {
         let (room_name, want) = room_ref(reference, &self.via)?;
         let marker = marker.to_uppercase();
         if !MARKERS.contains(&marker.as_str()) && marker != converge::MARKER {
@@ -2034,13 +2119,14 @@ impl Door<'_> {
         let idx = self.position(&room_name, &read.rows, epoch);
         let st = self.state(&room, epoch, idx);
         let s = status(&st);
-        if matches!(s, "aborted" | "done-mutual") {
+        if over(&st) {
             return Err(self.refuse(&format!("say_{s}"), &[kv("room", &room_name)]));
         }
         let mut text = say_text(raw, &self.via)?;
         let mut members = self.members(&room, &st);
         members.remove(&self.seat);
         if st.converge {
+            cases::extract_case_lines(&text).map_err(|why| self.refuse("case_malformed", &[kv("why", why)]))?;
             let facts = converge::contest_lines(&text).map_err(|why| self.refuse("contest_malformed", &[kv("why", why)]))?;
             let parties: Vec<String> = st.convener.iter().cloned().chain(st.invited.iter().cloned()).collect();
             for fact in &facts {
@@ -2093,6 +2179,26 @@ impl Door<'_> {
         out.extend(quoted);
         if marker == "DONE" {
             out.push(t("said_done", &[kv("room", &room_name)]));
+            if st.converge {
+                if let Some(closing_row) = posts.last().and_then(|p| p.get("row")).and_then(Value::as_object) {
+                    match self.write_close_cases(&room_name, epoch, &room.rows, Some(closing_row), explicit_project) {
+                        Ok(Some(summary)) => out.push(t(
+                            "cases_written",
+                            &[
+                                kv("path", &summary.path),
+                                kv("open", summary.open_count),
+                                kv("placed", summary.placed_count),
+                                kv("refused", summary.refused_count),
+                                kv("total", summary.total_count),
+                                kv("room", &room_name),
+                                kv("via", &self.via),
+                            ],
+                        )),
+                        Ok(None) => {}
+                        Err(why) => out.push(t("cases_unwritten", &[kv("room", &room_name), kv("epoch", epoch), kv("why", why)])),
+                    }
+                }
+            }
         }
         let (news, seen, after) = self.news(&room_name, &read, &st, epoch, idx, &row_id);
         let rows = read.with(posts.iter().filter_map(|p| p.get("row").and_then(Value::as_object).cloned()));
@@ -2128,11 +2234,11 @@ impl Door<'_> {
         let Some(tip) = n.tip.filter(|_| n.quote == Some(true) && meeting::has_finding(text)) else { return (text.to_string(), None) };
         let root = self.client.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or(".");
         let Some((lines, paths)) = tip_lines(root, &tip) else { return (text.to_string(), Some(t("quote_unread", &[kv("tip", &tip[..12])]))) };
-        let (kept, dropped) = meeting::quote_check_lines(text, &lines, &paths);
-        if dropped == 0 {
+        let (marked, unquoted) = meeting::quote_check_lines(text, &lines, &paths);
+        if unquoted == 0 {
             return (text.to_string(), None);
         }
-        (kept, Some(t("quote_dropped", &[kv("n", dropped), kv("tip", &tip[..12])])))
+        (marked, Some(t("quote_marked", &[kv("n", unquoted), kv("tip", &tip[..12])])))
     }
 
     /// `_news`: what the members said since this seat last read, so a turn is one call. The read moves only once this say's
@@ -2158,7 +2264,7 @@ impl Door<'_> {
 
     /// `_agree`: one seat's AGREED block by named fields, checked before it posts: the row `say` writes is what the agreement reads.
     fn agree(&self, mut args: Vec<String>) -> R<Answer> {
-        take_foreign_target(&mut args, &self.via)?;
+        let explicit_project = take_foreign_target(&mut args, &self.via)?;
         let (bar, falsifiers, findings, nxt) = (flag(&mut args, "--bar"), flag(&mut args, "--falsifiers"), flag(&mut args, "--findings"), flag(&mut args, "--next"));
         let author = switch(&mut args, "--author");
         let (room_name, epoch) = match args.first() {
@@ -2186,7 +2292,7 @@ impl Door<'_> {
         if let (None, Some(why)) = meldblock::parse_outcome(&line) {
             return Err(self.refuse("agree_bad", &[kv("why", why)]));
         }
-        let mut out = if standing::is_standing_room(&room_name) { self.standing_say(&room_name, &line, "DONE", None)? } else { self.say(&args[0], "DONE", &line)? };
+        let mut out = if standing::is_standing_room(&room_name) { self.standing_say(&room_name, &line, "DONE", None)? } else { self.say_in_project(&args[0], "DONE", &line, explicit_project.as_deref())? };
         let (stale, _) = self.stale_lines(Some(&tip));
         if !stale.is_empty() {
             let last = out.lines.pop();
@@ -2262,11 +2368,90 @@ pub struct OwedMeld {
     pub waited_m: i64,
 }
 
+fn status_team(settings: &crate::settings::Settings) -> meeting::Norms {
+    meeting::Norms {
+        style: Some(settings.text(meeting::STYLE)),
+        stall_m: Some(settings.int(meeting::STALL)),
+        abandon_h: Some(settings.int(meeting::ABANDON)),
+        quote: Some(settings.flag(meeting::QUOTE)),
+        ..meeting::Norms::default()
+    }
+}
+
+/// What `owed_melds` and `meeting_ended` read of one room for `seat`: the room, the epoch, its parties and seed,
+/// the epoch's spoken rows, and the meeting lifecycle `status` reads.
+struct SeatMeeting {
+    room: Room,
+    epoch: i64,
+    parties: Vec<String>,
+    seed: String,
+    spoken: Vec<meeting::Spoken>,
+    life: meeting::Life,
+}
+
+/// `owed_melds`' per-room read for one room: the epoch `seat_epoch`/the newest inviting seed names (or `epoch`,
+/// the round an invite stamped), the parties and seed at it, and `meeting::lifecycle`'s answer — the read
+/// `fleet chat meld status` makes. None when the room does not read, holds no epoch for `seat`, or `seat` is no
+/// party of it: a caller keeps its reminder on None.
+fn seat_meeting(store: &ChatStore, team: &meeting::Norms, seat: &str, room_name: &str, epoch: Option<i64>, now: i64) -> Option<SeatMeeting> {
+    let room = Room::read(store, room_name).ok()?;
+    let epoch = epoch.or_else(|| {
+        room.seat_epoch(seat).or_else(|| {
+            let (e, _, seed) = room.seed(None, false);
+            seed.filter(|s| invited(s).iter().any(|i| i == seat)).and(e)
+        })
+    })?;
+    let (_, convener, seed) = room.seed(Some(epoch), true);
+    let seed = seed.unwrap_or_default();
+    let parties: Vec<String> = convener.into_iter().chain(invited(&seed)).collect();
+    if !parties.iter().any(|p| p == seat) {
+        return None;
+    }
+    let spoken: Vec<meeting::Spoken> = room
+        .rows
+        .iter()
+        .zip(&room.said)
+        .filter_map(|(m, s)| {
+            let s = s.as_ref().filter(|s| s.epoch == Some(epoch))?;
+            let at = meeting::row_time(m.get("ts").and_then(Value::as_str));
+            Some(meeting::Spoken { from: s.from.clone(), text: s.text.clone(), at, marker: s.marker.map(str::to_string), ready: s.ready.map(i128::from) })
+        })
+        .collect();
+    let fallback = if meeting::norms_search(&seed).is_some() { meeting::Norms::default() } else { team.clone() };
+    let norms = meeting::read_norms(&seed, &fallback);
+    let record = agreement::room_record_with(store, &store.global_dir, &agreement::TargetContext::default(), room_name).ok();
+    let life = meeting::lifecycle(&spoken, &parties, now, &norms, record.as_ref());
+    Some(SeatMeeting { room, epoch, parties, seed, spoken, life })
+}
+
+/// The (epoch, room) an invite row's `[MELD-INVITE e:N] room=X` stamp names — the meeting the invite points at,
+/// read loose (an ask's kept text may be clipped before the row's tail). None when the stamp is not there.
+pub fn invite_ref(text: &str) -> Option<(i64, String)> {
+    let at = text.find("[MELD-INVITE e:")?;
+    let rest = &text[at + "[MELD-INVITE e:".len()..];
+    let (e, end) = digits_at(rest, 0)?;
+    let rest = rest[end..].strip_prefix("] room=")?;
+    let room_end = rest.find(py_space).unwrap_or(rest.len());
+    let room = &rest[..room_end];
+    (!room.is_empty()).then(|| (e, room.to_string()))
+}
+
+/// Whether the meeting an invite named has ended for `seat`: the terminal lifecycle states `owed_melds` owes
+/// nothing on (agreed, abandoned, closed), or one whose door would refuse a party's next row ([`ended`]) — the read `fleet chat meld
+/// status` makes (`seat_meeting`). `epoch` pins the round the invite stamped; None reads the epoch
+/// `owed_melds` would. Some(false) is a live meeting; None is a room, epoch or seat part that cannot be read —
+/// the caller keeps its reminder either way (fail-safe toward reminding).
+pub fn meeting_ended(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, room: &str, epoch: Option<i64>, now: i64) -> Option<bool> {
+    let m = seat_meeting(store, &status_team(settings), seat, room, epoch, now)?;
+    Some(matches!(m.life.state.as_str(), "agreed" | "abandoned" | "closed") || ended(store, &m.room, m.epoch))
+}
+
 /// The melds that wait on `seat`, over the rooms `fleet chat meld status` lists for it (each it read inside
 /// `meld.owed_turn_window_h`), each judged by the meeting lifecycle `status` reads (`Door::life`), read with no
 /// poster: a stalled meeting whose owed seats name it, or a converge meld where another party posted its take, this
-/// seat posted none, and the problem has stood `take_after_s`. An agreed or abandoned meeting owes nothing. The
-/// refocus line's "melds waiting on you" (fleetd-hooks facts/owed_by.rs) reads it.
+/// seat posted none, and the problem has stood `take_after_s`. An agreed or abandoned meeting owes nothing, nor one
+/// whose door would refuse a party's next row. The refocus line's "melds waiting on you" (fleetd-hooks
+/// facts/owed_by.rs) reads it.
 pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, take_after_s: i64, now: i64) -> Vec<OwedMeld> {
     let suffix = format!(".meldread.{}.json", seat_key(seat));
     let window = settings.int(SETTING_STATUS_H) * 3600;
@@ -2278,52 +2463,27 @@ pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat:
         .filter_map(|e| read_json(&e.path())?.get("room")?.as_str().map(str::to_string))
         .filter(|room| !room.is_empty() && moved_within(store, room, window))
         .collect();
-    let team = meeting::Norms {
-        style: Some(settings.text(meeting::STYLE)),
-        stall_m: Some(settings.int(meeting::STALL)),
-        abandon_h: Some(settings.int(meeting::ABANDON)),
-        quote: Some(settings.flag(meeting::QUOTE)),
-        ..meeting::Norms::default()
-    };
+    let team = status_team(settings);
     let mut out = Vec::new();
     for room_name in rooms {
-        let Ok(room) = Room::read(store, &room_name) else { continue };
-        let Some(epoch) = room.seat_epoch(seat).or_else(|| {
-            let (e, _, seed) = room.seed(None, false);
-            seed.filter(|s| invited(s).iter().any(|i| i == seat)).and(e)
-        }) else { continue };
-        let (_, convener, seed) = room.seed(Some(epoch), true);
-        let seed = seed.unwrap_or_default();
-        let parties: Vec<String> = convener.into_iter().chain(invited(&seed)).collect();
-        if !parties.iter().any(|p| p == seat) {
+        let Some(m) = seat_meeting(store, &team, seat, &room_name, None, now) else { continue };
+        if matches!(m.life.state.as_str(), "agreed" | "abandoned" | "closed") {
             continue;
         }
-        let spoken: Vec<meeting::Spoken> = room
-            .rows
-            .iter()
-            .zip(&room.said)
-            .filter_map(|(m, s)| {
-                let s = s.as_ref().filter(|s| s.epoch == Some(epoch))?;
-                let at = meeting::row_time(m.get("ts").and_then(Value::as_str));
-                Some(meeting::Spoken { from: s.from.clone(), text: s.text.clone(), at, marker: s.marker.map(str::to_string), ready: s.ready.map(i128::from) })
-            })
-            .collect();
-        let fallback = if meeting::norms_search(&seed).is_some() { meeting::Norms::default() } else { team.clone() };
-        let norms = meeting::read_norms(&seed, &fallback);
-        let record = agreement::room_record_with(store, &store.global_dir, &agreement::TargetContext::default(), &room_name).ok();
-        let life = meeting::lifecycle(&spoken, &parties, now, &norms, record.as_ref());
-        if matches!(life.state.as_str(), "agreed" | "abandoned" | "closed") {
-            continue;
-        }
-        if life.owed.iter().any(|s| s == seat) {
-            out.push(OwedMeld { room: room_name, why: life.why, waited_m: life.idle_m });
+        // Asked only for a meeting about to be named: it walks the room's rows.
+        let ended = || ended(store, &m.room, m.epoch);
+        if m.life.owed.iter().any(|s| s == seat) {
+            if ended() {
+                continue;
+            }
+            out.push(OwedMeld { room: room_name, why: m.life.why, waited_m: m.life.idle_m });
             continue;
         }
         // a take is a marked row that is not the problem statement (a seed row carries the convener's [HOLD] too)
-        let took = |p: &str| spoken.iter().any(|s| s.from == p && s.marker.is_some() && seed_stamp(&s.text).is_none());
-        let first = spoken.iter().filter_map(|s| s.at).min();
-        let posted: Vec<&String> = parties.iter().filter(|p| *p != seat && took(p)).collect();
-        if let Some(first) = first.filter(|f| converge::is_converge(&seed) && !took(seat) && !posted.is_empty() && now - f >= take_after_s) {
+        let took = |p: &str| m.spoken.iter().any(|s| s.from == p && s.marker.is_some() && seed_stamp(&s.text).is_none());
+        let first = m.spoken.iter().filter_map(|s| s.at).min();
+        let posted: Vec<&String> = m.parties.iter().filter(|p| *p != seat && took(p)).collect();
+        if let Some(first) = first.filter(|f| converge::is_converge(&m.seed) && !took(seat) && !posted.is_empty() && now - f >= take_after_s && !ended()) {
             let names: Vec<&str> = posted.iter().map(|p| p.as_str()).collect();
             out.push(OwedMeld { room: room_name, why: format!("{} posted a take; yours is not in", names.join(", ")), waited_m: (now - first).div_euclid(60) });
         }
@@ -2404,10 +2564,6 @@ fn unheard_line(room: &str, tip: &str, reviewers: &[String]) -> String {
     t("not_heard", &[kv("room", room), kv("tip", tip), kv("agree", meldblock::agree_command(room, tip, true, reviewers))])
 }
 
-pub fn heard_first(store: &ChatStore, seat: &str, row: &Value, room: &str) -> Option<String> {
-    heard_first_in(store, None, seat, row, room)
-}
-
 pub fn heard_first_in(store: &ChatStore, project_id: Option<&str>, seat: &str, row: &Value, room: &str) -> Option<String> {
     let block = block_of(store, row.as_object()?, room, std::slice::from_ref(row.as_object()?))?;
     let text = block.get("block").and_then(Value::as_str).unwrap_or("");
@@ -2430,10 +2586,12 @@ fn verb_flags(verb: &str) -> Option<(&'static [&'static str], &'static [&'static
         "advise" => (&[], &["--class", "--hold-class"], Some(2), &[]),
         "invite" => (&["--threshold", "--question", "--converge", "--no-converge", "--blind"], &["--into", "--ring", "--tip", "--topic", "--kind"], Some(1), &[]),
         "say" => (&[], &["--marker", "--class", "--hold-class", "--project", "--fabd-repo"], Some(1), &[]),
-        "join" | "status" | "leave" => (&[], &[], None, &[]),
+        "join" | "leave" => (&[], &[], None, &[]),
+        "status" => (&["--json"], &[], None, &[]),
         "recv" => (&[], &["--timeout"], None, &[]),
         "contests" => (&["--json"], &["--hours", "--topic", "--family"], None, &[]),
         "pack" => (&["--print"], &["--round", "--winner", "--repo"], None, &[]),
+        "cases" => (&["--json", "--build"], &["--file", "--project", "--part", "--place", "--at", "--refuse", "--why"], None, &[]),
         "agree" => (&["--author"], &["--bar", "--falsifiers", "--findings", "--next", "--project", "--fabd-repo"], None, &[]),
         "help" => (&[], &["--lane", "--decision", "--option", "--read", "--turns"], None, &[]),
         "rapid" => (&["--open", "--agree", "--split"], &["--hold"], Some(1), &[]),
@@ -2563,7 +2721,7 @@ impl Door<'_> {
         if wait && verb != "invite" {
             return Err(refused(format!("fleet chat {via} {verb}: --wait is only {q}invite{q}'s (it arms the room waiter after an invite); {verb} does not wait. To park on a room: fleet chat wait --seat SEAT --room ROOM", via = self.via, q = '\u{60}')));
         }
-        if let Some(room) = room_flag.filter(|_| matches!(verb.as_str(), "say" | "recv" | "join" | "leave" | "agree" | "advise" | "pull" | "rapid")) {
+        if let Some(room) = room_flag.filter(|_| matches!(verb.as_str(), "say" | "recv" | "join" | "leave" | "agree" | "advise" | "pull" | "rapid" | "status" | "cases")) {
             if args.get(1) != Some(&room) {
                 args.insert(1, room);
             }
@@ -2624,7 +2782,7 @@ impl Door<'_> {
                 }
             }
             "say" if args.len() >= 2 => {
-                take_foreign_target(&mut args, &self.via)?;
+                let explicit_project = take_foreign_target(&mut args, &self.via)?;
                 let marker = flag(&mut args, "--marker");
                 let hold_cls = self.hold_class_flag(&mut args)?;
                 if hold_cls.is_some() && marker.as_deref().unwrap_or("").to_uppercase() != "HOLD" {
@@ -2640,15 +2798,22 @@ impl Door<'_> {
                 }
                 let marker = marker.unwrap_or_default();
                 let standing_room = standing::is_standing_room(&args[1]);
-                door_notes(if standing_room { self.standing_say(&args[1], &text, &marker, None)? } else { self.say(&args[1], &marker, &text)? })
+                door_notes(if standing_room { self.standing_say(&args[1], &text, &marker, None)? } else { self.say_in_project(&args[1], &marker, &text, explicit_project.as_deref())? })
             }
             "agree" => self.agree(args[1..].to_vec()),
             "status" => {
+                if switch(&mut args, "--json") {
+                    let [_, room] = args.as_slice() else {
+                        return Err(refused(format!("fleet chat {}: status --json reads one room: status ROOM --json", self.via)));
+                    };
+                    return self.verdict(room);
+                }
                 let lines = self.status_lines();
                 Ok(said_lines(if lines.is_empty() { vec![t("no_melds", &[kv("via", &self.via), kv("seat", &self.seat)])] } else { lines }))
             }
             "contests" => self.contests(args),
             "pack" => self.pack(args),
+            "cases" => self.cases_verb(args),
             "rapid" => door_notes(self.rapid(args[1..].to_vec(), body)?),
             "help" => self.help(args[1..].to_vec()),
             "advise" => self.advise(args[1..].to_vec(), body),

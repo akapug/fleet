@@ -1,0 +1,228 @@
+{
+  "_about": "Settings of examples/land_scoreboard.rs. Any of them: --set name=value. A rung: rate an hour, hours of arrivals, minutes after the last arrival, how many times faster than the clock.",
+  "seed": 1223,
+  "bad_pct": 10,
+  "cores": 152,
+  "tests_core_s": 6000,
+  "test_longest_core_s": 120,
+  "own_tests": 200,
+  "cross_tests": 40,
+  "pair_tests": 60,
+  "files_per_cross_test": 3,
+  "hidden_reach_pct": 8,
+  "listing_sees_all": true,
+  "reads_every_file": false,
+  "flaky_tests": 8,
+  "flaky_fail_pct": 5,
+  "areas": 200,
+  "files_per_area": 4,
+  "keys_per_file": 16,
+  "author_min": 10,
+  "follow_on_pct": 5,
+  "two_files_pct": 20,
+  "weight_own": 35,
+  "weight_elsewhere": 20,
+  "weight_pair": 15,
+  "weight_twin": 5,
+  "weight_conflict": 15,
+  "weight_sometimes": 5,
+  "sometimes_red_pct": 15,
+  "unseen_pct": 3,
+  "alarm_min": 15,
+  "lost_box_pct": 0.5,
+  "secrets_core_s": 1,
+  "build_cores": 16,
+  "hunt_build_core_s": null,
+  "door_core_ms": 60000,
+  "chosen_core_ms": 300000,
+  "joined": "behind",
+  "engine": {
+    "say": true,
+    "door": {
+      "check_ms": 600000,
+      "swaps": 50,
+      "names": 200,
+      "checks_at_once": 100,
+      "road_after": 2,
+      "together": 16
+    },
+    "engine": {
+      "look_ms": 5000,
+      "again_ms": 600000,
+      "hunts_at_once": 16,
+      "fall_with": 4,
+      "behind": {
+        "cores": 120,
+        "round_ms": 120000,
+        "longest_age_ms": 1800000,
+        "keep_ms": 86400000,
+        "guard_ms": 3600000,
+        "reruns": 1,
+        "wall_ms": 600000,
+        "guess_core_ms": 20000,
+        "danger_weight": 4,
+        "beat_ms": 60000
+      },
+      "out": {
+        "red_runs": 2,
+        "green_runs": 1,
+        "cure_runs": 2,
+        "each_at_once": 4,
+        "commits_a_round": 3,
+        "ask_again": 2,
+        "guilty_a_red": 3,
+        "out_an_hour": 200,
+        "core_ms_a_red": 60000000,
+        "wall_ms": 600000
+      }
+    }
+  },
+  "wide_at_min": 0,
+  "wide_parts": 14,
+  "wide_check_core_s": 200,
+  "shipped_faults": 0,
+  "check_builds_what_ships": false,
+  "boxes": 5,
+  "readers": 4,
+  "writers": 8,
+  "late_max_min": 0.1,
+  "real_cores_max": 1.0,
+  "limit_changes": 200,
+  "limit_factors": [
+    960,
+    480,
+    240,
+    120,
+    60,
+    40,
+    20,
+    10,
+    5,
+    2
+  ],
+  "append_pct": 10,
+  "built_on_pct": 3,
+  "outside_push_pct": 2,
+  "weight_compile": 10,
+  "toy": "rust",
+  "trouble": "",
+  "named_within_min": 10,
+  "troubles": {
+    "false_reds": {
+      "at_min": 40,
+      "minutes": 30,
+      "box_red_pct": 20,
+      "set": {
+        "flaky_tests": 300,
+        "flaky_fail_pct": 5
+      }
+    },
+    "red_box": {
+      "at_min": 40,
+      "minutes": 30,
+      "red_box": 0
+    },
+    "all_down": {
+      "at_min": 40,
+      "minutes": 30,
+      "down_s": 60,
+      "down_every_s": 300
+    },
+    "boxes_full": {
+      "at_min": 40,
+      "minutes": 30,
+      "cores": 0
+    },
+    "restart": {
+      "at_min": 45
+    },
+    "restart_in_removal": {
+      "at_min": 30
+    },
+    "late_green": {},
+    "race": {},
+    "choose": {
+      "at_min": 45,
+      "stops": "choose"
+    },
+    "behind": {
+      "at_min": 45,
+      "stops": "behind"
+    },
+    "take_out": {
+      "at_min": 45,
+      "stops": "take out"
+    }
+  },
+  "rungs": {
+    "10": [
+      8,
+      60,
+      240
+    ],
+    "40": [
+      2,
+      60,
+      60
+    ],
+    "100": [
+      2,
+      60,
+      60
+    ],
+    "1000": [
+      0.5,
+      45,
+      8
+    ],
+    "3000": [
+      0.4,
+      30,
+      5
+    ],
+    "10000": [
+      0.2,
+      20,
+      2
+    ]
+  },
+  "toys": {
+    "rust": {
+      "files": [
+        {
+          "path": "areas/a{a}/src/f{f}.rs",
+          "define": "pub const {k}: u64 = {v}; // {who}",
+          "comment": "//"
+        }
+      ],
+      "check_core_s": 45,
+      "build_core_s": 2800,
+      "check_sees_a_name_defined_twice": true,
+      "test_command": [
+        "python3",
+        "tests/run.py"
+      ]
+    },
+    "shell-python": {
+      "files": [
+        {
+          "path": "bin/a{a}/f{f}.sh",
+          "define": "{k}={v} # {who}",
+          "comment": "#"
+        },
+        {
+          "path": "lib/a{a}/f{f}.py",
+          "define": "{k} = {v} # {who}",
+          "comment": "#"
+        }
+      ],
+      "check_core_s": 1,
+      "build_core_s": 0,
+      "check_sees_a_name_defined_twice": false,
+      "test_command": [
+        "python3",
+        "tests/run.py"
+      ]
+    }
+  }
+}

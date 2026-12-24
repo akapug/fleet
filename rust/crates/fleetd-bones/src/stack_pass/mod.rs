@@ -75,7 +75,6 @@ pub fn stack_read(rows: &[LayerRow], at: f64, max_age_s: f64) -> Value {
 pub const PANE_BAR: &str = "each pane slice at its box_weight.pane_slices weight";
 pub const TOOL_BAR: &str = "each tool call scope at its box_weight.tool_memory_high_mb and box_weight.tool_io_weight line";
 pub const P99_MIN_SAMPLES: usize = 100;
-pub const P95_MIN_SAMPLES: usize = 20;
 pub const RESIDENTS_RING_MAX: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,7 +367,7 @@ pub(crate) fn unread_files(judged: &[JudgedProp]) -> String {
     format!("{} {} not read", files.join(" and "), if files.len() > 1 { "do" } else { "does" })
 }
 
-// -- Stack math: p99, both_fronts, meter_reading, rank_breaches, named_layers, fab ----------------------------------
+// -- Stack math: p99, both_fronts, named_layers, fab ----------------------------------
 
 pub fn p99(samples: &[f64]) -> Option<f64> {
     if samples.is_empty() { return None; }
@@ -470,32 +469,6 @@ pub fn both_fronts(python_steady: Option<&HistGroup>, python_bin_ms: Option<u64>
     Ok(BothFrontsResult { count, p99_ms: value, p99_censored: value.is_some_and(|v| v > max_ms), line })
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct MeterReading {
-    pub state: LayerState, pub value: Option<f64>, pub bar: Option<f64>, pub ratio: Option<f64>, pub text: String,
-}
-
-pub fn meter_reading(value: Option<f64>, bar: Option<f64>, label: &str, unit: &str) -> MeterReading {
-    let valid = |v: Option<f64>| v.filter(|x| x.is_finite() && *x >= 0.0);
-    let (val, b) = (valid(value), valid(bar).filter(|x| *x > 0.0));
-    let ratio = val.zip(b).map(|(v, bv)| v / bv).filter(|r| r.is_finite());
-    let (Some(v), Some(bar_v), Some(r)) = (val, b, ratio) else {
-        let text = b.map_or_else(|| format!("{label} UNKNOWN"), |bv| format!("{label} UNKNOWN vs {}{unit}", fmt_g(bv)));
-        return MeterReading { state: LayerState::Unmeasured, value: val, bar: b, ratio: None, text };
-    };
-    MeterReading {
-        state: if v > bar_v { LayerState::Broken } else { LayerState::Ok },
-        value: Some(v), bar: Some(bar_v), ratio: Some(r),
-        text: format!("{label} {}{unit} vs {}{unit} ({}x)", fmt_g(v), fmt_g(bar_v), fmt_g(r)),
-    }
-}
-
-pub fn rank_breaches(readings: &[(String, MeterReading)]) -> Vec<(&str, &MeterReading)> {
-    let mut broken: Vec<(&str, &MeterReading)> = readings.iter().filter(|(_, r)| r.state == LayerState::Broken).map(|(k, r)| (k.as_str(), r)).collect();
-    broken.sort_by(|a, b| b.1.ratio.unwrap_or(0.0).total_cmp(&a.1.ratio.unwrap_or(0.0)));
-    broken
-}
-
 pub fn named_layers(text: &str) -> Vec<&'static str> {
     const TOKENS: [(&str, &str); 14] = [
         ("old code", "routes"), ("old-code", "routes"), ("release", "live"), ("routes", "routes"),
@@ -568,6 +541,13 @@ pub struct SiteQueue {
     pub hidden: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest_s: Option<f64>,
+}
+
+impl SiteQueue {
+    /// Its longest wait when that is under `limit_s`: no job in line, hidden or not, has waited as long, whoever holds it.
+    pub fn all_under(&self, limit_s: f64) -> Option<f64> {
+        self.oldest_s.filter(|w| *w < limit_s)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -848,6 +828,12 @@ pub fn fab_items(settings: &FabSettings, summary: Option<&FabSummary>, read_at: 
                 "unplaced jobs", LayerState::Broken,
                 format!("{} queued, oldest {}{idle_part}{pins}; {} hidden of {} site-queued ({site_oldest}unclassifiable)",
                     s.queued, ago_words(s.oldest_wait_s), sq.hidden, sq.count),
+                unplaced_bar,
+            )
+        } else if let Some(w) = sq.all_under(wait_limit_s) {
+            StackItem::new(
+                "unplaced jobs", LayerState::Ok,
+                format!("{} visible unplaced{idle_part}{pins}; {} hidden of {} site-queued, none waiting over {}", s.queued, sq.hidden, sq.count, ago_words(w)),
                 unplaced_bar,
             )
         } else {

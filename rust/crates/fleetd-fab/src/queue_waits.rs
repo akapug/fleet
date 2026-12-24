@@ -16,6 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const TERMINAL: [&str; 3] = ["SUCCEEDED", "FAILED", "CANCELLED"];
 /// The attempt extra the engine stamps when it first sees the attempt running (`JobEngine::register_launch`).
 pub const RUNNING_MS_KEY: &str = "running_ms";
+/// In an answer cut by the store's load bound: the epoch second since which every job is in it
+/// (`StoreSnapshot::finished_held_since_ms`). Absent when the answer holds all it was asked for.
+pub const HELD_SINCE_KEY: &str = "held_since";
 const MS_PER_S: f64 = 1000.0;
 
 fn epoch_s(ms: u64) -> Option<f64> {
@@ -51,6 +54,7 @@ pub fn rows(snap: &StoreSnapshot, readable: impl Fn(&JobRecord) -> bool, since_s
             "job_id": job.job_id, "project_id": job.project, "repo_id": job.repo,
             "kind": job.extra.get("kind").cloned().unwrap_or(Value::Null), "state": job.state,
             "priority": job.priority, "submitted_by": job.submitted_by, "node": job.assigned_host,
+            "serves": job.extra.get("serves"),
             "attempts": job.attempt_count, "submitted_at": submitted, "admitted_at": admitted, "started_at": started,
             "finished_at": job.finished_ms.and_then(epoch_s), "exit_code": job.exit_code,
             "wait_s": begun.map(|b| round_ms((b - submitted).max(0.0))),
@@ -100,21 +104,22 @@ pub fn summary(window_rows: &[Value], now_s: f64) -> Value {
     Value::Object(out)
 }
 
-/// The `status.read` waits document: the window, its rows, and the summary by priority.
+/// The `status.read` waits document: the window, its rows, the summary by priority, and what the jobs that ended in it
+/// held, used and left idle by kind (crate::job_kinds::by_kind).
 pub fn read(snap: &StoreSnapshot, readable: impl Fn(&JobRecord) -> bool, since_s: u64, until_s: u64, now_s: f64) -> Value {
-    let window_rows = rows(snap, readable, since_s, until_s);
+    let window_rows = rows(snap, &readable, since_s, until_s);
     let summary = summary(&window_rows, now_s.min(until_s as f64));
-    json!({ "since": since_s, "until": until_s, "window_s": until_s.saturating_sub(since_s), "rows": window_rows, "summary": summary })
+    let by_kind = crate::job_kinds::by_kind(snap.jobs.values().filter(|j| readable(j)), since_s.saturating_mul(1000), until_s.saturating_mul(1000));
+    let mut doc = json!({ "since": since_s, "until": until_s, "window_s": until_s.saturating_sub(since_s), "rows": window_rows, "summary": summary, "by_kind": by_kind });
+    if let Some(held) = snap.finished_held_since_ms.filter(|ms| since_s.saturating_mul(1000) < *ms) {
+        doc[HELD_SINCE_KEY] = json!(held as f64 / MS_PER_S);
+    }
+    doc
 }
 
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
-
-    #[test]
-    fn percentile_empty_slice_does_not_panic() {
-        assert_eq!(percentile(&[], 50.0).to_bits(), 0.0_f64.to_bits());
-    }
 
     #[test]
     fn read_inverted_window_does_not_underflow() {

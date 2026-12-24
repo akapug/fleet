@@ -41,7 +41,8 @@ fn make_private_err(dir: &Path) -> Result<(), String> {
 impl<'m> Home<'m> {
     pub fn at(root: impl Into<PathBuf>, machine: &'m dyn Machine) -> Self { Self { root: root.into(), machine, seals: Mutex::default() } }
     pub fn root(&self) -> &Path { &self.root }
-    pub fn stamp(&self) -> String { stamp(self.machine.clock()) }
+    pub fn now(&self) -> f64 { self.machine.clock() }
+    pub fn stamp(&self) -> String { stamp(self.now()) }
     pub fn machine_token(&self, nbytes: usize) -> String { self.machine.token(nbytes) }
 
     pub fn tdir(&self, tid: &str) -> Result<PathBuf, String> {
@@ -133,7 +134,10 @@ impl<'m> Home<'m> {
 
     pub fn subtree(&self, tid: &str) -> Vec<String> {
         let (every, mut out, mut todo) = (self.all(), Vec::new(), vec![tid.to_owned()]);
+        let mut seen = std::collections::BTreeSet::new();
         while let Some(cur) = todo.pop() {
+            // A parent cycle is walked once, as `ancestors` walks it.
+            if !seen.insert(cur.clone()) { continue; }
             for r in &every {
                 if let Some(id) = str_field(r, "id").filter(|_| str_field(r, "parent") == Some(cur.as_str())) { todo.push(id.to_owned()); }
             }

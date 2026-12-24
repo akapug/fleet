@@ -37,7 +37,7 @@ pub fn record_rows(doc: &Value) -> Vec<(f64, Value)> {
         let rc = e.get("rc").cloned().unwrap_or(Value::Null);
         let action = if rc.is_null() || rc.as_i64() == Some(0) { "relaunch" } else { "refused" };
         keep(seat, when, json!({"seat": seat, "action": action, "pid": e.get("pid"), "kb": e.get("kb"), "session": e.get("session"),
-                                "rc": rc, "said": format!("{action} asked, as {record} holds it")}));
+                                "nodes": e.get("nodes"), "ceiling_nodes": e.get("ceiling_nodes"), "rc": rc, "said": format!("{action} asked, as {record} holds it")}));
     }
     for (seat, e) in part("unchanged") {
         let Some(when) = at(e, "told") else { continue };
@@ -49,9 +49,11 @@ pub fn record_rows(doc: &Value) -> Vec<(f64, Value)> {
     for (seat, e) in part("busy") {
         let Some(when) = at(e, "since") else { continue };
         let session = e.get("session").and_then(Value::as_str).unwrap_or("?");
-        let paged = if e.get("paged").is_some_and(|p| !p.is_null()) { "paged" } else { "not paged yet" };
+        let stands = |key: &str| e.get(key).is_some_and(|p| !p.is_null());
+        let asked = if stands("seat_asked") { "seat asked to end its turn, " } else { "" };
+        let paged = if stands("paged") { "paged" } else { "not paged yet" };
         keep(seat, when, json!({"seat": seat, "action": "busy", "pid": e.get("pid"), "session": session,
-                                "said": format!("held busy on conversation {session} ({paged}), as {record} holds it")}));
+                                "said": format!("held busy on conversation {session} ({asked}{paged}), as {record} holds it")}));
     }
     rows.into_values().collect()
 }

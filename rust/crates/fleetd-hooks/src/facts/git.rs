@@ -123,6 +123,7 @@ fn git_opt_takes_value(verb: &str, flag: &str) -> bool {
         "cherry-pick" | "revert" => matches!(flag, "-m" | "--mainline" | "-s" | "--strategy" | "-X" | "--strategy-option" | "--cleanup"),
         "am" => matches!(flag, "--directory" | "--exclude" | "--include" | "--whitespace" | "--patch-format" | "--quoted-cr" | "-C" | "-p"),
         "update-ref" => flag == "-m",
+        "worktree" => matches!(flag, "-b" | "-B") || (flag.len() >= 5 && "--reason".starts_with(flag)),
         _ => false,
     };
     if long_val || flag.starts_with("--") {
@@ -142,6 +143,7 @@ fn git_opt_takes_value(verb: &str, flag: &str) -> bool {
         "cherry-pick" | "revert" => "msX",
         "am" => "Cp",
         "update-ref" => "m",
+        "worktree" => "bB",
         _ => "",
     };
     if short_val_chars.is_empty() {
@@ -393,7 +395,7 @@ pub(crate) fn git_common_dir(gitdir: &str) -> String {
     gitdir.to_string()
 }
 
-fn head_branch(gitdir: &str) -> Option<String> {
+pub(crate) fn head_branch(gitdir: &str) -> Option<String> {
     let head = fleetd_infra::fs::read_regular(&Path::new(gitdir).join("HEAD")).ok()?;
     String::from_utf8_lossy(&head).trim().strip_prefix("ref:").map(str::trim).and_then(|r| r.strip_prefix("refs/heads/")).map(str::to_string)
 }
@@ -482,7 +484,7 @@ fn read_git_clean_ff(args: &Value) -> Result<Value, String> {
         }
     }
     let mut cmd = Command::new("git");
-    cmd.args(["-C", top, "--no-optional-locks", "status", "--porcelain"]);
+    cmd.args(["-C", top, "--no-optional-locks", "status", "--porcelain", "-unormal"]);
     let clean = match fleetd_infra::child::capped(&mut cmd, None, CLEAN_FF_STATUS_SECS, CLEAN_FF_STATUS_MAX) {
         Ok(got) if got.ok() => Value::Bool(got.out.is_empty()),
         _ => Value::Null,
@@ -711,6 +713,7 @@ type GitConfigStamp = (u64, u64, u64, i64, i64);
 
 struct CachedGitConfig {
     push_lines: Vec<GitCfgLine>,
+    branch_lease_values: BTreeMap<(String, String), String>,
     has_worktree_config_ext: bool,
     has_hiderefs_or_include: bool,
     has_url_rewrite: bool,
@@ -776,11 +779,25 @@ fn parse_cached_git_config(bytes: &[u8]) -> Arc<CachedGitConfig> {
     let mut remote_push_refspecs = BTreeSet::new();
     let mut all_remotes: Vec<String> = Vec::new();
     let mut push_lines = Vec::new();
+    let mut branch_lease_values: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut approx_bytes: usize = 128 + guard_prof.as_ref().map_or(0, String::capacity);
     for line in git_cfg_lines(&text) {
         if line.section == "remote" && !line.sub.is_empty() && !all_remotes.contains(&line.sub) {
             approx_bytes = approx_bytes.saturating_add(24 + line.sub.capacity());
             all_remotes.push(line.sub.clone());
+        }
+        if line.section == "branch"
+            && !line.sub.is_empty()
+            && matches!(line.key.as_str(), "fableaseholder" | "fableaseends")
+            && !line.value.is_empty()
+        {
+            let k = (line.sub.clone(), line.key.clone());
+            let entry_bytes = 64 + k.0.capacity() + k.1.capacity() + line.value.capacity();
+            if let Some(prev) = branch_lease_values.insert(k, line.value.clone()) {
+                approx_bytes = approx_bytes.saturating_sub(prev.capacity()).saturating_add(line.value.capacity());
+            } else {
+                approx_bytes = approx_bytes.saturating_add(entry_bytes);
+            }
         }
         if line.section == "remote"
             && !line.sub.is_empty()
@@ -818,6 +835,7 @@ fn parse_cached_git_config(bytes: &[u8]) -> Arc<CachedGitConfig> {
     }
     Arc::new(CachedGitConfig {
         push_lines,
+        branch_lease_values,
         has_worktree_config_ext,
         has_hiderefs_or_include,
         has_url_rewrite,
@@ -1041,6 +1059,14 @@ impl GitCfgLine {
 
 type CfgChars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
 
+/// Read `branch.<branch>.fableaseholder` and `branch.<branch>.fableaseends` in one cached config lookup.
+pub(super) fn branch_lease(common: &str, branch: &str) -> Option<(String, Option<String>)> {
+    let cfg = cached_git_config_nofollow(&Path::new(common).join("config")).ok()?;
+    let holder = cfg.branch_lease_values.get(&(branch.to_owned(), "fableaseholder".to_owned()))?.clone();
+    let ends = cfg.branch_lease_values.get(&(branch.to_owned(), "fableaseends".to_owned())).cloned();
+    Some((holder, ends))
+}
+
 /// A git config file's lines as git reads them (config.c get_value, parse_value): a key may follow its header on one
 /// line, a value may go on past a backslash at a line's end, and `[remote.x]` is the old spelling of `[remote "x"]`.
 fn git_cfg_lines(text: &str) -> Vec<GitCfgLine> {
@@ -1189,6 +1215,10 @@ struct PushScope {
     may: PushConfig,
     /// An included file that could not be read, so a name missing here may stand in it.
     unread: bool,
+    /// `extensions.worktreeConfig = true` seen in the repository's config or any file included from it.
+    has_worktree_config_ext: bool,
+    /// The repository's own config read, and git finds no `remotes/NAME` or `branches/NAME` file beside it (gitremotes(7)).
+    no_remote_files: bool,
     /// The worktree's top, which a path remote is read from; none outside a repository.
     top: Option<PathBuf>,
     branch: Option<String>,
@@ -1247,9 +1277,13 @@ impl PushScope {
                 None => format!("the git config of {dir} does not read; mend it (`git config --list` names the line), then push"),
             })?;
             scope.apply_loaded(&common_cfg_path, &own_cfg, home.as_deref(), true, 0);
-            if own_cfg.has_worktree_config_ext {
-                scope.load(&Path::new(&gitdir).join("config.worktree"), home.as_deref(), true, 0);
+            if scope.has_worktree_config_ext {
+                scope.load(&Path::new(&gitdir).join("config.worktree"), home.as_deref(), own_cfg.has_worktree_config_ext, 0);
             }
+            scope.no_remote_files = ["remotes", "branches"].iter().all(|kind| match fs::read_dir(common.join(kind)) {
+                Ok(mut files) => files.next().is_none(),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            });
             scope.top = Path::new(dir).ancestors().find(|d| d.join(".git").symlink_metadata().is_ok()).map(Path::to_path_buf);
             scope.branch = head_branch(&gitdir);
         }
@@ -1302,6 +1336,7 @@ impl PushScope {
     }
 
     fn apply_loaded(&mut self, path: &Path, cfg: &CachedGitConfig, home: Option<&Path>, sure: bool, depth: u8) {
+        self.has_worktree_config_ext |= cfg.has_worktree_config_ext;
         for line in &cfg.push_lines {
             if matches!(line.section.as_str(), "include" | "includeif") && line.key == "path" {
                 self.include(path, line, home, sure, depth);
@@ -1374,6 +1409,13 @@ impl PushScope {
         names
     }
 
+    /// Whether nothing git reads here names a place to push to: a repository, every config file of it read, and no remote, no
+    /// address rewrite and no remote file in any. A push to a remote's name from there fails in git and reaches nobody.
+    fn remoteless(&self) -> bool {
+        self.no_remote_files && !self.unread && [&self.now, &self.may].into_iter()
+            .all(|c| c.remotes.is_empty() && c.instead_of.is_empty() && c.push_instead_of.is_empty())
+    }
+
     /// Every GitHub repository a push to `name` may reach, and why an address of it cannot be said.
     fn slugs(&self, name: &str) -> (BTreeSet<String>, Option<String>) {
         let (mut slugs, mut untold) = (BTreeSet::new(), None);
@@ -1432,7 +1474,7 @@ fn read_git_push_to(ctx: &LiveFactContext, args: &Value) -> Result<Value, String
     let ask: Ask = serde_json::from_value(args.clone()).map_err(|e| format!("git.push_to wants {{dir, to, moved, set, env}}: {e}"))?;
     let mut scope = match PushScope::read(ctx, &ask.dir, &ask.env) {
         Ok(scope) => scope,
-        Err(why) => return Ok(json!({ "slugs": [], "unknown": [], "unsettled": false, "untold": why })),
+        Err(why) => return Ok(json!({ "slugs": [], "unknown": [], "unsettled": false, "untold": why, "remoteless": false })),
     };
     let mut dark = BTreeSet::new();
     let mut unsettled = false;
@@ -1463,7 +1505,8 @@ fn read_git_push_to(ctx: &LiveFactContext, args: &Value) -> Result<Value, String
         slugs.extend(goes);
         untold = untold.or(why);
     }
-    Ok(json!({ "slugs": slugs, "unknown": unknown, "unsettled": unsettled, "untold": untold }))
+    let remoteless = dark.is_empty() && scope.remoteless();
+    Ok(json!({ "slugs": slugs, "unknown": unknown, "unsettled": unsettled, "untold": untold, "remoteless": remoteless }))
 }
 
 /// How a bounded git call ended: it exited (with its code and capped stdout), the deadline killed it, or it never
@@ -1482,28 +1525,69 @@ fn is_full_oid(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn dag_cache_eligible(at: &str, no_replace: bool) -> bool {
+    let Some((_, common)) = fleetd_infra::revlist_cache::gitdirs_no_spawn(Path::new(at)) else {
+        return false;
+    };
+    if common.join("shallow").exists() || common.join("info/grafts").exists() {
+        return false;
+    }
+    if !no_replace && fs::read_dir(common.join("refs/replace")).ok().is_some_and(|mut it| it.next().is_some()) {
+        return false;
+    }
+    true
+}
+
+fn resolve_oid_or_commit_ref(at: &Path, spec: &str) -> Option<String> {
+    if is_full_oid(spec) {
+        return Some(spec.to_ascii_lowercase());
+    }
+    fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(at, spec)
+}
+
+#[derive(Clone)]
+struct NoCacheRunErr;
+
+impl fleetd_infra::revlist_cache::CachedFailure for NoCacheRunErr {
+    fn cached_failure() -> Self {
+        Self
+    }
+}
+
 fn bounded_git_fastpath(at: &str, args: &[&str], seconds: f64) -> Option<GitRun> {
     let (no_replace, rest) = match args.first() {
         Some(&"--no-replace-objects") => (true, &args[1..]),
         _ => (false, args),
     };
+    let at_path = Path::new(at);
     match rest {
         ["show-ref", "--verify", "--hash", full_ref]
             if full_ref.starts_with("refs/heads/") || full_ref.starts_with("refs/remotes/") =>
         {
-            let oid = fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(Path::new(at), full_ref)?;
+            let oid = fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(at_path, full_ref)?;
             Some(GitRun::Exited(0, format!("{oid}\n")))
         }
-        ["merge-base", "--is-ancestor", anc, tip] if is_full_oid(anc) && is_full_oid(tip) => {
-            let (_, common) = fleetd_infra::revlist_cache::gitdirs_no_spawn(Path::new(at))?;
-            if common.join("shallow").exists() || common.join("info/grafts").exists() {
+        ["rev-parse", "--show-toplevel"] => {
+            let top = fleetd_infra::revlist_cache::show_toplevel_no_spawn(at_path)?;
+            Some(GitRun::Exited(0, format!("{}\n", top.display())))
+        }
+        ["rev-parse", spec]
+        | ["rev-parse", "--verify", spec]
+        | ["rev-parse", "--verify", "--quiet" | "-q", spec]
+        | ["rev-parse", "--verify", "--end-of-options", spec]
+        | ["rev-parse", "--verify", "--quiet" | "-q", "--end-of-options", spec]
+            if !spec.starts_with('-') =>
+        {
+            let oid = fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(at_path, spec)?;
+            Some(GitRun::Exited(0, format!("{oid}\n")))
+        }
+        ["merge-base", "--is-ancestor", anc, tip] if !anc.starts_with('-') && !tip.starts_with('-') => {
+            if !dag_cache_eligible(at, no_replace) {
                 return None;
             }
-            if !no_replace && fs::read_dir(common.join("refs/replace")).ok().is_some_and(|mut it| it.next().is_some()) {
-                return None;
-            }
-            match fleetd_infra::revlist_cache::is_ancestor(Path::new(at), anc, tip, || {
-                match run_git_bounded_spawn(None, at, args, None, seconds) {
+            let (anc_oid, tip_oid) = (resolve_oid_or_commit_ref(at_path, anc)?, resolve_oid_or_commit_ref(at_path, tip)?);
+            match fleetd_infra::revlist_cache::is_ancestor(at_path, &anc_oid, &tip_oid, || {
+                match run_git_bounded_spawn(None, at, args, seconds) {
                     GitRun::Exited(0, _) => Ok(true),
                     GitRun::Exited(1, _) => Ok(false),
                     other => Err(other),
@@ -1514,11 +1598,66 @@ fn bounded_git_fastpath(at: &str, args: &[&str], seconds: f64) -> Option<GitRun>
                 Err(run) => Some(run),
             }
         }
+        ["merge-base", a, b] if !a.starts_with('-') && !b.starts_with('-') => {
+            if !dag_cache_eligible(at, no_replace) {
+                return None;
+            }
+            let (a_oid, b_oid) = (resolve_oid_or_commit_ref(at_path, a)?, resolve_oid_or_commit_ref(at_path, b)?);
+            match fleetd_infra::revlist_cache::merge_base_oid(at_path, &a_oid, &b_oid, || {
+                match run_git_bounded_spawn(None, at, args, seconds) {
+                    GitRun::Exited(0, out) => {
+                        let base = out.trim();
+                        if is_full_oid(base) { Ok(Some(base.to_ascii_lowercase())) } else { Err(GitRun::Exited(0, out)) }
+                    }
+                    GitRun::Exited(1, _) => Ok(None),
+                    other => Err(other),
+                }
+            }) {
+                Ok(Some(oid)) => Some(GitRun::Exited(0, format!("{oid}\n"))),
+                Ok(None) => Some(GitRun::Exited(1, String::new())),
+                Err(run) => Some(run),
+            }
+        }
+        ["rev-list", "--count", range]
+        | ["rev-list", "--count", "--first-parent", range]
+        | ["rev-list", "--first-parent", "--count", range]
+            if !range.starts_with('-') && !range.contains("...") =>
+        {
+            if !dag_cache_eligible(at, no_replace) {
+                return None;
+            }
+            let (base_spec, tip_spec) = range.split_once("..")?;
+            if base_spec.is_empty() || tip_spec.is_empty() || tip_spec.contains("..") {
+                return None;
+            }
+            let (base_oid, tip_oid) = (resolve_oid_or_commit_ref(at_path, base_spec)?, resolve_oid_or_commit_ref(at_path, tip_spec)?);
+            let first_parent = rest.contains(&"--first-parent");
+            let mut failed_run: Option<GitRun> = None;
+            let compute = || match run_git_bounded_spawn(None, at, args, seconds) {
+                GitRun::Exited(0, out) => out.trim().parse::<u64>().map_err(|_| {
+                    failed_run = Some(GitRun::Exited(0, out));
+                    NoCacheRunErr
+                }),
+                other => {
+                    failed_run = Some(other);
+                    Err(NoCacheRunErr)
+                }
+            };
+            let res = if first_parent {
+                fleetd_infra::revlist_cache::count_first_parent(at_path, &base_oid, &tip_oid, compute)
+            } else {
+                fleetd_infra::revlist_cache::count_one_way(at_path, &base_oid, &tip_oid, compute)
+            };
+            match res {
+                Ok(n) => Some(GitRun::Exited(0, format!("{n}\n"))),
+                Err(_) => failed_run,
+            }
+        }
         _ => None,
     }
 }
 
-fn run_git_bounded_spawn(git_bin: Option<&Path>, at: &str, args: &[&str], stdin: Option<&[u8]>, seconds: f64) -> GitRun {
+fn run_git_bounded_spawn(git_bin: Option<&Path>, at: &str, args: &[&str], seconds: f64) -> GitRun {
     #[cfg(test)]
     TEST_BOUNDED_GIT_SPAWNS.with(|c| c.set(c.get() + 1));
     let mut cmd = match git_bin {
@@ -1531,7 +1670,7 @@ fn run_git_bounded_spawn(git_bin: Option<&Path>, at: &str, args: &[&str], stdin:
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1");
-    match fleetd_infra::child::capped(&mut cmd, stdin, fleetd_infra::time::safe_duration_secs(seconds.clamp(0.005, 30.0)), GIT_OUTPUT_CAP) {
+    match fleetd_infra::child::capped(&mut cmd, None, fleetd_infra::time::safe_duration_secs(seconds.clamp(0.005, 30.0)), GIT_OUTPUT_CAP) {
         // A signal has no exit code. In particular, never invent merge-base's definitive “no” (1).
         Ok(got) if got.finished() => got.code().map_or(GitRun::Failed, |code| GitRun::Exited(code, got.out_text())),
         Ok(_) => GitRun::OutOfTime,
@@ -1545,12 +1684,7 @@ pub(crate) fn run_git_bounded_ex_with(git_bin: Option<&Path>, at: &str, args: &[
             return ans;
         }
     }
-    run_git_bounded_spawn(git_bin, at, args, None, seconds)
-}
-
-/// A bounded git call that reads `stdin` (a `--stdin` batch: one process for many items); no fast path.
-pub(crate) fn run_git_bounded_stdin(at: &str, args: &[&str], stdin: &[u8], seconds: f64) -> GitRun {
-    run_git_bounded_spawn(None, at, args, Some(stdin), seconds)
+    run_git_bounded_spawn(git_bin, at, args, seconds)
 }
 
 pub(crate) fn run_git_bounded(at: &str, args: &[&str], seconds: f64) -> Option<(i32, String)> {
@@ -2850,9 +2984,8 @@ mod git_facts_security_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn wave9_git_ignored_and_bounded_fastpaths_avoid_spawns_and_invalidate() {
-        let dir = scratch_dir("w9-git-bounded");
+    fn two_commit_repo(tag: &str) -> (PathBuf, String, String) {
+        let dir = scratch_dir(tag);
         let run = |args: &[&str]| -> String {
             let out = Command::new("git")
                 .arg("-C")
@@ -2877,16 +3010,33 @@ mod git_facts_security_tests {
         run(&["commit", "-q", "-m", "c2"]);
         let c2 = run(&["rev-parse", "HEAD"]);
         run(&["update-ref", "refs/remotes/origin/main", &c1]);
+        (dir, c1, c2)
+    }
+
+    fn count_bounded_spawns(f: &dyn Fn()) -> usize {
+        let before = TEST_BOUNDED_GIT_SPAWNS.with(std::cell::Cell::get);
+        f();
+        TEST_BOUNDED_GIT_SPAWNS.with(std::cell::Cell::get).saturating_sub(before)
+    }
+
+    #[test]
+    fn wave9_git_ignored_and_bounded_fastpaths_avoid_spawns_and_invalidate() {
+        let (dir, c1, c2) = two_commit_repo("w9-git-bounded");
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
         let at = dir.to_str().unwrap();
 
-        let count_spawns = |f: &dyn Fn()| -> usize {
-            let before = TEST_BOUNDED_GIT_SPAWNS.with(std::cell::Cell::get);
-            f();
-            TEST_BOUNDED_GIT_SPAWNS.with(std::cell::Cell::get).saturating_sub(before)
-        };
-
         // 1. show-ref --verify --hash refs/remotes/origin/main spawns 0 git children and tracks ref move immediately.
-        let s1 = count_spawns(&|| {
+        let s1 = count_bounded_spawns(&|| {
             match run_git_bounded_ex(at, &["--no-replace-objects", "show-ref", "--verify", "--hash", "refs/remotes/origin/main"], 2.0) {
                 GitRun::Exited(0, out) => assert_eq!(out.trim(), c1),
                 other => panic!("unexpected show-ref result: {:?}", std::mem::discriminant(&other)),
@@ -2894,7 +3044,7 @@ mod git_facts_security_tests {
         });
         assert_eq!(s1, 0, "show-ref --verify --hash must resolve without spawning git");
         run(&["update-ref", "refs/remotes/origin/main", &c2]);
-        let s2 = count_spawns(&|| {
+        let s2 = count_bounded_spawns(&|| {
             match run_git_bounded_ex(at, &["show-ref", "--verify", "--hash", "refs/remotes/origin/main"], 2.0) {
                 GitRun::Exited(0, out) => assert_eq!(out.trim(), c2),
                 _ => panic!("expected updated c2"),
@@ -2903,13 +3053,13 @@ mod git_facts_security_tests {
         assert_eq!(s2, 0, "moved ref show-ref must still resolve without spawning git");
 
         // 2. merge-base --is-ancestor on 40-hex OIDs caches after 1 cold spawn.
-        let m1 = count_spawns(&|| {
+        let m1 = count_bounded_spawns(&|| {
             assert!(matches!(
                 run_git_bounded_ex(at, &["--no-replace-objects", "merge-base", "--is-ancestor", &c1, &c2], 2.0),
                 GitRun::Exited(0, _)
             ));
         });
-        let m2 = count_spawns(&|| {
+        let m2 = count_bounded_spawns(&|| {
             assert!(matches!(
                 run_git_bounded_ex(at, &["--no-replace-objects", "merge-base", "--is-ancestor", &c1, &c2], 2.0),
                 GitRun::Exited(0, _)
@@ -2928,13 +3078,13 @@ mod git_facts_security_tests {
         let prev_shift = TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.replace(10_000_000_000));
         let _clock_guard = ClockShiftGuard(prev_shift);
 
-        let ig_cold = count_spawns(&|| {
+        let ig_cold = count_bounded_spawns(&|| {
             assert_eq!(read_git_ignored(&json!([at, "x.tmp"])).unwrap(), Value::Bool(true));
             assert_eq!(read_git_ignored(&json!([at, "untracked.rs"])).unwrap(), Value::Bool(false));
         });
         assert_eq!(ig_cold, 2, "cold git.ignored spawns once per distinct path");
 
-        let ig_warm = count_spawns(&|| {
+        let ig_warm = count_bounded_spawns(&|| {
             for _ in 0..10 {
                 assert_eq!(read_git_ignored(&json!([at, "x.tmp"])).unwrap(), Value::Bool(true));
                 assert_eq!(read_git_ignored(&json!([at, "untracked.rs"])).unwrap(), Value::Bool(false));
@@ -2964,6 +3114,144 @@ mod git_facts_security_tests {
             census.iter().any(|r| r.owner == "hooks.git.ignored" && r.bound.is_some()),
             "nodes_census must report bounded hooks.git.ignored: {census:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave10_bounded_git_fastpaths_cover_rev_parse_merge_base_and_rev_list_counts() {
+        let (dir, c1, c2) = two_commit_repo("w10-git-fastpaths");
+        let at = dir.to_str().unwrap();
+
+        // 1. rev-parse --show-toplevel and commit ref rev-parse resolve with 0 git spawns.
+        let rp_spawns = count_bounded_spawns(&|| {
+            match run_git_bounded_ex(at, &["rev-parse", "--show-toplevel"], 2.0) {
+                GitRun::Exited(0, out) => assert_eq!(PathBuf::from(out.trim()), fs::canonicalize(&dir).unwrap()),
+                _ => panic!("expected toplevel"),
+            }
+            match run_git_bounded_ex(at, &["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"], 2.0) {
+                GitRun::Exited(0, out) => assert_eq!(out.trim(), c2),
+                _ => panic!("expected HEAD commit"),
+            }
+            match run_git_bounded_ex(at, &["rev-parse", "--verify", "--quiet", "--end-of-options", "origin/main^{commit}"], 2.0) {
+                GitRun::Exited(0, out) => assert_eq!(out.trim(), c1),
+                _ => panic!("expected origin/main commit"),
+            }
+            match run_git_bounded_ex(at, &["rev-parse", "HEAD"], 2.0) {
+                GitRun::Exited(0, out) => assert_eq!(out.trim(), c2),
+                _ => panic!("expected HEAD"),
+            }
+        });
+        assert_eq!(rp_spawns, 0, "rev-parse toplevel/HEAD/origin/main must spawn 0 git children");
+
+        // 2. merge-base --is-ancestor with symbolic ref (origin/main) caches after 1 cold spawn.
+        let anc_cold = count_bounded_spawns(&|| {
+            assert!(matches!(
+                run_git_bounded_ex(at, &["merge-base", "--is-ancestor", &c1, "HEAD"], 2.0),
+                GitRun::Exited(0, _)
+            ));
+        });
+        let anc_warm = count_bounded_spawns(&|| {
+            assert!(matches!(
+                run_git_bounded_ex(at, &["merge-base", "--is-ancestor", "origin/main", "HEAD"], 2.0),
+                GitRun::Exited(0, _)
+            ));
+        });
+        assert_eq!(anc_cold, 1, "cold symbolic merge-base --is-ancestor spawns once");
+        assert_eq!(anc_warm, 0, "warm symbolic merge-base --is-ancestor must spawn 0 git children");
+
+        // 3. 2-arg merge-base (e.g. whose_red HEAD origin/main) caches after 1 cold spawn and follows ref moves.
+        let mb_cold = count_bounded_spawns(&|| {
+            match run_git_bounded_ex(at, &["merge-base", &c2, "origin/main"], 2.0) {
+                GitRun::Exited(0, out) => assert_eq!(out.trim(), c1),
+                _ => panic!("expected merge-base c1"),
+            }
+        });
+        let mb_warm = count_bounded_spawns(&|| {
+            match run_git_bounded_ex(at, &["merge-base", "origin/main", "HEAD"], 2.0) {
+                GitRun::Exited(0, out) => assert_eq!(out.trim(), c1),
+                _ => panic!("expected cached merge-base c1"),
+            }
+        });
+        assert_eq!(mb_cold, 1, "cold 2-arg merge-base spawns once");
+        assert_eq!(mb_warm, 0, "warm symmetric 2-arg merge-base must spawn 0 git children");
+
+        // 4. rev-list --count [--first-parent] a..b caches after 1 cold spawn.
+        let range = format!("{c1}..{c2}");
+        let rl_cold = count_bounded_spawns(&|| {
+            match run_git_bounded_ex(at, &["rev-list", "--count", "--first-parent", &range], 2.0) {
+                GitRun::Exited(0, out) => assert_eq!(out.trim(), "1"),
+                _ => panic!("expected count 1"),
+            }
+            match run_git_bounded_ex(at, &["rev-list", "--count", &range], 2.0) {
+                GitRun::Exited(0, out) => assert_eq!(out.trim(), "1"),
+                _ => panic!("expected count 1"),
+            }
+        });
+        let rl_warm = count_bounded_spawns(&|| {
+            match run_git_bounded_ex(at, &["rev-list", "--count", "--first-parent", "origin/main..HEAD"], 2.0) {
+                GitRun::Exited(0, out) => assert_eq!(out.trim(), "1"),
+                _ => panic!("expected cached first-parent count 1"),
+            }
+            match run_git_bounded_ex(at, &["rev-list", "--count", "origin/main..HEAD"], 2.0) {
+                GitRun::Exited(0, out) => assert_eq!(out.trim(), "1"),
+                _ => panic!("expected cached count 1"),
+            }
+        });
+        assert_eq!(rl_cold, 2, "cold rev-list counts spawn once per kind");
+        assert_eq!(rl_warm, 0, "warm rev-list counts must spawn 0 git children");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn branch_config_warm_uses_git_config_cache_not_rereading_disk() {
+        let dir = std::env::temp_dir().join(format!("g5-branch-cfg-cache-{}", std::process::id()));
+        let cfg_path = dir.join("config");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut body = String::from(
+            "[core]\n\trepositoryformatversion = 0\n[branch \"lane/mine\"]\n\tfableaseholder = seat-a\n\tfableaseends = 2026-12-25T00:00:00Z\n",
+        );
+        for i in 0..5000 {
+            body.push_str(&format!("[branch \"lane/other-{i:05}\"]\n\tremote = origin\n\tmerge = refs/heads/lane/other-{i:05}\n\tfabTask = task/{i}\n"));
+        }
+        assert!(body.len() > 380_000, "fixture must match ~395 KB live config (got {})", body.len());
+        fs::write(&cfg_path, &body).unwrap();
+
+        let common = dir.to_str().unwrap();
+        TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.set(5 * NS_PER_SEC));
+
+        let assert_mine = |holder: &str| {
+            assert_eq!(branch_lease(common, "lane/mine"), Some((holder.into(), Some("2026-12-25T00:00:00Z".into()))));
+        };
+        assert_mine("seat-a");
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..10 {
+            assert_mine("seat-a");
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(
+            warm_rchar < 64 * 1024,
+            "10 warm lease calls over {}-byte config read {warm_rchar} B (must be < 64 KiB)",
+            body.len()
+        );
+
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(&cfg_path).unwrap();
+            writeln!(f, "[branch \"lane/mine\"]\n\tfableaseholder = seat-b").unwrap();
+        }
+        assert_mine("seat-b");
+
+        let decoy = dir.join("decoy");
+        fs::write(&decoy, &body).unwrap();
+        fs::remove_file(&cfg_path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &cfg_path).unwrap();
+        assert_eq!(branch_lease(common, "lane/mine"), None);
+
+        TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.set(0));
         let _ = fs::remove_dir_all(&dir);
     }
 }

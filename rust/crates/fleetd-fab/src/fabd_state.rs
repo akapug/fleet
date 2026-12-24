@@ -370,7 +370,8 @@ fn move_back(s: &Site, apply: bool, say: Say) -> Result<i32, String> {
     Ok(0)
 }
 
-fn tree_bytes(root: &Path) -> u64 {
+/// The bytes of the regular files under `root`; what does not read counts nothing.
+pub(crate) fn tree_bytes(root: &Path) -> u64 {
     let mut todo = vec![root.to_path_buf()];
     let mut n = 0u64;
     while let Some(dir) = todo.pop() {

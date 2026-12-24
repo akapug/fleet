@@ -31,17 +31,17 @@ pub trait OwnerNotifier: Send + Sync {
 pub(crate) const INBOX_POINTER: &str = "these are the owner's to answer; your own open ones, his rulings on them and everything else waiting for you are in one list: fleet chat read --dm";
 pub(crate) const OWNER: &str = "owner";
 
-pub(crate) const ASKS_USAGE: &str = "usage: fleet asks add <text> --needs \"<what only the owner can supply>\" [--do \"<the one thing to do>\" --where \"<place>\" --takes \"<how long>\"] [--kind owner-input|usage-reset] [--source S] | done <id> <evidence> | report <id> <chat-post-id> | list [--open] [--json]\n  --needs is REQUIRED: an ask with no named human-only input is a task, not an owner gate.";
-pub(crate) const DECIDE_USAGE: &str = "usage: fleet decide file <title...> [--asker SEAT] [--ref R]... [--source S]\n       fleet decide list [--open] [--json]\n       fleet decide show <id> [--json]\n       fleet decide verdict <id> <choice> [--comment TEXT...]\n       fleet decide deliver <id>\n       fleet decide comment <id> <text...>\n       fleet decide revise <id> [--rev N] [<new title...>]\n       fleet decide withdraw <id>... --because TEXT\n       fleet decide answer <id> <choice> [--comment TEXT...]\n       fleet decide board-sync\n  `withdraw` is the ASKER taking its own OPEN card back: it leaves the owner's page and the count, and its history stays in the ledger\n  with who, when and why (`show` prints it). No push and no DM. An answered card is refused, and so is a card carrying a goal's criteria.\n  Everything after --because is the reason. Each id is reported; exit 1 if any was refused.\n  `revise` is the ASKER's answer to a comment: the new body on stdin, in `file`'s grammar, replaces the card's body IN PLACE as the next\n  rev; only an open card, only its asker; `--rev` names the rev you read and refuses if the card has moved.\n  `answer` is the SEAT a card the OWNER filed names (`to`): its choice and comment are recorded on the card, its answer DMs him, and a\n  card a seat filed is never answered here (that one is his to rule on). Only that seat answers, and an answer stands.\n  `file` reads the CARD BODY on stdin (quoted heredoc): a phone-readable context paragraph, then option lines\n  `* <label> :: <one-line consequence>` (`*!` marks the recommended one; no option lines = an approve/reject card).\n  An option's TRAILING ` :: authorize settings set <key> <json>`, ` :: authorize settings add <key> <word>`,\n  ` :: authorize settings remove <key> <word>`, or ` :: authorize settings revert <key>` is a TYPED GRANT\n  (fleet/139): his verdict selecting that option mints the fact onto the ruling (`add`/`remove` atomically\n  update the live `words` setting without clobbering concurrent entries and record the ruled words as a\n  verified `set` ruling; unruled words already in `settings.json` are left out of the owner ruling — only the\n  pressed word plus live words in his newest owner ruling are recorded), and an owner-only settings write cites\n  the card with `--owner-said decide:<id>` — only the grant, the exact value, and his newest ruling on the key count:\n    *! Admit devinkimi :: lists it on the paid gate :: authorize settings set seat.paid_families_allowed [\"devindsflash\",\"devinkimi\"]\n    *! Allow push :: appends one outward grant :: authorize settings add judge.outward_allowed push:owner/repo@2026-12-30T13:00:00Z\n  The owner answers on the WEB queue, files, edits, withdraws and dismisses there too, and gets one phone push per batch of cards\n  waiting on him; the CLI is never the owner's door, so `verdict` here always refuses.";
+pub(crate) const ASKS_USAGE: &str = "usage: fleet asks add <text> --needs \"<what only the owner can supply>\" [--do \"<the one thing to do>\" --where \"<place>\" --takes \"<how long>\"] [--kind owner-input|usage-reset] [--source S] [--due WHEN] [--asked-before \"<why his earlier words do not answer it>\"] | done <id> <evidence> | report <id> <chat-post-id> | list [--open] [--json]\n  --needs is REQUIRED: an ask with no named human-only input is a task, not an owner gate.\n  --due WHEN is the day it is owed (NNs/NNm/NNh/NNd from now, or an ISO-8601 UTC time): the owner's page shows and sorts by it.\n  `add` prints what the owner's record holds near the ask and files the ask all the same; --asked-before records one line on why that does not answer it.";
+pub(crate) const DECIDE_USAGE: &str = "usage: fleet decide file <title...> [--asker SEAT] [--ref R]... [--source S] [--asked-before \"<what is different this time>\"]\n       fleet decide list [--open] [--json]\n       fleet decide show <id> [--json]\n       fleet decide verdict <id> <choice> [--comment TEXT...]\n       fleet decide deliver <id>\n       fleet decide comment <id> <text...>\n       fleet decide revise <id> [--rev N] [<new title...>]\n       fleet decide withdraw <id>... --because TEXT\n       fleet decide answer <id> <choice> [--comment TEXT...]\n       fleet decide board-sync\n  `withdraw` is the ASKER taking its own OPEN card back: it leaves the owner's page and the count, and its history stays in the ledger\n  with who, when and why (`show` prints it). No push and no DM. An answered card is refused, and so is a card carrying a goal's criteria.\n  Everything after --because is the reason. Each id is reported; exit 1 if any was refused.\n  `revise` is the ASKER's answer to a comment: the new body on stdin, in `file`'s grammar, replaces the card's body IN PLACE as the next\n  rev; only an open card, only its asker; `--rev` names the rev you read and refuses if the card has moved.\n  `answer` is the SEAT a card the OWNER filed names (`to`): its choice and comment are recorded on the card, its answer DMs him, and a\n  card a seat filed is never answered here (that one is his to rule on). Only that seat answers, and an answer stands.\n  `file` reads the CARD BODY on stdin (quoted heredoc): a phone-readable context paragraph, then option lines\n  `* <label> :: <one-line consequence>` (`*!` marks the recommended one; no option lines = an approve/reject card).\n  An option's TRAILING ` :: authorize settings set <key> <json>`, ` :: authorize settings add <key> <word>`,\n  ` :: authorize settings remove <key> <word>`, or ` :: authorize settings revert <key>` is a TYPED GRANT\n  (fleet/139): his verdict selecting that option mints the fact onto the ruling (`add`/`remove` atomically\n  update the live `words` setting without clobbering concurrent entries and record the ruled words as a\n  verified `set` ruling; unruled words already in `settings.json` are left out of the owner ruling — only the\n  pressed word plus live words in his newest owner ruling are recorded), and an owner-only settings write cites\n  the card with `--owner-said decide:<id>` — only the grant, the exact value, and his newest ruling on the key count:\n    *! Admit devinkimi :: lists it on the paid gate :: authorize settings set seat.paid_families_allowed [\"demojb\",\"devinkimi\"]\n    *! Allow push :: appends one outward grant :: authorize settings add judge.outward_allowed push:owner/repo@2026-12-30T13:00:00Z\n  The owner answers on the WEB queue, files, edits, withdraws and dismisses there too, and gets one phone push per batch of cards\n  waiting on him; the CLI is never the owner's door, so `verdict` here always refuses.";
 
 const ASKS_FLAGS: FlagSpec = FlagSpec {
     switches: &["--open", "--json"],
-    valued: &["--needs", "--kind", "--source", "--do", "--where", "--takes"],
+    valued: &["--needs", "--kind", "--source", "--do", "--where", "--takes", "--due", "--asked-before"],
     rest: &[],
 };
 const DECIDE_FLAGS: FlagSpec = FlagSpec {
     switches: &["--open", "--json", "--owner-said"],
-    valued: &["--asker", "--ref", "--source", "--comment", "--rev", "--because"],
+    valued: &["--asker", "--ref", "--source", "--comment", "--rev", "--because", "--asked-before"],
     rest: &["--because", "--comment"],
 };
 
@@ -154,6 +154,7 @@ impl Queues {
         self.cards.max_options = settings.max_options;
         self.cards.citations = settings.citations;
         self.cards.citation_due_h = settings.citation_due_h;
+        self.cards.set_command_words(settings.refuse_pasted_command, &settings.needs_command_words);
         self.asks.set_bounds(settings.ledger);
         self.cards.book.set_bounds(settings.ledger);
         self.settings = settings;
@@ -161,7 +162,7 @@ impl Queues {
 
     pub(crate) fn waiting_on_him(&mut self) -> usize {
         let _ = self.asks.read();
-        self.cards.waiting_on_him() + self.asks.rows.values().filter(|r| s(r, "status") != "reported").count()
+        self.cards.waiting_on_him() + self.asks.rows.values().filter(|r| s(r, "status") != "reported" && fleetd_chat::owner_cards::back_at(r).is_none()).count()
     }
 }
 
@@ -309,6 +310,11 @@ pub fn run(
         let settings = Settings::load(t.root()).map_err(|why| {
             Refusal::with("owner_unavailable", format!("the owner queue's settings could not be read safely ({why})"))
         })?;
+        let asker = fleetd_chat::askedbefore::Asker {
+            global: t.root().to_path_buf(),
+            seats: t.custody_domain().map_or_else(|| t.root().to_path_buf(), |d| d.state_root.clone()),
+            seat: caller.name.map(str::to_owned),
+        };
         let mut held = t.owner.lock().unwrap_or_else(|e| e.into_inner());
         match held.as_mut() {
             Some(q) => q.reread(settings),
@@ -316,8 +322,8 @@ pub fn run(
         }
         let q = held.as_mut().expect("opened above");
         say = match verb {
-            "fleet asks" => asks::command(q, &args, caller.name, body),
-            _ => cards::command(q, t.chat.as_ref(), t.owner_notifier.as_deref(), &args, caller.name, body),
+            "fleet asks" => asks::command(q, t.chat.as_ref(), &args, caller.name, body, &asker, t.owner_notifier.as_deref()),
+            _ => cards::command(q, t.chat.as_ref(), t.owner_notifier.as_deref(), &args, caller.name, body, &asker),
         };
     }
     Ok(json!({"lines": say.lines(), "notes": say.notes(), "rc": say.code}))

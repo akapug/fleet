@@ -622,6 +622,10 @@ pub struct Census {
 /// One seat's fresh memo as the census counts it: its running builders and the session transcript it names.
 pub struct SeatMemo {
     pub running: Option<i64>,
+    /// How many of `running` only wait for a machine; None where the memo does not say.
+    pub waiting: Option<i64>,
+    /// How many of `running` fleet itself started (`Resident::helpers`); the rest are the seat's own subagents.
+    pub helpers: i64,
     pub transcript: Option<String>,
 }
 
@@ -644,7 +648,7 @@ impl Census {
         }
         let running = doc["running"].as_i64().filter(|_| doc["running"].is_i64() || doc["running"].is_u64());
         let transcript = doc["subagents"]["transcript_path"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
-        Some(SeatMemo { running, transcript })
+        Some(SeatMemo { running, waiting: doc["waiting"].as_i64(), helpers: doc["helpers"].as_i64().unwrap_or(0), transcript })
     }
 
     /// The seats among `seats` with no fresh memo at `now`: the ones a process census is asked about.

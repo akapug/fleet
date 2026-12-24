@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use fleetd_infra::install_kind::InstallKind;
 use fleetd_infra::time::UtcTimestamp;
@@ -27,6 +26,8 @@ pub struct EstateContext {
     pub chat_dir: Option<PathBuf>,
     pub durable_dir: PathBuf,
     pub artifacts_dir: Option<PathBuf>,
+    /// The release follower's state (`release.follow.estate_root`): when the release last flipped.
+    pub follower_state: PathBuf,
     pub mounts_path: PathBuf,
     /// Duty 5's `fleet q sources` lines, when the kernel is bound in this process.
     pub sources_lines: Option<Vec<String>>,
@@ -47,6 +48,7 @@ impl EstateContext {
         Self {
             durable_dir: state_root.join(settings.text("chat.durable_dir")),
             artifacts_dir: (!artifact_root.is_empty()).then(|| fleet_global.join(artifact_root)),
+            follower_state: follower_state(fleet_global),
             pause_registry: fleet_global.join(".state").join(settings.text("pause.registry_file")),
             fleet_global: fleet_global.to_path_buf(),
             estate_dir: state_root.to_path_buf(),
@@ -79,6 +81,16 @@ fn rendered_timers(release: Option<&Path>) -> Vec<String> {
     let routes = release_json(release, &["routes.json"]);
     let rows = routes.get("timers").and_then(Value::as_object);
     rows.into_iter().flatten().map(|(name, row)| format!("{}.timer", row.get("unit").and_then(Value::as_str).unwrap_or(name))).collect()
+}
+
+/// The release follower's state file, in the estate the fleet's settings name (the host override over the shipped catalog).
+fn follower_state(fleet_global: &Path) -> PathBuf {
+    use fleetd_store::settings::{catalog::Catalog, products::Product};
+    let named = Product::fleet(fleet_global, None, Catalog::shipped_fleet_arc()).lookup("release.follow.estate_root", None);
+    let raw = named.and_then(|(v, _)| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let home = std::env::var("HOME").ok();
+    fleetd_infra::fabhome::absolute(&raw.replace("{global}", &fleet_global.to_string_lossy()), home.as_deref(), None)
+        .join(fleetd_infra::release_flips::STATE)
 }
 
 pub(crate) fn release_tree() -> Option<PathBuf> {
@@ -212,14 +224,15 @@ pub fn check_estate(ctx: &EstateContext, now_s: f64) -> Vec<Check> {
     ));
     out.push(check_unanswered(
         &ctx.estate_dir,
-        ctx.artifacts_dir.as_deref(),
+        &ctx.follower_state,
         now_s,
         ctx.unanswered_window_s,
         ctx.unanswered_tail_bytes.min(64 * MIB),
     ));
     out.push(check_sensors(&ctx.fleet_global, now_s));
     out.push(check_relevance(
-        &ctx.estate_dir,
+        &ctx.fleet_global,
+        ctx.install_kind(),
         now_s,
         ctx.relevance_stale_s,
         ctx.relevance_tail_bytes.min(16 * MIB),
@@ -833,43 +846,16 @@ fn check_front_release(release: Option<&Path>, artifacts: Option<&Path>, kind: I
     }
 }
 
-fn front_windows(artifacts: Option<&Path>) -> Vec<(f64, f64)> {
-    let raw = artifacts
-        .and_then(|root| read_tail(&root.join("journal.jsonl"), 4 * MIB, false).ok())
-        .unwrap_or_default();
-    let mut opened: Option<f64> = None;
-    let mut windows = Vec::new();
-    for row in json_rows(&raw) {
-        let Some(at) = row
-            .get("ts")
-            .and_then(Value::as_str)
-            .and_then(UtcTimestamp::parse_iso_utc)
-            .map(UtcTimestamp::as_unix_f64)
-        else {
-            continue;
-        };
-        match row.get("action").and_then(Value::as_str) {
-            Some("flip-intent" | "restart-pending") if opened.is_none() => opened = Some(at),
-            Some("restart-complete") => {
-                if let Some(start) = opened.take() {
-                    windows.push(((start - 5.0) * 1000.0, (at + 120.0) * 1000.0));
-                }
-            }
-            _ => {}
-        }
-    }
-    windows.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut end = f64::NEG_INFINITY;
-    for (_, until) in &mut windows {
-        end = end.max(*until);
-        *until = end;
-    }
-    windows
+/// The seconds around each release flip in which an unanswered hook is the front's own restart, in ms: from the release
+/// follower's state, or why it does not read.
+fn front_windows(follower_state: &Path) -> Result<Vec<(f64, f64)>, fleetd_infra::reading::Unread> {
+    let flips = fleetd_infra::release_flips::read(follower_state)?;
+    Ok(flips.iter().map(|f| ((f.at - 5.0) * 1000.0, (f.at + 120.0) * 1000.0)).collect())
 }
 
 fn check_unanswered(
     estate: &Path,
-    artifacts: Option<&Path>,
+    follower_state: &Path,
     now_s: f64,
     window: f64,
     max: u64,
@@ -921,7 +907,10 @@ fn check_unanswered(
         };
         return Check::say(NAME, OK, format!("none in the last {minutes}m{said}"));
     }
-    let windows = front_windows(artifacts);
+    let (windows, unread_flips) = match front_windows(follower_state) {
+        Ok(windows) => (windows, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
     let is_front = |at: f64| {
         windows[..windows.partition_point(|(start, _)| *start <= at)]
             .last()
@@ -960,7 +949,7 @@ fn check_unanswered(
     let mut said = Vec::new();
     if front != 0 {
         said.push(format!(
-            "{front} hook miss(es) inside a release flip's restart window (the release journal), the front's"
+            "{front} hook miss(es) inside a release flip's restart window (the release follower's state), the front's"
         ));
     }
     if shared != 0 {
@@ -972,6 +961,9 @@ fn check_unanswered(
         said.push(format!(
             "{seatless} hook miss(es) name no seat, so none can be ruled out"
         ));
+    }
+    if let Some(why) = unread_flips {
+        said.push(format!("the release's flips are unread ({why}), so none is the front's restart for certain"));
     }
     if cli != 0 {
         said.push(said_cli);
@@ -997,6 +989,46 @@ fn check_unanswered(
             said.join("; ")
         ),
         "`fleet hooks status`; the front's journal says why fleetd did not answer",
+        None,
+    )
+}
+
+/// Every store id the shipped constitution cites (backticked after `store:`) is a rule the store still serves.
+pub fn check_constitution(release: Option<&Path>, fleet_global: &Path, now_s: f64) -> Check {
+    const NAME: &str = "constitution";
+    let raw = release
+        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no release tree"))
+        .and_then(|r| open_regular(&r.join("docs/fleet/CONSTITUTION.md")))
+        .and_then(|f| read_bounded(f, MIB));
+    let text = match raw {
+        Ok(raw) => String::from_utf8_lossy(&raw).into_owned(),
+        Err(e) => return Check::unknown(NAME, format!("the release's docs/fleet/CONSTITUTION.md does not read ({e})")),
+    };
+    let mut cited: BTreeSet<&str> = text
+        .lines()
+        .filter_map(|line| line.split_once("store: `"))
+        .flat_map(|(_, ids)| ids.split('`').step_by(2))
+        .filter(|id| !id.is_empty())
+        .collect();
+    let all = cited.len();
+    if all == 0 {
+        return Check::say(NAME, OK, "it cites no store rule");
+    }
+    // The store's own reader, the one `fleet store get` answers from: a lexicon entry's id is its `term`.
+    for e in fleetd_store::store_model::load_all_rows_shared(fleet_global, None, now_s) {
+        if e.status == fleetd_store::store_model::STATUS_LIVE && !fleetd_store::store_model::expired(&e, now_s) {
+            cited.remove(e.id.as_str());
+        }
+    }
+    if cited.is_empty() {
+        return Check::say(NAME, OK, format!("{all} cited rule(s) are live"));
+    }
+    let gone = cited.into_iter().collect::<Vec<_>>().join(", ");
+    Check::new(
+        NAME,
+        FAULT,
+        format!("it cites rule(s) the store does not serve: {gone}"),
+        "point docs/fleet/CONSTITUTION.md at the rule that took over (`fleet store resolve`), or drop the citation",
         None,
     )
 }
@@ -1153,33 +1185,19 @@ fn valid_score_ts(row: &Map<String, Value>) -> Option<i64> {
     Some(ts.unix_parts().0)
 }
 
-fn check_relevance(estate: &Path, now_s: f64, stale: f64, max: u64) -> Check {
+/// Whether the fires the hooks record are being scored. A person's own install that has no fire ledger yet has
+/// recorded no fire, so there is no scorer to judge: n/a.
+fn check_relevance(fleet_global: &Path, kind: InstallKind, now_s: f64, stale: f64, max: u64) -> Check {
     const NAME: &str = "relevance scorer";
-    let state = estate.join(".state");
-    let fired = match fs::metadata(state.join("inject-ledger.jsonl")).and_then(|m| m.modified()) {
-        Ok(at) => at
-            .duration_since(UNIX_EPOCH)
-            .map_or_else(|e| -(e.duration().as_secs_f64()), |d| d.as_secs_f64()),
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Check::say(NAME, OK, "no fire ledger: nothing to score");
+    let state = fleet_global.join(".state");
+    let ledger = state.join("inject-ledger.jsonl");
+    let fired = match fleetd_infra::reading::read(&ledger, now_s, Some(stale), fleetd_infra::reading::written_at) {
+        Ok(at) => at,
+        Err(fleetd_infra::reading::Unread::Absent(path)) if kind == InstallKind::Local => {
+            return Check::say(NAME, NA, format!("{} does not exist: no hook has recorded a fire on this install yet", path.display()));
         }
-        Err(e) => {
-            return Check::unknown(
-                NAME,
-                format!("the fire ledger does not stat ({})", io_class(&e)),
-            );
-        }
+        Err(why) => return Check::unknown(NAME, format!("no recent fire to judge the scorer by: the fire ledger is {why}")),
     };
-    if now_s - fired > stale {
-        return Check::say(
-            NAME,
-            OK,
-            format!(
-                "no fire recorded in the last {}m: nothing to score",
-                (stale / 60.0).floor() as i64
-            ),
-        );
-    }
     let mut scored: Option<i64> = None;
     for path in [
         state.join("relevance-ledger.jsonl"),
@@ -1227,7 +1245,7 @@ fn check_relevance(estate: &Path, now_s: f64, stale: f64, max: u64) -> Check {
         format!(
             "fires are recording and nothing scores them: {why}, so the fire census's off-topic share reads UNKNOWN"
         ),
-        "no code in this release scores a delivered note, so no setting clears this; it clears when a scorer writes fresh rows to .state/relevance-ledger.jsonl",
+        "`fleet settings get relevance.observe_fires` (must be true) and `relevance.scorer_url` (must name the scorer); a fleetd restart reads the url; then run `fleet doctor` to check fresh scoring evidence",
         None,
     )
 }

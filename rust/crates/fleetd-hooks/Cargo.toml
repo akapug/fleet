@@ -13,14 +13,13 @@ fleetd-bones = { path = "../fleetd-bones" }
 fleetd-chat = { path = "../fleetd-chat" }
 fleetd-seats = { path = "../fleetd-seats" }
 fleetd-store = { path = "../fleetd-store" }
-# memory-stamp's duplicate score reads notes as `fleet memory gc` reads them (memory_gc::telling_words, is_index).
-fleetd-housekeeping = { path = "../fleetd-housekeeping" }
 fleetd-tasks = { path = "../fleetd-tasks" }
-# The refocus owed line reads the land queue's waiting tickets through the door's own ticket reader (facts/owed_by.rs).
-fleetd-gates = { path = "../fleetd-gates" }
+fleetd-land = { path = "../fleetd-land" }
 rquickjs-sys = { version = "=0.14.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
 
 [dev-dependencies]
+# A Devin session store for the delivery tooth: the workspace's unified feature set.
+rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

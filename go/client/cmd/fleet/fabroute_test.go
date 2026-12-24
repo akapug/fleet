@@ -109,10 +109,6 @@ func TestExactNativeReadRoutesRetainTheirNounsEnrollment(t *testing.T) {
 			t.Fatalf("%s lost its enrollment: bound=%v err=%v root=%q", verb, bound, err, os.Getenv("FABD_CLIENT_ROOT"))
 		}
 	}
-	os.Unsetenv("FABD_CLIENT_ROOT")
-	if bound, err := fabBinding("fab", "fab ci trunk", routeNew, []string{"ci", "trunk", "--repo", repo}); err != nil || bound {
-		t.Fatalf("the script keeper borrowed native history's enrollment: bound=%v err=%v", bound, err)
-	}
 }
 
 func TestPartialFabdEnvironmentRefusesInsteadOfGuessing(t *testing.T) {

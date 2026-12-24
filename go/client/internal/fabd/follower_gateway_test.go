@@ -662,8 +662,9 @@ func fakeSharedRefused() bool {
 }
 
 // TestSharedChannelEndedBeforeHello: a channel on a standing shared master that ends before fabd's hello, ssh
-// saying nothing, sent nothing. A read asks again at once on a connection of its own, leaving the master to its
-// other channels; a write stays one call, and its error says nothing was sent.
+// saying nothing, sent nothing. A read asks again at once on a connection of its own; a write stays one call, and
+// its error says nothing was sent. The master is told to stop, never to exit: it keeps its other channels, and the
+// next call makes a new one.
 func TestSharedChannelEndedBeforeHello(t *testing.T) {
 	door := newFakeDoor(t, nil)
 	b := door.binding
@@ -690,6 +691,9 @@ func TestSharedChannelEndedBeforeHello(t *testing.T) {
 	if err != nil || reply["said"] != "job.list" {
 		t.Fatalf("a read whose shared channel ended before hello must ask again on its own connection: %v (%v)", reply, err)
 	}
+	if _, err := Call(b, proto.Request{Op: "admin.node.return", Fields: map[string]any{"node": "n1"}}, "", 5*time.Second); err != nil {
+		t.Fatalf("the call after a full master makes a fresh one: %v", err)
+	}
 	if err := os.WriteFile(refuse, []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -698,10 +702,106 @@ func TestSharedChannelEndedBeforeHello(t *testing.T) {
 	if !errors.As(err, &un) || !un.Unsent || !un.SharedEnd || !strings.Contains(un.Msg, "nothing was sent") {
 		t.Fatalf("a write whose shared channel ended before hello is one call that says nothing was sent, got %v", err)
 	}
-	if got := bridges.Load(); got != 2 {
-		t.Fatalf("want the warm ping and the read's own connection at fabd, got %d", got)
+	if got := bridges.Load(); got != 3 {
+		t.Fatalf("want the warm ping, the read's own connection and the write on a fresh master at fabd, got %d", got)
 	}
-	if own := door.lines(t, "dial"); len(own) != 4 {
-		t.Fatalf("want 4 ssh starts (warm, refused read, its own connection, refused write), got %d: %v", len(own), own)
+	if own := door.lines(t, "dial"); len(own) != 5 {
+		t.Fatalf("want 5 ssh starts (warm, refused read, its own connection, fresh master, refused write), got %d: %v", len(own), own)
 	}
+	if stops := door.lines(t, "stop"); len(stops) != 2 {
+		t.Fatalf("want each full master retired once, got %v", stops)
+	}
+}
+
+// TestWaitMuxLossForgetsOnlyItsOwnAddress: a wait-mux stream that drops from an old address must not forget the address
+// another caller has moved to.
+func TestWaitMuxLossForgetsOnlyItsOwnAddress(t *testing.T) {
+	t.Cleanup(func(d []time.Duration) func() { return func() { retryDelays = d } }(retryDelays))
+	retryDelays = []time.Duration{time.Millisecond}
+	d := newFakeDoor(t, map[string]any{"hosts": []string{"one.example", "two.example"}})
+	was := ending.Swap(false)
+	t.Cleanup(func() { ending.Store(was) })
+	door := d.binding.Gateway
+	t.Cleanup(func() { forgetHost(door) })
+	var bridges atomic.Int32
+	heldAtReconnect := make(chan string, 1)
+	t.Cleanup(serveFollowerPeer(t, time.Now().Add(8*time.Second), &bridges, func(conn net.Conn, done <-chan struct{}) {
+		n := bridges.Load()
+		if n == 2 {
+			select {
+			case heldAtReconnect <- heldHost(door):
+			default:
+			}
+		}
+		if !openFollowerFixture(t, conn) {
+			return
+		}
+		var doc map[string]any
+		if proto.ReadFrame(conn, &doc) != nil {
+			return
+		}
+		if n == 1 {
+			holdHost(door, "two.example") // another caller moved to two.example while this stream rode one.example
+			return                        // cut the stream on one.example
+		}
+		proto.WriteFrame(conn, okReply(map[string]any{"id": doc["id"], "job": map[string]any{"revision": 2}}))
+	}))
+	b := *d.binding
+	if err := b.EnableWaitMux("proj"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.CloseWaitMux)
+	if _, err := CallFollowingContext(context.Background(), &b, fixtureWait("job_aaaaaaaaaaaaaaaaaaaaaaaa", 1)); err != nil {
+		t.Fatalf("follow across stream loss: %v", err)
+	}
+	if got := <-heldAtReconnect; got != "two.example" {
+		t.Fatalf("remembered at reconnect = %q, want two.example (stream loss on one.example wiped it)", got)
+	}
+}
+
+// TestWaitMuxRetireMasterLeavesGoneAndReplacedSocketsAlone: retireMaster must not stop a gone socket or unlink a fresh
+// socket that replaced the old master while ssh -O stop was running.
+func TestWaitMuxRetireMasterLeavesGoneAndReplacedSocketsAlone(t *testing.T) {
+	d := newFakeDoor(t, nil)
+	path := controlPath(d.binding.Gateway)
+	ln1, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	was, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln1.Close()
+	retireMaster(path, was)
+	if stops := d.lines(t, "stop"); len(stops) != 0 {
+		t.Fatalf("retireMaster ran stop on a gone socket: %v", stops)
+	}
+	ln2, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln2.SetUnlinkOnClose(false)
+	defer ln2.Close()
+	was2, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swap := filepath.Join(t.TempDir(), "swap-ssh")
+	script := "#!/bin/sh\nrm -f " + path + "\npython3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)' " + path + "\n"
+	if err := os.WriteFile(swap, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	savedSSH := sshPath
+	sshPath = swap
+	t.Cleanup(func() { sshPath = savedSSH })
+	retireMaster(path, was2)
+	st, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("fresh socket created during stop was unlinked: %v", err)
+	}
+	if os.SameFile(st, was2) {
+		t.Fatal("test setup failed: socket was not replaced")
+	}
+	os.Remove(path)
 }

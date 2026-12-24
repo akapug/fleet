@@ -1,0 +1,1359 @@
+//! Where the door's checks run when that is another box: a few rooms there, held open by one job.
+//!
+//! Whether main's own newest head builds goes before any change that waits, once it is asked: one such question at a time, and
+//! none while the newest head is answered or may stand a while (`engine/mend`), so the door loses one place at
+//! the most. With its first word that it does not, and not when that check has ended, another box is asked the same: a room
+//! that is free this moment, else an ordinary job.
+
+use crate::enter_merge::{Merger, Said};
+use crate::kinds::{Answer, Check, Fault, Oid, Place, Proof};
+use crate::log::{Event, Log, Rows};
+use crate::project;
+use crate::seams::{Ask, For, Run, Time};
+use fleetd_infra::proc;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// There are no defaults here.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Conf {
+    /// Starts the rooms and stays until they end. {port} and {word} are what they call and say, {commit} is main as it is.
+    pub start: Vec<String>,
+    /// What the checks said is written here, a file each, and what the job said.
+    pub dir: PathBuf,
+    /// The name this place answers under.
+    pub runner: String,
+    /// How long after it ended the job is started again.
+    pub again_ms: u64,
+    /// The longest wait for a free room. After it the ordinary jobs are asked.
+    pub free_ms: u64,
+    /// How long a room may be silent before the ordinary jobs are asked too, while the log has no time of such a check in a
+    /// room. Else it is twice the usual time, and at least `free_ms`.
+    pub silent_ms: u64,
+}
+
+/// What the rooms stand beside.
+pub struct Others {
+    /// The ordinary jobs.
+    pub run: Arc<dyn Run>,
+    pub time: Arc<dyn Time>,
+    /// The one who asks is ending.
+    pub over: Arc<AtomicBool>,
+    /// Read once, for the usual time of a check in a room.
+    pub log: Arc<Rows>,
+    pub tell: Tell,
+}
+
+/// Where a line for the reader of the engine goes.
+pub type Tell = Box<dyn Fn(&str) + Send + Sync>;
+
+pub struct Far {
+    conf: Conf,
+    project: project::Now,
+    git: Arc<Merger>,
+    time: Arc<dyn Time>,
+    /// Who is asked when the rooms give no answer.
+    jobs: Arc<dyn Run>,
+    tell: Tell,
+    usual: Mutex<Usual>,
+    /// By commit: where its checks run now, or what they wait for.
+    now: Mutex<BTreeMap<Oid, String>>,
+    /// Main's own head, asked again since the first word that it does not build. Whoever asks that next gets this answer.
+    second: Mutex<Option<Second>>,
+    shared: Arc<Shared>,
+    n: AtomicU64,
+}
+
+struct Second {
+    ask: Ask,
+    not_on: BTreeSet<String>,
+    stop: Arc<AtomicBool>,
+    said: JoinHandle<Vec<Proof>>,
+}
+
+struct Mode {
+    wait_room: bool,
+    track_now: bool,
+    early: bool,
+    stop: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    free: Mutex<Rooms>,
+    back: Condvar,
+    /// Every open line holds one of these.
+    open: Arc<()>,
+    /// The one who asks is ending: the job is called off and nothing is asked again.
+    over: Arc<AtomicBool>,
+}
+
+/// The free rooms, and who waits for one: by `turn`, and of the same turn by arrival.
+#[derive(Default)]
+struct Rooms {
+    lines: VecDeque<Line>,
+    /// And the boxes none of whose rooms will do.
+    wait: BTreeMap<(u8, u64), BTreeSet<String>>,
+    came: u64,
+    /// The boxes a room ever called from.
+    boxes: BTreeSet<String>,
+}
+
+impl Rooms {
+    /// Which free room this one takes now: the longest free one of those that will do and that nobody before it takes.
+    fn of(&self, me: &(u8, u64)) -> Option<usize> {
+        let mut left: Vec<usize> = (0..self.lines.len()).collect();
+        for (who, not_on) in &self.wait {
+            let at = left.iter().position(|n| !not_on.contains(&self.lines[*n].on));
+            if who == me {
+                return at.map(|at| left[at]);
+            }
+            if let Some(at) = at {
+                left.remove(at);
+            }
+        }
+        None
+    }
+}
+
+/// Whose check goes first: what mends main, whether main builds, a change or the head that a red change waits for, and then what
+/// else is asked of main's own heads.
+fn turn(ask: &Ask) -> u8 {
+    match ask.why {
+        For::Out => 0,
+        For::Main => 1,
+        For::Door | For::Guarded => 2,
+        For::Chosen | For::Behind | For::Blame => 3,
+    }
+}
+
+/// One room: the box it is on, what is said to it and heard from it, and the newest commit it has.
+struct Line {
+    on: String,
+    say: TcpStream,
+    hear: BufReader<TcpStream>,
+    has: Oid,
+    _open: Arc<()>,
+}
+
+#[derive(Serialize)]
+struct Told<'a> {
+    commit: &'a Oid,
+    tree: &'a Oid,
+    wall_ms: u64,
+    pack: usize,
+    checks: &'a [Vec<String>],
+    /// It says {RED} as soon as a check prints an error, and goes on.
+    early: bool,
+}
+
+/// The line of a room whose check goes on and has said already that it fails.
+const RED: &str = "\"red\"";
+
+#[derive(Deserialize)]
+struct Said1 {
+    code: Option<i32>,
+    ms: u64,
+    core_ms: u64,
+    said: String,
+}
+
+/// What comes back for one question.
+enum Heard {
+    /// The room goes on.
+    Red,
+    Room(Line, Said<Vec<Said1>>),
+    Jobs(Vec<Proof>),
+}
+
+/// By kind of check: how long the newest ones took in a room.
+#[derive(Default)]
+struct Usual(BTreeMap<&'static str, VecDeque<u64>>);
+
+impl Usual {
+    /// So many of a kind are remembered.
+    const LAST: usize = 21;
+
+    fn of(log: &Rows, runner: &str) -> Result<Self, Fault> {
+        let mut usual = Self::default();
+        let is_runner = |r: &str| r.strip_prefix(runner).is_some_and(|on| on.is_empty() || on.starts_with(':'));
+        for entry in log.after(0, usize::MAX)? {
+            match &entry.event {
+                Event::Answered(p) if is_runner(&p.runner) && !matches!(p.answer, Answer::NotAnswered(_)) => {
+                    usual.took(&p.check, p.ended_ms.saturating_sub(p.started_ms));
+                }
+                Event::PassedBatch(b) if is_runner(&b.runner) => {
+                    let ms = b.ended_ms.saturating_sub(b.started_ms);
+                    for item in b.tests.iter().take(Self::LAST) {
+                        usual.took(&Check::Test(item.test.clone()), ms);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(usual)
+    }
+
+    fn took(&mut self, check: &Check, ms: u64) {
+        let all = self.0.entry(kind(check)).or_default();
+        all.push_back(ms);
+        if all.len() > Self::LAST {
+            all.pop_front();
+        }
+    }
+
+    /// The middle one. None: there was none yet.
+    fn ms(&self, check: &Check) -> Option<u64> {
+        let mut all: Vec<u64> = self.0.get(kind(check))?.iter().copied().collect();
+        all.sort_unstable();
+        all.get(all.len() / 2).copied()
+    }
+}
+
+fn kind(check: &Check) -> &'static str {
+    match check {
+        Check::Secrets => "secrets",
+        Check::Types(_) => "types",
+        Check::Lints => "lints",
+        Check::Test(_) => "test",
+    }
+}
+
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How often the watch over the job looks.
+const LOOK: Duration = Duration::from_millis(200);
+/// The longest word a caller may say.
+const WORD: u64 = 256;
+
+impl Far {
+    /// Starts the rooms and does not wait for them.
+    pub fn open(conf: Conf, project: project::Now, git: Arc<Merger>, others: Others) -> Result<Arc<Self>, Fault> {
+        let Others { run: jobs, time, over, log, tell } = others;
+        let usual = Mutex::new(Usual::of(&log, &conf.runner)?);
+        let said = |e: std::io::Error| Fault(format!("the rooms can not be started: {e}"));
+        std::fs::create_dir_all(&conf.dir).map_err(said)?;
+        let door = TcpListener::bind(("127.0.0.1", 0)).map_err(said)?;
+        let port = door.local_addr().map_err(said)?.port();
+        let mut word = [0_u8; 16];
+        std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut word)).map_err(said)?; // fail-open-allow: the error goes out
+        let word: String = word.iter().map(|b| format!("{b:02x}")).collect();
+        let shared = Arc::new(Shared { over, ..Shared::default() });
+        let has = Arc::new(Mutex::new(git.head().map_err(Fault)?));
+        {
+            let (shared, word, has) = (shared.clone(), word.clone(), has.clone());
+            std::thread::spawn(move || {
+                for call in door.incoming().map_while(Result::ok) {
+                    if shared.over.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Some(line) = greet(call, &word, &held(&has), &shared.open) {
+                        let mut free = held(&shared.free);
+                        free.boxes.insert(line.on.clone());
+                        free.lines.push_back(line);
+                        shared.back.notify_all();
+                    }
+                }
+            });
+        }
+        {
+            let (shared, conf, git) = (shared.clone(), conf.clone(), git.clone());
+            std::thread::spawn(move || {
+                while !shared.over.load(Ordering::SeqCst) {
+                    // A head that can not be asked now leaves the one before: the rooms get what they lack with each question.
+                    let head = git.head().unwrap_or_else(|_| held(&has).clone());
+                    *held(&has) = head.clone();
+                    let fill = |a: &String| a.replace("{port}", &port.to_string()).replace("{word}", &word).replace("{commit}", head.as_str());
+                    if let Err(e) = keep(&conf, conf.start.iter().map(fill), &shared) {
+                        eprintln!("the rooms' job did not start: {e}");
+                    }
+                    let until = Instant::now() + Duration::from_millis(conf.again_ms);
+                    while Instant::now() < until && !shared.over.load(Ordering::SeqCst) {
+                        std::thread::sleep(LOOK);
+                    }
+                }
+            });
+        }
+        Ok(Arc::new(Self { conf, project, git, time, jobs, tell, usual, now: Mutex::default(), second: Mutex::default(), shared, n: AtomicU64::new(0) }))
+    }
+
+    fn stopped(&self, stop: Option<&AtomicBool>) -> bool {
+        self.shared.over.load(Ordering::SeqCst) || stop.is_some_and(|s| s.load(Ordering::SeqCst))
+    }
+
+    /// The next free room when it is this one's turn, or None when there was none by then.
+    /// `until_ms: None` takes a room only when one is free at once and never waits.
+    fn line(&self, until_ms: Option<u64>, turn: u8, not_on: &BTreeSet<String>, stop: Option<&AtomicBool>) -> Option<Line> {
+        let mut free = held(&self.shared.free);
+        free.came += 1;
+        let me = (turn, free.came);
+        free.wait.insert(me, not_on.clone());
+        let line = loop {
+            if self.stopped(stop) {
+                break None;
+            }
+            if let Some(n) = free.of(&me) {
+                break free.lines.remove(n);
+            }
+            if !free.boxes.is_empty() && free.boxes.is_subset(not_on) {
+                break None;
+            }
+            let Some(until_ms) = until_ms else {
+                break None;
+            };
+            let left = until_ms.saturating_sub(self.time.now_ms());
+            if left == 0 {
+                break None;
+            }
+            free = self.shared.back.wait_timeout(free, Duration::from_millis(left).min(LOOK)).unwrap_or_else(PoisonError::into_inner).0;
+        };
+        free.wait.remove(&me);
+        drop(free);
+        self.shared.back.notify_all();
+        line
+    }
+
+    /// Asks one room, once; what it says comes by `tell`. The other end of its line, to end the wait for it, since when it is
+    /// asked, and its box.
+    fn ask(&self, place: &Place, checks: Vec<Vec<String>>, asks: &[&Ask], not_on: &BTreeSet<String>, mode: &Mode, tell: Sender<Heard>) -> Said<(TcpStream, u64, String)> {
+        let stop = mode.stop.as_deref();
+        let from_ms = self.time.now_ms();
+        let wall_ms = asks.iter().map(|ask| ask.wall_ms).max().unwrap_or(0);
+        let free_ms = self.conf.free_ms.min(wall_ms);
+        let turn = if is_second(asks, not_on) { 0 } else { asks.iter().map(|ask| turn(ask)).min().unwrap_or(0) };
+        if mode.track_now && mode.wait_room {
+            held(&self.now).insert(place.commit.clone(), "waits for a box".into());
+        }
+        let until_ms = mode.wait_room.then(|| from_ms.saturating_add(free_ms));
+        let mut line = self.line(until_ms, turn, not_on, stop).ok_or_else(|| {
+            if mode.wait_room { format!("no room was free in {free_ms} ms") } else { "no room was free at once".into() }
+        })?;
+        if self.stopped(stop) {
+            self.back(line);
+            return Err("the rooms are ending".into());
+        }
+        if mode.track_now {
+            held(&self.now).insert(place.commit.clone(), format!("on {}", line.on));
+        }
+        let asked_ms = self.time.now_ms();
+        let new = format!("{}\n^{}\n", place.commit, line.has);
+        let pack = match self.git.run(self.git.command(&["pack-objects", "--quiet", "--revs", "--thin", "--stdout"]), Some(new.as_bytes())) {
+            Ok(pack) => pack,
+            Err(e) => {
+                self.back(line);
+                return Err(format!("{} can not be sent to a room: {e}", place.commit));
+            }
+        };
+        if self.stopped(stop) {
+            self.back(line);
+            return Err("the rooms are ending".into());
+        }
+        let end = line.say.try_clone().map_err(|e| format!("a room is gone: {e}"))?;
+        let left = Duration::from_millis(wall_ms.saturating_sub(asked_ms.saturating_sub(from_ms)));
+        let (place, on, early) = (place.clone(), line.on.clone(), mode.early);
+        std::thread::spawn(move || {
+            let said = talk(&mut line, &place, &checks, &pack, left, early.then_some(&tell));
+            let _ = tell.send(Heard::Room(line, said)); // fail-open-allow: nobody waits for it any more, and its line closes
+        });
+        Ok((end, asked_ms, on))
+    }
+
+    /// Asks main's own head on another box while the first one still works. A room there goes back by itself, asked for or not.
+    fn look_again(self: &Arc<Self>, ask: &Ask, checks: &[Vec<String>], on: &str) -> Arc<AtomicBool> {
+        (self.tell)(&format!("main is said on {on} not to build at {}, and another box is asked at once", ask.place.commit));
+        let not_on = BTreeSet::from([on.to_owned()]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (far, asked, boxes, checks, off) = (Arc::clone(self), ask.clone(), not_on.clone(), checks.to_vec(), Arc::clone(&stop));
+        let mode = Mode { wait_room: false, track_now: false, early: false, stop: Some(off) };
+        let said = std::thread::spawn(move || far.either(&asked.place, &[&asked], checks, &boxes, mode));
+        if let Some(old) = held(&self.second).replace(Second { ask: ask.clone(), not_on, stop: Arc::clone(&stop), said }) {
+            old.stop.store(true, Ordering::SeqCst);
+            self.shared.back.notify_all();
+        }
+        stop
+    }
+
+    /// Calls off that second box when its answer will never be taken.
+    fn cancel_second(&self, stop: &Arc<AtomicBool>) {
+        stop.store(true, Ordering::SeqCst);
+        self.shared.back.notify_all();
+        let _ = held(&self.second).take_if(|s| Arc::ptr_eq(&s.stop, stop));
+    }
+
+    /// The answer of that second box, where these ask for it.
+    fn seconded(&self, asks: &[&Ask], not_on: &BTreeSet<String>) -> Option<Vec<Proof>> {
+        let ask = asks.first().filter(|_| is_second(asks, not_on))?;
+        let same = |s: &mut Second| s.ask.place == ask.place && s.ask.check == ask.check && not_on.is_subset(&s.not_on);
+        let second = held(&self.second).take_if(same)?;
+        second.said.join().ok()
+    }
+
+    fn back(&self, line: Line) {
+        held(&self.shared.free).lines.push_back(line);
+        self.shared.back.notify_all();
+    }
+
+    /// The proofs of what a room said, one for each check, or why that is no answer. Then its line closes, and it calls again by itself.
+    /// Each check began when the room was asked: what it took to bring the room from an old commit to this one counts for all.
+    fn proofs(&self, place: &Place, asks: &[&Ask], asked_ms: u64, mut line: Line, said: Said<Vec<Said1>>) -> Said<Vec<Proof>> {
+        let said = said?;
+        if said.len() != asks.len() {
+            return Err(format!("{} answers to {} checks", said.len(), asks.len()));
+        }
+        let (now, longest) = (self.time.now_ms(), said.iter().map(|s| s.ms).max().unwrap_or(0));
+        let mut proofs = Vec::new();
+        for (ask, said) in asks.iter().zip(said) {
+            let (job, kept) = self.keep(place, &ask.check, &said.said);
+            let answer = match said.code {
+                _ if !kept => return Err(format!("what the check said could not be kept in {job}")),
+                Some(0) => match project::passed(&(self.project)(), &ask.check, place, &said.said) {
+                    Answer::NotAnswered(why) => return Err(why),
+                    answer => answer,
+                },
+                // Not there, not to be run, or ended from outside: the box and not the change.
+                Some(code) if code > 0 && !matches!(code, 125..=127 | 129..) => Answer::Failed,
+                code => {
+                    let last: String = said.said.lines().last().unwrap_or_default().chars().take(200).collect();
+                    return Err(format!("a room gave no answer, code {code:?}: {last} ({job})"));
+                }
+            };
+            let ended_ms = now.saturating_sub(longest - said.ms).max(asked_ms);
+            proofs.push(Proof { check: ask.check.clone(), place: place.clone(), answer, inputs: None, runner: format!("{}:{}", self.conf.runner, line.on), job, started_ms: asked_ms, ended_ms, core_ms: said.core_ms });
+        }
+        for p in &proofs {
+            held(&self.usual).took(&p.check, p.ended_ms - p.started_ms);
+        }
+        line.has = place.commit.clone();
+        self.back(line);
+        Ok(proofs)
+    }
+
+    /// The boxes these runners are on: a room says "rooms:BOX", a job BOX.
+    fn boxes(&self, runners: &BTreeSet<String>) -> BTreeSet<String> {
+        runners.iter().filter_map(|r| crate::take_out::box_of(r).map(str::to_owned)).collect()
+    }
+
+    fn no_answer(&self, place: &Place, asks: &[&Ask], why: &str) -> Vec<Proof> {
+        let now = self.time.now_ms();
+        asks.iter().map(|ask| Proof { check: ask.check.clone(), place: place.clone(), answer: Answer::NotAnswered(why.into()), inputs: None, runner: self.conf.runner.clone(), job: String::new(), started_ms: now, ended_ms: now, core_ms: 0 }).collect()
+    }
+
+    /// How long a room may be silent about these checks, which it runs side by side.
+    fn silent_ms(&self, asks: &[&Ask]) -> u64 {
+        let usual = held(&self.usual);
+        let each: Option<Vec<u64>> = asks.iter().map(|ask| usual.ms(&ask.check)).collect();
+        each.and_then(|all| all.into_iter().max()).map_or(self.conf.silent_ms, |ms| ms.saturating_mul(2).max(self.conf.free_ms))
+    }
+
+    /// Says that these go to the ordinary jobs, and why.
+    fn to_jobs(&self, place: &Place, asks: &[&Ask], why: &str, track_now: bool) -> Vec<Ask> {
+        let change = asks.iter().find_map(|ask| ask.change.as_ref()).map_or("no change", |c| c.0.as_str());
+        (self.tell)(&format!("{change}: {} goes to the ordinary jobs: {why}", place.commit));
+        if track_now {
+            held(&self.now).insert(place.commit.clone(), "as an ordinary job of fab".into());
+        }
+        asks.iter().map(|ask| (*ask).clone()).collect()
+    }
+
+    fn run_jobs(&self, place: &Place, asks: &[&Ask], why: &str, boxes: &BTreeSet<String>, track_now: bool, stop: Option<&Arc<AtomicBool>>) -> Vec<Proof> {
+        if self.stopped(stop.map(Arc::as_ref)) {
+            return self.no_answer(place, asks, "the rooms are ending");
+        }
+        let same = self.to_jobs(place, asks, why, track_now);
+        let Some(stop) = stop else {
+            return self.jobs.run_until(&same, boxes, &self.shared.over);
+        };
+        let (done_tx, done_rx) = channel();
+        let (jobs, boxes, off) = (self.jobs.clone(), boxes.clone(), Arc::clone(stop));
+        std::thread::spawn(move || {
+            let _ = done_tx.send(jobs.run_until(&same, &boxes, &off));
+        });
+        loop {
+            if self.shared.over.load(Ordering::SeqCst) {
+                stop.store(true, Ordering::SeqCst);
+            }
+            match done_rx.recv_timeout(LOOK) {
+                Ok(proofs) => return proofs,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return self.no_answer(place, asks, "the rooms are ending"),
+            }
+        }
+    }
+
+    /// A room's answer, or that of the ordinary jobs.
+    fn either(self: &Arc<Self>, place: &Place, asks: &[&Ask], checks: Vec<Vec<String>>, boxes: &BTreeSet<String>, mode: Mode) -> Vec<Proof> {
+        let boxes = boxes.clone();
+        let (tell, hear) = channel();
+        let (line, asked_ms, on) = match self.ask(place, checks.clone(), asks, &boxes, &mode, tell.clone()) {
+            Ok(asked) => asked,
+            Err(_) if self.stopped(mode.stop.as_deref()) => return self.no_answer(place, asks, "the rooms are ending"),
+            Err(why) => return self.run_jobs(place, asks, &why, &boxes, mode.track_now, mode.stop.as_ref()),
+        };
+        let mut looked: Option<Arc<AtomicBool>> = None;
+        let finish = |proofs: Vec<Proof>, looked: Option<Arc<AtomicBool>>| {
+            if let Some(second_stop) = looked {
+                let keep = !self.stopped(mode.stop.as_deref())
+                    && proofs.iter().any(|p| p.answer == Answer::Failed && crate::take_out::box_of(&p.runner) == Some(on.as_str()));
+                if !keep {
+                    self.cancel_second(&second_stop);
+                }
+            }
+            proofs
+        };
+        let silent_ms = self.silent_ms(asks);
+        let until_ms = self.time.now_ms().saturating_add(silent_ms);
+        let first = loop {
+            if self.stopped(mode.stop.as_deref()) {
+                let _ = line.shutdown(Shutdown::Both); // fail-open-allow: it is gone already
+                return finish(self.no_answer(place, asks, "the rooms are ending"), looked);
+            }
+            match hear.recv_timeout(LOOK) {
+                Ok(Heard::Red) => looked = Some(self.look_again(asks[0], &checks, &on)),
+                Ok(heard) => break Some(heard),
+                Err(_) if self.time.now_ms() >= until_ms => break None,
+                Err(_) => {}
+            }
+        };
+        if let Some(Heard::Room(answered, said)) = first {
+            drop(line); // else a room whose answer is none could not call again before the jobs end
+            let proofs = self.proofs(place, asks, asked_ms, answered, said).unwrap_or_else(|why| {
+                self.run_jobs(place, asks, &why, &boxes, mode.track_now, mode.stop.as_ref())
+            });
+            return finish(proofs, looked);
+        }
+        if self.stopped(mode.stop.as_deref()) {
+            let _ = line.shutdown(Shutdown::Both); // fail-open-allow: it is gone already
+            return finish(self.no_answer(place, asks, "the rooms are ending"), looked);
+        }
+        let (jobs, same) = (self.jobs.clone(), self.to_jobs(place, asks, &format!("a room has said nothing for {silent_ms} ms, and the first answer counts"), mode.track_now));
+        let off = Arc::new(AtomicBool::new(false));
+        let late = off.clone();
+        std::thread::spawn(move || {
+            let _ = tell.send(Heard::Jobs(jobs.run_until(&same, &boxes, &late))); // fail-open-allow: the room was first
+        });
+        let mut none = self.no_answer(place, asks, "neither a room nor a job answered");
+        loop {
+            if self.stopped(mode.stop.as_deref()) {
+                off.store(true, Ordering::SeqCst);
+                let _ = line.shutdown(Shutdown::Both); // fail-open-allow: it is gone already
+                return finish(none, looked);
+            }
+            let heard = match hear.recv_timeout(LOOK) {
+                Ok(heard) => heard,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            match heard {
+                Heard::Red => looked = Some(self.look_again(asks[0], &checks, &on)),
+                Heard::Room(answered, said) => {
+                    if let Ok(proofs) = self.proofs(place, asks, asked_ms, answered, said) {
+                        off.store(true, Ordering::SeqCst);
+                        return finish(proofs, looked);
+                    }
+                    let _ = line.shutdown(Shutdown::Both); // fail-open-allow: it is gone already
+                }
+                Heard::Jobs(proofs) if proofs.iter().any(|p| matches!(p.answer, Answer::NotAnswered(_))) => none = proofs,
+                Heard::Jobs(proofs) => {
+                    let _ = line.shutdown(Shutdown::Both); // fail-open-allow: it is gone already
+                    return finish(proofs, looked);
+                }
+            }
+        }
+        finish(none, looked)
+    }
+
+    /// All checks of one place, side by side in one room.
+    fn together(self: &Arc<Self>, place: &Place, asks: &[(usize, &Ask)], not_on: &BTreeSet<String>, wait_room: bool) -> Vec<(usize, Proof)> {
+        let (mut all, mut known, mut checks) = (Vec::new(), Vec::new(), Vec::new());
+        let project = (self.project)();
+        for (n, ask) in asks {
+            if let Some(command) = project::command(&project, &ask.check, place) {
+                known.push((*n, *ask));
+                checks.push(command);
+            } else {
+                let now = self.time.now_ms();
+                all.push((*n, Proof { check: ask.check.clone(), place: place.clone(), answer: Answer::NotAnswered("the project has no command for this check".into()), inputs: None, runner: self.conf.runner.clone(), job: String::new(), started_ms: now, ended_ms: now, core_ms: 0 }));
+            }
+        }
+        if !known.is_empty() {
+            let (at, asks): (Vec<usize>, Vec<&Ask>) = known.into_iter().unzip();
+            let boxes = self.boxes(not_on);
+            let mode = Mode { wait_room: wait_room && !is_second(&asks, &boxes), track_now: true, early: is_main(&asks) && not_on.is_empty(), stop: None };
+            all.extend(at.into_iter().zip(self.seconded(&asks, &boxes).unwrap_or_else(|| self.either(place, &asks, checks, &boxes, mode))));
+            held(&self.now).remove(&place.commit);
+        }
+        all
+    }
+
+    fn keep(&self, place: &Place, check: &Check, said: &str) -> (String, bool) {
+        let what = kind(check);
+        let to = self.conf.dir.join(format!("{}.{what}.{}.txt", place.commit, self.n.fetch_add(1, Ordering::Relaxed)));
+        let kept = std::fs::write(&to, said).is_ok();
+        (to.display().to_string(), kept)
+    }
+}
+
+impl Run for Arc<Far> {
+    fn run(&self, asks: &[Ask]) -> Vec<Proof> {
+        self.run_but(asks, &BTreeSet::new())
+    }
+    fn at(&self, commit: &Oid) -> Option<String> {
+        held(&self.now).get(commit).cloned()
+    }
+    /// The rooms that are there, free or not. With none the ordinary jobs are asked, and they have no number.
+    fn at_once(&self) -> Option<usize> {
+        Some(Arc::strong_count(&self.shared.open) - 1).filter(|n| *n > 0)
+    }
+    /// Never while no room is there: the ordinary jobs hold up nobody.
+    fn full(&self) -> bool {
+        let free = held(&self.shared.free);
+        self.at_once().is_some() && (free.lines.is_empty() || !free.wait.is_empty())
+    }
+    fn usual_ms(&self, check: &Check) -> Option<u64> {
+        held(&self.usual).ms(check)
+    }
+    /// Neither in a room on such a box nor in a job there.
+    fn run_but(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> {
+        // A lone secret scan (no type check beside it, e.g. a second look after main moved) takes a room only when one is free
+        // at once, else it goes to an ordinary job at once instead of waiting behind type checks. Scans asked beside a group's
+        // type check stay in the room, or one group would start an urgent job per change.
+        let wait_room = !matches!(asks, [ask] if ask.check == Check::Secrets);
+        let mut places: Vec<(&Place, Vec<(usize, &Ask)>)> = Vec::new();
+        for (n, ask) in asks.iter().enumerate() {
+            match places.iter_mut().find(|(p, _)| **p == ask.place) {
+                Some((_, all)) => all.push((n, ask)),
+                None => places.push((&ask.place, vec![(n, ask)])),
+            }
+        }
+        let all: BTreeMap<usize, Proof> = std::thread::scope(|s| {
+            let jobs: Vec<_> = places.iter().map(|(place, asks)| s.spawn(move || self.together(place, asks, not_on, wait_room))).collect();
+            jobs.into_iter().filter_map(|j| j.join().ok()).flatten().collect()
+        });
+        all.into_values().collect()
+    }
+}
+
+/// Only the question whether main builds.
+fn is_main(asks: &[&Ask]) -> bool {
+    matches!(asks, [ask] if ask.why == For::Main)
+}
+
+/// The same once more on another box, which waits for no place.
+fn is_second(asks: &[&Ask], not_on: &BTreeSet<String>) -> bool {
+    is_main(asks) && !not_on.is_empty()
+}
+
+/// `early`: who is told of the first word that a check fails.
+fn talk(line: &mut Line, place: &Place, checks: &[Vec<String>], pack: &[u8], left: Duration, early: Option<&Sender<Heard>>) -> Said<Vec<Said1>> {
+    let gone = |e: std::io::Error| format!("a room is gone: {e}");
+    let wall_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+    let mut told = serde_json::to_vec(&Told { commit: &place.commit, tree: &place.tree, wall_ms, pack: pack.len(), checks, early: early.is_some() }).map_err(|e| e.to_string())?;
+    told.push(b'\n');
+    // A box that is gone says nothing at all, so there is a longest wait for its answer too.
+    line.say.set_read_timeout(Some(left + LOOK * 10)).and_then(|()| line.say.set_write_timeout(Some(left + LOOK * 10))).map_err(gone)?;
+    line.say.write_all(&told).and_then(|()| line.say.write_all(pack)).and_then(|()| line.say.flush()).map_err(gone)?;
+    let mut answer = String::new();
+    line.hear.read_line(&mut answer).map_err(gone)?;
+    if let Some(early) = early.filter(|_| answer.trim_end() == RED) {
+        let _ = early.send(Heard::Red); // fail-open-allow: nobody waits for it any more
+        answer.clear();
+        line.hear.read_line(&mut answer).map_err(gone)?;
+    }
+    serde_json::from_str(&answer).map_err(|e| format!("a room is gone: {e}"))
+}
+
+/// A caller that says the word, and then a known box, is a room. Unnamed or unknown rooms are refused.
+fn greet(call: TcpStream, word: &str, has: &Oid, open: &Arc<()>) -> Option<Line> {
+    call.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    call.set_nodelay(true).ok()?;
+    let mut hear = BufReader::new(call.try_clone().ok()?);
+    let mut said = String::new();
+    hear.by_ref().take(WORD).read_line(&mut said).ok()?; // fail-open-allow: a caller that says nothing is no room
+    let mut said = said.split_whitespace();
+    let ok = said.next() == Some(word);
+    let on = said.next().and_then(crate::take_out::box_of)?;
+    (ok && said.next().is_none()).then(|| Line { on: on.to_owned(), say: call, hear, has: has.clone(), _open: open.clone() })
+}
+
+/// Runs the job until it ends by itself or the rooms are not wanted any more.
+fn keep(conf: &Conf, mut argv: impl Iterator<Item = String>, shared: &Shared) -> std::io::Result<()> {
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(conf.dir.join("rooms.log"))?; // fail-open-allow: the error goes out
+    let program = argv.next().unwrap_or_default();
+    let mut job = Command::new(program);
+    job.args(argv).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).process_group(0);
+    // Without us it would go on asking for a place.
+    proc::configure_pdeathsig_term(&mut job);
+    let mut child = job.spawn()?;
+    while child.try_wait()?.is_none() {
+        if shared.over.load(Ordering::SeqCst) {
+            proc::signal_group(i32::try_from(child.id()).unwrap_or(0), proc::SIGTERM);
+        }
+        std::thread::sleep(LOOK);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enter_merge::Repo;
+    use crate::kinds::ChangeId;
+    use std::path::Path;
+    use std::sync::mpsc::Receiver;
+
+    /// How long a room of a test waits for what must come.
+    const PATIENCE: Duration = Duration::from_secs(5);
+    const FREE_MS: u64 = 60_000;
+    const WALL_MS: u64 = 1_800_000;
+
+    /// Every look at it is so much later.
+    struct Clock(AtomicU64, u64);
+    impl Time for Clock {
+        fn now_ms(&self) -> u64 {
+            self.0.fetch_add(self.1, Ordering::SeqCst) + self.1
+        }
+    }
+
+    /// The ordinary jobs: what they were asked, and when. With lines they say on the first that they were asked,
+    /// take until the second closes, and say on the third whether they were called off by then.
+    struct Jobs(Arc<Clock>, Mutex<Vec<(u64, Ask)>>, Mutex<Option<Lines>>, Mutex<BTreeSet<String>>);
+    type Lines = (Sender<()>, Receiver<()>, Sender<bool>);
+    impl Run for Jobs {
+        fn run(&self, asks: &[Ask]) -> Vec<Proof> {
+            let now = self.0 .0.load(Ordering::SeqCst);
+            held(&self.1).extend(asks.iter().map(|a| (now, a.clone())));
+            if let Some((asked, ..)) = &*held(&self.2) {
+                asked.send(()).unwrap();
+            }
+            asks.iter().map(|a| Proof { check: a.check.clone(), place: a.place.clone(), answer: Answer::Passed, inputs: None, runner: "a job".into(), job: "j".into(), started_ms: now, ended_ms: now, core_ms: 1 }).collect()
+        }
+        fn run_until(&self, asks: &[Ask], not_on: &BTreeSet<String>, off: &AtomicBool) -> Vec<Proof> {
+            held(&self.3).extend(not_on.iter().cloned());
+            let said = self.run(asks);
+            if let Some((_, end, called_off)) = held(&self.2).take() {
+                let _ = end.recv();
+                let _ = called_off.send(off.load(Ordering::SeqCst));
+            }
+            said
+        }
+    }
+
+    struct Toy {
+        dir: PathBuf,
+        far: Arc<Far>,
+        jobs: Arc<Jobs>,
+        told: Arc<Mutex<Vec<String>>>,
+        head: Oid,
+    }
+    impl Drop for Toy {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").current_dir(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").args(["-c", "user.name=toy", "-c", "user.email=toy@example.invalid"]).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// `step`: how much later each look at the clock is. 0: no time goes by, and a room is never called silent.
+    fn toy(case: &str, step: u64) -> Toy {
+        let dir = std::env::temp_dir().join(format!("land-far-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "start"]);
+        let head = Oid::try_from(git(&dir, &["rev-parse", "HEAD"])).unwrap();
+        let repo = Repo { store: dir.join(".git"), remote: None, trunk: "main".into(), joins: BTreeMap::new(), name: "toy".into(), email: "toy@example.invalid".into(), swaps: 1, guard: None };
+        let project: crate::kinds::Project = serde_json::from_value(serde_json::json!({"name": "toy", "url": "/x", "trunk": "main", "secrets": ["look"], "types": ["build"], "test": ["x"], "parts": [], "door_core_ms": 1, "chosen_core_ms": 1})).unwrap();
+        let clock = Arc::new(Clock(AtomicU64::new(0), step));
+        let jobs = Arc::new(Jobs(clock.clone(), Mutex::default(), Mutex::default(), Mutex::default()));
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let tell = told.clone();
+        let far = Arc::new(Far {
+            conf: Conf { start: Vec::new(), dir: dir.clone(), runner: "rooms".into(), again_ms: 1, free_ms: FREE_MS, silent_ms: 2 * FREE_MS },
+            project: project::fixed(project),
+            git: Arc::new(Merger::new(repo)),
+            time: clock,
+            jobs: jobs.clone(),
+            tell: Box::new(move |what| held(&tell).push(what.into())),
+            usual: Mutex::default(),
+            now: Mutex::default(),
+            second: Mutex::default(),
+            shared: Arc::default(),
+            n: AtomicU64::new(0),
+        });
+        Toy { dir, far, jobs, told, head }
+    }
+
+    impl Toy {
+        /// A free room, and the room's own end of the line.
+        fn room(&self) -> TcpStream {
+            self.room_on("one")
+        }
+
+        /// It calls as scripts/land-room does.
+        fn room_on(&self, on: &str) -> TcpStream {
+            let door = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut room = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+            room.write_all(format!("word {on}\n").as_bytes()).unwrap();
+            let line = greet(door.accept().unwrap().0, "word", &self.head, &self.far.shared.open).unwrap();
+            let mut free = held(&self.far.shared.free);
+            free.boxes.insert(line.on.clone());
+            free.lines.push_back(line);
+            room
+        }
+
+        fn asks(&self) -> [Ask; 2] {
+            let place = Place { commit: self.head.clone(), tree: Oid::try_from(git(&self.dir, &["rev-parse", "HEAD^{tree}"])).unwrap(), parent: self.head.clone() };
+            [Check::Secrets, Check::Types(vec!["p".into()].into_iter().collect())].map(|check| Ask { check, place: place.clone(), why: For::Door, change: Some(ChangeId("mine".into())), wall_ms: WALL_MS })
+        }
+
+        /// Two checks of one change, both passed.
+        fn checked(&self) -> Vec<Proof> {
+            let asks = self.asks();
+            let said = self.far.run(&asks);
+            assert!(said.len() == 2 && said.iter().zip(&asks).all(|(p, a)| p.check == a.check && p.answer == Answer::Passed), "{said:?}");
+            said
+        }
+
+        /// The ordinary jobs were asked both checks, once and soon, and one line says of which change and why.
+        fn by_jobs(&self, why: &str) {
+            assert!(self.checked().iter().all(|p| p.runner == "a job"));
+            let asked = held(&self.jobs.1);
+            assert!(asked.len() == 2 && asked.iter().all(|(at, _)| *at <= 10 * FREE_MS), "{asked:?}");
+            let told = held(&self.told);
+            assert!(told.len() == 1 && told[0].starts_with("mine: ") && told[0].contains(why), "{told:?}");
+        }
+    }
+
+    /// Hears one question to its end, as scripts/land-room does: the parsed JSON header and pack object count.
+    fn question_hdr(room: &mut BufReader<TcpStream>) -> (serde_json::Value, u32) {
+        let mut told = String::new();
+        room.read_line(&mut told).unwrap();
+        let told: serde_json::Value = serde_json::from_str(&told).unwrap();
+        let mut pack = vec![0; usize::try_from(told["pack"].as_u64().unwrap()).unwrap()];
+        room.read_exact(&mut pack).unwrap();
+        (told, u32::from_be_bytes(pack[8..12].try_into().unwrap()))
+    }
+
+    /// Hears one question to its end, as scripts/land-room does: of which commit it is, and how many objects came with it.
+    fn question(room: &mut BufReader<TcpStream>) -> (String, u32) {
+        let (told, count) = question_hdr(room);
+        (told["commit"].as_str().unwrap().into(), count)
+    }
+
+    /// Says the same of both checks.
+    fn answer(room: &mut BufReader<TcpStream>, code: Option<i32>, said: &str) {
+        let one = serde_json::json!({"code": code, "ms": 1, "core_ms": 1, "said": said});
+        room.get_mut().write_all(format!("{}\n", serde_json::json!([one, one])).as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn when_a_room_holds_its_line_and_says_nothing_the_ordinary_jobs_answer() {
+        let toy = toy("silent", FREE_MS);
+        let room = toy.room();
+        std::thread::scope(|s| {
+            let heard = s.spawn(|| {
+                room.set_read_timeout(Some(PATIENCE)).unwrap();
+                let mut room = BufReader::new(room);
+                question(&mut room);
+                room.read_line(&mut String::new())
+            });
+            toy.by_jobs("a room has said nothing for 120000 ms");
+            assert_eq!(heard.join().unwrap().unwrap(), 0, "its line is closed, so it can call again");
+        });
+        assert!(held(&toy.far.shared.free).lines.is_empty());
+    }
+
+    #[test]
+    fn a_room_that_answers_before_the_jobs_it_was_slow_for_counts() {
+        let toy = toy("late", FREE_MS);
+        let room = toy.room();
+        let ((asked, hear), (end, ends), (called, off)) = (channel(), channel(), channel());
+        *held(&toy.jobs.2) = Some((asked, ends, called));
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let mut room = BufReader::new(room);
+                question(&mut room);
+                if hear.recv_timeout(PATIENCE).is_ok() {
+                    answer(&mut room, Some(0), "fine");
+                }
+            });
+            assert!(toy.checked().iter().all(|p| p.runner == "rooms:one"));
+        });
+        drop(end);
+        assert_eq!(off.recv(), Ok(true), "the jobs nobody waits for are called off");
+        assert_eq!(held(&toy.jobs.1).len(), 2);
+        assert_eq!(held(&toy.far.shared.free).lines.len(), 1);
+    }
+
+    #[test]
+    fn when_a_room_does_not_take_the_commit_the_ordinary_jobs_answer() {
+        let toy = toy("refused", 0);
+        let room = toy.room();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut room = BufReader::new(room);
+                question(&mut room);
+                answer(&mut room, None, "the room does not take this commit: its disk is full");
+            });
+            toy.by_jobs("the room does not take this commit: its disk is full");
+        });
+        assert!(held(&toy.far.shared.free).lines.is_empty());
+    }
+
+    #[test]
+    fn of_three_checks_at_once_two_rooms_take_two_and_the_ordinary_jobs_the_third() {
+        let mut toy = toy("three", FREE_MS);
+        Arc::get_mut(&mut toy.far).unwrap().conf.silent_ms = u64::MAX;
+        let mut rooms = [toy.room(), toy.room()].map(BufReader::new);
+        let asks = [0, 1, 2].map(|_| {
+            git(&toy.dir, &["commit", "-q", "--allow-empty", "-m", "next"]);
+            let commit = Oid::try_from(git(&toy.dir, &["rev-parse", "HEAD"])).unwrap();
+            let [ask, _] = toy.asks();
+            Ask { place: Place { commit, ..ask.place }, ..ask }
+        });
+        let (asked, hear) = channel();
+        *held(&toy.jobs.2) = Some((asked, channel().1, channel().0));
+        let said = std::thread::scope(|s| {
+            s.spawn(move || {
+                for room in &mut rooms {
+                    question(room);
+                }
+                // Both rooms are taken until the third is asked elsewhere.
+                if hear.recv_timeout(PATIENCE).is_ok() {
+                    let one = serde_json::json!([{"code": 0, "ms": 1, "core_ms": 1, "said": "fine"}]);
+                    rooms.iter_mut().for_each(|room| room.get_mut().write_all(format!("{one}\n").as_bytes()).unwrap());
+                }
+            });
+            toy.far.run(&asks)
+        });
+        assert!(said.len() == 3 && said.iter().zip(&asks).all(|(p, a)| p.place == a.place && p.answer == Answer::Passed), "{said:?}");
+        assert_eq!(said.iter().filter(|p| p.runner == "rooms:one").count(), 2);
+        assert_eq!(held(&toy.jobs.1).len(), 1);
+        assert_eq!(held(&toy.far.shared.free).lines.len(), 2);
+    }
+
+    /// Asked one after the other while no room is there: a test of main's own head, two changes, the head a red change waits
+    /// for, whether main builds, and what mends main. With so many rooms they are taken in the right order.
+    fn in_line(rooms: usize) {
+        let toy = toy(&format!("line{rooms}"), 0);
+        let [_, types_ask] = toy.asks();
+        let asks = [(For::Behind, None), (For::Door, Some("a")), (For::Door, Some("b")), (For::Door, None), (For::Main, None), (For::Out, None)].map(|(why, change)| {
+            git(&toy.dir, &["commit", "-q", "--allow-empty", "-m", "next"]);
+            let commit = Oid::try_from(git(&toy.dir, &["rev-parse", "HEAD"])).unwrap();
+            Ask { check: types_ask.check.clone(), place: Place { commit, ..types_ask.place.clone() }, why, change: change.map(|c| ChangeId(c.into())), wall_ms: WALL_MS }
+        });
+        let (heard, hear) = channel();
+        std::thread::scope(|s| {
+            for (n, ask) in asks.iter().enumerate() {
+                let far = &toy.far;
+                s.spawn(move || far.run(std::slice::from_ref(ask)));
+                crate::testwait::until("it waits for a room", || held(&toy.far.shared.free).wait.len() > n);
+            }
+            let lines: Vec<TcpStream> = (0..rooms).map(|_| toy.room()).collect();
+            let answer: Vec<Sender<()>> = lines.into_iter().enumerate().map(|(n, line)| {
+                let (go, wait) = channel();
+                let heard = heard.clone();
+                s.spawn(move || {
+                    let mut room = BufReader::new(line);
+                    while wait.recv().is_ok() {
+                        heard.send((n, question(&mut room).0)).unwrap();
+                        wait.recv().unwrap();
+                        let one = serde_json::json!([{"code": 0, "ms": 1, "core_ms": 1, "said": "fine"}]);
+                        room.get_mut().write_all(format!("{one}\n").as_bytes()).unwrap();
+                    }
+                });
+                go.send(()).unwrap();
+                go
+            }).collect();
+            toy.far.shared.back.notify_all();
+            let right = [5, 4, 1, 2, 3, 0].map(|n: usize| asks[n].place.commit.to_string());
+            // The first ones come at once, in any order; then each room that is free again takes the next.
+            let first: Vec<(usize, String)> = (0..rooms).map(|_| hear.recv().unwrap()).collect();
+            let came: BTreeSet<&String> = first.iter().map(|(_, c)| c).collect();
+            let mut wrong = (came != right[..rooms].iter().collect()).then(|| format!("first {came:?}"));
+            let mut busy: VecDeque<usize> = first.iter().map(|(n, _)| *n).collect();
+            for next in &right[rooms..] {
+                let n = busy.pop_front().unwrap();
+                answer[n].send(()).unwrap();
+                answer[n].send(()).unwrap();
+                let (n, commit) = hear.recv().unwrap();
+                if commit != *next {
+                    wrong.get_or_insert(format!("{commit} before {next}"));
+                }
+                busy.push_back(n);
+            }
+            busy.iter().for_each(|n| answer[*n].send(()).unwrap());
+            drop(answer);
+            assert_eq!(wrong, None);
+        });
+        assert!(held(&toy.jobs.1).is_empty());
+    }
+
+    #[test]
+    fn one_room_is_taken_by_arrival_and_by_mains_own_heads_last() {
+        in_line(1);
+    }
+
+    #[test]
+    fn two_rooms_are_taken_by_arrival_and_by_mains_own_heads_last() {
+        in_line(2);
+    }
+
+    #[test]
+    fn a_red_is_looked_at_again_in_a_room_on_another_box_and_with_none_by_a_job_on_another_box() {
+        let toy = toy("boxes", 0);
+        let ask = |not_on: &[&str]| toy.far.run_but(&toy.asks()[..1], &not_on.iter().map(|on| (*on).to_owned()).collect()).pop().unwrap();
+        std::thread::scope(|s| {
+            for (on, code) in [("one", 1), ("two", 0)] {
+                let room = toy.room_on(on);
+                s.spawn(move || {
+                    let mut room = BufReader::new(room);
+                    while !room.fill_buf().unwrap().is_empty() {
+                        question(&mut room);
+                        let one = serde_json::json!([{"code": code, "ms": 1, "core_ms": 1, "said": "said"}]);
+                        room.get_mut().write_all(format!("{one}\n").as_bytes()).unwrap();
+                    }
+                });
+            }
+            // Red in "one"; then the longest free room; then not on "one", where a room was red, or a job.
+            let said = [ask(&[]), ask(&[]), ask(&["rooms:one"]), ask(&["one"])].map(|p| (p.runner, p.answer));
+            let by_job = std::mem::take(&mut *held(&toy.jobs.1)).len();
+            let last = ask(&["rooms:one", "rooms:two"]).runner;
+            held(&toy.far.shared.free).lines.clear();
+            let two = || ("rooms:two".to_owned(), Answer::Passed);
+            assert_eq!(said, [("rooms:one".to_owned(), Answer::Failed), two(), two(), two()]);
+            assert_eq!((by_job, last.as_str()), (0, "a job"));
+            assert_eq!(*held(&toy.jobs.3), ["one", "two"].map(String::from).into(), "nor there by a job");
+        });
+    }
+
+    #[test]
+    fn a_room_far_behind_main_counts_the_way_to_the_commit_as_time_of_the_check() {
+        let mut toy = toy("behind", 0);
+        let room = toy.room();
+        for _ in 0..20 {
+            git(&toy.dir, &["commit", "-q", "--allow-empty", "-m", "next"]);
+        }
+        toy.head = Oid::try_from(git(&toy.dir, &["rev-parse", "HEAD"])).unwrap();
+        let clock = toy.jobs.0.clone();
+        let said = std::thread::scope(|s| {
+            s.spawn(move || {
+                let mut room = BufReader::new(room);
+                assert_eq!(question(&mut room).1, 20, "all it lacks");
+                clock.0.fetch_add(40_000, Ordering::SeqCst);
+                let of = |ms: u64| serde_json::json!({"code": 0, "ms": ms, "core_ms": 1, "said": "fine"});
+                room.get_mut().write_all(format!("{}\n", serde_json::json!([of(1000), of(30_000)])).as_bytes()).unwrap();
+            });
+            toy.checked()
+        });
+        assert_eq!(said.iter().map(|p| p.ended_ms - p.started_ms).collect::<Vec<_>>(), [11_000, 40_000]);
+        assert_eq!(toy.far.usual_ms(&said[1].check), Some(40_000));
+        assert!(!toy.far.full(), "the room is free again");
+    }
+
+    #[test]
+    fn a_room_may_be_silent_for_twice_the_usual_time_of_such_a_check_in_a_room() {
+        let toy = toy("usual", 0);
+        let [secrets, types] = toy.asks();
+        assert_eq!(toy.far.silent_ms(&[&secrets, &types]), 2 * FREE_MS, "nothing is known yet");
+        let log = Rows::default();
+        for (ask, runner, ms) in [(&secrets, "rooms", 1000), (&types, "rooms:one", 90_000), (&types, "rooms:two", 100_000), (&types, "rooms", 900_000), (&types, "a job", 5)] {
+            log.append(1, Event::Answered(Proof { check: ask.check.clone(), place: ask.place.clone(), answer: Answer::Passed, inputs: None, runner: runner.into(), job: "j".into(), started_ms: 7, ended_ms: 7 + ms, core_ms: 1 })).unwrap();
+        }
+        *held(&toy.far.usual) = Usual::of(&log, "rooms").unwrap();
+        assert_eq!(toy.far.silent_ms(&[&secrets, &types]), 200_000);
+        assert_eq!(toy.far.silent_ms(&[&secrets]), FREE_MS, "not after two seconds");
+    }
+
+    #[test]
+    fn with_no_free_room_the_ordinary_jobs_answer() {
+        toy("none", FREE_MS).by_jobs("no room was free in 60000 ms");
+    }
+
+    #[test]
+    fn when_a_room_is_lost_on_the_way_the_ordinary_jobs_answer() {
+        let toy = toy("lost", 0);
+        assert_eq!(toy.far.at_once(), None);
+        let room = toy.room();
+        assert_eq!(toy.far.at_once(), Some(1), "a check is free when a room is");
+        std::thread::scope(|s| {
+            s.spawn(|| question(&mut BufReader::new(room)));
+            toy.by_jobs("a room is gone");
+        });
+        assert!(held(&toy.far.shared.free).lines.is_empty());
+    }
+
+    #[test]
+    fn with_a_free_room_no_ordinary_job_is_asked() {
+        let toy = toy("free", 0);
+        let room = toy.room();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut room = BufReader::new(room);
+                question(&mut room);
+                answer(&mut room, Some(0), "fine");
+            });
+            assert!(toy.checked().iter().all(|p| p.runner == "rooms:one"));
+        });
+        assert!(held(&toy.jobs.1).is_empty() && held(&toy.told).is_empty());
+        assert_eq!(held(&toy.far.shared.free).lines.len(), 1);
+    }
+
+    #[test]
+    fn greet_refuses_unnamed_and_unknown_rooms() {
+        let toy = toy("greet", 0);
+        let door = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let say = |hello: &str| {
+            let mut room = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+            room.write_all(hello.as_bytes()).unwrap();
+            greet(door.accept().unwrap().0, "word", &toy.head, &Arc::default())
+        };
+        for bad in ["word\n", "word   \n", "word unknown\n", "word fab\n", "word one two\n", "wrong alpha\n"] {
+            assert!(say(bad).is_none(), "expected refusal for {bad:?}");
+        }
+        let line = say("word alpha\n").expect("named box must be admitted");
+        assert_eq!(line.on, "alpha");
+    }
+
+    #[test]
+    fn either_ends_promptly_and_closes_room_when_over_is_set() {
+        let toy = toy("over", 0);
+        let room = toy.room();
+        let asks = toy.asks();
+        let (done_tx, done_rx) = channel();
+        let (asked_tx, asked_rx) = channel();
+        std::thread::scope(|s| {
+            let far = &toy.far;
+            s.spawn(move || {
+                let _ = done_tx.send(far.run(&asks));
+            });
+            let room_eof = s.spawn(move || {
+                room.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut room = BufReader::new(room);
+                question(&mut room);
+                let _ = asked_tx.send(());
+                let n = room.read_line(&mut String::new());
+                drop(room);
+                n
+            });
+            asked_rx.recv_timeout(PATIENCE).expect("room received question");
+            toy.far.shared.over.store(true, Ordering::SeqCst);
+            let got = done_rx.recv_timeout(Duration::from_secs(2));
+            let eof = room_eof.join().unwrap();
+            assert!(got.is_ok(), "either() hung instead of exiting when over was set");
+            let proofs = got.unwrap();
+            assert!(proofs.iter().all(|p| matches!(p.answer, Answer::NotAnswered(_))), "{proofs:?}");
+            assert_eq!(eof.ok(), Some(0), "room socket must be shut down when over is set");
+            assert!(held(&toy.jobs.1).is_empty(), "must not start ordinary jobs during shutdown");
+        });
+    }
+
+    #[test]
+    fn lone_scan_goes_to_ordinary_job_at_once_while_rooms_are_busy() {
+        let mut toy = toy("lone_busy", 0);
+        Arc::get_mut(&mut toy.far).unwrap().conf.silent_ms = u64::MAX;
+        let room = toy.room();
+        let [_, types_ask] = toy.asks();
+        git(&toy.dir, &["commit", "-q", "--allow-empty", "-m", "rescan"]);
+        let scan_commit = Oid::try_from(git(&toy.dir, &["rev-parse", "HEAD"])).unwrap();
+        let scan_ask = Ask { check: Check::Secrets, place: Place { commit: scan_commit, ..types_ask.place.clone() }, why: For::Door, change: Some(ChangeId("rescan".into())), wall_ms: WALL_MS };
+        let ((busy_tx, busy_rx), (release_tx, release_rx), (scan_tx, scan_rx)) = (channel(), channel(), channel());
+        let (types_proofs, scan_got) = std::thread::scope(|s| {
+            s.spawn(move || {
+                let mut room = BufReader::new(room);
+                question(&mut room);
+                let _ = busy_tx.send(());
+                let _ = release_rx.recv();
+                let one = serde_json::json!([{"code": 0, "ms": 1, "core_ms": 1, "said": "fine"}]);
+                let _ = room.get_mut().write_all(format!("{one}\n").as_bytes());
+            });
+            let far = &toy.far;
+            let types_handle = s.spawn(move || far.run(std::slice::from_ref(&types_ask)));
+            busy_rx.recv_timeout(PATIENCE).expect("type check took the room");
+            assert!(far.full(), "the only room is taken");
+            s.spawn(move || {
+                let _ = scan_tx.send(far.run(std::slice::from_ref(&scan_ask)));
+            });
+            let scan_got = scan_rx.recv_timeout(Duration::from_secs(2));
+            let _ = release_tx.send(());
+            (types_handle.join().unwrap(), scan_got)
+        });
+        let scan_proofs = scan_got.expect("lone scan waited for busy room instead of going to ordinary job at once");
+        assert!(scan_proofs.len() == 1 && scan_proofs[0].answer == Answer::Passed && scan_proofs[0].runner == "a job", "{scan_proofs:?}");
+        assert!(types_proofs.len() == 1 && types_proofs[0].answer == Answer::Passed && types_proofs[0].runner == "rooms:one", "{types_proofs:?}");
+        assert_eq!(held(&toy.jobs.1).len(), 1);
+        let told = held(&toy.told);
+        assert!(told.len() == 1 && told[0].starts_with("rescan: ") && told[0].contains("no room was free at once"), "{told:?}");
+        assert_eq!(held(&toy.far.shared.free).lines.len(), 1);
+    }
+
+    #[test]
+    fn lone_scan_uses_free_room_at_once_without_ordinary_job() {
+        let toy = toy("lone_free", 0);
+        let room = toy.room();
+        let [scan_ask, _] = toy.asks();
+        let said = std::thread::scope(|s| {
+            s.spawn(move || {
+                let mut room = BufReader::new(room);
+                question(&mut room);
+                let one = serde_json::json!([{"code": 0, "ms": 1, "core_ms": 1, "said": "fine"}]);
+                room.get_mut().write_all(format!("{one}\n").as_bytes()).unwrap();
+            });
+            toy.far.run(std::slice::from_ref(&scan_ask))
+        });
+        assert!(said.len() == 1 && said[0].answer == Answer::Passed && said[0].runner == "rooms:one", "{said:?}");
+        assert!(held(&toy.jobs.1).is_empty() && held(&toy.told).is_empty());
+        assert_eq!(held(&toy.far.shared.free).lines.len(), 1);
+    }
+
+    #[test]
+    fn group_scans_beside_type_check_wait_for_room_instead_of_bursting_jobs() {
+        let mut toy = toy("group_room", 0);
+        Arc::get_mut(&mut toy.far).unwrap().conf.silent_ms = u64::MAX;
+        let room = toy.room();
+        let [scan_tpl, types_tpl] = toy.asks();
+        let commits: Vec<Oid> = (0..3).map(|n| {
+            git(&toy.dir, &["commit", "-q", "--allow-empty", "-m", &format!("g{n}")]);
+            Oid::try_from(git(&toy.dir, &["rev-parse", "HEAD"])).unwrap()
+        }).collect();
+        let top = commits[2].clone();
+        let mut asks = vec![Ask { place: Place { commit: top.clone(), ..types_tpl.place.clone() }, ..types_tpl }];
+        asks.extend(commits.iter().enumerate().map(|(n, commit)| Ask {
+            place: Place { commit: commit.clone(), ..scan_tpl.place.clone() },
+            change: Some(ChangeId(format!("g{n}"))),
+            ..scan_tpl.clone()
+        }));
+        let said = std::thread::scope(|s| {
+            let far = &toy.far;
+            let top = top.to_string();
+            s.spawn(move || {
+                let mut room = BufReader::new(room);
+                for turn in 0..3 {
+                    let (commit, _) = question(&mut room);
+                    if turn == 0 {
+                        crate::testwait::until("group places wait for the room", || held(&far.shared.free).wait.len() == 2);
+                    }
+                    let count = if commit == top { 2 } else { 1 };
+                    let one = serde_json::json!({"code": 0, "ms": 1, "core_ms": 1, "said": "fine"});
+                    let replies: Vec<_> = (0..count).map(|_| one.clone()).collect();
+                    room.get_mut().write_all(format!("{}\n", serde_json::Value::Array(replies)).as_bytes()).unwrap();
+                }
+            });
+            toy.far.run(&asks)
+        });
+        assert!(said.len() == 4 && said.iter().all(|p| p.answer == Answer::Passed && p.runner == "rooms:one"), "{said:?}");
+        assert!(held(&toy.jobs.1).is_empty() && held(&toy.told).is_empty());
+        assert_eq!(held(&toy.far.shared.free).lines.len(), 1);
+    }
+
+    /// Answers a single check as passed.
+    fn pass_one(room: &mut BufReader<TcpStream>) {
+        let one = serde_json::json!([{"code": 0, "ms": 1, "core_ms": 1, "said": "fine"}]);
+        room.get_mut().write_all(format!("{one}\n").as_bytes()).unwrap();
+    }
+
+    /// Runs a `For::Main` check on room "one" that sends early `"red"`, waits for `second_ready`, snapshots `far.at(commit)`, then answers green.
+    fn run_early_red_then_green(toy: &Toy, room1: TcpStream, second_ready: Receiver<()>) -> (Oid, Option<String>) {
+        let [_, types_ask] = toy.asks();
+        let main_ask = Ask { why: For::Main, change: None, ..types_ask };
+        let commit = main_ask.place.commit.clone();
+        let (at_during_tx, at_during_rx) = channel();
+        let said = std::thread::scope(|s| {
+            let far = &toy.far;
+            let commit_ref = &commit;
+            s.spawn(move || {
+                let mut room1 = BufReader::new(room1);
+                assert_eq!(question_hdr(&mut room1).0["early"], true);
+                room1.get_mut().write_all(b"\"red\"\n").unwrap();
+                second_ready.recv_timeout(PATIENCE).expect("second box was asked");
+                let _ = at_during_tx.send(far.at(commit_ref));
+                pass_one(&mut room1);
+            });
+            toy.far.run(std::slice::from_ref(&main_ask))
+        });
+        assert!(said.len() == 1 && said[0].answer == Answer::Passed && said[0].runner == "rooms:one", "{said:?}");
+        (commit, at_during_rx.recv().unwrap())
+    }
+
+    #[test]
+    fn early_red_then_green_stops_second_room_clears_at_and_returns_room() {
+        let mut toy = toy("early_green_room", 0);
+        Arc::get_mut(&mut toy.far).unwrap().conf.silent_ms = u64::MAX;
+        let (room1, room2) = (toy.room_on("one"), toy.room_on("two"));
+        let (second_tx, second_rx) = channel();
+        let ((commit, at_during), room2_eof) = std::thread::scope(|s| {
+            let room2_eof = s.spawn(move || {
+                room2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut room2 = BufReader::new(room2);
+                assert_eq!(question_hdr(&mut room2).0["early"], false);
+                let _ = second_tx.send(());
+                room2.read_line(&mut String::new())
+            });
+            let got = run_early_red_then_green(&toy, room1, second_rx);
+            (got, room2_eof.join().unwrap())
+        });
+        assert_eq!(at_during.as_deref(), Some("on one"), "background second must not overwrite at(commit)");
+        assert_eq!(room2_eof.ok(), Some(0), "second room must be stopped at once when first box ends green");
+        crate::testwait::until("second room line is dropped cleanly", || toy.far.at_once() == Some(1));
+        assert_eq!(held(&toy.far.shared.free).lines.len(), 1, "first room came back");
+        assert!(toy.far.at(&commit).is_none(), "at(commit) must be empty after green");
+        assert!(held(&toy.far.second).is_none(), "second must be cleared after green");
+        assert!(held(&toy.jobs.1).is_empty(), "must not fall back to ordinary jobs when stopped");
+        let _room2_back = toy.room_on("two");
+        assert_eq!(toy.far.at_once(), Some(2));
+        assert_eq!(held(&toy.far.shared.free).lines.len(), 2);
+    }
+
+    #[test]
+    fn early_red_then_green_cancels_second_job_and_keeps_at_empty() {
+        let mut toy = toy("early_green_job", 0);
+        Arc::get_mut(&mut toy.far).unwrap().conf.silent_ms = u64::MAX;
+        let room1 = toy.room_on("one");
+        let ((asked, hear), (end, ends), (called, off)) = (channel(), channel(), channel());
+        *held(&toy.jobs.2) = Some((asked, ends, called));
+        let (commit, at_during) = run_early_red_then_green(&toy, room1, hear);
+        assert_eq!(at_during.as_deref(), Some("on one"), "background second job must not overwrite at(commit)");
+        assert!(toy.far.at(&commit).is_none(), "at(commit) must be empty after green");
+        assert!(held(&toy.far.second).is_none(), "second must be cleared after green");
+        drop(end);
+        assert_eq!(off.recv_timeout(PATIENCE), Ok(true), "second ordinary job must be called off when first box ends green");
+        assert!(toy.far.at(&commit).is_none(), "at(commit) must stay empty after second job exits");
+        assert_eq!(held(&toy.far.shared.free).lines.len(), 1);
+    }
+
+    #[test]
+    fn retry_with_unknown_box_in_not_on_does_not_request_early_red() {
+        let toy = toy("unknown_not_on", 0);
+        let room = toy.room_on("one");
+        let [_, types_ask] = toy.asks();
+        let main_ask = Ask { why: For::Main, change: None, ..types_ask };
+        let early = std::thread::scope(|s| {
+            let early = s.spawn(move || {
+                let mut room = BufReader::new(room);
+                let hdr = question_hdr(&mut room).0;
+                pass_one(&mut room);
+                hdr["early"].as_bool()
+            });
+            let said = toy.far.run_but(std::slice::from_ref(&main_ask), &BTreeSet::from(["fab".to_owned()]));
+            assert!(said.len() == 1 && said[0].answer == Answer::Passed, "{said:?}");
+            early.join().unwrap()
+        });
+        assert_eq!(early, Some(false), "retry with non-empty not_on must never arm early red");
+    }
+}

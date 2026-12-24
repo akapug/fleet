@@ -1,0 +1,262 @@
+
+use crate::backing::PageData;
+use crate::home_work::{ledger_of, task_stage, STAGES};
+use crate::look::{sheet, tab_on};
+use crate::look_supply::{facts, folded, Fact};
+use crate::pages_b2::{arr_field, bopt, fopt, now_epoch, qenc, qv, row_window, same_cli, sopt, sv, val_str};
+use crate::render::{ago_words, esc};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+pub(crate) const TABS: &[(&str, &str)] = &[("now", "Now"), ("byproject", "By project"), ("all", "All tasks"), ("take", "Who can take it")];
+const QUIET_S: f64 = 7.0 * 86_400.0;
+const FIRST_SHOWN: usize = 12;
+const PROJECTS_SHOWN: usize = 10;
+const ROWS_A_PAGE: usize = 15;
+
+pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Value>, work_default: &str) -> String {
+    let doc = data.facts.get("document").and_then(Value::as_object).unwrap_or(&data.facts);
+    // A filter with no tab named is a question about the whole list.
+    let filtered = ["q", "label", "project", "state", "priority", "owner", "quiet", "page"].iter().any(|k| !qv(query, k).is_empty());
+    let on = if qv(query, "tab").is_empty() && filtered { "all" } else { tab_on(TABS, query) };
+    let head = crate::navplan::strip_on("work", crate::navplan::Here { route: "/work", on: Some(on), ..Default::default() }, true);
+    let text = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("");
+    if !matches!(text("state"), "" | "ok") {
+        return format!(r#"<section class="panel" data-view="work">{head}<p class="notice warn">{}: {}</p>{}</section>"#, esc(text("state")), esc(text("why")), same_cli(&["fab task list --all-projects"]));
+    }
+    let rows = ["tasks", "rows"].iter().find_map(|k| doc.get(*k).and_then(Value::as_array)).map_or(&[][..], Vec::as_slice);
+    let body = match on {
+        "byproject" => projects_tab(rows),
+        "all" => all_tab(rows, door, query, work_default),
+        "take" => take_tab(data, query),
+        _ => now_tab(rows, door, work_default),
+    };
+    let notes: String = doc.get("notes").and_then(Value::as_array).into_iter().flatten().map(|n| {
+        let said = val_str(n);
+        format!(r#"<p class="{}">{}</p>"#, if said.contains("UNKNOWN") { "notice warn" } else { "notice" }, esc(&said))
+    }).collect();
+    let gate = doc.get("gate").and_then(Value::as_u64).map_or_else(|| "how many are on fleet's own list did not read".to_owned(), |g| format!("{g} of them on fleet's own list"));
+    let age = doc.get("read_at").and_then(Value::as_f64).map_or_else(|| "read time unknown".into(), |at| format!("read {} ago", ago_words((now_epoch() - at).max(0.0) as i64)));
+    let foot = if data.state == "unknown" {
+        format!(r#"<p class="notice warn">The task list did not read: {}.</p>"#, esc(data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("no reason was given")))
+    } else { format!(
+        r#"<p class="sub">{} open tasks in every project; {gate}; {age}. Closed tasks are not in this list; lanes are on <a href="/lanes">Lanes</a>, lands on <a href="/landed">Landed</a>.</p>"#,
+        rows.len(),
+    ) };
+    format!(r#"<section class="panel" data-view="work">{head}{}{notes}{foot}{}</section>"#, sheet(on, &body), same_cli(&["fab task list --all-projects", "fab task show ID"]))
+}
+
+fn moved(r: &Value) -> Option<f64> { fopt(r, "updated_at") }
+fn owner(r: &Value) -> &str { sv(r, "owner") }
+fn priority(r: &Value) -> &str { match sv(r, "priority") { "" => "none", p => p } }
+fn quiet(r: &Value, now: f64) -> bool { task_stage(r) == "building" && moved(r).is_some_and(|at| now - at > QUIET_S) }
+fn age_words(r: &Value, now: f64) -> String { moved(r).map_or_else(|| "age unknown".into(), |at| format!("{} ago", ago_words((now - at).max(0.0) as i64))) }
+fn stage_word(key: &str) -> &'static str { STAGES.iter().find(|(k, _)| *k == key).map_or("State not read", |(_, word)| *word) }
+
+/// By where it stands (being worked on first, abandoned last), then priority, then the newest move.
+fn order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let at = |r: &Value| { let on = task_stage(r); STAGES.iter().position(|(k, _)| *k == on).unwrap_or(STAGES.len()) };
+    at(a).cmp(&at(b)).then_with(|| priority(a).cmp(priority(b))).then_with(|| moved(b).unwrap_or(0.0).total_cmp(&moved(a).unwrap_or(0.0)))
+}
+
+type Counts = (usize, usize, usize);
+
+fn now_tab(rows: &[Value], door: Option<&str>, work_default: &str) -> String {
+    let now = now_epoch();
+    let count = |f: &dyn Fn(&Value) -> bool| rows.iter().filter(|r| f(r)).count() as u64;
+    let building = |r: &Value| task_stage(r) == "building";
+    let undated = count(&|r| building(r) && moved(r).is_none());
+    let unread = count(&|r| task_stage(r) == "unread");
+    let fact = |label, n, note: String, find: &str, warn| Fact { label, value: Some(n), note, href: format!("/work?tab=all&{find}"), warn };
+    let numbers = facts(&[
+        fact("being worked on", count(&building), if unread > 0 { format!("{unread} more whose state did not read") } else { format!("of {} open", rows.len()) }, "state=building", false),
+        fact("quiet over 7 days", count(&|r| quiet(r, now)), if undated > 0 { format!("of those; {undated} more of unknown age") } else { "of those".into() }, "quiet=1", true),
+        fact("abandoned", count(&|r| task_stage(r) == "abandoned"), "nobody has spoken for them lately".into(), "state=abandoned", true),
+        fact("nobody owns", count(&|r| owner(r).is_empty()), "free to take".into(), "owner=none", false),
+    ]);
+    if rows.is_empty() { return format!(r#"{numbers}<p class="sub">No open task in any project.</p>"#); }
+    // The P0s, then what else is worked on, as far as one screen goes.
+    let (mut urgent, mut others): (Vec<&Value>, Vec<&Value>) = rows.iter().partition(|r| priority(r) == "P0");
+    let p0 = urgent.len();
+    urgent.sort_by(|a, b| order(a, b));
+    others.sort_by(|a, b| order(a, b));
+    urgent.extend(others.into_iter().take(FIRST_SHOWN.saturating_sub(p0)));
+    let lines: String = urgent.iter().take(FIRST_SHOWN).map(|r| task_line(r, door, now, named(rows), work_default)).collect();
+    let more = if p0 > FIRST_SHOWN { format!(r#"<a href="/work?tab=all&amp;priority=P0">{} more P0</a>"#, p0 - FIRST_SHOWN) }
+        else { format!(r#"<a href="/work?tab=all">all {} open tasks</a>"#, rows.len()) };
+    let urgent_html = format!(r#"<h2>Most urgent <small>{p0} P0</small></h2>{}<p class="sub">{more}</p>"#, task_table(&lines, named(rows)));
+    if !named(rows) { return format!("{numbers}{urgent_html}"); }
+    // Beside the tasks where there is room for both; a phone has the tab instead (console_supply.css .aside).
+    let projects = by_project(rows);
+    let first = &projects[..projects.len().min(PROJECTS_SHOWN)];
+    let rest = match projects.len() - first.len() { 0 => String::new(), n => format!(r#"<p class="sub"><a href="/work?tab=byproject">{n} more project{}</a></p>"#, if n == 1 { "" } else { "s" }) };
+    format!(r#"{numbers}<div class="two"><div>{urgent_html}</div><div class="aside"><h2>Projects <small>{}</small></h2>{}{rest}</div></div>"#, projects.len(), projects_table(first))
+}
+
+fn projects_tab(rows: &[Value]) -> String {
+    let projects = by_project(rows);
+    if projects.is_empty() { return r#"<p class="sub">No open task in any project.</p>"#.into(); }
+    format!(r#"<p class="sub">{} project{} with open tasks, those worked on first.</p>{}"#, projects.len(), if projects.len() == 1 { "" } else { "s" }, projects_table(&projects))
+}
+
+/// Every project's open tasks: being worked on, other open, abandoned. The busiest project first.
+fn by_project(rows: &[Value]) -> Vec<(String, Counts)> {
+    let mut by: BTreeMap<String, Counts> = BTreeMap::new();
+    for r in rows {
+        let e = by.entry(ledger_of(r)).or_default();
+        match task_stage(r) { "building" => e.0 += 1, "abandoned" => e.2 += 1, _ => e.1 += 1 }
+    }
+    let mut projects: Vec<(String, Counts)> = by.into_iter().collect();
+    projects.sort_by(|(a, x), (b, y)| (y.0, y.1).cmp(&(x.0, x.1)).then_with(|| a.cmp(b)));
+    projects
+}
+
+fn projects_table(some: &[(String, Counts)]) -> String {
+    let lines: String = some.iter().map(|(p, (doing, other, left))| format!(
+        r#"<tr><td><a href="/work?tab=all&amp;project={}">{}</a></td><td data-l="Working" class="num">{doing}</td><td data-l="Other open" class="num">{other}</td><td data-l="Abandoned" class="num">{left}</td></tr>"#, qenc(p), esc(p),
+    )).collect();
+    format!(r#"<div class="scroll"><table class="cols labelled projects"><thead><tr><th>Project</th><th class="num">Working</th><th class="num">Other open</th><th class="num">Abandoned</th></tr></thead><tbody>{lines}</tbody></table></div>"#)
+}
+
+/// Tasks that name no project need no column of dashes.
+fn named(rows: &[Value]) -> bool { rows.iter().any(|r| !sv(r, "project").is_empty()) }
+
+fn task_table(lines: &str, by_project: bool) -> String {
+    let project = if by_project { "<th>Project</th>" } else { "" };
+    format!(r#"<div class="scroll"><table class="cols labelled line"><thead><tr><th>What</th><th>Who</th>{project}<th>State</th><th>Last touched</th></tr></thead><tbody>{lines}</tbody></table></div>"#)
+}
+
+/// The owner's own forms for a task. A row that carries a verdict or a successor is an older ledger's: it is read-only.
+fn acts(r: &Value, door: Option<&str>) -> String {
+    let id = sv(r, "id");
+    let closed = ["verdict", "successor", "continued_as"].iter().any(|k| sopt(r, k).is_some());
+    if door.is_none() || id.is_empty() || closed { return String::new(); }
+    let mut out = format!(r#" <a href="{}">read or comment</a>"#, esc(&crate::owner_forms::href("task", id)));
+    if !owner(r).is_empty() { out.push_str(&format!(r#" <a href="{}">force move</a>"#, esc(&crate::owner_forms::href("force", id)))); }
+    out
+}
+
+fn task_line(r: &Value, door: Option<&str>, now: f64, by_project: bool, work_default: &str) -> String {
+    let title = format!("{}{}", fleetd_infra::intent::prefix(r, work_default), sv(r, "title"));
+    let project = if by_project { format!(r#"<td data-l="Project">{}</td>"#, esc(&ledger_of(r))) } else { String::new() };
+    let who = match owner(r) { "" => "nobody yet", w => w };
+    let verdict = [sopt(r, "verdict"), sopt(r, "successor").or_else(|| sopt(r, "continued_as"))].into_iter().flatten().collect::<Vec<_>>().join(", now ");
+    let verdict = if verdict.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(&verdict)) };
+    format!(
+        r#"<tr><td class="cut" title="{}"><code>{}</code>{} {}{verdict}</td><td data-l="Who">{}</td>{project}<td data-l="State">{}</td><td data-l="Last touched">{}</td></tr>"#,
+        esc(&title), esc(sv(r, "id")), acts(r, door), esc(&title), esc(who), stage_word(task_stage(r)), esc(&age_words(r, now)),
+    )
+}
+
+fn all_tab(rows: &[Value], door: Option<&str>, query: &Map<String, Value>, work_default: &str) -> String {
+    let now = now_epoch();
+    let (q, label, project, state, prio) = (qv(query, "q"), qv(query, "label"), qv(query, "project"), qv(query, "state"), qv(query, "priority"));
+    let (unowned, only_quiet) = (qv(query, "owner") == "none", qv(query, "quiet") == "1");
+    let needle = q.to_lowercase();
+    let labels = |r: &Value| -> Vec<String> { arr_field(r, "labels").iter().filter_map(Value::as_str).map(str::to_owned).collect() };
+    let mut shown: Vec<&Value> = rows.iter().filter(|r| {
+        (needle.is_empty() || sv(r, "title").to_lowercase().contains(&needle) || sv(r, "id").to_lowercase().contains(&needle))
+            && (label.is_empty() || labels(r).iter().any(|l| l == label))
+            && (project.is_empty() || ledger_of(r) == project)
+            && (state.is_empty() || task_stage(r) == state)
+            && (prio.is_empty() || priority(r) == prio)
+            && (!unowned || owner(r).is_empty())
+            && (!only_quiet || quiet(r, now))
+    }).collect();
+    shown.sort_by(|a, b| order(a, b));
+
+    // Every choice names how many open tasks it holds, so none leads to an empty list by itself.
+    let tally = |f: &dyn Fn(&Value) -> Vec<String>| {
+        let mut m: BTreeMap<String, usize> = BTreeMap::new();
+        for k in rows.iter().flat_map(f) { *m.entry(k).or_default() += 1; }
+        m
+    };
+    let pick = |name: &str, all: &str, on: &str, counts: BTreeMap<String, usize>| {
+        let options: String = counts.iter().map(|(k, n)| {
+            let word = if name == "state" { stage_word(k) } else { k };
+            format!(r#"<option value="{}"{}>{} ({n})</option>"#, esc(k), if k == on { " selected" } else { "" }, esc(word))
+        }).collect();
+        format!(r#"<select name="{name}" aria-label="{all}"><option value="">{all}</option>{options}</select>"#)
+    };
+    let kept = [(unowned, r#"<input type="hidden" name="owner" value="none">"#), (only_quiet, r#"<input type="hidden" name="quiet" value="1">"#)].iter().filter(|(on, _)| *on).map(|(_, h)| *h).collect::<String>();
+    let form = format!(
+        r#"<form class="find pick"><input type="hidden" name="tab" value="all">{kept}<input name="q" value="{}" placeholder="Find a task" aria-label="Find a task">{}{}{}{}<button>Show</button></form>"#,
+        esc(q), pick("project", "every project", project, tally(&|r| vec![ledger_of(r)])), pick("state", "any state", state, tally(&|r| vec![task_stage(r).to_owned()])),
+        pick("priority", "any priority", prio, tally(&|r| vec![priority(r).to_owned()])), pick("label", "any label", label, tally(&labels)),
+    );
+    let filtered = unowned || only_quiet || [q, label, project, state, prio].iter().any(|w| !w.is_empty());
+    let says: String = [(unowned, ", nobody owns them"), (only_quiet, ", being worked on but not touched for 7 days")].iter().filter(|(on, _)| *on).map(|(_, w)| *w).collect();
+    let count = format!(r#"<p class="sub">{} of {} open tasks{says}{}.</p>"#, shown.len(), rows.len(), if filtered { r#"; <a href="/work?tab=all">show them all</a>"# } else { "" });
+    if shown.is_empty() { return format!(r#"{form}{count}<p class="sub">No open task matches.</p>"#); }
+    let (page, nav) = row_window(&shown, query, "page", "/work", ROWS_A_PAGE);
+    let lines: String = page.iter().map(|r| task_line(r, door, now, named(rows), work_default)).collect();
+    format!("{form}{count}{}{nav}", task_table(&lines, named(rows)))
+}
+
+/// Which seat could start each task (the page /plan drew): the live board's free lanes in the task's project.
+fn take_tab(data: &PageData, query: &Map<String, Value>) -> String {
+    let plan = data.facts.get("plan").unwrap_or(&Value::Null);
+    if !plan.is_object() || sopt(plan, "state").is_some_and(|s| s != "ok") {
+        return format!(r#"<p class="notice warn">Who can take a task did not read: {}.</p>"#, esc(sopt(plan, "why").unwrap_or("no reason was given")));
+    }
+    // What someone already works on, or left behind, is not waiting for a seat.
+    let mut items: Vec<&Value> = arr_field(plan, "items").iter().filter(|r| !matches!(task_stage(r), "building" | "abandoned")).collect();
+    if items.is_empty() { return r#"<p class="sub">No task is waiting to start.</p>"#.into(); }
+    let ready = |r: &Value| !arr_field(r, "now").is_empty();
+    items.sort_by_key(|r| !ready(r));
+    let can = items.iter().filter(|r| ready(r)).count();
+    let lanes_read = plan.pointer("/resources/state").and_then(Value::as_str) == Some("ok");
+    let lead = if lanes_read { format!(r#"<p class="lead"><b>{can}</b> of {} waiting tasks have a seat with a free lane in their own project now.</p>"#, items.len()) }
+        else { format!(r#"<p class="notice warn">The free lanes did not read: {}.</p>"#, esc(plan.pointer("/resources/why").and_then(Value::as_str).unwrap_or("no reason was given"))) };
+    // A reason every task shares is said once, not in every row.
+    let shared = items.first().and_then(|r| sopt(r, "why")).filter(|why| items.len() > 1 && items.iter().all(|r| sopt(r, "why") == Some(*why)));
+    let lead = shared.map_or_else(|| lead.clone(), |why| format!(r#"{lead}<p class="sub">Every one: {}</p>"#, esc(why)));
+    let names = |r: &Value, key: &str| if lanes_read { plan_seats(r.get(key), key == "later") } else { "not read".to_owned() };
+    let later = |r: &Value| match arr_field(r, "later").len() { 0 => names(r, "later"), n => folded(&format!("{n} seat{}", if n == 1 { "" } else { "s" }), &names(r, "later")) };
+    let (page, nav) = row_window(&items, query, "page", "/work", ROWS_A_PAGE);
+    let lines: String = page.iter().map(|r| format!(
+        r#"<tr><td class="cut" title="{}"><code>{}</code> {}</td><td data-l="Project">{}</td><td data-l="Can start now" class="seats">{}</td><td data-l="Later">{}</td></tr>"#,
+        esc(sv(r, "title")), esc(sv(r, "id")), esc(sv(r, "title")), esc(match sv(r, "project") { "" => "none named", p => p }), names(r, "now"), later(r),
+    )).collect();
+    format!(r#"{lead}<div class="scroll"><table class="cols labelled take"><thead><tr><th>What</th><th>Project</th><th>Can start now</th><th>Later</th></tr></thead><tbody>{lines}</tbody></table></div>{nav}"#)
+}
+
+fn plan_seats(v: Option<&Value>, later: bool) -> String {
+    let Some(arr) = v.and_then(Value::as_array) else { return "UNKNOWN".into() };
+    if arr.is_empty() { return "none".into(); }
+    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+    for r in arr {
+        let d = if later { sopt(r, "until").unwrap_or("").to_owned() } else { format!("{}{}", if bopt(r, "wake") { "once woken; " } else { "" }, sopt(r, "why").unwrap_or("")) };
+        let seat = sopt(r, "seat").unwrap_or("");
+        match groups.iter_mut().find(|(g, _)| *g == d) {
+            Some((_, seats)) => seats.push(seat),
+            None => groups.push((d, vec![seat])),
+        }
+    }
+    groups.iter().map(|(d, seats)| {
+        let names = seats.iter().map(|w| esc(w)).collect::<Vec<_>>().join(" ");
+        format!("{names} <small>{}</small>", esc(d))
+    }).collect::<Vec<_>>().join("<br>")
+}
+
+#[cfg(test)]
+mod plan_seat_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// /plan was 68,922 bytes against a 65,536 bar and one Later cell was 840: the same reason spelled out for seat
+    /// after seat (10 of 14 lines said asleep (once woken)). Seats sharing one reason now share one line: the reason
+    /// once, then their names.
+    #[test]
+    fn seats_sharing_one_reason_are_named_once_under_it() {
+        let v = json!([
+            {"seat": "a", "until": "asleep (once woken)"},
+            {"seat": "b", "until": "asleep (once woken)"},
+            {"seat": "c", "until": "0 free lanes now"},
+        ]);
+        let html = plan_seats(Some(&v), true);
+        assert_eq!(html.matches("asleep (once woken)").count(), 1, "{html}");
+        assert!(html.contains("a b <small>asleep (once woken)</small>"), "{html}");
+        assert!(html.contains("c <small>0 free lanes now</small>"), "{html}");
+    }
+}

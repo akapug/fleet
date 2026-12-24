@@ -2,19 +2,16 @@
 //! Live walks are bound by `fleetd-front` (`LiveWalk`); without a walk, records stay as read.
 
 use fleetd_seats::census::Census;
-use fleetd_seats::gather::{Boot, ChatReads, Gatherer, Instruments, LivePanes, Panes};
+use fleetd_seats::gather::{LivePanes, Panes};
 use fleetd_seats::host::Settings as SeatSettings;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-use std::thread;
 
 use std::time::{Duration, Instant};
 
-const WALK_WORKERS: usize = 4;
 /// Maximum completed walk snapshots held in [`WALK_CACHE`].
 const WALK_CACHE_MAX_ENTRIES: usize = 8;
 /// Short reuse window for live `/proc` completed walks (`LiveWalk::cache_ttl`).
@@ -90,14 +87,6 @@ pub trait SeatWalk: Send + Sync {
     fn old_orca_daemon_seats(&self, _records: &[(String, Map<String, Value>)], _now: f64) -> Option<Value> { None }
 }
 
-/// One open gatherer's verdict for each record.
-pub fn states_of(gatherer: &Gatherer<'_>, records: &[(String, Map<String, Value>)]) -> Vec<(String, String)> {
-    records.iter().map(|(seat, record)| {
-        let v = gatherer.gather(seat, &Ok(Some(Value::Object(record.clone())))).verdict;
-        (v.state.to_owned(), v.reason)
-    }).collect()
-}
-
 #[derive(Clone)]
 pub struct LiveWalk {
     pub global_dir: PathBuf,
@@ -124,56 +113,15 @@ impl SeatWalk for LiveWalk {
 
     fn walk(&self, records: &[(String, Map<String, Value>)]) -> WalkResult {
         let global_dir = self.global_dir.as_path();
-        let vendored = records.iter().flat_map(|(_, rec)| fleetd_seats::census::vendor_names(rec)).collect();
-        let options = fleetd_seats::census::WalkOptions { vendored, state_dir: Some(self.state_root.clone()), global_dir: Some(global_dir.to_path_buf()), ..Default::default() };
-        let census = if self.proc_root == Path::new("/proc") {
-            fleetd_seats::census_cache::walk_cached_proc(&options)
-        } else {
-            fleetd_seats::census::walk(&fleetd_seats::census::RealProc { root: self.proc_root.clone() }, &options)
-        };
-        // A seat renamed while it runs keeps its former name in its environ: file its process under its current name, the
-        // one way every duty census reader does (SeatsDuty::by_current_names), or the renamed seat reads gone here.
-        let census = fleetd_seats::SeatsDuty::new(global_dir, &self.state_root, Some(self.chat_dir.clone())).by_current_names(census);
+        // The states are `fleet seat list`'s, by the duty's one reader over its one census (a seat renamed while it runs
+        // is filed under its current name there, SeatsDuty::by_current_names). This page holds no rule of its own.
+        let (states, census) = fleetd_seats::SeatsDuty::new(global_dir, &self.state_root, Some(self.chat_dir.clone()))
+            .with_fact_settings(self.settings.clone())
+            .record_states(&self.proc_root, records);
+        let states = states.into_iter().map(|(state, reason)| (state.to_owned(), reason)).collect();
         // Proven live waiters only; unproven waiters stay on `census.waiters_unproven` so they read yellow, never green.
         let waiters = census.waiters.clone();
-        let (panes, stat, boot, chat) = (
-            LivePanes::new(&*self.settings),
-            fleetd_seats::lifecycle::RealStat::at(&self.proc_root),
-            Boot::read(&self.proc_root),
-            ChatFacts::new(&self.chat_dir, global_dir),
-        );
-        let pane_count = panes.panes(None).map(|list| list.len() as u64);
-        let make = || Gatherer::new(Instruments {
-            global_dir, settings: &*self.settings, chat: &chat, census: Ok(&census),
-            panes: &panes, stat: &stat, boot: &boot, now: fleetd_seats::record::now_epoch(),
-        });
-        let states = if records.len() < WALK_WORKERS {
-            states_of(&make(), records)
-        } else {
-            let next = AtomicUsize::new(0);
-            let slots: Mutex<Vec<Option<(String, String)>>> = Mutex::new(vec![None; records.len()]);
-            thread::scope(|scope| {
-                let mut hs = Vec::with_capacity(WALK_WORKERS);
-                for _ in 0..WALK_WORKERS {
-                    let run = || {
-                        let g = make();
-                        loop {
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            if idx >= records.len() { break; }
-                            let (seat, record) = &records[idx];
-                            let v = g.gather(seat, &Ok(Some(Value::Object(record.clone())))).verdict;
-                            slots.lock().unwrap_or_else(PoisonError::into_inner)[idx] = Some((v.state.to_owned(), v.reason));
-                        }
-                    };
-                    if let Ok(h) = thread::Builder::new().name("fleetd-seat-walk".into()).spawn_scoped(scope, run) { hs.push(h); } else { run(); }
-                }
-                for h in hs { let _ = h.join(); }
-            });
-            slots.into_inner().unwrap_or_else(PoisonError::into_inner)
-                .into_iter()
-                .map(|s| s.unwrap_or_else(|| ("Unknown".to_owned(), "seat walk worker did not finish".to_owned())))
-                .collect()
-        };
+        let pane_count = LivePanes::new(&*self.settings).panes(None).map(|list| list.len() as u64);
         let vendor_words = self.settings.get(fleetd_seats::home::VENDOR_SKILLS_KEY).ok()
             .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
             .unwrap_or_default();
@@ -290,18 +238,14 @@ fn read_orca_cached(look: &fleetd_seats::versionlag::OrcaLook<'_>, now: f64) -> 
         })
         .collect();
     if let Ok(mut held) = orca_versions_cache().lock() {
-        held.retain(|e| e.key != key);
-        while held.len() >= ORCA_CACHE_MAX_ENTRIES {
-            held.remove(0);
-        }
-        held.push(CachedOrca {
+        fleetd_infra::filecache::hold_newest(&mut held, ORCA_CACHE_MAX_ENTRIES, CachedOrca {
             key,
             at: now,
             runtime_stamp: rt_stamp,
             tag_stamp,
             part_pids,
             reading: reading.clone(),
-        });
+        }, |a, b| a.key == b.key);
     }
     reading
 }
@@ -378,43 +322,6 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         true
-    }
-}
-
-pub struct ChatFacts {
-    store: fleetd_chat::store::ChatStore,
-    roster_cache: OnceLock<Result<Map<String, Value>, String>>,
-}
-
-impl ChatFacts {
-    pub fn new(chat_dir: &Path, global_dir: &Path) -> Self {
-        Self { store: fleetd_chat::store::ChatStore::new(chat_dir, global_dir), roster_cache: OnceLock::new() }
-    }
-}
-
-impl ChatReads for ChatFacts {
-    fn roster(&self) -> Result<Map<String, Value>, String> {
-        self.roster_cache
-            .get_or_init(|| match fleetd_chat::roster::roster_checked(&self.store) {
-                (rows, false) => Ok(rows),
-                (_, true) => Err(format!("the chat roster in {} would not read", self.store.chat_dir.display())),
-            })
-            .clone()
-    }
-
-    fn last_seen(&self, seat: &str, row: &Map<String, Value>) -> Result<Option<f64>, String> {
-        let key = fleetd_chat::store::seat_key(seat);
-        let mut best: Option<f64> = None;
-        for beat in [self.store.state_path("seen", &format!(".seen.{key}")), self.store.chat_dir.join(format!(".seen.{key}"))] {
-            let at = match std::fs::metadata(&beat).and_then(|m| m.modified()) {
-                Ok(at) => at,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("presence beat {} would not stat: {e}", beat.display())),
-            };
-            let at = at.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-            best = Some(best.map_or(at, |b| b.max(at)));
-        }
-        Ok(best.or_else(|| row.get("last_seen").and_then(crate::roster::epoch_secs)))
     }
 }
 
@@ -559,17 +466,13 @@ fn coalesced_walk_at(
         if let Some((dir_stamp, digest)) = cache_meta {
             if orca_file_stamp(Some(&seats_dir)) == dir_stamp {
                 let mut held = walk_cache().lock().unwrap_or_else(PoisonError::into_inner);
-                held.retain(|e| e.key != key);
-                while held.len() >= WALK_CACHE_MAX_ENTRIES {
-                    held.remove(0);
-                }
-                held.push(CachedWalk {
+                fleetd_infra::filecache::hold_newest(&mut held, WALK_CACHE_MAX_ENTRIES, CachedWalk {
                     key: key.clone(),
                     at: now,
                     seats_dir_stamp: dir_stamp,
                     records_digest: digest,
                     result: res.clone(),
-                });
+                }, |a, b| a.key == b.key);
             }
         }
         guard.publish(Some(res.clone()));
@@ -581,7 +484,7 @@ fn coalesced_walk_at(
 mod assistant_on_path_tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt as _};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 

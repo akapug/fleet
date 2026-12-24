@@ -16,13 +16,20 @@
 //! `E0277`, `E0063`, `E0433`, or uncoded syntax/type errors) whose primary span is in an edited file, and only those
 //! reach the agent through the same findings log and note. Warnings, notes, help and spanless summaries stay out. A run
 //! with no parsed diagnostics and a non-zero exit (broken/missing toolchain or external failure) is "not checked":
-//! silent, counted `clippy_unchecked`.
+//! silent, counted `clippy_unchecked`. The command names the tree it is about to judge (`edit-check tree ID`) and stops
+//! there when `{judged}` holds it: the answer that tree got is given again, counted `clippy_cache_hit`, no job sent. An
+//! edit that lands before a run has read the checkout is in that run already, and its follow-up asked for the same bytes
+//! again (12-22: 35 of 49 follow-up jobs in 3.6 h). An edit committed before its run began leaves no patch: HEAD is asked,
+//! in the background class (12-23: 1,446 of 5,368 runs in a day had ended there, "the --patch is empty").
+//!
+//! A run that exits 101 with every error outside the edited crate's folder settled nothing for that crate
+//! (`clippy_elsewhere`); a row of runs that settle nothing is the incident `edit-clippy-blind`.
 //!
 //! Counting: `.state/editcheck.json` keeps per-seat `ran`/`reported`/`unchecked`/`skipped`; the seat-tools mix
 //! gains a fifth bucket column `auto` (fleetd_seats::toolmix `note_check`) so fleet's own runs never read as the
 //! seat's pa calls. Old four-column rows still read (auto reads 0). Everything is fail-open.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -77,6 +84,13 @@ const NOTE_MAX: usize = 20;
 const CLIPPY_QUEUE_CAP: usize = 16;
 /// Bounded map of per-checkout Clippy slots (evicts idle slots past this cap).
 const CLIPPY_SLOTS_CAP: usize = 256;
+/// Clippy's answers kept by the tree they judged, all checkouts together, and how many of one crate's a run is told of.
+const CLIPPY_ANSWERS_CAP: usize = 64;
+const CLIPPY_ANSWERS_TOLD: usize = 8;
+/// An answer of more diagnostics than this is not kept.
+const CLIPPY_ANSWER_DIAGS_MAX: usize = 200;
+/// The line on which the Clippy command names the tree it judges.
+const CLIPPY_TREE_LINE: &str = "edit-check tree ";
 /// The most parent hops from an edited file to its crate's Cargo.toml and its checkout's `.git`.
 const CLIPPY_ROOT_MAX_DEPTH: usize = 16;
 
@@ -85,6 +99,7 @@ static CONTENT_CACHE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 static CONTENT_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static CLIPPY_CONTENT_CACHE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 static CLIPPY_CONTENT_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static CLIPPY_ANSWERS: AtomicUsize = AtomicUsize::new(0);
 
 type ContentKey = (String, PathBuf, String);
 type Finding = (String, u64, String);
@@ -204,6 +219,13 @@ fn editcheck_cache_census() -> Vec<fleetd_infra::heap::Reading> {
         .bound_bytes(CONTENT_CACHE_MAX_BYTES as u64)
         .entries(CLIPPY_CONTENT_CACHE_ENTRIES.load(Ordering::Relaxed))
         .bytes(CLIPPY_CONTENT_CACHE_BYTES.load(Ordering::Relaxed) as u64),
+        Reading::new(
+            "hooks.editcheck.clippy_answers",
+            "editcheck.rs:WorkerState::clippy_answers",
+            "newest Clippy answers keyed by (command, crate manifest, git tree)",
+        )
+        .bound(CLIPPY_ANSWERS_CAP)
+        .entries(CLIPPY_ANSWERS.load(Ordering::Relaxed)),
     ]
 }
 
@@ -374,7 +396,7 @@ enum Msg {
         clippy_key: String,
         files: Vec<(PathBuf, SystemTime, u64)>,
         clean_hashes: Vec<(PathBuf, String)>,
-        unchecked: bool,
+        end: ClippyEnd,
         snap: Box<Snap>,
     },
 }
@@ -428,6 +450,8 @@ struct WorkerState {
     clippy_checked: HashMap<PathBuf, (SystemTime, u64)>,
     /// Bounded LRU of `(clippy_key, path, sha256)` clean Clippy verdicts so unchanged clean `.rs` files skip Clippy.
     clippy_content_checked: ContentCache<()>,
+    /// The newest answers by the tree they judged, oldest first.
+    clippy_answers: VecDeque<Arc<ClippyAnswer>>,
     tx: Sender<Msg>,
 }
 
@@ -436,6 +460,25 @@ struct ClippySlot {
     running: bool,
     /// Keyed by the crate's manifest: edits to one crate while a run goes on coalesce into one follow-up run.
     queued: BTreeMap<PathBuf, ClippyJob>,
+}
+
+/// What Clippy said of one crate at one git tree: the same bytes under the same command have one answer.
+struct ClippyAnswer {
+    clippy_key: String,
+    /// The crate's Cargo.toml, absolute, so another checkout's answer is never taken.
+    manifest: PathBuf,
+    tree: String,
+    diags: Vec<Finding>,
+    /// The run succeeded: a file it does not name is clean.
+    ok: bool,
+}
+
+/// How a Clippy request ended.
+enum ClippyEnd {
+    Unchecked,
+    /// Answered by an earlier run of the same tree; nothing was run.
+    Again,
+    Ran(Option<ClippyAnswer>),
 }
 
 /// One Clippy run: a crate of one checkout, and the edited files whose lints it reports.
@@ -460,6 +503,7 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
         clippy: HashMap::new(),
         clippy_checked: HashMap::new(),
         clippy_content_checked: ContentCache::new(CHECKED_CACHE_CAP, CONTENT_CACHE_MAX_BYTES),
+        clippy_answers: VecDeque::new(),
         tx,
     };
     loop {
@@ -471,7 +515,7 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
             .map(|(k, _)| k.clone())
             .collect();
         for key in due {
-            fire(&mut state, &key);
+            fleetd_infra::dutyio::fold("editcheck", || fire(&mut state, &key));
         }
         let wait = state
             .pending
@@ -519,8 +563,8 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
                     state.checked.insert((command, path), (mtime, len));
                 }
             }
-            Ok(Msg::ClippyDone { root, clippy_key, files, clean_hashes, unchecked, snap }) => {
-                if !unchecked {
+            Ok(Msg::ClippyDone { root, clippy_key, files, clean_hashes, end, snap }) => {
+                if !matches!(end, ClippyEnd::Unchecked) {
                     if state.clippy_checked.len() >= CHECKED_CACHE_CAP {
                         state.clippy_checked.clear();
                     }
@@ -536,7 +580,15 @@ fn run(rx: Receiver<Msg>, tx: Sender<Msg>) {
                 if let Some(slot) = state.clippy.get_mut(&root) {
                     slot.running = false;
                 }
-                bump(&snap, "clippy_ran");
+                let counted = if matches!(end, ClippyEnd::Again) { "clippy_cache_hit" } else { "clippy_ran" };
+                if let ClippyEnd::Ran(Some(answer)) = end {
+                    if state.clippy_answers.len() >= CLIPPY_ANSWERS_CAP {
+                        state.clippy_answers.pop_front();
+                    }
+                    state.clippy_answers.push_back(Arc::new(answer));
+                    CLIPPY_ANSWERS.store(state.clippy_answers.len(), Ordering::Relaxed);
+                }
+                bump(&snap, counted);
                 clippy_start_next(&mut state, &root);
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -618,7 +670,7 @@ fn fire(state: &mut WorkerState, key: &Key) {
     let run_tx = state.tx.clone();
     let path2 = path.clone();
     match std::thread::Builder::new().name("editcheck-run".into()).spawn(move || {
-        run_check(&run_snap, &path2, mtime, len, root, &run_tx);
+        fleetd_infra::dutyio::fold("editcheck-run", || run_check(&run_snap, &path2, mtime, len, root, &run_tx));
         run_gate.release();
     }) {
         Ok(_) => {}
@@ -853,11 +905,22 @@ fn clippy_start_next(state: &mut WorkerState, root: &Path) {
         let tx = state.tx.clone();
         let root2 = root.to_path_buf();
         let clippy_key = job.snap.knobs.clippy.as_ref().map(clippy_cache_key).unwrap_or_default();
+        let manifest = job.root.join(&job.manifest);
+        let judged: Vec<Arc<ClippyAnswer>> = state
+            .clippy_answers
+            .iter()
+            .rev()
+            .filter(|a| a.manifest == manifest && a.clippy_key == clippy_key)
+            .take(CLIPPY_ANSWERS_TOLD)
+            .cloned()
+            .collect();
         let spawned = std::thread::Builder::new().name("editcheck-clippy".into()).spawn(move || {
+            fleetd_infra::dutyio::fold("editcheck-clippy", || {
             let files: Vec<(PathBuf, SystemTime, u64)> = job.files.iter().map(|(p, (m, l, _, _))| (p.clone(), *m, *l)).collect();
             let mut clean_hashes = Vec::new();
-            let unchecked = run_clippy(&job, &mut clean_hashes);
-            let _ = tx.send(Msg::ClippyDone { root: root2, clippy_key, files, clean_hashes, unchecked, snap: Box::new(job.snap) });
+            let end = run_clippy(&job, &clippy_key, manifest, &judged, &mut clean_hashes);
+            let _ = tx.send(Msg::ClippyDone { root: root2, clippy_key, files, clean_hashes, end, snap: Box::new(job.snap) });
+            });
         });
         if spawned.is_err() {
             if let Some(slot) = state.clippy.get_mut(root) {
@@ -873,20 +936,38 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// The Clippy run: `edit_check.clippy_command` with `{root}` `{manifest}` `{crate}` `{timeout}` `{args}` expanded (each
-/// value shell-quoted), `sh -c` in the checkout root under the asker's environment, bound by
+/// `edit_check.clippy_timeout_s`'s margin for the shipped `timeout -k 20 {cancel_after}` wrapper: the fab call ends
+/// this many seconds before the hook's own bound kills the whole process group, so `--cancel-on-exit` cancels the job
+/// and none waits for nobody. The floor keeps the wrapper off `timeout 0`, which would disable the bound.
+const CLIPPY_CANCEL_MARGIN_S: u64 = 30;
+const CLIPPY_CANCEL_FLOOR_S: u64 = 1;
+
+/// The Clippy run: `edit_check.clippy_command` with `{root}` `{manifest}` `{crate}` `{timeout}` `{cancel_after}`
+/// `{judged}` `{args}` expanded (each value shell-quoted), `sh -c` in the checkout root under the asker's environment, bound by
 /// `edit_check.clippy_timeout_s`. Its error diagnostics (denied lints and compiler errors) in the job's edited files
-/// become findings in each file's session. Returns whether the run was "not checked" (a non-zero exit with no parsed
-/// diagnostic at all).
-fn run_clippy(job: &ClippyJob, clean_hashes: &mut Vec<(PathBuf, String)>) -> bool {
-    let Some(knobs) = job.snap.knobs.clippy.as_ref() else { return true };
+/// become findings in each file's session. `{cancel_after}` is the bound minus 30 s (floor 1): the shipped command wraps its
+/// `fab test` in `timeout -k 20 {cancel_after}` so the client cancels the job before the bound kills the whole
+/// process group. `Unchecked` is an exit other than 0 and 101 (Cargo's own verdicts), or
+/// a 101 with no parsed diagnostic at all. A tree the command names and `judged` holds is answered by the run that judged it.
+fn run_clippy(
+    job: &ClippyJob,
+    clippy_key: &str,
+    manifest: PathBuf,
+    judged: &[Arc<ClippyAnswer>],
+    clean_hashes: &mut Vec<(PathBuf, String)>,
+) -> ClippyEnd {
+    let Some(knobs) = job.snap.knobs.clippy.as_ref() else { return ClippyEnd::Unchecked };
     let args = knobs.args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
+    let bound_s = knobs.timeout.as_secs().max(1);
+    let cancel_after_s = bound_s.saturating_sub(CLIPPY_CANCEL_MARGIN_S).max(CLIPPY_CANCEL_FLOOR_S);
     let cmd = knobs
         .command
         .replace("{root}", &sh_quote(&job.root.to_string_lossy()))
         .replace("{manifest}", &sh_quote(&job.manifest.to_string_lossy()))
         .replace("{crate}", &sh_quote(&job.krate))
-        .replace("{timeout}", &knobs.timeout.as_secs().max(1).to_string())
+        .replace("{timeout}", &bound_s.to_string())
+        .replace("{cancel_after}", &cancel_after_s.to_string())
+        .replace("{judged}", &sh_quote(&judged.iter().map(|a| a.tree.as_str()).collect::<Vec<_>>().join(" ")))
         .replace("{args}", &args);
     let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = job
         .snap
@@ -905,31 +986,60 @@ fn run_clippy(job: &ClippyJob, clean_hashes: &mut Vec<(PathBuf, String)>) -> boo
         cap: EDITCHECK_OUTPUT_CAP,
         policy: job.snap.knobs.check_slice_policy,
     };
-    let ran = fleetd_infra::child::capped_in_slice(std::ffi::OsStr::new("sh"), &args, &opts);
-    let Ok(ran) = ran else {
-        bump(&job.snap, "clippy_unchecked");
-        return true;
+    let ran = match fleetd_infra::child::capped_in_slice(std::ffi::OsStr::new("sh"), &args, &opts) {
+        Ok(ran) => ran,
+        Err(e) => {
+            note_clippy(&job.snap, false, || format!("the command did not run: {e:?}"));
+            bump(&job.snap, "clippy_unchecked");
+            return ClippyEnd::Unchecked;
+        }
     };
     let mut text = ran.out_text();
     text.push('\n');
     text.push_str(&ran.err_text());
-    let diags = parse_clippy(&text);
-    if diags.is_empty() && ran.code() != Some(0) {
+    let tree = text
+        .lines()
+        .find_map(|l| l.strip_prefix(CLIPPY_TREE_LINE))
+        .map(str::trim)
+        .filter(|t| t.len() >= 40 && t.bytes().all(|b| b.is_ascii_hexdigit()));
+    let again = tree.and_then(|t| judged.iter().find(|a| a.tree == t));
+    let (diags, ok) = match again {
+        Some(a) => (a.diags.clone(), a.ok),
+        None => (parse_clippy(&text), ran.ok()),
+    };
+    // Did this run settle anything for the crate: clean, or an error inside its folder. A cancelled job (130: a newer
+    // push of the same question took its place) is no run at all.
+    let crate_dir = manifest.parent().unwrap_or(&job.root);
+    let inside = diags.iter().any(|(file, _, _)| in_crate(file, &job.root, crate_dir));
+    let settled = ok || inside;
+    if settled || (again.is_none() && ran.code() != Some(130)) {
+        note_clippy(&job.snap, settled, || match diags.first() {
+            Some((file, line, msg)) => format!("{file}:{line}: {msg}"),
+            None => {
+                let said = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('{') && !l.starts_with(CLIPPY_TREE_LINE));
+                format!("exit {:?}: {}", ran.code(), said.unwrap_or("no output"))
+            }
+        });
+    }
+    if again.is_none() && !settled && !diags.is_empty() && ran.code() == Some(101) {
+        bump(&job.snap, "clippy_elsewhere");
+    }
+    if again.is_none() && diags.is_empty() && ran.code() != Some(0) {
         bump(&job.snap, "clippy_unchecked");
-        return true;
+        return ClippyEnd::Unchecked;
     }
     let mut by_session: BTreeMap<&Path, Vec<(String, u64, String)>> = BTreeMap::new();
     for (path, (mtime, len, sd, sha256)) in &job.files {
         let mut matched_diag = false;
         for (file, line, msg) in &diags {
-            if path.ends_with(file) {
+            if names_file(file, path, &job.root) {
                 matched_diag = true;
                 by_session.entry(sd.as_path()).or_default().push((path.to_string_lossy().into_owned(), *line, msg.clone()));
             }
         }
         // A failed dependency can emit diagnostics before Cargo even starts this crate.
         // Report any matching diagnostics, but only a successful run proves absence.
-        if ran.ok() && !matched_diag {
+        if ok && !matched_diag {
             if let Some(hash) = sha256.as_ref().filter(|_| file_matches_meta(path, *mtime, *len)) {
                 clean_hashes.push((path.clone(), hash.clone()));
             }
@@ -942,15 +1052,55 @@ fn run_clippy(job: &ClippyJob, clean_hashes: &mut Vec<(PathBuf, String)>) -> boo
         bump(&job.snap, "clippy_reported");
         let _ = fleetd_seats::toolmix::note_check(&job.snap.global_dir, &job.snap.mix, &job.snap.seat, now_epoch());
     }
-    false
+    if again.is_some() {
+        return ClippyEnd::Again;
+    }
+    // Cut short after its first diagnostic, by its time limit say: it answers for no other file.
+    if !matches!(ran.code(), Some(0 | 101)) {
+        bump(&job.snap, "clippy_unchecked");
+        return ClippyEnd::Unchecked;
+    }
+    ClippyEnd::Ran(tree.filter(|_| diags.len() <= CLIPPY_ANSWER_DIAGS_MAX).map(|t| ClippyAnswer {
+        clippy_key: clippy_key.to_string(),
+        manifest,
+        tree: t.to_string(),
+        diags,
+        ok,
+    }))
+}
+
+/// Does a compiler's `file` name the edited `path` of the checkout at `root`? Cargo names a file relative to its workspace.
+/// A module that a test target's generated list includes is named by its absolute path on the node that compiled it
+/// (`/tmp/fab-sccache/src/rust/crates/x/tests/y.rs`), which ends with the path inside the checkout.
+fn names_file(file: &str, path: &Path, root: &Path) -> bool {
+    let file = Path::new(file);
+    path.ends_with(file) || (file.is_absolute() && path.strip_prefix(root).is_ok_and(|inside| file.ends_with(inside)))
+}
+
+/// Is a compiler's `file` inside `crate_dir` of the checkout at `root`? Cargo names it relative to the crate's
+/// workspace (some folder from the crate up to the root), or absolutely on the node that compiled it.
+fn in_crate(file: &str, root: &Path, crate_dir: &Path) -> bool {
+    let file = Path::new(file);
+    let is_ours = |p: PathBuf| p.starts_with(crate_dir) && p.is_file();
+    if file.is_absolute() {
+        let mut parts = file.components();
+        while parts.next().is_some() {
+            let rest = parts.as_path();
+            if rest.is_relative() && !rest.as_os_str().is_empty() && is_ours(root.join(rest)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    crate_dir.ancestors().take_while(|a| a.starts_with(root)).any(|a| is_ours(a.join(file)))
 }
 
 /// Error diagnostics out of Cargo's `--message-format=json` lines: each `compiler-message` at error level (both denied
 /// lints like `clippy::clone_on_copy` / `unused_variables` and Rust compiler errors like `E0277`, `E0063`, `E0433`, or
-/// uncoded syntax/type errors), at its primary span's file (as Cargo names it, relative to the workspace root) and
-/// line, as `<code>: <message>` (or `error: <message>` when uncoded). Warnings, notes, help, failure-notes, spanless
-/// summaries (`aborting due to …`) and other lines are skipped; duplicates (the library and its test build say it
-/// twice) fold.
+/// uncoded syntax/type errors), once for each file a primary span is in (a module loaded twice has one at each place that
+/// loads it; the file as Cargo names it, see `names_file`) and at that span's line, as `<code>: <message>` (or
+/// `error: <message>` when uncoded). Warnings, notes, help, failure-notes, spanless summaries (`aborting due to …`) and
+/// other lines are skipped; duplicates (the library and its test build say it twice) fold.
 fn parse_clippy(text: &str) -> Vec<(String, u64, String)> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -968,21 +1118,21 @@ fn parse_clippy(text: &str) -> Vec<(String, u64, String)> {
         if level != "error" && !level.starts_with("error:") {
             continue;
         }
-        let Some(span) = msg["spans"].as_array().and_then(|s| s.iter().find(|s| s["is_primary"].as_bool() == Some(true))) else {
-            continue;
-        };
-        let (Some(file), Some(line_no)) = (span["file_name"].as_str(), span["line_start"].as_u64()) else { continue };
-        if file.is_empty() || line_no == 0 {
-            continue;
-        }
         let body = msg["message"].as_str().unwrap_or("").trim();
         if body.is_empty() {
             continue;
         }
         let label = msg["code"]["code"].as_str().map(str::trim).filter(|c| !c.is_empty()).unwrap_or("error");
         let text = format!("{label}: {body}");
-        if seen.insert((file.to_string(), line_no, text.clone())) {
-            out.push((file.to_string(), line_no, text));
+        let mut files = BTreeSet::new();
+        for span in msg["spans"].as_array().into_iter().flatten().filter(|s| s["is_primary"].as_bool() == Some(true)) {
+            let (Some(file), Some(line_no)) = (span["file_name"].as_str(), span["line_start"].as_u64()) else { continue };
+            if file.is_empty() || line_no == 0 || !files.insert(file) {
+                continue;
+            }
+            if seen.insert((file.to_string(), line_no, text.clone())) {
+                out.push((file.to_string(), line_no, text.clone()));
+            }
         }
     }
     out
@@ -1068,8 +1218,48 @@ fn append_findings(sd: &Path, findings: &[(String, u64, String)]) {
 
 /// `.state/editcheck.json` per-seat counters under one lock: `ran` every execution, `reported` findings shown,
 /// `unchecked` ran without a verdict (exit 2 "not checked", timeout, spawn failure), `skipped` the max_running
-/// overflow — silent but counted, as the spec asks.
+/// overflow — silent but counted, as the spec asks. `clippy_elsewhere`: a Clippy that exited 101 with every error
+/// outside the edited crate's folder.
 fn bump(snap: &Snap, field: &str) {
+    rewrite_counters(snap, |doc| {
+        if !doc["seats"].is_object() {
+            doc["seats"] = serde_json::json!({});
+        }
+        let Some(seats) = doc["seats"].as_object_mut() else { return };
+        let row = seats.entry(snap.seat.clone()).or_insert_with(|| serde_json::json!({}));
+        let n = row.get(field).and_then(Value::as_i64).unwrap_or(0) + 1;
+        row[field] = Value::from(n);
+    });
+}
+
+/// The most unsettled Clippy runs the record holds; `incidents.edit_clippy.min_runs` cannot ask for more.
+const CLIPPY_UNSETTLED_CAP: usize = 200;
+
+/// The estate's Clippy record beside the counters, read by the incident watch (`edit-clippy-blind`): `unsettled`, the
+/// times of the runs since the last one that gave a verdict on its crate, `first`, what the first of them said, and
+/// `settled_at`, the time of that last verdict.
+fn note_clippy(snap: &Snap, settled: bool, said: impl FnOnce() -> String) {
+    rewrite_counters(snap, |doc| {
+        let now = now_epoch();
+        if settled {
+            doc["clippy"] = serde_json::json!({"settled_at": now, "unsettled": []});
+            return;
+        }
+        if !doc["clippy"].is_object() {
+            doc["clippy"] = serde_json::json!({});
+        }
+        let row = &mut doc["clippy"];
+        let mut at = row["unsettled"].as_array().cloned().unwrap_or_default();
+        if at.is_empty() {
+            row["first"] = Value::from(said().chars().take(300).collect::<String>());
+        }
+        at.push(Value::from(now));
+        at.drain(..at.len().saturating_sub(CLIPPY_UNSETTLED_CAP));
+        row["unsettled"] = Value::from(at);
+    });
+}
+
+fn rewrite_counters(snap: &Snap, change: impl FnOnce(&mut Value)) {
     let dir = snap.global_dir.join(".state");
     let _ = std::fs::create_dir_all(&dir);
     let lock = dir.join(LOCK);
@@ -1081,22 +1271,11 @@ fn bump(snap: &Snap, field: &str) {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_else(|| serde_json::json!({"v": 1, "seats": {}}));
-    if !doc["seats"].is_object() {
-        doc["seats"] = serde_json::json!({});
-    }
-    let Some(seats) = doc["seats"].as_object_mut() else { return };
-    let row = seats.entry(snap.seat.clone()).or_insert_with(|| serde_json::json!({}));
-    let n = row.get(field).and_then(Value::as_i64).unwrap_or(0) + 1;
-    row[field] = Value::from(n);
+    change(&mut doc);
     let _ = atomic_write_no_sync(&path, format!("{doc}\n").as_bytes(), 0o644);
 }
 
-fn now_epoch() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
+use fleetd_infra::time::now_epoch;
 
 /// The edited file a PostToolUse names: `file_path`, `notebook_path` or `path`, whichever the edit tool carries.
 fn edited_path(payload: &Map<String, Value>) -> Option<String> {

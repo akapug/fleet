@@ -2,7 +2,7 @@
 use super::rise::{MinuteSample, Rise, RisePage, RiseSettings};
 use super::{fmt_g, LayerState, StackItem};
 use fleetd_infra::proc_events::ProcEvent;
-use crate::lane_passes::fnmatch_case;
+use fleetd_infra::glob::fnmatch_case;
 use crate::settings::value;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -24,6 +24,8 @@ const PID_MAX: u64 = 4_194_304;
 /// One /proc/stat read is bounded at 1 MiB (its intr line grows with the interrupts); a task's own file at 4 KiB.
 const STAT_MAX: u64 = 1 << 20;
 const TASK_MAX: u64 = 4096;
+/// Minimum seconds between attribution slices triggered solely by `stack.hub.births_parent_bar_per_s`, so ticks under the hub and whole-seat bars run the per-parent census at most once a minute.
+pub const PARENT_CENSUS_INTERVAL_S: f64 = 60.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BirthsSettings {
@@ -52,6 +54,17 @@ pub struct BirthsSettings {
     pub seat_spare: Vec<String>,
     /// `stack.hub.births_seat_cure`: the cure line the ask carries.
     pub seat_cure: String,
+    /// `stack.hub.births_parent_bar_per_s` (12): one parent process's births/s bar inside a seat cgroup; 0: disabled.
+    pub parent_bar_per_s: f64,
+    /// `stack.hub.births_parent_stop` (false): whether a parent-bar run past `births_seat_stop_s` SIGSTOPs the
+    /// spawner's tree; false runs tell-only and logs/counts who it would have stopped without sending SIGSTOP.
+    pub parent_stop: bool,
+    /// `stack.hub.births_parent_short_bar_per_s` (15): short-window per-parent births/s bar beside the 60 s long
+    /// window inside a seat cgroup; 0: disabled.
+    pub parent_short_bar_per_s: f64,
+    /// `stack.hub.births_parent_short_window_s` (20): seconds one non-main parent must hold
+    /// `births_parent_short_bar_per_s` before the short-window arm asks (ask/tell only; never stops).
+    pub parent_short_window_s: f64,
     /// The rise over the trailing hour (rise.rs): `stack.hub.births_rise_*`.
     pub rise: RiseSettings,
 }
@@ -115,6 +128,10 @@ impl BirthsSettings {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
+            parent_bar_per_s: num("stack.hub.births_parent_bar_per_s")?,
+            parent_stop: value(values, "stack.hub.births_parent_stop")?.as_bool().unwrap_or(false),
+            parent_short_bar_per_s: num("stack.hub.births_parent_short_bar_per_s")?,
+            parent_short_window_s: num("stack.hub.births_parent_short_window_s")?,
             rise: RiseSettings {
                 x: num("stack.hub.births_rise_x")?,
                 minutes: num("stack.hub.births_rise_minutes")? as usize,
@@ -155,6 +172,9 @@ pub struct Births {
     pub rise: Rise,
     /// The rise pages this look owes (the stack look opens one obligation each).
     pub rise_pages: Vec<RisePage>,
+    /// Instant (`at`) of the last look that took an attribution slice, carried look to look so `wanted` throttles
+    /// per-parent-bar slices to at most once per `PARENT_CENSUS_INTERVAL_S` under the hub and whole-seat bars.
+    pub last_slice_at: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -186,18 +206,53 @@ pub struct SeatRun {
     pub seat: Option<String>,
     pub span_s: f64,
     /// The first look of those in a row, this one included, whose top spawner was this same process with its own births
-    /// at or over the bar. None: it is under the bar itself, its start time did not read, or an earlier release wrote
-    /// the row. `since` is the cgroup's and says nothing of any one process.
+    /// at or over `stack.hub.births_seat_bar_per_s`. None: it is under the seat bar itself, its start time did not
+    /// read, or an earlier release wrote the row. `since` is the cgroup's and says nothing of any one process.
     #[serde(default)]
     pub spawner_since: Option<f64>,
+    /// The first look of those in a row, this one included, whose top spawner was this same process with its own births
+    /// at or over `stack.hub.births_parent_bar_per_s`. None: it is under the parent bar itself, the parent bar is 0, or
+    /// its start time did not read.
+    #[serde(default)]
+    pub parent_since: Option<f64>,
+    /// The first look of those in a row, this one included, whose top non-main spawner was this same process with its
+    /// own births at or over `stack.hub.births_parent_short_bar_per_s`. None: it is under the short parent bar itself,
+    /// the short bar is 0, or its start time did not read.
+    #[serde(default)]
+    pub parent_short_since: Option<f64>,
     #[serde(flatten)]
     pub read: SeatUnit,
 }
 
 impl SeatRun {
-    /// Seconds the spawner has held the bar itself, None when it does not.
+    /// Seconds the spawner has held the seat bar itself, None when it does not.
     pub fn spawner_held(&self) -> Option<f64> {
         self.spawner_since.map(|since| self.seen - since)
+    }
+
+    /// Seconds the spawner has held the parent bar itself, None when it does not.
+    pub fn parent_held(&self) -> Option<f64> {
+        self.parent_since.map(|since| self.seen - since)
+    }
+
+    /// Seconds the spawner has held the short-window per-parent bar itself, None when it does not.
+    /// Includes the slice's own `span_s` when one slice already spans the short window (e.g. 372 births in a 20 s
+    /// slice = 18.6/s over 20 s), while keeping multi-look elapsed seconds on normal 1 s slices.
+    pub fn parent_short_held(&self) -> Option<f64> {
+        self.parent_short_since.map(|since| (self.seen - since).max(self.span_s))
+    }
+
+    /// True when the spawner has held the short-window per-parent bar long enough to trip (`parent_short_window_s`).
+    pub fn parent_short_due(&self, s: &BirthsSettings) -> bool {
+        s.parent_short_bar_per_s > 0.0
+            && self.parent_short_held().is_some_and(|held| held >= s.parent_short_window_s)
+    }
+
+    /// True when this run is held only by the per-parent bar (long or short window; the cgroup itself is under the
+    /// whole-seat bar).
+    pub fn is_parent_bar(&self, s: &BirthsSettings) -> bool {
+        (s.seat_bar_per_s <= 0.0 || self.rate < s.seat_bar_per_s)
+            && (self.parent_since.is_some() || self.parent_short_since.is_some())
     }
 
     /// The spawner's own births/s this look: its share of the cgroup's.
@@ -234,6 +289,10 @@ pub struct SliceRead {
     pub top_kid: Option<TopKid>,
     pub cpu_ms: f64,
     pub units: BTreeMap<String, SeatUnit>,
+    /// Per seat cgroup, every root spawner observed this slice sorted by births descending (then smallest pid).
+    /// `units[unit]` holds the overall top spawner; `seat_runs` consults this list so skipping a seat's own main
+    /// process still catches a runaway child loop in the same cgroup.
+    pub unit_spawners: BTreeMap<String, Vec<SeatUnit>>,
     /// Per seat cgroup, every child kind it started this slice (the lead's page sums them over the looks).
     pub kinds: BTreeMap<String, Kinds>,
     pub spawners: Vec<Spawner>,
@@ -365,6 +424,11 @@ pub fn derive(at: f64, got: Result<u64, String>, before: Option<&Births>, s: &Bi
     let keep = s.window_s.max(s.storm_s) + 4.0 * s.look_s;
     ring.retain(|row| at - row.0 <= keep);
     let rates = got.as_ref().ok().map(|_| rates(&ring, s));
+    let last_slice_at = if got.is_err() {
+        None
+    } else {
+        before.and_then(|b| b.last_slice_at).filter(|&prev| at >= prev)
+    };
     Births {
         at,
         ring,
@@ -374,6 +438,7 @@ pub fn derive(at: f64, got: Result<u64, String>, before: Option<&Births>, s: &Bi
         seats: before.map(|b| b.seats.clone()).unwrap_or_default(),
         rise: before.map(|b| b.rise.clone()).unwrap_or_default(),
         rise_pages: Vec::new(),
+        last_slice_at,
     }
 }
 
@@ -416,10 +481,37 @@ pub fn storm(b: &Births, s: &BirthsSettings) -> Option<(f64, f64)> {
     (r.storm_s > 0.0 && r.storm_s >= s.storm_s).then_some((b.at - r.storm_s, b.at))
 }
 
+/// Lowest enabled per-parent rate bar (long or short window), None when both are 0.
+fn min_parent_bar(s: &BirthsSettings) -> Option<f64> {
+    [s.parent_bar_per_s, s.parent_short_bar_per_s]
+        .into_iter()
+        .filter(|&v| v > 0.0)
+        .min_by(f64::total_cmp)
+}
+
+/// True when this look must say where its births came from: the median or the last look at or over the hub bar, the last look at or over the seat bar, or — at most once per `PARENT_CENSUS_INTERVAL_S` (60 s), or `parent_short_window_s` while a short-window suspect parent is already active — the last look at or over the per-parent bar.
 pub fn wanted(b: &Births, s: &BirthsSettings) -> bool {
     let Some(r) = &b.rates else { return false };
-    [r.median, r.last].into_iter().flatten().any(|v| v >= s.per_s_bar)
+    if [r.median, r.last].into_iter().flatten().any(|v| v >= s.per_s_bar)
         || (s.seat_bar_per_s > 0.0 && r.last.is_some_and(|v| v >= s.seat_bar_per_s))
+    {
+        return true;
+    }
+    let Some(bar) = min_parent_bar(s) else {
+        return false;
+    };
+    if !r.last.is_some_and(|v| v >= bar) {
+        return false;
+    }
+    let has_short_candidate = s.parent_short_bar_per_s > 0.0
+        && r.last.is_some_and(|v| v >= s.parent_short_bar_per_s)
+        && b.seats.values().any(|run| run.parent_short_since.is_some());
+    let interval = if has_short_candidate {
+        s.parent_short_window_s.min(PARENT_CENSUS_INTERVAL_S)
+    } else {
+        PARENT_CENSUS_INTERVAL_S
+    };
+    b.last_slice_at.is_none_or(|prev| b.at < prev || b.at - prev >= interval)
 }
 
 pub type SliceFn = Arc<dyn Fn(&BirthsSettings, &Path) -> Slice + Send + Sync>;
@@ -441,6 +533,7 @@ pub fn look_with(
     let minute = s.rise.on() && b.rates.as_ref().is_some_and(|r| r.last.is_some()) && b.rise.due(at);
     if wanted(&b, s) || minute {
         b.from = Some(slice(s, proc));
+        b.last_slice_at = Some(at);
     }
     if minute {
         let sample = minute_sample(&b);
@@ -505,17 +598,62 @@ fn ids(lo: u64, hi: u64, pid_max: u64) -> (Box<dyn Iterator<Item = u64>>, u64) {
 
 /// A task's start time (USER_HZ ticks since boot, /proc/<id>/stat field 22) and its comm, None when it is gone.
 fn task(proc: &Path, pid: u64) -> Option<(u64, String)> {
-    task_row(proc, pid).map(|(start, comm, _)| (start, comm))
+    task_row(proc, pid).map(|t| (t.start, t.comm))
 }
 
-/// A task's start time (USER_HZ ticks), comm and its reaped children's CPU (cutime+cstime, ticks) from its one stat read.
-fn task_row(proc: &Path, pid: u64) -> Option<(u64, String, u64)> {
+/// One read of /proc/<id>/stat, its times in USER_HZ ticks: when the task started, its comm, the CPU it spent itself
+/// (utime+stime) and the CPU of the children it reaped (cutime+cstime).
+struct TaskRow {
+    start: u64,
+    comm: String,
+    spent: u64,
+    reaped: u64,
+}
+
+fn task_row(proc: &Path, pid: u64) -> Option<TaskRow> {
     let raw = read(&proc.join(pid.to_string()).join("stat"), TASK_MAX)?;
     let (head, rest) = raw.rsplit_once(')')?;
     let comm = head.split_once('(').map_or("", |(_, c)| c).to_string();
     let fields: Vec<&str> = rest.split_whitespace().collect();
     let tick = |i: usize| fields.get(i)?.parse::<u64>().ok();
-    Some((tick(19)?, comm, tick(13)?.saturating_add(tick(14)?)))
+    Some(TaskRow {
+        start: tick(19)?,
+        comm,
+        spent: tick(11)?.saturating_add(tick(12)?),
+        reaped: tick(13)?.saturating_add(tick(14)?),
+    })
+}
+
+/// The `s.top` processes that spent the most CPU over `s.slice_s`, as "name pid cores", or why none was read: two reads
+/// of every /proc/<id>/stat, the slice between them. The name is the kernel's comm, never the argv (it can hold a
+/// key). A process born in the slice counts from its birth. It waits the slice out, so its caller is off the clock's
+/// thread; the look takes it only while a CPU bar is broken.
+pub(super) fn busiest(proc: &Path, s: &BirthsSettings) -> Result<String, String> {
+    let read_all = || -> Result<BTreeMap<u64, TaskRow>, String> {
+        let dir = std::fs::read_dir(proc).map_err(|e| format!("processes unread: {}", e.kind()))?;
+        let pids = dir.flatten().filter_map(|e| e.file_name().to_str()?.parse::<u64>().ok());
+        Ok(pids.filter_map(|pid| Some((pid, task_row(proc, pid)?))).collect())
+    };
+    let (from, before) = (Instant::now(), read_all()?);
+    std::thread::sleep(fleetd_infra::time::safe_duration_secs(s.slice_s));
+    let (span, after) = (from.elapsed().as_secs_f64(), read_all()?);
+    let mut spent: Vec<(u64, u64, String)> = after
+        .into_iter()
+        .map(|(pid, t)| {
+            let had = before.get(&pid).filter(|b| b.start == t.start).map_or(0, |b| b.spent);
+            (t.spent.saturating_sub(had), pid, t.comm)
+        })
+        .filter(|(ticks, ..)| *ticks > 0)
+        .collect();
+    if spent.is_empty() {
+        return Err("no process seen using CPU".into());
+    }
+    spent.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let named = spent.iter().take(s.top).map(|(ticks, pid, comm)| {
+        let name: String = comm.chars().filter(|c| !c.is_control()).collect();
+        format!("{name} {pid} {:.1} cores", *ticks as f64 / USER_HZ / span)
+    });
+    Ok(named.collect::<Vec<_>>().join(", "))
 }
 
 /// A task's argv, its NULs read as spaces, empty when it reads none (a kernel thread, a task already gone).
@@ -572,27 +710,189 @@ fn seat_argv(proc: &Path, pid: u64) -> Option<String> {
     })
 }
 
+/// Whether `arg` is a path under `.orca/agent-hooks/` (relative `.orca/agent-hooks/...` or containing
+/// `/.orca/agent-hooks/...`, e.g. `/home/op/.orca/agent-hooks/claude-hook.sh` or `~/.orca/agent-hooks/x.sh`).
+fn is_orca_hook_path(arg: &str) -> bool {
+    let tail = arg
+        .strip_prefix(".orca/agent-hooks/")
+        .or_else(|| arg.split_once("/.orca/agent-hooks/").map(|(_, rest)| rest));
+    tail.is_some_and(|rest| !rest.is_empty())
+}
+
+/// Whether `arg`'s basename is a Bourne-family shell that can run an Orca hook script file.
+fn is_shell_bin(arg: &str) -> bool {
+    let base = arg.rsplit('/').next().unwrap_or(arg);
+    matches!(base, "sh" | "bash" | "dash" | "zsh" | "ash" | "ksh")
+}
+
+/// Whether `argv` executes a file under `.orca/agent-hooks/`.
+///
+/// - `argv[0]` itself is a path under `.orca/agent-hooks/`, OR
+/// - optional `env` wrapper(s) (skipping `env`, flags like `-S`/`-i`/`-u NAME`, and `KEY=VAL` assignments) followed by
+///   a direct `.orca/agent-hooks/` executable or a shell (`sh`, `bash`, `dash`, `zsh`, `ash`, `ksh`) whose first
+///   non-option positional argument is a path under `.orca/agent-hooks/`.
+///
+/// A shell invoked with `-c` (including combined short flags like `-lc`/`-ec`/`-xc` or `--command`) or `-s` never
+/// matches, even when its command text mentions `.orca/agent-hooks/`.
+fn is_orca_agent_hook(argv: Option<&str>) -> bool {
+    let Some(line) = argv else { return false };
+    if !line.contains(".orca/agent-hooks/") {
+        return false;
+    }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let mut i = 0;
+    while i < words.len() {
+        let base = words[i].rsplit('/').next().unwrap_or(words[i]);
+        if base != "env" {
+            break;
+        }
+        i += 1;
+        let mut flags_done = false;
+        while i < words.len() {
+            let w = words[i];
+            if !flags_done {
+                if w == "--" {
+                    flags_done = true;
+                    i += 1;
+                    continue;
+                }
+                if w == "-" || w == "-S" || w == "--split-string" {
+                    i += 1;
+                    continue;
+                }
+                if matches!(w, "--unset" | "--chdir" | "--argv0")
+                    || (w.starts_with('-')
+                        && !w.starts_with("--")
+                        && (w.ends_with('u') || w.ends_with('C') || w.ends_with('a')))
+                {
+                    i += 2;
+                    continue;
+                }
+                if w.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+            }
+            if w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && !k.contains('/')) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    let Some(&cmd) = words.get(i) else { return false };
+    if is_orca_hook_path(cmd) {
+        return true;
+    }
+    if !is_shell_bin(cmd) {
+        return false;
+    }
+    let mut j = i + 1;
+    while j < words.len() {
+        let w = words[j];
+        if w == "--" || w == "-" {
+            return words.get(j + 1).is_some_and(|arg| is_orca_hook_path(arg));
+        }
+        if w == "--command" || w.starts_with("--command=") {
+            return false;
+        }
+        if matches!(w, "--rcfile" | "--init-file") {
+            j += 2;
+            continue;
+        }
+        if w.starts_with("--") {
+            j += 1;
+            continue;
+        }
+        if let Some(flags) = w.strip_prefix('-') {
+            if flags.contains('c') || flags.contains('s') {
+                return false;
+            }
+            j += if flags.ends_with('o') || flags.ends_with('O') { 2 } else { 1 };
+            continue;
+        }
+        if let Some(flags) = w.strip_prefix('+') {
+            if !flags.is_empty() {
+                j += if flags.ends_with('o') || flags.ends_with('O') { 2 } else { 1 };
+                continue;
+            }
+        }
+        return is_orca_hook_path(w);
+    }
+    false
+}
+
+/// Fast `comm` pre-filter for `attribute_stream` `Exec` events so non-hook tools (`git`, `cargo`, `jq`, ...) do not
+/// pay an extra `/proc/<pid>/cmdline` read just to test `is_orca_agent_hook`.
+fn maybe_orca_hook_comm(comm: &str) -> bool {
+    matches!(comm, "sh" | "bash" | "dash" | "zsh" | "ash" | "ksh" | "env")
+        || comm.ends_with("-hook.sh")
+        || comm.starts_with("antigravity-tui")
+}
+
+/// True when `pid` or any ancestor of `pid` born in this slice (including its root) is in `hooks`.
+fn under_hook(pid: u64, born: &BTreeMap<u64, u64>, hooks: &std::collections::BTreeSet<u64>) -> bool {
+    if hooks.is_empty() {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cur = pid;
+    loop {
+        if hooks.contains(&cur) {
+            return true;
+        }
+        let Some(&parent) = born.get(&cur) else { return false };
+        if !seen.insert(cur) {
+            return false;
+        }
+        cur = parent;
+    }
+}
+
 #[derive(Default)]
 struct SpawnRow {
     n: u64,
     kids: BTreeMap<String, (u64, Option<String>)>,
 }
 
-type SeatBirths = (BTreeMap<u64, SpawnRow>, BTreeMap<u64, u64>);
+/// One seat cgroup's births read in a slice: spawner -> its row, each process birth's parent (pid -> ppid) that
+/// `seat_spawners` rolls short-lived spawners up through, and Orca agent-hook pids excluded from seat/parent counts.
+#[derive(Default)]
+struct SeatBirths {
+    by: BTreeMap<u64, SpawnRow>,
+    born: BTreeMap<u64, u64>,
+    hooks: std::collections::BTreeSet<u64>,
+    hook_n: u64,
+}
 
-fn count_spawned(proc: &Path, pid: u64, by: &mut BTreeMap<u64, SpawnRow>, born: &mut BTreeMap<u64, u64>) {
+fn count_spawned(proc: &Path, pid: u64, seat: &mut SeatBirths) {
     let Some((comm, tgid, ppid)) = status(proc, pid) else { return };
-    let (spawner, kind) = if tgid != pid { (tgid, format!("thread {comm}")) } else { (ppid, comm) };
     if tgid == pid {
-        born.insert(pid, ppid);
+        seat.born.insert(pid, ppid);
+        let pid_argv = seat_argv(proc, pid);
+        if is_orca_agent_hook(pid_argv.as_deref()) {
+            seat.hooks.insert(pid);
+            seat.hook_n += 1;
+            return;
+        }
+        let row = seat.by.entry(ppid).or_default();
+        row.n += 1;
+        let kid = row.kids.entry(comm).or_default();
+        kid.0 += 1;
+        if kid.1.is_none() {
+            kid.1 = pid_argv;
+        }
+        return;
     }
-    let row = by.entry(spawner).or_default();
+    if seat.hooks.contains(&tgid) || is_orca_agent_hook(seat_argv(proc, tgid).as_deref()) {
+        seat.hooks.insert(tgid);
+        seat.hook_n += 1;
+        return;
+    }
+    let row = seat.by.entry(tgid).or_default();
     row.n += 1;
-    let kid = row.kids.entry(kind).or_default();
+    let kid = row.kids.entry(format!("thread {comm}")).or_default();
     kid.0 += 1;
-    if kid.1.is_none() && tgid == pid {
-        kid.1 = seat_argv(proc, pid);
-    }
 }
 
 fn root(pid: u64, born: &BTreeMap<u64, u64>) -> u64 {
@@ -607,10 +907,20 @@ fn root(pid: u64, born: &BTreeMap<u64, u64>) -> u64 {
     pid
 }
 
-fn seat_spawner(proc: &Path, by: BTreeMap<u64, SpawnRow>, born: &BTreeMap<u64, u64>, n: u64) -> SeatUnit {
+fn seat_spawners(proc: &Path, mut seat: SeatBirths, total_n: u64) -> Vec<SeatUnit> {
+    for &spawner in seat.by.keys() {
+        if !seat.born.contains_key(&spawner) && is_orca_agent_hook(seat_argv(proc, spawner).as_deref()) {
+            seat.hooks.insert(spawner);
+        }
+    }
     let mut rolled: BTreeMap<u64, SpawnRow> = BTreeMap::new();
-    for (spawner, row) in by {
-        let into = rolled.entry(root(spawner, born)).or_default();
+    let mut excluded = seat.hook_n;
+    for (spawner, row) in seat.by {
+        if under_hook(spawner, &seat.born, &seat.hooks) {
+            excluded += row.n;
+            continue;
+        }
+        let into = rolled.entry(root(spawner, &seat.born)).or_default();
         into.n += row.n;
         for (kind, (count, sample)) in row.kids {
             let kid = into.kids.entry(kind).or_default();
@@ -620,26 +930,29 @@ fn seat_spawner(proc: &Path, by: BTreeMap<u64, SpawnRow>, born: &BTreeMap<u64, u
             }
         }
     }
-    let by = rolled;
-    let (spawner, row) = by
+    let n = total_n.saturating_sub(excluded);
+    let mut out: Vec<SeatUnit> = rolled
         .into_iter()
-        .max_by(|a, b| a.1.n.cmp(&b.1.n).then_with(|| b.0.cmp(&a.0)))
-        .expect("a non-empty seat unit");
-    let (kind, (kid_n, kid_argv)) = row
-        .kids
-        .into_iter()
-        .max_by(|a, b| a.1 .0.cmp(&b.1 .0).then_with(|| a.0.cmp(&b.0)))
-        .expect("a spawner has a child kind");
-    SeatUnit {
-        n,
-        spawner,
-        spawner_n: row.n,
-        spawner_argv: seat_argv(proc, spawner),
-        spawner_start: task(proc, spawner).map(|(ticks, _)| ticks),
-        kid: kind,
-        kid_n,
-        kid_argv,
-    }
+        .map(|(spawner, row)| {
+            let (kind, (kid_n, kid_argv)) = row
+                .kids
+                .into_iter()
+                .max_by(|a, b| a.1 .0.cmp(&b.1 .0).then_with(|| a.0.cmp(&b.0)))
+                .expect("a spawner has a child kind");
+            SeatUnit {
+                n,
+                spawner,
+                spawner_n: row.n,
+                spawner_argv: seat_argv(proc, spawner),
+                spawner_start: task(proc, spawner).map(|(ticks, _)| ticks),
+                kid: kind,
+                kid_n,
+                kid_argv,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.spawner_n.cmp(&a.spawner_n).then_with(|| a.spawner.cmp(&b.spawner)));
+    out
 }
 
 pub fn unit_rate(got: &SliceRead, unit: &str) -> f64 {
@@ -734,32 +1047,116 @@ fn own_key(global: &Path, seat: &str) -> bool {
     named && std::fs::metadata(global.join("keys").join(format!("{seat}.json"))).is_ok_and(|m| m.is_file())
 }
 
-pub fn seat_runs(b: &mut Births, before: Option<&Births>, s: &BirthsSettings, seat_of: Option<&SeatOf>) {
+/// On a tick whose per-parent slice was throttled inside `PARENT_CENSUS_INTERVAL_S` while hub births remained at or
+/// over `parent_bar_per_s`, active parent-bar runs within `gap_s` are carried unchanged (without advancing `seen`) so
+/// intermediate skipped ticks do not reset the 60 s / 180 s timers.
+pub fn seat_runs(
+    b: &mut Births,
+    before: Option<&Births>,
+    s: &BirthsSettings,
+    seat_of: Option<&SeatOf>,
+    mains: Option<&Mains>,
+) {
     let at = b.at;
     let prior = before.map(|p| p.seats.clone()).unwrap_or_default();
     let mut out = BTreeMap::new();
+    let min_pbar = min_parent_bar(s);
     if let Some(Slice::Read(got)) = &b.from {
-        for (unit, row) in &got.units {
+        for (unit, top_row) in &got.units {
             let rate = unit_rate(got, unit);
-            if s.seat_bar_per_s <= 0.0 || rate < s.seat_bar_per_s {
+            let seat_over = s.seat_bar_per_s > 0.0 && rate >= s.seat_bar_per_s;
+            let candidates: &[SeatUnit] = got
+                .unit_spawners
+                .get(unit)
+                .filter(|v| !v.is_empty())
+                .map_or(std::slice::from_ref(top_row), Vec::as_slice);
+            let any_parent_candidate = min_pbar.is_some_and(|bar| {
+                candidates.iter().any(|c| {
+                    c.spawner_start.is_some()
+                        && rate * c.spawner_n as f64 / c.n.max(1) as f64 >= bar
+                })
+            });
+            if !seat_over && !any_parent_candidate {
                 continue;
             }
             let run = prior.get(unit).filter(|r| 0.0 < at - r.seen && at - r.seen <= s.gap_s);
-            let mut now = SeatRun {
+            let seat = run.map_or_else(|| seat_of.and_then(|f| f(unit)), |r| r.seat.clone());
+            let seat_mains: std::collections::BTreeSet<u64> = if any_parent_candidate {
+                seat.as_deref().and_then(|name| mains.map(|m| m(name))).unwrap_or_default()
+            } else {
+                std::collections::BTreeSet::new()
+            };
+            let parent_row = min_pbar.and_then(|bar| {
+                candidates.iter().find(|c| {
+                    c.spawner_start.is_some()
+                        && !seat_mains.contains(&c.spawner)
+                        && !is_orca_agent_hook(c.spawner_argv.as_deref())
+                        && rate * c.spawner_n as f64 / c.n.max(1) as f64 >= bar
+                })
+            });
+            let parent_over = parent_row.is_some();
+            if !seat_over && !parent_over {
+                continue;
+            }
+            let row = if seat_over {
+                if seat_mains.contains(&top_row.spawner) {
+                    parent_row.unwrap_or(top_row)
+                } else {
+                    top_row
+                }
+            } else {
+                parent_row.expect("parent_over implies parent_row")
+            };
+            let spawner_rate = rate * row.spawner_n as f64 / row.n.max(1) as f64;
+            let same = |r: &&SeatRun| (r.read.spawner, r.read.spawner_start) == (row.spawner, row.spawner_start);
+            let spawner_since = if seat_over && row.spawner_start.is_some() && spawner_rate >= s.seat_bar_per_s {
+                run.filter(same).and_then(|r| r.spawner_since).or(Some(at))
+            } else {
+                None
+            };
+            let non_main_non_hook = row.spawner_start.is_some()
+                && !seat_mains.contains(&row.spawner)
+                && !is_orca_agent_hook(row.spawner_argv.as_deref());
+            let parent_since = if s.parent_bar_per_s > 0.0 && non_main_non_hook && spawner_rate >= s.parent_bar_per_s {
+                run.filter(same).and_then(|r| r.parent_since).or(Some(at))
+            } else {
+                None
+            };
+            let parent_short_since = if s.parent_short_bar_per_s > 0.0
+                && non_main_non_hook
+                && spawner_rate >= s.parent_short_bar_per_s
+            {
+                run.filter(same).and_then(|r| r.parent_short_since).or(Some(at))
+            } else {
+                None
+            };
+            let since = if seat_over {
+                run.map_or(at, |r| r.since)
+            } else {
+                parent_since.or(parent_short_since).unwrap_or(at)
+            };
+            let now = SeatRun {
                 unit: unit.clone(),
-                since: run.map_or(at, |r| r.since),
+                since,
                 seen: at,
                 rate,
-                seat: run.map_or_else(|| seat_of.and_then(|f| f(unit)), |r| r.seat.clone()),
+                seat,
                 span_s: got.span_s,
-                spawner_since: None,
+                spawner_since,
+                parent_since,
+                parent_short_since,
                 read: row.clone(),
             };
-            if row.spawner_start.is_some() && now.spawner_rate() >= s.seat_bar_per_s {
-                let same = |r: &&SeatRun| (r.read.spawner, r.read.spawner_start) == (row.spawner, row.spawner_start);
-                now.spawner_since = run.filter(same).and_then(|r| r.spawner_since).or(Some(at));
-            }
             out.insert(unit.clone(), now);
+        }
+    } else if b.from.is_none()
+        && min_pbar.is_some_and(|bar| b.rates.as_ref().and_then(|r| r.last).is_some_and(|v| v >= bar))
+        && b.last_slice_at.is_some_and(|prev| at >= prev && at - prev < PARENT_CENSUS_INTERVAL_S)
+    {
+        for (unit, run) in prior {
+            if run.is_parent_bar(s) && 0.0 < at - run.seen && at - run.seen <= s.gap_s {
+                out.insert(unit, run);
+            }
         }
     }
     b.seats = out;
@@ -767,20 +1164,80 @@ pub fn seat_runs(b: &mut Births, before: Option<&Births>, s: &BirthsSettings, se
 
 fn seat_line(s: &BirthsSettings, b: &Births) -> String {
     let mut out = String::new();
-    for r in b.seats.values().filter(|r| r.seen - r.since >= s.seat_window_s) {
-        out.push_str(&format!(
-            "; seat bar: {} ({}) {:.0}/s for {}s",
-            r.seat.as_deref().unwrap_or("UNKNOWN"),
-            r.unit,
-            r.rate,
-            (r.seen - r.since) as i64
-        ));
+    for r in b.seats.values().filter(|r| r.seen - r.since >= s.seat_window_s || r.parent_short_due(s)) {
+        if r.is_parent_bar(s) {
+            let (held, tag) = if r.parent_short_due(s) && r.parent_held().is_none_or(|h| h < s.seat_window_s) {
+                (r.parent_short_held().unwrap_or(r.seen - r.since), "parent short bar")
+            } else {
+                (r.parent_held().unwrap_or(r.seen - r.since), "parent bar")
+            };
+            out.push_str(&format!(
+                "; {tag}: {} ({}) pid {} {:.0}/s for {}s",
+                r.seat.as_deref().unwrap_or("UNKNOWN"),
+                r.unit,
+                r.read.spawner,
+                r.spawner_rate(),
+                held as i64
+            ));
+        } else {
+            out.push_str(&format!(
+                "; seat bar: {} ({}) {:.0}/s for {}s",
+                r.seat.as_deref().unwrap_or("UNKNOWN"),
+                r.unit,
+                r.rate,
+                (r.seen - r.since) as i64
+            ));
+        }
     }
     out
 }
 
 pub fn ask_text(s: &BirthsSettings, run: &SeatRun, stop_on: bool) -> String {
     let stop_s = s.seat_stop_s as i64;
+    if run.is_parent_bar(s) {
+        let short_tripped = run.parent_short_due(s) && run.parent_held().is_none_or(|h| h < s.seat_window_s);
+        let (held, bar, label) = if short_tripped {
+            (
+                run.parent_short_held().unwrap_or(run.seen - run.since),
+                s.parent_short_bar_per_s,
+                "short parent bar",
+            )
+        } else {
+            (
+                run.parent_held().unwrap_or(run.seen - run.since),
+                s.parent_bar_per_s,
+                "parent bar",
+            )
+        };
+        let nxt = if stop_on {
+            format!(
+                "Past {stop_s}s over the bar the hub SIGSTOPs pid {} and its tree and tells you the SIGCONT.",
+                run.read.spawner
+            )
+        } else {
+            format!(
+                "stack.hub.births_parent_stop is off (tell-only): nothing will be stopped; past {stop_s}s it logs would-stop."
+            )
+        };
+        return format!(
+            "@{} births {label}: pid {} `{}` in {} has spawned {:.0}/s itself ({label} {}, a lower bound; cgroup {:.0}/s) \
+             for {}s; its top child `{}` x{} of {} it spawned in a {:.1}s slice. {} {nxt} Still over it in {} min, your project lead is told.",
+            run.seat.as_deref().unwrap_or("UNKNOWN"),
+            run.read.spawner,
+            run.read.spawner_argv.as_deref().unwrap_or("argv unread"),
+            run.unit,
+            run.spawner_rate(),
+            fmt_g(bar),
+            run.rate,
+            held as i64,
+            run.read.kid_argv.as_deref().unwrap_or(&run.read.kid),
+            run.read.kid_n,
+            run.read.spawner_n,
+            run.span_s,
+            s.seat_cure,
+            (s.seat_lead_s / 60.0) as i64,
+        );
+    }
     let held = run.spawner_held().filter(|held| *held >= s.seat_window_s);
     let from = match held {
         Some(held) => format!(
@@ -830,7 +1287,7 @@ pub fn spared(s: &BirthsSettings, comm: Option<&str>, line: Option<&str>, exe: O
     names.extend(words.windows(2).find(|w| w[0] == "-m").map(|w| w[1].to_owned()));
     names.extend(words.iter().skip(1).find(|w| !w.starts_with('-')).map(|w| base(w).to_owned()));
     names.extend(exe.into_iter().flat_map(program).map(str::to_owned));
-    s.seat_spare.iter().find(|glob| names.iter().any(|what| !what.is_empty() && fnmatch_case(glob, what))).cloned()
+    s.seat_spare.iter().find(|glob| names.iter().any(|what| !what.is_empty() && fnmatch_case(what, glob))).cloned()
 }
 
 /// The names an executable's path gives its program: its base name, and the CLI whose release it is when it is
@@ -890,6 +1347,16 @@ pub fn top_kinds(kinds: &Kinds, top: usize) -> Vec<(String, u64)> {
 /// What the lead is told when a seat's ask went unanswered: the seat, its rate and what its cgroup started most since.
 pub fn lead_text(s: &BirthsSettings, run: &SeatRun, lead: &str, asked: f64, looks: u64, commands: &[(String, u64)]) -> String {
     let named: Vec<String> = commands.iter().map(|(what, n)| format!("`{what}` x{n}")).collect();
+    let (rate, bar) = if run.is_parent_bar(s) {
+        let bar = if run.parent_short_due(s) && run.parent_since.is_none() {
+            s.parent_short_bar_per_s
+        } else {
+            s.parent_bar_per_s
+        };
+        (run.spawner_rate(), bar)
+    } else {
+        (run.rate, s.seat_bar_per_s)
+    };
     format!(
         "@{lead} births bar: {} ({}) was asked {} min ago to batch its process starts and still spawns {:.0}/s (bar {}, a \
          lower bound). What it started most, over {looks} slice(s) of {:.1}s since the ask: {}. Take it up with that seat: \
@@ -897,46 +1364,50 @@ pub fn lead_text(s: &BirthsSettings, run: &SeatRun, lead: &str, asked: f64, look
         run.seat.as_deref().unwrap_or("UNKNOWN"),
         run.unit,
         ((run.seen - asked) / 60.0) as i64,
-        run.rate,
-        fmt_g(s.seat_bar_per_s),
+        rate,
+        fmt_g(bar),
         run.span_s,
         if named.is_empty() { "unread".to_owned() } else { named.join(", ") },
         s.seat_cure,
     )
 }
 
-/// SIGSTOP a seat's spawner and its descendants: (stopped pids, None), or ([], why not).
-pub fn stop_tree(
+/// Resolve the processes `stop_tree` would SIGSTOP for `run`: Ok(pids) or Err(why not). Shared by `stop_tree` and
+/// tell-only `would_stop_tree` so dry-run counts obey the exact same identity, cgroup, seat-main and spare checks.
+fn stop_targets(
     s: &BirthsSettings,
     run: &SeatRun,
     proc: &Path,
-    kill: Option<&Kill>,
     mains: Option<&Mains>,
     me: u64,
-) -> (Vec<u64>, Option<String>) {
-    let Some(kill) = kill else {
-        return (Vec::new(), Some("no signaller is bound (only the live resident binds one)".into()));
-    };
+    require_parent_stop_on: bool,
+) -> Result<Vec<u64>, String> {
     let pid = run.read.spawner;
     if pid <= 1 || pid == me || pid > i32::MAX as u64 {
-        return (Vec::new(), Some(format!("pid {pid} is init or this resident")));
+        return Err(format!("pid {pid} is init or this resident"));
     }
-    if !run.spawner_held().is_some_and(|held| held >= s.seat_stop_s) {
-        return (Vec::new(), Some(format!("pid {pid} did not hold the bar itself for {}s", s.seat_stop_s as i64)));
+    let seat_held = run.spawner_held().is_some_and(|held| held >= s.seat_stop_s);
+    let parent_held =
+        (!require_parent_stop_on || s.parent_stop) && run.parent_held().is_some_and(|held| held >= s.seat_stop_s);
+    if !seat_held && !parent_held {
+        return Err(format!("pid {pid} did not hold the bar itself for {}s", s.seat_stop_s as i64));
     }
     let seat_mains: std::collections::BTreeSet<u64> =
         run.seat.as_deref().and_then(|seat| mains.map(|m| m(seat))).unwrap_or_default();
     if seat_mains.contains(&pid) {
-        return (Vec::new(), Some(format!("pid {pid} is the seat's own main process")));
+        return Err(format!("pid {pid} is the seat's own main process"));
     }
     if run.read.spawner_start.is_none() || task(proc, pid).map(|(ticks, _)| ticks) != run.read.spawner_start {
-        return (Vec::new(), Some(format!("pid {pid} is gone or reused since the slice read it")));
+        return Err(format!("pid {pid} is gone or reused since the slice read it"));
     }
     if cgroup(proc, pid).as_deref() != Some(run.unit.as_str()) {
-        return (Vec::new(), Some(format!("pid {pid} has left {}", run.unit)));
+        return Err(format!("pid {pid} has left {}", run.unit));
+    }
+    if is_orca_agent_hook(seat_argv(proc, pid).as_deref()) {
+        return Err(format!("pid {pid} is an Orca agent hook"));
     }
     if let Some(glob) = spared_now(s, proc, pid) {
-        return (Vec::new(), Some(format!("pid {pid} matches stack.hub.births_seat_spare '{glob}'")));
+        return Err(format!("pid {pid} matches stack.hub.births_seat_spare '{glob}'"));
     }
     let mut order = vec![pid];
     let mut seen = std::collections::BTreeSet::from([pid]);
@@ -949,18 +1420,44 @@ pub fn stop_tree(
         }
         i += 1;
     }
+    Ok(order
+        .into_iter()
+        .filter(|&p| {
+            p == pid
+                || !(p <= 1
+                    || p == me
+                    || p > i32::MAX as u64
+                    || cgroup(proc, p).as_deref() != Some(run.unit.as_str())
+                    || is_orca_agent_hook(seat_argv(proc, p).as_deref())
+                    || spared_now(s, proc, p).is_some()
+                    || seat_mains.contains(&p))
+        })
+        .collect())
+}
+
+/// SIGSTOP a seat's spawner and its descendants: (stopped pids, None), or ([], why not). The spawner must have held the
+/// bar itself for the stop line (`spawner_held` for the seat bar, or `parent_held` with `parent_stop` on), never only
+/// its cgroup. It is re-read first: its start time must be the slice's (no reused pid), it must still sit in the run's
+/// cgroup, it must not be the seat's own main process (`mains`), and neither it nor this process may be spared; a
+/// descendant that is spared, has left the cgroup or is a seat main is skipped.
+pub fn stop_tree(
+    s: &BirthsSettings,
+    run: &SeatRun,
+    proc: &Path,
+    kill: Option<&Kill>,
+    mains: Option<&Mains>,
+    me: u64,
+) -> (Vec<u64>, Option<String>) {
+    let Some(kill) = kill else {
+        return (Vec::new(), Some("no signaller is bound (only the live resident binds one)".into()));
+    };
+    let targets = match stop_targets(s, run, proc, mains, me, true) {
+        Ok(targets) => targets,
+        Err(why) => return (Vec::new(), Some(why)),
+    };
+    let pid = run.read.spawner;
     let mut stopped = Vec::new();
-    for p in order {
-        if p != pid
-            && (p <= 1
-                || p == me
-                || p > i32::MAX as u64
-                || cgroup(proc, p).as_deref() != Some(run.unit.as_str())
-                || spared_now(s, proc, p).is_some()
-                || seat_mains.contains(&p))
-        {
-            continue;
-        }
+    for p in targets {
         match kill(p as u32, SIGSTOP) {
             Ok(()) => stopped.push(p),
             Err(e) => {
@@ -973,7 +1470,23 @@ pub fn stop_tree(
     (stopped, None)
 }
 
+/// Tell-only dry-run of `stop_tree` for `stack.hub.births_parent_stop = false`: checks the same identity, cgroup,
+/// seat-main and `stack.hub.births_seat_spare` guards without sending SIGSTOP.
+pub fn would_stop_tree(
+    s: &BirthsSettings,
+    run: &SeatRun,
+    proc: &Path,
+    mains: Option<&Mains>,
+    me: u64,
+) -> (Vec<u64>, Option<String>) {
+    match stop_targets(s, run, proc, mains, me, false) {
+        Ok(targets) => (targets, None),
+        Err(why) => (Vec::new(), Some(why)),
+    }
+}
+
 pub fn stop_text(s: &BirthsSettings, run: &SeatRun, stopped: &[u64], why: Option<&str>) -> String {
+    let held_s = run.spawner_held().or_else(|| run.parent_held()).unwrap_or(0.0) as i64;
     let head = format!(
         "@{} births bar: {} ran {:.0}/s for {}s, its spawner {:.0}/s itself for {}s, past the {}s stop line.",
         run.seat.as_deref().unwrap_or("UNKNOWN"),
@@ -981,7 +1494,7 @@ pub fn stop_text(s: &BirthsSettings, run: &SeatRun, stopped: &[u64], why: Option
         run.rate,
         (run.seen - run.since) as i64,
         run.spawner_rate(),
-        run.spawner_held().unwrap_or(0.0) as i64,
+        held_s,
         s.seat_stop_s as i64
     );
     let argv = run.read.spawner_argv.as_deref().unwrap_or("argv unread");
@@ -992,6 +1505,34 @@ pub fn stop_text(s: &BirthsSettings, run: &SeatRun, stopped: &[u64], why: Option
             run.read.spawner,
             stopped.len().saturating_sub(1),
             stopped.iter().map(u64::to_string).collect::<Vec<_>>().join(" ")
+        ),
+    }
+}
+
+/// What the seat is told in tell-only mode (`stack.hub.births_parent_stop = false`) when a single parent reaches the
+/// stop line: names the pids that would have been SIGSTOPped (or why spared) without sending SIGSTOP.
+pub fn would_stop_text(s: &BirthsSettings, run: &SeatRun, would: &[u64], why: Option<&str>) -> String {
+    let held_s = run.parent_held().or_else(|| run.spawner_held()).unwrap_or(0.0) as i64;
+    let argv = run.read.spawner_argv.as_deref().unwrap_or("argv unread");
+    let head = format!(
+        "@{} births parent bar (tell-only): {} ran {:.0}/s, spawner pid {} `{argv}` ran {:.0}/s itself (parent bar {}) for {}s, past the {}s stop line.",
+        run.seat.as_deref().unwrap_or("UNKNOWN"),
+        run.unit,
+        run.rate,
+        run.read.spawner,
+        run.spawner_rate(),
+        fmt_g(s.parent_bar_per_s),
+        held_s,
+        s.seat_stop_s as i64
+    );
+    match why {
+        Some(why) => format!("{head} Would not have stopped: {why}. Nothing was stopped (stack.hub.births_parent_stop is off)."),
+        None => format!(
+            "{head} Would have stopped (SIGSTOP) pid {} and {} descendant(s) ({}). Nothing was stopped (stack.hub.births_parent_stop is off). {}",
+            run.read.spawner,
+            would.len().saturating_sub(1),
+            would.iter().map(u64::to_string).collect::<Vec<_>>().join(" "),
+            s.seat_cure,
         ),
     }
 }
@@ -1076,6 +1617,21 @@ struct Who {
     reaped: Option<u64>,
 }
 
+/// Split per-unit ranked spawner lists into `(units, unit_spawners)` with `units[u] = unit_spawners[u][0]`.
+fn split_unit_spawners(
+    ranked: impl IntoIterator<Item = (String, Vec<SeatUnit>)>,
+) -> (BTreeMap<String, SeatUnit>, BTreeMap<String, Vec<SeatUnit>>) {
+    let mut units = BTreeMap::new();
+    let mut unit_spawners = BTreeMap::new();
+    for (unit, list) in ranked {
+        if let Some(top) = list.first() {
+            units.insert(unit.clone(), top.clone());
+            unit_spawners.insert(unit, list);
+        }
+    }
+    (units, unit_spawners)
+}
+
 pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceClock, events: &mut dyn ForkEvents) -> Slice {
     let unread = |why: String, cpu_ms: Option<f64>| Slice::Unread { why, cpu_ms };
     if s.slice_s <= 0.0 {
@@ -1097,6 +1653,9 @@ pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceCl
     let mut names: BTreeMap<u64, String> = BTreeMap::new();
     let mut pending: BTreeMap<u64, u64> = BTreeMap::new();
     let mut gone: Vec<u64> = Vec::new();
+    let mut orca_hooks: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut hook_forks: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut hook_kids: BTreeMap<(u64, String), u64> = BTreeMap::new();
     let (mut forks, mut cut) = (0u64, false);
     let mut batch: Vec<ProcEvent> = Vec::new();
     let end = t0 + s.slice_s;
@@ -1135,8 +1694,8 @@ pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceCl
                             Who {
                                 unit: cgroup(proc, spawner),
                                 argv: seat_argv(proc, spawner),
-                                start: stat.as_ref().map(|r| r.0),
-                                reaped: stat.map(|r| r.2),
+                                start: stat.as_ref().map(|r| r.start),
+                                reaped: stat.map(|r| r.reaped),
                             },
                         );
                     }
@@ -1152,10 +1711,25 @@ pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceCl
                         // Its new name, read now: a child gone in a millisecond keeps its parent and loses only its name.
                         let name = comm(proc, u64::from(tgid)).unwrap_or_else(|| "exited before its name was read".into());
                         names.insert(u64::from(tgid), name.clone());
+                        let hook_argv = if maybe_orca_hook_comm(&name) {
+                            seat_argv(proc, u64::from(pid))
+                        } else {
+                            None
+                        };
+                        let is_hook = is_orca_agent_hook(hook_argv.as_deref());
+                        if is_hook {
+                            orca_hooks.insert(u64::from(pid));
+                            *hook_forks.entry(spawner).or_default() += 1;
+                            *hook_kids.entry((spawner, name.clone())).or_default() += 1;
+                        }
                         let kid = by.entry(spawner).or_default().kids.entry(name).or_default();
                         kid.0 += 1;
-                        if kid.1.is_none() {
-                            kid.1 = seat_argv(proc, u64::from(pid));
+                        if is_hook {
+                            if kid.1.is_none() {
+                                kid.1 = hook_argv;
+                            }
+                        } else if kid.1.is_none() || is_orca_agent_hook(kid.1.as_deref()) {
+                            kid.1 = hook_argv.or_else(|| seat_argv(proc, u64::from(pid)));
                         }
                     }
                 }
@@ -1189,15 +1763,42 @@ pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceCl
     for spawner in pending.values() {
         by.entry(*spawner).or_default().kids.entry("fork (no exec)".into()).or_default().0 += 1;
     }
+    for (&pid, w) in &who {
+        if is_orca_agent_hook(w.argv.as_deref()) {
+            orca_hooks.insert(pid);
+        }
+    }
     let mut rolled: BTreeMap<u64, SpawnRow> = BTreeMap::new();
+    let mut seat_rolled: BTreeMap<u64, SpawnRow> = BTreeMap::new();
     for (spawner, row) in by {
-        let into = rolled.entry(root(spawner, &born)).or_default();
+        let root_pid = root(spawner, &born);
+        let into = rolled.entry(root_pid).or_default();
         into.n += row.n;
-        for (kind, (count, sample)) in row.kids {
-            let kid = into.kids.entry(kind).or_default();
+        for (kind, (count, sample)) in &row.kids {
+            let kid = into.kids.entry(kind.clone()).or_default();
             kid.0 += count;
             if kid.1.is_none() {
-                kid.1 = sample;
+                kid.1 = sample.clone();
+            }
+        }
+        if under_hook(spawner, &born, &orca_hooks) {
+            continue;
+        }
+        let seat_n = row.n.saturating_sub(hook_forks.get(&spawner).copied().unwrap_or(0));
+        if seat_n == 0 {
+            continue;
+        }
+        let seat_into = seat_rolled.entry(root_pid).or_default();
+        seat_into.n += seat_n;
+        for (kind, (count, sample)) in row.kids {
+            let rem = count.saturating_sub(hook_kids.get(&(spawner, kind.clone())).copied().unwrap_or(0));
+            if rem == 0 {
+                continue;
+            }
+            let kid = seat_into.kids.entry(kind).or_default();
+            kid.0 += rem;
+            if kid.1.is_none() {
+                kid.1 = sample.filter(|a| !is_orca_agent_hook(Some(a.as_str())));
             }
         }
     }
@@ -1206,6 +1807,7 @@ pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceCl
         *short.entry(root(*pid, &born)).or_default() += 1;
     }
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut seat_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut owned = 0u64;
     let mut roots: Vec<Spawner> = Vec::new();
     let mut seat_rows: BTreeMap<String, BTreeMap<u64, &SpawnRow>> = BTreeMap::new();
@@ -1221,15 +1823,18 @@ pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceCl
         owned += row.n;
         *counts.entry(unit.clone()).or_default() += row.n;
         if seat_unit(unit) {
-            seat_rows.entry(unit.clone()).or_default().insert(*pid, row);
-            add_kinds(kinds.entry(unit.clone()).or_default(), &row.kids);
+            if let Some(srow) = seat_rolled.get(pid) {
+                *seat_counts.entry(unit.clone()).or_default() += srow.n;
+                seat_rows.entry(unit.clone()).or_default().insert(*pid, srow);
+                add_kinds(kinds.entry(unit.clone()).or_default(), &srow.kids);
+            }
         }
         let child_cores = if measure_cores {
-            task_row(proc, *pid).and_then(|(start, _, after)| {
-                if w.start != Some(start) {
+            task_row(proc, *pid).and_then(|t| {
+                if w.start != Some(t.start) {
                     return None;
                 }
-                Some(after.checked_sub(w.reaped?)? as f64 / USER_HZ / span)
+                Some(t.reaped.checked_sub(w.reaped?)? as f64 / USER_HZ / span)
             })
         } else {
             None
@@ -1253,33 +1858,32 @@ pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceCl
         );
         return unread(why, Some(spent(clock, cpu0)));
     }
-    let units: BTreeMap<String, SeatUnit> = seat_rows
-        .into_iter()
-        .map(|(unit, rows)| {
-            let n = counts.get(&unit).copied().unwrap_or(0);
-            let (&spawner, row) = rows
-                .iter()
-                .max_by(|a, b| a.1.n.cmp(&b.1.n).then_with(|| b.0.cmp(a.0)))
-                .expect("a seat unit has a row");
-            let (kid, (kid_n, kid_argv)) = row
-                .kids
-                .iter()
-                .max_by(|a, b| a.1 .0.cmp(&b.1 .0).then_with(|| a.0.cmp(b.0)))
-                .map_or(("?".to_owned(), (0, None)), |(k, v)| (k.clone(), v.clone()));
-            let w = who.get(&spawner);
-            let read = SeatUnit {
-                n,
-                spawner,
-                spawner_n: row.n,
-                spawner_argv: w.and_then(|w| w.argv.clone()),
-                spawner_start: w.and_then(|w| w.start),
-                kid,
-                kid_n,
-                kid_argv,
-            };
-            (unit, read)
-        })
-        .collect();
+    let (units, unit_spawners) = split_unit_spawners(seat_rows.into_iter().map(|(unit, rows)| {
+        let n = seat_counts.get(&unit).copied().unwrap_or(0);
+        let mut list: Vec<SeatUnit> = rows
+            .into_iter()
+            .map(|(spawner, row)| {
+                let (kid, (kid_n, kid_argv)) = row
+                    .kids
+                    .iter()
+                    .max_by(|a, b| a.1 .0.cmp(&b.1 .0).then_with(|| a.0.cmp(b.0)))
+                    .map_or(("?".to_owned(), (0, None)), |(k, v)| (k.clone(), v.clone()));
+                let w = who.get(&spawner);
+                SeatUnit {
+                    n,
+                    spawner,
+                    spawner_n: row.n,
+                    spawner_argv: w.and_then(|w| w.argv.clone()),
+                    spawner_start: w.and_then(|w| w.start),
+                    kid,
+                    kid_n,
+                    kid_argv,
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| b.spawner_n.cmp(&a.spawner_n).then_with(|| a.spawner.cmp(&b.spawner)));
+        (unit, list)
+    }));
     let mut ranked: Vec<(String, u64)> = counts.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked.truncate(s.top);
@@ -1317,6 +1921,7 @@ pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceCl
         top_kid,
         cpu_ms: spent(clock, cpu0),
         units,
+        unit_spawners,
         kinds,
         spawners: roots,
         reapers,
@@ -1373,8 +1978,7 @@ fn sample_ids(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceClock, fallb
                     None => exited += 1,
                     Some(name) => {
                         if seat_unit(&name) {
-                            let (by, born) = spawned.entry(name.clone()).or_default();
-                            count_spawned(proc, pid, by, born);
+                            count_spawned(proc, pid, spawned.entry(name.clone()).or_default());
                         }
                         let kid = kids.entry((name.clone(), comm)).or_default();
                         kid.0 += 1;
@@ -1405,14 +2009,15 @@ fn sample_ids(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceClock, fallb
         );
         return unread(why, Some(spent(clock, cpu0)));
     }
-    let units: BTreeMap<String, SeatUnit> = spawned
-        .into_iter()
-        .filter(|(_, (by, _))| !by.is_empty())
-        .map(|(unit, (by, born))| {
-            let n = counts.get(&unit).copied().unwrap_or(0);
-            (unit.clone(), seat_spawner(proc, by, &born, n))
-        })
-        .collect();
+    let (units, unit_spawners) = split_unit_spawners(
+        spawned
+            .into_iter()
+            .filter(|(_, seat)| !seat.by.is_empty())
+            .map(|(unit, seat)| {
+                let n = counts.get(&unit).copied().unwrap_or(0);
+                (unit, seat_spawners(proc, seat, n))
+            }),
+    );
     let mut ranked: Vec<(String, u64)> = counts.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked.truncate(s.top);
@@ -1440,6 +2045,7 @@ fn sample_ids(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceClock, fallb
         top_kid,
         cpu_ms: spent(clock, cpu0),
         units,
+        unit_spawners,
         kinds,
         spawners: Vec::new(),
         reapers: Vec::new(),

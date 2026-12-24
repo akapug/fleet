@@ -3,7 +3,15 @@
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
 pub const DUTY: &str = "gates, land, Judge, keeper, pushhook";
 
+#[cfg(test)]
+#[path = "../../../testsupport/census_row.rs"]
+mod census_row;
+// The one wait for an event (rust/testsupport/wait.rs).
+#[cfg(test)]
+#[path = "../../../testsupport/wait.rs"]
+mod testwait;
 pub mod commitguard;
+pub mod escalation;
 pub mod evalstatus;
 pub mod gate;
 pub(crate) mod gate_ledger;
@@ -11,9 +19,9 @@ pub mod gate_mint;
 pub(crate) mod gate_reuse;
 pub mod gate_run;
 pub mod gate_shards;
-pub mod keeper;
 pub mod land;
 pub(crate) mod land_lease;
+pub(crate) mod patch_lines;
 pub mod pushhook;
 pub mod switch_arrivals;
 pub mod watch;
@@ -27,6 +35,7 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     let mut out = fleetd_judge::heap_census();
     out.extend(land::lander::caches_census());
     out.extend(land::lander::meter::census());
+    out.push(land::stand::lifecycle_census());
     out
 }
 
@@ -158,10 +167,6 @@ pub(crate) const MAX_SAFE_SECS: u64 = 253_402_300_799;
 
 pub(crate) fn safe_duration_secs(secs: f64) -> std::time::Duration {
     fleetd_infra::time::safe_duration_secs(secs)
-}
-
-pub(crate) fn safe_system_time(epoch_secs: f64) -> std::time::SystemTime {
-    fleetd_infra::time::safe_system_time(epoch_secs)
 }
 
 /// The unit tests' allocator: System's, counting each thread's heap high water for the ledger-stream memory teeth.

@@ -2,11 +2,12 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fleetd_infra::fs::{configwrite, read_no_follow, replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::configwrite::{self, Unsaved};
+use fleetd_infra::fs::{read_no_follow, replace_atomic, ReplaceOptions};
 use fleetd_infra::json;
 use fleetd_infra::peer::effective_uid;
 use fleetd_infra::regex::python;
@@ -33,43 +34,99 @@ fn read_json_object(path: &Path) -> Result<Option<Map<String, Value>>, String> {
 /// The one copy kept beside a file fleet writes, named for it: the bytes that stood there before fleet's rows went in.
 pub(crate) const BACKUP_SUFFIX: &str = ".fleet-backup";
 
-/// Write `doc` over `path`. A file that stood there keeps its mode (a new one is private) and leaves one copy beside it
-/// ([`BACKUP_SUFFIX`]), taken at the first write and again only when fleet's hooks enter a file that holds none, so the
-/// copy is the user's file and never one of fleet's own renders over it (0.1.2 left neither).
-fn write_json_object(path: &Path, doc: Map<String, Value>, trailing_nl: bool) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let mut mode = 0o600;
-    if let Ok(md) = fs::symlink_metadata(path) {
-        mode = md.mode() & 0o777;
-        let (was, cut) = read_no_follow(path, CONFIG_MAX_BYTES, false).map_err(|e| e.to_string())?;
-        if cut { return Err("exceeds 16 MiB size cap".to_owned()); }
-        let holds = |hooks: Option<&Value>| !handlers(hooks, is_fleet).is_empty();
-        let entering = holds(doc.get("hooks")) && !json::decode::<Value>(&was).is_ok_and(|old| holds(old.get("hooks")));
-        let copy = PathBuf::from(format!("{}{BACKUP_SUFFIX}", path.display()));
-        if entering || fs::symlink_metadata(&copy).is_err() {
-            replace_atomic(&copy, &was, ReplaceOptions { mode }).map_err(|e| format!("{}: {e}", copy.display()))?;
-        }
-    }
-    let mut bytes = serde_json::to_vec_pretty(&Value::Object(doc)).map_err(|e| format!("encode JSON: {e}"))?;
-    if trailing_nl { bytes.push(b'\n'); }
-    replace_atomic(path, &bytes, ReplaceOptions { mode }).map_err(|e| e.to_string())
+/// Keep the bytes of `path` beside it under [`BACKUP_SUFFIX`], in its mode.
+// writes: <claude home>/settings.json; named door.hook_homes
+pub(crate) fn keep_copy(path: &Path, was: &str) -> Result<(), String> {
+    let copy = PathBuf::from(format!("{}{BACKUP_SUFFIX}", path.display()));
+    let mode = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.mode() & 0o777;
+    replace_atomic(&copy, was.as_bytes(), ReplaceOptions { mode }).map_err(|e| format!("{}: {e}", copy.display()))
 }
 
-/// Take fleet's hooks, any generation's, out of one Claude home's settings.json, every other hook and key kept; dry unless
-/// `apply`. -> how many commands were (or would be) taken out.
-pub(crate) fn remove_hooks(home: &Path, apply: bool) -> Result<usize, String> {
-    let path = home.join("settings.json");
-    let mut doc = read_json_object(&path)?.ok_or("no settings.json there")?;
-    let found = handlers(doc.get("hooks"), is_fleet).len();
-    if found > 0 && apply {
-        if let Some(hooks) = doc.get_mut("hooks").and_then(Value::as_object_mut) {
+/// Take every mode bit past 600 from `path` and the copy beside it.
+// writes: <claude home>/settings.json; named door.hook_homes
+pub(crate) fn narrow(path: &Path) -> std::io::Result<()> {
+    for file in [path.to_path_buf(), PathBuf::from(format!("{}{BACKUP_SUFFIX}", path.display()))] {
+        match fs::symlink_metadata(&file) {
+            Ok(md) if md.is_file() && md.mode() & 0o177 != 0 => fs::set_permissions(&file, fs::Permissions::from_mode(md.mode() & 0o600))?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether [`keep_copy`] has kept one of `path`.
+pub(crate) fn has_copy(path: &Path) -> bool {
+    fs::symlink_metadata(format!("{}{BACKUP_SUFFIX}", path.display())).is_ok()
+}
+
+/// The config writer's backups dir a settings map names ([`BACKUPS_KEY`]), which holds the lock every writer of one file
+/// takes: a writer of a home's files that named another would take another lock.
+pub(crate) fn backups_dir(settings: &Map<String, Value>) -> Result<&Path, String> {
+    settings.get(BACKUPS_KEY).and_then(Value::as_str).filter(|s| !s.is_empty()).map(Path::new)
+        .ok_or_else(|| format!("{BACKUPS_KEY} must resolve to a path"))
+}
+
+/// The one door fleet changes a JSON file of a seat's home by: `change` gets the document as it stands under the config
+/// writer's lock ([`configwrite::update`]) and whether the file was there, and says whether to write, so of many starts on
+/// one home none drops the key another wrote. Without `backups` it is asked and nothing is written. A file that is no JSON
+/// object is refused and left as it is ([`Unsaved::Change`]), as is one that does not read or is a link ([`Unsaved::Read`]).
+///
+/// A file that stood there keeps its mode (a new one is private) and leaves one copy beside it ([`BACKUP_SUFFIX`]), taken
+/// at the first write and again only when fleet's hooks enter a file that holds none, so the copy is the user's file and
+/// never one of fleet's own renders over it (0.1.2 left neither). -> true when it wrote, or would.
+// writes: <claude home>/settings.json; named door.hook_homes
+pub(crate) fn update_json(
+    path: &Path, backups: Option<&Path>, mut change: impl FnMut(&mut Map<String, Value>, bool) -> Result<bool, String>,
+) -> Result<bool, Unsaved<String>> {
+    // The text to write, and whether fleet's hooks enter with it.
+    let mut wanted = |was: Option<&str>| -> Result<Option<(String, bool)>, String> {
+        let mut doc = match was.map(|text| json::decode::<Value>(text.as_bytes())) {
+            None => Map::new(),
+            Some(Ok(Value::Object(doc))) => doc,
+            Some(Ok(_)) => return Err("root must be a JSON object".to_owned()),
+            Some(Err(e)) => return Err(format!("invalid JSON: {e}")),
+        };
+        let held = !handlers(doc.get("hooks"), is_fleet).is_empty();
+        if !change(&mut doc, was.is_some())? { return Ok(None); }
+        let enter = !held && !handlers(doc.get("hooks"), is_fleet).is_empty();
+        let text = serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| format!("encode JSON: {e}"))?;
+        Ok(Some((text + "\n", enter)))
+    };
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    if matches!(fs::metadata(dir), Err(e) if e.kind() == ErrorKind::NotFound) {
+        let would = wanted(None).map_err(Unsaved::Change)?.is_some();
+        if !would || backups.is_none() { return Ok(would); }
+        fs::create_dir_all(dir).map_err(|e| Unsaved::Change(format!("{}: {e}", dir.display())))?;
+    }
+    // The fleet home is a link to the account it runs on; the writer opens no folder through a link.
+    let real = fs::canonicalize(dir).map_err(|e| Unsaved::Change(format!("{}: {e}", dir.display())))?.join(path.file_name().unwrap_or_default());
+    let Some(backups) = backups else {
+        let got = configwrite::read(&real).map_err(Unsaved::Read)?;
+        return wanted(got.exists.then_some(got.content.as_str())).map(|text| text.is_some()).map_err(Unsaved::Change);
+    };
+    let mut locked = false; // the first look is before the lock: a copy waits for the second
+    configwrite::update(&real, "json", backups, |got| {
+        let Some((text, enter)) = wanted(got.exists.then_some(got.content.as_str()))? else { return Ok(None) };
+        if locked && got.exists && (enter || !has_copy(&real)) { keep_copy(&real, &got.content)?; }
+        locked = true;
+        Ok(Some(text))
+    }).map(|wrote| wrote.is_some())
+}
+
+/// Take fleet's hooks, any generation's, out of one Claude home's settings.json, every other hook and key kept; dry without
+/// `backups`. -> how many commands were (or would be) taken out.
+// writes: <claude home>/settings.json; asked fleet seat supervise --remove-hooks
+pub(crate) fn remove_hooks(home: &Path, backups: Option<&Path>) -> Result<usize, String> {
+    let mut found = 0;
+    update_json(&home.join("settings.json"), backups, |doc, existed| {
+        if !existed { return Err("no settings.json there".to_owned()); }
+        found = handlers(doc.get("hooks"), is_fleet).len();
+        if let (true, Some(hooks)) = (found > 0, doc.get_mut("hooks").and_then(Value::as_object_mut)) {
             place_rows(hooks, Map::new());
             if hooks.is_empty() { doc.remove("hooks"); }
         }
-        write_json_object(&path, doc, false)?;
-    }
+        Ok(found > 0)
+    }).map_err(|e| e.to_string())?;
     Ok(found)
 }
 
@@ -90,33 +147,97 @@ pub fn require_prompt_hook(seat: &str, record: &Map<String, Value>) -> Result<&'
 
 /// Ensure a seat's prompt hook file and (for Devin) its MCP header-file config are ready before launch.
 pub fn ensure_for_seat(seat: &str, record: &Map<String, Value>, settings: &Map<String, Value>) -> Result<(), String> {
+    require_prompt_hook(seat, record)?;
+    install(seat, record, settings, true).map(|_| ())
+}
+
+/// What a seat's hook files are beside what fleet writes now ([`seat_hooks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatHooks {
+    /// Its CLI has no hook file fleet writes.
+    Hookless,
+    /// Its CLI has one, and its record names no folder to find it in.
+    Unnamed,
+    Current,
+    /// They differ from what fleet writes now: written when asked to, else left.
+    Stale,
+}
+
+/// A seat's hook files judged by the writer its start runs, and written by it when `apply`: `fleet seat rerender
+/// --hooks`' plan and its apply are this one call, so neither can answer for a seat the other does not. WHY: the
+/// apply ran a second renderer that knew only agy and a `hooks_file` word, and put two marker keys in a Claude
+/// file; the plan asked nobody. A Devin seat's red hooks dot outlived the repair its own plan promised.
+pub fn seat_hooks(seat: &str, record: &Map<String, Value>, seats_root: &Path, settings: &Map<String, Value>, apply: bool) -> Result<SeatHooks, String> {
+    if crate::vendor_trust::vendor_cli(record).as_deref() == Some("opencode") {
+        return opencode_hooks(record, seats_root, settings, apply).map(SeatHooks::of);
+    }
+    match program_row(record) {
+        Some(program) if program.hooks.is_some() => Ok(install(seat, record, settings, apply)?.map_or(SeatHooks::Unnamed, SeatHooks::of)),
+        _ => Ok(SeatHooks::Hookless),
+    }
+}
+
+impl SeatHooks {
+    fn of(stale: bool) -> Self {
+        if stale { Self::Stale } else { Self::Current }
+    }
+}
+
+/// When a seat already running takes its rewritten hooks up. OpenCode watches its plugin and Claude Code its settings file;
+/// Devin reads its hooks only as it starts, and no other CLI is known to read them again.
+pub fn taken_up(record: &Map<String, Value>) -> &'static str {
+    let claude = program_row(record).is_some_and(|p| matches!(p.harness, crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY));
+    if claude || crate::vendor_trust::vendor_cli(record).as_deref() == Some("opencode") {
+        "a running seat takes it up at once"
+    } else {
+        "a running seat takes it up at its next start"
+    }
+}
+
+/// The install itself. -> whether a file differed from what fleet writes now (and, when `apply`, was written); None when the
+/// record names no folder its hook file is in.
+fn install(seat: &str, record: &Map<String, Value>, settings: &Map<String, Value>, apply: bool) -> Result<Option<bool>, String> {
     let program = require_prompt_hook(seat, record)?;
     let hook_home = program.hooks.unwrap_or("unknown");
     if hook_home == AGY_HOOK_HOME {
         // agy reads the host's one hooks file (`seats.vendor_cli_hooks_file` agy=), never a file under the seat's
         // config_home: the stub this branch used to write into `<config_home>/hooks.json` was a file agy never opens.
         let fail = |why: String| format!("{seat} (program {}, hook home {hook_home}): {why}", program.name);
-        let path = settings.get(AGY_FILE_KEY).and_then(Value::as_str).filter(|s| !s.is_empty())
+        let path = trimmed(record, "hooks_file").or_else(|| settings.get(AGY_FILE_KEY).and_then(Value::as_str).filter(|s| !s.is_empty()))
             .ok_or_else(|| fail(format!("{AGY_FILE_KEY} has no agy= word: agy's hooks file is unnamed")))?;
-        return ensure_agy(Path::new(path), settings).map(|_| ()).map_err(fail);
+        return ensure_agy(Path::new(path), settings, apply).map(Some).map_err(fail);
     }
-    let hook_file = match hook_home {
-        "claude-settings" => trimmed(record, "config_home").map(|d| Path::new(d).join("settings.json")),
-        "devin-config" => trimmed(record, "config_file").map(PathBuf::from).or_else(|| trimmed(record, "config_home").map(|d| Path::new(d).join("config.json"))),
-        "cursor-hooks" => trimmed(record, "hooks_file").map(PathBuf::from).or_else(|| trimmed(record, "config_home").map(|d| Path::new(d).join("hooks.json"))),
-        _ => None,
-    };
-    if let Some(path) = hook_file {
-        ensure_hook_file(seat, program, hook_home, &path, settings)?;
-    }
+    let mut stale = hook_file(hook_home, record).map(|path| ensure_hook_file(seat, program, hook_home, &path, settings, apply)).transpose()?;
     if hook_home == "devin-config" {
         let dir = trimmed(record, "config_home").map(PathBuf::from)
             .or_else(|| trimmed(record, "config_file").and_then(|p| Path::new(p).parent().map(Path::to_path_buf)));
         if let Some(config_dir) = dir {
-            ensure_devin_mcp(&config_dir, settings)?;
+            let mcp = ensure_devin_mcp(&config_dir, settings, apply)?;
+            stale = stale.map(|hooks| hooks || mcp);
         }
     }
-    Ok(())
+    Ok(stale)
+}
+
+/// The file of the seat's own home its hook rows stand in.
+fn hook_file(hook_home: &str, record: &Map<String, Value>) -> Option<PathBuf> {
+    match hook_home {
+        "claude-settings" => trimmed(record, "config_home").map(|d| Path::new(d).join("settings.json")),
+        "devin-config" => trimmed(record, "config_file").map(PathBuf::from).or_else(|| trimmed(record, "config_home").map(|d| Path::new(d).join("config.json"))),
+        "cursor-hooks" => trimmed(record, "hooks_file").map(PathBuf::from).or_else(|| trimmed(record, "config_home").map(|d| Path::new(d).join("hooks.json"))),
+        _ => None,
+    }
+}
+
+/// Whether the seat's hook file, as it stands, has a row that asks this fleet before a tool runs: a seat started on it is
+/// guarded, if by an older set. A retired client's row guards nothing; a file that does not read holds none.
+pub(crate) fn holds_guard(record: &Map<String, Value>, settings: &Map<String, Value>) -> bool {
+    let Some(hook_home) = program_row(record).and_then(|program| program.hooks) else { return false };
+    let agy = hook_home == AGY_HOOK_HOME;
+    let path = if agy { trimmed(record, "hooks_file").or_else(|| settings.get(AGY_FILE_KEY).and_then(Value::as_str)).map(PathBuf::from) } else { hook_file(hook_home, record) };
+    let Some(Ok(Some(doc))) = path.map(|path| read_json_object(&path)) else { return false };
+    let asks = |hook: &Value| agy || hook.get("command").and_then(Value::as_str).is_some_and(is_fleet_command);
+    handlers(doc.get(if agy { AGY_NAME } else { "hooks" }), asks).iter().any(|row| row.event == "PreToolUse")
 }
 
 pub const ARTIFACT_ROOT_KEY: &str = "seats.artifact_root";
@@ -164,35 +285,39 @@ pub(crate) fn seed_claude_attribution(doc: &mut Map<String, Value>, settings: &M
     Ok(true)
 }
 
-fn ensure_hook_file(seat: &str, program: &Family, hook_home: &str, path: &Path, settings: &Map<String, Value>) -> Result<(), String> {
+/// -> whether the file differed from what fleet writes now; written only when `apply`.
+// writes: <the agent's home>/settings.json, ~/.gemini/config/hooks.json: at a start, and again while the agent runs when fleet's hooks are not in it; shipped seats.dot_remedies
+fn ensure_hook_file(seat: &str, program: &Family, hook_home: &str, path: &Path, settings: &Map<String, Value>, apply: bool) -> Result<bool, String> {
     let fail = |why: String| format!("{seat} (program {}, hook home {hook_home}): cannot install UserPromptSubmit hook in {}: {why}", program.name, path.display());
-    let found = read_json_object(path).map_err(fail)?;
-    let existed = found.is_some();
-    let mut doc = found.unwrap_or_default();
-    let hooks_obj = doc.entry("hooks".to_string()).or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut().ok_or_else(|| fail("hooks field is not an object".into()))?;
     let shape = match hook_home {
-        "claude-settings" => Shape::Claude,
-        "devin-config" => Shape::Devin,
-        _ => {
-            // Every other hook home keeps its one prompt hook as it was: Claude's event set below is Claude's.
-            if !hooks_obj.contains_key("UserPromptSubmit") {
+        "claude-settings" => Some(Shape::Claude),
+        "devin-config" => Some(Shape::Devin),
+        _ => None,
+    };
+    let backups = backups_dir(settings).map_err(fail)?;
+    let wrote = update_json(path, apply.then_some(backups), |doc, existed| {
+        let hooks_obj = doc.entry("hooks".to_string()).or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut().ok_or("hooks field is not an object")?;
+        let before = hooks_obj.clone();
+        match shape {
+            Some(shape) => fleet_rows(hooks_obj, settings, shape)?,
+            // Every other hook home keeps its one prompt hook as it was: Claude's event set is Claude's.
+            None if !hooks_obj.contains_key("UserPromptSubmit") => {
                 hooks_obj.insert("UserPromptSubmit".to_string(), json!([{"hooks": [{"type": "command", "command": "fleet hook UserPromptSubmit"}]}]));
             }
-            return write_json_object(path, doc, false).map_err(fail);
+            None => {}
         }
-    };
-    let before = hooks_obj.clone();
-    fleet_rows(hooks_obj, settings, shape).map_err(fail)?;
-    let hooks_current = existed && *hooks_obj == before;
-    // Grok, Cursor and Pi also load Claude hooks, but do not run the Claude harness.
-    // A bad seats.claude_attribution skips the seed, never the hook install (see home.rs render_for_launch).
-    let seeded = matches!(program.harness, crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY)
-        && seed_claude_attribution(&mut doc, settings).unwrap_or(false);
-    if hooks_current && !seeded {
-        return Ok(());
-    }
-    write_json_object(path, doc, false).map_err(fail)
+        let hooks_current = existed && *hooks_obj == before;
+        // Grok, Cursor and Pi also load Claude hooks, but do not run the Claude harness.
+        // A bad seats.claude_attribution skips the seed, never the hook install: a seat that cannot start is an
+        // arrest, a missing attribution only a visible trailer the land rung refuses.
+        let seeded = shape.is_some() && matches!(program.harness, crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY)
+            && seed_claude_attribution(doc, settings).unwrap_or(false);
+        Ok(!hooks_current || seeded)
+    }).map_err(|e| fail(e.to_string()))?;
+    // The file is the seat's alone, and so is the copy kept beside it: either may hold a token.
+    if wrote && apply { narrow(path).map_err(|e| fail(e.to_string()))?; }
+    Ok(wrote)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,7 +482,6 @@ const AGY_EVENTS: [(&str, &str, bool); 5] = [
     ("PreInvocation", "PreToolUse", false),
     ("Stop", "Stop", false),
 ];
-const AGY_ATTEMPTS: usize = 2;
 
 fn agy_neutral(event: &str) -> &'static str {
     match event {
@@ -379,19 +503,21 @@ pub fn agy_hooks(settings: &Map<String, Value>) -> Result<Map<String, Value>, St
     Ok(out)
 }
 
-pub fn ensure_agy(path: &Path, settings: &Map<String, Value>) -> Result<bool, String> {
+// writes: <the agent's home>/settings.json, ~/.gemini/config/hooks.json: at a start, and again while the agent runs when fleet's hooks are not in it; shipped seats.dot_remedies
+fn ensure_agy(path: &Path, settings: &Map<String, Value>, apply: bool) -> Result<bool, String> {
     let named = Value::Object(agy_hooks(settings)?);
-    let backups = settings.get(BACKUPS_KEY).and_then(Value::as_str).filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("{BACKUPS_KEY} must resolve to a path"))?;
+    let backups = backups_dir(settings)?;
     // A fresh host or estate fixture has no ~/.gemini/config yet; create only when absent so a symlinked parent still
     // trips configwrite::open_parent (O_NOFOLLOW).
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if matches!(fs::symlink_metadata(parent), Err(e) if e.kind() == ErrorKind::NotFound) {
+            if !apply {
+                return Ok(true);
+            }
             fs::create_dir_all(parent).map_err(|e| format!("{} parent could not be made: {e}", path.display()))?;
         }
     }
-    for _attempt in 0..AGY_ATTEMPTS {
-        let got = configwrite::read(path).map_err(|e| format!("{} will not read: {}", path.display(), e.message))?;
+    let render = |got: &configwrite::Read| {
         let mut doc = if got.exists {
             match serde_json::from_str::<Value>(&got.content) {
                 Ok(Value::Object(doc)) => doc,
@@ -402,17 +528,21 @@ pub fn ensure_agy(path: &Path, settings: &Map<String, Value>) -> Result<bool, St
             Map::new()
         };
         if got.exists && doc.get(AGY_NAME) == Some(&named) {
-            return Ok(false);
+            return Ok(None);
         }
         doc.insert(AGY_NAME.to_owned(), named.clone());
-        let text = serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| format!("encode JSON: {e}"))?;
-        match configwrite::write(path, &format!("{text}\n"), &got.revision, "json", Path::new(backups)) {
-            Ok(_) => return Ok(true),
-            Err(e) if e.is_conflict() => continue,
-            Err(e) => return Err(format!("{}: its hooks could not be written: {}", path.display(), e.message)),
-        }
-    }
-    Err(format!("{} changed under each of {AGY_ATTEMPTS} writes; its hooks were left as they are", path.display()))
+        serde_json::to_string_pretty(&Value::Object(doc)).map(|text| Some(format!("{text}\n"))).map_err(|e| format!("encode JSON: {e}"))
+    };
+    let saved = if apply {
+        configwrite::update(path, "json", backups, render).map(|wrote| wrote.is_some())
+    } else {
+        configwrite::read(path).map_err(Unsaved::Read).and_then(|got| render(&got).map(|text| text.is_some()).map_err(Unsaved::Change))
+    };
+    saved.map_err(|why| match why {
+        Unsaved::Change(why) => why,
+        Unsaved::Read(e) => format!("{} will not read: {}", path.display(), e.message),
+        Unsaved::Write(e) => format!("{}: its hooks could not be written: {}", path.display(), e.message),
+    })
 }
 
 /// The release's pass over agy's hooks file at each green flip: a file that already holds fleet's named hook is rendered
@@ -423,7 +553,7 @@ pub fn converge_agy(settings: &Map<String, Value>) -> String {
         return format!("unnamed ({AGY_FILE_KEY} has no agy= word)");
     };
     match read_json_object(path) {
-        Ok(Some(doc)) if doc.contains_key(AGY_NAME) => match ensure_agy(path, settings) {
+        Ok(Some(doc)) if doc.contains_key(AGY_NAME) => match ensure_agy(path, settings, true) {
             Ok(true) => format!("{} rendered", path.display()),
             Ok(false) => format!("{} current", path.display()),
             Err(why) => format!("refused ({why})"),
@@ -456,10 +586,15 @@ fn opencode_plugin(settings: &Map<String, Value>) -> Result<String, String> {
     Ok(format!("// Fleet writes this file at each start of the seat and at each release.\nconst LINE = {line};\nconst LINE_CARRY = {carry};\nconst LIMIT_S = {};\n\n{}", row.timeout_s, include_str!("opencode_plugin.js")))
 }
 
-/// Make `config`, a real folder, hold the plugin as it is rendered now. -> true when it wrote.
-fn write_opencode(config: &Path, plugin: &str) -> Result<bool, String> {
+/// Make `config`, a real folder, hold the plugin as it is rendered now. -> true when the file differed; written only when
+/// `apply`.
+// writes: fleet's own
+fn write_opencode(config: &Path, plugin: &str, apply: bool) -> Result<bool, String> {
     let path = config.join(OPENCODE_PLUGIN);
     let dir = path.parent().unwrap_or(config);
+    if !apply && matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == ErrorKind::NotFound) {
+        return Ok(true);
+    }
     crate::home::create_private_dir(dir).map_err(|e| e.to_string())?;
     if fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))? != dir {
         return Err(format!("{} leads out of the seat's own folder", dir.display()));
@@ -470,6 +605,9 @@ fn write_opencode(config: &Path, plugin: &str) -> Result<bool, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{}: {e}", path.display())),
     }
+    if !apply {
+        return Ok(true);
+    }
     replace_atomic(&path, plugin.as_bytes(), ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(true)
 }
@@ -479,8 +617,19 @@ pub(crate) fn ensure_opencode(record: &Map<String, Value>, seats_root: &Path, se
     if crate::vendor_trust::vendor_cli(record).as_deref() != Some("opencode") {
         return Ok(());
     }
+    opencode_hooks(record, seats_root, settings, true).map(|_| ())
+}
+
+/// An OpenCode seat's plugin beside the one fleet writes now. -> whether it differed; its folder is made and the plugin written
+/// only when `apply`.
+fn opencode_hooks(record: &Map<String, Value>, seats_root: &Path, settings: &Map<String, Value>, apply: bool) -> Result<bool, String> {
+    let plugin = opencode_plugin(settings)?;
+    let made = trimmed(record, "seat").is_some_and(|seat| fs::symlink_metadata(seats_root.join(seat).join("opencode/config")).is_ok());
+    if !apply && !made {
+        return Ok(true);
+    }
     let config = crate::vendor_trust::opencode_config_dir(record, seats_root).map_err(|e| e.to_string())?;
-    write_opencode(&config, &opencode_plugin(settings)?).map(|_| ())
+    write_opencode(&config, &plugin, apply)
 }
 
 /// The release's pass over the seats' plugins at each green flip: one that is there is rendered again, and a seat with none is
@@ -495,7 +644,7 @@ pub(crate) fn converge_opencode(seats_root: &Path, settings: &Map<String, Value>
         if fs::symlink_metadata(config.join(OPENCODE_PLUGIN)).is_err() {
             continue;
         }
-        match plugin.as_deref().map_err(String::clone).and_then(|plugin| write_opencode(&config, plugin)) {
+        match plugin.as_deref().map_err(String::clone).and_then(|plugin| write_opencode(&config, plugin, true)) {
             Ok(true) => written += 1,
             Ok(false) => current += 1,
             Err(why) => left.push(format!("{}: {why}", seat.file_name().to_string_lossy())),
@@ -592,11 +741,17 @@ pub struct HookRows {
     devin: Result<Map<String, Value>, String>,
     agy: Result<Map<String, Value>, String>,
     opencode: Result<String, String>,
+    devin_mcps: usize,
 }
 
 impl HookRows {
     pub fn read(settings: &Map<String, Value>) -> Self {
-        Self { claude: wanted_rows(settings, Shape::Claude), devin: wanted_rows(settings, Shape::Devin), agy: agy_hooks(settings), opencode: opencode_plugin(settings) }
+        Self { claude: wanted_rows(settings, Shape::Claude), devin: wanted_rows(settings, Shape::Devin), agy: agy_hooks(settings), opencode: opencode_plugin(settings), devin_mcps: parse_devin_mcp_servers(settings).map_or(1, |s| s.len()) }
+    }
+
+    /// Whether this estate gives Devin seats any MCP server ([`DEVIN_MCP_KEY`]). Words that do not parse count as some.
+    pub fn gives_devin_mcps(&self) -> bool {
+        self.devin_mcps > 0
     }
 
     /// An OpenCode seat's [`OPENCODE_PLUGIN`], whole, or why fleet cannot render it.
@@ -609,7 +764,7 @@ impl HookRows {
         Self::read(&crate::duty::hook_settings(global_dir))
     }
 
-    /// `doc`, a whole hook file of the kind `hook_home` names ([`crate::recipe::HOOK_HOMES`]), as the writer would leave it.
+    /// `doc`, a whole hook file of the kind `hook_home` names ([`crate::recipe`]), as the writer would leave it.
     /// None for a kind fleet writes no rows into.
     pub fn written(&self, hook_home: &str, doc: &Map<String, Value>) -> Option<Result<Map<String, Value>, String>> {
         let rows = match hook_home {
@@ -797,23 +952,17 @@ pub(crate) fn with_code_mode(doc: &mut Map<String, Value>, on: bool) -> Result<b
 
 /// Converge `env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` on one Claude home's `settings.json`.
 /// Returns `Ok(true)` when rewritten, `Ok(false)` when unchanged (or absent when `!create_if_absent`).
-pub(crate) fn converge_code_mode_file(home: &Path, on: bool, create_if_absent: bool) -> Result<bool, String> {
-    let path = home.join("settings.json");
-    let mut doc = match read_json_object(&path)? {
-        Some(doc) => doc,
-        None if create_if_absent && on => Map::new(),
-        None => return Ok(false),
-    };
-    if !with_code_mode(&mut doc, on)? {
-        return Ok(false);
-    }
-    write_json_object(&path, doc, false)?;
-    Ok(true)
+// writes: <claude home>/settings.json; named door.hook_homes
+pub(crate) fn converge_code_mode_file(home: &Path, on: bool, create_if_absent: bool, backups: &Path) -> Result<bool, String> {
+    update_json(&home.join("settings.json"), Some(backups), |doc, existed| {
+        if existed || (create_if_absent && on) { with_code_mode(doc, on) } else { Ok(false) }
+    }).map_err(|e| e.to_string())
 }
 
 /// Converge every listed hook home's `settings.json` on fleet's hook rows and, for homes in `claude_homes` outside
 /// `proxy_root`, on `env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` (`"1"` when in `opted_homes`, removed otherwise).
 /// Any home in `claude_homes` outside `proxy_root` not already in `homes` also has its code-mode word converged.
+// writes: <claude home>/settings.json; named door.hook_homes
 pub(crate) fn converge_homes_with_code_mode(
     homes: &[PathBuf],
     settings: &Map<String, Value>,
@@ -824,80 +973,36 @@ pub(crate) fn converge_homes_with_code_mode(
     let mut out = HomesApplied::default();
     let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     let is_proxy = |real: &Path| !proxy_root.as_os_str().is_empty() && real.starts_with(proxy_root);
-    for home in homes {
+    let listed = homes.iter().map(|home| (home, true)).chain(claude_homes.iter().map(|home| (home, false)));
+    for (home, hooked) in listed {
         let real = fs::canonicalize(home).unwrap_or_else(|_| home.clone());
-        seen.insert(real.clone());
-        let path = home.join("settings.json");
-        let refuse = |why: String| format!("{}: {why}", path.display());
-        let mut doc = match read_json_object(&path) {
-            Ok(Some(doc)) => doc,
-            Ok(None) => {
-                out.absent += 1;
-                continue;
-            }
-            Err(e) => {
-                out.refused.push(refuse(e));
-                continue;
-            }
-        };
-        let hooks_changed = {
-            let Some(hooks_obj) = doc.entry("hooks".to_string()).or_insert_with(|| Value::Object(Map::new())).as_object_mut() else {
-                out.refused.push(refuse("hooks field is not an object".to_owned()));
-                continue;
-            };
-            let before = hooks_obj.clone();
-            if let Err(why) = fleet_rows(hooks_obj, settings, Shape::Claude) {
-                out.refused.push(refuse(why));
-                continue;
-            }
-            *hooks_obj != before
-        };
-        let cm_changed = if claude_homes.contains(&real) && !is_proxy(&real) {
-            match with_code_mode(&mut doc, opted_homes.contains(&real)) {
-                Ok(changed) => changed,
-                Err(why) => {
-                    out.refused.push(refuse(why));
-                    continue;
-                }
-            }
-        } else {
-            false
-        };
-        if !hooks_changed && !cm_changed {
-            out.unchanged += 1;
+        if !hooked && (seen.contains(&real) || is_proxy(&real)) {
             continue;
         }
-        match write_json_object(&path, doc, false) {
-            Ok(()) => out.rewritten.push(path.clone()),
-            Err(e) => out.refused.push(refuse(e)),
-        }
-    }
-    for home in claude_homes {
-        let real = fs::canonicalize(home).unwrap_or_else(|_| home.clone());
-        if seen.contains(&real) || is_proxy(&real) {
-            continue;
-        }
+        let coded = claude_homes.contains(&real) && !is_proxy(&real);
         let path = home.join("settings.json");
-        let refuse = |why: String| format!("{}: {why}", path.display());
-        let mut doc = match read_json_object(&path) {
-            Ok(Some(doc)) => doc,
-            Ok(None) => {
-                out.absent += 1;
-                continue;
+        let mut absent = false;
+        let done = backups_dir(settings).and_then(|backups| update_json(&path, Some(backups), |doc, existed| {
+            absent = !existed;
+            if absent { return Ok(false); }
+            let mut changed = false;
+            if hooked {
+                let hooks_obj = doc.entry("hooks".to_string()).or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut().ok_or("hooks field is not an object")?;
+                let before = hooks_obj.clone();
+                fleet_rows(hooks_obj, settings, Shape::Claude)?;
+                changed = *hooks_obj != before;
             }
-            Err(e) => {
-                out.refused.push(refuse(e));
-                continue;
-            }
-        };
-        match with_code_mode(&mut doc, opted_homes.contains(&real)) {
+            if coded || !hooked { changed |= with_code_mode(doc, opted_homes.contains(&real))?; }
+            Ok(changed)
+        }).map_err(|e| e.to_string()));
+        match done {
+            Ok(true) => out.rewritten.push(path),
+            Ok(false) if absent => out.absent += 1,
             Ok(false) => out.unchanged += 1,
-            Ok(true) => match write_json_object(&path, doc, false) {
-                Ok(()) => out.rewritten.push(path),
-                Err(e) => out.refused.push(refuse(e)),
-            },
-            Err(why) => out.refused.push(refuse(why)),
+            Err(why) => out.refused.push(format!("{}: {why}", path.display())),
         }
+        if hooked { seen.insert(real); }
     }
     out
 }
@@ -953,37 +1058,35 @@ fn is_fleet_mcp(entry: &Value, header: &str) -> bool {
 }
 
 /// Render `<config_dir>/mcp_config.json` stdio `--header-file` entries for every configured Devin MCP
-/// server whose private header file is minted. Returns `Ok(true)` if written, `Ok(false)` if unchanged.
-pub fn ensure_devin_mcp(config_dir: &Path, settings: &Map<String, Value>) -> Result<bool, String> {
+/// server whose private header file is minted. Returns `Ok(true)` if they differed (written only when `apply`), `Ok(false)` if unchanged.
+// writes: <devin home>/mcp_config.json; named seats.devin_mcp_servers
+fn ensure_devin_mcp(config_dir: &Path, settings: &Map<String, Value>, apply: bool) -> Result<bool, String> {
     let servers = parse_devin_mcp_servers(settings)?;
     if servers.is_empty() { return Ok(false); }
     let path = config_dir.join("mcp_config.json");
-    let (existed, mut doc) = match read_json_object(&path).map_err(|e| format!("{}: {e}", path.display()))? {
-        Some(obj) => (true, obj),
-        None => (false, Map::new()),
-    };
-    let listed = match doc.get("mcpServers") {
-        None => Map::new(),
-        Some(Value::Object(map)) => map.clone(),
-        Some(_) => return Err(format!("{} has an mcpServers value that is not an object", path.display())),
-    };
-    let mut out = listed.clone();
-    for (name, url) in servers {
-        let header_path = config_dir.join(format!("{name}.headers"));
-        let header = header_path.to_string_lossy().into_owned();
-        let entry = json!({"command": "npx", "args": ["-y", "mcp-remote", url, "--header-file", header]});
-        let existing = out.get(&name);
-        if header_present(&header_path)? {
-            if existing == Some(&entry) || existing.is_some_and(|e| !is_fleet_mcp(e, &header)) { continue; }
-            out.insert(name, entry);
-        } else if existing.is_some_and(|e| is_fleet_mcp(e, &header)) {
-            out.remove(&name);
+    update_json(&path, apply.then_some(backups_dir(settings)?), |doc, existed| {
+        let listed = match doc.get("mcpServers") {
+            None => Map::new(),
+            Some(Value::Object(map)) => map.clone(),
+            Some(_) => return Err("its mcpServers value is not an object".to_owned()),
+        };
+        let mut out = listed.clone();
+        for (name, url) in &servers {
+            let header_path = config_dir.join(format!("{name}.headers"));
+            let header = header_path.to_string_lossy().into_owned();
+            let entry = json!({"command": "npx", "args": ["-y", "mcp-remote", url, "--header-file", header]});
+            let existing = out.get(name);
+            if header_present(&header_path)? {
+                if existing == Some(&entry) || existing.is_some_and(|e| !is_fleet_mcp(e, &header)) { continue; }
+                out.insert(name.clone(), entry);
+            } else if existing.is_some_and(|e| is_fleet_mcp(e, &header)) {
+                out.remove(name);
+            }
         }
-    }
-    if (existed && out == listed) || (!existed && out.is_empty()) { return Ok(false); }
-    if out.is_empty() { doc.remove("mcpServers"); } else { doc.insert("mcpServers".to_string(), Value::Object(out)); }
-    write_json_object(&path, doc, true).map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(true)
+        if (existed && out == listed) || (!existed && out.is_empty()) { return Ok(false); }
+        if out.is_empty() { doc.remove("mcpServers"); } else { doc.insert("mcpServers".to_string(), Value::Object(out)); }
+        Ok(true)
+    }).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -1017,6 +1120,7 @@ mod hardening_audit_tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         let mut settings = Map::new();
+        settings.insert(BACKUPS_KEY.into(), json!(dir.join("backups")));
         settings.insert("release.follow.hook_sock".into(), json!("/run/fleetd-seat.sock"));
         settings.insert("release.follow.estate_root".into(), json!("/estate"));
         settings.insert("seats.artifact_root".into(), json!("/artifacts"));
@@ -1075,6 +1179,7 @@ mod hardening_audit_tests {
             "PreCompact": [{"hooks": [{"type": "command", "command": stale(6000, "runtime/live"), "timeout": 3}]}],
         }})).unwrap()).unwrap();
         let mut settings = Map::new();
+        settings.insert(BACKUPS_KEY.into(), json!(dir.join("backups")));
         settings.insert(HOOK_SOCK_KEY.into(), json!(format!("{g}/fleetd-front/run/fleetd-seat.sock")));
         settings.insert(ESTATE_ROOT_KEY.into(), json!(format!("{g}/artifacts/fleet/runtime")));
         settings.insert(ARTIFACT_ROOT_KEY.into(), json!(format!("{g}/artifacts/fleet")));
@@ -1156,6 +1261,7 @@ mod hardening_audit_tests {
         fs::write(done.join("settings.json"), b"{}").unwrap();
         fs::write(broken.join("settings.json"), b"{not json").unwrap();
         let mut settings = Map::new();
+        settings.insert(BACKUPS_KEY.into(), json!(dir.join("backups")));
         settings.insert(HOOK_SOCK_KEY.into(), json!("/run/fleetd-seat.sock"));
         settings.insert(ESTATE_ROOT_KEY.into(), json!("/estate"));
         settings.insert(ARTIFACT_ROOT_KEY.into(), json!("/artifacts"));
@@ -1212,6 +1318,7 @@ mod hardening_audit_tests {
             ],
         }})).unwrap()).unwrap();
         let mut settings = Map::new();
+        settings.insert(BACKUPS_KEY.into(), json!(dir.join("backups")));
         settings.insert(HOOK_SOCK_KEY.into(), json!("/run/fleetd-seat.sock"));
         settings.insert(ESTATE_ROOT_KEY.into(), json!("/estate"));
         settings.insert(ARTIFACT_ROOT_KEY.into(), json!("/artifacts"));

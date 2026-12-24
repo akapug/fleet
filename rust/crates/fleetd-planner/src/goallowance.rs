@@ -34,15 +34,22 @@ pub fn windows_json(w: &BTreeMap<&'static str, Window>) -> Value {
     json!({"5h": one(&w["5h"]), "weekly": one(&w["weekly"]), "monthly": one(&w["monthly"])})
 }
 
-/// [`lines`] over the board document's own JSON form (`got["go_usage"]`, `[[{key: {model: windows_json}}, ...], why]`),
-/// so the text board prints exactly what the JSON board carries.
 pub fn lines_of_board(got: &Value) -> Vec<String> {
-    let pair = got.as_array().filter(|a| a.len() == 2);
-    let Some(pair) = pair else {
+    let parts = got.as_array().filter(|a| a.len() == 2 || a.len() == 3);
+    let Some(parts) = parts else {
         return lines(None, Some("the board carries no Go usage reading"));
     };
-    let why = pair[1].as_str();
-    let Some(keys) = pair[0].as_object() else { return lines(None, why) };
+    let why = parts[1].as_str();
+    let census: Census = parts.get(2).and_then(Value::as_object).map(|o| {
+        o.iter().filter_map(|(seat, c)| Some((seat.clone(), [c.get(0)?.as_i64()?, c.get(1)?.as_i64()?]))).collect()
+    }).unwrap_or_default();
+    let mut out = lines_of_keys(&parts[0], why);
+    out.extend(census_lines(&census));
+    out
+}
+
+fn lines_of_keys(keys: &Value, why: Option<&str>) -> Vec<String> {
+    let Some(keys) = keys.as_object() else { return lines(None, why) };
     let mut folded: Folded = BTreeMap::new();
     for (key, models) in keys.iter().filter_map(|(k, m)| Some((k, m.as_object()?))) {
         for (model, wins) in models {
@@ -185,6 +192,29 @@ pub fn lines(folded: Option<&Folded>, why: Option<&str>) -> Vec<String> {
     out
 }
 
+/// The census line under the board's Go usage: per seat, how many of today's (UTC) Go request rows carried the vendor's
+/// allowance, so a proxy that drops `usage.opencode` shows as its own zero even while another seat's rows fold.
+pub fn census_lines(census: &Census) -> Vec<String> {
+    if census.is_empty() {
+        return Vec::new();
+    }
+    let cells: Vec<String> = census.iter().map(|(seat, [with, without])| format!("{seat} {with} of {}", with + without)).collect();
+    let dropping: Vec<&str> = census.iter().filter(|(_, [with, without])| *with == 0 && *without > 0).map(|(s, _)| s.as_str()).collect();
+    let mut line = format!("    allowance census, Go request rows carrying it today (UTC): {}", cells.join("; "));
+    if !dropping.is_empty() {
+        line.push_str(&format!(
+            " — {} carry none: that seat's proxy drops usage.opencode (the allowance-carrying CLIProxyAPI build is not the one it runs)",
+            dropping.join(", ")
+        ));
+    }
+    vec![line]
+}
+
+/// Per seat, today's Go request rows `[with the allowance, without it]`: the census that makes a dropped field a zero.
+pub type Census = BTreeMap<String, [i64; 2]>;
+/// The fold key of a Go row that names no `seat`.
+pub const UNSEATED: &str = "(no seat)";
+
 /// The ledger holding the meter's rows (`proxyusage.LEDGER` under the state root).
 pub fn ledger_path(root: &Path) -> PathBuf {
     root.join(crate::tokencost::LEDGER)
@@ -224,12 +254,17 @@ fn go_request(ev: &Value) -> bool {
         && ev.get("provider").and_then(Value::as_str).is_some_and(|p| p.to_ascii_lowercase().contains("opencode"))
 }
 
-/// The held allowance rows and the Go request rows seen with no allowance (never invented as zeros).
+/// The held allowance rows and, per UTC day and seat, the Go request rows seen with and without one (never invented
+/// as zeros).
 #[derive(Default)]
 pub struct AllowanceFold {
     floor: f64,
     rows: Vec<Value>,
-    go_requests_without_allowance: i64,
+    census: BTreeMap<i64, Census>,
+}
+
+fn utc_day_of(at: f64) -> i64 {
+    (at / 86400.0).floor() as i64
 }
 
 impl AllowanceFold {
@@ -239,6 +274,7 @@ impl AllowanceFold {
 
     fn prune(&mut self, floor: f64) {
         self.rows.retain(|r| r.get("at").and_then(Value::as_f64).is_some_and(|at| at >= floor));
+        self.census.retain(|day, _| *day >= utc_day_of(floor));
         self.floor = floor;
     }
 
@@ -248,22 +284,23 @@ impl AllowanceFold {
         if at < self.floor {
             return;
         }
-        match allowance_row(&ev) {
-            Some(r) => {
-                let mut row = Map::new();
-                row.insert("model".into(), Value::String(r.model));
-                row.insert("at".into(), json!(r.at));
-                row.insert("counted".into(), json!(r.counted));
-                if let Some(b) = r.billing_source {
-                    row.insert("billing_source".into(), Value::String(b));
-                }
-                if let Some(s) = r.source {
-                    row.insert("source".into(), Value::String(s));
-                }
-                self.rows.push(Value::Object(row));
+        let held = allowance_row(&ev);
+        if go_request(&ev) {
+            let seat = ev.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(UNSEATED);
+            self.census.entry(utc_day_of(at)).or_default().entry(seat.to_owned()).or_default()[usize::from(held.is_none())] += 1;
+        }
+        if let Some(r) = held {
+            let mut row = Map::new();
+            row.insert("model".into(), Value::String(r.model));
+            row.insert("at".into(), json!(r.at));
+            row.insert("counted".into(), json!(r.counted));
+            if let Some(b) = r.billing_source {
+                row.insert("billing_source".into(), Value::String(b));
             }
-            None if go_request(&ev) => self.go_requests_without_allowance += 1,
-            None => {}
+            if let Some(s) = r.source {
+                row.insert("source".into(), Value::String(s));
+            }
+            self.rows.push(Value::Object(row));
         }
     }
 }
@@ -273,7 +310,7 @@ impl Checkpoint for AllowanceFold {
 
     fn save(&self) -> Value {
         json!({"v": CHECKPOINT_V, "code_stamp": code_stamp(), "floor": bits_json(self.floor),
-               "go_requests_without_allowance": self.go_requests_without_allowance, "rows": self.rows})
+               "census": self.census.iter().map(|(d, c)| (d.to_string(), json!(c))).collect::<Map<String, Value>>(), "rows": self.rows})
     }
 
     fn load(doc: &Value) -> Option<Self> {
@@ -283,7 +320,7 @@ impl Checkpoint for AllowanceFold {
         }
         Some(Self {
             floor: bits_of(o.get("floor")?)?,
-            go_requests_without_allowance: o.get("go_requests_without_allowance")?.as_i64()?,
+            census: o.get("census")?.as_object()?.iter().map(|(d, c)| Some((d.parse().ok()?, serde_json::from_value(c.clone()).ok()?))).collect::<Option<_>>()?,
             rows: o.get("rows")?.as_array()?.clone(),
         })
     }
@@ -298,8 +335,8 @@ impl Checkpoint for AllowanceFold {
 
 pub(crate) type FoldSlot = std::sync::Mutex<Option<(LedgerCursor, AllowanceFold)>>;
 
-/// The answer a board read prints: the folded windows, or why they did not read.
-pub type BoardReading = (Option<Folded>, Option<String>);
+/// The answer a board read prints: the folded windows, or why they did not read, and today's census.
+pub type BoardReading = (Option<Folded>, Option<String>, Census);
 
 /// Fold the ledger's appended bytes and answer ([folded], why) for `plan`'s published limits.
 ///
@@ -309,7 +346,7 @@ pub type BoardReading = (Option<Folded>, Option<String>);
 pub fn read_board(root: &Path, s: &Settings, now: f64, months: &BTreeMap<String, f64>, slot: &mut Option<(LedgerCursor, AllowanceFold)>) -> BoardReading {
     let path = ledger_path(root);
     if !ledger_resume::has_ledger(&path) {
-        return (None, Some(format!("no proxy-usage ledger at {}", path.display())));
+        return (None, Some(format!("no proxy-usage ledger at {}", path.display())), Census::new());
     }
     let retain_s = s.number("proxyusage.retain_s").unwrap_or(691_200.0);
     let floor = now - retain_s;
@@ -330,19 +367,20 @@ pub fn read_board(root: &Path, s: &Settings, now: f64, months: &BTreeMap<String,
     let Err(e) = folded else {
         let (_, f) = slot.as_mut().expect("a fold that read holds its state");
         f.prune(floor);
+        let today = f.census.get(&utc_day_of(now)).cloned().unwrap_or_default();
         if f.rows.is_empty() {
-            let n = f.go_requests_without_allowance;
+            let n: i64 = f.census.values().flat_map(|c| c.values()).map(|[_, without]| without).sum();
             if n > 0 {
                 return (None, Some(format!(
                     "{n} opencode-go request row(s) carry no allowance field: the proxies still run the binary that parses \
                      `usage.opencode.allowance` and drops it, so the vendor's number never reaches the ledger (the reader is \
                      ready; the producer is not)"
-                )));
+                )), today);
             }
         }
-        return (Some(fold(&f.rows, now, months)), None);
+        return (Some(fold(&f.rows, now, months)), None, today);
     };
-    (None, Some(format!("the proxy-usage ledger did not fold: {e}")))
+    (None, Some(format!("the proxy-usage ledger did not fold: {e}")), Census::new())
 }
 
 #[cfg(test)]
@@ -382,7 +420,7 @@ mod tests {
         let s = Settings::empty();
         let limits = BTreeMap::from([("glm-5.3".to_owned(), 10.0)]);
         let mut slot = None;
-        let (folded, why) = read_board(&root, &s, NOW, &limits, &mut slot);
+        let (folded, why, _) = read_board(&root, &s, NOW, &limits, &mut slot);
         assert_eq!(why, None);
         let folded = folded.expect("rows folded");
         let five = &folded["cred:12345678"]["glm-5.3"]["5h"];
@@ -399,7 +437,7 @@ mod tests {
         let root = scratch("gap");
         write_rows(&root, &[go_row(NOW - 120.0, None), go_row(NOW - 60.0, None)]);
         let mut slot = None;
-        let (folded, why) = read_board(&root, &Settings::empty(), NOW, &BTreeMap::new(), &mut slot);
+        let (folded, why, _) = read_board(&root, &Settings::empty(), NOW, &BTreeMap::new(), &mut slot);
         assert!(folded.is_none());
         let why = why.expect("a reason");
         assert!(why.contains("2 opencode-go request row(s) carry no allowance field"), "{why}");
@@ -410,14 +448,47 @@ mod tests {
     }
 
     #[test]
+    fn the_board_prints_the_producer_gap_not_an_idle_key() {
+        let root = scratch("board-gap");
+        write_rows(&root, &[go_row(NOW - 120.0, None), go_row(NOW - 60.0, None)]);
+        let mut slot = None;
+        let (folded, why, census) = read_board(&root, &Settings::empty(), NOW, &BTreeMap::new(), &mut slot);
+        let doc = crate::board::go_usage_json(folded, why, &census);
+        let text = lines_of_board(&doc).join("\n");
+        assert!(!text.contains("no counted request"), "an unread fold printed as an idle key: {text}");
+        assert!(text.contains("UNKNOWN (2 opencode-go request row(s) carry no allowance field"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_census_counts_each_seats_go_rows_with_and_without_the_allowance() {
+        let root = scratch("census");
+        let seat = |mut r: Value, s: &str| { r["seat"] = json!(s); r };
+        write_rows(&root, &[seat(go_row(NOW - 120.0, Some(0.25)), "ocgo-a"), seat(go_row(NOW - 90.0, None), "ocgo-a"),
+                            seat(go_row(NOW - 60.0, None), "ocgo-b"), seat(go_row(NOW - 30.0, None), "ocgo-b"),
+                            json!({"v": 1, "kind": "request", "at": NOW - 20.0, "ts": NOW - 20.0, "provider": "codex", "seat": "c"})]);
+        let mut slot = None;
+        let (folded, why, census) = read_board(&root, &Settings::empty(), NOW, &BTreeMap::new(), &mut slot);
+        assert_eq!(census, Census::from([("ocgo-a".to_owned(), [1, 1]), ("ocgo-b".to_owned(), [0, 2])]), "only Go rows, per seat");
+        let text = lines_of_board(&crate::board::go_usage_json(folded, why, &census)).join("\n");
+        assert!(text.contains("ocgo-a 1 of 2; ocgo-b 0 of 2"), "{text}");
+        assert!(text.contains("ocgo-b carry none"), "{text}");
+        assert!(!text.contains("ocgo-a carry none"), "{text}");
+        // The census survives the checkpoint a resident reloads.
+        let saved = slot.as_ref().unwrap().1.save();
+        assert_eq!(AllowanceFold::load(&saved).expect("reloads").census, slot.unwrap().1.census);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_missing_ledger_is_unknown_and_a_second_pass_reads_only_appended_bytes() {
         let root = scratch("resume");
         let mut slot = None;
-        let (folded, why) = read_board(&root, &Settings::empty(), NOW, &BTreeMap::new(), &mut slot);
+        let (folded, why, _) = read_board(&root, &Settings::empty(), NOW, &BTreeMap::new(), &mut slot);
         assert!(folded.is_none());
         assert!(why.unwrap().contains("no proxy-usage ledger"));
         write_rows(&root, &[go_row(NOW - 120.0, Some(0.25))]);
-        let (folded, why) = read_board(&root, &Settings::empty(), NOW, &BTreeMap::new(), &mut slot);
+        let (folded, why, _) = read_board(&root, &Settings::empty(), NOW, &BTreeMap::new(), &mut slot);
         assert_eq!(why, None);
         assert_eq!(folded.expect("folded")["cred:12345678"]["glm-5.3"]["5h"].used, 0.25);
         // A row appended after the cursor is folded on the next pass; the earlier one is not counted twice.
@@ -426,7 +497,7 @@ mod tests {
         let mut fh = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         use std::io::Write;
         writeln!(fh, "{}", serde_json::to_string(&go_row(NOW - 30.0, Some(0.5))).unwrap()).unwrap();
-        let (folded, _) = read_board(&root, &Settings::empty(), NOW, &BTreeMap::new(), &mut slot);
+        let (folded, _, _) = read_board(&root, &Settings::empty(), NOW, &BTreeMap::new(), &mut slot);
         assert_eq!(folded.expect("folded")["cred:12345678"]["glm-5.3"]["5h"].used, 0.75);
         let _ = std::fs::remove_dir_all(&root);
     }

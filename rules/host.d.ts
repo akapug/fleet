@@ -76,10 +76,14 @@ export interface ShellCommand {
   readonly cwd: string | null;
   /** A prior cd's success is no longer required by this command's && chain. */
   readonly cwd_unsettled: boolean;
-  /** Every directory it may run in, whichever earlier literal cd failed. Empty when that cannot be said: a candidate
-   *  is unknown, or `ShellRead.cwd_unsettled` (a subshell's or pipeline's cd, a loop, pushd, eval, env -C), so
-   *  `(cd /home) && rg x .` never names /home. A rule reads it alone; empty means every relative path is unknown. */
+  /** Every directory it may run in, whichever earlier literal cd failed and whichever branch ran: a subshell's or a
+   *  pipeline's cd ends with it, so `(cd /home) && rg x .` never names /home. Empty when that cannot be said (a cd to an
+   *  expansion before it, a cd in its loop, a function, a case, pushd, source, eval, env -C). A rule reads it alone, also
+   *  under `ShellRead.cwd_unsettled`, and judges the worst of them; empty means every relative path is unknown. */
   readonly cwds: readonly string[];
+  /** With more than one of `cwds`: the one it runs in when every cd before it ran, then every other directory a cd before
+   *  it names (each must exist for that to be so); empty when that is not one directory. `cwd` does not say it. */
+  readonly cwd_reached?: readonly string[];
   /** The wrapper programs it ran under (`env`, `sudo`, `timeout`, ...), outermost first. */
   readonly wrapped: readonly string[];
   /** [text, delimiter was quoted] of the here document it reads; null when none. */
@@ -101,8 +105,11 @@ export interface ShellRead {
   /** How many `while` and `until` loops it read. */
   readonly loops: number;
   readonly loop_bodies: readonly { readonly kind: "for" | "while" | "until" | "xargs"; readonly items: readonly ShellReadWord[] | null; readonly first: number; readonly end: number }[];
-  /** The reader flattened control flow around a cd, so no command's cwd can grant project-scoped authority. */
+  /** The reader flattened control flow around a cd, so no command's `cwd` can grant project-scoped authority. */
   readonly cwd_unsettled: boolean;
+  /** Something may move the shell that the reader does not follow (pushd, source, a trap or alias with a cd, autocd, a
+   *  variable that spells a cd): the cds the text names do not say where a command runs either. */
+  readonly moved_unseen?: boolean;
 }
 
 /** What `path.stat` answers: one lstat (or one stat through links), taken on first ask and the same for the rest of the
@@ -196,6 +203,10 @@ export interface FactTable {
   "shell.python": { args: [{ readonly code: string; readonly cwd: string; readonly home: string }]; answer: readonly ShellCommand[] | null };
   /** A value from the call's environment, resolved by the host rather than read by the rule. */
   "env": { args: [name: string]; answer: string | null };
+  "env.grep": {
+    args: [{ readonly words: readonly { readonly text: string; readonly anchored: boolean }[]; readonly ignore_case: boolean }];
+    answer: { readonly names: readonly string[]; readonly opaque: boolean } | null;
+  };
   /** One git command of the call, as `git.calls` answers it (`_git.git_call`, `wants_help`, `push_words`): its physical
    * `-C` directory, its verb, the words after it, whether `-h`/`--help` is among them, its `git push` words (those of
    * the push in a `git subtree push` too), and the environment its own words set. */
@@ -252,6 +263,36 @@ export interface FactTable {
    * linked lane, whose repository declares a `fab "guard"` `profile` among `judge.rail_profile`'s words, and whose top
    * the registry holds. Read from files and the registry, never git. */
   "shared.top": { args: [{ readonly path: string; readonly rail_profile: string }]; answer: string | null };
+  /** The registered seat home `path` stands in, and whose it is, when `act` is one `shared_checkout.home_projects` speaks
+   * of (fleetd-hooks facts/workplace.rs); null for every other call and wherever the host cannot tell. `attach`: a
+   * checkout or switch (`verb`) of `word` puts a lane there, and `create`: `word` is the lane it makes (`lane` names
+   * it). `edit`: `paths` are the files the call writes, and `path` answers the first one git tracks there. `door`: `word` is the trunk, and the home stands off its branch. */
+  "seat.home": {
+    args: [
+      | { readonly path: string; readonly act: "attach" | "create" | "door"; readonly word: string; readonly verb: string }
+      | { readonly act: "edit"; readonly paths: readonly string[] },
+    ];
+    answer: { readonly home: string; readonly seat: string; readonly lane: string | null; readonly path: string | null } | null;
+  };
+  /** The lane's room `path` stands in, when it lacks more trunk commits than `shared_checkout.lane_behind_max` allows its
+   * project, by the trunk as last fetched; null within the limit, in no lane, mid-merge, or while it waits to land. */
+  "lane.behind": {
+    args: [path: string];
+    answer: { readonly top: string; readonly lane: string; readonly base: string; readonly behind: number; readonly limit: number } | null;
+  };
+  /** Each old copy of the code one of `paths` (absolute) stands in, by its real folder: a tree with every
+   * `legacy_fence.tree_markers` path (`legacy`) or a `legacy_fence.old_copies` folder; `date` the day its git last moved.
+   * `today` is the checkout this release serves, null when none is known. Null: not read. */
+  "copy.old": {
+    args: [{ readonly paths: readonly string[] }];
+    answer: { readonly copies: readonly { readonly root: string; readonly legacy: boolean; readonly date: string | null }[]; readonly today: string | null } | null;
+  };
+  /** Who last held the lane checked out at `path` and until when (`ends` null when no end was written), as `fab work
+   * claim` left it in the lane's git record; null outside a lane's room. For words only: it proves no lease. */
+  "lane.lease_record": {
+    args: [path: string];
+    answer: { readonly lane: string; readonly repo: string; readonly holder: string; readonly ends: string | null; readonly ends_at: number | null } | null;
+  };
   /** `shared_checkout.opted_in(top)`: `work.shared_checkout_projects` names the top by its basename, or by a registry
    * project's key or `name`. */
   "shared.opted_in": { args: [{ readonly top: string; readonly projects: readonly string[] }]; answer: boolean };
@@ -302,12 +343,13 @@ export interface FactTable {
    *  `new_source`): file-write reads the whole content's counts, memory-stamp and quote-check only the head. An Edit and
    *  a MultiEdit carry `edits_bytes`, every old and new text counted, and `edits_cut: true`; their texts are then heads,
    *  and `edits` the first rows, so a rule that needs the file they leave asks `edits_cut` before it applies one. */
+  /** One field of the call's payload. `agent_id` is set for a helper's call of every program that can tell one, and is the
+   * only word a rule may decide "helper or main" by (fleetd-hooks helper.rs). */
   "payload": { args: [key: string]; answer: Json };
   /** The pane/seat facts the typing and custody rungs read. */
   "pane.state": { args: [handle: string]; answer: { text: string; dead: boolean } | null };
-  /** `_pane.target(program, words)`: the pane a send names, or why it names none (`pane_facts.rs`). A handle carries
-   *  `{not_moved}` while the pane reads past it are Python's, so `pane_typing.py` performs live pane inspection,
-   *  presence checks, and custody/panetyped writes. */
+  /** `_pane.target(program, words)`: the pane a send names, or why it names none (`pane_facts.rs`). A rule treats
+   *  `{not_moved}` as a deferral; no reader sends it today. */
   "pane.target": { args: [program: string, words: readonly string[]]; answer: { handle: string | null; why: string | null; readonly not_moved?: string } };
   /** `_pane.agent(program, handle)`: the agent the pane host names in the pane, or null when it cannot say. */
   "pane.agent": { args: [program: string, handle: string]; answer: string | null };
@@ -320,13 +362,20 @@ export interface FactTable {
   /** `hosts.sends()`, `hosts.texts()`, `hosts.submits()` and `hosts.targets()` over every pane host: the spelling tables a
    *  send is recognised by. The host builds it from the adapters; the rule reads no module. STUB until the facts lane. */
   "pane.tables": { args: []; answer: PaneTables };
-  /** `panecustody.admit(seat, handle, draft)`: whether this seat's own send explains the composer, SPENDING that send's
-   *  record as it answers. The spend is a write, so the host makes it and the rule asks the answer. STUB until the facts
-   *  lane: a rule has no store, and the spend is an effect no verdict carries. */
+  /** Whether the box holds exactly this seat's own unsent text, sent inside `pane.custody_window_s`; never a paste placeholder,
+   *  and never in a Claude Code pane, where the rule asks only once a person was seen typing. */
   "pane.custody": { args: [seat: string, handle: string, draft: string]; answer: boolean };
   "seat.sessions": { args: []; answer: readonly string[] };
   /** Every seat the register holds a record for (`<state root>/seats/<seat>.json`, a valid seat name), sorted. */
   "seat.names": { args: []; answer: readonly string[] };
+  /** The seat whose live record names pane `handle` (`<front state root>/seats/<seat>.json`'s `handle`), else null. The
+   *  orca-send-note rule asks it beside an `orchestration send --to HANDLE` so a send to a fleet seat's pane gets ONE
+   *  note naming fleet chat dm, never a refusal; a pane no seat record names, and an unread seat record, answer null. */
+  "seat.holder": { args: [handle: string]; answer: string | null };
+  "seat.fresh_start_drain": {
+    args: [seat: string];
+    answer: { readonly state: "draining" | "expired"; readonly why: string; readonly since: number | null; readonly bound_h: number } | null;
+  };
   /** Whose this UserPromptSubmit prompt is, by what the hook can know as it runs: "owner" (its written transcript record
    * proves the owner's), "typed" (typed at the pane, no machine stamp or frame, record not yet written: the usual case at
    * hook time), "relayed" (a framed or stamped arrival, or a record that proves another writer). */
@@ -387,22 +436,19 @@ export interface FactTable {
   "lane.rows": { args: []; answer: readonly LaneRow[] | null };
   /** One lane's dirty count and `git status` lines, read now (`LaneLedger.dirty_of`). Pass `{ agent, fresh_clean: true }` to never trust a cached clean snapshot. */
   "lane.dirty": { args: [agent: string | { readonly agent: string; readonly fresh_clean?: boolean }]; answer: { readonly dirty: number; readonly dirty_files: readonly string[] | null } };
-  /** Stop-hook context and chat/beacon/held/arm checks supplied by the host for hosted Stop rules. */
+  /** The person's newest words in this `TaskStop`'s own transcript when they order the stop (`rules/stop_quiet.ts`'s
+   *  reader, `facts/lane_stop.rs`): the turn's opener, a plain user record (no machine frame, stamp or poster mark), or a
+   *  message he typed while the turn ran, whose sentence opens with a stop verb. Null when the turn orders nothing, reads
+   *  nothing, or the call names no transcript: an unreadable turn is never an order. */
+  "lane.stop_ordered": { args: []; answer: string | null };
+  /** Stop-hook context and the inbox and beacon checks supplied by the host for hosted Stop rules. */
   "stop.context": { args: []; answer: StopContext };
   "chat.inbox": { args: []; answer: StopCheck<EffectTable["inbox_latch"]> };
   "chat.beacon": { args: []; answer: StopCheck<EffectTable["beacon_latch"]> };
-  /** A seat's open mood ask (asked, unanswered past the `mood.ask_every_s` grace) holds its Stop once per ask epoch;
-   *  the latch carries the epoch it held for so a re-stop passes (fleetd-hooks lane_stop.rs `read_stop_mood`). */
-  "stop.mood": { args: []; answer: StopCheck<EffectTable["mood_latch"]> };
-  "stop.held": { args: []; answer: StopCheck };
-  "stop.away": { args: []; answer: StopCheck };
-  "stop.reply": { args: []; answer: StopCheck };
   /** Pure world-state snapshot for hosted `reply_resolve` in `stop_clean.ts`: the `arrival.reply` index (Python's published one
    *  while current, else the same document the host builds from the store files: fleetd-hooks storeindex.rs),
    *  raw `prompt-census.json`, `stopreply` latch read, and reply settings. No decision logic in Rust: the rule resolves. */
   "stop.reply_data": { args: []; answer: StopReplyData };
-  "stop.sensor": { args: []; answer: StopCheck };
-  "stop.paused": { args: []; answer: StopCheck };
   /*
    * `transcript_read._inside(word, cwd, roots)`: is this word a path inside one of the call's transcript homes? The host
    * does the filesystem part (`_roots()` globs `door.hook_homes` and each codex home, and `os.path.realpath` resolves
@@ -438,6 +484,11 @@ export interface FactTable {
   /** `ownerwords.Index.nearest(sentence, ignore=...)`: the nearest-record clause, or `why` when the record is unreadable
    *  (`quote_check_facts.rs`). */
   "ownerwords.nearest": { args: [sentence: string, width: number]; answer: RecordNearest };
+  /** The owner's names (`chat.owner_names`), lowercase; null in a world that has none on record. */
+  "ownerwords.names": { args: []; answer: readonly string[] | null };
+  /** Whether the shell act `act` sending `text` hands the owner a question, and then the note that shows his earlier words on
+   *  it (fleetd-chat askedbefore.rs, which `fleet asks add` asks too); null when it hands him none. */
+  "ownerwords.asked": { args: [act: string, text: string]; answer: { readonly key: string; readonly text: string } | null };
   /**
    * `hashlib.blake2b(normalised_sentence, digest_size=8).hexdigest()`, the latch id `note_lines` keys a note on
    * (`quote_check_facts.rs`).
@@ -452,8 +503,6 @@ export interface FactTable {
     answer: StateRead;
   };
   "angles.named": { args: [text: string]; answer: readonly string[] };
-  /** Bounded builder-brief advice for declared comma-separated crates; never an admission result. */
-  "lane.prior_art": { args: [crates: string]; answer: string };
   /** `seatwho.seat_record(seat)`: the seat register's record of the seat (`Home.records`, the resident state root's
    * `seats/<seat>.json`, never the earlier tree's under the fleet global dir; as `Register.get` shapes it), null when there
    * is none. `{not_moved}` when only Python can say it: no resident state folder bound, a record that does not read, or a
@@ -490,7 +539,8 @@ export interface FactTable {
   /** skill_cue `_automatic(skill, _homes())`: the skill is installed in the caller's config home and its manifest does not
    * turn automatic use off. */
   "skill.automatic": { args: [skill: string]; answer: boolean };
-  /** Pure read-only latch check: whether `steer` has already been spent for this context. */
+  /** Whether `steer` has already been spent for this context; a door note's own steer (`door.store.*`, `door.reflex.*`) also
+   *  for any other context of the seat inside `door.quiet_s` (marked when the delivered answer settles `mark_scope_note`). */
   "door.said": { args: [{ readonly steer: string }]; answer: boolean };
   /** Host-owned live store route names from Python's published snapshot (`door-notes`). */
   "door.store_routes": { args: [{ readonly cwd: string }]; answer: DoorStoreRoutes };
@@ -545,13 +595,17 @@ export interface FactTable {
    * The full board exceeds the fact's 64 KiB cap; `capacity.line` uses the rendered wall instead of the pools. */
   "capacity.read": { args: [seat: string]; answer: Json };
   "width.notes": { args: [seat: string]; answer: readonly string[] };
+  /** `width.room(seat)`: the same reading's helper places and ready rows (fleetd-planner width.rs `room`), posting nothing; null
+   *  where the seat rests, its slots memo is stale, or the sensor is unwired: an unread room is never a free one. */
+  "width.room": { args: [seat: string]; answer: WidthRoom | null };
   /** The open lane deficits of the width projection (fleetd-planner width.rs `owing`), oldest first: each seat with idle lanes
-   *  beside a held, not-running row, as `{seat, project, owes, task, since}`; [] where none is open or the sensor is unwired. */
-  "width.owing": { args: []; answer: readonly { readonly seat: string; readonly project: string | null; readonly owes: number; readonly task: string; readonly since: number }[] };
-  /** The homed-waste clause for a project lead's own pool (fleetd-planner facts.rs `homed_waste`): when its project's
-   *  homed pool strands more than capacity.mode.refill_waste_pct of its capacity at its soonest refill, the lane budget
-   *  that spends it by then; null where no homed pool, no walk, or no waste past the share. */
-  "homed.waste": { args: []; answer: string | null };
+   *  beside a held, not-running row, as `{seat, project, owes, task, since, held}`; `task` is the oldest such row and `held`
+   *  every such row id oldest first (an event older than the field serves `[task]`); [] where none is open or the sensor is unwired. */
+  "width.owing": { args: []; answer: readonly { readonly seat: string; readonly project: string | null; readonly owes: number; readonly task: string; readonly since: number; readonly held: readonly string[] }[] };
+  /** The homed-pool waste clause for a project lead whose own homed pool's dated walk strands room past
+   *  `capacity.mode.refill_waste_pct` inside `capacity.mode.refill_waste_within_h` (duty 10, fleetd-planner
+   *  `facts::HOMED_WASTE`), or null when none applies or the fact is unwired. */
+  "homed.waste": { args: [seat: string]; answer: string | null };
   /** `capacity.line(reading, spawning=True)`: the one capacity-and-pace line. */
   "capacity.line": { args: [reading: Json]; answer: string };
   /** `registry.record_for_cwd(cwd)`'s project key, or null. */
@@ -580,23 +634,30 @@ export interface FactTable {
   "saiddone.turn": { args: [{ readonly path: string; readonly scan_bytes: number; readonly whole?: boolean }]; answer: Json };
   /** `<fleet global>/.state/said-done/<seat>.json` as `pk.read_json(path, default={}) or {}` reads it. */
   "saiddone.state": { args: [seat: string]; answer: Json };
+  /** The instant `sentence` names as a clock time in `clock.zone` (the owner's zone), rolled to the next one at or after
+   * now, or null when it names no clock hour ("tomorrow", "tonight" name a day, not an hour). The runtime reads the zone
+   * offset, because QuickJS holds no `Date` (rust/crates/fleetd-hooks/src/facts/saiddone.rs). */
+  "saiddone.clock_due_at": { args: [sentence: string]; answer: number | null };
   /** `hosts.sends()` (`fleetd/seats/hosts/`): every program's pane-send spellings (a verb, then subverbs), over every host. */
   "hosts.sends": { args: []; answer: { readonly [program: string]: readonly (readonly string[])[] } };
   /** The best-ranked gloss a store entry declares for any of `routes` (`hooks/store.resolve.routed` over `load_all`), or null. */
   "store.gloss": { args: [routes: readonly string[]]; answer: string | null };
-  /** `laneledger.Ledger.land_of(row)` for a lane row, keyed by its `agent`: the land in flight, or null when none is. */
-  "lane.land": { args: [agent: string]; answer: LandRow | null };
-  /** The lanes of one checkout not merged into `base` (one `git for-each-ref --no-merged`, held `cache_s` in the resident):
-   *  each lane's name past `refs/remotes/origin/`, tip, committer epoch and the tip's `Fleet-Seat` trailer values. A
-   *  failed refresh serves the last answer with `stale_why`; no answer at all is `unread`. */
+  /** A summary of the lanes of one checkout not merged into `base` (one `git for-each-ref --no-merged`, held `cache_s` in
+   *  the resident; above 0 no call waits for git). Counted: older than `min_age_h` and not settled by the `verdicts`
+   *  file (`settle`: the verdict words that settle). An older answer carries `stale_why`; no answer at all is `unread`. */
   "lanes.unlanded": {
-    args: [{ readonly at: string; readonly base: string; readonly refs: string; readonly seconds: number; readonly cache_s: number }];
+    args: [{
+      readonly at: string; readonly base: string; readonly refs: string; readonly seconds: number; readonly cache_s: number;
+      readonly min_age_h: number; readonly verdicts: string; readonly settle: readonly string[];
+      readonly name_max: number; readonly mine_max: number; readonly words: readonly string[]; readonly own: string;
+    }];
     answer: UnlandedLanes | { readonly unread: string };
   };
   /** Which of `tips` the base already holds by content (tools/prior-art's test: `git merge-tree` of the base and the tip is
-   *  clean and writes the base's own tree), one `merge-tree --stdin` for the tips not yet judged at this base commit. */
+   *  clean and writes the base's own tree), one `merge-tree --stdin` for the tips not yet judged at this base commit. With
+   *  `behind` no git runs in the call: the latest judgments kept answer and the judging runs behind it. */
   "lanes.content_landed": {
-    args: [{ readonly at: string; readonly base: string; readonly tips: readonly string[]; readonly seconds: number }];
+    args: [{ readonly at: string; readonly base: string; readonly tips: readonly string[]; readonly seconds: number; readonly behind: boolean }];
     answer: ContentLanded;
   };
   /** Host-owned bounded per-session state (`meld-1795682630`): version for CAS, host clock `now`, and state JSON (null fresh). */
@@ -716,6 +777,19 @@ export interface SessionState {
   readonly version: number;
   readonly now: number;
   readonly state: Json;
+  /** The session's last context boundary (settle/mod.rs `inject_seen_dir`, `<session>.json.epoch`): what crossed it, who
+   *  vouched, and when it was marked. null where none stands. */
+  readonly epoch: { readonly source: string | null; readonly vouch: string | null; readonly at: number } | null;
+}
+
+/** What `width.room` answers: a seat's helper places now, the ready rows it owns, first to take first (three at most), and the
+ *  open `[ACT]` asks somebody sent it within `lead.hand_ask_window_s`, newest first (two at most). */
+export interface WidthRoom {
+  readonly width: number;
+  readonly running: number;
+  readonly free: number;
+  readonly ready: readonly string[];
+  readonly asks: readonly { readonly id: string; readonly from: string }[];
 }
 
 export interface HubcostTree {
@@ -839,10 +913,16 @@ export interface UnlandedLane {
   readonly seats: readonly string[];
 }
 
-/** `lanes.unlanded`'s answer: the lanes, when they were read, how old that read is, whether git's output cap may have cut
+/** `lanes.unlanded`'s answer: how many lanes are owed and the oldest, how many of them the calling seat wrote and its
+ *  oldest, the lane `words` name, why the verdicts file did not read, when they were read, how old that read is, whether git's output cap may have cut
  *  it (`partial`: counts are lower bounds), and why the last refresh failed when this is an older answer. */
 export interface UnlandedLanes {
-  readonly lanes: readonly UnlandedLane[];
+  readonly owed_n: number;
+  readonly oldest: readonly UnlandedLane[];
+  readonly mine_n: number;
+  readonly mine: readonly UnlandedLane[];
+  readonly continued: UnlandedLane | null;
+  readonly verdicts_why: string | null;
   readonly read_epoch: number;
   readonly age_s: number;
   readonly partial: boolean;
@@ -860,14 +940,6 @@ export interface ContentLanded {
   readonly checked: readonly string[];
   readonly base: string | null;
   readonly why: string | null;
-}
-
-export interface LandRow {
-  readonly lane: string | null;
-  readonly state: string | null;
-  readonly where: string | null;
-  /** The land's age in whole seconds, or null when the record did not carry it. */
-  readonly age_s: number | null;
 }
 
 /** The pane host tables `pane.tables` answers: each program's send spellings, text flags, submit flags and target flags,
@@ -897,6 +969,8 @@ export interface RecordHit {
   readonly at: string;
   readonly excerpt: string;
   readonly cite: string;
+  readonly doubt?: string | null;
+  readonly unnamed?: boolean;
 }
 
 /** What `ownerwords.find` answers: a hit, or no hit, and the `why` when the record could not be read at all (`index.why`). */
@@ -957,9 +1031,6 @@ export interface LaneRow {
   readonly agent: string;
   readonly label: Json;
   readonly worktree: string | null;
-  /** The lane's branch name, as the land's own `lane` is written (`laneledger` row `branch`); absent when it names none.
-   *  Optional: drain-note's fixture rows carry no branch, and only `stop_midland` reads it. */
-  readonly branch?: string | null;
   readonly running: boolean;
   readonly exists: boolean;
   readonly ahead: number | null;
@@ -967,21 +1038,19 @@ export interface LaneRow {
   readonly last_say?: string | null;
   readonly last_say_age_s?: number | null;
   readonly last_say_read?: boolean;
+  /** The folder it works in: its worktree, else where it stands (a transcript row; absent where the ledger wrote the row). */
+  readonly folder?: string | null;
 }
 
 /** Stop-hook context read from the call payload, settings, roster, and session state (no side effects). */
 export interface StopContext {
   readonly stop_hook_active: boolean;
-  readonly native_enabled: boolean;
-  readonly store_ok: boolean;
-  readonly store_reason: string | null;
   readonly seat: string | null;
-  readonly seat_error: string | null;
   readonly session: string | null;
-  readonly primary_room: string;
   readonly keeping: boolean;
-  readonly delivery_held: boolean;
-  readonly phase_drain: boolean;
+  /** The Stop of a run the seat started inside its own session (an `agy --print` helper that inherits the seat's name):
+   *  the seat's enrolled session is alive elsewhere, and its inbox and its waiter are that session's to keep. */
+  readonly nested_run?: boolean;
   readonly inbox_enabled: boolean;
   readonly beacon_enabled: boolean;
   readonly unseated_taught: boolean;
@@ -989,17 +1058,9 @@ export interface StopContext {
   readonly beacon_taught: boolean;
   readonly has_last_assistant_message: boolean;
   readonly last_assistant_message: string | null;
-  readonly last_assistant_message_truncated: boolean;
-  readonly away_ending_applicable: boolean;
-  readonly away_ending_mode: string;
-  readonly away_ending_enforced: boolean;
-  readonly away_turn_marker: string;
-  readonly away_owner_door: boolean;
-  readonly sensor_stop_block_enabled: boolean;
-  readonly paused_guard_enabled: boolean;
 }
 
-/** One Stop check result (`chat.inbox`, `chat.beacon`, or `stop.held`). */
+/** One Stop check result (`chat.inbox` or `chat.beacon`). */
 export interface StopCheck<L = never> {
   readonly status: "ok" | "not_moved";
   readonly hold: string | null;
@@ -1008,6 +1069,8 @@ export interface StopCheck<L = never> {
   /** `chat.beacon` only: the seat rests past a wait's hold, so no beacon is owed; the line naming the rest and its end,
    *  given once per rest (the latch's `resting` state). */
   readonly rest?: string | null;
+  /** `chat.inbox` only: every unread row is younger than `seats.inbox_note_max_age_s`, so the turn may end; the line names them. */
+  readonly young?: string | null;
 }
 
 export interface StopReplyEntry {
@@ -1153,6 +1216,8 @@ export interface GitPushTo {
   /** Why an address cannot be said though the words are settled (an environment or an ssh config this reader does not
    *  read), with what makes it sayable; null when every one can. */
   readonly untold: string | null;
+  /** No config, rewrite or remote file git reads there names a place to push to, and all of them read. */
+  readonly remoteless: boolean;
 }
 
 export interface ClaimRow {
@@ -1280,31 +1345,19 @@ export interface EffectTable {
   /** `owedasks.refresh(seat)`: the seat's stale owed-ask ledger scanned, after its told marks. */
   owed_refresh: { readonly seat: string };
   hubcost_trap: { readonly folder: string; readonly script: string; readonly text: string };
-  hubcost_pend: { readonly tool_use_id: string; readonly keys: Json; readonly command: string | null; readonly cwd: string | null; readonly root: string | null; readonly bg: boolean };
+  hubcost_pend: { readonly tool_use_id: string; readonly keys: Json; readonly command: string | null; readonly cwd: string | null; readonly root: string | null; readonly bg: boolean; readonly hub_only?: boolean };
   hubcost_settle: { readonly tool_use_id: string | null };
   touch_seen: { readonly path: string };
   saecho_sweep: { readonly agent_id: string; readonly chat_dir: string; readonly session_id: Json; readonly transcript_path: string | null; readonly agent_transcript_path: string | null; readonly seat: string };
   subagent_tombstone: { readonly session: string; readonly agent: string; readonly chat_dir: string };
   stopreply_latch: { readonly path: string; readonly digest: string };
-  turn_close: { readonly session: Json; readonly at: Json; readonly failure: Json };
-  clear_tools: { readonly session: Json; readonly at: Json };
-  tool_open: { readonly session: Json; readonly tool: string; readonly tool_id: string; readonly at: Json };
-  tool_close: { readonly session: Json; readonly tool: string; readonly tool_id: string };
-  turn_open: { readonly payload: Json; readonly at: Json };
-  post_record: { readonly payload: Json; readonly at: Json; readonly home: string | null };
   directives_bind: { readonly seat: string; readonly session: string; readonly home: string | null };
   hooktext_teach: { readonly session: string; readonly kind: string; readonly home: string | null };
-  refocus_turns: { readonly session: string; readonly turns: number };
   mood_ask_mark: { readonly state_dir: string; readonly seat: string; readonly now: Json };
   mood_blocker_write: { readonly seat: string; readonly blocker: string };
-  stoppaused_latch: { readonly path: string; readonly mark: string };
   beacon_latch: { readonly path: string; readonly state: string; readonly epoch: string };
-  mood_latch: { readonly path: string; readonly epoch: string };
   inbox_latch: { readonly path: string; readonly ids: readonly string[]; readonly seat: string; readonly session: string | null; readonly whole: Json };
-  held_latch: { readonly path: string; readonly kept: readonly string[] };
   sensorgate_log: { readonly row: Json };
-  pk_event: { readonly verb: string; readonly target: string; readonly summary: string; readonly actor: string | null };
-  stopreads_line: { readonly line: string };
   /** SessionStart's join (`crate::sessionstart`): the enrolled seat joined through the front's seam, once the answer has
    * left; `request` is the ask the fact planned it with (`{runtime, room, room_source, cwd}`). */
   sessionstart_join: { readonly seat: string; readonly session: string; readonly request: Json };
@@ -1312,28 +1365,23 @@ export interface EffectTable {
   keep_goal_cursor: { readonly session: string; readonly cursor: Json };
   consume_nag: { readonly session: string; readonly dev: number; readonly ino: number; readonly size: number; readonly mtime_ns: number };
   commit_skill_receipt: { readonly session: string; readonly identity: string; readonly skills: readonly string[] };
-  sensor_log: { readonly row: Json };
   /** `friction.record(guard, reason, session=, facts=)`: one friction ledger row; the host mints its id, stamp and seat. */
   friction_record: { readonly guard: string; readonly reason: string; readonly session: string | null; readonly facts: Json };
   /** `pkill_pattern._intent(text, session)`: one line appended to the fleet intent log (`home.intent_log_file` under the
    *  fleet global dir), `<time in clock.zone> <seat>: <text>`; the host stamps the time and reads the seat as
    *  `friction_record` does. */
   intent_append: { readonly text: string; readonly session: string | null };
-  compactend_nag: { readonly session: string; readonly text: string };
-  reflex_latch: { readonly session: string; readonly latch: Json };
-  greeted_mark: { readonly day: string; readonly ts: string };
   prompt_census_record: { readonly text: string };
   keeper_nag_mark: { readonly seat: string; readonly session: string; readonly count: number };
-  panecustody_record: { readonly seat: string; readonly pane: string; readonly text: string | null; readonly now: Json };
-  ownerask_publish: { readonly seat: string; readonly doc: Json };
-  inject_seen_save: { readonly session: string; readonly state: Json; readonly home: string | null };
-  keeper_state_write: { readonly seat: string; readonly state: Json };
-  keeper_result_write: { readonly path: string; readonly body: string };
-  seatlive_memo_write: { readonly state_dir: string; readonly seat: string; readonly doc: Json };
-  seatlive_mood_write: { readonly state_dir: string; readonly seat: string; readonly doc: Json };
-  tail_snapshot_write: { readonly path: string; readonly doc: Json };
-  replyresolve_snapshot_write: { readonly path: string; readonly doc: Json };
-  firelog_append: { readonly seat: string; readonly line: string; readonly home: string | null };
+  /** `panecustody.record(seat, pane, text)`: a send typed `text` into `pane` and left the Enter to a later call. Written
+   *  with the call's verdict, and only when the whole call is allowed; so is the spend. */
+  panecustody_record: { readonly seat: string; readonly pane: string; readonly text: string };
+  /** An allowed send submitted `pane`'s box, so the seat's records for it are dropped. `draft` is the box an Enter was admitted
+   *  on, and a call whose record is gone by then is refused; null when the send rested on no record. */
+  panecustody_spend: { readonly seat: string; readonly pane: string; readonly draft: string | null };
+  /** The typed record's row for a send that types words (`panetyped.jsonl`), so the prompt it makes is not taken for the
+   *  owner's: `text` null when the shell has yet to expand it, `to` null when it names no settled pane. */
+  panetyped_record: { readonly via: string; readonly to: string | null; readonly text: string | null };
   swallow_log: { readonly where: string; readonly exc: string; readonly msg: string };
   /** said-done's Stop write (`saiddone.at_stop`): append each row as one line to `<fleet global>/.state/said-done.jsonl`
    * under its lock, then write `state` to `<fleet global>/.state/said-done/<seat>.json` when it differs. */

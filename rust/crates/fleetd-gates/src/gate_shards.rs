@@ -158,18 +158,256 @@ pub fn is_runtime(v: &Value) -> bool {
     })
 }
 
+/// Normalize a repo-relative path word from `argv` (e.g. `./gate.sh`, `./scripts//gate.sh`, `a/b/../gate.sh`)
+/// into `git ls-tree`'s canonical form. Returns `None` for empty words, absolute paths, backslashes, or paths
+/// that escape the repository root.
+fn normalize_rel_path(word: &str) -> Option<String> {
+    if word.is_empty() || word.starts_with('/') || word.contains('\\') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in word.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+enum ArgvInputs {
+    Paths(BTreeSet<String>),
+    /// Inline shell/interpreter command (e.g. `sh -c`, `bash -lc`, `python3 -c`, `node -e`, `env -S`) whose executed
+    /// script paths cannot be extracted safely from bare argv words: bind every tracked entry so no script edit can
+    /// reuse a pre-edit shard green.
+    WholeTree,
+}
+
+fn cmd_basename(arg: &str) -> &str {
+    arg.rsplit('/').next().unwrap_or(arg)
+}
+
+fn is_shell_cmd(name: &str) -> bool {
+    matches!(name, "sh" | "bash" | "dash" | "ash" | "ksh" | "mksh" | "zsh" | "fish" | "csh" | "tcsh")
+}
+
+fn is_python_cmd(name: &str) -> bool {
+    name == "python"
+        || name == "python2"
+        || name == "python3"
+        || name.starts_with("python3.")
+        || name == "pypy"
+        || name == "pypy3"
+}
+
+fn is_node_like_cmd(name: &str) -> bool {
+    matches!(name, "node" | "nodejs" | "bun")
+}
+
+fn is_perl_or_ruby_cmd(name: &str) -> bool {
+    matches!(name, "perl" | "ruby")
+}
+
+fn is_inline_command(argv: &[&str]) -> bool {
+    let mut i = 0;
+    while i < argv.len() {
+        let cmd = cmd_basename(argv[i]);
+        if cmd == "env" {
+            i += 1;
+            while i < argv.len() {
+                let arg = argv[i];
+                if arg == "--" {
+                    i += 1;
+                    break;
+                }
+                if arg.starts_with('-') && arg.len() > 1 {
+                    if arg == "-S"
+                        || arg == "--split-string"
+                        || arg.starts_with("--split-string=")
+                        || (!arg.starts_with("--") && arg[1..].contains('S'))
+                        || arg == "-C"
+                        || arg == "--chdir"
+                        || arg.starts_with("--chdir=")
+                        || (!arg.starts_with("--") && arg[1..].contains('C'))
+                    {
+                        return true;
+                    }
+                    if matches!(arg, "-u" | "--unset" | "-a" | "--argv0") {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if arg.contains('=') {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        let args = &argv[i + 1..];
+        if is_shell_cmd(cmd) {
+            let mut j = 0;
+            while j < args.len() {
+                let arg = args[j];
+                if arg == "--" || arg == "-" {
+                    return false;
+                }
+                if arg == "-c" || arg == "--command" || arg.starts_with("--command=") {
+                    return true;
+                }
+                if arg == "-o" || arg == "+o" {
+                    j += 2;
+                    continue;
+                }
+                if let Some(rest) = arg.strip_prefix("--") {
+                    if matches!(rest, "rcfile" | "init-file") {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if let Some(short) = arg.strip_prefix('-') {
+                    if short.contains('c') {
+                        return true;
+                    }
+                    if short.ends_with('o') {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if let Some(short) = arg.strip_prefix('+') {
+                    if short.ends_with('o') {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                    continue;
+                }
+                return false;
+            }
+            return false;
+        }
+        if is_python_cmd(cmd) {
+            let mut j = 0;
+            while j < args.len() {
+                let arg = args[j];
+                if arg == "--" || arg == "-" {
+                    return false;
+                }
+                if arg == "-c" || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c')) {
+                    return true;
+                }
+                if matches!(arg, "-W" | "-X" | "--check-hash-based-pycs") {
+                    j += 2;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                return false;
+            }
+            return false;
+        }
+        if is_node_like_cmd(cmd) {
+            let mut j = 0;
+            while j < args.len() {
+                let arg = args[j];
+                if arg == "--" || arg == "-" {
+                    return false;
+                }
+                if matches!(arg, "-e" | "--eval" | "-p" | "--print")
+                    || arg.starts_with("--eval=")
+                    || arg.starts_with("--print=")
+                    || (arg.starts_with('-') && !arg.starts_with("--") && (arg[1..].contains('e') || arg[1..].contains('p')))
+                {
+                    return true;
+                }
+                if matches!(arg, "-r" | "--require" | "--import" | "-C" | "--conditions" | "--loader") {
+                    j += 2;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                return false;
+            }
+            return false;
+        }
+        if cmd == "deno" {
+            return args.first().copied() == Some("eval");
+        }
+        if is_perl_or_ruby_cmd(cmd) {
+            let mut j = 0;
+            while j < args.len() {
+                let arg = args[j];
+                if arg == "--" || arg == "-" {
+                    return false;
+                }
+                if arg == "-e"
+                    || arg == "-E"
+                    || (arg.starts_with('-') && !arg.starts_with("--") && (arg[1..].contains('e') || arg[1..].contains('E')))
+                {
+                    return true;
+                }
+                if arg.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                return false;
+            }
+            return false;
+        }
+        return false;
+    }
+    false
+}
+
+fn argv_paths(runner: &Value) -> ArgvInputs {
+    let words: Vec<&str> = runner
+        .get("argv")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if is_inline_command(&words) {
+        return ArgvInputs::WholeTree;
+    }
+    ArgvInputs::Paths(words.into_iter().filter_map(normalize_rel_path).collect())
+}
+
+fn shard_inputs(entries: &[Entry], shard: &NamedShard, argv: &ArgvInputs) -> Vec<Value> {
+    entries
+        .iter()
+        .filter(|(path, _, _)| match argv {
+            ArgvInputs::WholeTree => true,
+            ArgvInputs::Paths(paths) => {
+                path == DECLARED || paths.contains(path.as_str()) || shard.reads.iter().any(|r| selects(path, r))
+            }
+        })
+        .map(|(path, mode, oid)| json!([path, mode, oid]))
+        .collect()
+}
+
 /// Each shard's key at a tree whose entries are `entries`, run by `runner` under the runtime identity `runtime`.
 pub fn keys(entries: &[Entry], shards: &[NamedShard], runner: &Value, runtime: &Value) -> BTreeMap<String, String> {
-    let argv: BTreeSet<&str> = runner.get("argv").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let argv = argv_paths(runner);
     let declaration = declaration_json(shards);
     shards
         .iter()
         .map(|shard| {
-            let inputs: Vec<Value> = entries
-                .iter()
-                .filter(|(path, _, _)| path == DECLARED || argv.contains(path.as_str()) || shard.reads.iter().any(|r| selects(path, r)))
-                .map(|(path, mode, oid)| json!([path, mode, oid]))
-                .collect();
+            let inputs = shard_inputs(entries, shard, &argv);
             let body = json!({"v": BLOCK_VERSION, "name": shard.name, "declaration": declaration, "runner": runner, "runtime": runtime, "inputs": inputs});
             (shard.name.clone(), sha256_hex(pyjson::dumps(&PyJson::from(&body)).as_bytes()))
         })
@@ -217,6 +455,24 @@ fn recorded(block: &Value) -> Vec<(String, Option<i64>)> {
     out
 }
 
+/// Verify every recorded entry for `leg` in `got`: the leg must have run at least once, and every occurrence must
+/// have exited 0 (a failing or unfinished second manifest entry never hides behind an earlier 0).
+fn check_leg(got: &[(String, Option<i64>)], leg: &str, absent: &str) -> Result<(), String> {
+    let mut ran = false;
+    for (n, rc) in got {
+        if n != leg {
+            continue;
+        }
+        ran = true;
+        match rc {
+            Some(0) => {}
+            Some(c) => return Err(format!("its leg {leg} exited {c}")),
+            None => return Err(format!("its leg {leg} did not finish")),
+        }
+    }
+    if ran { Ok(()) } else { Err(absent.to_owned()) }
+}
+
 /// Why a whole receipt that says OK is contradicted by its own named-leg results, if it is: a declared leg that exited
 /// non-zero, never finished or never ran, or a leg no shard declares. `None` for a row with no block of ours.
 pub fn contradiction(row: &Value, shards: &[NamedShard]) -> Option<String> {
@@ -226,11 +482,8 @@ pub fn contradiction(row: &Value, shards: &[NamedShard]) -> Option<String> {
     }
     let got = recorded(block);
     for leg in shards.iter().flat_map(|s| s.legs.iter()) {
-        match got.iter().find(|(n, _)| n == leg) {
-            None => return Some(format!("its declared leg {leg} never ran")),
-            Some((_, Some(0))) => {}
-            Some((_, Some(rc))) => return Some(format!("its leg {leg} exited {rc}")),
-            Some((_, None)) => return Some(format!("its leg {leg} did not finish")),
+        if let Err(why) = check_leg(&got, leg, &format!("its declared leg {leg} never ran")) {
+            return Some(why);
         }
     }
     None
@@ -275,14 +528,21 @@ fn of_command(row: &Value, suite_command: &Value, argv: &Value) -> bool {
         && row.get("argv") == Some(argv)
 }
 
-/// Whether `row` may carry shard verdicts for this declared command: a receipt of it, on a clean unmoved checkout, holding
-/// a keyed block of this grammar with a runtime identity. Anything else is no evidence of a shard.
-pub fn is_evidence(row: &Value, suite_command: &Value, argv: &Value) -> bool {
-    of_command(row, suite_command, argv)
-        && row.get("dirty") == Some(&Value::Bool(false))
+/// Whether `row` ran on a clean, unmoved checkout with a valid commit head.
+fn clean_unmoved(row: &Value) -> bool {
+    row.get("dirty") == Some(&Value::Bool(false))
         && row.get("dirty_after") == Some(&Value::Bool(false))
+        && row.get("head").and_then(Value::as_str).is_some_and(crate::gate::is_full_commit_sha)
         && row.get("head_after") == row.get("head")
         && row.get("tree_after") == row.get("tree")
+}
+
+/// Whether `row` may carry shard verdicts for this declared command: a suite receipt of it, on a clean unmoved checkout,
+/// holding a keyed block of this grammar with a runtime identity. Anything else is no evidence of a shard.
+pub fn is_evidence(row: &Value, suite_command: &Value, argv: &Value) -> bool {
+    of_command(row, suite_command, argv)
+        && row.get("suite") == Some(&Value::Bool(true))
+        && clean_unmoved(row)
         && row.get(FIELD).is_some_and(|b| {
             b.get("v").and_then(Value::as_i64) == Some(BLOCK_VERSION)
                 && b.get("runtime").is_some_and(is_runtime)
@@ -306,11 +566,8 @@ fn verdict(shard: &NamedShard, entry: Option<&Value>, only: Option<&[String]>, t
         return None;
     }
     for leg in &shard.legs {
-        match got.iter().find(|(n, _)| n == leg) {
-            None => return Some(Err(format!("its leg {leg} did not run"))),
-            Some((_, Some(0))) => {}
-            Some((_, Some(rc))) => return Some(Err(format!("its leg {leg} exited {rc}"))),
-            Some((_, None)) => return Some(Err(format!("its leg {leg} did not finish"))),
+        if let Err(why) = check_leg(&got, leg, &format!("its leg {leg} did not run")) {
+            return Some(Err(why));
         }
     }
     Some(trust.clone())
@@ -365,12 +622,26 @@ pub fn standings(ask: &Ask<'_>) -> Result<BTreeMap<String, Standing>, String> {
         }
     }
     let ts = |row: &Value| row.get("ts").and_then(Value::as_str).unwrap_or("").to_owned();
-    let runtime = rows
-        .iter()
-        .filter(|(_, r)| is_evidence(r, ask.suite_command, &argv))
-        .max_by_key(|(_, r)| ts(r))
-        .and_then(|(_, r)| r.get(FIELD).and_then(|b| b.get("runtime")).cloned());
-    let want = runtime.as_ref().map(|rt| keys(&entries, ask.shards, &runner(ask.suite_command, ask.argv), rt));
+    // `rows` is exact-tree first and newest-append first within each tree, so strict `>` keeps the newest row on a
+    // same-second tie rather than `max_by_key`'s last (oldest) row.
+    let mut newest_rt: Option<(String, Value)> = None;
+    for (_, r) in &rows {
+        if !is_evidence(r, ask.suite_command, &argv) {
+            continue;
+        }
+        let t = ts(r);
+        if newest_rt.as_ref().is_none_or(|(best_t, _)| t > *best_t) {
+            if let Some(rt) = r.get(FIELD).and_then(|b| b.get("runtime")).cloned() {
+                newest_rt = Some((t, rt));
+            }
+        }
+    }
+    let runtime = newest_rt.map(|(_, rt)| rt);
+    let want_runner = runner(ask.suite_command, ask.argv);
+    let want_argv = argv_paths(&want_runner);
+    let want_inputs: BTreeMap<&str, Vec<Value>> = ask.shards.iter().map(|s| (s.name.as_str(), shard_inputs(&entries, s, &want_argv))).collect();
+    let want = runtime.as_ref().map(|rt| keys(&entries, ask.shards, &want_runner, rt));
+    let mut tree_cache: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
     // name -> (ts, red, receipt id, verdict): the newest verdict, a red first on a tie.
     let mut best: BTreeMap<String, (String, bool, String, Result<(), String>)> = BTreeMap::new();
     let mut offer = |name: &str, at: String, id: &str, got: Result<(), String>| {
@@ -383,11 +654,50 @@ pub fn standings(ask: &Ask<'_>) -> Result<BTreeMap<String, Standing>, String> {
         let Some(id) = row.get("id").and_then(Value::as_str) else { continue };
         let exact = tree == ask.tree;
         if !is_evidence(row, ask.suite_command, &argv) {
-            let green = rc_of(row) == Some(0) && row.get("status").and_then(Value::as_str) == Some("OK");
-            if exact && of_command(row, ask.suite_command, &argv) && only_of(row).is_none() && !green {
-                let why = format!("its whole run of this tree is {} (rc {}) with no leg record", row.get("status").and_then(Value::as_str).unwrap_or("?"), rc_of(row).map_or("None".into(), |c| c.to_string()));
-                for shard in ask.shards {
-                    offer(&shard.name, ts(row), id, Err(why.clone()));
+            if !of_command(row, ask.suite_command, &argv) {
+                continue;
+            }
+            let only = only_of(row);
+            let block = row.get(FIELD).filter(|b| b.get("v").and_then(Value::as_i64) == Some(BLOCK_VERSION));
+            let contradicted = only.is_none().then(|| contradiction(row, ask.shards)).flatten();
+            let green = rc_of(row) == Some(0) && row.get("status").and_then(Value::as_str) == Some("OK") && contradicted.is_none();
+            if green && block.is_none() {
+                continue;
+            }
+            let fallback_why = contradicted.unwrap_or_else(|| {
+                let status = row.get("status").and_then(Value::as_str).unwrap_or("?");
+                let rc = rc_of(row).map_or("None".into(), |c| c.to_string());
+                if exact && only.is_none() {
+                    format!("its whole run of this tree is {status} (rc {rc}) with no leg record")
+                } else {
+                    format!("its run of tree {tree} is {status} (rc {rc}) with no keyed leg record")
+                }
+            });
+            if !exact && !tree_cache.contains_key(tree) {
+                tree_cache.insert(tree.clone(), ls_tree(ask.top, tree, ask.bound)?);
+            }
+            let listed: Vec<&Value> = block.and_then(|b| b.get("entries")).and_then(Value::as_array).into_iter().flatten().collect();
+            let trust = block.map(|b| row_trust(row, b));
+            let clean = clean_unmoved(row);
+            for shard in ask.shards {
+                if !exact {
+                    if shard.live {
+                        continue;
+                    }
+                    let Some(anc_entries) = tree_cache.get(tree) else { continue };
+                    if shard_inputs(anc_entries, shard, &want_argv) != want_inputs[shard.name.as_str()] {
+                        continue;
+                    }
+                }
+                if let (Some(_), Some(trust)) = (block, &trust) {
+                    let entry = listed.iter().copied().find(|e| e.get("name").and_then(Value::as_str) == Some(shard.name.as_str()));
+                    match verdict(shard, entry, only.as_deref(), trust) {
+                        Some(Err(vwhy)) => offer(&shard.name, ts(row), id, Err(vwhy)),
+                        Some(Ok(())) if !clean && !green => offer(&shard.name, ts(row), id, Err(fallback_why.clone())),
+                        _ => {}
+                    }
+                } else if !green && only.as_deref().is_none_or(|o| o.iter().any(|n| n == &shard.name)) {
+                    offer(&shard.name, ts(row), id, Err(fallback_why.clone()));
                 }
             }
             continue;
@@ -402,11 +712,23 @@ pub fn standings(ask: &Ask<'_>) -> Result<BTreeMap<String, Standing>, String> {
                 continue;
             }
             let entry = listed.iter().copied().find(|e| e.get("name").and_then(Value::as_str) == Some(shard.name.as_str()));
-            if entry.and_then(|e| e.get("key")).and_then(Value::as_str) != want.get(&shard.name).map(String::as_str) {
-                continue;
-            }
-            if let Some(got) = verdict(shard, entry, only.as_deref(), &trust) {
-                offer(&shard.name, ts(row), id, got);
+            let key_matches = entry.and_then(|e| e.get("key")).and_then(Value::as_str) == want.get(&shard.name).map(String::as_str);
+            if key_matches {
+                if let Some(got) = verdict(shard, entry, only.as_deref(), &trust) {
+                    offer(&shard.name, ts(row), id, got);
+                }
+            } else if let Some(Err(why)) = verdict(shard, entry, only.as_deref(), &trust) {
+                // A key mismatch on a tree whose inputs for this shard are the asked tree's (the exact tree, or an
+                // ancestor the change left untouched for it) means another runtime: a green under another runtime never
+                // stands, but its red must not be dropped, here or one unrelated commit later.
+                if !exact && !tree_cache.contains_key(tree) {
+                    tree_cache.insert(tree.clone(), ls_tree(ask.top, tree, ask.bound)?);
+                }
+                let same_inputs = exact
+                    || tree_cache.get(tree).is_some_and(|anc| shard_inputs(anc, shard, &want_argv) == want_inputs[shard.name.as_str()]);
+                if same_inputs {
+                    offer(&shard.name, ts(row), id, Err(why));
+                }
             }
         }
     }
@@ -547,5 +869,103 @@ mod tests {
         assert_eq!(contradiction(&row(json!([["a-1", 0]]), json!([])), &d).as_deref(), Some("its declared leg a-2 never ran"));
         assert!(contradiction(&row(json!([["a-1", 0], ["a-2", 0]]), json!([["x", 0]])), &d).unwrap().contains("no declared shard"));
         assert_eq!(contradiction(&json!({"rc": 0}), &d), None, "a row with no block of ours");
+        assert_eq!(
+            contradiction(&row(json!([["a-1", 0], ["a-2", 0], ["a-1", 1]]), json!([])), &d).as_deref(),
+            Some("its leg a-1 exited 1"),
+            "a failing second manifest entry must not hide behind an earlier 0"
+        );
+        assert_eq!(
+            contradiction(&row(json!([["a-1", 0], ["a-2", 0], ["a-2", null]]), json!([])), &d).as_deref(),
+            Some("its leg a-2 did not finish"),
+            "an unfinished second manifest entry must not hide behind an earlier 0"
+        );
+    }
+
+    #[test]
+    fn duplicate_leg_entries_and_dot_slash_argv_paths_fail_closed() {
+        let d = decl();
+        let dup_entry = |legs: Value| json!({"name": "a", "key": "k", "legs": legs});
+        for (legs, want) in [
+            (json!([["a-1", 0], ["a-2", 0], ["a-1", 1]]), "its leg a-1 exited 1"),
+            (json!([["a-1", 0], ["a-2", 0], ["a-2", null]]), "its leg a-2 did not finish"),
+        ] {
+            assert_eq!(verdict(&d[0], Some(&dup_entry(legs)), None, &Ok(())), Some(Err(want.into())));
+        }
+        assert_eq!(normalize_rel_path("./gate.sh").as_deref(), Some("gate.sh"));
+        assert_eq!(normalize_rel_path("./scripts//sub/../gate.sh").as_deref(), Some("scripts/gate.sh"));
+        assert_eq!(normalize_rel_path("../escape.sh"), None);
+        assert_eq!(normalize_rel_path("/bin/sh"), None);
+        let dot_run = runner(&json!({"argv": ["sh", "./gate.sh"]}), &["sh".into(), "./gate.sh".into()]);
+        let base = [("gate.json", "1"), ("gate.sh", "2"), ("src/a/x.rs", "3")];
+        let mut edited = base;
+        edited[1] = ("gate.sh", "20");
+        let k0 = keys(&entries(&base), &d, &dot_run, &rt("a"));
+        let k1 = keys(&entries(&edited), &d, &dot_run, &rt("a"));
+        assert!(d.iter().all(|s| k0[&s.name] != k1[&s.name]), "editing ./gate.sh must change every shard key");
+    }
+
+    #[test]
+    fn is_evidence_requires_suite_true_and_valid_head_sha() {
+        let head = "a".repeat(40);
+        let tree = "b".repeat(40);
+        let suite_command = json!({"source": "repo", "argv": ["sh", "gate.sh"], "protocol": "exit", "project": "p"});
+        let argv = json!(["sh", "gate.sh"]);
+        let make = |suite: bool, h: &str| {
+            let mut row = json!({
+                "v": 4, "event": "gate", "ts": "2026-12-22T00:00:00Z", "repo_id": "r",
+                "head": h, "tree": tree, "dirty": false, "head_after": h, "tree_after": tree, "dirty_after": false,
+                "interpreter": {"name": "fab-gate-mint", "version": "1", "language": "rust", "executable": "/bin/m"},
+                "host": {"node": "n", "system": "Linux", "release": "6", "id": "1"},
+                "argv": argv, "suite": suite, "status": "OK", "ran": null, "skipped": null, "rc": 0,
+                "failures": [], "failures_unreadable": true, "base_check": null, "suite_command": suite_command,
+                "shards": {"v": BLOCK_VERSION, "only": null, "runtime": rt("a"), "entries": [{"name": "a", "key": "k", "legs": [["a-1", 0]]}], "undeclared": [], "unread": null}
+            });
+            let id = gate_reuse::receipt_id(&row).unwrap();
+            row["id"] = json!(id);
+            row
+        };
+        assert!(is_evidence(&make(true, &head), &suite_command, &argv));
+        assert!(!is_evidence(&make(false, &head), &suite_command, &argv), "non-suite receipt is not shard evidence");
+        assert!(!is_evidence(&make(true, "not-a-sha"), &suite_command, &argv), "non-sha head is not shard evidence");
+    }
+
+    #[test]
+    fn shell_dash_c_command_fails_closed_on_script_edits() {
+        let d = decl();
+        let base = [("gate.json", "1"), ("gate.sh", "2"), ("src/a/x.rs", "3"), ("src/b/y.rs", "4")];
+        let mut script_edited = base;
+        script_edited[1] = ("gate.sh", "20");
+        let keys_for = |argv: &[&str], files: &[(&str, &str)]| {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+            let run = runner(&json!({"argv": owned}), &owned);
+            keys(&entries(files), &d, &run, &rt("a"))
+        };
+        for argv in [
+            vec!["sh", "-c", "./gate.sh --fast"],
+            vec!["bash", "-lc", "./gate.sh --fast"],
+            vec!["/bin/sh", "-o", "errexit", "-c", "./gate.sh"],
+            vec!["/usr/bin/env", "FOO=1", "bash", "-ec", "./gate.sh --fast"],
+            vec!["env", "-S", "sh ./gate.sh"],
+            vec!["python3", "-c", "import subprocess; subprocess.check_call(['./gate.sh'])"],
+            vec!["node", "-e", "require('child_process').execFileSync('./gate.sh')"],
+        ] {
+            let k0 = keys_for(&argv, &base);
+            let k1 = keys_for(&argv, &script_edited);
+            assert!(
+                d.iter().all(|s| k0[&s.name] != k1[&s.name]),
+                "inline command {argv:?} must invalidate every shard key when gate.sh changes"
+            );
+        }
+
+        // Direct script invocations whose own arguments contain `-c` or `-o` remain reusable across unrelated edits.
+        let mut b_edited = base;
+        b_edited[3] = ("src/b/y.rs", "40");
+        for argv in [vec!["sh", "./gate.sh", "-c", "flag"], vec!["sh", "-o", "pipefail", "./gate.sh"]] {
+            let k0 = keys_for(&argv, &base);
+            let k1 = keys_for(&argv, &b_edited);
+            assert_eq!(k0["a"], k1["a"], "direct script {argv:?} should still reuse shard a when only b changes");
+            let k_script = keys_for(&argv, &script_edited);
+            assert_ne!(k0["a"], k_script["a"], "direct script {argv:?} must still invalidate on gate.sh edit");
+        }
     }
 }

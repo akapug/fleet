@@ -171,14 +171,16 @@ fn selfsense_people_wait_days_wait_overlap_and_wait_rare_share() {
     fs::create_dir_all(tmp.path().join(".state")).unwrap();
     // Write 10 owner-words rows: 1 matching ask 5d ago + 9 background rows.
     // "quartz" appears in 1/10 (0.10), "cobalt" appears in 1/10 (0.10), "deploy" appears in 5/10 (0.50).
+    // The record's own stamp shape: ISO text with milliseconds, never a number.
+    let stamp = |s: f64| fleetd_infra::time::epoch_ts_f64(s).replace('Z', ".810Z");
     let mut owner_lines = vec![
-        json!({"at": five_days_ago, "text": "please wait on quartz cobalt deploy release"}).to_string(),
+        json!({"at": stamp(five_days_ago), "text": "please wait on quartz cobalt deploy release"}).to_string(),
     ];
     for i in 0..4 {
-        owner_lines.push(json!({"at": now - 100.0, "text": format!("deploy status check {i}")}).to_string());
+        owner_lines.push(json!({"at": stamp(now - 100.0), "text": format!("deploy status check {i}")}).to_string());
     }
     for i in 0..5 {
-        owner_lines.push(json!({"at": now - 100.0, "text": format!("unrelated message number {i}")}).to_string());
+        owner_lines.push(json!({"at": stamp(now - 100.0), "text": format!("unrelated message number {i}")}).to_string());
     }
     fs::write(tmp.path().join(".state/owner-words.jsonl"), format!("{}\n", owner_lines.join("\n"))).unwrap();
 

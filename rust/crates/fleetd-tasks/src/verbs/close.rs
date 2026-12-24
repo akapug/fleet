@@ -2,9 +2,10 @@
 //! recording one must not clear a QA hold or grant credit for seeing a change work.
 use super::{fold_verdict, full_task_id, s, tagged_project, Caller, Row, Settings, Tasks};
 use crate::{commitproof, custodyserve, text};
+use fleetd_bones::seat_passes::lifecycle::same_seat;
 use fleetd_chat::meld::block::shlex_quote;
 use fleetd_seats::team::Team;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 pub(super) struct Decision<'a> {
     pub row: &'a Row,
@@ -15,6 +16,8 @@ pub(super) struct Decision<'a> {
     /// as `closed_on_lead_word`, so closes that no second seat read can be counted.
     pub lead_word: Option<Value>,
     pub zero_commit: bool,
+    /// The project's lead ended another call's pending proposal by its exact reason, its evidence read again here.
+    pub confirms: bool,
 }
 
 impl Decision<'_> {
@@ -37,7 +40,7 @@ impl Decision<'_> {
 /// chat id must resolve in the chat store; the job or file is the checkable pointer. Like every
 /// zero-commit reason it still parks for the lead when the row lacks member/complete/scope.
 fn measured(t: &Tasks, evidence: &str) -> Result<(), String> {
-    let chat_dir = t.custody_domain().map(|d| d.chat_dir).unwrap_or_else(|| t.root().join("chat"));
+    let chat_dir = t.chat_dir();
     if crate::commitproof::chat_row_tokens(&chat_dir, &text::hex_ids(evidence)).is_empty() {
         return Err("a measured close cites a posted chat row id — the chat:ID `fleet chat read` prints — that a room holds; this note names none that does".into());
     }
@@ -45,6 +48,50 @@ fn measured(t: &Tasks, evidence: &str) -> Result<(), String> {
         return Err("a measured close also names the job id or file the measurement ran or wrote".into());
     }
     Ok(())
+}
+
+/// A `met-by` close's evidence: a criterion can be met in a room, with no commit and nothing measured, so the fixed reason
+/// `met-by` cites the chat row that met it beside every criterion, word for word. The row must be posted, and later than the
+/// task. The door cannot judge what the row says, so `decide` always asks the project's lead to confirm it.
+fn met_by(t: &Tasks, row: &Row, evidence: &str) -> Result<(), String> {
+    let (cited, quoted) = evidence.split_once(' ').unwrap_or((evidence, ""));
+    let id = cited.strip_prefix("chat:").unwrap_or(cited);
+    if !fleetd_chat::render::is_row_id(id) {
+        return Err("a met-by close names a chat row id first: met-by chat:ROW, then each criterion".into());
+    }
+    let mut criteria = row.get("criteria").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(Value::as_str).map(normalized).filter(|c| !c.is_empty()).peekable();
+    if criteria.peek().is_none() || !criteria.all(|criterion| cites(quoted, &criterion)) {
+        return Err("a met-by close quotes each done criterion of this task, word for word, after the chat row id; a task with no criterion has none to meet".into());
+    }
+    let (post, _) = crate::goalcriteria::locate_chat_row(t, id, "a met-by close")?;
+    let posted = post.get("ts").and_then(Value::as_str).and_then(crate::clock::parse_stamp);
+    let filed = row.get("created").and_then(|at| at.as_f64().or_else(|| crate::clock::parse_stamp(at.as_str()?)));
+    match (posted, filed) {
+        (Some(posted), Some(filed)) if posted >= filed => Ok(()),
+        (Some(_), Some(_)) => Err(format!("chat row {id} is older than the task, so it did not meet it")),
+        _ => Err(format!("whether chat row {id} is later than the task is UNKNOWN: one of them carries no time")),
+    }
+}
+
+/// Whether `reason` is one of the fixed reasons whose note may hold a commit-shaped token that is evidence of its own kind
+/// (a chat row id), never a commit claim.
+fn cites_chat(reason: &str) -> bool {
+    ["measured", "met-by"].iter().any(|word| reason.strip_prefix(word).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')))
+}
+
+/// Whether `note` is a zero-commit reason, by its words alone: what an idempotent retry of a saved close asks.
+pub(super) fn zero_reason(note: &str) -> bool {
+    let reason = normalized(note);
+    cites_chat(&reason) || reason.starts_with("duplicate-of ") || reason.starts_with("owner-withdrawn \"")
+}
+
+/// The ends of a row that no commit proves, said by each refusal that asks for one: a door that names one kind of proof only leaves dead rows open and gets a sha invented.
+pub(super) fn other_ends(id: &str) -> String {
+    format!(
+        "A criterion met by a chat row, not a commit: fab task close {id} 'met-by chat:ROW <each criterion, word for word>', which the project's lead confirms. \
+         No longer needed, so not done: the project's lead ends it with fleet step {id} --abandon 'WHY'"
+    )
 }
 
 fn zero_commit(t: &Tasks, st: &Settings, row: &Row, reason: &str) -> Result<(), String> {
@@ -59,9 +106,12 @@ fn zero_commit(t: &Tasks, st: &Settings, row: &Row, reason: &str) -> Result<(), 
         }
     }
     if reason == "measured" || reason.starts_with("measured ") {
-        return measured(t, reason["measured".len()..].trim_start());
+        return measured(t, &own_words(row, &reason["measured".len()..]));
     }
-    Err("a close needs a scoped trunk commit, duplicate-of <other task id>, owner-withdrawn \"<quote>\", or measured <chat row id> <job id or file>".into())
+    if let Some(evidence) = reason.strip_prefix("met-by").filter(|_| cites_chat(reason)) {
+        return met_by(t, row, evidence.trim_start());
+    }
+    Err(format!("a close needs a scoped trunk commit, duplicate-of <other task id>, owner-withdrawn \"<quote>\", or measured <chat row id> <job id or file>. {}", other_ends(s(row, "id"))))
 }
 
 fn normalized(text: &str) -> String {
@@ -78,17 +128,34 @@ fn cites(note: &str, criterion: &str) -> bool {
 /// `note` without the row's own criteria, which a close must quote word for word: a hash inside a criterion ("red at <sha>, green at the tip") is the row's word, and read as the closer's citation it refused every close of that row.
 pub(super) fn own_words(row: &Row, note: &str) -> String {
     let mut own = normalized(note);
-    for criterion in row.get("criteria").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(normalized) {
+    let mut criteria: Vec<String> =
+        row.get("criteria").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(normalized).collect();
+    criteria.sort_by_key(|criterion| std::cmp::Reverse(criterion.len()));
+    for criterion in criteria {
         if !criterion.is_empty() && cites(&own, &criterion) {
             own = own.replace(&criterion, " ");
         }
     }
-    if text::commit_cited(&own) { own } else { note.to_owned() }
+    own
+}
+
+/// The flags a close was made with, as command words ("--cause", "land-line", ...). A proposal keeps them, because the lead's
+/// close owes the same ones: a late row its cause, a work row its verdict, a commit held elsewhere its checkout.
+fn flag_words(got: &Map<String, Value>) -> Vec<Value> {
+    let mut words = Vec::new();
+    for super::Opt(name, key, ..) in super::fenced_opts("close").0 {
+        match got.get(*key) {
+            Some(Value::Bool(true)) => words.push(json!(name)),
+            Some(Value::String(value)) if !value.trim().is_empty() => words.extend([json!(name), json!(value)]),
+            _ => {}
+        }
+    }
+    words
 }
 
 /// What ends a pending proposal on `row`, for every answer that leaves one pending: the project's authored lead and the
-/// close command with the whole pending reason, or why nobody can confirm it and the command that cures that.
-fn way_out(row: &Row, project: Option<&str>, team: &Result<Option<Team>, String>, reason: &str) -> String {
+/// close command with the proposal's flags and whole reason, or why nobody can confirm it and the command that cures that.
+fn way_out(row: &Row, project: Option<&str>, team: &Result<Option<Team>, String>, proposal: &Value) -> String {
     let id = s(row, "id");
     let Some(project) = project else {
         return format!("this row names no registered project, so it has no lead to confirm it; name one: fab task update {id} --project NAME --because TEXT");
@@ -98,7 +165,13 @@ fn way_out(row: &Row, project: Option<&str>, team: &Result<Option<Team>, String>
         Err(why) => return format!("who leads {project} is UNKNOWN: {why}"),
     };
     match team.and_then(Team::lead) {
-        Some(lead) => format!("{project}'s lead is {lead}, who closes it with this command:\nfab task close {id} {}", shlex_quote(reason)),
+        Some(lead) => {
+            let flags: Vec<&str> = proposal["flags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let owes = !flags.contains(&"--cause") && crate::duetruth::owes_cause(row, super::now());
+            let cause = if owes { format!(", adding --cause and one of {} (it closes late)", crate::duetruth::CAUSES.join(", ")) } else { String::new() };
+            let words: Vec<String> = flags.into_iter().chain(proposal["reason"].as_str()).map(shlex_quote).collect();
+            format!("{project}'s lead is {lead}, who closes it with this command{cause}:\nfab task close {id} {}", words.join(" "))
+        }
         None => format!(
             "{project} has no registered lead, so nobody can confirm it; the owner's Projects page or a seat holding {} names one: \
              fleet team set {project} --expect {} --add SEAT:lead:FAMILY --reason TEXT --apply",
@@ -107,9 +180,23 @@ fn way_out(row: &Row, project: Option<&str>, team: &Result<Option<Team>, String>
     }
 }
 
+/// How the land meter words a trunk commit that reverts work and names a row: the evidence line's middle, after the commit
+/// and the branch it reached.
+pub const REVERT_WORDS: &str = " as a revert and its message names ";
+
+pub(crate) fn reverted(rank: &str, evidence: &str) -> bool {
+    rank == "measured" && evidence.contains(REVERT_WORDS)
+}
+
 /// What a close that is written does to the row's proposal fields, in both ledgers: the pending proposal ends, and the word
-/// of a lead who closed alone is kept (an earlier close's word, on a row reopened since, is not).
-pub(super) fn settle(row: &mut Row, decision: Option<&Decision<'_>>) {
+/// of a lead who closed alone is kept (an earlier close's word, on a row reopened since, is not). A hold an earlier close
+/// left (`qa_close` and the `qa` label) ends with it: a closed row owes no check.
+pub(super) fn settle(row: &mut Row, decision: Option<&Decision<'_>>, qa: &str) {
+    if row.remove("qa_close").is_some() {
+        if let Some(labels) = row.get_mut("labels").and_then(Value::as_array_mut) {
+            labels.retain(|label| label.as_str() != Some(qa.trim()));
+        }
+    }
     row.remove("close_proposal");
     row.remove("closed_on_lead_word");
     if let Some(word) = decision.and_then(|d| d.lead_word.clone()) {
@@ -122,7 +209,8 @@ pub(super) fn settle(row: &mut Row, decision: Option<&Decision<'_>>) {
 /// authority ruling over somebody else's row — else `"told"`. The lead is read exactly as `decide` reads it:
 /// the authored team of the row's project. An unread team or registry names no lead, as it does for `decide`.
 pub(super) fn close_rank(root: &std::path::Path, st: &Settings, row: &Row, by: &str) -> &'static str {
-    if crate::record::owner_of(row).eq_ignore_ascii_case(by) {
+    let seat_aliases = fleetd_seats::record::current_names(root);
+    if same_seat(crate::record::owner_of(row), by, &seat_aliases) {
         return "told";
     }
     let me = by.to_lowercase();
@@ -135,84 +223,112 @@ pub(super) fn close_rank(root: &std::path::Path, st: &Settings, row: &Row, by: &
         fleetd_seats::team::team_of(root, key, &policy).ok().flatten()
     }).and_then(|team| team.lead());
     match lead {
-        Some(lead) if lead.eq_ignore_ascii_case(by) => "ruled",
+        Some(lead) if same_seat(&lead, by, &seat_aliases) => "ruled",
         _ => "told",
     }
 }
 
+pub(super) fn second_time_runs(t: &Tasks, row: &Row, note: &str) -> Result<bool, String> {
+    let own = own_words(row, note);
+    if !crate::secondtime::opened_here(row) || own.starts_with("duplicate-of ") || own.starts_with("owner-withdrawn ") {
+        return Ok(false);
+    }
+    crate::secondtime::runs(t.root(), tagged_project(row), row, &own).map(|()| true)
+}
+
 pub(super) fn decide<'a>(
     t: &Tasks, st: &Settings, row: &'a Row, caller: &Caller, by: &str, note: &str,
-    verdict: Option<&(String, String)>,
+    got: &Map<String, Value>,
 ) -> Result<Decision<'a>, String> {
     let reason = normalized(note);
-    if row.get("intent").and_then(Value::as_str) == Some("work") && verdict.is_none() {
+    let flags = flag_words(got);
+    if row.get("intent").and_then(Value::as_str).and_then(fleetd_infra::intent::read) == Some("probe") && super::verdict_of(got).is_none() {
         return Err(
-            "a work row closes on its verdict: cite what it learned (--learned) and the end date it \
+            "a probe row closes on its verdict: cite what it learned (--learned) and the end date it \
              promised (--ended), never product credit"
                 .into(),
         );
     }
+    let runs = second_time_runs(t, row, note)?;
     let criteria = row.get("criteria").and_then(Value::as_array);
     let complete = criteria.is_some_and(|items| !items.is_empty() && items.iter().all(|item| {
         item.as_str().is_some_and(|s| !s.trim().is_empty())
     }));
-    // `measured` declares the close has no trunk commit, so its note is read by the zero-commit door even
+    // `measured` and `met-by` declare the close has no trunk commit, so their note is read by the zero-commit door even
     // when it carries a commit-shaped token: the typed chat receipt is filtered there, and a bare hex that
     // is not a posted chat row is refused by the evidence check, never mistaken for a commit claim.
-    let measured_close = reason == "measured" || reason.starts_with("measured ");
-    let zero = measured_close || !text::commit_cited(note);
+    let zero = cites_chat(&reason) || !text::commit_cited(&own_words(row, note));
+    let chat_met = zero && reason.starts_with("met-by ");
     if zero {
-        zero_commit(t, st, row, &reason)?;
+        if !runs { zero_commit(t, st, row, &reason)?; }
     } else {
         for criterion in criteria.into_iter().flatten().filter_map(Value::as_str).map(normalized) {
             if !criterion.is_empty() && !cites(&reason, &criterion) {
-                return Err("cite each done criterion from this task verbatim alongside the commit".into());
+                return Err(format!("cite each done criterion from this task verbatim alongside the commit. {}", other_ends(s(row, "id"))));
             }
         }
     }
     let project = custodyserve::project_key(t.root(), tagged_project(row));
+    let seat_aliases = fleetd_seats::record::current_names(t.root());
     let team = project.as_deref().map_or(Ok(None), |key| {
         fleetd_seats::team::team_of(t.root(), key, &fleetd_seats::team::home_policy(t.root())?)
     });
-    // The hub enrolls every seat under one estate id that no registry key resolves, so the caller's enrolled project alone
-    // made every live seat, each lead included, a stranger to its own project. The authored team names its seats.
     let seated = team.as_ref().ok().and_then(Option::as_ref).is_some_and(|team| {
-        team.members.iter().any(|m| m["seat"].as_str().is_some_and(|seat| seat.eq_ignore_ascii_case(by)))
+        team.members.iter().any(|m| m["seat"].as_str().is_some_and(|seat| same_seat(seat, by, &seat_aliases)))
     });
     let member = seated || (project.is_some() && project == custodyserve::project_key(t.root(), caller.project_id));
     let prior = row.get("close_proposal");
-    let needs_lead = !member || !complete || !commitproof::has_close_scope(row) || prior.is_some();
-    let settled = |lead_word| Decision { row, proposal: None, way_out: String::new(), lead_word, zero_commit: zero };
+    let needs_lead = !member || !complete || !commitproof::has_close_scope(row) || prior.is_some() || chat_met;
+    let settled = |lead_word| Decision { row, proposal: None, way_out: String::new(), lead_word, zero_commit: zero, confirms: false };
     if !needs_lead {
         return Ok(settled(None));
     }
     let lead = team.as_ref().ok().and_then(Option::as_ref).and_then(Team::lead);
-    let is_lead = lead.is_some_and(|lead| lead.eq_ignore_ascii_case(by));
+    let is_lead = lead.is_some_and(|lead| same_seat(&lead, by, &seat_aliases));
+    let same_project = |pending: &Value| {
+        match (pending.get("project").and_then(Value::as_str), project.as_deref()) {
+            (Some(held), Some(_)) => custodyserve::project_key(t.root(), Some(held)).as_ref() == project.as_ref(),
+            _ => pending.get("project") == Some(&json!(project)),
+        }
+    };
     // A project move cannot transfer a proposal or leave the new lead unable to receive one.
-    let mut prior = prior.filter(|pending| pending.get("project") == Some(&json!(project)));
+    let mut prior = prior.filter(|pending| same_project(pending));
     if let Some(pending) = prior {
         let held = pending.get("reason").and_then(Value::as_str).unwrap_or_default();
         let proposer = pending.get("by").and_then(Value::as_str);
         if held == reason {
-            if is_lead { return Ok(settled(None)); }
-            // Reuse the original timestamp so both ledgers recognize a retry as unchanged.
-        } else if !is_lead && project.is_some() && proposer == Some(by) {
+            if is_lead { return Ok(Decision { confirms: true, ..settled(None) }); }
+            // Reuse the original timestamp so both ledgers recognize a retry as unchanged. The proposer's own repeat with
+            // other flags is a correction of them.
+            if proposer.is_some_and(|who| same_seat(who, by, &seat_aliases)) && !flags.is_empty() && pending.get("flags").and_then(Value::as_array) != Some(&flags) { prior = None; }
+        } else if !is_lead && project.is_some() && proposer.is_some_and(|who| same_seat(who, by, &seat_aliases)) {
             // Correct, never confirm. Both writers append the proved replacement after checking the
             // original row under lock, preserving the earlier proposal in the same ledger's history.
             prior = None;
         } else {
             return Err(format!(
                 "a different close proposal is pending from {}, and only the project lead's close with that proposal's exact reason ends it; {}",
-                proposer.unwrap_or("an unnamed seat"), way_out(row, project.as_deref(), &team, held)
+                proposer.unwrap_or("an unnamed seat"), way_out(row, project.as_deref(), &team, pending)
             ));
         }
     } else if is_lead {
         // A proposal would only ask this same seat for this same call again: nobody else reads it in between.
-        let lacked: Vec<&str> = [(!commitproof::has_close_scope(row), "scope"), (!complete, "criterion")]
+        let lacked: Vec<&str> = [(!commitproof::has_close_scope(row), "scope"), (!complete, "criterion"), (chat_met, "trunk commit")]
             .into_iter().filter_map(|(lacks, what)| lacks.then_some(what)).collect();
         return Ok(settled((!lacked.is_empty()).then(|| json!({"by": by, "lacked": lacked, "at": super::now()}))));
     }
-    let way_out = way_out(row, project.as_deref(), &team, &reason);
-    let proposal = prior.cloned().unwrap_or_else(|| json!({"reason": reason, "by": by, "project": project, "at": super::now()}));
-    Ok(Decision { row, proposal: Some(proposal), way_out, lead_word: None, zero_commit: zero })
+    let proposal = prior.cloned().unwrap_or_else(|| {
+        let now = super::now();
+        let mut fresh = json!({"reason": reason, "by": by, "project": project, "at": now});
+        if !flags.is_empty() { fresh["flags"] = json!(flags); }
+        // The seat's lists leave the row out until this moment unless somebody answers first (fleetd-bones
+        // `awaiting_close_confirmation`). A correction keeps the bound it replaces: new words are not an answer.
+        if st.close_hold_h > 0.0 {
+            let standing = row.get("close_proposal").and_then(|p| p.get("hold_until")).and_then(Value::as_f64).filter(|t| *t > now);
+            fresh["hold_until"] = json!(standing.unwrap_or(now + st.close_hold_h * 3600.0));
+        }
+        fresh
+    });
+    let way_out = way_out(row, project.as_deref(), &team, &proposal);
+    Ok(Decision { row, proposal: Some(proposal), way_out, lead_word: None, zero_commit: zero, confirms: false })
 }

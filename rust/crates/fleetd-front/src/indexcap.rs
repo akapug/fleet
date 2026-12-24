@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 pub const BUDGET_KEY: &str = "store.index_budget_lines";
 pub const INDEX_BUDGET_LINES: i64 = 60;
-pub const USAGE: &str = "usage: fleet index cap [--budget-lines N] [--apply] [--project P]   (the MEMORY.md budget actuator: demote link lines whose backing entry stays jit-resolvable, lossless, oldest first; dry run unless --apply)";
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default)]
@@ -160,6 +159,7 @@ pub fn cap_one(path: &Path, budget: i64, apply: bool, project: Option<&str>, est
     cap
 }
 
+// writes: <claude home>/projects/*/memory/MEMORY.md; asked fleet index cap --apply
 fn write_demotion(path: &Path, cur: &str, kept: &[String], removed: &[String], budget: i64) -> Result<PathBuf, String> {
     use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
     let put = |at: &Path, bytes: &[u8]| replace_atomic(at, bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{}: {e}", at.display()));

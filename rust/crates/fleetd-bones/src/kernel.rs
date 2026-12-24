@@ -1,5 +1,5 @@
 
-use crate::clock::{hold, Body, Ctx, Input, Outcome};
+use crate::clock::{add_instant, add_system_time, hold, Body, Ctx, Input, Outcome};
 use fleetd_infra::fs::LockGuard;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -72,19 +72,6 @@ pub struct Held {
 /// Maximum number of evictable `done` outcomes held in RAM (`Kernel::outcomes`); older `done`
 /// outcomes remain durable in `bones-outcomes.jsonl` and are caught via `EvictedBloom` on lookup.
 const MAX_CACHED_OUTCOMES: usize = 2_048;
-const MAX_WAIT: Duration = Duration::from_secs(86_400 * 365);
-
-fn add_system_time(base: SystemTime, dur: Duration) -> SystemTime {
-    base.checked_add(dur)
-        .or_else(|| base.checked_add(MAX_WAIT))
-        .unwrap_or(base)
-}
-
-fn add_instant(base: Instant, dur: Duration) -> Instant {
-    base.checked_add(dur)
-        .or_else(|| base.checked_add(MAX_WAIT))
-        .unwrap_or(base)
-}
 
 /// Compact in-memory projection of one outcome row (replaces storing a full `serde_json::Value` map).
 #[derive(Clone, Debug)]
@@ -665,6 +652,13 @@ pub fn registered_remedies(regs: &[crate::registry::Registration]) -> HashMap<St
 }
 
 /// Ids already open in this kernel: an obligation opens once per id.
+pub fn drop_discharged(k: &Kernel, id: &str) {
+    let mut held = hold(&k.held);
+    if held.get(id).is_some_and(|h| h.state == State::Discharged) {
+        held.remove(id);
+    }
+}
+
 pub fn is_open(k: &Kernel, id: &str) -> bool {
     hold(&k.held).contains_key(id)
 }

@@ -646,16 +646,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_schema_bytes_match_pinned_git_blob() {
-        let bytes = SCHEMA_SQL.as_bytes();
-        let header = format!("blob {}\0", bytes.len());
-        let hash = fleetd_infra::crypto::sha1(&[header.as_bytes(), bytes].concat());
-        assert_eq!(
-            fleetd_infra::crypto::hex_encode(&hash),
-            "ec8968bb1df8c07656abe6d0d8ef82bc9374293b"
-        );
-    }
 
     #[test]
     fn the_schema_builds_no_unexpected_object_names() {

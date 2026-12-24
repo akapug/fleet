@@ -80,10 +80,7 @@ impl Census {
             let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = held.iter().position(|h| h.path == path && h.sig == sig) {
                 let val = Arc::clone(&held[pos].val);
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return val;
             }
         }
@@ -100,11 +97,7 @@ impl Census {
             == Some(&sig);
         if wall - sig.changed_s() >= racy && stable {
             let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-            held.retain(|h| h.path != path);
-            while held.len() >= CENSUS_CACHE_CAP {
-                held.remove(0);
-            }
-            held.push(HeldCensus { path, sig, val: Arc::clone(&val) });
+            fleetd_infra::filecache::hold_newest(&mut held, CENSUS_CACHE_CAP, HeldCensus { path, sig, val: Arc::clone(&val) }, |a, b| a.path == b.path);
         }
         val
     }

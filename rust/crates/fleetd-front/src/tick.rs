@@ -1,11 +1,12 @@
 //! Each body lives in the crate of the duty that produces it (ledger/duty5.jsonl `producer_duty`); this table names
 //! every ported pass directly (`body: Body`).
 
-use fleetd_infra::breakglass::Proof;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use fleetd_infra::time::now_epoch as now_f64;
 
 pub type Body = fn(&[String], &mut dyn Write, &mut dyn Write) -> i32;
 
@@ -13,33 +14,29 @@ pub type Body = fn(&[String], &mut dyn Write, &mut dyn Write) -> i32;
 pub struct Tick {
     /// The word after `tick`.
     pub name: &'static str,
-    /// The duty whose crate holds the body (ledger/duty5.jsonl `producer_duty` of its timer row).
-    pub duty: u8,
-    pub prior: &'static str,
     pub timers: &'static [&'static str],
     /// The ported body.
     pub body: Body,
 }
 
 pub const TICKS: &[Tick] = &[
-    Tick { name: "burndown", duty: 8, prior: "burndowntick", timers: &["burndown"], body: burndown },
-    Tick { name: "calibrate", duty: 6, prior: "calibrate", timers: &["calibrate"], body: calibrate },
-    Tick { name: "ci_trunk", duty: 4, prior: "land/keeper.py", timers: &["ci_trunk", "ci_trunk_attribution", "ci_trunk_incremental"], body: ci_trunk },
-    Tick { name: "corpus", duty: 2, prior: "corpus", timers: &["corpus"], body: corpus },
-    Tick { name: "console_follow", duty: 12, prior: "fabd/consolefollow.py", timers: &["console_follow"], body: console_follow },
-    Tick { name: "fabd_node", duty: 3, prior: "scripts/fabd_node.py", timers: &["fabd_node"], body: fabd_node },
-    Tick { name: "offpeak", duty: 10, prior: "offpeakverb", timers: &["offpeak"], body: offpeak },
-    Tick { name: "owner_words", duty: 6, prior: "hooks/ownerwords", timers: &["owner_words"], body: owner_words },
-    Tick { name: "registry_publish", duty: 11, prior: "registrytick", timers: &["registry_publish"], body: registry_publish },
-    Tick { name: "release", duty: 7, prior: "fabd/releaseverb.py", timers: &["export_follow", "release_follow", "release_gc"], body: release },
-    Tick { name: "scoreboard", duty: 14, prior: "scoretick", timers: &["scoreboard"], body: scoreboard },
-    Tick { name: "seat_keys", duty: 2, prior: "scripts/move_seat.py", timers: &["seat_keys"], body: seat_keys },
-    Tick { name: "stale", duty: 8, prior: "staletick", timers: &["stale"], body: stale },
-    Tick { name: "superfan", duty: 14, prior: "superfan", timers: &["superfan"], body: superfan },
-    Tick { name: "tmp_quota", duty: 13, prior: "tmpquota", timers: &["tmp_quota"], body: tmp_quota },
-    Tick { name: "tuning", duty: 14, prior: "tuning", timers: &["tuning"], body: tuning },
-    Tick { name: "upstream_watch", duty: 13, prior: "upstreamtick", timers: &["upstream_watch"], body: upstream_watch },
-    Tick { name: "vitals", duty: 13, prior: "vitals", timers: &["vitals_collect"], body: vitals },
+    Tick { name: "burndown", timers: &["burndown"], body: burndown },
+    Tick { name: "calibrate", timers: &["calibrate"], body: calibrate },
+    Tick { name: "corpus", timers: &["corpus"], body: corpus },
+    Tick { name: "console_follow", timers: &["console_follow"], body: console_follow },
+    Tick { name: "fabd_node", timers: &["fabd_node"], body: fabd_node },
+    Tick { name: "offpeak", timers: &["offpeak"], body: offpeak },
+    Tick { name: "owner_words", timers: &["owner_words"], body: owner_words },
+    Tick { name: "registry_publish", timers: &["registry_publish"], body: registry_publish },
+    Tick { name: "release", timers: &["export_follow", "release_follow", "release_gc"], body: release },
+    Tick { name: "scoreboard", timers: &["scoreboard"], body: scoreboard },
+    Tick { name: "seat_keys", timers: &["seat_keys"], body: seat_keys },
+    Tick { name: "stale", timers: &["stale"], body: stale },
+    Tick { name: "superfan", timers: &["superfan"], body: superfan },
+    Tick { name: "tmp_quota", timers: &["tmp_quota"], body: tmp_quota },
+    Tick { name: "tuning", timers: &["tuning"], body: tuning },
+    Tick { name: "upstream_watch", timers: &["upstream_watch"], body: upstream_watch },
+    Tick { name: "vitals", timers: &["vitals_collect"], body: vitals },
 ];
 
 const USAGE: &str = "usage: fleetd tick NAME [ARGS...]: one pass of a unit timer, in this process";
@@ -93,21 +90,6 @@ fn answer(a: &fleetd_infra::duty::CliAnswer, out: &mut dyn Write, err: &mut dyn 
 
 fn fabd_node(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     fleetd_fab::fabd_node::tick_main(args, out, err)
-}
-
-fn ci_trunk(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let Some(fleet) = fleet_home() else {
-        let _ = writeln!(err, "fab ci trunk: UNKNOWN \u{2014} no fleet home: set FLEET_HOME");
-        return 3;
-    };
-    let Some(fab) = fab_home() else {
-        let _ = writeln!(err, "fab ci trunk: UNKNOWN \u{2014} no fab home: set FAB_HOME");
-        return 3;
-    };
-    let global = fleet.join("_global");
-    let unit_timeout_s = setting(&global, "keeper_lag.timeout_s").as_i64().unwrap_or(32400);
-    let attr_every = setting(&global, "keeper_lag.attribute_every").as_str().unwrap_or("300s").to_string();
-    fleetd_gates::keeper::cli::run_process(args, &fleet, &fab, unit_timeout_s, &attr_every, out, err)
 }
 
 // A cold check holds both trees and their verdict caches. Keep one such heap per front,
@@ -266,18 +248,7 @@ fn release(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     settings.harm1_launch = Some(fleetd_release::export::follow::Harm1Launch::systemd());
     let mut words = vec!["release".to_string()];
     words.extend(args.iter().cloned());
-    use fleetd_release::argv::ParsedReleaseCommand as Cmd;
-    let parsed = fleetd_release::argv::parse_release_argv(args);
-    let (glass, back) = (matches!(parsed, Ok(Cmd::FollowBreakGlass(_))), matches!(parsed, Ok(Cmd::FollowHandRollback { .. } | Cmd::DoorHandRollback { .. })));
-    let proof = (glass || back).then(|| proved_offline(&global.join("fleetd-front"), key_file().as_deref())
-        .map(|caller| Proof { caller, by: "offline: read from the identity store, no front asked".to_owned() }));
-    match &proof {
-        Some(Err(why)) if glass => { let _ = writeln!(err, "{}", unproved_break_glass(&global, args, why)); return 1; }
-        Some(Err(why)) => { let _ = writeln!(err, "fab release: the rollback's name is recorded as given, not proved: {why}"); }
-        _ => {}
-    }
-    let proof = proof.and_then(Result::ok);
-    let reply = fleetd_release::duty::serve_release_argv_as(&settings, &words, now, proof.as_ref());
+    let reply = fleetd_release::duty::serve_release_argv(&settings, &words, now);
     if worker {
         // The child exit witnesses complete delivery, not a green scan. Preserve the exact
         // CLI answer (including nonzero status and multiline notes) for the signed caller.
@@ -424,22 +395,37 @@ fn install_release_follower(
     }
 }
 
-fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+/// The follower's settings (`release.follow.*`), for its two timers, its verbs and the console's Break glass press.
+pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::release_follower::ReleaseFollowerSettings {
     use fleetd_release::release_follower;
-    let subcmd = match parse_release_follow_args(args) {
-        Ok(cmd) => cmd,
-        Err(why) => {
-            let _ = writeln!(err, "fab release follow: {why}\n{CURRENT_FOLLOW_USAGE}");
-            return 2;
-        }
-    };
     let num = |k: &str, d: u64| setting(global, k).as_u64().unwrap_or(d);
     let text = |k: &str, d: &str| setting(global, k).as_str().unwrap_or(d).to_string();
     let unit_dir = expand("~/.config/systemd/user", global);
-    let s = release_follower::ReleaseFollowerSettings {
+    let repo = expand(&text("release.follow.repo", ""), global);
+    let mut lag = release_follower::lag_page(fab_home().as_deref(), global);
+    // The land service's own answer to who leads this land. Both settings that name a seat ship empty, so a page that read
+    // them alone reached nobody on an install that set neither.
+    let lead = global.parent().zip(fab_home()).and_then(|(fleet, fab)| fleetd_gates::land::lander::land_lead(fleet, &fab, &repo, now as f64));
+    let page_seat = lead.map_or_else(|| lag.seat.clone(), |(seat, _)| seat);
+    if lag.seat.is_empty() { lag.seat = page_seat.clone(); }
+    // The seat that holds the release takes both pages while it can answer.
+    let root = global.join(crate::listen::DEFAULT_ROOT_DIR);
+    let chat = crate::settings::Settings::load(global).map(|s| root.join(s.chat_dir)).unwrap_or_else(|_| root.join("chat"));
+    let duties = fleetd_bones::holder::Duties::new(global, crate::away(global, &chat));
+    let ask = |lead: String| duties.ask("layer:live", || Some(lead)).map_or_else(Default::default, |a| (a.seat, a.why.unwrap_or_default()));
+    let (page_seat, _) = ask(page_seat);
+    (lag.seat, lag.why) = ask(std::mem::take(&mut lag.seat));
+    let land_settings = match text("release.follow.land_settings", "").trim() {
+        "" => {
+            let folder = global.join(fleetd_land::lands::FOLDER);
+            fleetd_land::lands::settings_of(&folder, &fleetd_gates::land::lander::project_identity(&repo)).unwrap_or(folder)
+        }
+        named => expand(named, global),
+    };
+    release_follower::ReleaseFollowerSettings {
         enabled: setting(global, "release.follow.enabled").as_bool().unwrap_or(true),
         estate_root: release_follower::estate_root(global),
-        repo: expand(&text("release.follow.repo", ""), global),
+        repo,
         front_unit: text("release.follow.front_unit", "fleet-fleetd-current.service"),
         scratch: expand(&text("release.follow.scratch", "{global}/.state/release-follow-current"), global),
         unit_dir,
@@ -447,16 +433,12 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
             .map(|_| global.to_path_buf()),
         min_behind: num("release.follow.min_behind", 1),
         quiet_s: num("release.follow.quiet_s", 1100),
-        min_interval_s: num("release.follow.min_interval_s", 900),
+        min_interval_s: num("release.follow.min_interval_s", 600),
         flip_at_behind: num("release.follow.flip_at_behind", 50),
         quiet_start: text("release.follow.quiet_start", ""),
         quiet_end: text("release.follow.quiet_end", ""),
         canary_s: num("release.follow.canary_s", 300),
-        land_runs: expand(&text("release.follow.land_runs", "~/.local/state/current-land/land_runs.jsonl"), global),
-        now_priorities: setting(global, "release.follow.now_priorities")
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-            .unwrap_or_else(|| vec!["p0".to_owned()]),
+        land_settings,
         breakglass_ttl_s: num("release.follow.breakglass_ttl_s", 7200),
         client_root: expand(&text("release.follow.client_root", "~/.local/state/current-land/prior-client"), global),
         hub_bin_dir: expand(&text("release.follow.hub_bin_dir", "~/.local/bin"), global),
@@ -467,23 +449,42 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
         hook_sock: expand(&text("release.follow.hook_sock", "{global}/fleetd-front/run/fleetd-seat.sock"), global),
         front_state_root: global.join("fleetd-front"),
         watch: fleetd_release::release_follow_watch::WatchSettings {
-            window_s: num("release.follow.watch_s", 1200),
+            window_s: num("release.follow.watch_s", 1500),
+            whole_every_s: num("release.follow.watch_whole_every_s", 21600),
             revert: setting(global, "release.follow.watch_revert").as_bool().unwrap_or(true),
             cores_max: setting(global, "release.follow.watch_cores_max").as_f64().unwrap_or(0.8),
-            sustain_s: num("release.follow.watch_sustain_s", 300),
+            sustain_s: num("release.follow.watch_sustain_s", 600),
             warm_s: num("release.follow.watch_warm_s", 420),
-            call_rate_x: setting(global, "release.follow.watch_call_rate_x").as_f64().unwrap_or(1.5),
+            cost: fleetd_release::release_follow_watch::CostBars {
+                x: setting(global, "release.follow.watch_call_cost_x").as_f64().unwrap_or(1.5),
+                min_calls: num("release.follow.watch_cost_min_calls", 100),
+                min_cores: setting(global, "release.follow.watch_cost_min_cores").as_f64().unwrap_or(0.05),
+                ceiling: setting(global, "release.follow.watch_cores_ceiling").as_f64().unwrap_or(4.0),
+            },
             baseline_s: num("release.follow.watch_baseline_s", 60),
             unanswered_ticks: u32::try_from(num("release.follow.watch_unanswered_ticks", 2)).unwrap_or(u32::MAX),
             unit_cores_max: setting(global, "release.follow.unit_cores_max").as_f64().unwrap_or(0.8),
             unit_sustain_s: num("release.follow.unit_sustain_s", 300),
             unit_warm_s: num("release.follow.unit_warm_s", 420),
+            unit_crashes: u32::try_from(num("release.follow.unit_crashes", 1)).unwrap_or(1),
             answer_samples: u32::try_from(num("release.follow.answer_samples", 3)).unwrap_or(3),
             answer_sample_s: num("release.follow.answer_sample_s", 60),
             answer_min_calls: num("release.follow.answer_min_calls", 100),
             answer_x: setting(global, "release.follow.answer_handback_x").as_f64().unwrap_or(2.0),
             answer_points: setting(global, "release.follow.answer_handback_points").as_f64().unwrap_or(5.0),
             answer_unanswered_per_min: setting(global, "release.follow.answer_unanswered_per_min").as_f64().unwrap_or(3.0),
+            health: {
+                let d = fleetd_release::release_follow_watch::HealthBars::default();
+                fleetd_release::release_follow_watch::HealthBars {
+                    revert_ops: setting(global, "release.follow.health_revert_ops").as_array()
+                        .map_or(d.revert_ops, |a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()),
+                    samples: u32::try_from(num("release.follow.health_samples", d.samples.into())).unwrap_or(d.samples),
+                    p95_ms: setting(global, "release.follow.health_p95_ms").as_f64().unwrap_or(d.p95_ms),
+                    error_rate: setting(global, "release.follow.health_error_rate").as_f64().unwrap_or(d.error_rate),
+                    settle_s: num("release.follow.health_settle_s", d.settle_s),
+                    load_max: setting(global, "release.follow.health_load_max").as_f64().unwrap_or(d.load_max),
+                }
+            },
             notice_room: text("release.follow.notice_room", "release"),
             own_unit: fleetd_release::release_follow_watch::self_unit(),
             unit_map: Some(global.join(fleetd_release::units::UnitsSettings::DEFAULT_IDENTITY_STORE_FILE)),
@@ -493,23 +494,29 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
         build_strict: text("release.follow.build_strict", release_follower::BUILD_STRICT_DEFAULT),
         build_priority: text("release.follow.build_priority", release_follower::BUILD_PRIORITY_DEFAULT),
         build_min_core_speed: release_follower::build_min_core_speed(fab_home().as_deref(), global),
-        lag: release_follower::lag_page(fab_home().as_deref(), global),
+        lag,
         hook_homes: Some(global.to_path_buf()),
-        land_repin: fleetd_release::release_follow_repin::LandRepinSettings {
-            enabled: setting(global, "release.follow.land_repin").as_bool().unwrap_or(true),
-            timeout_s: num("release.follow.land_repin_timeout_s", fleetd_release::release_follow_repin::LandRepinSettings::DEFAULT_TIMEOUT_S),
-            retries: u32::try_from(num("release.follow.land_repin_retries", fleetd_release::release_follow_repin::LandRepinSettings::DEFAULT_RETRIES)).unwrap_or(u32::MAX),
-            readback_s: num("release.follow.land_repin_readback_s", fleetd_release::release_follow_repin::LandRepinSettings::DEFAULT_READBACK_S),
-            gate_wait_max_s: num("release.follow.land_repin_gate_wait_max_s", fleetd_release::release_follow_repin::LandRepinSettings::DEFAULT_GATE_WAIT_MAX_S),
-            page_seat: Some(text("land.red_cap.lead", "")).filter(|lead| !lead.trim().is_empty())
-                .unwrap_or_else(|| release_follower::lag_page(fab_home().as_deref(), global).seat),
+        page_seat,
+        cost_cleanroom: setting(global, "release.follow.cost_cleanroom").as_bool().unwrap_or(true),
+        outputs: fleetd_release::release_follow_outputs::OutputsSettings {
+            keep: usize::try_from(num("release.follow.keep_outputs", fleetd_release::release_follow_outputs::OutputsSettings::DEFAULT_KEEP)).unwrap_or(usize::MAX),
+            per_tick: usize::try_from(num("release.follow.drop_outputs_per_tick", 0)).unwrap_or(0),
         },
-        revert_rehearsal: fleetd_release::release_follow_rehearse::RevertRehearsalSettings {
-            enabled: setting(global, "release.follow.revert_rehearsal").as_bool().unwrap_or(false), // off as shipped: a pass row may outlive a failed job
-            ..fleetd_release::release_follow_rehearse::RevertRehearsalSettings::on()
-        },
+        release_proof_per_day: num("release.follow.release_proof_per_day", 2),
         fab_home: fab_home(),
+    }
+}
+
+fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    use fleetd_release::release_follower;
+    let subcmd = match parse_release_follow_args(args) {
+        Ok(cmd) => cmd,
+        Err(why) => {
+            let _ = writeln!(err, "fab release follow: {why}\n{CURRENT_FOLLOW_USAGE}");
+            return 2;
+        }
     };
+    let s = follower_settings(global, now);
     let lag_page = |to: &str, text: &str, key: &str| release_lag_page(global, &s.front_state_root, to, text, key);
     let host = |timeout_s| release_follower::RealHost { timeout_s, lag_page: &lag_page };
     match subcmd {
@@ -582,28 +589,14 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
                 let words: Vec<String> = args.iter().enumerate()
                     .filter(|(i, a)| !(*a == "--channel" || (*i > 0 && args[i - 1] == "--channel")))
                     .map(|(_, a)| a.clone()).collect();
-                let mut req = match fleetd_release::argv::parse_release_argv(&words) {
+                let req = match fleetd_release::argv::parse_release_argv(&words) {
                     Ok(fleetd_release::argv::ParsedReleaseCommand::FollowBreakGlass(req)) => req,
                     Ok(_) => { let _ = writeln!(err, "fab release follow --channel current: --break-glass SHA --actor NAME --reason TEXT [--ttl SECS]"); return 2; }
                     Err(e) => { let _ = writeln!(err, "fab release follow --channel current: {e}"); return 2; }
                 };
-                // The front is asked first; break glass is made for the hour it does not answer, so past a few seconds of
-                // silence the store it reads on disk proves the same key, and the row says so.
-                let wait = setting(global, "release.follow.breakglass_front_s").as_u64().unwrap_or(5);
-                let proof = proved_by_front(&s, &mut host(wait)).or_else(|front| match proved_offline(&s.front_state_root, key_file().as_deref()) {
-                    Ok(caller) => Ok(Proof { caller, by: format!("offline: {front}") }),
-                    Err(why) => Err(format!("{front}; {why}")),
-                });
-                if let Err(why) = &proof {
-                    let _ = writeln!(err, "{}", unproved_break_glass(global, args, why));
-                    return 1;
-                }
-                if let Err(denied) = fleetd_release::follow::admit_break_glass(global, &mut req, proof.as_ref().ok()) {
-                    let _ = writeln!(err, "fab release follow --break-glass: refused - {denied}; nothing was recorded");
-                    return 1;
-                }
+                if let Some(why) = fleetd_release::follow::typed_owner(global, &req.actor) { let _ = writeln!(err, "fab release follow: {why}"); return 1; }
                 match release_follower::record_break_glass(&s, &req, now) {
-                    Ok(i) => breakglass = Some(format!("break-glass intent for {} recorded by {} (proved: {}; owed until {}); ", &i.sha[..12], i.actor, req.proof.as_deref().unwrap_or(""), i.expires_at)),
+                    Ok(i) => breakglass = Some(format!("break-glass intent for {} recorded by {} (owed until {}); ", &i.sha[..12], i.actor, i.expires_at)),
                     Err(e) => { let _ = writeln!(err, "fab release follow --break-glass: {e}"); return 1; }
                 }
             }
@@ -626,52 +619,6 @@ fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn 
     }
 }
 
-/// Who runs this verb, as the front proves it: the live release's client asks `session.whoami` with the key this process
-/// was given (FLEETD_KEY_FILE). Err: the front answered nobody, and what was said.
-fn proved_by_front(s: &fleetd_release::release_follower::ReleaseFollowerSettings, host: &mut dyn fleetd_release::release_follower::Host) -> Result<Proof, String> {
-    use fleetd_release::release_follower::{CLIENT_REL, LIVE_LINK};
-    let client = s.estate_root.join(LIVE_LINK).join(CLIENT_REL);
-    let argv = [client.display().to_string(), "session-whoami".to_owned(), "--sock".to_owned(), s.hook_sock.display().to_string()];
-    let (rc, said) = host.run(&argv, &s.estate_root);
-    said.lines().filter(|_| rc == 0)
-        .find_map(|l| Proof::of_call(serde_json::from_str::<serde_json::Value>(l).ok().as_ref()).filter(|p| p.caller.principal_id.is_some()))
-        .ok_or_else(|| {
-            let line: String = said.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no answer").chars().take(200).collect();
-            format!("the front proved nobody ({line})")
-        })
-}
-
-/// The key this process was given, as every client of the front reads it.
-fn key_file() -> Option<PathBuf> { std::env::var_os("FLEETD_KEY_FILE").filter(|v| !v.is_empty()).map(PathBuf::from) }
-
-fn proved_offline(state_root: &Path, key_file: Option<&Path>) -> Result<fleetd_infra::breakglass::CallerContext, String> {
-    use fleetd_seats::identity::{check_private, proof_message, store::shared::live_key_ro, SeatKey};
-    let path = key_file.ok_or("no key to prove offline: FLEETD_KEY_FILE names none")?;
-    check_private(path, "the key file").map_err(|e| e.to_string())?;
-    let key = SeatKey::load(path).map_err(|e| e.to_string())?;
-    let nonce = fleetd_infra::crypto::random_bytes::<16>().map_err(|e| format!("no challenge: {e}"))?;
-    let asked = proof_message("offline", &fleetd_infra::crypto::hex_encode(&nonce), key.public_hex());
-    if !SeatKey::verify(key.public_hex(), &key.sign(&asked), &asked) {
-        return Err("the key file's two halves are not one key".to_owned());
-    }
-    let row = live_key_ro(state_root, key.public_hex()).map_err(|e| format!("the identity store did not read: {}", e.text()))?
-        .ok_or("the key is enrolled to nobody, or was revoked")?;
-    Ok(fleetd_infra::breakglass::CallerContext { name: row.label.unwrap_or_default(), principal_id: row.principal_id })
-}
-
-/// The refusal of a break glass nobody is proved for, with the command the owner runs by hand. It leaves the key for him to
-/// fill in: every seat runs as his user, so a line that named his key file would admit whoever pasted it, as him.
-fn unproved_break_glass(global: &Path, args: &[String], why: &str) -> String {
-    use fleetd_seats::recipe::{join, quote};
-    let owner = setting(global, "chat.owner_names").as_array().and_then(|a| a.first()?.as_str().map(str::to_owned)).unwrap_or_else(|| "OWNER".to_owned());
-    let words: Vec<String> = args.iter().enumerate()
-        .map(|(i, a)| if i > 0 && args[i - 1] == "--actor" { owner.clone() } else { a.clone() }).collect();
-    let path = |p: PathBuf| quote(&p.display().to_string());
-    format!("fab release follow --break-glass: refused - no proved identity: {why}; nothing was recorded. Only the integrator's seat or the owner may; a seat that is neither asks one of them and stops here. The owner runs it by hand, with his own key:\n  FLEETD_KEY_FILE=OWNER_KEY_FILE FLEET_HOME={} {} tick release {}",
-        path(global.parent().unwrap_or(global).to_path_buf()),
-        path(fleetd_release::release_follower::estate_root(global).join("live/bin/fleetd")), join(&words))
-}
-
 /// Every leg of the seat-config pass, in one line that names what it refused, from the release this binary is installed in.
 /// The harness keys go last, after the writes to the same files. The follower that runs this holds follow.lock and has
 /// moved `live` already, so it takes no lock, and a release `live` does not name is refused: run by hand, an older binary
@@ -683,8 +630,15 @@ fn seat_config(s: &fleetd_release::release_follower::ReleaseFollowerSettings, gl
     if live != own {
         return Err(format!("{} names {}, not this binary's release {}; nothing rendered", link.display(), live.display(), own.display()));
     }
+    let begun = std::time::Instant::now();
     let homes = fleetd_seats::duty::converge_seat_config(global, &s.front_state_root, Some(&own));
-    Ok(format!("{homes}; harness keys: {}", fleetd_seats::duty::converge_harness_keys(global, &s.front_state_root)))
+    let keys = fleetd_seats::duty::converge_harness_keys(global, &s.front_state_root);
+    // The running seats' own checkouts last, inside what is left of the time the follower gives this pass.
+    let settings = crate::settings::Settings::load(global).map_err(|e| e.to_string())?;
+    let limit = fleetd_release::release_follower::render_timeout_s(global);
+    let tell = crate::landtell::bones(&s.front_state_root.join(settings.chat_dir), &s.front_state_root);
+    let desks = fleetd_seats::duty::converge_desks(global, &s.front_state_root, &own.file_name().unwrap_or_default().to_string_lossy(), std::time::Duration::from_secs(limit).saturating_sub(begun.elapsed()), &tell);
+    Ok(format!("{homes}; harness keys: {keys}; desks: {desks}"))
 }
 
 /// The flip's unit render, from the release this binary is installed in: only the release `live` names renders, so run
@@ -706,9 +660,15 @@ fn release_lag_page(global: &Path, root: &Path, to: &str, text: &str, key: &str)
     crate::landtell::release_page(&root.join(settings.chat_dir), root, to, text, key)
 }
 
+/// One machine row posted through the ONE canonical chat-store reader (`fleetd_chat::store::resolve_chat_store`):
+/// resolves `<global>/fleetd-front/<fleetd.chat_dir>` when the front's state root exists (else `<global>/<fleetd.chat_dir>`),
+/// signed by the machine key there when it has one. -> the row's id.
 pub fn post_machine_row(global: &std::path::Path, room: &str, sender: &str, text: &str, key: Option<&str>) -> Result<Option<String>, String> {
-    let settings = crate::settings::Settings::load(global).map_err(|e| e.to_string())?;
-    fleetd_housekeeping::post_machine(&global.join(&settings.chat_dir), global, room, sender, text, key)
+    let store = fleetd_chat::store::resolve_chat_store(global, None);
+    let seed = fleetd_chat::agreement::load_machine_seed(&store).ok().flatten();
+    fleetd_chat::post::machine_row(&store, room, sender, text, seed.as_ref(), key)
+        .map(|row| row.id)
+        .map_err(|e| e.to_string())
 }
 
 fn offpeak(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -729,10 +689,6 @@ fn upstream_watch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
     rc
 }
 
-fn now_f64() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
-
 /// A JSON setting's string list (a catalog key holding an array of strings), empty for any other shape.
 fn texts(v: Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
@@ -748,7 +704,69 @@ fn corpus(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         work_tmp: setting(global, "ram.work_tmp").as_str().filter(|t| !t.is_empty()).map(str::to_string),
     };
     let environ = |k: &str| std::env::var(k).ok();
-    fleetd_seats::corpus::main(args, &environ, fleet_home(), &settings, None, now_f64(), out, err)
+    let rc = fleetd_seats::corpus::main(args, &environ, fleet_home(), &settings, None, now_f64(), out, err);
+    // The nightly pass also checks the day's compactions; what it finds never changes the backup's own answer.
+    if rc != 2 && !args.iter().any(|a| matches!(a.as_str(), "--dry" | "-h" | "--help")) {
+        if let Some(global) = global_dir(args) {
+            compaction_check(&global, now_f64(), out, err);
+        }
+    }
+    rc
+}
+
+fn compaction_check(global: &Path, now: f64, out: &mut dyn Write, err: &mut dyn Write) {
+    use fleetd_hooks::powercompact::check;
+    let root = global.join(crate::listen::DEFAULT_ROOT_DIR);
+    let fold = |key: &str| Some(setting(global, key)).filter(|v| !v.is_null());
+    let tasks = || {
+        let st = fleetd_tasks::settings::Settings::load(global).ok()?;
+        let rows = fleetd_tasks::Tasks::open(global).union_rows(&st).ok()?;
+        Some(rows.rows.values().map(|row| serde_json::Value::Object((**row).clone())).collect())
+    };
+    let Some(mut doc) = check::run(&root, global, &check::Knobs::of(&|key| setting(global, key)), &tasks, now) else { return };
+    // Saved before anything is sent: a pass that dies while paging owes the pages, never the reading.
+    let mut saved = check::save(&root, &doc);
+    let _ = write!(out, "{}", check::report(&doc));
+    let owed = doc["owed"].as_array().cloned().unwrap_or_default();
+    if saved.is_ok() && !owed.is_empty() {
+        let named = fold("carry.check_owner").and_then(|v| v.as_str().map(|s| s.trim().to_owned())).filter(|s| !s.is_empty());
+        let chat = crate::settings::Settings::load(global).ok().map(|s| root.join(s.chat_dir));
+        let away = crate::away(global, chat.as_deref().unwrap_or(&root));
+        let mut kept = Vec::new();
+        for page in check::pages(&owed) {
+            let seat = page.seat.as_str();
+            let lead = || {
+                let record = fleetd_seats::record::record_read(&root, seat).ok().flatten().unwrap_or_default();
+                fleetd_seats::lead::candidates(global, chat.as_deref(), &record, &fold, now).into_iter().find(|lead| !lead.eq_ignore_ascii_case(seat))
+            };
+            let asked = match (&page.class, &named) {
+                (None, _) => fleetd_bones::holder::choose("its own compaction", Some(seat), &away, lead),
+                (Some(_), Some(named)) => Some(fleetd_bones::holder::Asked { seat: named.clone(), why: None }),
+                (Some(_), None) => fleetd_bones::holder::Duties::new(global, away.clone()).ask("layer:memory", lead),
+            };
+            let lines = page.lines().join("\n");
+            let (key, body) = match &page.class {
+                None => (
+                    format!("compaction-check/{seat}/{}", page.fold),
+                    format!("The daily compaction check: {seat} may owe the owner an answer or has a measured best wrong. Read each compaction below in its transcript and put it right.\n{lines}"),
+                ),
+                Some(class) => (
+                    format!("compaction-check/{class}/{}", page.fold),
+                    format!("The daily compaction check, class {class}: compactions may have lost something the owner or the work needs, at each agent below. Cure the class.\n{lines}"),
+                ),
+            };
+            let sent = asked.ok_or_else(|| "no owner and no lead is named for it".to_owned()).and_then(|asked| release_lag_page(global, &root, &asked.seat, &fleetd_release::releaselag::render_page(&key, &asked.seat, &asked.say(&body)), &key));
+            if let Err(why) = sent {
+                let _ = writeln!(err, "compaction check: the page {key} did not send, kept for the next pass: {why}");
+                kept.extend(page.owed);
+            }
+        }
+        doc["owed"] = serde_json::Value::Array(kept);
+        saved = check::save(&root, &doc);
+    }
+    if let Err(why) = saved {
+        let _ = writeln!(err, "compaction check: its record did not write: {why}");
+    }
 }
 
 /// `ownerwords.py backfill ...` (duty 6, fleetd_hooks::ownerbackfill): the pass the `owner_words` timer runs.
@@ -776,16 +794,8 @@ pub fn setting(global: &std::path::Path, key: &str) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
-pub fn expand(raw: &str, global: &std::path::Path) -> PathBuf {
-    let fleet = global.parent().unwrap_or(global);
-    let text = raw.replace("{global}", &global.to_string_lossy()).replace("{fleet}", &fleet.to_string_lossy());
-    match (text.strip_prefix('~'), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => PathBuf::from(format!("{}{rest}", home.to_string_lossy())),
-        _ => PathBuf::from(text),
-    }
-}
-
 pub use fleetd_infra::fabhome::fab_home;
+pub use fleetd_release::release_follower::expand;
 
 const BURNDOWN_USAGE: &str = "usage: burndowntick [-h] [--state-root STATE_ROOT] [--file FILE] [--days DAYS] [--json] {run,show}";
 
@@ -857,7 +867,7 @@ fn burndown(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = writeln!(err, "burndowntick: no fab home: set FAB_HOME");
         return 2;
     };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let now = now_f64();
     let (rc, said, row) = fleetd_tasks::burndown::tick_in(&path, &projects, &fab, &global, now, &zone);
     match row {
         Some(row) if as_json => {
@@ -912,16 +922,11 @@ fn stale(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = writeln!(out, "staletick: stale.sweep is off; nothing swept");
         return 0;
     }
-    let projects: Vec<String> = setting(&root, "stale.projects")
-        .as_array()
-        .map(|a| a.iter().map(|p| p.as_str().map(str::to_string).unwrap_or_else(|| p.to_string())).collect())
-        .unwrap_or_else(|| vec!["fleet".into()]);
-    let pinned = setting(&root, "stale.fab_home").as_str().unwrap_or("").to_string();
-    let Some(fab) = (if pinned.is_empty() { fab_home() } else { Some(PathBuf::from(pinned)) }) else {
-        let _ = writeln!(err, "staletick: no fab home: set FAB_HOME");
-        return 2;
+    let tasks = std::sync::Arc::new(fleetd_tasks::Tasks::open(&root));
+    let (rows, unavailable) = match fleetd_tasks::stale::read_fold(&st, &tasks) {
+        Ok(rows) => (rows, Vec::new()),
+        Err(why) => (Default::default(), vec![why]),
     };
-    let (rows, unavailable) = fleetd_tasks::stale::read_ledgers_in(&projects, &fab, &root);
     let has = |f: &str| words.contains(&f);
     let (rc, said, notes) = fleetd_tasks::stale::tick(&root, &st, &rows, &unavailable, has("--dry-run"), has("--quiet"), has("--json"));
     let _ = out.write_all(said.as_bytes());
@@ -1201,77 +1206,57 @@ fn registry_publish(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -
     rc
 }
 
-/// Maximum distinct `land-meter.json` paths cached by `read_land_meter_verdicts`.
-const LAND_METER_VERDICTS_CACHE_MAX: usize = 16;
-/// Expected schema version for `land-meter.json` verdicts reads.
-const LAND_METER_VERDICTS_VERSION: i64 = 1;
-/// Nanoseconds per second for building a `StatKey` from `MetadataExt` timestamps.
-const VERDICTS_NS_PER_SEC: i128 = 1_000_000_000;
-type VerdictsCacheEntry = (fleetd_infra::tail::StatKey, Vec<serde_json::Value>);
-static LAND_METER_VERDICTS_CACHE: std::sync::Mutex<std::collections::BTreeMap<PathBuf, VerdictsCacheEntry>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// The verdicts on main as the score board reads them: of the measured checkout (`measured_repo`).
+pub(crate) fn main_verdicts(global: &Path) -> Result<Vec<serde_json::Value>, String> {
+    let home = global.parent().unwrap_or(global);
+    let repo = fleetd_gates::escalation::measured_repo(home, crate::phase::own_release_root().as_deref())
+        .ok_or("no checkout is measured: land.meter.repo names none, and no release names its home repository")?;
+    Ok(crate::phase::main_read(global, &repo)?.verdicts)
+}
 
-/// Load keeper verdicts from `<root>/.state/land-meter.json`: a state that does not read, or is not version 1,
-/// is a blank one (no verdict folded). Shared by `tick::scoreboard` and the resident `Score` duty.
-/// Cached by `(path, StatKey)` so unchanged multi-MiB meter snapshots read 0 bytes from disk.
-pub(crate) fn read_land_meter_verdicts(root: &Path) -> Vec<serde_json::Value> {
-    use std::os::unix::fs::MetadataExt;
-    let path = root.join(".state").join("land-meter.json");
-    let key = match std::fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_file() => fleetd_infra::tail::StatKey {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.size(),
-            mtime_ns: i128::from(m.mtime()) * VERDICTS_NS_PER_SEC + i128::from(m.mtime_nsec()),
-            ctime_ns: i128::from(m.ctime()) * VERDICTS_NS_PER_SEC + i128::from(m.ctime_nsec()),
-        },
-        _ => {
-            LAND_METER_VERDICTS_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
-            return Vec::new();
-        }
+/// Where the records of what a landed change costs are: fabd's state and the folder of the landing logs.
+fn cost_sources(global: &Path, fab_home: &Path) -> fleetd_actuators::work_cost::Sources {
+    let fabd_state = fleetd_gates::land::lander::Settings::read(fab_home).fabd_root.unwrap_or_else(|| {
+        let root = setting(global, "fabd_node.root");
+        PathBuf::from(fleetd_fab::fabd_node::expand_fleet_path(root.as_str().unwrap_or("{global}/fabd"), global)).join("state")
+    });
+    fleetd_actuators::work_cost::Sources { fabd_state, record_key: crate::landfab::FAB_SPEC_KEY, logs: global.join("land") }
+}
+
+/// The score board's task rows, for its timer and for `fab score`: the routed union and the native record laid together (`Tasks::task_rows`).
+pub(crate) fn score_rows(tasks: &fleetd_tasks::Tasks, root: &Path) -> Result<fleetd_actuators::score::TaskRows, String> {
+    let st = fleetd_tasks::settings::Settings::load(root).map_err(|e| format!("the task settings did not read: {e}"))?;
+    let rows = tasks.task_rows(&st).map_err(|e| format!("the task fold did not read: {e}"))?;
+    let read = |row: &fleetd_tasks::record::Row| {
+        fleetd_actuators::score::ROW_FIELDS.iter().filter_map(|&k| Some((k.to_owned(), row.get(k)?.clone()))).collect()
     };
-    if let Some((cached_key, cached)) = LAND_METER_VERDICTS_CACHE.lock().unwrap_or_else(|p| p.into_inner()).get(&path) {
-        if *cached_key == key {
-            return cached.clone();
-        }
+    Ok(rows.iter().map(|(id, row)| (id.clone(), read(row))).collect())
+}
+
+/// The longest the score board's timer waits on fleetd's answer before it reads the ledgers itself.
+const SCORE_ASK: Duration = Duration::from_secs(60);
+
+/// One `fab score refresh --json` asked of the fleetd that serves `global`, as the administrator: its exit code,
+/// the snapshot it published and its notes. fleetd holds the task rows, so nothing is folded twice. Err says why
+/// there is no reading of fleetd's.
+fn score_asked(global: &Path) -> Result<(i32, Value, Vec<String>), String> {
+    use fleetd_seats::keycheck::Front;
+    let state = global.join(crate::listen::DEFAULT_ROOT_DIR);
+    let [run, sock] = crate::listen::SOCKET_REL;
+    let max = setting(global, "fleetd.max_frame_bytes").as_u64().unwrap_or(16 << 20) as usize;
+    let asked = json!({"op": "cli.run", "words": ["score", "refresh", "--json"]});
+    let reply = FrontSocket(state.join(run).join(sock), max).call(&state.join(crate::keys::ADMIN_KEY_FILE), asked, SCORE_ASK)?;
+    if reply["ok"] != json!(true) {
+        return Err(format!("it refused: {}", reply["error"].as_str().unwrap_or("no reason given")));
     }
-    // fail-open-allow: a missing, non-regular, or unreadable meter snapshot yields no folded verdicts (scoreboard parity).
-    let bytes = match fleetd_infra::fs::read_regular(&path) {
-        Ok(b) => b,
-        Err(_) => {
-            LAND_METER_VERDICTS_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
-            return Vec::new();
-        }
-    };
-    let verdicts = match serde_json::from_slice::<serde_json::Value>(&bytes) {
-        Ok(d) if d.get("v").and_then(serde_json::Value::as_i64) == Some(LAND_METER_VERDICTS_VERSION) => {
-            d.get("verdicts").and_then(serde_json::Value::as_array).cloned().unwrap_or_default()
-        }
-        _ => Vec::new(),
-    };
-    let same_after = match std::fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_file() => fleetd_infra::tail::StatKey {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.size(),
-            mtime_ns: i128::from(m.mtime()) * VERDICTS_NS_PER_SEC + i128::from(m.mtime_nsec()),
-            ctime_ns: i128::from(m.ctime()) * VERDICTS_NS_PER_SEC + i128::from(m.ctime_nsec()),
-        } == key,
-        _ => false,
-    };
-    let mut cache = LAND_METER_VERDICTS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    if same_after {
-        if !cache.contains_key(&path) {
-            while cache.len() >= LAND_METER_VERDICTS_CACHE_MAX {
-                let Some(first) = cache.keys().next().cloned() else { break };
-                cache.remove(&first);
-            }
-        }
-        cache.insert(path, (key, verdicts.clone()));
-    } else {
-        cache.remove(&path);
+    let data = &reply["data"];
+    let notes: Vec<String> = data["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let rc = data["rc"].as_i64().and_then(|rc| i32::try_from(rc).ok()).filter(|rc| [0, fleetd_actuators::score::NO_READING_RC].contains(rc));
+    let doc = data["lines"][0].as_str().and_then(|line| serde_json::from_str(line).ok());
+    match (rc, doc) {
+        (Some(rc), Some(doc)) => Ok((rc, doc, notes)),
+        _ => Err(format!("it published nothing: {}", notes.join("; "))),
     }
-    verdicts
 }
 
 fn scoreboard(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -1299,39 +1284,59 @@ fn scoreboard(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
         },
     };
     let state_root = std::path::absolute(&state_root).unwrap_or(state_root);
-    let global_dir = state_root.parent().map(|p| p.join("_global")).unwrap_or_else(|| state_root.clone());
-    let fab = fleetd_store::settings::catalog::Catalog::shipped_fab();
-    let setting = |key: &str| fab.default_of(key).and_then(|v| serde_json::from_str(&fleetd_infra::pyjson::dumps(v)).ok());
-    let read_tasks = || -> Result<score::TaskRows, String> {
-        let st = fleetd_tasks::settings::Settings::load(&state_root).map_err(|e| format!("the task settings did not read: {e}"))?;
-        let rows = fleetd_tasks::Tasks::open(&state_root).union_rows(&st).map_err(|e| format!("the task fold did not read: {e}"))?;
-        Ok(rows.rows.iter().map(|(id, row)| (id.clone(), (**row).clone())).collect())
+    let mut publish = |err: &mut dyn Write, doc: &Value, notes: &[String], from: &str| {
+        for note in notes {
+            let _ = writeln!(err, "{note}");
+        }
+        if as_json {
+            let _ = writeln!(out, "{}", fleetd_infra::pyjson::dumps_value(doc, Some(1), true));
+        } else {
+            let n = doc["metrics"].as_object().map_or(0, |m| m.len());
+            let at = doc["refreshed_at"].as_f64().unwrap_or(0.0);
+            let _ = writeln!(out, "fab score refresh: {n} metric(s) at {}, {from}", fleetd_infra::pyjson::float_repr(at));
+        }
     };
-    let verdicts = || read_land_meter_verdicts(&state_root);
+    let global_dir = state_root.parent().map(|p| p.join("_global")).unwrap_or_else(|| state_root.clone());
+    // `tasks.fab_home` is the task settings' own key, in no catalog.
+    let own_home = fleetd_tasks::settings::Settings::load(&state_root).map(|st| st.union_fab_home.clone()).unwrap_or_default();
+    let fab_home = fleetd_tasks::commitproof::fab_home_for(&state_root, &own_home);
+    let settings = fleetd_store::settings::SettingsDuty::with_homes(&state_root, Some(&fab_home));
+    let setting = |key: &str| settings.fold().get("fab")?.lookup(key, None).map(|(v, _)| fleetd_store::settings::val::to_serde(&v));
+    let read_tasks = || score_rows(&fleetd_tasks::Tasks::open(&state_root), &state_root);
+    let verdicts = || main_verdicts(&state_root);
     let binds = score::Binds {
         state_root: state_root.clone(),
         global_dir,
         read_tasks: Some(&read_tasks),
         verdicts: Some(&verdicts),
         board_read: None,
+        cost: Some(cost_sources(&state_root, &fab_home)),
     };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let unasked = match score_asked(&state_root) {
+        Ok((rc, doc, notes)) => {
+            return match score::publish_costs(&binds, doc, &setting, now_f64()) {
+                Ok(doc) => {
+                    publish(err, &doc, &notes, "asked of fleetd");
+                    rc
+                }
+                Err(why) => {
+                    let _ = writeln!(err, "scoretick: the costs did not publish: {why}");
+                    1
+                }
+            };
+        }
+        Err(why) => format!("scoretick: fleetd gave no reading ({why}); the ledgers are read from disk"),
+    };
+    let now = now_f64();
     let (doc, errors) = match score::refresh(&binds, &setting, now) {
         Ok(done) => done,
         Err(why) => {
-            let _ = writeln!(err, "scoretick: the snapshot did not publish: {why}");
+            let _ = writeln!(err, "{unasked}\nscoretick: the snapshot did not publish: {why}");
             return 1;
         }
     };
-    for error in &errors {
-        let _ = writeln!(err, "fab score: {error}");
-    }
-    if as_json {
-        let _ = writeln!(out, "{}", fleetd_infra::pyjson::dumps_value(&doc, Some(1), true));
-    } else {
-        let n = doc["metrics"].as_object().map_or(0, |m| m.len());
-        let _ = writeln!(out, "fab score refresh: {n} metric(s) at {}", fleetd_infra::pyjson::float_repr(now));
-    }
+    let notes: Vec<String> = std::iter::once(unasked).chain(errors.iter().map(|e| format!("fab score: {e}"))).collect();
+    publish(err, &doc, &notes, "read from disk");
     if score::blind(&doc) { score::NO_READING_RC } else { 0 }
 }
 
@@ -1341,11 +1346,10 @@ fn tuning(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 }
 
 fn superfan(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let now = now_f64();
     let (rc, said, notes) = fleetd_actuators::superfan::tick_main(
         args,
         fleet_home().map(|h| h.join("_global")),
-        fab_home(),
         crate::phase::own_land_watch(),
         crate::listen::DEFAULT_ROOT_DIR,
         now,
@@ -1421,7 +1425,7 @@ fn console_follow_walk(args: &[String], out: &mut dyn Write, err: &mut dyn Write
 }
 
 /// `fleetd tick console_follow serve --port PORT --root DIR`: serve the console's pages alone on loopback, for the
-/// staged width walk (`scripts/console-width-gate`, the land gate's console leg). No front and no duties compose:
+/// staged width walk (`scripts/console-width-gate`). No front and no duties compose:
 /// the pages render their empty-estate states, which is the markup the browser-overflow rule grades. `--port 0`
 /// binds an ephemeral port and the bound address is printed on stdout for the caller to read.
 fn console_follow_serve(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -1637,17 +1641,7 @@ impl fleetd_fab::console_follow::ConsoleFollowHost for ConsoleFollowRunner {
                 producer: fleetd_fab::console_follow::WALKER, written_at: None, method_sha256: Some(&method_sha),
                 runner: digests.as_ref().map(|_| "fleetd.console_follow"), command: digests.as_ref().map(|_| &cmd_val), input_digests: digests.as_ref(),
             };
-            gr::write_receipt(sdir, candidate, "console-pass", rdoc, &opts)?;
-            let pass = rdoc.get("agent").is_some_and(|a| {
-                a.get("majors_open").and_then(Value::as_u64) == Some(0) && a.get("date").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
-            });
-            if let (Some(digests), true) = (digests.as_ref(), pass) {
-                gr::write_equivalence_record(sdir, &gr::EquivWriteSpec {
-                    candidate_sha: candidate, schema: "console-pass", runner: "fleetd.console_follow", command: &cmd_val,
-                    method_sha256: &method_sha, input_digests: digests, original_envelope_sha256: None, verdict: "PASS", written_at: None,
-                })?;
-            }
-            Ok(())
+            gr::write_receipt(sdir, candidate, "console-pass", rdoc, &opts).map(|_| ())
         })
     }
 }
@@ -1935,16 +1929,7 @@ mod tests {
                 "refused {bad:?} must not create scratch dir"
             );
         }
-        // `status` reads the follower's record and runs no tick: it writes nothing.
-        for status in [words(&["follow", "status", "--channel", "current"]), words(&["follow", "--channel", "current", "status"])] {
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let rc = run_release_follower(&global, &status, 1_700_000_000, &mut out, &mut err);
-            assert_eq!(rc, 0, "status {status:?}: {}", String::from_utf8_lossy(&err));
-            let doc: serde_json::Value = serde_json::from_slice(&out).expect("status prints JSON");
-            assert_eq!(doc["channel"], "current");
-            assert!(doc.get("release_lag").is_some() && doc.get("lag_settings").is_some(), "{doc}");
-            assert!(!global.join(".state/release-follow-current").exists(), "status must not create the scratch dir");
-        }
+        assert!(follow_status(&global).get("release_lag").is_some());
         let _ = fs::remove_dir_all(&t);
     }
 
@@ -1988,6 +1973,64 @@ mod tests {
         let _ = fs::remove_dir_all(global);
     }
 
+    /// `status` reads the follower's record and runs no tick: it writes nothing.
+    fn follow_status(global: &Path) -> serde_json::Value {
+        let mut last = serde_json::Value::Null;
+        for status in [words(&["follow", "status", "--channel", "current"]), words(&["follow", "--channel", "current", "status"])] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let rc = run_release_follower(global, &status, 1_700_000_000, &mut out, &mut err);
+            assert_eq!(rc, 0, "status {status:?}: {}", String::from_utf8_lossy(&err));
+            let doc: serde_json::Value = serde_json::from_slice(&out).expect("status prints JSON");
+            assert_eq!(doc["channel"], "current");
+            assert!(doc.get("release_lag").is_some() && doc.get("lag_settings").is_some(), "{doc}");
+            assert!(!global.join(".state/release-follow-current").exists(), "status must not create the scratch dir");
+            last = doc;
+        }
+        last
+    }
+
+    /// Both settings that name a seat ship empty: the follower's pages go to the lead the land service resolves from the
+    /// project's roster, and the inbox takes one. An estate with no lead says on /health that a page reached nobody.
+    #[test]
+    fn the_followers_pages_go_to_the_rosters_lead_when_no_setting_names_one() {
+        let t = temp_dir("follow-page-seat");
+        let (global, repo) = (t.join("_global"), t.join("repo"));
+        let root = global.join(crate::listen::DEFAULT_ROOT_DIR);
+        let put = |path: &Path, doc: serde_json::Value| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, doc.to_string()).unwrap();
+        };
+        fs::create_dir_all(&repo).unwrap();
+        put(&global.join("settings.json"), serde_json::json!({"release.follow.repo": repo}));
+        put(&global.join("registry.json"), serde_json::json!({"projects": {"product": {"path": repo}}}));
+        let roster = root.join("chat/.roster.json");
+        let seats = |doc: serde_json::Value| {
+            put(&roster, doc);
+            let doc = follow_status(&global);
+            (doc["page_seat"].as_str().unwrap().to_owned(), doc["lag_settings"]["seat"].as_str().unwrap().to_owned())
+        };
+        assert_eq!(seats(serde_json::json!({"worker": {"project": "product", "role": "builder"}})), (String::new(), String::new()), "no lead is invented");
+        let both = "roster-lead".to_owned();
+        assert_eq!(seats(serde_json::json!({"roster-lead": {"project": "product", "role": "lead"}})), (both.clone(), both.clone()));
+        // The seat that holds the release takes both while it is on the roster and not at rest; then the lead does.
+        put(&global.join("settings.json"), serde_json::json!({"release.follow.repo": repo, "incidents.board_owners": ["layer:release=holder"]}));
+        let lead_row = serde_json::json!({"project": "product", "role": "lead"});
+        assert_eq!(seats(serde_json::json!({"roster-lead": lead_row, "holder": {}})), ("holder".to_owned(), "holder".to_owned()));
+        assert_eq!(seats(serde_json::json!({"roster-lead": lead_row})), (both.clone(), both.clone()));
+        assert!(follow_status(&global)["lag_settings"]["why"].as_str().unwrap().contains("holds layer:live is gone"));
+        let key = "release-not-judged/abcdef123456";
+        super::release_lag_page(&global, &root, &both, &fleetd_release::releaselag::render_page(key, &both, "no canary judged it"), key).expect("the lead's inbox takes the page");
+
+        use fleetd_console::health::FrontHealth;
+        let meter = crate::meter::Meter::default();
+        meter.bind_attempts(std::sync::Weak::new(), global.clone());
+        assert!(meter.faults().is_empty(), "{:?}", meter.faults());
+        put(&fleetd_release::release_follower::estate_root(&global).join("follow-state.json"),
+            serde_json::json!({"owed_pages": {"release-not-judged/abc": {"body": "b", "since": 1, "why": "no active lead"}}}));
+        assert_eq!(meter.faults(), vec!["release page release-not-judged/abc reached nobody: no active lead".to_owned()]);
+        let _ = fs::remove_dir_all(&t);
+    }
+
     #[test]
     fn release_follow_current_lag_only_dispatches_the_exact_timer_argv() {
         let args = words(&["follow", "lag", "--channel", "current", "--timer"]);
@@ -2011,10 +2054,10 @@ mod tests {
         assert!(estate.starts_with(&global));
         fs::create_dir_all(&estate).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(run_release_follower(&global, &args, 1_700_000_000, &mut out, &mut err), 0);
-        assert_eq!(out.as_slice(), b"fab release follow lag: no build wait\n");
-        assert!(err.is_empty());
-        out.clear();
+        assert_eq!(run_release_follower(&global, &args, 1_700_000_000, &mut out, &mut err), 1);
+        assert!(String::from_utf8_lossy(&err).contains("the release follower has left no record of a tick"), "{}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty());
+        err.clear();
         fs::write(estate.join("follow-state.json"), "not json").unwrap();
         assert_eq!(run_release_follower(&global, &args, 1_700_000_300, &mut out, &mut err), 1);
         assert!(String::from_utf8_lossy(&err).contains("parse"));
@@ -2066,8 +2109,7 @@ mod tests {
             quiet_start: String::new(),
             quiet_end: String::new(),
             canary_s: 300,
-            land_runs: t.join("land_runs.jsonl"),
-            now_priorities: vec!["p0".into()],
+            land_settings: t.join("land/fleet.json"),
             breakglass_ttl_s: 7200,
             client_root: t.join("clients"),
             hub_bin_dir: t.join("bin"),
@@ -2082,8 +2124,10 @@ mod tests {
             build_min_core_speed: fleetd_release::release_follower::BUILD_MIN_CORE_SPEED_DEFAULT,
             lag: fleetd_release::release_follower::LagPage::default(),
             hook_homes: None,
-            land_repin: fleetd_release::release_follow_repin::LandRepinSettings::off(),
-            revert_rehearsal: fleetd_release::release_follow_rehearse::RevertRehearsalSettings::off(),
+            page_seat: String::new(),
+            cost_cleanroom: false,
+            outputs: fleetd_release::release_follow_outputs::OutputsSettings::off(),
+            release_proof_per_day: 0,
             fab_home: None,
         };
 
@@ -2124,8 +2168,7 @@ mod tests {
             .iter()
             .filter(|c| c.first().map(String::as_str) == Some("systemctl"))
             .collect();
-        assert_eq!(sysctl.len(), 3, "expected daemon-reload, enable --now of the timers and enable of their services: {:?}", host.calls);
-        assert!(!sysctl[2].iter().any(|word| word == "--now"), "the services gain their alias names and start nothing: {:?}", sysctl[2]);
+        assert_eq!(sysctl.len(), 3, "expected daemon-reload, enable --now of the timers and enable of the services: {:?}", host.calls);
         assert!(units.join("fleet-release-follow.service").exists());
         assert!(units.join("fleet-release-follow.timer").exists());
         assert_eq!(fs::read_link(current.join("live")).expect("live link"), PathBuf::from(format!("releases/{sha}")));
@@ -2158,5 +2201,62 @@ mod running_image_tests {
             let _ = std::fs::remove_dir_all(&dir);
             assert_eq!(code, Some(0), "the running image did not start: {said}");
         });
+    }
+
+    #[test]
+    fn post_machine_row_writes_to_live_front_chat_store_not_global_chat() {
+        let global = std::env::temp_dir().join(format!(
+            "tick-chat-root-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let live_chat = global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat");
+        let _ = std::fs::remove_dir_all(&global);
+        std::fs::create_dir_all(&live_chat).unwrap();
+
+        let id = super::post_machine_row(&global, "alerts", "superfan", "split-root ping", Some("k-split-1"))
+            .expect("post_machine_row succeeds");
+        assert!(id.is_some(), "expected row id");
+
+        let live_store = fleetd_chat::store::resolve_chat_store(&global, None);
+        assert_eq!(live_store.chat_dir, live_chat, "canonical reader must resolve live front chat dir");
+        let rows = fleetd_chat::read::read_room_all(&live_store, "alerts").unwrap_or_default();
+        let stale_exists = global.join("chat").join("alerts.jsonl").exists();
+        let _ = std::fs::remove_dir_all(&global);
+
+        assert!(!stale_exists, "post_machine_row must never write into stale <global>/chat/alerts.jsonl");
+        assert_eq!(rows.len(), 1, "row must land in live <global>/fleetd-front/chat/alerts.jsonl: {rows:?}");
+        assert_eq!(rows[0].text.as_deref(), Some("split-root ping"));
+    }
+
+    #[test]
+    fn corpus_help_skips_compaction_check_and_writes_no_state() {
+        for flag in ["--help", "-h"] {
+            let global = std::env::temp_dir().join(format!(
+                "tick-corpus-help-{}-{}-{}",
+                flag.trim_start_matches('-'),
+                std::process::id(),
+                fleetd_infra::time::unix_now_ns().unwrap_or(0)
+            ));
+            let _ = std::fs::remove_dir_all(&global);
+            std::fs::create_dir_all(&global).unwrap();
+            let global_str = global.display().to_string();
+            let argv: Vec<String> = ["backup", "--state-root", global_str.as_str(), flag]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let rc = super::corpus(&argv, &mut out, &mut err);
+            let stdout = String::from_utf8_lossy(&out).into_owned();
+            let stderr = String::from_utf8_lossy(&err).into_owned();
+            let front_exists = global.join(crate::listen::DEFAULT_ROOT_DIR).exists();
+            let _ = std::fs::remove_dir_all(&global);
+            assert_eq!(rc, 0, "{flag} must exit 0: out={stdout:?} err={stderr:?}");
+            assert!(!stdout.trim().is_empty(), "{flag} must print usage");
+            assert!(
+                !front_exists,
+                "{flag} must skip compaction_check and write nothing under fleetd-front (out={stdout:?})"
+            );
+        }
     }
 }

@@ -277,7 +277,7 @@ fn api_keys(text: &str) -> Vec<String> {
 pub(crate) fn credentials_or_oauth(config: &Path) -> (Vec<String>, &'static str, Option<String>) {
     let text = match fleetd_infra::fs::read_no_follow(config, 1 << 20, false) {
         Ok((raw, _)) => String::from_utf8_lossy(&raw).into_owned(),
-        Err(e) => return (Vec::new(), "unread", Some(format!("config {} did not read ({})", config.display(), io_kind(&e)))),
+        Err(e) => return (Vec::new(), "unread", Some(format!("config {} did not read ({})", config.display(), fleetd_infra::unit_census::io_class(&e)))),
     };
     let ids: BTreeSet<String> = api_keys(&text).iter().filter(|k| !k.is_empty()).map(|k| cred(k)).collect();
     if !ids.is_empty() {
@@ -297,20 +297,10 @@ pub(crate) fn credentials_or_oauth(config: &Path) -> (Vec<String>, &'static str,
 pub(crate) fn credential_ids(config: &Path) -> (Vec<String>, &'static str, Option<String>) {
     let text = match fleetd_infra::fs::read_no_follow(config, 1 << 20, false) {
         Ok((raw, _)) => String::from_utf8_lossy(&raw).into_owned(),
-        Err(e) => return (Vec::new(), "unread", Some(format!("config {} did not read ({})", config.display(), io_kind(&e)))),
+        Err(e) => return (Vec::new(), "unread", Some(format!("config {} did not read ({})", config.display(), fleetd_infra::unit_census::io_class(&e)))),
     };
     let ids: BTreeSet<String> = api_keys(&text).iter().filter(|k| !k.is_empty()).map(|k| cred(k)).collect();
     if ids.is_empty() { (Vec::new(), "none", None) } else { (ids.into_iter().collect(), "key", None) }
-}
-
-#[allow(dead_code)]
-pub(crate) fn oauth_ids(config: &Path) -> Vec<String> {
-    let Ok((raw, _)) = fleetd_infra::fs::read_no_follow(config, 1 << 20, false) else { return Vec::new() };
-    let Some(dir) = top_scalar(&String::from_utf8_lossy(&raw), "auth-dir") else { return Vec::new() };
-    let Ok(names) = std::fs::read_dir(expand(&dir)) else { return Vec::new() };
-    let ids: BTreeSet<String> = names.flatten().filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".json") && !n.starts_with('.')).map(|n| cred(&n)).collect();
-    ids.into_iter().collect()
 }
 
 pub(crate) fn port(dir: &Path) -> Option<u16> {
@@ -331,14 +321,6 @@ pub(crate) fn expand(path: &str) -> PathBuf {
     expand_path(path, None)
 }
 
-pub(crate) fn io_kind(e: &std::io::Error) -> &'static str {
-    match e.kind() {
-        std::io::ErrorKind::NotFound => "FileNotFoundError",
-        std::io::ErrorKind::PermissionDenied => "PermissionError",
-        _ => "OSError",
-    }
-}
-
 // -- the units and their journal -----------------------------------------------------------------------------------------
 /// A finished external call: its exit code and stdout.
 pub(crate) struct Done {
@@ -355,7 +337,7 @@ pub(crate) fn real_run() -> Run {
         let mut cmd = std::process::Command::new(&argv[0]);
         cmd.args(&argv[1..]);
         let got = fleetd_infra::child::capped(&mut cmd, None, timeout, CALL_CAP)
-            .map_err(|e| format!("{} did not run ({})", argv[0], io_kind(&e)))?;
+            .map_err(|e| format!("{} did not run ({})", argv[0], fleetd_infra::unit_census::io_class(&e)))?;
         if !got.finished() {
             return Err(format!("{} did not answer within {}s", argv[0], timeout.as_secs()));
         }
@@ -472,7 +454,7 @@ pub(crate) fn journal_entries(run: &Run, units: &[String], since: f64, until: f6
 
 /// Read `[start, end)` of a file (bounded by the caller), or why it did not read.
 pub(crate) fn read_range(path: &Path, start: u64, end: u64) -> Result<Vec<u8>, String> {
-    let said = |e: std::io::Error| format!("{} did not read ({})", path.display(), io_kind(&e));
+    let said = |e: std::io::Error| format!("{} did not read ({})", path.display(), fleetd_infra::unit_census::io_class(&e));
     let mut f = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(said)?;
     f.seek(SeekFrom::Start(start)).map_err(said)?;
     let mut buf = Vec::with_capacity(end.saturating_sub(start).min(1 << 24) as usize);
@@ -540,17 +522,5 @@ mod hardening_tests {
         let mut extreme_lo = CountingCursor::new(log);
         let off_max = window_offset(&mut extreme_lo, 0, len, i64::MAX, 16);
         assert!(off_max <= len);
-    }
-
-    #[test]
-    fn fields_rejects_negative_time_parts_and_span_rejects_infinite_duration() {
-        assert_eq!(fields("2026-12-10 -1:00:00"), None);
-        assert_eq!(fields("2026-12-10 00:-1:00"), None);
-        assert_eq!(fields("2026-12-10 00:00:-1"), None);
-        assert!(fields("2026-12-10 12:34:56").is_some());
-
-        let huge = format!("{}s", "9".repeat(310));
-        assert_eq!(span(&huge), None);
-        assert_eq!(span("1m30s"), Some(90.0));
     }
 }

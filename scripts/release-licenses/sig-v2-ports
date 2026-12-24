@@ -9,6 +9,7 @@ this attribution in their module headers:
 
   rust/crates/fleetd-hooks/src/powercompact/condense.rs
   rust/crates/fleetd-chat/src/lineremap.rs
+  rust/crates/fleetd-infra/src/toolhint.rs
 
 MIT License
 

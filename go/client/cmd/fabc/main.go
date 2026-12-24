@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/akapug/fleet/client/internal/commandhelp"
@@ -101,7 +102,10 @@ func readHelp(domain string) func([]string) (string, bool) {
 }
 
 const (
-	configUsage    = "usage: fab config [get] | fab config set --file FILE [--key K] [--project P] [--client-root DIR]\nfab config: this project's fabd config, read or replaced whole.\n"
+	configUsage = "usage: fab config [get] [--project P] [--client-root DIR]\n" +
+		"       fab config set SECTION.KEY VALUE [--until 30m|2h|1d|INSTANT] [--base-revision N] [--key K] [--project P] [--client-root DIR]\n" +
+		"       fab config set --file FILE [--base-revision N] [--key K] [--project P] [--client-root DIR]\n" +
+		"fab config: this project's fabd config, read, or written one setting at a time or whole. VALUE null clears a setting; --until ends it by itself.\n"
 	statusUsage    = "usage: fab status [HOST] [JOB] [--job ID] [--live] [--history | --limit N] [--json] [--project P] [--client-root DIR]\nfab status: the jobs fabd holds for this project, the nodes they run on, and each project's share of the pool.\n"
 	capacityUsage  = "usage: fab capacity [HOST...] [--json] [--meter] [--check] [--project P] [--client-root DIR]\nfab capacity: live probes, running load, queue and claimed/used resource meter. --meter: compact view; --check: exit 2 RED, 3 UNKNOWN, 0 OK.\n" + capacityLegend + "\n"
 	whoamiUsage    = "usage: fab whoami [--client-root DIR] [--own-connection]\nfab whoami: the fleet and principal this binding authenticates as, from fabd's own answer.\n--own-connection uses a private gateway connection, never a shared master.\n"
@@ -504,11 +508,24 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if err != nil {
 		return die(err.Error())
 	}
+	// A --host pin moves to the best node that fits after node.pin_patience_s under node.pin_fallback after_patience (the
+	// default); a site that sets queue holds it for its node, and --fallback lets this job's pin move there. --strict WHY
+	// makes a pin hard, WHY recorded; an exclusion always binds.
+	excludeAsked, argv, err := takeAll(argv, "--exclude-host")
+	if err != nil {
+		return die(err.Error())
+	}
+	for _, word := range excludeAsked {
+		if len(excludeHosts(word)) == 0 {
+			return die("fab: --exclude-host needs a node's name")
+		}
+	}
+	excluded := excludeHosts(os.Getenv("FAB_EXCLUDE_HOSTS") + "," + strings.Join(excludeAsked, ","))
 	strict, strictFound, argv, err := take(argv, "--strict")
 	if err != nil {
 		return die(err.Error())
 	}
-	if strict != "" && host == "" && len(excludeHosts(os.Getenv("FAB_EXCLUDE_HOSTS"))) == 0 {
+	if strict != "" && host == "" && len(excluded) == 0 {
 		return die("fab: --strict WHY needs --host NODE or FAB_EXCLUDE_HOSTS: it is the reason that pin or exclusion is hard (capability belongs in --require or --role, never --host)")
 	}
 	fallback, argv := flag(argv, "--fallback")
@@ -609,7 +626,11 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if err != nil {
 		return die(err.Error())
 	}
-	serves, err := servesWords(servesNamed, repoDir)
+	servedRef := ref
+	if _, _, carries := carrierRef(ref); carries {
+		servedRef = "" // the tip stays the checkout's own
+	}
+	serves, err := servesWords(servesNamed, repoDir, servedRef)
 	if err != nil {
 		return die(err.Error())
 	}
@@ -682,9 +703,17 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if err != nil {
 		return die(err.Error())
 	}
-	inputPath, _, argv, err := take(argv, "--input")
+	inputs, argv, err := takeAll(argv, "--input")
 	if err != nil {
 		return die(err.Error())
+	}
+	// A job stages one directory: a second --input replaced the first, which was dropped without a word.
+	if len(inputs) > 1 {
+		return die("fab: a job takes one --input: put both under one directory; nothing was sent")
+	}
+	inputPath := ""
+	if len(inputs) == 1 {
+		inputPath = inputs[0]
 	}
 	artifacts, argv, err := takeAll(argv, "--artifact")
 	if err != nil {
@@ -734,7 +763,14 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	docker, argv = flag(argv, "--docker")
 	// --isolated-home is the default here; accepted so a command line moves
 	// over unchanged. flag() removes one occurrence, as _flag does.
-	_, argv = flag(argv, "--isolated-home")
+	isolatedHome, argv := flag(argv, "--isolated-home")
+	// A pair in which one word would be read and the other dropped without a word.
+	if isolatedHome && openHome {
+		return die("fab: --open-home and --isolated-home ask for opposite homes: drop one. Nothing was submitted")
+	}
+	if supersedeMark != "" && (noSupersede || kind == "LAND" || kind == "" && defaultKind == "LAND") {
+		return die("fab: --supersede-key is not read with --no-supersede or --kind LAND: drop one. Nothing was submitted")
+	}
 	if defaultKind == "CARGO_BUILD" {
 		if len(command) == 0 {
 			command, argv = append([]string{"cargo", "build"}, argv...), nil
@@ -743,6 +779,10 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		if kind == "CARGO_BUILD" {
 			kind = "BUILD"
 		}
+	}
+	var names []string
+	if namesTests(argv, command, defaultKind) {
+		names, argv = argv, nil
 	}
 	if len(argv) > 0 {
 		return die(unknownTestArgs(argv, command, defaultKind))
@@ -835,6 +875,28 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if treePin != "" && treePin != tree {
 		return die(fmt.Sprintf("fab: this snapshot's tree is %s, and --tree names %s", tree, treePin))
 	}
+	// --control runs main, not this tree.
+	if !controlFound && repoDir != "" {
+		if why := missingTestTarget(repoDir, tree, command); why != "" {
+			return die(why)
+		}
+	}
+	if names != nil {
+		prefix, _ := fabd.Git(repoDir, "rev-parse", "--show-prefix")
+		if repoFlag != "" {
+			prefix, _ = fabd.Git(repoFlag, "rev-parse", "--show-prefix")
+		}
+		built, lines, err := testsByName(repoDir, tip, prefix, names)
+		if err != nil {
+			return die(err.Error())
+		}
+		command = built
+		if !quiet {
+			errf("fab test: by name:\n  %s", strings.Join(lines, "\n  "))
+		}
+	} else if why := wrongRoot(repoDir, tip, command); why != "" {
+		return die(why)
+	}
 	if key == "" && jobIDFlag != "" {
 		key, keyFound = jobIDFlag, true
 	}
@@ -895,6 +957,9 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		}
 		if supersedeMark != "" {
 			fields["supersede_key"] = supersedeMark
+		}
+		if at := laneHead(repoDir, ref); at != nil {
+			fields["lane_head"] = at
 		}
 	}
 	if serves != nil {
@@ -959,10 +1024,11 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if !cancelOnExit && fabd.KeepOnLoss(binding) {
 		// Server-first rollout: old servers refuse this field rather than silently admit unbounded kept work.
 		fields["keep_on_loss"] = true
-		if !detach {
-			// This client follows the job: fabd reaps it once no follower has read it for client.lost_grace_s.
-			fields["attached"] = true
-		}
+	}
+	if !detach {
+		// This client follows the job: fabd reaps it once no follower has read it for client.lost_grace_s. A bounded caller
+		// (--cancel-on-exit) says so too: killed outright, it sends no cancel.
+		fields["attached"] = true
 	}
 	if resources != nil {
 		fields["resources"] = resources
@@ -988,8 +1054,13 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if quietNode {
 		placement["quiet"] = true
 	}
-	if excluded := excludeHosts(os.Getenv("FAB_EXCLUDE_HOSTS")); len(excluded) > 0 {
+	// FAB_EXCLUDE_HOSTS and --exclude-host ride with the request: fabd never places the job on a named node (fleet/682).
+	// FAB_AVOID_HOSTS is the wish: fabd drops it, with a note on the job, once no other node fits.
+	if len(excluded) > 0 {
 		placement["exclude_hosts"] = excluded
+	}
+	if avoid := excludeHosts(os.Getenv("FAB_AVOID_HOSTS")); len(avoid) > 0 {
+		placement["avoid_hosts"] = avoid
 	}
 	if len(placement) > 0 {
 		fields["placement"] = placement
@@ -1284,37 +1355,40 @@ func testResources(cores, memory, scratch, wall string) (map[string]any, error) 
 const resizeUsage = "usage: fab job resize JOB [--cores N] [--wall-min M]  (cores between 1 and the cores the job asked; " +
 	"the wall in minutes from its start, raised only)"
 
-func resizeFields(argv []string) (map[string]any, error) {
+func resizeFields(argv []string) (map[string]any, []string, error) {
 	cores, hasCores, argv, err := take(argv, "--cores")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	wall, hasWall, _, err := take(argv, "--wall-min")
+	wall, hasWall, rest, err := take(argv, "--wall-min")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if len(rest) != 0 {
+		return nil, rest, errors.New("fab job resize: unknown argument(s): " + strings.Join(rest, " ") + "; it takes --cores N and --wall-min M")
 	}
 	if !hasCores && !hasWall {
-		return nil, errors.New(resizeUsage)
+		return nil, rest, errors.New(resizeUsage)
 	}
 	fields := map[string]any{}
 	if hasCores {
 		n, perr := strconv.Atoi(strings.TrimSpace(cores))
 		if perr != nil || n < 1 {
-			return nil, errors.New(resizeUsage)
+			return nil, rest, errors.New(resizeUsage)
 		}
 		fields["cores"] = n
 	}
 	if hasWall {
 		f, perr := strconv.ParseFloat(strings.TrimSpace(wall), 64)
 		if perr != nil {
-			return nil, errors.New("fab: --wall-min is not a number")
+			return nil, rest, errors.New("fab: --wall-min is not a number")
 		}
 		if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
-			return nil, errors.New("fab: --wall-min is minutes above 0")
+			return nil, rest, errors.New("fab: --wall-min is minutes above 0")
 		}
 		fields["wall_ms"] = int64(f * 60000)
 	}
-	return fields, nil
+	return fields, rest, nil
 }
 
 // isDir is os.path.isdir for the --ref/repo_dir resolution.
@@ -1341,22 +1415,46 @@ func isDir(path string) bool {
 
 // ------------------------------------------------------------- job
 
+// jobListCut says how a job list falls short of what was asked, "" when it does not. fabd names both cuts in its reply:
+// next_before when the page ended first, held_since when fabd's own record did.
+func jobListCut(reply map[string]any, limit any) string {
+	jobs, _ := reply["jobs"].([]any)
+	asked, limited := limit.(int)
+	if limited && len(jobs) >= asked {
+		return ""
+	}
+	if row, more := fabd.NumIntOK(reply["next_before"]); more {
+		return fmt.Sprintf("job list: cut at %d jobs, the most one answer holds (read.page_rows); older ones: --before %d", len(jobs), row)
+	}
+	if held, cut := fabd.NumIntOK(reply["held_since"]); cut {
+		return fmt.Sprintf("job list: fabd lists finished jobs submitted since %s; an older one reads by its id (fab job get JOB)",
+			time.Unix(held+1, 0).UTC().Format(time.RFC3339))
+	}
+	return ""
+}
+
 // jobHelp is `fab job --help`, `fab job help` and each verb's --help: every verb with what it does, resize included.
 // They printed only "name a job", and only a bare `fab job` named resize (fleet/naive-r8 task 15).
 const jobHelp = `usage: fab job VERB JOB [--project P]
   fab job get JOB                  the job as JSON: state, node, resources and grant (the cores it holds now)
-  fab job wait JOB                 follow it to the end; exits with its result
+  fab job wait JOB [--timeout SECONDS]   follow it to the end; exits with its result. --timeout SECONDS ends the
+                                   wait after SECONDS with exit 124 and one line that the job still runs; the
+                                   follow goes on from there: fab job wait JOB again
   fab job log JOB                  its log (fab log JOB -n N prints the last N lines)
   fab job log JOB --offset N [--bytes M]   the log file on its node from byte N, to N+M or its end
                                    (the stored log keeps only its last log.tail_bytes); --size prints its bytes
-  fab job list [--limit N] [--running]   this project's jobs; --running only the live ones (queued through
-                                   CANCEL_REQUESTED); any other word is refused
+  fab job list [--limit N] [--before ROW] [--running]   this project's jobs, newest first; --running only the live
+                                   ones (queued through CANCEL_REQUESTED); any other word is refused. One answer
+                                   holds at most fabd's read.page_rows: a cut one names, on stderr, the --before
+                                   that goes on, or since when fabd's own record is whole
+  fab job list --waiting           this project's waiting jobs, one line each with why it waits
   fab job cancel JOB [--generation G] [--reason TEXT]   stop it; another seat's job needs --reason; gate jobs need their generation
   fab job resize JOB --cores N     move a RUNNING job's cores, between 1 and the cores it asked; a shrink lowers
                                    its CPU share (CPUWeight), a hard cap only where the node sets a CPUQuota; asked
                                    before the job has a node, it is recorded and applies at start
   fab job resize JOB --wall-min M  raise a job's wall to M minutes from its start, never lower nor under the
                                    time it has run, at most job.wall_extend_max_min; --cores may go with it
+  fab job priority JOB CLASS       put your own waiting job in another class: p0, normal or background
   fab job reconcile JOB --decision not-started|failed   settle a launch fabd could not observe
   fab job artifacts JOB            fetch its result files
   fab job top JOB [--json]         what a RUNNING job's processes are doing on its node, no ssh: cpu.max,
@@ -1366,11 +1464,37 @@ fab status lists job ids.`
 
 func cmdJob(argv []string) int { return cmdJobWaiting(argv, false) }
 
+// cutJobID is a job id that lost its last characters: fabd's hold 24 after job_.
+var cutJobID = regexp.MustCompile("^job_[0-9a-f]{12,23}$")
+
+// wholeJobID is the job a cut id means, for a verb that only reads. fabd answers it, to job.get alone, when exactly one job
+// of the project starts so; the line above the answer names that job.
+func wholeJobID(binding *fabd.Binding, project, job string) (string, error) {
+	if !cutJobID.MatchString(job) {
+		return job, nil
+	}
+	reply, err := fabd.CallRetrying(binding, proto.Request{Op: "job.get", Fields: map[string]any{"project": project, "job": job}}, "")
+	if err != nil {
+		return "", err
+	}
+	doc, _ := reply["job"].(map[string]any)
+	return readAs(job, doc), nil
+}
+
+func readAs(job string, doc map[string]any) string {
+	whole := fabd.Str(doc["job_id"])
+	if !cutJobID.MatchString(job) || whole == job || !strings.HasPrefix(whole, job) {
+		return job
+	}
+	errf("%s is cut: read as %s, the one job of this project that starts so", job, whole)
+	return whole
+}
+
 // cmdJobWaiting is client.py's cmd_job(argv, wait_cancel): waitCancel (`fab kill` under the runner dialect) holds a cancel's
 // zero to the job's end (withdrawalStands).
 func cmdJobWaiting(argv []string, waitCancel bool) int {
 	if len(argv) == 0 {
-		return die("usage: fab job get|wait|log|list|cancel|resize|reconcile|artifacts|top JOB [--project P]; fab job --help says what each does")
+		return die("usage: fab job get|wait|log|list|cancel|resize|priority|reconcile|artifacts|top JOB [--project P]; fab job --help says what each does")
 	}
 	verb := argv[0]
 	argv = argv[1:]
@@ -1411,6 +1535,11 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 			return die(err.Error())
 		}
 		argv = rest
+		before, hasBefore, rest, err := take(argv, "--before")
+		if err != nil {
+			return die(err.Error())
+		}
+		argv = rest
 		live, rest := flag(argv, "--running")
 		argv = rest
 		if job != "" || len(argv) > 0 {
@@ -1418,7 +1547,7 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 			if job != "" {
 				words = append([]string{job}, argv...)
 			}
-			return die("fab job list: unknown " + strings.Join(words, " ") + "; it takes --limit N and --running")
+			return die("fab job list: unknown " + strings.Join(words, " ") + "; it takes --limit N, --before ROW and --running, or --waiting alone")
 		}
 		var limitVal any
 		if limit != "" {
@@ -1432,6 +1561,13 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		if live {
 			fields["live"] = true
 		}
+		if hasBefore {
+			row, perr := strconv.ParseInt(before, 10, 64)
+			if perr != nil || row <= 0 {
+				return die("fab: --before needs a positive row (the one a cut fab job list names)")
+			}
+			fields["before"] = row
+		}
 		reply, err := fabd.CallRetrying(binding, proto.Request{Op: "job.list", Fields: fields}, "")
 		if err != nil {
 			return classifyJobErr(err)
@@ -1441,14 +1577,26 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 			return die("fab: job.list reply carried no jobs")
 		}
 		dumpIndent1(jobs)
+		if note := jobListCut(reply, limitVal); note != "" {
+			errf("%s", note)
+		}
 		return 0
 	}
 	if job == "" {
 		return die("fab job " + verb + ": name a job")
 	}
 	switch verb {
+	case "get", "wait", "log": // never a verb that writes
+		if job, err = wholeJobID(binding, project, job); err != nil {
+			return classifyJobErr(err)
+		}
+	}
+	switch verb {
 	case "get":
-		compact, _ := flag(argv, "--push-qualification-only")
+		compact, rest := flag(argv, "--push-qualification-only")
+		if len(rest) != 0 {
+			return die("fab job get: unknown argument(s): " + strings.Join(rest, " ") + "; it takes --push-qualification-only")
+		}
 		fields := map[string]any{"project": project, "job": job}
 		if compact {
 			fields["push_qualification_only"] = true
@@ -1473,7 +1621,28 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		dumpIndent1(doc)
 		return 0
 	case "wait":
-		final, err := fabd.Follow(binding, project, job, false)
+		// --timeout SECONDS ends the wait there: one line that the job still runs, exit 124.
+		timeout, hasTimeout, rest, err := take(argv, "--timeout")
+		if err != nil {
+			return die(err.Error())
+		}
+		if len(rest) != 0 {
+			return die("fab job wait: unknown argument(s): " + strings.Join(rest, " ") + "; it takes --timeout SECONDS")
+		}
+		deadline := time.Time{}
+		if hasTimeout {
+			secs, perr := strconv.ParseFloat(strings.TrimSpace(timeout), 64)
+			if perr != nil || math.IsNaN(secs) || math.IsInf(secs, 0) || secs <= 0 {
+				return die("fab: --timeout is a number of seconds above 0")
+			}
+			deadline = time.Now().Add(time.Duration(secs * float64(time.Second)))
+		}
+		final, err := fabd.FollowDeadline(binding, project, job, false, deadline)
+		var deadlinePassed *fabd.WaitDeadline
+		if errors.As(err, &deadlinePassed) {
+			errf("job %s still runs: the wait ended on its --timeout %s; `fab job wait %s` goes on from there", job, timeout, job)
+			return 124
+		}
 		if err != nil {
 			return classifyJobErr(err)
 		}
@@ -1488,7 +1657,10 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		if err != nil {
 			return die(err.Error())
 		}
-		size, _ := flag(rest, "--size")
+		size, rest := flag(rest, "--size")
+		if len(rest) != 0 {
+			return die("fab job log: unknown argument(s): " + strings.Join(rest, " ") + "; it takes --offset N, --bytes M and --size")
+		}
 		if hasOffset || hasCount || size {
 			return printNodeLog(binding, project, job, offset, count, hasCount, size, os.Stdout)
 		}
@@ -1541,7 +1713,7 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 	case "resize":
 		// A running job's grant moves between 1 and its ask, and its wall is raised (minutes from its start, never lowered):
 		// the reply is the node's line, the kernel's read-back, and fabd's line for the wall.
-		fields, err := resizeFields(argv)
+		fields, _, err := resizeFields(argv)
 		if err != nil {
 			return die(err.Error())
 		}
@@ -1563,6 +1735,9 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		fmt.Println(fabd.PyStr(said))
 		return 0
 	case "artifacts":
+		if len(argv) != 0 {
+			return die("fab job artifacts: unknown argument(s): " + strings.Join(argv, " ") + "; it takes no option")
+		}
 		if !fetchArtifacts(binding, project, job, func(m string) { errf("%s", m) }) {
 			return exitArtifact
 		}
@@ -1595,15 +1770,18 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		return 0
 	case "reconcile":
 		// decision = _take("--decision") or (argv.pop(0) if argv else
-		// None): an empty --decision falls through to the positional.
+		// None): an empty --decision falls through to the positional, which is
+		// never a flag word; what is left over is refused by name, as every fab job verb does.
 		decision, _, rest, err := take(argv, "--decision")
 		if err != nil {
 			return die(err.Error())
 		}
-		argv = rest
-		if decision == "" && len(argv) > 0 {
-			decision = argv[0]
-			argv = argv[1:]
+		if decision == "" && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			decision = rest[0]
+			rest = rest[1:]
+		}
+		if len(rest) != 0 {
+			return die("fab job reconcile: unknown argument(s): " + strings.Join(rest, " ") + "; it takes --decision not-started|failed")
 		}
 		var decisionVal any
 		if decision != "" {
@@ -1626,7 +1804,7 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 
 func cmdConfig(argv []string) int {
 	verb := "get"
-	if len(argv) > 0 {
+	if len(argv) > 0 && !strings.HasPrefix(argv[0], "-") {
 		verb = argv[0]
 		argv = argv[1:]
 	}
@@ -1638,7 +1816,7 @@ func cmdConfig(argv []string) int {
 	if err != nil {
 		return die(err.Error())
 	}
-	filePath, _, argv, err := take(argv, "--file")
+	filePath, whole, argv, err := take(argv, "--file")
 	if err != nil {
 		return die(err.Error())
 	}
@@ -1646,7 +1824,46 @@ func cmdConfig(argv []string) int {
 	if err != nil {
 		return die(err.Error())
 	}
-	_ = argv // cmd_config ignores leftovers, as client.py does
+	until, timed, argv, err := take(argv, "--until")
+	if err != nil {
+		return die(err.Error())
+	}
+	base, based, argv, err := take(argv, "--base-revision")
+	if err != nil {
+		return die(err.Error())
+	}
+	// Every word is judged before the first call: client.py dropped what it did not know, so a write asked to end by itself
+	// would have been made with no end.
+	fields := map[string]any{}
+	switch {
+	case slices.ContainsFunc(argv, func(a string) bool { return strings.HasPrefix(a, "--") }):
+		return die("fab config: unknown argument(s): " + strings.Join(argv, " "))
+	case verb == "get" && (len(argv) > 0 || whole || timed || based):
+		return die("fab config get: reads only --project and --client-root")
+	case verb == "set" && whole && (len(argv) > 0 || timed):
+		return die("fab config set: --file replaces the whole document; --until and SECTION.KEY VALUE write one setting without it")
+	case verb == "set" && !whole:
+		if len(argv) != 2 {
+			return die("fab config set: name one setting as SECTION.KEY VALUE, or --file FILE")
+		}
+		var value any = argv[1] // a word that is no JSON is text
+		if json.Valid([]byte(argv[1])) {
+			if value, err = decodeDoc(argv[1]); err != nil {
+				return die("fab config set: " + err.Error())
+			}
+		}
+		fields["path"], fields["value"] = argv[0], value
+		if timed {
+			fields["until"] = until
+		}
+	}
+	if based {
+		n, err := strconv.ParseUint(base, 10, 53)
+		if err != nil {
+			return die("fab config set: --base-revision must be a whole number")
+		}
+		fields["base_revision"] = n
+	}
 	if key == "" {
 		key = fabd.NewKey()
 	}
@@ -1670,18 +1887,18 @@ func cmdConfig(argv []string) int {
 		dumpIndent1(reply) // the flat reply, {"ok":true,...} and all
 		return 0
 	case "set":
-		data, err := os.ReadFile(filePath)
-		if err != nil {
-			return die(err.Error())
+		if whole {
+			data, err := os.ReadFile(filePath)
+			if err != nil {
+				return die(err.Error())
+			}
+			if fields["doc"], err = decodeDoc(string(data)); err != nil {
+				return die("fab: --file is not JSON")
+			}
 		}
-		doc, err := decodeDoc(string(data))
-		if err != nil {
-			return die("fab: --file is not JSON")
-		}
+		fields["project"], fields["key"] = project, key
 		errf("key %s", key)
-		reply, err := fabd.CallRetrying(binding, proto.Request{Op: "config.set", Fields: map[string]any{
-			"project": project, "doc": doc, "key": key,
-		}}, key)
+		reply, err := fabd.CallRetrying(binding, proto.Request{Op: "config.set", Fields: fields}, key)
 		if err != nil {
 			return classifyJobErr(err)
 		}
@@ -1691,9 +1908,11 @@ func cmdConfig(argv []string) int {
 		}
 		// {"revision": reply.get("revision"), "replayed": reply["replayed"]}
 		// — .get allows null, the direct index does not.
-		fmt.Println(pyJSON(pyOrdered{
-			{"revision", reply["revision"]}, {"replayed", replayed},
-		}, 0))
+		said := pyOrdered{{"revision", reply["revision"]}, {"replayed", replayed}}
+		if ends, ok := reply["until"]; ok {
+			said = append(said, pyOrdered{{"until", ends}}...)
+		}
+		fmt.Println(pyJSON(said, 0))
 		return 0
 	}
 	return die("fab config: unknown verb " + verb)
@@ -1747,24 +1966,7 @@ func cmdSettings(args []string) int {
 		errf("%s", resp.Text())
 		return fabd.ExitRefused
 	}
-	var data struct {
-		RC  int      `json:"rc"`
-		Out []string `json:"out"`
-		Err []string `json:"err"`
-	}
-	if err := json.Unmarshal(resp.Data, &data); err != nil {
-		return die("fab: settings answer: " + err.Error())
-	}
-	for _, line := range data.Out {
-		fmt.Println(line)
-	}
-	for _, line := range data.Err {
-		fmt.Fprintln(os.Stderr, line)
-	}
-	if data.RC < 0 || data.RC > 255 {
-		data.RC = 2
-	}
-	return data.RC
+	return saySettings(resp.Data)
 }
 
 // ------------------------------------------------------------- whoami

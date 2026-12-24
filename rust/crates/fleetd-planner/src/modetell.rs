@@ -318,7 +318,8 @@ fn record(path: &Path, modes: BTreeMap<String, Mode>, prev: &mut BTreeMap<String
         let moved = last["mode"].as_str() != Some(m.mode.as_str());
         let saved = last["applied"].as_object().cloned().unwrap_or_default();
         // A lane step is a decision too: its count and clock are the next pass's step base.
-        let changed = moved || pending || last["kinds"] != json!(kinds) || m.applied != saved || last["lanes"] != json!(m.lanes);
+        let changed = moved || pending || last["kinds"] != json!(kinds) || m.applied != saved || last["lanes"] != json!(m.lanes)
+            || last["lanes_asking"] != json!(m.lanes_asking);
         let was = moved.then(|| last["mode"].as_str().map(str::to_owned)).flatten();
         let hold_room = if m.mode == "UNKNOWN" {
             None

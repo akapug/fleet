@@ -179,7 +179,8 @@ fn append_jsonl(path: &Path, rec: &Value) {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     if let Ok(mut f) = open_no_follow(path, &mut opts, false) {
-        let _ = writeln!(f, "{rec}");
+        let line = format!("{rec}\n");
+        let _ = f.write_all(line.as_bytes());
     }
 }
 

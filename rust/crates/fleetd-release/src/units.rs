@@ -1,6 +1,5 @@
 
 use crate::{atomic_write_file, ReleaseError};
-use fleetd_infra::crypto::{ed25519_public_key, hex_encode, sha256_hex, valid_public_key};
 use fleetd_infra::fs::read_regular;
 use fleetd_infra::json::{decode_strict, StrictDecodeError};
 use serde::{Deserialize, Serialize};
@@ -20,18 +19,13 @@ pub struct UnitsSettings {
     pub min_cpu_weight: u32,
     pub max_cpu_weight: u32,
     pub default_cpu_weight: u32,
-    pub expected_cpu_idle: u32,
     pub system_path_dirs: Vec<String>,
     pub home_bin_rel_dirs: Vec<String>,
     pub socket_backlog: u32,
     pub socket_mode: String,
     pub restart_sec: u32,
-    pub unit_drain_timeout_secs: u64,
-    pub identity_store_file: String,
-    pub retain_public_half_on_revoke: bool,
     pub exec_reload_cmd: String,
     pub resident_restart_batch_limit: usize,
-    pub skills_dir_name: String,
     #[serde(default = "UnitsSettings::def_replace_batch")] pub fab_restart_replace_batch_size: usize,
     #[serde(default = "UnitsSettings::def_replace_interval")] pub fab_restart_replace_interval_secs: u64,
     #[serde(default = "UnitsSettings::def_bed_settle")] pub bed_settle_ms: u64,
@@ -46,15 +40,13 @@ impl UnitsSettings {
     pub const DEFAULT_MIN_CPU_WEIGHT: u32 = 1;
     pub const DEFAULT_MAX_CPU_WEIGHT: u32 = 10_000;
     pub const DEFAULT_CPU_WEIGHT: u32 = 100;
-    pub const DEFAULT_EXPECTED_CPU_IDLE: u32 = 0;
     pub const DEFAULT_SOCKET_BACKLOG: u32 = 4096;
     pub const DEFAULT_SOCKET_MODE: &'static str = "0600";
     pub const DEFAULT_RESTART_SEC: u32 = 2;
-    pub const DEFAULT_UNIT_DRAIN_TIMEOUT_SECS: u64 = 45;
+    /// The unit identity map's file under the fleet's global root (fleetd-seats identity/store/grant.rs owns its shape).
     pub const DEFAULT_IDENTITY_STORE_FILE: &'static str = "unit-identities.json";
     pub const DEFAULT_EXEC_RELOAD_CMD: &'static str = "/bin/kill -HUP $MAINPID";
     pub const DEFAULT_RESIDENT_RESTART_BATCH_LIMIT: usize = 32;
-    pub const DEFAULT_SKILLS_DIR_NAME: &'static str = "skills";
     pub const DEFAULT_FAB_RESTART_REPLACE_BATCH_SIZE: usize = 4;
     pub const DEFAULT_FAB_RESTART_REPLACE_INTERVAL_SECS: u64 = 5;
     pub const DEFAULT_BED_SETTLE_MS: u64 = 150;
@@ -101,15 +93,13 @@ impl Default for UnitsSettings {
             allowed_slice: Self::DEFAULT_ALLOWED_SLICE.to_owned(),
             forbidden_slices: vec!["app.slice".to_owned(), "background.slice".to_owned()],
             min_cpu_weight: Self::DEFAULT_MIN_CPU_WEIGHT, max_cpu_weight: Self::DEFAULT_MAX_CPU_WEIGHT,
-            default_cpu_weight: Self::DEFAULT_CPU_WEIGHT, expected_cpu_idle: Self::DEFAULT_EXPECTED_CPU_IDLE,
+            default_cpu_weight: Self::DEFAULT_CPU_WEIGHT,
             system_path_dirs: vec!["/usr/local/bin".to_owned(), "/usr/bin".to_owned(), "/bin".to_owned()],
             home_bin_rel_dirs: vec![".local/bin".to_owned(), ".cargo/bin".to_owned()],
             socket_backlog: Self::DEFAULT_SOCKET_BACKLOG, socket_mode: Self::DEFAULT_SOCKET_MODE.to_owned(),
-            restart_sec: Self::DEFAULT_RESTART_SEC, unit_drain_timeout_secs: Self::DEFAULT_UNIT_DRAIN_TIMEOUT_SECS,
-            identity_store_file: Self::DEFAULT_IDENTITY_STORE_FILE.to_owned(), retain_public_half_on_revoke: true,
+            restart_sec: Self::DEFAULT_RESTART_SEC,
             exec_reload_cmd: Self::DEFAULT_EXEC_RELOAD_CMD.to_owned(),
             resident_restart_batch_limit: Self::DEFAULT_RESIDENT_RESTART_BATCH_LIMIT,
-            skills_dir_name: Self::DEFAULT_SKILLS_DIR_NAME.to_owned(),
             fab_restart_replace_batch_size: Self::DEFAULT_FAB_RESTART_REPLACE_BATCH_SIZE,
             fab_restart_replace_interval_secs: Self::DEFAULT_FAB_RESTART_REPLACE_INTERVAL_SECS,
             bed_settle_ms: Self::DEFAULT_BED_SETTLE_MS,
@@ -120,7 +110,7 @@ impl Default for UnitsSettings {
 }
 
 // ---------------------------------------------------------------------------
-// servicetier: fleet.slice + CPUWeight + cpu.idle == 0 cgroup readback
+// servicetier: fleet.slice + CPUWeight
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,16 +143,6 @@ pub fn validate_slice_policy(policy: &SlicePolicy, settings: &UnitsSettings) -> 
         return Err(ReleaseError::InvalidCpuWeight(policy.cpu_weight));
     }
     Ok(())
-}
-
-/// Verify cgroup v2 `cpu.idle` readback equals configured `expected_cpu_idle` (0).
-pub fn verify_cgroup_readback(cpu_idle_raw: &str, settings: &UnitsSettings) -> Result<u32, ReleaseError> {
-    let parsed: u32 = cpu_idle_raw.trim().parse()
-        .map_err(|_| ReleaseError::CpuIdleForbidden(format!("unparseable cpu.idle: {cpu_idle_raw}")))?;
-    if parsed != settings.expected_cpu_idle {
-        return Err(ReleaseError::CpuIdleForbidden(format!("expected cpu.idle={}, got {}", settings.expected_cpu_idle, parsed)));
-    }
-    Ok(parsed)
 }
 
 
@@ -337,292 +317,6 @@ pub fn render_front_service(
     Ok(lines.join("\n") + "\n")
 }
 
-
-pub const LAND_RESIDENT_DEFAULT_NICE: i8 = 19;
-pub const LAND_RESIDENT_DEFAULT_IO_CLASS: &str = "idle";
-pub const LAND_RESIDENT_DEFAULT_DRAIN_SECS: u64 = 1800;
-pub const LAND_RESIDENT_DEFAULT_RESTART_SEC: u32 = 5;
-const LAND_RESIDENT_WIDTH_VARS: [&str; 2] = ["LAND_PREGATE_MAX_CONCURRENT", "LAND_PROBE_MAX"];
-/// `scripts/land`'s own defaults. The unit names none of them, and an install drops each from an older unit at that
-/// value: a copy in the unit only outlives a changed default. LAND_DOOR_ENGINE's default reads
-/// land.door.engine_enabled, absent, so on.
-pub const LAND_RESIDENT_SCRIPT_DEFAULTS: [(&str, &str); 9] = [
-    ("LAND_TRAIN_MAX", "12"),
-    ("LAND_TRAIN_GATHER_S", "240"),
-    ("LAND_GATE_CORES", "12:12"),
-    ("LAND_BATCH", "on"),
-    ("LAND_BATCH_P0", "on"),
-    ("LAND_DOOR_ENGINE", "on"),
-    ("LAND_GATE_PRIORITY", "p0"),
-    ("LAND_TIMEOUT_S", "2400"),
-    ("LAND_INPUT", ""),
-];
-const LAND_RESIDENT_RETIRED: [&str; 2] = ["LAND_EARLY_CONFLICT", "LAND_WAITER_REEXEC"];
-
-pub fn land_resident_unit_name(dest_key: &str) -> Result<String, ReleaseError> {
-    if dest_key.trim().is_empty() {
-        return Err(ReleaseError::Usage("land resident dest_key must not be empty".to_owned()));
-    }
-    reject_unit_control("dest_key", dest_key)?;
-    let digest = sha256_hex(dest_key.as_bytes());
-    Ok(format!("current-land-{}.service", &digest[..16]))
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LandResidentUnitSpec {
-    pub dest_key: String,
-    pub repo_dir: String,
-    pub script_path: Option<String>,
-    pub queue_dir: String,
-    pub lock_file: Option<String>,
-    pub tmpdir: Option<String>,
-    pub lang: String,
-    pub slice_policy: SlicePolicy,
-    pub path_input: UnitPathInput,
-    pub nice: i8,
-    pub io_scheduling_class: String,
-    pub drain_timeout_secs: u64,
-    pub restart_sec: u32,
-    /// `LAND_*` values an install keeps from the unit on disk; empty in a fresh spec, which names only its queue, its
-    /// lock and LAND_DRIVER (`scripts/land` ships every default, and `live_dials` reads the two widths from fab settings).
-    pub land_env: BTreeMap<String, String>,
-    pub extra_env: BTreeMap<String, String>,
-}
-
-impl LandResidentUnitSpec {
-    pub fn new(
-        dest_key: impl Into<String>,
-        repo_dir: impl Into<String>,
-        queue_dir: impl Into<String>,
-        settings: &UnitsSettings,
-    ) -> Self {
-        Self {
-            dest_key: dest_key.into(),
-            repo_dir: repo_dir.into(),
-            script_path: None,
-            queue_dir: queue_dir.into(),
-            lock_file: None,
-            tmpdir: None,
-            lang: "en_US.UTF-8".to_owned(),
-            slice_policy: SlicePolicy::fleet_default(settings),
-            path_input: UnitPathInput::default(),
-            nice: LAND_RESIDENT_DEFAULT_NICE,
-            io_scheduling_class: LAND_RESIDENT_DEFAULT_IO_CLASS.to_owned(),
-            drain_timeout_secs: LAND_RESIDENT_DEFAULT_DRAIN_SECS,
-            restart_sec: LAND_RESIDENT_DEFAULT_RESTART_SEC,
-            land_env: BTreeMap::new(),
-            extra_env: BTreeMap::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RenderedLandResidentUnit {
-    pub unit_name: String,
-    pub body: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstalledLandResidentUnit {
-    pub unit_name: String,
-    pub unit_path: PathBuf,
-    pub wants_link: Option<PathBuf>,
-    pub body: String,
-    /// One line per `LAND_*` value the unit on disk and this install disagree on: kept, or changed with old and new;
-    /// and one per retired switch the caller named, ignored.
-    #[serde(default)]
-    pub switches: Vec<String>,
-}
-
-/// What an install may change in a resident unit already on disk: its identity, and the widths their own setting names.
-const LAND_RESIDENT_INSTALL_OWNS: [&str; 6] =
-    ["LAND_DRIVER", "LAND_QUEUE_DIR", "LAND_LOCK", "LAND_REPO_ID", LAND_RESIDENT_WIDTH_VARS[0], LAND_RESIDENT_WIDTH_VARS[1]];
-
-/// Keep every `LAND_*` value the unit on disk holds unless the caller names that key (`extra_env`), it is owned by
-/// the installer (identity and the two widths), it is retired, or it equals one of `scripts/land`'s own defaults;
-/// say each disagreement, gone or kept, in one line.
-fn keep_land_switches(spec: &mut LandResidentUnitSpec, on_disk: &str, fresh: &str) -> Vec<String> {
-    let values = |body: &str| -> BTreeMap<String, String> {
-        body.lines()
-            .filter_map(|line| line.strip_prefix("Environment=")?.split_once('='))
-            .filter(|(key, _)| key.starts_with("LAND_"))
-            .map(|(key, value)| (key.to_owned(), value.to_owned()))
-            .collect()
-    };
-    let fresh = values(fresh);
-    let mut lines = Vec::new();
-    for (key, old) in values(on_disk) {
-        let new = fresh.get(&key);
-        if new == Some(&old) {
-            continue;
-        }
-        if LAND_RESIDENT_INSTALL_OWNS.contains(&key.as_str())
-            || LAND_RESIDENT_RETIRED.contains(&key.as_str())
-            || spec.extra_env.contains_key(&key)
-            || (new.is_none() && LAND_RESIDENT_SCRIPT_DEFAULTS.contains(&(key.as_str(), old.as_str())))
-        {
-            lines.push(format!("{key}: {old} -> {}", new.map_or("unset", String::as_str)));
-        } else {
-            lines.push(format!("{key}: keeps {old} (this install's own value is {})", new.map_or("unset", String::as_str)));
-            spec.land_env.insert(key, old);
-        }
-    }
-    lines
-}
-
-fn validate_env_pair(k: &str, v: &str) -> Result<(), ReleaseError> {
-    if k.is_empty() || k.contains('=') || k.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return Err(ReleaseError::Usage(format!("invalid unit Environment key {k:?}")));
-    }
-    reject_unit_control("environment", v)
-}
-
-fn validate_land_resident_widths(env: &BTreeMap<String, String>) -> Result<(), ReleaseError> {
-    for key in LAND_RESIDENT_WIDTH_VARS {
-        if env.get(key).is_some_and(|value| {
-            value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) || value.parse::<i32>().is_err()
-        }) {
-            return Err(ReleaseError::Usage(format!("{key} must be a whole number in 1..2147483647")));
-        }
-    }
-    if let Some(reserve) = env.get("LAND_PREGATE_NORMAL_RESERVE").filter(|v| !v.is_empty()) {
-        let width = env.get(LAND_RESIDENT_WIDTH_VARS[0]).and_then(|v| v.parse::<i32>().ok()).unwrap_or(4);
-        if !reserve.bytes().all(|b| b.is_ascii_digit()) || !reserve.parse::<i32>().is_ok_and(|n| n < width) {
-            return Err(ReleaseError::Usage("LAND_PREGATE_NORMAL_RESERVE must be a whole number below LAND_PREGATE_MAX_CONCURRENT".to_owned()));
-        }
-    }
-    Ok(())
-}
-
-pub fn render_land_resident_service(
-    spec: &LandResidentUnitSpec,
-    settings: &UnitsSettings,
-) -> Result<RenderedLandResidentUnit, ReleaseError> {
-    validate_slice_policy(&spec.slice_policy, settings)?;
-    if !(-20..=19).contains(&spec.nice) {
-        return Err(ReleaseError::Usage(format!("invalid Nice value {}", spec.nice)));
-    }
-    if !matches!(spec.io_scheduling_class.as_str(), "none" | "realtime" | "best-effort" | "idle") {
-        return Err(ReleaseError::Usage(format!("invalid IOSchedulingClass {:?}", spec.io_scheduling_class)));
-    }
-    let unit_name = land_resident_unit_name(&spec.dest_key)?;
-    let repo_dir = validate_path_dir(&spec.repo_dir)?;
-    let queue_dir = validate_path_dir(&spec.queue_dir)?;
-    let script_path = match spec.script_path.as_deref() {
-        Some(p) => validate_path_dir(p)?,
-        None => validate_path_dir(&format!("{repo_dir}/scripts/land"))?,
-    };
-    let lock_file = match spec.lock_file.as_deref() {
-        Some(p) => validate_path_dir(p)?,
-        None => validate_path_dir(&format!("{queue_dir}/lock"))?,
-    };
-    let tmpdir = spec.tmpdir.as_deref().map(validate_path_dir).transpose()?;
-    reject_unit_control("lang", &spec.lang)?;
-    let env_path = unit_path_env_line(&spec.path_input, settings)?;
-
-    let mut env = spec.land_env.clone();
-    env.insert("LANG".to_owned(), spec.lang.clone());
-    env.insert("LAND_QUEUE_DIR".to_owned(), queue_dir);
-    env.insert("LAND_LOCK".to_owned(), lock_file);
-    env.insert("LAND_DRIVER".to_owned(), "1".to_owned());
-    if let Some(home) = resolve_usable_home(spec.path_input.home.as_deref(), spec.path_input.passwd_home.as_deref()) {
-        env.insert("HOME".to_owned(), home);
-    }
-    if let Some(tmp) = tmpdir {
-        env.insert("TMPDIR".to_owned(), tmp);
-    }
-    for (k, v) in &spec.extra_env {
-        env.insert(k.clone(), v.clone());
-    }
-    env.remove("PATH");
-    for key in LAND_RESIDENT_RETIRED {
-        env.remove(key);
-    }
-    validate_land_resident_widths(&env)?;
-    for (k, v) in &env {
-        validate_env_pair(k, v)?;
-    }
-
-    let timeout_stop = spec.drain_timeout_secs.saturating_add(60);
-    let mut lines = vec![
-        "[Unit]".to_owned(),
-        format!("Description=Fleet Land Resident ({})", spec.dest_key),
-        "After=default.target network-online.target".to_owned(),
-        String::new(),
-        "[Service]".to_owned(),
-        "Type=simple".to_owned(),
-        format!("Slice={}", spec.slice_policy.slice),
-        format!("CPUWeight={}", spec.slice_policy.cpu_weight),
-        format!("Nice={}", spec.nice),
-        format!("IOSchedulingClass={}", spec.io_scheduling_class),
-        format!("WorkingDirectory={repo_dir}"),
-        env_path,
-    ];
-    for (k, v) in &env {
-        lines.push(format!("Environment={k}={v}"));
-    }
-    lines.extend([
-        format!("ExecStart=/usr/bin/bash {script_path} --resident"),
-        "KillMode=mixed".to_owned(),
-        format!("TimeoutStopSec={timeout_stop}"),
-        "Restart=on-failure".to_owned(),
-        format!("RestartSec={}", spec.restart_sec),
-        "RestartPreventExitStatus=1 2".to_owned(),
-        String::new(),
-        "[Install]".to_owned(),
-        "WantedBy=default.target".to_owned(),
-    ]);
-    Ok(RenderedLandResidentUnit { unit_name, body: lines.join("\n") + "\n" })
-}
-
-/// Atomically write the boot-started land resident unit into `unit_dir` and optionally create the
-/// idempotent `default.target.wants/<unit>` enablement symlink.
-pub fn install_land_resident_unit(
-    spec: &LandResidentUnitSpec,
-    unit_dir: &Path,
-    enable_boot: bool,
-    settings: &UnitsSettings,
-) -> Result<InstalledLandResidentUnit, ReleaseError> {
-    let mut rendered = render_land_resident_service(spec, settings)?;
-    fs::create_dir_all(unit_dir)?;
-    let unit_path = unit_dir.join(&rendered.unit_name);
-    let mut switches: Vec<String> = LAND_RESIDENT_RETIRED
-        .iter()
-        .filter(|key| spec.extra_env.contains_key(**key))
-        .map(|key| format!("{key} is retired and ignored: not written into the unit"))
-        .collect();
-    match read_regular(&unit_path) {
-        Ok(bytes) => {
-            let on_disk = String::from_utf8(bytes).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
-            let mut kept = spec.clone();
-            switches.extend(keep_land_switches(&mut kept, &on_disk, &rendered.body));
-            rendered = render_land_resident_service(&kept, settings)?;
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-    atomic_write_file(&unit_path, rendered.body.as_bytes())?;
-    let wants_link = if enable_boot {
-        let wants_dir = unit_dir.join("default.target.wants");
-        fs::create_dir_all(&wants_dir)?;
-        let link_path = wants_dir.join(&rendered.unit_name);
-        if link_path.symlink_metadata().is_ok() {
-            fs::remove_file(&link_path)?;
-        }
-        std::os::unix::fs::symlink(format!("../{}", rendered.unit_name), &link_path)?;
-        Some(link_path)
-    } else {
-        None
-    };
-    Ok(InstalledLandResidentUnit {
-        unit_name: rendered.unit_name,
-        unit_path,
-        wants_link,
-        body: rendered.body,
-        switches,
-    })
-}
-
 const RETIRED_LEGACY_UNITS: [&str; 4] = [
     "fab-ci-trunk",
     "fab-ci-trunk-attribution",
@@ -642,7 +336,7 @@ fn is_retired_legacy_unit(unit: &str) -> bool {
         let Some(rest) = base.strip_prefix("fab-scope-") else {
             return false;
         };
-        let Some(slug) = rest.strip_suffix(tail).and_then(|s| s.strip_suffix('-')) else {
+        let Some(slug) = rest.strip_suffix(tail).and_then(|s| s.strip_suffix("--")) else {
             return false;
         };
         validate_estate_scope(slug).is_ok()
@@ -698,127 +392,7 @@ pub fn render_timer_units(spec: &TimerUnitSpec, settings: &UnitsSettings) -> Res
 }
 
 // ---------------------------------------------------------------------------
-// old_timers_off & sd-bus unit_drain
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum UnitActiveState { Active, Reloading, Deactivating, Inactive, Failed }
-
-impl UnitActiveState {
-    pub fn is_terminal_inactive(&self) -> bool { matches!(self, Self::Inactive | Self::Failed) }
-}
-
-/// Records prior `is-enabled` state and drain completion for one predecessor timer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PredecessorTimerRecord { pub unit: String, pub prior_enabled: bool, pub state: UnitActiveState }
-
-/// Manages `old_timers_off`: records prior enabled state, drains predecessors,
-/// and withholds `new_owner` until every predecessor is inactive.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OldTimersOffPlan { pub new_owner: String, pub predecessors: Vec<PredecessorTimerRecord> }
-
-impl OldTimersOffPlan {
-    pub fn new(new_owner: impl Into<String>, predecessors: Vec<PredecessorTimerRecord>) -> Self {
-        Self { new_owner: new_owner.into(), predecessors }
-    }
-    pub fn update_state(&mut self, unit: &str, state: UnitActiveState) {
-        if let Some(rec) = self.predecessors.iter_mut().find(|r| r.unit == unit) { rec.state = state; }
-    }
-    /// Returns true ONLY when every predecessor timer has reached an inactive/failed state.
-    pub fn may_activate_new_owner(&self) -> bool { self.predecessors.iter().all(|r| r.state.is_terminal_inactive()) }
-    /// Units still blocking activation of `new_owner`.
-    pub fn blocking_predecessors(&self) -> Vec<String> {
-        self.predecessors.iter().filter(|r| !r.state.is_terminal_inactive()).map(|r| r.unit.clone()).collect()
-    }
-}
-
-/// Single sd-bus subscription drain tracker across a batch of units.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnitDrainTracker { pub units: BTreeMap<String, UnitActiveState>, pub started_at: u64, pub timeout_secs: u64 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum UnitDrainOutcome { Drained, Pending { remaining: Vec<String> }, TimedOut { remaining: Vec<String> } }
-
-impl UnitDrainTracker {
-    pub fn new(initial_states: BTreeMap<String, UnitActiveState>, started_at: u64, settings: &UnitsSettings) -> Self {
-        Self { units: initial_states, started_at, timeout_secs: settings.unit_drain_timeout_secs }
-    }
-    pub fn apply_signal(&mut self, unit: &str, new_state: UnitActiveState) {
-        if let Some(slot) = self.units.get_mut(unit) { *slot = new_state; }
-    }
-    pub fn evaluate(&self, now_secs: u64) -> UnitDrainOutcome {
-        let remaining: Vec<String> = self.units.iter().filter(|(_, st)| !st.is_terminal_inactive()).map(|(u, _)| u.clone()).collect();
-        if remaining.is_empty() { return UnitDrainOutcome::Drained; }
-        if now_secs.saturating_sub(self.started_at) >= self.timeout_secs { return UnitDrainOutcome::TimedOut { remaining }; }
-        UnitDrainOutcome::Pending { remaining }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// unit_identity: census / enrol / revoke (keeps public half on revoke)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UnitIdentityRecord {
-    pub unit: String, pub public_key_hex: String, pub enrolled_at: u64,
-    pub revoked_at: Option<u64>, pub revoke_reason: Option<String>, pub active: bool,
-    #[serde(default, flatten)] pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UnitIdentityStore {
-    pub records: BTreeMap<String, UnitIdentityRecord>,
-    #[serde(default, flatten)] pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-impl UnitIdentityStore {
-    pub fn load(estate_root: &Path, settings: &UnitsSettings) -> Result<Self, ReleaseError> {
-        let path = estate_root.join(&settings.identity_store_file);
-        let raw = match read_regular(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => return Err(err.into()),
-        };
-        let doc: serde_json::Value = match decode_strict(&raw) {
-            Ok(doc) => doc,
-            Err(StrictDecodeError::Json(err)) => return Err(ReleaseError::Json(err)),
-            Err(StrictDecodeError::DuplicateMember) => {
-                return Err(ReleaseError::Tampered {
-                    path: path.display().to_string(),
-                    detail: "duplicate JSON member in unit identity store".to_owned(),
-                })
-            }
-        };
-        Ok(serde_json::from_value(doc)?)
-    }
-    pub fn save(&self, estate_root: &Path, settings: &UnitsSettings) -> Result<(), ReleaseError> {
-        atomic_write_file(&estate_root.join(&settings.identity_store_file), &serde_json::to_vec_pretty(self)?)
-    }
-    /// Enrol a unit identity from a 32-byte Ed25519 seed, storing only the validated public half.
-    pub fn enrol(&mut self, unit: &str, seed: &[u8; 32], now_secs: u64) -> Result<UnitIdentityRecord, ReleaseError> {
-        if unit.trim().is_empty() { return Err(ReleaseError::Usage("unit name must not be empty".to_owned())); }
-        let pk = ed25519_public_key(seed);
-        if !valid_public_key(&pk) { return Err(ReleaseError::Blocked("derived public key is weak".to_owned())); }
-        let rec = UnitIdentityRecord {
-            unit: unit.to_owned(), public_key_hex: hex_encode(&pk), enrolled_at: now_secs,
-            revoked_at: None, revoke_reason: None, active: true, extra: BTreeMap::new(),
-        };
-        self.records.insert(unit.to_owned(), rec.clone());
-        Ok(rec)
-    }
-    /// Revoke a unit identity while retaining its public key half for audit/verification.
-    pub fn revoke(&mut self, unit: &str, reason: &str, now_secs: u64, settings: &UnitsSettings) -> Result<UnitIdentityRecord, ReleaseError> {
-        let rec = self.records.get_mut(unit).ok_or_else(|| ReleaseError::NotFound(format!("unit identity '{unit}'")))?;
-        rec.active = false; rec.revoked_at = Some(now_secs); rec.revoke_reason = Some(reason.to_owned());
-        if !settings.retain_public_half_on_revoke { rec.public_key_hex.clear(); }
-        Ok(rec.clone())
-    }
-    /// Return census of all enrolled and revoked unit identities.
-    pub fn census(&self) -> Vec<UnitIdentityRecord> { self.records.values().cloned().collect() }
-}
-
-// ---------------------------------------------------------------------------
-// restart-residents & install_skills helpers
+// restart-residents
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -944,6 +518,7 @@ pub fn plan_restart_residents_with_texts(
             selected.push(unit.clone());
         } else {
             skipped.push(unit.clone());
+            reasons.insert(unit.clone(), format!("past the batch limit of {} restart(s), not restarted", settings.resident_restart_batch_limit));
         }
     }
     ResidentRestartPlan { units: selected, skipped, reasons }
@@ -973,46 +548,6 @@ pub fn plan_restart_replace(live_jobs: usize, batch_size: usize, interval_secs: 
         wave += 1;
     }
     Ok(RestartReplacePlan { total_jobs: live_jobs, batch_size, interval_secs, waves })
-}
-
-/// Install skill files from a release's skills directory into a destination directory.
-pub fn install_skills(
-    release_dir: &Path,
-    dest_dir: &Path,
-    settings: &UnitsSettings,
-) -> Result<Vec<PathBuf>, ReleaseError> {
-    let src_skills = release_dir.join(&settings.skills_dir_name);
-    match fs::symlink_metadata(&src_skills) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("skills path is not a directory: {}", src_skills.display()),
-            )
-            .into());
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err.into()),
-    }
-    fs::create_dir_all(dest_dir)?;
-    let mut installed = Vec::new();
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(src_skills)? {
-        entries.push(entry?.path());
-    }
-    entries.sort();
-    for src in entries {
-        if fs::symlink_metadata(&src)?.file_type().is_dir() {
-            continue;
-        }
-        if let Some(name) = src.file_name() {
-            let target = dest_dir.join(name);
-            let bytes = read_regular(&src)?;
-            atomic_write_file(&target, &bytes)?;
-            installed.push(target);
-        }
-    }
-    Ok(installed)
 }
 
 // ---------------------------------------------------------------------------
@@ -1056,6 +591,11 @@ pub fn effective_estate_scope(channel: crate::door::Channel, configured: Option<
     Ok((channel == crate::door::Channel::Staging).then(|| "staging".to_owned()))
 }
 
+/// What every unit of estate `scope` starts with, for one family (`fleet` or `fab`). A scope holds no `--`
+/// ([`validate_estate_scope`]), so the double dash ends it: a bed of scope `a` stops and deletes everything under its
+/// prefix, and behind a single dash that took the units of scope `a-b` too.
+fn scope_prefix(family: &str, scope: &str) -> String { format!("{family}-scope-{scope}--") }
+
 /// Derive a release unit's systemd name from `scope` (`None` keeps canonical prod names).
 pub fn scoped_unit_name(scope: Option<&str>, canonical: &str) -> Result<String, ReleaseError> {
     let (base, suffix) = split_unit_suffix(canonical.trim());
@@ -1064,22 +604,23 @@ pub fn scoped_unit_name(scope: Option<&str>, canonical: &str) -> Result<String, 
     if !ok { return Err(ReleaseError::Usage(format!("invalid unit name {canonical:?}"))); }
     let Some(slug) = validate_scope_opt(scope)? else { return Ok(format!("{base}{suffix}")); };
     if base.starts_with("fleet-scope-") || base.starts_with("fab-scope-") { return Err(ReleaseError::Usage(format!("unit name {canonical:?} is already scoped"))); }
-    if let Some(rest) = base.strip_prefix("fleet-") { return Ok(format!("fleet-scope-{slug}-{rest}{suffix}")); }
-    if let Some(rest) = base.strip_prefix("fab-") { return Ok(format!("fab-scope-{slug}-{rest}{suffix}")); }
-    Ok(format!("fleet-scope-{slug}-{base}{suffix}"))
+    if let Some(rest) = base.strip_prefix("fleet-") { return Ok(format!("{}{rest}{suffix}", scope_prefix("fleet", &slug))); }
+    if let Some(rest) = base.strip_prefix("fab-") { return Ok(format!("{}{rest}{suffix}", scope_prefix("fab", &slug))); }
+    Ok(format!("{}{base}{suffix}", scope_prefix("fleet", &slug)))
 }
 
 /// Whether `unit` belongs to the given estate `scope` (never true for unscoped live units).
 pub fn unit_belongs_to_scope(unit: &str, scope: &str) -> bool {
-    !scope.is_empty() && (unit.starts_with(&format!("fleet-scope-{scope}-")) || unit.starts_with(&format!("fab-scope-{scope}-")))
+    !scope.is_empty() && ["fleet", "fab"].iter().any(|family| unit.starts_with(&scope_prefix(family, scope)))
 }
 
 /// Recover the canonical unit base name (without suffix) for `unit` under `scope`.
 pub fn canonical_unit_base(unit: &str, scope: Option<&str>) -> String {
     let (base, _) = split_unit_suffix(unit);
     if let Some(slug) = scope.filter(|s| !s.is_empty()) {
-        if let Some(rest) = base.strip_prefix(&format!("fleet-scope-{slug}-")) { return format!("fleet-{rest}"); }
-        if let Some(rest) = base.strip_prefix(&format!("fab-scope-{slug}-")) { return format!("fab-{rest}"); }
+        for family in ["fleet", "fab"] {
+            if let Some(rest) = base.strip_prefix(&scope_prefix(family, slug)) { return format!("{family}-{rest}"); }
+        }
     }
     base.to_owned()
 }
@@ -1201,6 +742,7 @@ fn validate_release_unit_duties(release_dir: &Path, bases: &[String]) -> Result<
 }
 
 /// Discover, duty-check, render under `scope`, and atomically install every unit a release ships.
+// writes: ~/.config/systemd/user; asked fab release door
 pub fn install_release_units(release_dir: &Path, unit_dir: &Path, scope: Option<&str>, settings: &UnitsSettings) -> Result<ReleaseUnitPlan, ReleaseError> {
     let validated_scope = validate_scope_opt(scope)?;
     let (discovered, front_socket) = discover_release_units(release_dir)?;
@@ -1240,7 +782,8 @@ pub fn install_release_units(release_dir: &Path, unit_dir: &Path, scope: Option<
     Ok(ReleaseUnitPlan { scope: validated_scope, units })
 }
 
-fn bed_prefix(scope: &str) -> String { format!("fleet-scope-{scope}-") }
+/// A bed's units of both families: what it ties to its life, stops and removes.
+fn bed_prefixes(scope: &str) -> [String; 2] { ["fleet", "fab"].map(|family| scope_prefix(family, scope)) }
 fn bed_life_unit(scope: &str) -> String { format!("fleet-scope-{scope}.service") }
 
 fn check_shell_safe_str(s: &str) -> Result<(), ReleaseError> {
@@ -1250,6 +793,7 @@ fn check_shell_safe_str(s: &str) -> Result<(), ReleaseError> {
     Ok(())
 }
 
+// writes: ~/.config/systemd/user; asked fab release door
 fn write_bed_life_dropin(unit_dir: &Path, scope: &str, unit: &str) -> Result<(), ReleaseError> {
     enforce_scope_guard(Some(scope), unit)?;
     let life = bed_life_unit(scope);
@@ -1258,7 +802,7 @@ fn write_bed_life_dropin(unit_dir: &Path, scope: &str, unit: &str) -> Result<(),
 }
 
 fn tie_all_scoped_units(unit_dir: &Path, scope: &str) -> Result<(), ReleaseError> {
-    let prefix = bed_prefix(scope);
+    let prefixes = bed_prefixes(scope);
     let rd = match fs::read_dir(unit_dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
@@ -1267,7 +811,7 @@ fn tie_all_scoped_units(unit_dir: &Path, scope: &str) -> Result<(), ReleaseError
     for entry in rd {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&prefix)
+        if prefixes.iter().any(|p| name.starts_with(p))
             && (name.ends_with(".service") || name.ends_with(".socket"))
             && entry.file_type()?.is_file()
         {
@@ -1277,21 +821,23 @@ fn tie_all_scoped_units(unit_dir: &Path, scope: &str) -> Result<(), ReleaseError
     Ok(())
 }
 
+// writes: ~/.config/systemd/user; asked fab release door
 fn remove_path_any(path: &Path) {
     let _ = crate::door::unseal_tree_for_removal(path);
     if path.is_symlink() || path.is_file() { let _ = fs::remove_file(path); } else { let _ = fs::remove_dir_all(path); }
 }
 
 fn remove_bed_scope_files(unit_dir: &Path, scope: &str, cleanup_paths: &[PathBuf]) {
-    let prefix = bed_prefix(scope);
+    let prefixes = bed_prefixes(scope);
+    let own = |name: &str| prefixes.iter().any(|p| name.starts_with(p));
     if let Ok(rd) = fs::read_dir(unit_dir) {
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(&prefix) { remove_path_any(&entry.path()); }
+            if own(&name) { remove_path_any(&entry.path()); }
             else if name.ends_with(".wants") && entry.file_type().is_ok_and(|ft| ft.is_dir()) {
                 if let Ok(wrd) = fs::read_dir(entry.path()) {
                     for w in wrd.flatten() {
-                        if w.file_name().to_string_lossy().starts_with(&prefix) { remove_path_any(&w.path()); }
+                        if own(&w.file_name().to_string_lossy()) { remove_path_any(&w.path()); }
                     }
                 }
             }
@@ -1301,17 +847,19 @@ fn remove_bed_scope_files(unit_dir: &Path, scope: &str, cleanup_paths: &[PathBuf
 }
 
 fn bed_life_script(scope: &str, pid: u32, unit_dir: &Path, cleanup_paths: &[PathBuf], ctl: &Path) -> Result<String, ReleaseError> {
-    let (prefix, udir, ctl_s) = (bed_prefix(scope), unit_dir.display().to_string(), ctl.display().to_string());
+    let ([fleet, fab], udir, ctl_s) = (bed_prefixes(scope), unit_dir.display().to_string(), ctl.display().to_string());
     check_shell_safe_str(&udir)?; check_shell_safe_str(&ctl_s)?;
     let mut rm_parts = Vec::with_capacity(cleanup_paths.len() + 2);
     for p in cleanup_paths {
         let ps = p.display().to_string(); check_shell_safe_str(&ps)?;
         rm_parts.push(format!("'{ps}'"));
     }
-    rm_parts.push(format!("'{udir}/{prefix}'*"));
-    rm_parts.push(format!("'{udir}'/*.wants/'{prefix}'*"));
+    for prefix in [&fleet, &fab] {
+        rm_parts.push(format!("'{udir}/{prefix}'*"));
+        rm_parts.push(format!("'{udir}'/*.wants/'{prefix}'*"));
+    }
     Ok(format!(
-        "tail --pid={pid} -f /dev/null; '{ctl_s}' --user stop '{prefix}*.socket'; '{ctl_s}' --user stop '{prefix}*'; '{ctl_s}' --user reset-failed '{prefix}*'; rm -rf -- {}; '{ctl_s}' --user daemon-reload",
+        "tail --pid={pid} -f /dev/null; '{ctl_s}' --user stop '{fleet}*.socket' '{fab}*.socket'; '{ctl_s}' --user stop '{fleet}*' '{fab}*'; '{ctl_s}' --user reset-failed '{fleet}*' '{fab}*'; rm -rf -- {}; '{ctl_s}' --user daemon-reload",
         rm_parts.join(" ")
     ))
 }
@@ -1361,10 +909,11 @@ impl ScopedSystemctlRunner {
     pub fn teardown_bed(&mut self) -> Result<Vec<String>, ReleaseError> {
         let Some(slug) = self.scope.clone() else { return Err(ReleaseError::Blocked("teardown_bed requires an estate scope".to_owned())); };
         let Some(udir) = self.bed_unit_dir.clone() else { return Ok(Vec::new()); };
-        let prefix = bed_prefix(&slug);
-        let (ok, out) = self.run_ctl(&["--user", "list-units", "--all", "--plain", "--no-legend", "--full", &format!("{prefix}*")])?;
+        let prefixes = bed_prefixes(&slug);
+        let [fleet, fab] = prefixes.each_ref().map(|p| format!("{p}*"));
+        let (ok, out) = self.run_ctl(&["--user", "list-units", "--all", "--plain", "--no-legend", "--full", &fleet, &fab])?;
         let mut names: Vec<String> = if ok {
-            out.lines().filter_map(|l| l.split_whitespace().next()).filter(|u| u.starts_with(&prefix)).map(str::to_owned).collect()
+            out.lines().filter_map(|l| l.split_whitespace().next()).filter(|u| prefixes.iter().any(|p| u.starts_with(p))).map(str::to_owned).collect()
         } else { Vec::new() };
         names.sort_by(|a, b| (!a.ends_with(".socket"), a).cmp(&(!b.ends_with(".socket"), b)));
         names.push(bed_life_unit(&slug));
@@ -1447,8 +996,9 @@ impl StagingBedRunner {
 
     pub fn with_cleanup_paths(mut self, paths: Vec<PathBuf>) -> Self { self.cleanup_paths = paths; self }
 
-    fn manifest_path(&self) -> PathBuf { self.unit_dir.join(format!("{}life.manifest", bed_prefix(&self.scope))) }
+    fn manifest_path(&self) -> PathBuf { self.unit_dir.join(format!("{}life.manifest", scope_prefix("fleet", &self.scope))) }
 
+    // writes: fleet's own
     fn sync_manifest(&self) -> Result<PathBuf, ReleaseError> {
         let mut lines = Vec::new();
         for (_, sock) in self.sockets.values() { lines.push(format!("sock:{}", sock.display())); }
@@ -1460,6 +1010,7 @@ impl StagingBedRunner {
     }
 
     /// Stop sockets strictly before services, stop the life watcher, and remove scoped unit files and release copies.
+    // writes: fleet's own
     pub fn teardown(&mut self) -> Vec<String> {
         let mut stopped = Vec::new();
         for (unit, (listener, sock_path)) in std::mem::take(&mut self.sockets) {
@@ -1535,14 +1086,14 @@ impl UnitRestartRunner for StagingBedRunner {
         tie_all_scoped_units(&self.unit_dir, &self.scope)?;
         let manifest = self.sync_manifest()?;
         if self.life_watcher.is_none() {
-            let (ms, udir, prefix) = (manifest.display().to_string(), self.unit_dir.display().to_string(), bed_prefix(&self.scope));
+            let (ms, udir, [fleet, fab]) = (manifest.display().to_string(), self.unit_dir.display().to_string(), bed_prefixes(&self.scope));
             check_shell_safe_str(&ms)?; check_shell_safe_str(&udir)?;
             let script = format!(
                 "tail --pid={} -f /dev/null; if [ -f '{ms}' ]; then \
                  while IFS=: read -r k v; do [ \"$k\" = sock ] && rm -f -- \"$v\"; done < '{ms}'; \
                  while IFS=: read -r k v; do [ \"$k\" = pid ] && kill -9 \"$v\" 2>/dev/null; done < '{ms}'; \
                  while IFS=: read -r k v; do [ \"$k\" = path ] && {{ chmod -R u+w -- \"$v\" 2>/dev/null; rm -rf -- \"$v\"; }}; done < '{ms}'; fi; \
-                 rm -rf -- '{udir}/{prefix}'* '{udir}'/*.wants/'{prefix}'*",
+                 rm -rf -- '{udir}/{fleet}'* '{udir}'/*.wants/'{fleet}'* '{udir}/{fab}'* '{udir}'/*.wants/'{fab}'*",
                 std::process::id()
             );
             let watcher = Command::new("/bin/sh").args(["-c", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
@@ -1551,6 +1102,7 @@ impl UnitRestartRunner for StagingBedRunner {
         Ok(())
     }
 
+    // writes: fleet's own
     fn restart_unit(&mut self, unit: &str) -> Result<UnitRestartResult, ReleaseError> {
         enforce_scope_guard(Some(&self.scope), unit)?;
         write_bed_life_dropin(&self.unit_dir, &self.scope, unit)?;
@@ -1688,7 +1240,7 @@ mod zombie_orphan_audit13_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("unit.sh");
         std::fs::write(&script, b"printf 'unit failed \\377\\n' >&2\nexit 23\n").unwrap();
-        let unit = "fleet-scope-bed-a13-svc.service";
+        let unit = "fleet-scope-bed-a13--svc.service";
         std::fs::write(dir.join(unit), format!("[Service]\nExecStart=/bin/sh {}\n", script.display())).unwrap();
         let result = StagingBedRunner::new(&dir, "bed-a13", 1000).unwrap().restart_unit(unit);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1720,7 +1272,7 @@ mod zombie_orphan_audit13_tests {
         }
         let dir = std::env::temp_dir().join(format!("release-bed-auto-reap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let unit = "fleet-scope-bed-a13-svc.service";
+        let unit = "fleet-scope-bed-a13--svc.service";
         // Reach the launch boundary, but never run an executable in the red case.
         std::fs::write(dir.join(unit), "[Service]\nExecStart=/dev/null/not-an-executable\n").unwrap();
         let result = StagingBedRunner::new(&dir, "bed-a13", 100).unwrap().restart_unit(unit);
@@ -1741,11 +1293,11 @@ mod zombie_orphan_audit13_tests {
         let unit_sh = dir.join("unit.sh");
         std::fs::write(
             &unit_sh,
-            format!("#!/bin/sh\nsleep 60 &\necho $! > '{}'\nwait\n", grand_file.display()),
+            format!("#!/bin/sh\nsleep 600 &\necho $! > '{}'\nwait\n", grand_file.display()), // outlasts testwait::HANG
         )
         .unwrap();
         std::fs::set_permissions(&unit_sh, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let unit_name = "fleet-scope-bed-a13-svc.service";
+        let unit_name = "fleet-scope-bed-a13--svc.service";
         std::fs::write(
             units_dir.join(unit_name),
             format!("[Service]\nExecStart=/bin/sh {}\n", unit_sh.display()),
@@ -1756,24 +1308,13 @@ mod zombie_orphan_audit13_tests {
         let res = bed.restart_unit(unit_name).unwrap();
         assert!(res.ok, "unit failed to start: {res:?}");
 
-        let until = Instant::now() + Duration::from_secs(2);
-        let grand_pid = loop {
-            if let Some(pid) = std::fs::read_to_string(&grand_file)
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-            {
-                break pid;
-            }
-            assert!(Instant::now() < until, "timed out waiting for grandchild pid file");
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let grand_pid = crate::testwait::until("the grandchild's pid file", || {
+            std::fs::read_to_string(&grand_file).ok()?.trim().parse::<u32>().ok()
+        });
 
         drop(bed);
 
-        let settle = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < settle && !proc_has_exited(proc_state(grand_pid)) {
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        let _ = crate::testwait::seen(|| proc_has_exited(proc_state(grand_pid)));
         let grand_state = proc_state(grand_pid);
         if !proc_has_exited(grand_state) {
             let _ = Command::new("kill").args(["-9", &grand_pid.to_string()]).status();
@@ -1887,7 +1428,7 @@ mod zombie_orphan_audit13_tests {
         .unwrap();
         std::fs::set_permissions(&v1_sh, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let unit_name = "fleet-scope-bed-term-svc.service";
+        let unit_name = "fleet-scope-bed-term--svc.service";
         std::fs::write(
             units_dir.join(unit_name),
             format!("[Service]\nExecStart=/bin/sh {}\n", v1_sh.display()),
@@ -2023,107 +1564,6 @@ mod failopen_hardening_tests {
     }
 
     #[test]
-    fn install_skills_refuses_symlinks_and_dangling_skills_dir() {
-        let tmp = Scratch::new("skills");
-        let settings = UnitsSettings::default();
-
-        // 1. Symlinked skill entry pointing to an outside regular file must be refused, never copied.
-        let outside = tmp.path().join("outside-secret.txt");
-        fs::write(&outside, b"SECRET_PAYLOAD").unwrap();
-        let rel_sym_file = tmp.path().join("rel-sym-file");
-        let skills_a = rel_sym_file.join(&settings.skills_dir_name);
-        fs::create_dir_all(&skills_a).unwrap();
-        symlink(outside, skills_a.join("evil.md")).unwrap();
-        let dest_a = tmp.path().join("dest-a");
-        let res_a = install_skills(&rel_sym_file, &dest_a, &settings);
-        assert!(res_a.is_err(), "install_skills followed symlinked skill file: {res_a:?}");
-        assert!(!dest_a.join("evil.md").exists(), "symlink target must not be written to dest_dir");
-
-        // 2. Dangling symlink inside skills/ must fail closed instead of silently skipping.
-        let rel_dangling_entry = tmp.path().join("rel-dangling-entry");
-        let skills_b = rel_dangling_entry.join(&settings.skills_dir_name);
-        fs::create_dir_all(&skills_b).unwrap();
-        symlink(tmp.path().join("no-such-skill-target"), skills_b.join("dangling.md")).unwrap();
-        let dest_b = tmp.path().join("dest-b");
-        let res_b = install_skills(&rel_dangling_entry, &dest_b, &settings);
-        assert!(res_b.is_err(), "install_skills silently skipped dangling skill symlink: {res_b:?}");
-
-        // 3. Symlinked skills/ directory pointing to an outside directory must be refused.
-        let outside_dir = tmp.path().join("outside-skills-dir");
-        fs::create_dir_all(&outside_dir).unwrap();
-        fs::write(outside_dir.join("injected.md"), b"INJECTED").unwrap();
-        let rel_sym_dir = tmp.path().join("rel-sym-dir");
-        fs::create_dir_all(&rel_sym_dir).unwrap();
-        symlink(outside_dir, rel_sym_dir.join(&settings.skills_dir_name)).unwrap();
-        let dest_c = tmp.path().join("dest-c");
-        let res_c = install_skills(&rel_sym_dir, &dest_c, &settings);
-        assert!(res_c.is_err(), "install_skills followed symlinked skills/ dir: {res_c:?}");
-        assert!(!dest_c.join("injected.md").exists(), "files from symlinked skills/ dir must not be installed");
-
-        // 4. Dangling symlink at skills/ must fail closed instead of returning empty Ok.
-        let rel_dangling_dir = tmp.path().join("rel-dangling-dir");
-        fs::create_dir_all(&rel_dangling_dir).unwrap();
-        symlink(tmp.path().join("no-such-skills-dir"), rel_dangling_dir.join(&settings.skills_dir_name)).unwrap();
-        let dest_d = tmp.path().join("dest-d");
-        let res_d = install_skills(&rel_dangling_dir, &dest_d, &settings);
-        assert!(res_d.is_err(), "install_skills failed open on dangling skills/ symlink: {res_d:?}");
-
-        // 5. Positive controls: absent skills/ returns empty Ok; real skills/ installs regular files and skips subdirs.
-        let rel_empty = tmp.path().join("rel-no-skills");
-        fs::create_dir_all(&rel_empty).unwrap();
-        assert!(install_skills(&rel_empty, &tmp.path().join("dest-empty"), &settings).unwrap().is_empty());
-
-        let rel_ok = tmp.path().join("rel-ok");
-        let skills_ok = rel_ok.join(&settings.skills_dir_name);
-        fs::create_dir_all(skills_ok.join("nested")).unwrap();
-        fs::write(skills_ok.join("good.md"), b"# Good\n").unwrap();
-        let dest_ok = tmp.path().join("dest-ok");
-        let installed = install_skills(&rel_ok, &dest_ok, &settings).unwrap();
-        assert_eq!(installed, vec![dest_ok.join("good.md")]);
-        assert_eq!(fs::read_to_string(dest_ok.join("good.md")).unwrap(), "# Good\n");
-    }
-
-    #[test]
-    fn unit_identity_store_load_refuses_dangling_and_live_symlinks() {
-        let tmp = Scratch::new("identity");
-        let settings = UnitsSettings::default();
-
-        // 1. Dangling symlink at unit-identities.json must fail closed, never return default empty store.
-        let estate_dangling = tmp.path().join("estate-dangling");
-        fs::create_dir_all(&estate_dangling).unwrap();
-        symlink(
-            tmp.path().join("missing-identities.json"),
-            estate_dangling.join(&settings.identity_store_file),
-        )
-        .unwrap();
-        let res_dangling = UnitIdentityStore::load(&estate_dangling, &settings);
-        assert!(
-            res_dangling.is_err(),
-            "UnitIdentityStore::load failed open on dangling symlink: {res_dangling:?}"
-        );
-
-        // 2. Live symlink to a valid JSON file must fail closed.
-        let outside = tmp.path().join("outside-identities.json");
-        fs::write(&outside, b"{\"records\":{}}").unwrap();
-        let estate_live = tmp.path().join("estate-live");
-        fs::create_dir_all(&estate_live).unwrap();
-        symlink(outside, estate_live.join(&settings.identity_store_file)).unwrap();
-        let res_live = UnitIdentityStore::load(&estate_live, &settings);
-        assert!(res_live.is_err(), "UnitIdentityStore::load followed live symlink: {res_live:?}");
-
-        // 3. Directory at unit-identities.json must fail closed.
-        let estate_dir = tmp.path().join("estate-dir");
-        fs::create_dir_all(estate_dir.join(&settings.identity_store_file)).unwrap();
-        let res_dir = UnitIdentityStore::load(&estate_dir, &settings);
-        assert!(res_dir.is_err(), "UnitIdentityStore::load accepted directory: {res_dir:?}");
-
-        // 4. Positive control: absent store file returns default empty store.
-        let estate_absent = tmp.path().join("estate-absent");
-        let loaded = UnitIdentityStore::load(&estate_absent, &settings).unwrap();
-        assert!(loaded.records.is_empty());
-    }
-
-    #[test]
     fn install_release_units_refuses_dangling_symlink_and_dir_manifests_and_duties() {
         let tmp = Scratch::new("manifests");
         let settings = UnitsSettings::default();
@@ -2194,7 +1634,7 @@ mod failopen_hardening_tests {
         // 3. remove_bed_scope_files must not follow a symlinked *.wants directory into an outside folder.
         let outside = tmp.path().join("outside-wants");
         fs::create_dir_all(&outside).unwrap();
-        let victim = outside.join("fleet-scope-bed-fo7-keep.service");
+        let victim = outside.join("fleet-scope-bed-fo7--keep.service");
         fs::write(&victim, b"KEEP").unwrap();
         let udir = tmp.path().join("bed-units");
         fs::create_dir_all(&udir).unwrap();
@@ -2274,91 +1714,6 @@ mod audit14_strict_json_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
-    }
-
-    #[test]
-    fn audit14_unit_identity_store_load_rejects_duplicate_json_keys() {
-        let tmp = Scratch::new("identity-dup");
-        let settings = UnitsSettings::default();
-
-        // Positive control: enrolled + saved store loads cleanly.
-        let clean_estate = tmp.path().join("estate-clean");
-        fs::create_dir_all(&clean_estate).unwrap();
-        let mut store = UnitIdentityStore::default();
-        store.enrol("fleet-front", &[7u8; 32], 1_700_000_000).unwrap();
-        store.save(&clean_estate, &settings).unwrap();
-        let loaded = UnitIdentityStore::load(&clean_estate, &settings).unwrap();
-        assert!(loaded.records.get("fleet-front").is_some_and(|r| r.active));
-
-        let key_a = "11".repeat(32);
-        let key_b = "22".repeat(32);
-        let rec_a = serde_json::to_string(&UnitIdentityRecord {
-            unit: "fleet-front".to_owned(),
-            public_key_hex: key_a,
-            enrolled_at: 1_700_000_000,
-            revoked_at: None,
-            revoke_reason: None,
-            active: true,
-            extra: BTreeMap::new(),
-        })
-        .unwrap();
-        let rec_b = serde_json::to_string(&UnitIdentityRecord {
-            unit: "fleet-front".to_owned(),
-            public_key_hex: key_b,
-            enrolled_at: 1_700_000_001,
-            revoked_at: None,
-            revoke_reason: None,
-            active: true,
-            extra: BTreeMap::new(),
-        })
-        .unwrap();
-
-        // Case A: duplicate `active` field (`false` shadowed by `true`) silently un-revoking a unit.
-        let estate_active = tmp.path().join("estate-dup-active");
-        fs::create_dir_all(&estate_active).unwrap();
-        assert!(rec_a.contains("\"active\":true"));
-        let dup_active_rec = rec_a.replacen("\"active\":true", "\"active\":false,\"active\":true", 1);
-        let dup_active_doc = ["{\"records\":{\"fleet-front\":", &dup_active_rec, "}}"].concat();
-        fs::write(estate_active.join(&settings.identity_store_file), dup_active_doc).unwrap();
-        let res_active = UnitIdentityStore::load(&estate_active, &settings);
-        assert!(
-            res_active.is_err(),
-            "UnitIdentityStore::load must reject duplicate `active` key, got {res_active:?}"
-        );
-
-        // Case B: duplicate unit entry in `records` map swapping `public_key_hex`.
-        let estate_unit = tmp.path().join("estate-dup-unit");
-        fs::create_dir_all(&estate_unit).unwrap();
-        let dup_unit_doc = [
-            "{\"records\":{\"fleet-front\":",
-            &rec_a,
-            ",\"fleet-front\":",
-            &rec_b,
-            "}}",
-        ]
-        .concat();
-        fs::write(estate_unit.join(&settings.identity_store_file), dup_unit_doc).unwrap();
-        let res_unit = UnitIdentityStore::load(&estate_unit, &settings);
-        assert!(
-            res_unit.is_err(),
-            "UnitIdentityStore::load must reject duplicate unit key in `records`, got {res_unit:?}"
-        );
-
-        // Case C: top-level duplicate `records` key.
-        let estate_top = tmp.path().join("estate-dup-top");
-        fs::create_dir_all(&estate_top).unwrap();
-        let dup_top_doc = [
-            "{\"records\":{},\"records\":{\"fleet-front\":",
-            &rec_a,
-            "}}",
-        ]
-        .concat();
-        fs::write(estate_top.join(&settings.identity_store_file), dup_top_doc).unwrap();
-        let res_top = UnitIdentityStore::load(&estate_top, &settings);
-        assert!(
-            res_top.is_err(),
-            "UnitIdentityStore::load must reject top-level duplicate `records` key, got {res_top:?}"
-        );
     }
 
     #[test]

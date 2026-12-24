@@ -8,14 +8,14 @@ pub use crate::backing::{read_face_book as faces, Faces};
 use crate::backing::{read_cached_bounded_bytes, ReadError};
 pub(crate) use crate::seat_carry::{eval_carry, CarrySnapshot};
 use fleetd_seats::lifecycle::parse_ts_epoch;
-use fleetd_seats::record::{archive_mark, archive_read, valid_name};
+use fleetd_seats::record::{archive_mark, archive_read, judge_names, valid_name, NameRow, CANONICAL, KEPT};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The nine traits, in the order a row draws them.
+/// The eleven traits, in the order a row draws them.
 pub const TRAITS: [&str; 11] = ["hooks", "rules", "skills", "mcps", "carry", "project", "face", "name", "cred_home", "waiter", "harness"];
 
 /// The writer the end-date archive names in the book (by and role).
@@ -72,6 +72,26 @@ pub(crate) fn badge(color: &str, detail: impl Into<String>) -> Value {
     json!({"color": color, "detail": detail.into()})
 }
 
+/// A yellow badge that states a fact nobody is to act on (a name waiting for the owner's word, a program with no hooks):
+/// the dots pass (fleetd_seats::seatdots) neither remedies nor pages it.
+pub(crate) fn badge_standing(detail: impl Into<String>) -> Value {
+    json!({"color": "yellow", "detail": detail.into(), "standing": true})
+}
+
+/// Every seat's state and dots off the seats page, as the dots pass reads them (fleetd_seats::seatdots): the page's own
+/// evaluator, so the pass and the page never answer differently.
+pub fn dots_of(page: &crate::backing::PageData) -> Result<Vec<fleetd_seats::seatdots::SeatDots>, String> {
+    let Some(records) = page.facts.get("records").and_then(Value::as_array).filter(|_| page.state == "ok") else {
+        let why = page.sources.iter().find_map(|s| s.why.as_deref()).filter(|w| !w.is_empty()).unwrap_or("no records");
+        return Err(format!("the seat cards did not read: {why}"));
+    };
+    Ok(records.iter().filter_map(|row| Some(fleetd_seats::seatdots::SeatDots {
+        seat: row.get("seat")?.as_str()?.to_owned(),
+        state: row.get("state")?.as_str()?.to_owned(),
+        dots: row.get("traits")?.as_object()?.clone(),
+    })).collect())
+}
+
 pub(crate) fn non_empty_len(val: Option<&Value>) -> Option<usize> {
     match val {
         Some(Value::Object(m)) if !m.is_empty() => Some(m.len()),
@@ -110,8 +130,9 @@ pub(crate) fn traits_cached(
     let pi_cfg = if str_opt(rec, "config_home").is_none() { fleetd_seats::recipe::pi_config_dir(rec) } else { None };
     let config_home = str_opt(rec, "config_home").or(pi_cfg.as_deref());
     let opencode = crate::seat_culture::OpenCodeHome::of(rec, config_home, seat, global_dir);
-    // OpenCode's login is never in its config home.
-    let vendor_cred = if str_opt(rec, "cred_home").is_none() && (config_home.is_none() || opencode.is_some()) {
+    // OpenCode's login and Devin's are never in their config home.
+    let elsewhere = opencode.is_some() || crate::seat_culture::vendor_cli_word(rec) == Some("devin");
+    let vendor_cred = if str_opt(rec, "cred_home").is_none() && (config_home.is_none() || elsewhere) {
         crate::seat_culture::vendor_cred_home(rec, culture, opencode.as_ref())
     } else { None };
     let cred_home = str_opt(rec, "cred_home").or(vendor_cred.as_deref().and_then(Path::to_str)).or(config_home);
@@ -130,6 +151,8 @@ pub(crate) fn traits_cached(
     };
     let carry_ref = carry_snap.or(local_carry.as_ref()).expect("carry snapshot");
     let effective_state = state.or_else(|| str_opt(rec, "state")).or_else(|| str_opt(rec, "status")).unwrap_or("");
+    // The badge asks the state this row states, never a mirror the record carries beside it: an empty state is no state.
+    let stated_state = (!effective_state.is_empty()).then_some(effective_state);
     json!({
         "hooks": crate::seat_culture::eval_hooks(rec, config_home, &settings, max_bytes, culture, opencode.as_ref()),
         "rules": eval_rules((seat, rec), config_home, worktree, max_bytes, culture, opencode.as_ref()),
@@ -138,9 +161,12 @@ pub(crate) fn traits_cached(
         "carry": eval_carry(seat, rec, effective_state, carry_ref, max_bytes),
         "project": eval_project(project, worktree),
         "face": eval_face(seat, rec, faces),
-        "name": eval_name(seat, project),
+        "name": match culture.names.as_ref().and_then(|names| names.get(seat)) {
+            Some(row) => eval_name(row),
+            None => judge_names(global_dir, [(seat, Ok(Some(rec)))]).first().map_or_else(|| badge("yellow", "not judged"), eval_name),
+        },
         "cred_home": eval_cred_home(cred_home, login_store),
-        "waiter": crate::seat_culture::eval_waiter(waiter),
+        "waiter": crate::seat_culture::eval_waiter(waiter, rec, stated_state),
     })
 }
 
@@ -224,8 +250,11 @@ fn eval_rules(
 fn eval_project(project: Option<&str>, worktree: Option<&str>) -> Value {
     let Some(proj) = project else { return badge("red", "no project assigned") };
     match worktree {
-        Some(wt) => match fs::symlink_metadata(wt) {
-            Ok(m) if m.is_dir() => badge("green", format!("{proj} (worktree present)")),
+        // A checkout may be a symlink to its real folder, so the link is followed; a link to nothing is missing.
+        Some(wt) => match (fs::metadata(wt), fs::read_link(wt)) {
+            (Ok(m), Ok(to)) if m.is_dir() => badge("green", format!("{proj} (worktree present, a link to {})", to.display())),
+            (Ok(m), Err(_)) if m.is_dir() => badge("green", format!("{proj} (worktree present)")),
+            (_, Ok(to)) => badge("red", format!("{proj}: worktree missing ({wt}, a link to {})", to.display())),
             _ => badge("red", format!("{proj}: worktree missing ({wt})")),
         },
         None => badge("green", proj),
@@ -249,15 +278,13 @@ fn eval_face(seat: &str, rec: &Map<String, Value>, faces: &Faces) -> Value {
     }
 }
 
-fn eval_name(seat: &str, project: Option<&str>) -> Value {
-    if !valid_name(seat) {
-        return badge("red", format!("invalid seat name: {seat:?}"));
+/// The name badge, by the one judge `fleet seat names --check` answers from (fleetd_seats::record::judge_names). A name off the
+/// pattern is said, not acted on: nothing renames a seat without the owner's word.
+fn eval_name(row: &NameRow) -> Value {
+    if !valid_name(&row.seat) {
+        return badge("red", format!("invalid seat name: {:?}", row.seat));
     }
-    match project {
-        Some(p) if seat == p || seat.starts_with(&format!("{p}-")) => badge("green", format!("canonical {p}-* name")),
-        Some(p) => badge("yellow", format!("name lacks {p}- prefix")),
-        None => badge("yellow", "valid name, no project prefix"),
-    }
+    if matches!(row.class, CANONICAL | KEPT) { badge("green", row.said()) } else { badge_standing(row.said()) }
 }
 
 /// The cred home is a real directory (or a symlink resolving to one) holding a settings or
@@ -281,7 +308,7 @@ fn eval_cred_home(cred_home: Option<&str>, login_store: Option<&str>) -> Value {
     } else { meta.is_dir() };
     if !is_dir { return badge("red", "cred_home is not a directory"); }
     let mut err_seen: Option<String> = None;
-    for fname in ["settings.json", ".credentials.json", "auth.json", "key.json", "oauth_creds.json"] {
+    for fname in ["settings.json", ".credentials.json", "auth.json", "key.json", "oauth_creds.json", "credentials.toml"] {
         match regular_file_present(&dir.join(fname)) {
             Ok(true) => return badge("green", format!("cred_home verified ({fname})")),
             Ok(false) => {}
@@ -292,7 +319,7 @@ fn eval_cred_home(cred_home: Option<&str>, login_store: Option<&str>) -> Value {
     if let Some((_, Err(why))) = &store { err_seen = Some(why.clone()); }
     match (err_seen, store) {
         (Some(why), _) => badge("red", format!("cred_home file not a regular file: {why}")),
-        (None, Some((f, Ok(true)))) => badge("yellow", format!("login store present ({f}); a stat cannot show a login is in it")),
+        (None, Some((f, Ok(true)))) => badge_standing(format!("login store present ({f}); a stat cannot show a login is in it")),
         (None, Some((f, _))) => badge("red", format!("login missing: no {f} in {home}")),
         (None, None) => badge("yellow", "cred_home exists, no credential/settings file yet"),
     }
@@ -411,6 +438,21 @@ mod tests {
         let claude = eval_rules(("a", &rec("claude-proxy", "claude")), Some(home), None, 1 << 20, &Culture::default(), None);
         assert_eq!(claude["detail"], json!("CLAUDE.md present"), "other harnesses keep their order: {claude}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A checkout may be a symlink to its real folder: it is present.
+    #[test]
+    fn a_symlinked_worktree_reads_present() {
+        let dir = tmp("worktree-link");
+        let (real, link, dead) = (dir.join("real"), dir.join("link"), dir.join("dead"));
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone"), &dead).unwrap();
+        let read = |p: &Path| eval_project(Some("p"), p.to_str());
+        assert_eq!(read(&link)["color"], json!("green"), "{}", read(&link));
+        assert_eq!(read(&real)["color"], json!("green"));
+        assert_eq!(read(&dead)["color"], json!("red"), "{}", read(&dead));
         let _ = fs::remove_dir_all(&dir);
     }
 

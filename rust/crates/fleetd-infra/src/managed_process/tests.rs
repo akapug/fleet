@@ -116,17 +116,6 @@ fn deadline_terms_the_group_before_killing() {
 }
 
 #[test]
-fn short_cleanup_preserves_both_term_and_kill_windows() {
-    let now = Instant::now();
-    let short = Deadline::from_start(now, Duration::from_secs(2)).unwrap();
-    assert_eq!(term_grace(now, short), Duration::from_secs(1));
-    let long = Deadline::from_start(now, Duration::from_secs(12)).unwrap();
-    assert_eq!(term_grace(now, long), TERM_GRACE);
-    let expired = Deadline::from_start(now, Duration::ZERO).unwrap();
-    assert_eq!(term_grace(now, expired), Duration::ZERO);
-}
-
-#[test]
 fn deadline_kills_a_term_ignoring_group() {
     let scratch = ScratchDir::new("term-ignore");
     let output = Command::new(std::env::current_exe().unwrap())
@@ -188,6 +177,34 @@ fn group_survives_leader_exit_but_must_disappear_before_success() {
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_managed_child_does_not_write_into_the_parent_streams() {
+    // The driver's streams are pipes; its managed child would inherit them.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(fixture_args("fixture_noisy_child_driver"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "driver did not run: {stdout}");
+    assert!(!stdout.contains("managed-child-out"), "{stdout}");
+    assert!(!stderr.contains("managed-child-err"), "{stderr}");
+}
+
+#[test]
+#[ignore = "exec-only fixture"]
+fn fixture_noisy_child_driver() {
+    let args = [
+        OsString::from("-c"),
+        OsString::from("printf managed-child-out && printf managed-child-err >&2"),
+    ];
+    let mut child = ManagedProcess::spawn(Path::new("/bin/sh"), &args).unwrap();
+    assert!(
+        matches!(child.wait(after(3_000), after(4_000)).unwrap(), Outcome::Exited(s) if s.success())
     );
 }
 

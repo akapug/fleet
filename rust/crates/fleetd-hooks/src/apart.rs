@@ -584,7 +584,7 @@ fn spawn_worker(
             let _ = tid_tx.send(clock.thread_id());
             while let Ok(job) = jobs.recv() {
                 if let Down::Run(job) = job {
-                    if !run_on_worker(&*engine, &*clock, &progress_w, &cancel_w, &jobs, &out, *job) {
+                    if !fleetd_infra::dutyio::fold("rulehost-world", || run_on_worker(&*engine, &*clock, &progress_w, &cancel_w, &jobs, &out, *job)) {
                         return;
                     }
                 }
@@ -1170,14 +1170,6 @@ impl ApartEngine {
         )
     }
 
-    pub fn with_tracker(
-        engine: Arc<dyn Engine>,
-        limits: ApartLimits,
-        tracker: Arc<ApartTracker>,
-    ) -> Self {
-        Self::with_pool(engine, limits, tracker, DEFAULT_POOL_SIZE)
-    }
-
     pub fn with_pool(
         engine: Arc<dyn Engine>,
         limits: ApartLimits,
@@ -1234,6 +1226,10 @@ impl Engine for ApartEngine {
 
     fn compile(&self, file: &str, source: &str) -> Result<Compiled, String> {
         self.engine.compile(file, source)
+    }
+
+    fn compile_at_start(&self, file: &str, source: &str) -> Result<Compiled, String> {
+        self.engine.compile_at_start(file, source)
     }
 
     /// One rule with the caller's facts: a chain of one, every fact asked of the caller's thread.

@@ -20,6 +20,7 @@ pub mod saiddone;
 pub mod seat;
 pub mod state_claim;
 mod unlanded;
+mod workplace;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read as _;
@@ -137,35 +138,9 @@ impl Scalars {
         }
     }
 
-    /// True for a `PreToolUse` shell call (or unnamed tool) whose command is blank.
-    pub fn blank_shell_call(&self) -> bool {
-        let shell = matches!(&self.tool, Value::Null)
-            || matches!(self.tool.as_str(), Some("Bash" | "Monitor"));
-        self.event_name() == "PreToolUse"
-            && shell
-            && self
-                .command
-                .as_deref()
-                .unwrap_or("")
-                .chars()
-                .all(is_py_space)
-    }
-
     /// Character (code-point) count of `command`, or `None` when absent.
     pub fn command_chars(&self) -> Option<usize> {
         self.command.as_deref().map(|c| c.chars().count())
-    }
-
-    pub fn event_name(&self) -> &str {
-        self.event.as_str().unwrap_or("")
-    }
-
-    pub fn event_tool(&self) -> String {
-        format!(
-            "{}:{}",
-            self.event_name(),
-            self.tool.as_str().unwrap_or("None")
-        )
     }
 
     /// Every scalar except `command` (passed separately to `prelude.js` `scalars(header, command)`).
@@ -207,26 +182,26 @@ impl Default for FactCaps {
             ("git.checked_out_ref", 4 << 10), ("git.clean_ff", 4 << 10), ("public.known", 256 << 10), ("shared.top", 4 << 10), ("shared.opted_in", 1 << 10),
             ("git.ignored", 1 << 10), ("claims.state", 1 << 20), ("git.rev_parse", 4 << 10), ("git.published_tips", 256 << 10),
             ("git.other_remote_tips", 256 << 10), ("git.scan_commits", 64 << 10), ("git.path_log", 64 << 10), ("stop.context", 256 << 10), ("chat.inbox", 64 << 10),
-            ("chat.beacon", 16 << 10), ("stop.held", 4 << 10), ("stop.away", 16 << 10), ("stop.reply", 16 << 10),
-            ("stop.reply_data", 256 << 10), ("stop.sensor", 16 << 10), ("stop.paused", 16 << 10), ("seat.of", 1 << 10),
+            ("chat.beacon", 16 << 10),
+            ("stop.reply_data", 256 << 10), ("seat.of", 1 << 10),
             ("seat.chat_name", 1 << 10), ("seat.chat_session", 1 << 10), ("sessionstart.answer", 8 << 10), ("compaction.carry", 64 << 10),
             ("directives.scope_note", 4 << 10), ("directives.prompt_lines", 16 << 10), ("ownerask.prompt_lines", 4 << 10),
             ("interrupts.take", 32 << 10), ("lane.rows", 64 << 10), ("lane.dirty", 16 << 10), ("hosts.sends", 16 << 10),
-            ("store.gloss", 8 << 10), ("lane.land", 8 << 10), ("state.session", 32 << 10), ("owedasks.due", 256 << 10),
+            ("store.gloss", 8 << 10), ("state.session", 32 << 10), ("owedasks.due", 256 << 10),
             ("owedasks.reviews", 256 << 10), ("owedasks.invites", 256 << 10), ("chatdelivery.entry", 16 << 10), ("chatdelivery.heads", 1 << 10),
             ("chatdelivery.rest", 1 << 10), ("saecho.pending", 1 << 10), ("door.store_routes", 64 << 10), ("door.store_entries", 64 << 10),
             ("door.said", 4 << 10), ("door.unread_routes", 4 << 10), ("door.sensor_admit", 4 << 10), ("fab.node", 1 << 10),
             ("subagents.resumes", 1 << 10), ("subagents.live", 8 << 10), ("subagent_cap.qualification", 16 << 10), ("subagent_cap.limit", 4 << 10),
             ("familylanes.share", 4 << 10), ("friction.bypass_prefix", 1 << 10), ("friction.passes", 4 << 10), ("clock.owner_tomorrow", 1 << 10), ("clock.time", 64),
-            ("saiddone.turn", 8 << 20), ("saiddone.state", 1 << 20), ("planpace.pace", 16 << 10), ("proxy.qualified_width_bound", 64),
+            ("saiddone.turn", 8 << 20), ("saiddone.state", 1 << 20), ("saiddone.clock_due_at", 64), ("planpace.pace", 16 << 10), ("proxy.qualified_width_bound", 64),
             ("planpace.reading", 256 << 10), ("planpace.line", 8 << 10), ("planpace.summary", 16 << 10), ("planpace.tokens", 8 << 10),
             ("planpace.error_pressure", 1 << 10), ("transcript.inside", 1 << 10), ("transcript.model", 4 << 10), ("pkill.matches_empty", 1 << 10), ("pkill.euid", 64),
-            ("pkill.reach", 64), ("ownerwords.find", 16 << 10), ("ownerwords.nearest", 16 << 10), ("quote.key", 64),
+            ("pkill.reach", 64), ("ownerwords.find", 16 << 10), ("ownerwords.nearest", 16 << 10), ("ownerwords.asked", 16 << 10), ("ownerwords.names", 4 << 10), ("quote.key", 64),
             ("angles.named", 1 << 10), ("pane.tables", 16 << 10), ("pane.target", 4 << 20), ("pane.agent", 1 << 10),
             ("pane.composer", 64 << 10), ("pane.present", 4 << 10), ("pane.custody", 64), ("caller.cwd", 4 << 10), ("caller.lineage", 1 << 10), ("disk.held", 4 << 10), ("git.lock_held", 1 << 10),
             ("skill.automatic", 64), ("beacon.stopped", 16 << 10), ("beacon.wake_state", 16 << 10),
             ("hubcost.unit_main_pids", 16 << 10), ("hubcost.release_daemons", 4 << 10), ("hubcost.script_spawns", 4 << 20), ("hubcost.over_bar", 4 << 10),
-            ("shell.python", 4 << 20),
+            ("shell.python", 4 << 20), ("width.room", 1 << 10),
         ];
         Self {
             default_json_bytes: 64 << 10,
@@ -294,6 +269,8 @@ pub struct LiveFactContext {
     pub(crate) beacon_stopped_cache: std::sync::Mutex<Option<(String, Value)>>,
     /// Per-call memo of `live_waiter` so `chat.inbox` and `chat.beacon` inside one Stop share one `/proc` walk.
     pub(crate) waiter_cache: std::sync::Mutex<HashMap<WaiterMemoKey, WaiterMemoVal>>,
+    /// The credit `git.scan_commits` read in this call, which a later scan that cannot run answers with.
+    pub(crate) credit_read: git_attribution::CreditRead,
     shell_cache: OnceLock<Result<ShellRead, String>>,
 }
 
@@ -338,6 +315,7 @@ impl LiveFactContext {
             reserve_root: None,
             beacon_stopped_cache: std::sync::Mutex::new(None),
             waiter_cache: std::sync::Mutex::new(HashMap::new()),
+            credit_read: git_attribution::CreditRead::default(),
             shell_cache: OnceLock::new(),
         }
     }
@@ -417,7 +395,7 @@ impl LiveFactContext {
     pub fn shell_read(&self) -> Result<&ShellRead, String> {
         let res = self.shell_cache.get_or_init(|| {
             let text = self.scalars.command.as_deref().unwrap_or("");
-            let known: BTreeMap<String, String> = ["HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"]
+            let known: BTreeMap<String, String> = ["HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "CDPATH"]
                 .into_iter()
                 .filter_map(|key| {
                     self.environ
@@ -469,14 +447,14 @@ impl LiveFactContext {
 }
 
 pub fn hooks_catalog() -> &'static fleetd_store::settings_catalog::SettingsCatalog {
-    use fleetd_store::settings::catalog::{SHIPPED_FAB_JSON, SHIPPED_FLEET_JSON};
+    use fleetd_store::settings::catalog::{shipped_fab_json, shipped_fleet_json};
     use fleetd_store::settings_catalog::SettingsCatalog;
     static CATALOG: OnceLock<SettingsCatalog> = OnceLock::new();
     CATALOG.get_or_init(|| {
         let mut catalog = SettingsCatalog::new();
-        catalog.load_json_str("shipped_fleet.json", SHIPPED_FLEET_JSON).expect("the shipped Fleet catalog loads whole");
-        let fleet: Value = serde_json::from_str(SHIPPED_FLEET_JSON).expect("the shipped Fleet catalog is JSON");
-        let fab: Value = serde_json::from_str(SHIPPED_FAB_JSON).expect("the shipped fab catalog is JSON");
+        let fleet = fleetd_infra::json::compiled_in(shipped_fleet_json());
+        let fab = fleetd_infra::json::compiled_in(shipped_fab_json());
+        catalog.load_doc("shipped_fleet.json", fleet).expect("the shipped Fleet catalog loads whole");
         let crossed: serde_json::Map<String, Value> = fleet
             .get("cross_read")
             .and_then(Value::as_array)
@@ -487,7 +465,7 @@ pub fn hooks_catalog() -> &'static fleetd_store::settings_catalog::SettingsCatal
             .filter_map(|key| Some((key.to_string(), fab.get("keys")?.get(key)?.clone())))
             .collect();
         catalog
-            .load_json_str("shipped_fab.json cross_read", &serde_json::json!({ "keys": crossed }).to_string())
+            .load_doc("shipped_fab.json cross_read", &serde_json::json!({ "keys": crossed }))
             .expect("the fab catalog's cross_read keys load");
         catalog
     })
@@ -528,11 +506,7 @@ pub fn load_effective_settings_resolved_in_release(
     load_effective_settings_resolved_at(global_dir, release_root, settings_now())
 }
 
-fn settings_now() -> f64 {
-    UtcTimestamp::now()
-        .map(UtcTimestamp::as_unix_f64)
-        .unwrap_or(0.0)
-}
+use fleetd_infra::time::now_epoch as settings_now;
 
 fn load_effective_settings_resolved_at(
     global_dir: &std::path::Path,
@@ -556,7 +530,7 @@ fn load_effective_settings_resolved_at(
         }
     }
     let engine = SettingsEngine::new(global_dir, catalog).with_release_root(release_root);
-    engine.effective_with_unread(None, now, &fleetd_tasks::work::prior_art::SETTING_KEYS)
+    engine.effective(None, now)
 }
 
 /// The value-only view of [`load_effective_settings_resolved_at`]: the map every pre-layer reader used.
@@ -704,26 +678,9 @@ impl LiveSettings {
 
 #[cfg(test)]
 mod heap_test {
+    use crate::census_row::{of, within};
     use fleetd_infra::heap::{Reading, Skip};
     use std::time::Duration;
-
-    pub(super) fn cache_reading(owner: &str) -> Reading {
-        sample(owner, fleetd_infra::heap::registered, Duration::from_secs(1))
-    }
-
-    // Parallel tests share these caches. A nonblocking census that lost the lock
-    // reports unknown, not an empty cache. Never retry a measured zero.
-    fn sample(owner: &str, mut census: impl FnMut() -> Vec<Reading>, timeout: Duration) -> Reading {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let row = census().into_iter().find(|r| r.owner == owner)
-                .unwrap_or_else(|| panic!("missing heap reading {owner}"));
-            if row.skipped.as_deref() != Some(Skip::Busy.said()) || std::time::Instant::now() >= deadline {
-                return row;
-            }
-            std::thread::yield_now();
-        }
-    }
 
     #[test]
     fn cache_census_retries_only_transient_lock_contention() {
@@ -731,22 +688,22 @@ mod heap_test {
         let mut held = Some(cache.lock().unwrap());
         let read = || Reading::new("fixture", "cache", "test").read(&cache, |r, n| r.entries(*n));
         let mut calls = 0;
-        let got = sample("fixture", || {
+        let got = of("fixture", || {
             calls += 1;
             let row = read();
             drop(held.take());
             vec![row]
-        }, Duration::from_secs(1));
+        });
         assert_eq!(got.entries, 1, "{got:?}");
         assert_eq!(calls, 2);
 
         let _held = cache.lock().unwrap();
-        let stuck = sample("fixture", || vec![read()], Duration::ZERO);
+        let stuck = within(Duration::ZERO, "fixture", || vec![read()]);
         assert_eq!(stuck.skipped.as_deref(), Some(Skip::Busy.said()));
         for row in [Reading::default(), Reading::default().skipped(Skip::OverBudget)] {
             let expected = row.skipped.clone();
             let mut once = Some(row);
-            let got = sample("", || vec![once.take().expect("must not retry")], Duration::from_secs(1));
+            let got = of("", || vec![once.take().expect("must not retry")]);
             assert_eq!(got.skipped, expected);
             assert_eq!(got.entries, 0);
         }
@@ -889,9 +846,12 @@ mod live_settings_tests {
     }
 }
 
-/// Read and decode a JSON file if it exists; returns `Ok(None)` on ENOENT.
+/// Read and decode a JSON file if it exists; returns `Ok(None)` on ENOENT. The bytes come through the resident
+/// stat-keyed [`fleetd_infra::filecache`] (the gate-2 read-rate cure): an unchanged settled state file's repeat fact
+/// reads move 0 bytes, a moved stamp re-reads. `u64::MAX` keeps `read_regular`'s unbounded read — a file past the
+/// cache's item bound still answers, it is simply never held.
 pub(crate) fn read_json_opt(path: &std::path::Path) -> Result<Option<Value>, String> {
-    let bytes = match fleetd_infra::fs::read_regular(path) {
+    let bytes = match fleetd_infra::filecache::read_bounded(path, u64::MAX) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -936,30 +896,11 @@ pub(crate) type LiveReader = fn(&LiveFactContext, &Value) -> Result<Value, Strin
 /// same name, so a host the composition did not wire still answers.
 pub type ExternalFact = Arc<dyn Fn(&Value, &Value) -> Result<Value, String> + Send + Sync>;
 
-/// `door.scope`: the door index's scope snapshot from the warm door store, when the call's context carries one.
-static OWN_READERS: &[(&str, LiveReader)] = &[("door.scope", read_door_scope)];
-
-fn read_door_scope(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    let store = ctx.door_store.as_ref().ok_or_else(|| "not_moved:door-store-cold".to_string())?;
-    let scope = args.as_str().unwrap_or("default");
-    let scope_dir = ctx.state_root.join(".state").join("rulehost").join("door-index").join(scope);
-    match store.read_scope(&scope_dir, true) {
-        crate::door_store::ScopeRead::Ok(snap) => Ok(serde_json::json!({
-            "generation": snap.generation,
-            "scopes_generation": snap.scopes_generation,
-            "routes": snap.routes,
-            "edit_routes": snap.edit_routes,
-            "buckets": snap.buckets,
-        })),
-        crate::door_store::ScopeRead::Cold => Err("not_moved:door-store-cold".to_string()),
-    }
-}
-
 fn live_reader(name: &str) -> Option<LiveReader> {
     static TABLE: OnceLock<HashMap<&'static str, LiveReader>> = OnceLock::new();
     TABLE
         .get_or_init(|| {
-            [git::READERS, seat::READERS, lane_stop::READERS, lane_spawn::READERS, file_write::READERS, capacity_hubcost::READERS, state_claim::READERS, memory::READERS, ownerwords::READERS, unlanded::READERS, OWN_READERS]
+            [git::READERS, seat::READERS, lane_stop::READERS, lane_spawn::READERS, file_write::READERS, capacity_hubcost::READERS, state_claim::READERS, memory::READERS, ownerwords::READERS, unlanded::READERS, workplace::READERS]
                 .into_iter()
                 .flatten()
                 .copied()
@@ -991,6 +932,15 @@ pub(crate) struct FactBase {
     pub(crate) git_bin: Option<PathBuf>,
 }
 
+/// The payload another duty's fact is handed: the call's own, and the seat it speaks for (`_fleet_seat`), whose lanes the
+/// census counts past the calling session's.
+pub(crate) fn external_payload(mut payload: Object, seat: Option<&str>) -> Value {
+    if let Some(seat) = seat {
+        payload.insert("_fleet_seat".into(), Value::String(seat.to_owned()));
+    }
+    Value::Object(payload)
+}
+
 impl FactBase {
     /// The fact host of one hook call, made once per call and read by every rule and settle pack it runs.
     pub(crate) fn host_for(&self, call: &crate::Call) -> CallFactHost {
@@ -998,7 +948,7 @@ impl FactBase {
             self.global_dir.clone(),
             self.state_root.clone(),
             Scalars::of_call(call),
-            call.payload().clone(),
+            call.rule_payload(),
             call.peer_environ().unwrap_or(&self.environ).clone(),
             self.settings.current(),
             Arc::clone(&self.caps),
@@ -1026,7 +976,7 @@ impl FactBase {
             let cap_fact = matches!(name.as_str(), "subagent_cap.qualification" | "subagent_cap.limit" | "familylanes.share")
                 .then(|| name.clone());
             host.register_reader(name.as_str(), Box::new(move |args: &Value| {
-                let out = read(args, &Value::Object(ctx.payload.clone()))?;
+                let out = read(args, &external_payload(ctx.payload.clone(), ctx.scalars.seat.as_deref()))?;
                 if let Some(fact) = &cap_fact {
                     let now = fleetd_infra::time::UtcTimestamp::now().map(fleetd_infra::time::UtcTimestamp::as_unix_f64).unwrap_or(0.0);
                     capacity_hubcost::record_cap_fact(&ctx.global_dir, &ctx.settings, fact, args, &out, now);
@@ -1125,11 +1075,22 @@ impl CallFactHost {
         self.read(name, args).map_err(AskError::Unresolved)
     }
 
+    /// The trees this call's `hubcost.tree` reads named; None when it asked none.
+    fn trees_asked(&self) -> Option<Vec<String>> {
+        let asked = || self.log.iter().filter(|e| e.name == "hubcost.tree");
+        asked().next()?;
+        Some(asked().filter_map(|e| e.result.as_ref().ok()?.get("repo")?.as_str().map(str::to_owned)).collect())
+    }
+
     fn read_uncached(&self, name: &str, args: &Value) -> Result<Value, String> {
         if let Some(reader) = self.custom.get(name) {
             return reader(args);
         }
         if let Some(read) = live_reader(name).filter(|_| self.live) {
+            if name == "hubcost.book_entries" {
+                let trees = self.trees_asked();
+                return capacity_hubcost::book_entries_of(&self.ctx, args, trees.as_deref());
+            }
             return read(&self.ctx, args);
         }
         let ctx = &*self.ctx;
@@ -1150,6 +1111,7 @@ impl CallFactHost {
                 let key = args
                     .as_str()
                     .ok_or_else(|| "env fact wants a string key".to_string())?;
+                crate::peerenv::asked(key, ctx.caller_pid);
                 Ok(ctx
                     .environ
                     .get(key)
@@ -1187,6 +1149,10 @@ impl CallFactHost {
                 let mut env = BTreeMap::new();
                 if let Some(home) = obj.get("home").and_then(Value::as_str) {
                     env.insert("HOME".to_string(), home.to_string());
+                }
+                // Not the body's to expand, only a sign that its relative cds may land elsewhere.
+                if let Some(cdpath) = ctx.environ.get("CDPATH") {
+                    env.insert("CDPATH".to_string(), cdpath.clone());
                 }
                 let parsed = shellread::read_with_config(text, cwd, &env, ctx.caps.shell_read)
                     .map_err(|over| over.to_string())?;
@@ -1235,6 +1201,32 @@ impl CallFactHost {
     }
 }
 
+/// A fact whose answers passed their byte cap since this process started. The rule that asked got no answer, so its guard
+/// judged nothing on those calls.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverCap {
+    pub fact: String,
+    pub times: u64,
+    pub last_bytes: usize,
+    pub cap: usize,
+    pub last_at: f64,
+}
+
+/// Keyed by fact name, of which the rules declare a fixed set.
+static OVER_CAP: Mutex<BTreeMap<String, OverCap>> = Mutex::new(BTreeMap::new());
+
+fn note_over_cap(fact: &str, bytes: usize, cap: usize, at: f64) {
+    let mut held = OVER_CAP.lock().unwrap_or_else(|e| e.into_inner());
+    let row = held.entry(fact.to_owned())
+        .or_insert_with(|| OverCap { fact: fact.to_owned(), times: 0, last_bytes: 0, cap, last_at: at });
+    (row.times, row.last_bytes, row.cap, row.last_at) = (row.times + 1, bytes, cap, at);
+}
+
+/// Every fact that passed its cap since this process started: the stack look's `guard facts over their cap` item.
+pub fn over_cap() -> Vec<OverCap> {
+    OVER_CAP.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
+}
+
 impl FactHost for CallFactHost {
     fn read(&mut self, name: &str, args: &Json) -> Result<Json, String> {
         let key_args = serde_json::to_string(args)
@@ -1251,6 +1243,7 @@ impl FactHost for CallFactHost {
                 if name == "path.read" {
                     return Ok(serde_json::json!({ "error": "too_large" }));
                 }
+                note_over_cap(name, encoded_len, cap, self.ctx.now_epoch);
                 return Err(format!(
                     "fact {name}: answer ({encoded_len} bytes) exceeds cap ({cap})",
                 ));
@@ -1702,10 +1695,12 @@ fn script_cache_entries(settings: &BTreeMap<String, Value>) -> usize {
         .unwrap_or(DEFAULT_SCRIPT_CACHE_ENTRIES)
 }
 
-/// `path.read`: a bare path reads strict UTF-8 (`{text}`, or `{error: "decode"}`), as `open(path, encoding="utf-8")`;
-/// `{path, lossy: true}` reads the bytes and decodes them as Python's `data.decode("utf-8", "replace")` does (each
-/// maximal invalid subpart one U+FFFD, `String::from_utf8_lossy`), answering `{text, bytes}` with the raw byte length,
-/// backed by the resident-wide stat-keyed script text cache bounded by `hub_cost.script_cache_entries`.
+/// `path.read`: a bare path reads strict UTF-8 (`{text}`, or `{error: "decode"}`), as `open(path, encoding="utf-8")`,
+/// its bytes held by the resident stat-keyed [`fleetd_infra::filecache`] so an unchanged settled file's repeat reads
+/// across calls and rungs move 0 bytes; `{path, lossy: true}` reads the bytes and decodes them as Python's
+/// `data.decode("utf-8", "replace")` does (each maximal invalid subpart one U+FFFD, `String::from_utf8_lossy`),
+/// answering `{text, bytes}` with the raw byte length, backed by the resident-wide stat-keyed script text cache
+/// bounded by `hub_cost.script_cache_entries`.
 pub fn read_text(args: &Value, max_bytes: u64) -> Result<Value, String> {
     read_text_with_cache_cap(args, max_bytes, DEFAULT_SCRIPT_CACHE_ENTRIES)
 }
@@ -1717,6 +1712,20 @@ fn read_text_with_settings(
 ) -> Result<Value, String> {
     let cap = script_cache_entries(settings);
     read_text_with_cache_cap(args, max_bytes, cap)
+}
+
+/// The `path.read` error word for a [`fleetd_infra::filecache::read_bounded`] refusal: its over-bound `InvalidData`
+/// is the fact's own `too_large`, a non-file keeps the open path's EISDIR/EINVAL split, and the rest name the errno.
+fn filecache_read_error(target: &Path, err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::InvalidData => "too_large".to_owned(),
+        std::io::ErrorKind::InvalidInput
+            if std::fs::symlink_metadata(target).is_ok_and(|m| m.is_dir()) =>
+        {
+            "EISDIR".to_owned()
+        }
+        _ => errno_name(err),
+    }
 }
 
 fn read_text_with_cache_cap(
@@ -1738,21 +1747,31 @@ fn read_text_with_cache_cap(
         Ok(target) => target,
         Err(err) => return Ok(serde_json::json!({ "error": errno_name(&err) })),
     };
-    let before_stamp = if lossy { script_file_stamp(&target) } else { None };
-    if lossy {
-        if let Some(stamp) = before_stamp {
-            if stamp.2 <= max_bytes {
-                let mut cache = script_text_cache().lock().unwrap_or_else(|e| e.into_inner());
-                cache.trim(cache_entries);
-                if let Some((text, bytes)) = cache.get(&target, stamp, max_bytes) {
-                    return Ok(serde_json::json!({ "text": text.as_ref(), "bytes": bytes }));
-                }
-            } else {
-                script_text_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&target);
+    if !lossy {
+        // Strict reads answer through the resident stat-keyed filecache (the gate-2 read-rate cure): an
+        // unchanged settled file's repeat reads across calls and rungs move 0 bytes, a moved stamp re-reads.
+        let bytes = match fleetd_infra::filecache::read_bounded(&target, max_bytes) {
+            Ok(bytes) => bytes,
+            Err(err) => return Ok(serde_json::json!({ "error": filecache_read_error(&target, &err) })),
+        };
+        return match std::str::from_utf8(&bytes) {
+            Ok(text) => Ok(serde_json::json!({ "text": text })),
+            Err(_) => Ok(serde_json::json!({ "error": "decode" })),
+        };
+    }
+    let before_stamp = script_file_stamp(&target);
+    if let Some(stamp) = before_stamp {
+        if stamp.2 <= max_bytes {
+            let mut cache = script_text_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.trim(cache_entries);
+            if let Some((text, bytes)) = cache.get(&target, stamp, max_bytes) {
+                return Ok(serde_json::json!({ "text": text.as_ref(), "bytes": bytes }));
             }
         } else {
             script_text_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&target);
         }
+    } else {
+        script_text_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&target);
     }
     let mut file = match fleetd_infra::fs::open_no_follow(
         &target,
@@ -1781,29 +1800,23 @@ fn read_text_with_cache_cap(
     if bytes.len() as u64 > max_bytes {
         return Ok(serde_json::json!({ "error": "too_large" }));
     }
-    if lossy {
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        let byte_len = bytes.len();
-        let fd_stamp = script_stamp_of_meta(&meta);
-        let after_stamp = script_file_stamp(&target);
-        if let Some(stamp) = before_stamp.filter(|b| fd_stamp == Some(*b) && after_stamp == Some(*b)) {
-            let mut cache = script_text_cache().lock().unwrap_or_else(|e| e.into_inner());
-            cache.insert(
-                target,
-                CachedScriptText {
-                    stamp,
-                    text: Arc::from(text.as_str()),
-                    bytes: byte_len,
-                },
-                cache_entries,
-            );
-        }
-        return Ok(serde_json::json!({ "text": text, "bytes": byte_len }));
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let byte_len = bytes.len();
+    let fd_stamp = script_stamp_of_meta(&meta);
+    let after_stamp = script_file_stamp(&target);
+    if let Some(stamp) = before_stamp.filter(|b| fd_stamp == Some(*b) && after_stamp == Some(*b)) {
+        let mut cache = script_text_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            target,
+            CachedScriptText {
+                stamp,
+                text: Arc::from(text.as_str()),
+                bytes: byte_len,
+            },
+            cache_entries,
+        );
     }
-    match String::from_utf8(bytes) {
-        Ok(text) => Ok(serde_json::json!({ "text": text })),
-        Err(_) => Ok(serde_json::json!({ "error": "decode" })),
-    }
+    Ok(serde_json::json!({ "text": text, "bytes": byte_len }))
 }
 
 /// Stream SHA-256 of one regular file (bounded at 2 GiB so binary release artifacts hash safely without reading into RAM).
@@ -1950,19 +1963,38 @@ fn read_walk(args: &Value) -> Result<Value, String> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().ok_or_else(|| "path.walk max_bytes wants a non-negative integer".to_string())?),
     };
+    let max_depth = match obj.get("max_depth") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            usize::try_from(v.as_u64().ok_or_else(|| "path.walk max_depth wants a non-negative integer".to_string())?)
+                .unwrap_or(usize::MAX),
+        ),
+    };
     let mut total_bytes: u64 = 0;
     let filter = obj.get("names").is_some() || obj.get("markers").is_some();
     let fail = |overflow: bool| Ok(serde_json::json!({ "ok": false, "overflow": overflow }));
+    if max_depth == Some(0) {
+        if cap == 0 { return fail(true); }
+        let mut answer = if max_bytes.is_some() {
+            serde_json::json!({ "ok": true, "rels": [], "bytes": 0u64 })
+        } else {
+            serde_json::json!({ "ok": true, "rels": [] })
+        };
+        if obj.get("entries").and_then(Value::as_bool) == Some(true) {
+            answer["entries"] = serde_json::json!(1usize);
+        }
+        return Ok(answer);
+    }
     let mut visited: HashSet<(u64, u64)> = HashSet::new();
     if follow {
         let Ok(meta) = std::fs::metadata(root) else { return fail(false); };
         visited.insert((meta.dev(), meta.ino()));
     }
-    let mut stack = vec![(PathBuf::from(root), String::new())];
+    let mut stack = vec![(PathBuf::from(root), String::new(), 0usize)];
     let mut rels = Vec::new();
     let mut bytes = 0usize;
     let mut visits = 0usize;
-    while let Some((dir, prefix)) = stack.pop() {
+    while let Some((dir, prefix, depth)) = stack.pop() {
         let Ok(listing) = std::fs::read_dir(&dir) else { return fail(false); };
         let mut entries = Vec::new();
         for entry in listing {
@@ -2007,20 +2039,27 @@ fn read_walk(args: &Value) -> Result<Value, String> {
                 rels.push(Value::String(rel.clone()));
                 if rels.len() > cap || bytes > WALK_MAX_BYTES { return fail(true); }
             }
-            if is_dir {
+            if is_dir && max_depth.is_none_or(|limit| depth + 1 < limit) {
                 if follow {
                     let Ok(meta) = std::fs::metadata(&full) else { return fail(false); };
                     if !visited.insert((meta.dev(), meta.ino())) { return fail(true); }
                 }
-                subdirs.push((full, rel));
+                subdirs.push((full, rel, depth + 1));
             }
         }
         for sub in subdirs.into_iter().rev() { stack.push(sub); }
     }
-    if max_bytes.is_some() {
-        return Ok(serde_json::json!({ "ok": true, "rels": rels, "bytes": total_bytes }));
+    let mut answer = if max_bytes.is_some() {
+        serde_json::json!({ "ok": true, "rels": rels, "bytes": total_bytes })
+    } else {
+        serde_json::json!({ "ok": true, "rels": rels })
+    };
+    // `entries: true` (rules/hub_cost.ts measuredWalk): the answer also carries the entries the walk visited, so a call's
+    // roots can share one hub_cost.walk_max_entries budget.
+    if obj.get("entries").and_then(Value::as_bool) == Some(true) {
+        answer["entries"] = serde_json::json!(visits);
     }
-    Ok(serde_json::json!({ "ok": true, "rels": rels }))
+    Ok(answer)
 }
 
 pub(crate) fn call_chat_dir(
@@ -2039,7 +2078,8 @@ pub(crate) fn call_chat_dir(
         .get("fleetd.chat_dir")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("chat");
+        .map(str::to_owned)
+        .unwrap_or_else(|| fleetd_chat::store::chat_dir_setting(global_dir));
     let root = environ
         .get("FLEETD_STATE_ROOT")
         .filter(|s| !s.is_empty())
@@ -2050,7 +2090,8 @@ pub(crate) fn call_chat_dir(
                 .map(PathBuf::from)
                 .filter(|p| p.starts_with(global_dir))
         });
-    root.unwrap_or_else(|| global_dir.to_path_buf()).join(rel)
+    let state_root = root.unwrap_or_else(|| fleetd_chat::store::resolve_store_paths(global_dir, None).1);
+    state_root.join(rel)
 }
 
 #[cfg(test)]
@@ -2105,6 +2146,49 @@ mod failopen_wave4_tests {
             read_json_opt(&dangling).is_err(),
             "read_json_opt must refuse dangling symlink instead of returning Ok(None)"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_json_opt_serves_settled_unchanged_files_from_filecache() {
+        fn rchar() -> u64 {
+            let raw = std::fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
+            raw.lines()
+                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
+                .expect("rchar line")
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "factcache-json-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        // ~192 KiB of JSON: big enough that ten uncached reads are unambiguous rchar.
+        let doc = serde_json::json!({"seat": "seat-a", "pad": "x".repeat(192 * 1024)});
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+
+        assert_eq!(read_json_opt(&path).unwrap(), Some(doc.clone()));
+        let b0 = rchar();
+        for _ in 0..10 {
+            assert_eq!(read_json_opt(&path).unwrap(), Some(doc.clone()));
+        }
+        let steady = rchar().saturating_sub(b0);
+        eprintln!("10x steady read_json_opt (~192 KiB, same thread): rchar={steady} B");
+        assert!(
+            steady < 16_384,
+            "10 steady read_json_opt calls read {steady} B (expected < 16 KiB vs ~1.9 MiB uncached)"
+        );
+
+        // A rewrite moves the stamp: the next call reads the new doc at once.
+        let grown = serde_json::json!({"seat": "seat-a", "pad": "x".repeat(192 * 1024), "more": true});
+        std::fs::write(&path, serde_json::to_vec(&grown).unwrap()).unwrap();
+        assert_eq!(read_json_opt(&path).unwrap(), Some(grown));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

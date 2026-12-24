@@ -5,6 +5,7 @@
 use super::super::git::{self, is_oid};
 use super::reach::{self, FactsCache};
 use super::GitBounds;
+use crate::patch_lines::{self, Row};
 use fleetd_release::export::scrub::{mask_sensitive, name_hits, needle_hits};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -128,7 +129,12 @@ pub fn run_graph_half(repo: &Path, commit: &str, cache: &mut FactsCache, bound: 
     let snap = reach::git_tree_snapshot(repo, &full, bound)?;
     let _census = reach::census(&snap, "routes.json", cache, |sha| {
         let blob = git::run(repo, &["cat-file", "blob", sha], bound, &[]);
-        Ok(blob.ok().then_some(blob.out))
+        // The snapshot proved this blob exists. A failed read must not cache an empty
+        // route list or certify a partial traversal as a passing graph.
+        if !blob.ok() {
+            return Err(format!("git cat-file failed for graph blob {sha} (exit {})", blob.code));
+        }
+        Ok(Some(blob.out))
     })?;
     let mut out = String::from("checks passed (--check --part graph: nothing written)\n");
     out.push_str(&format_graph_mark(&tree, 0, &full));
@@ -546,32 +552,24 @@ pub fn scan_lines(repo: &Path, base: Option<&str>, commit: &str, lists: &ExportL
         return Err(format!("the change {}..{} cannot be read: {}", git::short(&from), git::short(commit), git::said(code, "", &err, 300)));
     }
     let admits = admitted(repo, commit, bounds.call);
-    let (mut path, mut seen, mut at) = (String::new(), String::new(), 0usize);
-    for raw in diff.split(|b| *b == b'\n') {
-        if let Some(p) = raw.strip_prefix(b"+++ ") {
-            let p = String::from_utf8_lossy(p).into_owned();
-            path = p.strip_prefix("b/").unwrap_or(&p).to_owned();
-            seen = shown(&path, names, needles);
-            if path != "/dev/null" {
-                for n in name_hits(&path, names) {
-                    refusals.push(format!("PRIVATE_NAME: {seen}: the path names private-name entry {n}"));
+    let mut seen = String::new();
+    for row in patch_lines::added(&diff).map_err(|why| format!("the change {}..{} cannot be read: {why}", git::short(&from), git::short(commit)))? {
+        let (at, line) = match row {
+            Row::File(path) => {
+                seen = shown(&path, names, needles);
+                if path != "/dev/null" {
+                    for n in name_hits(&path, names) {
+                        refusals.push(format!("PRIVATE_NAME: {seen}: the path names private-name entry {n}"));
+                    }
+                    for (n, shape) in needle_hits(path.to_lowercase().as_bytes(), needles) {
+                        refusals.push(format!("PRIVATE_NEEDLE: {seen}: the path carries needle {n} ({shape})"));
+                    }
                 }
-                for (n, shape) in needle_hits(path.to_lowercase().as_bytes(), needles) {
-                    refusals.push(format!("PRIVATE_NEEDLE: {seen}: the path carries needle {n} ({shape})"));
-                }
+                continue;
             }
-            continue;
-        }
-        if raw.starts_with(b"@@ ") {
-            // @@ -a,b +c,d @@: the next added line is line c of the new file.
-            let text = String::from_utf8_lossy(raw);
-            at = text.split(' ').find_map(|w| w.strip_prefix('+')).and_then(|w| w.split(',').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
-            continue;
-        }
-        let Some(line) = raw.strip_prefix(b"+") else { continue };
-        if path.is_empty() || path == "/dev/null" {
-            continue;
-        }
+            Row::Binary => continue,
+            Row::Line(at, line) => (at, line),
+        };
         let where_ = format!("{seen}:{at}");
         let text = String::from_utf8_lossy(line);
         for n in name_hits(&text, names) {
@@ -587,7 +585,6 @@ pub fn scan_lines(repo: &Path, base: Option<&str>, commit: &str, lists: &ExportL
                 refusals.push(format!("SECRET: {where_} matches {label:?}, line id {lid} (admit it in {SECRET_ADMIT} only if it is a fixture)"));
             }
         }
-        at += 1;
     }
     Ok(refusals)
 }

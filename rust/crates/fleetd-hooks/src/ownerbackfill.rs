@@ -4,15 +4,19 @@
 //! reader classifies it, and a confirmed row with a new id is appended as one sorted, non-ASCII-literal JSON line. An
 //! unconfirmed candidate aborts the pass without advancing its checkpoints so a later pass can retry it. The timer
 //! needs only record ids for deduplication, not the resident's refreshed search index.
+//!
+//! AGY keeps its own list of what was typed into its box, `<home>/.gemini/antigravity-cli/history.jsonl` beside the fleet
+//! home, read by the same cursor after the transcripts; a row takes the seat fleet's carry files bind its conversation to.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use fleetd_infra::fs::{create_private_dirs, open_no_follow, read_regular, replace_atomic, ReplaceOptions};
-use fleetd_infra::pyjson::{self, PyJson};
+use fleetd_infra::fs::{create_private_dirs, read_regular, replace_atomic, ReplaceOptions};
+use fleetd_infra::pyjson;
+use fleetd_infra::transcript::{is_packed, plain_name};
 use serde_json::Value;
 
 use crate::settle::{expand_dir, owner_provenance::Ledgers};
@@ -31,6 +35,7 @@ pub const USAGE: &str = "usage: ownerwords backfill --state-root DIR [--days N] 
 
 /// `ownerwords backfill ...` -> `(rc, stdout, stderr)`. `default_global` is the estate `tick` resolves when the words name
 /// no `--state-root`; `now` is the clock `backfill_days` is measured back from.
+// writes: fleet's own
 pub fn tick_main(args: &[String], default_global: Option<PathBuf>, now: f64) -> (i32, String, String) {
     let (root, days, first_mb, reread) = match parse(args) {
         Ok(parsed) => parsed,
@@ -53,13 +58,17 @@ pub fn tick_main(args: &[String], default_global: Option<PathBuf>, now: f64) -> 
 
     let (projects, missing) = projects_dirs(&homes);
     let mut files = transcripts(&projects);
+    let agy_typed = fleet_home.parent().map(|home| home.join(".gemini/antigravity-cli/history.jsonl")).filter(|p| p.is_file());
+    files.extend(agy_typed.clone());
     // A RE-READ: one transcript the census walks, read again from a byte offset already behind its cursor, through the
     // same reader and the same append (ids deduplicated, so a prompt already recorded is not written twice), the
     // cursor left as it was. The writer's way to record words a reader cure now accepts in a prompt the timer already
-    // passed.
+    // passed. A transcript a cold-file cleaner packed is read as the plain file it was, by either name.
     if let Some((path, _)) = &reread {
-        let want = fs::canonicalize(path).ok();
-        files.retain(|f| want.is_some() && fs::canonicalize(f).ok() == want);
+        let real = |p: &Path| fs::canonicalize(p.parent()?).ok().map(|dir| dir.join(p.file_name().unwrap_or_default()));
+        let want = real(&plain_name(&fs::canonicalize(path).unwrap_or_else(|_| path.clone())));
+        files.retain(|f| want.is_some() && real(&plain_name(f)) == want);
+        files.truncate(1);
         if files.is_empty() {
             return (2, String::new(), format!("ownerwords backfill: --transcript {} is no transcript under a config home door.hook_homes names\n", path.display()));
         }
@@ -86,25 +95,45 @@ pub fn tick_main(args: &[String], default_global: Option<PathBuf>, now: f64) -> 
     let mut notes = String::new();
 
     for path in &files {
-        let Ok(meta) = fs::metadata(path) else { continue };
+        let Ok(mut meta) = fs::metadata(path) else { continue };
         if (meta.mtime() as f64) < since && reread.is_none() {
             continue;
         }
-        let key = path.to_string_lossy().to_string();
+        let (key, ino) = (path.to_string_lossy().to_string(), meta.ino());
         let (held_ino, held_offset) = cursors.get(&key).copied().unwrap_or((None, 0));
+        // A packed transcript never grows, so one the cursor names was read to its end; its offsets count plain bytes.
+        if reread.is_none() && is_packed(path) && held_ino == Some(ino) {
+            continue;
+        }
+        let mut unpacked = None;
+        if reread.is_some() || is_packed(path) {
+            match fleetd_infra::transcript::open(path).and_then(|fh| Ok((fh.metadata()?, fh))) {
+                Ok((of, fh)) => (meta, unpacked) = (of, Some(fh)),
+                Err(e) => {
+                    let said = format!("ownerwords backfill: {} did not read: {e}\n", path.display());
+                    if reread.is_some() {
+                        return (1, String::new(), said);
+                    }
+                    notes.push_str(&said); // nobody writes a packed one again, so its words are lost unless someone is told
+                    continue;
+                }
+            }
+        }
         let mut offset = match &reread {
             Some((_, from)) => (*from).min(meta.len()),
-            None if held_ino == Some(meta.ino()) && held_offset <= meta.len() => held_offset,
+            None if held_ino == Some(ino) && held_offset <= meta.len() => held_offset,
             None => initial_offset(meta.len(), first_mb),
         };
         if offset == meta.len() {
             continue;
         }
-        let Ok(mut fh) = File::open(path) else { continue };
+        let Some(mut fh) = unpacked.or_else(|| File::open(path).ok()) else { continue };
         if fh.seek(SeekFrom::Start(offset)).is_err() {
             continue;
         }
         read += 1;
+        let agy = agy_typed.as_ref() == Some(path);
+        let mut unread_row = false;
         let mut fresh: Vec<Value> = Vec::new();
         let mut tail: Vec<u8> = Vec::new();
         let mut advised = offset;
@@ -123,13 +152,23 @@ pub fn tick_main(args: &[String], default_global: Option<PathBuf>, now: f64) -> 
             let end = block.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
             tail = block[end..].to_vec();
             for (at, raw) in whole_lines(&block[..end]) {
-                if !contains(raw, HUMAN) && !contains(raw, QUEUED) {
+                if !agy && !contains(raw, HUMAN) && !contains(raw, QUEUED) {
                     continue;
                 }
                 let Ok(record_row) = serde_json::from_slice::<Value>(raw) else { continue };
-                let mut row = match reader.backfill_row(&record_row) {
+                // One list holds every conversation, so its age is each row's own.
+                if agy && record_row.get("timestamp").and_then(Value::as_f64).is_some_and(|ms| ms / 1000.0 < since) {
+                    continue;
+                }
+                let read_row = if agy { reader.agy_typed_row(&record_row) } else { reader.backfill_row(&record_row) };
+                let mut row = match read_row {
                     Ok(Some(row)) => row,
                     Ok(None) => continue,
+                    // A list row that cannot be classified yet holds that list's checkpoint alone.
+                    Err(()) if agy => {
+                        unread_row = true;
+                        continue;
+                    }
                     Err(()) => {
                         notes.push_str("ownerwords backfill: owner provenance unavailable; checkpoint not advanced\n");
                         return (1, said_so_far(homes.len(), &record, read, added), notes);
@@ -145,7 +184,13 @@ pub fn tick_main(args: &[String], default_global: Option<PathBuf>, now: f64) -> 
                     continue;
                 }
                 let uuid = record_row.get("uuid").and_then(Value::as_str).unwrap_or("");
-                let file = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                if agy {
+                    let session = row.get("session").and_then(Value::as_str).unwrap_or("");
+                    if let Some(seat) = crate::powercompact::bound_seat(&global, session) {
+                        row.insert("seat".into(), Value::String(seat));
+                    }
+                }
+                let file = plain_name(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
                 row.insert("place".into(), serde_json::json!({"file": file.to_string_lossy(), "offset": offset + at as u64, "record": uuid}));
                 fresh.push(Value::Object(row));
             }
@@ -159,15 +204,18 @@ pub fn tick_main(args: &[String], default_global: Option<PathBuf>, now: f64) -> 
             fleetd_infra::fs::fadvise_dontneed_range(&fh, advised, offset - advised);
         }
         drop(fh);
-        match append(&record, &fresh) {
+        match fleetd_infra::ownerwords::append_rows(&record, &fresh) {
             Ok(n) => added += n,
             Err(e) => {
                 notes.push_str(&format!("ownerwords backfill: {e}\n"));
                 return (1, said_so_far(homes.len(), &record, read, added), notes);
             }
         }
-        if reread.is_none() {
-            cursors.insert(key, (Some(meta.ino()), offset));
+        if unread_row {
+            notes.push_str(&format!("ownerwords backfill: {}: owner provenance unavailable; checkpoint not advanced\n", path.display()));
+        }
+        if reread.is_none() && !unread_row {
+            cursors.insert(key, (Some(ino), offset));
         }
     }
     if reread.is_some() {
@@ -280,7 +328,7 @@ fn transcripts(projects: &[PathBuf]) -> Vec<PathBuf> {
             let Ok(items) = fs::read_dir(&project) else { continue };
             let mut files: Vec<PathBuf> = items
                 .flatten()
-                .filter(|e| e.file_name().to_string_lossy().ends_with(".jsonl"))
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".jsonl") || is_packed(Path::new(&e.file_name())))
                 .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
                 .map(|e| project.join(e.file_name()))
                 .collect();
@@ -305,20 +353,6 @@ fn whole_lines(data: &[u8]) -> Vec<(usize, &[u8])> {
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
-}
-
-fn append(path: &Path, rows: &[Value]) -> Result<usize, String> {
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    let Some(parent) = path.parent() else { return Ok(0) };
-    create_private_dirs(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    let body: String = rows.iter().map(|row| pyjson::dumps_spaced_utf8(&PyJson::from(row)) + "\n").collect();
-    let mut opts = OpenOptions::new();
-    opts.append(true).create(true).mode(0o600);
-    let mut fh = open_no_follow(path, &mut opts, true).map_err(|e| format!("{}: {e}", path.display()))?;
-    fh.write_all(body.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(rows.len())
 }
 
 fn recorded_ids(path: &Path) -> (BTreeSet<String>, BTreeSet<String>) {

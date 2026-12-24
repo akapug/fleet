@@ -355,7 +355,7 @@ fn rooms(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatch>
     let prev_tok = scans().lock().unwrap_or_else(|e| e.into_inner()).get(key).and_then(|s| s.token);
     if let Some(w) = watch.filter(|_| watched) { w.drain(); }
     let (mut next_tok, first, since) = match plane {
-        Some(plane) => plane.boundary_since(prev_tok),
+        Some(plane) => plane.boundary_since(prev_tok, seat),
         None => (None, true, BTreeSet::new()),
     };
     let listed: Vec<String> = if first || !watched {
@@ -706,9 +706,7 @@ fn held_back(store: &ChatStore, settings: &Settings, room: &str, seat: &str, ses
     read.then(|| hold_until(settings, &rows, names, now_secs())).flatten()
 }
 
-fn now_secs() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
+use fleetd_infra::time::now_epoch as now_secs;
 
 /// `boundary.hold_until`: when the eldest of these all-FYI rows leaves `chat.wake_coalesce_s`, or None.
 pub fn hold_until(settings: &Settings, rows: &[Row], names: &[String], now: f64) -> Option<f64> {
@@ -1037,8 +1035,10 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
             .iter()
             .map(|r| row_id(Some(r)).unwrap_or_else(|| delivery::row_key(r)))
             .collect();
+        let ts = text_or(first.get("ts"), "?");
+        let his = crate::ownerclock::OwnerClock::of(settings).beside(&ts);
         (
-            format!("[fleet chat reaction{where_} \u{2192} {seat} @{}] {}", text_or(first.get("ts"), "?"), reaction_body(&grouped)),
+            format!("[fleet chat reaction{where_} \u{2192} {seat} {his}@{ts}] {}", reaction_body(&grouped)),
             ids,
         )
     } else {
@@ -1385,7 +1385,9 @@ mod tests {
                 _ => Value::Null,
             };
             let want = &expected[name];
-            assert_eq!(line, want["line"], "{name}: the line said");
+            let said = line.as_str().map_or(Value::Null, |l| Value::from(l.replace("Jan 1, 7:04 PM PT @", "@")));
+            assert_eq!(said, want["line"], "{name}: the line said");
+            assert_eq!(line.as_str().map(|l| l.contains("Jan 1, 7:04 PM PT @2026-01-02T03:04:05Z]")), want["line"].as_str().map(|_| true));
             assert_eq!(off, want["off"].as_u64(), "{name}: the delivery cursor after the pass's moves");
             assert_eq!(st.size(), want["size"].as_u64().unwrap(), "{name}: the planted room matches expected bytes");
             let _ = fs::remove_dir_all(&root);
@@ -1566,7 +1568,7 @@ mod tests {
             spend(&store, &next.moves).unwrap();
             tx.send(next.outcome).unwrap();
         });
-        let next = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("clearing the recovery floor stalled");
+        let next = rx.recv_timeout(crate::testwait::HANG).expect("clearing the recovery floor stalled");
         assert!(matches!(&next, Outcome::Said(line) if line.contains("after the read")), "{next:?}");
         let _ = fs::remove_dir_all(root);
     }

@@ -82,6 +82,7 @@ impl From<&serde_json::Value> for PyJson {
 /// `json.loads`, or None where Python would raise (or would hold a lone surrogate, which a Rust string cannot).
 pub fn loads(text: &str) -> Option<PyJson> {
     let mut p = Parser {
+        s: text,
         b: text.as_bytes(),
         i: 0,
         strict: false,
@@ -98,6 +99,7 @@ pub fn loads(text: &str) -> Option<PyJson> {
 /// `allow_nan=False` refuses. Order and every other Python-faithful spelling are `loads`'s own.
 pub fn loads_strict(text: &str) -> Option<PyJson> {
     let mut p = Parser {
+        s: text,
         b: text.as_bytes(),
         i: 0,
         strict: true,
@@ -366,7 +368,34 @@ pub fn float_repr(f: f64) -> String {
     format!("{sign}{m}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
 }
 
+/// How many bytes at the start of `b` a JSON string holds as they are written: up to a quote, a backslash or a control
+/// character. Eight at a time, since most of a catalog is prose: a byte is marked by the borrow that subtracting makes, and
+/// the lowest mark is always a true one.
+fn plain_run(b: &[u8]) -> usize {
+    const ONE: u64 = 0x0101_0101_0101_0101;
+    const TOP: u64 = 0x8080_8080_8080_8080;
+    let mut n = 0;
+    while let Some(&[a, c, d, e, f, g, h, i]) = b.get(n..n + 8) {
+        let w = u64::from_le_bytes([a, c, d, e, f, g, h, i]);
+        let (quote, slash) = (w ^ (ONE * 0x22), w ^ (ONE * 0x5c));
+        let hit = (quote.wrapping_sub(ONE) & !quote | slash.wrapping_sub(ONE) & !slash | w.wrapping_sub(ONE * 0x20) & !w) & TOP;
+        if hit != 0 {
+            return n + hit.trailing_zeros() as usize / 8;
+        }
+        n += 8;
+    }
+    while b.get(n).is_some_and(|c| !matches!(c, 0..=0x1f | b'"' | b'\\')) {
+        n += 1;
+    }
+    n
+}
+
+/// Past this many members an object finds a repeated key through an index: a settings catalog holds thousands, and one look
+/// through all of them a member was a quarter of its reading.
+const INDEXED_MEMBERS: usize = 32;
+
 struct Parser<'a> {
+    s: &'a str,
     b: &'a [u8],
     i: usize,
     strict: bool,
@@ -394,10 +423,11 @@ impl Parser<'_> {
         match *self.b.get(self.i)? {
             b'{' => {
                 self.i += 1;
-                let mut out = PyJson::Object(Vec::new());
+                let mut out: Vec<(String, PyJson)> = Vec::new();
+                let mut index = std::collections::HashMap::new();
                 self.ws();
                 if self.eat("}") {
-                    return Some(out);
+                    return Some(PyJson::Object(out));
                 }
                 loop {
                     self.ws();
@@ -408,13 +438,27 @@ impl Parser<'_> {
                     }
                     self.ws();
                     let v = self.value(depth + 1)?;
-                    if self.strict && out.get(&k).is_some() {
-                        return None;
+                    let held = if out.len() < INDEXED_MEMBERS {
+                        out.iter().position(|(have, _)| *have == k)
+                    } else {
+                        if index.is_empty() {
+                            index.extend(out.iter().enumerate().map(|(at, (have, _))| (have.clone(), at)));
+                        }
+                        index.get(&k).copied()
+                    };
+                    match held {
+                        Some(_) if self.strict => return None,
+                        Some(at) => out[at].1 = v,
+                        None => {
+                            if !index.is_empty() {
+                                index.insert(k.clone(), out.len());
+                            }
+                            out.push((k, v));
+                        }
                     }
-                    out.set(&k, v);
                     self.ws();
                     if self.eat("}") {
-                        return Some(out);
+                        return Some(PyJson::Object(out));
                     }
                     if !self.eat(",") {
                         return None;
@@ -518,8 +562,10 @@ impl Parser<'_> {
         }
         let mut out = String::new();
         loop {
-            let c = *self.b.get(self.i)?;
-            match c {
+            let run = plain_run(&self.b[self.i..]);
+            out.push_str(self.s.get(self.i..self.i + run)?);
+            self.i += run;
+            match *self.b.get(self.i)? {
                 b'"' => {
                     self.i += 1;
                     return Some(out);
@@ -557,18 +603,8 @@ impl Parser<'_> {
                         _ => return None,
                     }
                 }
-                0..=0x1f => return None,
-                _ => {
-                    let n = match c {
-                        0xf0.. => 4,
-                        0xe0.. => 3,
-                        0xc0.. => 2,
-                        _ => 1,
-                    };
-                    let ch = std::str::from_utf8(self.b.get(self.i..self.i + n)?).ok()?.chars().next()?;
-                    out.push(ch);
-                    self.i += n;
-                }
+                // A control character: nothing else ends a run.
+                _ => return None,
             }
         }
     }

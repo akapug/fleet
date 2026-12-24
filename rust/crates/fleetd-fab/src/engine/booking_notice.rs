@@ -3,7 +3,7 @@ use crate::store::{BookingEndRecord, BookingState, StoreSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 use super::unplaced::provider;
-use crate::placement_health::{booking_key, BOOKED_BY_KEY, CI_BACKLOG_ASK_KEY, IDLE_WARNED_KEY, YIELDED_KEY};
+use crate::placement_health::{BOOKED_BY_KEY, CI_BACKLOG_ASK_KEY, IDLE_WARNED_KEY, YIELDED_KEY};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use std::time::Duration;
 
@@ -73,7 +73,7 @@ impl Policy {
                 add(&b.host, &b.owner, format!("booking {}", b.prior_id()), until);
             }
         }
-        for h in snap.node_holds.values() {
+        for h in snap.node_holds.values().chain(snap.red_holds.values()).chain(snap.under_holds.values().flatten()) {
             // A shared hold lasts to the last holder's deadline, not necessarily this holder's.
             if let Some(meta) = h.extra.get("prior_reason").and_then(Value::as_str).and_then(crate::node_lifecycle::parse_maint_metadata) {
                 for (id, member) in meta.holders {
@@ -132,7 +132,7 @@ fn idle_warnings(snap: &StoreSnapshot, policy: &Policy, now: u64) -> Vec<Warning
         let by = b.extra.get(BOOKED_BY_KEY).and_then(Value::as_str).map(|n| crate::sqlite_store::holder_name(n, &snap.principals))
             .filter(|n| *n != holder).map(|n| format!(", booked by {n}")).unwrap_or_default();
         let release = w.get("release_at").and_then(Value::as_u64).unwrap_or(now);
-        let book_id = booking_key(b);
+        let book_id = b.key();
         let text = format!("fab booking {book_id} of {} (holder {holder}{by}) shows no work on {}: fab releases it at its first placement-health sweep from {}. Work outside fab keeps it while it loads {}, and a card booking keeps it when its purpose names its cards (cards=CARD)",
             b.host, b.host, said(release), b.host);
         (!to.is_empty()).then(|| Warning { host: b.host.clone(), book_id, key: IDLE_WARNED_KEY, to, text })
@@ -149,7 +149,7 @@ fn yield_notices(snap: &StoreSnapshot, policy: &Policy, now: u64) -> Vec<Warning
         if y.get("notice").and_then(Value::as_str) != Some("pending") || tried.is_some_and(|at| now.saturating_sub(at) < policy.retry) { return None; }
         let holder = crate::sqlite_store::holder_name(&b.owner, &snap.principals);
         let to = vec![holder.clone()];
-        let book_id = booking_key(b);
+        let book_id = b.key();
         // A yield records what it gave back; an ask's booking still holds it.
         let held = |k: &str| (if key == YIELDED_KEY { y.get(k) } else { b.extra.get(k) }).and_then(Value::as_u64);
         let gave: Vec<String> = [("cores", "cores"), ("mem_gb", "GB of memory")].iter()
@@ -173,7 +173,7 @@ fn deliver_warning(store: &Mutex<Box<dyn FabStore>>, policy: &Policy, w: &Warnin
     let now = now_ms() / 1000;
     let sent = policy.deliver_each(&w.to, &w.text);
     let mut guard = store.lock().map_err(|_| FabError::internal("booking notice store lock poisoned"))?;
-    let Some(mark) = guard.snapshot_mut().bookings.get_mut(&w.host).filter(|b| booking_key(b) == w.book_id)
+    let Some(mark) = guard.snapshot_mut().bookings.find_mut(&w.host, &w.book_id)
         .and_then(|b| b.extra.get_mut(w.key)).and_then(Value::as_object_mut) else { return Ok(()) };
     let at = mark.get("at").and_then(Value::as_u64).unwrap_or(now);
     let (state, note) = match sent {

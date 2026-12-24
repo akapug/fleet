@@ -455,7 +455,8 @@ impl SettingsDuty {
                     let (old_val, _) = product
                         .lookup_at(key, None, now)
                         .unwrap_or_else(|| (Value::Null, "default".to_owned()));
-                    if let Some(why) = catalog::value_error(key, &new_val, entry, Some(&product.state_root))
+                    if let Some(why) = catalog::entry_error(key, entry)
+                        .or_else(|| catalog::value_error(key, &new_val, entry, Some(&product.state_root)))
                         .or_else(|| catalog::write_error(key, &new_val, entry))
                         .or_else(|| wordgrammar::refusal(key, Some(entry), &old_val, &new_val))
                     {
@@ -534,7 +535,8 @@ impl SettingsDuty {
                 let (old_effective, _) = product
                     .lookup_at(key, None, now)
                     .unwrap_or_else(|| (Value::Null, "default".to_owned()));
-                if let Some(why) = catalog::value_error(key, &new_val, entry, Some(&product.state_root))
+                if let Some(why) = catalog::entry_error(key, entry)
+                    .or_else(|| catalog::value_error(key, &new_val, entry, Some(&product.state_root)))
                     .or_else(|| catalog::write_error(key, &new_val, entry))
                     .or_else(|| wordgrammar::refusal(key, Some(entry), &old_effective, &new_val))
                 {

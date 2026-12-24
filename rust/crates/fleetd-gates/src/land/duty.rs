@@ -1,6 +1,6 @@
 
 use super::lander::{
-    announce_exit, Batch, BatchMember, Lander, OnMain, Request, Revert, Withdraw, QUEUE_DOOR_KEY, RC_REFUSED, RC_USAGE,
+    announce_exit, Batch, BatchMember, Lander, OnMain, Request, Revert, Withdraw, RC_REFUSED, RC_USAGE,
 };
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use serde_json::Value;
@@ -14,8 +14,8 @@ const FLAGS: [&str; 4] = ["--apply", "--fix", "--via-fabd", "--json"];
 const NOT_MOVED: [(&str, &str); 9] = [
     ("--bnw", "no read gates a land, so there is none to skip: the push-tests rung holds a redder land, and a read comes after it"),
     ("--preflight", "the old tree's door preflight (seam ceiling, unit census, spawn audit) checks the old tree's own cut; this tree's tests guard its own, and the push's hook runs them"),
-    ("--after", "the trunk keeper runs the whole suite on main after each land (`fab ci trunk`)"),
-    ("--sha", "it went with --after: the trunk keeper judges every landed sha"),
+    ("--after", "the landing engine runs main's tests behind each land (`fleet q main`)"),
+    ("--sha", "it went with --after: the landing engine judges every landed commit"),
     ("--base", "it went with --preflight"),
     ("--remote-park-tick", "no remote custody ticket is kept here"),
     ("--cancel-ticket", "no remote custody ticket is kept here"),
@@ -119,28 +119,6 @@ type LaneCheck<'a> = dyn Fn(PathBuf) -> Result<BoundLane, CliAnswer> + 'a;
 /// What a served caller with no operator-bound repository is told by a verb that writes or runs in its lane.
 const UNBOUND: &str = "UNKNOWN: canonical land project/repository binding absent for this caller (the front's operator registry-bindings.json binds no repository to its project and repository ids), so no verb that writes or runs in a lane is served to it (an install of one project binds it with `fleet projects add <checkout> --apply`, then `fleetd --registry-binding-home <checkout>`); `fleet land check` and `fleet land meter` answer it from the measured checkout";
 
-/// A checkout that carries its own land queue door (`land.queue_door`, lander.rs `queue_door_of`) is landed by that door: `<top>/<door> --queue HEAD` in the caller's lane.
-fn door_exec(top: &Path, door: &str, lane: &Path) -> Value {
-    serde_json::json!({"lines": [], "notes": [], "rc": 0, "exec": {
-        "argv": [top.join(door).to_string_lossy(), "--queue", "HEAD"],
-        "env": {}, "cwd": lane.to_string_lossy(), "unset": [],
-    }})
-}
-
-/// What a plain land without --apply is told in such a checkout: nothing ran, and what --apply runs.
-fn door_refusal(door: &str, spelling: &str) -> CliAnswer {
-    CliAnswer {
-        lines: Vec::new(),
-        notes: vec![
-            format!(
-                "{spelling}: this checkout uses a queued land door ({door}, setting {QUEUE_DOOR_KEY}): `fleet land --apply` here runs `{door} --queue HEAD` in this lane worktree (push the lane first), which queues its HEAD; without --apply nothing ran"
-            ),
-            announce_exit(RC_REFUSED, spelling),
-        ],
-        rc: RC_REFUSED,
-    }
-}
-
 const LANDPROJ_USAGE: &str = "usage: fleet landproj [--tick | --force | --status] [--json]\n  Whether fleet's land view is current: fleetd's land meter folds every land and keeper verdict on the kernel's own\n  clock (land.meter.every_s), so --tick and --force write nothing and report its last pass; --status prints OK or\n  UNKNOWN with its age against landproj.stale_after_s. `fleet land meter` has the numbers.";
 const LANDPROJ_FLAGS: [&str; 5] = ["--tick", "--force", "--status", "--json", "--install-timer"];
 const LANDPROJ_NO_TIMER: &str = "fleet landproj --install-timer: fleetd's kernel folds every land on its own clock (land.meter.every_s); there is no projection timer to install";
@@ -155,9 +133,16 @@ fn refused(reason: &str, detail: &str) -> CliAnswer {
 pub struct LandDuty {
     pub(crate) lander: Lander,
     repo_binding: Option<std::sync::Arc<RepoBinding>>,
-    /// The release tree the measured checkout is found from (keeper::escalation `measured_repo`): what `check` and `meter`
+    /// The release tree the measured checkout is found from (escalation `measured_repo`): what `check` and `meter`
     /// read for a served caller the operator bindings name no repository for.
     release_tree: Option<PathBuf>,
+    /// The new landing system (next.rs): its logs and stores, the maker of the part that merges, a fab client that is not
+    /// the release's own.
+    pub(super) desk: fleetd_land::desk::Desk,
+    pub(super) parts: std::sync::Arc<fleetd_land::desk::Parts>,
+    pub(super) fab: Option<PathBuf>,
+    /// Signs the orders for a project that a process of its own stands for.
+    pub(super) seal: Option<std::sync::Arc<super::stand::Seal>>,
 }
 
 impl LandDuty {
@@ -167,7 +152,19 @@ impl LandDuty {
     }
 
     pub fn with(lander: Lander) -> LandDuty {
-        LandDuty { lander, repo_binding: None, release_tree: None }
+        let desk = fleetd_land::desk::Desk::new(lander.fleet_home());
+        LandDuty { lander, repo_binding: None, release_tree: None, desk, parts: std::sync::Arc::new(super::next::door), fab: None, seal: None }
+    }
+
+    /// The service entering changes through `parts`, its jobs sent by the client `fab`.
+    pub fn with_parts(mut self, parts: std::sync::Arc<fleetd_land::desk::Parts>, fab: Option<PathBuf>) -> Self {
+        (self.parts, self.fab) = (parts, fab);
+        self
+    }
+
+    pub fn with_seal(mut self, seal: std::sync::Arc<super::stand::Seal>) -> Self {
+        self.seal = Some(seal);
+        self
     }
 
     pub fn with_repo_binding(mut self, resolve: impl Fn(&str, &str) -> Result<Option<PathBuf>, Refusal> + Send + Sync + 'static) -> Self {
@@ -181,10 +178,10 @@ impl LandDuty {
         self
     }
 
-    /// The checkout the clock's meter pass and the trunk keeper measure (keeper::escalation `measured_repo`, read per call so a
+    /// The checkout the clock's meter pass and the trunk keeper measure (escalation `measured_repo`, read per call so a
     /// moved setting answers at once).
     fn measured(&self) -> Result<PathBuf, CliAnswer> {
-        crate::keeper::escalation::measured_repo(self.lander.fleet_home(), self.release_tree.as_deref()).ok_or_else(|| {
+        crate::escalation::measured_repo(self.lander.fleet_home(), self.release_tree.as_deref()).ok_or_else(|| {
             refused("land_custody_state", "UNKNOWN: no measured checkout (land.meter.repo and keeper_lag.repo are empty and no release tree names its home repository), so a caller with no land binding has nothing to read")
         })
     }
@@ -198,11 +195,10 @@ impl LandDuty {
     }
 
     /// The land meter's pass over the checkout at `where_` at `at` (lander/meter.rs `meter_pass`), as duty 5's clock runs it
-    /// (fleetd-gates watch/cap.rs `pass:landmeter`): None, or why the pass did not keep its state or publish its report.
-    /// `jobs` is the pass's Fab job read, the gate job clocks the meter's node wait reads.
-    pub fn meter_pass(&self, where_: &Path, at: f64, jobs: Option<&[crate::watch::lands::ProofJob]>) -> Option<String> {
+    /// (watch.rs `pass:landmeter`): None, or why the pass did not keep its state or publish its report.
+    pub fn meter_pass(&self, where_: &Path, at: f64) -> Option<String> {
         super::git::with_env(&self.lander.git_env, || {
-            let report = self.lander.meter_pass_clock(where_, at, jobs);
+            let report = self.lander.meter_pass_clock(where_, at);
             let errors = report.get("errors").and_then(Value::as_object)?;
             ["state", "published"].iter().find_map(|k| errors.get(*k).and_then(Value::as_str).map(|why| format!("{k}: {why}")))
         })
@@ -229,6 +225,11 @@ impl LandDuty {
         LandDuty { lander: self.lander.with_room_post(room_post), ..self }
     }
 
+    /// The service closing a landed change's open [ACT] rows through duty 9's ack op (land::ports).
+    pub fn with_act_close(self, act_close: std::sync::Arc<dyn super::ports::ActClose>) -> LandDuty {
+        LandDuty { lander: self.lander.with_act_close(act_close), ..self }
+    }
+
     /// Read leases from the custody book of `global`, the front's own global dir (Lander::with_claims_root).
     pub fn with_claims_root(self, global: &Path) -> LandDuty {
         LandDuty { lander: self.lander.with_claims_root(global), ..self }
@@ -236,16 +237,16 @@ impl LandDuty {
 
     /// In-process land answer for trusted callers; served requests go through `Duty::call` and always check their scope.
     pub fn answer(&self, args: &[String], cwd: &Path, seat: Option<&str>) -> CliAnswer {
-        self.answer_checked(args, cwd, seat, &|lane| Ok(BoundLane::open(lane)), false, None)
+        self.answer_checked(args, cwd, seat, &|lane| Ok(BoundLane::open(lane)), false)
     }
 
     /// `unbound`: a served caller the operator bindings name no repository for. Every verb that writes or runs in a lane
     /// refuses it through `check_lane`; `check` and `meter` (not `--late`) answer it from the measured checkout instead.
-    fn answer_checked(&self, args: &[String], cwd: &Path, seat: Option<&str>, check_lane: &LaneCheck<'_>, unbound: bool, exec: Option<&mut Value>) -> CliAnswer {
-        super::git::with_env(&self.lander.git_env, || self.answer_checked_inner(args, cwd, seat, check_lane, unbound, exec))
+    fn answer_checked(&self, args: &[String], cwd: &Path, seat: Option<&str>, check_lane: &LaneCheck<'_>, unbound: bool) -> CliAnswer {
+        super::git::with_env(&self.lander.git_env, || self.answer_checked_inner(args, cwd, seat, check_lane, unbound))
     }
 
-    fn answer_checked_inner(&self, args: &[String], cwd: &Path, seat: Option<&str>, check_lane: &LaneCheck<'_>, unbound: bool, exec: Option<&mut Value>) -> CliAnswer {
+    fn answer_checked_inner(&self, args: &[String], cwd: &Path, seat: Option<&str>, check_lane: &LaneCheck<'_>, unbound: bool) -> CliAnswer {
         let spelling = "fleet land";
         if let Some(first) = args.first() {
             if matches!(first.as_str(), "-h" | "--help" | "help") {
@@ -258,7 +259,7 @@ impl LandDuty {
                 return self.revert(&args[1..], cwd, spelling, seat, check_lane);
             }
             if first == "withdraw" {
-                return self.withdraw(&args[1..], cwd, spelling, seat, check_lane, exec);
+                return self.withdraw(&args[1..], cwd, spelling, seat, check_lane);
             }
             if first == "batch" {
                 return self.batch(&args[1..], cwd, spelling, seat, check_lane);
@@ -290,11 +291,14 @@ impl LandDuty {
             Err(refusal) => return refusal,
         };
         let where_ = lane_dir(cwd, repo.as_deref());
-        if let Some((_, door)) = self.lander.queue_door_of(&where_) {
-            // The served `--apply` never gets here: `door_exec` runs the door in the caller's pane (`Duty::call`).
-            return door_refusal(&door, spelling);
-        }
-        let where_ = match check_lane(where_) { Ok(bound) => bound.lane, Err(refusal) => return refusal };
+        let where_ = match check_lane(where_.clone()) {
+            Ok(bound) => bound.lane,
+            // A project that lands through another door needs no binding here: it is told that door, not to make one.
+            Err(refusal) => return match self.lander.refuse_own_driver(&where_) {
+                Err(stop) => CliAnswer { lines: Vec::new(), notes: vec![stop.said(), announce_exit(RC_REFUSED, spelling)], rc: RC_REFUSED },
+                Ok(()) => refusal,
+            },
+        };
         let got = self.lander.land(&Request { where_: &where_, apply, seat });
         CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
     }
@@ -771,7 +775,7 @@ impl LandDuty {
         CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
     }
 
-    fn withdraw(&self, rest: &[String], cwd: &Path, spelling: &str, seat: Option<&str>, check_lane: &LaneCheck<'_>, exec: Option<&mut Value>) -> CliAnswer {
+    fn withdraw(&self, rest: &[String], cwd: &Path, spelling: &str, seat: Option<&str>, check_lane: &LaneCheck<'_>) -> CliAnswer {
         let mut args: Vec<&str> = rest.iter().map(String::as_str).collect();
         let tip = if args.first().is_some_and(|a| !a.starts_with('-')) { Some(args.remove(0)) } else { None };
         let f = match parse_sub_flags(&args, &["--repo", "--because"], spelling) {
@@ -785,7 +789,7 @@ impl LandDuty {
         let where_ = f.vals[0].map_or_else(|| cwd.to_owned(), |r| cwd.join(r));
         let where_ = match check_lane(where_) { Ok(bound) => bound.lane, Err(refusal) => return refusal };
         let req = Withdraw { where_: &where_, token: tip, because: f.vals[1], json: f.seen.contains(&"--json"), seat };
-        let got = self.lander.withdraw_with_door(&req, exec);
+        let got = self.lander.withdraw(&req);
         CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
     }
 
@@ -838,6 +842,79 @@ impl LandDuty {
         crate::land_lease::serve(rest, self.lander.fleet_home(), self.lander.fab_home(), seat, call.roster)
     }
 
+    /// `fleet land out REPO.json CHANGE [LOG]`: would it come out of main cleanly; main does not move.
+    fn out_look(&self, rest: &[String]) -> CliAnswer {
+        let (repo, change, log) = match rest {
+            _ if fleetd_infra::argv::asks_help(rest) => return CliAnswer::out(0, fleetd_land::take_out::USAGE.split('\n').map(String::from).collect()),
+            // NAME.json is read with the log of project NAME.
+            [repo, change] => {
+                let name = Path::new(repo).file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or_default();
+                (repo, change, fleetd_land::desk::log_of(self.lander.fleet_home(), name))
+            }
+            [repo, change, log] => (repo, change, PathBuf::from(log)),
+            _ => return CliAnswer::refuse(2, fleetd_land::take_out::USAGE.to_string()),
+        };
+        match fleetd_land::take_out::say(Path::new(repo), &log, change) {
+            Ok(lines) => CliAnswer::out(0, lines),
+            Err(why) => CliAnswer::refuse(1, format!("fleet land out: {}", why.0)),
+        }
+    }
+
+    /// `fleet land danger PROJECT.json PATH...`: what the new landing system's danger list says of these paths, read only.
+    fn danger(&self, rest: &[String]) -> CliAnswer {
+        match rest {
+            _ if fleetd_infra::argv::asks_help(rest) => CliAnswer::out(0, fleetd_land::danger::USAGE.split('\n').map(String::from).collect()),
+            [project, paths @ ..] if !paths.is_empty() => match fleetd_land::danger::say(Path::new(project), paths) {
+                Ok(lines) => CliAnswer::out(0, lines),
+                Err(why) => CliAnswer::refuse(1, format!("fleet land danger: {}", why.0)),
+            },
+            _ => CliAnswer::refuse(2, fleetd_land::danger::USAGE.to_string()),
+        }
+    }
+
+    /// `fleet land may [FOLDER]`: may this caller put a change of FOLDER onto that repository's main (fleetd-land right.rs)?
+    /// Every registered project, read only.
+    fn may(&self, rest: &[String], call: &Call<'_>, caller: &Value) -> CliAnswer {
+        use fleetd_land::right;
+        if fleetd_infra::argv::asks_help(rest) {
+            return CliAnswer::out(0, right::USAGE.split('\n').map(String::from).collect());
+        }
+        let cwd = Path::new(call.request.get("cwd").and_then(Value::as_str).unwrap_or(""));
+        let folder = rest.first().map_or_else(|| cwd.to_owned(), |f| cwd.join(f));
+        if rest.len() > 1 || !folder.is_absolute() {
+            return CliAnswer::refuse(2, right::USAGE.into());
+        }
+        match self.rights(call, caller, |who, facts| right::say(who, &folder, facts)) {
+            Ok(lines) => CliAnswer::out(0, lines),
+            Err(why) => CliAnswer::refuse(1, format!("fleet land may: {why}")),
+        }
+    }
+
+    pub(super) fn may_do(&self, to: fleetd_land::right::To, folder: &Path, call: &Call<'_>, caller: &Value) -> Result<fleetd_land::right::Entry, String> {
+        self.rights(call, caller, |who, facts| fleetd_land::right::may(to, who, folder, facts))
+    }
+
+    /// Asks right.rs as this caller, over this front's project list and settings.
+    pub(super) fn rights<T>(&self, call: &Call<'_>, caller: &Value, ask: impl FnOnce(&fleetd_land::right::Caller, &fleetd_land::right::Facts) -> T) -> T {
+        use fleetd_land::right;
+        let own = super::custody::caller_root(caller, self.repo_binding.as_deref()).ok().flatten();
+        // A key issued for one repository (identity.scope.issue) stays in it; the estate's own pair has no such name.
+        let issued = call.caller_text("project_id").is_none_or(|id| id.starts_with("fleetd-scope-v1:"));
+        let who = right::Caller { name: call.caller_text("name").unwrap_or(""), own: own.as_deref(), teams: own.is_some() && !issued };
+        self.facts(|facts| ask(&who, facts))
+    }
+
+    /// What right.rs judges by, as it is now.
+    pub(super) fn facts<T>(&self, ask: impl FnOnce(&fleetd_land::right::Facts) -> T) -> T {
+        ask(&fleetd_land::right::Facts {
+            global: &self.lander.fleet_home().join("_global"),
+            fab_home: self.lander.fab_home(),
+            trunk: &super::lander::trunk_of,
+            slug: &crate::commitguard::hostpath::github_slug,
+            now: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()),
+        })
+    }
+
     fn meter_call(&self, rest: &[String], call: &Call<'_>, caller: &Value) -> Result<CliAnswer, Refusal> {
         if fleetd_infra::argv::asks_help(rest) {
             return Ok(CliAnswer::out(0, vec![super::lander::meter::USAGE.into()]));
@@ -878,6 +955,12 @@ impl Duty for LandDuty {
         &["land", "gate", "landproj"]
     }
 
+    /// A gate that submits hands its caller's FAB_EXCLUDE_HOSTS to the fab client, as `fab test` reads it from its shell.
+    fn caller_env(&self, request: &serde_json::Map<String, Value>) -> &'static [&'static str] {
+        let gate = fleetd_infra::duty::words(request).is_some_and(|w| w.first().map(String::as_str) == Some("gate") && crate::gate_run::submits(&w[1..]));
+        if gate { &[crate::gate_run::EXCLUDE_HOSTS] } else { &[] }
+    }
+
     /// A land with --apply writes (the lane, the trunk, the record); a dry run writes the record and may merge the trunk
     /// into the lane, so every land call is a write and a retried one joins the first run.
     fn writes(&self, op: &str) -> Option<Writes> {
@@ -891,6 +974,7 @@ impl Duty for LandDuty {
                 Some("land") => match words.get(1).map(String::as_str) {
                     Some("lease") => crate::land_lease::writes(&words[2..]),
                     Some("meter") => !fleetd_infra::argv::asks_help(&words[2..]),
+                    Some("heads" | "danger" | "out" | "may") => false,
                     _ => true,
                 },
                 _ => true,
@@ -919,6 +1003,23 @@ impl Duty for LandDuty {
                 if words.get(1).map(String::as_str) == Some("lease") {
                     return Ok(self.lease(&words[2..], call).to_value());
                 }
+                match words.get(1).map(String::as_str) {
+                    Some("enter") => return Ok(self.next_enter(&words[2..], call, caller).to_value()),
+                    Some("read") => return Ok(self.next_read(&words[2..], call, caller).to_value()),
+                    Some("unread") => return Ok(self.next_unread(&words[2..], call, caller).to_value()),
+                    Some("undo") => return Ok(self.next_undo(&words[2..], call, caller).to_value()),
+                    Some("heads") => return Ok(self.next_heads(&words[2..], call).to_value()),
+                    _ => {}
+                }
+                if words.get(1).map(String::as_str) == Some("danger") {
+                    return Ok(self.danger(&words[2..]).to_value());
+                }
+                if words.get(1).map(String::as_str) == Some("out") {
+                    return Ok(self.out_look(&words[2..]).to_value());
+                }
+                if words.get(1).map(String::as_str) == Some("may") {
+                    return Ok(self.may(&words[2..], call, caller).to_value());
+                }
                 if words.get(1).map(String::as_str) == Some("meter") {
                     return Ok(self.meter_call(&words[2..], call, caller)?.to_value());
                 }
@@ -926,12 +1027,6 @@ impl Duty for LandDuty {
                     Some(c) if Path::new(c).is_absolute() => PathBuf::from(c),
                     _ => return Err(Refusal::with("invalid_request", "fleet land needs the caller's absolute working directory (cwd)")),
                 };
-                if let Ok((true, repo)) = plain_words(&words[1..], "fleet land") {
-                    let lane = lane_dir(&cwd, repo.as_deref());
-                    if let Some((top, door)) = self.lander.queue_door_of(&lane) {
-                        return Ok(door_exec(&top, &door, &lane));
-                    }
-                }
                 let seat = caller.get("name").and_then(Value::as_str);
                 let root = super::custody::caller_root(caller, self.repo_binding.as_deref());
                 let check_lane = |where_: PathBuf| match &root {
@@ -942,26 +1037,9 @@ impl Duty for LandDuty {
                     Err(r) => Err(refused(r.reason, r.detail.as_deref().unwrap_or_default())),
                 };
                 let unbound = matches!(root, Ok(None));
-                let mut exec = Value::Null;
-                let answer = self.answer_checked(&words[1..], &cwd, seat, &check_lane, unbound, Some(&mut exec));
-                if exec.is_null() { Ok(answer.to_value()) } else {
-                    Ok(serde_json::json!({"lines": [], "notes": [], "rc": 0, "exec": exec}))
-                }
+                Ok(self.answer_checked(&words[1..], &cwd, seat, &check_lane, unbound).to_value())
             }
-            Some("landproj") => {
-                let cwd = call.request.get("cwd").and_then(Value::as_str).map(Path::new).filter(|c| c.is_absolute());
-                // A projection tick in a checkout with its own door is that door's land; a read (--status, --json,
-                // --install-timer) reads the land view wherever it is asked.
-                let reads = words[1..].iter().any(|w| matches!(w.as_str(), "--status" | "--json" | "--install-timer"));
-                if let (false, Some(lane)) = (reads, cwd) {
-                    if words[1..].iter().all(|w| LANDPROJ_FLAGS.contains(&w.as_str())) {
-                        if let Some((top, door)) = self.lander.queue_door_of(lane) {
-                            return Ok(door_exec(&top, &door, lane));
-                        }
-                    }
-                }
-                Ok(self.landproj(&words[1..]).to_value())
-            }
+            Some("landproj") => Ok(self.landproj(&words[1..]).to_value()),
             Some("gate") => {
                 // `fab gate` (gate_run.rs): its run, joins and imports work in the caller's checkout, so the request names it;
                 // compact, find and qualify read the ledger alone.
@@ -981,6 +1059,7 @@ impl Duty for LandDuty {
                     cwd: &cwd,
                     seat: caller.get("name").and_then(Value::as_str),
                     tools: &tools,
+                    exclude_hosts: call.request.get("env").and_then(|env| env.get(crate::gate_run::EXCLUDE_HOSTS)).and_then(Value::as_str),
                 };
                 Ok(crate::gate_run::answer(&ctx, &words[1..]).to_value())
             }

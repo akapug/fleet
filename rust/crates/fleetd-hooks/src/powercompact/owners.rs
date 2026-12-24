@@ -1,5 +1,6 @@
 
-use std::collections::BTreeSet;
+use fleetd_infra::filecache::FileStamp;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -10,9 +11,10 @@ use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::heap::Reading;
 use serde_json::{json, Map, Value};
 
-use super::{file_stamp, owners_path, write_text, FileStamp};
+use super::replies::{self, Reply};
+use super::{owners_path, write_text};
 use crate::facts::truthy;
-use crate::settle::owner_provenance::{opens_a_machine_envelope, poster_mark, OWNER_PROMPT_SOURCES};
+use crate::settle::owner_provenance::{machine_words, Ledgers, OWNER_PROMPT_SOURCES};
 
 const OWNERS_V: i64 = 1;
 /// The bytes at the head and before the resume point whose digest proves the transcript was only appended to since.
@@ -26,11 +28,16 @@ pub struct OwnerWord {
     pub text: String,
     pub family: String,
     pub is_correction: bool,
+    pub reply: Reply,
 }
 
 impl OwnerWord {
     pub fn to_json(&self) -> Value {
-        json!({"id": self.id, "ts": self.ts, "text": self.text, "family": self.family, "is_correction": self.is_correction})
+        let mut row = json!({"id": self.id, "ts": self.ts, "text": self.text, "family": self.family, "is_correction": self.is_correction});
+        if let Some(reply) = self.reply.to_json() {
+            row["reply"] = reply;
+        }
+        row
     }
 
     pub fn of_row(row: &Value) -> Option<Self> {
@@ -41,6 +48,7 @@ impl OwnerWord {
             text: py_str(m.get("text"), ""),
             family: py_str(m.get("family"), "claude"),
             is_correction: m.get("is_correction").is_some_and(truthy),
+            reply: Reply::of_json(m.get("reply")),
         })
     }
 }
@@ -61,13 +69,13 @@ pub fn py_str(v: Option<&Value>, default: &str) -> String {
 /// or `of_row`'s "?", is never merged by id), then one per (time, words with whitespace folded) (a row with no time is
 /// never merged by its words).
 #[derive(Default)]
-struct Taken {
+pub(super) struct Taken {
     ids: BTreeSet<String>,
     said: BTreeSet<(String, String)>,
 }
 
 impl Taken {
-    fn take(&mut self, w: &OwnerWord) -> bool {
+    pub(super) fn take(&mut self, w: &OwnerWord) -> bool {
         let named = !w.id.is_empty() && w.id != "?";
         let said = (!w.ts.is_empty()).then(|| (w.ts.clone(), w.text.split_whitespace().collect::<Vec<_>>().join(" ")));
         if (named && self.ids.contains(&w.id)) || said.as_ref().is_some_and(|k| self.said.contains(k)) {
@@ -90,9 +98,14 @@ pub fn distinct(words: impl IntoIterator<Item = OwnerWord>) -> Vec<OwnerWord> {
     words.into_iter().filter(|w| taken.take(w)).collect()
 }
 
-/// Saved rows (oldest first) as the words a carry renders, newest first, each once.
+/// Whether a saved row holds what a program typed: an earlier reader saved it as his, and it stays in the record marked.
+fn typed_by_a_program(row: &Value) -> bool {
+    row.get("machine") == Some(&Value::Bool(true)) || row.get("text").and_then(Value::as_str).is_some_and(machine_words)
+}
+
+/// Saved rows (oldest first) as the words a carry renders, newest first, each once, his own only.
 fn newest_first(rows: &[Value]) -> Vec<OwnerWord> {
-    let mut words = distinct(rows.iter().filter_map(OwnerWord::of_row));
+    let mut words = distinct(rows.iter().filter(|r| !typed_by_a_program(r)).filter_map(OwnerWord::of_row));
     words.reverse();
     words
 }
@@ -261,7 +274,7 @@ fn passes_agy_owner_provenance(record: &Map<String, Value>) -> Option<String> {
     }
     let content = record.get("content").and_then(Value::as_str)?;
     let words = crate::adapters::extract_user_request_words(content);
-    (!words.trim().is_empty() && !opens_a_machine_envelope(&words) && !poster_mark(&words)).then_some(words)
+    (!words.trim().is_empty() && !machine_words(&words)).then_some(words)
 }
 
 fn passes_owner_provenance(record: &Map<String, Value>) -> Option<String> {
@@ -288,12 +301,13 @@ fn passes_owner_provenance(record: &Map<String, Value>) -> Option<String> {
         return None;
     }
     let words = extract_text(msg.get("content"))?;
-    (!opens_a_machine_envelope(&words) && !poster_mark(&words)).then_some(words)
+    (!machine_words(&words)).then_some(words)
 }
 
 /// `ownerwords.owner_row` over many records of one read: the resume-turn store is read once, not per record, and the
 /// estate's settings (the first-turn templates fleet's upkeep text is recognised by) once, when a word first asks.
 pub struct OwnerReader {
+    sent: OnceLock<BTreeSet<String>>,
     typed: Option<Arc<BTreeSet<String>>>,
     global_dir: PathBuf,
     settings: OnceLock<std::collections::BTreeMap<String, Value>>,
@@ -304,19 +318,55 @@ struct OwnerRow(String, String, String, &'static str);
 
 impl OwnerReader {
     pub fn new(global_dir: &Path) -> Self {
-        OwnerReader { typed: typed_injection_digests(global_dir), global_dir: global_dir.to_path_buf(), settings: OnceLock::new() }
+        OwnerReader { sent: OnceLock::new(), typed: typed_injection_digests(global_dir), global_dir: global_dir.to_path_buf(), settings: OnceLock::new() }
+    }
+
+    /// Whether the resume-turn store reads: without it every word is refused, which proves none was there.
+    pub(super) fn readable(&self) -> bool {
+        self.typed.is_some()
+    }
+
+    fn settings(&self) -> &std::collections::BTreeMap<String, Value> {
+        self.settings.get_or_init(|| crate::facts::load_effective_settings(&self.global_dir))
+    }
+
+    /// `carry.check_reply_chars`: how long a text is before it answers ([`replies::answers`]).
+    pub(super) fn reply_chars(&self) -> usize {
+        self.settings()
+            .get(replies::CHARS_SETTING)
+            .filter(|v| !v.is_boolean())
+            .or_else(|| crate::facts::catalog_default(replies::CHARS_SETTING))
+            .and_then(Value::as_u64)
+            .map_or(400, |n| n as usize)
+    }
+
+    /// [`replies::MARKS_SETTING`]: the newest words whose reply state is looked for when their row has none.
+    fn reply_marks(&self) -> usize {
+        self.settings
+            .get_or_init(|| crate::facts::load_effective_settings(&self.global_dir))
+            .get(replies::MARKS_SETTING)
+            .and_then(Value::as_i64)
+            .or_else(|| crate::facts::catalog_default(replies::MARKS_SETTING).and_then(Value::as_i64))
+            .map_or(10, |n| n.max(0) as usize)
     }
 
     /// `punt._fleet_typed`: Some(true) fleet typed it, None UNKNOWN (an unreadable resume-turn store), Some(false) neither.
     fn fleet_typed(&self, text: &str) -> Option<bool> {
         // The one upkeep reader the owner-words record uses too.
-        let settings = self.settings.get_or_init(|| crate::facts::load_effective_settings(&self.global_dir));
-        if crate::settle::owner_provenance::upkeep_prompt(text, settings) {
+        if crate::settle::owner_provenance::upkeep_prompt(text, self.settings()) {
             return Some(true);
         }
         let typed = self.typed.as_ref()?;
         let folded: Vec<&str> = text.split(is_py_space).filter(|w| !w.is_empty()).collect();
         Some([sha256_hex(text.as_bytes()), sha256_hex(folded.join(" ").as_bytes())].iter().any(|d| typed.contains(d)))
+    }
+
+    /// Does fleet's own typed record (panetyped.jsonl) explain these words: a send into the session's pane, or the
+    /// first turn a start put on its argv? The owner-words record asks the same.
+    fn sent(&self, text: &str, at: &str, session: Option<&str>) -> bool {
+        let settings = self.settings.get_or_init(|| crate::facts::load_effective_settings(&self.global_dir));
+        let ledgers = Ledgers::new(&self.global_dir, settings);
+        ledgers.sent_words(self.sent.get_or_init(|| ledgers.sent_digests()), text, at, session)
     }
 
     fn owner_row(&self, record: &Map<String, Value>) -> Option<OwnerRow> {
@@ -348,6 +398,9 @@ impl OwnerReader {
         let field = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
         let id = field("uuid").or_else(|| field("promptId")).unwrap_or_default();
         let at = record.get("timestamp").and_then(Value::as_str).unwrap_or("").to_string();
+        if self.sent(&text, &at, record.get("sessionId").and_then(Value::as_str)) {
+            return None;
+        }
         Some(OwnerRow(id, at, text, "claude"))
     }
 
@@ -382,7 +435,7 @@ impl OwnerReader {
             "message": {"role": "user", "content": prompt},
         });
         let checked = passes_owner_provenance(shaped.as_object()?)?;
-        if self.fleet_typed(&checked) != Some(false) {
+        if self.fleet_typed(&checked) != Some(false) || self.sent(&checked, &stamp, Some(session)) {
             return None;
         }
         let text = match &prompt {
@@ -406,14 +459,20 @@ impl OwnerReader {
         }
         let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(line.trim().as_bytes()) else { return None };
         let OwnerRow(id, ts, text, family) = self.owner_row(&rec)?;
-        (!text.trim().is_empty()).then(|| OwnerWord { is_correction: is_correction(&text), id, ts, text, family: family.into() })
+        // A message typed while a turn ran is its attachment record; only a Claude transcript's replies are read.
+        let reply = match rec.get("type").and_then(Value::as_str) {
+            _ if family != "claude" => Reply::Unread { why: format!("{family} replies are not read") },
+            kind => Reply::Awaiting { mid: kind == Some("attachment") },
+        };
+        (!text.trim().is_empty()).then(|| OwnerWord { is_correction: is_correction(&text), id, ts, text, family: family.into(), reply })
     }
 }
 
-/// `_owner_rows_from`: the owner words in `lines` (oldest first) and the bytes consumed. Only whole lines are consumed;
-/// with `limit` the read stops at the first line end at or past that many bytes.
-pub fn rows_from(lines: &mut impl BufRead, reader: &OwnerReader, limit: Option<u64>) -> (Vec<OwnerWord>, u64) {
-    let (mut found, mut used, mut buf) = (Vec::new(), 0u64, Vec::new());
+/// `_owner_rows_from`: `words` (oldest first) with the owner words in `lines` appended and each one's reply brought up to
+/// date ([`replies::observe`]), and the bytes consumed. Only whole lines are consumed; with `limit` the read stops at the
+/// first line end at or past that many bytes.
+pub fn rows_from(lines: &mut impl BufRead, reader: &OwnerReader, limit: Option<u64>, mut words: Vec<OwnerWord>) -> (Vec<OwnerWord>, u64) {
+    let (mut used, mut buf) = (0u64, Vec::new());
     while limit.is_none_or(|l| used < l) {
         buf.clear();
         match lines.read_until(b'\n', &mut buf) {
@@ -421,11 +480,62 @@ pub fn rows_from(lines: &mut impl BufRead, reader: &OwnerReader, limit: Option<u
             _ => break,
         }
         let Ok(text) = std::str::from_utf8(&buf) else { continue };
-        if let Some(w) = reader.word(text) {
-            found.push(w);
+        replies::observe(reader, text, &mut words);
+    }
+    (words, used)
+}
+
+/// The most transcript bytes one look for missing reply states reads back from the saved offset.
+const BACKFILL_MAX_BYTES: u64 = 1 << 30;
+const BACKFILL_FIRST_BYTES: u64 = 16 << 20;
+
+/// Bring saved rows (oldest first) up to this reader: mark what a program typed, and give each of the newest words with no
+/// reply state the one the transcript before `upto` shows. A state found is kept on the row, so it is looked for once;
+/// one not found says so and is not looked for again. True when a row changed.
+fn bring_up(fh: &mut File, upto: u64, rows: &mut [Value], reader: &OwnerReader) -> bool {
+    let mut changed = false;
+    for row in rows.iter_mut() {
+        if row.get("machine").is_none() && typed_by_a_program(row) {
+            row["machine"] = Value::Bool(true);
+            changed = true;
         }
     }
-    (found, used)
+    let id = |row: &Value| row.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+    let stateless = |row: &Value| OwnerWord::of_row(row).is_some_and(|w| w.reply == Reply::Unmarked && w.family == "claude");
+    let wanted: BTreeSet<String> =
+        rows.iter().rev().filter(|r| !typed_by_a_program(r)).take(reader.reply_marks()).filter(|r| stateless(r)).map(id).collect();
+    if wanted.is_empty() {
+        return changed;
+    }
+    let mut span = BACKFILL_FIRST_BYTES;
+    let found = loop {
+        let start = upto.saturating_sub(span);
+        if fh.seek(SeekFrom::Start(start)).is_err() {
+            return changed;
+        }
+        let (words, _) = rows_from(&mut BufReader::with_capacity(1 << 20, (&mut *fh).take(upto - start)), reader, None, Vec::new());
+        let found: BTreeMap<String, Reply> = words.into_iter().filter(|w| wanted.contains(&w.id)).map(|w| (w.id, w.reply)).collect();
+        if found.len() == wanted.len() || start == 0 || span >= BACKFILL_MAX_BYTES {
+            break found;
+        }
+        span = span.saturating_mul(4).min(BACKFILL_MAX_BYTES);
+    };
+    for row in rows.iter_mut().filter(|r| wanted.contains(&id(r))) {
+        let state = found.get(&id(row)).cloned().unwrap_or_else(|| Reply::Unread { why: "before the part of the transcript read".into() });
+        if let Some(value) = state.to_json() {
+            row["reply"] = value;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The reply states an earlier session's record holds, by message id, brought up to its transcript as it is now.
+pub(super) fn states_of(global_dir: &Path, session: &str, reader: &OwnerReader) -> BTreeMap<String, Reply> {
+    let Some(path) = load_owners_doc(&owners_path(global_dir, session)).and_then(|d| d.path.clone()) else { return BTreeMap::new() };
+    let Ok(meta) = fs::metadata(&path) else { return BTreeMap::new() };
+    let snap = capture(global_dir, &path, Some((meta.len(), meta.ino(), meta.dev())), session, reader);
+    snap.words.into_iter().map(|w| (w.id, w.reply)).collect()
 }
 
 /// `_probe`: the digest of the transcript's head and of the bytes just before `offset`.
@@ -520,7 +630,7 @@ fn load_owners_doc(cache: &Path) -> Option<Arc<CachedOwnersDoc>> {
             return None;
         }
     };
-    let stamp = file_stamp(&meta);
+    let stamp = FileStamp::from_meta(&meta);
     {
         let mut held = owners_file_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held.iter().position(|(p, s, _)| p == cache && *s == stamp) {
@@ -567,7 +677,7 @@ fn load_owners_doc(cache: &Path) -> Option<Arc<CachedOwnersDoc>> {
         newest,
         approx_bytes,
     });
-    if fs::symlink_metadata(cache).is_ok_and(|post| post.file_type().is_file() && file_stamp(&post) == stamp) {
+    if fs::symlink_metadata(cache).is_ok_and(|post| post.file_type().is_file() && FileStamp::from_meta(&post) == stamp) {
         owners_cache_put(cache.to_path_buf(), stamp, Arc::clone(&cached));
     }
     Some(cached)
@@ -608,7 +718,7 @@ fn save(cache: &Path, path: &str, meta: &fs::Metadata, session: &str, offset: u6
             let approx_bytes = approx_owners_doc_bytes(Some(&rows_vec), &newest, serialized.len());
             owners_cache_put(
                 cache.to_path_buf(),
-                file_stamp(&post),
+                FileStamp::from_meta(&post),
                 Arc::new(CachedOwnersDoc {
                     v: Some(OWNERS_V),
                     path: Some(path.to_owned()),
@@ -624,16 +734,6 @@ fn save(cache: &Path, path: &str, meta: &fs::Metadata, session: &str, offset: u6
             );
         }
     }
-}
-
-/// A saved read's rows (oldest first) and this read's `new` words, each only when `distinct` would keep it.
-fn merged(mut rows: Vec<Value>, new: Vec<OwnerWord>) -> Vec<Value> {
-    let mut taken = Taken::default();
-    for w in rows.iter().filter_map(OwnerWord::of_row) {
-        taken.take(&w);
-    }
-    rows.extend(new.into_iter().filter(|w| taken.take(w)).map(|w| w.to_json()));
-    rows
 }
 
 /// The transcript bytes a read of `session`'s owner words has yet to take: past the saved read when it still describes
@@ -720,7 +820,7 @@ pub fn capture(global_dir: &Path, transcript: &str, position: Option<(u64, u64, 
                 }
                 fh.seek(SeekFrom::Start(line_cut)).ok()?;
                 let (tail_words, tail_used) =
-                    rows_from(&mut BufReader::with_capacity(64 << 10, (&mut fh).take(tail_len)), reader, None);
+                    rows_from(&mut BufReader::with_capacity(64 << 10, (&mut fh).take(tail_len)), reader, None, Vec::new());
                 (tail_words.is_empty() && line_cut + tail_used == saved_off).then_some(line_cut)
             });
             match proven {
@@ -731,15 +831,16 @@ pub fn capture(global_dir: &Path, transcript: &str, position: Option<(u64, u64, 
         None => (0, Vec::new(), false),
     };
     let start_off = offset;
-    let (new, used) = if reused_ahead {
+    let (words, used) = if reused_ahead {
         (Vec::new(), 0u64)
     } else {
         if fh.seek(SeekFrom::Start(offset)).is_err() {
             return empty(cut);
         }
-        let (new, used) = rows_from(&mut BufReader::with_capacity(1 << 20, (&mut fh).take(cut - offset)), reader, None);
+        let saved = rows.iter().filter_map(OwnerWord::of_row).collect();
+        let (words, used) = rows_from(&mut BufReader::with_capacity(1 << 20, (&mut fh).take(cut - offset)), reader, None, saved);
         offset += used;
-        (new, used)
+        (words, used)
     };
     let start = manifest_cut_start(cut, offset);
     let anchor_len = cut.saturating_sub(start);
@@ -753,9 +854,11 @@ pub fn capture(global_dir: &Path, transcript: &str, position: Option<(u64, u64, 
     if offset != start + anchor.iter().rposition(|b| *b == b'\n').map_or(0, |p| p as u64 + 1) {
         return empty(cut);
     }
-    let rows = if new.is_empty() { rows } else { merged(rows, new) };
+    // The saved rows with what this read added: new words, and replies to the ones still awaiting one.
+    let mut rows: Vec<Value> = if used == 0 { rows } else { distinct(words).iter().map(OwnerWord::to_json).collect() };
+    let brought_up = bring_up(&mut fh, offset, &mut rows, reader);
     let should_save = !reused_ahead
-        && ((used > 0 || prior_saved_offset.is_none()) && prior_saved_offset.is_none_or(|prev| offset > prev));
+        && (brought_up || ((used > 0 || prior_saved_offset.is_none()) && prior_saved_offset.is_none_or(|prev| offset > prev)));
     if should_save {
         save(&cache, transcript, &meta, session, offset, &mut fh, &rows);
     }
@@ -809,14 +912,14 @@ mod tests {
         good.push(b'\n');
         let mut both = corrupt.clone();
         both.extend_from_slice(&good);
-        let (found, _) = rows_from(&mut std::io::Cursor::new(both), &reader, None);
+        let (found, _) = rows_from(&mut std::io::Cursor::new(both), &reader, None, Vec::new());
         assert!(
             found.iter().all(|w| !w.text.contains('\u{FFFD}')),
             "a corrupt UTF-8 line must never be served as the owner's words: {found:?}"
         );
         assert_eq!(found.len(), 1, "the one valid line is still read: {found:?}");
         assert!(found[0].text.contains("keep the heron is well ledger whole"), "{found:?}");
-        let (only_bad, _) = rows_from(&mut std::io::Cursor::new(corrupt), &reader, None);
+        let (only_bad, _) = rows_from(&mut std::io::Cursor::new(corrupt), &reader, None, Vec::new());
         assert!(only_bad.is_empty(), "a file of one corrupt line yields no owner word: {only_bad:?}");
         let _ = fs::remove_dir_all(&dir);
     }

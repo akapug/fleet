@@ -473,6 +473,7 @@ fn admit_hook(common: &Path, signer_name: &str, envelope: &Value) -> Result<(), 
     need(canonical_json(&Value::Object(recorded)) == canonical_json(push) && canonical_json(imap.get("signed_intent").unwrap_or(&Value::Null)) == canonical_json(envelope), "signed claim does not match the canonical push hook record")
 }
 
+// writes: fleet's own
 fn with_store<R>(fleet_home: &Path, name: &str, write: bool, f: impl FnOnce(&mut HashMap<String, Value>) -> Result<R, Refusal>) -> Result<R, Refusal> {
     let dir = fleet_home.join(".state").join("land-custody");
     std::fs::create_dir_all(&dir).map_err(io_err)?;
@@ -489,6 +490,7 @@ fn with_store<R>(fleet_home: &Path, name: &str, write: bool, f: impl FnOnce(&mut
 }
 
 /// The ledger, open for its one new line: a private regular file, never through a symlink.
+// writes: fleet's own
 fn open_ledger(path: &Path) -> Result<File, Refusal> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).append(true).mode(0o600);

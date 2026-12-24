@@ -1,5 +1,6 @@
 //! Session-bound owner-prompt classification for the transcript backfill.
 
+use fleetd_infra::filecache::FileStamp;
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -11,6 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::{open_no_follow, read_regular};
 use fleetd_infra::heap::Reading;
+use fleetd_infra::programtext::{fleet_nudge, UPKEEP_WIRES};
+pub(crate) use fleetd_infra::programtext::{machine_words, opens_a_machine_envelope, paste_inner, poster_mark};
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
@@ -30,27 +33,6 @@ enum Provenance {
 /// promptshape.py `OWNER_PROMPT_SOURCES`: the promptSource stamps of the owner's own pane keys. The one list every owner
 /// reader (the record's writers, the power-compact carry, the turn door) reads.
 pub(crate) const OWNER_PROMPT_SOURCES: &[&str] = &["typed", "queued", "suggestion_accepted"];
-/// promptshape.py `MACHINE_OPENERS`: the one list.
-pub(crate) const MACHINE_OPENERS: &[&str] = &[
-    "<task-notification>",
-    "<agent-message",
-    "<cross-session-message",
-    "<system-reminder>",
-    "[fleet chat",
-    "[Monitor expired",
-    "[from ",
-    "This session is being continued",
-    "<artifact-content-authored-by-others",
-];
-const UPKEEP_WIRES: &[&str] = &[
-    "Run `fleet seat boot-brief` and follow it",
-    "Run `fleet seat boot-brief --rearm` and follow it",
-    "Run `fleet sessions resume-brief` and follow it",
-    "Run `fleet seat resume-turn",
-    "You were just RELAUNCHED (fleet seat resume",
-    "Fresh conversation on release ",
-    "You were cut off by the agy account wall at ",
-];
 const K_TYPED_WINDOW: &str = "punt.typed_window_s";
 const K_RELAY_WINDOW: &str = "resumeturn.relay_text_window_secs";
 
@@ -70,25 +52,6 @@ fn folded(s: &str) -> String {
 
 fn text<'a>(d: &'a Object, key: &str) -> Option<&'a str> {
     d.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
-}
-
-/// promptshape.py `FLEET_NUDGE`: fleet's relayed chat nudge, `\A\s*Rows addressed to you from \S+ are waiting: ...`.
-fn fleet_nudge(s: &str) -> bool {
-    let Some(rest) = lstrip(s).strip_prefix("Rows addressed to you from ") else { return false };
-    let Some(sender_len) = rest.find(' ') else { return false };
-    sender_len > 0
-        && !rest[..sender_len].contains(py_space)
-        && rest[sender_len + 1..].starts_with("are waiting: run fleet chat read, then act on the newest ask.")
-}
-
-/// promptshape.py `opens_a_machine_envelope`.
-pub(crate) fn opens_a_machine_envelope(s: &str) -> bool {
-    MACHINE_OPENERS.iter().any(|p| lstrip(s).starts_with(p)) || fleet_nudge(s)
-}
-
-/// harnesstext.py `FROM_LABEL_RE` (`\s*\[from `) and `GHOST_TIP_RE`, read at the start.
-pub(crate) fn poster_mark(s: &str) -> bool {
-    lstrip(s).starts_with("[from ") || lstrip(s).starts_with("[ghost tip]")
 }
 
 pub(crate) fn upkeep_prompt(s: &str, settings: &Settings) -> bool {
@@ -473,6 +436,9 @@ pub(crate) struct Ledgers<'a> {
     // Seat registrations can appear inside existing directories between any two calls.
     recipients: OnceCell<BTreeMap<String, String>>,
     unconfirmed: Cell<bool>,
+    // The last None came from a send whose words did not read: it will answer the same for ever, unlike a record that
+    // does not read.
+    blind: Cell<bool>,
 }
 
 struct RelayRecord {
@@ -494,14 +460,6 @@ const LEDGER_CACHE_CAP: usize = 64;
 const LEDGER_SETTLE_S: f64 = 2.0;
 /// Trailing overlap bytes verified before accepting an incremental append to `panetyped.jsonl`.
 const PANETYPED_PROBE_BYTES: usize = 64;
-/// Exact file identity stamp: `(dev, ino, len, mtime_ns, ctime_ns)`.
-type FileStamp = (u64, u64, u64, i128, i128);
-
-fn file_stamp(meta: &fs::Metadata) -> FileStamp {
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-    (meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns)
-}
 
 fn is_settled(meta: &fs::Metadata) -> bool {
     let Some(now_ns) = fleetd_infra::time::unix_now_ns() else {
@@ -750,7 +708,7 @@ fn try_append_sends(
     if !fmeta.is_file() {
         return Err(());
     }
-    if fmeta.dev() != prev_stamp.0 || fmeta.ino() != prev_stamp.1 || fmeta.len() <= prev_stamp.2 || fmeta.len() < prev_parsed_end {
+    if fmeta.dev() != prev_stamp.dev || fmeta.ino() != prev_stamp.ino || fmeta.len() <= prev_stamp.len || fmeta.len() < prev_parsed_end {
         return Ok(AppendOutcome::Fallback);
     }
     let probe_len = prev_probe.len();
@@ -784,9 +742,9 @@ fn try_append_sends(
         let probe = buf[consumed - keep..consumed].to_vec();
         (Arc::new(combined), prev_parsed_end + delta_end as u64, probe)
     };
-    let after_stamp = file_stamp(&fmeta);
+    let after_stamp = FileStamp::from_meta(&fmeta);
     // A short read or a concurrent rotation is not a verified append. Take the strict full path.
-    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && file_stamp(&m) == after_stamp) {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && FileStamp::from_meta(&m) == after_stamp) {
         return Ok(AppendOutcome::Fallback);
     }
     if is_settled(&fmeta) {
@@ -807,9 +765,23 @@ fn try_append_sends(
     Ok(AppendOutcome::Updated(new_sends))
 }
 
+/// Is `at`, when fleet sent something, within `span` seconds before `epoch`, a prompt's own time (unknown: any send is)?
+fn near(epoch: Option<f64>, at: Option<f64>, span: f64) -> bool {
+    match (epoch, at) {
+        (None, _) => true,
+        (Some(ts), Some(at)) => at - 1.0 <= ts && ts <= at + span,
+        (Some(_), None) => false,
+    }
+}
+
+/// The digests a pane send of these words can carry: the words whole, and the inner text of one harness paste around them.
+fn sent_forms(words: &str) -> Vec<String> {
+    std::iter::once(words).chain(paste_inner(words)).map(|w| sha256_hex(folded(w).as_bytes())).collect()
+}
+
 impl<'a> Ledgers<'a> {
     pub(crate) fn new(global: &'a Path, settings: &'a Settings) -> Self {
-        Ledgers { global, settings, injections: OnceCell::new(), relays: OnceCell::new(), sends: OnceCell::new(), recipients: OnceCell::new(), unconfirmed: Cell::new(false) }
+        Ledgers { global, settings, injections: OnceCell::new(), relays: OnceCell::new(), sends: OnceCell::new(), recipients: OnceCell::new(), unconfirmed: Cell::new(false), blind: Cell::new(false) }
     }
 
     fn window(&self, key: &str) -> Result<f64, ()> {
@@ -839,7 +811,7 @@ impl<'a> Ledgers<'a> {
                 return Err(());
             }
         };
-        let stamp = file_stamp(&meta);
+        let stamp = FileStamp::from_meta(&meta);
         let cacheable = is_settled(&meta);
         if cacheable {
             let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -862,7 +834,7 @@ impl<'a> Ledgers<'a> {
         };
         if cacheable {
             if let Ok(post) = fs::symlink_metadata(&path) {
-                if post.is_file() && file_stamp(&post) == stamp {
+                if post.is_file() && FileStamp::from_meta(&post) == stamp {
                     let approx = path.as_os_str().len() as u64
                         + 128
                         + parsed.iter().map(|s| s.len() as u64 + 32).sum::<u64>();
@@ -893,7 +865,7 @@ impl<'a> Ledgers<'a> {
                 return Err(());
             }
         };
-        let stamp = file_stamp(&meta);
+        let stamp = FileStamp::from_meta(&meta);
         let cacheable = is_settled(&meta);
         if cacheable {
             let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -916,7 +888,7 @@ impl<'a> Ledgers<'a> {
         };
         if cacheable {
             if let Ok(post) = fs::symlink_metadata(&path) {
-                if post.is_file() && file_stamp(&post) == stamp {
+                if post.is_file() && FileStamp::from_meta(&post) == stamp {
                     let approx = path.as_os_str().len() as u64
                         + 128
                         + parsed
@@ -958,7 +930,7 @@ impl<'a> Ledgers<'a> {
                 return Err(());
             }
         };
-        let stamp = file_stamp(&meta);
+        let stamp = FileStamp::from_meta(&meta);
         let cacheable = is_settled(&meta);
         let append_candidate = {
             let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -972,7 +944,7 @@ impl<'a> Ledgers<'a> {
                     return Ok(val);
                 }
                 let e = &held.sends[pos].1;
-                if e.stamp.0 == stamp.0 && e.stamp.1 == stamp.1 && stamp.2 > e.stamp.2 && e.parsed_end <= stamp.2 {
+                if e.stamp.dev == stamp.dev && e.stamp.ino == stamp.ino && stamp.len > e.stamp.len && e.parsed_end <= stamp.len {
                     Some((e.stamp, e.parsed_end, e.tail_probe.clone(), Arc::clone(&e.sends)))
                 } else {
                     // A rotation, rewrite or truncation ends the append chain even if the
@@ -1021,7 +993,7 @@ impl<'a> Ledgers<'a> {
         let parsed = Arc::new(out);
         if cacheable {
             if let Ok(post) = fs::symlink_metadata(&path) {
-                if post.is_file() && file_stamp(&post) == stamp {
+                if post.is_file() && FileStamp::from_meta(&post) == stamp {
                     let keep = PANETYPED_PROBE_BYTES.min(end);
                     let tail_probe = bytes[end - keep..end].to_vec();
                     let approx = approx_sends_bytes(&path, &parsed);
@@ -1092,7 +1064,7 @@ impl<'a> Ledgers<'a> {
 
     fn fleet_typed(&self, content: Option<&Value>, ts: Option<&Value>, session: Option<&str>) -> Option<bool> {
         let words = prompt_words(content)?;
-        if poster_mark(&words) || upkeep_prompt(&words, self.settings) {
+        if machine_words(&words) || upkeep_prompt(&words, self.settings) {
             return Some(true);
         }
         let digests = [sha256_hex(words.as_bytes()), sha256_hex(folded(&words).as_bytes())];
@@ -1102,11 +1074,7 @@ impl<'a> Ledgers<'a> {
         }
         let relay_window = self.window(K_RELAY_WINDOW).ok()?;
         let (records, horizons) = self.relays().ok()?;
-        let near = |at: Option<f64>, span: f64| match (epoch, at) {
-            (None, _) => true,
-            (Some(ts), Some(at)) => at - 1.0 <= ts && ts <= at + span,
-            (Some(_), None) => false,
-        };
+        let near = |at: Option<f64>, span: f64| near(epoch, at, span);
         let relayed = records.iter().filter(|r| !r.unextractable).any(|r| {
             r.digest.as_deref().is_some_and(|d| digests.iter().any(|x| x == d))
                 && self.applies(r.to.as_deref(), session)
@@ -1115,19 +1083,15 @@ impl<'a> Ledgers<'a> {
         if relayed {
             return Some(true);
         }
-        // panetyped.py `typed`: the words whole and, inside one harness paste envelope, its inner text.
-        let typed_window = self.window(K_TYPED_WINDOW).ok()?;
-        let sends = self.pane_sends().ok()?;
-        let mut forms = vec![sha256_hex(folded(&words).as_bytes())];
-        if let Some(inner) = paste_inner(&words) {
-            forms.push(sha256_hex(folded(inner).as_bytes()));
-        }
-        let reaches = |to: &Option<String>| self.applies(to.as_deref(), session);
-        if sends.iter().any(|(at, to, d, _)| d.as_ref().is_some_and(|d| forms.contains(d)) && near(Some(*at), typed_window) && reaches(to)) {
+        if self.sent(&words, epoch, session).ok()? {
             return Some(true);
         }
+        let typed_window = self.window(K_TYPED_WINDOW).ok()?;
+        let sends = self.pane_sends().ok()?;
+        let reaches = |to: &Option<String>| self.applies(to.as_deref(), session);
         let blind = typed_window.min(relay_window);
         if epoch.is_some() && sends.iter().any(|(at, to, d, _)| d.is_none() && near(Some(*at), blind) && reaches(to)) {
+            self.blind.set(true);
             return None;
         }
         let Some(ts) = epoch else { return Some(false) };
@@ -1139,6 +1103,38 @@ impl<'a> Ledgers<'a> {
                     && self.applies(r.to.as_deref(), session)
             });
         (!tomb).then_some(false)
+    }
+
+    /// panetyped.py `typed`: did fleet send these words into `session` within `punt.typed_window_s` before `epoch`: the words
+    /// whole and, inside one harness paste envelope, its inner text. Err: the typed record or its window does not read.
+    ///
+    /// A row whose pane no register resolves reaches every session ([`Ledgers::applies`]): it explains the same words
+    /// for the relay's window only, so one `continue` sent to no settled pane does not make the owner's own `continue`
+    /// unproven for an hour in every pane. A row of a pane a register resolves reaches that pane alone and keeps the
+    /// whole window.
+    fn sent(&self, words: &str, epoch: Option<f64>, session: Option<&str>) -> Result<bool, ()> {
+        let window = self.window(K_TYPED_WINDOW)?;
+        let anywhere = self.window(K_RELAY_WINDOW).unwrap_or(window).min(window);
+        let known = self.recipients();
+        let forms = sent_forms(words);
+        Ok(self.pane_sends()?.iter().any(|(at, to, d, _)| {
+            let one_pane = to.as_deref().is_some_and(|to| known.contains_key(to));
+            d.as_ref().is_some_and(|d| forms.contains(d)) && near(epoch, Some(*at), if one_pane { window } else { anywhere })
+                && self.applies(to.as_deref(), session)
+        }))
+    }
+
+    /// [`Ledgers::sent`] for the power-compact carry, which reads a whole transcript: `digests` is this record's own
+    /// ([`Ledgers::sent_digests`]), so only words fleet ever sent ask when and into which session. A record that does not
+    /// read, or words with no time, prove nothing, and the words stay his.
+    pub(crate) fn sent_words(&self, digests: &BTreeSet<String>, words: &str, at: &str, session: Option<&str>) -> bool {
+        let Some(epoch) = UtcTimestamp::parse_iso_utc(at).map(UtcTimestamp::as_unix_f64) else { return false };
+        sent_forms(words).iter().any(|d| digests.contains(d)) && self.sent(words, Some(epoch), session).unwrap_or(false)
+    }
+
+    /// The digest of every pane send whose text read; empty when the record does not read.
+    pub(crate) fn sent_digests(&self) -> BTreeSet<String> {
+        self.pane_sends().map_or_else(|_| BTreeSet::new(), |sends| sends.iter().filter_map(|(_, _, d, _)| d.clone()).collect())
     }
 
     fn after_typed(&self, words: &str, ts: Option<&Value>, session: Option<&str>) -> Option<String> {
@@ -1239,8 +1235,31 @@ impl<'a> Ledgers<'a> {
 
     pub(crate) fn backfill_row(&self, record: &Value) -> Result<Option<Object>, ()> {
         self.unconfirmed.set(false);
+        self.blind.set(false);
         let row = self.owner_row(record);
-        if self.unconfirmed.get() { Err(()) } else { Ok(row) }
+        // A prompt in a blind send's window is not proven his and never will be: it is passed over, not asked again.
+        if self.unconfirmed.get() && !self.blind.get() { Err(()) } else { Ok(row) }
+    }
+
+    /// One row of agy's own list of the prompts typed into its box (`history.jsonl`: `display`, `timestamp` in ms,
+    /// `conversationId`) as a record row, or None: a slash or shell command (it has a `type`), a row with no conversation,
+    /// or words fleet typed there. Err: the typed record does not read, so the row is asked again. agy's transcript stamps
+    /// no human origin (a scripted `-p` prompt reads like a typed one). The list says what stood in the box, never who typed it,
+    /// so the row is context and proves nothing (`fleetd_infra::ownerwords::attributed`).
+    pub(crate) fn agy_typed_row(&self, record: &Value) -> Result<Option<Object>, ()> {
+        let text = |k: &str| record.get(k).and_then(Value::as_str).unwrap_or("");
+        let (words, conversation) = (text("display"), text("conversationId"));
+        let Some(ms) = record.get("timestamp").and_then(Value::as_u64) else { return Ok(None) };
+        if words.trim().is_empty() || conversation.is_empty() || record.get("type").is_some_and(truthy) {
+            return Ok(None);
+        }
+        let at = format!("{}.{:03}Z", &fleetd_infra::time::epoch_ts((ms / 1000) as i64)[..19], ms % 1000);
+        if self.fleet_typed_words(words, Some(&at), Some(conversation)).ok_or(())? {
+            return Ok(None);
+        }
+        let shaped = serde_json::json!({"uuid": format!("{}{conversation}-{ms}", fleetd_infra::ownerwords::LISTED_ID), "timestamp": at, "sessionId": conversation,
+                                        "message": {"content": words}});
+        Ok(shaped.as_object().and_then(|d| row_of(d, None, self.settings)))
     }
 
     fn owner_row(&self, record: &Value) -> Option<Object> {
@@ -1273,17 +1292,6 @@ impl<'a> Ledgers<'a> {
                                         "message": {"content": att.get("prompt")}});
         row_of(shaped.as_object()?, None, self.settings)
     }
-}
-
-/// panetyped.py `_PASTE`: the inner text of one harness paste envelope that is the whole of the words.
-fn paste_inner(words: &str) -> Option<&str> {
-    let rest = lstrip(words).strip_prefix("<pasted_content id=\"")?;
-    let id_len = rest.find('"')?;
-    let id = &rest[..id_len];
-    let body = rest[id_len..].strip_prefix("\">\n")?;
-    let body = body.trim_end_matches(py_space);
-    let close = format!("\n</pasted_content id=\"{id}\">");
-    body.strip_suffix(close.as_str()).or_else(|| body.strip_suffix("\n</pasted_content>"))
 }
 
 fn row_of(record: &Object, seat: Option<&str>, settings: &Settings) -> Option<Object> {
@@ -1405,6 +1413,9 @@ mod first_turn_tests {
 
     #[test]
     fn a_start_first_turn_is_fleets_from_its_template_and_nothing_else_is() {
+        for (_, shipped) in fleetd_seats::duty::FIRST_TURN_LINES {
+            assert_eq!(fleetd_infra::programtext::typed_part(&composed(shipped, "seat-a")), None, "the record's proof knows the shipped first turn");
+        }
         let none = Settings::new();
         for (_, template) in fleetd_seats::duty::FIRST_TURN_LINES {
             let line = composed(template, "demo-expert");
@@ -1601,11 +1612,7 @@ mod ledger_cache_tests {
         );
 
         // Heap census must register the bounded ledger cache with live entries and byte accounting.
-        let readings = crate::heap_census();
-        let ledger_reading = readings
-            .iter()
-            .find(|r| r.owner == "hooks.owner_provenance.ledgers")
-            .expect("heap_census must report hooks.owner_provenance.ledgers");
+        let ledger_reading = crate::census_row::of("hooks.owner_provenance.ledgers", crate::heap_census);
         assert!(ledger_reading.entries >= 3, "expected live ledger cache entries: {ledger_reading:?}");
         assert!(ledger_reading.bytes.is_some_and(|b| b > 0) && ledger_reading.bound.is_some(), "expected bounded byte accounting: {ledger_reading:?}");
 

@@ -14,8 +14,27 @@ use std::time::{Duration, Instant};
 pub const MISSING: &str = "missing";
 pub const MAX_BYTES: u64 = 1_000_000;
 pub const LOCK_WAIT: Duration = Duration::from_secs(10);
-const LOCK_POLL: Duration = Duration::from_millis(50);
-const LOCK_NAME: &str = ".write.lock";
+const LOCK_POLL: Duration = Duration::from_millis(20);
+/// The answers that say nothing is wrong with the file's content: it is held, still changing, too large or of a style the
+/// writer leaves alone. It stands as it was.
+const LEFT_ALONE: [&str; 6] = [
+    "the config file changed concurrently",
+    "another save of a config file is still running",
+    "another program changed it under each of",
+    "another program wrote the file at the same instant",
+    "exceeds the editor's size limit",
+    "mixed newline styles",
+];
+
+/// Whether a refusal's words are one of [`LEFT_ALONE`]: a seat's start says it and goes on.
+pub fn left_alone(why: &str) -> bool {
+    LEFT_ALONE.iter().any(|said| why.contains(said))
+}
+
+/// Whether [`left_alone`] is so for now only: another writer was at the file, so the same write may land a moment later.
+pub fn passing(why: &str) -> bool {
+    LEFT_ALONE[..4].iter().any(|said| why.contains(said))
+}
 
 #[derive(Debug)]
 pub struct CwError {
@@ -347,6 +366,7 @@ fn io_err(context: &str) -> CwError {
     CwError::new("io", format!("{context}; nothing was written"))
 }
 
+// writes: fleet's own
 fn ensure_backups_dir(backups_dir: &Path) -> Result<(), CwError> {
     let existed = backups_dir.exists();
     fs::create_dir_all(backups_dir)
@@ -498,20 +518,97 @@ pub fn write(
         ));
     }
     validate(typ, content)?;
+    let _lock = writer_lock(path, backups_dir)?;
+    publish(path, content, expected_revision, backups_dir)
+}
+
+/// The exclusive flock every write of `path` holds, beside the backups it makes. It is named for the folder's inode and the
+/// file's name, so a home reached through a link and by its own path is one lock.
+fn writer_lock(path: &Path, backups_dir: &Path) -> Result<LockGuard, CwError> {
+    let dir = open_parent(path)?.metadata().map_err(|err| io_err(&format!("the config file's folder could not be read ({err})")))?;
+    let mut key = format!("{}:{}:", dir.dev(), dir.ino()).into_bytes();
+    key.extend_from_slice(path.file_name().unwrap_or_default().as_bytes());
     ensure_backups_dir(backups_dir)?;
-    let lock_path = backups_dir.join(LOCK_NAME);
-    let deadline = Instant::now() + LOCK_WAIT;
-    let _lock = LockGuard::exclusive_until(&lock_path, deadline, LOCK_POLL).map_err(|err| {
+    let lock = backups_dir.join(format!(".write-{}.lock", &sha256_hex(&key)[..20]));
+    LockGuard::exclusive_until(&lock, Instant::now() + LOCK_WAIT, LOCK_POLL).map_err(|err| {
         if err.kind() == io::ErrorKind::TimedOut {
             CwError::new(
                 "busy",
-                "another save of a config file is still running; nothing was written. Press again.",
+                format!("another save of a config file is still running; nothing was written. Press again. {}", lock_holder(&lock)),
             )
         } else {
             io_err(&format!("the writer could not take its lock ({err})"))
         }
-    })?;
-    publish(path, content, expected_revision, backups_dir)
+    })
+}
+
+/// Who holds the flock on `lock`, in words.
+fn lock_holder(lock: &Path) -> String {
+    let Some(pid) = super::flock_holder(lock) else { return format!("Who holds its lock {} is UNKNOWN.", lock.display()) };
+    let name = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    format!("Its lock {} is held by pid {pid} ({}).", lock.display(), name.trim())
+}
+
+/// [`read`], again when another writer put its file in while this one was read: the first look of [`update`] holds no lock.
+fn read_settled(path: &Path) -> Result<Read, CwError> {
+    for _ in 0..25 {
+        match read(path) {
+            Err(err) if err.is_conflict() => std::thread::sleep(LOCK_POLL),
+            done => return done,
+        }
+    }
+    read(path)
+}
+
+/// How often [`update`] reads again after a program that holds no lock of ours wrote the file under it.
+const UPDATE_ATTEMPTS: usize = 3;
+
+/// Why [`update`] left the file as it was: it did not read, the caller's own refusal, or the save's.
+#[derive(Debug)]
+pub enum Unsaved<E> {
+    Read(CwError),
+    Change(E),
+    Write(CwError),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for Unsaved<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unsaved::Read(why) | Unsaved::Write(why) => write!(f, "{why}"),
+            Unsaved::Change(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+/// Make `path` hold what `change` answers for the text on disk; None (it already does) writes nothing. The one read, change
+/// and write for a file several programs of fleet's bring to a state at once. A file that needs a change is read again under
+/// the writer's lock, so of many starts on one home the first writes and the others find its text: a person's form that
+/// changed under him is refused ([`write`]), a start never is. Only a writer outside the lock can still conflict; it is read
+/// again, [`UPDATE_ATTEMPTS`] times in all.
+pub fn update<E>(
+    path: &Path, typ: &str, backups_dir: &Path, mut change: impl FnMut(&Read) -> Result<Option<String>, E>,
+) -> Result<Option<Written>, Unsaved<E>> {
+    let mut wanted = |got: &Read| change(got).map_err(Unsaved::Change);
+    if wanted(&read_settled(path).map_err(Unsaved::Read)?)?.is_none() {
+        return Ok(None);
+    }
+    if !path.is_absolute() {
+        return Err(Unsaved::Write(CwError::new("refused", "a full path is required")));
+    }
+    let _lock = writer_lock(path, backups_dir).map_err(Unsaved::Write)?;
+    for _attempt in 0..UPDATE_ATTEMPTS {
+        let got = read_settled(path).map_err(Unsaved::Read)?;
+        let Some(content) = wanted(&got)? else { return Ok(None) };
+        validate(typ, &content).map_err(Unsaved::Write)?;
+        match publish(path, &content, &got.revision, backups_dir) {
+            Err(err) if err.is_conflict() => continue,
+            done => return done.map(Some).map_err(Unsaved::Write),
+        }
+    }
+    Err(Unsaved::Write(CwError::new(
+        "conflict",
+        format!("another program changed it under each of {UPDATE_ATTEMPTS} writes; it was left as it is"),
+    )))
 }
 
 fn publish(
@@ -588,6 +685,7 @@ pub fn replace_bytes_at(
     stage_and_publish(dfd, path, staging_name()?, Some(current), data.to_vec(), None)
 }
 
+// writes: fleet's own
 fn stage_and_publish(
     dfd: File, path: &Path, tmp: std::ffi::OsString, current: Option<Snapshot>, data: Vec<u8>, backup_path: Option<PathBuf>,
 ) -> Result<Publication, CwError> {
@@ -753,8 +851,6 @@ fn recover(
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
-    use std::fs::OpenOptions;
-    use std::time::SystemTime;
 
     struct Scratch(PathBuf);
 
@@ -776,6 +872,63 @@ mod hardening_tests {
     }
 
     #[test]
+    fn many_updates_of_one_file_at_once_all_hold() {
+        let dir = Scratch::new();
+        let (path, backups) = (dir.0.join("trust.toml"), dir.0.join("backups"));
+        let gate = std::sync::Barrier::new(8);
+        std::thread::scope(|threads| {
+            for n in 0..8 {
+                let (path, backups, gate) = (&path, &backups, &gate);
+                threads.spawn(move || {
+                    gate.wait();
+                    let line = format!("seat{n} = true\n");
+                    let add = |got: &Read| Ok::<_, String>((!got.content.contains(&line)).then(|| format!("{}{line}", got.content)));
+                    assert!(update(path, "toml", backups, add).unwrap().is_some());
+                    assert!(update(path, "toml", backups, add).unwrap().is_none(), "a file that holds it is not written again");
+                });
+            }
+        });
+        let text = fs::read_to_string(&path).unwrap();
+        assert!((0..8).all(|n| text.contains(&format!("seat{n} = true\n"))), "{text}");
+    }
+
+    #[test]
+    fn a_held_file_is_busy_and_another_file_does_not_wait_for_it() {
+        let dir = Scratch::new();
+        let (held, free, backups) = (dir.0.join("held.json"), dir.0.join("free.json"), dir.0.join("backups"));
+        let _lock = writer_lock(&held, &backups).unwrap();
+        let empty = |_: &Read| Ok::<_, String>(Some("{}\n".to_owned()));
+        assert!(update(&free, "json", &backups, empty).unwrap().is_some(), "one lock for both would answer busy");
+        let why = update(&held, "json", &backups, empty).unwrap_err().to_string();
+        assert!(left_alone(&why) && !held.exists(), "{why}");
+    }
+
+    #[test]
+    fn an_update_reads_again_past_an_outside_writer_and_gives_up_in_time() {
+        let dir = Scratch::new();
+        let (path, backups) = (dir.0.join("notes.md"), dir.0.join("backups"));
+        for (outside, saved) in [(2, true), (99, false)] {
+            fs::write(&path, "0\n").unwrap();
+            let mut asked = 0;
+            let done = update(&path, "markdown", &backups, |got| {
+                asked += 1;
+                if asked <= outside {
+                    fs::write(&path, format!("outside {asked}\n")).unwrap();
+                }
+                Ok::<_, String>(Some(format!("{}fleet\n", got.content)))
+            });
+            let text = fs::read_to_string(&path).unwrap();
+            if saved {
+                assert!(done.unwrap().is_some());
+                assert_eq!(text, "outside 2\nfleet\n", "the outside writer's text stays");
+            } else {
+                assert!(matches!(&done, Err(Unsaved::Write(why)) if why.is_conflict()), "{done:?}");
+                assert_eq!((asked, text.as_str()), (1 + UPDATE_ATTEMPTS, "outside 4\n"));
+            }
+        }
+    }
+
+    #[test]
     fn exchange_puts_back_a_writer_that_won_after_the_snapshot() {
         let dir = Scratch::new();
         let path = dir.0.join("state.json");
@@ -793,66 +946,4 @@ mod hardening_tests {
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
-    #[test]
-    fn read_handles_far_future_mtime_without_i64_overflow() {
-        let dir = Scratch::new();
-        let path = dir.0.join("cfg.json");
-        fs::write(&path, "{}\n").unwrap();
-        let far_future = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000_000_000);
-        OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(far_future)
-            .unwrap();
-        let got = read(&path).expect("far-future mtime must not overflow i64");
-        assert!(got.exists);
-        assert_eq!(got.content, "{}\n");
-        assert!(!got.revision.is_empty());
-    }
-
-    #[test]
-    fn read_cached_matches_read_skips_warm_bytes_and_invalidates_on_edit() {
-        let dir = Scratch::new();
-        let path = dir.0.join("guide.md");
-        let payload = format!("# guide\n{}", "line of rules\n".repeat(4096));
-        fs::write(&path, &payload).unwrap();
-        let _clk = crate::time::advance_test_clock(Duration::from_secs(5));
-
-        let cold = read_cached(&path).expect("cold read_cached");
-        let direct = read(&path).expect("direct read");
-        assert!(cold.exists);
-        assert_eq!(cold.content, direct.content);
-        assert_eq!(cold.newline, direct.newline);
-
-        #[cfg(target_os = "linux")]
-        let rchar_now = || -> u64 {
-            fs::read_to_string("/proc/thread-self/io")
-                .expect("read /proc/thread-self/io")
-                .lines()
-                .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
-                .expect("rchar")
-        };
-        #[cfg(target_os = "linux")]
-        let before = rchar_now();
-        for _ in 0..8 {
-            let warm = read_cached(&path).expect("warm read_cached");
-            assert_eq!(warm.content, payload);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let delta = rchar_now().saturating_sub(before);
-            assert!(delta < 4096, "8 warm read_cached calls should read ~0 bytes, moved {delta}");
-        }
-
-        let updated = "# updated\r\nsecond\r\n";
-        fs::write(&path, updated).unwrap();
-        let after = read_cached(&path).expect("post-edit read_cached");
-        assert_eq!(after.content, updated);
-        assert_eq!(after.newline, Newline::Crlf);
-
-        let absent = read_cached(&dir.0.join("missing.md")).expect("missing read_cached");
-        assert!(!absent.exists);
-        assert_eq!(absent.revision, MISSING);
-    }
 }

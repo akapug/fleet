@@ -74,7 +74,12 @@ func currentComputeFlagsMatch(verb string, flags []string) bool {
 		}
 		switch flags[0] {
 		case "list":
+			if slices.Contains(flags[1:], "--waiting") {
+				return true
+			}
 			return carriesAny(flags[1:], currentJobListFlags)
+		case "priority":
+			return true
 		case "cancel":
 			return carriesAny(flags[1:], currentJobCancelFlags)
 		}

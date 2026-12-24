@@ -264,7 +264,6 @@ impl DraftState {
 /// A draft read: the composer text with its state, or the reason it could not be read.
 pub type Draft = Result<(String, DraftState), HostError>;
 
-
 // ---------------------------------------------------------------------------------------------
 // The PaneHost trait
 // ---------------------------------------------------------------------------------------------
@@ -279,7 +278,8 @@ pub struct Start {
     pub title: String,
     /// The command line the pane runs.
     pub line: String,
-    /// The project's own pane folder, when the record names one (`seats.pane_project_folders`).
+    /// The project's own pane folder: its word in `seats.pane_project_folders`, else the one it gets without a word
+    /// ([`crate::identity::default_pane_folder`]).
     pub folder: Option<String>,
     /// The seat this start is for.
     pub seat: String,
@@ -300,6 +300,47 @@ pub struct HadPane {
     /// The handle of the pane the seat's own last process ran in, once none of its processes runs: a program a host still
     /// names under it has ended.
     pub ended: Option<String>,
+    /// The tab groups around that pane before its old process was stopped, for a seat fleet put in a group before: a new tab
+    /// then goes where a hand had put the old one. None: not read.
+    pub stood: Option<TabGroups>,
+}
+
+/// One group of tabs in a host's window ([`PaneHost::tab_groups`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TabGroup {
+    /// The host's name of it, good for one look: a group goes with its last tab.
+    pub id: String,
+    /// The lasting names of the panes in its tabs ([`Pane::pane_key`]).
+    pub panes: Vec<String>,
+}
+
+/// The tab groups of one workspace of a host, left to right.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TabGroups {
+    /// The host's name of the workspace.
+    pub worktree: String,
+    pub groups: Vec<TabGroup>,
+}
+
+impl TabGroups {
+    /// The group the tab of pane `key` stands in.
+    pub fn of(&self, key: &str) -> Option<&TabGroup> {
+        self.groups.iter().find(|g| g.panes.iter().any(|p| tab_of(p) == tab_of(key)))
+    }
+}
+
+/// The tab of a pane's lasting name `<tab>:<leaf>`.
+pub fn tab_of(pane_key: &str) -> &str {
+    pane_key.split(':').next().unwrap_or_default()
+}
+
+/// Where a tab goes ([`PaneHost::move_tab`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupMove {
+    /// Into the group of this id.
+    Into(String),
+    /// Into a new group beside the one of this id.
+    Beside { group: String, left: bool },
 }
 
 /// What ending a pane's process for a seat that starts again came to ([`PaneHost::stop_in_place`]).
@@ -320,6 +361,25 @@ pub struct Landed {
     pub pane_key: Option<String>,
     /// What the start's answer says of it: that the seat is back in its old tab. None for a new tab.
     pub said: Option<String>,
+}
+
+/// Maximum wall time [`PaneHost::tail_readable`] waits for a newly fitted pane to redraw before giving up for now.
+pub const READABLE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A pane's screen read by an act that must read what the pane shows it ([`PaneHost::tail_readable`]).
+pub struct Readable {
+    pub screen: String,
+    /// What was done to make it readable, in words; None when nothing was.
+    pub fitted: Option<String>,
+    /// Why it still is too narrow to read: `screen` may break any word at the pane's edge. None when it reads.
+    pub narrow: Option<String>,
+}
+
+impl Readable {
+    /// `screen` as it was read, nothing done.
+    pub fn as_is(screen: String) -> Self {
+        Readable { screen, fitted: None, narrow: None }
+    }
 }
 
 /// THE HOST CHOICE IS CONFIGURATION, NOT A MATCH. A caller names a host by a string from
@@ -344,6 +404,13 @@ pub trait PaneHost {
     /// Start a pane, returning its handle.
     fn start(&self, start: &Start) -> Result<String, HostError>;
 
+    /// [`PaneHost::start`] for a line whose program takes `said` as its first turn on its argv: words fleet puts into the
+    /// session with no key typed, so [`Typing`] writes them to the typed record as it writes a send.
+    fn start_saying(&self, start: &Start, said: Option<&str>) -> Result<String, HostError> {
+        let _ = said;
+        self.start(start)
+    }
+
     /// The pane's last `lines` lines, read now: the read an act decides on (a dialog it answers, a screen it waits on).
     fn tail(&self, handle: &str, lines: usize) -> Result<String, HostError>;
 
@@ -352,6 +419,25 @@ pub trait PaneHost {
     /// ([`orca::Orca`]'s screen cache); a host whose read is cheap reads now. A write into the pane drops its held screen.
     fn tail_held(&self, handle: &str, lines: usize) -> Result<String, HostError> {
         self.tail(handle, lines)
+    }
+
+    /// [`PaneHost::tail`] for an act that must read what the pane will show it (a CLI's own question): a pane drawn too
+    /// narrow to read is given a readable grid first, and read again. A host that knows no pane's width reads it as it is.
+    fn tail_readable(&self, handle: &str, lines: usize) -> Result<Readable, HostError> {
+        self.tail(handle, lines).map(Readable::as_is)
+    }
+
+    /// [`PaneHost::tail_readable`], waiting at most `wait` for a newly fitted pane to redraw. A zero wait still fits a
+    /// narrow pane so the next look reads it wide without stalling this pass.
+    fn tail_readable_within(&self, handle: &str, lines: usize, wait: std::time::Duration) -> Result<Readable, HostError> {
+        let _ = wait;
+        self.tail_readable(handle, lines)
+    }
+
+    /// The refusal a send would meet now at its CLI's own question (a `seats.blocking_prompts` row). Only [`Typing`] holds the table.
+    fn at_question(&self, handle: &str) -> Option<HostError> {
+        let _ = handle;
+        None
     }
 
     /// The pane's screen and the text its input box holds, as ONE look: a send that rests on both never joins two moments.
@@ -397,6 +483,12 @@ pub trait PaneHost {
     /// Close the dead tabs a seat left beside its live pane `used` (its lasting key): whole tabs with no process, titled
     /// exactly as one of `titles`. What was done, in words; empty when nothing was. A host without such tabs does nothing.
     fn close_dead_tabs(&self, _titles: &[String], _used: &str) -> String {
+        String::new()
+    }
+
+    /// Give a running pane whose screen reads too narrow to read a readable grid (optional).
+    /// What was done or stood in the way, in words; empty when that is what the look before it said.
+    fn fit_pane(&self, _handle: &str) -> String {
         String::new()
     }
 
@@ -496,6 +588,14 @@ pub trait PaneHost {
     /// Where the last `start` put `handle`.
     fn landed(&self, _handle: &str) -> Landed { Landed::default() }
 
+    /// The tab groups of the workspace the pane of this lasting name stands in. None: a host with no groups, or none that shows it.
+    fn tab_groups(&self, _pane_key: &str) -> Result<Option<TabGroups>, HostError> { Ok(None) }
+
+    /// Put that pane's tab, which stands in `_from`, into another group: the groups once the host shows it there.
+    fn move_tab(&self, _pane_key: &str, _from: &TabGroups, _to: &GroupMove) -> Result<TabGroups, HostError> {
+        Err(HostError::refused(format!("{}: move_tab is not a slot this host has", self.name())))
+    }
+
     /// Replace a seat's pane in place (optional): close the captured handle after proving its identity,
     /// confirm fresh absence, then start the replacement. Raises without starting a second pane when
     /// identity changed or inventory is unreadable.
@@ -521,6 +621,23 @@ pub trait PaneHost {
 
     fn kept_copies(&self, _user_home: &std::path::Path) -> Vec<std::path::PathBuf> {
         Vec::new()
+    }
+
+    /// The fleet plugin a Claude seat's start loads so the host's window shows the seat's program, state and helpers, by its
+    /// name under `plugins/` (optional: None is a host that shows none, or one whose own part is not in `user_home`).
+    fn status_plugin(&self, _user_home: &std::path::Path) -> Option<&'static str> {
+        None
+    }
+
+    /// The note the host's window shows under the workspace at `folder` (optional: `None` is a host that shows none;
+    /// `Ok(None)` is one with no workspace there). Asked under a short limit, never by starting a program.
+    fn workspace_note(&self, _folder: &str) -> Option<Result<Option<String>, HostError>> {
+        None
+    }
+
+    /// Put `note` there; an empty one takes it away (optional).
+    fn set_workspace_note(&self, _folder: &str, _note: &str) -> Result<(), HostError> {
+        Err(HostError::refused(format!("{}: set_workspace_note is not a slot this host has", self.name())))
     }
 
     /// Every project the host keeps in its sidebar, read fresh (optional: `None` is a host that keeps none, which a
@@ -667,7 +784,14 @@ impl PaneCensus {
         Ok(PaneCensus(rows))
     }
 
-    /// The panes bound to `room` or below it.
+    /// With each seat's home beside the panes: a seat whose program is down has no pane and no process in its checkout, and
+    /// the home is still where it starts again. `homes` are (seat, folder); a seat that names no folder has none.
+    pub fn with_homes(mut self, homes: impl IntoIterator<Item = (String, String)>) -> PaneCensus {
+        self.0.extend(homes.into_iter().filter(|(_, at)| at.starts_with('/')).map(|(seat, at)| (format!("the home of seat {seat}"), real(&at))));
+        self
+    }
+
+    /// The panes bound to `room` or below it, and the seats whose home it holds.
     pub fn at(&self, room: &std::path::Path) -> Vec<String> {
         let want = real(&room.to_string_lossy());
         self.0.iter().filter(|(_, at)| at.starts_with(&want)).map(|(handle, _)| handle.clone()).collect()
@@ -735,8 +859,19 @@ impl PaneHost for Typing {
         self.inner.custody_leader(pane, owns)
     }
     fn start(&self, start: &Start) -> Result<String, HostError> { self.inner.start(start) }
+    /// The harness stamps a first turn on its argv as typed by a person.
+    fn start_saying(&self, start: &Start, said: Option<&str>) -> Result<String, HostError> {
+        if let Some(said) = said {
+            fleetd_infra::panetyped::record_quietly(&self.global, &format!("{}/start", self.inner.name()), None, said, self.ledger);
+        }
+        self.inner.start(start)
+    }
     fn tail(&self, handle: &str, lines: usize) -> Result<String, HostError> { self.inner.tail(handle, lines) }
     fn tail_held(&self, handle: &str, lines: usize) -> Result<String, HostError> { self.inner.tail_held(handle, lines) }
+    fn tail_readable(&self, handle: &str, lines: usize) -> Result<Readable, HostError> { self.inner.tail_readable(handle, lines) }
+    fn tail_readable_within(&self, handle: &str, lines: usize, wait: std::time::Duration) -> Result<Readable, HostError> {
+        self.inner.tail_readable_within(handle, lines, wait)
+    }
     fn answer(&self, handle: &str, keys: &str) -> Result<(), HostError> {
         self.typed("answer", handle, keys);
         self.inner.send(handle, keys, false)
@@ -752,6 +887,7 @@ impl PaneHost for Typing {
         Ok(())
     }
     fn look(&self, handle: &str, lines: usize) -> Result<(String, Draft), HostError> { self.inner.look(handle, lines) }
+    fn at_question(&self, handle: &str) -> Option<HostError> { self.unasked(handle).err() }
     /// The question guard and the empty box rest on the same look, and the adapter's plain send follows it: a running turn
     /// gives no receipt of a turn start to wait for, so only the box is asked afterwards whether the line left it.
     fn send_into_bare(&self, handle: &str, text: &str) -> Result<(), HostError> {
@@ -781,6 +917,7 @@ impl PaneHost for Typing {
         self.inner.stop_owned(pane, within_s, owns)
     }
     fn close_dead_tabs(&self, titles: &[String], used: &str) -> String { self.inner.close_dead_tabs(titles, used) }
+    fn fit_pane(&self, handle: &str) -> String { self.inner.fit_pane(handle) }
     fn draft(&self, handle: &str) -> Option<Draft> { self.inner.draft(handle) }
     fn parked(&self, handle: &str) -> Option<bool> { self.inner.parked(handle) }
     fn reads_composer(&self) -> bool { self.inner.reads_composer() }
@@ -802,12 +939,17 @@ impl PaneHost for Typing {
     fn title(&self, handle: &str, label: &str) -> Result<(), HostError> { self.inner.title(handle, label) }
     fn mount_of(&self, handle: &str) -> Option<String> { self.inner.mount_of(handle) }
     fn landed(&self, handle: &str) -> Landed { self.inner.landed(handle) }
+    fn tab_groups(&self, pane_key: &str) -> Result<Option<TabGroups>, HostError> { self.inner.tab_groups(pane_key) }
+    fn move_tab(&self, pane_key: &str, from: &TabGroups, to: &GroupMove) -> Result<TabGroups, HostError> { self.inner.move_tab(pane_key, from, to) }
     fn replace(&self, handle: &str, start: &Start) -> Result<String, HostError> { self.inner.replace(handle, start) }
     fn worktree_inventory(&self) -> Result<Vec<(String, Option<String>)>, HostError> { self.inner.worktree_inventory() }
     fn rate_limits(&self, timeout: Option<f64>, refresh: bool) -> Option<Result<serde_json::Value, HostError>> {
         self.inner.rate_limits(timeout, refresh)
     }
     fn kept_copies(&self, user_home: &std::path::Path) -> Vec<std::path::PathBuf> { self.inner.kept_copies(user_home) }
+    fn status_plugin(&self, user_home: &std::path::Path) -> Option<&'static str> { self.inner.status_plugin(user_home) }
+    fn workspace_note(&self, folder: &str) -> Option<Result<Option<String>, HostError>> { self.inner.workspace_note(folder) }
+    fn set_workspace_note(&self, folder: &str, note: &str) -> Result<(), HostError> { self.inner.set_workspace_note(folder, note) }
     fn projects(&self) -> Option<Result<Vec<Project>, HostError>> { self.inner.projects() }
     fn remove_project(&self, id: &str) -> Result<(), HostError> { self.inner.remove_project(id) }
 }
@@ -848,10 +990,7 @@ fn claude_box(screen: &str) -> Option<String> {
 
 const CLAUDE_PROMPT: char = '\u{276f}';
 
-/// A rule over a box, plain or with a session's name written into it: three rule marks at least, and one at its end.
-fn rules_off(row: &str) -> bool {
-    row.trim().starts_with("\u{2500}\u{2500}\u{2500}") && row.trim().ends_with('\u{2500}')
-}
+use fleetd_bones::seat_passes::rules_off;
 
 /// [`claude_box`]'s text and the rows drawn under it.
 fn claude_box_over(screen: &str) -> Option<(String, Vec<&str>)> {
@@ -865,6 +1004,80 @@ fn claude_box_over(screen: &str) -> Option<(String, Vec<&str>)> {
 /// The most rows Claude Code draws under its input box. More than that and the box is not the screen's live one.
 const CLAUDE_FOOTER_ROWS: usize = 12;
 
+/// Whether the rows drawn under a box are the program's footer and nothing else.
+fn only_a_footer(under: &[&str]) -> bool {
+    under.iter().filter(|row| !row.is_empty()).count() <= CLAUDE_FOOTER_ROWS && !under.iter().any(|row| rules_off(row) || row.trim_start().starts_with(CLAUDE_PROMPT))
+}
+
+/// The words Claude Code's menus end with. Its input box and footer never draw them ("esc to interrupt" is a turn's).
+const MENU_FOOT: [&str; 4] = ["enter to confirm", "enter to select", "esc to cancel", "esc to exit"];
+
+/// Whether `held`, the rows from a prompt sign on, are a menu's: the sign is the cursor of its options too ("❯ 1. Yes").
+fn a_choice(held: &str, under: &[&str]) -> bool {
+    let numbered = held.trim_start().split_once(['.', ')']).is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    let foot = |row: &str| MENU_FOOT.iter().any(|words| row.to_lowercase().contains(words));
+    numbered || foot(held) || under.iter().any(|row| foot(row))
+}
+
+/// Whether Claude Code's input box is the live thing on `screen`, empty or not, a turn running over it or not. A
+/// pane too short for the whole box ends at its bare prompt under the rule; a menu's cursor row always has words.
+pub fn claude_box_live(screen: &str) -> bool {
+    if let Some((held, under)) = claude_box_over(screen) {
+        return only_a_footer(&under) && !a_choice(&held, &under);
+    }
+    let rows: Vec<&str> = screen.lines().map(str::trim_end).filter(|row| !row.is_empty()).collect();
+    matches!(rows[..], [.., over, last] if rules_off(over) && last.strip_prefix(CLAUDE_PROMPT).is_some_and(|held| held.trim().is_empty()))
+}
+
+/// What an automatic line's answer says of a Claude Code pane that shows no input box.
+pub const UNKNOWN_PAGE: &str = "a page stands there that fleet does not know";
+/// The most words of an unknown page's heading a refusal names.
+const HEADING_WORDS: usize = 6;
+
+/// The first words under the last rule (or box edge) of `screen`, where a dialog writes its heading, up to the first one that is
+/// no plain word (a path, an address).
+fn page_heading(screen: &str) -> Option<String> {
+    let rows: Vec<&str> = screen.lines().collect();
+    heading_of(&rows[rows.iter().rposition(|row| page_edge(row))? + 1..])
+}
+
+/// Whether `row` is the edge a page is drawn under: a rule, a box's top, or the thin block Claude Code 2.1.355 draws over its
+/// account question (`tests/fixtures/claude-2.1.355-account-choose.txt`).
+pub(crate) fn page_edge(row: &str) -> bool {
+    matches!(row.trim().chars().next(), Some('\u{2500}' | '\u{256d}' | '\u{250c}' | '\u{2594}'))
+}
+
+/// The heading of the page whose rows are `rows`.
+pub(crate) fn heading_of(rows: &[&str]) -> Option<String> {
+    let words = rows.iter().map(|row| row.trim_matches(|c: char| c.is_whitespace() || ('\u{2500}'..='\u{259f}').contains(&c))).find(|row| !row.is_empty())?;
+    let plain = |word: &&str| word.trim_end_matches(['?', '.', ',', ':', '!']).chars().all(|c| c.is_alphabetic() || c == '\'' || c == '-');
+    let said = words.split_whitespace().take_while(plain).take(HEADING_WORDS).collect::<Vec<_>>().join(" ");
+    (!said.is_empty()).then_some(said)
+}
+
+/// Why an automatic line waits before a Claude Code pane whose screen is `screen`, or Ok while its input box shows. The host's
+/// draft is no proof: Orca names none for an empty box and none under a dialog.
+fn claude_page(screen: Result<String, HostError>) -> Result<(), String> {
+    match screen {
+        Err(e) => Err(format!("its screen could not be read ({e}), so whether its input box shows is unknown")),
+        Ok(screen) if screen.trim().is_empty() => Err(format!("{UNKNOWN_PAGE} (its screen reads blank)")),
+        Ok(screen) if claude_box_live(&screen) => Ok(()),
+        Ok(screen) => Err(match page_heading(&screen) {
+            Some(said) => format!("{UNKNOWN_PAGE} (it begins {said:?})"),
+            None => UNKNOWN_PAGE.to_owned(),
+        }),
+    }
+}
+
+/// [`claude_page`] on `handle` now. A screen caught between two draws is looked at once more after `settle_s`; a question fleet
+/// knows keeps its own answer ([`crate::cliprompt::ASKING`]).
+fn claude_box_seen(host: &dyn PaneHost, handle: &str, settle_s: f64, sleep: &mut dyn FnMut(f64)) -> Result<(), HostError> {
+    let look = || claude_page(host.tail(handle, SUBMIT_TAIL_LINES));
+    if look().is_ok() { return Ok(()); }
+    sleep(settle_s);
+    look().map_err(|why| host.at_question(handle).unwrap_or_else(|| HostError::refused(why)))
+}
+
 /// Whether one look at a pane proves Claude Code's input box empty, else why not. Two things must hold together.
 /// The SCREEN draws the box bare as its last thing, only the program's footer under it: a question, a shell line or
 /// later output under a box drawn earlier leaves that one no live box. And the HOST names no text: Orca takes typed
@@ -877,8 +1090,7 @@ fn bare_claude_box(screen: &str, draft: &Draft) -> Result<(), String> {
         _ => return Err("its input box is not proved empty".to_owned()),
     }
     let (held, under) = claude_box_over(screen).ok_or("its screen shows no input box")?;
-    let footer = under.iter().filter(|row| !row.is_empty()).count() <= CLAUDE_FOOTER_ROWS && !under.iter().any(|row| rules_off(row) || row.trim_start().starts_with(CLAUDE_PROMPT));
-    match (held.is_empty(), footer) {
+    match (held.is_empty(), only_a_footer(&under)) {
         (true, true) => Ok(()),
         (false, _) => Err("its input box holds text".to_owned()),
         (_, false) => Err("its screen shows something else under its input box".to_owned()),
@@ -958,9 +1170,6 @@ pub(crate) fn shows_input_box(screen: &str) -> bool {
 ///
 /// The name and the box travel together as [`DetectedHost`] so the tuple type names them.
 pub type DetectedHost = (String, Box<dyn PaneHost>);
-
-/// The handles [`reattach_orphans`] reattached, and the `(handle, why)` of those it could not.
-pub type ReattachOutcome = (Vec<String>, Vec<(String, String)>);
 
 pub fn detect(settings: &dyn Settings) -> Result<Option<DetectedHost>, HostError> {
     let name = settings.text("seats.pane_host")?;
@@ -1076,107 +1285,7 @@ pub fn draft_counts(agent: Option<&str>) -> bool {
     }
 }
 
-// The setting's own doc names what must exist before it may be turned on: the ACTUAL SEND, not the
-// earlier metadata read, must enforce that a relay lands only in a strictly proven parked target.
-// The decision below is that precondition, and it lives on the send path ([`Gated::relay_into`]).
-
 pub const PANE_ENV: &str = "ORCA_TERMINAL_HANDLE";
-
-/// This is the caller's identity for the parked-relay exception (conjunct 3). A process whose
-/// environment names no pane — or a blank one — is not positively identified, and the exception never
-/// applies to it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Caller {
-    handle: String,
-}
-
-impl Caller {
-    /// A caller identified by its own pane handle, or `None` for a blank name (an unproven caller).
-    pub fn new(handle: &str) -> Option<Self> {
-        let handle = handle.trim();
-        (!handle.is_empty()).then(|| Self {
-            handle: handle.to_owned(),
-        })
-    }
-
-    /// The caller this process is, from its own environment; `None` when the host named no pane.
-    pub fn from_env() -> Option<Self> {
-        std::env::var(PANE_ENV).ok().as_deref().and_then(Self::new)
-    }
-}
-
-/// A send shaped as an ORDINARY RELAY: one line of STATIC text typed with an explicit Enter.
-///
-/// Conjunct 2 of the parked-relay precondition. Only [`Relay::new`] builds one, and it refuses text
-/// that carries any control character of its own (a newline or Enter, an escape, a tab): such a send
-/// is a different shape and keeps the original presence protection. The explicit Enter is the
-/// carriage itself — [`Gated::relay_into`] is the relay-shaped sender and always submits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Relay {
-    text: String,
-}
-
-impl Relay {
-    /// One static line, or `None` when `text` is empty or carries a control character of its own.
-    pub fn new(text: &str) -> Option<Self> {
-        let static_line = !text.is_empty() && !text.chars().any(char::is_control);
-        static_line.then(|| Self {
-            text: text.to_owned(),
-        })
-    }
-
-    /// A relay judged by ANOTHER path's own classifier — a rule host that proved the shape from the
-    /// argv (static text with an explicit Enter, `rules/pane_typing.ts`'s `ordinaryRelay`) and never saw
-    /// the text. Conjunct 2 is the SHAPE and only that, so no text is invented here: the caller's
-    /// measured shape stands in, and the other three conjuncts are proved as usual.
-    pub fn judged() -> Self {
-        Self { text: String::new() }
-    }
-
-    /// The text this relay types.
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-}
-
-/// Conjuncts 1-3 of the parked-relay precondition — every one of them host-free.
-pub fn relay_candidate(
-    enabled: bool,
-    relay: Option<&Relay>,
-    caller: Option<&Caller>,
-    handle: &str,
-) -> bool {
-    enabled
-        && relay.is_some()
-        && caller.is_some_and(|caller| caller.handle != handle)
-}
-
-/// The whole parked-relay decision: may this send skip the changing-composer person inference?
-///
-/// THE FOUR CONJUNCTS, all required, each independently refusable (the setting's own doc,
-/// `seats.parked_relay_enabled`):
-/// 1. the opt-in is explicitly on (shipped `false`; a missing or unreadable key is OFF);
-/// 2. the send is static text with an explicit Enter ([`Relay`]);
-/// 3. the caller is positively identified and is NOT the target pane's own seat;
-/// 4. the host STRICTLY proves the target a connected, unmounted saved tab.
-///
-/// ANY failure keeps the original presence protection. `parked` is the host's strict read passed in
-/// by the caller, so this decision spends no host query of its own; `None` — no such query on the
-/// host, an unread host, an absent or duplicated handle — is NOT proof and refuses the exception.
-pub fn parked_relay_waives(
-    enabled: bool,
-    relay: Option<&Relay>,
-    caller: Option<&Caller>,
-    handle: &str,
-    parked: Option<bool>,
-) -> bool {
-    relay_candidate(enabled, relay, caller, handle) && parked == Some(true)
-}
-
-/// The parked-relay opt-in from settings (`seats.parked_relay_enabled`), shipped `false`.
-pub fn parked_relay_enabled(settings: &dyn Settings) -> bool {
-    settings.flag("seats.parked_relay_enabled").unwrap_or(false)
-}
 
 /// First by its terminal's session leader (`leader`, the session field of `/proc/<pid>/stat`), which a host row names:
 /// that binding survives a host that reissues its handles, as Orca does when it reattaches an orphaned terminal. Two
@@ -1482,9 +1591,8 @@ pub struct Gated<'a> {
     holds: Option<&'a dyn Holds>,
     settle_s: f64,
     harness: Option<String>,
-    /// `seats.parked_relay_enabled`, shipped `false`: the parked-relay exception ([`parked_relay_waives`])
-    /// is consulted on [`Gated::relay_into`]'s send path only, and only when this is on.
-    parked_relay_enabled: bool,
+    /// The line is fleet's own ([`Gated::automatic`]).
+    automatic: bool,
 }
 
 /// The answer a gated send gives: typed, held, or refused with a reason.
@@ -1508,23 +1616,17 @@ impl<'a> Gated<'a> {
             holds,
             settle_s,
             harness: None,
-            parked_relay_enabled: false,
+            automatic: false,
         }
+    }
+
+    pub fn automatic(mut self, automatic: bool) -> Self {
+        self.automatic = automatic;
+        self
     }
 
     pub fn with_harness(mut self, harness: Option<&str>) -> Self {
         self.harness = harness.map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned);
-        self
-    }
-
-    /// The parked-relay opt-in (`seats.parked_relay_enabled`), read once with [`parked_relay_enabled`].
-    ///
-    /// A caller that omits it leaves it OFF, so a forgotten read can only keep the original protection.
-    /// Even ON, the exception needs the other three conjuncts (static text + Enter, a positively
-    /// identified distinct caller, and a strictly proven parked target) and applies only to
-    /// [`Gated::relay_into`].
-    pub fn with_parked_relay(mut self, enabled: bool) -> Self {
-        self.parked_relay_enabled = enabled;
         self
     }
 
@@ -1538,15 +1640,6 @@ impl<'a> Gated<'a> {
         self.type_into_bounded(seat, handle, text, &mut clock, None)
     }
 
-    /// Type an ORDINARY RELAY (`text` + explicit Enter) into `seat`'s pane `handle`.
-    ///
-    /// The waiver is spent HERE, on the send path, and nowhere earlier: it can only let a relay past the
-    /// presence inference an otherwise-ordinary send would run. A refused host send, a held seat, an
-    /// unread box read, or any send whose shape is not static text + Enter behaves exactly as
-    /// [`Gated::type_into`] does. `caller` is the sending process's own identity ([`Caller::from_env`]);
-    /// `None`, an unreadable setting, or a host with no strict parked query leaves the original
-    /// protection in force.
-    ///
     /// One line into a Claude Code pane whose turn is RUNNING: the program queues it and reads it between two calls.
     ///
     /// Stricter than [`Gated::type_into`], whose Claude Code rule lets text in the box pass as the program's own grey
@@ -1600,10 +1693,15 @@ impl<'a> Gated<'a> {
         }
     }
 
-    /// A line the host refused. One refused at its CLI's own question is HELD, the answer every resident pass spends
+    /// Why an automatic line waits before a Claude Code pane that shows no input box ([`claude_box_seen`]), or None.
+    fn no_box(&self, handle: &str, clock: &mut BoxClock<'_>) -> Option<Typed> {
+        claude_box_seen(self.host, handle, self.settle_s, clock.sleep).err().map(|e| Self::unsent(e.to_string()))
+    }
+
+    /// A line the host refused. One refused at its CLI's own question, or at a page fleet does not know, is HELD, the answer every resident pass spends
     /// nothing on, so it is asked again once the question is gone; any other is refused.
     fn unsent(why: String) -> Typed {
-        if why.contains(&format!("[{}]", crate::cliprompt::ASKING)) {
+        if why.contains(&format!("[{}]", crate::cliprompt::ASKING)) || why.contains(UNKNOWN_PAGE) {
             Typed::Held { episode: episode_of(&why), why }
         } else { Typed::Refused(why) }
     }
@@ -1611,35 +1709,13 @@ impl<'a> Gated<'a> {
     /// [`Gated::type_into`] on the caller's clock. `ready`, when given, is the caller's last check before the line is typed: an
     /// `Err` types nothing.
     pub fn type_into_bounded(&self, seat: &str, handle: &str, text: &str, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>) -> Typed {
-        self.type_into_bounded_with_relay_caller(seat, handle, text, clock, ready, None)
-    }
-
-    /// [`Gated::type_into_bounded`] for an ORDINARY RELAY line (static text, explicit Enter), with the
-    /// parked-relay waiver ([`parked_relay_waives`]) consulted on the send path: `caller` is the sending
-    /// process's own identity ([`Caller::from_env`]). Every other behavior is identical — the waiver
-    /// spends on the changing-composer person inference only, never on the box probe's empty-box proof
-    /// or the hold gate, and `None` keeps the original protection.
-    pub fn relay_into_bounded(&self, seat: &str, handle: &str, text: &str, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>, caller: Option<&Caller>) -> Typed {
-        self.type_into_bounded_with_relay_caller(seat, handle, text, clock, ready, caller)
-    }
-
-    /// The one bounded send: the hold gate, the presence inference, the box probe and the send itself.
-    /// `relay_caller`, when given, is the only way the parked-relay waiver is ever consulted (and only
-    /// when [`Gated::parked_relay_enabled`] is on AND [`parked_relay_waives`] holds).
-    fn type_into_bounded_with_relay_caller(&self, seat: &str, handle: &str, text: &str, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>, relay_caller: Option<&Caller>) -> Typed {
         if let Hold::Held { why, episode } = hold_gate(self.holds, seat) { return Typed::Held { why, episode }; }
         let agent = self.agent_in(handle);
         let counts = draft_counts(agent.as_deref());
+        // Before the probe's own key, and once more as the last look before the line.
+        if let Some(refused) = (self.automatic && !counts).then(|| self.no_box(handle, clock)).flatten() { return refused; }
         let mut read = || -> Draft { self.host.draft(handle).unwrap_or(Err(HostError::unreadable("no draft slot"))) };
-        let mut person = if counts { None } else { attended(&mut read, self.settle_s, clock.sleep) };
-        if let Some(caller) = relay_caller {
-            if let Some(relay) = Relay::new(text).as_ref().filter(|_| person.is_some()) {
-                let parked = self.host.parked(handle);
-                if parked_relay_waives(self.parked_relay_enabled, Some(relay), Some(caller), handle, parked) {
-                    person = None;
-                }
-            }
-        }
+        let person = if counts { None } else { attended(&mut read, self.settle_s, clock.sleep) };
         let draft = read();
         // TEXT AT REST IN A CLAUDE CODE BOX IS ASKED, NOT GUESSED: it is the program's grey suggestion or a person's half line,
         // and the line and its Enter went in behind either. One key tells them apart ([`box_probe`]): a suggestion is gone
@@ -1669,130 +1745,8 @@ impl<'a> Gated<'a> {
         if let Some(check) = ready {
             if let Err(why) = check((clock.now)()) { return Typed::Refused(why); }
         }
+        if let Some(refused) = (self.automatic && !counts).then(|| self.no_box(handle, clock)).flatten() { return refused; }
         self.host.send(handle, text, true).map_or_else(|e| Self::unsent(e.to_string()), |()| Typed::Sent)
-    }
-}
-
-
-/// A bounded, time-held view of one host's list and tails, so a walk over many seats asks the host once.
-pub struct Hosts<H: PaneHost> {
-    host: H,
-    pane_list_ttl_s: f64,
-    kept_max_s: f64,
-    pane_tail_ttl_s: f64,
-    tail_cache_entries: usize,
-    held: Option<(f64, Vec<Pane>)>,
-    tails: Vec<TailEntry>,
-    epoch: u64,
-}
-
-struct TailEntry {
-    handle: String,
-    lines: usize,
-    at: f64,
-    text: String,
-}
-
-impl<H: PaneHost> Hosts<H> {
-    /// Build the cache around `host`, reading its TTL and bound from settings.
-    pub fn new(host: H, settings: &dyn Settings) -> Result<Self, HostError> {
-        Ok(Self {
-            host,
-            pane_list_ttl_s: settings.number("seats.pane_list_ttl_s")?,
-            kept_max_s: settings.number("seats.kept_max_s")?,
-            pane_tail_ttl_s: settings.number("seats.pane_tail_ttl_s")?,
-            tail_cache_entries: tail_cache_entries(settings)?,
-            held: None,
-            tails: Vec::new(),
-            epoch: 0,
-        })
-    }
-
-    /// The host under the cache.
-    pub fn host(&self) -> &H {
-        &self.host
-    }
-
-    /// The panes, held for `seats.pane_list_ttl_s`, else read now. `(rows, error)`: `Ok` is a reading,
-    /// `Err` is UNKNOWN, never an empty list.
-    pub fn panes(&mut self, now: f64) -> Result<Vec<Pane>, HostError> {
-        self.held_or_read(now, self.pane_list_ttl_s)
-    }
-
-    pub fn panes_kept(&mut self, now: f64) -> Result<Vec<Pane>, HostError> {
-        self.held_or_read(now, self.kept_max_s)
-    }
-
-    /// The held list while it is younger than `max_age_s`, else a list read now.
-    fn held_or_read(&mut self, now: f64, max_age_s: f64) -> Result<Vec<Pane>, HostError> {
-        match &self.held {
-            Some((at, rows)) if now - at < max_age_s => Ok(rows.clone()),
-            _ => self.read_panes(now),
-        }
-    }
-
-    fn read_panes(&mut self, now: f64) -> Result<Vec<Pane>, HostError> {
-        let epoch = self.epoch;
-        let rows = self.host.list(None)?;
-        let rows = dedupe_panes(rows)?;
-        if epoch == self.epoch {
-            self.held = Some((now, rows.clone()));
-        }
-        Ok(rows)
-    }
-
-    /// The agent the host names in pane `handle`, or `None`.
-    pub fn agent(&mut self, handle: &str, now: f64) -> Result<Option<String>, HostError> {
-        let rows = self.panes(now)?;
-        Ok(rows
-            .into_iter()
-            .find(|row| row.handle == handle)
-            .and_then(|row| row.agent))
-    }
-
-    /// The pane's last `lines` lines, held for `seats.pane_tail_ttl_s`; `fresh` reads now.
-    pub fn tail(&mut self, handle: &str, lines: usize, now: f64, fresh: bool) -> Result<String, HostError> {
-        if !fresh {
-            if let Some(entry) = self
-                .tails
-                .iter()
-                .find(|entry| entry.handle == handle && entry.lines == lines)
-            {
-                if now - entry.at < self.pane_tail_ttl_s {
-                    let text = entry.text.clone();
-                    // A HIT is a use: move it to the recent end.
-                    self.tails.retain(|e| !(e.handle == handle && e.lines == lines));
-                    self.tails.push(TailEntry {
-                        handle: handle.to_owned(),
-                        lines,
-                        at: now,
-                        text: text.clone(),
-                    });
-                    return Ok(text);
-                }
-                self.tails.retain(|e| !(e.handle == handle && e.lines == lines));
-            }
-        }
-        let epoch = self.epoch;
-        let text = self.host.tail(handle, lines)?;
-        if epoch == self.epoch {
-            self.tails.push(TailEntry {
-                handle: handle.to_owned(),
-                lines,
-                at: now,
-                text: text.clone(),
-            });
-            while self.tails.len() > self.tail_cache_entries {
-                self.tails.remove(0);
-            }
-        }
-        Ok(text)
-    }
-
-    pub fn forget(&mut self) {
-        self.held = None;
-        self.tails.clear();
-        self.epoch = self.epoch.wrapping_add(1);
     }
 }
 
@@ -1821,103 +1775,6 @@ pub(crate) fn dedupe_panes(rows: Vec<Pane>) -> Result<Vec<Pane>, HostError> {
         }
     }
     Ok(rows)
-}
-
-
-/// What to do with each orphaned pane a fresh list named.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OrphanPlan {
-    /// Orphans to reattach (their saved tab is gone).
-    pub reattach: Vec<String>,
-    /// Orphans already parked (their saved tab stands): alive, never reattached.
-    pub parked: Vec<String>,
-}
-
-/// Plan the orphans a host listed: each is either reattached or named as parked, never silently
-/// dropped (the lane brief's `an_orphaned_pane_is_reattached_or_named_not_silently_dropped`).
-pub fn plan_orphans(rows: &[Pane]) -> Result<OrphanPlan, HostError> {
-    let mut plan = OrphanPlan {
-        reattach: Vec::new(),
-        parked: Vec::new(),
-    };
-    for row in rows {
-        if row.orphaned && row.parked {
-            return Err(HostError::Unreadable(format!(
-                "pane {} is both orphaned and parked",
-                row.handle
-            )));
-        }
-        if row.parked {
-            plan.parked.push(row.handle.clone());
-        } else if row.orphaned {
-            plan.reattach.push(row.handle.clone());
-        }
-    }
-    Ok(plan)
-}
-
-/// Reattach every orphan the host listed, naming each one it could not; returns the handles reattached
-/// and the `(handle, why)` of those it could not. A parked orphan is left mounted (never reattached).
-pub fn reattach_orphans(
-    host: &dyn PaneHost,
-    settings: &dyn Settings,
-    timeout: Option<f64>,
-) -> Result<ReattachOutcome, HostError> {
-    let rows = host.list(timeout)?;
-    let plan = plan_orphans(&rows)?;
-    let mut done = Vec::new();
-    let mut failed = Vec::new();
-    if !settings.flag("seats.reattach_orphans")? {
-        // The setting is off: the orphans are named, not reattached, and not dropped.
-        for handle in plan.reattach {
-            failed.push((handle, "seats.reattach_orphans is off".to_owned()));
-        }
-        return Ok((done, failed));
-    }
-    if !plan.reattach.is_empty() {
-        const END_FOCUS_DEFAULT: &str = "restore";
-        let end_focus = settings.text("seats.reattach_end_focus").unwrap_or_else(|_| END_FOCUS_DEFAULT.to_owned());
-        if !matches!(end_focus.as_str(), "restore" | "lead" | "off") {
-            return Err(HostError::unreadable(format!(
-                "setting seats.reattach_end_focus is not a choice (got {end_focus:?})"
-            )));
-        }
-    }
-
-    let cap = settings.count("seats.reattach_orphans_per_hour").unwrap_or(1);
-    for (i, handle) in plan.reattach.into_iter().enumerate() {
-        if i as i64 >= cap {
-            failed.push((handle, format!(
-                "orphaned again after {cap} re-adopt(s) this hour (seats.reattach_orphans_per_hour); \
-                 left orphaned until the hour clears: the pane host keeps dropping its tab"
-            )));
-            continue;
-        }
-        match host.reattach(&handle) {
-            Ok(()) => done.push(handle),
-            Err(err) => failed.push((handle, err.to_string())),
-        }
-    }
-    if !done.is_empty() {
-        let mode = settings.text("seats.reattach_end_focus").unwrap_or_default();
-        if mode != "off" {
-            let seat = settings.text("seats.reattach_end_seat").unwrap_or_default().trim().to_owned();
-            let seat = if seat.is_empty() {
-                settings.text("seats.integrator_seat").unwrap_or_default().trim().to_owned()
-            } else {
-                seat
-            };
-            if !seat.is_empty() {
-                let rows = host.list(timeout).unwrap_or_default();
-                if let Some(target) = rows.iter().find(|p| {
-                    p.live() && (p.title.as_deref() == Some(seat.as_str()) || p.tab_title.as_deref() == Some(seat.as_str()))
-                }) {
-                    let _ = host.reattach(&target.handle);
-                }
-            }
-        }
-    }
-    Ok((done, failed))
 }
 
 
@@ -2005,26 +1862,7 @@ pub(crate) fn stderr_or<'a>(stdout: &'a str, stderr: &'a str) -> String {
     }
 }
 
-pub(crate) fn shlex_quote(word: &str) -> String {
-    if !word.is_empty()
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
-    {
-        return word.to_owned();
-    }
-    format!("'{}'", word.replace('\'', "'\"'\"'"))
-}
-
-/// The process's monotonic-ish wall clock in seconds (system time since the epoch). The verbs use it
-/// only for relative ages and the retirement deadline; a clock skew changes those, never a decision
-/// about what the host said.
-pub(crate) fn now_secs() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
+pub(crate) use fleetd_infra::shell::quote as shlex_quote;
 
 const MAX_HOST_DURATION_S: f64 = 86_400.0 * 365.0;
 
@@ -2124,6 +1962,9 @@ pub mod orca {
     use super::*;
     use crate::clock::{self, SharedClock};
 
+    mod fit;
+    mod groups;
+    mod notes;
     mod samepane;
 
     /// The longest frame line a runtime may send (16 MiB), node_runner's `WATCH_LINE_MAX_BYTES`: one JSON frame of
@@ -2169,6 +2010,33 @@ pub mod orca {
         fn run(&self, exe: &str, args: &[&str], cwd: Option<&str>, cap: f64) -> Result<std::process::Output, String>;
     }
 
+    /// The program a bare `orca` (the shipped `seats.orca_exe`) means: the IDE's own `~/.local/bin/orca-ide`, then `orca-ide`
+    /// on PATH, then `orca` on PATH unless that is GNOME's screen reader. A stock Ubuntu desktop has the screen reader under
+    /// the same name, and it takes words it does not know as a plain start: it would read the person's screen aloud. Any
+    /// other word is the person's own choice and stands as it is.
+    pub fn program(exe: &str) -> Result<String, HostError> {
+        program_in(&expand_home("~/.local/bin/orca-ide"), std::env::var_os("PATH").as_deref(), exe)
+    }
+
+    /// [`program`] over a given registered launcher and PATH.
+    pub fn program_in(registered: &str, path: Option<&std::ffi::OsStr>, exe: &str) -> Result<String, HostError> {
+        if !matches!(exe.trim(), "" | "orca") {
+            return Ok(exe.to_owned());
+        }
+        let found = [registered, "orca-ide", "orca"].iter().find_map(|name| which_on(path, name));
+        let Some(found) = found else {
+            return Err(HostError::unreadable("no Orca IDE on this machine: neither orca-ide nor orca is on PATH"));
+        };
+        // Both of the IDE's launchers are shell scripts or programs; the screen reader is a Python script.
+        // The IDE installs its command as a link, and read_head follows none.
+        let head = std::fs::canonicalize(&found).and_then(|real| fleetd_infra::fs::read_head(&real, 256)).map_err(|e| HostError::unreadable(format!("{} does not read: {e}", found.display())))?;
+        let first = String::from_utf8_lossy(head.split(|b| *b == b'\n').next().unwrap_or_default()).into_owned();
+        if first.starts_with("#!") && first.contains("python") {
+            return Err(HostError::unreadable(format!("{} is GNOME's screen reader, not the Orca IDE: set seats.orca_exe to the IDE's own program", found.display())));
+        }
+        Ok(found.to_string_lossy().into_owned())
+    }
+
     struct CliRunner;
     impl Runner for CliRunner {
         fn run(&self, exe: &str, args: &[&str], cwd: Option<&str>, cap: f64) -> Result<std::process::Output, String> {
@@ -2178,6 +2046,9 @@ pub mod orca {
             run_capped(&mut cmd, cap)
         }
     }
+
+    /// Fleet's plugin that tells Orca's window a seat's state ([`PaneHost::status_plugin`]): plugins/fleet-orca-status.
+    pub const STATUS_PLUGIN: &str = "fleet-orca-status";
 
     /// The Orca adapter. Programme path, timeouts and the placement order all come from settings.
     pub struct Orca {
@@ -2202,6 +2073,8 @@ pub mod orca {
         landings: std::sync::Mutex<BTreeMap<String, Landed>>,
         /// How a seat started again gets its old pane back.
         same_pane: samepane::SamePane,
+        /// `seats.orca_pane_min_cols`: a pane a start made narrower is given a readable grid ([`fit`]).
+        fit: fit::Fit,
         /// `seats.pane_tail_ttl_s`: how old a held screen [`PaneHost::tail_held`] may answer from (0 reads every time).
         pane_tail_ttl_s: f64,
         /// `seats.pane_tail_cache_entries`: how many panes' screens the process's screen cache holds.
@@ -2261,6 +2134,7 @@ pub mod orca {
                 mounts: std::sync::Mutex::new(BTreeMap::new()),
                 landings: std::sync::Mutex::new(BTreeMap::new()),
                 same_pane: samepane::SamePane::read(settings),
+                fit: fit::Fit::read(settings),
                 // An unreadable TTL holds nothing (every look reads now), never a screen held forever.
                 pane_tail_ttl_s: settings.number("seats.pane_tail_ttl_s").map_or(0.0, |s| s.max(0.0)),
                 screen_entries: super::tail_cache_entries(settings)?,
@@ -2310,11 +2184,6 @@ pub mod orca {
         /// The placement order this adapter reads NOW (`seats.orca_place_order` captured at build).
         pub fn order(&self) -> &[String] {
             &self.place_order
-        }
-
-        /// Orca's user-data dir (`seats.orca_user_data`), under which its runtime metadata lives.
-        pub fn user_data(&self) -> &str {
-            &self.user_data
         }
 
         pub fn runtime_path(&self) -> Option<std::path::PathBuf> {
@@ -2425,11 +2294,13 @@ pub mod orca {
                     REQUEST_SPAWN_REFUSED,
                 ));
             }
+            // An injected runner starts nothing, so it is handed the word as it stands.
+            let exe = if self.runner.is_none() { program(&self.exe).map_err(|e| HostError::unreadable(format!("{label}: {e}")))? } else { self.exe.clone() };
             if self.runner.is_none() { note_spawn(&label, self.spawn_alarm_per_min); }
             let mut argv = args.to_vec();
             argv.push("--json");
             let runner: &dyn Runner = self.runner.as_deref().unwrap_or(&CliRunner);
-            let output = runner.run(&self.exe, &argv, cwd, self.cap(timeout)).map_err(|why| HostError::unreadable(format!("{label}: {why}")))?;
+            let output = runner.run(&exe, &argv, cwd, self.cap(timeout)).map_err(|why| HostError::unreadable(format!("{label}: {why}")))?;
             let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             let parsed: Option<serde_json::Value> = serde_json::from_str(stdout.trim()).ok();
             if let Some(reply) = parsed.as_ref().and_then(|v| v.as_object()) {
@@ -2568,7 +2439,6 @@ pub mod orca {
             let reply = self.call(&["terminal", "list", "--include-visual-layouts"], None).ok()?;
             strict_parked_from_reply(&reply, handle)
         }
-
 
     }
 
@@ -2765,16 +2635,12 @@ pub mod orca {
     pub const SPAWN_ALARM_PER_MIN_DEFAULT: u64 = 6;
     const SPAWN_WINDOW_S: f64 = 60.0;
 
-    fn epoch_now() -> f64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-    }
-
     /// Count one CLI spawn; past `bar` spawns in the last minute, say so on stderr (the front's journal) at most once a
     /// minute, naming the verb that crossed it.
     fn note_spawn(label: &str, bar: u64) {
         CLI_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         note_verb(label, true);
-        let now = epoch_now();
+        let now = crate::record::now_epoch();
         let mut window = SPAWN_WINDOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (times, last_alarm) = &mut *window;
         times.push_back(now);
@@ -2794,7 +2660,7 @@ pub mod orca {
     /// calls, screen reads the process's cache answered, per verb (`by_verb`, so a send reads as socket calls against
     /// CLI spawns) which transport carried it, and CLI starts `fleetd.request_spawn` refused.
     pub fn spawn_report() -> serde_json::Value {
-        let now = epoch_now();
+        let now = crate::record::now_epoch();
         let last_min = SPAWN_WINDOW.lock().map_or(0, |w| w.0.iter().filter(|t| now - **t < SPAWN_WINDOW_S).count());
         let by_verb: serde_json::Map<String, serde_json::Value> = VERBS
             .lock()
@@ -3061,6 +2927,13 @@ pub mod orca {
             Some(self.account_list(timeout, refresh).map(super::ratelimits::with_logins))
         }
 
+        fn status_plugin(&self, user_home: &std::path::Path) -> Option<&'static str> {
+            // The plugin's hooks call this script, which Orca writes and keeps.
+            use std::os::unix::fs::PermissionsExt as _;
+            let script = std::fs::metadata(user_home.join(".orca/agent-hooks/claude-hook.sh"));
+            script.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).then_some(STATUS_PLUGIN)
+        }
+
         fn kept_copies(&self, user_home: &std::path::Path) -> Vec<std::path::PathBuf> {
             let spelled = self.user_data.trim();
             if spelled.is_empty() {
@@ -3082,7 +2955,7 @@ pub mod orca {
         }
 
         fn present(&self) -> bool {
-            which(&self.exe).is_some()
+            program(&self.exe).is_ok_and(|exe| which(&exe).is_some())
         }
 
         fn list(&self, timeout: Option<f64>) -> Result<Vec<Pane>, HostError> {
@@ -3097,6 +2970,8 @@ pub mod orca {
                 samepane::InPlace::Failed(err) => return Err(err),
             };
             let handle = need_str(&made, "terminal create", &["terminal.handle"])?;
+            // A pane no window draws keeps the grid Orca gave it, so a too-narrow one is resized here ([`fit`]).
+            let fitted = self.fit(&handle);
             let _ = self.title(&handle, &start.title);
             let (state, listed) = self.mount(&handle);
             if let Ok(mut map) = self.mounts.lock() { map.insert(handle.clone(), state); }
@@ -3104,6 +2979,9 @@ pub mod orca {
             // Back in its old tab only when Orca names that very pane.
             let said = start.had.as_ref().filter(|had| in_place && pane_key.as_deref() == Some(had.key.as_str()))
                 .map(|had| format!("it came back in its old tab{}", self.close_left_behind(&had.titles, &had.key)));
+            let moved = if in_place { None } else { pane_key.as_deref().and_then(|used| self.close_moved_from(start, used)) };
+            let said: Vec<String> = [said, self.not_in_its_group(start), moved, fitted].into_iter().flatten().collect();
+            let said = (!said.is_empty()).then(|| said.join("; "));
             if let Ok(mut map) = self.landings.lock() { map.insert(handle.clone(), Landed { pane_key, said }); }
             Ok(handle)
         }
@@ -3159,6 +3037,26 @@ pub mod orca {
 
         fn close_dead_tabs(&self, titles: &[String], used: &str) -> String {
             self.close_left_behind(titles, used)
+        }
+
+        fn tab_groups(&self, pane_key: &str) -> Result<Option<TabGroups>, HostError> {
+            self.groups_around(pane_key)
+        }
+
+        fn move_tab(&self, pane_key: &str, from: &TabGroups, to: &GroupMove) -> Result<TabGroups, HostError> {
+            self.moved_to_group(pane_key, from, to)
+        }
+
+        fn tail_readable(&self, handle: &str, lines: usize) -> Result<Readable, HostError> {
+            self.readable(handle, lines)
+        }
+
+        fn tail_readable_within(&self, handle: &str, lines: usize, wait: std::time::Duration) -> Result<Readable, HostError> {
+            self.readable_within(handle, lines, wait)
+        }
+
+        fn fit_pane(&self, handle: &str) -> String {
+            self.refit(handle).unwrap_or_default()
         }
 
         fn draft(&self, handle: &str) -> Option<Draft> {
@@ -3244,7 +3142,7 @@ pub mod orca {
             if let Some(prior) = prior {
                 start.had = start.had.or_else(|| prior.pane_key.clone().map(|key| HadPane { key, ..HadPane::default() }));
                 let wait_s = start_wait_cap(self.host_timeout_s);
-                let deadline = now_secs() + wait_s.max(0.0);
+                let deadline = crate::record::now_epoch() + wait_s.max(0.0);
                 self.stop_in_place(&prior.handle, wait_s)?;
                 loop {
                     let fresh = self.list(None)?;
@@ -3252,7 +3150,7 @@ pub mod orca {
                     if !still {
                         break;
                     }
-                    if now_secs() >= deadline {
+                    if crate::record::now_epoch() >= deadline {
                         return Err(HostError::refused(format!(
                             "orca terminal replace: old pane {} still present after close; refusing to open a second pane",
                             prior.handle
@@ -3271,6 +3169,14 @@ pub mod orca {
                 .and_then(|v| v.as_array())
                 .ok_or_else(|| HostError::unreadable("terminal list has no complete terminal array"))?;
             inventory(terminals)
+        }
+
+        fn workspace_note(&self, folder: &str) -> Option<Result<Option<String>, HostError>> {
+            Some(self.note_at(folder))
+        }
+
+        fn set_workspace_note(&self, folder: &str, note: &str) -> Result<(), HostError> {
+            self.write_note(folder, note)
         }
 
         fn projects(&self) -> Option<Result<Vec<Project>, HostError>> {
@@ -3345,6 +3251,12 @@ pub mod orca {
                 Some(row) if row.orphaned => ("orphan".to_owned(), row.pane_key),
                 Some(row) => ("tab".to_owned(), row.pane_key),
             }
+        }
+
+        fn not_in_its_group(&self, start: &Start) -> Option<String> {
+            let (folder, place) = (start.folder.as_deref()?.trim(), start.place.as_deref()?);
+            let asked = !folder.is_empty() && self.order().first().is_some_and(|rung| rung == "home");
+            (asked && normalize(&expand_home(folder)) != normalize(place)).then(|| format!("Orca did not take its project's folder {folder}, so its pane is under {place}"))
         }
 
         fn create(&self, start: &Start) -> Result<serde_json::Value, HostError> {
@@ -3439,11 +3351,15 @@ pub mod orca {
                     let Some(folder) = start.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { continue };
                     let path = normalize(&expand_home(folder));
                     let small = host.pane_folder().trim();
-                    if !is_checkout(&path) && (small.is_empty() || path != normalize(&expand_home(small))) {
+                    let is_small = !small.is_empty() && path == normalize(&expand_home(small));
+                    let group = is_project_group(small, folder);
+                    if !is_checkout(&path) && !is_small && !group {
                         tried.push(format!("home {folder} (a folder workspace, no checkout: Orca would watch every folder under it)"));
                         continue;
                     }
-                    if known_place(host, &path, rung, &mut tried)? { return Ok(Some(path)); }
+                    // The `folder` rung makes and adds the small folder itself.
+                    let known = known_place(host, &path, rung, &mut tried)? || (!is_small && add_place(host, &path, &mut tried)?);
+                    if known { return Ok(Some(path)); }
                     continue;
                 }
                 "cwd" => Some(start.cwd.clone()).filter(|s| !s.is_empty()),
@@ -3501,6 +3417,42 @@ pub mod orca {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// The folder that holds a small folder for each project without a checkout: `orca-projects` beside the pane folder
+    /// `small` (`seats.orca_pane_folder`). None when that is unset.
+    fn project_groups(small: &str) -> Option<std::path::PathBuf> {
+        let small = small.trim();
+        if small.is_empty() { return None; }
+        Some(std::path::Path::new(&expand_home(small)).parent()?.join("orca-projects"))
+    }
+
+    /// The small folder of its own that project `name` gets when it has no checkout: Orca shows it under that name.
+    pub fn project_group(small: &str, name: &str) -> Option<String> {
+        if name.is_empty() { return None; }
+        project_groups(small).map(|root| root.join(name).to_string_lossy().into_owned())
+    }
+
+    /// Whether `folder` is such a project's folder.
+    fn is_project_group(small: &str, folder: &str) -> bool {
+        let folder = expand_home(folder);
+        let folder = std::path::Path::new(&folder);
+        folder.file_name().is_some() && folder.parent().is_some() && folder.parent() == project_groups(small).as_deref()
+    }
+
+    /// Add a project's folder Orca does not list yet, made first when it is a project's own small one. Whether Orca knows
+    /// it then is what a fresh `show` says, never the add's own answer (another start may have added it). One that is not
+    /// taken costs the seat its group, never its start: the walk goes on, and the start's line says so ([`Orca::start`]).
+    fn add_place(host: &Orca, path: &str, tried: &mut Vec<String>) -> Result<bool, HostError> {
+        let kind = if is_checkout(path) { "git" } else { "folder" };
+        let added = match std::fs::create_dir_all(path) {
+            Ok(()) => host.call(&["repo", "add", "--path", path, "--kind", kind], None).map(|_| ()),
+            Err(err) => Err(HostError::unreadable(format!("{path}: {err}"))),
+        };
+        if known_place(host, path, "home, added,", tried)? { return Ok(true); }
+        let why = added.err().map_or_else(|| "Orca took the add and does not list it".to_owned(), |e| e.to_string());
+        eprintln!("orca repo add {path}: {why}; the pane is filed by the next rung of seats.orca_place_order");
+        Ok(false)
     }
 
     fn pane_folder(host: &Orca, tried: &mut Vec<String>) -> Result<String, HostError> {
@@ -4230,30 +4182,24 @@ pub mod orca {
             std::fs::create_dir_all(&dir).unwrap();
             let sock = dir.join("orca.sock");
             let listener = UnixListener::bind(&sock).unwrap();
+            // Only a ceiling for a hang: the refusal is by length, never by time.
+            let hang = std::time::Duration::from_secs(60);
+            // One line past the frame ceiling, made before the client's clock starts.
+            let mut line = vec![b'x'; RUNTIME_LINE_MAX_BYTES + 1];
+            line.push(b'\n');
             let srv = std::thread::spawn(move || {
                 let Ok((mut stream, _)) = listener.accept() else { return };
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-                let rid = read_request_id(&stream);
-                // 17 MiB payload (> 16 MiB frame ceiling matching node_runner WATCH_LINE_MAX_BYTES).
-                let payload = serde_json::json!({
-                    "id": rid,
-                    "ok": true,
-                    "result": { "pad": "x".repeat(17 * 1024 * 1024) },
-                });
-                let mut bytes = fleetd_infra::json::encode(&payload).expect("encode oversized frame");
-                bytes.push(b'\n');
-                for chunk in bytes.chunks(64 * 1024) {
-                    if stream.write_all(chunk).is_err() { return; }
-                }
-                let _ = stream.flush();
+                let _ = stream.set_read_timeout(Some(hang));
+                let _ = stream.set_write_timeout(Some(hang));
+                read_request_id(&stream);
+                let _ = stream.write_all(&line);
             });
             let meta = RuntimeMeta {
                 endpoint: sock.to_string_lossy().into_owned(),
                 token: "tok".into(),
                 runtime_id: None,
             };
-            let res = meta.exchange("status.get", None, None, 5.0);
+            let res = meta.exchange("status.get", None, None, hang.as_secs_f64());
             let _ = srv.join();
             let _ = std::fs::remove_dir_all(&dir);
             let failed = match res {
@@ -4266,6 +4212,8 @@ pub mod orca {
                 "oversized response line must fail as an oversized/invalid frame, not timeout: {:?}",
                 failed.err
             );
+            // Without the length check the line reads whole and fails as "invalid frame": name the oversize refusal.
+            assert!(failed.err.to_string().contains("frame line exceeds"), "not the oversize refusal: {:?}", failed.err);
         }
 
         fn assert_total_deadline_across_non_reply_frames(tag: &str, filler: Vec<u8>) {
@@ -4404,6 +4352,8 @@ pub mod tmux {
         node_bytes_max: i64,
         /// The clock a pane's quiet time is read against (the real one unless injected).
         clock: SharedClock,
+        /// The `systemd-run` a new session starts under when a service runs this process, else `None`.
+        scope_runner: Option<std::path::PathBuf>,
     }
 
     impl Tmux {
@@ -4429,7 +4379,43 @@ pub mod tmux {
                     .count("seats.node_census_bytes_max")
                     .unwrap_or(NODE_CENSUS_BYTES_MAX_DEFAULT),
                 clock: clock::system(),
+                scope_runner: std::env::var_os("INVOCATION_ID").and_then(|_| which("systemd-run")),
             })
+        }
+
+        /// The same adapter starting sessions under `runner` (a `systemd-run`), whatever runs this process.
+        #[cfg(test)]
+        pub(crate) fn with_scope_runner(mut self, runner: &std::path::Path) -> Self {
+            self.scope_runner = Some(runner.to_path_buf());
+            self
+        }
+
+        /// The words that start a new session outside this process's unit: the first session starts the tmux server, which
+        /// stays where it was started, so a service's stop would end every pane on it. A server already up is not moved,
+        /// and the scope then ends with the call. Empty when no service runs this process or the user manager starts no
+        /// scope.
+        fn own_scope(&self) -> Vec<String> {
+            let Some(runner) = &self.scope_runner else { return Vec::new() };
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let words = || -> Vec<String> {
+                let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let unit = format!("--unit=fleet-tmux-{}-{seq}", std::process::id());
+                std::iter::once(runner.to_string_lossy().into_owned())
+                    .chain(["--user", "--scope", "--quiet", "--collect", "--expand-environment=no", &unit, "--"].map(str::to_owned))
+                    .collect()
+            };
+            // Asked first with a command that does nothing: a failed start under it could not be told from tmux's own.
+            let probe = words();
+            let mut cmd = std::process::Command::new(&probe[0]);
+            cmd.args(&probe[1..]).arg("true");
+            match run_capped(&mut cmd, self.cap(None)) {
+                Ok(done) if done.status.success() => words(),
+                got => {
+                    let why = got.map_or_else(|e| e, |done| String::from_utf8_lossy(&done.stderr).trim().to_owned());
+                    eprintln!("fleetd: tmux new-session: no scope of its own ({why}); a server it starts lives in this process's unit");
+                    Vec::new()
+                }
+            }
         }
 
         /// The same adapter reading quiet times against `clock` instead of the process clock.
@@ -4519,12 +4505,24 @@ pub mod tmux {
             timeout: Option<f64>,
             allow_empty: bool,
         ) -> Result<String, HostError> {
+            self.call_under(Vec::new(), words, timeout, allow_empty)
+        }
+
+        /// [`Tmux::call`] with `under` before tmux's own argv ([`Tmux::own_scope`]).
+        fn call_under(
+            &self,
+            under: Vec<String>,
+            words: &[&str],
+            timeout: Option<f64>,
+            allow_empty: bool,
+        ) -> Result<String, HostError> {
             let label = self.label(words[0]);
-            let argv = self.argv(
+            let mut argv = under;
+            argv.extend(self.argv(
                 &words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>(),
                 &label,
                 allow_empty,
-            )?;
+            )?);
             let mut cmd = std::process::Command::new(&argv[0]);
             cmd.args(&argv[1..]);
             cmd.stdin(std::process::Stdio::null());
@@ -4664,7 +4662,7 @@ pub mod tmux {
             let name = self.session_name(&seat);
             let command = self.new_session_words(&name, start);
             let refs: Vec<&str> = command.iter().map(String::as_str).collect();
-            self.call(&refs, None, false)?;
+            self.call_under(self.own_scope(), &refs, None, false)?;
             Ok(name)
         }
 
@@ -5021,7 +5019,7 @@ pub mod tmux {
                 None,
                 false,
             )?;
-            let deadline = now_secs() + self.exit_wait_s.max(0.0);
+            let deadline = crate::record::now_epoch() + self.exit_wait_s.max(0.0);
             loop {
                 match self.inventory()? {
                     Some((server, fresh)) if server == pane.server => {
@@ -5044,14 +5042,14 @@ pub mod tmux {
                         ));
                     }
                 }
-                if now_secs() >= deadline {
+                if crate::record::now_epoch() >= deadline {
                     return Err(HostError::unreadable(format!(
                         "tmux respawn-pane: {} ({}) did not prove a new process generation (old leader \
                          {:?})",
                         pane.handle, pane.pane_id, pane.leader
                     )));
                 }
-                sleep_short(0.05_f64.min((deadline - now_secs()).max(0.0)));
+                sleep_short(0.05_f64.min((deadline - crate::record::now_epoch()).max(0.0)));
             }
         }
     }
@@ -5156,37 +5154,56 @@ pub mod headless {
         log: std::path::PathBuf,
     }
 
-    /// Python's `str.splitlines()`: cut on every boundary Python cuts on (`\n`, `\r\n`, `\r`, `\v`, `\f`, `\x1c`-`\x1e`, `\x85`, ` `, ` `).
-    fn py_splitlines(text: &str) -> Vec<&str> {
-        let mut out = Vec::new();
-        let mut start = 0;
-        let mut chars = text.char_indices().peekable();
-        while let Some((i, c)) = chars.next() {
-            if matches!(
-                c,
-                '\n' | '\r'
-                    | '\x0b'
-                    | '\x0c'
-                    | '\x1c'
-                    | '\x1d'
-                    | '\x1e'
-                    | '\u{85}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-            ) {
-                out.push(&text[start..i]);
-                let mut end = i + c.len_utf8();
-                if c == '\r' && chars.peek().is_some_and(|(_, n)| *n == '\n') {
-                    chars.next();
-                    end += 1;
-                }
-                start = end;
-            }
+    /// Default timeout for transient service launcher calls when `seats.host_timeout_s` is absent.
+    const UNIT_TIMEOUT_DEFAULT_S: f64 = 15.0;
+
+    /// Transient user-systemd runner `(systemd-run, systemctl)` used when `Headless` runs inside a
+    /// resident systemd service so headless panes live in `agents-<seat>.slice` (or `agents.slice`)
+    /// and are reaped by `systemd --user` instead of billing live and reaped I/O to the resident.
+    #[derive(Clone, Debug)]
+    struct ServiceRunner {
+        systemd_run: std::path::PathBuf,
+        systemctl: std::path::PathBuf,
+        forced: bool,
+    }
+
+    /// Fold a seat name into its `agents-<fold>.slice` unit name (matching `freezer::fold_seat`);
+    /// an empty or punctuation-only seat falls back to `agents.slice`.
+    pub(super) fn headless_slice(seat: &str) -> String {
+        let folded: String = seat
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+            .collect();
+        if folded.trim_matches('_').is_empty() {
+            "agents.slice".to_owned()
+        } else {
+            format!("agents-{folded}.slice")
         }
-        if start < text.len() {
-            out.push(&text[start..]);
+    }
+
+    /// Whether `/proc/self/cgroup` shows this process running directly inside a resident `.service`
+    /// unit (not inside `agents.slice`, `fleet-checks.slice`, or a `.scope` job).
+    pub(super) fn running_in_resident_service(cgroup_text: &str) -> bool {
+        cgroup_text.lines().any(|line| {
+            let Some(path) = line.strip_prefix("0::") else { return false };
+            path.ends_with(".service")
+                && !path.contains("/agents.slice/")
+                && !path.contains("/fleet-checks.slice/")
+        })
+    }
+
+    fn detect_service_runner(env: &impl Fn(&str) -> Option<String>) -> Option<ServiceRunner> {
+        let inv = env("INVOCATION_ID")?;
+        if inv.trim().is_empty() {
+            return None;
         }
-        out
+        let raw = fleetd_infra::fs::read_regular(std::path::Path::new("/proc/self/cgroup")).ok()?;
+        let cgroup = String::from_utf8_lossy(&raw);
+        if !running_in_resident_service(&cgroup) {
+            return None;
+        }
+        let (systemd_run, systemctl) = which("systemd-run").zip(which("systemctl"))?;
+        Some(ServiceRunner { systemd_run, systemctl, forced: false })
     }
 
     /// The headless adapter.
@@ -5196,6 +5213,10 @@ pub mod headless {
         clock: SharedClock,
         /// The procfs root the pid guard reads: `/proc`, or a fake estate's (as [`crate::census::RealProc`]'s `root`).
         pub proc: std::path::PathBuf,
+        /// Transient service runner when launched from a resident systemd service (or injected in tests).
+        service_runner: Option<ServiceRunner>,
+        /// Bound on `systemd-run` / `systemctl` calls (`seats.host_timeout_s`, else `UNIT_TIMEOUT_DEFAULT_S`).
+        unit_timeout_s: f64,
     }
 
     impl Headless {
@@ -5228,10 +5249,17 @@ pub mod headless {
                     "the headless host keeps its panes under a state root, and this caller has none",
                 ));
             }
+            let unit_timeout_s = settings
+                .number("seats.host_timeout_s")
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(UNIT_TIMEOUT_DEFAULT_S);
             Ok(Self {
                 panes: std::path::Path::new(&root).join("panes"),
                 clock: clock::system(),
                 proc: std::path::PathBuf::from("/proc"),
+                service_runner: detect_service_runner(&env),
+                unit_timeout_s,
             })
         }
 
@@ -5239,6 +5267,125 @@ pub mod headless {
         pub fn with_clock(mut self, clock: SharedClock) -> Self {
             self.clock = clock;
             self
+        }
+
+        /// The same adapter starting headless panes as transient user services through `systemd_run`
+        /// and `systemctl`, whatever runs this process.
+        #[cfg(test)]
+        pub(crate) fn with_service_runner(
+            mut self,
+            systemd_run: &std::path::Path,
+            systemctl: &std::path::Path,
+        ) -> Self {
+            self.service_runner = Some(ServiceRunner {
+                systemd_run: systemd_run.to_path_buf(),
+                systemctl: systemctl.to_path_buf(),
+                forced: true,
+            });
+            self
+        }
+
+        fn stop_unit(&self, runner: &ServiceRunner, unit_svc: &str) {
+            let mut stop = std::process::Command::new(&runner.systemctl);
+            stop.args(["--user", "stop", unit_svc]);
+            let _ = run_capped(&mut stop, self.unit_timeout_s);
+        }
+
+        /// Returns `Ok(Some((pid, born)))` when started via systemd, `Ok(None)` when `systemd-run` failed
+        /// before starting the unit (caller falls back to direct child spawn), or `Err` when the unit started
+        /// but its PID/start-time could not be verified (unit is stopped so nothing runs unrecorded).
+        fn start_transient_service(
+            &self,
+            runner: &ServiceRunner,
+            handle: &str,
+            log: &std::path::Path,
+            start: &Start,
+        ) -> Result<Option<(i64, Option<i64>)>, HostError> {
+            let resolve = |p: &std::path::Path| -> Option<std::path::PathBuf> {
+                if p.is_absolute() {
+                    Some(p.to_path_buf())
+                } else {
+                    std::env::current_dir().ok().map(|cwd| cwd.join(p))
+                }
+            };
+            let Some(log_abs) = resolve(log) else { return Ok(None) };
+            let Some(cwd_abs) = resolve(std::path::Path::new(&start.cwd)) else { return Ok(None) };
+            let slice = headless_slice(&start.seat);
+            let unit = format!("fleet-headless-{handle}");
+            let unit_svc = format!("{unit}.service");
+
+            let mut sr = std::process::Command::new(&runner.systemd_run);
+            sr.args(["--user", "--collect", "--quiet", "--expand-environment=no"]);
+            if std::env::var_os("PATH").is_some() {
+                sr.arg("--setenv=PATH");
+            }
+            sr.arg(format!("--slice={slice}"))
+                .arg(format!("--unit={unit}"))
+                .arg(format!("--working-directory={}", cwd_abs.display()))
+                .args([
+                    "-p", "Type=exec",
+                    "-p", "StandardInput=null",
+                    "-p", &format!("StandardOutput=append:{}", log_abs.display()),
+                    "-p", &format!("StandardError=append:{}", log_abs.display()),
+                    "-p", "KillMode=control-group",
+                    "--",
+                    SHELL,
+                    "-c",
+                    &start.line,
+                ]);
+            match run_capped(&mut sr, self.unit_timeout_s) {
+                Ok(done) if done.status.success() => {}
+                Ok(done) => {
+                    let why = String::from_utf8_lossy(&done.stderr).trim().to_owned();
+                    eprintln!("fleetd: headless start: no transient service ({why}); falling back to direct child");
+                    return Ok(None);
+                }
+                Err(why) => {
+                    if why.contains("timed out") {
+                        self.stop_unit(runner, &unit_svc);
+                    }
+                    eprintln!("fleetd: headless start: no transient service ({why}); falling back to direct child");
+                    return Ok(None);
+                }
+            }
+
+            let mut show = std::process::Command::new(&runner.systemctl);
+            show.args(["--user", "show", "-p", "MainPID,ExecMainPID", "--value", &unit_svc]);
+            let shown = match run_capped(&mut show, self.unit_timeout_s) {
+                Ok(done) if done.status.success() => done.stdout,
+                Ok(done) => {
+                    self.stop_unit(runner, &unit_svc);
+                    let why = String::from_utf8_lossy(&done.stderr).trim().to_owned();
+                    return Err(HostError::unreadable(format!(
+                        "headless pane {handle} started in {unit_svc} but systemctl show failed ({why}), so it was stopped unrecorded"
+                    )));
+                }
+                Err(why) => {
+                    self.stop_unit(runner, &unit_svc);
+                    return Err(HostError::unreadable(format!(
+                        "headless pane {handle} started in {unit_svc} but systemctl show failed ({why}), so it was stopped unrecorded"
+                    )));
+                }
+            };
+            let pid = String::from_utf8_lossy(&shown)
+                .lines()
+                .filter_map(|l| l.trim().parse::<i64>().ok())
+                .find(|&p| p > 0)
+                .unwrap_or(0);
+            let born = if pid > 0 {
+                match self.starttime(pid) {
+                    Ok(born) => born,
+                    Err(why) => {
+                        self.stop_unit(runner, &unit_svc);
+                        return Err(HostError::unreadable(format!(
+                            "headless pane {handle} started but {why}, so it was stopped unrecorded"
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
+            Ok(Some((pid, born)))
         }
 
         /// The folder the pane records live in.
@@ -5381,6 +5528,7 @@ pub mod headless {
             Ok(rows)
         }
 
+        // writes: fleet's own
         fn start(&self, start: &Start) -> Result<String, HostError> {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new()
@@ -5404,39 +5552,53 @@ pub mod headless {
                 .map_err(|err| {
                     HostError::unreadable(format!("headless log {} not opened: {err}", log.display()))
                 })?;
-            let errs = out.try_clone().map_err(|err| {
-                HostError::unreadable(format!("headless log {} not shared: {err}", log.display()))
-            })?;
-            let mut cmd = std::process::Command::new(SHELL);
-            cmd.arg("-c")
-                .arg(&start.line)
-                .current_dir(&start.cwd)
-                .stdin(std::process::Stdio::null())
-                .stdout(out)
-                .stderr(errs)
-                .process_group(0);
-            let mut child = cmd.spawn().map_err(|err| {
-                HostError::unreadable(format!(
-                    "headless pane not started in {}: {err}",
-                    start.cwd
-                ))
-            })?;
-            let pid = i64::from(child.id());
-            // The record's start time is the stop guard's whole proof, so a stat that would not read records no pane:
-            // the child is stopped and the start refused, never written with a null start that `stop` reads as a match.
-            let born = match self.starttime(pid) {
-                Ok(born) => born,
-                Err(why) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(HostError::unreadable(format!("headless pane {handle} started but {why}, so it was stopped unrecorded")));
-                }
+            let isolated = match self
+                .service_runner
+                .as_ref()
+                .filter(|r| r.forced || self.proc == std::path::Path::new("/proc"))
+            {
+                Some(runner) => self.start_transient_service(runner, &handle, &log, start)?,
+                None => None,
             };
-            let _ = std::thread::Builder::new()
-                .name("pane-reap".to_owned())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
+            let (pid, born) = if let Some((pid, born)) = isolated {
+                drop(out);
+                (pid, born)
+            } else {
+                let errs = out.try_clone().map_err(|err| {
+                    HostError::unreadable(format!("headless log {} not shared: {err}", log.display()))
+                })?;
+                let mut cmd = std::process::Command::new(SHELL);
+                cmd.arg("-c")
+                    .arg(&start.line)
+                    .current_dir(&start.cwd)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(out)
+                    .stderr(errs)
+                    .process_group(0);
+                let mut child = cmd.spawn().map_err(|err| {
+                    HostError::unreadable(format!(
+                        "headless pane not started in {}: {err}",
+                        start.cwd
+                    ))
+                })?;
+                let pid = i64::from(child.id());
+                // The record's start time is the stop guard's whole proof, so a stat that would not read records no pane:
+                // the child is stopped and the start refused, never written with a null start that `stop` reads as a match.
+                let born = match self.starttime(pid) {
+                    Ok(born) => born,
+                    Err(why) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(HostError::unreadable(format!("headless pane {handle} started but {why}, so it was stopped unrecorded")));
+                    }
+                };
+                let _ = std::thread::Builder::new()
+                    .name("pane-reap".to_owned())
+                    .spawn(move || {
+                        let _ = fleetd_infra::dutyio::fold("pane-reap", || child.wait());
+                    });
+                (pid, born)
+            };
             let row = serde_json::json!({
                 "handle": &handle,
                 "title": &start.title,
@@ -5480,7 +5642,7 @@ pub mod headless {
             })?;
             let slice = if cut { raw.iter().position(|&b| b == b'\n').map_or(&raw[..], |i| &raw[i + 1..]) } else { &raw[..] };
             let text = String::from_utf8_lossy(slice);
-            let all = py_splitlines(&text);
+            let all = fleetd_infra::attribution::py_splitlines(&text);
             let start = if lines == 0 { 0 } else { all.len().saturating_sub(lines) };
             Ok(all[start..].join("\n"))
         }
@@ -5490,6 +5652,14 @@ pub mod headless {
             Err(HostError::refused(format!(
                 "a headless pane reads no typed input: its stdin is closed at start, so {handle} takes no send"
             )))
+        }
+
+        /// The pane's own recorded process, alive under its recorded start time: this host started it as the group leader
+        /// [`PaneHost::stop`] signals. Unnamed, `fleet seat stop` refused every headless seat.
+        fn custody_leader(&self, pane: &Pane, _owns: &dyn Fn(i32, i32) -> bool) -> Result<Option<i64>, HostError> {
+            let record = self.record(&pane.handle)?;
+            let alive = record.start.is_some() && self.starttime(record.pid).map_err(HostError::unreadable)? == record.start;
+            Ok(alive.then_some(record.pid))
         }
 
         fn stop(&self, handle: &str) -> Result<(), HostError> {
@@ -5624,6 +5794,175 @@ mod typing_tests {
         }
     }
 
+    /// A session a service starts goes into a scope of its own, so the service's stop never ends the tmux server; with no
+    /// scope to be had it starts as before.
+    #[test]
+    fn a_new_tmux_session_starts_in_a_scope_of_its_own() {
+        for works in [true, false] {
+            let dir = std::env::temp_dir().join(format!("tmux-scope-{works}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = |name: &str, body: String| {
+                let path = dir.join(name);
+                let body = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}.calls'\n{body}", path.display());
+                fleetd_infra::fs::replace_unsynced(&path, body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o755 }).unwrap();
+                path
+            };
+            let tmux = script("tmux", "exit 0\n".to_owned());
+            let runner = script("systemd-run", if works { "while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n" } else { "exit 1\n" }.to_owned());
+            let keys: std::collections::BTreeMap<String, serde_json::Value> = [
+                ("seats.tmux_exe", serde_json::json!(tmux.to_string_lossy())), ("seats.tmux_session_prefix", serde_json::json!("seat-")),
+                ("seats.tmux_width", serde_json::json!(80)), ("seats.tmux_height", serde_json::json!(24)), ("seats.host_timeout_s", serde_json::json!(15)),
+            ].into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+            struct Of(std::collections::BTreeMap<String, serde_json::Value>);
+            impl Settings for Of {
+                fn get(&self, key: &str) -> Result<serde_json::Value, String> { self.0.get(key).cloned().ok_or_else(|| format!("{key} is not set")) }
+            }
+            let host = tmux::Tmux::new(&Of(keys), None).unwrap().with_scope_runner(&runner);
+            let start = Start { cwd: dir.to_string_lossy().into_owned(), place: None, title: "a".into(), line: "true".into(), folder: None, seat: "a".into(), had: None };
+            host.start(&start).unwrap();
+            host.stop("seat-a").unwrap();
+            let calls = |name: &str| std::fs::read_to_string(dir.join(format!("{name}.calls"))).unwrap_or_default();
+            let (scopes, sessions) = (calls("systemd-run"), calls("tmux"));
+            let of = |word: &str| scopes.lines().filter(|l| l.contains(word)).count();
+            assert_eq!((of("new-session"), of("kill-session")), (usize::from(works), 0), "{scopes}");
+            assert!(scopes.lines().all(|l| l.starts_with("--user --scope ") && l.contains(" --expand-environment=no --unit=fleet-tmux-")), "{scopes}");
+            assert_eq!(sessions.lines().filter(|l| l.starts_with("new-session -d -s seat-a ")).count(), 1, "started once either way: {sessions}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn headless_start_launches_in_transient_service_and_falls_back_on_runner_error() {
+        assert_eq!(headless::headless_slice("fleet-demoxb"), "agents-fleet_demoxb.slice");
+        assert_eq!(headless::headless_slice("Seat.1"), "agents-seat_1.slice");
+        assert_eq!(headless::headless_slice(""), "agents.slice");
+        assert_eq!(headless::headless_slice("---"), "agents.slice");
+        assert!(headless::running_in_resident_service(
+            "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-current.service\n"
+        ));
+        assert!(!headless::running_in_resident_service(
+            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demoxb.slice/fleet-headless-pane_1.service\n"
+        ));
+        assert!(!headless::running_in_resident_service(
+            "0::/user.slice/user-1000.slice/user@1000.service/fleet-checks.slice/fleet-check-1.service\n"
+        ));
+        assert!(!headless::running_in_resident_service(
+            "0::/user.slice/user-1000.slice/user@1000.service/fab.slice/fab-job-1.scope\n"
+        ));
+
+        for works in [true, false] {
+            let dir = std::env::temp_dir().join(format!("headless-unit-{works}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let pid_file = dir.join("child.pid");
+            let sr_calls = dir.join("systemd-run.calls");
+            let sc_calls = dir.join("systemctl.calls");
+            let script = |name: &str, body: &str| {
+                let path = dir.join(name);
+                fleetd_infra::fs::replace_unsynced(
+                    &path,
+                    format!("#!/bin/sh\n{body}").as_bytes(),
+                    fleetd_infra::fs::ReplaceOptions { mode: 0o755 },
+                )
+                .unwrap();
+                path
+            };
+            let sr_body = if works {
+                format!(
+                    concat!(
+                        "printf '%s\\n' \"$*\" >> '{}'\n",
+                        "log=''\n",
+                        "for a in \"$@\"; do\n",
+                        "  case \"$a\" in StandardOutput=append:*) log=\"${{a#StandardOutput=append:}}\" ;; esac\n",
+                        "done\n",
+                        "while [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\n",
+                        "shift\n",
+                        "setsid \"$@\" </dev/null >>\"$log\" 2>&1 &\n",
+                        "echo $! > '{}'\n",
+                        "exit 0\n"
+                    ),
+                    sr_calls.display(),
+                    pid_file.display()
+                )
+            } else {
+                format!("printf '%s\\n' \"$*\" >> '{}'\necho 'no bus' >&2\nexit 1\n", sr_calls.display())
+            };
+            let sc_body = format!(
+                concat!(
+                    "printf '%s\\n' \"$*\" >> '{}'\n",
+                    "if [ \"$2\" = show ]; then\n",
+                    "  p=$(cat '{}' 2>/dev/null || echo 0)\n",
+                    "  printf '%s\\n%s\\n' \"$p\" \"$p\"\n",
+                    "elif [ \"$2\" = stop ]; then\n",
+                    "  p=$(cat '{}' 2>/dev/null || echo 0)\n",
+                    "  [ \"$p\" -gt 1 ] && kill -TERM -- \"-$p\" 2>/dev/null || true\n",
+                    "fi\n",
+                    "exit 0\n"
+                ),
+                sc_calls.display(),
+                pid_file.display(),
+                pid_file.display()
+            );
+            let sr = script("systemd-run", &sr_body);
+            let sc = script("systemctl", &sc_body);
+            let mut host = headless::Headless::new(&Keys(dir.clone()))
+                .unwrap()
+                .with_service_runner(&sr, &sc);
+
+            let start = Start {
+                cwd: dir.to_string_lossy().into_owned(),
+                place: None,
+                title: "fleet-demoxb helper task/24093".into(),
+                line: "echo isolated-ok; sleep 30".into(),
+                folder: None,
+                seat: "fleet-demoxb".into(),
+                had: None,
+            };
+            let handle = host.start(&start).unwrap();
+            let calls = std::fs::read_to_string(&sr_calls).unwrap_or_default();
+            assert_eq!(calls.lines().count(), 1, "systemd-run must be attempted once: {calls}");
+            let line = calls.lines().next().unwrap();
+            assert!(line.contains("--user --collect --quiet --expand-environment=no"), "{line}");
+            assert!(line.contains("--slice=agents-fleet_demoxb.slice"), "{line}");
+            assert!(line.contains(&format!("--unit=fleet-headless-{handle}")), "{line}");
+            assert!(line.contains("-p Type=exec"), "{line}");
+            assert!(line.contains("-p StandardInput=null"), "{line}");
+            assert!(line.contains("-p KillMode=control-group"), "{line}");
+            assert!(line.contains(&format!("StandardOutput=append:{}", host.panes().join(format!("{handle}.log")).display())), "{line}");
+            let rec: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(host.panes().join(format!("{handle}.json"))).unwrap(),
+            )
+            .unwrap();
+            let pid = rec["pid"].as_i64().unwrap();
+            assert!(pid > 1 && rec["start"].as_i64().is_some(), "live pid & start recorded: {rec}");
+            if works {
+                let expected_pid: i64 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+                assert_eq!(pid, expected_pid, "record must carry transient service MainPID");
+            }
+            host.stop(&handle).unwrap();
+
+            if works {
+                // Empty seat falls back to agents.slice.
+                let empty_start = Start { seat: String::new(), line: "sleep 30".into(), ..start.clone() };
+                let h2 = host.start(&empty_start).unwrap();
+                let calls2 = std::fs::read_to_string(&sr_calls).unwrap();
+                assert!(calls2.lines().nth(1).unwrap().contains("--slice=agents.slice"), "{calls2}");
+                host.stop(&h2).unwrap();
+
+                // Unreadable /proc after transient start must stop the transient unit and return Err unrecorded.
+                // A regular file as proc root yields ENOTDIR (not ENOENT), which RealStat surfaces as Unread.
+                let bad_proc = dir.join("not-a-proc-dir");
+                std::fs::write(&bad_proc, b"x").unwrap();
+                host.proc = bad_proc;
+                let err = host.start(&start);
+                assert!(err.is_err(), "unreadable /proc must refuse start");
+                let sc_log = std::fs::read_to_string(&sc_calls).unwrap_or_default();
+                assert!(sc_log.lines().any(|l| l.contains("stop fleet-headless-pane_")), "must stop unrecorded unit: {sc_log}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn every_send_through_a_built_host_writes_its_typed_row() {
@@ -5860,7 +6199,7 @@ mod typing_tests {
         assert_eq!(holds_line(&screen("\u{276f} go on"), "go on"), Some(true), "a short line whole");
         assert_eq!(holds_line(&screen("\u{276f} [Pasted text #2 +14 lines]"), REACH), Some(true), "the harness's paste placeholder");
         assert_eq!(holds_line("\u{276f} no rule above", REACH), None, "no framed box");
-        let pi = |body: &str| format!("pi output\n{rule}\n{body}\n{rule}\n~/dev/akapug (lane)\n\u{2191}59M \u{2193}327k 72.6%/216k (auto)  qwen3");
+        let pi = |body: &str| format!("pi output\n{rule}\n{body}\n{rule}\n~/work/demo (lane)\n\u{2191}59M \u{2193}327k 72.6%/216k (auto)  qwen3");
         assert_eq!(holds_line(&pi("[from beacons] [reach] row 3ab85e5ea64f in\n#seats from seat-events"), REACH), Some(true), "a pi box holding the line");
         assert_eq!(holds_line(&format!("pi output\n{rule}\n{rule}\n~/dev\n\u{2191}59M \u{2193}327k 72.6%/216k (auto)  qwen3"), REACH), Some(false), "an empty pi box");
         assert_eq!(holds_line(&pi("his own words"), REACH), Some(false), "a pi box holding a person's words");
@@ -5868,7 +6207,7 @@ mod typing_tests {
 
     /// A pane at `screen` that records every key, its input box read as `drafts` in turn (the last one stands).
     struct Page {
-        screen: &'static str,
+        screen: Result<String, HostError>,
         drafts: std::sync::Mutex<Vec<&'static str>>,
         keys: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
@@ -5878,7 +6217,7 @@ mod typing_tests {
         fn list(&self, _: Option<f64>) -> Result<Vec<Pane>, HostError> { Ok(Vec::new()) }
         fn start(&self, _: &Start) -> Result<String, HostError> { Ok("p".into()) }
         fn stop(&self, _: &str) -> Result<(), HostError> { Ok(()) }
-        fn tail(&self, _: &str, _: usize) -> Result<String, HostError> { Ok(self.screen.to_owned()) }
+        fn tail(&self, _: &str, _: usize) -> Result<String, HostError> { self.screen.clone() }
         fn send(&self, _: &str, text: &str, enter: bool) -> Result<(), HostError> {
             self.keys.lock().unwrap().push(format!("{text:?} enter={enter}"));
             Ok(())
@@ -5919,7 +6258,7 @@ mod typing_tests {
             for drafts in [vec![""], vec!["", "h", "he"]] {
                 let _ = std::fs::remove_dir_all(&dir);
                 let keys = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-                let pane = Page { screen: page, drafts: std::sync::Mutex::new(drafts.clone()), keys: keys.clone() };
+                let pane = Page { screen: Ok(page.to_owned()), drafts: std::sync::Mutex::new(drafts.clone()), keys: keys.clone() };
                 let host = Typing::over(Box::new(pane), dir.clone(), &Shipped(dir.clone()));
                 let gated = Gated::new(&host, None, 1.0).with_harness(Some("claude-native"));
                 let clock = std::cell::Cell::new(0.0);
@@ -5940,6 +6279,59 @@ mod typing_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two screens a live Claude Code seat drew: its box at work, and one in a pane too short to draw the box's foot.
+    fn busy_and_short() -> [String; 2] {
+        let rule = "\u{2500}".repeat(40);
+        let work = format!("\u{25cf} Running 1 shell command\u{2026}\n\u{273b} Combobulating\u{2026} (1m 16s)\n{rule} seat-x \u{2500}\n\u{276f}\u{a0}\n");
+        [format!("{work}{rule}\n  opus | ~/dev\n  \u{23f5}\u{23f5} bypass permissions on\n"), work]
+    }
+
+    // danger: login: the Enter of fleet's own line takes the option under the cursor of a sign-in or permission page that nobody chose.
+    #[test]
+    fn at_an_unknown_claude_page_fleets_own_line_waits_and_an_asked_one_goes_in() {
+        let rule = "\u{2500}".repeat(40);
+        let menu = " \u{276f} 1. Yes, and stay signed in\n   2. No, exit\n\n Enter to confirm\n";
+        let [busy, short] = busy_and_short();
+        let named = "it begins \"Let this helper use\"";
+        for (screen, why) in [
+            (Ok(format!("{rule}\n Let this helper use seat-x@example.com?\n\n{menu}")), named),
+            // The page over the rows of a box drawn before it.
+            (Ok(format!("{busy}{rule}\n Let this helper use /home/x now?\n\n{menu}")), named),
+            (Ok(menu.to_owned()), UNKNOWN_PAGE),
+            // The box's own sign marks a list's row: in a short pane, over a rule, and bare of numbers over the menu's foot.
+            (Ok(format!("{rule}\n\u{276f} 1. Yes, and stay signed in\n")), UNKNOWN_PAGE),
+            (Ok(format!("{rule}\n\u{276f} 1. Yes, and stay signed in\n  2. No\n{rule}\n")), UNKNOWN_PAGE),
+            (Ok(format!("{rule}\n\u{276f} Yes, go on\n  No\n{rule}\n Enter to confirm \u{b7} Esc to cancel\n")), UNKNOWN_PAGE),
+            (Ok(format!("{rule}\n\u{276f} Yes, go on\n  No\n")), UNKNOWN_PAGE),
+            (Ok("  \n".to_owned()), "reads blank"),
+            (Err(HostError::unreadable("gone")), "could not be read"),
+            (Ok(busy), ""), (Ok(short), ""),
+        ] {
+            let dir = std::env::temp_dir().join(format!("typing-page-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            for draft in ["", "a grey suggestion"].into_iter().take(if why.is_empty() { 1 } else { 2 }) {
+                let keys = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let pane = Page { screen: screen.clone(), drafts: std::sync::Mutex::new(vec![draft]), keys: keys.clone() };
+                let host = Typing::over(Box::new(pane), dir.clone(), &Shipped(dir.clone()));
+                let gated = |automatic| Gated::new(&host, None, 1.0).with_harness(Some("claude-native")).automatic(automatic);
+                let typed = gated(true).type_into("seat-x", "p", REACH, &mut |_| {});
+                let sent = keys.lock().unwrap().clone();
+                if why.is_empty() {
+                    assert!(typed == Typed::Sent && sent.last().is_some_and(|k| k.contains("enter=true")), "{screen:?}: {typed:?} {sent:?}");
+                } else {
+                    assert!(matches!(&typed, Typed::Held { why: said, .. } | Typed::Refused(said) if said.contains(why) && !said.contains("example") && !said.contains("/home")), "{screen:?}: {typed:?}");
+                    assert_eq!(matches!(typed, Typed::Held { .. }), screen.is_ok(), "a page is waited for: {screen:?}");
+                    assert_eq!(sent, Vec::<String>::new(), "{screen:?}");
+                    // The same line somebody asked for goes in, whatever page stands there.
+                    if screen.is_ok() && draft.is_empty() {
+                        assert_eq!(gated(false).type_into("seat-x", "p", REACH, &mut |_| {}), Typed::Sent, "{screen:?}");
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A question already answered stays in the rows above its CLI's input box, and a quoted one is prose: both are typed into.
     #[test]
     fn a_question_above_the_input_box_holds_no_line() {
@@ -5948,9 +6340,16 @@ mod typing_tests {
         for above in [CLAUDE_ACCOUNT, CLAUDE_TRUST, "the pane said \"This session belongs to another account\" twice\n"] {
             let screen: &'static str = Box::leak(format!("{above}{CLAUDE_BOX}").into_boxed_str());
             let keys = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let pane = Page { screen, drafts: std::sync::Mutex::new(vec![""]), keys: keys.clone() };
+            let pane = Page { screen: Ok(screen.to_string()), drafts: std::sync::Mutex::new(vec![""]), keys: keys.clone() };
             Typing::over(Box::new(pane), dir.clone(), &Shipped(dir.clone())).send("p", "go on", true).unwrap();
             assert_eq!(*keys.lock().unwrap(), vec!["\"go on\" enter=true".to_owned()], "{above}");
+        }
+        // A helper's page takes letters as its own keys ("x" cancels the helper), so no line goes in there.
+        for page in [crate::cliprompt::tests::HelperPane::finished(), crate::cliprompt::tests::HelperPane::running(), crate::cliprompt::tests::HelperPane::list()] {
+            let keys = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let pane = Page { screen: Ok(page), drafts: std::sync::Mutex::new(vec![""]), keys: keys.clone() };
+            let refused = Typing::over(Box::new(pane), dir.clone(), &Shipped(dir.clone())).send("p", "fix x", true);
+            assert!(refused.is_err_and(|e| e.code() == Some(crate::cliprompt::ASKING)) && keys.lock().unwrap().is_empty());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

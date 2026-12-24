@@ -536,6 +536,7 @@ pub struct Keeper {
     shown_order: VecDeque<(String, String)>,
     /// The source's last fault, as `fleet q heal` names it.
     pub why: Option<String>,
+    now: Option<super::HealNow>,
 }
 
 /// One `Keeper::poll` pass: folded events, optional settle delay for `ctx.wake_in`, and optional `ctx.more` reason.
@@ -564,7 +565,15 @@ impl Keeper {
             shown: HashMap::new(),
             shown_order: VecDeque::new(),
             why: None,
+            now: None,
         }
+    }
+
+    /// Take the settle and the classing globs from the settings as they stand at each run. The window stays the mount's:
+    /// the first listing read no log older than it.
+    pub(crate) fn reading(mut self, now: super::HealNow) -> Keeper {
+        self.now = Some(now);
+        self
     }
 
     fn show(&mut self, tip: &str, path: &str) -> String {
@@ -855,6 +864,9 @@ fn round1(x: f64) -> f64 {
 
 impl Body for Keeper {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        if let Some(s) = self.now.as_ref().map(|now| now()) {
+            (self.log_settle_s, self.drift_paths, self.product_paths) = (s.log_settle_s, s.drift_paths, s.product_paths);
+        }
         let now = crate::kernel::secs(ctx.now);
         let polled = self.poll(now, ctx.job_budget_until, ctx.trigger.starts_with("dir:"));
         if let Some(delay) = polled.wake_in {

@@ -129,9 +129,17 @@ function forces(flags: readonly string[]): boolean {
   return false;
 }
 
-/** Raw-text check used only when `shell.parse().unread !== null` (same pattern as `credential_read.ts:908`). */
-function couldBePush(command: string | null, forge: readonly Json[]): boolean {
-  return command !== null && (/\bpush\b/i.test(command) || forge.some((c) => typeof c === "string" && c !== "" && command.includes(c)));
+/* * Whether a text the shell reader could not finish may hold a push that rewrites or deletes: a `git` with a `push` after
+ * it, and somewhere a word that forces (`-f`, `--force`, `--del`, `--mir`, `--pru`, `+ref`, `:ref`) or one the shell has yet
+ * to give it; or a forge CLI's `api` call that says `force`. The word "push" alone is no push: a saved web page, a sed
+ * script or a commit message was refused for it. A plain push in an unread text is
+ * public-push's to answer. */
+function couldForce(command: string | null, forge: readonly Json[]): boolean {
+  if (command === null) return false;
+  const push = /\bgit\b[\s\S]*?\bpush\b([\s\S]*)/i.exec(command);
+  if (push !== null && /(?:^|[\s"'\\])(?:-[A-Za-z]*[fd]|--(?:f|d|m|pru)[a-z-]*|["']*[+:][A-Za-z0-9_./$`"'{])|[$`]/.test(push[1])) return true;
+  return /\bforce\b/i.test(command) && /\bapi\b/.test(command) &&
+    forge.some((c) => typeof c === "string" && c !== "" && new RegExp("(?<![\\w-])" + escaped(c) + "(?![\\w-])", "u").test(command));
 }
 
 export function judge(facts: Facts, host: Host): Verdict {
@@ -183,7 +191,7 @@ export function judge(facts: Facts, host: Host): Verdict {
     for (const dst of aimed) if (trunk.includes(dst)) return says(dst);
   }
   if (unsettled.length > 0) return unsettledVerdict(host, unsettled);
-  if (!shellRead && couldBePush(facts.command, forge)) shellUnread = host.fact("shell.parse").unread;
-  if (shellUnread !== null && couldBePush(facts.command, forge)) return { kind: "cannot_decide", why: "force_push: shell unread (" + shellUnread + ")" };
+  if (!shellRead && couldForce(facts.command, forge)) shellUnread = host.fact("shell.parse").unread;
+  if (shellUnread !== null && couldForce(facts.command, forge)) return { kind: "cannot_decide", why: "force_push: shell unread (" + shellUnread + ")" };
   return ABSTAIN;
 }

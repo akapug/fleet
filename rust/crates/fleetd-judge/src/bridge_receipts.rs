@@ -331,4 +331,90 @@ mod hardening_w3_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_err(), "load_receipts silently truncated 2^32 positive_exit to 0: {res:?}");
     }
+
+    #[test]
+    fn command_and_tooth_sha256_survive_the_receipt_round_trip() {
+        // The bridge carries command_sha256 and tooth_sha256 through the receipt store
+        // (from_admission -> save_receipts -> load_receipts -> to_gate_admission). This test
+        // proves those digests survive the full round-trip unchanged, so a receipt that loads
+        // back still binds the exact check command and tooth bytes that were admitted.
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-gates-receipts-sha256-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("receipts.json");
+
+        let repo_id = RepoId::new("repo/one").expect("valid repo_id");
+        let base = GitOid::from_hex(&"a".repeat(40)).expect("valid base oid");
+        let tip = GitOid::from_hex(&"b".repeat(40)).expect("valid tip oid");
+        let tree = ArtifactTree(GitOid::from_hex(&"c".repeat(40)).expect("valid tree oid"));
+        let cone_sha256 = [0x11u8; 32];
+        let receipt_sha256 = [0x22u8; 32];
+        let decision_digest = [0x33u8; 32];
+        let command_sha256 = [0x44u8; 32];
+        let tooth_sha256 = [0x55u8; 32];
+
+        let key = TransitionKey {
+            trunk: "main".to_owned(),
+            destination_ref: "refs/heads/main".to_owned(),
+            observed_base: base.to_hex(),
+            candidate_tree: tree.0.to_hex(),
+            declaration_version: 1,
+        };
+        let admission = GateAdmission {
+            repo_id,
+            base,
+            tip,
+            tree,
+            cone_sha256,
+            receipt_sha256,
+            envelope_timestamp_ms: 1_700_000_000_000,
+            checks: vec![CheckExecutionRecord {
+                check_id: CheckId::new("c1").expect("valid check_id"),
+                is_behavioral: true,
+                command_sha256,
+                tooth_sha256: Some(tooth_sha256),
+                positive_exit: 0,
+                tooth_exit: Some(0),
+            }],
+            decision_digest,
+        };
+
+        let receipt = PersistedTransitionReceipt::from_admission(
+            key.clone(),
+            &admission,
+            "att-1".to_owned(),
+            0,
+            0,
+            TransitionPhase::Landed,
+        );
+        let mut store = BTreeMap::new();
+        store.insert(key, receipt);
+        save_receipts(&path, &store).expect("save receipts");
+
+        let loaded = load_receipts(&path).expect("load receipts");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(loaded.len(), 1, "receipt store lost the receipt: {loaded:?}");
+        let rec = loaded.values().next().expect("one receipt");
+        let restored = rec.to_gate_admission().expect("to_gate_admission");
+
+        assert_eq!(restored.checks.len(), 1, "receipt lost its check: {restored:?}");
+        let check = &restored.checks[0];
+        assert_eq!(
+            check.command_sha256, command_sha256,
+            "command_sha256 did not survive the receipt round-trip"
+        );
+        assert_eq!(
+            check.tooth_sha256,
+            Some(tooth_sha256),
+            "tooth_sha256 did not survive the receipt round-trip"
+        );
+        assert_eq!(check.check_id.as_str(), "c1");
+        assert!(check.is_behavioral);
+        assert_eq!(check.positive_exit, 0);
+        assert_eq!(check.tooth_exit, Some(0));
+    }
 }

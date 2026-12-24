@@ -175,13 +175,13 @@ mod tests {
     #[test]
     fn notice_names_both_sides() {
         let rec = json!({"row_id":"task/7","old_holder":"seat-b","new_holder":"seat-c","by":"seat-c",
-                         "door":"cli","reason":"b is asleep","undo":"custody:9"});
+                         "door":"cli","reason":"b is asleep","undo":"fab task handoff task/7 seat-b"});
         let n = notice(&rec);
         assert!(n.contains("task/7 was force-moved from seat-b to seat-c"));
         assert!(n.contains("seat-b writes on task/7 are fenced"));
-        assert!(n.contains("Undo: custody:9"));
+        assert!(n.ends_with("Undo: fab task handoff task/7 seat-b"), "{n}");
         let rec = json!({"row_id":"task/7","old_holder":null,"new_holder":"seat-c","by":"seat-c",
-                         "door":"cli","reason":"why","undo":"custody:9"});
+                         "door":"cli","reason":"why","undo":"fab task handoff task/7 seat-b"});
         let n = notice(&rec);
         assert!(n.contains("from nobody"));
         assert!(n.contains("The old holder's writes"));

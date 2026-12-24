@@ -24,73 +24,67 @@ pub fn glob_matches(path: &str, pattern: &str) -> bool {
     dp[0][0]
 }
 
-/// Python `fnmatch.fnmatchcase` over one name: `*`, `?`, `[...]` and `[!...]`, case-sensitive.
+/// Python `fnmatch.fnmatchcase(name, pat)`: `*`, `?`, `[...]` and `[!...]`, case-sensitive; `*` and `?` match any character, `/` too, and a `[`
+/// with no closing `]` is itself. It goes back only to the last star, so many stars never blow up.
 pub fn fnmatch_case(name: &str, pat: &str) -> bool {
-    let s: Vec<char> = name.chars().collect();
-    let p: Vec<char> = pat.chars().collect();
-    let mut memo = vec![vec![None; p.len() + 1]; s.len() + 1];
-    fnmatch_rec(&s, &p, 0, 0, &mut memo)
-}
-
-fn fnmatch_rec(s: &[char], p: &[char], i: usize, j: usize, memo: &mut [Vec<Option<bool>>]) -> bool {
-    if let Some(res) = memo[i][j] {
-        return res;
-    }
-    let res = if j == p.len() {
-        i == s.len()
-    } else {
-        match p[j] {
-            '*' => fnmatch_rec(s, p, i, j + 1, memo) || (i < s.len() && fnmatch_rec(s, p, i + 1, j, memo)),
-            '?' => i < s.len() && fnmatch_rec(s, p, i + 1, j + 1, memo),
-            '[' => {
-                if let Some((matched, next_j)) = match_char_class(s.get(i).copied(), p, j) {
-                    matched && fnmatch_rec(s, p, i + 1, next_j, memo)
-                } else {
-                    i < s.len() && s[i] == '[' && fnmatch_rec(s, p, i + 1, j + 1, memo)
-                }
+    let (s, p): (Vec<char>, Vec<char>) = (name.chars().collect(), pat.chars().collect());
+    let (mut i, mut j, mut star) = (0, 0, None);
+    while i < s.len() {
+        let next = match p.get(j) {
+            Some('*') => {
+                star = Some((j + 1, i));
+                j += 1;
+                continue;
             }
-            c => i < s.len() && s[i] == c && fnmatch_rec(s, p, i + 1, j + 1, memo),
-        }
-    };
-    memo[i][j] = Some(res);
-    res
-}
-
-fn match_char_class(ch: Option<char>, p: &[char], start: usize) -> Option<(bool, usize)> {
-    let mut k = start + 1;
-    let negate = if k < p.len() && p[k] == '!' {
-        k += 1;
-        true
-    } else {
-        false
-    };
-    let class_start = k;
-    if k < p.len() && p[k] == ']' {
-        k += 1;
-    }
-    while k < p.len() && p[k] != ']' {
-        k += 1;
-    }
-    if k >= p.len() {
-        return None;
-    }
-    let Some(c) = ch else {
-        return Some((false, k + 1));
-    };
-    let mut found = false;
-    let mut idx = class_start;
-    while idx < k {
-        if idx + 2 < k && p[idx + 1] == '-' {
-            if c >= p[idx] && c <= p[idx + 2] {
-                found = true;
-            }
-            idx += 3;
+            Some('?') => Some(j + 1),
+            Some('[') => match char_class(s[i], &p, j) {
+                Some((hit, next)) => hit.then_some(next),
+                None => (s[i] == '[').then_some(j + 1),
+            },
+            Some(&c) => (s[i] == c).then_some(j + 1),
+            None => None,
+        };
+        if let Some(next) = next {
+            (i, j) = (i + 1, next);
+        } else if let Some((after, from)) = star {
+            (i, j, star) = (from + 1, after, Some((after, from + 1)));
         } else {
-            if c == p[idx] {
-                found = true;
-            }
-            idx += 1;
+            return false;
         }
     }
-    Some((if negate { !found } else { found }, k + 1))
+    p[j..].iter().all(|&c| c == '*')
+}
+
+/// Whether `c` is in the class that opens at `p[start]`, and the index after its `]`; None when nothing closes it.
+fn char_class(c: char, p: &[char], start: usize) -> Option<(bool, usize)> {
+    let negate = p.get(start + 1) == Some(&'!');
+    let from = start + 1 + usize::from(negate);
+    // A `]` right after the opening is a member, not the end.
+    let end = from + 1 + p.get(from + 1..)?.iter().position(|&c| c == ']')?;
+    let (mut set, mut hit) = (&p[from..end], false);
+    while let Some(&low) = set.first() {
+        let range = set.len() > 2 && set[1] == '-';
+        hit |= if range { low <= c && c <= set[2] } else { low == c };
+        set = &set[if range { 3 } else { 1 }..];
+    }
+    Some((hit != negate, end + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fnmatch_case;
+
+    #[test]
+    fn a_name_matches_as_pythons_fnmatchcase_says() {
+        let long = "a".repeat(64);
+        for (name, pat, want) in [
+            ("abc", "a*", true), ("abc", "a?c", true), ("abc", "a?", false), ("", "*", true), ("", "", true), ("", "***", true),
+            ("", "?", false), ("abcbcd", "*bc*d", true), ("abc", "a**c", true), ("abc", "a?d", false), ("a/b", "a*", true),
+            ("*ab", "*b", true), ("r1", "r[0-9]", true), ("r1", "r[!0-9]", false), ("[x", "[x", true), ("x]", "x[]]", true),
+            ("^", "[^a]", true), ("b", "[^a]", false), ("x1", "*[0-9]", true), ("a[1", "*[1", true), ("x", "[]", false),
+            (&long, "*a*a*a*a*a*a*a*a*b", false),
+        ] {
+            assert_eq!(fnmatch_case(name, pat), want, "{name:?} against {pat:?}");
+        }
+    }
 }

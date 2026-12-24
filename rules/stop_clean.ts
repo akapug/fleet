@@ -11,34 +11,22 @@ const HOOKTEXT_SHORT_INBOX =
 const HOOKTEXT_SHORT_BEACON =
   "No live `fleet chat wait --seat <seat>`: nothing wakes this seat, rows wait unread, dispatch stalls. Arm it BEFORE ending the turn as a harness background task; a re-stop passes unless a wait you armed since has already exited.";
 
-const HOOKTEXT_SHORT_PAUSED =
-  "A row you called paused on capacity has an idle capable seat: move it, or say what actually blocks it. A re-stop passes.";
-
-const PAUSED_WORDS = ["paused", "blocked", "held", "waiting", "stalled", "parked", "stuck", "on hold"];
-const CAPACITY_WORDS = /\b(?:capacity|walled|wall|quota|rate[ -]limit|out of quota|sip|burn mode)\b/i;
-const ROW_ID = /(?:\b[a-z][a-z0-9_-]{0,15}\/\d{1,6}\b|#\d{1,6}\b)/gi;
-
 export const descriptor: RungDescriptor = {
   id: "stop-clean",
   events: ["Stop"],
   phase: "judge",
   cost: "costly",
   facts: [
+    "payload:agent_id",
     "stop.context",
     "chat.inbox",
     "chat.beacon",
-    "stop.mood",
-    "stop.held",
-    "stop.away",
     "stop.reply_data",
-    "stop.sensor",
-    "stop.paused",
   ],
   effects: [
     "stopreply_latch",
     "inbox_latch",
     "beacon_latch",
-    "mood_latch",
     "hooktext_teach",
     "keeper_nag_mark",
     "record_event",
@@ -54,16 +42,10 @@ interface HelperNag {
 
 interface StopContextExt {
   readonly stop_hook_active: boolean;
-  readonly native_enabled: boolean;
-  readonly store_ok: boolean;
-  readonly store_reason: string | null;
   readonly seat: string | null;
-  readonly seat_error: string | null;
   readonly session: string | null;
-  readonly primary_room: string;
   readonly keeping: boolean;
-  readonly delivery_held: boolean;
-  readonly phase_drain: boolean;
+  readonly nested_run?: boolean;
   readonly inbox_enabled: boolean;
   readonly beacon_enabled: boolean;
   readonly unseated_taught: boolean;
@@ -71,14 +53,6 @@ interface StopContextExt {
   readonly beacon_taught: boolean;
   readonly has_last_assistant_message: boolean;
   readonly last_assistant_message: string | null;
-  readonly last_assistant_message_truncated: boolean;
-  readonly away_ending_applicable: boolean;
-  readonly away_ending_mode: string;
-  readonly away_ending_enforced: boolean;
-  readonly away_turn_marker: string;
-  readonly away_owner_door: boolean;
-  readonly sensor_stop_block_enabled: boolean;
-  readonly paused_guard_enabled: boolean;
   readonly stop_line_chars?: number;
   readonly helper_nag?: HelperNag | null;
 }
@@ -96,31 +70,7 @@ function overBudget(text: string, limit: number): number {
 function shortOf(kind: string): string | null {
   if (kind === "inbox") return HOOKTEXT_SHORT_INBOX;
   if (kind === "beacon") return HOOKTEXT_SHORT_BEACON;
-  if (kind === "paused") return HOOKTEXT_SHORT_PAUSED;
   return null;
-}
-
-function harmlessMarker(text: string, mode: string, marker: string): boolean {
-  const bare = text.trim();
-  return bare === "" || (bare === marker && (mode === "marker" || mode === "headline"));
-}
-
-function pausedClaim(text: string): string[] {
-  if (!text || !text.trim()) return [];
-  const out: string[] = [];
-  const sentences = text.split(/(?<=[.!?;])\s+|\n+/);
-  for (let i = 0; i < sentences.length; i++) {
-    const sentence = sentences[i];
-    const low = sentence.toLowerCase();
-    if (!PAUSED_WORDS.some((w) => low.includes(w)) || !CAPACITY_WORDS.test(sentence)) continue;
-    ROW_ID.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = ROW_ID.exec(sentence)) !== null) {
-      const rid = m[0].startsWith("#") ? m[0].slice(1) : m[0];
-      if (!out.includes(rid)) out.push(rid);
-    }
-  }
-  return out;
 }
 
 const LONE_COMMON = 0.04;
@@ -327,12 +277,7 @@ function resolveReply(
 }
 
 function reStop(ctx: StopContextExt, host: Host): Verdict {
-  if (
-    ctx.seat === null || ctx.seat_error !== null || !ctx.native_enabled || !ctx.store_ok ||
-    ctx.keeping || !ctx.beacon_enabled || ctx.delivery_held || ctx.phase_drain
-  ) {
-    return { kind: "abstain" };
-  }
+  if (ctx.seat === null || ctx.keeping || ctx.nested_run === true || !ctx.beacon_enabled) return { kind: "abstain" };
   const beacon = host.fact("chat.beacon");
   if (beacon.status === "not_moved") return { kind: "abstain" };
   const effects: Effect[] = beacon.latch ? [{ op: "beacon_latch", args: beacon.latch }] : [];
@@ -342,7 +287,7 @@ function reStop(ctx: StopContextExt, host: Host): Verdict {
     return {
       kind: "refuse",
       reason: formatHeld([["beacon", beacon.hold]], ctx.inbox_taught, ctx.beacon_taught, ctx.session, stopLimit, effects),
-      name: "stop-ending",
+      name: "stop-beacon",
       effects: effects.length > 0 ? effects : undefined,
     };
   }
@@ -394,16 +339,19 @@ function formatHeld(
   return `${base}\nFull text: ${pulls.map((k) => `\`fleet store get hook:${k}\``).join(", ")}`;
 }
 
+// A helper runs under its seat's name, and the rows, the beacon and the mood it would be held for are the seat's main
+// session's to answer. Its Stop is judged as a kept old session's is. The host names a helper of any program by `agent_id`
+// (fleetd-hooks helper.rs); a session it cannot tell is held as a main one.
+function isHelper(host: Host): boolean {
+  const agent = host.fact("payload", "agent_id");
+  return typeof agent === "string" && agent.trim() !== "";
+}
+
 export function judge(_facts: Facts, host: Host): Verdict {
-  const ctx: StopContextExt = host.fact("stop.context");
+  const read: StopContextExt = host.fact("stop.context");
+  const ctx: StopContextExt = isHelper(host) ? { ...read, keeping: true } : read;
   if (ctx.stop_hook_active) return reStop(ctx, host);
 
-  if (ctx.native_enabled && !ctx.store_ok) {
-    return { kind: "cannot_decide", why: `not_moved:${ctx.store_reason ?? "chat.roster_unavailable"}` };
-  }
-  if (ctx.seat_error !== null) {
-    return { kind: "cannot_decide", why: `not_moved:${ctx.seat_error}` };
-  }
   if (ctx.seat === null) {
     if (ctx.unseated_taught) return { kind: "abstain" };
     const teachEffects: Effect[] | undefined = ctx.session
@@ -411,47 +359,11 @@ export function judge(_facts: Facts, host: Host): Verdict {
       : undefined;
     return { kind: "note", text: STOP_UNSEATED_NOTE, effects: teachEffects };
   }
-  if (!ctx.native_enabled) {
-    return { kind: "cannot_decide", why: "not_moved:stop-clean.native" };
-  }
-  if (ctx.delivery_held) return { kind: "abstain" };
-  if (ctx.phase_drain) {
-    return { kind: "cannot_decide", why: "not_moved:stop.phase" };
-  }
-  if (ctx.last_assistant_message_truncated) {
-    return { kind: "cannot_decide", why: "not_moved:stop.truncated_reply" };
-  }
 
-  // Evaluate the 4 Stop arms BEFORE inbox/beacon so any fail-closed deferral
-  // returns before touching inbox/beacon latches or emitting a partial refusal.
-  const extraBlocks: Array<readonly [string, string]> = [];
+  // Resolve the reply BEFORE inbox/beacon so a fail-closed deferral returns before touching their latches or emitting
+  // a partial refusal.
+  let replyHold: string | null = null;
   const effects: Effect[] = [];
-
-  if (
-    ctx.away_ending_mode !== "off" &&
-    ctx.away_ending_enforced &&
-    ctx.last_assistant_message !== null &&
-    !harmlessMarker(ctx.last_assistant_message, ctx.away_ending_mode, ctx.away_turn_marker) &&
-    ctx.away_owner_door
-  ) {
-    const away = host.fact("stop.away");
-    if (away.status === "not_moved") {
-      return { kind: "cannot_decide", why: `not_moved:${away.reason ?? "stop.away_ending"}` };
-    }
-    if (away.hold !== null) extraBlocks.push(["away", away.hold]);
-  }
-
-  if (
-    ctx.paused_guard_enabled &&
-    ctx.last_assistant_message !== null &&
-    pausedClaim(ctx.last_assistant_message).length > 0
-  ) {
-    const paused = host.fact("stop.paused");
-    if (paused.status === "not_moved") {
-      return { kind: "cannot_decide", why: `not_moved:${paused.reason ?? "stop.paused_block"}` };
-    }
-    if (paused.hold !== null) extraBlocks.push(["paused", paused.hold]);
-  }
 
   if (ctx.has_last_assistant_message && ctx.last_assistant_message !== null) {
     const replyData = host.fact("stop.reply_data");
@@ -460,31 +372,27 @@ export function judge(_facts: Facts, host: Host): Verdict {
     }
     const hit = resolveReply(ctx.last_assistant_message, replyData);
     if (hit !== null) {
-      extraBlocks.push(["reply", hit.hold]);
+      replyHold = hit.hold;
       if (hit.effect !== null) effects.push(hit.effect);
     }
-  }
-
-  if (ctx.sensor_stop_block_enabled) {
-    const sensor = host.fact("stop.sensor");
-    if (sensor.status === "not_moved") {
-      return { kind: "cannot_decide", why: `not_moved:${sensor.reason ?? "stop.sensor_block"}` };
-    }
-    if (sensor.hold !== null) extraBlocks.push(["sensor", sensor.hold]);
   }
 
   const blocks: Array<readonly [string, string]> = [];
   // A resting seat's Stop owes no beacon (chat.beacon names the rest once): when nothing else holds, the turn ends with it.
   let restNote: string | null = null;
-  if (!ctx.keeping && ctx.inbox_enabled) {
+  // Neither does a run the seat started inside its session: the waiter and the rows are the enrolled session's.
+  const owes = !ctx.keeping && ctx.nested_run !== true;
+  let youngNote: string | null = null;
+  if (owes && ctx.inbox_enabled) {
     const inbox = host.fact("chat.inbox");
     if (inbox.status === "not_moved") {
       return { kind: "cannot_decide", why: `not_moved:${inbox.reason ?? "chat.inbox_unavailable"}` };
     }
     if (inbox.hold !== null) blocks.push(["inbox", inbox.hold]);
     if (inbox.latch) effects.push({ op: "inbox_latch", args: inbox.latch });
+    youngNote = inbox.young ?? null;
   }
-  if (!ctx.keeping && ctx.beacon_enabled) {
+  if (owes && ctx.beacon_enabled) {
     const beacon = host.fact("chat.beacon");
     if (beacon.status === "not_moved") {
       return { kind: "cannot_decide", why: `not_moved:${beacon.reason ?? "stop.beacon_epoch"}` };
@@ -493,56 +401,31 @@ export function judge(_facts: Facts, host: Host): Verdict {
     if (beacon.latch) effects.push({ op: "beacon_latch", args: beacon.latch });
     restNote = beacon.rest ?? null;
   }
-  if (!ctx.keeping) {
-    const mood = host.fact("stop.mood");
-    if (mood.status === "not_moved") {
-      return { kind: "cannot_decide", why: `not_moved:${mood.reason ?? "stop.mood"}` };
-    }
-    if (mood.hold !== null) blocks.push(["mood", mood.hold]);
-    if (mood.latch) effects.push({ op: "mood_latch", args: mood.latch });
-  }
 
-  // Order matches Python `stop_clean.py`: inbox, beacon, away, reply, sensor, paused.
-  const allBlocks: Array<readonly [string, string]> = [...blocks];
-  for (const kind of ["away", "reply", "sensor", "paused"]) {
-    for (let i = 0; i < extraBlocks.length; i++) {
-      if (extraBlocks[i][0] === kind) allBlocks.push(extraBlocks[i]);
-    }
-  }
+  // Order: inbox, beacon, reply.
+  const allBlocks: Array<readonly [string, string]> = replyHold !== null ? [...blocks, ["reply", replyHold]] : blocks;
 
   let refuseReason: string | null = null;
   let refuseName = "";
   if (allBlocks.length > 0) {
     refuseName = blocks.length > 0
-      ? (blocks.some(([k]) => k === "inbox") ? "stop-inbox" : blocks.some(([k]) => k === "mood") ? "stop-mood" : "stop-ending")
-      : allBlocks.some(([k]) => k === "away")
-        ? "stop-ending"
-        : allBlocks.some(([k]) => k === "reply")
-          ? "stop-reply"
-          : allBlocks.some(([k]) => k === "paused")
-            ? "stop-paused"
-            : "stop-sensor";
+      ? (blocks.some(([k]) => k === "inbox") ? "stop-inbox" : "stop-beacon")
+      : "stop-reply";
     const stopLimit = typeof ctx.stop_line_chars === "number" ? ctx.stop_line_chars : 300;
     refuseReason = formatHeld(allBlocks, ctx.inbox_taught, ctx.beacon_taught, ctx.session, stopLimit, effects);
-  } else {
-    const held = host.fact("stop.held");
-    if (held.status === "not_moved") {
-      return { kind: "cannot_decide", why: `not_moved:${held.reason ?? "stop.held"}` };
+  } else if (!ctx.keeping && ctx.helper_nag && ctx.helper_nag.hold) {
+    if (ctx.helper_nag.session) {
+      effects.push({
+        op: "keeper_nag_mark",
+        args: {
+          seat: ctx.helper_nag.seat,
+          session: ctx.helper_nag.session,
+          count: ctx.helper_nag.count,
+        },
+      });
     }
-    if (!ctx.keeping && ctx.helper_nag && ctx.helper_nag.hold) {
-      if (ctx.helper_nag.session) {
-        effects.push({
-          op: "keeper_nag_mark",
-          args: {
-            seat: ctx.helper_nag.seat,
-            session: ctx.helper_nag.session,
-            count: ctx.helper_nag.count,
-          },
-        });
-      }
-      refuseReason = ctx.helper_nag.hold;
-      refuseName = "keeper";
-    }
+    refuseReason = ctx.helper_nag.hold;
+    refuseName = "keeper";
   }
   if (refuseReason !== null) {
     return {
@@ -552,6 +435,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
       effects: effects.length > 0 ? effects : undefined,
     };
   }
-  if (restNote !== null) return { kind: "note", text: restNote, effects: effects.length > 0 ? effects : undefined };
+  const note = [youngNote, restNote].filter((n) => n !== null).join("\n");
+  if (note !== "") return { kind: "note", text: note, effects: effects.length > 0 ? effects : undefined };
   return { kind: "abstain", effects: effects.length > 0 ? effects : undefined };
 }

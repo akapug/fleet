@@ -126,6 +126,9 @@ mod tests {
         ] {
             assert!(table.get(op).is_some(), "{op}");
         }
+        for r in table.iter().filter(|r| r.mutating) {
+            assert!(r.authenticated, "{} writes, so it must need a key", r.op);
+        }
     }
 
     #[test]

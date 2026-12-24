@@ -8,10 +8,19 @@ pub(super) struct SeatView { pub(super) seat: String, pub(super) record: Map<Str
 
 /// Every seat's view: its record and the ONE verdict `fleet seat state` reads (`Facts::classify` over [`facts_of_with_proc`]), through [`SeatsDuty::seat_reads`]: one register read and one /proc census for all of them.
 pub(super) fn views(duty: &SeatsDuty) -> Result<Vec<SeatView>, String> {
-    Ok(duty.seat_reads()?.into_iter().map(|SeatReading { seat, read }| match read {
-        Ok((record, verdict, _)) => SeatView { seat, record, state: verdict.state, reason: verdict.reason },
-        Err(why) => SeatView { seat, record: Map::new(), state: crate::state::UNKNOWN, reason: why },
-    }).collect())
+    duty.seat_views()
+}
+
+/// One resolved seat's view: the one verdict every seat surface reads.
+fn view_of(seat: String, res: Result<Option<super::BoundRecord>, crate::Error>, census: &crate::census::Census, src: Sources<'_>, pass: &mut FactPass<'_>) -> SeatView {
+    match res {
+        Ok(Some((bound, record))) => {
+            let (verdict, _) = verdict_facts_with_proc(&seat, &bound, &record, census, src, pass, false);
+            SeatView { seat, record, state: verdict.state, reason: verdict.reason }
+        }
+        Ok(None) => SeatView { seat, record: Map::new(), state: crate::state::UNKNOWN, reason: "no seat record".to_owned() },
+        Err(err) => SeatView { seat, record: Map::new(), state: crate::state::UNKNOWN, reason: format!("its record did not read: {err}") },
+    }
 }
 
 /// One seat's view for `fleet seat status <seat>` without reading the other ~176 seats' files.
@@ -25,8 +34,7 @@ pub(super) fn view_one(duty: &SeatsDuty, seat: &str) -> Result<Option<SeatView>,
             let census = duty.walk_census_cached();
             let live = crate::gather::LiveCache::default();
             let mut pass = FactPass::new(&duty.global_dir, &duty.state_root);
-            let facts = facts_of_with_proc(seat, &bound, &record, &census, Sources { live: Some(&live), ..duty.sources() }, &mut pass);
-            let verdict = facts.classify();
+            let (verdict, _) = verdict_facts_with_proc(seat, &bound, &record, &census, Sources { live: Some(&live), ..duty.sources() }, &mut pass, false);
             Ok(Some(SeatView { seat: seat.to_owned(), record, state: verdict.state, reason: verdict.reason }))
         }
         Err(err) => Ok(Some(SeatView {
@@ -38,7 +46,7 @@ pub(super) fn view_one(duty: &SeatsDuty, seat: &str) -> Result<Option<SeatView>,
     }
 }
 
-pub(super) fn is_remote_node(record: &Map<String, Value>) -> bool {
+pub(crate) fn is_remote_node(record: &Map<String, Value>) -> bool {
     record
         .get("node")
         .and_then(Value::as_str)
@@ -120,6 +128,8 @@ fn program_fact(seat: &str, bound: &str, record: &Map<String, Value>, census: &c
     }
     let (prog, why) = crate::wake::boot::vendor_program(bound, record, census, proc_root);
     if prog.as_word() != Some(crate::state::NOT_RUNNING) { return (prog, why); }
+    // A process under a former name of it may be its own (`Census::names_unproven`): UNKNOWN here as in crate::gather, never gone.
+    if let Some(why) = census.names_unproven.get(bound) { return (crate::Fact::Unknown, Some(why.clone())); }
     if !census.complete() { return (crate::Fact::Unknown, Some(census_gap(census))); }
     let ended = ended_process(proc_root, record);
     match seen_live(seat, bound, census, chat_dir, proc_root, ended.as_ref(), pass, now) {
@@ -184,23 +194,41 @@ fn seen_live(seat: &str, bound: &str, census: &crate::census::Census, chat_dir: 
     let dir = chat_dir?;
     let bar = pass.roster_quiet_s();
     // The chat store's presence beats (fleetd-chat `state/seen/.seen.<key>`, then the legacy `.seen.<key>` beside the
-    // rooms), read as the console's `ChatFacts::last_seen` reads them: a beat that will not stat is not an absence.
+    // rooms), a beat that will not stat is not an absence.
+    let newest = match newest_beat(dir, names) { Ok(at) => at, Err(why) => return Some(why) };
+    newest.filter(|at| ended.is_none_or(|e| e.seen.is_some_and(|seen| *at > seen))).map(|at| now - at).filter(|age| *age <= bar).map(|age| format!("{CHAT_SEEN} {} s ago (chat.roster_quiet_s {})", age.max(0.0) as i64, bar as i64))
+}
+
+/// The newest chat presence beat under any of `names`, or why one would not read.
+fn newest_beat(dir: &Path, names: &[&str]) -> Result<Option<f64>, String> {
     let mut newest: Option<f64> = None;
     for name in names {
         let key = crate::gather::seat_key(name);
         for beat in [dir.join("state").join("seen").join(format!(".seen.{key}")), dir.join(format!(".seen.{key}"))] {
             match std::fs::symlink_metadata(&beat) {
-                Ok(m) if !m.is_file() => return Some(format!("its chat presence beat {} is not a regular file", beat.display())),
+                Ok(m) if !m.is_file() => return Err(format!("its chat presence beat {} is not a regular file", beat.display())),
                 Ok(m) => match m.modified() {
                     Ok(at) => newest = Some(at.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()).max(newest.unwrap_or(0.0))),
-                    Err(e) => return Some(format!("its chat presence beat {} would not stat ({e})", beat.display())),
+                    Err(e) => return Err(format!("its chat presence beat {} would not stat ({e})", beat.display())),
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Some(format!("its chat presence beat {} would not stat ({e})", beat.display())),
+                Err(e) => return Err(format!("its chat presence beat {} would not stat ({e})", beat.display())),
             }
         }
     }
-    newest.filter(|at| ended.is_none_or(|e| e.seen.is_some_and(|seen| *at > seen))).map(|at| now - at).filter(|age| *age <= bar).map(|age| format!("{CHAT_SEEN} {} s ago (chat.roster_quiet_s {})", age.max(0.0) as i64, bar as i64))
+    Ok(newest)
+}
+
+/// Mark a guest seat's facts (guestdoor::elsewhere), read from the settings and beats this pass already reads.
+fn mark_elsewhere(facts: &mut crate::state::Facts, seat: &str, bound: &str, src: Sources<'_>, pass: &mut FactPass<'_>, now: f64) {
+    let map = pass.settings_map();
+    let file_settings = FileSettings { map: &map, state_root: src.state_root };
+    let settings: &dyn crate::host::Settings = match src.fact_settings { Some(s) => s, None => &file_settings };
+    let names = [seat, bound];
+    super::guestdoor::elsewhere(facts, settings.get(super::guestdoor::SESSIONS_KEY).ok(), &names, now, || match src.chat_dir {
+        Some(dir) => newest_beat(dir, &names),
+        None => Err("this reader has no chat store".to_owned()),
+    });
 }
 
 /// The first waiter of `seat` (or the name it is bound to) the census found but could not prove, as the why a
@@ -217,10 +245,9 @@ const CHAT_SEEN: &str = "it was seen in chat";
 /// chat-beat evidence (so the census was complete and no waiter or recent wait of the seat was found) AND the
 /// record's own process is proven gone: started before this boot, or its pid no longer carries the recorded birth
 /// identity. A record with no pid proves nothing.
-pub(super) fn recorded_process_gone(duty: &SeatsDuty, seat: &str, program_why: &str) -> Option<String> {
+pub(super) fn recorded_process_gone_for_record(proc_root: &Path, rec: &Map<String, Value>, program_why: &str) -> Option<String> {
     if !program_why.contains(CHAT_SEEN) { return None; }
-    let rec = duty.register().get_map(seat).ok().flatten()?;
-    recorded_gone(&duty.proc_root, &rec).map(|why| format!("{why}; {program_why} is no proof of life"))
+    recorded_gone(proc_root, rec).map(|why| format!("{why}; {program_why} is no proof of life"))
 }
 
 /// A record's own process proven gone: in words, and when a look found it so (None while the record still names its pid:
@@ -236,6 +263,11 @@ fn ended_process(proc_root: &Path, rec: &Map<String, Value>) -> Option<Ended> {
     let note = rec.get(crate::wake::rebind::ENDED)?;
     let (pid, seen) = (note.get("pid")?.as_i64()?, note.get("seen")?.as_f64()?);
     (seen > rec.get("started_at").and_then(Value::as_f64).unwrap_or(0.0)).then(|| Ended { why: format!("its recorded process {pid} is gone"), seen: Some(seen) })
+}
+
+/// Whether the process `rec` records for its seat is proven ended on this box; a seat on another node is not judged here.
+pub(crate) fn proven_ended(proc_root: &Path, rec: &Map<String, Value>) -> bool {
+    !is_remote_node(rec) && ended_process(proc_root, rec).is_some()
 }
 
 /// Whether the process `pid` was left behind: every parent it has is a shell or fleet's own command, up to the service
@@ -346,7 +378,7 @@ impl SeatsDuty {
 /// The process names of fleet's own command: a person asking from the seat's pane is not the seat.
 const FLEET_COMMS: [&str; 2] = ["fleet", "fleetc"];
 
-/// The tail lines the trust-dialog check reads (`trustdialog::shows_dialog` looks at the bottom screen window of them).
+/// The tail lines the trust-dialog check reads (`cliprompt::trust_page` looks at the bottom screen window of them).
 const DIALOG_TAIL_LINES: usize = 80;
 
 fn hookless_pane_program(panes: &DutyPanes<'_>, cache: &crate::gather::LiveCache, record: &Map<String, Value>, seat: &str, census: &crate::census::Census, proc_root: &Path, facts: &mut crate::state::Facts) {
@@ -407,7 +439,7 @@ impl crate::gather::Panes for DutyPanes<'_> {
     }
 }
 
-pub(super) struct FactPass<'a> {
+pub(crate) struct FactPass<'a> {
     global_dir: &'a Path,
     state_root: &'a Path,
     live_sets: Option<Option<super::roster::LiveSetNames>>,
@@ -418,7 +450,6 @@ pub(super) struct FactPass<'a> {
     fresh_panes: bool,
     roster_quiet_s: Option<f64>,
     rearm_bound_s: Option<f64>,
-    trust_dialog_pattern: Option<Option<String>>,
     beacons: Option<crate::gather::BeaconIndex>,
     rearm_gaps: std::collections::HashMap<String, Result<Option<(f64, f64)>, String>>,
 }
@@ -436,7 +467,6 @@ impl<'a> FactPass<'a> {
             fresh_panes: false,
             roster_quiet_s: None,
             rearm_bound_s: None,
-            trust_dialog_pattern: None,
             beacons: None,
             rearm_gaps: std::collections::HashMap::new(),
         }
@@ -502,23 +532,6 @@ impl<'a> FactPass<'a> {
         v
     }
 
-    fn trust_dialog_pattern(&mut self) -> Option<String> {
-        if let Some(pat) = &self.trust_dialog_pattern {
-            return pat.clone();
-        }
-        let pat = match self
-            .settings_map()
-            .ok()
-            .and_then(|map| map.get(crate::trustdialog::TRUST_DIALOG_KEY).cloned())
-        {
-            Some(Value::String(s)) if s.trim().is_empty() => None,
-            Some(Value::String(s)) => Some(s),
-            _ => Some(crate::trustdialog::TRUST_DIALOG_DEFAULT.to_owned()),
-        };
-        self.trust_dialog_pattern = Some(pat.clone());
-        pat
-    }
-
     fn rearm_gap(&mut self, seat: &str, now: f64) -> Result<Option<(f64, f64)>, String> {
         let bound = self.rearm_bound_s();
         if bound <= 0.0 {
@@ -530,13 +543,7 @@ impl<'a> FactPass<'a> {
         }
         let dir = self.global_dir.join(".state").join("beacons");
         let beacons = self.beacons.get_or_insert_with(|| crate::gather::index_beacons(&dir));
-        let res = match beacons {
-            Ok(index) => Ok(index
-                .get(&key)
-                .and_then(|paths| crate::gather::rearm_gap_paths(paths, now, bound))
-                .map(|g| (g, bound))),
-            Err(why) => Err(why.clone()),
-        };
+        let res = crate::gather::rearm_gap(beacons, seat, now, bound).map(|gap| gap.map(|g| (g, bound)));
         self.rearm_gaps.insert(key, res.clone());
         res
     }
@@ -621,175 +628,177 @@ fn has_current_generation_hook_session(
     super::pane_typing::generation_of(state_root, &check_row).is_ok()
 }
 
+fn read_saved(global_dir: &Path, bound: &str, record: &Map<String, Value>, live_sess: Option<&str>, facts: &mut crate::state::Facts) -> Option<crate::SeatRecord> {
+    if facts.program == crate::Fact::word(crate::state::NOT_RUNNING) && !is_remote_node(record) {
+        let folder = record.get("worktree").and_then(Value::as_str).filter(|w| !w.is_empty());
+        if let Some(why) = folder.and_then(|w| super::start::folder_gone(bound, Path::new(w))) { facts.details.insert("folder".into(), why); }
+    }
+    let typed = match crate::SeatRecord::from_bytes(&serde_json::to_vec(record).unwrap_or_default()) {
+        Ok(typed) => typed,
+        Err(e) => {
+            for key in ["saved", "settings"] { facts.details.insert(key.into(), format!("its seat record does not decode ({e})")); }
+            return None;
+        }
+    };
+    let inputs = crate::facts::Inputs { seat: bound, record: crate::facts::RecordInput::Read(&typed), row_session: live_sess };
+    let ((saved, saved_why), (kept, kept_why)) = crate::facts::saved_settings(&crate::facts::Loadout::new(global_dir), &inputs);
+    for (key, why) in [("saved", saved_why), ("settings", kept_why)] {
+        match why { Some(why) => { facts.details.insert(key.into(), why); } None => { facts.details.remove(key); } }
+    }
+    (facts.saved, facts.settings) = (saved, kept);
+    Some(typed)
+}
+
 pub(super) fn facts_of_with_proc(seat: &str, bound: &str, record: &Map<String, Value>, census: &crate::census::Census, src: Sources<'_>, pass: &mut FactPass<'_>) -> crate::state::Facts {
     facts_and_pane(seat, bound, record, census, src, pass).0
 }
 
-/// [`facts_of_with_proc`], with the pane on this box its turn and line were read from.
-fn facts_and_pane(seat: &str, bound: &str, record: &Map<String, Value>, census: &crate::census::Census, src: Sources<'_>, pass: &mut FactPass<'_>) -> (crate::state::Facts, Option<crate::host::Pane>) {
-    let Sources { global_dir, chat_dir, state_root, proc_root, fact_settings, live, .. } = src;
-    use crate::state::{Facts, LISTENER_ARMED, LISTENER_NONE, RUNNING};
-    let mut facts = Facts::default();
-    let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
-    let (prog, why) = program_fact(seat, bound, record, census, src, pass, now);
-    facts.program = prog;
-    if let Some(why) = why { facts.details.insert("program".into(), why); }
-    let live_sess = census.rows.iter().find(|r| r.seat.as_deref() == Some(bound) && !r.child).and_then(|r| r.session.as_deref());
-    // The settings file, read once per pass (shared across every seat in the pass).
-    let settings_map = pass.settings_map();
-    let own_cache = crate::gather::LiveCache::default();
-    let cache = live.unwrap_or(&own_cache);
-    let mut quiet = DutyPanes::with_max_age(src, now, None, pass.pane_list_max_age_s());
-    if pass.fresh_panes {
-        quiet.max_age_s = 0.0;
-        quiet.fresh = true;
-    }
-    hookless_pane_program(&quiet, cache, record, bound, census, proc_root, &mut facts);
-    // A waiter found or a wait just ended answers whatever else the census missed; only "no waiter" needs it whole.
-    let mut waiter = census.waiters.get(seat).and_then(|p| p.first()).copied();
-    if waiter.is_none() && bound != seat {
-        waiter = census.waiters.get(bound).and_then(|p| p.first()).copied();
-    }
-    if let Some(pid) = waiter {
-        facts.listener = crate::Fact::word(LISTENER_ARMED);
-        facts.details.insert("listener".into(), format!("a waiter of this seat is running (pid {pid})"));
-    } else {
-        match pass.rearm_gap(seat, now) {
-            Ok(Some((gap, bound_s))) => {
-                facts.listener = crate::Fact::word(LISTENER_ARMED);
-                facts.details.insert("listener".into(), format!("re-arms within {} s (its last wait ended {} s ago)", bound_s as i64, gap as i64));
-            }
-            Ok(None) => match unproven_waiter(census, seat, bound) {
-                // A waiter the census could not prove is UNKNOWN, never an absence (gather's listener reads it so).
-                Some(why) => {
-                    facts.details.insert("listener".into(), why);
-                }
-                None if !census.complete() => {
-                    facts.details.insert("listener".into(), census_gap(census));
-                }
-                None => {
-                    facts.listener = crate::Fact::word(LISTENER_NONE);
-                    facts.details.insert("listener".into(), "no live waiter of this seat".to_owned());
-                }
-            },
-            Err(_e) => {
-                facts.details.insert("listener".into(), "the beacon registry could not be listed, so no absence is claimed".to_owned());
-            }
-        }
-    }
-    let session = record.get("session").and_then(Value::as_str).or(live_sess);
-    match crate::SeatRecord::from_bytes(&serde_json::to_vec(record).unwrap_or_default()) {
-        Ok(typed) => {
-            let inputs = crate::facts::Inputs { seat: bound, record: crate::facts::RecordInput::Read(&typed), row_session: live_sess };
-            let ((saved, saved_why), (kept, kept_why)) = crate::facts::saved_settings(&crate::facts::Loadout::new(global_dir), &inputs);
-            for (key, why) in [("saved", saved_why), ("settings", kept_why)] {
-                match why { Some(why) => { facts.details.insert(key.into(), why); } None => { facts.details.remove(key); } }
-            }
-            (facts.saved, facts.settings) = (saved, kept);
-            let (hookless, why) = crate::facts::hookless(Some(&typed));
-            facts.hookless = hookless;
-            if let Some(why) = why { facts.details.insert("hookless".into(), why); }
-        }
-        Err(e) => {
-            facts.details.insert("saved".into(), format!("its seat record does not decode ({e})"));
-            facts.details.insert("settings".into(), format!("its seat record does not decode ({e})"));
-            facts.hookless = crate::Fact::Unknown;
-        }
-    }
-    match pass.live_sets() {
-        Some(live) => {
-            facts.expected = crate::Fact::Bool(live.sets.iter().any(|n| n.contains(seat)));
-            if facts.expected.truthy() { facts.details.insert("expected".into(), "this boot or the last pre-boot live set names it".into()); }
-            else if let Some(why) = live.stale.get(seat) { facts.details.insert("expected".into(), why.clone()); }
-        }
-        None => { facts.details.insert("expected".into(), "the live-set directory did not read".into()); }
-    }
-    let read_flag = |facts: &mut Facts, key: &str| match record.get(key) {
+/// A yes or no the record holds: absent is no, anything else is unknown with its shape named.
+fn read_flag(record: &Map<String, Value>, facts: &mut crate::state::Facts, key: &str) -> crate::Fact {
+    match record.get(key) {
         None | Some(Value::Null) => crate::Fact::Bool(false),
         Some(Value::Bool(v)) => crate::Fact::Bool(*v),
-        Some(other) => { facts.details.insert(key.into(), format!("the record's {key} is not a boolean ({})", shape_of(other))); crate::Fact::Unknown }
-    };
-    facts.retired = read_flag(&mut facts, "retired");
-    if let Some(why) = record.get("retired_reason").and_then(Value::as_str) { facts.details.insert("retired".into(), why.to_owned()); }
+        Some(other) => {
+            facts.details.insert(key.into(), format!("the record's {key} is not a boolean ({})", shape_of(other)));
+            crate::Fact::Unknown
+        }
+    }
+}
+
+fn read_archived(global_dir: &Path, seat: &str, record: &Map<String, Value>, facts: &mut crate::state::Facts) {
     match record::archive_live(global_dir, seat) {
         Ok((Some(rec), _)) => { facts.archived = crate::Fact::Bool(true); facts.details.insert("archived".into(), record::archive_phrase(&rec)); }
-        Ok((None, None)) => { facts.archived = read_flag(&mut facts, "archived"); }
+        Ok((None, None)) => { facts.archived = read_flag(record, facts, "archived"); }
         Ok((None, Some(err))) | Err(err) => { facts.archived = crate::Fact::Unknown; facts.details.insert("archived".into(), format!("the archive did not read: {err}")); }
     }
-    facts.park = read_flag(&mut facts, "park");
-    facts.frozen = read_flag(&mut facts, "frozen");
-    let rest_dir = pass.rest_dir();
-    let (rest_fact, rest_why) = crate::wake::policy::rest_facts(&crate::wake::read::rest_record_in(&rest_dir, seat), now);
-    facts.paused = rest_fact.clone();
-    if let Some(w) = &rest_why { facts.details.insert("paused".into(), w.clone()); }
-    if let Some(down) = crate::wake::rest::down_of(record) {
-        facts.stopped = crate::Fact::Bool(true);
-        facts.details.insert("stopped".into(), crate::wake::rest::describe_down(&down));
-    } else if matches!(record.get("stopped"), Some(Value::Bool(true))) {
-        facts.stopped = crate::Fact::Bool(true);
-    } else {
-        facts.stopped = rest_fact;
-        if let Some(w) = rest_why { facts.details.insert("stopped".into(), w); }
-    }
-    let remote = is_remote_node(record);
-    let running = facts.program == crate::Fact::word(RUNNING);
-    let fresh_tail = (running && !remote && record.get("pane_host").and_then(Value::as_str) == Some("headless"))
-        .then(|| record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()))
-        .flatten()
-        .and_then(|h| pass.host("headless")?.tail(h, 80).ok());
-    let file_settings = FileSettings { map: &settings_map, state_root };
-    let settings: &dyn crate::host::Settings = match fact_settings { Some(s) => s, None => &file_settings };
-    let hook_session = live_sess.or(session);
-    let beat_chat = chat_dir.map(|d| crate::working::BeatChat(d.to_path_buf()));
-    let chat = beat_chat.as_ref().map(|c| c as &dyn crate::gather::ChatReads);
-    let reads = crate::gather::LiveReads { global_dir, proc_root, settings, panes: &quiet, now, cache, chat };
-    let put = |facts: &mut Facts, key: &str, (value, why): (crate::Fact, Option<String>)| -> crate::Fact {
-        match why.filter(|w| !w.is_empty()) { Some(w) => { facts.details.insert(key.into(), w); } None => { facts.details.remove(key); } }
-        value
-    };
-    facts.answered = put(&mut facts, "answered", reads.answered(hook_session));
-    let current_gen_answered = facts.answered == crate::Fact::Bool(true)
-        && has_current_generation_hook_session(state_root, census, bound, hook_session);
-    let at_dialog = running
-        && !remote
-        && !current_gen_answered
-        && pass.trust_dialog_pattern().is_some_and(|pattern| {
-            let host = record.get("pane_host").and_then(Value::as_str).unwrap_or("orca");
-            if host == "headless" {
-                return fresh_tail.as_deref().is_some_and(|t| crate::trustdialog::shows_dialog(t, &pattern));
-            }
-            record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty())
-                .and_then(|h| crate::gather::Panes::tail(&quiet, Some(host), h, DIALOG_TAIL_LINES, false).ok())
-                .is_some_and(|t| crate::trustdialog::shows_dialog(&t, &pattern))
-        });
-    // The seat's pane through the walk's one binder ([`fact_pane`]). A node seat's pane is its node's, never read here.
-    let pane = if remote || !running { None } else {
-        let host = record.get("pane_host").and_then(Value::as_str);
-        let rows = cache.pane_list(host, || crate::gather::Panes::panes(&quiet, host));
-        fact_pane(seat, bound, record, rows, census, settings)
-    };
-    let alive = crate::gather::turn_alive(&crate::lifecycle::RealStat::at(proc_root), Some(record), &facts.program);
-    facts.turn = put(&mut facts, "turn", reads.turn(Some(record), pane.as_ref(), hook_session, alive));
-    if at_dialog {
-        facts.line = crate::Fact::word(crate::state::LINE_REFUSING);
-        facts.details.insert("line".into(), crate::trustdialog::TRUST_DIALOG_REASON.to_owned());
-    } else if running {
-        let covered = (facts.answered == crate::Fact::Bool(true)).then(|| facts.details.get("answered").cloned().unwrap_or_default());
-        let panes = quiet.with_covered(covered);
-        let reads = crate::gather::LiveReads { global_dir, proc_root, settings, panes: &panes, now, cache, chat };
-        let (word, why) = reads.line(bound, Some(record), pane.as_ref(), hook_session);
-        facts.line = put(&mut facts, "line", (word, why));
-        if facts.line == crate::Fact::Unknown && fresh_tail.is_some() {
-            facts.line = crate::Fact::word(crate::state::LINE_CLEAR);
-            facts.details.remove("line");
+}
+
+/// One look at one seat's listener, turn and line, for the whole reader ([`facts_and_pane`]) and the lazy one
+/// ([`verdict_facts_with_proc`]) alike.
+struct Look<'a> {
+    seat: &'a str,
+    bound: &'a str,
+    record: &'a Map<String, Value>,
+    census: &'a crate::census::Census,
+    src: Sources<'a>,
+    now: f64,
+    quiet: &'a DutyPanes<'a>,
+    cache: &'a crate::gather::LiveCache,
+    live_sess: Option<&'a str>,
+}
+
+impl Look<'_> {
+    /// Who waits for the seat's rows. A waiter found or a wait just ended answers whatever else the census missed; only
+    /// "no waiter" needs it whole.
+    fn listener(&self, pass: &mut FactPass<'_>, facts: &mut crate::state::Facts) {
+        use crate::state::{LISTENER_ARMED, LISTENER_NONE};
+        let Look { seat, bound, census, now, .. } = *self;
+        let mut waiter = census.waiters.get(seat).and_then(|p| p.first()).copied();
+        if waiter.is_none() && bound != seat {
+            waiter = census.waiters.get(bound).and_then(|p| p.first()).copied();
         }
-    } else {
-        facts.details.insert("line".into(), "its program is not running, so its line is not read".into());
+        if let Some(pid) = waiter {
+            facts.listener = crate::Fact::word(LISTENER_ARMED);
+            facts.details.insert("listener".into(), format!("a waiter of this seat is running (pid {pid})"));
+        } else {
+            match pass.rearm_gap(seat, now) {
+                Ok(Some((gap, bound_s))) => {
+                    facts.listener = crate::Fact::word(LISTENER_ARMED);
+                    facts.details.insert("listener".into(), format!("re-arms within {} s (its last wait ended {} s ago)", bound_s as i64, gap as i64));
+                }
+                Ok(None) => match unproven_waiter(census, seat, bound) {
+                    // A waiter the census could not prove is UNKNOWN, never an absence (gather's listener reads it so).
+                    Some(why) => {
+                        facts.details.insert("listener".into(), why);
+                    }
+                    None if !census.complete() => {
+                        facts.details.insert("listener".into(), census_gap(census));
+                    }
+                    None => {
+                        facts.listener = crate::Fact::word(LISTENER_NONE);
+                        facts.details.insert("listener".into(), "no live waiter of this seat".to_owned());
+                    }
+                },
+                Err(_e) => {
+                    facts.details.insert("listener".into(), "the beacon registry could not be listed, so no absence is claimed".to_owned());
+                }
+            }
+        }
     }
-    apply_interrupted_tail(global_dir, record, &mut facts, fresh_tail.as_deref());
-    if running && facts.listener == crate::Fact::word(LISTENER_NONE)
-        && facts.turn == crate::Fact::word(crate::state::TURN_BETWEEN) {
-        if let Ok(map) = &settings_map {
+
+    /// The seat's turn and line, read from its hooks and its pane; hands back the pane on this box they were read from.
+    fn line(&self, pass: &mut FactPass<'_>, facts: &mut crate::state::Facts) -> Option<crate::host::Pane> {
+        use crate::state::{Facts, RUNNING};
+        let Look { seat, bound, record, census, src, now, quiet, cache, live_sess } = *self;
+        let Sources { global_dir, chat_dir, state_root, proc_root, fact_settings, .. } = src;
+        let remote = is_remote_node(record);
+        let running = facts.program == crate::Fact::word(RUNNING);
+        let fresh_tail = (running && !remote && record.get("pane_host").and_then(Value::as_str) == Some("headless"))
+            .then(|| record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()))
+            .flatten()
+            .and_then(|h| pass.host("headless")?.tail(h, 80).ok());
+        let settings_map = pass.settings_map();
+        let file_settings = FileSettings { map: &settings_map, state_root };
+        let settings: &dyn crate::host::Settings = match fact_settings { Some(s) => s, None => &file_settings };
+        let hook_session = live_sess.or_else(|| record.get("session").and_then(Value::as_str));
+        let beat_chat = chat_dir.map(|d| crate::working::BeatChat(d.to_path_buf()));
+        let chat = beat_chat.as_ref().map(|c| c as &dyn crate::gather::ChatReads);
+        let reads = crate::gather::LiveReads { global_dir, proc_root, settings, panes: quiet, now, cache, chat };
+        let put = |facts: &mut Facts, key: &str, (value, why): (crate::Fact, Option<String>)| -> crate::Fact {
+            match why.filter(|w| !w.is_empty()) { Some(w) => { facts.details.insert(key.into(), w); } None => { facts.details.remove(key); } }
+            value
+        };
+        facts.answered = put(facts, "answered", reads.answered(hook_session));
+        let current_gen_answered = facts.answered == crate::Fact::Bool(true)
+            && has_current_generation_hook_session(state_root, census, bound, hook_session);
+        let at_dialog = running
+            && !remote
+            && !current_gen_answered
+            && {
+                let rows = crate::cliprompt::guarding(settings);
+                let host = record.get("pane_host").and_then(Value::as_str).unwrap_or("orca");
+                if host == "headless" {
+                    fresh_tail.as_deref().is_some_and(|t| crate::cliprompt::trust_page(t, &rows))
+                } else {
+                    record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty())
+                        .and_then(|h| crate::gather::Panes::tail(quiet, Some(host), h, DIALOG_TAIL_LINES, false).ok())
+                        .is_some_and(|t| crate::cliprompt::trust_page(&t, &rows))
+                }
+            };
+        // The seat's pane through the walk's one binder ([`fact_pane`]). A node seat's pane is its node's, never read here.
+        let pane = if remote || !running { None } else {
+            let host = record.get("pane_host").and_then(Value::as_str);
+            let rows = cache.pane_list(host, || crate::gather::Panes::panes(quiet, host));
+            fact_pane(seat, bound, record, rows, census, settings)
+        };
+        let alive = crate::gather::turn_alive(&crate::lifecycle::RealStat::at(proc_root), Some(record), &facts.program);
+        facts.turn = put(facts, "turn", reads.turn(Some(record), pane.as_ref(), hook_session, alive));
+        if at_dialog {
+            facts.line = crate::Fact::word(crate::state::LINE_REFUSING);
+            facts.details.insert("line".into(), "Claude Code folder-trust dialog".to_owned());
+        } else if running {
+            let covered = (facts.answered == crate::Fact::Bool(true)).then(|| facts.details.get("answered").cloned().unwrap_or_default());
+            let panes = quiet.with_covered(covered);
+            let reads = crate::gather::LiveReads { global_dir, proc_root, settings, panes: &panes, now, cache, chat };
+            let (word, why) = reads.line(bound, Some(record), pane.as_ref(), hook_session);
+            facts.line = put(facts, "line", (word, why));
+            if facts.line == crate::Fact::Unknown && fresh_tail.is_some() {
+                facts.line = crate::Fact::word(crate::state::LINE_CLEAR);
+                facts.details.remove("line");
+            }
+        } else {
+            facts.details.insert("line".into(), "its program is not running, so its line is not read".into());
+        }
+        apply_interrupted_tail(global_dir, record, facts, fresh_tail.as_deref());
+        pane
+    }
+}
+
+fn apply_beaconless_detail(seat: &str, record: &Map<String, Value>, facts: &mut crate::state::Facts, pass: &mut FactPass<'_>, now: f64) {
+    use crate::state::{LISTENER_NONE, RUNNING, TURN_BETWEEN};
+    if facts.program == crate::Fact::word(RUNNING) && facts.listener == crate::Fact::word(LISTENER_NONE)
+        && facts.turn == crate::Fact::word(TURN_BETWEEN) {
+        if let Ok(map) = pass.settings_map() {
             let grace = map.get("seats.beaconless_grace_s").and_then(Value::as_f64).unwrap_or(BEACONLESS_GRACE_DEFAULT_S);
             let started = record.get("started_at").and_then(Value::as_f64)
                 .or_else(|| record.get("ts").and_then(Value::as_str).and_then(crate::fold::parse_iso8601));
@@ -802,6 +811,65 @@ fn facts_and_pane(seat: &str, bound: &str, record: &Map<String, Value>, census: 
             }
         }
     }
+}
+
+/// [`facts_of_with_proc`], with the pane on this box its turn and line were read from.
+fn facts_and_pane(seat: &str, bound: &str, record: &Map<String, Value>, census: &crate::census::Census, src: Sources<'_>, pass: &mut FactPass<'_>) -> (crate::state::Facts, Option<crate::host::Pane>) {
+    let Sources { global_dir, proc_root, live, .. } = src;
+    use crate::state::Facts;
+    let mut facts = Facts::default();
+    let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+    let (prog, why) = program_fact(seat, bound, record, census, src, pass, now);
+    facts.program = prog;
+    if let Some(why) = why { facts.details.insert("program".into(), why); }
+    let live_sess = census.rows.iter().find(|r| r.seat.as_deref() == Some(bound) && !r.child).and_then(|r| r.session.as_deref());
+    let own_cache = crate::gather::LiveCache::default();
+    let cache = live.unwrap_or(&own_cache);
+    let mut quiet = DutyPanes::with_max_age(src, now, None, pass.pane_list_max_age_s());
+    if pass.fresh_panes {
+        quiet.max_age_s = 0.0;
+        quiet.fresh = true;
+    }
+    hookless_pane_program(&quiet, cache, record, bound, census, proc_root, &mut facts);
+    mark_elsewhere(&mut facts, seat, bound, src, pass, now);
+    let look = Look { seat, bound, record, census, src, now, quiet: &quiet, cache, live_sess };
+    look.listener(pass, &mut facts);
+    match read_saved(global_dir, bound, record, live_sess, &mut facts) {
+        Some(typed) => {
+            let (hookless, why) = crate::facts::hookless(Some(&typed));
+            facts.hookless = hookless;
+            if let Some(why) = why { facts.details.insert("hookless".into(), why); }
+        }
+        None => facts.hookless = crate::Fact::Unknown,
+    }
+    match pass.live_sets() {
+        Some(live) => {
+            facts.expected = crate::Fact::Bool(live.sets.iter().any(|n| n.contains(seat)));
+            if facts.expected.truthy() { facts.details.insert("expected".into(), "this boot or the last pre-boot live set names it".into()); }
+            else if let Some(why) = live.stale.get(seat) { facts.details.insert("expected".into(), why.clone()); }
+        }
+        None => { facts.details.insert("expected".into(), "the live-set directory did not read".into()); }
+    }
+    facts.retired = read_flag(record, &mut facts, "retired");
+    if let Some(why) = record.get("retired_reason").and_then(Value::as_str) { facts.details.insert("retired".into(), why.to_owned()); }
+    read_archived(global_dir, seat, record, &mut facts);
+    facts.park = read_flag(record, &mut facts, "park");
+    facts.frozen = read_flag(record, &mut facts, "frozen");
+    let rest_dir = pass.rest_dir();
+    let (rest_fact, rest_why) = crate::wake::policy::rest_facts(&crate::wake::read::rest_record_in(&rest_dir, seat), now, &crate::wake::rest::owner_names(pass.global_dir));
+    facts.paused = rest_fact.clone();
+    if let Some(w) = &rest_why { facts.details.insert("paused".into(), w.clone()); }
+    if let Some(down) = crate::wake::rest::down_of(record) {
+        facts.stopped = crate::Fact::Bool(true);
+        facts.details.insert("stopped".into(), crate::wake::rest::describe_down(&down));
+    } else if matches!(record.get("stopped"), Some(Value::Bool(true))) {
+        facts.stopped = crate::Fact::Bool(true);
+    } else {
+        facts.stopped = rest_fact;
+        if let Some(w) = rest_why { facts.details.insert("stopped".into(), w); }
+    }
+    let pane = look.line(pass, &mut facts);
+    apply_beaconless_detail(seat, record, &mut facts, pass, now);
     (facts, pane)
 }
 
@@ -820,9 +888,139 @@ fn verdict_only_with_proc(
     verdict_facts_with_proc(seat, bound, record, census, src, pass, false).0.state
 }
 
+/// Populate the non-running facts (`expected`, `stopped`, and optionally `saved`/`settings`)
+/// consulted by `Facts::classify()` once `program == NOT_RUNNING` is established. Shared by
+/// [`verdict_facts_with_proc`] and [`SeatsDuty::boot_eval_with_record`] (when `recorded_process_gone`
+/// overrides `Unknown` chat-beat evidence to `NOT_RUNNING`).
+#[allow(clippy::too_many_arguments)]
+fn fill_not_running_facts(
+    seat: &str,
+    bound: &str,
+    record: &Map<String, Value>,
+    live_sess: Option<&str>,
+    global_dir: &Path,
+    pass: &mut FactPass<'_>,
+    now: f64,
+    skip_unreported_saved: bool,
+    facts: &mut crate::state::Facts,
+) {
+    match pass.live_sets() {
+        Some(live_sets) => {
+            facts.expected = crate::Fact::Bool(live_sets.sets.iter().any(|n| n.contains(seat)));
+            if facts.expected.truthy() {
+                facts.details.insert("expected".into(), "this boot or the last pre-boot live set names it".into());
+            } else if let Some(why) = live_sets.stale.get(seat) {
+                facts.details.insert("expected".into(), why.clone());
+            }
+        }
+        None => {
+            facts.details.insert("expected".into(), "the live-set directory did not read".into());
+        }
+    }
+    if facts.expected == crate::Fact::Unknown {
+        return;
+    }
+    if facts.expected.truthy() {
+        if let Some(down) = crate::wake::rest::down_of(record) {
+            facts.stopped = crate::Fact::Bool(true);
+            facts.details.insert("stopped".into(), crate::wake::rest::describe_down(&down));
+        } else if matches!(record.get("stopped"), Some(Value::Bool(true))) {
+            facts.stopped = crate::Fact::Bool(true);
+        } else {
+            let rest_dir = pass.rest_dir();
+            let (rest_fact, rest_why) =
+                crate::wake::policy::rest_facts(&crate::wake::read::rest_record_in(&rest_dir, seat), now, &crate::wake::rest::owner_names(pass.global_dir));
+            facts.stopped = rest_fact;
+            if let Some(w) = rest_why {
+                facts.details.insert("stopped".into(), w);
+            }
+        }
+        if facts.stopped == crate::Fact::Unknown {
+            return;
+        }
+        if !facts.stopped.truthy() {
+            if !skip_unreported_saved {
+                read_saved(global_dir, bound, record, live_sess, facts);
+            }
+            return;
+        }
+    }
+    if !skip_unreported_saved {
+        read_saved(global_dir, bound, record, live_sess, facts);
+    }
+}
+
 /// Shared lazy classifier behind [`verdict_only_with_proc`] and [`SeatsDuty::seat_event_reads`].
 /// When `skip_unreported_saved` is true, non-running seats that cannot classify as `Crashed`
 /// (`expected == false` or `stopped == true`) return before running `saved_settings` directory walks.
+/// Evaluate steps 1-4 of the seat classifier (`retired`, `archived`, `park`, `program`, `hookless_pane_program`,
+/// `elsewhere`) without reading transcripts, hook edges, rest records, or beacons. Returns `(facts, decided_early)`.
+#[allow(clippy::too_many_arguments)]
+fn liveness_facts_with_proc(
+    seat: &str,
+    bound: &str,
+    record: &Map<String, Value>,
+    census: &crate::census::Census,
+    src: Sources<'_>,
+    pass: &mut FactPass<'_>,
+    now: f64,
+    quiet: &DutyPanes<'_>,
+    cache: &crate::gather::LiveCache,
+) -> (crate::state::Facts, bool) {
+    let Sources { global_dir, proc_root, .. } = src;
+    use crate::state::{Facts, RUNNING};
+    let mut facts = Facts::default();
+    // 1. retired
+    facts.retired = read_flag(record, &mut facts, "retired");
+    if let Some(why) = record.get("retired_reason").and_then(Value::as_str) {
+        facts.details.insert("retired".into(), why.to_owned());
+    }
+    if !matches!(facts.retired, crate::Fact::Bool(false)) {
+        return (facts, true);
+    }
+    // 2. archived
+    read_archived(global_dir, seat, record, &mut facts);
+    if !matches!(facts.archived, crate::Fact::Bool(false)) {
+        return (facts, true);
+    }
+    // 3. park
+    facts.park = read_flag(record, &mut facts, "park");
+    if !matches!(facts.park, crate::Fact::Bool(false)) {
+        return (facts, true);
+    }
+    // 4. program
+    let (prog, why) = program_fact(seat, bound, record, census, src, pass, now);
+    facts.program = prog;
+    if let Some(why) = why {
+        facts.details.insert("program".into(), why);
+    }
+    hookless_pane_program(quiet, cache, record, bound, census, proc_root, &mut facts);
+    mark_elsewhere(&mut facts, seat, bound, src, pass, now);
+    let decided = facts.program == crate::Fact::Unknown || (facts.elsewhere.truthy() && facts.program != crate::Fact::word(RUNNING));
+    (facts, decided)
+}
+
+/// Evaluate only the liveness-deciding facts (`retired`, `archived`, `park`, `program`, `elsewhere`) for
+/// `holder_liveness` / `holder_liveness_board` without reading transcripts, hook edges, rest records, or beacons.
+pub(super) fn holder_liveness_facts_with_proc(
+    seat: &str,
+    bound: &str,
+    record: &Map<String, Value>,
+    census: &crate::census::Census,
+    src: Sources<'_>,
+    pass: &mut FactPass<'_>,
+) -> crate::state::Facts {
+    let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+    let own_cache = crate::gather::LiveCache::default();
+    let cache = src.live.unwrap_or(&own_cache);
+    let mut quiet = DutyPanes::with_max_age(src, now, None, pass.pane_list_max_age_s());
+    if pass.fresh_panes {
+        quiet.max_age_s = 0.0;
+        quiet.fresh = true;
+    }
+    liveness_facts_with_proc(seat, bound, record, census, src, pass, now, &quiet, cache).0
+}
+
 fn verdict_facts_with_proc(
     seat: &str,
     bound: &str,
@@ -832,57 +1030,18 @@ fn verdict_facts_with_proc(
     pass: &mut FactPass<'_>,
     skip_unreported_saved: bool,
 ) -> (crate::state::Verdict, crate::state::Facts) {
-    let Sources { global_dir, chat_dir, state_root, proc_root, fact_settings, live, .. } = src;
-    use crate::state::{Facts, LISTENER_ARMED, LISTENER_NONE, NOT_RUNNING, RUNNING};
-    let mut facts = Facts::default();
-    let read_flag = |facts: &mut Facts, key: &str| match record.get(key) {
-        None | Some(Value::Null) => crate::Fact::Bool(false),
-        Some(Value::Bool(v)) => crate::Fact::Bool(*v),
-        Some(other) => {
-            facts.details.insert(key.into(), format!("the record's {key} is not a boolean ({})", shape_of(other)));
-            crate::Fact::Unknown
-        }
-    };
-
-    // 1. retired
-    facts.retired = read_flag(&mut facts, "retired");
-    if !matches!(facts.retired, crate::Fact::Bool(false)) {
-        return (facts.classify(), facts);
-    }
-    // 2. archived
-    match record::archive_live(global_dir, seat) {
-        Ok((Some(rec), _)) => {
-            facts.archived = crate::Fact::Bool(true);
-            facts.details.insert("archived".into(), record::archive_phrase(&rec));
-        }
-        Ok((None, None)) => {
-            facts.archived = read_flag(&mut facts, "archived");
-        }
-        Ok((None, Some(err))) | Err(err) => {
-            facts.archived = crate::Fact::Unknown;
-            facts.details.insert("archived".into(), format!("the archive did not read: {err}"));
-        }
-    }
-    if !matches!(facts.archived, crate::Fact::Bool(false)) {
-        return (facts.classify(), facts);
-    }
-    // 3. park
-    facts.park = read_flag(&mut facts, "park");
-    if !matches!(facts.park, crate::Fact::Bool(false)) {
-        return (facts.classify(), facts);
-    }
-    // 4. program
+    let Sources { global_dir, live, .. } = src;
+    use crate::state::NOT_RUNNING;
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
-    let (prog, why) = program_fact(seat, bound, record, census, src, pass, now);
-    facts.program = prog;
-    if let Some(why) = why {
-        facts.details.insert("program".into(), why);
-    }
     let own_cache = crate::gather::LiveCache::default();
     let cache = live.unwrap_or(&own_cache);
-    let quiet = DutyPanes::with_max_age(src, now, None, pass.pane_list_max_age_s());
-    hookless_pane_program(&quiet, cache, record, bound, census, proc_root, &mut facts);
-    if facts.program == crate::Fact::Unknown {
+    let mut quiet = DutyPanes::with_max_age(src, now, None, pass.pane_list_max_age_s());
+    if pass.fresh_panes {
+        quiet.max_age_s = 0.0;
+        quiet.fresh = true;
+    }
+    let (mut facts, decided) = liveness_facts_with_proc(seat, bound, record, census, src, pass, now, &quiet, cache);
+    if decided {
         return (facts.classify(), facts);
     }
     let live_sess = census
@@ -892,68 +1051,14 @@ fn verdict_facts_with_proc(
         .and_then(|r| r.session.as_deref());
     // 4b. NOT_RUNNING: only expected, stopped (when expected), saved, and settings are consulted.
     if facts.program == crate::Fact::word(NOT_RUNNING) {
-        match pass.live_sets() {
-            Some(live_sets) => {
-                facts.expected = crate::Fact::Bool(live_sets.sets.iter().any(|n| n.contains(seat)));
-            }
-            None => {
-                facts.details.insert("expected".into(), "the live-set directory did not read".into());
-            }
-        }
-        if facts.expected == crate::Fact::Unknown {
-            return (facts.classify(), facts);
-        }
-        if facts.expected.truthy() {
-            if let Some(down) = crate::wake::rest::down_of(record) {
-                facts.stopped = crate::Fact::Bool(true);
-                facts.details.insert("stopped".into(), crate::wake::rest::describe_down(&down));
-            } else if matches!(record.get("stopped"), Some(Value::Bool(true))) {
-                facts.stopped = crate::Fact::Bool(true);
-            } else {
-                let rest_dir = pass.rest_dir();
-                let (rest_fact, rest_why) =
-                    crate::wake::policy::rest_facts(&crate::wake::read::rest_record_in(&rest_dir, seat), now);
-                facts.stopped = rest_fact;
-                if let Some(w) = rest_why {
-                    facts.details.insert("stopped".into(), w);
-                }
-            }
-            if facts.stopped == crate::Fact::Unknown || !facts.stopped.truthy() {
-                return (facts.classify(), facts);
-            }
-        }
-        if skip_unreported_saved {
-            return (facts.classify(), facts);
-        }
-        match crate::SeatRecord::from_bytes(&serde_json::to_vec(record).unwrap_or_default()) {
-            Ok(typed) => {
-                let inputs = crate::facts::Inputs {
-                    seat: bound,
-                    record: crate::facts::RecordInput::Read(&typed),
-                    row_session: live_sess,
-                };
-                let ((saved, saved_why), (kept, kept_why)) =
-                    crate::facts::saved_settings(&crate::facts::Loadout::new(global_dir), &inputs);
-                for (key, why) in [("saved", saved_why), ("settings", kept_why)] {
-                    match why {
-                        Some(why) => { facts.details.insert(key.into(), why); }
-                        None => { facts.details.remove(key); }
-                    }
-                }
-                (facts.saved, facts.settings) = (saved, kept);
-            }
-            Err(e) => {
-                facts.details.insert("saved".into(), format!("its seat record does not decode ({e})"));
-                facts.details.insert("settings".into(), format!("its seat record does not decode ({e})"));
-            }
-        }
+        fill_not_running_facts(seat, bound, record, live_sess, global_dir, pass, now, skip_unreported_saved, &mut facts);
         return (facts.classify(), facts);
     }
 
     // 5. RUNNING: paused and frozen decide before any hook/pane/transcript reads.
     let rest_dir = pass.rest_dir();
     let (rest_fact, rest_why) =
-        crate::wake::policy::rest_facts(&crate::wake::read::rest_record_in(&rest_dir, seat), now);
+        crate::wake::policy::rest_facts(&crate::wake::read::rest_record_in(&rest_dir, seat), now, &crate::wake::rest::owner_names(pass.global_dir));
     facts.paused = rest_fact;
     if let Some(w) = rest_why {
         facts.details.insert("paused".into(), w);
@@ -961,44 +1066,14 @@ fn verdict_facts_with_proc(
     if !matches!(facts.paused, crate::Fact::Bool(false)) {
         return (facts.classify(), facts);
     }
-    facts.frozen = read_flag(&mut facts, "frozen");
+    facts.frozen = read_flag(record, &mut facts, "frozen");
     if facts.frozen.truthy() {
         return (facts.classify(), facts);
     }
 
     // 6. Remaining running facts: listener, hookless, line, answered, turn, interrupted.
-    let mut waiter = census.waiters.get(seat).and_then(|p| p.first()).copied();
-    if waiter.is_none() && bound != seat {
-        waiter = census.waiters.get(bound).and_then(|p| p.first()).copied();
-    }
-    if let Some(pid) = waiter {
-        facts.listener = crate::Fact::word(LISTENER_ARMED);
-        facts.details.insert("listener".into(), format!("a waiter of this seat is running (pid {pid})"));
-    } else {
-        match pass.rearm_gap(seat, now) {
-            Ok(Some((gap, bound_s))) => {
-                facts.listener = crate::Fact::word(LISTENER_ARMED);
-                facts.details.insert(
-                    "listener".into(),
-                    format!("re-arms within {} s (its last wait ended {} s ago)", bound_s as i64, gap as i64),
-                );
-            }
-            Ok(None) => match unproven_waiter(census, seat, bound) {
-                Some(why) => { facts.details.insert("listener".into(), why); }
-                None if !census.complete() => { facts.details.insert("listener".into(), census_gap(census)); }
-                None => {
-                    facts.listener = crate::Fact::word(LISTENER_NONE);
-                    facts.details.insert("listener".into(), "no live waiter of this seat".to_owned());
-                }
-            },
-            Err(_e) => {
-                facts.details.insert(
-                    "listener".into(),
-                    "the beacon registry could not be listed, so no absence is claimed".to_owned(),
-                );
-            }
-        }
-    }
+    let look = Look { seat, bound, record, census, src, now, quiet: &quiet, cache, live_sess };
+    look.listener(pass, &mut facts);
     match crate::SeatRecord::from_bytes(&serde_json::to_vec(record).unwrap_or_default()) {
         Ok(typed) => {
             let (hookless, why) = crate::facts::hookless(Some(&typed));
@@ -1011,64 +1086,13 @@ fn verdict_facts_with_proc(
             facts.hookless = crate::Fact::Unknown;
         }
     }
-    let remote = is_remote_node(record);
-    let running = facts.program == crate::Fact::word(RUNNING);
-    let fresh_tail = (running && !remote && record.get("pane_host").and_then(Value::as_str) == Some("headless"))
-        .then(|| record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()))
-        .flatten()
-        .and_then(|h| pass.host("headless")?.tail(h, 80).ok());
-    let settings_map = pass.settings_map();
-    let file_settings = FileSettings { map: &settings_map, state_root };
-    let settings: &dyn crate::host::Settings = match fact_settings { Some(s) => s, None => &file_settings };
-    let session = record.get("session").and_then(Value::as_str).or(live_sess);
-    let hook_session = live_sess.or(session);
-    let beat_chat = chat_dir.map(|d| crate::working::BeatChat(d.to_path_buf()));
-    let chat = beat_chat.as_ref().map(|c| c as &dyn crate::gather::ChatReads);
-    let reads = crate::gather::LiveReads { global_dir, proc_root, settings, panes: &quiet, now, cache, chat };
-    let put = |facts: &mut Facts, key: &str, (value, why): (crate::Fact, Option<String>)| -> crate::Fact {
-        match why.filter(|w| !w.is_empty()) { Some(w) => { facts.details.insert(key.into(), w); } None => { facts.details.remove(key); } }
-        value
-    };
-    facts.answered = put(&mut facts, "answered", reads.answered(hook_session));
-    let current_gen_answered = facts.answered == crate::Fact::Bool(true)
-        && has_current_generation_hook_session(state_root, census, bound, hook_session);
-    let at_dialog = running
-        && !remote
-        && !current_gen_answered
-        && pass.trust_dialog_pattern().is_some_and(|pattern| {
-            let host = record.get("pane_host").and_then(Value::as_str).unwrap_or("orca");
-            if host == "headless" {
-                return fresh_tail.as_deref().is_some_and(|t| crate::trustdialog::shows_dialog(t, &pattern));
-            }
-            record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty())
-                .and_then(|h| crate::gather::Panes::tail(&quiet, Some(host), h, DIALOG_TAIL_LINES, false).ok())
-                .is_some_and(|t| crate::trustdialog::shows_dialog(&t, &pattern))
-        });
-    let pane = if remote || !running { None } else {
-        let host = record.get("pane_host").and_then(Value::as_str);
-        fact_pane(seat, bound, record, cache.pane_list(host, || crate::gather::Panes::panes(&quiet, host)), census, settings)
-    };
-    let alive = crate::gather::turn_alive(&crate::lifecycle::RealStat::at(proc_root), Some(record), &facts.program);
-    facts.turn = put(&mut facts, "turn", reads.turn(Some(record), pane.as_ref(), hook_session, alive));
-    if at_dialog {
-        facts.line = crate::Fact::word(crate::state::LINE_REFUSING);
-        facts.details.insert("line".into(), crate::trustdialog::TRUST_DIALOG_REASON.to_owned());
-    } else if running {
-        let covered = (facts.answered == crate::Fact::Bool(true)).then(|| facts.details.get("answered").cloned().unwrap_or_default());
-        let panes = quiet.with_covered(covered);
-        let reads = crate::gather::LiveReads { global_dir, proc_root, settings, panes: &panes, now, cache, chat };
-        let (word, why) = reads.line(bound, Some(record), pane.as_ref(), hook_session);
-        facts.line = put(&mut facts, "line", (word, why));
-        if facts.line == crate::Fact::Unknown && fresh_tail.is_some() {
-            facts.line = crate::Fact::word(crate::state::LINE_CLEAR);
-            facts.details.remove("line");
-        }
-    } else {
-        facts.details.insert("line".into(), "its program is not running, so its line is not read".into());
-    }
-    apply_interrupted_tail(global_dir, record, &mut facts, fresh_tail.as_deref());
+    look.line(pass, &mut facts);
+    apply_beaconless_detail(seat, record, &mut facts, pass, now);
     (facts.classify(), facts)
 }
+
+/// One seat name paired with its resolved record lookup result (`walk_all_records`).
+type ResolvedSeat = (String, Result<Option<BoundRecord>, crate::Error>);
 
 /// One registered seat's record paired with its state verdict (`SeatsDuty::records_and_verdicts`).
 pub type SeatRecordVerdict = (Map<String, Value>, Result<String, String>);
@@ -1121,6 +1145,34 @@ impl SeatsDuty {
     /// that is not a finite number at or above 0 reads the shipped 5.
     pub fn pane_list_max_age_s(&self) -> f64 {
         pane_list_max_age_s(&self.global_dir)
+    }
+
+    /// The account each named seat's running process is proven to spend, and how; `Err` says why it is UNKNOWN
+    /// ([`crate::served::running_login`], the wall door's own proof). A process from before its home moved is proven too when
+    /// a model answered it after the move while the account it was refused on is still at its limit. Only a Claude seat of
+    /// this host has a login this reads.
+    pub fn running_accounts(&self, seats: &[String]) -> std::collections::BTreeMap<String, Result<(String, String), String>> {
+        if seats.is_empty() { return std::collections::BTreeMap::new(); }
+        let (register, census, now) = (self.register(), self.walk_census_cached(), UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64));
+        let held = crate::walldoor::Door::new(&self.global_dir).held().unwrap_or_default();
+        seats.iter().map(|seat| {
+            let read = || {
+                let record = register.get_map(seat).ok().flatten().ok_or("its record does not read")?;
+                if !matches!(record.get("harness").and_then(Value::as_str), None | Some("claude" | crate::recipe::CLAUDE_NATIVE)) {
+                    return Err("its harness is no Claude login fleet reads".to_owned());
+                }
+                if crate::census::remote_node(&Value::Object(record.clone())).is_some() { return Err("it runs on another node".into()); }
+                crate::served::running_login(&record, &self.main_starts(seat, &census)).or_else(|why| {
+                    let home = Path::new(record.get("config_home").and_then(Value::as_str).unwrap_or("").trim());
+                    let number = |key: &str| held.get(seat).and_then(|entry| entry.get(key)).and_then(Value::as_f64);
+                    let moved = crate::served::home_moved(home).filter(|moved| number("since").is_some_and(|since| since < *moved) && number("until").is_some_and(|until| until > now));
+                    moved.filter(|moved| crate::served::answered_since(&record, *moved).is_some()).and_then(|_| crate::rehome::account_of(home))
+                        .map(|account| (account, "a model answered it after the switch, while its account before it was at its limit".to_owned()))
+                        .ok_or(why)
+                })
+            };
+            (seat.clone(), read())
+        }).collect()
     }
 
     /// Each named seat's verdict over one census walk. No seat named walks nothing: the walk reads every process on the
@@ -1262,24 +1314,8 @@ impl SeatsDuty {
                         .iter()
                         .find(|r| r.seat.as_deref() == Some(bound.as_str()) && !r.child)
                         .and_then(|r| r.session.as_deref());
-                    if let Ok(typed) = crate::SeatRecord::from_bytes(&serde_json::to_vec(&record).unwrap_or_default()) {
-                        let inputs = crate::facts::Inputs {
-                            seat: &bound,
-                            record: crate::facts::RecordInput::Read(&typed),
-                            row_session: live_sess,
-                        };
-                        let ((saved, saved_why), (kept, kept_why)) =
-                            crate::facts::saved_settings(&crate::facts::Loadout::new(&self.global_dir), &inputs);
-                        for (key, why) in [("saved", saved_why), ("settings", kept_why)] {
-                            match why {
-                                Some(why) => { facts.details.insert(key.into(), why); }
-                                None => { facts.details.remove(key); }
-                            }
-                        }
-                        (facts.saved, facts.settings) = (saved, kept);
-                        if verdict.state == crate::state::CRASHED {
-                            verdict = facts.classify();
-                        }
+                    if read_saved(&self.global_dir, &bound, &record, live_sess, &mut facts).is_some() && verdict.state == crate::state::CRASHED {
+                        verdict = facts.classify();
                     }
                     facts.saved == crate::Fact::Bool(false)
                 };
@@ -1288,6 +1324,11 @@ impl SeatsDuty {
                 } else {
                     String::new()
                 };
+                let helpers = if verdict.state == crate::state::STUCK || (verdict.state == crate::state::WORKING && no_listener) {
+                    self.helpers_running_with_census(&record, &census)
+                } else {
+                    Some(0)
+                };
                 let read = crate::seatevents::SeatRead {
                     state: verdict.state.to_owned(),
                     reason: verdict.reason,
@@ -1295,24 +1336,26 @@ impl SeatsDuty {
                     no_listener,
                     hookless,
                     at_once,
+                    helpers,
                 };
                 (seat, record, read)
             })
             .collect())
     }
 
-    pub fn seat_reads(&self) -> Result<Vec<SeatReading>, String> {
+    /// Resolve every registered seat's record once, sharing the roster and lineage reads, and walk the process census once.
+    fn walk_all_records(&self) -> Result<(Vec<ResolvedSeat>, crate::census::Census), String> {
         let register = self.register();
         let names = register.names().map_err(|e| format!("the register did not read: {e}"))?;
         if let Ok(mut cache) = self.seat_records.lock() {
             cache.retain_names(&register, &names);
         }
         if names.is_empty() {
-            return Ok(Vec::new()); // no seat: no census walk, as `verdicts`
+            return Ok((Vec::new(), crate::census::Census::default()));
         }
         let roster: std::cell::OnceCell<record::RosterView> = std::cell::OnceCell::new();
         let lineage: std::cell::OnceCell<Option<Map<String, Value>>> = std::cell::OnceCell::new();
-        let resolved: Vec<(String, Result<Option<BoundRecord>, crate::Error>)> = names
+        let resolved: Vec<ResolvedSeat> = names
             .into_iter()
             .map(|seat| {
                 let res = self.resolve_record_with_lineage(&register, &seat, &roster, &lineage);
@@ -1323,6 +1366,50 @@ impl SeatsDuty {
             resolved.iter().filter_map(|(_, res)| res.as_ref().ok().and_then(|o| o.as_ref()).map(|(_, rec)| rec)),
         );
         let census = self.walk_census_cached_with_options(&opts);
+        Ok((resolved, census))
+    }
+
+    /// Lazy verdict views for `fleet seat list`, `seat status`, and `seat board`: shares ONE register read,
+    /// ONE census walk, ONE `LiveCache`, and ONE `FactPass`, short-circuiting retired/archived/parked/stopped
+    /// seats via `verdict_facts_with_proc` so non-running seats never trigger transcript tail reads.
+    pub(super) fn seat_views(&self) -> Result<Vec<SeatView>, String> {
+        let (resolved, census) = self.walk_all_records()?;
+        if resolved.is_empty() {
+            return Ok(Vec::new());
+        }
+        let live = crate::gather::LiveCache::default();
+        let mut pass = FactPass::new(&self.global_dir, &self.state_root);
+        let src = Sources { live: Some(&live), ..self.sources() };
+        Ok(resolved.into_iter().map(|(seat, res)| view_of(seat, res, &census, src, &mut pass)).collect())
+    }
+
+    /// [`Self::seat_views`]' state and reason for records the caller already read (the console's seat pages), over this
+    /// duty's census of `proc_root`, which is handed back for the caller's other readings. THE CLASS: the Agents page
+    /// stated seats by a second rule and read 26 Asleep and 21 Gone seats of `fleet seat list` as Unknown. A name the
+    /// register does not hold is judged by the record handed in.
+    pub fn record_states(&self, proc_root: &Path, records: &[(String, Map<String, Value>)]) -> (Vec<(&'static str, String)>, crate::census::Census) {
+        let census = self.walk_census_cached_at(proc_root, &self.walk_options_from_records(records.iter().map(|(_, rec)| rec)));
+        let register = self.register();
+        let (roster, lineage) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
+        let live = crate::gather::LiveCache::default();
+        let mut pass = FactPass::new(&self.global_dir, &self.state_root);
+        let src = Sources { live: Some(&live), proc_root, ..self.sources() };
+        let states = records.iter().map(|(seat, record)| {
+            let res = match self.resolve_record_with_lineage(&register, seat, &roster, &lineage) {
+                Ok(None) => Ok(Some((seat.clone(), record.clone()))),
+                read => read,
+            };
+            let view = view_of(seat.clone(), res, &census, src, &mut pass);
+            (view.state, view.reason)
+        }).collect();
+        (states, census)
+    }
+
+    pub fn seat_reads(&self) -> Result<Vec<SeatReading>, String> {
+        let (resolved, census) = self.walk_all_records()?;
+        if resolved.is_empty() {
+            return Ok(Vec::new()); // no seat: no census walk, as `verdicts`
+        }
         let live = crate::gather::LiveCache::default();
         let mut pass = FactPass::new(&self.global_dir, &self.state_root);
         Ok(resolved.into_iter().map(|(seat, res)| {
@@ -1464,6 +1551,52 @@ impl SeatsDuty {
         self.verdict_with_panes(seat, census, proc_root, false)
     }
 
+    /// Lazy verdict classifier matching [`Self::verdict_with`]'s `(Verdict, Facts)` on every fact consulted by
+    /// `Facts::classify()` (including `facts.saved` on non-running states and `facts.details["listener"]` on running
+    /// states), skipping transcript/hook/pane reads on non-running, parked, archived, and retired seats. Callers that
+    /// also read `facts.saved`/`facts.settings` on running seats (e.g. `wall.rs`) must keep calling `verdict_with`.
+    pub fn verdict_lazy_with(&self, seat: &str, census: &crate::census::Census, proc_root: &Path) -> Result<(crate::state::Verdict, crate::state::Facts), String> {
+        let (bound, record) = self.resolve_record(&self.register(), seat).map_err(|e| format!("the register did not read: {e}"))?.ok_or_else(|| "no seat record".to_owned())?;
+        let mut pass = FactPass::new(&self.global_dir, &self.state_root);
+        Ok(verdict_facts_with_proc(seat, &bound, &record, census, Sources { proc_root, ..self.sources() }, &mut pass, false))
+    }
+
+    pub(crate) fn fact_pass(&self) -> FactPass<'_> {
+        FactPass::new(&self.global_dir, &self.state_root)
+    }
+
+    pub(crate) fn boot_eval_with_record(
+        &self,
+        seat: &str,
+        bound: &str,
+        record: &Map<String, Value>,
+        census: &crate::census::Census,
+        pass: &mut FactPass<'_>,
+    ) -> (String, String) {
+        let (v, mut f) = verdict_facts_with_proc(seat, bound, record, census, self.sources(), pass, false);
+        let why = f.details.get("program").cloned().unwrap_or(v.reason);
+        let (state, why) = match recorded_process_gone_for_record(&self.proc_root, record, &why) {
+            Some(gone) => {
+                f.program = crate::Fact::word(crate::state::NOT_RUNNING);
+                f.details.insert("program".into(), gone.clone());
+                let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+                let live_sess = census
+                    .rows
+                    .iter()
+                    .find(|r| r.seat.as_deref() == Some(bound) && !r.child)
+                    .and_then(|r| r.session.as_deref());
+                fill_not_running_facts(seat, bound, record, live_sess, &self.global_dir, pass, now, false, &mut f);
+                (f.classify().state.to_owned(), gone)
+            }
+            None => (v.state.to_owned(), why),
+        };
+        let why = match f.details.get("expected") {
+            Some(stale) if state != crate::state::CRASHED && stale.starts_with(crate::wake::live_set::CARRIED_PAST) => stale.clone(),
+            _ => why,
+        };
+        (state, why)
+    }
+
     /// The last read before a stop cannot reuse a pane list or screen from before a new turn started.
     pub(crate) fn verdict_with_fresh_panes(&self, seat: &str) -> Result<(crate::state::Verdict, crate::state::Facts), String> {
         self.verdict_with_panes(seat, &self.walk_census(), &self.proc_root, true)
@@ -1586,11 +1719,63 @@ impl SeatsDuty {
         self.holder_liveness_over(holder, session, self.walk_census())
     }
 
+    /// Pass-scoped holder liveness lookup (`"live"`, `"stale"`, `"unknown"`) for `fleet chat claims`: shares one
+    /// `Register`, `FactPass`, roster/lineage view, and per-holder cache across all claim rows in one pass, and
+    /// evaluates only `retired`/`archived`/`park`/`program`/`elsewhere` without reading transcripts or hook edges.
+    #[allow(clippy::type_complexity)]
+    pub fn holder_liveness_fn<'a>(
+        &'a self,
+        proc_root: &'a Path,
+    ) -> Box<dyn FnMut(&str, &crate::census::Census) -> Result<&'static str, String> + 'a> {
+        let register = self.register();
+        let mut pass = FactPass::new(&self.global_dir, &self.state_root);
+        let roster = std::cell::OnceCell::new();
+        let lineage = std::cell::OnceCell::new();
+        let mut seen: std::collections::HashMap<String, Result<&'static str, String>> = std::collections::HashMap::new();
+        Box::new(move |seat: &str, census: &crate::census::Census| {
+            if let Some(hit) = seen.get(seat) {
+                return hit.clone();
+            }
+            let res = (|| -> Result<&'static str, String> {
+                let (bound, record) = self
+                    .resolve_record_with_lineage(&register, seat, &roster, &lineage)
+                    .map_err(|e| format!("the register did not read: {e}"))?
+                    .ok_or_else(|| "no seat record".to_owned())?;
+                let facts = holder_liveness_facts_with_proc(
+                    seat,
+                    &bound,
+                    &record,
+                    census,
+                    Sources { proc_root, ..self.sources() },
+                    &mut pass,
+                );
+                let state = if facts.retired.truthy() || facts.archived.truthy() {
+                    if census.complete() { "stale" } else { "unknown" }
+                } else if !matches!(facts.retired, crate::Fact::Bool(false))
+                    || !matches!(facts.archived, crate::Fact::Bool(false))
+                    || !matches!(facts.park, crate::Fact::Bool(false))
+                    || (facts.elsewhere.truthy() && facts.program != crate::Fact::word(crate::state::RUNNING))
+                {
+                    "unknown"
+                } else if facts.program == crate::Fact::word(crate::state::RUNNING) {
+                    "live"
+                } else if facts.program == crate::Fact::word(crate::state::NOT_RUNNING) {
+                    if census.complete() { "stale" } else { "unknown" }
+                } else {
+                    "unknown"
+                };
+                Ok(state)
+            })();
+            seen.insert(seat.to_owned(), res.clone());
+            res
+        })
+    }
+
     fn holder_liveness_over(&self, holder: &str, session: Option<&str>, census: crate::census::Census) -> Option<&'static str> {
         let mut pass = FactPass::new(&self.global_dir, &self.state_root);
         crate::census::holder_liveness(&census, holder, session, &mut |holder| match self.resolve_record(&self.register(), holder) {
             Ok(None) => Ok(None),
-            Ok(Some((bound, rec))) => Ok(Some(facts_of_with_proc(holder, &bound, &rec, &census, self.sources(), &mut pass))),
+            Ok(Some((bound, rec))) => Ok(Some(holder_liveness_facts_with_proc(holder, &bound, &rec, &census, self.sources(), &mut pass))),
             Err(err) => Err(err.to_string()),
         })
         .ok()
@@ -1599,7 +1784,7 @@ impl SeatsDuty {
     pub(crate) fn session_turn(&self, session: &str, now: f64, record: &Map<String, Value>) -> (Option<&'static str>, String) {
         let idle_owing_s = read_setting(&self.global_dir, "seats.idle_owing_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or(600.0);
         let hook_recent_s = read_setting(&self.global_dir, "seats.hook_recent_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or(300.0);
-        let tail_bytes = read_setting(&self.global_dir, "seats.transcript_tail_bytes").and_then(|v| v.as_u64()).unwrap_or(64 * 1024);
+        let tail_bytes = read_setting(&self.global_dir, "seats.transcript_tail_bytes").and_then(|v| v.as_u64()).unwrap_or(262_144);
         let working_write_s = read_setting(&self.global_dir, crate::working::WORKING_WRITE_S).and_then(|v| v.as_f64()).filter(|s| s.is_finite())
             .unwrap_or(crate::working::WORKING_WRITE_DEFAULT_S);
         crate::gather::session_hook_turn(&self.global_dir, session, now, record, idle_owing_s, hook_recent_s, tail_bytes, working_write_s)
@@ -1660,7 +1845,10 @@ impl SeatsDuty {
         if bound > 0 || cleared > 0 || !rebound.is_empty() {
             self.invalidate_census_cache();
         }
-        let tidied = panes.as_ref().map_or_else(|_| Vec::new(), |(panes, _)| self.close_dead_tabs(panes, &runs));
+        let mut tidied = panes.as_ref().map_or_else(|_| Vec::new(), |(panes, _)| self.close_dead_tabs(panes, &runs));
+        if panes.is_ok() {
+            tidied.extend(self.fit_panes(&runs));
+        }
         let panes_said = match &panes {
             Ok(_) if rebound.is_empty() => String::new(),
             Ok(_) => format!("; panes: {}", rebound.join(", ")),
@@ -1689,8 +1877,8 @@ impl SeatsDuty {
 
     /// The seat's newest proof of progress after `since` ([`crate::wallpark::Seams::progress`]): an agy seat's live
     /// conversation (its `brain/<id>` transcript or its `conversations/<id>.db`, by the presence lock its one process
-    /// holds, [`Self::agy_live`]) written after it; any other seat's newest main-chain assistant record, not an API error,
-    /// dated after it in its own transcript. None when nothing reads after `since`.
+    /// holds, [`Self::agy_live`]) written after it; any other seat's newest served turn after it in its own transcript
+    /// ([`crate::served::served_turn`]). None when nothing reads after `since`.
     pub fn seat_progress(&self, seat: &str, record: &Map<String, Value>, since: f64) -> Option<(f64, String)> {
         let mtime = |p: &Path| p.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64());
         if crate::recipe::program_row(record).and_then(|f| f.cli) == Some("agy") || record.get("cli").and_then(Value::as_str) == Some("agy") {
@@ -1700,13 +1888,7 @@ impl SeatsDuty {
                 .iter().filter_map(|p| mtime(p)).reduce(f64::max)?;
             return (written > since).then(|| (written, format!("its agy conversation {id} was written at {}", crate::pytext::epoch_ts(written))));
         }
-        let text = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
-        let path = crate::facts::newest_transcript(text("config_home")?, text("session")?)?;
-        let lines = crate::gather::tail_lines(&path, 256 * 1024)?;
-        let at = lines.iter().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|r| {
-            r.get("type").and_then(Value::as_str) == Some("assistant") && r.get("isSidechain") != Some(&Value::Bool(true)) && r.get("isApiErrorMessage") != Some(&Value::Bool(true))
-        }).and_then(|r| r.get("timestamp").and_then(Value::as_str).and_then(UtcTimestamp::parse_rfc3339).map(UtcTimestamp::as_unix_f64))?;
-        (at > since).then(|| (at, format!("its transcript recorded an assistant turn at {}", crate::pytext::epoch_ts(at))))
+        crate::served::served_turn(record, since).ok().flatten()
     }
 }
 
@@ -1726,131 +1908,6 @@ pub struct BeaconFactsPass {
     cache: crate::gather::LiveCache,
     roster_view: Option<record::RosterView>,
     lineage: Option<Option<Map<String, Value>>>,
-}
-
-#[cfg(test)]
-mod beacon_facts_parity_tests {
-    use super::*;
-
-    #[test]
-    fn beacon_facts_with_and_mid_turn_with_match_verdict_with() {
-        let root = std::env::temp_dir().join(format!("fleetd-beacon-facts-parity-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let global = root.join("_global");
-        let proc_dir = root.join("proc");
-        std::fs::create_dir_all(&global).unwrap();
-        std::fs::create_dir_all(&proc_dir).unwrap();
-        let reg = Register::new(global.join("seats"), global.join("seats")).with_global_dir(global.clone());
-        let Value::Object(mut gone) = json!({
-            "seat": "gone-seat",
-            "harness": "claude",
-            "session": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-            "ts": "2026-12-13T16:00:00Z",
-        }) else { unreachable!() };
-        record::put_map(&reg, "gone-seat", &mut gone).unwrap();
-
-        let duty = SeatsDuty::new(&global, &global, None);
-        let census = crate::census::Census::default();
-        let mut pass = duty.beacon_facts_pass();
-
-        let (_, full) = duty.verdict_with("gone-seat", &census, &proc_dir).unwrap();
-        let fast = duty.beacon_facts_with("gone-seat", &census, &proc_dir, &mut pass).unwrap();
-        assert_eq!(fast.program, full.program);
-        assert_eq!(fast.turn, full.turn);
-        assert_eq!(fast.turn_detail, full.details.get("turn").cloned());
-
-        let via_mid = duty.mid_turn_with("gone-seat", &census);
-        assert!(via_mid.is_some(), "non-running seat must not read between turns");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn beacon_facts_with_reads_clock_per_seat_not_pass_start_clock() {
-        let root = std::env::temp_dir().join(format!("fleetd-beacon-facts-clock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let global = root.join("_global");
-        let proc_dir = root.join("proc");
-        std::fs::create_dir_all(&global).unwrap();
-        std::fs::create_dir_all(&proc_dir).unwrap();
-        let session = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
-        let reg = Register::new(global.join("seats"), global.join("seats")).with_global_dir(global.clone());
-        let Value::Object(mut rec) = json!({
-            "seat": "clock-seat",
-            "harness": "claude",
-            "session": session,
-            "ts": "2026-12-13T16:00:00Z",
-        }) else { unreachable!() };
-        record::put_map(&reg, "clock-seat", &mut rec).unwrap();
-
-        let duty = SeatsDuty::new(&global, &global, None);
-        let census = crate::census::Census::default();
-        let t_pass = UtcTimestamp::now().unwrap().as_unix_f64();
-        let mut pass = duty.beacon_facts_pass();
-
-        // Advance wall clock past pass creation, then write a turn-ended-at timestamp strictly AFTER t_pass
-        // and BEFORE the per-seat read clock. A stale pass-start clock ignores turn-ended-at > t_pass (Unknown);
-        // a per-seat clock observes it and classifies TURN_BETWEEN ("IDLE").
-        let mut t_now = UtcTimestamp::now().unwrap().as_unix_f64();
-        while t_now <= t_pass {
-            std::thread::yield_now();
-            t_now = UtcTimestamp::now().unwrap().as_unix_f64();
-        }
-        let turn_ended_at = t_pass + (t_now - t_pass) * 0.5;
-        let counters = crate::gather::counters_path(&global, session);
-        std::fs::create_dir_all(counters.parent().unwrap()).unwrap();
-        std::fs::write(&counters, json!({"turn-ended-at": turn_ended_at}).to_string()).unwrap();
-
-        let fast = duty.beacon_facts_with("clock-seat", &census, &proc_dir, &mut pass).unwrap();
-        assert_eq!(
-            fast.turn,
-            crate::Fact::word(crate::state::TURN_BETWEEN),
-            "beacon_facts_with must read wall clock per seat, not pass-start clock: {fast:?}"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn beacon_facts_with_matches_verdict_with_on_turn_errored() {
-        let root = std::env::temp_dir().join(format!("fleet-beacon-facts-errored-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let global = root.join("_global");
-        let proc_dir = root.join("proc");
-        std::fs::create_dir_all(&global).unwrap();
-        std::fs::create_dir_all(&proc_dir).unwrap();
-        let session = "cccccccc-cccc-cccc-cccc-cccccccccccc";
-        let reg = Register::new(global.join("seats"), global.join("seats")).with_global_dir(global.clone());
-        let Value::Object(mut rec) = json!({
-            "seat": "lead-seat",
-            "harness": "claude",
-            "session": session,
-            "ts": "2026-12-13T16:00:00Z",
-        }) else { unreachable!() };
-        record::put_map(&reg, "lead-seat", &mut rec).unwrap();
-
-        let now = UtcTimestamp::now().unwrap().as_unix_f64();
-        let counters = crate::gather::counters_path(&global, session);
-        std::fs::create_dir_all(counters.parent().unwrap()).unwrap();
-        std::fs::write(
-            &counters,
-            json!({
-                "turn-ended-at": now - 5.0,
-                "turn-ended-error": "API 529 overloaded",
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let duty = SeatsDuty::new(&global, &global, None);
-        let census = crate::census::Census::default();
-        let mut pass = duty.beacon_facts_pass();
-
-        let (_, full) = duty.verdict_with("lead-seat", &census, &proc_dir).unwrap();
-        let fast = duty.beacon_facts_with("lead-seat", &census, &proc_dir, &mut pass).unwrap();
-        assert_eq!(full.turn.as_word(), Some(crate::state::TURN_ERRORED));
-        assert_eq!(fast.turn, full.turn);
-        assert_eq!(fast.turn_detail, full.details.get("turn").cloned());
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }
 
 /// A read that moves work or types walks the processes itself; only a page may answer from the ten-second cache.

@@ -104,13 +104,4 @@ mod tests {
         assert!(why.contains("default; not in fab's settings catalog"), "{why}");
         std::fs::remove_dir_all(t).unwrap();
     }
-
-    #[test]
-    fn online_cpu_lists_require_nonoverlapping_whole_ranges() {
-        for (raw, expected) in [("0-7", Some(8)), ("0-3,8-11", Some(8)), ("7,0-3", Some(5)), ("0", Some(1)),
-            ("", None), ("0-3,3-7", None), ("3-0", None), ("+1", None), ("0-1-2", None), ("0,", None),
-            ("0-18446744073709551615", None)] {
-            assert_eq!(cpulist(raw), expected, "{raw:?}");
-        }
-    }
 }

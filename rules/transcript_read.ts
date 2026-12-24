@@ -96,6 +96,13 @@ export function judge(facts: Facts, host: Host): Verdict {
   }
 }
 
+/** Every folder a command may run in, the caller's last. `cwds` names them; where it cannot (a cd to an expansion, in a
+ *  loop, in a function) the last cd spelled and the caller's own are judged. */
+function foldersOf(c: ShellCommand, callCwd: string | null): readonly (string | null)[] {
+  if (c.cwds && c.cwds.length > 0) return c.cwds;
+  return c.cwd !== null && c.cwd !== callCwd ? [c.cwd, callCwd] : [callCwd];
+}
+
 function decide(facts: Facts, host: Host): Verdict {
   const command = facts.command;
   const cwd = facts.cwd;
@@ -109,16 +116,17 @@ function decide(facts: Facts, host: Host): Verdict {
     if (CLI_NAMES.includes(c.program) || c.program === "cv") continue;
     const isSearch = SEARCH.includes(c.program);
     const isRead = READ.includes(c.program);
+    const folders = foldersOf(c, cwd);
     for (const w of c.args) {
       if (w.dynamic || w.text.startsWith("-")) continue;
-      if (host.fact("transcript.inside", w.text, c.cwd)) {
+      if (folders.some((dir) => host.fact("transcript.inside", w.text, dir))) {
         line = isSearch ? SEARCH_LINE : READ_LINE;
         break;
       }
     }
     if (line) break;
     // A reader or search with no path of its own reads the directory it runs in.
-    if ((isSearch || isRead) && c.cwd !== null && host.fact("transcript.inside", c.cwd, null)) {
+    if ((isSearch || isRead) && folders.some((dir) => dir !== null && host.fact("transcript.inside", dir, null))) {
       line = isSearch ? SEARCH_LINE : READ_LINE;
       break;
     }

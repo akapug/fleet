@@ -1,66 +1,91 @@
-//! HTML renderers for the final six console pages (`sessions`, `settings`,
-//! `signing`, `slice`, `whispers`, `work`) with `"read X ago"` `<h1>` headings.
+//! HTML renderers for five console pages (`sessions`, `settings`,
+//! `signing`, `slice`, `whispers`) with `"read X ago"` `<h1>` headings.
 //!
 //! Pure renderers over `PageData`: zero filesystem reads, HTML escaping via `render::escape_into`,
 //! honest `UNKNOWN` when backing data is absent/unread, and owner write controls only on `door`.
 
 use crate::backing::PageData;
-use crate::pages_b2::{arr_field, bopt, now_epoch as now_f64, qenc, qv, row_window, same_cli, sv, sv_any, unknown_panel, val_str as val_text};
-use crate::render::{ago_words, esc, utc_ymdhm};
-use fleetd_infra::time::UtcTimestamp;
+use crate::pages_b2::{arr_field, bopt, kept_query, now_epoch as now_f64, qenc, qv, row_window, same_cli, sv, sv_any, unknown_panel, val_str as val_text};
+use crate::render::{ago_words, esc};
+use crate::settings::{WINDOW_LENGTHS, WINDOW_TTL};
+use crate::{look, look_feed, navplan};
+use fleetd_infra::time::{UtcTimestamp, Zone};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 const OFF_KEYS: &[&str] = &["compaction.fold_auto", "compaction.fold_seat_words"];
-const HTML_ROWS_SHOWN: usize = 60;
+const HTML_ROWS_SHOWN: usize = 20;
 const SETTINGS_ROWS_SHOWN: usize = 200;
-const SETTINGS_PAGE_SIZE: usize = 40;
-const WORK_ROWS_SHOWN: usize = 100;
-const LANDS_SHOWN: usize = 10;
+const SETTINGS_PAGE_SIZE: usize = 12;
+const LANDS_SHOWN: usize = 12;
+const FEED_SHOWN: usize = 8;
+const RULES_SHOWN: usize = 8;
+const LOG_SHOWN: usize = 6;
+/// How the notary says that this install asks no other box to hold a copy (fleetd-front notary/witness.rs).
+const NO_WITNESS: &str = "no witness is read";
 const JOBS_SHOWN: usize = 5;
 
 const SELF_STRENGTH: &str = "self-signed only: the box's owner could have rewritten this";
 const SIGNED_STRENGTH: &str = "unaltered and from this box";
 const NO_RECORD: &str = "no record";
 const NOT_YET: &str = "not recorded yet";
+/// A value whose source did not give it. Never drawn as 0: a 0 is a thing somebody counted.
+const NOT_READ: &str = "not read";
 const SIGNING_LIMIT: &str = "A signature shows that a record was not altered after it was written. It does not show that the work was right, safe or approved.";
 const LIMITS: &[&str] = &[
     "A record says what one box saw and that the record is still as it was written. It does not say the work was right, harmless or approved.",
     "A seat's record of its tool calls holds what a model asked to run and what came back to it; what a command then did on the machine is the machine's own record (a job's), which names its job id.",
     "A record counts for someone outside only from the moment someone else first held a piece of it. Today every copy another box holds belongs to the same owner as the box it watches, and every seat runs as the same login, so these records show nothing yet to an outsider.",
 ];
-const STAGES: &[(&str, &str)] = &[("building", "Being built"), ("review", "In review"), ("landed", "Landed, waiting for its check"), ("todo", "To do")];
 const NOTE_COLUMNS: &[(&str, &str)] = &[
     ("note", "Note"), ("fired", "Fired"), ("seats", "Seats"), ("budget", "Held: budget"), ("cap", "Held: cap"),
     ("cooled", "Held: cooled"), ("matched", "Followed"), ("not_matched", "Not followed"), ("unknown", "Unknown"),
 ];
 const HELD_KINDS: &[&str] = &["budget", "cap", "cooled"];
+pub(crate) const WHISPERS_TABS: [(&str, &str); 4] = [
+    ("now", "Now"), ("notes", "Notes"), ("agents", "Agents"), ("turns", "Turns"),
+];
 
 pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
     let title = match page_key {
-        "settings" => "Settings", "signing" => "Signing",
-        "slice" => "Slice", "whispers" => "Whispers", "work" => "Work", _ => page_key,
+        "settings" => "Settings",
+        "slice" => "Slice", "whispers" => "Whispers", _ => page_key,
     };
     if data.state == "unknown" {
-        return unknown_panel(page_key, title, data);
+        let mut out = unknown_panel(page_key, title, data);
+        // A list that does not read (no settings file yet) takes away none of the keys he may set.
+        let asked = qv(query, "setting");
+        if page_key == "settings" && door.is_some() && !asked.is_empty() { out.push_str(&unlisted_setting(door, asked)); }
+        return out;
     }
     let body = match page_key {
         "settings" => draw_settings(data, door, query),
-        "signing" => draw_signing(data, query),
         "slice" => draw_slice(data),
         "whispers" => draw_whispers(data, door, query),
-        "work" => draw_work(data, door, query),
         _ => String::new(),
     };
     format!(r#"<section class="panel" data-view="{}">{body}</section>"#, esc(page_key))
 }
 
-/// `/sessions`, whose launch tray holds at most `tray_max` sessions (`console.tray_max`).
-pub(crate) fn draw_sessions_page(data: &PageData, door: Option<&str>, query: &Map<String, Value>, tray_max: usize) -> String {
+/// The address of `/sessions` with its tray cut to `max` sessions (`console.tray_max`), each once. The page and the form that
+/// opens the tray both read this one, so a press opens exactly what the page lists.
+pub(crate) fn tray_cut(query: &Map<String, Value>, max: usize) -> Map<String, Value> {
+    let mut held: Vec<&str> = Vec::new();
+    for sid in qv(query, "tray").split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if held.len() < max && !held.contains(&sid) { held.push(sid); }
+    }
+    let mut cut = query.clone();
+    if held.is_empty() { cut.remove("tray"); } else { cut.insert("tray".into(), held.join(",").into()); }
+    cut
+}
+
+/// `/sessions`, asked for with `tray_cut`'s address.
+pub(crate) fn draw_sessions_page(data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
     if data.state == "unknown" {
         return unknown_panel("sessions", "Sessions", data);
     }
-    let body = draw_sessions(data, door, query, tray_max);
+    let body = draw_sessions(data, door, query);
     format!(r#"<section class="panel" data-view="sessions">{body}</section>"#)
 }
 
@@ -70,11 +95,6 @@ fn stamp_epoch(v: &Value) -> Option<f64> {
         Value::String(s) if !s.trim().is_empty() => s.trim().parse::<f64>().ok().or_else(|| UtcTimestamp::parse_iso_utc(s.trim()).map(UtcTimestamp::as_unix_f64)),
         _ => None,
     }
-}
-fn utc_hm(v: &Value) -> String {
-    let Some(ep) = stamp_epoch(v).filter(|x| x.is_finite()) else { return "?".into(); };
-    let (y, m, d, h, mi) = utc_ymdhm(ep.floor() as i64);
-    format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}Z")
 }
 fn page_age_s(data: &PageData, extra: Option<&Value>) -> Option<i64> {
     let read = |v: &Value| -> Option<Option<i64>> {
@@ -113,6 +133,9 @@ fn short_json(v: &Value, cap: usize) -> String {
 fn u64_val(v: &Value, keys: &[&str]) -> Option<u64> {
     keys.iter().find_map(|&k| v.get(k).and_then(|x| x.as_u64().or_else(|| x.as_i64().and_then(|i| u64::try_from(i).ok())).or_else(|| x.as_str().and_then(|s| s.parse().ok()))))
 }
+/// A count as the page says it: the number somebody read, or that nobody did.
+fn count_words(v: &Value, key: &str) -> String { u64_val(v, &[key]).map_or_else(|| NOT_READ.into(), count_commas) }
+fn len_words(v: &Value, key: &str) -> String { v.get(key).and_then(Value::as_array).map_or_else(|| NOT_READ.into(), |a| count_commas(a.len() as u64)) }
 fn doc_array<'a>(data: &'a PageData, keys: &[&str]) -> &'a [Value] {
     if let Some(doc) = data.facts.get("document") {
         if let Some(arr) = doc.as_array() { return arr; }
@@ -134,7 +157,7 @@ fn tray_href(ids: &[String], q: &str, all: bool, synthetic: bool) -> String {
     if p.is_empty() { "/sessions".into() } else { format!("/sessions?{}", p.join("&")) }
 }
 
-fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>, tray_max: usize) -> String {
+fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
     let doc = data.facts.get("document").unwrap_or(&Value::Null);
     let doc_state = sv(doc, "state");
     if !doc_state.is_empty() && doc_state != "ok" {
@@ -144,10 +167,7 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     let all_rows = doc_array(data, &["sessions", "rows"]);
     let (q, all, synthetic) = (qv(query, "q"), qv(query, "all") == "1", qv(query, "synthetic") == "1");
     let needle = q.to_ascii_lowercase();
-    let mut held = Vec::new();
-    for sid in qv(query, "tray").split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if !held.iter().any(|x| x == sid) && held.len() < tray_max { held.push(sid.to_owned()); }
-    }
+    let held: Vec<String> = qv(query, "tray").split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect();
     let listed: Vec<&Value> = all_rows.iter().filter(|r| synthetic || !bopt(r, "synthetic")).collect();
     let synthetic_hidden = if synthetic { 0 } else { all_rows.len().saturating_sub(listed.len()) };
     let matching: Vec<&Value> = listed.iter().copied().filter(|r| needle.is_empty() || ["title", "cwd", "project", "id", "session", "harness"].iter().any(|&k| r.get(k).map(val_text).is_some_and(|s| s.to_ascii_lowercase().contains(&needle)))).collect();
@@ -157,29 +177,28 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     h_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let now = now_f64();
-    let elided = matching.len().saturating_sub(HTML_ROWS_SHOWN);
-    let shown = &matching[..matching.len().min(HTML_ROWS_SHOWN)];
+    let (shown, nav) = row_window(&matching, query, "page", "/sessions", HTML_ROWS_SHOWN);
     let mut rows_html = String::new();
     for r in shown {
         let (sid, cwd, proj, harness) = (sv_any(r, &["id", "session"]), sv(r, "cwd"), sv(r, "project"), sv(r, "harness"));
         let title = match sv(r, "title") { "" => "(untitled)", t => t };
         let ago = r.get("updated_at").or_else(|| r.get("updated")).or_else(|| r.get("ts")).and_then(stamp_epoch).map_or_else(|| "?".into(), |at| ago_words((now - at) as i64));
         let size = u64_val(r, &["messages", "message_count"]).map_or_else(
-            || match sv(r, "size") { "" => "?".into(), s => s.to_owned() },
+            || match sv(r, "size") { "" => "not read".into(), s => s.to_owned() },
             |m| format!("{m} messages, {}", u64_val(r, &["bytes", "size_bytes"]).map_or_else(|| "?".into(), size_words)),
         );
         let add = if sid.is_empty() { String::new() } else if held.iter().any(|x| x == sid) { r#"<span class="pill ok">in the tray</span>"#.into() } else {
             let mut next = held.clone(); next.push(sid.to_owned());
             let mut btn = format!(r#"<a class="pill" href="{}">+ tray</a>"#, esc(&tray_href(&next, q, all, synthetic)));
-            if let Some(d) = door.filter(|_| matches!(harness, "claude" | "codex")) {
-                btn.push_str(&format!(r#" <a class="pill" href="{}">re-home or optimize</a>"#, esc(&format!("{d}forms?session={}", qenc(sid)))));
+            if door.is_some() && matches!(harness, "claude" | "codex") {
+                btn.push_str(&format!(r#" <a class="pill" href="{}">move or shrink</a>"#, esc(&crate::owner_forms::href("session", sid))));
             }
             btn
         };
         let short_id: String = sid.chars().take(8).collect();
         rows_html.push_str(&format!(
             r#"<tr><td>{}</td><td>{}<p class="sub">{}</p></td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code> {add}</td></tr>"#,
-            esc(&ago), esc(title), esc(cwd), esc(if proj.is_empty() { "-" } else { proj }), esc(if harness.is_empty() { "?" } else { harness }), esc(&size), esc(&short_id)
+            esc(&ago), esc(title), esc(cwd), esc(if proj.is_empty() { "-" } else { proj }), esc(if harness.is_empty() { "not known" } else { harness }), esc(&size), esc(&short_id)
         ));
     }
 
@@ -194,12 +213,7 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         if held.is_empty() { String::new() } else { format!(r#"<input type="hidden" name="tray" value="{}">"#, esc(&held.join(","))) },
         if synthetic { r#"<input type="hidden" name="synthetic" value="1">"# } else { "" }, esc(q)
     );
-    let note = if elided > 0 {
-        let base = tray_href(&held, q, all, synthetic);
-        let sep = if base.contains('?') { "&" } else { "?" };
-        format!(r#"<p class="sub">The newest {} of {} matching sessions are drawn; the whole list is the agent view (<a href="{}{sep}format=json">?format=json</a>) or <code>fleet sessions</code>.</p>"#, shown.len(), matching.len(), esc(&base))
-    } else { String::new() };
-    let table = if rows_html.is_empty() { format!(r#"<p class="sub">No sessions match.</p>{note}"#) } else { format!(r#"<div class="scroll"><table class="cols"><tr><th>Updated</th><th>Title</th><th>Project</th><th>Harness</th><th>Size</th><th>Id</th></tr>{rows_html}</table></div>{note}"#) };
+    let table = if rows_html.is_empty() { r#"<p class="sub">No sessions match.</p>"#.to_owned() } else { format!(r#"<div class="scroll"><table class="cols"><tr><th>Updated</th><th>Title</th><th>Project</th><th>Harness</th><th>Size</th><th>Id</th></tr>{rows_html}</table></div>{nav}"#) };
 
     let panel = if held.is_empty() { String::new() } else {
         let cards: String = held.iter().enumerate().map(|(i, sid)| {
@@ -215,10 +229,9 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
             };
             format!(r#"<div class="node"><h3>{}. {} <a class="pill" href="{}">remove</a></h3><p class="sub">{}</p>{cmd}</div>"#, i + 1, esc(t), esc(&rm), esc(&sub))
         }).collect();
-        let joined = held.iter().map(|s| qenc(s)).collect::<Vec<_>>().join(",");
         let go = door.map_or_else(
             || format!(r#"<p class="notice">{}<span class="cli"> Each line, with --go, opens its pane from a terminal.</span></p>"#, crate::pages_b2::READS_ONLY),
-            |d| format!(r#"<p><a class="button" href="{}">Open them on your door, one pane each</a></p>"#, esc(&format!("{d}?tray={joined}"))),
+            |_| String::new(), // its button stands above the page (crate::owner_forms::tray)
         );
         format!(r#"<h2>Launch tray <small>{} session{} to resume together. Bookmark this page to keep the set. <a href="{}">Empty it</a></small></h2>{go}<div class="nodes">{cards}</div>"#, held.len(), if held.len() == 1 { "" } else { "s" }, esc(&tray_href(&[], q, all, synthetic)))
     };
@@ -364,14 +377,171 @@ fn render_outward_allowed_cell(value: &Value, source: &str) -> Option<String> {
 }
 
 const BOOT_MODE_KEY: &str = "seats.boot_resume_mode";
-const BOOT_MODE_GRANT: &str = "seats.manage";
 
-fn setting_change(door: Option<&str>, key: &str) -> String {
+/// The way to change one key: its form opens under it on this page, the list staying as it is (`q`, `page`).
+fn setting_change(door: Option<&str>, key: &str, q: &str, page: &str) -> String {
     match door {
         None => String::new(),
-        Some(_) if key == BOOT_MODE_KEY => format!("Use fleet settings set ({BOOT_MODE_GRANT} required)"),
-        Some(d) => format!(r#"<a href="{}">change</a>"#, esc(&format!("{d}?setting={}", qenc(key)))),
+        Some(_) if key == WINDOW_TTL => r##"<a href="#window-life">change above</a>"##.to_owned(),
+        Some(_) => match setting_grant(key) {
+            Some(grant) => format!("<small>Changed by an agent that holds {}</small>", esc(&grant)),
+            None => format!(r#"<a href="{}">change</a>"#, esc(&crate::press::setting_href(key, q, page))),
+        },
     }
+}
+
+pub(crate) fn window_life(ttl: u64, may: bool) -> String {
+    let now = crate::render::window_span(ttl);
+    let body = if may {
+        let choices: String = WINDOW_LENGTHS.iter().map(|&n| {
+            let word = if n == 0 { "until I sign out".to_owned() } else { crate::render::window_span(n) };
+            format!(r#"<button name="value" value="{n}" aria-pressed="{}">{word}</button>"#, n == ttl)
+        }).collect();
+        format!(r#"{}<p class="sub">Now: <b>{now}</b>. A change counts for the next window you approve.</p>{choices}{}"#,
+            crate::press::form("/api/owner/settings", "window-life", &serde_json::json!({"key": WINDOW_TTL, "because": "Chosen on the Settings page"})), crate::press::END)
+    } else {
+        format!(r#"<p class="sub">Now: <b>{now}</b>. To change it, open Settings on your phone or laptop, signed in.</p>"#)
+    };
+    format!(r#"<section id="window-life"><h2>How long an approved Orca window can write</h2>{body}</section>"#)
+}
+
+/// The grant a key asks of its writer: one that steers who may do what is not set from a page.
+fn setting_grant(key: &str) -> Option<String> {
+    let cat = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
+    let grant = cat.authority_of(cat.resolve_key(key)?)?.get("write")?;
+    grant.as_str().map(str::to_owned)
+}
+
+/// A value as he types it: a list with commas when that reads back as the same list, anything else as it stands.
+fn typed_value(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(words) if !words.is_empty() => {
+            let plain = words.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+            let same = !crate::owner_writes_b2::broken_list(&plain) && fleetd_store::settings::val::to_serde(&fleetd_store::settings::cli::parse_cli_value("words", &plain, false)) == *value;
+            if same { plain } else { value.to_string() }
+        }
+        other => other.to_string(),
+    }
+}
+
+/// The form that changes one key, under the key: a control that fits its kind holding the value it has now, what it ships
+/// as, and one button. `back` is the list without the form.
+fn setting_form(row: &SettingRow, back: &str) -> String {
+    let cat = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
+    let entry = cat.resolve_key(&row.key).and_then(|k| cat.entry(k)).map(fleetd_store::settings::val::to_serde).unwrap_or(Value::Null);
+    let (now, limit) = (typed_value(&row.value), |k: &str| entry.get(k).filter(|v| v.is_number()).map_or_else(String::new, |v| format!(r#" {k}="{v}""#)));
+    let options = |all: &[String]| -> String { all.iter().map(|o| format!(r#"<option value="{0}"{1}>{0}</option>"#, esc(o), if *o == now { " selected" } else { "" })).collect() };
+    let control = match sv(&entry, "type") {
+        "bool" => format!(r#"<select name="value">{}</select>"#, options(&["true".to_owned(), "false".to_owned()]).replace(">true<", ">on<").replace(">false<", ">off<")),
+        "choice" => format!(r#"<select name="value">{}</select>"#, options(&arr_field(&entry, "choices").iter().map(val_text).collect::<Vec<_>>())),
+        "int" => format!(r#"<input name="value" type="number" step="1"{}{} value="{}" required>"#, limit("min"), limit("max"), esc(&now)),
+        "number" => format!(r#"<input name="value" type="number" step="any"{}{} value="{}" required>"#, limit("min"), limit("max"), esc(&now)),
+        "words" | "ranks" => format!(r#"<textarea name="value" rows="3" autocapitalize="off" spellcheck="false">{}</textarea>"#, esc(&now)),
+        _ => format!(r#"<input name="value" value="{}" autocapitalize="off" autocomplete="off">"#, esc(&now)),
+    };
+    let ships = entry.get("default").map_or_else(String::new, |d| if *d == row.value { " That is how it ships.".to_owned() } else { format!(" It ships as <code>{}</code>.", esc(&short_json(d, 160))) });
+    let list = if sv(&entry, "type") == "words" { " Separate words with commas." } else { "" };
+    let warn = if row.key == "console.lan_name" { r#"<p class="notice warn">Turn this on only on a network you trust: the page sends your sign-in over plain HTTP.</p>"# } else { "" };
+    format!(
+        r#"{SET_ROW}{}<p class="sub">Now <code>{}</code>.{ships}{list}</p>{warn}<label>New value{control}</label><label>Why<input name="because" data-else="Changed on the console" placeholder="Optional"></label><details><summary>Only for one project</summary><label>Project<input name="project" placeholder="Empty: everywhere" autocapitalize="off"></label></details><button>Save</button> <a href="{}">Close</a>{}</td></tr>"#,
+        crate::press::form("/api/owner/settings", &format!("setting:{}", row.key), &serde_json::json!({"key": row.key})),
+        esc(&short_json(&row.value, 160)), esc(back), crate::press::END,
+    )
+}
+
+/// Where an open form begins; what the settings history offers goes in right after it (crate::http).
+pub(crate) const SET_ROW: &str = r#"<tr id="set"><td colspan="4">"#;
+/// How many earlier values of a key its form offers.
+const EARLIER_SHOWN: usize = 3;
+/// What an answer of its own to a trust page opens up, said beside the press that gives it.
+const TRUST_OPENS: &str = "This opens up: fleet answers Yes itself on “Is this a folder you trust?” for any folder an agent starts in.";
+const PERMIT_OPENS: &str = "It also answers a permission question itself.";
+
+/// The host's changes of one key in the settings history, oldest first; a refused write, a reading back and one project's own
+/// value are none.
+fn changes_of(ledger: &std::path::Path, key: &str) -> Vec<Value> {
+    // fail-open-allow: a history that does not open offers no earlier value; the form under it works as before
+    let Ok(file) = std::fs::File::open(ledger) else { return Vec::new() };
+    fleetd_infra::lines::Lines::new(file, 0).text().map_while(Result::ok).filter(|l| l.contains(key))
+        .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+        .filter(|r| sv(r, "key") == key && sv(r, "phase").is_empty() && sv(r, "op") != "readback" && r.get("project").is_none_or(Value::is_null) && matches!(sv(r, "product"), "" | "fleet"))
+        .filter(|r| r.get("change").and_then(Value::as_array).is_some_and(|c| c.len() == 2 && !c[0].is_null()))
+        .collect()
+}
+
+/// What putting `then` in the place of `now` changes, a line each, in words.
+fn change_lines(key: &str, now: &Value, then: &Value) -> Vec<String> {
+    let (Some(a), Some(b)) = (now.as_array(), then.as_array()) else {
+        return vec![format!("Now <code>{}</code>, then <code>{}</code>.", esc(&short_json(now, 400)), esc(&short_json(then, 400)))];
+    };
+    let prompts = key == fleetd_seats::cliprompt::KEY;
+    // A row of that key is a question and what fleet types at it; any other list is its words.
+    let halves = |v: &Value| { let t = val_text(v); match t.rsplit_once("=>").filter(|_| prompts) { Some((q, k)) => (q.trim().to_owned(), k.trim().to_owned()), None => (t, String::new()) } };
+    let (a, b): (Vec<_>, Vec<_>) = (a.iter().map(halves).collect(), b.iter().map(halves).collect());
+    let does = |k: &str| if k.is_empty() { "fleet leaves it to a person".to_owned() } else { format!("fleet answers it itself with “{}”", esc(k.strip_prefix("option:").unwrap_or(k).trim())) };
+    let mut out = Vec::new();
+    for (q, k) in &b {
+        match a.iter().find(|(had, _)| had == q) {
+            Some((_, was)) if was != k => out.push(format!("“{}” Now {}. Then {}.", esc(q), does(was), does(k))),
+            None if prompts => out.push(format!("“{}” is watched for again: {}.", esc(q), does(k))),
+            None => out.push(format!("“{}” is in the list again.", esc(q))),
+            _ => {}
+        }
+    }
+    out.extend(a.iter().filter(|(q, _)| !b.iter().any(|(kept, _)| kept == q)).map(|(q, _)| format!("“{}” {}.", esc(q), if prompts { "is no longer watched for" } else { "leaves the list" })));
+    if out.is_empty() { out.push("The same words in another order.".to_owned()); }
+    out
+}
+
+/// When the value a source names ends by itself, None when it stays.
+pub(crate) fn end_of(source: &str) -> Option<f64> {
+    let at = source.split_once(" until ")?.1.split([' ', ')', ';', ',']).next()?;
+    stamp_epoch(&Value::String(at.to_owned())).filter(|_| !source.contains(" expired"))
+}
+
+/// The earlier values of the key whose form is open, each with what putting it back changes and one press that writes it
+/// exactly. His own last change comes first and is named Undo. `end`: when the value now ends by itself.
+pub(crate) fn earlier_values(data: &PageData, key: &str, ledger: &std::path::Path, owner: &str, zone: &Zone, end: Option<f64>) -> String {
+    let rows = data.facts.get("rows").and_then(Value::as_array);
+    let Some(now) = rows.and_then(|all| all.iter().find(|r| sv(r, "key") == key)).and_then(|r| r.get("value").cloned())
+        .or_else(|| extract_settings(data.facts.get("document").unwrap_or(&Value::Null), "fleet").into_iter().find(|r| r.key == key).map(|r| r.value)) else { return String::new() };
+    let ends = end.map_or_else(String::new, |at| format!(r#"<p class="notice warn">This value ends {}, and the one before it comes back then. Any press here takes that end time away: what you save stays.</p>"#, look_feed::stamp(at, now_f64(), zone)));
+    let changes = changes_of(ledger, key);
+    let mut offered: Vec<&Value> = Vec::new();
+    let mut out = String::new();
+    for (i, row) in changes.iter().rev().enumerate() {
+        let was = &row["change"][0];
+        if *was == now || offered.contains(&was) { continue; }
+        offered.push(was);
+        let when = look_feed::stamp(row.get("ts").and_then(stamp_epoch).unwrap_or(f64::NAN), now_f64(), zone);
+        let undo = i == 0 && sv(row, "who") == owner;
+        // The write before this one gave the value its end; a put-back writes the value alone.
+        let had = changes.iter().rev().nth(i + 1).and_then(|r| r.get("until")).and_then(stamp_epoch).filter(|end| row.get("ts").and_then(stamp_epoch).is_some_and(|at| *end > at));
+        let had = had.map_or_else(String::new, |end| format!(r#"<p class="sub">It was to end {}. {} does not bring that end time back: the value stays.</p>"#, look_feed::stamp(end, now_f64(), zone), if undo { "Undo" } else { "This" }));
+        let press = if undo { format!("Undo: put it back as it was before {when}") } else { format!("Put it back as it was before {when}") };
+        // Whether this value types an answer of fleet's own at a question with this word, where the value now does not.
+        let gives = |word: &str| key == fleetd_seats::cliprompt::KEY && was.as_array().is_some_and(|all| all.iter().any(|w| { let t = val_text(w); t.to_ascii_lowercase().contains(word) && t.contains("=>") && !now.as_array().is_some_and(|n| n.contains(w)) }));
+        let opens: Vec<&str> = [("trust", TRUST_OPENS), ("permission", PERMIT_OPENS)].into_iter().filter(|(word, _)| gives(word)).map(|(_, says)| says).collect();
+        let opens = if opens.is_empty() { String::new() } else { format!(r#"<p class="notice warn">{}</p>"#, opens.join(" ")) };
+        let lines: String = change_lines(key, &now, was).iter().map(|l| format!("<li>{l}</li>")).collect();
+        let value = match was { Value::Array(_) | Value::Object(_) => Value::String(was.to_string()), other => other.clone() };
+        let fixed = serde_json::json!({"key": key, "value": value, "because": format!("Put back as it was before {}", sv(row, "ts"))});
+        out.push_str(&format!(r#"<details{}><summary>As it was before {when}</summary>{}<ul>{lines}</ul>{opens}{had}<button>{press}</button>{}</details>"#,
+            if undo { " open" } else { "" }, crate::press::form("/api/owner/settings", &format!("back:{key}:{}", sv(row, "ts")), &fixed), crate::press::END));
+        if offered.len() == EARLIER_SHOWN { break; }
+    }
+    if out.is_empty() { ends } else { format!(r#"{ends}<div class="earlier"><b>Put back an earlier value</b>{out}</div>"#) }
+}
+
+/// A key this page's list does not hold: the writer still takes a few of those, and says so when it does not.
+fn unlisted_setting(door: Option<&str>, asked: &str) -> String {
+    if door.is_none() || setting_grant(asked).is_some() || OFF_KEYS.contains(&asked) {
+        return format!(r#"<p class="notice">No setting here is named {}. Search for it above.</p>"#, esc(asked));
+    }
+    let row = SettingRow { key: asked.to_owned(), value: Value::Null, source: String::new(), doc: String::new() };
+    format!(r#"<table class="cols"><tr><td><code>{}</code><p class="sub">Not in the list on this page.</p></td></tr>{}</table>"#, esc(asked), setting_form(&row, "/settings"))
 }
 
 fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
@@ -412,18 +582,28 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     let other = if view.product == "fleet" { "fab" } else { "fleet" };
     let (whole, eff_door) = (view.shown.len() <= 5, (view.product == "fleet").then_some(door).flatten());
     let (page_rows, nav) = row_window(&view.shown, query, "page", "/settings", SETTINGS_PAGE_SIZE);
-    let rows_html: String = page_rows.iter().map(|row| {
-        let doc_t = if whole || row.doc.chars().count() <= 140 { row.doc.clone() } else { format!("{} ...", row.doc.chars().take(140).collect::<String>()) };
+    let (asked, page) = (qv(query, "setting"), qv(query, "page"));
+    // The key he came to change, if this page of the list does not hold it (an old link, a long match).
+    let apart = view.shown.iter().find(|r| r.key == asked).filter(|_| !page_rows.iter().any(|r| r.key == asked));
+    let rows_html: String = apart.into_iter().chain(page_rows).map(|row| {
+        let open = !asked.is_empty() && row.key == asked;
+        let doc_t = if whole || open || row.doc.chars().count() <= 100 { row.doc.clone() } else { format!("{} ...", row.doc.chars().take(100).collect::<String>()) };
         let act = if view.product == "fleet" && OFF_KEYS.contains(&row.key.as_str()) { "Settings grant required".into() }
-            else { setting_change(eff_door, &row.key) };
+            else if open { String::new() }
+            else { setting_change(eff_door, &row.key, view.q, page) };
         let val_cell = if row.key == "judge.outward_allowed" {
             render_outward_allowed_cell(&row.value, &row.source)
                 .unwrap_or_else(|| format!("<code>{}</code>", esc(&short_json(&row.value, 160))))
         } else {
             format!("<code>{}</code>", esc(&short_json(&row.value, 160)))
         };
-        format!(r#"<tr><td><code>{}</code><p class="sub">{}</p></td><td>{val_cell}</td><td>{}</td><td>{act}</td></tr>"#, esc(&row.key), esc(&doc_t), esc(&row.source))
+        let form = if open && eff_door.is_some() && setting_grant(&row.key).is_none() && !OFF_KEYS.contains(&row.key.as_str()) {
+            setting_form(row, &format!("/settings?q={}&page={}", qenc(view.q), qenc(page)))
+        } else { String::new() };
+        format!(r#"<tr><td><code>{}</code><p class="sub">{}</p></td><td>{val_cell}</td><td>{}</td><td>{act}</td></tr>{form}"#, esc(&row.key), esc(&doc_t), esc(&row.source))
     }).collect();
+    let lost = if asked.is_empty() || view.shown.iter().any(|r| r.key == asked) { String::new() }
+        else { unlisted_setting(eff_door, asked) };
     let chips: String = view.prefixes.iter().map(|(k, n)| {
         if view.product == "fleet" {
             format!(r#"<a class="pill" href="?q={}.">{} {n}</a>"#, esc(&qenc(k)), esc(k))
@@ -437,9 +617,9 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         view.product, view.keys_n, view.changed_n, view.product, esc(view.q)
     );
     let title = if view.q.is_empty() { "Not at their default".into() } else { format!("{} match {}", view.matched_n, esc(view.q)) };
-    let table = if rows_html.is_empty() { r#"<p class="sub">None.</p>"#.into() } else { format!(r#"{nav}<div class="scroll"><table class="cols"><tr><th>Key</th><th>Value</th><th>Source</th><th></th></tr>{rows_html}</table></div>"#) };
+    let table = if rows_html.is_empty() { r#"<p class="sub">None.</p>"#.into() } else { format!(r#"{nav}<div class="scroll"><table class="cols keys"><tr><th>Key</th><th>Value</th><th>Source</th><th></th></tr>{rows_html}</table></div>"#) };
     let more = if view.matched_n > view.shown.len() as u64 { format!(r#"<p class="sub">{} more: narrow the search.</p>"#, view.matched_n - view.shown.len() as u64) } else { String::new() };
-    let how = if eff_door.is_some() { esc("Each key's change link opens your door, which sets it as you and keeps a receipt; a key that steers authority it keeps for its own confirm, and says so.") }
+    let how = if eff_door.is_some() { esc("A change is saved as yours, with your reason. A key that steers who may do what is not changed from this list.") }
         else if view.product == "fleet" { crate::pages_b2::READS_ONLY.into() }
         else { esc("Fab's keys are read here; your door does not change them yet.") };
     let pauses = if view.show_pauses {
@@ -450,7 +630,7 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     } else { String::new() };
     let (gcmd, scmd) = (format!("{} settings get KEY", view.product), format!("{} settings set KEY VALUE --because WHY", view.product));
     let boot = if view.product == "fleet" { boot_return_section(data, eff_door) } else { String::new() };
-    format!(r#"{head}{boot}<h2>{title}</h2>{table}{more}<details><summary>By area</summary><div class="chips">{chips}</div></details><p class="sub">{}</p>{}{pauses}"#, how, same_cli(&[&gcmd, &scmd]))
+    format!(r#"{head}<h2>{title}</h2>{lost}{table}{more}{boot}<details><summary>By area</summary><div class="chips">{chips}</div></details><p class="sub">{}</p>{}{pauses}"#, how, same_cli(&[&gcmd, &scmd]))
 }
 
 fn boot_action_rank(action: &str) -> u8 {
@@ -487,8 +667,9 @@ fn boot_return_section(data: &PageData, door: Option<&str>) -> String {
         || !rows.is_empty();
     if !has_any { return String::new(); }
     let src_tag = |src: &str| if src == "default" { r#" <span class="sub">(default)</span>"# } else { "" };
-    let order_act = setting_change(door, ORDER_KEY);
-    let batch_act = setting_change(door, BATCH_KEY);
+    let mode_act = setting_change(door, BOOT_MODE_KEY, BOOT_MODE_KEY, "");
+    let order_act = setting_change(door, ORDER_KEY, ORDER_KEY, "");
+    let batch_act = setting_change(door, BATCH_KEY, BATCH_KEY, "");
     let edit_note = if door.is_some() {
         "Order and batch are yours to change here; each is set as you and kept in the ledger."
     } else {
@@ -513,7 +694,7 @@ fn boot_return_section(data: &PageData, door: Option<&str>) -> String {
             format!("<code>{}</code>{}", esc(&val_text(&batch)), src_tag(batch_src))
         };
         format!(
-            r#"<table class="cols"><tr><td><code>{BOOT_MODE_KEY}</code></td><td>{mode_cell}</td></tr><tr><td><code>{ORDER_KEY}</code></td><td>{order_cell} {order_act}</td></tr><tr><td><code>{BATCH_KEY}</code></td><td>{batch_cell} {batch_act}</td></tr></table>"#
+            r#"<table class="cols"><tr><td><code>{BOOT_MODE_KEY}</code></td><td>{mode_cell} {mode_act}</td></tr><tr><td><code>{ORDER_KEY}</code></td><td>{order_cell} {order_act}</td></tr><tr><td><code>{BATCH_KEY}</code></td><td>{batch_cell} {batch_act}</td></tr></table>"#
         )
     };
     let progress = if let Some(err) = progress_err {
@@ -577,11 +758,11 @@ fn boot_return_section(data: &PageData, door: Option<&str>) -> String {
             String::new()
         };
         format!(
-            r#"<div class="scroll"><table class="cols"><tr><th>Seat</th><th>Action</th><th>Why</th></tr>{rows_html}</table></div><p class="sub">Last boot return{done}{summary}.{omitted}</p>"#
+            r#"<details><summary>Last boot return{done}{summary}</summary><div class="scroll"><table class="cols"><tr><th>Seat</th><th>Action</th><th>Why</th></tr>{rows_html}</table></div><p class="sub">{omitted}</p></details>"#
         )
     };
     format!(
-        r#"<h2>Boot return</h2>{knobs}{progress}<p class="sub">Changing the mode requires {BOOT_MODE_GRANT}. Use <code>fleet settings set {BOOT_MODE_KEY} auto|manual --because WHY</code>. {edit_note}</p>"#
+        r#"<h2>Boot return</h2>{knobs}{progress}<p class="sub">{edit_note}</p>"#
     )
 }
 
@@ -604,15 +785,105 @@ fn draw_signing_record(rec: &Value) -> String {
     let (kind, id, raw_st) = (sv(rec, "kind"), val_text(rec.get("id").unwrap_or(&Value::Null)), sv(rec, "state"));
     let st = if kind == "land" { match raw_st { "unaltered" => SELF_STRENGTH, "altered" => "ALTERED", "absent" => NO_RECORD, o => o } } else { raw_st };
     let why = sv(rec, "why");
-    let mut said = format!("<p><b>{}</b>{}</p>", esc(st), if !why.is_empty() && st != NO_RECORD { format!(": {}", esc(why)) } else { String::new() });
+    let mut said = format!("<p><b>{}</b>{}</p>", esc(if st == "ok" { "This record was read" } else { st }), if !why.is_empty() && st != NO_RECORD { format!(": {}", esc(why)) } else { String::new() });
     if !sv(rec, "line").is_empty() { said.push_str(&format!(r#"<p class="sub">{}</p>"#, esc(sv(rec, "line")))); }
     let body = if let Some(vals) = rec.get("values").filter(|v| !v.is_null()) { format!(r#"<pre class="txt">{}</pre>"#, esc(&serde_json::to_string_pretty(vals).unwrap_or_default())) }
-        else if !sv(rec, "text").is_empty() { format!(r#"<pre class="txt">{}</pre>"#, esc(sv(rec, "text"))) } else { String::new() };
+        else if !sv(rec, "text").is_empty() { format!(r#"<pre class="txt">{}</pre>"#, esc(sv(rec, "text"))) }
+        else if st == "ok" { r#"<p class="sub">What it says is shown when you are signed in.</p>"#.to_owned() } else { String::new() };
+    if bopt(rec, "masked") && !body.is_empty() { said.push_str(r#"<p class="sub">[masked]; the record itself is unchanged</p>"#); }
     let cli = match sv(rec, "command") { "" => String::new(), c => same_cli(&[c]) };
     format!(r#"<div class="notice"><h2 id="record">Record <small>{} {}, read now</small></h2>{said}{body}{cli}<p class="sub"><a href="/signing">Back to every record</a></p></div>"#, esc(kind), esc(&id))
 }
 
-fn draw_signing_agents(seats: Option<&Value>) -> String {
+/// The page's clock: every instant is said in the reader's own zone.
+struct Clock<'a> { now: f64, zone: &'a Zone }
+impl Clock<'_> {
+    fn say(&self, v: Option<&Value>) -> String { look_feed::stamp(v.and_then(stamp_epoch).unwrap_or(f64::NAN), self.now, self.zone) }
+}
+
+/// What the check of one seat's record came to.
+enum SeatCheck { Clear, Altered(String), Unread(String) }
+fn seat_check(row: &Value) -> SeatCheck {
+    let words = sv_any(row.get("status").unwrap_or(&Value::Null), &["check", "line"]);
+    let rc = row.get("rc").and_then(Value::as_i64);
+    let after = |mark: &str| words.strip_prefix(mark).map_or(words, |s| s.trim_start_matches([' ', ':'])).to_owned();
+    if rc == Some(1) || words.contains("ALTERED") { return SeatCheck::Altered(after("ALTERED")); }
+    if rc == Some(0) && !words.starts_with("UNKNOWN") { return SeatCheck::Clear; }
+    SeatCheck::Unread(if words.is_empty() { "its check gave no answer".into() } else { after("UNKNOWN") })
+}
+/// Why a seat's requests were not read, in the notary's own words.
+fn digest_why(row: &Value) -> &str {
+    match (row.get("digest").map_or("", |d| sv(d, "line")), row.get("status").map_or("", |s| sv(s, "line"))) { ("", "") => "no reason was given", ("", l) | (l, _) => l }
+}
+fn land_at(row: &Value) -> Option<f64> { row.get("ts").and_then(stamp_epoch).or_else(|| row.get("at").and_then(stamp_epoch)).filter(|at| *at > 0.0) }
+fn rows_of(doc: Option<&Value>) -> &[Value] { doc.and_then(|d| d.get("rows")).and_then(Value::as_array).map_or(&[], Vec::as_slice) }
+/// When another box last held a piece of this seat's record, or why that is not known.
+fn witnessed(status: &Value, clock: &Clock<'_>) -> String {
+    if status.get("witnessed_at").is_some_and(|v| !v.is_null()) { return clock.say(status.get("witnessed_at")); }
+    match sv(status, "witness_unread") {
+        why if !why.is_empty() => if why.starts_with(NO_WITNESS) { "no other box".into() } else { NOT_READ.into() },
+        _ if status.get("witness_unread").is_some_and(Value::is_null)
+            || status.get("check").and_then(Value::as_str).is_some_and(|c| !c.is_empty() && !c.starts_with("UNKNOWN")) => "none yet".into(),
+        _ => NOT_READ.into(),
+    }
+}
+/// A landed change as its author named it; its number when nothing here holds the name.
+fn land_name(row: &Value) -> String {
+    let subject = sv(row, "subject").trim();
+    let subject = subject.strip_prefix("land ").unwrap_or(subject);
+    if subject.is_empty() { format!("change {}", sv(row, "sha").chars().take(12).collect::<String>()) } else { clip(subject, 110) }
+}
+
+/// The end of a file's address: its folder and its name.
+fn file_name(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    parts[parts.len().saturating_sub(2)..].join("/")
+}
+
+/// What one request asked for, in words, and the thing it names. The text arrives masked and cut (fleetd-front
+/// notary/opinion.rs `page_digest`), so nothing here can bring a secret back.
+fn asked_for(call: &Value) -> (&'static str, String) {
+    let (tool, kind, text) = (sv(call, "tool"), sv(call, "kind"), sv(call, "text").trim());
+    let named = |said: &'static str, what: &str| (said, clip(what, 70));
+    if let Some(file) = text.strip_prefix("*** ").and_then(|t| t.split("File: ").nth(1)).and_then(|t| t.lines().next()) { return ("asked to change", file_name(file.trim())); }
+    if text.is_empty() {
+        // Its words are a signed-in reader's (crate::signed); what kind of request it was is anyone's.
+        return (match kind { "read" => "asked to read a file", "edit" => "asked to change a file", "network" => "asked to reach the network", "command" => "asked to run a command", _ => "asked to use a tool" }, String::new());
+    }
+    if text.starts_with(['{', '[', '*']) { return if tool.is_empty() { ("asked to use a tool", String::new()) } else { named("asked to use", tool) }; }
+    if text.starts_with("http://") || text.starts_with("https://") { return named("asked to fetch", text); }
+    if tool.to_ascii_lowercase().ends_with("search") || matches!(tool, "Grep" | "Glob" | "grep") { return named("asked to search for", text); }
+    if text.starts_with(['/', '~']) && !text.contains(char::is_whitespace) { return (match kind { "edit" => "asked to change", "read" => "asked to read", _ => "asked to run" }, file_name(text)); }
+    let command = command_words(text);
+    match command.split_once(" <<") {
+        Some((program, _)) => ("asked to run a script in", program.trim_end_matches([' ', '-']).to_owned()),
+        None => named("asked to run", &command),
+    }
+}
+
+/// A command's program and first words, past the steps that only set the scene (`cd x &&`, `export A=b;`, `A=b cmd`).
+fn command_words(text: &str) -> String {
+    const SCENE: &[&str] = &["cd", "set", "export", "source", ".", "pushd", "umask", "unset"];
+    let assigns = |w: &str| w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    let mut rest = text.trim_start();
+    loop {
+        let end = ["&&", ";", "\n"].iter().filter_map(|s| rest.find(s).map(|at| (at, s.len()))).min();
+        let step = end.map_or(rest, |(at, _)| &rest[..at]).trim();
+        let mut words = step.split_whitespace();
+        let first = words.next().unwrap_or("");
+        let scene = first.is_empty() || first.starts_with('#') || SCENE.contains(&first) || (assigns(first) && words.next().is_none());
+        match end { Some((at, len)) if scene && !rest[at + len..].trim().is_empty() => rest = rest[at + len..].trim_start(), _ => break }
+    }
+    while let Some((_, after)) = rest.split_once(' ').filter(|(w, _)| assigns(w) && !w.contains(['"', '\''])) { rest = after.trim_start(); }
+    let first_line = rest.lines().next().unwrap_or("");
+    let stop = [" && ", "; ", " | ", " 2>", " > "].iter().filter_map(|s| first_line.find(s)).min().filter(|_| !first_line.contains(" <<")).unwrap_or(first_line.len());
+    let line = first_line[..stop].split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.split_once(' ') { Some((program, args)) if program.starts_with('/') => format!("{} {args}", program.rsplit('/').next().unwrap_or(program)), _ => line }
+}
+
+fn agents_word(n: u64) -> &'static str { if n == 1 { "agent" } else { "agents" } }
+
+fn draw_signing_agents(seats: Option<&Value>, clock: &Clock<'_>) -> String {
     let title = r#"<h2 id="agents">What your agents did <small>last 24 hours, from each seat&#39;s record of its tool calls</small></h2>"#;
     let Some(seats) = seats else { return format!(r#"{title}<p class="notice warn">UNKNOWN: seat notary logs are not bound to this console.</p>"#); };
     match sv(seats, "state") {
@@ -621,62 +892,85 @@ fn draw_signing_agents(seats: Option<&Value>) -> String {
         "ok" => {}
         other => return format!(r#"{title}<p class="notice warn">{}: {}</p>"#, esc(other), esc(sv(seats, "why"))),
     }
-    let rows = seats.get("rows").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let rows = rows_of(Some(seats));
     if rows.is_empty() {
-        return format!(r#"{title}<p>Not recorded yet. No seat keeps a record of its tool calls yet ({} with a model proxy). A seat starts one when named in <code>notary.seats</code> (proxy <code>notary.enabled</code> or hook-recorded <code>notary/notary.jsonl</code>).</p>"#, u64_val(seats, &["proxied"]).unwrap_or(0));
+        return format!(r#"{title}<p>Not recorded yet. No seat keeps a record of its tool calls yet (seats with a model proxy: {}). A seat starts one when named in <code>notary.seats</code> (proxy <code>notary.enabled</code> or hook-recorded <code>notary/notary.jsonl</code>).</p>"#, count_words(seats, "proxied"));
     }
-    let cards: String = rows.iter().map(|row| {
-        let (seat, qs, d) = (sv(row, "seat"), qenc(sv(row, "seat")), row.get("digest").unwrap_or(&Value::Null));
-        if d.get("calls").is_none() {
-            let msg = match sv(d, "line") { "" => match row.get("status").map_or("", |s| sv(s, "line")) { "" => "no digest", l => l }, l => l };
-            return format!(r#"<div class="seatcard" id="seat-{}"><b>{}</b><p class="sub">{}</p></div>"#, esc(seat), esc(seat), esc(msg));
-        }
-        let span = match (d.get("first").filter(|v| !v.is_null()), d.get("last").filter(|v| !v.is_null())) {
-            (Some(f), Some(l)) => { let (fs, ls) = (val_text(f), val_text(l)); format!("entries {} to {}", link_n(&fs, &format!("/signing?entry={qs}:{fs}#record")), link_n(&ls, &format!("/signing?entry={qs}:{ls}#record"))) }
-            _ => "no entries in this period".into(),
-        };
-        let mut kp = Vec::new();
-        let mut other = 0u64;
-        if let Some(km) = d.get("kinds").and_then(Value::as_object) {
-            for (k, s1, s2) in [("read", "read", "reads"), ("edit", "edit", "edits"), ("command", "command", "commands"), ("network", "network call", "network calls")] {
-                if let Some(n) = km.get(k).and_then(Value::as_u64).filter(|&n| n > 0) { kp.push(format!("{} {}", count_commas(n), if n == 1 { s1 } else { s2 })); }
-            }
-            other = km.iter().filter(|(k, _)| !matches!(k.as_str(), "read" | "edit" | "command" | "network")).filter_map(|(_, v)| v.as_u64()).sum();
-        }
-        if other > 0 { kp.push(format!("{} other", count_commas(other))); }
-        let kinds = if kp.is_empty() { "none".into() } else { kp.join(", ") };
-        let (failed, secrets, worth, jobs) = (arr_field(d, "failed"), arr_field(d, "touching_secrets"), arr_field(d, "worth"), arr_field(d, "jobs"));
-        let worth_h = if worth.is_empty() { "<p>Worth a look: none by the sorter&#39;s rules.</p>".into() } else {
-            let items: String = worth.iter().map(|c| {
-                let seq = val_text(c.get("seq").unwrap_or(&Value::Null));
-                let mut fl: Vec<String> = c.get("flags").and_then(Value::as_array).map(|a| a.iter().map(val_text).collect()).unwrap_or_default();
-                if sv(c, "kind") == "network" { fl.push("network".into()); }
-                if bopt(c, "failed") { fl.push("refused or failed".into()); }
-                format!(r#"<li>entry {} <code>{}</code> {} <span class="sub">({})</span></li>"#, link_n(&seq, &format!("/signing?entry={qs}:{seq}#record")), esc(sv(c, "tool")), esc(&clip(sv(c, "text"), 140)), esc(&fl.join(", ")))
-            }).collect();
-            format!("<p>Worth a look:</p><ul>{items}</ul>")
-        };
-        let jobs_h = if jobs.is_empty() { String::new() } else {
-            let sh = &jobs[..jobs.len().min(JOBS_SHOWN)];
-            let named: String = sh.iter().map(|p| {
-                let (seq, job) = p.as_array().map(|a| (a.first().map_or_else(String::new, val_text), a.get(1).map_or_else(String::new, val_text))).unwrap_or_default();
-                format!(r#"<li>entry {} ran as job <code>{}</code></li>"#, link_n(&seq, &format!("/signing?entry={qs}:{seq}#record")), esc(&job))
-            }).collect();
-            let more = jobs.len().saturating_sub(sh.len());
-            let mp = if more > 0 { format!(r#"<p class="sub">and {} more, each named in the record by its entry number.</p>"#, count_commas(more as u64)) } else { String::new() };
-            format!("<p>{} of these calls ran as a job on this machine, which keeps its own record of what the job then did; the newest {}:</p><ul>{named}</ul>{mp}", count_commas(jobs.len() as u64), sh.len())
-        };
-        format!(
-            r#"<div class="seatcard" id="seat-{}"><b>{}</b><p>In the last 24 hours this seat&#39;s agents asked to run <b>{}</b> things, and <b>{}</b> results came back. <span class="sub">{span}</span></p><ul><li>What they asked for: {}</li><li>Nothing was blocked: every call is recorded, and none is blocked.</li><li>Results that say the call was refused or failed: <b>{}</b>{}</li><li>Calls that touched a key or environment file: <b>{}</b>{}</li></ul>{worth_h}{jobs_h}<p class="sub">The kinds, the flags and &quot;worth a look&quot; are a sorter&#39;s opinion (plain rules, then the local embedder); the entry numbers and what they hold are the record.</p></div>"#,
-            esc(seat), esc(seat), count_commas(u64_val(d, &["calls"]).unwrap_or(0)), count_commas(u64_val(d, &["results"]).unwrap_or(0)), esc(&kinds),
-            count_commas(failed.len() as u64), if failed.is_empty() { String::new() } else { format!(": entries {}", entry_links(seat, failed)) },
-            count_commas(secrets.len() as u64), if secrets.is_empty() { String::new() } else { format!(": entries {}", entry_links(seat, secrets)) }
-        )
+    // An agent that wrote nothing down and whose record checked clear has nothing to show; one nobody could check does.
+    let (idle, mut busy): (Vec<&Value>, Vec<&Value>) = rows.iter().partition(|r| r.get("digest").and_then(|d| u64_val(d, &["calls"])) == Some(0) && matches!(seat_check(r), SeatCheck::Clear));
+    busy.sort_by_key(|r| std::cmp::Reverse(r.get("digest").and_then(|d| u64_val(d, &["calls"]))));
+    let lines: Vec<(String, Vec<String>, String)> = busy.iter().map(|row| {
+        let (seat, d) = (sv(row, "seat"), row.get("digest").unwrap_or(&Value::Null));
+        let mark = match seat_check(row) { SeatCheck::Altered(_) => " <b>ALTERED</b>", SeatCheck::Unread(_) => " <small>not checked</small>", SeatCheck::Clear => "" };
+        let witnessed = witnessed(row.get("status").unwrap_or(&Value::Null), clock);
+        (format!("seat-{seat}"), vec![format!("<b>{}</b>{mark}", esc(seat)), count_words(d, "calls"), len_words(d, "failed"), len_words(d, "touching_secrets"), witnessed], draw_signing_agent(row))
     }).collect();
-    format!("{title}<div>{cards}</div>")
+    let table = if lines.is_empty() { String::new() } else { look_feed::opening_rows(&["Agent", "Asked", "Failed", "Key files", "Last witnessed"], &lines) };
+    let idle_h = if idle.is_empty() { String::new() } else {
+        // When another box last took a copy is the date of the last thing it did write.
+        let names: Vec<String> = idle.iter().map(|row| {
+            let copy = row.get("status").filter(|s| s.get("witnessed_at").is_some_and(|v| !v.is_null())).map_or_else(String::new, |s| format!(" (last copied to another box {})", witnessed(s, clock)));
+            format!(r#"<span id="seat-{}">{}</span>{copy}"#, esc(sv(row, "seat")), esc(sv(row, "seat")))
+        }).collect();
+        look_feed::folded(&format!("Nothing written down in the last 24 hours: {}.", names.join(", ")))
+    };
+    // Two counts, never a share: a seat without a model proxy can keep the record too, through its hooks.
+    let kept = format!(r#"<p class="sub">{} {} keep{} this record. Seats with a model proxy: {}. Read {}.</p>"#, rows.len(), agents_word(rows.len() as u64), if rows.len() == 1 { "s" } else { "" }, count_words(seats, "proxied"), clock.say(seats.get("read_at")));
+    format!("{title}{table}{idle_h}{kept}")
 }
 
-fn draw_signing_kinds(lands: Option<&Value>, seats: Option<&Value>, transport: Option<&Value>, chat: Option<&Value>, chain: Option<&Value>, chain_count: usize) -> String {
+/// What one agent's row opens to: the sentence, the entries it rests on, what the sorter picked out, and the jobs.
+fn draw_signing_agent(row: &Value) -> String {
+    let (seat, qs, d) = (sv(row, "seat"), qenc(sv(row, "seat")), row.get("digest").unwrap_or(&Value::Null));
+    let check = match seat_check(row) { SeatCheck::Clear => String::new(), SeatCheck::Altered(why) => format!("<p><b>ALTERED</b>: {}</p>", esc(&why)), SeatCheck::Unread(why) => format!("<p>Its record was not checked: {}</p>", esc(&why)) };
+    if u64_val(d, &["calls"]).is_none() { return format!("{check}<p>Its requests were not read: {}</p>", esc(digest_why(row))); }
+    let entry = |seq: &str| link_n(seq, &format!("/signing?entry={qs}:{seq}#record"));
+    let span = match (d.get("first").filter(|v| !v.is_null()), d.get("last").filter(|v| !v.is_null())) {
+        (Some(f), Some(l)) => format!("entries {} to {}", entry(&val_text(f)), entry(&val_text(l))),
+        _ => "no entries in this period".into(),
+    };
+    let mut kp = Vec::new();
+    let mut other = 0u64;
+    if let Some(km) = d.get("kinds").and_then(Value::as_object) {
+        for (k, s1, s2) in [("read", "read", "reads"), ("edit", "edit", "edits"), ("command", "command", "commands"), ("network", "network call", "network calls")] {
+            if let Some(n) = km.get(k).and_then(Value::as_u64).filter(|&n| n > 0) { kp.push(format!("{} {}", count_commas(n), if n == 1 { s1 } else { s2 })); }
+        }
+        other = km.iter().filter(|(k, _)| !matches!(k.as_str(), "read" | "edit" | "command" | "network")).filter_map(|(_, v)| v.as_u64()).sum();
+    }
+    if other > 0 { kp.push(format!("{} other", count_commas(other))); }
+    let kinds = if !d.get("kinds").is_some_and(Value::is_object) { NOT_READ.into() } else if kp.is_empty() { "none".into() } else { kp.join(", ") };
+    let (failed, secrets, worth, jobs) = (arr_field(d, "failed"), arr_field(d, "touching_secrets"), arr_field(d, "worth"), arr_field(d, "jobs"));
+    let worth_h = if d.get("worth").and_then(Value::as_array).is_none() { format!("<p>Worth a look: {NOT_READ}.</p>") } else if worth.is_empty() { "<p>Worth a look: none by the sorter&#39;s rules.</p>".into() } else {
+        let items: String = worth.iter().map(|c| {
+            let mut fl: Vec<String> = c.get("flags").and_then(Value::as_array).map(|a| a.iter().map(val_text).collect()).unwrap_or_default();
+            if sv(c, "kind") == "network" { fl.push("network".into()); }
+            if bopt(c, "failed") { fl.push("refused or failed".into()); }
+            format!(r#"<li>entry {} <code>{}</code> {} <span class="sub">({})</span></li>"#, entry(&val_text(c.get("seq").unwrap_or(&Value::Null))), esc(sv(c, "tool")), esc(&clip(sv(c, "text"), 140)), esc(&fl.join(", ")))
+        }).collect();
+        format!("<p>Worth a look:</p><ul>{items}</ul>")
+    };
+    let jobs_h = if jobs.is_empty() { String::new() } else {
+        // The digest names them oldest first; the newest are the highest entry numbers.
+        let mut sh: Vec<&Value> = jobs.iter().collect();
+        sh.sort_by_key(|p| std::cmp::Reverse(p.get(0).and_then(Value::as_i64)));
+        sh.truncate(JOBS_SHOWN);
+        let named: String = sh.iter().map(|p| {
+            let (seq, job) = p.as_array().map(|a| (a.first().map_or_else(String::new, val_text), a.get(1).map_or_else(String::new, val_text))).unwrap_or_default();
+            format!("<li>entry {} ran as job <code>{}</code></li>", entry(&seq), esc(&job))
+        }).collect();
+        let more = jobs.len().saturating_sub(sh.len());
+        let mp = if more > 0 { format!(r#"<p class="sub">and {} more, each named in the record by its entry number.</p>"#, count_commas(more as u64)) } else { String::new() };
+        format!("<p>{} of these calls ran as a job on this machine, which keeps its own record of what the job then did; the newest {}:</p><ul>{named}</ul>{mp}", count_commas(jobs.len() as u64), sh.len())
+    };
+    format!(
+        r#"{check}<p>In the last 24 hours this seat&#39;s agents asked to run <b>{}</b> things, and <b>{}</b> results came back. <span class="sub">{span}</span></p><ul><li>What they asked for: {}</li><li>Nothing was blocked: every call is recorded, and none is blocked.</li><li>Results that say the call was refused or failed: <b>{}</b>{}</li><li>Calls that touched a key or environment file: <b>{}</b>{}</li></ul>{worth_h}{jobs_h}<p class="sub">The kinds, the flags and &quot;worth a look&quot; are a sorter&#39;s opinion (plain rules, then the local embedder); the entry numbers and what they hold are the record.</p>"#,
+        count_words(d, "calls"), count_words(d, "results"), esc(&kinds),
+        len_words(d, "failed"), if failed.is_empty() { String::new() } else { format!(": entries {}", entry_links(seat, failed)) },
+        len_words(d, "touching_secrets"), if secrets.is_empty() { String::new() } else { format!(": entries {}", entry_links(seat, secrets)) }
+    )
+}
+
+fn draw_signing_kinds(lands: Option<&Value>, seats: Option<&Value>, transport: Option<&Value>, chat: Option<&Value>, chain: Option<&Value>, chain_count: Option<u64>, clock: &Clock<'_>) -> String {
     let mut rows: Vec<(String, String, String, String, String, String, String)> = Vec::new();
     if let Some(l) = lands.filter(|l| matches!(sv(l, "state"), "ok" | "unchecked")) {
         let lr = l.get("rows").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
@@ -684,26 +978,32 @@ fn draw_signing_kinds(lands: Option<&Value>, seats: Option<&Value>, transport: O
         let (st, sub) = if lr.is_empty() { (NO_RECORD.into(), "the push hook keeps no receipt here now".into()) }
             else if sv(l, "state") == "unchecked" { (format!("{NOT_YET} as a checked receipt"), "the push hook keeps these; the check is not in this release yet".into()) }
             else { (if chk > 0 { SELF_STRENGTH } else if alt > 0 { "ALTERED" } else { "not checked" }.into(), format!("{chk} receipts read as the hook wrote them")) };
-        let since = l.get("oldest").filter(|v| !v.is_null()).map_or_else(|| NO_RECORD.into(), |v| format!("{} (older ones are pruned)", utc_hm(v)));
-        rows.push(("Changes that landed".into(), link_n(&lr.len().to_string(), "#lands"), esc(&st), esc(&sub), esc(&since), "none: no other box holds them".into(), if sv(l, "state") == "ok" { alt.to_string() } else { "not checked".into() }));
+        let since = l.get("oldest").filter(|v| !v.is_null()).map_or_else(|| NO_RECORD.into(), |v| format!("{} (older ones are pruned)", clock.say(Some(v))));
+        rows.push(("Changes that landed".into(), link_n(&format!("{}{}", lr.len(), if bopt(l, "capped") { " or more" } else { "" }), "/signing?tab=landed"), esc(&st), esc(&sub), since, "none: no other box holds them".into(), if sv(l, "state") == "ok" { alt.to_string() } else { "not checked".into() }));
     } else {
         rows.push(("Changes that landed".into(), NO_RECORD.into(), esc(lands.map_or("not bound", |l| sv(l, "state"))), esc(lands.map_or("land receipts are not bound here", |l| sv(l, "why"))), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
     }
-    let srows = seats.filter(|s| sv(s, "state") == "ok").and_then(|s| s.get("rows")).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    if !srows.is_empty() {
-        for r in srows {
-            let (seat, st) = (sv(r, "seat"), r.get("status").unwrap_or(&Value::Null));
-            let words = match sv_any(st, &["check", "line"]) { "" => "no check run", w => w };
-            let head = st.get("witnessed_seq").filter(|v| !v.is_null()).map_or_else(|| "none".into(), |w| { let ws = val_text(w); format!("entry {} at {}", link_n(&ws, &format!("/signing?entry={}:{ws}#record", qenc(seat))), esc(&utc_hm(st.get("witnessed_at").unwrap_or(&Value::Null)))) });
-            let cnt = st.get("entries").filter(|v| !v.is_null()).map_or_else(|| NO_RECORD.into(), |e| link_n(&val_text(e), &format!("#seat-{seat}")));
-            let ch = if r.get("rc").and_then(Value::as_i64) == Some(1) || words.contains("ALTERED") { "1" } else if r.get("rc").and_then(Value::as_i64) == Some(0) { "0" } else { "not checked" };
-            rows.push((format!("{}&#39;s record of its tool calls", esc(seat)), cnt, esc(words), format!("box {}", esc(sv(r, "box"))), r.get("begins").filter(|v| !v.is_null()).map_or_else(|| NO_RECORD.into(), utc_hm), head, ch.into()));
+    if let Some(s) = seats.filter(|s| sv(s, "state") == "ok") {
+        let srows = rows_of(Some(s));
+        if !srows.is_empty() {
+            for r in srows {
+                let (seat, st) = (sv(r, "seat"), r.get("status").unwrap_or(&Value::Null));
+                let words = match sv_any(st, &["check", "line"]) { "" => "no check run", w => w };
+                let head = st.get("witnessed_seq").filter(|v| !v.is_null()).map_or_else(|| witnessed(st, clock), |w| { let ws = val_text(w); format!("entry {} at {}", link_n(&ws, &format!("/signing?entry={}:{ws}#record", qenc(seat))), clock.say(st.get("witnessed_at"))) });
+                let cnt = st.get("entries").filter(|v| !v.is_null()).map_or_else(|| NOT_READ.into(), |e| link_n(&val_text(e), &format!("/signing?tab=agents#seat-{seat}")));
+                let ch = match seat_check(r) { SeatCheck::Altered(_) => "1", SeatCheck::Clear => "0", SeatCheck::Unread(_) => "not checked" };
+                rows.push((format!("{}&#39;s record of its tool calls", esc(seat)), cnt, esc(words), format!("box {}", esc(sv(r, "box"))), r.get("begins").filter(|v| !v.is_null()).map_or_else(|| NOT_READ.into(), |v| clock.say(Some(v))), head, ch.into()));
+            }
+        } else {
+            rows.push(("Seats&#39; records of their tool calls".into(), NOT_YET.into(), NOT_YET.into(), "no seat keeps a record of its tool calls yet".into(), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
         }
     } else {
-        rows.push(("Seats&#39; records of their tool calls".into(), NOT_YET.into(), NOT_YET.into(), "no seat keeps a record of its tool calls yet".into(), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
+        let st = seats.map_or("not bound", |s| match sv(s, "state") { "" => "UNKNOWN", w => w });
+        let sub = seats.map_or("seat notary logs are not bound to this console", |s| match sv(s, "why") { "" => "no reason was given", w => w });
+        rows.push(("Seats&#39; records of their tool calls".into(), NOT_READ.into(), esc(st), esc(sub), NOT_READ.into(), NOT_READ.into(), "not checked".into()));
     }
     rows.push(("Paid test runs".into(), NOT_YET.into(), NOT_YET.into(), format!(r#"fleet keeps no receipt for a paid test run yet; when kept here it reads &quot;{}&quot;"#, esc(SIGNED_STRENGTH)), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
-    let chat_rows = chat.and_then(|c| if sv(c, "state") == "reading" { Some("reading".into()) } else { c.get("rows").map(val_text) }).unwrap_or_else(|| "0".into());
+    let chat_rows = chat.and_then(|c| if sv(c, "state") == "reading" { Some("reading".into()) } else { u64_val(c, &["rows"]).map(|n| n.to_string()) }).unwrap_or_else(|| NOT_READ.into());
     if let Some(tr) = transport.filter(|t| t.get("refused").is_none()) {
         let last = tr.get("lines").and_then(Value::as_array).and_then(|a| a.last()).map(val_text).unwrap_or_else(|| "UNKNOWN".into());
         rows.push(("Chat messages".into(), link_n(&chat_rows, "/chat"), "not checked as a whole history".into(), format!("the census reads: {}", esc(&last)), NO_RECORD.into(), "none: no other box holds them".into(), r#"<span class="cli">see <code>fleet chat verify</code></span>"#.into()));
@@ -711,165 +1011,339 @@ fn draw_signing_kinds(lands: Option<&Value>, seats: Option<&Value>, transport: O
         rows.push(("Chat messages".into(), link_n(&chat_rows, "/chat"), "not read".into(), esc(transport.map_or("chat.transport is not bound here", |t| sv(t, "refused"))), NO_RECORD.into(), NO_RECORD.into(), "not checked".into()));
     }
     let ver = chain.and_then(|c| c.get("verified").and_then(Value::as_bool));
-    let cw = match ver { Some(false) => "ALTERED", Some(true) => "no signature: the links are unbroken, and anyone who can write this file could rebuild them", None => "links unbroken through the last complete record" };
-    rows.push(("Rule records".into(), link_n(&chain_count.to_string(), "#chain"), esc(cw), "a hash chain with no key in it".into(), chain.and_then(|c| c.get("oldest")).filter(|v| !v.is_null()).map_or_else(|| NO_RECORD.into(), utc_hm), "none: no other box holds it".into(), if ver == Some(false) { "1".into() } else { "0".into() }));
-    let body: String = rows.into_iter().map(|(n, c, st, sub, since, hd, ch)| format!(r#"<tr><td class="prose"><b>{n}</b></td><td class="id">{c}</td><td class="prose"><b>{st}</b><p class="sub">{sub}</p></td><td>{since}</td><td>{hd}</td><td>{ch}</td></tr>"#)).collect();
+    let prefix = chain.is_some_and(|c| bopt(c, "prefix_verified"));
+    let cw = match ver { Some(false) => "ALTERED", Some(true) => "no signature: the links are unbroken, and anyone who can write this file could rebuild them", None if prefix => "links unbroken through the last complete record", None => "not checked" };
+    rows.push(("Rule records".into(), link_n(&chain_count.map_or_else(|| NOT_READ.into(), |n| n.to_string()), "/signing?tab=rules"), esc(cw), "a hash chain with no key in it".into(), chain.and_then(|c| c.get("oldest")).filter(|v| !v.is_null()).map_or_else(|| NO_RECORD.into(), |v| clock.say(Some(v))), "none: no other box holds it".into(), match ver { Some(false) => "1".into(), None if !prefix => "not checked".into(), _ => "0".into() }));
+    let body: String = rows.into_iter().map(|(n, c, st, sub, since, hd, ch)| format!(r#"<tr><td class="prose"><b>{n}</b></td><td class="id" data-l="How many">{c}</td><td class="prose"><b>{st}</b><p class="sub">{sub}</p></td><td data-l="Kept since">{since}</td><td data-l="Last held by another box">{hd}</td><td data-l="Changed since">{ch}</td></tr>"#)).collect();
     format!(r#"<h2 id="records">What can be checked <small>each kind of record fleet keeps, and how far its check goes</small></h2><div class="scroll"><table class="cols"><tr><th class="prose">Record</th><th class="id">How many</th><th class="prose">What its check shows</th><th>Kept since</th><th>Last held by another box</th><th>Changed since</th></tr>{body}</table></div>"#)
 }
 
-fn draw_signing_lands(lands: Option<&Value>) -> String {
+fn draw_signing_lands(lands: Option<&Value>, query: &Map<String, Value>, clock: &Clock<'_>) -> String {
     let Some(lands) = lands else { return r#"<h2 id="lands">Changes that landed</h2><p class="notice warn">UNKNOWN: land receipts are not bound to this console.</p>"#.into(); };
     let state = sv(lands, "state");
     if !matches!(state, "ok" | "unchecked") {
         return format!(r#"<h2 id="lands">Changes that landed</h2><p class="notice warn">{}: {}</p>"#, esc(if state.is_empty() { "UNKNOWN" } else { state }), esc(sv(lands, "why")));
     }
-    let all_rows = lands.get("rows").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    let shown = &all_rows[..all_rows.len().min(LANDS_SHOWN)];
-    let table = if shown.is_empty() { format!("<p>{NO_RECORD}: the push hook keeps no receipt here now.</p>") } else {
-        let body: String = shown.iter().map(|r| {
-            let (sha, st) = (sv(r, "sha"), sv(r, "state"));
-            let short: String = sha.chars().take(12).collect();
-            let saw = match st {
-                "unaltered" => { let reds = u64_val(r, &["reds"]).unwrap_or(0); format!("{}, {} of {} selected modules ran, {reds} red{}", esc(sv(r, "verdict")), u64_val(r, &["ran"]).unwrap_or(0), u64_val(r, &["selected"]).unwrap_or(0), if reds == 1 { "" } else { "s" }) }
-                "unchecked" => "&mdash;".into(), "unreadable" => "could not be read; open the change for the reason".into(), _ => esc(sv(r, "why")),
-            };
-            let rec = match st { "unaltered" => "self-signed only", "altered" => "ALTERED", "unchecked" => NOT_YET, "absent" => NO_RECORD, "unreadable" => "not read", o => o };
-            format!(r#"<tr><td>{}</td><td title="{}"><code>{}</code></td><td class="prose">{saw}</td><td class="id">{}</td></tr>"#, esc(&utc_hm(r.get("at").unwrap_or(&Value::Null))), esc(sha), link_n(&short, &format!("/signing?land={sha}#record")), esc(rec))
-        }).collect();
-        format!(r#"<div class="scroll"><table class="cols"><tr><th>When</th><th>Change</th><th class="prose">Test run it saw</th><th class="id">Record</th></tr>{body}</table></div>"#)
-    };
-    let recent_h = lands.get("recent").and_then(Value::as_array).filter(|a| !a.is_empty()).map_or_else(String::new, |recent| {
-        let missing = recent.iter().filter(|r| sv(r, "receipt") == NO_RECORD).count();
-        let body: String = recent.iter().map(|r| {
-            let (sha, rcpt) = (sv(r, "sha"), sv(r, "receipt"));
-            let short: String = sha.chars().take(12).collect();
-            let chg = if rcpt != NO_RECORD { link_n(&short, &format!("/signing?land={sha}#record")) } else { esc(&short) };
-            let lbl = match rcpt { "unaltered" => "receipt kept", "altered" => "ALTERED", "unchecked" => "receipt kept, not recorded yet as checked", o => o };
-            format!(r#"<tr><td>{}</td><td title="{}"><code>{chg}</code></td><td class="id">{}</td></tr>"#, esc(&utc_hm(r.get("ts").unwrap_or(&Value::Null))), esc(sha), esc(lbl))
-        }).collect();
-        format!(r#"<h3>The newest lands and their receipts <small>{missing} of {} with {NO_RECORD}</small></h3><div class="scroll"><table class="cols"><tr><th>Landed</th><th>Change</th><th>Receipt</th></tr>{body}</table></div>"#, recent.len())
-    });
+    let rows = rows_of(Some(lands));
+    if rows.is_empty() { return format!(r#"<h2 id="lands">Changes that landed</h2><p>{NO_RECORD}: the push hook keeps no receipt here now.</p>"#); }
+    let (shown, nav) = row_window(rows, query, "lands_page", "/signing", LANDS_SHOWN);
+    let body: String = shown.iter().map(|r| {
+        let (sha, st) = (sv(r, "sha"), sv(r, "state"));
+        let short: String = sha.chars().take(12).collect();
+        let saw = match st {
+            "unaltered" => format!("{}, {} of {} selected modules ran, {} red{}", esc(match sv(r, "verdict") { "" => "verdict not read", v => v }), count_words(r, "ran"), count_words(r, "selected"), count_words(r, "reds"), if u64_val(r, &["reds"]) == Some(1) { "" } else { "s" }),
+            "unchecked" => "&mdash;".into(), "unreadable" => "could not be read; open the change for the reason".into(), _ => esc(sv(r, "why")),
+        };
+        let rec = match st { "unaltered" => "self-signed only", "altered" => "ALTERED", "unchecked" => NOT_YET, "absent" => NO_RECORD, "unreadable" => NOT_READ, o => o };
+        format!(r#"<tr><td>{}</td><td class="prose" title="{}"><code>{}</code> {}</td><td class="prose">{saw}</td><td class="id" data-l="Receipt">{}</td></tr>"#, look_feed::stamp(land_at(r).unwrap_or(f64::NAN), clock.now, clock.zone), esc(sha), link_n(&short, &format!("/signing?land={sha}#record")), esc(&if sv(r, "subject").is_empty() { String::new() } else { clip(&land_name(r), 70) }), esc(rec))
+    }).collect();
+    let missing = rows.iter().filter(|r| sv(r, "state") == "absent").count();
     let self_n = if shown.iter().any(|r| sv(r, "state") == "unaltered") { format!(" Each receipt read as unaltered is {}.", esc(SELF_STRENGTH)) } else { String::new() };
-    format!(r#"<h2 id="lands">Changes that landed <small>the newest {} of {}, each with the test run it saw</small></h2><p class="sub">Each says which tree the pre-push test run saw, which modules it chose and ran, and what it found. The machine that ran it is not a field of these records, so it is not named.{self_n}</p>{table}{recent_h}"#, shown.len(), all_rows.len())
+    format!(r#"<h2 id="lands">Changes that landed <small>the newest {}, each with the test run it saw; {missing} with {NO_RECORD}</small></h2><div class="scroll"><table class="cols"><tr><th>When</th><th>Change</th><th class="prose">Test run it saw</th><th class="id">Receipt</th></tr>{body}</table></div>{nav}<p class="sub">Each receipt says which tree the pre-push test run saw, which modules it chose and ran, and what it found. The machine that ran it is not a field of these records, so it is not named.{self_n}</p>"#, rows.len())
 }
 
-fn draw_signing(data: &PageData, query: &Map<String, Value>) -> String {
-    let raw_rows = rows_slice(data);
-    let snap = raw_rows.iter().find(|r| bopt(r, "signing_snapshot"));
-    let (lands, seats, transport, identity, chain, events, chat) = (
-        signing_field(data, snap, "lands"), signing_field(data, snap, "seats"), signing_field(data, snap, "transport"),
-        signing_field(data, snap, "identity"), signing_field(data, snap, "chain"), signing_field(data, snap, "events"), signing_field(data, snap, "chat"),
-    );
-    let query_rec = if !qv(query, "land").is_empty() {
-        let land = qv(query, "land");
-        if !is_hex40(land) { Some(serde_json::json!({"kind": "land", "id": land.chars().take(80).collect::<String>(), "state": "invalid", "why": "a land is named by its forty-character sha"})) }
-        else { Some(lands.and_then(|l| l.get("rows")).and_then(Value::as_array).and_then(|a| a.iter().find(|r| sv(r, "sha") == land)).map_or_else(|| serde_json::json!({"kind": "land", "id": land, "state": "UNKNOWN", "why": "fresh notary read is not bound to this console"}), |r| serde_json::json!({"kind": "land", "id": land, "state": sv(r, "state"), "why": sv(r, "why")}))) }
-    } else if !qv(query, "entry").is_empty() {
-        let entry = qv(query, "entry");
-        if entry.rsplit_once(':').is_some_and(|(s, n)| is_seat_name(s) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
-            let bound = signing_field(data, snap, "record")
-                .filter(|r| sv(r, "kind") == "entry" && sv(r, "id") == entry);
-            if bound.is_some() {
-                None
-            } else {
-                Some(serde_json::json!({"kind": "entry", "id": entry, "state": "UNKNOWN", "why": "fresh notary entry read is not bound to this console"}))
+/// What the Signing page draws from, each source as it was read.
+struct Signing<'a> {
+    lands: Option<&'a Value>,
+    seats: Option<&'a Value>,
+    transport: Option<&'a Value>,
+    identity: Option<&'a Value>,
+    chain: Option<&'a Value>,
+    events: Option<&'a Value>,
+    chat: Option<&'a Value>,
+    chain_recs: &'a [Value],
+    clock: Clock<'a>,
+    /// How long a held reading of the agents' records stands for now (console.signing_seats_ttl_s and the page's own hold).
+    hold_s: f64,
+}
+
+impl Signing<'_> {
+    /// Every record that no longer reads as it was written, one line each.
+    fn altered(&self, record: Option<&Value>) -> Vec<String> {
+        let mut out = Vec::new();
+        let rows = rows_of(self.lands);
+        let land = |sha: &str| link_n(&sha.chars().take(12).collect::<String>(), &format!("/signing?land={sha}#record"));
+        if let Some(rec) = record.filter(|r| sv(r, "kind") == "land" && sv(r, "state") == "altered") {
+            let rid = sv(rec, "id");
+            if !rows.iter().any(|r| sv(r, "sha") == rid && sv(r, "state") == "altered") {
+                out.push(format!("Land receipt for {} is <b>ALTERED</b>: its fresh read no longer matches what the push hook wrote ({}).", land(rid), esc(sv(rec, "why"))));
             }
-        } else { Some(serde_json::json!({"kind": "entry", "id": entry.chars().take(80).collect::<String>(), "state": "invalid", "why": "an entry is named SEAT:NUMBER"})) }
-    } else { None };
-    let record = query_rec.as_ref().or_else(|| signing_field(data, snap, "record"));
-
-    let mut altered = Vec::new();
-    let lrows = lands.and_then(|l| l.get("rows")).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    if let Some(rec) = record.filter(|r| sv(r, "kind") == "land" && sv(r, "state") == "altered") {
-        let rid = sv(rec, "id");
-        if !lrows.iter().any(|r| sv(r, "sha") == rid && sv(r, "state") == "altered") {
-            let short: String = rid.chars().take(12).collect();
-            altered.push(format!("Land receipt for {} is <b>ALTERED</b>: its fresh read no longer matches what the push hook wrote ({}).", link_n(&short, &format!("/signing?land={rid}#record")), esc(sv(rec, "why"))));
         }
-    }
-    for row in lrows.iter().filter(|r| sv(r, "state") == "altered") {
-        let sha = sv(row, "sha");
-        let short: String = sha.chars().take(12).collect();
-        altered.push(format!("Land receipt for {} is <b>ALTERED</b>: it no longer matches what the push hook wrote ({}).", link_n(&short, &format!("/signing?land={sha}#record")), esc(sv(row, "why"))));
-    }
-    for row in seats.and_then(|s| s.get("rows")).and_then(Value::as_array).map_or(&[][..], Vec::as_slice) {
-        let words = sv_any(row.get("status").unwrap_or(&Value::Null), &["check", "line"]);
-        if row.get("rc").and_then(Value::as_i64) == Some(1) || words.contains("ALTERED") {
-            let said = words.strip_prefix("ALTERED").map_or(words, |s| s.trim_start_matches([' ', ':']));
-            altered.push(format!("{}&#39;s record of its tool calls is <b>ALTERED</b>: {}", esc(sv(row, "seat")), esc(said)));
+        for row in rows.iter().filter(|r| sv(r, "state") == "altered") {
+            out.push(format!("Land receipt for {} is <b>ALTERED</b>: it no longer matches what the push hook wrote ({}).", land(sv(row, "sha")), esc(sv(row, "why"))));
         }
-    }
-    if let Some(ch) = chain.filter(|c| sv(c, "state") == "ok" && c.get("verified").and_then(Value::as_bool) == Some(false)) {
-        altered.push(format!("The premise chain is <b>ALTERED</b>: {}", esc(sv(ch, "detail"))));
-    }
-
-    let mut parts: String = altered.iter().map(|l| format!(r#"<p class="notice warn">{l}</p>"#)).collect();
-    parts.push_str(&format!(r#"<p class="notice">{}</p>"#, esc(SIGNING_LIMIT)));
-    if let Some(rec) = record { parts.push_str(&draw_signing_record(rec)); }
-    parts.push_str(&draw_signing_agents(seats));
-
-    let flat_chain: Vec<Value> = raw_rows.iter().filter(|r| !bopt(r, "signing_snapshot")).cloned().collect();
-    let chain_recs = chain.and_then(|c| c.get("records")).and_then(Value::as_array).map_or(&flat_chain[..], Vec::as_slice);
-    let chain_count = chain.and_then(|c| u64_val(c, &["count"])).map_or(chain_recs.len(), |n| n as usize);
-    parts.push_str(&draw_signing_kinds(lands, seats, transport, chat, chain, chain_count));
-    parts.push_str(&format!(r#"<h2 id="limits">What this does not show</h2><div class="notice">{}</div>"#, LIMITS.iter().map(|s| format!("<p>{}</p>", esc(s))).collect::<String>()));
-    parts.push_str(&draw_signing_lands(lands));
-
-    if let Some(tr) = transport.filter(|t| t.get("refused").is_none()) {
-        let lh: String = ["lines", "notes"].iter().flat_map(|&k| tr.get(k).and_then(Value::as_array).into_iter().flatten()).map(|i| format!(r#"<p class="notice">{}</p>"#, esc(&val_text(i)))).collect();
-        parts.push_str(&format!(r#"<h2 id="transport">Chat messages <small>the chat transport&#39;s own count</small></h2>{lh}"#));
-    } else {
-        parts.push_str(&format!(r#"<h2 id="transport">Chat messages <small>the chat transport&#39;s own count</small></h2><p class="notice warn">UNKNOWN: {}</p>"#, esc(transport.map_or("chat.transport is not bound to this console", |t| sv(t, "refused")))));
-    }
-    if let Some(id) = identity.filter(|i| i.get("refused").and_then(Value::as_str).is_none()) {
-        let ref_s = id.get("refused").and_then(Value::as_object).map(|m| m.iter().map(|(k, v)| format!("{k} {}", val_text(v))).collect::<Vec<_>>().join(", ")).filter(|s| !s.is_empty()).unwrap_or_else(|| "none".into());
-        parts.push_str(&format!(r#"<h2 id="identity">Seat keys <small>which key a caller could read, not which seat it is: every seat is one login</small></h2><dl><dt>Mode</dt><dd>{}</dd><dt>Seats enrolled</dt><dd>{}</dd><dt>Calls signed with an enrolled key</dt><dd>{}</dd><dt>Refused</dt><dd>{}</dd></dl>"#, esc(&val_text(id.get("mode").unwrap_or(&Value::Null))), esc(&val_text(id.get("seats_enrolled").unwrap_or(&Value::Null))), esc(&val_text(id.get("proved").unwrap_or(&Value::Null))), esc(&ref_s)));
-    } else {
-        parts.push_str(&format!(r#"<h2 id="identity">Seat keys <small>which key a caller could read, not which seat it is: every seat is one login</small></h2><p class="notice warn">UNKNOWN: {}</p>"#, esc(identity.map_or("seat identity stats are not bound to this console", |i| sv(i, "refused")))));
+        for row in rows_of(self.seats) {
+            if let SeatCheck::Altered(said) = seat_check(row) {
+                out.push(format!("{}&#39;s record of its tool calls is <b>ALTERED</b>: {}", esc(sv(row, "seat")), esc(&said)));
+            }
+        }
+        if let Some(ch) = self.chain.filter(|c| sv(c, "state") == "ok" && c.get("verified").and_then(Value::as_bool) == Some(false)) {
+            out.push(format!("The premise chain is <b>ALTERED</b>: {}", esc(sv(ch, "detail"))));
+        }
+        out
     }
 
-    let cstate = chain.map_or("ok", |c| sv(c, "state"));
-    if cstate == "ok" {
-        let ver = chain.and_then(|c| c.get("verified").and_then(Value::as_bool)).unwrap_or(true);
+    /// Everything that could not be read or checked, by name, with the reason.
+    fn unread(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut say = |what: &str, why: &str| out.push(format!("<b>{}</b> ({})", esc(what), esc(&clip(if why.is_empty() { "no reason was given" } else { look_feed::unchecked(why) }, 120))));
+        match self.seats {
+            None => say("the agents' records", "not bound to this console"),
+            Some(s) if sv(s, "state") != "ok" => say("the agents' records", sv(s, "why")),
+            Some(s) => for row in rows_of(Some(s)) {
+                if let SeatCheck::Unread(why) = seat_check(row) { say(sv(row, "seat"), &why); }
+                if row.get("digest").and_then(|d| u64_val(d, &["calls"])).is_none() { say(&format!("{}'s requests", sv(row, "seat")), digest_why(row)); }
+            },
+        }
+        // The check against another box's copy is half of what a seat's check says; without it only this box spoke.
+        let copies: Vec<&str> = rows_of(self.seats).iter().filter_map(|r| r.get("status").map(|s| sv(s, "witness_unread"))).filter(|why| !why.is_empty() && !why.starts_with(NO_WITNESS)).collect();
+        if let Some(why) = copies.first() { say(&format!("the other box's copy of {} {} records", copies.len(), if copies.len() == 1 { "agent's" } else { "agents'" }), why); }
+        match self.lands {
+            None => say("the landed changes", "not bound to this console"),
+            Some(l) if !matches!(sv(l, "state"), "ok" | "unchecked") => say("the landed changes", sv(l, "why")),
+            Some(l) => {
+                let rows = rows_of(Some(l));
+                let missed: Vec<&Value> = rows.iter().filter(|r| !matches!(sv(r, "state"), "unaltered" | "altered" | "absent")).collect();
+                if let Some(first) = missed.first() { say(&format!("{} of {} landed changes", missed.len(), rows.len()), sv(first, "why")); }
+            }
+        }
+        match self.chain {
+            Some(c) if sv(c, "state") != "ok" => say("the rule records", sv_any(c, &["why", "path"])),
+            Some(c) if !c.get("verified").is_some_and(Value::is_boolean) => say("the rule records", match sv(c, "detail") { "" => "their links were not checked", d => d }),
+            None => say("the rule records", "not bound to this console"),
+            _ => {}
+        }
+        for (what, doc) in [("the seat keys", self.identity), ("the chat transport", self.transport)] {
+            match doc { None => say(what, "not bound to this console"), Some(d) => if let Some(why) = d.get("refused").and_then(Value::as_str) { say(what, why); } }
+        }
+        out
+    }
+
+    /// When the agents' records were read, once that is longer ago than a held reading stands for: the newer one runs
+    /// behind the page (crate::backing `read_signing_seats`) and may be slow, or never come back.
+    fn old_reading(&self) -> Option<String> {
+        let at = self.seats?.get("read_at").and_then(stamp_epoch)?;
+        (self.clock.now - at > self.hold_s).then(|| look_feed::stamp(at, self.clock.now, self.clock.zone))
+    }
+
+    /// How many agents wrote down how many requests; what nobody could read is in [`Signing::unread`], with its reason.
+    fn requests(&self) -> String {
+        let rows = rows_of(self.seats.filter(|s| sv(s, "state") == "ok"));
+        let calls: Vec<u64> = rows.iter().filter_map(|r| r.get("digest").and_then(|d| u64_val(d, &["calls"]))).collect();
+        let whole = self.seats.is_some_and(|s| sv(s, "state") == "ok") && calls.len() == rows.len();
+        if calls.is_empty() && !whole { return format!("What your agents asked for was <b>{NOT_READ}</b>."); }
+        let (sum, agents) = (calls.iter().fold(0u64, |a, n| a.saturating_add(*n)), calls.iter().filter(|n| **n > 0).count() as u64);
+        let span = self.old_reading().map_or_else(|| "in the last 24 hours".into(), |at| format!("in the 24 hours before {at}"));
+        format!("<b>{agents}</b> {} wrote down {}<b>{}</b> request{} {span}.", agents_word(agents), if whole { "" } else { "at least " }, count_commas(sum), if sum == 1 { "" } else { "s" })
+    }
+
+    /// How many changes landed in the day, and how many of them keep a receipt that reads as it was written.
+    fn landed(&self) -> String {
+        let Some(lands) = self.lands.filter(|l| matches!(sv(l, "state"), "ok" | "unchecked")) else {
+            return format!("What landed was <b>{NOT_READ}</b>.");
+        };
+        let rows = rows_of(Some(lands));
+        let day: Vec<&Value> = rows.iter().filter(|r| land_at(r).is_some_and(|at| at >= self.clock.now - 86_400.0)).collect();
+        // A land the ledger does not date may be today's: it is said, never left out.
+        let undated = match rows.iter().filter(|r| land_at(r).is_none()).count() {
+            0 => String::new(),
+            n => format!(" <b>{n}</b> change{} landed at a time that was not read.", if n == 1 { "" } else { "s" }),
+        };
+        if day.is_empty() { return if undated.is_empty() { "No change landed.".into() } else { undated.trim_start().to_owned() }; }
+        // A list cut at its length that never leaves the day is what is at least there.
+        let floor = bopt(lands, "capped") && day.len() == rows.len();
+        let sealed = day.iter().filter(|r| sv(r, "state") == "unaltered").count();
+        let kept = if sealed == day.len() { "each with a sealed receipt".to_owned() } else { format!("{sealed} of them with a sealed receipt that could be read") };
+        let one = day.len() == 1 && !floor;
+        format!("<b>{}{}</b> change{} landed, {}.{undated}", day.len(), if floor { " or more" } else { "" }, if one { "" } else { "s" }, if one && sealed == 1 { "with a sealed receipt".into() } else { kept })
+    }
+
+    /// The newest things that were written down: what agents asked for, and what landed. Never the unsigned machine log.
+    fn feed(&self) -> String {
+        let mut sources = Vec::new();
+        let mut silent = Vec::new();
+        for row in rows_of(self.seats) {
+            let (seat, d) = (sv(row, "seat"), row.get("digest").unwrap_or(&Value::Null));
+            let Some(newest) = d.get("newest").and_then(Value::as_array) else {
+                if u64_val(d, &["calls"]) != Some(0) { silent.push(esc(seat)); }
+                continue;
+            };
+            sources.push(newest.iter().map(|c| {
+                let (said, what) = asked_for(c);
+                let seq = val_text(c.get("seq").unwrap_or(&Value::Null));
+                look_feed::Event {
+                    at: c.get("t").and_then(stamp_epoch).unwrap_or(0.0), who: seat.to_owned(),
+                    said: said.into(), what, note: if bopt(c, "failed") { "refused or failed".into() } else { String::new() },
+                    detail: [sv(c, "tool"), sv(c, "text")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(": "),
+                    href: format!("/signing?entry={}:{seq}#record", qenc(seat)),
+                }
+            }).collect::<Vec<_>>());
+        }
+        sources.push(rows_of(self.lands).iter().filter_map(|r| {
+            let note = match sv(r, "state") {
+                "unaltered" => match (sv(r, "verdict"), u64_val(r, &["reds"])) {
+                    ("PASS", Some(0)) => "its tests passed".into(),
+                    ("PASS", Some(n)) => format!("its test run passed with {n} red"),
+                    ("", _) => "its test verdict was not read".into(),
+                    (v, _) => format!("its test run says {v}"),
+                },
+                "altered" => "its receipt is ALTERED".into(),
+                "absent" => "no receipt was kept".into(),
+                _ => "its receipt was not read".into(),
+            };
+            land_at(r).map(|at| look_feed::Event { at, who: String::new(), said: format!("Landed: {}", land_name(r)), what: String::new(), note, detail: String::new(), href: format!("/signing?land={}#record", sv(r, "sha")) })
+        }).collect());
+        let silent = if silent.is_empty() { String::new() } else { look_feed::folded(&silent.iter().map(|s| format!("{s}&#39;s newest requests were not read.")).collect::<Vec<_>>().join(" ")) };
+        let list = if sources.iter().all(Vec::is_empty) { "<p>Nothing to show here yet.</p>".into() } else { look_feed::feed(sources, FEED_SHOWN, self.clock.now, self.clock.zone) };
+        format!("<h2>The newest things written down <small>from each agent, and what landed</small></h2>{list}{silent}")
+    }
+
+    fn now(&self, altered: bool, read_at: Option<&Value>) -> String {
+        let unread = self.unread();
+        let checked = rows_of(self.seats).len() + rows_of(self.lands).len() + self.chain_recs.len();
+        let first = if !unread.is_empty() {
+            look_feed::verdict_fold(&format!("{} part{} could not be checked", unread.len(), if unread.len() == 1 { "" } else { "s" }), &unread)
+        } else if altered { String::new() } else if checked == 0 {
+            look_feed::verdict(look_feed::Mood::Unsure, "There is nothing here to check yet.")
+        } else if let Some(at) = self.old_reading() {
+            look_feed::verdict(look_feed::Mood::Unsure, &format!("Nothing kept here read as changed when it was last read. No newer reading of the agents&#39; records has come back since {at}."))
+        } else {
+            look_feed::verdict(look_feed::Mood::Good, "Nothing kept here reads as changed.")
+        };
+        let seats_at = self.seats.and_then(|s| s.get("read_at")).filter(|v| !v.is_null()).map_or_else(|| "at a time that was not recorded".into(), |v| format!("at {}", self.clock.say(Some(v))));
+        let page_at = read_at.map_or_else(String::new, |v| format!("; everything else at {}", self.clock.say(Some(v))));
+        format!(
+            r#"{}{first}{}<p class="sub">Agents&#39; records read {seats_at}{page_at}. Like a notary: it shows that a record still reads as it was written, <a href="/signing?tab=proves">as far as its check goes</a>. It does not say the work was right.</p>"#,
+            look_feed::headline(&format!("{} {}", self.requests(), self.landed())), self.feed()
+        )
+    }
+
+    fn proves(&self) -> String {
+        let count = self.chain.map_or(Some(self.chain_recs.len() as u64), |c| u64_val(c, &["count"]).or_else(|| c.get("records").and_then(Value::as_array).map(|r| r.len() as u64)));
+        let limits: String = LIMITS.iter().map(|s| format!("<p>{}</p>", esc(s))).collect();
+        format!(
+            r#"<p>{}</p>{}<h2 id="limits">What this does not show</h2>{limits}{}"#, esc(SIGNING_LIMIT),
+            draw_signing_kinds(self.lands, self.seats, self.transport, self.chat, self.chain, count, &self.clock),
+            same_cli(&["fleet notary SHA --json", "fleet notary status SEAT", "fleet notary digest SEAT", "fleet chat transport status", "fleet chat verify", "fleet premise-check ID", "fab records list"])
+        )
+    }
+
+    fn keys(&self) -> String {
+        let chat = r#"<h2 id="transport">Chat messages <small>the chat transport&#39;s own count</small></h2>"#;
+        let chat = if let Some(tr) = self.transport.filter(|t| t.get("refused").is_none()) {
+            let lines: String = ["lines", "notes"].iter().flat_map(|&k| arr_field(tr, k)).map(|i| format!("<p>{}</p>", esc(&val_text(i)))).collect();
+            format!("{chat}{lines}")
+        } else {
+            format!(r#"{chat}<p class="notice warn">UNKNOWN: {}</p>"#, esc(self.transport.map_or("chat.transport is not bound to this console", |t| sv(t, "refused"))))
+        };
+        let keys = r#"<h2 id="identity">Seat keys <small>which key a caller could read, not which seat it is: every seat is one login</small></h2>"#;
+        let keys = if let Some(id) = self.identity.filter(|i| i.get("refused").and_then(Value::as_str).is_none()) {
+            let word = |k: &str| id.get(k).filter(|v| !v.is_null()).map_or_else(|| NOT_READ.into(), |v| esc(&val_text(v)));
+            let refused = match id.get("refused").and_then(Value::as_object) { None => NOT_READ.into(), Some(m) if m.is_empty() => "none".into(), Some(m) => m.iter().map(|(k, v)| format!("{k} {}", val_text(v))).collect::<Vec<_>>().join(", ") };
+            // The gate counts in its process (fleetd-seats identity_admin.rs `identity_stats`), so the count starts with it.
+            format!("{keys}<dl><dt>Mode</dt><dd>{}</dd><dt>Seats enrolled</dt><dd>{}</dd><dt>Calls signed with an enrolled key</dt><dd>{} <small>since fleet&#39;s service last started</small></dd><dt>Refused</dt><dd>{}</dd></dl>", word("mode"), word("seats_enrolled"), word("proved"), esc(&refused))
+        } else {
+            format!(r#"{keys}<p class="notice warn">UNKNOWN: {}</p>"#, esc(self.identity.map_or("seat identity stats are not bound to this console", |i| sv(i, "refused"))))
+        };
+        format!("{keys}{chat}")
+    }
+
+    fn rules(&self, query: &Map<String, Value>) -> String {
+        let chain = self.chain;
+        let state = chain.map_or("ok", |c| sv(c, "state"));
+        if state != "ok" {
+            return format!(r#"<h2 id="chain">Rule records</h2><p class="notice warn">{}: {}</p>"#, esc(state), esc(chain.map_or("", |c| sv_any(c, &["why", "path"]))));
+        }
         let det = chain.map_or("", |c| sv(c, "detail"));
-        let sub = if ver { "links re-hashed whole when the file changes; no key, so anyone who can write the file could rebuild it" } else { det };
-        let (win, nav) = row_window(chain_recs, query, "chain_page", "/signing", 10);
+        let sub = match chain.and_then(|c| c.get("verified").and_then(Value::as_bool)) { Some(true) => "links re-hashed whole when the file changes; no key, so anyone who can write the file could rebuild it", _ if !det.is_empty() => det, _ => "its links were not checked" };
+        // Only the fleet before this one wrote these records; nothing here adds to them.
+        let newest = chain.and_then(|c| c.get("newest")).filter(|v| !v.is_null()).map_or_else(|| "closed, its last date not read; ".into(), |v| format!("closed, the last was written {}; ", self.clock.say(Some(v))));
+        let (win, nav) = row_window(self.chain_recs, query, "chain_page", "/signing", RULES_SHOWN);
         let body: String = win.iter().map(|r| {
             let rid = r.get("chain_index").filter(|v| !v.is_null()).map_or_else(|| sv(r, "id").to_owned(), |v| format!("#{}", val_text(v)));
             let (rule, by, hash) = (sv_any(r, &["premise_id", "rule"]), sv_any(r, &["attest_by", "by", "actor"]), sv_any(r, &["rec_hash", "hash"]));
             let ctx = [sv(r, "root"), sv(r, "project")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
             let sh: String = hash.chars().take(12).collect();
-            format!(r#"<tr><td class="id">{}</td><td class="prose" title="{}"><span class="id">{}</span><p class="sub">{}</p></td><td class="id">{}</td><td class="seat" title="{}">{}</td><td class="id" title="{}"><code>{}</code></td></tr>"#, esc(&rid), esc(rule), esc(rule), esc(&ctx), esc(sv(r, "op")), esc(by), esc(by), esc(hash), esc(&sh))
+            format!(r#"<tr><td class="id">{}</td><td class="prose" title="{}"><span class="id">{}</span><p class="sub">{}</p></td><td class="id" data-l="Op">{}</td><td class="seat" title="{}" data-l="By">{}</td><td class="id" title="{}" data-l="Hash"><code>{}</code></td></tr>"#, esc(&rid), esc(rule), esc(rule), esc(&ctx), esc(sv(r, "op")), esc(by), esc(by), esc(hash), esc(&sh))
         }).collect();
-        let warn = if ver || det.is_empty() { String::new() } else { format!(r#"<p class="notice warn">{}</p>"#, esc(det)) };
-        parts.push_str(&format!(r#"<h2 id="chain">Rule records <small>{}</small></h2>{nav}{warn}<div class="scroll"><table class="chain cols"><tr><th>Record</th><th>Rule</th><th>Op</th><th>By</th><th>Hash</th></tr>{body}</table></div>"#, esc(sub)));
-    } else {
-        parts.push_str(&format!(r#"<h2 id="chain">Rule records</h2><p class="notice warn">{}: {}</p>"#, esc(cstate), esc(chain.map_or("", |c| sv_any(c, &["why", "path"])))));
-    }
-    parts.push_str(r#"<section id="part-receipts" class="part" data-part="receipts"><h2 id="native-records">Receipts fab kept <small>as fab answered them; this page checks nothing about them</small></h2><p class="sub" data-part-wait>Asking fab for them now; <a href="/signing?part=receipts#native-records">read them here</a> if they do not appear.</p></section>"#);
-
-    if let Some(ev) = events {
-        if sv(ev, "state") != "ok" {
-            parts.push_str(&format!(r#"<h2 id="activity">What happened on this machine</h2><p class="notice warn">{}: {}</p>"#, esc(sv(ev, "state")), esc(sv_any(ev, &["path", "why"]))));
-        } else {
-            let erows = ev.get("rows").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-            let (win, nav) = row_window(erows, query, "activity_page", "/signing", 10);
-            let now = now_f64();
-            let body: String = win.iter().map(|r| {
-                let when = r.get("ts").and_then(stamp_epoch).map_or_else(|| "?".into(), |at| format!("{} ago", ago_words((now - at) as i64)));
-                format!(r#"<tr><td>{}</td><td><b>{}</b><p class="sub"><code>{}</code></p></td><td>{}</td></tr>"#, esc(&when), esc(sv(r, "verb")), esc(sv(r, "target")), esc(sv(r, "summary")))
-            }).collect();
-            parts.push_str(&format!(r#"<h2 id="activity">What happened on this machine <small>newest first; not signed</small></h2>{nav}<div class="scroll"><table class="cols"><tr><th>When</th><th>What</th><th>Said</th></tr>{body}</table></div>"#));
-        }
-    } else {
-        parts.push_str(r#"<h2 id="activity">What happened on this machine <small>newest first; not signed</small></h2><p class="notice warn">UNKNOWN: host activity journal is not bound to this console.</p>"#);
+        format!(r#"<h2 id="chain">Rule records <small>{newest}{}</small></h2>{nav}<div class="scroll"><table class="chain cols"><tr><th>Record</th><th>Rule</th><th>Op</th><th>By</th><th>Hash</th></tr>{body}</table></div>"#, esc(sub))
     }
 
-    let age = page_age_s(data, snap).map_or_else(|| "reading behind this page".into(), |s| format!("read {} ago", ago_words(s)));
-    format!(
-        r#"<h1>Signing <small>what fleet&#39;s records show and what they do not; {age}</small></h1>{parts}{}"#,
-        same_cli(&["fleet notary SHA --json", "fleet notary status SEAT", "fleet notary digest SEAT", "fleet chat transport status", "fleet chat verify", "fleet premise-check ID", "fab records list"])
-    )
+    fn log(&self, query: &Map<String, Value>) -> String {
+        let receipts = r#"<section id="part-receipts" class="part" data-part="receipts"><h2 id="native-records">Receipts fab kept</h2><p class="sub" data-part-wait>Not read yet; <a href="/signing?part=receipts#native-records">ask for them here</a>.</p></section>"#;
+        let title = r#"<h2 id="activity">What happened on this machine <small>newest first; not signed</small></h2>"#;
+        let body = match self.events {
+            None => r#"<p class="notice warn">UNKNOWN: host activity journal is not bound to this console.</p>"#.to_owned(),
+            Some(ev) if sv(ev, "state") != "ok" => format!(r#"<p class="notice warn">{}: {}</p>"#, esc(sv(ev, "state")), esc(sv_any(ev, &["path", "why"]))),
+            Some(ev) => {
+                let (win, nav) = row_window(rows_of(Some(ev)), query, "activity_page", "/signing", LOG_SHOWN);
+                let body: String = win.iter().map(|r| format!(r#"<tr><td>{}</td><td><b>{}</b><p class="sub"><code>{}</code></p></td><td>{}</td></tr>"#, self.clock.say(r.get("ts")), esc(sv(r, "verb")), esc(sv(r, "target")), esc(sv(r, "summary")))).collect();
+                format!(r#"{nav}<div class="scroll"><table class="cols"><tr><th>When</th><th>What</th><th>Said</th></tr>{body}</table></div>"#)
+            }
+        };
+        format!("{title}{body}{receipts}")
+    }
+}
+
+/// The record `?land=` or `?entry=` names; None without either.
+fn asked_record(data: &PageData, snap: Option<&Value>, lands: Option<&Value>, query: &Map<String, Value>) -> Option<Value> {
+    let (kind, id) = match (qv(query, "land"), qv(query, "entry")) { ("", "") => return None, ("", entry) => ("entry", entry), (land, _) => ("land", land) };
+    let named = |state: &str, why: &str| Some(serde_json::json!({"kind": kind, "id": id.chars().take(120).collect::<String>(), "state": state, "why": why}));
+    if kind == "land" && !is_hex40(id) { return named("invalid", "a land is named by its forty-character sha"); }
+    if kind == "entry" && !id.rsplit_once(':').is_some_and(|(s, n)| is_seat_name(s) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) { return named("invalid", "an entry is named SEAT:NUMBER"); }
+    if let Some(bound) = signing_field(data, snap, "record").filter(|r| sv(r, "kind") == kind && sv(r, "id") == id) { return Some(bound.clone()); }
+    if kind == "entry" { return named("UNKNOWN", "fresh notary entry read is not bound to this console"); }
+    match rows_of(lands).iter().find(|r| sv(r, "sha") == id) { Some(r) => named(sv(r, "state"), sv(r, "why")), None => named("UNKNOWN", "it is not among the newest lands this page reads") }
+}
+
+/// The page's sections; the menu's table (crate::navplan) draws them as its one strip.
+pub(crate) const SIGNING_TABS: [(&str, &str); 7] = [("now", "Now"), ("agents", "Agents"), ("landed", "Landed"), ("proves", "What it shows"), ("keys", "Keys and chat"), ("rules", "Rules"), ("log", "Machine log")];
+
+/// The Signing page: the answer and the newest events on one screen, each kind of record behind its own tab, and a named
+/// record alone above them.
+fn draw_signing(data: &PageData, query: &Map<String, Value>, zone: &Zone, board: bool, hold_s: f64) -> String {
+    let raw_rows = rows_slice(data);
+    let snap = raw_rows.iter().find(|r| bopt(r, "signing_snapshot"));
+    let field = |key: &str| signing_field(data, snap, key);
+    let flat: Vec<Value> = raw_rows.iter().filter(|r| !bopt(r, "signing_snapshot")).cloned().collect();
+    let chain = field("chain");
+    let page = Signing {
+        lands: field("lands"), seats: field("seats"), transport: field("transport"), identity: field("identity"), chain, events: field("events"), chat: field("chat"),
+        chain_recs: chain.and_then(|c| c.get("records")).and_then(Value::as_array).map_or(&flat[..], Vec::as_slice),
+        clock: Clock { now: now_f64(), zone },
+        hold_s,
+    };
+    let asked = asked_record(data, snap, page.lands, query);
+    let altered = page.altered(asked.as_ref());
+    let red: String = altered.iter().map(|l| look_feed::verdict(look_feed::Mood::Bad, l)).collect();
+    if let Some(rec) = asked { return format!("{red}{}{}", draw_signing_record(&rec), crate::navplan::held_strip("signing", "", board)); }
+    let tab = look::tab_on(&SIGNING_TABS, query);
+    let body = match tab {
+        "agents" => draw_signing_agents(page.seats, &page.clock),
+        "landed" => draw_signing_lands(page.lands, query, &page.clock),
+        "proves" => page.proves(),
+        "keys" => page.keys(),
+        "rules" => page.rules(query),
+        "log" => page.log(query),
+        _ => page.now(!altered.is_empty(), data.facts.get("read_at").filter(|v| !v.is_null())),
+    };
+    format!("{}{red}{}", crate::navplan::held_strip("signing", tab, board), look::sheet(tab, &body))
+}
+
+/// The page as crate::http asks for it, in the reader's zone; `hold_s` is how old a held reading may be and still be the
+/// current one.
+pub(crate) fn draw_signing_page(data: &PageData, query: &Map<String, Value>, zone: &Zone, board: bool, hold_s: f64) -> String {
+    let body = if data.state == "unknown" {
+        let why = data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("source unreadable");
+        format!(r#"{}<p class="notice warn"><span class="pill warn">UNKNOWN</span> {}</p>"#, crate::navplan::held_strip("signing", if qv(query, "land").is_empty() && qv(query, "entry").is_empty() { look::tab_on(&SIGNING_TABS, query) } else { "" }, board), esc(why))
+    } else { draw_signing(data, query, zone, board, hold_s) };
+    format!(r#"<section class="panel" data-view="signing">{body}</section>"#)
+}
+
+/// `?part=receipts`: what the Machine log tab puts in the place of its holder.
+pub(crate) fn receipts_part(data: &PageData) -> String {
+    let said = data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("no reason was given");
+    format!(r#"<h2 id="native-records">Receipts fab kept</h2><p>{}</p>"#, esc(said))
 }
 
 // -- 4. slice ---------------------------------------------------------------------------------
@@ -916,24 +1390,59 @@ fn draw_slice(data: &PageData) -> String {
 #[derive(Default)]
 struct SeatAgg { turns: u64, last_s: Option<i64>, fired: u64, held: u64, matched: u64, not_matched: u64 }
 #[derive(Default)]
-struct NoteAgg { fired: u64, seats: BTreeSet<String>, budget: u64, cap: u64, cooled: u64, matched: u64, not_matched: u64, checked: bool }
+struct NoteAgg<'a> { fired: u64, seats: BTreeSet<&'a str>, budget: u64, cap: u64, cooled: u64, matched: u64, not_matched: u64, checked: bool }
 
 fn ids_html(names: &[String], more: u64) -> String {
     if names.is_empty() { return "-".into(); }
     let j = names.iter().map(|n| format!("<code>{}</code>", esc(n))).collect::<Vec<_>>().join(", ");
     if more > 0 { format!("{j} and {more} more") } else { j }
 }
+/// A turn's notes: their number, and their names behind it when there are more than two.
+fn notes_html(names: &[String], more: u64) -> String {
+    if names.len() < 3 { return ids_html(names, more); }
+    format!("<details><summary>{} notes</summary>{}</details>", names.len() as u64 + more, ids_html(names, more))
+}
 fn str_list(v: Option<&Value>) -> Vec<String> {
     match v { Some(Value::Array(a)) => a.iter().map(val_text).filter(|s| !s.is_empty()).collect(), Some(Value::String(s)) if !s.is_empty() => vec![s.clone()], _ => Vec::new() }
 }
+fn for_each_str_item<'a>(v: Option<&'a Value>, mut f: impl FnMut(std::borrow::Cow<'a, str>)) {
+    match v {
+        Some(Value::Array(a)) => {
+            for item in a {
+                match item {
+                    Value::String(s) if !s.is_empty() => f(std::borrow::Cow::Borrowed(s.as_str())),
+                    Value::String(_) | Value::Null => {}
+                    other => {
+                        let s = val_text(other);
+                        if !s.is_empty() { f(std::borrow::Cow::Owned(s)); }
+                    }
+                }
+            }
+        }
+        Some(Value::String(s)) if !s.is_empty() => f(std::borrow::Cow::Borrowed(s.as_str())),
+        _ => {}
+    }
+}
 
 fn draw_whispers(data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
-    let explicit_h = !qv(query, "hours").is_empty();
-    let hours: i64 = qv(query, "hours").parse::<i64>().unwrap_or(24).clamp(1, 720);
+    // The window is the one the address asks for; the held read's own `hours` (the seat's setting) stands in when the
+    // address names none — never a hard 24. An explicit `hours` must win over the held read's: a shorter window is
+    // drawn from the one held read and filtered here, so `facts.hours` can name a wider window than the ask.
+    let hours_q = qv(query, "hours");
+    let has_hours_q = !hours_q.is_empty();
+    let hours: i64 = hours_q.parse::<i64>().ok()
+        .or_else(|| data.facts.get("hours").and_then(Value::as_i64))
+        .unwrap_or(24).clamp(1, 720);
     let sel_seat = qv(query, "seat");
     let sort_key = NOTE_COLUMNS.iter().find_map(|&(k, _)| (k == qv(query, "sort")).then_some(k)).unwrap_or("fired");
-    let link = |seat: &str, h: i64, sort: &str| -> String {
+    let turns_shown = data.facts.get("turns_shown").and_then(Value::as_u64).unwrap_or(40).clamp(1, 1_000) as usize;
+    let on = look::tab_on(&WHISPERS_TABS, query);
+    let keep = kept_query(query, &["seats_page", "notes_page", "turns_page"]);
+    let strip = navplan::experimental_strip("whispers", "/whispers", navplan::Here { route: "/whispers", on: Some(on), keep: &keep });
+    // `tab` rides first so a sort or filter link lands on the section that owns it.
+    let link = |seat: &str, h: i64, sort: &str, tab: &str| -> String {
         let mut p = Vec::new();
+        if !tab.is_empty() { p.push(format!("tab={tab}")); }
         if !seat.is_empty() { p.push(format!("seat={}", qenc(seat))); }
         p.push(format!("hours={h}"));
         if !sort.is_empty() { p.push(format!("sort={}", qenc(sort))); }
@@ -941,207 +1450,181 @@ fn draw_whispers(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     };
 
     let now = now_f64();
-    let (mut all_seats, mut seat_agg, mut note_agg, mut checked_notes) = (BTreeSet::new(), BTreeMap::<String, SeatAgg>::new(), BTreeMap::<String, NoteAgg>::new(), BTreeSet::new());
-    struct TurnRow { ago_s: Option<i64>, seat: String, turn: String, arrival: String, fired: Vec<String>, withheld: BTreeMap<String, (Vec<String>, u64)> }
-    let mut turns = Vec::new();
+    let max_age_s = hours * 3600;
+    let need_ago = has_hours_q || matches!(on, "agents" | "turns");
+    let (mut all_seats, mut seat_agg, mut note_agg, mut checked_notes) = (
+        BTreeSet::<&str>::new(),
+        BTreeMap::<&str, SeatAgg>::new(),
+        BTreeMap::<std::borrow::Cow<'_, str>, NoteAgg<'_>>::new(),
+        BTreeSet::<std::borrow::Cow<'_, str>>::new(),
+    );
+    let (mut n_given, mut n_none, mut n_held, mut n_checked, mut n_followed) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut turn_count = 0usize;
+    let mut turn_idx: Vec<(Option<i64>, &Value)> = Vec::new();
 
     for row in rows_slice(data) {
         let sname = match sv(row, "seat") { "" => "?", s => s };
-        let ago_s = row.get("ago_s").and_then(Value::as_f64).map(|x| x.max(0.0) as i64)
-            .or_else(|| row.get("t").or_else(|| row.get("ts")).or_else(|| row.get("when")).and_then(stamp_epoch).map(|ep| (now - ep).max(0.0) as i64));
-        if explicit_h && ago_s.is_some_and(|a| a > hours * 3600) { continue; }
-        all_seats.insert(sname.to_owned());
+        let ago_s = if need_ago {
+            row.get("ago_s").and_then(Value::as_f64).map(|x| x.max(0.0) as i64)
+                .or_else(|| row.get("t").or_else(|| row.get("ts")).or_else(|| row.get("when")).and_then(stamp_epoch).map(|ep| (now - ep).max(0.0) as i64))
+        } else {
+            None
+        };
+        if has_hours_q && ago_s.is_some_and(|a| a > max_age_s) { continue; }
+        all_seats.insert(sname);
         if !sel_seat.is_empty() && sname != sel_seat { continue; }
 
-        let fired_disp = str_list(row.get("fired"));
+        let fired_val = row.get("fired");
         let note_id = sv_any(row, &["note", "id"]);
-        let fired_notes = if !note_id.is_empty() && row.get("fired").is_some_and(Value::is_string) { vec![note_id.to_owned()] }
-            else if !fired_disp.is_empty() { fired_disp.clone() } else if !note_id.is_empty() { vec![note_id.to_owned()] } else { Vec::new() };
-        let (mut withheld, mut held_tot) = (BTreeMap::new(), 0u64);
-        for &why in HELD_KINDS {
-            let names = str_list(row.get("withheld").and_then(|w| w.get(why)));
-            let nt = row.get("n").and_then(|n| n.get(why)).and_then(Value::as_u64).unwrap_or(names.len() as u64);
-            held_tot += nt;
-            for name in &names {
-                let e = note_agg.entry(name.clone()).or_default();
-                match why { "budget" => e.budget += 1, "cap" => e.cap += 1, "cooled" => e.cooled += 1, _ => {} }
+        let mut fired_count = 0u64;
+        if !note_id.is_empty() && fired_val.is_some_and(Value::is_string) {
+            let e = note_agg.entry(std::borrow::Cow::Borrowed(note_id)).or_default();
+            e.fired += 1;
+            e.seats.insert(sname);
+            fired_count = 1;
+        } else {
+            for_each_str_item(fired_val, |name| {
+                let e = note_agg.entry(name).or_default();
+                e.fired += 1;
+                e.seats.insert(sname);
+                fired_count += 1;
+            });
+            if fired_count == 0 && !note_id.is_empty() {
+                let e = note_agg.entry(std::borrow::Cow::Borrowed(note_id)).or_default();
+                e.fired += 1;
+                e.seats.insert(sname);
+                fired_count = 1;
             }
-            if !names.is_empty() { withheld.insert(why.to_owned(), (names.clone(), nt.saturating_sub(names.len() as u64))); }
         }
-        for name in str_list(row.get("checked")) { checked_notes.insert(name); }
-        let (matched, not_matched) = (str_list(row.get("matched")), str_list(row.get("not_matched")));
-        for name in &fired_notes { let e = note_agg.entry(name.clone()).or_default(); e.fired += 1; e.seats.insert(sname.to_owned()); }
-        for name in &matched { note_agg.entry(name.clone()).or_default().matched += 1; }
-        for name in &not_matched { note_agg.entry(name.clone()).or_default().not_matched += 1; }
+        let mut held_tot = 0u64;
+        let withheld_obj = row.get("withheld");
+        let n_obj = row.get("n");
+        for &why in HELD_KINDS {
+            let mut names_len = 0u64;
+            for_each_str_item(withheld_obj.and_then(|w| w.get(why)), |name| {
+                names_len += 1;
+                let e = note_agg.entry(name).or_default();
+                match why { "budget" => e.budget += 1, "cap" => e.cap += 1, "cooled" => e.cooled += 1, _ => {} }
+            });
+            let nt = n_obj.and_then(|n| n.get(why)).and_then(Value::as_u64).unwrap_or(names_len);
+            held_tot += nt;
+        }
+        for_each_str_item(row.get("checked"), |name| { checked_notes.insert(name); });
+        let (mut matched_len, mut not_matched_len) = (0u64, 0u64);
+        for_each_str_item(row.get("matched"), |name| {
+            note_agg.entry(name).or_default().matched += 1;
+            matched_len += 1;
+        });
+        for_each_str_item(row.get("not_matched"), |name| {
+            note_agg.entry(name).or_default().not_matched += 1;
+            not_matched_len += 1;
+        });
 
-        let s = seat_agg.entry(sname.to_owned()).or_default();
+        if fired_count == 0 {
+            if u64_val(row, &["in_context"]).unwrap_or(0) == 0 { n_none += 1; }
+        } else { n_given += 1; }
+        n_held += held_tot;
+        n_checked += matched_len + not_matched_len;
+        n_followed += matched_len;
+
+        let s = seat_agg.entry(sname).or_default();
         s.turns += 1;
         if let Some(a) = ago_s { s.last_s = Some(s.last_s.map_or(a, |p| p.min(a))); }
-        s.fired += fired_notes.len() as u64; s.held += held_tot; s.matched += matched.len() as u64; s.not_matched += not_matched.len() as u64;
-        turns.push(TurnRow {
-            ago_s, seat: sname.to_owned(), turn: row.get("turn").filter(|v| !v.is_null()).map_or_else(|| "-".into(), val_text),
-            arrival: match sv_any(row, &["arrival", "woken_by"]) { "" => "-".into(), a => a.to_owned() },
-            fired: if fired_disp.is_empty() { fired_notes } else { fired_disp }, withheld,
-        });
+        s.fired += fired_count; s.held += held_tot; s.matched += matched_len; s.not_matched += not_matched_len;
+        turn_count += 1;
+        if on == "turns" {
+            turn_idx.push((ago_s, row));
+        }
     }
     for (name, agg) in &mut note_agg { agg.checked = checked_notes.contains(name); }
-    turns.sort_by_key(|t| t.ago_s.unwrap_or(i64::MAX));
 
-    let mut chips = format!(r#"<a class="pill{}" href="{}">all seats</a>"#, if sel_seat.is_empty() { " ok" } else { "" }, esc(&link("", hours, sort_key)));
-    for s in &all_seats { chips.push_str(&format!(r#"<a class="pill{}" href="{}">{}</a>"#, if sel_seat == s { " ok" } else { "" }, esc(&link(s, hours, sort_key)), esc(s))); }
+    // The seat picker is one select, most-seen first is not promised: the roster order the read gave.
     let age = ago_words(page_age_s(data, None).unwrap_or(0));
-    let head = format!(r#"<h1>Whispers <small>which notes reached each seat in the last {hours} h, and which were held back; read {age} ago</small></h1><form class="find"><input type="hidden" name="seat" value="{}"><input name="hours" value="{hours}" aria-label="Hours to count"> hours</form><div class="chips">{chips}</div>"#, esc(sel_seat));
+    let mut seat_opts = String::from(r#"<option value="">all seats</option>"#);
+    for &s in &all_seats {
+        let _ = write!(seat_opts, r#"<option value="{}"{}>{}</option>"#, esc(&qenc(s)), if sel_seat == s { " selected" } else { "" }, esc(s));
+    }
+    let tab_field = if on == "now" { String::new() } else { format!(r#"<input type="hidden" name="tab" value="{}">"#, esc(on)) };
+    let controls = format!(
+        r#"<form class="find" method="get" action="/whispers">{tab_field}<select name="seat" aria-label="Seat">{seat_opts}</select> <input name="hours" value="{hours}" aria-label="Hours to count"> hours <button type="submit">Show</button></form>"#
+    );
     if seat_agg.is_empty() {
-        return format!(r#"{head}<p class="notice">No turns recorded in this window. The record is written by fleetd at each prompt; nothing is printed into any seat.</p>"#);
+        let why = if sel_seat.is_empty() { "No turns recorded in this window." } else { "No turns recorded for this seat in this window." };
+        let notice = format!(r#"<p class="notice">{why} The record is written by fleetd at each prompt; nothing is printed into any seat.</p>"#);
+        return format!("{strip}<p class=\"meta\">read {age} ago</p>{controls}{}", look::sheet(on, &notice));
     }
 
-    let seats_rows: String = seat_agg.iter().map(|(k, s)| format!("<tr><td>{}</td><td>{}</td><td>{} ago</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", esc(k), s.turns, s.last_s.map_or_else(|| "-".into(), ago_words), s.fired, s.held, s.matched, s.not_matched)).collect();
-    let seats_h = format!(r#"<h2>Seats</h2><div class="scroll"><table class="cols"><tr><th>Seat</th><th>Turns</th><th>Last turn</th><th>Notes fired</th><th>Notes held back</th><th>Followed</th><th>Not followed</th></tr>{seats_rows}</table></div>"#);
+    // A count of answers is a number only where something was checked: 0 followed of 0 checks says nothing.
+    let checked = |yes: u64, no: u64, n: u64| if yes + no == 0 { "not checked".to_owned() } else { n.to_string() };
 
-    let mut ranked: Vec<(&String, &NoteAgg, u64)> = note_agg.iter().map(|(n, a)| (n, a, a.fired.saturating_sub(a.matched + a.not_matched))).collect();
-    ranked.sort_by(|a, b| if sort_key == "note" { a.0.cmp(b.0) } else {
-        let m = |x: &(&String, &NoteAgg, u64)| match sort_key { "seats" => x.1.seats.len() as u64, "budget" => x.1.budget, "cap" => x.1.cap, "cooled" => x.1.cooled, "matched" => x.1.matched, "not_matched" => x.1.not_matched, "unknown" => x.2, _ => x.1.fired };
-        m(b).cmp(&m(a)).then_with(|| a.0.cmp(b.0))
-    });
-    let cols_h: String = NOTE_COLUMNS.iter().map(|&(k, t)| format!(r#"<th><a href="{}">{}{}</a></th>"#, esc(&link(sel_seat, hours, k)), esc(t), if sort_key == k { " &#9662;" } else { "" })).collect();
-    let notes_rows: String = ranked.iter().map(|(n, a, unk)| {
-        let chk = if a.checked { "" } else { r#" <span class="sub">no check</span>"# };
-        let act = door.map_or_else(String::new, |d| format!(r#" <a href="{}">act on it</a>"#, esc(&format!("{d}forms?inject={}", qenc(n)))));
-        format!("<tr><td><code>{}</code>{chk}{act}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{unk}</td></tr>", esc(n), a.fired, a.seats.len(), a.budget, a.cap, a.cooled, a.matched, a.not_matched)
-    }).collect();
-    let notes_h = format!(r#"<h2>Notes <small>{}, click a heading to sort</small></h2><div class="scroll"><table class="cols"><tr>{cols_h}</tr>{notes_rows}</table></div>"#, ranked.len());
-
-    let shown_t = &turns[..turns.len().min(50)];
-    let turns_rows: String = shown_t.iter().map(|t| {
-        let when = t.ago_s.map_or_else(|| "-".into(), |a| format!("{} ago", ago_words(a)));
-        let held_p: Vec<String> = HELD_KINDS.iter().filter_map(|&w| t.withheld.get(w).map(|(ns, m)| format!("{w}: {}", ids_html(ns, *m)))).collect();
-        format!("<tr><td>{when}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", esc(&t.seat), esc(&t.turn), esc(&t.arrival), ids_html(&t.fired, 0), if held_p.is_empty() { "-".into() } else { held_p.join("<br>") })
-    }).collect();
-    let turns_h = format!(r#"<h2>Newest turns <small>{} of {} in the window</small></h2><div class="scroll"><table class="cols"><tr><th>When</th><th>Seat</th><th>Turn</th><th>Woken by</th><th>Fired</th><th>Held back</th></tr>{turns_rows}</table></div>"#, shown_t.len(), turns.len());
-    format!(r#"{head}{seats_h}{notes_h}{turns_h}<p class="sub">Held back: <b>budget</b> means the turn already carried its most notes; <b>cap</b> means a lane&#39;s count or the turn&#39;s size limit was reached; <b>cooled</b> means the seat heard it a few turns ago. Followed: the seat&#39;s next few tool calls did what the note says. Only {} notes have a check so far (setting <code>inject.fire_checks</code>); every other fire reads unknown. Basic: this is the first version, built to tune when each note fires.</p><p class="same cli">Same facts: <code>?format=json</code> on this page. No CLI verb prints them yet.</p>"#, checked_notes.len())
-}
-
-// -- 6. work ----------------------------------------------------------------------------------
-
-fn task_stage(r: &Value) -> &'static str {
-    let raw = r.get("stage").and_then(|s| s.as_str().or_else(|| s.as_array().and_then(|a| a.first()).and_then(Value::as_str))).unwrap_or("");
-    match if raw.is_empty() { sv_any(r, &["state", "status"]) } else { raw } {
-        "building" | "in_progress" | "active" | "claimed" | "wip" => "building",
-        "review" | "in_review" | "pr" | "proposed" => "review",
-        "landed" | "merged" | "checking" => "landed",
-        _ => "todo",
-    }
-}
-fn task_prio(r: &Value) -> u64 { sv(r, "priority").strip_prefix('P').and_then(|s| s.parse().ok()).unwrap_or(9) }
-
-fn draw_work(data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
-    let doc = data.facts.get("document").and_then(Value::as_object).unwrap_or(&data.facts);
-    let doc_str = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("");
-    let doc_st = doc_str("state");
-    if !doc_st.is_empty() && doc_st != "ok" {
-        return format!(r#"<h1>Work</h1><p class="notice warn">{}: {}</p>{}"#, esc(doc_st), esc(doc_str("why")), same_cli(&["fab task list --all-projects"]));
-    }
-    let (q, wanted_label, lineage_on) = (qv(query, "q"), qv(query, "label"), qv(query, "lineage") == "1");
-    let needle = q.to_ascii_lowercase();
-    let raw_tasks = doc_array(data, &["tasks", "rows"]);
-    let has_native = raw_tasks.iter().any(|r| sv_any(r, &["id", "task"]).starts_with("task/") && sv(r, "project") == "fleet");
-    let matches_f = |r: &Value| -> bool {
-        (wanted_label.is_empty() || r.get("labels").and_then(Value::as_array).is_some_and(|a| a.iter().any(|l| l.as_str() == Some(wanted_label))))
-            && (needle.is_empty() || sv_any(r, &["title", "what"]).to_ascii_lowercase().contains(&needle) || sv_any(r, &["id", "task"]).to_ascii_lowercase().contains(&needle))
-    };
-    let (mut current, mut exceptions) = (Vec::new(), Vec::new());
-    let mut lineage: Vec<&Value> = doc.get("lineage").and_then(Value::as_array).map_or(&[][..], Vec::as_slice).iter().filter(|r| matches_f(r)).collect();
-    for r in raw_tasks.iter().filter(|r| matches_f(r)) {
-        let id = sv_any(r, &["id", "task"]);
-        let is_lin = bopt(r, "lineage") || bopt(r, "retired")
-            || !sv(r, "verdict").is_empty() || !sv(r, "successor").is_empty() || (has_native && !(id.starts_with("task/") && matches!(sv(r, "project"), "" | "fleet")));
-        if is_lin { lineage.push(r); } else if sv(r, "priority") == "P3" { exceptions.push(r); } else { current.push(r); }
-    }
-
-    let shown = if lineage_on { &lineage } else { &current };
-    let buckets: Vec<(&str, &str, Vec<&Value>)> = STAGES.iter().map(|&(k, l)| {
-        let mut ms: Vec<&Value> = shown.iter().copied().filter(|r| task_stage(r) == k).collect();
-        ms.sort_by(|a, b| task_prio(a).cmp(&task_prio(b)).then_with(|| {
-            let ta = a.get("updated_at").or_else(|| a.get("last_updated")).and_then(stamp_epoch).unwrap_or(0.0);
-            let tb = b.get("updated_at").or_else(|| b.get("last_updated")).and_then(stamp_epoch).unwrap_or(0.0);
-            tb.total_cmp(&ta)
-        }));
-        (k, l, ms)
-    }).collect();
-    let tiles: String = buckets.iter().map(|(k, l, ms)| {
-        let cls = if *k == "review" && !ms.is_empty() { "tile warn" } else { "tile" };
-        format!(r##"<a class="{cls}" href="#{k}" data-home-key="{}"><span class="lab">{}</span><span class="big">{}</span><span class="sub">open tasks</span></a>"##, esc(l), esc(l), ms.len())
-    }).collect();
-    let wh = if wanted_label.is_empty() { "/work".into() } else { format!("/work?label={}", qenc(wanted_label)) };
-    let lh = if wanted_label.is_empty() { "?lineage=1".into() } else { format!("?lineage=1&label={}", qenc(wanted_label)) };
-    let chips = format!(r#"<a class="pill{}" href="{}">current ledger {}</a><a class="pill{}" href="{}">Lineage (read-only) {}</a>"#, if lineage_on { "" } else { " ok" }, esc(&wh), current.len(), if lineage_on { " ok" } else { "" }, esc(&lh), lineage.len());
-
-    let now = now_f64();
-    let label_pill = |lbl: &str, open: u64, oldest_s: Option<i64>| {
-        let cls = if lbl == wanted_label { " ok" } else if open > 0 { " warn" } else { "" };
-        let tail = oldest_s.map_or_else(String::new, |o| format!(", oldest {}", ago_words(o)));
-        format!(r#"<a class="pill{cls}" href="?label={}">{} {open} open{tail}</a>"#, esc(&qenc(lbl)), esc(lbl))
-    };
-    let label_pills: String = if let Some(arr) = doc.get("labels").and_then(Value::as_array) {
-        arr.iter().map(|row| label_pill(sv(row, "label"), u64_val(row, &["open"]).unwrap_or(0), row.get("oldest_s").and_then(Value::as_f64).map(|x| x as i64))).collect()
-    } else {
-        let mut by_l: BTreeMap<String, (u64, Option<i64>)> = BTreeMap::new();
-        for r in &current {
-            let age_o = r.get("ts").and_then(stamp_epoch).map(|ep| (now - ep).max(0.0) as i64);
-            for l in arr_field(r, "labels").iter().filter_map(Value::as_str) {
-                let e = by_l.entry(l.to_owned()).or_insert((0, None));
-                e.0 += 1;
-                if let Some(a) = age_o { e.1 = Some(e.1.map_or(a, |p| p.max(a))); }
-            }
+    let body = match on {
+        "notes" => {
+            let mut ranked: Vec<(&str, &NoteAgg<'_>, u64)> = note_agg.iter().map(|(n, a)| (n.as_ref(), a, a.fired.saturating_sub(a.matched + a.not_matched))).collect();
+            ranked.sort_by(|a, b| if sort_key == "note" { a.0.cmp(b.0) } else {
+                let m = |x: &(&str, &NoteAgg<'_>, u64)| match sort_key { "seats" => x.1.seats.len() as u64, "budget" => x.1.budget, "cap" => x.1.cap, "cooled" => x.1.cooled, "matched" => x.1.matched, "not_matched" => x.1.not_matched, "unknown" => x.2, _ => x.1.fired };
+                m(b).cmp(&m(a)).then_with(|| a.0.cmp(b.0))
+            });
+            let cols_h: String = NOTE_COLUMNS.iter().map(|&(k, t)| format!(r#"<th><a href="{}">{}{}</a></th>"#, esc(&link(sel_seat, hours, k, "notes")), esc(t), if sort_key == k { " &#9662;" } else { "" })).collect();
+            let (note_page, notes_nav) = row_window(&ranked, query, "notes_page", "/whispers", 10);
+            let notes_rows: String = note_page.iter().map(|(n, a, unk)| {
+                let chk = if a.checked { "" } else { r#" <span class="sub">no check</span>"# };
+                let act = door.map_or_else(String::new, |_| format!(r#" <a href="{}">change it</a>"#, esc(&crate::owner_forms::href("inject", n))));
+                format!("<tr><td><code>{}</code>{chk}{act}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{unk}</td></tr>", esc(n), a.fired, a.seats.len(), a.budget, a.cap, a.cooled, checked(a.matched, a.not_matched, a.matched), checked(a.matched, a.not_matched, a.not_matched))
+            }).collect();
+            format!(r#"<h2>Notes <small>{}, click a heading to sort</small></h2><div class="scroll"><table class="cols"><tr>{cols_h}</tr>{notes_rows}</table></div>{notes_nav}"#, ranked.len())
         }
-        by_l.into_iter().map(|(lbl, (open, old))| label_pill(&lbl, open, old)).collect()
+        "agents" => {
+            let seat_list: Vec<_> = seat_agg.iter().collect();
+            let (seat_page, seats_nav) = row_window(&seat_list, query, "seats_page", "/whispers", 10);
+            let seats_rows: String = seat_page.iter().map(|(&k, s)| format!("<tr><td>{}</td><td>{}</td><td>{} ago</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", esc(k), s.turns, s.last_s.map_or_else(|| "-".into(), ago_words), s.fired, s.held, checked(s.matched, s.not_matched, s.matched), checked(s.matched, s.not_matched, s.not_matched))).collect();
+            format!(r#"<h2>Agents <small>each seat's share of the window</small></h2><div class="scroll"><table class="cols"><tr><th>Seat</th><th>Turns</th><th>Last turn</th><th>Notes fired</th><th>Notes held back</th><th>Followed</th><th>Not followed</th></tr>{seats_rows}</table></div>{seats_nav}"#)
+        }
+        "turns" => {
+            turn_idx.sort_by_key(|&(ago_s, _)| ago_s.unwrap_or(i64::MAX));
+            let (shown_t, turns_nav) = row_window(&turn_idx, query, "turns_page", "/whispers", turns_shown);
+            let turns_rows: String = shown_t.iter().map(|&(ago_s, row)| {
+                let sname = match sv(row, "seat") { "" => "?", s => s };
+                let turn = row.get("turn").filter(|v| !v.is_null()).map_or_else(|| "-".into(), val_text);
+                let arrival = match sv_any(row, &["arrival", "woken_by"]) { "" => "-".into(), a => a.to_owned() };
+                let fired_disp = str_list(row.get("fired"));
+                let note_id = sv_any(row, &["note", "id"]);
+                let fired = if !fired_disp.is_empty() { fired_disp } else if !note_id.is_empty() { vec![note_id.to_owned()] } else { Vec::new() };
+                let held_p: Vec<String> = HELD_KINDS.iter().filter_map(|&w| {
+                    let names = str_list(row.get("withheld").and_then(|o| o.get(w)));
+                    if names.is_empty() { return None; }
+                    let nt = row.get("n").and_then(|n| n.get(w)).and_then(Value::as_u64).unwrap_or(names.len() as u64);
+                    Some(format!("{w}: {}", notes_html(&names, nt.saturating_sub(names.len() as u64))))
+                }).collect();
+                let when = ago_s.map_or_else(|| "-".into(), |a| format!("{} ago", ago_words(a)));
+                format!("<tr><td>{when}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", esc(sname), esc(&turn), esc(&arrival), notes_html(&fired, 0), if held_p.is_empty() { "-".into() } else { held_p.join("<br>") })
+            }).collect();
+            format!(r#"<h2>Newest turns <small>{} of {} in the window</small></h2><div class="scroll"><table class="cols"><tr><th>When</th><th>Seat</th><th>Turn</th><th>Woken by</th><th>Fired</th><th>Held back</th></tr>{turns_rows}</table></div>{turns_nav}"#, shown_t.len(), turn_count)
+        }
+        _ => {
+            let mut b = format!(
+                r#"<h2>Last {hours} h</h2><div class="scroll"><table class="cols"><tr><th>Turns</th><th>Given notes</th><th>None delivered, none in context</th><th>Held back</th><th>Checked</th><th>Followed</th><th>Not followed</th></tr><tr><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td></tr></table></div>"#,
+                turn_count, n_given, n_none, n_held, n_checked, n_followed, n_checked - n_followed
+            );
+            let top = |rows: &[(&str, &NoteAgg<'_>)], held: bool| -> String {
+                rows.iter().take(10).map(|(n, a)| {
+                    if held { format!("<li><code>{}</code> — {} held back (budget {}, cap {}, cooled {})</li>", esc(n), a.budget + a.cap + a.cooled, a.budget, a.cap, a.cooled) }
+                    else { format!("<li><code>{}</code> — {} sent to {} seats</li>", esc(n), a.fired, a.seats.len()) }
+                }).collect()
+            };
+            let mut sent: Vec<(&str, &NoteAgg<'_>)> = note_agg.iter().map(|(n, a)| (n.as_ref(), a)).collect();
+            sent.sort_by(|a, b| b.1.fired.cmp(&a.1.fired).then_with(|| a.0.cmp(b.0)));
+            let mut heldback: Vec<(&str, &NoteAgg<'_>)> = note_agg.iter().map(|(n, a)| (n.as_ref(), a)).collect();
+            heldback.sort_by(|a, b| (b.1.budget + b.1.cap + b.1.cooled).cmp(&(a.1.budget + a.1.cap + a.1.cooled)).then_with(|| a.0.cmp(b.0)));
+            let _ = write!(b, "<h2>Most sent <small>top 10 of {} notes fired</small></h2><ul class=\"lines\">{}</ul>", note_agg.len(), top(&sent, false));
+            let _ = write!(b, "<h2>Most held back <small>top 10</small></h2><ul class=\"lines\">{}</ul>", top(&heldback, true));
+            b
+        }
     };
-    let labels_h = if label_pills.is_empty() { String::new() } else { format!(r#"<div class="chips">{label_pills}</div>"#) };
-    let form = format!(r#"<form class="find"><input type="hidden" name="lineage" value="{}"><input type="hidden" name="label" value="{}"><input name="q" value="{}" placeholder="Find a task" aria-label="Find a task"></form>"#, if lineage_on { "1" } else { "" }, esc(wanted_label), esc(q));
-
-    let mut parts = String::new();
-    // Tasks that name no project need no column of dashes.
-    let by_project = buckets.iter().any(|(_, _, ms)| ms.iter().any(|r| !sv(r, "project").is_empty()));
-    for (k, l, ms) in &buckets {
-        if ms.is_empty() { continue; }
-        let cap = &ms[..ms.len().min(WORK_ROWS_SHOWN)];
-        let (head, body) = if lineage_on {
-            ("<tr><th>Task</th><th>What</th><th>Project</th><th>Verdict</th><th>Successor</th></tr>", cap.iter().map(|r| {
-                let (id, proj, verd, succ) = (sv_any(r, &["id", "task"]), match sv(r, "project") { "" => "-", p => p }, match sv(r, "verdict") { "" => "no verdict", v => v }, sv(r, "successor"));
-                format!(r#"<tr><td class="id" title="{}"><code>{}</code></td><td class="prose">{}</td><td class="project" title="{}">{}</td><td class="prose">{}</td><td class="id" title="{}">{}</td></tr>"#, esc(id), esc(id), esc(sv_any(r, &["title", "what"])), esc(proj), esc(proj), esc(verd), esc(succ), esc(succ))
-            }).collect::<String>())
-        } else {
-            (if by_project { "<tr><th>Task</th><th>What</th><th>Who</th><th>Project</th></tr>" } else { "<tr><th>Task</th><th>What</th><th>Who</th></tr>" }, cap.iter().map(|r| {
-                let (id, who, proj) = (sv_any(r, &["id", "task"]), sv_any(r, &["owner", "who", "seat"]), match sv(r, "project") { "" => "-", p => p });
-                let mut lnk = String::new();
-                if let Some(d) = door.filter(|_| !id.is_empty()) {
-                    lnk.push_str(&format!(r#" <a href="{}">read or comment</a>"#, esc(&format!("{d}forms?task={}", qenc(id)))));
-                    if !who.is_empty() { lnk.push_str(&format!(r#" <a href="{}">force move</a>"#, esc(&format!("{d}forms?force={}", qenc(id))))); }
-                }
-                let wd = if who.is_empty() { "nobody yet" } else { who };
-                format!(r#"<tr><td class="id" title="{}"><code>{}</code><p class="sub">{}{lnk}</p></td><td class="prose">{}</td><td class="seat" title="{}">{}</td>{}</tr>"#, esc(id), esc(id), esc(sv(r, "priority")), esc(sv_any(r, &["title", "what"])), esc(wd), esc(wd),
-                    if by_project { format!(r#"<td class="project" title="{}">{}</td>"#, esc(proj), esc(proj)) } else { String::new() })
-            }).collect::<String>())
-        };
-        let more = if ms.len() > cap.len() { format!(r#"<p class="sub">{} more: pick a project or search.</p>"#, ms.len() - cap.len()) } else { String::new() };
-        parts.push_str(&format!(r#"<h2 id="{k}">{} <small>{}</small></h2><div class="scroll"><table class="cols">{head}{body}</table></div>{more}"#, esc(l), ms.len()));
-    }
-    if !lineage_on && !exceptions.is_empty() {
-        let exc: String = exceptions.iter().take(WORK_ROWS_SHOWN).map(|r| {
-            let (id, wd) = (sv_any(r, &["id", "task"]), match sv_any(r, &["owner", "who", "seat"]) { "" => "nobody yet", w => w });
-            format!(r#"<tr><td class="id" title="{}"><code>{}</code></td><td class="prose">{}</td><td class="seat" title="{}">{}</td></tr>"#, esc(id), esc(id), esc(sv_any(r, &["title", "what"])), esc(wd), esc(wd))
-        }).collect();
-        parts.push_str(&format!(r#"<h2 id="p3">P3 <small>{}, apart from the count</small></h2><div class="scroll"><table class="cols"><tr><th>Task</th><th>What</th><th>Who</th></tr>{exc}</table></div>"#, exceptions.len()));
-    }
-    let notes: String = doc.get("notes").and_then(Value::as_array).into_iter().flatten().map(|n| {
-        let s = val_text(n);
-        format!(r#"<p class="{}">{}</p>"#, if s.contains("UNKNOWN") { "notice warn" } else { "notice" }, esc(&s))
-    }).collect();
-    let headline = doc.get("gate").and_then(Value::as_u64).map_or_else(|| esc(match doc_str("gate_why") { "" => "the verdict record did not read", w => w }), |g| format!("{g} open on the gate"));
-    let age = ago_words(page_age_s(data, None).unwrap_or(0));
-    format!(
-        r#"<h1>Work <small>{headline}, read {age} ago</small></h1>{notes}<div class="tiles">{tiles}</div>{form}<div class="chips">{chips}</div>{labels_h}{}<p class="notice">Basic: the current fleet ledger, native task rows. P3 is listed apart from the count. Old ledgers are Lineage (read-only), with the verdict and the successor, and are not To do. The headline is the goal gate&#39;s ledger number. Closed tasks are not shown here yet; lanes are on <a href="/lanes">Lanes</a> and lands on <a href="/landed">Landed</a>.</p>{}"#,
-        if parts.is_empty() { r#"<p class="sub">No open tasks match.</p>"# } else { &parts },
-        same_cli(&["fab task list --all-projects", "fab task show ID"])
-    )
+    let unplaced = data.facts.get("checks_unplaced").and_then(Value::as_u64).filter(|n| *n > 0)
+        .map_or_else(String::new, |n| format!(" {n} more checks belong to turns older than this window."));
+    let checked_word = if checked_notes.len() == 1 { "1 note was checked".to_owned() } else { format!("{} notes were checked", checked_notes.len()) };
+    let footer = format!(
+        r#"<p class="sub">Held back: <b>budget</b> means the turn already carried its most notes; <b>cap</b> means a lane&#39;s count or the turn&#39;s size limit was reached; <b>cooled</b> means the seat heard it a few turns ago. Followed: the seat&#39;s next few tool calls did what the note says. {checked_word} in this window (setting <code>inject.fire_checks</code>); every other reads not checked.{unplaced}</p><p class="same cli">Same facts: <code>?format=json</code> on this page. No CLI verb prints them yet.</p>"#,
+    );
+    format!("{strip}<p class=\"meta\">read {age} ago</p>{controls}{}{footer}", look::sheet(on, &body))
 }

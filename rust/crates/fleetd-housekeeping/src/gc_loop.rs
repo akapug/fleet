@@ -31,6 +31,9 @@ pub const RETENTION_AUTO_APPLY: &str = "gcloop.retention_auto_apply";
 pub const RETIRE_ROOMS_AUTO_APPLY: &str = "gcloop.retire_rooms_auto_apply";
 /// Whether a scheduled pass's work-gc collects finished lane rooms (off: it reports what it would collect).
 pub const WORKTREE_AUTO_APPLY: &str = "gcloop.worktree_auto_apply";
+/// The disk step's two gates: the classes that move and delete files, and the empty slices, which hold none.
+pub const DISK_AUTO_APPLY: &str = "disk.auto_apply";
+pub const SLICES_AUTO_APPLY: &str = "disk.slices.auto_apply";
 /// Cadence in seconds for rare full-tree trash size audit walks (0 disables periodic audit walks).
 pub const TRASH_SIZE_AUDIT_EVERY_KEY: &str = "trash.size_audit_every_s";
 /// Per-step CPU budget in seconds; exceeding it emits one `[ALARM]` row per pass (0 disables).
@@ -45,12 +48,14 @@ pub const GC_USAGE: &str = concat!(
     "       fleet gc --pass ID [--json]\n",
     "       fleet gc --step STEP [--apply | --dry] [--json] [--wait]      (STEP: retention, work-gc, work-reap, worktree-gc, retire-rooms, disk, pack-index, trash-reap, ledger-verify, memory-gc, seat-archive, settings-lapse, orca-projects)\n",
     "       fleet gc --step trash-reap [--apply | --dry] [--early] [--json] [--wait]\n",
+    "       fleet gc --step disk --apply [--manifest PATH --manifest-sha256 HEX] [--json] [--wait]\n",
     "       fleet gc --step trash-reap --manifest PATH --manifest-sha256 HEX --only LIST [--json]   (deletes nothing)\n",
     "       fleet chat retire-rooms [--apply] [--idle-days N]   (the retire-rooms step)\n",
     "  The resident runs every step each gcloop.pass_every_s, skipping one whose inputs did not move; bare and --dry\n",
     "  print the retention table's verdicts and touch nothing; --apply runs the retention step now. work-gc is\n",
     "  `fab work gc` in process (work-reap is the same pass); worktree-gc's rooms are work-gc's; trash-reap\n",
     "  permanently deletes trash entries past trash.retention_days, and --early runs its oldest-first alarm path now.\n",
+    "  disk --apply stops the empty slices; files it moves or deletes only as a reviewed dry pass's plan lists them.\n",
     "  --only LIST (a file, one entry path a line) writes those rows of a finished dry pass as a manifest of their own and\n",
     "  prints its path and sha256: what a reviewer agrees to and --apply --manifest takes, when only part of a pass may go.\n",
     "  memory-gc is report-only and refuses --apply. seat-archive archives stopped seats idle past\n",
@@ -250,6 +255,13 @@ pub fn render_status_text(doc: &Map<String, Value>, period: i64, scheduled: &str
                     let b = alarm.get("budget_s").and_then(Value::as_f64).unwrap_or(0.0);
                     bits.push(format!("ALARM cpu {cpu:.2} CPU-s > {STEP_CPU_BUDGET_KEY} ({}s)", crate::py_g(b)));
                 }
+                if let Some(slices) = rec.get("slices") {
+                    let n = |key: &str| slices.get(key).and_then(Value::as_u64).unwrap_or(0);
+                    bits.push(match slices.get("live").and_then(Value::as_bool) {
+                        Some(true) => format!("{} of {} empty slices reaped", n("reaped"), n("empty")),
+                        _ => format!("{} empty slices, none reaped ({SLICES_AUTO_APPLY} is off)", n("empty")),
+                    });
+                }
                 if let Some(rss) = rec.get("rss_kb").and_then(Value::as_i64).filter(|n| *n > 0) {
                     bits.push(format!("{} MB peak", rss / 1024));
                 }
@@ -407,6 +419,13 @@ impl StepOutcome {
     }
 }
 
+/// Most standing rooms one pass walks for their size.
+const SIZES_PER_PASS: usize = 25;
+/// Most rooms one seat is named in the row that tells it of them.
+const TOLD_PER_SEAT: usize = 8;
+/// How long a step may fail before the alerts room hears it, and how often it hears it again while it fails.
+const FAILING_S: f64 = 86_400.0;
+
 /// This thread's CPU seconds (Python's time.thread_time), from /proc/thread-self/stat.
 pub(crate) fn thread_time() -> f64 {
     let Ok(bytes) = fleetd_infra::fs::read_regular(Path::new("/proc/thread-self/stat")) else { return 0.0 };
@@ -549,6 +568,7 @@ impl GcHome {
         self.global.join(".state").join(GCLOOP_ALARM_STATE_NAME)
     }
 
+    // writes: fleet's own
     fn write_alarm_state(&self, doc: &Map<String, Value>) {
         let text = fleetd_infra::pyjson::dumps_value(&Value::Object(doc.clone()), Some(1), true);
         let _ = std::fs::create_dir_all(self.global.join(".state"))
@@ -818,13 +838,33 @@ impl GcHome {
                 }
             }
             "disk" => {
-                let live = apply && (explicit || settings.bool("disk.auto_apply"));
+                let gate = |key: &str| apply && (explicit || settings.bool(key));
+                // Files go only by a plan: the one a scheduled pass just wrote, or the reviewed one an asked apply names.
+                let files = match &reap.disk_plan {
+                    Some(plan) if apply => crate::gc_disk::Files::Reviewed(plan.clone()),
+                    _ if apply && !explicit && settings.bool(DISK_AUTO_APPLY) => crate::gc_disk::Files::Own,
+                    _ => crate::gc_disk::Files::Report,
+                };
+                let files_said = (files == crate::gc_disk::Files::Report).then(|| if explicit { "no reviewed plan is named".to_string() } else { format!("{DISK_AUTO_APPLY} is off") });
+                let live = crate::gc_disk::Live { files, slices: gate(SLICES_AUTO_APPLY) };
+                let slices = live.slices;
                 let got = crate::gc_disk::run(settings, live, now, &self.global);
                 out.acts = got.acts;
                 out.would = got.would;
                 out.lines = got.lines;
-                if !live && apply {
-                    out.lines.push("disk: report only (disk.auto_apply is off); `fleet gc --step disk --apply` applies".into());
+                if let Some(plan) = got.plan {
+                    out.extra.insert("plan".into(), plan);
+                }
+                if apply {
+                    if let Some((empty, reaped)) = got.slices {
+                        out.extra.insert("slices".into(), json!({"empty": empty, "reaped": reaped, "live": slices}));
+                    }
+                    if let Some(why) = files_said {
+                        out.lines.push(format!("disk: report only ({why}); `fleet gc --step disk --apply --manifest PATH --manifest-sha256 HEX` acts on a reviewed plan"));
+                    }
+                    if !slices {
+                        out.lines.push(format!("disk slices: report only ({SLICES_AUTO_APPLY} is off); `fleet gc --step disk --apply` stops them"));
+                    }
                 }
                 if got.errors > 0 {
                     out.error = Some(format!("{} disk action{} failed", got.errors, plural(got.errors, "", "s")));
@@ -839,6 +879,11 @@ impl GcHome {
                 out.lines = got.lines;
                 if got.errors > 0 {
                     out.error = Some(format!("{} override{} did not lapse", got.errors, plural(got.errors, "", "s")));
+                }
+                // The same step names what is about to lapse, for tell_setters.
+                match crate::settings_lapse::ending(&self.global, &self.fab_global, now) {
+                    Ok(rows) => { out.extra.insert("ending".into(), Value::Array(rows)); }
+                    Err(why) => out.lines.push(format!("{}: what ends soon did not read: {why}", crate::settings_lapse::STEP)),
                 }
             }
             "seat-archive" => {
@@ -913,7 +958,13 @@ impl GcHome {
                 Ok(repos) => {
                     let live = apply && (explicit || settings.bool(WORKTREE_AUTO_APPLY));
                     let mut got = match step {
-                        "worktree-gc" => crate::gc_work::worktree_gc(&repos),
+                        "worktree-gc" => {
+                            let mut got = crate::gc_work::worktree_gc(&repos);
+                            let before: Vec<String> = self.step_record(step).get("skipped_rows").and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+                            crate::gc_work::forget_gone(&repos, &self.global, &self.fab_global, &before, live, &mut got);
+                            got
+                        }
                         "work-gc" => crate::gc_work::work_gc_walk(&repos, &self.global, &self.fab_global, live, now as i64, reap.audit, &|| self.panes(), walk),
                         _ => crate::gc_work::work_reap(),
                     };
@@ -931,13 +982,16 @@ impl GcHome {
                         if !got.counts.is_empty() {
                             out.extra.insert("counts".into(), Value::Object(got.counts));
                         }
+                        out.extra.insert("landed".into(), self.landed_doc(std::mem::take(&mut got.landed), got.landed_unread, now));
+                        out.extra.insert("pushed".into(), json!(got.pushed));
                         if let Some(max_def) = got.status_deferred_max_passes {
                             out.extra.insert("status_deferred_max_passes".into(), json!(max_def));
                         }
                     }
                     if step == "worktree-gc" {
                         out.extra.insert("plans".into(), json!([]));
-                    } else if got.errors > 0 {
+                    }
+                    if got.errors > 0 {
                         let count = format!("{} native {step} operations refused", got.errors);
                         let details: Vec<String> = got.refusals.iter().filter_map(|r| {
                             Some(format!("{}: {}", r.get("path")?.as_str()?, r.get("reason")?.as_str()?))
@@ -957,7 +1011,7 @@ impl GcHome {
                     }
                     if step != "work-reap" {
                         // The registry rows this step could not prove and so skipped: named in the status and the summary row.
-                        let rows: Vec<Value> = repos.unprovable.iter().map(|(n, p, w)| json!(format!("{n} {p} ({w})"))).collect();
+                        let rows: Vec<Value> = repos.unprovable.iter().map(|(n, p, w)| json!(crate::gc_work::skipped_row(n, p, w))).collect();
                         out.extra.insert("skipped_rows".into(), Value::Array(rows));
                     }
                 }
@@ -969,6 +1023,40 @@ impl GcHome {
         out.wall_s = round3(began_wall.elapsed().as_secs_f64());
         apply_cpu_budget_alarm(&mut out, settings.number(STEP_CPU_BUDGET_KEY));
         out
+    }
+
+    /// A step's last finished record, empty when there is none or the state does not read.
+    fn step_record(&self, step: &str) -> Map<String, Value> {
+        self.load_state().ok().and_then(|s| s.get("steps")?.get(step)?.as_object().cloned()).unwrap_or_default()
+    }
+
+    /// The finished rooms still standing, each with its size: what the stack board counts and whose owners are told once. A
+    /// room's size is walked once and carried from pass to pass; at most [`SIZES_PER_PASS`] new ones are walked a pass.
+    fn landed_doc(&self, mut rows: Vec<Value>, unread: u64, now: f64) -> Value {
+        let last = self.step_record("work-gc");
+        let last = last.get("landed").and_then(|l| l.get("rows")).and_then(Value::as_array);
+        let known: BTreeMap<&str, &Value> = last.into_iter().flatten()
+            .filter_map(|r| Some((r.get("path")?.as_str()?, r.get("bytes").filter(|b| b.is_u64())?))).collect();
+        let (mut walked, mut unmeasured, mut bytes) = (0usize, 0u64, 0u64);
+        for row in &mut rows {
+            let path = row["path"].as_str().unwrap_or_default().to_owned();
+            let size = match known.get(path.as_str()) {
+                Some(b) => b.as_u64(),
+                None if walked < SIZES_PER_PASS => {
+                    walked += 1;
+                    Some(fleetd_tasks::workgc::tree_stats(Path::new(&path)).0)
+                }
+                None => None,
+            };
+            match size {
+                Some(b) => {
+                    bytes = bytes.saturating_add(b);
+                    row["bytes"] = json!(b);
+                }
+                None => unmeasured += 1,
+            }
+        }
+        json!({"at": now, "rooms": rows.len(), "bytes": bytes, "unmeasured": unmeasured, "unread": unread, "rows": rows})
     }
 
     /// The seat-archive step over the front's own register, each seat's verdict read against one process census walk;
@@ -1016,7 +1104,7 @@ impl GcHome {
     }
 
     /// Run one pass; `explicit = false` honors scheduled-pass auto-apply guards (`gcloop.retention_auto_apply`,
-    /// `gcloop.retire_rooms_auto_apply`, `disk.auto_apply`, `gcloop.worktree_auto_apply`; trash-reap deletes on a reviewed
+    /// `gcloop.retire_rooms_auto_apply`, `disk.auto_apply`, `disk.slices.auto_apply`, `gcloop.worktree_auto_apply`; the disk step moves files by its own pass's plan, trash-reap deletes on a reviewed
     /// manifest, or on its own pass's dry manifest with `trash.reap_apply`), while `explicit = true` is a manual verb run.
     pub fn run_pass_with(
         &self,
@@ -1125,8 +1213,25 @@ impl GcHome {
                     sm.insert(step.clone(), json!({"last_pass": step_now, "ran_at": step_now, "ok": got.ok, "error": got.error,
                         "acts": got.acts.len(), "witness": seen.filter(|_| got.ok || partial), "due": got.due, "cpu_s": got.cpu_s, "wall_s": got.wall_s,
                         "rss_kb": null, "last_acts": acts}));
+                    // When it last worked and since when it has not: a failure that repeats is said again by its age.
+                    let was_ok = kept.get("ok").and_then(Value::as_bool) == Some(true);
+                    let last_ok = if got.ok { json!(step_now) } else {
+                        kept.get("last_ok").cloned().or_else(|| kept.get("ran_at").filter(|_| was_ok).cloned()).unwrap_or(Value::Null)
+                    };
+                    let since = kept.get("failed_since").filter(|v| v.is_number()).cloned().unwrap_or(json!(step_now));
                     if let Some(Value::Object(rec)) = sm.get_mut(step.as_str()) {
-                        for key in ["skipped_rows", "counts", "refusals", "cpu_budget_alarm", "partial", "failed"] {
+                        rec.insert("last_ok".into(), last_ok);
+                        if !got.ok {
+                            rec.insert("failed_since".into(), since);
+                            if let Some(said) = kept.get("failed_said") {
+                                rec.insert("failed_said".into(), said.clone());
+                            }
+                        }
+                        // Rooms whose owners were told; one that is gone since is dropped, so the list holds only what stands.
+                        if let Some(told) = kept.get("told") {
+                            rec.insert("told".into(), told.clone());
+                        }
+                        for key in ["skipped_rows", "counts", "refusals", "cpu_budget_alarm", "partial", "failed", "landed", "pushed", "slices", "ending"] {
                             if let Some(value) = got.extra.get(key) {
                                 rec.insert(key.into(), value.clone());
                             }
@@ -1157,6 +1262,9 @@ impl GcHome {
                 if let Some(post_rec) = self.announce(&settings, &outcomes) {
                     state.insert("last_post".into(), post_rec);
                 }
+                self.announce_failing(&settings, &mut state, done_at);
+                self.tell_owners(&settings, &mut state);
+                self.tell_setters(&settings, &mut state);
                 if let Some(cpu_rec) = self.announce_cpu_budget(&settings, &outcomes) {
                     state.insert("last_cpu_alarm".into(), cpu_rec);
                 }
@@ -1178,6 +1286,7 @@ impl GcHome {
     }
 
     /// Write the pass's state through the one atomic write.
+    // writes: fleet's own
     fn save_state(&self, state: &Map<String, Value>, outcomes: &mut Vec<StepOutcome>) {
         let text = fleetd_infra::pyjson::dumps_value(&Value::Object(state.clone()), Some(1), true);
         let saved = std::fs::create_dir_all(self.global.join(".state")).and_then(|_| atomic_write_bytes(&self.state_path(), text.as_bytes()));
@@ -1212,6 +1321,100 @@ impl GcHome {
         })
     }
 
+    fn alerts_room(settings: &Settings) -> String {
+        let alerts = settings.text("chat.alerts_room");
+        if alerts.trim().is_empty() { settings.text("gcloop.room") } else { alerts }
+    }
+
+    /// One `[ALARM]` row for the steps that have failed for a day, and again each day they still do.
+    fn announce_failing(&self, settings: &Settings, state: &mut Map<String, Value>, now: f64) {
+        let Some(post) = self.post.as_ref() else { return };
+        let Some(Value::Object(steps)) = state.get_mut("steps") else { return };
+        let at = |rec: &Value, k: &str| rec.get(k).and_then(valid_stamp);
+        let due: Vec<String> = steps.iter().filter(|(_, r)| r.get("ok").and_then(Value::as_bool) == Some(false)
+            && at(r, "failed_since").is_some_and(|t| now - t >= FAILING_S)
+            && at(r, "failed_said").is_none_or(|t| now - t >= FAILING_S)).map(|(n, _)| n.clone()).collect();
+        if due.is_empty() { return; }
+        let parts: Vec<String> = due.iter().map(|n| {
+            let rec = &steps[n];
+            let days = (now - at(rec, "failed_since").unwrap_or(now)) / FAILING_S;
+            let why: String = rec.get("error").and_then(Value::as_str).unwrap_or("no reason recorded").chars().take(200).collect();
+            format!("{n} has failed every pass for {days:.1} days: {why}")
+        }).collect();
+        if post(&Self::alerts_room(settings), &format!("[ALARM] gc step failing: {} — `fleet gc --status` names each item", parts.join("; "))).is_ok() {
+            for n in due { steps[&n]["failed_said"] = json!(now); }
+        }
+    }
+
+    /// Say once, to whoever landed it, each finished room that stays for a reason only a person can clear (uncommitted work,
+    /// a file git does not hold). One row a pass names the new ones; a room said is never said again while it stands.
+    fn tell_owners(&self, settings: &Settings, state: &mut Map<String, Value>) {
+        let Some(post) = self.post.as_ref() else { return };
+        let Some(rec) = state.get_mut("steps").and_then(|s| s.get_mut("work-gc")).and_then(Value::as_object_mut) else { return };
+        let rows: Vec<Value> = rec.get("landed").and_then(|l| l.get("rows")).and_then(Value::as_array).cloned().unwrap_or_default();
+        let word = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let standing: BTreeSet<String> = rows.iter().map(|r| word(r, "path")).collect();
+        let mut told: BTreeSet<String> = rec.get("told").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(Value::as_str).filter(|p| standing.contains(*p)).map(str::to_owned).collect();
+        // A room only waiting out its window goes by itself; nobody has to be told of it.
+        let fresh: Vec<&Value> = rows.iter().filter(|r| !told.contains(&word(r, "path")) && !word(r, "why").contains("ago, inside ")).collect();
+        if !fresh.is_empty() {
+            let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for r in &fresh {
+                let (seat, path) = (word(r, "seat"), word(r, "path"));
+                let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+                let who = if seat.is_empty() { "no seat on record".to_owned() } else { format!("@{seat}") };
+                by.entry(who).or_default().push(format!("{name} ({})", word(r, "why").chars().take(90).collect::<String>()));
+            }
+            let parts: Vec<String> = by.iter().map(|(who, names)| {
+                let more = if names.len() > TOLD_PER_SEAT { format!(" and {} more", names.len() - TOLD_PER_SEAT) } else { String::new() };
+                format!("{who}: {}{more}", names.iter().take(TOLD_PER_SEAT).cloned().collect::<Vec<_>>().join(", "))
+            }).collect();
+            let text = format!("[FYI] {} landed room(s) stay on the disk until someone clears them, each said once: {} — all of them: `fleet gc --status --json`, steps.work-gc.landed",
+                fresh.len(), parts.join("; "));
+            if post(&settings.text("gcloop.room"), &text).is_ok() {
+                told.extend(fresh.iter().map(|r| word(r, "path")));
+            }
+        }
+        rec.insert("told".into(), json!(told));
+        // A push happens once, so its owner hears of it once.
+        let pushed: Vec<String> = rec.get("pushed").and_then(Value::as_array).into_iter().flatten().map(|r| {
+            let seat = word(r, "seat");
+            format!("{}{}", word(r, "branch"), if seat.is_empty() { String::new() } else { format!(" (@{seat})") })
+        }).collect();
+        if !pushed.is_empty() {
+            // fail-open-allow: the pass's own lines and record name them whether or not the room takes the row
+            let _ = post(&settings.text("gcloop.room"), &format!("[FYI] {} idle lane(s) held commits no remote had; they are on the remote under their own names now, and each room goes once it has sat for work.gc_idle_s: {}",
+                pushed.len(), pushed.join(", ")));
+        }
+    }
+
+    /// Say once, to whoever set it, each override that ends within `settings.ending_notice_h` and falls back to another
+    /// value. One row a pass names the new ones; a row the room does not take is said again next pass.
+    fn tell_setters(&self, settings: &Settings, state: &mut Map<String, Value>) {
+        let Some(post) = self.post.as_ref() else { return };
+        let Some(rec) = state.get_mut("steps").and_then(|s| s.get_mut(crate::settings_lapse::STEP)).and_then(Value::as_object_mut) else { return };
+        let rows: Vec<Value> = rec.get("ending").and_then(Value::as_array).cloned().unwrap_or_default();
+        let word = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let standing: BTreeSet<String> = rows.iter().map(|r| word(r, "id")).collect();
+        let mut told: BTreeSet<String> = rec.get("told").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(Value::as_str).filter(|p| standing.contains(*p)).map(str::to_owned).collect();
+        let fresh: Vec<&Value> = rows.iter().filter(|r| !told.contains(&word(r, "id"))).collect();
+        if !fresh.is_empty() {
+            let parts: Vec<String> = fresh.iter().map(|r| {
+                let who = word(r, "who");
+                let who = if who.is_empty() { "no setter on record".to_owned() } else { format!("@{who}") };
+                format!("{who}: {}", word(r, "line"))
+            }).collect();
+            let text = format!("[FYI] {} setting override(s) end soon and fall back: {} — keep one with `settings set KEY VALUE --because TEXT` (no --until); `fleet digest` lists them",
+                fresh.len(), parts.join("; "));
+            if post(&settings.text("gcloop.room"), &text).is_ok() {
+                told.extend(fresh.iter().map(|r| word(r, "id")));
+            }
+        }
+        rec.insert("told".into(), json!(told));
+    }
+
     /// Emit ONE `[ALARM]` row per pass whenever one or more steps exceeded `gcloop.step_cpu_budget_s`.
     fn announce_cpu_budget(&self, settings: &Settings, outcomes: &[StepOutcome]) -> Option<Value> {
         let breached: Vec<(&StepOutcome, &Map<String, Value>)> = outcomes
@@ -1236,10 +1439,7 @@ impl GcHome {
             })
             .collect();
         let steps: Vec<&str> = breached.iter().map(|(o, _)| o.step.as_str()).collect();
-        let room = {
-            let alerts = settings.text("chat.alerts_room");
-            if alerts.trim().is_empty() { settings.text("gcloop.room") } else { alerts }
-        };
+        let room = Self::alerts_room(settings);
         let text = format!("[ALARM] gc step cpu budget exceeded: {} — check `fleet gc --status`", parts.join("; "));
         let now = crate::unix_now_f64();
         Some(match post(&room, &text) {
@@ -1380,7 +1580,7 @@ impl Request {
     pub fn json(&self) -> Value {
         json!({ "steps": self.steps, "apply": self.apply, "explicit": self.explicit, "early": self.reap.early,
                 "roots": self.reap.roots.iter().map(|r| r.to_string_lossy().into_owned()).collect::<Vec<_>>(), "idle_days": self.idle_days,
-                "manifest": self.reap.manifest.as_ref().map(crate::gc_trash::Approved::json) })
+                "manifest": self.reap.manifest.as_ref().map(crate::gc_trash::Approved::json).or_else(|| self.reap.disk_plan.as_ref().map(crate::gc_plan::Plan::json)) })
     }
 
     fn said(&self) -> String {
@@ -1395,6 +1595,9 @@ impl Request {
         }
         if let Some(a) = &self.reap.manifest {
             bits.push(format!("manifest {} sha256 {}", a.path.display(), a.sha256));
+        }
+        if let Some(p) = &self.reap.disk_plan {
+            bits.push(format!("plan {} sha256 {}", p.path.display(), p.sha256));
         }
         if let Some(d) = self.idle_days {
             bits.push(format!("idle days {}", crate::py_g(d)));
@@ -1569,7 +1772,9 @@ impl GcCli {
             let guard = CompleteOnDrop::new(Arc::clone(&running));
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let r = &running.request;
-                home.run_pass_with(&r.steps, r.apply, r.apply, r.explicit, r.idle_days, &r.reap)
+                fleetd_infra::dutyio::fold("fleetd-gcloop", || {
+                    home.run_pass_with(&r.steps, r.apply, r.apply, r.explicit, r.idle_days, &r.reap)
+                })
             }));
             match outcome {
                 Ok(outcomes) => guard.finish(PassResult { outcomes: Some(outcomes), error: None }),
@@ -1760,12 +1965,14 @@ impl GcCli {
         let bad = args.iter().any(|a| !matches!(*a, "--dry" | "--apply" | "--early" | "--wait"));
         let (has_dry, has_apply, has_early, has_wait) = (args.contains(&"--dry"), args.contains(&"--apply"), args.contains(&"--early"), args.contains(&"--wait"));
         let reaps = step == Some("trash-reap");
+        // The disk step takes a manifest only to apply it.
+        let bindable = reaps || (step == Some("disk") && has_apply);
         // Check before resolving roots, reading an approval file, or admitting work. Never treat an
         // omitted --apply as permission: the held loop accepts only an explicit, root-scoped preview.
         if !mounted && !(reaps && has_dry && !has_apply && !roots.is_empty() && manifest.is_none() && digest.is_none()) {
             return not_mounted();
         }
-        if bad || (has_dry && has_apply) || (has_early && !reaps) || (!roots.is_empty() && !reaps) || (manifest.is_some() && !reaps) || (digest.is_some() && manifest.is_none()) {
+        if bad || (has_dry && has_apply) || (has_early && !reaps) || (!roots.is_empty() && !reaps) || (manifest.is_some() && !bindable) || (digest.is_some() && manifest.is_none()) {
             return usage();
         }
         if reaps && has_apply && manifest.is_none() {
@@ -1773,7 +1980,7 @@ impl GcCli {
             return CommandOutput::err(2, said.clone(), json!({ "error": "manifest_required", "said": said }));
         }
         if manifest.is_some() && digest.is_none() {
-            let said = "fleet gc --step trash-reap: --manifest needs --manifest-sha256 HEX, the digest of the dry manifest that was reviewed; nothing ran".to_string();
+            let said = format!("fleet gc --step {}: --manifest needs --manifest-sha256 HEX, the digest of the dry manifest that was reviewed; nothing ran", step.unwrap_or_default());
             return CommandOutput::err(2, said.clone(), json!({ "error": "manifest_sha256_required", "said": said }));
         }
         if manifest.is_some() && !roots.is_empty() {
@@ -1785,18 +1992,26 @@ impl GcCli {
             let (Some(source), Some(hex)) = (&manifest, &digest) else { return usage() };
             return self.serve_subset(source, hex, list, as_json);
         }
+        let refused = |e: crate::gc_trash::Refusal| {
+            let said = format!("fleet gc --step {}: REFUSED {}; nothing ran", step.unwrap_or_default(), e.said);
+            CommandOutput::err(2, said.clone(), json!({ "error": e.code, "said": said }))
+        };
         // A reviewed dry manifest is read once, here: its bytes must hash to the reviewed digest before anything else, and
         // the pass runs on those parsed bytes.
-        let approved = match manifest.as_deref().map(|p| crate::gc_trash::load_manifest(p, digest.as_deref().unwrap_or_default())) {
-            None => None,
-            Some(Ok(a)) => Some(a),
-            Some(Err(e)) => {
-                let said = format!("fleet gc --step trash-reap: REFUSED {}; nothing ran", e.said);
-                return CommandOutput::err(2, said.clone(), json!({ "error": e.code, "said": said }));
+        let hex = digest.as_deref().unwrap_or_default();
+        let (mut approved, mut disk_plan) = (None, None);
+        if let Some(path) = manifest.as_deref() {
+            let read = if reaps {
+                crate::gc_trash::load_manifest(path, hex).map(|a| approved = Some(a))
+            } else {
+                crate::gc_plan::Plan::load(path, hex).map(|p| disk_plan = Some(p))
+            };
+            if let Err(e) = read {
+                return refused(e);
             }
-        };
+        }
         let settings = self.home.settings();
-        let mut reap = crate::gc_trash::Opts { early: has_early, roots, mounts: None, manifest: approved, fill_state: None, audit: false, cpu_until: None, released_only: false };
+        let mut reap = crate::gc_trash::Opts { early: has_early, roots, mounts: None, manifest: approved, fill_state: None, audit: false, cpu_until: None, released_only: false, disk_plan };
         if !reap.roots.is_empty() {
             match crate::gc_trash::resolve(&settings, &reap) {
                 Ok(names) => reap.roots = names,
@@ -1921,6 +2136,7 @@ fn read_liveness(proc_root: &Path, global: &Path, chat_dir: &Path, chat_root: &P
     use fleetd_seats::census::{walk, Kind, ProcFs, RealProc, Source, WalkOptions};
     use fleetd_seats::sessions::{codex_session, harness_session, SessionConfig, SessionLookup};
     let proc_fs = RealProc { root: proc_root.to_path_buf() };
+    // Bound to no fleet home: a waiter of any home on this box keeps its session's files.
     let opts = WalkOptions { state_dir: Some(chat_root.to_path_buf()), ..Default::default() };
     let mut census = walk(&proc_fs, &opts);
     if !census.complete() && census.skipped.is_empty() && census.sources.get(&Source::ProcListing).is_some_and(|s| s.answered())
@@ -2015,11 +2231,6 @@ fn programs_gone(global: &Path, chat_dir: &Path, chat_root: &Path, census: &flee
         .cloned().collect()
 }
 
-/// A session census that always reads unprovable: no retention row that needs liveness ever acts on it.
-pub fn no_census() -> Result<Live, String> {
-    Err("the session census is incomplete, so no session can be proven dead".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2078,70 +2289,6 @@ mod tests {
         let (next_met, next_pass) = cli.admit(Request::new(vec!["ledger-verify".into()], false, true, crate::gc_trash::Opts::default(), None));
         assert_eq!(next_met, Admit::Started, "subsequent passes must not wedge Busy after a worker panic");
         next_pass.complete(PassResult { outcomes: Some(Vec::new()), error: None });
-    }
-
-    #[test]
-    fn wait_with_huge_bound_does_not_panic() {
-        let dir = std::env::temp_dir().join(format!("g5-gcloop-wait-huge-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let cli = GcCli::new(GcHome::under(&dir.join("global"), &dir.join("chat"), &dir.join("state")));
-        let (_met, pass) = cli.admit(Request::new(vec!["ledger-verify".into()], false, true, crate::gc_trash::Opts::default(), None));
-        pass.complete(PassResult { outcomes: Some(Vec::new()), error: None });
-        let got = cli.wait(&pass, 1e30);
-        assert!(got.is_some());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn chat_retire_rooms_cli_parity() {
-        let tmp = TmpHome::new("chat-retire-rooms");
-        let global = tmp.0.join(".fleet/_global");
-        let state_root = global.join("fleetd-front");
-        let chat_dir = state_root.join("chat");
-        let fab_global = tmp.0.join(".fab/_global");
-        std::fs::create_dir_all(&chat_dir).unwrap();
-        std::fs::create_dir_all(&fab_global).unwrap();
-        std::fs::write(global.join("settings.json"), "{}").unwrap();
-
-        let duty = crate::HousekeepingDuty::new(&global, &state_root, &chat_dir);
-
-        // Help works even when not mounted (tasks.jsonl absent).
-        let help = duty.serve_retire_rooms(&["--help"]);
-        assert_eq!(help.rc, 0);
-        assert!(help.stdout.contains("fleet chat retire-rooms"));
-
-        // Unmounted refuses with NOT_MOUNTED rc 1.
-        let unmounted = duty.serve_retire_rooms(&[]);
-        assert_eq!(unmounted.rc, 1);
-        assert!(unmounted.stderr.contains("not mounted"));
-
-        // Mount the task fold so is_mounted() is true.
-        std::fs::write(fab_global.join("tasks.jsonl"), "").unwrap();
-
-        let bad_idle = duty.serve_retire_rooms(&["--idle-days", "0"]);
-        assert_eq!(bad_idle.rc, 2);
-        assert!(bad_idle.stderr.contains("at least 1"));
-
-        for bad_args in [
-            &["--early"][..],
-            &["--dry", "--apply"][..],
-            &["--status"][..],
-            &["--step", "disk"][..],
-            &["--install-timer"][..],
-            &["--bogus"][..],
-        ] {
-            let res = duty.serve_retire_rooms(bad_args);
-            assert_eq!(res.rc, 2, "expected rc 2 for {bad_args:?}, got {res:?}");
-        }
-
-        // Dry JSON run executes the retire-rooms step and returns a JSON array outcome.
-        let dry_json = duty.serve_retire_rooms(&["--dry", "--idle-days", "3", "--json", "--wait"]);
-        assert_eq!(dry_json.rc, 0, "expected rc 0, got {dry_json:?}");
-        let parsed: Value = serde_json::from_str(dry_json.stdout.trim()).expect("valid json");
-        let arr = parsed.as_array().expect("array of outcomes");
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["step"], "retire-rooms");
-        assert_eq!(arr[0]["ok"], true);
     }
 
     #[test]

@@ -1,0 +1,124 @@
+//! The devin seat `me` of [`Env`] with its CLI's store; no live seat is read.
+
+use super::*;
+use std::sync::atomic::AtomicI64;
+
+/// Its CLI's store, the conversation its process holds and the count of its helpers. No hook record and no quiet pane:
+/// every other reading takes it for a turn.
+fn devin(tag: &str) -> (Env, rusqlite::Connection, Arc<AtomicI64>) {
+    let mut env = Env::new(tag, "", true, false, json!({"seats.integrator_seat": "lead-a"}));
+    let data = env.root.join("data");
+    fs::create_dir_all(data.join("devin/cli/session_locks")).unwrap();
+    fs::write(data.join("devin/cli/session_locks").join(format!("{SID}.lock")), OLD_PID.to_string()).unwrap();
+    let con = rusqlite::Connection::open(data.join(crate::devinstore::STORE)).unwrap();
+    con.execute_batch("create table sessions (id text, main_chain_id integer, working_directory text);
+                       create table message_nodes (session_id text, node_id integer, parent_node_id integer, chat_message text, created_at integer);").unwrap();
+    con.execute("insert into sessions values (?1, 0, '')", [SID]).unwrap();
+    let path = env.root.join("_global/fleetd-front/seats/me.json");
+    let mut rec: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    rec["agent_cmd"] = json!(format!("env XDG_DATA_HOME={} devin", data.display()));
+    fs::write(&path, rec.to_string()).unwrap();
+    let helpers = Arc::new(AtomicI64::new(0));
+    let count = Arc::clone(&helpers);
+    env.duty.devin_subagents = Some(Arc::new(move |_: &std::path::Path, _: &str, _: Option<f64>| Ok(count.load(Ordering::SeqCst) as _)));
+    (env, con, helpers)
+}
+
+/// The head of the main chain: who spoke last, `ago` seconds back.
+fn head(con: &rusqlite::Connection, node: i64, role: &str, ago: i64) {
+    let at = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64() as i64 - ago;
+    con.execute("insert into message_nodes values (?1, ?2, null, ?3, ?4)", rusqlite::params![SID, node, json!({"role": role, "content": "x"}).to_string(), at]).unwrap();
+    con.execute("update sessions set main_chain_id = ?1", [node]).unwrap();
+}
+
+#[test]
+fn a_vendor_cli_whose_turn_ended_while_its_screen_draws_is_restarted() {
+    let (env, con, _) = devin("drawing");
+    let records = env.root.join("_global/fleetd-front/seats");
+    head(&con, 1, "user", 90);
+    let (rc, text) = env.relaunch(&[]);
+    assert!(rc == 0 && text.contains("queued"), "{rc} {text}");
+    // A reply this fresh may still be held by a Stop hook.
+    head(&con, 2, "assistant", 1);
+    env.duty.queued_relaunches_as_kernel();
+    assert!(env.events().is_empty() && env.old_alive(), "{:?}", env.events());
+    head(&con, 3, "assistant", 60);
+    let said = env.duty.queued_relaunches_as_kernel();
+    assert!(said.iter().any(|l| l.contains("fired at its turn end")), "{said:?} {:?}", env.events());
+    assert!(crate::relaunchqueue::read(&records, "me").is_none(), "a restart ends the queue");
+}
+
+#[test]
+fn a_queued_restart_past_its_deadline_takes_its_word_back_once_and_still_cuts_no_helper() {
+    use crate::relaunchqueue as q;
+    let (mut env, con, helpers) = devin("overdue");
+    let records = env.root.join("_global/fleetd-front/seats");
+    let told: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let into = Arc::clone(&told);
+    env.duty.seat_tell = Some(Arc::new(move |to: &str, text: &str, _: &str| { into.lock().unwrap().push((to.to_owned(), text.to_owned())); Ok(()) }));
+    head(&con, 1, "user", 90);
+    env.relaunch(&[]);
+    head(&con, 2, "assistant", 60);
+    helpers.store(1, Ordering::SeqCst);
+    let said = env.duty.queued_relaunches_as_kernel();
+    assert!(said.iter().any(|l| l.contains("live subagent")), "{said:?}");
+    assert!(q::promised(&records, "me") && told.lock().unwrap().is_empty(), "inside the bound the word stands");
+    let mut doc = q::read(&records, "me").expect("queued");
+    let quiet = doc.get(q::QUIET_AT).and_then(Value::as_f64).expect("the quiet turn is stamped");
+    doc.insert(q::QUIET_AT.into(), json!(quiet - 601.0));
+    q::write(&records, "me", &doc).unwrap();
+    let said = env.duty.queued_relaunches_as_kernel();
+    assert!(said.iter().any(|l| l.contains("took back its word")), "{said:?}");
+    env.duty.queued_relaunches_as_kernel();
+    // A re-ask of the same restart does not promise it again.
+    env.relaunch(&[]);
+    assert!(!q::promised(&records, "me") && q::read(&records, "me").is_some(), "the queue stays, the word is gone");
+    let got = told.lock().unwrap().clone();
+    assert_eq!(got.iter().filter(|(to, t)| to == "me" && t.contains("go on working")).count(), 1, "{got:?}");
+    assert_eq!(got.iter().filter(|(to, t)| to != "me" && t.contains("took back its word")).count(), 1, "{got:?}");
+    assert!(env.events().is_empty() && env.old_alive(), "no helper was cut: {:?}", env.events());
+    helpers.store(0, Ordering::SeqCst);
+    let said = env.duty.queued_relaunches_as_kernel();
+    assert!(said.iter().any(|l| l.contains("fired at its turn end")), "{said:?}");
+}
+
+// danger: stuck: taking back a fresh-start queue at 10 minutes refills the seat before its helpers drain, or never ends if wedged
+#[test]
+fn a_fresh_start_relaunch_drains_past_ten_minutes_and_ends_its_pause_after_its_hours_bound() {
+    use crate::relaunchqueue as q;
+    let (mut env, con, helpers) = devin("fresh-drain-hours");
+    let records = env.root.join("_global/fleetd-front/seats");
+    let told: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let into = Arc::clone(&told);
+    env.duty.seat_tell = Some(Arc::new(move |to: &str, text: &str, _: &str| {
+        into.lock().unwrap().push((to.to_owned(), text.to_owned()));
+        Ok(())
+    }));
+    head(&con, 1, "user", 90);
+    let (rc, text) = env.relaunch(&["--why", "memory bound: 25798 message nodes over 20000 (seat.devin_resume_max_nodes)"]);
+    assert!(rc == 0 && text.contains("queued"), "{rc} {text}");
+    head(&con, 2, "assistant", 60);
+    helpers.store(1, Ordering::SeqCst);
+    let _ = env.duty.queued_relaunches_as_kernel();
+
+    // Past seats.restart_promise_s (600s) but inside seats.fresh_start_drain_h (4h): stays draining, NOT taken back.
+    let mut doc = q::read(&records, "me").expect("queued");
+    let quiet = doc.get(q::QUIET_AT).and_then(Value::as_f64).expect("quiet_at");
+    doc.insert(q::QUIET_AT.into(), json!(quiet - 900.0));
+    q::write(&records, "me", &doc).unwrap();
+    let _ = env.duty.queued_relaunches_as_kernel();
+    assert!(q::read(&records, "me").is_some_and(|d| !d.contains_key(q::TAKEN_BACK)), "fresh start must not take back at 10m");
+    assert!(told.lock().unwrap().is_empty(), "must not tell seat to go on working inside hours bound: {:?}", told.lock().unwrap());
+
+    // Past seats.fresh_start_drain_h (4h): pause ends and says so once.
+    let mut doc = q::read(&records, "me").expect("queued");
+    let queued_at = doc.get(q::QUEUED_AT).and_then(Value::as_f64).expect("queued_at");
+    doc.insert(q::QUEUED_AT.into(), json!(queued_at - 4.0 * 3600.0 - 60.0));
+    q::write(&records, "me", &doc).unwrap();
+    let said = env.duty.queued_relaunches_as_kernel();
+    assert!(said.iter().any(|l| l.contains("fresh-start drain pause ended after 4h")), "{said:?}");
+    assert!(q::read(&records, "me").is_some_and(|d| d.contains_key(q::TAKEN_BACK) && d.contains_key(q::DRAIN_EXPIRED)));
+    let got = told.lock().unwrap().clone();
+    assert_eq!(got.iter().filter(|(to, t)| to == "me" && t.contains("go on working")).count(), 1, "{got:?}");
+    assert_eq!(got.iter().filter(|(to, t)| to != "me" && t.contains("fresh-start drain pause ended")).count(), 1, "{got:?}");
+}

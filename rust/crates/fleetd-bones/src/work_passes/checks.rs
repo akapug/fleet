@@ -1,5 +1,6 @@
 //! Slice C3 work passes (part 2): saiddone, retrocomplete, waits, leftovers, discards, conflict.
 
+use fleetd_infra::filecache::FileStamp;
 use super::{clip_str, flag_str, format_span};
 use fleetd_infra::time::age_m_dh;
 use fleetd_infra::json::{decode, encode};
@@ -127,123 +128,6 @@ pub fn saiddone_due_text(turns: i64, sentence: &str, width: usize) -> String {
 }
 
 
-pub fn norm_relpath(path: &str) -> Result<String, String> {
-    let raw = path.trim().replace('\\', "/");
-    if raw.is_empty() || raw.starts_with('/') || raw.starts_with('~') {
-        return Err(format!("artifact path must be a non-empty repo-relative path, got '{path}'"));
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in raw.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            if parts.pop().is_none() {
-                return Err(format!("artifact path escapes repository root: '{path}'"));
-            }
-        } else {
-            parts.push(seg);
-        }
-    }
-    if parts.is_empty() {
-        return Err(format!("artifact path escapes repository root: '{path}'"));
-    }
-    Ok(parts.join("/"))
-}
-
-pub fn extract_scope_from_text(text: &str, path: &str) -> Option<String> {
-    if text.is_empty() {
-        return None;
-    }
-    if path.to_ascii_lowercase().ends_with(".json") {
-        let doc: Value = decode(text.as_bytes()).ok()?;
-        let s = doc.get("scope")?.as_str()?.trim().to_ascii_lowercase();
-        return (!s.is_empty()).then_some(s);
-    }
-    for line in text.lines().take(30) {
-        let trimmed = line
-            .trim()
-            .trim_start_matches("<!--")
-            .trim_end_matches("-->")
-            .trim()
-            .trim_start_matches('#')
-            .trim();
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("scope") {
-                let s = v.trim().to_ascii_lowercase();
-                if !s.is_empty()
-                    && s.len() <= 128
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
-                {
-                    return Some(s);
-                }
-            }
-        }
-    }
-    None
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScopeConflict {
-    pub scope: String,
-    pub artifacts: Vec<String>,
-    pub why: String,
-}
-
-pub fn lint_same_scope(
-    files: &BTreeMap<String, String>,
-    scope_filter: Option<&str>,
-    original_artifact: Option<&str>,
-    side_artifacts: &[String],
-) -> Vec<ScopeConflict> {
-    let want_scope = scope_filter.map(|s| s.trim().to_ascii_lowercase());
-    let mut by_scope: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (path, content) in files {
-        if let Some(sc) = extract_scope_from_text(content, path) {
-            if want_scope.as_deref().is_none_or(|w| w == sc) {
-                by_scope.entry(sc).or_default().insert(path.clone());
-            }
-        }
-    }
-    let mut conflicts = Vec::new();
-    for (sc, arts) in by_scope {
-        if arts.len() >= 2 {
-            let list: Vec<String> = arts.into_iter().collect();
-            conflicts.push(ScopeConflict {
-                why: format!(
-                    "multiple artifacts claim scope '{}': {}",
-                    sc,
-                    list.join(", ")
-                ),
-                scope: sc,
-                artifacts: list,
-            });
-        }
-    }
-    if let Some(orig) = original_artifact {
-        let remaining: Vec<String> = side_artifacts
-            .iter()
-            .filter(|s| s.as_str() != orig && files.contains_key(*s))
-            .cloned()
-            .collect();
-        if !remaining.is_empty() {
-            let mut arts = vec![orig.to_string()];
-            arts.extend(remaining.clone());
-            conflicts.push(ScopeConflict {
-                scope: want_scope.unwrap_or_else(|| "side-artifact".into()),
-                why: format!(
-                    "duplicate side artifact(s) still exist beside {}: {}",
-                    orig,
-                    remaining.join(", ")
-                ),
-                artifacts: arts,
-            });
-        }
-    }
-    conflicts
-}
-
 pub const RETRO_SUB: &str = "timer:kernel:sub:retro-complete-open";
 pub const RETRO_REMEDY: &str = "retro-complete-digest";
 pub const RETRO_DEADLINE_S: f64 = 12.0 * 3600.0;
@@ -251,7 +135,6 @@ pub const RETRO_DEADLINE_S: f64 = 12.0 * 3600.0;
 const RETRO_CACHE_CAP: usize = 32;
 const RETRO_PROBE_BYTES: usize = 64;
 
-type RetroStamp = (u64, u64, u64, i128, i128, u32);
 
 #[derive(Clone, Default)]
 struct RetroData {
@@ -260,7 +143,7 @@ struct RetroData {
 }
 
 struct RetroCacheEntry {
-    stamp: RetroStamp,
+    stamp: FileStamp,
     parsed_end: u64,
     tail_probe: Vec<u8>,
     base: RetroData,
@@ -268,12 +151,6 @@ struct RetroCacheEntry {
 }
 
 static RETRO_CACHE: OnceLock<Mutex<Vec<(PathBuf, RetroCacheEntry)>>> = OnceLock::new();
-
-fn retro_stamp(meta: &std::fs::Metadata) -> RetroStamp {
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-    (meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns, meta.mode())
-}
 
 fn fold_retro_bytes(data: &mut RetroData, raw: &[u8]) {
     for line in String::from_utf8_lossy(raw).lines() {
@@ -300,19 +177,15 @@ fn evict_retro(path: &Path) {
 fn put_retro(path: PathBuf, entry: RetroCacheEntry) {
     let cache = RETRO_CACHE.get_or_init(Default::default);
     let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-    held.retain(|(p, _)| p != &path);
-    while held.len() >= RETRO_CACHE_CAP {
-        held.remove(0);
-    }
-    held.push((path, entry));
+    fleetd_infra::filecache::hold_newest(&mut held, RETRO_CACHE_CAP, (path, entry), |a, b| a.0 == b.0);
 }
 
 fn read_retro_delta(
     ledger: &Path,
-    prev_stamp: RetroStamp,
+    prev_stamp: FileStamp,
     prev_end: u64,
     prev_probe: &[u8],
-) -> io::Result<Option<(RetroStamp, bool, Vec<u8>)>> {
+) -> io::Result<Option<(FileStamp, bool, Vec<u8>)>> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     let mut fh = fleetd_infra::fs::open_no_follow(ledger, &mut opts, true)?;
@@ -320,9 +193,9 @@ fn read_retro_delta(
     if !before.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
-    if before.dev() != prev_stamp.0
-        || before.ino() != prev_stamp.1
-        || before.len() <= prev_stamp.2
+    if before.dev() != prev_stamp.dev
+        || before.ino() != prev_stamp.ino
+        || before.len() <= prev_stamp.len
         || before.len() < prev_end
     {
         return Ok(None);
@@ -341,11 +214,11 @@ fn read_retro_delta(
     if buf.len() != need || &buf[..probe_len] != prev_probe {
         return Ok(None);
     }
-    let before_stamp = retro_stamp(&before);
+    let before_stamp = FileStamp::from_meta(&before);
     let stable = fh
         .metadata()
         .ok()
-        .is_some_and(|m| m.is_file() && retro_stamp(&m) == before_stamp);
+        .is_some_and(|m| m.is_file() && FileStamp::from_meta(&m) == before_stamp);
     Ok(Some((before_stamp, stable, buf)))
 }
 
@@ -357,13 +230,13 @@ fn load_retro_full(ledger: &Path) -> io::Result<Arc<RetroData>> {
     if !before.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
-    let before_stamp = retro_stamp(&before);
+    let before_stamp = FileStamp::from_meta(&before);
     let mut raw = Vec::new();
     fh.read_to_end(&mut raw)?;
     let stable = fh
         .metadata()
         .ok()
-        .is_some_and(|m| m.is_file() && retro_stamp(&m) == before_stamp && raw.len() as u64 == m.len());
+        .is_some_and(|m| m.is_file() && FileStamp::from_meta(&m) == before_stamp && raw.len() as u64 == m.len());
     let parsed_end = raw.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
     let mut base = RetroData::default();
     if parsed_end > 0 {
@@ -401,26 +274,23 @@ fn retro_state_arc(ledger: &Path) -> Arc<RetroData> {
             return Arc::new(RetroData::default());
         }
     };
-    let stamp = retro_stamp(&meta);
+    let stamp = FileStamp::from_meta(&meta);
     let cache = RETRO_CACHE.get_or_init(Default::default);
     let append_candidate = {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held.iter().position(|(p, _)| p == ledger) {
             if held[pos].1.stamp == stamp {
                 let ans = Arc::clone(&held[pos].1.effective);
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return ans;
             }
             let e = &held[pos].1;
-            if e.stamp.0 == stamp.0
-                && e.stamp.1 == stamp.1
-                && stamp.2 > e.stamp.2
+            if e.stamp.dev == stamp.dev
+                && e.stamp.ino == stamp.ino
+                && stamp.len > e.stamp.len
                 && e.parsed_end > 0
                 && !e.tail_probe.is_empty()
-                && e.parsed_end <= stamp.2
+                && e.parsed_end <= stamp.len
             {
                 Some((e.stamp, e.parsed_end, e.tail_probe.clone(), e.base.clone()))
             } else {
@@ -1285,226 +1155,6 @@ pub fn discard_item(
 }
 
 
-#[derive(Clone, Debug)]
-pub struct ConflictDelivery {
-    pub lane: String,
-    pub tip: String,
-    pub trunk: Option<String>,
-    pub recipient: String,
-    pub files: Vec<String>,
-    pub at: f64,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct ConflictState {
-    pub order: Vec<(String, String)>,
-    pub deliveries: BTreeMap<(String, String), ConflictDelivery>,
-    pub closed: BTreeMap<String, f64>,
-    pub latest: BTreeMap<String, f64>,
-    pub arrived: BTreeMap<String, f64>,
-    pub arrived_ref: Option<String>,
-}
-
-pub fn apply_conflict_line(state: &mut ConflictState, line: &str, now: f64) -> bool {
-    let Ok(row) = decode::<Value>(line.as_bytes()) else {
-        return false;
-    };
-    let Some(obj) = row.as_object() else {
-        return false;
-    };
-    let lane = obj
-        .get("identity")
-        .or_else(|| obj.get("lane"))
-        .and_then(Value::as_str)
-        .unwrap_or("?")
-        .to_string();
-    let ts = obj.get("ts").and_then(Value::as_f64).unwrap_or(now);
-    if let (Some(tip), Some(recipient)) = (
-        obj.get("tip").and_then(Value::as_str).filter(|s| !s.is_empty()),
-        obj.get("recipient")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty()),
-    ) {
-        let key = (lane.clone(), tip.to_string());
-        if !state.deliveries.contains_key(&key) {
-            state.order.push(key.clone());
-        }
-        let files = obj
-            .get("files")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        state.deliveries.insert(
-            key,
-            ConflictDelivery {
-                lane: lane.clone(),
-                tip: tip.to_string(),
-                trunk: obj.get("trunk").and_then(Value::as_str).map(str::to_owned),
-                recipient: recipient.to_string(),
-                files,
-                at: ts,
-            },
-        );
-        let entry = state.latest.entry(lane).or_insert(ts);
-        if ts > *entry {
-            *entry = ts;
-        }
-        return true;
-    }
-    if obj
-        .get("closed")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
-        && obj.get("tip").is_none()
-    {
-        let entry = state.closed.entry(lane).or_insert(0.0);
-        if ts > *entry {
-            *entry = ts;
-        }
-        return true;
-    }
-    false
-}
-
 pub fn conflict_obligation_id(lane: &str, tip: &str, recipient: &str) -> String {
     format!("resolve-conflict/{tip}@{recipient}/{lane}")
-}
-
-pub fn conflict_deliveries(state: &ConflictState) -> Vec<(String, &ConflictDelivery, String)> {
-    let mut claimed = BTreeSet::new();
-    let mut out = Vec::new();
-    for key in &state.order {
-        let Some(row) = state.deliveries.get(key) else {
-            continue;
-        };
-        let short: String = row.tip.chars().take(12).collect();
-        let legacy = format!("resolve-conflict/{short}@{}", row.recipient);
-        let oid = if claimed.contains(&legacy) {
-            conflict_obligation_id(&row.lane, &row.tip, &row.recipient)
-        } else {
-            legacy.clone()
-        };
-        claimed.insert(legacy);
-        out.push((oid, row, row.lane.clone()));
-    }
-    out
-}
-
-pub fn conflict_settled(
-    state: &ConflictState,
-    lane: &str,
-    tip: &str,
-    delivered_at: f64,
-    trunk: Option<&str>,
-    lane_landed: Option<&str>,
-) -> Option<String> {
-    if state.closed.get(lane).is_some_and(|c| *c >= delivered_at) {
-        return Some("the lane landed (its close row is in the latch)".into());
-    }
-    if let Some(proof) = lane_landed {
-        return Some(proof.to_string());
-    }
-    if state
-        .latest
-        .get(lane)
-        .is_some_and(|latest| *latest > delivered_at)
-    {
-        return Some("a newer tip of the lane was delivered to its author".into());
-    }
-    if let Some(t) = trunk {
-        if state.arrived_ref.as_deref() == Some(t) && state.arrived.contains_key(tip) {
-            return Some(format!("tip {} arrived on {}", &tip[..tip.floor_char_boundary(12)], t));
-        }
-    }
-    None
-}
-
-pub fn open_conflict_deliveries<'a>(
-    state: &'a ConflictState,
-    trunk: Option<&str>,
-    lane_landed: &BTreeMap<(String, String), String>,
-) -> Vec<(String, &'a ConflictDelivery, String)> {
-    let mut out: Vec<_> = conflict_deliveries(state)
-        .into_iter()
-        .filter(|(_, row, lane)| {
-            conflict_settled(
-                state,
-                lane,
-                &row.tip,
-                row.at,
-                trunk,
-                lane_landed
-                    .get(&(lane.clone(), row.tip.clone()))
-                    .map(String::as_str),
-            )
-            .is_none()
-        })
-        .collect();
-    out.sort_by(|a, b| a.1.at.total_cmp(&b.1.at).then_with(|| a.0.cmp(&b.0)));
-    out
-}
-
-pub fn query_conflict(
-    state: &ConflictState,
-    args: &[String],
-    trunk: Option<&str>,
-    lane_landed: &BTreeMap<(String, String), String>,
-) -> Vec<String> {
-    let every = args.iter().any(|a| a == "--all");
-    let mut items: Vec<&ConflictDelivery> = state.deliveries.values().collect();
-    items.sort_by(|a, b| a.at.total_cmp(&b.at));
-    let mut rows = Vec::new();
-    for row in items {
-        let why = conflict_settled(
-            state,
-            &row.lane,
-            &row.tip,
-            row.at,
-            trunk,
-            lane_landed
-                .get(&(row.lane.clone(), row.tip.clone()))
-                .map(String::as_str),
-        );
-        let short: String = row.tip.chars().take(12).collect();
-        if why.is_none() && !every {
-            rows.push(format!(
-                "conflict {} tip {} -> {} at {:.1} (unanswered)",
-                row.lane, short, row.recipient, row.at
-            ));
-        } else if every {
-            rows.push(format!(
-                "conflict {} tip {} -> {} at {:.1}: {}",
-                row.lane,
-                short,
-                row.recipient,
-                row.at,
-                why.as_deref().unwrap_or("unanswered")
-            ));
-        }
-    }
-    if rows.is_empty() {
-        vec!["no unanswered conflict delivery".into()]
-    } else {
-        rows
-    }
-}
-
-#[cfg(test)]
-mod prod_panic_audit_tests {
-    use super::*;
-
-    #[test]
-    fn prod_panic_audit_conflict_settled_handles_multibyte_tip() {
-        let mut st = ConflictState::default();
-        let tip = format!("a{}", "é".repeat(7));
-        st.arrived_ref = Some("main".into());
-        st.arrived.insert(tip.clone(), 1_700_000_000.0);
-        let got = conflict_settled(&st, "lane/demo", &tip, 1_700_000_000.0, Some("main"), None);
-        assert!(got.is_some());
-    }
 }

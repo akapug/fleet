@@ -6,7 +6,6 @@
 
 use crate::backing::{PageData, SourceReport};
 use crate::cache::PageMetrics;
-use crate::render::esc;
 use crate::settings::{ConsoleSettings, PageBudgets};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -206,7 +205,7 @@ fn no_sample(gauge: &str, window_s: f64, newest_age_s: Option<f64>, held: String
 const UNANSWERED_NAMED: usize = 5;
 
 /// `what at HH:MM:SSZ (why)` for one unanswered call.
-fn name_call(c: &UnansweredCall) -> String {
+pub(crate) fn name_call(c: &UnansweredCall) -> String {
     format!("{} at {} ({})", c.what, utc_clock(c.ts_ms), c.why)
 }
 
@@ -214,118 +213,6 @@ fn name_call(c: &UnansweredCall) -> String {
 fn utc_clock(ts_ms: u64) -> String {
     let s = (ts_ms / 1000) % 86_400;
     format!("{:02}:{:02}:{:02}Z", s / 3600, (s / 60) % 60, s % 60)
-}
-
-fn fmt_ms(v: &Value) -> String { v.as_f64().map_or_else(|| "none".into(), |ms| format!("{ms:.2} ms")) }
-
-/// Render `/health` HTML from the `PageData` produced by [`read`], including operational
-/// Readiness, Orca version, Notary, and Claims moved here from `/seats`.
-pub fn draw(data: &PageData) -> String {
-    let ops_html = data
-        .facts
-        .get("ops")
-        .and_then(Value::as_object)
-        .map(crate::pages_people_trace::draw_health_ops)
-        .unwrap_or_default();
-    let old_orca_html = match data.facts.get("old_orca_daemons").filter(|v| v.is_object()) {
-        Some(old) => {
-            let st = old.get("status").and_then(Value::as_str).unwrap_or("ok");
-            let (ocls, oword) = match st {
-                "overdue" => ("bad", "OVERDUE"),
-                "drifted" => ("bad", "STUCK"),
-                "stale" => ("warn", "MIXED"),
-                _ => ("ok", "CLEAN"),
-            };
-            let line = old.get("line").and_then(Value::as_str).unwrap_or("0 seats on an old Orca daemon");
-            let mut rows_html: String = old
-                .get("seats")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|r| {
-                    let seat = r.get("seat").and_then(Value::as_str).unwrap_or("?");
-                    let dver = r.get("daemon_version").and_then(Value::as_str).unwrap_or("unknown");
-                    let dexe = r.get("daemon_exe").and_then(Value::as_str).or_else(|| r.get("host_exe").and_then(Value::as_str)).unwrap_or("unknown");
-                    let since_iso = r.get("since_iso").and_then(Value::as_str).unwrap_or("unknown");
-                    let age = r
-                        .get("age_s")
-                        .and_then(Value::as_f64)
-                        .filter(|v| v.is_finite() && *v >= 0.0)
-                        .map(|s| format!(", age {}", fleetd_infra::time::age_m_dh(s)))
-                        .unwrap_or_default();
-                    let tag = if r.get("overdue").and_then(Value::as_bool) == Some(true) { " (OVERDUE)" } else { "" };
-                    format!("<li>{} — daemon {} ({}), since {}{}{}</li>", esc(seat), esc(dver), crate::pages_b1::code_path(dexe), esc(since_iso), esc(&age), tag)
-                })
-                .collect();
-            for d in old.get("drifted_daemons").and_then(Value::as_array).into_iter().flatten() {
-                let ver = d.get("version").and_then(Value::as_str).unwrap_or("unknown");
-                let pid = d.get("pid").and_then(Value::as_u64).unwrap_or(0);
-                let drift = d.get("drift_ms").and_then(Value::as_u64).unwrap_or(0);
-                let limit = d.get("limit_ms").and_then(Value::as_u64).unwrap_or(1500);
-                rows_html.push_str(&format!(
-                    "<li>daemon {} pid {} — startedAtMs drifted {} ms (limit {} ms, STUCK: cannot hand over)</li>",
-                    esc(ver), pid, drift, limit
-                ));
-            }
-            let list = if rows_html.is_empty() { String::new() } else { format!(r#"<ul class="notice note">{rows_html}</ul>"#) };
-            format!(
-                r#"<div class="node" data-sensor="old-orca-daemons"><h3>Orca daemons <span class="pill {ocls}">{oword}</span></h3><p>{}</p>{list}</div>"#,
-                esc(line)
-            )
-        }
-        None => String::new(),
-    };
-    if data.state == "unknown" {
-        let why = data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("front gauges unavailable");
-        let old_orca_block = if old_orca_html.is_empty() {
-            String::new()
-        } else {
-            format!(r#"<div class="nodes">{old_orca_html}</div>"#)
-        };
-        return format!(r#"<h1>Health <span class="pill warn">UNKNOWN</span></h1><p class="notice warn">{}</p>{old_orca_block}{ops_html}"#, esc(why));
-    }
-    let status = data.facts.get("status").and_then(Value::as_str).unwrap_or(&data.state);
-    let pill = match status { "ok" => "ok", "UNKNOWN" => "warn", _ => "bad" };
-    let (g, bars) = (
-        data.facts.get("gauges").unwrap_or(&Value::Null),
-        data.facts.get("bars").unwrap_or(&Value::Null),
-    );
-    let list_html = |key: &str, cls: &str| {
-        let items: String = data.facts.get(key).and_then(Value::as_array).into_iter().flatten()
-            .filter_map(Value::as_str).map(|r| format!("<li>{}</li>", esc(r))).collect();
-        if items.is_empty() { String::new() } else { format!(r#"<ul class="notice {cls}">{items}</ul>"#) }
-    };
-    // An UNKNOWN status's reasons are its unmeasured gauges, so the notes are drawn only beside an ok or degraded one.
-    let notices_html = match status {
-        "UNKNOWN" => list_html("reasons", "warn"),
-        _ => format!("{}{}", list_html("reasons", "bad"), list_html("notes", "note")),
-    };
-    let unanswered_html: String = g["unanswered"].as_array().into_iter().flatten()
-        .filter_map(|c| serde_json::from_value::<UnansweredCall>(c.clone()).ok())
-        .map(|c| format!("<li>{}</li>", esc(&name_call(&c)))).collect();
-    let unanswered_html = if unanswered_html.is_empty() { String::new() } else { format!(r#"<ul class="notice note">{unanswered_html}</ul>"#) };
-    let con = data.facts.get("console").cloned().unwrap_or(Value::Null);
-    let con_bind = con["bind"].as_str().unwrap_or("");
-    let mut out = format!(
-        r#"<h1>Health <span class="pill {pill}">{}</span> <small><a href="{}">node history</a> · <a href="{}">activity</a></small></h1>{notices_html}<div class="nodes">\
-<div class="node"><h3>Front process</h3><dl><dt>PID</dt><dd>{}</dd><dt>Uptime</dt><dd>{}s</dd><dt>Calls</dt><dd>{}</dd><dt>Refused</dt><dd>{}</dd><dt>Unanswered</dt><dd>{} (max {}){unanswered_html}</dd><dt>Silent dials</dt><dd>{}</dd></dl></div>\
-<div class="node"><h3>Hook latency</h3><dl><dt>Hook calls</dt><dd>{}</dd><dt>Samples</dt><dd>{}</dd><dt>p50</dt><dd>{}</dd><dt>p95</dt><dd>{}</dd><dt>Bar</dt><dd>{}</dd></dl></div>\
-<div class="node"><h3>Chat page</h3><dl><dt>Samples</dt><dd>{}</dd><dt>p50</dt><dd>{}</dd><dt>p95</dt><dd>{}</dd><dt>Bar</dt><dd>{}</dd></dl></div>\
-<div class="node"><h3>Console</h3><dl><dt>Draws</dt><dd>{}</dd><dt>Median build</dt><dd>{}</dd><dt>Listener refusals</dt><dd>{}</dd><dt>Bind</dt><dd>{}:{}</dd></dl></div>\
-{old_orca_html}</div>"#,
-        esc(status), crate::node_history::PATH, crate::activity_page::PATH, g["pid"].as_u64().unwrap_or(0), g["uptime_s"].as_u64().unwrap_or(0),
-        g["total_calls"].as_u64().unwrap_or(0), g["refused_calls"].as_u64().unwrap_or(0),
-        g["unanswered_calls"].as_u64().unwrap_or(0), bars["unanswered_max"].as_u64().unwrap_or(0),
-        g["silent_dials"].as_u64().unwrap_or(0),
-        g["hook_calls"].as_u64().unwrap_or(0), g["hook_samples"].as_u64().unwrap_or(0),
-        esc(&fmt_ms(&g["hook_p50_ms"])), esc(&fmt_ms(&g["hook_p95_ms"])), esc(&fmt_ms(&bars["hook_p95_ms"])),
-        g["chat_page_samples"].as_u64().unwrap_or(0), esc(&fmt_ms(&g["chat_page_p50_ms"])),
-        esc(&fmt_ms(&g["chat_page_p95_ms"])), esc(&fmt_ms(&bars["chat_p95_ms"])),
-        con["draws"].as_u64().unwrap_or(0), esc(&fmt_ms(&con["median_build_ms"])),
-        con["listener_refusals"].as_u64().unwrap_or(0), esc(con_bind), con["port"].as_u64().unwrap_or(0),
-    );
-    out.push_str(&ops_html);
-    out
 }
 
 #[cfg(test)]
@@ -401,7 +288,7 @@ mod tests {
         let g = ok_gauges();
         let page = read_at(Some(&g), &metrics, &settings, metrics.started_at_s() + 1.0);
         assert_eq!(page.facts["console"]["listener_refusals"], json!(2), "{:?}", page.facts);
-        assert!(draw(&page).contains("Listener refusals"), "the count must be drawn, not only in facts");
+        assert!(crate::health_page::draw(&page, &serde_json::from_value(json!({"tab": "speed"})).unwrap()).contains("Listener refusals"), "the count must be drawn, not only in facts");
     }
 
     #[test]
@@ -444,7 +331,7 @@ mod hardening_tests {
             sources: Vec::new(),
             facts: Map::new(),
         };
-        let html = draw(&missing_both);
+        let html = crate::health_page::draw(&missing_both, &Map::new());
         assert!(html.contains(r#"class="pill warn""#), "expected warn pill: {html}");
         assert!(html.contains("Health"), "expected heading: {html}");
 
@@ -456,7 +343,7 @@ mod hardening_tests {
             sources: Vec::new(),
             facts: partial_facts,
         };
-        let html_partial = draw(&missing_bars);
+        let html_partial = crate::health_page::draw(&missing_bars, &Map::new());
         assert!(
             html_partial.contains(r#"class="pill bad""#),
             "expected bad pill: {html_partial}"

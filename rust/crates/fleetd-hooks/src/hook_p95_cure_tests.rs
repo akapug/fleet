@@ -588,7 +588,7 @@ fn file_write_dedups_per_call_ffi_facts_on_multipath_bash_and_edit() {
                         Ok(json!({ "exists": false, "kind": "missing", "error": "ENOENT" }))
                     }
                 }
-                "shared.top" => Ok(Value::Null),
+                "shared.top" | "seat.home" => Ok(Value::Null),
                 _ => Err(format!("unexpected fact {name}({args})")),
             }
         }
@@ -644,7 +644,6 @@ fn thread_rchar() -> u64 {
 #[cfg(target_os = "linux")]
 #[test]
 fn hook_policy_pretool_repeat_turn_door_bounded_rchar() {
-    use crate::chains::ChainConfig;
     use crate::duty::{HooksDuty, HooksDutyConfig};
     use fleetd_infra::duty::{Call as DutyCall, Duty, Roster};
     use std::io::Write as _;
@@ -687,7 +686,7 @@ fn hook_policy_pretool_repeat_turn_door_bounded_rchar() {
     }
     f.flush().unwrap();
 
-    let mut chain = ChainConfig::for_global(&root);
+    let mut chain = crate::rulewall::chain(&root);
     fs::write(
         rules_dir.join("noop.ts"),
         "export const descriptor = { id: \"noop\", events: [\"PreToolUse\"], phase: \"judge\", cost: \"cheap\", facts: [], effects: [] };\nexport function judge(_call: any, _host: any) { return { kind: \"abstain\" }; }\n",
@@ -772,7 +771,6 @@ fn hook_policy_pretool_repeat_turn_door_bounded_rchar() {
 #[cfg(target_os = "linux")]
 #[test]
 fn hook_policy_agy_preinvocation_checkpoint_bounded_rchar() {
-    use crate::chains::ChainConfig;
     use crate::duty::{HooksDuty, HooksDutyConfig};
     use fleetd_infra::duty::{Call as DutyCall, Duty, Roster};
     use std::io::Write as _;
@@ -848,7 +846,7 @@ fn hook_policy_agy_preinvocation_checkpoint_bounded_rchar() {
     )
     .unwrap();
 
-    let mut chain = ChainConfig::for_global(&root);
+    let mut chain = crate::rulewall::chain(&root);
     chain.rules_dir = None;
     chain.config_state = crate::chains::ConfigState::Configured;
     chain.settings.insert("hooks.agy_wake_pinned".into(), json!(false));

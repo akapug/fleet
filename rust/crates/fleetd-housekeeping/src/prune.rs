@@ -3,7 +3,7 @@
 use crate::CommandOutput;
 use fleetd_infra::argv::asks_help;
 use serde_json::json;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 
 /// Replacement command for the retired `fleet prune` verb.
@@ -38,19 +38,10 @@ pub const DEFAULT_PROTECTED_PATHS: [&str; 1] = ["~/.local/share/gt-keeper-hub"];
 /// Expand a leading `~` or `~/` using `HOME`.
 pub fn expand_tilde(raw: &str) -> PathBuf { fleetd_infra::fs::configwrite::expand_path(raw, None) }
 
-/// Normalize a path lexically (collapsing `.` and `..` without requiring existence).
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp { Component::CurDir => {} Component::ParentDir => { out.pop(); } other => out.push(other.as_os_str()) }
-    }
-    out
-}
-
 /// Lenient `realpath`: canonicalize the longest existing prefix and append remaining components.
 pub fn lenient_realpath(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) { return canon; }
-    let normalized = normalize_lexical(path);
+    let normalized = fleetd_infra::fs::normalize_lexical(path);
     let (mut tail, mut cur) = (Vec::new(), normalized.as_path());
     while let Some(parent) = cur.parent() {
         if let Some(name) = cur.file_name() { tail.push(name.to_os_string()); }
@@ -77,7 +68,7 @@ fn overlaps(a: &Path, b: &Path) -> bool { a == b || a.starts_with(b) || b.starts
 /// (i.e. a fence sits inside `path`). Empty path is blocked fail-closed.
 pub fn is_protected(path: &Path, fences_list: &[PathBuf]) -> bool {
     if path.as_os_str().is_empty() { return true; }
-    let (real, lex) = (lenient_realpath(path), normalize_lexical(path));
+    let (real, lex) = (lenient_realpath(path), fleetd_infra::fs::normalize_lexical(path));
     fences_list.iter().any(|f| overlaps(&real, f) || overlaps(&lex, f))
 }
 

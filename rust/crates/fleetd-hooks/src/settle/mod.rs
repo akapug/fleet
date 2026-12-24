@@ -13,7 +13,6 @@ pub(super) use fleetd_infra::pyjson::truthy_opt as py_truthy;
 
 pub mod afterfx;
 pub mod directives;
-pub mod endturn;
 mod fabbind;
 pub mod firelog;
 pub mod friction;
@@ -131,6 +130,11 @@ pub struct Settlement {
     /// runtime-session link this call's harness session re-points once the answer has left ([`after`]); none for a
     /// caller no native key proves and for an answer made elsewhere.
     pub canonical: Option<String>,
+    /// A Stop's rule notes (state-claim's correction, any rung's note) that a Stop's answer renders none of
+    /// (adapters.rs: the `aside` goes to stderr, and the seat never reads its own hook's stderr). Held here so
+    /// [`after`] keeps them in the session's state for the seat's next answer that carries notes to give
+    /// (crate::turnnote); empty for every other event, and for a Stop that refused or was denied.
+    pub held_notes: Vec<String>,
 }
 
 pub fn call_id(event: Event, attempt: Option<&str>, payload: &Map<String, Value>, minted: impl FnOnce() -> String) -> String {
@@ -231,15 +235,14 @@ pub fn after(env: &record::Env<'_>, s: &Settlement) {
         let session = s.payload.get("session_id").and_then(Value::as_str).unwrap_or("");
         turn_close(global_dir, session, None, s.at);
         clear_tools(global_dir, session, s.at);
+        crate::askedpane::at_stop(env, s);
+        crate::turnnote::at_stop(env, s);
     }
     for effect in &s.after {
         match effect.op.as_str() {
-            saiddone::RECORD if ends => saiddone::record_under_with_settings(
-                global_dir,
-                env.settings,
-                effect,
-                saiddone::ledger_max_bytes(env.settings),
-            ),
+            saiddone::RECORD if ends => {
+                saiddone::record_under(global_dir, effect, saiddone::ledger_max_bytes(env.settings))
+            }
             saiddone::SWALLOW => saiddone::swallow_logged(global_dir, effect),
             _ => {}
         }
@@ -260,13 +263,16 @@ const RUNG_WRITES: &[&str] = &["record", "firelog.followed", "fabbind.observe"];
 pub fn owns(effect: &ValidatedEffect) -> bool {
     // A spawn's lane reservation is released by its settlement's own answer (crate::settle::answered), never by the
     // journaled after-work: the TTL covers a process that died before it settled.
-    effect.op == "spawn_reservation" || friction::owns(effect)
+    // A pane send's custody is written by the chain with its verdict (crate::panecustody::commit).
+    effect.op == "spawn_reservation" || crate::panecustody::owns(effect) || friction::owns(effect)
         || intent::owns(effect)
         || owed::owns(effect)
         || effect.op == crate::powercompact::PRECOMPACT
         || effect.op == crate::powercompact::CONSUME
         || effect.op == crate::powercompact::SCORE
+        || effect.op == crate::powercompact::INCIDENT
         || effect.op == crate::powercompact::RULES_FILE
+        || effect.op == crate::answer_limit::HELD
         || effect.op == prompt::WHISPER_AFTER
         || effect.op == saiddone::RECORD
         || effect.op == saiddone::SWALLOW
@@ -282,7 +288,7 @@ pub fn owns(effect: &ValidatedEffect) -> bool {
 /// the answer reached the seat, released for the next start when it did not; and that fold's score, written as its one
 /// terminal row under the front's state root only when the answer reached the seat (crate::powercompact).
 pub fn answered(env: &record::Env<'_>, s: &Settlement, delivered: bool, fold_wait: std::time::Duration) {
-    if delivered && matches!(s.event, Event::PostToolUse | Event::PostToolUseFailure) && s.action.contains("see why: ") {
+    if delivered && matches!(s.event, Event::PostToolUse | Event::PostToolUseFailure) && s.action.contains(crate::pa_hint::test_failure::NOTE) {
         prompt::record_test_hint(env, s);
     }
     // The spawn door's lane reservation (crate::spawnreserve): an answer that was refused, or never delivered, drops
@@ -296,6 +302,9 @@ pub fn answered(env: &record::Env<'_>, s: &Settlement, delivered: bool, fold_wai
             continue;
         }
         let _ = crate::spawnreserve::release(env.state_root, id);
+    }
+    for effect in s.after.iter().filter(|e| e.op == crate::answer_limit::HELD && !delivered) {
+        crate::answer_limit::settle(env.state_root, effect);
     }
     for effect in s.after.iter().filter(|e| e.op == crate::powercompact::CONSUME) {
         if delivered {
@@ -320,7 +329,6 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
     if s.event == Event::Stop {
         stopreads::record(env, s);
         autofold_turn_ended(env, s);
-        endturn::at_stop(env, s);
         // `edit_check.*`: the turn end runs every still-pending check for the session at once.
         crate::editcheck::settle_stop(env.global_dir, s);
         return Ok(());
@@ -358,10 +366,6 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
     if !matches!(s.event, Event::PostToolUse | Event::PostToolUseFailure) {
         return Ok(());
     }
-    // The end-of-turn hint's follow count: did this call run the assistant call's hinted tool?
-    if s.event == Event::PostToolUse {
-        endturn::follow(env, &s.payload);
-    }
     owed::work(env.global_dir, s);
     let mut payload = s.payload.clone();
     // Only the record rung sees the command inside the measuring trap. Keep the original
@@ -371,6 +375,8 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
         if let Some(Value::String(cmd)) = payload.get_mut("tool_input").and_then(|v| v.get_mut("command")) {
             if let Some(inner) = crate::hubcost::recorded_operand(env.global_dir, id, cmd) {
                 *cmd = inner;
+            } else {
+                *cmd = fleetd_chat::delivery::without_own_call(cmd).to_owned();
             }
         }
     }
@@ -488,12 +494,11 @@ pub(super) fn read(path: &Path) -> Option<PyJson> {
     pyjson::loads(&String::from_utf8(read_regular(path).ok()?).ok()?)
 }
 
-const COUNTERS_CACHE_CAP: usize = 256;
-const COUNTERS_RACY_NS: i128 = 2_000_000_000;
-type CountersStamp = (u64, u64, u64, i128, i128);
+const COUNTERS_CACHE_CAP: usize = 512;
 
 struct CountersCacheEntry {
-    stamp: CountersStamp,
+    stamp: fleetd_infra::filecache::FileStamp,
+    self_written: bool,
     doc: PyJson,
     approx_bytes: usize,
 }
@@ -505,63 +510,48 @@ fn counters_cache() -> &'static std::sync::Mutex<Vec<(PathBuf, CountersCacheEntr
     COUNTERS_CACHE.get_or_init(Default::default)
 }
 
-fn counters_stamp(meta: &std::fs::Metadata) -> Option<CountersStamp> {
-    use std::os::unix::fs::MetadataExt as _;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let mtime_ns = i128::from(meta.mtime())
-        .checked_mul(1_000_000_000)?
-        .checked_add(i128::from(meta.mtime_nsec()))?;
-    let ctime_ns = i128::from(meta.ctime())
-        .checked_mul(1_000_000_000)?
-        .checked_add(i128::from(meta.ctime_nsec()))?;
-    Some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
-}
-
-fn counters_settled(stamp: CountersStamp) -> bool {
-    let Some(now) = fleetd_infra::time::unix_now_ns() else {
-        return false;
-    };
-    let latest = stamp.3.max(stamp.4);
-    latest <= now && now.saturating_sub(latest) >= COUNTERS_RACY_NS
-}
-
-fn counters_cache_put(path: PathBuf, stamp: CountersStamp, doc: PyJson, serialized_len: usize) {
+fn counters_cache_put(
+    path: PathBuf,
+    stamp: fleetd_infra::filecache::FileStamp,
+    self_written: bool,
+    doc: PyJson,
+    serialized_len: usize,
+) {
     let approx_bytes = path
         .as_os_str()
         .len()
         .saturating_add(serialized_len.saturating_mul(2))
         .saturating_add(128);
     let mut held = counters_cache().lock().unwrap_or_else(|e| e.into_inner());
-    held.retain(|(p, _)| p != &path);
-    while held.len() >= COUNTERS_CACHE_CAP {
-        held.remove(0);
-    }
-    held.push((path, CountersCacheEntry { stamp, doc, approx_bytes }));
+    fleetd_infra::filecache::hold_newest(
+        &mut held,
+        COUNTERS_CACHE_CAP,
+        (path, CountersCacheEntry { stamp, self_written, doc, approx_bytes }),
+        |a, b| a.0 == b.0,
+    );
 }
 
 fn cache_written_counters(path: &Path, doc: &PyJson, serialized_len: usize) {
-    match std::fs::symlink_metadata(path).ok().and_then(|m| counters_stamp(&m)) {
-        Some(stamp) => counters_cache_put(path.to_path_buf(), stamp, doc.clone(), serialized_len),
+    match fleetd_infra::filecache::FileStamp::of_file(path) {
+        Some(stamp) => counters_cache_put(path.to_path_buf(), stamp, true, doc.clone(), serialized_len),
         None => invalidate_counters_cache(path),
     }
 }
 
-/// Drop `path` from the bounded `counters.json` cache (used after external/alternate atomic writes).
+/// Drop `path` from the bounded session-state JSON cache (used after external/alternate atomic writes).
 pub(crate) fn invalidate_counters_cache(path: &Path) {
     if let Some(cache) = COUNTERS_CACHE.get() {
         cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
     }
 }
 
-/// Process-wide heap census reading for the bounded stat-keyed `counters.json` cache.
+/// Process-wide heap census reading for the bounded stat-keyed session JSON cache.
 pub(crate) fn counters_census() -> Vec<fleetd_infra::heap::Reading> {
     use fleetd_infra::heap::Reading;
     let base = Reading::new(
         "hooks.settle.counters",
         "settle/mod.rs:COUNTERS_CACHE",
-        "COUNTERS_CACHE_CAP (256) settled stat-keyed session counters.json cache",
+        "COUNTERS_CACHE_CAP (512) stat-keyed session JSON cache",
     )
     .bound(COUNTERS_CACHE_CAP);
     match COUNTERS_CACHE.get() {
@@ -576,31 +566,22 @@ pub(crate) fn counters_census() -> Vec<fleetd_infra::heap::Reading> {
     }
 }
 
-/// Read `<session>/counters.json` through the bounded stat-keyed cache.
-/// Returns a cached copy with zero file reads only when `symlink_metadata` proves a regular file
-/// with matching `(dev, ino, size, mtime_ns, ctime_ns)` outside the 2 s racy-clean window; symlinks,
+/// Read `<session>/{counters,in-flight-tools,closed-tools,tool-signals}.json` through the bounded stat-keyed cache.
+/// Serves with zero file reads when `symlink_metadata` proves a regular file with matching
+/// `(dev, ino, size, mtime_ns, ctime_ns)` that was either written atomically by this process
+/// (fresh inode via `replace_unsynced`) or settled past the 2 s racy-clean window; symlinks,
 /// non-regular files, and errors evict the entry and fail closed (`None`).
 pub(crate) fn read_counters(path: &Path) -> Option<PyJson> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(_) => {
-            invalidate_counters_cache(path);
-            return None;
-        }
-    };
-    let Some(stamp) = counters_stamp(&meta) else {
+    let Some(stamp) = fleetd_infra::filecache::FileStamp::of_file(path) else {
         invalidate_counters_cache(path);
         return None;
     };
-    if counters_settled(stamp) {
+    {
         let mut held = counters_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held.iter().position(|(p, _)| p == path) {
-            if held[pos].1.stamp == stamp {
+            if held[pos].1.stamp == stamp && (held[pos].1.self_written || stamp.settled()) {
                 let doc = held[pos].1.doc.clone();
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return Some(doc);
             }
             held.remove(pos);
@@ -618,12 +599,8 @@ pub(crate) fn read_counters(path: &Path) -> Option<PyJson> {
         invalidate_counters_cache(path);
         return None;
     };
-    if std::fs::symlink_metadata(path)
-        .ok()
-        .and_then(|m| counters_stamp(&m))
-        == Some(stamp)
-    {
-        counters_cache_put(path.to_path_buf(), stamp, doc.clone(), serialized_len);
+    if fleetd_infra::filecache::FileStamp::of_file(path) == Some(stamp) {
+        counters_cache_put(path.to_path_buf(), stamp, false, doc.clone(), serialized_len);
     } else {
         invalidate_counters_cache(path);
     }
@@ -689,16 +666,6 @@ fn stamp(entry: &PyJson) -> f64 {
 }
 
 pub(super) use crate::facts::truthy;
-
-pub(crate) fn pk_slug(s: &str) -> String {
-    let replaced: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect();
-    let cut: String = replaced.trim_matches('-').to_ascii_lowercase().chars().take(60).collect();
-    if cut.is_empty() {
-        "default".to_string()
-    } else {
-        cut
-    }
-}
 
 /// Python `str(v)` for a payload scalar (a container as its JSON).
 pub(super) fn py_str(v: &Value) -> String {
@@ -778,23 +745,6 @@ pub fn turn_close(global_dir: &Path, session: &str, failure: Option<&Failure<'_>
     write_counters(&path, &doc);
 }
 
-static TURN_ENDED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-pub fn turn_ended(state_root: &Path, session: &str, seat: Option<&str>, at: f64) -> Result<(), String> {
-    if session.is_empty() {
-        return Ok(());
-    }
-    let dir = state_root.join(".state");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    let at = (at * 1000.0).round() / 1000.0;
-    let seq = TURN_ENDED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let op_id = format!("turnend-{}-{}-{seq}", std::process::id(), (at * 1e6) as u64);
-    let row = serde_json::json!({"at": at, "event": "Stop", "op_id": op_id, "seat": seat.filter(|s| !s.is_empty())});
-    crate::calibrate::append_jsonl(&dir.join("turn-ended.jsonl"), &[row])
-        .map_err(|e| format!("turn-ended append: {e}"))?;
-    Ok(())
-}
-
 /// `record.turn_open`: close the prior open turn and open this prompt's in counters.json, never moving backwards. A
 /// subagent's prompt, a session id that is not one, or a transcript of another session opens nothing.
 pub fn turn_open(global_dir: &Path, payload: &Map<String, Value>, at: f64) {
@@ -862,14 +812,14 @@ pub fn tool_open(global_dir: &Path, session: &str, tool: &str, tool_id: &str, at
         return;
     };
     if check_closed {
-        if let Some(PyJson::Array(left)) = read(&sd.join(CLOSED_FILE)) {
+        if let Some(PyJson::Array(left)) = read_counters(&sd.join(CLOSED_FILE)) {
             if left.iter().any(|t| t.as_str() == Some(tool_id)) {
                 return;
             }
         }
     }
     let path = sd.join(INFLIGHT_FILE);
-    let mut inflight = match read(&path) {
+    let mut inflight = match read_counters(&path) {
         Some(doc @ PyJson::Object(_)) => doc,
         _ => PyJson::Object(Vec::new()),
     };
@@ -880,7 +830,7 @@ pub fn tool_open(global_dir: &Path, session: &str, tool: &str, tool_id: &str, at
             pairs.drain(..pairs.len() - INFLIGHT_KEEP);
         }
     }
-    write(&path, &inflight);
+    write_counters(&path, &inflight);
 }
 
 /// `pretool.tool_close`: the call leaves the in-flight set; a guarded call not in flight yet is remembered as left.
@@ -897,10 +847,10 @@ pub fn tool_close(global_dir: &Path, session: &str, tool: &str, tool_id: &str) {
     let Some(_held) = locked(&sd) else {
         return;
     };
-    match read(&path) {
+    match read_counters(&path) {
         Some(PyJson::Object(mut pairs)) if pairs.iter().any(|(k, _)| k == tool_id) => {
             pairs.retain(|(k, _)| k != tool_id);
-            write(&path, &PyJson::Object(pairs));
+            write_counters(&path, &PyJson::Object(pairs));
         }
         _ if guarded => left(&sd, tool_id),
         _ => {}
@@ -910,7 +860,7 @@ pub fn tool_close(global_dir: &Path, session: &str, tool: &str, tool_id: &str) {
 /// `pretool._left`: `tool_id` among the last CLOSED_KEEP guarded calls that left before they were opened. Under the lock.
 fn left(sd: &Path, tool_id: &str) {
     let path = sd.join(CLOSED_FILE);
-    let mut kept: Vec<PyJson> = match read(&path) {
+    let mut kept: Vec<PyJson> = match read_counters(&path) {
         Some(PyJson::Array(items)) => items
             .into_iter()
             .map(|t| match t {
@@ -926,7 +876,7 @@ fn left(sd: &Path, tool_id: &str) {
         kept.drain(..kept.len() + 1 - CLOSED_KEEP);
     }
     kept.push(PyJson::str(tool_id));
-    write(&path, &PyJson::Array(kept));
+    write_counters(&path, &PyJson::Array(kept));
 }
 
 /// `pretool.clear_tools`: the turn ended at `at`; a call opened after it is the next turn's and stays.
@@ -942,12 +892,53 @@ pub fn clear_tools(global_dir: &Path, session: &str, at: f64) {
     let Some(_held) = locked(&sd) else {
         return;
     };
-    let kept = match read(&path) {
+    let kept = match read_counters(&path) {
         Some(PyJson::Object(pairs)) => pairs
             .into_iter()
             .filter(|(_, v)| matches!(v, PyJson::Object(_)) && stamp(v) > at)
             .collect(),
         _ => Vec::new(),
     };
-    write(&path, &PyJson::Object(kept));
+    write_counters(&path, &PyJson::Object(kept));
+}
+
+#[cfg(test)]
+mod session_cache_tests {
+    use super::*;
+
+    #[test]
+    fn rapid_self_written_session_state_reads_stay_cached() {
+        let dir = std::env::temp_dir().join(format!("g5-settle-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sid = "sess-rapid-1";
+        let sd = session_dir(&dir, sid);
+        std::fs::create_dir_all(&sd).unwrap();
+        let mut seed = PyJson::obj([("v", PyJson::int(1)), ("note", PyJson::str(&"x".repeat(20_000)))]);
+        write_counters(&sd.join("counters.json"), &seed);
+        let settings = BTreeMap::new();
+        let env = record::Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
+        let call = |i: usize| {
+            let tid = format!("toolu_{i}");
+            tool_open(&dir, sid, "Read", &tid, 1_800_000_000.0 + i as f64, false);
+            tool_close(&dir, sid, "Read", &tid);
+            let mut p = Map::new();
+            p.insert("session_id".into(), Value::String(sid.into()));
+            p.insert("tool_name".into(), Value::String("Read".into()));
+            p.insert("tool_use_id".into(), Value::String(tid));
+            p.insert("hook_event_name".into(), Value::String("PostToolUse".into()));
+            record::record(&env, &p, 1_800_000_000.0 + i as f64, Some(&format!("k{i}"))).unwrap();
+        };
+        call(0);
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for i in 1..20 {
+            call(i);
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(warm_rchar < 16_384, "19 rapid settle cycles read {warm_rchar} B");
+        seed.set("passive-streak", PyJson::int(77));
+        let text = format!("{}\n", pyjson::dumps_indented(&seed, 2));
+        replace_unsynced(&sd.join("counters.json"), text.as_bytes(), ReplaceOptions { mode: 0o644 }).unwrap();
+        assert_eq!(py_int(read_counters(&sd.join("counters.json")).unwrap().get("passive-streak")), 77);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

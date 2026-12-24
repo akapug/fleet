@@ -201,7 +201,11 @@ impl ChatDuty {
                 &self.store.chat_dir,
                 Arc::new(crate::wake::PlaneSink(Arc::clone(&self.wake))),
             );
-            let _ = w.start();
+            if !w.start() {
+                if let Some(why) = w.watch_why() {
+                    eprintln!("fleetd-chat: room watch unavailable, falling back to polling: {why}");
+                }
+            }
             w
         })
     }
@@ -216,6 +220,13 @@ impl ChatDuty {
 
     pub fn store(&self) -> &ChatStore {
         &self.store
+    }
+
+    /// The store as this call sees it: whether it is the seat's own run, from its process's environment as the front read
+    /// it ([`crate::delivery::OWN_CALL`]). Every op that asks `delivery::delegate_marked` asks it of this store.
+    pub(crate) fn store_for(&self, call: &Call<'_>) -> ChatStore {
+        let own = call.request.get("env").and_then(|e| e.get(crate::delivery::OWN_CALL)).and_then(Value::as_str);
+        self.store.clone().with_own_call(own)
     }
 
     /// Duty 9's settings view, for the resident passes the front mounts on duty 5's clock (`flushwatch::Pass`).
@@ -242,8 +253,13 @@ impl ChatDuty {
         crate::pending::Pending { store: &self.store, settings: &self.settings }.owed_counts(seats)
     }
 
+    /// The asks that wait for `seat`'s answer (`Pending::open_asks`).
+    pub fn open_asks(&self, seat: &str) -> Result<Vec<crate::inbox::OpenAsk>, String> {
+        crate::pending::Pending { store: &self.store, settings: &self.settings }.open_asks(seat)
+    }
+
     /// Oldest unanswered Layer-7 A2A comms row timestamp (epoch seconds) per seat, or `Err(why)` on read fault.
-    pub fn oldest_comms_owed_at(&self, seats: &[String]) -> std::collections::BTreeMap<String, Result<Option<f64>, String>> {
+    pub fn oldest_comms_owed_at(&self, seats: &[String]) -> std::collections::BTreeMap<String, Result<Option<(f64, String)>, String>> {
         crate::pending::Pending { store: &self.store, settings: &self.settings }.oldest_comms_owed_at(seats)
     }
 
@@ -279,6 +295,9 @@ impl Duty for ChatDuty {
     }
 
     fn serving(&self) {
+        if crate::askedbefore::enabled(self.store.settings_root()) {
+            crate::askedbefore::warm(self.store.settings_root().to_path_buf());
+        }
         if self.root.join(crate::outbox::SETTINGS_FILE).exists() {
             let key_of = crate::outbox::keys_in(self.store.settings_root().to_path_buf(), self.settings.foreign("seats.key_dir"));
             self.outbox.get_or_init(|| crate::outbox::Watch::new(self.root.clone(), key_of)).start();
@@ -322,6 +341,12 @@ impl Duty for ChatDuty {
             "chat.post_prepare" => Some(chat_post_prepare_writes as Writes),
             _ => None,
         }
+    }
+
+    /// A call that names a session, or confirms a ring one was offered, may settle rows for its seat: it is asked whether it
+    /// is the seat's own run (`store_for`).
+    fn caller_env(&self, request: &Map<String, Value>) -> &'static [&'static str] {
+        if ["session", "ring"].iter().any(|k| request.contains_key(*k)) { &[crate::delivery::OWN_CALL] } else { &[] }
     }
 
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {
@@ -415,7 +440,8 @@ impl ChatDuty {
     fn op_read(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let me = caller_name(call)?;
         let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
-        readop::read_op(&self.reader(&me), call.request, any).map(Value::Object)
+        let store = self.store_for(call);
+        readop::read_op(&Reader { store: &store, ..self.reader(&me) }, call.request, any).map(Value::Object)
     }
 
     /// The whole board's activity: every seat's 48-hour bucket grid, read incrementally from the chat store. The
@@ -545,7 +571,7 @@ impl ChatDuty {
                 crate::nativejoin::write_veto(&self.store, sid, false, &me).map_err(|e| join_refused(&e))?;
             }
         }
-        self.wake.notify();
+        self.wake.notify_seat(roster::aliases_for(&self.store, &me));
         let banner_room = entry.extra.get("home_room").and_then(Value::as_str).filter(|r| !r.is_empty())
             .or(room).unwrap_or("main").to_string();
         let spent_ms = started.elapsed().as_millis();

@@ -1,11 +1,13 @@
+//! Each row names one of fleet's writers (`WRITERS`, and `OUTSIDE` for what lies outside a Claude home); the
+//! outside-writers check (checks/outsidewriters.go) holds each writer in the source to saying whose file it writes.
+//!
 //! What it ports natively:
 //! - help (`-h`, `--help`, including alongside `--json` or `--page`) as `USAGE`;
 //! - `argv.guard_tail`'s refusals of unknown flags (with near-miss suggestion) and unexpected positionals;
 //! - `--page` prints `docs/what-fleet-changes-in-claude-code.md`, embedded in the binary at build time.
 //!   It takes precedence over `--json`, as in `claudewrites.serve`;
 //! - bare `fleet claude-changes` and `fleet claude-changes --json`: all 22 writer rows, settings-driven home globbing
-//!   and value comparisons (reading every setting from `SettingsReadMount`, never hardcoded), and the `fleetd/` writer
-//!   census (`scan`, `undeclared`, `coverage`).
+//!   and value comparisons (reading every setting from `SettingsReadMount`, never hardcoded).
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -28,67 +30,6 @@ const USAGE: &str = concat!(
 
 /// claudewrites.py `PAGE` (docs/what-fleet-changes-in-claude-code.md), shipped in this binary.
 const PAGE: &str = include_str!("../../../../docs/what-fleet-changes-in-claude-code.md");
-
-const SCANNED_ROOTS: &[&str] = &["fleetd/"];
-const UNSCANNED_ROOTS: &[&str] = &[
-    "scripts/deploy.py (the hook switch)",
-    "scripts/seat_config.py (the seat render)",
-];
-
-const CLAUDE_FILES: &[&str] = &["settings.json", ".claude.json", "CLAUDE.md", "claude_shim.sh"];
-const CLAUDE_HOMES: &[&str] = &[
-    ".claude",
-    "config_home",
-    "claude_homes",
-    "hook_homes",
-    "CLAUDE_CONFIG_DIR",
-    "claude-homes",
-    "claude_shim",
-    "claude-profiles",
-    "fleet-claude-home",
-];
-const STREAMS: &[&str] = &["sys.stderr.", "sys.stdout."];
-
-const WRITE_CALL_NAMES: &[&str] = &[
-    "atomic_write",
-    "write",
-    "_write",
-    "_swap_in",
-    "write_text",
-    "dump",
-    "symlink",
-    "link",
-    "rename",
-    "os.replace",
-    "os.symlink",
-    "os.link",
-    "os.rename",
-];
-
-const EXCUSED_MODULES: &[&str] = &[
-    "fleetd/compose.py",
-    "fleetd/settingsops.py",
-    "fleetd/settings_products.py",
-    "fleetd/console_supply.py",
-    "fleetd/calibrate.py",
-    "fleetd/timerprobe.py",
-    "fleetd/tuning.py",
-    "fleetd/ownerweb.py",
-    "fleetd/hooks/friction.py",
-    "fleetd/hooks/settings.py",
-    "fleetd/seats/mcp.py",
-    "fleetd/seats/verbs.py",
-    "fleetd/seats/procs.py",
-    "fleetd/seats/doctor.py",
-    "fleetd/bones/precompute.py",
-    "fleetd/__main__.py",
-    "fleetd/accountsstore.py",
-    "fleetd/console_configs.py",
-    "fleetd/usageread.py",
-    "fleetd/seats/freezeverb.py",
-    "fleetd/seats/fold.py",
-    "fleetd/seats/foldresume.py",
-];
 
 const SUBAGENT_CACHE_TTLS: &[&str] = &["1h", "5m"];
 const STATUS_MARK: &str = "[fleet seat] ";
@@ -194,32 +135,6 @@ fn realpath_str(p: &Path) -> String {
         .into_owned()
 }
 
-fn glob_match_segment(pat: &str, text: &str) -> bool {
-    let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), text.chars().collect());
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_p = Some(pi);
-            pi += 1;
-            star_t = ti;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
 /// Simple filesystem glob supporting `*` and `?` in path segments (matches Python `glob.glob` for home patterns).
 fn glob_paths(pattern: &str) -> Vec<String> {
     if !pattern.contains('*') && !pattern.contains('?') {
@@ -251,7 +166,7 @@ fn glob_paths(pattern: &str) -> Vec<String> {
                     if name.starts_with('.') && !seg.starts_with('.') {
                         continue;
                     }
-                    if glob_match_segment(seg, &name) {
+                    if fleetd_infra::glob::fnmatch_case(&name, seg) {
                         next.push(base.join(name));
                     }
                 }
@@ -908,7 +823,7 @@ const WRITERS: &[WriterDef] = &[
         file: "settings.json env",
         homes: Some("seatconfig.claude_homes"),
         setting: Some("autoswitch.account_copy_auto_send"),
-        why: "On a shared account's home a seat goes on after an account switch without Claude Code's question; a project's own account keeps it.",
+        why: "On a shared account's home a seat goes on after an account switch without Claude Code's question; a project's own account, and one your settings do not name yours, keeps it.",
         reader: ReaderKind::PerHome(read_account_question),
     },
     WriterDef {
@@ -935,7 +850,7 @@ const WRITERS: &[WriterDef] = &[
         file: "settings.json skillOverrides",
         homes: Some("seatconfig.claude_homes"),
         setting: Some("skills.rest_listing"),
-        why: "Every hub skill outside skills.front is hidden from the model's listing; it loads by trigger or /name.",
+        why: "Every hub skill outside skills.front is listed by name alone; the model or /name still loads it.",
         reader: ReaderKind::PerHome(read_listing),
     },
     WriterDef {
@@ -944,7 +859,7 @@ const WRITERS: &[WriterDef] = &[
         file: "settings.json",
         homes: Some("corpus.claude_config_globs"),
         setting: Some("corpus.claude_cleanup_days"),
-        why: "Transcripts are kept ~100 years instead of Claude's 30-day default, which deleted them on each launch. A home of yours is raised only when your settings name the key.",
+        why: "Only `fleet corpus backup` writes it: it keeps transcripts ~100 years instead of Claude's 30-day default. A home of yours is raised only when your settings name the key.",
         reader: ReaderKind::PerHome(read_retention),
     },
     WriterDef {
@@ -1052,7 +967,7 @@ const WRITERS: &[WriterDef] = &[
         file: ".claude.json",
         homes: None,
         setting: None,
-        why: "Only `fleet projects move --apply`: re-keys the trust map and session index after a project directory moves.",
+        why: "Fleet does not change this when you move a project folder: Claude Code's folder trust and session history stay with the old path.",
         reader: ReaderKind::Machine(read_trust),
     },
     WriterDef {
@@ -1070,7 +985,7 @@ const WRITERS: &[WriterDef] = &[
         file: "~/.local/bin/claude",
         homes: None,
         setting: None,
-        why: "The `claude` on PATH is fleet's shim: it sets the work tmp dir, routes --resume, and wraps the pane in a slice.",
+        why: "A release may carry its own start script for `claude`; the public ones carry none and leave this file alone.",
         reader: ReaderKind::Machine(read_shim),
     },
 ];
@@ -1109,7 +1024,7 @@ const OUTSIDE: &[OutsideDef] = &[
     },
     OutsideDef {
         place: Place::Words("seats.vendor_cli_trust_file"),
-        when: "an agent of that program is added or starts: its project folder is marked as trusted",
+        when: "an agent of that program starts: its project folder is marked as trusted",
         undo: "delete your agents' folders from the list",
         off: None,
     },
@@ -1121,21 +1036,45 @@ const OUTSIDE: &[OutsideDef] = &[
     },
     OutsideDef {
         place: Place::At("<project>/.git/config"),
-        when: "`fleet projects add --apply`",
-        undo: "`git config --unset fab.trunkRef; git config --unset fab.trunkRemote` in the project",
+        when: "`fleet projects add --apply`, and each lane an agent claims",
+        undo: "`git config --unset fab.trunkRef; git config --unset fab.trunkRemote` in the project; `git branch -D lane/NAME` takes a lane's lines out with its branch",
         off: None,
     },
     OutsideDef {
         place: Place::At("~/.config/orca/claude-profiles/*"),
-        when: "every few minutes, in each Claude account Orca keeps, also one that no agent of yours uses: one flag in its `.claude.json`",
+        when: "only once you turn `precompute.force_all_homes` on, then every few minutes, in each Claude account Orca keeps, also one that no agent of yours uses: one flag in its `.claude.json`",
         undo: "nothing: it is Claude Code's own cache, and Claude Code fetches it again",
         off: Some("precompute.force_all_homes"),
     },
     OutsideDef {
         place: Place::Setting("gcloop.trash_dir"),
         when: "cleanup moves old logs and finished work here and deletes nothing",
-        undo: "look through `gcloop`, `work-gc` and `fleet-disk` in it, then delete them",
+        undo: "look through `gcloop`, `work-gc` and `fleet-disk` in it, then delete them; the setting stops the server's own cleanup, not a `fab work gc --apply` you run",
         off: Some("gcloop.enabled"),
+    },
+    OutsideDef {
+        place: Place::At("<mount>/.fleet-trash"),
+        when: "the same cleanup, for a file on another disk or mount: the folder is at the top of that mount",
+        undo: "look through it, then delete it",
+        off: Some("gcloop.enabled"),
+    },
+    OutsideDef {
+        place: Place::At("~/corpus-archive"),
+        when: "only when you run `fleet corpus backup`: copies of your agents' transcripts and your own",
+        undo: "delete it if you do not want the copies",
+        off: None,
+    },
+    OutsideDef {
+        place: Place::Setting("owner_web.config_backups_dir"),
+        when: "Fleet changes a settings file of an agent program: copies of the file as it was before",
+        undo: "delete it if you do not want the copies",
+        off: None,
+    },
+    OutsideDef {
+        place: Place::At("~/.local/bin/agent"),
+        when: "only when it is a broken link into `~/.grok`: it then leads to Grok's own `agent` again",
+        undo: "nothing: it is Grok's link",
+        off: Some("incidents.effects_enabled"),
     },
 ];
 
@@ -1146,12 +1085,10 @@ struct OutsideRow {
     off: Option<&'static str>,
 }
 
-/// The rows of [`OUTSIDE`] with the places the settings name now. A word that lies in the seat's own folder is Fleet's, and
-/// a row whose switch reads off is no write of this machine.
-fn outside_rows(text: impl Fn(&str) -> Option<String>, words: impl Fn(&str) -> Option<Vec<String>>, on: impl Fn(&str) -> bool) -> Vec<OutsideRow> {
+/// The rows of [`OUTSIDE`] with the places the settings name now. A word that lies in the seat's own folder is Fleet's.
+fn outside_rows(text: impl Fn(&str) -> Option<String>, words: impl Fn(&str) -> Option<Vec<String>>) -> Vec<OutsideRow> {
     OUTSIDE
         .iter()
-        .filter(|def| def.off.is_none_or(&on))
         .flat_map(|def| {
             let mut paths: Vec<String> = match def.place {
                 Place::At(path) => vec![path.to_owned()],
@@ -1249,196 +1186,6 @@ fn build_rows(ctx: &Ctx<'_>) -> Vec<ChangeRow> {
     out
 }
 
-fn strip_py_strings_and_comments(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            let quote = b;
-            let triple = i + 2 < bytes.len() && bytes[i + 1] == quote && bytes[i + 2] == quote;
-            if triple {
-                i += 3;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        if bytes[i + 1] == b'\n' {
-                            out.push('\n');
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    if i + 2 < bytes.len() && bytes[i] == quote && bytes[i + 1] == quote && bytes[i + 2] == quote {
-                        i += 3;
-                        break;
-                    }
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            } else {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            out.push(' ');
-            continue;
-        }
-        if let Some(ch) = source[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn has_write_call_in_def(source: &str) -> bool {
-    let stripped = strip_py_strings_and_comments(source);
-    let mut in_def = false;
-    for line in stripped.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
-            in_def = true;
-            continue;
-        }
-        if !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.is_empty() {
-            in_def = false;
-        }
-        if !in_def {
-            continue;
-        }
-        for call in WRITE_CALL_NAMES {
-            let needle = format!("{call}(");
-            let mut rest = trimmed;
-            while let Some(idx) = rest.find(&needle) {
-                let before_ok = idx == 0
-                    || !rest[..idx].chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_');
-                // A call on the process's own streams (`sys.stderr.write(...)`) is a terminal notice, never a file in a
-                // home: claudewrites.py _STREAMS skips it, so this census does too.
-                let on_stream = STREAMS.iter().any(|s| rest[..idx].ends_with(s));
-                if before_ok && !on_stream {
-                    return true;
-                }
-                rest = &rest[idx + 1..];
-            }
-        }
-    }
-    false
-}
-
-fn declares_no_home_writes(source: &str) -> bool {
-    for line in source.lines() {
-        if line.starts_with(' ') || line.starts_with('\t') {
-            continue;
-        }
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("CLAUDE_HOME_WRITES") {
-            let r = rest.trim_start();
-            if let Some(after_eq) = r.strip_prefix('=') {
-                let val = after_eq.split('#').next().unwrap_or("").trim();
-                if val == "None" {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn scan_fleetd(root: &Path) -> (Vec<String>, Vec<(String, String)>) {
-    let mut found = Vec::new();
-    let mut skipped = Vec::new();
-    let declared: HashSet<&str> = WRITERS.iter().map(|w| w.site.split(':').next().unwrap_or(w.site)).collect();
-    let excused: HashSet<&str> = EXCUSED_MODULES.iter().copied().collect();
-
-    fn walk(
-        root: &Path,
-        dir: &Path,
-        found: &mut Vec<String>,
-        skipped: &mut Vec<(String, String)>,
-        declared: &HashSet<&str>,
-        excused: &HashSet<&str>,
-    ) {
-        let rd = match fs::read_dir(dir) {
-            Ok(r) => r,
-            Err(e) => {
-                let rel = dir.strip_prefix(root).unwrap_or(dir).to_string_lossy().into_owned();
-                let why = if e.kind() == std::io::ErrorKind::NotFound {
-                    "not in this release (fleet ships no Python writer modules), so no writer module was read".to_string()
-                } else {
-                    format!("unreadable directory ({e})")
-                };
-                skipped.push((rel, why));
-                return;
-            }
-        };
-        let mut subdirs = Vec::new();
-        let mut files = Vec::new();
-        for entry in rd.filter_map(|e| e.ok()) {
-            let Ok(name) = entry.file_name().into_string() else { continue };
-            let p = entry.path();
-            if p.is_dir() {
-                if name != "__pycache__" {
-                    subdirs.push((name, p));
-                }
-            } else if name.ends_with(".py") {
-                files.push((name, p));
-            }
-        }
-        subdirs.sort_by(|a, b| a.0.cmp(&b.0));
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (_, path) in files {
-            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
-            let raw = match fs::read(&path) {
-                Ok(b) => b,
-                Err(e) => {
-                    skipped.push((rel, format!("unreadable ({e})")));
-                    continue;
-                }
-            };
-            let source = String::from_utf8_lossy(&raw);
-            if !CLAUDE_FILES.iter().any(|m| source.contains(m)) {
-                continue;
-            }
-            if !CLAUDE_HOMES.iter().any(|w| source.contains(w)) {
-                continue;
-            }
-            if has_write_call_in_def(&source)
-                && !declared.contains(rel.as_str())
-                && !excused.contains(rel.as_str())
-                && !declares_no_home_writes(&source)
-            {
-                found.push(rel);
-            }
-        }
-        for (_, sub) in subdirs {
-            walk(root, &sub, found, skipped, declared, excused);
-        }
-    }
-
-    let base = root.join("fleetd");
-    walk(root, &base, &mut found, &mut skipped, &declared, &excused);
-    (found, skipped)
-}
-
 fn render_outside(rows: &[OutsideRow], user_home: &str) -> Vec<String> {
     let mut lines = vec![String::new(), "  OUTSIDE Claude Code's folders and Fleet's own, Fleet writes here too:".to_owned()];
     for row in rows {
@@ -1451,7 +1198,7 @@ fn render_outside(rows: &[OutsideRow], user_home: &str) -> Vec<String> {
     lines
 }
 
-fn render_text(rows: &[ChangeRow], outside: &[String], undeclared: &[String], skipped: &[(String, String)]) -> Vec<String> {
+fn render_text(rows: &[ChangeRow], outside: &[String]) -> Vec<String> {
     let mut lines = vec![
         "fleet claude-changes: what fleet changes in a Claude Code home on this machine (read-only; no default is changed)".to_string(),
     ];
@@ -1488,16 +1235,6 @@ fn render_text(rows: &[ChangeRow], outside: &[String], undeclared: &[String], sk
             }
         }
     }
-    if !undeclared.is_empty() {
-        lines.push(String::new());
-        lines.push(format!(
-            "  UNDECLARED: {} writer module(s) this release has and this list does not name (a defect in this verb):",
-            undeclared.len()
-        ));
-        for m in undeclared {
-            lines.push(format!("    {m}"));
-        }
-    }
     let unique_homes: HashSet<&str> = rows.iter().flat_map(|r| r.homes.iter().map(String::as_str)).collect();
     lines.push(String::new());
     lines.push(format!(
@@ -1506,26 +1243,10 @@ fn render_text(rows: &[ChangeRow], outside: &[String], undeclared: &[String], sk
         unique_homes.len()
     ));
     lines.extend_from_slice(outside);
-    lines.push(String::new());
-    lines.push(format!(
-        "  COVERAGE: the writer census reads {} only. It does NOT read {}, which also write Claude homes; a writer there is not counted here.",
-        SCANNED_ROOTS.join(", "),
-        UNSCANNED_ROOTS.join("; ")
-    ));
-    if !skipped.is_empty() {
-        lines.push(format!(
-            "  INCOMPLETE: {} file(s) or directory(ies) under {} could not be read or parsed, so this list may miss a writer:",
-            skipped.len(),
-            SCANNED_ROOTS.join(", ")
-        ));
-        for (p, r) in skipped {
-            lines.push(format!("    {p}  {r}"));
-        }
-    }
     lines
 }
 
-fn render_json(rows: &[ChangeRow], outside: &[OutsideRow], user_home: &str, undeclared: &[String], skipped: &[(String, String)]) -> Vec<String> {
+fn render_json(rows: &[ChangeRow], outside: &[OutsideRow], user_home: &str) -> Vec<String> {
     let changes: Vec<Py> = rows
         .iter()
         .map(|r| {
@@ -1542,19 +1263,6 @@ fn render_json(rows: &[ChangeRow], outside: &[OutsideRow], user_home: &str, unde
             ])
         })
         .collect();
-    let cov = dict_py(vec![
-        ("scanned", Py::Array(SCANNED_ROOTS.iter().map(|s| s_py(s)).collect())),
-        ("unscanned", Py::Array(UNSCANNED_ROOTS.iter().map(|s| s_py(s)).collect())),
-        (
-            "skipped",
-            Py::Array(
-                skipped
-                    .iter()
-                    .map(|(p, r)| dict_py(vec![("path", s_py(p)), ("reason", s_py(r))]))
-                    .collect(),
-            ),
-        ),
-    ]);
     let doc = dict_py(vec![
         ("changes", Py::Array(changes)),
         (
@@ -1574,8 +1282,6 @@ fn render_json(rows: &[ChangeRow], outside: &[OutsideRow], user_home: &str, unde
                     .collect(),
             ),
         ),
-        ("undeclared", Py::Array(undeclared.iter().map(|m| s_py(m)).collect())),
-        ("coverage", cov),
     ]);
     vec![pyjson::dumps_indented_utf8(&doc, 1)]
 }
@@ -1603,15 +1309,11 @@ pub fn serve(global: &Path, state_root: &Path, release_root: Option<&Path>, args
         user_home,
     };
     let rows = build_rows(&ctx);
-    let outside = outside_rows(|key| ctx.setting_str(key), |key| ctx.setting_str_list(key), |key| ctx.setting_bool(key) != Some(false));
-    let (undeclared, skipped) = match release_root {
-        Some(root) => scan_fleetd(root),
-        None => (Vec::new(), vec![("fleetd".to_string(), "no release root is known to this front, so no writer module was read".to_string())]),
-    };
+    let outside = outside_rows(|key| ctx.setting_str(key), |key| ctx.setting_str_list(key));
     let lines = if args.iter().any(|a| a == "--json") {
-        render_json(&rows, &outside, &ctx.user_home, &undeclared, &skipped)
+        render_json(&rows, &outside, &ctx.user_home)
     } else {
-        render_text(&rows, &render_outside(&outside, &ctx.user_home), &undeclared, &skipped)
+        render_text(&rows, &render_outside(&outside, &ctx.user_home))
     };
     Answer::out(0, lines)
 }
@@ -1658,15 +1360,12 @@ mod tests {
     fn remove_it_in_the_install_guide_names_every_place_outside() {
         let guide = include_str!("../../../../docs/install.md");
         let (_, section) = guide.split_once("## Remove it").expect("the guide's Remove it");
-        let shipped: SettingValue = serde_json::from_str(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")).unwrap();
+        let shipped: SettingValue = serde_json::from_str(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))).unwrap();
         let default = |key: &str| shipped["keys"][key]["default"].clone();
         let rows = outside_rows(
             |key| default(key).as_str().map(str::to_owned),
             |key| default(key).as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()),
-            |key| default(key) != SettingValue::Bool(false),
         );
-        let none_on = outside_rows(|_| None, |_| None, |_| false);
-        assert!(none_on.iter().all(|r| r.off.is_none()), "a row whose switch is off is not listed");
         assert!(rows.iter().any(|r| r.path.starts_with("~/.gemini/")) && rows.iter().any(|r| r.path.starts_with("~/.grok/")));
         let want: Vec<String> = rows
             .iter()
@@ -1676,11 +1375,4 @@ mod tests {
         assert_eq!(got, want, "docs/install.md Remove it must hold these rows:\n{}", want.join("\n"));
     }
 
-    #[test]
-    fn a_stream_write_is_no_home_write_but_a_file_write_beside_it_is() {
-        let notice = "def warn(x):\n    sys.stderr.write('orphaned terminal')\n    sys.stdout.write('x')\n";
-        assert!(!has_write_call_in_def(notice), "claudewrites.py _STREAMS: a stream notice is not a write");
-        let both = "def save(p):\n    sys.stderr.write('saving')\n    fh.write(p)\n";
-        assert!(has_write_call_in_def(both), "a real write beside a stream notice still counts");
-    }
 }

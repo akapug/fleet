@@ -1,0 +1,881 @@
+//! 1. fetch the trunk; a home within "seats.launch_stale_behind_max" of it needs nothing at a start;
+//! 2. leave the home alone, with the reason, when a merge, rebase or cherry-pick is under way, a submodule changed, the
+//!    index is held, or another process or seat works in it;
+//! 3. save the whole home on a named branch without moving the branch it stands on: what was staged as one commit, then
+//!    the working tree as the next, so both are read back apart. Both are ordinary "git commit"s, in a scratch worktree
+//!    with no files, so the repository's own commit hooks judge them and never touch the home;
+//! 4. compare every changed file with that branch byte for byte, and push it through the repository's own push hook, but
+//!    only when it holds no untracked file: a seat's scratch notes stay on the local branch, and the line says so;
+//! 5. only then set the home on the trunk, detached (a land step pushes to the main branch, which git refuses while a
+//!    folder has it checked out).
+//!
+//! A repository's main checkout (its ".git" is the repository's own folder) is a shared folder that lives on its trunk
+//! branch, as the home rule of rules/shared_checkout.ts holds it: it is never saved, detached or taken off a branch. Clean
+//! and on the trunk's branch it is fast-forwarded; in any other state it stays, with the reason.
+//!
+//! A step that fails or cannot be read leaves the home as it was, and the caller goes on with the reason. Nothing here
+//! forces, resets or cleans: ignored files are neither saved nor removed, and one the trunk would overwrite stops the
+//! move. A snapshot the commit hooks refuse (a private name in a note) is not kept even locally: the push hook does not
+//! run that scan, so a later push would publish it unseen.
+
+use crate::seattree;
+use serde_json::{json, Map, Value};
+use fleetd_infra::trunk;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::Write;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime};
+
+/// "PROJECT=N" words over [seattree::LIMIT_KEY]; "PROJECT=0" leaves that project's homes alone.
+const PROJECT_LIMITS_KEY: &str = "seats.desk_refresh_projects";
+/// How long the fetch, the save and the push may take before the home is left as it was.
+pub(crate) const BUDGET_KEY: &str = "seats.desk_refresh_budget_s";
+const BUDGET_DEFAULT: f64 = 120.0;
+/// The most changed bytes a home may hold for its snapshot.
+const MAX_MB_KEY: &str = "seats.desk_snapshot_max_mb";
+const MAX_MB_DEFAULT: f64 = 256.0;
+/// The snapshot branch's name.
+const BRANCH_KEY: &str = "seats.desk_snapshot_branch";
+const BRANCH_DEFAULT: &str = "desk/{seat}/{stamp}";
+/// The move itself is never cut short to answer sooner: a checkout killed half way leaves a mixed tree.
+const MOVE_LIMIT: Duration = Duration::from_secs(600);
+/// How often a second refresh of one home asks whether the first is done.
+const LOCK_POLL: Duration = Duration::from_millis(100);
+/// How long a stopped seat's own last children get to end before they count as work in its home.
+const SETTLE: Duration = Duration::from_secs(5);
+/// How long putting a home back waits for another git that holds its index.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
+const LOCKED: &str = "its index could not be locked";
+/// How [worker]'s reason starts.
+const BUSY: &str = "another process works in it";
+/// A harness starts its tool servers beside itself, in its own session, within this many clock ticks (a minute); what
+/// starts later there is a turn's work.
+const SERVERS_TICKS: u64 = 60 * 100;
+const SHELLS: [&str; 6] = ["sh", "bash", "dash", "zsh", "fish", "ksh"];
+/// Git, builds and editors: they work on the folder they stand in, whatever their words say.
+const WORKERS: [&str; 32] = ["git", "cargo", "rustc", "rustfmt", "rust-analyzer", "make", "ninja", "cmake", "cc", "cc1", "gcc", "g++", "clang", "ld", "go", "gopls", "pnpm", "yarn", "bun",
+    "tsc", "gradle", "mvn", "java", "pytest", "vi", "vim", "nvim", "nano", "emacs", "hx", "code", "patch"];
+const INTERPRETERS: [&str; 6] = ["python", "node", "deno", "perl", "ruby", "php"];
+
+/// Who asks, which decides how far behind is too far and what a changed home gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum When {
+    /// The seat is about to start: past the limit its home is saved and moved.
+    Start,
+    /// The seat asks for its own home at a quiet moment: saved and moved however little it is behind.
+    Asked,
+    /// A release went live under a running seat: a clean home moves, any other waits for its seat.
+    Release,
+}
+
+/// The harness processes of the seat.
+#[derive(Default)]
+pub(crate) struct Harness {
+    /// The running seat's own, which stands in its home and is no work there; none for a seat that starts.
+    pub mains: Vec<i32>,
+    /// Any other, which is a helper at work.
+    pub helpers: Vec<i32>,
+}
+
+pub(crate) struct Ask<'a> {
+    pub settings: &'a Map<String, Value>,
+    pub global_dir: &'a Path,
+    pub seat: &'a str,
+    pub record: &'a Map<String, Value>,
+    /// The folder the seat runs in.
+    pub path: &'a Path,
+    pub proc_root: &'a Path,
+    /// The other seat that lives in this home now, if any ("Err" when that does not read).
+    pub shared: &'a dyn Fn(&Path) -> Result<Option<String>, String>,
+    pub harness: &'a dyn Fn() -> Harness,
+    /// Whether the seat's turn is still over, asked after the fetch and before the first write; a seat that starts has none.
+    pub turn_over: &'a dyn Fn() -> bool,
+    pub when: When,
+    /// Say what would be done; fetch, save and move nothing.
+    pub dry: bool,
+    pub until: Instant,
+}
+
+/// Where the home's changes were saved.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Saved {
+    pub branch: String,
+    pub sha: String,
+    pub pushed: bool,
+    files: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    /// Nothing to do, and nothing to say.
+    Current,
+    /// The home stands on the trunk now.
+    Refreshed,
+    /// The home is as it was; the line says why.
+    Kept,
+    /// A running seat's changed home, which waits for that seat's own "fleet seat refresh".
+    Waits,
+    /// A running seat's home that a process holds now: looked at again. The line is empty within the limit.
+    Held,
+    /// The seat's next turn opened while its trunk was fetched. No line.
+    Open,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Said {
+    pub state: State,
+    pub line: String,
+    /// The commit the home and the trunk share, which names one stretch of staleness; empty when that did not read.
+    pub since: String,
+    /// The trunk could not be fetched, which is said once a release.
+    pub unfetched: bool,
+    /// The row of this act; [State::Held] alone leaves it to its caller, who looks many times.
+    pub row: Value,
+}
+
+impl Said {
+    fn current(line: &str) -> Said { Said { state: State::Current, line: line.to_owned(), since: String::new(), unfetched: false, row: Value::Null } }
+}
+
+/// What a git call's error says when its time ran out and it was stopped, and not when git itself refused.
+const KILLED: &str = "did not finish in";
+
+/// How one git call runs. "door" keeps the repository's own hooks; every other call runs none.
+#[derive(Default)]
+struct How<'a> { index: Option<&'a Path>, stdin: Option<&'a [u8]>, door: bool, env: Vec<(&'a str, String)>, limit: Option<Duration> }
+
+struct Git { until: Instant }
+
+impl Git {
+    fn run(&self, dir: &Path, args: &[&OsStr], how: How<'_>) -> Result<(Vec<u8>, String), String> {
+        let word = args.iter().find(|a| !a.as_bytes().starts_with(b"-") && !a.as_bytes().contains(&b'=')).map_or_else(String::new, |a| a.to_string_lossy().into_owned());
+        let left = how.limit.unwrap_or_else(|| self.until.saturating_duration_since(Instant::now()));
+        if left.is_zero() { return Err(format!("the time {BUDGET_KEY} allows ran out before git {word}")); }
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"]);
+        if !how.door { cmd.args(["-c", "core.hooksPath=/dev/null"]); }
+        cmd.arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0").env("LC_ALL", "C");
+        for name in trunk::GIT_ENV { cmd.env_remove(name); }
+        for (name, value) in &how.env { cmd.env(name, value); }
+        if let Some(index) = how.index { cmd.env("GIT_INDEX_FILE", index); }
+        let ran = fleetd_infra::child::bounded(&mut cmd, how.stdin, left).map_err(|e| format!("git {word} did not run: {e}"))?;
+        let err = ran.err_text();
+        if !ran.finished() { return Err(format!("git {word} {KILLED} {}s", left.as_secs())); }
+        if !ran.ok() { return Err(format!("git {word} refused ({})", tail(if err.trim().is_empty() { "no reason given" } else { &err }))); }
+        Ok((ran.out, err))
+    }
+    fn raw(&self, dir: &Path, args: &[&str], how: How<'_>) -> Result<Vec<u8>, String> {
+        self.run(dir, &args.iter().map(OsStr::new).collect::<Vec<_>>(), how).map(|(out, _)| out)
+    }
+    fn word(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
+        self.raw(dir, args, How::default()).map(|out| String::from_utf8_lossy(&out).trim().to_owned())
+    }
+}
+
+/// What a refusal said, on one line: a hook's own "REFUSED:" lines when it wrote any (they name the file and never the
+/// word), else the end of the text.
+fn tail(text: &str) -> String {
+    let refused: Vec<&str> = text.lines().map(str::trim).filter(|l| l.contains("REFUSED:")).take(3).collect();
+    let line = if refused.is_empty() { text.split_whitespace().collect::<Vec<_>>().join(" ") } else { refused.join("; ") };
+    let skip = line.chars().count().saturating_sub(400);
+    line.chars().skip(if refused.is_empty() { skip } else { 0 }).take(600).collect()
+}
+
+fn os(path: &[u8]) -> &Path { Path::new(OsStr::from_bytes(path)) }
+
+/// The most commits behind the trunk a start of this record's home may be; 0 is off.
+fn limit(settings: &Map<String, Value>, record: &Map<String, Value>) -> i64 {
+    let project = record.get("project").and_then(Value::as_str).unwrap_or("");
+    settings.get(PROJECT_LIMITS_KEY).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+        .filter_map(|w| w.split_once('=')).filter(|(p, _)| !project.is_empty() && p.trim() == project)
+        .find_map(|(_, n)| n.trim().parse::<i64>().ok()).unwrap_or_else(|| seattree::limit_of(settings)).max(0)
+}
+
+fn number(settings: &Map<String, Value>, key: &str, default: f64) -> f64 {
+    settings.get(key).and_then(Value::as_f64).filter(|n| *n > 0.0).unwrap_or(default)
+}
+
+pub(crate) fn budget(settings: &Map<String, Value>) -> Duration {
+    fleetd_infra::time::safe_duration_secs(number(settings, BUDGET_KEY, BUDGET_DEFAULT))
+}
+
+/// Everything that differs from HEAD in a home, from one status read.
+#[derive(Debug, PartialEq, Default)]
+struct Changes {
+    /// Every changed, deleted or untracked path that is not ignored.
+    paths: Vec<Vec<u8>>,
+    /// Other repositories standing untracked inside the home: they keep their own history, and are neither saved nor moved.
+    nested: usize,
+    /// Of the paths, the ones git does not track.
+    untracked: Vec<Vec<u8>>,
+}
+
+fn changes(git: &Git, top: &Path) -> Result<Changes, String> {
+    let args = ["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none", "--no-renames"].map(OsStr::new);
+    let (out, err) = git.run(top, &args, How::default())?;
+    if !err.trim().is_empty() { return Err(format!("its state did not read whole ({})", tail(&err))); }
+    let mut found = Changes::default();
+    for row in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let path = match row[0] {
+            b'?' => row.get(2..),
+            b'u' => return Err("it holds an unfinished merge (unmerged files)".to_owned()),
+            b'1' => {
+                if row.get(5) == Some(&b'S') { return Err("a submodule in it changed".to_owned()); }
+                row.splitn(9, |b| *b == b' ').nth(8)
+            }
+            _ => None,
+        }.ok_or("its state read as no row fleet knows")?;
+        if path.ends_with(b"/") { found.nested += 1; continue; }
+        if row[0] == b'?' { found.untracked.push(path.to_vec()); }
+        found.paths.push(path.to_vec());
+    }
+    Ok(found)
+}
+
+/// An untracked file of the home that the trunk tracks too: saved or not, main's file would stand where the seat's was.
+fn taken(git: &Git, top: &Path, target: &str, untracked: &[Vec<u8>]) -> Result<(), String> {
+    if untracked.is_empty() { return Ok(()); }
+    let listed = git.raw(top, &["ls-tree", "-r", "-z", "--name-only", "--full-tree", target], How::default())?;
+    let main: BTreeSet<&[u8]> = listed.split(|b| *b == 0).collect();
+    let clash = untracked.iter().find(|p| {
+        let below = [p.as_slice(), b"/"].concat();
+        main.contains(p.as_slice()) || main.range(below.as_slice()..).next().is_some_and(|m| m.starts_with(&below))
+            || (0..p.len()).filter(|i| p[*i] == b'/').any(|i| main.contains(&p[..i]))
+    });
+    clash.map_or(Ok(()), |p| Err(format!("main would overwrite its untracked file {}: rename that file first", String::from_utf8_lossy(p))))
+}
+
+/// Why nobody may touch this home now: git work under way, a held index, or files git was told not to look at.
+fn held(git: &Git, top: &Path, git_dir: &Path) -> Result<Option<String>, String> {
+    for (name, what) in [("MERGE_HEAD", "a merge"), ("rebase-merge", "a rebase"), ("rebase-apply", "a rebase"), ("CHERRY_PICK_HEAD", "a cherry-pick"),
+        ("REVERT_HEAD", "a revert"), ("sequencer", "a cherry-pick or revert"), ("BISECT_LOG", "a bisect")] {
+        if fs::symlink_metadata(git_dir.join(name)).is_ok() { return Ok(Some(format!("{what} is under way in it"))); }
+    }
+    let lock = git_dir.join("index.lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock) {
+        let age = meta.modified().ok().and_then(|t| SystemTime::now().duration_since(t).ok()).map_or(0, |d| d.as_secs() / 60);
+        return Ok(Some(format!("another git command holds its index ({}, {age} min old)", lock.display())));
+    }
+    let flags = git.raw(top, &["ls-files", "-v", "-z"], How::default())?;
+    let hidden = flags.split(|b| *b == 0).filter(|r| r.first().is_some_and(|f| f.is_ascii_lowercase() || *f == b'S')).count();
+    Ok((hidden > 0).then(|| format!("git was told to skip {hidden} of its files (assume-unchanged or a sparse checkout), so their changes cannot be read")))
+}
+
+/// One process that stands in the home itself, not in another checkout below it.
+struct Proc { pid: i32, ppid: i32, session: i32, on_terminal: bool, start: u64, comm: String, args: Vec<String>, whose: Option<String> }
+
+/// A path of the home itself: one in another checkout below it is not.
+fn inside(top: &Path, path: &Path) -> bool {
+    // fail-open-allow: only a folder that holds its own .git is another checkout
+    path.starts_with(top) && !path.ancestors().take_while(|d| *d != top).any(|d| fs::symlink_metadata(d.join(".git")).is_ok())
+}
+
+impl Proc {
+    fn read(dir: &Path, pid: i32) -> Proc {
+        // fail-open-allow: every fact that does not read is left empty, which excuses nothing: the process counts as work
+        let read = |name: &str| fs::read(dir.join(name)).unwrap_or_default();
+        let stat = String::from_utf8_lossy(&read("stat")).into_owned();
+        let fields: Vec<&str> = stat.rsplit_once(')').map(|(_, r)| r.split_whitespace().collect()).unwrap_or_default();
+        let field = |n: usize| fields.get(n).and_then(|f| f.parse::<i64>().ok()).unwrap_or(0);
+        Proc {
+            pid, ppid: i32::try_from(field(1)).unwrap_or(0), session: i32::try_from(field(3)).unwrap_or(0), on_terminal: field(4) != 0, start: u64::try_from(field(19)).unwrap_or(0),
+            comm: String::from_utf8_lossy(&read("comm")).trim().to_owned(),
+            args: read("cmdline").split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect(),
+            whose: read("environ").split(|b| *b == 0).find_map(|v| v.strip_prefix(b"FLEET_CHAT_NAME=")).map(|n| String::from_utf8_lossy(n).into_owned()),
+        }
+    }
+    fn shell(&self) -> bool { SHELLS.contains(&self.comm.trim_start_matches('-')) }
+    /// A person's shell on a terminal, with no script and no command of its own: what it runs is a process beside it.
+    fn idle_shell(&self) -> bool {
+        self.shell() && self.on_terminal && !self.args.is_empty() && self.args.iter().skip(1).all(|a| a.starts_with('-') && (a.starts_with("--") || !a.contains('c')))
+    }
+    /// Its command, by file name, then its words. npm shows its whole command as one word.
+    fn words(&self) -> Vec<&str> {
+        let mut words: Vec<&str> = match self.args.as_slice() { [one] => one.split_whitespace().collect(), all => all.iter().map(String::as_str).collect() };
+        if let Some(first) = words.first_mut() { *first = first.rsplit('/').next().unwrap_or_default(); }
+        words
+    }
+    /// The seat's inbox wait, which every seat holds all its life, and the "fleet seat" command that asked for this. Neither
+    /// reads or writes a file of the home.
+    fn client(&self) -> bool {
+        let words = self.words();
+        words.first() == Some(&"fleet") && (words.get(1) == Some(&"seat") || words.get(1..3) == Some(&["chat", "wait"]))
+    }
+    /// A wait and nothing else, whatever file it reads for that.
+    fn waits(&self) -> bool {
+        let words = self.words();
+        self.client() || matches!(words.first(), Some(&("sleep" | "tail" | "inotifywait")))
+            || matches!(words.first(), Some(&("fab" | "fabclient" | "fabc-client"))) && words.get(1..3) == Some(&["job", "wait"])
+    }
+    /// Whether this process of the seat itself can touch the home it stands in: git, a build or an editor; an open file, a
+    /// program, a script or another word of its command there; a program text that only it knows. A fact that does not read
+    /// counts as yes.
+    fn touches(&self, dir: &Path, top: &Path) -> bool {
+        let words = self.words();
+        let Some(name) = words.first().map(|n| n.trim_start_matches('-')) else { return true };
+        let waits = self.waits();
+        if WORKERS.contains(&name) || WORKERS.contains(&self.comm.as_str()) || (name == "npm" && words.get(1) != Some(&"exec")) { return true; }
+        let (Ok(cwd), Ok(exe), Ok(fds)) = (fs::read_link(dir.join("cwd")), fs::read_link(dir.join("exe")), fs::read_dir(dir.join("fd"))) else { return true };
+        if inside(top, &exe) { return true; }
+        for fd in fds {
+            let Ok(fd) = fd.map(|e| e.path()) else { return true };
+            // One that was closed since the list was read holds nothing.
+            let (Ok(to), Ok(how)) = (fs::read_link(&fd), fs::symlink_metadata(&fd)) else { if fs::symlink_metadata(&fd).is_ok() { return true; } continue };
+            if inside(top, &to) && !(waits && how.permissions().mode() & 0o200 == 0) { return true; }
+        }
+        if waits { return false; }
+        let is_there = |word: &str| { let at = cwd.join(word); inside(top, &at) && fs::symlink_metadata(at).is_ok() };
+        if words.iter().skip(1).any(|w| is_there(w) || w.split_once('=').is_some_and(|(_, v)| !v.is_empty() && is_there(v))) { return true; }
+        // An interpreter whose first word is no file runs a text or a module nobody can read here.
+        INTERPRETERS.iter().any(|i| name.strip_prefix(i).is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.')))
+            && !words.iter().skip(1).find(|w| !w.starts_with('-')).is_some_and(|w| cwd.join(w).is_file())
+    }
+}
+
+/// What works in the home, if anything, and how many of the seat's own processes run on in it. Not work: fleetd, an idle
+/// shell, [Proc::client], the running seat's harness with the servers it started beside itself, a process of the seat that
+/// cannot touch the home ([Proc::touches]), and the shells that only wait above one of those. For a seat that asks itself
+/// nothing of its own is work. Anything else is, a helper's harness too. A process whose folder this user may not read is
+/// not seen.
+fn worker(proc_root: &Path, top: &Path, seat: &str, harness: &Harness, asked: bool) -> Result<(Option<String>, usize), String> {
+    let mains = &harness.mains;
+    let mut here = Vec::new();
+    for entry in fs::read_dir(proc_root).map_err(|e| format!("the processes did not read ({e})"))?.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()).filter(|p| u32::try_from(*p) != Ok(std::process::id())) else { continue };
+        let Ok(cwd) = fs::read_link(entry.path().join("cwd")) else { continue }; // fail-open-allow: another user's process, or one that ended
+        if inside(top, &cwd) { here.push(Proc::read(&entry.path(), pid)); }
+    }
+    let servers: Vec<(i32, u64)> = here.iter().filter(|p| mains.contains(&p.pid)).map(|p| (p.session, p.start)).collect();
+    let beside = |p: &Proc| p.session != 0 && servers.iter().any(|(session, start)| p.session == *session && (*start..=start + SERVERS_TICKS).contains(&p.start));
+    // Its own by name, or with no name below its harness, as a tool server started with an empty environment is.
+    let mut own: BTreeSet<i32> = here.iter().filter(|p| p.whose.as_deref() == Some(seat)).map(|p| p.pid).collect();
+    loop {
+        let below: Vec<i32> = here.iter().filter(|p| p.whose.is_none() && !own.contains(&p.pid) && (mains.contains(&p.ppid) || (own.contains(&p.ppid) && !mains.is_empty()))).map(|p| p.pid).collect();
+        if below.is_empty() { break; }
+        own.extend(below);
+    }
+    let dir = |p: &Proc| proc_root.join(p.pid.to_string());
+    // A shell's own next command is not known, so it waits only while a command of its runs, wherever that one stands.
+    let still = |p: &Proc| own.contains(&p.pid) && !harness.helpers.contains(&p.pid) && !p.touches(&dir(p), top)
+        // fail-open-allow: children that do not read excuse nothing
+        && (!p.shell() || !here.iter().any(|c| c.ppid == p.pid) && fs::read_to_string(dir(p).join(format!("task/{}/children", p.pid))).is_ok_and(|c| !c.trim().is_empty()));
+    let mut waits: BTreeSet<i32> = here.iter().filter(|p| mains.contains(&p.pid) || beside(p) || p.client()).map(|p| p.pid).collect();
+    let quiet = waits.clone();
+    if asked { waits.extend(&own); } else { waits.extend(here.iter().filter(|p| still(p)).map(|p| p.pid)); }
+    loop {
+        let above: Vec<i32> = here.iter().filter(|p| (p.shell() || p.comm == "timeout") && !waits.contains(&p.pid) && here.iter().any(|c| c.ppid == p.pid && waits.contains(&c.pid))
+            && (!own.contains(&p.pid) || !p.touches(&dir(p), top))).map(|p| p.pid).collect();
+        if above.is_empty() { break; }
+        waits.extend(above);
+    }
+    let work = here.iter().find(|p| !waits.contains(&p.pid) && !p.comm.starts_with("fleetd") && !p.idle_shell())
+        .map(|p| format!("{BUSY} (pid {}, {}{})", p.pid, p.comm, p.whose.as_ref().map(|w| format!(" of {w}")).unwrap_or_default()));
+    Ok((work, own.iter().filter(|pid| !quiet.contains(pid)).count()))
+}
+
+/// The home as it stood before anything was changed.
+struct Was { top: PathBuf, git_dir: PathBuf, head: String, branch: Option<String>, index: Vec<u8> }
+
+impl Was {
+    /// Puts "bytes" in place as the home's index and HEAD on "head", under git's own index lock: nobody else's index is
+    /// ever written over, and no file in the home is touched.
+    fn stand(&self, git: &Git, bytes: &[u8], over: Option<&[u8]>, head: &[&str]) -> Result<(), String> {
+        let (index, lock) = (self.git_dir.join("index"), self.git_dir.join("index.lock"));
+        // fail-open-allow: create_new follows no link, and its error is carried out
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&lock).map_err(|e| format!("{LOCKED} ({e})"))?;
+        let done = (|| {
+            if let Some(over) = over {
+                if fleetd_infra::fs::read_regular(&index).map_err(|e| format!("its index does not read ({e})"))? != over { return Err("its index changed while it was being saved".to_owned()); }
+            }
+            file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| format!("its index could not be written ({e})"))?;
+            git.raw(&self.top, head, How { limit: Some(MOVE_LIMIT), ..How::default() })?;
+            fs::rename(&lock, &index).map_err(|e| format!("its index could not be put in place ({e})"))
+        })();
+        if done.is_err() { let _ = fs::remove_file(&lock); }
+        done
+    }
+
+    /// The home back as it stood, after a move from "from" to "to" that did not end, for "why": each file the move had
+    /// already changed gets its bytes from "from" again. A file that is neither side's is somebody's and is left and named.
+    /// Only a git that was stopped leaves its own index lock. A lock beside a refusal is another git's, at work in here.
+    fn back(&self, from: &str, to: &str, why: &str) -> Result<(), String> {
+        let whole = Git { until: Instant::now() + MOVE_LIMIT };
+        let killed = why.contains(KILLED);
+        // Git asks for the index lock before it touches a file.
+        if killed { let _ = fs::remove_file(self.git_dir.join("index.lock")); }
+        let unknown = if !killed && why.contains("index.lock") { 0 } else { self.files_back(&whole, from, to)? };
+        // A refused git wrote neither the index nor HEAD, so with nothing saved both are as they were, or newly somebody's.
+        if killed || self.head != from || whole.word(&self.top, &["rev-parse", "HEAD"])? != from {
+            let holds = |tree: &str| whole.raw(&self.top, &["diff-index", "--cached", "--quiet", tree, "--"], How::default()).is_ok();
+            if !holds(from) && !holds(to) { return Err("something was staged in it meanwhile, which was left as found".to_owned()); }
+            let head = self.branch.as_ref().map(|b| format!("refs/heads/{b}"));
+            let words = match &head { Some(b) => vec!["symbolic-ref", "HEAD", b.as_str()], None => vec!["update-ref", "--no-deref", "HEAD", self.head.as_str()] };
+            let until = Instant::now() + LOCK_WAIT;
+            while let Err(e) = self.stand(&whole, &self.index, None, &words) {
+                if !e.contains(LOCKED) || Instant::now() >= until { return Err(e); }
+                std::thread::sleep(LOCK_POLL);
+            }
+        }
+        if unknown > 0 { return Err(format!("{unknown} files changed under the move and were left as found")); }
+        Ok(())
+    }
+
+    /// The files half of [Was::back]; how many were neither side's.
+    fn files_back(&self, whole: &Git, from: &str, to: &str) -> Result<usize, String> {
+        let diff = whole.raw(&self.top, &["diff-tree", "-r", "-z", "--no-renames", "--full-index", from, to], How::default())?;
+        let mut rows = diff.split(|b| *b == 0).filter(|r| !r.is_empty());
+        let mut unknown = 0usize;
+        let mut puts = Vec::new();
+        // A move git refused changed nothing, and this list is empty.
+        let mut touched: BTreeSet<Vec<u8>> = changes(whole, &self.top)?.paths.into_iter().collect();
+        touched.extend(whole.raw(&self.top, &["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", from], How::default())?.split(|b| *b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec));
+        while let (Some(meta), Some(path)) = (rows.next(), rows.next()) {
+            if !touched.contains(path) { continue; }
+            let meta = String::from_utf8_lossy(meta).into_owned();
+            let f: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+            let [had_mode, new_mode, had, new, ..] = f[..] else { return Err("the trees' difference did not read".to_owned()) };
+            if had_mode == "160000" || new_mode == "160000" { continue; }
+            let at = self.top.join(os(path));
+            let want = blob(whole, &self.top, had_mode, had)?;
+            let now = on_disk(&at).map_err(|e| format!("{} does not read ({e})", at.display()))?;
+            if now == want { continue; }
+            if now.is_some() && now != blob(whole, &self.top, new_mode, new)? { unknown += 1; continue; }
+            puts.push((at, want));
+        }
+        // What goes away goes first: where "from" has a file "to" may have a folder, and the other way round.
+        puts.sort_by_key(|(_, want)| want.is_some());
+        for (at, want) in puts { put(&self.top, &at, want.as_ref()).map_err(|e| format!("{} could not be put back ({e})", at.display()))?; }
+        Ok(unknown)
+    }
+}
+
+/// A path as it is on disk: its git mode and bytes, or None for no file there.
+type OnDisk = Option<(&'static str, Vec<u8>)>;
+
+fn on_disk(path: &Path) -> std::io::Result<OnDisk> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if meta.is_dir() { return Ok(None); }
+    if meta.file_type().is_symlink() { return Ok(Some(("120000", fs::read_link(path)?.into_os_string().into_vec()))); }
+    if !meta.is_file() { return Err(std::io::Error::other("it is no regular file")); }
+    Ok(Some((if meta.mode() & 0o100 != 0 { "100755" } else { "100644" }, fleetd_infra::fs::read_regular(path)?)))
+}
+
+fn blob(git: &Git, top: &Path, mode: &str, oid: &str) -> Result<OnDisk, String> {
+    let mode = match mode { "000000" => return Ok(None), "120000" => "120000", "100755" => "100755", _ => "100644" };
+    Ok(Some((mode, git.raw(top, &["cat-file", "blob", oid], How::default())?)))
+}
+
+fn put(top: &Path, at: &Path, want: Option<&(&'static str, Vec<u8>)>) -> std::io::Result<()> {
+    if fs::symlink_metadata(at).is_ok() { fs::remove_file(at)?; }
+    let Some((mode, bytes)) = want else {
+        // As git does: a folder its last file has left goes too, and one that holds anything stays.
+        for dir in at.ancestors().skip(1).take_while(|d| *d != top) { if fs::remove_dir(dir).is_err() { break; } }
+        return Ok(());
+    };
+    if let Some(dir) = at.parent() { fs::create_dir_all(dir)?; }
+    if *mode == "120000" { return std::os::unix::fs::symlink(OsString::from_vec(bytes.clone()), at); }
+    fs::write(at, bytes)?;
+    if *mode == "100755" { fs::set_permissions(at, fs::Permissions::from_mode(0o755))?; }
+    Ok(())
+}
+
+/// Every changed path of the home against "tip": the same bytes and mode there, or gone from both.
+fn proven(git: &Git, top: &Path, tip: &str, paths: &[Vec<u8>]) -> Result<(), String> {
+    let modes = git.word(top, &["config", "--type=bool", "--get", "core.fileMode"]).map_or(true, |w| w != "false");
+    let listed = git.raw(top, &["ls-tree", "-r", "-z", "--full-tree", tip], How::default())?;
+    let tree: BTreeMap<&[u8], (String, String)> = listed.split(|b| *b == 0).filter_map(|r| {
+        let tab = r.iter().position(|b| *b == b'\t')?;
+        let meta = String::from_utf8_lossy(&r[..tab]).into_owned();
+        let mut f = meta.split(' ');
+        Some((&r[tab + 1..], (f.next()?.to_owned(), f.nth(1)?.to_owned())))
+    }).collect();
+    let asked: String = paths.iter().filter_map(|p| tree.get(p.as_slice())).map(|(_, oid)| format!("{oid}\n")).collect();
+    let out = git.raw(top, &["cat-file", "--batch"], How { stdin: Some(asked.as_bytes()), ..How::default() })?;
+    let mut rest = out.as_slice();
+    for path in paths {
+        let differs = || format!("the snapshot does not hold {} as it is on disk", String::from_utf8_lossy(path));
+        let now = on_disk(&top.join(os(path))).map_err(|e| format!("{} does not read ({e})", String::from_utf8_lossy(path)))?;
+        let Some((mode, _)) = tree.get(path.as_slice()) else {
+            if now.is_some() { return Err(differs()); }
+            continue;
+        };
+        let end = rest.iter().position(|b| *b == b'\n').ok_or_else(differs)?;
+        let size: usize = String::from_utf8_lossy(&rest[..end]).rsplit(' ').next().and_then(|n| n.parse().ok()).ok_or_else(differs)?;
+        let bytes = rest.get(end + 1..end + 1 + size).ok_or_else(differs)?;
+        rest = rest.get(end + 2 + size..).unwrap_or(&[]);
+        let (is, held) = now.ok_or_else(differs)?;
+        let same_mode = is == mode || (!modes && is != "120000" && mode != "120000");
+        if held != bytes || !same_mode { return Err(differs()); }
+    }
+    Ok(())
+}
+
+/// A folder removed when the act that made it ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(global_dir: &Path, seat: &str) -> Result<Scratch, String> {
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = global_dir.join(".state/desk-refresh").join(format!("{seat}-{}-{nanos}", std::process::id()));
+        fleetd_infra::fs::create_private_dirs(&dir).map_err(|e| format!("{} could not be made ({e})", dir.display()))?;
+        Ok(Scratch(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+/// The home's whole state saved: the index the home would have with everything in it, and the branch that holds it.
+struct Snapshot { index: Vec<u8>, saved: Saved }
+
+/// Everything the home holds on a branch of its own, by ordinary commits in a scratch worktree. The home is only read.
+fn save(git: &Git, a: &Ask<'_>, was: &Was, found: &Changes) -> Result<Snapshot, String> {
+    let top = was.top.as_path();
+    let max = number(a.settings, MAX_MB_KEY, MAX_MB_DEFAULT) * 1_048_576.0;
+    let size: u64 = found.paths.iter().filter_map(|p| fs::symlink_metadata(top.join(os(p))).ok()).filter(|m| !m.is_dir()).map(|m| m.len()).sum();
+    if size as f64 > max { return Err(format!("its changes are {} MB, past {MAX_MB_KEY}", size / 1_048_576)); }
+    let scratch = Scratch::new(a.global_dir, a.seat)?;
+    let index = scratch.0.join("index");
+    fs::write(&index, &was.index).map_err(|e| format!("its index could not be copied ({e})"))?;
+    let with = |stdin| How { index: Some(&index), stdin, ..How::default() };
+    let tree = || git.raw(top, &["write-tree"], with(None)).map(|o| String::from_utf8_lossy(&o).trim().to_owned());
+    let staged = tree()?;
+    let mut list = found.paths.join(&0u8);
+    list.push(0);
+    if !found.paths.is_empty() { git.raw(top, &["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], with(Some(&list)))?; }
+    let whole = tree()?;
+    let base = git.word(top, &["rev-parse", "HEAD^{tree}"])?;
+    // Two commits, the index first: what was staged and what was not are read back apart.
+    let mut steps: Vec<(&str, &str)> = Vec::new();
+    if staged != base { steps.push((&staged, "staged")); }
+    if whole != staged { steps.push((&whole, "working tree")); }
+    let template = a.settings.get(BRANCH_KEY).and_then(Value::as_str).filter(|t| t.contains("{seat}")).unwrap_or(BRANCH_DEFAULT);
+    let named = template.replace("{seat}", a.seat);
+    let sha = match earlier(git, was, &named, &steps, &base)? {
+        Some((branch, sha)) => Saved { branch, sha, pushed: false, files: found.paths.len() },
+        None => {
+            let sha = if steps.is_empty() { was.head.clone() } else { commits(git, was, &scratch.0.join("room"), &steps, a.seat)? };
+            let stamp: String = fleetd_infra::time::UtcTimestamp::now().ok_or("the clock did not read")?.format_utc_seconds().chars().filter(char::is_ascii_alphanumeric).collect();
+            let branch = named.replace("{stamp}", &stamp);
+            git.raw(top, &["update-ref", &format!("refs/heads/{branch}"), &sha, &"0".repeat(was.head.len())], How { door: true, ..How::default() })?;
+            Saved { branch, sha, pushed: false, files: found.paths.len() }
+        }
+    };
+    let index = fleetd_infra::fs::read_regular(&index).map_err(|e| format!("the saved index does not read ({e})"))?;
+    Ok(Snapshot { index, saved: sha })
+}
+
+/// The branch an earlier refresh saved this very state on, when it could not go on after it: it is used again, never
+/// made twice.
+fn earlier(git: &Git, was: &Was, named: &str, steps: &[(&str, &str)], base: &str) -> Result<Option<(String, String)>, String> {
+    let prefix = named.split("{stamp}").next().unwrap_or(named);
+    let refs = git.word(&was.top, &["for-each-ref", "--format=%(refname:short) %(objectname)", &format!("refs/heads/{prefix}*"), &format!("refs/heads/{prefix}**")])?;
+    let want: Vec<&str> = std::iter::once(base).chain(steps.iter().map(|(tree, _)| *tree)).collect();
+    for (branch, sha) in refs.lines().filter_map(|l| l.split_once(' ')) {
+        let log = git.word(&was.top, &["log", "--first-parent", "--reverse", "--format=%H %T", &format!("-{}", want.len()), sha])?;
+        let rows: Vec<(&str, &str)> = log.lines().filter_map(|l| l.split_once(' ')).collect();
+        if rows.first().is_some_and(|(first, _)| *first == was.head) && rows.iter().map(|(_, tree)| *tree).eq(want.iter().copied()) {
+            return Ok(Some((branch.to_owned(), sha.to_owned())));
+        }
+    }
+    Ok(None)
+}
+
+/// The snapshot's commits, made by "git commit" under the repository's own hooks in a worktree that has an index and no
+/// files, so a hook that rewrites files rewrites none of the seat's.
+fn commits(git: &Git, was: &Was, room: &Path, steps: &[(&str, &str)], seat: &str) -> Result<String, String> {
+    let at = room.to_string_lossy().into_owned();
+    // Asked as the door asks (every other call here runs with no hooks path at all). A hooks path written relative to the home would name nothing from the scratch worktree, and the scan would not run.
+    let hooks = format!("core.hooksPath={}", String::from_utf8_lossy(&git.raw(&was.top, &["rev-parse", "--path-format=absolute", "--git-path", "hooks"], How { door: true, ..How::default() })?).trim());
+    git.raw(&was.top, &["worktree", "add", "--quiet", "--no-checkout", "--detach", &at, &was.head], How::default())?;
+    let stood = was.branch.as_deref().unwrap_or("a detached HEAD");
+    let made = (|| {
+        for (tree, what) in steps {
+            git.raw(room, &["read-tree", tree], How::default())?;
+            let text = format!("chore: {seat}'s desk as it stood, {what}\n\nSaved from {stood} at {} before the desk went to main.\nA commit named staged holds the index; the one named working tree holds every file.\n", was.head);
+            let args = ["-c", hooks.as_str(), "-c", "commit.status=false", "commit", "--quiet", "-F", "-"].map(OsStr::new);
+            let time = git.until.saturating_duration_since(Instant::now()).as_secs().max(1).to_string();
+            let (_, said) = git.run(room, &args, How { door: true, stdin: Some(text.as_bytes()), env: vec![("FAB_PRIVATE_NAME_CHANGE_TIME_S", time)], ..How::default() })
+                .map_err(|why| format!("the commit hooks did not take its snapshot, so none was kept: {why}"))?;
+            if said.contains("[fab private-name] CANNOT TELL") {
+                return Err("the private-name scan could not judge its snapshot, so none was kept".to_owned());
+            }
+            if git.word(room, &["rev-parse", "HEAD^{tree}"])? != *tree { return Err("a commit hook changed its snapshot, so none was kept".to_owned()); }
+        }
+        git.word(room, &["rev-parse", "HEAD"])
+    })();
+    // An empty commit, and none of the files a hook wrote beside it, leave the scratch worktree clean, so git takes it away
+    // without being forced.
+    let gone = (|| {
+        for entry in fs::read_dir(room).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_name() == ".git" { continue; }
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir() { fs::remove_dir_all(entry.path()) } else { fs::remove_file(entry.path()) }.map_err(|e| e.to_string())?;
+        }
+        let empty = git.raw(room, &["mktree"], How { stdin: Some(b""), ..How::default() }).map(|o| String::from_utf8_lossy(&o).trim().to_owned())?;
+        let who = |k| (k, "fleet".to_owned());
+        let env = vec![who("GIT_AUTHOR_NAME"), who("GIT_AUTHOR_EMAIL"), who("GIT_COMMITTER_NAME"), who("GIT_COMMITTER_EMAIL")];
+        let none = git.raw(room, &["commit-tree", &empty, "-m", "scratch"], How { env, ..How::default() }).map(|o| String::from_utf8_lossy(&o).trim().to_owned())?;
+        git.raw(room, &["read-tree", "--empty"], How::default())?;
+        git.raw(room, &["update-ref", "--no-deref", "HEAD", &none], How::default())?;
+        git.raw(&was.top, &["worktree", "remove", &at], How::default())
+    })();
+    match (made, gone) {
+        (Ok(_), Err(why)) => Err(format!("the scratch worktree {at} did not go away ({why})")),
+        (made, _) => made,
+    }
+}
+
+fn plural(n: usize, what: &str) -> String { format!("{n} {what}{}", if n == 1 { "" } else { "s" }) }
+
+/// Refreshes one home, or says why it stays. Never an error: a start goes on whatever this answers.
+pub(crate) fn refresh(a: &Ask<'_>) -> Said {
+    let limit = limit(a.settings, a.record);
+    if limit == 0 { return Said::current(&format!("{}'s home is left alone: {} is 0 for its project", a.seat, seattree::LIMIT_KEY)); }
+    let git = Git { until: a.until };
+    let (Ok(path), Ok(top)) = (fs::canonicalize(a.path), git.word(a.path, &["rev-parse", "--show-toplevel"])) else {
+        return Said::current(&format!("{} is no git checkout", a.path.display()));
+    };
+    let top = PathBuf::from(top);
+    let Ok(Some(known)) = trunk::start_from(&top, None) else { return Said::current(&format!("{} names no trunk (origin/main)", top.display())) };
+    let (short, remote) = (known.short().to_owned(), known.remote().to_owned());
+    let mut seen = Seen { behind: -1, branch: None, since: String::new(), fetched: true };
+    let mut saved = None;
+    let home = Home { path, top: top.clone(), short: short.clone(), branch: known.branch().to_owned(), remote: remote.clone(), limit, own: Cell::new(0) };
+    let done = act(a, &git, &home, &mut seen, &mut saved);
+    let ran = if a.when == When::Asked && home.own.get() > 0 { format!(" Running processes of your own that stayed in it: {}.", home.own.get()) } else { String::new() };
+    // Refs of an earlier fetch give the least it can be behind, and 0 of them is no measure.
+    if !seen.fetched && seen.behind == 0 { seen.behind = -1; }
+    let least = if seen.fetched { "" } else { "at least " };
+    let age = if seen.behind < 0 { "an unknown number of commits".to_owned() } else { format!("{least}{}", plural(usize::try_from(seen.behind).unwrap_or(0), "commit")) };
+    let kept = saved.as_ref().map(|s: &Saved| format!(" What it holds is on local branch {} at {}, {}.", s.branch, &s.sha[..s.sha.len().min(12)], if s.pushed { format!("pushed to {remote}") } else { "NOT pushed".to_owned() })).unwrap_or_default();
+    let waits = |why: &str| format!("Your home {} is {age} behind {short} and was not moved under you: {why}. At your next quiet moment run: fleet seat refresh (it saves everything on a branch, then puts your home on fresh main).", top.display());
+    let (state, line, why) = match done {
+        Ok(Done::Nothing(why)) => return Said::current(&why),
+        Ok(Done::Would(what)) => return Said::current(&what),
+        Ok(Done::Open) => return Said { state: State::Open, ..Said::current("") },
+        Ok(Done::Moved(sha)) => {
+            let held = match &saved {
+                Some(s) => {
+                    let place = if s.pushed { format!("saved on branch {}, pushed to {remote},", s.branch) } else { format!("kept on local branch {}, not pushed (untracked files are in it),", s.branch) };
+                    format!(" Everything it held ({}) is {place} at {}: the commit named staged is what was staged, the one named working tree is every file.", plural(s.files, "changed file"), &s.sha[..s.sha.len().min(12)])
+                }
+                None => " It held no uncommitted change.".to_owned(),
+            };
+            let left = seen.branch.as_ref().map(|b| format!(" Branch {b} was not moved.")).unwrap_or_default();
+            (State::Refreshed, format!("Your home {} was {age} behind {short} and now stands on it, freshly fetched, at {} (detached).{held}{left}{ran} Take a room for work: fab work claim <lane>.", top.display(), &sha[..sha.len().min(12)]), String::new())
+        }
+        Ok(Done::Forwarded(sha)) => (State::Refreshed, format!("Your home {} was {age} behind {short}. It is its repository's main checkout, so it stays on its branch, which was fast-forwarded to {short}, freshly fetched, at {}.{ran} Take a room for work: fab work claim <lane>.", top.display(), &sha[..sha.len().min(12)]), String::new()),
+        Ok(Done::Held(why)) if seen.behind <= limit => (State::Held, String::new(), why),
+        Ok(Done::Held(why)) => (State::Held, waits(&why), why),
+        Ok(Done::Waits(why)) => (State::Waits, waits(&why), why),
+        Err(why) => (State::Kept, format!("Your home {} is {age} behind {short} and stays as it was, because {why}.{kept} Code you read there may be old: work in a room (fab work claim <lane>), and run fleet seat refresh once that is cleared.", top.display()), why),
+    };
+    let row = json!({
+        "seat": a.seat, "path": top.to_string_lossy(), "base": short, "behind": seen.behind, "branch": seen.branch,
+        "state": match state { State::Refreshed => "refreshed", State::Waits | State::Held => "waits", _ => "kept" }, "why": why,
+        "saved": saved.as_ref().map(|s| json!({"branch": s.branch, "sha": s.sha, "pushed": s.pushed, "files": s.files})),
+    });
+    if state != State::Held { seattree::record_row(a.global_dir, row.clone()); }
+    Said { state, line, since: seen.since, unfetched: !seen.fetched, row }
+}
+
+struct Home { path: PathBuf, top: PathBuf, short: String, branch: String, remote: String, limit: i64, own: Cell<usize> }
+struct Seen { behind: i64, branch: Option<String>, since: String, fetched: bool }
+enum Done { Nothing(String), Would(String), Waits(String), Held(String), Open, Moved(String), Forwarded(String) }
+
+fn act(a: &Ask<'_>, git: &Git, h: &Home, seen: &mut Seen, saved: &mut Option<Saved>) -> Result<Done, String> {
+    let top = h.top.as_path();
+    let git_dir = PathBuf::from(git.word(top, &["rev-parse", "--absolute-git-dir"])?);
+    let count = |seen: &mut Seen| seattree::behind(top).map(|n| seen.behind = n).ok_or("how far behind it is did not read");
+    // Two starts at once: the second waits here, then finds the home current.
+    let lock = git_dir.join("fleet-desk.lock");
+    let _one = if a.dry { None } else {
+        Some(fleetd_infra::fs::LockGuard::exclusive_until(&lock, a.until, LOCK_POLL).or_else(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut { return Err("another refresh of it did not end".to_owned()); }
+            // Refused, not busy: no later release changes that, so the seat is told by what its home stands on, once, not once a release.
+            count(seen)?;
+            if seen.behind == 0 { seen.behind = -1; }
+            seen.since = git.word(top, &["merge-base", "HEAD", &h.short]).unwrap_or_default();
+            Err(format!("fleet may not write in its repository: {} ({e})", lock.display()))
+        })?)
+    };
+    // The refs an earlier fetch left say how old it is at least, should the trunk not answer now.
+    count(seen)?;
+    let target = trunk::start_from(top, (!a.dry).then_some(a.until)).map_err(|why| {
+        seen.fetched = false;
+        format!("its trunk could not be fetched ({})", tail(&why))
+    })?.ok_or("it names no trunk")?.sha;
+    count(seen)?;
+    let head = git.word(top, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    seen.branch = git.word(top, &["symbolic-ref", "-q", "--short", "HEAD"]).ok();
+    seen.since = git.word(top, &["merge-base", "HEAD", &target]).unwrap_or_default();
+    let near = format!("Your home {} is {} behind {}", top.display(), plural(usize::try_from(seen.behind).unwrap_or(0), "commit"), h.short);
+    if match a.when { When::Start => seen.behind <= h.limit, When::Release => seen.behind == 0, When::Asked => false } { return Ok(Done::Nothing(near)); }
+    let home = a.record.get("worktree").and_then(Value::as_str).and_then(|w| fs::canonicalize(w).ok());
+    if home.as_deref() != Some(h.path.as_path()) || h.path != top { return Err(format!("it is not the registered home of {}", a.seat)); }
+    if let Some(why) = held(git, top, &git_dir)? { return Err(why); }
+    let found = changes(git, top)?;
+    if a.when == When::Asked && seen.behind == 0 && found.paths.is_empty() && seen.branch.is_none() && head == target { return Ok(Done::Nothing(near)); }
+    // Git's count is wrong for a home whose commit is dated after the trunk's; the commit both share is not.
+    let outside: usize = if seen.since == head { 0 } else { git.word(top, &["rev-list", "--count", &format!("{target}..HEAD")])?.parse().map_err(|_| "its own commits did not count")? };
+    // The folder a project shares: the repository's own, with the trunk's branch in it or with worktrees beside it. A clone
+    // that stands anywhere else and has none is the seat's own desk, and moves as a worktree does.
+    let main_checkout = git.word(top, &["rev-parse", "--path-format=absolute", "--git-common-dir"])? == git_dir.to_string_lossy()
+        && (seen.branch.as_deref() == Some(h.branch.as_str()) || match fs::read_dir(git_dir.join("worktrees")) { Ok(mut all) => all.next().is_some(), Err(e) => e.kind() != std::io::ErrorKind::NotFound });
+    if main_checkout {
+        if seen.behind == 0 { return Ok(Done::Nothing(near)); }
+        let trunk = h.branch.as_str();
+        let why = if !found.paths.is_empty() { format!("it holds {}", plural(found.paths.len(), "changed file")) }
+            else if seen.branch.as_deref() != Some(trunk) { seen.branch.as_ref().map_or_else(|| "it stands on a detached HEAD".to_owned(), |b| format!("it stands on branch {b}")) }
+            else if outside > 0 { format!("it holds {} not on main", plural(outside, "commit")) } else { String::new() };
+        if !why.is_empty() {
+            if a.when == When::Release && seen.behind <= h.limit { return Ok(Done::Nothing(near)); }
+            return Err(format!("it is its repository's main checkout, which only moves forward, clean and on {trunk}, and {why}"));
+        }
+    }
+    if a.when == When::Release && !main_checkout {
+        let own = seattree::home_branch(a.settings, a.seat, top);
+        let why = if !found.paths.is_empty() { plural(found.paths.len(), "changed file") } else if outside > 0 { format!("{} not on main", plural(outside, "commit")) }
+            else if seen.branch.is_some() && seen.branch != own { format!("it stands on branch {}", seen.branch.as_deref().unwrap_or_default()) } else { String::new() };
+        if !why.is_empty() { return Ok(if seen.behind > h.limit { Done::Waits(why) } else { Done::Nothing(near) }); }
+    }
+    let busy = || -> Result<(), String> {
+        if let Some(other) = (a.shared)(&h.path)? { return Err(format!("{other} lives in it too")); }
+        let (settled, harness) = (Instant::now() + SETTLE, (a.harness)());
+        loop {
+            let (work, own) = worker(a.proc_root, top, a.seat, &harness, a.when == When::Asked)?;
+            h.own.set(own);
+            let Some(why) = work else { return Ok(()) };
+            if a.when != When::Start || !why.contains(&format!(" of {})", a.seat)) || Instant::now() >= settled { return Err(why); }
+            std::thread::sleep(LOCK_POLL);
+        }
+    };
+    match busy() {
+        // Beside a running seat a build ends by itself; one that holds the home past the limit is named to its seat.
+        Err(why) if a.when == When::Release && why.starts_with(BUSY) => return Ok(Done::Held(why)),
+        other => other?,
+    }
+    if !(a.turn_over)() { return Ok(Done::Open); }
+    taken(git, top, &target, &found.untracked)?;
+    if main_checkout {
+        if a.dry { return Ok(Done::Would(format!("{near} (as last fetched). A run without --dry-run would fast-forward its branch to {}", h.short))); }
+        let was = Was { index: fleetd_infra::fs::read_regular(&git_dir.join("index")).map_err(|e| format!("its index does not read ({e})"))?, top: h.top.clone(), git_dir, head: head.clone(), branch: seen.branch.clone() };
+        let ran = git.raw(top, &["merge", "--quiet", "--ff-only", "--no-autostash", "--no-overwrite-ignore", &target], How { limit: Some(MOVE_LIMIT), ..How::default() });
+        // The branch moves last: once it stands on the target the files are the target's.
+        let after = Git { until: Instant::now() + MOVE_LIMIT };
+        if after.word(top, &["rev-parse", "HEAD"])? == target { return Ok(Done::Forwarded(target)); }
+        let why = ran.err().unwrap_or_else(|| "its branch did not move".to_owned());
+        return match was.back(&head, &target, &why) {
+            Ok(()) => Err(format!("its fast-forward was refused ({why})")),
+            Err(back) => Err(format!("its fast-forward stopped part way ({why}), and putting it back did not end ({back})")),
+        };
+    }
+    let must_save = !found.paths.is_empty() || (seen.branch.is_none() && outside > 0);
+    if a.dry {
+        let save = if must_save { format!("save {} on a {} branch, then ", plural(found.paths.len(), "changed file"), if found.untracked.is_empty() { "pushed" } else { "local" }) } else { String::new() };
+        return Ok(Done::Would(format!("{near} (as last fetched). A run without --dry-run would {save}set it on fresh {}, detached", h.short)));
+    }
+    let was = Was { index: fleetd_infra::fs::read_regular(&git_dir.join("index")).map_err(|e| format!("its index does not read ({e})"))?, top: h.top.clone(), git_dir, head: head.clone(), branch: seen.branch.clone() };
+    let mut from = head.clone();
+    if must_save {
+        let snap = save(git, a, &was, &found)?;
+        from.clone_from(&snap.saved.sha);
+        let branch = snap.saved.branch.clone();
+        let kept = saved.insert(snap.saved);
+        proven(git, top, &kept.sha, &found.paths)?;
+        // An untracked file is a seat's own note, and others may read the remote: it never leaves this machine.
+        if found.untracked.is_empty() {
+            git.raw(top, &["push", "--quiet", "--no-follow-tags", &h.remote, &format!("refs/heads/{branch}:refs/heads/{branch}")], How { door: true, ..How::default() })
+                .map_err(|why| format!("its snapshot was not pushed ({why})"))?;
+            kept.pushed = true;
+        }
+        // The save and the push took time: only the home that was saved is moved.
+        busy()?;
+        if held(git, top, &was.git_dir)?.is_some() || changes(git, top)? != found || git.word(top, &["rev-parse", "HEAD"])? != head { return Err("it changed while it was being saved".to_owned()); }
+        proven(git, top, &kept.sha, &found.paths)?;
+        // The files are the snapshot's already; HEAD and the index now say so too, which makes the home clean.
+        was.stand(git, &snap.index, Some(&was.index), &["update-ref", "--no-deref", "HEAD", &from, &head])?;
+    }
+    let moved = git.raw(top, &["checkout", "--quiet", "--detach", "--no-overwrite-ignore", &target], How { limit: Some(MOVE_LIMIT), ..How::default() })
+        .and_then(|_| {
+            let after = Git { until: Instant::now() + MOVE_LIMIT };
+            let left = changes(&after, top)?.paths.len();
+            if left > 0 || after.word(top, &["rev-parse", "HEAD"])? != target { return Err(format!("the move left {}", plural(left, "file") + " that are not the trunk's")); }
+            Ok(())
+        });
+    match moved {
+        Ok(()) => Ok(Done::Moved(target)),
+        Err(why) => match was.back(&from, &target, &why) {
+            Ok(()) => Err(format!("the move to main was refused ({why})")),
+            Err(back) => Err(format!("the move to main stopped part way ({why}), and putting it back did not end ({back})")),
+        },
+    }
+}
+
+#[cfg(test)]
+mod back_tests {
+    use super::*;
+    use fleetd_infra::trunk::fixture_git as run;
+
+    // danger: lost-data: putting a home back takes the lock, or the staging, of another git that works in it.
+    #[test]
+    fn a_refused_move_leaves_another_gits_lock_and_index_and_a_killed_one_is_put_back_whole() {
+        let top = std::env::temp_dir().join(format!("desk-back-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(&top).unwrap();
+        let top = fs::canonicalize(&top).unwrap();
+        run(&top, &["init", "-q", "-b", "main"]);
+        fs::write(top.join("foo"), "file\n").unwrap();
+        run(&top, &["add", "-A"]);
+        run(&top, &["commit", "-qm", "from"]);
+        let from = run(&top, &["rev-parse", "HEAD"]);
+        run(&top, &["checkout", "-q", "-b", "next"]);
+        fs::remove_file(top.join("foo")).unwrap();
+        fs::create_dir(top.join("foo")).unwrap();
+        fs::write(top.join("foo/bar"), "folder\n").unwrap();
+        run(&top, &["add", "-A"]);
+        run(&top, &["commit", "-qm", "to"]);
+        let to = run(&top, &["rev-parse", "HEAD"]);
+        run(&top, &["checkout", "-q", "main"]);
+        let (git_dir, git) = (top.join(".git"), Git { until: Instant::now() + MOVE_LIMIT });
+        let (index, lock) = (git_dir.join("index"), git_dir.join("index.lock"));
+        let was = Was { top: top.clone(), git_dir, head: from.clone(), branch: Some("main".to_owned()), index: fs::read(&index).unwrap() };
+
+        // Another git holds the index when each of the two moves comes, and goes on to stage a file.
+        for args in [["merge", "--quiet", "--ff-only", &to], ["checkout", "--quiet", "--detach", &to]] {
+            fs::write(&lock, "theirs").unwrap();
+            let why = git.raw(&top, &args, How::default()).unwrap_err();
+            assert_eq!(was.back(&from, &to, &why), Ok(()), "{why}");
+            assert_eq!(fs::read_to_string(&lock).unwrap(), "theirs", "the lock is its holder's");
+            fs::remove_file(&lock).unwrap();
+            fs::write(top.join("new"), "theirs\n").unwrap();
+            run(&top, &["add", "new"]);
+            assert_eq!(was.back(&from, &to, &why), Ok(()));
+            assert_eq!(run(&top, &["status", "--porcelain"]), "A  new", "what they staged stays staged");
+            run(&top, &["rm", "-qf", "new"]);
+        }
+
+        // Stopped half way: the files are the target's, HEAD and the index are not, and its own lock is left.
+        fs::remove_file(top.join("foo")).unwrap();
+        fs::create_dir(top.join("foo")).unwrap();
+        fs::write(top.join("foo/bar"), "folder\n").unwrap();
+        fs::write(&lock, "").unwrap();
+        assert_eq!(was.back(&from, &to, &format!("git checkout {KILLED} 600s")), Ok(()));
+        assert_eq!((fs::read_to_string(top.join("foo")).unwrap(), run(&top, &["status", "--porcelain", "-b"])), ("file\n".to_owned(), "## main".to_owned()));
+        let _ = fs::remove_dir_all(&top);
+    }
+}

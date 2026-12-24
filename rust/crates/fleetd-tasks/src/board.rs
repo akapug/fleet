@@ -17,6 +17,7 @@ const USAGE: &str = "work list [--json] [--all] [--repo PATH]";
 const SWITCHES: [&str; 2] = ["--json", "--all"];
 const VALUED: [&str; 2] = ["--repo", "--seat"];
 const NO_ROOMS: &str = "fab work: no lane rooms";
+pub(crate) const CLAIMS_UNREAD: &str = "fab work: lane board UNKNOWN — claims ledger unreadable";
 const NO_ROOT: &str = "fab work: not inside a git repo (--repo PATH names one)";
 const RECENT_WRITE_S: u64 = 15 * 60;
 const STATUS_BYTES: usize = 160;
@@ -164,14 +165,26 @@ struct Ctx<'a> {
     gate: &'a crate::boardgate::Gate,
     what: &'a str,
     st: &'a Settings,
-    actor: Option<&'a str>,
     grants: Grants,
     git: Git,
     walk: Git,
     err: Vec<String>,
+    /// When this walk last saved what it read.
+    saved: std::cell::Cell<std::time::Instant>,
 }
 
+/// A walk that reads every room of a cold board takes minutes, and a release may end the process inside it.
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl Ctx<'_> {
+    /// Save the settled answers a long walk has read so far, at most once a minute.
+    fn save_now_and_then(&self) {
+        if self.saved.get().elapsed() >= SAVE_EVERY {
+            self.gate.save_settled(self.env.root(), self.what, self.st);
+            self.saved.set(std::time::Instant::now());
+        }
+    }
+
     /// Briefly acquire the shared resident lock for one bounded repository step, then release it back between worktrees.
     fn with_repo<T>(&self, root: &Path, common: &Path, f: impl FnOnce(&mut Repo) -> T) -> T {
         let caps = Caps {
@@ -206,7 +219,23 @@ pub(crate) fn stops(args: &[String]) -> Option<Say> {
     Some(say.fail(code, &line))
 }
 
-/// `fab work list ARGS` in `cwd` for `actor`: one walk, yielding the resident lock between worktrees (and during
+/// What a read asks, whoever asks it from wherever in the checkout: the checkout ("" for `--all`) and the words that change
+/// the answer; or the answer that needs no walk.
+pub(crate) fn question(args: &[String], cwd: &str) -> Result<(String, Vec<String>), Say> {
+    if let Some(say) = stops(args) {
+        return Err(say);
+    }
+    let words: Vec<String> = SWITCHES.iter().filter(|s| args.iter().any(|a| a == *s)).map(|s| s.to_string()).collect();
+    if args.iter().any(|a| a == "--all") {
+        return Ok((String::new(), words));
+    }
+    match crate::work::checkout_root(&Path::new(cwd).join(flag(args, "--repo").unwrap_or(cwd))) {
+        Some(root) => Ok((root.display().to_string(), words)),
+        None => Err(Say::default().fail(2, NO_ROOT)),
+    }
+}
+
+/// `fab work list ARGS` in `cwd`, for no seat in particular ([`seen_by`] fits it to one): one walk, yielding the resident lock between worktrees (and during
 /// per-worktree git subprocesses) so no concurrent reader is stalled behind a multi-worktree refill.
 pub(crate) fn list_gated(
     env: &Env,
@@ -215,10 +244,9 @@ pub(crate) fn list_gated(
     st: &Settings,
     args: &[String],
     cwd: &str,
-    actor: Option<&str>,
 ) -> Say {
     crate::git::with_scoped_bin(env.root(), st.git_bin.as_deref(), || {
-        list_inner(env, gate, what, st, args, cwd, actor)
+        list_inner(env, gate, what, st, args, cwd)
     })
 }
 
@@ -229,7 +257,6 @@ fn list_inner(
     st: &Settings,
     args: &[String],
     cwd: &str,
-    actor: Option<&str>,
 ) -> Say {
     if let Some(say) = stops(args) {
         return say;
@@ -249,11 +276,11 @@ fn list_inner(
         gate,
         what,
         st,
-        actor: actor.filter(|n| !n.is_empty()),
         grants: read.unwrap_or(Grants { rows: Map::new(), now: crate::clock::now() }),
         git: Git { timeout: st.git_timeout },
         walk: Git { timeout: st.board.walk_timeout },
         err: Vec::new(),
+        saved: std::cell::Cell::new(std::time::Instant::now()),
     };
     let json = args.iter().any(|a| a == "--json");
     let (code, out) = if everywhere {
@@ -334,7 +361,6 @@ fn all(ctx: &mut Ctx, json: bool, unread: Option<&str>) -> (i32, String) {
             match doc {
                 Some(doc) => {
                     answered += 1;
-                    every.seat = every.seat.or(doc.seat);
                     every.lanes.extend(doc.lanes);
                     every.peeks.extend(doc.peeks);
                     every.unguarded.extend(doc.unguarded);
@@ -379,7 +405,6 @@ struct Row {
     path: String,
     holder: Option<String>,
     remaining: Option<i64>,
-    lease: Option<String>,
     landed: Option<Verdict>,
     status: Status,
     locked: bool,
@@ -457,7 +482,7 @@ fn render(ctx: &mut Ctx, root: &Path, json: bool, unread: Option<&str>) -> (i32,
         Err(why) => (Vec::new(), Some(why)),
     };
     if unread.is_some() {
-        ctx.err.push("fab work: lane board UNKNOWN — claims ledger unreadable".into());
+        ctx.err.push(CLAIMS_UNREAD.into());
         return (1, String::new(), None);
     }
     let rows = rows(ctx, root, &common, &registered);
@@ -465,7 +490,7 @@ fn render(ctx: &mut Ctx, root: &Path, json: bool, unread: Option<&str>) -> (i32,
     let peeks: Vec<&Worktree> = registered.iter().filter(|w| parent(&w.path) == area).collect();
     let (loose, errors) = unguarded(ctx, root, &common, &registered, registry_error);
     if json {
-        let doc = payload(ctx.actor, Some(root_text), &rows, &peeks, &loose, errors);
+        let doc = payload(Some(root_text), &rows, &peeks, &loose, errors);
         return (0, format!("{}\n", doc.dump()), Some(doc));
     }
     if rows.is_empty() && peeks.is_empty() && loose.is_empty() && errors.is_empty() {
@@ -477,7 +502,7 @@ fn render(ctx: &mut Ctx, root: &Path, json: bool, unread: Option<&str>) -> (i32,
         out.push('\n');
     };
     if !rows.is_empty() {
-        put(format!("GUARDED lane rooms — claims and leases apply (read from {root_text}):"));
+        put(guarded_head(&root_text));
         let w = rows.iter().map(|r| r.lane.chars().count()).max().unwrap_or(0);
         let holds: Vec<String> = rows
             .iter()
@@ -487,12 +512,8 @@ fn render(ctx: &mut Ctx, root: &Path, json: bool, unread: Option<&str>) -> (i32,
             })
             .collect();
         let hw = holds.iter().map(|h| h.chars().count()).chain([6]).max().unwrap_or(6);
-        for (r, hold) in rows.iter().zip(&holds) {
-            let mine = r.lease.as_ref().map(|l| format!("  lease={l} (yours)")).unwrap_or_default();
-            put(format!(
-                "  GUARDED {:<w$}  {:<hw$}  {:<9}  +{}/-{}{}  path={}{}",
-                r.lane, hold, r.status.word(), r.ahead, r.behind, if r.locked { "  locked" } else { "" }, ascii(&r.path), mine
-            ));
+        for r in &rows {
+            put(guarded_line(&r.lane, &r.path, r.status.word(), (&r.ahead, &r.behind), r.locked, (w, hw)));
             if r.status.dangling {
                 put(DANGLING_NOTE.replace("{n}", &r.status.conflicts.to_string()).replace("{path}", &ascii(&r.path)));
             }
@@ -585,14 +606,14 @@ fn render(ctx: &mut Ctx, root: &Path, json: bool, unread: Option<&str>) -> (i32,
     (0, out, None)
 }
 
-fn payload(seat: Option<&str>, root: Option<String>, rows: &[Row], peeks: &[&Worktree], loose: &[Loose], errors: Vec<String>) -> Payload {
-    let mut doc = Payload { seat: seat.map(str::to_owned), root, errors, ..Payload::default() };
+fn payload(root: Option<String>, rows: &[Row], peeks: &[&Worktree], loose: &[Loose], errors: Vec<String>) -> Payload {
+    let mut doc = Payload { root, errors, ..Payload::default() };
     for r in rows {
         doc.lanes.push(PyJson::Object(vec![
             ("lane".into(), PyJson::Str(r.lane.clone())),
             ("branch".into(), PyJson::Str(r.branch.clone())),
             ("holder".into(), PyJson::opt(r.holder.as_deref())),
-            ("lease".into(), PyJson::opt(r.lease.as_deref())),
+            ("lease".into(), PyJson::Null),
             ("ttl_s".into(), r.remaining.map_or(PyJson::Null, int)),
             ("clean".into(), PyJson::Bool(r.status.word() == "clean")),
             ("section".into(), PyJson::str("GUARDED")),
@@ -624,10 +645,8 @@ fn short_branch(branch: Option<&str>) -> Option<&str> {
 }
 
 fn release_command(r: &Row) -> String {
-    match &r.lease {
-        Some(l) => format!("fab work release {} --lease {l}", r.lane),
-        None => format!("fab work release {} --lease <{}'s lease, on its `fab work list`>", r.lane, r.holder.as_deref().unwrap_or("its holder")),
-    }
+    let asked = format!("<{}'s lease, on its `fab work list`>", r.holder.as_deref().unwrap_or("its holder"));
+    format!("fab work release {} --lease {}", r.lane, mark(WANTS, &r.path, asked))
 }
 
 fn seat_home(template: &str, root: &str, w: &Worktree) -> bool {
@@ -647,6 +666,137 @@ fn seat_home(template: &str, root: &str, w: &Worktree) -> bool {
     branch == configured || branch == shipped
 }
 
+/// Each live grant as the board prints it: its holder, the seconds left, and its lease when `actor` holds it.
+fn live_rooms(grants: &Grants, actor: Option<&str>) -> HashMap<String, Live> {
+    grants
+        .all_live()
+        .filter(|(r, _)| clip(scrub(r).trim(), STATUS_BYTES) == *r)
+        .map(|(r, g)| {
+            let raw = g.get("holder").and_then(Value::as_str).unwrap_or("");
+            let own = (actor == Some(raw)).then(|| g.get("lease").and_then(Value::as_str).unwrap_or("")).filter(|l| !l.is_empty());
+            let live = Live {
+                holder: Some(clip(scrub(raw).trim(), HOLDER_BYTES)).filter(|h| !h.is_empty()),
+                left: (Grants::end(g).unwrap_or(grants.now) - grants.now) as i64,
+                lease: own.map(|l| clip(scrub(l).trim(), LEASE_BYTES)),
+            };
+            (r.to_owned(), live)
+        })
+        .collect()
+}
+
+struct Live {
+    holder: Option<String>,
+    left: i64,
+    lease: Option<String>,
+}
+
+impl Live {
+    fn hold(&self) -> String {
+        self.holder.as_ref().map_or("-".into(), |h| format!("{h} {}s left", self.left))
+    }
+}
+
+/// The custody resource of the room at `path`, which is `<checkout>-wt/<lane>`.
+fn room_resource(path: &str) -> Option<String> {
+    let checkout = base(parent(path)).strip_suffix("-wt")?;
+    Some(format!("worktree:{checkout}:{}", base(path)))
+}
+
+/// A place in a text board that only its reader fills: `MARK kind PART resource PART rest MARK`.
+const MARK: char = '\u{1}';
+const PART: char = '\u{2}';
+/// Who holds a room, padded to `rest`; its holder's own lease; the lease a release wants, else `rest`.
+const HOLD: &str = "hold";
+const LEASE: &str = "lease";
+const WANTS: &str = "wants";
+
+fn mark(kind: &str, path: &str, rest: impl std::fmt::Display) -> String {
+    format!("{MARK}{kind}{PART}{}{PART}{rest}{MARK}", room_resource(path).unwrap_or_default())
+}
+
+/// A walked board as `actor` reads it now. The walk is the same for every seat and holds no lease; who holds each room, for
+/// how long, and the reader's own leases come from `grants`, the custody book read as the board is answered.
+pub(crate) fn seen_by(stdout: &str, json: bool, actor: Option<&str>, grants: &Grants) -> String {
+    let actor = actor.filter(|n| !n.is_empty());
+    let live = live_rooms(grants, actor);
+    if json {
+        let Some(mut doc) = pyjson::loads(stdout.trim_end()) else { return stdout.to_owned() };
+        doc.set("seat", PyJson::opt(actor));
+        if let PyJson::Object(fields) = &mut doc {
+            if let Some((_, PyJson::Array(lanes))) = fields.iter_mut().find(|(k, _)| k == "lanes") {
+                for lane in lanes {
+                    let held = lane.get("path").and_then(PyJson::as_str).and_then(room_resource).and_then(|r| live.get(&r));
+                    lane.set("holder", PyJson::opt(held.and_then(|l| l.holder.as_deref())));
+                    lane.set("lease", PyJson::opt(held.and_then(|l| l.lease.as_deref())));
+                    lane.set("ttl_s", held.map_or(PyJson::Null, |l| int(l.left)));
+                }
+            }
+        }
+        return format!("{}\n", pyjson::dumps_spaced(&doc));
+    }
+    let (mut out, mut rest) = (String::with_capacity(stdout.len()), stdout);
+    while let Some(at) = rest.find(MARK) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + MARK.len_utf8()..];
+        let Some((parts, after)) = rest.split_once(MARK) else { continue };
+        let parts: Vec<&str> = parts.split(PART).collect();
+        let [kind, resource, more] = parts[..] else { continue };
+        let held = live.get(resource);
+        let lease = held.and_then(|l| l.lease.as_deref());
+        match kind {
+            HOLD => out.push_str(&format!("{:<1$}", held.map_or("-".into(), Live::hold), more.parse().unwrap_or(0))),
+            LEASE => out.push_str(&lease.map(|l| format!("  lease={l} (yours)")).unwrap_or_default()),
+            WANTS => out.push_str(lease.unwrap_or(more)),
+            _ => continue,
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn guarded_head(root: &str) -> String {
+    format!("GUARDED lane rooms — claims and leases apply (read from {root}):")
+}
+
+/// One room's line, with the places its reader fills. `widths` are the lane's and the holder's.
+fn guarded_line(lane: &str, path: &str, state: &str, moved: (&str, &str), locked: bool, widths: (usize, usize)) -> String {
+    format!(
+        "  GUARDED {:<w$}  {}  {:<9}  +{}/-{}{}  path={}{}",
+        lane,
+        mark(HOLD, path, widths.1),
+        state,
+        moved.0,
+        moved.1,
+        if locked { "  locked" } else { "" },
+        ascii(path),
+        mark(LEASE, path, ""),
+        w = widths.0,
+    )
+}
+
+/// A text board with the room a claim opened since its walk; None when it has that room, or no place for it.
+pub(crate) fn text_with_room(stdout: &str, root: &str, lane: &str, path: &str) -> Option<String> {
+    let line = guarded_line(lane, path, "clean", ("0", "0"), true, (0, 6));
+    let head = guarded_head(root);
+    if stdout.contains(&format!("{MARK}{HOLD}{PART}{}{PART}", room_resource(path)?)) {
+        return None;
+    }
+    if stdout.starts_with(NO_ROOMS) && stdout.trim_end().ends_with(&format!("at {root}-wt/<lane>")) {
+        return Some(format!("{head}\n{line}\n"));
+    }
+    let (before, after) = stdout.split_once(&format!("{head}\n"))?;
+    Some(format!("{before}{head}\n{line}\n{after}"))
+}
+
+/// A text board without the lines of a room that was retired since its walk; None when it has none.
+pub(crate) fn text_without_room(stdout: &str, path: &str) -> Option<String> {
+    let resource = room_resource(path)?;
+    let its = [HOLD, WANTS].map(|kind| format!("{MARK}{kind}{PART}{resource}{PART}"));
+    let kept: String = stdout.split_inclusive('\n').filter(|line| !its.iter().any(|m| line.contains(m))).collect();
+    (kept.len() < stdout.len()).then_some(kept)
+}
+
 fn rows(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree]) -> Vec<Row> {
     let root_text = root.display().to_string();
     let lanes_dir = format!("{root_text}-wt");
@@ -655,18 +805,7 @@ fn rows(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree]) -> Vec<R
         .iter()
         .filter(|w| parent(&w.path) == lanes_dir && !seat_home(&ctx.st.board.home_branch_template, &root_text, w))
         .collect();
-    let live: HashMap<String, (Option<String>, i64, Option<String>)> = ctx
-        .grants
-        .all_live()
-        .filter(|(r, _)| clip(scrub(r).trim(), STATUS_BYTES) == *r)
-        .map(|(r, g)| {
-            let raw = g.get("holder").and_then(Value::as_str).unwrap_or("");
-            let holder = Some(clip(scrub(raw).trim(), HOLDER_BYTES)).filter(|h| !h.is_empty());
-            let left = (Grants::end(g).unwrap_or(ctx.grants.now) - ctx.grants.now) as i64;
-            let own = (ctx.actor == Some(raw)).then(|| g.get("lease").and_then(Value::as_str).unwrap_or("")).filter(|l| !l.is_empty());
-            (r.to_owned(), (holder, left, own.map(|l| clip(scrub(l).trim(), LEASE_BYTES))))
-        })
-        .collect();
+    let live = live_rooms(&ctx.grants, None);
     let resource = |lane: &str| format!("worktree:{token}:{lane}");
     let base_ref = ctx.with_repo(root, common, |repo| repo.trunk_read(false).map(|t| t.0).unwrap_or_default());
     let asked: BTreeSet<String> = rooms
@@ -704,15 +843,14 @@ fn rows(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree]) -> Vec<R
             ctx.with_repo(root, common, |repo| repo.ahead_behind(&base_ref, "HEAD", Some(Path::new(&w.path))))
         };
         let (behind, ahead) = counts.unwrap_or(("?".into(), "?".into()));
-        let status = room_status(ctx, common, Path::new(&w.path), ctx.grants.now);
+        let status = room_status(ctx, common, Path::new(&w.path), ctx.grants.now, held.is_some());
         out.push(Row {
             landed: landed.remove(&lane),
             lane,
             branch,
             path: w.path.clone(),
-            holder: held.and_then(|h| h.0.clone()),
-            remaining: held.map(|h| h.1),
-            lease: held.and_then(|h| h.2.clone()),
+            holder: held.and_then(|h| h.holder.clone()),
+            remaining: held.map(|h| h.left),
             status,
             locked: w.locked,
             reason: w.reason.clone(),
@@ -723,19 +861,46 @@ fn rows(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree]) -> Vec<R
     out
 }
 
-fn room_status(ctx: &Ctx, common: &Path, room: &Path, now: f64) -> Status {
+const STATUS_ARGS: [&str; 5] = ["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none"];
+const STATUS_HOW: How = How { stdin: None, raw: true, read: true, unset: &[], env: &[] };
+/// The kept fact of a room nobody holds: the marks it was read under, when (epoch seconds), then git's words, NUL between.
+const ROOM_STATUS: &str = "room-status";
+
+/// The status of a room nobody holds, kept on its marks (`kept::RoomMarks`) and across a restart. None when it has none.
+fn quiet_status(ctx: &Ctx, common: &Path, gitdir: &Path, room: &Path) -> Option<Ran> {
+    let marks = kept::RoomMarks::of(common, gitdir, room)?;
+    let name = room.to_str()?;
+    let (generation, held) = ctx.gate.with_resident(ctx.what, ctx.st, |r| r.kept(ctx.st).facts(common, ROOM_STATUS, &[name]));
+    generation?;
+    let read_at = crate::clock::now();
+    if let Some((under, rest)) = held.first().and_then(Option::as_ref).and_then(|f| f.split_once('\0')) {
+        if let Some((at, out)) = rest.split_once('\0').filter(|_| under == marks.name) {
+            let age = at.parse::<f64>().map_or(f64::INFINITY, |at| read_at - at);
+            if (0.0..marks.believed(ctx.st.board.kept_for).as_secs_f64()).contains(&age) {
+                return Some(Ran { code: 0, out: out.to_owned(), err: String::new() });
+            }
+        }
+    }
+    let ran = ctx.git.call(room, &STATUS_ARGS, STATUS_HOW);
+    // A room that moved while it was read is asked again.
+    let still = kept::RoomMarks::of(common, gitdir, room).is_some_and(|m| m.name == marks.name);
+    ctx.gate.with_resident(ctx.what, ctx.st, |r| {
+        let kept = r.kept(ctx.st);
+        kept.started += 1;
+        if ran.ok() && still {
+            kept.learn_room(common, ROOM_STATUS, generation, name, format!("{}\0{read_at}\0{}", marks.name, ran.out));
+        }
+    });
+    ctx.save_now_and_then();
+    Some(ran)
+}
+
+fn room_status(ctx: &Ctx, common: &Path, room: &Path, now: f64, held: bool) -> Status {
     let gitdir = vcs::gitdir_of(room);
     let limit = ctx.st.board.watch_max;
     let deps = || gitdir.as_deref().and_then(|g| kept::room_deps(common, g, room, limit)).unwrap_or_default();
-    let ran = ctx.gate.kept_run(
-        ctx.what,
-        ctx.st,
-        &ctx.git,
-        room,
-        &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none"],
-        deps,
-        How { raw: true, read: true, ..How::default() },
-    );
+    let quiet = gitdir.as_deref().filter(|_| !held).and_then(|g| quiet_status(ctx, common, g, room));
+    let ran = quiet.unwrap_or_else(|| ctx.gate.kept_run(ctx.what, ctx.st, &ctx.git, room, &STATUS_ARGS, deps, STATUS_HOW));
     if !ran.ok() {
         let why = if ran.err.is_empty() { "unknown error".into() } else { ran.err.clone() };
         return Status::unsafe_room(&format!("git status failed: {why}"));
@@ -1127,13 +1292,22 @@ fn overlaps(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree]) -> V
     let mut own: HashMap<String, Option<BTreeSet<String>>> = HashMap::new();
     // One walk names every lane's base, so a land beside the lanes costs the section one call and not one per lane.
     let revs: BTreeSet<String> = order.iter().map(|(_, _, rev)| rev.clone()).filter(|r| crate::vcs::full_sha(r)).collect();
-    let bases = if crate::vcs::full_sha(&trunk_sha) { ctx.with_repo(root, common, |repo| repo.bases(&revs, &trunk_sha)) } else { HashMap::new() };
-    // Compute each branch's own trunk-diff files once (O(N)) before the pair loop: any pair where either side
-    // is known empty or the two sets are disjoint cannot overlap, avoiding O(N^2) merge-base spawns on cold boards.
+    let stands = if crate::vcs::full_sha(&trunk_sha) { ctx.with_repo(root, common, |repo| repo.stands(&revs, &trunk_sha)) } else { HashMap::new() };
+    // Each branch's own files are asked once, before the pairs, and settle every pair but one of lanes stacked on the same
+    // unlanded commits, or of a lane git could not read: a merge base per pair was 1,075 runs in nine minutes, at 26
+    // lanes, because one commit in one lane asked again about each lane beside it. A landed lane has nothing the trunk has
+    // not, so it clashes with no lane.
     // Pass resolved 40-char commit SHAs so `merge-base` and `diff` stand as fixed answers (`Kept::run_fixed`) across unrelated commits.
     for (_, br, rev) in &order {
         if !own.contains_key(br) {
-            let authored = ctx.with_repo(root, common, |repo| authored_files(repo, &trunk_sha, bases.get(rev), br, rev, &mut files));
+            let stand = stands.get(rev);
+            // A lane with no commit off the trunk has nothing left to collide. Compared as "every file", it met each lane
+            // whose files the trunk had touched since: 1,528 of the 1,545 pairs git was asked about in 15 minutes.
+            let authored = if stand.is_some_and(|s| s.own.is_empty()) {
+                Some(BTreeSet::new())
+            } else {
+                ctx.with_repo(root, common, |repo| authored_files(repo, &trunk_sha, stand.and_then(|s| s.base.as_ref()), br, rev, &mut files))
+            };
             own.insert(br.clone(), authored);
         }
     }
@@ -1146,6 +1320,12 @@ fn overlaps(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree]) -> V
             match (&own[br_a], &own[br_b]) {
                 (_, Some(b)) if b.is_empty() => continue,
                 (Some(a), Some(b)) if a.is_disjoint(b) => continue,
+                // Two lanes that share no commit off the trunk: what each did since the trunk is all its own. Asking git where the
+                // two meet cost a merge base and two diffs a pair, 2,400 of each in one walk over 189 held lanes.
+                (Some(a), Some(b)) if stands.get(rev_a).zip(stands.get(rev_b)).is_some_and(|(x, y)| x.own.is_disjoint(&y.own)) => {
+                    out.push((lane_a.clone(), lane_b.clone(), a.intersection(b).cloned().collect()));
+                    continue;
+                }
                 _ => {}
             }
             let mb = ctx.with_repo(root, common, |repo| repo.text(&["merge-base", "--end-of-options", rev_a, rev_b]));
@@ -1171,6 +1351,7 @@ fn overlaps(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree]) -> V
     out
 }
 
+/// Files the branch changed since its merge base with `trunk`, or None when git could not say and all pair-base files apply.
 fn authored_files(
     repo: &mut Repo,
     trunk_rev: &str,
@@ -1198,11 +1379,7 @@ fn authored_files(
     }
     let found: BTreeSet<String> = diff.out.split('\n').filter(|l| !l.is_empty()).map(str::to_owned).collect();
     files.insert((branch.to_owned(), base), found.clone());
-    if !found.is_empty() || branch_authored(repo, branch) == Some(false) {
-        Some(found)
-    } else {
-        None
-    }
+    Some(found)
 }
 
 fn narrowed(own: &Option<BTreeSet<String>>, pair: &BTreeSet<String>) -> BTreeSet<String> {
@@ -1210,21 +1387,6 @@ fn narrowed(own: &Option<BTreeSet<String>>, pair: &BTreeSet<String>) -> BTreeSet
         None => pair.clone(),
         Some(set) => set.intersection(pair).cloned().collect(),
     }
-}
-
-fn branch_authored(repo: &mut Repo, branch: &str) -> Option<bool> {
-    let got = repo.text(&["reflog", "show", "--format=%gs", "--end-of-options", branch, "--"]);
-    if !got.ok() {
-        return None;
-    }
-    let actions: Vec<&str> = got.out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    if actions.is_empty() || !actions.iter().any(|a| a.starts_with("branch: Created from ")) {
-        return None;
-    }
-    if actions.iter().any(|a| ["commit", "merge ", "merge:", "cherry-pick", "revert", "rebase (pick)"].iter().any(|p| a.starts_with(p))) {
-        return Some(true);
-    }
-    actions.iter().all(|a| ["branch: Created from ", "rebase (start)", "rebase (finish)"].iter().any(|p| a.starts_with(p))).then_some(false)
 }
 
 struct Loose {
@@ -1323,7 +1485,7 @@ fn unguarded(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree], reg
     let (occupants, census_ok) = if safe.is_empty() {
         (HashMap::new(), true)
     } else {
-        occupants(&safe)
+        occupants_in(&safe, Path::new(PROC), CWD_CENSUS_PROCS)
     };
     let homes = fleetd_seats::home::config_homes(&ctx.st.hook_homes, root_parent(ctx.env.root()));
     let mut sessions: Option<Option<BTreeSet<String>>> = None;
@@ -1332,7 +1494,8 @@ fn unguarded(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree], reg
         let (status, harness, note, occ) = match &issue {
             Some(i) => (Status::unsafe_room(i), "unknown", "unsafe checkout not inspected".to_owned(), Some(Vec::new())),
             None => {
-                let status = room_status(ctx, common, Path::new(&w.path), ctx.grants.now);
+                // An Agent or Workflow room has no lease to say that somebody works in it.
+                let status = room_status(ctx, common, Path::new(&w.path), ctx.grants.now, true);
                 let (h, n) = harness_state(&root_text, &w.path, &homes, &mut sessions);
                 (status, h, n, if census_ok { occupants.get(w.path.as_str()).cloned() } else { None })
             }
@@ -1412,13 +1575,17 @@ fn small(path: &Path) -> Result<String, String> {
 /// incomplete rather than spending a second per thousand on a census whose answer is "none of them sit in my rooms".
 const CWD_CENSUS_PROCS: usize = 4096;
 
-/// The pass is bounded, so a board's cost does not ride on the box's process count: it reads at most
-/// [`CWD_CENSUS_PROCS`] processes, and past that it answers incomplete rather than grinding on. Reading every
-/// `/proc/<pid>/cwd` on a loaded box cost a board 1.4 s of its caller's 2 s budget. The walk is unchanged below the
-/// bound: a box of this estate's size reads every process exactly as before, and only a box far past it trades the
-/// census for the budget.
+/// The board's own pass ([`occupants_in`]) is bounded, so its cost does not ride on the box's process count: it
+/// reads at most [`CWD_CENSUS_PROCS`] processes, and past that it answers incomplete rather than grinding on.
+/// Reading every `/proc/<pid>/cwd` on a loaded box cost a board 1.4 s of its caller's 2 s budget. The walk is
+/// unchanged below the bound: a box of this estate's size reads every process exactly as before, and only a box far
+/// past it trades the census for the budget.
 pub(crate) fn occupants(paths: &[&str]) -> (HashMap<String, Vec<String>>, bool) {
-    occupants_in(paths, Path::new(PROC), CWD_CENSUS_PROCS)
+    occupants_at(paths, Path::new(PROC))
+}
+
+fn occupants_at(paths: &[&str], proc_root: &Path) -> (HashMap<String, Vec<String>>, bool) {
+    occupants_in(paths, proc_root, usize::MAX)
 }
 
 fn occupants_in(paths: &[&str], proc_root: &Path, limit: usize) -> (HashMap<String, Vec<String>>, bool) {
@@ -1604,6 +1771,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(at_limit.1 && at_limit.0[paths[0]].is_empty());
         assert!(!over_limit.1, "missing cwd links must count against the limit");
+    }
+
+    #[test]
+    fn a_release_and_the_cleaner_read_every_process_of_a_full_box() {
+        let dir = std::env::temp_dir().join(format!("board-census-whole-{}", std::process::id()));
+        let room = dir.join("room");
+        std::fs::create_dir_all(&room).unwrap();
+        for pid in 1..=CWD_CENSUS_PROCS + 1 {
+            let at = dir.join((pid + 10_000_000).to_string());
+            std::fs::create_dir(&at).unwrap();
+            std::os::unix::fs::symlink(&room, at.join("cwd")).unwrap();
+        }
+        let paths = [room.to_str().unwrap()];
+        let (whole, bounded) = (occupants_at(&paths, &dir), occupants_in(&paths, &dir, CWD_CENSUS_PROCS));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!bounded.1, "the board's own read stays bounded");
+        assert!(whole.1, "a release reads them all");
+        assert_eq!(whole.0[paths[0]].len(), CWD_CENSUS_PROCS + 1);
     }
 
     #[test]

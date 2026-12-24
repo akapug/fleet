@@ -1,0 +1,133 @@
+=== 100 columns
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Background work is running
+  The following will stop when you exit:
+
+  shell · sleep 901
+
+  ❯ 1. Exit and stop tasks
+    2. Move to background and exit
+    3. Stay
+
+  enter to confirm · esc to cancel
+=== 80 columns
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Background work is running
+  The following will stop when you exit:
+
+  shell · sleep 901
+
+  ❯ 1. Exit and stop tasks
+    2. Move to background and exit
+    3. Stay
+
+  enter to confirm · esc to cancel
+=== 60 columns
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Background work is running
+  The following will stop when you exit:
+
+  shell · sleep 901
+
+  ❯ 1. Exit and stop tasks
+    2. Move to background and exit
+    3. Stay
+
+  enter to confirm · esc to cancel
+=== 40 columns
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Background work is running
+  The following will stop when you
+  exit:
+
+  shell · sleep 901
+
+  ❯ 1. Exit and stop tasks
+    2. Move to background and exit
+    3. Stay
+
+  enter to confirm · esc to cancel
+=== 30 columns
+  11:15 PM · 1 shell still
+  running
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Background work is running
+  The following will stop
+  when you exit:
+
+  shell · sleep 901
+
+  ❯ 1. Exit and stop tasks
+    2. Move to background
+       and exit
+    3. Stay
+
+  enter to confirm · esc to
+  cancel
+=== 20 columns
+  shell still
+  running
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Background work
+  is running
+  The following
+  will stop when
+  you exit:
+
+  shell · sleep
+       901
+
+  ❯ 1. Exit and
+       stop tasks
+    2. Move to
+       background
+       and exit
+    3. Stay
+
+  enter to confirm
+  · esc to cancel
+=== 13 columns
+  shell still
+  running
+▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Backgroun
+  d work is
+  running
+  The
+  following
+  will
+  stop when
+  you
+  exit:
+
+  she ·
+  ll sleep
+     901
+
+  ❯ 1. Exit
+       and
+
+       stop
+       tas
+       ks
+    2. Move
+       to
+       back
+       grou
+       nd
+       and
+       exit
+    3. Stay
+
+  enter to
+  confirm ·
+  esc to
+  cancel

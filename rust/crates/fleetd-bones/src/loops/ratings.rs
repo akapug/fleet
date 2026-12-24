@@ -27,7 +27,6 @@ pub const LOOP_CATALOGUE: &[&str] = &[
     "autofold",
     "idle-seat",
     "incidents",
-    "late-row",
     "node-follow",
     "precompute-latch",
     "release-canary",
@@ -1001,7 +1000,9 @@ pub fn machine_user(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
 pub struct Loops {
     global: PathBuf,
     fab: Option<PathBuf>,
+    /// What the start read, which the loop tails folded under (their horizon is its `long_days`).
     settings: LoopsSettings,
+    live: Option<crate::settings::Live>,
     /// The ratings the loop tails fold (`crate::tails`); None while self-healing is not mounted (`heal.enabled`).
     fold: Option<crate::tails::Fold>,
 }
@@ -1017,16 +1018,28 @@ impl Loops {
             global,
             fab,
             settings,
+            live: None,
             fold,
         }
+    }
+
+    /// Answer under the settings as the file stands at each question.
+    pub fn live(mut self, live: crate::settings::Live) -> Self {
+        self.live = Some(live);
+        self
     }
 
     pub fn global(&self) -> &Path {
         &self.global
     }
 
-    pub fn settings(&self) -> &LoopsSettings {
-        &self.settings
+    /// The settings now. `long_days` narrows at once and widens at the next start: the tails read no row further back.
+    pub fn settings(&self) -> LoopsSettings {
+        let Some(live) = &self.live else { return self.settings.clone() };
+        let now = live.now();
+        let mut s = settings_from(&now.values, (now.outcomes_lock_wait, now.outcomes_lock_poll));
+        s.long_days = s.long_days.min(self.settings.long_days);
+        s
     }
 
     fn read_probe(
@@ -1167,7 +1180,7 @@ impl Loops {
             );
         }
         let state = crate::clock::hold(fold);
-        Some(query_loops(&state, &probes, args, now, &self.settings))
+        Some(query_loops(&state, &probes, args, now, &self.settings()))
     }
 }
 
@@ -1269,7 +1282,7 @@ mod tests {
         let dropped = loops.read_probe(catalogue_probe("autofold"), &values, None, &regs);
         assert!(dropped.last_at.is_none());
         let answer = dropped.dropped.as_deref().expect("autofold probe carries the registry drop answer");
-        assert!(answer.contains("drop-autofold") && answer.contains("Drop auto-fold OK"), "{answer}");
+        assert!(answer.contains("drop-autofold") && answer.contains("owner 2026-12-05"), "{answer}");
 
         // query_loops renders that answer in place of PROBE NOT RUNNING while the loop's history stays in the rows.
         let state = LoopState::default();

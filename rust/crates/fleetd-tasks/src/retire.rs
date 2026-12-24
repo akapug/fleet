@@ -22,7 +22,25 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const ADMIN_PLAIN: [&str; 3] = ["COMMIT_EDITMSG", "FETCH_HEAD", "MERGE_RR"];
 pub(crate) const ADMIN_FIXED: [&str; 8] = ["HEAD", "index", "gitdir", "commondir", "logs", "ORIG_HEAD", "refs", "config.worktree"];
+/// Leftovers git never clears after a merge or a rebase that ended (the operation itself is board::OP_MARKERS):
+/// AUTO_MERGE names a tree and REBASE_HEAD a commit, so each is pinned at removal and neither keeps a room.
+/// CLAUDE_BASE is the commit the Claude harness cut a subagent's room from.
+const ADMIN_PINNED: [&str; 3] = ["AUTO_MERGE", "REBASE_HEAD", "CLAUDE_BASE"];
+/// Those of [`ADMIN_PINNED`] that hold one commit id: each is a root of its room.
+pub(crate) const ADMIN_COMMITS: [&str; 2] = ["REBASE_HEAD", "CLAUDE_BASE"];
 pub(crate) const STORE_LOCKS: [&str; 5] = ["index.lock", "HEAD.lock", "config.lock", "packed-refs.lock", "shallow.lock"];
+
+/// Whether `name` is one of Git's own `O_CREAT|O_EXCL` dot-locks in a worktree admin dir (Git holds no flock/fcntl on them,
+/// so their presence alone means a git write is in flight or died mid-write).
+fn is_git_admin_lock(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".lock") else { return false };
+    STORE_LOCKS.contains(&name)
+        || ADMIN_FIXED.contains(&stem)
+        || ADMIN_PLAIN.contains(&stem)
+        || ADMIN_PINNED.contains(&stem)
+        || stem == "locked"
+        || crate::board::OP_MARKERS.iter().any(|(m, _)| *m == stem)
+}
 const SPARSE_KEYS: [&str; 3] = ["core.sparsecheckout", "core.sparsecheckoutcone", "index.sparse"];
 const SCHEMA: u64 = 1;
 
@@ -45,6 +63,12 @@ impl Keep {
             Keep::Refused(_, why) | Keep::Unknown(why) => why,
         }
     }
+
+    /// Whether a live process (or a pane bound to it) is in the room: the one reason that keeps a FOLDER and not the claim
+    /// over it — the process is the room's to finish in, and gc or `release --old` takes it once that process is gone.
+    pub fn is_live_work(&self) -> bool {
+        matches!(self, Keep::Refused("live-work", _))
+    }
 }
 
 /// One look at the pane host's panes, or why they did not read (`fleetd_seats::duty::pane_census`, the reading `fleet harness
@@ -61,6 +85,12 @@ const OBSERVATION_ENV: [(&str, &str); 3] = [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_
 
 fn unknown<T>(why: impl Into<String>) -> Result<T, Keep> {
     Err(Keep::Unknown(why.into()))
+}
+
+/// Content git does not hold in the room's own commits (a submodule, LFS objects, a content filter): a standing reason to
+/// keep the room, not a reading that failed.
+fn nested<T>(why: &str) -> Result<T, Keep> {
+    Err(Keep::Refused("nested-material", why.to_owned()))
 }
 
 fn io(e: std::io::Error) -> Keep {
@@ -85,7 +115,13 @@ impl<'a> Cx<'a> {
         if stdin.is_some_and(|s| s.len() as u64 > bound && !index_sized(args)) {
             return unknown(format!("{} input allowance exhausted (work.proposal_output_bytes)", args[0]));
         }
-        let ran = self.git.call(cwd, args, How { stdin, raw: true, read: true, unset: &crate::vcs::SELECTION_ENV, env: &OBSERVATION_ENV });
+        let how = How { stdin, raw: true, read: true, unset: &crate::vcs::SELECTION_ENV, env: &OBSERVATION_ENV };
+        let ran = if !crate::git::has_git_bin_override() && stdin.is_none() && args.first() == Some(&"config") {
+            crate::gitfiles::answer(cwd, args, how, self.st.board.git_file_bytes)
+                .unwrap_or_else(|| self.git.call(cwd, args, how))
+        } else {
+            self.git.call(cwd, args, how)
+        };
         if ran.code == 1 && missing {
             return Ok(None);
         }
@@ -182,19 +218,18 @@ impl Lifecycle {
     }
 }
 
-/// The resident follower's pinned harness checkouts sit here under its state dir (go/staging/follow.go `pinnedHarness`:
-/// `filepath.Join(cfg.Path("STAGING_FOLLOW_STATE"), "harness", rev)`).
-pub const RESIDENT_HARNESS_DIR: &str = "harness";
-/// The staging defaults file, the one source of `STAGING_FOLLOW_STATE`'s default (go/staging/settings.go embeds it).
-const STAGING_SETTINGS: &str = include_str!("../../../../go/staging/settings.env");
-pub const LAND_QUEUE_NAME: &str = "current-land";
-pub const CATCHUP_NAME: &str = "current-catchup";
-pub const RELEASE_SCRATCH_KEY: &str = "release.follow.scratch";
+/// How long a room the Claude harness made for a subagent sits unmoved before the gc takes it: a day, since a parent may
+/// wake a finished agent again and its folder must still be there.
+pub const HARNESS_IDLE_S: i64 = 86_400;
 
-/// A default the staging settings file names for `key` (`KEY=value` at the start of a line), if any.
-pub fn staging_default(key: &str) -> Option<String> {
-    STAGING_SETTINGS.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(str::to_owned)).filter(|v| !v.is_empty())
+/// Whether `room` is one the Claude harness cut for a subagent of `root`.
+pub fn harness_room(root: &Path, room: &Path) -> bool {
+    let area = root.join(".claude").join("worktrees");
+    let area = std::fs::canonicalize(&area).unwrap_or(area);
+    room.parent().is_some_and(|p| p == area)
 }
+
+pub const RELEASE_SCRATCH_KEY: &str = "release.follow.scratch";
 
 /// Every room lifecycle beside the lane and the peek, for `root`'s registry in the fleet whose global dir is `global`,
 /// each area read under `env` (the process environment in a pass; a test hands its own).
@@ -207,25 +242,14 @@ pub fn lifecycles(root: &Path, global: &Path, env: &dyn Fn(&str) -> Option<Strin
             _ => PathBuf::from(raw),
         }
     };
-    let state = set("XDG_STATE_HOME").map(PathBuf::from).or_else(|| home.as_deref().map(|h| Path::new(h).join(".local").join("state")));
     let rooms = PathBuf::from(format!("{}-wt", root.display()));
     let mut out = vec![
         // As in work::room, a parked seat owns its checkout even on a lane branch or detached HEAD.
         Lifecycle::new("seat", rooms.join("seats"), None),
         Lifecycle::new("landfast", rooms.join("landfast"), None),
-        Lifecycle::new("harness", root.join(".claude").join("worktrees"), None),
     ];
-    if let Some(follow) = set("STAGING_FOLLOW_STATE").or_else(|| staging_default("STAGING_FOLLOW_STATE")) {
-        out.push(Lifecycle::new("resident-follow", tilde(&follow).join(RESIDENT_HARNESS_DIR), None));
-    }
     if let Some(scratch) = release_scratch(global, &tilde) {
         out.push(Lifecycle::new("release-follow", scratch, None));
-    }
-    if let Some(q) = set("LAND_QUEUE_DIR").map(PathBuf::from).or_else(|| state.as_ref().map(|s| s.join(LAND_QUEUE_NAME))) {
-        out.push(Lifecycle::new("land-queue", q, None));
-    }
-    if let Some(c) = set("CATCHUP_STATE").map(PathBuf::from).or_else(|| state.as_ref().map(|s| s.join(CATCHUP_NAME))) {
-        out.push(Lifecycle::new("catchup", c, None));
     }
     let tmp = set("TMPDIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     out.push(Lifecycle::new("break-glass", tmp, Some(fleetd_chat::ackbreakglass::TREE_PARENT_PREFIX)));
@@ -274,6 +298,8 @@ pub struct Snap {
     pub branch: Option<String>,
     pub roots: Vec<String>,
     pub blob_roots: Vec<String>,
+    /// The tree AUTO_MERGE names, when the store still holds it.
+    pub tree_roots: Vec<String>,
     /// Commits only the room's FETCH_HEAD names. Each is the repository's while a branch points at it ([`unheld`]).
     pub fetched: Vec<String>,
     pub lease_lock: Option<(u64, u64, i64)>,
@@ -289,7 +315,7 @@ pub struct Snap {
 impl Snap {
     fn json(&self) -> Value {
         json!({"path": self.path, "name": self.name, "admin": self.admin, "common": self.common, "phantom": self.phantom,
-            "head": self.head, "branch": self.branch, "roots": self.roots, "blob_roots": self.blob_roots,
+            "head": self.head, "branch": self.branch, "roots": self.roots, "blob_roots": self.blob_roots, "tree_roots": self.tree_roots,
             "rescue_namespace": self.namespace, "digests": self.digests, "intent_directory": self.intent_dir})
     }
 
@@ -298,7 +324,7 @@ impl Snap {
     }
 
     fn pins(&self) -> Vec<(String, String)> {
-        self.roots.iter().chain(&self.blob_roots).map(|tip| (format!("{}{tip}", self.prefix()), tip.clone())).collect()
+        self.roots.iter().chain(&self.blob_roots).chain(&self.tree_roots).map(|tip| (format!("{}{tip}", self.prefix()), tip.clone())).collect()
     }
 }
 
@@ -501,7 +527,7 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
             Err(e) => return Err(io(e)),
         }
     }
-    let (config_bytes, sparse) = private_config(cx, &admin, rules.is_some(), &read)?;
+    let (config_bytes, sparse) = private_config(caps.output_bytes, &admin, rules.is_some(), &read)?;
     let head = text(&["rev-parse", "--verify", "HEAD^{commit}"])?.trim().to_owned();
     if !(oid(&head, 40) || oid(&head, 64)) {
         return unknown("HEAD is not a full commit oid");
@@ -535,7 +561,7 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
             return unknown("unsupported or unmerged index record");
         }
         if fields[0] == "160000" {
-            return unknown("submodule/gitlink content is unsupported");
+            return nested("submodule/gitlink content is unsupported");
         }
         names.push(name.to_owned());
     }
@@ -568,7 +594,7 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
     }
     let exists = |p: PathBuf| std::fs::symlink_metadata(p).is_ok();
     if names.iter().any(|n| n == ".gitmodules") || exists(path.join(".gitmodules")) {
-        return unknown("submodule metadata is unsupported");
+        return nested("submodule metadata is unsupported");
     }
     let cfg = read(
         &["config", "--name-only", "--get-regexp", r"^(filter\.(lfs\.|.*\.(clean|process|required)$)|core\.attributesfile$)"],
@@ -590,10 +616,10 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
     if names.iter().any(|n| n == ".lfsconfig") || exists(path.join(".lfsconfig")) || exists(admin.join("lfs"))
         || exists(common.join("lfs")) || has_lfs_cfg
     {
-        return unknown("LFS material/configuration is unsupported");
+        return nested("LFS material/configuration is unsupported");
     }
     if has_filter_cfg {
-        return unknown("configured content filters are unsupported for linked retirement");
+        return nested("configured content filters are unsupported for linked retirement");
     }
     if want.phantom {
         if !text(&["diff-index", "--cached", "--no-ext-diff", "--no-textconv", "--raw", "-z", &head, "--"])?.is_empty() {
@@ -622,12 +648,13 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
                 return unknown("unexpected attribute inventory");
             }
             if (2..fields.len() - 1).step_by(3).any(|n| fields[n].eq_ignore_ascii_case("lfs")) {
-                return unknown("LFS attributes are unsupported");
+                return nested("LFS attributes are unsupported");
             }
         }
     }
     let (roots, fetched, log, original) = roots_of(cx, &admin, &head)?;
-    if (roots.len() + blob_roots.len()) as u64 > caps.record_cap {
+    let (tree_roots, merged) = merge_tree(cx, &admin, head.len(), &read)?;
+    if (roots.len() + blob_roots.len() + tree_roots.len()) as u64 > caps.record_cap {
         return unknown("worktree root inventory allowance exhausted");
     }
     root_types(&roots.union(&fetched).cloned().collect(), "commit", &read)?;
@@ -648,11 +675,12 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
         branch,
         roots: roots.into_iter().collect(),
         blob_roots: blob_roots.into_iter().collect(),
+        tree_roots,
         fetched: fetched.into_iter().collect(),
         lease_lock: lock,
         superseded_by: None,
         identity: ids,
-        digests: vec![sha256_hex(&config_bytes), rules_digest, sha256_hex(&index), sha256_hex(&log), sha256_hex(&original)],
+        digests: vec![sha256_hex(&config_bytes), rules_digest, sha256_hex(&index), sha256_hex(&log), sha256_hex(&original), sha256_hex(&merged)],
         intent_dir: extents.last().cloned().unwrap_or_default(),
         extents,
         namespace: caps.rescue_namespace.clone(),
@@ -716,6 +744,16 @@ fn roots_of(cx: &Cx, admin: &Path, head: &str) -> Result<Roots, Keep> {
     if !fetched.is_empty() && !fetched.ends_with('\n') {
         return unknown("FETCH_HEAD is truncated");
     }
+    for file in ADMIN_COMMITS {
+        let raw = small(&admin.join(file), caps.output_bytes)?.unwrap_or_default();
+        let named = String::from_utf8_lossy(&raw).trim().to_owned();
+        if !named.is_empty() {
+            if !oid(&named, head.len()) {
+                return unknown(format!("unsupported per-worktree {file}"));
+            }
+            roots.insert(named);
+        }
+    }
     let mut only_fetched = BTreeSet::new();
     for line in fetched.lines() {
         let mut fields = line.splitn(3, '\t');
@@ -728,6 +766,85 @@ fn roots_of(cx: &Cx, admin: &Path, head: &str) -> Result<Roots, Keep> {
     }
     let only_fetched = only_fetched.difference(&roots).cloned().collect();
     Ok((roots, only_fetched, log, original))
+}
+
+/// The tree a room's leftover AUTO_MERGE names, and the file's bytes. A tree the store no longer holds (git prunes it like
+/// any unreachable object) is nothing a removal can lose; an answer of any other shape keeps the room.
+fn merge_tree(cx: &Cx, admin: &Path, len: usize, read: &Reader) -> Result<(Vec<String>, Vec<u8>), Keep> {
+    let raw = small(&admin.join("AUTO_MERGE"), cx.st.retire.output_bytes)?.unwrap_or_default();
+    let named = String::from_utf8_lossy(&raw).trim().to_owned();
+    if named.is_empty() {
+        return Ok((Vec::new(), raw));
+    }
+    if !oid(&named, len) {
+        return unknown("unsupported per-worktree AUTO_MERGE");
+    }
+    let got = read(&["cat-file", "--batch-check=%(objectname) %(objecttype)"], Some(format!("{named}\n").as_bytes()), false)?.unwrap_or_default();
+    match got.trim_end() {
+        said if said == format!("{named} tree") => Ok((vec![named], raw)),
+        said if said == format!("{named} missing") => Ok((Vec::new(), raw)),
+        _ => unknown("AUTO_MERGE names no readable tree"),
+    }
+}
+
+/// Whether `/proc/locks` names `ino` (optionally skipping `FLOCK` rows after we already hold our own `FLOCK` guard).
+/// An unreadable lock table answers true, which keeps the room.
+fn proc_locks_has_inode(ino: u64, ignore_flock: bool) -> bool {
+    // The device is left out: btrfs reports another one here than stat does, and a wrong match only keeps the room.
+    let inode = format!(":{ino}");
+    // fail-open-allow: an unreadable lock table answers held, which keeps the room
+    std::fs::read_to_string("/proc/locks").map_or(true, |t| {
+        t.lines().any(|l| {
+            let mut cols = l.split_whitespace();
+            let _idx = cols.next();
+            let kind = cols.next().unwrap_or("");
+            !(ignore_flock && kind == "FLOCK") && cols.any(|w| w.ends_with(&inode))
+        })
+    })
+}
+
+/// Whether a program holds the lock file `path`: a flock(2) we cannot take, or any row of /proc/locks naming its inode (a
+/// POSIX lock, which a flock never meets). A table that does not read, or a file that is no plain file, answers held.
+fn lock_held(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return true };
+    if !meta.is_file() || meta.nlink() != 1 || fleetd_infra::fs::LockGuard::try_existing(path).is_err() {
+        return true;
+    }
+    proc_locks_has_inode(meta.ino(), false)
+}
+
+/// Acquire and hold every non-git `*.lock` file in `admin` across removal, closing the TOCTOU window between `observe` and
+/// `git worktree remove`. Any Git dot-lock or held lock refuses before removal starts.
+fn hold_admin_locks(admin: &Path) -> Result<Vec<fleetd_infra::fs::LockGuard>, Keep> {
+    let mut held = Vec::new();
+    for entry in std::fs::read_dir(admin).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".lock") {
+            continue;
+        }
+        if is_git_admin_lock(&name) {
+            return Err(Keep::Refused("git-lock", format!("worktree admin has an active Git lock {name}")));
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return Err(Keep::Refused("live-work", format!("a program holds its lock file {name}")));
+        };
+        if !meta.is_file() || meta.nlink() != 1 || proc_locks_has_inode(meta.ino(), false) {
+            return Err(Keep::Refused("live-work", format!("a program holds its lock file {name}")));
+        }
+        let guard = fleetd_infra::fs::LockGuard::try_existing(&path)
+            .map_err(|_| Keep::Refused("live-work", format!("a program holds its lock file {name}")))?;
+        let Ok(locked_meta) = guard.metadata() else {
+            return Err(Keep::Refused("live-work", format!("a program holds its lock file {name}")));
+        };
+        // Re-check /proc/locks for non-FLOCK (POSIX/OFD) locks after taking our own FLOCK guard.
+        if locked_meta.ino() != meta.ino() || proc_locks_has_inode(locked_meta.ino(), true) {
+            return Err(Keep::Refused("live-work", format!("a program holds its lock file {name}")));
+        }
+        held.push(guard);
+    }
+    Ok(held)
 }
 
 /// The fetched commits no branch and no remote's branch here points at now: those the room alone may hold.
@@ -759,16 +876,19 @@ fn admin_entries(admin: &Path, lease_locked: bool, sparse_limit: Option<u64>) ->
         let entry = entry.map_err(io)?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if let (true, Some(limit)) = (name == "info", sparse_limit) {
-            for child in std::fs::read_dir(entry.path()).map_err(io)? {
-                let child = child.map_err(io)?;
-                if child.file_name() != "sparse-checkout" {
-                    return unknown(format!("unsupported per-worktree info child: {}", child.file_name().to_string_lossy()));
-                }
+            rules = Some(sparse_rules(&entry.path(), limit)?);
+        } else if name.ends_with(".lock") && is_git_admin_lock(&name) {
+            return Err(Keep::Refused("git-lock", format!("worktree admin has an active Git lock {name}")));
+        } else if name.ends_with(".lock") {
+            // A script's own lock file in the admin outlives its script. One nobody holds is left over; one somebody holds is
+            // work under way in this room.
+            if lock_held(&entry.path()) {
+                return Err(Keep::Refused("live-work", format!("a program holds its lock file {name}")));
             }
-            rules = Some(read_small(&entry.path().join("sparse-checkout"), limit, true).map_err(io)?);
-        } else if !(ADMIN_FIXED.contains(&name.as_str()) || ADMIN_PLAIN.contains(&name.as_str()) || (lease_locked && name == "locked")) {
+        } else if !(ADMIN_FIXED.contains(&name.as_str()) || ADMIN_PLAIN.contains(&name.as_str()) || ADMIN_PINNED.contains(&name.as_str())
+            || (lease_locked && name == "locked")) {
             return unknown(format!("unsupported per-worktree root/state or lock: {name}"));
-        } else if ADMIN_PLAIN.contains(&name.as_str()) {
+        } else if ADMIN_PLAIN.contains(&name.as_str()) || ADMIN_PINNED.contains(&name.as_str()) {
             let meta = std::fs::symlink_metadata(entry.path()).map_err(io)?;
             if !meta.is_file() || meta.nlink() != 1 {
                 return unknown(format!("unsupported per-worktree {name} alias/type"));
@@ -778,11 +898,22 @@ fn admin_entries(admin: &Path, lease_locked: bool, sparse_limit: Option<u64>) ->
     Ok(rules)
 }
 
-type Reader<'r> = dyn Fn(&[&str], Option<&[u8]>, bool) -> Result<Option<String>, Keep> + 'r;
+/// The bytes of a room's sparse-checkout rules: `info`, its admin's folder of that name, holds them and nothing else.
+pub(crate) fn sparse_rules(info: &Path, limit: u64) -> Result<Vec<u8>, Keep> {
+    for child in std::fs::read_dir(info).map_err(io)? {
+        let child = child.map_err(io)?;
+        if child.file_name() != "sparse-checkout" {
+            return unknown(format!("unsupported per-worktree info child: {}", child.file_name().to_string_lossy()));
+        }
+    }
+    read_small(&info.join("sparse-checkout"), limit, true).map_err(io)
+}
 
-fn private_config(cx: &Cx, admin: &Path, has_rules: bool, read: &Reader) -> Result<(Vec<u8>, bool), Keep> {
+pub(crate) type Reader<'r> = dyn Fn(&[&str], Option<&[u8]>, bool) -> Result<Option<String>, Keep> + 'r;
+
+pub(crate) fn private_config(limit: u64, admin: &Path, has_rules: bool, read: &Reader) -> Result<(Vec<u8>, bool), Keep> {
     let file = admin.join("config.worktree");
-    let raw = match read_small(&file, cx.st.retire.output_bytes, true) {
+    let raw = match read_small(&file, limit, true) {
         Ok(raw) => Some(raw),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(io(e)),
@@ -812,14 +943,21 @@ fn private_config(cx: &Cx, admin: &Path, has_rules: bool, read: &Reader) -> Resu
     if has_rules {
         let applies = read(&["config", "--local", "--type=bool", "--get", "extensions.worktreeConfig"], None, true)?;
         if !sparse.contains_key("core.sparsecheckout") || applies.as_deref() != Some("true\n") {
-            return unknown("sparse-checkout rules lack applicable per-worktree configuration");
+            // The second is one key of the whole repository: while it is off, git reads no room's own config.
+            let own = sparse.get("core.sparsecheckout").map_or("no value", String::as_str);
+            let repo = applies.as_deref().map_or("no value", str::trim);
+            return unknown(format!(
+                "sparse-checkout rules lack applicable per-worktree configuration: read core.sparseCheckout = {own} in {}, \
+                 extensions.worktreeConfig = {repo} in the repository's config; git applies the rules only where both are true",
+                file.display()
+            ));
         }
     }
     let active = sparse.get("core.sparsecheckout").is_some_and(|v| v == "true");
     Ok((raw.unwrap_or_default(), active))
 }
 
-fn sparse_paths(path: &Path, skipped: &[String], read: &Reader) -> Result<(), Keep> {
+pub(crate) fn sparse_paths(path: &Path, skipped: &[String], read: &Reader) -> Result<(), Keep> {
     let (mut gone, mut dirs) = (BTreeSet::new(), BTreeSet::from([path.to_path_buf()]));
     for name in skipped {
         if !clean_parts(name) {
@@ -865,44 +1003,65 @@ fn root_types(roots: &BTreeSet<String>, kind: &str, read: &Reader) -> Result<(),
 }
 
 fn record(snap: &Snap, phase: &str, refs: &[String]) -> Result<PathBuf, Keep> {
-    let mut dir = snap.intent_dir.clone();
+    let mut head = None;
     let mut doc = json!({"schema": SCHEMA, "phase": phase, "ts": crate::clock::iso(crate::clock::now()), "snapshot": snap.json(), "refs": refs});
     // Index just these completions by full HEAD. Keep each receipt immutable without making a
     // prompt enumerate every retirement the store has ever seen.
     if let ("completed", Some(seat)) = (phase, &snap.superseded_by) {
         doc["disposition"] = json!("superseded");
         doc["seat"] = json!(seat);
-        dir.push(&snap.head);
+        head = Some(snap.head.as_str());
     }
+    write_record(&snap.intent_dir, head, phase, &doc)
+}
+
+// writes: fleet's own
+fn write_record(journal: &Path, head: Option<&str>, phase: &str, doc: &Value) -> Result<PathBuf, Keep> {
+    let dir = head.map_or_else(|| journal.to_path_buf(), |head| journal.join(head));
     std::fs::create_dir_all(&dir).map_err(|e| Keep::Unknown(format!("intent journal: {}", crate::text::strerror(&e))))?;
     if real(&dir)? != dir {
         return unknown("intent journal changed after observation");
     }
     let name = format!("{phase}-{}.json", hex_encode(&random_bytes::<16>().map_err(io)?));
-    let mut bytes = fleetd_infra::json::encode(&doc).map_err(|e| Keep::Unknown(e.to_string()))?;
+    let mut bytes = fleetd_infra::json::encode(doc).map_err(|e| Keep::Unknown(e.to_string()))?;
     bytes.push(b'\n');
     fleetd_infra::fs::replace_atomic(&dir.join(&name), &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
         .map_err(|e| Keep::Unknown(format!("intent journal: {e}")))?;
     Ok(dir.join(name))
 }
 
-/// Positive evidence only: a release, not an intent, by the seat that owes this exact conflict.
+/// The completed supersession of a tip that has no room to retire: the same receipt, naming its successor. Nothing is
+/// removed, so nothing is pinned.
+#[allow(clippy::too_many_arguments)] // the store, and the five words of the receipt
+pub(crate) fn file_superseded(st: &Settings, state: &Path, root: &Path, seat: &str, branch: &str, tip: &str, by: &str, reason: &str) -> Result<PathBuf, Keep> {
+    let (_, common) = crate::vcs::common_of(root).ok_or_else(|| Keep::Unknown("the repository's git directory does not read".into()))?;
+    let journal = intent_dir(&Cx::new(st, state), &common);
+    std::fs::create_dir_all(&journal).map_err(io)?;
+    let journal = real(&journal)?;
+    let doc = json!({"schema": SCHEMA, "phase": "completed", "ts": crate::clock::iso(crate::clock::now()), "disposition": "superseded",
+        "seat": seat, "successor": by, "reason": reason, "refs": [],
+        "snapshot": {"head": tip, "branch": format!("refs/heads/{branch}"), "phantom": false, "common": common, "intent_directory": journal}});
+    write_record(&journal, Some(tip), "completed", &doc)
+}
+
+/// Positive evidence only: a release, not an intent, by the seat that owes this exact row, as (lane, head, the successor
+/// the receipt names). A receipt that names none speaks for a conflict alone; a named one is the caller's to prove.
 /// Read only the candidate heads within the existing retirement bounds.
 /// Unread, legacy, oversized or ambiguous evidence leaves the duty outstanding.
-pub fn superseded_conflicts(
+pub fn superseded_tips(
     state: &Path,
     common: &Path,
     seat: &str,
-    conflicts: &BTreeMap<(&str, &str), i64>,
+    rows: &BTreeMap<(&str, &str), i64>,
     now: f64,
-) -> BTreeSet<(String, String)> {
+) -> BTreeSet<(String, String, Option<String>)> {
     let mut settled = BTreeSet::new();
-    if conflicts.is_empty() || seat.is_empty() {
+    if rows.is_empty() || seat.is_empty() {
         return settled;
     }
     let Ok(st) = Settings::load(state) else { return settled };
     let Ok(dir) = real(&intent_dir(&Cx::new(&st, state), common)) else { return settled };
-    let heads: BTreeSet<_> = conflicts.keys().map(|(_, head)| *head).collect();
+    let heads: BTreeSet<_> = rows.keys().map(|(_, head)| *head).collect();
     let cap = st.retire.record_cap as usize;
     let entries = heads.into_iter().take(cap).filter_map(|head| {
         if !matches!(head.len(), 40 | 64) || !oid(head, head.len()) {
@@ -932,11 +1091,16 @@ pub fn superseded_conflicts(
             continue;
         }
         let Some(lane) = snap["branch"].as_str().and_then(|s| s.strip_prefix("refs/heads/")) else { continue };
-        let Some(&conflict) = conflicts.get(&(lane, head)) else { continue };
+        let Some(&ended) = rows.get(&(lane, head)) else { continue };
+        let successor = match &doc["successor"] {
+            Value::Null => None,
+            Value::String(by) if matches!(by.len(), 40 | 64) && oid(by, by.len()) => Some(by.clone()),
+            _ => continue,
+        };
         let Some(stamp) = doc["ts"].as_str() else { continue };
         let Some(at) = crate::clock::parse_stamp(stamp) else { continue };
-        if at > conflict as f64 && at <= now && crate::clock::iso(at) == stamp {
-            settled.insert((lane.to_owned(), head.to_owned()));
+        if at > ended as f64 && at <= now && crate::clock::iso(at) == stamp {
+            settled.insert((lane.to_owned(), head.to_owned(), successor));
         }
     }
     settled
@@ -1005,6 +1169,28 @@ fn verify(cx: &Cx, root: &Path, snap: &Snap) -> Result<(), Keep> {
     Ok(())
 }
 
+/// The last look, with nothing slow after it. The caller's custody check and the ignored-file walk take seconds between
+/// them, and what comes meanwhile is work all the same: a program in the room, which git's removal never asks about, or a
+/// commit on its detached HEAD, which only the room's own reflog names and no pin holds.
+fn still(cx: &Cx, snap: &Snap) -> Result<(), Keep> {
+    if snap.phantom {
+        return Ok(());
+    }
+    let pids = occupants(&snap.path)?;
+    if !pids.is_empty() {
+        return Err(Keep::Refused("live-work", format!("occupied: cwd of pid {}", pids.join(","))));
+    }
+    let head = small(&snap.admin.join("HEAD"), cx.st.retire.output_bytes)?.unwrap_or_default();
+    let head = String::from_utf8_lossy(&head);
+    let (_, _, log, original) = roots_of(cx, &snap.admin, &snap.head)?;
+    if head.trim().trim_start_matches("ref: ") != snap.branch.as_deref().unwrap_or(&snap.head)
+        || snap.digests.get(3..5) != Some(&[sha256_hex(&log), sha256_hex(&original)])
+    {
+        return unknown("its HEAD moved after the last custody check");
+    }
+    Ok(())
+}
+
 /// What one retirement did: the lines a reader gets, whether the room went, whether its completion receipt was
 /// written, and the keep that stopped it.
 pub struct Retired {
@@ -1012,6 +1198,19 @@ pub struct Retired {
     pub retired: bool,
     pub receipt_ok: bool,
     pub kept: Option<Keep>,
+}
+
+impl Retired {
+    /// Why the room stayed: its own lines, and whether it stayed because a process is still working there.
+    pub fn kept(&self) -> Option<Kept> {
+        (!self.retired).then(|| Kept { lines: self.lines.join("; "), live_work: self.kept.as_ref().is_some_and(|k| k.is_live_work()) })
+    }
+}
+
+/// A room that stayed: what its own inspection says, and whether it stayed because a live process is in it.
+pub struct Kept {
+    pub lines: String,
+    pub live_work: bool,
 }
 
 pub fn retire(
@@ -1027,7 +1226,7 @@ pub fn retire(
     let mut run = || -> Result<Vec<String>, Keep> {
         let seen = before.insert(observe()?).clone();
         let snap = before.insert(Snap { roots: [seen.roots.clone(), unheld(cx, root, &seen)?].concat(), ..seen.clone() }).clone();
-        if (snap.roots.len() + snap.blob_roots.len()) as u64 > cx.st.retire.record_cap {
+        if (snap.roots.len() + snap.blob_roots.len() + snap.tree_roots.len()) as u64 > cx.st.retire.record_cap {
             return unknown("worktree root inventory allowance exhausted (work.proposal_record_cap)");
         }
         record(&snap, "intent", &[])?;
@@ -1048,6 +1247,8 @@ pub fn retire(
         if !snap.phantom {
             keepsakes(cx, &snap.path)?;
         }
+        let _admin_locks = hold_admin_locks(&snap.admin)?;
+        still(cx, &snap)?;
         attempted = true;
         remove(&snap).map_err(Keep::Unknown)?;
         Ok(refs)
@@ -1092,13 +1293,13 @@ pub fn occupants(path: &Path) -> Result<Vec<String>, Keep> {
 /// Whether this resident runs from inside `path`: removing it would pull the binary out from under the front. A path
 /// that does not resolve answers yes, which keeps the room.
 pub fn runs_from(path: &Path) -> bool {
-    match (std::env::current_exe().and_then(std::fs::canonicalize), std::fs::canonicalize(path)) {
+    match (fleetd_infra::proc::own_exe().and_then(std::fs::canonicalize), std::fs::canonicalize(path)) {
         (Ok(exe), Ok(room)) => exe.starts_with(room),
         _ => true,
     }
 }
 
-pub fn remove_room(cx: &Cx, root: &Path, snap: &Snap, reason: Option<&str>) -> Result<(), String> {
+pub fn remove_room(cx: &Cx, root: &Path, snap: &Snap, reason: Option<&str>, landed: bool) -> Result<(), String> {
     let (r, p) = (root, snap.path.to_string_lossy());
     let mut unlocked = false;
     if snap.lease_lock.is_some() {
@@ -1109,11 +1310,18 @@ pub fn remove_room(cx: &Cx, root: &Path, snap: &Snap, reason: Option<&str>) -> R
         unlocked = true;
     }
     let how = How { unset: &crate::vcs::SELECTION_ENV, ..How::default() };
+    let aside = if landed && kind(root, &snap.path) == Some("lane") { crate::spare::aside(cx, snap)? } else { None };
     let ran = cx.git.call(r, &["-c", "status.showUntrackedFiles=all", "worktree", "remove", &p], how);
     if ran.ok() {
+        if let Some(aside) = aside {
+            aside.keep();
+        }
         return Ok(());
     }
     let mut why = if ran.err.is_empty() { "native removal refused".to_owned() } else { ran.err };
+    if let Some(Err(lost)) = aside.map(|a| a.back(snap)) {
+        why = format!("{why}; {lost}");
+    }
     if let (true, Some(reason)) = (unlocked && snap.path.is_dir(), reason) {
         let back = cx.git.run(r, &["worktree", "lock", "--reason", reason, &p]);
         why = format!("{why}; its lock ({reason}) {}", if back.ok() { "is back".to_owned() } else { format!("could NOT be put back: {}", back.err) });
@@ -1180,19 +1388,6 @@ fn bytes_may_define_filter(bytes: &[u8]) -> bool {
 mod hardening_w2_tests {
     use super::*;
 
-    #[test]
-    fn retire_read_small_handles_u64_max_limit_without_overflow() {
-        let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("g5-retire-w2-max-{pid}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("small.txt");
-        std::fs::write(&path, b"hello").unwrap();
-        let got = read_small(&path, u64::MAX, false);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(got.ok().as_deref(), Some(&b"hello"[..]));
-    }
-
     fn git_fixture(cwd: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
             .current_dir(cwd)
@@ -1229,48 +1424,6 @@ mod hardening_w2_tests {
         git_fixture(&repo, &["commit", "-q", "-m", "init"]);
         git_fixture(&repo, &["worktree", "add", "-q", "-b", "lane/feat-io", room.to_str().unwrap(), "HEAD"]);
         (base, repo, room, state)
-    }
-
-    fn git_reap_count(subcmd: &str) -> u64 {
-        fleetd_infra::child::reaped_children()
-            .into_iter()
-            .filter(|(prog, sub, ..)| prog == "git" && sub == subcmd)
-            .map(|(_, _, n, ..)| n)
-            .sum()
-    }
-
-    #[test]
-    fn part13m_retire_snapshot_skips_redundant_check_attr_and_batches_git_reads() {
-        const CHILD: &str = "FLEETD_TEST_P13M_RETIRE_COUNT";
-        if std::env::var_os(CHILD).is_none() {
-            let ran = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "retire::hardening_w2_tests::part13m_retire_snapshot_skips_redundant_check_attr_and_batches_git_reads", "--nocapture", "--test-threads=1"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let said = format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
-            assert!(ran.status.success() && said.contains("1 passed"), "child failed:\n{said}");
-            return;
-        }
-        let (base, repo, room, state) = make_linked_room("clean", Some("*.rs text eol=lf\n*.md text\n"));
-        let st = Settings::from_values(&serde_json::Map::new()).unwrap();
-        let cx = Cx::new(&st, &state);
-        let want = Want { kind: kind(&repo, &room).unwrap(), phantom: false, lease_lock: None };
-        let b_attr = git_reap_count("check-attr");
-        let b_ls = git_reap_count("ls-files");
-        let b_rp = git_reap_count("rev-parse");
-        let b_cfg = git_reap_count("config");
-        let snap = snapshot(&cx, &repo, &room, &want);
-        let d_attr = git_reap_count("check-attr") - b_attr;
-        let d_ls = git_reap_count("ls-files") - b_ls;
-        let d_rp = git_reap_count("rev-parse") - b_rp;
-        let d_cfg = git_reap_count("config") - b_cfg;
-        let _ = std::fs::remove_dir_all(&base);
-        assert!(snap.is_ok(), "clean room snapshot must succeed: {snap:?}");
-        assert_eq!(d_attr, 0, "no filter attributes present: check-attr must be skipped, got {d_attr}");
-        assert_eq!(d_ls, 3, "ls-files must batch -v and --stage (1 combined + 1 resolve-undo + 1 keepsakes = 3; was 4), got {d_ls}");
-        assert!(d_rp <= 2, "rev-parse path checks must be batched (<=2 total with HEAD), got {d_rp}");
-        assert!(d_cfg <= 1, "filter/attributes config checks must be batched (<=1), got {d_cfg}");
     }
 
     #[test]

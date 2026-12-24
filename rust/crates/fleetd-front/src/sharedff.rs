@@ -1,31 +1,45 @@
 
+use fleetd_housekeeping::shared_ff::{git_process_at_work, heal_stale_lock, Lock, RECORD_NAME, STALE_LOCK_KEY};
 use fleetd_infra::child::{capped, QUIET_GIT};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::fs::{read_no_follow, shared_target, LockGuard};
-use fleetd_infra::time::UtcTimestamp;
+use fleetd_infra::time::now_epoch as now_epoch_f64;
 use fleetd_store::settings::timed;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const RESTORE_KEY: &str = "shared_checkout.restore_seat";
 const PRESERVE_REF_PREFIX: &str = "refs/preserve/shared-ff-restore-";
 const LOCK_NAME: &str = "fleet-shared-ff.lock";
-const RECORD_NAME: &str = "fleet-shared-ff.UNKNOWN.json";
 const IN_FLIGHT: &[&str] = &["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "index.lock", "BISECT_LOG"];
+/// The left-over operation state `--restore` has a door out of, and only those: a merge, cherry-pick or revert the
+/// seat never concluded. A rebase folder, `BISECT_LOG` and `index.lock` are not here, and stay the stop [`IN_FLIGHT`]
+/// already is.
+const DROPPABLE: &[&str] = &["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
+/// Side files git writes beside a droppable operation marker (plus legacy fixture names kept for backwards compatibility).
+const DROPPABLE_SIDE_FILES: &[&str] = &["MERGE_MSG", "MERGE_MODE", "SQUASH_MSG", "AUTO_MERGE", "MODE", "MSGID", "MESSAGES"];
+/// What `--restore` records in `<gitdir>` when it drops a left-over marker (see [`drop_left_over_markers`]).
+const RESTORE_RECORD_NAME: &str = "fleet-shared-ff.RESTORE.json";
 const SCRUB: &[&str] = &["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX"];
 const GIT_OUTPUT_MAX: usize = 4 * 1024 * 1024;
 const FILE_READ_MAX: u64 = 4 * 1024 * 1024;
 const LOCAL_TIMEOUT_S: u64 = 60;
-const USAGE: &str = "usage: fleet shared-ff [--apply [--restore]] [--repo PATH]\n\
+const USAGE: &str = "usage: fleet shared-ff [--apply [--restore|--unlock]] [--repo PATH]\n\
 Fast-forwards the shared checkout to <shared_ff.remote>/<shared_ff.branch> when it is on that branch with no tracked \
 change, as fleetd's own timer does every shared_ff.interval_s. Bare, it fetches and says what --apply would do. \
+--unlock first moves aside an index.lock older than shared_ff.stale_lock_s that no process holds open and no git at work there \
+owns; look that nothing else is writing the checkout. \
 --restore, from the seat shared_checkout.restore_seat names while its --until stands, first preserves the tracked changes under \
-refs/preserve/ and resets the tracked tree to HEAD; with --repo, only a shared checkout the registry holds. Exit 0 current, fast-forwarded or would; 1 refused; 3 UNKNOWN; 2 usage.";
+refs/preserve/ and resets the tracked tree to HEAD; with --repo, only a shared checkout the registry holds. \
+--restore also drops a left-over MERGE_HEAD, CHERRY_PICK_HEAD or REVERT_HEAD when the index and every tracked file are \
+HEAD's and no git is at work here, and records what it dropped in <gitdir>/fleet-shared-ff.RESTORE.json, taking that \
+record away once the restore ends well; a rebase folder, \
+BISECT_LOG, index.lock or a tracked change stays the stop it is, and says what is not clean. Exit 0 current, fast-forwarded or would; 1 refused; 3 UNKNOWN; 2 usage.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict { Current, Behind, Moved, Refused, Unknown }
@@ -54,11 +68,13 @@ struct SharedFfSettings {
     first_s: u64,
     follow_detached: bool,
     rail_profile: String,
+    /// Seconds an unheld `index.lock` must age before the pass calls it dead; 0 is off.
+    stale_lock_s: u64,
 }
 
 impl Default for SharedFfSettings {
     fn default() -> Self {
-        Self { checkout: String::new(), remote: "origin".into(), branch: "main".into(), fetch_timeout_s: 60, interval_s: 300, first_s: 300, follow_detached: true, rail_profile: "rail,leak".into() }
+        Self { checkout: String::new(), remote: "origin".into(), branch: "main".into(), fetch_timeout_s: 60, interval_s: 300, first_s: 300, follow_detached: true, rail_profile: "rail,leak".into(), stale_lock_s: 300 }
     }
 }
 
@@ -83,13 +99,8 @@ fn load_settings(global: &Path) -> SharedFfSettings {
     if let Some(n) = m.get("shared_ff.first_s").and_then(Value::as_i64).filter(|&n| n > 0) { out.first_s = (n as u64).min(86_400); }
     if let Some(b) = m.get("shared_ff.follow_detached").and_then(Value::as_bool) { out.follow_detached = b; }
     if let Some(s) = m.get("judge.rail_profile").and_then(Value::as_str) { out.rail_profile = s.to_owned(); }
+    if let Some(n) = m.get(STALE_LOCK_KEY).and_then(Value::as_i64) { out.stale_lock_s = n.max(0) as u64; }
     out
-}
-
-fn now_epoch_f64() -> f64 {
-    UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or_else(|| {
-        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-    })
 }
 
 fn first_line(text: &str) -> &str { text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no diagnostic") }
@@ -250,8 +261,11 @@ fn fetched_tip(root: &str, remote: &str, branch: &str, timeout_s: u64) -> Result
     if rc != 0 || !is_git_oid(&target) {
         return Err(format!("{remote}/{branch} is unreadable: {}", if rc != 0 { first_line(&said) } else { "no such branch" }));
     }
-    let (rc, out) = git(root, &["fetch", "-q", "--", remote, branch], Some(timeout_s));
-    if rc != 0 { return Err(format!("git fetch {remote} {branch} refused: {}", first_line(&out))); }
+    fleetd_infra::trunk::past_other_fetches(
+        || match git(root, &["fetch", "-q", "--", remote, branch], Some(timeout_s)) { (0, _) => Ok(()), (_, out) => Err(out) },
+        || git(root, &["cat-file", "-e", &format!("{target}^{{commit}}")], None).0 == 0,
+        None,
+    ).map_err(|out| format!("git fetch {remote} {branch} refused: {}", first_line(&out)))?;
     Ok(target)
 }
 
@@ -424,11 +438,14 @@ fn do_restore(root: &str, gitdir: &str, branch: &str, cur: &str, detached: bool,
     if detached || cur.trim() != branch {
         return Err(format!("{root} is not on {branch} by name ({})", if cur.trim().is_empty() { "detached HEAD" } else { cur.trim() }));
     }
+    if let Some(why) = grant() { return Err(why); }
+    // One step of this path is the door out of a left-over operation state: the markers the step drops are gone before
+    // the rest is read, so what it reads is the checkout it is about to restore.
+    let (dropped, rec) = drop_left_over_markers(root, gitdir, grant)?;
     let held = in_flight(gitdir, true);
     if !held.is_empty() { return Err(format!("a git operation is in flight in {root} ({})", held.join(", "))); }
-    if let Some(why) = grant() { return Err(why); }
     let (rc, kept) = git(root, &["stash", "create", "shared-ff restore: tracked changes before reset --hard HEAD"], None);
-    if rc != 0 { return Err(format!("git stash create refused in {root}: {}", first_line(&kept))); }
+    if rc != 0 { return Err(format!("the tracked changes could not be read ({})", first_line(&kept))); }
     let kept = kept.trim();
     let note = if !kept.is_empty() {
         let pref = format!("{PRESERVE_REF_PREFIX}{}", now_epoch_f64() as u64);
@@ -439,7 +456,92 @@ fn do_restore(root: &str, gitdir: &str, branch: &str, cur: &str, detached: bool,
     if let Some(why) = grant() { return Err(format!("{why}; the tree was not reset ({note})")); }
     let (rc, out) = git(root, &["reset", "-q", "--hard", "HEAD"], None);
     if rc != 0 { return Err(format!("git reset --hard HEAD refused in {root} ({note}): {}", first_line(&out))); }
-    Ok(format!("restored {root}'s tracked tree to HEAD ({note})"))
+    let closed = if dropped.is_empty() { String::new() } else { format!("; dropped {} (recorded in {})", dropped.join(", "), rec.display()) };
+    // The note stood only as the markers went, so a finished restore takes it away: left standing it refuses every
+    // later left-over in this checkout ("a restore has yet to finish") until a hand removes it by hand.
+    if !dropped.is_empty() {
+        if let Err(e) = fs::remove_file(&rec) {
+            return Err(format!("{} still stands and refuses the next restore ({e}; the markers were dropped: {})", rec.display(), dropped.join(", ")));
+        }
+    }
+    Ok(format!("restored {root}'s tracked tree to HEAD ({note}{closed})"))
+}
+
+/// One step of `--restore`, and the only door out of a left-over operation state: when the only thing in flight is a
+/// `MERGE_HEAD`, `CHERRY_PICK_HEAD` or `REVERT_HEAD` (with its `MODE`/`MSGID`/`MESSAGES` side files), the index and
+/// every tracked file equal HEAD and no git is at work in the folder, the state holds nothing git would still
+/// conclude. Those markers go, nothing else does, and what went is written into the note
+/// (`fleet-shared-ff.RESTORE.json`) before the first is removed; the note stands through the reset and [`do_restore`]
+/// takes it away once the restore ends well, so the next left-over in this checkout is not refused by a finished one.
+///
+/// Everything not clean stays the stop it is: a rebase folder, `BISECT_LOG`, `index.lock`, `sequencer`, a tracked
+/// change, a marker of another uid or one git may still be writing (this box's process table proves it, `shared_ff`'s
+/// own rule), and a note an unfinished restore left standing. An untracked file is never touched: the step reads the
+/// work tree (`git status` over tracked paths only) and removes only the named files in the git folder.
+fn drop_left_over_markers(root: &str, gitdir: &str, grant: &dyn Fn() -> Option<String>) -> Result<(Vec<String>, PathBuf), String> {
+    let standing = in_flight(gitdir, true);
+    if standing.is_empty() { return Ok((Vec::new(), PathBuf::new())); }
+    if !standing.iter().all(|m| DROPPABLE.contains(m)) {
+        return Err(format!("a git operation is in flight in {root} ({}): only a left-over {} is dropped, and nothing here is one", standing.join(", "), DROPPABLE.join(" or ")));
+    }
+    let rec = Path::new(gitdir).join(RESTORE_RECORD_NAME);
+    if fs::symlink_metadata(&rec).is_ok() {
+        return Err(format!("{} stands in {root}, so a restore left unfinished here (or the file is not ours to take away): nothing was dropped", rec.display()));
+    }
+    let uid = fleetd_infra::peer::effective_uid();
+    use std::os::unix::fs::MetadataExt;
+    let owned = |name: &str| fs::symlink_metadata(Path::new(gitdir).join(name)).map(|md| md.is_file() && md.uid() == uid).unwrap_or(false);
+    let mut markers: Vec<PathBuf> = Vec::new();
+    // fail-open-allow: the note git kept is only carried into the record for a human; an unreadable one says nothing
+    // and the record still names every file the step drops.
+    let mut note = match read_no_follow(&Path::new(gitdir).join("MERGE_MSG"), FILE_READ_MAX, false) {
+        Ok((bytes, _)) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
+    };
+    for m in &standing {
+        if !owned(m) { return Err(format!("{root}'s {m} is no file of uid {uid} here: nothing was dropped")); }
+        let (rc, sha) = git(root, &["rev-parse", "--verify", "--quiet", m], None);
+        if rc != 0 { return Err(format!("a git operation is in flight in {root} ({m} names no commit): nothing was dropped")); }
+        markers.push(Path::new(gitdir).join(*m));
+        if note.trim().is_empty() { note = format!("{m} {} (the message git left beside it)", short_sha(sha.trim())); }
+    }
+    // Git writes the message and mode files beside the marker it is still concluding; collect each once across all
+    // standing markers so shared side files are never duplicated.
+    for side in DROPPABLE_SIDE_FILES {
+        if owned(side) { markers.push(Path::new(gitdir).join(side)); }
+    }
+    let names: Vec<String> = markers.iter().map(|p| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()).collect();
+    if let Some(why) = grant() { return Err(why); }
+    match status_paths(root, true) {
+        Ok(p) if !p.is_empty() => return Err(format!("{root} has {} tracked change(s) ({})", p.len(), p.iter().take(5).cloned().collect::<Vec<_>>().join(", "))),
+        Ok(_) => {}
+        Err(why) => return Err(format!("git status stopped reading ({why}): nothing was dropped")),
+    }
+    let (rc, index) = git(root, &["write-tree"], None);
+    if rc != 0 { return Err(format!("the index did not read ({})", first_line(&index))); }
+    let (rc, head) = git(root, &["rev-parse", "HEAD^{tree}"], None);
+    if rc != 0 { return Err(format!("HEAD's tree did not read ({})", first_line(&head))); }
+    if index.trim() != head.trim() { return Err(format!("{root}'s index is not HEAD: nothing was dropped")); }
+    if let Some(why) = grant() { return Err(why); }
+    if let Some(why) = git_process_at_work(Path::new(gitdir), Path::new("/proc")) { return Err(format!("a git may still be writing this checkout: {why}")); }
+    if let Some(why) = grant() { return Err(why); }
+    let said = format!("{} dropped from {}: {} (the note git kept: {})", standing.join(", "), gitdir, names.join(", "), first_line(note.trim()));
+    let bytes = serde_json::to_vec_pretty(&json!({ "at": now_epoch_f64(), "said": said })).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::write(&rec, bytes) { return Err(format!("{} could not be written ({e}): nothing was dropped", rec.display())); }
+    // Git's own door out of this state: the index and work tree it leaves the marker beside are HEAD's.
+    let (rc, out) = git(root, &["read-tree", index.trim()], None);
+    if rc != 0 { return Err(format!("git read-tree refused ({} records what was to be dropped): {}", rec.display(), first_line(&out))); }
+    // `read-tree` clears index stat entries; refresh them so `git stash create` sees a clean stat cache.
+    let _ = git(root, &["update-index", "-q", "--refresh"], None);
+    for path in &markers {
+        // A marker git already took away on its own way out of the state is gone, which is what this step wants.
+        match fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{} could not be dropped ({e}; {} records it)", path.display(), rec.display())),
+            Ok(()) => {}
+        }
+    }
+    Ok((names, rec))
 }
 
 fn declared(root: &str, remote: String, branch: String) -> (String, String) {
@@ -452,13 +554,46 @@ fn declared(root: &str, remote: String, branch: String) -> (String, String) {
     (remote, branch)
 }
 
+/// The physical path of every project the registry holds.
+fn registered_paths(global: &Path) -> Vec<String> {
+    let Ok((bytes, _)) = shared_target(&global.join("registry.json")).and_then(|p| read_no_follow(&p, FILE_READ_MAX, false)) else { return Vec::new() };
+    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else { return Vec::new() };
+    let Some(projects) = doc.get("projects").and_then(Value::as_object) else { return Vec::new() };
+    projects.values().filter_map(|p| p.get("path").and_then(Value::as_str))
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| realpath_checked(&expand_abs_path(p)))
+        .collect()
+}
+
 fn registered_checkout(global: &Path, path: &str) -> bool {
-    let Ok((bytes, _)) = shared_target(&global.join("registry.json")).and_then(|p| read_no_follow(&p, FILE_READ_MAX, false)) else { return false };
-    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else { return false };
-    doc.get("projects").and_then(Value::as_object).is_some_and(|projects| {
-        projects.values().filter_map(|p| p.get("path").and_then(Value::as_str))
-            .any(|p| !p.is_empty() && realpath_checked(&expand_abs_path(p)).as_deref() == Some(path))
-    })
+    registered_paths(global).iter().any(|p| p == path)
+}
+
+/// The checkout the pass keeps, by its physical path: what `fleet doctor` reads the lock of.
+pub(crate) fn checkout(global: &Path, release_root: Option<&Path>) -> Option<PathBuf> {
+    resolve_checkout(&load_settings(global), release_root).and_then(|p| realpath_checked(&p)).map(PathBuf::from)
+}
+
+fn index_lock_stands(root: &str) -> bool {
+    fs::symlink_metadata(Path::new(root).join(".git/index.lock")).is_ok()
+}
+
+/// `root`'s `index.lock` judged by housekeeping's one rule (age, then no process holding it open), and moved aside under
+/// `unlock`. `root` is a checkout `trusted_checkout` passed. None: no lock, or recovery is off (`shared_ff.stale_lock_s` 0).
+/// The pass lock admits one mover, so a second never renames the lock a git writer took after the first.
+fn heal(root: &str, stale_lock_s: u64, unlock: bool) -> Option<(Lock, String)> {
+    if stale_lock_s == 0 || !index_lock_stands(root) { return None; }
+    let _one_mover = match unlock.then(|| LockGuard::try_exclusive(&Path::new(root).join(".git").join(LOCK_NAME))).transpose() {
+        Ok(guard) => guard,
+        Err(e) => return Some((Lock::Kept, format!("kept {root}'s index.lock: the pass lock was not taken: {e}"))),
+    };
+    heal_stale_lock(Path::new(root), stale_lock_s as f64, now_epoch_f64(), Path::new("/proc"), unlock)
+}
+
+/// The command that moves `root`'s dead lock aside. It is asked for, never a side effect: no process table proves that
+/// nothing at all is writing (a writer that is no git, or on another machine).
+fn unlock_command(root: &str) -> String {
+    format!("`fleet shared-ff --apply --unlock --repo {root}`")
 }
 
 // Verify provenance before even reading repository-local Git configuration. Explicit
@@ -514,6 +649,14 @@ fn run_pass(root: Option<&str>, remote: &str, branch: &str, timeout_s: u64, appl
     };
     let (rc, cur) = head_symbolic_short(root);
     let detached = rc == 1 && cur.trim().is_empty();
+    if restore.is_some() {
+        // The restore door runs on the branch it was granted on; the stray arm switches it away.
+        if apply && (rc != 0 || cur.trim() != branch) {
+            if let Some(why) = restore.and_then(|g| g()) {
+                return (Verdict::Refused, format!("restore refused, nothing touched: {why}"));
+            }
+        }
+    }
     if (rc != 0 || cur.trim() != branch) && !(detached && follow_detached) {
         if rc == 0 && !cur.trim().is_empty() {
             if apply {
@@ -582,7 +725,7 @@ impl SharedFfPass {
         Self { global, release_root, lock: Mutex::new(()) }
     }
 
-    pub(crate) fn run(&self, apply: bool, repo: Option<&str>, restore: Option<&dyn Fn() -> Option<String>>) -> (Verdict, String) {
+    pub(crate) fn run(&self, apply: bool, unlock: bool, repo: Option<&str>, restore: Option<&dyn Fn() -> Option<String>>) -> (Verdict, String) {
         let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let s = load_settings(&self.global);
         let configured = resolve_checkout(&s, self.release_root.as_deref());
@@ -599,21 +742,60 @@ impl SharedFfPass {
             Some(r) => declared(r, s.remote, s.branch),
             None => (s.remote, s.branch),
         };
-        run_pass(root.as_deref(), &remote, &branch, s.fetch_timeout_s, apply, s.follow_detached, restore)
+        let healed = root.as_deref().and_then(|r| heal(r, s.stale_lock_s, unlock));
+        let (verdict, line) = run_pass(root.as_deref(), &remote, &branch, s.fetch_timeout_s, apply, s.follow_detached, restore);
+        match healed {
+            None => (verdict, line),
+            Some((Lock::Moved, said)) => (verdict, format!("{said}; {line}")),
+            Some((Lock::Stale, said)) => (verdict, format!("{line}; {said}: {}", unlock_command(root.as_deref().unwrap_or("")))),
+            Some((_, said)) => (verdict, format!("{line}; {said}")),
+        }
+    }
+
+    /// The dead locks the timer names: in the pass's own checkout and every other shared checkout the registry holds. Only a
+    /// checkout with a lock standing is judged, so a quiet pass starts no git. -> (line, key), the same for one lock each pass.
+    fn dead_locks(&self) -> Vec<(String, String)> {
+        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let s = load_settings(&self.global);
+        let own = resolve_checkout(&s, self.release_root.as_deref());
+        let mut roots: Vec<String> = own.as_deref().and_then(|r| trusted_checkout(&self.global, r, Some(r)).ok()).into_iter().collect();
+        if s.stale_lock_s > 0 {
+            for path in registered_paths(&self.global) {
+                if roots.contains(&path) || !index_lock_stands(&path) { continue; }
+                match shared_root(&self.global, &path, &s.rail_profile) {
+                    Ok(top) => roots.push(top),
+                    Err(why) => eprintln!("fleetd: shared-ff: no lock read: {why}"),
+                }
+            }
+        }
+        roots.into_iter().filter_map(|root| {
+            use std::os::unix::fs::MetadataExt;
+            let (Lock::Stale, _) = heal(&root, s.stale_lock_s, false)? else { return None };
+            let lock = fs::symlink_metadata(Path::new(&root).join(".git/index.lock")).ok()?;
+            let line = format!(
+                "{root}'s index.lock looks dead: past shared_ff.stale_lock_s, no process has it open and no git is at work there. Nothing can write that checkout until it goes. If nobody is writing it, {} moves it aside",
+                unlock_command(&root)
+            );
+            Some((line, format!("shared-ff-dead-lock:{root}:{}:{}.{}", lock.ino(), lock.ctime(), lock.ctime_nsec())))
+        }).collect()
     }
 
     pub(crate) fn answer(&self, args: &[String], caller: Option<&str>) -> CliAnswer {
-        let (mut apply, mut restore, mut repo, mut i) = (false, false, None::<String>, 0);
+        let (mut apply, mut restore, mut unlock, mut repo, mut i) = (false, false, false, None::<String>, 0);
         while i < args.len() {
             match args[i].as_str() {
                 "-h" | "--help" => return CliAnswer::out(0, vec![USAGE.to_owned()]),
                 "--apply" => apply = true,
                 "--restore" => restore = true,
+                "--unlock" => unlock = true,
                 "--repo" if i + 1 < args.len() => { i += 1; repo = Some(args[i].clone()); }
                 w if w.starts_with("--repo=") => repo = Some(w["--repo=".len()..].to_owned()),
                 other => return CliAnswer { lines: Vec::new(), notes: vec![format!("fleet shared-ff: {} is not taken here", crate::settings::py_str(other)), USAGE.to_owned()], rc: 2 },
             }
             i += 1;
+        }
+        if unlock && (!apply || restore) {
+            return CliAnswer { lines: Vec::new(), notes: vec!["fleet shared-ff: --unlock moves a lock file, so it runs only with --apply, and never with --restore".into(), USAGE.to_owned()], rc: 2 };
         }
         if restore {
             if !apply {
@@ -632,7 +814,7 @@ impl SharedFfPass {
         let (g, c) = (self.global.clone(), caller.map(str::to_owned));
         let grant_fn = move || check_restore_grant(&g, c.as_deref());
         let grant: Option<&dyn Fn() -> Option<String>> = restore.then_some(&grant_fn as &dyn Fn() -> Option<String>);
-        let (verdict, line) = self.run(apply, repo.as_deref(), grant);
+        let (verdict, line) = self.run(apply, unlock, repo.as_deref(), grant);
         CliAnswer::out(verdict.exit_code(), vec![format!("shared-ff {}: {line}", verdict.as_str())])
     }
 }
@@ -646,14 +828,20 @@ pub(crate) fn first(global: &Path) -> Duration {
     Duration::from_secs(load_settings(global).first_s)
 }
 
+/// The machine sender of a dead lock's row: the registered name for word on the shared checkout.
+pub(crate) const SENDER: &str = "checkout-watch";
+/// Tells the fleet one dead lock: (text, key).
+pub(crate) type Tell = Box<dyn Fn(&str, &str) + Send>;
+
 pub(crate) struct Tick {
     global: PathBuf,
     pass: SharedFfPass,
+    tell: Tell,
 }
 
 impl Tick {
-    pub(crate) fn new(global: &Path, release_root: Option<PathBuf>) -> Tick {
-        Tick { global: global.to_path_buf(), pass: SharedFfPass::new(global.to_path_buf(), release_root) }
+    pub(crate) fn new(global: &Path, release_root: Option<PathBuf>, tell: Tell) -> Tick {
+        Tick { global: global.to_path_buf(), pass: SharedFfPass::new(global.to_path_buf(), release_root), tell }
     }
 }
 
@@ -665,7 +853,10 @@ impl fleetd_bones::clock::Body for Tick {
         if interval <= 0 {
             return Outcome::Unchanged;
         }
-        match self.pass.run(true, None, None) {
+        for (line, key) in self.pass.dead_locks() {
+            (self.tell)(&line, &key);
+        }
+        match self.pass.run(true, false, None, None) {
             (Verdict::Moved, _) => Outcome::Changed,
             (Verdict::Refused | Verdict::Unknown, line) => Outcome::Failed(line),
             _ => Outcome::Unchanged,
@@ -676,6 +867,7 @@ impl fleetd_bones::clock::Body for Tick {
 #[cfg(test)]
 mod security_audit7_tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use std::os::unix::fs::PermissionsExt;
 
     fn git_ok(dir: &Path, args: &[&str]) {
@@ -766,7 +958,16 @@ mod security_audit7_tests {
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_shared_checkout_fetch_beaten_to_the_ref_still_answers_the_remotes_tip() {
+        let root = temp_dir("race");
+        let (home, new) = fleetd_infra::trunk::beaten_clone(&root);
+        assert_eq!(fetched_tip(home.to_str().unwrap(), "origin", "main", 60), Ok(new));
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -787,7 +988,7 @@ mod hardening_tests {
         let path = repo.to_str().unwrap();
         let pass = SharedFfPass::new(global.clone(), None);
         let before = SHAREDFF_GIT_CALLS.with(std::cell::Cell::get);
-        let (verdict, _) = pass.run(false, Some(path), None);
+        let (verdict, _) = pass.run(false, false, Some(path), None);
         assert_eq!(verdict, Verdict::Refused);
         assert!(shared_root(&global, path, "shared").is_err());
         assert_eq!(SHAREDFF_GIT_CALLS.with(std::cell::Cell::get), before);
@@ -807,7 +1008,7 @@ mod hardening_tests {
         let path = repo.to_str().unwrap();
         let pass = SharedFfPass::new(global.clone(), None);
         let before = SHAREDFF_GIT_CALLS.with(std::cell::Cell::get);
-        let (verdict, reason) = pass.run(false, Some(path), None);
+        let (verdict, reason) = pass.run(false, false, Some(path), None);
         assert_eq!(verdict, Verdict::Refused);
         assert!(reason.contains(".git"), "{reason}");
         assert!(shared_root(&global, path, "shared").is_err());

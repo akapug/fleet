@@ -1,1 +1,0 @@
-This crate's build script reads this directory even when building a dependent binary. The development suite is not shipped.

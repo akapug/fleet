@@ -1,4 +1,5 @@
 
+use fleetd_infra::filecache::FileStamp;
 use crate::duty::SeatsDuty;
 use crate::lifecycle::{episode, PARK_FIELD};
 use fleetd_bones::clock::{Body, Ctx, Input, Mount, Outcome};
@@ -24,10 +25,8 @@ struct Records {
 }
 
 const CACHE_CAP: usize = 2048;
-const RACY_WINDOW_S: f64 = 2.0;
 const MAX_RECORD_BYTES: u64 = 16 << 20;
 
-type FileStamp = (u64, u64, u64, u32, i128, i128);
 type ParkEval = Result<Option<Value>, String>;
 
 /// Opaque record source for [`mount_with`]: construct from a [`Members`] closure via `.into()`,
@@ -69,20 +68,6 @@ fn eval_park_map(record: &Map<String, Value>) -> ParkEval {
     }
 }
 
-fn stat_settled(path: &std::path::Path, now: f64) -> Option<(FileStamp, bool)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(path).ok()?;
-    if !m.is_file() {
-        return None;
-    }
-    let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
-    let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
-    let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
-        .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    let settled = now.is_finite() && now - changed >= RACY_WINDOW_S;
-    Some(((m.dev(), m.ino(), m.len(), m.mode(), mtime_ns, ctime_ns), settled))
-}
-
 fn read_seat_park(path: &std::path::Path, seat: &str) -> Result<ParkEval, String> {
     let (bytes, _) = match fleetd_infra::fs::read_no_follow(path, MAX_RECORD_BYTES, false) {
         Ok(got) => got,
@@ -116,7 +101,7 @@ fn poll_register(
     let mut out = BTreeMap::new();
     for seat in valid {
         let path = register.own_path(&seat);
-        let before = stat_settled(&path, fs_now);
+        let before = fleetd_infra::filecache::settled_file_at(&path, fs_now);
         if let Some((stamp, true)) = before {
             if let Some((cached_stamp, cached_eval)) = cache.get(&seat) {
                 if *cached_stamp == stamp {
@@ -128,7 +113,7 @@ fn poll_register(
         match read_seat_park(&path, &seat) {
             Ok(eval) => {
                 if let Some((stamp, true)) = before {
-                    if stat_settled(&path, fs_now).is_some_and(|(after, settled)| settled && after == stamp) {
+                    if fleetd_infra::filecache::settled_file_at(&path, fs_now).is_some_and(|(after, settled)| settled && after == stamp) {
                         while cache.len() >= CACHE_CAP && !cache.contains_key(&seat) {
                             let Some(first) = cache.keys().next().cloned() else { break };
                             cache.remove(&first);
@@ -246,14 +231,6 @@ mod wallparksrc_cache_tests {
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn thread_rchar() -> u64 {
-        std::fs::read_to_string("/proc/thread-self/io")
-            .expect("/proc/thread-self/io")
-            .lines()
-            .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
-            .expect("rchar")
-    }
-
     #[test]
     fn poll_register_caches_settled_records_invalidates_on_change_and_fails_closed() {
         let dir = std::env::temp_dir().join(format!(
@@ -296,13 +273,13 @@ mod wallparksrc_cache_tests {
         assert_eq!(r1.len(), 2);
         assert_eq!(cache.len(), 2);
 
-        let b0 = thread_rchar();
+        let b0 = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar");
         for _ in 0..8 {
             let hit = poll_register(&register, &mut cache, settled_now).unwrap();
             assert_eq!(hit.len(), 2);
             assert!(hit["alpha"].as_ref().unwrap().is_none());
         }
-        let delta = thread_rchar().saturating_sub(b0);
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar").saturating_sub(b0);
         assert!(
             delta < 4_000,
             "8 settled cache hits should avoid re-reading 32 KiB of seat records (got {delta} B)"

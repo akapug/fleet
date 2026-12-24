@@ -264,9 +264,9 @@ pub fn typed_id(entry: &PinnedEntry, slug_cap: usize) -> String {
 
 /// [`typed_id`] of a store row's type and id, the key the whisper fire log names a delivered entry by.
 pub(crate) fn typed_id_of(etype: &str, raw: &str, slug_cap: usize) -> String {
-    let mut key = slug_cap_str(raw, slug_cap);
+    let mut key = fleetd_infra::text::pk_slug(raw, slug_cap);
     if key.ends_with('-') {
-        let full: Vec<char> = slug_cap_str(raw, clen(raw)).chars().collect();
+        let full: Vec<char> = fleetd_infra::text::pk_slug(raw, clen(raw)).chars().collect();
         let mut n = clen(&key) + 1;
         while n < full.len() && full[n - 1] == '-' {
             n += 1;
@@ -352,7 +352,7 @@ pub fn pinned_admission<'a>(
     let mut by_slug: HashMap<String, Vec<&PinnedEntry>> = HashMap::new();
     for entry in &lane.corpus {
         by_slug
-            .entry(slug_cap_str(&entry.id, config.slug_cap))
+            .entry(fleetd_infra::text::pk_slug(&entry.id, config.slug_cap))
             .or_default()
             .push(entry);
     }
@@ -651,7 +651,7 @@ pub fn render_pinned(admitted: &PinnedAdmission, config: &PinnedConfig) -> Vec<S
 }
 
 fn gate_key(entry: &PinnedEntry, slug_cap: usize) -> (String, String) {
-    (entry.etype.clone(), slug_cap_str(&entry.id, slug_cap))
+    (entry.etype.clone(), fleetd_infra::text::pk_slug(&entry.id, slug_cap))
 }
 
 fn gate_ids(gates: &[String]) -> Vec<&str> {
@@ -667,10 +667,10 @@ fn split_gate(gid: &str, slug_cap: usize) -> (Option<&str>, String) {
         let etype = py_strip(etype);
         let rest = py_strip(rest);
         if !etype.is_empty() && !rest.is_empty() {
-            return (Some(etype), slug_cap_str(rest, slug_cap));
+            return (Some(etype), fleetd_infra::text::pk_slug(rest, slug_cap));
         }
     }
-    (None, slug_cap_str(gid, slug_cap))
+    (None, fleetd_infra::text::pk_slug(gid, slug_cap))
 }
 
 fn resolve_gate<'a>(
@@ -748,26 +748,6 @@ fn recency_epoch(stamp: &str) -> f64 {
     UtcTimestamp::parse_iso_utc(trimmed)
         .map(UtcTimestamp::as_unix_f64)
         .unwrap_or(0.0)
-}
-
-fn slug_cap_str(s: &str, cap: usize) -> String {
-    let replaced: String = s
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let low = replaced.trim_matches('-').to_lowercase();
-    let cut: String = low.chars().take(cap).collect();
-    if cut.is_empty() {
-        "default".to_string()
-    } else {
-        cut
-    }
 }
 
 fn clen(s: &str) -> usize {

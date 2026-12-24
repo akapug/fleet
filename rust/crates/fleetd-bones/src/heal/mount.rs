@@ -1,8 +1,8 @@
 
 use super::sources::{self, Look};
-use super::{bar_owner, bar_window, describe, g, head, hm, judge, over_bar, BarOwner, Fold, HealSettings, Row, BAR, HOUR, PREFIX, UNMEASURED_FILE};
+use super::{bar_owner, bar_window, describe, g, head, hm, judge, over_bar, BarOwner, Fold, HealNow, HealSettings, Row, BAR, HOUR, PREFIX, UNMEASURED_FILE};
 use crate::bnw::Tell;
-use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
+use crate::clock::{add_system_time, hold, Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::{secs, Answer, Breach, Obligation, State};
 use crate::tails::py_str;
 use crate::{Bones, Opener};
@@ -41,12 +41,6 @@ fn safe_duration_secs(secs: f64) -> Duration {
     fleetd_infra::time::safe_duration_secs(secs)
 }
 
-fn add_system_time(base: std::time::SystemTime, dur: Duration) -> std::time::SystemTime {
-    base.checked_add(dur)
-        .or_else(|| base.checked_add(Duration::from_secs(86_400 * 365)))
-        .unwrap_or(base)
-}
-
 fn tails() -> Vec<Input> {
     TAILS.iter()
         .map(|t| Input::Job((*t).into()))
@@ -61,8 +55,9 @@ fn said(seat: &Option<String>) -> &str {
 
 struct Heal {
     fold: Fold,
-    s: HealSettings,
+    now: HealNow,
     lead: Lead,
+    duties: crate::holder::Duties,
     tell: Tell,
     door: Door,
     opener: Opener,
@@ -71,20 +66,30 @@ struct Heal {
 }
 
 impl Heal {
+    fn s(&self) -> HealSettings {
+        (self.now)()
+    }
+
+    fn asked(&self) -> Option<crate::holder::Asked> {
+        self.duties.ask("heal", || Some(self.s().lead_seat).filter(|s| !s.is_empty()).or_else(|| (self.lead)()))
+    }
+
     fn lead_seat(&self) -> Option<String> {
-        Some(self.s.lead_seat.clone()).filter(|s| !s.is_empty()).or_else(|| (self.lead)().filter(|s| !s.is_empty()))
+        self.asked().map(|a| a.seat)
     }
 
     fn deliver(&self, seat: Option<&str>, text: &str, key: &str) -> Result<(), String> {
-        seat.map_or(Err("no seat or no delivery bound".into()), |seat| (self.tell)(seat, text, key))
+        let seat = seat.ok_or("no seat or no delivery bound")?;
+        let asked = self.asked().filter(|a| a.seat == seat);
+        (self.tell)(seat, &asked.map_or_else(|| text.to_owned(), |a| a.say(text)), key)
     }
 
     fn unearned(&self, now: f64) -> Vec<Row> {
-        judge(&hold(&self.fold), now, &self.s).0
+        judge(&hold(&self.fold), now, &self.s()).0
     }
 
     fn blind(&self, now: f64) -> Vec<Row> {
-        judge(&hold(&self.fold), now, &self.s).1
+        judge(&hold(&self.fold), now, &self.s()).1
     }
 
     fn generation(&self) -> u64 {
@@ -130,7 +135,7 @@ impl Heal {
 
     fn unearned_key(&self, now: f64) -> Option<String> {
         let rows = self.unearned(now);
-        let items: Vec<&str> = rows.iter().take(self.s.max_open).map(|r| r.item.as_str()).collect();
+        let items: Vec<&str> = rows.iter().take(self.s().max_open).map(|r| r.item.as_str()).collect();
         (!items.is_empty()).then(|| format!("{}\n{}", items.join("|"), said(&self.lead_seat())))
     }
 
@@ -138,7 +143,7 @@ impl Heal {
         let (now, seat) = (secs(at), self.lead_seat());
         let entries = (self.door.entries)();
         let mut failed = Vec::new();
-        for row in self.unearned(now).into_iter().take(self.s.max_open) {
+        for row in self.unearned(now).into_iter().take(self.s().max_open) {
             let oid = format!("{PREFIX}{}", row.item);
             if let Some(ob) = self.opener.held(&oid) {
                 let mut posted = hold(&self.posted);
@@ -155,11 +160,11 @@ impl Heal {
             let text = format!("{}. {prop}.{}", describe(&row), pointers(&row));
             // The query line is the evidence AND the act: when the evidence alone fills the 300-char why, the act is kept.
             let why = if text.chars().count() <= 300 { text.clone() } else { head(&prop, 300) };
-            let (fold, s, item) = (Arc::clone(&self.fold), self.s.clone(), row.item.clone());
+            let (fold, s, item) = (Arc::clone(&self.fold), Arc::clone(&self.now), row.item.clone());
             let ob = Obligation {
                 id: oid.clone(),
                 owner: seat.clone().unwrap_or_else(|| "unowned".into()),
-                deadline: add_system_time(at, safe_duration_secs(self.s.answer_hours * HOUR)),
+                deadline: add_system_time(at, safe_duration_secs(self.s().answer_hours * HOUR)),
                 remedy: "heal-post".into(),
                 args: json!({"seat": seat, "text": text}),
                 why,
@@ -167,7 +172,7 @@ impl Heal {
                 revisable: None,
                 inputs: tails(),
                 discharge: Box::new(move |at| {
-                    if judge(&hold(&fold), secs(at), &s).0.iter().any(|r| r.item == item) {
+                    if judge(&hold(&fold), secs(at), &s()).0.iter().any(|r| r.item == item) {
                         return Ok(None);
                     }
                     let presence = hold(&fold).presence.clone();
@@ -200,8 +205,8 @@ impl Heal {
     }
 
     fn bar_key(&self, now: f64) -> Option<String> {
-        let (rows, _) = over_bar(&hold(&self.fold), now, &self.s);
-        let start = bar_window(now, self.s.drift_bar_window_days).0 as i64;
+        let (rows, _) = over_bar(&hold(&self.fold), now, &self.s());
+        let start = bar_window(now, self.s().drift_bar_window_days).0 as i64;
         let key = rows.iter().map(|r| format!("{}@{start}", r.item)).collect::<Vec<_>>().join("|");
         (!key.is_empty()).then(|| format!("{key}|g{}", self.generation()))
     }
@@ -209,8 +214,8 @@ impl Heal {
     fn bar_fire(&self, at: std::time::SystemTime) -> Result<(), String> {
         let now = secs(at);
         let presence = hold(&self.fold).presence.clone();
-        let (rows, end) = over_bar(&hold(&self.fold), now, &self.s);
-        let start = bar_window(now, self.s.drift_bar_window_days).0 as i64;
+        let (rows, end) = over_bar(&hold(&self.fold), now, &self.s());
+        let start = bar_window(now, self.s().drift_bar_window_days).0 as i64;
         let mut failed = Vec::new();
         for row in rows {
             let oid = format!("{BAR}{}@{start}", row.item);
@@ -234,9 +239,9 @@ impl Heal {
                  stem or the test, or say why it stays. fleet q heal",
                 row.item,
                 row.drift,
-                g(self.s.drift_bar_window_days),
+                g(self.s().drift_bar_window_days),
                 hm(Some(end)),
-                self.s.drift_bar_fires,
+                self.s().drift_bar_fires,
                 owner_said,
                 why_said
             );
@@ -311,17 +316,18 @@ impl Body for Sub {
 /// carries the posts and pages, `lead` names the seat when `heal.lead_seat` is empty, `door` is the store proposals read.
 pub fn mount(bones: &Bones, tell: Tell, lead: Lead, door: Door) -> Result<(), String> {
     let Some(fold) = bones.healing().cloned() else { return Ok(()) };
-    let s = HealSettings::from_values(&bones.settings().values);
+    let (live, start) = (bones.live(), bones.settings().clone());
+    let now: HealNow = Arc::new(move || HealSettings::now(&live, &start));
     let record = bones.state_root().join(".state").join(UNMEASURED_FILE);
     let posted = Mutex::default();
-    let heal = Arc::new(Heal { fold, s, lead, tell, door, opener: bones.opener(), posted, record });
+    let heal = Arc::new(Heal { fold, now, lead, duties: bones.duties(), tell, door, opener: bones.opener(), posted, record });
     let h = Arc::clone(&heal);
     bones.remedy("drift-bar-page", true, Box::new(move |b: &Breach| {
         let seat = b.args["seat"].as_str().map(str::to_owned);
         let text = format!("[ACT] @{} bones drift bar: {}. Obligation {}", said(&seat), b.args["text"].as_str().unwrap_or(""), b.id);
         match h.deliver(seat.as_deref(), &text, &format!("bones/{}", b.id)) {
             Ok(()) => Answer::Done(format!("acted (paged {})", said(&seat))),
-            Err(why) => Answer::Retry { why: format!("UNKNOWN (page undelivered: {why})"), after: safe_duration_secs(h.s.page_retry_s) },
+            Err(why) => Answer::Retry { why: format!("UNKNOWN (page undelivered: {why})"), after: safe_duration_secs(h.s().page_retry_s) },
         }
     }))?;
     let h = Arc::clone(&heal);
@@ -330,7 +336,7 @@ pub fn mount(bones: &Bones, tell: Tell, lead: Lead, door: Door) -> Result<(), St
         let (orig, text) = hold(&h.posted).get(b.id).cloned().unwrap_or_else(args);
         let seat = h.lead_seat().or_else(|| orig.clone());
         let key = if seat == orig { format!("heal/breach/{}", b.id) } else { format!("heal/breach/{}/{}", b.id, said(&seat)) };
-        let post = format!("[ACT] @{} {} is still unearned after {} h: {text}. fleet q heal", said(&seat), b.id, h.s.answer_text);
+        let post = format!("[ACT] @{} {} is still unearned after {} h: {text}. fleet q heal", said(&seat), b.id, h.s().answer_text);
         match h.deliver(seat.as_deref(), &post, &key) {
             Ok(()) => Answer::Done(format!("acted (posted {})", said(&seat))),
             Err(why) => Answer::Retry { why: format!("UNKNOWN (post undelivered: {why})"), after: Duration::from_secs(60) },
@@ -346,7 +352,7 @@ pub fn mount(bones: &Bones, tell: Tell, lead: Lead, door: Door) -> Result<(), St
         bones.mount(&format!("timer:kernel:sub:{name}"), Mount { inputs: tails(), due_in: None, at_start: true, doc: doc.into(), body })?;
     }
     let presence = sources::Presence::new();
-    sources::mount_deferred(bones, presence, &heal.fold, &heal.s)?;
+    sources::mount_deferred(bones, presence, &heal.fold, &heal.now)?;
     Ok(())
 }
 
@@ -487,8 +493,9 @@ mod tests {
         s.check_real_max = 0;
         let heal = Heal {
             fold: Arc::clone(&fold),
-            s,
+            now: Arc::new(move || s.clone()),
             lead: Arc::new(|| Some("lead-a".into())),
+            duties: bones.duties(),
             tell: Arc::new(|_, _, _| Ok(())),
             door: Door { entries: Box::new(|| None), dry: Box::new(|_| Ok(())) },
             opener: bones.opener(),
@@ -546,8 +553,9 @@ mod hardening_w2_tests {
             s.check_real_max = 0;
             let heal = Heal {
                 fold: Arc::clone(&fold),
-                s,
+                now: Arc::new(move || s.clone()),
                 lead: Arc::new(|| Some("lead-a".into())),
+                duties: bones.duties(),
                 tell: Arc::new(|_, _, _| Ok(())),
                 door: Door { entries: Box::new(|| None), dry: Box::new(|_| Ok(())) },
                 opener: bones.opener(),

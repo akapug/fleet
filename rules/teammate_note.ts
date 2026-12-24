@@ -124,7 +124,13 @@ export function judge(_facts: Facts, host: Host): Verdict {
     const running = lanes["running"];
     const budget = lanes["budget"];
     const own_ctx = SPAWN_LINE.test(text(input["description"]) + "\n" + text(input["prompt"]));
-    if (family !== "" && Number.isSafeInteger(running) && Number.isSafeInteger(budget) && (running as number) >= (budget as number) && !own_ctx) {
+    const over = text(lanes["override"]);
+    const limit = reading["limit"];
+    if (family !== "" && Number.isSafeInteger(running) && Number.isSafeInteger(budget) && (running as number) >= (budget as number) && over !== "") {
+      lines.push("[fleet note] " + family + " runs " + String(running) + " child lanes, over the " + String(budget) + " its pace names; " +
+        over + ": a fact, not a reason to hold or hand off this spawn" +
+        (Number.isSafeInteger(limit) && (limit as number) >= 0 ? " (this seat's door admits " + String(limit) + ")" : "") + ".");
+    } else if (family !== "" && Number.isSafeInteger(running) && Number.isSafeInteger(budget) && (running as number) >= (budget as number) && !own_ctx) {
       const other = team.find((s) => text(s["family_word"]).toLowerCase() !== family);
       if (other !== undefined) {
         const who = text(other["name"]);
@@ -139,7 +145,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
   // The homed project's own pool: when its dated walk strands room at a near refill, the lead is told the lane budget
   // that spends it (the planner reads the walk; the rule only prints its clause). The project's codex seat is the
   // advisor/QC, never the builder of it: work-moves-down-the-tier-list, applied per project.
-  const owned = text(host.fact("homed.waste"));
+  const owned = text(host.fact("homed.waste", seat));
   if (owned !== "") lines.push("[fleet steer] " + owned);
   return lines.length === 0 ? ABSTAIN : { kind: "note", text: lines.join("\n") };
 }

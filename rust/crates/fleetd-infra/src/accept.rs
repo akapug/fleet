@@ -690,6 +690,7 @@ pub fn shutdown_unix_listener(listener: &UnixListener) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testwait::{until, HANG};
     use std::io::{Read, Write};
     use std::sync::mpsc;
 
@@ -742,32 +743,20 @@ mod tests {
             (id, r)
         });
         // Idle: the loop turns once per stop_poll stride (10 ms) with no dial.
-        let until = Instant::now() + Duration::from_secs(5);
-        while turns.load(Ordering::SeqCst) < 5 {
-            assert!(Instant::now() < until, "the idle loop did not turn");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        until("the idle loop turns", || turns.load(Ordering::SeqCst) >= 5);
         // Busy: one call holds the only slot; the next dial is handed to `full`, which holds the loop.
         let _c1 = UnixStream::connect(&sock).unwrap();
         let _c2 = UnixStream::connect(&sock).unwrap();
-        held_rx.recv_timeout(Duration::from_secs(5)).expect("the second dial reached full");
+        held_rx.recv_timeout(HANG).expect("the second dial reached full");
         assert!(acc.saturated(), "the only slot is taken");
         assert_eq!(acc.finished(), 0, "no call has finished");
         let at_hold = turns.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(turns.load(Ordering::SeqCst), at_hold, "no turn runs while the loop is held");
         let _ = unhold_tx.send(());
-        let until = Instant::now() + Duration::from_secs(5);
-        while turns.load(Ordering::SeqCst) < at_hold + 5 {
-            assert!(Instant::now() < until, "the loop did not turn again once let go");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        until("the loop turns again once let go", || turns.load(Ordering::SeqCst) >= at_hold + 5);
         let _ = busy_tx.send(());
-        let until = Instant::now() + Duration::from_secs(5);
-        while acc.finished() != 1 {
-            assert!(Instant::now() < until, "the finished call let its slot go");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        until("the finished call lets its slot go", || acc.finished() == 1);
         assert!(!acc.saturated());
         acc.stop();
         let (id, r) = t.join().unwrap();
@@ -818,24 +807,21 @@ mod tests {
         // Connection 1 parks in the wait pool (max_connections=1, max_waits=1).
         let mut c1 = UnixStream::connect(&sock).unwrap();
         c1.write_all(b"W").unwrap();
-        parked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        parked_rx.recv_timeout(HANG).unwrap();
         assert_eq!(acc.active(), 0);
         assert_eq!(acc.waiting(), 1);
 
         // Connection 2 sends a fast op while c1 is parked; must succeed despite max_connections=1, and its
         // slot names this process's own uid as the peer (the kernel's SO_PEERCRED, read at accept).
         let mut c2 = UnixStream::connect(&sock).unwrap();
-        c2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        c2.set_read_timeout(Some(HANG)).unwrap();
         c2.write_all(b"P").unwrap();
         let mut resp = [0u8; 1];
         c2.read_exact(&mut resp).unwrap();
         assert_eq!(&resp, b"P");
         // c2's handler writes its answer before it returns and drops its slot, so the call pool can still hold it when
         // the answer is read: a third dial then meets a full pool and is closed (ConnectionReset), not refused a wait.
-        let freed = std::time::Instant::now() + Duration::from_secs(2);
-        while acc.active() != 0 && std::time::Instant::now() < freed {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        until("c2's slot is released", || acc.active() == 0);
         assert_eq!(
             acc.active(),
             0,
@@ -845,24 +831,18 @@ mod tests {
 
         // Connection 3 tries to park a second wait; must be refused (max_waits=1).
         let mut c3 = UnixStream::connect(&sock).unwrap();
-        c3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        c3.set_read_timeout(Some(HANG)).unwrap();
         c3.write_all(b"W").unwrap();
         c3.read_exact(&mut resp).unwrap();
         assert_eq!(&resp, b"F");
-        let freed = std::time::Instant::now() + Duration::from_secs(2);
-        while acc.finished() != 2 && std::time::Instant::now() < freed {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        until("c3 ends in the call pool", || acc.finished() == 2);
         assert_eq!(acc.finished(), 2, "c3, refused a wait, ended in the call pool");
 
         let _ = release_tx.send(());
-        c1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        c1.set_read_timeout(Some(HANG)).unwrap();
         c1.read_exact(&mut resp).unwrap();
         assert_eq!(&resp, b"O");
-        let freed = std::time::Instant::now() + Duration::from_secs(2);
-        while acc.waiting() != 0 && std::time::Instant::now() < freed {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        until("c1's parked slot is let go", || acc.waiting() == 0);
         assert_eq!(acc.waiting(), 0, "c1's parked slot is let go once its handler returns");
         assert_eq!(acc.finished(), 2, "a parked wait's end is no call finished in the call pool");
 
@@ -941,14 +921,6 @@ mod tests {
     }
 
     #[test]
-    fn sun_path_bytes_matches_platform_limit() {
-        #[cfg(target_os = "macos")]
-        assert_eq!(SUN_PATH_BYTES, 104);
-        #[cfg(not(target_os = "macos"))]
-        assert_eq!(SUN_PATH_BYTES, 108);
-    }
-
-    #[test]
     fn via_dir_passes_short_and_boundary_paths_directly_and_handles_long_paths() {
         let dir = std::env::temp_dir().join(format!("g5viadir-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1005,6 +977,7 @@ mod tests {
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+    use crate::testwait::{until, HANG};
     use std::sync::Barrier;
 
     struct Scratch(PathBuf);
@@ -1067,19 +1040,6 @@ mod hardening_tests {
     }
 
     #[test]
-    fn a_dial_before_the_drain_starts_faces_the_whole_window() {
-        let dir = Scratch::new("window");
-        let sock = dir.0.join("window.sock");
-        let acc = Acceptor::bind(sock.clone(), limits_with_fraction(0.5, Duration::from_secs(8))).unwrap();
-        // fabd answers DRAINING from the first step of its stop, before the stop reaches drain_and_stop.
-        assert_eq!(acc.remaining_drain(), Duration::from_secs(4));
-        // Started, the window counts down from its own deadline.
-        acc.drain_and_stop();
-        assert!(acc.remaining_drain() < Duration::from_secs(4));
-        assert!(!sock.exists());
-    }
-
-    #[test]
     fn concurrent_slot_park_never_underflows_active_or_leaks_waiting() {
         let dir = Scratch::new("park");
         let sock = dir.0.join("park.sock");
@@ -1105,12 +1065,9 @@ mod hardening_tests {
 
         for _ in 0..16 {
             let _conn = UnixStream::connect(&sock).unwrap();
-            let (r1, r2) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let (r1, r2) = done_rx.recv_timeout(HANG).unwrap();
             assert!(r1 && r2);
-            let until = Instant::now() + Duration::from_secs(2);
-            while (acc.active() != 0 || acc.waiting() != 0) && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            until("the parked call lets its slots go", || acc.active() == 0 && acc.waiting() == 0);
             assert_eq!((acc.active(), acc.waiting()), (0, 0));
         }
 

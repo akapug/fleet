@@ -13,7 +13,7 @@
 //! label and, once the foreground is a proven shell, sends the launch line into that pane.
 
 use super::{
-    dedupe_panes, failed, now_secs, run_capped, shlex_quote, sleep_short, stderr_or, which,
+    dedupe_panes, failed, run_capped, shlex_quote, sleep_short, stderr_or, which,
     HostError, Pane, PaneHost, Settings, Slots, Start, Stopped,
 };
 use serde_json::Value;
@@ -212,7 +212,7 @@ impl Herdr {
         }
         // Ctrl-C goes to the foreground group, not to a pid on the host. Some programs
         // take two. Re-prove the foreground *after* each wait, before sending another.
-        let deadline = now_secs() + within_s.max(2.0).min(self.host_timeout_s.max(2.0));
+        let deadline = crate::record::now_epoch() + within_s.max(2.0).min(self.host_timeout_s.max(2.0));
         let mut fg = self.foreground(handle)?;
         let original = fg.identity;
         while !fg.idle_shell {
@@ -220,11 +220,11 @@ impl Herdr {
                 return Err(HostError::refused(format!("herdr stop_in_place: pane {handle} foreground changed or is unproven")));
             }
             check(&fg)?;
-            if now_secs() >= deadline {
+            if crate::record::now_epoch() >= deadline {
                 return Err(HostError::refused(format!("herdr stop_in_place: pane {handle} still has a foreground program after Ctrl-C")));
             }
             self.call_ok(&["pane", "send-keys", handle, "C-c"], None)?;
-            sleep_short((deadline - now_secs()).clamp(0.0, 1.0));
+            sleep_short((deadline - crate::record::now_epoch()).clamp(0.0, 1.0));
             fg = self.foreground(handle)?;
         }
         Ok(Stopped::InPlace)

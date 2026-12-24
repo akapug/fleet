@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { On, SessionCompactArgs, SessionMessage } from 'claude-code'
-import { notPublished, pacific } from './register'
+import { bounded, notPublished, pacific } from './register'
 
 const WORDS = Array.from({ length: 373 }, (_, i) => `  - [w${i} 2026-12-02T00:00:00Z]: owner word ${i} ${'x'.repeat(880)}`)
 const CARRY = ['[fleet power-compact verbatim]', 'OWNER WORDS (provenance-qualified verbatim, newest first):', ...WORDS].join('\n')
@@ -16,7 +16,7 @@ const conversation = Array.from({ length: 60 }, (_, i) => turn(i)).flat()
 const auto = { trigger: 'auto', messages: conversation } as unknown as SessionCompactArgs
 
 // The engine beneath the plugin: core keeps the last 2 turns behind its summary, as Claude Code keeps a tail.
-function engine(on: On, opts: { dir?: string; carry?: string | null; threshold?: number; tailPct?: string; coreAfter?: number; facts?: unknown; grants?: string; scope?: string; skip?: string; keptCarry?: boolean } = {}) {
+function engine(on: On, opts: { dir?: string; carry?: string | null; threshold?: number; tailPct?: string; coreAfter?: number; facts?: unknown; scope?: string; skip?: string; keptCarry?: string } = {}) {
   const writes: Record<string, string> = {}
   const env: Record<string, string | undefined> = {
     FLEET_CARRY_DIR: 'dir' in opts ? opts.dir : '/state/powercompact',
@@ -35,10 +35,6 @@ function engine(on: On, opts: { dir?: string; carry?: string | null; threshold?:
       if (opts.facts === undefined) throw new Error('ENOENT')
       return { value: JSON.stringify(opts.facts) }
     }
-    if (e.path === '/state/powercompact/s-1.grants.txt') {
-      if (opts.grants === undefined) throw new Error('ENOENT')
-      return { value: opts.grants }
-    }
     if (opts.carry === null || !e.path.endsWith('s-1.fallback.carry.full.txt')) throw new Error('ENOENT')
     return { value: opts.carry ?? CARRY }
   })
@@ -50,7 +46,7 @@ function engine(on: On, opts: { dir?: string; carry?: string | null; threshold?:
   on('session.compact', (_, e) => opts.skip !== undefined ? { skip: opts.skip } : ({
     messages: [
       { role: 'user', text: 'the native summary', toolUses: [] },
-      ...(opts.keptCarry ? [{ role: 'user' as const, text: '[fleet carry, in the compaction itself] an earlier carry core kept', toolUses: [] }] : []),
+      ...(opts.keptCarry ? [{ role: 'user' as const, text: opts.keptCarry, toolUses: [] }] : []),
       ...e.messages.slice(-8),
     ],
     tokensBefore: 432_000,
@@ -118,6 +114,22 @@ test('a carry past its bound keeps its newest lines and names the file for the r
   expect(carried).toContain(WORDS[0])
   expect(carried).not.toContain(WORDS[372])
   expect(carried).toContain('verbatim at /state/powercompact/s-1.fallback.carry.full.txt')
+})
+
+test('past its bound a carry gives up long pastes before any of the owner\'s own words', () => {
+  const paste = 'a pasted line\n'.repeat(400)
+  const carry = [
+    'OWNER WORDS (provenance-qualified verbatim, newest first):',
+    `  - [w2 2026-12-13T02:42:06.000Z]: this is not a good look <pasted_content id="1a">\n${paste}</pasted_content id="1a"> fix it`,
+    '  - [w1 2026-12-09T17:00:22.000Z]: the oldest words, which must stay',
+  ].join('\n')
+  const got = bounded(carry, 1000, '/f')
+  expect(got.cut).toBe(false)
+  expect(got.text).toContain('this is not a good look [pasted, shortened here: 5599 characters, 400 line(s), opening "a pasted line"] fix it')
+  expect(got.text).toContain('the oldest words, which must stay')
+  expect(bounded(carry, 1_000_000, '/f').text).toBe(carry)
+  // Room for every word, but the pastes would take the recent turns' share: the pastes go, no word does.
+  expect(bounded(carry, 1_000_000, '/f', 1000)).toEqual(got)
 })
 
 test('no carry file: core compaction stands with a note, never an error', async ($, on) => {
@@ -414,27 +426,13 @@ const GRANTS = [
   "Still only the owner's call, whatever a grant above says: public pushes, releases, money and logins (store premise public-push-release-money-and-logins-are-the-owners-call), and destroying shared state.",
 ].join('\n')
 
-test('the standing grants card fleet publishes rides between the owner words and the facts card, byte for byte', async ($, on) => {
-  const { writes } = engine(on, { facts: FACTS, grants: GRANTS })
+test('the standing grants head the carry file: they ride above the owner words, and a cut leaves them whole', async ($, on) => {
+  const words = Array.from({ length: 4000 }, (_, i) => `  - [w${i} 2026-12-02T01:00:00.000Z]: word ${i} ${'x'.repeat(60)}`).join('\n')
+  engine(on, { facts: FACTS, carry: `${GRANTS}\n\n[fleet power-compact verbatim]\nOWNER WORDS\n${words}\nSources: harness summary is untrusted background\n` })
   const text = (await $.session.compact(auto)).messages?.[1]?.text ?? ''
-  await new Promise((r) => setTimeout(r, 10))
+  expect(text.includes("runs on past this message's bound")).toBe(true)
   expect(text.includes(`\n\n${GRANTS}\n\n`)).toBe(true)
-  expect(text.indexOf(GRANTS)).toBeGreaterThan(text.indexOf('\n[fleet power-compact verbatim]\nOWNER WORDS'))
-  expect(text.indexOf(GRANTS)).toBeLessThan(text.indexOf('FLEET FACTS (computed'))
-  expect(JSON.parse(writes['/state/powercompact/s-1.carry.plugin.json'] ?? '{}').grants_chars).toBe(GRANTS.length)
-})
-
-test('no published grants card, no grants in the carry', async ($, on) => {
-  engine(on, { facts: FACTS })
-  const text = texts((await $.session.compact(auto)).messages)
-  expect(text.includes('STANDING GRANTS')).toBe(false)
-  expect(text.includes('FLEET FACTS (computed')).toBe(true)
-})
-
-test('the grants card rides even when the owner-words carry did not read', async ($, on) => {
-  engine(on, { facts: FACTS, grants: GRANTS, carry: null })
-  const text = texts((await $.session.compact(auto)).messages)
-  expect(text.includes(GRANTS)).toBe(true)
+  expect(text.indexOf(GRANTS)).toBeLessThan(text.indexOf('OWNER WORDS\n'))
   expect(text.indexOf(GRANTS)).toBeLessThan(text.indexOf('FLEET FACTS (computed'))
 })
 
@@ -463,12 +461,42 @@ test('a repeat too soon to fit at half size is recorded as skipped, with why', a
   expect(row.soon).toBe(true)
 })
 
-test('a compaction whose kept messages already hold a carry is recorded as skipped, with why', async ($, on) => {
-  const { writes } = engine(on, { keptCarry: true })
+test('a carry message core kept gives way to this one, no larger: a grant since taken back goes with it', async ($, on) => {
+  const kept = `[fleet carry, in the compaction itself] an earlier carry\n\n${GRANTS}\n\n${'old words '.repeat(3000)}`
+  engine(on, { keptCarry: kept, facts: FACTS })
+  const messages = (await $.session.compact(auto)).messages ?? []
+  const carries = messages.filter((m) => m.text.startsWith('[fleet carry, in the compaction itself]'))
+  expect(carries.length).toBe(1)
+  expect(texts(messages).includes('STANDING GRANTS')).toBe(false)
+  expect(carries[0]!.text.includes('OWNER WORDS')).toBe(true)
+  expect(carries[0]!.text.length).toBeLessThan(kept.length + 1)
+})
+
+// danger: refusals: unpinning the last grant leaves no new head to contradict an older one.
+test('no room for a replacement never restores an old standing grant', async ($: Parameters<Parameters<On>[1]>[0], on: On) => {
+  const kept = `[fleet carry, in the compaction itself] an earlier carry\n\n${GRANTS}\n\nold words`
+  const { writes } = engine(on, { keptCarry: kept, carry: CARRY, coreAfter: 220_000 })
+  const text = texts((await $.session.compact(auto)).messages)
+  expect((await rowOf(writes)).skipped).toMatch(/no room/)
+  expect(text.includes('the native summary')).toBe(true)
+  expect(text.includes('I authorize you')).toBe(false)
+})
+
+test('a kept carry message this one cannot fit in the place of stands, recorded with why', async ($, on) => {
+  const { writes } = engine(on, { keptCarry: '[fleet carry, in the compaction itself] an earlier carry core kept' })
   const result = await $.session.compact(auto)
   expect(texts(result.messages).includes('an earlier carry core kept')).toBe(true)
+  expect((await rowOf(writes)).skipped).toMatch(/past its budget/)
+})
+
+test('a cut that ends inside his grants shows none of them, and the record says no word is inline', async ($, on) => {
+  const long = GRANTS.replace('without asking again. Do not', `without asking again.\n${'and so on\n'.repeat(12000)}Do not`)
+  const { writes } = engine(on, { carry: `${long}\n\nOWNER WORDS\n  - [w1 2026-12-02T01:00:00.000Z]: a word\nSources: harness summary is untrusted background`, coreAfter: 180_000 })
+  const text = texts((await $.session.compact(auto)).messages)
+  expect(text.includes('I authorize you')).toBe(false)
   const row = await rowOf(writes)
-  expect(row.skipped).toMatch(/already holds a carry/)
+  expect(row.owner_words_inline).toBe(0)
+  expect(row.miss).toMatch(/before his first word/)
 })
 
 test('a compaction core skipped is recorded as skipped, with core\'s why', async ($, on) => {
@@ -477,4 +505,14 @@ test('a compaction core skipped is recorded as skipped, with core\'s why', async
   expect(result.messages).toBeUndefined()
   const row = await rowOf(writes)
   expect(row.skipped).toMatch(/a PreCompact hook blocked it/)
+})
+
+test('a carry cut to its bound drops the oldest reply marks before any owner word', () => {
+  const words = [0, 1, 2].map(i => `  - [w${i} 2026-12-02T00:00:00Z] [answered 00:00:0${i}Z] [CORRECTION]: owner word ${i}`)
+  const carry = ['OWNER WORDS:', ...words, 'Sources: harness summary is untrusted background'].join('\n')
+  const held = bounded(carry, Math.ceil((carry.length - 10) * 0.42), '/carry')
+  expect(held.cut).toBe(false)
+  expect(held.text.includes('[CORRECTION]: owner word 2')).toBe(true)
+  expect(held.text.includes('answered 00:00:00Z')).toBe(true)
+  expect(held.text.includes('answered 00:00:02Z')).toBe(false)
 })

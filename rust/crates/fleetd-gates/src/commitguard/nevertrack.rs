@@ -2,6 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use fleetd_infra::regex::Regex;
 
@@ -19,7 +20,6 @@ const SNIFF: usize = 1 << 16;
 const TEMPLATE_DEPTH: usize = 8;
 const NEVER_TRACK_FILE: &str = "never-track.txt";
 const NEEDLES_FILE: &str = "private-needles.txt";
-const PUBLISHED_REFS: [&str; 2] = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main"];
 const SOURCE_SUFFIXES: [&str; 24] = [".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".rb", ".java", ".kt", ".c", ".h",
     ".cc", ".cpp", ".hpp", ".cs", ".swift", ".sh", ".html", ".css", ".vue", ".svelte"];
 const REGEX_SUFFIXES: [&str; 6] = [".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"];
@@ -48,10 +48,6 @@ const PRE_EXISTING: &str = " — ALREADY IN HEAD, so this commit is not the leak
 
 fn pre_existing(parents: usize) -> String {
     if parents < 2 { PRE_EXISTING.to_owned() } else { PRE_EXISTING.replacen("ALREADY IN HEAD", "ALREADY IN A PARENT OF THIS MERGE", 1) }
-}
-
-fn published(label: &str) -> String {
-    format!(" — the SAME blob is already at this path in {label}, so this commit publishes nothing new there and is NOT blocked")
 }
 
 pub fn fleet_global() -> PathBuf {
@@ -302,6 +298,18 @@ fn network_repository_identity(base: &Repo) -> BTreeSet<String> {
     identity
 }
 
+// The fixed patterns of the bulk shapes, each compiled once: they judge every staged blob, and compiling them for each one was
+// most of what a merge of many lanes cost at the commit.
+static SQL_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"--[^\n]*").expect("fixed pattern"));
+static SQL_FIRST_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*([A-Za-z_]+)").expect("fixed pattern"));
+static ROW_INSERT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^[ \t]*INSERT[ \t]+(?:IGNORE[ \t]+)?INTO\b").expect("fixed pattern"));
+static ROW_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r";[ \t]*(?:\r?\n|\z)").expect("fixed pattern"));
+static ROW_VALUES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bVALUES\b").expect("fixed pattern"));
+static ROW_GAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\)\s*,\s*\(").expect("fixed pattern"));
+static ROW_COPY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^[ \t]*COPY\b[^\n;]*\bFROM[ \t]+stdin\b[^\n]*\n").expect("fixed pattern"));
+static ROW_COPY_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\\\.[ \t]*$").expect("fixed pattern"));
+static SOURCE_ASSIGNS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[A-Za-z_$][\w$]*\s*(?:[=(]|:=)").expect("fixed pattern"));
+
 type Payload = (Vec<u8>, Option<Vec<u8>>);
 
 struct View<'a> {
@@ -309,10 +317,15 @@ struct View<'a> {
     parents: Vec<String>,
     entries: Vec<(String, String, String)>,
     trees: BTreeMap<String, BTreeMap<String, String>>,
+    /// Every staged blob by oid, and against each parent the patch of each path that commit adds to: read in one git each, so a
+    /// commit of many files starts no git for each one.
+    blobs: BTreeMap<String, Vec<u8>>,
+    patches: BTreeMap<String, git::Patches>,
 }
 
 impl<'a> View<'a> {
-    fn new(repo: &'a Repo, parents: &[String]) -> Result<View<'a>, String> {
+    /// `credit`: the commits whose files are published. A file staged as one of them holds it is left out, and counted.
+    fn new(repo: &'a Repo, parents: &[String], credit: &[(String, String)]) -> Result<(View<'a>, usize), String> {
         let o = repo.git(&["diff", "--cached", "--raw", "-z", "--no-abbrev", "--diff-filter=ACMRT"]);
         if !o.ok() {
             return Err(format!("git diff --cached failed: {}", o.err_text()));
@@ -330,11 +343,31 @@ impl<'a> View<'a> {
             entries.push(((*rel).to_owned(), meta[1].to_owned(), meta[3].to_owned()));
             i += step;
         }
-        let mut view = View { repo, parents: parents.to_vec(), entries, trees: BTreeMap::new() };
+        let mut view = View { repo, parents: parents.to_vec(), entries, trees: BTreeMap::new(), blobs: BTreeMap::new(), patches: BTreeMap::new() };
         for p in parents {
             view.tree(p)?;
         }
-        Ok(view)
+        let staged = view.entries.len();
+        for (r, _) in credit {
+            if view.entries.is_empty() {
+                break;
+            }
+            view.tree(r)?;
+            let held = &view.trees[r];
+            view.entries.retain(|(rel, _, oid)| held.get(rel) != Some(oid));
+        }
+        let skipped = staged - view.entries.len();
+        view.blobs = git::batch_blobs(repo, &view.entries.iter().map(|(_, _, o)| o.clone()).collect())?;
+        let own: Vec<&str> = view.entries.iter().filter(|(r, _, o)| view.blobs.contains_key(o) && !view.whole_in_a_parent(r, o)).map(|(r, _, _)| r.as_str()).collect();
+        let bases: Vec<&str> = if parents.len() < 2 { vec![""] } else { parents.iter().map(String::as_str).collect() };
+        let patches = bases.iter().map(|b| Ok(((*b).to_owned(), git::staged_patches(repo, b, &own)?))).collect::<Result<_, String>>()?;
+        view.patches = patches;
+        Ok((view, skipped))
+    }
+
+    /// A merge's file that a parent holds as it is staged: the merge adds no line to it.
+    fn whole_in_a_parent(&self, rel: &str, oid: &str) -> bool {
+        self.parents.len() > 1 && self.parents.iter().any(|p| self.trees.get(p).and_then(|t| t.get(rel)).is_some_and(|o| o == oid))
     }
 
     fn tree(&mut self, reference: &str) -> Result<&BTreeMap<String, String>, String> {
@@ -369,44 +402,24 @@ impl<'a> View<'a> {
         Ok(false)
     }
 
-    fn carried(&mut self, rel: &str, credit: &[(String, String)]) -> Result<Option<String>, String> {
-        let Some(staged) = self.oid(rel).map(str::to_owned) else { return Ok(None) };
-        for (r, label) in credit {
-            if self.tree(r)?.get(rel) == Some(&staged) {
-                return Ok(Some(label.clone()));
-            }
-        }
-        Ok(None)
-    }
-
     fn payload(&mut self, rel: &str) -> Result<Option<Payload>, String> {
         let Some(oid) = self.oid(rel).map(str::to_owned) else { return Ok(None) };
-        let Some(full) = git::blob(self.repo, &oid) else { return Ok(None) };
-        let added_for = |base: Option<&str>| -> Result<Option<Vec<u8>>, String> {
-            let mut args = vec!["--literal-pathspecs", "diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-renames",
-                "--src-prefix=a/", "--dst-prefix=b/"];
-            if let Some(b) = base {
-                args.push(b);
+        let Some(full) = self.blobs.get(&oid).cloned() else { return Ok(None) };
+        let added_for = |base: &str| -> Result<Option<Vec<u8>>, String> {
+            match self.patches.get(base).and_then(|of| of.get(rel)) {
+                Some(patch) => Ok(git::parse_added(patch)),
+                None => Ok(git::parse_added(&git::staged_patch(self.repo, base, &[rel])?)),
             }
-            args.extend(["--", rel]);
-            let o = self.repo.git(&args);
-            if !o.ok() {
-                return Err(format!("git diff --cached failed for 1 path(s): {}", o.err_text()));
-            }
-            Ok(git::parse_added(&o.out))
         };
         if self.parents.len() < 2 {
-            return Ok(Some((full, added_for(None)?)));
+            return Ok(Some((full, added_for("")?)));
         }
-        let parents = self.parents.clone();
-        for p in &parents {
-            if self.tree(p)?.get(rel) == Some(&oid) {
-                return Ok(Some((full, Some(Vec::new()))));
-            }
+        if self.whole_in_a_parent(rel, &oid) {
+            return Ok(Some((full, Some(Vec::new()))));
         }
         let mut per = Vec::new();
-        for p in &parents {
-            if let Some(lines) = added_for(Some(p))? {
+        for p in &self.parents {
+            if let Some(lines) = added_for(p)? {
                 per.push(if lines.is_empty() { Vec::new() } else { lines.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect() });
             }
         }
@@ -570,32 +583,24 @@ fn sql_source(rel: &str, blob: &[u8]) -> bool {
     if code.trim().is_empty() {
         return strings == 0;
     }
-    let comment = Regex::new(r"--[^\n]*").expect("fixed pattern");
-    let code = comment.replace_all(&code, "").into_owned();
-    let first_word = Regex::new(r"^\s*([A-Za-z_]+)").expect("fixed pattern");
+    let code = SQL_COMMENT.replace_all(&code, "").into_owned();
     for statement in code.split(';') {
-        if let Some(w) = first_word.captures(statement).and_then(|c| c.get(1)) {
+        if let Some(w) = SQL_FIRST_WORD.captures(statement).and_then(|c| c.get(1)) {
             if SQL_STATEMENTS.contains(&w.as_str().to_uppercase().as_str()) {
                 return false;
             }
         }
     }
-    Regex::new(r"\b[A-Za-z_$][\w$]*\s*(?:[=(]|:=)").expect("fixed pattern").is_match(&code)
+    SOURCE_ASSIGNS.is_match(&code)
 }
 
 fn data_rows(blob: &[u8]) -> (usize, usize) {
     let text = String::from_utf8_lossy(&blob[..blob.len().min(BULK_CEILING)]).into_owned();
-    let insert = Regex::new(r"(?im)^[ \t]*INSERT[ \t]+(?:IGNORE[ \t]+)?INTO\b").expect("fixed pattern");
-    let end_re = Regex::new(r";[ \t]*(?:\r?\n|\z)").expect("fixed pattern");
-    let values = Regex::new(r"(?i)\bVALUES\b").expect("fixed pattern");
-    let gap = Regex::new(r"\)\s*,\s*\(").expect("fixed pattern");
-    let copy = Regex::new(r"(?im)^[ \t]*COPY\b[^\n;]*\bFROM[ \t]+stdin\b[^\n]*\n").expect("fixed pattern");
-    let copy_end = Regex::new(r"(?m)^\\\.[ \t]*$").expect("fixed pattern");
     let (mut rows, mut size, mut at) = (0usize, 0usize, 0usize);
-    while let Some(start) = insert.find_at(&text, at) {
-        at = end_re.find_at(&text, start.end()).map_or(text.len(), |e| e.end());
-        if let Some(v) = values.find_at(&text[..at], start.end()) {
-            rows += 1 + gap.find_iter(&text[v.end()..at]).count();
+    while let Some(start) = ROW_INSERT.find_at(&text, at) {
+        at = ROW_END.find_at(&text, start.end()).map_or(text.len(), |e| e.end());
+        if let Some(v) = ROW_VALUES.find_at(&text[..at], start.end()) {
+            rows += 1 + ROW_GAP.find_iter(&text[v.end()..at]).count();
             size += at - start.start();
         }
         if at <= start.start() {
@@ -603,8 +608,8 @@ fn data_rows(blob: &[u8]) -> (usize, usize) {
         }
     }
     at = 0;
-    while let Some(start) = copy.find_at(&text, at) {
-        let end = copy_end.find_at(&text, start.end());
+    while let Some(start) = ROW_COPY.find_at(&text, at) {
+        let end = ROW_COPY_END.find_at(&text, start.end());
         at = end.map_or(text.len(), |e| e.end());
         let stop = end.map_or(at, |e| e.start());
         rows += text[start.end()..stop].matches('\n').count();
@@ -770,29 +775,6 @@ fn done_err(why: Option<String>) -> String {
     why.unwrap_or_default().chars().take(120).collect()
 }
 
-fn published_trunk(repo: &Repo) -> Option<(String, String)> {
-    for r in PUBLISHED_REFS {
-        let o = repo.git(&["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")]);
-        let t = o.text().trim().to_owned();
-        if o.ok() && !t.is_empty() {
-            return Some((r["refs/remotes/".len()..].to_owned(), t));
-        }
-    }
-    None
-}
-
-fn bulk_credit(repo: &Repo, parents: &[String]) -> Vec<(String, String)> {
-    let Some((label, oid)) = published_trunk(repo) else { return Vec::new() };
-    let mut credit = Vec::new();
-    for r in parents.iter().skip(1) {
-        if *r != oid && repo.git(&["merge-base", "--is-ancestor", r, &oid]).ok() {
-            credit.push((r.clone(), format!("parent {}, which {label} contains", &r[..r.len().min(12)])));
-        }
-    }
-    credit.push((oid, label));
-    credit
-}
-
 fn parent_blob(repo: &Repo, r: &str, rel: &str) -> Option<Vec<u8>> {
     git::blob(repo, &format!("{r}:{rel}"))
 }
@@ -838,9 +820,7 @@ fn size_finding(rel: &str, size: usize) -> String {
 
 type BulkFindings = (Vec<String>, Vec<String>, BTreeSet<Vec<u8>>);
 
-#[allow(clippy::too_many_arguments)]
-fn bulk_findings(repo: &Repo, view: &mut View<'_>, rel: &str, full: &[u8], added: &[u8], new_path: bool, notes: &mut Vec<String>,
-    parents: &[String], credit: &[(String, String)]) -> Result<BulkFindings, String> {
+fn bulk_findings(repo: &Repo, rel: &str, full: &[u8], added: &[u8], new_path: bool, notes: &mut Vec<String>, parents: &[String]) -> Result<BulkFindings, String> {
     let mut hits: Vec<(bool, String)> = Vec::new();
     if full.len() > BULK_CEILING {
         hits.push((new_path || !already_over(repo, parents, rel), size_finding(rel, full.len())));
@@ -852,9 +832,6 @@ fn bulk_findings(repo: &Repo, view: &mut View<'_>, rel: &str, full: &[u8], added
     let addrs: BTreeSet<Vec<u8>> = addresses_in(added).into_iter().filter(|a| !reserved_address(a)).collect();
     if hits.is_empty() && addrs.is_empty() {
         return Ok((Vec::new(), Vec::new(), BTreeSet::new()));
-    }
-    if let Some(label) = view.carried(rel, credit)? {
-        return Ok((Vec::new(), hits.into_iter().map(|(_, t)| t + &published(&label)).collect(), BTreeSet::new()));
     }
     let declared = bulk_declaration(repo, rel, notes);
     if declared == Some("ok") {
@@ -927,9 +904,13 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
             parents.len(), parents.iter().map(|p| &p[..p.len().min(12)]).collect::<Vec<_>>().join(", "), &parents[0][..parents[0].len().min(12)]));
     }
     let bulk_base: Vec<String> = parents.iter().take(1).cloned().collect();
-    let credit = bulk_credit(repo, &parents);
+    let credit = git::trunk_credit(repo, &parents);
     let pre = pre_existing(parents.len());
-    let mut view = View::new(repo, &parents)?;
+    let (mut view, skipped) = View::new(repo, &parents, &credit)?;
+    if skipped > 0 {
+        let held: Vec<&str> = credit.iter().map(|(_, label)| label.as_str()).collect();
+        notes.push(format!("note: {skipped} staged file(s) not read: the SAME blob is already at the same path in {}, so this commit publishes nothing new there", held.join(" or ")));
+    }
     let rels: Vec<String> = view.entries.iter().map(|(r, _, _)| r.clone()).collect();
     for rel in &rels {
         let new_path = !view.in_parents(&parents, rel)?;
@@ -963,7 +944,7 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
         };
         let bulk_new = if bulk_base == parents { new_path } else { !view.in_parents(&bulk_base, rel)? };
         let added_bytes: &[u8] = added.as_deref().unwrap_or(&full);
-        let (bulk_v, bulk_n, addrs) = bulk_findings(repo, &mut view, rel, &full, added_bytes, bulk_new, &mut notes, &bulk_base, &credit)?;
+        let (bulk_v, bulk_n, addrs) = bulk_findings(repo, rel, &full, added_bytes, bulk_new, &mut notes, &bulk_base)?;
         if !bulk_v.is_empty() {
             offending(rel, &mut paths);
         }

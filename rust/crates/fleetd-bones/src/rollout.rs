@@ -36,7 +36,7 @@ pub type Lands = Arc<dyn Fn() -> Vec<(f64, String)> + Send + Sync>;
 /// (e.g. `CalledProcessError`).
 pub type Show = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
-/// The settings the tick and the projection read, checked at start.
+/// The settings the tick and the projection read, as they stand at each look and each question.
 #[derive(Clone, Debug)]
 pub struct Knobs {
     pub look_s: f64,
@@ -113,19 +113,25 @@ fn tick(lands: &Lands, show: &Show, knobs: &Knobs, counted: &mut (BTreeMap<Strin
 struct Tick {
     lands: Lands,
     show: Show,
-    knobs: Arc<Knobs>,
+    /// The values `counted` was counted under: a changed list counts every held commit again.
+    old_values: BTreeSet<String>,
     counted: (BTreeMap<String, usize>, VecDeque<String>),
 }
 
 impl Body for Tick {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = ctx.now.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        let events = tick(&self.lands, &self.show, &self.knobs, &mut self.counted, now);
+        let knobs = Knobs::of(&ctx.settings());
+        if self.old_values != knobs.old_values {
+            self.old_values.clone_from(&knobs.old_values);
+            self.counted = Default::default();
+        }
+        let events = tick(&self.lands, &self.show, &knobs, &mut self.counted, now);
         let moved = !events.is_empty();
         for (at, key, data) in events {
             ctx.emit_at(EVENT, &key, data, instant(at));
         }
-        ctx.wake_in(fleetd_infra::time::safe_duration_secs(self.knobs.look_s.max(1.0)));
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs(knobs.look_s.max(1.0)));
         if moved {
             Outcome::Changed
         } else {
@@ -137,7 +143,7 @@ impl Body for Tick {
 /// `fleet q rollout`: the projection folding `routes.counted`.
 struct Projection {
     state: Arc<Mutex<RolloutState>>,
-    knobs: Arc<Knobs>,
+    live: crate::settings::Live,
 }
 
 impl Body for Projection {
@@ -166,14 +172,14 @@ impl Body for Projection {
     fn query(&self, args: &[String]) -> Option<Vec<String>> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = crate::kernel::secs(crate::clock::now_system_time());
-        Some(state.query_args(args, now, self.knobs.window_s, &self.knobs.config()))
+        let knobs = Knobs::of(&self.live.now());
+        Some(state.query_args(args, now, knobs.window_s, &knobs.config()))
     }
 }
 
 /// Mount `timer:kernel:tick:routes` and `fleet q rollout`: `lands` is the
 /// lands fold's read, `show(sha)` reads `routes.json` at `sha`.
 pub fn mount(bones: &Bones, lands: Lands, show: Show) -> Result<(), String> {
-    let knobs = Arc::new(Knobs::of(bones.settings()));
     let state = Arc::new(Mutex::new(RolloutState::default()));
     bones.project(
         PROJECTION,
@@ -183,7 +189,7 @@ pub fn mount(bones: &Bones, lands: Lands, show: Show) -> Result<(), String> {
             due_in: None,
             at_start: false,
             doc: "old-generation routes in routes.json on main, by land, and their change over the window [--json]".into(),
-            body: Box::new(Projection { state, knobs: Arc::clone(&knobs) }),
+            body: Box::new(Projection { state, live: bones.live() }),
         },
     )?;
     bones.mount(
@@ -193,7 +199,7 @@ pub fn mount(bones: &Bones, lands: Lands, show: Show) -> Result<(), String> {
             due_in: None,
             at_start: true,
             doc: "old-generation routes on main's newest land and the land bones.pulse.routes_window_min before it, once per commit".into(),
-            body: Box::new(Tick { lands, show, knobs, counted: (BTreeMap::new(), VecDeque::new()) }),
+            body: Box::new(Tick { lands, show, old_values: BTreeSet::new(), counted: (BTreeMap::new(), VecDeque::new()) }),
         },
     )
 }

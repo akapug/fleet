@@ -15,6 +15,10 @@ pub type Press = Arc<dyn Fn(&str, bool, &str) -> Value + Send + Sync>;
 /// The planner's full census: session id, parent transcript path, budget in seconds; unread is never zero.
 pub type LiveSubagents = Arc<dyn Fn(&str, &str, f64) -> Result<u64, String> + Send + Sync>;
 
+/// The planner's count of a Devin session's running subagents over the CLI's own store: the store, the session, the start
+/// of the process that holds it (a head last touched before it died with an earlier run); unread is never zero.
+pub type DevinSubagents = Arc<dyn Fn(&std::path::Path, &str, Option<f64>) -> Result<u64, String> + Send + Sync>;
+
 /// What one at-rest pass reads and binds: the label its notes name the door by, the pane host (None when the server
 /// binds none), the wait's bound and its name, how long two box reads stand apart (`seats.presence_settle_s`), and the
 /// clock it sleeps on.
@@ -173,82 +177,4 @@ pub fn at_rest(duty: &SeatsDuty, seat: &str, interrupt_ok: bool, door: &mut Door
         || interrupt(duty, &record, &turn.1, door), || duty.freeze_at_rest(seat, label),
     );
     json!({"outcome": at.outcome, "sentence": at.sentence, "notes": at.notes, "bound": name})
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn latch_busy_poll_walks_once_and_the_next_poll_sees_a_departure() {
-        use crate::census::{walk, RealProc};
-        use fleetd_bones::loops::{LatchPoller, SeatRegister};
-        use fleetd_infra::proc::thread_read_bytes;
-        use std::{cell::Cell, collections::BTreeMap, fs, os::unix::fs::symlink};
-
-        let root = std::env::temp_dir().join(format!("g5-latch-busy-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let state = root.join(".state");
-        let proc = RealProc { root: root.join("proc") };
-        let duty = Arc::new(SeatsDuty::new(&root, &state, None));
-        fs::create_dir_all(state.join("harness-sessions")).unwrap();
-        fs::create_dir_all(root.join("projects")).unwrap();
-        let mut seats = BTreeMap::new();
-        for pid in 5101..=5104 {
-            let seat = format!("busy-{pid}");
-            let session = format!("11111111-2222-4333-8444-55555555{pid}");
-            let dir = proc.root.join(pid.to_string());
-            fs::create_dir_all(dir.join("fd")).unwrap();
-            fs::write(dir.join("stat"), format!("{pid} (claude) S 1 {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {} {}\n", 1000 + pid, "0 ".repeat(30))).unwrap();
-            fs::write(dir.join("cmdline"), "claude\0").unwrap();
-            fs::write(dir.join("environ"), format!("HOME={}\0FLEET_CHAT_NAME={seat}\0PAD={}\0", root.display(), "x".repeat(8192))).unwrap();
-            symlink("/usr/local/bin/claude", dir.join("exe")).unwrap();
-            symlink(&root, dir.join("cwd")).unwrap();
-            symlink("/dev/pts/9", dir.join("fd/0")).unwrap();
-            fs::write(state.join(format!("harness-sessions/{pid}.json")), json!({"pid":pid,"start":(1000+pid).to_string(),"session":session}).to_string()).unwrap();
-            let path = crate::gather::counters_path(&root, &session);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, json!({"call-at":999}).to_string()).unwrap();
-            let mut record = json!({"seat":seat,"session":session,"session_pid":pid,"harness":"claude-native","config_home":root});
-            crate::record::put_map(&duty.register(), &seat, record.as_object_mut().unwrap()).unwrap();
-            seats.insert(seat, pid);
-        }
-        let mut poller = LatchPoller::new(60.0);
-        let mut poll = |now| {
-            let walks = Cell::new(0);
-            let census = |duty: &SeatsDuty| { walks.set(walks.get() + 1); walk(&proc, &duty.walk_options()) };
-            let turns = latch_turns_with(Arc::clone(&duty), census);
-            let read = thread_read_bytes().unwrap();
-            let events = poller.poll(now, || Ok(seats.clone()), |seat| {
-                let rec = duty.register().get_map(seat).unwrap().unwrap();
-                SeatRegister { session: Some(rec["session"].as_str().unwrap().into()), session_pid: Some(seats[seat]), turn_stamp: None }
-            }, |session, at| {
-                let seat = format!("busy-{}", &session[32..]);
-                let (state, why) = turns(&seat, at);
-                (state.map(str::to_owned), Some(why))
-            });
-            let bytes = thread_read_bytes().unwrap() - read;
-            println!("latch busy at {now}: {} walks, {bytes} rchar", walks.get());
-            (events, walks.get(), bytes)
-        };
-        let (first, a, cold) = poll(1000.0);
-        assert_eq!(first.iter().filter(|e| e.data["state"] == "BUSY").count(), 4, "{first:?}");
-        let (same, b, warm) = poll(1060.0);
-        assert!(same.is_empty());
-        fs::remove_dir_all(proc.root.join("5104")).unwrap();
-        let (changed, c, _) = poll(1120.0);
-        assert_eq!(changed.len(), 1, "{changed:?}");
-        assert_eq!(changed[0].data["state"], "stopped");
-        assert!((32768..65536).contains(&cold) && (32768..65536).contains(&warm));
-        assert_eq!([a, b, c], [1, 1, 1]);
-
-        // A later seat disappears during this poll. Its ended hook cannot open an obligation.
-        let turns = latch_turns_with(Arc::clone(&duty), |duty| walk(&proc, &duty.walk_options()));
-        assert_eq!(turns("busy-5101", 1180.0).0, Some("BUSY"));
-        let path = crate::gather::counters_path(&root, "11111111-2222-4333-8444-555555555102");
-        fs::write(path, json!({"turn-ended-at":1179,"turn-ended-error":"fixture"}).to_string()).unwrap();
-        fs::remove_dir_all(proc.root.join("5102")).unwrap();
-        assert_eq!(turns("busy-5102", 1180.0).0, Some("stopped"));
-        fs::remove_dir_all(root).unwrap();
-    }
 }

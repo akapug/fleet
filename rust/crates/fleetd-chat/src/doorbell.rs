@@ -27,7 +27,6 @@ pub const HOUR_S: f64 = 3600.0;
 pub const FIRST_LINE_CHARS: usize = 160;
 pub const NAME_CHARS: usize = 80;
 pub const FULL_TEXT_ID: &str = "fleet store get hook:doorbell";
-pub const AT_ONCE: [&str; 3] = ["owner", "direct", "pointed"];
 const UNCOUNTED: [&str; 5] = ["owner", "direct", "pointed", "catch-up", "hook-missed"];
 const BREAK: &str = " \u{23ce} ";
 const EVENT_KEYS: [&str; 6] = ["key", "room", "at", "kind", "owner", "id"];
@@ -57,9 +56,6 @@ pub struct DoorbellState {
     pub fyi_rung: BTreeMap<String, f64>,
 }
 
-fn knob_usize(settings: &Settings, name: &str) -> usize { settings.usize(&format!("beacon_doorbell.{name}")) }
-fn knob_f64(settings: &Settings, name: &str) -> f64 { settings.number(&format!("beacon_doorbell.{name}")) }
-fn knob_flag(settings: &Settings, name: &str) -> bool { settings.flag(&format!("beacon_doorbell.{name}")) }
 fn mstr<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a str> { m.get(k).and_then(Value::as_str) }
 fn mstr_or<'a>(m: &'a Map<String, Value>, k: &str, d: &'a str) -> &'a str { mstr(m, k).unwrap_or(d) }
 fn mu64(m: &Map<String, Value>, k: &str) -> Option<u64> { m.get(k).and_then(Value::as_u64) }
@@ -220,7 +216,7 @@ fn join_body(text: &str) -> String {
 fn body_cut(settings: &Settings, text: &str, rid: Option<&str>) -> (String, bool) {
     let joined = join_body(text);
     let chars: Vec<char> = joined.chars().collect();
-    let cap = knob_usize(settings, "lead_chars");
+    let cap = settings.usize("beacon_doorbell.lead_chars");
     if chars.len() <= cap { return (joined, true); }
     let rid = launder(rid.unwrap_or(""));
     let pull = if pull_id_ok(&rid) { format!(": {}", whole_command(&rid)) } else { String::new() };
@@ -282,7 +278,7 @@ pub fn record(settings: &Settings, st: &mut DoorbellState, ev: &WakeEvent, seat:
     else if kind == "addressed" && pointed(settings, row, names) { entry.insert("pointed".into(), json!(true)); }
     if hold_row(settings, row, names) { entry.insert("hold".into(), json!(true)); }
     st.unrung.push(entry);
-    trim_front(&mut st.unrung, knob_usize(settings, "keep"));
+    trim_front(&mut st.unrung, settings.usize("beacon_doorbell.keep"));
     true
 }
 
@@ -325,13 +321,18 @@ fn acked_keys(store: &ChatStore, entries: &[&Map<String, Value>], seat: &str) ->
     for &e in entries {
         if let (Some(room), Some(_)) = (mstr(e, "room"), mstr(e, "id")) { by_room.entry(room.to_string()).or_default().push(e); }
     }
+    let seat_canon = crate::names::canonical(seat);
     let mut out = BTreeSet::new();
     for (room, group) in by_room {
-        let mut ids = delivery::recorded(store, &room, seat, &delivery::SessionKey::Every);
-        ids.extend(ack_ids_since(store, &room, &group, seat));
+        let (ack_map, _) = crate::pending::ack_map_shared(store, &room);
+        let in_room = ack_ids_since(store, &room, &group, seat);
         for e in group {
             if let (Some(id), Some(key)) = (mstr(e, "id"), mstr(e, "key")) {
-                if ids.contains(id) { out.insert(key.to_string()); }
+                let acked = in_room.contains(id)
+                    || seat_canon
+                        .as_deref()
+                        .is_some_and(|c| ack_map.get(id).is_some_and(|s| s.contains_str(c)));
+                if acked { out.insert(key.to_string()); }
             }
         }
     }
@@ -475,7 +476,7 @@ pub fn forget_read(store: &ChatStore, settings: &Settings, st: &mut DoorbellStat
                 "key": e.get("key").cloned().unwrap_or(Value::Null), "orphaned": "no live room on this host",
             })));
         }
-        trim_front(&mut st.orphaned, knob_usize(settings, "keep"));
+        trim_front(&mut st.orphaned, settings.usize("beacon_doorbell.keep"));
     }
     if st.unrung.is_empty() { st.since = None; }
     !moved.is_empty()
@@ -518,7 +519,7 @@ fn held_at(st: &DoorbellState, e: &Map<String, Value>, now: f64) -> f64 { num_va
 fn urgent_reason(settings: &Settings, w: &[&Map<String, Value>]) -> Option<&'static str> {
     if w.iter().any(|e| truthy(e.get("owner"))) { Some("owner") }
     else if w.iter().any(|e| mstr(e, "kind") == Some("direct")) { Some("direct") }
-    else if knob_flag(settings, "pointed_rings_now") && w.iter().any(|e| truthy(e.get("pointed"))) { Some("pointed") }
+    else if settings.flag("beacon_doorbell.pointed_rings_now") && w.iter().any(|e| truthy(e.get("pointed"))) { Some("pointed") }
     else { None }
 }
 
@@ -529,30 +530,30 @@ pub fn at_once(settings: &Settings, st: &DoorbellState) -> bool { urgent_reason(
 pub fn due(settings: &Settings, st: &DoorbellState, now: f64, catch_up: bool, busy: bool) -> Option<&'static str> {
     let w = waking(&st.unrung);
     if busy {
-        let window = knob_f64(settings, "busy_hook_s");
+        let window = settings.number("beacon_doorbell.busy_hook_s");
         return w.iter().any(|e| now - held_at(st, e, now) >= window).then_some("hook-missed");
     }
     if let Some(why) = urgent_reason(settings, &w) { return Some(why); }
     if catch_up && w.iter().any(|e| !young(settings, st, e, now)) { return Some("catch-up"); }
-    if recent(&st.rings, now).len() >= knob_usize(settings, "rings_per_h") { return None; }
-    if !w.is_empty() { return (now - debounce_since(settings, st, now)? >= knob_f64(settings, "debounce_s")).then_some("debounce"); }
-    if !unshown(&st.owed).is_empty() { return (now - st.last? >= knob_f64(settings, "backstop_s")).then_some("backstop"); }
+    if recent(&st.rings, now).len() >= settings.usize("beacon_doorbell.rings_per_h") { return None; }
+    if !w.is_empty() { return (now - debounce_since(settings, st, now)? >= settings.number("beacon_doorbell.debounce_s")).then_some("debounce"); }
+    if !unshown(&st.owed).is_empty() { return (now - st.last? >= settings.number("beacon_doorbell.backstop_s")).then_some("backstop"); }
     None
 }
 
 /// When `due` can next change with no new row (`doorbell.next_check`).
 pub fn next_check(settings: &Settings, st: &DoorbellState, now: f64, busy: bool) -> Option<f64> {
     let w = waking(&st.unrung);
-    if busy { return Some(w.iter().map(|e| held_at(st, e, now)).reduce(f64::min)? + knob_f64(settings, "busy_hook_s")); }
+    if busy { return Some(w.iter().map(|e| held_at(st, e, now)).reduce(f64::min)? + settings.number("beacon_doorbell.busy_hook_s")); }
     if urgent_reason(settings, &w).is_some() { return Some(now); }
     let mut at = if !w.is_empty() {
-        debounce_since(settings, st, now).unwrap_or(now) + knob_f64(settings, "debounce_s")
+        debounce_since(settings, st, now).unwrap_or(now) + settings.number("beacon_doorbell.debounce_s")
     } else if !unshown(&st.owed).is_empty() {
-        st.last? + knob_f64(settings, "backstop_s")
+        st.last? + settings.number("beacon_doorbell.backstop_s")
     } else { return None };
     let mut rec = recent(&st.rings, now);
     rec.sort_by(|a, b| a.total_cmp(b));
-    let cap = knob_usize(settings, "rings_per_h");
+    let cap = settings.usize("beacon_doorbell.rings_per_h");
     if cap > 0 && rec.len() >= cap { at = at.max(rec[rec.len() - cap] + HOUR_S); }
     Some(at)
 }
@@ -614,7 +615,7 @@ fn room_pulls(store: &ChatStore, settings: &Settings, unread: &[&Map<String, Val
     for e in unread { by_room.entry(mstr_or(e, "room", "").to_string()).or_default().push(*e); }
     let mut order: Vec<String> = by_room.keys().cloned().collect();
     order.sort_by(|a, b| (!a.starts_with(DM_PREFIX)).cmp(&(!b.starts_with(DM_PREFIX))).then_with(|| by_room[b].len().cmp(&by_room[a].len())).then_with(|| a.cmp(b)));
-    let shown = knob_usize(settings, "pull_rooms");
+    let shown = settings.usize("beacon_doorbell.pull_rooms");
     let mut out: Vec<String> = order.iter().take(shown).map(|room| {
         let group = &by_room[room];
         let where_ = if room.starts_with(DM_PREFIX) { format!("--dm --seat {seat}") } else { format!("--room {room}") };
@@ -636,7 +637,7 @@ fn pulls(store: &ChatStore, settings: &Settings, unread: &[&Map<String, Value>],
         is_l2.cmp(&is_l1).then_with(|| mstr_or(e2, "ts", "").cmp(mstr_or(e1, "ts", ""))).then_with(|| i2.cmp(i1))
     });
     let named: Vec<usize> = asked.iter().enumerate().filter(|(_, (_, e))| mstr(e, "id").is_some_and(pull_id_ok))
-        .take(knob_usize(settings, "pull_ids")).map(|(pos, _)| pos).collect();
+        .take(settings.usize("beacon_doorbell.pull_ids")).map(|(pos, _)| pos).collect();
     let named_set: BTreeSet<usize> = named.iter().copied().collect();
     let rest: Vec<&Map<String, Value>> = asked.iter().enumerate().filter(|(pos, _)| !named_set.contains(pos)).map(|(_, (_, e))| *e).collect();
     let mut out = if !named.is_empty() {
@@ -676,7 +677,7 @@ pub fn offer(store: &ChatStore, settings: &Settings, st: &mut DoorbellState, sea
     let mut rec = obj(json!({"keys": unrung_keys, "why": why}));
     if let (Some(sess), Some((is_u, idx))) = (session.filter(|s| !s.is_empty()), pick_lead_index(st)) {
         let first = entry_at_idx(st, is_u, idx);
-        if truthy(first.get("whole")) && mstr_or(first, "lead", "").encode_utf16().count() <= knob_usize(settings, "event_whole_chars") {
+        if truthy(first.get("whole")) && mstr_or(first, "lead", "").encode_utf16().count() <= settings.usize("beacon_doorbell.event_whole_chars") {
             rec.insert("shown".into(), json!({
                 "room": first.get("room").cloned().unwrap_or(Value::Null),
                 "id": first.get("id").cloned().unwrap_or(Value::Null), "session": sess,
@@ -685,7 +686,7 @@ pub fn offer(store: &ChatStore, settings: &Settings, st: &mut DoorbellState, sea
     }
     st.offers.retain(|(k, _)| k != &rid);
     st.offers.push((rid.clone(), rec));
-    trim_front(&mut st.offers, knob_usize(settings, "offers_kept"));
+    trim_front(&mut st.offers, settings.usize("beacon_doorbell.offers_kept"));
     (rid, line)
 }
 
@@ -722,7 +723,7 @@ pub fn rung(settings: &Settings, st: &mut DoorbellState, rid: &str, now: f64) ->
     }
     let (moved, remaining): (Vec<_>, Vec<_>) = st.unrung.drain(..).partition(|e| mstr(e, "key").is_some_and(|k| keys.contains(k)));
     st.owed.extend(moved);
-    trim_front(&mut st.owed, knob_usize(settings, "keep"));
+    trim_front(&mut st.owed, settings.usize("beacon_doorbell.keep"));
     st.unrung = remaining;
     if st.unrung.is_empty() { st.since = None; }
     true
@@ -781,10 +782,4 @@ pub fn redact_room(
             }
         }
     }
-}
-
-/// Summary stats for a seat's doorbell state (`wake.stats_of`).
-pub fn stats_of(store: &ChatStore, seat: &str) -> Result<Value> {
-    let st = load(store, seat)?;
-    Ok(json!({"unrung": st.unrung.len(), "owed": st.owed.len(), "offers": st.offers.len(), "last": st.last}))
 }

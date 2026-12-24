@@ -114,6 +114,45 @@ pub fn sample(input: &SampleInput<'_>) -> Value {
     Value::Object(out)
 }
 
+/// A sampled seat's helpers: the count its `source` word names ("turn T + S subagents"), else its running total.
+pub fn helpers_of(entry: &Value) -> Option<i64> {
+    let said = entry.get(5).and_then(Value::as_str)
+        .and_then(|src| src.split_once('+')?.1.split_whitespace().next()?.parse::<i64>().ok());
+    said.or_else(|| entry.get(3).and_then(Value::as_i64)).map(|n| n.max(0))
+}
+
+/// One seat's use of its width over the samples that counted it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HelperUse {
+    pub samples: u64,
+    pub helpers: i64,
+    pub width: i64,
+    pub at_none: u64,
+    pub at_width: u64,
+}
+
+/// Each seat's helpers against its width in the ledger's rows from `since` on: the ONE per-seat reading of how full a seat
+/// kept its lanes. A row that does not parse, and a seat a row could not count, count nothing.
+pub fn helper_use(ledger: &str, since: f64) -> BTreeMap<String, HelperUse> {
+    let mut out: BTreeMap<String, HelperUse> = BTreeMap::new();
+    for row in ledger.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        if row["at"].as_f64().is_none_or(|at| at < since) {
+            continue;
+        }
+        for entry in row["seats"].as_array().into_iter().flatten() {
+            let (Some(seat), Some(helpers), Some(lanes)) = (entry[0].as_str(), helpers_of(entry), entry[4].as_i64()) else { continue };
+            let width = (lanes - 1).max(0); // its own lane is not a helper's
+            let u = out.entry(seat.to_owned()).or_default();
+            u.samples += 1;
+            u.helpers += helpers;
+            u.width += width;
+            u.at_none += u64::from(helpers == 0);
+            u.at_width += u64::from(width > 0 && helpers >= width);
+        }
+    }
+    out
+}
+
 fn round1(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
 fn round3(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
 

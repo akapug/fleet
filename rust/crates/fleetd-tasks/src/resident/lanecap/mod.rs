@@ -1,4 +1,4 @@
-//!   tick `lane-capacity`  every `bones.lanecap.sample_s`: the resident's free-slots memos (fresh counts lanes, a stale one
+//!   tick `lane-capacity`  every `bones.lanecap.sample_s`: each seat's places (`SeatPlaces`, the planner's memo reader; fresh counts lanes, a stale one
 //!   is UNKNOWN, a gone one is left out), each seat's family from duty 2's register, the capacity
 //!   modes, the seat verdicts (the turn bit) and the plan controller's measured share, as one row
 //!   appended to `<global>/.state/lane-capacity.jsonl` (the ring trims past
@@ -8,9 +8,13 @@
 //! and the memo adapter that feeds it. An input that does not read FAILS the pass (nothing is appended), never a row of
 //! zeros: a ledger row of empty counts would read as "no lanes run" and is worse than no row.
 
+use super::offer::{self, Rules, RowMap, Stance};
 use super::{safe_duration, values_arc};
+use crate::custodyserve::ordered_refs;
+use crate::record::rank_key;
+use crate::settings::Settings;
 use fleetd_bones::clock::{Body, Ctx, Mount, Outcome};
-use fleetd_bones::lane_passes::{idle_families, lanecap_offer_text, offer_sig, LaneCapOffer};
+use fleetd_bones::lane_passes::{idle_families, lanecap_offer_text, lanecap_standing_text, offer_sig, LaneCapOffer};
 use fleetd_bones::lanecap_sample::{record, sample, SampleInput, SampleSeat, LEDGER};
 use fleetd_bones::Bones;
 use serde_json::{Map, Value};
@@ -19,13 +23,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub const TICK: &str = "timer:kernel:tick:lane-capacity";
-pub const MEMO_PREFIX: &str = "stopguard-slots-";
 const IDLE_WINDOW_S_KEY: &str = "bones.lanecap.idle_window_s";
 const IDLE_SHARE_KEY: &str = "bones.lanecap.idle_share";
 const OFFER_ESCALATE_S_KEY: &str = "bones.lanecap.offer_escalate_s";
 const ALERT_REPEAT_S_KEY: &str = "bones.lanecap.alert_repeat_s";
 const HEADROOM_RAISE_SHARE_KEY: &str = "planpace.headroom_raise_share";
 const INCIDENTS_LEAD_KEY: &str = "incidents.lead_seat";
+const STANDING_WORK_KEY: &str = "bones.lanecap.standing_work";
+/// A family drawing at these capacity modes is offered rows, never standing work.
+const STANDING_SKIP_MODES: [&str; 2] = ["SIP", "EMPTY"];
 const DEFAULT_IDLE_WINDOW_S: f64 = 900.0;
 const DEFAULT_IDLE_SHARE: f64 = 0.5;
 const DEFAULT_OFFER_ESCALATE_S: f64 = 1800.0;
@@ -52,13 +58,37 @@ struct IdleAlertState {
     told: BTreeMap<String, f64>,
     offers: BTreeMap<(String, String, String), OfferEntry>,
     meta_told: BTreeSet<String>,
+    /// The seats told to finish first this turn (`finish_first`): no row is offered to them.
+    finishing: BTreeSet<String>,
+    /// The seats told their standing work in this idle spell.
+    standing_said: BTreeSet<String>,
+    /// Each seat's recorded role, as the last tick read the register.
+    roles: BTreeMap<String, String>,
+    /// Seat records directory (`<global>/fleetd-front/seats`) queried via `offer::seat_held_out_why` for queued fresh starts.
+    records_dir: Option<PathBuf>,
 }
 
-/// One registered seat as the sample reads it, from duty 2: its state verdict (the turn bit) and its record's family.
+/// One registered seat as the sample reads it, from duty 2: its state verdict (the turn bit) and its record's family
+/// and role.
 pub struct SeatFacts {
     pub verdict: Result<String, String>,
     pub family: Option<String>,
+    pub role: Option<String>,
 }
+/// One seat's places as the sample counts them (fleetd-planner `reading::lane_places`).
+pub struct SeatPlaces {
+    pub project: String,
+    /// The places its helpers take; a helper that only waits takes none.
+    pub taken: i64,
+    pub effective: i64,
+    /// When its memo was written.
+    pub at: f64,
+    /// Told to finish first: no row is offered to it.
+    pub finishing: bool,
+}
+/// Every asked seat's places in one tick; a seat with no memo that reads is absent (left out of the row), and Err
+/// fails the pass without appending (e.g. unread planner settings).
+pub type Places = Arc<dyn Fn(&[String]) -> Result<BTreeMap<String, SeatPlaces>, String> + Send + Sync>;
 /// Every registered seat's facts; Err: the register did not read.
 pub type Seats = Arc<dyn Fn() -> Result<BTreeMap<String, SeatFacts>, String> + Send + Sync>;
 /// The capacity modes' rows in their own order, `(key, mode, lanes)`; Err: the modes did not read.
@@ -67,18 +97,16 @@ pub type Modes = Arc<dyn Fn(f64) -> Result<Vec<(String, String, Option<i64>)>, S
 pub type Pace = Arc<dyn Fn() -> BTreeMap<String, f64> + Send + Sync>;
 
 const FAMILY_MEMO_S: f64 = 600.0;
-const MEMO_RACY_S: f64 = 2.0;
-type MemoStamp = (u64, u64, u64, u32, i128, i128);
-type MemoRow = (String, i64, i64, f64);
 
 struct Tick {
     global: PathBuf,
     seats: Seats,
+    places: Places,
     modes: Modes,
     pace: Pace,
     labels: Mutex<BTreeMap<String, (String, f64)>>,
-    memos: BTreeMap<String, (MemoStamp, Option<MemoRow>)>,
     unclaimed: UnclaimedCache,
+    ask_pattern: offer::AskPattern,
     idle: IdleAlertState,
     deliver: DeliverFn,
 }
@@ -87,30 +115,34 @@ fn num(v: &Value, fallback: f64) -> f64 { v.as_f64().unwrap_or(fallback) }
 
 fn dm_deliver(global: PathBuf) -> DeliverFn {
     Arc::new(move |seat: &str, text: &str, key: &str| {
-        let state_root = global.join("fleetd-front");
-        let chat_dir = state_root.join("chat");
-        if !chat_dir.is_dir() {
+        let store = fleetd_chat::store::resolve_chat_store(&global, None);
+        if !store.chat_dir.is_dir() {
             return Ok(());
         }
-        let store = fleetd_chat::store::ChatStore::new(&chat_dir, &state_root)
-            .with_settings_root(&global);
         let room = store
             .resolve_dm_target(&fleetd_chat::store::dm_room(seat))
             .map_err(|e| e.to_string())?;
         let seed = fleetd_chat::agreement::load_machine_seed(&store)
             .ok()
             .flatten();
-        fleetd_chat::post::machine_row(&store, &room, OFFER_SENDER, text, seed.as_ref(), Some(key))
+        let addressed = fleetd_chat::store::address_dm_text(seat, text);
+        fleetd_chat::post::machine_row(&store, &room, OFFER_SENDER, &addressed, seed.as_ref(), Some(key))
             .map(|_| ())
             .map_err(|e| e.to_string())
     })
 }
+
+/// The fields the refill's order reads ([`ordered_refs`]).
+const ORDER_FIELDS: [&str; 6] = ["id", "labels", "origin", "p0_because", "priority", "ts"];
 
 /// Compact parsed record from one `follow.jsonl` line: only the fields needed for unclaimed-row indexing.
 #[derive(Clone, Debug)]
 struct FollowRow {
     id: String,
     unclaimed_project: Option<String>,
+    /// An unclaimed row's fields the offer's rules read ([`offer::Rules`]), judged at each look: a date and a stand-down end
+    /// by the clock, with no new line in the ledger.
+    offered: Option<Arc<Map<String, Value>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -205,7 +237,13 @@ fn parse_follow_line(raw_line: &[u8]) -> Option<FollowRow> {
             )
         }
     };
-    Some(FollowRow { id, unclaimed_project })
+    let offered = unclaimed_project.is_some().then(|| {
+        let mut row = obj.clone();
+        row.retain(|key, _| offer::READ.contains(&key.as_str()) || ["comments", "refs"].contains(&key.as_str()) || ORDER_FIELDS.contains(&key.as_str()));
+        row.insert("status".to_owned(), Value::from("open"));
+        Arc::new(row)
+    });
+    Some(FollowRow { id, unclaimed_project, offered })
 }
 
 fn build_unclaimed_map(
@@ -265,21 +303,63 @@ fn read_head_probe_file(file: &mut std::fs::File, file_len: u64) -> Option<Vec<u
     Some(buf)
 }
 
-#[cfg(test)]
-fn parse_unclaimed_rows(bytes: &[u8], cut: bool) -> BTreeMap<String, Vec<String>> {
-    let slice = if cut {
-        match bytes.iter().position(|&b| b == b'\n') {
-            Some(pos) => &bytes[pos + 1..],
-            None => return BTreeMap::new(),
-        }
-    } else {
-        bytes
-    };
-    let mut lines = VecDeque::new();
-    push_complete_follow_lines(slice, 0, &mut lines);
-    build_unclaimed_map(&lines, None)
+/// The unclaimed rows of each project, with what tells whether a seat may take one.
+#[derive(Default)]
+struct Offerable {
+    by_project: BTreeMap<String, Vec<String>>,
+    rows: RowMap,
+    rules: Option<Rules>,
+    order: Option<Settings>,
+    /// The offer's rules did not read.
+    unread: bool,
 }
 
+impl Offerable {
+    /// The rows of `project` that `seat` may take, in the refill's order: a row the rules do not read is judged by nobody.
+    fn takes(&self, project: &str, seat: &str, stance: &Stance) -> Vec<String> {
+        let refused = |id: &String| {
+            let (rules, row) = (self.rules.as_ref()?, self.rows.get(id)?);
+            rules.refusal(seat, Some(stance), id, row)
+        };
+        let ids: Vec<String> = self.by_project.get(project).into_iter().flatten().filter(|id| refused(id).is_none()).cloned().collect();
+        let Some(st) = self.order.as_ref() else { return ids };
+        let keys: Vec<Value> = ids
+            .iter()
+            .filter_map(|id| self.rows.get(id))
+            .map(|row| Value::Object(ORDER_FIELDS.iter().filter_map(|k| Some(((*k).to_owned(), row.get(*k)?.clone()))).collect()))
+            .collect();
+        let mut sorted = ordered_refs(keys.iter().collect(), st);
+        // The lowest priority is offered only when this seat can take nothing above it.
+        let last = st.priorities.len() as i64 - 1;
+        let above = |row: &&Value| row.as_object().is_some_and(|row| rank_key(row, &st.priorities, &st.rank).0 < last);
+        if sorted.first().is_some_and(above) {
+            sorted.retain(above);
+        }
+        sorted.into_iter().filter_map(|row| Some(row.get("id")?.as_str()?.to_owned())).collect()
+    }
+}
+
+/// The unclaimed rows an idle seat may be offered at `now`: a row the rules hold out waits on somebody.
+fn offerable_rows_by_project(global: &Path, cap: u64, cache: &mut UnclaimedCache, now: f64, rules: Rules, order: Settings) -> Offerable {
+    let mut by_project = unclaimed_rows_by_project_cached(global, cap, cache);
+    let mut rows = RowMap::new(); // the last line of a row holds
+    for row in cache.lines.iter().map(|l| &l.row).chain(cache.trailing.as_ref().map(|(_, row)| row)) {
+        match &row.offered {
+            Some(fields) => rows.insert(row.id.clone(), Arc::clone(fields)),
+            None => rows.remove(&row.id),
+        };
+    }
+    let held = rules.held_out(&rows, now);
+    for ids in by_project.values_mut() {
+        ids.retain(|id| !held.contains(id));
+    }
+    by_project.retain(|_, ids| !ids.is_empty());
+    Offerable { by_project, rows, rules: Some(rules), order: Some(order), unread: false }
+}
+
+/// Native rows alone, on purpose: the unclaimed routed rows belong to projects the owner paused and restarts
+/// himself, and an offer would send idle seats to them.
+///
 /// Unclaimed open rows by project read from the active tail of `<global>/follow.jsonl` (bounded, no-follow).
 /// Unchanged settled files cost 0 bytes; appends read only the appended delta (verified against a 128-byte
 /// boundary probe before `offset`); truncation, rotation, oversized appends, or probe mismatch re-read the
@@ -310,6 +390,7 @@ fn unclaimed_rows_by_project_cached(
         push_complete_follow_lines(slice, 0, &mut lines);
         let parsed = build_unclaimed_map(&lines, None);
         cache.by_project = parsed.clone();
+        cache.lines = lines;
         return parsed;
     }
 
@@ -482,6 +563,33 @@ fn unclaimed_rows_by_project_cached(
     }
 }
 
+/// The standing briefs of `project`: each `bones.lanecap.standing_work` entry (shipped: none) whose glob matches and whose
+/// brief names its fixed `MEASURE:`. None for a seat recorded as lead or expert, or whose role takes no offer
+/// (`seats.role_traits`, trait offers).
+fn standing_for(settings: &Map<String, Value>, seat: &str, role: Option<&str>, project: &str) -> Vec<String> {
+    if role.is_some_and(|r| ["lead", "expert"].iter().any(|senior| r.trim().eq_ignore_ascii_case(senior)))
+        || settings.get(INCIDENTS_LEAD_KEY).and_then(Value::as_str).is_some_and(|lead| lead.trim() == seat)
+    {
+        return Vec::new();
+    }
+    let words = |key: &str| -> Option<Vec<String>> {
+        Some(settings.get(key)?.as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+    };
+    let traits = words(fleetd_infra::role_traits::KEY).unwrap_or_default();
+    if !fleetd_infra::role_traits::Traits::new(&traits, seat, role).on(fleetd_infra::role_traits::OFFERS) {
+        return Vec::new();
+    }
+    words(STANDING_WORK_KEY)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|entry| {
+            let (glob, brief) = entry.split_once('|')?;
+            let brief = brief.trim();
+            (fleetd_infra::glob::fnmatch_case(project, glob.trim()) && brief.contains("MEASURE:")).then(|| brief.to_owned())
+        })
+        .collect()
+}
+
 fn escalate_text(seat: &str, rows: &[String], fam: &str, offered_at: f64, now: f64) -> String {
     let mins = ((now - offered_at).max(0.0) / 60.0).round() as u64;
     let preview: Vec<&str> = rows.iter().take(8).map(String::as_str).collect();
@@ -502,7 +610,7 @@ impl IdleAlertState {
         unclaimed: &BTreeMap<String, Vec<String>>,
         deliver: &DeliverFn,
     ) {
-        self.evaluate_with_unclaimed(row, now, settings, || unclaimed.clone(), deliver);
+        self.evaluate_with_unclaimed(row, now, settings, || Offerable { by_project: unclaimed.clone(), ..Offerable::default() }, deliver);
     }
 
     fn evaluate_with_unclaimed(
@@ -510,7 +618,7 @@ impl IdleAlertState {
         row: Value,
         now: f64,
         settings: &Map<String, Value>,
-        mut load_unclaimed: impl FnMut() -> BTreeMap<String, Vec<String>>,
+        mut load_unclaimed: impl FnMut() -> Offerable,
         deliver: &DeliverFn,
     ) {
         let window_s = num(
@@ -543,6 +651,15 @@ impl IdleAlertState {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        // An idle spell ends when the seat is seen at its share of lanes again.
+        for seat in row.get("seats").and_then(Value::as_array).into_iter().flatten() {
+            let (name, run, eff) = (seat[0].as_str(), seat[3].as_f64(), seat[4].as_f64());
+            if let (Some(name), Some(run), Some(eff)) = (name, run, eff) {
+                if run >= share * eff {
+                    self.standing_said.remove(name);
+                }
+            }
+        }
         self.recent.push_back(row);
         while self
             .recent
@@ -559,9 +676,10 @@ impl IdleAlertState {
 
         let recent_slice = self.recent.make_contiguous();
         let idle = idle_families(recent_slice, window_s, share, now, pace_line);
-        let mut loaded_unclaimed: Option<BTreeMap<String, Vec<String>>> = None;
+        let mut loaded_unclaimed: Option<Offerable> = None;
         let mut seat_projects: BTreeMap<String, String> = BTreeMap::new();
         for (fam, got) in &idle {
+            let spare = !got.mode.as_deref().is_some_and(|m| STANDING_SKIP_MODES.contains(&m));
             for (seat, project, _, _) in &got.seats {
                 seat_projects.insert(seat.clone(), project.clone());
             }
@@ -571,12 +689,48 @@ impl IdleAlertState {
                 continue;
             }
             let unclaimed = loaded_unclaimed.get_or_insert_with(&mut load_unclaimed);
-            let named: Vec<(&str, i64, i64, &[String])> = got
+            let stance = Stance { family: Some(fam.clone()), pool: None, mode: got.mode.clone() };
+            let bound_h = fleetd_seats::relaunchqueue::fresh_start_drain_h(settings);
+            let draining = |seat: &str| {
+                self.records_dir
+                    .as_deref()
+                    .is_some_and(|dir| offer::seat_held_out_why(dir, seat, now, bound_h).is_some())
+            };
+            let named: Vec<(&str, i64, i64, Vec<String>)> = got
                 .seats
                 .iter()
                 .filter_map(|(seat, project, run, eff)| {
-                    let rows = unclaimed.get(project.as_str())?;
-                    (!rows.is_empty()).then_some((seat.as_str(), *run, *eff, rows.as_slice()))
+                    if self.finishing.contains(seat) || draining(seat) {
+                        return None;
+                    }
+                    let rows = unclaimed.takes(project, seat, &stance);
+                    if !rows.is_empty() {
+                        return Some((seat.as_str(), *run, *eff, rows));
+                    }
+                    // Optional work: said once an idle spell, outside the offers book, so no lead ever hears of it. Rules
+                    // that did not read judged no row, so nothing says none waits.
+                    if unclaimed.unread || !spare || (*run as f64) >= share * (*eff as f64) || self.standing_said.contains(seat) {
+                        return None;
+                    }
+                    let briefs = standing_for(settings, seat, self.roles.get(seat).map(String::as_str), project);
+                    if briefs.is_empty() {
+                        return None;
+                    }
+                    let text = lanecap_standing_text(&LaneCapOffer {
+                        seat,
+                        fam,
+                        pct: got.pct,
+                        mode: got.mode.as_deref(),
+                        running: *run,
+                        effective: *eff,
+                        rows: &briefs,
+                        window_s: window_s as u64,
+                        escalate_s: escalate_s as u64,
+                    });
+                    if deliver(seat, &text, &format!("lanes-idle-standing/{fam}/{seat}/{}", now as u64)).is_ok() {
+                        self.standing_said.insert(seat.clone());
+                    }
+                    None
                 })
                 .collect();
             if named.is_empty() {
@@ -584,11 +738,11 @@ impl IdleAlertState {
             }
             self.told.insert(fam.clone(), now);
             for (seat, running, effective, rows) in named {
-                let sig = offer_sig(rows);
+                let sig = offer_sig(&rows);
                 let key = (fam.clone(), seat.to_owned(), sig.clone());
                 let entry = self.offers.entry(key).or_insert_with(|| OfferEntry {
                     at: now,
-                    rows: rows.to_vec(),
+                    rows: rows.clone(),
                     escalated: false,
                     posted: false,
                 });
@@ -600,7 +754,7 @@ impl IdleAlertState {
                         mode: got.mode.as_deref(),
                         running,
                         effective,
-                        rows,
+                        rows: &rows,
                         window_s: window_s as u64,
                         escalate_s: escalate_s as u64,
                     });
@@ -629,15 +783,20 @@ impl IdleAlertState {
             self.meta_told.clear();
             return;
         }
-        let unclaimed = loaded_unclaimed.get_or_insert_with(&mut load_unclaimed);
+        let unclaimed = &loaded_unclaimed.get_or_insert_with(&mut load_unclaimed).by_project;
         let all_unclaimed: BTreeSet<&str> = unclaimed
             .values()
             .flat_map(|v| v.iter().map(String::as_str))
             .collect();
+        let bound_h = fleetd_seats::relaunchqueue::fresh_start_drain_h(settings);
         let mut keys: Vec<(String, String, String)> = self.offers.keys().cloned().collect();
         keys.sort_by(|a, b| self.offers[a].at.total_cmp(&self.offers[b].at));
         for key in keys {
             let (fam, seat, sig) = (&key.0, &key.1, &key.2);
+            if self.records_dir.as_deref().is_some_and(|dir| offer::seat_held_out_why(dir, seat, now, bound_h).is_some()) {
+                self.offers.remove(&key);
+                continue;
+            }
             let current_for_seat: Option<&[String]> = seat_projects
                 .get(seat)
                 .and_then(|p| unclaimed.get(p).map(Vec::as_slice));
@@ -659,77 +818,21 @@ impl IdleAlertState {
             if entry.escalated || now - entry.at < escalate_s {
                 continue;
             }
-            entry.escalated = true;
-            if let Some(lead) = meta_lead {
-                if !self.meta_told.contains(fam) {
+            // Escalated is what the lead holds: with no lead named, or a page that did not land, the next sweep tries again.
+            if self.meta_told.contains(fam) {
+                entry.escalated = true;
+            } else if let Some(lead) = meta_lead {
+                let text = escalate_text(seat, &still, fam, entry.at, now);
+                let dm_key = format!("lanes-idle-escalate/{fam}/{seat}/{sig}/{lead}");
+                if deliver(lead, &text, &dm_key).is_ok() {
                     self.meta_told.insert(fam.clone());
-                    let text = escalate_text(seat, &still, fam, entry.at, now);
-                    let dm_key = format!("lanes-idle-escalate/{fam}/{seat}/{sig}/{lead}");
-                    let _ = deliver(lead, &text, &dm_key);
+                    entry.escalated = true;
                 }
             }
         }
         self.meta_told
             .retain(|fam| self.offers.keys().any(|(f, _, _)| f == fam));
     }
-}
-
-fn memo_stat(path: &Path) -> Option<(MemoStamp, bool)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::symlink_metadata(path).ok()?;
-        if !m.is_file() {
-            return None;
-        }
-        let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
-        let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
-        let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
-        let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
-            .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-        Some(((m.dev(), m.ino(), m.len(), m.mode(), mtime_ns, ctime_ns), now - changed >= MEMO_RACY_S))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
-}
-
-/// One seat's memo `(project, lanes running, lanes it may run, memo time)`, or None when the memo does not read
-/// (absent, unparsable, or no counts). Read through the same no-follow bounded reader the capacity board's memo fold
-/// uses; the seat's own hooks write the file. Stat-keyed per tick so unchanged memos avoid redundant reads/parses.
-fn memo_of(
-    global: &Path,
-    seat: &str,
-    cache: &mut BTreeMap<String, (MemoStamp, Option<MemoRow>)>,
-) -> Option<MemoRow> {
-    let path = global.join(".state").join(format!("{MEMO_PREFIX}{seat}.json"));
-    let before = memo_stat(&path);
-    if let Some((stamp, true)) = before {
-        if let Some((cached_stamp, cached_row)) = cache.get(seat) {
-            if *cached_stamp == stamp {
-                return cached_row.clone();
-            }
-        }
-    }
-    let parsed = (|| -> Option<MemoRow> {
-        let bytes = fleetd_infra::fs::read_regular(&path).ok()?;
-        let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
-        let int = |v: Option<&Value>| v.and_then(Value::as_i64);
-        let project = doc.get("project").and_then(Value::as_str).filter(|p| !p.is_empty()).unwrap_or("-").to_string();
-        Some((project, int(doc.get("running"))?, int(doc.get("effective"))?, doc.get("at").and_then(Value::as_f64)?))
-    })();
-    if let Some((stamp, true)) = before {
-        if memo_stat(&path).is_some_and(|(after, settled)| settled && after == stamp) {
-            cache.insert(seat.to_owned(), (stamp, parsed.clone()));
-        } else {
-            cache.remove(seat);
-        }
-    } else {
-        cache.remove(seat);
-    }
-    parsed
 }
 
 impl Body for Tick {
@@ -752,8 +855,14 @@ impl Body for Tick {
             Ok(f) => f,
             Err(why) => return Outcome::Failed(format!("the capacity modes did not read: {why}")),
         };
+        let seat_names: Vec<String> = seats.keys().cloned().collect();
+        let mut places = match (self.places)(&seat_names) {
+            Ok(p) => p,
+            Err(why) => return Outcome::Failed(format!("the seat places did not read: {why}")),
+        };
+        self.idle.finishing.clear();
+        self.idle.roles = seats.iter().filter_map(|(seat, f)| Some((seat.clone(), f.role.clone()?))).collect();
         let verdict = |seat: &str| seats.get(seat).and_then(|f| f.verdict.clone().ok());
-        self.memos.retain(|seat, _| seats.contains_key(seat));
         let mut held = self.labels.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut rows: Vec<SampleSeat> = Vec::new();
         for (seat, facts) in &seats {
@@ -766,10 +875,11 @@ impl Body for Tick {
                 (None, true) => held[seat].0.clone(),
                 (None, false) => "-".to_string(),
             };
-            let Some((project, subs, effective, at)) = memo_of(&self.global, seat, &mut self.memos) else {
-                continue;
-            };
-            rows.push(SampleSeat { seat: seat.clone(), project, family, subs: Some(subs), effective: Some(effective), at });
+            let Some(SeatPlaces { project, taken, effective, at, finishing }) = places.remove(seat) else { continue };
+            if finishing {
+                self.idle.finishing.insert(seat.clone());
+            }
+            rows.push(SampleSeat { seat: seat.clone(), project, family, subs: Some(taken), effective: Some(effective), at });
         }
         drop(held);
         let pace = (self.pace)();
@@ -785,22 +895,29 @@ impl Body for Tick {
         if record(&self.global.join(".state"), &row, max_bytes) {
             let global = &self.global;
             let cache = &mut self.unclaimed;
+            let (ask_pattern, mut unread) = (&self.ask_pattern, None);
             self.idle.evaluate_with_unclaimed(
                 row,
                 now,
                 &v,
-                || unclaimed_rows_by_project_cached(global, FOLLOW_CAP_BYTES, cache),
+                || match Rules::of(&v, ask_pattern().as_deref()).and_then(|rules| Ok((rules, Settings::from_values(&v)?))) {
+                    Ok((rules, order)) => offerable_rows_by_project(global, FOLLOW_CAP_BYTES, cache, now, rules, order),
+                    Err(why) => {
+                        unread = Some(why);
+                        Offerable { unread: true, ..Offerable::default() }
+                    }
+                },
                 &self.deliver,
             );
-            Outcome::Changed
+            unread.map_or(Outcome::Changed, |why| Outcome::Failed(format!("no row was offered: the offer's rules did not read ({why})")))
         } else {
             Outcome::Failed(format!("the lane-capacity row was not written ({LEDGER})"))
         }
     }
 }
 
-/// Mount the lane-capacity sample tick on `bones`.
-pub fn mount(bones: &Bones, global: &Path, seats: Seats, modes: Modes, pace: Pace) -> Result<(), String> {
+/// Mount the lane-capacity sample tick on `bones`; its idle-lane offer is judged by [`offer::Rules`] over `ask_pattern`.
+pub fn mount(bones: &Bones, global: &Path, seats: Seats, places: Places, modes: Modes, pace: Pace, ask_pattern: offer::AskPattern) -> Result<(), String> {
     let every = bones.settings().raw("bones.lanecap.sample_s").and_then(Value::as_f64).unwrap_or(60.0).max(1.0);
     bones
         .mount(TICK, Mount {
@@ -811,12 +928,16 @@ pub fn mount(bones: &Bones, global: &Path, seats: Seats, modes: Modes, pace: Pac
             body: Box::new(Tick {
                 global: global.to_path_buf(),
                 seats,
+                places,
                 modes,
                 pace,
                 labels: Mutex::new(BTreeMap::new()),
-                memos: BTreeMap::new(),
                 unclaimed: UnclaimedCache::default(),
-                idle: IdleAlertState::default(),
+                ask_pattern,
+                idle: IdleAlertState {
+                    records_dir: Some(global.join("fleetd-front/seats")),
+                    ..IdleAlertState::default()
+                },
                 deliver: dm_deliver(global.to_path_buf()),
             }),
         })
@@ -835,6 +956,65 @@ mod tests {
             "families": {"morph": ["NORMAL", 4]},
             "pace": {}
         })
+    }
+
+    fn working(at: f64, run: i64, mode: &str) -> Value {
+        json!({
+            "at": at,
+            "seats": [["worker-a", "alpha", "claude", run, 8, "turn 1 + 1 subagent"]],
+            "families": {"claude": [mode, 82]},
+            "pace": {}
+        })
+    }
+
+    fn standing_run(cfg: &Map<String, Value>, mode: &str, runs: &[(f64, i64)]) -> Vec<(String, String)> {
+        let sent = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let sent_c = Arc::clone(&sent);
+        let deliver: DeliverFn = Arc::new(move |s, t, _| {
+            sent_c.lock().unwrap().push((s.into(), t.into()));
+            Ok(())
+        });
+        let elsewhere = BTreeMap::from([("beta".to_owned(), vec!["task/24217".to_owned()])]);
+        let mut state = IdleAlertState::default();
+        state.roles.extend(cfg.get("test.role").and_then(Value::as_str).map(|r| ("worker-a".to_owned(), r.to_owned())));
+        for &(at, run) in runs {
+            state.evaluate(working(at, run, mode), at, cfg, &elsewhere, &deliver);
+        }
+        let got = sent.lock().unwrap().clone();
+        got
+    }
+
+    // danger: reached-people: a seat nobody set standing work for is pushed onto it, or its lead is paged over optional work.
+    #[test]
+    fn standing_work_is_off_as_shipped_and_once_set_is_said_once_per_idle_spell_with_no_escalation() {
+        let mut cfg = settings(100.0, 0.5, 300.0);
+        // One sample every 50 s, as the tick takes them, far past offer_escalate_s.
+        let idle = (0..21).map(|i| (1000.0 + 50.0 * f64::from(i), 2)).collect::<Vec<_>>();
+        let got = standing_run(&cfg, "MIDDLE", &idle);
+        assert!(got.is_empty(), "the shipped default gives nothing: {got:?}");
+
+        cfg.insert("bones.lanecap.standing_work".into(), json!(["alpha|WORKFLOW w. MEASURE: m.", "alpha|no measure", "gamma*|MEASURE: not this project"]));
+        let got = standing_run(&cfg, "MIDDLE", &idle);
+        assert_eq!(got.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), ["worker-a"], "{got:?}");
+        assert!(got[0].1.contains("WORKFLOW w. MEASURE: m.") && !got[0].1.contains("no measure") && !got[0].1.contains("gamma"), "{got:?}");
+
+        // Busy again, then idle again: the next spell is told once more.
+        let two = (0..21).map(|i| (1000.0 + 50.0 * f64::from(i), if (8..11).contains(&i) { 6 } else { 2 })).collect::<Vec<_>>();
+        assert_eq!(standing_run(&cfg, "MIDDLE", &two).len(), 2);
+
+        // Never a family the pace holds, a lead or an expert, the incidents lead, or a role that takes no offer.
+        assert!(standing_run(&cfg, "SIP", &idle).is_empty());
+        for (key, value) in [
+            ("test.role", json!("lead")),
+            ("test.role", json!("expert")),
+            (INCIDENTS_LEAD_KEY, json!("worker-a")),
+            (fleetd_infra::role_traits::KEY, json!(["seat:worker-a=offers:off"])),
+        ] {
+            let mut kept = cfg.clone();
+            kept.insert(key.into(), value);
+            let got = standing_run(&kept, "MIDDLE", &idle);
+            assert!(got.is_empty(), "{key}: {got:?}");
+        }
     }
 
     fn settings(window_s: f64, share: f64, escalate_s: f64) -> Map<String, Value> {
@@ -910,6 +1090,39 @@ mod tests {
         // Subsequent pass does not duplicate escalation.
         state.evaluate(sample_row(1460.0, 2, 5), 1460.0, &cfg, &unclaimed, &deliver);
         assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+
+    // danger: stuck: an offer nobody took is marked escalated and no lead ever hears of it.
+    #[test]
+    fn an_escalation_with_no_lead_named_pages_the_lead_named_later_once() {
+        let (tried, landed) = (Arc::new(Mutex::new(0usize)), Arc::new(Mutex::new(Vec::<String>::new())));
+        let (tried_c, landed_c) = (Arc::clone(&tried), Arc::clone(&landed));
+        let deliver: DeliverFn = Arc::new(move |s, t, _| {
+            if s == "lead-seat" {
+                let mut tried = tried_c.lock().unwrap();
+                *tried += 1;
+                if *tried == 1 {
+                    return Err("chat down".into());
+                }
+                landed_c.lock().unwrap().push(t.into());
+            }
+            Ok(())
+        });
+        let unclaimed = BTreeMap::from([("fleet".to_owned(), vec!["task/42".to_owned()])]);
+        let with_lead = settings(100.0, 0.5, 300.0);
+        let mut no_lead = with_lead.clone();
+        no_lead.remove(INCIDENTS_LEAD_KEY);
+        let mut state = IdleAlertState::default();
+        for at in [1000.0, 1095.0, 1400.0] {
+            state.evaluate(sample_row(at, 2, 5), at, &no_lead, &unclaimed, &deliver);
+        }
+        assert_eq!(*tried.lock().unwrap(), 0, "no lead is named, so none is paged");
+        for at in [1460.0, 1520.0, 1580.0, 1640.0] {
+            state.evaluate(sample_row(at, 2, 5), at, &with_lead, &unclaimed, &deliver);
+        }
+        let landed = landed.lock().unwrap();
+        assert_eq!((landed.len(), *tried.lock().unwrap()), (1, 2), "tried until one lands, then never again: {landed:?}");
+        assert!(landed[0].contains("task/42"), "{landed:?}");
     }
 
     #[test]
@@ -1003,7 +1216,7 @@ mod tests {
             &cfg,
             || {
                 loads += 1;
-                BTreeMap::new()
+                Offerable::default()
             },
             &deliver,
         );
@@ -1013,7 +1226,7 @@ mod tests {
             &cfg,
             || {
                 loads += 1;
-                BTreeMap::new()
+                Offerable::default()
             },
             &deliver,
         );
@@ -1031,151 +1244,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(target_os = "linux")]
-    fn thread_rchar() -> u64 {
-        std::fs::read_to_string("/proc/thread-self/io")
-            .ok()
-            .and_then(|s| {
-                s.lines()
-                    .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
-            })
-            .unwrap_or(0)
+    fn rules() -> Rules {
+        Rules::of(&Map::new(), None).unwrap()
     }
 
-    fn naive_unclaimed_tail(path: &Path, cap: u64) -> BTreeMap<String, Vec<String>> {
-        let Ok((bytes, start)) = fleetd_infra::filecache::read_tail(path, cap) else {
-            return BTreeMap::new();
-        };
-        parse_unclaimed_rows(&bytes, start > 0)
+    fn order() -> Settings {
+        Settings::from_values(&Map::new()).unwrap()
     }
 
+    /// A row that waits on somebody is no work for an idle seat. A stand-down ends by its own clock, not by a new line,
+    /// so the held map is asked again at each look.
     #[test]
-    fn unclaimed_rows_incremental_append_keeps_rchar_bounded_and_preserves_parity() {
-        use std::io::{Seek as _, SeekFrom, Write as _};
-        let dir = std::env::temp_dir().join(format!("t14093-lanecap-inc-{}", std::process::id()));
+    fn a_row_waiting_on_somebody_is_never_offered_to_an_idle_seat() {
+        let dir = std::env::temp_dir().join(format!("g5-lanecap-held-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("follow.jsonl");
-
-        // Build an >8 MiB ledger with ancient open rows, padding, and active tail rows.
-        let mut f = std::fs::File::create(&path).unwrap();
-        let pad_line = format!(
-            "{}\n",
-            json!({"id": "task/pad", "state": "done", "project": "pad", "note": "p".repeat(180)})
-        );
-        let mut written = 0usize;
-        while written < (9 << 20) {
-            f.write_all(pad_line.as_bytes()).unwrap();
-            written += pad_line.len();
-        }
-        writeln!(f, "{}", json!({"id": "task/open-0", "state": "open", "project": "alpha"})).unwrap();
-        writeln!(f, "{}", json!({"id": "task/to-close", "state": "open", "project": "alpha"})).unwrap();
-        f.flush().unwrap();
-        // Settle mtime past the 2s racy-clean window.
-        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
-        f.set_modified(past).unwrap();
-        drop(f);
-
+        let row = |id: &str, more: Value| {
+            let mut row = json!({"id": id, "state": "open", "project": "alpha"});
+            row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            row.to_string()
+        };
+        let down = |until: Value| json!({"standdown": {"by": "lead", "reason": "waits on the rollout", "until": until}});
+        let lines = [
+            row("task/free", json!({})),
+            row("task/lifted", down(Value::Null)),
+            row("task/lifted", json!({"standdown": null})),
+            row("task/down", down(Value::Null)),
+            row("task/down-till-2000", down(json!(2000.0))),
+            row("task/unreadable-down", json!({"standdown": "yes"})),
+            row("task/blocked", json!({"next": "BLOCKED: waiting on a node"})),
+            row("task/operation", json!({"operation_blockers": [{"operation": "dispatch", "scope": {"task": "task/operation"}, "state": "blocked", "why": "waits on the rollout"}]})),
+            row("task/placed-held", json!({"placed": {"state": "held", "why": "no seat fits"}})),
+            row("task/dated", json!({"due": 433_000.0, "clock_move": {"because": "the customer answers then"}})),
+            row("task/person", json!({"refs": ["owner-only"]})),
+        ];
+        std::fs::write(dir.join("follow.jsonl"), lines.join("\n") + "\n").unwrap();
         let mut cache = UnclaimedCache::default();
-        let cold = unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache);
-        assert_eq!(cold, naive_unclaimed_tail(&path, FOLLOW_CAP_BYTES), "cold read parity");
+        let mut offered = |now: f64| offerable_rows_by_project(&dir, FOLLOW_CAP_BYTES, &mut cache, now, rules(), order()).by_project.remove("alpha").unwrap_or_default();
+        assert_eq!(offered(1000.0), ["task/free", "task/lifted"]);
+        assert_eq!(offered(2001.0), ["task/down-till-2000", "task/free", "task/lifted"], "its stand-down lapsed, with no new line");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        // 10 small appends onto a >8 MiB follow.jsonl must read O(delta) bytes, not 10 x 8 MiB = 80 MiB.
-        #[cfg(target_os = "linux")]
-        let r0 = thread_rchar();
-        for i in 1..=10usize {
-            let mut af = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-            if i == 3 {
-                writeln!(af, "{}", json!({"id": "task/to-close", "state": "done", "project": "alpha"})).unwrap();
-            } else if i == 5 {
-                writeln!(
-                    af,
-                    "{}",
-                    json!({"id": "task/open-1", "state": "open", "project": "alpha", "refs": ["claimed:seat-a"]})
-                )
-                .unwrap();
-            } else if i == 7 {
-                // Incomplete trailing line (no newline yet), completed on step 8.
-                let full = json!({"id": "task/partial-7", "state": "open", "project": "beta"}).to_string();
-                write!(af, "{}", full.strip_suffix('}').unwrap()).unwrap();
-            } else if i == 8 {
-                writeln!(af, "}}").unwrap();
-            } else {
-                writeln!(af, "{}", json!({"id": format!("task/open-{i}"), "state": "open", "project": "alpha"})).unwrap();
-            }
-            drop(af);
-            let got = unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache);
-            let want = naive_unclaimed_tail(&path, FOLLOW_CAP_BYTES);
-            assert_eq!(got, want, "parity mismatch after append {i}");
+    /// A row the placement door would refuse a seat is not offered to it: morph is no strong family. What it may take is
+    /// named in the refill's order, so a high id of a high priority stands first and a P3 waits.
+    #[test]
+    fn a_seat_is_offered_no_row_its_family_may_not_take() {
+        let dir = std::env::temp_dir().join(format!("g5-lanecap-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |id: &str, priority: &str, refs: Value| {
+            json!({"id": id, "state": "open", "project": "fleet", "priority": priority, "refs": refs}).to_string()
+        };
+        let lines = [line("task/1", "P2", json!([])), line("task/2", "P0", json!(["needs:strong"])), line("task/3", "P3", json!([])), line("task/90", "P0", json!([]))];
+        std::fs::write(dir.join("follow.jsonl"), lines.join("\n") + "\n").unwrap();
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&sent);
+        let deliver: DeliverFn = Arc::new(move |_, text, _| {
+            sink.lock().unwrap().push(text.to_owned());
+            Ok(())
+        });
+        let (mut state, mut cache) = (IdleAlertState::default(), UnclaimedCache::default());
+        for now in [1000.0, 1095.0] {
+            state.evaluate_with_unclaimed(sample_row(now, 1, 5), now, &settings(100.0, 0.5, 300.0),
+                || offerable_rows_by_project(&dir, FOLLOW_CAP_BYTES, &mut cache, now, rules(), order()), &deliver);
         }
-        #[cfg(target_os = "linux")]
-        {
-            let append_rchar = thread_rchar().saturating_sub(r0);
-            // Note: naive_unclaimed_tail above also reads the file in the test thread, so measure a clean loop too.
-            let _ = append_rchar;
-        }
+        let texts = sent.lock().unwrap().join("\n");
+        assert!(texts.contains("claim door") && texts.contains("task/90, task/1.") && !texts.contains("task/2") && !texts.contains("task/3"), "{texts}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        // Clean rchar-only measurement across 10 appends (without calling naive_unclaimed_tail in the loop).
-        #[cfg(target_os = "linux")]
-        let r_start = thread_rchar();
-        for i in 11..=20usize {
-            let mut af = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-            writeln!(af, "{}", json!({"id": format!("task/open-{i}"), "state": "open", "project": "gamma"})).unwrap();
-            drop(af);
-            let got = unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache);
-            assert!(
-                got.get("gamma").is_some_and(|v| v.contains(&format!("task/open-{i}"))),
-                "appended row task/open-{i} must be visible"
-            );
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let delta_rchar = thread_rchar().saturating_sub(r_start);
-            eprintln!("[METRIC lanecap_follow_10_appends] delta_rchar={delta_rchar} bytes");
-            assert!(
-                delta_rchar < 256 * 1024,
-                "10 appends onto >8 MiB follow.jsonl must read O(delta) bytes (< 256 KiB), got {delta_rchar} bytes"
-            );
-        }
-        assert_eq!(
-            unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache),
-            naive_unclaimed_tail(&path, FOLLOW_CAP_BYTES),
-            "post-burst parity"
+    // danger: stuck: idle-lane offers refilling a seat keep its queued fresh start from ever draining to idle
+    #[test]
+    fn a_seat_draining_for_its_fresh_start_gets_no_idle_lane_offer_until_started_or_bound_elapses() {
+        use fleetd_seats::relaunchqueue as queue;
+        let dir = std::env::temp_dir().join(format!("g5-lanecap-fresh-drain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let records = dir.join("fleetd-front/seats");
+        std::fs::create_dir_all(&records).unwrap();
+        let sent = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let sent_c = Arc::clone(&sent);
+        let deliver: DeliverFn = Arc::new(move |s, t, _| {
+            sent_c.lock().unwrap().push((s.into(), t.into()));
+            Ok(())
+        });
+        let unclaimed = BTreeMap::from([("fleet".to_owned(), vec!["task/42".to_owned()])]);
+        let cfg = settings(100.0, 0.5, 300.0);
+
+        let mut doc = queue::record(
+            "worker-a",
+            &["worker-a".into(), "--why".into(), "memory bound: 25798 message nodes over 20000 (seat.devin_resume_max_nodes)".into()],
+            "fleetd", "2026-12-24T11:26:00Z", "p", "", &BTreeMap::new(), false,
         );
+        doc.insert(queue::QUEUED_AT.into(), json!(1000.0));
+        queue::write(&records, "worker-a", &doc).unwrap();
 
-        // Same-length in-place overwrite on same inode must be detected via boundary probe / racy check.
-        {
-            let mut rw = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
-            let len = rw.metadata().unwrap().len();
-            let replacement = format!("{}\n", json!({"id": "task/rewrit1", "state": "open", "project": "delta"}));
-            let pos = len - replacement.len() as u64;
-            rw.seek(SeekFrom::Start(pos)).unwrap();
-            rw.write_all(replacement.as_bytes()).unwrap();
-            rw.flush().unwrap();
-            rw.set_modified(past).unwrap();
-        }
-        let after_inplace = unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache);
-        assert_eq!(
-            after_inplace,
-            naive_unclaimed_tail(&path, FOLLOW_CAP_BYTES),
-            "same-length in-place rewrite must be detected"
-        );
+        let mut state = IdleAlertState { records_dir: Some(records.clone()), ..IdleAlertState::default() };
+        state.evaluate(sample_row(1000.0, 1, 5), 1000.0, &cfg, &unclaimed, &deliver);
+        state.evaluate(sample_row(1095.0, 1, 5), 1095.0, &cfg, &unclaimed, &deliver);
+        assert!(sent.lock().unwrap().is_empty(), "draining seat must receive no idle-lane offer: {:?}", sent.lock().unwrap());
 
-        // Truncation on same inode resets cleanly.
-        {
-            let mut tr = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
-            writeln!(tr, "{}", json!({"id": "task/trunc-1", "state": "open", "project": "omega"})).unwrap();
-            tr.flush().unwrap();
-        }
-        let after_trunc = unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache);
-        assert_eq!(after_trunc, naive_unclaimed_tail(&path, FOLLOW_CAP_BYTES), "truncation parity");
+        // Past the 4h bound without the start coming: pause ends and offer resumes.
+        let past = 1000.0 + 4.0 * 3600.0 + 120.0;
+        state.evaluate(sample_row(past - 95.0, 1, 5), past - 95.0, &cfg, &unclaimed, &deliver);
+        state.evaluate(sample_row(past, 1, 5), past, &cfg, &unclaimed, &deliver);
+        assert_eq!(sent.lock().unwrap().len(), 1, "expired bound must re-enable idle-lane offer: {:?}", sent.lock().unwrap());
 
-        // Atomic rename (new inode) resets cleanly.
-        let tmp = dir.join("follow.jsonl.new");
-        std::fs::write(&tmp, format!("{}\n", json!({"id": "task/rot-1", "state": "open", "project": "zeta"}))).unwrap();
-        std::fs::rename(&tmp, &path).unwrap();
-        let after_rot = unclaimed_rows_by_project_cached(&dir, FOLLOW_CAP_BYTES, &mut cache);
-        assert_eq!(after_rot, naive_unclaimed_tail(&path, FOLLOW_CAP_BYTES), "inode rotation parity");
+        // Re-queue fresh inside bound, then remove queue (start completed): offer resumes.
+        sent.lock().unwrap().clear();
+        let mut state2 = IdleAlertState { records_dir: Some(records.clone()), ..IdleAlertState::default() };
+        doc.insert(queue::QUEUED_AT.into(), json!(1000.0));
+        queue::write(&records, "worker-a", &doc).unwrap();
+        state2.evaluate(sample_row(1000.0, 1, 5), 1000.0, &cfg, &unclaimed, &deliver);
+        state2.evaluate(sample_row(1095.0, 1, 5), 1095.0, &cfg, &unclaimed, &deliver);
+        assert!(sent.lock().unwrap().is_empty());
+        queue::remove(&records, "worker-a");
+        state2.evaluate(sample_row(1100.0, 1, 5), 1100.0, &cfg, &unclaimed, &deliver);
+        assert_eq!(sent.lock().unwrap().len(), 1, "after fresh start completes, offer is on again");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

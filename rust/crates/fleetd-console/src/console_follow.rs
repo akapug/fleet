@@ -104,7 +104,7 @@ pub fn live_fleetd_bin(estate: &Path, live: &str) -> Option<PathBuf> {
             }
         }
     }
-    std::env::current_exe()
+    fleetd_infra::proc::own_exe()
         .ok()
         .and_then(|p| std::fs::canonicalize(p).ok())
         .filter(|p| p.is_file())
@@ -217,7 +217,8 @@ pub fn run_walk(argv: &[String], log: &Path, artifact_dir: &Path, work: &Path, t
     if !fh.metadata().ok()?.is_file() {
         return None;
     }
-    let _ = writeln!(fh, "\n$ {}", argv.join(" "));
+    let header = format!("\n$ {}\n", argv.join(" "));
+    let _ = fh.write_all(header.as_bytes());
     let _ = fh.flush();
     let mut cmd = Command::new(prog);
     cmd.args(rest).current_dir(work).env("FAB_ARTIFACT_DIR", artifact_dir);
@@ -228,11 +229,13 @@ pub fn run_walk(argv: &[String], log: &Path, artifact_dir: &Path, work: &Path, t
             got.code()
         }
         Ok(_) => {
-            let _ = writeln!(fh, "console follow step failed to run: timed out after {timeout_s}s");
+            let note = format!("console follow step failed to run: timed out after {timeout_s}s\n");
+            let _ = fh.write_all(note.as_bytes());
             None
         }
         Err(exc) => {
-            let _ = writeln!(fh, "console follow step failed to run: {exc}");
+            let note = format!("console follow step failed to run: {exc}\n");
+            let _ = fh.write_all(note.as_bytes());
             None
         }
     }
@@ -280,7 +283,8 @@ fn build_receipt(
     let mut doc = Map::new();
     doc.insert(
         "agent".into(),
-        json!({"date": today, "findings": tracked_findings.len(), "majors_open": majors_open}),
+        json!({"date": today, "findings": tracked_findings.len(), "majors_open": majors_open,
+            "experimental": findings.iter().filter(|f| f["severity"] == EXPERIMENTAL_FINDING).count()}),
     );
     if let Some(owner) = old
         .and_then(|o| o.get("owner"))
@@ -351,7 +355,7 @@ fn preserves_same_release_browser(
 }
 
 /// Build and write the console-pass receipt (`staging/console_walk.py` `track`/`receipt`/`write`),
-/// calling `mirror_durable` to store the durable envelope + equivalence record when configured.
+/// calling `mirror_durable` to store the durable envelope when configured.
 pub fn write_gate_receipt<F>(
     tree: &Path,
     path: &Path,
@@ -1112,10 +1116,23 @@ impl CdpPageState {
     }
 }
 
+/// Production CDP bound for Page.navigate and the following load wait.
+const OPEN_PAGE_CDP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Open `url` and wait for its load event; what the page did on the way.
 fn open_page(cdp: &mut CdpClient, url: &str) -> Result<CdpPageState, String> {
+    open_page_with_timeout(cdp, url, OPEN_PAGE_CDP_TIMEOUT)
+}
+
+/// As [`open_page`], with an injectable CDP bound so a unit tooth need not wait 30 s.
+fn open_page_with_timeout(cdp: &mut CdpClient, url: &str, timeout: Duration) -> Result<CdpPageState, String> {
     let mut st = CdpPageState::default();
-    let nav = cdp.call("Page.navigate", json!({"url": url}), Duration::from_secs(30), &mut |ev| st.observe(ev));
+    let mut nav = cdp.call("Page.navigate", json!({"url": url}), timeout, &mut |ev| st.observe(ev));
+    // A CDP timeout leaves next_id already incremented; a late reply to the first id is ignored.
+    // fill_buf_until keeps any partial frame. Retry once unless the redirect path already completed.
+    if matches!(&nav, Err(e) if e.contains("cdp read timed out")) && !(st.status != 0 && st.loaded) {
+        nav = cdp.call("Page.navigate", json!({"url": url}), timeout, &mut |ev| st.observe(ev));
+    }
     match nav {
         Ok(_) => {
             // Any loadEventFired queued before Page.navigate committed belonged to a prior page.
@@ -1128,7 +1145,7 @@ fn open_page(cdp: &mut CdpClient, url: &str) -> Result<CdpPageState, String> {
         }
         Err(e) => return Err(format!("{e} (Page.navigate {url})")),
     }
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + timeout;
     while !st.loaded && Instant::now() < deadline {
         match cdp.recv_text(deadline) {
             Ok(Some(text)) => {
@@ -1139,6 +1156,21 @@ fn open_page(cdp: &mut CdpClient, url: &str) -> Result<CdpPageState, String> {
         }
     }
     Ok(st)
+}
+
+/// What a major finding on an Experimental page is called: it is kept and counted, and fails nothing.
+const EXPERIMENTAL_FINDING: &str = "experimental";
+/// The one rule that holds on Experimental pages too: a page's JSON never answers without a session.
+const SESSION_RULE: &str = "json-session";
+
+/// Gate 8 grades the pages the menu lists outside Experimental (goal.rs `GATES`, navplan.rs `ROWS`). A major found on a page
+/// under Experimental becomes an `EXPERIMENTAL_FINDING`. True when no major is left.
+fn grade(findings: &mut [Value]) -> bool {
+    let under = |f: &Value| crate::registry::PAGES.iter().any(|p| f["page"] == p.path && p.group() == crate::navplan::EXPERIMENTAL);
+    for f in findings.iter_mut().filter(|f| f["severity"] == "major" && f["rule"] != SESSION_RULE && under(f)) {
+        f["severity"] = EXPERIMENTAL_FINDING.into();
+    }
+    !findings.iter().any(|f| f["severity"] == "major")
 }
 
 fn cdp_walk_pages(
@@ -1163,7 +1195,7 @@ fn cdp_walk_pages(
     )?;
 
     let mut rows: Vec<Value> = Vec::with_capacity(widths.len() * pages.len());
-    let mut browser_ok = true;
+    let before = findings.len();
     for &w in widths {
         let (label, height) = width_label_and_height(w);
         cdp.call(
@@ -1196,46 +1228,38 @@ fn cdp_walk_pages(
             let (status, page_errors, console_errors, failed_requests) = (st.status, st.page_errors, st.console_errors, st.failed_requests);
 
             if status != 200 {
-                browser_ok = false;
                 findings.push(json!({"rule": "browser-status", "severity": "major", "page": page.path, "width": w, "why": format!("{label} ({w}px) HTTP {status}")}));
             }
             if page_errors > 0 {
-                browser_ok = false;
                 findings.push(json!({"rule": "browser-script-error", "severity": "major", "page": page.path, "width": w, "why": format!("{label} ({w}px) {page_errors} script error(s)")}));
             }
             if body_len == 0 {
-                browser_ok = false;
                 findings.push(json!({"rule": "browser-empty", "severity": "major", "page": page.path, "width": w, "why": format!("{label} ({w}px) empty body")}));
             }
             if !styled {
-                browser_ok = false;
                 findings.push(json!({"rule": "browser-unstyled", "severity": "major", "page": page.path, "width": w, "why": format!("{label} ({w}px) unstyled")}));
             }
             if overflow {
-                let sev = if w >= 768 { browser_ok = false; "major" } else { "minor" };
+                let sev = if w >= 768 { "major" } else { "minor" };
                 findings.push(json!({"rule": "browser-overflow", "severity": sev, "page": page.path, "width": w, "why": format!("{label} ({w}px) scrollWidth {scroll_width} > innerWidth {inner_width}")}));
             }
             // Width asked must equal width got on EVERY row (meta 543508695916). A page laid out at a
             // different width than asked (zoomed browser, missing viewport meta tag) makes every other
             // measurement on that row meaningless, so it is red at every width, not just wide ones.
             if inner_width != u64::from(w) {
-                browser_ok = false;
                 findings.push(json!({"rule": "browser-width-mismatch", "severity": "major", "page": page.path, "width": w, "inner_width": inner_width, "why": format!("{label} ({w}px) laid out at innerWidth {inner_width}, not the requested width")}));
             }
             if split_words > 0 {
-                let sev = if w >= 768 { browser_ok = false; "major" } else { "minor" };
+                let sev = if w >= 768 { "major" } else { "minor" };
                 findings.push(json!({"rule": "browser-split-word", "severity": sev, "page": page.path, "width": w, "split_words": split_words, "why": format!("{label} ({w}px) {split_words} word(s) split across lines")}));
             }
             if scroll_clip > 0 {
-                browser_ok = false;
                 findings.push(json!({"rule": "browser-scroll-clip", "severity": "major", "page": page.path, "width": w, "scroll_clip": scroll_clip, "why": format!("{label} ({w}px) {scroll_clip} .scroll box(es) hide horizontal overflow")}));
             }
             if out_of_box > 0 {
-                browser_ok = false;
                 findings.push(json!({"rule": "browser-out-of-box", "severity": "major", "page": page.path, "width": w, "out_of_box": out_of_box, "why": format!("{label} ({w}px) {out_of_box} element(s) extend outside viewport")}));
             }
             if overlaps > 0 {
-                browser_ok = false;
                 findings.push(json!({"rule": "browser-overlap", "severity": "major", "page": page.path, "width": w, "overlaps": overlaps, "why": format!("{label} ({w}px) {overlaps} overlapping sibling cell(s)")}));
             }
             if console_errors > 0 {
@@ -1267,7 +1291,7 @@ fn cdp_walk_pages(
         }
     }
     Ok(json!({
-        "ok": browser_ok,
+        "ok": grade(&mut findings[before..]),
         "engine": engine,
         "pages": pages.len(),
         "widths": widths,
@@ -1302,15 +1326,13 @@ pub fn walk_local_with_browser(
             Err(why) => findings.push(json!({"rule": "http-status", "severity": "major", "page": page.path, "why": why})),
         }
         let jurl = if page.path == "/" { "/?format=json".to_owned() } else { format!("{}?format=json", page.path) };
+        // The walk has no session, so it checks the door itself: every page's JSON asks for one, but for the probes' own.
         match http_get_local(port, &jurl) {
-            Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
-                Ok(env) => {
-                    let st = env.get("data").and_then(|d| d.get("state")).and_then(Value::as_str).unwrap_or("");
-                    if matches!(st, "refused" | "unread" | "not bound") { findings.push(json!({"rule": "page-state", "severity": "major", "page": page.path, "why": format!("JSON read state {st:?}")})); }
-                }
-                Err(e) => findings.push(json!({"rule": "json-envelope", "severity": "major", "page": page.path, "why": format!("invalid JSON: {e}")})),
+            Ok((401, _)) if page.key != crate::signed::PROBE => {}
+            Ok((200, body)) if page.key == crate::signed::PROBE => if let Err(e) = serde_json::from_str::<Value>(&body) {
+                findings.push(json!({"rule": "json-envelope", "severity": "major", "page": page.path, "why": format!("invalid JSON: {e}")}));
             },
-            Ok((st, _)) => findings.push(json!({"rule": "json-envelope", "severity": "major", "page": page.path, "why": format!("GET {jurl} returned HTTP {st}")})),
+            Ok((st, _)) => findings.push(json!({"rule": SESSION_RULE, "severity": "major", "page": page.path, "why": format!("GET {jurl} without a session returned HTTP {st}")})),
             Err(why) => findings.push(json!({"rule": "json-envelope", "severity": "major", "page": page.path, "why": why})),
         }
     }
@@ -1342,6 +1364,7 @@ pub fn walk_local_with_browser(
     } else {
         None
     };
+    grade(&mut findings);
     let at = fleetd_infra::time::UtcTimestamp::now().map_or_else(|| "1970-01-01T00:00:00Z".into(), fleetd_infra::time::UtcTimestamp::format_utc_seconds);
     let mut walked = json!({ "release": release, "pages": crate::registry::PAGES.len(), "links": links.len(), "links_checked": check_links, "at": at });
     if let Some(b) = browser_val {
@@ -2034,6 +2057,24 @@ mod hardening_tests {
         assert!(!findings.iter().any(|f| f["rule"] == "browser-split-word" && f["width"] != 1024), "no split-word finding at clean widths: {findings:?}");
     }
 
+    /// A fault on an Experimental page is told and counted and fails nothing; the same fault on a page of the main menu fails
+    /// the gate, and a page that answers its JSON without a session fails it wherever it is.
+    #[test]
+    fn a_major_on_an_experimental_page_is_counted_and_not_graded() {
+        let fault = |rule: &str, page: &str| json!({"rule": rule, "severity": "major", "page": page, "why": "x"});
+        for page in crate::registry::PAGES {
+            let mut one = [fault("browser-scroll-clip", page.path)];
+            let listed = crate::navplan::ROWS.iter().find(|row| row.label == crate::navplan::EXPERIMENTAL).unwrap().tabs.iter().any(|(key, _)| *key == page.key);
+            assert_eq!(grade(&mut one), listed, "{}: graded unless the menu lists it under Experimental", page.path);
+        }
+        assert!(!grade(&mut [fault(SESSION_RULE, "/pulse")]), "no page answers without a session");
+        assert!(!grade(&mut [fault("http-status", "/not-a-page")]), "a page nobody lists is graded");
+        let mut found = [fault("browser-overflow", "/pulse"), fault("browser-overflow", "/signing")];
+        grade(&mut found);
+        let receipt = build_receipt(&found, &Map::new(), None, None, "12-22");
+        assert_eq!(receipt["agent"], json!({"date": "12-22", "findings": 2, "majors_open": 1, "experimental": 1}));
+    }
+
     #[test]
     fn http_request_local_keepalive_content_length_chunked_and_eof_return_immediately() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2071,19 +2112,15 @@ mod hardening_tests {
                 let _ = s.read(&mut req);
                 let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\neof-body");
             }
-            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            // Until the test ends, however long: a client that waited for the close would meet its own read timeout, an Err.
+            let _ = done_rx.recv();
             drop(held_sockets);
         });
 
-        let t0 = Instant::now();
         let (st1, body1) = http_request_local(port, "GET", "/cl").unwrap();
         assert_eq!((st1, body1.as_str()), (200, "hello world"));
-        assert!(t0.elapsed() < Duration::from_secs(2), "keep-alive Content-Length blocked: {:?}", t0.elapsed());
-
-        let t1 = Instant::now();
         let (st2, body2) = http_request_local(port, "GET", "/chunked").unwrap();
         assert_eq!((st2, body2.as_str()), (200, "chunk-ok"));
-        assert!(t1.elapsed() < Duration::from_secs(2), "keep-alive chunked blocked: {:?}", t1.elapsed());
 
         let (st3, body3) = http_request_local(port, "GET", "/eof").unwrap();
         assert_eq!((st3, body3.as_str()), (200, "eof-body"));
@@ -2130,19 +2167,16 @@ mod hardening_tests {
                 // Keep socket open just like Chromium's DevTools HTTP/1.1 server ignores Connection: close.
                 held_sockets.push(s);
             }
-            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            let _ = done_rx.recv(); // held to the test's end, so an answer proves the client never waited for the close
             drop(held_sockets);
             methods
         });
 
-        let started = Instant::now();
         let ws = cdp_page_ws_path(port).unwrap();
-        let elapsed = started.elapsed();
         let _ = done_tx.send(());
         let methods = server.join().unwrap();
 
         assert_eq!(ws, "/devtools/page/PUT1");
-        assert!(elapsed < Duration::from_secs(2), "cdp_page_ws_path blocked on keep-alive socket: {elapsed:?}");
         assert!(methods[0].starts_with("GET /json/list "), "unexpected req 0: {:?}", methods[0]);
         assert!(methods[1].starts_with("PUT /json/new?about:blank "), "must use PUT for /json/new: {:?}", methods[1]);
     }
@@ -2175,12 +2209,10 @@ mod hardening_tests {
                 let _ = s.flush();
                 held.push(s);
             }
-            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            let _ = done_rx.recv(); // held to the test's end, so an answer proves the client never waited for the close
             drop(held);
         });
-        let started = Instant::now();
         let ws = cdp_page_ws_path(port).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(ws, "/devtools/page/GET1");
         let _ = done_tx.send(());
         server.join().unwrap();
@@ -2206,7 +2238,7 @@ mod hardening_tests {
                 let _ = s.flush();
                 held.push(s);
             }
-            let _ = done_rx2.recv_timeout(Duration::from_secs(5));
+            let _ = done_rx2.recv();
             drop(held);
         });
         let err = cdp_page_ws_path(port2).unwrap_err();
@@ -2469,6 +2501,68 @@ mod hardening_tests {
         });
         let mut cdp = CdpClient::connect(port, "/devtools/page/T1").unwrap();
         let st = open_page(&mut cdp, "http://127.0.0.1/chat/beta").unwrap();
+        assert_eq!((st.status, st.loaded, st.page_errors), (200, true, 0));
+        server.join().unwrap();
+    }
+
+    /// Fake CDP: the first Page.navigate is left unanswered so the client times out; the second is
+    /// answered. open_page retries Page.navigate once after a CDP timeout, so this tooth passes.
+    #[test]
+    fn open_page_retries_page_navigate_once_after_cdp_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut hbuf = Vec::new();
+            let mut ch = [0u8; 512];
+            while !hbuf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut ch).unwrap();
+                hbuf.extend_from_slice(&ch[..n]);
+            }
+            s.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            ).unwrap();
+            let read_client_text = |stream: &mut TcpStream| -> Value {
+                let mut hdr = [0u8; 2];
+                stream.read_exact(&mut hdr).unwrap();
+                let mut len = (hdr[1] & 0x7f) as usize;
+                if len == 126 {
+                    let mut ext = [0u8; 2];
+                    stream.read_exact(&mut ext).unwrap();
+                    len = u16::from_be_bytes(ext) as usize;
+                }
+                let mut mask = [0u8; 4];
+                stream.read_exact(&mut mask).unwrap();
+                let mut payload = vec![0u8; len];
+                stream.read_exact(&mut payload).unwrap();
+                for (i, b) in payload.iter_mut().enumerate() { *b ^= mask[i & 3]; }
+                serde_json::from_slice(&payload).unwrap()
+            };
+            let send_ws = |stream: &mut TcpStream, msg: &Value| {
+                let bytes = serde_json::to_vec(msg).unwrap();
+                let mut frame = vec![0x81u8];
+                if bytes.len() < 126 {
+                    frame.push(bytes.len() as u8);
+                } else {
+                    frame.push(126);
+                    frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                }
+                frame.extend_from_slice(&bytes);
+                stream.write_all(&frame).unwrap();
+            };
+            let first = read_client_text(&mut s);
+            assert_eq!(first["method"].as_str(), Some("Page.navigate"));
+            // Ignore the first Page.navigate: do not answer, so the client's CDP read times out.
+            let second = read_client_text(&mut s);
+            assert_eq!(second["method"].as_str(), Some("Page.navigate"));
+            let id = second["id"].as_u64().unwrap();
+            send_ws(&mut s, &json!({"method": "Network.responseReceived", "params": {"type": "Document", "response": {"status": 200}}}));
+            send_ws(&mut s, &json!({"id": id, "result": {"frameId": "F1"}}));
+            send_ws(&mut s, &json!({"method": "Page.loadEventFired", "params": {"timestamp": 1.0}}));
+        });
+        let mut cdp = CdpClient::connect(port, "/devtools/page/T1").unwrap();
+        let st = open_page_with_timeout(&mut cdp, "http://127.0.0.1/chat/beta", Duration::from_millis(400)).unwrap();
         assert_eq!((st.status, st.loaded, st.page_errors), (200, true, 0));
         server.join().unwrap();
     }

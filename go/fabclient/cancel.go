@@ -36,8 +36,9 @@ const CancelSettle = 60 * time.Second
 // ExitCancelled is the exit a signalled client ends on: the CANCELLED job's (ExitFor).
 const ExitCancelled = 130
 
-// HeldJob follows a canonical job, which survives client loss by default (client.keep_on_loss). Only an explicitly
-// bounded caller (--cancel-on-exit or FAB_CANCEL_ON_EXIT=1, as scripts/land's gates are), or a door with keep_on_loss
+// HeldJob follows a canonical job, which survives client loss by default (client.keep_on_loss): it goes on
+// waiting without its client, and once it runs it is ended after client.lost_grace_s without one. Only an explicitly
+// bounded caller (--cancel-on-exit or FAB_CANCEL_ON_EXIT=1, as a caller that throws a superseded run away is), or a door with keep_on_loss
 // off, turns TERM/INT into cancellation; a relaunch signal is no evidence of cancellation intent, so a kept job only
 // names how to follow it again. fabd still enforces the admitted wall either way.
 type HeldJob struct {
@@ -83,7 +84,7 @@ func (h *HeldJob) watch(b *Binding, project, jobID, key string, out io.Writer) {
 				h.mu.Unlock()
 				return
 			}
-			errLine("%s: KEPT job %s; re-follow with `fab job wait %s`; gates: `fab gate reconcile`", sig, jobID, jobID)
+			errLine("%s: KEPT job %s (`fab job wait %s` follows it again): a job goes on waiting without its client; once it runs, it is ended after client.lost_grace_s seconds without a client; --detach keeps it always; gates: `fab gate reconcile`", sig, jobID, jobID)
 			code := ExitCancelled
 			if s, ok := sig.(syscall.Signal); ok {
 				code = 128 + int(s)
@@ -92,6 +93,9 @@ func (h *HeldJob) watch(b *Binding, project, jobID, key string, out io.Writer) {
 			h.mu.Unlock()
 			return
 		}
+		// Whoever read these lines may be gone (its pipe closed). A write to it then must not end this client by SIGPIPE
+		// before its cancel is sent.
+		signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 		errLine("%s: cancelling job %s; its log prints when it ends (a second signal prints it now)", sig, jobID)
 		// The cancel and the log ride connections of their own: a master started now would outlive this client.
 		EndShared()

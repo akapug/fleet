@@ -250,15 +250,6 @@
       ],
       "doc": "The durable placement class uses the same mkdir-only allocation contract as fab-scratch-small; no archive or source-retirement authority transfers."
     },
-    "trunk_keeper": {
-      "prefix": "fab ci trunk",
-      "writer": "new",
-      "doc": "Its units (fab-ci-trunk, -incremental, -attribution) run `fleetd tick ci_trunk --apply|--incremental|--attribute --home-repo`, and fleetd's kernel starts them on a land (bones.keeper_lag.start_on_land).",
-      "reads": [],
-      "written_by": [
-        "fab ci trunk"
-      ]
-    },
     "identity-opt-in-grant": {
       "prefix": "fleet identity grant",
       "writer": "new",
@@ -529,7 +520,7 @@
       "written_by": [
         "fleet lanes"
       ],
-      "doc": "Every registered project's lane branches joined to the task each serves, by seat. `fleet lanes check <task-or-commit>` answers read-only, in one line, whether that row's work is ALREADY ON MAIN (YES / NO / UNKNOWN) before a seat opens a lane; it opens none and writes nothing. `fleet lanes blame <path> <line> [--rev REV] [--project NAME] [--json]` answers who wrote one line: the commit `git blame` names at REV (the project's trunk tip when --rev is absent), joined to the lane that carried it (the land door's own record first, the branch's first-parent line next), that lane's task, and the land receipt (the trunk merge and the land_runs row at its tip). Read-only; a part that cannot be proven reads UNKNOWN and is named, and a --rev that resolves to no commit says so."
+      "doc": "Every registered project's lane branches joined to the task each serves, by seat. `fleet lanes check <task-or-commit>` answers read-only, in one line, whether that row's work is ALREADY ON MAIN (YES / NO / UNKNOWN) before a seat opens a lane; it opens none and writes nothing. `fleet lanes blame <path> <line> [--rev REV] [--project NAME] [--json]` answers who wrote one line: the commit `git blame` names at REV (the project's trunk tip when --rev is absent), joined to the lane that carried it (the land door's own record first, the branch's first-parent line next), that lane's task, and the land receipt (the trunk merge and the landing log's row at its tip). Read-only; a part that cannot be proven reads UNKNOWN and is named, and a --rev that resolves to no commit says so."
     },
     "modules": {
       "prefix": "fleet modules",
@@ -1046,6 +1037,17 @@
         "fab maint"
       ]
     },
+    "fab-config": {
+      "prefix": "fab config",
+      "writer": "new",
+      "reads": [
+        "fab config"
+      ],
+      "written_by": [
+        "fab config"
+      ],
+      "doc": "fabc's config verb asks fabd's config.get and config.set for the caller's project: its own config document, one setting written alone (with an end by --until) or whole."
+    },
     "fab-node": {
       "prefix": "fab node",
       "writer": "new",
@@ -1056,9 +1058,10 @@
         "fab node",
         "fab node drain",
         "fab node maintain",
+        "fab node remove",
         "fab node return"
       ],
-      "doc": "fabc's node verb asks fabd's node.drain op (rust/crates/fleetd-fab/src/node_drain.rs): drain and maintain hold a node for maintenance under a drain generation that fences every placement and launch, its holder's own pins included; return runs the health probe and one canary, then clears the hold for that generation only."
+      "doc": "fabc's node verb asks fabd's node.drain op (rust/crates/fleetd-fab/src/node_drain.rs): drain and maintain hold a node for maintenance under a drain generation that fences every placement and launch, its holder's own pins included; return runs the health probe and one canary, then clears the hold for that generation only. remove asks node.remove: the record of a node the inventory no longer names, with no job and no booking there, goes."
     },
     "fab-goal": {
       "prefix": "fab goal",
@@ -1308,11 +1311,13 @@
     "team_set": {
       "prefix": "fleet team set",
       "writer": "new",
-      "reads": [],
+      "reads": [
+        "fleet team"
+      ],
       "written_by": [
         "fleet team set"
       ],
-      "doc": "fleetd's one team writer (rust/crates/fleetd-seats/src/team.rs write_team) writes the team into the authored registry file the lead reader reads (registry-authored.json under the fab home), under <fleet global>/.state/registry.lock, compare-and-set on --expect, in pk.write_json's bytes. Only the project's current lead or a seat holding seats.manage may run it; the owner's door (/api/owner/projects/team) writes through the same writer as the owner. Leaving off --apply is a preview. Bare `fleet team KEY` is the team.read op, unchanged."
+      "doc": "fleetd's one team writer (rust/crates/fleetd-seats/src/team.rs write_team) writes the team into the authored registry file the lead reader reads (registry-authored.json under the fab home), under <fleet global>/.state/registry.lock, compare-and-set on --expect, in pk.write_json's bytes. Only the project's current lead or a seat holding seats.manage may run it; the owner's door (/api/owner/projects/team) writes through the same writer as the owner. Leaving off --apply is a preview. `fleet team PROJECT` reads it for any caller: members, roles, version, who set it and why."
     },
     "who": {
       "prefix": "fleet who",
@@ -1402,17 +1407,6 @@
         "fleet superfan"
       ],
       "doc": "Optional watchers read the land meter and fab host capacity. Guard refusals are observations; the retired friction watcher is absent."
-    },
-    "throughput": {
-      "prefix": "fleet throughput",
-      "writer": "new",
-      "reads": [
-        "fleet throughput"
-      ],
-      "written_by": [
-        "fleet throughput"
-      ],
-      "doc": "The launched-job reflex: the open obligation rows a background Bash launch mints, the rate a tool actually printed in a session transcript, and the measured reference per job class. Both stores are this release's own under its state root: <state root>/throughput-obligations.jsonl, appended under its sibling lock, and <state root>/throughput-expectations.json, replaced under the same lock. The Stop rung is not moved here yet."
     },
     "proc": {
       "prefix": "fleet proc",
@@ -2142,24 +2136,6 @@
       "timeout_s": "consolefollow.timeout_s",
       "doc": "One oneshot every minute: fabd/consolefollow.py walks the live console when the site's console-pass receipt names any other release, after the door's own restart-complete row confirms the flip finished. The walk is a `fab test` job on a node, so this pass holds no browser and serves nothing."
     },
-    "ci_trunk": {
-      "unit": "fab-ci-trunk",
-      "argv": "keeper_lag.argv",
-      "every": "keeper_lag.every",
-      "timeout_s": "keeper_lag.timeout_s"
-    },
-    "ci_trunk_incremental": {
-      "unit": "fab-ci-trunk-incremental",
-      "argv": "keeper_lag.incremental_argv",
-      "every": "keeper_lag.incremental_every",
-      "timeout_s": "keeper_lag.incremental_timeout_s"
-    },
-    "ci_trunk_attribution": {
-      "unit": "fab-ci-trunk-attribution",
-      "argv": "keeper_lag.attribute_argv",
-      "every": "keeper_lag.attribute_every",
-      "timeout_s": "keeper_lag.attribute_timeout_s"
-    },
     "mirror_refresh": {
       "unit": "fab-mirror-refresh",
       "argv": "mirror_refresh.argv",
@@ -2187,6 +2163,11 @@
     }
   },
   "old_timers_off": {
+    "fleet-land-flow": {
+      "verb": "land-flow",
+      "why": "The old lander's board drew its queue every 20 s. The queue is gone.",
+      "answered_by": "fleet land heads reads the new landing system's own log."
+    },
     "fab-utilization-overflow": {
       "verb": "fab-utilization --hours 1 --alarm",
       "why": "",
@@ -2268,7 +2249,7 @@
     "fleet-keeper-lag": {
       "verb": "python3 -I scripts/keeper_lag.py run",
       "why": "fleet 0.1's own keeper-lag timer ran a cold process every 10 min: a fetch, three git reads and a record of its own (keeper-lag.json), to page a keeper that stopped judging main. A private clock beside fleetd's kernel.",
-      "answered_by": "fleetd's kernel: the `trunk-fetch` source fetches the trunk every bones.keeper_lag.fetch_every_s, the `lag` projection reads main's moves against the keeper's judged tip, and the `keeper-lag` subscription starts the keeper's unit past keeper_lag.max_minutes and opens an obligation that pushes the owner once at bones.keeper_lag.page_after_min. `fleet q lag` reads it."
+      "answered_by": "fleetd's kernel: the `trunk-fetch` source fetches the trunk every bones.keeper_lag.fetch_every_s, and the watch over the landing (fleetd-gates watch/stand.rs) reads the engine's own log: a part that stands still or a red nobody mends rings. `fleet q main` reads it."
     },
     "fleet-corpus": {
       "verb": "fleet corpus backup",
@@ -2294,7 +2275,7 @@
     "fleet-p0-autoroute-red": {
       "verb": "fleet capacity autoroute --red",
       "why": "",
-      "answered_by": "The trunk keeper judges main after each land (`fab ci trunk`, fleetd tick ci_trunk), names the land that turned a red and pages its seat; authored work comes from queue_pull.py. `fleet capacity autoroute` refuses by name."
+      "answered_by": "The landing engine (fleetd-land) runs main's tests after each land, takes the change that turned one red out and tells its author; authored work comes from queue_pull.py. `fleet capacity autoroute` refuses by name."
     },
     "fleet-friction-autopilot": {
       "verb": "fleet friction autopilot",
@@ -2407,7 +2388,7 @@
     "fab-gate-canary": {
       "verb": "fab gate canary",
       "why": "The timer kept ticking only to skip.",
-      "answered_by": "fleet 0.1 lands run the focused list and the trunk keeper judges main after each land (`fab ci trunk`); --sliced refuses on fleet 0.1's tree. The table turns the timer off, so the hand drop-in is no longer what holds it."
+      "answered_by": "fleet 0.1 lands run the focused list and the landing engine runs main's whole suite behind each land; --sliced refuses on fleet 0.1's tree. The table turns the timer off, so the hand drop-in is no longer what holds it."
     }
   },
   "probes": {
@@ -2432,8 +2413,8 @@
     "fab cell status": "new",
     "fab ci": "new",
     "fab ci show": "new",
-    "fab ci trunk": "new",
     "fab compose": "new",
+    "fab config": "new",
     "fab derive": "new",
     "fab disk": "new",
     "fab dispatch": "new",
@@ -2456,6 +2437,7 @@
     "fab node": "new",
     "fab node drain": "new",
     "fab node maintain": "new",
+    "fab node remove": "new",
     "fab node return": "new",
     "fab node status": "new",
     "fab nodes": "new",
@@ -2620,6 +2602,7 @@
     "fleet proc": "new",
     "fleet projects": "new",
     "fleet projects list": "new",
+    "fleet team": "new",
     "fleet team set": "new",
     "fleet proxywatch": "new",
     "fleet reflex": "new",
@@ -2675,7 +2658,6 @@
     "fleet notify": "new",
     "fleet proxywatch addr": "new",
     "fleet proxywatch proof": "new",
-    "fleet throughput": "new",
     "fleet tools": "new",
     "fleet transcript": "new",
     "fleet tuning": "new",
@@ -2865,7 +2847,7 @@
         "evidence": "census:174"
       },
       "throughput-probe.sh": {
-        "why": "a lands-per-hour speedometer probe; superseded by `fleet throughput` moving to fleetd (wt/throughput).",
+        "why": "a lands-per-hour speedometer probe; this release does not carry it.",
         "evidence": "census:171"
       }
     }
@@ -3630,12 +3612,6 @@
       "successor": "no known successor in this release; legacy behavior remains unavailable",
       "provenance": "journal/2026-11-15-path-usage-census.md:286; ebdcc3352345:routes.json not_yet; docs/old-verbs.md records demand only; no established equivalent"
     },
-    "fleet team": {
-      "owner": "",
-      "why": "docs/cuts-to-discuss.md proposes dropping project team shares and the owner's answer of record is \"not cut, discuss\" (docs/owner-cut-decisions.md), so it is kept but not ported until that discussion names it dropped or owed",
-      "successor": "no known successor in this release; legacy behavior remains unavailable",
-      "provenance": "journal/2026-11-15-pr7-removals-no-owner-verbs-93.json; job 25b router measurement job_ef2ee50cecc815b074414883"
-    },
     "fleet telegram": {
       "owner": "",
       "why": "The owner's phone bridge was never once used or tested; its token and chat id are unset on the hub, so the verb is removed and recorded retired rather than ported.",
@@ -3689,6 +3665,12 @@
       "why": "Observed retired spelling; explanation only, never execution.",
       "successor": "no known successor in this release; legacy behavior remains unavailable",
       "provenance": "journal/2026-11-15-path-usage-census.md:179; ebdcc3352345:routes.json not_yet; docs/old-verbs.md records demand only; no established equivalent"
+    },
+    "fleet throughput": {
+      "owner": "",
+      "why": "",
+      "successor": "no successor: put the measured rate and its unit beside the claim",
+      "provenance": "ledger/divergences.jsonl drop-fleet-throughput"
     },
     "fleet wiring": {
       "owner": "",

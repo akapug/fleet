@@ -300,6 +300,7 @@ struct Job {
     watch: Held,
     tick: Option<(Rows, Vec<(String, &'static str)>)>,
     opener: Option<Opener>,
+    bounds: Bounds,
     /// Per-input byte-offset cursors for `wants()` to skip unrelated JSONL appends in O(delta).
     cursors: BTreeMap<PathBuf, JsonlCursor>,
 }
@@ -336,6 +337,7 @@ impl Body for Job {
 
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
+        hold(&self.watch).window = (self.bounds)().0.as_secs_f64();
         if let Some((rows, last)) = &mut self.tick {
             // Sync cursors BEFORE reading the union so concurrent appends are inspected on the next wake.
             for (path, cursor) in &mut self.cursors {
@@ -423,20 +425,35 @@ impl Body for Job {
 /// Mount the watch on `bones` under its settings (`bones.bnw.live_max_min`, `bones.bnw.wake_retry_s`); the pulse's clause
 /// over it (`Watch::phrase`, read by `fleet q pulse`).
 pub fn mount(bones: &Bones, rows: Rows, inputs: Vec<PathBuf>, tell: Tell) -> Result<Clause, String> {
-    mount_with(bones, rows, inputs, tell, bones.settings().bnw_window, bones.settings().bnw_wake_retry)
+    let live = bones.live();
+    let bounds = move || {
+        let s = live.now();
+        (s.bnw_window, s.bnw_wake_retry)
+    };
+    // A settings write is an input too: the next look then judges every row by the window as written.
+    let inputs = inputs.into_iter().chain([bones.state_root().join("settings.json")]).collect();
+    mount_bounded(bones, rows, inputs, tell, Arc::new(bounds))
 }
+
+/// The watch's window and its wake's retry, read at each look and each wake.
+type Bounds = Arc<dyn Fn() -> (Duration, Duration) + Send + Sync>;
 
 /// The watch under the bounds given: the tick re-reads `rows` at its start, when one of `inputs` (the union's ledgers and
 /// route index, the native record) moves, and when an owed row reaches its window; `tell` carries the wake.
 pub fn mount_with(bones: &Bones, rows: Rows, inputs: Vec<PathBuf>, tell: Tell, window: Duration, retry: Duration) -> Result<Clause, String> {
-    let mut held = Watch { window: window.as_secs_f64(), ..Watch::default() };
+    mount_bounded(bones, rows, inputs, tell, Arc::new(move || (window, retry)))
+}
+
+fn mount_bounded(bones: &Bones, rows: Rows, inputs: Vec<PathBuf>, tell: Tell, bounds: Bounds) -> Result<Clause, String> {
+    let mut held = Watch { window: bounds().0.as_secs_f64(), ..Watch::default() };
+    // Kept where the start's `bones.bnw.owed_file` says: the instants are read from it once, here.
     held.keep_at(bones.state_root().join(&bones.settings().bnw_owed_file));
     let watch: Held = Arc::new(Mutex::new(held));
-    let job = |tick, opener, cursors| Box::new(Job { watch: Arc::clone(&watch), tick, opener, cursors });
+    let job = |tick, opener, cursors| Box::new(Job { watch: Arc::clone(&watch), bounds: Arc::clone(&bounds), tick, opener, cursors });
     let mount = |inputs, at_start, doc: &str, body| Mount { inputs, due_in: None, at_start, doc: doc.into(), body };
-    let ground = Arc::clone(&watch);
+    let (ground, retry) = (Arc::clone(&watch), Arc::clone(&bounds));
     bones.remedy(REMEDY, true, Box::new(move |b: &Breach| match b.args["row"].as_str() {
-        Some(row) => wake(&ground, row, &tell, retry),
+        Some(row) => wake(&ground, row, &tell, retry().1),
         None => Answer::Done("not woken: no row id".into()),
     }))?;
     let doc = "rows marked with a bnw-override ref and whether each is live [--all]";
@@ -468,6 +485,7 @@ mod hardening_tests {
         map.insert("task/1".to_owned(), Arc::new(row));
         let rows: Rows = Arc::new(move || Ok(Arc::new(map.clone())));
         let mut job = Job {
+            bounds: Arc::new(|| (Duration::from_secs(3600), Duration::from_secs(60))),
             watch: Arc::new(Mutex::new(watch)),
             tick: Some((rows, Vec::new())),
             opener: None,
@@ -490,5 +508,36 @@ mod hardening_tests {
         assert!(!watch.closed_unseen(&marked(Verdict::Owed(100.0))));
         assert!(!watch.closed_unseen(&marked(Verdict::Live)));
         assert!(!watch.closed_unseen(&marked(Verdict::Waiting("task/2".into()))));
+    }
+
+    /// The sub itself, not only the predicate: a red row whose window closed after the last readable fold opens no
+    /// `bnw-live/<row>` (the next fold's missed judgment owns it), and the same row once a fold has read past its
+    /// deadline opens one. Reverting the sub's `closed_unseen` filter fails the first arm (job_c1f6adce3deb2a304857de79).
+    #[test]
+    fn the_sub_opens_no_wake_off_a_fold_that_read_before_the_deadline() {
+        let sub_opens = |stale: bool| {
+            let dir = std::env::temp_dir().join(format!("g5-bnw-sub-unseen-{}-{stale}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join(".state")).unwrap();
+            let bones = crate::Bones::start(&dir).unwrap();
+            // An hour ahead, so the opened obligation's deadline is not reached while the test reads it.
+            let now = secs(now_system_time()) + 3600.0;
+            let since = now - 200.0; // window 120: due = now - 80
+            let read_at = if stale { now - 100.0 } else { now - 50.0 };
+            let mut watch = Watch { window: 120.0, read_at, ..Watch::default() };
+            let row = Marked { owner: Some("seat-a".into()), title: String::new(), verdict: Verdict::Owed(since) };
+            watch.rows.insert("task/1".into(), row);
+            let bounds: Bounds = Arc::new(|| (Duration::from_secs(120), Duration::from_secs(60)));
+            let mut job = Job { watch: Arc::new(Mutex::new(watch)), bounds, tick: None, opener: Some(bones.opener()), cursors: BTreeMap::new() };
+            let mut ctx = Ctx::for_test(UNIX_EPOCH + Duration::from_secs_f64(now));
+            let out = job.run(&mut ctx);
+            let opened = bones.held("bnw-live/task/1").is_some();
+            bones.stop();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(matches!(out, Outcome::Unchanged), "{out:?}");
+            opened
+        };
+        assert!(!sub_opens(true), "a red off a fold that read before the deadline opened bnw-live/task/1");
+        assert!(sub_opens(false), "a red a fold saw past its deadline opened no bnw-live/task/1");
     }
 }

@@ -276,6 +276,19 @@ pub fn render_route_units(
                 )))
             }
         };
+        // AccuracySec: systemd's 1 min default coalesces a short cadence (the land board's 20 s pass ran every
+        // ~minute without it), so a row whose clock must hold names the setting that bounds the slack.
+        let trigger = match row.accuracy {
+            None => trigger,
+            Some(key) => {
+                let value = setting(settings(key)?, key)?;
+                let slack = value
+                    .as_str()
+                    .filter(|s| span(s))
+                    .ok_or_else(|| row.bad(format!("{key} must be a systemd time span")))?;
+                format!("{trigger}\nAccuracySec={slack}")
+            }
+        };
         let timer_text = format!("# fleet route unit: {timer}\n[Unit]\nDescription={stem} {description}\n\n[Timer]\n{trigger}\nUnit={service}\n\n[Install]\nWantedBy=timers.target\n");
         if let Some(watch) = row.watch {
             let watch_value = setting(settings(watch)?, watch)?;
@@ -335,6 +348,7 @@ struct TimerRow<'a> {
     cadence: Cadence<'a>,
     boot: Option<&'a str>,
     spread: Option<&'a str>,
+    accuracy: Option<&'a str>,
     watch: Option<&'a str>,
     scheduled: bool,
     success: Vec<String>,
@@ -446,6 +460,7 @@ impl<'a> TimerRow<'a> {
             cadence,
             boot,
             spread,
+            accuracy: opt("accuracy")?,
             watch: opt("watch")?,
             scheduled,
             success,
@@ -685,11 +700,11 @@ mod tests {
         assert!(body.contains(&format!("\nWorkingDirectory={ESTATE}/live\n")));
         assert!(!body.contains(RELEASE));
         let staged = render(&routes, stage(), &settings).unwrap();
-        let body = text(&staged, "fleet-scope-try-it-fabd-node.service");
+        let body = text(&staged, "fleet-scope-try-it--fabd-node.service");
         assert!(body.contains(&format!("\nExecStart={STAGING}/bin/fleetd tick fabd_node follow --fleet-home {HOME} --release {STAGING} --require-schema-check\n")), "{body}");
         assert!(!body.contains("/live/"));
-        assert!(text(&staged, "fleet-scope-try-it-fabd-node.timer")
-            .contains("\nUnit=fleet-scope-try-it-fabd-node.service\n"));
+        assert!(text(&staged, "fleet-scope-try-it--fabd-node.timer")
+            .contains("\nUnit=fleet-scope-try-it--fabd-node.service\n"));
 
         let argv = settings[SCHEDULER_ARGV].as_array_mut().unwrap();
         argv.push(json!(format!("--release={HELD}")));
@@ -745,14 +760,14 @@ mod tests {
         assert_eq!(
             names,
             [
-                ("fab-scope-try-it-a-watching.path", RouteUnitKind::Path),
+                ("fab-scope-try-it--a-watching.path", RouteUnitKind::Path),
                 (
-                    "fab-scope-try-it-a-watching.service",
+                    "fab-scope-try-it--a-watching.service",
                     RouteUnitKind::Service
                 ),
-                ("fab-scope-try-it-a-watching.timer", RouteUnitKind::Timer),
-                ("fleet-scope-try-it-z-daily.service", RouteUnitKind::Service),
-                ("fleet-scope-try-it-z-daily.timer", RouteUnitKind::Timer),
+                ("fab-scope-try-it--a-watching.timer", RouteUnitKind::Timer),
+                ("fleet-scope-try-it--z-daily.service", RouteUnitKind::Service),
+                ("fleet-scope-try-it--z-daily.timer", RouteUnitKind::Timer),
             ]
         );
         for (name, kind) in &names {
@@ -767,15 +782,15 @@ mod tests {
                 RouteUnitKind::Service => assert!(!body.contains("\n[Install]\n")),
             }
         }
-        assert!(text(&plan, names[0].0).contains("\nPathChanged=/private/user/.settings/selected\nPathChanged=/tmp/clock\nUnit=fab-scope-try-it-a-watching.service\n"));
+        assert!(text(&plan, names[0].0).contains("\nPathChanged=/private/user/.settings/selected\nPathChanged=/tmp/clock\nUnit=fab-scope-try-it--a-watching.service\n"));
         assert!(text(&plan, names[1].0).contains(&format!(
             "\nExecStart={STAGING}/entry-points/fab watch --home={HOME}\n"
         )));
-        assert!(text(&plan, names[2].0).contains("\nOnBootSec=3min\nRandomizedDelaySec=0\nOnUnitActiveSec=1h 30.5min\nUnit=fab-scope-try-it-a-watching.service\n"));
+        assert!(text(&plan, names[2].0).contains("\nOnBootSec=3min\nRandomizedDelaySec=0\nOnUnitActiveSec=1h 30.5min\nUnit=fab-scope-try-it--a-watching.service\n"));
         let daily = text(&plan, names[3].0);
         for line in [
             "Environment=FLEET_ESTATE_SCOPE=try-it",
-            "Environment=FLEETD_SCHEDULED=fleet-scope-try-it-z-daily",
+            "Environment=FLEETD_SCHEDULED=fleet-scope-try-it--z-daily",
             "SuccessExitStatus=3 7",
             "Slice=my-worker.slice",
             "MemoryMax=6G",
@@ -834,13 +849,9 @@ mod tests {
     fn retained_routes_render_against_shipped_catalogs() {
         let routes: Value =
             serde_json::from_str(include_str!("../../../../go/kept-client/routes.json")).unwrap();
-        let fleet: Value = serde_json::from_str(include_str!(
-            "../../fleetd-store/src/settings/shipped_fleet.json"
-        ))
+        let fleet: Value = serde_json::from_str(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")))
         .unwrap();
-        let fab: Value = serde_json::from_str(include_str!(
-            "../../fleetd-store/src/settings/shipped_fab.json"
-        ))
+        let fab: Value = serde_json::from_str(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fab.json")))
         .unwrap();
         let plan = render_route_units(&routes, live(RELEASE), Path::new(HOME), |path, key| {
             assert_eq!(path, Path::new(RELEASE));
@@ -861,11 +872,6 @@ mod tests {
             .contains("\nPathChanged=/private/user/.config/orca/claude-profiles/selected-host\n"));
         assert!(text(&plan, "fleet-upstream-watch.service")
             .contains("\nEnvironment=FLEETD_SCHEDULED=fleet-upstream-watch\n"));
-        assert!(
-            text(&plan, "fab-ci-trunk-incremental.service").contains(&format!(
-                "\nExecStart={ESTATE}/live/bin/fleetd tick ci_trunk --incremental --home-repo\n"
-            ))
-        );
         // calibrate.enabled defaults true: fleet-calibrate bundle is yielded to the resident clock.
         assert!(!plan.files.iter().any(|f| f.name == "fleet-calibrate.service"));
         assert!(!plan.files.iter().any(|f| f.name == "fleet-calibrate.timer"));

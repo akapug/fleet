@@ -416,7 +416,7 @@ pub fn spawn_with_maker(
             let mut buf: Vec<u8> = Vec::new();
             let mut chunk = [0u8; 65536];
             loop {
-                let n = match rdwr.read(&mut chunk) {
+                let n = match fleetd_infra::dutyio::fold("hub-cost-adopt", || rdwr.read(&mut chunk)) {
                     Ok(0) => break,
                     Ok(n) => n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {

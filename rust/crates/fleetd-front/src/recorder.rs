@@ -4,7 +4,7 @@ use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::{open_no_follow, read_no_follow, read_regular, replace_unsynced, ReplaceOptions};
 use fleetd_infra::pyjson::{dumps, dumps_spaced, PyJson};
 use fleetd_infra::regex::{python, Regex};
-use fleetd_infra::time::civil_from_days;
+use fleetd_infra::time::{civil_from_days, now_epoch as now};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub const DAY_BYTES_KEY: &str = "fleetd.front_record_day_bytes";
 pub const CANARY_BYTES_KEY: &str = "fleetd.front_record_canary_bytes";
@@ -236,21 +236,13 @@ fn anchor(home: &str, state_root: &str) -> String {
     }
 }
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
-
 fn round_to(x: f64, places: i32) -> f64 {
     let scale = 10f64.powi(places);
     (x * scale).round() / scale
 }
 
 fn catalog_entry(key: &str) -> Option<&'static Value> {
-    static CATALOG: OnceLock<Value> = OnceLock::new();
-    CATALOG
-        .get_or_init(|| serde_json::from_str(fleetd_store::settings::catalog::SHIPPED_FLEET_JSON).unwrap_or(Value::Null))
-        .get("keys")?
-        .get(key)
+    fleetd_infra::json::compiled_in(fleetd_store::settings::catalog::shipped_fleet_json()).get("keys")?.get(key)
 }
 
 /// A key as the front reads it: its stored value when it is of the catalog's type and inside its bounds, its default
@@ -630,7 +622,7 @@ impl Writer {
                 (batch, std::mem::take(&mut q.gap))
             };
             let tick_due = read_at.elapsed() >= period;
-            self.step(batch, gap, tick_due);
+            fleetd_infra::dutyio::fold("front-record", || self.step(batch, gap, tick_due));
             if tick_due {
                 read_at = Instant::now();
             }

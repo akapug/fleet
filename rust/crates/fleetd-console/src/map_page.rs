@@ -363,10 +363,17 @@ fn box_card(row: &Value, map_age: Option<f64>) -> String {
         let shown = unknown.iter().take(UNKNOWN_SHOWN).copied().collect::<Vec<_>>().join(", ");
         format!(r#"<p class="sub">not read: {}{}</p>"#, esc(&shown), if more > 0 { format!(" and {more} more") } else { String::new() })
     };
+    // A card says what the box is and how much it holds; each booking, server and projection is one press away.
+    let count = |v: &Value| v.as_array().map_or(0, Vec::len);
+    let down = b["serving"].as_array().into_iter().flatten().filter(|r| s(r, "health") == "down").count();
+    let booked: usize = b["booking"]["resources"].as_object().into_iter().flatten().map(|(_, rows)| count(rows)).sum();
+    let says = format!("{booked} booked, {} serving{}", count(&b["serving"]), if down > 0 { format!(", {down} down") } else { String::new() });
+    let holds = format!("{}{}{}{unread}", booking_html(b, &unknown), serving_html(b), purposes_html(b));
+    let holds = if holds.is_empty() { holds } else { format!("<details><summary>{says}</summary>{holds}</details>") };
     // The dashed edge is this card's own style: the shell's stylesheet is every page's weight (the chat page's bar).
-    format!(r#"<div class="node box{}" id="box-{}" data-state="{}"><h3>{} {}</h3><p class="sub">{}</p>{role}{}{}{}{unread}</div>"#,
+    format!(r#"<div class="node box{}" id="box-{}" data-state="{}"><h3>{} {}</h3><p class="sub">{}</p>{role}{holds}</div>"#,
         if unknown_state { r#" unknown" style="border:1px dashed var(--bad)"# } else { "" }, esc(id), if unknown_state { "unknown" } else { state }, esc(id), pill(cls, word),
-        esc(&sub.join(" · ")), booking_html(b, &unknown), serving_html(b), purposes_html(b))
+        esc(&sub.join(" · ")))
 }
 
 /// The boxes region: its freshness, then a card per box. A box map that did not read is UNKNOWN with its reason, and the

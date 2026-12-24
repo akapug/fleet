@@ -1,11 +1,22 @@
 //! A stop is a file under `<home>/stops/active/` and a row in the sealed stops ledger. It names ONE trajectory, a TREE
 //! (that trajectory and everything under it, including children made after the stop), or ALL. `covering` is the first
-//! thing a step reads; a step under a stop takes nothing, in any process, across restarts, until a person lifts it.
+//! thing a step reads; a step under a stop takes nothing, in any process, across restarts, until a person lifts it, or
+//! until a seat's own stop ends because all the work it holds is over ([`end_finished`]).
+//!
+//! WHERE A STOP IS WRITTEN: its file, the sealed stops ledger, and the log of each UNFINISHED trajectory it holds whose
+//! log is in this store's sealed form. A log the resident jobs write (fire.rs `SealedLedger`, no chain sidecar) is
+//! left alone: a row in this form would read there as tampering and end that trajectory.
 
-use crate::fire_store::{make_private, map_of, write_private_json, Home, TRAJ_ENV};
+use crate::fire::FireHome;
+use crate::fire_store::{make_private, map_of, write_private_json, Home, TERMINAL, TRAJ_ENV};
+use fleetd_infra::fire_stops::{ends_itself, unreadable};
+use fleetd_infra::fs::chain;
 use fleetd_infra::json;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
+
+/// How long work under a stop may stand untouched before no loop takes it again ([`end_finished`]).
+const OWED_S: i64 = 86_400;
 
 pub const SCOPES: [&str; 3] = ["one", "tree", "all"];
 
@@ -43,15 +54,23 @@ pub fn active(home: &Home<'_>) -> Result<Vec<Map<String, Value>>, String> {
         match read {
             Some(Value::Object(rec)) => out.push(rec),
             // FAIL CLOSED: an unreadable stop file is still a stop, and one that holds everything.
-            _ => out.push(map_of([
-                ("id", Value::String(name.trim_end_matches(".json").to_owned())),
-                ("scope", Value::String("all".into())),
-                ("why", Value::String("an unreadable stop file holds everything".into())),
-                ("by", Value::String("?".into())),
-            ])),
+            _ => out.push(unreadable(name.trim_end_matches(".json"))),
         }
     }
+    let gone: Vec<_> = standing(home)?.into_iter().filter(|s| out.iter().all(|o| o.get("id") != s.get("id"))).collect();
+    out.extend(gone);
     Ok(out)
+}
+
+/// The stops the ledger holds and no lift row ended. A home that never placed one has no ledger.
+fn standing(home: &Home<'_>) -> Result<Vec<Map<String, Value>>, String> {
+    let ledger = ledger_path(home);
+    match std::fs::symlink_metadata(&ledger) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        _ => fleetd_infra::fs::read_regular(&ledger)
+            .map(|bytes| fleetd_infra::fire_stops::standing(&bytes))
+            .map_err(|e| format!("{} did not read ({e})", ledger.display())),
+    }
 }
 
 /// A tree stop holds a child made AFTER it, which is why the parent chain is walked. `parents` is `{id: parent}` from
@@ -177,6 +196,20 @@ pub fn stop(
     why: &str,
     environ: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<Map<String, Value>, String> {
+    place(home, scope, target, by, why, "person", environ)
+}
+
+/// Place a stop. Refused from a process that runs under a trajectory. `placed_by` is "seat" when a seat placed it for
+/// itself, with no person at its terminal and none named: such a stop may end by itself ([`end_finished`]).
+pub fn place(
+    home: &Home<'_>,
+    scope: &str,
+    target: &str,
+    by: &str,
+    why: &str,
+    placed_by: &str,
+    environ: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Map<String, Value>, String> {
     let under = inside_trajectory(environ, None);
     if !under.is_empty() {
         return Err(format!(
@@ -198,6 +231,7 @@ pub fn stop(
         ("target", if scope != "all" { Value::String(target.to_owned()) } else { Value::Null }),
         ("by", Value::String(by.to_owned())),
         ("why", Value::String(why.to_owned())),
+        ("placed_by", Value::String(placed_by.to_owned())),
         ("at", Value::String(home.stamp())),
     ]);
     write_private_json(&active_dir.join(format!("{sid}.json")), &rec, "the stop")?;
@@ -211,7 +245,7 @@ pub fn stop(
             ("by", Value::String(by.to_owned())),
             ("why", Value::String(why.to_owned())),
         ]);
-        let _ = home.log(&tid, "stop", &data);
+        note(home, &tid, "stop", &data);
     }
     Ok(rec)
 }
@@ -240,33 +274,8 @@ pub fn lift(
     if by.is_empty() {
         return Err("refused: name the person who lifts it (--by NAME)".to_owned());
     }
-    if sid.is_empty() || sid.starts_with('.') || sid.contains(['/', '\\', '\0']) || sid.contains("..") {
-        return Err(format!("invalid stop id {sid}"));
-    }
-    let (active_dir, lifted_dir) = dirs(home)?;
-    let src = active_dir.join(format!("{sid}.json"));
-    let rec = fleetd_infra::fs::read_regular(&src)
-        .ok()
-        .and_then(|b| json::decode::<Value>(&b).ok())
-        .and_then(|v| v.as_object().cloned())
-        .ok_or_else(|| format!("no active stop {sid} (fleet fire stops)"))?;
-    let mut lifted = rec.clone();
-    let at = home.stamp();
-    lifted.insert("lifted_by".into(), Value::String(by.to_owned()));
-    lifted.insert("lifted_why".into(), Value::String(why.to_owned()));
-    lifted.insert("lifted_at".into(), Value::String(at.clone()));
-    write_private_json(&lifted_dir.join(format!("{sid}.json")), &lifted, "the stop")?;
-    // The file MOVES out of active; nothing is deleted.
-    std::fs::rename(&src, lifted_dir.join(format!("{sid}.json.moved")))
-        .map_err(|e| format!("the stop file did not move out of active ({e})"))?;
-    let row = map_of([
-        ("kind", Value::String("lift".into())),
-        ("id", Value::String(sid.to_owned())),
-        ("by", Value::String(by.to_owned())),
-        ("why", Value::String(why.to_owned())),
-        ("at", Value::String(at)),
-    ]);
-    home.append_row(&ledger_path(home), &row)?;
+    let row = map_of([("kind", Value::String("lift".into())), ("by", Value::String(by.to_owned())), ("why", Value::String(why.to_owned()))]);
+    let (rec, lifted) = close(home, sid, "lifted", row)?;
     let scope = rec.get("scope").and_then(Value::as_str).unwrap_or("").to_owned();
     let target = rec.get("target").and_then(Value::as_str).unwrap_or("").to_owned();
     for tid in targets(home, &scope, &target) {
@@ -275,9 +284,151 @@ pub fn lift(
             ("by", Value::String(by.to_owned())),
             ("why", Value::String(why.to_owned())),
         ]);
-        let _ = home.log(&tid, "lift", &data);
+        note(home, &tid, "lift", &data);
     }
     Ok(lifted)
+}
+
+type Row = Map<String, Value>;
+
+/// Close stop `sid` with `row` (its kind, by, why): the record kept under lifted/ with `<how>_*` fields, the ledger's row,
+/// then the file out of active. Answers the stop and its closed record.
+fn close(home: &Home<'_>, sid: &str, how: &str, mut row: Map<String, Value>) -> Result<(Row, Row), String> {
+    if sid.is_empty() || sid.starts_with('.') || sid.contains(['/', '\\', '\0']) || sid.contains("..") {
+        return Err(format!("invalid stop id {sid}"));
+    }
+    let (active_dir, lifted_dir) = dirs(home)?;
+    let src = active_dir.join(format!("{sid}.json"));
+    let held = match std::fs::symlink_metadata(&src) {
+        Ok(_) => None,
+        // Its file is gone and the ledger still holds it: the row ends it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let row = standing(home)?.into_iter().find(|s| s.get("id").and_then(Value::as_str) == Some(sid));
+            Some(row.ok_or_else(|| format!("no active stop {sid} (fleet fire stops)"))?)
+        }
+        Err(e) => return Err(format!("{} did not read ({e})", src.display())),
+    };
+    let filed = held.is_none();
+    let rec = held.unwrap_or_else(|| {
+        fleetd_infra::fs::read_regular(&src)
+            .ok()
+            .and_then(|b| json::decode::<Value>(&b).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_else(|| unreadable(sid))
+    });
+    row.insert("id".into(), Value::String(sid.to_owned()));
+    row.insert("at".into(), Value::String(home.stamp()));
+    let mut closed = rec.clone();
+    for (key, value) in row.iter().filter(|(key, _)| !matches!(key.as_str(), "id" | "kind")) {
+        closed.insert(format!("{how}_{key}"), value.clone());
+    }
+    write_private_json(&lifted_dir.join(format!("{sid}.json")), &closed, "the stop")?;
+    // The row comes before the move, so a ledger that refuses it leaves the stop in force, never lifted with no record.
+    home.append_row(&ledger_path(home), &row)?;
+    // The file MOVES out of active; nothing is deleted.
+    if filed {
+        std::fs::rename(&src, lifted_dir.join(format!("{sid}.json.moved")))
+            .map_err(|e| format!("the stop file did not move out of active ({e})"))?;
+    }
+    Ok((rec, closed))
+}
+
+/// End each seat's stop on one piece of work or one tree whose work is over ([`ends_itself`]): every piece done, failed or
+/// declined. A piece nobody touched for [`OWED_S`] is dead, since no loop takes work that old, so it is declined here with a
+/// row in its own log. The stop ends by a ledger row of its own kind, "ended", that says why and names the dead work.
+/// Nothing is declined while a person's stop, or one on everything, holds any of it. Answers the stops ended.
+pub fn end_finished(home: &Home<'_>, jobs: &FireHome) -> Result<Vec<String>, String> {
+    // A home where no stop was ever placed gets no folder for being read.
+    if !home.root().join("stops/active").exists() && !ledger_path(home).exists() {
+        return Ok(Vec::new());
+    }
+    let stops = active(home)?;
+    let mut ended = Vec::new();
+    for stop in stops.iter().filter(|s| ends_itself(s)) {
+        let field = |key: &str| stop.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let sid = field("id");
+        let held = targets(home, &field("scope"), &field("target"));
+        let mut dead = Vec::new();
+        let mut over = true;
+        for tid in &held {
+            let by_a_person = covering(home, tid, Some(&stops), None)?.iter().any(|s| !ends_itself(s));
+            match piece(home, jobs, tid) {
+                Piece::Over => {}
+                Piece::Dead if !by_a_person => dead.push(tid.clone()),
+                _ => over = false,
+            }
+        }
+        if !over {
+            continue;
+        }
+        for tid in &dead {
+            decline(home, jobs, tid, &sid)?;
+        }
+        let why = if dead.is_empty() { "everything it held is done, failed or declined".to_owned() } else { format!("everything it held is over; {} dead and declined", dead.len()) };
+        let row = map_of([
+            ("kind", Value::String("ended".into())),
+            ("by", Value::String("fleetd".into())),
+            ("why", Value::String(why)),
+            ("dead", Value::from(dead)),
+        ]);
+        close(home, &sid, "ended", row)?;
+        ended.push(sid);
+    }
+    Ok(ended)
+}
+
+enum Piece {
+    Over,
+    Open,
+    Dead,
+}
+
+/// Where one piece of work stands. A record of the resident jobs (it has a `status`) is over when its cure is no longer
+/// due; one of this store's own when its state is terminal. One that does not read is open: what it is cannot be known.
+fn piece(home: &Home<'_>, jobs: &FireHome, tid: &str) -> Piece {
+    let Ok(rec) = home.load(tid) else { return Piece::Open };
+    let text = |key: &str| rec.get(key).and_then(Value::as_str);
+    let old = crate::fire_store::stamp(home.now() - OWED_S as f64);
+    let (over, dead) = if text("status").is_some() {
+        if jobs.log_ledger(tid).verify_and_read().is_err() {
+            return Piece::Open;
+        }
+        let over = matches!(text("status"), Some("completed" | "superseded")) || !crate::resident::cure_due(jobs, tid);
+        (over, rec.get("updated_ts").and_then(Value::as_f64).is_some_and(|at| at < home.now() - OWED_S as f64))
+    } else {
+        (text("state").is_some_and(|s| TERMINAL.contains(&s)), text("updated").is_some_and(|at| at < old.as_str()))
+    };
+    match (over, dead) {
+        (true, _) => Piece::Over,
+        (_, true) => Piece::Dead,
+        _ => Piece::Open,
+    }
+}
+
+/// Give up a dead piece of work, by a row in its own log and, in this store's form, its record's state.
+fn decline(home: &Home<'_>, jobs: &FireHome, tid: &str, sid: &str) -> Result<(), String> {
+    let mut rec = home.load(tid)?;
+    let why = "no loop takes work this old; given up as the stop over it ended";
+    if rec.contains_key("status") {
+        let at = home.now() as u64;
+        return jobs.record_event(tid, "declined", serde_json::json!({"stop": sid, "why": why}), at).map(|_| ()).map_err(|(_, e)| e);
+    }
+    home.log(tid, "declined", &map_of([("stop", Value::String(sid.to_owned())), ("why", Value::String(why.into()))]))?;
+    rec.insert("state".into(), Value::String("declined".into()));
+    home.save(&mut rec)
+}
+
+/// Tell one held trajectory's log, when it can still take a step and its log is in this store's form (module doc).
+fn note(home: &Home<'_>, tid: &str, kind: &str, data: &Map<String, Value>) {
+    let sealed_here = home.log_path(tid).is_ok_and(|log| chain::chain_path(&log).is_file());
+    let ended = || {
+        home.load(tid).is_ok_and(|rec| {
+            rec.get("state").and_then(Value::as_str).is_some_and(|state| TERMINAL.contains(&state))
+        })
+    };
+    if sealed_here && !ended() {
+        let _ = home.log(tid, kind, data);
+    }
 }
 
 fn targets(home: &Home<'_>, scope: &str, target: &str) -> Vec<String> {

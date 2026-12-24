@@ -71,7 +71,9 @@ pub const RETIRED: [(u64, &str, &str); 2] = [
 
 /// The bars this card reads from settings, with the value each takes when the setting is unset or unreadable (the
 /// shipped default).
-pub const BAR_DEFAULTS: [(&str, f64); 15] = [
+pub const BAR_DEFAULTS: [(&str, f64); 17] = [
+    ("goal.main.release_proof_max_age_h", 26.0),
+    ("goal.bar.vm_boot_max_age_h", 6.0),
     ("goal.bar.app_psi_max_pct", 5.0),
     ("goal.bar.due_jobs_no_run_max", 0.0),
     ("goal.bar.unmounted_watches_max", 0.0),
@@ -86,7 +88,7 @@ pub const BAR_DEFAULTS: [(&str, f64); 15] = [
     ("goal.main.lands_per_day_min", 1.0),
     ("stack.hub.resident_growth_mb_h", 200.0),
     ("stack.hub.births_per_s_bar", 150.0),
-    ("stack.land.p50_max_min", 60.0),
+    ("stack.land.p50_max_min", 5.0),
 ];
 
 /// Every bar in [`BAR_DEFAULTS`] as it stands now: the setting (an expiring override honoured) when it reads as a
@@ -306,7 +308,7 @@ mod tests {
         let m: Map<String, Value> = serde_json::from_value(json!({"goal.main.red_minutes_24h_max": 45, "stack.land.p50_max_min": "x"})).unwrap();
         let b = Value::Object(bars(Some(&m), 0.0));
         assert_eq!(bar(Some(&b), "goal.main.red_minutes_24h_max"), 45.0);
-        assert_eq!(bar(Some(&b), "stack.land.p50_max_min"), 60.0, "an unreadable value keeps the default");
+        assert_eq!(bar(Some(&b), "stack.land.p50_max_min"), 5.0, "an unreadable value keeps the default");
         assert_eq!(bar(None, "goal.bar.app_psi_max_pct"), 5.0);
     }
 }

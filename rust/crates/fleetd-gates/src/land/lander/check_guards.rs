@@ -460,6 +460,9 @@ pub(super) fn push_land_losses(
         if !read.ok() { return Err(push_land_err(format!("merges on {base}..{head} did not read: {}\n{UNREAD_OUT}", read.said(300)))); }
         read.out
     };
+    // The paths on which the push would change main at all: a path the tip holds as main does reverts nothing, whatever a
+    // merge below it did. Read once, and only when some merge dropped something.
+    let mut tip_differs: Option<HashSet<String>> = None;
     for (at, line) in parents.lines().enumerate() {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 3 { continue; }
@@ -477,17 +480,40 @@ pub(super) fn push_land_losses(
             }
             continue;
         }
-        let p2_trunk = on_trunk(p2)? && !on_trunk(p1)?;
-        let (trunk_s, lane_s) = if p2_trunk { (p2, p1) } else { (p1, p2) };
-        let mbs = repo.merge_bases(trunk_s, lane_s, walk_max).map_err(|e| push_land_err(format!("merge {} bases did not read: {e}\n{UNREAD_OUT}", short(m))))?;
+        // Which parent is main is read, never taken from its place: exactly one on the trunk is a merge of main. With neither
+        // (two lanes, either of which may have merged main before) or both, each side in turn is asked for main's work.
+        let (on1, on2) = (on_trunk(p1)?, on_trunk(p2)?);
+        let sides: &[(&str, &str)] = match (on1, on2) { (true, false) => &[(p1, p2)], (false, true) => &[(p2, p1)], _ => &[(p1, p2), (p2, p1)] };
+        let two_lanes = !on1 && !on2;
+        let bases = |a: &str, b: &str| repo.merge_bases(a, b, walk_max).map_err(|e| push_land_err(format!("merge {} bases did not read: {e}\n{UNREAD_OUT}", short(m))));
+        let mbs = bases(p1, p2)?;
         let Some(mb) = mbs.first() else { return Err(push_land_err(format!("merge {} joins histories with no merge base, so what it dropped cannot be read\n{UNREAD_OUT}", short(m)))) };
-        let lane_t = diff_name_only(where_, mb, lane_s, timeout).map_err(|e| push_land_err(format!("lane diff unreadable: {e}\n{UNREAD_OUT}")))?;
-        let trunk_t = diff_name_only(where_, mb, trunk_s, timeout).map_err(|e| push_land_err(format!("trunk diff unreadable: {e}\n{UNREAD_OUT}")))?;
-        let dropped: Vec<String> = diff_name_status(where_, trunk_s, m, timeout)
-            .map_err(|e| push_land_err(format!("merge diff unreadable: {e}\n{UNREAD_OUT}")))?
-            .into_iter().filter(|(st, p)| !lane_t.contains(p) && (st == "D" || trunk_t.contains(p))).map(|(_, p)| p).collect();
-        if !dropped.is_empty() {
-            return Err(push_land_err(reverts(&dropped, &format!("after your merge of main at {}", short(m)), trunk_s)));
+        for (side, other) in sides {
+            let other_t = diff_name_only(where_, mb, other, timeout).map_err(|e| push_land_err(format!("lane diff unreadable: {e}\n{UNREAD_OUT}")))?;
+            let side_t = diff_name_only(where_, mb, side, timeout).map_err(|e| push_land_err(format!("trunk diff unreadable: {e}\n{UNREAD_OUT}")))?;
+            let mut lost = diff_name_status(where_, side, m, timeout).map_err(|e| push_land_err(format!("merge diff unreadable: {e}\n{UNREAD_OUT}")))?;
+            lost.retain(|(st, p)| !other_t.contains(p) && (st == "D" || side_t.contains(p)));
+            if lost.is_empty() { continue; }
+            if two_lanes {
+                // Only main's work is asked for: what the side holds of main is the trunk commit `has`. A path the merge left as
+                // `has` or the trunk has it (absent in both, for a file only the lane made) lost at most the lane's own work,
+                // and a changed one is main's only when main changed it since the two lanes parted.
+                let (had, has) = (bases(mb, base)?, bases(side, base)?);
+                let Some(has) = has.first() else { continue };
+                let between = |a: &str, b: &str| diff_name_only(where_, a, b, timeout).map_err(|e| push_land_err(format!("trunk diff unreadable: {e}\n{UNREAD_OUT}")));
+                let brought = match had.first() { Some(had) => between(had, has)?, None => side_t };
+                let (off_held, off_trunk) = (between(has, m)?, between(base, m)?);
+                lost.retain(|(st, p)| off_held.contains(p) && off_trunk.contains(p) && (st == "D" || brought.contains(p)));
+            }
+            let mut dropped: Vec<String> = lost.into_iter().map(|(_, p)| p).collect();
+            if dropped.is_empty() { continue; }
+            if tip_differs.is_none() {
+                tip_differs = Some(diff_name_only(where_, base, head, timeout).map_err(|e| push_land_err(format!("git diff failed: {e}\n{UNREAD_OUT}")))?);
+            }
+            dropped.retain(|p| tip_differs.as_ref().is_some_and(|t| t.contains(p)));
+            if dropped.is_empty() { continue; }
+            let (when, whole) = if two_lanes { ("and a merge of two lanes", base) } else { ("after your merge of main", *side) };
+            return Err(push_land_err(reverts(&dropped, &format!("{when} at {}{}", short(m), if two_lanes { " dropped" } else { "" }), whole)));
         }
     }
     let fp = git::run(where_, &["rev-list", "--first-parent", head, &format!("^{base}")], timeout, &[]);

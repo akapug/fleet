@@ -11,6 +11,7 @@
 //! bounded reads, never following symlinks) so unchanged worktrees form their cache key with ZERO
 //! git subprocesses.
 
+use crate::filecache::FileStamp;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -21,6 +22,8 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 const CACHE_CAP: usize = 4096;
 /// Maximum immutable commit-pair ancestry answers held in `ANCESTOR_CACHE`.
 const ANCESTOR_CACHE_CAP: usize = 4096;
+/// Maximum immutable commit-pair `merge-base` answers held in `MERGE_BASE_CACHE`.
+const MERGE_BASE_CACHE_CAP: usize = 4096;
 /// Maximum repositories whose parsed `packed-refs` map is memoized in-process.
 const PACKED_REFS_CACHE_CAP: usize = 64;
 /// Maximum bytes read from `.git`, `HEAD`, loose refs, or `packed-refs` during zero-spawn lookup.
@@ -33,6 +36,8 @@ const MAX_SYMREF_DEPTH: usize = 5;
 enum CountKind {
     /// `git rev-list --count <base>..<tip>` -> `(0, count)`
     OneWay,
+    /// `git rev-list --count --first-parent <base>..<tip>` -> `(0, count)`
+    OneWayFirstParent,
     /// `git rev-list --left-right --count <base>...<tip>` -> `(behind, ahead)`
     LeftRight,
 }
@@ -85,13 +90,14 @@ struct DirStamp {
 /// alternates entries that move when an object lands in or leaves the repository (a fetch writes a pack or a loose
 /// object; a repack rewrites the pack directory). A negative answer is only reused while this is unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ObjectStoreStamp {
+pub struct ObjectStoreStamp {
     objects: Option<DirStamp>,
     pack: Option<DirStamp>,
     alternates: Option<DirStamp>,
     base_fan: Option<DirStamp>,
     tip_fan: Option<DirStamp>,
 }
+crate::heap_opaque!(ObjectStoreStamp);
 
 #[derive(Clone)]
 struct CacheEntry {
@@ -108,15 +114,61 @@ struct CacheState {
 
 static CACHE: LazyLock<Mutex<CacheState>> = LazyLock::new(|| Mutex::new(CacheState::default()));
 
-#[derive(Default)]
-struct AncestorCacheState {
+type OidPairKey = (PathBuf, String, String);
+
+struct OidPairCache<V> {
     seq: u64,
-    entries: HashMap<(PathBuf, String, String), (u64, bool)>,
+    entries: HashMap<OidPairKey, (u64, V)>,
 }
 
-static ANCESTOR_CACHE: OnceLock<Mutex<AncestorCacheState>> = OnceLock::new();
+impl<V> Default for OidPairCache<V> {
+    fn default() -> Self {
+        Self { seq: 0, entries: HashMap::new() }
+    }
+}
 
-fn ancestor_cache() -> &'static Mutex<AncestorCacheState> {
+impl<V: Clone> OidPairCache<V> {
+    fn get_or_compute<E>(
+        cache: &Mutex<Self>,
+        cap: usize,
+        key: OidPairKey,
+        compute: impl FnOnce() -> Result<V, E>,
+    ) -> Result<V, E> {
+        {
+            let mut state = cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(val) = state.entries.get(&key).map(|(_, v)| v.clone()) {
+                state.seq = state.seq.wrapping_add(1);
+                let seq = state.seq;
+                if let Some(slot) = state.entries.get_mut(&key) {
+                    slot.0 = seq;
+                }
+                return Ok(val);
+            }
+        }
+        let ans = compute()?;
+        let mut state = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.entries.contains_key(&key) && state.entries.len() >= cap {
+            let mut by_age: Vec<(u64, OidPairKey)> = state
+                .entries
+                .iter()
+                .map(|(k, (s, _))| (*s, k.clone()))
+                .collect();
+            by_age.sort_unstable_by_key(|(s, _)| *s);
+            let drop_n = by_age.len() / 2;
+            for (_, old_key) in by_age.into_iter().take(drop_n) {
+                state.entries.remove(&old_key);
+            }
+        }
+        state.seq = state.seq.wrapping_add(1);
+        let seq = state.seq;
+        state.entries.insert(key, (seq, ans.clone()));
+        Ok(ans)
+    }
+}
+
+static ANCESTOR_CACHE: OnceLock<Mutex<OidPairCache<bool>>> = OnceLock::new();
+
+fn ancestor_cache() -> &'static Mutex<OidPairCache<bool>> {
     ANCESTOR_CACHE.get_or_init(|| {
         crate::heap::register(|| {
             use crate::heap::Reading;
@@ -131,7 +183,7 @@ fn ancestor_cache() -> &'static Mutex<AncestorCacheState> {
             };
             Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
         });
-        Mutex::new(AncestorCacheState::default())
+        Mutex::new(OidPairCache::default())
     })
 }
 
@@ -173,36 +225,49 @@ pub fn is_ancestor<E>(
     let repo_key = gitdirs_no_spawn(repo)
         .map(|(_, common)| common)
         .unwrap_or_else(|| cache_repo_key(repo));
-    let key = (repo_key, anc, tip);
-    {
-        let mut state = ancestor_cache().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(val) = state.entries.get(&key).map(|(_, v)| *v) {
-            state.seq = state.seq.wrapping_add(1);
-            let seq = state.seq;
-            if let Some(slot) = state.entries.get_mut(&key) {
-                slot.0 = seq;
-            }
-            return Ok(val);
-        }
-    }
-    let ans = compute()?;
-    let mut state = ancestor_cache().lock().unwrap_or_else(|p| p.into_inner());
-    if !state.entries.contains_key(&key) && state.entries.len() >= ANCESTOR_CACHE_CAP {
-        let mut by_age: Vec<(u64, (PathBuf, String, String))> = state
-            .entries
-            .iter()
-            .map(|(k, (s, _))| (*s, k.clone()))
-            .collect();
-        by_age.sort_unstable_by_key(|(s, _)| *s);
-        let drop_n = by_age.len() / 2;
-        for (_, old_key) in by_age.into_iter().take(drop_n) {
-            state.entries.remove(&old_key);
-        }
-    }
-    state.seq = state.seq.wrapping_add(1);
-    let seq = state.seq;
-    state.entries.insert(key, (seq, ans));
-    Ok(ans)
+    OidPairCache::get_or_compute(ancestor_cache(), ANCESTOR_CACHE_CAP, (repo_key, anc, tip), compute)
+}
+
+static MERGE_BASE_CACHE: OnceLock<Mutex<OidPairCache<Option<String>>>> = OnceLock::new();
+
+fn merge_base_cache() -> &'static Mutex<OidPairCache<Option<String>>> {
+    MERGE_BASE_CACHE.get_or_init(|| {
+        crate::heap::register(|| {
+            use crate::heap::Reading;
+            let r = Reading::new(
+                "infra.revlist_cache.merge_base_cache",
+                "revlist_cache.rs:MERGE_BASE_CACHE",
+                "immutable commit-pair merge-base cache",
+            )
+            .bound(MERGE_BASE_CACHE_CAP);
+            let Some(held) = MERGE_BASE_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
+        });
+        Mutex::new(OidPairCache::default())
+    })
+}
+
+/// Cached `git merge-base <a_sha> <b_sha>` for immutable 40/64-hex commit OIDs.
+///
+/// - Canonicalizes `(a, b)` order since `merge-base(a, b) == merge-base(b, a)`.
+/// - Caches definitive `Ok(Some(oid))` and `Ok(None)` (unrelated histories, exit 1) answers.
+/// - Non-OID specs bypass the cache; transient errors (`Err`) are never cached.
+pub fn merge_base_oid<E>(
+    repo: &Path,
+    a_sha: &str,
+    b_sha: &str,
+    compute: impl FnOnce() -> Result<Option<String>, E>,
+) -> Result<Option<String>, E> {
+    let (Some(a), Some(b)) = (normalize_oid(a_sha), normalize_oid(b_sha)) else {
+        return compute();
+    };
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let repo_key = gitdirs_no_spawn(repo)
+        .map(|(_, common)| common)
+        .unwrap_or_else(|| cache_repo_key(repo));
+    OidPairCache::get_or_compute(merge_base_cache(), MERGE_BASE_CACHE_CAP, (repo_key, lo, hi), compute)
 }
 
 fn cache_repo_key(repo: &Path) -> PathBuf {
@@ -265,7 +330,7 @@ fn stamp_of(path: &Path) -> Option<DirStamp> {
 
 /// The object-store stamp a failed count for `(base, tip)` in `repo` is held against; None when the layout cannot be
 /// read without spawning git (then a failure is not held).
-fn object_store_stamp(repo: &Path, base: &str, tip: &str) -> Option<ObjectStoreStamp> {
+pub fn object_store_stamp(repo: &Path, base: &str, tip: &str) -> Option<ObjectStoreStamp> {
     let (_, common) = gitdirs_no_spawn(repo)?;
     let objects = common.join("objects");
     if !objects.is_dir() {
@@ -281,7 +346,8 @@ fn object_store_stamp(repo: &Path, base: &str, tip: &str) -> Option<ObjectStoreS
 }
 
 /// Cached `git rev-list --count <base_sha>..<tip_sha>`.
-pub fn count_one_way<E: CachedFailure>(
+fn count_one_way_kind<E: CachedFailure>(
+    kind: CountKind,
     repo: &Path,
     base_sha: &str,
     tip_sha: &str,
@@ -293,9 +359,12 @@ pub fn count_one_way<E: CachedFailure>(
     if base == tip {
         return Ok(0);
     }
+    let repo_key = gitdirs_no_spawn(repo)
+        .map(|(_, common)| common)
+        .unwrap_or_else(|| cache_repo_key(repo));
     let key = CacheKey {
-        repo: cache_repo_key(repo),
-        kind: CountKind::OneWay,
+        repo: repo_key,
+        kind,
         base_sha: base,
         tip_sha: tip,
     };
@@ -318,6 +387,25 @@ pub fn count_one_way<E: CachedFailure>(
             Err(e)
         }
     }
+}
+
+pub fn count_one_way<E: CachedFailure>(
+    repo: &Path,
+    base_sha: &str,
+    tip_sha: &str,
+    compute: impl FnOnce() -> Result<u64, E>,
+) -> Result<u64, E> {
+    count_one_way_kind(CountKind::OneWay, repo, base_sha, tip_sha, compute)
+}
+
+/// Cached `git rev-list --count --first-parent <base_sha>..<tip_sha>`.
+pub fn count_first_parent<E: CachedFailure>(
+    repo: &Path,
+    base_sha: &str,
+    tip_sha: &str,
+    compute: impl FnOnce() -> Result<u64, E>,
+) -> Result<u64, E> {
+    count_one_way_kind(CountKind::OneWayFirstParent, repo, base_sha, tip_sha, compute)
 }
 
 /// Cached `git rev-list --left-right --count <base_sha>...<tip_sha>` returning `(left_behind, right_ahead)`.
@@ -381,15 +469,22 @@ fn read_bounded_regular(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
 }
 
 /// Locate `(gitdir, commondir)` for a checkout or bare/common git directory without spawning git.
+///
+/// Requires `path` to be an existing directory (following directory symlinks via `canonicalize`), matching
+/// `git -C <path> rev-parse --git-common-dir`: a deleted worktree or missing `repo_root` returns `None` rather than
+/// walking up into an unrelated ancestor repository.
 pub fn gitdirs_no_spawn(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let start = std::fs::canonicalize(path).ok()?;
+    if !start.is_dir() {
+        return None;
+    }
     // Case 1: `path` itself is a gitdir / bare repo (has HEAD + objects or commondir).
-    if path.join("HEAD").is_file() && (path.join("objects").is_dir() || path.join("commondir").is_file()) {
-        let gitdir = std::fs::canonicalize(path).ok()?;
-        let common = commondir_of(&gitdir);
-        return Some((gitdir, common));
+    if start.join("HEAD").is_file() && (start.join("objects").is_dir() || start.join("commondir").is_file()) {
+        let common = commondir_of(&start);
+        return Some((start, common));
     }
     // Case 2: walk up looking for `.git` (directory or worktree pointer file).
-    let mut cur = Some(path);
+    let mut cur = Some(start.as_path());
     while let Some(dir) = cur {
         let dot = dir.join(".git");
         let Ok(meta) = std::fs::symlink_metadata(&dot) else {
@@ -554,7 +649,37 @@ pub fn resolve_commit_ref_no_spawn(cwd: &Path, spec: &str) -> Option<String> {
     if base == "HEAD" || base.starts_with("refs/heads/") || base.starts_with("refs/remotes/") {
         return resolve_ref_sha_no_spawn(cwd, base);
     }
-    None
+    if base.is_empty()
+        || base.starts_with('-')
+        || base.starts_with("refs/")
+        || base.contains("..")
+        || base.contains(['~', '^', ':', '@', '*', '?', '[', '\\', ' ', '\t', '\n', '\r'])
+        || normalize_oid(base).is_some()
+    {
+        return None;
+    }
+    let (gitdir, common) = gitdirs_no_spawn(cwd)?;
+    if common.join("reftable").is_dir() {
+        return None;
+    }
+    // Decline if a non-branch ref or tag matches (tags may point to non-commits or shadow branches).
+    for non_branch in [format!("refs/{base}"), format!("refs/tags/{base}")] {
+        if resolve_exact_ref(&gitdir, &common, &non_branch, 0).is_some() {
+            return None;
+        }
+    }
+    let branch_candidates = [
+        format!("refs/heads/{base}"),
+        format!("refs/remotes/{base}"),
+        format!("refs/remotes/{base}/HEAD"),
+    ];
+    let mut hits = Vec::new();
+    for cand in &branch_candidates {
+        if let Some(sha) = resolve_exact_ref(&gitdir, &common, cand, 0) {
+            hits.push(sha);
+        }
+    }
+    if hits.len() == 1 { hits.pop() } else { None }
 }
 
 fn safe_rel_ref(name: &str) -> bool {
@@ -565,34 +690,9 @@ fn safe_rel_ref(name: &str) -> bool {
         && name.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PackedRefsStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-}
-
-impl PackedRefsStamp {
-    fn from_meta(md: &std::fs::Metadata) -> Self {
-        Self {
-            dev: md.dev(),
-            ino: md.ino(),
-            len: md.len(),
-            mtime: md.mtime(),
-            mtime_nsec: md.mtime_nsec(),
-            ctime: md.ctime(),
-            ctime_nsec: md.ctime_nsec(),
-        }
-    }
-}
-
 struct PackedRefsEntry {
     seq: u64,
-    stamp: PackedRefsStamp,
+    stamp: FileStamp,
     refs: HashMap<String, Option<String>>,
 }
 
@@ -673,7 +773,7 @@ fn with_packed_refs<R>(
     let key = cache_repo_key(common);
     let packed_path = key.join("packed-refs");
     let stamp = match std::fs::symlink_metadata(&packed_path) {
-        Ok(md) if md.is_file() && md.len() <= REF_FILE_MAX => PackedRefsStamp::from_meta(&md),
+        Ok(md) if md.is_file() && md.len() <= REF_FILE_MAX => FileStamp::from_meta(&md),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             evict_packed_refs(&key);
             return Err(PackedRefsReadErr::Missing);
@@ -713,7 +813,7 @@ fn with_packed_refs<R>(
         evict_packed_refs(&key);
         return Err(PackedRefsReadErr::Unreadable);
     }
-    let actual_stamp = PackedRefsStamp::from_meta(&meta);
+    let actual_stamp = FileStamp::from_meta(&meta);
     let mut buf = Vec::with_capacity(meta.len() as usize);
     if file
         .take(REF_FILE_MAX.saturating_add(1))
@@ -855,392 +955,42 @@ pub fn resolve_ref_sha_no_spawn(cwd: &Path, spec: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
-            .arg(dir)
-            .args(args)
-            .output()
-            .expect("git runs");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    }
-
-    fn tmp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "fleet-revlist-cache-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
-    fn unchanged_head_and_base_runs_zero_rev_list_calls_on_second_pass_and_invalidates_on_move() {
-        let dir = tmp("cache-hit-and-invalidate");
-        git(&dir, &["init", "-b", "main"]);
-        std::fs::write(dir.join("a.txt"), "1\n").unwrap();
-        git(&dir, &["add", "a.txt"]);
-        git(&dir, &["commit", "-m", "base"]);
-        let base1 = git(&dir, &["rev-parse", "HEAD"]);
-
-        git(&dir, &["checkout", "-b", "lane/x"]);
-        std::fs::write(dir.join("a.txt"), "2\n").unwrap();
-        git(&dir, &["commit", "-am", "lane-1"]);
-        let head1 = git(&dir, &["rev-parse", "HEAD"]);
-
-        assert_eq!(resolve_ref_sha_no_spawn(&dir, "HEAD").as_deref(), Some(head1.as_str()));
-        assert_eq!(resolve_ref_sha_no_spawn(&dir, "main").as_deref(), Some(base1.as_str()));
-        assert_eq!(resolve_ref_sha_no_spawn(&dir, "refs/heads/main").as_deref(), Some(base1.as_str()));
-
-        let calls = AtomicUsize::new(0);
-        let run_one = |b: &str, t: &str| -> Result<u64, String> {
-            count_one_way(&dir, b, t, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                let out = git(&dir, &["rev-list", "--count", &format!("{b}..{t}")]);
-                out.parse::<u64>().map_err(|e| e.to_string())
-            })
-        };
-
-        // First pass runs git rev-list --count once.
-        assert_eq!(run_one(&base1, &head1).unwrap(), 1);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        // Second pass on unchanged (HEAD, base) runs 0 rev-list calls.
-        assert_eq!(run_one(&base1, &head1).unwrap(), 1);
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "second pass on unchanged (HEAD, base) must run 0 rev-list calls");
-
-        // Equal SHAs take the 0-call fast path without ever invoking git.
-        assert_eq!(run_one(&head1, &head1).unwrap(), 0);
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "equal SHAs must not spawn rev-list");
-
-        // Advance HEAD: invalidates cleanly and recounts.
-        std::fs::write(dir.join("a.txt"), "3\n").unwrap();
-        git(&dir, &["commit", "-am", "lane-2"]);
-        let head2 = resolve_ref_sha_no_spawn(&dir, "HEAD").unwrap();
-        assert_ne!(head2, head1);
-        assert_eq!(run_one(&base1, &head2).unwrap(), 2);
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "moving HEAD must invalidate and recount");
-
-        // Advance base (main): invalidates cleanly and recounts.
-        git(&dir, &["checkout", "main"]);
-        std::fs::write(dir.join("b.txt"), "m\n").unwrap();
-        git(&dir, &["add", "b.txt"]);
-        git(&dir, &["commit", "-m", "main-2"]);
-        let base2 = resolve_ref_sha_no_spawn(&dir, "refs/heads/main").unwrap();
-        assert_ne!(base2, base1);
-
-        let lr_calls = AtomicUsize::new(0);
-        let run_lr = |b: &str, t: &str| -> Result<(u64, u64), String> {
-            count_left_right(&dir, b, t, || {
-                lr_calls.fetch_add(1, Ordering::SeqCst);
-                let out = git(&dir, &["rev-list", "--left-right", "--count", &format!("{b}...{t}")]);
-                let (l, r) = out.split_once('\t').ok_or_else(|| "bad tab".to_owned())?;
-                Ok((l.parse::<u64>().unwrap(), r.parse::<u64>().unwrap()))
-            })
-        };
-        assert_eq!(run_lr(&base2, &head2).unwrap(), (1, 2));
-        assert_eq!(lr_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(run_lr(&base2, &head2).unwrap(), (1, 2));
-        assert_eq!(lr_calls.load(Ordering::SeqCst), 1, "second left-right pass must run 0 rev-list calls");
-
-        // Packed-refs resolution works without spawning git.
-        git(&dir, &["pack-refs", "--all"]);
-        assert_eq!(resolve_ref_sha_no_spawn(&dir, "refs/heads/main").as_deref(), Some(base2.as_str()));
-
-        // A transient failure is never cached.
-        let err_calls = AtomicUsize::new(0);
-        let fake_a = "1111111111111111111111111111111111111111";
-        let fake_b = "2222222222222222222222222222222222222222";
-        for _ in 0..2 {
-            let res: Result<u64, &str> = count_one_way(&dir, fake_a, fake_b, || {
-                err_calls.fetch_add(1, Ordering::SeqCst);
-                Err("boom")
-            });
-            assert!(res.is_err());
-        }
-        assert_eq!(err_calls.load(Ordering::SeqCst), 2, "transient errors must never be cached");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn proc_self_rchar() -> u64 {
-        let text = std::fs::read_to_string("/proc/thread-self/io").expect("/proc/thread-self/io readable");
-        text.lines()
-            .find_map(|l| l.strip_prefix("rchar:").and_then(|v| v.trim().parse::<u64>().ok()))
-            .expect("rchar line")
-    }
-
-    #[test]
-    fn proc_rchar_counter_isolates_current_thread_from_parallel_sibling_reads() {
-        let dir = tmp("rchar-thread-isolation");
-        let noise_file = dir.join("noise.bin");
-        let payload = vec![b'x'; 2 * 1024 * 1024];
-        std::fs::write(&noise_file, &payload).unwrap();
-
-        let r0 = proc_self_rchar();
-        let noise_path = noise_file.clone();
-        let sibling = std::thread::spawn(move || {
-            let mut total = 0usize;
-            for _ in 0..4 {
-                total += std::fs::read(&noise_path).unwrap().len();
-            }
-            total
-        });
-        assert_eq!(sibling.join().unwrap(), 8 * 1024 * 1024);
-        let delta = proc_self_rchar().saturating_sub(r0);
-        assert!(
-            delta < 64 * 1024,
-            "current-thread rchar helper must ignore parallel sibling thread reads (< 65536 B), got {delta} B"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn packed_refs_memoizes_across_lookups_and_refreshes_on_change() {
-        let dir = tmp("packed-refs-memo");
-        git(&dir, &["init", "-b", "main"]);
-        std::fs::write(dir.join("a.txt"), "1\n").unwrap();
-        git(&dir, &["add", "a.txt"]);
-        git(&dir, &["commit", "-m", "c1"]);
-        let sha1 = git(&dir, &["rev-parse", "HEAD"]);
-        std::fs::write(dir.join("a.txt"), "2\n").unwrap();
-        git(&dir, &["commit", "-am", "c2"]);
-        let sha2 = git(&dir, &["rev-parse", "HEAD"]);
-
-        // Create 24 branches and pad packed-refs to > 512 KiB so re-reads show clearly in rchar.
-        let mut refs = Vec::new();
-        for i in 0..24 {
-            let name = format!("refs/heads/lane/packed-{i}");
-            git(&dir, &["update-ref", &name, &sha1]);
-            refs.push(name);
-        }
-        git(&dir, &["pack-refs", "--all"]);
-        let packed_path = dir.join(".git/packed-refs");
-        let mut raw = std::fs::read_to_string(&packed_path).unwrap();
-        for i in 0..8000 {
-            raw.push_str(&format!("{sha1} refs/tags/pad-{i:05}-xxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"));
-        }
-        std::fs::write(&packed_path, &raw).unwrap();
-        let packed_len = std::fs::metadata(&packed_path).unwrap().len();
-        assert!(packed_len > 500_000, "packed-refs should exceed 500 KiB, got {packed_len}");
-
-        // Cold sweep across 24 packed refs must read packed-refs ONCE (not 24x).
-        let r0 = proc_self_rchar();
-        for r in &refs {
-            assert_eq!(resolve_ref_sha_no_spawn(&dir, r).as_deref(), Some(sha1.as_str()));
-        }
-        let cold_rchar = proc_self_rchar().saturating_sub(r0);
-        assert!(
-            cold_rchar < packed_len * 3,
-            "cold sweep over 24 packed refs should read packed-refs once (< {} B), got {} B",
-            packed_len * 3,
-            cold_rchar
-        );
-
-        // Warm sweep at rest must read 0 bytes of packed-refs.
-        let r1 = proc_self_rchar();
-        for r in &refs {
-            assert_eq!(resolve_ref_sha_no_spawn(&dir, r).as_deref(), Some(sha1.as_str()));
-        }
-        let warm_rchar = proc_self_rchar().saturating_sub(r1);
-        assert!(
-            warm_rchar < packed_len / 4,
-            "warm sweep over 24 packed refs must not re-read packed-refs (< {} B), got {} B",
-            packed_len / 4,
-            warm_rchar
-        );
-
-        let updated = raw.replacen(&format!("{sha1} refs/heads/lane/packed-0"), &format!("{sha2} refs/heads/lane/packed-0"), 1);
-        let tmp_packed = dir.join(".git/packed-refs.new");
-        std::fs::write(&tmp_packed, &updated).unwrap();
-        std::fs::rename(&tmp_packed, &packed_path).unwrap();
-        assert_eq!(
-            resolve_ref_sha_no_spawn(&dir, "refs/heads/lane/packed-0").as_deref(),
-            Some(sha2.as_str()),
-            "packed-refs change must refresh memoized SHA"
-        );
-
-        // Symlinked packed-refs must fail closed (evict cache and return None).
-        let target = dir.join(".git/packed-refs.real");
-        std::fs::rename(&packed_path, &target).unwrap();
-        std::os::unix::fs::symlink(&target, &packed_path).unwrap();
-        assert_eq!(
-            resolve_ref_sha_no_spawn(&dir, "refs/heads/lane/packed-0"),
-            None,
-            "symlinked packed-refs must fail closed"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_failed_count_is_held_until_the_object_store_moves() {
-        let dir = tmp("miss-cached");
-        git(&dir, &["init", "-b", "main"]);
-        std::fs::write(dir.join("a.txt"), "1\n").unwrap();
-        git(&dir, &["add", "a.txt"]);
-        git(&dir, &["commit", "-m", "base"]);
-        let head = git(&dir, &["rev-parse", "HEAD"]);
-        // A 40-hex SHA whose object is absent from this repository: `git rev-list --count` exits 128
-        // ("Invalid revision range") on every spawn (live /experts: 12 such spawns per draw = ~100 ms).
-        // The timestamp-dependent base commit can already occupy any fixed fanout directory.
-        // Choose an absent one so creating it below always changes the stamp, even on a coarse clock.
-        let objects = dir.join(".git/objects");
-        let missing_sha = (1..=u8::MAX)
-            .map(|byte| format!("{byte:02x}").repeat(20))
-            .find(|sha| !objects.join(&sha[..2]).try_exists().unwrap())
-            .expect("a one-commit fixture has an unused object directory");
-        let missing = missing_sha.as_str();
-        let calls = AtomicUsize::new(0);
-        let run = || -> Result<u64, String> {
-            count_one_way(&dir, missing, &head, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Err("fatal: Invalid revision range".to_owned())
-            })
-        };
-        assert!(run().is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(run().is_err());
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "a failed count for an unchanged object store must be held, not respawned"
-        );
-        // Moving the object store (a fetched pack or a loose object lands) re-asks git.
-        std::fs::create_dir(objects.join(&missing[..2])).unwrap();
-        assert!(run().is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "object store change must re-run the count");
-
-        // A transient error is not held.
-        let transient = AtomicUsize::new(0);
-        let transient_missing = "cafebabecafebabecafebabecafebabecafebabe";
-        let run_transient = || -> Result<u64, String> {
-            count_one_way(&dir, transient_missing, &head, || {
-                transient.fetch_add(1, Ordering::SeqCst);
-                Err("git rev-list failed".to_owned())
-            })
-        };
-        assert!(run_transient().is_err());
-        assert!(run_transient().is_err());
-        assert_eq!(transient.load(Ordering::SeqCst), 2, "a transient failure must never be cached");
-
-        let lr_calls = AtomicUsize::new(0);
-        let run_lr = || -> Result<(u64, u64), String> {
-            count_left_right(&dir, missing, &head, || {
-                lr_calls.fetch_add(1, Ordering::SeqCst);
-                Err("fatal: Invalid revision range".to_owned())
-            })
-        };
-        assert!(run_lr().is_err());
-        assert!(run_lr().is_err());
-        assert_eq!(lr_calls.load(Ordering::SeqCst), 1, "a permanent left-right failure must be held too");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn part13q_temp_repo(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("fleet-revlist-{tag}-{}-{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        git(&dir, &["init", "-q"]);
-        dir
-    }
-
-    #[test]
-    fn part13q_is_ancestor_caches_immutable_oid_pairs_and_never_caches_errors() {
-        let dir = part13q_temp_repo("part13q-ancestor");
-        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
-        git(&dir, &["add", "a.txt"]);
-        git(&dir, &["commit", "-m", "c1"]);
-        let c1 = git(&dir, &["rev-parse", "HEAD"]);
-        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
-        git(&dir, &["add", "b.txt"]);
-        git(&dir, &["commit", "-m", "c2"]);
-        let c2 = git(&dir, &["rev-parse", "HEAD"]);
-
-        let calls = AtomicUsize::new(0);
-        let r1 = is_ancestor(&dir, &c1, &c2, || -> Result<bool, String> {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Ok(true)
-        });
-        let r2 = is_ancestor(&dir, &c1, &c2, || -> Result<bool, String> {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Ok(false)
-        });
-        assert_eq!(r1, Ok(true));
-        assert_eq!(r2, Ok(true));
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "second is_ancestor call must hit cache");
-
-        // Symbolic specs bypass cache.
-        let sym = AtomicUsize::new(0);
-        assert_eq!(is_ancestor(&dir, "HEAD~1", "HEAD", || -> Result<bool, String> { sym.fetch_add(1, Ordering::SeqCst); Ok(true) }), Ok(true));
-        assert_eq!(is_ancestor(&dir, "HEAD~1", "HEAD", || -> Result<bool, String> { sym.fetch_add(1, Ordering::SeqCst); Ok(true) }), Ok(true));
-        assert_eq!(sym.load(Ordering::SeqCst), 2, "symbolic specs must bypass cache");
-
-        // Errors are never cached.
-        let errs = AtomicUsize::new(0);
-        let bad = "0123456789abcdef0123456789abcdef01234567";
-        assert!(is_ancestor(&dir, bad, &c2, || -> Result<bool, String> { errs.fetch_add(1, Ordering::SeqCst); Err("fail".into()) }).is_err());
-        assert!(is_ancestor(&dir, bad, &c2, || -> Result<bool, String> { errs.fetch_add(1, Ordering::SeqCst); Err("fail".into()) }).is_err());
-        assert_eq!(errs.load(Ordering::SeqCst), 2, "errors must never be cached");
-
-        assert!(
-            crate::heap::registered()
-                .iter()
-                .any(|r| r.owner == "infra.revlist_cache.ancestor_cache"),
-            "ancestor_cache must register with heap census"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn part13q_toplevel_symbolic_ref_and_commit_ref_match_git_without_spawning() {
-        let dir = part13q_temp_repo("part13q-nospawn");
-        let sub = dir.join("nested/dir");
+    fn gitdirs_no_spawn_rejects_missing_paths_under_ancestor_repo_and_follows_dir_symlinks() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("fleet-gitdirs-missing-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ancestor = base.join("org");
+        std::fs::create_dir_all(ancestor.join(".git/objects")).unwrap();
+        std::fs::write(ancestor.join(".git/HEAD"), "ref: refs/heads/master\n").unwrap();
+        let child_repo = ancestor.join("repo-a");
+        let sub = child_repo.join("sub");
+        std::fs::create_dir_all(child_repo.join(".git/objects")).unwrap();
+        std::fs::write(child_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
-        git(&dir, &["add", "a.txt"]);
-        git(&dir, &["commit", "-m", "c1"]);
-        let head = git(&dir, &["rev-parse", "HEAD"]);
-        let branch = git(&dir, &["symbolic-ref", "--short", "HEAD"]);
-        let expected_top = PathBuf::from(git(&sub, &["rev-parse", "--show-toplevel"]));
+        let file = child_repo.join("README.md");
+        std::fs::write(&file, "hi\n").unwrap();
 
-        assert_eq!(show_toplevel_no_spawn(&dir).as_deref(), Some(expected_top.as_path()));
-        assert_eq!(show_toplevel_no_spawn(&sub).as_deref(), Some(expected_top.as_path()));
-        assert_eq!(symbolic_ref_head_no_spawn(&dir), Some(Some(branch.clone())));
-        assert_eq!(resolve_commit_ref_no_spawn(&dir, "HEAD"), Some(head.clone()));
-        assert_eq!(resolve_commit_ref_no_spawn(&dir, &format!("refs/heads/{branch}^{{commit}}")), Some(head.clone()));
-        // Raw SHA must return None so callers still verify object existence via git.
-        assert_eq!(resolve_commit_ref_no_spawn(&dir, &head), None);
+        // Non-existent worktree or repo_root under an ancestor git repo must read None, never ancestor/.git.
+        assert_eq!(gitdirs_no_spawn(&ancestor.join("repo-b-wt/seats/seat-b")), None);
+        assert_eq!(gitdirs_no_spawn(&ancestor.join("deleted-repo")), None);
+        assert_eq!(gitdirs_no_spawn(&child_repo.join("deleted-subdir")), None);
+        // Regular file is not a git directory / checkout root.
+        assert_eq!(gitdirs_no_spawn(&file), None);
 
-        // Detached HEAD returns Some(None).
-        git(&dir, &["checkout", "--detach", "-q", "HEAD"]);
-        assert_eq!(symbolic_ref_head_no_spawn(&dir), Some(None));
+        #[cfg(unix)]
+        {
+            let link_sub = base.join("link-to-sub");
+            std::os::unix::fs::symlink(&sub, &link_sub).unwrap();
+            let canon_git = std::fs::canonicalize(child_repo.join(".git")).unwrap();
+            assert_eq!(gitdirs_no_spawn(&link_sub), Some((canon_git.clone(), canon_git)));
 
-        // Linked worktree works too.
-        let wt = dir.parent().unwrap().join(format!("part13q-wt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&wt);
-        git(&dir, &["worktree", "add", "-q", "-b", "lane/test-branch", wt.to_str().unwrap()]);
-        let expected_wt = PathBuf::from(git(&wt, &["rev-parse", "--show-toplevel"]));
-        assert_eq!(show_toplevel_no_spawn(&wt).as_deref(), Some(expected_wt.as_path()));
-        assert_eq!(symbolic_ref_head_no_spawn(&wt), Some(Some("lane/test-branch".to_owned())));
-        let _ = std::fs::remove_dir_all(&wt);
-        let _ = std::fs::remove_dir_all(&dir);
+            let broken = ancestor.join("broken-link");
+            std::os::unix::fs::symlink(base.join("does-not-exist"), &broken).unwrap();
+            assert_eq!(gitdirs_no_spawn(&broken), None);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

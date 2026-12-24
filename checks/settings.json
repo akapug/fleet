@@ -2,5 +2,35 @@
   "binary_roots": [
     "fleetd-front",
     "fleetd-fab"
-  ]
+  ],
+  "unscanned_dirs": [
+    ".git",
+    "target",
+    "vendor",
+    "patched",
+    "__pycache__"
+  ],
+  "leak": {
+    "patterns": [
+      {
+        "class": "EMAIL",
+        "name": "an email address",
+        "regex": "(?:^|[^A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,})"
+      }
+    ],
+    "synthetic": {
+      "EMAIL": [
+        "*@example.com",
+        "*@example.org",
+        "*@example.net",
+        "*@example.invalid"
+      ]
+    },
+    "names_keys": [
+      "private-names",
+      "export-private-names"
+    ],
+    "allow_file": "checks/leak-allow.json",
+    "id_len": 12
+  }
 }

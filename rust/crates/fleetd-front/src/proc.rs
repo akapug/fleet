@@ -102,7 +102,7 @@ fn serve_at(settings: &FleetSettings, proc_root: &Path, args: &[String]) -> CliA
     }
     let allowed = match read_allowlist(settings) {
         Ok(allowed) => allowed,
-        Err(why) => return crate::sessioncat::defer("proc", why),
+        Err(why) => return fleetd_seats::sessions_catalog::defer("proc", why),
     };
     let named: Vec<&str> = keys_raw
         .split(',')
@@ -152,11 +152,6 @@ fn serve_at(settings: &FleetSettings, proc_root: &Path, args: &[String]) -> CliA
     };
     let rc = if lines.is_empty() { 1 } else { 0 };
     CliAnswer { lines, notes, rc }
-}
-
-/// Whether `fleet proc` writes: it never does (it reads `/proc`).
-pub fn writes(_args: &[&str]) -> bool {
-    false
 }
 
 #[cfg(test)]

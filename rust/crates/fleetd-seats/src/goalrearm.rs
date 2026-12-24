@@ -16,11 +16,6 @@ const MAX_SEEN_ENTRIES: usize = 2048;
 const MAX_DONE_ENTRIES: usize = 4096;
 const MAX_TRANSCRIPT_ENTRIES: usize = 2048;
 
-fn now_ns() -> i64 {
-    fleetd_infra::time::unix_now_ns()
-        .map_or(0, |ns| ns.clamp(0, i128::from(i64::MAX)) as i64)
-}
-
 /// Bounded, racy-clean cache of positive `(config_home, session) -> transcript path` lookups.
 ///
 /// Reuses the settled `Stamp` of `<home>/projects` plus a single `symlink_metadata` regular-file check on the
@@ -46,7 +41,7 @@ impl TranscriptCache {
             return None;
         };
         let dir_stamp = Stamp::of(&dir_meta);
-        let settled = dir_stamp.settled(now_ns(), RACY_WINDOW_NS);
+        let settled = dir_stamp.settled(crate::foldresume::now_ns(), RACY_WINDOW_NS);
         if settled {
             if let Some((cached_dir_stamp, cached_path)) = self.entries.get(&key) {
                 if *cached_dir_stamp == dir_stamp
@@ -141,6 +136,8 @@ pub trait Seams {
         self.binding(seat, record)
     }
     fn idle(&self, seat: &str, session: &str, now: f64) -> (Option<String>, Option<f64>);
+    /// How many helpers of the seat run now ([`crate::duty::SeatsDuty::helpers_running`]); None is UNKNOWN.
+    fn helpers(&self, seat: &str, record: &Value) -> Option<usize>;
     fn type_goal(&self, seat: &str, record: &Value, line: &str) -> Result<(), String>;
     fn lead(&self, seat: &str, record: &Value) -> String;
     fn post(&self, text: &str, dm: &str, key: &str) -> Result<(), String>;
@@ -204,7 +201,7 @@ pub fn cleared_goal(lines: &[&str]) -> Option<ClearedGoal> {
     met.map(|(condition, at)| ClearedGoal { at, condition, ordinary: true })
 }
 
-pub fn row_text(seat: &str, cleared: &ClearedGoal, typed: bool, why: &str) -> String {
+pub fn row_text(seat: &str, cleared: &ClearedGoal, typed: bool, why: &str, helpers: Option<usize>) -> String {
     let cond: String = cleared.condition.chars().take(200).collect();
     if typed {
         format!(
@@ -214,17 +211,21 @@ pub fn row_text(seat: &str, cleared: &ClearedGoal, typed: bool, why: &str) -> St
             cleared.at
         )
     } else {
+        let by_hand = if helpers == Some(0) {
+            format!("`fleet seat relaunch {seat}` (a resumed seat re-reads its session), or type `/goal {cond}` into its pane.")
+        } else {
+            format!("type `/goal {cond}` into its pane, and {}.", fleetd_bones::seat_passes::keep_up(helpers))
+        };
         format!(
             "[fleet goal-rearm] {seat}'s harness /goal was cleared at {} by an API auth error and \
-             the seat is idle, but the goal could not be typed back: {why}. Re-arm it by hand: \
-             `fleet seat relaunch {seat}` (a resumed seat re-reads its session), or type `/goal {cond}` into its pane.",
+             the seat is idle, but the goal could not be typed back: {why}. Re-arm it by hand: {by_hand}",
             cleared.at
         )
     }
 }
 
 fn read_tail_lines(path: &Path, tail_bytes: usize) -> Result<Vec<String>, String> {
-    let (buf, truncated) = fleetd_infra::fs::read_no_follow(path, tail_bytes.max(1024) as u64, true)
+    let (buf, truncated) = fleetd_infra::transcript::tail(path, tail_bytes.max(1024) as u64)
         .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&buf);
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -249,6 +250,7 @@ fn read_latch(state_dir: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
+// writes: fleet's own
 fn write_latch(state_dir: &Path, doc: &Map<String, Value>) -> Result<(), String> {
     let _ = fleetd_infra::fs::create_private_dirs(state_dir);
     let path = state_dir.join(RECORD);
@@ -287,7 +289,7 @@ impl Watch {
             return Err(format!("{}: not a regular file", path.display()));
         }
         let stamp = Stamp::of(&meta);
-        let settled = stamp.settled(now_ns(), RACY_WINDOW_NS);
+        let settled = stamp.settled(crate::foldresume::now_ns(), RACY_WINDOW_NS);
         if settled {
             if let Some((prev_path, prev_stamp, prev_tail, prev)) = self.seen.get(seat) {
                 if prev_path == path && *prev_stamp == stamp && *prev_tail == tail_bytes {
@@ -341,6 +343,12 @@ impl Watch {
             }
             active_seats.insert(seat.clone());
             let Ok(bound) = seams.binding_cached(&seat, &record, &mut self.transcripts) else { continue };
+            // A goal cleared within the age bound is a row written within it, so an older file holds none to read. Most are
+            // packed: each new front decoded them all to find nothing.
+            let written = bound.transcript.as_deref().and_then(|p| std::fs::symlink_metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
+            if written.is_some_and(|at| now - at.as_secs_f64() > max_age) {
+                continue;
+            }
             let cleared = match self.cleared_of(&seat, &bound, cfg.tail_bytes) {
                 Ok(c) => c,
                 Err(why) => {
@@ -382,7 +390,7 @@ impl Watch {
                 if !already_told {
                     let lead = seams.lead(&seat, &record);
                     let row_key = format!("goal-rearm|{seat}|{}|failed", cleared.at);
-                    if let Err(e) = seams.post(&row_text(&seat, &cleared, false, &why), &lead, &row_key) {
+                    if let Err(e) = seams.post(&row_text(&seat, &cleared, false, &why, seams.helpers(&seat, &record)), &lead, &row_key) {
                         report.failed.push(format!("{seat}: post {e}"));
                     } else {
                         if let Some(m) = latch.entry("told").or_insert_with(|| json!({})).as_object_mut() {
@@ -405,7 +413,7 @@ impl Watch {
             self.done.insert(key_tuple);
             let lead = seams.lead(&seat, &record);
             let row_key = format!("goal-rearm|{seat}|{}", cleared.at);
-            if let Err(why) = seams.post(&row_text(&seat, &cleared, true, ""), &lead, &row_key) {
+            if let Err(why) = seams.post(&row_text(&seat, &cleared, true, "", Some(0)), &lead, &row_key) {
                 report.failed.push(format!("{seat}: post {why}"));
             }
             report.rearmed.push(seat);
@@ -440,6 +448,9 @@ mod hardening_w3_tests {
         fn idle(&self, _seat: &str, _session: &str, _now: f64) -> (Option<String>, Option<f64>) {
             (Some("IDLE".into()), self.ended)
         }
+        fn helpers(&self, _seat: &str, _record: &Value) -> Option<usize> {
+            Some(0)
+        }
         fn type_goal(&self, _seat: &str, _record: &Value, _line: &str) -> Result<(), String> {
             self.typed.set(self.typed.get() + 1);
             Ok(())
@@ -450,6 +461,17 @@ mod hardening_w3_tests {
         fn post(&self, _text: &str, _dm: &str, _key: &str) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    // danger: refusal: a relaunch advised over running helpers cuts their work.
+    #[test]
+    fn a_goal_row_advises_no_relaunch_while_helpers_run() {
+        let cleared = ClearedGoal { at: "t".into(), condition: "c".into(), ordinary: false };
+        assert!(row_text("s1", &cleared, false, "w", Some(0)).contains("fleet seat relaunch s1"));
+        let busy = row_text("s1", &cleared, false, "w", Some(2));
+        assert!(!busy.contains("seat relaunch") && busy.contains("2 helper(s) of it run"), "{busy}");
+        let unknown = row_text("s1", &cleared, false, "w", None);
+        assert!(!unknown.contains("relaunch") && unknown.contains("unknown") && unknown.contains("ask it or look at its pane first"), "{unknown}");
     }
 
     #[test]

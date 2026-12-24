@@ -1,5 +1,6 @@
 //! `judge.rungs` as a switch: one rung on or off, the others as they stand. `fleet seat toggle hook.<rung>` and the owner
 //! door's toggle write what this answers through `Product::set_key`. Which names a door takes is the door's own check.
+//! And which rung skips a landing lease may name.
 
 use serde_json::{json, Value};
 
@@ -27,3 +28,9 @@ pub fn rungs_after(cat: &Catalog, current: &Value, member: &str, on: bool) -> Re
     }
     Ok(json!(words))
 }
+
+/// Every switch a `land.bnw_lease`'s `skips=` may name, the one list its readers share: friction record (fleetd-hooks friction_record.rs), `fleet land lease` (fleetd-gates land_lease.rs), scripts/land's bnw_lease_live and the land.bnw_lease doc.
+pub const LEASE_SKIPS: [&str; 16] = ["FAB_HOSTPATH_SKIP", "FAB_SECRET_SKIP", "FAB_CONFLICT_MARKER_SKIP", "FAB_NEVER_TRACK_SKIP",
+    "FAB_IDENTITY_SKIP", "FLEET_REVERT_TREE_OVERRIDE", "FAB_PRIVATE_NAME_CHANGE_SKIP", "FAB_EDIT_CHECKS_SKIP",
+    "FAB_LANE_DISCIPLINE_SKIP", "FAB_INFLIGHT_GATE_SKIP", "FAB_PRIVATE_NAME_SKIP", "FAB_SEAM_DECLARE_SKIP",
+    "FAB_RUNNER_MANIFEST_SKIP", "FAB_CHANGE_NOTE_SKIP", "FAB_HELP_COMPANION_SKIP", "FAB_TRAILER_SKIP"];

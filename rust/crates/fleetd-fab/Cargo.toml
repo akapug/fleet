@@ -10,11 +10,6 @@ description = "Fab build/test/execution daemon, durable store, wire protocol, an
 name = "fabd"
 path = "src/bin/fabd.rs"
 
-[[bin]]
-name = "fabd-scoreboard-follow"
-path = "src/bin/fabd-scoreboard-follow.rs"
-
-# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).
 [[test]]
 name = "suite"
 path = "tests/suite.rs"

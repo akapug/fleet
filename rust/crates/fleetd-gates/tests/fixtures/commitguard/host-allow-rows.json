@@ -1,0 +1,363 @@
+{
+  "name": "zorblesk",
+  "rows": [
+    {
+      "what": "an id",
+      "admit": true,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": "e5bf01f57bb7"
+      }
+    },
+    {
+      "what": "an id in capitals",
+      "admit": true,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": "E5BF01F57BB7"
+      }
+    },
+    {
+      "what": "the longest id",
+      "admit": true,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": "e5bf01f57bb788af63d082bc777e5b9350e915eef4551da3c00c02a961c543c9"
+      }
+    },
+    {
+      "what": "a token",
+      "admit": true,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "token": "zorblesk"
+      }
+    },
+    {
+      "what": "a token in another case",
+      "admit": true,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "token": "Zorblesk"
+      }
+    },
+    {
+      "what": "an id beside another token",
+      "admit": true,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": "e5bf01f57bb7",
+        "token": "zorbl"
+      }
+    },
+    {
+      "what": "an id too short",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": "e5bf01f57bb"
+      }
+    },
+    {
+      "what": "an id too short beside the token",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": "e5bf01f57bb",
+        "token": "zorblesk"
+      }
+    },
+    {
+      "what": "an id too long",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": "e5bf01f57bb788af63d082bc777e5b9350e915eef4551da3c00c02a961c543c90"
+      }
+    },
+    {
+      "what": "an id too long beside the token",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": "e5bf01f57bb788af63d082bc777e5b9350e915eef4551da3c00c02a961c543c90",
+        "token": "zorblesk"
+      }
+    },
+    {
+      "what": "another name's id beside the token",
+      "admit": false,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": "e0587f60e8d4",
+        "token": "zorblesk"
+      }
+    },
+    {
+      "what": "an empty id beside the token",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": "",
+        "token": "zorblesk"
+      }
+    },
+    {
+      "what": "an id that is a number beside the token",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": 701112223334,
+        "token": "zorblesk"
+      }
+    },
+    {
+      "what": "an id with blanks around it",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": " e5bf01f57bb7 "
+      }
+    },
+    {
+      "what": "an id with blanks around it beside the token",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": " e5bf01f57bb7 ",
+        "token": "zorblesk"
+      }
+    },
+    {
+      "what": "a token with a blank after it",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "token": "zorblesk "
+      }
+    },
+    {
+      "what": "a token that only Unicode folding makes the name",
+      "admit": false,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "token": "zorbleſk"
+      }
+    },
+    {
+      "what": "neither id nor token",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject"
+      }
+    },
+    {
+      "what": "a path with a blank before it",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": " notes/",
+        "why": "its public subject",
+        "id": "e5bf01f57bb7"
+      }
+    },
+    {
+      "what": "a blank path",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": " ",
+        "why": "its public subject",
+        "id": "e5bf01f57bb7"
+      }
+    },
+    {
+      "what": "a blank why",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "",
+        "id": "e5bf01f57bb7"
+      }
+    },
+    {
+      "what": "a why that is no text",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": 7,
+        "id": "e5bf01f57bb7"
+      }
+    },
+    {
+      "what": "a code with a blank after it",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "PRIVATE_NAME ",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": "e5bf01f57bb7"
+      }
+    },
+    {
+      "what": "another code",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "code": "EMAIL",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": "e5bf01f57bb7"
+      }
+    },
+    {
+      "what": "keys in another case",
+      "admit": false,
+      "broken": true,
+      "row": {
+        "Code": "PRIVATE_NAME",
+        "Path": "notes/",
+        "Why": "its public subject",
+        "ID": "e5bf01f57bb7"
+      }
+    },
+    {
+      "what": "the file itself",
+      "admit": true,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/a.md",
+        "why": "its public subject",
+        "id": "e5bf01f57bb7"
+      }
+    },
+    {
+      "what": "a folder with no slash after it",
+      "admit": false,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes",
+        "why": "its public subject",
+        "id": "e5bf01f57bb7"
+      }
+    },
+    {
+      "what": "the start of a file's name",
+      "admit": false,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/a",
+        "why": "its public subject",
+        "id": "e5bf01f57bb7"
+      }
+    },
+    {
+      "what": "a folder in another case",
+      "admit": false,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "Notes/",
+        "why": "its public subject",
+        "id": "e5bf01f57bb7"
+      }
+    },
+    {
+      "what": "another folder",
+      "admit": false,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "docs/",
+        "why": "its public subject",
+        "id": "e5bf01f57bb7"
+      }
+    },
+    {
+      "what": "another name's id",
+      "admit": false,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "id": "e0587f60e8d4"
+      }
+    },
+    {
+      "what": "another token",
+      "admit": false,
+      "broken": false,
+      "row": {
+        "code": "PRIVATE_NAME",
+        "path": "notes/",
+        "why": "its public subject",
+        "token": "zorbl"
+      }
+    }
+  ]
+}

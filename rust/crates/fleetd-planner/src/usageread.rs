@@ -3,6 +3,7 @@
 //! and reading only newly appended bytes thereafter, retaining points inside the widest configured pace window plus
 //! each `(account, label)`'s latest anchor point before the cutoff.
 
+use fleetd_infra::filecache::FileStamp;
 use crate::orcaread::{self, epoch_ts, num, truthy};
 use fleetd_bones::bnw::Tell;
 use fleetd_bones::stack_pass::{broken_reading, LayerRow, LayerState, StackItem};
@@ -359,80 +360,8 @@ pub fn windows_s(words: &[String]) -> Vec<(String, f64)> {
     }).collect()
 }
 
-fn same(a: Option<f64>, b: Option<f64>, tol: f64) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => (a - b).abs() <= tol,
-        (a, b) => a.is_none() && b.is_none(),
-    }
-}
-
-fn round_to(x: f64, places: i32) -> f64 {
-    format!("{x:.*}", places as usize).parse().unwrap_or(x)
-}
-
 pub fn window_pace(series: &[(f64, f64, Option<f64>)], now: f64, word: &str, window_s: f64, tol_s: f64, drop_pct: f64) -> Value {
-    let mut pts = series.to_vec();
-    pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let start = now - window_s;
-    let out = json!({"window": word, "seconds": window_s as i64, "pct_per_h": null, "spent": null, "covered_h": null,
-                     "last_at": null, "floor": false, "why": null});
-    let with = |mut o: Value, extra: Value| {
-        for (k, v) in extra.as_object().into_iter().flatten() {
-            o[k] = v.clone();
-        }
-        o
-    };
-    let before: Vec<_> = pts.iter().filter(|p| p.0 <= start).collect();
-    let inside: Vec<_> = pts.iter().filter(|p| start < p.0 && p.0 <= now).collect();
-    if inside.is_empty() && before.is_empty() {
-        return with(out, json!({"why": "no reading"}));
-    }
-    let seq: Vec<&(f64, f64, Option<f64>)> = before.last().copied().into_iter().chain(inside).collect();
-    if seq.len() < 2 {
-        if let Some(b) = before.last() {
-            return with(out, json!({"pct_per_h": 0.0, "spent": 0.0, "covered_h": 0.0, "last_at": b.0, "floor": true,
-                                    "why": "no reading inside the window (last read before it)"}));
-        }
-        return with(out, json!({"last_at": seq.last().map(|p| p.0), "why": "one reading in the window"}));
-    }
-    let (mut spent, mut floor, mut level, mut tail) = (0.0, before.is_empty(), seq[0].1, false);
-    for pair in seq.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let sliding = matches!((a.2, b.2), (Some(ar), Some(br)) if br > ar && ar > b.0 && ((br - ar) - (b.0 - a.0)).abs() <= tol_s)
-            && b.1 >= level - drop_pct;
-        let inc = if (!same(a.2, b.2, tol_s) && !sliding) || b.1 < level - drop_pct {
-            let dated = a.2.filter(|r| !same(a.2, b.2, tol_s) && a.0 < *r && *r <= b.0);
-            let mut inc = if dated.is_some() { b.1 } else { 0.0 };
-            if let Some(d) = dated.filter(|d| *d < start) {
-                inc *= (b.0 - start) / (b.0 - d).max(1e-9);
-            }
-            if dated.is_none_or(|d| d >= start && level < 100.0) {
-                floor = true;
-                tail = true;
-            }
-            level = b.1;
-            inc
-        } else {
-            let mut inc = (b.1 - level).max(0.0);
-            if a.0 < start && start < b.0 {
-                inc *= (b.0 - start) / (b.0 - a.0);
-            }
-            level = level.max(b.1);
-            inc
-        };
-        spent += inc;
-    }
-    let covered_from = if before.is_empty() { seq[0].0 } else { start };
-    let mut floor_why = Vec::new();
-    if before.is_empty() {
-        floor_why.push(format!("readings start {}h into it", orcaread::pct_g(round_to((seq[0].0 - start) / HOUR, 2))));
-    }
-    if tail {
-        floor_why.push("the spend around a reset it took is unread".to_owned());
-    }
-    with(out, json!({"pct_per_h": round_to(spent / (window_s / HOUR), 3), "spent": round_to(spent, 2),
-                     "covered_h": round_to((seq[seq.len() - 1].0 - covered_from) / HOUR, 2), "last_at": seq[seq.len() - 1].0,
-                     "floor": floor, "floor_why": floor_why}))
+    crate::publisher::fold::window_pace(series, now, word, window_s.round().max(0.0) as u64, tol_s, drop_pct, &[])
 }
 
 // -- incremental native history fold for pace() ------------------------------------------------------------------------------
@@ -569,14 +498,6 @@ struct HistoryRow<'a> {
     gauges: Vec<HistoryGauge<'a>>,
 }
 
-type HistoryStamp = (u64, u64, u64, i128, i128);
-
-fn history_stamp(m: &std::fs::Metadata) -> HistoryStamp {
-    use std::os::unix::fs::MetadataExt;
-    let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
-    let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
-    (m.dev(), m.ino(), m.len(), mtime_ns, ctime_ns)
-}
 
 fn pt_ge(a: (f64, f64, Option<f64>), b: (f64, f64, Option<f64>)) -> bool {
     a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)) != std::cmp::Ordering::Less
@@ -623,7 +544,7 @@ impl SeriesWindow {
 #[derive(Default)]
 struct HistoryFold {
     path: Option<PathBuf>,
-    stamp: Option<HistoryStamp>,
+    stamp: Option<FileStamp>,
     offset: u64,
     partial: Vec<u8>,
     newest: Option<f64>,
@@ -670,7 +591,7 @@ impl HistoryFold {
                 return;
             }
         };
-        let fast_stamp = history_stamp(&meta);
+        let fast_stamp = FileStamp::from_meta(&meta);
         if self.path.as_deref() == Some(history)
             && self.stamp == Some(fast_stamp)
             && self.pruned_at.is_none_or(|cut| cut <= need_start)
@@ -691,11 +612,11 @@ impl HistoryFold {
                 return;
             }
         };
-        let stamp = history_stamp(&meta);
-        let size = stamp.2;
+        let stamp = FileStamp::from_meta(&meta);
+        let size = stamp.len;
         let reset = self.path.as_deref() != Some(history)
             || self.stamp.is_none_or(|old| {
-                (old.0, old.1) != (stamp.0, stamp.1)
+                (old.dev, old.ino) != (stamp.dev, stamp.ino)
                     || size < self.offset
                     || (size == self.offset && old != stamp)
                     || size.saturating_sub(self.offset) > HISTORY_TAIL_BYTES
@@ -966,6 +887,9 @@ impl Pass {
             let max_window_s = windows.iter().map(|(_, secs)| *secs).fold(0.0_f64, f64::max);
             self.history_fold.sync(history, now - max_window_s, max_window_s);
         }
+        let key = crate::publisher::measured_key(email);
+        let digest = crate::credhomes::login_digest(email);
+        let breaks = crate::modes::multiplier_ends(s, "anthropic", Some(&key), Some(email), Some(&digest));
         let mut out = Map::new();
         for g in period_gauges {
             let label = g["label"].as_str().unwrap_or_default().to_owned();
@@ -978,7 +902,7 @@ impl Pass {
                 pts.push((now, u * 100.0, num(g.get("reset"))));
             }
             let paces: Vec<Value> = windows.iter().map(|(w, secs)| {
-                let mut p = window_pace(&pts, now, w, *secs, 3600.0, drop);
+                let mut p = crate::publisher::fold::window_pace(&pts, now, w, secs.round().max(0.0) as u64, 3600.0, drop, &breaks);
                 p["used_pts"] = p["spent"].clone();
                 p["span_h"] = p["covered_h"].clone();
                 p
@@ -1179,6 +1103,7 @@ impl Scratch {
 }
 
 impl Drop for Scratch {
+    // writes: fleet's own
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }

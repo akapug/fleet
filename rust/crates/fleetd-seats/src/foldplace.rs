@@ -236,7 +236,8 @@ impl Place {
             "verbatim": made.verbatim, "violations": [], "violation_count": 0, "history": made.walk,
             "read_lines": made.read_lines, "read_bytes": final_stamp.size, "handoff_records": caught.tail,
             "placed": placed, "rollback": rollback, "destination_stamp": stamp_list(&destination),
-            "source_stamp": stamp_list(&final_stamp),
+            "source_stamp": stamp_list(&final_stamp), "withheld": made.withheld.as_ref().or(caught.withheld.as_ref()),
+            "withdrawn": {"count": made.withdrawn.len(), "ids": made.withdrawn.keys().collect::<Vec<_>>()},
         });
         if let Some(w) = &made.window {
             report["source_tail_bytes"] = json!(w.tail_bytes);
@@ -294,6 +295,8 @@ struct Caught {
     size: crate::fold::SizeReading,
     estimate: i64,
     tail: usize,
+    /// The turn the provider refused, when the refusal stands at the end of the whole session.
+    withheld: Option<crate::fold::WithholdReport>,
 }
 
 fn uses(d: &Value) -> BTreeSet<String> {
@@ -410,6 +413,11 @@ fn finish_snapshot(made: &Made, tail: Vec<Value>) -> Result<Caught, String> {
     let mut joined = prefix;
     joined.extend(tail.iter().cloned());
     unfire_carried(&mut joined, &tail);
+    // A turn refused while the fold was built ends in the tail, its results on either side of the seal (lines here count
+    // the fold's own records). A turn the snapshot already withheld is withheld again to the same words.
+    let mut numbered: Vec<(i64, Value)> = (1..).zip(joined).collect();
+    let withheld = crate::fold::withhold_refused_turn(&mut numbered);
+    let joined: Vec<Value> = numbered.into_iter().map(|(_, d)| d).collect();
     let stamp_at = note.get("timestamp").and_then(Value::as_str).unwrap_or_default().to_owned();
     let (paired, _, _) = crate::fold::paired(&joined, &stamp_at, false, &crate::fold::uuid4);
     let mut records = crate::fold::linear(&[paired, vec![note]].concat(), source);
@@ -437,7 +445,7 @@ fn finish_snapshot(made: &Made, tail: Vec<Value>) -> Result<Caught, String> {
             return Err(format!("the finished busy fold reads {} tokens, over its {} bound", reading.harness_size, reading.bound.min(reading.threshold)));
         }
     };
-    Ok(Caught { records, size, estimate, tail: tail.len() })
+    Ok(Caught { records, size, estimate, tail: tail.len(), withheld })
 }
 
 pub(crate) fn write_fold(out: &Path, records: &[Value]) -> Result<(), String> {
@@ -620,6 +628,8 @@ mod hardening_w2_tests {
             per_char: 1.0,
             per_sig: 0.0,
             window: None,
+            withheld: None,
+            withdrawn: Default::default(),
         };
         let tail = vec![json!({
             "type": "user",

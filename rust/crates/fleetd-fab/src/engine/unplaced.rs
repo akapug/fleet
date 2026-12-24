@@ -32,7 +32,7 @@ pub(super) struct Book {
 struct Waiting {
     id: Key,
     class: &'static str,
-    queued_ms: u64,
+    waited_ms: u64,
     cores: f64,
     reason: String,
 }
@@ -47,7 +47,7 @@ impl JobEngine {
         let Ok(book) = self.unplaced.try_lock() else { return };
         let mut batches = BTreeMap::<Key, Vec<Waiting>>::new();
         for job in jobs {
-            if job.queued_ms == 0 || now.saturating_sub(job.queued_ms) / 1000 < bound { continue; }
+            if job.queued_ms == 0 || job.waited_ms(now) / 1000 < bound { continue; }
             let class = self.job_class(job);
             if !grant_release::RESERVE_CLASSES.contains(&class) { continue; }
             let id = vec![job.project.clone(), job.job_id.clone()];
@@ -58,7 +58,7 @@ impl JobEngine {
             let cores = job.extra.get("cpu_millicores_asked").and_then(Value::as_u64)
                 .map_or(f64::from(job.min_cores), |m| m as f64 / 1000.0);
             batches.entry(key).or_default().push(Waiting {
-                id, class, queued_ms: job.queued_ms, cores, reason: reason.into(),
+                id, class, waited_ms: job.waited_ms(now), cores, reason: reason.into(),
             });
         }
         if batches.is_empty() && !book.dirty { return; }
@@ -83,11 +83,11 @@ impl JobEngine {
             for (key, mut rows) in batches {
                 // The first pass after restart only just loaded the durable job and batch ids.
                 rows.retain(|r| !posted.contains(&r.id));
-                let Some(first) = rows.iter().min_by_key(|r| (r.queued_ms, &r.id)) else { continue };
+                let Some(first) = rows.iter().min_by_key(|r| (std::cmp::Reverse(r.waited_ms), &r.id)) else { continue };
                 if !posted.contains(&key) {
                     let text = format_unplaced_escalation(&seat, first.class, &first.id[0], &first.id[1],
                         rows.len() - 1, key.get(3).map_or("", String::as_str), first.cores,
-                        now.saturating_sub(first.queued_ms) / 1000, bound, &first.reason, cap);
+                        first.waited_ms / 1000, bound, &first.reason, cap);
                     if let Err(err) = provider(&argv, &text, Duration::from_secs(60)) {
                         eprintln!("fabd: UNDELIVERED unplaced escalation through node.reboot_page_argv ({err}); asked again in {bound}s: {text}");
                         tried.insert(key, now);

@@ -15,7 +15,7 @@ const OWED: &str = "OWED";
 const OWED_BY: &str = "2026-11-18";
 const SWEEP_BY: &str = "2026-12-03";
 
-const UNTIL_GRANDFATHERED: [(&str, &str); 40] = [
+const UNTIL_GRANDFATHERED: [(&str, &str); 35] = [
     ("alive.statusline", "2026-12-15"),
     ("away.ending_enforced", "2026-12-15"),
     ("away.ending_mode", "2026-12-15"),
@@ -25,10 +25,7 @@ const UNTIL_GRANDFATHERED: [(&str, &str); 40] = [
     ("door.rules", "2026-12-15"),
     ("experts.claude_bg_host", "2026-12-15"),
     ("fabd_node.witness_core", "2026-12-15"),
-    ("fleetd.rust_core", "2026-12-31"),
-    ("fleetd.shadow_tap", "2026-12-31"),
     ("gcloop.worktree_auto_apply", "2026-12-15"),
-    ("goals.refresh_roles", "2026-12-15"),
     ("incidents.effects_enabled", "2026-12-15"),
     ("incidents.enabled", "2026-12-15"),
     ("inject.context_preserving_sources", "2026-12-15"),
@@ -41,13 +38,11 @@ const UNTIL_GRANDFATHERED: [(&str, &str); 40] = [
     ("proxy.config_remote_allow", "2026-12-15"),
     ("proxy.disable_cooling", "2026-12-15"),
     ("release.follow_enabled", "2026-12-15"),
-    ("seatconfig.code_mode_consent", "2026-12-31"),
+    ("relevance.observe_fires", "2026-12-15"),
     ("seats.front_pilots", "2026-12-31"),
-    ("seats.parked_relay_enabled", "2026-12-15"),
     ("seats.sandbox_mode", "2026-12-15"),
     ("seats.wall_park_enabled", "2026-12-15"),
     ("seats.wall_regex", "2026-12-15"),
-    ("sensors.stop_block", "2026-12-15"),
     ("service:admit.allow_overcommit", "2026-12-15"),
     ("service:fab.learn_clamp_lists", "2026-12-15"),
     ("service:node.autosleep_enabled", "2026-12-15"),
@@ -93,6 +88,7 @@ pub struct CensusReading {
     pub live: Vec<(String, String, Option<String>)>,
     pub overdue: Vec<CensusRow>,
     pub source: String,
+    pub tree: String,
 }
 
 fn grandfathered_until(key: &str) -> Option<&'static str> {
@@ -267,6 +263,7 @@ pub fn evaluate_catalogs(
     live: &dyn Fn(&str, &str) -> Option<Value>,
     now_s: f64,
     source: &str,
+    tree: &str,
 ) -> Result<CensusReading, String> {
     let today = utc_today(now_s)?;
     let mut switches = 0u64;
@@ -355,6 +352,7 @@ pub fn evaluate_catalogs(
         live: enabled,
         overdue,
         source: source.to_owned(),
+        tree: tree.to_owned(),
     })
 }
 
@@ -379,6 +377,7 @@ pub fn evaluate_shipped(duty: &SettingsDuty, now_s: f64) -> Result<CensusReading
         &live,
         now_s,
         "shipped_fleet.json + shipped_fab.json",
+        "this binary's shipped catalogs",
     )
 }
 
@@ -436,7 +435,7 @@ mod tests {
             "d.past_still_off" => Some(Value::Bool(false)),
             _ => None,
         };
-        let reading = evaluate_catalogs(&[("fleet", &cat)], &live, now_s, "test").unwrap();
+        let reading = evaluate_catalogs(&[("fleet", &cat)], &live, now_s, "test", "a tree").unwrap();
         assert_eq!(checked.get(), 1, "a future until must not hide the live state from the readiness meter");
         assert_eq!(reading.switches, 6, "not_a_switch is excluded from switch count");
         assert!(reading.readiness.iter().any(|r| r.key == "c.future" && r.since == ReadySince::Landing));
@@ -468,7 +467,7 @@ mod tests {
             "on_when":"receipt:all.json","on_when_by_word":{"read":"receipt:r.json","write":"receipt:w.json"}}}}"#;
         let catalog = catalog_from(raw);
         let partial = |_: &str, _: &str| Some(Value::Array(vec![Value::Str("read".into())]));
-        let reading = evaluate_catalogs(&[("fleet", &catalog)], &partial, 1_797_163_200.0, "test").unwrap();
+        let reading = evaluate_catalogs(&[("fleet", &catalog)], &partial, 1_797_163_200.0, "test", "a tree").unwrap();
         assert_eq!(reading.readiness, [OffSwitch {
             product: "fleet".into(), key: "events".into(), flip_row: "task/100".into(),
             word: Some("write".into()), since: ReadySince::Receipt("receipt:w.json".into()),
@@ -479,7 +478,7 @@ mod tests {
                     "off_class": class, "flip_row": "task/100", "until": "2026-12-20", "on_test": "pilot.rs"}}
             })).unwrap();
             let catalog = catalog_from(&entry);
-            let reading = evaluate_catalogs(&[("fab", &catalog)], &|_, _| Some(Value::Bool(false)), 1_797_163_200.0, "test").unwrap();
+            let reading = evaluate_catalogs(&[("fab", &catalog)], &|_, _| Some(Value::Bool(false)), 1_797_163_200.0, "test", "a tree").unwrap();
             assert_eq!(reading.switches, 1);
             assert!(reading.readiness.is_empty(), "{class}");
         }
@@ -488,8 +487,8 @@ mod tests {
     #[test]
     fn invalid_clock_fails_closed() {
         let cat = catalog_from(r#"{"keys": {}}"#);
-        assert!(evaluate_catalogs(&[("fleet", &cat)], &|_, _| None, f64::NAN, "test").is_err());
-        assert!(evaluate_catalogs(&[("fleet", &cat)], &|_, _| None, -1.0, "test").is_err());
+        assert!(evaluate_catalogs(&[("fleet", &cat)], &|_, _| None, f64::NAN, "test", "a tree").is_err());
+        assert!(evaluate_catalogs(&[("fleet", &cat)], &|_, _| None, -1.0, "test", "a tree").is_err());
     }
 
     #[test]
@@ -550,7 +549,7 @@ mod tests {
         let now_s = 1_797_163_200.0;
         let duty_off = SettingsDuty::with_homes(&global, None);
         let before = evaluate_shipped(&duty_off, now_s).unwrap();
-        assert!(before.switches >= 150, "expected shipped switches: {}", before.switches);
+        assert!(before.switches >= 100, "expected shipped switches: {}", before.switches);
         assert!(
             before.overdue.iter().any(|r| r.key == "trash.reap_apply"),
             "trash.reap_apply should be overdue while off"

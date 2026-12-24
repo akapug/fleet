@@ -8,7 +8,7 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Map, Value};
@@ -29,8 +29,6 @@ const SCAN_DEFAULT: u64 = 32 * 1024 * 1024;
 const KEEP: Duration = Duration::from_secs(7 * 86_400);
 /// `_FALLBACK_FRAME_BYTES`: room the client's own frame line takes beside the pair it prints.
 const FRAME_BYTES: usize = 512;
-/// `CLAUDE_HOOK_PERSIST_THRESHOLD_CHARS`: what the harness keeps of a hook's stdout; the client prints both files.
-const PERSIST_CHARS: usize = 10_000;
 /// Compact condensed working tail budget carried inside `<session>.fallback.carry.full.txt` for `plugins/fleet-carry`.
 const DEFAULT_FALLBACK_TAIL_BYTES: usize = 8192;
 /// Trailing transcript bytes scanned during `fallback::publish` for condensed commands + transcript withdrawals.
@@ -136,6 +134,7 @@ pub struct Published {
 
 /// One session's fold fallback (`_publish` + `publish_fallback`): the recovery pointer for every session, and for a `power` session the owner-words carry over its whole transcript.
 #[allow(clippy::too_many_arguments)]
+// writes: fleet's own
 pub fn publish(
     state_root: &Path,
     global_dir: &Path,
@@ -171,9 +170,11 @@ pub fn publish(
         match snap {
             Some(snap) => {
                 let knobs = Knobs::new(global_dir, settings).with_state_root(state_root);
+                // What the harness hands the model of a hook's answer; the client prints both files in one.
+                let kept = crate::answer_limit::limit(settings, crate::answer_limit::CLAUDE).unwrap_or(usize::MAX);
                 let cap = match knobs.inline_max_bytes(seat) {
-                    0 => PERSIST_CHARS,
-                    n => n.min(PERSIST_CHARS),
+                    0 => kept,
+                    n => n.min(kept),
                 };
                 let room = cap.saturating_sub(recovery_line(session).len() + 1 + FRAME_BYTES).max(1024);
                 let manifest = json!({"session_id": session, "seat": seat.unwrap_or(""), "compact_epoch": EPOCH,
@@ -204,7 +205,10 @@ pub fn publish(
                     Some(transcript),
                     FALLBACK_TAIL_SCAN_BYTES,
                 );
-                let words = super::condense::substitute_withdrawn_owner_words(&snap.words, &withdrawn);
+                let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 / 1e9);
+                let heard = super::lineage::across_sessions(global_dir, settings, seat, session, snap.words, now);
+                let mut words = super::condense::substitute_withdrawn_owner_words(&heard.words, &withdrawn);
+                super::replies::newest_only(&mut words, knobs.reply_marks());
                 let tail = super::condense::substitute_withdrawn_tail(&raw_tail, &withdrawn);
                 let mut whole_manifest = manifest.clone();
                 if !tail.is_empty() {
@@ -223,15 +227,35 @@ pub fn publish(
                     frame.as_deref(),
                     None,
                 );
-                match write_whole(&whole, &all, words.len()) {
-                    Ok(Some(wrote)) => out.wrote |= wrote,
-                    // A staler cut than the one on disk: nothing of it is written.
-                    Ok(None) => return out,
+                let all = match &heard.short {
+                    Some(why) => format!("{} the owner's words below are this session's alone; what they said to this seat before it is missing here: {why}.\n{all}", super::lineage::SHORT_MARK),
+                    None if heard.older.is_empty() => all,
+                    None => format!("{}\n{all}", heard.older),
+                };
+                let turn = HeadTurn::take();
+                let head = turn.head(global_dir, Some(state_root), settings, seat);
+                let all = headed(&head, &all);
+                match write_whole(&whole, &all) {
+                    Ok(Some(wrote)) => {
+                        out.wrote |= wrote;
+                        super::lineage::note_heard(global_dir, session, seat, &heard);
+                    }
+                    // A staler cut than the one on disk, or one short of what it holds: nothing of it is written. A short
+                    // cut that heard something newer leaves the file without it, so the shortage is noted.
+                    // The head is not the cut's: what he granted or took back since is written all the same.
+                    Ok(None) => {
+                        turn.refresh(Some(state_root), global_dir, session, &head);
+                        if heard.short.is_some() && super::held_of(all.as_bytes()).newest > super::cached_held(&whole).newest {
+                            super::lineage::note_heard(global_dir, session, seat, &heard);
+                        }
+                        return out;
+                    }
                     // Not on disk: the publish is not whole, so a sweep marks nothing and the next one writes it again.
                     Err(_) => out.whole = false,
                 }
+                let budgets = (budgets.0, budgets.1, Some(room.saturating_sub(head.len() + 2).max(1024)));
                 let (block, _) = super::attach::render_manifest_ref(&manifest, &words, budgets, Some(&whole), frame.as_deref(), None);
-                match super::write_text_checked(&owner_path, &format!("{block}\n")) {
+                match super::write_text_checked(&owner_path, &format!("{}\n", headed(&head, &block))) {
                     Ok(w) => out.wrote |= w,
                     Err(_) => out.whole = false,
                 }
@@ -253,22 +277,70 @@ pub fn publish(
 
 static WHOLE_WRITE: Mutex<()> = Mutex::new(());
 
-/// Write `text`, a cut holding `words` owner words, as the whole carry at `path` unless the file already holds more
-/// (a staler cut, as a sweep racing a prompt's publish): Ok(None) then, and nothing written. Ok(Some(wrote)) otherwise.
-pub fn write_whole(path: &Path, text: &str, words: usize) -> std::io::Result<Option<bool>> {
+/// Write `text` as the whole carry at `path` unless the file holds a newer owner word (this cut is staler, as a sweep
+/// racing a prompt's publish), or `text` lacks the seat's earlier sessions ([`super::lineage::SHORT_MARK`]) and the file
+/// does not: Ok(None) then, and nothing written. Ok(Some(wrote)) otherwise. A count of words decides nothing: words leave
+/// a whole carry as they pass `compaction.carry_days`.
+pub fn write_whole(path: &Path, text: &str) -> std::io::Result<Option<bool>> {
     let _one = WHOLE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    if owner_lines(path) > words {
+    let (on_disk, new) = (super::cached_held(path), super::held_of(text.as_bytes()));
+    if on_disk.newest > new.newest || (new.short && !on_disk.short && on_disk.newest > 0.0) {
         return Ok(None);
     }
     super::write_text_checked(path, text).map(Some)
 }
 
-/// The owner words a published whole carry holds: its `  - [<id> <stamp>]` lines (render.rs `verbatim_with_frame`).
-fn owner_lines(path: &Path) -> usize {
-    super::cached_owner_lines(path)
+/// `carry` under `head` (super::attach::standing_head) in place of the head it opens with, if any. The short mark stays first
+/// (super::held_of).
+fn headed(head: &str, carry: &str) -> String {
+    let (mark, body) = match carry.split_once('\n') {
+        Some((mark, body)) if mark.starts_with(super::lineage::SHORT_MARK) => (format!("{mark}\n"), body),
+        _ => (String::new(), carry),
+    };
+    let body = fleetd_store::grants::without_head(body);
+    if head.is_empty() { format!("{mark}{body}") } else { format!("{mark}{head}\n\n{body}") }
+}
+
+/// One publish at a time, from the read of his grants and rules to the last file they are written to: the start sweep and a
+/// prompt publish one session on two threads, and the one that read a grant before he took it back must not write after the
+/// one that knew. The head is read through this alone.
+struct HeadTurn(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl HeadTurn {
+    fn take() -> Self {
+        static TURN: Mutex<()> = Mutex::new(());
+        Self(TURN.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn head(&self, global_dir: &Path, state_root: Option<&Path>, settings: &BTreeMap<String, Value>, seat: Option<&str>) -> String {
+        super::attach::standing_head(global_dir, state_root, settings, seat)
+    }
+
+    /// Both files on disk under `head`, their words untouched. An absent or blank (OWED) file stays as it is.
+    fn refresh(&self, state_root: Option<&Path>, global_dir: &Path, session: &str, head: &str) {
+        if !valid_session(session) {
+            return;
+        }
+        let owner = state_root.map(|root| folder(root).join(format!("{session}{OWNER_SUFFIX}")));
+        let _one = WHOLE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        for path in owner.into_iter().chain([carry_path(global_dir, session)]) {
+            let Ok(carry) = fleetd_infra::fs::read_regular(&path).map(|b| String::from_utf8_lossy(&b).into_owned()) else { continue };
+            let now = headed(head, &carry);
+            if !carry.trim().is_empty() && now != carry {
+                let _ = super::write_text_checked(&path, &now);
+            }
+        }
+    }
+}
+
+/// Both published files under his grants and rules as they stand now.
+pub(super) fn refresh_head(state_root: Option<&Path>, global_dir: &Path, settings: &BTreeMap<String, Value>, session: &str, seat: Option<&str>) {
+    let turn = HeadTurn::take();
+    turn.refresh(state_root, global_dir, session, &turn.head(global_dir, state_root, settings, seat));
 }
 
 /// Another session's published file older than [`KEEP`] goes when a publish writes.
+// writes: fleet's own
 fn prune(dir: &Path, session: &str) {
     let keep = [
         format!("{session}.txt"),
@@ -458,7 +530,8 @@ pub fn seed(state_root: &Path, global_dir: &Path, settings: &BTreeMap<String, Va
         if !valid_session(&session) || home.is_empty() || matches!(cli.as_str(), "codex" | "pi" | "devin") {
             continue;
         }
-        let Some(transcript) = fleetd_seats::facts::newest_transcript(&home, &session) else { continue };
+        // A packed one has not moved since its last publish: that carry stands until its session writes again.
+        let Some(transcript) = fleetd_seats::facts::newest_transcript(&home, &session).filter(|p| !fleetd_infra::transcript::is_packed(p)) else { continue };
         let Ok(at) = fs::metadata(&transcript).and_then(|m| m.modified()) else { continue };
         found.push((at, seat.clone(), session, transcript));
     }
@@ -586,19 +659,19 @@ mod hardening_w4_tests {
         }
         assert!(body.len() > 700_000, "carry fixture should be >700 KiB, got {}", body.len());
 
-        assert_eq!(write_whole(&path, &body, 1800).unwrap(), Some(true));
+        assert_eq!(write_whole(&path, &body).unwrap(), Some(true));
 
         // 5 repeat write_whole calls with identical text must read 0 bytes and write 0 bytes.
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         for _ in 0..5 {
-            assert_eq!(write_whole(&path, &body, 1800).unwrap(), Some(false));
+            assert_eq!(write_whole(&path, &body).unwrap(), Some(false));
         }
         let rest_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
         assert!(rest_rchar < 1024, "unchanged write_whole must read 0 file bytes, got {rest_rchar}");
 
-        // Staler cut (fewer words than cached 1800) must return Ok(None) with 0 bytes read.
+        // Staler cut (no owner word against the 1800 held) must return Ok(None) with 0 bytes read.
         let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        assert_eq!(write_whole(&path, "stale\n", 1799).unwrap(), None);
+        assert_eq!(write_whole(&path, "stale\n").unwrap(), None);
         let stale_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
         assert!(stale_rchar < 1024, "staler write_whole check must read 0 file bytes when cached, got {stale_rchar}");
 
@@ -610,7 +683,7 @@ mod hardening_w4_tests {
         let tmp = dir.join("bigger.tmp");
         fs::write(&tmp, &bigger).unwrap();
         fs::rename(&tmp, &path).unwrap();
-        assert_eq!(write_whole(&path, &body, 1800).unwrap(), None);
+        assert_eq!(write_whole(&path, &body).unwrap(), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

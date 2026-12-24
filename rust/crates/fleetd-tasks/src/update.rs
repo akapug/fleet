@@ -9,7 +9,7 @@ use fleetd_infra::duty::Roster;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-pub(crate) const OPTS: [Opt; 8] = [
+pub(crate) const OPTS: [Opt; 9] = [
     Opt("--priority", "priority", true, false),
     Opt("--project", "project", true, false),
     Opt("--due", "due", true, false),
@@ -18,6 +18,7 @@ pub(crate) const OPTS: [Opt; 8] = [
     Opt("--remove-label", "remove_label", true, false),
     Opt("--because", "because", true, false),
     Opt("--ref", "ref", true, false),
+    Opt("--intent", "intent", true, false),
 ];
 
 /// Every repeatable option dest `fab task update` parses: the label edits AND the ref paths. `scan` collects an
@@ -31,8 +32,12 @@ const LABEL_MAX: usize = 64;
 
 pub(crate) const OWN_PROJECT: &str = "fleet";
 
-/// argparse's `choices=` for --priority: the ranks `tasks.priorities` names.
+/// argparse's `choices=` for --priority (the ranks `tasks.priorities` names) and for --intent, whose words are
+/// the one copy's (fleetd-infra `intent::INTENTS`): the words a row may state are the words every reader knows.
 pub(crate) fn refused_choice(settings: &Settings, dest: &str, value: &str) -> Option<String> {
+    if dest == "intent" && fleetd_infra::intent::read(value).is_none() {
+        return Some(format!("invalid choice: {} (choose from probe = local, never ships, or scale = meant to ship)", repr(value)));
+    }
     if dest != "priority" || settings.priorities.iter().any(|p| p == value) {
         return None;
     }
@@ -50,6 +55,13 @@ pub(crate) fn clock_asked(got: &Parsed) -> bool {
 
 pub(crate) fn labels_asked(got: &Parsed) -> bool {
     got.opts.contains_key("add_label") || got.opts.contains_key("remove_label")
+}
+
+pub(crate) fn correction(got: &Parsed) -> Option<&'static str> {
+    if !ref_asked(got).is_empty() {
+        return Some("ref");
+    }
+    got.opts.contains_key("intent").then_some("intent")
 }
 
 /// The rows the ref leg asks for: the paths `--ref` named, in order. Empty when the leg is not asked.
@@ -131,13 +143,16 @@ pub(crate) fn label_args(got: &Parsed) -> (Vec<String>, Vec<String>) {
 pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), String> {
     let labels = labels_asked(got);
     let refs = ref_asked(got);
-    let asked = ["priority", "project", "due", "recheck"]
+    let asked = ["priority", "project", "due", "recheck", "intent"]
         .iter()
         .filter(|k| got.opts.contains_key(**k))
         .count()
         + usize::from(labels)
         + usize::from(!refs.is_empty());
     if asked != 1 {
+        if got.opts.contains_key("intent") {
+            return Err("update takes exactly one of --priority, --project, --due, --recheck, label edits (--add-label/--remove-label), --ref PATH, or --intent probe|scale".into());
+        }
         if !refs.is_empty() {
             return Err("update takes exactly one of --priority, --project, --due, --recheck, label edits (--add-label/--remove-label), or --ref PATH".into());
         }
@@ -152,6 +167,9 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
     let why = because(got);
     if clock_asked(got) && why.is_empty() {
         return Err("--due or --recheck needs --because TEXT naming why the clock moves".into());
+    }
+    if got.opts.contains_key("intent") && why.is_empty() {
+        return Err("--intent needs --because TEXT naming why the row's intent is corrected".into());
     }
     if !refs.is_empty() {
         if why.is_empty() {
@@ -172,16 +190,16 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
             if path.is_empty() {
                 return Err("--ref names the repo-relative path the row corrected its ref to".into());
             }
-            if !crate::commitproof::path_ref(&path) {
+            let Some(named) = crate::commitproof::named_path(&path) else {
                 return Err(format!(
                     "--ref {} names no path a commit can touch: a correction answers the commit door, which reads a row's \
                      refs as repo-relative paths (a slash and a final extension, no scheme, no leading `/` or `~`). The \
                      other refs a row carries (a claimed:SEAT holder, a lane/NAME) stand as they are.",
                     crate::text::repr(raw.trim())
                 ));
-            }
-            if !paths.contains(&path) {
-                paths.push(path);
+            };
+            if !paths.contains(&named) {
+                paths.push(named);
             }
         }
         if paths.len() > crate::verbs::REFS_MAX {
@@ -259,9 +277,98 @@ fn editable_row<'a>(r: &'a Record, id: &str, scope: Option<&str>) -> Result<&'a 
     Ok(current)
 }
 
+/// How many ended holds a row keeps in `standdown_history`, the oldest dropped first.
+const HISTORY_KEEP: usize = 8;
+
+/// `--until` as `fab task standdown` reads it: a future duration or UTC date, timestamp.
+pub(crate) fn until_of(word: &str, now: f64) -> Result<f64, String> {
+    crate::clock::parse_when(word, now)
+        .filter(|u| *u > now && !crate::clock::iso(*u).is_empty())
+        .ok_or_else(|| "--until must name a future UTC date, timestamp or duration (e.g. 4h)".to_owned())
+}
+
+/// The hold a row carries, when it carries one.
+pub(crate) fn hold_of(row: &Row) -> Option<&Value> {
+    row.get("standdown").filter(|v| !v.is_null())
+}
+
+/// The hold `fab task standdown ID REASON... --until WHEN` writes over the one `current` carries, if any.
+pub(crate) fn hold_over(current: &Row, reason: &str, by: &str, until: f64, now: f64) -> Map<String, Value> {
+    let mut hold = json!({"reason": reason, "until": until, "by": by, "ts": now}).as_object().cloned().unwrap_or_default();
+    if let Some(old) = hold_of(current).and_then(Value::as_object) {
+        let same = old.get("reason").and_then(Value::as_str).map(str::trim) == Some(reason.trim());
+        let mut size = reason.chars().count() + by.chars().count() + "reason".len() + "by".len();
+        for (key, carried) in [("lift", true), ("reason_test", same)] {
+            if !carried { continue; }
+            let Some(text) = old.get(key).filter(|v| !v.is_null()).and_then(Value::as_str).filter(|t| !t.trim().is_empty()) else { continue; };
+            let adds = text.chars().count() + key.len();
+            if size + adds > 4000 { continue; }
+            size += adds;
+            hold.insert(key.into(), Value::from(text));
+        }
+    }
+    hold
+}
+
+/// `fab task standdown ID --end WHY`: the hold comes off `row` and stays in its history with who ended it, when and why.
+pub(crate) fn end_hold(row: &mut Row, by: &str, why: &str, now: f64) -> Result<(), String> {
+    let Some(hold) = hold_of(row).cloned() else { return Err("it is not stood down".into()); };
+    let mut ended = hold.as_object().cloned().unwrap_or_default();
+    ended.insert("ended_by".into(), Value::from(by));
+    ended.insert("ended_at".into(), Value::from(now));
+    ended.insert("ended_why".into(), Value::from(why));
+    row.remove("standdown");
+    let mut history: Vec<Value> = row.get("standdown_history").and_then(Value::as_array).cloned().unwrap_or_default();
+    history.push(Value::Object(ended));
+    let keep = history.len().saturating_sub(HISTORY_KEEP);
+    row.insert("standdown_history".into(), Value::Array(history[keep..].to_vec()));
+    Ok(())
+}
+
+/// The first words of an ended hold's reason, for the answer.
+pub(crate) fn was_held(hold: &Value) -> String {
+    hold.get("reason").and_then(Value::as_str).unwrap_or("").chars().take(120).collect()
+}
+
+/// The reason an end was asked with, when the call asks an end: `--end WHY` with a reason that is not blank.
+pub(crate) fn end_asked(got: &Parsed) -> Option<String> {
+    flag(&got.opts, "end").map(str::trim).filter(|w| !w.is_empty()).map(str::to_owned)
+}
+
+/// Who may stand a row down, renew its hold or end it (task/6062): the row's owner seat, its project's lead or the integrator, on
+/// both records. Two things more, as `goals::may_abandon` has them for a row: the owner himself may end any hold; and a hold the
+/// owner himself set is his alone to end or to renew, whoever the row belongs to, since a renewal over it would make it another's.
+/// He is known by `owner::owner_names`, a hold by the name its `by` keeps. `Err` says which of the two was asked and not given.
+pub(crate) fn may_touch_hold(root: &Path, st: &Settings, row: &Row, by: &str, ended: bool) -> Result<(), String> {
+    let owner = crate::owner::owner_names(st);
+    let his = |name: &str| {
+        let name = name.trim().to_lowercase();
+        !name.is_empty() && owner.contains(&name)
+    };
+    if !his(by) && his(hold_of(row).and_then(|h| h.get("by")).and_then(Value::as_str).unwrap_or_default()) {
+        let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+        return Err(format!("{id} is stood down by the owner himself, so only he ends it or renews it: his word ends it, from his own door, fab task standdown {id} --end WHY"));
+    }
+    if !(ended && his(by)) && !crate::handoff::may_move(root, st, row, by) {
+        return Err(if ended { "only the row owner, project lead or integrator may end its stand-down".into() }
+                   else { "only the row owner, project lead or integrator may stand it down".into() });
+    }
+    Ok(())
+}
+
 pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, scope: Option<&str>) -> Result<Done, String> {
+    let ended = end_asked(got);
+    if got.opts.contains_key("end") && ended.is_none() {
+        return Err("--end needs the reason the hold ended".into());
+    }
+    if ended.is_some() && got.opts.contains_key("until") {
+        return Err("--end ends the hold and takes no --until; a new hold is fab task standdown ID REASON --until WHEN".into());
+    }
+    if ended.is_some() && !got.text.is_empty() {
+        return Err(format!("--end takes the reason it is given and no reason text: {}", got.text.join(" ").chars().take(80).collect::<String>()));
+    }
     let reason = collapse(&got.text.join(" "));
-    if reason.is_empty() {
+    if ended.is_none() && reason.is_empty() {
         return Err("standdown needs a non-empty reason".into());
     }
     if reason.chars().count() + by.chars().count() + "reason".len() + "by".len() > 4000 {
@@ -269,18 +376,27 @@ pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, s
     }
     record.locked(|r| {
         let current = editable_row(r, id, scope)?.clone();
-        if !crate::handoff::may_move(r.root(), &r.settings, &current, by) {
-            return Err("only the row owner, project lead or integrator may stand it down".into());
-        }
+        may_touch_hold(r.root(), &r.settings, &current, by, ended.is_some())?;
         if closed(&current) {
             return Err(format!("{id} is {}; nothing to stand down", s(&current, "state")));
         }
         let now = crate::clock::now();
-        let until = crate::clock::parse_when(flag(&got.opts, "until").unwrap_or_default(), now)
-            .filter(|u| *u > now && !crate::clock::iso(*u).is_empty())
-            .ok_or("--until must name a future UTC date, timestamp or duration (e.g. 4h)")?;
-        let hold = json!({"reason": reason, "until": until, "by": by});
-        if current.get("standdown") == Some(&hold) {
+        if let Some(why) = ended {
+            let Some(hold) = hold_of(&current).cloned() else { return Err(format!("{id} is not stood down")); };
+            let mut row = current.clone();
+            end_hold(&mut row, by, &why, now)?;
+            let was = was_held(&hold);
+            let rev = current.get("rev").and_then(Value::as_u64).unwrap_or(0).checked_add(1)
+                .ok_or("task revision cannot be advanced")?;
+            row.insert("rev".into(), Value::from(rev));
+            stamp(&mut row, "standdown_end", by, Value::from(format!("ended: {was}")), now);
+            r.publish(row, Expect::Row(&current))?;
+            return Ok(Done::Wrote(format!("stand-down ended {id} (was: {was})")));
+        }
+        let until = until_of(flag(&got.opts, "until").unwrap_or_default(), now)?;
+        let hold = Value::Object(hold_over(&current, &reason, by, until, now));
+        let same = |key: &str| current.get("standdown").and_then(|h| h.get(key)) == hold.get(key);
+        if same("reason") && same("until") && same("by") {
             return Ok(Done::Unchanged(said("fab task standdown", &format!("stood down {id}"))));
         }
         let mut row = current.clone();
@@ -327,6 +443,29 @@ pub(crate) fn update(
                 format!("ref {} -> {}: {why}", shown(&old), shown(&paths)),
                 format!("corrected {id}'s ref to {}", shown(&paths)),
             )
+        } else if let Some(intent) = flag(&got.opts, "intent") {
+            // Asked again on the row under the lock, as the ref leg is. A closed row is corrected too: the door reads the
+            // intent of whatever row a lane is bound to, so a refusal here would leave that lane no way back.
+            if !may_correct(r.root(), &r.settings, &current, by) {
+                return Err("only the row's owner, its project's lead or the integrator may correct its intent".into());
+            }
+            let old = current.get("intent").and_then(Value::as_str);
+            // The one reading: the ask is taken when it names the stage the row already reads as, whatever
+            // spelling it holds, so correcting an old-word row to `probe` is unchanged, not a rewrite.
+            let to = fleetd_infra::intent::read(intent).expect("refused_choice took a word this reader knows");
+            if old.and_then(fleetd_infra::intent::read) == Some(to) {
+                return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
+            }
+            let mut row = current.clone();
+            // Written as the stage the word reads as, so a correction never re-files the old spelling. The
+            // record keeps the raw `from`, so nothing already written is rewritten.
+            row.insert("intent".into(), Value::from(to));
+            row.insert("intent_correction".into(), json!({"from": old, "to": to, "by": by, "at": now, "because": why}));
+            (
+                row,
+                format!("intent {} -> {to}: {why}", old.unwrap_or("none")),
+                format!("corrected {id}'s intent to {to}"),
+            )
         } else if clock_asked(got) {
             let row = match clock_fields(r, &current, got, by, &why, now, roster) {
                 Ok(row) => row,
@@ -338,6 +477,10 @@ pub(crate) fn update(
             let Some((row, old)) = move_fields(&current, target, by, now, &why) else {
                 return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
             };
+            // Another project's lead may move the row from then on, so a write grant's row asks who moves it there.
+            if let Some(why) = crate::handoff::grant_refusal(r.root(), &r.settings, &current, by, by) {
+                return Err(why);
+            }
             let note = format!("project {} -> {target}: {why}", old.as_deref().unwrap_or("unscoped"));
             (row, note, format!("moved {id} to project {target}"))
         } else if labels_asked(got) {
@@ -365,22 +508,24 @@ pub(crate) fn update(
         };
         stamp(&mut row, "update", by, Value::from(note), now);
         row.insert("rev".into(), Value::from(current.get("rev").and_then(Value::as_u64).unwrap_or(0) + 1));
-        crate::automeld::prepare(&mut row, "update", by, &r.settings);
+        if !clock_asked(got) {
+            crate::automeld::prepare(&mut row, "update", by, &r.settings);
+        }
         r.publish(row, Expect::Row(&current))?;
         Ok(Done::Wrote(message))
     })
 }
 
-/// fleetd-front `lanefill_held_out_why`'s WAIT_RE — the one reading of "the moved clock names an external
-/// wait": a wait/held/parked/pending word + on/for/behind/until (blocked + on/by/behind), an optional
-/// article and an optional "reply/answer/word from", then the name. `find_iter` over the because; the
-/// match's last word is the name.
+/// The one reading of "the moved clock names an external wait" (also resident/offer.rs `held_out_why`): a
+/// wait/held/parked/pending word + on/for/behind/until (blocked + on/by/behind), an optional article and an
+/// optional "reply/answer/word from", then the name.
+pub(crate) const WAIT_PATTERN: &str = r"(?i)\b(?:(?:waits?|waiting|held|holds?|holding|parked|pending)\s+(?:on|for|behind|until)|blocked\s+(?:on|by|behind))\s+(?:(?:a|an|the)\s+)?(?:reply\s+from\s+|answer\s+from\s+|word\s+from\s+)?[A-Za-z][A-Za-z0-9_'-]*";
+
+/// `find_iter` of [`WAIT_PATTERN`] over the because; the match's last word is the name.
 fn wait_names(because: &str) -> Vec<String> {
     static WAIT: std::sync::OnceLock<fleetd_infra::regex::Regex> = std::sync::OnceLock::new();
     let re = WAIT.get_or_init(|| {
-        fleetd_infra::regex::python(
-            r"(?i)\b(?:(?:waits?|waiting|held|holds?|holding|parked|pending)\s+(?:on|for|behind|until)|blocked\s+(?:on|by|behind))\s+(?:(?:a|an|the)\s+)?(?:reply\s+from\s+|answer\s+from\s+|word\s+from\s+)?[A-Za-z][A-Za-z0-9_'-]*",
-        ).expect("a fixed pattern")
+        fleetd_infra::regex::python(WAIT_PATTERN).expect("a fixed pattern")
     });
     re.find_iter(because).filter_map(|m| {
         // "not "/"never " ahead of the wait phrase is a denial, not a wait (land_cited's reading):
@@ -544,13 +689,13 @@ pub(crate) fn ref_fields(row: &Row, paths: &[String]) -> Option<(Row, Vec<String
     let mut held: Vec<String> = Vec::new();
     let mut carried: Vec<Value> = Vec::new();
     for held_ref in row.get("refs").and_then(Value::as_array).into_iter().flatten() {
-        match held_ref {
-            Value::String(t) if crate::commitproof::path_ref(t) => {
-                if !held.contains(t) {
-                    held.push(t.clone());
+        match held_ref.as_str().and_then(crate::commitproof::named_path) {
+            Some(path) => {
+                if !held.contains(&path) {
+                    held.push(path);
                 }
             }
-            other => carried.push(other.clone()),
+            None => carried.push(held_ref.clone()),
         }
     }
     let wanted: Vec<Value> = paths.iter().cloned().map(Value::from).collect();
@@ -618,7 +763,23 @@ pub(crate) fn label_fields(
 
 #[cfg(test)]
 mod wait_guard_tests {
-    use super::{wait_names, wait_person_name};
+    use super::{may_correct, wait_names, wait_person_name};
+    use crate::settings::Settings;
+    use serde_json::{json, Map, Value};
+    use std::path::Path;
+
+    #[test]
+    fn may_correct_refuses_empty_actor_on_unowned_row() {
+        let st = Settings::from_values(&Map::new()).unwrap();
+        for owner in ["", "UNOWNED", "-"] {
+            let row: Map<String, Value> = json!({"id": "task/1", "owner": owner, "project": "fleet"})
+                .as_object()
+                .unwrap()
+                .clone();
+            assert!(!may_correct(Path::new("/nonexistent"), &st, &row, ""), "empty actor must not match {owner:?}");
+            assert!(!may_correct(Path::new("/nonexistent"), &st, &row, "   "), "whitespace actor must not match {owner:?}");
+        }
+    }
 
     #[test]
     fn wait_person_name_strips_curly_apostrophe_without_utf8_panic() {

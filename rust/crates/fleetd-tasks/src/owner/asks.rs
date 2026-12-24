@@ -1,9 +1,15 @@
 
+use fleetd_chat::ackop::AskStateChange;
+use fleetd_chat::askedbefore::{self, Asker, Found};
+use fleetd_chat::owner_cards::{asker_of, canonical, first_chars, parse_body};
+use fleetd_chat::pasted::{Reader, PUNCT, RIGHT_WAY};
 use super::{
-    new_id, now_ts, pop_valued, py, s, say_line, sorted_rows, tail, truthy, Halt, Queues,
-    ASKS_USAGE, INBOX_POINTER,
+    new_id, now_ts, pop_valued, py, s, say_line, sorted_rows, tail, truthy, Chat, Halt, Queues,
+    OwnerNotifier, ASKS_USAGE, INBOX_POINTER, NO_CHAT,
 };
+use crate::clock::{iso, now, parse_duration, parse_when};
 use crate::ledger::Row;
+use crate::text::repr;
 use crate::verbs::Say;
 use serde_json::{json, Value};
 
@@ -16,13 +22,15 @@ const PROSE_LEAD: [&str; 50] = [
     "being", "can", "could", "will", "would", "shall", "should", "may", "might", "must", "has",
     "have", "had",
 ];
-const PUNCT: &[char] = &['\'', '"', '`', '.', ',', ';', ':', '(', ')', '[', ']', '<', '>'];
 
 pub(crate) fn command(
     q: &mut Queues,
+    chat: &dyn Chat,
     args: &[String],
     seat: Option<&str>,
     body: Option<&str>,
+    asker: &Asker,
+    notifier: Option<&dyn OwnerNotifier>,
 ) -> Say {
     let mut say = Say::default();
     let Some((verb, rest)) = args.split_first() else {
@@ -33,6 +41,29 @@ pub(crate) fn command(
         "add" => {
             let source = pop_valued(&mut rest, "--source");
             let needs = pop_valued(&mut rest, "--needs");
+            let why_not = pop_valued(&mut rest, "--asked-before").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+            // Given with no word after it (or an empty one), it reads as "" and is refused below, never dropped.
+            let due_word = rest.iter().any(|w| w == "--due").then(|| pop_valued(&mut rest, "--due").unwrap_or_default());
+            // `fab task add`'s own reader (verbs::clock_of): the same word, the same past refusal, the same stored form.
+            let due = match due_word.as_deref().map(str::trim) {
+                None => None,
+                Some(word) => {
+                    let at = now();
+                    let read = match parse_when(word, at) {
+                        Some(read) => read,
+                        None => {
+                            return say.fail(
+                                2,
+                                &format!("fleet asks: --due wants NNs/NNm/NNh/NNd or an ISO-8601 UTC time, got {}", repr(word)),
+                            )
+                        }
+                    };
+                    if read <= at {
+                        return say.fail(2, &format!("fleet asks: --due {word} is already past — a late item is filed late, not paged on arrival"));
+                    }
+                    Some(if parse_duration(word).is_some() { json!(read) } else { json!(read as i64) })
+                }
+            };
             let plain = PLAIN.map(|(flag, field)| (field, pop_valued(&mut rest, flag).map(|v| v.trim().to_owned()).unwrap_or_default()));
             if plain.iter().any(|(_, v)| !v.is_empty()) && plain.iter().any(|(_, v)| v.is_empty()) {
                 return say.fail(2, "fleet asks: --do, --where and --takes go together: the one thing to do, where, and how long it takes.");
@@ -50,19 +81,55 @@ pub(crate) fn command(
             if needs.trim().is_empty() {
                 return say.fail(2, "fleet asks: name the HUMAN-ONLY input — `--needs \"<what only the owner can supply>\"`.\n  A credential, a physical act, an account only they hold, a vision call. If you cannot name one, this is not an owner ask: put it on the task list and do it.\n  (11 of 19 rows in this queue were not owner gates; they buried the 4 that were.)");
             }
-            if runs_a_command(&needs, &q.settings.needs_command_words, &q.settings.needs_command_verbs) {
-                return say.fail(2, "fleet asks: REFUSED — the owner does not run commands; an agent with the right path does it (a stuck shared checkout is task/5977), or ask the owner for a DECISION in words. This ledger keeps decisions, credentials, money and hardware.");
+            let told = [text.as_str(), &plain[0].1, &plain[1].1];
+            let command_words = &q.settings.needs_command_words;
+            if runs_a_command(&needs, command_words, &q.settings.needs_command_verbs)
+                || (q.settings.refuse_pasted_command && told.iter().any(|t| Reader(command_words).pastes(t)))
+            {
+                return say.fail(2, &format!("fleet asks: REFUSED — {RIGHT_WAY} This ledger keeps decisions, credentials, money and hardware."));
+            }
+            if let Err(why) = held(hold.as_deref()) {
+                return say.fail(2, &format!("fleet asks: REFUSED — {why}"));
+            }
+            // What he already said is read here, by the fleet, so no seat has to think of it. A match never holds the ask.
+            let mut before = None;
+            if askedbefore::enabled(&asker.global) {
+                match askedbefore::look(asker, &format!("{text}\n{needs}\n{}", plain[0].1), None) {
+                    Found::Said { lines, ids } => {
+                        say.err(&format!("fleet asks: what the owner said before that may be on this; if it answers the ask, close the ask:\n{lines}"));
+                        before = Some(json!({"why_not": why_not, "records": ids}));
+                    }
+                    Found::Nothing => say.err("fleet asks: no earlier words of the owner's found on this"),
+                    Found::NoRecord => {}
+                    Found::NotChecked(why) => say.err(&format!("fleet asks: the owner's earlier words: not checked ({why})")),
+                }
             }
             let source = source.filter(|s| !s.is_empty()).or_else(|| seat.map(str::to_owned));
-            match add(q, &text, source, &needs, hold.as_deref(), &plain) {
+            // A question for yes or no is a card with those buttons, not a to-do. A card that will not file leaves the ask.
+            if [plain[0].1.as_str(), needs.as_str()].iter().any(|t| asks_yes_or_no(t)) {
+                let to = seat.map(str::to_owned).or_else(|| source.clone()).unwrap_or_default();
+                if let Ok(row) = file_yes_or_no(q, &text, &needs, &plain, due.as_ref(), &to, source.clone()) {
+                    say.out(&format!(
+                        "decision {} filed for the owner instead of a to-do, because it asks yes or no: he gets Yes, No and a box, and his answer DMs {to}",
+                        s(&row, "id")
+                    ));
+                    super::cards::notify_owner(q, notifier, &row, &mut say);
+                    return say;
+                }
+            }
+            let said = plain.iter().filter(|(_, words)| !words.is_empty()).map(|(field, words)| (*field, Value::from(words.as_str())));
+            // `seat` is who to tell: `--source` may be a task id or a quote's stamp, which no DM reaches.
+            let by = seat.filter(|seat| source.as_deref() != Some(*seat)).map(|seat| ("seat", Value::from(seat)));
+            let extra: Vec<(&str, Value)> = due.map(|d| ("due", d)).into_iter().chain(said).chain(by).chain(before.map(|b| ("asked_before", b))).collect();
+            match add(q, &text, source, &needs, hold.as_deref(), extra) {
                 Ok(row) => {
                     say.out(&format!("ask {} open: {}", s(&row, "id"), s(&row, "ask")));
                     if plain[0].1.is_empty() {
                         say.err("the owner's page folds this ask away: file it with --do \"<the one thing to do>\" --where \"<place>\" --takes \"<how long>\" and it is drawn as a card");
                     }
                 }
-                Err(Add::Unwritable) => {
-                    return say.fail(1, &format!("fleet asks: ledger unwritable ({}) — ask NOT recorded", q.asks.path()));
+                Err(Add::Unwritable(why)) => {
+                    return say.fail(1, &format!("fleet asks: ledger unwritable ({}) — ask NOT recorded: {why}", q.asks.path()));
                 }
                 Err(Add::Refused(why)) => return say.fail(2, &format!("fleet asks: REFUSED — {why}")),
             }
@@ -87,12 +154,28 @@ pub(crate) fn command(
             match marked {
                 Err(Halt::Same(line)) => say_line(&line),
                 Err(Halt::No(why)) => say.fail(1, &format!("fleet asks: {why}")),
-                Ok(_) if verb == "done" => {
-                    say.out(&format!("ask {rid} done ({reference}) — still OPEN until the owner hears it: fleet asks report {rid} <chat-post-id>"));
-                    say
-                }
-                Ok(_) => {
-                    say.out(&format!("ask {rid} reported — closed (post {reference})"));
+                Ok((old_status, row)) => {
+                    if let Some(to) = asker_of(&row) {
+                        let change = AskStateChange {
+                            ask_id: &rid,
+                            asker: &to,
+                            from_state: &old_status,
+                            to_state: status,
+                            by: seat.unwrap_or("cli"),
+                            reason: reference,
+                            key_detail: None,
+                        };
+                        if let Err(why) = chat.ask_state_notice(&change) {
+                            if why != NO_CHAT {
+                                say.err(&format!("fleet asks: ask {rid} is {status}, but telling {to} failed: {why}"));
+                            }
+                        }
+                    }
+                    if verb == "done" {
+                        say.out(&format!("ask {rid} done ({reference}) — still OPEN until the owner hears it: fleet asks report {rid} <chat-post-id>"));
+                    } else {
+                        say.out(&format!("ask {rid} reported — closed (post {reference})"));
+                    }
                     say
                 }
             }
@@ -125,6 +208,14 @@ pub(crate) fn command(
                     py(r.get("ts")),
                     py(r.get("ask"))
                 ));
+                // The owner's page shows and sorts by this date; the list says it beside the ask it belongs to.
+                if let Some(stamp) = r
+                    .get("due")
+                    .and_then(|d| d.as_str().map(str::to_owned).or_else(|| d.as_f64().filter(|e| e.is_finite()).map(iso)))
+                    .filter(|s| !s.is_empty())
+                {
+                    say.out(&format!("            due: {stamp}"));
+                }
                 if truthy(r.get("needs")) {
                     say.out(&format!("            needs: {}", py(r.get("needs"))));
                 }
@@ -136,9 +227,43 @@ pub(crate) fn command(
     }
 }
 
+/// Do the words ask him to answer yes or no?
+fn asks_yes_or_no(words: &str) -> bool {
+    let words = words.to_lowercase().replace('-', " ");
+    words.contains("yes or no") || words.contains("yes/no")
+}
+
+/// The ask as a decision card: its question for a title, the whole story under it, Yes and No.
+fn file_yes_or_no(
+    q: &mut Queues,
+    text: &str,
+    needs: &str,
+    plain: &[(&str, String); 3],
+    due: Option<&Value>,
+    to: &str,
+    source: Option<String>,
+) -> Result<Row, String> {
+    let title = text.find('?').map_or_else(|| first_chars(text, 160), |at| text[..=at].to_owned());
+    // The card shows the question once: the story under it is what follows, or the whole when the title cut it short.
+    let story = if text.contains('?') || title == text { text[title.len()..].trim() } else { text };
+    let mut context = format!("{story}\n\nNeeded from you: {}", needs.trim()).trim().to_owned();
+    for (name, (_, words)) in ["To do", "Where", "How long"].iter().zip(plain) {
+        if !words.is_empty() { context.push_str(&format!("\n{name}: {words}")); }
+    }
+    if let Some(due) = due {
+        context.push_str(&format!("\nDue: {}", due.as_str().map_or_else(|| due.as_f64().map_or_else(String::new, iso), str::to_owned)));
+    }
+    let (_, options) = parse_body("-\n* Yes :: go ahead\n* No :: do not", q.settings.max_options)?;
+    q.cards.file_decision(&title, &context, options, to, Vec::new(), source)
+}
+
 enum Add {
-    Unwritable,
+    Unwritable(String),
     Refused(String),
+}
+
+fn held(hold: Option<&str>) -> Result<&str, String> {
+    hold.filter(|h| HOLD_KINDS.contains(h)).ok_or_else(|| format!("hold kind must be one of: {}", HOLD_KINDS.join(", ")))
 }
 
 fn add(
@@ -147,18 +272,13 @@ fn add(
     source: Option<String>,
     needs: &str,
     hold: Option<&str>,
-    plain: &[(&str, String)],
+    extra: Vec<(&str, Value)>,
 ) -> Result<Row, Add> {
     let ask = ask.trim();
     if ask.is_empty() {
         return Err(Add::Refused("an ask needs words".into()));
     }
-    let Some(hold) = hold.filter(|h| HOLD_KINDS.contains(h)) else {
-        return Err(Add::Refused(format!(
-            "hold kind must be one of: {}",
-            HOLD_KINDS.join(", ")
-        )));
-    };
+    let hold = held(hold).map_err(Add::Refused)?;
     let ts = now_ts();
     let id = new_id().map_err(Add::Refused)?;
     let needs = needs.trim();
@@ -170,29 +290,24 @@ fn add(
     let Value::Object(mut row) = row else {
         unreachable!("a json object")
     };
-    for (field, words) in plain.iter().filter(|(_, words)| !words.is_empty()) {
-        row.insert((*field).into(), Value::from(words.as_str()));
-    }
-    if !q.asks.append_locked(&row) {
-        return Err(Add::Unwritable);
-    }
+    row.extend(extra.into_iter().map(|(field, value)| (field.to_owned(), value)));
+    q.asks.append_locked(&row).map_err(Add::Unwritable)?;
     Ok(row)
 }
 
-fn update(q: &mut Queues, rid: &str, status: &str, field: &str, value: &str) -> Result<Row, Halt> {
+fn update(q: &mut Queues, rid: &str, status: &str, field: &str, value: &str) -> Result<(String, Row), Halt> {
     let path = q.asks.path();
-    let unwritable = || Halt::No(format!("ledger unwritable ({path}) — update NOT recorded"));
-    let Some(_held) = q.asks.lock() else {
-        return Err(unwritable());
-    };
+    let unwritable = |why: &str| Halt::No(format!("ledger unwritable ({path}) — update NOT recorded: {why}"));
+    let _held = q.asks.lock().map_err(|why| unwritable(&why))?;
     q.asks.read().map_err(|why| format!("owner-ask ledger unavailable: {why}"))?;
     let Some(r) = q.asks.rows.get(rid).cloned() else {
         return Err(Halt::No(format!("no such ask: {rid} (fleet asks list)")));
     };
-    if s(&r, "status") == status && s(&r, field) == value && r.get(field).is_some_and(Value::is_string) {
+    let old_status = s(&r, "status").to_owned();
+    if old_status == status && s(&r, field) == value && r.get(field).is_some_and(Value::is_string) {
         return Err(super::same(&format!("ask {rid}"), status));
     }
-    if s(&r, "status") == "reported" {
+    if old_status == "reported" {
         return Err(Halt::No(format!("ask {rid} already reported (closed) — add a new ask")));
     }
     let mut row = r;
@@ -200,9 +315,59 @@ fn update(q: &mut Queues, rid: &str, status: &str, field: &str, value: &str) -> 
     row.insert("status".into(), Value::from(status));
     row.insert("last_updated".into(), Value::from(now_ts()));
     if !q.asks.append(&row) {
-        return Err(unwritable());
+        return Err(unwritable("the row could not be written, or not read back"));
     }
-    Ok(row)
+    Ok((old_status, row))
+}
+
+/// Notify the seat on an `owner-ask`-labelled task or goal row (an ask from the owner) via
+/// the existing `ask-close` sender whenever its state transitions. Zero disk I/O for unlabelled rows.
+pub(crate) fn notify_owner_ask_task_state(
+    root: &std::path::Path,
+    chat: &dyn Chat,
+    row: &Row,
+    from_state: &str,
+    to_state: &str,
+    by: &str,
+    reason: &str,
+) {
+    if from_state.is_empty() || to_state.is_empty() || from_state == to_state {
+        return;
+    }
+    let has_labels = row
+        .get("labels")
+        .and_then(Value::as_array)
+        .is_some_and(|ls| !ls.is_empty());
+    if !has_labels {
+        return;
+    }
+    let label = crate::resident::ownerwait::Knobs::of(&crate::resident::values(root)).label;
+    if !crate::resident::ownerwait::is_owner_ask(row, &label) {
+        return;
+    }
+    let ask_id = s(row, "id");
+    if ask_id.is_empty() {
+        return;
+    }
+    let Some(seat) = ["asker", "owner"].into_iter().find_map(|key| {
+        let raw = row.get(key)?.as_str()?.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("unowned") || raw == "-" {
+            return None;
+        }
+        canonical(raw).ok()
+    }) else {
+        return;
+    };
+    let change = AskStateChange {
+        ask_id,
+        asker: &seat,
+        from_state,
+        to_state,
+        by,
+        reason,
+        key_detail: None,
+    };
+    let _ = chat.ask_state_notice(&change);
 }
 
 fn runs_a_command(needs: &str, command_words: &[String], command_verbs: &[String]) -> bool {

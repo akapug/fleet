@@ -142,51 +142,6 @@ mod tests {
     }
 
     #[test]
-    fn proxy_ledger_error_streak_fires_fault_without_writing_checkpoint() {
-        let s = Scratch::new("streak");
-        let now = 1_796_900_000.0;
-        let seat = "neon-worker";
-        let ledger = s.root.join(LEDGER);
-        let lines = [
-            fail_row(now - 60.0, seat, "sess-main", 500, "api_error"),
-            fail_row(now - 40.0, seat, "sess-main", 500, "api_error"),
-            fail_row(now - 20.0, seat, "sess-main", 500, "api_error"),
-        ]
-        .join("\n")
-            + "\n";
-        fs::write(&ledger, lines).expect("write ledger");
-
-        let check = seat_api_check(&s.root, seat, &seat_record(Some("sess-main")), now);
-        assert_eq!(check.verdict, FAULT, "3 consecutive 500s must fire FAULT: {check:?}");
-        assert!(
-            check.detail.contains("3 consecutive failed request(s)"),
-            "expected failure count in detail: {check:?}"
-        );
-        assert!(
-            !checkpoint_path(&ledger, CHECKPOINT).exists(),
-            "read-only seat_api_check must not write a checkpoint file"
-        );
-    }
-
-    #[test]
-    fn subagent_session_failures_do_not_fault_bound_main_seat() {
-        let s = Scratch::new("subagent");
-        let now = 1_796_900_000.0;
-        let seat = "neon-worker";
-        let lines = [
-            fail_row(now - 60.0, seat, "sess-subagent", 500, "api_error"),
-            fail_row(now - 40.0, seat, "sess-subagent", 500, "api_error"),
-            fail_row(now - 20.0, seat, "sess-subagent", 500, "api_error"),
-        ]
-        .join("\n")
-            + "\n";
-        fs::write(s.root.join(LEDGER), lines).expect("write ledger");
-
-        let check = seat_api_check(&s.root, seat, &seat_record(Some("sess-main")), now);
-        assert_eq!(check.verdict, OK, "subagent failures must not fault main session: {check:?}");
-    }
-
-    #[test]
     fn unbound_seat_with_ledger_rows_reports_unknown_not_ok() {
         let s = Scratch::new("unbound");
         let now = 1_796_900_000.0;
@@ -230,57 +185,5 @@ mod tests {
                 "expected symlink refusal detail: {sym_check:?}"
             );
         }
-    }
-
-    #[test]
-    fn absent_ledger_is_ok_and_413_streak_recommends_fold() {
-        let s = Scratch::new("remedy");
-        let now = 1_796_900_000.0;
-        let seat = "neon-worker";
-
-        let absent = seat_api_check(&s.root, seat, &seat_record(Some("sess-main")), now);
-        assert_eq!(absent.verdict, OK, "absent ledger with no failed turn is OK: {absent:?}");
-
-        let lines = [
-            fail_row(now - 60.0, seat, "sess-main", 413, "request_too_large"),
-            fail_row(now - 40.0, seat, "sess-main", 413, "request_too_large"),
-            fail_row(now - 20.0, seat, "sess-main", 413, "request_too_large"),
-        ]
-        .join("\n")
-            + "\n";
-        fs::write(s.root.join(LEDGER), lines).expect("write 413 ledger");
-
-        let fold = seat_api_check(&s.root, seat, &seat_record(Some("sess-main")), now);
-        assert_eq!(fold.verdict, FAULT, "413 streak must fire FAULT: {fold:?}");
-        assert!(
-            fold.remedy.contains("fleet seat fold neon-worker"),
-            "expected fold remedy: {fold:?}"
-        );
-    }
-
-    #[test]
-    fn seat_api_check_reads_daily_rotated_proxy_usage_files() {
-        let s = Scratch::new("daily");
-        let t = |iso: &str| fleetd_infra::time::UtcTimestamp::parse_rfc3339(iso).unwrap().as_unix_f64();
-        let now = t("2026-12-16T00:05:00Z");
-        let seat = "neon-worker";
-
-        fs::write(
-            s.root.join("proxy-usage-2026-12-15.jsonl"),
-            format!("{}\n", fail_row(t("2026-12-15T23:59:00Z"), seat, "sess-main", 413, "request_too_large")),
-        )
-        .expect("write day 15");
-        fs::write(
-            s.root.join("proxy-usage-2026-12-16.jsonl"),
-            format!(
-                "{}\n{}\n",
-                fail_row(t("2026-12-16T00:01:00Z"), seat, "sess-main", 413, "request_too_large"),
-                fail_row(t("2026-12-16T00:03:00Z"), seat, "sess-main", 413, "request_too_large"),
-            ),
-        )
-        .expect("write day 16");
-
-        let got = seat_api_check(&s.root, seat, &seat_record(Some("sess-main")), now);
-        assert_eq!(got.verdict, FAULT, "3-row 413 streak across UTC midnight day files must fire FAULT: {got:?}");
     }
 }

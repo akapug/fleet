@@ -43,6 +43,8 @@ pub struct SeatRead {
     pub hookless: bool,
     /// The relaunch that ends a turn that is not moving, as its family takes it ([`crate::relaunchstop::at_once`]).
     pub at_once: String,
+    /// How many helpers of the seat run now (`None` = UNKNOWN): a row over one that has some or is unknown never advises ending it.
+    pub helpers: Option<usize>,
 }
 
 /// What the producer reads and writes through: the seat domain, the authored lead, the room, the owner channel.
@@ -77,6 +79,7 @@ pub struct Found {
     pub lead: Option<String>,
     pub kind: String,
     pub reason: String,
+    pub helpers: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -131,6 +134,8 @@ pub fn open_tool(reason: &str) -> Option<&str> {
     ["one foreground subagent", "one open tool call"].iter().find_map(|lead| reason.find(lead).map(|at| &reason[at..]))
 }
 
+use fleetd_bones::seat_passes::keep_up;
+
 pub fn row_text(f: &Found, lead: &str) -> String {
     let seat = &f.seat;
     if f.kind == crate::state::STUCK {
@@ -138,11 +143,13 @@ pub fn row_text(f: &Found, lead: &str) -> String {
             return format!("@{lead} SEAT ARRESTED: {seat} has had {arrest}");
         }
         let why = if f.reason.is_empty() { "its turn is jammed" } else { &f.reason };
-        return format!("@{lead} SEAT STUCK: {seat} has been in a turn that is not moving since {} ({why}). Restart it: {}", when(&f.since), f.relaunch);
+        let cure = if f.helpers == Some(0) { format!("Restart it: {}", f.relaunch) } else { format!("So {}: read its pane (fleet seat where {seat})", keep_up(f.helpers)) };
+        return format!("@{lead} SEAT STUCK: {seat} has been in a turn that is not moving since {} ({why}). {cure}", when(&f.since));
     }
     if f.kind == DEAF {
         let why = if f.reason.is_empty() { "no live waiter of this seat" } else { &f.reason };
-        return format!("@{lead} SEAT DEAF IN ITS TURN: {seat} has read Working with no live listener since {}: rows outside its home room reach it late or not at all until it arms one ({why}). Fleet types the re-arm into a Claude Code seat's long turn itself; where this still stands, read its pane (fleet seat where {seat}), then post to it or relaunch it", when(&f.since));
+        let then = if f.helpers == Some(0) { "then post to it or relaunch it".to_owned() } else { format!("then post to it and {}", keep_up(f.helpers)) };
+        return format!("@{lead} SEAT DEAF IN ITS TURN: {seat} has read Working with no live listener since {}: rows outside its home room reach it late or not at all until it arms one ({why}). Fleet types the re-arm into a Claude Code seat's long turn itself; where this still stands, read its pane (fleet seat where {seat}), {then}", when(&f.since));
     }
     format!("@{lead} SEAT CRASHED: {seat} is {} since {} (its program is gone while it was expected to be awake). Relaunch: {}", f.state, when(&f.since), f.relaunch)
 }
@@ -242,7 +249,7 @@ impl<S: Seams> Owner<S> {
             };
             let record = self.seams.record(&seat).unwrap_or_default();
             let relaunch = if kind == crate::state::STUCK { v.at_once } else if v.saved_false { format!("fleet seat spawn {seat}") } else { format!("fleet seat resume {seat}") };
-            out.push((Found { seat, state: v.state, since, relaunch, lead: None, kind, reason: v.reason }, record));
+            out.push((Found { seat, state: v.state, since, relaunch, lead: None, kind, reason: v.reason, helpers: v.helpers }, record));
         }
         watching.retain(|seat, _| deaf_now.contains(seat));
         down.retain(|episode, _| down_now.contains(episode));
@@ -439,7 +446,7 @@ mod tests {
 
     #[test]
     fn a_stuck_seats_row_names_the_relaunch_its_family_takes() {
-        let stuck = SeatRead { state: crate::state::STUCK.into(), at_once: "fleet seat relaunch w --no-drain".into(), ..SeatRead::default() };
+        let stuck = SeatRead { state: crate::state::STUCK.into(), at_once: "fleet seat relaunch w --no-drain".into(), helpers: Some(0), ..SeatRead::default() };
         let mut fake = Fake::default();
         fake.seats.insert("w".into(), (stuck, json!({"project": "p"}).as_object().cloned().unwrap()));
         *fake.order.borrow_mut() = Some(vec!["lead1".into()]);
@@ -449,9 +456,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&g);
     }
 
+    // danger: refusal: a restart advised over running helpers cuts their work.
+    #[test]
+    fn no_row_advises_a_restart_while_helpers_of_the_seat_run() {
+        for kind in [crate::state::STUCK, DEAF] {
+            let f = Found { seat: "w".into(), state: "Working".into(), since: json!(null), relaunch: "fleet seat relaunch w --no-drain".into(), lead: None, kind: kind.into(), reason: String::new(), helpers: Some(2) };
+            let row = row_text(&f, "L");
+            assert!(!row.contains("relaunch") && row.contains("2 helper(s) of it run") && row.contains("fleet seat where w"), "{row}");
+            let unknown = Found { helpers: None, ..f };
+            let row_u = row_text(&unknown, "L");
+            assert!(!row_u.contains("relaunch") && !row_u.contains("Restart it") && row_u.contains("unknown") && row_u.contains("fleet seat where w"), "{row_u}");
+        }
+    }
+
     #[test]
     fn an_arrested_turn_names_the_one_thing_holding_it() {
-        let f = Found { seat: "d".into(), state: "Stuck".into(), since: json!(null), relaunch: String::new(), lead: None, kind: "Stuck".into(), reason: "Devin's turn is held by one open tool call: shell".into() };
+        let f = Found { seat: "d".into(), state: "Stuck".into(), since: json!(null), relaunch: String::new(), lead: None, kind: "Stuck".into(), reason: "Devin's turn is held by one open tool call: shell".into(), helpers: Some(0) };
         assert_eq!(row_text(&f, "L"), "@L SEAT ARRESTED: d has had one open tool call: shell");
         assert_eq!(incident_key("d", &json!(5.0), "Stuck"), "d@5.0#Stuck");
     }

@@ -24,88 +24,6 @@ const OUTPUT_CAP: usize = 4 << 20;
 const MAX_CONCURRENT_ROUNDS: usize = 4;
 const DEFERRED_RECHECK_S: f64 = 1.0;
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum LeadEscalation {
-    Disabled(&'static str),
-    Scheduled {
-        lead: Option<String>,
-        phone_at: Option<f64>,
-    },
-}
-
-#[allow(dead_code)]
-pub(crate) fn owner_is_absent(settings: &crate::settings::Settings, owner_state: Option<&str>) -> bool {
-    match owner_state {
-        None => true,
-        Some(st) => settings.follow_absent_states.iter().any(|s| s == st),
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn told_page_at(
-    settings: &crate::settings::Settings,
-    now: f64,
-    owner_state: Option<&str>,
-) -> f64 {
-    if owner_is_absent(settings, owner_state) {
-        now
-    } else {
-        now + settings.follow_lead_page_grace_s as f64
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn plan_lead_escalation(
-    settings: &crate::settings::Settings,
-    priority: Option<&str>,
-    lead: Option<&str>,
-    now: f64,
-) -> LeadEscalation {
-    if !settings.follow_escalate_to_lead {
-        return LeadEscalation::Disabled("follow.escalate_to_lead is off");
-    }
-    let eligible = priority.is_some_and(|p| settings.follow_phone_priorities.iter().any(|allowed| allowed == p));
-    let phone_at = if lead.is_none() {
-        Some(now)
-    } else if eligible {
-        Some(now + settings.follow_phone_page_grace_s as f64)
-    } else {
-        None
-    };
-    LeadEscalation::Scheduled {
-        lead: lead.map(str::to_owned),
-        phone_at,
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn resolve_notice_target(
-    settings: &crate::settings::Settings,
-    owner: &str,
-    is_joined: impl Fn(&str) -> Option<String>,
-) -> (String, Option<&'static str>) {
-    let mut configured: Option<&str> = None;
-    let owner_norm = owner.trim().trim_start_matches('@').to_lowercase();
-    for word in &settings.follow_notice_targets {
-        if let Some((left, right)) = word.split_once('=') {
-            let left_norm = left.trim().trim_start_matches('@').to_lowercase();
-            if !left_norm.is_empty() && left_norm == owner_norm {
-                configured = Some(right.trim());
-            }
-        }
-    }
-    let Some(target) = configured else {
-        return (owner.to_owned(), None);
-    };
-    match is_joined(target) {
-        Some(canonical) if !canonical.is_empty() => (canonical, None),
-        _ => (
-            owner.to_owned(),
-            Some("UNKNOWN goal-steps operator; retained for original owner."),
-        ),
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Rounds {
     running: HashSet<String>,
@@ -183,7 +101,7 @@ pub fn due(t: &Arc<Tasks>) -> Result<(Vec<String>, Option<f64>), String> {
         }
         let (tasks, id) = (Arc::clone(t), rid.clone());
         let spawned = std::thread::Builder::new().name("follow-round".into()).spawn(move || {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = held(&tasks, &id, None); }));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = fleetd_infra::dutyio::fold("follow-round", || held(&tasks, &id, None)); }));
         });
         if let Err(e) = spawned {
             t.rounds().running.remove(&rid);
@@ -720,62 +638,6 @@ mod hardening_w2_tests {
         }));
         assert!(res.is_err());
         assert!(!tasks.rounds().running.contains("goal/99"), "RunningGuard must release running slot on panic unwind");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn follow_escalation_and_notice_target_settings_drive_behavior() {
-        let dir = std::env::temp_dir().join(format!("fleetd-tasks-follow-esc-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            json!({
-                "follow.absent_states": ["Crashed", "Parked"],
-                "follow.escalate_to_lead": true,
-                "follow.lead_page_grace_s": 1200,
-                "follow.phone_page_grace_s": 7200,
-                "follow.phone_priorities": ["P0"],
-                "follow.notice_targets": ["seat-a=op-old", "seat-a=op-new"]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let st = crate::settings::Settings::load(&dir).unwrap();
-
-        // follow.absent_states + follow.lead_page_grace_s
-        assert!(owner_is_absent(&st, Some("Crashed")));
-        assert!(!owner_is_absent(&st, Some("Asleep")), "overridden absent_states excludes Asleep");
-        assert_eq!(told_page_at(&st, 1000.0, Some("Crashed")), 1000.0);
-        assert_eq!(told_page_at(&st, 1000.0, Some("Working")), 2200.0);
-
-        // follow.phone_priorities + follow.phone_page_grace_s
-        assert_eq!(
-            plan_lead_escalation(&st, Some("P0"), Some("lead-a"), 1000.0),
-            LeadEscalation::Scheduled { lead: Some("lead-a".into()), phone_at: Some(8200.0) }
-        );
-        assert_eq!(
-            plan_lead_escalation(&st, Some("P1"), Some("lead-a"), 1000.0),
-            LeadEscalation::Scheduled { lead: Some("lead-a".into()), phone_at: None }
-        );
-
-        // follow.notice_targets (last matching word wins; unknown target falls back with UNKNOWN note)
-        assert_eq!(
-            resolve_notice_target(&st, "seat-a", |t| (t == "op-new").then(|| "op-new".into())),
-            ("op-new".into(), None)
-        );
-        assert_eq!(
-            resolve_notice_target(&st, "seat-a", |_| None),
-            ("seat-a".into(), Some("UNKNOWN goal-steps operator; retained for original owner."))
-        );
-
-        // follow.escalate_to_lead = false disables lead escalation
-        std::fs::write(dir.join("settings.json"), json!({"follow.escalate_to_lead": false}).to_string()).unwrap();
-        let st_off = crate::settings::Settings::load(&dir).unwrap();
-        assert_eq!(
-            plan_lead_escalation(&st_off, Some("P0"), Some("lead-a"), 1000.0),
-            LeadEscalation::Disabled("follow.escalate_to_lead is off")
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

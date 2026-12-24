@@ -1,7 +1,7 @@
 //! A question about named objects alone (full SHAs: a merge base, a diff, a patch id) rests on no watch: nothing that
 //! moves a ref or a room changes it. Those answers (`Fixed`) stand on the repository's `Ground`, the few files that can
 //! change what an object reads as, checked by stat at every question, so neither a lost event nor `work.git_kept_s` ends
-//! one still being asked. One nobody asked for `work.git_kept_s` goes, and they have a `work.git_kept_bytes` of their own.
+//! one still being asked. One nobody asked for in many times `work.git_kept_s` goes, and they have a `work.git_kept_bytes` of their own.
 //! They outlive the process too ([`Kept::take_unsaved`], [`Kept::adopt`]): a restart finds them on disk under the ground they
 //! stood on. Every release restarts the front, and at 450 rooms its first board asked git for 294 s what it had known.
 
@@ -142,9 +142,18 @@ struct Settled {
 const SETTLED_ROW: usize = 256;
 /// A fixed answer longer than this is not written to disk: the trunk's message walk, one call that every land makes again.
 const SAVED_ROW_MAX: usize = 64 << 10;
+/// How many times `work.git_kept_s` a fixed answer nobody asks for stays, so an hour without a board costs none of them.
+/// One longer than [`SAVED_ROW_MAX`] goes after one: each land of the trunk leaves some.
+const UNASKED_TIMES: u32 = 96;
+/// The longest a quiet room's status is believed ([`RoomMarks::believed`]).
+const QUIET_MAX: Duration = Duration::from_secs(24 * 3600);
+
 /// The fixed answers are written again once those new since the last write are one part in this many of all held, so the
 /// bytes written follow the bytes learned, and a restart asks again for less than that part.
 const SAVE_SHARE: usize = 16;
+/// Nor does a restart ask again for this many room statuses: each is a few bytes that took git 0.2 CPU s. By bytes
+/// alone 472 of them were never written, and each restart of the front paid 96 CPU s for them.
+const SAVE_ROOMS: usize = 64;
 
 /// The fixed answers on disk.
 #[derive(Serialize, Deserialize)]
@@ -167,7 +176,7 @@ type SavedRow = (PathBuf, Vec<String>, i32, String, String);
 /// taken from the judge's own text, so no one has a number to raise.
 fn saved_version() -> String {
     let mut h = fleetd_infra::crypto::Sha256Running::new();
-    for text in [include_str!("kept.rs"), include_str!("vcs.rs")] {
+    for text in [include_str!("kept.rs"), include_str!("vcs.rs"), include_str!("trunkgain.rs")] {
         h.update(text.as_bytes());
     }
     h.hexdigest()
@@ -179,6 +188,8 @@ pub struct Kept {
     fixed_bytes: usize,
     /// Bytes of fixed answers settled since the last `take_unsaved`.
     unsaved: usize,
+    /// Room statuses among them ([`Kept::learn_room`]).
+    unsaved_rooms: usize,
     generations: u64,
     swept: Instant,
     waiter: Option<Waiter>,
@@ -234,6 +245,7 @@ impl Kept {
             fixed: HashMap::new(),
             fixed_bytes: 0,
             unsaved: 0,
+            unsaved_rooms: 0,
             generations: 0,
             swept: Instant::now(),
             waiter,
@@ -555,21 +567,21 @@ impl Kept {
         self.fixed_bytes = self.fixed.values().flat_map(|f| f.held.values().map(|s| s.size)).sum();
     }
 
-    /// Once per `work.git_kept_s`, the fixed answers nobody asked for in that time go (a trunk that moved on leaves its).
+    /// Once per `work.git_kept_s`, the fixed answers nobody asked for in [`UNASKED_TIMES`] of it go.
     fn sweep(&mut self) {
         let kept_for = self.bounds.kept_for;
         if self.swept.elapsed() >= kept_for {
             self.swept = Instant::now();
-            self.shed(|s| s.asked.elapsed() < kept_for);
+            self.shed(|s| s.asked.elapsed() < if s.size > SAVED_ROW_MAX { kept_for } else { kept_for * UNASKED_TIMES });
         }
     }
 
     /// The fixed answers to write to disk now, when enough of them are new.
     pub(crate) fn take_unsaved(&mut self) -> Option<Saved> {
-        if self.unsaved == 0 || self.unsaved * SAVE_SHARE < self.fixed_bytes {
+        if self.unsaved == 0 || (self.unsaved * SAVE_SHARE < self.fixed_bytes && self.unsaved_rooms < SAVE_ROOMS) {
             return None;
         }
-        self.unsaved = 0;
+        (self.unsaved, self.unsaved_rooms) = (0, 0);
         let row = |(key, s): (&Key, &Settled)| {
             let (cwd, args, stdin) = key;
             (stdin.is_none() && s.size <= SAVED_ROW_MAX).then(|| (cwd.clone(), args.clone(), s.ran.code, s.ran.out.clone(), s.ran.err.clone()))
@@ -645,6 +657,12 @@ impl Kept {
     pub fn learn(&mut self, common: &Path, kind: &str, generation: Option<u64>, facts: Vec<(String, String)>) {
         let rows = facts.into_iter().map(|(name, out)| (fact_key(kind, &name), Ran { code: 0, out, err: String::new() })).collect();
         self.settle(common, generation, rows);
+    }
+
+    /// One room's status, read by a git process of its own.
+    pub(crate) fn learn_room(&mut self, common: &Path, kind: &str, generation: Option<u64>, room: &str, status: String) {
+        self.learn(common, kind, generation, vec![(room.to_owned(), status)]);
+        self.unsaved_rooms += 1;
     }
 
     /// Phase 1 of a split kept read: drain inotify, check for a fresh hit, or arm watches for a lock-free miss.
@@ -938,6 +956,56 @@ pub fn room_deps(common: &Path, gitdir: &Path, room: &Path, limit: usize) -> Opt
     (out.len() <= limit).then_some(out)
 }
 
+/// What says that a room nobody holds was not worked in: its index, its HEAD and the commit that names, its own folder,
+/// and the files that say what git leaves out of it. A few stats, and no watch on any of its folders.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RoomMarks {
+    pub name: String,
+    /// How long ago the newest of them moved.
+    quiet: Duration,
+}
+
+impl RoomMarks {
+    /// None when the room is not to be judged by them: no index or HEAD, or submodules, whose files lie elsewhere.
+    pub(crate) fn of(common: &Path, gitdir: &Path, room: &Path) -> Option<RoomMarks> {
+        if room.join(".gitmodules").exists() {
+            return None;
+        }
+        let head = String::from_utf8(fleetd_infra::fs::read_no_follow(&gitdir.join("HEAD"), 4096, false).ok()?.0).ok()?;
+        let tip = match head.trim().strip_prefix("ref: ") {
+            Some(name) if Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_))) => common.join(name),
+            Some(_) => return None,
+            None => gitdir.join("HEAD"),
+        };
+        let tip = if tip.is_file() { tip } else { common.join("packed-refs") };
+        let mut moved = vec![gitdir.join("index"), gitdir.join("HEAD"), room.to_path_buf(), tip];
+        if gitdir != common {
+            moved.push(gitdir.to_path_buf());
+        }
+        let stamps: Vec<Stamp> = moved.iter().map(|p| stamp(p)).collect();
+        if stamps.iter().any(Option::is_none) {
+            return None;
+        }
+        let newest = moved.iter().filter_map(|p| std::fs::symlink_metadata(p).ok()?.modified().ok()).max()?;
+        let rules = [
+            common.join("info/exclude"),
+            gitdir.join("info/sparse-checkout"),
+            gitdir.join("config.worktree"),
+            gitdir.join("locked"),
+        ]
+        .map(|p| stamp(&p));
+        let name = fleetd_infra::crypto::sha256_hex(format!("{stamps:?}{rules:?}").as_bytes());
+        // fail-open-allow: a mark in the future says it moved just now.
+        Some(RoomMarks { name, quiet: newest.elapsed().unwrap_or_default() })
+    }
+
+    /// How long a status read of the room is believed while the marks stand: a write deep in it moves none of them, so
+    /// half as long as it has been quiet, at least `work.git_kept_s` and at most a day.
+    pub(crate) fn believed(&self, kept_for: Duration) -> Duration {
+        (self.quiet / 2).min(QUIET_MAX).max(kept_for)
+    }
+}
+
 /// What a read of a room's commit (not its files) rests on: its gitdir, the non-branch/non-remote common config,
 /// `info/`, the loose ref its HEAD names, and `packed-refs` only when that loose ref is absent (git always resolves a
 /// regular loose ref before `packed-refs`, and deleting/packing the loose ref fires an event on its entry).
@@ -1128,12 +1196,12 @@ mod tests {
             }
             assert_eq!(asks(&mut kept), 0);
         }
-        let past = kept.bounds.kept_for;
+        let past = kept.bounds.kept_for * UNASKED_TIMES;
         kept.swept -= past;
         for held in kept.fixed.values_mut().flat_map(|f| f.held.values_mut()) {
             held.asked -= past;
         }
-        assert_eq!(asks(&mut kept), 1, "nobody asked for a whole kept time");
+        assert_eq!(asks(&mut kept), 1, "nobody asked for many kept times");
 
         // A lost event queue is nothing to it, nor is a lane's own config section.
         kept.forget();
@@ -1188,6 +1256,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r);
     }
 
+    #[test]
+    fn a_room_is_believed_for_half_as_long_as_it_has_been_quiet() {
+        let (hour, kept_for) = (Duration::from_secs(3600), Duration::from_secs(900));
+        let believed = |quiet| RoomMarks { name: String::new(), quiet }.believed(kept_for);
+        assert_eq!([Duration::ZERO, hour / 4, hour * 8, hour * 1000].map(believed), [kept_for, kept_for, hour * 4, QUIET_MAX]);
+    }
+
     /// What a release does to the front: another process, the same repository.
     #[test]
     fn a_saved_answer_is_taken_back_on_its_own_ground_by_its_own_judge() {
@@ -1210,6 +1285,18 @@ mod tests {
         assert!(first.take_unsaved().is_none(), "nothing new, nothing written");
         first.learn(&common, "kind", now, vec![("one more".into(), String::new())]);
         assert!(first.take_unsaved().is_none(), "one answer more does not write all of them again");
+        // A room's status is a few bytes and a walk of its files: enough of them are written whatever they weigh.
+        first.learn(&common, "kind", now, (0..8).map(|n| (format!("bulk {n}"), "x".repeat(SAVED_ROW_MAX - 1024))).collect());
+        assert!(first.take_unsaved().is_some());
+        for n in 0..SAVE_ROOMS {
+            assert!(first.take_unsaved().is_none(), "{n} rooms");
+            first.learn_room(&common, "room", now, &n.to_string(), String::new());
+        }
+        let rooms: Saved = serde_json::from_slice(&serde_json::to_vec(&first.take_unsaved().expect("the rooms are written")).unwrap()).unwrap();
+        let mut after = kept();
+        after.adopt(rooms);
+        assert!((0..SAVE_ROOMS).all(|n| after.facts(&common, "room", &[&n.to_string()]).1 == [Some(String::new())]), "a restart reads no room again");
+        assert!(first.take_unsaved().is_none(), "written once");
 
         let restart = |change: &dyn Fn(&mut Saved)| {
             let mut saved: Saved = serde_json::from_slice(&bytes).unwrap();

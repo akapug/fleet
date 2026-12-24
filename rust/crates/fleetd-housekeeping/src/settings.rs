@@ -1,80 +1,40 @@
 
+pub(crate) use fleetd_infra::filecache::FileStamp;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 const SETTINGS_FILE_CACHE_CAP: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SettingsFileStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-}
-
-impl SettingsFileStamp {
-    #[cfg(unix)]
-    fn from_meta(m: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt as _;
-        Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            len: m.len(),
-            mtime: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-            ctime: m.ctime(),
-            ctime_nsec: m.ctime_nsec(),
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn from_meta(m: &std::fs::Metadata) -> Self {
-        let (s, ns) = m
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
-        Self {
-            dev: 0,
-            ino: 0,
-            len: m.len(),
-            mtime: s,
-            mtime_nsec: ns,
-            ctime: s,
-            ctime_nsec: ns,
-        }
-    }
-}
-
-struct CachedSettingsDoc {
-    path: PathBuf,
-    stamp: SettingsFileStamp,
-    doc: Map<String, Value>,
-}
-
-static SETTINGS_FILE_CACHE: OnceLock<Mutex<Vec<CachedSettingsDoc>>> = OnceLock::new();
-
-fn settings_file_cache() -> &'static Mutex<Vec<CachedSettingsDoc>> {
-    SETTINGS_FILE_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "housekeeping.settings.file_cache",
-                "fleetd-housekeeping/src/settings.rs:SETTINGS_FILE_CACHE",
-                "stat-keyed settings.json cache for housekeeping Settings::load",
-            )
-            .bound(SETTINGS_FILE_CACHE_CAP);
-            let Some(held) = SETTINGS_FILE_CACHE.get() else {
+/// The cell of a bounded, stat-keyed file cache, made once with its reading in the heap census: `[owner, source, kind]`
+/// name the reading, `cap` is the bound the cache's own writers keep.
+pub(crate) fn file_cache<T: Send + 'static>(
+    cell: &'static OnceLock<Mutex<Vec<T>>>,
+    [owner, source, kind]: [&'static str; 3],
+    cap: usize,
+) -> &'static Mutex<Vec<T>> {
+    cell.get_or_init(|| {
+        fleetd_infra::heap::register(move || {
+            let r = fleetd_infra::heap::Reading::new(owner, source, kind).bound(cap);
+            let Some(held) = cell.get() else {
                 return Some(vec![r.entries(0)]);
             };
             Some(vec![r.read(held, |r, c| r.entries(c.len()))])
         });
         Mutex::new(Vec::new())
     })
+}
+
+struct CachedSettingsDoc {
+    path: PathBuf,
+    stamp: FileStamp,
+    doc: Map<String, Value>,
+}
+
+static SETTINGS_FILE_CACHE: OnceLock<Mutex<Vec<CachedSettingsDoc>>> = OnceLock::new();
+
+fn settings_file_cache() -> &'static Mutex<Vec<CachedSettingsDoc>> {
+    file_cache(&SETTINGS_FILE_CACHE, ["housekeeping.settings.file_cache", "fleetd-housekeeping/src/settings.rs:SETTINGS_FILE_CACHE", "stat-keyed settings.json cache for housekeeping Settings::load"], SETTINGS_FILE_CACHE_CAP)
 }
 
 const CATALOGS: [&str; 10] = [
@@ -102,31 +62,6 @@ fn catalog() -> &'static Map<String, Value> {
     })
 }
 
-fn by_word(values: &mut Map<String, Value>) {
-    static CATALOG: OnceLock<Option<Map<String, Value>>> = OnceLock::new();
-    let catalog = CATALOG.get_or_init(|| {
-        serde_json::from_str::<Value>(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))
-            .ok()
-            .and_then(|v| v.get("keys").and_then(Value::as_object).cloned())
-    });
-    let Some(catalog) = catalog else { return };
-    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
-    for (key, over) in values.iter_mut() {
-        let Some(entry) = catalog.get(key) else { continue };
-        if entry.get("keyed").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
-        let Some(over_words) = words(over) else { continue };
-        let Some(base) = entry.get("default").and_then(words) else { continue };
-        *over = Value::Array(
-            fleetd_infra::settings_keyed::merge_words(&base, &over_words)
-                .into_iter()
-                .map(Value::String)
-                .collect(),
-        );
-    }
-}
-
 fn fits(kind: &str, value: &Value) -> bool {
     match kind {
         "bool" => value.is_boolean(),
@@ -143,7 +78,7 @@ fn fits(kind: &str, value: &Value) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
     overrides: Map<String, Value>,
-    /// `settings.json`'s overrides exactly as the file wrote them, before `by_word` merged the keyed words settings over their shipped defaults.
+    /// `settings.json`'s overrides exactly as the file wrote them, before `merge_shipped` merged the keyed words settings over their shipped defaults.
     raw_overrides: Map<String, Value>,
     /// Why `settings.json` is present but could not be read as overrides, when it is: every catalog
     /// default then stands in for overrides the host may have set (`gc.protected_paths` among them),
@@ -158,7 +93,7 @@ impl Settings {
         let pre_stamp = std::fs::symlink_metadata(&path)
             .ok()
             .filter(|m| m.file_type().is_file())
-            .map(|m| SettingsFileStamp::from_meta(&m));
+            .map(|m| FileStamp::from_meta(&m));
         let cached_doc = pre_stamp.and_then(|stamp| {
             settings_file_cache().lock().ok().and_then(|held| {
                 held.iter()
@@ -170,7 +105,7 @@ impl Settings {
             let doc = fleetd_infra::settings_until::until_view(&doc, now);
             let raw_overrides = doc.clone();
             let mut doc = doc;
-            by_word(&mut doc);
+            fleetd_infra::settings_keyed::merge_shipped(&mut doc, fleetd_store::settings::catalog::shipped_fleet_json());
             (doc, raw_overrides, None)
         } else {
             match fleetd_infra::fs::read_regular(&path) {
@@ -180,25 +115,21 @@ impl Settings {
                             let still_same = std::fs::symlink_metadata(&path)
                                 .ok()
                                 .filter(|m| m.file_type().is_file())
-                                .is_some_and(|m| SettingsFileStamp::from_meta(&m) == stamp);
+                                .is_some_and(|m| FileStamp::from_meta(&m) == stamp);
                             if still_same {
                                 if let Ok(mut held) = settings_file_cache().lock() {
-                                    held.retain(|e| e.path != path);
-                                    if held.len() >= SETTINGS_FILE_CACHE_CAP {
-                                        held.remove(0);
-                                    }
-                                    held.push(CachedSettingsDoc {
+                                    fleetd_infra::filecache::hold_newest(&mut held, SETTINGS_FILE_CACHE_CAP, CachedSettingsDoc {
                                         path: path.clone(),
                                         stamp,
                                         doc: parsed_doc.clone(),
-                                    });
+                                    }, |a, b| a.path == b.path);
                                 }
                             }
                         }
                         let doc = fleetd_infra::settings_until::until_view(&parsed_doc, now);
                         let raw_overrides = doc.clone();
                         let mut doc = doc;
-                        by_word(&mut doc);
+                        fleetd_infra::settings_keyed::merge_shipped(&mut doc, fleetd_store::settings::catalog::shipped_fleet_json());
                         (doc, raw_overrides, None)
                     }
                     Ok(_) => {
@@ -283,7 +214,7 @@ impl Settings {
     /// per dependency it was given, and a merge would put every shipped dependency back on the wire for a site that
     /// overrode the list to the dependencies it actually manages. Harm named by
     /// `tests/upgrades_watch_14027.rs` (`no_http`/`mock_http` panic on any fetch it did not ask for); every other reader
-    /// goes through `load`'s `by_word`.
+    /// goes through `load`'s `merge_shipped`.
     pub fn words_raw(&self, key: &str) -> Vec<String> {
         self.raw_overrides
             .get(key)

@@ -5,7 +5,7 @@
 
 use crate::decisions::DecisionStore;
 use crate::owner_reads::{
-    burn_family_names, find_codex_member, format_utc_min, has_mixed_newlines,
+    burn_family_names, config_backups_dir, find_codex_member, format_utc_min,
     has_parent_dir, inspect_home_auth, is_project_modules_json, load_accounts_state,
     now_epoch, read_config_backups, read_friction_dial, read_json_opt, read_regular,
     read_settings_map, resolve_estate_config_path, sorted_json_paths, valid_word_token,
@@ -13,7 +13,7 @@ use crate::owner_reads::{
 };
 use crate::settings::DEFAULT_MOOD_STICKERS;
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256};
-use fleetd_infra::fs::{open_no_follow, replace_atomic, LockGuard, ReplaceError, ReplaceOptions};
+use fleetd_infra::fs::{configwrite, open_no_follow, replace_atomic, LockGuard, ReplaceError, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_store::settings::products::Product;
 use fleetd_store::settings::products_write::{SetOpts, WriteResult};
@@ -83,15 +83,18 @@ pub(crate) fn lock_for(path: &Path) -> Result<LockGuard, (u16, Value)> {
 fn lock_for_wait(path: &Path, wait: Duration) -> Result<LockGuard, (u16, Value)> {
     lock_path_wait(&PathBuf::from(format!("{}.lock", path.display())), wait).map_err(e503)
 }
+// writes: fleet's own
 pub(crate) fn write_atomic_raw(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     if let Some(p) = path.parent() { fs::create_dir_all(p).map_err(|e| format!("mkdir {}: {e}", p.display()))?; }
     replace_atomic(path, bytes, ReplaceOptions { mode }).map_err(|e| match e {
         ReplaceError::NotPublished(ioe) | ReplaceError::PublishedButNotSynced(ioe) => format!("write {}: {ioe}", path.display()),
     })
 }
+// writes: fleet's own
 pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), (u16, Value)> {
     write_atomic_raw(path, bytes, mode).map_err(e503)
 }
+// writes: fleet's own
 pub(crate) fn write_json_raw(path: &Path, val: &Value, mode: u32) -> Result<(), String> {
     let mut bytes = serde_json::to_vec_pretty(val).map_err(|e| format!("encode JSON: {e}"))?;
     bytes.push(b'\n');
@@ -100,6 +103,7 @@ pub(crate) fn write_json_raw(path: &Path, val: &Value, mode: u32) -> Result<(), 
 pub(crate) fn write_json_atomic(path: &Path, val: &Value) -> Result<(), (u16, Value)> {
     write_json_raw(path, val, 0o600).map_err(e503)
 }
+// writes: fleet's own
 pub(crate) fn append_jsonl_raw(path: &Path, row: &Value) -> Result<(), String> {
     let _g = lock_path_raw(&PathBuf::from(format!("{}.lock", path.display())))?;
     let mut line = serde_json::to_vec(row).map_err(|e| format!("encode JSONL: {e}"))?;
@@ -120,31 +124,7 @@ pub(crate) fn read_json_obj_or_empty(path: &Path, max_bytes: usize, malformed: &
         Some(_) => Err(e503(malformed)),
     }
 }
-fn task_in_arr<'a>(arr: &'a mut [Value], rid: &str, alt: &str) -> Option<&'a mut Map<String, Value>> {
-    arr.iter_mut().filter_map(Value::as_object_mut)
-        .find(|t| matches!(t.get("id").and_then(Value::as_str), Some(id) if id == rid || id == alt))
-}
-fn task_in_map<'a>(m: &'a mut Map<String, Value>, rid: &str, alt: &str) -> Option<&'a mut Map<String, Value>> {
-    let k = if m.contains_key(rid) { rid } else { alt };
-    m.get_mut(k).and_then(Value::as_object_mut)
-}
-pub(crate) fn find_task_mut<'a>(doc: &'a mut Value, rid: &str, alt: &str) -> Result<Option<&'a mut Map<String, Value>>, (u16, Value)> {
-    Ok(match doc {
-        Value::Object(m) => {
-            if m.contains_key("tasks") {
-                match m.get_mut("tasks") {
-                    Some(Value::Object(tm)) => task_in_map(tm, rid, alt),
-                    Some(Value::Array(arr)) => task_in_arr(arr, rid, alt),
-                    _ => return Err(e503("task-fold.json tasks field is malformed")),
-                }
-            } else {
-                task_in_map(m, rid, alt)
-            }
-        }
-        Value::Array(arr) => task_in_arr(arr, rid, alt),
-        _ => return Err(e503("task-fold.json is not a JSON object or array")),
-    })
-}
+// writes: fleet's own
 fn edit_json_obj<F>(store: &DecisionStore, path: &Path, f: F) -> WriteRes
 where
     F: FnOnce(&mut Map<String, Value>) -> WriteRes,
@@ -191,6 +171,7 @@ fn is_real_dir(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
+// writes: fleet's own
 fn post_accounts(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (action, id, rev) = (trim_s(payload.get("action")), trim_s(payload.get("id")), trim_s(payload.get("revision")));
     if !matches!(action, "save" | "remove") || !valid_account_id(id) {
@@ -362,23 +343,29 @@ fn classify_editable_config(store: &DecisionStore, raw_path: &str) -> Result<(Pa
     Ok((path, canon, kind))
 }
 
-fn save_config_locked(store: &DecisionStore, display_path: &Path, canon_path: &Path, kind: &str, new_bytes: &[u8], revision: &str, done: String) -> WriteRes {
-    let _g = lock_for(&store.global_dir().join("config-backups/.write"))?;
-    let cur = read_regular(canon_path, store.max_bytes()).map_err(e503)?
-        .ok_or_else(|| e400(format!("Not saved: {} does not exist", display_path.display())))?;
-    let cur_str = std::str::from_utf8(&cur).map_err(|_| e400("Not saved: file is not valid UTF-8"))?;
-    if has_mixed_newlines(cur_str) { return Err(e400("Not saved: a file with mixed newline styles is read only")); }
-    if hex_encode(&sha256(&[&cur])) != revision { return Err(e409("Not saved: the config file changed since the editor opened", "conflict")); }
+/// A configwrite refusal as the door's answer: the retryable conflict keeps its `conflict` code,
+/// a payload the writer refuses is a 400, and a write that may have landed is an UNKNOWN 503 —
+/// `fleet configs edit`'s own rule (configs_cli `format_cw_err`).
+fn config_write_refusal(err: &configwrite::CwError) -> (u16, Value) {
+    if err.published {
+        return e503(format!("Outcome UNKNOWN: {}", err.message));
+    }
+    match err.code {
+        "conflict" => e409(format!("Not saved: {}", err.message), "conflict"),
+        "validation" | "newline" | "too-large" | "not-regular" | "encoding" => {
+            e400(format!("Not saved: {}", err.message))
+        }
+        _ => e503(format!("Not saved: {}", err.message)),
+    }
+}
+
+// writes: the config file the owner's form names; asked fleetd owner door
+fn save_config_locked(store: &DecisionStore, canon_path: &Path, kind: &str, new_bytes: &[u8], revision: &str, done: String) -> WriteRes {
     let new_str = std::str::from_utf8(new_bytes).map_err(|_| e400("Not saved: content is not valid UTF-8"))?;
-    if kind == "json" && serde_json::from_str::<Value>(new_str).is_err() { return Err(e400("Not saved: invalid JSON; nothing was written")); }
-    let path_str = display_path.display().to_string();
-    let base = store.global_dir().join("config-backups");
-    let ts = now_iso().replace(['-', ':'], "").replace('Z', "");
-    let name = format!("{ts}-{}___{}", rand_hex6(), &hex_encode(&sha256(&[path_str.as_bytes()]))[..20]);
-    write_atomic_bytes(&base.join(&name), &cur, 0o600)?;
-    write_json_atomic(&base.join(format!("{name}.orig")), &json!({"orig": path_str, "at": now_iso()}))?;
-    write_atomic_bytes(canon_path, new_bytes, 0o600)?;
-    Ok(json!({"ok": true, "said": done, "revision": hex_encode(&sha256(&[new_bytes]))}))
+    match configwrite::write(canon_path, new_str, revision, kind, &config_backups_dir(store)) {
+        Ok(wrote) => Ok(json!({"ok": true, "said": done, "revision": wrote.revision})),
+        Err(err) => Err(config_write_refusal(&err)),
+    }
 }
 
 fn post_config(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
@@ -388,7 +375,7 @@ fn post_config(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
     if rev.is_empty() { return Err(e409("the editor's revision is required; reload it. Nothing was saved.", "conflict")); }
     let (path, canon, kind) = classify_editable_config(store, trim_s(payload.get("path")))?;
     let done = format!("Saved {}.", path.display());
-    save_config_locked(store, &path, &canon, kind, content.as_bytes(), rev, done)
+    save_config_locked(store, &canon, kind, content.as_bytes(), rev, done)
 }
 
 fn post_config_restore(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
@@ -400,11 +387,14 @@ fn post_config_restore(store: &DecisionStore, payload: &Map<String, Value>) -> W
     if rev.is_empty() { return Err(e409("the editor's revision is required; reload it. Nothing was put back.", "conflict")); }
     let (path, canon, kind) = classify_editable_config(store, trim_s(payload.get("path")))?;
     let path_str = path.display().to_string();
-    if !read_config_backups(store, &path_str).iter().any(|b| b.get("backup").and_then(Value::as_str) == Some(backup)) {
+    if !read_config_backups(store, &path_str, &canon).iter().any(|b| b.get("backup").and_then(Value::as_str) == Some(backup)) {
         return Err(e400("not a backup of that file"));
     }
     let bbytes = read_regular(Path::new(backup), store.max_bytes()).map_err(e503)?.ok_or_else(|| e400("backup file no longer exists"))?;
-    save_config_locked(store, &path, &canon, kind, &bbytes, rev, format!("Put back the backup over {path_str}; what was there is backed up."))
+    // A backup holds the file's raw bytes; the writer's contract is the decoded text — a UTF-8
+    // BOM comes off the way configwrite::read takes it, or encode would write it twice.
+    let bbytes = bbytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bbytes.as_slice());
+    save_config_locked(store, &canon, kind, bbytes, rev, format!("Put back the backup over {path_str}; what was there is backed up."))
 }
 
 fn post_cwd(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
@@ -423,6 +413,7 @@ fn post_cwd(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     })
 }
 
+// writes: fleet's own
 fn post_experts(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let action = trim_s(payload.get("action"));
     if !matches!(action, "ask" | "open" | "expire" | "rebuild" | "expire-idle") {
@@ -476,18 +467,30 @@ fn post_force_move(store: &DecisionStore, payload: &Map<String, Value>) -> Write
     if row.is_empty() || !valid_word_token(to) { return Err(e400("row, to (a seat) and reason are required")); }
     let expected = payload.get("expected").cloned().unwrap_or(Value::Null);
     if !(expected.is_null() || expected.is_string()) { return Err(e400("expected must be a seat name or null")); }
-    let path = store.global_dir().join("task-fold.json");
-    let _g = lock_for(&path)?;
-    let mut doc = read_json_opt(&path, store.max_bytes()).map_err(e503)?.ok_or_else(|| e400(format!("no such task {row}")))?.0;
-    let alt = format!("task/{}", row.trim_start_matches('#'));
-    let task = find_task_mut(&mut doc, row, &alt)?.ok_or_else(|| e400(format!("no such task {row}")))?;
+    let task = task_or_refusal(store, row)?;
     let cur_owner = task.get("owner").cloned().unwrap_or(Value::Null);
-    if cur_owner != expected { return Err(e409(format!("{row} moved to {cur_owner} since the page read it; nothing was forced"), "stale")); }
-    let tid = task.get("id").and_then(Value::as_str).unwrap_or(row).to_owned();
-    task.insert("owner".into(), json!(to));
-    task.insert("force_move".into(), json!({"from": cur_owner, "to": to, "reason": reason, "by": store.owner_name(), "ts": now_iso()}));
-    write_json_atomic(&path, &doc)?;
-    Ok(json!({"ok": true, "row": tid, "from": cur_owner, "to": to, "said": format!("Force-moved {tid} to {to}.")}))
+    if cur_owner != expected { return Err(e409(format!("{row} moved to {} since the page read it; nothing was forced", cur_owner.as_str().unwrap_or("nobody")), "stale")); }
+    let tid = task.get("id").and_then(Value::as_str).unwrap_or(row);
+    // His press is the approval a seat's `--apply` gives, so the move is made and not only proposed.
+    let args = [tid, "--owner", to, "--force", "--reason", reason.as_str(), "--apply"];
+    owner_task_verb(store, "owner.run", json!({"verb": "fleet step", "args": args}))?;
+    let from = cur_owner.as_str().unwrap_or("nobody");
+    Ok(json!({"ok": true, "row": tid, "from": cur_owner, "to": to, "said": format!("Moved {tid} from {from} to {to}. {from} can no longer write to it; it and the project's lead are told.")}))
+}
+
+/// The task a press names, as duty 8 reads it.
+pub(crate) fn task_or_refusal(store: &DecisionStore, rid: &str) -> WriteRes {
+    crate::owner_reads::show_task(store, rid).map_err(|why| e503(format!("Not done: the task did not read ({why})")))?.ok_or_else(|| e400(format!("Not done: no such task {rid}")))
+}
+
+pub(crate) fn owner_task_verb(store: &DecisionStore, op: &str, request: Value) -> Result<(), (u16, Value)> {
+    let run = store.owner_tasks().ok_or_else(|| verb_refused("Not done: this door has no task verbs bound".into()))?;
+    let request = match request { Value::Object(map) => map, _ => Map::new() };
+    let got = run(op, request).map_err(|why| (503, json!({"error": format!("Outcome UNKNOWN: {why}. Read the task again before pressing twice."), "code": "unknown"})))?;
+    if got.get("exit").or_else(|| got.get("rc")).and_then(Value::as_i64) == Some(0) { return Ok(()); }
+    let words = got.get("stderr").and_then(Value::as_str).or_else(|| got.get("notes").and_then(|n| n.get(0)).and_then(Value::as_str)).unwrap_or("").trim();
+    let why = words.lines().next().unwrap_or("").trim_start_matches("fleet step: ").trim_start_matches("fab task comment: ");
+    Err(verb_refused(format!("Not done: {}", if why.is_empty() { "duty 8 refused it and gave no reason" } else { why })))
 }
 
 fn post_friction_dial(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
@@ -504,6 +507,7 @@ fn post_friction_dial(store: &DecisionStore, payload: &Map<String, Value>) -> Wr
     })
 }
 
+// writes: fleet's own
 fn post_furlough_recall(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     check_keys(payload, &["epoch"])?;
     let wanted = match payload.get("epoch") {
@@ -544,6 +548,7 @@ fn post_furlough_recall(store: &DecisionStore, payload: &Map<String, Value>) -> 
     Ok(json!({"ok": true, "epochs": epochs, "recalled": recalled, "said": "Recalled."}))
 }
 
+// writes: fleet's own
 fn post_homes(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     check_keys(payload, &["action", "provider", "email", "name"])?;
     let (action, provider) = (trim_s(payload.get("action")), trim_s(payload.get("provider")));
@@ -664,7 +669,7 @@ fn post_launch(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
         return Err(e400("session is a session id"));
     }
     let short = &sid[..sid.len().min(8)];
-    crate::owner_writes_b2::run_seat_verb(store, &["sessions", "resume", sid, "--go"], "Not opened", &format!("`fleet sessions resume {short} --go` refused or failed"))?;
+    crate::owner_writes_b2::run_seat_verb(store, &["sessions", "resume", sid, "--go"], "Not opened")?;
     Ok(json!({"ok": true, "session": sid, "said": format!("Opened session {short} in a pane.")}))
 }
 

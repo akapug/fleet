@@ -116,11 +116,6 @@ pub(crate) fn row_owner_str(s: &str) -> Option<String> {
     (!is_placeholder_owner(t)).then(|| t.to_string())
 }
 
-/// Canonical owner of a task row (matching `taskrows.owner_of`).
-pub(crate) fn row_owner(row: &Value) -> Option<String> {
-    row_owner_str(row.get("owner")?.as_str()?)
-}
-
 #[cfg(test)]
 mod hardening_w2_tests {
     use super::*;
@@ -137,4 +132,3 @@ mod hardening_w2_tests {
         assert!(res.is_ok(), "locked_write_json with Duration::MAX failed: {res:?}");
     }
 }
-

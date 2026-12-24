@@ -34,7 +34,7 @@ func TestInstallGuardDryRunAsksTheLiveFleetdAndReadsTheChainBack(t *testing.T) {
 	if rc != 0 || !strings.Contains(out, "NOT ARMED: pre-commit: no hook at") || len(*calls) != 1 || !reflect.DeepEqual((*calls)[0], want) {
 		t.Fatalf("rc %d out %s err %s calls %v", rc, out, errw, *calls)
 	}
-	f.arm(f.own(), f.fleetd)
+	f.arm(f.own(), f.guard)
 	if rc, out, _ = runInstallGuard("--repo", f.repo); rc != 0 || !strings.Contains(out, ": armed (") {
 		t.Fatalf("armed dry run: rc %d %s", rc, out)
 	}
@@ -46,7 +46,7 @@ func TestInstallGuardApplyRunsTheLiveFleetdAndReadsArmedBack(t *testing.T) {
 	writes := true
 	f, calls := installGuardFixture(t, func([]string, io.Writer) int {
 		if writes {
-			f.arm(f.own(), f.fleetd)
+			f.arm(f.own(), f.guard)
 		}
 		return 3
 	})
@@ -126,7 +126,7 @@ func TestInstallGuardRailPassesThroughAndReadsTheRailBackArmed(t *testing.T) {
 		if refused {
 			return 1
 		}
-		f.armRail(f.own(), f.fleetd)
+		f.armRail(f.own(), f.guard)
 		return 0
 	})
 	rc, out, errw := runInstallGuard("--apply", "--repo", f.repo, "--profile", "rail")
@@ -144,13 +144,13 @@ func TestInstallGuardRailPassesThroughAndReadsTheRailBackArmed(t *testing.T) {
 	if rc != 1 || !strings.Contains(out, ": armed (") || !strings.Contains(errw, "the rail profile was REFUSED by the guard installer (exit 1)") {
 		t.Fatalf("a refused rail: rc %d out %s err %s", rc, out, errw)
 	}
-	f.arm(f.own(), f.fleetd)
+	f.arm(f.own(), f.guard)
 	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "not the fleet's native rail guard for pre-commit")
 }
 
 func TestInstallGuardRailReportsRefusingAndAdvisoryDoorsSeparately(t *testing.T) {
 	f, _ := installGuardFixture(t, func([]string, io.Writer) int { return 0 })
-	f.armRail(f.own(), f.fleetd)
+	f.armRail(f.own(), f.guard)
 	msg := filepath.Join(f.own(), "commit-msg")
 	if err := os.Remove(msg); err != nil {
 		t.Fatal(err)
@@ -160,9 +160,9 @@ func TestInstallGuardRailReportsRefusingAndAdvisoryDoorsSeparately(t *testing.T)
 		t.Fatalf("missing refusing door: rc %d out %s err %s", rc, out, errw)
 	}
 
-	f.put(msg, sealedRail("commit-msg", f.fleetd, "exit 0\n")+"# changed since sealing\n", 0o755)
+	f.put(msg, sealedRail("commit-msg", f.guard, "exit 0\n")+"# changed since sealing\n", 0o755)
 	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "commit-msg: the guard's body changed")
-	f.armRail(f.own(), f.fleetd)
+	f.armRail(f.own(), f.guard)
 	if err := os.Remove(filepath.Join(f.own(), "post-commit")); err != nil {
 		t.Fatal(err)
 	}
@@ -170,5 +170,22 @@ func TestInstallGuardRailReportsRefusingAndAdvisoryDoorsSeparately(t *testing.T)
 	if rc != 0 || !strings.Contains(out, ": armed (pre-commit, pre-merge-commit, commit-msg, pre-push, guard ") ||
 		strings.Contains(out, "advisory post-commit hook verified") || !strings.Contains(errw, "advisory post-commit hook not verified: post-commit: no hook at") {
 		t.Fatalf("missing advisory door must warn, not refuse: rc %d out %s err %s", rc, out, errw)
+	}
+}
+
+// --downgrade-push-tests is fleetd's own named drop (install.rs): the word passes through verbatim on a dry run and an
+// apply, so a leak chain whose kept pre-push still runs push-tests can be armed by name; the dropped hook's preimage and
+// the downgrade log are fleetd's, never this client's.
+func TestInstallGuardDowngradePushTestsPassesThrough(t *testing.T) {
+	f, calls := installGuardFixture(t, func([]string, io.Writer) int { return 0 })
+	rc, _, errw := runInstallGuard("--repo", f.repo, "--downgrade-push-tests")
+	want := []string{f.fleetd, "commit-guard", "install", "--repo", f.repo, "--downgrade-push-tests"}
+	if rc != 0 || len(*calls) != 1 || !reflect.DeepEqual((*calls)[0], want) {
+		t.Fatalf("dry run argv %v, want %v (rc %d %s)", *calls, want, rc, errw)
+	}
+	rc, _, errw = runInstallGuard("--apply", "--repo", f.repo, "--profile", "leak", "--downgrade-push-tests")
+	want = []string{f.fleetd, "commit-guard", "install", "--repo", f.repo, "--apply", "--profile", "leak", "--downgrade-push-tests"}
+	if rc != 1 || len(*calls) != 2 || !reflect.DeepEqual((*calls)[1], want) {
+		t.Fatalf("apply argv %v, want %v (rc %d %s)", *calls, want, rc, errw)
 	}
 }

@@ -12,20 +12,22 @@ main .lead,.needs,.fold,.quiet,.sent{max-width:46rem}
 .card .opts .best button[data-decide]{background:var(--soft);border-color:var(--accent)}.opts small{display:block}
 .card button.soft[data-decide]{margin:0 8px 0 0;padding:6px 8px;font-size:var(--t-sm);color:var(--mut);background:none;border:0;text-decoration:underline}
 .card button[data-decide]+button.soft[data-decide]{margin-left:0}.card label+button[data-decide]{margin-right:8px}.needs .sub+button[data-decide]{margin-top:8px}
+.card .over{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
 .reply{margin:8px 0;padding-left:10px;border-left:3px solid var(--line2);white-space:pre-wrap;overflow-wrap:anywhere}
 .needs dl.say{margin:10px 0;font-size:var(--t-base)}.needs dl.say dd{text-align:left}
 details.fold{margin:0;padding:12px 0;border-top:1px solid var(--line)}.needs+.fold{margin-top:20px}.fold>summary small{margin-left:4px}.fold[open]>summary{margin-bottom:10px}
 details.quiet{margin:12px 0}.quiet>summary{font-size:var(--t-sm);font-weight:400;color:var(--mut)}
 main :is(button,summary):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 
-@media (max-width:640px){
- .needs .card .sub .st::after,.needs .card .sub .by::after{content:", "}
- .needs .card .sub .st:empty,.needs .card .sub .by:empty{display:none}
-}
+.needs .card .sub .st::after,.needs .card .sub .by::after{content:", "}
+.needs .card .sub .st:empty,.needs .card .sub .by:empty{display:none}
+.needs .card h3{margin-top:0}
 
-@media (min-width:1100px){
- .onyou{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 32px;align-items:start}
- .onyou-col{min-width:0}
-}
+@media (min-width:1100px){.cards.needs{max-width:none;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.cards.needs>.card{margin:0}.cards.needs>.card:last-child:nth-child(odd){grid-column:1/-1}.fold:has(.needs){max-width:none}}
+/* From 2000 px three stand across, and the last of a row that is not full takes what is left of it. */
+@media (min-width:2000px){.cards.needs{grid-template-columns:repeat(6,minmax(0,1fr))}.cards.needs>.card,.cards.needs>.card:last-child:nth-child(odd){grid-column:span 2}.cards.needs>.card:last-child:nth-child(3n+1){grid-column:1/-1}.cards.needs>.card:last-child:nth-child(3n+2){grid-column:span 4}}
 
-.onyou .scroll>table.cols td.nowrap{white-space:normal}
+#asked .scroll>table.cols td.nowrap{white-space:normal}
+
+#asked>.fold{max-width:none}#asked td p.sub{margin:0}
+@media (max-width:760px){#asked table.cols tr:first-child{display:none}}

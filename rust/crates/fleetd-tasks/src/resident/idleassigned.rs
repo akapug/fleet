@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use fleetd_bones::clock::{Body, Ctx, Mount, Outcome};
 use fleetd_bones::kernel::secs;
-use fleetd_bones::seat_passes::lifecycle::progress_at;
+use fleetd_bones::seat_passes::lifecycle::{progress_at, same_seat};
 use fleetd_bones::seat_passes::parse_ts_epoch;
 use fleetd_infra::fs::{create_private_dirs, replace_atomic, ReplaceOptions};
 use fleetd_seats::duty::{seat_type_as, TypeAs};
@@ -71,6 +71,12 @@ pub const LOOK_DEFAULT: f64 = 60.0;
 pub const PER_SWEEP_DEFAULT: usize = 3;
 pub const OWNER_ANSWER_HOLDS_DEFAULT: bool = true;
 pub const STANDDOWN_LIFT_H_DEFAULT: f64 = 72.0;
+
+/// [`STANDDOWN_LIFT_H`] in seconds, as [`crate::actuator::standdown_hold`] takes it: every nudge that names an owned row
+/// reads the bound here.
+pub fn standdown_lift_s(v: &Map<String, Value>) -> f64 {
+    v.get(STANDDOWN_LIFT_H).and_then(Value::as_f64).filter(|h| h.is_finite()).unwrap_or(STANDDOWN_LIFT_H_DEFAULT).max(0.0) * 3600.0
+}
 
 /// The ledger registration this body is (`ledger/duty5.jsonl`).
 pub const TICK: &str = "timer:kernel:tick:idle-assigned";
@@ -166,6 +172,24 @@ pub fn plan(
     hint: &dyn Fn(&str) -> Option<String>,
     now: f64,
     timing: Timing,
+    seat_aliases: &BTreeMap<String, String>,
+) -> (Map<String, Value>, Vec<Due>) {
+    let rules = super::offer::Rules::of_values(&Map::new(), None).with_lift_s(timing.lift_max_s);
+    plan_with_rules(seats, rows, asks, latch, holds, hint, now, timing, seat_aliases, &rules)
+}
+
+#[allow(clippy::too_many_arguments)] // the reads, clock, timing, lineage and shared offer rules
+pub fn plan_with_rules(
+    seats: &[SeatRead],
+    rows: &[(String, Value)],
+    asks: &BTreeMap<String, Result<Vec<Assignment>, String>>,
+    latch: &Latch,
+    holds: &dyn Fn(&SeatRead) -> Result<Option<String>, String>,
+    hint: &dyn Fn(&str) -> Option<String>,
+    now: f64,
+    timing: Timing,
+    seat_aliases: &BTreeMap<String, String>,
+    rules: &super::offer::Rules,
 ) -> (Map<String, Value>, Vec<Due>) {
     let mut next = Map::new();
     let mut due = Vec::new();
@@ -187,7 +211,7 @@ pub fn plan(
         if due.len() >= timing.per_sweep {
             break;
         }
-        let mut open = unstarted(&seat.to_lowercase(), rows, now, timing);
+        let mut open = unstarted_with_rules(&seat.to_lowercase(), rows, now, timing, seat_aliases, rules);
         if let Some(Ok(more)) = asks.get(seat) {
             open.extend(more.iter().cloned());
         }
@@ -212,33 +236,44 @@ pub fn plan(
     (next, due)
 }
 
-fn owner_matches(owner: &str, seat_lower: &str) -> bool {
-    if owner.is_ascii() {
-        owner.eq_ignore_ascii_case(seat_lower)
-    } else {
-        owner.to_lowercase() == seat_lower
-    }
+fn owner_matches(owner: &str, seat_lower: &str, seat_aliases: &BTreeMap<String, String>) -> bool {
+    !owner.trim().is_empty() && same_seat(owner.trim(), seat_lower, seat_aliases)
 }
 
-/// The rows `seat` owns and has not started: status still `open`, no `claimed:` ref of any seat, no live stand-down, not
-/// answered by its owner (while `owner_answer_holds`), its progress stamp as the assignment instant.
-pub fn unstarted(seat_lower: &str, rows: &[(String, Value)], now: f64, timing: Timing) -> Vec<Assignment> {
+/// The rows `seat` owns and has not started: status still `open`, no `claimed:` ref of any seat, cleared by the shared
+/// offer judge ([`super::offer::Rules::why_not_offer`]: not held by the door, stood down, blocked, waiting on an event,
+/// or waiting on the owner), not answered by its owner (while `owner_answer_holds`), its progress stamp as the
+/// assignment instant.
+pub fn unstarted(seat_lower: &str, rows: &[(String, Value)], now: f64, timing: Timing, seat_aliases: &BTreeMap<String, String>) -> Vec<Assignment> {
+    let rules = super::offer::Rules::of_values(&Map::new(), None).with_lift_s(timing.lift_max_s);
+    unstarted_with_rules(seat_lower, rows, now, timing, seat_aliases, &rules)
+}
+
+/// [`unstarted`] judged against `rules` (wired from live settings in [`sweep`] / [`run_sweep_with_door`]).
+pub fn unstarted_with_rules(
+    seat_lower: &str,
+    rows: &[(String, Value)],
+    now: f64,
+    timing: Timing,
+    seat_aliases: &BTreeMap<String, String>,
+    rules: &super::offer::Rules,
+) -> Vec<Assignment> {
     let mut out = Vec::new();
     for (id, row) in rows {
         if row.get("status").and_then(Value::as_str) != Some("open") {
             continue;
         }
         let owner = row.get("owner").and_then(Value::as_str).unwrap_or("").trim();
-        if owner.is_empty() || !owner_matches(owner, seat_lower) {
+        if !owner_matches(owner, seat_lower, seat_aliases) {
             continue;
         }
         if row.get("refs").and_then(Value::as_array).is_some_and(|refs| refs.iter().filter_map(Value::as_str).any(|r| r.to_lowercase().starts_with(CLAIMED))) {
             continue;
         }
-        if crate::actuator::standdown_hold(row, now, timing.lift_max_s).is_some() {
+        if rules.why_not_offer(row, now).is_some() {
             continue;
         }
-        if timing.owner_answer_holds && answered(row, seat_lower) {
+        if timing.owner_answer_holds && answered(row, seat_lower, seat_aliases) {
             continue;
         }
         let Some(assigned) = progress_at(row, seat_lower) else { continue };
@@ -257,11 +292,11 @@ const CLAIMED: &str = "claimed:";
 /// owner's), the custody change and the filing. Stand-downs are checked separately, including their expiry.
 /// The owner's stamped event counts only past the filing, so a
 /// row its owner filed and never answered is not answered by its own `add`. No owner act is no answer.
-pub fn answered(row: &Value, owner_lower: &str) -> bool {
+pub fn answered(row: &Value, owner_lower: &str, seat_aliases: &BTreeMap<String, String>) -> bool {
     let (mut mine, mut theirs): (Option<f64>, Option<f64>) = (None, None);
     let mut act = |by: Option<&str>, at: Option<f64>| {
         let Some(at) = at.filter(|a| a.is_finite()) else { return };
-        let slot = if by.is_some_and(|b| b.trim().to_lowercase() == owner_lower) { &mut mine } else { &mut theirs };
+        let slot = if by.is_some_and(|b| same_seat(b.trim(), owner_lower, seat_aliases)) { &mut mine } else { &mut theirs };
         *slot = Some(slot.map_or(at, |s| s.max(at)));
     };
     for c in row.get("comments").and_then(Value::as_array).into_iter().flatten() {
@@ -275,11 +310,13 @@ pub fn answered(row: &Value, owner_lower: &str) -> bool {
     // Native `created` and `at` use fractional seconds. `ts` is floor-to-second, so preferring the
     // earlier of the two would mistake an owner's initial filing for an answer.
     let filed = row.get("created").and_then(parse_ts_epoch).or_else(|| row.get("ts").and_then(parse_ts_epoch));
-    if row.get("ev").and_then(Value::as_str) != Some("standdown") {
-        let stamped = row.get("at").and_then(parse_ts_epoch);
-        let stamped_by = row.get("by").and_then(Value::as_str);
-        if stamped_by.is_some_and(|b| b.trim().to_lowercase() == owner_lower) {
-            // The owner's own filing (`add` stamps `at` = `created`) is no answer.
+    if let Some(stamp) = row.as_object().and_then(crate::record::answer_stamp) {
+        let stamped = stamp.get("at").and_then(parse_ts_epoch);
+        let stamped_by = stamp.get("by").and_then(Value::as_str);
+        if stamped_by.is_some_and(|b| same_seat(b.trim(), owner_lower, seat_aliases)) {
+            // The owner's own filing (`add` stamps `at` = `created`) is no answer, under a former name too: read the
+            // stamp with the same lineage the act slot reads, or a row its renamed owner filed and never answered
+            // reads as answered.
             act(stamped_by, stamped.filter(|at| filed.is_none_or(|f| *at > f)));
         } else {
             act(stamped_by, stamped);
@@ -299,17 +336,22 @@ pub fn sweep(global: &Path, reads: &Reads, now: f64, timing: Timing, holds: &dyn
     }
     let path = latch_path(global);
     let latch = read_latch(&path)?;
-    sweep_with_latch(&path, latch, reads, now, timing, holds, hint, door)
+    sweep_with_latch(global, &path, latch, reads, now, timing, holds, hint, door, &fleetd_seats::record::current_names(global))
 }
 
-#[allow(clippy::too_many_arguments)] // the latch, the reads, the clock, the setting and the door, one argument each
-fn sweep_with_latch(path: &Path, latch: Latch, reads: &Reads, now: f64, timing: Timing, holds: &dyn Fn(&SeatRead) -> Result<Option<String>, String>, hint: &dyn Fn(&str) -> Option<String>, door: &dyn Seams) -> Result<Swept, String> {
+#[allow(clippy::too_many_arguments)] // the root, latch, reads, clock, setting and door, one argument each
+fn sweep_with_latch(root: &Path, path: &Path, latch: Latch, reads: &Reads, now: f64, timing: Timing, holds: &dyn Fn(&SeatRead) -> Result<Option<String>, String>, hint: &dyn Fn(&str) -> Option<String>, door: &dyn Seams, seat_aliases: &BTreeMap<String, String>) -> Result<Swept, String> {
     if timing.after_s <= 0.0 {
         return Ok(Swept::default());
     }
     let seats = reads.seats.as_ref().map_err(Clone::clone)?;
     let rows = reads.rows.as_ref().map_err(Clone::clone)?;
-    let (mut spend, due) = plan(seats, rows, &reads.asks, &latch, holds, hint, now, timing);
+    let (mut spend, due) = if rows.is_empty() {
+        plan(seats, rows, &reads.asks, &latch, holds, hint, now, timing, seat_aliases)
+    } else {
+        let rules = super::offer::Rules::of_root(root).with_lift_s(timing.lift_max_s);
+        plan_with_rules(seats, rows, &reads.asks, &latch, holds, hint, now, timing, seat_aliases, &rules)
+    };
     let mut out = (Vec::new(), Vec::new(), Vec::new());
     let mut merged = latch.clone();
     for d in due {
@@ -396,6 +438,7 @@ pub struct Binds {
     pub rows: Rows,
     pub chat: fleetd_chat::store::ChatStore,
     pub freeze_dir: String,
+    pub root: PathBuf,
 }
 
 struct Tick {
@@ -413,7 +456,7 @@ fn timing(root: &Path) -> (Timing, f64) {
     let num = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(d);
     let per_sweep = v.get(PER_SWEEP).and_then(Value::as_u64).map_or(PER_SWEEP_DEFAULT, |n| n.clamp(1, 100) as usize);
     let owner_answer_holds = v.get(OWNER_ANSWER_HOLDS).and_then(Value::as_bool).unwrap_or(OWNER_ANSWER_HOLDS_DEFAULT);
-    let lift_max_s = num(STANDDOWN_LIFT_H, STANDDOWN_LIFT_H_DEFAULT).max(0.0) * 3600.0;
+    let lift_max_s = standdown_lift_s(&v);
     let timing = Timing { after_s: num(AFTER_S, AFTER_DEFAULT), repeat_s: num(REPEAT_S, REPEAT_DEFAULT).max(0.0), per_sweep, lift_max_s, owner_answer_holds };
     (timing, num(LOOK_S, LOOK_DEFAULT).clamp(10.0, 3600.0))
 }
@@ -422,6 +465,7 @@ fn timing(root: &Path) -> (Timing, f64) {
 fn filter_open_rows(
     rows: &BTreeMap<String, Arc<Map<String, Value>>>,
     eligible_owners: &HashSet<String>,
+    seat_aliases: &BTreeMap<String, String>,
 ) -> Vec<(String, Value)> {
     if eligible_owners.is_empty() {
         return Vec::new();
@@ -432,14 +476,10 @@ fn filter_open_rows(
                 return false;
             }
             let owner = row.get("owner").and_then(Value::as_str).unwrap_or("").trim();
-            if owner.is_empty() {
-                return false;
-            }
-            if owner.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
-                eligible_owners.contains(owner)
-            } else {
-                eligible_owners.contains(&owner.to_lowercase())
-            }
+            !owner.is_empty()
+                && eligible_owners
+                    .iter()
+                    .any(|seat| same_seat(owner, seat, seat_aliases))
         })
         .map(|(id, row)| (id.clone(), Value::Object(row.as_ref().clone())))
         .collect()
@@ -481,8 +521,9 @@ fn reads_with_latch(
             asks.insert(s.seat.clone(), chat_asks(&binds.chat, &s.seat, now));
         }
     }
+    let seat_aliases = &fleetd_seats::record::current_names(&binds.root);
     let rows: Result<Vec<(String, Value)>, String> =
-        (binds.rows)().map(|rows| filter_open_rows(rows.as_ref(), &eligible_owners));
+        (binds.rows)().map(|rows| filter_open_rows(rows.as_ref(), &eligible_owners, seat_aliases));
     Reads { seats, rows, asks }
 }
 
@@ -502,7 +543,7 @@ pub fn run_sweep_with_door(
     let latch = read_latch(&path)?;
     let holds = |read: &SeatRead| fleetd_seats::health_read::seat_hold(root, &read.seat, &read.record, &binds.freeze_dir, now);
     let r = reads_with_latch(binds, now, timing, &latch, &holds);
-    sweep_with_latch(&path, latch, &r, now, timing, &holds, &|_| None, door)
+    sweep_with_latch(root, &path, latch, &r, now, timing, &holds, &|_| None, door, &fleetd_seats::record::current_names(&binds.root))
 }
 
 /// Unconditionally releases `Tick::busy` when the worker exits or unwinds, so a worker panic never wedges the tick.
@@ -548,7 +589,7 @@ impl Body for Tick {
         let spawned = std::thread::Builder::new().name("idle-assigned".into()).spawn(move || {
             run_worker(busy, last, move || {
                 let door = Door { seats: Arc::clone(&binds.seats) };
-                run_sweep_with_door(&binds, &root, now, timing, &door).map(|s| !(s.0.is_empty() && s.1.is_empty()))
+                fleetd_infra::dutyio::fold("idle-assigned", || run_sweep_with_door(&binds, &root, now, timing, &door).map(|s| !(s.0.is_empty() && s.1.is_empty())))
             });
         });
         match spawned {
@@ -629,12 +670,31 @@ mod tests {
         .into_iter()
         .collect();
 
-        let empty = filter_open_rows(&union, &HashSet::new());
+        let no_lineage = BTreeMap::new();
+        let empty = filter_open_rows(&union, &HashSet::new(), &no_lineage);
         assert!(empty.is_empty());
 
         let eligible = HashSet::from(["worker-a".to_string()]);
-        let filtered = filter_open_rows(&union, &eligible);
+        let filtered = filter_open_rows(&union, &eligible, &no_lineage);
         let ids: Vec<&str> = filtered.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["task/1", "task/2"]);
+    }
+
+    #[test]
+    fn filter_open_rows_keeps_a_former_name_row_of_a_renamed_seat_and_still_drops_another_seat() {
+        let make = |id: &str, owner: &str| {
+            let Value::Object(map) = json!({"id": id, "owner": owner, "status": "open"}) else {
+                unreachable!()
+            };
+            (id.to_owned(), Arc::new(map))
+        };
+        let union: BTreeMap<String, Arc<Map<String, Value>>> =
+            [make("task/1", "worker-old"), make("task/2", "worker-b")].into_iter().collect();
+        let lineage = BTreeMap::from([("worker-old".to_string(), "worker-now".to_string())]);
+
+        let eligible = HashSet::from(["worker-now".to_string()]);
+        let filtered = filter_open_rows(&union, &eligible, &lineage);
+        let ids: Vec<&str> = filtered.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["task/1"], "the seat's own row under its former name was dropped by the exact-string filter");
     }
 }

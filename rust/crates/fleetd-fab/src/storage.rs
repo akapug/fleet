@@ -211,6 +211,7 @@ impl StorageManager {
     }
 
     /// Enforce cachecap by evicting LRU scratch entries and sweeping orphaned warm-slot trim rooms.
+    // writes: fleet's own
     pub fn run_cachecap(&self, target_bytes: Option<u64>) -> Result<Value, FabError> {
         let cap = target_bytes.unwrap_or(self.max_scratch_bytes);
         let mut guard = self.entries.lock().map_err(|_| FabError::internal("storage lock poisoned"))?;

@@ -16,7 +16,7 @@ use crate::store_resolve::{self, Census, Lane};
 use crate::time;
 use fleetd_infra::crypto;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::Path;
@@ -120,23 +120,6 @@ pub fn doctor_deadline_ms(state_root: &Path) -> u64 {
         .and_then(|v| v.as_u64())
         .filter(|&ms| ms > 0)
         .unwrap_or(DEFAULT_DOCTOR_DEADLINE_MS)
-}
-
-/// Read-only backup freshness status (`store backup` never runs restore).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BackupFreshness {
-    Fresh,
-    Stale,
-    Unknown,
-}
-
-/// Backup verification report.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackupReport {
-    pub status: BackupFreshness,
-    pub backup_day: Option<String>,
-    pub age_hours: Option<u64>,
-    pub reason: String,
 }
 
 /// Verb error type.
@@ -379,21 +362,7 @@ pub fn add_captured(
     capture: &Capture,
     now: f64,
 ) -> Result<(StoreEntry, String, CaptureReceipt), VerbError> {
-    add_captured_with_supersedes(state_root, req, capture, &[], now)
-}
-
-/// `store add` with capture replay and optional write-time supersession links: validates every
-/// `supersedes` target before writing, records `supersedes` on the new entry, runs capture replay
-/// with superseded rows already excluded, writes the new entry, and (when entering force as live
-/// or provisional) atomically tombstones every superseded target (`delete_eligible` + `replaced_by`).
-pub fn add_captured_with_supersedes(
-    state_root: &Path,
-    req: AddRequest,
-    capture: &Capture,
-    supersedes: &[String],
-    now: f64,
-) -> Result<(StoreEntry, String, CaptureReceipt), VerbError> {
-    add_captured_with_options(state_root, req, capture, supersedes, false, now)
+    add_captured_with_options(state_root, req, capture, &[], false, now)
 }
 
 /// `store add` with capture replay, write-time supersession links, and explicit `force_new` opt-out
@@ -966,196 +935,6 @@ pub fn doctor_until(state_root: &Path, project: Option<&str>, deadline: Instant,
     }
 }
 
-/// `store backup`: read-only freshness check for `REPO_BACKUP_DAY=entries` (never runs restore!).
-/// Reads `<state_root>/.state/backup-stamp.json` or `backup-stamp.txt` containing `REPO_BACKUP_DAY=YYYY-MM-DD`.
-pub fn backup_check(state_root: &Path, now: f64, max_age_hours: u64) -> BackupReport {
-    let report = |status, backup_day, age_hours, reason: String| BackupReport { status, backup_day, age_hours, reason };
-    let mut found_day: Option<String> = None;
-    for name in ["backup-stamp.txt", "backup-stamp.json"] {
-        let path = state_root.join(".state").join(name);
-        let raw = match read_regular_utf8(&path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return report(BackupFreshness::Unknown, None, None, format!("{} unreadable: {e}", path.display())),
-        };
-        found_day = if name.ends_with(".json") {
-            serde_json::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|d| d.get("REPO_BACKUP_DAY").and_then(Value::as_str).map(|s| s.trim().to_string()))
-        } else {
-            raw.lines().find_map(|line| {
-                let day = line.trim().strip_prefix("REPO_BACKUP_DAY=")?.trim().trim_matches('"');
-                (!day.is_empty()).then(|| day.to_string())
-            })
-        };
-        if found_day.is_some() {
-            break;
-        }
-    }
-    let Some(day) = found_day else {
-        return report(BackupFreshness::Unknown, None, None, "no REPO_BACKUP_DAY stamp found".into());
-    };
-    let Some(ts) = time::iso_epoch(&day) else {
-        return report(BackupFreshness::Unknown, Some(day), None, "unparseable REPO_BACKUP_DAY timestamp".into());
-    };
-    let age_hours = ((now - ts).max(0.0) / 3600.0).floor() as u64;
-    let (status, reason) = if age_hours <= max_age_hours {
-        (BackupFreshness::Fresh, format!("backup is {age_hours}h old (limit {max_age_hours}h)"))
-    } else {
-        (BackupFreshness::Stale, format!("backup is {age_hours}h old (exceeds {max_age_hours}h limit)"))
-    };
-    report(status, Some(day), Some(age_hours), reason)
-}
-
-fn to_json_val<T: Serialize>(v: T) -> Result<Value, VerbError> {
-    serde_json::to_value(v).map_err(|e| VerbError::InvalidArg(e.to_string()))
-}
-
-/// RPC dispatcher for `store.command`.
-pub fn dispatch_store_command(
-    state_root: &Path,
-    verb: &str,
-    args: &Value,
-    now: f64,
-) -> Result<Value, VerbError> {
-    let text = |k: &str| args.get(k).and_then(Value::as_str);
-    let opt_str = |k: &str| text(k).map(str::to_string);
-    let flag = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let req_text = |k: &str| text(k).ok_or_else(|| VerbError::InvalidArg(format!("missing {k}")));
-    let project = text("project");
-    match verb {
-        "list" => {
-            let filter = ListFilter {
-                entry_type: opt_str("type"),
-                status: opt_str("status"),
-                project: project.map(str::to_string),
-                include_expired: flag("include_expired"),
-                include_dormant: flag("include_dormant"),
-            };
-            to_json_val(list(state_root, &filter, now))
-        }
-        "get" => {
-            let id = req_text("id")?;
-            let entry = get(state_root, id, project, now)
-                .ok_or_else(|| VerbError::NotFound(format!("entry {id} not found")))?;
-            to_json_val(entry)
-        }
-        "counts" => to_json_val(counts(state_root, project, now)),
-        "pinned" => to_json_val(pinned(state_root, project, now)),
-        "resolve" => {
-            let prompt = req_text("prompt")?;
-            let cap = args.get("cap").and_then(Value::as_u64).unwrap_or(12) as usize;
-            let out: Vec<Value> = resolve(state_root, prompt, project, cap, now)
-                .into_iter()
-                .map(|(e, score)| json!({ "entry": e, "score": score }))
-                .collect();
-            Ok(Value::Array(out))
-        }
-        "lint" => to_json_val(lint(state_root, project, now)),
-        "doctor" => to_json_val(doctor(state_root, project, flag("fix"))),
-        "backup" => {
-            let max_h = args.get("max_age_hours").and_then(Value::as_u64).unwrap_or(36);
-            to_json_val(backup_check(state_root, now, max_h))
-        }
-        "add" => {
-            let s = |k: &str| text(k).unwrap_or("").to_string();
-            let cases = |k: &str| -> Result<Vec<String>, VerbError> {
-                match args.get(k) {
-                    None | Some(Value::Null) => Ok(Vec::new()),
-                    Some(Value::Array(a)) => a
-                        .iter()
-                        .map(|v| {
-                            v.as_str()
-                                .map(str::to_string)
-                                .ok_or_else(|| VerbError::InvalidArg(format!("{k} cases must be strings")))
-                        })
-                        .collect(),
-                    Some(_) => Err(VerbError::InvalidArg(format!("{k} must be an array of strings"))),
-                }
-            };
-            let candidate = flag("candidate");
-            let status = match text("status") {
-                Some(st) => st.to_string(),
-                None if candidate => STATUS_PROVISIONAL.to_string(),
-                None => STATUS_LIVE.to_string(),
-            };
-            let req = AddRequest {
-                entry_type: s("type"),
-                id: s("id"),
-                statement: s("statement"),
-                keywords: s("keywords"),
-                gloss: s("gloss"),
-                gates: s("gates"),
-                load_class: s("load_class"),
-                status,
-                confidence: args
-                    .get("confidence")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(crate::store_model::CONFIDENCE_DEFAULT),
-                pin: flag("pin"),
-                project: project.map(str::to_string),
-                valid_until: s("valid_until"),
-                body: s("body"),
-            };
-            let capture = Capture { fires: cases("fires")?, quiet: cases("quiet")? };
-            let supersedes = match args.get("supersedes") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::String(one)) => vec![one.clone()],
-                Some(Value::Array(arr)) => arr
-                    .iter()
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_string)
-                            .ok_or_else(|| VerbError::InvalidArg("supersedes items must be strings".into()))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-                Some(_) => {
-                    return Err(VerbError::InvalidArg(
-                        "supersedes must be a string or array of strings".into(),
-                    ));
-                }
-            };
-            let (entry, sha, receipt) = add_captured_with_options(
-                state_root,
-                req,
-                &capture,
-                &supersedes,
-                flag("force_new"),
-                now,
-            )?;
-            Ok(json!({ "entry": entry, "sha256": sha, "capture": receipt }))
-        }
-        "confirm" | "revise" | "evidence" | "supersede" | "retire" | "retract" => {
-            let id = req_text("id")?;
-            let (entry, sha) = match verb {
-                "confirm" => confirm(state_root, id, project, now)?,
-                "revise" => revise(
-                    state_root,
-                    id,
-                    project,
-                    ReviseRequest {
-                        statement: opt_str("statement"),
-                        keywords: opt_str("keywords"),
-                        gloss: opt_str("gloss"),
-                        gates: opt_str("gates"),
-                        load_class: opt_str("load_class"),
-                        valid_until: opt_str("valid_until"),
-                        body: opt_str("body"),
-                        expected_sha256: opt_str("expected_sha256"),
-                    },
-                    now,
-                )?,
-                "evidence" => evidence(state_root, id, project, text("citation").unwrap_or(""), now)?,
-                "supersede" => supersede(state_root, id, text("by").unwrap_or(""), project, now)?,
-                "retire" => retire(state_root, id, project, now)?,
-                _ => retract(state_root, id, text("reason").unwrap_or(""), text("owner_said"), project, now)?,
-            };
-            Ok(json!({ "entry": entry, "sha256": sha }))
-        }
-        _ => Err(VerbError::InvalidArg(format!("unsupported store verb: {verb}"))),
-    }
-}
-
 #[cfg(test)]
 mod fail_closed_read_tests {
     use super::*;
@@ -1175,7 +954,7 @@ mod fail_closed_read_tests {
         assert_eq!(default as u64, DEFAULT_DOCTOR_DEADLINE_MS);
     }
 
-    /// A scan the deadline cuts names what it read and what it left, and is never ok; the RPC answer carries both.
+    /// A scan the deadline cuts names what it read and what it left, and is never ok; the deadline is the setting read at the call.
     #[test]
     fn a_doctor_cut_by_its_deadline_is_partial_never_ok() {
         let dir = std::env::temp_dir().join(format!("g5-verbs-doctor-cut-{}", std::process::id()));
@@ -1195,32 +974,17 @@ mod fail_closed_read_tests {
         assert!(!cut.ok, "a partial scan must never read ok: {cut:?}");
 
         fs::write(dir.join("settings.json"), r#"{"store.doctor_deadline_ms": 250}"#).unwrap();
-        let rpc = dispatch_store_command(&dir, "doctor", &json!({}), 0.0).unwrap();
-        assert_eq!(rpc["files_total"], 5, "{rpc}");
-        assert_eq!(rpc["unscanned"], 0, "{rpc}");
-        assert_eq!(rpc["deadline_ms"], 250, "{rpc}");
+        let set = doctor(&dir, None, false);
+        assert_eq!((set.files_total, set.unscanned, set.deadline_ms), (5, 0, 250), "{set:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn doctor_and_backup_check_refuse_symlinks() {
+    fn doctor_refuses_symlinks() {
         let dir = std::env::temp_dir().join(format!("g5-verbs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let state = dir.join(".state");
         let entries = dir.join("premises");
-        fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&entries).unwrap();
-
-        let outside_stamp = dir.join("outside-stamp.txt");
-        fs::write(&outside_stamp, "REPO_BACKUP_DAY=2026-12-07\n").unwrap();
-        symlink(&outside_stamp, state.join("backup-stamp.txt")).unwrap();
-        let rep = backup_check(&dir, time::iso_epoch("2026-12-07").unwrap() + 60.0, 24);
-        assert_eq!(rep.status, BackupFreshness::Unknown);
-        assert!(
-            rep.reason.contains("unreadable"),
-            "symlinked stamp must report unreadable, got: {}",
-            rep.reason
-        );
 
         let outside_entry = dir.join("outside-entry.md");
         fs::write(

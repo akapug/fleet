@@ -4,11 +4,14 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::shell::is_py_space;
 use serde_json::{Map, Value};
+
+use fleetd_tasks::record::status_word;
+use fleetd_tasks::Tasks;
 
 use super::LiveFactContext;
 
@@ -746,14 +749,10 @@ pub(super) fn harness_goal(
 // `compaction.ledger_goal`: the task-ledger fallback
 // ---------------------------------------------------------------------------
 
-fn follow_ledger_status(state: &str) -> &str {
-    match state {
-        "open" | "orphaned" => "open",
-        "active" | "late" | "met" => "in_progress",
-        "done" => "closed",
-        "abandoned" => "archived",
-        other => other,
-    }
+/// When a row was last written, in either record: its `last_updated`, else its `ts`; one that says neither is the oldest.
+fn written_at(row: &Map<String, Value>) -> f64 {
+    let at = |key: &str| row.get(key).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(fleetd_tasks::clock::parse_stamp)));
+    at("last_updated").or_else(|| at("ts")).unwrap_or(f64::NEG_INFINITY)
 }
 
 fn task_val_str(val: Option<&Value>) -> &str {
@@ -789,48 +788,52 @@ fn live_str(ctx: &LiveFactContext, key: &str, default: &str) -> String {
     }
 }
 
-/// Maximum warm task-record folds held per process (`follow_goal_cache`'s bound of eight).
-const RECORD_CACHE_MAX: usize = 8;
+/// Maximum warm task folds held per process (`follow_goal_cache`'s bound of eight).
+const TASKS_CACHE_MAX: usize = 8;
 
-static RECORD_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), fleetd_tasks::record::Record>>> = OnceLock::new();
+type TasksCache = HashMap<(PathBuf, String), Arc<Tasks>>;
 
-fn record_cache() -> &'static Mutex<HashMap<(PathBuf, String), fleetd_tasks::record::Record>> {
-    RECORD_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+static TASKS_CACHE: OnceLock<Mutex<TasksCache>> = OnceLock::new();
+
+/// Duty 8's task fold for this call: the resident's own, or, on a context none is bound to over this root, one warm fold
+/// per state root and ledger file (a changed `follow.ledger_file` opens a fresh one), so a repeated read never re-reads
+/// `follow.jsonl` from byte 0. A fold that does not read is not kept.
+pub(super) fn tasks_of(ctx: &LiveFactContext) -> Result<Arc<Tasks>, String> {
+    let root = &ctx.global_dir;
+    if let Some(tasks) = ctx.tasks.get().filter(|t| t.root() == root) {
+        return Ok(Arc::clone(tasks));
+    }
+    let settings = fleetd_tasks::settings::Settings::load(root)?;
+    let key = (root.clone(), settings.ledger_file.clone());
+    let mut held = TASKS_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tasks) = held.get(&key) {
+        return Ok(Arc::clone(tasks));
+    }
+    let tasks = Arc::new(Tasks::open(root));
+    tasks.task_rows(&settings)?;
+    if held.len() >= TASKS_CACHE_MAX {
+        held.clear();
+    }
+    held.insert(key, Arc::clone(&tasks));
+    Ok(tasks)
 }
 
-/// Non-blocking heap census readings of the held `refocus_goal` task-record folds and goal cursor cache.
+/// Non-blocking heap census readings of the held `refocus_goal` task folds and goal cursor cache.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{sampled, shallow_hash, take_sampled, HeapSize, Reading};
+    use fleetd_infra::duty::Duty;
+    use fleetd_infra::heap::{shallow_hash, Reading};
     let mut out = Vec::with_capacity(2);
     let base = Reading::new(
         "hooks.refocus_goal.records",
-        "facts/refocus_goal.rs:RECORD_CACHE",
+        "facts/refocus_goal.rs:TASKS_CACHE",
         "follow_goal_cache bound",
     )
-    .bound(RECORD_CACHE_MAX);
-    out.push(match RECORD_CACHE.get() {
+    .bound(TASKS_CACHE_MAX);
+    out.push(match TASKS_CACHE.get() {
         None => base.entries(0).bytes(0),
         Some(cache) => base.read(cache, |r, held| {
-            take_sampled();
-            let mut est = false;
-            let mut bytes: usize = shallow_hash(held);
-            let node_slot = 11 * std::mem::size_of::<(String, Map<String, Value>)>()
-                + 12 * std::mem::size_of::<usize>()
-                + 16;
-            for rec in held.values() {
-                let count = rec.ids().count();
-                let id_bytes = sampled(count, rec.ids(), String::heap_bytes);
-                est |= take_sampled();
-                let row_bytes = sampled(count, rec.records(), HeapSize::heap_bytes);
-                est |= take_sampled();
-                let tree_overhead = count.div_ceil(7).saturating_mul(node_slot);
-                bytes = bytes
-                    .saturating_add(id_bytes)
-                    .saturating_add(row_bytes)
-                    .saturating_add(tree_overhead);
-            }
-            let reading = r.entries(held.len()).bytes(bytes as u64);
-            if est { reading.estimate() } else { reading }
+            let folds: u64 = held.values().flat_map(|t| t.census()).filter_map(|r| r.bytes).sum();
+            r.entries(held.len()).bytes(shallow_hash(held) as u64 + folds)
         }),
     });
     let cur_base = Reading::new(
@@ -858,40 +861,20 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     out
 }
 
-/// Warm cached lookup of one task record's owner word for standalone/unbound contexts where duty 8's resident
-/// `fleetd_tasks::Tasks` fold is not wired onto `LiveFactContext`. Keeps `RECORD_CACHE` incremental so repeated
-/// `state.read` (`assigned`) checks never re-open and re-verify `follow.jsonl` from byte 0.
-pub(super) fn cached_owner_of(root: &std::path::Path, subject: &str) -> Result<Option<String>, String> {
-    let settings = fleetd_tasks::settings::Settings::load(root)?;
-    let key = (root.to_path_buf(), settings.ledger_file.clone());
-    let mut guard = record_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= RECORD_CACHE_MAX && !guard.contains_key(&key) {
-        guard.clear();
-    }
-    if !guard.contains_key(&key) {
-        let rec = fleetd_tasks::record::Record::open(root, settings.clone())?;
-        guard.insert(key.clone(), rec);
-    }
-    let record = guard.get_mut(&key).ok_or_else(|| "task record cache entry missing".to_owned())?;
-    record.reread(settings);
-    record.refresh()?;
-    Ok(record.get(subject).map(|row| fleetd_tasks::record::owner_of(row).to_owned()))
-}
-
 fn pick_goal_from_rows(
     mine: Vec<&Map<String, Value>>,
     seat: &str,
     hot: &[String],
     terminal: &[String],
 ) -> Option<(String, String)> {
-    let newest = mine.iter().copied().max_by(|a, b| task_val_str(a.get("ts")).cmp(task_val_str(b.get("ts"))));
+    let newest = mine.iter().copied().max_by(|a, b| written_at(a).total_cmp(&written_at(b)));
     let mut best_goal: Option<&Map<String, Value>> = None;
     for r in &mine {
         let Some(is_terminal) = task_val_has_terminal_goal(r, terminal) else { continue };
         if is_terminal {
             continue;
         }
-        if best_goal.is_none_or(|b| task_val_str(r.get("ts")) > task_val_str(b.get("ts"))) {
+        if best_goal.is_none_or(|b| written_at(r) > written_at(b)) {
             best_goal = Some(r);
         }
     }
@@ -906,7 +889,7 @@ fn pick_goal_from_rows(
             })
             .collect();
         top.sort_by(|a, b| {
-            a.0.cmp(&b.0).then_with(|| task_val_str(b.1.get("ts")).cmp(task_val_str(a.1.get("ts"))))
+            a.0.cmp(&b.0).then_with(|| written_at(b.1).total_cmp(&written_at(a.1)))
         });
         match top.first() {
             Some((_, r)) => (*r, "the task ledger's hottest live row"),
@@ -914,7 +897,7 @@ fn pick_goal_from_rows(
         }
     };
     let id = task_val_str(chosen.get("id"));
-    let status = follow_ledger_status(task_val_str(chosen.get("state")));
+    let status = status_word(chosen).unwrap_or("");
     let prio_s = task_val_str(chosen.get("priority"));
     let prio = if prio_s.is_empty() { "no priority" } else { prio_s };
     let title = task_val_str(chosen.get("title"));
@@ -934,50 +917,19 @@ pub(super) fn ledger_goal(ctx: &LiveFactContext, seat: &str) -> Option<(String, 
     if seat.is_empty() || ctx.global_dir.as_os_str().is_empty() {
         return None;
     }
-    // the same shape fleetd-tasks' Settings admits: a plain file name beneath the state root
-    let ledger_file = Some(live_str(ctx, "follow.ledger_file", "follow.jsonl"))
-        .filter(|f| !f.is_empty() && !f.contains('/') && !f.starts_with('.'))?;
     let live: BTreeSet<String> = live_words(ctx, "carry.ledger_live_statuses", &["open", "in_progress"])
         .into_iter()
         .collect();
     let hot = live_words(ctx, "carry.ledger_hot_priorities", &["P0", "P1"]);
     let terminal = live_words(ctx, "refocus.goal_terminal_fields", &["superseded", "report_ref"]);
-
-    let root = ctx.global_dir.clone();
-    let mut settings = fleetd_tasks::settings::Settings::load(&root).ok()?;
-    let keep_row = |r: &Map<String, Value>| {
-        let state = task_val_str(r.get("state"));
-        state != "done"
-            && state != "abandoned"
-            && task_val_str(r.get("owner")) == seat
-            && live.contains(follow_ledger_status(state))
-    };
-    // When duty 8's resident task fold is bound to the same root and ledger file, read directly from it instead of
-    // opening a second full-file `Record` copy over `follow.jsonl`.
-    if let Some(tasks) = ctx.tasks.get() {
-        if tasks.root() == root && settings.ledger_file == ledger_file {
-            let owned = tasks.clean_rows_where(keep_row).ok()??;
-            let mine: Vec<&Map<String, Value>> = owned.iter().collect();
-            return pick_goal_from_rows(mine, seat, &hot, &terminal);
-        }
-    }
-    settings.ledger_file = ledger_file.clone();
-    let key = (root.clone(), ledger_file);
-    let mut guard = record_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= RECORD_CACHE_MAX && !guard.contains_key(&key) {
-        guard.clear();
-    }
-    if !guard.contains_key(&key) {
-        let rec = fleetd_tasks::record::Record::open(&root, settings.clone()).ok()?;
-        guard.insert(key.clone(), rec);
-    }
-    let record = guard.get_mut(&key)?;
-    record.reread(settings);
-    if record.refresh().is_err() || record.unread() != 0 {
+    let tasks = tasks_of(ctx).ok()?;
+    let owned = tasks
+        .open_rows_nonblocking(|r| task_val_str(r.get("owner")) == seat && status_word(r).is_some_and(|s| live.contains(s)))
+        .ok()?;
+    if tasks.has_unread_lines() {
         return None;
     }
-    let mine: Vec<&Map<String, Value>> = record.records().filter(|r| keep_row(r)).collect();
-    pick_goal_from_rows(mine, seat, &hot, &terminal)
+    pick_goal_from_rows(owned.iter().filter_map(Value::as_object).collect(), seat, &hot, &terminal)
 }
 
 /// What the due branch of `refocus.turn` resolves: the rendered line pieces and the goal digest, plus the

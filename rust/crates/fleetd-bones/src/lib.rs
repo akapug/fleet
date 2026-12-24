@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+#[path = "../../../testsupport/census_row.rs"]
+mod census_row;
 pub mod afterloss;
 pub mod bnw;
 pub mod clock;
@@ -10,8 +13,8 @@ pub mod dead_trigger;
 pub mod desktop_wake;
 pub mod flips;
 pub mod heal;
+pub mod holder;
 pub mod health_passes;
-pub mod idleseat;
 pub mod kernel;
 pub mod latch;
 pub mod land_passes;
@@ -44,7 +47,6 @@ use registry::Registration;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -74,8 +76,9 @@ pub struct Bones {
     measured: Arc<Mutex<Option<land_passes::Measured>>>,
     /// Duty 2's seat-scoped mood clause (`moodsub::mount`), bound via `bind_pulse_mood` for `fleet q pulse`.
     pulse_mood: Arc<Mutex<Option<loops::SeatClause>>>,
+    /// Why a seat cannot answer now (duty 2's rest, archive and roster), bound via `bind_away`: whom a duty asks (holder.rs).
+    away: Arc<Mutex<Option<holder::Away>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    closed: Arc<AtomicBool>,
 }
 
 impl Bones {
@@ -136,6 +139,7 @@ impl Bones {
                     runs: 0,
                     last: None,
                     cost: Default::default(),
+                    worker: Default::default(),
                     due: None,
                     period: None,
                     mounted_at: None,
@@ -168,10 +172,11 @@ impl Bones {
             kernel::registered_remedies(&regs),
             lock_wait,
         ));
+        let live = settings::Live::new(state_root, &settings);
         let (shared, thread) = if muted {
-            (clock::compose(settings, book)?, None)
+            (clock::compose(settings, live, book)?, None)
         } else {
-            let (shared, thread) = clock::start(settings, book, held)?;
+            let (shared, thread) = clock::start(settings, live, book, held)?;
             (shared, Some(thread))
         };
         let reader_settings = loops::settings_from(
@@ -185,7 +190,7 @@ impl Bones {
         let fab = fleetd_infra::fabhome::fab_home_in(env).map(|h| h.join("_global"));
         let fold = shared.settings.heal_enabled.then(tails::Fold::default);
         let healing = shared.settings.heal_enabled.then(heal::Fold::default);
-        let loops = Loops::new(state_root.to_path_buf(), fab.clone(), reader_settings.clone(), fold.clone());
+        let loops = Loops::new(state_root.to_path_buf(), fab.clone(), reader_settings.clone(), fold.clone()).live(shared.live.clone());
         let bones = Bones {
             root: state_root.to_path_buf(),
             shared,
@@ -195,8 +200,8 @@ impl Bones {
             heal: healing.clone(),
             measured: Arc::new(Mutex::new(None)),
             pulse_mood: Arc::new(Mutex::new(None)),
+            away: Arc::default(),
             thread: Mutex::new(thread),
-            closed: Arc::new(AtomicBool::new(false)),
         };
         tails::mount(&bones, fold.as_ref(), healing.as_ref(), fab.as_deref(), machine.as_deref(), &reader_settings)?;
         work_passes::mount_retro(&bones)?;
@@ -234,6 +239,20 @@ impl Bones {
         *hold(&self.pulse_mood) = Some(clause);
     }
 
+    /// Bind duty 2's answer to why a seat cannot answer now; unbound, every named seat is asked.
+    pub fn bind_away(&self, away: holder::Away) {
+        *hold(&self.away) = Some(away);
+    }
+
+    /// Whom a duty asks, over this kernel's settings file and the `bind_away` answer, each read at the ask.
+    pub fn duties(&self) -> holder::Duties {
+        let cell = Arc::clone(&self.away);
+        holder::Duties::new(&self.root, Arc::new(move |seat: &str| {
+            let away = hold(&cell).clone();
+            away.and_then(|f| f(seat))
+        }))
+    }
+
     /// Shared live cell for the pulse mood clause so `mount_pulse` sees bindings made before or after it.
     pub(crate) fn pulse_mood_cell(&self) -> Arc<Mutex<Option<loops::SeatClause>>> {
         Arc::clone(&self.pulse_mood)
@@ -251,7 +270,7 @@ impl Bones {
 
     /// Mount a projection: a body `fleet q <name>` reads (`Body::query`).
     pub fn mount_trace(&self, sources: trace::Sources) -> Result<(), String> {
-        let body = trace::View::new(sources, Arc::clone(&self.shared));
+        let body = trace::View::new(sources, Arc::clone(&self.shared), &self.root);
         self.project("trace", 5, Mount { inputs: Vec::new(), due_in: None, at_start: false, doc: trace::DOC.into(), body: Box::new(body) })
     }
 
@@ -323,7 +342,12 @@ impl Bones {
         &self.root
     }
 
-    /// The settings the clock runs under, read once at start.
+    /// The settings as the file stands at each read, for a body or a closure that outlives its mount (`settings::Live`).
+    pub fn live(&self) -> settings::Live {
+        self.shared.live.clone()
+    }
+
+    /// The settings the clock started with, never read again: right for a mount's own shape only (`live` for the rest).
     pub fn settings(&self) -> &settings::Settings {
         &self.shared.settings
     }
@@ -413,21 +437,6 @@ impl Bones {
 
     /// Answer one `cli.run` verb of this duty as `by` (the proved acting seat name, for `fleet heal judge`).
     pub fn cli_as(&self, words: &[String], by: Option<&str>) -> CliAnswer {
-        if words.len() >= 2 && words[0] == "q" && words[1] == "rust-alone" {
-            if self.closed.load(Ordering::SeqCst) {
-                return CliAnswer::refuse(1, "the kernel closed: its goal pass starts no process".to_string());
-            }
-            let max_age_s = work_passes::rust_alone::rust_alone_max_age_s(
-                self.shared.settings.values.get("bones.goal.rust_alone_board_max_age_s"),
-            );
-            let git: &work_passes::rust_alone::GitRun = &work_passes::rust_alone::system_git();
-            let now = clock::now_utc().as_unix_f64();
-            return match work_passes::rust_alone::rust_alone_tally(Some(&self.root), now, git, max_age_s) {
-                Ok(Some(tally)) => CliAnswer::out(0, vec![tally.to_string()]),
-                Ok(None) => CliAnswer::out(0, vec!["rust-alone: no scoreboard published".into()]),
-                Err(why) => CliAnswer::refuse(1, format!("rust-alone: UNKNOWN: {why}")),
-            };
-        }
         q::cli(&self.shared, &self.kernel, &self.regs, (&self.loops, self.heal.as_ref()), words, by)
     }
 
@@ -444,7 +453,6 @@ impl Bones {
 
     /// End the clock thread and wait for it.
     pub fn stop(&self) {
-        self.closed.store(true, Ordering::SeqCst);
         if let Some(t) = hold(&self.thread).take() {
             if self.shared.command(Command::Stop).is_ok() {
                 let _ = t.join();
@@ -511,6 +519,13 @@ pub struct Opener {
 }
 
 impl Opener {
+    /// [`Opener::obligate`], over a discharged obligation of the same id that is still held for the record: for an id
+    /// that names a standing subject, whose next report is a new debt. An open or breached one is left as it is.
+    pub fn obligate_over_discharged(&self, ob: Obligation) -> Result<bool, String> {
+        kernel::drop_discharged(&self.kernel, &ob.id);
+        self.obligate(ob)
+    }
+
     /// Open an obligation, once per id (an id open already answers false and changes nothing). It is settled when its
     /// deadline comes due or one of its inputs moves.
     pub fn obligate(&self, ob: Obligation) -> Result<bool, String> {
@@ -581,6 +596,13 @@ impl Opener {
             h.owner = owner.to_string();
         }
     }
+
+    /// `reown` an obligation still open on another seat: its recovery asks the seat its own page asks.
+    pub(crate) fn follow(&self, id: &str, owner: &str) {
+        if self.held(id).is_some_and(|h| h.state == State::Open && h.owner != owner) {
+            self.reown(id, owner);
+        }
+    }
 }
 
 /// Book a body under `id` and hand its inputs to the clock. Off the clock thread this waits for the clock's answer; on it
@@ -604,6 +626,7 @@ fn mount_body(
             runs: 0,
             last: None,
             cost: Default::default(),
+            worker: Default::default(),
             due: None,
             period: None,
             mounted_at: None,

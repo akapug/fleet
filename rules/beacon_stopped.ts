@@ -177,7 +177,7 @@ function stateSession(host: Host): string | null {
   return JSON.stringify(raw);
 }
 
-/** The sidechain agent of that key: `agent_id` trimmed of White_Space, or none. */
+/** The helper the call speaks for: `agent_id` trimmed of White_Space, or none. */
 function stateAgent(host: Host): string | null {
   const raw: Json = host.fact("payload", "agent_id") ?? null;
   if (typeof raw !== "string") return null;
@@ -203,11 +203,14 @@ export function judge(_facts: Facts, host: Host): Verdict {
   const said = marks(snap.state);
   const at: Json = raw.at ?? null;
   if (said.some((mark) => mark[0] === seat && mark[1] === session && same(mark[2], at))) return ABSTAIN;
+  const owner = stateSession(host);
+  // Only the main session arms, replaces or stops its beacon (sidechain_beacon.ts refuses a helper's arm): a helper is not told.
+  if (stateAgent(host) !== null) return ABSTAIN;
   said.push([seat, session, at]);
   while (said.length > MAX_MARKS) said.shift();
   const effects: Effect[] = [{
     op: "set_state",
-    args: { rule: RULE, session: stateSession(host), agent: stateAgent(host), expect: snap.version, value: { said } },
+    args: { rule: RULE, session: owner, agent: null, expect: snap.version, value: { said } },
   }];
   return { kind: "note", text: line, effects };
 }

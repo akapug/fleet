@@ -211,7 +211,7 @@ fn argv_of(pid: &str, proc_root: &Path) -> Vec<String> {
 }
 
 /// `proxyaddr.config_of(argv)`: the `-config` path on a proxy's argv.
-fn config_of(argv: &[String]) -> Option<String> {
+pub fn config_of(argv: &[String]) -> Option<String> {
     for (at, word) in argv.iter().enumerate() {
         if word == "-config" { return argv.get(at + 1).cloned(); }
         if let Some(rest) = word.strip_prefix("-config=") { return Some(rest.to_owned()); }
@@ -370,6 +370,40 @@ fn needs_pro_last(text: &str) -> bool {
     weighted && reserve
 }
 
+/// Top-level `codex-pool-policy-path` in the rendered `config.yaml`, if configured.
+fn codex_pool_policy_path_in_config(text: &str) -> Result<Option<String>, ProxyError> {
+    let mut found = None;
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with(' ') || line.starts_with('\t') || line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("codex-pool-policy-path:") else { continue };
+        let trimmed = rest.trim();
+        if trimmed.is_empty() || matches!(trimmed, "null" | "~" | "\"\"" | "''") {
+            found = None;
+            continue;
+        }
+        let path = yaml_scalar(trimmed)
+            .ok_or_else(|| "codex-pool-policy-path in config.yaml is malformed".to_owned())?;
+        found = Some(path);
+    }
+    Ok(found)
+}
+
+/// CLIProxyAPI fails closed on every Codex account (`auth_not_found`) if `codex-pool-policy-path`
+/// points to a missing, unreadable, or invalid policy file. Ensure a valid private policy file
+/// exists BEFORE starting any proxy whose `config.yaml` configures one.
+fn ensure_codex_pool_policy_for_config(config: &str) -> Result<(), ProxyError> {
+    let raw = crate::wake::read::read_regular(Path::new(config))
+        .map_err(|e| format!("could not read proxy config {config}: {e}"))?
+        .ok_or_else(|| format!("proxy config {config} is absent"))?;
+    if let Some(policy_path) = codex_pool_policy_path_in_config(&String::from_utf8_lossy(&raw))? {
+        fleetd_infra::codex_pool_policy::ensure_valid(Path::new(&policy_path))?;
+    }
+    Ok(())
+}
+
 /// Old CLIProxyAPI silently normalizes unknown weighting names to reset-aware.
 /// Use its pre-config help banner, never a login or a live management request.
 fn check_proxy_build(exe: &str, config: &str, setting: Setting<'_>) -> Result<(), ProxyError> {
@@ -397,6 +431,29 @@ fn check_proxy_build(exe: &str, config: &str, setting: Setting<'_>) -> Result<()
         return Err(format!("{exe} reports {actual}, but {PIN} requires {required}; refusing reset-aware-pro-last"));
     }
     Ok(())
+}
+
+/// Whether the seat's own proxy is gone, on a positive read only: the process table lists none, and the user manager says
+/// each unit name it may have is inactive, failed or not loaded. A read that fails is no death, and neither is a unit the
+/// manager is about to start again (`activating`).
+pub fn dead(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path, units: &dyn Units) -> bool {
+    matches!(found(record, setting, proc_root), Ok(pids) if pids.is_empty())
+        && units_of(record, setting).iter().all(|u| matches!(active(u, units).as_str(), "inactive" | "failed"))
+}
+
+/// The seconds between a proxy's death and its service manager's next start of it: the `morph-proxy@` template's own.
+const RESTART_SEC: u64 = 3;
+
+/// The restart lines of a transient proxy unit.
+fn restart_lines(setting: Setting<'_>) -> Vec<String> {
+    let whole = |key: &str, least: f64, unset: f64| number(setting, key).unwrap_or(unset).max(least).ceil() as u64;
+    vec![
+        "Restart=on-failure".to_owned(),
+        format!("RestartSec={RESTART_SEC}"),
+        format!("StartLimitIntervalSec={}", whole("proxyaddr.sweep_s", 1.0, 300.0)),
+        // The first start counts against the limit too.
+        format!("StartLimitBurst={}", whole("proxyaddr.retry_max", 1.0, 3.0) + 1),
+    ]
 }
 
 /// `proxy.start(...)`: start the seat's own proxy unless one runs, and confirm it is up -> what was done, in words.
@@ -429,6 +486,7 @@ pub fn start(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path
     if !Path::new(&config).is_file() {
         return Err(format!("{seat} has no config.yaml at {config}: nothing names its proxy"));
     }
+    ensure_codex_pool_policy_for_config(&config)?;
     if let Some(unit) = serving.first() {
         let (code, said) = units.run(&argv(&["start", "--", unit]));
         if code != 0 { return Err(format!("the user manager would not start {unit}: {said}")); }
@@ -453,7 +511,7 @@ pub fn start(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path
     let slice = setting("servicetier.slice").and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty())
         .ok_or("servicetier.slice has no answer: the transient proxy unit names no slice")?;
     let bare = unit.strip_suffix(".service").unwrap_or(&unit);
-    let (code, said) = units.run_transient(bare, &exe, &config, &slice);
+    let (code, said) = units.run_transient(bare, &exe, &config, &slice, &restart_lines(setting));
     if code != 0 { return Err(format!("the user manager would not run {exe} for {seat}: {said}")); }
     confirm(record, &unit, setting, units)?;
     Ok(format!("started {bare} ({exe} -config {config})"))
@@ -563,7 +621,7 @@ pub trait Runner {
 }
 
 pub trait Transient {
-    fn run_transient(&self, unit: &str, exe: &str, config: &str, slice: &str) -> (i32, String);
+    fn run_transient(&self, unit: &str, exe: &str, config: &str, slice: &str, lines: &[String]) -> (i32, String);
 }
 
 /// The seat's port probe: a bare TCP connect to 127.0.0.1:port within `timeout_s`.
@@ -632,9 +690,11 @@ impl Runner for SystemUnits {
 }
 
 impl Transient for SystemUnits {
-    fn run_transient(&self, unit: &str, exe: &str, config: &str, slice: &str) -> (i32, String) {
+    fn run_transient(&self, unit: &str, exe: &str, config: &str, slice: &str, lines: &[String]) -> (i32, String) {
         let mut cmd = std::process::Command::new("systemd-run");
-        cmd.args(["--user", "--collect", "--quiet", &format!("--slice={slice}"), "--unit", unit, "--", exe, "-config", config]);
+        cmd.args(["--user", "--collect", "--quiet", &format!("--slice={slice}")]);
+        for line in lines { cmd.args(["-p", line]); }
+        cmd.args(["--unit", unit, "--", exe, "-config", config]);
         said(fleetd_infra::child::bounded(&mut cmd, None, CALL_TIMEOUT))
     }
 }

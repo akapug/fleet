@@ -11,7 +11,7 @@ Each folder here holds one skill: a Markdown file that gives a group of agents r
 | [olympus](olympus/skills/olympus/SKILL.md) | Zeus | Ares |
 | [startup-company](startup-company/skills/startup-company/SKILL.md) | CEO | QA |
 
-[construction](construction/skills/construction/SKILL.md) is the template for writing a new one.
+[construction](construction/skills/construction/SKILL.md) is the template for writing a new one. Three older styles do the same job with longer texts: [dnd-party](dnd-party/skills/dnd-party/SKILL.md), [pokemon](pokemon/skills/pokemon/SKILL.md) and [starfleet](starfleet/skills/starfleet/SKILL.md).
 
 ## Use one
 

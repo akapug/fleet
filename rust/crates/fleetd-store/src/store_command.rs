@@ -1,4 +1,5 @@
 
+use crate::settings::catalog::shipped_fleet_json;
 use crate::settings_catalog::SettingsCatalog;
 use crate::settings_ops::SettingsEngine;
 use crate::{registry_bindings, registry_read};
@@ -29,6 +30,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 const OP: &str = "store.command";
 const OPTIONS: &str = "store.options";
@@ -46,16 +48,24 @@ const STDIN_WINDOW: &str = "argv.stdin_body_window_ms";
 const READ_BUDGET: &str = "chat.read_budget_bytes";
 const MISS_KIN_WORDS: &str = "store.miss_kin_words";
 
-const ROUTE_DEFAULTS: &str = r#"{"keys":{
-    "fleet.culture": {"type":"text", "default":"plain"},
-    "argv.stdin_body_window_ms": {"type":"int", "default":200, "min":0, "max":60000},
-    "chat.read_budget_bytes": {"type":"int", "default":10240, "min":256, "max":1048576},
-    "store.miss_kin_words": {"type":"int", "default":5, "min":1, "max":50},
-    "store.miss_transcript_tail_bytes": {"type":"int", "default":67108864, "min":1048576, "max":1073741824},
-    "store.resolve_prompt_cap": {"type":"int", "default":4, "min":1, "max":64},
-    "inject.fire_log_dir": {"type":"text", "default":"{global}/.state/whisper-fires"},
-    "console.whispers_window_h": {"type":"int", "default":24, "min":1, "max":720}
-}}"#;
+/// The one key the store reads that the shipped catalog does not declare.
+const PROMPT_CAP: &str = r#"{"keys":{"store.resolve_prompt_cap": {"type":"int", "default":4, "min":1, "max":64}}}"#;
+
+/// Every key the store's commands may read: the whole shipped fleet catalog, read once a process. The duty kept hand-made
+/// lists of a few keys, and a command that read any other got its fallback (`store.coverage_files`: no file at all).
+pub(crate) fn shipped_catalog() -> Arc<SettingsCatalog> {
+    static SHIPPED: LazyLock<Arc<SettingsCatalog>> = LazyLock::new(|| {
+        let mut catalog = SettingsCatalog::new();
+        for (name, raw) in [("shipped_fleet.json", shipped_fleet_json()), ("fleetd.json", PROMPT_CAP)] {
+            catalog.load_doc(name, fleetd_infra::json::compiled_in(raw)).expect("the shipped settings load whole");
+        }
+        if !catalog.entry_warnings().is_empty() {
+            eprintln!("fleetd-store: shipped_catalog loaded with {} entry warning(s)", catalog.entry_warnings().len());
+        }
+        Arc::new(catalog)
+    });
+    Arc::clone(&SHIPPED)
+}
 
 const RESOLVE_CAP: usize = 4;
 const NO_MATCH: &str = "fleet store resolve: no JIT match (salience law — generic-only matches never fire); try `fleet store get <id>` for direct lookup\n";
@@ -95,23 +105,10 @@ impl ResolveDuty {
     /// `root` is the global store directory supplied by the front's composition,
     /// not the front's service/socket directory or anything from the request.
     pub fn new(root: &Path) -> Self {
-        let mut catalog = SettingsCatalog::new();
-        catalog
-            .load_json_str("fleetd.json", ROUTE_DEFAULTS)
-            .expect("shipped store route settings");
-        catalog
-            .load_json_str("door-notes.json", store_act::DEFAULTS)
-            .expect("shipped act route settings");
-        catalog
-            .load_json_str("store-backup.json", store_backup::DEFAULTS)
-            .expect("shipped store-backup route settings");
-        catalog
-            .load_json_str("configs.json", configs_cli::DEFAULTS)
-            .expect("shipped configs route settings");
         let duty = Self {
             state_root: root.to_owned(),
             front_state_root: None,
-            settings: SettingsEngine::new(root, catalog),
+            settings: SettingsEngine::new(root, shipped_catalog()),
             lens: store_scope::RegistryLens::new(root),
             bindings: Vec::new(),
             registry: None,
@@ -207,6 +204,7 @@ impl ResolveDuty {
     }
 
     pub fn with_release_root(mut self, root: Option<PathBuf>) -> Self {
+        self.settings = self.settings.with_release_root(root.as_deref());
         self.release_root = root;
         self
     }
@@ -862,6 +860,7 @@ impl ResolveDuty {
                     &self.lens,
                     &ns,
                     project,
+                    cwd,
                     now,
                 ),
                 _ => (
@@ -963,12 +962,14 @@ impl ResolveDuty {
         for (entry, _) in &hits {
             writeln!(stdout, "{}", fmt_entry(entry)).map_err(|_| Refusal::new("internal_error"))?;
         }
+        let pflag = crate::store_cmd_argv::project_flag(project);
         for entry in lane.withdrawn_matches(text) {
             let id = &entry.id;
+            let qid = fleetd_infra::shell::quote(id);
             let stamp = decorated(&entry.display.retracted_ts, " (", ")");
             writeln!(
                 stdout,
-                "  [retracted] {id} — the owner withdrew this premise{stamp}; not answered. `fleet store get {id}` reads why."
+                "  [retracted] {id} — the owner withdrew this premise{stamp}; not answered. `fleet store get {qid}{pflag}` reads why."
             )
             .map_err(|_| Refusal::new("internal_error"))?;
         }

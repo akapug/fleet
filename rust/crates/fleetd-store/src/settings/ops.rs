@@ -8,7 +8,8 @@ use super::val::{self, Value};
 
 pub const MAX_KEYS: usize = 4096;
 pub const MAX_ARGV: usize = 64;
-pub const MAX_ARGV_TOKEN: usize = 8192;
+/// One word of a settings command. A row of `land.next.projects` holds a project's whole commands: 13,200 bytes for the largest.
+pub const MAX_ARGV_TOKEN: usize = 32 * 1024;
 pub const PRODUCTS: [&str; 2] = ["fleet", "fab"];
 
 pub const ALL_OPS: [&str; 12] = [
@@ -229,6 +230,8 @@ impl<'a> Server<'a> {
         if held_by.is_some() && accept_loss.is_some() {
             return Err(invalid("name held_by or accept_loss, not both"));
         }
+        let other_side = request.get("other_side").and_then(Value::as_str);
+        let watches = request.get("watches").and_then(Value::as_str);
         let opts = SetOpts {
             project: project.as_deref(),
             because,
@@ -239,9 +242,13 @@ impl<'a> Server<'a> {
             expected_version,
             held_by,
             accept_loss,
+            other_side,
+            watches,
             scope: scope.as_ref(),
             drop_name: None,
             word_edit: None,
+            // A page sends the list it shows, with its version: a write that came between is a conflict there.
+            replace: true,
             ends_elsewhere: false,
         };
         let admit = |k: &str| gate.admit_key(product, k);
@@ -254,11 +261,13 @@ impl<'a> Server<'a> {
                 ..
             } => {
                 let canon = product.cat.resolve_key(key).unwrap_or(key);
+                let mut lines = out;
+                lines.extend(super::swings::note(product, canon));
                 let mut fields = vec![
                     ("key", Value::Str(canon.to_string())),
                     ("old", old_value),
                     ("value", new_value),
-                    ("lines", str_array(out)),
+                    ("lines", str_array(lines)),
                 ];
                 if let Some(u) = until {
                     fields.push(("until", Value::Str(u)));
@@ -333,6 +342,9 @@ impl<'a> Server<'a> {
     fn op_cli_read(&self, op: &str, request: &Value) -> Result<Value, Value> {
         let (product, _) = self.resolve(request, Some(op))?;
         let argv = parse_argv(request)?;
+        if let Some(answer) = fabd_answer(product, &argv, |_| Ok(())) {
+            return answer;
+        }
         let (rc, out, err) = cli::cli_read(product, &argv, self.who);
         cli_answer(product, rc, out, err)
     }
@@ -364,6 +376,11 @@ impl<'a> Server<'a> {
             }
         };
         let admit = |k: &str| gate.admit_key(product, k);
+        if scope.is_none() {
+            if let Some(answer) = fabd_answer(product, &argv, admit) {
+                return answer;
+            }
+        }
         match cli::cli_write(product, &argv, self.who, &admit, scope.as_ref()) {
             CliWriteOutcome::Wrote { rc, out, err } => cli_answer(product, rc, out, err),
             CliWriteOutcome::Unchanged(line) => cli_answer(product, 0, vec![line], vec![]),
@@ -428,6 +445,24 @@ fn cli_answer(product: &Product, rc: i64, out: Vec<String>, err: Vec<String>) ->
     )
 }
 
+/// The answer to a verb on a key only fabd reads: `fabd` is the call the caller's client makes there. rc and err are for a
+/// client that does not know the field: it says that nothing was written, or read, here.
+fn fabd_answer(product: &Product, argv: &[String], admit: impl Fn(&str) -> Result<(), String>) -> Option<Result<Value, Value>> {
+    let sub = argv.first().map_or("", String::as_str);
+    let refused = |why: &str| vec![format!("{} settings {sub}: REFUSED; nothing written: {why}", product.name)];
+    let (out, ask) = match cli::fabd_ask(product, argv)? {
+        Ok(asked) => asked,
+        Err(why) => return Some(cli_answer(product, 1, refused(&why), vec![])),
+    };
+    let key = ask.get("key").and_then(Value::as_str).unwrap_or_default();
+    if let Err(why) = admit(key) {
+        return Some(Err(err_resp("capability_denied", Some(&why))));
+    }
+    let why = cli::fabd_only(product.name, key);
+    let err = if matches!(sub, "set" | "revert") { refused(&why) } else { vec![format!("{} settings {sub}: {why}", product.name)] };
+    Some(ok_answer(product, vec![("rc", Value::Int("1".to_string())), ("out", str_array(out)), ("err", str_array(err)), ("fabd", ask)]))
+}
+
 fn parse_argv(request: &Value) -> Result<Vec<String>, Value> {
     let Some(items) = request.get("argv").and_then(val::as_list) else {
         return Err(invalid("argv must be a list of strings"));
@@ -487,15 +522,12 @@ fn invalid(detail: impl Into<String>) -> Value {
 }
 
 fn unknown_key(product: &Product, key: &str) -> Value {
-    let detail = match product.cat.retired_why(key) {
+    let detail = match product.cat.absent_why(key) {
         Some(why) => format!(
-            "{key} is not a {} settings key ({} settings explain lists them; retired: {why})",
+            "{key} is not a {} settings key ({} settings explain lists them; {why})",
             product.name, product.name
         ),
-        None => format!(
-            "{key} is not a {} settings key ({} settings explain lists them)",
-            product.name, product.name
-        ),
+        None => format!("{key} is not a {} settings key ({})", product.name, product.not_a_key(key)),
     };
     err_resp("unknown_key", Some(&detail))
 }

@@ -42,7 +42,21 @@ const PRIORITIES: [&str; 2] = ["P0", "P1"];
 /// The trigger whose acting seat is handing the row away, so its meld does not invite that seat.
 const HANDOFF: &str = "handoff";
 const CV_MAX_BYTES: usize = 8 * 1024 * 1024;
-const CV_MAX_SESSIONS: usize = 50;
+/// Search hit pool requested from `cv --frozen search --batch --json` (index-only).
+/// Larger than [`CV_MAX_SHOW_SESSIONS`] so oversized or sub-agent hits can be skipped while still
+/// finding up to [`CV_QUOTES`] matching owner prompts in modest sessions.
+const CV_MAX_SESSIONS: usize = 25;
+/// Hard ceiling on `cv show` child spawns per `PRIOR ASKS` call.
+const CV_MAX_SHOW_SESSIONS: usize = 10;
+/// Cumulative byte budget (transcript size + per-spawn overhead) across all `cv show` calls in one
+/// `PRIOR ASKS` invocation, keeping total per-call I/O well below 100 MiB.
+const CV_SHOW_BYTE_BUDGET: u64 = 32 * 1024 * 1024;
+/// Maximum single session transcript size `PRIOR ASKS` will ask `cv show` to stream.
+const CV_MAX_SINGLE_SESSION_BYTES: u64 = 16 * 1024 * 1024;
+/// Per-spawn I/O overhead charged for each `cv show` child (binary startup + catalog open).
+const CV_SHOW_SPAWN_OVERHEAD: u64 = 2 * 1024 * 1024;
+/// Assumed transcript size when a search hit provides neither `size_bytes` nor a readable `path`.
+const CV_UNKNOWN_SESSION_BYTES: u64 = 8 * 1024 * 1024;
 const CV_QUOTES: usize = 3;
 
 const STOP_WORDS: &[&str] = &[
@@ -81,7 +95,7 @@ fn is_fleet_project(project: &str, st: &Settings) -> bool {
 }
 
 pub fn eligible(row: &Row, st: &Settings) -> bool {
-    if !st.auto_meld.enabled || existing(row).is_some() || has_opt_out(row) {
+    if !st.auto_meld.enabled || crate::record::closed(row) || existing(row).is_some() || has_opt_out(row) {
         return false;
     }
     PRIORITIES.contains(&s(row, "priority"))
@@ -105,8 +119,17 @@ pub fn topic(row: &Row) -> String {
     format!("{id}: {title} — {next} AUTO_TASK {id}")
 }
 
+/// Whether `row`'s latest mutation is a clock-only (`--due` / `--recheck`) update.
+fn is_clock_only_update(row: &Row, event: &str) -> bool {
+    event == "update" && s(row, "note").starts_with("clock move:")
+}
+
 pub fn prepare(row: &mut Row, event: &str, actor: &str, st: &Settings) {
-    if !is_trigger(event, st) || existing(row).is_some() || !eligible(row, st) {
+    if !is_trigger(event, st)
+        || is_clock_only_update(row, event)
+        || existing(row).is_some()
+        || !eligible(row, st)
+    {
         return;
     }
     let id = s(row, "id").to_owned();
@@ -133,13 +156,8 @@ fn is_trigger(event: &str, st: &Settings) -> bool {
     st.auto_meld.triggers.iter().any(|t| t.trim() == event)
 }
 
-fn chat_store(t: &Tasks, st: &Settings) -> fleetd_chat::ChatStore {
-    if let Some(domain) = t.custody_domain() {
-        fleetd_chat::ChatStore::new(&domain.chat_dir, &domain.state_root)
-            .with_settings_root(t.root())
-    } else {
-        fleetd_chat::ChatStore::new(t.root().join(&st.chat_dir), t.root())
-    }
+fn chat_store(t: &Tasks, _st: &Settings) -> fleetd_chat::ChatStore {
+    t.chat_store()
 }
 
 /// The configured peers, then the seat whose event opened the meld, then the row owner. A handoff's acting seat is
@@ -202,8 +220,10 @@ fn page_seats(store: &fleetd_chat::ChatStore, st: &Settings, rid: &str, actor: &
     let key = format!("auto-meld/{rid}/notice");
     let seed = fleetd_chat::agreement::load_machine_seed(store).ok().flatten();
     for seat in targets {
-        let dm = fleetd_chat::store::dm_room(&seat);
-        let _ = fleetd_chat::post::machine_row(store, &dm, NOTICE_SENDER, &body, seed.as_ref(), Some(&key));
+        let raw = fleetd_chat::store::dm_room(&seat);
+        let dm = store.resolve_dm_target(&raw).unwrap_or(raw);
+        let addressed = fleetd_chat::store::address_dm_text(&seat, &body);
+        let _ = fleetd_chat::post::machine_row(store, &dm, NOTICE_SENDER, &addressed, seed.as_ref(), Some(&key));
     }
 }
 
@@ -357,6 +377,25 @@ fn run_cv_cmd(argv: &[String], input: Option<&str>, timeout: Duration) -> Result
     Ok((status.code().unwrap_or(1), text))
 }
 
+/// Best known on-disk transcript size for a `cv search --json` hit: takes the larger of the
+/// hit's `size_bytes` field and a fresh `stat` of `path` (0 read bytes) so a session that grew
+/// after indexing is still caught before `cv show` streams it.
+fn hit_transcript_bytes(hit: &Value) -> Option<u64> {
+    let json_size = hit.get("size_bytes").and_then(Value::as_u64);
+    let disk_size = hit
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len());
+    match (json_size, disk_size) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 pub fn collect_prior_asks_with<F>(
     row: &Row,
     cv_exe: &str,
@@ -435,7 +474,18 @@ where
     };
     let mut asks: Vec<(String, String, Option<i64>, Option<String>)> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut bytes_spent: u64 = 0;
+    let mut show_calls: usize = 0;
+    let mut skipped_over_budget: usize = 0;
     for hit in hits {
+        if quotes > 0 && asks.len() >= quotes {
+            break;
+        }
+        if show_calls >= CV_MAX_SHOW_SESSIONS
+            || bytes_spent.saturating_add(CV_SHOW_SPAWN_OVERHEAD) > CV_SHOW_BYTE_BUDGET
+        {
+            break;
+        }
         let sid = hit.get("id").and_then(Value::as_str).unwrap_or("");
         let has_parent = hit.get("parent_id").is_some_and(|v| match v {
             Value::Null => false,
@@ -446,18 +496,38 @@ where
         if sid.is_empty() || has_parent {
             continue;
         }
+        let transcript_bytes = hit_transcript_bytes(hit);
+        if transcript_bytes.is_some_and(|n| n > CV_MAX_SINGLE_SESSION_BYTES) {
+            skipped_over_budget += 1;
+            continue;
+        }
+        let est_cost = transcript_bytes
+            .unwrap_or(CV_UNKNOWN_SESSION_BYTES)
+            .saturating_add(CV_SHOW_SPAWN_OVERHEAD);
+        if bytes_spent.saturating_add(est_cost) > CV_SHOW_BYTE_BUDGET {
+            skipped_over_budget += 1;
+            continue;
+        }
         let Some(slice) = cv_slice(deadline, timeout) else {
             break;
         };
-        let show_argv = vec![
-            cv_exe.to_owned(),
-            "--frozen".into(),
-            "show".into(),
+        bytes_spent = bytes_spent.saturating_add(est_cost);
+        show_calls += 1;
+        let mut show_argv = vec![cv_exe.to_owned(), "--frozen".into(), "show".into()];
+        if let Some(harness) = hit
+            .get("harness")
+            .and_then(Value::as_str)
+            .filter(|h| !h.is_empty())
+        {
+            show_argv.push("--harness".into());
+            show_argv.push(harness.to_owned());
+        }
+        show_argv.extend([
             sid.to_owned(),
             "--kind".into(),
             "prompt".into(),
             "--json".into(),
-        ];
+        ]);
         let Ok((show_rc, show_out)) = run(&show_argv, None, slice) else {
             continue;
         };
@@ -506,14 +576,20 @@ where
         Some(Value::String(s)) => s.clone(),
         _ => hits.len().to_string(),
     };
+    let budget_note = if skipped_over_budget > 0 {
+        format!("; {skipped_over_budget} over byte budget skipped")
+    } else {
+        String::new()
+    };
     let head = format!(
-        "PRIOR ASKS {} distinct matching owner prompt{} in {} searched cv session{} ({} matched; query {}{})",
+        "PRIOR ASKS {} distinct matching owner prompt{} in {} searched cv session{} ({} matched; query {}{}{})",
         asks.len(),
         if asks.len() == 1 { "" } else { "s" },
         hits.len(),
         if hits.len() == 1 { "" } else { "s" },
         total_str,
         query,
+        budget_note,
         if refs.is_empty() {
             String::new()
         } else {
@@ -564,7 +640,7 @@ fn reconcile_room(
         Instant::now() + st.ledger.lock_wait,
         st.ledger.lock_poll,
     )
-    .map_err(|_| "auto-meld reconciliation lock unavailable".to_owned())?;
+    .map_err(|e| fleetd_infra::fs::lock_refusal(&lock_path, &e, "auto-meld reconciliation lock unavailable: another pass holds it"))?;
 
     let mut rows = fleetd_chat::rows::read_checked(store, room).rows.clone();
     let token = format!("AUTO_TASK {rid}");
@@ -744,6 +820,9 @@ fn confirm_legacy(
 }
 
 fn should_reconcile(current: &Row, event: &str, st: &Settings) -> bool {
+    if crate::record::closed(current) || is_clock_only_update(current, event) {
+        return false;
+    }
     let pending = current.get(PENDING).is_some_and(Value::is_object);
     let trigger = is_trigger(event, st);
     let elig = eligible(current, st);
@@ -832,11 +911,11 @@ mod tests {
 
     #[test]
     fn room_name_matches_sha256_formula() {
-        let r = room_name("task/22881");
+        let r = room_name("task/72881");
         assert!(r.starts_with("meld-"));
-        assert!(r.ends_with("-task-12881"));
-        assert_eq!(r.len(), "meld-".len() + 12 + "-task-12881".len());
-        assert_eq!(r, room_name("task/22881"));
+        assert!(r.ends_with("-task-72881"));
+        assert_eq!(r.len(), "meld-".len() + 12 + "-task-72881".len());
+        assert_eq!(r, room_name("task/72881"));
     }
 
     #[test]
@@ -847,7 +926,7 @@ mod tests {
         st_off.auto_meld.enabled = false;
 
         let mut ok = row_of(json!({
-            "id": "task/22881", "title": "Auto-meld work", "next": "Ship it",
+            "id": "task/72881", "title": "Auto-meld work", "next": "Ship it",
             "priority": "P1", "about": "fleet", "owner": "old-seat", "refs": []
         }));
         prepare(&mut ok, "claim", "seat-a", &st_on);
@@ -855,7 +934,7 @@ mod tests {
         assert_eq!(ok[PENDING]["trigger"], "claim");
 
         let mut ok_sub = row_of(json!({
-            "id": "task/22882", "title": "Fleet subproject", "next": "Ship it",
+            "id": "task/72882", "title": "Fleet subproject", "next": "Ship it",
             "priority": "P0", "about": "fleet-ops", "owner": "old-seat", "refs": []
         }));
         prepare(&mut ok_sub, "claim", "seat-a", &st_on);
@@ -938,7 +1017,7 @@ mod tests {
     #[test]
     fn collect_prior_asks_dedupes_filters_and_cites() {
         let row = row_of(json!({
-            "id": "task/22881",
+            "id": "task/72881",
             "title": "Use a converge meld by default",
             "refs": ["ask:f7aa99b609dd"]
         }));
@@ -1003,7 +1082,7 @@ mod tests {
 
     #[test]
     fn cv_busy_does_not_retry_one_shot() {
-        let row = row_of(json!({"id": "task/22881", "title": "Use a converge meld by default"}));
+        let row = row_of(json!({"id": "task/72881", "title": "Use a converge meld by default"}));
         let mut calls = 0;
         let mut runner = |_: &[String], _: Option<&str>, _: Duration| {
             calls += 1;
@@ -1017,7 +1096,7 @@ mod tests {
 
     #[test]
     fn collect_prior_asks_falls_back_to_a_one_shot_search_on_a_cv_without_batch() {
-        let row = row_of(json!({"id": "task/22881", "title": "Use a converge meld by default"}));
+        let row = row_of(json!({"id": "task/72881", "title": "Use a converge meld by default"}));
         let mut calls: Vec<Vec<String>> = Vec::new();
         let mut runner = |argv: &[String], _input: Option<&str>, _timeout: Duration| -> Result<(i32, String), String> {
             calls.push(argv.to_vec());
@@ -1033,5 +1112,204 @@ mod tests {
             .unwrap();
         assert!(out.starts_with("PRIOR ASKS 1 distinct matching owner prompt in 1 searched cv session"), "{out}");
         assert_eq!(calls.iter().filter(|c| c.iter().any(|a| a == "search")).count(), 2, "{calls:?}");
+    }
+
+    #[test]
+    fn collect_prior_asks_bounds_total_rchar_below_100mb_when_no_prompts_match() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "automeld-rchar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 40 modest sessions of 4 MiB each (= 160 MiB total), all under any single-session cap,
+        // returning zero matching owner prompts so early-stop on quote count cannot hide a leak.
+        let file_bytes: usize = 4 * 1024 * 1024;
+        let chunk = vec![b'b'; 64 * 1024];
+        let mut hits = Vec::new();
+        for i in 0..40 {
+            let id = format!("sess-{i:02}");
+            let path = dir.join(format!("{id}.jsonl"));
+            let mut f = std::fs::File::create(&path).unwrap();
+            let mut left = file_bytes;
+            while left > 0 {
+                let take = left.min(chunk.len());
+                f.write_all(&chunk[..take]).unwrap();
+                left -= take;
+            }
+            hits.push(json!({
+                "id": id,
+                "harness": "claude",
+                "path": path.to_str().unwrap(),
+                "size_bytes": file_bytes,
+            }));
+        }
+        let search_json = dir.join("search.json");
+        let mut search_bytes = fleetd_infra::json::encode(&json!({"answer": {"total": 40, "hits": hits}})).unwrap();
+        search_bytes.push(b'\n');
+        std::fs::write(&search_json, &search_bytes).unwrap();
+        let cv_bin = dir.join("cv-io");
+        // Minimal fake cv: `search` answers the prebuilt JSON; `show` streams the named session file.
+        let script = format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" search \"*) read -r _q || exit 3; cat '{}'; exit 0 ;;\n\
+             esac\n\
+             sid=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --harness|--kind) shift ;;\n\
+                 --*|show) ;;\n\
+                 *) sid=\"$1\" ;;\n\
+               esac\n\
+               shift\n\
+             done\n\
+             [ -f \"{}/$sid.jsonl\" ] && dd if=\"{}/$sid.jsonl\" of=/dev/null bs=65536 2>/dev/null\n\
+             printf '[]\\n'\n",
+            search_json.display(),
+            dir.display(),
+            dir.display(),
+        );
+        std::fs::write(&cv_bin, script).unwrap();
+        std::fs::set_permissions(&cv_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let read_rchar = || -> u64 {
+            std::fs::read_to_string("/proc/self/io")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find_map(|l| l.strip_prefix("rchar:"))
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        };
+        let before = read_rchar();
+        let row = row_of(json!({"id": "task/999", "title": "Use a converge meld by default"}));
+        let out = collect_prior_asks_with(
+            &row,
+            cv_bin.to_str().unwrap(),
+            &mut run_cv_cmd,
+            Duration::from_secs(10),
+            Duration::from_secs(20),
+            CV_MAX_SESSIONS,
+            CV_QUOTES,
+        )
+        .unwrap();
+        let delta = read_rchar().saturating_sub(before);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.starts_with("PRIOR ASKS 0 distinct matching owner prompts"), "{out}");
+        let limit: u64 = 100 * 1024 * 1024;
+        assert!(
+            delta < limit,
+            "PRIOR ASKS kernel /proc/self/io rchar delta exceeded 100 MiB: {delta} bytes ({:.1} MiB)",
+            delta as f64 / 1_048_576.0
+        );
+        eprintln!(
+            "MEASURED collect_prior_asks rchar delta = {delta} bytes ({:.2} MiB) across 40x4MiB candidate hits",
+            delta as f64 / 1_048_576.0
+        );
+    }
+
+    #[test]
+    fn clock_only_update_is_not_prepared_or_reconciled() {
+        let st = Settings::from_values(&Map::new()).unwrap();
+        let mut clock_row = row_of(json!({
+            "id": "task/900",
+            "title": "Clock-only reschedule",
+            "priority": "P1",
+            "about": "fleet",
+            "owner": "seat-a",
+            "refs": [],
+            "note": "clock move: rescheduled due date",
+        }));
+        prepare(&mut clock_row, "update", "seat-a", &st);
+        assert!(!clock_row.contains_key(PENDING), "{clock_row:?}");
+        assert!(!should_reconcile(&clock_row, "update", &st));
+
+        // Same row after a substantive priority update prepares and reconciles normally.
+        clock_row.insert("note".into(), Value::from("priority P0"));
+        prepare(&mut clock_row, "update", "seat-a", &st);
+        assert!(clock_row.contains_key(PENDING), "{clock_row:?}");
+        assert!(should_reconcile(&clock_row, "update", &st));
+    }
+
+    #[test]
+    fn collect_prior_asks_caps_unknown_size_sessions_forwards_harness_and_checks_disk_size() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "automeld-stale-size-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A session whose indexed size_bytes looks tiny (1 KiB), but whose on-disk file grew past
+        // CV_MAX_SINGLE_SESSION_BYTES (17 MiB): must be skipped via stat(path).
+        let grown_path = dir.join("grown.jsonl");
+        {
+            let mut f = std::fs::File::create(&grown_path).unwrap();
+            let chunk = vec![b'z'; 64 * 1024];
+            for _ in 0..(17 * 16) {
+                f.write_all(&chunk).unwrap();
+            }
+        }
+        let mut hits = vec![json!({
+            "id": "grown",
+            "harness": "claude",
+            "path": grown_path.to_str().unwrap(),
+            "size_bytes": 1024,
+        })];
+        for i in 0..10 {
+            hits.push(json!({"id": format!("unk-{i}"), "harness": "codex"}));
+        }
+        let search_resp = String::from_utf8(
+            fleetd_infra::json::encode(&json!({"answer": {"total": 11, "hits": hits}})).unwrap(),
+        )
+        .unwrap();
+
+        let mut show_calls: Vec<Vec<String>> = Vec::new();
+        let mut runner = |argv: &[String], _input: Option<&str>, _timeout: Duration| -> Result<(i32, String), String> {
+            if argv.iter().any(|a| a == "search") {
+                return Ok((0, format!("{search_resp}\n")));
+            }
+            show_calls.push(argv.to_vec());
+            Ok((0, "[]".to_owned()))
+        };
+        let row = row_of(json!({"id": "task/901", "title": "Use a converge meld by default"}));
+        let out = collect_prior_asks_with(
+            &row,
+            "cv",
+            &mut runner,
+            Duration::from_secs(2),
+            Duration::from_secs(20),
+            CV_MAX_SESSIONS,
+            CV_QUOTES,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            show_calls.iter().all(|c| !c.iter().any(|a| a == "grown")),
+            "grown session must be skipped via disk stat: {show_calls:?}"
+        );
+        // Unknown-size hits cost CV_UNKNOWN_SESSION_BYTES + CV_SHOW_SPAWN_OVERHEAD = 10 MiB each -> max 3 under 32 MiB.
+        assert_eq!(show_calls.len(), 3, "unknown-size sessions must be capped: {show_calls:?}");
+        for call in &show_calls {
+            assert!(
+                call.windows(2).any(|w| w[0] == "--harness" && w[1] == "codex"),
+                "expected --harness codex in show argv: {call:?}"
+            );
+        }
+        assert!(out.contains("over byte budget skipped"), "{out}");
     }
 }

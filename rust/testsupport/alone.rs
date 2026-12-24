@@ -44,7 +44,7 @@ pub fn run(here: &str) -> bool {
         .expect("run this test binary again");
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     // The child's own libtest lines go into this test's captured output marked as the child's, so no reader of the
-    // run's log (ledger/verdicts.py, scripts/land --itemize, test-workspace's census) takes a child's "test ...",
+    // run's log (ledger/verdicts.py, test-workspace's census) takes a child's "test ...",
     // "failures:" or "test result:" line for one of this binary's; its panic is this test's reason.
     for line in stderr.lines().chain(stdout.lines()) {
         println!("alone child| {line}");
@@ -74,5 +74,5 @@ macro_rules! alone {
 
 // The guard's own tooth lives in rust/crates/fleetd-infra/tests/alone_tooth.rs rather than here: defining a #[test]
 // inside this shared file duplicates the exact same itemized identity (`suite:tests/suite.rs::alone::...` and
-// `suite_c:tests/suite_c.rs::alone::...`) across every crate's suite binary, leaving scripts/land unable to resolve a
-// unique owner target for LOAD reruns or attribution (checks/testowners.go).
+// `suite_c:tests/suite_c.rs::alone::...`) across every crate's suite binary, leaving no
+// unique owner target for a rerun or an attribution (checks/testowners.go).

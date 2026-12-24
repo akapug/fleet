@@ -6,7 +6,6 @@ license.workspace = true
 autotests = false
 description = "Current Duty 13: GC, health, diagnostics, watchers, and operational housekeeping."
 
-# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).
 [dependencies]
 fleetd-bones = { path = "../fleetd-bones" }
 fleetd-chat = { path = "../fleetd-chat" }
@@ -21,3 +20,5 @@ serde_json = "=1.0.154"
 
 [dev-dependencies]
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
+# The land-record fixture reader the work-gc tests bind (fleetd_tasks::workgc::land_doc_file_reader).
+fleetd-tasks = { path = "../fleetd-tasks", features = ["test-support"] }

@@ -3,9 +3,15 @@
 //! sample must not reopen the episode and wake it again). A RESTING seat is not DEAF; a held seat (frozen, resting, a
 //! wall) answers Held at the door, so nothing is typed, no row is posted and nothing is latched while the hold stands.
 //!
-//! The latch is `<global>/.state/beacons-deaf-wake.json`, {seat: {since, woke, paged, wake}}: the wake is spent on its
-//! attempt (one line per episode, whatever the door said), the lead row only on its receipt (a lost post is retried next
-//! sweep under the same key, so the chat store's keyed door refuses a duplicate). An unreadable latch acts on nothing.
+//! THE REST THAT ENDED. Whatever ends a rest, a hand, a pass or its own date, only writes or passes a record; this
+//! sweep reads it and types the seat one line naming who ended it and its arm, at the first pass after the end,
+//! with no row owed and no N minutes waited. Latched under `rested:<seat>` by the rest's `at`, with what was done;
+//! a line that did not go in is tried again next pass.
+//!
+//! The latch is `<global>/.state/beacons-deaf-wake.json`, {seat: {since, woke, paged, wake}}: the wake is spent
+//! only when it went in (one line per episode). The door refuses before it types, so a retry never lands in a
+//! draft. The lead row is spent only on its receipt (a lost post is retried next sweep under the same key, so the
+//! chat store's keyed door refuses a duplicate). An unreadable latch acts on nothing.
 
 use std::path::{Path, PathBuf};
 
@@ -36,6 +42,11 @@ pub trait Seams {
     fn seat_states(&self, _names: &[String]) -> std::collections::BTreeMap<String, String> {
         std::collections::BTreeMap::new()
     }
+    /// The role `seat`'s record names, for what that role does (fleetd_infra::role_traits). The default binds no register
+    /// and reads none.
+    fn recorded_role(&self, _seat: &str) -> Option<String> {
+        None
+    }
     /// The review reroute's dispatch door (reach.rs `sweep`): carry the review dispatch row `row` (the id an [ACT] ask
     /// names as "(row <id>)"), addressed to `stalled`, on to `reviewer` by a superseding send (`fab dispatch send
     /// --supersedes`, fleetd-tasks `Tasks::reroute_review`), so the reroute's reviewer holds the verdict door. Ok: the
@@ -44,21 +55,112 @@ pub trait Seams {
         Err("no dispatch book is bound on this front".into())
     }
     /// The seats the dispatch door reads as the authors of review dispatch row `row`: its asking seat (the row's
-    /// sender) and its tip's `Fleet-Seat` author (fleetd-tasks `Tasks::review_authors`). A reroute never hands a review
+    /// sender), its tip's `Fleet-Seat` author and the seats of its other unlanded commits (fleetd-tasks `Tasks::review_authors`). A reroute never hands a review
     /// to one of them. `Err(why)`: the door cannot verify the tip's author, so the reroute is held and the named reader
     /// keeps the ask. The default binds no dispatch book and reads none.
     fn review_authors(&self, _row: &str) -> Result<Vec<String>, String> {
         Ok(Vec::new())
     }
-    /// The turn clock the reach sweep reads for `seat`: its hook counters' `(call, opened, ended)`, or None when its
+    /// Where review dispatch row `row` stands (fleetd-tasks `Tasks::review_standing`): a verdict on any row of its
+    /// chain or on any review row of its lane and tip, and an earlier delivered ask of the same tip to the same reader,
+    /// younger than `busy_s`. The reroute never moves a review either names. The default binds no dispatch book and
+    /// reads nothing in the way.
+    fn review_standing(&self, _row: &str, _busy_s: f64, _now: f64) -> Result<ReviewStanding, String> {
+        Ok(ReviewStanding::default())
+    }
+    /// Each seat's repository (canonical seat name -> the git common directory of its register `worktree`), the scope a review reroute picks inside (`chat.review_reroute_cross_project` off): a seat is of the review's project when it works in the repository under review.
+    fn seat_repos(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        None
+    }
+    /// Each seat's register record (seat name -> its record), where the review reroute reads every author's and
+    /// candidate's family (`fleetd_seats::seatwords::reading_family`, reach.rs `Families`): the chat roster carries
+    /// none. None where the front binds no seats register (a test seam): the reroute then reads the roster row by the
+    /// same rule.
+    fn seat_records(&self) -> Option<std::collections::BTreeMap<String, Map<String, Value>>> {
+        None
+    }
+    /// Each seat's free lanes (seat name -> lanes left under its limit), which the chat roster carries for no live seat.
+    /// None where the front binds no lane reading (a test seam): the reroute then reads the roster row's `free_lanes`.
+    /// A seat the reading does not name has no proven limit and stays eligible.
+    fn seat_lanes(&self) -> Option<std::collections::BTreeMap<String, i64>> {
+        None
+    }
+    /// The capacity mode that rations each of `names` ([`Rations`]), read once a pass over the pick's candidates. Empty
+    /// where the front binds no capacity reading (a test seam): nobody is passed over for a mode.
+    fn seat_rations(&self, _names: &[String]) -> Rations {
+        Rations::new()
+    }
+    /// The turn clock the reach sweep reads for `seat`: its hook counters' `(call, opened, ended)`, a helper's call after
+    /// the turn's end among them, or None when its
     /// session or counters do not read. `store` is the chat store the sweep runs on. The default takes the session from
     /// the chat roster, which is all a seam that binds no seats register has (a test); `fleetd-front` overrides it with
     /// the seats register, which is authoritative where a roster row goes stale.
     fn seat_turn(&self, seat: &str, store: &crate::store::ChatStore, now: f64) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
         let rows = crate::roster::roster_checked_shared(store).0;
         let session = crate::roster::seat_row(seat, &rows)?.get("session")?.as_str().filter(|s| !s.is_empty())?;
-        fleetd_seats::gather::hook_edges(&store.global_dir, session, now)
+        fleetd_seats::gather::hook_times(&store.global_dir, session, now)
     }
+    /// The pages fleet does not know that keep its lines waiting `after_s` or longer (`SeatsDuty::standing_pages`): each seat,
+    /// since when, and what its lead is told. None where the front binds no typer.
+    fn standing_pages(&self, _now: f64, _after_s: f64) -> Vec<(String, f64, String)> {
+        Vec::new()
+    }
+}
+
+/// What the capacity board reads of each named seat's model family (duty 10's own modes, never a list of names):
+/// `Ok(Some(mode))` names the mode that rations it (`SIP`), so it takes no routine read; `Ok(None)` none does; `Err` says
+/// why its mode does not read. A seat that is absent was not read at all.
+pub type Rations = std::collections::BTreeMap<String, Result<Option<String>, String>>;
+
+/// Who one routine review pick passed over for its family's mode, in the words its answer says.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Passed {
+    /// Each seat passed over, and the mode that rations it.
+    pub skipped: std::collections::BTreeMap<String, String>,
+    /// Each seat considered whose mode did not read, and why: never passed over for it.
+    pub unread: std::collections::BTreeMap<String, String>,
+}
+
+impl Passed {
+    /// Whether a routine read passes over `seat`: only where its mode reads and rations it. The reading is kept to be said.
+    pub fn over(&mut self, rations: &Rations, seat: &str) -> bool {
+        match rations.get(seat) {
+            Some(Ok(Some(mode))) => {
+                self.skipped.insert(seat.to_owned(), mode.clone());
+                true
+            }
+            Some(Err(why)) => {
+                self.unread.insert(seat.to_owned(), why.clone());
+                false
+            }
+            Some(Ok(None)) | None => false,
+        }
+    }
+
+    /// `skipped demo-codex: SIP`, and each unread mode as UNKNOWN; None when there is nothing to say.
+    pub fn said(&self) -> Option<String> {
+        let skipped = self.skipped.iter().map(|(seat, mode)| format!("{seat}: {mode}")).collect::<Vec<_>>().join(", ");
+        let skipped = (!skipped.is_empty()).then(|| format!("skipped {skipped}"));
+        let unread = self.unread.iter().map(|(seat, why)| format!("capacity mode of {seat} UNKNOWN ({why}), so it was not skipped"));
+        let all: Vec<String> = skipped.into_iter().chain(unread).collect();
+        (!all.is_empty()).then(|| all.join("; "))
+    }
+}
+
+/// Where a review dispatch row stands for the review reroute (`Seams::review_standing`): `verdict`, `settled` and
+/// `busy`, when set, say why the review needs no new reader.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ReviewStanding {
+    /// A row of the ask's chain, or a review row of its lane and tip, holds a verdict: the review is read.
+    pub verdict: Option<String>,
+    /// The same reader holds an earlier delivered ask of the same tip, younger than the busy window: it is at work.
+    pub busy: Option<String>,
+    /// The row itself asks nobody any more, for another reason than a verdict: cancelled, closed, or carried on already.
+    pub settled: Option<String>,
+    /// The row's message opens with READ FIRST (`meld::review::read_first`), so a rationed reader may still take it.
+    pub read_first: bool,
+    /// The repository under review: the git common directory of the row's `repo_root`, None when it does not read.
+    pub repo: Option<String>,
 }
 
 /// What the latch says of a wake line the door typed: a seat whose wake went in is not paged.
@@ -114,6 +216,38 @@ pub const HELD_SENDERS_SHOWN: usize = 4;
 /// The latch key prefix a held seat's paged count is kept under.
 pub const HELD: &str = "held:";
 
+/// The latch key prefix of the last ended rest a seat was woken for.
+pub const RESTED: &str = "rested:";
+/// A rest that ended longer ago than this owes no line: the keeper and the DEAF episode have had the seat since.
+const REST_WAKE_WITHIN_S: f64 = 3600.0;
+
+/// The wake each seat of this census is owed by a rest that ended and is not latched yet: (seat, the rest's `at`, the line
+/// less its arm), or no line where the seat already listens. A pane-woken seat arms nothing, and one that is mid-turn, was
+/// typed by the keeper this pass (`typed` on its row), has no live agent or an UNPROVEN beacon waits for a later pass: only a
+/// live beacon says that a line did its work.
+fn rests_ended(global: &Path, rows: &[Value], latch: &Map<String, Value>, now: f64) -> Vec<(String, f64, Option<String>)> {
+    use fleetd_seats::wake::{read::rest_record, rest, Reader};
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(seat) = seat_of(row) else { continue };
+        let verdict = row.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let is = |key: &str| row.get(key).and_then(Value::as_bool) == Some(true);
+        let deaf = matches!(verdict, "DEAF" | "WAKING");
+        if is("pane_woken") || !is("agent") || is("typed") || !(deaf || verdict == "covered") { continue }
+        let Reader::Read(held) = rest_record(global, seat) else { continue };
+        if !rest::over(&held, now) { continue }
+        let (at, how) = match (&held.ended, held.until) {
+            (Some(e), _) => (e.at, format!("{} ended it at {}{}", e.by, rest::epoch_ts(e.at), e.because.as_deref().map_or_else(String::new, |b| format!(" ({b})")))),
+            (None, Some(until)) => (until, format!("it ran to its end at {}", rest::epoch_ts(until))),
+            (None, None) => continue,
+        };
+        let told = latch.get(&format!("{RESTED}{seat}")).and_then(|e| num(e.get("rest")));
+        if now - at > REST_WAKE_WITHIN_S || told == Some(held.at) { continue }
+        out.push((seat.to_owned(), held.at, deaf.then(|| format!("your rest is over: {how}. No live beacon reaches you"))));
+    }
+    out
+}
+
 /// One held seat whose lead is owed a row this pass.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeldDue {
@@ -127,6 +261,8 @@ pub struct HeldDue {
     /// The newest unroutable inflow row's stamp, latched apart from `newest` so a newer routed row never masks an
     /// unroutable row behind it (bounded-room rotation) or in the same UTC second.
     pub unrouted_newest: Option<f64>,
+    /// Stable row fingerprints at the unrouted watermark, including rooms rotated out since the last page.
+    unrouted_ids: std::collections::BTreeSet<String>,
     pub why: String,
     /// The newest owed row's stamp this page names, latched so only a newer row pages again.
     pub newest: Option<f64>,
@@ -154,7 +290,9 @@ pub fn plan(rows: &[Value], latch: &Map<String, Value>, now: f64, after_s: f64) 
         }
         let entry = latch.get(seat).and_then(Value::as_object).cloned()
             .unwrap_or_else(|| json!({"since": now, "woke": false, "paged": false}).as_object().cloned().unwrap_or_default());
-        let (since, woke, paged) = (num(entry.get("since")).unwrap_or(now), flag(&entry, "woke"), flag(&entry, "paged"));
+        // An older front latched `woke` on a refused wake too: only a wake that went in is spent.
+        let went_in = entry.get("wake").and_then(Value::as_str).is_none_or(|w| w == WENT_IN);
+        let (since, woke, paged) = (num(entry.get("since")).unwrap_or(now), flag(&entry, "woke") && went_in, flag(&entry, "paged"));
         next.insert(seat.to_owned(), Value::Object(entry));
         let unread = unread_of(row);
         if now - since >= after_s && unread > 0 && !(woke && paged) {
@@ -196,13 +334,34 @@ pub fn plan_held(rows: &[Value], latch: &Map<String, Value>, now: f64) -> (Map<S
         let told_unrouted_newest = num(entry.get("unrouted_newest"));
         let told_unrouted = entry.get("unrouted").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
         let legacy_told = told.is_some() && told_unrouted.is_none();
-        next.insert(key, Value::Object(entry));
         let rest_since = rest.unwrap_or(since);
         let owed = owed_rows(row);
         let inflow: Vec<(f64, Option<String>, bool)> = owed.values().filter(|(at, _, _)| *at >= rest_since).cloned().collect();
         let newest = inflow.iter().map(|(at, _, _)| *at).reduce(f64::max);
         let unrouted = inflow.iter().filter(|(_, _, routed)| !routed).count();
         let unrouted_newest = inflow.iter().filter(|(_, _, routed)| !routed).map(|(at, _, _)| *at).reduce(f64::max);
+        // A bounded census can swap A for B at the same stamp without increasing the count. Keep the union at
+        // that stamp only, never positional fallback ids. At saturation retain the old count/time test, not churn.
+        const MAX_IDS: usize = 256;
+        let mut unrouted_ids = std::collections::BTreeSet::new();
+        if told_unrouted_newest == unrouted_newest {
+            unrouted_ids.extend(entry.get("unrouted_ids").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(Value::as_str).take(MAX_IDS).map(str::to_owned));
+        }
+        let prior_ids = unrouted_ids.len();
+        for (id, (at, _, routed)) in &owed {
+            if unrouted_ids.len() == MAX_IDS { break; }
+            if !routed && Some(*at) == unrouted_newest && !id.starts_with('#') {
+                unrouted_ids.insert(crate::post::keyed_id("held-row", id));
+            }
+        }
+        let replacement = prior_ids > 0 && unrouted_ids.len() > prior_ids;
+        // A and B can reappear together after separate pages. Count growth is evidence only when
+        // the watermark identities cannot account for all visible rows (older, unnamed or capped).
+        let all_known = prior_ids > 0 && !replacement && prior_ids < MAX_IDS && owed.iter().all(|(id, (at, _, routed))| {
+            *routed || *at < rest_since || (Some(*at) == unrouted_newest && !id.starts_with('#'))
+        });
+        next.insert(key, Value::Object(entry));
         let fresh = match (told, newest) {
             (_, None) => false, // no inflow: nothing to page, whatever the backlog reads
             (None, Some(_)) => true, // the episode's first inflow
@@ -211,7 +370,7 @@ pub fn plan_held(rows: &[Value], latch: &Map<String, Value>, now: f64) -> (Map<S
             // routed row. A legacy latch entry (no `unrouted` count) falls back to `newest` so upgrade never re-pages.
             (Some(t), Some(_)) if legacy_told => inflow.iter().any(|(at, _, routed)| !routed && *at > t),
             (Some(_), Some(_)) => {
-                unrouted > told_unrouted.unwrap_or(0)
+                replacement || (!all_known && unrouted > told_unrouted.unwrap_or(0))
                     || unrouted_newest.is_some_and(|u| told_unrouted_newest.is_none_or(|prev| u > prev))
             }
         };
@@ -223,7 +382,7 @@ pub fn plan_held(rows: &[Value], latch: &Map<String, Value>, now: f64) -> (Map<S
             }
             let mut senders: Vec<(String, usize)> = by.into_iter().collect();
             senders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            due.push(HeldDue { seat: seat.to_owned(), since, rest: rest_since, unread: inflow.len(), unrouted, unrouted_newest, why, newest, backlog: owed.len() - inflow.len(), senders });
+            due.push(HeldDue { seat: seat.to_owned(), since, rest: rest_since, unread: inflow.len(), unrouted, unrouted_newest, unrouted_ids, why, newest, backlog: owed.len() - inflow.len(), senders });
         }
     }
     (next, due)
@@ -317,6 +476,8 @@ pub fn sweep(global: &Path, rows: &[Value], now: f64, after_s: f64, held_to_lead
                     if let fleetd_seats::wake::Reader::Read(rec) = fleetd_seats::wake::read::rest_record(global, &seat) {
                         if !fleetd_seats::wake::rest::over(&rec, now) {
                             obj.insert("rest_since".into(), json!(rec.at));
+                            // It answers its asks itself, so its lead is owed no page of its rows.
+                            if fleetd_seats::wake::rest::answers_only(&rec) { obj.insert("verdict".into(), json!("ANSWERS-ONLY")); }
                         }
                     }
                 }
@@ -327,22 +488,34 @@ pub fn sweep(global: &Path, rows: &[Value], now: f64, after_s: f64, held_to_lead
         next.extend(held_next);
         held_due
     } else { Vec::new() };
+    next.extend(latch.iter().filter(|(k, _)| k.starts_with(RESTED)).map(|(k, v)| (k.clone(), v.clone())));
     if next != latch { write_latch(&path, &next)?; }
     let mut out = Swept::default();
+    for (seat, rest, line) in if after_s > 0.0 { rests_ended(global, rows, &latch, now) } else { Vec::new() } {
+        let wake = match line {
+            None => "none was needed: it was listening",
+            Some(line) => match seams.type_wake(&seat, &format!("{line}: arm {}, then `fleet chat read` to read what waited.", seams.arm(&seat))) {
+                TypeAs::Sent(_) => { out.woke.push(seat.clone()); WENT_IN }
+                TypeAs::Held(_) | TypeAs::Refused(_) | TypeAs::Usage => continue,
+            },
+        };
+        save_latch(&path, &mut next, format!("{RESTED}{seat}"), json!({"rest": rest, "at": now, "wake": wake}))?;
+    }
     for d in due {
+        if out.woke.contains(&d.seat) { continue } // its rest-end line went in this sweep
         let mut entry = next.get(&d.seat).and_then(Value::as_object).cloned().unwrap_or_default();
         if d.wake {
             match seams.type_wake(&d.seat, &wake_text(&d, &seams.arm(&d.seat))) {
                 TypeAs::Held(_) => { out.held.push(d.seat.clone()); continue; } // held seat: nothing spent while the hold stands
                 TypeAs::Sent(_) => {
                     entry.insert("wake".into(), json!(WENT_IN));
+                    entry.insert("woke".into(), json!(true));
                     entry.insert("paged".into(), json!(true));
                     out.woke.push(d.seat.clone());
                 }
-                TypeAs::Refused(why) => { entry.insert("wake".into(), json!(format!("no wake line went in: {why}"))); }
+                TypeAs::Refused(why) => { entry.insert("wake".into(), json!(format!("no wake line went in: {why}; it is tried again each pass until it goes in"))); }
                 TypeAs::Usage => { entry.insert("wake".into(), json!("no wake line went in: the line was empty")); }
             }
-            entry.insert("woke".into(), json!(true));
             save_latch(&path, &mut next, d.seat.clone(), Value::Object(entry.clone()))?;
         }
         if d.page && entry.get("wake").and_then(Value::as_str) != Some(WENT_IN) {
@@ -358,7 +531,10 @@ pub fn sweep(global: &Path, rows: &[Value], now: f64, after_s: f64, held_to_lead
     }
     for d in held_due {
         let key = match d.unrouted_newest {
-            Some(u) if d.unrouted > 0 => format!("held-rows:{}:{}:u{}:{}", d.seat, d.rest as i64, u as i64, d.unrouted),
+            Some(u) if d.unrouted > 0 => {
+                let ids = d.unrouted_ids.iter().cloned().collect::<Vec<_>>().join(",");
+                format!("held-rows:{}:{}:u{}:{}:{}", d.seat, d.rest as i64, u as i64, d.unrouted, crate::post::keyed_id("held-page", &ids))
+            }
             _ => format!("held-rows:{}:{}:{}", d.seat, d.rest as i64, d.newest.map_or(d.unread as i64, |n| n as i64)),
         };
         if let Ok(true) = seams.post(&held_text(&d, seams.lead(&d.seat).as_deref()), &key) {
@@ -373,6 +549,7 @@ pub fn sweep(global: &Path, rows: &[Value], now: f64, after_s: f64, held_to_lead
                     "newest": d.newest,
                     "unrouted": d.unrouted,
                     "unrouted_newest": d.unrouted_newest,
+                    "unrouted_ids": d.unrouted_ids,
                 }),
             )?;
             out.held_paged.push(d.seat);

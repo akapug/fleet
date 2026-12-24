@@ -1,5 +1,4 @@
 
-use crate::settings_catalog::SettingsCatalog;
 use crate::settings_ops::{SettingsEngine, SettingsError};
 use crate::store_model::{act_route, recency, routes, StoreEntry, STATUS_PROVISIONAL};
 use crate::store_resolve::Lane;
@@ -9,7 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 
-pub(crate) const DEFAULTS: &str = include_str!("store_act/settings.json");
 const LINE_CAP: &str = "door.line_bytes";
 const READ_ONLY: &str = "door.read_only_flags";
 const BRIEF_HEAD: &str = "doors.brief_head_words";
@@ -24,11 +22,7 @@ type Route = (String, String);
 type Cells<'a> = BTreeMap<String, Vec<&'a StoreEntry>>;
 
 pub(crate) fn settings_for(state_root: &Path) -> SettingsEngine {
-    let mut catalog = SettingsCatalog::new();
-    catalog
-        .load_json_str("door-notes.json", DEFAULTS)
-        .expect("shipped act route settings");
-    SettingsEngine::new(state_root, catalog)
+    SettingsEngine::new(state_root, crate::store_command::shipped_catalog())
 }
 
 /// Detect the `(route, label)` pairs a tool act (or raw shell command when `tool` is `None`)

@@ -40,6 +40,7 @@ export const descriptor: RungDescriptor = {
     "git.clean_ff",
     "shared.top",
     "shared.opted_in",
+    "seat.home",
     "claims.state",
     "seat.of",
     "seat.chat_name",
@@ -82,6 +83,36 @@ const FF_HINT = (top: string): string =>
   " A clean fast-forward of the default branch goes through: `git merge --ff-only <remote>/<default>` or " +
   "`git pull --ff-only`, on the default branch with `git status --porcelain` empty " +
   "(shared_checkout.clean_ff); `fleet shared-ff --apply --repo " + top + "` does the same.";
+/** `shared_checkout._RESTORE_DOORS`: the operations this guard stops on and no hand command in the shared checkout
+ * ends — a rebase run and a stash. (`git merge`, `cherry-pick`, `revert` and `am` end by their own `--quit`, which
+ * [`QUITS`] admits; `shared_checkout._EXIT_HINT` says that beside it.) */
+const RESTORE_DOORS: readonly string[] = ["rebase", "stash"];
+/** `shared_checkout._door_hint`: the state `fleetd-front`'s `sharedff.rs` `IN_FLIGHT` stops on — a rebase folder or a
+ * stash — and the one door out of it. No git command inside the shared checkout ends these: `git rebase --quit` leaves
+ * HEAD detached, and `--abort` can move the branch. So the door is `shared-ff --restore`, whose step for a left-over
+ * MERGE_HEAD, CHERRY_PICK_HEAD or REVERT_HEAD drops only those markers, records what it dropped in
+ * `<top>/.git/fleet-shared-ff.RESTORE.json` while they go, takes that record away once the restore ends well, and
+ * stops on whatever is not clean (a rebase folder, BISECT_LOG, index.lock, a tracked change) saying what it is. */
+const DOOR_HINT = (top: string): string =>
+  " What this leaves standing is not ended by any command here: `git rebase --quit` leaves HEAD detached and `--abort` " +
+  "can move the branch. The door out is `fleet shared-ff --apply --restore --repo " + top + "`, which only the seat the " +
+  "timed setting shared_checkout.restore_seat names may run while its --until stands: it preserves the tracked changes, " +
+  "resets the tracked tree to HEAD, and drops a left-over MERGE_HEAD, CHERRY_PICK_HEAD or REVERT_HEAD when the index " +
+  "and every tracked file are HEAD's and no git is at work there, recording what it dropped in " +
+  "<top>/.git/fleet-shared-ff.RESTORE.json. That record is taken away once the restore ends " +
+  "well. Whatever is not clean stays and says what it is; no untracked file moves.";
+
+/** The verbs whose lone `--quit` drops only git's marker files: HEAD, the index and every tracked file stay as they are.
+ * `rebase --quit` is not one of them: it leaves HEAD detached. */
+const QUITS: readonly string[] = ["merge", "cherry-pick", "revert", "am"];
+/** The way out of an operation left open in the shared checkout. `--abort` is none even over a clean tree: it can move the
+ * branch back past commits already picked, or write an autostash into the files. */
+const EXIT_HINT = (verb: string): string => {
+  const open = verb === "pull" ? "merge" : verb;
+  return !QUITS.includes(open) ? "" :
+    " If a `git " + open + "` was left open there, `git " + open + " --quit` alone goes through and ends it: it drops only git's " +
+    "marker files. `--abort` stays refused, because it can move the branch and write files; with a clean index use `--quit`.";
+};
 
 const ABSTAIN: Verdict = { kind: "abstain" };
 
@@ -208,6 +239,11 @@ function treeWrites(verb: string, args: readonly string[]): boolean | null {
     default:
       return null;
   }
+}
+
+/** This call is exactly `git <verb> --quit`, the way out of an open merge, pick, revert or patch run. */
+function quitsOnly(verb: string, rest: readonly Word[]): boolean {
+  return QUITS.includes(verb) && rest.length === 1 && rest[0].text === "--quit" && !rest[0].dynamic && !rest[0].glob;
 }
 
 /** `shared_checkout._ff_shape`: (remote, branch or null) when the call is exactly `git merge --ff-only <remote>/<branch>` or
@@ -422,14 +458,14 @@ function formatLeaseHolder(row: { readonly [key: string]: Json }, now: number): 
 }
 
 export function judge(facts: Facts, host: Host): Verdict {
-  const room = handRoom(facts, host);
-  if (room !== null) return room;
   // `_shared_top` reads `judge.rail_profile` on every call, and `opted_in` reads `work.shared_checkout_projects` every
   // call; both are asked at the same places here, so a call that reaches neither read leaves neither in the fact log.
   const sharedTop = (at: string): string | null => {
     const rail = String(host.fact("setting", "judge.rail_profile") ?? "");
     return host.fact("shared.top", { path: at, rail_profile: rail });
   };
+  const room = handRoom(facts, host, sharedTop);
+  if (room !== null && room.kind === "refuse") return room;
   let unsure = false;
   const calls = host.fact("git.calls", { verbs: ["stash", "checkout", "restore", "switch", "reset", "merge", "pull", "rebase", "cherry-pick", "revert", "am", "clean", "config", "update-ref", "add", "commit", "fetch"] });
   if (!Array.isArray(calls)) throw new TypeError("git.calls is not a list of git commands");
@@ -457,6 +493,7 @@ export function judge(facts: Facts, host: Host): Verdict {
         };
       }
     }
+    if (quitsOnly(call.verb, call.rest)) continue;
     const writes = treeWrites(call.verb, args);
     if (writes === true) {
       if (call.at === null) {
@@ -467,14 +504,18 @@ export function judge(facts: Facts, host: Host): Verdict {
       if (top !== null) {
         const fast = call.verb === "merge" || call.verb === "pull";
         if (fast && cleanFf(host, top, call.verb, call.rest)) continue;
+        if (homeDoor(host, call.at, call.verb, call.rest)) continue;
         return {
           kind: "refuse",
           reason:
             "`git " + call.verb + "` would run in " + top + ", the shared checkout other seats read and land through. Do " +
             "it in your own clone or `fab work` lane." +
-            (DISCARDS.includes(call.verb) ? RESTORE_HINT(top) : fast ? FF_HINT(top) : ""),
+            (DISCARDS.includes(call.verb) ? RESTORE_HINT(top) : fast ? FF_HINT(top)
+              : RESTORE_DOORS.includes(call.verb) ? DOOR_HINT(top) : "") + EXIT_HINT(call.verb),
         };
       }
+      const homeWhy = laneIntoHome(host, call.at, call.verb, call.rest);
+      if (homeWhy !== null) return { kind: "refuse", reason: homeWhy };
       continue;
     }
     if (call.verb === "config" && configMovesHooks(call.rest, call.rest.some((w) => w.dynamic || w.glob))) {
@@ -534,7 +575,7 @@ export function judge(facts: Facts, host: Host): Verdict {
       if (refused !== null) return refused;
     }
   }
-  return unsure ? { kind: "cannot_decide", why: "shared_checkout: a git command the shell has yet to settle" } : ABSTAIN;
+  return unsure ? { kind: "cannot_decide", why: "shared_checkout: a git command the shell has yet to settle" } : room ?? ABSTAIN;
 }
 
 /** `shared_checkout._SHALLOW_OPTS`: the fetch/pull options that cut history. */
@@ -812,19 +853,44 @@ function gitCommitCheck(
 /** A call that could be `git worktree add`: the words `worktree` then `add` in its text. Read before any fact, so a call
  * without them asks nothing new (the recorded parity fact logs this rule replays stay the logs it reads). */
 const WORKTREE_ADD = /\bworktree\b[\s\S]*\badd\b/;
-/** `git worktree add` options whose value is the next word. */
-const WORKTREE_ADD_VALUED: readonly string[] = ["-b", "-B", "--reason"];
-
-/** The `<path>` word of `git worktree add [<options>] <path> [<commit-ish>]`, or null when the call is no add or names none. */
-function worktreeAddPath(rest: readonly Word[]): Word | null {
+/** What `git worktree add [<options>] <path> [<commit-ish>]` asks: its `<path>` word, and whether it forces (`-B` moves a
+ * branch that exists and drops what only it held; `-f` takes a branch or room another worktree holds). Null when the call
+ * is no add or names no path. */
+function worktreeAdd(rest: readonly Word[]): { readonly path: Word; readonly forces: boolean } | null {
   if (rest.length === 0 || rest[0].text !== "add") return null;
+  let path: Word | null = null;
+  let forces = false;
   for (let i = 1; i < rest.length; i += 1) {
     const w = rest[i];
-    if (w.text === "--") return i + 1 < rest.length ? rest[i + 1] : null;
-    if (w.dynamic || w.glob || !w.text.startsWith("-")) return w;
-    if (WORKTREE_ADD_VALUED.includes(w.text)) i += 1;
+    if (w.text === "--") {
+      if (path === null && i + 1 < rest.length) path = rest[i + 1];
+      break;
+    }
+    if (w.dynamic || w.glob || !w.text.startsWith("-") || w.text === "-") {
+      if (path === null) path = w;
+      continue;
+    }
+    if (w.text.startsWith("--")) {
+      if (longPrefix(w.text, "--force", 3)) forces = true;
+      if (!w.text.includes("=") && longPrefix(w.text, "--reason", 5)) i += 1;
+    } else {
+      const cluster = w.text.slice(1);
+      for (let idx = 0; idx < cluster.length; idx += 1) {
+        const ch = cluster[idx];
+        if (ch === "f") {
+          forces = true;
+        } else if (ch === "B") {
+          forces = true;
+          if (idx === cluster.length - 1) i += 1;
+          break;
+        } else if (ch === "b") {
+          if (idx === cluster.length - 1) i += 1;
+          break;
+        }
+      }
+    }
   }
-  return null;
+  return path === null ? null : { path, forces };
 }
 
 /** `path` made absolute against `at` and cut to its segments, `.` and `..` read as the kernel reads them lexically. */
@@ -861,28 +927,98 @@ function roomOf(path: readonly string[], globs: readonly string[]): string | nul
   return null;
 }
 
-function handRoom(facts: Facts, host: Host): Verdict | null {
+function handRoom(facts: Facts, host: Host, sharedTop: (at: string) => string | null): Verdict | null {
   if (facts.command === null || !WORKTREE_ADD.test(facts.command)) return null;
   const calls = host.fact("git.calls", { verbs: ["worktree"] });
   if (!Array.isArray(calls)) throw new TypeError("git.calls is not a list of git commands");
   let globs: readonly string[] | null = null;
+  let note: Verdict | null = null;
   for (const entry of calls) {
     const call = gitCall(entry);
     if (call.help) continue;
-    const path = worktreeAddPath(call.rest);
-    if (path === null) continue;
+    const add = worktreeAdd(call.rest);
+    if (add === null) continue;
+    const claim = "`fab work claim <lane>` makes a room that is held for you (shared_checkout.wt_room_globs).";
+    if (add.forces) {
+      const common = call.at === null ? null : commonTop(host, call.at);
+      if (call.at !== null && (common === null || sharedTop(common) === null)) continue;
+      const where = add.path.dynamic || add.path.glob ? "" : " into " + add.path.text;
+      return {
+        kind: "refuse",
+        reason: "`git worktree add` with -f or -B" + where + " can take or move a branch another room holds, and drop its " +
+          "commits. Add it without the force, under a branch name of its own; " + claim,
+      };
+    }
     if (globs === null) {
       const raw = host.fact("setting", "shared_checkout.wt_room_globs");
       globs = Array.isArray(raw) ? raw.filter((g): g is string => typeof g === "string" && g.trim() !== "").map((g) => g.trim()) : [];
     }
-    if (globs.length === 0) return null;
-    if (path.dynamic || path.glob || (call.at === null && !path.text.startsWith("/"))) {
-      return { kind: "cannot_decide", why: "shared_checkout: a `git worktree add` path the shell has yet to settle" };
-    }
+    if (globs.length === 0) continue;
+    const path = add.path;
+    if (path.dynamic || path.glob || (call.at === null && !path.text.startsWith("/"))) continue;
     const room = roomOf(segments(path.text, call.at ?? "/"), globs);
     if (room === null) continue;
-    const why = "`git worktree add " + path.text + "` would make a lane room by hand inside " + room + ", where `fab work list` and its gc never see it (12-21: 92 hand-made rooms, 34.4 GB). Make the room with `fab work claim <lane>` from the repository: it resolves the real checkout, records the room and prints its path (shared_checkout.wt_room_globs).";
-    return { kind: "refuse", reason: why };
+    if (note === null) {
+      note = { kind: "note", text: "The room " + path.text + " has no claim, so `fab work gc` may take it once it is clean, pushed and idle. " + claim };
+    }
   }
-  return null;
+  return note;
+}
+
+/** `git checkout` and `git switch` options that name the branch they make, and the detaching ones. */
+const MAKES: { readonly [verb: string]: readonly string[] } = {
+  checkout: ["-b", "-B", "--orphan"],
+  switch: ["-c", "-C", "--create", "--force-create", "--orphan"],
+};
+const DETACHES: readonly string[] = ["-d", "--detach"];
+const QUIET: readonly string[] = ["-q", "--quiet"];
+
+/** The trunk door of a home that is also the shared checkout: exactly `git switch|checkout --detach <trunk>`, no force.
+ * Git keeps every changed file or stops, and the home leaves an old lane that the guard would otherwise hold it on. On its
+ * trunk's own branch it stays there, where `fleet shared-ff` keeps it fresh. */
+function homeDoor(host: Host, at: string, verb: string, rest: readonly Word[]): boolean {
+  if ((verb !== "switch" && verb !== "checkout") || rest.some((w) => w.dynamic || w.glob)) return false;
+  const words = rest.map((w) => w.text).filter((w) => !QUIET.includes(w));
+  if (words.length !== 2 || !DETACHES.includes(words[0])) return false;
+  return host.fact("seat.home", { path: at, act: "door", word: words[1], verb }) !== null;
+}
+
+/** What a checkout or switch would put here: the branch it makes or names, or null when it names none (a detach, a path
+ * restore, a word the shell has yet to settle). */
+function branchAsked(verb: string, rest: readonly Word[]): { readonly act: "attach" | "create"; readonly word: string } | null {
+  const makes = MAKES[verb] ?? [];
+  let track = false;
+  const named: string[] = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const w = rest[i];
+    if (w.dynamic || w.glob || DETACHES.includes(w.text)) return null;
+    const eq = w.text.startsWith("--") ? w.text.indexOf("=") : -1;
+    const flag = eq < 0 ? w.text : w.text.slice(0, eq);
+    if (makes.includes(flag)) {
+      const name = eq >= 0 ? w.text.slice(eq + 1) : i + 1 < rest.length && !rest[i + 1].dynamic ? rest[i + 1].text : "";
+      return name === "" ? null : { act: "create", word: name };
+    }
+    if (w.text === "--") return null;
+    if (flag === "-t" || flag === "--track") track = true;
+    else if (w.text === "-" || !w.text.startsWith("-")) named.push(w.text);
+  }
+  if (named.length !== 1) return null;
+  // `--track <remote>/<branch>` makes <branch>.
+  return track ? { act: "create", word: named[0].slice(named[0].indexOf("/") + 1) } : { act: "attach", word: named[0] };
+}
+
+/** `shared_checkout.home_projects`: a lane put into a registered seat's home refuses, naming the command that makes the
+ * lane its own room. With a lane in it the home never moves to fresh main, and what is read or built there is old code. */
+function laneIntoHome(host: Host, at: string, verb: string, rest: readonly Word[]): string | null {
+  if (verb !== "checkout" && verb !== "switch") return null;
+  const asked = branchAsked(verb, rest);
+  if (asked === null) return null;
+  const found = host.fact("seat.home", { path: at, act: asked.act, word: asked.word, verb });
+  if (found === null || found.lane === null) return null;
+  const own = asked.act === "create" || found.lane.startsWith("lane/");
+  const room = (found.lane.startsWith("lane/") ? found.lane.slice("lane/".length) : found.lane).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+/, "").slice(0, 64);
+  return "`git " + verb + "` would put the branch " + found.lane + " into " + found.home + ", " + found.seat + "'s home. A home is no " +
+    "workplace: with a lane in it the home can never move to fresh main, and the next work there starts from old code. " +
+    "Give it a room: `fab work claim " + room + "`, then " + (own ? "work" : "`git " + verb + "` it") + " in the folder it prints. " +
+    "(`git switch --detach origin/main`, reads, fetches and commits of what is already here pass: shared_checkout.home_projects.)";
 }

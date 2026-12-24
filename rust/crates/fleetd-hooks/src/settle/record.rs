@@ -17,9 +17,11 @@ use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
 
 use super::{
-    locked, py_int, py_str, py_truthy, read, read_counters, session_dir, stamp_of, truthy, write,
+    locked, py_int, py_str, py_truthy, read_counters, session_dir, stamp_of, truthy,
     write_counters, write_counters_checked,
 };
+#[cfg(test)]
+use super::{read, write};
 
 /// `record.LOG_MAX`: an edit log past this rotates to `.1`.
 const LOG_MAX: u64 = 1024 * 1024;
@@ -336,29 +338,6 @@ fn probe_due(c: Option<&PyJson>, is_commit: bool, window: f64) -> bool {
             _ => None,
         })
         .is_none_or(|last| now() - last >= window)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn claim_probe(env: &Env<'_>, sd: &Path, is_commit: bool) -> bool {
-    let window = env.seconds("record.dirty_probe_s", 30.0);
-    let path = sd.join("counters.json");
-    if !probe_due(read_counters(&path).as_ref(), is_commit, window) {
-        return false;
-    }
-    // A session whose lock cannot be taken keeps no counters this call (record below), so it probes for nothing.
-    let Some(_held) = locked(sd) else {
-        return false;
-    };
-    let mut c = match read_counters(&path) {
-        Some(doc @ PyJson::Object(_)) => doc,
-        _ => PyJson::Object(Vec::new()),
-    };
-    if !probe_due(Some(&c), is_commit, window) {
-        return false;
-    }
-    c.set("last-dirty-probe-at", PyJson::Float(now()));
-    write_counters(&path, &c);
-    true
 }
 
 thread_local! {
@@ -1189,9 +1168,7 @@ fn home_relative(raw: &str, home: Option<&str>) -> String {
     }
 }
 
-fn now() -> f64 {
-    UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
-}
+use fleetd_infra::time::now_epoch as now;
 
 /// `pk.now_ts`: `YYYY-MM-DDTHH:MM:SSZ`.
 pub(super) fn now_ts() -> String {
@@ -1604,7 +1581,7 @@ fn toolsignal(sd: &Path, tool: &str, cmd: &str, resp: Option<&Value>, failed: bo
         ("zero-result", found_nothing(&out).then(|| signal_fact(&probe, tool, cmd, silenced(cmd))))
     };
     let path = sd.join("tool-signals.json");
-    let mut obs = match read(&path).and_then(|d| d.get("obs").cloned()) {
+    let mut obs = match read_counters(&path).and_then(|d| d.get("obs").cloned()) {
         Some(o @ PyJson::Object(_)) => o,
         _ => PyJson::Object(Vec::new()),
     };
@@ -1620,7 +1597,7 @@ fn toolsignal(sd: &Path, tool: &str, cmd: &str, resp: Option<&Value>, failed: bo
         Some(fact) => obs.set(name, fact),
     }
     let _ = fs::create_dir_all(sd);
-    write(&path, &PyJson::obj([("v", PyJson::int(1)), ("ts", PyJson::Str(now_ts())), ("obs", obs)]));
+    write_counters(&path, &PyJson::obj([("v", PyJson::int(1)), ("ts", PyJson::Str(now_ts())), ("obs", obs)]));
 }
 
 #[cfg(test)]
@@ -1638,31 +1615,6 @@ mod hardening_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    /// Before, each read the stamp the first had not yet written and all probed.
-    #[test]
-    fn racing_calls_of_one_session_claim_one_dirty_probe_per_window() {
-        let dir = fresh_dir("probe-claim");
-        let settings = BTreeMap::new();
-        let env = Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
-        let sd = dir.join("session");
-        let start = std::sync::Barrier::new(16);
-        let won = std::thread::scope(|s| {
-            let racers: Vec<_> = (0..16)
-                .map(|_| {
-                    s.spawn(|| {
-                        start.wait();
-                        claim_probe(&env, &sd, false)
-                    })
-                })
-                .collect();
-            racers.into_iter().map(|r| r.join().unwrap()).filter(|w| *w).count()
-        });
-        assert_eq!(won, 1, "16 racing calls of one session claimed {won} dirty probes in one window");
-        assert!(!claim_probe(&env, &sd, false), "a probe inside the window was claimed again");
-        assert!(claim_probe(&env, &sd, true), "a commit asks again at once");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

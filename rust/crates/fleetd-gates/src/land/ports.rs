@@ -68,10 +68,28 @@ pub trait TaskDoor: Send + Sync {
     fn rests_changed_since(&self, _since: f64) -> bool {
         false
     }
+    /// Native row intent reading for `never_ship` (`handed_in.rs`), backed by Duty 8's resident `Record` fold so
+    /// `fleet land enter` never cold-opens `follow.jsonl`. `None` when the bound door does not serve native intent
+    /// readings for `global` (caller falls back to `never_ship::row_in`).
+    fn row_intent(&self, _global: &Path, _id: &str) -> Option<Result<super::never_ship::RowReading, String>> {
+        None
+    }
+    /// Open/closed state reading for the closed-task guard at `fleet land enter` (`handed_in.rs`), backed by Duty 8's
+    /// resident fold (`Tasks::row_strict`). `None` when the bound door does not serve readings for `global`.
+    fn row_state(&self, _global: &Path, _id: &str) -> Option<Result<super::handed_in::TaskRowState, String>> {
+        None
+    }
 }
 
 /// Duty 9's room post door for the land service (red-cap asks to the project's lead):
 /// posts `text` into `room`, keyed by `key` so retries never double-post.
 pub trait RoomPost: Send + Sync {
     fn post(&self, room: &str, text: &str, key: &str) -> Result<(), String>;
+}
+
+/// Duty 9's close of the [ACT] rows a landing discharges, bound by the front as the room post is:
+/// `fleet chat ack ID done --sha SHA` through fleetd-chat's own ack op for each open row the engine posted
+/// for `lane` in `room` — never a row of another lane, of another project, or of another sender.
+pub trait ActClose: Send + Sync {
+    fn close(&self, room: &str, project: &str, lane: &str, sha: &str) -> Result<(), String>;
 }

@@ -9,6 +9,8 @@
 
 #[path = "workgc_cache.rs"]
 mod cache;
+#[path = "workgc_names.rs"]
+mod names;
 #[path = "workgc_units.rs"]
 mod units;
 
@@ -16,6 +18,7 @@ use crate::custody::{Book, Grants};
 use crate::workgc_rotation::{run_rotation_pass, CandidateRoom, REAP_PER_PASS_KEY};
 use crate::git::{Git, How, Ran};
 use crate::settings::Settings;
+use crate::work::{on_remote, Asked, OnRemote};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -186,11 +189,19 @@ pub struct TrashBoundOpts {
 pub struct TrashPlan {
     /// What the walk would move into the trash; a walk resumed after a cut puts back what it had planned.
     pub sources: Vec<PathBuf>,
+    /// One room somebody named (`fab work gc --room`): judged alone, by every check a whole pass makes, and nothing else
+    /// of the repository is moved, retired or pushed.
+    pub only: Option<PathBuf>,
     unit_holds: Option<Result<units::Holds, String>>,
     grants: Option<Option<Grants>>,
 }
 
 impl TrashPlan {
+    /// A pass over this one room.
+    pub fn of_one(room: PathBuf) -> TrashPlan {
+        TrashPlan { only: Some(room), ..TrashPlan::default() }
+    }
+
     pub fn bound(&self, settings: &Settings) -> Result<Value, String> {
         self.bound_with(settings, &TrashBoundOpts::default())
     }
@@ -232,10 +243,15 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
     let trunk = trunk_of_fast(repo, common.as_deref(), &gc);
     let lane_opt = lane_root(repo).ok();
     let mut single = TrashPlan::default();
-    let standalone = step.is_none();
+    let standalone = step.as_ref().is_none_or(|s| s.only.is_some());
     let forecast = step.unwrap_or(&mut single);
+    let only = forecast.only.clone();
     let grants_ref = forecast.grants.get_or_insert_with(|| Book::open(state_root, settings).read().ok()).as_ref();
-    let Plan { mut rooms, judged, max_deferred, storage_checked } = plan(state_root, repo, settings, &gc, now_s, trunk.as_deref(), common.as_deref(), grants_ref, apply)?;
+    let Plan { mut rooms, judged, max_deferred, storage_checked } = plan(state_root, repo, settings, &gc, now_s, trunk.as_deref(), common.as_deref(), grants_ref, apply, only.as_deref())?;
+    if let Some(only) = only.as_deref() {
+        rooms.retain(|r| r.path == only);
+        if rooms.is_empty() { return Err(format!("{} is no registered room of {}; nothing changed", only.display(), repo.display())); }
+    }
     if rooms.iter().any(|r| r.verdict != Verdict::Keep) {
         let problem = match storage_checked {
             Some(p) => p,
@@ -264,15 +280,18 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
     let reported = rooms.iter().filter(|r| r.verdict == Verdict::Report).count();
     let mount_table = if apply { mounts().unwrap_or_default() } else { Vec::new() };
     let mut lines = vec![format!(
-        "fab work gc — {}: {} room(s), {} to collect ({}); trunk {}; every branch kept; a landed room is removed once nothing in it can be lost, any other goes to the trash",
+        "fab work gc — {}: {} room(s), {} to collect ({}); trunk {}; {}; a landed room is removed once nothing in it can be lost, any other goes to the trash",
         repo.display(), rooms.len(), eligible.len(),
         if apply { "APPLYING" } else { "dry run; --apply collects" },
         trunk.clone().unwrap_or_else(|| "UNKNOWN".to_owned()),
+        if settings.gc_names_since.is_empty() { "every branch kept" } else { "a landed lane's branch goes with its room" },
     )];
     for r in rooms.iter().filter(|r| matches!(r.verdict, Verdict::Keep | Verdict::Report)) {
         lines.push(format!("  {:<7} {}  {}", r.verdict.word(), r.path.display(), r.why));
     }
     let (mut would, mut collected, mut deferred, mut refusals) = (Vec::new(), Vec::new(), 0usize, Vec::new());
+    let mut stays: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut ended: BTreeSet<String> = BTreeSet::new();
     for (n, r) in eligible.iter().enumerate() {
         if n >= cap {
             lines.push(format!("  DEFER   {}  past work.gc_per_pass ({cap}) this pass; the next pass takes it", r.path.display()));
@@ -282,6 +301,7 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
             would.push(r.path.display().to_string());
             forecast.sources.push(r.move_source()?.to_path_buf());
         } else {
+            let branch = room_admin(&r.path).or_else(|| r.admin.clone()).and_then(|a| admin_branch(&a, settings));
             let recheck = || {
                 let grants = Book::open(state_root, settings).read().ok();
                 let (verdict, why) = if r.verdict == Verdict::Record {
@@ -303,16 +323,30 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
                     Ok(bound) if !bound.is_empty() => return Err(format!("fresh safety check says KEEP: a pane took it since the scan ({})", bound.join(","))),
                     Ok(_) => {}
                 }
+                // One pass takes minutes, and a unit written since its scan names the room as well as an old one does.
+                if units::Holds::read().map_err(|e| format!("fresh safety check says KEEP: systemd reference census UNKNOWN: {e}"))?.names(&r.path) {
+                    return Err("fresh safety check says KEEP: a systemd user unit or its launcher names it since the scan".to_owned());
+                }
                 if r.verdict == Verdict::Record { return Ok(()); }
                 occupants_keep(&r.path)
             };
             // A room the land record names landed is removed with its pins or kept: never the trash, whatever look fails.
             let owed = Cell::new(pins(r) || (finished(r) && recorded_lane(&r.path, settings)));
-            let removed = if finished(r) { remove_landed(r, repo, state_root, settings, &gc, trunk.as_deref(), &recheck, panes, &owed) } else { Err(String::new()) };
-            let removed = if owed.get() {
-                removed.map_err(|kept| format!("kept where it is, never the trash (its reflog's own commits would go with a pruned admin): {kept}"))
+            let removed = if finished(r) {
+                remove_landed(r, repo, state_root, settings, &gc, trunk.as_deref(), &recheck, panes, &owed)
             } else {
-                removed.or_else(|kept| collect(r, repo, &trash, settings, &mount_table, now_s, &kept, recheck, occupants_keep))
+                Err(crate::retire::Keep::Unknown(String::new()))
+            };
+            let removed = match removed {
+                // A program or git lock at work in the room keeps it in place: the trash would take the folder from under it.
+                Err(keep) if keep.code() == "git-lock" || (standing(&keep) && (owed.get() || keep.code() == "live-work")) => {
+                    lines.push(format!("  KEEP    {}  finished, and stays: {}", r.path.display(), keep.why()));
+                    stays.insert(r.path.clone(), keep.why().to_owned());
+                    continue;
+                }
+                Err(keep) if owed.get() => Err(format!("kept where it is, never the trash (its reflog's own commits would go with a pruned admin): {}", keep.why())),
+                Err(keep) => collect(r, repo, &trash, settings, &mount_table, now_s, keep.why(), recheck, occupants_keep),
+                Ok(line) => Ok(line),
             };
             match removed {
                 Ok(line) => {
@@ -320,6 +354,7 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
                     cache::evict_clean(&r.path);
                     lines.push(format!("  {line}"));
                     collected.push(r.path.display().to_string());
+                    ended.extend(branch.filter(|b| b.starts_with("lane/")));
                 }
                 Err(e) => {
                     lines.push(format!("  FAILED {}: {e}; the room is where it was or in the trash, never deleted", r.path.display()));
@@ -327,6 +362,18 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
                 }
             }
         }
+    }
+    let (mut retired, mut sent, mut landed) = (json!(0), json!([]), json!({"rows": [], "unread": 0}));
+    // The names of landed lanes and the pushes are the whole repository's: a pass over one named room leaves them.
+    if only.is_none() {
+        let named = names::retire(state_root, repo, common.as_deref(), trunk.as_deref(), settings, &gc, &ended, now_s, apply);
+        lines.extend(named.lines);
+        refusals.extend(named.failed.into_iter().map(|why| json!({"path": format!("{} names", repo.display()), "reason": why})));
+        let pushed = names::push_unpushed(repo, common.as_deref(), trunk.as_deref(), settings, &gc, now_s, &rooms, panes, apply);
+        lines.extend(pushed.lines);
+        refusals.extend(pushed.failed.into_iter().map(|why| json!({"path": format!("{} names", repo.display()), "reason": why})));
+        landed = standing_landed(repo, common.as_deref(), trunk.as_deref(), settings, &gc, now_s, &rooms, &stays, &collected);
+        (retired, sent) = (json!(named.retired), json!(pushed.rows));
     }
     let failed = refusals.len();
     // This pass only quarantines. Recount after a move; only trash-reap can delete reviewed entries.
@@ -353,9 +400,11 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
         let n = kept.entry(reason_of(&r.why)).or_insert(json!(0));
         *n = json!(n.as_u64().unwrap_or(0) + 1);
     }
+    if !stays.is_empty() { kept.insert("finished-held".into(), json!(stays.len())); }
     let wall_s = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
     let mut got = json!({"lines": lines, "would": would, "collected": collected, "deferred": deferred, "pruned": 0,
         "rooms": rooms.len(), "reported": reported, "failed": failed, "refusals": refusals, "kept": kept, "judged_rooms": judged,
+        "names_retired": retired, "pushed": sent, "landed": landed,
         "git_calls": gc.calls.get(), "wall_s": wall_s});
     if let Some(m) = max_deferred {
         got["status_deferred_max_passes"] = json!(m);
@@ -404,6 +453,7 @@ struct MoveChecks<'a> {
 /// `recheck` is the first look, before the move starts; `aside_check` is the occupancy-only look
 /// the copy path runs against the renamed-aside source (task/0b53f757).
 #[allow(clippy::too_many_arguments)]
+// writes: ~/.trash, for retired lanes; asked fab work gc --apply
 fn collect(room: &Room, root: &Path, trash: &Trash, settings: &Settings, mount_table: &[(String, String)], now_s: i64, kept: &str, recheck: impl Fn() -> Result<(), String>, aside_check: impl Fn(&Path) -> Result<(), String>) -> Result<String, String> {
     let record_only = room.verdict == Verdict::Record;
     let source = room.move_source()?;
@@ -495,62 +545,199 @@ fn held_words(pinned: bool, trunk: &str) -> String {
 fn finished(room: &Room) -> bool { room.verdict == Verdict::Collect && (room.why.starts_with(HELD) || pins(room)) }
 
 fn recorded_lane(path: &Path, settings: &Settings) -> bool {
-    room_admin(path).and_then(|a| admin_branch(&a, settings))
-        .is_some_and(|b| b.starts_with("lane/") && landed_lanes(settings).contains_key(&b))
+    room_admin(path).and_then(|a| admin_branch(&a, settings)).is_some_and(|b| {
+        if !b.starts_with("lane/") {
+            return false;
+        }
+        let doc = land_doc(settings);
+        doc.unreadable || doc.lanes.contains_key(&b)
+    })
 }
 
 /// A landed room whose reflog's own commits go to pins. It never goes to the trash: a trashed room's admin is pruned with
 /// its reflog, and those commits would be lost.
 fn pins(room: &Room) -> bool { room.verdict == Verdict::Collect && pin_word(&room.why) != 0 }
 
-/// The lanes the land record says landed: each `lane/*` branch and the tips its `pushed` rows name (scripts/land
-/// `record_land_run`, at `work.gc_land_record`). A missing, unreadable or empty-named record names none, so no room is
-/// judged landed by it. Read once per change of the file (its size and mtime), not once per room.
-type Landed = std::sync::Arc<HashMap<String, BTreeSet<String>>>;
+/// By lane, the tips its author handed in that are on main. No folder of logs, or one that does not read, names none, so no
+/// room is judged landed by it.
+pub type Landed = HashMap<String, BTreeSet<String>>;
 
-fn landed_lanes(settings: &Settings) -> Landed {
-    use std::sync::{Arc, Mutex};
-    static SEEN: Mutex<Option<(PathBuf, u64, i64, Landed)>> = Mutex::new(None);
-    let raw = settings.gc_land_record.trim();
-    if raw.is_empty() { return Arc::default(); }
-    let path = PathBuf::from(shellexpand_home(raw));
-    let Ok(md) = fs::metadata(&path) else { return Arc::default() };
-    let (len, mtime) = (md.len(), md.mtime());
-    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((p, l, m, got)) = seen.as_ref() {
-        if *p == path && *l == len && *m == mtime { return got.clone(); }
-    }
-    let Ok(bytes) = fleetd_infra::fs::read_regular(&path) else { return Arc::default() };
-    let mut lanes: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for line in String::from_utf8_lossy(&bytes).lines().filter(|l| l.contains("\"pushed\"")) {
-        let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
-        let word = |k: &str| row.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
-        if let (Some("pushed"), Some(lane), Some(tip)) = (word("outcome"), word("lane"), word("tip")) {
-            if lane.starts_with("lane/") && is_oid(tip) { lanes.entry(lane.to_owned()).or_default().insert(tip.to_owned()); }
-        }
-    }
-    let got: Landed = Arc::new(lanes);
-    *seen = Some((path, len, mtime, got.clone()));
-    got
+/// What the landing logs answer a pass, read off the disk once for what was written since the last look.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LandDoc {
+    /// `lane/*` branches.
+    pub lanes: Landed,
+    /// Who landed each branch last.
+    pub seats: HashMap<String, String>,
+    /// Handed in, and not answered yet.
+    pub waits: BTreeSet<String>,
+    /// Landed and taken out of main again: main holds the commit and not what it changed.
+    pub out: BTreeSet<String>,
+    /// By the tip handed in: what `fleet lanes blame` says of its landing.
+    pub rows: HashMap<String, Value>,
+    /// True when a configured land record could not be read (unbound reader or log read fault).
+    /// Callers fail closed: `lane_bound` keeps rooms for `work.gc_idle_s` (never shortening to
+    /// `work.gc_landed_idle_s` or `work.reap.min_idle_h`), and `recorded_lane` never falls back to trash.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
 }
 
-/// Whether a room whose HEAD the trunk holds, and whose reflog names a commit neither the trunk nor a remote holds, is a landed lane that ends now: a `lane/*` branch the land record names pushed at a commit the room holds (its HEAD or one its reflog names), no repository of its own, its HEAD on the trunk.
+impl LandDoc {
+    /// Fail-closed marker returned when a configured land record is unreadable or unbound.
+    pub fn unreadable() -> Self {
+        Self { unreadable: true, ..Self::default() }
+    }
+}
+
+/// The land record's read: the [`LandDoc`] of one record folder (`work.gc_land_record`'s), bound by the front's
+/// composition — this crate may not depend on fleetd-land, whose `lands::Every` parses the logs.
+pub type LandReader = std::sync::Arc<dyn Fn(&Path) -> std::sync::Arc<LandDoc> + Send + Sync>;
+
+static LAND_READER: std::sync::RwLock<Option<LandReader>> = std::sync::RwLock::new(None);
+
+/// Bind the land record's read where the duties are composed (the front, once): every pass and `fleet lanes blame` asks
+/// it for the doc of `work.gc_land_record`'s folder.
+pub fn bind_land_reader(reader: LandReader) {
+    *LAND_READER.write().unwrap_or_else(|e| e.into_inner()) = Some(reader);
+}
+
+// The fixture land-record reader the tests bind lives under tests/, where it does not ship: the include gates it on
+// `test` or the `test-support` feature the tests' dev-dependency turns on (fleetd-infra's tests/support/ pattern).
+#[cfg(any(test, feature = "test-support"))]
+#[path = "../tests/support/landdoc.rs"]
+#[doc(hidden)]
+mod landdoc_fixture;
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use landdoc_fixture::{land_doc_file_reader, land_doc_fixture, land_doc_write};
+
+fn land_doc(settings: &Settings) -> std::sync::Arc<LandDoc> {
+    let reader = LAND_READER.read().unwrap_or_else(|e| e.into_inner()).clone();
+    land_doc_with(reader, settings)
+}
+
+fn land_doc_with(reader: Option<LandReader>, settings: &Settings) -> std::sync::Arc<LandDoc> {
+    let raw = settings.gc_land_record.trim();
+    if raw.is_empty() {
+        return std::sync::Arc::default();
+    }
+    let folder = PathBuf::from(shellexpand_home(raw));
+    match reader {
+        Some(read) => read(&folder),
+        None => match fs::symlink_metadata(&folder) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => std::sync::Arc::default(),
+            _ => std::sync::Arc::new(LandDoc::unreadable()),
+        },
+    }
+}
+
+/// The landing of the commit that was handed in, by the logs.
+pub(crate) fn land_of(settings: &Settings, tip: &str) -> Option<Value> {
+    land_doc(settings).rows.get(tip).cloned()
+}
+
+/// Whether a room whose HEAD the trunk holds, and whose reflog names a commit neither the trunk nor a remote holds, is a landed lane that ends now: no repository of its own, its HEAD on the trunk, and its work landed.
 #[allow(clippy::too_many_arguments)] // the room's readings, each one gate
-fn landed_with_private_reflog(head_held: bool, reflog_held: bool, own: Option<bool>, branch: Option<&str>, tip: &str, roots: &BTreeSet<String>,
-                              on_trunk: Option<bool>, record: &Landed) -> bool {
+fn landed_with_private_reflog(head_held: bool, reflog_held: bool, own: Option<bool>, admin: &Path, tip: &str, roots: &BTreeSet<String>,
+                              on_trunk: Option<bool>, record: &Landed, settings: &Settings) -> bool {
     head_held && !reflog_held && own == Some(false) && on_trunk == Some(true)
-        && branch.filter(|b| b.starts_with("lane/")).and_then(|b| record.get(b))
-            .is_some_and(|tips| tips.contains(tip) || roots.iter().any(|r| tips.contains(r)))
+        && (made_here(admin, tip, settings)
+            || admin_branch(admin, settings).filter(|b| b.starts_with("lane/")).and_then(|b| record.get(&b).cloned())
+                .is_some_and(|tips| tips.contains(tip) || roots.iter().any(|r| tips.contains(r))))
+}
+
+/// Whether the room's HEAD reflog says `tip` was made in it: a commit, an amend, a true merge, a picked or rebased commit,
+/// and not a later reset/checkout back to an earlier commit after making unpushed work. No reflog, no proof.
+pub(super) fn made_here(admin: &Path, tip: &str, settings: &Settings) -> bool {
+    let Ok(bytes) = crate::retire::read_small(&admin.join("logs/HEAD"), settings.retire.output_bytes, true) else { return false };
+    // Check the most recent transition INTO `tip` (skipping trailing no-op lines like `rebase (finish)` where old == new).
+    let text = String::from_utf8_lossy(&bytes);
+    let Some(line) = text.lines().rev().find(|line| {
+        let Some((head, _)) = line.split_once('\t') else { return false };
+        let mut parts = head.split(' ');
+        let (old, new) = (parts.next(), parts.next());
+        new == Some(tip) && old != Some(tip)
+    }) else {
+        return false;
+    };
+    let Some((_, said)) = line.split_once('\t') else { return false };
+    let said = said.to_ascii_lowercase();
+    !said.contains("fast-forward")
+        && (["commit:", "commit (", "cherry-pick:", "revert:"].iter().any(|w| said.starts_with(w))
+            || (said.starts_with("merge ") && said.contains("merge made by"))
+            || ["rebase (pick)", "rebase (reword)", "rebase (squash)", "rebase (fixup)", "rebase (continue)"].iter().any(|w| said.starts_with(w)))
+}
+
+/// How long a clean room waits before the pass takes it, the setting that chose it, and an optional
+/// fail-closed reason explaining why the longer bound was chosen (e.g. an unreadable landing record).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IdleBound {
+    secs: i64,
+    key: &'static str,
+    note: Option<&'static str>,
+}
+
+impl IdleBound {
+    const fn of(secs: i64, key: &'static str) -> Self {
+        Self { secs, key, note: None }
+    }
+
+    fn keep_why(self, moved_s: i64) -> String {
+        match self.note {
+            Some(note) => format!("moved {moved_s}s ago, inside {} ({}s): {note}", self.key, self.secs),
+            None => format!("moved {moved_s}s ago, inside {} ({}s)", self.key, self.secs),
+        }
+    }
+}
+
+/// How long a clean room elsewhere, admitted by its branch kind, sits unmoved before the pass takes it, and the bound's name.
+fn kind_bound(root: &Path, room: &Path, settings: &Settings) -> IdleBound {
+    if crate::retire::harness_room(root, room) {
+        return IdleBound::of(crate::retire::HARNESS_IDLE_S, "a subagent room's day (retire::HARNESS_IDLE_S)");
+    }
+    IdleBound::of(i64::try_from(settings.reap_min_idle_h).unwrap_or(i64::MAX).saturating_mul(3_600), "work.reap.min_idle_h")
+}
+
+/// The same for a lane-root room. One whose HEAD the trunk holds waits `work.gc_landed_idle_s` whatever its branch,
+/// a reviewer's detached HEAD like a lane: landed is landed, and the hour only outlasts a pause between two
+/// commands. One whose HEAD was handed in and has no answer yet waits `work.reap.min_idle_h`, never longer than
+/// `work.gc_idle_s`; any other pushed room waits `work.gc_idle_s`: one that a log calls landed while the trunk does
+/// not hold its HEAD, for the removal would refuse it on every pass, and one whose change was taken out of main
+/// again, for its author mends it there.
+fn lane_bound(landed: bool, tip: &str, logs: &LandDoc, settings: &Settings) -> IdleBound {
+    // An unreadable land record cannot prove a landed tip was not taken out (`out`) or that a waiting
+    // tip was not refused (`waits`), so fail closed to the full `work.gc_idle_s` bound.
+    if logs.unreadable {
+        return IdleBound {
+            secs: settings.gc_idle_s,
+            key: "work.gc_idle_s",
+            note: Some("the landing record does not read"),
+        };
+    }
+    let short = i64::try_from(settings.reap_min_idle_h).unwrap_or(i64::MAX).saturating_mul(3_600);
+    if landed && !logs.out.contains(tip) {
+        IdleBound::of(settings.gc_landed_idle_s, "work.gc_landed_idle_s")
+    } else if short < settings.gc_idle_s && logs.waits.contains(tip) {
+        IdleBound::of(short, "work.reap.min_idle_h")
+    } else {
+        IdleBound::of(settings.gc_idle_s, "work.gc_idle_s")
+    }
+}
+
+/// How long a room with commits no remote holds waits, and the bound's name.
+fn abandon_window(work_held: bool, abandon_s: i64, settings: &Settings) -> (i64, &'static str) {
+    if work_held && settings.gc_idle_s < abandon_s { (settings.gc_idle_s, "work.gc_idle_s") } else { (abandon_s, "work.reap.abandon_days") }
 }
 
 #[allow(clippy::too_many_arguments)] // the room, the proofs the pass already holds and the pane reading
 fn remove_landed(room: &Room, root: &Path, state_root: &Path, settings: &Settings, gc: &GcGit, trunk: Option<&str>,
-                 recheck: &dyn Fn() -> Result<(), String>, panes: crate::retire::Panes, owed: &Cell<bool>) -> Result<String, String> {
+                 recheck: &dyn Fn() -> Result<(), String>, panes: crate::retire::Panes, owed: &Cell<bool>) -> Result<String, crate::retire::Keep> {
     use crate::retire::{self, Keep, Want};
     let path = room.path.as_path();
-    let trunk = trunk.ok_or("the trunk is UNKNOWN")?;
-    let admin = room_admin(path).ok_or("its .git file did not read")?;
-    let lock = read_lock(&admin, settings)?;
+    let trunk = trunk.ok_or_else(|| "the trunk is UNKNOWN".to_owned())?;
+    let admin = room_admin(path).ok_or_else(|| "its .git file did not read".to_owned())?;
+    let lock = read_lock(&admin, settings).map_err(str::to_owned)?;
     let cx = retire::Cx::new(settings, state_root);
     let want = Want { kind: retire::kind(root, path).unwrap_or(retire::ELSEWHERE), phantom: false, lease_lock: lock.as_deref() };
     let custody = || -> Result<(), Keep> {
@@ -569,16 +756,11 @@ fn remove_landed(room: &Room, root: &Path, state_root: &Path, settings: &Setting
         let loose = |tips: &[String], held_by: &[&str]| batch_unreached(gc, root, &tips.iter().cloned().collect(), held_by)
             .ok_or_else(|| Keep::Unknown(format!("whether {} holds its commits is UNKNOWN", held_by.join(" or "))));
         let own = loose(&snap.roots, &[trunk])?;
-        let recorded = || {
-            let roots: BTreeSet<String> = snap.roots.iter().cloned().collect();
-            let branch = snap.branch.as_deref().map(|b| b.strip_prefix("refs/heads/").unwrap_or(b));
-            landed_with_private_reflog(true, false, Some(false), branch, &snap.head, &roots, Some(true), &landed_lanes(settings))
-        };
-        // An abandoned room's HEAD need not be the trunk's: every commit it names off the trunk, HEAD too, is pinned.
         let abandoned = pin_word(&room.why) == 2;
-        let pinning = !own.is_empty() && (abandoned || (!own.contains(&snap.head) && (pins(room) || recorded())));
+        let pinning = !own.is_empty() && (abandoned || !own.contains(&snap.head));
+        let extra_pins = (abandoned || !own.contains(&snap.head)) && (!snap.tree_roots.is_empty() || !snap.blob_roots.is_empty());
         // Once a pin is owed the room never falls back to the trash, even when the pin itself fails (demo-codex).
-        owed.set(owed.get() || pinning);
+        owed.set(owed.get() || pinning || extra_pins);
         if let Some(tip) = own.iter().find(|tip| !pinning || (!abandoned && **tip == snap.head)) {
             return Err(Keep::Refused("not-landed", format!("commit {tip} is not on {trunk}")));
         }
@@ -588,18 +770,25 @@ fn remove_landed(room: &Room, root: &Path, state_root: &Path, settings: &Setting
         Ok(snap)
     };
     let mut last = |snap: &retire::Snap| -> Result<(), Keep> {
-        recheck().map_err(Keep::Unknown)?;
+        // Somebody who came in since the scan is a room in use, not a pass that failed: the custody look names him.
+        recheck().map_err(|why| custody().err().unwrap_or(Keep::Unknown(why)))?;
         if retire::lease_lock(&snap.admin, lock.as_deref(), settings.retire.output_bytes)? != snap.lease_lock {
             return Err(Keep::Refused("release-lock", "its lock changed since the scan".into()));
         }
         Ok(())
     };
-    let mut remove = |snap: &retire::Snap| retire::remove_room(&cx, root, snap, lock.as_deref());
+    let mut remove = |snap: &retire::Snap| retire::remove_room(&cx, root, snap, lock.as_deref(), pin_word(&room.why) != 2);
     let done = retire::retire(&cx, root, path, &mut observe, &mut last, &mut remove);
     match done.kept {
         None => Ok(format!("COLLECT {}  removed: {}", path.display(), room.why)),
-        Some(keep) => Err(keep.why().to_owned()),
+        Some(keep) => Err(keep),
     }
+}
+
+/// A standing reason a finished room stays, which no later pass changes by itself: work or files only the room
+/// holds, content git does not carry, or a program at work in it.
+fn standing(keep: &crate::retire::Keep) -> bool {
+    matches!(keep.code(), "nested-material" | "ignored-keepsake" | "dirty" | "live-work")
 }
 
 /// The copy path (task/d70764d5fae0, reordered task/0b53f757): a copy takes seconds to minutes,
@@ -613,6 +802,7 @@ fn remove_landed(room: &Room, root: &Path, state_root: &Path, settings: &Setting
 /// room record's path moved with it. Any difference drops the copy and restores the source,
 /// naming the path that changed. `Ok(Some(path))` means the copy verified but the source would
 /// not fully remove: the residue stays at `path` for the report.
+// writes: ~/.trash, for retired lanes; asked fab work gc --apply
 fn move_entry(src: &Path, dst: &Path, checks: Option<MoveChecks<'_>>) -> Result<Option<PathBuf>, String> {
     match fs::rename(src, dst) {
         Ok(()) => return Ok(None),
@@ -715,6 +905,7 @@ fn aside_path(src: &Path) -> PathBuf {
 }
 
 /// Drop a destination a failed copy or compare left behind; the source is never touched here.
+// writes: fleet's own
 fn drop_partial(dst: &Path, is_dir: bool) {
     let _ = if is_dir { fs::remove_dir_all(dst) } else { fs::remove_file(dst) };
 }
@@ -752,6 +943,7 @@ fn copy_hook(point: CopyPoint) {
 
 /// Depth-first copy of one tree for the EXDEV fallback: symlinks recreated, never followed,
 /// and every entry's io result propagates so a partial copy is an error, not a truncation.
+// writes: ~/.trash, for retired lanes; asked fab work gc --apply
 fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
     let mode = fs::symlink_metadata(src)?.permissions();
     fs::create_dir(dst)?;
@@ -839,7 +1031,7 @@ fn entries_at(base: &Path) -> Vec<(i64, PathBuf)> {
 }
 
 /// Iterative (allocated bytes, nodes) of a tree on disk, links never followed.
-fn tree_stats(path: &Path) -> (u64, u64) {
+pub fn tree_stats(path: &Path) -> (u64, u64) {
     let (mut total, mut nodes) = (0u64, 0u64);
     let mut stack = vec![path.to_path_buf()];
     while let Some(here) = stack.pop() {
@@ -941,6 +1133,7 @@ fn read_manifest_bytes(entry: &Path) -> Option<u64> {
 }
 
 /// Best-effort atomic backfill of `bytes`/`nodes`/`sized_at` into `<entry>/collect.json` preserving existing fields.
+// writes: fleet's own
 fn backfill_manifest_size(entry: &Path, size: u64, nodes: u64, now_s: i64) {
     let path = entry.join("collect.json");
     let Ok((raw, _)) = fleetd_infra::fs::read_no_follow(&path, COLLECT_MANIFEST_MAX_BYTES, false) else { return };
@@ -1116,6 +1309,7 @@ fn trash_base(victim: &Path, configured: &Path, mount_dir: &str, copy_out: &[Str
     }
 }
 
+// writes: fleet's own
 fn register_mount_trash(configured: &Path, base: &Path) -> io::Result<()> {
     create_dir_0700(configured)?;
     let (reg, name) = (configured.join(MOUNT_REGISTRY), base.to_string_lossy().into_owned());
@@ -1131,7 +1325,8 @@ fn register_mount_trash(configured: &Path, base: &Path) -> io::Result<()> {
     if !f.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "mount registry is not a regular file"));
     }
-    writeln!(f, "{name}")
+    let line = format!("{name}\n");
+    f.write_all(line.as_bytes())
 }
 
 /// Counted git runner for one `work-gc` pass, passing `QUIET_GIT` flags so git never runs background maintenance or index preload threads.
@@ -1220,12 +1415,14 @@ fn linked_admin(admin: &Path, common: Option<&Path>) -> Option<PathBuf> {
     (real.parent() == Some(wt_dir.as_path())).then_some(real)
 }
 
-fn lease_keep(room: &Path, root: &Path, grants: Option<&Grants>) -> Option<&'static str> {
+fn lease_keep(room: &Path, branch: Option<&str>, root: &Path, grants: Option<&Grants>) -> Option<&'static str> {
     let lane = room.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // A room elsewhere (a subagent's, a scratch checkout) can hold a claimed lane under another folder name.
+    let named = branch.and_then(|b| b.strip_prefix("lane/"));
     let token = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     match grants {
         None => Some("the lease book did not read, so whether a lease holds it is UNKNOWN"),
-        Some(g) if g.live(&format!("worktree:{token}:{lane}")).is_some() => Some("under a live lease"),
+        Some(g) if std::iter::once(lane.as_str()).chain(named).any(|l| g.live(&format!("worktree:{token}:{l}")).is_some()) => Some("under a live lease"),
         Some(_) => None,
     }
 }
@@ -1243,7 +1440,9 @@ fn read_lock(admin: &Path, settings: &Settings) -> Result<Option<String>, &'stat
 }
 
 fn in_flight(admin: &Path) -> Option<&'static str> {
-    const MARKERS: [&str; 7] = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply"];
+    // No REBASE_HEAD: git leaves it behind a finished rebase, whose own state is rebase-merge or rebase-apply. The removal
+    // pins the commit it names (`retire`).
+    const MARKERS: [&str; 6] = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply"];
     MARKERS.into_iter().find(|m| fs::symlink_metadata(admin.join(m)).is_ok())
 }
 
@@ -1264,6 +1463,59 @@ fn reason_of(why: &str) -> String {
         else if has("uncommitted") { "dirty" }
         else { "unreadable" };
     word.to_owned()
+}
+
+/// A room whose lane landed is a copy of what the trunk holds; one still here this long after it last moved is standing.
+const STANDING_S: i64 = 86_400;
+
+/// The finished rooms this pass left on the disk: HEAD on the trunk, unmoved for over a day, and no live holder (a lease, a
+/// lock, a pane, a process, a seat's home, a unit, another lifecycle's area). Each with its branch, why it stays, how long
+/// it has sat and who landed it, for the stack board's count and the one word its owner gets. An unread answer adds no row
+/// but the `unread` count, so a zero is never an unasked question.
+#[allow(clippy::too_many_arguments)] // the pass's own readings
+fn standing_landed(repo: &Path, common: Option<&Path>, trunk: Option<&str>, settings: &Settings, gc: &GcGit, now_s: i64, rooms: &[Room],
+                   stays: &BTreeMap<PathBuf, String>, collected: &[String]) -> Value {
+    let Some(trunk) = trunk else { return json!({"rows": [], "unread": rooms.len()}) };
+    let gone: BTreeSet<&str> = collected.iter().map(String::as_str).collect();
+    let (mut found, mut unread) = (Vec::new(), 0usize);
+    for r in rooms {
+        let live = r.verdict == Verdict::Keep && matches!(reason_of(&r.why).as_str(), "shared" | "seat-home" | "systemd" | "leased" | "locked" | "in-use")
+            || r.why.starts_with("owned by the ");
+        if live || r.verdict == Verdict::Record || gone.contains(r.path.to_string_lossy().as_ref()) || !r.path.is_dir() { continue; }
+        let Some(admin) = room_admin(&r.path) else { continue };
+        let tip = common.and_then(|c| match cache::resolve_head_no_spawn(&r.path, &admin, c) {
+            cache::HeadRead::Oid(oid) => Some(oid),
+            _ => None,
+        });
+        let last = read_head_reflog(&admin, None, settings).ok().and_then(|(_, at)| at);
+        match (tip, admin_idle_seconds(&admin, now_s, last)) {
+            (Some(tip), Some(idle)) if idle > STANDING_S => found.push((r, admin, tip, idle)),
+            (Some(_), Some(_)) => {}
+            _ => unread += 1,
+        }
+    }
+    // The scan asked the trunk about most of these already; only a tip its cache does not hold costs a git call.
+    let store = common.map(|c| fs::canonicalize(c).unwrap_or_else(|_| c.to_path_buf()));
+    let at = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(repo, trunk);
+    let kept_bytes = settings.board.kept_bytes;
+    let known = |tip: &str| cache::cached_on_trunk(store.as_deref()?, at.as_deref()?, tip, kept_bytes);
+    let ask: BTreeSet<String> = found.iter().map(|f| f.2.clone()).filter(|t| known(t).is_none()).collect();
+    let mut off: BTreeSet<String> = found.iter().map(|f| f.2.clone()).filter(|t| known(t) == Some(false)).collect();
+    if !ask.is_empty() {
+        let Some(fresh) = batch_unreached(gc, repo, &ask, &[trunk]) else { return json!({"rows": [], "unread": unread + found.len()}) };
+        if let (Some(store), Some(at)) = (store.as_deref(), at.as_deref()) {
+            let newly: Vec<(String, bool)> = ask.iter().map(|t| (t.clone(), !fresh.contains(t))).collect();
+            cache::record_on_trunk(store, at, &newly, kept_bytes);
+        }
+        off.extend(fresh);
+    }
+    let logs = land_doc(settings);
+    let rows: Vec<Value> = found.into_iter().filter(|f| !off.contains(&f.2)).map(|(r, admin, _, idle)| {
+        let branch = admin_branch(&admin, settings).unwrap_or_default();
+        let why = stays.get(&r.path).unwrap_or(&r.why);
+        json!({"path": r.path.display().to_string(), "branch": branch, "why": why, "idle_s": idle, "seat": logs.seats.get(&branch)})
+    }).collect();
+    json!({"rows": rows, "unread": unread})
 }
 
 /// The plan's rooms, and which kind-admitted rooms this pass read with `git status` (the rotation's window).
@@ -1302,8 +1554,7 @@ struct StatusCandidate {
     room_common: PathBuf,
     linked: Option<PathBuf>,
     last_event: Option<i64>,
-    bound: i64,
-    key: &'static str,
+    bound: IdleBound,
     abandoned_tip: Option<String>,
     verdict: Verdict,
     why: String,
@@ -1417,7 +1668,9 @@ fn plan(
     common: Option<&Path>,
     grants: Option<&Grants>,
     advance: bool,
+    only: Option<&Path>,
 ) -> Result<Plan, String> {
+    let asked = |path: &Path| only.is_none_or(|o| o == path);
     let lane = lane_root(root);
     let lane_opt = lane.as_ref().ok().map(PathBuf::as_path);
     let mut rooms = Vec::new();
@@ -1426,7 +1679,7 @@ fn plan(
 
     match &lane {
         Ok(lane_dir) => match std::fs::read_dir(lane_dir) {
-            Ok(entries) => for path in entries.flatten().map(|e| e.path()).filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())) {
+            Ok(entries) => for path in entries.flatten().map(|e| e.path()).filter(|p| asked(p) && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())) {
                 if let Some(why) = room_admin(&path).and_then(|a| admin_branch(&a, settings)).and_then(|b| seat_home(&b, settings)) {
                     rooms.push(keep(path, why, Scope::Lane));
                     continue;
@@ -1449,7 +1702,7 @@ fn plan(
     }
 
     let abandon_s = abandon_bound_s(settings);
-    let record = landed_lanes(settings);
+    let logs = land_doc(settings);
     let mut reflog_backend_memo: HashMap<PathBuf, Result<(), &'static str>> = HashMap::new();
     let repo_common_canon = common.map(|c| fs::canonicalize(c).unwrap_or_else(|_| c.to_path_buf()));
     let mut gone_candidates: Vec<Phase1Gone> = Vec::new();
@@ -1472,9 +1725,10 @@ fn plan(
         if raw.is_empty() { continue; }
         let p = Path::new(&raw);
         let room_path = if p.file_name().is_some_and(|n| n == ".git") { p.parent().unwrap_or(p).to_path_buf() } else { p.to_path_buf() };
+        if !asked(&room_path) { continue; }
         match fs::symlink_metadata(&room_path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if let Some(why) = lease_keep(&room_path, root, grants) {
+                if let Some(why) = lease_keep(&room_path, admin_branch(&admin, settings).as_deref(), root, grants) {
                     rooms.push(keep_gone(room_path, why.to_owned(), admin));
                     continue;
                 }
@@ -1550,6 +1804,13 @@ fn plan(
     }
 
     let (mut judged, mut max_deferred) = (Vec::new(), None);
+    if only.is_some() {
+        // A room asked for by name waits for no turn, and moves no other room's.
+        for room in kinds.drain(..) {
+            to_judge.push((PathBuf::from(&room.path), Scope::Kind));
+            judged.push(room.path);
+        }
+    }
     if !kinds.is_empty() {
         let common = common.ok_or("the git common directory did not read, so the status rotation cursor cannot be named")?;
         let budget = settings.reap_max_per_pass;
@@ -1575,7 +1836,7 @@ fn plan(
             rooms.push(keep(path, "its status did not read, and an unread answer is not proof of safety".to_owned(), scope));
             continue;
         };
-        if let Some(why) = lease_keep(&path, root, grants) {
+        if let Some(why) = lease_keep(&path, admin_branch(&admin_dir, settings).as_deref(), root, grants) {
             rooms.push(keep(path, why.to_owned(), scope));
             continue;
         }
@@ -1620,6 +1881,23 @@ fn plan(
             foreign_store.push(r);
         }
     }
+
+    // The reaper's "is this on a remote" question, ASKED of the remote and not read out of this checkout's memory of it
+    // (`local-state-read-as-remote-truth`): `refs/remotes/` is a stale memory, so a branch pushed and then pruned, or
+    // pushed from another clone, has no tracking ref and sits on the remote all the same. Every branch every room is
+    // judged on goes to `on_remote`, ONE `ls-remote` per repository the rooms come from, however many rooms that is; a
+    // remote that did not read answers `Unknown` for all of them, and every room no other proof holds is KEPT.
+    let asked = {
+        let mut rooms: Vec<AskRoom> = Vec::with_capacity(same_store.len() + foreign_store.len());
+        for r in &same_store {
+            rooms.push(AskRoom { path: r.path.clone(), admin: r.admin_dir.clone(), ask_from: root.to_path_buf() });
+        }
+        for r in &foreign_store {
+            // A foreign store's room asks FROM its own room, so the store's own remotes and refs are the ones read.
+            rooms.push(AskRoom { path: r.path.clone(), admin: r.admin_dir.clone(), ask_from: r.path.clone() });
+        }
+        remote_asks(gc.git, &rooms, settings)
+    };
 
     let kept_bytes = settings.board.kept_bytes;
     let mut status_candidates: Vec<StatusCandidate> = Vec::new();
@@ -1824,7 +2102,7 @@ fn plan(
             rooms.push(Room { path: g.room_path, verdict, why, admin: Some(g.admin), scope: Scope::Lane });
         }
 
-        // 2d. Batched + cached `on_trunk` ONLY for non-unpushed `Scope::Lane` `lane/*` rooms.
+        // 2d. Batched + cached `on_trunk` ONLY for non-unpushed `Scope::Lane` rooms and those that may owe a pin.
         let mut trunk_held: HashMap<String, bool> = HashMap::new();
         let mut trunk_unknown = false;
         if !rem_unknown {
@@ -1834,9 +2112,6 @@ fn plan(
                     continue;
                 }
                 if r.scope != Scope::Lane && r.roots.iter().all(|o| rem_held.get(o).copied() == Some(true)) {
-                    continue;
-                }
-                if !admin_branch(&r.admin_dir, settings).is_some_and(|b| b.starts_with("lane/")) {
                     continue;
                 }
                 if trunk_held.contains_key(&r.tip) || need_trunk.contains(&r.tip) {
@@ -1875,9 +2150,15 @@ fn plan(
                 continue;
             }
             let head_held = rem_held.get(&r.tip).copied().unwrap_or(false);
+            // The remote's own answer (`local-state-read-as-remote-truth`), for a commit this checkout knows nowhere
+            // else: a landed room, or one a tracking ref holds, is proved without it and goes its ordinary way.
+            if let Some(why) = remote_keep(&asked, &r.path, &r.tip).filter(|_| !head_held) {
+                rooms.push(keep(r.path, why, r.scope));
+                continue;
+            }
             let reflog_held = r.roots.iter().all(|o| rem_held.get(o).copied().unwrap_or(false));
-            let pinned = landed_with_private_reflog(head_held, reflog_held, r.own, admin_branch(&r.admin_dir, settings).as_deref(),
-                &r.tip, &r.roots, if trunk_unknown { None } else { trunk_held.get(&r.tip).copied() }, &record);
+            let pinned = landed_with_private_reflog(head_held, reflog_held, r.own, &r.admin_dir,
+                &r.tip, &r.roots, if trunk_unknown { None } else { trunk_held.get(&r.tip).copied() }, &logs.lanes, settings);
             let mut abandoned = false;
             let mut private = false;
             if (!head_held || !reflog_held) && !pinned {
@@ -1913,13 +2194,10 @@ fn plan(
             }
             let linked = linked_admin(&r.admin_dir, common);
             if abandoned {
+                let (window, key) = abandon_window(head_held && made_here(&r.admin_dir, &r.tip, settings), abandon_s, settings);
                 match admin_idle_seconds(&r.admin_dir, now_s, r.last_event) {
                     None => rooms.push(keep(r.path, "its last move could not be read".to_owned(), r.scope)),
-                    Some(secs) if secs < abandon_s => rooms.push(keep(
-                        r.path,
-                        abandoned_keep(private, &r.tip, secs, "work.reap.abandon_days", abandon_s),
-                        r.scope,
-                    )),
+                    Some(secs) if secs < window => rooms.push(keep(r.path, abandoned_keep(private, &r.tip, secs, key, window), r.scope)),
                     Some(secs) => {
                         let (verdict, why) = if settings.reap_enabled != "on" {
                             (Verdict::Report, abandoned_why(private, secs, true))
@@ -1933,8 +2211,7 @@ fn plan(
                             room_common: r.room_common,
                             linked,
                             last_event: r.last_event,
-                            bound: abandon_s,
-                            key: "work.reap.abandon_days",
+                            bound: IdleBound::of(window, key),
                             abandoned_tip: Some(r.tip),
                             verdict,
                             why,
@@ -1943,41 +2220,26 @@ fn plan(
                 }
                 continue;
             }
-            let (bound, key) = match r.scope {
+            let bound = match r.scope {
                 Scope::Lane => {
-                    let is_lane = admin_branch(&r.admin_dir, settings).map(|b| b.starts_with("lane/"));
-                    match is_lane {
+                    match trunk_held.get(&r.tip).copied().filter(|_| !trunk_unknown) {
+                        Some(landed) => lane_bound(landed, &r.tip, &logs, settings),
                         None => {
                             rooms.push(keep(r.path, "whether its HEAD is on the trunk is UNKNOWN".to_owned(), r.scope));
                             continue;
                         }
-                        Some(false) => (settings.gc_idle_s, "work.gc_idle_s"),
-                        Some(true) => {
-                            if trunk_unknown {
-                                rooms.push(keep(r.path, "whether its HEAD is on the trunk is UNKNOWN".to_owned(), r.scope));
-                                continue;
-                            }
-                            match trunk_held.get(&r.tip).copied() {
-                                Some(true) => (settings.gc_landed_idle_s, "work.gc_landed_idle_s"),
-                                Some(false) => (settings.gc_idle_s, "work.gc_idle_s"),
-                                None => {
-                                    rooms.push(keep(r.path, "whether its HEAD is on the trunk is UNKNOWN".to_owned(), r.scope));
-                                    continue;
-                                }
-                            }
-                        }
                     }
                 }
-                Scope::Kind => (i64::try_from(settings.reap_min_idle_h).unwrap_or(i64::MAX).saturating_mul(3_600), "work.reap.min_idle_h"),
+                Scope::Kind => kind_bound(root, &r.path, settings),
             };
             match admin_idle_seconds(&r.admin_dir, now_s, r.last_event) {
                 None => rooms.push(keep(r.path, "its last move could not be read".to_owned(), r.scope)),
-                Some(secs) if secs < bound => rooms.push(keep(r.path, format!("moved {secs}s ago, inside {key} ({bound}s)"), r.scope)),
+                Some(secs) if secs < bound.secs => rooms.push(keep(r.path, bound.keep_why(secs), r.scope)),
                 Some(_) => {
                     let (verdict, why) = if r.scope == Scope::Kind && settings.reap_enabled != "on" {
-                        (Verdict::Report, format!("{}, and idle past {bound}s (work.reap.enabled=report: named, not moved)", held_words(pinned, trunk)))
+                        (Verdict::Report, format!("{}, and idle past {}s (work.reap.enabled=report: named, not moved)", held_words(pinned, trunk), bound.secs))
                     } else {
-                        (Verdict::Collect, format!("{}, and idle past {bound}s", held_words(pinned, trunk)))
+                        (Verdict::Collect, format!("{}, and idle past {}s", held_words(pinned, trunk), bound.secs))
                     };
                     status_candidates.push(StatusCandidate {
                         path: r.path,
@@ -1987,7 +2249,6 @@ fn plan(
                         linked,
                         last_event: r.last_event,
                         bound,
-                        key,
                         abandoned_tip: None,
                         verdict,
                         why,
@@ -2008,10 +2269,15 @@ fn plan(
                     continue;
                 }
             };
-            let Some(head_held) = held(gc, &r.path, trunk, &format!("{}\n", r.tip), false) else {
+            let Some(head_held) = held(gc, &r.path, trunk, &format!("{}\n", r.tip), false)
+            else {
                 rooms.push(keep(r.path, "HEAD reachability from the trunk or remote-tracking refs is UNKNOWN".to_owned(), r.scope));
                 continue;
             };
+            if let Some(why) = remote_keep(&asked, &r.path, &r.tip).filter(|_| !head_held) {
+                rooms.push(keep(r.path, why, r.scope));
+                continue;
+            }
             let Some(reflog_held) = held(gc, root, trunk, &stdin, false) else {
                 rooms.push(keep(r.path, "reachability from the trunk or remote-tracking refs is UNKNOWN".to_owned(), r.scope));
                 continue;
@@ -2072,8 +2338,7 @@ fn plan(
                             room_common: r.room_common,
                             linked,
                             last_event: r.last_event,
-                            bound: abandon_s,
-                            key: "work.reap.abandon_days",
+                            bound: IdleBound::of(abandon_s, "work.reap.abandon_days"),
                             abandoned_tip: Some(r.tip),
                             verdict,
                             why,
@@ -2087,25 +2352,24 @@ fn plan(
                 if !admin_branch(&r.admin_dir, settings)?.starts_with("lane/") { return Some(false); }
                 on_trunk(gc, root, trunk, &r.tip)
             };
-            let (bound, key) = match r.scope {
+            let bound = match r.scope {
                 Scope::Lane => match landed_lane() {
-                    Some(true) => (settings.gc_landed_idle_s, "work.gc_landed_idle_s"),
-                    Some(false) => (settings.gc_idle_s, "work.gc_idle_s"),
+                    Some(landed) => lane_bound(landed, &r.tip, &logs, settings),
                     None => {
                         rooms.push(keep(r.path, "whether its HEAD is on the trunk is UNKNOWN".to_owned(), r.scope));
                         continue;
                     }
                 },
-                Scope::Kind => (i64::try_from(settings.reap_min_idle_h).unwrap_or(i64::MAX).saturating_mul(3_600), "work.reap.min_idle_h"),
+                Scope::Kind => IdleBound::of(i64::try_from(settings.reap_min_idle_h).unwrap_or(i64::MAX).saturating_mul(3_600), "work.reap.min_idle_h"),
             };
             match admin_idle_seconds(&r.admin_dir, now_s, r.last_event) {
                 None => rooms.push(keep(r.path, "its last move could not be read".to_owned(), r.scope)),
-                Some(secs) if secs < bound => rooms.push(keep(r.path, format!("moved {secs}s ago, inside {key} ({bound}s)"), r.scope)),
+                Some(secs) if secs < bound.secs => rooms.push(keep(r.path, bound.keep_why(secs), r.scope)),
                 Some(_) => {
                     let (verdict, why) = if r.scope == Scope::Kind && settings.reap_enabled != "on" {
-                        (Verdict::Report, format!("{}, and idle past {bound}s (work.reap.enabled=report: named, not moved)", held_words(pinned, trunk)))
+                        (Verdict::Report, format!("{}, and idle past {}s (work.reap.enabled=report: named, not moved)", held_words(pinned, trunk), bound.secs))
                     } else {
-                        (Verdict::Collect, format!("{}, and idle past {bound}s", held_words(pinned, trunk)))
+                        (Verdict::Collect, format!("{}, and idle past {}s", held_words(pinned, trunk), bound.secs))
                     };
                     status_candidates.push(StatusCandidate {
                         path: r.path,
@@ -2115,7 +2379,6 @@ fn plan(
                         linked,
                         last_event: r.last_event,
                         bound,
-                        key,
                         abandoned_tip: None,
                         verdict,
                         why,
@@ -2181,10 +2444,10 @@ fn plan(
                     }
                     match idle_seconds_fast(&c.path, &c.admin_dir, now_s, c.last_event) {
                         None => rooms.push(keep(c.path, "its last move could not be read".to_owned(), c.scope)),
-                        Some(secs) if secs < c.bound => {
+                        Some(secs) if secs < c.bound.secs => {
                             let why = match c.abandoned_tip.as_deref() {
-                                Some(tip) => abandoned_keep(pin_word(&c.why) == 2, tip, secs, c.key, c.bound),
-                                None => format!("moved {secs}s ago, inside {} ({}s)", c.key, c.bound),
+                                Some(tip) => abandoned_keep(pin_word(&c.why) == 2, tip, secs, c.bound.key, c.bound.secs),
+                                None => c.bound.keep_why(secs),
                             };
                             rooms.push(keep(c.path, why, c.scope));
                         }
@@ -2197,6 +2460,16 @@ fn plan(
 
     rooms.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Plan { rooms, judged, max_deferred, storage_checked })
+}
+
+/// Whose removal an explicit release of `room` is: its lane's own (`lane`), or a lane room cut elsewhere, which this pass
+/// admits by kind. None keeps the folder: a seat's home, a peek, or a room another lifecycle removes.
+pub(crate) fn release_kind(root: &Path, state_root: &Path, room: &Path, settings: &Settings) -> Option<&'static str> {
+    if let Some(kind) = crate::retire::kind(root, room) {
+        return (kind == "lane").then_some(kind);
+    }
+    let owners = crate::retire::lifecycles(root, state_root, &fleetd_infra::fabhome::process_env);
+    kind_admits(room, &room_admin(room)?, root, settings, &owners).ok().map(|()| crate::retire::ELSEWHERE)
 }
 
 fn kind_admits(room: &Path, admin: &Path, root: &Path, settings: &Settings, owners: &[crate::retire::Lifecycle]) -> Result<(), String> {
@@ -2216,7 +2489,7 @@ fn kind_admits(room: &Path, admin: &Path, root: &Path, settings: &Settings, owne
     if let Some(why) = seat_home(&branch, settings) {
         return Err(why);
     }
-    if settings.reap_kinds.iter().any(|k| !k.trim().is_empty() && fleetd_bones::lane_passes::fnmatch_case(k, &branch)) {
+    if settings.reap_kinds.iter().any(|k| !k.trim().is_empty() && fleetd_infra::glob::fnmatch_case(&branch, k)) {
         Ok(())
     } else {
         Err(OUT.to_owned())
@@ -2359,7 +2632,7 @@ fn verdict_for_gone_record(
     gc: &GcGit,
     use_cache: bool,
 ) -> (Verdict, String) {
-    if let Some(why) = lease_keep(room, root, grants) { return (Verdict::Keep, why.to_owned()); }
+    if let Some(why) = lease_keep(room, admin_branch(admin, settings).as_deref(), root, grants) { return (Verdict::Keep, why.to_owned()); }
     let lock = match read_lock(admin, settings) {
         Ok(l) => l.filter(|s| !s.starts_with("lease:")),
         Err(why) => return (Verdict::Keep, why.to_owned()),
@@ -2470,10 +2743,10 @@ fn verdict_for_live(room: &Path, root: &Path, gc: &GcGit, now_s: i64, trunk: Opt
         cache::evict_clean(room);
         return keep("it holds uncommitted work".to_owned());
     }
-    if let Some(why) = lease_keep(room, root, grants) { return keep(why.to_owned()); }
     let Some((admin_dir, room_common, own)) = resolve_room_gitdirs(room, gc) else {
         return keep("its last move could not be read: its HEAD reflog path did not read".to_owned());
     };
+    if let Some(why) = lease_keep(room, admin_branch(&admin_dir, settings).as_deref(), root, grants) { return keep(why.to_owned()); }
     let Some(tip) = resolve_head_oid(room, &admin_dir, &room_common, gc) else {
         return keep("it has no readable HEAD commit".to_owned());
     };
@@ -2522,8 +2795,16 @@ fn verdict_for_live(room: &Path, root: &Path, gc: &GcGit, now_s: i64, trunk: Opt
         };
         (head_held, reflog_held)
     };
-    let pinned = landed_with_private_reflog(head_held, reflog_held, own, admin_branch(&admin_dir, settings).as_deref(), &tip, &roots,
-        if head_held && !reflog_held { on_trunk(gc, root, trunk, &tip) } else { None }, &landed_lanes(settings));
+    // As in the scan: a commit neither the trunk nor a tracking ref holds asks the remote, in ONE `ls-remote` for this
+    // room. Neither a remote that named it nor one that did not read may make the room eligible.
+    if !head_held {
+        let asked = remote_asks(gc.git, &[AskRoom { path: room.to_path_buf(), admin: admin_dir.clone(), ask_from: room.to_path_buf() }], settings);
+        if let Some(why) = remote_keep(&asked, room, &tip) {
+            return keep(why);
+        }
+    }
+    let pinned = landed_with_private_reflog(head_held, reflog_held, own, &admin_dir, &tip, &roots,
+        if head_held && !reflog_held { on_trunk(gc, root, trunk, &tip) } else { None }, &land_doc(settings).lanes, settings);
     let abandon_s = abandon_bound_s(settings);
     let mut abandoned = false;
     let mut private = false;
@@ -2548,41 +2829,95 @@ fn verdict_for_live(room: &Path, root: &Path, gc: &GcGit, now_s: i64, trunk: Opt
     }
     let linked = linked_admin(&admin_dir, common);
     if abandoned {
+        // As in the scan: a foreign store's room waits the whole window, since retire cannot pin for it.
+        let (window, key) = abandon_window(head_held && same_store && made_here(&admin_dir, &tip, settings), abandon_s, settings);
         return match idle_seconds_fast(room, &admin_dir, now_s, last_event) {
             None => keep("its last move could not be read".to_owned()),
-            Some(secs) if secs < abandon_s => keep(abandoned_keep(private, &tip, secs, "work.reap.abandon_days", abandon_s)),
+            Some(secs) if secs < window => keep(abandoned_keep(private, &tip, secs, key, window)),
             Some(secs) if settings.reap_enabled != "on" => (Verdict::Report, abandoned_why(private, secs, true), linked),
             Some(secs) => (Verdict::Collect, abandoned_why(private, secs, false), linked),
         };
     }
-    let landed_lane = || -> Option<bool> {
-        if !admin_branch(&admin_dir, settings)?.starts_with("lane/") { return Some(false); }
+    let landed = || -> Option<bool> {
         if fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(root, trunk).as_deref() == Some(tip.as_str()) {
             return Some(true);
         }
         on_trunk(gc, root, trunk, &tip)
     };
-    let (bound, key) = match scope {
-        Scope::Lane => match landed_lane() {
-            Some(true) => (settings.gc_landed_idle_s, "work.gc_landed_idle_s"),
-            Some(false) => (settings.gc_idle_s, "work.gc_idle_s"),
+    let bound = match scope {
+        Scope::Lane => match landed() {
+            Some(landed) => lane_bound(landed, &tip, &land_doc(settings), settings),
             None => return keep("whether its HEAD is on the trunk is UNKNOWN".to_owned()),
         },
-        Scope::Kind => (i64::try_from(settings.reap_min_idle_h).unwrap_or(i64::MAX).saturating_mul(3_600), "work.reap.min_idle_h"),
+        Scope::Kind => kind_bound(root, room, settings),
     };
     match idle_seconds_fast(room, &admin_dir, now_s, last_event) {
         None => keep("its last move could not be read".to_owned()),
-        Some(secs) if secs < bound => keep(format!("moved {secs}s ago, inside {key} ({bound}s)")),
+        Some(secs) if secs < bound.secs => keep(bound.keep_why(secs)),
         Some(_) if scope == Scope::Kind && settings.reap_enabled != "on" => {
-            (Verdict::Report, format!("{}, and idle past {bound}s (work.reap.enabled=report: named, not moved)", held_words(pinned, trunk)), linked)
+            (Verdict::Report, format!("{}, and idle past {}s (work.reap.enabled=report: named, not moved)", held_words(pinned, trunk), bound.secs), linked)
         }
-        Some(_) => (Verdict::Collect, format!("{}, and idle past {bound}s", held_words(pinned, trunk)), linked),
+        Some(_) => (Verdict::Collect, format!("{}, and idle past {}s", held_words(pinned, trunk), bound.secs), linked),
     }
 }
 
 fn on_trunk(gc: &GcGit, root: &Path, trunk: &str, tip: &str) -> Option<bool> {
     let ran = gc.call(root, &["rev-list", "--count", "--max-count=1", tip, "--not", trunk], None);
     match (ran.ok() && ran.err.is_empty(), ran.out.as_str()) { (true, "0\n") => Some(true), (true, "1\n") => Some(false), _ => None }
+}
+
+/// One room to ask the remote about: its path, the admin dir whose HEAD names its branch, and the directory to ask
+/// FROM (the room itself for a foreign store's room, this repository's root for its own).
+struct AskRoom {
+    path: PathBuf,
+    admin: PathBuf,
+    ask_from: PathBuf,
+}
+
+/// The keep of a room whose HEAD neither the trunk nor a remote-tracking ref holds, by its remote's own answer: `None`
+/// when the answer leaves the room to the reaper's own reading. Its callers ask it of no other room: a landed room that
+/// was also pushed would never go again. Only `Yes` at exactly this commit keeps a room; a remote that did not read keeps its room
+/// UNKNOWN and is never rendered as either answer, and one it names nothing of says nothing either way.
+fn remote_keep(asked: &BTreeMap<PathBuf, Asked>, path: &Path, tip: &str) -> Option<String> {
+    match asked.get(path) {
+        Some(a) if matches!(a.state, OnRemote::Unknown) => {
+            Some("whether its branch is on a remote is UNKNOWN: git ls-remote did not read".to_owned())
+        }
+        Some(a) if matches!(a.state, OnRemote::Yes) && a.oid.as_deref() == Some(tip) => {
+            Some("its branch is already on the remote (git ls-remote named it at this commit), so nothing here is alone".to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Every room's branch asked of its own remote, in `BTreeMap<room path, answer>` (`work::on_remote`). A room whose
+/// branch does not read, a detached HEAD, or a store with no remote gets NO entry: an absent answer is UNKNOWN.
+///
+/// ONE `ls-remote` per directory asked from: every branch of every room asked from a directory is a refspec of that
+/// directory's one call, so judging many rooms never becomes a loop of remote calls. The remote is named the way
+/// `fab work release` names it: `origin` when it exists, else the first remote the store names.
+fn remote_asks(git: &Git, rooms: &[AskRoom], settings: &Settings) -> BTreeMap<PathBuf, Asked> {
+    let mut out = BTreeMap::new();
+    let mut stores: BTreeMap<&Path, Vec<&AskRoom>> = BTreeMap::new();
+    for r in rooms {
+        stores.entry(r.ask_from.as_path()).or_default().push(r);
+    }
+    for (dir, rooms) in stores {
+        let names = git.run(dir, &["remote"]);
+        let remote = names.out.lines().find(|r| *r == "origin").or(names.out.lines().next()).filter(|_| names.ok()).map(str::to_owned);
+        let Some(remote) = remote else { continue };
+        let branches: Vec<String> = rooms.iter().filter_map(|r| admin_branch(&r.admin, settings)).collect();
+        let asked: Vec<&str> = branches.iter().map(String::as_str).collect();
+        let answers = on_remote(git, dir, &remote, &asked);
+        for r in rooms {
+            if let Some(branch) = admin_branch(&r.admin, settings) {
+                if let Some(a) = answers.get(&branch) {
+                    out.insert(r.path.clone(), a.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Whether `trunk` + remote-tracking refs (and local branches when `branches` is true) hold every commit in `roots`.
@@ -2621,6 +2956,22 @@ fn read_head_reflog(admin_dir: &Path, tip: Option<&str>, settings: &Settings) ->
     let logs = admin_dir.join("logs");
     if !logs.symlink_metadata().map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |m| m.is_dir()) { return Err("its HEAD reflog directory is unreadable"); }
     let mut roots: BTreeSet<String> = tip.into_iter().map(str::to_owned).collect();
+    for (t, file) in tip.into_iter().flat_map(|t| crate::retire::ADMIN_COMMITS.map(|file| (t, file))) {
+        match crate::retire::read_small(&admin_dir.join(file), settings.retire.output_bytes, true) {
+            Ok(raw) => {
+                let named = std::str::from_utf8(&raw).map_err(|_| "its REBASE_HEAD or CLAUDE_BASE has unreadable bytes")?.trim();
+                if !named.is_empty() {
+                    if !is_oid(named) || named.len() != t.len() {
+                        return Err("its REBASE_HEAD or CLAUDE_BASE has a malformed commit id");
+                    }
+                    roots.insert(named.to_owned());
+                }
+            }
+            // fail-open-allow: FAIL-CLOSED: only an absent file adds no root; any unreadable/oversized file keeps.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err("its REBASE_HEAD or CLAUDE_BASE is unreadable or exceeds the byte bound"),
+        }
+    }
     let bytes = match crate::retire::read_small(&logs.join("HEAD"), settings.retire.output_bytes, true) {
         Ok(bytes) => bytes,
         // fail-open-allow: FAIL-CLOSED: only an absent file on the files backend means no HEAD reflog; all other errors keep.
@@ -3674,200 +4025,36 @@ mod hardening_w3_tests {
     }
 
     #[test]
-    fn workgc_survives_branch_config_and_packed_refs_churn_hourly_and_shallow_skips_status() {
-        use std::fs::{File, FileTimes};
-        use std::process::Command;
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-        const WORKTREE_COUNT: usize = 12;
-        const HOURLY_PASS_S: i64 = 3_600;
-        const TEST_DAY_S: i64 = 86_400;
-        const TEST_AGE_DAYS: i64 = 3;
-
-        let _guard = cache::lock_cache_for_test();
-        let dir = std::env::temp_dir().join(format!(
-            "workgc-part13i-churn-{}",
-            std::process::id()
-        ));
+    fn unbound_existing_land_record_fails_closed_in_lane_bound() {
+        let dir = std::env::temp_dir().join(format!("workgc-unbound-land-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let repo = dir.join("repo");
-        let lane_root = dir.join("repo-wt");
-        let state_root = dir.join("state");
-        let trash = dir.join("trash");
-        fs::create_dir_all(&repo).unwrap();
-        fs::create_dir_all(&lane_root).unwrap();
-        fs::create_dir_all(&state_root).unwrap();
-        fs::create_dir_all(&trash).unwrap();
-        let dir = fs::canonicalize(&dir).unwrap();
-        let repo = dir.join("repo");
-        let lane_root = dir.join("repo-wt");
-        let state_root = dir.join("state");
-        let trash = dir.join("trash");
+        let existing = dir.join("land-present");
+        fs::create_dir_all(&existing).unwrap();
+        let mut settings = Settings::load(&dir).expect("defaults");
+        (settings.gc_landed_idle_s, settings.gc_idle_s, settings.reap_min_idle_h) = (3_600, 3 * 86_400, 6);
+        let tip = "a".repeat(40);
 
-        let git = |cwd: &Path, args: &[&str]| -> String {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
-                .output()
-                .expect("git runs");
-            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        settings.gc_land_record = dir.join("land-absent").display().to_string();
+        let absent_doc = land_doc_with(None, &settings);
+        assert!(!absent_doc.unreadable, "nonexistent land folder stays empty readable doc");
+        let landed_b = lane_bound(true, &tip, &absent_doc, &settings);
+        assert_eq!(landed_b, IdleBound::of(3_600, "work.gc_landed_idle_s"));
+        assert!(!landed_b.keep_why(100).contains("the landing record does not read"));
+
+        settings.gc_land_record = existing.display().to_string();
+        let unbound_doc = land_doc_with(None, &settings);
+        assert!(unbound_doc.unreadable, "existing land folder with unbound reader must fail closed");
+        let expected = IdleBound {
+            secs: 3 * 86_400,
+            key: "work.gc_idle_s",
+            note: Some("the landing record does not read"),
         };
-        let age = |room: &Path, at: i64| {
-            let p = PathBuf::from(git(room, &["rev-parse", "--git-path", "logs/HEAD"]));
-            let log = if p.is_absolute() { p } else { room.join(p) };
-            if let Ok(bytes) = fs::read(&log) {
-                let mut out = String::new();
-                for line in String::from_utf8_lossy(&bytes).lines() {
-                    let (h, m) = match line.split_once('\t') { Some((h, m)) => (h, Some(m)), None => (line, None) };
-                    let parts: Vec<&str> = h.rsplitn(3, ' ').collect();
-                    if parts.len() == 3 { out.push_str(&format!("{} {} {}", parts[2], at, parts[0])); } else { out.push_str(h); }
-                    if let Some(m) = m { out.push('\t'); out.push_str(m); }
-                    out.push('\n');
-                }
-                let _ = fs::write(&log, out);
-            }
-            let times = FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(at as u64));
-            let _ = File::open(room).and_then(|f| f.set_times(times));
-            for n in ["HEAD", "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "locked", "index", "logs/HEAD"] {
-                let q = PathBuf::from(git(room, &["rev-parse", "--git-path", n]));
-                let path = if q.is_absolute() { q } else { room.join(q) };
-                if path.exists() { let _ = File::open(&path).and_then(|f| f.set_times(times)); }
-            }
-        };
+        assert_eq!(lane_bound(true, &tip, &unbound_doc, &settings), expected);
+        assert_eq!(lane_bound(false, &tip, &unbound_doc, &settings), expected);
+        let why = expected.keep_why(14_400);
+        assert!(why.contains("inside work.gc_idle_s"), "{why}");
+        assert!(why.contains("the landing record does not read"), "{why}");
 
-        git(&repo, &["init", "-q", "-b", "main"]);
-        fs::write(repo.join("base.txt"), "base\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-qm", "base"]);
-        // A branch whose name contains "includes" must not defeat config_fast_checks.
-        git(&repo, &["config", "branch.lane/docs-includes-test.remote", "origin"]);
-
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-        let aged = now - TEST_AGE_DAYS * TEST_DAY_S;
-        let mut wts = Vec::new();
-        for i in 0..WORKTREE_COUNT {
-            let wt = lane_root.join(format!("wt-{i:02}"));
-            let br = format!("lane/wt-{i:02}");
-            git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", &br]);
-            if i % 2 == 0 {
-                fs::write(wt.join("dirty.txt"), format!("dirty-{i}\n")).unwrap();
-            }
-            age(&wt, aged);
-            wts.push(wt);
-        }
-        // Pack all refs so every worktree's HEAD resolves through packed-refs (like live hub repos).
-        git(&repo, &["pack-refs", "--all"]);
-
-        fs::write(
-            state_root.join("settings.json"),
-            json!({
-                "work.gc_trash_dir": trash.to_string_lossy(),
-                "work.gc_per_pass": 64,
-                "work.gc_landed_idle_s": 60,
-                "work.gc_idle_s": 60,
-                "work.reap.abandon_days": 3,
-                "trash.mount_dir": "",
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let settings = Settings::load(&state_root).unwrap();
-
-        // 1. Cold pass populates cache across all 12 dirty+clean packed-ref worktrees.
-        cache::evict_root_for_test(&dir);
-        let p1 = pass_at(&state_root, &repo, &settings, false, now).unwrap();
-        let cold_git = p1["git_calls"].as_u64().unwrap();
-        assert!(cold_git >= WORKTREE_COUNT as u64, "cold pass must run git status per worktree: {p1}");
-        assert_eq!(p1["kept"]["dirty"], WORKTREE_COUNT / 2);
-        assert_eq!(p1["would"].as_array().map(Vec::len), Some(WORKTREE_COUNT / 2));
-
-        // 2. Simulate 1 hour of hub churn: add unrelated [branch "..."] config entries + unrelated
-        // tag packed into packed-refs, then run the next hourly scheduled pass (+3600s).
-        for j in 0..5 {
-            git(&repo, &["config", &format!("branch.lane/churn-{j}.remote"), "origin"]);
-        }
-        git(&repo, &["tag", "unrelated-pack-bump"]);
-        git(&repo, &["pack-refs"]);
-
-        let p2 = pass_at(&state_root, &repo, &settings, false, now + HOURLY_PASS_S).unwrap();
-        let warm_git = p2["git_calls"].as_u64().unwrap();
-        assert_eq!(p2["kept"]["dirty"], WORKTREE_COUNT / 2, "parity on dirty kept: {p2}");
-        assert_eq!(p2["would"].as_array().map(Vec::len), Some(WORKTREE_COUNT / 2), "parity on clean would: {p2}");
-        assert!(
-            warm_git == 0 || cold_git >= warm_git * 10,
-            "hourly pass after unrelated branch-config + packed-refs churn must cut git calls >10x: cold={cold_git} warm={warm_git} ({p2})"
-        );
-
-        // 3. Real [core] config mutation must invalidate immediately.
-        git(&repo, &["config", "core.autocrlf", "true"]);
-        let p3 = pass_at(&state_root, &repo, &settings, false, now + HOURLY_PASS_S + 10).unwrap();
-        assert!(
-            p3["git_calls"].as_u64().unwrap() >= WORKTREE_COUNT as u64,
-            "real [core] config edit must invalidate status cache: {p3}"
-        );
-        git(&repo, &["config", "--unset", "core.autocrlf"]);
-
-        // 4. Moving one packed worktree's branch OID in packed-refs invalidates that worktree
-        // immediately while leaving sibling packed worktrees warm.
-        let wt0_tip = git(&repo, &["rev-parse", "HEAD"]);
-        let new_commit = git(&repo, &["commit-tree", &format!("{wt0_tip}^{{tree}}"), "-p", &wt0_tip, "-m", "advance"]);
-        let p4_warm = pass_at(&state_root, &repo, &settings, false, now + HOURLY_PASS_S + 20).unwrap();
-        assert_eq!(p4_warm["kept"]["dirty"], WORKTREE_COUNT / 2);
-        let (admin0, common0) = fleetd_infra::revlist_cache::gitdirs_no_spawn(&wts[0]).unwrap();
-        let (admin2, common2) = fleetd_infra::revlist_cache::gitdirs_no_spawn(&wts[2]).unwrap();
-        assert!(cache::is_dirty_cached(&wts[0], &admin0, &common0, settings.board.kept_bytes));
-        assert!(cache::is_dirty_cached(&wts[2], &admin2, &common2, settings.board.kept_bytes));
-        git(&repo, &["update-ref", "refs/heads/lane/wt-00", &new_commit]);
-        git(&repo, &["pack-refs", "--all"]);
-        assert!(
-            !cache::is_dirty_cached(&wts[0], &admin0, &common0, settings.board.kept_bytes),
-            "moving wt-00's packed ref OID must invalidate wt-00 immediately"
-        );
-        assert!(
-            cache::is_dirty_cached(&wts[2], &admin2, &common2, settings.board.kept_bytes),
-            "sibling packed worktree wt-02 must stay warm across wt-00 packed-ref move"
-        );
-        // Remove dirty.txt from wt-00 too and confirm the next pass immediately sees it is no longer dirty.
-        fs::remove_file(wts[0].join("dirty.txt")).unwrap();
-        let p5 = pass_at(&state_root, &repo, &settings, false, now + HOURLY_PASS_S + 30).unwrap();
-        assert_eq!(p5["kept"]["dirty"], WORKTREE_COUNT / 2 - 1, "cleaned wt-00 must no longer report dirty: {p5}");
-
-        // 5. Shallow repository skips live `git status` for all clean candidates with exact Keep parity.
-        let shallow_dir = dir.join("shallow-repo");
-        let shallow_wt_root = dir.join("shallow-repo-wt");
-        fs::create_dir_all(&shallow_dir).unwrap();
-        fs::create_dir_all(&shallow_wt_root).unwrap();
-        git(&shallow_dir, &["init", "-q", "-b", "main"]);
-        fs::write(shallow_dir.join("a.txt"), "a\n").unwrap();
-        git(&shallow_dir, &["add", "."]);
-        git(&shallow_dir, &["commit", "-qm", "base"]);
-        let shallow_tip = git(&shallow_dir, &["rev-parse", "HEAD"]);
-        fs::write(shallow_dir.join(".git/shallow"), format!("{shallow_tip}\n")).unwrap();
-        for i in 0..WORKTREE_COUNT {
-            let wt = shallow_wt_root.join(format!("sw-{i:02}"));
-            git(&shallow_dir, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", &format!("lane/sw-{i:02}")]);
-            age(&wt, aged);
-        }
-        cache::evict_root_for_test(&shallow_dir);
-        let ps = pass_at(&state_root, &shallow_dir, &settings, false, now).unwrap();
-        assert_eq!(ps["would"].as_array().map(Vec::len), Some(0), "shallow repo must collect nothing: {ps}");
-        assert!(
-            ps["git_calls"].as_u64().unwrap() < WORKTREE_COUNT as u64 / 2,
-            "shallow repo must skip per-worktree git status calls: {ps}"
-        );
-        assert!(
-            ps["lines"].as_array().unwrap().iter().filter(|l| l.as_str().is_some_and(|s| s.contains("its repository is shallow"))).count() == WORKTREE_COUNT,
-            "all {WORKTREE_COUNT} clean rooms in shallow repo must report shallow Keep reason: {ps}"
-        );
-
-        cache::evict_root_for_test(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
 }

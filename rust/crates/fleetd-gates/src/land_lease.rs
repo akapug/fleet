@@ -21,10 +21,7 @@ pub const USAGE: &str = "usage: fleet land lease pass SEAT [--fix TEXT] [--becau
 
 const FIELDS: &[&str] = &["seat", "fix", "granted_by", "expires"];
 const SKIPS_FIELD: &str = "skips";
-const SKIPS: &[&str] = &[
-    "FAB_HOSTPATH_SKIP", "FAB_SECRET_SKIP", "FAB_CONFLICT_MARKER_SKIP",
-    "FAB_NEVER_TRACK_SKIP", "FAB_IDENTITY_SKIP", "FLEET_REVERT_TREE_OVERRIDE",
-];
+const SKIPS: &[&str] = &fleetd_store::settings::rungs::LEASE_SKIPS;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Lease {
@@ -52,7 +49,7 @@ fn unchanged_line(subject: &str, state: &str) -> String {
     format!("{subject}: already {state}: nothing was written and nobody was told")
 }
 
-fn now_epoch() -> f64 { UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64) }
+use fleetd_infra::time::now_epoch;
 
 fn seat_name_ok(s: &str) -> bool {
     (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -239,7 +236,8 @@ pub(crate) fn serve(args: &[String], fleet_home: &Path, fab_home: &Path, seat: &
                 return CliAnswer::out(0, vec![unchanged_line(&format!("{HEAD} release"), "clear: no seat holds the BNW lease")]);
             }
             if let Some(why) = released(&old_str, seat, now) { return refused(why); }
-            let opts = RevertOpts { because: &because, ..RevertOpts::default() };
+            // A release ends the lease outright: what a live timer covered may carry skips=, which only identity.add grants again.
+            let opts = RevertOpts { because: &because, drop_dose: true, ..RevertOpts::default() };
             product.revert_keys(Some(&[KEY.to_owned()]), false, seat, &opts, &allow)
         }
     };

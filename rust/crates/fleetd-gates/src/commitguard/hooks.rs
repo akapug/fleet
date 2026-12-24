@@ -4,12 +4,10 @@
 
 use std::fmt::Write as _;
 
-/// The marker a native (fleetd) guard carries in its first eight lines.
-pub const MARK: &str = "# native leak guard v2 (fleetd)";
+/// The markers the follower and the gc read too: a native guard carries its profile's in its first eight lines.
+pub use fleetd_infra::guardhooks::{DOORS, MARK, RAIL_MARK};
 pub const MANAGED: &str = "# fab work managed hook:";
 pub const DIGEST: &str = "# native guard body-sha256: ";
-/// The doors the leak profile writes: the four the verifier reads, and post-commit.
-pub const DOORS: [&str; 5] = ["pre-commit", "pre-merge-commit", "commit-msg", "pre-push", "post-commit"];
 
 /// What a render bakes in.
 pub struct Subs {
@@ -59,10 +57,25 @@ fab_refusal_counted() {
   if [ "$fab_rc" != "0" ] && [ -n "$fab_rung" ] && [ -x "$native_fleet" ]; then
     if [ -n "$fab_err" ]; then
       fab_why=$(sed -n 's/.*REFUSED: //p' "$fab_err" | head -1)
+      # A check that rides another rung's call is counted under its own name, the one its refusal says.
+      fab_who=$(sed -n '/REFUSED: /{s/^\[fab \([a-z-]*\)\] REFUSED: .*/\1/p;q;}' "$fab_err")
+      case "$fab_rung/$fab_who" in
+        lease-fence/lane-base|lease-fence/authorship|shared-history/public-trailers) fab_rung=$fab_who;;
+      esac
       fab_note="$(git rev-parse --absolute-git-dir 2>/dev/null)/FAB_REFUSAL_WHY"
       [ -n "$fab_why" ] && printf '%s\t%s\n' "$fab_rung" "$fab_why" >"$fab_note" 2>/dev/null
+      # The checks a checks-binary refusal named (`failed checks: a b`, task/24253), dot-joined as facts.checks
+      # wants; a checker that predates the line still names each check on its `remedy <name>:` lines.
+      fab_check_names=$(sed -n 's/^failed checks: //p' "$fab_err" | head -1 | tr ' ' '.')
+      if [ -z "$fab_check_names" ]; then
+        fab_check_names=$(sed -n 's/^remedy \([^: ]*\):.*/\1/p' "$fab_err" | sort -u | paste -sd. -)
+      fi
     fi
-    fab_stop=$(timeout 5 "$native_fleet" friction record "$fab_rung" --reason @REASON@ 2>/dev/null | sed -n '/RETRY STOP:/p')
+    if [ -n "${fab_check_names:-}" ]; then
+      fab_stop=$(timeout 5 "$native_fleet" friction record "$fab_rung" --reason @REASON@ --checks "$fab_check_names" 2>/dev/null | sed -n '/RETRY STOP:/p')
+    else
+      fab_stop=$(timeout 5 "$native_fleet" friction record "$fab_rung" --reason @REASON@ 2>/dev/null | sed -n '/RETRY STOP:/p')
+    fi
     if [ -n "$fab_stop" ]; then
       printf '%s\n' "$fab_stop" >&2
     fi
@@ -116,15 +129,9 @@ const CARRY: &str = r#"fab_rung=extraction-carry
 fab_rung=
 "#;
 
-const PRE_COMMIT_RUNGS: &str = r#"[ "$FAB_CONFLICT_MARKER_SKIP" = "1" ] && fab_skip_leased FAB_CONFLICT_MARKER_SKIP conflict-marker
-if [ "$FAB_CONFLICT_MARKER_SKIP" != "1" ]; then
-  fab_rung=conflict-marker
-  "$native_fleetd" commit-guard conflict-marker --staged || exit $?
-  fab_rung=
-fi
-# The private-name change rung: the export's own names over the lines this commit adds, refused here rather
-# than at the land door. A run past its timeout is UNKNOWN (124), never a pass and never a wait: the commit goes on and the
-# land judges it, exactly as before this rung.
+const CHANGE_RUNG: &str = r#"# The private-name change rung: a merge's staged lines are the commit's, so the same arm (--change) and the same reader
+# run at every door. change_refuse leaves out the lines the published trunk already holds (git::trunk_credit), so a merge
+# that only brings main's lines is clean, and a private name a branch main does not contain still refuses.
 if [ "${FAB_PRIVATE_NAME_CHANGE:-}" = "0" ]; then
   :
 elif [ "$FAB_PRIVATE_NAME_CHANGE_SKIP" = "1" ] && fab_skip_leased FAB_PRIVATE_NAME_CHANGE_SKIP private-name; then
@@ -145,20 +152,38 @@ else
   fab_rung=
   case "$fab_change_rc" in
     0) ;;
-    1) exit 1;;
-    *) echo "[fab private-name] CANNOT TELL (exit $fab_change_rc): the change scan did not judge this commit, so it is not a pass; the commit goes on and the land door judges it (FAB_PRIVATE_NAME_CHANGE_PASS=<word> only if you know it is clean)" >&2;;
+    @CHANGE_REFUSAL@;;
+    *) echo "[fab private-name] CANNOT TELL (exit $fab_change_rc): the change scan did not judge this commit, so it is not a pass; the commit goes on, judged later only where the project has a land door (FAB_PRIVATE_NAME_CHANGE_PASS=<word> only if you know it is clean)" >&2;;
   esac
 fi
-[ "$FAB_SECRET_SKIP" = "1" ] && fab_skip_leased FAB_SECRET_SKIP secret
+"#;
+
+/// [`CHANGE_RUNG`], with the refusal this door's own says. The bound is baked by [`with_change_timeout`].
+fn change_rung(refusal: &str) -> String {
+    CHANGE_RUNG.replace("@CHANGE_REFUSAL@", refusal)
+}
+
+const PRE_COMMIT_HEAD: &str = r#"[ "$FAB_CONFLICT_MARKER_SKIP" = "1" ] && fab_skip_leased FAB_CONFLICT_MARKER_SKIP conflict-marker
+if [ "$FAB_CONFLICT_MARKER_SKIP" != "1" ]; then
+  fab_rung=conflict-marker
+  "$native_fleetd" commit-guard conflict-marker --staged || exit $?
+  fab_rung=
+fi
+"#;
+
+const PRE_COMMIT_TAIL: &str = r#"[ "$FAB_SECRET_SKIP" = "1" ] && fab_skip_leased FAB_SECRET_SKIP secret
 if [ "$FAB_SECRET_SKIP" != "1" ]; then
   fab_rung=secret
   "$native_fleetd" commit-guard secret --staged --patterns "$secret_patterns" --admit-file "$secret_admit" || exit $?
   fab_rung=
 fi
 # The edit-checks rung: the registry's edit-local checks (the same set the edit-time hook runs: checks --files with no --only)
-# over every rust/, go/ and scripts/ file this commit stages or this lane already changed against the land base, so a red an
-# earlier commit carried refuses here and not 20 minutes later at the land preflight. A checker past its timeout, one that
-# cannot run, or a repository without the checks settings is UNKNOWN: said aloud, never a pass and never a wait, and the
+# over every rust/, go/, scripts/ and checks/ file and the divergence ledger this commit stages, never the lane's earlier ones: with
+# those the cost of a commit grew with the branch until the hub stopped it. A merge stages every file its other parents bring; its own
+# are those that differ from every parent, and from the published trunk as last fetched: a file staged as main holds it passed there.
+# The land preflight runs checks/run over the whole tree.
+# A checker past its timeout, one that
+# cannot run, or a repository without the checks settings is NOT JUDGED: said aloud, never a pass and never a wait, and the
 # land door judges the commit.
 if [ "$FAB_EDIT_CHECKS_SKIP" = "1" ] && fab_skip_leased FAB_EDIT_CHECKS_SKIP edit-checks; then
   :
@@ -166,9 +191,16 @@ else
   fab_top=$(git rev-parse --show-toplevel 2>/dev/null)
   fab_checks=$(dirname "$native_fleetd")/checks
   if [ -n "$fab_top" ] && [ -f "$fab_top/checks/settings.json" ]; then
-    fab_base=$(git merge-base HEAD origin/main 2>/dev/null)
-    fab_list=$({ git -c core.quotepath=off diff --cached --name-only --diff-filter=ACMR -- rust go scripts
-      [ -z "$fab_base" ] || git -c core.quotepath=off diff --name-only --diff-filter=ACMR "$fab_base" HEAD -- rust go scripts; } 2>/dev/null | sort -u)
+    fab_list=$(git -c core.quotepath=off diff --cached --name-only --diff-filter=ACMR -- rust go scripts checks ledger/divergences.jsonl 2>/dev/null)
+    if [ -n "$fab_list" ]; then
+      fab_held=$(cat "$(git rev-parse --git-path MERGE_HEAD 2>/dev/null)" 2>/dev/null
+        git rev-parse --verify --quiet 'refs/remotes/origin/HEAD^{commit}' || git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}')
+      for fab_parent in $fab_held; do
+        # One that cannot be compared takes nothing off the list.
+        fab_differs=$(git -c core.quotepath=off diff --cached --name-only --no-renames "$fab_parent" -- 2>/dev/null) || continue
+        fab_list=$(printf '%s\n%s\n' "$fab_list" "$fab_differs" | LC_ALL=C sort | uniq -d)
+      done
+    fi
     set --
     while IFS= read -r fab_file; do
       [ -n "$fab_file" ] && [ -f "$fab_top/$fab_file" ] && set -- "$@" "$fab_top/$fab_file"
@@ -191,7 +223,7 @@ FAB_EDIT_FILES
           if [ -n "$fab_edit_remedy" ]; then
             printf '[fab edit-checks] REFUSED: stage the fix and retry -- %s\n' "$fab_edit_remedy" >&2
           else
-            echo "[fab edit-checks] REFUSED: a line this lane adds fails a check the land preflight runs; stage the fix for each line below and retry" >&2
+            echo "[fab edit-checks] REFUSED: a line in a staged file fails a check the land preflight runs; stage the fix for each line below and retry" >&2
           fi
           printf '%s\n' "$fab_edit_out" >&2
           exit 1;;
@@ -199,7 +231,7 @@ FAB_EDIT_FILES
           fab_rung=
           [ "$fab_edit_rc" != 124 ] || fab_edit_out="timed out after @EDIT_TIMEOUT@s${fab_edit_out:+: $fab_edit_out}"
           [ -n "$fab_edit_out" ] || fab_edit_out="no output"
-          echo "[fab edit-checks] UNKNOWN (exit $fab_edit_rc): $fab_edit_out; not a pass; the land door judges it" >&2;;
+          echo "[fab edit-checks] NOT JUDGED: UNKNOWN (exit $fab_edit_rc): $fab_edit_out; not a pass; the land door judges it" >&2;;
       esac
     fi
   fi
@@ -220,14 +252,15 @@ const MERGE_REFUSED: &str = r#"fab_merge_refused() {
 }
 "#;
 
-const MERGE_RUNGS: &str = r#"[ "$FAB_CONFLICT_MARKER_SKIP" = "1" ] && fab_skip_leased FAB_CONFLICT_MARKER_SKIP conflict-marker
+const MERGE_HEAD: &str = r#"[ "$FAB_CONFLICT_MARKER_SKIP" = "1" ] && fab_skip_leased FAB_CONFLICT_MARKER_SKIP conflict-marker
 if [ "$FAB_CONFLICT_MARKER_SKIP" != "1" ]; then
   fab_rung=conflict-marker
   "$native_fleetd" commit-guard conflict-marker --staged || fab_merge_refused $?
   fab_rung=
 fi
-# The private-name change rung, as in PRE_COMMIT_RUNGS: a merge's staged lines are the commit's.
-if [ "$FAB_NEVER_TRACK_SKIP" = "1" ] && fab_skip_leased FAB_NEVER_TRACK_SKIP never-track; then
+"#;
+
+const MERGE_TAIL: &str = r#"if [ "$FAB_NEVER_TRACK_SKIP" = "1" ] && fab_skip_leased FAB_NEVER_TRACK_SKIP never-track; then
   exit 0
 fi
 fab_rung=never-track
@@ -235,6 +268,79 @@ FAB_NEVER_TRACK_DOOR=merge "$native_fleetd" commit-guard never-track --staged ||
 exit 0
 "#;
 
+/// The leak profile's merge door: conflict-marker, the private-name change rung (its refusal is the merge's own), never-track.
+fn merge_rungs() -> String {
+    format!("{MERGE_HEAD}{}{MERGE_TAIL}", change_rung("1) fab_merge_refused 1"))
+}
+
+/// The push looks back over what the commit hook judged, or was skipped or killed over: a key or a private name
+/// that any outgoing commit adds (checks --pushed, pushed.go, which finds the range). Once a ref, not once a
+/// commit. What was found decides first: a key, an address, a person's name, an unmarked one or any code nobody
+/// listed is refused, whoever reads the remote. In a project without settings names marked as projects and this
+/// host's own paths alone have an exit of their own, and are let through where the host-path rung's own answer
+/// (hostpath.rs --readers) is a proven private remote: a path is named, and names are the one closing line, however
+/// many commits add them. It is asked after such a finding, so a clean push asks nobody. No path of this host, no
+/// address and no remote in what the hook says: it is pasted into rooms.
+const PUSH_CHECKS: &str = r#"fab_push_checks() {
+  fab_out_rc=127
+  fab_out=
+  if [ -x "$fab_checks" ]; then
+    fab_out=$(timeout @EDIT_TIMEOUT@ "$fab_checks" --pushed --root "$fab_top" --remote "$1" --url "$fab_url" --tip "$2" --old "$3" 2>&1)
+    fab_out_rc=$?
+  fi
+  fab_way="push again; fleet owns it. A leased FAB_EDIT_CHECKS_SKIP=1 passes this rung"
+  case "$fab_out_rc" in
+    0|1) ;;
+    3)
+      # Found, and only words marked as projects or this host's own paths, in a project held to fleet's defaults (checks/pushed.go notedKinds).
+      [ -n "$fab_readers" ] || fab_readers=$("$native_fleetd" commit-guard hostpath --readers "$1" "$fab_url" 2>&1)
+      if [ "$fab_readers" = PRIVATE ]; then
+        printf '%s\n' "$fab_out" | sed '/^failed checks: /d; /^[0-9a-f]*: EXPORT_PRIVATE_NAMES: /d; s/^/[fab push-checks] /' >&2
+        echo "[fab push-checks] named, not refused: the remote is private, and nothing was found but words marked as projects or this host's own paths" >&2
+        return 0
+      fi
+      fab_out="$fab_out
+who can read the remote: ${fab_readers:-UNKNOWN}; only on a proven private one are words marked as projects and this host's own paths not refused"
+      fab_out_rc=1;;
+    124) fab_out="${fab_out:+$fab_out
+}not checked: the scan ran past @EDIT_TIMEOUT@ s";;
+    126|127)
+      # What the shell says of a program that does not start holds its path.
+      echo "[fab push-checks] REFUSED (exit $fab_out_rc): nobody looked for private names, addresses or keys in what you push, since the scan program is missing or does not start (checks, beside the guard program this hook names); install the hooks again in this folder (fab work install-guard --apply), then $fab_way" >&2
+      exit 1;;
+  esac
+  [ -z "$fab_out" ] || printf '[fab push-checks] %s\n' "$fab_out" >&2
+  [ "$fab_out_rc" != 0 ] || return 0
+  if [ "$fab_out_rc" = 1 ]; then
+    echo "[fab push-checks] REFUSED (exit 1): an outgoing commit adds what is named above, so rewrite that commit (a later removal still sends it). A leased FAB_EDIT_CHECKS_SKIP=1 passes this rung" >&2
+  else
+    echo "[fab push-checks] REFUSED (exit $fab_out_rc): the scan could not judge what you push, for the reason above, so it is not known to be clean; cure that, then $fab_way" >&2
+  fi
+  exit 1
+}
+# A repository without a work tree is read at its git folder.
+fab_top=$(git rev-parse --show-toplevel 2>/dev/null || git rev-parse --absolute-git-dir 2>/dev/null)
+fab_checks=$(dirname "$native_fleetd")/checks
+if [ ! -e "$fab_checks" ] && [ ! -L "$fab_checks" ] && grep -qF '"no_checks_program":true' "$(dirname "$native_fleetd")/../artifact-manifest.json" 2>/dev/null; then
+  # The build's own word (scripts/stage-fleetd): this package never had the program. One that lost it has no such word and refuses below.
+  echo "[fab push-checks] NOT CHECKED: this package has no scan program, so nobody looked for keys, addresses or private names in what you push: look yourself before others can read it. The push goes on to the other push guards; of the text you push they read only for home-folder paths" >&2
+elif [ "$FAB_EDIT_CHECKS_SKIP" = "1" ] && fab_skip_leased FAB_EDIT_CHECKS_SKIP edit-checks; then
+  :
+else
+  fab_rung=push-checks
+  fab_url=$2
+  fab_readers=
+  while read -r fab_ref fab_new fab_to fab_old; do
+    # A deletion sends no files: its new name is all zeros.
+    case "$fab_new" in *[!0]*) fab_push_checks "$1" "$fab_new" "$fab_old";; esac
+  done <<FAB_PUSH_LINES
+$fab_push_stdin
+FAB_PUSH_LINES
+  fab_rung=
+fi
+"#;
+
+/// The leak pre-push: git's ref lines read once, the repository's own hook, shared-history, [`PUSH_CHECKS`], host paths.
 const PUSH: &str = r#"if ! fab_push_stdin=$(cat && printf x); then
   echo "[fab hostpath] REFUSED: cannot read git's pre-push ref lines — nothing was scanned" >&2
   exit 2
@@ -246,7 +352,7 @@ fi
 fab_rung=shared-history
 printf '%s' "$fab_push_stdin" | "$native_fleetd" commit-guard shared-history "--catch-up-timeout=$catch_up" "$@" || exit $?
 fab_rung=
-if [ "$FAB_HOSTPATH_SKIP" = "1" ] && fab_skip_leased FAB_HOSTPATH_SKIP hostpath; then
+@PUSH_CHECKS@if [ "$FAB_HOSTPATH_SKIP" = "1" ] && fab_skip_leased FAB_HOSTPATH_SKIP hostpath; then
   exit 0
 fi
 fab_rung=hostpath
@@ -269,10 +375,20 @@ fn with_edit_timeout(text: &str, subs: &Subs) -> String {
     text.replace("@EDIT_TIMEOUT@", &subs.edit_checks_timeout.to_string())
 }
 
+/// A push hook with the scan of what it sends: one body in both profiles.
+fn with_push_checks(text: &str, subs: &Subs) -> String {
+    with_edit_timeout(&text.replace("@PUSH_CHECKS@", PUSH_CHECKS), subs)
+}
+
+/// The leak profile's pre-commit rungs: conflict-marker, the private-name change rung, secret, edit-checks, never-track.
+fn pre_commit_rungs() -> String {
+    format!("{PRE_COMMIT_HEAD}{}{PRE_COMMIT_TAIL}", change_rung("1) exit 1"))
+}
+
 pub fn pre_commit(subs: &Subs) -> String {
     let mut t = head("pre-commit", subs);
     let _ = write!(t, "identity_allow={}\nsecret_patterns={}\nsecret_admit={}\n", q(&subs.identity_allow.join("\n")), q(&subs.secret_patterns), q(&subs.secret_admit));
-    for part in [NEED_FLEETD, &trap("pre-commit"), LEASED, USER_HOOK, CARRY, IDENTITY, &with_edit_timeout(&with_change_timeout(PRE_COMMIT_RUNGS), subs)] {
+    for part in [NEED_FLEETD, &trap("pre-commit"), LEASED, USER_HOOK, CARRY, IDENTITY, &with_edit_timeout(&with_change_timeout(&pre_commit_rungs()), subs)] {
         t.push_str(part);
     }
     t
@@ -281,7 +397,7 @@ pub fn pre_commit(subs: &Subs) -> String {
 pub fn pre_merge_commit(subs: &Subs) -> String {
     let mut t = head("pre-merge-commit", subs);
     let _ = writeln!(t, "identity_allow={}", q(&subs.identity_allow.join("\n")));
-    for part in [NEED_FLEETD, &trap("pre-merge-commit"), LEASED, USER_HOOK, IDENTITY, MERGE_REFUSED, CARRY, &with_change_timeout(MERGE_RUNGS)] {
+    for part in [NEED_FLEETD, &trap("pre-merge-commit"), LEASED, USER_HOOK, IDENTITY, MERGE_REFUSED, CARRY, &with_change_timeout(&merge_rungs())] {
         t.push_str(part);
     }
     t
@@ -312,7 +428,7 @@ pub fn post_commit(subs: &Subs) -> String {
 pub fn pre_push(subs: &Subs) -> String {
     let mut t = head("pre-push", subs);
     let _ = writeln!(t, "catch_up={}", subs.catch_up);
-    for part in [NEED_FLEETD, &trap("pre-push"), LEASED, PUSH] {
+    for part in [NEED_FLEETD, &trap("pre-push"), LEASED, &with_push_checks(PUSH, subs)] {
         t.push_str(part);
     }
     t
@@ -362,8 +478,6 @@ pub fn render(subs: &Subs) -> Vec<(&'static str, String)> {
 
 // ------------------------------------------------------------------------------------------------------------ the rail profile
 
-/// The marker a native rail guard carries in its first eight lines.
-pub const RAIL_MARK: &str = "# native rail guard v1 (fleetd)";
 pub const RAIL_DOORS: [&str; 5] = ["pre-commit", "pre-merge-commit", "commit-msg", "pre-push", "post-commit"];
 
 /// What a rail render bakes beyond the leak profile's.
@@ -438,6 +552,9 @@ pub fn rail_pre_merge_commit(r: &RailSubs) -> String {
     t.push_str(&bare_rung("retired-word", RETIRED_WORD, "fab_merge_refused $?"));
     t.push_str(CARRY);
     t.push_str(&leased_rung("FAB_CONFLICT_MARKER_SKIP", "conflict-marker", r#""$native_fleetd" commit-guard conflict-marker --staged"#, "fab_merge_refused $?"));
+    // Between conflict-marker and hardcode, where the rail pre-commit puts private-name: after the tree is judged for
+    // markers, before the last two rungs. Its refusal is the merge's own (fab_merge_refused), as every rung here says.
+    t.push_str(&with_change_timeout(&change_rung("1) fab_merge_refused 1")));
     t.push_str(&bare_rung("hardcode", HARDCODE, "fab_merge_refused $?"));
     t.push_str("if [ \"$FAB_NEVER_TRACK_SKIP\" = \"1\" ] && fab_skip_leased FAB_NEVER_TRACK_SKIP never-track; then\n  exit 0\nfi\nfab_rung=never-track\nFAB_NEVER_TRACK_DOOR=merge \"$native_fleetd\" commit-guard never-track --staged || fab_merge_refused $?\nexit 0\n");
     t
@@ -454,7 +571,8 @@ if [ -x "$user_hook" ]; then
 fi
 fab_rung=shared-history
 fab_push_refs | "$native_fleetd" commit-guard shared-history "--catch-up-timeout=$catch_up" "$@" || exit $?
-fab_rung=push-land
+fab_rung=
+@PUSH_CHECKS@fab_rung=push-land
 fab_push_refs | "$native_fleetd" commit-guard push-land "$@" || exit $?
 fab_rung=lease-fence
 fab_push_refs | "$native_fleetd" commit-guard lease-fence "$1" || exit $?
@@ -474,7 +592,7 @@ pub fn rail_pre_push(r: &RailSubs) -> String {
     let mut t = rail_head("pre-push", s);
     let _ = writeln!(t, "catch_up={}", s.catch_up);
     let need = NEED_FLEETD.replace("--profile leak", "--profile rail");
-    for part in [need.as_str(), &trap("pre-push"), LEASED, RAIL_PUSH] {
+    for part in [need.as_str(), &trap("pre-push"), LEASED, &with_push_checks(RAIL_PUSH, s)] {
         t.push_str(part);
     }
     t

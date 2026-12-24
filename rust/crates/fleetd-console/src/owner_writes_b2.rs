@@ -10,10 +10,11 @@ use crate::owner_reads::{
     read_skill, read_toggle, valid_word_token, validate_reboot_plan, STORE_SUBDIRS, TOGGLES,
 };
 use crate::owner_writes::{
-    append_jsonl, e400, e409, e503, find_task_mut, lock_path_raw as lock_path, now_iso as now_ts, owner_admit,
+    append_jsonl, e400, e409, e503, lock_path_raw as lock_path, now_iso as now_ts, owner_admit, owner_task_verb, task_or_refusal,
     plain_text as prose_arg, read_json_obj_or_empty, set_setting, settings_product, trim_s as trim_str, verb_refused,
     write_atomic_bytes, write_json_atomic, WriteRes,
 };
+use crate::settings::{WINDOW_LENGTHS, WINDOW_TTL};
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_seats::lifecycle::parse_until;
 use fleetd_seats::wake::rest;
@@ -32,6 +33,7 @@ const OWNER_REST_LABEL: &str = "the owner door's rest";
 
 pub(crate) fn handle_post(store: &DecisionStore, path: &str, payload: &Map<String, Value>) -> Option<(u16, Value)> {
     let res = match path {
+        "/api/owner/break-glass" => store.break_glass("press", payload.clone()).map_err(|why| e400(format!("Not done: {why}."))),
         "/api/owner/modules/loo" => post_modules_loo(store, payload),
         "/api/owner/modules/preset" => post_modules_preset(store, payload),
         "/api/owner/modules/switch" => post_modules_switch(store, payload),
@@ -43,6 +45,7 @@ pub(crate) fn handle_post(store: &DecisionStore, path: &str, payload: &Map<Strin
         "/api/owner/seat" => post_seat(store, payload),
         "/api/owner/seat/rename" => post_seat_rename(store, payload),
         "/api/owner/settings" => post_settings(store, payload),
+        "/api/owner/node" => post_node(store, payload),
         "/api/owner/ship/mode" => post_ship_mode(store, payload),
         "/api/owner/skill" => post_skill(store, payload),
         "/api/owner/store/confirm" => post_store_review(store, payload, true),
@@ -454,7 +457,7 @@ fn post_reboot_plan(store: &DecisionStore, payload: &Map<String, Value>) -> Writ
     read_json_opt(&path, store.max_bytes()).map_err(|why| e503(format!("Not saved: the record did not read ({why})")))?;
     let mut known_seats = BTreeSet::new();
     if let Ok(entries) = fs::read_dir(store.state_root().join("seats")) {
-        known_seats.extend(entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).filter_map(|p| p.file_stem()?.to_str().map(str::to_owned)));
+        known_seats.extend(entries.flatten().filter_map(|e| fleetd_infra::seat_name::record_of(e.file_name().to_str()?).map(str::to_owned)));
     }
     if known_seats.is_empty() {
         return Err(e503("Not saved: the seat census the card lists is not bound in this fleetd; the plan record reads, its seats do not"));
@@ -476,13 +479,112 @@ fn load_seat_doc(store: &DecisionStore, path: &Path, seat: &str) -> Result<Map<S
     }
 }
 
-pub(crate) fn run_seat_verb(store: &DecisionStore, words: &[&str], not_done: &str, refused: &str) -> Result<(), (u16, Value)> {
+pub(crate) fn run_seat_verb(store: &DecisionStore, words: &[&str], not_done: &str) -> Result<(), (u16, Value)> {
     match ask_seat_verb(store, words, not_done)? {
         (0, _) => Ok(()),
-        (rc, _) => Err(verb_refused(format!("{not_done}: {refused} (exit {rc}). Nothing was bypassed."))),
+        (_, said) => Err(said_refused(store, words, (not_done, false), &said)),
     }
 }
 
+/// The owner's Resume or Relaunch press. The verb refuses a resting seat until `fleet seat rest SEAT --end`, which
+/// stays an agent's step; his press is his word that the rest he sees ends, so it is ended here by the one
+/// hand-ender and the verb runs next, in the same press. A closed seat's rest is left to the resume, which ends it
+/// once the seat is up. A start that then fails leaves the rest ended, never written back: the press ended it, a
+/// verb that timed out may still bring the seat up, and Rest is one press away.
+fn press_start(store: &DecisionStore, guard: fleetd_infra::fs::LockGuard, seat: &str, action: &str, now: f64) -> WriteRes {
+    let cap = if action == "resume" { "Resume" } else { "Relaunch" };
+    // A door with no verb bound ends no rest it could not follow with a start.
+    if store.seat_verb().is_none() { ask_seat_verb(store, &[], "Not done")?; }
+    let (held, owners) = (fleetd_seats::wake::read::rest_record(store.global_dir(), seat), rest::owner_names(store.global_dir()));
+    let closed = action == "resume" && matches!(&held, fleetd_seats::wake::Reader::Read(r) if r.rest.get(rest::CLOSED).is_some_and(Value::is_object));
+    let (mut ended, mut notes) = (None, Vec::new());
+    if !closed && fleetd_seats::wake::policy::standing_rest(&held, seat, now, false, &owners).is_some() {
+        let because = format!("the owner pressed {cap}");
+        match seat_duty(store).rest_end_by_hand(seat, store.owner_name(), "owner", Some(&because), Some(&because), now).map_err(e503)? {
+            fleetd_seats::duty::RestEndOutcome::Refused(asked) => {
+                return Err(e409(format!("Not started: {}", asked.strip_prefix("fleet seat rest: ").unwrap_or(&asked)), "pane_at_question"));
+            }
+            fleetd_seats::duty::RestEndOutcome::Done(done) => {
+                ended = done.was.as_ref().map(|was| rest_words(was, &owners));
+                notes.extend(done.lines.into_iter().chain(done.notes));
+            }
+        }
+    }
+    // The verb takes the seat's own locks, so this door's is given back first.
+    drop(guard);
+    let took = |said: String| {
+        let said = match &ended { Some(was) => format!("Ended the rest on {seat}; it was {was}. {said}"), None => said };
+        Ok(json!({"ok": true, "seat": seat, "action": action, "said": said, "notes": notes}))
+    };
+    match ask_seat_verb(store, &["seat", action, seat], "Not done") {
+        Ok((0, words)) if action == "relaunch" && [": queued", ": already queued"].iter().any(|w| words.contains(w)) => took(queued_said(store, seat)),
+        Ok((0, _)) => {
+            store.note_started(seat);
+            took(if action == "resume" { format!("{seat} is starting where it left off. Its state here changes once it is up.") } else { format!("{seat} is restarting: a new process, the same conversation. Its state here changes once it is up.") })
+        }
+        Ok((_, words)) if action == "resume" && words.contains(&format!("{seat} {}", fleetd_seats::duty::ALREADY_LIVE)) => {
+            took(format!("{seat} is already running, so nothing was started."))
+        }
+        Ok((_, words)) => {
+            let not_done = if ended.is_some() { format!("Not done: {seat}'s rest has ended, but it did not start") } else { "Not done".to_owned() };
+            Err(said_refused(store, &["seat", action, seat], (&not_done, false), &words))
+        }
+        Err((status, body)) if ended.is_some() => {
+            let error = str_f(&body, "error").unwrap_or_default();
+            Err((status, json!({"error": format!("{error} {seat}'s rest has ended."), "code": body["code"]})))
+        }
+        Err(unanswered) => Err(unanswered),
+    }
+}
+
+/// What a relaunch waits for that is asked and has not come: its helpers, by their own list, else the end of its turn.
+fn queued_said(store: &DecisionStore, seat: &str) -> String {
+    use fleetd_seats::helperdoor::{self, Fate};
+    let door = helperdoor::read(&store.state_root().join("seats"), seat).filter(helperdoor::Door::coming);
+    let at_work = door.iter().flat_map(|d| &d.helpers).filter(|h| h.fate == Fate::Running).count();
+    let until = door.and_then(|d| fleetd_seats::record::epoch_ts(d.until));
+    let (Some(until), 1..) = (until, at_work) else {
+        return format!("{seat} restarts when its turn is over, in about a minute if it is idle: a new process, the same conversation.");
+    };
+    let who = if at_work == 1 { "a helper of it is".to_owned() } else { format!("{at_work} of its helpers are") };
+    format!("{seat} runs on, because {who} still at work, and restarts by itself after that. It waits until {until}: a helper that still works then saves its work, stops with the restart and goes on after it.")
+}
+
+/// A rest in the words of the page ([`crate::seat_rest::plain`]).
+fn rest_words(rec: &rest::RestRecord, owners: &[String]) -> String {
+    let phrase = rest::phrase_named(rec, owners);
+    crate::seat_rest::plain(&phrase).unwrap_or(phrase)
+}
+
+/// What his Rest press did, in the words of the page, from what [`fleetd_seats::atrest::at_rest`] found; and the reason in
+/// its own words when it is not proven that the turn ended, which the page folds under Details.
+fn rested(seat: &str, at: &Value) -> (String, Option<String>) {
+    let (did, sure) = match str_f(at, "outcome").unwrap_or_default() {
+        "stopped" => ("Its program was not running.", true),
+        "idle" => ("It was between turns. Its program stays open.", true),
+        "interrupted" => ("Its turn was ended. Its program stays open.", true),
+        "held" => ("It was already frozen, and stays so.", true),
+        "frozen" => ("Its turn could not be ended, so its program is frozen.", true),
+        _ => ("It is not known that its turn has ended, so it may still be working. Details says why.", false),
+    };
+    let label = format!("{OWNER_REST_LABEL}: ");
+    let why = arr_clone(at.get("notes")).iter().filter_map(Value::as_str).chain(str_f(at, "sentence")).chain(str_f(at, "said"))
+        .map(|w| w.strip_prefix(&label).unwrap_or(w)).collect::<Vec<_>>().join("\n");
+    (format!("{seat} is resting, and nothing wakes it until its rest ends. {did}"), (!sure && !why.is_empty()).then_some(why))
+}
+
+/// A verb's refusal for the page. Words it does not show are kept in [`crate::seat_refusal::KEPT_IN`], which it then names.
+fn said_refused(store: &DecisionStore, words: &[&str], (not_done, own): (&str, bool), said: &str) -> (u16, Value) {
+    let (why, keep) = crate::seat_refusal::plain(said, own);
+    let kept = if keep {
+        let row = json!({"ts": now_ts(), "verb": words, "said": said});
+        match append_jsonl(&store.state_root().join(crate::seat_refusal::KEPT_IN), &row) {
+            Ok(()) => format!(". Its full words are the last line of {} on the hub: ask an agent to read them", crate::seat_refusal::KEPT_IN),
+            Err(_) => ", and its full words could not be kept. Ask an agent to run the same command".to_owned(),
+        }
+    } else { String::new() };
+    verb_refused(format!("{not_done}: {why}{kept}."))
+}
 
 /// The owner's seat verb's exit code and words, or why there are none: a door with no verb ran nothing.
 fn ask_seat_verb(store: &DecisionStore, words: &[&str], not_done: &str) -> Result<(i64, String), (u16, Value)> {
@@ -493,8 +595,8 @@ fn ask_seat_verb(store: &DecisionStore, words: &[&str], not_done: &str) -> Resul
 fn post_seat(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (seat, action) = (trim_str(payload.get("seat")), trim_str(payload.get("action")));
     if !valid_word_token(seat) { return Err(e400("seat is not a valid seat name")); }
-    if !matches!(action, "rest" | "end-rest" | "hold" | "unhold" | "resume" | "relaunch" | "archive" | "unarchive") {
-        return Err(e400("action is rest, hold, unhold, resume, relaunch, end-rest, archive or unarchive"));
+    if !matches!(action, "rest" | "end-rest" | "hold" | "unhold" | "resume" | "relaunch" | "model" | "archive" | "unarchive") {
+        return Err(e400("action is rest, hold, unhold, resume, relaunch, model, end-rest, archive or unarchive"));
     }
     let seat_path = store.state_root().join("seats").join(format!("{seat}.json"));
     let _guard = lock_path(&store.state_root().join("seats/.seat-ops.lock")).map_err(e503)?;
@@ -512,20 +614,16 @@ fn post_seat(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
             };
             let rec = rest::mark(global, seat, &because, store.owner_name(), "owner", until, now).map_err(|why| (409, json!({"error": why})))?;
             drop(_guard);
-            let (said, notes, outcome) = match store.rest_door() {
-                None => (format!("Rest recorded for {seat}. Nothing was stopped: this door has no seat domain bound, so the record alone holds its wakers."), Vec::new(), Value::Null),
+            let ((said, detail), notes, outcome) = match store.rest_door() {
+                None => ((format!("Rest recorded for {seat}. Nothing was stopped: this door has no seat domain bound, so the record alone holds its wakers."), None), Vec::new(), Value::Null),
                 Some(press) => {
                     let at = press(seat, true, OWNER_REST_LABEL);
                     let mut notes = arr_clone(at.get("notes"));
                     notes.extend(str_f(&at, "said").map(|s| json!(s)));
-                    let said = match str_f(&at, "sentence") {
-                        Some(s) => format!("Rest recorded for {seat}. {s}"),
-                        None => format!("Rest recorded for {seat}; it could not be proven at rest (see the note)."),
-                    };
-                    (said, notes, at["outcome"].clone())
+                    (rested(seat, &at), notes, at["outcome"].clone())
                 }
             };
-            Ok(json!({"ok": true, "seat": seat, "action": action, "until": until, "rest": rest::phrase(&rec), "at_rest": outcome, "said": said, "notes": notes}))
+            Ok(json!({"ok": true, "seat": seat, "action": action, "until": until, "rest": rest::phrase_named(&rec, &rest::owner_names(global)), "at_rest": outcome, "said": said, "detail": detail, "notes": notes}))
         }
         "end-rest" | "unhold" => {
             // THE PANE IS READ BEFORE A HOLD ENDS: a rest ended while the pane stands on its CLI's own question lets the next
@@ -536,9 +634,9 @@ fn post_seat(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
                 fleetd_seats::duty::RestEndOutcome::Refused(asked) => Err(e409(asked, "pane_at_question")),
                 fleetd_seats::duty::RestEndOutcome::Done(done) => {
                     let said = std::iter::once(match &done.was {
-                        Some(was) => format!("Ended rest for {seat}; it was {}. Nothing was woken.", rest::phrase(was)),
+                        Some(was) => format!("Ended the rest on {seat}; it was {}. This started no program.", rest_words(was, &rest::owner_names(global))),
                         None => format!("No rest stood on {seat}; nothing changed."),
-                    }).chain(done.lines).chain(done.notes).collect::<Vec<_>>().join(" ");
+                    }).chain(done.lines).chain(done.notes).collect::<Vec<_>>().join(" ").replace("fleet seat rest: ", "");
                     Ok(json!({"ok": true, "seat": seat, "action": action, "said": said}))
                 }
             }
@@ -555,15 +653,56 @@ fn post_seat(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
             };
             Ok(json!({"ok": true, "seat": seat, "action": action, "said": format!("{cap} accepted for {seat}. Its session and settings were not touched.")}))
         }
-        "resume" | "relaunch" => {
-            // The verb takes the seat's own locks, so this door's is given back first.
+        "resume" | "relaunch" => press_start(store, _guard, seat, action, now),
+        "model" => {
+            // The verb checks the name, the seat's recipe and the window, and takes the seat's own locks.
+            let model = trim_str(payload.get("model"));
+            if model.is_empty() || model.starts_with('-') || model.len() > 200 { return Err(e400("model is the name of a model")); }
             drop(_guard);
-            run_seat_verb(store, &["seat", action, seat], "Not done", &format!("`fleet seat {action}` refused or failed for {seat}"))?;
-            let cap = if action == "resume" { "Resume" } else { "Relaunch" };
-            Ok(json!({"ok": true, "seat": seat, "action": action, "said": format!("{cap} accepted for {seat}. Whether it is up shows on Seats.")}))
+            let because = format!("{} asked for it on the console", store.owner_name());
+            match ask_seat_verb(store, &["seat", "model", seat, model, "--because", &because], "Not done")? {
+                (0, said) => Ok(json!({"ok": true, "seat": seat, "action": action, "said": model_said(seat, &said)})),
+                (_, said) => Err(said_refused(store, &["seat", "model", seat, model], ("Not done", true), &said)),
+            }
         }
         _ => Err(e400("invalid action")),
     }
+}
+
+/// What `fleet seat model SEAT MODEL` did, for him: whether the running session moved, or when it will. The verb records the
+/// model in every case it answers 0.
+fn model_said(seat: &str, said: &str) -> String {
+    let model = said.split_once("launch model is ").and_then(|(_, rest)| rest.split([' ', ';']).next()).filter(|m| !m.is_empty()).unwrap_or("that model");
+    if said.contains("already recorded as its launch model") { return format!("Nothing changed: {seat} already starts on that model."); }
+    if said.contains("deferred to the next compact boundary") {
+        return format!("{seat} moves to {model} when its session is next compacted: the new model may not hold all the session carries now.");
+    }
+    if let Some((_, rest)) = said.split_once("live model not switched yet (") {
+        let why = rest.split_once("); its launch record").map_or(rest, |(why, _)| why);
+        return format!("{seat} starts on {model} from its next start. The session running now was not switched ({why}): press again when its turn is over.");
+    }
+    // One line, beside the reason he gave: the line it is launched by moved, and nothing was typed into a running session.
+    if said.lines().filter(|l| !l.contains(" asked for it because ")).count() < 2 { return format!("{seat} runs {model} from its next start. Relaunch starts it now."); }
+    format!("{seat} runs {model} now.")
+}
+
+/// One sentence of a rename: the new name and what moved with it, each part only when the verb's words name it. They are
+/// written for a terminal, so the page folds them under this as the detail.
+fn rename_said(seat: &str, new: &str, apply: bool, words: &str) -> String {
+    if words.lines().next().is_some_and(|l| l.contains(": already renamed")) { return format!("{seat} was already renamed to {new}. Nothing changed."); }
+    let line = |key: &str| words.lines().find_map(|l| l.trim().strip_prefix(key)).unwrap_or("no");
+    let mut moved: Vec<String> = Vec::new();
+    match line("open tasks: ").parse::<u64>().unwrap_or(0) { 0 => {}, 1 => moved.push("1 open task".into()), n => moved.push(format!("{n} open tasks")) }
+    if !line("key: ").starts_with("no") { moved.push("its key".into()); }
+    if !line("chat: ").starts_with("no") { moved.push("its rooms".into()); }
+    let last = moved.pop().map(|last| if moved.is_empty() { last } else { format!("{} and {last}", moved.join(", ")) });
+    let (is, did) = if apply { ("is now", "moved") } else { ("would become", "would move") };
+    let mut said = format!("{seat} {is} {new}.");
+    if let Some(all) = last { said.push_str(&format!(" {} {did}.", all.replacen("its", "Its", usize::from(all.starts_with("its"))))); }
+    if !apply { said.push_str(" Nothing is changed yet."); }
+    if line("pane: ").starts_with("NOT retitled") { said.push_str(" Its window keeps the old title until its next start."); }
+    if words.lines().any(|l| l.trim().starts_with("authority: ") && l.contains(": NOT held")) { said.push_str(" A rename now would be refused: the details name the right it lacks."); }
+    said
 }
 
 fn post_seat_rename(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
@@ -573,13 +712,13 @@ fn post_seat_rename(store: &DecisionStore, payload: &Map<String, Value>) -> Writ
     let mut words = vec!["seat", "rename", seat, new];
     if apply { words.push("--apply"); }
     match ask_seat_verb(store, &words, "Not done")? {
-        (0, said) => Ok(json!({"ok": true, "apply": apply, "seat": seat, "new": new, "said": said})),
+        (0, said) => Ok(json!({"ok": true, "apply": apply, "seat": seat, "new": new, "said": rename_said(seat, new, apply, &said), "detail": said})),
         // Rename::apply emits this exact first line only after all four reversible steps commit.
         (1, said) if apply && said.lines().next() == Some(format!("fleet seat rename {seat} {new}: renamed").as_str()) => {
-            Ok(json!({"ok": true, "apply": true, "seat": seat, "new": new, "said": said, "warning": true}))
+            Ok(json!({"ok": true, "apply": true, "seat": seat, "new": new, "said": rename_said(seat, new, true, &said), "detail": said, "warning": true}))
         }
         (rc, said) if said.trim().is_empty() => Err(e503(format!("Rename exited {rc}. Check Seats before trying again."))),
-        (_, said) => Err(verb_refused(format!("Not done: {said}"))),
+        (_, said) => Err(said_refused(store, &words, ("Not done", true), &said)),
     }
 }
 
@@ -589,6 +728,14 @@ fn allowed_door_settings_keys(store: &DecisionStore) -> Result<BTreeSet<String>,
         if let Some(map) = doc.get("keys").and_then(Value::as_object) { keys.extend(map.keys().cloned()); }
     }
     Ok(keys)
+}
+
+/// Whether this text was meant as a list in brackets and is none. The verb would cut it at its commas and keep the pieces,
+/// quotation marks and all, which is what one mark lost or made round on a phone's keyboard comes to.
+pub(crate) fn broken_list(raw: &str) -> bool {
+    let raw = raw.trim();
+    (raw.starts_with(['[', '"', '\u{201c}', '\u{201d}']) || raw.ends_with([']', '"', '\u{201c}', '\u{201d}']))
+        && !serde_json::from_str::<Value>(raw).is_ok_and(|v| v.is_array())
 }
 
 fn post_settings(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
@@ -609,7 +756,8 @@ fn post_settings(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRe
     product.projects_root = Some(fleet_home_root(store).unwrap_or(store.state_root()).to_path_buf());
     let held = product.cat.resolve_key(key).and_then(|k| product.cat.entry(k));
     let grant = held.and_then(|e| e.get("authority")).and_then(|a| a.get("write")).and_then(val::Value::as_str);
-    if let Some(grant) = grant {
+    let window = key == WINDOW_TTL && project.is_none() && WINDOW_LENGTHS.iter().any(|n| n.to_string() == raw);
+    if let Some(grant) = grant.filter(|_| !window) {
         return Err((400, json!({"error": format!("{key} steers who may do what ({grant}): set it with `fleet settings set`"), "code": "not_at_this_door"})));
     }
     if held.is_none() && !allowed_door_settings_keys(store)?.contains(key) {
@@ -617,9 +765,32 @@ fn post_settings(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRe
     }
     let kind = product.cat.resolve_key(key).and_then(|k| product.cat.entry(k)?.get("type")?.as_str()).unwrap_or("text");
     let value = val::to_serde(&parse_cli_value(kind, &raw, false));
-    let opts = SetOpts { project, because: &because, follow_default: true, refuse_clear: true, ..SetOpts::default() };
+    if kind == "words" && broken_list(&raw) {
+        return Err(e400("That list does not read: a bracket or a straight quotation mark is missing. Nothing was changed."));
+    }
+    // His page shows him the whole list, in the field or beside Put it back, so his press means that list: other writers'
+    // words that are not in it leave, and the answer names them.
+    let opts = SetOpts { project, because: &because, follow_default: true, refuse_clear: true, replace: true, ..SetOpts::default() };
+    let reads = || product.lookup(key, project).map(|(v, _)| val::to_serde(&v)).unwrap_or_default();
+    let before = reads();
+    let ends = || project.is_none() && product.lookup(key, None).is_some_and(|(_, source)| crate::pages_tail::end_of(&source).is_some());
+    let ended = ends();
     let (value, unchanged) = set_setting(store, &product, key, &value, &opts)?;
-    Ok(json!({"ok": true, "key": key, "value": value, "said": unchanged.unwrap_or_else(|| format!("Set {key}."))}))
+    if window {
+        let span = match value.as_u64() { Some(0) => crate::render::window_span(0), n => format!("for {}", crate::render::window_span(n.unwrap_or_default())) };
+        return Ok(json!({"ok": true, "key": key, "value": value, "said": format!("The next window you approve can write {span}. Windows approved before keep the end they have.")}));
+    }
+    let said = unchanged.unwrap_or_else(|| format!("Set {key}.{}", if kind == "words" { left_the_list(&before, &reads()) } else { String::new() }));
+    let gone = if ended && !ends() { " Its end time is gone: it stays until somebody changes it." } else { "" };
+    Ok(json!({"ok": true, "key": key, "value": value, "said": format!("{said}{gone}")}))
+}
+
+/// The words a saved list no longer holds, as his answer names them.
+fn left_the_list(had: &Value, has: &Value) -> String {
+    let words = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+    let has = words(has);
+    let left: Vec<String> = words(had).into_iter().filter(|w| !has.contains(w)).map(|w| format!("“{w}”")).collect();
+    if left.is_empty() { String::new() } else { format!(" Taken out: {}.", left.join(", ")) }
 }
 
 fn post_ship_mode(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
@@ -737,45 +908,86 @@ fn post_store_review(store: &DecisionStore, payload: &Map<String, Value>, approv
 }
 
 fn post_task_comment(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
-    let (rid, text, fold_path) = (trim_str(payload.get("id")), trim_str(payload.get("text")), store.global_dir().join("task-fold.json"));
-    let _guard = lock_rel(store, "task-fold.json.lock")?;
-    let mut doc = read_json_opt(&fold_path, store.max_bytes()).map_err(e503)?.ok_or_else(|| e400(format!("no such task: {rid}")))?.0;
-    let alt = format!("task/{}", rid.trim_start_matches('#'));
-    let task = find_task_mut(&mut doc, rid, &alt)?.ok_or_else(|| e400(format!("no such task: {rid}")))?;
-    let tid = task.get("id").and_then(Value::as_str).unwrap_or(&alt).to_owned();
-    let mut comments = arr_clone(task.get("comments"));
-    comments.push(json!({"ts": now_ts(), "ts_epoch": now_epoch(), "by": "owner", "author": store.owner_name(), "door": "web", "text": text}));
-    let count = comments.len();
-    task.insert("comments".into(), Value::Array(comments));
-    write_json_atomic(&fold_path, &doc)?;
+    let (rid, text) = (trim_str(payload.get("id")), trim_str(payload.get("text")));
+    let task = task_or_refusal(store, rid)?;
+    let tid = task.get("id").and_then(Value::as_str).unwrap_or(rid);
+    owner_task_verb(store, "task.comment", json!({"args": [tid, "--", text]}))?;
+    // The count is the row's own, read back after the write.
+    let count = crate::owner_reads::show_task(store, tid).ok().flatten().map(|row| arr_clone(row.get("comments")).len());
     Ok(json!({"ok": true, "id": tid, "comments": count, "said": format!("Commented on {tid}.")}))
 }
 
-fn post_toggle(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
-    if trim_str(payload.get("kind")) == "mode" {
-        let (id, level) = (trim_str(payload.get("id")), trim_str(payload.get("action")));
-        if !valid_word_token(id) || !matches!(level, "propose" | "act_and_notify" | "act_into_digest" | "act_and_log") {
-            return Err(e400("an actuator id and level (propose, act_and_notify, act_into_digest, act_and_log) are required"));
-        }
-        let path = store.global_dir().join("actuators.json");
-        let _guard = lock_rel(store, "actuators.json.lock")?;
-        let mut doc = match read_json_opt(&path, store.max_bytes()).map_err(e503)? {
-            Some((Value::Object(m), _)) => m,
-            _ => return Err((503, json!({"error": "Outcome UNKNOWN: the resident actuator engine is unavailable", "code": "unknown"}))),
-        };
-        let row = doc.get_mut("actuators").and_then(Value::as_array_mut)
-            .and_then(|arr| arr.iter_mut().filter_map(Value::as_object_mut).find(|r| r.get("id").and_then(Value::as_str) == Some(id)))
-            .ok_or_else(|| e400(format!("unknown actuator {id}")))?;
-        if row.get("allowed_levels").and_then(Value::as_array).is_some_and(|a| !a.iter().any(|v| v.as_str() == Some(level))) {
-            return Err(e400(format!("level {level} is not allowed for {id}")));
-        }
-        // An actuator's level is no settings key: who set it and why stand on its own row.
-        let because = prose_arg(payload.get("because"), 2000).unwrap_or_else(|| "actuators console switch".into());
-        row.insert("level".into(), json!(level));
-        row.insert("level_set".into(), json!({"by": store.owner_name(), "because": because, "ts": now_ts()}));
-        write_json_atomic(&path, &Value::Object(doc))?;
-        return Ok(json!({"ok": true, "id": id, "level": level, "said": format!("Actuator {id} mode {level}. Its row records this explicit change, not a measured graduation.")}));
+fn post_node(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+    let (node, action) = (trim_str(payload.get("node")), trim_str(payload.get("action")));
+    if !valid_word_token(node) {
+        return Err(e400("node is a box's name"));
     }
+    let Some(verb) = store.node_verb() else {
+        return Err(verb_refused("Not done: this door has no fab client bound, so the node verbs do not run here".into()));
+    };
+    match action {
+        "down" => node_down(verb, node),
+        "free" => node_free(verb, node),
+        _ => Err(e400("action is free or down")),
+    }
+}
+
+/// The first line a verb's own words carry, trimmed; "done" when it said nothing.
+fn first_line(said: &str) -> String {
+    said.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("done")
+        .chars()
+        .take(200)
+        .collect()
+}
+
+/// What one node verb answered, as the press says it: its own first line, "done" on silence, "no answer" when it never ran.
+fn verb_line(answer: &Option<(i64, String)>) -> String {
+    match answer {
+        None => "no answer".to_owned(),
+        Some((_, said)) => first_line(said),
+    }
+}
+
+/// `fab down NODE`: the box is powered off and reads down until `fab up` brings it back.
+fn node_down(verb: &crate::live::OwnerVerb, node: &str) -> WriteRes {
+    match verb(&["down", node]) {
+        None => Err((503, json!({"error": format!("Outcome UNKNOWN: `fab down {node}` did not answer in time. Read the Nodes page again before pressing twice."), "code": "unknown"}))),
+        Some((0, _)) => Ok(json!({"ok": true, "said": format!("{node} is down.")})),
+        Some((_, said)) => Err(verb_refused(format!("Not done: {}", first_line(&said)))),
+    }
+}
+
+/// `free`: a drain hold goes back by its own door — `fab node return`'s probe, canary and generation — and a
+/// maintenance hold by `fab maint <node> clear`. The clear runs only once the return answered: `fab maint clear`
+/// ends whatever hold is in force, a drain's included and unchecked, so behind a return that failed or never
+/// answered it would lift the hold the canary just refused. "under no drain hold" and a lifted drain are the two
+/// answers that leave it nothing guarded to bypass: the plain hold standing alone, or the one that rose from under.
+fn node_free(verb: &crate::live::OwnerVerb, node: &str) -> WriteRes {
+    let returned = verb(&["node", "return", node]);
+    let clear = returned
+        .as_ref()
+        .is_some_and(|(rc, said)| *rc == 0 || said.contains("under no drain hold"));
+    let cleared = clear.then(|| verb(&["maint", node, "clear"]));
+    let mut answers = vec![("node return", verb_line(&returned))];
+    if let Some(c) = &cleared {
+        answers.push(("maint clear", verb_line(c)));
+    }
+    let took = returned.as_ref().is_some_and(|(rc, _)| *rc == 0)
+        || cleared.as_ref().is_some_and(|c| c.as_ref().is_some_and(|(rc, _)| *rc == 0));
+    let said = answers.iter().map(|(door, said)| format!("{door}: {said}")).collect::<Vec<_>>().join("; ");
+    if took {
+        return Ok(json!({"ok": true, "said": format!("{node}: {said}")}));
+    }
+    if returned.is_none() || matches!(cleared, Some(None)) {
+        return Err((503, json!({"error": format!("Outcome UNKNOWN: no node verb answered a way to free {node}. Read the Nodes page again before pressing twice."), "code": "unknown"})));
+    }
+    Err(verb_refused(format!("Not done: {node} is not free — {said}")))
+}
+
+fn post_toggle(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (name, action) = (trim_str(payload.get("name")), trim_str(payload.get("action")));
     if !matches!(action, "on" | "off") { return Err(e400("name (an optional control) and action on|off are required")); }
     let expected = opt_bool(payload, "expected", "expected must be true or false")?;

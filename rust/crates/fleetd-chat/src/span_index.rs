@@ -711,6 +711,71 @@ pub(crate) enum CommitPrior {
     ByIdemKey(Box<ChatRow>),
 }
 
+/// Rows in `room` strictly newer than `after_epoch_s`, newest first, bounded by `max_rows`.
+/// Uses the incremental span index's `ts_epochs` so rows at or before `after_epoch_s` are never read.
+pub(crate) fn recent_objs_after(
+    store: &ChatStore,
+    room: &str,
+    after_epoch_s: i64,
+    max_rows: usize,
+) -> Result<Vec<serde_json::Map<String, serde_json::Value>>> {
+    let path = store.room_path(room);
+    let Some(rows) = with_synced(&path, |file, h, tail| {
+        let mut out = Vec::new();
+        let decode = |slot: i64| (slot != TS_NONE).then_some(slot >> 1);
+        if let Some(t) = &tail.chat_row {
+            if decode(t.ts_epoch).is_some_and(|ep| ep > after_epoch_s) && out.len() < max_rows {
+                if let Some(obj) = read_json_obj_at(file, t.span)? {
+                    out.push(obj);
+                }
+            }
+        }
+        for ord in (0..h.spans.len()).rev() {
+            if out.len() >= max_rows {
+                break;
+            }
+            let Some(ep) = decode(h.ts_epochs[ord]) else { continue };
+            if ep <= after_epoch_s {
+                break;
+            }
+            if let Some(obj) = read_json_obj_at(file, h.spans[ord])? {
+                out.push(obj);
+            }
+        }
+        Ok(out)
+    })?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(rows)
+}
+
+/// Look up the most recent `ChatRow` in `path` whose `id` matches any of `ids`, via the
+/// incremental in-memory span index (O(1) hash lookup per candidate ID, no full-file scan).
+pub(crate) fn find_latest_by_ids_path(path: &Path, ids: &[String]) -> Result<Option<ChatRow>> {
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let Some(res) = with_synced(path, |file, h, tail| {
+        let mut best: Option<RowSpan> = None;
+        for id in ids {
+            if let Some(span) = last_span_by_id(h, tail, id) {
+                if best.is_none_or(|b| span.at > b.at) {
+                    best = Some(span);
+                }
+            }
+        }
+        match best {
+            Some(span) => Ok(Some(read_chat_row_at(file, span)?)),
+            None => Ok(None),
+        }
+    })?
+    else {
+        return Ok(None);
+    };
+    Ok(res)
+}
+
 /// Look up any prior `ChatRow` matching `wanted_id` (for `row_key`) or `idem_key` in one pass.
 pub(crate) fn find_prior_for_commit_path(
     path: &Path,
@@ -2051,7 +2116,6 @@ mod tests {
     #[test]
     fn census_reports_busy_while_hold_locked_and_recovers_after_release() {
         use std::sync::mpsc;
-        use std::time::{Duration, Instant};
 
         let dir = std::env::temp_dir().join(format!(
             "g5-span-index-census-busy-unit-{}",
@@ -2096,14 +2160,10 @@ mod tests {
         let _ = release_tx.send(());
         holder.join().expect("holder released hold lock");
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let ready = loop {
+        let ready = crate::testwait::until("census reads un-busy after HOLD is released", || {
             let r = census().into_iter().next().expect("span_index reading");
-            if r.skipped.as_deref() != Some("skipped: busy") || Instant::now() >= deadline {
-                break r;
-            }
-            std::thread::yield_now();
-        };
+            (r.skipped.as_deref() != Some("skipped: busy")).then_some(r)
+        });
         assert!(
             ready.skipped.is_none(),
             "census must recover once HOLD is released: {ready:?}"

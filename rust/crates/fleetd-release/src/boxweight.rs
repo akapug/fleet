@@ -115,6 +115,7 @@ impl Default for Config {
             units: words(&[
                 "fleet-.service",
                 "fleet-fleetd-current.service=1000",
+                "fleet-fabd.service=1000",
                 "cv-index.service=10",
                 "fab-gate-run-.scope",
             ]),
@@ -125,6 +126,9 @@ impl Default for Config {
                 "cv-index.service=200,8",
                 "cv-index-subagents.service=200,8",
                 "fleet-fleetd-current.service=1200,16,infinity",
+                "fleet-fabd.service=800,14,infinity",
+                "fleet-wallfront.service=400,8,infinity",
+                "fleet-proxy-.service=400,8,infinity",
             ]),
             dropin: "10-agent-weight.conf".to_owned(),
             reload_timeout_s: 90,
@@ -144,7 +148,7 @@ impl Config {
             Err(err) if err.kind() == ErrorKind::NotFound => Map::new(),
             Err(err) => return Err(format!("{}: {err}", settings_file.display())),
         };
-        by_word(&mut flat);
+        fleetd_infra::settings_keyed::merge_shipped(&mut flat, fleetd_store::settings::catalog::shipped_fleet_json());
         let d = Self::default();
         Ok(Self {
             weight: read_int(&flat, "box_weight.weight", d.weight, 1, 100)?,
@@ -175,31 +179,6 @@ fn read_words(flat: &Map<String, Value>, key: &str, default: Vec<String>) -> Res
     arr.iter()
         .map(|item| item.as_str().map(str::to_owned).ok_or_else(|| format!("{key} is {val}; it must be a list of words")))
         .collect()
-}
-
-fn by_word(values: &mut Map<String, Value>) {
-    static CATALOG: std::sync::OnceLock<Option<Map<String, Value>>> = std::sync::OnceLock::new();
-    let catalog = CATALOG.get_or_init(|| {
-        serde_json::from_str::<Value>(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))
-            .ok()
-            .and_then(|v| v.get("keys").and_then(Value::as_object).cloned())
-    });
-    let Some(catalog) = catalog else { return };
-    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
-    for (key, over) in values.iter_mut() {
-        let Some(entry) = catalog.get(key) else { continue };
-        if entry.get("keyed").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
-        let Some(over_words) = words(over) else { continue };
-        let Some(base) = entry.get("default").and_then(words) else { continue };
-        *over = Value::Array(
-            fleetd_infra::settings_keyed::merge_words(&base, &over_words)
-                .into_iter()
-                .map(Value::String)
-                .collect(),
-        );
-    }
 }
 
 fn read_dropin_name(flat: &Map<String, Value>, key: &str, default: String) -> Result<String, String> {
@@ -488,19 +467,6 @@ fn read_memory_high(dir: &Path) -> PropVal {
     }
 }
 
-fn fnmatch_case(text: &str, pattern: &str) -> bool {
-    let (t, p): (Vec<char>, Vec<char>) = (text.chars().collect(), pattern.chars().collect());
-    let (mut ti, mut pi, mut star_p, mut star_t) = (0, 0, None, 0);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) { ti += 1; pi += 1; }
-        else if pi < p.len() && p[pi] == '*' { star_p = Some(pi); pi += 1; star_t = ti; }
-        else if let Some(sp) = star_p { pi = sp + 1; star_t += 1; ti = star_t; }
-        else { return false; }
-    }
-    while pi < p.len() && p[pi] == '*' { pi += 1; }
-    pi == p.len()
-}
-
 fn pane_slices(conf: &Config, manager: &Path) -> Vec<(String, u64)> {
     if manager.as_os_str().is_empty() { return Vec::new(); }
     let rules: Vec<(&str, u64)> = conf.pane_slices.iter().filter_map(|e| {
@@ -519,7 +485,7 @@ fn pane_slices(conf: &Config, manager: &Path) -> Vec<(String, u64)> {
         .collect();
     names.sort();
     names.into_iter()
-        .filter_map(|n| rules.iter().find(|(pat, _)| fnmatch_case(&n, pat)).map(|(_, w)| (n, *w)))
+        .filter_map(|n| rules.iter().find(|(pat, _)| fleetd_infra::glob::fnmatch_case(&n, pat)).map(|(_, w)| (n, *w)))
         .collect()
 }
 

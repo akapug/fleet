@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/akapug/fleet/client/internal/proto"
 )
@@ -18,6 +19,20 @@ const logPageLimit = 1 << 20
 // waitTimeoutMS is follow's job.wait timeout_ms — the server clamps it to
 // policy wait.max_ms; the client always asks for 30 s.
 const waitTimeoutMS = 30000
+
+func ServedBy(row map[string]any) string {
+	serves, _ := row["serves"].(map[string]any)
+	parts := make([]string, 0, 2)
+	for _, name := range []string{"seat", "lane"} {
+		if text, ok := serves[name].(string); ok && strings.TrimSpace(text) != "" {
+			parts = append(parts, strings.TrimSpace(text))
+		}
+	}
+	if len(parts) == 0 {
+		return "unnamed"
+	}
+	return strings.Join(parts, "/")
+}
 
 // QueueSummary renders only queue evidence: a retry lower bound is not a placement ETA.
 // Missing metadata from an older server stays unknown.
@@ -172,19 +187,49 @@ func FollowSeeing(b *Binding, project, jobID string, quiet bool, see func(map[st
 	return FollowSeeingVia(b, project, jobID, quiet, see, CallFollowing)
 }
 
+// WaitDeadline is the answer of a deadline-bound follow that ended with its job still running: the last job doc read,
+// the follow ends on the deadline, never a 30 s job.wait window past it. The caller (`fab job wait --timeout`) says
+// its one line from this and exits 124.
+type WaitDeadline struct{ Job map[string]any }
+
+func (e *WaitDeadline) Error() string {
+	return "fab: the wait ended on its timeout with the job still running"
+}
+
+// FollowDeadline is Follow with a deadline: the follow ends there with *WaitDeadline when the job still runs at the
+// deadline. A job that ends first still returns its terminal doc, nil error; a zero deadline never ends the follow.
+func FollowDeadline(b *Binding, project, jobID string, quiet bool, deadline time.Time) (map[string]any, error) {
+	return followVia(b, project, jobID, quiet, nil, CallFollowing, deadline)
+}
+
 // FollowSeeingVia follows with a caller-supplied wait transport. Job rendering
 // and the last seen revision remain owned by the follower.
 //
 // Every job.wait of one follow rides one job.wait.mux stream (FollowScope): one gateway channel, so one ssh client
 // and one forced door bridge, for the whole job rather than one per revision.
 func FollowSeeingVia(b *Binding, project, jobID string, quiet bool, see func(map[string]any), wait func(*Binding, proto.Request) (map[string]any, error)) (map[string]any, error) {
+	return followVia(b, project, jobID, quiet, see, wait, time.Time{})
+}
+
+func followVia(b *Binding, project, jobID string, quiet bool, see func(map[string]any), wait func(*Binding, proto.Request) (map[string]any, error), deadline time.Time) (map[string]any, error) {
 	b, end := FollowScope(b, project)
 	defer end()
 	var seen any // nil sends "seen_revision":null, as client.py does
 	var lastLine, saidNote, saidOverrun string
 	for {
+		// A deadline-bound follow asks each job.wait at most what is left of the deadline, so the wait ends on the
+		// deadline itself; the floor keeps a past-deadline poll one window, which the check below ends at once.
+		waitMS := int64(waitTimeoutMS)
+		if !deadline.IsZero() {
+			if left := time.Until(deadline).Milliseconds(); left < waitMS {
+				waitMS = left
+				if waitMS < 1 {
+					waitMS = 1
+				}
+			}
+		}
 		reply, err := wait(b, proto.Request{Op: "job.wait", Fields: map[string]any{
-			"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": waitTimeoutMS,
+			"project": project, "job": jobID, "seen_revision": seen, "timeout_ms": waitMS,
 		}})
 		if err != nil {
 			return nil, err
@@ -256,6 +301,10 @@ func FollowSeeingVia(b *Binding, project, jobID string, quiet bool, see func(map
 			errLine("job %s is UNKNOWN: %s. It is not repeated automatically. Next: read the node, then"+
 				" `fab job reconcile %s not-started|failed`", jobID, PyStr(job["reason"]), jobID)
 			return job, nil
+		}
+		// A job that ends first still returns above; the deadline ends a follow whose job still runs.
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return job, &WaitDeadline{Job: job}
 		}
 	}
 }

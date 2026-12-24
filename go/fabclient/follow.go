@@ -2,10 +2,12 @@ package fabclient
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strconv"
+	"strings"
 )
 
 const (
@@ -13,6 +15,20 @@ const (
 	waitTimeoutMS  = 30000
 	UnknownExitEnv = "FABD_EXIT_UNKNOWN"
 )
+
+func ServedBy(row map[string]any) string {
+	serves, _ := row["serves"].(map[string]any)
+	parts := make([]string, 0, 2)
+	for _, name := range []string{"seat", "lane"} {
+		if text, ok := serves[name].(string); ok && strings.TrimSpace(text) != "" {
+			parts = append(parts, strings.TrimSpace(text))
+		}
+	}
+	if len(parts) == 0 {
+		return "unnamed"
+	}
+	return strings.Join(parts, "/")
+}
 
 // QueueSummary renders only queue evidence: a retry lower bound is not a placement ETA.
 func QueueSummary(doc map[string]any) string {
@@ -29,6 +45,12 @@ func QueueSummary(doc map[string]any) string {
 	if deadline := queue["next_attempt_at"]; deadline != nil {
 		retry = "next attempt not before epoch " + PyStr(deadline)
 	}
+	return QueueReason(doc) + "; " + waited + wallLeft(doc) + "; " + retry + "; placement ETA unknown"
+}
+
+// QueueReason is why a waiting job has no node: fabd's last word on it, after what its caller holds it to.
+func QueueReason(doc map[string]any) string {
+	queue, _ := doc["queue"].(map[string]any)
 	reason := "placement reason unknown (not yet reported)"
 	if Truthy(doc["reason"]) {
 		reason = PyStr(doc["reason"])
@@ -36,7 +58,21 @@ func QueueSummary(doc map[string]any) string {
 	if Truthy(queue["waiting_on"]) {
 		reason = "waiting on the caller: " + PyStr(queue["waiting_on"]) + "; " + reason
 	}
-	return reason + "; " + waited + "; " + retry + "; placement ETA unknown"
+	return reason
+}
+
+// wallLeft says what a waiting job has left of the wall its caller declared: waiting takes none of it. Empty with
+// no declared wall, and for a row that carries none (the queued rows of status and capacity).
+func wallLeft(doc map[string]any) string {
+	declared, ok := NumIntOK(doc["declared_wall_ms"])
+	if !ok || doc["wall_by_ms"] != nil {
+		return ""
+	}
+	left, ok := NumIntOK(doc["yield_wall_left_ms"])
+	if !ok {
+		left = declared
+	}
+	return fmt.Sprintf("; wall %d of %d s left, not running while it waits", left/1000, declared/1000)
 }
 
 // Follow is client.py's follow(): the job.wait long-poll loop.
@@ -356,6 +392,63 @@ func VerifiedLogPath(doc, logReply map[string]any) string {
 	return ""
 }
 
+// lastLines writes the log's last n lines, read backwards in pages, for a tail whose one reply would not fit a frame.
+// The same bytes as job.log's own `lines`: a line ends at its newline, and the log's last byte ends none before it.
+func lastLines(b *Binding, project, jobID string, n int, out io.Writer) error {
+	page := func(offset, limit int64) (map[string]any, []byte, error) {
+		reply, err := CallRetrying(b, Request{Op: "job.log", Fields: map[string]any{
+			"project": project, "job": jobID, "offset": offset, "limit": limit,
+		}}, "")
+		if err != nil {
+			return nil, nil, err
+		}
+		data, err := B64Decode(Str(reply["text"]))
+		if err != nil {
+			return nil, nil, fmt.Errorf("fabd job.log page is not base64: %v", err)
+		}
+		return reply, data, nil
+	}
+	reply, _, err := page(0, 0)
+	if err != nil {
+		return err
+	}
+	total, ok := NumIntOK(reply["total"])
+	if !ok {
+		return fmt.Errorf("fabd job.log page carried no total")
+	}
+	var pages [][]byte // the newest first
+	for end, seen := total, 0; end > 0 && seen < n; {
+		start := max(0, end-logPageLimit)
+		var data []byte
+		for start+int64(len(data)) < end { // fabd's own page may be smaller than asked
+			_, more, err := page(start+int64(len(data)), end-start-int64(len(data)))
+			if err != nil {
+				return err
+			}
+			if len(more) == 0 {
+				return fmt.Errorf("fabd job.log ended at byte %d of %d", start+int64(len(data)), total)
+			}
+			data = append(data, more...)
+		}
+		for i := len(data) - 1; i >= 0; i-- {
+			if data[i] != '\n' || start+int64(i) == total-1 {
+				continue
+			}
+			if seen++; seen == n {
+				data = data[i+1:]
+				break
+			}
+		}
+		pages, end = append(pages, data), start
+	}
+	for i := len(pages) - 1; i >= 0; i-- {
+		if _, err := out.Write(pages[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Tail reads from the same job.log source as PrintLog/PrintWholeLog, reconnects across fabd
 // restarts via CallFollowing (matching Follow/wait), exits cleanly when the job reaches a
 // terminal state, and never fabricates a nonexistent `node:~/fab/logs/<job>` path.
@@ -380,6 +473,10 @@ func Tail(b *Binding, project, jobID string, lines int, hasLines bool, out, errO
 		page, err := CallFollowing(b, Request{Op: "job.log", Fields: map[string]any{
 			"project": project, "job": jobID, "lines": lines,
 		}})
+		var refused *Refused
+		if errors.As(err, &refused) && refused.Code == "TOO_LARGE" {
+			err = lastLines(b, project, jobID, lines, out)
+		}
 		if err != nil {
 			return 0, err
 		}

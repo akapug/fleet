@@ -1,8 +1,8 @@
 
+pub use fleetd_infra::settings_until::parse_until;
 use fleetd_infra::settings_until::{
     format_until_iso, parse_until_str, RECORDS as INFRA_RECORDS,
 };
-use fleetd_infra::time::UtcTimestamp;
 
 use super::val::{self, Value};
 
@@ -16,51 +16,6 @@ pub struct TimedView {
     pub expired: bool,
     pub malformed: bool,
     pub ended: Option<String>,
-}
-
-/// Parse `--until` (`30m`, `2h`, `1d`, `90s`, or RFC3339/ISO UTC timestamp) into `(unix_secs, canonical_iso)`.
-pub fn parse_until(raw: &str, now: f64) -> Result<(f64, String), String> {
-    let text = raw.trim();
-    if text.is_empty() {
-        return Err("until must be non-empty".to_string());
-    }
-    if let Some(secs) = parse_duration(text) {
-        if secs <= 0.0 {
-            return Err(format!("until {text:?} must be in the future"));
-        }
-        let target = (now + secs).floor();
-        let iso = format_iso(target).ok_or_else(|| format!("until {text:?} is out of range"))?;
-        return Ok((target, iso));
-    }
-    if let Some(ts) = UtcTimestamp::parse_rfc3339(text).or_else(|| UtcTimestamp::parse_iso_utc(text)) {
-        let target = ts.as_unix_f64();
-        if target <= now {
-            return Err(format!("until {text:?} is not in the future"));
-        }
-        let iso = format_iso(target).ok_or_else(|| format!("until {text:?} is out of range"))?;
-        return Ok((target, iso));
-    }
-    Err(format!(
-        "until {text:?} is not a duration (30m, 2h, 1d) or ISO UTC instant"
-    ))
-}
-
-fn parse_duration(text: &str) -> Option<f64> {
-    let (num_s, mult) = if let Some(s) = text.strip_suffix('s') {
-        (s, 1.0)
-    } else if let Some(s) = text.strip_suffix('m') {
-        (s, 60.0)
-    } else if let Some(s) = text.strip_suffix('h') {
-        (s, 3600.0)
-    } else {
-        let s = text.strip_suffix('d')?;
-        (s, 86400.0)
-    };
-    if num_s.is_empty() || !num_s.bytes().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let n: f64 = num_s.parse().ok()?;
-    Some(n * mult)
 }
 
 pub fn format_iso(epoch: f64) -> Option<String> {
@@ -154,6 +109,26 @@ pub fn live_restore(doc: &Value, key: &str, now: f64) -> Option<(Option<Value>, 
     let rec = doc.get(RECORDS)?.get(key)?;
     let exp = matching_deadline(rec, raw).ok().flatten()?;
     (now < exp).then(|| (restore_prior_pyjson(rec), rec.get("until").cloned().unwrap_or(Value::Null)))
+}
+
+/// Write `value` as `key`'s override and `after` as what stands past the end its record holds; the end itself, and every
+/// other field of the record, stay. For a key whose timed write is live.
+pub fn edit_live(doc: &mut [(String, Value)], key: &str, value: &Value, after: Option<&Value>) {
+    for (k, held) in doc.iter_mut() {
+        if k == key {
+            *held = value.clone();
+        }
+        let (true, Value::Object(records)) = (k == RECORDS, held) else { continue };
+        let Some((_, Value::Object(record))) = records.iter_mut().find(|(k, _)| k == key) else { continue };
+        for (field, v) in record.iter_mut() {
+            match field.as_str() {
+                "value" => *v = value.clone(),
+                "prior" | "was" => *v = after.cloned().unwrap_or(Value::Null),
+                "prior_present" => *v = Value::Bool(after.is_some()),
+                _ => {}
+            }
+        }
+    }
 }
 
 pub fn expired_note(doc: &Value, key: &str, now: f64) -> Option<String> {

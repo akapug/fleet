@@ -1,0 +1,13 @@
+{
+  "_from": "Guessed before the first score of 12-23 and not fitted.",
+  "text": 1,
+  "helpers": 0.3,
+  "edited": 2,
+  "edited_file": 0.7,
+  "same_file": 0.5,
+  "crate": 0.3,
+  "dependent": 0.05,
+  "past": 0.2,
+  "past_like": 0.4,
+  "functions": 2
+}

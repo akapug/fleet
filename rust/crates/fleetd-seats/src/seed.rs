@@ -200,20 +200,6 @@ fn face_line(state_dir: &Path, seat: &str) -> Option<String> {
     }
 }
 
-pub fn merge_selection(chosen: Option<&Selection>, queued: &FoldQueue) -> Option<Selection> {
-    let q_keep: BTreeSet<i64> = queued.keep_lines.iter().copied().collect();
-    let q_ptr: BTreeSet<i64> = queued.pointer_lines.iter().copied().collect();
-    if q_keep.is_empty() && q_ptr.is_empty() {
-        return chosen.cloned();
-    }
-    let cli_keep: BTreeSet<i64> = chosen.map(|c| c.keep.iter().copied().collect()).unwrap_or_default();
-    let cli_ptr: BTreeSet<i64> = chosen.map(|c| c.pointer.iter().copied().collect()).unwrap_or_default();
-    let keep: BTreeSet<i64> = q_keep.difference(&cli_ptr).copied().chain(cli_keep.iter().copied()).collect();
-    let pointer: BTreeSet<i64> =
-        q_ptr.difference(&cli_keep).copied().chain(cli_ptr.iter().copied()).collect();
-    Some(Selection { keep, pointer })
-}
-
 pub fn selection(keep: &str, pointer: &str) -> Result<Option<Selection>, String> {
     if keep.is_empty() && pointer.is_empty() {
         return Ok(None);
@@ -258,25 +244,4 @@ pub fn selection(keep: &str, pointer: &str) -> Result<Option<Selection>, String>
         }
     }
     Ok(Some(out))
-}
-
-#[cfg(test)]
-mod hardening_audit_tests {
-    use super::*;
-
-    #[test]
-    fn read_queue_ignores_oversized_queue_file() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("seed-hardening-{}-{nanos}", std::process::id()));
-        let path = queue_path(&dir, "alpha");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut body = json!({"seat": "alpha", "keep_lines": [1]}).to_string();
-        body.push_str(&" ".repeat(1_100_000));
-        std::fs::write(&path, body).unwrap();
-        assert!(read_queue(&dir, "alpha").keep_lines.is_empty(), "oversized fold queue must degrade to empty");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

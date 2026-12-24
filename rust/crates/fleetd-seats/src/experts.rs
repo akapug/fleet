@@ -263,6 +263,7 @@ pub fn read(global: &Path) -> Result<Table, String> {
     }
 }
 
+// writes: fleet's own
 fn write(global: &Path, table: &Table) -> Result<(), String> {
     let path = registry_path(global);
     let doc = serde_json::to_string_pretty(table).map_err(|e| e.to_string())?;
@@ -1395,6 +1396,7 @@ fn normalize_row_id(token: &str) -> Option<String> {
     ((8..=40).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit())).then(|| t.to_ascii_lowercase())
 }
 
+// writes: fleet's own
 fn append_seeds(transcript: Option<&str>, sid: &str, seeds: Vec<SeedRow>, task_seeds: Vec<SeedTask>, repo: Option<&str>, now: f64) -> Result<(Vec<Value>, Vec<Value>), String> {
     let (seed_rows, seed_tasks) = seed_texts(&seeds, &task_seeds);
     let texts: Vec<String> = seeds
@@ -1744,9 +1746,10 @@ fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
     run.stream_file = path.with_extension("stream.jsonl");
     let fork = run.clone();
     let fork_sid = sid.clone();
-    let started = std::thread::Builder::new().name(format!("expert-ask-{}", clip(&ask_id, 8))).spawn(move || {
+    let duty_name = format!("expert-ask-{}", clip(&ask_id, 8));
+    let started = std::thread::Builder::new().name(duty_name.clone()).spawn(move || {
         let _worker = worker;
-        let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::expert_fork::ask(&transcript, &fork_sid, &prompt, &fork, &id)))
+        let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold(&duty_name, || crate::expert_fork::ask(&transcript, &fork_sid, &prompt, &fork, &id))))
             .unwrap_or_else(|_| Err("the fork's thread panicked".to_owned().into()));
         match asked {
             Ok(ans) => {
@@ -1888,6 +1891,7 @@ fn ask_home(live: Result<Vec<Holder>, String>, transcript: Option<&Path>, homes:
 }
 
 /// The ask's record under `<global>/.state/experts/asks/<ask_id>.json`, which `ask --status` reads.
+// writes: fleet's own
 fn write_ask_record(global: &Path, ask_id: &str, payload: &Value) -> Result<(), String> {
     let path = ask_record_path(global, ask_id).ok_or_else(|| format!("invalid ask_id {ask_id}"))?;
     if let Some(dir) = path.parent() {

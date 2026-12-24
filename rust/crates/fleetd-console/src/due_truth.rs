@@ -13,8 +13,7 @@ pub const PATH: &str = "/due-truth";
 pub static PAGE: Page = Page {
     key: "due-truth",
     path: PATH,
-    title: "Due truth",
-    group: "",
+    title: "Done when promised",
     state: "experimental",
     cli: "fab task close ID NOTE --cause WORD; this page with ?format=json",
     reader: "due_truth.read",
@@ -145,7 +144,8 @@ pub fn rollup(rows: &[Value]) -> Value {
 
 /// The page's PageData: duty 8's stamped rows through the bound reader, folded by [`rollup`].
 pub fn read(tasks: Option<&TaskRows>, _settings: &crate::settings::ConsoleSettings) -> PageData {
-    match crate::home_work::task_rows(tasks) {
+    // The rows as duty 8 keeps them: home_work::task_rows is the Work list's projection, which drops every stamp this counts.
+    match tasks.ok_or_else(|| crate::home_work::TASKS_NOT_BOUND.to_owned()).and_then(|read| read()) {
         Ok(rows) => {
             let mut facts = Map::new();
             facts.insert("due_truth".into(), rollup(&rows));
@@ -167,24 +167,29 @@ pub fn read(tasks: Option<&TaskRows>, _settings: &crate::settings::ConsoleSettin
 pub fn draw(data: &PageData) -> String {
     if data.state == "unknown" {
         return format!(
-            "<h1>Due truth</h1><p class=\"notice warn\">UNKNOWN: {}</p>",
-            esc(data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("source unreadable"))
+            "{}{}",
+            crate::navplan::strip("burndown", "/burndown", &Map::new(), false),
+            crate::look::sheet("due-truth", &format!(
+                "<h2>Done when promised</h2><p class=\"notice warn\">Not read: {}</p>",
+                esc(data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("source unreadable"))
+            ))
         );
     }
     let doc = data.facts.get("due_truth").cloned().unwrap_or(Value::Null);
     let totals = doc.get("totals").cloned().unwrap_or(Value::Null);
+    let framed = |body: &str| format!("{}{}", crate::navplan::strip("burndown", "/burndown", &Map::new(), false), crate::look::sheet("due-truth", body));
     let mut out = format!(
-        "<h1>Due truth <small>{} kept, {} early, {} late across every stamped close and landing</small></h1>",
+        "<h2>Done when promised <small>{} on time, {} early, {} late, of the tasks that had a date</small></h2>",
         esc(&totals["kept"].to_string()),
         esc(&totals["early"].to_string()),
         esc(&totals["late"].to_string()),
     );
     let weeks = doc.get("weeks").and_then(Value::as_array).cloned().unwrap_or_default();
     if weeks.is_empty() {
-        out.push_str("<p class=\"sub\">No dated row has closed or landed yet — the first late close asks its --cause.</p>");
-        return out;
+        out.push_str("<p class=\"sub\">No task with a date has been finished yet.</p>");
+        return framed(&out);
     }
-    out.push_str("<div class=\"scroll\"><table class=\"cols\"><thead><tr><th>Week of</th><th>Kept</th><th>Early</th><th>Late</th><th>Closes</th><th>Lands</th><th>Late causes</th></tr></thead><tbody>");
+    out.push_str("<div class=\"scroll\"><table class=\"cols\"><thead><tr><th>Week of</th><th>On time</th><th>Early</th><th>Late</th><th>Closed</th><th>Landed</th><th>Why late</th></tr></thead><tbody>");
     for w in &weeks {
         let causes = w
             .get("causes")
@@ -208,13 +213,23 @@ pub fn draw(data: &PageData) -> String {
         ));
     }
     out.push_str("</tbody></table></div>");
-    out.push_str("<p class=\"sub\">A close or a landing stamps <code>due_truth</code>: given vs taken, kept/early/late, and on a late close one cause — waited-for-a-person, waited-for-a-machine, land-line, a-red, never-started, wrong-guess.</p>");
-    out
+    out.push_str("<p class=\"sub\">Counted when a task with a date is closed or its change lands. A late one names one reason.</p>");
+    framed(&out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stamped_row_of_the_ledger_is_counted() {
+        let row = json!({"id": "task/24055", "kind": "task", "state": "done", "title": "t", "created": 1_797_300_000.0, "due": 1_798_588_800.0,
+            "closed": {"at": 1_797_422_400.0}, "due_truth": {"given": 1_798_588_800.0, "taken_s": 102_729.7, "verdict": "early"}});
+        let bound: TaskRows = std::sync::Arc::new(move || Ok(vec![row.clone()]));
+        let data = read(Some(&bound), &crate::settings::ConsoleSettings::default());
+        assert_eq!(data.facts["due_truth"]["totals"], json!({"kept": 0, "early": 1, "late": 0, "events": 1}));
+        assert!(draw(&data).contains("1 early") && read(None, &crate::settings::ConsoleSettings::default()).state == "unknown");
+    }
 
     #[test]
     fn weeks_bucket_monday_start_and_causes_count_only_late() {

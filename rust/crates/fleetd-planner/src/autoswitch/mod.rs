@@ -6,7 +6,10 @@
 mod account_question;
 pub mod agy;
 mod chain_life;
+pub mod drain;
+pub mod helpers;
 mod login_end;
+mod near_wall;
 pub mod evidence;
 pub mod pace;
 pub mod rule;
@@ -106,6 +109,24 @@ impl DialogBinding {
 pub struct DialogPane {
     pub screen: String,
     pub binding: Option<DialogBinding>,
+    /// Why `binding` is None, as the pane's owner read said it.
+    pub why: Option<String>,
+}
+
+/// `seats.blocking_prompts` as this pass holds it, for the seats' own reader; unset, the reader takes the shipped rows.
+struct CliQuestions(Value);
+
+impl fleetd_seats::host::Settings for CliQuestions {
+    fn get(&self, key: &str) -> Result<Value, String> {
+        if key == fleetd_seats::cliprompt::KEY && self.0.is_array() { Ok(self.0.clone()) } else { Err(format!("{key} is not set")) }
+    }
+}
+
+impl DialogPane {
+    /// The one say of a pane whose owner is not proven, with the reason.
+    fn unproven(&self) -> String {
+        format!("its pane or conversation generation is UNKNOWN ({})", self.why.as_deref().unwrap_or("no reason given"))
+    }
 }
 
 /// A dialog write the host was asked for: `confirmed` when it answered sent, else UNKNOWN (`why`); `window` is the
@@ -176,18 +197,44 @@ fn read_doc_with(root: &Path, s: &Settings) -> Result<Option<Value>, String> {
     fleetd_infra::json::decode::<Value>(&bytes).map(Some).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The child-lane cuts the main-seat pace has made and that still stand at `now`: `{seat: (lanes, until)}`
-/// (crate::modes::Verdict::Trim, written by the agy and codex passes under `pace::TRIM_KEY`). Every door and width reader bounds the
-/// seat by it, its own word included (crate::capacity::Inputs::pace_cuts). An absent state file reads none; one that does not
-/// read is Err.
-pub fn pace_trims_with(root: &Path, s: &Settings, now: f64) -> Result<BTreeMap<String, (u64, f64)>, String> {
+/// The child-lane cuts the switch passes made and that still stand at `now`: `{seat: (lanes, until, what)}`: the main-seat
+/// pace's (crate::modes::Verdict::Trim, written by the agy and codex passes under `pace::TRIM_KEY`, what `pace cut`) and, while
+/// `autoswitch.prewall_drain_refuse` is on, the pre-wall drains (`drain::KEY`, 0 lanes, what `pre-wall drain`), the lower
+/// standing; and a pace rest that stands (`pace::REST_KEY`, 0 lanes: the seat answers asks only), read against the seat's own rest
+/// record, so a rest a hand ended early cuts nothing. Every door and width reader bounds the seat by it, its own word included (crate::capacity::Inputs::pace_cuts).
+/// An absent state file reads none; one that does not read is Err.
+pub fn lane_cuts_with(root: &Path, s: &Settings, now: f64) -> Result<BTreeMap<String, (u64, f64, &'static str)>, String> {
     let Some(doc) = read_doc_with(root, s)? else { return Ok(BTreeMap::new()) };
-    Ok(doc.get(pace::TRIM_KEY).and_then(Value::as_object).into_iter().flatten()
-        .filter_map(|(seat, row)| Some((seat.clone(), (row["lanes"].as_u64()?, row["until"].as_f64().filter(|u| *u > now)?)))).collect())
+    let rows = |key: &str| doc.get(key).and_then(Value::as_object).into_iter().flatten()
+        .filter_map(|(seat, row)| Some((seat.clone(), row["lanes"].as_u64(), row["until"].as_f64().filter(|u| *u > now)?)))
+        .collect::<Vec<_>>();
+    let mut cuts: BTreeMap<String, (u64, f64, &'static str)> = rows(pace::TRIM_KEY).into_iter()
+        .filter_map(|(seat, lanes, until)| Some((seat, (lanes?, until, "pace cut")))).collect();
+    if s.flag(drain::REFUSE_KEY) {
+        for (seat, _, until) in rows(drain::KEY) {
+            cuts.insert(seat, (0, until, "pre-wall drain"));
+        }
+    }
+    for (seat, _, until) in rows(pace::REST_KEY) {
+        if fleetd_seats::lifecycle::read_rest(root, &seat).standing(now).is_some_and(|r| r.until == Some(until)) {
+            cuts.insert(seat, (0, until, "pace rest, answers only"));
+        }
+    }
+    Ok(cuts)
 }
 
 /// The words a host's refusal carries for a pane handle it has dropped: no later read of that handle can answer.
 const PANE_GONE: &str = "terminal_handle_stale";
+
+/// An ask that waits for a seat's answer, as chat's own record names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAsk {
+    pub id: String,
+    pub room: String,
+    pub from: String,
+    /// The seat has read it.
+    pub seen: bool,
+}
 
 /// Other duties' effects, bound by the front. Every arm defaults to NOT_BOUND, never to a pretended success.
 pub trait Seams: Send + Sync {
@@ -207,9 +254,15 @@ pub trait Seams: Send + Sync {
     /// `Err` is a refusal before stop; a failure after stop must return `Started` with `queued` set.
     fn relaunch(&self, _seat: &str, _ask: &Relaunch) -> Result<Started, String> { Err(NOT_BOUND.into()) }
     fn lift(&self, _seat: &str, _episode: &str, _why: &str) -> Result<String, String> { Err(NOT_BOUND.into()) }
-    fn park(&self, _seat: &str, _until: f64, _why: &str) -> Result<String, String> { Err(NOT_BOUND.into()) }
+    /// Rest the seat until `until`; `answers`: it still answers the asks put to it (a rest for pace), so its watch stays armed.
+    fn park(&self, _seat: &str, _until: f64, _why: &str, _answers: bool) -> Result<String, String> { Err(NOT_BOUND.into()) }
     /// End the seat's standing rest (the agy pace pass ends only a rest it wrote).
     fn unrest(&self, _seat: &str, _why: &str) -> Result<String, String> { Err(NOT_BOUND.into()) }
+    /// The asks another seat or the owner put to this one that wait for its answer, as chat's own record reads them.
+    fn open_asks(&self, _seat: &str) -> Result<Vec<OpenAsk>, String> { Err(NOT_BOUND.into()) }
+    /// Type `line` into the seat's pane through the pace rest that began at `rest_at`, and through no other hold. `Err` must mean
+    /// nothing was typed.
+    fn put_ask(&self, _seat: &str, _rest_at: f64, _line: &str) -> Result<String, String> { Err(NOT_BOUND.into()) }
     /// The seat's first named lead in the paging order (room project, outbox project, integrator).
     fn lead(&self, _seat: &str) -> Result<Option<String>, String> { Err(NOT_BOUND.into()) }
     /// The last screen and the identity that owns it, from one observation. `None` binding means unproved identity;
@@ -241,6 +294,9 @@ pub trait Seams: Send + Sync {
     /// seat read between turns, and an `Err` is UNKNOWN: neither is evidence of work. The agy pass asks it before it
     /// treats a wall park or banner as in force, so a seat waiting on its helpers is never read as quiet.
     fn working(&self, _seat: &str) -> Result<Option<String>, String> { Err(NOT_BOUND.into()) }
+    /// The state word `fleet seat state` shows for a seat whose own process that same reader proves gone (Asleep, ...).
+    /// `None` is a seat not proven gone; an `Err` is UNKNOWN.
+    fn stopped(&self, _seat: &str) -> Result<Option<String>, String> { Err(NOT_BOUND.into()) }
     /// One chat row as the autoswitch machine label, in `room` or as a DM to `dm`, once per `key`.
     fn say(&self, _room: &str, _text: &str, _dm: Option<&str>, _key: Option<&str>) -> Result<(), String> { Err(NOT_BOUND.into()) }
     fn page_owner(&self, _title: &str, _body: &str) -> Result<String, String> { Err(NOT_BOUND.into()) }
@@ -279,6 +335,12 @@ fn hold_pass(root: &Path, pass: std::thread::JoinHandle<()>) {
         !held.is_empty()
     });
     map.entry(pass_key(root)).or_default().push(pass);
+}
+
+/// Whether a live pass started under `root` still runs.
+fn pass_runs(root: &Path) -> bool {
+    LIVE_PASSES.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&pass_key(root)).is_some_and(|held| held.iter().any(|p| !p.is_finished()))
 }
 
 /// Wait up to `bound` for every live autoswitch pass started under `root` to finish and save state.
@@ -334,7 +396,7 @@ pub fn serve(call: &Verb, args: &[String]) -> CliAnswer {
     let log_path = log_path(call.state_root, &s);
     let (root, now, (tx, rx)) = (call.state_root.to_path_buf(), call.now, mpsc::sync_channel::<Result<CliAnswer, String>>(1));
     let spawned = std::thread::Builder::new().name(PASS_THREAD.into()).spawn(move || {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_loaded(&root, s, seams.as_ref(), now, false, threshold, None, moves, "pass"))) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold(PASS_THREAD, || run_loaded(&root, s, seams.as_ref(), now, false, threshold, None, moves, "pass")))) {
             Ok(ans) => { let _ = tx.send(Ok(ans)); }
             Err(payload) => { let (kind, words) = panic_words(payload.as_ref()); drop(payload); append_incident_log(&log_path, now, &kind); let _ = tx.send(Err(words)); }
         }
@@ -380,6 +442,7 @@ fn log_path(root: &Path, s: &Settings) -> PathBuf {
 /// every 300 s keeps the file in the low megabytes, never growing without end.
 const LOG_ROTATE_BYTES: u64 = 8 << 20;
 
+// writes: fleet's own
 fn append_log_line(log_path: &Path, now: f64, msg: &str) {
     if let Some(dir) = log_path.parent() { let _ = fleetd_infra::fs::create_private_dirs(dir); }
     if std::fs::symlink_metadata(log_path).is_ok_and(|m| m.is_file() && m.len() > LOG_ROTATE_BYTES) {
@@ -404,7 +467,15 @@ struct KickState {
     /// Counts the kicks taken: a newer kick ends the older one's question follow.
     kicks: u64,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// The looks between two passes (`watch_wall`), and when they end unless a pass asks for more.
+    watch: Option<std::thread::JoinHandle<()>>,
+    watch_until: Option<Instant>,
+    /// The looks after a timer's pass that moved the fleet home (`follow_pass`).
+    follow: Option<std::thread::JoinHandle<()>>,
 }
+
+/// How long a timer's pass is followed: the looks end before the next pass, one `autoswitch.every` (300 s) after it began.
+pub const FOLLOW_PASS: Duration = Duration::from_secs(240);
 
 /// Coalesced refusal-kick controller: one pending pass at a time, waits `autoswitch.kick_settle_s`, runs a live
 /// autoswitch pass, appends its summary line to `autoswitch.log_file`, and exits cleanly on `stop()`.
@@ -434,13 +505,13 @@ impl Kicker {
     pub fn new() -> Self { Self::default() }
 
     pub fn stop(&self) {
-        let worker = {
+        let held = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.stopped = true;
             self.wake.notify_all();
-            st.worker.take()
+            [st.worker.take(), st.watch.take(), st.follow.take()]
         };
-        if let Some(h) = worker { let _ = h.join(); }
+        for h in held.into_iter().flatten() { let _ = h.join(); }
     }
 
     /// Observe a served hook event: kick one autoswitch pass on a weekly-limit refusal from `StopFailure`
@@ -496,7 +567,7 @@ impl Kicker {
             let lp = log_path(&root, &s);
             // A kick has no caller, so it moves no seat: the timer's next pass does (`may_move_seats`). Its one log line is
             // the pass's own (`run_loaded`), headed as the kick's.
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_loaded(&root, s, seams.as_ref(), now, false, None, None, false, KICK_HEAD))) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold("autoswitch-kick", || run_loaded(&root, s, seams.as_ref(), now, false, None, None, false, KICK_HEAD)))) {
                 Ok(_) => {}
                 Err(payload) => {
                     let (kind, _) = panic_words(payload.as_ref());
@@ -506,7 +577,7 @@ impl Kicker {
             }
             // The next refusal may kick again while this one follows the move's questions.
             drop(guard);
-            this.follow_questions(&root, seams.as_ref(), mine);
+            fleetd_infra::dutyio::fold("autoswitch-kick", || this.follow_questions(&root, seams.as_ref(), mine, None));
         });
         match spawned {
             Ok(h) => {
@@ -523,8 +594,67 @@ impl Kicker {
 }
 
 impl Kicker {
+    pub fn watch_wall(self: &Arc<Self>, root: &Path, seams: Bound) {
+        let Ok(s) = Settings::load(root) else { return };
+        let (every, span) = (s.number("autoswitch.wall_look_every_s").unwrap_or(0.0), s.number("autoswitch.wall_look_for_s").unwrap_or(0.0));
+        if !(every > 0.0 && span > 0.0) { return; }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stopped { return; }
+        st.watch_until = Some(Instant::now() + safe_secs(span, 86_400.0, 0.0));
+        if st.watch.as_ref().is_some_and(|h| !h.is_finished()) { return; }
+        let (this, root) = (Arc::clone(self), root.to_path_buf());
+        // A thread that does not start leaves the timer's passes, as before.
+        st.watch = std::thread::Builder::new().name("autoswitch-wall-look".into()).spawn(move || this.wall_looks(&root, seams.as_ref(), every)).ok();
+    }
+
+    fn wall_looks(&self, root: &Path, seams: &dyn Seams, every: f64) {
+        loop {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (st, _) = self.wake.wait_timeout_while(st, safe_secs(every, 3600.0, 60.0), |x| !x.stopped).unwrap_or_else(|e| e.into_inner());
+            if st.stopped || st.watch_until.is_none_or(|until| Instant::now() > until) { return; }
+            let mine = st.kicks;
+            drop(st);
+            let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold("autoswitch-wall-look", || wall_look(root, seams, now)))) {
+                Ok(WallLook::Again) => {}
+                Ok(WallLook::Away) => return,
+                Ok(WallLook::Passed) => fleetd_infra::dutyio::fold("autoswitch-wall-look", || self.follow_questions(root, seams, mine, None)),
+                Err(payload) => {
+                    let (kind, _) = panic_words(payload.as_ref());
+                    drop(payload);
+                    if let Ok(s) = Settings::load(root) { append_log_line(&log_path(root, &s), now, &format!("look: the weekly wall look failed ({kind})")); }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A TIMER'S PASS THAT MOVED THE FLEET HOME IS FOLLOWED AS A KICK'S IS. Called as the pass's verb answers, which
+    /// may be before the pass ends: that end is waited for here, on a thread of its own, and no caller waits. The looks
+    /// ([`Kicker::follow_questions`]) hold the pass lock one at a time, end `span` from now at the latest, so the next
+    /// pass finds it free, and end at once at `stop()`, but for a look under way. A pass that moved nothing starts
+    /// none.
+    pub fn follow_pass(self: &Arc<Self>, root: &Path, seams: Bound, span: Duration) {
+        let end = Instant::now() + span;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stopped || st.follow.as_ref().is_some_and(|h| !h.is_finished()) || !(pass_runs(root) || moved_lately(root)) { return; }
+        let (this, root) = (Arc::clone(self), root.to_path_buf());
+        // A thread that does not start leaves the timer's passes, as before.
+        st.follow = std::thread::Builder::new().name("autoswitch-follow".into()).spawn(move || {
+            while pass_runs(&root) {
+                let st = this.state.lock().unwrap_or_else(|e| e.into_inner());
+                let (st, _) = this.wake.wait_timeout_while(st, Duration::from_secs(1), |x| !x.stopped).unwrap_or_else(|e| e.into_inner());
+                if st.stopped || Instant::now() >= end { return; }
+            }
+            if !moved_lately(&root) { return; }
+            // A newer kick ends these looks: it makes a pass and looks of its own.
+            let mine = this.state.lock().unwrap_or_else(|e| e.into_inner()).kicks;
+            fleetd_infra::dutyio::fold("autoswitch-follow", || this.follow_questions(&root, seams.as_ref(), mine, Some(end)));
+        }).ok();
+    }
+
     /// THE QUESTION COMES AFTER THE MOVE: Claude Code asks a seat which account its session goes on with at the seat's next message, a minute or two after the pass a limit refusal started moved the fleet home, and the timer's next pass is up to its period (300 s) away.
-    fn follow_questions(&self, root: &Path, seams: &dyn Seams, mine: u64) {
+    fn follow_questions(&self, root: &Path, seams: &dyn Seams, mine: u64, end: Option<Instant>) {
         let Ok(s) = Settings::load(root) else { return };
         let (window, every) = (s.number("autoswitch.account_question_follow_s").unwrap_or(0.0), s.number("autoswitch.account_question_follow_every_s").unwrap_or(0.0));
         if !(window > 0.0 && every > 0.0 && window.is_finite() && every.is_finite()) {
@@ -535,12 +665,14 @@ impl Kicker {
         if alias_moved_ago(root, &s, start).is_none_or(|ago| ago >= window) {
             return;
         }
-        // Bounded by the window over the step, whatever the clock does.
-        for _ in 0..=(window / every).ceil().min(100_000.0) as u64 {
+        // Bounded by the window over the shortest step, whatever the clock does.
+        for _ in 0..=(window / follow_wait(0.0, every)).ceil().min(100_000.0) as u64 {
+            let at = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
+            let step = follow_wait(alias_moved_ago(root, &s, at).unwrap_or(f64::MAX), every);
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let (st, _) = self.wake.wait_timeout_while(st, safe_secs(every, 3600.0, 0.0), |x| !x.stopped && x.kicks == mine)
+            let (st, _) = self.wake.wait_timeout_while(st, safe_secs(step, 3600.0, 0.0), |x| !x.stopped && x.kicks == mine)
                 .unwrap_or_else(|e| e.into_inner());
-            if st.stopped || st.kicks != mine {
+            if st.stopped || st.kicks != mine || end.is_some_and(|end| Instant::now() >= end) {
                 return;
             }
             drop(st);
@@ -566,6 +698,40 @@ impl Kicker {
     }
 }
 
+/// The head of the log line a pass a wall look started writes.
+pub const WALL_HEAD: &str = "look: the account is due to be left before its weekly wall";
+
+enum WallLook { Again, Away, Passed }
+
+/// One look (`Kicker::watch_wall`) under the pass lock (a pass holding it answers for itself), then a pass when one is due. It
+/// has no caller, so like a kick it moves no seat.
+fn wall_look(root: &Path, seams: &dyn Seams, now: f64) -> WallLook {
+    let Ok(s) = Settings::load(root) else { return WallLook::Away };
+    let near = {
+        let lock = state_dir(root).join(format!("{}.lock", s.text("autoswitch.lock_file")));
+        let _held = match LockGuard::try_exclusive(&lock) {
+            Ok(held) => held,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return WallLook::Again,
+            Err(_) => return WallLook::Away,
+        };
+        let mut pass = Pass::new(root, s, seams, now, false);
+        let near = pass.look_at_wall();
+        pass.flush(&mut Vec::new());
+        near
+    };
+    if !near.due { return if near.close { WallLook::Again } else { WallLook::Away }; }
+    let Ok(s) = Settings::load(root) else { return WallLook::Away };
+    run_loaded(root, s, seams, now, false, None, None, false, WALL_HEAD);
+    WallLook::Passed
+}
+
+/// Whether the fleet home moved so lately that its seats are still looked at for the question (`autoswitch.account_question_follow_s`).
+fn moved_lately(root: &Path) -> bool {
+    let Ok(s) = Settings::load(root) else { return false };
+    let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
+    s.number("autoswitch.account_question_follow_s").is_some_and(|window| alias_moved_ago(root, &s, now).is_some_and(|ago| ago < window))
+}
+
 /// Seconds since the fleet home alias symlink last moved, or None when no alias exists.
 fn alias_moved_ago(root: &Path, s: &Settings, now: f64) -> Option<f64> {
     let raw = s.text("accounts.fleet_home_path");
@@ -576,6 +742,12 @@ fn alias_moved_ago(root: &Path, s: &Settings, now: f64) -> Option<f64> {
     let alias = crate::meters::expand(&raw.replace("{fleet}", &fleet));
     let moved = alias.symlink_metadata().ok()?.mtime() as f64;
     Some(now - moved)
+}
+
+/// Seconds to the next look `ago` seconds after the move: a quarter of `ago`, from a quarter of `every` up to
+/// `every` (`autoswitch.account_question_follow_every_s`).
+fn follow_wait(ago: f64, every: f64) -> f64 {
+    (ago / 4.0).clamp(every / 4.0, every)
 }
 
 /// The head of the log line a kick's question look writes when it said anything.
@@ -592,7 +764,10 @@ fn look_loaded(root: &Path, s: Settings, seams: &dyn Seams, now: f64, window: f6
     let lock = state_dir(root).join(format!("{}.lock", s.text("autoswitch.lock_file")));
     let _held = match LockGuard::try_exclusive(&lock) {
         Ok(held) => held,
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            append_log_line(&log, now, &format!("{LOOK_HEAD}: this look read no pane, another pass holds the lock"));
+            return true;
+        }
         Err(_) => return false,
     };
     let mut pass = Pass::new(root, s, seams, now, false);
@@ -680,6 +855,9 @@ fn refuse(note: String) -> CliAnswer {
 type HeldReading = (f64, Option<f64>, f64);
 /// An off-home config dir's seats and their sessions (seat -> session).
 type OffHome = (Vec<String>, BTreeMap<String, Option<String>>);
+type PassCensus = Result<(Vec<Proc>, Option<String>), String>;
+type PassRecords = Result<Vec<(String, Value)>, String>;
+type PassModes = Result<BTreeMap<String, crate::modes::Mode>, String>;
 
 /// One pass: its settings, rule, seams, clock and the state file it merges into.
 pub struct Pass<'a> {
@@ -696,17 +874,33 @@ pub struct Pass<'a> {
     /// Why the state file did not read at the pass's start (None when it read); carried into the unreadable warning.
     state_err: Option<String>,
     dirty: BTreeSet<String>,
+    /// Per-pass read caches shared across stages (dialogs, refusals, off-home, helpers, agy, pace) and invalidated on
+    /// every seam mutation so steady-state passes walk /proc, seat records, and switch modes once instead of 4x+.
+    pass_census: std::cell::RefCell<Option<PassCensus>>,
+    pass_records: std::cell::RefCell<Option<PassRecords>>,
+    pass_modes: std::cell::RefCell<Option<PassModes>>,
 }
 
 const HEADROOM_PAGED: &str = "headroom_paged";
+/// The state keys of the last `switchrule.excluded_homes` that read, and of whether one that does not was said.
+const EXCLUDED_READ: &str = "excluded_homes_read";
+const EXCLUDED_UNREAD: &str = "excluded_homes_unread_said";
 /// The state key of a switch left unrecorded pass after pass: its target, the passes running, since when, and whether it paged.
 const STREAK: &str = "unrecorded_streak";
+/// Each held dialog debt's last said (debt, reason), so the line is said once per change (`Pass::dialogs`).
+const HELD_SAID: &str = "dialog_held_said";
 const RETIRING: &str = "retiring account";
 
 impl<'a> Pass<'a> {
     pub fn new(root: &Path, s: Settings, seams: &'a dyn Seams, now: f64, dry: bool) -> Pass<'a> {
         let rule = Rule::of(&s);
-        let mut p = Pass { root: root.to_path_buf(), s, rule, seams, now, dry, moves: true, state: Map::new(), state_readable: false, state_err: None, dirty: BTreeSet::new() };
+        let mut p = Pass {
+            root: root.to_path_buf(), s, rule, seams, now, dry, moves: true,
+            state: Map::new(), state_readable: false, state_err: None, dirty: BTreeSet::new(),
+            pass_census: std::cell::RefCell::new(None),
+            pass_records: std::cell::RefCell::new(None),
+            pass_modes: std::cell::RefCell::new(None),
+        };
         // Switching still treats unreadable state as empty; only deduplicated delivery needs to tell them apart.
         match p.read_state(&p.state_path()) {
             Ok(doc) => {
@@ -715,7 +909,32 @@ impl<'a> Pass<'a> {
             }
             Err(e) => p.state_err = Some(e),
         }
+        p.hold_out();
         p
+    }
+
+    /// AN EXCLUSION LIST THAT DOES NOT READ HOLDS OUT WHAT IT LAST HELD. `switchrule.excluded_homes` set to something
+    /// that is no list of words read as empty, so the next wall could move the fleet home onto an excluded account. The
+    /// move itself never waits for the list: every seat would stand at the wall. So the last list read is kept in the
+    /// state file and stands in until the setting reads again.
+    fn hold_out(&mut self) {
+        let list = self.s.get("switchrule.excluded_homes");
+        if !fleetd_seats::accountpage::words_read(&list) {
+            for email in self.get(EXCLUDED_READ).as_array().into_iter().flatten().filter_map(Value::as_str).filter(|w| *w != "none").map(str::to_owned).collect::<Vec<_>>() {
+                if !self.rule.excluded(&email) { self.rule.excluded.push(email); }
+            }
+        } else if self.state_readable {
+            if *self.get(EXCLUDED_READ) != list && !(self.get(EXCLUDED_READ).is_null() && list == json!([])) { self.set(EXCLUDED_READ, list); }
+            if !self.get(EXCLUDED_UNREAD).is_null() { self.set(EXCLUDED_UNREAD, Value::Null); }
+        }
+    }
+
+    /// The line for an exclusion list that does not read, once until it reads again.
+    fn unread_exclusions(&mut self) -> Option<String> {
+        if fleetd_seats::accountpage::words_read(&self.s.get("switchrule.excluded_homes")) || *self.get(EXCLUDED_UNREAD) == true { return None; }
+        self.set(EXCLUDED_UNREAD, json!(true));
+        Some(format!("the list of excluded accounts did not read (switchrule.excluded_homes): the switch goes on and holds out {}",
+            if self.rule.excluded.is_empty() { "nobody, for no earlier list is kept".to_owned() } else { format!("those it last read: {}", self.rule.excluded.join(", ")) }))
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -742,6 +961,46 @@ impl<'a> Pass<'a> {
         self.state.get(key).unwrap_or(&Value::Null)
     }
 
+    pub(super) fn pass_census_with_gap(&self) -> Result<(Vec<Proc>, Option<String>), String> {
+        let mut slot = self.pass_census.borrow_mut();
+        if let Some(cached) = slot.as_ref() {
+            return cached.clone();
+        }
+        let fresh = self.seams.census_with_gap();
+        *slot = Some(fresh.clone());
+        fresh
+    }
+
+    pub(super) fn pass_census(&self) -> Result<Vec<Proc>, String> {
+        self.pass_census_with_gap().map(|(procs, _)| procs)
+    }
+
+    pub(super) fn pass_records(&self) -> Result<Vec<(String, Value)>, String> {
+        let mut slot = self.pass_records.borrow_mut();
+        if let Some(cached) = slot.as_ref() {
+            return cached.clone();
+        }
+        let fresh = self.seams.records();
+        *slot = Some(fresh.clone());
+        fresh
+    }
+
+    pub(super) fn pass_switch_modes(&self) -> Result<BTreeMap<String, crate::modes::Mode>, String> {
+        let mut slot = self.pass_modes.borrow_mut();
+        if let Some(cached) = slot.as_ref() {
+            return cached.clone();
+        }
+        let fresh = crate::reading::switch_modes_at(&self.root, self.now);
+        *slot = Some(fresh.clone());
+        fresh
+    }
+
+    pub(super) fn invalidate_pass_reads(&self) {
+        self.pass_census.borrow_mut().take();
+        self.pass_records.borrow_mut().take();
+        self.pass_modes.borrow_mut().take();
+    }
+
     /// Merge one key into the state file at the pass's end; a dry pass writes nothing.
     pub fn set(&mut self, key: &str, value: Value) {
         if !self.dry {
@@ -750,6 +1009,7 @@ impl<'a> Pass<'a> {
         }
     }
 
+    // writes: fleet's own
     fn flush(&mut self, lines: &mut Vec<String>) {
         if self.dirty.is_empty() {
             return;
@@ -806,6 +1066,7 @@ impl<'a> Pass<'a> {
     /// the sibling marker, so repeated unreadable passes post once and one good read re-arms it; a dry pass writes no
     /// marker, clears none and posts no row. No phone page, no account details, no change to HEADROOM_PAGED or to
     /// candidate eligibility. A marker write that fails after the post is said in the pass's lines, not hidden.
+    // writes: fleet's own
     pub fn warn_unreadable_state(&self, lines: &mut Vec<String>) {
         if self.dry {
             return;
@@ -1041,6 +1302,7 @@ impl Pass<'_> {
 
     /// Point the alias at `target` in one rename under the alias parent's lock -> (ok, detail). Only a symlink is replaced,
     /// never the owner's own ~/.claude; the prior target is recorded first (accounts.fleet_home_history_max newest first).
+    // writes: fleet's own
     pub fn retarget(&self, target: &str, dry: bool) -> (bool, String) {
         let Some(alias) = self.alias() else { return (false, "accounts.fleet_home_path admits no alias".into()) };
         let Some(real_t) = Path::new(target).is_absolute().then(|| real(Path::new(target))).flatten() else {
@@ -1100,17 +1362,18 @@ impl Pass<'_> {
     }
 
     // -- the readings ------------------------------------------------------------------------------------------------
+    /// One account's entry in the usage reader's record.
+    fn usage_entry(&self, email: &str) -> Result<Value, String> {
+        let path = self.expand("planner.usage_record");
+        let doc = read_json(&path, self.bytes("planner.pace_record_max_bytes")).map_err(|e| format!("the usage reader's record did not read ({e})"))?;
+        let want = email.to_lowercase();
+        doc["accounts"].as_object().and_then(|a| a.iter().find(|(k, _)| k.to_lowercase() == want)).map(|(_, e)| e.clone())
+            .ok_or_else(|| "the usage reader holds no reading of it".into())
+    }
+
     /// (live reading or why not, held (percent, reset, at) from the usage reader's record) for one account.
     fn usage(&self, email: &str) -> (Result<Reading, String>, Option<HeldReading>) {
-        let path = self.expand("planner.usage_record");
-        let doc = match read_json(&path, self.bytes("planner.pace_record_max_bytes")) {
-            Ok(d) => d,
-            Err(e) => return (Err(format!("the usage reader's record did not read ({e})")), None),
-        };
-        let want = email.to_lowercase();
-        let Some(e) = doc["accounts"].as_object().and_then(|a| a.iter().find(|(k, _)| k.to_lowercase() == want)).map(|(_, e)| e) else {
-            return (Err("the usage reader holds no reading of it".into()), None);
-        };
+        let e = match self.usage_entry(email) { Ok(e) => e, Err(why) => return (Err(why), None) };
         let gauge = |label: &str| e["gauges"].as_array().into_iter().flatten().find(|g| g["label"] == label).cloned().unwrap_or(Value::Null);
         let (week, five) = (gauge("7d"), gauge("5h"));
         let pct = |g: &Value| g["utilization"].as_f64().map(|u| (u * 10000.0).round() / 100.0);
@@ -1191,6 +1454,9 @@ impl Pass<'_> {
             .and_then(|c| c["offset"].as_u64()).filter(|o| *o <= m.len() && m.len() - *o <= line_max);
         let (dev, ino) = (m.dev(), m.ino());
         if let Some(from) = held {
+            if from == m.len() {
+                return Ok((Vec::new(), json!({"dev": dev, "ino": ino, "offset": from}), None));
+            }
             // Resume after the last complete row and read on to the end: one pass catches up however far behind it is.
             let (rows, offset, over) = Self::stream_rows(f, from, needle, false)?;
             return Ok((rows, json!({"dev": dev, "ino": ino, "offset": offset}), Self::over_problem(over, line_max)));
@@ -1280,10 +1546,13 @@ impl Pass<'_> {
 
     /// New refusal events of `sessions` under `home` since `floor`; unread transcripts named in `problems`.
     fn session_refusals(&mut self, home: &Path, sessions: &BTreeMap<String, Option<String>>, floor: f64, problems: &mut Vec<String>) -> Vec<Event> {
+        const REFUSAL_CURSOR_MIN_HOLD_S: f64 = 3600.0;
+        const REFUSAL_CURSOR_MAX_ENTRIES: usize = 512;
         let words = self.s.words("autoswitch.refusal_words");
         let window = self.num("autoswitch.refusal_window_s");
+        let cursor_hold = window.max(REFUSAL_CURSOR_MIN_HOLD_S);
         let mut cursors: Map<String, Value> = self.get("refusal_transcript_offsets").as_object().cloned().unwrap_or_default();
-        cursors.retain(|_, c| c["at"].as_f64().is_some_and(|at| self.now - at <= window));
+        cursors.retain(|_, c| c["at"].as_f64().is_some_and(|at| self.now - at <= cursor_hold));
         let (mut seen, mut out) = (BTreeSet::new(), Vec::new());
         for (session, seat) in sessions {
             let name = seat.clone().unwrap_or_else(|| session.chars().take(8).collect());
@@ -1296,13 +1565,18 @@ impl Pass<'_> {
                     .is_some_and(|d| d.as_secs_f64() < floor) {
                     continue;
                 }
-                let key = path.display().to_string();
-                let rows = match Self::tail_rows(&path, self.bytes("autoswitch.refusal_tail_bytes"), "\"isApiErrorMessage\"", cursors.get(&key)) {
+                let raw_key = path.display().to_string();
+                let key = std::fs::canonicalize(&path).map_or_else(|_| raw_key.clone(), |p| p.display().to_string());
+                let held_cursor = cursors.get(&key).or_else(|| cursors.get(&raw_key));
+                let rows = match Self::tail_rows(&path, self.bytes("autoswitch.refusal_tail_bytes"), "\"isApiErrorMessage\"", held_cursor) {
                     Ok((rows, mut c, problem)) => {
                         if let Some(p) = problem {
                             problems.push(format!("{name}: {p}"));
                         }
                         c["at"] = json!(self.now);
+                        if raw_key != key {
+                            cursors.remove(&raw_key);
+                        }
                         cursors.insert(key.clone(), c);
                         rows
                     }
@@ -1324,6 +1598,13 @@ impl Pass<'_> {
                         out.push(Event { id, at, session: session.clone(), seat: seat.clone(), reset_at: reset_said(&self.s, &text, self.now) });
                     }
                 }
+            }
+        }
+        if cursors.len() > REFUSAL_CURSOR_MAX_ENTRIES {
+            let mut by_age: Vec<(String, f64)> = cursors.iter().map(|(k, v)| (k.clone(), v["at"].as_f64().unwrap_or(0.0))).collect();
+            by_age.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (old_k, _) in by_age.into_iter().take(cursors.len() - REFUSAL_CURSOR_MAX_ENTRIES) {
+                cursors.remove(&old_k);
             }
         }
         self.set("refusal_transcript_offsets", Value::Object(cursors));
@@ -1461,8 +1742,9 @@ fn reset_said(s: &Settings, text: &str, now: f64) -> Option<f64> {
 }
 
 /// The settings the candidate evidence is stamped with: exactly the rule keys the switch's decision reads, so a reader drops evidence when, and only when, an input to that decision changes.
-pub const STAMP_KEYS: [&str; 18] = ["capacity.homed_pools", "capacity.observed_readings", "switchrule.blind_destination", "switchrule.excluded_homes",
-    "switchrule.fallback_order", "switchrule.hard_wall_pct", "switchrule.notice_round_s", "switchrule.pool_plan",
+pub const STAMP_KEYS: [&str; 19] = ["capacity.observed_readings", "capacity.pace.recent_window_s",
+    "switchrule.blind_destination", "switchrule.excluded_homes",
+    "switchrule.fallback_order", "switchrule.hard_wall_pct", "switchrule.last_resort_homes", "switchrule.notice_round_s", "switchrule.pool_plan",
     "switchrule.proof_fresh_s", "switchrule.proof_models", "switchrule.reading_max_age_s", "switchrule.reading_stale_pct",
     "switchrule.require_live_reading", "switchrule.reset_assumed_pct", "switchrule.session_room_pct",
     "switchrule.session_wall_pct", "switchrule.week_room_pct", "switchrule.week_wall_pct"];
@@ -1652,7 +1934,7 @@ impl Pass<'_> {
     /// Opaque keys and the switch's own reasons only, bound to the active account and the settings stamp.
     fn evidence(&self, rows: &[Row], retiring: &str) -> (Value, Value) {
         let ok: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].ok && rows[i].switchable).collect();
-        let order: Vec<String> = rule::reset_order(&ok, rows, self.now, &self.rule.fallback).iter().map(|&i| rule::measured_key(&rows[i].email)).collect();
+        let order: Vec<String> = self.rule.rank(&ok, rows, self.now).iter().map(|&i| rule::measured_key(&rows[i].email)).collect();
         let mut ends = vec![self.now + self.rule.max_age_s];
         for r in rows {
             let w = r.w.clone().unwrap_or_default();
@@ -1674,9 +1956,19 @@ impl Pass<'_> {
     fn row_lines(rows: &[Row]) -> Vec<String> {
         rows.iter().map(|r| {
             let w = r.w.as_ref().map(|w| format!(" weekly_all {}% resets {}", w.percent.map_or("None".into(), rule::g), rule::short(w.resets_at))).unwrap_or_default();
-            format!("  {:<28} {}{w}{}", r.email, if r.ok { format!("ELIGIBLE ({})", r.basis.as_deref().unwrap_or("?")) } else { format!("skip: {}", r.why.as_deref().unwrap_or("None")) },
+            format!("  {:<28} {}{w}{}", r.email, if r.ok { format!("ELIGIBLE ({}){}", r.basis.as_deref().unwrap_or("?"), r.why.as_deref().filter(|w| w.contains("last_resort_homes")).map(|w| format!(": {w}")).unwrap_or_default()) } else { format!("skip: {}", r.why.as_deref().unwrap_or("None")) },
                     r.observed.as_ref().map(|o| format!("; {o}")).unwrap_or_default())
         }).collect()
+    }
+
+    /// What the pick did with switchrule.last_resort_homes, for the switch's lines and notice: the target taken as a last
+    /// resort, or the last resorts passed over for it; empty when no last resort was eligible.
+    fn last_resort_said(&self, rows: &[Row], t: &Row) -> String {
+        if self.rule.last_resort(&t.email) {
+            return format!(" {} is a last resort (switchrule.last_resort_homes), taken because no other account has room.", t.email);
+        }
+        let passed: Vec<&str> = rows.iter().filter(|r| r.ok && r.email != t.email && self.rule.last_resort(&r.email)).map(|r| r.email.as_str()).collect();
+        if passed.is_empty() { String::new() } else { format!(" It passed over {} (switchrule.last_resort_homes): {} has room.", passed.join(", "), t.email) }
     }
 
     fn pick_said(r: &Row) -> String {
@@ -1705,12 +1997,13 @@ impl Pass<'_> {
         if !self.rehome_hold_on() {
             return BTreeMap::new();
         }
-        self.seams.records().unwrap_or_default().into_iter()
+        self.pass_records().unwrap_or_default().into_iter()
             .filter_map(|(s, r)| r.as_object().filter(|m| m.contains_key(fleetd_seats::rehome::HOMED_FIELD) && m.get("error").is_none()).cloned().map(|m| (s, m)))
             .collect()
     }
 
     fn record(&self, seat: &str) -> Result<Option<Value>, String> {
+        // Fresh read right before CAS mutations (move_seat / unpin) so concurrent rehome marks or pin renewals hold.
         Ok(self.seams.records()?.into_iter().find(|(s, _)| s == seat).map(|(_, r)| r))
     }
 
@@ -1765,7 +2058,8 @@ impl Pass<'_> {
         if let Err(e) = self.seams.put_record(seat, &rec, &moved) {
             return (Moved::Refused, format!("{e}; nothing was written"));
         }
-        match self.seams.relaunch(seat, &Relaunch { why: why.into(), session: Some(session.to_owned()), turn_end, ..Relaunch::default() }) {
+        self.invalidate_pass_reads();
+        let outcome = match self.seams.relaunch(seat, &Relaunch { why: why.into(), session: Some(session.to_owned()), turn_end, ..Relaunch::default() }) {
             Ok(st) if st.ok => (Moved::Done(session.to_owned()), format!("{}; carried from {}", st.detail, source.display())),
             Ok(st) if st.queued && st.old_gone == Some(true) => (Moved::Kept, format!("{}; its record keeps {} (its session was carried there or the relaunch said why not)", st.detail, target.display())),
             Ok(st) if st.queued => (Moved::Unknown, format!("{}; its record keeps {}", st.detail, target.display())),
@@ -1774,7 +2068,9 @@ impl Pass<'_> {
                 let back = self.seams.put_record(seat, &moved, &rec).map_or_else(|e| format!("; NOT put back ({e})"), |()| "; its record was put back".into());
                 (Moved::Refused, format!("{said}{back}"))
             }
-        }
+        };
+        self.invalidate_pass_reads();
+        outcome
     }
 
     /// The moves a pass started and the host accepted, proved or given up (`off_home_pending`): proved when the census shows
@@ -1786,7 +2082,7 @@ impl Pass<'_> {
             return vec![];
         }
         let homes: Vec<PathBuf> = [real(alias), self.alias_target()].into_iter().flatten().collect();
-        let records: BTreeMap<String, Value> = self.seams.records().map(|r| r.into_iter().collect()).unwrap_or_default();
+        let records: BTreeMap<String, Value> = self.pass_records().map(|r| r.into_iter().collect()).unwrap_or_default();
         let hold = self.rehome_hold_on();
         let mut lines = Vec::new();
         for (seat, p) in pending.clone() {
@@ -1877,7 +2173,7 @@ impl Pass<'_> {
     fn off_home(&mut self, threshold: Option<f64>, onto: Result<Option<(String, f64)>, String>) -> Vec<String> {
         let cap = self.num("autoswitch.off_home_gauge_max").max(0.0) as usize;
         let Some(alias) = self.alias() else { return vec![] };
-        let census = self.seams.census();
+        let census = self.pass_census();
         let mut lines = Vec::new();
         if let Ok(procs) = &census {
             lines.extend(self.prove_moves(&alias, procs));
@@ -1966,7 +2262,11 @@ impl Pass<'_> {
             let why = refusal_why.clone().or_else(|| reading.as_ref().and_then(|r| self.rule.wall(r, threshold.map(|t| t * 100.0))));
             let pool = l.as_ref().is_some_and(|l| !l.plan.is_empty() && !self.rule.pool_plan.is_empty() && l.plan.starts_with(&self.rule.pool_plan));
             let order = if why.is_some() || excluded || !pool || basis != MEASURED { None } else {
+                let resort = |e: &str| self.rule.last_resort(e);
                 match (&onto, reading.as_ref().and_then(|r| r.resets_at)) {
+                    (Ok(Some((home_email, _))), _) if *home_email != email && resort(home_email) && !resort(&email) => None,
+                    (Ok(Some((home_email, _))), _) if *home_email != email && resort(&email) && !resort(home_email) => Some(format!(
+                        "last resort: {email} is in switchrule.last_resort_homes and the fleet home's account {home_email} has room")),
                     (Ok(Some((home_email, home))), Some(own)) if *home_email != email && own > *home + ORDER_MARGIN_S => Some(format!(
                         "reset order: it resets {} and the fleet home's account {home_email} resets sooner ({}) with room", rule::short(Some(own)), rule::short(Some(*home)))),
                     _ => None,
@@ -2125,7 +2425,7 @@ home waits on the timer's autoswitch.run grant, so it still burns that account."
     }
 
     fn pins(&mut self, alias: &Path, census: &Result<Vec<Proc>, String>, lines: &mut Vec<String>) -> BTreeSet<String> {
-        let records = match self.seams.records() {
+        let records = match self.pass_records() {
             Ok(r) => r,
             Err(e) => {
                 lines.push(format!("off home: rehome pins UNKNOWN (the seat register is {e}); every off-home seat is read as unpinned"));
@@ -2236,7 +2536,10 @@ relaunch carries the transcript.", from.display());
                 m.remove("rehomed_from");
             }
             return match self.seams.put_record(seat, &rec, &moved) {
-                Ok(()) => format!("off home {seat}: {why}; it is not running, so its record now starts it on the fleet home {} (its transcript there is final)", alias.display()),
+                Ok(()) => {
+                    self.invalidate_pass_reads();
+                    format!("off home {seat}: {why}; it is not running, so its record now starts it on the fleet home {} (its transcript there is final)", alias.display())
+                }
                 Err(e) => format!("off home {seat}: {why}; its record was not moved ({e})"),
             };
         }
@@ -2278,7 +2581,10 @@ relaunch carries the transcript.", from.display());
             m.remove(REHOME_PIN);
         }
         match self.seams.put_record(seat, rec, &cleared) {
-            Ok(()) => format!("off home {seat}: {why}; it is already on the fleet home, so its pin was cleared"),
+            Ok(()) => {
+                self.invalidate_pass_reads();
+                format!("off home {seat}: {why}; it is already on the fleet home, so its pin was cleared")
+            }
             Err(e) => format!("off home {seat}: {why}; it is already on the fleet home, and its pin was not cleared ({e})"),
         }
     }
@@ -2304,7 +2610,7 @@ relaunch carries the transcript.", from.display());
         let Some(alias) = self.alias() else { return vec![] };
         let moved = moved.or_else(|| alias.symlink_metadata().ok().map(|m| m.mtime() as f64 + m.mtime_nsec() as f64 / 1e9));
         let Some(moved) = moved else { return vec![] };
-        let records = match self.seams.records() {
+        let records = match self.pass_records() {
             Ok(r) => r,
             Err(e) => return vec![format!("wall parks UNKNOWN: the seat register did not read ({e})")],
         };
@@ -2327,7 +2633,10 @@ relaunch carries the transcript.", from.display());
                 continue;
             }
             let said = match self.seams.lift(seat, id, &why) {
-                Ok(how) => format!("{seat}'s wall park is lifted after the switch: {how}"),
+                Ok(how) => {
+                    self.invalidate_pass_reads();
+                    format!("{seat}'s wall park is lifted after the switch: {how}")
+                }
                 Err(e) if paged.contains_key(id) => {
                     lines.push(format!("wall park {seat}'s wall park was NOT lifted after the switch ({e}) (paged already)"));
                     continue;
@@ -2356,31 +2665,10 @@ relaunch carries the transcript.", from.display());
         lines
     }
 
-    /// The subagents whose latest task notification in these transcripts is a failure on a limit refusal.
+    /// The subagents whose latest task notification in these transcripts is a failure on a limit refusal, and that do not run
+    /// again (`helpers::ended`).
     fn walled_agents(&self, paths: &[PathBuf]) -> Vec<(String, Option<String>)> {
-        let since = self.now - self.num("autoswitch.resume_lookback_s");
-        let words = self.s.words("autoswitch.refusal_words");
-        let max = self.bytes("autoswitch.resume_tail_bytes");
-        let mut latest: BTreeMap<String, (f64, bool, Option<String>)> = BTreeMap::new();
-        let mut seen_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
-        for path in paths {
-            let Ok(meta) = std::fs::symlink_metadata(path) else { continue };
-            if !meta.file_type().is_file() || !seen_inodes.insert((meta.dev(), meta.ino())) {
-                continue;
-            }
-            let Ok(notifs) = cached_walled_notifs(path, max, &words) else { continue };
-            for notif in notifs {
-                if notif.at < since {
-                    continue;
-                }
-                if latest.get(&notif.id).is_none_or(|p| notif.at >= p.0) {
-                    latest.insert(notif.id, (notif.at, notif.walled, notif.name));
-                }
-            }
-        }
-        let mut out: Vec<(f64, String, Option<String>)> = latest.into_iter().filter(|(_, v)| v.1).map(|(k, v)| (v.0, k, v.2)).collect();
-        out.sort_by(|a, b| a.0.total_cmp(&b.0));
-        out.into_iter().map(|(_, k, n)| (k, n)).collect()
+        helpers::ended(&self.s, self.now, paths, &|_, _| false).into_iter().map(|d| (d.id, d.name)).collect()
     }
 
     /// After the alias moved: every Claude seat pane on the fleet home showing the limit dialog with its cursor on
@@ -2388,14 +2676,18 @@ relaunch carries the transcript.", from.display());
     /// one `resume_line`. -> (lines, complete: every pane on the fleet home was read and answered or proved clear).
     ///
     /// A seat no process of which is running (the census) holds nothing once it is archived or its pane handle is
-    /// dropped: no later pass could read that pane either, and a debt it owed ended with its process. A running seat
-    /// whose pane does not read still holds it.
+    /// dropped: no later pass could read that pane either, and a debt it owed ended with its process. So does one whose
+    /// process the seat's own state reader proves gone too (`stopped`), when its pane reads blank, not at all, or as
+    /// nobody's: with no process there is no dialog, and one raised after a wake is found by the later passes' look. A
+    /// running seat whose pane does not read still holds it.
     ///
-    /// THE ACCOUNT QUESTION COMES FIRST (`account_question`): it covers the pane until it is answered. `look` is the pass
-    /// after the switch was recorded: only a running seat's pane is read, and only for that question.
+    /// THE ACCOUNT QUESTION COMES FIRST (`account_question`): it covers the pane until it is answered. `look` is the
+    /// pass after the switch was recorded: only a running seat's pane is read, and only for that question. A seat
+    /// passed over says why: a pane that did not read, a CLI's question that is not this one, and, while a kick follows
+    /// the move (`autoswitch.account_question_follow_s`), who was read and showed none.
     fn dialogs(&mut self, old: &Path, accounts: Result<&[HostAccount], &String>, look: bool) -> (Vec<String>, bool) {
         let (Some(alias), target) = (self.alias(), self.alias_target()) else { return (vec![], true) };
-        let (procs, census_gap) = match self.seams.census_with_gap() {
+        let (procs, census_gap) = match self.pass_census_with_gap() {
             Ok(p) => p,
             // A front with no seat doors has nothing to look at, on this pass or a later one.
             Err(e) if look && e == NOT_BOUND => return (vec![], true),
@@ -2403,30 +2695,60 @@ relaunch carries the transcript.", from.display());
         };
         let on: Vec<PathBuf> = [Some(alias.clone()), real(&alias), target.clone()].into_iter().flatten().collect();
         let live: BTreeSet<String> = self.sessions_on(&procs, &on).into_values().flatten().collect();
-        let records = match self.seams.records() {
+        let records = match self.pass_records() {
             Ok(r) => r,
             Err(e) => return (vec![format!("limit dialogs UNKNOWN (the seat register is {e}): no pane was answered this pass")], false),
         };
         let (mut lines, mut complete, mut unbound) = (Vec::new(), true, Vec::<String>::new());
+        let named: BTreeSet<String> = records.iter().map(|(s, _)| s.to_lowercase()).collect();
         let last_rows = self.num("autoswitch.dialog_last_rows").max(1.0) as usize;
         let auto = self.s.flag("autoswitch.dialog_auto_send");
         let settle = safe_secs(self.num("autoswitch.dialog_settle_s"), 60.0, 0.0);
         let on_stop = |screen: &str| rule::dialog_state(screen, last_rows) == "on-stop";
         let cleared = |screen: &str| !screen.trim().is_empty() && rule::dialog_state(screen, last_rows) == "none";
         // An Enter incurs debt until a clear read and a successful resume on that very pane and generation.
-        let mut pending = self.get("dialog_pending").as_object().cloned().unwrap_or_default();
-        let mut stuck = self.get("dialog_stuck").as_object().cloned().unwrap_or_default();
-        let mut done = self.get("dialog_done").as_object().cloned().unwrap_or_default();
+        let book = |key: &str| self.get(key).as_object().cloned().unwrap_or_default();
+        let (pending_was, stuck_was, done_was, asked_was) = (book("dialog_pending"), book("dialog_stuck"), book("dialog_done"), book("account_question"));
+        let by_now = |m: Map<String, Value>| -> Map<String, Value> { fleetd_seats::record::by_current_name(&self.root, m, |_| true).into_iter().collect() };
+        let (mut pending, mut stuck, mut done) = (by_now(pending_was.clone()), by_now(stuck_was), by_now(done_was));
+        let renamed = fleetd_seats::record::current_names(&self.root);
+        for (former, owed) in &pending_was {
+            let Some(now) = renamed.get(&former.to_lowercase()) else { continue };
+            lines.push(if pending.get(now) == Some(owed) {
+                format!("limit dialog {former}: renamed {now}; the dialog it owed is read under that name")
+            } else {
+                format!("limit dialog {former}: renamed {now}, which owes a dialog of its own; the former name's debt ends")
+            });
+        }
         // When the fleet home moved, as its link says; a pass that just moved it reads this moment.
         let moved = alias.symlink_metadata().ok().map(|m| m.mtime() as f64);
         let grace = self.num("autoswitch.refusal_window_s");
-        let mut asked = self.get("account_question").as_object().cloned().unwrap_or_default();
+        let mut asked = by_now(asked_was);
         asked.retain(|seat, _| records.iter().any(|(s, _)| s == seat));
         let mut gone = Vec::<String>::new();
+        // A seat with a debt that this pass reads nothing of, and why.
+        let mut unread = BTreeMap::<String, &str>::new();
+        let cli_questions = fleetd_seats::cliprompt::guarding(&CliQuestions(self.s.get(fleetd_seats::cliprompt::KEY)));
+        let (mut quiet, mut idle) = (Vec::<String>::new(), Vec::<String>::new());
         for (seat, rec) in records {
             let native = rec["harness"].as_str().is_some_and(|h| h.starts_with(&self.s.text("seats.native_harness")));
-            if !native || rec.get("error").is_some() || rec["retired"] == true || rec["archived"] == true
-                || !(live.contains(&seat) || rec["config_home"].as_str() == Some(&alias.display().to_string())) {
+            let skip = if !native {
+                Some("not a native Claude seat")
+            } else if rec.get("error").is_some() {
+                Some("its record does not read")
+            } else if rec["retired"] == true {
+                Some("retired")
+            } else if rec["archived"] == true {
+                Some("archived")
+            } else if !(live.contains(&seat) || rec["config_home"].as_str() == Some(&alias.display().to_string())) {
+                Some("not on the fleet home")
+            } else {
+                None
+            };
+            if let Some(why) = skip {
+                if pending.contains_key(&seat) {
+                    unread.insert(seat, why);
+                }
                 continue;
             }
             let session = rec["session"].as_str().filter(|s| !s.is_empty());
@@ -2434,6 +2756,7 @@ relaunch carries the transcript.", from.display());
             // Absence from `procs` proves a seat stopped only on a complete local census, and never for a remote-node seat.
             let proven_not_running = !running && census_gap.is_none() && fleetd_seats::census::remote_node(&rec).is_none();
             if look && !running {
+                idle.push(seat.clone());
                 continue;
             }
             if !auto {
@@ -2448,6 +2771,18 @@ relaunch carries the transcript.", from.display());
             }
             let debt = pending.get(&seat);
             let read = self.seams.pane(&seat);
+            let nobodys = match &read {
+                Ok(Some(pane)) => pane.screen.trim().is_empty() || !pane.binding.as_ref().is_some_and(DialogBinding::known),
+                Ok(None) => debt.is_some(),
+                Err(e) => e != NOT_BOUND && !e.contains(PANE_GONE),
+            };
+            if let Some(state) = (proven_not_running && nobodys).then(|| self.seams.stopped(&seat).ok().flatten()).flatten() {
+                let debt_cleared = pending.remove(&seat).is_some() | stuck.remove(&seat).is_some();
+                gone.push(format!("{seat} ({state}, no process{})", if debt_cleared { ", debt cleared" } else { "" }));
+                continue;
+            }
+            self.copy_went_through(&seat, &read, &mut asked, &mut lines);
+            self.helpers_follow(&seat, &rec, read.as_ref().ok().and_then(Option::as_ref).and_then(|p| p.binding.as_ref()), &mut asked, &mut lines);
             self.name_copy(&seat, &read, &mut asked, &mut lines);
             let pane = match read {
                 Ok(Some(pane)) => pane,
@@ -2468,7 +2803,10 @@ relaunch carries the transcript.", from.display());
                     gone.push(format!("{seat} (dropped pane{})", if debt_cleared { ", debt cleared" } else { "" }));
                     continue;
                 }
-                Err(_) if look => continue,
+                Err(e) if look => {
+                    lines.push(format!("account question {seat}: its pane did not read ({e}), so whether it asks is UNKNOWN; the next look reads it again"));
+                    continue;
+                }
                 Err(e) => {
                     lines.push(format!("limit dialog {seat}: its pane did not read ({e})"));
                     complete = false;
@@ -2480,6 +2818,7 @@ relaunch carries the transcript.", from.display());
                 complete = false;
                 continue;
             }
+            let pane = self.owner_proven(&seat, pane, &mut lines);
             let (pane, copied) = if self.asks_account(&pane.screen) {
                 match self.account_question(&seat, &rec, &pane, accounts, &mut asked, &mut lines) {
                     Some(after) => (after, true),
@@ -2489,6 +2828,21 @@ relaunch carries the transcript.", from.display());
                     }
                 }
             } else {
+                match fleetd_seats::cliprompt::asking(&pane.screen, &cli_questions) {
+                    Some(prompt) if !self.pages().is_own_prompt(&prompt.text) => {
+                        self.forget_unknown(&seat, &mut asked);
+                        lines.push(format!("account question {seat}: its screen asks {:?}, which does not read as the account question; pressed nothing", prompt.text));
+                    }
+                    _ if self.unknown_page(&seat, target.as_deref(), &pane, &cli_questions, &mut asked, &mut lines) => {
+                        complete = false;
+                        continue;
+                    }
+                    Some(prompt) => lines.push(format!("account question {seat}: its screen asks {:?}, which does not read as the account question; pressed nothing", prompt.text)),
+                    None => {
+                        if !self.dry { fleetd_seats::accountpage::forget_told(&self.root, &seat); }
+                        quiet.push(seat.clone());
+                    }
+                }
                 (pane, false)
             };
             // THE WALL THE MOVE ENDED: the refusal this seat stands at came from the account it left. One after fleet's own line
@@ -2511,8 +2865,9 @@ relaunch carries the transcript.", from.display());
                 pending.remove(&seat);
                 stuck.remove(&seat);
             }
+            let unproven = pane.unproven();
             let Some(binding) = pane.binding.filter(DialogBinding::known) else {
-                lines.push(format!("limit dialog {seat}: its pane or conversation generation is UNKNOWN; pressed and typed nothing"));
+                lines.push(format!("limit dialog {seat}: {unproven}; pressed and typed nothing"));
                 complete = false;
                 continue;
             };
@@ -2560,7 +2915,8 @@ generation {}: that debt ended with its generation", said("generation"), said("p
                 let mut paths: Vec<PathBuf> = [Some(old.to_path_buf()), target.clone()].into_iter().flatten()
                     .flat_map(|h| Self::session_files(&h, &binding.session, false)).collect();
                 paths.dedup();
-                rule::resume_line(&self.walled_agents(&paths), None)
+                let agents = self.walled_agents(&paths);
+                (rule::resume_line(&agents, None), agents.into_iter().map(|(id, _)| id).collect::<Vec<_>>())
             };
             let hold = || match self.seams.held(&seat) {
                 Ok(None) => None,
@@ -2591,7 +2947,7 @@ typed; a later pass answers it once the pane is left alone, or answer it by hand
             }
             let proof = if dialog == "none" {
                 if self.dry {
-                    if debt.is_none() { lines.push(format!("limit dialog {seat}: stopped at a limit refusal with no dialog; WOULD type: {}", resume())); }
+                    if debt.is_none() { lines.push(format!("limit dialog {seat}: stopped at a limit refusal with no dialog; WOULD type: {}", resume().0)); }
                     continue;
                 }
                 if debt.is_some() { "read clear after an earlier pass's Enter" } else { NO_DIALOG }
@@ -2601,7 +2957,7 @@ typed; a later pass answers it once the pane is left alone, or answer it by hand
                     continue;
                 }
                 if self.dry {
-                    lines.push(format!("limit dialog {seat}: WOULD press Enter on option 1 and type: {}", resume()));
+                    lines.push(format!("limit dialog {seat}: WOULD press Enter on option 1 and type: {}", resume().0));
                     continue;
                 }
                 if answered {
@@ -2615,7 +2971,10 @@ typed; a later pass answers it once the pane is left alone, or answer it by hand
                     continue;
                 }
                 let sent = match self.seams.enter(&seat, &binding, &refusal, &on_stop) {
-                    Ok(sent) => sent,
+                    Ok(sent) => {
+                        self.invalidate_pass_reads();
+                        sent
+                    }
                     Err(e) if e.contains(DIALOG_SPENT) => {
                         stick("second-dialog", format!("its Enter was already spent on this generation ({e})"), &mut lines, &mut pending);
                         complete = false;
@@ -2652,7 +3011,7 @@ typed; a later pass answers it once the pane is left alone, or answer it by hand
                 lines.push(format!("limit dialog {seat}: {proof}; {why}; typed nothing"));
                 continue;
             }
-            let line = resume();
+            let (line, named) = resume();
             // With no dialog to prove the turn ended, the transcript does, read again at the fence's last look: a message that
             // came since the first look started a turn of its own, and nothing is typed into that. Nor after a dialog.
             let standing = |screen: &str| cleared(screen) && if proof == NO_DIALOG {
@@ -2661,7 +3020,10 @@ typed; a later pass answers it once the pane is left alone, or answer it by hand
                 !went_on()
             };
             let sent = match self.seams.type_line(&seat, &binding, &refusal, &line, &standing) {
-                Ok(sent) => sent,
+                Ok(sent) => {
+                    self.invalidate_pass_reads();
+                    sent
+                }
                 Err(e) if e.contains(DIALOG_SPENT) => {
                     stick("second-dialog", format!("{proof}; its line was already spent on this generation ({e})"), &mut lines, &mut pending);
                     continue;
@@ -2695,14 +3057,66 @@ typed; a later pass answers it once the pane is left alone, or answer it by hand
             let mut told = bound;
             told["at"] = json!(self.now);
             done.insert(seat.clone(), told);
+            // The line named them: no row says it again.
+            if let Err(e) = helpers::record(&self.root, &self.s, &seat, &named, Some(self.now), self.now) {
+                lines.push(format!("helpers {seat}: named in its line, but that did not record ({e})"));
+            }
             lines.push(format!("limit dialog {seat}: {proof}; told to continue and resume its subagents"));
             if asks {
                 lines.push(format!("account question {seat}: raised by that line; the next pass reads it"));
                 complete = false;
             }
         }
+        if moved.is_some_and(|m| self.now - m < self.num("autoswitch.account_question_follow_s")) && !(quiet.is_empty() && idle.is_empty()) {
+            let names = |seats: &[String]| if seats.is_empty() { "none".to_owned() } else { seats.join(", ") };
+            lines.push(format!("account question: read and not shown by {}; not running, so not read: {}", names(&quiet), names(&idle)));
+        }
         if !gone.is_empty() {
             lines.push(format!("limit dialogs: {} seat(s) not running, archived or with a dropped pane, hold nothing ({})", gone.len(), gone.join(", ")));
+        }
+        // No record names it, under any name, and a whole census shows no process under that name or the debt's session.
+        let unheld = |seat: &str, owed: Option<&Value>| census_gap.is_none() && !procs.iter().any(|p| {
+            p.seat.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(seat))
+                || owed.and_then(|o| o["session"].as_str()).is_some_and(|s| !s.is_empty() && p.session.as_deref() == Some(s))
+        });
+        let (mut orphans, mut kept) = (Vec::<String>::new(), Vec::<String>::new());
+        for seat in pending.keys().chain(stuck.keys()).filter(|s| !named.contains(&s.to_lowercase())).cloned().collect::<BTreeSet<_>>() {
+            if unheld(&seat, pending.get(&seat)) {
+                orphans.push(seat);
+            } else if pending.contains_key(&seat) {
+                kept.push(seat);
+            }
+        }
+        if !orphans.is_empty() {
+            for seat in &orphans {
+                pending.remove(seat);
+                stuck.remove(seat);
+            }
+            lines.push(format!("limit dialogs: {} debt(s) whose seat no record names, under any name, and no process runs as, hold nothing and end ({})",
+                orphans.len(), orphans.join(", ")));
+        }
+        // A held debt is said once per change of (debt, reason), and again only when either changes or the debt ends and comes
+        // back: a pass runs every few seconds, and a line per pass floods the log its reader reads. The last said pair per seat
+        // is kept in the pass's own state (`dialog_held_said`); a seat no longer held leaves it.
+        if !look {
+            let kept_why = if census_gap.is_some() { "the census is incomplete" } else { "a process still runs under that name or session" };
+            let held = kept.iter().map(|seat| (seat, format!("no record names it, under any name, but {kept_why}")))
+                .chain(unread.iter().map(|(seat, why)| (seat, format!("this pass reads nothing of it ({why})"))))
+                .filter(|(seat, _)| pending.contains_key(*seat));
+            let was = self.get(HELD_SAID).as_object().cloned().unwrap_or_default();
+            let mut said = Map::new();
+            for (seat, why) in held {
+                let owed = &pending[seat];
+                let key = format!("{owed}|{why}");
+                if was.get(seat).and_then(Value::as_str) != Some(key.as_str()) {
+                    lines.push(format!("limit dialog {seat}: owes the dialog of conversation generation {} (pane {}), and {why}; \
+that debt holds the switch unrecorded (said once until it or its reason changes)", owed["generation"].as_str().unwrap_or("?"), owed["pane"].as_str().unwrap_or("?")));
+                }
+                said.insert(seat.clone(), Value::String(key));
+            }
+            if said != was {
+                self.set(HELD_SAID, Value::Object(said));
+            }
         }
         if !unbound.is_empty() && !look {
             let why = if auto { "no pane read is bound on this front" } else { "autoswitch.dialog_auto_send is off" };
@@ -2824,6 +3238,7 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         // and keep delivery after the decision so an alarm cannot delay a needed switch.
         let accounts = self.seams.host_accounts();
         let mut lines = self.claude_switch(threshold, assume, accounts.as_deref());
+        lines.extend(self.unread_exclusions());
         match accounts {
             Ok(rows) => self.chain_life(&rows, &mut lines),
             Err(_) => lines.push("chain life UNKNOWN: the pane host account list did not read".into()),
@@ -2891,7 +3306,7 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         if hard_read.is_none() && window > 0.0 && !self.s.words("autoswitch.refusal_words").is_empty() {
             let moved = alias.symlink_metadata().ok().map(|m| m.mtime() as f64);
             let floor = (self.now - window).max(moved.unwrap_or_default());
-            match self.seams.census() {
+            match self.pass_census() {
                 Ok(procs) => {
                     let sessions = self.sessions_on(&procs, &[alias.clone(), now_on.clone()]);
                     let new = self.session_refusals(&now_on, &sessions, floor, &mut Vec::new());
@@ -2904,17 +3319,23 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
                 Err(e) => under = Some(format!("refusals UNKNOWN (the census is {e}): the gauge alone answers this pass")),
             }
         }
+        // JUST BEFORE THE WALL (`near_wall`): the use computed between two whole percents, softer than either reason above.
+        let near = if assume.is_none() { self.near_wall(&account, threshold.map_or(self.rule.week_wall, |t| t * 100.0)) } else { near_wall::Near::default() };
+        let computed = near.fire.filter(|_| why.is_none() && refused.is_none());
         // THE FLEET HOME'S OWN LOGIN ENDS (`login_end`): a reason to leave it beside the walls, never a hard one.
         let mut ending = Vec::new();
         let mut leaving = self.leaving(&now_on, &account, &mut ending);
-        if let Some(l) = &mut leaving { l.alone = why.is_none() && refused.is_none(); }
-        let fire = [why.clone(), refused.clone(), leaving.as_ref().map(|l| l.why.clone())].into_iter().flatten().collect::<Vec<_>>().join("; ");
+        if let Some(l) = &mut leaving { l.alone = why.is_none() && refused.is_none() && computed.is_none(); }
+        let only_computed = computed.is_some() && leaving.is_none();
+        let fire = [why.clone(), refused.clone(), computed, leaving.as_ref().map(|l| l.why.clone())].into_iter().flatten().collect::<Vec<_>>().join("; ");
         let tail = if fire.is_empty() { "hold".to_owned() } else { format!("FIRE: {fire}") };
         lines.push(match &reading {
             None => format!("gauge unavailable for {account} ({}){}", err.unwrap_or_default(), if fire.is_empty() { ": retry next pass".into() } else { format!(" -> {tail}") }),
             Some(r) => format!("gauge {account}: weekly_all {}% resets {}, session {}% -> {tail}", r.percent.map_or("None".into(), rule::g),
                                rule::short(r.resets_at), r.session_percent.map_or("None".into(), rule::g)),
         });
+        lines.extend(near.said);
+        let refusing = under.is_some();
         lines.extend(under);
         if leaving.is_none() && self.login_ends(&now_on).is_ok() { self.rearm_login_end(); }
         lines.extend(ending);
@@ -2930,8 +3351,11 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
             // An unavailable gauge can also leave `fire` empty; that is not evidence of recovery.
             if reading.is_some() { self.clear_headroom_page(); }
             lines.extend(self.lift_parks(None));
+            // Room read and no refusal standing against it: the helpers an ended wall left dead are named to their parents.
+            if reading.is_some() && !refusing { lines.extend(helpers::tell(self, None)); }
             return lines;
         }
+        if near.close { self.near_wall_tried(); }
         let hard = refused.is_some() || hard_read.is_some();
         let accounts = match accounts {
             Ok(a) => a,
@@ -2941,10 +3365,15 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
             }
         };
         let found = self.candidates(accounts, &account, leaving.as_ref());
-        let (mut target, rows, proofs) = self.pick_plan(found.clone(), hard, self.rule.blind);
+        // Before the wall no account near its own is worth the move (switchrule.week_room_pct alone may admit one at 99).
+        let room = self.rule.week_room;
+        if only_computed { self.rule.week_room = room.min(self.num("autoswitch.wall_look_pct")); }
+        let (mut target, mut rows, proofs) = self.pick_plan(found.clone(), hard, self.rule.blind);
+        self.rule.week_room = room;
         if leaving.is_some() && target.is_some() {
-            target = rule::lasting(&rows, self.now, self.now + self.num("autoswitch.chain_warn_s"), &self.rule.fallback);
+            target = rule::lasting(&self.rule, &rows, self.now, self.now + self.num("autoswitch.chain_warn_s"));
         }
+        self.rule.say_last_resort(&mut rows, target);
         let (evidence, proven) = self.evidence(&rows, &account);
         self.set("candidate_evidence", evidence);
         self.set("switch_proven", proven);
@@ -2967,6 +3396,13 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
                 lines.extend(blind_lines);
                 return lines;
             }
+            if only_computed {
+                // The last account with room is used to its end: nobody is told of a wall that is not there yet.
+                lines.push("no other account has room, so this one is used to its end: nothing switched".into());
+                lines.extend(self.lift_parks(None));
+                lines.extend(blind_lines);
+                return lines;
+            }
             let unlive: Vec<String> = rows.iter().filter(|r| r.unlive).map(|r| format!("{} ({})", r.email, r.basis.as_deref().unwrap_or("none"))).collect();
             if unlive.is_empty() {
                 lines.push("no eligible account has weekly headroom: nothing switched, still watching".into());
@@ -2982,6 +3418,7 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         };
         self.clear_headroom_page();
         let pick = Self::pick_said(&t);
+        let resort = self.last_resort_said(&rows, &t);
         let (planned, plan) = self.retarget(&t.home, true);
         let guard = self.s.text("seats.orca_switch_guard");
         let exposure = self.seams.host_exposure().unwrap_or_else(|e| Some(format!("its switch reader failed ({e})")));
@@ -2989,7 +3426,7 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
             if t.proof.as_deref() == Some(PENDING) {
                 lines.push(Self::blind_answer(Some(&t)));
             }
-            lines.push(format!("WOULD select host account {} -> {pick}", t.id));
+            lines.push(format!("WOULD select host account {} -> {pick}{resort}", t.id));
             if let Some(why) = &exposure {
                 lines.push(if guard == "refuse" { format!("WOULD BE REFUSED at the host's door, nothing switched: {why}") }
                            else { format!("WOULD switch despite the host's exposure (seats.orca_switch_guard warn): {why}") });
@@ -3012,7 +3449,11 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         }
         let selected = match &exposure {
             Some(why) if guard == "refuse" => Err(format!("the host refuses: the switch would disturb running panes ({why})")),
-            _ => self.seams.host_select(&t.id),
+            _ => {
+                let res = self.seams.host_select(&t.id);
+                self.invalidate_pass_reads();
+                res
+            }
         };
         if let Err(refusal) = selected {
             lines.push(format!("switch to {} FAILED: {refusal}", t.email));
@@ -3024,7 +3465,7 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         }
         match &exposure {
             Some(why) => {
-                let seats: Vec<String> = self.seams.census().unwrap_or_default().iter().filter(|p| p.claude && !p.child)
+                let seats: Vec<String> = self.pass_census().unwrap_or_default().iter().filter(|p| p.claude && !p.child)
                     .filter(|p| p.home.as_deref().and_then(|h| real(Path::new(h))) == Some(now_on.clone())).filter_map(|p| p.seat.clone()).collect();
                 let mut line = format!("switching despite the host's exposure (seats.orca_switch_guard warn): {why}; seats on {account}'s home: {}",
                                        if seats.is_empty() { "none named".into() } else { seats.join(", ") });
@@ -3051,13 +3492,15 @@ seats.orca_switch_guard is warn; set it to refuse once the host keeps running pa
         lines.push(format!("switch {} ({}): {detail}", if verified { "VERIFIED" } else { "NOT VERIFIED" }, t.basis.as_deref().unwrap_or("?")));
         if ok {
             lines.push(self.seams.after_switch().unwrap_or_else(|e| format!("precompute: the guard pass after the switch is {e}; the kernel's next pass forces the new home")));
+            self.invalidate_pass_reads();
         }
         if verified {
             self.rearm_login_end();
-            self.say(&format!("fleet-autoswitch: switched the fleet from {account} ({fire}) to {pick}; the fleet home follows it."));
+            self.say(&format!("fleet-autoswitch: switched the fleet from {account} ({fire}) to {pick}; the fleet home follows it.{resort}"));
             lines.extend(self.lift_parks(None));
             let to = after.unwrap_or_default();
             lines.extend(self.after_move(&now_on, &to, Ok(accounts)));
+            lines.extend(helpers::tell(self, Some(&now_on)));
         } else {
             let body = format!("fleet-autoswitch RED: switched the pane host to {} but the fleet home did not follow ({detail}); its seats keep burning {account}.", t.email);
             self.say(&body);
@@ -3122,6 +3565,8 @@ struct CachedNotif {
     id: String,
     walled: bool,
     name: Option<String>,
+    /// The reset a limit failure's own words state.
+    until: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -3162,7 +3607,7 @@ impl TranscriptTailCache {
         }
         for ((path, _, words_key), entry) in &self.walled_notifs {
             let entries_bytes: u64 = entry.entries.iter().map(|e| {
-                e.id.len() as u64 + e.name.as_ref().map_or(0, |n| n.len() as u64) + 48
+                e.id.len() as u64 + e.name.as_ref().map_or(0, |n| n.len() as u64) + 64
             }).sum();
             total = total
                 .saturating_add(path.as_os_str().len() as u64)
@@ -3475,10 +3920,14 @@ fn parse_walled_notifs(rows: Vec<(u64, Value)>, words: &[String]) -> Vec<CachedN
         };
         let text = if row["type"] == "queue-operation" { row["content"].as_str().unwrap_or_default().to_owned() } else { error_text(&row) };
         let Some(id) = tag(&text, "<task-id>", "</task-id>") else { continue };
+        // Why it ended is the notice's summary; its result is the helper's own words, which may quote a limit.
+        let summary = tag(&text, "<summary>", "</summary>");
+        let summary = summary.as_deref().unwrap_or(&text);
         let walled = tag(&text, "<status>", "</status>").as_deref() == Some("failed")
-            && rule::is_refusal(words, &text, Some("rate_limit"), None);
+            && rule::is_refusal(words, summary, Some("rate_limit"), None);
+        let until = if walled { fleetd_seats::health::dated_wait(summary, at, None).0 } else { None };
         let name = agent_name(&text);
-        out.push(CachedNotif { line_start, at, id, walled, name });
+        out.push(CachedNotif { line_start, at, id, walled, name, until });
     }
     out
 }
@@ -3816,6 +4265,20 @@ mod hardening_w2_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TOOTH: the question stood from 22 s to 54 s after the move and one look fell in it 9 s in, the next as it ended.
+    /// Looks come at most a quarter of the time since the move apart, never under a quarter of the setting nor over it.
+    #[test]
+    fn the_first_looks_after_a_move_come_closer_together() {
+        let (mut at, mut looks) = (0.0, Vec::new());
+        while at < 300.0 {
+            at += follow_wait(at, 20.0);
+            looks.push(at);
+        }
+        assert!(looks.iter().filter(|t| (22.0..54.0).contains(*t)).count() >= 4, "{looks:?}");
+        assert!(looks.len() < 25, "{looks:?}");
+        assert_eq!((follow_wait(0.0, 20.0), follow_wait(80.0, 20.0), follow_wait(f64::MAX, 20.0)), (5.0, 20.0, 20.0));
+    }
+
     #[test]
     fn follow_questions_exits_without_sleeping_when_no_recent_move_happened() {
         let dir = std::env::temp_dir().join(format!("g5-follow-nomove-{}", std::process::id()));
@@ -3840,7 +4303,7 @@ mod hardening_w2_tests {
         let (done_tx, done_rx) = mpsc::channel();
         let (k2, r2) = (Arc::clone(&kicker), root.clone());
         let handle = std::thread::spawn(move || {
-            k2.follow_questions(&r2, &NoDoors, 0);
+            k2.follow_questions(&r2, &NoDoors, 0, None);
             let _ = done_tx.send(());
         });
         let finished = done_rx.recv_timeout(Duration::from_millis(500)).is_ok();
@@ -4077,5 +4540,75 @@ mod unreadable_state_warning_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slice38_autoswitch_pass_shares_census_records_and_retains_off_home_refusal_cursors() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let base = std::env::temp_dir().join(format!("g5-as-s38-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("_global");
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        let (home_a, home_b, home_c) = (base.join("a"), base.join("b"), base.join("c"));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        for (h, em) in [(&home_a, "a@example.invalid"), (&home_b, "b@example.invalid")] {
+            std::fs::create_dir_all(h.join("projects/p")).unwrap();
+            std::fs::write(h.join(".claude.json"), json!({"oauthAccount":{"emailAddress":em}}).to_string()).unwrap();
+            std::fs::write(h.join(".credentials.json"), json!({"claudeAiOauth":{"accessToken":"t","expiresAt":(now+3600.0)*1e3}}).to_string()).unwrap();
+        }
+        std::fs::create_dir_all(&home_c).unwrap();
+        std::os::unix::fs::symlink(home_b.join("projects"), home_c.join("projects")).unwrap();
+        let alias = base.join("fleet-home");
+        std::os::unix::fs::symlink(&home_a, &alias).unwrap();
+        let (ra, rb) = (std::fs::canonicalize(&home_a).unwrap(), std::fs::canonicalize(&home_b).unwrap());
+        std::fs::write(root.join(".state/autoswitch.json"), json!({"fleet_target": ra.display().to_string()}).to_string()).unwrap();
+        std::fs::write(root.join("settings.json"), json!({"accounts.fleet_home_path": alias.display().to_string(), "planner.usage_record": base.join("u.json").display().to_string(), "autoswitch.agy_seats": []}).to_string()).unwrap();
+        std::fs::write(base.join("u.json"), json!({"accounts":{"a@example.invalid":{"percent":20.0,"session_percent":10.0,"at":now},"b@example.invalid":{"percent":25.0,"session_percent":10.0,"at":now}}}).to_string()).unwrap();
+
+        let tx_b = home_b.join("projects/p/sess-off.jsonl");
+        let pad = "q".repeat(8_000);
+        let big: String = (0..260).map(|i| format!("{}\n", json!({"type":"user","timestamp":"2026-12-20T05:00:00Z","message":{"role":"user","content":format!("{i}-{pad}")}}))).collect();
+        std::fs::write(&tx_b, &big).unwrap();
+
+        struct S { cn: AtomicUsize, rn: AtomicUsize, p: Vec<Proc>, r: Vec<(String, Value)>, a: Vec<HostAccount> }
+        impl Seams for S {
+            fn host_accounts(&self) -> Result<Vec<HostAccount>, String> { Ok(self.a.clone()) }
+            fn census(&self) -> Result<Vec<Proc>, String> { self.cn.fetch_add(1, Ordering::SeqCst); Ok(self.p.clone()) }
+            fn census_with_gap(&self) -> Result<(Vec<Proc>, Option<String>), String> { self.cn.fetch_add(1, Ordering::SeqCst); Ok((self.p.clone(), None)) }
+            fn records(&self) -> Result<Vec<(String, Value)>, String> { self.rn.fetch_add(1, Ordering::SeqCst); Ok(self.r.clone()) }
+            fn pane(&self, _: &str) -> Result<Option<DialogPane>, String> { Ok(None) }
+            fn held(&self, _: &str) -> Result<Option<String>, String> { Ok(None) }
+        }
+        let seams = S {
+            cn: AtomicUsize::new(0), rn: AtomicUsize::new(0),
+            p: vec![
+                Proc { claude: true, child: false, headless: false, seat: Some("seat-a".into()), home: Some(ra.display().to_string()), session: Some("s-on".into()) },
+                Proc { claude: true, child: false, headless: false, seat: Some("seat-b".into()), home: Some(rb.display().to_string()), session: Some("sess-off".into()) },
+            ],
+            r: vec![
+                ("seat-a".into(), json!({"harness":"claude-native","config_home":alias.display().to_string()})),
+                ("seat-b".into(), json!({"harness":"claude-native","config_home":rb.display().to_string()})),
+            ],
+            a: vec![HostAccount { id: "a".into(), email: "a@example.invalid".into(), home: ra.display().to_string() }],
+        };
+
+        let mut pass = Pass::new(&root, Settings::load(&root).unwrap(), &seams, now, false);
+        let _ = pass.claude(None, None);
+        pass.flush(&mut Vec::new());
+        assert_eq!(seams.cn.load(Ordering::SeqCst), 1, "steady-state pass must walk census once");
+        assert_eq!(seams.rn.load(Ordering::SeqCst), 1, "steady-state pass must read records once");
+
+        let later = now + 1200.0;
+        let mut p2 = Pass::new(&root, Settings::load(&root).unwrap(), &seams, later, false);
+        let _ = p2.session_refusals(&ra, &BTreeMap::new(), later - 600.0, &mut Vec::new());
+        writeln!(std::fs::OpenOptions::new().append(true).open(&tx_b).unwrap(), "{}", json!({"type":"assistant","timestamp":"2026-12-20T05:10:00Z","message":{"role":"assistant","content":"ok"}})).unwrap();
+        let off = BTreeMap::from([("sess-off".into(), Some("seat-b".into()))]);
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        let _ = p2.session_refusals(&home_c, &off, later - 600.0, &mut Vec::new());
+        let dr = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
+        assert!(dr < 64 * 1024, "rotated off-home symlinked read must resume cursor (< 64 KiB), got {dr} B");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

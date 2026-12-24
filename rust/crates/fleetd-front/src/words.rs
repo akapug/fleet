@@ -70,7 +70,7 @@ pub fn begins(words: &[String], verb: &str) -> bool {
 mod tests {
     use super::*;
 
-    const Q_MODES: usize = 67;
+    const Q_MODES: usize = 68;
     /// The verbs only a `fab` route or alias row names, which no fleet row holds (measured over the compiled ledger).
     const FAB_ONLY: usize = 72;
 
@@ -82,9 +82,9 @@ mod tests {
     fn the_ledger_reads_and_a_duty_map_wins_its_rows() {
         let verbs = Verbs::ledger();
         // The fleet ledger's 269 verbs (270 rows; `fleet plan` is both a route and an alias; duty 2's map adds `fleet sessions resume` and `fleet watch`), every duty map's `fleet q`
-        // mode, the Fire list script child, duty 2's `fleet expert`, `fleet team set`, and its 6 `fleet seat` map rows
+        // mode, the Fire list script child, duty 2's `fleet expert`, `fleet team`, `fleet team set`, and its 6 `fleet seat` map rows
         // (`helper`, `molt`, `recut`, `rerender`, `scrub-env`, `toggle`), and the 72 verbs only a `fab` row names.
-        assert_eq!(verbs.len(), 269 + Q_MODES + 1 + 2 + 6 + FAB_ONLY);
+        assert_eq!(verbs.len(), 269 + Q_MODES + 1 + 3 + 6 + FAB_ONLY);
         assert_eq!(verbs.get("expert"), Some(2), "duty 2's map holds the expert library's verb");
         assert_eq!(verbs.get("team set"), Some(2), "duty 2's map holds the one team writer's seat verb");
         assert_eq!(verbs.owner(&w(&["seat", "rerender"])), Some(("seat rerender".into(), 2)));

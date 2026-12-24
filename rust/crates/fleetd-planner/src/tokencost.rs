@@ -56,9 +56,15 @@ pub fn model_prices() -> Vec<(&'static str, Value)> {
         v["read_at"] = READ_AT.into();
         v
     };
+    let read = |at: &str, mut v: Value| {
+        v["read_at"] = at.into();
+        v
+    };
     vec![
+        ("claude-opus-5-6", read("2026-12-23", src(json!({"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_5m": 5.0, "cache_write_1h": 8.0}), ANTHROPIC))),
         ("claude-opus-5-5", src(json!({"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_5m": 5.0, "cache_write_1h": 8.0}), ANTHROPIC)),
         ("claude-fable-5-2", src(json!({"input": 8.0, "output": 40.0, "cache_read": 0.20, "cache_write_5m": 10.0, "cache_write_1h": 16.0}), ANTHROPIC)),
+        ("claude-sonnet-5-6", read("2026-12-23", src(json!({"input": 2.0, "output": 10.0, "cache_read": 0.10, "cache_write_5m": 2.50, "cache_write_1h": 4.0}), ANTHROPIC))),
         ("claude-sonnet-5-5", src(json!({"input": 2.0, "output": 10.0, "cache_read": 0.10, "cache_write_5m": 2.50, "cache_write_1h": 4.0}), ANTHROPIC)),
         ("claude-haiku-5-5", src(json!({
             "input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.20,
@@ -74,12 +80,6 @@ pub fn model_prices() -> Vec<(&'static str, Value)> {
         ("gpt-image-2", src(json!({"input": 8.0, "output": 30.0, "note": "standard Image modality row (Text input is $5/M with no text output)"}), OPENAI)),
     ]
 }
-
-/// Models seen in the usage ledger with no public per-million-token API rate card: kept unpriced on purpose.
-pub const UNSOURCED_MODELS: [(&str, &str); 2] = [
-    ("devin/swe-2-flash", "Cognition publishes no standalone public per-token API price card (product-bundled in Devin Desktop/CLI); checked 2026-11-20"),
-    ("devin/swe-2", "Cognition publishes no standalone public per-token API price card (product-bundled in Devin Desktop/CLI); checked 2026-11-20"),
-];
 
 /// The shipped words of `tokencost.model_prices`: `<model>:<input>/<output>` for each sourced row.
 pub fn default_model_prices() -> Vec<String> {
@@ -153,33 +153,7 @@ fn f0(v: Option<&Value>) -> f64 {
 /// `int(x or 0)`: a float truncated toward zero.
 fn i0(v: Option<&Value>) -> f64 { f0(v).trunc() }
 
-/// Python truthiness of a JSON value.
-/// `str(x)` of a JSON value, as Python prints it.
-fn py_str(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        _ => py_repr(v),
-    }
-}
-
-/// `repr(x)` of a JSON value, as Python prints it (the `%r` of a skip reason).
-fn py_repr(v: &Value) -> String {
-    match v {
-        Value::Null => "None".into(),
-        Value::Bool(b) => if *b { "True" } else { "False" }.into(),
-        Value::Number(n) => match (n.as_i64(), n.as_u64()) {
-            (Some(i), _) => i.to_string(),
-            (_, Some(u)) => u.to_string(),
-            _ => fleetd_infra::pyjson::float_repr(n.as_f64().unwrap_or(0.0)),
-        },
-        Value::String(s) => fleetd_infra::text::repr(s),
-        Value::Array(a) => format!("[{}]", a.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
-        Value::Object(o) => format!(
-            "{{{}}}",
-            o.iter().map(|(k, v)| format!("{}: {}", fleetd_infra::text::repr(k), py_repr(v))).collect::<Vec<_>>().join(", ")
-        ),
-    }
-}
+use fleetd_infra::json::{py_repr, py_str};
 
 /// A float as JSON, or null when it is not finite.
 fn fv(x: f64) -> Value { serde_json::Number::from_f64(x).map_or(Value::Null, Value::Number) }

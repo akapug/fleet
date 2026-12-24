@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -32,10 +33,49 @@ const seatPlaces = ".state/seat-places"
 
 const perCallScope = "fleet-call-"
 
+// movedScope is the prefix of the scope the front's guard moves a unit asked for with no slice into, a fraction of a second after
+// it starts (tierguard.unit_prefix; a test holds the two equal). The move takes the .service out of the process's cgroup, so
+// nothing there says any more whether a unit or a shell started it.
+const movedScope = "fleet-escape-"
+
 const seatSlicePrefix = "agents-"
 
 // placeName is a cgroup element that can name a place's directory.
 var placeName = regexp.MustCompile(`\A[A-Za-z0-9._@:-]{1,200}\z`)
+
+// movedScopeOf is the innermost scope or slice the front's guard moved a process into under the user manager, from
+// /proc/self/cgroup's text, without seatPlace's placeName filter (a moved unit's name may carry systemd escapes, exceed
+// 200 bytes, sit above a per-call scope or above a delegated sub-cgroup); "" otherwise.
+func movedScopeOf(cgroup string) string {
+	escapedPrefix := strings.ReplaceAll(movedScope, "-", `\x2d`)
+	for _, line := range strings.Split(strings.TrimSpace(cgroup), "\n") {
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 || parts[0] != "0" {
+			continue
+		}
+		elems := strings.Split(strings.Trim(parts[2], "/"), "/")
+		at := -1
+		for i, elem := range elems {
+			if strings.HasPrefix(elem, "user@") && strings.HasSuffix(elem, ".service") {
+				at = i
+			}
+		}
+		if at < 0 {
+			return ""
+		}
+		for i := len(elems) - 1; i > at; i-- {
+			elem := elems[i]
+			if strings.HasPrefix(elem, movedScope) && strings.HasSuffix(elem, ".scope") {
+				return elem
+			}
+			if strings.HasSuffix(elem, ".slice") && (strings.HasPrefix(elem, escapedPrefix) || strings.Contains(elem, "-"+escapedPrefix)) {
+				return elem
+			}
+		}
+		return ""
+	}
+	return ""
+}
 
 // seatPlace is this process's place, from /proc/self/cgroup's text: the deepest element under the user manager, past a per-call
 // scope; "" when there is none.
@@ -159,13 +199,19 @@ func placeKey(cgroup, global string, getenv func(string) string) (key, name, why
 		}
 		return "", "", ""
 	}
+	place := seatPlace(cgroup)
 	if declared := getenv("FLEET_CHAT_NAME"); declared != "" {
+		// In a moved scope a name is proof only where that seat's own key recorded the place.
+		if moved := movedScopeOf(cgroup); moved != "" && (place == "" || !slices.Contains(placeSeats(global, place), declared)) {
+			return "", "", fmt.Sprintf("%s holds a process fleet moved out of the unit or scope it started in, so its "+
+				"FLEET_CHAT_NAME=%s proves no seat: run it from that seat's own shell, or start the unit under a name of its own "+
+				"(systemd-run --unit) and enrol that name (fleet unit enrol)", moved, declared)
+		}
 		if key := ownKey(global, declared); key != "" {
 			return key, declared, ""
 		}
 		return "", "", ""
 	}
-	place := seatPlace(cgroup)
 	if place == "" {
 		return "", "", ""
 	}

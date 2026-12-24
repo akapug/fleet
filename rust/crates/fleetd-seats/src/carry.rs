@@ -1,4 +1,5 @@
 
+use fleetd_infra::filecache::FileStamp;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -90,15 +91,6 @@ fn uncommitted(rows: &[Value], limit: usize, git_exe: &Path, budget_ms: u64) -> 
     out
 }
 
-fn io_kind(e: &std::io::Error) -> &'static str {
-    match e.kind() {
-        std::io::ErrorKind::NotFound => "FileNotFoundError",
-        std::io::ErrorKind::PermissionDenied => "PermissionError",
-        _ if e.raw_os_error() == Some(21) => "IsADirectoryError",
-        _ => "OSError",
-    }
-}
-
 fn ring_rows(path: &Path) -> Result<(Vec<Value>, Option<String>), String> {
     let Some(bytes) = crate::wake::read::read_regular(path)? else { return Ok((Vec::new(), None)) };
     let mut rows = Vec::new();
@@ -123,7 +115,6 @@ enum CarryRow {
     Assistant(String),
 }
 
-type CarryStamp = (u64, u64, u64, i64, i64, i64, i64);
 
 #[derive(Clone, Debug)]
 struct CachedCarryRow {
@@ -134,7 +125,7 @@ struct CachedCarryRow {
 #[derive(Clone)]
 struct CarryMemoEntry {
     seq: u64,
-    stamp: CarryStamp,
+    stamp: FileStamp,
     offset: u64,
     proof: Vec<u8>,
     rows: Vec<CachedCarryRow>,
@@ -208,18 +199,6 @@ impl CarryCache {
     }
 }
 
-fn carry_stamp(meta: &fs::Metadata) -> CarryStamp {
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-    )
-}
-
 fn read_proof(file: &mut fs::File, offset: u64, len: usize) -> Option<Vec<u8>> {
     if len == 0 || offset < len as u64 {
         return Some(Vec::new());
@@ -263,7 +242,7 @@ fn parse_carry_line(line: &[u8]) -> Option<CarryRow> {
 fn read_carry_rows(path: &Path, scan_bytes: u64) -> Result<Vec<CarryRow>, std::io::Error> {
     let scan_bytes = scan_bytes.max(1);
     let key = (path.to_path_buf(), scan_bytes);
-    let mut file = match fleetd_infra::fs::open_no_follow(path, fs::OpenOptions::new().read(true), true) {
+    let mut file = match fleetd_infra::transcript::open_own(path) {
         Ok(file) => file,
         Err(e) => {
             evict_carry_entry(&key);
@@ -281,8 +260,8 @@ fn read_carry_rows(path: &Path, scan_bytes: u64) -> Result<Vec<CarryRow>, std::i
         evict_carry_entry(&key);
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
     }
-    let stamp = carry_stamp(&meta);
-    let file_len = stamp.2;
+    let stamp = FileStamp::from_meta(&meta);
+    let file_len = stamp.len;
 
     let prior = {
         let mut cache = CARRY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
@@ -301,7 +280,7 @@ fn read_carry_rows(path: &Path, scan_bytes: u64) -> Result<Vec<CarryRow>, std::i
 
     // Fast incremental follow: same inode, file grew within scan_bytes, and trailing proof bytes at old offset match.
     if let Some(mut entry) = prior {
-        let same_inode = entry.stamp.0 == stamp.0 && entry.stamp.1 == stamp.1;
+        let same_inode = entry.stamp.dev == stamp.dev && entry.stamp.ino == stamp.ino;
         let grew = file_len >= entry.offset && file_len.saturating_sub(entry.offset) <= scan_bytes;
         if same_inode && grew && read_proof(&mut file, entry.offset, entry.proof.len()).as_deref() == Some(entry.proof.as_slice()) {
             let delta_len = file_len.saturating_sub(entry.offset);
@@ -378,6 +357,11 @@ fn read_carry_rows(path: &Path, scan_bytes: u64) -> Result<Vec<CarryRow>, std::i
             out.push(row);
         }
     }
+    let record = |line: &[u8]| matches!(fleetd_infra::json::decode::<Value>(line), Ok(Value::Object(_)));
+    if out.is_empty() && !raw.is_empty() && !slice.split(|&b| b == b'\n').any(record) {
+        evict_carry_entry(&key);
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "it holds no transcript record"));
+    }
     store_carry_entry(key, CarryMemoEntry { seq: 0, stamp, offset: committed_offset, proof, rows, bytes: 0 });
     Ok(out)
 }
@@ -398,10 +382,8 @@ pub fn render_block(opts: &CarryOptions<'_>) -> Result<String, String> {
 
 /// [`render_block`] bounded to at most `scan_bytes` of the transcript's tail (incremental follow on appends).
 pub fn render_block_bounded(opts: &CarryOptions<'_>, scan_bytes: u64) -> Result<String, String> {
-    let (rows, fault) = match read_carry_rows(opts.transcript, scan_bytes) {
-        Ok(rows) => (rows, None),
-        Err(e) => (Vec::new(), Some(format!("transcript unreadable: {}", io_kind(&e)))),
-    };
+    let rows = read_carry_rows(opts.transcript, scan_bytes)
+        .map_err(|e| format!("transcript unreadable: {}: {e}", opts.transcript.display()))?;
     let cut = rows.iter().rposition(|r| matches!(r, CarryRow::Boundary)).unwrap_or(rows.len());
     let window = if opts.recover { if cut < rows.len() { &rows[cut + 1..] } else { &rows[..] } } else { &rows[..cut] };
     let (mut owners, mut said) = (Vec::new(), Vec::new());
@@ -423,7 +405,6 @@ pub fn render_block_bounded(opts: &CarryOptions<'_>, scan_bytes: u64) -> Result<
     }
     let lost = if opts.recover { uncommitted(&ring_rows, 40, opts.git_exe.unwrap_or(Path::new("git")), opts.git_budget_ms) } else { Vec::new() };
     let mut lines = vec![format!("{TAG} What carries over, read from the transcript and fleet's recorder, not from the summary; each line names its source.")];
-    lines.extend(fault);
     lines.push(format!("Carry block ({}):", opts.seat.unwrap_or("seat")));
     if !lost.is_empty() { lines.push(format!("UNCOMMITTED EDITS AT RISK (git status in their worktree still shows them; save or recover these first): {}", lost.join("; "))); }
     if !owners.is_empty() { lines.push("Owner's words:".into()); lines.extend(owners.into_iter().map(|s| format!("  {s}"))); }
@@ -500,6 +481,17 @@ fn cells_of(seats: &Map<String, Value>, name: &str) -> [String; 7] {
     [cell(get("family")), cell(get("model")), pool.unwrap_or("UNKNOWN").into(), lanes, cell(get("project")), cell(get("role")), cell(get("state"))]
 }
 
+/// The one line a seat reads about its own account: `you run on LABEL, verified HH:MM by HOW, N percent of its week left`,
+/// UNKNOWN with why where it is not proven. None when the facts carry no account for it (a publisher from before this).
+fn account_line(account: &Map<String, Value>) -> String {
+    let Some(label) = account.get("label").and_then(Value::as_str) else {
+        return format!("you run on UNKNOWN: {}", account.get("unknown").and_then(Value::as_str).unwrap_or("its login did not read"));
+    };
+    let at = account.get("verified_at").and_then(Value::as_f64).map_or("UNKNOWN".into(), |at| crate::wake::rest::epoch_ts(at).get(11..16).map_or("UNKNOWN".to_owned(), |hm| format!("{hm}Z")));
+    let left = account.get("week_left_pct").and_then(Value::as_f64).map_or("UNKNOWN percent".into(), |pct| format!("{} percent", pct.floor() as i64));
+    format!("you run on {label}, verified {at} by {}, {left} of its week left", account.get("how").and_then(Value::as_str).unwrap_or("UNKNOWN"))
+}
+
 /// Render the fleet facts card (team scope by default; `all` restores the whole roster table).
 pub fn facts_card(facts: Option<&Value>, self_seat: Option<&str>, source: &str, why: Option<&str>, scope: FactsScope) -> String {
     let empty = Map::new();
@@ -551,7 +543,8 @@ pub fn facts_card(facts: Option<&Value>, self_seat: Option<&str>, source: &str, 
     let keep: [bool; 7] = std::array::from_fn(|i| scope == FactsScope::All || rows.iter().any(|(_, c)| c[i] != "UNKNOWN"));
     let fields: Vec<&str> = FACT_FIELDS.iter().enumerate().filter(|&(i, _)| keep[i]).map(|(_, f)| *f).collect();
     let dropped: Vec<&str> = FACT_FIELDS.iter().enumerate().filter(|&(i, _)| !keep[i]).map(|(_, f)| *f).collect();
-    let head = vec![intro, format!("| seat |{}", fields.iter().map(|f| format!(" {f} |")).collect::<String>()), format!("|{}", " --- |".repeat(fields.len() + 1))];
+    let mine = self_seat.and_then(|s| seats.get(s)).and_then(|v| v.get("account")).and_then(Value::as_object).map(account_line);
+    let head: Vec<String> = std::iter::once(intro).chain(mine).chain([format!("| seat |{}", fields.iter().map(|f| format!(" {f} |")).collect::<String>()), format!("|{}", " --- |".repeat(fields.len() + 1))]).collect();
     let mut tail: Vec<String> = [("same pool", &sp), ("same model", &sm)].into_iter().map(|(label, sets)| {
         let j: Vec<String> = sets.iter().map(|g| g.iter().map(|s| cell(Some(&Value::String(s.clone())))).collect::<Vec<_>>().join(" + ")).collect();
         let line = format!("{label}: {}", if j.is_empty() { "UNKNOWN".into() } else { j.join("; ") });
@@ -1101,22 +1094,22 @@ mod prod_panic_audit2_tests {
         let fake_git = dir.join("fake-git.sh");
         std::fs::write(
             &fake_git,
-            format!("#!/bin/sh\nsleep 60 &\necho $! > '{}'\nsleep 60\n", grand_file.display()),
+            format!("#!/bin/sh\nsleep 600 &\necho $! > '{}'\nsleep 600\n", grand_file.display()), // both outlast testwait::HANG
         )
         .unwrap();
         std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let dirty = super::git_dirty(&fake_git, &target, std::time::Instant::now() + std::time::Duration::from_millis(250));
-        let grand_pid: u32 = std::fs::read_to_string(&grand_file)
-            .expect("grandchild pid file written")
-            .trim()
-            .parse()
-            .expect("grandchild pid numeric");
+        // The budget only has to outlast the shell's start, which a busy box delays: the first one that start beats is judged.
+        let (dirty, grand_pid) = [250, 5_000, 30_000]
+            .into_iter()
+            .find_map(|ms| {
+                let dirty = super::git_dirty(&fake_git, &target, std::time::Instant::now() + std::time::Duration::from_millis(ms));
+                let pid = std::fs::read_to_string(&grand_file).ok()?.trim().parse::<u32>().ok()?;
+                Some((dirty, pid))
+            })
+            .expect("grandchild pid file written");
 
-        let settle = std::time::Instant::now() + std::time::Duration::from_millis(400);
-        while std::time::Instant::now() < settle && !matches!(proc_state(grand_pid), None | Some('Z' | 'X' | 'x')) {
-            std::thread::park_timeout(std::time::Duration::from_millis(5));
-        }
+        let _ = crate::testwait::seen(|| matches!(proc_state(grand_pid), None | Some('Z' | 'X' | 'x')));
         let grand_state = proc_state(grand_pid);
         if !matches!(grand_state, None | Some('Z' | 'X' | 'x')) {
             let _ = std::process::Command::new("kill").args(["-9", &grand_pid.to_string()]).status();
@@ -1142,7 +1135,7 @@ mod prod_panic_audit2_tests {
         let fake_git = dir.join("fake-git-pipe.sh");
         std::fs::write(
             &fake_git,
-            format!("#!/bin/sh\nsleep 60 &\necho $! > '{}'\necho ' M edited.txt'\nexit 0\n", grand_file.display()),
+            format!("#!/bin/sh\nsleep 600 &\necho $! > '{}'\necho ' M edited.txt'\nexit 0\n", grand_file.display()), // outlasts testwait::HANG
         )
         .unwrap();
         std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1153,22 +1146,19 @@ mod prod_panic_audit2_tests {
         std::thread::spawn(move || {
             let _ = tx.send(super::git_dirty(&fg, &tg, std::time::Instant::now() + std::time::Duration::from_millis(200)));
         });
-        let dirty = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        let dirty = match rx.recv_timeout(crate::testwait::HANG) {
             Ok(d) => d,
             Err(_) => {
                 if let Some(pid) = std::fs::read_to_string(&grand_file).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
                     let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
                 }
                 let _ = std::fs::remove_dir_all(&dir);
-                panic!("git_dirty blocked past 200ms deadline while 60s grandchild held stdout");
+                panic!("git_dirty blocked past 200ms deadline while 600s grandchild held stdout");
             }
         };
         let grand_pid: Option<u32> = std::fs::read_to_string(&grand_file).ok().and_then(|s| s.trim().parse().ok());
         if let Some(pid) = grand_pid {
-            let settle = std::time::Instant::now() + std::time::Duration::from_millis(400);
-            while std::time::Instant::now() < settle && !matches!(proc_state(pid), None | Some('Z' | 'X' | 'x')) {
-                std::thread::park_timeout(std::time::Duration::from_millis(5));
-            }
+            let _ = crate::testwait::seen(|| matches!(proc_state(pid), None | Some('Z' | 'X' | 'x')));
         }
         let grand_state = grand_pid.and_then(proc_state);
         if let Some(pid) = grand_pid {
@@ -1229,15 +1219,6 @@ mod hardening_w2_tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
-    fn thread_rchar() -> u64 {
-        let raw = std::fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
-        raw.lines()
-            .find_map(|l| l.strip_prefix("rchar:"))
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .expect("rchar line")
-    }
-
     #[test]
     fn render_block_reads_bounded_tail_and_follows_appends_incrementally() {
         use std::io::Write;
@@ -1274,9 +1255,9 @@ mod hardening_w2_tests {
 
         #[cfg(target_os = "linux")]
         let cold_delta = {
-            let b = thread_rchar();
+            let b = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar");
             let block = render_block_bounded(&opts, budget).unwrap();
-            let d = thread_rchar().saturating_sub(b);
+            let d = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar").saturating_sub(b);
             assert!(block.contains("keep this prompt"), "{block}");
             assert!(block.contains("first reply"), "{block}");
             d
@@ -1290,9 +1271,9 @@ mod hardening_w2_tests {
         // Second pass on unchanged transcript reads 0 transcript bytes.
         #[cfg(target_os = "linux")]
         {
-            let b = thread_rchar();
+            let b = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar");
             let block2 = render_block_bounded(&opts, budget).unwrap();
-            let d = thread_rchar().saturating_sub(b);
+            let d = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar").saturating_sub(b);
             assert!(block2.contains("first reply"));
             assert!(d < 4096, "second pass on unchanged transcript must read 0 transcript bytes (rchar={d})");
         }
@@ -1304,9 +1285,9 @@ mod hardening_w2_tests {
         }
         #[cfg(target_os = "linux")]
         {
-            let b = thread_rchar();
+            let b = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar");
             let block3 = render_block_bounded(&opts, budget).unwrap();
-            let d = thread_rchar().saturating_sub(b);
+            let d = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar").saturating_sub(b);
             assert!(block3.contains("second appended reply"), "{block3}");
             assert!(block3.contains("keep this prompt"), "{block3}");
             assert!(d < 8192, "append pass must read only appended bytes (rchar={d})");
@@ -1593,11 +1574,7 @@ mod carry_cache_bound_tests {
         }
 
         // 4. Heap census reports seats.carry.rows with explicit entry + byte bounds.
-        let hc = crate::heap_census();
-        let reading = hc
-            .iter()
-            .find(|r| r.owner == "seats.carry.rows")
-            .expect("heap_census must report seats.carry.rows for CARRY_CACHE");
+        let reading = crate::census_row::of("seats.carry.rows", crate::heap_census);
         assert_eq!(reading.bound, Some(max_entries));
         assert_eq!(reading.bound_bytes, Some(max_bytes));
         assert!(reading.entries <= max_entries);

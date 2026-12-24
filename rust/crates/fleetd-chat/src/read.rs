@@ -1,18 +1,9 @@
 //! Reading operations: `read_room`, `list_rooms`, `search_rooms`, and `read_checked`.
 
 use crate::error::{ChatError, Result};
-use crate::store::{dsan, slug, ChatStore, DM_PREFIX};
-use crate::types::{ChatRow, InMemorySearchIndex, RoomSummary, SearchHit, SearchIndex, SigVerdict};
-use serde::{Deserialize, Serialize};
+use crate::store::{slug, ChatStore, DM_PREFIX};
+use crate::types::{ChatRow, InMemorySearchIndex, RoomSummary, SearchHit, SearchIndex};
 use std::fs;
-
-/// Filter options for reading a room.
-#[derive(Debug, Clone, Default)]
-pub struct ReadOptions {
-    pub limit: Option<usize>,
-    pub since_ts: Option<String>,
-    pub from_filter: Option<String>,
-}
 
 /// Result of strict `read_checked` over a room log.
 #[derive(Debug, Clone, Default)]
@@ -22,43 +13,74 @@ pub struct CheckedRead {
     pub undecodable_lines: usize,
 }
 
-/// A decoded chat row paired with its Ed25519 signature verification verdict (`Verified` / `Unsigned` / `BadSig`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct VerifiedReadRow {
-    pub row: ChatRow,
-    pub sig_verdict: SigVerdict,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sig_detail: Option<String>,
-}
-
-impl VerifiedReadRow {
-    /// Human-readable verification badge (`[VERIFIED]`, `[UNSIGNED]`, `[BAD-SIG]`).
-    pub fn display_badge(&self) -> &'static str {
-        self.sig_verdict.badge()
-    }
-}
-
-/// What a verified read returns: its rows, and why any line it could not show was left out.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct VerifiedRead {
-    pub rows: Vec<VerifiedReadRow>,
-    pub fault: Option<String>,
-}
-
 /// One line of a room as a strict reader meets it.
-enum Line {
+pub(crate) enum Line {
     Row(Box<ChatRow>),
     Undecodable,
     Torn,
 }
 
+/// Look up the most recent `ChatRow` in `room` whose `id` matches any of `ids`, via the
+/// incremental in-memory span index. Follows DM rename redirects.
+pub fn find_latest_by_ids(store: &ChatStore, room: &str, ids: &[String]) -> Result<Option<ChatRow>> {
+    let resolved = store.resolve_dm_target(room)?;
+    crate::span_index::find_latest_by_ids_path(&store.room_path(&resolved), ids)
+}
+
 /// Each non-blank line of the room file at `path`, in order, read one at a time through `fleetd_infra::lines`.
 fn each_row(path: &std::path::Path, mut each: impl FnMut(Line)) -> Result<bool> {
+    let Some(file) = open_room(path)? else { return Ok(false) };
+    each_line(&file, 0, false, |_, _, line| each(line))?;
+    Ok(true)
+}
+
+/// Each non-blank whole line of an open room file from byte `from`, passing each whole line's
+/// `(offset, byte_len)` in `file`; a last line still being written waits for its newline. -> where the next read starts.
+pub(crate) fn each_row_span_from(file: &fs::File, from: u64, each: impl FnMut(u64, u64, Line)) -> Result<u64> {
+    each_line(file, from, true, each)
+}
+
+/// Each non-blank JSON-object line of an open room file from byte `from`, passing `(terminated, object)`
+/// to `each` and returning the byte offset after the last newline-terminated line (`agreement::room_holds`).
+pub(crate) fn each_object_from(
+    mut file: &fs::File,
+    from: u64,
+    mut each: impl FnMut(bool, serde_json::Map<String, serde_json::Value>),
+) -> Result<u64> {
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(from))?;
+    let mut end = from;
+    fleetd_infra::lines::Lines::new(file, from)
+        .for_each(|line| {
+            if line.terminated {
+                end = line.at + line.len;
+            }
+            let long = if line.over_long {
+                fleetd_infra::lines::read_span(file, line.at, line.len).ok()
+            } else {
+                None
+            };
+            let raw = long.as_deref().map_or(line.bytes(), |b| b.strip_suffix(b"\n").unwrap_or(b));
+            if raw.iter().all(|b| b.is_ascii_whitespace()) {
+                return;
+            }
+            if let Ok(text) = std::str::from_utf8(raw) {
+                if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(text) {
+                    each(line.terminated, obj);
+                }
+            }
+        })
+        .map_err(ChatError::Io)?;
+    Ok(end)
+}
+
+/// The room file at `path`, open; None when the room has none.
+pub(crate) fn open_room(path: &std::path::Path) -> Result<Option<fs::File>> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     let file = match fleetd_infra::fs::open_no_follow(path, &mut opts, true) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ChatError::Io(e)),
     };
     if !file.metadata()?.is_file() {
@@ -67,12 +89,24 @@ fn each_row(path: &std::path::Path, mut each: impl FnMut(Line)) -> Result<bool> 
             format!("not a regular file: {}", path.display()),
         )));
     }
-    fleetd_infra::lines::Lines::new(&file, 0)
+    Ok(Some(file))
+}
+
+fn each_line(mut file: &fs::File, from: u64, whole_only: bool, mut each: impl FnMut(u64, u64, Line)) -> Result<u64> {
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(from))?;
+    let mut end = from;
+    fleetd_infra::lines::Lines::new(file, from)
         .for_each(|line| {
+            if line.terminated {
+                end = line.at + line.len;
+            } else if whole_only {
+                return;
+            }
             let long = if line.over_long {
-                match fleetd_infra::lines::read_span(&file, line.at, line.len) {
+                match fleetd_infra::lines::read_span(file, line.at, line.len) {
                     Ok(bytes) => Some(bytes),
-                    Err(_) => return each(Line::Torn),
+                    Err(_) => return each(line.at, line.len, Line::Torn),
                 }
             } else {
                 None
@@ -81,13 +115,13 @@ fn each_row(path: &std::path::Path, mut each: impl FnMut(Line)) -> Result<bool> 
             if raw.iter().all(|b| b.is_ascii_whitespace()) {
                 return;
             }
-            each(match std::str::from_utf8(raw) {
+            each(line.at, line.len, match std::str::from_utf8(raw) {
                 Err(_) => Line::Undecodable,
                 Ok(text) => serde_json::from_str::<ChatRow>(text).map_or(Line::Torn, |row| Line::Row(Box::new(row))),
             })
         })
         .map_err(ChatError::Io)?;
-    Ok(true)
+    Ok(end)
 }
 
 /// Read all valid rows in a room with strict UTF-8 and torn-line accounting.
@@ -110,49 +144,6 @@ pub(crate) fn read_checked_path(path: &std::path::Path) -> Result<CheckedRead> {
 /// Read every valid row in a room (strict `read_checked`).
 pub fn read_room_all(store: &ChatStore, room: &str) -> Result<Vec<ChatRow>> {
     Ok(read_checked(store, room)?.rows)
-}
-
-pub fn read_room_verified(
-    store: &ChatStore,
-    room: &str,
-    opts: &ReadOptions,
-) -> Result<VerifiedRead> {
-    let resolved = store.resolve_dm_target(room)?;
-    // Each row is filtered and verified as its line is read, so a read holds the rows it answers, never the room: past
-    // the limit the lines are still read, for the fault every line of the room is counted toward.
-    let (mut undecodable, mut torn) = (0usize, 0usize);
-    let (mut out, mut failed) = (Vec::new(), None);
-    let verifier = crate::render::Verifier::new(store);
-    let found = each_row(&store.room_path(&resolved), |line| {
-        let row = match line {
-            Line::Row(row) => *row,
-            Line::Undecodable => {
-                undecodable += 1;
-                return;
-            }
-            Line::Torn => {
-                torn += 1;
-                return;
-            }
-        };
-        if failed.is_some() || opts.limit.is_some_and(|lim| out.len() >= lim) { return; }
-        if opts.since_ts.as_ref().is_some_and(|s| dsan(&row.ts) < dsan(s)) { return; }
-        if opts.from_filter.as_ref().is_some_and(|f| &row.from != f) { return; }
-        let value = match serde_json::to_value(&row) {
-            Ok(v) => v,
-            Err(e) => {
-                failed = Some(e);
-                return;
-            }
-        };
-        let (state, sig_detail) = verifier.verify(&value.as_object().cloned().unwrap_or_default());
-        let sig_verdict = match state.as_str() { "VERIFIED" => SigVerdict::Verified, "UNSIGNED" => SigVerdict::Unsigned, _ => SigVerdict::BadSig };
-        out.push(VerifiedReadRow { row, sig_verdict, sig_detail });
-    })?;
-    if !found { return Ok(VerifiedRead::default()); }
-    if let Some(e) = failed { return Err(e.into()); }
-    let fault = if undecodable > 0 { Some(format!("undecodable lines: {undecodable}")) } else if torn > 0 { Some(format!("torn rows: {torn}")) } else { None };
-    Ok(VerifiedRead { rows: out, fault })
 }
 
 fn collect_namespace(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
@@ -254,10 +245,9 @@ mod ledger_stream_tooth {
         let (got, held) = peak(|| read_checked(&store, "tooth").unwrap());
         assert_eq!((got.rows.len(), got.torn_lines, got.undecodable_lines), (0, n, 0));
         assert!(held < TOOTH_PEAK_MAX, "read_checked held {held} bytes over a 64 MiB room");
-        let opts = ReadOptions { limit: Some(1), since_ts: None, from_filter: None };
-        let (got, held) = peak(|| read_room_verified(&store, "tooth", &opts).unwrap());
-        assert_eq!((got.rows.len(), got.fault), (0, Some(format!("torn rows: {n}"))));
-        assert!(held < TOOTH_PEAK_MAX, "read_room_verified held {held} bytes over a 64 MiB room");
+        let (rows, held) = peak(|| read_room_all(&store, "tooth").unwrap());
+        assert_eq!(rows.len(), 0);
+        assert!(held < TOOTH_PEAK_MAX, "read_room_all held {held} bytes over a 64 MiB room");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

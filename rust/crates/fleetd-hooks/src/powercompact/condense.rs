@@ -1,13 +1,14 @@
-//! Portions of tool-outcome hint extraction and `[WITHDRAWN]` tombstoning are adapted from
-//! `sig-cv` (`obs_mask.rs:181-371`, `session_seed.rs:330-344, 416-460`, `assumptions.rs:8, 139-167`),
+//! Portions of `[WITHDRAWN]` tombstoning are adapted from
+//! `sig-cv` (`session_seed.rs:416-460`, `assumptions.rs:8, 139-167`),
 //! and the structural observation trim of Part 3 is adapted from `sig-cv` (`obs_trim.rs:1-520`),
 //! dual-licensed under MIT OR Apache-2.0:
 //!   Copyright (c) 2026 Ember Arlynx, Alif Jakir, and Contributors (MIT / Apache-2.0).
 
+use fleetd_infra::filecache::FileStamp;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -19,10 +20,12 @@ use super::owners::{py_str, OwnerWord};
 use super::{safe_name, store_dir};
 use crate::facts::truthy;
 
-/// Maximum length in chars for a sanitized single-line tool outcome hint (`sig-cv obs_mask.rs`).
-pub const MAX_OUTCOME_HINT_CHARS: usize = 72;
-/// Maximum length in chars for a condensed single-line command label.
-pub const MAX_COMMAND_CHARS: usize = 120;
+pub use fleetd_infra::toolhint::{
+    extract_exit_code, extract_tool_outcome_hint_with_meta, format_condensed_tool_call, is_shell_command,
+    sanitize_outcome_hint, sanitize_single_line, summarize_tool_use, tool_result_fallback_output,
+    tool_result_interrupted, MAX_COMMAND_CHARS, MAX_OUTCOME_HINT_CHARS,
+};
+
 /// Maximum length in chars for a withdrawal reason in a `[WITHDRAWN]` tombstone.
 const MAX_WITHDRAW_REASON_CHARS: usize = 120;
 /// Minimum number of most-recent tool calls preserved even if their timestamps fall outside `tail_window_s`.
@@ -42,295 +45,6 @@ const WITHDRAWAL_RACY_S: f64 = 2.0;
 /// Canonical tombstone prefix for withdrawn statements (`sig-cv assumptions.rs`).
 pub const WITHDRAWN_TOMBSTONE_PREFIX: &str = "[WITHDRAWN]";
 
-// --- Part 1: Command + Outcome Condensation -------------------------------------------------------------------------
-
-/// Sanitizes an arbitrary string into a single-line, control-free, delimiter-safe hint of at most `max_chars`.
-fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_add(16)));
-    let mut pending_space = false;
-    for ch in raw.chars() {
-        if ch.is_whitespace() || ch.is_control() {
-            pending_space = !cleaned.is_empty();
-            continue;
-        }
-        if pending_space {
-            cleaned.push(' ');
-            pending_space = false;
-        }
-        match ch {
-            '·' => cleaned.push('-'),
-            other => cleaned.push(other),
-        }
-    }
-    let trimmed = cleaned.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_owned();
-    }
-    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
-    out = out.trim_end().to_owned();
-    out.push('…');
-    out
-}
-
-/// Sanitizes an arbitrary string into a single-line, control-free, delimiter-safe outcome hint (`<= 72` chars).
-pub fn sanitize_outcome_hint(raw: &str) -> String {
-    sanitize_single_line(raw, MAX_OUTCOME_HINT_CHARS)
-}
-
-fn parse_leading_int(rest: &str) -> Option<i64> {
-    let unsigned = rest.strip_prefix('-').unwrap_or(rest);
-    let digits = unsigned.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return None;
-    }
-    let len = rest.len() - unsigned.len() + digits;
-    rest[..len].parse::<i64>().ok()
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct TestSummaryCounts {
-    passed: u64,
-    failed: u64,
-}
-
-/// Reads a test runner's summary line: outcome words carrying a count (`3 passed`, `1 failed`, `2 failures`),
-/// or a `test result:` verdict line.
-fn test_summary_counts(lower_line: &str) -> Option<TestSummaryCounts> {
-    let mut counts = TestSummaryCounts::default();
-    let mut counted = false;
-    let mut pending: Option<u64> = None;
-    for token in lower_line.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if token.is_empty() {
-            continue;
-        }
-        if let Ok(n) = token.parse::<u64>() {
-            pending = Some(n);
-            continue;
-        }
-        if let Some(n) = pending.take() {
-            match token {
-                "passed" | "passing" => {
-                    counts.passed = counts.passed.saturating_add(n);
-                    counted = true;
-                }
-                "failed" | "failing" | "failure" | "failures" => {
-                    counts.failed = counts.failed.saturating_add(n);
-                    counted = true;
-                }
-                _ => {}
-            }
-        }
-    }
-    if counted {
-        return Some(counts);
-    }
-    lower_line.strip_prefix("test result:").map(|rest| TestSummaryCounts {
-        passed: 0,
-        failed: u64::from(rest.trim_start().starts_with("failed")),
-    })
-}
-
-/// Extracts a compact sanitized 1-line tool outcome summary (exit code / counted test line / first error line,
-/// capped to `<= 72` chars) from raw tool output (`sig-cv obs_mask.rs:273-350`), folding in optional harness metadata
-/// (`explicit_exit` from `toolUseResult`, `is_error` from `tool_result`).
-pub fn extract_tool_outcome_hint_with_meta(raw_output: &str, explicit_exit: Option<i64>, is_error: bool) -> String {
-    let mut detected_exit: Option<i64> = None;
-    let mut summary_line: Option<&str> = None;
-    let mut summary_has_failures = false;
-    let mut error_line: Option<&str> = None;
-    let mut first_line: Option<&str> = None;
-
-    for raw_line in raw_output.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("Created At: ") || line.starts_with("Completed At: ") {
-            continue;
-        }
-        if first_line.is_none() {
-            first_line = Some(line);
-        }
-        for prefix in [
-            "Process exited with code ",
-            "Command exited with code ",
-            "Command failed with exit code ",
-            "Error: Exit code ",
-            "Exit code ",
-            "exit code ",
-        ] {
-            if let Some(rest) = line.strip_prefix(prefix) {
-                if let Some(code) = parse_leading_int(rest) {
-                    detected_exit = Some(code);
-                }
-            }
-        }
-        let lower = line.to_ascii_lowercase();
-        let summary = test_summary_counts(&lower);
-        if let Some(counts) = summary {
-            if !summary_has_failures {
-                summary_line = Some(line);
-                summary_has_failures = counts.failed > 0;
-            }
-        }
-        let passing_summary = summary.is_some_and(|c| c.failed == 0);
-        if error_line.is_none()
-            && !passing_summary
-            && (lower.contains("error")
-                || lower.contains("failed")
-                || lower.contains("panic")
-                || lower.contains("fatal")
-                || lower.contains("denied")
-                || lower.starts_with("--- fail:")
-                || lower.starts_with("fail\t"))
-        {
-            error_line = Some(line);
-        }
-    }
-
-    let exit_code = detected_exit.or(explicit_exit);
-    let failed = exit_code.is_some_and(|c| c != 0) || is_error;
-    let detail = if failed {
-        error_line.or(summary_line).or(first_line)
-    } else {
-        summary_line.or(first_line)
-    };
-
-    let raw_hint = match (exit_code, detail) {
-        (Some(code), Some(d)) => {
-            let d_clean = sanitize_outcome_hint(d);
-            let d_lower = d_clean.to_ascii_lowercase();
-            if d_lower.starts_with("exit ")
-                || d_lower.starts_with("process exited")
-                || d_lower.starts_with("command exited")
-            {
-                format!("exit {code}")
-            } else {
-                format!("exit {code}: {d_clean}")
-            }
-        }
-        (Some(code), None) => format!("exit {code}"),
-        (None, Some(d)) => {
-            let d_clean = sanitize_outcome_hint(d);
-            let d_lower = d_clean.to_ascii_lowercase();
-            if is_error {
-                if !d_lower.starts_with("error")
-                    && !d_lower.starts_with("failed")
-                    && !d_lower.starts_with("exit ")
-                {
-                    format!("failed: {d_clean}")
-                } else {
-                    d_clean
-                }
-            } else if d_lower.starts_with("ok")
-                || d_lower.starts_with("passed")
-                || d_lower.starts_with("test result:")
-                || d_lower.starts_with("exit ")
-            {
-                d_clean
-            } else {
-                format!("ok: {d_clean}")
-            }
-        }
-        (None, None) => {
-            if is_error {
-                "failed".to_owned()
-            } else {
-                "ok".to_owned()
-            }
-        }
-    };
-
-    let sanitized = sanitize_outcome_hint(&raw_hint);
-    if sanitized.is_empty() {
-        if is_error { "failed".to_owned() } else { "ok".to_owned() }
-    } else {
-        sanitized
-    }
-}
-
-/// Condenses a Claude Code `tool_use` block (`name`, `input`) into a compact 1-line command description (`<= 120` chars).
-pub fn summarize_tool_use(name: &str, input: Option<&Value>) -> String {
-    let tool = name.trim();
-    let obj = input.and_then(Value::as_object);
-    let field = |keys: &[&str]| -> Option<&str> {
-        let m = obj?;
-        keys.iter()
-            .find_map(|k| m.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
-    };
-    let raw = match tool {
-        "Bash" | "shell" | "run_command" => match field(&["command", "CommandLine", "cmd"]) {
-            Some(cmd) => format!("$ {cmd}"),
-            None => "$ (bash)".to_owned(),
-        },
-        "Read" | "read_file" | "Edit" | "edit_file" | "Write" | "write_file" | "MultiEdit" | "NotebookEdit" => {
-            match field(&["file_path", "path", "Path", "notebook_path"]) {
-                Some(p) => format!("{tool} {p}"),
-                None => tool.to_owned(),
-            }
-        }
-        "Grep" | "Glob" => match (field(&["pattern", "query"]), field(&["path"])) {
-            (Some(pat), Some(p)) => format!("{tool} {pat} in {p}"),
-            (Some(pat), None) => format!("{tool} {pat}"),
-            _ => tool.to_owned(),
-        },
-        "REPL" => match field(&["code"]) {
-            Some(code) => format!("REPL {code}"),
-            None => "REPL".to_owned(),
-        },
-        "Agent" | "Task" => match field(&["description", "prompt"]) {
-            Some(desc) => format!("{tool} {desc}"),
-            None => tool.to_owned(),
-        },
-        other => match field(&["command", "file_path", "path", "pattern", "url", "query", "description", "prompt"]) {
-            Some(arg) => format!("{other} {arg}"),
-            None => other.to_owned(),
-        },
-    };
-    sanitize_single_line(&raw, MAX_COMMAND_CHARS)
-}
-
-/// Extracts an explicit numeric exit code from a Claude transcript record's optional `toolUseResult` metadata.
-pub fn extract_exit_code(rec: &Map<String, Value>) -> Option<i64> {
-    let tur = rec.get("toolUseResult")?.as_object()?;
-    ["exitCode", "exit_code", "code"]
-        .iter()
-        .find_map(|k| tur.get(*k).filter(|v| !v.is_boolean()).and_then(Value::as_i64))
-}
-
-/// Whether `toolUseResult` marks the tool execution as interrupted.
-pub fn tool_result_interrupted(rec: &Map<String, Value>) -> bool {
-    rec.get("toolUseResult")
-        .and_then(Value::as_object)
-        .and_then(|m| m.get("interrupted"))
-        .and_then(Value::as_bool)
-        == Some(true)
-}
-
-/// Fallback output text from `toolUseResult.stderr` / `toolUseResult.stdout` when `tool_result.content` is empty.
-pub fn tool_result_fallback_output(rec: &Map<String, Value>) -> String {
-    let Some(tur) = rec.get("toolUseResult").and_then(Value::as_object) else {
-        return String::new();
-    };
-    let parts: Vec<&str> = ["stderr", "stdout"]
-        .iter()
-        .filter_map(|k| tur.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
-        .collect();
-    parts.join("\n")
-}
-
-/// Whether a condensed command string produced by [`summarize_tool_use`] represents a shell tool call (`Bash`,
-/// `shell`, `run_command`), where Claude Code sets `is_error: false` exclusively on exit code 0 without emitting a
-/// `toolUseResult.exitCode` field.
-pub fn is_shell_command(command: Option<&str>) -> bool {
-    command.is_some_and(|c| c.starts_with("$ "))
-}
-
-/// Formats one condensed older tool call: its command paired with its concise outcome hint and raw byte size.
-pub fn format_condensed_tool_call(command: Option<&str>, raw_bytes: usize, outcome: &str) -> String {
-    let hint = if outcome.trim().is_empty() { "ok" } else { outcome.trim() };
-    match command.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(cmd) => format!("{cmd} -> {hint} ({raw_bytes}B)"),
-        None => format!("[{raw_bytes}B · {hint}]"),
-    }
-}
 
 // --- Part 1b: Superseded reads (sig-cv `turns.rs` `NormalizedSession::superseded_read_turns`) -------------------------
 //
@@ -860,40 +574,7 @@ pub fn record_restore(global_dir: &Path, session: &str, id: &str, by: &str, at: 
     res
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-}
-
-impl FileStamp {
-    fn from_meta(m: &fs::Metadata) -> Self {
-        Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.len(),
-            mtime: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-            ctime: m.ctime(),
-            ctime_nsec: m.ctime_nsec(),
-        }
-    }
-
-    fn is_settled(self, now_wall: f64) -> bool {
-        let mtime_s = self.mtime as f64 + self.mtime_nsec as f64 * 1e-9;
-        let ctime_s = self.ctime as f64 + self.ctime_nsec as f64 * 1e-9;
-        now_wall - mtime_s.max(ctime_s) >= WITHDRAWAL_RACY_S
-    }
-}
-
-fn wall_now_s() -> f64 {
-    fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9)
-}
+use fleetd_infra::time::now_epoch as wall_now_s;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ParsedWithdrawalOp {
@@ -1088,7 +769,7 @@ fn read_withdrawal_sidecar(path: &Path, out: &mut BTreeMap<String, Withdrawal>) 
     let stat = match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => {
             let stamp = FileStamp::from_meta(&m);
-            Some((stamp, stamp.is_settled(now_wall)))
+            Some((stamp, now_wall - stamp.changed_ns() as f64 * 1e-9 >= WITHDRAWAL_RACY_S))
         }
         _ => {
             invalidate_sidecar_cache(path);
@@ -1381,9 +1062,9 @@ fn scan_transcript_withdrawals_with_tail(
         }
     };
     let stamp = FileStamp::from_meta(&meta);
-    let size = stamp.size;
+    let size = stamp.len;
     let start = size.saturating_sub(scan_bytes);
-    let settled = stamp.is_settled(now_wall);
+    let settled = now_wall - stamp.changed_ns() as f64 * 1e-9 >= WITHDRAWAL_RACY_S;
 
     let cached = transcript_withdrawal_cache()
         .lock()
@@ -1411,7 +1092,7 @@ fn scan_transcript_withdrawals_with_tail(
         _ => return (Vec::new(), 0),
     };
     let fstamp = FileStamp::from_meta(&fmeta);
-    let fsize = fstamp.size;
+    let fsize = fstamp.len;
     let fstart = fsize.saturating_sub(scan_bytes);
     let mut bytes_read = 0u64;
 
@@ -1419,7 +1100,7 @@ fn scan_transcript_withdrawals_with_tail(
         let same_file = entry.stamp.dev == fstamp.dev && entry.stamp.ino == fstamp.ino;
         if same_file && entry.window_start <= fstart {
             // Fast path 2: racy unchanged file with no trailing partial line -> verify <=512 B anchors.
-            if fsize == entry.stamp.size && entry.complete_end == fsize && entry.eof_event.is_none() {
+            if fsize == entry.stamp.len && entry.complete_end == fsize && entry.eof_event.is_none() {
                 if fsize == 0 || verify_anchors(&mut fh, &entry, &mut bytes_read) {
                     entry.stamp = fstamp;
                     let out = filter_window_ops(&entry.events, None, fstart);
@@ -1724,8 +1405,16 @@ pub fn format_withdrawn_tombstone(id: &str, w: Option<&Withdrawal>) -> String {
 }
 
 /// Substitutes `[WITHDRAWN]` tombstones onto any owner words whose `id` is actively withdrawn (or whose body is
-/// already expunged), removing the original text so the seat cannot repeat it.
+/// already expunged), removing the original text so the seat cannot repeat it; and masks the secrets of the rest.
 pub fn substitute_withdrawn_owner_words(words: &[OwnerWord], withdrawn: &BTreeMap<String, Withdrawal>) -> Vec<OwnerWord> {
+    // A key or a sign-in code the owner pasted is used once: no carry says it again for two weeks.
+    // A quote of the seat's reply could say again what has since been withdrawn: with any withdrawal standing, none is made.
+    let quote = |q: &str| if withdrawn.is_empty() { fleetd_infra::mask::mask_prompt(q) } else { String::new() };
+    let words: Vec<OwnerWord> = words
+        .iter()
+        .map(|w| OwnerWord { text: fleetd_infra::mask::mask_prompt(&w.text), reply: w.reply.clone().quoting(quote), ..w.clone() })
+        .collect();
+    let words = words.as_slice();
     if withdrawn.is_empty() && !words.iter().any(|w| is_withdrawn_body(&w.text)) {
         return words.to_vec();
     }
@@ -1739,6 +1428,7 @@ pub fn substitute_withdrawn_owner_words(words: &[OwnerWord], withdrawn: &BTreeMa
                     text: format_withdrawn_tombstone(&w.id, Some(ev)),
                     family: w.family.clone(),
                     is_correction: false,
+                    reply: w.reply.clone(),
                 }
             } else if is_withdrawn_body(&w.text) {
                 let text = if w.text.trim().starts_with(WITHDRAWN_TOMBSTONE_PREFIX) {
@@ -1752,6 +1442,7 @@ pub fn substitute_withdrawn_owner_words(words: &[OwnerWord], withdrawn: &BTreeMa
                     text,
                     family: w.family.clone(),
                     is_correction: false,
+                    reply: w.reply.clone(),
                 }
             } else {
                 w.clone()
@@ -2039,6 +1730,7 @@ mod tests {
             text: "wrong directive".into(),
             family: "claude".into(),
             is_correction: true,
+            reply: Default::default(),
         }];
         let sub = substitute_withdrawn_owner_words(&words, &active);
         assert!(!sub[0].text.contains("wrong directive"));
@@ -2060,10 +1752,8 @@ mod tests {
     }
 
     fn settled_wall_for(path: &Path) -> f64 {
-        let m = fs::metadata(path).unwrap();
-        let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
-            .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-        changed + WITHDRAWAL_RACY_S + 10.0
+        let changed = FileStamp::from_meta(&fs::metadata(path).unwrap()).changed_ns();
+        changed as f64 * 1e-9 + WITHDRAWAL_RACY_S + 10.0
     }
 
     #[test]

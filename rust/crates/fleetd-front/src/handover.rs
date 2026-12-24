@@ -1,7 +1,9 @@
 //! 1. The next front is the unit's own command, read from its unit file and drop-ins as the manager holds them after a
 //!    daemon-reload (`next_front`), started beside this one with the held socket as descriptor 3 (sd_listen_fds) and
-//!    the accept gate (`FLEETD_ACCEPT_GATE`, listen.rs `wait_gate`) beside the socket.
-//! 2. It builds everything while this front serves, says `armed <pid>` on the gate and waits there.
+//!    the accept gate (`FLEETD_ACCEPT_GATE`, listen.rs `Gate`) beside the socket.
+//! 2. It builds everything while this front serves, says `armed <pid> store` on the gate and waits there. This front lets
+//!    the identity store go and says `store`; the next one opens it, answers a verb and a hook of its own and says
+//!    `serves`. A store that is held or busy keeps this front serving; past fleetd.handover_arm_s it takes the store back.
 //! 3. Under a manager this front names it the unit's main process (`MAINPID=`) and reads that back (`systemctl show`):
 //!    an old main process that exits first reads as the service ending, and the manager would stop the unit, the next
 //!    front with it. A name the manager never reads is named back and the next front stopped; this front serves on.
@@ -9,7 +11,7 @@
 //!    dials queued on the socket meanwhile, binds the web ports and says `ready`.
 //! 5. This front serves what it had admitted to its end (the stop drain), stops its duties and exits 0.
 
-use crate::listen::{ACCEPT_GATE_ENV, GATE_GO};
+use crate::listen::{ACCEPT_GATE_ENV, GATE_GO, GATE_SERVES, GATE_STORE};
 use crate::server::Front;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -60,6 +62,9 @@ const FROM_ENV: &str = "FLEETD_HANDOVER_FROM";
 const PREVIOUS_ENV: &str = "FLEETD_HANDOVER_PREVIOUS";
 const PREVIOUS_SHA256_ENV: &str = "FLEETD_HANDOVER_PREVIOUS_SHA256";
 const PREVIOUS_CWD_ENV: &str = "FLEETD_HANDOVER_PREVIOUS_CWD";
+/// The words that release was started with, a JSON object under its sha256: a front of an earlier release leaves it in its
+/// environment, and the words of another image are not its own.
+const PREVIOUS_ARGS_ENV: &str = "FLEETD_HANDOVER_PREVIOUS_ARGS";
 /// Seconds an ungated start waits for the identity store another opening holds: set only for the release a failed next
 /// front falls back to, whose store the front it replaced may still be letting go of.
 pub const STORE_WAIT_ENV: &str = "FLEETD_HANDOVER_STORE_WAIT_S";
@@ -78,7 +83,12 @@ pub const HOLD_AFTER_GO_RELEASE_ENV: &str = "FLEETD_HANDOVER_HOLD_AFTER_GO_RELEA
 /// Safety cap on [`HOLD_AFTER_GO_RELEASE_ENV`] so a test that panics before releasing never parks a debug successor forever.
 #[cfg(debug_assertions)]
 pub const HOLD_AFTER_GO_RELEASE_MAX: Duration = Duration::from_secs(30);
-const HANDOVER_ENVS: &[&str] = &[FROM_ENV, PREVIOUS_ENV, PREVIOUS_SHA256_ENV, PREVIOUS_CWD_ENV, STORE_WAIT_ENV];
+/// Said to a next front whose store this front lets go of before the socket: it arms `armed <pid> store` (listen.rs `Gate`).
+/// A next front of an earlier release does not read it, arms `armed <pid>`, and is handed both at once. It carries the same
+/// `<pid>:<start>` as [`FROM_ENV`]: that earlier release never takes it out of its environment, so its own next front
+/// inherits it, and a bare yes would be read as that release's word (it knows no store-first gate and refuses it).
+const STORE_FIRST_ENV: &str = "FLEETD_HANDOVER_STORE_FIRST";
+const HANDOVER_ENVS: &[&str] = &[STORE_FIRST_ENV, FROM_ENV, PREVIOUS_ENV, PREVIOUS_SHA256_ENV, PREVIOUS_CWD_ENV, PREVIOUS_ARGS_ENV, STORE_WAIT_ENV];
 
 /// How long a next front waits for the identity store once its gate opened: the front it replaces drains for at most
 /// `stop_budget` and exits within [`EXIT_TAIL`] after, and this waits one more [`EXIT_TAIL`] past both, so the two never
@@ -113,6 +123,9 @@ pub fn reload(front: &Front) -> Reload {
         Ok(next) => next,
         Err(e) => return Reload::Kept(format!("the next front does not read: {e}")),
     };
+    if front.store_is_handing() {
+        return Reload::Kept("the identity store let go for the last next front is not back yet; reload again once it is".into());
+    }
     let gate_path = front.socket.with_file_name(GATE_SOCK);
     let gate = match open_gate(&gate_path) {
         Ok(gate) => gate,
@@ -135,11 +148,14 @@ pub fn reload(front: &Front) -> Reload {
     cmd.env_remove(crate::startlog::HOLD_AFTER_READY_ENV);
     let own = std::process::id();
     if let Some(start) = fleetd_infra::proc::process_starttime(own) {
-        cmd.env(FROM_ENV, format!("{own}:{start}"));
+        let me = format!("{own}:{start}");
+        cmd.env(FROM_ENV, &me).env(STORE_FIRST_ENV, &me);
+    } else {
+        cmd.env_remove(STORE_FIRST_ENV);
     }
     match previous_release() {
         Ok(prev) => {
-            cmd.env(PREVIOUS_ENV, &prev.exe).env(PREVIOUS_SHA256_ENV, &prev.sha256).env(PREVIOUS_CWD_ENV, &prev.cwd);
+            cmd.env(PREVIOUS_ENV, &prev.exe).env(PREVIOUS_SHA256_ENV, &prev.sha256).env(PREVIOUS_CWD_ENV, &prev.cwd).env(PREVIOUS_ARGS_ENV, serde_json::json!({ (prev.sha256.as_str()): prev.args }).to_string());
         }
         Err(why) => eprintln!("fleetd: reload: the next front gets no release to fall back to: {why}"),
     }
@@ -160,12 +176,22 @@ pub fn reload(front: &Front) -> Reload {
         let _ = child.kill();
         let _ = child.wait();
         close_gate(gate, &gate_path);
+        front.take_store_back();
         Reload::Kept(format!("{why}; the next front ({said}, pid {pid}) was stopped, having taken nothing"))
     };
-    let mut conn = match armed(&gate, &mut child, began + s.handover_arm, s.stop_poll) {
-        Ok(conn) => conn,
+    let (mut conn, store_first) = match armed(&gate, &mut child, began + s.handover_arm, s.stop_poll) {
+        Ok(armed) => armed,
         Err(why) => return stop(&mut child, gate, why),
     };
+    // The store goes first, the socket last: this front answers every dial until the next one holds the store and has
+    // answered its own calls. Two fronts cannot hold the store at once (writer.lock), so a call that needs it meanwhile
+    // waits: answered here when the handover is given up, refused STORE_CLOSED when the next front takes over.
+    let retire_wait = s.stop_budget.min(STORE_RETIRE_WAIT);
+    if store_first {
+        if let Err(why) = serves_with_the_store(front, &mut conn, &mut child, retire_wait, began + s.handover_arm, s.stop_poll) {
+            return stop(&mut child, gate, why);
+        }
+    }
     let mut lost = None;
     if let Some(unit) = &unit {
         // The manager watches its main process: disarm this front's watchdog before the next front is named it, so the
@@ -191,8 +217,9 @@ pub fn reload(front: &Front) -> Reload {
     if !front.yield_socket() {
         eprintln!("fleetd: reload: the accept loop did not leave inside fleetd.stop_budget_s; the next front takes the socket beside it");
     }
-    let retire_wait = s.stop_budget.min(STORE_RETIRE_WAIT);
-    if !front.retire_identity_store(retire_wait) {
+    if store_first {
+        front.store_handed_over();
+    } else if !front.retire_identity_store(retire_wait) {
         eprintln!(
             "fleetd: reload: an identity mutation or store operation remained busy past {:.2} s; the next front will wait for drain/exit",
             retire_wait.as_secs_f64()
@@ -218,13 +245,13 @@ fn open_gate(path: &Path) -> std::io::Result<UnixListener> {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let gate = UnixListener::bind(path)?;
+    let gate = fleetd_infra::accept::via_dir(path, |p| UnixListener::bind(p))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     gate.set_nonblocking(true)?;
     Ok(gate)
 }
 
-/// Close the gate: a successor still waiting at it refuses its start (listen.rs `wait_gate`).
+/// Close the gate: a successor still waiting at it refuses its start (listen.rs `Gate`).
 fn close_gate(gate: UnixListener, path: &Path) {
     drop(gate);
     let _ = std::fs::remove_file(path);
@@ -239,7 +266,7 @@ fn alive(child: &mut Child) -> Result<(), String> {
 }
 
 /// Wait, until `deadline`, for the very child this front started to dial the gate and say `armed <its pid>`.
-fn armed(gate: &UnixListener, child: &mut Child, deadline: Instant, poll: Duration) -> Result<UnixStream, String> {
+fn armed(gate: &UnixListener, child: &mut Child, deadline: Instant, poll: Duration) -> Result<(UnixStream, bool), String> {
     let pid = child.id();
     loop {
         alive(child)?;
@@ -266,11 +293,40 @@ fn armed(gate: &UnixListener, child: &mut Child, deadline: Instant, poll: Durati
         BufReader::new((&conn).take(GATE_LINE_MAX))
             .read_line(&mut line)
             .map_err(|e| format!("the gate's armed line: {e}"))?;
-        if line.trim() != format!("armed {pid}") {
-            return Err(format!("the gate read {:?}, not armed {pid}", line.trim()));
+        let said = line.trim();
+        let store_first = said == format!("armed {pid} {GATE_STORE}");
+        if !store_first && said != format!("armed {pid}") {
+            return Err(format!("the gate read {said:?}, not armed {pid}"));
         }
-        return Ok(conn);
+        return Ok((conn, store_first));
     }
+}
+
+/// Let the store go and wait, until `deadline` at most, until the next front says it holds it and answers its own calls. This
+/// front's accept loop serves on meanwhile. An op still inside the store is asked for again every `poll`.
+fn serves_with_the_store(front: &Front, conn: &mut UnixStream, child: &mut Child, retire: Duration, deadline: Instant, poll: Duration) -> Result<(), String> {
+    let mut let_go = front.hand_store_over(retire);
+    conn.write_all(format!("{GATE_STORE}\n").as_bytes()).and_then(|()| conn.flush()).map_err(|e| format!("the gate did not carry {GATE_STORE}: {e}"))?;
+    let mut said = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("the next front did not serve with the identity store within fleetd.handover_arm_s".to_owned());
+        }
+        conn.set_read_timeout(Some(poll.min(left).max(Duration::from_millis(1)))).map_err(|e| format!("the gate: {e}"))?;
+        let mut byte = [0u8; 1];
+        match conn.read(&mut byte) {
+            Ok(0) => return Err(alive(child).err().unwrap_or_else(|| "the next front closed its gate: its own words say why".to_owned())),
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) if said.len() as u64 >= GATE_LINE_MAX => return Err("the gate said more than a word".to_owned()),
+            Ok(_) => said.push(byte[0]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                if !let_go { let_go = front.hand_store_over(Duration::ZERO); }
+            }
+            Err(e) => return Err(format!("the gate: {e}")),
+        }
+    }
+    if said == GATE_SERVES.as_bytes() { Ok(()) } else { Err(format!("the gate read {:?}, not {GATE_SERVES}", String::from_utf8_lossy(&said))) }
 }
 
 /// Name `pid` the unit's main process (sd_notify `MAINPID=`) and read it back from the manager inside `within`.
@@ -563,6 +619,7 @@ struct Previous {
     exe: PathBuf,
     sha256: String,
     cwd: PathBuf,
+    args: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -664,18 +721,24 @@ fn self_exe_sha256() -> Result<String, String> {
 }
 
 /// This process's own release: its binary's path, the sha256 of the image that runs (`/proc/self/exe`, whatever the path
-/// holds now) and its working directory. Only a front started with no words can be started again as it was.
+/// holds now), its working directory and its words.
 fn previous_release() -> Result<Previous, String> {
-    if !fleetd_infra::argv::process_args().is_empty() {
-        return Err("this front was started with words, which a fallback does not repeat".into());
-    }
     let exe = std::fs::read_link("/proc/self/exe").map_err(|e| format!("/proc/self/exe: {e}"))?;
     if exe.to_string_lossy().ends_with(" (deleted)") {
         return Err(format!("{} is gone from its path", exe.display()));
     }
     let sha256 = self_exe_sha256()?;
     let cwd = std::env::current_dir().map_err(|e| format!("the working directory: {e}"))?;
-    Ok(Previous { exe, sha256, cwd })
+    Ok(Previous { exe, sha256, cwd, args: fleetd_infra::argv::process_args() })
+}
+
+/// Whether `replaced`, the front this start replaces, lets the store go before the socket: it says so itself
+/// (`FLEETD_HANDOVER_STORE_FIRST`, taken out of the environment); one left there by an earlier handover names another.
+#[allow(clippy::disallowed_methods, reason = "the front's own start words (activation, handover gate and release), taken out of its environment at start so no child it starts inherits them")]
+pub fn store_first(replaced: Option<&Replaced>) -> bool {
+    let said = std::env::var(STORE_FIRST_ENV).ok().zip(replaced).is_some_and(|(v, r)| v == format!("{}:{}", r.pid, r.start));
+    std::env::remove_var(STORE_FIRST_ENV);
+    said
 }
 
 /// The front a next front replaces (`FLEETD_HANDOVER_FROM`, taken out of the environment).
@@ -732,11 +795,12 @@ impl Fallback {
             v
         };
         let (exe, sha256, cwd) = (read(PREVIOUS_ENV), read(PREVIOUS_SHA256_ENV), read(PREVIOUS_CWD_ENV));
-        let previous = Previous {
-            exe: PathBuf::from(exe?),
-            sha256: sha256?.into_string().ok()?,
-            cwd: PathBuf::from(cwd?),
-        };
+        let args = read(PREVIOUS_ARGS_ENV);
+        let sha256 = sha256?.into_string().ok()?;
+        let args = args
+            .and_then(|v| serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(v.to_str()?).ok()?.remove(&sha256))
+            .unwrap_or_default();
+        let previous = Previous { exe: PathBuf::from(exe?), sha256, cwd: PathBuf::from(cwd?), args };
         match fleetd_infra::accept::hold_listen_fd() {
             Ok(held) => Some(Fallback { previous, held }),
             Err(e) => {
@@ -750,7 +814,7 @@ impl Fallback {
     /// still at its path, with the sha256 of the image that served) and run it in this process's place, on the held
     /// socket, waiting up to `store_wait` for the identity store. Returns only why it could not.
     pub fn run_previous(self, why: &str, store_wait: Duration) -> String {
-        let Previous { exe, sha256, cwd } = &self.previous;
+        let Previous { exe, sha256, cwd, args } = &self.previous;
         match cached_file_sha256(exe) {
             Ok(found) if found == *sha256 => {}
             Ok(found) => return format!("{} is not the release that served (sha256 {found}, not {sha256})", exe.display()),
@@ -761,7 +825,8 @@ impl Fallback {
             exe.display()
         );
         let mut cmd = Command::new(exe);
-        cmd.current_dir(cwd)
+        cmd.args(args)
+            .current_dir(cwd)
             .env_remove(ACCEPT_GATE_ENV)
             .env("LISTEN_PID", std::process::id().to_string())
             .env("LISTEN_FDS", "1")

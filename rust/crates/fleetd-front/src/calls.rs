@@ -1,11 +1,10 @@
 
 use fleetd_infra::duty::Refusal;
+use fleetd_infra::heap::locked as lock_unpoison;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-
-fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
 /// What a body ended with: its answer, or nothing (it panicked).
 pub type Ended = Option<Result<Value, Refusal>>;
@@ -65,12 +64,8 @@ impl Attempts {
     pub fn new(keep: usize, keep_for: Duration) -> Attempts { Attempts { keep, keep_for, memo: Mutex::new(Memo::default()) } }
 
     /// The run for `key`: a finished one's kept answer, the one still running, or a new one `start` begins. True when
-    /// this try started it (its body must call `finished`).
-    pub fn run(&self, key: Key, start: impl FnOnce() -> Result<Arc<Run>, Refusal>) -> Result<(Arc<Run>, bool), Refusal> {
-        self.run_noted(key, None, start)
-    }
-
-    /// As [`Self::run`], recording an optional sub-verb (such as the `cli.run` verb) for live hung-attempt reporting.
+    /// this try started it (its body must call `finished`). `verb` names the sub-verb (as `cli.run`'s) a report of hung
+    /// attempts shows.
     pub fn run_noted(
         &self,
         key: Key,
@@ -165,18 +160,18 @@ mod tests {
     fn a_kept_answer_is_bounded_in_count_and_age_and_a_panic_is_not_kept() {
         let a = Attempts::new(2, Duration::from_secs(60));
         for n in ["1", "2", "3"] {
-            let (run, started) = a.run(key(n), || Ok(Arc::new(Run::default()))).unwrap();
+            let (run, started) = a.run_noted(key(n), None, || Ok(Arc::new(Run::default()))).unwrap();
             assert!(started);
             a.finished(&key(n), &Some(Ok(json!(n))));
             run.finish(Some(Ok(json!(n))));
         }
-        let (_, started) = a.run(key("1"), || Ok(Arc::new(Run::default()))).unwrap();
+        let (_, started) = a.run_noted(key("1"), None, || Ok(Arc::new(Run::default()))).unwrap();
         assert!(started, "the oldest went past the count");
-        let (kept, started) = a.run(key("3"), || panic!("kept")).unwrap();
+        let (kept, started) = a.run_noted(key("3"), None, || panic!("kept")).unwrap();
         assert!(!started);
         assert_eq!(kept.wait(Instant::now()), Some(Some(Ok(json!("3")))));
         a.finished(&key("1"), &None);
-        let (_, started) = a.run(key("1"), || Ok(Arc::new(Run::default()))).unwrap();
+        let (_, started) = a.run_noted(key("1"), None, || Ok(Arc::new(Run::default()))).unwrap();
         assert!(started, "a panicked run is not kept");
         let t0 = Instant::now();
         let aged = Attempts::new(8, Duration::from_millis(1));

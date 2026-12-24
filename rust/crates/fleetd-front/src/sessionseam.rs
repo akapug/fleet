@@ -52,6 +52,10 @@ impl Duty for Seam {
     fn serving(&self) { self.chat.serving(); }
     fn warm(&self) -> bool { self.chat.warm() }
     fn settled(&self, token: &str, delivered: bool) { self.chat.settled(token, delivered); }
+    /// What duty 9 reads of its caller's environment (whether a chat call is its seat's own run): the trait's empty default
+    /// would hand it none, and every such call would read as unproven.
+    fn caller_env(&self, request: &Map<String, Value>) -> &'static [&'static str] { self.chat.caller_env(request) }
+    fn caller_env_filter(&self, request: &Map<String, Value>) -> fleetd_infra::duty::CallerEnv { self.chat.caller_env_filter(request) }
     /// Duty 9's own readings (the rooms held parsed, the row-index parses, the wait plane, the publisher, the beacons).
     #[cfg(unix)]
     fn census(&self) -> Vec<fleetd_infra::heap::Reading> { self.chat.census() }
@@ -234,6 +238,11 @@ mod tests {
         let inner = owners(chat.census());
         let (_, duty) = seam(root.join("global"), state_root, Arc::clone(&chat));
         let outer = owners(duty.census());
+        // Asked through the seam too: whether a chat call is its seat's own run (fleetd_chat::delivery::OWN_CALL).
+        for (field, asks) in [("session", true), ("ring", true), ("room", false)] {
+            let request = Map::from_iter([(field.to_owned(), Value::String("x".into()))]);
+            assert_eq!(duty.caller_env_filter(&request).admits(fleetd_chat::delivery::OWN_CALL), asks, "{field}");
+        }
         let _ = std::fs::remove_dir_all(&root);
         assert!(inner.iter().any(|o| o == "chat.rows.hold"), "{inner:?}");
         assert_eq!(outer, inner);

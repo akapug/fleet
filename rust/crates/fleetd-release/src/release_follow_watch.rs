@@ -1,4 +1,16 @@
+//! What the watch judges, each a setting (`release.follow.watch_*`):
+//! - the front crashed: its unit's NRestarts rose since the flip (an automatic restart, never an operator's reload);
+//! - the front stopped answering: `ops.stats` on the hook socket unanswered on `watch_unanswered_ticks` ticks in a row;
+//! - the front as a whole over its core limit: past its own start-up (`watch_warm_s`), over the newest span of samples at
+//!   least `watch_sustain_s` long, more cores than `watch_cores_ceiling`, whatever its calls;
+//! - its hooks unanswered, its latency, its refusals, and its units' crashes and cores (the judges below).
+//!
+//! What a call costs takes no release back. A cost is compared with the version before, kind by kind, and the kind
+//! that grew is named to the land lead ([`CostByKind`]).
+//!
+//! The next ordinary version waits for [`holds`], not for the window's end; a version it replaces then has stood.
 
+use crate::canary::{evaluate_canary_window, CanaryDecision, CanarySettings, ReleaseHealth};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,14 +20,18 @@ use std::path::{Path, PathBuf};
 pub struct WatchSettings {
     /// Seconds after a green flip the watch stays armed; 0 arms none.
     pub window_s: u64,
+    /// Seconds without a watch that ran whole after which the next one does, before an ordinary version follows; 0 never.
+    #[serde(default)]
+    pub whole_every_s: u64,
     /// The revert arm: off, a breach is said and posted, never reverted.
     pub revert: bool,
-    /// Cores over the pre-flip cores past which a sustained front breaches; 0 judges no cores.
+    /// Cores more than the version before past which the front's work beside its calls is named; 0 names none.
     pub cores_max: f64,
     pub sustain_s: u64,
     pub warm_s: u64,
-    /// At least 1 attributes a front cores breach to a risen call rate first; 0 (or under 1) judges the cores alone.
-    pub call_rate_x: f64,
+    /// The front's own cores, and what its calls cost by kind.
+    #[serde(default)]
+    pub cost: CostBars,
     /// The least pre-flip span (s) the baseline cores and call rate are read over.
     pub baseline_s: u64,
     /// Consecutive watch ticks with ops.stats unanswered that breach; 0 never.
@@ -28,6 +44,9 @@ pub struct WatchSettings {
     /// A release unit's own start-up (s of its uptime) the per-unit bar does not sample.
     #[serde(default)]
     pub unit_warm_s: u64,
+    /// Automatic restarts of a release unit running the watched release that breach; 0 judges none.
+    #[serde(default)]
+    pub unit_crashes: u32,
     #[serde(default)]
     pub answer_samples: u32,
     /// The least span (s) of one front-answer sample; no two samples share a call.
@@ -44,6 +63,9 @@ pub struct WatchSettings {
     /// The unanswered-rate limit: the least unanswered calls a minute a sample may carry (raised by answer_x x the pre-flip rate).
     #[serde(default)]
     pub answer_unanswered_per_min: f64,
+    /// The front's page latency and refused calls (the old release canary's bars); absent judges neither.
+    #[serde(default = "HealthBars::off")]
+    pub health: HealthBars,
     pub notice_room: String,
     /// The service unit this tick runs in (its own cgroup, [`self_unit`]). A timer's process is no seat: the fleet client
     /// signs its post with this unit's enrolled key and no other (unitkey.go), and refuses it keyless when none is enrolled.
@@ -54,12 +76,62 @@ pub struct WatchSettings {
     pub unit_map: Option<PathBuf>,
 }
 
+/// The release canary's latency and error bars (`release.follow.health_*`). The bars ship at the canary's own values and
+/// the settle at the front's own start-up. One sample is `answer_sample_s` long and holds `answer_min_calls`, as a
+/// front-answer sample is; a limit rises to `answer_x` times the pre-flip reading when that is larger.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HealthBars {
+    /// The ops every seat needs: their refusals over the limit put the release back. On any other op they are named to the
+    /// land lead with their loudest caller, because one client looping on a refused call is most of a quiet op's calls.
+    pub revert_ops: Vec<String>,
+    /// Consecutive disjoint samples over a bar that breach; 0 judges neither bar.
+    pub samples: u32,
+    /// The hooks' p95 answer time (ms) a sample may reach; 0 judges no latency.
+    pub p95_ms: f64,
+    /// The refused share (0..1) of one op's calls; 0 judges no refusals.
+    pub error_rate: f64,
+    /// The front's own start-up (s of its uptime) no sample starts in.
+    pub settle_s: u64,
+    /// Hub load5 a core at which a sample is the hub's and not the release's: it neither breaches nor clears.
+    pub load_max: f64,
+}
+
+impl HealthBars {
+    /// A front fills and warms for up to 391 s after every start, a reload inside the watch included (`watch_warm_s`).
+    pub const DEFAULT_SETTLE_S: u64 = 420;
+    pub const DEFAULT_REVERT_OPS: [&str; 2] = ["hook", "cli.run"];
+    pub fn off() -> Self { Self { samples: 0, ..Self::default() } }
+}
+
+impl Default for HealthBars {
+    fn default() -> Self {
+        Self { revert_ops: Self::DEFAULT_REVERT_OPS.map(str::to_owned).to_vec(), samples: CanarySettings::DEFAULT_REQUIRED_CONSECUTIVE_SAMPLES as u32, p95_ms: CanarySettings::DEFAULT_MAX_P95_LATENCY_MS,
+            error_rate: CanarySettings::DEFAULT_MAX_ERROR_RATE, settle_s: Self::DEFAULT_SETTLE_S,
+            load_max: CanarySettings::DEFAULT_CONFOUND_HOST_LOAD_THRESHOLD }
+    }
+}
+
+/// The front's own cores (catalog keys `release.follow.watch_cores_ceiling`, `watch_call_cost_x`, `watch_cost_min_calls`,
+/// `watch_cost_min_cores`). The default judges and names nothing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CostBars {
+    /// The front's whole cores past which it breaches whatever its calls; 0 sets no ceiling.
+    pub ceiling: f64,
+    /// A kind of call that costs over this multiple of what it cost in the version before is named; 0 names none.
+    pub x: f64,
+    /// The least calls of a kind, in both versions, it is compared over.
+    pub min_calls: u64,
+    /// The least cores more a kind must take to be named.
+    pub min_cores: f64,
+}
+
 impl WatchSettings {
     /// No watch: the shape a test or a channel that arms none builds.
     pub fn off() -> Self {
-        Self { window_s: 0, revert: false, cores_max: 0.0, sustain_s: 300, warm_s: 420, call_rate_x: 0.0, baseline_s: 60, unanswered_ticks: 0,
-            unit_cores_max: 0.0, unit_sustain_s: 300, unit_warm_s: 420, answer_samples: 0, answer_sample_s: 60, answer_min_calls: 100,
-            answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, notice_room: "release".to_owned(),
+        Self { window_s: 0, whole_every_s: 0, revert: false, cores_max: 0.0, sustain_s: 300, warm_s: 420, cost: CostBars::default(), baseline_s: 60, unanswered_ticks: 0,
+            unit_cores_max: 0.0, unit_sustain_s: 300, unit_warm_s: 420, unit_crashes: 0, answer_samples: 0, answer_sample_s: 60, answer_min_calls: 100,
+            answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, health: HealthBars::off(), notice_room: "release".to_owned(),
             own_unit: None, unit_map: None }
     }
 }
@@ -77,7 +149,48 @@ pub struct Sample {
     /// unanswered is judged by, whatever the hub load.
     #[serde(default)]
     pub answers: Option<Answers>,
+    /// What the front's calls came to since its start ([`health_fields`]).
+    #[serde(default)]
+    pub health: Option<HealthCounts>,
+    /// Its calls by kind since its start ([`kinds_fields`]); empty when unread.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kinds: Kinds,
 }
+
+/// The front's calls since its start: each op's answered-or-left and refused counts, and how long its hooks took to answer
+/// (entry i counts the answers of i significant bits of microseconds, the front meter's own buckets; empty when it
+/// publishes none).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HealthCounts {
+    /// op -> [not refused, refused]
+    pub ops: BTreeMap<String, [u64; 2]>,
+    /// op -> caller -> its refused calls
+    pub refused_by: BTreeMap<String, BTreeMap<String, u64>>,
+    pub hook_wall: Vec<u64>,
+}
+
+/// What a counter grew by between two readings of one process; None when a count went back.
+fn grown(before: &[u64], after: &[u64]) -> Option<Vec<u64>> {
+    after.iter().enumerate().map(|(i, n)| n.checked_sub(before.get(i).copied().unwrap_or(0))).collect()
+}
+
+/// The least the hooks' p95 can have been (ms): the lower edge of the bucket holding it. A bucket spans a factor of two,
+/// and a release is not reverted on the half of it that was never measured.
+fn p95_ms(wall: &[u64]) -> Option<f64> {
+    let rank = (wall.iter().sum::<u64>() as f64 * P95).ceil() as u64;
+    let mut seen = 0;
+    wall.iter().position(|n| { seen += n; rank > 0 && seen >= rank })
+        .map(|bits| if bits == 0 { 0.0 } else { 2f64.powi(bits as i32 - 1) / 1000.0 })
+}
+
+/// The refused share of one op's [not refused, refused] calls, when they are at least `least`.
+fn refused_share(calls: &[u64], least: u64) -> Option<f64> {
+    let (all, refused) = (calls.iter().sum::<u64>(), calls.get(1)?);
+    (all > 0 && all >= least).then(|| *refused as f64 / all as f64)
+}
+
+const P95: f64 = 0.95;
 
 /// The front's own answers since its start: hooks answered whole, handed to another front, and left unanswered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +212,15 @@ pub struct Baseline {
     /// The pre-flip front's unanswered calls a minute, when both reads carried answers.
     #[serde(default)]
     pub unanswered_per_min: Option<f64>,
+    /// The pre-flip front's hook p95 (ms, [`p95_ms`]), when both reads carried it.
+    #[serde(default)]
+    pub p95_ms: Option<f64>,
+    /// The pre-flip front's calls by op ([`HealthCounts::ops`]) over the span, and over its whole life: an op too rare to
+    /// have a share in the span has one there.
+    #[serde(default)]
+    pub ops: BTreeMap<String, [u64; 2]>,
+    #[serde(default)]
+    pub ops_life: BTreeMap<String, [u64; 2]>,
 }
 
 /// The rates between two readings of one front process; None when it is not the same process or a field is unread.
@@ -114,7 +236,14 @@ pub fn baseline(a: &Sample, b: &Sample) -> Option<Baseline> {
         }
         _ => (None, None),
     };
-    Some(Baseline { cores: per(a.cpu_ns, b.cpu_ns).map(|ns| ns / 1e9), calls_per_s: per(a.calls, b.calls), span_s: span,
+    let health = a.health.as_ref().zip(b.health.as_ref());
+    let ops = health.map(|(x, y)| y.ops.iter().filter_map(|(op, n)| {
+        let got = grown(x.ops.get(op).map_or(&[][..], |b| &b[..]), n)?;
+        Some((op.clone(), [got[0], got[1]]))
+    }).collect()).unwrap_or_default();
+    Some(Baseline { p95_ms: health.and_then(|(x, y)| p95_ms(&grown(&x.hook_wall, &y.hook_wall)?)),
+        ops, ops_life: health.map(|(_, y)| y.ops.clone()).unwrap_or_default(),
+        cores: per(a.cpu_ns, b.cpu_ns).map(|ns| ns / 1e9), calls_per_s: per(a.calls, b.calls), span_s: span,
         handback_share, unanswered_per_min })
 }
 
@@ -124,6 +253,103 @@ pub struct Point {
     pub up_s: u64,
     pub cpu_ns: u64,
     pub calls: Option<u64>,
+}
+
+/// How long a passed release's pre-flip reading stays the measure (s).
+pub const READING_KEPT_S: u64 = 86_400;
+
+/// What the front's calls came to, by kind: [calls, CPU us].
+pub type Kinds = BTreeMap<String, [u64; 2]>;
+
+/// The kind of what the front's unit burned beside its calls: its clocks and children, counted in seconds, not in calls.
+const BESIDE: &str = "work beside the calls";
+
+/// One version's calls by kind past its front's start-up, over every process that ran it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VersionCost {
+    pub sha: String,
+    pub span_s: u64,
+    pub kinds: Kinds,
+    /// Its comparison with the version before it was made: once a version.
+    pub compared: bool,
+    pid: u32,
+    up_s: u64,
+    mark: Kinds,
+}
+
+/// A version whose calls cost more than the ones of the version before it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dearer {
+    pub sha: String,
+    pub before: String,
+    pub grew: String,
+}
+
+/// The serving version's calls by kind beside those of the one before it (`<estate>/follow-state.json` `kinds`). It is no part of
+/// the watch, so a version that is replaced early is compared too.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CostByKind {
+    pub before: VersionCost,
+    pub now: VersionCost,
+}
+
+impl CostByKind {
+    /// Take one tick's reading of the front `sha` runs. -> what grew, once a version: when it has run `watch_sustain_s` past its
+    /// start-up, or when the next version is there first.
+    pub fn read(&mut self, sha: &str, r: &Sample, s: &WatchSettings) -> Option<Dearer> {
+        let mut said = None;
+        if self.now.sha != sha {
+            said = self.compare(s);
+            // A version that goes back finds its own counts; one that never ran past its start-up is no measure of the next.
+            if self.before.sha == sha { std::mem::swap(&mut self.before, &mut self.now); } else {
+                let ended = std::mem::replace(&mut self.now, VersionCost { sha: sha.to_owned(), ..VersionCost::default() });
+                if ended.span_s > 0 { self.before = ended; }
+            }
+        }
+        let v = &mut self.now;
+        let Some(up_s) = r.up_s.filter(|up| *up >= s.warm_s && !r.kinds.is_empty()) else { v.mark.clear(); return said };
+        if v.pid == r.pid && up_s > v.up_s && !v.mark.is_empty() {
+            for (kind, n) in &r.kinds {
+                let Some(got) = grown(v.mark.get(kind).map_or(&[][..], |m| &m[..]), n) else { continue };
+                let sum = v.kinds.entry(kind.clone()).or_default();
+                (sum[0], sum[1]) = (sum[0] + got[0], sum[1] + got[1]);
+            }
+            v.span_s += up_s - v.up_s;
+        }
+        (v.pid, v.up_s, v.mark) = (r.pid, up_s, r.kinds.clone());
+        if v.span_s >= s.sustain_s { said = said.or_else(|| self.compare(s)); }
+        said
+    }
+
+    /// The kinds that cost over `watch_call_cost_x` times what they cost in the version before, and took more cores for it than
+    /// `watch_cost_min_cores` (`watch_cores_max` for the work beside the calls), the largest first.
+    fn compare(&mut self, s: &WatchSettings) -> Option<Dearer> {
+        let (was, is) = (&self.before, &self.now);
+        if s.cost.x <= 0.0 || is.compared || was.span_s == 0 || is.span_s == 0 { return None; }
+        let mut grew: Vec<(f64, String)> = is.kinds.iter().filter_map(|(kind, now)| {
+            let before = was.kinds.get(kind)?;
+            let (least, room, each_of) = if kind == BESIDE { (1, s.cores_max, "a second") } else { (s.cost.min_calls.max(1), s.cost.min_cores, "a call") };
+            if room <= 0.0 || now[0].min(before[0]) < least { return None; }
+            let each = |n: &[u64; 2]| n[1] as f64 / 1e6 / n[0] as f64;
+            let (a, b) = (each(before), each(now));
+            let cores = (b - a) * now[0] as f64 / is.span_s as f64;
+            (b > a * s.cost.x && cores >= room).then(|| (cores, format!("{kind} {a:.4} -> {b:.4} core seconds {each_of} ({cores:.2} cores more)")))
+        }).collect();
+        grew.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let said = grew.into_iter().map(|(_, l)| l).reduce(|a, b| format!("{a}, {b}")).map(|grew| Dearer { sha: is.sha.clone(), before: was.sha.clone(), grew });
+        self.now.compared = true;
+        said
+    }
+
+    /// Where the cores of `sha` went, the five dearest kinds first; None before it has run past its start-up.
+    pub fn dearest(&self, sha: &str) -> Option<String> {
+        let v = Some(&self.now).filter(|v| v.sha == sha && v.span_s > 0)?;
+        let mut all: Vec<(&String, u64)> = v.kinds.iter().map(|(kind, n)| (kind, n[1])).collect();
+        all.sort_by_key(|(_, us)| std::cmp::Reverse(*us));
+        all.into_iter().take(5).map(|(kind, us)| format!("{kind} {:.2}", us as f64 / 1e6 / v.span_s as f64)).reduce(|a, b| format!("{a}, {b}"))
+    }
 }
 
 /// An armed watch (`<estate>/follow-state.json` `watch`).
@@ -149,6 +375,9 @@ pub struct Watch {
     pub unit_floor_known: bool,
     #[serde(default)]
     pub unit_points: BTreeMap<String, Vec<Point>>,
+    /// Each named unit's automatic restarts at the arm (systemd NRestarts), then as first read on this release.
+    #[serde(default)]
+    pub unit_restarts: BTreeMap<String, UnitRestarts>,
     /// The front-answer judge's mark: the answers reading, uptime and pid its next sample is differenced from.
     #[serde(default)]
     pub answer_mark: Option<Answers>,
@@ -158,27 +387,122 @@ pub struct Watch {
     pub answer_mark_pid: u32,
     #[serde(default)]
     pub answer_streak: u32,
+    /// The latency and error judge's mark and its newest samples.
+    #[serde(default)]
+    pub health: HealthWatch,
+    /// What this tick read over its limit on a span too short to breach, or could not read: the next version waits ([`holds`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<String>,
+}
+
+/// The latency and error judge's memory between ticks: one track for the hooks' answer times and one for each op.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HealthWatch {
+    /// The front process the tracks count, and its newest uptime: another process starts them again.
+    pub pid: u32,
+    pub up_s: u64,
+    pub latency: HealthTrack,
+    pub ops: BTreeMap<String, HealthTrack>,
+    /// Whether any sample of this watch was judged, not held or left without a limit; the closing line says when none was.
+    pub latency_judged: bool,
+    pub errors_judged: bool,
+    /// The ops outside `revert_ops` whose refusals broke their limit in this watch, each named to the land lead once.
+    pub named: BTreeMap<String, NamedOp>,
+}
+
+/// An op's refusals over their limit, told and not reverted: what the first one read, and whether its page is written (once a watch).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NamedOp {
+    pub said: String,
+    pub paged: bool,
+}
+
+/// One counter's mark, which its next sample is differenced from, and its newest samples, oldest first, at most as many
+/// as a breach needs. Each op keeps its own, so a rare op's sample runs until it holds enough calls.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HealthTrack {
+    pub at: u64,
+    pub counts: Vec<u64>,
+    /// An op's refused calls by caller at the mark.
+    pub refused_by: BTreeMap<String, u64>,
+    pub samples: Vec<ReleaseHealth>,
+    /// Whether the newest judged sample was over its limit.
+    pub over: bool,
+}
+
+impl HealthTrack {
+    /// The sample that ends now and when it began, once it is long and full enough; the mark moves only with a sample.
+    fn sample(&mut self, counts: &[u64], now: u64, s: &WatchSettings) -> Option<(Vec<u64>, u64)> {
+        let got = if self.at > 0 && now >= self.at { grown(&self.counts, counts) } else { None };
+        let Some(got) = got else {
+            *self = Self { at: now, counts: counts.to_vec(), ..Self::default() };
+            return None;
+        };
+        if now - self.at < s.answer_sample_s || got.iter().sum::<u64>() < s.answer_min_calls { return None; }
+        self.counts = counts.to_vec();
+        Some((got, std::mem::replace(&mut self.at, now)))
+    }
 }
 
 /// How a release's post-flip watch ended: `Passed` is the watch's own verdict at the end of its window; `Breached`
 /// reverted it or said its breach; `Cut` is a watch that closed without a verdict (a later flip inside it, a hand mint, a
-/// zero window).
+/// zero window); `Stood` was replaced before its window ended with nothing left to hold the next version ([`holds`]): main waits no
+/// longer for it, and it is no green window; `NotJudged` ran its whole window and judged neither latency nor errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WatchOutcome {
     Passed,
     Breached,
     Cut,
+    Stood,
+    NotJudged,
+}
+
+impl WatchOutcome {
+    /// Whether main's wait for a release ended with this one.
+    pub fn stood(self) -> bool { matches!(self, Self::Passed | Self::Stood) }
 }
 
 /// One ended watch (`<estate>/follow-state.json` `watch_ends`, oldest first): the release, when its watch was armed and
 /// ended, and how. A later flip keeps it, so the export follow reads which releases were live for a whole green window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredEnd", into = "StoredEnd")]
 pub struct WatchEnd {
     pub sha: String,
     pub armed_at: u64,
     pub ended_at: u64,
     pub outcome: WatchOutcome,
+}
+
+/// [`WatchEnd`] as it is written. A release from before `NotJudged` or `Stood` refuses the whole record at an outcome it does not
+/// know, and a follower put back to one would then never tick again: it reads `cut`, which is no green window to it either.
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredEnd {
+    sha: String,
+    armed_at: u64,
+    ended_at: u64,
+    outcome: WatchOutcome,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    not_judged: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stood: bool,
+}
+
+impl From<StoredEnd> for WatchEnd {
+    fn from(e: StoredEnd) -> Self {
+        let outcome = if e.not_judged && e.outcome != WatchOutcome::Breached { WatchOutcome::NotJudged } else if e.stood && e.outcome == WatchOutcome::Cut { WatchOutcome::Stood } else { e.outcome };
+        Self { sha: e.sha, armed_at: e.armed_at, ended_at: e.ended_at, outcome }
+    }
+}
+
+impl From<WatchEnd> for StoredEnd {
+    fn from(e: WatchEnd) -> Self {
+        let (not_judged, stood) = (e.outcome == WatchOutcome::NotJudged, e.outcome == WatchOutcome::Stood);
+        Self { sha: e.sha, armed_at: e.armed_at, ended_at: e.ended_at, outcome: if not_judged || stood { WatchOutcome::Cut } else { e.outcome }, not_judged, stood }
+    }
 }
 
 /// Ended watches the record keeps: the newest of them is all the export reads, and older ones only cover a newest
@@ -201,18 +525,53 @@ pub fn fold_legacy_pass(ends: &mut Vec<WatchEnd>, legacy: Option<(String, u64)>,
     ends.push(WatchEnd { sha, armed_at, ended_at, outcome: WatchOutcome::Passed });
 }
 
-/// The releases whose latest ended watch passed, newest first: a release whose later watch breached or was cut is not
-/// among them.
+/// The releases whose latest ended watch passed, newest first: a release whose later watch breached, was cut or judged
+/// nothing is not among them.
 pub fn passed_newest_first(ends: &[WatchEnd]) -> impl Iterator<Item = &WatchEnd> + '_ {
     let mut seen = std::collections::BTreeSet::new();
     ends.iter().rev().filter(move |e| seen.insert(e.sha.as_str()) && e.outcome == WatchOutcome::Passed)
 }
 
 /// One reading of a release unit: its cgroup CPU seconds since it last started and how long ago that start was (seconds).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UnitReading {
     pub cpu_s: f64,
+    /// 0 while systemd is putting a crashed unit back.
     pub up_s: u64,
+    /// systemd's NRestarts: how often it failed and systemd put it back, counted from 0 again at each start by a person or
+    /// a flip. None when unread, and for a unit whose restarts are no crash (`crash_restarts`).
+    pub restarts: Option<u64>,
+    /// The release its ExecStart names (40 hex, or `live`).
+    pub release: Option<String>,
+}
+
+/// One release unit's automatic restarts the crash judge counts from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitRestarts {
+    pub at: u64,
+    /// Read on the watched release, not only at the arm.
+    #[serde(default)]
+    pub on_release: bool,
+    /// It had already failed on the release before, so its failures are not the watched release's.
+    #[serde(default)]
+    pub failed_before: bool,
+}
+
+/// Why a front gave no [`Sample`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoSample {
+    /// Its pid or restart count did not read.
+    Unread(String),
+    /// systemd names no main process: the unit's ActiveState.
+    NoProcess(String),
+}
+
+impl From<String> for NoSample { fn from(why: String) -> Self { Self::Unread(why) } }
+impl From<&str> for NoSample { fn from(why: &str) -> Self { Self::Unread(why.to_owned()) } }
+impl std::fmt::Display for NoSample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self { Self::Unread(why) => f.write_str(why), Self::NoProcess(state) => write!(f, "MainPID 0: no front runs, its unit reads {state:?}") }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,14 +585,26 @@ pub enum Verdict {
 }
 
 /// Judge one reading of the watched front at `now` (the tick's wall clock): the pure core of the watch.
-pub fn judge(w: &mut Watch, read: Result<Sample, String>, now: u64, s: &WatchSettings) -> Verdict {
+pub fn judge(w: &mut Watch, read: Result<Sample, NoSample>, now: u64, s: &WatchSettings) -> Verdict {
     let (armed_at, closes) = (w.armed_at, now >= w.armed_at.saturating_add(s.window_s));
-    let end = |line: String| if closes { Verdict::Passed(format!("{line}; {} s since the flip, past release.follow.watch_s {}", now.saturating_sub(armed_at), s.window_s)) } else { Verdict::Open(line) };
+    w.over = None;
+    let end = |line: String, closes: bool| if closes { Verdict::Passed(format!("{line}; {} s since the flip, past release.follow.watch_s {}", now.saturating_sub(armed_at), s.window_s)) } else { Verdict::Open(line) };
     let r = match read {
+        // systemd gave up on it: there is nothing left to wait for.
+        Err(NoSample::NoProcess(state)) if state == "failed" && s.unanswered_ticks > 0 => return Verdict::Breach("the front is gone: systemd runs no process for it and its unit reads failed".to_owned()),
+        // A restart by hand passes through here too, so only a front that stays stopped breaches. Its ticks are its own, not
+        // those of the silent process before it, and the window does not close between them.
+        Err(NoSample::NoProcess(state)) if state == "inactive" && s.unanswered_ticks > 0 => {
+            if w.pid != 0 { w.pid = 0; w.points.clear(); w.unanswered = 0; }
+            w.unanswered += 1;
+            let said = format!("the front is stopped, on {} watch tick(s) in a row (release.follow.watch_unanswered_ticks {})", w.unanswered, s.unanswered_ticks);
+            return if w.unanswered >= s.unanswered_ticks { Verdict::Breach(said) } else { Verdict::Open(said) };
+        }
         // A front whose pid or restart count did not read is UNKNOWN: missing evidence never reverts a release.
         Err(why) => {
             w.unanswered = 0;
-            return end(format!("unread, held UNKNOWN: {why}"));
+            w.over = Some("its unit did not read".to_owned());
+            return end(format!("unread, held UNKNOWN: {why}"), closes);
         }
         Ok(r) => r,
     };
@@ -253,20 +624,22 @@ pub fn judge(w: &mut Watch, read: Result<Sample, String>, now: u64, s: &WatchSet
             return Verdict::Breach(format!("the front left ops.stats unanswered on {} watch ticks in a row (release.follow.watch_unanswered_ticks {})", w.unanswered, s.unanswered_ticks));
         }
         said.push(format!("ops.stats unanswered ({} of release.follow.watch_unanswered_ticks {})", w.unanswered, s.unanswered_ticks));
-        return end(said.join("; "));
+        return end(said.join("; "), closes);
     };
     w.unanswered = 0;
     match cores(w, &r, up_s, s) {
         Cores::Breach(why) => return Verdict::Breach(why),
         Cores::Line(line) => said.push(line),
     }
-    end(said.join("; "))
+    end(said.join("; "), closes)
 }
 
 enum Cores { Breach(String), Line(String) }
 
+/// The watched front as a whole against `watch_cores_ceiling`, whatever its calls. What a call costs takes no release back:
+/// [`CostByKind`] names it.
 fn cores(w: &mut Watch, r: &Sample, up_s: u64, s: &WatchSettings) -> Cores {
-    if s.cores_max <= 0.0 { return Cores::Line(format!("up {up_s} s, cores unjudged (release.follow.watch_cores_max 0)")); }
+    if s.cost.ceiling <= 0.0 { return Cores::Line(format!("up {up_s} s, cores unjudged (release.follow.watch_cores_ceiling 0)")); }
     let Some(cpu_ns) = r.cpu_ns else { return Cores::Line(format!("up {up_s} s, unit CPU unread, cores held UNKNOWN")) };
     if up_s < s.warm_s { return Cores::Line(format!("up {up_s} s, inside its {} s start-up (release.follow.watch_warm_s)", s.warm_s)); }
     if w.points.last().is_none_or(|p| up_s > p.up_s) { w.points.push(Point { up_s, cpu_ns, calls: r.calls }); }
@@ -276,22 +649,16 @@ fn cores(w: &mut Watch, r: &Sample, up_s: u64, s: &WatchSettings) -> Cores {
     let (first, span) = (w.points[0], up_s.saturating_sub(w.points[0].up_s));
     if span == 0 { return Cores::Line(format!("up {up_s} s, first cores sample")); }
     let got = cpu_ns.saturating_sub(first.cpu_ns) as f64 / 1e9 / span as f64;
-    let floor = w.baseline.as_ref().and_then(|b| b.cores);
-    let said = format!("{got:.2} cores over {span} s past its {} s start-up (pre-flip {}, limit {} over it)", s.warm_s,
-        floor.map_or("unread: 0".to_owned(), |f| format!("{f:.2}")), s.cores_max);
-    if got - floor.unwrap_or(0.0) <= s.cores_max { return Cores::Line(said); }
-    if span < s.sustain_s { return Cores::Line(format!("{said}: over the limit, not yet for release.follow.watch_sustain_s {}", s.sustain_s)); }
-    if s.call_rate_x >= 1.0 {
-        let now_rate = first.calls.zip(r.calls).and_then(|(a, b)| b.checked_sub(a)).map(|n| n as f64 / span as f64);
-        let base_rate = w.baseline.as_ref().and_then(|b| b.calls_per_s);
-        match (now_rate, base_rate) {
-            (Some(now), Some(base)) if now > base * s.call_rate_x => return Cores::Line(format!(
-                "{said} held: the front's call rate {:.0}/h -> {:.0}/h, over x{} of the pre-flip rate, so the cores are the traffic's", base * 3600.0, now * 3600.0, s.call_rate_x)),
-            (Some(_), Some(_)) => {}
-            _ => return Cores::Line(format!("{said} held UNKNOWN: the front's call rate is unread, so its cores are unattributed")),
-        }
+    let rate = first.calls.zip(r.calls).and_then(|(a, b)| b.checked_sub(a)).map_or("unread".to_owned(), |n| format!("{:.1}", n as f64 / span as f64));
+    let line = format!("{got:.2} cores over {span} s past its {} s start-up at {rate} calls/s (pre-flip {}, release.follow.watch_cores_ceiling {})", s.warm_s,
+        w.baseline.as_ref().and_then(|b| b.cores).map_or("unread".to_owned(), |f| format!("{f:.2}")), s.cost.ceiling);
+    if got <= s.cost.ceiling { return Cores::Line(line); }
+    if span < s.sustain_s {
+        let line = format!("{line}: over the limit, not yet for release.follow.watch_sustain_s {}", s.sustain_s);
+        w.over = Some(line.clone());
+        return Cores::Line(line);
     }
-    Cores::Breach(format!("the front burned past release.follow.watch_cores_max for {span} s: {said}"))
+    Cores::Breach(format!("the front burned past release.follow.watch_cores_ceiling: {line}"))
 }
 
 pub fn release_unit_names(unit_dir: &Path, estate_root: &Path) -> Vec<String> {
@@ -415,6 +782,37 @@ pub fn judge_units(w: &mut Watch, read: Option<&BTreeMap<String, Option<UnitRead
     (None, Some(notes.join("; ")))
 }
 
+/// Judged: a unit whose ExecStart names the watched release, or `live`, and whose process began since the arm. The first
+/// reading of a unit on `live` may hold one restart that began on the release before (the link moved under the old process,
+/// which crashed, and systemd started the new one). A unit that names the watched release was put there by a restart that
+/// set its count to 0, so its first reading counts whole. From then on `unit_crashes` more automatic restarts breach. A unit still on an older release, or one that had
+/// already failed before the flip, is said, never a breach, and an unread count is UNKNOWN.
+pub fn judge_unit_crashes(w: &mut Watch, read: Option<&BTreeMap<String, Option<UnitReading>>>, now: u64, s: &WatchSettings) -> (Option<String>, Option<String>) {
+    let Some(read) = read.filter(|_| s.unit_crashes > 0) else { return (None, None) };
+    let (mut breaches, mut said) = (Vec::new(), Vec::new());
+    for (unit, r) in read.iter().filter(|(u, _)| w.units.contains(u)) {
+        let Some((r, restarts)) = r.as_ref().and_then(|r| Some((r, r.restarts?))) else { continue; };
+        let mark = w.unit_restarts.entry(unit.clone()).or_default();
+        let of_release = r.release.as_deref().is_some_and(|on| on == w.sha || on == "live") && now.saturating_sub(r.up_s) >= w.armed_at;
+        if !of_release {
+            if restarts > mark.at { said.push(format!("{unit} crashed {} time(s) on {}, not the watched release", restarts - mark.at, r.release.as_deref().unwrap_or("an unread release"))); }
+            continue;
+        }
+        if !mark.on_release {
+            let carried = if r.release.as_deref() == Some("live") { mark.at + 1 } else { 0 };
+            *mark = UnitRestarts { at: carried, on_release: true, failed_before: mark.at > 0 };
+        }
+        mark.at = mark.at.min(restarts);
+        let crashed = restarts - mark.at;
+        let line = format!("{unit} {crashed} time(s) (NRestarts {} -> {restarts})", mark.at);
+        if mark.failed_before {
+            if restarts > 0 { said.push(format!("{line}: it had failed on the release before too, so this release is not blamed")); }
+        } else if crashed >= u64::from(s.unit_crashes) { breaches.push(line); } else if restarts > 0 { said.push(format!("crashed on the watched release: {line}, breaches at {}", s.unit_crashes)); }
+    }
+    let breach = (!breaches.is_empty()).then(|| format!("a unit the release started crashed (release.follow.unit_crashes {}): {}", s.unit_crashes, breaches.join("; ")));
+    (breach, (!said.is_empty()).then(|| said.join("; ")))
+}
+
 /// A window that would close as passed stays open while the per-unit cores bar still owes a verdict.
 pub fn keep_open(verdict: Verdict, w: &Watch, read: Option<&BTreeMap<String, Option<UnitReading>>>, now: u64, s: &WatchSettings) -> Verdict {
     let Verdict::Passed(line) = verdict else { return verdict };
@@ -531,10 +929,205 @@ pub fn judge_answers(w: &mut Watch, r: &Sample, s: &WatchSettings) -> (Option<St
     (Some(format!("front answers broke on {} consecutive samples ({}): {said}", w.answer_streak, broke.join("+"))), None)
 }
 
+/// The host's load5 over its online CPUs, from the text of /proc/loadavg and /proc/stat (one `cpuN` line each). The
+/// follower's own unit has a CPU quota, so the parallelism this process may use is not the host's.
+pub fn load_ratio(loadavg: &str, stat: &str) -> Option<f64> {
+    let load5: f64 = loadavg.split_ascii_whitespace().nth(1)?.parse().ok()?;
+    let cpus = stat.lines().filter(|l| l.strip_prefix("cpu").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))).count();
+    (cpus > 0 && load5.is_finite()).then(|| load5 / cpus as f64)
+}
+
+/// The front's latency and refusals from its `ops.stats` data, when the answer is the process systemd names.
+pub fn health_fields(data: &serde_json::Value, pid: u32) -> Option<HealthCounts> {
+    if data.get("pid")?.as_u64()? != u64::from(pid) { return None; }
+    let count = |row: &serde_json::Value, key: &str| row.get(key).and_then(serde_json::Value::as_u64);
+    let ops = data.get("ops")?.as_object()?.iter().filter_map(|(op, row)| {
+        let refused = count(row, "refused")?;
+        Some((op.clone(), [count(row, "calls")?.checked_sub(refused)?, refused]))
+    }).collect();
+    let refused_by = data.get("ops")?.as_object()?.iter().filter_map(|(op, row)| {
+        let by = row.get("refused_by")?.as_object()?.iter().filter_map(|(who, n)| Some((who.clone(), n.as_u64()?))).collect();
+        Some((op.clone(), by))
+    }).collect();
+    let wall = data.get("front_answers").and_then(|a| a.get("wall_us_bits")).and_then(serde_json::Value::as_array);
+    Some(HealthCounts { ops, refused_by, hook_wall: wall.and_then(|w| w.iter().map(serde_json::Value::as_u64).collect()).unwrap_or_default() })
+}
+
+/// The release canary's latency and error bars on the live front. Its window judge (`canary.rs evaluate_canary_window`)
+/// was carried into this build and never fed: the reading it waited for, `release-health.json`, has no writer. The
+/// reading is made here, from what the front counted between two ticks past its own start-up.
+///
+/// The hooks' p95 and each op's refused share are judged apart: hooks are most of the calls, so a share over all of them
+/// passes a release that refuses every `cli.run`. A breach needs `samples` disjoint samples of the same one over its limit
+/// in a row. The limit is the setting or `answer_x` times the pre-flip reading, whichever is larger, as the answers' is:
+/// neither a front that was slow already nor a step across one bucket's edge is this release's. With no pre-flip reading
+/// there is no limit, and a sample taken with the hub's load5 a core (`load`) at `load_max` or unread is held. Only the
+/// ops every seat needs (`revert_ops`) put the release back; another op's breach is kept in `HealthWatch::named`.
+///
+/// -> (breach reason, note): the reason reverts the release; the note says what the newest samples read.
+pub fn judge_health(w: &mut Watch, r: &Sample, load: Option<f64>, now: u64, s: &WatchSettings) -> (Option<String>, Option<String>) {
+    let bars = &s.health;
+    if bars.samples == 0 || (bars.p95_ms <= 0.0 && bars.error_rate <= 0.0) { return (None, None); }
+    let (Some(counts), Some(up_s)) = (r.health.as_ref(), r.up_s) else { return (None, Some("front latency and refusals unread in this tick's ops.stats".to_owned())) };
+    let h = &mut w.health;
+    if h.pid != r.pid || up_s < h.up_s {
+        *h = HealthWatch { pid: r.pid, latency_judged: h.latency_judged, errors_judged: h.errors_judged, named: std::mem::take(&mut h.named), ..HealthWatch::default() };
+    }
+    h.up_s = up_s;
+    if up_s < bars.settle_s { return (None, None); }
+    let base = w.baseline.clone().unwrap_or_default();
+    let limit = |bar: f64, before: Option<f64>| before.map(|b| bar.max(b).max(s.answer_x * b));
+    let incarnation = r.pid.to_string();
+    // The settle was the uptime's to answer above, so the window judge is asked for none.
+    let judge = |track: &mut HealthTrack, since: u64, p95: f64, share: f64, cfg: CanarySettings| {
+        let cfg = CanarySettings { settle_window_secs: 0, required_consecutive_samples: bars.samples as usize, confound_host_load_threshold: bars.load_max, ..cfg };
+        track.samples.push(ReleaseHealth {
+            producer_sha: w.sha.clone(), incarnation: incarnation.clone(), observed_at: now, sample_window_start: since, sample_window_end: now,
+            p95_latency_ms: p95, error_rate: share,
+            cpu_pct: 0.0, // The front's cores are `cores()`'s to judge.
+            host_load_ratio: load.unwrap_or(0.0), external_confound: load.is_none().then(|| "hub load unread".to_owned()),
+            extra: BTreeMap::new(),
+        });
+        let over = track.samples.len().saturating_sub(cfg.required_consecutive_samples);
+        track.samples.drain(..over);
+        evaluate_canary_window(&track.samples, &w.sha, &incarnation, w.armed_at, now, &cfg)
+    };
+    let (mut broke, mut loud, mut notes, mut held, mut judged) = (Vec::new(), Vec::new(), Vec::new(), None, 0usize);
+    // `only_named` is an op whose breach does not revert. -> whether the sample was over its limit, None when it was not judged at all.
+    let mut settle = |decision: CanaryDecision, said: &str, only_named: Option<&String>| match decision {
+        CanaryDecision::TriggerRollback { reasons } => {
+            match only_named {
+                Some(op) => loud.push((op.clone(), said.to_owned())),
+                None => broke.push(format!("{said} ({})", reasons.join(", "))),
+            }
+            Some(only_named.is_none())
+        }
+        CanaryDecision::Observing { consecutive_degraded } => {
+            notes.push(format!("over its limit on {consecutive_degraded} of {} consecutive samples needed: {said}", bars.samples));
+            Some(only_named.is_none())
+        }
+        CanaryDecision::Healthy => Some(false),
+        CanaryDecision::ConfoundHold { reason } | CanaryDecision::Unknown { reason } => { held = Some(reason); None }
+        CanaryDecision::RollbackHeld { .. } => None,
+    };
+    let mut latency = None;
+    if bars.p95_ms > 0.0 && !counts.hook_wall.is_empty() {
+        if let Some((got, since)) = h.latency.sample(&counts.hook_wall, now, s) {
+            let (p95, most) = (p95_ms(&got).unwrap_or(0.0), limit(bars.p95_ms, base.p95_ms));
+            let said = format!("hook p95 at least {p95:.0} ms over {} hooks in {} s (pre-flip {}, limit {})", got.iter().sum::<u64>(), now - since,
+                base.p95_ms.map_or("unread".to_owned(), |b| format!("{b:.0} ms")), most.map_or("none".to_owned(), |l| format!("{l:.0} ms")));
+            if let Some(most) = most {
+                let cfg = CanarySettings { max_p95_latency_ms: most, max_error_rate: f64::INFINITY, ..CanarySettings::default() };
+                if let Some(over) = settle(judge(&mut h.latency, since, p95, 0.0, cfg), &said, None) { (h.latency_judged, h.latency.over) = (true, over); }
+            }
+            latency = Some(said);
+        }
+    }
+    if bars.error_rate > 0.0 {
+        for (op, calls) in &counts.ops {
+            let before = [&base.ops, &base.ops_life].into_iter().filter_map(|m| refused_share(m.get(op)?, s.answer_min_calls)).reduce(f64::max);
+            // A share cannot pass a limit of 1: an op the pre-flip front refused half the time has nothing to break.
+            let Some(most) = limit(bars.error_rate, before).filter(|l| *l < 1.0) else { continue };
+            let track = h.ops.entry(op.clone()).or_default();
+            let sampled = track.sample(calls, now, s);
+            let by = counts.refused_by.get(op).cloned().unwrap_or_default();
+            // The callers' mark moves with the sample's, so both count the same calls.
+            let before_by = if track.at == now { std::mem::replace(&mut track.refused_by, by.clone()) } else { BTreeMap::new() };
+            let Some((got, since)) = sampled else { continue };
+            let only_named = (!bars.revert_ops.contains(op)).then_some(op);
+            let share = refused_share(&got, 0).unwrap_or(0.0);
+            let mut said = format!("{op} refused {} of {} calls in {} s (share {share:.3}, pre-flip {:.3}, limit {most:.3})", got[1], got.iter().sum::<u64>(), now - since, before.unwrap_or(0.0));
+            if only_named.is_some() {
+                let loudest = by.iter().map(|(who, n)| (n.saturating_sub(before_by.get(who).copied().unwrap_or(0)), who)).max().filter(|(n, _)| *n > 0);
+                said.push_str(&loudest.map_or("; loudest caller unread".to_owned(), |(n, who)| format!("; loudest caller {who}, {n} of them")));
+            }
+            let cfg = CanarySettings { max_p95_latency_ms: f64::INFINITY, max_error_rate: most, ..CanarySettings::default() };
+            if let Some(over) = settle(judge(track, since, 0.0, share, cfg), &said, only_named) { judged += 1; track.over = over; }
+        }
+    }
+    h.errors_judged |= judged > 0;
+    for (op, said) in loud {
+        notes.push(format!("over its limit, not a revert (release.follow.health_revert_ops): {said}"));
+        h.named.entry(op).or_insert(NamedOp { said, paged: false });
+    }
+    if !broke.is_empty() {
+        return (Some(format!("the front broke its latency or error bar on {} consecutive samples: {}", bars.samples, broke.join("; "))), None);
+    }
+    if let Some(reason) = held { notes.push(format!("latency and error bars held ({reason})")); }
+    notes.extend(latency);
+    if judged > 0 { notes.push(format!("refusals judged on {judged} op(s)")); }
+    (None, (!notes.is_empty()).then(|| notes.join("; ")))
+}
+
+/// Whether a watch that ends with no breach is a green window: with a latency or error bar on, one of them must have been
+/// judged. A bar judged on nothing is no evidence, and what is not evidence is not green.
+pub fn health_judged(w: &Watch, s: &WatchSettings) -> bool {
+    let bars = &s.health;
+    bars.samples == 0 || (bars.p95_ms <= 0.0 && bars.error_rate <= 0.0) || w.health.latency_judged || w.health.errors_judged
+}
+
+/// What a watch that ends with no breach never judged: a window whose every sample was held, or that had no pre-flip
+/// reading, passes no release's latency or errors, and its closing line says so.
+pub fn health_never_judged(w: &Watch, s: &WatchSettings) -> Option<String> {
+    let bars = &s.health;
+    if bars.samples == 0 { return None; }
+    let never: Vec<&str> = [("latency", bars.p95_ms > 0.0 && !w.health.latency_judged), ("errors", bars.error_rate > 0.0 && !w.health.errors_judged)]
+        .into_iter().filter_map(|(what, unjudged)| unjudged.then_some(what)).collect();
+    (!never.is_empty()).then(|| format!("{} never judged (RED: no sample past the front's {} s start-up had an unloaded hub and a pre-flip reading)", never.join(" and "), bars.settle_s))
+}
+
+/// Why this watch runs whole before the next ordinary version: none did in the last `whole_every_s`. The export makes public
+/// only a release that served one whole window, and a main busy enough to replace each one early would leave it none.
+pub fn whole_due(ends: &[WatchEnd], w: &Watch, s: &WatchSettings, now: u64) -> Option<String> {
+    let recent = |e: &WatchEnd| e.outcome == WatchOutcome::Passed && now.saturating_sub(e.ended_at) < s.whole_every_s;
+    let open = now.saturating_sub(w.armed_at) < s.window_s;
+    (s.whole_every_s > 0 && open && !ends.iter().any(recent))
+        .then(|| format!("it runs whole, none did in the last release.follow.watch_whole_every_s {}", s.whole_every_s))
+}
+
+/// Why the next ordinary version may not take this one's place yet. None once `least_s` have passed since the flip, a sample of
+/// each bar that is on was judged, and nothing is over its limit on a span still too short to breach: this version stood.
+pub fn holds(w: &Watch, s: &WatchSettings, least_s: u64, now: u64) -> Option<String> {
+    let after = now.saturating_sub(w.armed_at);
+    if after < least_s { return Some(format!("{after} s after its flip, under release.follow.min_interval_s {least_s}")); }
+    let bars = &s.health;
+    if bars.samples == 0 || (bars.p95_ms <= 0.0 && bars.error_rate <= 0.0) { return Some("no latency or error bar is on".to_owned()); }
+    if let Some(never) = health_never_judged(w, s) { return Some(never); }
+    if w.unanswered > 0 { return Some("its ops.stats is unanswered".to_owned()); }
+    if w.answer_streak > 0 { return Some("its last sample of hook answers broke the limit".to_owned()); }
+    if w.health.latency.over || w.health.ops.values().any(|t| t.over) { return Some("its last latency or error sample was over the limit".to_owned()); }
+    w.over.clone()
+}
+
 /// The front's uptime and call count from its `ops.stats` data, when the answer is the process systemd names.
 pub fn stats_fields(data: &serde_json::Value, pid: u32) -> Option<(u64, Option<u64>)> {
     if data.get("pid")?.as_u64()? != u64::from(pid) { return None; }
     Some((data.get("uptime_s")?.as_u64()?, data.get("totals").and_then(|t| t.get("calls")).and_then(serde_json::Value::as_u64)))
+}
+
+/// The front's calls by kind since its start ([`Kinds`]), from the same data. The front counts a hook's call under `hook` and
+/// its CPU under `hook.policy`: they are one kind. `cli.run` is every command, so each command is its own kind.
+pub fn kinds_fields(data: &serde_json::Value, pid: u32, cpu_ns: Option<u64>) -> Option<Kinds> {
+    let (up_s, _) = stats_fields(data, pid)?;
+    let mut out = Kinds::new();
+    for (op, row) in data.get("ops")?.as_object()? {
+        let count = |key: &str| row.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0);
+        // A command's row (`cli.run:<verb>`) holds its bodies' CPU and counts no calls: its calls are the bodies it ran.
+        // The route's own row keeps every call but only the CPU of the words no verb holds, so it is counted the same way.
+        let command = op.strip_prefix("cli.run").and_then(|rest| if rest.is_empty() { Some("other") } else { rest.strip_prefix(':') });
+        if let Some(command) = command {
+            let ran = |key: &str| row.get("body_io").and_then(|io| io.get(key)).and_then(serde_json::Value::as_u64).unwrap_or(0);
+            out.insert(format!("cli.run [{command}]"), [ran("measured") + ran("unavailable"), count("body_cpu_us")]);
+            continue;
+        }
+        let part = op.strip_suffix(".policy");
+        let kind = out.entry(part.unwrap_or(op).to_owned()).or_default();
+        if part.is_none() { kind[0] += count("calls"); }
+        kind[1] += count("body_cpu_us");
+    }
+    let calls_us = data.get("totals").and_then(|t| t.get("body_cpu_us")).and_then(serde_json::Value::as_u64);
+    if let Some(us) = cpu_ns.zip(calls_us).and_then(|(all, calls)| (all / 1_000).checked_sub(calls)) { out.insert(BESIDE.to_owned(), [up_s, us]); }
+    Some(out)
 }
 
 /// The service unit whose cgroup holds this process, from /proc/self/cgroup's text, as the fleet client reads it (unitkey.go
@@ -605,7 +1198,7 @@ mod tests {
     const PREV: &str = "d5752c5c2b659da335b4b5f6057157f20511d42e";
 
     fn on() -> WatchSettings {
-        WatchSettings { window_s: 1200, revert: true, cores_max: 0.8, sustain_s: 300, warm_s: 420, call_rate_x: 1.5, baseline_s: 60, unanswered_ticks: 2, unit_cores_max: 0.8, unit_sustain_s: 300, unit_warm_s: 420, answer_samples: 3, answer_sample_s: 60, answer_min_calls: 100, answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, notice_room: "release".to_owned(), own_unit: None, unit_map: None }
+        WatchSettings { window_s: 1200, whole_every_s: 0, revert: true, cores_max: 0.8, sustain_s: 300, warm_s: 420, cost: CostBars { ceiling: 4.0, x: 1.5, min_calls: 100, min_cores: 0.05 }, baseline_s: 60, unanswered_ticks: 2, unit_cores_max: 0.8, unit_sustain_s: 300, unit_warm_s: 420, unit_crashes: 1, answer_samples: 3, answer_sample_s: 60, answer_min_calls: 100, answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, health: HealthBars::default(), notice_room: "release".to_owned(), own_unit: None, unit_map: None }
     }
 
     #[test]
@@ -618,41 +1211,87 @@ mod tests {
     }
 
     fn armed(baseline: Option<Baseline>) -> Watch {
-        Watch { sha: SHA.to_owned(), previous: PREV.to_owned(), armed_at: 10_000, pid: 7, restarts: 0, baseline, points: vec![], unanswered: 0, units: vec![], unit_floor: BTreeMap::new(), unit_floor_known: true, unit_points: BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0 }
+        Watch { sha: SHA.to_owned(), previous: PREV.to_owned(), armed_at: 10_000, pid: 7, restarts: 0, baseline, points: vec![], unanswered: 0, units: vec![], unit_floor: BTreeMap::new(), unit_floor_known: true, unit_restarts: Default::default(), unit_points: BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0, health: HealthWatch::default(), over: None }
     }
 
     /// The front at uptime `up` having burned `cores` since 0 and answered `rate` calls/s.
-    fn at(up: u64, cores: f64, rate: f64) -> Result<Sample, String> {
-        Ok(Sample { pid: 7, restarts: 0, cpu_ns: Some((up as f64 * cores * 1e9) as u64), up_s: Some(up), calls: Some((up as f64 * rate) as u64), answers: None })
+    fn at(up: u64, cores: f64, rate: f64) -> Result<Sample, NoSample> {
+        Ok(Sample { pid: 7, restarts: 0, cpu_ns: Some((up as f64 * cores * 1e9) as u64), up_s: Some(up), calls: Some((up as f64 * rate) as u64), ..Sample::default() })
     }
 
     fn base(cores: f64, rate: f64) -> Option<Baseline> { Some(Baseline { cores: Some(cores), calls_per_s: Some(rate), span_s: 300, ..Baseline::default() }) }
 
+    /// The front at uptime `up` whose waits cost `wait` core seconds each, one a second beside ten hooks.
+    fn kinds(up: u64, wait: f64) -> Sample {
+        let data = serde_json::json!({"pid": 7, "uptime_s": up, "totals": {"calls": up * 11, "body_cpu_us": up * 60_000 + (up as f64 * wait * 1e6) as u64}, "ops": {
+            "hook": {"calls": up * 10}, "hook.policy": {"calls": 0, "body_cpu_us": up * 60_000}, "chat.wait": {"calls": up, "body_cpu_us": (up as f64 * wait * 1e6) as u64}}});
+        let cpu_ns = Some((up as f64 * (0.3 + wait) * 1e9) as u64);
+        Sample { pid: 7, cpu_ns, up_s: Some(up), calls: Some(up * 11), kinds: kinds_fields(&data, 7, cpu_ns).expect("kinds"), ..Sample::default() }
+    }
+
+    /// The class: six of 156 releases went back, every one for CPU cost. A dearer kind of call is named once, against the
+    /// version before, also when the version is replaced before its window ends; it takes nothing back. Four whole cores do.
     #[test]
-    fn a_front_burning_past_the_limit_for_the_sustain_span_breaches_at_flat_traffic() {
-        let (s, mut w) = (on(), armed(base(0.2, 4.0)));
-        assert!(matches!(judge(&mut w, at(300, 1.5, 4.0), 10_300, &s), Verdict::Open(l) if l.contains("start-up")));
-        assert!(matches!(judge(&mut w, at(600, 1.5, 4.0), 10_600, &s), Verdict::Open(l) if l.contains("first cores sample")));
-        match judge(&mut w, at(900, 1.5, 4.0), 10_900, &s) {
-            Verdict::Breach(why) => assert!(why.contains("1.50 cores over 300 s") && why.contains("pre-flip 0.20"), "{why}"),
-            v => panic!("a sustained burn at flat traffic breaches, got {v:?}"),
+    fn a_dearer_kind_of_call_is_named_and_takes_nothing_back_but_the_front_over_its_ceiling_goes_back() {
+        let s = on();
+        for replaced_early in [false, true] {
+            let (mut c, mut w) = (CostByKind::default(), armed(base(0.4, 11.0)));
+            for up in [430, 900] { assert_eq!(c.read(PREV, &kinds(up, 0.10), &s), None); }
+            assert_eq!(c.read(SHA, &kinds(430, 0.25), &s), None);
+            assert_eq!(c.before.kinds["hook"], [4_700, 28_200_000], "a hook's calls and its policy CPU are one kind");
+            let last = if replaced_early { 610 } else { 900 };
+            let at_end = c.read(SHA, &kinds(last, 0.25), &s);
+            let at_next = c.read("the next one", &kinds(300, 0.25), &s);
+            let (named, other) = if replaced_early { (at_next, at_end) } else { (at_end, at_next) };
+            let named = named.expect("the wait grew");
+            assert_eq!((named.sha.as_str(), named.before.as_str(), other), (SHA, PREV, None));
+            assert!(named.grew.starts_with("chat.wait 0.1000 -> 0.2500 core seconds a call (0.15 cores more)") && !named.grew.contains("hook"), "{}", named.grew);
+            for up in [430, 900, 1_200] { assert!(!matches!(judge(&mut w, Ok(kinds(up, 0.25)), 10_000 + up, &s), Verdict::Breach(_))); }
+        }
+        let mut w = armed(base(0.4, 11.0));
+        for (up, over) in [(430, false), (600, true)] { let _ = judge(&mut w, at(up, 4.5, 11.0), 10_000 + up, &s); assert_eq!(w.over.is_some(), over); }
+        assert!(matches!(judge(&mut w, at(900, 4.5, 11.0), 10_900, &s), Verdict::Breach(why) if why.contains("watch_cores_ceiling")));
+    }
+
+    /// The class: "cli.run 0.0300 -> 0.6208 core seconds a call" named a release for which commands ran. Each command
+    /// is compared with itself: a shift in the mix names nothing, a command that grew is named.
+    #[test]
+    fn a_shift_in_which_commands_ran_names_nothing_and_a_dearer_command_is_named() {
+        let s = on();
+        // At uptime `up`: `cheap` calls a second of one command at 0.01 core s, one a second of another at `dear`.
+        let mix = |up: u64, cheap: u64, dear: f64| {
+            let (a, b) = (up * cheap * 10_000, (up as f64 * dear * 1e6) as u64);
+            // The front's shape: the route's row keeps the calls, each command's row its bodies and their CPU.
+            let ran = |n: u64, us: u64| serde_json::json!({"calls": 0, "body_io": {"measured": n, "unavailable": 0}, "body_cpu_us": us});
+            let data = serde_json::json!({"pid": 7, "uptime_s": up, "totals": {"calls": up * (cheap + 1), "body_cpu_us": a + b}, "ops": {
+                "cli.run": {"calls": up * (cheap + 1), "body_io": {"measured": 0, "unavailable": 0}, "body_cpu_us": 0},
+                "cli.run:autoswitch": ran(up * cheap, a), "cli.run:q stack": ran(up, b)}});
+            Sample { pid: 7, up_s: Some(up), kinds: kinds_fields(&data, 7, None).expect("kinds"), ..Sample::default() }
+        };
+        for (cheap, dear, want) in [(0, 0.5, None), (20, 0.9, Some("cli.run [q stack] 0.5000 -> 0.9000"))] {
+            let mut c = CostByKind::default();
+            for up in [430, 900] { assert_eq!(c.read(PREV, &mix(up, 20, 0.5), &s), None); }
+            assert_eq!(c.read(SHA, &mix(430, cheap, dear), &s), None);
+            let named = c.read(SHA, &mix(900, cheap, dear), &s).map(|d| d.grew);
+            assert_eq!(named.as_deref().map(|g| g.starts_with(want.unwrap_or("nothing"))), want.map(|_| true), "{named:?}");
         }
     }
 
+    /// The next version waits for a judged, clean sample of latency and of errors, not only for the clock.
     #[test]
-    fn a_risen_or_unread_call_rate_holds_the_cores_breach() {
+    fn the_next_version_waits_until_a_sample_was_judged_and_is_clean() {
         let s = on();
-        let mut w = armed(base(0.2, 2.0));
-        let _ = judge(&mut w, at(600, 1.5, 4.0), 10_600, &s);
-        assert!(matches!(judge(&mut w, at(900, 1.5, 4.0), 10_900, &s), Verdict::Open(l) if l.contains("held: the front's call rate 7200/h -> 14400/h")));
-        let mut w = armed(Some(Baseline { cores: Some(0.2), calls_per_s: None, span_s: 300, ..Baseline::default() }));
-        let _ = judge(&mut w, at(600, 1.5, 4.0), 10_600, &s);
-        assert!(matches!(judge(&mut w, at(900, 1.5, 4.0), 10_900, &s), Verdict::Open(l) if l.contains("held UNKNOWN")));
-        // 0 judges the cores alone, as before d15202316f.
-        let mut w = armed(base(0.2, 2.0));
-        let off = WatchSettings { call_rate_x: 0.0, ..on() };
-        let _ = judge(&mut w, at(600, 1.5, 4.0), 10_600, &off);
-        assert!(matches!(judge(&mut w, at(900, 1.5, 4.0), 10_900, &off), Verdict::Breach(_)));
+        let read = |up: u64, refused: u64| Sample { pid: 7, up_s: Some(up), health: Some(HealthCounts { ops: [("hook".to_owned(), [up * 10 - refused, refused])].into(),
+            hook_wall: vec![0, 0, 0, up * 10], ..HealthCounts::default() }), ..Sample::default() };
+        let ready = Baseline { p95_ms: Some(1.0), ops: [("hook".to_owned(), [5_000, 0])].into(), ..Baseline::default() };
+        for (refused, stands) in [(0, true), (900, false)] {
+            let mut w = armed(Some(ready.clone()));
+            assert!(holds(&w, &s, 600, 10_599).is_some_and(|why| why.contains("min_interval_s 600")));
+            let _ = judge_health(&mut w, &read(421, 0), Some(0.1), 10_421, &s);
+            assert!(holds(&w, &s, 600, 10_600).is_some_and(|why| why.contains("never judged")), "a first reading is no sample");
+            let _ = judge_health(&mut w, &read(600, refused), Some(0.1), 10_600, &s);
+            assert_eq!(holds(&w, &s, 600, 10_600).is_none(), stands, "{refused} refused: {:?}", holds(&w, &s, 600, 10_600));
+        }
     }
 
     #[test]
@@ -670,12 +1309,12 @@ mod tests {
         let mut w = armed(None);
         assert!(matches!(judge(&mut w, Ok(Sample { pid: 9, restarts: 1, ..Sample::default() }), 10_100, &s), Verdict::Breach(l) if l.contains("NRestarts 0 -> 1")));
         let mut w = armed(None);
-        let dark = || Ok(Sample { pid: 7, restarts: 0, cpu_ns: Some(1), up_s: None, calls: None, answers: None });
+        let dark = || Ok(Sample { pid: 7, cpu_ns: Some(1), ..Sample::default() });
         assert!(matches!(judge(&mut w, dark(), 10_100, &s), Verdict::Open(_)));
         assert!(matches!(judge(&mut w, dark(), 10_400, &s), Verdict::Breach(l) if l.contains("2 watch ticks")));
         let mut w = armed(None);
-        assert!(matches!(judge(&mut w, Err("MainPID unread".to_owned()), 10_100, &s), Verdict::Open(l) if l.contains("UNKNOWN")));
-        assert!(matches!(judge(&mut w, Err("MainPID unread".to_owned()), 20_000, &s), Verdict::Passed(_)));
+        assert!(matches!(judge(&mut w, Err("MainPID unread".into()), 10_100, &s), Verdict::Open(l) if l.contains("UNKNOWN")));
+        assert!(matches!(judge(&mut w, Err("MainPID unread".into()), 20_000, &s), Verdict::Passed(_)));
     }
 
     #[test]
@@ -714,7 +1353,7 @@ mod tests {
         Watch { units: units.iter().map(|u| (*u).to_owned()).collect(), unit_floor: floors.iter().map(|(u, c)| ((*u).to_owned(), Some(*c))).collect(), unit_floor_known: true, 
             ..armed(None) }
     }
-    fn ur(cpu_s: f64, up_s: u64) -> UnitReading { UnitReading { cpu_s, up_s } }
+    fn ur(cpu_s: f64, up_s: u64) -> UnitReading { UnitReading { cpu_s, up_s, ..UnitReading::default() } }
     fn units(pairs: &[(&str, f64, u64)]) -> BTreeMap<String, Option<UnitReading>> {
         pairs.iter().map(|(u, c, up)| ((*u).to_owned(), Some(ur(*c, *up)))).collect()
     }
@@ -788,7 +1427,7 @@ mod tests {
 
     fn answers(answered: u64, handed_back: u64, unanswered: u64) -> Option<Answers> { Some(Answers { answered, handed_back, unanswered }) }
     fn fr(up: u64, a: Option<Answers>) -> Sample {
-        Sample { pid: 7, restarts: 0, cpu_ns: Some(up * 1_000_000), up_s: Some(up), calls: Some(up * 4), answers: a }
+        Sample { pid: 7, restarts: 0, cpu_ns: Some(up * 1_000_000), up_s: Some(up), calls: Some(up * 4), answers: a, ..Sample::default() }
     }
     fn answer_watch(base: Option<Baseline>) -> Watch { Watch { baseline: base, ..armed(None) } }
     fn answer_base(share: f64, rate: f64) -> Option<Baseline> {
@@ -842,6 +1481,39 @@ mod tests {
         let _ = judge_answers(&mut w2, &fr(500, answers(0, 0, 0)), &off);
         let (b, l) = judge_answers(&mut w2, &fr(560, answers(500, 0, 50)), &off);
         assert!(b.is_none() && l.is_none(), "{b:?} {l:?}");
+    }
+
+    /// `full` written without any one of its fields still reads: a release that adds a field meets records without it.
+    fn reads_without_any_one_field<T: Serialize + serde::de::DeserializeOwned>(full: &T) {
+        let doc = serde_json::to_value(full).unwrap();
+        let keys: Vec<String> = doc.as_object().unwrap().keys().cloned().collect();
+        assert!(!keys.is_empty());
+        for key in keys {
+            let mut older = doc.clone();
+            older.as_object_mut().unwrap().remove(&key);
+            if let Err(e) = serde_json::from_value::<T>(older) { panic!("{} without {key}: {e}", std::any::type_name::<T>()); }
+        }
+    }
+
+    /// The follower refuses its whole record at one that does not read, so a field the next release adds here would stop
+    /// every follower upgraded in the middle of a watch.
+    #[test]
+    fn a_health_record_from_before_a_field_still_reads() {
+        reads_without_any_one_field(&CostByKind::default());
+        reads_without_any_one_field(&VersionCost::default());
+        reads_without_any_one_field(&HealthCounts::default());
+        reads_without_any_one_field(&HealthTrack::default());
+        reads_without_any_one_field(&NamedOp::default());
+        reads_without_any_one_field(&HealthWatch::default());
+        reads_without_any_one_field(&crate::release_follower::OwedPage { why: Some("no lead".into()), ..Default::default() });
+    }
+
+    #[test]
+    fn the_load_ratio_is_load5_over_every_online_cpu() {
+        let stat = "cpu  9 9 9\ncpu0 1 1 1\ncpu1 1 1 1\ncpu7 1 1 1\ncpu8 1 1 1\nintr 5\n";
+        assert_eq!(load_ratio("9.00 5.00 1.00 3/900 77\n", stat), Some(1.25));
+        assert_eq!(load_ratio("9.00 5.00 1.00 3/900 77\n", "intr 5\n"), None);
+        assert_eq!(load_ratio("", stat), None);
     }
 
     /// A process that restarted (a new pid, or an uptime that went back) re-marks and reads nothing; an unread answers

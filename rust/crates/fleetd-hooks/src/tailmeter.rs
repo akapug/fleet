@@ -362,12 +362,7 @@ pub fn started() -> &'static Instant {
     STARTED.get_or_init(Instant::now)
 }
 
-pub fn epoch_now() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
+pub use fleetd_infra::time::now_epoch as epoch_now;
 
 #[cfg(test)]
 mod tests {

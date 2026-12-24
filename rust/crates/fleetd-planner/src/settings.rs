@@ -1,11 +1,11 @@
 //! The settings this duty reads, and the one write it makes (`subagent_cap.by_family` through `fleet capacity set`).
+//!
+//! Duty 11 owns the settings engine (catalog, overrides, ledger, grants). This module reads its flat override file
+//! `<state root>/settings.json` (`{key: value}`) over the named defaults below, and writes through its one writer.
 
-use fleetd_infra::fs::{replace_atomic, LockGuard, ReplaceOptions};
-use fleetd_store::settings::{timed, val};
-use serde_json::{json, Map, Value};
-use std::io::Write;
+use fleetd_store::settings::{catalog::Catalog, products::Product, timed, val};
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 pub const OVERRIDES: &str = "settings.json";
 pub const LEDGER: &str = "settings-changes.jsonl";
@@ -28,7 +28,16 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("runnext.tick_first_s", "600"),
     ("runnext.tick_top", "3"),
     ("runnext.tick_pairs", "5"),
-    ("runnext.pair_skip_seats", "[]"),
+    ("runnext.tick_close_asks", "5"),
+    ("runnext.starved_after_s", "3600"),
+    ("runnext.starved_again_s", "21600"),
+    // The rows the tick hands to a seat with room (crate::rowmove).
+    ("runnext.move_seats", "[]"),
+    ("runnext.move_rows", "2"),
+    ("chat.owner_names", "[]"),
+    ("console.owner_ask_label", r#""owner-ask""#),
+    ("owner_asks.ask_pattern", r#""(?i)\\b(?:owner (?:decides|to decide|will decide|must decide|has to decide)|open owner decisions?|pending (?:the )?owner|awaiting (?:the )?owner|needs? (?:an |the )?owner(?:'s)? (?:decision|ruling|call))\\b""#),
+    ("runnext.move_never_words", r#"["login","credential","key","secret","money","release","public","delete","private"]"#),
     // Work moves down the tier list: the always-on seats are paired before a frontier seat (planlead.rs `match_pairs`).
     ("runnext.tier_fill", "true"),
     ("capacity.teammate_families", r#"["savant","qwen4","devin"]"#),
@@ -58,6 +67,14 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("subagent_cap.stop_statuses", r#"["completed","failed","killed","stopped"]"#),
     ("subagent_cap.interrupt_marker", r#""[Request interrupted by user""#),
     ("subagent_cap.waiting_marker", r#""background work of its own still running""#),
+    // A parked helper, one that only waits for a machine, fills no lane (ceilings.rs `free_of`), as at the spawn door.
+    ("subagent_cap.machine_call_s", "90"),
+    ("subagent_cap.machine_wait_commands", r#"["fab job wait","fab test","fleet land","fleet chat wait","sleep"]"#),
+    ("subagent_cap.waiting_holds_lane", "false"),
+    // When a finished helper and a silent background task are named to their seat (census.rs).
+    ("subagent_cap.reported_quiet_s", "600"),
+    ("subagent_cap.quiet_task_s", "1800"),
+    ("subagent_cap.waiting_ceiling_x", "2"),
     ("subagent_cap.count_budget_s", "0.7"),
     ("lane_ledger.shell_search_max", "400"),
     ("proxydrift.enabled", "true"),
@@ -108,6 +125,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.refusal_step_lanes", "1"),
     ("seats.native_family", r#""claude""#),
     ("seats.native_harness", r#""claude-native""#),
+    ("seats.fresh_start_drain_h", "4"),
     ("seats.proxy_dead_wall", "true"),
     // Seconds of a seat's own proxy-usage rows the wall judges (clipped to the api fold's window), and how far ahead its
     // stated wall resets — or the proxy's Retry-After when later.
@@ -186,9 +204,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.slots_memo_max", "512"),
     (
         "capacity.mode_table",
-        r#"["burn:when=override:pace=until:says=spend the pool to empty by the override's end, reserve included","runahead:when=override:reserve=0:share=1.5:lead_model=fable:says=spend reset-backed surplus that would expire, above even pace, leads on the premium tier, until the override ends or its catch-up is recorded met (family=auto)","coast:when=lands_near_zero<=5:reserve=0:lead_model=opus:says=even pace to the reset, leads back on the base tier","sip:when=dry_before_reset|at_reserve|floor<=10|overspend:share=0.8:says=rebuild room: run under break-even","middle:when=always:quiet:says=spend to the reserve by the reset"]"#,
+        r#"["burn:when=override:pace=until:says=spend the pool to empty by the override's end, reserve included","runahead:when=override:reserve=0:share=1.5:lead_model=fable:says=spend reset-backed surplus that would expire, above even pace, leads on the premium tier, until the override ends or its catch-up is recorded met (family=auto)","expiring:when=resets_expire_unspent>=10:reserve=0:share=1.5:says=spend held weekly resets that would lapse unspent at this pace: each member's week before its reset expires, the owner pressing each reset once its member's week reads full","coast:when=lands_near_zero<=5:reserve=0:lead_model=opus:says=even pace to the reset, leads back on the base tier","sip:when=dry_before_reset|at_reserve|floor<=10|overspend:share=0.8:says=rebuild room: run under break-even","middle:when=always:quiet:says=spend to the reserve by the reset"]"#,
     ),
     ("capacity.mode_words", r#"["none"]"#),
+    ("capacity.usage_multipliers", r#"[]"#),
+    ("capacity.usage_multiplier_lead_h", "24"),
     ("capacity.hard_reserve", r#"["zai=15"]"#),
     ("capacity.api_credit_budgets", r#"[]"#),
     ("capacity.api_credit_bank_days", "7"),
@@ -233,6 +253,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.seat_own_rows", "1"),
     ("capacity.overload_margin", "1"),
     ("capacity.idle_lanes_min", "1"),
+    ("capacity.burst_seats", r#"["claude/lead", "claude/expert"]"#),
+    ("capacity.finish_first_waiting", "3"),
+    ("capacity.finish_first_share", "0.5"),
     ("capacity.needs_work_min", "1"),
     ("capacity.lead_lane_floor", "2"),
     ("lane_plan.seat_floor_lanes", "1"),
@@ -435,6 +458,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("autoswitch.refusal_min", r#"2"#),
     ("autoswitch.kick_settle_s", r#"15"#),
     ("autoswitch.resume_lookback_s", r#"21600"#),
+    // The helpers a usage limit ended, named to their parent once the wall is over (autoswitch/helpers.rs).
+    ("autoswitch.helper_refusal_words", r#"["weekly limit","session limit","5-hour limit"]"#),
+    ("autoswitch.helpers_line", r#""[fleet] These background helpers of yours ended on a usage limit that is over now, and are not running: {helpers}. SendMessage to each: go on from where you stopped, look at git status first. Never start one again: its context and files carry on.""#),
     ("autoswitch.agy_enabled", r#"true"#),
     ("autoswitch.agy_seats", r#"["fleet-main-neon"]"#),
     ("autoswitch.agy_accounts", r#"["acct1=","acct2=HOME=~/.fleet/agy-homes/acct2 XDG_CONFIG_HOME=~/.fleet/agy-homes/acct2/.config AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"]"#),
@@ -461,6 +487,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("pace.main_rest_enabled", "true"),
     ("pace.main_multi_seat", "true"),
     ("autoswitch.codex_pace_enabled", "true"),
+    ("autoswitch.prewall_drain_min", "30"),
+    ("autoswitch.prewall_drain_refuse", "true"),
     ("pace.main_burst", r#"[]"#),
     ("autoswitch.agy_usage_record", r#""agy-usage.json""#),
     // How long the agy usage record keeps each account's samples (agymeter.rs `with_history`): the meter-read pools' pace.
@@ -489,9 +517,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("switchrule.excluded_homes", r#"[]"#),
     ("switchrule.reset_assumed_pct", r#"0"#),
     ("switchrule.fallback_order", r#"[]"#),
+    ("switchrule.last_resort_homes", r#"[]"#),
     ("switchrule.notice_round_s", r#"3600"#),
     ("switchrule.session_wall_pct", r#"95"#),
-    ("switchrule.week_wall_pct", r#"99"#),
+    ("switchrule.week_wall_pct", r#"99.5"#),
     ("capacity.observed_readings", r#"[]"#),
     ("seats.integrator_seat", r#""""#),
     ("seats.orca_switch_guard", r#""warn""#),
@@ -509,11 +538,14 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("autoswitch.account_copy_auto_send", "false"),
     // Seats and projects that question is never answered for, whatever else holds: ones with an account of their own, or customer data.
     ("autoswitch.account_copy_never", "[]"),
+    // Whose conversations may be copied though the switch holds the account out; and who hears of a question left standing.
+    ("autoswitch.account_copy_shared", "[]"),
+    ("console.voice_front_lead", r#""""#),
     // How many rows of a refused account question's screen the state file keeps, as the next cure's fixture. 0 keeps none.
     ("autoswitch.account_question_rows_max", "24"),
     // How long after the fleet home moved each pass still looks for that question: Claude Code asks at a seat's next
     // message, which can come hours after the switch was recorded. 0 looks only until the switch is recorded.
-    ("autoswitch.account_question_look_s", "86400"),
+    ("autoswitch.account_question_look_s", "604800"),
     // How long after the fleet home moved a kick's pass goes on looking for that question, and how often (Kicker
     // follow_questions): the question comes at a seat's next message, minutes before the timer's next pass. 0 turns it off.
     ("autoswitch.account_question_follow_s", "300"),
@@ -521,13 +553,21 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // How many passes running may leave a switch unrecorded before the lead of a seat holding it is paged, once per
     // streak (claude_switch unrecorded_streak). 0 never pages.
     ("autoswitch.unrecorded_page_passes", "3"),
+    // Just before the wall (autoswitch/near_wall.rs, Kicker watch_wall): the weekly percent the looks between two passes begin
+    // at, how often and for how long after a pass they go on (0 is off), how long before the computed 100 the account is
+    // left at the latest, and the minutes a percent taken when none was measured or the reading is past orcaread.max_age_s.
+    ("autoswitch.wall_look_pct", "98"),
+    ("autoswitch.wall_look_every_s", "60"),
+    ("autoswitch.wall_look_for_s", "600"),
+    ("autoswitch.wall_margin_s", "60"),
+    ("autoswitch.wall_pace_default_min", "5"),
     ("autoswitch.owner_home", r#""~/.claude""#),
     ("tokencost.cache_read_ratio", "0.1"),
     ("tokencost.cache_write_5m_ratio", "1.25"),
     ("tokencost.cache_write_1h_ratio", "2.0"),
     (
         "tokencost.model_prices",
-        r#"["claude-opus-5-5:4/20", "claude-fable-5-2:8/40", "claude-sonnet-5-5:2/10", "claude-haiku-5-5:0.1/0.5", "claude-haiku-4-5-20251001:1/5", "deepseek-v4.1-flash:0.3/1.2", "glm-5.3:1.4/4.4", "gpt-6.1-sol:2/10", "gpt-6.2-sol:2/10", "gpt-6-luna:0.1/0.5", "gpt-6.2-astra:8/40", "gpt-image-2:8/30"]"#,
+        r#"["claude-opus-5-6:4/20", "claude-opus-5-5:4/20", "claude-fable-5-2:8/40", "claude-sonnet-5-6:2/10", "claude-sonnet-5-5:2/10", "claude-haiku-5-5:0.1/0.5", "claude-haiku-4-5-20251001:1/5", "deepseek-v4.1-flash:0.3/1.2", "glm-5.3:1.4/4.4", "gpt-6.1-sol:2/10", "gpt-6.2-sol:2/10", "gpt-6-luna:0.1/0.5", "gpt-6.2-astra:8/40", "gpt-image-2:8/30"]"#,
     ),
     ("tokencost.record_max_age_s", "172800"),
     ("seatconfig.code_mode_seats", "[]"),
@@ -541,6 +581,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("codemode.cursor_idle_s", "86400.0"),
     // The head a cursor keeps beside the file's identity: a file truncated and regrown in place reads cold.
     ("codemode.head_bytes", "4096"),
+    ("seat.helper_kind_models", r#"["build=claude-sonnet-5-6", "cure=claude-sonnet-5-6", "sweep=claude-sonnet-5-6", "read=claude-sonnet-5-6", "guard=claude-opus-5-6", "path=claude-opus-5-6", "login=claude-opus-5-6", "deletion=claude-opus-5-6", "design=claude-opus-5-6", "long-build=claude-opus-5-6", "last-read=claude-opus-5-6"]"#),
     ("agentcost.retain_h", "48"),
     ("agentcost.window_h", "24"),
     ("agentcost.checkpoint_every_s", "600"),
@@ -603,6 +644,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("seat_availability.cgroup_root", r#""/sys/fs/cgroup""#),
     ("seat_availability.overdue_grace_s", "300"),
     ("poolfold.dry_window", r#""24h""#),
+    // fold::pace_basis: a burst or lull that departs from the dry window's pace by this ratio reads the recent pace;
+    // autoswitch/near_wall.rs carries a reading near the wall forward at the longest pace measured inside the window.
+    ("capacity.pace.recent_window_s", "7200"),
+    ("capacity.pace.recent_ratio", "2.0"),
     ("claudepace.baseline_capacity_weight", "1"),
     ("capacity_pool.account_classes", r#"["pro","team"]"#),
     ("capacity_pool.wall_min_hours", "168"),
@@ -688,10 +733,7 @@ impl Settings {
             let mut held = settings_cache().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
                 let doc = std::sync::Arc::clone(&held[pos].2);
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return Ok(Settings { doc });
             }
         }
@@ -704,11 +746,7 @@ impl Settings {
                 let doc = by_word(&raw);
                 if let Some((stamp, true)) = stat {
                     let mut held = settings_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    held.retain(|(p, _, _)| p != &path);
-                    while held.len() >= 16 {
-                        held.remove(0);
-                    }
-                    held.push((path, stamp, std::sync::Arc::clone(&doc)));
+                    fleetd_infra::filecache::hold_newest(&mut held, 16, (path, stamp, std::sync::Arc::clone(&doc)), |a, b| a.0 == b.0);
                 }
                 Ok(Settings { doc })
             }
@@ -784,86 +822,17 @@ pub(crate) fn read_doc_raw(root: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
-pub fn write_words(
-    root: &Path,
-    key: &str,
-    before: &[String],
-    value: &[String],
-    who: &str,
-    why: &str,
-    now: f64,
-) -> Result<(), String> {
-    let standing = Settings::load(root)?;
-    let wait_s = standing
-        .number("planner.settings_lock_wait_s")
-        .filter(|v| v.is_finite())
-        .unwrap_or(5.0)
-        .clamp(0.0, 3600.0);
-    let poll_s = standing
-        .number("planner.settings_lock_poll_s")
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.05)
-        .clamp(0.001, 60.0);
-    let deadline = Instant::now()
-        .checked_add(fleetd_infra::time::safe_duration_secs(wait_s))
-        .unwrap_or_else(Instant::now);
-    let lock = root.join(format!("{OVERRIDES}.lock"));
-    let _held = LockGuard::exclusive_until(&lock, deadline, fleetd_infra::time::safe_duration_secs(poll_s))
-        .map_err(|e| format!("the settings lock {} was not taken: {e}", lock.display()))?;
-    // The file as written, never the merge a reader answers: this function replaces the whole file, so writing back a
-    // merged map would expand every keyed list the file never held.
-    let mut doc = read_doc_raw(root)?;
-    let held = Settings::from_doc(doc.clone()).words(key);
-    if held != before {
-        return Err(format!(
-            "{key} moved while this write was judged; nothing written, ask again"
-        ));
-    }
-    let written: Vec<Value> = if value.is_empty() {
-        vec![Value::from("none")]
-    } else {
-        value.iter().map(|w| Value::from(w.as_str())).collect()
-    };
-    let prior = doc.get(key).cloned().unwrap_or(Value::Null);
-    doc.insert(key.to_owned(), Value::Array(written.clone()));
-    let bytes = fleetd_infra::json::encode(&doc).map_err(|e| e.to_string())?;
-    let row = json!({
-        "action": "set", "key": key, "phase": "intent", "ts": crate::clock::utc_stamp(now), "who": who, "why": why,
-        "change": [prior_list(&prior), written],
-    });
-    let mut line = fleetd_infra::json::encode(&row).map_err(|e| e.to_string())?;
-    line.push(b'\n');
-    // The intent row first: a crash after it and before the replace leaves a row naming a write that did not land, which a
-    // reader sees as intent (its phase); the other order would leave a landed write with no reason.
-    let ledger_path = root.join(LEDGER);
-    let mut f = fleetd_infra::fs::open_no_follow(
-        &ledger_path,
-        std::fs::OpenOptions::new().create(true).append(true),
-        true,
-    )
-    .map_err(|e| format!("the settings ledger did not take the row: {e}"))?;
-    if !f
-        .metadata()
-        .map_err(|e| format!("the settings ledger did not take the row: {e}"))?
-        .is_file()
-    {
-        return Err("the settings ledger did not take the row: not a regular file".to_owned());
-    }
-    f.write_all(&line)
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("the settings ledger did not take the row: {e}"))?;
-    let mode = std::fs::metadata(root.join(OVERRIDES))
-        .map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777)
-        .unwrap_or(0o600);
-    replace_atomic(&root.join(OVERRIDES), &bytes, ReplaceOptions { mode })
-        .map_err(|e| format!("{OVERRIDES} was not replaced: {e}"))
-}
-
-fn prior_list(prior: &Value) -> Value {
-    match prior {
-        Value::Array(_) => prior.clone(),
-        _ => Value::Array(Vec::new()),
-    }
+/// Write `key` = `value` (a words list; empty follows the shipped default) through the settings writer, with its lock, ledger
+/// row and version. `before` is what the caller judged against: a write whose standing value moved meanwhile is refused,
+/// never merged over.
+pub fn write_words(root: &Path, key: &str, before: &[String], value: &[String], who: &str, why: &str) -> Result<(), String> {
+    Product::fleet(root, None, Catalog::shipped_fleet_arc()).rewrite_words(key, who, why, &mut |_| {
+        // Read as this duty reads it, and refused when it does not read.
+        if Settings::from_doc(read_doc_raw(root)?).words(key) != before {
+            return Err(format!("{key} moved while this write was judged; nothing written, ask again"));
+        }
+        Ok(value.to_vec())
+    }).map(|_| ())
 }
 
 /// The settings-ledger rows for `key`, oldest first: (`change` before, after, why, who, ts). An absent ledger has none.
@@ -1030,8 +999,8 @@ mod persistence_audit11_teeth {
         std::fs::write(&victim, b"SENTINEL").unwrap();
         symlink(&victim, dir.join(LEDGER)).unwrap();
 
-        let err = write_words(&dir, "test.words", &[], &["a".into()], "owner", "audit", 1_700_000_000.0);
-        assert!(err.is_err(), "write_words must refuse symlinked settings ledger");
+        let err = write_words(&dir, "subagent_cap.by_family", &[], &["seat-a=1".into()], "owner", "audit");
+        assert!(err.is_err_and(|why| why.contains("ledger")), "write_words must refuse symlinked settings ledger");
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "SENTINEL");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1043,35 +1012,18 @@ mod hardening_w2_tests {
     use std::os::unix::fs::symlink;
 
     #[test]
-    fn write_words_handles_huge_lock_wait_and_poll() {
-        for (tag, wait_val, poll_val) in [
-            ("huge", 1e30_f64, 1e30_f64),
-            ("instant-overflow", 1e15_f64, 0.01_f64),
-        ] {
-            let dir = std::env::temp_dir().join(format!(
-                "g5-w2-settings-{tag}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let cfg = json!({
-                "planner.settings_lock_wait_s": wait_val,
-                "planner.settings_lock_poll_s": poll_val
-            });
-            std::fs::write(dir.join(OVERRIDES), cfg.to_string()).unwrap();
-
-            let res = write_words(
-                &dir,
-                "test.words",
-                &[],
-                &["a".into()],
-                "owner",
-                "hardening",
-                1_700_000_000.0,
-            );
-            let _ = std::fs::remove_dir_all(&dir);
-            assert!(res.is_ok(), "write_words failed for {tag}: {res:?}");
-        }
+    fn write_words_refuses_a_list_that_moved_since_it_was_judged() {
+        let dir = std::env::temp_dir().join(format!("g5-w2-settings-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = r#"{"subagent_cap.by_family": ["seat-a=1", "seat-b=2"]}"#;
+        std::fs::write(dir.join(OVERRIDES), text).unwrap();
+        let judged = ["seat-a=1".to_owned()];
+        let res = write_words(&dir, "subagent_cap.by_family", &judged, &["seat-a=3".into()], "owner", "hardening");
+        let after = std::fs::read_to_string(dir.join(OVERRIDES)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.as_ref().is_err_and(|why| why.contains("moved while")), "{res:?}");
+        assert_eq!(after, text);
     }
 
     #[test]
@@ -1096,6 +1048,7 @@ mod hardening_w2_tests {
 #[cfg(test)]
 mod keyed_override_teeth {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_one_word_provider_families_override_keeps_the_planners_other_words() {

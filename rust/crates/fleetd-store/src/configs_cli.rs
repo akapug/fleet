@@ -15,11 +15,6 @@ use serde_json::Value;
 use crate::settings_ops::SettingsEngine;
 use crate::store_obs;
 
-/// Shipped settings read by `fleet configs edit|restore` (matches `shipped_fleet.json`).
-pub(crate) const DEFAULTS: &str = r#"{"keys":{
-    "owner_web.config_backups_dir": {"type":"text", "default":"~/.cache/fleet/config-backups"}
-}}"#;
-
 const USAGE: &str = concat!(
     "usage: fleet configs edit <path>   (new content on stdin)\n",
     "       fleet configs restore <backup-path>\n",
@@ -326,6 +321,7 @@ fn format_cw_err(err: &configwrite::CwError) -> String {
 }
 
 /// Serve `fleet configs edit|restore` over `cli.run` (`words` starts with `"configs"`).
+// writes: the settings file the command names; asked fleet configs edit
 pub(crate) fn serve(
     state_root: &Path,
     front_state_root: Option<&Path>,

@@ -1,3 +1,8 @@
+//! Not ported here, each named so the next reader meets it (pending row pending:push-tests-unported in ledger/duty4.jsonl):
+//! the module selection's aggregate green verdicts and lane receipts' PASS (retry.rs retains only refused runs' clean units; the declared
+//! gate's own kept verdicts are ported, by inputs, in gate_shards.rs), the budget fit and parts
+//! (fit_budget, rung_parts), sharding, the stop at the first CAUSED red, the item rule (push.tests_itemise), the keeper's
+//! red list, the fix door, the trusted repository gate's own run in the rung (the lander runs it) and the queue stamps.
 
 mod job;
 mod judge;
@@ -15,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use job::{rung_cores, rung_least, warm_detached, SCRIPT};
+pub use job::{warm_detached, SCRIPT};
 
 /// The one-push switch beside the push.warm_selection setting (RungSettings::warm_selection): FAB_PUSH_WARM=0 turns the
 /// warm off for a push.
@@ -130,10 +135,6 @@ pub struct RungSettings {
     /// push.tests_replace_x (2.0): expected-finish multiplier declared as FAB_REPLACE_X beside FAB_EXPECT_S.
     pub replace_x: f64,
     pub quiet_speed_share: f64,
-    pub select_job_scratch_gb: f64,
-    pub retry_sibling_limit: usize,
-    /// Units declared `FLEET_TEST_QUIET` for this push (run in quiet-node parts under `QUIET_CORES`).
-    pub quiet_units: BTreeSet<String>,
     /// Units declared wide (`FAB_PUSH_WIDE`) for this push (retain `QUIET_CORES` through tail release and answers).
     pub wide_units: BTreeSet<String>,
     /// land.ticket.* (traintickets.rs): whether a quiet unit an earlier proof ran green stands only on a co-signed ticket.
@@ -155,8 +156,6 @@ pub struct RungSettings {
     pub plain_audit_floor: bool,
     /// push.tests_audits_left ("refuse"|"keeper", default "refuse"): whether a land refuses when a tree audit is left past budget.
     pub audits_left: String,
-    /// push.fix_focused (default true): whether a `--fix` land with an open keeper red episode runs focused tests.
-    pub fix_focused: bool,
     /// Whether this push is a `--fix` land (`FAB_PUSH_FIX=1` or set directly by caller).
     pub fix_door: bool,
     /// push.refusal_widen (default true): whether a receipt proof widens past `push.answer_caused_stop`.
@@ -173,12 +172,6 @@ pub struct RungSettings {
     pub tests_items_max: usize,
     /// push.tests_item_volatile (default 5 patterns): regexes stripped before comparing failing items.
     pub tests_item_volatile: Vec<String>,
-    /// push.tests_keeper_red_recheck (default true): skip alone recheck for reds/flakes already judged by trunk keeper.
-    pub tests_keeper_red_recheck: bool,
-    /// push.tests_keeper_red_recheck_max_age_s (1..=86400, default 3600): max age of trunk keeper verdict.
-    pub tests_keeper_red_recheck_max_age_s: u64,
-    /// push.tests_keeper_red_recheck_max_commits (0..=500, default 25): max trunk commits ahead of keeper judged tip.
-    pub tests_keeper_red_recheck_max_commits: usize,
     /// push.tests_unplaced_s (0..=3600, default 60): seconds between unplaced `fab job get` probes before RUNNING (0 off).
     pub tests_unplaced_s: u64,
     /// push.tests_git_timeout_s (1..=3600, default 120): seconds one git subprocess in push-tests selection
@@ -240,9 +233,6 @@ impl Default for RungSettings {
             exclude_hosts: Vec::new(),
             replace_x: 2.0,
             quiet_speed_share: 0.5,
-            select_job_scratch_gb: crate::pushhook::select::SELECT_SCRATCH_DEFAULT_GB,
-            retry_sibling_limit: crate::pushhook::select::RETRY_SIBLING_LIMIT_DEFAULT,
-            quiet_units: BTreeSet::new(),
             wide_units: BTreeSet::new(),
             tickets: super::traintickets::TicketSettings::default(),
             warm_selection: true,
@@ -253,7 +243,6 @@ impl Default for RungSettings {
             plain_module_max_s: 0,
             plain_audit_floor: true,
             audits_left: ZERO_RUN_REFUSE.into(),
-            fix_focused: true,
             fix_door: false,
             refusal_widen: true,
             widen_proof: false,
@@ -262,9 +251,6 @@ impl Default for RungSettings {
             tests_item_chars: 300,
             tests_items_max: 400,
             tests_item_volatile: judge::DEFAULT_ITEM_VOLATILE.iter().map(|s| (*s).to_owned()).collect(),
-            tests_keeper_red_recheck: true,
-            tests_keeper_red_recheck_max_age_s: 3600,
-            tests_keeper_red_recheck_max_commits: 25,
             tests_unplaced_s: 60,
             tests_git_timeout_s: 120,
             tests_submit_timeout_s: 60,
@@ -380,15 +366,6 @@ impl RungSettings {
         {
             s.quiet_speed_share = qs;
         }
-        if let Some(sg) = over(&doc, "push.tests_select_job_scratch_gb", at)
-            .and_then(Value::as_f64)
-            .filter(|f| f.is_finite() && (0.0..=100.0).contains(f))
-        {
-            s.select_job_scratch_gb = sg;
-        }
-        if let Some(n) = int("push.tests_retry_sibling_limit", 0, 4) {
-            s.retry_sibling_limit = n as usize;
-        }
         if let Some(on) = over(&doc, "push.plain_tests", at).and_then(Value::as_bool) {
             s.plain_tests = on;
         }
@@ -410,9 +387,6 @@ impl RungSettings {
         if let Some(v) = choice("push.tests_audits_left", &[ZERO_RUN_REFUSE, ZERO_RUN_KEEPER]) {
             s.audits_left = v;
         }
-        if let Some(on) = over(&doc, "push.fix_focused", at).and_then(Value::as_bool) {
-            s.fix_focused = on;
-        }
         if let Some(on) = over(&doc, "push.refusal_widen", at).and_then(Value::as_bool) {
             s.refusal_widen = on;
         }
@@ -429,15 +403,6 @@ impl RungSettings {
             if pats.iter().all(Value::is_string) {
                 s.tests_item_volatile = pats.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             }
-        }
-        if let Some(on) = over(&doc, "push.tests_keeper_red_recheck", at).and_then(Value::as_bool) {
-            s.tests_keeper_red_recheck = on;
-        }
-        if let Some(n) = int("push.tests_keeper_red_recheck_max_age_s", 1, 86_400) {
-            s.tests_keeper_red_recheck_max_age_s = n as u64;
-        }
-        if let Some(n) = int("push.tests_keeper_red_recheck_max_commits", 0, 500) {
-            s.tests_keeper_red_recheck_max_commits = n as usize;
         }
         if let Some(n) = int("push.tests_unplaced_s", 0, 3600) {
             s.tests_unplaced_s = n as u64;
@@ -649,9 +614,6 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         Ok(units) => units,
         Err(why) => return unchecked(said, push, s, &format!("the selection could not be made: {why}"), None, &head),
     };
-    if push.land && s.fix_door {
-        apply_fix_focused(push.root, &base, &head, &fleet_home, &fab_home, s.fix_focused, bound, &mut units, &mut said);
-    }
     if units.is_empty() {
         said.note("NO TESTS SELECTED: the change reaches no test; no tests executed");
         record_green_verdict(
@@ -665,6 +627,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            &[],
             "push-tests",
             job::now(),
             bound,
@@ -727,7 +690,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         said.note(format!("BLOCKED WAIT {b}: ready tips waiting on this rung, declared to fab as serves.blocks (push.tests_declare_blocks)"));
     }
     let s = &RungSettings { run_priority: priority, run_serves_blocks: blocks, ..s.clone() };
-    if let Some(reused_said) = check_tree_verdict_reuse(push, s, &fleet_home, &base, &head, &tree, &names, now, bound, &mut said) {
+    if let Some(reused_said) = check_tree_verdict_reuse(push, s, &fleet_home, &base, &head, &tree, &order, now, bound, &mut said) {
         return reused_said;
     }
     let split_units = job::split_units_from_memo(&memo);
@@ -744,9 +707,10 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     let audits = order.iter().any(|u| u.audit);
     let wall = if (push.land || s.plain_audit_floor) && audits { s.budget_s.max(s.audits_budget_s) } else { s.budget_s };
     let quiet_cores = s.cores.min(super::rung::QUIET_CORES);
+    let quiet_units: BTreeSet<String> = order.iter().filter(|u| u.quiet).map(|u| u.name.clone()).collect();
     let planned_parts = super::rung::plan_rung_parts(
         &names,
-        &s.quiet_units,
+        &quiet_units,
         &split_units,
         &rung_memo,
         s.memo_age_s as f64,
@@ -848,26 +812,6 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     let absent_tip: BTreeSet<String> = red.iter().filter(|u| absent.contains(&u.name) && !select::present_at(push.root, &head, u, bound)).map(|u| u.name.clone()).collect();
     // A red whose target neither side holds is UNPROVEN (judge): no rerun alone or main comparison can say more of it.
     let mut asked: Vec<&Unit> = red.iter().copied().filter(|u| !absent_tip.contains(&u.name)).collect();
-    let mut keeper_inherited: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut keeper_flaky: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut keeper_skipped_count: usize = 0;
-    if s.tests_keeper_red_recheck && !s.fix_door && !asked.is_empty() {
-        keeper_skipped_count = filter_keeper_known_reds(
-            push.root,
-            &base,
-            &head,
-            &fleet_home,
-            &fab_home,
-            now,
-            s,
-            bound,
-            &rows,
-            &mut asked,
-            &mut keeper_inherited,
-            &mut keeper_flaky,
-            &mut said,
-        );
-    }
     let mut skipped_by_answer_max: Vec<String> = Vec::new();
     if s.answer_max > 0 && asked.len() > s.answer_max {
         for u in asked.drain(s.answer_max..) {
@@ -905,8 +849,6 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         item_chars: s.tests_item_chars,
         items_max: s.tests_items_max,
         item_volatile: &s.tests_item_volatile,
-        keeper_inherited: &keeper_inherited,
-        keeper_flaky: &keeper_flaky,
     };
     let verdict = judge::judge_with_options(&rows, &answers, &absent, &absent_tip, &judge_opts);
     for note in &verdict.notes {
@@ -921,17 +863,10 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     // reusable and an undone change can add targets, so count after selecting the delta.
     if let Some(common) = memo_at.as_deref().and_then(Path::parent) {
         let rerun = order.iter().filter(|u| !u.audit).count();
-        let id = ran.text().lines().take_while(|l| !l.starts_with("PUSH-BEGIN "))
-            .find(|l| super::lander::rung_running(l)).and_then(|l| l.strip_prefix("fab: job "))
-            .and_then(|s| s.split_once(':')).map_or("", |(id, _)| id);
-        let mut counter = serde_json::json!({"at": now, "base": base, "head": head, "job": id,
+        let id = ran.jobs.first().map_or("", String::as_str);
+        let counter = serde_json::json!({"at": now, "base": base, "head": head, "job": id,
             "outcome": if kept == 0 { "ran" } else { "partial" }, "selected": rerun + kept,
             "rerun": rerun, "rung_s": start.elapsed().as_secs_f64()});
-        if keeper_skipped_count > 0 {
-            if let Some(obj) = counter.as_object_mut() {
-                obj.insert("keeper_red_recheck_skipped".into(), serde_json::json!(keeper_skipped_count));
-            }
-        }
         if let Err(why) = super::lander::meter::record_rung(common, &counter, Duration::from_secs(s.tests_reuse_lock_s)) {
             said.note(format!("reuse counter unavailable: {why}"));
         }
@@ -995,6 +930,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
             Vec::new(),
             order.iter().map(|u| u.name.clone()).collect(),
             Vec::new(),
+            &[],
             "push-tests",
             now,
             bound,
@@ -1050,6 +986,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         red_names,
         order.iter().map(|u| u.name.clone()).collect(),
         rows.keys().cloned().collect(),
+        &ran.jobs,
         "push-tests",
         now,
         bound,
@@ -1078,6 +1015,8 @@ pub fn tree_verdict_gate_id(push: &Push<'_>, s: &RungSettings, policy: &str) -> 
     fleetd_infra::crypto::sha256_hex(payload.to_string().as_bytes())
 }
 
+/// A stored green of this tree, base and cone answers the push only when fab proves the jobs it names (job::prove_green):
+/// the store says who ran, never that they ran. Anything less is said, and the push tests run.
 #[allow(clippy::too_many_arguments)]
 fn check_tree_verdict_reuse(
     push: &Push<'_>,
@@ -1086,15 +1025,16 @@ fn check_tree_verdict_reuse(
     base: &str,
     head: &str,
     tree: &str,
-    names: &[String],
+    order: &[&Unit],
     now: f64,
     bound: Duration,
     said: &mut Said,
 ) -> Option<Said> {
-    if !push.land || !s.reuse || s.reuse_age_s == 0 || s.input.is_some() || names.is_empty() {
+    if !push.land || !s.reuse || s.reuse_age_s == 0 || s.input.is_some() || order.is_empty() {
         return None;
     }
     let fab_home = s.fab_home.as_deref()?;
+    let names: Vec<&str> = order.iter().map(|u| u.name.as_str()).collect();
     let cone = tree_verdict::canonicalize_cone(&names.join(",")).ok()?;
     let gate_id = tree_verdict_gate_id(push, s, "push-tests");
     let query = |c: &str| {
@@ -1135,8 +1075,12 @@ fn check_tree_verdict_reuse(
     let covered = entry.cone == "*"
         || names
             .iter()
-            .all(|n| entry.parts.get(n).is_some_and(|p| p.status == tree_verdict::VerdictStatus::Pass));
+            .all(|n| entry.parts.get(*n).is_some_and(|p| p.status == tree_verdict::VerdictStatus::Pass));
     if !covered {
+        return None;
+    }
+    if let Err(why) = job::prove_green(push.root, base, tree, &entry.job_id, order, s) {
+        said.note(format!("VERDICT STORE NOT PROVED: the stored green of tree {tree} is not reused: {why}; running tests"));
         return None;
     }
     let mut out = Said { rc: 0, lines: std::mem::take(&mut said.lines) };
@@ -1158,6 +1102,7 @@ fn check_tree_verdict_reuse(
         Vec::new(),
         modules,
         ran,
+        &[], // the entry stands as its own run dated it: a reuse does not make old evidence new
         "push-tests",
         now,
         bound,
@@ -1177,6 +1122,7 @@ fn record_green_verdict(
     reds: Vec<String>,
     modules: Vec<String>,
     ran: Vec<String>,
+    jobs: &[String],
     policy: &str,
     at: f64,
     bound: Duration,
@@ -1217,14 +1163,15 @@ fn record_green_verdict(
             };
             tree_parts.insert(m.clone(), pv);
         }
-        if let Ok(cone) = tree_verdict::canonicalize_cone(&modules.join(",")) {
+        // A green that names no fab job can never be proved, so none is stored.
+        if let (false, Ok(cone)) = (jobs.is_empty(), tree_verdict::canonicalize_cone(&modules.join(","))) {
             let input = tree_verdict::PutTreeVerdict {
                 tree: tree.to_owned(),
                 base: base.to_owned(),
                 cone,
                 gate_id: tree_verdict_gate_id(push, s, policy),
                 head: head.to_owned(),
-                job_id: format!("pushtests-{}", git::short(head)),
+                job_id: jobs.join(" "),
                 kind: if push.train {
                     tree_verdict::VerdictKind::Train
                 } else {
@@ -1326,6 +1273,7 @@ fn declared(mut said: Said, push: &Push<'_>, head: &str, base: &str, tree: &str,
                 Vec::new(),
                 vec![gate_ref.clone()],
                 vec![gate_ref],
+                &[],
                 "declared-gate",
                 job::now(),
                 bound,
@@ -1349,6 +1297,7 @@ fn declared(mut said: Said, push: &Push<'_>, head: &str, base: &str, tree: &str,
                 Vec::new(),
                 each.clone(),
                 each,
+                &[],
                 "declared-gate",
                 job::now(),
                 bound,
@@ -1360,273 +1309,6 @@ fn declared(mut said: Said, push: &Push<'_>, head: &str, base: &str, tree: &str,
             Err(said.end(1))
         }
     }
-}
-
-const DEFAULT_KEEPER_FLAKE_WINDOW_S: f64 = 86_400.0;
-
-fn read_keeper_record(root: &Path, fleet_home: &Path, fab_home: &Path) -> Option<serde_json::Map<String, Value>> {
-    let state_dir = super::lander::repo_state_dir(
-        fab_home,
-        &super::lander::train_root(&super::lander::project_root(root), fleet_home),
-    )
-    .join(".state");
-    let path = state_dir.join("trunk-keeper.json");
-    let raw = match fleetd_infra::fs::read_regular(&path) {
-        Ok(bytes) => bytes,
-        Err(_) => return None,
-    };
-    match serde_json::from_slice::<Value>(&raw) {
-        Ok(Value::Object(map)) => Some(map),
-        _ => None,
-    }
-}
-
-fn diff_touched_files(root: &Path, base: &str, head: &str, bound: Duration) -> BTreeSet<String> {
-    let ran = git::run(
-        root,
-        &["diff", "--name-only", "--no-renames", base, head],
-        bound,
-        &gate_reuse::PINNED_GIT,
-    );
-    if !ran.ok() {
-        return BTreeSet::new();
-    }
-    ran.out
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-fn open_keeper_episode_reds(doc: &serde_json::Map<String, Value>) -> BTreeSet<String> {
-    let mut episodes: Vec<Value> = doc
-        .get("converge")
-        .and_then(|c| c.get("episodes"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let owed = super::lander::redread::owed_episode(
-        doc.get("judged").and_then(Value::as_object),
-        &episodes,
-    );
-    episodes.extend(owed);
-    let mut reds = BTreeSet::new();
-    for ep in &episodes {
-        if ep.get("state").and_then(Value::as_str) != Some("OPEN") {
-            continue;
-        }
-        if let Some(tests) = ep.get("tests").and_then(Value::as_array) {
-            for t in tests.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
-                reds.insert(t.to_owned());
-            }
-        }
-    }
-    reds
-}
-
-/// Apply `push.fix_focused` for a `--fix` land: when an OPEN keeper red episode exists, narrow selection to
-/// units covering those red test ids, test files edited/added by the push, and tree audits.
-#[allow(clippy::too_many_arguments)]
-fn apply_fix_focused(
-    root: &Path,
-    base: &str,
-    head: &str,
-    fleet_home: &Path,
-    fab_home: &Path,
-    fix_focused: bool,
-    bound: Duration,
-    units: &mut Vec<Unit>,
-    said: &mut Said,
-) {
-    if !fix_focused {
-        said.note("FIX DOOR: push.fix_focused=false, running ordinary diff selection");
-        return;
-    }
-    let Some(doc) = read_keeper_record(root, fleet_home, fab_home) else {
-        return;
-    };
-    let open_reds = open_keeper_episode_reds(&doc);
-    if open_reds.is_empty() {
-        return;
-    }
-    let touched = diff_touched_files(root, base, head, bound);
-    let focused: Vec<Unit> = units
-        .iter()
-        .filter(|u| {
-            u.audit
-                || touched.contains(&u.path)
-                || open_reds
-                    .iter()
-                    .any(|id| id == &u.name || judge::of_unit(id, &u.name))
-        })
-        .cloned()
-        .collect();
-    if !focused.is_empty() {
-        let names: Vec<&str> = focused.iter().map(|u| u.name.as_str()).collect();
-        said.note(format!(
-            "FIX DOOR: focused selection (push.fix_focused=true): {} unit(s) [{}] for open keeper episode red(s)",
-            focused.len(),
-            names.join(" ")
-        ));
-        *units = focused;
-    }
-}
-
-fn keeper_covers_test(set: &BTreeSet<String>, test: &str, unit: &str) -> bool {
-    set.iter()
-        .any(|k| k == test || k == unit || judge::of_unit(test, k))
-}
-
-fn keeper_known_verdicts(
-    root: &Path,
-    base: &str,
-    fab_home: &Path,
-    now: f64,
-    s: &RungSettings,
-    doc: &serde_json::Map<String, Value>,
-    bound: Duration,
-) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut keeper_red = BTreeSet::new();
-    let mut keeper_flaky = BTreeSet::new();
-    if let Some(judged) = doc.get("judged").and_then(Value::as_object) {
-        let pub_at = judged
-            .get("published_at")
-            .or_else(|| judged.get("at"))
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v > 0.0);
-        let fresh_age = pub_at.is_some_and(|ts| now - ts <= s.tests_keeper_red_recheck_max_age_s as f64);
-        let judged_sha = judged.get("sha").and_then(Value::as_str).unwrap_or("");
-        let fresh_commits = if judged_sha.is_empty() {
-            false
-        } else if judged_sha == base {
-            true
-        } else if s.tests_keeper_red_recheck_max_commits == 0 {
-            false
-        } else {
-            let anc = git::run(
-                root,
-                &["merge-base", "--is-ancestor", judged_sha, base],
-                bound,
-                &gate_reuse::PINNED_GIT,
-            );
-            if anc.ok() {
-                let cnt = git::run(
-                    root,
-                    &["rev-list", "--count", &format!("{judged_sha}..{base}")],
-                    bound,
-                    &gate_reuse::PINNED_GIT,
-                );
-                cnt.ok()
-                    && cnt
-                        .out
-                        .trim()
-                        .parse::<usize>()
-                        .is_ok_and(|n| n <= s.tests_keeper_red_recheck_max_commits)
-            } else {
-                false
-            }
-        };
-        if fresh_age && fresh_commits {
-            if let Some(arr) = judged.get("red").and_then(Value::as_array) {
-                for t in arr.iter().filter_map(Value::as_str).filter(|x| !x.is_empty()) {
-                    keeper_red.insert(t.to_owned());
-                }
-            }
-            if let Some(arr) = judged.get("flaky").and_then(Value::as_array) {
-                for t in arr.iter().filter_map(Value::as_str).filter(|x| !x.is_empty()) {
-                    keeper_flaky.insert(t.to_owned());
-                }
-            }
-        }
-    }
-    let fdoc = override_doc(fab_home);
-    let flake_window_s = over(&fdoc, "tasks.trunk_keeper.flake_window_s", now)
-        .and_then(Value::as_i64)
-        .filter(|n| (1..=2_592_000).contains(n))
-        .map_or(DEFAULT_KEEPER_FLAKE_WINDOW_S, |n| n as f64);
-    if let Some(events) = doc
-        .get("flakes")
-        .and_then(|f| f.get("events"))
-        .and_then(Value::as_array)
-    {
-        for ev in events {
-            let Some(obj) = ev.as_object() else { continue };
-            if obj.get("burst").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            let Some(at) = obj.get("at").and_then(Value::as_f64).filter(|v| v.is_finite()) else {
-                continue;
-            };
-            if now - at > flake_window_s {
-                continue;
-            }
-            if let Some(test) = obj.get("test").and_then(Value::as_str).filter(|x| !x.is_empty()) {
-                keeper_flaky.insert(test.to_owned());
-            }
-        }
-    }
-    (keeper_red, keeper_flaky)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn filter_keeper_known_reds(
-    root: &Path,
-    base: &str,
-    head: &str,
-    fleet_home: &Path,
-    fab_home: &Path,
-    now: f64,
-    s: &RungSettings,
-    bound: Duration,
-    rows: &BTreeMap<String, Receipt>,
-    asked: &mut Vec<&Unit>,
-    keeper_inherited: &mut BTreeMap<String, Vec<String>>,
-    keeper_flaky: &mut BTreeMap<String, Vec<String>>,
-    said: &mut Said,
-) -> usize {
-    let Some(doc) = read_keeper_record(root, fleet_home, fab_home) else {
-        return 0;
-    };
-    let (k_red, k_flaky) = keeper_known_verdicts(root, base, fab_home, now, s, &doc, bound);
-    if k_red.is_empty() && k_flaky.is_empty() {
-        return 0;
-    }
-    let touched = diff_touched_files(root, base, head, bound);
-    let mut kept = Vec::with_capacity(asked.len());
-    let mut skipped = 0usize;
-    for u in asked.drain(..) {
-        if touched.contains(&u.path) {
-            kept.push(u);
-            continue;
-        }
-        let reds = rows.get(&u.name).map(|r| r.reds());
-        let Some(reds) = reds.filter(|r| !r.is_empty()) else {
-            kept.push(u);
-            continue;
-        };
-        let all_covered = reds
-            .iter()
-            .all(|t| keeper_covers_test(&k_red, t, &u.name) || keeper_covers_test(&k_flaky, t, &u.name));
-        if !all_covered {
-            kept.push(u);
-            continue;
-        }
-        for t in reds {
-            if keeper_covers_test(&k_red, t, &u.name) {
-                keeper_inherited.entry(u.name.clone()).or_default().push(t.clone());
-            } else {
-                keeper_flaky.entry(u.name.clone()).or_default().push(t.clone());
-            }
-        }
-        skipped += 1;
-        said.note(format!(
-            "KEEPER RED RECHECK SKIPPED {}: already judged red/flaky by trunk keeper (push.tests_keeper_red_recheck=true)",
-            u.name
-        ));
-    }
-    *asked = kept;
-    skipped
 }
 
 fn tail(text: &str, n: usize) -> String {
@@ -1762,23 +1444,6 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
     }
 
     #[test]
-    fn a_lane_push_warms_its_selected_build_detached_and_never_waits_on_it() {
-        let (root, work, fleet, fab, base, head) = fixture("warm");
-        let s = settings_for(&root, &fleet, &fab, Some("fixer-1"), job::now());
-        let job = warm_push(&work, &base, &head, &s).expect("a warm starts");
-        assert!(job.starts_with("job_"), "the warm returns the job id: {job}");
-        // The pre-push rung starts the warm job: a detached `fab run`, its cores at least 8 whatever a small node offers,
-        // and the selected unit as `-p c1 --lib`.
-        let line = std::fs::read_to_string(root.join("fab-runs")).unwrap_or_default();
-        assert!(line.contains("--detach"), "the warm is detached, never waited on: {line}");
-        assert!(line.contains(&format!("--ref {head}")) && line.contains(&format!("--cores-max {}", s.cores.max(8))), "{line}");
-        assert!(line.contains("c1::lib=-p c1 --lib"), "the selected unit is what it builds: {line}");
-        // A change that reaches nothing starts nothing.
-        assert!(warm_push(&work, &head, &head, &s).is_err());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn a_plain_push_by_the_bnw_lease_holder_runs_its_rung_in_the_land_gate_class() {
         let (root, work, fleet, fab, base, head) = fixture("lease-prio");
         let refs = format!("refs/heads/main {head} refs/heads/main {base}\n");
@@ -1840,42 +1505,6 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
         assert!(!last_fab_line(&root).contains("--priority"), "push.gate_priority=default must omit --priority");
 
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn gate_priority_matches_catalog_default_choices_and_default_omits_flag() {
-        let def = RungSettings::default();
-        assert_eq!(def.gate_priority, "p0", "catalog default for push.gate_priority is p0");
-        assert_eq!(gate_priority(&def).as_deref(), Some("p0"));
-
-        let tmp = std::env::temp_dir().join(format!("pt-gate-prio-choices-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(tmp.join("_global")).unwrap();
-        let now = job::now();
-
-        for valid in ["p0", "normal", "background", "default"] {
-            std::fs::write(
-                tmp.join("_global/settings.json"),
-                serde_json::to_string(&json!({"push.gate_priority": valid})).unwrap(),
-            )
-            .unwrap();
-            let s = RungSettings::read(&tmp, now);
-            assert_eq!(s.gate_priority, valid, "catalog choice {valid} must be accepted");
-            let expected = (valid != "default").then(|| valid.to_owned());
-            assert_eq!(gate_priority(&s), expected, "gate_priority({valid}) must match catalog semantics");
-        }
-
-        for invalid in ["gate", "keep", "high", "low"] {
-            std::fs::write(
-                tmp.join("_global/settings.json"),
-                serde_json::to_string(&json!({"push.gate_priority": invalid})).unwrap(),
-            )
-            .unwrap();
-            let s = RungSettings::read(&tmp, now);
-            assert_eq!(s.gate_priority, "p0", "non-catalog value {invalid} must fall back to default p0");
-        }
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -22,14 +22,6 @@ pub(crate) struct RemappedLineWire {
     pub(crate) status: &'static str,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RemappedSpanWire {
-    pub(crate) line_start: u32,
-    pub(crate) line_end: u32,
-    pub(crate) delta: i32,
-    pub(crate) status: &'static str,
-}
-
 fn hunk_header() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").expect("valid hunk regex"))
@@ -81,46 +73,6 @@ pub(crate) fn remap_line_through_hunks(line: u32, hunks: &[DiffHunkWire]) -> Rem
         }
     }
     make(orig + delta, if delta == 0 { "exact" } else { "shifted" })
-}
-
-#[allow(dead_code)]
-pub(crate) fn remap_span_through_hunks(start: u32, end: u32, hunks: &[DiffHunkWire]) -> RemappedSpanWire {
-    let first = remap_line_through_hunks(start, hunks);
-    let mut line_start = i64::from(first.line);
-    let mut line_end = i64::from(remap_line_through_hunks(end, hunks).line);
-    let mut status = first.status;
-    let (s64, e64) = (i64::from(start), i64::from(end));
-    for h in hunks {
-        let (old_start, old_lines) = (i64::from(h.old_start), i64::from(h.old_lines));
-        let (new_start, new_lines) = (i64::from(h.new_start), i64::from(h.new_lines));
-        if old_start > e64 {
-            break;
-        }
-        if old_lines == 0 {
-            if new_lines > 0 && s64 <= old_start && old_start < e64 {
-                status = "modified";
-            }
-            continue;
-        }
-        let old_end = (old_start + old_lines - 1).min(i64::from(u32::MAX));
-        if old_end < s64 {
-            continue;
-        }
-        if new_lines == 0 && old_start <= s64 {
-            if old_end >= e64 {
-                let ls = line_start.clamp(1, i64::from(u32::MAX)) as u32;
-                return RemappedSpanWire { line_start: ls, line_end: ls, delta: first.delta, status: "deleted" };
-            }
-            line_start = (new_start + 1).min(i64::from(u32::MAX));
-        }
-        if s64 < e64 && new_lines > 0 && e64 == old_end {
-            line_end = (new_start + new_lines - 1).min(i64::from(u32::MAX));
-        }
-        status = "modified";
-    }
-    let ls = line_start.clamp(1, i64::from(u32::MAX)) as u32;
-    let le = line_end.max(line_start).clamp(1, i64::from(u32::MAX)) as u32;
-    RemappedSpanWire { line_start: ls, line_end: le, delta: line_delta(i64::from(ls), s64), status }
 }
 
 #[cfg(test)]

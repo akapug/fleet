@@ -236,9 +236,12 @@ impl Identities {
         let under = Some((store.changes(), policy_gen));
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         // A copy is reread when what it is keyed on moved, or when it did not read and its retry is due (fail closed
-        // until then: an unread copy proves no one).
+        // until then: an unread copy proves no one). `read_unless_handing` checks handover atomically under the store
+        // gate so a refresh racing `hand_over_within` never parks while holding `self.held`.
         if held.under != under || (!held.read && held.at.elapsed() >= UNREAD_RETRY) {
-            *held = Arc::new(read(store, under, &deny));
+            if let Some(fresh) = read_unless_handing(store, under, &deny) {
+                *held = Arc::new(fresh);
+            }
         }
         Arc::clone(&held)
     }
@@ -296,8 +299,38 @@ impl Identities {
         self.store.as_deref().is_none_or(|store| store.retire_within(within))
     }
 
+    /// Let the store go for a next front while this one serves on ([`Shared::hand_over_within`]).
+    /// A call that needs it meanwhile waits up to `call_wait`.
+    pub(crate) fn hand_store_over(&self, within: Duration, call_wait: Duration) -> bool {
+        self.store.as_deref().is_none_or(|store| {
+            store.set_handing_wait(call_wait);
+            store.hand_over_within(within)
+        })
+    }
+
+    /// Whether the store is still let go for a next front that did not come ([`Shared::is_handing`]).
+    pub(crate) fn store_is_handing(&self) -> bool {
+        self.store.as_deref().is_some_and(Shared::is_handing)
+    }
+
+    /// Whether another front serves in this one's place ([`Shared::is_replaced`]).
+    pub(crate) fn store_is_replaced(&self) -> bool {
+        self.store.as_deref().is_some_and(Shared::is_replaced)
+    }
+
+    /// The next front took the socket ([`Shared::handed_over`]).
+    pub(crate) fn store_handed_over(&self) {
+        if let Some(store) = self.store.as_deref() { store.handed_over(); }
+    }
+
+    /// The next front did not come ([`Shared::take_back`]).
+    pub(crate) fn take_store_back(&self) -> Result<(), String> {
+        self.store.as_deref().map_or(Ok(()), |store| store.take_back().map_err(|e| e.text()))
+    }
+
     pub fn check_parked(&self, id: &Identity) -> ParkedAuth {
-        if let Some(store) = self.store.as_deref().filter(|s| s.is_retired()) {
+        // While a handover is open this front still serves and nobody else writes the store: its own copy stands.
+        if let Some(store) = self.store.as_deref().filter(|s| s.is_replaced()) {
             let Some(session_id) = id.session_id.as_deref() else {
                 return ParkedAuth::Revoked;
             };
@@ -391,7 +424,7 @@ impl Identities {
         if !ed25519_verify(&public, &proof_message(domain_id, challenge, key), &sig) {
             return None;
         }
-        if self.store.as_deref().is_some_and(Shared::is_retired) && !self.is_live(&identity) {
+        if self.store.as_deref().is_some_and(Shared::is_replaced) && !self.is_live(&identity) {
             return None;
         }
         Some(identity)
@@ -476,10 +509,13 @@ pub fn seed_from_legacy(state_root: &Path, store: &Shared, home: Option<&Path>) 
     }
 }
 
-/// One read of the store under `under`'s deny policy, as the front's rows.
-fn read(store: &Shared, under: Option<(u64, u64)>, deny: &Deny) -> Snapshot {
-    match store.read(|s| Ok(seats::identities_from_store(s, deny))) {
-        Ok(Ok(map)) => {
+/// One read of the store under `under`'s deny policy, as the front's rows, returning `None`
+/// immediately when a store-first handover is open so `Identities::current` never parks under
+/// `self.held` waiting on the handover outcome.
+fn read_unless_handing(store: &Shared, under: Option<(u64, u64)>, deny: &Deny) -> Option<Snapshot> {
+    match store.try_read_unless_handing(|s| Ok(seats::identities_from_store(s, deny))) {
+        Ok(None) => None,
+        Ok(Some(Ok(map))) => {
             let by_key: HashMap<String, Arc<Identity>> = map
                 .into_iter()
                 .filter_map(|(key, row)| {
@@ -487,15 +523,15 @@ fn read(store: &Shared, under: Option<(u64, u64)>, deny: &Deny) -> Snapshot {
                     Some((key, Arc::new(identity)))
                 })
                 .collect();
-            Snapshot::from_by_key(under, by_key)
+            Some(Snapshot::from_by_key(under, by_key))
         }
-        Ok(Err(e)) => {
+        Ok(Some(Err(e))) => {
             eprintln!("fleetd: identity store: {e}; no caller is proved until it reads");
-            Snapshot::empty(under)
+            Some(Snapshot::empty(under))
         }
         Err(e) => {
             eprintln!("fleetd: identity store: {}; no caller is proved until it reads", e.text());
-            Snapshot::empty(under)
+            Some(Snapshot::empty(under))
         }
     }
 }
@@ -928,6 +964,43 @@ mod tests {
 
         drop(ids);
         drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn current_snapshot_does_not_block_during_store_handover_when_key_moved() {
+        let dir = std::env::temp_dir().join(format!("g5authhandover{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let settings_file = dir.join(crate::settings::SETTINGS_FILE);
+        std::fs::write(&settings_file, br#"{"seats.denied_capabilities": []}"#).unwrap();
+
+        let key = hex_encode(&ed25519_public_key(&[71u8; 32]));
+        let ids_path = dir.join("ids.json");
+        let doc = json!({"generation": 1, "keys": [{
+            "public_key_hex": key, "principal_id": "p-h", "project_id": "proj",
+            "session_id": "s-h", "seat_id": "seat-h", "incarnation_id": "i-h",
+            "team_id": "team", "name": "handover-seat", "capabilities": ["events.append"]
+        }]});
+        std::fs::write(&ids_path, fleetd_infra::json::encode(&doc).unwrap()).unwrap();
+
+        let store = shared::at(&dir).unwrap();
+        let ids = Identities::open(Arc::clone(&store), ids_path, &dir);
+        assert!(ids.by_key(&key).is_some(), "initial snapshot reads");
+
+        // Move both the store change counter and deny policy, then open a handover so `held.under != under`.
+        store.write(|_| Ok(())).unwrap();
+        std::fs::write(&settings_file, br#"{"seats.denied_capabilities": ["events.append"]}"#).unwrap();
+        assert!(store.hand_over_within(Duration::from_secs(1)));
+
+        // Lookup must keep serving the existing snapshot immediately instead of parking in `admit()`.
+        assert!(ids.by_key(&key).is_some(), "snapshot stands during handover without blocking");
+        store.take_back().unwrap();
+        let refreshed = ids.by_key(&key).expect("snapshot refreshes once store is back");
+        assert!(refreshed.capabilities.is_empty(), "new deny policy applies after take_back");
+
+        drop(ids);
+        store.close();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -50,15 +50,6 @@ impl ShadowTap {
     pub fn recorded(&self) -> Vec<ShadowWrite> { self.writes.lock().map(|g| g.clone()).unwrap_or_default() }
 }
 
-/// One ack answer on a row (`ack.py row_answers`, consumed by landmeter).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RowAnswer {
-    pub row: String,
-    pub state: Option<String>,
-    pub task: Option<String>,
-    pub ts: Option<String>,
-}
-
 /// Result of settling an addressed row when an agent adds a reaction (`chat.react`).
 pub(crate) struct ReactAck {
     pub acked: bool,
@@ -147,10 +138,7 @@ fn shape_ok(field: &str, v: &str) -> bool {
     match field {
         "reply" => hexrun(v, 6, 12),
         "sha" => hexrun(v, 7, 40),
-        _ => {
-            let n = v.strip_prefix("task/").unwrap_or(v);
-            (1..=9).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
-        }
+        _ => fleetd_infra::taskid::row_id(v).is_some(),
     }
 }
 
@@ -176,7 +164,7 @@ fn evidence_flags(args: &[String]) -> Result<(Vec<String>, EvidencePairs), Strin
                 }
             };
             if ev_get(&got, field).is_some() { return Err(format!("{flag} given twice")); }
-            let v = if *field == "reply" { value.trim().to_string() } else { value.trim().to_lowercase() };
+            let v = if *field == "sha" { value.trim().to_lowercase() } else { value.trim().to_string() };
             got.push((field.to_string(), v));
         } else {
             rest.push(word.clone());
@@ -186,10 +174,15 @@ fn evidence_flags(args: &[String]) -> Result<(Vec<String>, EvidencePairs), Strin
     Ok((rest, got))
 }
 
+/// The row a task evidence names, as the ledger writes its id: `task/12` for `12`, a project's own `avo/16` as it stands.
+fn task_named(v: &str) -> String {
+    fleetd_infra::taskid::row_id(v).unwrap_or_else(|| format!("task/{}", v.rsplit('/').next().unwrap_or(v)))
+}
+
 pub fn evidence_words(ev: &[(String, String)]) -> String {
     EVIDENCE.iter().filter_map(|(_, field)| {
         let v = ev_get(ev, field).filter(|v| !v.is_empty())?;
-        Some(if *field == "task" { format!("task/{}", v.rsplit('/').next().unwrap_or(v)) } else { format!("{field} {v}") })
+        Some(if *field == "task" { task_named(v) } else { format!("{field} {v}") })
     }).collect::<Vec<_>>().join(", ")
 }
 
@@ -365,6 +358,95 @@ fn render_relay_directive(
     }
 }
 
+/// One state transition on an ask (a chat `[ACT]` ask, an `owner-asks.jsonl` row, or an
+/// `owner-ask`-labelled task/goal) delivered to the asking seat via the `ask-close` machine sender.
+#[derive(Debug, Clone, Copy)]
+pub struct AskStateChange<'a> {
+    pub ask_id: &'a str,
+    pub asker: &'a str,
+    pub from_state: &'a str,
+    pub to_state: &'a str,
+    pub by: &'a str,
+    pub reason: &'a str,
+    /// Optional idempotency disambiguator; defaults to `reason` when `None`.
+    pub key_detail: Option<&'a str>,
+}
+
+/// Post one keyed, signed `ask-close` DM notice telling `change.asker` that `change.ask_id` moved
+/// `from_state -> to_state`. Idempotent on `(ask_id, from_state, to_state, by, detail)`: repeat
+/// calls or ticks write nothing and return `Ok(false)`. Leaves out `"closes"` so chat `[ACT]`
+/// close consumers (`pending`, `books`, `resident::asks`) never misread non-close transitions.
+pub fn tell_ask_state(
+    store: &ChatStore,
+    change: &AskStateChange<'_>,
+    wake: Option<&WakePlane>,
+) -> Result<bool, String> {
+    let Some(asker_cf) = canonical(change.asker).filter(|s| s != "cli") else {
+        return Ok(false);
+    };
+    let reason = change.reason.trim();
+    let actor = seat_label(if change.by.trim().is_empty() { "fleet" } else { change.by.trim() });
+    let text = if reason.is_empty() {
+        format!("ask {} moved {} -> {} (by {actor})", change.ask_id, change.from_state, change.to_state)
+    } else {
+        format!(
+            "ask {} moved {} -> {} (by {actor}): {}",
+            change.ask_id,
+            change.from_state,
+            change.to_state,
+            clip(&launder(reason), 240)
+        )
+    };
+    let detail = change.key_detail.unwrap_or(reason).trim();
+    let key = format!(
+        "state:{}:{}:{}:{}:{detail}",
+        change.ask_id,
+        change.from_state,
+        change.to_state,
+        change.by.trim().to_lowercase(),
+    );
+    let target_room = dm_room(&asker_cf);
+    let (resolved, inserted) = (|| -> crate::error::Result<(String, bool)> {
+        let (seed, resolved, ts) = (
+            crate::machinekey::ensure(&store.global_dir)?,
+            store.resolve_dm_target(&target_room)?,
+            now_ts(),
+        );
+        let mut row = ChatRow::new(&ts, ASK_CLOSE, &text);
+        row.id = Some(post::keyed_id(ASK_CLOSE, &key));
+        row.origin = Some("fleetd".into());
+        row.to = Some(vec![asker_cf.clone()]);
+        row.extra.insert("dm".into(), json!(asker_cf));
+        row.extra.insert(
+            "ask_state".into(),
+            json!({
+                "ask": change.ask_id,
+                "from": change.from_state,
+                "to": change.to_state,
+                "by": change.by,
+                "reason": reason,
+            }),
+        );
+        sign_row(&mut row, &seed)?;
+        let _lock = store.room_lock(&resolved)?;
+        let missing = match row.id.as_deref() {
+            Some(id) => !crate::span_index::has_row_id_fast(store, &resolved, id)?,
+            None => true,
+        };
+        if missing {
+            store.append_row_locked(&resolved, &mut row, true)?;
+        }
+        Ok((resolved, missing))
+    })()
+    .map_err(|e| e.to_string())?;
+    if inserted {
+        if let Some(plane) = wake {
+            plane.notify_room(&resolved);
+        }
+    }
+    Ok(inserted)
+}
+
 /// `ack.py _tell_asker`: post one keyed, signed `ask-close` machine row telling the asker their ask was closed with `words`.
 fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, words: &str, wake: Option<&WakePlane>) -> Option<String> {
     let (aid, asker) = (row_id(ask), rstr_or(ask, "from", ""));
@@ -406,37 +488,6 @@ fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, words: &str,
             short_id(&aid), launder(asker), launder(&exc.to_string())
         )),
     }
-}
-
-/// `ack.py row_answers`: every ack `seat` recorded on any of `ids`, in `room` and in `seat`'s DM
-/// lane, in record order -> `(answers, fault)`. Consumed by landmeter to check breach answers.
-pub fn row_answers(store: &ChatStore, ids: &[String], seat: &str, room: Option<&str>) -> (Vec<RowAnswer>, Option<String>) {
-    let want: BTreeSet<&str> = ids.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
-    if want.is_empty() { return (Vec::new(), None); }
-    let aliases = roster::seat_all_aliases(store, seat, crate::readop::now_epoch());
-    let mut lanes: Vec<String> = room.filter(|r| !r.is_empty()).map(str::to_string).into_iter().collect();
-    for alias in &aliases {
-        if let Ok(dm_target) = store.resolve_dm_target(&dm_room(alias)) {
-            if !lanes.contains(&dm_target) { lanes.push(dm_target); }
-        }
-    }
-    let (mut out, mut faults) = (Vec::new(), Vec::new());
-    for lane in lanes {
-        let (acts, fault) = ack_acts_shared(store, &lane);
-        if let Some(f) = fault { faults.push(format!("{lane}: {f}")); }
-        for a in acts.iter().filter(|a| {
-            let from = rstr_or(a, "from", "");
-            aliases.iter().any(|n| recipient_matches(n, from))
-        }) {
-            let task = a.get("evidence").and_then(Value::as_object).and_then(|e| rstr(e, "task"))
-                .filter(|t| !t.is_empty()).map(|t| format!("task/{}", t.rsplit('/').next().unwrap_or(t)));
-            let (state, ts) = (rstr(a, "ackstate").map(str::to_string), rstr(a, "ts").map(str::to_string));
-            for rid in ack_ids(a).into_iter().filter(|rid| want.contains(rid.as_str())) {
-                out.push(RowAnswer { row: rid, state: state.clone(), task: task.clone(), ts: ts.clone() });
-            }
-        }
-    }
-    (out, (!faults.is_empty()).then(|| faults.join("; ")))
 }
 
 fn record_with_shadow(store: &ChatStore, room: &str, act: &Act<'_>, shadow: Option<&ShadowTap>) -> std::io::Result<()> {
@@ -505,7 +556,7 @@ impl Acker<'_> {
                 let what = match field {
                     "reply" => "a row id (hex, as fleet chat read prints it)",
                     "sha" => "a commit sha (7-40 hex)",
-                    _ => "a task id (N or task/N)",
+                    _ => "a task id (N, task/N or a project's own, as avo/N)",
                 };
                 return Err(format!("{flag} {} is not {what}", py_repr(&json!(v))));
             }
@@ -608,8 +659,10 @@ impl Acker<'_> {
             let Some(m) = self.row_of(&rid, &room) else {
                 return Err(format!("no message matches id {} (fleet chat read)", py_repr(&json!(rid))));
             };
+            let my_lane = room.starts_with(DM_PREFIX)
+                && crate::readop::dm_lane_allowed_for(self.store, &my_lanes, &room);
             if room.starts_with(DM_PREFIX)
-                && !crate::readop::dm_lane_allowed_for(self.store, &my_lanes, &room)
+                && !my_lane
                 && !crate::readop::is_dm_sender(&aliases, &m)
                 && !crate::readop::is_dm_recipient(&aliases, &m)
             {
@@ -623,12 +676,17 @@ impl Acker<'_> {
                 continue;
             }
             if recips.is_empty() {
-                if rfailed {
-                    return Err(format!("cannot prove {} is addressed to no one — the roster could not be read, and a mention of you would hide there; repair that and retry", short_id(&rid)));
+                let lane_owned = my_lane
+                    && !truthy(m.get("dm"))
+                    && !(truthy(m.get("ack")) || truthy(m.get("react")) || truthy(m.get("ambient")));
+                if !lane_owned {
+                    if rfailed {
+                        return Err(format!("cannot prove {} is addressed to no one — the roster could not be read, and a mention of you would hide there; repair that and retry", short_id(&rid)));
+                    }
+                    let from = rstr_or(&m, "from", "?");
+                    push_skip(&mut skipped, rid, "unaddressed", seat_label(if from.is_empty() { "?" } else { from }), false);
+                    continue;
                 }
-                let from = rstr_or(&m, "from", "?");
-                push_skip(&mut skipped, rid, "unaddressed", seat_label(if from.is_empty() { "?" } else { from }), false);
-                continue;
             }
             match rooms.iter_mut().find(|(r, _)| *r == room) {
                 Some((_, rows)) => if !rows.iter().any(|x| x.get("id") == m.get("id")) { rows.push(m); },
@@ -657,11 +715,13 @@ impl Acker<'_> {
             if !n.is_empty() && !asked.contains(&n) { asked.push(n); }
         }
         let needs = self.settings.flag("chat.ack_done_needs_evidence");
-        let asks: Vec<(String, Row)> = if state == "done" {
+        let act_asks: Vec<(String, Row)> = if matches!(state, "done" | "blocked") {
             rooms.iter().flat_map(|(room, rows)| rows.iter().map(move |m| (room.clone(), m.clone())))
                 .filter(|(_, m)| needs && address::declared_act(rstr_or(m, "text", "")) && !is_machine(rstr_or(m, "from", "")) && is_ask(m, &asked))
                 .collect()
         } else { Vec::new() };
+        let asks: Vec<(String, Row)> = if state == "done" { act_asks.clone() } else { Vec::new() };
+        let blocked_asks: Vec<(String, Row)> = if state == "blocked" { act_asks } else { Vec::new() };
         if !asks.is_empty() && evidence.is_empty() {
             let aid = row_id(&asks[0].1);
             return Err(format!(
@@ -715,6 +775,27 @@ impl Acker<'_> {
                     let aid = row_id(m);
                     if *ask_room == room && (fresh.contains(&aid) || already.contains(&aid)) {
                         if let Some(warn) = tell_asker(self.store, seat, &room, m, &words, wake) { told.push(warn); }
+                    }
+                }
+                for (ask_room, m) in &blocked_asks {
+                    let aid = row_id(m);
+                    if *ask_room == room && (fresh.contains(&aid) || already.contains(&aid)) {
+                        let asker = rstr_or(m, "from", "");
+                        let change = AskStateChange {
+                            ask_id: &aid,
+                            asker,
+                            from_state: "open",
+                            to_state: "blocked",
+                            by: seat,
+                            reason: note.as_deref().unwrap_or(""),
+                            key_detail: None,
+                        };
+                        if let Err(exc) = tell_ask_state(self.store, &change, wake) {
+                            told.push(format!(
+                                "fleet chat: the ack of {} is recorded, but @{} was not told (ChatError: {}); tell them yourself",
+                                short_id(&aid), launder(asker), launder(&exc)
+                            ));
+                        }
                     }
                 }
             }

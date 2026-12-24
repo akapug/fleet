@@ -73,6 +73,9 @@ pub fn write(cfg: &FabConfig, key: &str, value: &Value, who: &str, why: &str, li
             return Err(FabError::bad_request(format!("{key} is set in fabd's --settings file {}, which a start reads over fabd.json: change it there", overlay.display())));
         }
     }
+    if crate::site_settings::takes(key) && crate::site_settings::read(cfg).is_ok_and(|held| held.contains_key(key)) {
+        return Err(FabError::bad_request(format!("{key} is set in the fab settings, which fabd reads over fabd.json: `fab settings set {key} ...` changes it there, `fab settings revert {key}` hands it back")));
+    }
     let file = path(cfg);
     let Read { raw, mut doc, mode } = read_doc(&file).map_err(io)?;
     let old = held(&doc, key);

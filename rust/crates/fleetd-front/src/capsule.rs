@@ -1,7 +1,7 @@
 //! `fleet capsule <session-id-prefix>` (duty 1): the session's era on HEAD before its last activity, as local time, and the commands to stand it up; prints commands, writes nothing.
 
-use crate::sessioncat::{self, Res};
 use fleetd_infra::duty::CliAnswer;
+use fleetd_seats::sessions_catalog::{self as sessioncat, Res};
 use fleetd_seats::pytext::{clip, py_str};
 use serde_json::Value;
 use std::path::Path;
@@ -100,11 +100,6 @@ pub fn serve(global: &Path, state_root: &Path, args: &[String]) -> CliAnswer {
     lines.push(format!("  resume in place (safest):   fleet sessions resume {short}"));
     lines.push("  resume inside the era:      not served in fleet 0.1 (`fleet rehome` is retired); resume in place above, or run claude --resume from the materialized folder by hand".to_string());
     CliAnswer::out(0, lines)
-}
-
-/// Whether `fleet capsule` writes: it never does (it prints commands).
-pub fn writes(_args: &[&str]) -> bool {
-    false
 }
 
 #[cfg(test)]

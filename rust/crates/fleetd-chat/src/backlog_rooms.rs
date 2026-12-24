@@ -24,13 +24,58 @@ thread_local! {
 }
 
 /// Cap on bytes held in `ChatRooms`' persistent bounded LRU room-window cache (registered in `Beacons::heap_census`).
-const ROOM_WINDOW_CACHE_MAX_BYTES: usize = 16 << 20;
+const ROOM_WINDOW_CACHE_MAX_BYTES: usize = 96 << 20;
 /// Cap on distinct room entries held in `ChatRooms`' persistent bounded LRU room-window cache.
 const ROOM_WINDOW_CACHE_MAX_ROOMS: usize = 256;
 /// Like delivery::probe_tail_matches, sample the head and span base as well as
 /// the tail. Room writers append or replace; probes do not prove arbitrary interior edits.
 const TAIL_VERIFY_BYTES: u64 = 4096;
 type Entry = (Option<Row>, u64, u64);
+
+/// Retain only the fields `fleetd-seats::backlog`, `deliverable`, `needs_act`, `delivery::acks_of`,
+/// and `delivery::row_key` read, stripping `ksig`, `rtext`, and other unreferenced metadata (~45%
+/// heap reduction) while leaving id-less rows intact for `row_key`'s canonical-JSON fallback.
+fn slim_backlog_row(row: &mut Row) {
+    if row.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
+        return;
+    }
+    row.retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "id" | "ts"
+                | "from"
+                | "text"
+                | "dm"
+                | "routed_to"
+                | "ack"
+                | "acks"
+                | "ackstate"
+                | "session"
+                | "restored"
+                | "ambient"
+                | "rapid"
+                | "react"
+                | "un"
+                | "tfrom"
+                | "rfrom"
+                | "meld_marker"
+                | "addressees"
+                | "origin"
+                | "foreign"
+                | "redacted"
+                | crate::tags::FIELD
+        )
+    });
+    if let Some(Value::Array(addrs)) = row.get_mut("addressees") {
+        for item in addrs {
+            if let Some(obj) = item.as_object_mut() {
+                obj.retain(|k, _| {
+                    matches!(k.as_str(), "routed_from" | "error" | "membership" | "canonical" | "raw")
+                });
+            }
+        }
+    }
+}
 
 struct CachedSpan {
     base: u64,
@@ -280,7 +325,13 @@ impl ChatRooms {
         #[cfg(test)]
         PASS_WINDOW_DISK_READS.with(|c| c.set(c.get() + 1));
         let cur = Value::Object(cursor::state(at.dev, at.ino, pos, None, None, false, 0, cursor::Anchor::Start));
-        delivery::window(&self.store, room, &cur, Some(cap as usize)).ok()?
+        let mut win = delivery::window(&self.store, room, &cur, Some(cap as usize)).ok()??;
+        for (row, _, _) in &mut win.entries {
+            if let Some(r) = row.as_mut() {
+                slim_backlog_row(r);
+            }
+        }
+        Some(win)
     }
 }
 
@@ -670,6 +721,107 @@ mod tests {
         assert_eq!(ids, BTreeSet::from(["r1".to_owned()]), "only seat-a non-withdrawn acks for s1: {ids:?}");
         let (ids2, _) = rooms.recorded("main", "seat-a", "sess-beta-2222").unwrap();
         assert_eq!(ids2, BTreeSet::from(["r3".to_owned()]), "only seat-a acks for s2: {ids2:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn slim_cached_spans_hold_multiple_signed_rooms_without_lru_thrashing_and_preserve_parity() {
+        let (dir, rooms) = temp("slim-thrash");
+        let ksig = json!({
+            "v": 1,
+            "alg": "ed25519",
+            "pk": "a".repeat(64),
+            "sig": "b".repeat(128),
+            "key_id": "key-0123456789abcdef",
+            "shown_answers": ["000011112222", "333344445555"]
+        });
+        let rtext = "quoted parent body ".repeat(16);
+        let pad_text = "status update payload ".repeat(8);
+        // 4 signed rooms x ~1.4 MiB on disk (~24 MiB unslimmed heap total > old 16 MiB cap -> thrashes on pass 2).
+        let names = ["room-0", "room-1", "room-2", "room-3"];
+        for (ri, rname) in names.iter().enumerate() {
+            let mut body = String::new();
+            for i in 0..1400 {
+                let row = json!({
+                    "id": format!("r{ri}-{i:04}"),
+                    "ts": "2026-12-24T00:00:00Z",
+                    "from": "seat-b",
+                    "text": format!("@seat-a [MELD 1] {pad_text} #{i}"),
+                    "ksig": &ksig,
+                    "rtext": &rtext,
+                    "rts": "2026-12-23T23:59:00Z",
+                    "reply_to": "parent-0000",
+                    "owner_words": ["ignored-meta"],
+                    "addressees": [{
+                        "raw": "seat-a",
+                        "canonical": "seat-a",
+                        "membership": "JOINED",
+                        "routed_from": "seat-a",
+                        "program": "claude",
+                        "seat_id": "sid-unused-0123456789"
+                    }]
+                });
+                body.push_str(&row.to_string());
+                body.push('\n');
+            }
+            // Include an id-less row to prove row_key canonical-hash fallback keeps full row intact.
+            body.push_str(&json!({"from": "seat-b", "text": "no id row", "extra": 42}).to_string());
+            body.push('\n');
+            std::fs::write(rooms.store.room_path(rname), body).unwrap();
+        }
+        let stats: Vec<RoomStat> = names.iter().map(|r| rooms.stat(r).unwrap().unwrap()).collect();
+
+        PASS_WINDOW_DISK_READS.with(|c| c.set(0));
+        // Pass 1: cold read all 4 rooms.
+        for (rname, st) in names.iter().zip(&stats) {
+            let win = rooms.window(rname, st, 0, st.size).unwrap();
+            assert_eq!(win.entries.len(), 1401);
+            // Parity checks on slimmed row + id-less row.
+            let first = win.entries[0].0.as_ref().unwrap();
+            let scope = Scope { home: Some((*rname).into()), ..Scope::default() };
+            assert!(rooms.deliverable(first, "seat-a", rname, &scope));
+            assert_eq!(rooms.row_key(first), format!("r{}-0000", &rname[5..]));
+            let idless = win.entries[1400].0.as_ref().unwrap();
+            assert!(rooms.row_key(idless).starts_with('@'));
+            assert_eq!(idless.get("extra"), Some(&json!(42)));
+        }
+        let after_cold = PASS_WINDOW_DISK_READS.with(std::cell::Cell::get);
+        assert_eq!(after_cold, 4, "cold pass should read each room once");
+
+        // Pass 2: all 4 rooms must stay cached (0 additional disk reads, no LRU thrashing).
+        for (rname, st) in names.iter().zip(&stats) {
+            let win = rooms.window(rname, st, 0, st.size).unwrap();
+            assert_eq!(win.entries.len(), 1401);
+        }
+        let after_warm = PASS_WINDOW_DISK_READS.with(std::cell::Cell::get);
+        assert_eq!(
+            after_warm - after_cold,
+            0,
+            "warm pass over 4 signed rooms thrashed LRU and re-read {} times",
+            after_warm - after_cold
+        );
+        let census = rooms.heap_census();
+        assert_eq!(census.entries, 4, "all 4 signed rooms must remain resident: {census:?}");
+
+        // Large active rooms totaling >48 MiB slimmed heap must also stay resident without LRU thrash.
+        let big_pad = "a".repeat(15 * 1024);
+        let big = [("primary-a", 2100usize), ("primary-b", 1100usize)];
+        for (rname, rows) in big {
+            let mut body = String::with_capacity(rows * (15 * 1024 + 128));
+            for i in 0..rows {
+                body.push_str(&json!({"id": format!("{rname}-{i:04}"), "ts": "2026-12-24T00:00:00Z", "from": "seat-b", "text": format!("@seat-a {big_pad} #{i}")}).to_string());
+                body.push('\n');
+            }
+            std::fs::write(rooms.store.room_path(rname), body).unwrap();
+        }
+        let bstats: Vec<RoomStat> = big.iter().map(|(r, _)| rooms.stat(r).unwrap().unwrap()).collect();
+        PASS_WINDOW_DISK_READS.with(|c| c.set(0));
+        for pass in 0..2 {
+            for ((rname, rows), st) in big.iter().zip(&bstats) {
+                assert_eq!(rooms.window(rname, st, 0, st.size).unwrap().entries.len(), *rows);
+            }
+            assert_eq!(PASS_WINDOW_DISK_READS.with(std::cell::Cell::get), 2, "pass {pass} must not thrash >48 MiB rooms");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

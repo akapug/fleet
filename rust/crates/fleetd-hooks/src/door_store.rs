@@ -525,14 +525,6 @@ impl DoorStoreCache {
     pub fn fill_count(&self, scope: &Path) -> u64 {
         self.scope_fills.get(scope).copied().unwrap_or(0)
     }
-
-    pub fn is_in_flight(&self, scope: &Path) -> bool {
-        self.in_flight.contains(scope)
-    }
-
-    pub fn is_queued(&self, scope: &Path) -> bool {
-        self.queue.contains(&scope.to_path_buf())
-    }
 }
 
 fn read_json_bounded(path: &Path, max_bytes: u64) -> Result<Value, std::io::Error> {
@@ -607,7 +599,7 @@ pub fn load_scope_from_disk(
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(ToOwned::to_owned)
-                .collect()
+                .collect::<Vec<String>>()
         })
         .unwrap_or_default();
     let edit_routes = bundle
@@ -617,10 +609,29 @@ pub fn load_scope_from_disk(
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(ToOwned::to_owned)
-                .collect()
+                .collect::<Vec<String>>()
         })
         .unwrap_or_default();
-    let buckets = bundle.get("buckets").cloned().unwrap_or(Value::Null);
+    let mut buckets = bundle.get("buckets").cloned().unwrap_or(Value::Null);
+    let said = |e: &Value| {
+        e.get("pinned").and_then(Value::as_bool) != Some(false)
+            || e.get("sensor_cells").and_then(Value::as_array).is_some_and(|c| !c.is_empty())
+    };
+    let mut silent = HashSet::new();
+    if let Some(map) = buckets.as_object_mut() {
+        map.retain(|route, rows| {
+            let Some(rows) = rows.as_array_mut() else { return true };
+            let held = rows.len();
+            rows.retain(said);
+            let keep = !rows.is_empty() || held == 0;
+            if !keep {
+                silent.insert(route.clone());
+            }
+            keep
+        });
+    }
+    let routes: Vec<String> = routes.into_iter().filter(|r| !silent.contains(r)).collect();
+    let edit_routes: Vec<String> = edit_routes.into_iter().filter(|r| !silent.contains(r)).collect();
     Ok(ScopeSnapshot {
         generation: gen,
         scopes_generation,
@@ -780,52 +791,18 @@ impl DoorStoreWarmService {
         guard.scope_misses.get(scope_dir).copied().unwrap_or(0)
     }
 
-    /// Synchronously pre-warm `scopes.json`, every populated scope directory, and any gloss
-    /// manifests under `door_index_dir`, installing inotify watches so later publishes invalidate
-    /// cleanly. Safe on a missing or empty directory (returns 0).
-    pub fn warm_root(&self, door_index_dir: &Path) -> usize {
-        if !door_index_dir.is_dir() {
-            return 0;
+    /// Fill `scope_dir` now when it holds an index, so the first call that reads it finds it warm.
+    pub(crate) fn warm_scope(&self, scope_dir: &Path) {
+        if !scope_dir.join("manifest.json").is_file() {
+            return;
         }
         let cfg = {
             let (lock, _) = &*self.shared;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            guard.watch_root_dir(door_index_dir);
+            guard.watch_scope_dir(scope_dir);
             guard.cfg
         };
-        if door_index_dir.join("scopes.json").is_file() {
-            let _ = fill_job_once(
-                &self.shared,
-                &WarmJob::Scopes(door_index_dir.to_path_buf()),
-                &cfg,
-            );
-        }
-        let Ok(entries) = std::fs::read_dir(door_index_dir) else {
-            return 0;
-        };
-        let mut scope_dirs: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        scope_dirs.sort();
-        let mut warmed = 0usize;
-        for scope_dir in scope_dirs {
-            {
-                let (lock, _) = &*self.shared;
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                guard.watch_scope_dir(&scope_dir);
-            }
-            if scope_dir.join("manifest.json").is_file()
-                && fill_job_once(&self.shared, &WarmJob::Scope(scope_dir.clone()), &cfg)
-                    == FillOutcome::Published
-            {
-                warmed += 1;
-            }
-            if scope_dir.join("gloss-manifest.json").is_file() {
-                let _ = fill_job_once(&self.shared, &WarmJob::Gloss(scope_dir), &cfg);
-            }
-        }
-        warmed
+        let _ = fill_job_once(&self.shared, &WarmJob::Scope(scope_dir.to_path_buf()), &cfg);
     }
 }
 
@@ -937,7 +914,7 @@ fn warmup_worker_loop(
                 guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let outcome = fill_job_once(shared, &job, &cfg);
+        let outcome = fleetd_infra::dutyio::fold("door-store-warm", || fill_job_once(shared, &job, &cfg));
         if let Some(hook) = before_settle
             .lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -3,7 +3,8 @@
 //! the seat whose move it is with an addressed typed ask (meeting.lifecycle's `owed`); a seat that is resting or has no
 //! live beacon isn't woken, and the wake goes to the other side instead, saying why. At the next stall it invites one
 //! live seat with room from the capacity memos — a coordinate meld instead re-asks the seats still owing DONE, never
-//! an outsider. The rows are the record (a sealed `meld-stall` fact plus one ask per
+//! an outsider. The invited seat is always one of the meeting's own project, and a machine sender is never a party
+//! whose move it is. The rows are the record (a sealed `meld-stall` fact plus one ask per
 //! woken seat), so a restart reads its typed epoch/count and neither repeats nor forgets one.
 //!
 //! A seat whose registry record names a role in `meeting.stall_skip_roles` (a representative: it takes only its own
@@ -30,6 +31,9 @@ const SLOTS_FRESH_DEFAULT: f64 = 300.0;
 const WAKES: &str = "meeting.stall_wakes";
 const REWAKE: &str = "meeting.stall_rewake_m";
 const SKIP_ROLES: &str = "meeting.stall_skip_roles";
+/// The projects whose rows are fleet's own: their seats are one team (the planner's key, its default here).
+const FLEET_PROJECTS: &str = "follow.ledger_seat_projects";
+const FLEET_PROJECTS_DEFAULT: [&str; 3] = ["fleet", "arc", "fabric"];
 
 fn cap(settings: &Settings) -> f64 {
     let c = settings.number(LOOK_MAX);
@@ -150,7 +154,7 @@ fn life_of(
 /// `meld.reach`: (Ok, "") when a wake can reach `seat`, else Err(why): resting (or an unreadable rest record, which
 /// holds as resting), or no live beacon — the same two reads the ask door makes, through the post door's Poster.
 fn reach(poster: &Poster, seat: &str, now: f64) -> Result<(), String> {
-    if poster.held_line(seat, now).is_some() {
+    if poster.rests_whole(seat, now) {
         return Err(format!("{seat} is resting"));
     }
     match poster.wake_verdict(seat, now) {
@@ -199,8 +203,26 @@ fn first(c: &[(&str, String)], owed: &[String], parties: &[String], poster: &Pos
     (t("stall_nobody", &kw), Vec::new())
 }
 
+/// The one team a project is: fleet's own projects read as "fleet".
+fn team_of(project: &str, fleet: &[String]) -> String {
+    if fleet.iter().any(|p| p == project) { "fleet".to_string() } else { project.to_string() }
+}
+
+/// The meeting's team: the convener's, else the one team its other seats share (a machine that opened it has none).
+/// None when no seat's record names a project, or the seats without the convener's name differ.
+fn meeting_team(convener: &str, parties: &[String], roster: &crate::roster::Rows, fleet: &[String]) -> Option<String> {
+    let team = |seat: &str| {
+        crate::roster::seat_row(seat, roster)?.get("project").and_then(Value::as_str).filter(|p| !p.is_empty()).map(|p| team_of(p, fleet))
+    };
+    if let Some(own) = team(convener).filter(|_| !crate::store::is_machine(convener)) {
+        return Some(own);
+    }
+    let teams: BTreeSet<String> = parties.iter().filter_map(|p| team(p)).collect();
+    if teams.len() == 1 { teams.into_iter().next() } else { None }
+}
+
 /// `_invite`: a later wake's words and seat — one live seat with room, outside the meeting and not asked by an earlier
-/// wake, from the convener's team when its project is known.
+/// wake, of the meeting's own project; a meeting whose project cannot be read invites nobody.
 #[allow(clippy::too_many_arguments)]
 fn invite(
     c: &[(&str, String)],
@@ -224,11 +246,11 @@ fn invite(
         .filter_map(|item| item.get("attrs").and_then(Value::as_object).and_then(|a| a.get("of")).and_then(Value::as_str).map(cf))
         .collect();
     let (roster_rows, _failed) = crate::roster::roster_checked_shared(store);
-    let project = crate::roster::seat_row(convener, &roster_rows)
-        .and_then(|r| r.get("project"))
-        .and_then(Value::as_str)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string);
+    let fleet: Vec<String> = settings
+        .foreign(FLEET_PROJECTS)
+        .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()))
+        .unwrap_or_else(|| FLEET_PROJECTS_DEFAULT.map(str::to_string).to_vec());
+    let team = meeting_team(convener, parties, &roster_rows, &fleet);
     let taken: BTreeSet<String> = parties.iter().map(|p| cf(p)).chain(asked.iter().cloned()).collect();
     let skip_roles: BTreeSet<String> = settings.words(SKIP_ROLES).iter().map(|r| cf(r)).collect();
     let mut own_work: Vec<String> = Vec::new();
@@ -236,11 +258,13 @@ fn invite(
         if taken.contains(&cf(&seat)) {
             continue;
         }
-        if let Some(proj) = project.as_deref() {
-            let mp = memo.get("project");
-            if !(mp.is_none() || mp.and_then(Value::as_str) == Some(proj)) {
-                continue;
-            }
+        let theirs = memo
+            .get("project")
+            .or_else(|| crate::roster::seat_row(&seat, &roster_rows).and_then(|r| r.get("project")))
+            .and_then(Value::as_str)
+            .map(|p| team_of(p, &fleet));
+        if team.is_none() || theirs != team {
+            continue;
         }
         if let Some(role) = poster.seat_role(&seat).filter(|r| skip_roles.contains(&cf(r))) {
             own_work.push(format!("{seat} is a {role}"));
@@ -256,7 +280,13 @@ fn invite(
             return (words, vec![seat]);
         }
     }
-    let mut reason = if why.is_empty() { "every seat with room is in it, resting, deaf or on another team".to_string() } else { why };
+    let mut reason = if team.is_none() {
+        "the meeting's project cannot be read, so no other seat is asked".to_string()
+    } else if why.is_empty() {
+        "every seat with room is in it, resting, deaf or on another team".to_string()
+    } else {
+        why
+    };
     if !own_work.is_empty() {
         reason = format!("{reason}, or takes only its own person's work: {}", own_work.join(", "));
     }
@@ -264,6 +294,82 @@ fn invite(
     kw.push(kv("reason", reason));
     kw.push(kv("abandon", n.abandon_h()));
     (t("stall_noroom", &kw), Vec::new())
+}
+
+/// Whether the meeting's lead (`convener`) has posted its outcome in `epoch`: closed its side with `[DONE]` carrying a
+/// valid outcome block (or a plain design close where no block is owed), excluding coordinate rooms, help asks, machine
+/// openers, and a solo author `MELD SUBMIT` on a code tip still waiting for its first reviewer.
+#[allow(clippy::too_many_arguments)]
+fn lead_posted_outcome(
+    store: &ChatStore,
+    room: &Room,
+    epoch: i64,
+    seed: &str,
+    convener: &str,
+    closed: &BTreeSet<String>,
+    n: &meeting::Norms,
+    now_i: i64,
+    seat_memo: &mut BTreeMap<String, String>,
+) -> bool {
+    if coordinate::is_coordinate(seed) || n.ask() == Some("help") || crate::store::is_machine(convener) || !closed.contains(convener) {
+        return false;
+    }
+    let Some(last_done) = room
+        .said()
+        .filter(|s| s.epoch == Some(epoch) && s.marker == Some("DONE") && live_seat(store, &s.from, now_i, seat_memo) == convener)
+        .last()
+    else {
+        return false;
+    };
+    match meldblock::parse_outcome(&last_done.text) {
+        (Some(block), _) => {
+            let solo_author_submit = last_done.text.contains(SUBMIT)
+                && meldblock::code_tip(block.get("tip").map(String::as_str)).is_some()
+                && closed.len() <= 1;
+            !solo_author_submit
+        }
+        (None, Some(why)) => why == meldblock::NO_BLOCK && !converge::is_converge(seed) && n.tip.is_none(),
+        (None, None) => false,
+    }
+}
+
+/// Close a stalled meeting whose lead already posted an outcome and whose only remaining owed seat(s) are resting: one
+/// ambient sealed row from `meetings` saying why, inviting and waking nobody.
+fn auto_close_resting(
+    store: &ChatStore,
+    plane: &WakePlane,
+    room_name: &str,
+    epoch: i64,
+    convener: &str,
+    resting: &[String],
+) -> Result<(Option<crate::types::ChatRow>, Option<f64>), String> {
+    let words = t("stall_closed_resting", &[kv("room", room_name), kv("lead", convener), kv("who", resting.join(", "))]);
+    let fact = crate::tags::render(
+        "fact",
+        &[
+            ("kind", "meld-stall".to_string()),
+            ("about", format!("meld:{epoch}")),
+            ("is", "closed".to_string()),
+            ("by", meeting::WAKE_SENDER.to_string()),
+        ],
+        None,
+    );
+    let text = format!("[MELD e:{epoch}] {fact} {}", crate::tags::render("say", &[], Some(&words)));
+    let seed_key = agreement::load_machine_seed(store).ok().flatten();
+    let key = format!("meld-closed:{}:{epoch}", slug(room_name));
+    let row = crate::post::machine_row_sealed(
+        store,
+        room_name,
+        meeting::WAKE_SENDER,
+        &text,
+        seed_key.as_ref(),
+        Some(&key),
+        crate::tags::sealed_of(&text),
+        true,
+    )
+    .map_err(|e| e.to_string())?;
+    plane.notify_room(room_name);
+    Ok((Some(row), None))
 }
 
 /// `look`: (the wake row posted or None, when to look again or None) for the newest meeting in `room`.
@@ -287,7 +393,12 @@ fn stall_look_room(
     let wakes = meeting::wakes_of(&room.rows, epoch, last);
     let (stage, again) = meeting::next_wake(&life, last, &wakes, now_i, &n, settings.int(WAKES), settings.int(REWAKE));
     let Some(stage) = stage else { return Ok((None, again)) };
+    // Asked only when a wake is due: an ended meeting would refuse the answer the wake asks for.
+    if ended(store, room, epoch) {
+        return Ok((None, None));
+    }
     let mut parties: Vec<String> = std::iter::once(convener.clone()).chain(invited.iter().cloned()).collect();
+    parties.retain(|p| !crate::store::is_machine(p));
     parties.sort();
     parties.dedup();
     let c = [kv("via", "meld"), kv("room", room_name), kv("idle", life.idle_m), kv("why", life.why.as_str())];
@@ -303,6 +414,15 @@ fn stall_look_room(
     } else {
         parties.iter().filter(|p| !closed.contains(*p) && !yielded.contains(*p)).cloned().collect()
     };
+    // A meeting whose lead posted an outcome and that waits only for resting seat(s) closes by itself and invites
+    // nobody.
+    if !life.owed.is_empty()
+        && life.owed.iter().all(|s| poster.rests_known(s, now))
+        && open_parties.iter().all(|s| poster.rests_known(s, now))
+        && lead_posted_outcome(store, room, epoch, &seed, &convener, &closed, &n, now_i, seat_memo)
+    {
+        return auto_close_resting(store, plane, room_name, epoch, &convener, &life.owed);
+    }
     // A coordinate room closes on its parties' own DONES, so every stall wake — not only the first — asks the seats
     // still owing one; the outsider invite is the rescue for meetings, never for this kind.
     let (words, to) = if stage == 1 || coordinate::is_coordinate(&seed) {
@@ -966,6 +1086,7 @@ mod tests {
             let slots = store.fleet_global().join(".state").join("stopguard-slots-dave.json");
             let later = now + 1900.0;
             std::fs::write(&slots, serde_json::json!({"v": 1, "seat": "dave", "at": later, "free": 3, "running": 0, "effective": 3}).to_string()).unwrap();
+            roster(&store, &[("alice", "fleet"), ("bob", "fleet"), ("dave", "fleet")]);
             let side = Roles(BTreeMap::from([("dave".to_string(), role)]));
             let mut watch = Watch::new();
             watch.pass_once(&store, &settings, &plane, Some(&side), now);
@@ -979,6 +1100,78 @@ mod tests {
             assert_eq!(wakes[1].contains("of=\"dave\""), asked, "{role}: {}", wakes[1]);
             if !asked {
                 assert!(!wakes[1].contains('@') && wakes[1].contains("takes only its own person's work: dave is a representative"), "{}", wakes[1]);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The roster alone: each seat's project.
+    fn roster(store: &ChatStore, seats: &[(&str, &str)]) {
+        let rows: serde_json::Map<String, Value> = seats
+            .iter()
+            .map(|(s, p)| (s.to_string(), serde_json::json!({"project": p, "home_room": "ops", "last_seen": real_now()})))
+            .collect();
+        std::fs::write(store.chat_dir.join(".roster.json"), Value::Object(rows).to_string()).unwrap();
+    }
+
+    /// Two passes, at the first stall and at its rewake, with each `free` seat's memo fresh: the `meetings` rows posted.
+    fn two_stalls(store: &ChatStore, settings: &Settings, plane: &WakePlane, room: &str, free: &[(&str, &str, i64)], now: f64) -> Vec<String> {
+        let mut watch = Watch::new();
+        for at in [now, now + 1900.0] {
+            for (seat, project, n) in free {
+                let memo = serde_json::json!({"v": 1, "seat": seat, "project": project, "at": at, "free": n});
+                std::fs::write(store.fleet_global().join(".state").join(format!("stopguard-slots-{seat}.json")), memo.to_string()).unwrap();
+            }
+            watch.pass_once(store, settings, plane, None, at);
+        }
+        room_rows(store, room)
+            .iter()
+            .filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings"))
+            .map(|r| r.get("text").and_then(Value::as_str).unwrap_or("").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_machine_opener_is_never_waited_for_once_the_real_seat_closed() {
+        let (dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let (n, e) = (now as i64, now as i64 - 3600);
+        let room = "meld-10-machine";
+        let seed = seed_text(e, "bob").replace("convener=alice", "convener=auto-meld");
+        write_rows(&store, room, n, &[(3600, "auto-meld", seed), (3590, "bob", ready_text("bob", e)), (1800, "bob", chunk(e, "my outcome", "DONE"))]);
+        roster(&store, &[("bob", "fleet"), ("dave", "fleet")]);
+        for s in ["bob", "dave"] {
+            beacon(&store, s);
+        }
+        let wakes = two_stalls(&store, &settings, &plane, room, &[("dave", "fleet", 3)], now);
+        assert!(wakes.is_empty(), "every real seat closed, so nobody is woken: {wakes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only the meeting's own project is asked; a meeting whose project cannot be read asks nobody.
+    #[test]
+    fn a_later_stall_invites_only_the_meetings_own_project() {
+        for (convener, listed, asked) in [("alice", true, Some("dave")), ("auto-meld", true, Some("dave")), ("auto-meld", false, None)] {
+            let (dir, store, settings, plane) = scratch();
+            let now = real_now();
+            let (n, e) = (now as i64, now as i64 - 3600);
+            let room = "meld-11-projects";
+            let seed = seed_text(e, "bob").replace("convener=alice", &format!("convener={convener}"));
+            write_rows(&store, room, n, &[(3600, convener, seed), (3590, "bob", ready_text("bob", e))]);
+            let mut known = vec![("carol", "other"), ("dave", "fleet")];
+            if listed {
+                known.extend([("alice", "fleet"), ("bob", "fleet")]);
+            }
+            roster(&store, &known);
+            for s in ["alice", "bob", "carol", "dave"] {
+                beacon(&store, s);
+            }
+            let wakes = two_stalls(&store, &settings, &plane, room, &[("carol", "other", 400), ("dave", "fleet", 3)], now);
+            assert_eq!(wakes.len(), 2, "{convener}: {wakes:?}");
+            assert!(!wakes[1].contains("carol"), "another project's seat is never asked: {}", wakes[1]);
+            match asked {
+                Some(seat) => assert!(wakes[1].contains(&format!("of=\"{seat}\"")), "{convener}: {}", wakes[1]),
+                None => assert!(!wakes[1].contains('@') && wakes[1].contains("project cannot be read"), "{}", wakes[1]),
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -1010,6 +1203,108 @@ mod tests {
         let rows = room_rows(&store, room);
         let wakes: Vec<&Row> = rows.iter().filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings")).collect();
         assert!(wakes.is_empty(), "a closed coordinate room wakes nobody: {rows:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_rest(store: &ChatStore, seat: &str, until: f64) {
+        let dir = store.settings_root().join(".state").join("seat-rest");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = serde_json::json!({"v": 1, "seat": seat, "by": "owner", "because": "resting", "at": 100, "until": until});
+        std::fs::write(dir.join(format!("{seat}.json")), rec.to_string()).unwrap();
+    }
+
+    fn research_done(epoch: i64) -> String {
+        chunk(epoch, "MELD OUTCOME: RESEARCH | BAR: landings scale | FALSIFIERS: whole tests in front | FINDINGS: old-lander=note | TIP: design | NEXT: continues in summit meld", "DONE")
+    }
+
+    // danger: reached-people: without this test, a meeting whose lead already posted an outcome and that waits only on
+    // a resting seat invites an uninvolved outsider (meld-1797997029, 3:29 AM: orca-expert pulled in as the tenth).
+    #[test]
+    fn a_meeting_whose_lead_posted_an_outcome_and_waits_only_for_a_resting_seat_closes_by_itself_and_invites_nobody() {
+        let (dir, store, settings, plane) = scratch();
+        let (now, n, e) = (real_now(), real_now() as i64, real_now() as i64 - 3600);
+        let room = "meld-12-resting-autoclose";
+        write_rows(&store, room, n, &[
+            (3600, "alice", seed_text(e, "bob,carol,dave")), (3590, "bob", ready_text("bob", e)),
+            (3580, "carol", ready_text("carol", e)), (3570, "dave", ready_text("dave", e)),
+            (1800, "alice", research_done(e)), (1700, "bob", research_done(e)), (1600, "carol", chunk(e, "nothing held", "YIELD")),
+        ]);
+        roster(&store, &[("alice", "fleet"), ("bob", "fleet"), ("carol", "fleet"), ("dave", "fleet"), ("orca", "fleet")]);
+        for s in ["alice", "bob", "carol", "orca"] { beacon(&store, s); }
+        write_rest(&store, "dave", now + 86_400.0);
+        std::fs::write(store.chat_dir.join(format!("{room}.meldread.{}.json", crate::store::seat_key("dave"))), serde_json::json!({"room": room}).to_string()).unwrap();
+
+        let wakes = two_stalls(&store, &settings, &plane, room, &[("orca", "fleet", 3)], now);
+        assert_eq!(wakes.len(), 1, "one auto-close row, never a second wake or invite: {wakes:?}");
+        assert!(wakes[0].contains("is=\"closed\"") && wakes[0].contains("dave") && wakes[0].contains("resting"), "{}", wakes[0]);
+        assert!(!wakes[0].contains('@') && !wakes[0].contains("<ask") && !wakes[0].contains("orca"), "{}", wakes[0]);
+        assert!(finished(room_rows(&store, room)));
+        assert_eq!(meeting_ended(&store, &settings, "dave", room, Some(e), n), Some(true));
+        assert!(owed_melds(&store, &settings, "dave", 600, n).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: stuck: without these guards, auto-close would prematurely kill meetings still waiting on an awake seat,
+    // meetings whose lead never posted an outcome, or solo code-review MELD SUBMITs waiting for their first reviewer.
+    #[test]
+    fn resting_autoclose_guards_awake_no_outcome_desired_down_and_review_submit() {
+        let now = real_now();
+        let (n, e) = (now as i64, now as i64 - 3600);
+
+        // (1) Awake participant still owes -> normal wake, no auto-close.
+        let (dir, store, settings, plane) = scratch();
+        let room = "meld-13-awake";
+        write_rows(&store, room, n, &[(3600, "alice", seed_text(e, "bob,dave")), (3590, "bob", ready_text("bob", e)), (3580, "dave", ready_text("dave", e)), (1800, "alice", research_done(e))]);
+        for s in ["alice", "bob"] { beacon(&store, s); }
+        write_rest(&store, "dave", now + 86_400.0);
+        Watch::new().pass_once(&store, &settings, &plane, None, now);
+        let (text, to) = the_wake(&store, room);
+        assert_eq!(to, seats(&["bob"]));
+        assert!(text.contains("Not woken: dave is resting.") && !text.contains("is=\"closed\"") && !finished(room_rows(&store, room)));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // (2) Lead posted NO outcome -> does not auto-close; stage 2 still rescues.
+        let (dir, store, settings, plane) = scratch();
+        let room = "meld-14-no-outcome";
+        write_rows(&store, room, n, &[(3600, "alice", seed_text(e, "bob,dave")), (3590, "bob", ready_text("bob", e)), (3580, "dave", ready_text("dave", e)), (1800, "alice", chunk(e, "still looking", "YIELD")), (1200, "bob", chunk(e, "clear", "YIELD"))]);
+        roster(&store, &[("alice", "fleet"), ("bob", "fleet"), ("dave", "fleet"), ("orca", "fleet")]);
+        beacon(&store, "orca");
+        write_rest(&store, "dave", now + 86_400.0);
+        let wakes = two_stalls(&store, &settings, &plane, room, &[("orca", "fleet", 3)], now);
+        assert_eq!(wakes.len(), 2, "{wakes:?}");
+        assert!(wakes[1].contains("of=\"orca\"") && wakes.iter().all(|w| !w.contains("is=\"closed\"")) && !finished(room_rows(&store, room)));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // (3) desired_down seat with lead outcome -> auto-closes and invites nobody.
+        let (dir, store, settings, plane) = scratch();
+        let room = "meld-15-desired-down";
+        write_rows(&store, room, n, &[(3600, "alice", seed_text(e, "dave")), (3590, "dave", ready_text("dave", e)), (1800, "alice", research_done(e))]);
+        roster(&store, &[("alice", "fleet"), ("dave", "fleet"), ("orca", "fleet")]);
+        for s in ["alice", "orca"] { beacon(&store, s); }
+        let seats_dir = store.global_dir.join("seats");
+        std::fs::create_dir_all(&seats_dir).unwrap();
+        let reg = fleetd_seats::record::Register::new(seats_dir.clone(), seats_dir)
+            .with_global_dir(store.global_dir.clone());
+        let serde_json::Value::Object(mut rec) = serde_json::json!({"seat": "dave", "desired_down": {"at": "2026-12-23T00:00:00Z", "by": "owner", "reason": "down"}}) else { unreachable!() };
+        fleetd_seats::record::put_map(&reg, "dave", &mut rec).unwrap();
+        let wakes = two_stalls(&store, &settings, &plane, room, &[("orca", "fleet", 3)], now);
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(wakes[0].contains("is=\"closed\"") && !wakes[0].contains("orca"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // (4) Solo author MELD SUBMIT on a code tip -> does not auto-close; stage 2 still rescues review.
+        let (dir, store, settings, plane) = scratch();
+        let tip = "0123456789abcdef0123456789abcdef01234567";
+        let room = "meld-16-review-submit";
+        let seed = format!("[MELD e:{e}] PROBLEM: review fix | convener=alice invited=dave | NORMS: style=pair stall=1m abandon=24h quote=off tip={tip}");
+        let submit = chunk(e, &format!("MELD SUBMIT {tip} MELD OUTCOME: AGREED | BAR: main green | FALSIFIERS: unit tests | FINDINGS: none | TIP: {tip} | NEXT: dave reads {tip}"), "DONE");
+        write_rows(&store, room, n, &[(3600, "alice", seed), (3590, "dave", ready_text("dave", e)), (1800, "alice", submit)]);
+        roster(&store, &[("alice", "fleet"), ("dave", "fleet"), ("orca", "fleet")]);
+        for s in ["alice", "orca"] { beacon(&store, s); }
+        write_rest(&store, "dave", now + 86_400.0);
+        let wakes = two_stalls(&store, &settings, &plane, room, &[("orca", "fleet", 3)], now);
+        assert_eq!(wakes.len(), 2, "{wakes:?}");
+        assert!(wakes[1].contains("of=\"orca\"") && wakes.iter().all(|w| !w.contains("is=\"closed\"")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

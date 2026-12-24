@@ -10,9 +10,9 @@ autotests = false
 name = "fleetd"
 path = "src/main.rs"
 
-# build.rs writes suite's module list from tests/*.rs minus the suite_* siblings' claims (tests/suite.rs's top says how).
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
+fleetd-land = { path = "../fleetd-land" }
 fleetd-seats = { path = "../fleetd-seats" }
 fleetd-fab = { path = "../fleetd-fab" }
 fleetd-gates = { path = "../fleetd-gates" }

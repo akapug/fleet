@@ -249,7 +249,7 @@ func TestWorkCloneArmsFromFleetHomeForSourceGuardDeclaration(t *testing.T) {
 	dst := filepath.Join(f.base, "dst")
 	var guard *guardFixture
 	guard, calls := installGuardFixture(t, func([]string, io.Writer) int {
-		guard.arm(filepath.Join(dst, ".git", "hooks"), guard.fleetd)
+		guard.arm(filepath.Join(dst, ".git", "hooks"), guard.guard)
 		return 0
 	})
 	rc, out, errw := f.clone("", f.src, dst)

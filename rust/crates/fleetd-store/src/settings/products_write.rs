@@ -15,12 +15,15 @@ use super::wordgrammar;
 
 mod lead_handoff;
 mod rename;
+mod words;
 pub use lead_handoff::{LeadHandoffEntry, LeadHandoffOpts, LeadHandoffReport, KEYS_SETTING as LEAD_HANDOFF_KEYS_SETTING};
 pub use rename::{Grant, GrantAnswer, SeatSetting};
 
 enum Expected<'a> {
     ScopedWords(&'a Value),
     RawOverride(&'a Value),
+    /// The value the caller judged still reads under the lock; else a conflict, whoever wrote it and however.
+    Standing(&'a Value),
 }
 
 /// Options for one `set_key` call.
@@ -36,12 +39,16 @@ pub struct SetOpts<'a> {
     pub expected_version: Option<i64>,
     pub held_by: Option<&'a str>,
     pub accept_loss: Option<&'a str>,
+    pub other_side: Option<&'a str>,
+    pub watches: Option<&'a str>,
     pub scope: Option<&'a Scope>,
     /// Targeted `--drop NAME` for `subagent_cap.by_family`, executed under the file lock.
     pub drop_name: Option<&'a str>,
     /// `--add WORD` / `--drop WORD` on a words key: the list the key reads live, read under the file lock, with these
     /// words added and dropped; the write's `value` is not read.
     pub word_edit: Option<WordEdit<'a>>,
+    /// `--replace`: a whole-list write that takes out words another writer put there. Without it a person's one is refused.
+    pub replace: bool,
     /// The write's end is kept somewhere other than `--until` (a ship-mode word's own expiry, a calibrate record's
     /// undo), so its reason is not held to `settings.temporary_words`.
     pub ends_elsewhere: bool,
@@ -112,21 +119,61 @@ fn edit_words(canon: &str, standing: &Value, keyed: Option<(&Value, &Value)>, ed
         val::as_list(v).unwrap_or_default().iter().filter_map(Value::as_str).map(str::to_owned).collect()
     };
     let name = |w: &str| w.split_once('=').map(|(n, _)| n.trim().to_owned());
+    let is_role_traits = canon == fleetd_infra::role_traits::KEY;
+    let same_who = |a: &str, b: &str| if is_role_traits { a.eq_ignore_ascii_case(b) } else { a == b };
+    let merge = |base: &[String], rows: &[String]| {
+        if is_role_traits {
+            fleetd_infra::role_traits::merge_rows(base, rows)
+        } else {
+            catalog::keyed_merge_words(base, rows)
+        }
+    };
     let base = strs(beneath);
     let mut rows = strs(raw);
     for (w, add) in expanded.iter().map(|w| (w, false)).chain(edit.add.iter().map(|w| (w, true))) {
         let n = name(w);
-        rows.retain(|r| match &n {
-            Some(n) => name(r).as_ref() != Some(n),
-            None => r != w,
+        let mut prior_for_who = Vec::new();
+        rows.retain(|r| {
+            let hit = match &n {
+                Some(n) => name(r).as_deref().is_some_and(|rn| same_who(rn, n)),
+                None => r == w,
+            };
+            if hit {
+                prior_for_who.push(r.clone());
+            }
+            !hit
         });
-        let reads = catalog::keyed_merge_words(&base, &rows);
+        let reads = merge(&base, &rows);
         if add {
-            if !reads.contains(w) {
+            if is_role_traits {
+                if let Some((who, does)) = w.split_once('=').map(|(a, b)| (a.trim(), b.trim())).filter(|(a, _)| !a.is_empty()) {
+                    if let Some(why) = fleetd_infra::role_traits::row_error(w) {
+                        return Err(why);
+                    }
+                    if does.is_empty() {
+                        if reads.iter().any(|r| name(r).as_deref().is_some_and(|rn| same_who(rn, who))) {
+                            rows.push(w.clone());
+                        }
+                    } else if prior_for_who.is_empty() {
+                        if !reads.contains(w) {
+                            rows.push(w.clone());
+                        }
+                    } else {
+                        let merged = fleetd_infra::role_traits::merge_rows(&prior_for_who, std::slice::from_ref(w));
+                        let mut candidate = rows.clone();
+                        candidate.extend(merged);
+                        if merge(&base, &candidate) != reads {
+                            rows = candidate;
+                        }
+                    }
+                } else if !reads.contains(w) {
+                    rows.push(w.clone());
+                }
+            } else if !reads.contains(w) {
                 rows.push(w.clone());
             }
         } else if let Some(n) = n {
-            if reads.iter().any(|r| name(r).as_ref() == Some(&n)) {
+            if reads.iter().any(|r| name(r).as_deref().is_some_and(|rn| same_who(rn, &n))) {
                 rows.push(format!("{n}="));
             }
         } else if reads.contains(w) {
@@ -183,6 +230,8 @@ pub struct RevertOpts<'a> {
     pub expected_version: Option<i64>,
     pub held_by: Option<&'a str>,
     pub accept_loss: Option<&'a str>,
+    pub other_side: Option<&'a str>,
+    pub watches: Option<&'a str>,
     /// Drop a live `--until` dose with the key, never back to the value it replaced: the next layer's value is what was asked.
     pub drop_dose: bool,
     /// As [`SetOpts::refuse_clear`], judged on the file this revert drops from.
@@ -402,6 +451,9 @@ impl Product {
     ) -> Result<WordApply, WriteErr> {
         let canon = self.cat.resolve_key(key).ok_or_else(|| WriteErr::UnknownKey(key.to_string()))?;
         let entry = self.cat.entry(canon).ok_or_else(|| WriteErr::UnknownKey(key.to_string()))?;
+        if let Some(why) = catalog::entry_error(canon, entry) {
+            return Err(WriteErr::Refused(format!("catalog entry malformed: {why}")));
+        }
         if opts.because.trim().is_empty() {
             return Err(WriteErr::Refused("settings writes need --because".to_string()));
         }
@@ -532,8 +584,15 @@ impl Product {
     ) -> Result<WriteResult, WriteErr> {
         let canon = self.cat.resolve_key(key).ok_or_else(|| WriteErr::UnknownKey(key.to_string()))?;
         let entry = self.cat.entry(canon).ok_or_else(|| WriteErr::UnknownKey(key.to_string()))?;
+        if let Some(why) = catalog::entry_error(canon, entry) {
+            return Err(WriteErr::Refused(format!("catalog entry malformed: {why}")));
+        }
         if opts.because.trim().is_empty() {
             return Err(WriteErr::Refused("settings writes need --because".to_string()));
+        }
+        // An override of a key only fabd reads would say it is set and change nothing, so no writer puts one in the file.
+        if self.cat.fabd_reads(canon).is_some() {
+            return Err(WriteErr::Refused(super::cli::fabd_only(self.name, canon)));
         }
         // A reason that reads temporary for a span ("trial", "24 h", "for a day", a meld item) names its end with --until,
         // so the clock ends it. Its words are a setting; an emptied list asks nothing.
@@ -586,8 +645,9 @@ impl Product {
         }
         admit(canon).map_err(WriteErr::AdmitDenied)?;
 
-        let at_default = expected.is_none() && self.at_default(canon, entry, &value, opts);
+        let at_default = matches!(expected, None | Some(Expected::Standing(_))) && self.at_default(canon, entry, &value, opts);
         if at_default && opts.follow_default && !opts.pin {
+            self.refuse_lost_words(canon, entry, &value, who, opts, Self::now_secs())?;
             return self.follow_default(canon, value, who, opts, admit);
         }
 
@@ -600,6 +660,51 @@ impl Product {
         let (old_val, _) = self
             .lookup_at(canon, opts.project, now)
             .unwrap_or_else(|| (Value::Null, "default".to_string()));
+        if matches!(expected, Some(Expected::Standing(before)) if before != &old_val) {
+            return Err(WriteErr::VersionConflict);
+        }
+        if expected.is_none() {
+            self.refuse_lost_words(canon, entry, &value, who, opts, now)?;
+        }
+        // Words added to or dropped from a list that has an end leave that end to the other words.
+        let under_end = self.edit_under_end(canon, entry, opts, until_iso.as_deref(), now)?;
+        let until_iso = under_end.as_ref().map_or(until_iso, |held| Some(held.until.clone()));
+
+        // A person naming what the override already holds, with another reason than its newest write's, renews the reason:
+        // one row, the file untouched. The same reason again stays the no-op below, so a loop cannot fill the ledger. A
+        // whole value under a live dose ends its clock further down instead; an `--add` of words already there keeps the
+        // whole list and any clock.
+        let holds_it = opts.follow_default && !opts.pin && until_iso.is_none() && expected.is_none()
+            && opts.scope.is_none() && opts.drop_name.is_none()
+            && match opts.word_edit {
+                Some(edit) => edit.drop.is_empty() && !edit.add.is_empty()
+                    && val::as_list(&old_val).is_some_and(|had| edit.add.iter().all(|w| had.iter().any(|v| v.as_str() == Some(w.as_str())))),
+                None => val::py_eq(&old_val, &value),
+            };
+        if holds_it {
+            let pairs = read_override_pairs(&target)?;
+            let held = pairs.iter().any(|(k, _)| k == canon);
+            let ending = opts.word_edit.is_none() && timed::live_restore(&Value::Object(pairs), canon, now).is_some();
+            let (newest_by, newest) = self.last_set(canon, opts.project);
+            if held && !ending && !newest_by.is_empty() && newest.trim() != opts.because.trim() {
+                self.ledger_row_marked(
+                    "set",
+                    canon,
+                    [old_val.clone(), old_val.clone()],
+                    (who, opts.because, opts.project),
+                    Some(None),
+                    ask_fields(opts),
+                )?;
+                let said = format!(
+                    "{} settings set: {canon} value unchanged, reason renewed (still {}) in {}",
+                    self.name,
+                    val::repr_py(&old_val),
+                    self.where_label(opts.project)
+                );
+                let version = self.version().map_err(WriteErr::Refused)?;
+                return Ok(WriteResult::Wrote { rc: 0, out: vec![said], err: vec![], version, old_value: old_val.clone(), new_value: old_val, until: None });
+            }
+        }
 
         // A keyed list's edit changes the override's own rows, over the list it reads with none (the host's for a project).
         let keyed_base = (opts.word_edit.is_some() && entry.get("keyed") == Some(&Value::Bool(true)))
@@ -615,11 +720,14 @@ impl Product {
             .and_then(val::as_list)
             .unwrap_or(&[]);
         let new_val = match (opts.word_edit, opts.drop_name, opts.scope) {
-            (Some(edit), _, _) => {
-                let none = Value::Array(vec![]);
-                let keyed = keyed_base.as_ref().map(|base| (base, raw_edit.as_ref().unwrap_or(&none)));
-                edit_words(canon, &old_val, keyed, &edit).map_err(WriteErr::Refused)?
-            }
+            (Some(edit), _, _) => match &under_end {
+                Some(held) => held.live.clone(),
+                None => {
+                    let none = Value::Array(vec![]);
+                    let keyed = keyed_base.as_ref().map(|base| (base, raw_edit.as_ref().unwrap_or(&none)));
+                    edit_words(canon, &old_val, keyed, &edit).map_err(WriteErr::Refused)?
+                }
+            },
             (None, Some(drop_name), Some(scope)) => scope
                 .drop_word_for(self.name, opts.project, canon, drop_name, &old_val, default_words)
                 .map_err(WriteErr::AdmitDenied)?,
@@ -683,7 +791,16 @@ impl Product {
                 return Err(WriteErr::Refused(why));
             }
         }
-        if !opts.pin && until_iso.is_none() && (already_in_file || expected.is_some()) && val::py_eq(&old_val, &new_val) {
+        // A person naming the value a live --until dose holds, with no --until, makes it lasting: the end time goes and
+        // the value stays. Only a whole value a writer named (`follow_default`): a program repeating itself, a scoped
+        // merge or a word edit never ends somebody's trial.
+        let named = opts.follow_default && expected.is_none() && opts.scope.is_none() && opts.drop_name.is_none()
+            && opts.word_edit.is_none();
+        let ends = (named && until_iso.is_none() && val::py_eq(&old_val, &new_val))
+            .then(|| timed::live_restore(&Value::Object(pairs.clone()), canon, now))
+            .flatten()
+            .map(|(_, until)| until);
+        if ends.is_none() && !opts.pin && until_iso.is_none() && (already_in_file || expected.is_some()) && val::py_eq(&old_val, &new_val) {
             return Ok(WriteResult::Unchanged(format!(
                 "{} settings set: {canon} is already {} in {}",
                 self.name,
@@ -692,6 +809,7 @@ impl Product {
             )));
         }
 
+        let ended = ends.is_some().then(|| timed::view(&Value::Object(pairs.clone()), canon, now).until).flatten();
         // Remove legacy `was` aliases when writing canonical key
         strip_legacy_aliases(&mut pairs, entry);
 
@@ -702,27 +820,42 @@ impl Product {
         } else {
             None
         };
-        let previous_raw = val::map_remove(&mut pairs, canon);
-        pairs.push((canon.to_string(), new_val.clone()));
-        timed::record_with_prior(
-            &mut pairs,
-            canon,
-            &new_val,
-            previous_raw.as_ref(),
-            until_iso.as_deref(),
-            credited_prior,
-        );
+        if let Some(held) = &under_end {
+            timed::edit_live(&mut pairs, canon, &new_val, held.after.as_ref());
+        } else {
+            let previous_raw = val::map_remove(&mut pairs, canon);
+            pairs.push((canon.to_string(), new_val.clone()));
+            timed::record_with_prior(
+                &mut pairs,
+                canon,
+                &new_val,
+                previous_raw.as_ref(),
+                until_iso.as_deref(),
+                credited_prior,
+            );
+        }
 
         // Step 1: Append intent row to `settings-changes.jsonl` BEFORE atomic rename
-        self.record_ledger_row("set", canon, [old_val.clone(), new_val.clone()], (who, opts.because, opts.project), Some(until_iso.as_deref()))?;
+        self.ledger_row_marked(
+            "set",
+            canon,
+            [old_val.clone(), new_val.clone()],
+            (who, opts.because, opts.project),
+            Some(until_iso.as_deref()),
+            ends.into_iter().map(|u| ("ended_until", u)).chain(ask_fields(opts)).collect(),
+        )?;
         // Step 2: Atomic publish of `settings.json`
         write_override_pairs(&target, pairs)?;
 
         let version = self.bump_version().map_err(WriteErr::Refused)?;
         let where_s = self.where_label(opts.project);
         let until_tail = until_iso.as_deref().map(|iso| format!(" until {iso}")).unwrap_or_default();
+        let headline = match &ended {
+            Some(when) => format!("{} settings set: {canon} stays {}, its end time ({when}) is gone, in {where_s}", self.name, val::repr_py(&new_val)),
+            None => format!("{} settings set: {canon} = {} (was {}){until_tail} in {where_s}", self.name, val::repr_py(&new_val), val::repr_py(&old_val)),
+        };
         let mut out = vec![
-            format!("{} settings set: {canon} = {} (was {}){until_tail} in {where_s}", self.name, val::repr_py(&new_val), val::repr_py(&old_val)),
+            headline,
             format!("  ledger: one intent row in {} beside {where_s}", products::CHANGES),
         ];
         if opts.pin && at_default {
@@ -735,9 +868,13 @@ impl Product {
                 val::repr_py(&host)
             ));
         }
+        if let Some(held) = &under_end {
+            out.insert(1, held.said());
+        }
         if until_iso.is_none() {
             out.extend(self.exemption_note(canon, &old_val, &new_val));
         }
+        out.extend(self.local_readers_note(canon, &new_val));
         Ok(WriteResult::Wrote { rc: 0, out, err: vec![], version, old_value: old_val, new_value: new_val, until: until_iso })
     }
 
@@ -878,6 +1015,8 @@ impl Product {
             expected_version: opts.expected_version,
             held_by: opts.held_by,
             accept_loss: opts.accept_loss,
+            other_side: opts.other_side,
+            watches: opts.watches,
             drop_dose: true,
             refuse_clear: opts.refuse_clear && emptied(&value),
         };
@@ -888,6 +1027,26 @@ impl Product {
             }
             WriteResult::Unchanged(_) => WriteResult::Unchanged(said("no override is written")),
             other => other,
+        })
+    }
+
+    /// One line when a write of the reader routes, or of the seats only a local model may read, leaves a route those seats
+    /// will skip (fleetd_infra::localread). Never a refusal: other seats may use the route.
+    fn local_readers_note(&self, key: &str, new: &Value) -> Option<String> {
+        use fleetd_infra::localread::{route_seat, shown_local, skip_line, KEY, ROUTES_KEY, SERVED_KEY};
+        if key != KEY && key != ROUTES_KEY { return None; }
+        let words = |k: &str| -> Vec<String> {
+            let held = if k == key { Some(new.clone()) } else { self.lookup(k, None).map(|(v, _)| v) };
+            held.as_ref().and_then(val::as_list).unwrap_or_default().iter().filter_map(Value::as_str).map(str::to_owned).collect()
+        };
+        let served = words(SERVED_KEY);
+        let record = |seat: &str| {
+            let path = self.state_root.join("fleetd-front/seats").join(format!("{seat}.json"));
+            serde_json::from_slice(&fleetd_infra::fs::read_regular(&path).ok()?).ok()
+        };
+        skip_line(&words(KEY), &words(ROUTES_KEY), |route| {
+            let seat = route_seat(route).filter(|s| !s.contains('/') && !s.contains(".."));
+            shown_local(route, &served, seat.and_then(record).as_ref())
         })
     }
 
@@ -997,7 +1156,8 @@ impl Product {
             if removed_val.is_some() {
                 let def = self.cat.default_of(k).cloned().unwrap_or(Value::Null);
                 let after = restored.clone().unwrap_or(def);
-                let mark = ended_until.iter().map(|u| ("ended_until", u.clone())).collect();
+                let mut mark: Vec<(&'static str, Value)> = ended_until.iter().map(|u| ("ended_until", u.clone())).collect();
+                mark.extend(ask_fields_for(opts.other_side, opts.watches));
                 self.ledger_row_marked("revert", k, [old_val.clone(), after.clone()], (who, opts.because, opts.project), None, mark)?;
                 last_old = old_val;
                 last_new = after;
@@ -1132,6 +1292,89 @@ impl Product {
     }
 }
 
+/// One live `--until` dose whose end is near and changes what the key reads: the value now, the value it falls back to,
+/// and who set it and why (the ledger's last `set` row for the key).
+#[derive(Clone, Debug)]
+pub struct Ending {
+    pub product: &'static str,
+    pub project: Option<String>,
+    pub key: String,
+    pub value: Value,
+    pub falls_to: Value,
+    pub until: String,
+    pub who: String,
+    pub why: String,
+}
+
+impl Ending {
+    /// The dose's identity: the same key dosed to another end is told again.
+    pub fn id(&self) -> String {
+        format!("{}/{}/{}@{}", self.product, self.project.as_deref().unwrap_or(""), self.key, self.until)
+    }
+}
+
+impl Product {
+    /// Every dose in the host override and, for a product with project overrides, in each project's, that ends within
+    /// `within_s` of `now` AND changes what the key reads then. The fallback is what the store itself answers just past
+    /// the end.
+    pub fn ending(&self, now: f64, within_s: f64) -> Result<Vec<Ending>, String> {
+        let mut files = vec![(None, self.own_path.clone())];
+        if let Some(root) = &self.projects_root {
+            let entries = match fs::read_dir(root) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(format!("{}: {e}", root.display())),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("{}: {e}", root.display()))?;
+                let Ok(project) = entry.file_name().into_string() else { continue };
+                if project == "_global" {
+                    continue;
+                }
+                if let Some(path) = self.project_override_path(&project).filter(|p| p.is_file()) {
+                    files.push((Some(project), path));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (project, path) in files {
+            let Ok(pairs) = read_override_pairs(&path) else {
+                return Err(format!("{} did not read", path.display()));
+            };
+            let doc = Value::Object(pairs);
+            let Some(Value::Object(records)) = doc.get(timed::RECORDS) else { continue };
+            for (key, _) in records {
+                let Some(until) = timed::view(&doc, key, now).until else { continue };
+                let Some(at) = fleetd_infra::settings_until::parse_until_str(&until) else { continue };
+                if at - now > within_s {
+                    continue;
+                }
+                let read = |when: f64| self.lookup_at(key, project.as_deref(), when).map_or(Value::Null, |(v, _)| v);
+                let (value, falls_to) = (read(now), read(at + 1.0));
+                if val::py_eq(&value, &falls_to) {
+                    continue;
+                }
+                let (who, why) = self.last_set(key, project.as_deref());
+                out.push(Ending { product: self.name, project: project.clone(), key: key.clone(), value, falls_to, until, who, why });
+            }
+        }
+        out.sort_by(|a, b| a.until.cmp(&b.until).then_with(|| a.key.cmp(&b.key)));
+        Ok(out)
+    }
+
+    /// Who last set `key` on this layer, and why; both empty when the ledger holds no row for it.
+    fn last_set(&self, key: &str, project: Option<&str>) -> (String, String) {
+        let text = |row: &Value, a: &str, b: &str| {
+            row.get(a).or_else(|| row.get(b)).and_then(Value::as_str).unwrap_or_default().to_string()
+        };
+        super::swings::read_rows(&self.changes_path(), key)
+            .into_iter()
+            .filter(|(_, row)| text(row, "op", "action") == "set" && row.get("project").and_then(Value::as_str) == project)
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map_or_else(Default::default, |(_, row)| (text(&row, "who", "by"), text(&row, "why", "because")))
+    }
+}
+
 /// The lapsed doses in one override's pairs at `now`: each `_settings_until` record `timed::view` reads as expired.
 fn lapses(pairs: &[(String, Value)], now: f64) -> Vec<Lapse> {
     let doc = Value::Object(pairs.to_vec());
@@ -1164,7 +1407,55 @@ struct ReadbackRow {
     credited: bool,
 }
 
+fn ask_fields(opts: &SetOpts<'_>) -> Vec<(&'static str, Value)> {
+    ask_fields_for(opts.other_side, opts.watches)
+}
+
+fn ask_fields_for(other_side: Option<&str>, watches: Option<&str>) -> Vec<(&'static str, Value)> {
+    let answer = |s: Option<&str>| {
+        s.filter(|s| !s.trim().is_empty()).map(|s| Value::Str(s.to_string()))
+    };
+    let mut out = Vec::new();
+    for (field, value) in [("other_side", answer(other_side)), ("watches", answer(watches))] {
+        if let Some(v) = value {
+            out.push((field, v));
+        }
+    }
+    out
+}
+
 fn read_readback_rows(path: &Path, key: &str, own_ledger: bool) -> Result<Vec<ReadbackRow>, WriteErr> {
+    match super::changes_cache::load(path) {
+        Ok(super::changes_cache::LedgerRead::Absent) => return Ok(Vec::new()),
+        Ok(super::changes_cache::LedgerRead::Cached(cached)) => {
+            let rows = cached
+                .readbacks_by_key
+                .get(key)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|r| ReadbackRow {
+                            ts: r.ts.clone(),
+                            phase: r.phase.clone(),
+                            was: r.was.clone(),
+                            new: r.new.clone(),
+                            credited: r.credited,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Ok(rows);
+        }
+        Err(super::changes_cache::LedgerErr::NotRegular) if own_ledger => {
+            return Err(WriteErr::Refused("settings changes ledger is not a regular file".to_string()));
+        }
+        Err(super::changes_cache::LedgerErr::NotRegular) => return Ok(Vec::new()),
+        Err(super::changes_cache::LedgerErr::Io(e)) if own_ledger => {
+            return Err(WriteErr::Refused(format!("settings changes ledger did not read: {e}")));
+        }
+        Err(super::changes_cache::LedgerErr::Io(_)) => return Ok(Vec::new()),
+        Ok(super::changes_cache::LedgerRead::TooLarge) => {}
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     let file = match fleetd_infra::fs::open_no_follow(path, &mut opts, true) {
@@ -1210,16 +1501,7 @@ fn read_readback_rows(path: &Path, key: &str, own_ledger: bool) -> Result<Vec<Re
         let Some([was, new]) = obj.get("change").and_then(val::as_list) else {
             continue;
         };
-        let overlap_empty = match obj.get("overlap") {
-            None | Some(Value::Null) => true,
-            Some(Value::Array(items)) => items.is_empty(),
-            _ => false,
-        };
-        let in_force_ok = matches!(
-            obj.get("in_force"),
-            None | Some(Value::Null) | Some(Value::Bool(true))
-        );
-        let credited = phase == "after" && overlap_empty && in_force_ok;
+        let credited = super::changes_cache::readback_credited(phase, &obj);
         let ts = obj.get("ts").and_then(Value::as_str).unwrap_or("").to_string();
         out.push(ReadbackRow {
             ts,

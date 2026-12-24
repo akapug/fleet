@@ -5,13 +5,17 @@ package main
 //	fab work install-guard --registered [--repos-from FILE] [--apply]
 //	                                                          the sweep: every registered checkout (and each line of FILE);
 //	                                                          its dry run lists every repository x hook it would rewrite
+//	fab work install-guard ... [--downgrade-push-tests]      fleetd's named drop: a leak chain whose kept pre-push still
+//	                                                          runs the push-tests rung is refused without it; the dropped
+//	                                                          hook is kept as pre-push.push-tests-preimage and logged
 //
 // ARMED IS READ BACK, never an exit code. After the installer ran, each repository's effective chain is read back
 // (verifyGuardChain, current_guardverify.go): exit 0 only when every door is the sealed native guard; not_armed and unknown exit
 // 1 with the reason.
 //
 // REFUSED BY NAME: --restore (it removes hooks; this client deletes nothing it did not create in this call), a profile
-// other than leak or rail, and any word this verb does not take.
+// other than leak or rail, and any word this verb does not take. --downgrade-push-tests is passed through verbatim:
+// fleetd keeps the dropped pre-push as its rollback preimage and logs the drop, so the word is the ask, never implied.
 
 import (
 	"bytes"
@@ -23,9 +27,9 @@ import (
 	"strings"
 )
 
-const installGuardUsage = "usage: fab work install-guard [--repo DIR]... [--registered] [--repos-from FILE] [--apply [--profile leak|rail]]"
+const installGuardUsage = "usage: fab work install-guard [--repo DIR]... [--registered] [--repos-from FILE] [--apply [--profile leak|rail]] [--downgrade-push-tests]"
 
-// guardFleetd is the estate's live fleetd, the guard's installer and the binary every hook it writes runs; a test plants its own.
+// guardFleetd is the estate's live fleetd, the guard's installer; the hooks it writes run the release it is of. A test plants its own.
 var guardFleetd = func() (string, error) {
 	home, err := guardFleetHome()
 	if err != nil || home == "" {
@@ -60,7 +64,7 @@ func serveInstallGuard(args []string, call routeCall) routeOutcome {
 // a refused argv.
 func installGuard(argv []string, out, errw io.Writer) int {
 	var repos, sweep []string
-	apply, profile := false, ""
+	apply, profile, downgrade := false, "", false
 	for i := 0; i < len(argv); i++ {
 		switch w := argv[i]; {
 		case w == "-h" || w == "--help":
@@ -68,6 +72,8 @@ func installGuard(argv []string, out, errw io.Writer) int {
 			return 0
 		case w == "--apply":
 			apply = true
+		case w == "--downgrade-push-tests":
+			downgrade = true
 		case w == "--registered" || w == "--all-registered":
 			sweep = append(sweep, "--registered")
 		case (w == "--repo" || w == "--profile" || w == "--repos-from") && i+1 < len(argv):
@@ -134,6 +140,9 @@ func installGuard(argv []string, out, errw io.Writer) int {
 		if profile != "" {
 			run = append(run, "--profile", profile)
 		}
+	}
+	if downgrade {
+		run = append(run, "--downgrade-push-tests")
 	}
 	code := guardInstallRun(run, out, errw)
 	if code != 0 {

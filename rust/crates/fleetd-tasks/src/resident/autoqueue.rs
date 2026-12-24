@@ -1,373 +1,621 @@
-//!   tick `auto-queue`   every `land.autoqueue_look_s` (default 120 s): for each seat listed in `land.autoqueue_seats`
-//!   (default [] = off), each of its pushed lane tips (`Binds.surfaces`), the pure
-//!   `lane_passes::autoqueue_decide`; at most one tip per seat per pass is queued through
-//!   `Binds.queue` (the door scripts/land --queue uses), and the ticket id is posted in the
-//!   seat's standing room (one keyed row per tip; a tip the queue refuses is retried next look).
+//! So this pass acts on records already written: the lane refs, the lane's claim (branch.LANE.fabLeaseHolder),
+//! fab's TEST jobs and the engine's own log.
 //!
-//! The pass runs on its own worker thread, never on duty 5's one clock (a `--queue` caller waits minutes for its ticket):
-//! a look books the last worker's answer and starts the next only when none runs.
+//!   tick auto-queue   every land.autoqueue_look_s, in every project whose engine stands: a pushed tip that is green on its
+//!   own sha, not on main, quiet for land.autoqueue_quiet_s, younger than land.autoqueue_max_age_h and
+//!   never asked of the engine goes in at the signed door in the name of the seat that owns the lane, at
+//!   most one a seat and look, the oldest first. A tip whose folder is not on this machine, or stands
+//!   elsewhere, is not handed in: its author gets one row with the command. So does the author of one that
+//!   it called dropped in a room, whose work main has already, or that brings only tests; one it released
+//!   as superseded is left alone.
 //!
-//! OFF by default: `land.autoqueue_seats` names the seats, and nothing else turns the queueing on. The same worker also
-//! runs the agreed-but-not-landed leg ([`super::agreedowed`], `land.agreed_owed.*`, on by default), which only asks.
+//! A tip is handed in once. The ledger names it before the order is written, so a process that dies in between hands it in
+//! never and not twice; the engine's refusal is an answer like any other. Nobody waits at a terminal for that answer, so the
+//! pass sends it to the seat; one that came while no pass waited is read from the engine's log at a later look.
+//!
+//! The pass runs on its own worker thread, never on duty 5's one clock: the engine's answer takes minutes.
+//!
+//! OFF by default: land.autoqueue_seats names the seats ("*": every seat), and nothing else turns it on.
 
-use super::agreedowed::{Agreed, Knobs as OwedKnobs, Leg};
 use super::{secs, Tell};
 use fleetd_bones::clock::{Body, Ctx, Mount, Outcome};
-use fleetd_bones::lane_passes::{autoqueue_decide, AutoQueueCommit, AutoQueueDecision};
-use fleetd_bones::threads::Queued;
 use fleetd_bones::Bones;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub const TICK: &str = "timer:kernel:tick:auto-queue";
 
-/// One pushed lane tip of a seat: its lane (`lane/<name>`), its sha and its commits over base (newest first).
-#[derive(Clone, Debug, Default)]
-pub struct Surface {
-    pub lane: String,
-    pub tip: String,
-    pub commits: Vec<AutoQueueCommit>,
+/// A project whose changes the landing engine takes: its name, its checkout on this machine and its trunk.
+#[derive(Clone, Debug)]
+pub struct Place {
+    pub project: String,
+    pub root: PathBuf,
+    pub trunk: String,
 }
 
-/// The listed seats' pushed lane surfaces: seat -> its surfaces, newest tip first.
-pub type Surfaces = Arc<dyn Fn(&[String]) -> Result<Vec<(String, Surface)>, String> + Send + Sync>;
-
-/// What the decision reads besides the surfaces: fab's job rows, the open tickets, and `land_runs.jsonl`'s rows.
-pub struct Snapshot {
-    pub jobs: Vec<Value>,
-    pub queued: Queued,
-    pub land_runs: Vec<Value>,
-}
-pub type Read = Arc<dyn Fn() -> Result<Snapshot, String> + Send + Sync>;
-
-/// What the land door answered for one queued tip.
+/// What became of one tip at the signed door.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum QueueOutcome {
-    /// Admitted (`QUEUED <sha> <ticket>`), already answered (`RESULT already|pushed`), or waiter still writing (`""`).
-    Queued(String),
-    /// Held at the door by admission backpressure (`land: queue full:` / `land.admit.backlog_minutes` or
-    /// `land.admit_p0_only_until`, exit 2): the door is doing its job, so the pass succeeds cleanly without
-    /// recording the tip in the ledger or posting a queued row, and retries on the next look once the queue drains.
-    Deferred(String),
+pub enum Door {
+    /// The engine's answer: whether it is on main, and its lines.
+    Answered(bool, String),
+    /// The order stands and has no answer yet, or nobody can say. It is not given a second time.
+    Sent(String),
+    /// Nothing was ordered, and only the lane's author can change why.
+    Not(String),
 }
 
-/// The queue door: (seat, lane, tip) -> [`QueueOutcome::Queued`] with the ticket id (or `""` when already answered or
-/// the waiter is still running), [`QueueOutcome::Deferred`] on admission backpressure, else why it failed.
-pub type QueueDoor = Arc<dyn Fn(&str, &str, &str) -> Result<QueueOutcome, String> + Send + Sync>;
-
-/// Live fab settings lookup (`land.autoqueue_seats`, `land.autoqueue_look_s`): None when unset/default.
+/// Every project that takes orders now, or why one could not be read.
+pub type Places = Arc<dyn Fn() -> Result<Vec<Place>, String> + Send + Sync>;
+/// One git read in a checkout.
+pub type Git = Arc<dyn Fn(&Path, &[&str]) -> Result<String, String> + Send + Sync>;
+/// One page of a checkout's jobs, the newest first, below this row number, and since when (in seconds) fab still has every
+/// job, if it has thrown older ones away.
+pub type Jobs = Arc<dyn Fn(&Path, Option<i64>) -> Result<Page, String> + Send + Sync>;
+pub type Page = (Vec<Value>, Option<f64>);
+/// Of these tips the ones the engine of this project was ever asked for, each with its answer if it has one.
+pub type Asked = Arc<dyn Fn(&str, &[String]) -> Result<BTreeMap<String, Option<String>>, String> + Send + Sync>;
+/// (seat, words): what this seat wrote in the rooms of late with these words in it.
+pub type Wrote = Arc<dyn Fn(&str, &str) -> Result<Vec<String>, String> + Send + Sync>;
+/// Tells the author, by the name of its change, that it goes in now.
+pub type Going<'a> = &'a dyn Fn(&str) -> Result<(), String>;
+/// (seat, folder, tip, going): hands exactly this tip in as this seat. Going is called right before the order is given, and
+/// where it fails none is. Err: nothing was ordered, and a later look may try again.
+pub type HandIn = Arc<dyn Fn(&str, &Path, &str, Going) -> Result<Door, String> + Send + Sync>;
+/// Live fab settings lookup: None when unset.
 pub type Setting = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 
-pub fn lane_surfaces(
-    seats: &[String],
-    jobs: &[Value],
-    lanes_of_tip: &BTreeMap<String, Vec<String>>,
-    git: &dyn Fn(&[&str]) -> Result<String, String>,
-) -> Result<Vec<(String, Surface)>, String> {
-    let mut wanted: Vec<(String, String, String)> = Vec::new();
-    for job in jobs {
-        if job.get("kind").and_then(Value::as_str) != Some("TEST")
-            || job.get("state").and_then(Value::as_str) != Some("SUCCEEDED")
-            || job.get("exit_code").and_then(Value::as_i64) != Some(0)
-        {
-            continue;
+/// A pushed lane that is not on main: its branch, its newest tip and what this machine knows of it.
+#[derive(Clone, Debug)]
+struct Lane {
+    branch: String,
+    tip: String,
+    /// When its newest commit was made.
+    made: f64,
+    /// The seat that claimed it.
+    holder: Option<String>,
+    /// The worktree that has the branch out, and the commit it stands at.
+    folder: Option<(PathBuf, String)>,
+}
+
+type AskGit<'a> = &'a dyn Fn(&[&str]) -> Result<String, String>;
+
+/// The lanes younger than max_age_s: one call for the refs, one for the claims, one for the worktrees.
+fn young_lanes(trunk: &str, now: f64, max_age_s: f64, git: AskGit) -> Result<Vec<Lane>, String> {
+    const REMOTE: &str = "refs/remotes/origin/";
+    let main = format!("--no-merged={REMOTE}{trunk}");
+    let refs = git(&["for-each-ref", &main, "--format=%(objectname) %(committerdate:unix) %(refname)", "refs/remotes/origin/lane/"])?;
+    let mut lanes: Vec<Lane> = refs
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let (tip, made, name) = (words.next()?, words.next()?.parse::<f64>().ok()?, words.next()?);
+            Some(Lane { branch: name.strip_prefix(REMOTE)?.to_owned(), tip: tip.to_owned(), made, holder: None, folder: None })
+        })
+        .filter(|l| now - l.made < max_age_s)
+        .collect();
+    if lanes.is_empty() {
+        return Ok(lanes);
+    }
+    let claims = git(&["config", "--get-regexp", r"^branch\..*\.fableaseholder$"])?;
+    let claims: HashMap<&str, &str> = claims
+        .lines()
+        .filter_map(|l| {
+            let (key, seat) = l.split_once(' ')?;
+            Some((key.strip_prefix("branch.")?.strip_suffix(".fableaseholder")?, seat.trim()))
+        })
+        .collect();
+    let trees = git(&["worktree", "list", "--porcelain"])?;
+    let mut out: HashMap<&str, (PathBuf, String)> = HashMap::new();
+    for tree in trees.split("\n\n") {
+        let word = |key: &str| tree.lines().find_map(|l| l.strip_prefix(key));
+        if let (Some(dir), Some(head), Some(branch)) = (word("worktree "), word("HEAD "), word("branch refs/heads/")) {
+            out.insert(branch, (dir.into(), head.to_owned()));
         }
-        let Some(tip) = job.get("tip").and_then(Value::as_str) else { continue };
-        let Some(lanes) = lanes_of_tip.get(tip) else { continue };
-        let Some(serves) = job.get("serves").and_then(Value::as_object) else { continue };
-        let Some(seat) = serves.get("seat").and_then(Value::as_str) else { continue };
-        if !seats.iter().any(|s| s == seat) {
-            continue;
+    }
+    for lane in &mut lanes {
+        lane.holder = claims.get(lane.branch.as_str()).filter(|s| !s.is_empty()).map(|s| (*s).to_owned());
+        lane.folder = out.remove(lane.branch.as_str());
+    }
+    Ok(lanes)
+}
+
+/// Whether main has the lane's work already: merging it changes nothing, or main has every one of its patches. The same
+/// two questions the owed line asks (fleetd-hooks facts/owed_by.rs).
+fn on_main(trunk: &str, tip: &str, git: AskGit) -> Result<bool, String> {
+    let main = format!("refs/remotes/origin/{trunk}");
+    let tree = git(&["rev-parse", &format!("{main}^{{tree}}")])?;
+    if git(&["merge-tree", "--write-tree", &main, tip])?.lines().next().map(str::trim) == Some(tree.trim()) {
+        return Ok(true);
+    }
+    let patches = git(&["cherry", &main, tip])?;
+    Ok(!patches.trim().is_empty() && patches.lines().all(|l| l.starts_with('-')))
+}
+
+/// The row in which its author called the lane dropped. A room is prose, so this only makes the pass ask.
+fn called_dropped(lane: &Lane, rows: &[String]) -> Option<String> {
+    let name = lane.branch.strip_prefix("lane/").unwrap_or(&lane.branch);
+    let tip = lane.tip.get(..10).unwrap_or(&lane.tip);
+    let named = |row: &str| {
+        let whole = |(at, _): (usize, &str)| !row[at + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        row.contains(tip) || row.match_indices(name).any(whole)
+    };
+    let word = |row: &str| ["dropped", "superseded", "archived", "abandoned"].iter().any(|w| row.to_lowercase().contains(w));
+    rows.iter().rfind(|row| named(row) && word(row)).map(|row| row.split_whitespace().next().unwrap_or_default().to_owned())
+}
+
+/// Whether the lane brings nothing but tests: the red half of a pair, or a cure of a test. Only its author knows which.
+fn only_tests(trunk: &str, tip: &str, git: AskGit) -> Result<bool, String> {
+    let range = format!("refs/remotes/origin/{trunk}..{tip}");
+    let log = git(&["log", "--no-merges", "--name-only", "--format=%x1e%s", &range])?;
+    let test_path = |p: &str| {
+        let low = p.to_ascii_lowercase();
+        low.contains("/tests/") || low.contains("/test/") || low.ends_with("_test.rs") || low.ends_with("_tests.rs") || low.contains("test_")
+    };
+    if log.split('\u{1e}').skip(1).all(|commit| {
+        let (subject, paths) = commit.split_once('\n').unwrap_or((commit, ""));
+        let mut paths = paths.lines().filter(|p| !p.trim().is_empty()).peekable();
+        subject.starts_with("test:") || subject.starts_with("test(") || (paths.peek().is_some() && paths.all(test_path))
+    }) {
+        return Ok(true);
+    }
+    // A cure put in and taken out again leaves only the tests.
+    let left = git(&["diff", "--name-only", &format!("refs/remotes/origin/{trunk}...{tip}")])?;
+    Ok(left.lines().all(test_path))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    Green,
+    Red,
+    Runs,
+    /// Called off, or nobody knows: it says nothing.
+    Not,
+}
+
+#[derive(Debug)]
+struct Job {
+    id: String,
+    tip: String,
+    ended: Ended,
+    created: f64,
+    /// When it ended; when it was sent, while it has not.
+    at: f64,
+    seat: Option<String>,
+    lane: Option<String>,
+    command: u64,
+}
+
+impl Job {
+    fn read(row: &Value) -> Option<Job> {
+        let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        if row["kind"] != "TEST" {
+            return None;
         }
-        let lane = match serves.get("lane").and_then(Value::as_str).filter(|l| !l.is_empty()) {
-            Some(named) => {
-                let Some(matched) = lanes.iter().find(|l| named == l.as_str() || named == format!("lane/{l}").as_str()) else {
-                    continue;
-                };
-                matched.clone()
-            }
-            // No lane named: only a tip ONE lane ref points at is the seat's; several refs at one tip leave which lane it
-            // means unknown, so none is taken (never the alphabetically first).
-            None => {
-                let [only] = lanes.as_slice() else { continue };
-                only.clone()
-            }
+        let ended = match (row["state"].as_str()?, row["exit_code"].as_i64()) {
+            ("SUCCEEDED", Some(0)) => Ended::Green,
+            ("SUCCEEDED" | "FAILED", _) => Ended::Red,
+            ("CANCELLED" | "UNKNOWN", _) => Ended::Not,
+            _ => Ended::Runs,
         };
-        // A lane another seat's own job names (serves.lane) is that seat's: a listed seat that tested someone else's
-        // lane tip (a review) never queues it as its own.
-        if lane_named_by_another_seat(jobs, seat, &lane) {
-            continue;
-        }
-        let key = (seat.to_owned(), lane, (*tip).to_owned());
-        if !wanted.contains(&key) {
-            wanted.push(key);
-        }
+        let created = created(row)?;
+        let mut command = DefaultHasher::new();
+        row["argv"].to_string().hash(&mut command);
+        Some(Job {
+            id: text(row, "job_id")?,
+            tip: text(row, "tip")?,
+            ended,
+            created,
+            at: row["finished_ms"].as_f64().map_or(created, |ms| ms / 1000.0),
+            seat: text(&row["serves"], "seat"),
+            lane: text(&row["serves"], "lane"),
+            command: command.finish(),
+        })
     }
-    let mut out = Vec::new();
-    for (seat, lane, tip) in wanted {
-        let spec = format!("origin/main..{tip}");
-        let log = git(&["log", "--no-merges", "--name-only", "--format=%x1e%H%x1f%s", "-n", "20", spec.as_str()])?;
-        let mut commits = Vec::new();
-        for rec in log.split('\u{1e}') {
-            let rec = rec.trim_matches(|c| c == '\n' || c == ' ');
-            if rec.is_empty() { continue; }
-            let mut lines = rec.lines();
-            let Some(head) = lines.next() else { continue };
-            let mut hp = head.splitn(2, '\u{1f}');
-            let (Some(sha), Some(subject)) = (hp.next(), hp.next()) else { continue };
-            let paths: Vec<String> = lines.map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
-            commits.push(AutoQueueCommit { sha: sha.to_owned(), subject: subject.to_owned(), paths });
-        }
-        out.push((seat, Surface { lane, tip, commits }));
-    }
-    Ok(out)
 }
 
-/// Whether a job of a seat other than `seat` names `lane` (bare, or `lane/<lane>`) in its `serves.lane`.
-fn lane_named_by_another_seat(jobs: &[Value], seat: &str, lane: &str) -> bool {
-    jobs.iter().any(|j| {
-        let Some(serves) = j.get("serves").and_then(Value::as_object) else { return false };
-        let other = serves.get("seat").and_then(Value::as_str).is_some_and(|s| s != seat);
-        let named = serves.get("lane").and_then(Value::as_str).is_some_and(|l| l == lane || l.strip_prefix("lane/") == Some(lane));
-        other && named
-    })
+fn created(row: &Value) -> Option<f64> {
+    row["created_ms"].as_f64().map(|ms| ms / 1000.0)
 }
 
-/// The lane refs of the measured checkout's `origin/lane/*` as `tip -> lane names` (the `lane/` prefix stripped), one
-/// `git for-each-ref` over every lane ref. Keeping every lane ref at a tip ensures a job naming a second ref at that
-/// commit is never masked by an earlier ref alphabetically.
-pub fn lane_refs_by_tip(git: &dyn Fn(&[&str]) -> Result<String, String>) -> Result<BTreeMap<String, Vec<String>>, String> {
-    let prefixes = vec!["refs/remotes/origin/lane/".to_owned()];
-    let refs = git(&["for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/origin/lane/"])?;
-    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for line in refs.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(refname), Some(tip)) = (parts.next(), parts.next()) else { continue };
-        if let Some(lane) = fleetd_bones::threads::lane_of_source(refname, &prefixes) {
-            let entry = out.entry(tip.to_owned()).or_default();
-            if !entry.contains(&lane) {
-                entry.push(lane);
+/// So many pages of jobs one look asks for. The first looks after a start reach further back each time.
+const PAGES: usize = 12;
+/// A job that still ran this long after it was sent is not asked for again, and holds nothing up.
+const LATE_S: f64 = 7200.0;
+
+/// The jobs of one project by id, without a gap from the newest one down to where the looks have reached. A row
+/// number is a place in fab's list of now, and falls when fab throws old jobs away, so it only says where the next
+/// page begins: there it repeats some rows and leaves none out.
+#[derive(Debug)]
+struct Book {
+    jobs: HashMap<String, Job>,
+    /// When the newest one was sent.
+    top: f64,
+    low: i64,
+    /// Every job sent since then is in here.
+    since: f64,
+}
+
+impl Default for Book {
+    fn default() -> Self {
+        Book { jobs: HashMap::new(), top: f64::NEG_INFINITY, low: i64::MAX, since: f64::INFINITY }
+    }
+}
+
+impl Book {
+    /// Reads what is new, down past whatever still ran on one of these tips, then further back until it holds all jobs sent
+    /// since from.
+    fn look(&mut self, page: &dyn Fn(Option<i64>) -> Result<Page, String>, tips: &BTreeSet<&str>, now: f64, from: f64) -> Result<(), String> {
+        let runs = |j: &Job| j.ended == Ended::Runs && now - j.created < LATE_S && tips.contains(j.tip.as_str());
+        let known = self.jobs.values().filter(|j| runs(j)).map(|j| j.created).fold(self.top, f64::min) - 1.0;
+        let (mut top, mut low, mut since, mut joined) = (self.top, i64::MAX, f64::INFINITY, false);
+        for _ in 0..PAGES {
+            let (rows, whole) = page((low < i64::MAX).then_some(low))?;
+            let end = rows.iter().filter_map(|r| r["rid"].as_i64()).min();
+            // Below the last row there may have been more once.
+            since = if end.is_some() { rows.iter().filter_map(created).fold(since, f64::min) } else { whole.unwrap_or(f64::NEG_INFINITY).min(if joined { since } else { f64::INFINITY }) };
+            top = rows.iter().filter_map(created).fold(top, f64::max);
+            low = end.unwrap_or(low);
+            self.jobs.extend(rows.iter().filter_map(Job::read).map(|j| (j.id.clone(), j)));
+            if !joined && since <= known {
+                (joined, low, since) = (true, low.min(self.low), since.min(self.since));
+            }
+            if since <= from || end.is_none() {
+                break;
             }
         }
+        // Where the pages did not reach what was known, the jobs between are missing: all below is read again.
+        self.jobs.retain(|_, j| j.created >= since && j.created >= from);
+        (self.top, self.low, self.since) = (top, low, since);
+        Ok(())
     }
-    Ok(out)
-}
 
-/// Whether the door's LAST line (its exit-2 refusal: `admit_refuse` and `admit_window` print it and return 2, with no
-/// EXIT trap after) is admission backpressure. Only that line counts: an earlier admitting line (`land: queue full: ...,
-/// but this tip replaces ticket T: admitted`, `land: warning: ... so land.admit.backlog_minutes admits`) before an
-/// unrelated exit 2 is a real failure that must still fail the pass, never a silent deferral.
-fn is_admission_backpressure(why: &str) -> bool {
-    let lower = why.trim().to_ascii_lowercase();
-    (lower.starts_with("land: queue full:") && !lower.contains(", but ")) || lower.starts_with("land: land.admit_p0_only_until=")
-}
+    /// The jobs of a tip, the newest last.
+    fn of(&self, tip: &str) -> Vec<&Job> {
+        let mut of: Vec<&Job> = self.jobs.values().filter(|j| j.tip == tip).collect();
+        of.sort_by(|a, b| a.created.total_cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+        of
+    }
 
-/// What the land door's answer to `scripts/land --queue <tip>` means: `Ok(QueueOutcome::Queued(ticket))` when the door
-/// queued the tip, from its `QUEUED <queued> <ticket>` line where `<queued>` is the tip itself or a stacked commit
-/// carrying it (`scripts/land` prints the queued tip, which `STACKED` may have replaced with a merge carrying both or
-/// an existing waiting ticket whose tip already holds it); `Ok(QueueOutcome::Queued(""))` when the tip was already
-/// answered (`RESULT already|pushed`) or the waiter is still running (exit 5, its ticket being written);
-/// `Ok(QueueOutcome::Deferred(why))` when the door held the tip on admission backpressure (`queue full` / satiety or
-/// `land.admit_p0_only_until`, exit 2); and `Err(why)` on any other exit or a `QUEUED` line naming a sha that is
-/// neither the tip, a valid hex prefix of it, nor a stacked commit holding it (a mismatched answer is never booked as
-/// this tip's ticket).
-pub fn queue_answer(code: Option<i32>, out: &str, tip: Option<&str>) -> Result<QueueOutcome, String> {
-    if let Some(line) = out.lines().find_map(|l| l.trim().strip_prefix("QUEUED ")) {
-        let mut words = line.split_whitespace();
-        let queued = words.next().unwrap_or("");
-        let ticket = words.next().unwrap_or("");
-        if !ticket.is_empty() {
-            if let Some(tip) = tip.map(str::trim).filter(|t| !t.is_empty()) {
-                let same = sha_matches(tip, queued);
-                if !same && !queued_holds_tip(queued, ticket, tip, out) {
-                    return Err(format!("the land door answered QUEUED {queued} {ticket}, which is neither tip {tip} nor a merge holding it"));
+    /// When the last test of this tip ended and which it was, if it is green: the newest answer of every command that ran
+    /// on it, and nothing runs there now.
+    fn green(&self, tip: &str, now: f64) -> Option<(f64, String)> {
+        let (mut newest, mut last) = (HashMap::new(), (f64::NEG_INFINITY, ""));
+        for job in self.of(tip) {
+            match job.ended {
+                Ended::Runs if now - job.created < LATE_S => return None,
+                Ended::Green | Ended::Red => {
+                    newest.insert(job.command, job.ended);
+                    if job.at >= last.0 {
+                        last = (job.at, &job.id);
+                    }
                 }
+                _ => {}
             }
-            return Ok(QueueOutcome::Queued(ticket.to_owned()));
+        }
+        (!newest.is_empty() && newest.values().all(|e| *e == Ended::Green)).then(|| (last.0, last.1.to_owned()))
+    }
+
+    /// Whose lane it is: the seat that claimed it, else the one seat whose jobs on this tip name it. A seat that only
+    /// tested the tip of another is never taken for its author.
+    fn owner(&self, lane: &Lane) -> Option<String> {
+        if lane.holder.is_some() {
+            return lane.holder.clone();
+        }
+        let named: BTreeSet<&str> = self.jobs.values().filter(|j| j.lane.as_deref() == Some(&lane.branch)).filter_map(|j| j.seat.as_deref()).collect();
+        let here = self.of(&lane.tip).iter().any(|j| j.lane.as_deref() == Some(&lane.branch));
+        match named.into_iter().collect::<Vec<_>>()[..] {
+            [seat] if here => Some((*seat).to_owned()),
+            _ => None,
         }
     }
-    if out.lines().any(|l| l.trim().starts_with("RESULT already") || l.trim().starts_with("RESULT pushed")) {
-        return Ok(QueueOutcome::Queued(String::new()));
-    }
-    if code == Some(5) {
-        return Ok(QueueOutcome::Queued(String::new()));
-    }
-    let why = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output").trim().to_owned();
-    if code == Some(2) && is_admission_backpressure(&why) {
-        return Ok(QueueOutcome::Deferred(why));
-    }
-    Err(format!("land door exit {:?}: {why}", code))
-}
-
-fn sha_matches(a: &str, b: &str) -> bool {
-    !a.is_empty()
-        && !b.is_empty()
-        && (a == b
-            || (a.len() >= 7
-                && b.len() >= 7
-                && a.bytes().all(|c| c.is_ascii_hexdigit())
-                && b.bytes().all(|c| c.is_ascii_hexdigit())
-                && (a.starts_with(b) || b.starts_with(a))))
-}
-
-/// Whether `queued` is a stacked commit `scripts/land --queue` printed for this tip: either a merge commit
-/// (`STACKED <orig> onto ticket <id> (...): <merge> carries both ...`, scripts/land:3256) or an existing queued
-/// ticket whose tip already holds `<orig>` (`STACKED <orig> onto ticket <ticket> (... at <queued>), whose tip
-/// already holds it: ...`, scripts/land:3236-3237).
-fn queued_holds_tip(queued: &str, ticket: &str, tip: &str, out: &str) -> bool {
-    out.lines().any(|l| {
-        let Some(rest) = l.trim().strip_prefix("STACKED ") else { return false };
-        let orig = rest.split_whitespace().next().unwrap_or("");
-        if !sha_matches(orig, tip) {
-            return false;
-        }
-        rest.contains(&format!(": {queued} carries both"))
-            || (rest.contains(&format!(" onto ticket {ticket} ("))
-                && rest.contains(&format!(" at {queued}), whose tip already holds it:")))
-    })
 }
 
 struct Knobs {
     seats: Vec<String>,
     look_s: f64,
+    quiet_s: f64,
+    max_age_s: f64,
 }
 
 impl Knobs {
     fn from_lookup(get: &dyn Fn(&str) -> Option<Value>) -> Result<Knobs, String> {
-        let mut seats: Vec<String> = match get("land.autoqueue_seats") {
+        let seats: Vec<String> = match get("land.autoqueue_seats") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()).collect(),
             Some(Value::String(s)) => s.split([',', ' ']).map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()).collect(),
             Some(x) => return Err(format!("land.autoqueue_seats: {x} is not a words list")),
         };
-        // Each seat gets one turn, in the order first listed, for both forms of the setting.
-        let mut seen = std::collections::BTreeSet::new();
-        seats.retain(|seat| seen.insert(seat.clone()));
-        let look_s = match get("land.autoqueue_look_s") {
-            None | Some(Value::Null) => 120.0,
-            Some(x) => x.as_f64().filter(|n| (30.0..=3600.0).contains(n)).ok_or_else(|| format!("land.autoqueue_look_s: {x} is not a number in 30..=3600"))?,
+        let number = |key: &str, default: f64, from: f64, to: f64| match get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(x) => x.as_f64().filter(|n| (from..=to).contains(n)).ok_or_else(|| format!("{key}: {x} is not a number in {from}..={to}")),
         };
-        Ok(Knobs { seats, look_s })
+        Ok(Knobs {
+            seats,
+            look_s: number("land.autoqueue_look_s", 120.0, 30.0, 3600.0)?,
+            quiet_s: number("land.autoqueue_quiet_s", 600.0, 0.0, 86_400.0)?,
+            max_age_s: number("land.autoqueue_max_age_h", 24.0, 1.0, 168.0)? * 3600.0,
+        })
     }
 
-    #[cfg(test)]
-    fn of(v: &Map<String, Value>) -> Result<Knobs, String> {
-        Self::from_lookup(&|k| v.get(k).cloned())
-    }
-}
-
-/// The row the seat reads when its tip was queued: the ticket and its lane, for the seat's own log.
-pub fn queued_line(seat: &str, lane: &str, tip: &str, ticket: &str) -> String {
-    let short: String = tip.chars().take(12).collect();
-    if ticket.is_empty() {
-        format!("[fleet] auto-queue: your green lane {lane} tip {short} was handed to the land queue for {seat} by land.autoqueue_seats; the ticket is being written (fleet land trains).")
-    } else {
-        format!("[fleet] auto-queue: your green lane {lane} tip {short} is queued for {seat} as ticket {ticket}; no action needed (fleet land trains).")
+    fn names(&self, seat: &str) -> bool {
+        self.seats.iter().any(|s| s == "*" || s == seat)
     }
 }
 
-struct Tick {
-    surfaces: Surfaces,
-    read: Read,
-    queue: QueueDoor,
-    tell: Tell,
-    ledger: Ledger,
-}
-
-/// `<global>/.state/autoqueue/queued.json`: the tips already queued, so a tip queued once is never posted twice.
+/// GLOBAL/.state/autoqueue/tips.json: every tip this pass is done with, by its sha, with what it did. One it handed in and
+/// whose author has not heard the answer is owed.
 struct Ledger(PathBuf);
+
+/// Longer than any lane is young.
+const KEPT_S: f64 = 30.0 * 86_400.0;
 
 impl Ledger {
     fn under(global: &Path) -> Ledger {
-        Ledger(global.join(".state").join("autoqueue"))
+        Ledger(global.join(".state/autoqueue/tips.json"))
     }
 
-    fn doc(&self) -> Map<String, Value> {
-        fleetd_infra::fs::read_regular(&self.0.join("queued.json")).ok().and_then(|b| fleetd_infra::json::decode(&b).ok()).unwrap_or_default()
+    /// One that is there and does not read is an error: read as empty, every tip in it would be handed in again.
+    fn doc(&self) -> Result<Map<String, Value>, String> {
+        let why = |e: String| format!("{}: {e}", self.0.display());
+        match fleetd_infra::fs::read_regular(&self.0) {
+            Ok(bytes) => fleetd_infra::json::decode(&bytes).map_err(|e| why(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+            Err(e) => Err(why(e.to_string())),
+        }
     }
 
-    fn write(&self, doc: &Map<String, Value>) {
-        let _ = std::fs::create_dir_all(&self.0);
+    fn write(&self, doc: &Map<String, Value>) -> Result<(), String> {
+        let why = |e: String| format!("{}: {e}", self.0.display());
+        self.0.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(|e| why(e.to_string()))?;
         let bytes = Value::Object(doc.clone()).to_string();
-        let _ = fleetd_infra::fs::replace_atomic(&self.0.join("queued.json"), bytes.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
+        fleetd_infra::fs::replace_atomic(&self.0, bytes.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| why(e.to_string()))
     }
 }
 
+/// A finished lane that nobody handed in, its author, and why only the author may hand it in.
+struct Found {
+    project: String,
+    seat: String,
+    lane: Lane,
+    /// The test that ended last, green.
+    job: String,
+    hold: Option<String>,
+}
+
+impl Found {
+    fn row(&self, what: &str, now: f64) -> Value {
+        json!({"project": self.project, "seat": self.seat, "lane": self.lane.branch, "what": what, "at": now})
+    }
+
+    fn short(&self) -> &str {
+        self.lane.tip.get(..12).unwrap_or(&self.lane.tip)
+    }
+}
+
+/// What the author hears of a tip that was handed in for it.
+fn answer_line(lane: &str, tip: &str, said: &str) -> String {
+    let short = tip.get(..12).unwrap_or(tip);
+    format!("[fleet] auto-queue: {lane} {short}, handed in for you, has its answer. {said}")
+}
+
+/// What the author hears when it is handed in: which lane, why, and how to take it back.
+fn going_line(lane: &str, tip: &str, job: &str, change: &str) -> String {
+    let short = tip.get(..12).unwrap_or(tip);
+    format!("[fleet] auto-queue: {lane} {short} handed in for you, green on {job}. Once it is on main, this takes it out again: fleet land undo {change} WHY")
+}
+
+struct Tick {
+    binds: Reads,
+    /// Where `fab work release --superseded` files its receipts.
+    state: PathBuf,
+    ledger: Ledger,
+    books: Mutex<HashMap<String, Book>>,
+}
+
+struct Reads {
+    places: Places,
+    git: Git,
+    jobs: Jobs,
+    asked: Asked,
+    wrote: Wrote,
+    hand_in: HandIn,
+    tell: Tell,
+}
+
+type Emit<'a> = &'a mut dyn FnMut(&str, &str, Value);
+
 impl Tick {
-    fn pass(&self, k: &Knobs, now: f64, emit: &mut dyn FnMut(&str, &str, Value)) -> Result<bool, String> {
-        let snap = (self.read)()?;
-        let surfaces = (self.surfaces)(&k.seats)?;
-        let mut ledger = self.ledger.doc();
-        let mut failed = Vec::new();
-        let mut queued_any = false;
-        for seat in &k.seats {
-            let mut mine: Vec<&Surface> = surfaces.iter().filter(|(s, _)| s == seat).map(|(_, surf)| surf).collect();
-            // Oldest-pushed first is not recorded; newest-first by tip order as the reader lists it keeps order stable.
-            let mut done_this_pass = false;
-            for surf in mine.drain(..) {
-                if done_this_pass {
-                    break;
+    fn pass(&self, k: &Knobs, now: f64, emit: Emit) -> Result<(), String> {
+        let mut ledger = self.ledger.doc()?;
+        ledger.retain(|_, row| row["at"].as_f64().is_some_and(|at| now - at < KEPT_S));
+        let (mut found, mut failed) = (Vec::new(), Vec::new());
+        for place in (self.binds.places)()? {
+            match self.look(&place, k, now, &mut ledger) {
+                Ok(more) => found.extend(more),
+                Err(why) => failed.push(format!("{}: {why}", place.project)),
+            }
+        }
+        // A lane built on another one waits for it.
+        found.sort_by(|a, b| a.lane.made.total_cmp(&b.lane.made));
+        let mut by_hand: Vec<(Found, String)> = Vec::new();
+        let mut picks: BTreeMap<String, (Found, PathBuf)> = BTreeMap::new();
+        for f in found {
+            if let Some(why) = f.hold.clone() {
+                by_hand.push((f, why));
+                continue;
+            }
+            match f.lane.folder.clone() {
+                None => by_hand.push((f, "no folder on this machine has the lane out".into())),
+                Some((dir, head)) if head != f.lane.tip => {
+                    let why = format!("its folder {} stands at {}", dir.display(), head.get(..12).unwrap_or(&head));
+                    by_hand.push((f, why));
                 }
-                let AutoQueueDecision::Queue { seat, lane, tip } =
-                    autoqueue_decide(seat, &surf.lane, &surf.tip, &surf.commits, &snap.jobs, &snap.queued, &snap.land_runs, &k.seats)
-                else {
-                    continue;
-                };
-                let key = format!("autoqueue:{seat}:{tip}");
-                if ledger.get(seat.as_str()).and_then(Value::as_object).is_some_and(|m| m.contains_key(&tip)) {
-                    continue;
-                }
-                match (self.queue)(&seat, &lane, &tip) {
-                    Ok(QueueOutcome::Queued(ticket)) => {
-                        done_this_pass = true;
-                        queued_any = true;
-                        let text = queued_line(&seat, &lane, &tip, &ticket);
-                        let mut m = ledger.get(seat.as_str()).and_then(Value::as_object).cloned().unwrap_or_default();
-                        m.insert(tip.clone(), json!({"lane": lane, "ticket": ticket, "at": now}));
-                        ledger.insert(seat.clone(), Value::Object(m));
-                        self.ledger.write(&ledger);
-                        // The ticket stands whatever the row's fate; a reused key is already on disk, any other error is retried nowhere.
-                        let _ = (self.tell)(&seat, &super::page(&seat, &format!("autoqueue:{seat}"), &text, &key), &key);
-                        emit("seat.autoqueue", &format!("{seat}@{tip}"), json!({"seat": seat, "lane": lane, "tip": tip, "ticket": ticket}));
-                    }
-                    Ok(QueueOutcome::Deferred(_)) => {
-                        // Admission backpressure (queue full / p0-only window): the door is doing its job, so keep the
-                        // pass clean and leave the tip unrecorded to retry once the queue drains.
-                        done_this_pass = true;
-                    }
-                    Err(e) => {
-                        // One door call per seat per look, refused or not: a full queue or a door that cannot run refuses
-                        // every tip alike, so trying the seat's next tip only starts another --queue for nothing.
-                        done_this_pass = true;
-                        failed.push(format!("{seat} ({lane} {tip}: {e})"));
-                    }
+                Some((dir, _)) => {
+                    picks.entry(f.seat.clone()).or_insert((f, dir));
                 }
             }
         }
-        if failed.is_empty() { Ok(queued_any) } else { Err(format!("auto-queue: {}", failed.join("; "))) }
+        for (f, _) in picks.values() {
+            ledger.insert(f.lane.tip.clone(), f.row("handed", now));
+        }
+        self.ledger.write(&ledger)?;
+        let said: Vec<Result<Door, String>> = std::thread::scope(|s| {
+            let asks: Vec<_> = picks.values().map(|(f, dir)| s.spawn(move || {
+                let (seat, tip) = (f.seat.as_str(), f.lane.tip.as_str());
+                (self.binds.hand_in)(seat, dir, tip, &|change| self.tell(seat, &going_line(&f.lane.branch, tip, &f.job, change), &format!("autoqueue-in:{seat}:{tip}")))
+            })).collect();
+            asks.into_iter().map(|a| a.join().unwrap_or_else(|_| Ok(Door::Sent("the hand-in panicked".into())))).collect()
+        });
+        for ((f, dir), said) in picks.into_values().zip(said) {
+            let (landed, line) = match said {
+                Ok(Door::Answered(landed, line)) => (Some(landed), line),
+                Ok(Door::Sent(line)) => (None, line),
+                Ok(Door::Not(why)) => {
+                    ledger.remove(&f.lane.tip);
+                    by_hand.push((f, format!("{why} (folder {})", dir.display())));
+                    continue;
+                }
+                Err(why) => {
+                    ledger.remove(&f.lane.tip);
+                    failed.push(format!("{} {} {}: {why}", f.seat, f.lane.branch, f.short()));
+                    continue;
+                }
+            };
+            emit("seat.autoqueue", &format!("{}@{}", f.seat, f.lane.tip), json!({"seat": f.seat, "project": f.project, "lane": f.lane.branch, "tip": f.lane.tip, "landed": landed, "said": line}));
+            if landed.is_some() {
+                self.answer(&mut ledger, &f.lane.tip, &line, &mut failed);
+            }
+        }
+        self.by_hand(by_hand, now, &mut ledger, &mut failed);
+        self.ledger.write(&ledger)?;
+        if failed.is_empty() { Ok(()) } else { Err(format!("auto-queue: {}", failed.join("; "))) }
+    }
+
+    /// The finished lanes of one project that nobody handed in. A tip that is no change to hand in, or that the engine
+    /// knows, goes into the ledger; an answer its author has not heard yet is sent.
+    fn look(&self, place: &Place, k: &Knobs, now: f64, ledger: &mut Map<String, Value>) -> Result<Vec<Found>, String> {
+        let git = |args: &[&str]| (self.binds.git)(&place.root, args);
+        let lanes = young_lanes(&place.trunk, now, k.max_age_s, &git)?;
+        let mut found = Vec::new();
+        if !lanes.is_empty() {
+            let mut books = self.books.lock().unwrap_or_else(PoisonError::into_inner);
+            let book = books.entry(place.project.clone()).or_default();
+            let tips = lanes.iter().map(|l| l.tip.as_str()).collect();
+            book.look(&|before| (self.binds.jobs)(&place.root, before), &tips, now, now - k.max_age_s)?;
+            for lane in lanes {
+                // No job on a tip is older than the tip: where the book, or fab's own record, does not reach back that far
+                // a red one may be missing.
+                if ledger.contains_key(&lane.tip) || book.since > lane.made {
+                    continue;
+                }
+                let Some((ended, job)) = book.green(&lane.tip, now) else { continue };
+                let Some(seat) = book.owner(&lane).filter(|seat| k.names(seat)) else { continue };
+                if now - ended.max(lane.made) >= k.quiet_s {
+                    found.push(Found { project: place.project.clone(), seat, lane, job, hold: None });
+                }
+            }
+        }
+        let owed: Vec<String> = ledger.iter().filter(|(_, row)| row["what"] == "handed" && row["project"] == place.project.as_str()).map(|(tip, _)| tip.clone()).collect();
+        let tips: Vec<String> = found.iter().map(|f| f.lane.tip.clone()).chain(owed.iter().cloned()).collect();
+        if tips.is_empty() {
+            return Ok(found);
+        }
+        // The log is long, and read only when something hangs on it.
+        let asked = (self.binds.asked)(&place.project, &tips)?;
+        let mut failed = Vec::new();
+        for tip in &owed {
+            let late = now - ledger[tip]["at"].as_f64().unwrap_or(now) > LATE_S;
+            match asked.get(tip) {
+                Some(Some(said)) => self.answer(ledger, tip, said, &mut failed),
+                _ if late => self.answer(ledger, tip, "The engine has no answer to it. Next, in its folder: fleet land enter", &mut failed),
+                _ => {}
+            }
+        }
+        let common = crate::vcs::common_of(&place.root).map(|(_, common)| common);
+        let mut left = Vec::new();
+        for mut f in found {
+            let (branch, tip) = (f.lane.branch.as_str(), f.lane.tip.as_str());
+            let receipt = |common: &PathBuf| !crate::retire::superseded_tips(&self.state, common, &f.seat, &BTreeMap::from([((branch, tip), f.lane.made as i64)]), now).is_empty();
+            let done = if asked.contains_key(tip) {
+                Some("asked by its author")
+            } else {
+                common.as_ref().is_some_and(receipt).then_some("released as superseded")
+            };
+            if let Some(what) = done {
+                ledger.insert(tip.to_owned(), f.row(what, now));
+                continue;
+            }
+            let mut rows = (self.binds.wrote)(&f.seat, branch.strip_prefix("lane/").unwrap_or(branch))?;
+            rows.extend((self.binds.wrote)(&f.seat, tip.get(..10).unwrap_or(tip))?);
+            f.hold = if on_main(&place.trunk, tip, &git)? {
+                Some(format!("its work already stands on {}", place.trunk))
+            } else if let Some(row) = called_dropped(&f.lane, &rows) {
+                Some(format!("you wrote of it as dropped or superseded, row {row}"))
+            } else {
+                only_tests(&place.trunk, tip, &git)?.then(|| "it brings only tests".to_owned())
+            };
+            left.push(f);
+        }
+        if failed.is_empty() { Ok(left) } else { Err(failed.join("; ")) }
+    }
+
+    /// Tells the author what became of the tip that was handed in for it. One that is not told stays owed.
+    fn answer(&self, ledger: &mut Map<String, Value>, tip: &str, said: &str, failed: &mut Vec<String>) {
+        let Some(row) = ledger.get_mut(tip) else { return };
+        let (seat, lane) = (row["seat"].as_str().unwrap_or_default().to_owned(), row["lane"].as_str().unwrap_or_default().to_owned());
+        match self.tell(&seat, &answer_line(&lane, tip, said), &format!("autoqueue:{seat}:{tip}")) {
+            Ok(()) => row["what"] = "answered".into(),
+            Err(why) => failed.push(why),
+        }
+    }
+
+    /// One row a seat for all its lanes that only it can hand in, each named once.
+    fn by_hand(&self, lanes: Vec<(Found, String)>, now: f64, ledger: &mut Map<String, Value>, failed: &mut Vec<String>) {
+        let mut seats: BTreeMap<String, Vec<(Found, String)>> = BTreeMap::new();
+        for (f, why) in lanes {
+            seats.entry(f.seat.clone()).or_default().push((f, why));
+        }
+        for (seat, lanes) in seats {
+            let named: Vec<String> = lanes.iter().map(|(f, why)| format!("{} {} of {}: {why}", f.lane.branch, f.short(), f.project)).collect();
+            let text = format!(
+                "[fleet] auto-queue: green, quiet, and nobody has handed it in. It is not handed in for you: {}. Next, in the folder of the lane, at that commit: fleet land enter; or, if it is not to land: fab work release LANE --superseded=REASON. This is said once for each commit",
+                named.join("; ")
+            );
+            let Some((first, _)) = lanes.first() else { continue };
+            match self.tell(&seat, &text, &format!("autoqueue-by-hand:{seat}:{}", first.lane.tip)) {
+                Ok(()) => ledger.extend(lanes.iter().map(|(f, _)| (f.lane.tip.clone(), f.row("told", now)))),
+                Err(why) => failed.push(why),
+            }
+        }
+    }
+
+    fn tell(&self, seat: &str, text: &str, key: &str) -> Result<(), String> {
+        match (self.binds.tell)(seat, &super::page(seat, &format!("autoqueue:{seat}"), text, key), key) {
+            Err(why) if !why.starts_with(fleetd_bones::bnw::REUSED) => Err(format!("{seat} was not told: {why}")),
+            _ => Ok(()),
+        }
     }
 }
 
-/// A worker's answer: the events its pass emitted (booked on the clock at the next look), or why it failed.
-type Said = Result<Vec<(String, String, Value)>, String>;
+/// A worker's answer: the events its pass emitted, booked on the clock at the next look, and why a part of it failed.
+type Said = (Vec<(String, String, Value)>, Result<(), String>);
 
-/// The tick on duty 5's one clock (bones.job_budget_s, 30 s, is what a job may hold it). A pass runs `fab job list`, git
-/// and `scripts/land --queue`, whose caller waits up to LAND_QUEUE_WAIT_S for the ticket (the ticket is written after the
-/// preflight, minutes), so the pass runs on its own worker, never on the clock (the idle-assigned tick's shape,
-/// idleassigned.rs `run_worker`): a look books the last worker's answer and starts the next only when none runs.
+/// The tick on duty 5's one clock (bones.job_budget_s, 30 s, is what a job may hold it). A pass waits minutes for the
+/// engine's answer, so it runs on its own worker, never on the clock (the idle-assigned tick's shape, idleassigned.rs
+/// run_worker): a look books the last worker's answer and starts the next only when none runs.
 struct Part {
     tick: Arc<Tick>,
     setting: Setting,
     busy: Arc<std::sync::atomic::AtomicBool>,
-    last: Arc<std::sync::Mutex<Option<Said>>>,
-    owed: Option<Arc<Leg>>,
+    last: Arc<Mutex<Option<Said>>>,
 }
 
 impl Part {
     fn new(tick: Arc<Tick>, setting: Setting) -> Part {
-        Part { tick, setting, busy: Arc::default(), last: Arc::default(), owed: None }
+        Part { tick, setting, busy: Arc::default(), last: Arc::default() }
     }
 
     /// The last finished worker's answer, taken once.
@@ -379,7 +627,7 @@ impl Part {
     }
 
     /// Start one pass on a worker thread and return at once: Ok(true) started, Ok(false) one still runs (never two).
-    fn start(&self, k: Knobs, owed: Option<(Arc<Leg>, OwedKnobs)>, now: f64) -> Result<bool, String> {
+    fn start(&self, k: Knobs, now: f64) -> Result<bool, String> {
         use std::sync::atomic::Ordering;
         if self.busy.swap(true, Ordering::SeqCst) {
             return Ok(false);
@@ -388,18 +636,11 @@ impl Part {
         let spawned = std::thread::Builder::new().name("auto-queue".into()).spawn(move || {
             let said = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut events = Vec::new();
-                let queued = if k.seats.is_empty() { Ok(false) } else {
-                    tick.pass(&k, now, &mut |what, key, doc| events.push((what.to_owned(), key.to_owned(), doc)))
-                };
-                let asked = owed.map_or(Ok(0), |(leg, knobs)| leg.look(&knobs, now));
-                match (queued, asked) {
-                    (Ok(_), Ok(_)) => Ok(events),
-                    (Err(a), Err(b)) => Err(format!("{a}; {b}")),
-                    (Err(e), _) | (_, Err(e)) => Err(e),
-                }
+                let ended = fleetd_infra::dutyio::fold("auto-queue", || tick.pass(&k, now, &mut |what, key, doc| events.push((what.to_owned(), key.to_owned(), doc))));
+                (events, ended)
             })) {
                 Ok(said) => said,
-                Err(_) => Err("the auto-queue worker panicked".to_owned()),
+                Err(_) => (Vec::new(), Err("the auto-queue worker panicked".to_owned())),
             };
             match last.lock() {
                 Ok(mut g) => *g = Some(said),
@@ -415,18 +656,6 @@ impl Part {
             }
         }
     }
-    /// Dispatch a pass on the worker thread if idle; never consumes `owed.due()` while another worker still runs.
-    fn dispatch(&self, k: Knobs, now: f64) -> Result<bool, String> {
-        if self.busy.load(std::sync::atomic::Ordering::SeqCst) {
-            return Ok(false);
-        }
-        let owed_knobs = OwedKnobs::from_lookup(&*self.setting);
-        let owed = self.owed.as_ref().filter(|leg| leg.due(&owed_knobs, now)).map(|leg| (Arc::clone(leg), owed_knobs));
-        if k.seats.is_empty() && owed.is_none() {
-            return Ok(false);
-        }
-        self.start(k, owed, now)
-    }
 }
 
 impl Body for Part {
@@ -437,17 +666,23 @@ impl Body for Part {
         };
         ctx.wake_in(super::safe_duration(k.look_s));
         let outcome = match self.take_said() {
-            Some(Ok(events)) => {
+            Some((events, ended)) => {
                 let changed = !events.is_empty();
                 for (what, key, doc) in events {
                     ctx.emit(&what, &key, doc);
                 }
-                if changed { Outcome::Changed } else { Outcome::Unchanged }
+                match ended {
+                    Err(why) => Outcome::Failed(why),
+                    Ok(()) if changed => Outcome::Changed,
+                    Ok(()) => Outcome::Unchanged,
+                }
             }
-            Some(Err(e)) => Outcome::Failed(e),
             None => Outcome::Unchanged,
         };
-        match self.dispatch(k, secs(ctx.now)) {
+        if k.seats.is_empty() {
+            return outcome;
+        }
+        match self.start(k, secs(ctx.now)) {
             Ok(_) => outcome,
             Err(e) => Outcome::Failed(e),
         }
@@ -456,697 +691,318 @@ impl Body for Part {
 
 /// What the composition binds.
 pub struct Binds {
-    pub surfaces: Surfaces,
-    pub read: Read,
-    pub queue: QueueDoor,
+    pub places: Places,
+    pub git: Git,
+    pub jobs: Jobs,
+    pub asked: Asked,
+    pub wrote: Wrote,
+    pub hand_in: HandIn,
     pub tell: Tell,
     pub setting: Setting,
-    /// The agreed tips with no ticket; None mounts the tick without that leg.
-    pub agreed: Option<Agreed>,
 }
 
 /// Mount the auto-queue tick: `timer:kernel:tick:auto-queue` every `land.autoqueue_look_s`.
 pub fn mount(bones: &Bones, global: &Path, b: Binds) -> Result<(), String> {
-    let owed = b.agreed.map(|agreed| Arc::new(Leg::new(global, agreed, Arc::clone(&b.tell))));
-    let tick = Arc::new(Tick { surfaces: b.surfaces, read: b.read, queue: b.queue, tell: b.tell, ledger: Ledger::under(global) });
-    let mut part = Part::new(tick, b.setting);
-    part.owed = owed;
-    let mount = Mount { inputs: Vec::new(), due_in: None, at_start: true, doc: "listed seats' green pushed lane tips queued for land with no model step; agreed tips with no ticket asked of their author, then the lead".into(), body: Box::new(part) };
+    let binds = Reads { places: b.places, git: b.git, jobs: b.jobs, asked: b.asked, wrote: b.wrote, hand_in: b.hand_in, tell: b.tell };
+    let part = Part::new(Arc::new(Tick { binds, state: global.to_owned(), ledger: Ledger::under(global), books: Mutex::default() }), b.setting);
+    let mount = Mount { inputs: Vec::new(), due_in: None, at_start: true, doc: "listed seats' finished lanes that nobody handed in go to the landing engine".into(), body: Box::new(part) };
     bones.mount(TICK, mount)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use crate::testwait as wait;
 
-    fn tick_for(dir: &Path, calls: Arc<Mutex<Vec<String>>>, posted: Arc<Mutex<Vec<String>>>, tip: &'static str) -> Tick {
-        let lane = "lane/q-cure";
-        Tick {
-            surfaces: Arc::new(move |seats: &[String]| {
-                Ok(if seats.iter().any(|s| s == "seat-q") {
-                    vec![(
-                        "seat-q".to_owned(),
-                        Surface {
-                            lane: lane.into(),
-                            tip: tip.into(),
-                            commits: vec![
-                                AutoQueueCommit { sha: tip.into(), subject: "fix(bones): the clock reads rchar".into(), paths: vec!["rust/crates/fleetd-bones/src/clock.rs".into()] },
-                                AutoQueueCommit { sha: "2".repeat(40), subject: "test(bones): red teeth".into(), paths: vec!["rust/crates/fleetd-bones/tests/clock.rs".into()] },
-                            ],
-                        },
-                    )]
-                } else {
-                    Vec::new()
-                })
-            }),
-            read: Arc::new(move || {
-                Ok(Snapshot {
-                    jobs: vec![json!({"job_id": "job_1", "kind": "TEST", "state": "SUCCEEDED", "exit_code": 0, "tip": tip})],
-                    queued: Queued::default(),
-                    land_runs: Vec::new(),
-                })
-            }),
-            queue: Arc::new(move |seat, lane, tip| {
-                calls.lock().unwrap().push(format!("{seat}|{lane}|{tip}"));
-                Ok(QueueOutcome::Queued("1797839999999999999-1-2".into()))
-            }),
-            tell: Arc::new(move |who, text, key| {
-                posted.lock().unwrap().push(format!("{who}|{key}|{text}"));
-                Ok(())
-            }),
-            ledger: Ledger::under(dir),
+    const NOW: f64 = 1_000_000.0;
+    const TIP: &str = "3d6cd864dd603d6cd864dd603d6cd864dd603d6c";
+    const OTHER: &str = "2222222222222222222222222222222222222222";
+
+    /// (branch, tip, age, claimed by, the head of its folder, subject)
+    type Pushed = (&'static str, &'static str, f64, Option<&'static str>, Option<&'static str>, &'static str);
+
+    /// One project with lanes, jobs and an engine whose log remembers what it was asked. Everything in it can be changed
+    /// between two passes.
+    struct World {
+        dir: PathBuf,
+        now: f64,
+        lanes: Vec<Pushed>,
+        jobs: Vec<Value>,
+        wrote: Vec<String>,
+        /// No row reaches anybody.
+        mute: bool,
+        /// Since when fab has every job, if it threw some away.
+        whole: Option<f64>,
+        log: Arc<Mutex<BTreeMap<String, Option<String>>>>,
+        door: Result<Door, String>,
+        calls: Arc<Mutex<Vec<String>>>,
+        told: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
-    #[test]
-    fn a_fake_queue_door_queues_one_listed_tip_posts_the_ticket_and_a_second_pass_never_calls_it_again() {
-        let dir = std::env::temp_dir().join(format!("g5-autoqueue-pass-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let global = dir.join("global");
-        std::fs::create_dir_all(&global).unwrap();
-        let tip = "3d6cd864dd603d6cd864dd603d6cd864dd603d6c";
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let posted = Arc::new(Mutex::new(Vec::new()));
-        let tick = tick_for(&dir, Arc::clone(&calls), Arc::clone(&posted), tip);
-        let k = Knobs::of(json!({"land.autoqueue_seats": ["seat-q"], "land.autoqueue_look_s": 30}).as_object().unwrap()).unwrap();
-        let mut emitted = Vec::new();
-        let r1 = tick.pass(&k, 100.0, &mut |what, key, _| emitted.push(format!("{what}:{key}")));
-        let r2 = tick.pass(&k, 130.0, &mut |what, key, _| emitted.push(format!("{what}:{key}")));
-        let calls = calls.lock().unwrap().clone();
-        let posted = posted.lock().unwrap().clone();
-        let ledger = tick.ledger.doc();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(r1.is_ok() && r2.is_ok(), "passes: {r1:?} {r2:?}");
-        assert_eq!(calls, vec![format!("seat-q|lane/q-cure|{tip}")], "one queue call for the green unqueued tip across two passes");
-        assert_eq!(posted.len(), 1, "one keyed chat row posted: {posted:?}");
-        assert!(posted[0].starts_with("seat-q|autoqueue:seat-q:") && posted[0].contains("1797839999999999999-1-2"), "{posted:?}");
-        assert_eq!(emitted, vec![format!("seat.autoqueue:seat-q@{tip}")], "one event emitted, once");
-        assert!(ledger.get("seat-q").and_then(Value::as_object).is_some_and(|m| m.contains_key(tip)), "the ledger holds the queued tip: {ledger:?}");
+    /// A TEST job that ended a quarter of an hour ago.
+    fn job(rid: i64, tip: &str, state: &str, exit: Option<i64>, seat: &str, lane: &str, command: &str) -> Value {
+        let ms = |s: f64| (s * 1000.0) as i64;
+        json!({"rid": rid, "job_id": format!("job_{rid}"), "kind": "TEST", "state": state, "exit_code": exit, "tip": tip, "argv": [command], "created_ms": ms(NOW - 1500.0),
+            "finished_ms": exit.map(|_| ms(NOW - 900.0)), "serves": {"seat": seat, "lane": lane}})
     }
 
-    #[test]
-    fn a_refusing_door_is_not_recorded_and_is_tried_again_next_pass() {
-        let dir = std::env::temp_dir().join(format!("g5-autoqueue-refuse-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let tip = "3d6cd864dd603d6cd864dd603d6cd864dd603d6c";
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let posted = Arc::new(Mutex::new(Vec::new()));
-        let ok = tick_for(&dir, Arc::clone(&calls), Arc::clone(&posted), tip);
-        let refusing = Tick {
-            surfaces: Arc::clone(&ok.surfaces),
-            read: Arc::clone(&ok.read),
-            queue: Arc::new(|_, _, _| Err("refused: not green".into())),
-            tell: Arc::clone(&ok.tell),
-            ledger: Ledger::under(&dir),
-        };
-        let k = Knobs::of(json!({"land.autoqueue_seats": ["seat-q"], "land.autoqueue_look_s": 30}).as_object().unwrap()).unwrap();
-        let r = refusing.pass(&k, 100.0, &mut |_, _, _| {});
-        assert!(r.is_err(), "a refused queue fails the pass: {r:?}");
-        assert!(refusing.ledger.doc().is_empty(), "nothing recorded for a refused tip");
-        let r2 = ok.pass(&k, 130.0, &mut |_, _, _| {});
-        assert!(r2.is_ok(), "the next pass retries and queues: {r2:?}");
-        let calls = calls.lock().unwrap().clone();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(calls, vec![format!("seat-q|lane/q-cure|{tip}")]);
+    fn green() -> Value {
+        job(7, TIP, "SUCCEEDED", Some(0), "ann", "lane/cure", "cargo test")
     }
 
-    #[test]
-    fn lane_surfaces_uses_two_spawns_for_fifty_refs_one_owned_and_origin_main_range() {
-        let seats: Vec<String> = vec!["seat-q".into()];
-        let tip = "3d6cd864dd603d6cd864dd603d6cd864dd603d6c";
-        let mut by_tip: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for i in 0..49u64 {
-            by_tip.insert(format!("{:040x}", i + 1), vec![format!("other-{i}")]);
+    impl World {
+        /// ann's lane: claimed, pushed, green, quiet, and its folder stands at the tip.
+        fn new(tag: &str) -> World {
+            let dir = std::env::temp_dir().join(format!("autoqueue-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            World {
+                dir,
+                now: NOW,
+                lanes: vec![("lane/cure", TIP, 1800.0, Some("ann"), Some(TIP), "fix: the clock")],
+                jobs: vec![green()],
+                wrote: Vec::new(),
+                mute: false,
+                whole: None,
+                log: Arc::default(),
+                door: Ok(Door::Answered(true, "landed abc on main".into())),
+                calls: Arc::default(),
+                told: Arc::default(),
+            }
         }
-        by_tip.insert(tip.to_owned(), vec!["q-cure".to_owned()]);
-        let jobs = vec![json!({"job_id": "job_1", "kind": "TEST", "state": "SUCCEEDED", "exit_code": 0, "tip": tip,
-            "serves": {"seat": "seat-q", "lane": "lane/q-cure"}})];
-        let calls = std::sync::Mutex::new(Vec::<Vec<String>>::new());
-        let git = |args: &[&str]| -> Result<String, String> {
-            calls.lock().unwrap().push(args.iter().map(|s| s.to_string()).collect());
-            Ok("\u{1e}3d6cd864dd603d6cd864dd603d6cd864dd603d6c\u{1f}fix(bones): the clock reads rchar\n\nrust/crates/fleetd-bones/src/clock.rs\n\u{1e}2222222222222222222222222222222222222222\u{1f}test(bones): red teeth\n\nrust/crates/fleetd-bones/tests/clock.rs\n".into())
-        };
-        let got = lane_surfaces(&seats, &jobs, &by_tip, &git).unwrap();
-        let calls = calls.lock().unwrap().clone();
-        assert_eq!(got.len(), 1, "only the one listed-seat green tip: {got:?}");
-        assert!(calls.len() <= 2, "at most one for-each-ref + one log for 50 refs and 1 owned: {calls:?}");
-        assert!(calls[0].iter().any(|a| a.contains("origin/main..3d6cd864dd")), "log range excludes main: {calls:?}");
-        assert_eq!(got[0].0, "seat-q");
-        assert_eq!(got[0].1.lane, "q-cure");
-        assert_eq!(got[0].1.commits.len(), 2);
-        assert_eq!(got[0].1.commits[0].paths, vec!["rust/crates/fleetd-bones/src/clock.rs"]);
-    }
-
-    #[test]
-    fn a_job_whose_serves_names_another_seat_or_lane_owns_nothing_and_refs_are_read_in_one_call() {
-        let seats: Vec<String> = vec!["seat-q".into()];
-        let tip = "3d6cd864dd603d6cd864dd603d6cd864dd603d6c";
-        let by_tip = BTreeMap::from([(tip.to_owned(), vec!["q-cure".to_owned()])]);
-        let jobs = vec![
-            json!({"kind": "TEST", "state": "SUCCEEDED", "exit_code": 0, "tip": tip, "serves": {"seat": "someone-else"}}),
-            json!({"kind": "TEST", "state": "SUCCEEDED", "exit_code": 0, "tip": tip, "serves": {"seat": "seat-q", "lane": "lane/other"}}),
-        ];
-        let git = |_: &[&str]| -> Result<String, String> { Err("must not be called".into()) };
-        assert!(lane_surfaces(&seats, &jobs, &by_tip, &git).unwrap().is_empty());
-        let calls = std::sync::Mutex::new(0usize);
-        let refs = lane_refs_by_tip(&|_: &[&str]| { *calls.lock().unwrap() += 1; Ok("refs/remotes/origin/lane/q-cure 3d6cd864dd603d6cd864dd603d6cd864dd603d6c\n".into()) }).unwrap();
-        assert_eq!(*calls.lock().unwrap(), 1);
-        assert_eq!(refs.get(tip), Some(&vec!["q-cure".to_owned()]));
-    }
-
-    #[test]
-    fn queue_answer_reconciles_queued_already_running_and_refusals() {
-        let tip = "3d6cd864dd1111111111111111111111111111111111";
-        assert_eq!(
-            queue_answer(Some(0), "QUEUED 3d6cd864dd1111111111111111111111111111111111 1797843261790842972-1087170-7793\n", Some(tip)).unwrap(),
-            QueueOutcome::Queued("1797843261790842972-1087170-7793".into())
-        );
-        // A prefix of the tip (or the full tip) answers for it; a mismatched queued sha is refused, never booked.
-        assert_eq!(
-            queue_answer(Some(0), "QUEUED 3d6cd864dd 1797843261790842972-1087170-7793\n", Some(tip)).unwrap(),
-            QueueOutcome::Queued("1797843261790842972-1087170-7793".into())
-        );
-        assert!(queue_answer(Some(0), "QUEUED 9999999999999999999999999999999999999999 1797843261790842972-1087170-7793\n", Some(tip)).unwrap_err().contains("neither tip"));
-        // A stacked queue prints a merge commit on QUEUED and names it on STACKED with the orig tip's prefix.
-        let merge = "aaaa111111111111111111111111111111111111";
-        let stacked = format!("STACKED 3d6cd864dd onto ticket 1797843261790842972-1087170-7793 (lane/x at 1111111111): {merge} carries both and queues in the place of that ticket\nQUEUED {merge} 2222-1-2\n");
-        assert_eq!(queue_answer(Some(0), &stacked, Some(tip)).unwrap(), QueueOutcome::Queued("2222-1-2".into()));
-        // Without a tip to reconcile against, any QUEUED ticket is taken as before.
-        assert_eq!(
-            queue_answer(Some(0), "QUEUED 3d6cd864dd 1797843261790842972-1087170-7793\n", None).unwrap(),
-            QueueOutcome::Queued("1797843261790842972-1087170-7793".into())
-        );
-        assert_eq!(queue_answer(Some(0), "RESULT already 3d6cd864dd\n", Some(tip)).unwrap(), QueueOutcome::Queued(String::new()));
-        assert_eq!(queue_answer(Some(0), "RESULT pushed 3d6cd864dd abc\n", Some(tip)).unwrap(), QueueOutcome::Queued(String::new()));
-        assert_eq!(queue_answer(Some(5), "land: --queue: no ticket for 3d within 240 s\n", Some(tip)).unwrap(), QueueOutcome::Queued(String::new()));
-        assert!(matches!(
-            queue_answer(
-                Some(2),
-                "land: queue full: depth 12 over 5 landed an hour (the last hour 3, the last 6 h 31) x 60 min (land.admit.backlog_minutes): keep building on your lane and queue again when it drains; p0 via land.run.train_priority\n",
-                Some(tip),
-            ),
-            Ok(QueueOutcome::Deferred(ref why)) if why.contains("queue full")
-        ));
-        assert!(matches!(
-            queue_answer(
-                Some(2),
-                "land: land.admit_p0_only_until=2026-12-22T12:00:00Z: normal tickets need land.run.admit until then\n",
-                Some(tip),
-            ),
-            Ok(QueueOutcome::Deferred(ref why)) if why.contains("land.admit_p0_only_until")
-        ));
-        assert!(queue_answer(Some(2), "bash: syntax error\n", Some(tip)).is_err());
-        // An admitting line earlier in the output never turns a later, unrelated exit 2 into a silent deferral.
-        assert!(queue_answer(Some(2), "land: warning: /q/land_runs.jsonl unread, so land.admit.backlog_minutes admits\nland: --queue: bad ref\n", Some(tip)).is_err());
-        assert!(queue_answer(Some(2), "land: queue full: depth 9 over 1 landed an hour (the last hour 1, the last 6 h 6) x 60 min (land.admit.backlog_minutes), but this tip replaces ticket 1-2-3: admitted\nland: --queue: bad ref\n", Some(tip)).is_err());
-        assert!(queue_answer(Some(2), "land: queue full: depth 9 over 1 landed an hour (the last hour 1, the last 6 h 6) x 60 min (land.admit.backlog_minutes), but this tip replaces ticket 1-2-3: admitted\n", Some(tip)).is_err());
-        assert!(queue_answer(Some(1), "RESULT red 3d6c: not green\n", Some(tip)).unwrap_err().contains("RESULT red"));
-        assert!(queue_answer(Some(0), "noise\n", Some(tip)).is_err());
-    }
-
-    #[test]
-    fn queue_answer_accepts_stacked_already_held_ticket_and_rejects_short_sha_noise() {
-        let tip = "3d6cd864dd111111111111111111111111111111";
-        let held_by = "bbbb222222222222222222222222222222222222";
-        // scripts/land:3236-3237: when the seat's waiting ticket already holds this tip as an ancestor,
-        // --queue prints STACKED ... whose tip already holds it + QUEUED <otip> <ot> and exits 0.
-        let already_held = format!(
-            "STACKED {tip} onto ticket 1797843261790842972-1087170-7793 (lane/x at {held_by}), whose tip already holds it: no new ticket (queue depth 10 over 2 landed in the last hour x 60 min)\nQUEUED {held_by} 1797843261790842972-1087170-7793\n"
-        );
-        assert_eq!(
-            queue_answer(Some(0), &already_held, Some(tip)).unwrap(),
-            QueueOutcome::Queued("1797843261790842972-1087170-7793".into()),
-            "already-held stacked ticket must be accepted as this tip's ticket"
-        );
-        // A mismatched ticket id on an already-held STACKED line must still be refused.
-        let wrong_ticket = format!(
-            "STACKED {tip} onto ticket 1797843261790842972-1087170-7793 (lane/x at {held_by}), whose tip already holds it: no new ticket (over)\nQUEUED {held_by} 9999-9-9\n"
-        );
-        assert!(queue_answer(Some(0), &wrong_ticket, Some(tip)).is_err());
-        // A 1-char or non-hex prefix must never match a tip SHA.
-        assert!(queue_answer(Some(0), "QUEUED 3 1797843261790842972-1087170-7793\n", Some(tip)).is_err());
-    }
-
-    #[test]
-    fn an_unlisted_seat_or_empty_list_queues_nothing() {
-        let dir = std::env::temp_dir().join(format!("g5-autoqueue-off-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let posted = Arc::new(Mutex::new(Vec::new()));
-        let tick = tick_for(&dir, Arc::clone(&calls), Arc::clone(&posted), "3d6cd864dd603d6cd864dd603d6cd864dd603d6c");
-        let empty = Knobs::of(json!({"land.autoqueue_seats": []}).as_object().unwrap()).unwrap();
-        let other = Knobs::of(json!({"land.autoqueue_seats": ["other-seat"]}).as_object().unwrap()).unwrap();
-        let _ = tick.pass(&empty, 100.0, &mut |_, _, _| {});
-        let _ = tick.pass(&other, 100.0, &mut |_, _, _| {});
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(calls.lock().unwrap().is_empty(), "off or unlisted queues nothing");
-    }
-
-    #[test]
-    fn lane_refs_by_tip_and_surfaces_match_when_two_lane_refs_share_a_tip() {
-        let seats: Vec<String> = vec!["seat-q".into()];
-        let tip = "3d6cd864dd603d6cd864dd603d6cd864dd603d6c";
-        let refs = lane_refs_by_tip(&|_: &[&str]| {
-            Ok(format!(
-                "refs/remotes/origin/lane/aaa-other {tip}\nrefs/remotes/origin/lane/q-cure {tip}\n"
-            ))
-        })
-        .unwrap();
-        let jobs = vec![json!({
-            "job_id": "job_2",
-            "kind": "TEST",
-            "state": "SUCCEEDED",
-            "exit_code": 0,
-            "tip": tip,
-            "serves": {"seat": "seat-q", "lane": "lane/q-cure"}
-        })];
-        let git = |_: &[&str]| -> Result<String, String> {
-            Ok(format!("\u{1e}{tip}\u{1f}fix(bones): cure\n\nrust/crates/fleetd-bones/src/clock.rs\n"))
-        };
-        let got = lane_surfaces(&seats, &jobs, &refs, &git).unwrap();
-        assert_eq!(got.len(), 1, "second lane ref sharing the tip must match serves.lane: {got:?}");
-        assert_eq!(got[0].0, "seat-q");
-        assert_eq!(got[0].1.lane, "q-cure");
-    }
-
-    /// Review cure: a listed seat that tested ANOTHER seat's lane tip (a review run from a detached tree, so its job
-    /// names no serves.lane) must not queue that lane as its own, and a tip several lane refs share is never given to
-    /// the alphabetically first one.
-    #[test]
-    fn a_job_naming_no_lane_owns_only_an_unambiguous_tip_no_other_seat_claims() {
-        let seats: Vec<String> = vec!["seat-q".into()];
-        let tip = "3d6cd864dd603d6cd864dd603d6cd864dd603d6c";
-        let git = |_: &[&str]| -> Result<String, String> {
-            Ok(format!("\u{1e}{tip}\u{1f}fix(bones): cure\n\nrust/crates/fleetd-bones/src/clock.rs\n"))
-        };
-        let reviewer = json!({"kind": "TEST", "state": "SUCCEEDED", "exit_code": 0, "tip": tip, "serves": {"seat": "seat-q"}});
-        // Control: one lane ref at the tip, nobody else names it: the fallback holds (the qwen-2 case, no serves.lane).
-        let one = BTreeMap::from([(tip.to_owned(), vec!["q-cure".to_owned()])]);
-        assert_eq!(lane_surfaces(&seats, std::slice::from_ref(&reviewer), &one, &git).unwrap().len(), 1, "control: an unclaimed lone lane is the seat's");
-        // Two lane refs at the tip and no serves.lane: which lane is the seat's is unknown, so none is.
-        let two = BTreeMap::from([(tip.to_owned(), vec!["aaa-author".to_owned(), "q-cure".to_owned()])]);
-        let got = lane_surfaces(&seats, std::slice::from_ref(&reviewer), &two, &git).unwrap();
-        assert!(got.is_empty(), "an ambiguous tip is never given to the first lane ref: {got:?}");
-        // The author's own job names the lane: the listed reviewer's run on that tip owns nothing.
-        let theirs = BTreeMap::from([(tip.to_owned(), vec!["author-cure".to_owned()])]);
-        let author = json!({"kind": "TEST", "state": "FAILED", "exit_code": 101, "tip": "1".repeat(40),
-            "serves": {"seat": "author-seat", "lane": "lane/author-cure"}});
-        let got = lane_surfaces(&seats, &[reviewer.clone(), author.clone()], &theirs, &git).unwrap();
-        assert!(got.is_empty(), "a lane another seat's job names is that seat's, not the reviewer's: {got:?}");
-        let named = json!({"kind": "TEST", "state": "SUCCEEDED", "exit_code": 0, "tip": tip, "serves": {"seat": "seat-q", "lane": "lane/author-cure"}});
-        let got = lane_surfaces(&seats, &[named, author], &theirs, &git).unwrap();
-        assert!(got.is_empty(), "even a reviewer job naming the author's lane does not make it the reviewer's: {got:?}");
-    }
-
-    /// Review cure: one look calls the land door at most once per seat, refused or not (the module's "one per seat per
-    /// look"); a seat with several green lane tips and a refusing door must not start one --queue per tip per look.
-    #[test]
-    fn a_refusing_door_is_called_at_most_once_per_seat_per_look() {
-        let dir = std::env::temp_dir().join(format!("g5-autoqueue-once-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let tips: Vec<String> = (1..=3).map(|i| format!("{i}").repeat(40)).collect();
-        let surf_tips = tips.clone();
-        let read_tips = tips.clone();
-        let calls = Arc::new(Mutex::new(0usize));
-        let door_calls = Arc::clone(&calls);
-        let tick = Tick {
-            surfaces: Arc::new(move |_: &[String]| {
-                Ok(surf_tips
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        ("seat-q".to_owned(), Surface { lane: format!("q-{i}"), tip: t.clone(), commits: vec![AutoQueueCommit { sha: t.clone(), subject: "fix: cure".into(), paths: vec!["src/a.rs".into()] }] })
+        /// A pass of a process that has just started: it knows only what is on disk.
+        fn pass(&self, seats: &[&str]) -> Result<(), String> {
+            let tick = Tick { binds: self.binds(), state: self.dir.clone(), ledger: Ledger::under(&self.dir), books: Mutex::default() };
+            let seats = json!(seats);
+            let knobs = Knobs::from_lookup(&|key| (key == "land.autoqueue_seats").then(|| seats.clone())).unwrap();
+            tick.pass(&knobs, self.now, &mut |_, _, _| {})
+        }
+        fn binds(&self) -> Reads {
+            let (lanes, now, jobs) = (self.lanes.clone(), self.now, self.jobs.clone());
+            let (asked, log, door) = (Arc::clone(&self.log), Arc::clone(&self.log), self.door.clone());
+            let (calls, told, wrote) = (Arc::clone(&self.calls), Arc::clone(&self.told), self.wrote.clone());
+            let (mute, whole) = (self.mute, self.whole);
+            Reads {
+                places: Arc::new(|| Ok(vec![Place { project: "shop".into(), root: "/shop".into(), trunk: "main".into() }])),
+                git: Arc::new(move |_, args| {
+                    let each = |f: &dyn Fn(&Pushed) -> String| lanes.iter().map(f).collect::<String>();
+                    Ok(match args[0] {
+                        "for-each-ref" => each(&|l| format!("{} {} refs/remotes/origin/{}\n", l.1, now - l.2, l.0)),
+                        "config" => each(&|l| l.3.map_or(String::new(), |seat| format!("branch.{}.fableaseholder {seat}\n", l.0))),
+                        "worktree" => each(&|l| l.4.map_or(String::new(), |head| format!("worktree /wt/{}\nHEAD {head}\nbranch refs/heads/{}\n\n", l.0, l.0))),
+                        "log" => each(&|l| if args[4].ends_with(l.1) { format!("\u{1e}{}\n\nrust/crates/fleetd-bones/src/clock.rs\n", l.5) } else { String::new() }),
+                        "diff" => each(&|l| if args[2].ends_with(l.1) && !l.5.starts_with("revert") { "rust/crates/fleetd-bones/src/clock.rs\n".into() } else { "rust/crates/fleetd-bones/tests/clock.rs\n".into() }),
+                        "rev-parse" => "main-tree\n".into(),
+                        "merge-tree" => each(&|l| if args[3] == l.1 && l.5.starts_with("landed") { "main-tree\n".into() } else { String::new() }),
+                        "cherry" => "+ 1\n- 2\n".into(),
+                        other => return Err(format!("nobody asks git {other}")),
                     })
-                    .collect())
-            }),
-            read: Arc::new(move || {
-                Ok(Snapshot {
-                    jobs: read_tips.iter().map(|t| json!({"kind": "TEST", "state": "SUCCEEDED", "exit_code": 0, "tip": t})).collect(),
-                    queued: Queued::default(),
-                    land_runs: Vec::new(),
-                })
-            }),
-            queue: Arc::new(move |_, _, _| {
-                *door_calls.lock().unwrap() += 1;
-                Err("land door exit Some(2): land: queue full".into())
-            }),
-            tell: Arc::new(|_, _, _| Ok(())),
-            ledger: Ledger::under(&dir),
-        };
-        // A repeated setting word must not give the same seat a second turn at the door.
-        let k = Knobs::of(json!({"land.autoqueue_seats": ["seat-q", "seat-r", " seat-q "]}).as_object().unwrap()).unwrap();
-        let r = tick.pass(&k, 100.0, &mut |_, _, _| {});
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(r.is_err(), "the refusal is the pass's failure: {r:?}");
-        assert_eq!(*calls.lock().unwrap(), 1, "one --queue per seat per look, refused or not");
-        assert_eq!(k.seats, ["seat-q", "seat-r"]);
-        let words = Knobs::of(json!({"land.autoqueue_seats": "seat-r, seat-q seat-r"}).as_object().unwrap()).unwrap();
-        assert_eq!(words.seats, ["seat-r", "seat-q"]);
+                }),
+                jobs: Arc::new(move |_, before| Ok((jobs.iter().filter(|j| before.is_none_or(|b| j["rid"].as_i64().unwrap() < b)).cloned().collect(), whole))),
+                asked: Arc::new(move |_, tips| Ok(asked.lock().unwrap().iter().filter(|(tip, _)| tips.contains(tip)).map(|(t, a)| (t.clone(), a.clone())).collect())),
+                wrote: Arc::new(move |_, words| Ok(wrote.iter().filter(|r| r.contains(words)).cloned().collect())),
+                hand_in: Arc::new(move |seat, folder, tip, going| {
+                    if let Ok(Door::Answered(..) | Door::Sent(_)) = &door {
+                        going("lane/cure~2")?;
+                    }
+                    calls.lock().unwrap().push(format!("{seat} {} {tip}", folder.display()));
+                    if let Ok(Door::Answered(..) | Door::Sent(_)) = &door {
+                        log.lock().unwrap().insert(tip.to_owned(), None);
+                    }
+                    door.clone()
+                }),
+                tell: Arc::new(move |seat, text, _| {
+                    if mute {
+                        return Err("the store is full".into());
+                    }
+                    told.lock().unwrap().push(format!("{seat}: {text}"));
+                    Ok(())
+                }),
+            }
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+        fn told(&self) -> Vec<String> {
+            self.told.lock().unwrap().clone()
+        }
+    }
+
+    /// danger: refusal: a change is handed in twice, or the engine's no reaches nobody
+    #[test]
+    fn a_finished_lane_goes_in_once_as_its_author_who_hears_the_answer() {
+        let mut w = World::new("once");
+        for (door, heard) in [(Door::Answered(true, "landed abc on main".into()), "landed abc on main"), (Door::Answered(false, "not landed: the type check is red".into()), "the type check is red")] {
+            w.door = Ok(door);
+            assert_eq!((w.pass(&["ann"]), w.pass(&["*"])), (Ok(()), Ok(())));
+            assert_eq!(w.calls(), [format!("ann /wt/lane/cure {TIP}")]);
+            let going = ["ann: ", "lane/cure 3d6cd864dd60 handed in for you, green on job_7.", "fleet land undo lane/cure~2 WHY"];
+            assert!(matches!(&w.told()[..], [now, then] if going.iter().all(|t| now.contains(t)) && then.starts_with("ann: ") && then.contains(heard)), "{:?}", w.told());
+            let _ = std::fs::remove_dir_all(&w.dir);
+            (w.log, w.calls, w.told) = Default::default();
+        }
+        // Nobody can tell the author: then nothing goes in, and the next look tries again.
+        w.mute = true;
+        assert!(w.pass(&["ann"]).is_err() && w.calls().is_empty());
+        w.mute = false;
+        // The process ended before the answer came: it is read from the engine's log, and told once.
+        w.door = Ok(Door::Sent("no answer yet".into()));
+        assert_eq!(w.pass(&["ann"]), Ok(()));
+        assert_eq!(w.told().len(), 1, "that it went in");
+        w.log.lock().unwrap().insert(TIP.into(), Some("not landed: it conflicts".into()));
+        assert_eq!((w.pass(&["ann"]), w.pass(&["ann"])), (Ok(()), Ok(())));
+        assert_eq!((w.calls().len(), w.told().len()), (1, 2), "{:?}", w.told());
+        // A ledger that does not read stops the pass. Taken for an empty one, it would hand all of it in again.
+        std::fs::write(w.dir.join(".state/autoqueue/tips.json"), "{").unwrap();
+        w.log.lock().unwrap().clear();
+        assert!(w.pass(&["ann"]).is_err() && w.calls().len() == 1);
+    }
+
+    /// danger: refusal: a lane is handed in under the name of a seat that only tested it, or that nobody turned this on for
+    #[test]
+    fn a_lane_is_its_claimers_and_never_its_testers() {
+        let mut w = World::new("whose");
+        w.jobs = vec![job(7, TIP, "SUCCEEDED", Some(0), "bob", "lane/cure", "cargo test")];
+        w.pass(&["bob"]).unwrap();
+        assert!(w.calls().is_empty(), "bob read ann's lane");
+        w.lanes[0].3 = None;
+        w.jobs.push(job(3, OTHER, "FAILED", Some(1), "ann", "lane/cure", "cargo test"));
+        w.pass(&["*"]).unwrap();
+        assert!(w.calls().is_empty(), "nobody claimed it, and two seats name it");
+        w.jobs = vec![job(7, TIP, "SUCCEEDED", Some(0), "bob", "", "cargo test")];
+        w.pass(&["*"]).unwrap();
+        assert!(w.calls().is_empty(), "nobody claimed it, and the job names no lane");
+        w.jobs = vec![green()];
+        w.pass(&["*"]).unwrap();
+        assert_eq!(w.calls(), [format!("ann /wt/lane/cure {TIP}")], "control: only ann's job names it");
+    }
+
+    /// danger: refusal: red teeth, a red or unfinished tip, or one that was asked before, goes in by itself
+    #[test]
+    fn what_is_not_finished_or_was_asked_before_is_left_alone() {
+        type Change = fn(&mut World);
+        let cases: [(&str, Change); 9] = [
+            ("fab threw away jobs younger than the tip", |w| w.whole = Some(NOW - 1700.0)),
+            ("red after green", |w| w.jobs.push(job(8, TIP, "FAILED", Some(1), "ann", "lane/cure", "cargo test"))),
+            ("another command is red", |w| w.jobs.push(job(6, TIP, "FAILED", Some(1), "ann", "lane/cure", "checks/run"))),
+            ("a job runs", |w| w.jobs.push(job(8, TIP, "RUNNING", None, "ann", "lane/cure", "checks/run"))),
+            ("green on another commit only", |w| w.jobs[0]["tip"] = OTHER.into()),
+            ("not quiet", |w| w.jobs[0]["finished_ms"] = json!((NOW - 60.0) * 1000.0)),
+            ("too old", |w| w.lanes[0].2 = 100_000.0),
+            ("asked by its author", |w| drop(w.log.lock().unwrap().insert(TIP.into(), Some("not landed".into())))),
+            ("not listed", |w| w.lanes[0].3 = Some("eve")),
+        ];
+        for (n, (what, change)) in cases.into_iter().enumerate() {
+            let mut w = World::new(&format!("left-{n}"));
+            change(&mut w);
+            assert_eq!(w.pass(&["ann"]), Ok(()), "{what}");
+            assert!(w.calls().is_empty() && w.told().is_empty(), "{what}: {:?} {:?}", w.calls(), w.told());
+        }
+    }
+
+    /// danger: refusal: work its author dropped, or that main has in another form, or red teeth, goes in by itself
+    #[test]
+    fn a_lane_that_may_not_be_meant_to_land_is_asked_about_once() {
+        type Change = fn(&mut World);
+        let cases: [(&str, Change); 5] = [
+            ("dropped or superseded, row [bdb7]", |w| w.wrote = vec![format!("[bdb7] Both lanes: `lane/cure` (`{}`): Dropped, because the board has it", &TIP[..12])]),
+            ("dropped or superseded, row [aa01]", |w| w.wrote = vec!["[aa01] cure is archived with its numbers".into()]),
+            ("already stands on main", |w| w.lanes[0].5 = "landed: as another commit"),
+            ("only tests", |w| w.lanes[0].5 = "test(bones): red teeth"),
+            ("only tests", |w| w.lanes[0].5 = "revert: the cure, to show the teeth"),
+        ];
+        for (n, (why, change)) in cases.into_iter().enumerate() {
+            let mut w = World::new(&format!("asked-{n}"));
+            change(&mut w);
+            assert_eq!((w.pass(&["ann"]), w.pass(&["ann"])), (Ok(()), Ok(())), "{why}");
+            assert!(w.calls().is_empty() && matches!(&w.told()[..], [row] if row.contains(why)), "{why}: {:?} {:?}", w.calls(), w.told());
+        }
+        let mut w = World::new("other");
+        w.wrote = vec!["[aa02] cure-two is dropped".into(), "[aa03] LAND cure, green".into()];
+        w.pass(&["ann"]).unwrap();
+        assert_eq!(w.calls().len(), 1, "another lane was dropped");
     }
 
     #[test]
-    fn a_slow_land_door_never_holds_the_clock_and_its_answer_is_booked_by_a_later_look() {
-        let dir = std::env::temp_dir().join(format!("g5-autoqueue-worker-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let tip = "3d6cd864dd603d6cd864dd603d6cd864dd603d6c";
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let posted = Arc::new(Mutex::new(Vec::new()));
-        let fast = tick_for(&dir, Arc::clone(&calls), Arc::clone(&posted), tip);
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let held = Mutex::new(held);
-        let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
-        let entered_tx = Mutex::new(entered_tx);
-        let door_calls = Arc::clone(&calls);
-        let slow = Tick {
-            surfaces: Arc::clone(&fast.surfaces),
-            read: Arc::clone(&fast.read),
-            queue: Arc::new(move |seat, lane, tip| {
-                door_calls.lock().unwrap().push(format!("{seat}|{lane}|{tip}"));
-                let _ = entered_tx.lock().unwrap().send(());
-                // The door holds as scripts/land --queue does while its waiter runs the preflight.
-                let _ = held.lock().unwrap().recv_timeout(std::time::Duration::from_secs(60));
-                Ok(QueueOutcome::Queued("1797839999999999999-1-2".into()))
-            }),
-            tell: Arc::clone(&fast.tell),
-            ledger: Ledger::under(&dir),
-        };
-        let part = Part::new(Arc::new(slow), Arc::new(|_: &str| -> Option<Value> { None }));
-        let knobs = || Knobs::of(json!({"land.autoqueue_seats": ["seat-q"]}).as_object().unwrap()).unwrap();
-        // The door is released only after the look has returned: a look that ran the door itself would never return.
-        let first = part.start(knobs(), None, 100.0);
-        let door_entered = entered.recv_timeout(std::time::Duration::from_secs(30)).is_ok();
-        let running = part.busy.load(std::sync::atomic::Ordering::SeqCst);
-        let second = part.start(knobs(), None, 130.0);
-        let said_while_running = part.take_said();
-        release.send(()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while part.busy.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            std::thread::yield_now();
+    fn a_lane_that_only_its_author_can_hand_in_is_named_to_it_once() {
+        let mut w = World::new("by-hand");
+        w.lanes[0].4 = Some(OTHER);
+        w.lanes.push(("lane/far", "4444444444444444444444444444444444444444", 1700.0, Some("ann"), None, "fix: far"));
+        w.lanes.push(("lane/dirty", "5555555555555555555555555555555555555555", 1600.0, Some("ann"), Some("5555555555555555555555555555555555555555"), "fix: dirty"));
+        for (rid, l) in [(8, 1), (9, 2)] {
+            w.jobs.push(job(rid, w.lanes[l].1, "SUCCEEDED", Some(0), "ann", w.lanes[l].0, "cargo test"));
         }
-        let said = part.take_said();
-        let again = part.take_said();
-        let calls = calls.lock().unwrap().clone();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(first, Ok(true), "the first look starts a worker");
-        assert!(door_entered && running, "the look returned while its door call still runs on the worker");
-        assert_eq!(second, Ok(false), "a look while the worker runs starts no second door call");
-        assert!(said_while_running.is_none(), "nothing is booked before the worker answers");
-        assert_eq!(calls, vec![format!("seat-q|lane/q-cure|{tip}")], "one door call");
-        let events = said.expect("the worker's answer is booked").expect("the pass succeeded");
-        assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!((events[0].0.as_str(), events[0].1.as_str()), ("seat.autoqueue", format!("seat-q@{tip}").as_str()));
-        assert!(again.is_none(), "an answer is booked once");
-        assert_eq!(posted.lock().unwrap().len(), 1, "the ticket is posted once");
-
+        w.door = Ok(Door::Not("2 changed files are not committed".into()));
+        assert_eq!((w.pass(&["ann"]), w.pass(&["ann"])), (Ok(()), Ok(())));
+        assert_eq!(w.calls().len(), 1, "{:?}", w.calls());
+        let told = w.told();
+        assert!(matches!(&told[..], [row] if ["lane/cure", "stands at 222222222222", "lane/far", "no folder", "lane/dirty", "2 changed files", "fleet land enter"].iter().all(|t| row.contains(t))), "{told:?}");
     }
 
-    /// The auto-queue tick reads its knobs through `Binds.setting`, bound in fleetd-front to the fab settings fold
-    /// (`SettingsDuty::fold().get("fab")`, whose catalog is `shipped_fab.json`), the same fold `land.queue_door` and
-    /// `land.run.*` live in; so the keys ship in `shipped_fab.json`, not in the fleet catalog.
+    /// The jobs come in pages; between two looks more may be sent than one look asks for, and fab throws old ones away, so
+    /// that a row number names another job.
+    #[test]
+    fn the_book_of_jobs_has_no_gap() {
+        // The jobs sent in these seconds, numbered as fab does it: from one, the oldest first.
+        let list = |low: i64, top: i64| -> Vec<Value> {
+            (low..=top).rev().map(|n| json!({"rid": n - low + 1, "job_id": format!("job_{n}"), "kind": "TEST", "state": "SUCCEEDED", "exit_code": 0, "tip": TIP, "argv": [], "created_ms": n * 1000, "finished_ms": n * 1000})).collect()
+        };
+        let all = std::cell::RefCell::new((list(1, 300), None));
+        let page = |before: Option<i64>| Ok((all.borrow().0.iter().filter(|j| before.is_none_or(|b| j["rid"].as_i64().unwrap() < b)).take(10).cloned().collect(), all.borrow().1));
+        let mut book = Book::default();
+        let whole = |book: &Book, low: i64, top: i64| book.of(TIP).iter().map(|j| j.created as i64).eq(low..=top);
+        let mut look = |jobs, since, low, top| {
+            *all.borrow_mut() = (jobs, since);
+            book.look(&page, &BTreeSet::new(), NOW, 0.0).unwrap();
+            assert!(whole(&book, low, top), "{low}..={top}: {} from {}", book.jobs.len(), book.since);
+            book.since
+        };
+        assert_eq!(look(list(1, 300), None, 181, 300), 181.0);
+        assert_eq!(look(list(1, 305), None, 71, 305), 71.0, "the look goes on where the one before ended");
+        assert_eq!(look(list(1, 600), None, 481, 600), 481.0, "too many came: the older ones are read again");
+        assert_eq!(look(list(451, 605), Some(451.0), 481, 605), 481.0, "the numbers fell: what is known is read past once more");
+        assert_eq!(look(list(451, 605), Some(451.0), 451, 605), 451.0, "to the end of what fab has, and no further");
+        assert_eq!(look(list(501, 610), Some(501.0), 451, 610), 451.0, "what it threw away since then is kept");
+    }
+
+    #[test]
+    fn a_long_answer_never_holds_the_clock_and_its_event_is_booked_on_the_next_look() {
+        let w = World::new("worker");
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (entered, held) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Mutex::new(held));
+        let mut binds = w.binds();
+        let inside = Arc::clone(&entered);
+        binds.hand_in = Arc::new(move |_, _, _, _| {
+            inside.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = held.lock().unwrap().recv();
+            Ok(Door::Answered(true, "landed".into()))
+        });
+        let part = Part::new(Arc::new(Tick { binds, state: w.dir.clone(), ledger: Ledger::under(&w.dir), books: Mutex::default() }), Arc::new(|_| None));
+        let knobs = || Knobs::from_lookup(&|key| (key == "land.autoqueue_seats").then(|| json!(["ann"]))).unwrap();
+        assert_eq!(part.start(knobs(), NOW), Ok(true));
+        wait::until("the worker never came to the door", || entered.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(part.start(knobs(), NOW), Ok(false), "one pass at a time");
+        assert!(part.take_said().is_none());
+        release.send(()).unwrap();
+        wait::until("the worker never finished", || !part.busy.load(std::sync::atomic::Ordering::SeqCst));
+        let (events, ended) = part.take_said().expect("the answer is booked");
+        assert_eq!((ended, events.len(), events[0].1.as_str()), (Ok(()), 1, format!("ann@{TIP}").as_str()));
+        assert!(part.take_said().is_none(), "once");
+    }
+
+    /// The knobs are read from fab's settings (Binds.setting). A key in the other catalog has no reader.
     #[test]
     fn the_knobs_ship_in_the_fab_catalog_the_pass_reads() {
         let fleet = fleetd_store::settings::catalog::Catalog::shipped_fleet();
         let fab = fleetd_store::settings::catalog::Catalog::shipped_fab();
-        for key in ["land.autoqueue_seats", "land.autoqueue_look_s"] {
-            assert!(fab.entry(key).is_some(), "{key} must ship in shipped_fab.json, the fab fold this pass reads");
-            assert!(fleet.entry(key).is_none(), "{key} must not ship in shipped_fleet.json: that is not the fold this pass reads");
+        for key in ["land.autoqueue_seats", "land.autoqueue_look_s", "land.autoqueue_quiet_s", "land.autoqueue_max_age_h"] {
+            assert!(fab.entry(key).is_some() && fleet.entry(key).is_none(), "{key}");
         }
-    }
-
-    #[test]
-    fn queue_full_satiety_is_a_clean_deferred_pass_and_real_errors_still_fail() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("autoqueue-satiety-{}-{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let tip = "3d6cd864dd603d6cd864dd603d6cd864dd603d6c";
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<usize>();
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<(Option<i32>, String)>();
-        let entered_tx = Arc::new(Mutex::new(entered_tx));
-        let reply_rx = Arc::new(Mutex::new(reply_rx));
-        let posted = Arc::new(Mutex::new(Vec::<String>::new()));
-        let calls = Arc::new(Mutex::new(0usize));
-
-        let entered_ref = Arc::clone(&entered_tx);
-        let reply_ref = Arc::clone(&reply_rx);
-        let calls_ref = Arc::clone(&calls);
-        let posted_ref = Arc::clone(&posted);
-        let binds = Binds {
-            surfaces: Arc::new(move |seats: &[String]| {
-                Ok(if seats.iter().any(|s| s == "seat-q") {
-                    vec![(
-                        "seat-q".to_owned(),
-                        Surface {
-                            lane: "lane/q-cure".into(),
-                            tip: tip.into(),
-                            commits: vec![AutoQueueCommit {
-                                sha: tip.into(),
-                                subject: "fix(bones): clean pass".into(),
-                                paths: vec!["rust/crates/fleetd-bones/src/clock.rs".into()],
-                            }],
-                        },
-                    )]
-                } else {
-                    Vec::new()
-                })
-            }),
-            read: Arc::new(move || {
-                Ok(Snapshot {
-                    jobs: vec![json!({"job_id": "job_1", "kind": "TEST", "state": "SUCCEEDED", "exit_code": 0, "tip": tip})],
-                    queued: Queued::default(),
-                    land_runs: Vec::new(),
-                })
-            }),
-            queue: Arc::new(move |_seat, _lane, tip| {
-                let n = {
-                    let mut g = calls_ref.lock().unwrap();
-                    *g += 1;
-                    *g
-                };
-                let _ = entered_ref.lock().unwrap().send(n);
-                let (code, out) = reply_ref
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(std::time::Duration::from_secs(10))
-                    .expect("test must send scripted land door reply");
-                queue_answer(code, &out, Some(tip))
-            }),
-            tell: Arc::new(move |who, text, key| {
-                posted_ref.lock().unwrap().push(format!("{who}|{key}|{text}"));
-                Ok(())
-            }),
-            setting: Arc::new(|key: &str| match key {
-                "land.autoqueue_seats" => Some(json!(["seat-q"])),
-                "land.autoqueue_look_s" => Some(json!(30)),
-                _ => None,
-            }),
-            agreed: None,
-        };
-
-        let bones = Bones::start(&dir).unwrap();
-        mount(&bones, &dir, binds).unwrap();
-
-        struct FenceBody(std::sync::mpsc::Sender<()>);
-        impl Body for FenceBody {
-            fn run(&mut self, _ctx: &mut Ctx) -> Outcome {
-                let _ = self.0.send(());
-                Outcome::Unchanged
-            }
-        }
-        let (ftx, frx) = std::sync::mpsc::channel();
-        bones
-            .project(
-                "autoqueue-satiety-fence",
-                8,
-                Mount {
-                    inputs: Vec::new(),
-                    due_in: None,
-                    at_start: false,
-                    doc: "test synchronization fence".into(),
-                    body: Box::new(FenceBody(ftx)),
-                },
-            )
-            .unwrap();
-
-        let step_once = || {
-            let _ = bones.ask(TICK);
-            let _ = bones.ask("q:autoqueue-satiety-fence");
-            frx.recv_timeout(std::time::Duration::from_secs(10)).expect("fence tick timed out");
-        };
-        let sync_fence = || {
-            let _ = bones.ask("q:autoqueue-satiety-fence");
-            frx.recv_timeout(std::time::Duration::from_secs(10)).expect("fence sync timed out");
-        };
-        let wait_worker_entered = |target: usize| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            let mut entered = false;
-            while std::time::Instant::now() < deadline {
-                match entered_rx.try_recv() {
-                    Ok(n) if n >= target => {
-                        sync_fence();
-                        entered = true;
-                        break;
-                    }
-                    Ok(_) => continue,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        step_once();
-                        std::thread::yield_now();
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("door channel disconnected"),
-                }
-            }
-            assert!(entered, "auto-queue worker #{target} never entered door");
-        };
-
-        // Pass 1: door refuses with queue full (exit 2 satiety) -> clean deferred pass, NOT failed!
-        assert_eq!(entered_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 1);
-        reply_tx
-            .send((
-                Some(2),
-                "land: queue full: depth 12 over 5 landed an hour (the last hour 3, the last 6 h 31) x 60 min (land.admit.backlog_minutes): keep building on your lane and queue again when it drains; p0 via land.run.train_priority\n".into(),
-            ))
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut next_entered = false;
-        while std::time::Instant::now() < deadline {
-            step_once();
-            let j = bones.job(TICK).unwrap();
-            let tp = bones.timed_passes()().into_iter().find(|p| p.id == TICK).expect("auto-queue timed pass");
-            assert!(
-                matches!(j.last.as_ref().map(|r| &r.outcome), Some(Outcome::Unchanged)),
-                "queue full satiety must record a clean deferred pass (Outcome::Unchanged), not Failed: {:?}",
-                j.last
-            );
-            assert!(tp.failed.is_none(), "timed pass must not alarm failed on queue full: {tp:?}");
-            if matches!(entered_rx.try_recv(), Ok(n) if n >= 2) {
-                sync_fence();
-                next_entered = true;
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert!(next_entered, "worker #2 never entered after deferred pass");
-        let tp1 = bones.timed_passes()().into_iter().find(|p| p.id == TICK).expect("auto-queue timed pass");
-        assert!(tp1.failed.is_none(), "timed pass must not alarm failed on queue full: {tp1:?}");
-        assert!(tp1.last_at.is_some(), "timed pass must record clean completion time: {tp1:?}");
-        assert!(Ledger::under(&dir).doc().is_empty(), "deferred tip must not be written to ledger");
-        assert!(posted.lock().unwrap().is_empty(), "deferred tip must not post a false queued chat row");
-
-        // Pass 2: genuine error (broken script / non-satiety exit 2) MUST still fail loud!
-        reply_tx
-            .send((Some(2), "bash: line 1: syntax error near unexpected token\n".into()))
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut j2 = None;
-        while std::time::Instant::now() < deadline {
-            step_once();
-            let j = bones.job(TICK).unwrap();
-            if matches!(j.last.as_ref().map(|r| &r.outcome), Some(Outcome::Failed(msg)) if msg.contains("syntax error")) {
-                j2 = Some(j);
-                break;
-            }
-            std::thread::yield_now();
-        }
-        let j2 = j2.expect("non-satiety exit 2 never recorded Failed");
-        let tp2 = bones.timed_passes()().into_iter().find(|p| p.id == TICK).expect("auto-queue timed pass");
-        assert!(
-            matches!(j2.last.as_ref().map(|r| &r.outcome), Some(Outcome::Failed(_))),
-            "non-satiety exit 2 must still fail loud: {:?}",
-            j2.last
-        );
-        assert!(tp2.failed.is_some(), "timed pass must report real error: {tp2:?}");
-
-        // Pass 3: genuine exit 127 error MUST still fail loud!
-        wait_worker_entered(3);
-        reply_tx.send((Some(127), "scripts/land: command not found\n".into())).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut j3 = None;
-        while std::time::Instant::now() < deadline {
-            step_once();
-            let j = bones.job(TICK).unwrap();
-            if matches!(j.last.as_ref().map(|r| &r.outcome), Some(Outcome::Failed(msg)) if msg.contains("command not found")) {
-                j3 = Some(j);
-                break;
-            }
-            std::thread::yield_now();
-        }
-        let j3 = j3.expect("exit 127 never recorded Failed");
-        assert!(
-            matches!(j3.last.as_ref().map(|r| &r.outcome), Some(Outcome::Failed(_))),
-            "exit 127 must still fail loud: {:?}",
-            j3.last
-        );
-
-        // Pass 4: queue drains and door returns QUEUED -> retries cleanly, records ledger, posts chat row!
-        wait_worker_entered(4);
-        reply_tx
-            .send((Some(0), format!("QUEUED {tip} 1797843261790842972-1-2\n")))
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut j4 = None;
-        while std::time::Instant::now() < deadline {
-            step_once();
-            let j = bones.job(TICK).unwrap();
-            if matches!(j.last.as_ref().map(|r| &r.outcome), Some(Outcome::Changed)) {
-                j4 = Some(j);
-                break;
-            }
-            std::thread::yield_now();
-        }
-        let j4 = j4.expect("after drain, retry never recorded Changed");
-        let tp4 = bones.timed_passes()().into_iter().find(|p| p.id == TICK).expect("auto-queue timed pass");
-        drop(reply_tx);
-        bones.stop();
-        let ledger = Ledger::under(&dir).doc();
-        let posted_rows = posted.lock().unwrap().clone();
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert!(
-            matches!(j4.last.as_ref().map(|r| &r.outcome), Some(Outcome::Changed)),
-            "after drain, retry must queue cleanly (Outcome::Changed): {:?}",
-            j4.last
-        );
-        assert!(tp4.failed.is_none(), "after recovery, timed pass must be clean: {tp4:?}");
-        assert!(
-            ledger.get("seat-q").and_then(Value::as_object).is_some_and(|m| m.contains_key(tip)),
-            "queued tip must be recorded in ledger once admitted: {ledger:?}"
-        );
-        assert_eq!(posted_rows.len(), 1, "exactly one chat row posted after admission: {posted_rows:?}");
-    }
-
-    #[test]
-    fn busy_worker_does_not_consume_agreed_owed_due_interval() {
-        let dir = std::env::temp_dir().join(format!("g5-autoqueue-busy-owed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let tell: Tell = Arc::new(|_, _, _| Ok(()));
-        let leg = Arc::new(Leg::new(&dir, Arc::new(|_, _| Ok(Vec::new())), Arc::clone(&tell)));
-        let owed_knobs = OwedKnobs::from_lookup(&|_| None);
-        let tick = Arc::new(Tick {
-            surfaces: Arc::new(|_| Ok(Vec::new())),
-            read: Arc::new(|| Ok(Snapshot { jobs: Vec::new(), queued: Queued::default(), land_runs: Vec::new() })),
-            queue: Arc::new(|_, _, _| Ok(QueueOutcome::Queued(String::new()))),
-            tell,
-            ledger: Ledger::under(&dir),
-        });
-        let mut part = Part::new(tick, Arc::new(|_: &str| None));
-        part.owed = Some(Arc::clone(&leg));
-        let empty = Knobs { seats: Vec::new(), look_s: 120.0 };
-        // First dispatch primes agreedowed's clock at t = 100.0 without spawning a worker.
-        assert_eq!(part.dispatch(Knobs { seats: Vec::new(), look_s: 120.0 }, 100.0), Ok(false));
-        // While a worker is busy, dispatching past look_s (900s) must return false WITHOUT advancing leg.last.
-        part.busy.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(part.dispatch(empty, 1100.0), Ok(false));
-        assert!(leg.due(&owed_knobs, 1101.0), "busy worker consumed agreedowed due interval without running it");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-// The fab and shadow-hook programs build for macOS on both chips. Nothing is run or linked against a Mac's
-// libraries: they are pure Go.
+// The fab programs build for macOS on both chips. Nothing is run or linked against a Mac's libraries: they are
+// pure Go.
 func TestTheClientsBuildForMacOS(t *testing.T) {
 	for _, arch := range []string{"arm64", "amd64"} {
 		cmd := exec.Command("go", "build", "-o", t.TempDir(), "./cmd/...")

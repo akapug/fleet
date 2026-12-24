@@ -20,6 +20,8 @@ use serde_json::{json, Map, Number, Value};
 
 /// Separator between member shapes of a pipeline's composite key.
 pub const PIPE: &str = " | ";
+/// Between the members of a call priced as one: what a dear call of several commands is remembered by.
+pub const CALL: &str = " ; ";
 /// Legacy Python-owned ledger (`hubcost.LEDGER`), native Rust ledger, v2 book snapshot, and one-time seed.
 pub const LEDGER: &str = "hub-cost.jsonl";
 pub const NATIVE_LEDGER: &str = "hub-cost-native.jsonl";
@@ -62,6 +64,9 @@ const BOOK_DELTA_COMPACT_BYTES: u64 = 2 * 1024 * 1024;
 const BOOK_DELTA_COMPACT_LINES: usize = 24;
 /// Compact `hub-cost-book.delta.jsonl` back into `hub-cost-book.json` after 1 hour since the base snapshot.
 const BOOK_DELTA_COMPACT_AGE_S: f64 = 3600.0;
+/// Steady-state compaction headroom divisor (10% above `book_max_shapes`) after at least one compaction so a full
+/// book does not rewrite `hub-cost.book.json` on every single new shape while still bounding growth tightly.
+const BOOK_OVER_CAP_SLACK_DIVISOR: usize = 10;
 
 pub(crate) fn book_delta_path(path: &Path) -> PathBuf {
     let name = path
@@ -168,7 +173,7 @@ pub(crate) fn replay_book_delta(
 }
 
 pub fn family(shape: &str) -> String {
-    if shape.contains(PIPE) {
+    if shape.contains(PIPE) || shape.contains(CALL) {
         return shape.to_string();
     }
     if shape.starts_with("python -m ") {
@@ -181,6 +186,14 @@ pub fn family(shape: &str) -> String {
         return shape.splitn(3, ' ').take(2).collect::<Vec<_>>().join(" ");
     }
     shape.split(' ').next().unwrap_or("").to_string()
+}
+
+/// Whether a charged shape is a job sent to a node and not waited for, alone or read by plain filters.
+fn detached_send(shape: &str) -> bool {
+    const FILTERS: &[&str] = &["cat", "cut", "grep", "head", "sed", "sort", "tail", "tee", "tr", "wc"];
+    let mut members = shape.split(PIPE).map(|m| m.split(' '));
+    let sends = members.next().is_some_and(|mut m| m.next() == Some("fab") && m.any(|w| w == "--detach"));
+    sends && members.all(|mut m| m.next().is_some_and(|program| FILTERS.contains(&program)))
 }
 
 /// The fold's thresholds and compaction limits (`hubcost.Conf`).
@@ -199,6 +212,10 @@ pub struct BookConf {
     pub hub_core_speed: f64,
     pub launchers: Vec<String>,
     pub shape_words: usize,
+    /// `hub_cost.command_groups`: programs (or program-verb pairs) whose next word is the command, kept in the shape.
+    pub command_groups: Vec<String>,
+    /// `hub_cost.named_paths_max`: the most files a git call may name and still be priced apart from the whole tree.
+    pub named_paths_max: usize,
     pub tree_bucket_doublings: u32,
 }
 
@@ -240,8 +257,12 @@ impl BookConf {
                 .map(str::to_owned)
                 .collect()
             });
+        let command_groups = crate::hubcost::setting(settings, "hub_cost.command_groups")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
         Self {
-            heavy_cpu_s: num("hub_cost.heavy_cpu_s", 60.0),
+            heavy_cpu_s: num("hub_cost.heavy_cpu_s", 180.0),
             background_wall_s: num("hub_cost.background_wall_s", 30.0),
             rate_cores: num("hub_cost.rate_cores", 1.0),
             light_runs: num("hub_cost.light_runs", 1.0),
@@ -254,6 +275,8 @@ impl BookConf {
             hub_core_speed,
             launchers,
             shape_words: int("hub_cost.shape_words", 1).clamp(0, 4) as usize,
+            command_groups,
+            named_paths_max: int("hub_cost.named_paths_max", 9).max(0) as usize,
             tree_bucket_doublings: int("hub_cost.tree_bucket_doublings", 1).clamp(1, 8) as u32,
         }
     }
@@ -394,6 +417,50 @@ fn ls_mode(words: &[crate::shellread::Word]) -> &'static str {
     mode
 }
 
+/// Where git's verb stands past git's own options, the program at `at` (rules/hub_cost.ts gitVerbAt).
+fn git_verb_at(words: &[crate::shellread::Word], at: usize) -> usize {
+    const VALUED: &[&str] = &[
+        "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source",
+    ];
+    let mut i = at + 1;
+    while let Some(w) = words.get(i) {
+        if w.dynamic || !w.text.starts_with('-') || w.text == "--help" || w.text == "--" {
+            break;
+        }
+        i += if VALUED.contains(&w.text.as_str()) { 2 } else { 1 };
+    }
+    i.min(words.len())
+}
+
+/// Whether a path names one file by its looks: a dot inside its last part, and nothing that spreads (a folder, a glob,
+/// git's `:` magic).
+fn names_a_file(path: &str) -> bool {
+    let last = path.rsplit('/').next().unwrap_or("");
+    !path.starts_with(':') && !path.contains(['*', '?', '[']) && last.find('.').is_some_and(|at| at > 0)
+}
+
+/// Whether the git call whose verb stands at `at` works on a few named files only (rules/hub_cost.ts fewNamedPaths).
+fn few_named_paths(words: &[crate::shellread::Word], at: usize, most: usize) -> bool {
+    let Some(verb) = words.get(at).filter(|w| !w.dynamic).map(|w| w.text.as_str()) else { return false };
+    if !matches!(verb, "add" | "checkout" | "diff" | "log" | "restore") {
+        return false;
+    }
+    let args = &words[at + 1..];
+    if args.iter().any(|w| w.dynamic || w.glob || w.split || w.text.starts_with("--pathspec-from-file")) {
+        return false;
+    }
+    let names: Vec<&str> = if let Some(dash) = args.iter().position(|w| w.text == "--") {
+        args[dash + 1..].iter().map(|w| w.text.as_str()).collect()
+    } else if matches!(verb, "add" | "restore")
+        || (verb == "checkout" && args.iter().any(|w| w.text == "--theirs" || w.text == "--ours"))
+    {
+        args.iter().map(|w| w.text.as_str()).filter(|t| !t.starts_with('-')).collect()
+    } else {
+        return false;
+    };
+    !names.is_empty() && names.len() <= most && names.iter().all(|t| names_a_file(t))
+}
+
 fn shape_command(cmd: &crate::shellread::Command, conf: &BookConf) -> Option<String> {
     let words = &cmd.words;
     if words.is_empty() || words[0].dynamic || FREE_BUILTINS.contains(&cmd.program()) {
@@ -446,10 +513,17 @@ fn shape_command(cmd: &crate::shellread::Command, conf: &BookConf) -> Option<Str
     } else {
         vec![spelled]
     };
-    let want = conf.shape_words;
+    let mut want = conf.shape_words;
     let mut kept = 0usize;
     let mut extra = 0usize;
-    let mut i = at + 1;
+    let mut i = if parts[0] == "git" { git_verb_at(words, at) } else { at + 1 };
+    // hub_cost.command_groups, as rules/hub_cost.ts nativeShape: a group's subcommands are priced apart.
+    let mut named = parts[0].clone();
+    if !python && conf.command_groups.contains(&named) {
+        want = want.max(1);
+    }
+    let fab = parts[0] == "fab";
+    let mut dashed = false;
     while i < words.len() && (kept < want || extra < SHAPE_EXTRA) {
         let w = &words[i];
         let t = w.text.as_str();
@@ -462,7 +536,22 @@ fn shape_command(cmd: &crate::shellread::Command, conf: &BookConf) -> Option<Str
             }
             break;
         }
-        if let Some(tok) = cost_token(t) {
+        if t == "--" {
+            if fab {
+                break; // The words behind it are the node's, and price nothing here.
+            }
+            dashed = true;
+            i += 1;
+            continue;
+        }
+        // `--help` before `--` (and never after `python -c <code>`) prints and exits: its own shape, never priced by
+        // the work the command does without it (rules/hub_cost.ts). So is a `fab` call that sends and does not wait.
+        let tok = if !dashed && (t == "--help" || (fab && t == "--detach")) {
+            Some(t.to_owned())
+        } else {
+            cost_token(t)
+        };
+        if let Some(tok) = tok {
             if extra < SHAPE_EXTRA {
                 parts.push(tok);
                 extra += 1;
@@ -479,6 +568,7 @@ fn shape_command(cmd: &crate::shellread::Command, conf: &BookConf) -> Option<Str
             parts.push(shape_word(&body));
             kept += 1;
             i += 2;
+            dashed = true;
         } else if t.starts_with('-') || t.contains('=') {
             i += 1;
         } else if is_ascii_digits(t) {
@@ -491,6 +581,11 @@ fn shape_command(cmd: &crate::shellread::Command, conf: &BookConf) -> Option<Str
             parts.push(shape_word(t));
             kept += 1;
             i += 1;
+            named.push(' ');
+            named.push_str(t);
+            if !python && kept >= want && conf.command_groups.contains(&named) {
+                want = kept + 1;
+            }
         }
     }
     if kept < want {
@@ -499,6 +594,9 @@ fn shape_command(cmd: &crate::shellread::Command, conf: &BookConf) -> Option<Str
             with_space.push(' ');
             parts.push(format!("<<{}", shape_word(&with_space)));
         }
+    }
+    if parts[0] == "git" && few_named_paths(words, git_verb_at(words, at), conf.named_paths_max) {
+        parts.push("@paths".to_owned());
     }
     Some(parts.join(" "))
 }
@@ -576,11 +674,12 @@ pub fn cpu_heavy(cpu: f64, wall: Option<f64>, conf: &BookConf, rate: Option<f64>
     }
 }
 
-/// Whether a cell has proven light (`hubcost._light`), sparing it from shared heavy blame.
+/// Whether a cell has proven light (`hubcost._light`), sparing it from shared heavy blame. An average price is heavy only
+/// beside half a dear run of its own (rules/hub_cost.ts cellHeavy): calls that were not dear can average to one that is.
 pub fn light(cell: &Cell, n: usize, credit: usize, conf: &BookConf) -> bool {
     cell[n] >= conf.light_runs
         && cell[credit] < conf.share * cell[n]
-        && (credit != H || !cpu_heavy(cell[E_H], Some(cell[E_W]), conf, Some(cell[E_R])))
+        && (credit != H || cell[H] < conf.share || !cpu_heavy(cell[E_H], Some(cell[E_W]), conf, Some(cell[E_R])))
 }
 
 /// Whether a cell carries heavy, long, or rate evidence worth publishing (`hubcost._cell_notable`).
@@ -960,14 +1059,23 @@ pub fn has_backing_files(root: &Path) -> bool {
 
 /// Build the published JSON object for one shape (`{ bucket: [12 rounded floats] }`), or `None` if quiet.
 pub fn publish_entry_json(shape: &Shape) -> Option<Value> {
+    entry_json(shape, None)
+}
+
+/// [`publish_entry_json`] with only the cells a verdict in the trees `own` reads ([`cell_of_own`]).
+fn entry_json(shape: &Shape, own: Option<&[String]>) -> Option<Value> {
     if !shape.published() {
         return None;
     }
-    let mut map = Map::with_capacity(shape.cells.len());
-    for (k, c) in &shape.cells {
-        map.insert(k.clone(), cell_json(c, Some(4)));
-    }
-    Some(Value::Object(map))
+    let kept = shape.cells.iter().filter(|(k, _)| cell_of_own(k, own));
+    Some(Value::Object(kept.map(|(k, c)| (k.clone(), cell_json(c, Some(4)))).collect()))
+}
+
+/// Whether a verdict in the trees `own` can read the cell `bucket`: the cell of one tree (`r:<tree>`, on a node
+/// `n:r:<tree>`) is read for that tree alone, a cell by tree size (at most 17, log2 of the file count) by any. None: all.
+pub(crate) fn cell_of_own(bucket: &str, own: Option<&[String]>) -> bool {
+    let tree = bucket.strip_prefix("n:").unwrap_or(bucket).strip_prefix("r:");
+    own.zip(tree).is_none_or(|(own, tree)| own.iter().any(|t| t == tree))
 }
 
 type KeySet = HashSet<Arc<str>>;
@@ -988,6 +1096,8 @@ pub struct Book {
     dirty_fams: KeySet,
     folding: Option<(KeySet, KeySet)>,
     has_data: bool,
+    max_shapes: usize,
+    compacted_once: bool,
 }
 
 impl HeapSize for Book {
@@ -1022,7 +1132,21 @@ impl Book {
             dirty_fams: HashSet::new(),
             folding: None,
             has_data: false,
+            max_shapes: 0,
+            compacted_once: false,
         }
+    }
+
+    fn over_cap(&self, max_shapes: usize) -> bool {
+        if max_shapes == 0 {
+            return false;
+        }
+        let limit = if self.compacted_once {
+            max_shapes.saturating_add(max_shapes / BOOK_OVER_CAP_SLACK_DIVISOR)
+        } else {
+            max_shapes
+        };
+        self.shapes.len() > limit || self.programs.len() > limit
     }
 
     fn state_dir(&self) -> PathBuf {
@@ -1047,13 +1171,14 @@ impl Book {
         &self,
         shapes: &[&str],
         families: &[&str],
+        own: Option<&[String]>,
     ) -> (Map<String, Value>, Map<String, Value>) {
         let mut rows = Map::new();
         for &name in shapes {
             if rows.contains_key(name) {
                 continue;
             }
-            if let Some(entry) = self.shapes.get(name).and_then(publish_entry_json) {
+            if let Some(entry) = self.shapes.get(name).and_then(|s| entry_json(s, own)) {
                 rows.insert(name.to_owned(), entry);
             }
         }
@@ -1103,6 +1228,14 @@ impl Book {
         }
         book.tail_native(conf);
         book.pending = book.pending.saturating_add(book.native.offset.saturating_sub(native_base));
+        if conf.ledger_max_bytes > 0 {
+            if let Ok(meta) = fs::symlink_metadata(dir.join(NATIVE_LEDGER)) {
+                if meta.file_type().is_file() && meta.len() > conf.ledger_max_bytes {
+                    book.pending = book.pending.max(meta.len());
+                }
+            }
+        }
+        book.max_shapes = conf.book_max_shapes;
         if !book.seeded {
             book.seed(conf);
         }
@@ -1260,6 +1393,15 @@ impl Book {
         }
     }
 
+    /// Whether `key` has proven light by its own cells or its family's.
+    fn proven_light(&self, key: &Key, n: usize, credit: usize, conf: &BookConf) -> bool {
+        self.shapes.get(key.text.as_str()).is_some_and(|s| {
+            s.cells.iter().any(|(at, c)| {
+                (*at == key.bucket || key.repo().is_some_and(|r| at.strip_prefix("r:") == Some(r))) && light(c, n, credit, conf)
+            })
+        }) || self.programs.get(family(&key.text).as_str()).is_some_and(|c| light(c, n, credit, conf))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn credit(
         &mut self,
@@ -1273,6 +1415,26 @@ impl Book {
         wall: Option<f64>,
         rate: Option<f64>,
     ) {
+        if credit == H && !node && keys.len() > 1 {
+            let call = Key {
+                text: keys.iter().map(|k| k.text.as_str()).collect::<Vec<_>>().join(CALL),
+                bucket: keys[0].bucket.clone(),
+                repo: keys[0].repo.clone(),
+            };
+            let known = self.shapes.get(call.text.as_str()).is_some_and(|s| {
+                s.cells.iter().any(|(at, _)| match call.repo() {
+                    Some(repo) => at.strip_prefix("r:") == Some(repo),
+                    None => *at == call.bucket,
+                })
+            });
+            let unproven = || keys.iter().any(|k| !detached_send(&k.text) && !self.proven_light(k, n, credit, conf));
+            if known || (hit && unproven()) {
+                self.credit(&[call], value, hit, (n, credit, stamp, last), now, conf, node, wall, rate);
+            }
+            if hit {
+                return;
+            }
+        }
         let mut temps: Vec<Cell> = Vec::new();
         let mut units: Vec<(Vec<Id>, Id)> = Vec::with_capacity(keys.len());
         for key in keys {
@@ -1397,6 +1559,7 @@ impl Book {
     ) {
         let mut seen = HashSet::new();
         let keys: Vec<Key> = keys.into_iter().filter(|k| seen.insert(k.clone())).collect();
+        self.max_shapes = conf.book_max_shapes;
         if keys.is_empty() {
             return;
         }
@@ -1504,6 +1667,7 @@ impl Book {
 
     /// Tail both ledgers past their last read offsets.
     pub fn tail(&mut self, conf: &BookConf) {
+        self.max_shapes = conf.book_max_shapes;
         let before = self.native.offset;
         let native_ino = self.native.ino;
         self.tail_ledger(conf);
@@ -1515,9 +1679,12 @@ impl Book {
         }
     }
 
-    /// Whether compaction into `hub-cost.book.json` is due (`pending > ledger_max_bytes`).
+    /// Whether compaction into `hub-cost.book.json` is due: either unfolded ledger bytes exceed
+    /// `ledger_max_bytes`, or in-memory shapes/programs exceed `book_max_shapes` (immediately on
+    /// load before the first compaction, or past steady-state headroom thereafter).
     pub fn fold_due(&self, conf: &BookConf) -> bool {
-        conf.ledger_max_bytes > 0 && self.pending > conf.ledger_max_bytes
+        (conf.ledger_max_bytes > 0 && self.pending > conf.ledger_max_bytes)
+            || self.over_cap(conf.book_max_shapes)
     }
 
     /// Tail `conf.fab_cost_journal` past `self.cursor` (`[ino, offset]`, following `.1` rotation),
@@ -2058,6 +2225,8 @@ impl SharedBook {
             let mut b = self.book.write().unwrap_or_else(|e| e.into_inner());
             b.pending = b.pending.saturating_sub(taken_pending);
             b.has_data = true;
+            b.max_shapes = conf.book_max_shapes;
+            b.compacted_once = true;
             lock_holds += 1;
         }
         Ok(FoldStats {
@@ -2110,6 +2279,9 @@ impl SharedBook {
         // Short Hold 1: swap dirty sets (strict lock order: publish_state -> book).
         let (dirty_shapes, dirty_fams) = {
             let mut b = self.book.write().unwrap_or_else(|e| e.into_inner());
+            if b.over_cap(b.max_shapes) {
+                return Ok(false);
+            }
             b.notable = false;
             b.changed = false;
             let s: Vec<Arc<str>> = b.dirty_shapes.drain().collect();
@@ -2235,20 +2407,23 @@ impl SharedBook {
 
         // Hold 1: clear notable/changed, swap dirty sets, and capture key lists BEFORE releasing
         // Hold 1 when streaming so mid-publish credits in `AfterSwap` land in the new dirty set.
-        let (disk_fresh_sig, mut shape_keys, mut fam_keys) = {
+        let (disk_fresh_sig, mut shape_keys, mut fam_keys, keep) = {
             let mut b = self.book.write().unwrap_or_else(|e| e.into_inner());
             b.notable = false;
             b.changed = false;
             let dirty_shapes = std::mem::take(&mut b.dirty_shapes);
             let dirty_fams = std::mem::take(&mut b.dirty_fams);
+            let keep = b.max_shapes;
             lock_holds += 1;
-            let fresh_sig = on_disk_sig.filter(|_| dirty_shapes.is_empty() && dirty_fams.is_empty());
+            let fresh_sig = on_disk_sig.filter(|_| {
+                dirty_shapes.is_empty() && dirty_fams.is_empty() && !b.over_cap(keep)
+            });
             if fresh_sig.is_some() {
-                (fresh_sig, Vec::new(), Vec::new())
+                (fresh_sig, Vec::new(), Vec::new(), keep)
             } else {
                 let s: Vec<Arc<str>> = b.shapes.keys().cloned().collect();
                 let f: Vec<Arc<str>> = b.programs.keys().cloned().collect();
-                (None, s, f)
+                (None, s, f, keep)
             }
         };
         hook(PublishHook::AfterSwap);
@@ -2271,13 +2446,41 @@ impl SharedBook {
             lock_holds += 1;
         }
 
+        // Enforce `book_max_shapes` (and drop unnamed/orphan programs) on publish too, using the
+        // same deterministic `(seen(), seq)` ordering and `PUBLISH_BATCH` lock holds as compaction.
+        let mut max_shapes_per_hold = 0usize;
+        if keep > 0 && (shape_keys.len() > keep || fam_keys.len() > keep) {
+            if shape_keys.len() > keep {
+                let mut order: Vec<(f64, u64, Arc<str>)> = Vec::with_capacity(shape_keys.len());
+                for chunk in shape_keys.chunks(PUBLISH_BATCH) {
+                    let b = self.book.read().unwrap_or_else(|e| e.into_inner());
+                    lock_holds += 1;
+                    max_shapes_per_hold = max_shapes_per_hold.max(chunk.len());
+                    for text in chunk {
+                        if let Some(shape) = b.shapes.get(text) {
+                            order.push((shape.seen(), shape.seq, Arc::clone(text)));
+                        }
+                    }
+                }
+                order.sort_by(|a, b| {
+                    a.0.partial_cmp(&b.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.1.cmp(&b.1))
+                });
+                let drop_n = order.len().saturating_sub(keep);
+                shape_keys = order.into_iter().skip(drop_n).map(|(_, _, k)| k).collect();
+            }
+            let named: HashSet<String> = shape_keys.iter().map(|k| family(k)).collect();
+            fam_keys.retain(|f| named.contains(&**f));
+        }
+
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         let mut staged = StagedReplace::create(path, ReplaceOptions { mode: 0o644 })?;
         let stream_state = RefCell::new(PublishStreamState {
             lock_holds,
-            max_shapes_per_hold: 0,
+            max_shapes_per_hold,
             rows: 0,
             programs: 0,
             hook,

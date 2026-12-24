@@ -261,6 +261,7 @@ impl Pass<'_> {
     }
 
     /// Move what is at path aside to <path>.pre-share-<stamp>: kept, never deleted.
+    // writes: fleet's own
     fn aside(&self, path: &Path) -> std::io::Result<()> {
         match path.symlink_metadata() {
             Ok(_) => std::fs::rename(path, format!("{}.pre-share-{}", path.display(), self.stamp())),
@@ -269,6 +270,7 @@ impl Pass<'_> {
     }
 
     /// Link the target's store entries named by autoswitch.agy_shared to the ambient account's (the ambient is never changed).
+    // writes: fleet's own
     fn share(&self, accts: &[Account], a: &Account) -> Vec<String> {
         let Some(ambient) = accts.iter().find(|x| x.home().is_none()).filter(|_| a.home().is_some()) else { return vec![] };
         let (src_root, dst_root) = (self.data_dir(ambient), self.data_dir(a));
@@ -310,6 +312,7 @@ impl Pass<'_> {
                      if done.len() == 1 { "y" } else { "ies" }, shown.join(", "), if done.len() > 6 { ", ..." } else { "" })]
     }
 
+    // writes: fleet's own
     fn furnish_in(&self, src_root: &Path, dst_root: &Path, rel: &str, own: &[String], done: &mut Vec<String>) {
         let Ok(names) = std::fs::read_dir(src_root.join(rel)) else { return };
         let mut names: Vec<String> = names.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -394,7 +397,7 @@ pub fn pass(p: &mut Pass) -> Vec<String> {
     if accts.len() < 2 {
         return vec![format!("agy switch: autoswitch.agy_accounts names {} account(s); a switch needs two", accts.len())];
     }
-    let records = match p.seams.records() {
+    let records = match p.pass_records() {
         Ok(r) => r,
         Err(e) => return vec![format!("agy switch UNKNOWN: the seat register is {e}: nothing switched")],
     };
@@ -416,7 +419,7 @@ fn orca_exec(p: &Pass, force: bool, argv: &[String], cwd: &Path, timeout_s: f64)
 }
 
 fn orca_pass(p: &mut Pass, seats: &[String], o: &Orca) -> Vec<String> {
-    let records = match p.seams.records() {
+    let records = match p.pass_records() {
         Ok(r) => r,
         Err(e) => return vec![format!("agy switch UNKNOWN: the seat register is {e}: nothing switched")],
     };
@@ -555,6 +558,39 @@ impl<'a> Orca<'a> {
         let at = failed["at"].as_f64().filter(|at| p.now - at < wait)?;
         Some(format!("the move to it at {} failed ({}); tried again from {} (autoswitch.agy_proof_retry_s {})", rule::short(Some(at)),
                      failed["why"].as_str().unwrap_or("no reason kept"), rule::short(Some(at + wait)), rule::g(wait)))
+    }
+
+    /// Orca's old reading of `a` where it still tells its level: at the floor with its weekly reset ahead, since a week's use
+    /// only grows until then.
+    fn spent_until_reset(&self, p: &Pass, a: &OrcaAccount) -> Option<Reading> {
+        let r = self.listing.readings.get(&a.id)?.as_ref().ok()?.to_reading();
+        (left(&r) <= p.num("autoswitch.agy_weekly_floor") && r.resets_at.is_some_and(|at| at > p.now)).then_some(r)
+    }
+
+    /// Why a seat could not be moved to the default home, asked before anything is selected for it.
+    fn refuses(&self, p: &Pass, home: &Account, rec: &Value, session: &str, was: &Reading) -> Option<String> {
+        let moves = home != &self.default_home;
+        moves.then(|| with_account(rec["agent_cmd"].as_str().unwrap_or_default(), &self.homes, &self.default_home).err()).flatten()
+            .or_else(|| (moves && !session.is_empty() && !p.holds(&self.default_home, session)).then(|| no_conversation(session)))
+            .or_else(|| was.resets_at.is_none().then(|| "the seat's own reading names no weekly reset, so a proof could not tell the two logins apart".into()))
+    }
+
+    /// Select `to` and prove it by the default home (`prove`), saying so. A failed proof is kept (`wait_to_prove`), the
+    /// selection put back, and its lines are the Err.
+    fn take(&self, p: &mut Pass, seat: &str, binary: &str, to: &OrcaAccount, known: &[Reading], listed: Option<&Reading>) -> Result<(Reading, String), Vec<String>> {
+        let before = self.selected.borrow().clone();
+        let selected = if before == to.id { Ok(()) } else { self.select(p, &to.id).map_err(|e| format!("Orca did not select it ({e})")) };
+        match selected.and_then(|()| self.prove(p, binary, known, listed)) {
+            Ok(r) => {
+                let said = format!("agy {seat}: {} is proven: selected, the default home reads weekly {} left, resets {}", to.name, pct(&r), rule::short(r.resets_at));
+                Ok((r, said))
+            }
+            Err(why) => {
+                self.wait_to_prove(p, &to.id, &why);
+                Err(std::iter::once(format!("agy {seat}: {} is not proven: {why}; nothing moved", to.name))
+                    .chain(self.restore(p, &before).map(|said| format!("agy {seat}: {said}"))).collect())
+            }
+        }
     }
 
     /// The default home read fresh after a select: the reading, once it is none of the `known` logins (the seat's own
@@ -704,13 +740,19 @@ fn orca_seat_pass(p: &mut Pass, o: &Orca, seat: &str, rec: &Value) -> Vec<String
         }
     }
     if let Some((was, since)) = started_on_earlier(p, o, rec, &active.id).filter(|_| in_default && !hit) {
-        let level = orca_reading(p, o, &was).map_or_else(|e| format!("weekly UNKNOWN ({e})"), |r| format!("weekly {} left, resets {}", pct(&r), rule::short(r.resets_at)));
+        let was_r = orca_reading(p, o, &was);
+        let level = was_r.as_ref().map_or_else(|e| format!("weekly UNKNOWN ({e})"), |r| format!("weekly {} left, resets {}", pct(r), rule::short(r.resets_at)));
         let mut lines = vec![
             format!("agy {seat} on {}: {level} -> hold: its process started on that login, and agy reads its login once, at start", was.name),
             format!("agy {seat} choice: to {} at its next start: Orca has it selected since {}, {}; no turn is cut for it", active.name, rule::short(Some(since)),
                 gauge.split_once(": ").map_or(gauge.as_str(), |(_, level)| level)),
         ];
-        lines.extend(pace_named(p, seat, &was.name, Some(&was.id)));
+        if let Some(r) = was_r.as_ref().ok().filter(|r| left(r) <= floor).cloned().or_else(|| o.spent_until_reset(p, &was)) {
+            lines.extend(at_the_floor(p, o, &Floored { seat, rec, home: &home, session: &session, runs: runs_on.as_ref() == Some(&home), on: &was, reading: &r }));
+            return lines;
+        }
+        let own = was_r.as_ref().ok().map(|r| own_of(&was.name, r, floor));
+        lines.extend(pace_named(p, seat, &was.name, Some(&was.id), own.as_ref()));
         return lines;
     }
     let mut lines = if left(&reading) > floor {
@@ -723,7 +765,7 @@ fn orca_seat_pass(p: &mut Pass, o: &Orca, seat: &str, rec: &Value) -> Vec<String
                 for a in o.listing.accounts.iter().filter(|a| in_default && a.id != active.id && o.homes.iter().find(|h| h.name == a.name).is_none_or(|h| *h == o.default_home)) {
                     lines.push(pick::unhomed(p, seat, &active.name, &reading, &a.name, &orca_reading(p, o, a)));
                 }
-                lines.extend(pace_named(p, seat, &active.name, Some(&active.id)));
+                lines.extend(pace_named(p, seat, &active.name, Some(&active.id), Some(&own_of(&active.name, &reading, floor))));
             }
             return lines;
         }
@@ -738,7 +780,9 @@ reset: it moves as at the floor")],
             },
         }
     } else if !hit {
-        return vec![format!("{gauge} -> at the floor (autoswitch.agy_weekly_floor {}), no wall yet ({hit_why}): it works on until agy refuses", rule::g(floor))];
+        let mut lines = vec![format!("{gauge} -> at the floor (autoswitch.agy_weekly_floor {}), no wall yet ({hit_why}): it works on until agy refuses", rule::g(floor))];
+        lines.extend(at_the_floor(p, o, &Floored { seat, rec, home: &home, session: &session, runs: runs_on.as_ref() == Some(&home), on: &active, reading: &reading }));
+        return lines;
     } else {
         vec![format!("{gauge} -> WALLED at the floor (autoswitch.agy_weekly_floor {}; {hit_why})", rule::g(floor))]
     };
@@ -850,7 +894,8 @@ reset: it moves as at the floor")],
     } else if p.dry {
         lines.push(format!("agy {seat}: {why}: WOULD rest it until then"));
     } else {
-        let detail = p.seams.park(seat, until, &why).unwrap_or_else(|e| format!("park REFUSED ({e})"));
+        let detail = p.seams.park(seat, until, &why, false).unwrap_or_else(|e| format!("park REFUSED ({e})"));
+        p.invalidate_pass_reads();
         let mut entry = held.as_object().cloned().unwrap_or_default();
         entry.extend([("rested_until".into(), json!(until)), ("rested_at".into(), json!(p.now)), ("rest".into(), json!(detail))]);
         p.agy_save(seat, Value::Object(entry));
@@ -870,14 +915,7 @@ fn orca_switch(p: &mut Pass, o: &Orca, seat: &str, rec: &Value, from: &Side, to:
     let cmd = rec["agent_cmd"].as_str().unwrap_or_default();
     let target = Side { home: &o.default_home, name: &to.name, key: &to.id };
     // What would refuse the move after a selection is asked before one.
-    let refused = if from.home == target.home {
-        None
-    } else {
-        with_account(cmd, &o.homes, target.home).err().or_else(|| (!session.is_empty() && !p.holds(target.home, session)).then(|| no_conversation(session)))
-    };
-    let refused = refused.or_else(|| was.resets_at.is_none()
-        .then(|| "the seat's own reading names no weekly reset, so a proof could not tell the two logins apart".into()));
-    if let Some(why) = refused {
+    if let Some(why) = o.refuses(p, from.home, rec, session, &was) {
         return vec![format!("agy {seat}: switch to {} REFUSED: {why}; nothing selected", to.name)];
     }
     let before = o.selected.borrow().clone();
@@ -893,18 +931,12 @@ room, put the selection back on {before}; proven:", to.name)],
         return lines;
     }
     let mut lines = Vec::new();
-    let selected = if before == to.id { Ok(()) } else { o.select(p, &to.id).map_err(|e| format!("Orca did not select it ({e})")) };
-    let onto = match selected.and_then(|()| o.prove(p, &binary_of(cmd).unwrap_or_default(), known, onto)) {
-        Ok(r) => {
-            lines.push(format!("agy {seat}: {} is proven: selected, the default home reads weekly {} left, resets {}", to.name, pct(&r), rule::short(r.resets_at)));
+    let onto = match o.take(p, seat, &binary_of(cmd).unwrap_or_default(), to, known, onto) {
+        Ok((r, said)) => {
+            lines.push(said);
             r
         }
-        Err(why) => {
-            o.wait_to_prove(p, &to.id, &why);
-            lines.push(format!("agy {seat}: {} is not proven: {why}; nothing moved", to.name));
-            lines.extend(o.restore(p, &before).map(|said| format!("agy {seat}: {said}")));
-            return lines;
-        }
+        Err(said) => return said,
     };
     if let Some(hold) = hold_after_proof(p, seat) {
         lines.push(hold);
@@ -914,9 +946,165 @@ room, put the selection back on {before}; proven:", to.name)],
     }
     if before != to.id && *o.selected.borrow() == before {
         // A refusal that stands would otherwise turn Orca's selection there and back every pass.
-        o.wait_to_prove(p, &to.id, "it was proven, and the seat did not move");
+        o.wait_to_prove(p, &to.id, NOT_MOVED);
+    } else if before != to.id {
+        note_selection(p, &to.id);
     }
     lines
+}
+
+/// Why a proven login waits: the move onto it was refused or did not start.
+const NOT_MOVED: &str = "it was proven, and the seat did not move";
+
+/// A seat at its weekly floor and at no wall: where its record runs it, whether its own process was read there, and the login
+/// it runs on with that login's reading.
+struct Floored<'a> {
+    seat: &'a str,
+    rec: &'a Value,
+    home: &'a Account,
+    session: &'a str,
+    runs: bool,
+    on: &'a OrcaAccount,
+    reading: &'a Reading,
+}
+
+/// At the floor and at no wall: another login with room, or one refilled since Orca last read it, is selected and read at
+/// once, stays selected when it proves room, and takes the seat at its next rest. Until then the seat works on and drains
+/// (super::drain). A login that did not read is not one at its floor: it is said, tried again as `agy_proof` allows, and with
+/// no move lined up the seat's lanes are not cut.
+fn at_the_floor(p: &mut Pass, o: &Orca, at: &Floored) -> Vec<String> {
+    let (seat, floor) = (at.seat, p.num("autoswitch.agy_weekly_floor"));
+    let (mut unread, mut known) = (Vec::new(), vec![(at.on.id.as_str(), at.reading.clone())]);
+    let mut ready: Option<(&OrcaAccount, Option<Reading>, String)> = None;
+    for a in o.listing.accounts.iter().filter(|a| a.id != at.on.id) {
+        let got = orca_reading(p, o, a);
+        if let Ok(r) = &got {
+            if p.one_login(weekly_identity(at.reading), weekly_identity(r)) {
+                continue;
+            }
+            known.push((&a.id, r.clone()));
+        }
+        let why = match &got {
+            Ok(r) if left(r) <= floor || five_hour_spent(r) == Some(true) => continue,
+            Ok(r) if five_hour_spent(r).is_none() => {
+                unread.push(format!("{} has {} weekly left and its 5-hour bucket UNKNOWN", a.name, pct(r)));
+                continue;
+            }
+            Ok(r) => format!("it reads weekly {} left", pct(r)),
+            Err(e) => match o.refilled(p, a) {
+                Some(reset) => format!("its weekly reset passed at {}, after Orca last read it", rule::short(Some(reset))),
+                None if o.spent_until_reset(p, a).is_some() => continue,
+                None => {
+                    unread.push(format!("{} UNKNOWN ({e})", a.name));
+                    continue;
+                }
+            },
+        };
+        if let Some(waits) = o.waits(p, &a.id) {
+            unread.push(format!("{} UNKNOWN: {why}, but {waits}", a.name));
+        } else if ready.as_ref().is_none_or(|(_, had, _)| had.is_none() && got.is_ok()) {
+            ready = Some((a, got.ok(), why));
+        }
+    }
+    let mut lines = Vec::new();
+    // The next cut: the wall's own move, or the one owed now; none while the only other logins are UNKNOWN.
+    let mut cut = (ready.is_some() || unread.is_empty()).then(|| at_floor_cut(&at.on.name, at.reading, floor, p.now));
+    if let Some((to, listed, why)) = ready {
+        known.retain(|(id, _)| *id != to.id);
+        let known: Vec<Reading> = known.into_iter().map(|(_, r)| r).collect();
+        match floor_move(p, o, at, to, &known, listed.as_ref(), &why, &mut lines) {
+            FloorMove::Asked => return lines,
+            FloorMove::Held => {}
+            FloorMove::Owed => cut = Some(super::drain::Cause {
+                at: p.now,
+                why: format!("account {} is at its weekly floor ({} left) and {} has room: autoswitch moves it there at its next rest, a relaunch \
+that stops this process", at.on.name, pct(at.reading), to.name),
+                pool: None,
+            }),
+            FloorMove::Unproven => {
+                cut = None;
+                unread.push(format!("{} UNKNOWN: its proof failed; tried again after autoswitch.agy_proof_retry_s {}", to.name, rule::g(p.num("autoswitch.agy_proof_retry_s"))));
+            }
+        }
+    }
+    if cut.is_none() {
+        lines.push(format!("agy {seat}: {}. UNKNOWN is not full: no move is lined up, and its lanes are not cut for it", unread.join("; ")));
+    }
+    lines.extend(super::drain::judge(p, "agy", seat, cut));
+    lines
+}
+
+/// What one pass did for a seat at its floor towards another login.
+enum FloorMove {
+    /// The relaunch was asked for.
+    Asked,
+    /// The login is proven and selected; the seat goes at its next rest.
+    Owed,
+    /// The login did not prove room.
+    Unproven,
+    /// Nothing was asked: a dry run, a resting seat, or a move that cannot be made.
+    Held,
+}
+
+/// Select and read `to` at once, whatever the seat does (a running agy keeps the login it started on), and move the seat
+/// there if it is at rest. A login selected already is read again only for the move itself.
+#[allow(clippy::too_many_arguments)]
+fn floor_move(p: &mut Pass, o: &Orca, at: &Floored, to: &OrcaAccount, known: &[Reading], listed: Option<&Reading>, why: &str, lines: &mut Vec<String>) -> FloorMove {
+    let seat = at.seat;
+    if super::resting(&p.root, seat, p.now) {
+        lines.push(format!("agy {seat}: {}: {why}; the seat rests or is archived, so nothing is selected for it", to.name));
+        return FloorMove::Held;
+    }
+    if let Some(no) = o.refuses(p, at.home, at.rec, at.session, at.reading) {
+        lines.push(format!("agy {seat}: move to {} REFUSED: {no}; nothing selected", to.name));
+        return FloorMove::Held;
+    }
+    let there = *o.selected.borrow() == to.id;
+    if p.dry {
+        lines.push(format!("agy {seat}: {}: {why}: WOULD {}read the default home and, with weekly and 5-hour room there, move the seat at its next rest", to.name,
+            if there { "" } else { "select it, " }));
+        return FloorMove::Held;
+    }
+    let busy = |p: &Pass| {
+        if !at.runs || at.session.is_empty() {
+            return Some(format!("agy {seat}: no process of it is read on its record's home and conversation; no relaunch"));
+        }
+        // Its own relaunch may be under way still.
+        let held = &p.get("agy")[seat];
+        let asked = held["at"].as_f64().filter(|t| held["to"].as_str() == Some(&to.id) && p.now - t < p.num("autoswitch.agy_settle_s"));
+        asked.map(|t| format!("agy {seat}: its move there was asked at {} (autoswitch.agy_settle_s {})", rule::short(Some(t)), rule::g(p.num("autoswitch.agy_settle_s"))))
+            .or_else(|| hold_after_proof(p, seat))
+    };
+    let owed = format!("agy {seat} choice: to {} at its next rest: {why}, and {} is at its weekly floor; no turn is cut for it", to.name, at.on.name);
+    if let Some(hold) = there.then(|| busy(p)).flatten() {
+        lines.extend([owed, hold]);
+        return FloorMove::Owed;
+    }
+    let binary = binary_of(at.rec["agent_cmd"].as_str().unwrap_or_default()).unwrap_or_default();
+    let onto = match o.take(p, seat, &binary, to, known, listed) {
+        Ok((r, said)) => {
+            lines.push(said);
+            r
+        }
+        Err(said) => {
+            lines.push(format!("  {}: {why}", to.name));
+            lines.extend(said);
+            return FloorMove::Unproven;
+        }
+    };
+    note_selection(p, &to.id);
+    if let Some(hold) = busy(p) {
+        lines.extend([owed, hold]);
+        return FloorMove::Owed;
+    }
+    let (from, target) = (Side { home: at.home, name: &at.on.name, key: &at.on.id }, Side { home: &o.default_home, name: &to.name, key: &to.id });
+    let cause = Cause::Choice { why: format!("{why}, and {} is at its weekly floor", at.on.name), finish: None };
+    lines.extend(switch(p, &o.homes, seat, at.rec, &from, &target, at.session, at.reading, &onto, &cause, &|_| None));
+    let held = &p.get("agy")[seat];
+    if held["at"].as_f64() == Some(p.now) && held["ok"] == false {
+        o.wait_to_prove(p, &to.id, NOT_MOVED);
+    }
+    FloorMove::Asked
 }
 
 /// What duty 2 reads of the seat's own process: the registry account whose store it holds, its conversation and store
@@ -1022,7 +1210,7 @@ fn seat_pass(p: &mut Pass, accts: &[Account], seat: &str, rec: &Value) -> Vec<St
         let at = pick::Seat { name: seat, rec, binary: &binary, session: &session, runs: running.as_ref() == Some(&active), on: &on, reading };
         let mut picked = pick::pick(p, accts, &at, true, &|_, a, _| (a.name.clone(), a.name.clone()));
         if !picked.acted {
-            picked.lines.extend(pace_named(p, seat, &active.name, None));
+            picked.lines.extend(pace_named(p, seat, &active.name, None, Some(&own_of(&active.name, reading, p.num("autoswitch.agy_weekly_floor")))));
         }
         picked.lines
     };
@@ -1107,7 +1295,9 @@ reset: it moves as at the floor")],
             },
         }
     } else if !hit {
-        return vec![format!("{gauge} -> at the floor (autoswitch.agy_weekly_floor {}), no wall yet ({hit_why}): it works on until agy refuses", rule::g(floor))];
+        let mut lines = vec![format!("{gauge} -> at the floor (autoswitch.agy_weekly_floor {}), no wall yet ({hit_why}): it works on until agy refuses", rule::g(floor))];
+        lines.extend(super::drain::judge(p, "agy", seat, Some(at_floor_cut(&active.name, &reading, floor, p.now))));
+        return lines;
     } else {
         vec![format!("{gauge} -> WALLED at the floor (autoswitch.agy_weekly_floor {}; {hit_why})", rule::g(floor))]
     };
@@ -1188,7 +1378,8 @@ reset: it moves as at the floor")],
     } else if p.dry {
         lines.push(format!("agy {seat}: {why}: WOULD rest it until then"));
     } else {
-        let detail = p.seams.park(seat, until, &why).unwrap_or_else(|e| format!("park REFUSED ({e})"));
+        let detail = p.seams.park(seat, until, &why, false).unwrap_or_else(|e| format!("park REFUSED ({e})"));
+        p.invalidate_pass_reads();
         let mut entry = held.as_object().cloned().unwrap_or_default();
         entry.extend([("rested_until".into(), json!(until)), ("rested_at".into(), json!(p.now)), ("rest".into(), json!(detail))]);
         p.agy_save(seat, Value::Object(entry));
@@ -1198,8 +1389,8 @@ reset: it moves as at the floor")],
     lines
 }
 
-fn pace_named(p: &mut Pass, seat: &str, active_name: &str, active_id: Option<&str>) -> Vec<String> {
-    let modes = match crate::reading::switch_modes_at(&p.root, p.now) {
+fn pace_named(p: &mut Pass, seat: &str, active_name: &str, active_id: Option<&str>, own: Option<&super::drain::Own>) -> Vec<String> {
+    let modes = match p.pass_switch_modes() {
         Ok(m) => m,
         Err(e) => return vec![format!("agy {seat} pace UNKNOWN (the modes did not read: {e}): nothing rested")],
     };
@@ -1211,7 +1402,24 @@ fn pace_named(p: &mut Pass, seat: &str, active_name: &str, active_id: Option<&st
     let Some(mp) = modes.values().flat_map(|m| m.paces.iter()).find(|x| matches_acct(x)) else {
         return vec![format!("agy {seat} pace UNKNOWN: no judged pool reads account {active_name}: nothing rested")];
     };
-    super::pace::seat(p, "agy", seat, mp)
+    super::pace::seat(p, "agy", seat, mp, own)
+}
+
+/// The room the seat's own account holds above the weekly floor, in points of one account, for the pre-wall drain's forecast:
+/// the wall that cuts an agy seat's process is its account's, not its pool's (the switch moves it at that wall).
+fn own_of<'a>(account: &'a str, r: &Reading, floor: f64) -> super::drain::Own<'a> {
+    super::drain::Own { account, room_pct: (left(r) - floor).max(0.0) * 100.0, refill: r.resets_at }
+}
+
+/// The cut this pass has lined up for a seat at its weekly floor and not yet walled: at its wall it is moved onto another
+/// account, a relaunch that stops its process and every helper it runs (super::drain).
+fn at_floor_cut(account: &str, r: &Reading, floor: f64, now: f64) -> super::drain::Cause {
+    super::drain::Cause {
+        at: now,
+        why: format!("account {account} is at its weekly floor ({} left, autoswitch.agy_weekly_floor {}): at its wall \
+autoswitch moves it onto another account, a relaunch that stops this process", pct(r), rule::g(floor)),
+        pool: None,
+    }
 }
 
 /// One end of a move: the home whose env words the recipe carries, and the login's name and record key (the registry's name
@@ -1279,6 +1487,7 @@ No turn was interrupted. Re-arm your beacon; if a turn's work is open, continue 
     };
     let ask = Relaunch { why: why.clone(), first_turn: Some(prompt), no_drain: true, turn_end: matches!(cause, Cause::Choice { .. }), session: Some(session.to_owned()) };
     let st = p.seams.relaunch(seat, &ask).unwrap_or_else(|e| super::Started { ok: false, queued: false, detail: e, old_gone: None });
+    p.invalidate_pass_reads();
     let turn_started = st.detail.find(super::TURN_STARTED).filter(|_| !st.ok);
     let (outcome, detail) = if st.ok { (Recovery::Started, st.detail) } else { recover(p, seat, rec, &moved, from, to, session, &st, undo) };
     if let Some(at) = turn_started.filter(|_| detail.ends_with(PUT_BACK) || detail.ends_with(KEPT)) {
@@ -1291,6 +1500,9 @@ No turn was interrupted. Re-arm your beacon; if a turn's work is open, continue 
     // A later read can prove a pending start only where the home tells the new process from the old one.
     p.agy_save(seat, json!({"at": p.now, "from": from.key, "to": to.key, "why": why, "session": session, "relaunch": detail, "ok": ok,
                           "home": to.home.name, "finish": finish, "recovery_pending": outcome == Recovery::Pending, "same_home": stays}));
+    if ok && !p.get(super::drain::KEY)[seat].is_null() {
+        p.set_entry(super::drain::KEY, seat, Value::Null);
+    }
     let said = match outcome {
         Recovery::Started => format!("fleet-autoswitch: {seat} moved from agy account {} ({} weekly left) to {} ({} left); it was stopped and relaunched on conversation {session} \
 with the resumption prompt requested ({detail})", from.name, pct(was), to.name, pct(onto)),
@@ -1326,7 +1538,10 @@ fn take_recipe(p: &Pass, accts: &[Account], seat: &str, rec: &Value, to: &Side, 
         if !fleetd_seats::lifecycle::PARK_TERMINAL.contains(&phase) {
             let short = fleetd_seats::lifecycle::short_id(id);
             lines.push(match p.seams.lift(seat, id, why) {
-                Ok(how) => format!("agy {seat}: wall park {short} lifted ({how})"),
+                Ok(how) => {
+                    p.invalidate_pass_reads();
+                    format!("agy {seat}: wall park {short} lifted ({how})")
+                }
                 Err(e) => format!("agy {seat}: wall park {short} NOT lifted ({e})"),
             });
         }
@@ -1350,6 +1565,7 @@ fn take_recipe(p: &Pass, accts: &[Account], seat: &str, rec: &Value, to: &Side, 
         }
     }
     p.seams.put_record(seat, &current, &moved).map_err(|e| format!("switch to {} REFUSED: {e}; nothing was written", to.name))?;
+    p.invalidate_pass_reads();
     Ok(moved)
 }
 
@@ -1399,7 +1615,10 @@ fn recover(p: &Pass, seat: &str, rec: &Value, moved: &Value, old: &Side, to: &Si
                         back.as_object_mut().map(|m| m.remove("config_home"));
                     }
                 }
-                p.seams.put_record(seat, &cur, &back).map(|()| PUT_BACK)
+                p.seams.put_record(seat, &cur, &back).map(|()| {
+                    p.invalidate_pass_reads();
+                    PUT_BACK
+                })
             }
         }
         Ok(_) => Err("its record stopped reading".into()),
@@ -1420,6 +1639,7 @@ fn recover(p: &Pass, seat: &str, rec: &Value, moved: &Value, old: &Side, to: &Si
 Re-read your last turn and your in-flight lanes, re-arm your beacon, then continue.", to.name, old.name)),
         no_drain: true, turn_end: false, session: Some(session.to_owned()) };
     let back = p.seams.relaunch(seat, &ask).unwrap_or_else(|e| super::Started { detail: e, ..super::Started::default() });
+    p.invalidate_pass_reads();
     (if back.ok { Recovery::Failed } else { Recovery::Dark },
      format!("{detail}; its old pane was stopped; {} {}: {}", if back.ok { "relaunched on" } else { "recovery did not start on" }, old.name, back.detail))
 }

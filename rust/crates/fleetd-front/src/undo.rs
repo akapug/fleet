@@ -1,9 +1,11 @@
 
-use fleetd_infra::duty::CliAnswer;
+use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use fleetd_infra::text::repr;
+use fleetd_tasks::Tasks;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// actuator_verbs.py `USAGE["undo"]`.
@@ -23,108 +25,11 @@ fn json_outcome(status: &str, reason: &str, receipt_id: Option<&str>, rc: i32) -
     CliAnswer::out(rc, vec![fleetd_infra::pyjson::dumps_value(&doc, None, true)])
 }
 
-fn custody_answer(state: &str, why: Option<&str>, extra: Vec<(&str, Value)>) -> CliAnswer {
-    let mut doc = Map::new();
-    doc.insert("state".into(), Value::from(state));
-    if let Some(why) = why {
-        doc.insert("why".into(), Value::from(why));
-    }
-    for (key, value) in extra {
-        doc.insert(key.into(), value);
-    }
-    let failed = matches!(state.to_ascii_lowercase().as_str(), "unknown" | "fail" | "refused");
-    CliAnswer::out(if failed { 1 } else { 0 }, vec![fleetd_infra::pyjson::dumps_value(&Value::Object(doc), None, true)])
-}
-
-/// The custody store's path: `<global>/<custody.store_file>`, its name from duty 8's settings, `custody.json` default.
-fn custody_path(global: &Path) -> String {
-    fleetd_tasks::settings::Settings::load(global)
-        .map(|st| st.custody_store_file)
-        .unwrap_or_else(|_| "custody.json".to_owned())
-}
-
-/// `custody.py` `adopt_authorized` -> `custody_adopt.authorized`: a receipt's `source` or `lead` is the caller.
-fn is_adopt_authorized(payload: &Map<String, Value>, caller: &str) -> bool {
-    if caller.is_empty() || payload.get("action").and_then(Value::as_str) != Some("adopt") {
-        return false;
-    }
-    let caller_lc = caller.to_lowercase();
-    ["source", "lead"].iter().any(|key| {
-        payload
-            .get(*key)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty() && s.to_lowercase() == caller_lc)
-    })
-}
-
-/// One custody receipt as the store holds it: its `state` and parsed `payload`.
-type CustodyReceipt = (String, Map<String, Value>);
-
-fn custody_receipt(global: &Path, rid: &str) -> Result<Option<CustodyReceipt>, String> {
-    let path = global.join(custody_path(global));
-    let bytes = match fleetd_infra::fs::read_regular(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-    };
-    let doc = fleetd_infra::json::decode::<Value>(&bytes).map_err(|e| e.to_string())?;
-    let Some(rec) = doc.get("receipts").and_then(|r| r.get(rid)) else {
-        return Ok(None);
-    };
-    let state = rec.get("state").and_then(Value::as_str).unwrap_or("").to_owned();
-    match rec.get("payload") {
-        Some(Value::String(raw)) => match fleetd_infra::json::decode::<Value>(raw.as_bytes()) {
-            Ok(Value::Object(payload)) => Ok(Some((state, payload))),
-            _ => Err(format!("receipt {rid} payload is not an object")),
-        },
-        Some(Value::Object(payload)) => Ok(Some((state, payload.clone()))),
-        Some(_) => Err(format!("receipt {rid} payload is not an object")),
-        None => Err(format!("receipt {rid} payload is not an object")),
-    }
-}
-
-fn custody_adopt_authorized(global: &Path, rid: &str, caller: &str) -> Result<bool, String> {
-    Ok(custody_receipt(global, rid)?
-        .map(|(_, payload)| is_adopt_authorized(&payload, caller))
-        .unwrap_or(false))
-}
-
-/// `custody.py` `CustodyStore.undo_claim(rid, by=caller)`, the answers that write nothing. A moving undo defers.
-fn undo_custody(global: &Path, rid: &str, caller: &str) -> CliAnswer {
-    let receipt = match custody_receipt(global, rid) {
-        Ok(Some(receipt)) => receipt,
-        Ok(None) => return custody_answer("UNKNOWN", Some("receipt unread"), Vec::new()),
-        Err(e) => return custody_answer("UNKNOWN", Some(&e), Vec::new()),
-    };
-    let (state, payload) = receipt;
-    let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
-    if action == "owner_handoff" && payload.get("source").and_then(Value::as_str) != Some(caller) {
-        return custody_answer("FAIL", Some("only the original owner may cancel an uncommitted owner handoff"), Vec::new());
-    }
-    // custody_adopt.undo checks the caller before the replay, an admin included.
-    if action == "adopt" && !is_adopt_authorized(&payload, caller) {
-        return custody_answer("FAIL", Some("only the previous owner or project lead may return this adoption"), Vec::new());
-    }
-    if state == "undone" {
-        return custody_answer(
-            "undone",
-            None,
-            vec![("receipt_id", Value::from(rid)), ("replay", Value::Bool(true))],
-        );
-    }
-    // custody.py `recover_force(receipt_id, undo=True)`: a force or owner_handoff receipt without a native commit
-    // witness is refused with UNKNOWN and never allowed to undo against an empty post-state.
-    if matches!(action, "force" | "owner_handoff") {
-        let has_native = fleetd_infra::json::truthy_opt(payload.get("native"));
-        if !has_native {
-            return custody_answer("UNKNOWN", Some("no native commit witness reader; use native handoff"), Vec::new());
-        }
-    }
-    // custody_adopt.py `undo`: only active native move states can be returned.
-    if action == "adopt" && !matches!(state.as_str(), "acted" | "adopt-prepared" | "adopt-returning") {
-        return custody_answer("FAIL", Some("adoption is not an active native move"), Vec::new());
-    }
-    crate::sessioncat::defer("undo", "cli.run.undo.custody")
+fn undo_custody(tasks: &Tasks, rid: &str, caller: &str) -> CliAnswer {
+    let doc = tasks.undo_claim(rid, caller);
+    let state = doc["state"].as_str().unwrap_or("unknown").to_ascii_lowercase();
+    let failed = matches!(state.as_str(), "unknown" | "fail" | "refused");
+    CliAnswer::out(if failed { 1 } else { 0 }, vec![fleetd_infra::pyjson::dumps_value(&doc, None, true)])
 }
 
 fn undo_learn(global: &Path, raw_id: &str) -> CliAnswer {
@@ -179,7 +84,7 @@ fn caller_caps(caller: Option<&Value>) -> BTreeSet<String> {
 }
 
 /// `fleet undo ...`: `args` the words after the verb; `caller` the proved identity row.
-pub fn serve(global: &Path, state_root: &Path, caller: Option<&Value>, args: &[String]) -> CliAnswer {
+pub fn serve(global: &Path, state_root: &Path, tasks: &Tasks, caller: Option<&Value>, args: &[String]) -> CliAnswer {
     if fleetd_infra::argv::asks_help(args) {
         return CliAnswer::out(0, vec![USAGE.to_string()]);
     }
@@ -195,14 +100,14 @@ pub fn serve(global: &Path, state_root: &Path, caller: Option<&Value>, args: &[S
     let has_admin = caller_caps(caller).contains(ADMIN_CAP);
 
     if let Some(cid) = receipt.strip_prefix("custody:") {
-        let adoption_owner = match custody_adopt_authorized(global, cid, caller_name) {
+        let adoption_owner = match tasks.may_return_adoption(cid, caller_name) {
             Ok(v) => v,
             Err(e) => return CliAnswer::refuse(1, format!("fleet undo: the receipt store did not read: {e}")),
         };
         if !adoption_owner && !has_admin {
             return CliAnswer::refuse(1, "fleet undo: receipt belongs to another agent".to_string());
         }
-        return undo_custody(global, cid, caller_name);
+        return undo_custody(tasks, cid, caller_name);
     }
 
     let owned = if has_admin {
@@ -224,13 +129,55 @@ pub fn serve(global: &Path, state_root: &Path, caller: Option<&Value>, args: &[S
 
     match engine_receipt_owner(state_root, receipt) {
         Ok(None) => json_outcome("unknown", "receipt_missing", None, 1),
-        Ok(Some(_)) => crate::sessioncat::defer("undo", "cli.run.undo.engine"),
+        Ok(Some(_)) => fleetd_seats::sessions_catalog::defer("undo", "cli.run.undo.engine"),
         Err(e) => CliAnswer::refuse(1, e),
     }
 }
 
+/// `fleet undo` as the front composes it: duty 1's verb over duty 8's custody owner, the same one every claim is made
+/// through, never a second copy of its store or its task folds.
+pub struct Undo {
+    global: PathBuf,
+    state_root: PathBuf,
+    tasks: Arc<Tasks>,
+}
+
+impl Undo {
+    pub fn new(global: &Path, state_root: &Path, tasks: Arc<Tasks>) -> Undo {
+        Undo { global: global.to_path_buf(), state_root: state_root.to_path_buf(), tasks }
+    }
+}
+
+fn words_write(request: &Map<String, Value>) -> bool {
+    let words = fleetd_infra::duty::words(request).unwrap_or_default();
+    writes(&words.iter().skip(1).map(String::as_str).collect::<Vec<_>>())
+}
+
+impl Duty for Undo {
+    fn number(&self) -> u8 {
+        1
+    }
+
+    fn ops(&self) -> &[&'static str] {
+        &[]
+    }
+
+    fn verbs(&self) -> &[&'static str] {
+        &["undo"]
+    }
+
+    fn writes(&self, op: &str) -> Option<Writes> {
+        (op == WORDS_OP).then_some(words_write as Writes)
+    }
+
+    fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        let words = call.words();
+        Ok(serve(&self.global, &self.state_root, &self.tasks, call.caller, words.get(1..).unwrap_or_default()).to_value())
+    }
+}
+
 /// Whether `fleet undo` writes: a receipt undo writes its store; a usage answer writes nothing.
-pub fn writes(args: &[&str]) -> bool {
+fn writes(args: &[&str]) -> bool {
     !fleetd_infra::argv::asks_help(args) && args.iter().filter(|a| **a != "--json").count() == 1
 }
 
@@ -249,6 +196,11 @@ mod tests {
         path
     }
 
+    fn ask(d: &Path, caller: Option<&Value>, argv: &str) -> CliAnswer {
+        let tasks = Tasks::open(d).with_custody_domain(d, &d.join("chat"));
+        serve(d, d, &tasks, caller, &words(argv))
+    }
+
     fn who(name: &str, caps: &[&str]) -> Value {
         json!({"name": name, "capabilities": caps})
     }
@@ -257,11 +209,11 @@ mod tests {
     fn help_and_usage_refusals_are_native() {
         let d = dir("usage");
         for argv in ["-h", "--help", "--json -h", "r1 --help"] {
-            assert_eq!(serve(&d, &d, None, &words(argv)).rc, 0, "{argv}");
+            assert_eq!(ask(&d, None, argv).rc, 0, "{argv}");
         }
         for argv in ["", "--json", "a b", "--json a b"] {
-            assert_eq!(serve(&d, &d, None, &words(argv)).rc, 2, "{argv}");
-            assert_eq!(serve(&d, &d, None, &words(argv)).notes, vec![USAGE.to_string()], "{argv}");
+            assert_eq!(ask(&d, None, argv).rc, 2, "{argv}");
+            assert_eq!(ask(&d, None, argv).notes, vec![USAGE.to_string()], "{argv}");
         }
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -281,7 +233,7 @@ mod tests {
         let d = dir("admin");
         let admin = who("admin", &[ADMIN_CAP]);
         for receipt in ["rcpt-of-another", "custody:c-1", "learn:99"] {
-            let a = serve(&d, &d, Some(&admin), &words(receipt));
+            let a = ask(&d, Some(&admin), receipt);
             assert_eq!(a.rc, 1, "{receipt}: {:?}", a);
             assert!(!a.notes.iter().any(|n| n.contains("not served natively")), "{receipt}: {:?}", a.notes);
         }
@@ -292,7 +244,7 @@ mod tests {
     fn a_receipt_naming_another_agent_is_refused() {
         let d = dir("other");
         let seat = who("seat-a", &["events.append"]);
-        let a = serve(&d, &d, Some(&seat), &words("rcpt-of-another"));
+        let a = ask(&d, Some(&seat), "rcpt-of-another");
         assert_eq!(a.rc, 1);
         assert_eq!(a.notes, vec!["fleet undo: receipt belongs to another agent".to_string()]);
         let _ = std::fs::remove_dir_all(&d);
@@ -307,9 +259,9 @@ mod tests {
         )
         .unwrap();
         let admin = who("admin", &[ADMIN_CAP]);
-        let a = serve(&d, &d, Some(&admin), &words("custody:c-9"));
+        let a = ask(&d, Some(&admin), "custody:c-9");
         assert_eq!(a.rc, 0);
-        assert_eq!(a.lines, vec![r#"{"receipt_id": "c-9", "replay": true, "state": "undone"}"#]);
+        assert_eq!(a.lines, vec![r#"{"receipt_id": "c-9", "replay": true, "state": "undone", "why": null}"#]);
         // An owner handoff cancelled by anyone but its source is a FAIL before the replay.
         std::fs::write(
             d.join("custody.json"),
@@ -317,7 +269,7 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        let a = serve(&d, &d, Some(&admin), &words("custody:c-8"));
+        let a = ask(&d, Some(&admin), "custody:c-8");
         assert_eq!(a.rc, 1);
         assert!(a.lines[0].contains("only the original owner may cancel"), "{:?}", a.lines);
         let _ = std::fs::remove_dir_all(&d);

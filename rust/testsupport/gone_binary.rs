@@ -25,10 +25,12 @@ pub fn in_a_process_whose_binary_is_gone(test: &str, then: impl FnOnce()) {
     }
     let name = test.split_once("::").map_or(test, |(_, rest)| rest);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("gone-binary-{}-{stamp}", std::process::id()));
+    let this = std::env::current_exe().unwrap();
+    // Beside the test binary, so the link below is one: a fab sandbox binds the target at a path of its own, and
+    // link(2) refuses to cross a mount even on one filesystem.
+    let dir = this.parent().unwrap().join(format!("gone-binary-{}-{stamp}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let bin = dir.join("copy");
-    let this = std::env::current_exe().unwrap();
     if std::fs::hard_link(&this, &bin).is_err() {
         // Only cp opens the executable for writing. Reap it before exec so a sibling test's fork
         // cannot inherit a writer and cause ETXTBSY.

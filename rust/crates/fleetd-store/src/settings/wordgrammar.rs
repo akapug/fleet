@@ -6,7 +6,9 @@ use super::val::{self, Value};
 pub const INT_STR_DIGITS: usize = 4300;
 
 /// Grammar names a catalog entry's `word_grammar` may carry.
-pub(crate) const GRAMMARS: [&str; 5] = ["capword", "family_lanes", "plan_lanes", "outward_allowed", "train_priority"];
+pub(crate) const GRAMMARS: [&str; 11] = [
+    "capword", "family_lanes", "plan_lanes", "outward_allowed", "job_kind", "fraction", "profile", "profile_of", "rules_of", "engine_of", "role_traits",
+];
 
 const WORD_UNTIL: [&str; 2] = ["valid_until", "until"];
 
@@ -91,7 +93,13 @@ fn form(grammar: &str) -> &'static str {
         "capword" => "<seat-or-family>=<N>[:valid_until=YYYY-MM-DD][:premise=<store-id>]",
         "family_lanes" => "<family>=<N>[:split=<seat>/<w>+<seat>/<w>...][:basis=<slug>][:floor=<N>][:ceiling=<N>][:override=<who>][:valid_until=YYYY-MM-DD][:premise=<store-id>]",
         "outward_allowed" => "<owner>/<repo> | push:<owner>/<repo>[@<RFC3339>] | release:<owner>/<repo>#<tag>:commit=<40-hex>:sums=<64-hex>@<RFC3339> | public:<owner>/<repo>@<RFC3339>",
-        "train_priority" => "<lane/... or 7-64 lowercase hex>@<zoned ISO instant> (e.g. lane/fix@2026-12-14T22:04Z)",
+        "job_kind" => "<kind>={\"<column>\":<value>,...} (e.g. timed-test={\"own_cores\":1})",
+        "fraction" => "<seat, @seat, family or *>=<a number above 0 and below 1> (e.g. qwen4=0.25)",
+        "profile" => "<profile>:<key>=<value> (e.g. short:compaction.carry_max_pct=27)",
+        "profile_of" => "<seat, @seat, family, tier or *>=<profile> (e.g. always-on=short)",
+        "rules_of" => "<seat, @seat, family, tier or *>=<record id>[#<sentence>][,...] (e.g. qwen4=1b2c3d4e,5f6a7b8c#2)",
+        "engine_of" => "<seat, @seat, family, tier or *>=<model>@http://<host:port>[/v1] (e.g. qwen4=qwen4-35b@http://box:8000)",
+        "role_traits" => "<role>|seat:<seat>|*=<trait>:<value>[,<trait>:<value>] (e.g. guest=goal_loop:off,reviews:off)",
         _ => "<family>=<N>[:basis=<slug>]",
     }
 }
@@ -311,46 +319,32 @@ fn outward_allowed_why(word: &str) -> Option<String> {
     }
 }
 
-/// scripts/land lead_entries: minute precision or seconds, with a mandatory zone.
-/// Keep its whole-second precision; expiry is the reader's decision, not a write error.
-/// Reject invalid offsets even though the reader would do arithmetic on them.
-fn train_instant_ok(when: &str) -> bool {
-    let Some((day, time)) = when.split_once('T') else { return false };
-    let Some(at) = time.find(['Z', 'z', '+', '-']) else { return false };
-    let (clock, zone) = time.split_at(at);
-    let clock = match clock.split_once('.') {
-        Some((hms, frac)) if hms.len() == 8 && !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) => hms,
-        Some(_) => return false,
-        None => clock,
-    };
-    let seconds = if clock.len() == 5 { ":00" } else { "" };
-    let mut zone = zone.to_owned();
-    if zone.len() == 5 && zone.is_ascii() { // ±HHMM → ±HH:MM
-        zone.insert(3, ':');
-    }
-    rfc3339_with_offset_ok(&format!("{day}T{clock}{seconds}{zone}"))
-}
-
-fn train_priority_why(entry: &str) -> Option<String> {
-    let compact = entry.replace([' ', '\t', '\r', '\n'], "");
-    let (word, when) = compact.split_once('@').unwrap_or((&compact, ""));
-    let lane = word.strip_prefix("lane/").is_some_and(|name| {
-        name.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
-    });
-    let tip = (7..=64).contains(&word.len()) && word.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    if !lane && !tip {
-        return Some("names no lane or tip".into());
-    }
-    (!train_instant_ok(when)).then(|| "names no instant with its zone".into())
-}
-
 pub fn word_error(grammar: &str, word: &str) -> Option<String> {
     match grammar {
         "capword" => capword_why(word),
         "family_lanes" => family_lanes_why(word),
         "outward_allowed" => outward_allowed_why(word),
-        "train_priority" => train_priority_why(word),
+        "job_kind" => fleetd_infra::work_kinds::row(word).err(),
+        "fraction" => match word.split_once('=') {
+            Some((who, _)) if who.trim().trim_start_matches('@').is_empty() => Some("the word names no seat or family".to_string()),
+            Some((_, value)) => fleetd_infra::scoped_words::fraction(value.trim()).is_none().then(|| format!("{} is no number above 0 and below 1", r(value))),
+            None => Some("the word gives no value".to_string()),
+        },
+        "profile" => fleetd_infra::scoped_words::profile_row(word).err(),
+        "profile_of" => match word.split_once('=') {
+            Some((who, name)) if !who.trim().trim_start_matches('@').is_empty() && !name.trim().is_empty() => None,
+            _ => Some("the word names no seat, family or tier, or no profile".to_string()),
+        },
+        "rules_of" => match word.split_once('=') {
+            Some((who, ids)) if !who.trim().trim_start_matches('@').is_empty() && ids.split(',').any(|id| !id.trim().is_empty()) => None,
+            _ => Some("the word names no seat, family or tier, or no record".to_string()),
+        },
+        "engine_of" => match word.split_once('=') {
+            Some((who, _)) if who.trim().trim_start_matches('@').is_empty() => Some("the word names no seat, family or tier".to_string()),
+            Some((_, engine)) => fleetd_infra::scoped_words::engine(engine.trim()).is_none().then(|| format!("{} is no <model>@http://<host:port>", r(engine))),
+            None => Some("the word names no engine".to_string()),
+        },
+        "role_traits" => fleetd_infra::role_traits::row_error(word),
         _ => plan_lanes_why(word),
     }
 }
@@ -450,9 +444,7 @@ pub fn refusal(key: &str, entry: Option<&Value>, old: &Value, new: &Value) -> Op
             _ => Vec::new(),
         }
     };
-    // The train reads the replacement as an ordered list. A previously ignored
-    // entry must not survive as the only priority when a valid word is removed.
-    let standing = if grammar == "train_priority" { Vec::new() } else { texts(Some(old)) };
+    let standing = texts(Some(old));
     let sentinels = texts(entry.and_then(|e| e.get("default")));
     let bad: Vec<String> = items
         .iter()

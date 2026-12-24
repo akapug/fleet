@@ -1,13 +1,17 @@
 //! Bounded LRU incremental `(dev, ino)` + byte-offset caches for `owner-words.jsonl` and
 //! `owner-words.directives.jsonl` reads inside `ackop`.
 
+use crate::ownerproof::edged;
 use crate::render::Row;
 use fleetd_infra::fs::{open_no_follow, read_regular};
-use fleetd_infra::heap::Reading;
+use fleetd_infra::heap::{HeapSize, Reading};
+use fleetd_infra::ownerwords::{Span, WordIndex};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Bound;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -244,6 +248,172 @@ impl OwnerRecordIndex {
     }
 }
 
+/// One prompt of the owner's record as a quote is matched against it.
+pub(crate) struct OwnerPrompt {
+    pub(crate) row: crate::ownerrelay::OwnerRow,
+    /// When he typed it, in seconds.
+    pub(crate) at: Option<i64>,
+    /// His own words folded and lowered, what he pasted left out.
+    pub(crate) low: String,
+}
+
+fn hash_of(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// A run of the record's prompts with what they are looked up by.
+#[derive(Default)]
+struct Part {
+    /// The place of its first prompt in the whole record.
+    first: usize,
+    rows: Vec<Arc<OwnerPrompt>>,
+    words: WordIndex,
+    /// By id, for a whole one and for the short one a row names.
+    ids: BTreeMap<String, Vec<u32>>,
+    /// By the hash of its [`edged`] text, for a quote that is his whole prompt.
+    whole: HashMap<u64, Vec<u32>>,
+    bytes: u64,
+}
+
+impl Part {
+    fn of(first: usize, rows: Vec<Arc<OwnerPrompt>>) -> Self {
+        let mut part = Part { first, ..Part::default() };
+        for (n, p) in (0u32..).zip(&rows) {
+            part.words.add(n, &p.low);
+            part.ids.entry(p.row.id.clone()).or_default().push(n);
+            // What he typed in his console is named by its chat row too.
+            if p.row.console.is_some() && p.row.place != p.row.id {
+                part.ids.entry(p.row.place.clone()).or_default().push(n);
+            }
+            part.whole.entry(hash_of(&edged(&p.low))).or_default().push(n);
+        }
+        let text = |p: &Arc<OwnerPrompt>| std::mem::size_of::<OwnerPrompt>() + p.row.text.capacity() + p.low.capacity() + p.row.id.capacity();
+        part.bytes = (rows.iter().map(text).sum::<usize>() + part.words.heap_bytes() + part.ids.heap_bytes() + part.whole.heap_bytes()) as u64;
+        Part { rows, ..part }
+    }
+
+    fn places<'a>(&'a self, held: &'a [u32]) -> impl Iterator<Item = usize> + 'a {
+        held.iter().map(|n| self.first + *n as usize)
+    }
+}
+
+/// The record's prompts, each known by its place in it (crate::ownerproof asks them for every row that quotes him, so a
+/// lookup never walks the record). What is appended becomes a part of its own, and parts of like size are joined, so an
+/// append costs what it adds and there are never more than a few parts.
+#[derive(Clone, Default)]
+pub(crate) struct OwnerPrompts {
+    parts: Vec<Arc<Part>>,
+}
+
+impl OwnerPrompts {
+    /// How many prompts the record holds; the newest stand last.
+    pub(crate) fn len(&self) -> usize {
+        self.parts.last().map_or(0, |p| p.first + p.rows.len())
+    }
+
+    pub(crate) fn at(&self, place: usize) -> &OwnerPrompt {
+        let part = &self.parts[self.parts.partition_point(|p| p.first <= place) - 1];
+        &part.rows[place - part.first]
+    }
+
+    /// The prompts whose id, or whose chat row's, starts with `word`.
+    pub(crate) fn named(&self, word: &str) -> Vec<usize> {
+        let from = |part: &'_ Arc<Part>| -> Vec<usize> {
+            part.ids.range::<str, _>((Bound::Included(word), Bound::Unbounded)).take_while(|(id, _)| id.starts_with(word)).flat_map(|(_, held)| part.places(held)).collect()
+        };
+        self.parts.iter().flat_map(from).collect()
+    }
+
+    /// The prompts `span` stands in.
+    pub(crate) fn holding(&self, span: &Span) -> Vec<usize> {
+        let mut out = Vec::new();
+        for part in &self.parts {
+            let mut ask = |n: usize| {
+                if span.within(&part.rows[n].low).is_some() {
+                    out.push(part.first + n);
+                }
+            };
+            match part.words.may_hold(span) {
+                Some(held) => held.iter().for_each(|n| ask(*n as usize)),
+                None => (0..part.rows.len()).for_each(ask),
+            }
+        }
+        out
+    }
+
+    /// The prompts whose whole [`edged`] text can be `text`: one hash, so the caller compares them.
+    pub(crate) fn whole(&self, text: &str) -> Vec<usize> {
+        self.parts.iter().flat_map(|part| part.places(part.whole.get(&hash_of(text)).map_or(&[], Vec::as_slice))).collect()
+    }
+
+    /// The prompts holding `word`, which stands between two spaces.
+    pub(crate) fn with_word(&self, word: &str) -> Vec<usize> {
+        self.parts.iter().flat_map(|part| part.places(part.words.holding(word))).collect()
+    }
+}
+
+impl IncrementalFold for OwnerPrompts {
+    fn fold_bytes(&mut self, bytes: &[u8]) {
+        use fleetd_infra::ownerwords::{fold, lower_in_place, strip_pasted};
+        let mut rows = Vec::new();
+        for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else { continue };
+            let Some(row) = crate::ownerrelay::OwnerRow::of(&obj) else { continue };
+            let low = lower_in_place(&fold(&strip_pasted(&row.text)));
+            rows.push(Arc::new(OwnerPrompt { at: crate::ownerproof::stamp_s(&row.at), low, row }));
+        }
+        if rows.is_empty() {
+            return;
+        }
+        let mut first = self.parts.last().map_or(0, |p| p.first + p.rows.len());
+        while let Some(last) = self.parts.pop_if(|p| p.rows.len() <= rows.len()) {
+            first = last.first;
+            rows.splice(0..0, last.rows.iter().cloned());
+        }
+        self.parts.push(Arc::new(Part::of(first, rows)));
+    }
+
+    fn approx_bytes(&self) -> u64 {
+        self.parts.iter().map(|p| p.bytes).sum()
+    }
+}
+
+/// The ids standing withdrawn, as `ownerrelay::withdrawn_ids` reads them: `withdraw` adds, `restore` removes, and a line that
+/// is neither row nor id leaves UNKNOWN which prompts stand.
+#[derive(Clone, Default)]
+struct Withdrawn {
+    ids: BTreeSet<String>,
+    bad: Option<&'static str>,
+}
+
+impl IncrementalFold for Withdrawn {
+    fn fold_bytes(&mut self, bytes: &[u8]) {
+        for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let Ok(Value::Object(m)) = fleetd_infra::json::decode::<Value>(line) else {
+                self.bad = self.bad.or(Some("is corrupt"));
+                continue;
+            };
+            let id = rstr_or(&m, "id", "");
+            match rstr(&m, "act") {
+                _ if id.is_empty() => self.bad = self.bad.or(Some("has a row with no id")),
+                Some("withdraw") => {
+                    self.ids.insert(id.to_string());
+                }
+                Some("restore") => {
+                    self.ids.remove(id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn approx_bytes(&self) -> u64 {
+        self.ids.heap_bytes() as u64
+    }
+}
+
 struct Entry<T> {
     stamp: Stamp,
     parsed_end: u64,
@@ -257,6 +427,8 @@ type CacheSlot<T> = OnceLock<Mutex<Vec<(PathBuf, Entry<T>)>>>;
 
 static DIRECTIVE_ACTS_CACHE: CacheSlot<DirectiveActs> = OnceLock::new();
 static OWNER_INDEX_CACHE: CacheSlot<OwnerRecordIndex> = OnceLock::new();
+static OWNER_PROMPTS_CACHE: CacheSlot<OwnerPrompts> = OnceLock::new();
+static WITHDRAWN_CACHE: CacheSlot<Withdrawn> = OnceLock::new();
 
 fn evict<T>(slot: &CacheSlot<T>, path: &Path) {
     if let Some(c) = slot.get() {
@@ -265,11 +437,7 @@ fn evict<T>(slot: &CacheSlot<T>, path: &Path) {
 }
 
 fn lru_put<T>(vec: &mut Vec<(PathBuf, Entry<T>)>, path: PathBuf, entry: Entry<T>) {
-    vec.retain(|(p, _)| p != &path);
-    while vec.len() >= CACHE_CAP {
-        vec.remove(0);
-    }
-    vec.push((path, entry));
+    fleetd_infra::filecache::hold_newest(vec, CACHE_CAP, (path, entry), |a, b| a.0 == b.0);
 }
 
 fn read_verified_delta(path: &Path, prev_stamp: Stamp, prev_end: u64, prev_probe: &[u8]) -> io::Result<Option<(Stamp, Vec<u8>)>> {
@@ -324,10 +492,7 @@ fn load_incremental<T: IncrementalFold>(slot: &CacheSlot<T>, path: &Path, missin
         if let Some(pos) = held.iter().position(|(p, _)| p == path) {
             if held[pos].1.stamp == stamp {
                 let ans = Arc::clone(&held[pos].1.effective);
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return Ok(ans);
             }
             let e = &held[pos].1;
@@ -471,34 +636,38 @@ pub(crate) fn owner_matches(
     Ok(idx.query(word, scope))
 }
 
+pub(crate) fn owner_prompts(record: &Path) -> Result<Arc<OwnerPrompts>, String> {
+    load_incremental(&OWNER_PROMPTS_CACHE, record, false).map_err(|e| format!("the owner's record {} does not read: {e}", record.display()))
+}
+
+/// Whether a prompt of `record` stands withdrawn, by its id.
+pub fn withdrawn(record: &Path) -> Result<impl Fn(&str) -> bool, String> {
+    let path = fleetd_infra::ownerwords::withdrawn_path(record);
+    let held = load_incremental(&WITHDRAWN_CACHE, &path, true).map_err(|e| format!("the withdrawal sidecar {} does not read: {e}", path.display()))?;
+    match held.bad {
+        Some(why) => Err(format!("the withdrawal sidecar {} {why}", path.display())),
+        None => Ok(move |id: &str| held.ids.contains(id)),
+    }
+}
+
+fn reading<T>(slot: &CacheSlot<T>, name: &'static str, place: &'static str, bound: &'static str) -> Reading {
+    let base = Reading::new(name, place, bound).bound(CACHE_CAP);
+    match slot.get() {
+        Some(m) => base.read(m, |r, held| {
+            let bytes: u64 = held.iter().map(|(_, e)| e.approx_bytes).fold(0u64, u64::saturating_add);
+            r.entries(held.len()).bytes(bytes)
+        }),
+        None => base.entries(0).bytes(0),
+    }
+}
+
 pub(crate) fn census() -> Vec<Reading> {
-    let acts_base = Reading::new(
-        "chat.ackop.directive_acts",
-        "ackop_cache.rs:DIRECTIVE_ACTS_CACHE",
-        "CACHE_CAP (32) incremental directive sidecar caches",
-    )
-    .bound(CACHE_CAP);
-    let acts = match DIRECTIVE_ACTS_CACHE.get() {
-        Some(m) => acts_base.read(m, |r, held| {
-            let bytes: u64 = held.iter().map(|(_, e)| e.approx_bytes).fold(0u64, u64::saturating_add);
-            r.entries(held.len()).bytes(bytes)
-        }),
-        None => acts_base.entries(0).bytes(0),
-    };
-    let idx_base = Reading::new(
-        "chat.ackop.owner_record_index",
-        "ackop_cache.rs:OWNER_INDEX_CACHE",
-        "CACHE_CAP (32) incremental owner-words prefix indexes",
-    )
-    .bound(CACHE_CAP);
-    let idx = match OWNER_INDEX_CACHE.get() {
-        Some(m) => idx_base.read(m, |r, held| {
-            let bytes: u64 = held.iter().map(|(_, e)| e.approx_bytes).fold(0u64, u64::saturating_add);
-            r.entries(held.len()).bytes(bytes)
-        }),
-        None => idx_base.entries(0).bytes(0),
-    };
-    vec![acts, idx]
+    vec![
+        reading(&DIRECTIVE_ACTS_CACHE, "chat.ackop.directive_acts", "ackop_cache.rs:DIRECTIVE_ACTS_CACHE", "CACHE_CAP (32) incremental directive sidecar caches"),
+        reading(&OWNER_INDEX_CACHE, "chat.ackop.owner_record_index", "ackop_cache.rs:OWNER_INDEX_CACHE", "CACHE_CAP (32) incremental owner-words prefix indexes"),
+        reading(&OWNER_PROMPTS_CACHE, "chat.ownerproof.prompts", "ackop_cache.rs:OWNER_PROMPTS_CACHE", "CACHE_CAP (32) incremental owner-words prompts"),
+        reading(&WITHDRAWN_CACHE, "chat.ownerproof.withdrawn", "ackop_cache.rs:WITHDRAWN_CACHE", "CACHE_CAP (32) incremental withdrawal sidecars"),
+    ]
 }
 
 #[cfg(test)]
@@ -586,6 +755,32 @@ mod tests {
         assert!(load_directive_acts(&link).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// However the record grew, a lookup by its index names the prompts a walk over all of them would.
+    #[test]
+    fn a_lookup_names_what_a_walk_over_the_record_names() {
+        const WORDS: [&str; 7] = ["water", "the", "beds", "at", "noon,", "shed", "again"];
+        let text = |n: usize| (0..3 + n % 9).map(|k| WORDS[(n * 5 + k * k + n / 7) % WORDS.len()]).collect::<Vec<_>>().join(" ");
+        let mut prompts = OwnerPrompts::default();
+        for n in 0..300 {
+            let line = json!({"id": format!("{:02x}ab{n}", n % 40), "at": "2026-12-14T00:00:00Z", "text": text(n)}).to_string() + "\n";
+            prompts.fold_bytes(line.as_bytes());
+        }
+        assert!(prompts.parts.len() <= 9, "{} parts for 300 appends", prompts.parts.len());
+        let walk = |keep: &dyn Fn(&OwnerPrompt) -> bool| (0..300).filter(|n| keep(prompts.at(*n))).collect::<Vec<_>>();
+        for quote in ["water", "ter at the a", "beds shed at at shed", "beds ... again the", "noon, sh", "no such words here", "again the ... no such"] {
+            let span = Span::of(quote);
+            assert_eq!(prompts.holding(&span), walk(&|p| span.within(&p.low).is_some()), "{quote}");
+        }
+        assert!(!prompts.holding(&Span::of("beds shed at at shed")).is_empty(), "the words do meet");
+        let mut named = prompts.named("0aab");
+        named.sort_unstable();
+        assert_eq!(named, walk(&|p| p.row.id.starts_with("0aab")));
+        assert_eq!(prompts.with_word("noon,"), walk(&|p| p.low.split(' ').any(|w| w == "noon,")));
+        for n in [0, 17, 299] {
+            assert_eq!(prompts.whole(&edged(&text(n))), walk(&|p| edged(&p.low) == edged(&text(n))));
+        }
     }
 
     #[test]

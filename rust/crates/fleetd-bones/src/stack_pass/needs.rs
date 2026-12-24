@@ -17,13 +17,15 @@
 //!   precomputes minutes or hours ahead of the fold: a carry whose boundary has not landed is pending (OK), window
 //!   membership and grace are counted from the proved boundary timestamp, and an unreadable, missing, replaced,
 //!   rewritten, undated, unbound, or over-bound (`compaction.powercompact_stale_scan_bytes`) transcript fails closed
-//!   UNMEASURED.
+//!   UNMEASURED. BROKEN too when a consumed carry placed the owner's words back to a later day than the seat heard them
+//!   (`<session>.heard.json` against `<session>.carry.plugin.json`).
 //! * ESTEEM: over `<global>/.state/sensor-trust.json` (written by `fleetd-bones::sensors`): BROKEN when more
 //!   than `stack.esteem.disagree_max` sensors sit in `disagree` state; absent or malformed trust state is
 //!   UNMEASURED, never fabricated `ok`.
 
+use fleetd_infra::filecache::FileStamp;
 use super::{fmt_g, layer_state, LayerRow, LayerState, StackItem};
-use fleetd_infra::fs::{read_no_follow, read_no_follow_meta};
+use fleetd_infra::fs::read_no_follow_meta;
 use fleetd_infra::json::{decode, truthy_opt};
 use fleetd_infra::time::ago_words as span_words;
 use serde_json::Value;
@@ -57,11 +59,8 @@ pub struct NeedsSettings {
     pub fold_scan_bytes: u64,
     /// `stack.esteem.disagree_max`: max disagreeing sensors before esteem reads broken.
     pub esteem_disagree_max: u64,
-    /// `stack.{tokens,comms,memory,esteem}.owner`: answerable seat per layer (empty falls back to `stack.lead_seat`).
-    pub tokens_owner: String,
-    pub comms_owner: String,
-    pub memory_owner: String,
-    pub esteem_owner: String,
+    /// The seat named for each layer (holder.rs); a layer that names none is the stack lead's.
+    pub holders: crate::holder::Holders,
     /// The fold's child memory bound (`compaction.fold_child_memory_bytes`), the bytes one working-set byte a fold
     /// costs (`compaction.fold_working_set_ratio`), and the tail window an over-bound source folds from
     /// (`compaction.fold_source_tail_bytes`, 0 = off): the memory layer's fold-window leg judges each live seat's
@@ -81,10 +80,7 @@ impl Default for NeedsSettings {
             carry_grace_s: 600.0,
             fold_scan_bytes: 16 * 1024 * 1024,
             esteem_disagree_max: 0,
-            tokens_owner: String::new(),
-            comms_owner: String::new(),
-            memory_owner: String::new(),
-            esteem_owner: String::new(),
+            holders: Default::default(),
             fold_child_memory_bytes: 11_274_289_152,
             fold_working_set_ratio: 6.0,
             fold_source_tail_bytes: 1_073_741_824,
@@ -100,7 +96,6 @@ impl NeedsSettings {
             values.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(dflt)
         };
         let count = |k: &str, dflt: u64| values.get(k).and_then(Value::as_u64).unwrap_or(dflt);
-        let text = |k: &str, dflt: &str| values.get(k).and_then(Value::as_str).unwrap_or(dflt).trim().to_owned();
         Self {
             wall_route_grace_s: num("stack.tokens.wall_route_grace_s", d.wall_route_grace_s),
             switch_every_s: values
@@ -117,43 +112,20 @@ impl NeedsSettings {
                 .filter(|b| (4096..=268_435_456).contains(b))
                 .unwrap_or(d.fold_scan_bytes),
             esteem_disagree_max: count("stack.esteem.disagree_max", d.esteem_disagree_max),
-            tokens_owner: text("stack.tokens.owner", &d.tokens_owner),
-            comms_owner: text("stack.comms.owner", &d.comms_owner),
-            memory_owner: text("stack.memory.owner", &d.memory_owner),
-            esteem_owner: text("stack.esteem.owner", &d.esteem_owner),
+            holders: crate::holder::Holders::read(values, crate::settings::now_secs()),
             fold_child_memory_bytes: count("compaction.fold_child_memory_bytes", d.fold_child_memory_bytes),
             fold_working_set_ratio: num("compaction.fold_working_set_ratio", d.fold_working_set_ratio),
             fold_source_tail_bytes: count("compaction.fold_source_tail_bytes", d.fold_source_tail_bytes),
         }
     }
 
-    /// Configured owner of record for one of the Maslow needs/esteem layers (empty if unset).
+    /// The seat named for a layer (empty if unset).
     pub fn owner_of(&self, layer: &str) -> &str {
-        match layer {
-            "tokens" => &self.tokens_owner,
-            "comms" => &self.comms_owner,
-            "memory" => &self.memory_owner,
-            "esteem" => &self.esteem_owner,
-            _ => "",
-        }
+        self.holders.named(&format!("layer:{layer}")).unwrap_or_default()
     }
 }
 
-/// A systemd time span's seconds (`300s`, `5min`, `1h`, `300`), or None for one this does not read.
-pub fn span_secs(text: &str) -> Option<f64> {
-    let t = text.trim();
-    let split = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
-    let (n, unit) = t.split_at(split);
-    let n: f64 = n.parse().ok()?;
-    let mult = match unit.trim() {
-        "" | "s" | "sec" | "second" | "seconds" => 1.0,
-        "m" | "min" | "minute" | "minutes" => 60.0,
-        "h" | "hr" | "hour" | "hours" => 3600.0,
-        "d" | "day" | "days" => 86_400.0,
-        _ => return None,
-    };
-    Some(n * mult).filter(|s| s.is_finite() && *s > 0.0)
-}
+pub use fleetd_infra::time::span_secs;
 
 enum Judged {
     Ok,
@@ -216,6 +188,12 @@ pub struct TokenSeat {
     pub pool: Read<PoolState>,
     pub has_work: Read<bool>,
     pub rerouted: Read<bool>,
+    /// Whether the seat is at rest right now, as the beacon census's own rest word reads it
+    /// (`fleetd_seats::wake::policy::census_rest_word`, the one word `fleetd_chat::board_beacons` and the capacity
+    /// board both read): `Known(true)` rested, `Known(false)` awake, `Unread` why. A resting seat is out of the
+    /// tokens layer's judgement, as `comms_row` has always left one out; a seat that is awake and matches no pool
+    /// stays UNKNOWN.
+    pub resting: Read<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -241,6 +219,11 @@ pub fn read_switch_pass(global_dir: &Path, log_file: &str) -> Read<Option<f64>> 
 }
 
 fn judge_seat_tokens(s: &TokenSeat, set: &NeedsSettings, now: f64) -> Judged {
+    // A seat resting with a stated end is out of this layer, as `comms_row` has always left one out: one resting seat
+    // must not make the whole layer unmeasured. Unrested and walled is the fault the layer exists for.
+    if matches!(&s.resting, Read::Known(true)) {
+        return Judged::Ok;
+    }
     let account = match &s.account {
         Read::Known(a) => a,
         Read::Unread(why) => return Judged::Unmeasured(format!("{} account {why}", s.seat)),
@@ -293,7 +276,7 @@ pub fn tokens_row(r: &TokensReading, set: &NeedsSettings, now: f64) -> LayerRow 
         fmt_g(stale_after)
     );
     let ok = format!("{} live seat(s) on pools with room or resting; switch pass fresh", r.seats.len());
-    row("tokens", &set.tokens_owner, vec![item("seat pools", bar, judged, ok)], Some(now))
+    row("tokens", set.owner_of("tokens"), vec![item("seat pools", bar, judged, ok)], Some(now))
 }
 
 // -- Layer 7: comms ----------------------------------------------------------------------------------------------------
@@ -303,7 +286,13 @@ pub fn tokens_row(r: &TokensReading, set: &NeedsSettings, now: f64) -> LayerRow 
 pub struct CommsSeat {
     pub seat: String,
     pub wake: Read<String>,
-    pub oldest_unanswered_at: Read<Option<f64>>,
+    /// The oldest one's time and row id.
+    pub oldest_unanswered_at: Read<Option<(f64, String)>>,
+    /// Whether the seat is taking a turn right now: the SAME word `fleet seat availability` prints, which is the one
+    /// classifier's answer (`fleetd_seats::state::Facts::classify`, `WORKING` at `turn == TURN_MID`). A seat mid-turn
+    /// is not deaf: its rows reach it at its next tool call, so a DEAF wake path says nothing is wrong while it works.
+    /// A seat between turns keeps the DEAF verdict as it is.
+    pub in_a_turn: Read<bool>,
 }
 
 /// The `comms` layer: one sensor over every live seat's wake path and its addressed rows.
@@ -315,13 +304,21 @@ pub fn comms_row(seats: &[CommsSeat], set: &NeedsSettings, now: f64) -> LayerRow
             continue;
         }
         judged.push(match &s.wake {
-            Read::Known(w) if w == "DEAF" => Judged::Broken(format!("{} DEAF (no live beacon)", s.seat)),
+            // A seat taking a turn is not deaf: its rows reach it at its next tool call. Between turns DEAF stays
+            // DEAF, word for word, and an unread turn never turns DEAF into an all-clear.
+            Read::Known(w) if w == "DEAF" => {
+                if matches!(&s.in_a_turn, Read::Known(true)) {
+                    Judged::Ok
+                } else {
+                    Judged::Broken(format!("{} DEAF (no live beacon)", s.seat))
+                }
+            }
             Read::Known(_) => Judged::Ok,
             Read::Unread(why) => Judged::Unmeasured(format!("{} wake path {why}", s.seat)),
         });
         judged.push(match &s.oldest_unanswered_at {
-            Read::Known(Some(at)) if now - at > set.unanswered_max_s => {
-                Judged::Broken(format!("{} owes an addressed row unanswered {}", s.seat, span_words(now - at)))
+            Read::Known(Some((at, id))) if now - at > set.unanswered_max_s => {
+                Judged::Broken(format!("{} owes an addressed row unanswered {} (row {id})", s.seat, span_words(now - at)))
             }
             Read::Known(_) => Judged::Ok,
             Read::Unread(why) => Judged::Unmeasured(format!("{} addressed rows {why}", s.seat)),
@@ -329,7 +326,7 @@ pub fn comms_row(seats: &[CommsSeat], set: &NeedsSettings, now: f64) -> LayerRow
     }
     let bar = format!("no live seat DEAF, none owing an addressed row past {}s", fmt_g(set.unanswered_max_s));
     let ok = format!("{} live seat(s) wakeable and answering", seats.len());
-    row("comms", &set.comms_owner, vec![item("seat wake and answers", bar, judged, ok)], Some(now))
+    row("comms", set.owner_of("comms"), vec![item("seat wake and answers", bar, judged, ok)], Some(now))
 }
 
 // -- Layer 8: memory ---------------------------------------------------------------------------------------------------
@@ -343,6 +340,8 @@ pub struct CarryRecord {
     pub witness: bool,
     pub consumed: bool,
     pub fold: CarryFold,
+    /// The compaction placed the owner's words back to a later day than the seat heard them: said, or None.
+    pub short: Option<String>,
 }
 
 /// Whether the compaction a carry was captured for has landed: Claude Code starts its summary (and PreCompact captures the
@@ -373,43 +372,6 @@ const BOUNDARY_PROOF_BYTES: usize = 64;
 const BOUNDARY_CHUNK_BYTES: usize = 64 * 1024;
 const BOUNDARY_ZERO_OFFSET_SLACK_S: f64 = 5.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PowercompactFileStat {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-}
-
-impl PowercompactFileStat {
-    #[cfg(unix)]
-    fn from_meta(md: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt as _;
-        Self {
-            dev: md.dev(),
-            ino: md.ino(),
-            len: md.len(),
-            mtime: md.mtime(),
-            mtime_nsec: md.mtime_nsec(),
-            ctime: md.ctime(),
-            ctime_nsec: md.ctime_nsec(),
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn from_meta(md: &std::fs::Metadata) -> Self {
-        let (s, ns) = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
-        Self { dev: 0, ino: 0, len: md.len(), mtime: s, mtime_nsec: ns, ctime: s, ctime_nsec: ns }
-    }
-}
-
 #[derive(Clone)]
 enum CachedManifest {
     Valid {
@@ -434,7 +396,7 @@ enum BoundaryOutcome {
 
 #[derive(Clone)]
 struct BoundaryCacheEntry {
-    stat: PowercompactFileStat,
+    stat: FileStamp,
     scanned_to: u64,
     proof: Vec<u8>,
     outcome: BoundaryOutcome,
@@ -453,8 +415,8 @@ struct BoundaryCacheKey {
 #[derive(Default)]
 struct PowercompactCache {
     clock: u64,
-    manifests: HashMap<(PathBuf, u64), (u64, PowercompactFileStat, CachedManifest)>,
-    consumed: HashMap<(PathBuf, u64), (u64, PowercompactFileStat, Vec<String>)>,
+    manifests: HashMap<(PathBuf, u64), (u64, FileStamp, CachedManifest)>,
+    consumed: HashMap<(PathBuf, u64), (u64, FileStamp, Vec<String>)>,
     boundaries: HashMap<BoundaryCacheKey, (u64, BoundaryCacheEntry)>,
 }
 
@@ -572,7 +534,7 @@ fn read_manifest_cached(path: &Path, name: &str, stem: &str, max_bytes: u64) -> 
     let key = (path.to_path_buf(), max_bytes);
     if let Ok(md) = std::fs::symlink_metadata(path) {
         if md.file_type().is_file() {
-            let stamp = PowercompactFileStat::from_meta(&md);
+            let stamp = FileStamp::from_meta(&md);
             if let Ok(mut guard) = powercompact_cache().lock() {
                 let tick = guard.clock.wrapping_add(1);
                 guard.clock = tick;
@@ -585,16 +547,16 @@ fn read_manifest_cached(path: &Path, name: &str, stem: &str, max_bytes: u64) -> 
             }
         }
     }
-    let parsed = (|| -> Result<(CachedManifest, PowercompactFileStat, bool), String> {
+    let parsed = (|| -> Result<(CachedManifest, FileStamp, bool), String> {
         let (bytes, _, meta) = read_no_follow_meta(path, max_bytes, false).map_err(|e| e.to_string())?;
         let doc = decode::<Value>(&bytes).map_err(|e| e.to_string())?;
-        Ok((parse_manifest_doc(&doc, name, stem), PowercompactFileStat::from_meta(&meta), meta.file_type().is_file()))
+        Ok((parse_manifest_doc(&doc, name, stem), FileStamp::from_meta(&meta), meta.file_type().is_file()))
     })();
     match parsed {
         Ok((entry, stamp, is_file)) => {
             if is_file
                 && std::fs::symlink_metadata(path).is_ok_and(|md| {
-                    md.file_type().is_file() && PowercompactFileStat::from_meta(&md) == stamp
+                    md.file_type().is_file() && FileStamp::from_meta(&md) == stamp
                 })
             {
                 if let Ok(mut guard) = powercompact_cache().lock() {
@@ -621,7 +583,7 @@ fn read_consumed_cached(path: &Path, stem: &str, max_bytes: u64) -> Result<Optio
     let key = (path.to_path_buf(), max_bytes);
     match std::fs::symlink_metadata(path) {
         Ok(md) if md.file_type().is_file() => {
-            let stamp = PowercompactFileStat::from_meta(&md);
+            let stamp = FileStamp::from_meta(&md);
             if let Ok(mut guard) = powercompact_cache().lock() {
                 let tick = guard.clock.wrapping_add(1);
                 guard.clock = tick;
@@ -641,20 +603,20 @@ fn read_consumed_cached(path: &Path, stem: &str, max_bytes: u64) -> Result<Optio
         }
         _ => {}
     }
-    let parsed = (|| -> Result<(Vec<String>, PowercompactFileStat, bool), String> {
+    let parsed = (|| -> Result<(Vec<String>, FileStamp, bool), String> {
         let (bytes, _, meta) = read_no_follow_meta(path, max_bytes, false).map_err(|e| e.to_string())?;
         let doc = decode::<Value>(&bytes).map_err(|e| e.to_string())?;
         let Some(arr) = doc.get("seen").and_then(Value::as_array) else {
             return Err(format!("{stem}.consumed.json holds no seen list"));
         };
         let seen = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
-        Ok((seen, PowercompactFileStat::from_meta(&meta), meta.file_type().is_file()))
+        Ok((seen, FileStamp::from_meta(&meta), meta.file_type().is_file()))
     })();
     match parsed {
         Ok((seen, stamp, is_file)) => {
             if is_file
                 && std::fs::symlink_metadata(path).is_ok_and(|md| {
-                    md.file_type().is_file() && PowercompactFileStat::from_meta(&md) == stamp
+                    md.file_type().is_file() && FileStamp::from_meta(&md) == stamp
                 })
             {
                 if let Ok(mut guard) = powercompact_cache().lock() {
@@ -714,7 +676,7 @@ fn parse_compact_boundary_line(line: &[u8], min_ts: Option<f64>) -> Option<Optio
     Some(ts)
 }
 
-fn is_racy_mtime(stamp: &PowercompactFileStat) -> bool {
+fn is_racy_mtime(stamp: &FileStamp) -> bool {
     let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
         return true;
     };
@@ -722,9 +684,9 @@ fn is_racy_mtime(stamp: &PowercompactFileStat) -> bool {
     (now_s - stamp.mtime).abs() <= 2 || (now_s - stamp.ctime).abs() <= 2
 }
 
-fn store_boundary_entry(target: &Path, key: BoundaryCacheKey, stamp: PowercompactFileStat, entry: BoundaryCacheEntry) {
+fn store_boundary_entry(target: &Path, key: BoundaryCacheKey, stamp: FileStamp, entry: BoundaryCacheEntry) {
     if std::fs::symlink_metadata(target).is_ok_and(|md| {
-        md.file_type().is_file() && PowercompactFileStat::from_meta(&md) == stamp
+        md.file_type().is_file() && FileStamp::from_meta(&md) == stamp
     }) {
         if let Ok(mut guard) = powercompact_cache().lock() {
             if !guard.boundaries.contains_key(&key) {
@@ -810,7 +772,7 @@ fn fold_past_cut_cached(binding: &TranscriptCut, precompact_at: f64, scan_bytes:
         }
     };
 
-    let pre_stamp = PowercompactFileStat::from_meta(&pre_meta);
+    let pre_stamp = FileStamp::from_meta(&pre_meta);
     if (pre_stamp.dev, pre_stamp.ino) != (dev, ino) || pre_stamp.len < cut {
         evict();
         return CarryFold::Unread("transcript replaced or cut short since the carry's capture".into());
@@ -853,7 +815,7 @@ fn fold_past_cut_cached(binding: &TranscriptCut, precompact_at: f64, scan_bytes:
             return CarryFold::Unread(format!("transcript did not stat ({e})"));
         }
     };
-    let stamp = PowercompactFileStat::from_meta(&meta);
+    let stamp = FileStamp::from_meta(&meta);
     if (stamp.dev, stamp.ino) != (dev, ino) || stamp.len < cut {
         evict();
         return CarryFold::Unread("transcript replaced or cut short since the carry's capture".into());
@@ -1015,6 +977,33 @@ fn fold_past_cut_cached(binding: &TranscriptCut, precompact_at: f64, scan_bytes:
     CarryFold::Pending
 }
 
+/// Whether the session's last carried compaction left out words the owner said to the seat in an earlier session:
+/// the oldest owner word the fleet-carry plugin placed (`<session>.carry.plugin.json`) held against the oldest one
+/// the carry had to reach (`<session>.heard.json`, fleetd-hooks `powercompact::lineage`). A repeat soon after a
+/// carried compaction runs at half size on purpose and is not judged.
+fn owner_words_short(dir: &Path, stem: &str, max_bytes: u64, since: f64) -> Option<String> {
+    let doc = |suffix: &str| {
+        decode::<Value>(&fleetd_infra::filecache::read_bounded(&dir.join(format!("{stem}{suffix}")), max_bytes).ok()?).ok()
+    };
+    let (placed, heard) = (doc(".carry.plugin.json")?, doc(".heard.json")?);
+    let text = |d: &Value, k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    let at = placed.get("at").and_then(Value::as_f64)? / 1000.0;
+    if at < since || placed.get("soon") == Some(&Value::Bool(true)) || placed.get("owner_words_inline").is_none() {
+        return None;
+    }
+    let why = text(&heard, "short");
+    if !why.is_empty() {
+        return Some(why);
+    }
+    let (oldest, inline) = (text(&heard, "oldest"), text(&placed, "owner_inline_oldest"));
+    let epoch = |s: &str| fleetd_infra::time::UtcTimestamp::parse_iso_utc(s).map(fleetd_infra::time::UtcTimestamp::as_unix_f64);
+    let reach = epoch(&oldest)?;
+    epoch(&inline).is_none_or(|placed| reach < placed - 1.0).then(|| {
+        let back = if inline.is_empty() { "none of the owner's words".to_owned() } else { format!("the owner's words back to {inline} only") };
+        format!("its last compaction carried {back}, and they spoke to this seat from {oldest}")
+    })
+}
+
 /// Every session's last carry manifest under `<global>/.state/powercompact/` inside `stack.memory.window_s`,
 /// read via bounded no-follow reads (`max_bytes`) with stat-keyed steady-state caching.
 /// For unconsumed carries past grace (or captured earlier whose compaction landed inside the window), check the
@@ -1118,6 +1107,7 @@ pub fn read_memory(global_dir: &Path, set: &NeedsSettings, max_bytes: u64, now: 
             witness,
             consumed,
             fold,
+            short: owner_words_short(&dir, stem, max_bytes, now - window_s),
         }));
     }
     Read::Known(out)
@@ -1130,6 +1120,38 @@ pub struct SessionSize {
     pub seat: String,
     pub session: String,
     pub bytes: Read<u64>,
+}
+
+/// One live seat's process memory (VmRSS + VmSwap of its own window) beside its family's `seats.memory_ceiling_mb` word:
+/// the hub layer's `seat process memory` leg. `kb` None: a process of it did not read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatMemory {
+    pub seat: String,
+    pub family: String,
+    pub kb: Option<i64>,
+    pub ceiling_kb: Option<i64>,
+}
+
+/// The hub layer's `seat process memory` leg: every live seat's size with its ceiling, in the order given (largest first).
+/// AMBER while one is over its ceiling, since the memory bound is acting on it; a family with no ceiling is a reading.
+pub fn seat_memory_item(seats: &[SeatMemory]) -> StackItem {
+    let words = |s: &SeatMemory| match (s.kb, s.ceiling_kb) {
+        (None, _) => format!("{} UNKNOWN", s.seat),
+        (Some(kb), Some(ceiling)) => format!("{} {} of {} MB{}", s.seat, kb / 1024, ceiling / 1024, if kb >= ceiling { " OVER" } else { "" }),
+        (Some(kb), None) => format!("{} {} MB ({}, no ceiling)", s.seat, kb / 1024, s.family),
+    };
+    let over = seats.iter().filter(|s| matches!((s.kb, s.ceiling_kb), (Some(kb), Some(ceiling)) if kb >= ceiling)).count();
+    let unread = seats.iter().filter(|s| s.kb.is_none()).count();
+    let state = match (over, unread) {
+        (0, 0) => LayerState::Ok,
+        (0, _) => LayerState::Unmeasured,
+        _ => LayerState::Amber,
+    };
+    let total: i64 = seats.iter().filter_map(|s| s.kb).sum();
+    let each = seats.iter().map(words).collect::<Vec<_>>().join(", ");
+    StackItem::new("seat process memory", state,
+        format!("{} MB resident and swap over {} live seat(s), {over} over its ceiling: {each}", total / 1024, seats.len()),
+        "each seat under its family's seats.memory_ceiling_mb")
 }
 
 /// A byte count as a person reads it: GB from 1 GiB, else MB (whole numbers).
@@ -1258,7 +1280,10 @@ pub fn memory_row(carries: &Read<Vec<Read<CarryRecord>>>, set: &NeedsSettings, n
                         Judged::Ok
                     }
                 }
-                Read::Known(_) => Judged::Ok,
+                Read::Known(c) => match &c.short {
+                    Some(why) => Judged::Broken(format!("{} ({}) CARRY SHORT: {why}", c.session, c.seat)),
+                    None => Judged::Ok,
+                },
             })
             .collect(),
     };
@@ -1267,7 +1292,7 @@ pub fn memory_row(carries: &Read<Vec<Read<CarryRecord>>>, set: &NeedsSettings, n
         Read::Unread(_) => 0,
     };
     let ok = format!("{n} compaction(s) inside the window, each witnessed and carried");
-    row("memory", &set.memory_owner, vec![item("compaction carry", bar, judged, ok)], Some(now))
+    row("memory", set.owner_of("memory"), vec![item("compaction carry", bar, judged, ok)], Some(now))
 }
 
 // -- Layer 9: esteem (sensor-trust.json) -------------------------------------------------------------------------------
@@ -1283,8 +1308,8 @@ pub struct EsteemReading {
 /// Read `<global>/.state/sensor-trust.json` via bounded no-follow read; absent or malformed is `Unread` (never `ok`).
 pub fn read_esteem(global_dir: &Path, max_bytes: u64) -> Read<EsteemReading> {
     let path = global_dir.join(".state").join(crate::sensors::FILE);
-    let bytes = match read_no_follow(&path, max_bytes, false) {
-        Ok((b, _)) => b,
+    let bytes = match fleetd_infra::filecache::read_bounded(&path, max_bytes) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Read::Unread("sensor trust record absent (no sensor look persisted yet)".into());
         }
@@ -1338,7 +1363,7 @@ pub fn esteem_row(reading: &Read<EsteemReading>, set: &NeedsSettings, now: f64) 
             }
         }
     };
-    row("esteem", &set.esteem_owner, vec![it], Some(now))
+    row("esteem", set.owner_of("esteem"), vec![it], Some(now))
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1472,7 +1497,7 @@ mod cache_tests {
                 writeln!(f, "{pad}").unwrap();
             }
         }
-        let stamp = PowercompactFileStat::from_meta(&std::fs::metadata(&tr).unwrap());
+        let stamp = FileStamp::from_meta(&std::fs::metadata(&tr).unwrap());
         let anchor = fleetd_infra::crypto::sha256_hex(head.as_bytes());
         let manifest_body = serde_json::json!({
             "v": 1,

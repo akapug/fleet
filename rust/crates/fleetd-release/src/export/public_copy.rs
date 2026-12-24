@@ -19,6 +19,7 @@ const SAFE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const SCRUB_TIMEOUT: Duration = Duration::from_secs(180);
 const SCRUB_OUTPUT_MAX: usize = 8 * 1024 * 1024;
 const SAID_MAX: usize = 300;
+const SEAT_RECORDS: &str = "fleetd-front/seats";
 
 fn default_max_dated_per_1k() -> f64 {
     DEFAULT_MAX_DATED_PER_1K
@@ -55,6 +56,9 @@ struct ScrubPassReport {
     edited: usize,
     #[serde(default)]
     renamed: usize,
+    /// How many seats of this installation's roster the copy named and now names by a neutral name; 0 with no roster to read.
+    #[serde(default)]
+    seats: usize,
     #[serde(default)]
     renames: BTreeMap<String, String>,
     #[serde(default)]
@@ -235,6 +239,13 @@ pub(crate) fn apply_public_copy_scrub(
         args.push("--names-file");
         args.push(nf.as_str());
     }
+    // The roster lies beside the names file, in the installation's own folder: every seat in it gets a neutral name. With
+    // none there nothing is renamed, the receipt says 0, and scripts/public-release still refuses a copy that names one.
+    let seats_s = opts.names_file.parent().map(|g| g.join(SEAT_RECORDS)).filter(|d| d.is_dir()).map(|d| d.to_string_lossy().into_owned());
+    if let Some(ref dir) = seats_s {
+        args.push("--seats");
+        args.push(dir.as_str());
+    }
 
     let mut cmd = limits.build_command(SCRUB_PYTHON, &args);
     cmd.current_dir("/").env_clear();
@@ -354,9 +365,10 @@ pub(crate) fn apply_public_copy_scrub(
 
     *kept = new_kept;
     warnings.push(format!(
-        "public_copy_scrub: edited {}, renamed {}, removed {}, dated {}/{} ({:.2}/1k <= {:.2}/1k)",
+        "public_copy_scrub: edited {}, renamed {}, seats {}, removed {}, dated {}/{} ({:.2}/1k <= {:.2}/1k)",
         report.edited,
         report.renamed,
+        report.seats,
         report.removed_legacy_tests.len(),
         report.dated_lines,
         report.comment_lines,

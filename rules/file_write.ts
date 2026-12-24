@@ -6,11 +6,10 @@
 //   - a call with no absolute cwd (Python falls back to the hook process's own cwd), or no HOME (`expanduser`)
 //     (`file-write.no_cwd`, `file-write.no_home`, `file-write.relative_path`);
 //   - a path or pattern that is not ASCII, where Python's `casefold` and JS's case mapping part (`file-write.casefold`);
-//   - a `judge.authorized_write_paths` word bound to a task (`_branch_task` parses the checkout's git config);
 //   - a write into a shared checkout that `work.shared_checkout_projects` opts in: admitting it reads the lease ledger
 //     and git status and ACQUIRES a path lease, a write no verdict carries (`file-write.shared_lease`). A shared
 //     checkout no word opts in is refused here, as Python refuses it; a lane, a plain clone and no repository pass.
-import type { Effect, Facts, GitCall, Host, Json, PathStat, RungDescriptor, ShellCommand, ShellRead, Verdict } from "../host.d.ts";
+import type { Effect, Facts, GitCall, Host, Json, PathStat, RungDescriptor, ShellCommand, ShellRead, ShellReadWord, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
   id: "file-write",
@@ -49,15 +48,28 @@ export const descriptor: RungDescriptor = {
     "setting:work.shared_checkout_projects",
     "shared.top",
     "shared.opted_in",
+    "seat.home",
+    "lane.behind",
+    "lane.lease_record",
+    "state.session",
+    "payload:agent_id",
     "git.ignored",
+    "git.head",
+    "git.common_dir",
     "friction.bypass_prefix",
     "payload:session_id",
     "clock.time",
     "setting:judge.stale_git_lock_min_age_s",
     "git.lock_held",
     "disk.held",
+    "git.worktree",
+    "git.head",
+    "git.common_dir",
+    "git.clean_ff",
+    "claims.state",
+    "seat.chat_name",
   ],
-  effects: ["friction_record"],
+  effects: ["friction_record", "set_state"],
 };
 
 const ABSTAIN: Verdict = { kind: "abstain" };
@@ -88,6 +100,11 @@ const HUB_KEPT: readonly string[] = ["~/.fleet/_global/artifacts/**", "~/.fleet/
 const HUB_KEPT_WHY =
   " is the hub's own execution or its owner's recovery (the fleet's signed releases and hook binaries, the guard's " +
   "settings file, /boot), which no setting opens. Ask the operator to make this change.";
+/** The lease book, which a task's write grant trusts (`claimedTask`): only the work verbs write it. */
+const LEASE_BOOK = "~/.fleet/_global/chat/.claims.json";
+const LEASE_BOOK_WHY =
+  " is the lease book, which a task's write grant trusts, so no tool writes it: `fab work claim LANE --task task/N` and " +
+  "`fab work release LANE` do.";
 /** `file_write.SYSTEM_ROOTS`: the directories whose removal (or every name in one) takes the hub down. */
 const SYSTEM_ROOTS: readonly string[] = [
   "/", "/bin", "/boot", "/etc", "/home", "/lib", "/lib64", "/opt", "/root", "/sbin", "/srv", "/usr", "/usr/bin",
@@ -699,13 +716,51 @@ function hostPattern(host: Host, pattern: string, home: string, getCandidatePart
   return realpath(host, pattern.startsWith("~/") ? join(home, pattern.slice(2)) : pattern);
 }
 
-/** `file_write._authorized`: a bare grant covers; a task-bound one needs the branch's task, which is not hosted. */
-function authorized(host: Host, relative: string): boolean {
+/** `_git.common_dir(_git.head(directory))` resolved, with the branch HEAD names there; null outside a repository. */
+function checkoutOf(host: Host, directory: string): { readonly common: string; readonly branch: string | null } | null {
+  const head = host.fact("git.head", directory);
+  if (head.gitdir === null) return null;
+  return { common: realpath(host, host.fact("git.common_dir", head.gitdir)), branch: head.branch };
+}
+
+function claimedTask(host: Host, common: string, branch: string | null): { readonly task: string; readonly shut: string } {
+  const none = { task: "", shut: "" };
+  if (branch === null || !branch.startsWith("lane/")) return none;
+  const claims = host.fact("claims.state");
+  const held = claims.state === null ? null : claims.state["worktree:" + basename(dirname(common)) + ":" + branch.slice(5)];
+  if (typeof held !== "object" || held === null || Array.isArray(held)) return none;
+  const row = held as { readonly [key: string]: Json };
+  if (typeof row.exp_mono !== "number" || row.exp_mono <= claims.now_mono) return none;
+  if (typeof row.repo !== "string" || realpath(host, row.repo) !== common) return none;
+  return { task: typeof row.task === "string" ? row.task : "", shut: typeof row.task_shut === "string" ? row.task_shut : "" };
+}
+
+const ASK_GRANT = "Ask the operator to authorize this specific repository path for the task (judge.authorized_write_paths).";
+function authorized(host: Host, relative: string, root: string, scope: string): { readonly covers: boolean; readonly next: string } {
+  let claim: { readonly task: string; readonly shut: string } | null = null, next = ASK_GRANT, ours = false;
   for (const word of words(setting(host, "judge.authorized_write_paths"), "judge.authorized_write_paths")) {
-    if (word.includes("=")) defer("file-write.task_grant"); // recorded-literal: its own deferral code
-    if (fnmatch(relative, pyStrip(word))) return true;
+    const eq = word.indexOf("=");
+    if (!fnmatch(relative, pyStrip(word.slice(eq + 1)))) continue;
+    if (eq < 0) {
+      if (root === scope) return { covers: true, next: "" };
+      continue;
+    }
+    if (claim === null) {
+      const held = checkoutOf(host, root);
+      ours = held !== null && (root === scope || checkoutOf(host, scope)?.common === held.common);
+      claim = held !== null && ours ? claimedTask(host, held.common, held.branch) : { task: "", shut: "" };
+    }
+    if (!ours) continue;
+    const bound = pyStrip(word.slice(0, eq));
+    if (claim.task !== "" && bound === claim.task) {
+      if (claim.shut === "") return { covers: true, next: "" };
+      next = claim.shut;
+    } else if (claim.task === "" && next === ASK_GRANT) {
+      next += " No live claim of this branch names a task: a grant for " + bound + " exists; claim this lane with `fab work claim LANE --task " +
+        bound + "`.";
+    }
   }
-  return false;
+  return { covers: false, next };
 }
 
 /** One protected pattern, folded once per `judge` call. `prefix` is every literal segment except a literal final name. */
@@ -814,6 +869,9 @@ function isProtected(host: Host, target: string, cwd: string | null, hub: boolea
   if (HUB_KEPT.some((p) => { const pat = hostPattern(host, p, home, getAbsParts); return coversFolded(getAbsFold(), pat); })) {
     return { kind: "refuse", reason: "Protected write: " + path + HUB_KEPT_WHY, name: "protected-write" };
   }
+  if (basename(getAbsFold()) === ".claims.json" && coversFolded(getAbsFold(), hostPattern(host, LEASE_BOOK, home, getAbsParts))) {
+    return { kind: "refuse", reason: "Protected write: " + path + LEASE_BOOK_WHY, name: "protected-write" };
+  }
   const relFold = casefold(relative);
   if (relFold === ".git/info/exclude") return null;
   const patterns = words(setting(host, "judge.protected_write_paths"), "judge.protected_write_paths");
@@ -835,11 +893,11 @@ function isProtected(host: Host, target: string, cwd: string | null, hub: boolea
         name: "protected-write",
       };
     }
-    if (root === scope && authorized(host, relative)) continue;
+    const grant = authorized(host, relative, root, scope);
+    if (grant.covers) continue;
     return {
       kind: "refuse",
-      reason: "Protected write: " + path + ". Ask the operator to authorize this specific repository path for the task " +
-        "(judge.authorized_write_paths).",
+      reason: "Protected write: " + path + ". " + grant.next,
       name: "protected-write",
     };
   }
@@ -1020,6 +1078,51 @@ function admitShared(host: Host, top: string, path: string): Verdict {
   return defer("file-write.shared_lease"); // recorded-literal: its own deferral code
 }
 
+/** `shared_checkout.home_projects` for files: a write of one git tracks in a registered seat's home refuses, naming the
+ * command that gives a room (rules/shared_checkout.ts `laneIntoHome` is the same rule for a lane). `paths` are resolved. */
+function editsHome(host: Host, paths: readonly string[]): Verdict | null {
+  const found = host.fact("seat.home", { act: "edit", paths });
+  if (found === null || found.path === null) return null;
+  const homeWhy = found.path + " is tracked code in " + found.home + ", " + found.seat + "'s home. A home is no workplace: with work " +
+    "in it the home can never move to fresh main, and the next work there starts from old code. Take a room: " +
+    "`fab work claim <name>`, then edit in the folder it prints. (What is already changed here stays: git add, commit " +
+    "and push pass, and so do files git does not track: shared_checkout.home_projects.)";
+  return { kind: "refuse", reason: homeWhy, name: "home-write" };
+}
+
+/** The state key and how many lanes one session is remembered to have been told of. */
+const RULE = "file-write";
+const MAX_TOLD = 64;
+
+/** `shared_checkout.lane_behind_max`: a lane past the limit is told the exact merge before its first edit, once per
+ * session (a helper's is its own). It never merges, and never stops the edit. */
+function laneBehind(host: Host, path: string): { readonly text: string; readonly effect: Effect } | null {
+  const found = host.fact("lane.behind", path);
+  if (found === null) return null;
+  const snap = host.fact("state.session", RULE);
+  const held = snap.state !== null && typeof snap.state === "object" && !Array.isArray(snap.state)
+    ? (snap.state as { readonly [key: string]: Json }).told : null;
+  const told = Array.isArray(held) ? held.filter((t): t is string => typeof t === "string") : [];
+  if (told.includes(found.top)) return null;
+  const session = host.fact("payload", "session_id");
+  const agent = host.fact("payload", "agent_id") ?? null;
+  return {
+    text: "[fleet file-write] " + found.lane + " is " + found.behind + " commits behind " + found.base + " as last fetched (over " +
+      found.limit + "). Take main in before you build on old code: git -C " + found.top + " fetch origin && git -C " + found.top +
+      " merge " + found.base + " (shared_checkout.lane_behind_max; said once).",
+    effect: {
+      op: "set_state",
+      args: {
+        rule: RULE,
+        session: typeof session === "string" && session !== "" ? session : null,
+        agent: typeof agent === "string" && agent.trim() !== "" ? agent.trim() : null,
+        expect: snap.version,
+        value: { told: [...told, found.top].slice(-MAX_TOLD) },
+      },
+    },
+  };
+}
+
 // ---------------------------------------------------------------- the posture names, and the shell entry point
 
 /** `file_write._posture_name`: the fixed refusal for a posture file name, or null. Ported verbatim: pure text. */
@@ -1132,7 +1235,7 @@ function cleanIsDestructive(said: readonly string[]): boolean {
 }
 
 /** `shell_write`'s first loop over `_git.git(call, "reset", "clean", "stash")`: a hard reset, a forced clean, a stash clear. */
-function destructiveGit(host: Host): Verdict | null {
+function destructiveGit(host: Host, facts: Facts, read: ShellRead, notes: string[]): Verdict | null {
   const calls: readonly GitCall[] = host.fact("git.calls", { verbs: ["reset", "clean", "stash"] });
   if (!Array.isArray(calls)) throw new TypeError("git.calls is not a list of git commands");
   for (const call of calls) {
@@ -1144,10 +1247,246 @@ function destructiveGit(host: Host): Verdict | null {
       (call.verb === "clean" && cleanIsDestructive(said)) ||
       (call.verb === "stash" && said.length > 0 && said[0] === "clear")
     ) {
-      return { kind: "refuse", reason: DESTRUCTIVE_GIT, name: "destructive-git" };
+      if (call.verb !== "stash" && discardsNothing(host, facts, read, call, said)) {
+        notes.push("[fleet argv-guard] NOTE: `git " + call.verb + "` runs in your own lane, whose tree holds no uncommitted work, so it is let " +
+          "through. `git reset --hard ORIG_HEAD` (or `git reflog`) brings a moved tip back.");
+        continue;
+      }
+      const own = call.verb === "stash" ? "" : " In a lane you hold (`fab work claim <lane>`) with `git status` empty it goes through as a line of its own: `cd LANE && git " +
+        call.verb + " ...`. A longer line passes only where every word before it is a read, joined by `&&`.";
+      // A seat standing on a commit that is not the trunk's tip needs no reset at all: the claim cuts the room on the
+      // commit it names.
+      const reason = call.verb !== "reset" ? DESTRUCTIVE_GIT + own :
+        "Refused. Set work aside (in a lane): `fab work stash push MSG`. Fresh main: `fab work claim NEWLANE`. A room that must " +
+        "stand on a commit that is not the trunk's tip is one claim, not a reset: `fab work claim NEWLANE --at SHA` (SHA must be a " +
+        "commit this repository holds, and the lane must be new). Undo commits: `git switch -c NEW <commit>` or `git revert <commit>`.\n" +
+        "In a lane you hold, `git status` empty, `cd LANE && git reset ...` passes; before it only reads, joined by `&&`.";
+      return { kind: "refuse", reason: leaseOver(host, call) + reason, name: "destructive-git" };
     }
   }
   return null;
+}
+
+/* * The first line of a refusal in a lane the caller held and whose lease is over: when it ended and the claim that takes it
+ * again. Words only. */
+function leaseOver(host: Host, call: GitCall): string {
+  if (call.verb === "stash" || call.at === null || !call.at.startsWith("/")) return "";
+  try {
+    const was = host.fact("lane.lease_record", call.at);
+    if (was === null || !/^[A-Za-z0-9._-]+$/.test(was.lane)) return "";
+    const seat = host.fact("seat.chat_name");
+    if (typeof seat !== "string" || was.holder.toLowerCase() !== seat.toLowerCase()) return "";
+    const claims = host.fact("claims.state");
+    if (claims.state === null || claims.state["worktree:" + basename(was.repo) + ":" + was.lane] !== undefined) return "";
+    const over = was.ends_at !== null && was.ends_at <= claims.now_mono ? "ENDED at " + was.ends : "is over (given back, or lost with the lease book)";
+    const repo = /^[\w./@+-]+$/.test(was.repo) ? was.repo : "'" + was.repo.replace(/'/g, "'\\''") + "'";
+    return "Your lease on lane " + was.lane + " " + over + ". Take it again: `fab work claim " + was.lane + " --repo " + repo + "` (a bare --ttl counts seconds).\n";
+  } catch {
+    return ""; // A record that did not read adds no words; the refusal stands.
+  }
+}
+
+/** What may run before such a reset or clean: words that write no file and cannot change the shell. Anything else refuses. */
+const SAFE_BEFORE_OWN_RESET: readonly string[] = [
+  "cd", "pwd", "echo", "printf", "true", ":", "test", "[", "head", "tail", "cut", "wc", "grep", "ls", "cat", "date", "sleep",
+];
+const SAFE_GIT_BEFORE_OWN_RESET: readonly string[] = [
+  "fetch", "status", "rev-parse", "rev-list", "merge-base", "cat-file", "ls-remote", "log", "diff", "show", "describe", "ls-files", "clean",
+];
+/** A function, a coprocess or an alias anywhere in the text: any may answer for a word this rule reads as a program. */
+const REDEFINES = /(?:^|[\s;&|({])(?:function|coproc|alias|hash|trap|enable)\s|[\w.:[\]/+@-]\s*\(\s*\)/u;
+/** Parameter-expansion or arithmetic assignments (`${CDPATH=...}`, `${GIT_CONFIG_GLOBAL:=...}`) mutate shell variables
+ *  without appearing in `read.assigned`, `read.bound`, or `cmd.assigns`. */
+const PARAM_ASSIGN_OWN = /\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?:?=|\$\(\([^)]*=|\(\([^)]*=/u;
+/** The two variables that only take config away from git: what `git status` found empty stays empty for a reset. */
+const NO_GIT_CONFIG: { readonly [name: string]: string } = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+/** A `-c` that names an identity or a cache, never a tree. */
+const HARMLESS_CONFIG = /^(?:user\.(?:name|email)|gc\.auto|index\.threads|core\.preloadindex|rerere\.enabled)=/iu;
+const OWN_SYSTEM_WRAPPERS: readonly string[] = ["/usr/bin/env", "/bin/env", "/usr/bin/timeout", "/bin/timeout"];
+const HIDDEN_ASSIGN_BUILTINS: readonly string[] = ["declare", "typeset", "readonly", "local"];
+
+/** Whether `text` hides a variable mutation (`${VAR=...}`, quote-split `export`), an `env` flag (`env -i`, `env -u HOME`),
+ *  or a path-qualified wrapper (`./env`, `./timeout`) that `shellread` drops or unwraps. */
+function hasHiddenResetMutation(text: string): boolean {
+  if (PARAM_ASSIGN_OWN.test(text)) return true;
+  for (const seg of text.split(/[;\n&|(){}]+/u)) {
+    const toks = seg.trim().split(/\s+/u).filter((t) => t.length > 0);
+    let i = 0;
+    while (i < toks.length) {
+      const tok = toks[i];
+      if (tok === "!" || tok === "time") { i += 1; continue; }
+      if (/^\d*[<>]+$/u.test(tok)) { i += 2; continue; }
+      if (/^\d*[<>]/u.test(tok)) { i += 1; continue; }
+      const plain = tok.replace(/['"\\]/g, "");
+      if (plain === "timeout" || plain === "/usr/bin/timeout" || plain === "/bin/timeout") {
+        if (tok.includes("$'")) return true;
+        i += 1;
+        while (i < toks.length && toks[i].startsWith("-")) {
+          const opt = toks[i];
+          i += (opt === "-k" || opt === "--kill-after" || opt === "-s" || opt === "--signal") ? 2 : 1;
+        }
+        i += 1; // duration
+        continue;
+      }
+      break;
+    }
+    if (i >= toks.length) continue;
+    const raw = toks[i];
+    if (raw.includes("$'")) return true;
+    const plain = raw.replace(/['"\\]/g, "");
+    if (HIDDEN_ASSIGN_BUILTINS.includes(plain)) return true;
+    if ((plain.endsWith("/env") || plain.endsWith("/timeout")) && !OWN_SYSTEM_WRAPPERS.includes(plain)) return true;
+    if (plain === "export") {
+      if (raw !== "export" || i + 1 >= toks.length) return true;
+      for (let k = i + 1; k < toks.length; k += 1) {
+        const arg = toks[k];
+        if (arg.includes("$")) return true;
+        const clean = arg.replace(/['"]/g, "");
+        if (!Object.entries(NO_GIT_CONFIG).some(([name, val]) => clean === name + "=" + val)) return true;
+      }
+    }
+    if (plain === "env" || plain === "/usr/bin/env" || plain === "/bin/env") {
+      for (let k = i + 1; k < toks.length; k += 1) {
+        const next = toks[k];
+        if (next.includes("$'")) return true;
+        const arg = next.replace(/['"\\]/g, "");
+        if (arg.startsWith("-")) return true;
+        if (!arg.includes("=")) break;
+      }
+    }
+  }
+  return false;
+}
+
+/** Locate the git subcommand word and whether a pre-verb flag overrides git's config or tree (`-c`, `--config-env`). */
+function gitSubcommand(cmd: ShellCommand): { readonly verb: string | null; readonly overridesTree: boolean } {
+  let i = 0;
+  const args = cmd.args;
+  while (i < args.length) {
+    const w = args[i];
+    if (w.dynamic) return { verb: null, overridesTree: true };
+    const t = w.text;
+    if (t === "-C") {
+      if (i + 1 >= args.length || args[i + 1].dynamic) return { verb: null, overridesTree: true };
+      i += 2;
+    } else if (t === "-c" && i + 1 < args.length && !args[i + 1].dynamic && HARMLESS_CONFIG.test(args[i + 1].text)) {
+      i += 2;
+    } else if (t.startsWith("-C")) {
+      i += 1;
+    } else if (
+      t === "-c" || t.startsWith("-c") || t === "--config-env" || t.startsWith("--config-env=") ||
+      t === "--git-dir" || t.startsWith("--git-dir=") || t === "--work-tree" || t.startsWith("--work-tree=") ||
+      t === "--bare" || t.startsWith("--bare=") || t === "--namespace" || t.startsWith("--namespace=") ||
+      t === "--super-prefix" || t.startsWith("--super-prefix=") ||
+      t === "--exec-path" || t.startsWith("--exec-path=") ||
+      t === "--attr-source" || t.startsWith("--attr-source=")
+    ) {
+      return { verb: null, overridesTree: true };
+    } else if (t.startsWith("-")) {
+      i += 1;
+    } else {
+      return { verb: t, overridesTree: false };
+    }
+  }
+  return { verb: null, overridesTree: false };
+}
+
+/** Whether commands preceding destructive git calls in `read` cannot switch branches, change cwd opaquely, or dirty the tree. */
+function cleanPrefixForOwnLane(read: ShellRead): boolean {
+  // A loop runs what follows a reset before it again.
+  if (read.cwd_unsettled || read.unread !== null || read.loops > 0 || read.loop_bodies.length > 0) return false;
+  if (read.assigned.some((w) => w.dynamic) || Object.entries(read.bound).some(([k, v]) => NO_GIT_CONFIG[k] !== v)) return false;
+  let lastDestructive = -1;
+  for (let i = 0; i < read.commands.length; i += 1) {
+    const cmd = read.commands[i];
+    if (cmd.program === "git") {
+      const sub = gitSubcommand(cmd);
+      if (sub.overridesTree) return false;
+      if (sub.verb === "reset" || sub.verb === "clean") {
+        if (cmd.origin !== "top" || cmd.cwd_unsettled || cmd.words[0]?.text !== "git") return false;
+        if (cmd.wrapped.some((w: string) => w !== "env" && w !== "timeout")) return false;
+        lastDestructive = i;
+      }
+    }
+  }
+  if (lastDestructive < 0) return false;
+  for (let i = 0; i < lastDestructive; i += 1) {
+    const cmd = read.commands[i];
+    if (cmd.origin !== "top" || cmd.cwd_unsettled) return false;
+    if (cmd.redirects.some(([op, to]) => WRITE_OPS.includes(op) && (to.dynamic || to.text !== "/dev/null"))) return false;
+    if (cmd.wrapped.some((w: string) => w !== "env" && w !== "timeout")) return false;
+    if (cmd.program !== "" && cmd.words[0]?.text !== cmd.program) return false;
+    if (cmd.program === "export" && cmd.args.every((w) => !w.dynamic && Object.entries(NO_GIT_CONFIG).some(([k, v]) => w.text === k + "=" + v))) continue;
+    if (cmd.program === "set" && cmd.args.every((w) => !w.dynamic && /^(?:-[eux]+o?|pipefail)$/.test(w.text))) continue;
+    if (cmd.program === "printf" && cmd.args.some((w) => w.dynamic || w.text.startsWith("-"))) return false;
+    if (SAFE_BEFORE_OWN_RESET.includes(cmd.program)) continue;
+    if (cmd.program === "git") {
+      const sub = gitSubcommand(cmd);
+      if (sub.overridesTree || sub.verb === null) return false;
+      if (cmd.args.some((w: ShellReadWord) => w.dynamic || w.text.startsWith("--out") || w.text.startsWith("--upload") ||
+        w.text.startsWith("--exec") || w.text === "--ext-diff" || w.text === "--filters" || w.text === "--textconv" ||
+        /ext::/i.test(w.text))) return false;
+      if (sub.verb === "remote") {
+        const idx = cmd.args.findIndex((w: ShellReadWord) => !w.dynamic && w.text === "remote");
+        const rest = idx >= 0 ? cmd.args.slice(idx + 1).map((w: ShellReadWord) => w.text) : [];
+        const action = rest.find((t: string) => !t.startsWith("-"));
+        if (action !== undefined && action !== "show" && action !== "get-url") return false;
+        continue;
+      }
+      if (SAFE_GIT_BEFORE_OWN_RESET.includes(sub.verb)) continue;
+      if (sub.verb === "reset") {
+        const idx = cmd.args.findIndex((w) => !w.dynamic && w.text === "reset");
+        if (idx >= 0 && resetIsHard(cmd.args.slice(idx + 1).map((w) => w.text))) continue;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+/* * Whether a hard reset or a forced clean has nothing to lose: it runs in a linked worktree whose lane this seat holds the
+ * live lease of, and `git status` there is empty. Every other place refuses as before: a primary checkout, another seat's
+ * lane or one nobody holds, a dirty tree, a tree git did not read in time, a `clean -x` (ignored files are in no commit and
+ * in no status), and a git told of another directory. The guard was made for uncommitted work wiped by a reset; the lease and
+ * the empty status are the two facts that say there is none. */
+function discardsNothing(host: Host, facts: Facts, read: ShellRead, call: GitCall, said: readonly string[]): boolean {
+  try {
+    return ownCleanLane(host, facts, read, call, said);
+  } catch {
+    return false; // A read that failed proves nothing clean: the refusal stands.
+  }
+}
+
+function ownCleanLane(host: Host, facts: Facts, read: ShellRead, call: GitCall, said: readonly string[]): boolean {
+  const at = call.at;
+  if (at === null || !at.startsWith("/") || call.rest.some((w) => w.dynamic && /[;&|\n]/.test(w.text))) return false;
+  const cmdText = facts.command ?? "";
+  if (/--git-dir|--work-tree|--config-env|--namespace|--super-prefix|--exec-path|core\.worktree|core\.bare|\bGIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE)\b/i.test(cmdText)) return false;
+  if (REDEFINES.test(cmdText) || hasHiddenResetMutation(cmdText) || !cleanPrefixForOwnLane(read)) return false;
+  for (const cmd of read.commands) {
+    if (Object.entries(cmd.assigns).some(([k, w]) => w.dynamic || NO_GIT_CONFIG[k] !== w.text)) return false;
+  }
+  // A user's ignore list hides files from the status read here; a clean told to skip that list removes them.
+  if (call.verb === "clean" && /GIT_CONFIG_/.test(facts.command ?? "")) return false;
+  if (call.verb === "clean" && said.some((t) => /^-[A-Za-z]*[xX]/.test(t))) return false;
+  const tree = host.fact("git.worktree", at);
+  if (!tree.linked || tree.branch === null) return false;
+  const gitdir = host.fact("git.head", at).gitdir;
+  const seat = host.fact("seat.chat_name");
+  if (gitdir === null || typeof seat !== "string" || seat === "") return false;
+  const common = rstripSlash(host.fact("git.common_dir", gitdir));
+  if (basename(common) !== ".git") return false;
+  const claims = host.fact("claims.state");
+  if (claims.state === null) return false;
+  const repo = basename(dirname(common));
+  const branch = tree.branch.replace(/^refs\/heads\//, "").replace(/^lane\//, "");
+  if (branch === "main" || branch === "master") return false;
+  const lease = claims.state["worktree:" + repo + ":" + branch];
+  if (lease === null || lease === undefined || typeof lease !== "object" || Array.isArray(lease)) return false;
+  const row = lease as { readonly [key: string]: Json };
+  if (typeof row.holder !== "string" || row.holder.toLowerCase() !== seat.toLowerCase()) return false;
+  if (typeof row.exp_mono !== "number" || row.exp_mono <= claims.now_mono) return false;
+  return host.fact("git.clean_ff", { top: at, remote: "", branch: "" }).clean === true;
 }
 
 const NO_CWD_REASON =
@@ -1685,15 +2024,48 @@ function programTextWrites(text: string): readonly (readonly [string, boolean])[
   return out;
 }
 
-/** `file_write.shell_write(call)`: the destructive git verbs, then every path each command writes, judged in order. */
-function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0): Verdict | null {
-  const git = depth === 0 ? destructiveGit(host) : null;
+/** Every folder a command may run in, the caller's last. `cwds` names them; where it cannot (a cd to an expansion, in a
+ *  loop, in a function) the last cd spelled and the caller's own are judged. */
+function foldersOf(c: ShellCommand, callCwd: string | null): readonly (string | null)[] {
+  if (c.cwds && c.cwds.length > 0) return c.cwds;
+  // A command a script body spawns carries the one folder its owner settled.
+  if (!c.cwds && c.cwd && !c.cwd_unsettled) return [c.cwd];
+  return c.cwd && c.cwd !== callCwd ? [c.cwd, callCwd] : [callCwd];
+}
+
+/** A path a command writes when it runs in `cwd`. */
+type Written = { readonly path: string; readonly command: ShellCommand; readonly cwd: string | null };
+
+/** `editsHome` for a shell call, in every folder a command may run in. A cd whose folder exists is taken to have run:
+ *  `cd ROOM` on a line of its own, then an edit, is work in the room, though the reader also names the home. */
+function shellEditsHome(host: Host, written: readonly Written[]): Verdict | null {
+  const all = written.length > 0 ? editsHome(host, written.map((w) => w.path)) : null;
+  if (all === null) return null;
+  const real = written.filter(({ command, cwd }) => {
+    if (!command.cwds || command.cwds.length < 2) return true;
+    const cds = command.cwd_reached ?? [];
+    if (cds.length === 0 || cds[0] === cwd || !command.cwds.includes(cds[0])) return true;
+    return !cds.every((dir: string) => {
+      const st = host.fact("path.stat", { path: dir, follow: true });
+      return st.exists && st.kind === "dir";
+    });
+  });
+  if (real.length === written.length) return all;
+  return real.length > 0 ? editsHome(host, real.map((w) => w.path)) : null;
+}
+
+/** `file_write.shell_write(call)`: the destructive git verbs, then every path each command writes, judged in order.
+ *  `script` takes what a script's own commands write, for the command that runs the script to answer for. */
+function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script: string[] | null = null): Verdict | null {
+  const notes: string[] = [];
+  const git = depth === 0 ? destructiveGit(host, facts, read, notes) : null;
   if (git) return git;
   const nodes: [string, string][] = [];
   const hub: string[] = [];
   const unsettled: Unsettled[] = [];
-  for (const command of read.commands) {
-    const cwd = command.cwd ? command.cwd : facts.cwd;
+  const written: Written[] = [];
+  const runs = read.commands.flatMap((command) => foldersOf(command, facts.cwd).map((cwd) => ({ command, cwd })));
+  for (const { command, cwd } of runs) {
     const args = command.args.filter((w) => !w.text.startsWith("-")).map((w) => w.text);
     let node: string | null = null;
     if (command.origin === "remote" && command.host) {
@@ -1780,8 +2152,10 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0): Verdi
         }
       }
       if (spawned.length > 0) {
-        const subVerdict = shellWrite(facts, host, { commands: spawned, scripts: [] } as unknown as ShellRead, depth + 1);
+        const inner: string[] = [];
+        const subVerdict = shellWrite(facts, host, { commands: spawned, scripts: [] } as unknown as ShellRead, depth + 1, inner);
         if (subVerdict !== null && subVerdict.kind === "refuse") return subVerdict;
+        for (const path of inner) written.push({ path, command, cwd });
       }
     }
     const append = command.redirects.some(([op]) => op === ">>");
@@ -1830,6 +2204,7 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0): Verdi
         // dump or an instruction file. Reading both for an ordinary tree was the rest of the 50 ms wall.
         const at = cwdOf(host, cwd);
         const resolved = realpath(host, join(at, path));
+        if (here) written.push({ path: resolved, command, cwd });
         const scope = repositoryRoot(host, at) ?? realpath(host, at);
         const root = repositoryRoot(host, dirname(resolved)) ?? scope;
         const stagingLeaf = casefold(relpath(resolved, root)).split("/")[0] === "staging";
@@ -1852,6 +2227,7 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0): Verdi
       }
       if (program === "rm") {
         const resolved = realpath(host, join(cwd ? cwd : "/", path));
+        if (here) written.push({ path: resolved, command, cwd });
         const home = host.fact("env", "HOME");
         const roots = ["/", realpath(host, home ? home : "/"), realpath(host, facts.cwd ? facts.cwd : "/")];
         if (roots.includes(resolved) || basename(resolved) === ".git" || systemRoot(host, path, cwd)) {
@@ -1860,7 +2236,10 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0): Verdi
       }
     }
   }
-  const said: string[] = [];
+  if (script !== null) script.push(...written.map((w) => w.path));
+  const home = script === null ? shellEditsHome(host, written) : null;
+  if (home !== null) return home;
+  const said: string[] = [...notes];
   if (nodes.length > 0) {
     const progs = Array.from(new Set(nodes.map(([, p]) => p))).sort().join(", ");
     const names = Array.from(new Set(nodes.map(([n]) => n))).sort().join(", ");
@@ -1890,8 +2269,10 @@ function judgeShell(facts: Facts, host: Host): Verdict {
     const targets: { readonly text: string; readonly dynamic: boolean }[] = [];
     for (const [op, word] of command.redirects) if (WRITE_OPS.includes(op)) targets.push(word);
     if (command.program === "tee") for (const word of command.args) if (!word.text.startsWith("-")) targets.push(word);
-    for (const word of targets) {
-      const [path, unsure] = shellTarget(word, command.cwd);
+    // A name whose folder cannot be said is judged by itself (`unsure`), beside the last cd the text spells.
+    const known = command.cwds && command.cwds.length > 0 ? command.cwds : [command.cwd, null];
+    for (const [word, cwd] of targets.flatMap((w) => known.map((d) => [w, d] as const))) {
+      const [path, unsure] = shellTarget(word, cwd);
       if (path === null) {
         const why = unsure === null ? null : postureName(unsure, tool);
         if (why !== null) return { kind: "refuse", reason: why, name: "owner-posture" };
@@ -1953,6 +2334,10 @@ function judgeFile(facts: Facts, host: Host): Verdict {
   if (said !== null) return { kind: "refuse", reason: said, name: "owner-posture" };
   const top = sharedTop(host, path, base);
   if (top !== null) return admitShared(host, top, path);
+  const home = editsHome(host, [absolute]);
+  if (home !== null) return home;
+  const behind = laneBehind(host, absolute);
+  if (behind !== null) return { kind: "note", text: (system ? hubNote([tool]) + " " : "") + behind.text, effects: [behind.effect] };
   return system ? { kind: "note", text: hubNote([tool]) } : ABSTAIN;
 }
 

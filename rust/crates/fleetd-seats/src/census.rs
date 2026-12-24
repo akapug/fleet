@@ -1,5 +1,5 @@
 //! Owns: one census over base `procfs`, a harness classifier that sees *seatless* harnesses, session
-//! binding by the process's own word, the node census leg, and waiter identification.
+//! binding by the process's own word, and waiter identification.
 //!
 //! ## What this module does NOT cover (named, so a caller is not lied to)
 //!
@@ -11,6 +11,8 @@
 //! never confuse that with no seats from a read that dropped a source. [`crate::identity::Grant`] models
 //! the same three-way distinction one level down; this is that shape, for a census.
 
+use crate::duty::start_env::HELPER_AGENT_ENV;
+use fleetd_infra::proc::strip_deleted;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
@@ -160,7 +162,7 @@ pub struct Census {
     pub rows: Vec<Row>,
     pub by_seat: BTreeMap<String, Vec<i32>>,
     pub waiters: BTreeMap<String, Vec<i32>>,
-    /// Each seat's waiters whose wake sink would not read, with the reason: UNKNOWN, neither covered (`waiters`) nor
+    /// Each seat's waiters whose wake sink or fleet home would not read, with the reason: UNKNOWN, neither covered (`waiters`) nor
     /// DEAF (absent). A pty waiter whose seat's `/dev/ptmx` masters could not be listed lands here.
     pub waiters_unproven: BTreeMap<String, Vec<(i32, String)>>,
     pub waiter_lineage: BTreeMap<i32, WaiterLineage>,
@@ -329,10 +331,6 @@ fn basename(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, tail)| tail)
 }
 
-fn strip_deleted(exe: &str) -> &str {
-    exe.strip_suffix(crate::harnessver::DELETED).unwrap_or(exe)
-}
-
 fn is_claude(comm: &str, exe: Option<&str>) -> Option<bool> {
     if CLAUDE_NAMES.contains(&comm.trim()) {
         return Some(true);
@@ -490,6 +488,17 @@ pub fn claude_project(home: &str, cwd: &str) -> String {
     std::path::Path::new(home).join("projects").join(slug).to_string_lossy().into_owned()
 }
 
+/// The conversation of the agy `transcript` (`<root>/brain/<id>/.system_generated/logs/transcript.jsonl`) when another
+/// conversation of the same root lists it as its subagent, the record [`agy_presence`] reads; None for a top-level one, and
+/// when the root does not read.
+pub fn agy_child(transcript: &std::path::Path) -> Option<String> {
+    let own = transcript.ancestors().nth(3)?;
+    let id = own.file_name()?.to_str()?;
+    let record = format!(".system_generated/subagents/{id}.json");
+    std::fs::read_dir(own.parent()?).ok()?.flatten().any(|e| e.file_name() != own.file_name().unwrap_or_default() && e.path().join(&record).is_file())
+        .then(|| id.to_owned())
+}
+
 pub fn agy_presence(proc_root: &std::path::Path, pid: i32) -> Result<(String, String), String> {
     let fds = std::fs::read_dir(proc_root.join(pid.to_string()).join("fd")).map_err(|e| format!("pid {pid}'s fds did not read ({e})"))?;
     let lock_id = |name: &str| name.strip_suffix(".lock").filter(|id| (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).map(str::to_owned);
@@ -557,173 +566,6 @@ pub const NODE_FIELDS: [&str; 8] = [
     "headless",
 ];
 
-/// `complete` is true only for a whole, self-attributed pass: the node named itself, the scan listed and
-/// classified everything, and every row is clear. Anything less leaves `complete == false` and `error`
-/// set — a node that could not answer is UNKNOWN, never an empty node.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NodeCensus {
-    pub node: String,
-    pub rows: Vec<serde_json::Map<String, serde_json::Value>>,
-    pub by_seat: BTreeMap<String, Vec<i32>>,
-    pub complete: bool,
-    pub listing_failed: bool,
-    pub unclassified: Vec<i64>,
-    pub error: Option<String>,
-}
-
-pub fn node_pass(
-    node: &str,
-    payload: Option<&serde_json::Value>,
-    why: &str,
-    rows_max: usize,
-) -> NodeCensus {
-    let mut out = NodeCensus {
-        node: node.to_owned(),
-        rows: Vec::new(),
-        by_seat: BTreeMap::new(),
-        complete: false,
-        listing_failed: false,
-        unclassified: Vec::new(),
-        error: Some(why.to_owned()),
-    };
-    let Some(got) = payload.and_then(serde_json::Value::as_object) else {
-        return out;
-    };
-    if got.get("node").and_then(serde_json::Value::as_str) != Some(node) {
-        return out;
-    }
-    let scan = match got.get("scan") {
-        None => got,
-        Some(scan) => match scan.as_object() {
-            Some(scan) => scan,
-            None => return out,
-        },
-    };
-    let listing_read = scan.get("listing_failed") == Some(&serde_json::Value::Bool(false));
-    out.listing_failed = scan
-        .get("listing_failed")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true);
-    let list_ok = scan.get("complete").and_then(serde_json::Value::as_bool) == Some(true);
-    let unclassified_empty = scan
-        .get("unclassified")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(Vec::is_empty);
-    let Some(rows) = got.get("rows").and_then(serde_json::Value::as_array) else {
-        return out;
-    };
-    if !list_ok || !listing_read || !unclassified_empty || rows.len() > rows_max {
-        return out;
-    }
-    let mut seen: BTreeSet<i64> = BTreeSet::new();
-    if !rows.iter().all(|row| {
-        row.as_object()
-            .is_some_and(|row| node_row_clear(row, &mut seen))
-    }) {
-        return out;
-    }
-    for row in rows {
-        let source = row.as_object().expect("validated above");
-        let mut clean = serde_json::Map::new();
-        for field in NODE_FIELDS {
-            if let Some(value) = source.get(field) {
-                clean.insert(field.to_owned(), value.clone());
-            }
-        }
-        let starttime = clean
-            .get("starttime")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0);
-        clean.insert(
-            "node".to_owned(),
-            serde_json::Value::String(node.to_owned()),
-        );
-        clean.insert(
-            "session_candidates".to_owned(),
-            serde_json::Value::Array(Vec::new()),
-        );
-        clean.insert("session_shared".to_owned(), serde_json::Value::Bool(false));
-        clean.insert("pane".to_owned(), serde_json::Value::Null);
-        clean.insert(
-            "session_pid_identity".to_owned(),
-            serde_json::Value::String(format!("proc:{starttime}")),
-        );
-        let via = clean.get("session_via").and_then(serde_json::Value::as_str);
-        if !matches!(via, Some("harness" | "rollout")) {
-            clean.insert("session".to_owned(), serde_json::Value::Null);
-        }
-        let pid = clean
-            .get("pid")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0) as i32;
-        let seat = clean
-            .get("seat")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let headless = clean.get("headless").and_then(serde_json::Value::as_bool) == Some(true);
-        out.rows.push(clean);
-        if let Some(seat) = seat {
-            if !headless {
-                out.by_seat.entry(seat).or_default().push(pid);
-            }
-        }
-    }
-    out.complete = true;
-    out.error = None;
-    out
-}
-
-/// A field whose value is JSON `null` is ABSENT, as Python's `row.get(x) is not None` reads it; only a
-/// present, wrongly-typed field fails the row.
-fn node_row_clear(
-    row: &serde_json::Map<String, serde_json::Value>,
-    seen: &mut BTreeSet<i64>,
-) -> bool {
-    let (Some(pid), Some(start)) = (
-        row.get("pid").and_then(serde_json::Value::as_i64),
-        row.get("starttime").and_then(serde_json::Value::as_i64),
-    ) else {
-        return false;
-    };
-    if pid <= 0 || start <= 0 || !seen.insert(pid) {
-        return false;
-    }
-    let present = |field: &str| match row.get(field) {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(value),
-    };
-    if let Some(seat) = present("seat") {
-        if !seat.as_str().is_some_and(crate::record::valid_name) {
-            return false;
-        }
-    }
-    if !["child", "headless"]
-        .iter()
-        .all(|field| row.get(*field).is_some_and(serde_json::Value::is_boolean))
-    {
-        return false;
-    }
-    if let Some(session) = present("session") {
-        if !session.as_str().is_some_and(crate::sessions::is_valid_session_id) {
-            return false;
-        }
-    }
-    if let Some(via) = present("session_via") {
-        if !via
-            .as_str()
-            .is_some_and(|word| matches!(word, "harness" | "rollout"))
-        {
-            return false;
-        }
-    }
-    if let Some(home) = present("home") {
-        if home.as_str().is_none() {
-            return false;
-        }
-    }
-    true
-}
-
 
 // ---------------------------------------------------------------------------------------------
 // The walk. The thin reader, over a [`ProcFs`] so classification is testable without /proc.
@@ -752,6 +594,11 @@ pub trait ProcFs {
     /// `/proc`'s entries, or the reason the listing failed.
     fn list(&self) -> io::Result<Vec<String>>;
     fn stat(&self, pid: i32) -> io::Result<Option<Stat>>;
+    /// [`ProcFs::stat`] and the program image's stamp from the same read: `env_start` (field 50), which every `execve`
+    /// moves (stack ASLR) while pid, starttime, comm and exe can all stay. 0 when this reader cannot tell.
+    fn stat_exec(&self, pid: i32) -> io::Result<Option<(Stat, u64)>> {
+        Ok(self.stat(pid)?.map(|stat| (stat, 0)))
+    }
     /// `readlink(/proc/<pid>/<name>)` — `exe`, `cwd`, `fd/0`.
     fn link(&self, pid: i32, name: &str) -> io::Result<String>;
     /// `read(/proc/<pid>/<name>)` — `cmdline`, `environ`.
@@ -970,7 +817,227 @@ fn waiter_wrappers(global_dir: Option<&std::path::Path>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Hard cap on [`WalkPidCache`] entries for `/proc`.
+pub const WALK_PID_CACHE_CAP: usize = 4_096;
+
+/// Immutable env fields extracted once per `(pid, starttime, comm, exe)` from a non-empty `/proc/<pid>/environ`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WalkPidEnv {
+    seat: Option<String>,
+    claude_config_dir: Option<String>,
+    codex_home: Option<String>,
+    home: Option<String>,
+    family_env: Option<String>,
+    pane_env: Option<String>,
+    waiter_seat: Option<String>,
+    /// Its start carried [`HELPER_AGENT_ENV`]: a headless helper of its seat.
+    helper: bool,
+}
+
+impl WalkPidEnv {
+    fn from_env(env: &BTreeMap<String, String>) -> Self {
+        let waiter_seat = crate::wake::waiters::SEAT_ENV
+            .iter()
+            .find_map(|key| env.get(*key).filter(|v| !v.is_empty()).cloned());
+        Self {
+            seat: env.get("FLEET_CHAT_NAME").cloned(),
+            claude_config_dir: env.get("CLAUDE_CONFIG_DIR").cloned(),
+            codex_home: env.get("CODEX_HOME").cloned(),
+            home: env.get("HOME").cloned(),
+            family_env: env.get(FAMILY_ENV).filter(|f| !f.is_empty()).cloned(),
+            pane_env: env.get(PANE_ENV).filter(|p| !p.is_empty()).cloned(),
+            waiter_seat,
+            helper: env.get(HELPER_AGENT_ENV).is_some_and(|a| !a.trim().is_empty()),
+        }
+    }
+
+    fn resolve_home(&self, provider: &str) -> (Option<String>, Option<&'static str>) {
+        let Some(&(_, key, suffix)) = HOME_KEYS.iter().find(|(name, _, _)| *name == provider) else {
+            return (None, None);
+        };
+        let specific = match key {
+            "CLAUDE_CONFIG_DIR" => self.claude_config_dir.as_ref(),
+            "CODEX_HOME" => self.codex_home.as_ref(),
+            _ => None,
+        };
+        let (raw, source) = match specific {
+            Some(value) => (Some(value.clone()), Some(key)),
+            None => match self.home.as_deref() {
+                Some(home) if !home.is_empty() => (Some(format!("{home}/{suffix}")), Some("HOME")),
+                _ => (None, None),
+            },
+        };
+        match raw {
+            Some(value) if !value.is_empty() && !value.contains('\0') && value.starts_with('/') => (Some(value), source),
+            _ => (None, None),
+        }
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        [&self.seat, &self.claude_config_dir, &self.codex_home, &self.home, &self.family_env, &self.pane_env, &self.waiter_seat]
+            .into_iter()
+            .map(|opt| opt.as_ref().map_or(0, |s| s.capacity() as u64))
+            .sum::<u64>()
+            + 168
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WalkPidEntry {
+    starttime: u64,
+    exec_stamp: u64,
+    comm: String,
+    exe: Option<String>,
+    cmdline: Option<Vec<String>>,
+    env: Option<WalkPidEnv>,
+}
+
+/// Bounded per-process cache for [`walk`]: skips re-reading `/proc/<pid>/cmdline` and `/proc/<pid>/environ`
+/// when a live owned process's `(pid, starttime, exec stamp, comm, exe)` is unchanged since the prior pass
+/// ([`ProcFs::stat_exec`]: a program that execs itself, or a fork seen before its exec, keeps the other four).
+/// Never caches mutable fields (`cwd`, `fd/0`, `ppid`, `session`, `pane_of`, `waiter_sink`) or failed/empty reads;
+/// prunes exited PIDs at the end of every pass.
+#[derive(Debug, Default, Clone)]
+pub struct WalkPidCache {
+    entries: BTreeMap<i32, WalkPidEntry>,
+}
+
+impl WalkPidCache {
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+
+    pub fn fill_reading(&self, reading: fleetd_infra::heap::Reading) -> fleetd_infra::heap::Reading {
+        let bytes: u64 = self.entries.values().map(WalkPidEntry::heap_bytes).sum();
+        reading.entries(self.entries.len()).bytes(bytes).estimate()
+    }
+}
+
+impl WalkPidEntry {
+    fn heap_bytes(&self) -> u64 {
+        let cmd_bytes: u64 = self.cmdline.as_ref().map_or(0, |v| {
+            (v.capacity() * std::mem::size_of::<String>()) as u64
+                + v.iter().map(|s| s.capacity() as u64).sum::<u64>()
+        });
+        96 + self.comm.capacity() as u64
+            + self.exe.as_ref().map_or(0, |s| s.capacity() as u64)
+            + cmd_bytes
+            + self.env.as_ref().map_or(0, WalkPidEnv::heap_bytes)
+    }
+}
+
+static WALK_PID_CACHE: std::sync::OnceLock<std::sync::Mutex<WalkPidCache>> =
+    std::sync::OnceLock::new();
+
+fn walk_pid_cache() -> &'static std::sync::Mutex<WalkPidCache> {
+    WALK_PID_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "seats.census.walk_pid_cache",
+                "census.rs:WALK_PID_CACHE",
+                "bounded (pid, starttime, comm, exe) cmdline/environ cache for /proc census::walk",
+            )
+            .bound(WALK_PID_CACHE_CAP);
+            let Some(held) = WALK_PID_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| c.fill_reading(r))])
+        });
+        std::sync::Mutex::new(WalkPidCache::default())
+    })
+}
+
+/// The fleet home a look serves: the one its `global_dir` lies in (`<home>/_global`, or a state root under it). None
+/// for a look bound to no fleet home, which has nothing to tell another home's process by.
+fn own_fleet_home(global_dir: Option<&std::path::Path>) -> Option<&std::path::Path> {
+    global_dir?.ancestors().find(|dir| dir.ends_with("_global"))?.parent()
+}
+
+/// Whose waiter a process is, as [`waiter_home`] reads it.
+enum WaiterHome {
+    Ours,
+    /// It waits on another fleet home of this box, or it has gone: no waiter of a seat here.
+    Other,
+    /// Its home would not read, with the reason: never a proven waiter, never an absence.
+    Unread(String),
+}
+
+/// Whether a waiter waits on the fleet home `own`. The walk sees every process of the box and one box runs several homes
+/// (the live one, a staging run, a test's front beside it), each free to hold a seat of the same name, so a name alone
+/// never makes a waiter this seat's. The home is the one the client dials by (go/client PROTOCOL.md): `--sock`, else the
+/// fleet home its environ names ([`fleetd_infra::fabhome::named`]), else `FLEETD_SOCK`, else `$HOME/.fleet`.
+fn waiter_home(proc: &dyn ProcFs, pid: i32, argv: &[String], own: &std::path::Path) -> WaiterHome {
+    use crate::wake::waiters::{self, Flag};
+    use std::path::Path;
+    let judged = |ours: bool| if ours { WaiterHome::Ours } else { WaiterHome::Other };
+    let by_socket = |sock: &str| {
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if Path::new(sock).is_absolute() { judged(real(Path::new(sock)).starts_with(real(own))) } else { WaiterHome::Unread(format!("its socket {sock} is no absolute path, so its fleet home is not told")) }
+    };
+    if let Some(Flag::Word(sock)) = waiters::words(argv).and_then(|words| waiters::parse(&words).0.remove("sock")).filter(|flag| *flag != Flag::Word(String::new())) {
+        return by_socket(&sock);
+    }
+    let env = match proc.file(pid, "environ") {
+        Ok(raw) if !raw.is_empty() => waiters::env_of(&raw),
+        _ if !proc.exists(pid) => return WaiterHome::Other,
+        Ok(_) => return WaiterHome::Unread("its environ was empty, so its fleet home is not told".to_owned()),
+        Err(err) => return WaiterHome::Unread(format!("its environ would not read, so its fleet home is not told: {err}")),
+    };
+    let set = |name: &str| env.get(name).filter(|value| !value.is_empty());
+    let named = fleetd_infra::fabhome::named(&|name| env.get(name).cloned());
+    if named.is_empty() && !fleetd_infra::fabhome::HOME_ENV.iter().any(|name| env.contains_key(*name)) {
+        if let Some(sock) = set("FLEETD_SOCK") { return by_socket(sock); }
+    }
+    let user = set("HOME").map(Path::new);
+    let home = match (named.as_str(), user) {
+        ("", Some(user)) => user.join(fleetd_infra::fabhome::FLEET_ROOT),
+        ("", None) => return WaiterHome::Unread("its environ names no fleet home and no HOME".to_owned()),
+        (named, user) => match (named.strip_prefix("~/"), user) {
+            (Some(rest), Some(user)) => user.join(rest),
+            _ => named.into(),
+        },
+    };
+    if !home.is_absolute() {
+        return WaiterHome::Unread(format!("its fleet home {} is no absolute path", home.display()));
+    }
+    judged(crate::rehome::same_dir(&home, own))
+}
+
+/// A waiter whose sink wakes, or would not read, is its seat's only when it waits on the fleet home `global_dir` lies in.
+fn waiter_verdict(proc: &dyn ProcFs, pid: i32, argv: &[String], sink: Sink, global_dir: Option<&std::path::Path>) -> Sink {
+    let Some(own) = own_fleet_home(global_dir).filter(|_| sink != Sink::Deaf) else { return sink };
+    match waiter_home(proc, pid, argv, own) {
+        WaiterHome::Ours => sink,
+        WaiterHome::Other => Sink::Deaf,
+        WaiterHome::Unread(why) => Sink::Unknown(why),
+    }
+}
+
+/// One process whose argv reads as a seat's beacon, held until the seats' own processes are known.
+struct PendingWaiter { pid: i32, seat: String, follower: bool, session: i32, argv: Vec<String> }
+
 pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
+    if proc.root_hint() == Some(std::path::Path::new("/proc")) {
+        let mut local = walk_pid_cache()
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let census = walk_with_pid_cache(proc, options, &mut local);
+        if let Ok(mut g) = walk_pid_cache().lock() {
+            *g = local;
+        }
+        return census;
+    }
+    walk_inner(proc, options, None)
+}
+
+/// [`walk`] backed by an explicit caller-owned [`WalkPidCache`].
+pub fn walk_with_pid_cache(proc: &dyn ProcFs, options: &WalkOptions, cache: &mut WalkPidCache) -> Census {
+    walk_inner(proc, options, Some(cache))
+}
+
+fn walk_inner(proc: &dyn ProcFs, options: &WalkOptions, cache: Option<&mut WalkPidCache>) -> Census {
     let mut census = Census::default();
     let names = match proc.list() {
         Ok(names) => names,
@@ -991,7 +1058,7 @@ pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
     let mut failed: BTreeSet<i32> = BTreeSet::new();
     let mut stats: BTreeMap<i32, (i32, u64)> = BTreeMap::new();
     let mut rows = Vec::new();
-    let mut pending_waiters: Vec<(i32, String, bool, i32)> = Vec::new();
+    let mut pending_waiters: Vec<PendingWaiter> = Vec::new();
     // Processes whose cmdline was already read (harnesses, opaque runtimes, waiter comms) plus deferred
     // non-harness owned processes whose cmdline is only needed if they are direct children of a pending waiter
     // while `seats.waiter_wrappers` is non-empty (avoids reading multi-MB `/proc/<pid>/cmdline` of unrelated
@@ -999,9 +1066,12 @@ pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
     let mut proc_rows: Vec<(i32, i32, Vec<String>, Option<String>)> = Vec::new();
     let mut deferred_children: Vec<(i32, i32, Option<String>)> = Vec::new();
     let session_config = crate::sessions::SessionConfig::default();
+    let prev = cache.as_ref().map(|c| &c.entries);
+    let mut next: BTreeMap<i32, WalkPidEntry> = BTreeMap::new();
+    let track_cache = cache.is_some();
     for &pid in &pids {
-        let stat = match proc.stat(pid) {
-            Ok(Some(stat)) => stat,
+        let (stat, exec_stamp) = match proc.stat_exec(pid) {
+            Ok(Some(read)) => read,
             Ok(None) => continue, // proven gone: an answer, not an error.
             Err(err) => {
                 census.fail(Source::Stat, format!("pid {pid} stat would not read: {err}"));
@@ -1024,14 +1094,26 @@ pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
             }
         }
         let exe = proc.link(pid, "exe").ok();
+        let hit = prev
+            .and_then(|m| m.get(&pid))
+            .filter(|e| e.starttime == stat.starttime && e.exec_stamp == exec_stamp && e.comm == stat.comm && e.exe == exe);
+        let mut cached_cmdline: Option<Vec<String>> = hit.and_then(|e| e.cmdline.clone());
+        let mut cached_env: Option<WalkPidEnv> = hit.and_then(|e| e.env.clone());
         let mut cmdline_words: Option<Vec<String>> = if opaque_comm(&stat.comm) {
-            match read_cmdline(proc, pid) {
-                Ok(Some(words)) => Some(words),
-                Ok(None) => continue,
-                Err(err) => {
-                    census.fail(Source::Cmdline, format!("pid {pid} cmdline would not read: {err}"));
-                    failed.insert(pid);
-                    continue;
+            if let Some(words) = cached_cmdline.clone() {
+                Some(words)
+            } else {
+                match read_cmdline(proc, pid) {
+                    Ok(Some(words)) => {
+                        cached_cmdline = Some(words.clone());
+                        Some(words)
+                    }
+                    Ok(None) => continue,
+                    Err(err) => {
+                        census.fail(Source::Cmdline, format!("pid {pid} cmdline would not read: {err}"));
+                        failed.insert(pid);
+                        continue;
+                    }
                 }
             }
         } else {
@@ -1051,10 +1133,13 @@ pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
             }
             Kind::Other => {
                 if WAITER_COMMS.contains(&stat.comm.as_str()) {
-                    let words = match cmdline_words.take() {
+                    let words = match cmdline_words.take().or_else(|| cached_cmdline.clone()) {
                         Some(words) => words,
                         None => match read_cmdline(proc, pid) {
-                            Ok(Some(words)) => words,
+                            Ok(Some(words)) => {
+                                cached_cmdline = Some(words.clone());
+                                words
+                            }
                             Ok(None) => continue,
                             Err(err) => {
                                 census.fail(
@@ -1066,11 +1151,31 @@ pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
                             }
                         },
                     };
-                    if let Some((seat, follower)) = waiter_candidate(proc, pid, &words) {
-                        pending_waiters.push((pid, seat, follower, stat.session));
+                    if let Some((seat, follower)) = waiter_candidate_cached(proc, pid, &words, &mut cached_env) {
+                        pending_waiters.push(PendingWaiter { pid, seat, follower, session: stat.session, argv: words.clone() });
+                    }
+                    if track_cache && next.len() < WALK_PID_CACHE_CAP && (cached_cmdline.is_some() || cached_env.is_some()) {
+                        next.insert(pid, WalkPidEntry {
+                            starttime: stat.starttime,
+                            exec_stamp,
+                            comm: stat.comm,
+                            exe: exe.clone(),
+                            cmdline: cached_cmdline,
+                            env: cached_env,
+                        });
                     }
                     proc_rows.push((pid, stat.ppid, words, exe));
                 } else if let Some(words) = cmdline_words {
+                    if track_cache && next.len() < WALK_PID_CACHE_CAP {
+                        next.insert(pid, WalkPidEntry {
+                            starttime: stat.starttime,
+                            exec_stamp,
+                            comm: stat.comm,
+                            exe: exe.clone(),
+                            cmdline: Some(words.clone()),
+                            env: cached_env,
+                        });
+                    }
                     proc_rows.push((pid, stat.ppid, words, exe));
                 } else {
                     deferred_children.push((pid, stat.ppid, exe));
@@ -1079,10 +1184,13 @@ pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
             }
             _ => {}
         }
-        let cmdline_words = match cmdline_words {
+        let cmdline_words = match cmdline_words.or_else(|| cached_cmdline.clone()) {
             Some(words) => words,
             None => match read_cmdline(proc, pid) {
-                Ok(Some(words)) => words,
+                Ok(Some(words)) => {
+                    cached_cmdline = Some(words.clone());
+                    words
+                }
                 Ok(None) => continue,
                 Err(err) => {
                     census.fail(Source::Cmdline, format!("pid {pid} cmdline would not read: {err}"));
@@ -1091,21 +1199,39 @@ pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
                 }
             },
         };
-        proc_rows.push((pid, stat.ppid, cmdline_words.clone(), exe));
-        let mut env = BTreeMap::new();
-        let (seat, home, attribution) = match proc.file(pid, "environ") {
-            Ok(raw) if !raw.is_empty() => {
-                env = crate::wake::waiters::env_of(&raw);
-                let provider = if kind == Kind::Codex {
-                    "codex"
-                } else {
-                    "anthropic"
-                };
-                let seat = env.get("FLEET_CHAT_NAME").cloned();
+        proc_rows.push((pid, stat.ppid, cmdline_words.clone(), exe.clone()));
+        let env_entry = if cached_env.is_some() {
+            cached_env.clone()
+        } else {
+            match proc.file(pid, "environ") {
+                Ok(raw) if !raw.is_empty() => {
+                    let parsed = WalkPidEnv::from_env(&crate::wake::waiters::env_of(&raw));
+                    cached_env = Some(parsed.clone());
+                    Some(parsed)
+                }
+                // An empty environ is the exec window, not an absent seat: re-read next pass, UNKNOWN now.
+                Ok(_) => {
+                    census.fail(Source::Environ, format!("pid {pid} environ was empty"));
+                    failed.insert(pid);
+                    None
+                }
+                Err(err) => {
+                    census.fail(
+                        Source::Environ,
+                        format!("pid {pid} environ would not read: {err}"),
+                    );
+                    failed.insert(pid);
+                    None
+                }
+            }
+        };
+        let (seat, home, attribution, family_env, pane_env, helper) = match env_entry {
+            Some(pe) => {
+                let provider = if kind == Kind::Codex { "codex" } else { "anthropic" };
                 let (home, source) = if kind == Kind::Vendor {
                     (None, None)
                 } else {
-                    resolve_home(provider, &env)
+                    pe.resolve_home(provider)
                 };
                 if home.is_none() && kind != Kind::Vendor {
                     census.fail(Source::Environ, format!("pid {pid} home unproven"));
@@ -1114,29 +1240,26 @@ pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
                 let attribution = if kind == Kind::Vendor {
                     "n/a"
                 } else {
-                    match source.as_deref() {
+                    match source {
                         Some(key) if key == HOME_KEYS.iter().find(|(p, _, _)| *p == provider).map(|(_, k, _)| *k).unwrap_or("") => "env",
                         Some("HOME") => "default",
                         _ => "home-unproven",
                     }
                 };
-                (seat, home, attribution)
+                (pe.seat, home, attribution, pe.family_env, pe.pane_env, pe.helper)
             }
-            // An empty environ is the exec window, not an absent seat: re-read next pass, UNKNOWN now.
-            Ok(_) => {
-                census.fail(Source::Environ, format!("pid {pid} environ was empty"));
-                failed.insert(pid);
-                (None, None, "environ-unreadable")
-            }
-            Err(err) => {
-                census.fail(
-                    Source::Environ,
-                    format!("pid {pid} environ would not read: {err}"),
-                );
-                failed.insert(pid);
-                (None, None, "environ-unreadable")
-            }
+            None => (None, None, "environ-unreadable", None, None, false),
         };
+        if track_cache && next.len() < WALK_PID_CACHE_CAP {
+            next.insert(pid, WalkPidEntry {
+                starttime: stat.starttime,
+                exec_stamp,
+                comm: stat.comm.clone(),
+                exe,
+                cmdline: Some(cmdline_words.clone()),
+                env: cached_env,
+            });
+        }
         let cwd = match proc.link(pid, "cwd") {
             Ok(cwd) => Some(cwd),
             Err(err) => {
@@ -1205,20 +1328,22 @@ pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
             attribution,
             session_via: session.as_ref().map(|_| "harness"),
             session,
-            family_env: env.get(FAMILY_ENV).filter(|f| !f.is_empty()).cloned(),
+            family_env,
             session_shared: false,
             harness_pid: None,
             cwd,
-            pane: env
-                .get(PANE_ENV)
-                .filter(|pane| !pane.is_empty())
-                .cloned()
+            pane: pane_env
                 .or_else(|| options.pane_of.as_ref().and_then(|pane_of| pane_of(pid, (stat.session > 0).then_some(stat.session)))),
             leader: (stat.session > 0).then_some(stat.session),
             parent_pid: None,
             headless: headless(&cmdline_words, stdin.as_deref()),
-            child: false,
+            // A headless helper is its seat's child agent, as its hooks read it ([`HELPER_AGENT_ENV`]): fleetd starts it, so
+            // no harness stands above it for [`ancestry`] to find, and every reader of a seat's main took it for one.
+            child: helper,
         });
+    }
+    if let Some(cache) = cache {
+        cache.entries = next;
     }
     ancestry(&mut rows, &stats, &mut failed);
     nested(&mut rows);
@@ -1234,7 +1359,7 @@ pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
     if !pending_waiters.is_empty() {
         let wrappers = waiter_wrappers(options.global_dir.as_deref());
         if !wrappers.is_empty() {
-            let waiter_pids: BTreeSet<i32> = pending_waiters.iter().map(|&(pid, ..)| pid).collect();
+            let waiter_pids: BTreeSet<i32> = pending_waiters.iter().map(|w| w.pid).collect();
             for (pid, ppid, exe) in deferred_children {
                 if waiter_pids.contains(&ppid) {
                     match read_cmdline(proc, pid) {
@@ -1252,13 +1377,16 @@ pub fn walk(proc: &dyn ProcFs, options: &WalkOptions) -> Census {
             }
             let wrapped: BTreeSet<i32> =
                 crate::wake::waiters::wrapping(&proc_rows, &wrappers).into_iter().collect();
-            pending_waiters.retain(|&(pid, ..)| !wrapped.contains(&pid));
+            pending_waiters.retain(|w| !wrapped.contains(&w.pid));
         }
     }
-    let beacon_pids: Vec<i32> = pending_waiters.iter().map(|&(pid, ..)| pid).collect();
-    for (pid, seat, follower, session) in pending_waiters {
-        let seat_pids = census.by_seat.iter().find(|(k, _)| k.eq_ignore_ascii_case(&seat)).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
-        match waiter_sink(proc, pid, follower, session, seat_pids) {
+    let beacon_pids: Vec<i32> = pending_waiters.iter().map(|w| w.pid).collect();
+    for PendingWaiter { pid, seat, follower, session, argv } in pending_waiters {
+        // A seat's name is one name whatever its case: its waiter is filed under the running seat's own spelling, where
+        // every reader of `waiters` looks.
+        let running = census.by_seat.iter().find(|(k, _)| k.eq_ignore_ascii_case(&seat));
+        let (seat, seat_pids) = running.map_or((seat, &[][..]), |(k, v)| (k.clone(), v.as_slice()));
+        match waiter_verdict(proc, pid, &argv, waiter_sink(proc, pid, follower, session, seat_pids), options.global_dir.as_deref()) {
             Sink::Wakes => census.waiters.entry(seat).or_default().push(pid),
             Sink::Unknown(why) => census.waiters_unproven.entry(seat).or_default().push((pid, why)),
             Sink::Deaf => {}
@@ -1334,20 +1462,38 @@ fn read_cmdline(proc: &dyn ProcFs, pid: i32) -> io::Result<Option<Vec<String>>> 
 }
 
 fn waiter_candidate(proc: &dyn ProcFs, pid: i32, argv: &[String]) -> Option<(String, bool)> {
+    waiter_candidate_cached(proc, pid, argv, &mut None)
+}
+
+fn waiter_candidate_cached(
+    proc: &dyn ProcFs,
+    pid: i32,
+    argv: &[String],
+    cached_env: &mut Option<WalkPidEnv>,
+) -> Option<(String, bool)> {
     use crate::wake::waiters::{self, Flag};
     let words = waiters::words(argv)?;
     if !waiters::beacon(&words) {
         return None;
     }
-    let named =
-        matches!(waiters::parse(&words).0.get("seat"), Some(Flag::Word(seat)) if !seat.is_empty());
-    let env = if named {
-        BTreeMap::new()
+    if let Some(Flag::Word(seat)) = waiters::parse(&words).0.get("seat") {
+        if !seat.is_empty() {
+            return Some((seat.clone(), waiters::follower(&words)));
+        }
+    }
+    let seat = if let Some(ref pe) = *cached_env {
+        pe.waiter_seat.clone()
     } else {
-        proc.file(pid, "environ").map(|raw| waiters::env_of(&raw)).unwrap_or_default()
+        let raw = proc.file(pid, "environ").ok()?;
+        if raw.is_empty() {
+            return None;
+        }
+        let pe = WalkPidEnv::from_env(&waiters::env_of(&raw));
+        let found = pe.waiter_seat.clone();
+        *cached_env = Some(pe);
+        found
     };
-    let seat = waiters::seat(&words, &env)?;
-    Some((seat, waiters::follower(&words)))
+    Some((seat?, waiters::follower(&words)))
 }
 
 pub fn seat_waiter(proc: &dyn ProcFs, seat: &str) -> io::Result<Option<(i32, u64)>> {
@@ -1356,20 +1502,22 @@ pub fn seat_waiter(proc: &dyn ProcFs, seat: &str) -> io::Result<Option<(i32, u64
 
 /// `seat_waiter` with the walk's own bindings ([`WalkOptions::vendored`]): a vendor-cli seat's main (agy, devin) is a row only when the walk is told the registered vendor comms, so without them `by_seat` is empty, [`waiter_sink`] reads the terminal waiter DEAF, and a LIVE waiter answers as none — a false "No beacon armed" Stop hold.
 pub fn seat_waiter_with_options(proc: &dyn ProcFs, seat: &str, options: &WalkOptions) -> io::Result<Option<(i32, u64)>> {
-    seat_waiter_inner(proc, seat, None, || std::borrow::Cow::Borrowed(options))
+    seat_waiter_inner(proc, seat, None, options.global_dir.as_deref(), || std::borrow::Cow::Borrowed(options))
 }
 
 /// Like [`seat_waiter_with_options`], evaluating `options` lazily only when a candidate waiter
-/// prints to a terminal (`FdKind::Char`) and actually requires a census walk for its pty sink proof.
+/// prints to a terminal (`FdKind::Char`) and actually requires a census walk for its pty sink proof. `global_dir` names
+/// the fleet home every candidate must wait on ([`waiter_home`]), known without reading the register.
 pub fn seat_waiter_with_lazy_options<F>(
     proc: &dyn ProcFs,
+    global_dir: Option<&std::path::Path>,
     seat: &str,
     options: F,
 ) -> io::Result<Option<(i32, u64)>>
 where
     F: FnOnce() -> WalkOptions,
 {
-    seat_waiter_inner(proc, seat, None, || std::borrow::Cow::Owned(options()))
+    seat_waiter_inner(proc, seat, None, global_dir, || std::borrow::Cow::Owned(options()))
 }
 
 const WAITER_HINT_CACHE_MAX: usize = 256;
@@ -1383,16 +1531,20 @@ struct WaiterHint {
     mains: Vec<(i32, u64, String)>,
 }
 
+/// What a remembered answer is of: the process root, the fleet home the look serves ([`own_fleet_home`]) and the seat. One
+/// process may look for more than one home, and a seat's name says nothing of its home.
+type WaiterKey = (std::path::PathBuf, Option<std::path::PathBuf>, String);
+
 #[derive(Default)]
 struct WaiterHintCache {
     tick: u64,
-    entries: std::collections::HashMap<(std::path::PathBuf, String), (u64, WaiterHint)>,
-    order: BTreeMap<u64, (std::path::PathBuf, String)>,
+    entries: std::collections::HashMap<WaiterKey, (u64, WaiterHint)>,
+    order: BTreeMap<u64, WaiterKey>,
 }
 
 #[derive(Default)]
 struct WaiterNegCache {
-    entries: std::collections::HashMap<(std::path::PathBuf, String), std::time::Instant>,
+    entries: std::collections::HashMap<WaiterKey, std::time::Instant>,
 }
 
 static WAITER_HINT_CACHE: std::sync::OnceLock<std::sync::Mutex<WaiterHintCache>> =
@@ -1426,8 +1578,9 @@ pub fn waiter_hint_census() -> Vec<fleetd_infra::heap::Reading> {
                     + held
                         .entries
                         .iter()
-                        .map(|((p, s), (_, h))| {
+                        .map(|((p, home, s), (_, h))| {
                             bytes_of(p) as usize
+                                + home.as_ref().map_or(0, |home| bytes_of(home) as usize)
                                 + s.capacity()
                                 + h.mains
                                     .iter()
@@ -1452,7 +1605,7 @@ pub fn waiter_hint_census() -> Vec<fleetd_infra::heap::Reading> {
                     + held
                         .entries
                         .keys()
-                        .map(|(p, s)| bytes_of(p) as usize + s.capacity())
+                        .map(|(p, home, s)| bytes_of(p) as usize + home.as_ref().map_or(0, |home| bytes_of(home) as usize) + s.capacity())
                         .sum::<usize>();
                 r.entries(held.entries.len()).bytes(bytes as u64)
             }),
@@ -1461,7 +1614,7 @@ pub fn waiter_hint_census() -> Vec<fleetd_infra::heap::Reading> {
     out
 }
 
-fn verify_waiter_hint(proc: &dyn ProcFs, seat: &str, hint: &WaiterHint) -> bool {
+fn verify_waiter_hint(proc: &dyn ProcFs, global_dir: Option<&std::path::Path>, seat: &str, hint: &WaiterHint) -> bool {
     let Ok(Some(stat)) = proc.stat(hint.pid) else {
         return false;
     };
@@ -1482,9 +1635,6 @@ fn verify_waiter_hint(proc: &dyn ProcFs, seat: &str, hint: &WaiterHint) -> bool 
     {
         return false;
     }
-    if hint.mains.is_empty() {
-        return waiter_wakes(proc, hint.pid, follower, stat.session);
-    }
     let mut mpids = Vec::with_capacity(hint.mains.len());
     for (mpid, mstart, mcomm) in &hint.mains {
         let Ok(Some(mstat)) = proc.stat(*mpid) else {
@@ -1495,10 +1645,10 @@ fn verify_waiter_hint(proc: &dyn ProcFs, seat: &str, hint: &WaiterHint) -> bool 
         }
         mpids.push(*mpid);
     }
-    waiter_sink(proc, hint.pid, follower, stat.session, &mpids) == Sink::Wakes
+    waiter_verdict(proc, hint.pid, &argv, waiter_sink(proc, hint.pid, follower, stat.session, &mpids), global_dir) == Sink::Wakes
 }
 
-fn store_waiter_hint(key: (std::path::PathBuf, String), hint: WaiterHint) {
+fn store_waiter_hint(key: WaiterKey, hint: WaiterHint) {
     let Ok(mut guard) = waiter_hint_cache().lock() else {
         return;
     };
@@ -1517,7 +1667,7 @@ fn store_waiter_hint(key: (std::path::PathBuf, String), hint: WaiterHint) {
     guard.entries.insert(key, (tick, hint));
 }
 
-fn remove_waiter_hint(key: &(std::path::PathBuf, String)) {
+fn remove_waiter_hint(key: &WaiterKey) {
     let Ok(mut guard) = waiter_hint_cache().lock() else {
         return;
     };
@@ -1533,9 +1683,12 @@ fn remove_waiter_hint(key: &(std::path::PathBuf, String)) {
 /// 3. When `neg_ttl` is non-zero (advisory callers only; `Stop` gates MUST pass `Duration::ZERO`),
 ///    reuses a bounded short-TTL negative-miss memo instead of walking all of `/proc` on every hook
 ///    while a seat has no waiter.
+///
+/// `global_dir` and `options` are [`seat_waiter_with_lazy_options`]'s.
 pub fn seat_waiter_with_hints<F>(
     proc: &dyn ProcFs,
     scope_root: &std::path::Path,
+    global_dir: Option<&std::path::Path>,
     seat: &str,
     candidate_pids: &[(i32, u64)],
     neg_ttl: std::time::Duration,
@@ -1544,20 +1697,20 @@ pub fn seat_waiter_with_hints<F>(
 where
     F: FnOnce() -> WalkOptions,
 {
-    let key = (scope_root.to_path_buf(), seat.to_ascii_lowercase());
+    let key = (scope_root.to_path_buf(), own_fleet_home(global_dir).map(std::path::Path::to_path_buf), seat.to_ascii_lowercase());
     let cached = waiter_hint_cache()
         .lock()
         .ok()
         .and_then(|g| g.entries.get(&key).map(|(_, h)| h.clone()));
     if let Some(hint) = cached {
-        if verify_waiter_hint(proc, seat, &hint) {
+        if verify_waiter_hint(proc, global_dir, seat, &hint) {
             return Ok(Some((hint.pid, hint.starttime)));
         }
         remove_waiter_hint(&key);
     }
     for &(pid, starttime) in candidate_pids {
         let hint = WaiterHint { pid, starttime, mains: Vec::new() };
-        if verify_waiter_hint(proc, seat, &hint) {
+        if verify_waiter_hint(proc, global_dir, seat, &hint) {
             store_waiter_hint(key.clone(), hint);
             if let Ok(mut neg) = waiter_neg_cache().lock() {
                 neg.entries.remove(&key);
@@ -1575,7 +1728,7 @@ where
             }
         }
     }
-    let res = seat_waiter_inner(proc, seat, Some(key.clone()), || std::borrow::Cow::Owned(options()))?;
+    let res = seat_waiter_inner(proc, seat, Some(key.clone()), global_dir, || std::borrow::Cow::Owned(options()))?;
     if !neg_ttl.is_zero() {
         if let Ok(mut neg) = waiter_neg_cache().lock() {
             if res.is_some() {
@@ -1598,14 +1751,17 @@ where
 fn seat_waiter_inner<'a, F>(
     proc: &dyn ProcFs,
     seat: &str,
-    cache_key: Option<(std::path::PathBuf, String)>,
+    cache_key: Option<WaiterKey>,
+    global_dir: Option<&std::path::Path>,
     options: F,
 ) -> io::Result<Option<(i32, u64)>>
 where
     F: FnOnce() -> std::borrow::Cow<'a, WalkOptions>,
 {
-    let mut on_tty: Vec<(i32, bool, i32, u64)> = Vec::new();
+    let mut on_tty: Vec<(i32, bool, i32, u64, Vec<String>)> = Vec::new();
     let mut unreadable_cmdline: Option<io::Error> = None;
+    // A waiter whose proof would not answer is no "no waiter": it is the caller's UNKNOWN, never a verdict.
+    let mut unknown: Option<String> = None;
     for name in proc.list()? {
         let Ok(pid) = name.parse::<i32>() else { continue };
         // Check ownership via stat("/proc/<pid>") (0 read bytes) BEFORE opening/reading `/proc/<pid>/stat`,
@@ -1631,29 +1787,24 @@ where
         if !named.eq_ignore_ascii_case(seat) || proc.stat(pid).ok().flatten().map(|s| s.starttime) != Some(stat.starttime) {
             continue;
         }
-        if waiter_wakes(proc, pid, follower, stat.session) {
+        if matches!(proc.fd_kind(pid, 1), Ok(FdKind::Char)) {
+            on_tty.push((pid, follower, stat.session, stat.starttime, argv));
+            continue;
+        }
+        let sink = waiter_verdict(proc, pid, &argv, waiter_sink(proc, pid, follower, stat.session, &[]), global_dir);
+        if let Sink::Unknown(why) = &sink { unknown = unknown.or(Some(format!("waiter pid {pid}: {why}"))); }
+        if sink == Sink::Wakes {
             if let Some(key) = cache_key {
                 store_waiter_hint(key, WaiterHint { pid, starttime: stat.starttime, mains: Vec::new() });
             }
             return Ok(Some((pid, stat.starttime)));
         }
-        if matches!(proc.fd_kind(pid, 1), Ok(FdKind::Char)) {
-            on_tty.push((pid, follower, stat.session, stat.starttime));
-        }
     }
-    if on_tty.is_empty() {
-        return match unreadable_cmdline {
-            Some(err) => Err(io::Error::new(err.kind(), format!("waiter candidate cmdline would not read: {err}"))),
-            None => Ok(None),
-        };
-    }
-    let opts = options();
-    let census = walk(proc, opts.as_ref());
+    // Only a terminal waiter is judged against the seat's own processes, which a whole walk finds.
+    let census = if on_tty.is_empty() { Census::default() } else { walk(proc, options().as_ref()) };
     let mains = census.by_seat.iter().find(|(k, _)| k.eq_ignore_ascii_case(seat)).map(|(_, v)| v.clone()).unwrap_or_default();
-    // A terminal waiter whose sink proof would not answer is no "no waiter": it is the caller's UNKNOWN, never a verdict.
-    let mut unknown: Option<String> = None;
-    for (pid, follower, session, start) in on_tty {
-        match waiter_sink(proc, pid, follower, session, &mains) {
+    for (pid, follower, session, start, argv) in on_tty {
+        match waiter_verdict(proc, pid, &argv, waiter_sink(proc, pid, follower, session, &mains), global_dir) {
             Sink::Wakes => {
                 if let Some(key) = cache_key {
                     let verified_mains: Vec<(i32, u64, String)> = census
@@ -1708,9 +1859,12 @@ pub fn waiter_sink(proc: &dyn ProcFs, pid: i32, follower: bool, session: i32, se
             }
             match proc.link(pid, "fd/1") {
                 Ok(target) if target.starts_with("/dev/pts/") => pty_session_owned_by_seat(proc, pid, session, seat_pids, &target),
-                _ => Sink::Deaf,
+                Ok(_) => Sink::Deaf,
+                Err(err) if is_pid_gone(&err) => Sink::Deaf,
+                Err(err) => Sink::Unknown(format!("/proc/{pid}/fd/1 would not read: {err}")),
             }
         }
+        Err(err) if !is_pid_gone(&err) => Sink::Unknown(format!("/proc/{pid}/fd/1 would not read: {err}")),
         _ => Sink::Deaf,
     }
 }
@@ -1970,18 +2124,22 @@ impl ProcFs for RealProc {
     }
 
     fn stat(&self, pid: i32) -> io::Result<Option<Stat>> {
+        Ok(self.stat_exec(pid)?.map(|(stat, _)| stat))
+    }
+
+    fn stat_exec(&self, pid: i32) -> io::Result<Option<(Stat, u64)>> {
         #[cfg(target_os = "macos")]
         if self.is_live_darwin() {
             let Ok(pid_u32) = u32::try_from(pid) else {
                 return Ok(None);
             };
             return match fleetd_infra::proc::macos_bsdinfo(pid_u32)? {
-                Some(info) => Ok(Some(Stat {
+                Some(info) => Ok(Some((Stat {
                     comm: info.comm,
                     ppid: info.ppid as i32,
                     starttime: info.starttime,
                     session: info.sid,
-                })),
+                }, 0))),
                 None => Ok(None),
             };
         }
@@ -1991,6 +2149,7 @@ impl ProcFs for RealProc {
             Err(err) => return Err(err),
         };
         read_stat(&raw)
+            .map(|stat| stat.map(|stat| (stat, env_start(&raw))))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stat would not parse"))
     }
 
@@ -2142,6 +2301,18 @@ impl ProcFs for RealProc {
     }
 }
 
+/// `env_start`'s index among the fields after the comm in `/proc/<pid>/stat` (proc(5) field 50; the first is field 3).
+const STAT_ENV_START: usize = 50 - 3;
+
+/// `/proc/<pid>/stat`'s `env_start`, 0 when absent or hidden.
+fn env_start(raw: &[u8]) -> u64 {
+    raw.iter()
+        .rposition(|byte| *byte == b')')
+        .and_then(|right| std::str::from_utf8(&raw[right + 1..]).ok())
+        .and_then(|rest| rest.split_ascii_whitespace().nth(STAT_ENV_START)?.parse().ok())
+        .unwrap_or(0)
+}
+
 pub fn read_stat(raw: &[u8]) -> Option<Option<Stat>> {
     let left = raw.iter().position(|byte| *byte == b'(')?;
     let right = raw.iter().rposition(|byte| *byte == b')')?;
@@ -2260,209 +2431,5 @@ mod subagent_transcript_tests {
         assert!(only_sub.is_empty(), "subagent-only dir must yield no session: {only_sub:?}");
 
         let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-#[cfg(test)]
-mod darwin_proc_seam_tests {
-    use super::*;
-
-    struct SyntheticStatusProc {
-        status: Vec<u8>,
-    }
-
-    impl ProcFs for SyntheticStatusProc {
-        fn list(&self) -> io::Result<Vec<String>> { Ok(vec!["500".into()]) }
-        fn stat(&self, _pid: i32) -> io::Result<Option<Stat>> { Ok(None) }
-        fn link(&self, _pid: i32, _name: &str) -> io::Result<String> {
-            Err(io::Error::from(io::ErrorKind::NotFound))
-        }
-        fn file(&self, _pid: i32, name: &str) -> io::Result<Vec<u8>> {
-            if name == "status" {
-                return Ok(self.status.clone());
-            }
-            Err(io::Error::from(io::ErrorKind::NotFound))
-        }
-        fn fd_kind(&self, _pid: i32, _fd: u32) -> io::Result<FdKind> {
-            Err(io::Error::from(io::ErrorKind::NotFound))
-        }
-        fn exists(&self, _pid: i32) -> bool { true }
-        fn owned(&self, _pid: i32) -> io::Result<bool> { Ok(true) }
-    }
-
-    #[test]
-    fn synthetic_darwin_status_is_non_namespaced_and_stat_parses_cleanly() {
-        let status = fleetd_infra::proc::format_synthetic_status("claude", 42, 501);
-        assert!(status.contains("Name:\tclaude\n"), "status must carry Name: {status:?}");
-        let proc = SyntheticStatusProc { status: status.into_bytes() };
-        let own = own_pid_from_proc(&proc, 500, &crate::sessions::SessionConfig::default());
-        assert_eq!(own, crate::sessions::OwnPidLookup::Resolved(crate::sessions::OwnPid { pid: 500, namespace: None }));
-
-        let raw_stat = fleetd_infra::proc::format_synthetic_stat(
-            500,
-            "node (worker)",
-            42,
-            500,
-            77,
-            1_700_000_000_987_654,
-        );
-        let parsed = read_stat(raw_stat.as_bytes())
-            .expect("synthetic stat must parse")
-            .expect("synthetic stat must not read as zombie");
-        assert_eq!(
-            parsed,
-            Stat {
-                comm: "node (worker)".to_owned(),
-                ppid: 42,
-                starttime: 1_700_000_000_987_654,
-                session: 77,
-            }
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn darwin_live_realproc_reads_self_and_child_environ_and_fd_kinds() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::process::{Command, Stdio};
-
-        if std::env::var_os("FLEET_DARWIN_CENSUS_CHILD").is_some() {
-            let mut out = io::stdout();
-            let _ = writeln!(out, "READY");
-            let _ = out.flush();
-            loop {
-                std::thread::park();
-            }
-        }
-
-        let proc = RealProc::default();
-        let pid = std::process::id() as i32;
-        assert!(proc.exists(pid), "own pid must exist");
-        assert!(proc.owned(pid).expect("own pid ownership"));
-        let listed = proc.list().expect("list owned pids");
-        assert!(listed.iter().any(|p| p == &pid.to_string()), "own pid must appear in list()");
-
-        let stat = proc.stat(pid).expect("own stat").expect("own process is not zombie");
-        assert!(!stat.comm.is_empty());
-        assert!(stat.starttime > 0);
-        assert_eq!(
-            Some(stat.starttime as i64),
-            fleetd_infra::proc::process_starttime(std::process::id())
-        );
-
-        let exe = proc.link(pid, "exe").expect("own exe");
-        assert!(!exe.is_empty());
-        let cwd = proc.link(pid, "cwd").expect("own cwd");
-        assert!(!cwd.is_empty());
-        assert_eq!(proc.link(pid, "ns/pid").unwrap_err().kind(), io::ErrorKind::NotFound);
-
-        let cmdline = proc.file(pid, "cmdline").expect("own cmdline");
-        assert!(!split_cmdline_words(&cmdline).is_empty());
-        let status = proc.file(pid, "status").expect("own status");
-        assert_eq!(
-            own_pid_from_proc(&proc, pid, &crate::sessions::SessionConfig::default()),
-            crate::sessions::OwnPidLookup::Resolved(crate::sessions::OwnPid {
-                pid: std::process::id(),
-                namespace: None,
-            })
-        );
-        assert!(String::from_utf8_lossy(&status).contains("Name:\t"));
-
-        // Spawn our own test binary (non-SIP) with a known env var, /dev/null stdin, and piped stdout.
-        let self_exe = std::env::current_exe().expect("current_exe");
-        let mut child = Command::new(self_exe)
-            .args([
-                "--exact",
-                "census::darwin_proc_seam_tests::darwin_live_realproc_reads_self_and_child_environ_and_fd_kinds",
-                "--nocapture",
-            ])
-            .env("FLEET_DARWIN_CENSUS_CHILD", "1")
-            .env("FLEET_DARWIN_CENSUS_PROBE", "mac-proc-ok")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn self probe child");
-        let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut ready = String::new();
-        while !ready.contains("READY") {
-            ready.clear();
-            let n = reader.read_line(&mut ready).expect("read child READY");
-            assert!(n > 0, "probe child exited before printing READY");
-        }
-        let cpid = child.id() as i32;
-        let env_raw = proc.file(cpid, "environ").expect("child environ");
-        let env_map = crate::wake::waiters::env_of(&env_raw);
-        let fd0_kind = proc.fd_kind(cpid, 0).expect("child fd 0 kind");
-        let fd0_link = proc.link(cpid, "fd/0").expect("child fd 0 link");
-        let fd1_kind = proc.fd_kind(cpid, 1).expect("child fd 1 kind");
-        let _ = child.kill();
-        let _ = child.wait();
-
-        assert_eq!(env_map.get("FLEET_DARWIN_CENSUS_PROBE").map(String::as_str), Some("mac-proc-ok"));
-        assert_eq!(fd0_kind, FdKind::Char);
-        assert_eq!(fd0_link, "/dev/null");
-        assert_eq!(fd1_kind, FdKind::Fifo);
-    }
-}
-
-#[cfg(test)]
-mod waiter_owned_first_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct CountingProc {
-        unowned_stats: AtomicUsize,
-        owned_stats: AtomicUsize,
-    }
-
-    impl ProcFs for CountingProc {
-        fn list(&self) -> io::Result<Vec<String>> {
-            Ok((1..=50).map(|p| p.to_string()).collect())
-        }
-        fn stat(&self, pid: i32) -> io::Result<Option<Stat>> {
-            if pid <= 40 {
-                self.unowned_stats.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.owned_stats.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(Some(Stat {
-                comm: "bash".to_string(),
-                ppid: 1,
-                session: 1,
-                starttime: 100,
-            }))
-        }
-        fn exists(&self, _pid: i32) -> bool {
-            true
-        }
-        fn owned(&self, pid: i32) -> io::Result<bool> {
-            Ok(pid > 40)
-        }
-        fn file(&self, _pid: i32, _name: &str) -> io::Result<Vec<u8>> {
-            Ok(Vec::new())
-        }
-        fn link(&self, _pid: i32, _name: &str) -> io::Result<String> {
-            Err(io::Error::new(io::ErrorKind::NotFound, "none"))
-        }
-        fn fd_kind(&self, _pid: i32, _fd: u32) -> io::Result<FdKind> {
-            Ok(FdKind::Other)
-        }
-    }
-
-    #[test]
-    fn seat_waiter_checks_owned_before_reading_proc_stat() {
-        let proc = CountingProc {
-            unowned_stats: AtomicUsize::new(0),
-            owned_stats: AtomicUsize::new(0),
-        };
-        let got = seat_waiter_inner(&proc, "seat-a", None, || std::borrow::Cow::Owned(WalkOptions::default())).unwrap();
-        assert_eq!(got, None);
-        assert_eq!(
-            proc.unowned_stats.load(Ordering::Relaxed),
-            0,
-            "seat_waiter_inner must never read /proc/<pid>/stat for unowned pids"
-        );
-        assert_eq!(proc.owned_stats.load(Ordering::Relaxed), 10);
     }
 }

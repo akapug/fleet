@@ -1,5 +1,6 @@
 
 use crate::codemode::{self, Knobs};
+use crate::helperresults;
 use crate::settings::Settings;
 use crate::tokencost;
 use fleetd_bones::clock::{Body, Ctx, Outcome};
@@ -8,14 +9,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const HOUR: f64 = 3600.0;
+#[cfg(not(test))]
 const SLICE_BYTES: u64 = 32 << 20;
+/// The same cut in the unit tests, on a smaller slice: three slices are 13 MB to write and fold, not 100 MB.
+#[cfg(test)]
+const SLICE_BYTES: u64 = 4 << 20;
 /// How long the pass rests between two slices of a read cut at [`SLICE_BYTES`]: at most a slice a second, so a cold read paces
 /// itself under the hooks' disks.
 const SLICE_PAUSE: Duration = Duration::from_secs(1);
@@ -52,6 +57,68 @@ struct Agent {
     n: u64,
     switch: Option<Switch>,
     since: [u64; 7],
+    #[serde(default)]
+    first_at: f64,
+    #[serde(default)]
+    work: Option<String>,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    by_model: BTreeMap<String, [u64; 7]>,
+}
+
+impl Agent {
+    /// Whether its meta file says it ended (Claude Code writes `finished` there when a helper returns); an error where that
+    /// could not be read, which the table counts by itself, never as an end.
+    fn finished(&self, id: &str) -> std::io::Result<bool> {
+        let meta = Path::new(&self.path).with_file_name(format!("agent-{id}.meta.json"));
+        let (bytes, _) = fleetd_infra::fs::read_no_follow(&meta, 65536, false)?;
+        let doc = fleetd_infra::json::decode::<Value>(&bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(doc.get("finished") == Some(&Value::Bool(true)))
+    }
+}
+
+/// The shape of the checkpoint. Another one is read whole again, since what a new field counts is in bytes already read.
+const SHAPE: u32 = 2;
+/// How much of a helper's transcript is read for its brief: the first record or two.
+const BRIEF_BYTES: u64 = 512 << 10;
+
+/// The kind of work a brief states on its own `KIND: <kind>` line, as `seat.helper_kind_models` spells it (`Long build | two
+/// days` is `long-build`). The spawn rule reads the same line the same way (rules/fable_spawn.ts `statedKind`).
+fn stated_kind(brief: &str) -> Option<String> {
+    let blank = |c: char| c == ' ' || c == '\t';
+    let value = brief.split('\n').find_map(|line| {
+        let line = line.trim_start_matches(blank);
+        let line = line.strip_prefix(['-', '*']).filter(|l| l.starts_with(blank)).unwrap_or(line).trim_start_matches(blank);
+        let line = line.strip_prefix('`').unwrap_or(line).strip_prefix("KIND")?;
+        line.strip_prefix('`').unwrap_or(line).trim_start_matches(blank).strip_prefix(':')
+    })?;
+    // The word ends where a separator ends it: `|`, `,`, `;` and `(`, and a full stop followed by a blank or the line's end,
+    // so `KIND: build. CLASS: x` states build; a full stop inside a word (`v1.2`) is no separator.
+    let head = value.split(['|', ',', ';', '(']).next().unwrap_or("");
+    let word = head
+        .match_indices('.')
+        .find(|(i, _)| head[i + 1..].is_empty() || head[i + 1..].starts_with([' ', '\t']))
+        .map_or(head, |(i, _)| &head[..i])
+        .trim();
+    let word = word.trim_start_matches(['`', '\'', '"']).trim_end_matches(['`', '\'', '"', '.']);
+    let word = word.to_lowercase().split([' ', '\t', '_']).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    (!word.is_empty()).then(|| word.chars().take(40).collect())
+}
+
+/// The kind of work stated in the brief a helper's transcript opens with.
+fn work_of(transcript: &Path) -> std::io::Result<Option<String>> {
+    let file = open_no_follow(transcript, OpenOptions::new().read(true), true)?;
+    let brief = BufReader::new(file.take(BRIEF_BYTES)).lines().take(8).map_while(Result::ok).find_map(|line| {
+        let rec = fleetd_infra::json::decode::<Value>(line.as_bytes()).ok()?;
+        if rec.get("type").and_then(Value::as_str) != Some("user") { return None; }
+        match rec.get("message")?.get("content")? {
+            Value::String(text) => Some(text.clone()),
+            Value::Array(parts) => Some(parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n")),
+            _ => None,
+        }
+    });
+    Ok(brief.as_deref().and_then(stated_kind))
 }
 
 #[derive(Default)]
@@ -65,10 +132,14 @@ struct Fold {
     agents: BTreeMap<String, Agent>,
     /// agent -> (kind, spawn model) from its meta file, read once.
     meta: BTreeMap<String, (Option<String>, Option<String>)>,
+    /// agent -> what its own calls and answers say it did, for `--by kind`.
+    seen: BTreeMap<String, helperresults::Seen>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct FoldWire {
+    #[serde(default)]
+    shape: u32,
     retain_s: f64,
     bytes_read: u64,
     cursors: Vec<(String, u64, u64, u64, String, String)>,
@@ -79,6 +150,8 @@ struct FoldWire {
     agents: BTreeMap<String, Agent>,
     #[serde(default)]
     meta: Vec<(String, Option<String>, Option<String>)>,
+    #[serde(default)]
+    seen: BTreeMap<String, helperresults::Seen>,
 }
 
 fn family(model: &str) -> &str {
@@ -96,6 +169,7 @@ fn tokens_of(s: &[u64; 7]) -> Value {
 impl Fold {
     fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let w = FoldWire {
+            shape: SHAPE,
             retain_s: self.retain_s,
             bytes_read: self.bytes_read,
             cursors: self.cursors.iter().map(|(p, c)| (p.clone(), c.0, c.1, c.2, c.3.clone(), c.4.clone())).collect(),
@@ -104,14 +178,16 @@ impl Fold {
             failures: self.failures.clone(),
             agents: self.agents.clone(),
             meta: self.meta.iter().map(|(a, (k, s))| (a.clone(), k.clone(), s.clone())).collect(),
+            seen: self.seen.clone(),
         };
         fleetd_infra::json::encode(&w).map_err(|e| e.to_string())
     }
 
     fn from_bytes(bytes: &[u8], retain_s: f64) -> Result<Self, String> {
         let w: FoldWire = fleetd_infra::json::decode(bytes).map_err(|_| "checkpoint payload is of another shape".to_owned())?;
+        if w.shape != SHAPE { return Err("checkpoint is of another shape".into()); }
         if (w.retain_s - retain_s).abs() > 1e-6 { return Err("checkpoint retention (agentcost.retain_h moved) is of another shape".into()); }
-        let mut f = Self { retain_s, bytes_read: w.bytes_read, ids: w.ids, failures: w.failures, agents: w.agents, ..Self::default() };
+        let mut f = Self { retain_s, bytes_read: w.bytes_read, ids: w.ids, failures: w.failures, agents: w.agents, seen: w.seen, ..Self::default() };
         for (a, k, s) in w.meta { f.meta.insert(a, (k, s)); }
         // Collapse legacy symlink-aliased cursors (multiple homes symlinking `projects/` to the same dir)
         // onto each live inode's canonical path, keeping the furthest offset so upgrading never triggers a cold re-read.
@@ -178,6 +254,7 @@ impl Fold {
             while self.bytes_read - start < budget && { raw.clear(); r.read_until(b'\n', &mut raw).is_ok_and(|n| n > 0 && raw.ends_with(b"\n")) } {
                 off += raw.len() as u64;
                 self.bytes_read += raw.len() as u64;
+                if agent != LEAD { self.seen.entry(agent.clone()).or_default().line(&raw); }
                 if codemode::find(&raw, b"\"usage\"").is_none() || codemode::find(&raw, b"\"assistant\"").is_none() { continue; }
                 let Ok(rec) = fleetd_infra::json::decode::<Value>(&raw) else { continue };
                 let Some((mid, req)) = codemode::request_of(&rec) else { continue };
@@ -188,7 +265,7 @@ impl Fold {
                 let hr = ((req.at / HOUR).floor() as i64).saturating_mul(3600i64);
                 let e = self.buckets.entry(hr).or_default().entry((req.model.clone(), sess.clone(), agent.clone())).or_default();
                 for (d, v) in e.iter_mut().zip(sums) { *d = d.saturating_add(v); }
-                if agent != LEAD { self.add_agent(&agent, &sess, &req.model, req.at, sums); }
+                if agent != LEAD { self.add_agent(&path, &agent, &sess, &req.model, req.at, sums); }
             }
             if size >= fleetd_infra::fs::COLD_FADVISE_BYTES && off > start_off {
                 fleetd_infra::fs::fadvise_dontneed_range(r.get_ref(), start_off, off - start_off);
@@ -213,6 +290,7 @@ impl Fold {
         }
         let agents = &self.agents;
         self.meta.retain(|k, _| agents.contains_key(k));
+        if cut.is_none() { self.seen.retain(|k, _| agents.contains_key(k)); }
         cut
     }
 
@@ -231,16 +309,23 @@ impl Fold {
         self.meta.insert(agent.to_owned(), (text("agentType"), text("model")));
     }
 
-    fn add_agent(&mut self, agent: &str, session: &str, model: &str, at: f64, sums: [u64; 7]) {
+    fn add_agent(&mut self, path: &Path, agent: &str, session: &str, model: &str, at: f64, sums: [u64; 7]) {
         let (kind, spawn) = self.meta.get(agent).cloned().unwrap_or_default();
+        let failures = &mut self.failures;
         let a = self.agents.entry(agent.to_owned()).or_insert_with(|| {
+            let work = work_of(path).unwrap_or_else(|_| { *failures.entry("helper brief unreadable".into()).or_default() += 1; None });
             let switch = spawn.as_deref()
                 .filter(|s| family(model) != *s && SPAWN_FAMILIES.contains(s))
                 .map(|s| Switch { from: format!("{s} (spawned)"), to: model.to_owned(), at });
-            Agent { session: session.to_owned(), kind, spawn, first: model.to_owned(), last_at: at, n: 0, switch, since: [0; 7] }
+            Agent { session: session.to_owned(), kind, spawn, first: model.to_owned(), first_at: at, last_at: at, n: 0, switch, since: [0; 7],
+                    work, path: path.to_string_lossy().into_owned(), by_model: BTreeMap::new() }
         });
+        if !a.path.is_empty() {
+            for (d, v) in a.by_model.entry(model.to_owned()).or_default().iter_mut().zip(sums) { *d = d.saturating_add(v); }
+        }
         a.session = session.to_owned();
-        a.last_at = at;
+        a.first_at = a.first_at.min(at);
+        a.last_at = a.last_at.max(at);
         a.n = a.n.saturating_add(1u64);
         if a.switch.is_none() && model != a.first {
             a.switch = Some(Switch { from: a.first.clone(), to: model.to_owned(), at });
@@ -427,9 +512,10 @@ impl Reading {
             return self.what_if(root, &s, &args[1..], now);
         }
         let by = args.windows(2).find(|w| w[0] == "--by").map(|w| w[1].as_str()).unwrap_or("model");
-        if !["model", "agent", "session", "seat"].contains(&by) { return CliAnswer::refuse(2, "cost: --by takes model, agent, session or seat".into()); }
+        if !["model", "agent", "session", "seat", "kind"].contains(&by) { return CliAnswer::refuse(2, "cost: --by takes model, agent, session, seat or kind".into()); }
         let retain_s = s.number("agentcost.retain_h").unwrap_or(48.0).max(1.0) * HOUR;
         self.refresh(root, &s, now);
+        if by == "kind" { return self.by_kind(root, &s, args, now); }
         let fold = self.fold.as_ref().expect("initialized");
         let win_h = s.number("agentcost.window_h").unwrap_or(24.0).clamp(1.0, retain_s / HOUR);
         let since = (now - win_h * HOUR).max(now - retain_s);
@@ -472,6 +558,34 @@ impl Reading {
             for (w, n) in &fold.failures { out.push(format!("  {w}: {n}")); }
             if let Some(e) = &self.error { out.push(format!("  the last refresh failed: {e}")); }
         }
+        CliAnswer::out(0, out)
+    }
+
+    fn by_kind(&self, root: &Path, s: &Settings, args: &[String], now: f64) -> CliAnswer {
+        let fold = self.fold.as_ref().expect("initialized");
+        let kept_h = fold.retain_s / HOUR;
+        let asked = args.windows(2).find(|w| w[0] == "--hours").map(|w| w[1].parse::<f64>().ok().filter(|h| h.is_finite() && *h > 0.0));
+        let hours = match asked {
+            Some(None) => return CliAnswer::refuse(2, "cost: --hours takes a number of hours".into()),
+            Some(Some(h)) => h,
+            None => s.number("agentcost.window_h").unwrap_or(24.0),
+        }.min(kept_h);
+        let since = now - hours * HOUR;
+        let helpers: Vec<helperresults::Helper> = fold.agents.iter().filter(|(_, a)| a.last_at >= since).filter_map(|(id, a)| {
+            // A helper that ran two models counts under the one that answered most.
+            let model = a.by_model.iter().max_by_key(|(_, sums)| sums[0])?.0;
+            let tokens = a.by_model.values().map(|sums| sums[1].saturating_add(sums[6])).sum();
+            // A brief that goes on after its kind on one line (`build. CLASS: ..`) is still that kind.
+            let kind = a.work.as_deref().unwrap_or("unstated").split('.').next().unwrap_or("unstated");
+            Some(helperresults::Helper { kind, model, session: &a.session, first_at: a.first_at,
+                last_at: a.last_at, finished: a.finished(id).unwrap_or(false), tokens, seen: fold.seen.get(id) })
+        }).collect();
+        let (read, pieces, unread) = helperresults::mains(root, s, now - fold.retain_s - 24.0 * HOUR);
+        let mut out = vec![format!("helpers of the last {hours:.0} h by kind of work and exact model (at most {kept_h:.0} h are held){}",
+            if self.behind { "; STILL READING the backlog, so these counts are short: ask again" } else { "" })];
+        out.extend(helperresults::table(&helpers, &pieces, now));
+        out.push(format!("mains read: {}", if read.is_empty() { "none".into() } else { read.join(", ") }));
+        out.extend(unread.into_iter().map(|why| format!("could not read {why}")));
         CliAnswer::out(0, out)
     }
 
@@ -610,7 +724,9 @@ impl Pass {
     fn spawn(&mut self, s: Settings, now: f64) -> Result<(), String> {
         let (root, reading) = (self.root.clone(), Arc::clone(&self.reading));
         self.worker = Some(std::thread::Builder::new().name("agent-cost".into()).spawn(move || {
-            let mut r = hold(&reading); let got = r.refresh(&root, &s, now); r.error = None; got
+            fleetd_infra::dutyio::fold("agent-cost", || {
+                let mut r = hold(&reading); let got = r.refresh(&root, &s, now); r.error = None; got
+            })
         }).map_err(|e| format!("the agent-cost worker did not start: {e}"))?);
         Ok(())
     }
@@ -690,7 +806,7 @@ impl Body for Sensor {
     }
 }
 
-fn fmt_k(n: f64) -> String {
+pub(crate) fn fmt_k(n: f64) -> String {
     for (u, d) in [("B", 1e9), ("M", 1e6), ("k", 1e3)] { if n.abs() >= d { return format!("{:.1}{u}", n / d); } }
     format!("{n:.0}")
 }
@@ -705,7 +821,7 @@ impl Reading {
             return Reading::new("planner.agentcost.fold", "agentcost.rs:Reading::fold", "agentcost retain_s");
         };
         let entries = f.cursors.len() + f.buckets.len() + f.ids.len() + f.agents.len() + f.meta.len();
-        let bytes = bytes_of(&f.cursors) + shallow_tree(&f.buckets) as u64 + bytes_of(&f.ids) + bytes_of(&f.failures) + shallow_tree(&f.agents) as u64 + bytes_of(&f.meta)
+        let bytes = bytes_of(&f.cursors) + shallow_tree(&f.buckets) as u64 + bytes_of(&f.ids) + bytes_of(&f.failures) + shallow_tree(&f.agents) as u64 + bytes_of(&f.meta) + shallow_tree(&f.seen) as u64
             + bytes_of(&self.session_seat) + bytes_of(&self.delivered);
         Reading::new("planner.agentcost.fold", "agentcost.rs:Reading::fold", "agentcost retain_s").entries(entries).bytes(bytes)
     }
@@ -720,12 +836,36 @@ mod tests {
         UtcTimestamp::from_unix_parts(at.floor() as i64, 0).expect("timestamp").format_utc_seconds()
     }
 
+    #[test]
+    fn a_kind_line_states_one_word_and_nothing_past_its_separator() {
+        for (brief, want) in [
+            ("KIND: build. CLASS: x", Some("build")),
+            ("CLASS: x\nKIND: build\nwork", Some("build")),
+            ("KIND: build.", Some("build")),
+            ("- `KIND`: Long build | two days", Some("long-build")),
+            ("KIND: long build, sweep", Some("long-build")),
+            ("KIND: long build; sweep", Some("long-build")),
+            ("KIND: long build (small)", Some("long-build")),
+            ("KIND: v1.2 build", Some("v1.2-build")),
+            ("KIND: build.two days", Some("build.two-days")),
+            ("kind: Deployment\nthis KIND: build is mid-line", None),
+        ] {
+            assert_eq!(stated_kind(brief).as_deref(), want, "{brief:?}");
+        }
+    }
+
     /// One request line of about 1 KiB, as Claude Code writes an assistant record.
     fn line(id: usize, at: f64) -> String {
         let pad = "x".repeat(900);
         format!("{}\n", json!({"type": "assistant", "timestamp": iso(at), "message": {"id": format!("m-{id}"), "model": "claude-opus-5-5",
             "content": [{"type": "text", "text": pad}],
             "usage": {"input_tokens": 1, "cache_read_input_tokens": 2, "cache_creation_input_tokens": 0, "output_tokens": 3}}}))
+    }
+
+    /// Dates a transcript to 2023, before every retention, in this process: no program is started per file.
+    fn set_old(path: &Path) {
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::File::options().write(true).open(path).and_then(|f| f.set_modified(at)).expect("date the old transcript");
     }
 
     fn scratch() -> PathBuf {
@@ -751,8 +891,7 @@ mod tests {
         // An old transcript: every line and its mtime before the 48 h retention.
         let old = proj.join("sess-old.jsonl");
         std::fs::write(&old, (0..2000).map(|i| line(n + i, now - 72.0 * HOUR)).collect::<String>()).unwrap();
-        let stamp = std::process::Command::new("touch").args(["-d", "@1700000000"]).arg(&old).status().unwrap();
-        assert!(stamp.success());
+        set_old(&old);
         std::fs::write(root.join("settings.json"), json!({"seatconfig.claude_homes": [root.join("home").to_string_lossy()]}).to_string()).unwrap();
         let s = Settings::load(&root).unwrap();
         let mut r = Reading::new(&root);
@@ -797,7 +936,7 @@ mod tests {
         let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&big).unwrap());
         let block: String = (0..1024).map(|i| line(i, now - 30.0 * 24.0 * HOUR)).collect();
         let mut written = 0u64;
-        while written < (1 << 30) {
+        while written < (64 << 20) {
             f.write_all(block.as_bytes()).unwrap();
             written += block.len() as u64;
         }
@@ -807,7 +946,7 @@ mod tests {
         for i in 0..200 {
             let p = proj.join(format!("old-{i}.jsonl"));
             std::fs::write(&p, (0..50).map(|j| line(2_000_000 + i * 50 + j, now - 72.0 * HOUR)).collect::<String>()).unwrap();
-            assert!(std::process::Command::new("touch").args(["-d", "@1700000000"]).arg(&p).status().unwrap().success());
+            set_old(&p);
         }
         std::fs::write(root.join("settings.json"), json!({"seatconfig.claude_homes": [root.join("home").to_string_lossy()]}).to_string()).unwrap();
         let s = Settings::load(&root).unwrap();
@@ -819,7 +958,7 @@ mod tests {
             if caught_up { break; }
         }
         let fold = r.fold.as_ref().unwrap();
-        assert!(total < 50_000_000, "a cold read of a 1 GiB transcript with 1 h of new lines read {total} B");
+        assert!(total < 16_000_000, "a cold read of {written} B of old lines and 1 h of new ones read {total} B");
         assert!(total >= fresh.len() as u64, "it read the new hour: {total} < {}", fresh.len());
         assert_eq!(fold.ids.len(), 3600, "every request of the hour counted once, none older");
         assert_eq!(fold.cursors.len(), 1, "only the transcript it read keeps a cursor");
@@ -880,7 +1019,7 @@ mod tests {
         for i in 0..150 {
             let p = proj.join(format!("old-{i}.jsonl"));
             std::fs::write(&p, line(1000 + i, now - 72.0 * HOUR)).unwrap();
-            assert!(std::process::Command::new("touch").args(["-d", "@1700000000"]).arg(&p).status().unwrap().success());
+            set_old(&p);
             let st = std::fs::metadata(&p).unwrap();
             stale_fold.cursors.insert(
                 p.to_string_lossy().into_owned(),
@@ -932,7 +1071,7 @@ mod tests {
         drop(f);
         let mut r2 = Reading::new(&root);
         let (_, caught_up) = r2.refresh(&root, &s, now);
-        assert!(!caught_up, "single slice must cut on >32 MiB fresh transcript");
+        assert!(!caught_up, "a single slice must cut a fresh transcript longer than SLICE_BYTES");
         let backlog_len = r2.backlog.as_ref().expect("cut read keeps backlog").0.len();
         assert!(
             backlog_len <= 3,
@@ -1051,19 +1190,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn thread_io() -> (u64, u64) {
-        let text = std::fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
-        let mut rchar = 0u64;
-        let mut syscr = 0u64;
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("rchar:") {
-                rchar = v.trim().parse().unwrap_or(0);
-            } else if let Some(v) = line.strip_prefix("syscr:") {
-                syscr = v.trim().parse().unwrap_or(0);
-            }
-        }
-        (rchar, syscr)
-    }
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testsupport/thread_io.rs"));
 
     /// Hub Phase 5 regression + A/B `/proc/thread-self/io` proof:
     /// 15 Claude homes whose `projects` symlink to one canonical `projects/` dir must list and read
@@ -1175,9 +1302,9 @@ mod hardening_w3_tests {
         assert_eq!(v["cache_write"].as_u64(), Some(u64::MAX));
 
         let mut fold = Fold::default();
-        fold.add_agent("a1", "s1", "claude-opus-4", 100.0, [1, 1, 1, 0, 0, 0, 0]);
-        fold.add_agent("a1", "s1", "claude-sonnet-4", 101.0, [1, u64::MAX, u64::MAX, 0, 0, 0, 0]);
-        fold.add_agent("a1", "s1", "claude-sonnet-4", 102.0, [1, 1, 1, 0, 0, 0, 0]);
+        fold.add_agent(Path::new("/nonexistent/agent-a1.jsonl"), "a1", "s1", "claude-opus-4", 100.0, [1, 1, 1, 0, 0, 0, 0]);
+        fold.add_agent(Path::new("/nonexistent/agent-a1.jsonl"), "a1", "s1", "claude-sonnet-4", 101.0, [1, u64::MAX, u64::MAX, 0, 0, 0, 0]);
+        fold.add_agent(Path::new("/nonexistent/agent-a1.jsonl"), "a1", "s1", "claude-sonnet-4", 102.0, [1, 1, 1, 0, 0, 0, 0]);
         assert_eq!(fold.agents["a1"].since[1], u64::MAX);
     }
 

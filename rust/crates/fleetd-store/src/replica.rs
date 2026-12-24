@@ -717,7 +717,7 @@ fn root_item(root: &StoreRoot) -> String {
         .unwrap_or(&root.scope);
     if root.name == "adopted-project" {
         // A claude project memory folder is `<projects>/<slug of the cwd>/memory`: the slug tells two apart.
-        let norm = normalize(&root.dir);
+        let norm = fleetd_infra::fs::normalize_lexical(&root.dir);
         let slug: Vec<String> = [norm.parent(), Some(&norm)]
             .into_iter()
             .flatten()
@@ -728,21 +728,6 @@ fn root_item(root: &StoreRoot) -> String {
         return format!("store/adopted-project/{project}/{}", slug.join("-"));
     }
     format!("store/project/{project}")
-}
-
-/// `os.path.normpath` for an absolute path: drop `.` segments and fold `..`.
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 /// The entry files under a store root's scan directories, as (path under the root, path, signature). The

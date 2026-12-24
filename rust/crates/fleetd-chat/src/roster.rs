@@ -372,6 +372,16 @@ pub fn last_seen(store: &ChatStore, seat: &str, row: Option<&Rows>) -> Option<f6
     best.or_else(|| row.and_then(|r| r.get("last_seen")).and_then(serde_json::Value::as_f64))
 }
 
+pub fn seat_work_edge(store: &ChatStore, seat: &str, now: f64) -> Option<f64> {
+    let (rows, _) = roster_checked_shared(store);
+    let session = seat_row(seat, &rows)?
+        .get("session")?
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    let (call, opened, ended) = fleetd_seats::gather::hook_times(&store.global_dir, session, now)?;
+    [call, opened, ended].into_iter().flatten().reduce(f64::max)
+}
+
 /// roster.py rename_aliases: (old name, until) for each rename hop on `row` still inside its window.
 pub fn rename_aliases(row: Option<&Rows>, now: i64) -> Vec<(String, i64)> {
     let Some(event) = row.and_then(|r| r.get("renamed")).and_then(serde_json::Value::as_object) else { return Vec::new() };
@@ -717,21 +727,6 @@ pub fn publish(store: &ChatStore, rows: &serde_json::Map<String, serde_json::Val
     Ok(())
 }
 
-pub fn list_roster(store: &ChatStore) -> Result<Vec<RosterEntry>> {
-    let (rows, failed) = roster_checked(store);
-    if failed {
-        return Err(ChatError::Conflict("roster is UNKNOWN".into()));
-    }
-    let mut out = Vec::new();
-    for (key, value) in rows {
-        if let serde_json::Value::Object(row) = value {
-            out.push(typed_entry(&key, row));
-        }
-    }
-    out.sort_by(|a, b| a.seat.cmp(&b.seat));
-    Ok(out)
-}
-
 /// Load all rename records from `state/roster/renames.jsonl`, streaming line by line.
 pub fn load_renames(store: &ChatStore) -> Vec<SeatRenameRecord> {
     let path = renames_file(store);
@@ -972,6 +967,7 @@ mod chat_delivery_speed_tests;
 #[cfg(test)]
 mod persistence_audit11_teeth {
     use super::*;
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testsupport/thread_io.rs"));
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -1053,13 +1049,6 @@ mod persistence_audit11_teeth {
         assert!(warm.contains("old-seat-005"));
         assert!(warm.contains("seat-005"));
 
-        let thread_io = || -> (u64, u64) {
-            let text = fs::read_to_string("/proc/thread-self/io").expect("/proc/thread-self/io");
-            let get = |k: &str| -> u64 {
-                text.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().parse().ok()).expect(k)
-            };
-            (get("rchar:"), get("syscr:"))
-        };
 
         let (r0, s0) = thread_io();
         for _ in 0..50 {

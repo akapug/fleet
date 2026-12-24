@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -63,22 +62,17 @@ func TestBindReadsHostsAndKeepsHostOnly(t *testing.T) {
 	}
 }
 
-func TestPickHostTakesTheFirstThatAccepts(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
+func TestTheAddressThatAnswersIsRemembered(t *testing.T) {
+	door := doorFixture(t, "8724", "127.0.0.2", "127.0.0.1")
+	refused := &Unreachable{Msg: "Connection refused", Unsent: true, Closed: true}
+	if _, err := callHosts(&Binding{Gateway: door}, func(one *Binding) (int, error) {
+		if one.Gateway.Host == "127.0.0.2" {
+			return 0, refused
+		}
+		return 1, nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	door := doorFixture(t, port, "127.0.0.2", "127.0.0.1") // 127.0.0.2 refuses: the listener is on 127.0.0.1 only
-	host, err := pickHost(door, nil)
-	if err != nil || host != "127.0.0.1" {
-		t.Fatalf("pick: %q %v", host, err)
-	}
-	// remembered: no probe now
-	saved := probeHost
-	defer func() { probeHost = saved }()
-	probeHost = func(string, string, time.Duration) string { t.Fatal("probed a remembered door"); return "" }
 	if host, _ := pickHost(door, nil); host != "127.0.0.1" {
 		t.Fatalf("remembered: %q", host)
 	}
@@ -89,18 +83,13 @@ func TestPickHostTakesTheFirstThatAccepts(t *testing.T) {
 }
 
 func TestPickHostNamesEveryAddressWhenNoneAnswers(t *testing.T) {
-	saved := probeHost
-	defer func() { probeHost = saved }()
-	probeHost = func(host, _ string, wait time.Duration) string {
-		return fmt.Sprintf("no TCP answer within %ds", int64(wait/time.Second))
-	}
 	door := doorFixture(t, "8724", "100.64.0.1", "192.0.2.1")
-	_, err := pickHost(door, []lostHost{{"100.64.0.1", "whoami: banner"}})
+	_, err := pickHost(door, []lostHost{{host: "100.64.0.1", why: "whoami: banner"}, {host: "192.0.2.1", why: "Connection timed out"}})
 	var un *Unreachable
 	if !errors.As(err, &un) || !un.Unsent {
 		t.Fatalf("not unsent Unreachable: %v", err)
 	}
-	for _, want := range []string{"port 8724", "100.64.0.1: whoami: banner", "192.0.2.1: no TCP answer within 2s"} {
+	for _, want := range []string{"port 8724", "100.64.0.1: whoami: banner", "192.0.2.1: Connection timed out"} {
 		if !strings.Contains(un.Msg, want) {
 			t.Fatalf("%q lacks %q", un.Msg, want)
 		}
@@ -108,9 +97,6 @@ func TestPickHostNamesEveryAddressWhenNoneAnswers(t *testing.T) {
 }
 
 func TestCallHostsFallsThroughOnlyBeforeTheRequest(t *testing.T) {
-	saved := probeHost
-	defer func() { probeHost = saved }()
-	probeHost = func(string, string, time.Duration) string { return "" }
 	door := doorFixture(t, "8724", "100.64.0.1", "192.0.2.1")
 	b := &Binding{Gateway: door}
 	var dialed []string

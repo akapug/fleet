@@ -20,8 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fleetd_infra::crypto::blake2b_hex;
-use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::{replace_atomic, replace_unsynced, ReplaceOptions};
 use fleetd_store::store_model::{self, ScopedFile, StoreEntry, StoreRoot};
+use crate::prompt_lanes::ActReflex;
+use fleetd_bones::stack_pass::hub::DoorNotes;
 use serde_json::{json, Map, Value};
 
 pub const SNAPSHOT_VERSION: i64 = 1;
@@ -54,6 +56,89 @@ pub fn door_index_root(global_dir: &Path) -> PathBuf {
 /// `<global>/.state/rulehost/gloss.json`, the map `store.gloss` reads for `meld-first`.
 pub fn gloss_path(global_dir: &Path) -> PathBuf {
     global_dir.join(".state").join("rulehost").join("gloss.json")
+}
+
+/// A door note's steer: a store rule's, and an act-bound reflex's.
+pub(crate) const STORE_STEER: &str = "door.store.";
+pub(crate) const REFLEX_STEER: &str = "door.reflex.";
+
+pub(crate) fn is_door_steer(steer: &str) -> bool {
+    steer.starts_with(STORE_STEER) || steer.starts_with(REFLEX_STEER)
+}
+
+/// Where the scopes stand under these settings and this environment: the one place a scope's folder is named, for the publisher ([`publish`]) and the reader ([`scope_dir`]) alike.
+struct Scopes {
+    root: PathBuf,
+    adopted: Arc<String>,
+    rules: Arc<BTreeSet<String>>,
+}
+
+impl Scopes {
+    fn new(global_dir: &Path, settings: &BTreeMap<String, Value>, environ: &BTreeMap<String, String>) -> Self {
+        Self {
+            root: door_index_root(global_dir),
+            adopted: Arc::new(adopted_dir(global_dir, environ)),
+            rules: Arc::new(scope_rules(global_dir, settings)),
+        }
+    }
+
+    fn dir(&self, project: Option<&str>) -> PathBuf {
+        self.root.join(scope_key(project, &self.adopted, &self.rules))
+    }
+}
+
+/// The scope dir a call of `project` reads: its own, else the global scope's.
+pub fn scope_dir(global_dir: &Path, settings: &BTreeMap<String, Value>, project: Option<&str>) -> PathBuf {
+    let environ: BTreeMap<String, String> = ["FLEET_ADOPTED_DIR", "MELD_ADOPTED_DIR"]
+        .into_iter()
+        .filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?)))
+        .collect();
+    let scopes = Scopes::new(global_dir, settings, &environ);
+    let own = scopes.dir(project);
+    if project.is_none() || own.is_dir() { own } else { scopes.dir(None) }
+}
+
+/// `<global>/.state/door-last-line`: touched when a door note is said ([`note_said`]), read by [`health`].
+fn last_line_path(global_dir: &Path) -> PathBuf {
+    global_dir.join(".state").join("door-last-line")
+}
+
+/// A settled answer carried `steer`: stamp the time when it is a door note's.
+pub(crate) fn note_said(global_dir: &Path, steer: &str) {
+    if is_door_steer(steer) {
+        let _ = replace_unsynced(&last_line_path(global_dir), steer.as_bytes(), ReplaceOptions { mode: 0o600 });
+    }
+}
+
+/// The last round of each global dir in this process: when it ran, and what of the store it could not put in the index.
+/// `None` until a round has read the store; the time is then when the reading was first asked for.
+type Round = (f64, Option<(usize, usize)>);
+static ROUNDS: Mutex<BTreeMap<PathBuf, Round>> = Mutex::new(BTreeMap::new());
+
+/// Whether door notes still reach seats, for the hub's `door notes` row: the age of the store the index holds, whether the
+/// folder a call reads is there, and when a line was last said. A bundle's own mtime says none of it: unchanged content is
+/// never rewritten.
+pub fn health(global_dir: &Path, settings: &BTreeMap<String, Value>, now: f64) -> DoorNotes {
+    let (at, read) = *ROUNDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(global_dir.to_path_buf())
+        .or_insert((now, None));
+    let secs = |key: &str, or: f64| settings.get(key).and_then(Value::as_f64).unwrap_or(or);
+    let said = fs::metadata(last_line_path(global_dir))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    DoorNotes {
+        index_age_s: (now - at).max(0.0),
+        round_read: read.is_some(),
+        scopes_failed: read.map_or(0, |r| r.0),
+        files_unread: read.map_or(0, |r| r.1),
+        folder_found: scope_dir(global_dir, settings, None).join("manifest.json").is_file(),
+        line_age_s: said.map(|t| (now - t.as_secs_f64()).max(0.0)),
+        stale_s: secs("door.index_stale_s", 600.0),
+        silent_s: secs("door.silent_s", 86_400.0),
+    }
 }
 
 /// `hashlib.blake2b(data, digest_size=8).hexdigest()`, the 16-lowercase-hex key both sides share.
@@ -127,23 +212,7 @@ pub fn scope_rules(global_dir: &Path, settings: &BTreeMap<String, Value>) -> BTr
             return rules;
         }
     }
-    let mut extra = Vec::new();
-    if fstamp.0 {
-        if let Ok(bytes) = fleetd_infra::fs::read_regular(&local_path) {
-            if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
-                if let Some(arr) = doc.get("door-rules").and_then(Value::as_array) {
-                    for r in arr
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        extra.push(r.to_string());
-                    }
-                }
-            }
-        }
-    }
+    let extra = if fstamp.0 { fleetd_store::door_rules::local_rules(global_dir) } else { Vec::new() };
     if settled {
         with_memo(|m| hold(&mut m.local_door_rules, global_dir.to_path_buf(), (fstamp, extra.clone())));
     }
@@ -172,8 +241,8 @@ pub fn publish(
     now: f64,
 ) -> Report {
     let mut report = Report::default();
-    let rules = Arc::new(scope_rules(global_dir, settings));
-    let adopted = Arc::new(adopted_dir(global_dir, environ));
+    let scopes = Scopes::new(global_dir, settings, environ);
+    let (rules, adopted) = (Arc::clone(&scopes.rules), Arc::clone(&scopes.adopted));
     let Some((scopes_gen, table)) = publish_scopes(global_dir) else {
         return report;
     };
@@ -188,7 +257,7 @@ pub fn publish(
     }
 
     let base = load_base(global_dir, environ, now);
-    let index_root = door_index_root(global_dir);
+    let index_root = &scopes.root;
     // The held-scope memo is bounded by this round's scopes, not a count: a count under the registry's scope total
     // evicted every round and the skip never held.
     let mut round_dirs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -227,12 +296,12 @@ pub fn publish(
                 continue;
             }
         }
-        let key = scope_key(project.as_deref(), &adopted, &rules);
-        let dir = index_root.join(&key);
+        let dir = scopes.dir(project.as_deref());
         round_dirs.insert(dir.clone());
         let memo_hit = with_memo(|m| {
             m.scopes_by_dir.get(&dir).is_some_and(|held| {
                 same_base(&held.base_files, &base.files)
+                    && *held.acts == *base.acts
                     && same_files(&held.extra_files, &extra_files)
                     && *held.rules == *rules
                     && *held.adopted == *adopted
@@ -266,7 +335,10 @@ pub fn publish(
             report.gloss_written = true;
         }
     }
-    with_memo(|m| m.scopes_by_dir.retain(|dir, _| !dir.starts_with(&index_root) || round_dirs.contains(dir)));
+    with_memo(|m| m.scopes_by_dir.retain(|dir, _| !dir.starts_with(index_root) || round_dirs.contains(dir)));
+    let unread: BTreeSet<&str> = report.unread.iter().map(|(_, path)| path.as_str()).collect();
+    ROUNDS.lock().unwrap_or_else(|e| e.into_inner())
+        .insert(global_dir.to_path_buf(), (now, Some((report.scopes_failed, unread.len()))));
     report
 }
 
@@ -295,6 +367,8 @@ struct BaseLoaded {
     unread: Vec<String>,
     global_dir: PathBuf,
     now: f64,
+    /// The live act-bound reflexes, read once a round.
+    acts: Arc<Vec<ActReflex>>,
     /// Built lazily once per round when at least one global-equivalent scope misses the memo.
     shared_core: std::cell::OnceCell<SharedCore>,
 }
@@ -311,7 +385,7 @@ impl BaseLoaded {
     fn shared_core(&self, rules: &BTreeSet<String>, scopes_gen: u64) -> &SharedCore {
         self.shared_core.get_or_init(|| {
             let rows = self.rows();
-            let built = build_scope(None, rows, rules, scopes_gen, self.now);
+            let built = build_scope(None, rows, &self.acts, rules, scopes_gen, self.now);
             let core_bytes = serde_json::to_vec(&built.core).unwrap_or_default();
             let core_hash = blake2b_hex(&core_bytes, 16);
             let mut project_owners = BTreeSet::new();
@@ -321,6 +395,7 @@ impl BaseLoaded {
                     project_owners.insert(owner.to_string());
                 }
             }
+            project_owners.extend(self.acts.iter().filter_map(|a| a.project.clone()));
             SharedCore {
                 core: built.core,
                 core_bytes,
@@ -387,6 +462,7 @@ fn load_base(
         unread,
         global_dir: global_dir.to_path_buf(),
         now,
+        acts: Arc::new(crate::prompt_lanes::act_reflexes(global_dir)),
         shared_core: std::cell::OnceCell::new(),
     }
 }
@@ -428,6 +504,7 @@ fn hold<K: Ord + Clone, V>(map: &mut BTreeMap<K, V>, key: K, value: V) {
 
 /// What one scope last published, so a round with nothing moved can skip it without reading its bundle.
 struct HeldScope {
+    acts: Arc<Vec<ActReflex>>,
     base_files: Arc<[ScopedFile]>,
     extra_files: Vec<ScopedFile>,
     rules: Arc<BTreeSet<String>>,
@@ -446,9 +523,7 @@ fn with_memo<T>(f: impl FnOnce(&mut Memo) -> T) -> T {
 
 type Stamp = (bool, Option<u64>, Option<u64>, Option<u64>);
 
-fn wall_now_s() -> f64 {
-    fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9)
-}
+use fleetd_infra::time::now_epoch as wall_now_s;
 
 fn file_stamp(path: &Path) -> (FileStamp, bool) {
     use std::os::unix::fs::MetadataExt;
@@ -588,6 +663,7 @@ fn record_held_scope(
         m.scopes_by_dir.insert(
             dir.to_path_buf(),
             HeldScope {
+                acts: Arc::clone(&base.acts),
                 base_files: Arc::clone(&base.files),
                 extra_files,
                 rules: Arc::clone(rules),
@@ -601,6 +677,7 @@ fn record_held_scope(
 }
 
 #[allow(clippy::too_many_arguments)]
+// writes: fleet's own
 fn publish_scope_miss(
     dir: &Path,
     project: Option<&str>,
@@ -619,7 +696,7 @@ fn publish_scope_miss(
             if !shared.project_owners.contains(proj) {
                 CoreSource::Shared(shared)
             } else {
-                let built = build_scope(Some(proj), base.rows(), rules, scopes_gen, now);
+                let built = build_scope(Some(proj), base.rows(), &base.acts, rules, scopes_gen, now);
                 let core_bytes = serde_json::to_vec(&built.core).unwrap_or_default();
                 let core_hash = blake2b_hex(&core_bytes, 16);
                 CoreSource::Own {
@@ -632,7 +709,7 @@ fn publish_scope_miss(
         }
         Some(proj) => {
             let rows = load_project_rows(base, proj_roots, &extra_files);
-            let built = build_scope(Some(proj), &rows, rules, scopes_gen, now);
+            let built = build_scope(Some(proj), &rows, &base.acts, rules, scopes_gen, now);
             let core_bytes = serde_json::to_vec(&built.core).unwrap_or_default();
             let core_hash = blake2b_hex(&core_bytes, 16);
             CoreSource::Own {
@@ -779,6 +856,7 @@ struct BuiltScope {
 fn build_scope(
     project: Option<&str>,
     rows: &[Arc<StoreEntry>],
+    acts: &[ActReflex],
     rules: &BTreeSet<String>,
     scopes_gen: u64,
     now: f64,
@@ -792,6 +870,7 @@ fn build_scope(
         moments: Vec<String>,
         sensor_cells: Vec<String>,
         pinned: bool,
+        steer: String,
     }
     let mut kept: Vec<Row> = Vec::new();
     for e in rows {
@@ -833,6 +912,19 @@ fn build_scope(
             moments: moments.into_iter().collect(),
             pinned: rules.contains(&e.id) && cells.is_empty(),
             sensor_cells: cells,
+            steer: format!("{STORE_STEER}{}", e.id),
+        });
+    }
+    for a in acts.iter().filter(|a| a.project.is_none() || a.project.as_deref() == project) {
+        kept.push(Row {
+            id: a.id.clone(),
+            confidence: 1.0,
+            recency: 0.0,
+            line: a.line.clone(),
+            moments: a.routes.clone(),
+            sensor_cells: Vec::new(),
+            pinned: true,
+            steer: format!("{REFLEX_STEER}{}", a.id),
         });
     }
 
@@ -874,14 +966,13 @@ fn build_scope(
                 .iter()
                 .map(|&i| {
                     let row = &kept[i];
-                    let steer = format!("door.store.{}", row.id);
                     json!({
                         "id": row.id,
                         "line": row.line,
                         "pinned": row.pinned,
                         "sensor_cells": row.sensor_cells,
-                        "steer": steer,
-                        "latch_slug": pk_slug(&steer),
+                        "steer": row.steer,
+                        "latch_slug": fleetd_infra::text::pk_slug(&row.steer, 60),
                     })
                 })
                 .collect();
@@ -950,33 +1041,9 @@ fn publish_gloss(global_dir: &Path, base: &BaseLoaded, rules: &Arc<BTreeSet<Stri
     }) {
         return false;
     }
-    let mut best: BTreeMap<String, (f64, f64, String)> = BTreeMap::new();
-    for e in base.rows() {
-        if !fleetd_store::store_resolve::jit_candidate(e) || e.gloss.trim().is_empty() {
-            continue;
-        }
-        let declared = store_model::routes(&e.keywords);
-        if declared.iter().any(|r| r.starts_with(SENSOR_ROUTE)) {
-            continue;
-        }
-        let recency = store_model::recency(if e.last_updated.is_empty() {
-            &e.stated_ts
-        } else {
-            &e.last_updated
-        });
-        for route in declared {
-            let rank = (e.confidence, recency);
-            let slot = best
-                .entry(route)
-                .or_insert((f64::NEG_INFINITY, f64::NEG_INFINITY, String::new()));
-            if rank > (slot.0, slot.1) {
-                *slot = (rank.0, rank.1, e.gloss.trim().to_string());
-            }
-        }
-    }
-    let doc: Map<String, Value> = best
+    let doc: Map<String, Value> = fleetd_store::door_rules::best_glosses(base.rows().iter().map(Arc::as_ref))
         .into_iter()
-        .map(|(route, (_, _, gloss))| (route, Value::String(gloss)))
+        .map(|(route, e)| (route, Value::String(e.gloss.trim().to_string())))
         .collect();
     let ok = write_json(&path, &Value::Object(doc)).is_ok();
     if ok {
@@ -1009,21 +1076,6 @@ fn entry_line_full(e: &StoreEntry) -> String {
     format!("{prov}{tag}{sep}{}: {body}", e.id)
 }
 
-/// `pk.slug(s, cap=60)`: the latch name's slug, the same as the old hook's latch path.
-fn pk_slug(s: &str) -> String {
-    let replaced: String = s
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
-        .collect();
-    let low = replaced.trim_matches('-').to_lowercase();
-    let cut: String = low.chars().take(60).collect();
-    if cut.is_empty() {
-        "default".to_string()
-    } else {
-        cut
-    }
-}
-
 /// A manifest's bundle name is one plain file name: never a path out of the scope dir.
 fn safe_bundle_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
@@ -1035,6 +1087,7 @@ fn read_json(path: &Path) -> Option<Value> {    match fleetd_infra::fs::read_reg
     }
 }
 
+// writes: fleet's own
 fn write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1287,6 +1340,23 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_resolves_the_very_folders_the_publisher_writes() {
+        let s = Scratch::new("one-folder");
+        let projects = json!({"projects": {"alpha": {"name": "alpha", "path": "/srv/alpha"}, "beta": {"name": "beta", "path": "/srv/beta"}}});
+        fs::write(s.global.join("registry.json"), projects.to_string()).unwrap();
+        entry(&s.global.join("premises"), "push-guard", 0.10, "Check the branch first.", "route:act.cmd.git.push", "");
+        let settings = settings(&["push-guard"]);
+        publish(&s.global, &settings, &environ(), now());
+        let written: BTreeSet<PathBuf> = fs::read_dir(door_index_root(&s.global)).unwrap().flatten().map(|e| e.path())
+            .filter(|p| p.join("manifest.json").is_file()).collect();
+        let read: BTreeSet<PathBuf> =
+            [None, Some("alpha"), Some("beta")].into_iter().map(|p| scope_dir(&s.global, &settings, p)).collect();
+        assert_eq!(read.len(), 3, "{read:?}");
+        assert_eq!(read, written);
+        assert_eq!(scope_dir(&s.global, &settings, Some("unregistered")), scope_dir(&s.global, &settings, None));
+    }
+
+    #[test]
     fn the_warm_door_store_reads_the_published_scope() {
         let s = Scratch::new("warm");
         fs::write(s.global.join("registry.json"), json!({"projects": {}}).to_string()).unwrap();
@@ -1294,10 +1364,7 @@ mod tests {
         let settings = settings(&["push-guard"]);
         let report = publish(&s.global, &settings, &environ(), now());
         let service = crate::door_store::DoorStoreWarmService::start(crate::door_store::DoorStoreConfig::default()).unwrap();
-        let root = door_index_root(&s.global);
-        assert_eq!(service.warm_root(&root), 1);
-        let key = scope_key(None, &adopted_dir(&s.global, &environ()), &scope_rules(&s.global, &settings));
-        match service.read_scope(&root.join(key), true) {
+        match service.read_scope(&scope_dir(&s.global, &settings, None), true) {
             crate::door_store::ScopeRead::Ok(snap) => {
                 assert!(snap.routes.iter().any(|r| r == "act.cmd.git.push"));
                 assert_eq!(snap.scopes_generation, report.scopes_generation.unwrap());

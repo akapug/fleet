@@ -3,6 +3,8 @@
   "client.ssh_server_alive_s": 5,
   "client.ssh_server_alive_count": 3,
   "client.ssh_mux_answer_s": 10,
+  "client.ssh_master_unit_s": 3,
+  "client.wait_carrier_s": 30,
   "client.follow_patience_s": 1800,
   "client.keep_on_loss": 1,
   "client.door_probe_s": 2,

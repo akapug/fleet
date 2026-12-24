@@ -1,7 +1,7 @@
 
 use crate::settings::Settings;
 use crate::text::repr;
-use crate::{argv, clock, Tasks};
+use crate::{argv, clock, Tasks, TaskUnion};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::pyjson::{self, PyJson};
 use serde_json::{json, Map, Value};
@@ -68,18 +68,20 @@ fn verb(tasks: &Tasks, st: &Settings, words: &[String]) -> CliAnswer {
     let mut rows = Default::default();
     let mut propose = false;
     if sweeping {
-        match tasks.task_rows(st) {
-            Ok(read) => (rows, propose) = (read, true),
+        match fold_read(st, tasks) {
+            // `serve` ages the view itself; the routed union's rows are the same read's second half and stay unused here.
+            Ok((view, _rows)) => (rows, propose) = (view, true),
             Err(why) => unavailable.push(format!(
                 "task fold unread: {why}; the propose-dispatch half is closed on an unread fold, so nothing was proposed"
             )),
         }
     }
     let post = propose && !words.iter().any(|w| w == "--dry-run" || w == "--ensure-timer");
-    serve(tasks.root(), st, words, &rows, post, &unavailable)
+    let store = tasks.chat_store();
+    serve(tasks.root(), &store, st, words, &rows, post, &unavailable)
 }
 
-fn serve(root: &Path, st: &Settings, words: &[String], rows: &crate::union::View, post: bool, unavailable: &[String]) -> CliAnswer {
+fn serve(root: &Path, store: &fleetd_chat::ChatStore, st: &Settings, words: &[String], rows: &crate::union::View, post: bool, unavailable: &[String]) -> CliAnswer {
     if words.is_empty() || matches!(words[0].as_str(), "-h" | "--help" | "help") {
         return CliAnswer::out(0, lines(USAGE));
     }
@@ -106,7 +108,7 @@ fn serve(root: &Path, st: &Settings, words: &[String], rows: &crate::union::View
         return CliAnswer::out(0, vec!["stale.sweep is off; nothing swept".into()]);
     }
     let dry = has("--dry-run");
-    let poster = |owner: &str, text: &str, key: &str| post_digest(root, st, owner, text, key);
+    let poster = |owner: &str, text: &str, key: &str| post_digest(store, st, owner, text, key);
     let report = sweep(root, st, rows, clock::now(), !dry, has("--quiet"), post.then_some(&poster as &dyn Fn(&str, &str, &str) -> Result<bool, String>), unavailable);
     if has("--json") {
         return CliAnswer::out(if report.unavailable.is_empty() { 0 } else { 1 }, vec![pyjson::dumps_indented(&report.json(), 1)]);
@@ -122,6 +124,13 @@ struct Item {
     owner: String,
     title: String,
     age_s: i64,
+}
+
+struct Late {
+    id: String,
+    owner: String,
+    title: String,
+    past_s: i64,
 }
 
 fn stamp(value: Option<&Value>) -> Option<f64> {
@@ -162,6 +171,36 @@ fn aged<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, R>, 
     (out, unmeasured)
 }
 
+/// A row's due is read the way its own clock reads it: a number as an instant, a stamp as its instant. A row with NO due
+/// at all is neither late nor unread — an open row with no clock is what `fab task add`'s own `--recheck` answers, and
+/// counting it either way would be reading a missing number as a fault. A due that IS there and does not read is the
+/// unread one, counted and named. A row the fold answers as CLOSED is not late, in either record's word
+/// (`crate::record::closed`: a native row's `state`, a routed row's `status`).
+fn due_past<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, R>, now: f64, bound: u64) -> (Vec<Late>, u64) {
+    let (mut out, mut unread) = (Vec::new(), 0);
+    for (id, row) in rows {
+        let row: &Map<String, Value> = row.borrow();
+        if crate::record::closed(row) {
+            continue;
+        }
+        let held = row.get("due").filter(|v| !matches!(v, Value::Null | Value::Bool(false)));
+        let Some(due) = held.and_then(|v| stamp(Some(v))) else {
+            // No due at all is not a fault; a due that is there and does not read is, and is counted.
+            if held.is_some() {
+                unread += 1;
+            }
+            continue;
+        };
+        let past = now - due;
+        if past < bound as f64 {
+            continue;
+        }
+        out.push(Late { id: id.clone(), owner: text_of(row, "owner"), title: text_of(row, "title"), past_s: past as i64 });
+    }
+    out.sort_by(|a, b| b.past_s.cmp(&a.past_s).then_with(|| a.id.cmp(&b.id)));
+    (out, unread)
+}
+
 fn fmt_age(seconds: i64) -> String {
     if seconds >= 86_400 {
         format!("{}d", seconds / 86_400)
@@ -172,22 +211,35 @@ fn fmt_age(seconds: i64) -> String {
     }
 }
 
-fn digest(owner: &str, items: &[&Item], bound: u64) -> String {
+fn digest(owner: &str, items: &[&Item], bound: u64, late: &[&Late]) -> String {
     let mut out = vec![format!("fleet stale sweep: {} row(s) untouched past {}{}", items.len(), fmt_age(bound as i64), if owner.is_empty() { " (no owner recorded)" } else { "" })];
     for item in items {
         let title = if item.title.is_empty() { String::new() } else { format!("\"{}\" ", item.title.chars().take(60).collect::<String>()) };
         out.push(format!("  {:<14} {:<6} {title}-> CONCUR to keep it, OVERRULE with why", item.id, fmt_age(item.age_s)));
     }
+    // An owner's late rows are named beside his untouched ones, never folded into them: a row untouched for three days
+    // and a row two weeks past its own due are two different asks, and the owner answers them differently.
+    if !late.is_empty() {
+        out.push(format!("  {} row(s) past their own due:", late.len()));
+        for item in late {
+            let title = if item.title.is_empty() { String::new() } else { format!("\"{}\" ", item.title.chars().take(60).collect::<String>()) };
+            out.push(format!("  {:<14} {:<6} {title}-> late; move the due, or close it with a cause", item.id, fmt_age(item.past_s)));
+        }
+    }
     out.push("Reply CONCUR or OVERRULE per line, on the row in `fab task`.".into());
     out.join("\n")
 }
 
-fn fingerprint(owner: &str, items: &[&Item]) -> String {
+fn fingerprint(owner: &str, items: &[&Item], late: &[&Late]) -> String {
     let mut ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
     ids.sort();
     let mut days: Vec<i64> = items.iter().map(|i| i.age_s.div_euclid(86_400)).collect();
     days.sort();
-    let key = pyjson::dumps_value(&json!([owner, ids, days]), None, true);
+    let mut late_ids: Vec<&str> = late.iter().map(|i| i.id.as_str()).collect();
+    late_ids.sort();
+    let mut late_days: Vec<i64> = late.iter().map(|i| i.past_s.div_euclid(86_400)).collect();
+    late_days.sort();
+    let key = pyjson::dumps_value(&json!([owner, ids, days, late_ids, late_days]), None, true);
     fleetd_infra::crypto::sha256_hex(key.as_bytes())[..16].to_owned()
 }
 
@@ -244,10 +296,9 @@ fn record(path: &Path, latched: &Map<String, Value>, now: f64) -> bool {
 
 use std::os::unix::fs::DirBuilderExt;
 
-fn post_digest(root: &Path, st: &Settings, _owner: &str, text: &str, key: &str) -> Result<bool, String> {
-    let store = fleetd_chat::ChatStore::new(root.join(&st.chat_dir), root);
-    let seed = fleetd_chat::agreement::load_machine_seed(&store).ok().flatten();
-    fleetd_chat::post::machine_row(&store, &st.alerts_room, SENDER, text, seed.as_ref(), Some(key))
+fn post_digest(store: &fleetd_chat::ChatStore, st: &Settings, _owner: &str, text: &str, key: &str) -> Result<bool, String> {
+    let seed = fleetd_chat::agreement::load_machine_seed(store).ok().flatten();
+    fleetd_chat::post::machine_row(store, &st.alerts_room, SENDER, text, seed.as_ref(), Some(key))
         .map(|row| row.id.is_some_and(|id| !id.is_empty()))
         .map_err(|e| format!("ChatError: {e}"))
 }
@@ -261,6 +312,9 @@ struct Report {
     unmeasured: u64,
     unavailable: Vec<String>,
     bound_s: u64,
+    late: usize,
+    late_unread: u64,
+    due_bound_s: u64,
     at: f64,
 }
 
@@ -277,6 +331,9 @@ impl Report {
             ("unmeasured".into(), n(self.unmeasured)),
             ("unavailable".into(), PyJson::Array(self.unavailable.iter().map(|w| s(w)).collect())),
             ("bound_s".into(), n(self.bound_s)),
+            ("late".into(), n(self.late as u64)),
+            ("late_unread".into(), n(self.late_unread)),
+            ("due_bound_s".into(), n(self.due_bound_s)),
             ("at".into(), PyJson::Float(self.at)),
         ])
     }
@@ -304,6 +361,9 @@ impl Report {
         if self.unmeasured > 0 {
             out.push(format!("  {} open row(s) carry no readable stamp: never age-measurable, counted not dropped", self.unmeasured));
         }
+        if self.late > 0 || self.late_unread > 0 {
+            out.push(format!("  {} open row(s) past their own due by more than {}; {} carry a due that does not read", self.late, fmt_age(self.due_bound_s as i64), self.late_unread));
+        }
         out
     }
 }
@@ -314,6 +374,12 @@ type Poster<'a> = &'a dyn Fn(&str, &str, &str) -> Result<bool, String>;
 fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings, rows: &BTreeMap<String, R>, now: f64, post: bool, quiet: bool, poster: Option<Poster>, unavailable: &[String]) -> Report {
     let bound = st.stale_untouched_after_s;
     let (items, unmeasured) = aged(rows, now, bound);
+    let due_after = st.stale_due_after_s;
+    let (late, late_unread) = due_past(rows, now, due_after);
+    let mut late_by_owner: BTreeMap<&str, Vec<&Late>> = BTreeMap::new();
+    for item in &late {
+        late_by_owner.entry(item.owner.as_str()).or_default().push(item);
+    }
     let mut by_owner: BTreeMap<&str, Vec<&Item>> = BTreeMap::new();
     for item in &items {
         by_owner.entry(item.owner.as_str()).or_default().push(item);
@@ -323,15 +389,31 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
     let held = if post { latch_lock(&path, st) } else { None };
     let mut latched = latched_rows(read_latch(&path));
     let (mut digests, mut kept, mut failed, mut posted) = (Vec::new(), 0, Vec::new(), Vec::new());
-    for (owner, group) in &by_owner {
-        let print = fingerprint(owner, group);
+    let mut owners: Vec<&str> = by_owner.keys().copied().collect();
+    // An owner with no untouched row but a row past its own due is named too: the ledger's parking lot is answered for
+    // every owner the fold holds, not only the ones a three-day bound happens to reach.
+    for owner in late_by_owner.keys() {
+        if !owners.iter().any(|o| o == owner) {
+            owners.push(owner);
+        }
+    }
+    owners.sort();
+    for owner in owners {
+        let group = by_owner.get(owner).map_or(&[][..], |v| &v[..]);
+        let late_group = late_by_owner.get(owner).map_or(&[][..], |v| &v[..]);
+        let print = fingerprint(owner, group, late_group);
         let still = |item: &&Item| still_latched(latched.get(&item.id), &print, now, st.stale_repropose_s);
-        if group.iter().all(still) {
+        let late_still = |item: &&Late| still_latched(latched.get(&item.id), &print, now, st.stale_repropose_s);
+        // An ask is held only when there IS one and every row of it is still latched. `all` over an empty group is
+        // vacuously true, so an owner with no untouched row but a row past its own due would be held by nothing.
+        let held = (!group.is_empty() || !late_group.is_empty()) && group.iter().all(still) && late_group.iter().all(late_still);
+        if held {
             kept += group.len();
             continue;
         }
-        let fresh: Vec<String> = group.iter().filter(|i| !still(i)).map(|i| i.id.clone()).collect();
-        let text = digest(owner, group, bound);
+        let mut fresh: Vec<String> = group.iter().filter(|i| !still(i)).map(|i| i.id.clone()).collect();
+        fresh.extend(late_group.iter().filter(|i| !still_latched(latched.get(&i.id), &print, now, st.stale_repropose_s)).map(|i| i.id.clone()));
+        let text = digest(owner, group, bound, late_group);
         digests.push((if owner.is_empty() { "(unowned)".to_owned() } else { owner.to_string() }, text.clone()));
         if !post || quiet {
             continue;
@@ -356,7 +438,7 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
         record(&path, &latched, now);
     }
     drop(held);
-    Report { swept: items.len(), digests, posted, failed, latched: kept, unmeasured, unavailable: unavailable.to_vec(), bound_s: bound, at: now }
+    Report { swept: items.len(), digests, posted, failed, latched: kept, unmeasured, unavailable: unavailable.to_vec(), bound_s: bound, late: late.len(), late_unread, due_bound_s: due_after, at: now }
 }
 
 fn doctor(root: &Path, st: &Settings) -> CliAnswer {
@@ -379,35 +461,83 @@ fn doctor(root: &Path, st: &Settings) -> CliAnswer {
 
 pub const TICK_USAGE: &str = "usage: fleetd tick stale run [--state-root DIR] [--dry-run] [--quiet] [--json]";
 
-pub fn read_ledgers(projects: &[String], fab: &Path) -> (BTreeMap<String, Map<String, Value>>, Vec<String>) {
-    read_ledgers_with(projects, fab, None)
+/// The resident's own fold over `tasks`' root, the read `fab task list` answers through, in the (id, row) shape [`sweep`] ages.
+pub fn read_fold(st: &Settings, tasks: &Tasks) -> Result<BTreeMap<String, Map<String, Value>>, String> {
+    let (view, _rows) = fold_read(st, tasks)?;
+    Ok(view.iter().map(|(id, row)| (id.clone(), (**row).clone())).collect())
 }
 
-/// [`read_ledgers`] resolving each project through the fleet registry under `root` before `ledger-routes.json`.
-pub fn read_ledgers_in(projects: &[String], fab: &Path, root: &Path) -> (BTreeMap<String, Map<String, Value>>, Vec<String>) {
-    if !crate::custodyserve::has_registry(root) {
-        return read_ledgers(projects, fab);
+/// [`Tasks::task_union`], the one read the sweep and the timer age. The record is live: the resident appends to it while a
+/// cold read verifies its seal, so the append's race is re-proved a bounded few times before the read says it cannot. Any
+/// other Err — an absent record, a torn chain, a bound spent — is the record's own answer and refuses on the first read.
+fn fold_read(st: &Settings, tasks: &Tasks) -> Result<TaskUnion, String> {
+    let path = tasks.root().join(&st.ledger_file);
+    let held = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
+    if !held {
+        return Err(format!("the task record {} is absent", path.display()));
     }
-    read_ledgers_with(projects, fab, Some(root))
-}
-
-fn read_ledgers_with(projects: &[String], fab: &Path, root: Option<&Path>) -> (BTreeMap<String, Map<String, Value>>, Vec<String>) {
-    let (mut rows, mut unavailable) = (BTreeMap::new(), Vec::new());
-    for project in projects {
-        let path = match root {
-            Some(r) => crate::burndown::ledger_path_in(fab, r, project),
-            None => crate::burndown::ledger_path(fab, project),
-        };
-        match crate::burndown::latest_rows(&path) {
-            Ok(read) => rows.extend(read),
-            Err(e) => unavailable.push(format!("{project}'s ledger {}: {e}", path.display())),
+    let mut why = String::new();
+    for attempt in 0..READ_VERIFY_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(st.ledger.lock_poll);
+        }
+        match read_once(tasks, st, attempt) {
+            Ok(read) => return Ok(read),
+            Err(read) => {
+                // Only the append's race is re-proved. An absent, torn or unreadable record refuses on the first read and
+                // stays the UNKNOWN it is.
+                if !the_append_race(&read) {
+                    return Err(read);
+                }
+                why = read;
+            }
         }
     }
-    (rows, unavailable)
+    Err(why)
 }
 
+/// One read of the record. Under `#[cfg(test)]` a seam stands in for the read itself, answering what the read would
+/// answer for that attempt, so the re-prove is measured at a boundary instead of racing a timer: no test forces a real
+/// record to move, and a test can make a read refuse under the words it really refused under.
+#[cfg(test)]
+fn read_once(tasks: &Tasks, st: &Settings, attempt: usize) -> Result<TaskUnion, String> {
+    let seam = READ_VERIFY_SEAM.lock().unwrap_or_else(|e| e.into_inner());
+    // The seam stands in for the read whatever it would have answered: a test makes the read refuse under the words a
+    // real read really refused under, and counts every attempt.
+    if let Some(words) = seam.as_ref().and_then(|hook| hook(attempt)) {
+        return Err(words);
+    }
+    tasks.task_union(st)
+}
+
+#[cfg(not(test))]
+fn read_once(tasks: &Tasks, st: &Settings, _attempt: usize) -> Result<TaskUnion, String> {
+    tasks.task_union(st)
+}
+
+/// The bounded re-prove, `ledger.lock_poll` apart — the cadence the ledger's own waits poll at, and the same bound
+/// `fleetd-chat`'s owner cards already read their ledger under (`fleetd_chat::owner_cards::READ_VERIFY_ATTEMPTS`, the
+/// append's race named in its `read`). A record that keeps moving, or is really torn, still refuses once the bound is
+/// spent, and its refusal is the pass's UNAVAILABLE, never the zero of "nothing stale".
+const READ_VERIFY_ATTEMPTS: usize = 3;
+
+/// The append's race: a writer seals the record's chain while this read's cold verify checks it, and the verify's closing
+/// compare then reads a ledger that moved under it (fleetd-infra `fs::chain::verify_inner`: "ledger changed during causal
+/// verification", "causal chain changed during verification"). Any other Err is the record's own answer and is not
+/// re-proved: an absent, torn or unreadable record refuses on the first read and stays the UNKNOWN it is.
+fn the_append_race(why: &str) -> bool {
+    why.contains("changed during") && why.contains("verification")
+}
+
+/// The read's own words for one attempt, in place of the real read's Err. Never set outside `#[cfg(test)]`.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+static READ_VERIFY_SEAM: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(usize) -> Option<String> + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
 pub fn tick(root: &Path, st: &Settings, rows: &BTreeMap<String, Map<String, Value>>, unavailable: &[String], dry: bool, quiet: bool, as_json: bool) -> (i32, String, String) {
-    let poster = |owner: &str, text: &str, key: &str| post_digest(root, st, owner, text, key);
+    let store = fleetd_chat::store::resolve_chat_store(root, None);
+    let poster = |owner: &str, text: &str, key: &str| post_digest(&store, st, owner, text, key);
     let report = sweep(root, st, rows, clock::now(), !dry, quiet, (!dry).then_some(&poster as &dyn Fn(&str, &str, &str) -> Result<bool, String>), unavailable);
     let mut out = String::new();
     if as_json {
@@ -422,6 +552,9 @@ pub fn tick(root: &Path, st: &Settings, rows: &BTreeMap<String, Map<String, Valu
         }
         let status = if dry { "would post".to_owned() } else { format!("{} posted", report.posted.len()) };
         out.push_str(&format!("staletick: {} aged row(s), {} digest(s) {status}, {} latched\n", report.swept, report.digests.len(), report.latched));
+        if report.late > 0 || report.late_unread > 0 {
+            out.push_str(&format!("staletick: {} open row(s) past their own due by more than {}, {} carry a due that does not read\n", report.late, fmt_age(report.due_bound_s as i64), report.late_unread));
+        }
     }
     let mut err = String::new();
     for why in &report.unavailable {
@@ -466,5 +599,96 @@ mod hardening_w3_tests {
             res.as_ref().is_err_and(|e| e.contains("bound")),
             "oversized latch must fail the byte bound, got: {res:?}"
         );
+    }
+
+    /// danger: false-green: the append's race is the ONLY Err re-proved.
+    #[test]
+    fn a_torn_record_refuses_on_the_first_read_and_a_moving_one_spends_its_reproves() {
+        let dir = std::env::temp_dir().join(format!("g5-w3-stale-reprove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = Settings::from_values(&Map::new()).unwrap();
+        st.ledger.lock_poll = std::time::Duration::from_millis(1);
+
+        // Phase one: a record that holds bytes no ledger can hold. Its refusal is the record's own, and it is read once.
+        std::fs::write(dir.join(&st.ledger_file), "this is not an append chain\n".repeat(64)).unwrap();
+        let torn = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = torn.clone();
+        *READ_VERIFY_SEAM.lock().unwrap() = Some(std::sync::Arc::new(move |_n| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some("unknown or torn legacy append chain".to_owned())
+        }));
+        let read = read_fold(&st, &Tasks::open(&dir));
+        let why = read.expect_err("a torn record is an UNKNOWN, never a fold");
+        assert!(!the_append_race(&why), "the torn record's refusal is not the append's race, got: {why}");
+        assert_eq!(torn.load(std::sync::atomic::Ordering::SeqCst), 1, "a real refusal is read once, got {torn:?}");
+
+        // Phase two: a record that keeps moving under the read. The re-prove is bounded and the last word is still
+        // UNAVAILABLE, never the zero of "nothing stale".
+        std::fs::write(dir.join(&st.ledger_file), format!("{}\n", json!({"id": "task/1", "kind": "task", "state": "open"}))).unwrap();
+        let moving = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = moving.clone();
+        *READ_VERIFY_SEAM.lock().unwrap() = Some(std::sync::Arc::new(move |_n| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some("ledger changed during causal verification".to_owned())
+        }));
+        let read = read_fold(&st, &Tasks::open(&dir));
+        *READ_VERIFY_SEAM.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+        let why = read.expect_err("a record that keeps moving is an UNKNOWN, never a fold");
+        assert_eq!(why, "ledger changed during causal verification");
+        assert_eq!(
+            moving.load(std::sync::atomic::Ordering::SeqCst),
+            READ_VERIFY_ATTEMPTS,
+            "the re-prove is bounded by READ_VERIFY_ATTEMPTS, spent on the last attempt"
+        );
+    }
+
+    /// The append's race is named by the ledger's own closing compare (fleetd-infra `fs::chain::verify_inner`); the record
+    /// that is merely absent, or torn, refuses under words this must NOT match.
+    #[test]
+    fn only_the_append_race_is_reproved_and_no_other_refusal() {
+        for race in [
+            "ledger changed during causal verification",
+            "causal chain changed during verification",
+        ] {
+            assert!(the_append_race(race), "{race:?} is the append's race");
+        }
+        for not in [
+            "unknown or torn legacy append chain",
+            "causal chain content mismatch",
+            "the task record /x/follow.jsonl is absent",
+        ] {
+            assert!(!the_append_race(not), "{not:?} is the record's own answer, not the append's race");
+        }
+    }
+
+    #[test]
+    fn stale_tick_posts_to_live_front_chat_store_not_global_chat() {
+        let dir = std::env::temp_dir().join(format!("g5-stale-split-chat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let front = dir.join(fleetd_chat::store::FRONT_STATE_DIR);
+        std::fs::create_dir_all(front.join("chat")).unwrap();
+        let st = Settings::load(&dir).unwrap();
+        let old = clock::now() - (st.stale_untouched_after_s as f64 + 3600.0);
+        let mut rows = BTreeMap::new();
+        rows.insert(
+            "task/777".to_owned(),
+            json!({"id": "task/777", "status": "open", "owner": "seat-a", "title": "aged item", "last_updated": old})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+
+        let (rc, _out, err) = tick(&dir, &st, &rows, &[], false, false, false);
+        let store = fleetd_chat::store::resolve_chat_store(&dir, None);
+        let posted = fleetd_chat::read::read_room_all(&store, &st.alerts_room).unwrap_or_default();
+        let stale_exists = dir.join("chat").join(format!("{}.jsonl", st.alerts_room)).exists();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(rc, 0, "stale tick failed: {err}");
+        assert!(!stale_exists, "stale sweep must not write into stale <global>/chat/alerts.jsonl");
+        assert_eq!(posted.len(), 1, "digest must land in live front chat store: {posted:?}");
+        assert!(posted[0].text.as_deref().unwrap_or_default().contains("task/777"));
     }
 }

@@ -3,9 +3,10 @@
 //! `sessions.cv_tmpdir`, `door.hook_homes`) is read through [`crate::duty::DutyHostSettings`] with zero
 //! hardcoded defaults.
 
-use crate::duty::DutyHostSettings;
+use crate::duty::{refuse_lines, DutyHostSettings};
 use crate::host::Settings as _;
 use crate::pytext::{clip, one_line, py_repr, py_str, truthy};
+use crate::sessions_catalog::{apply_cv_env, bound_g, seat_claude_roots};
 use fleetd_infra::argv::asks_help;
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::time::UtcTimestamp;
@@ -27,10 +28,6 @@ const CV_CLAUSE: &str = "cv is not installed — it installs from github.com/emb
 /// Bounded head read for transcript peek (200 lines up to 512 KiB, never reading a whole large transcript).
 const PEEK_HEAD_BYTES: u64 = 512 * 1024;
 const PEEK_MAX_LINES: usize = 200;
-
-fn refuse_lines(rc: i32, text: &str) -> CliAnswer {
-    CliAnswer { lines: Vec::new(), notes: text.split('\n').map(str::to_owned).collect(), rc }
-}
 
 fn absent_line(feature: &str) -> String {
     format!("{feature}: {CV_CLAUSE}")
@@ -103,67 +100,6 @@ fn setting_num(settings: &DutyHostSettings<'_>, key: &str) -> Result<f64, String
     if f.is_finite() && f >= 0.0 { Ok(f) } else { Err(format!("{key} is not a non-negative finite number")) }
 }
 
-fn format_bound_g(bound: f64) -> String {
-    if bound.fract() == 0.0 && bound.abs() < 1e15 {
-        format!("{}", bound as i64)
-    } else {
-        format!("{bound}")
-    }
-}
-
-fn os_error_class(e: &std::io::Error) -> &'static str {
-    match e.kind() {
-        std::io::ErrorKind::NotFound => "FileNotFoundError",
-        std::io::ErrorKind::PermissionDenied => "PermissionError",
-        _ => "OSError",
-    }
-}
-
-fn seat_claude_roots(global: &Path) -> Vec<String> {
-    let root = global.join("seats");
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return Vec::new();
-    };
-    let mut out = BTreeSet::new();
-    for entry in entries.flatten() {
-        let fam = entry.path();
-        let mut found = vec![fam.join("claude").join("projects")];
-        if let Ok(instances) = std::fs::read_dir(fam.join("instances")) {
-            for inst in instances.flatten() {
-                found.push(inst.path().join("claude").join("projects"));
-            }
-        }
-        for path in found {
-            if path.is_dir() {
-                if let Ok(real) = std::fs::canonicalize(&path) {
-                    out.insert(real.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-    out.into_iter().collect()
-}
-
-fn apply_cv_env(cmd: &mut Command, global: &Path, tmpdir: Option<&str>) {
-    let mut roots: Vec<String> = std::env::var("CLUSTERVISION_CLAUDE_ROOTS")
-        .unwrap_or_default()
-        .split(':')
-        .filter(|part| !part.is_empty())
-        .map(str::to_owned)
-        .collect();
-    for seat_root in seat_claude_roots(global) {
-        if !roots.contains(&seat_root) {
-            roots.push(seat_root);
-        }
-    }
-    if !roots.is_empty() {
-        cmd.env("CLUSTERVISION_CLAUDE_ROOTS", roots.join(":"));
-    }
-    if let Some(dir) = tmpdir.map(str::trim).filter(|s| !s.is_empty() && Path::new(s).is_dir()) {
-        cmd.env("TMPDIR", dir);
-    }
-}
-
 enum CvRows {
     Found(Vec<Map<String, Value>>),
     Absent,
@@ -182,13 +118,13 @@ fn cv_rows(global: &Path, settings: &DutyHostSettings<'_>) -> CvRows {
         Err(why) => return CvRows::Why(why),
     };
     let tmpdir = match settings.get("sessions.cv_tmpdir") {
-        Ok(Value::String(s)) if !s.trim().is_empty() => Some(s),
-        _ => None,
+        Ok(Value::String(s)) => s,
+        _ => String::new(),
     };
 
     let mut cmd = Command::new(&exe);
     cmd.args(["ls", "--json"]);
-    apply_cv_env(&mut cmd, global, tmpdir.as_deref());
+    apply_cv_env(&mut cmd, global, tmpdir.trim());
 
     let got = match fleetd_infra::child::capped(
         &mut cmd,
@@ -198,12 +134,12 @@ fn cv_rows(global: &Path, settings: &DutyHostSettings<'_>) -> CvRows {
     ) {
         Ok(g) => g,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CvRows::Absent,
-        Err(e) => return CvRows::Why(format!("cv ls: {}", os_error_class(&e))),
+        Err(e) => return CvRows::Why(format!("cv ls: {}", fleetd_infra::unit_census::io_class(&e))),
     };
     if !got.finished() {
         return CvRows::Why(format!(
             "cv ls did not answer within {}s, so nothing is known about the sessions",
-            format_bound_g(bound)
+            bound_g(bound)
         ));
     }
     if !got.ok() {
@@ -269,7 +205,7 @@ fn user_text(message: &Value) -> &str {
 }
 
 fn peek_transcript(path: &Path) -> (String, String) {
-    let bytes = match fleetd_infra::fs::read_head(path, PEEK_HEAD_BYTES) {
+    let bytes = match fleetd_infra::transcript::head(path, PEEK_HEAD_BYTES) {
         Ok(b) => b,
         Err(_) => return (String::new(), String::new()),
     };
@@ -316,7 +252,7 @@ fn transcript_rows(global: &Path, settings: &DutyHostSettings<'_>) -> Vec<Map<St
             };
             for file in files.flatten() {
                 let name = file.file_name();
-                let Some(sid) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")) else {
+                let Some(sid) = name.to_str().and_then(fleetd_infra::transcript::stem) else {
                     continue;
                 };
                 let path = file.path();
@@ -521,166 +457,4 @@ fn session_ask(global: &Path, rest: &[String]) -> CliAnswer {
             format!("fleet expert ask {sid} {q_json}"),
         ],
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn scratch(tag: &str) -> PathBuf {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("fleetd-session-cli-{tag}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("_global")).unwrap();
-        dir
-    }
-
-    fn w(s: &str) -> Vec<String> {
-        s.split_whitespace().map(str::to_owned).collect()
-    }
-
-    #[test]
-    fn cut_verbs_bare_unknown_and_help_match_cli_contract() {
-        let root = scratch("cut");
-        let global = root.join("_global");
-
-        let bare = serve(&global, &global, &[]);
-        assert_eq!(bare.rc, 2);
-        assert!(bare.lines.is_empty());
-        assert_eq!(bare.notes.len(), 4);
-        assert!(bare.notes[0].starts_with("usage: fleet session ls | doctor-panes"));
-
-        for cut in ["checkpoint", "port", "rescue", "resume", "doctor-panes"] {
-            let got = serve(&global, &global, &[cut.to_owned()]);
-            assert_eq!(got.rc, 2, "{cut}");
-            assert!(got.notes[0].starts_with(&format!("fleet session {cut}: consolidated")), "{got:?}");
-        }
-
-        let help = serve(&global, &global, &w("--help"));
-        assert_eq!(help.rc, 2);
-        assert_eq!(help.notes, vec![SESSION_HELP_USAGE]);
-        assert_eq!(help.as_help(&w("session --help")).rc, 0);
-
-        let ls_help = serve(&global, &global, &w("ls --help"));
-        assert_eq!(ls_help.notes, vec!["usage: fleet session ls"]);
-
-        let ask_help = serve(&global, &global, &w("ask --help"));
-        assert_eq!(ask_help.notes, vec!["usage: fleet session ask <domain> <question...>"]);
-
-        let ls_extra = serve(&global, &global, &w("ls extra"));
-        assert_eq!(ls_extra.rc, 2);
-        assert_eq!(ls_extra.notes, vec!["fleet session: 'ls' is not served here"]);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn session_ls_reads_cv_and_handles_errors_and_transcript_fallback() {
-        let root = scratch("ls");
-        let global = root.join("_global");
-        let work = root.join("proj-x");
-        fs::create_dir_all(&work).unwrap();
-        fs::write(
-            global.join("registry.json"),
-            serde_json::json!({"projects": {"proj-x": {"path": work.to_string_lossy()}}}).to_string(),
-        )
-        .unwrap();
-
-        // Failing cv exit code -> rc 1 with `cv ls: rc=3`.
-        let bad_cv = root.join("bad-cv.sh");
-        fs::write(&bad_cv, "#!/bin/sh\nexit 3\n").unwrap();
-        fs::set_permissions(&bad_cv, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(
-            global.join("settings.json"),
-            serde_json::json!({"sessions.cv_exe": bad_cv.to_string_lossy(), "sessions.cv_tmpdir": ""}).to_string(),
-        )
-        .unwrap();
-        let failed = serve(&global, &global, &w("ls"));
-        assert_eq!(failed.rc, 1, "{failed:?}");
-        assert_eq!(failed.notes, vec!["fleet session ls: cv ls: rc=3"]);
-
-        // Absent cv -> falls back to transcript files under door.hook_homes.
-        let chome = root.join("claude-home");
-        let slug = chome.join("projects/-proj-x");
-        fs::create_dir_all(&slug).unwrap();
-        let sid = "12345678-aaaa-4bbb-8ccc-dddddddddddd";
-        fs::write(
-            slug.join(format!("{sid}.jsonl")),
-            format!(
-                "{}\n",
-                serde_json::json!({"type": "user", "cwd": work.to_string_lossy(), "message": {"content": [{"type": "text", "text": "hello  world"}]}})
-            ),
-        )
-        .unwrap();
-        fs::write(
-            global.join("settings.json"),
-            serde_json::json!({
-                "sessions.cv_exe": root.join("missing-cv").to_string_lossy(),
-                "sessions.cv_tmpdir": "",
-                "door.hook_homes": [chome.to_string_lossy()]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let fb = serve(&global, &global, &w("ls"));
-        assert_eq!(fb.rc, 0, "{fb:?}");
-        assert_eq!(
-            fb.lines[0],
-            "fleet session ls: cv is not installed — it installs from github.com/emberian/cv; listing transcripts without it"
-        );
-        assert_eq!(fb.lines[1], "fleet session ls — 1 sessions (transcript files, cv absent)");
-        assert!(fb.lines[2].contains("12345678-aaa") && fb.lines[2].contains("proj-x") && fb.lines[2].contains("hello world"), "{fb:?}");
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn session_ask_selects_freshest_claude_expert_and_writes_classifier() {
-        let root = scratch("ask");
-        let global = root.join("_global");
-
-        assert!(writes(&w("ask proj what")));
-        assert!(!writes(&w("ask --help")));
-        assert!(!writes(&w("ls")));
-        assert!(!writes(&[]));
-
-        let none = serve(&global, &global, &w("ask seats why?"));
-        assert_eq!(none.rc, 0);
-        assert_eq!(
-            none.lines,
-            vec!["no expert for domain 'seats'; cv search answers from the corpus: cv search -- 'why?'"]
-        );
-
-        fs::write(
-            global.join("session-experts.json"),
-            serde_json::json!({
-                "sid-1": {"domain": "seats", "last_refreshed": "2026-12-10T00:00:00Z"},
-                "sid-2": {"domain": "seats", "harness": "claude", "last_refreshed": "2026-12-12T00:00:00Z", "handoff": "h.md"},
-                "sid-3": {"domain": "seats", "harness": "codex", "last_refreshed": "2026-12-13T00:00:00Z"}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let hit = serve(&global, &global, &w("ask seats why?"));
-        assert_eq!(hit.rc, 0);
-        assert_eq!(
-            hit.lines,
-            vec![
-                "expert for 'seats': sid-2 (handoff h.md)",
-                "fleet expert ask sid-2 \"why?\""
-            ]
-        );
-
-        fs::write(global.join("session-experts.json"), "{bad").unwrap();
-        let bad = serve(&global, &global, &w("ask seats why?"));
-        assert_eq!(bad.rc, 1);
-        assert!(bad.notes[0].starts_with("expert registry: UNKNOWN ("), "{bad:?}");
-
-        let _ = fs::remove_dir_all(&root);
-    }
 }

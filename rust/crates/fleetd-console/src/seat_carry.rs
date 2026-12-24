@@ -1,6 +1,6 @@
 
 use crate::backing::read_cached_append_tail_bytes;
-use crate::seat_card::{badge, read_file_bounded, read_json_doc, regular_file_present, str_opt};
+use crate::seat_card::{badge, badge_standing, read_file_bounded, read_json_doc, regular_file_present, str_opt};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -19,6 +19,8 @@ struct CarryScore {
     owner_total: u64,
     owner_drop: bool,
     safety_bad: bool,
+    /// The row holds both owner-word counts: without them 0/0 is no reading.
+    counted: bool,
 }
 
 /// Shared read-only snapshot of `_global/.state/powercompact` and `scores.jsonl`, loaded ONCE per
@@ -86,6 +88,7 @@ impl CarrySnapshot {
                     owner_total,
                     owner_drop: owner_kept < owner_total,
                     safety_bad: over_budget || !witness_ok,
+                    counted: ["owner_words_kept", "owner_words_total"].iter().all(|k| fid.and_then(|f| f.get(*k)).is_some_and(Value::is_u64)),
                 };
                 if let Some(seat) = str_opt(&obj, "seat") {
                     if scores_by_seat.get(seat).is_none_or(|prev| score.scored_at > prev.scored_at) {
@@ -104,6 +107,26 @@ impl CarrySnapshot {
         }
 
         Self { pc_dir, store_present, optin, scores_by_seat, scores_by_session, now }
+    }
+}
+
+/// The daily compaction check's record (fleetd-hooks powercompact/check.rs) as the Agents page shows it: its state, time,
+/// line of counts and the agents that lost something. No record, or one that does not read, is unknown.
+pub(crate) fn daily_check(state_root: &Path, max_bytes: usize) -> Value {
+    match read_json_doc(&state_root.join(".state/powercompact/check.json"), max_bytes) {
+        Ok(Some(doc)) => {
+            let hurt: std::collections::BTreeSet<&str> = doc
+                .get("findings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|f| f["state"] == "bad" || f["tell"] == true)
+                .filter_map(|f| f["seat"].as_str())
+                .collect();
+            json!({"state": doc.get("state"), "at": doc.get("at"), "late_after": doc.get("late_after"), "line": doc.get("line"), "agents": hurt})
+        }
+        Ok(None) => json!({"state": "unknown", "line": "it has not run yet"}),
+        Err(why) => json!({"state": "unknown", "line": format!("its record does not read: {why}")}),
     }
 }
 
@@ -238,6 +261,9 @@ pub(crate) fn eval_carry(
                 age,
             );
         }
+        if !sc.counted {
+            return badge_aged("unknown", "last compaction's score holds no count of the owner's messages", age);
+        }
         return badge_aged(
             "green",
             format!(
@@ -258,7 +284,7 @@ pub(crate) fn eval_carry(
     if let Some((entry, harness)) = optin {
         // An explicit opt-out reads "opted out" (yellow), never red, whatever the seat's state.
         if fleetd_seats::carryoptin::entry_override(entry) == Some(false) {
-            return badge("yellow", "opted out of memory carry (optin-seats.json)");
+            return badge_standing("opted out of memory carry (optin-seats.json)");
         }
         if fleetd_seats::carryoptin::power_compact(entry, harness.as_deref()) {
             if let Some(age) = carry_file_age {
@@ -270,7 +296,7 @@ pub(crate) fn eval_carry(
             if state_is_down_intent(state) {
                 return badge("unknown", "opted in; no active session carry file");
             }
-            return badge("yellow", "opted in; no carry file written for this session yet");
+            return badge_standing("opted in; no carry file written for this session yet");
         }
         return badge("unknown", "harness has no memory carry mechanism");
     }
@@ -306,7 +332,7 @@ pub(crate) fn eval_carry(
             if state_is_down_intent(state) {
                 badge("unknown", "opted in; no active session carry file")
             } else {
-                badge("yellow", "opted in; no carry file written for this session yet")
+                badge_standing("opted in; no carry file written for this session yet")
             }
         } else {
             badge("unknown", "harness has no memory carry mechanism")

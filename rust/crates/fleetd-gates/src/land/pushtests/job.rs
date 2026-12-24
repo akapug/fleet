@@ -5,13 +5,11 @@
 
 use super::judge::{Answers, Receipt};
 use super::piecefork::{self, PieceKind, PlannedPiece};
-use super::select::{Unit, AUDIT};
+use super::select::{target_of, Unit, AUDIT};
 use super::super::git;
 use super::super::lander::{rung_queued, rung_running};
 use super::super::rung::{declare_rung_env, rung_expect, PlannedRungPart, RungMemoRow, RungPart, SplitStats};
 use super::{RungSettings, REPLACED_PREFIX};
-use crate::keeper::parts::free_slots;
-use crate::keeper::plan::QUIET_NODE_FLAG;
 use fleetd_infra::child::capped;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,12 +85,13 @@ pub struct Part {
 
 impl Part {
     pub fn receipt(&self) -> Receipt {
+        let target = target_of(&self.unit);
         let mut r = Receipt { executed: self.rc.is_some(), ..Receipt::default() };
         let mut stdout_test: Option<String> = None;
         for line in self.text.lines() {
             let line = line.trim_end();
             if let Some(rest) = line.strip_prefix("---- ").and_then(|l| l.strip_suffix(" stdout ----")) {
-                stdout_test = Some(format!("{}::{}", self.unit, rest.trim()));
+                stdout_test = Some(format!("{}::{}", target, rest.trim()));
                 continue;
             }
             if line == "failures:" || line.starts_with("test result: ") {
@@ -103,7 +102,7 @@ impl Part {
                     let item = item.trim();
                     if !name.trim().is_empty() && !item.is_empty() {
                         r.items
-                            .entry(format!("{}::{}", self.unit, name.trim()))
+                            .entry(format!("{}::{}", target, name.trim()))
                             .or_default()
                             .push(item.to_owned());
                     }
@@ -111,7 +110,7 @@ impl Part {
                 continue;
             }
             if let Some(name) = line.strip_prefix("test ").and_then(|l| l.strip_suffix(" ... FAILED")) {
-                r.failed.insert(format!("{}::{name}", self.unit));
+                r.failed.insert(format!("{}::{name}", target));
             } else if let Some(rest) = line.strip_prefix("test result: ") {
                 let count = |word: &str| -> usize {
                     rest.split(';').find_map(|f| f.trim().trim_start_matches("ok.").trim_start_matches("FAILED.").trim().strip_suffix(word)).and_then(|n| n.trim().parse().ok()).unwrap_or(0)
@@ -154,6 +153,8 @@ pub struct Ran {
     pub parts: Vec<Part>,
     pub out: String,
     pub nobase: BTreeMap<String, String>,
+    /// The fab jobs that ran the parts, as the client's RUNNING lines name them.
+    pub jobs: Vec<String>,
 }
 
 impl Ran {
@@ -230,6 +231,90 @@ fn runner(s: &RungSettings) -> Vec<String> {
     }
 }
 
+/// The words a job of `mode` over `units` runs, asking `cores` (word CORES_WORD): what `run_with_env` submits and what
+/// `prove_green` holds a stored job's record to.
+fn job_words(mode: &str, base: &str, units: &[&Unit], cores: u32, s: &RungSettings) -> Vec<String> {
+    let words = runner(s);
+    let mut argv: Vec<String> = ["bash", "-c", SCRIPT, "_", mode, base, &s.reruns.to_string(), &s.rust_test_threads.to_string(), &cores.to_string(), &words.len().to_string()].map(str::to_owned).to_vec();
+    argv.extend(words);
+    argv.extend(units.iter().map(|u| unit_word(u)));
+    argv
+}
+
+const CORES_WORD: usize = 8;
+
+fn unit_word(u: &Unit) -> String {
+    format!("{}={}", u.name, if u.audit { u.path.clone() } else { u.args.clone().unwrap_or_default() })
+}
+
+const PROOF_LOG_BYTES: usize = 64 * 1024 * 1024;
+
+/// Whether fab itself proves that `jobs` (a stored verdict's job ids, a space between two) ran every one of `units` green
+/// on `tree` against `base`: each job is a TEST that SUCCEEDED on that tree under this rung's own words, with no input,
+/// options, folder or env of its own, and its log holds every unit it was given, whole and green. Err says what is not
+/// proved; a fab that gives no answer proves nothing.
+pub(super) fn prove_green(root: &Path, base: &str, tree: &str, jobs: &str, units: &[&Unit], s: &RungSettings) -> Result<(), String> {
+    let ask = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let mut cmd = Command::new(&s.fab);
+        cmd.args(args).current_dir(root);
+        for name in git::SELECTION_ENV {
+            cmd.env_remove(name);
+        }
+        match capped(&mut cmd, None, Duration::from_secs(s.tests_submit_timeout_s), PROOF_LOG_BYTES) {
+            Ok(got) if got.ok() && !got.out.is_empty() => Ok(got.out),
+            _ => Err(format!("fab {} gave no answer", args[..3].join(" "))),
+        }
+    };
+    let mut owed: BTreeSet<String> = units.iter().map(|u| unit_word(u)).collect();
+    let mut passed = 0;
+    for id in jobs.split_whitespace() {
+        if !id.starts_with("job_") {
+            return Err(format!("it names no fab job ({id})"));
+        }
+        let doc: Value = fleetd_infra::json::decode(&ask(&["job", "get", id, "--json"])?).map_err(|_| format!("fab job get {id} did not read as a job"))?;
+        if doc["state"] != "SUCCEEDED" || doc["exit_code"] != 0 {
+            return Err(format!("job {id} is {} (exit {}), not SUCCEEDED", doc["state"], doc["exit_code"]));
+        }
+        if doc["kind"] != "TEST" {
+            return Err(format!("job {id} has kind {}, not TEST", doc["kind"]));
+        }
+        if doc["tree"] != tree {
+            return Err(format!("job {id} ran tree {}, not {tree}", doc["tree"]));
+        }
+        if let Some(own) = ["input", "test_options", "workdir"].into_iter().find(|k| !doc[*k].is_null()) {
+            return Err(format!("job {id} carried {own}"));
+        }
+        if !doc["env"].is_null() && doc["env"].as_object().is_none_or(|env| !env.is_empty()) {
+            return Err(format!("job {id} carried env"));
+        }
+        let argv: Vec<String> = serde_json::from_value(doc["argv"].clone()).unwrap_or_default();
+        let mut words = job_words("each", base, &[], 0, s);
+        if let Some(cores) = argv.get(CORES_WORD) {
+            words[CORES_WORD].clone_from(cores);
+        }
+        let Some(ran) = argv.strip_prefix(words.as_slice()).filter(|ran| !ran.is_empty()) else {
+            return Err(format!("job {id} did not run this rung's words on {base}"));
+        };
+        let log = ask(&["job", "log", id, "--offset", "0"])?;
+        let (parts, _) = parts(&String::from_utf8_lossy(&log));
+        if parts.len() != ran.len() {
+            return Err(format!("job {id}'s log holds {} of its {} modules", parts.len(), ran.len()));
+        }
+        for (word, part) in ran.iter().zip(&parts) {
+            let r = part.receipt();
+            if part.side != "tip" || word.split_once('=').map(|(name, _)| name) != Some(part.unit.as_str()) || !r.executed || !r.reds().is_empty() {
+                return Err(format!("job {id}'s log does not show {} whole and green", part.unit));
+            }
+            passed += r.passed;
+            owed.remove(word);
+        }
+    }
+    if let Some(unit) = owed.first() {
+        return Err(format!("no job it names ran {unit}"));
+    }
+    if passed == 0 { Err("its jobs ran no test".to_owned()) } else { Ok(()) }
+}
+
 /// The command that runs `unit` alone, as a REPRODUCE line names it.
 pub fn command_of(unit: &Unit, base: &str, s: &RungSettings) -> Vec<String> {
     match &unit.args {
@@ -263,7 +348,8 @@ pub fn run(
     wall: Duration,
     relay: &mut dyn FnMut(&str),
 ) -> Ran {
-    run_with_env(root, head, tree, base, mode, units, cores, s, floor, wall, None, false, relay)
+    let quiet_node = units.iter().any(|u| u.quiet);
+    run_with_env(root, head, tree, base, mode, units, cores, s, floor, wall, None, quiet_node, relay)
 }
 
 /// `run`'s first half in THIS process: the same argv, the same settings, but the job started detached
@@ -292,7 +378,7 @@ pub fn warm_detached(
     }
     argv.extend(["--", "bash", "-c", SCRIPT, "_", "each", base, "0", &s.rust_test_threads.to_string(), &cores.to_string(), &words.len().to_string()].map(str::to_owned));
     argv.extend(words);
-    argv.extend(units.iter().map(|u| format!("{}={}", u.name, if u.audit { u.path.clone() } else { u.args.clone().unwrap_or_default() })));
+    argv.extend(units.iter().map(|u| unit_word(u)));
     let mut cmd = Command::new(&s.fab);
     cmd.args(&argv).current_dir(root);
     for name in git::SELECTION_ENV {
@@ -324,7 +410,6 @@ pub(super) fn run_with_env(
     quiet_node: bool,
     relay: &mut dyn FnMut(&str),
 ) -> Ran {
-    let words = runner(s);
     let span = format!("{}:{cores}", s.cores_min.min(cores));
     let nonce = fleetd_infra::crypto::random_bytes::<12>().unwrap_or_else(|_| {
         let n = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -349,9 +434,8 @@ pub(super) fn run_with_env(
     if let Some(floor) = floor.filter(|f| f.is_finite() && *f >= 0.001) {
         argv.extend(["--min-core-speed".to_owned(), speed_words(floor)]);
     }
-    argv.extend(["--", "bash", "-c", SCRIPT, "_", mode, base, &s.reruns.to_string(), &s.rust_test_threads.to_string(), &cores.to_string(), &words.len().to_string()].map(str::to_owned));
-    argv.extend(words);
-    argv.extend(units.iter().map(|u| format!("{}={}", u.name, if u.audit { u.path.clone() } else { u.args.clone().unwrap_or_default() })));
+    argv.push("--".to_owned());
+    argv.extend(job_words(mode, base, units, cores, s));
     let mut cmd = Command::new(&s.fab);
     cmd.args(&argv).current_dir(root);
     for name in git::SELECTION_ENV {
@@ -362,7 +446,7 @@ pub(super) fn run_with_env(
         cmd.env("FAB_PUSH_WIDEN", if s.refusal_widen_active { "1" } else { "0" });
     }
     if let Some(env_map) = extra_env {
-        for key in ["FAB_EXPECT_S", "FAB_REPLACE_X", "FAB_EXCLUDE_HOSTS"] {
+        for key in ["FAB_EXPECT_S", "FAB_REPLACE_X", "FAB_EXCLUDE_HOSTS", "FAB_AVOID_HOSTS"] {
             if !env_map.contains_key(key) {
                 cmd.env_remove(key);
             }
@@ -378,7 +462,9 @@ pub(super) fn run_with_env(
     }
     let rc = (!expired).then_some(code);
     let (parts, nobase) = parts(&out);
-    Ran { rc, parts, out, nobase }
+    let jobs = out.lines().take_while(|l| !l.starts_with("PUSH-BEGIN ")).filter(|l| rung_running(l))
+        .find_map(|l| l.strip_prefix("fab: job ")?.split_once(':')).map(|(id, _)| id.to_owned()).into_iter().collect();
+    Ran { rc, parts, out, nobase, jobs }
 }
 
 /// Collect units that participate in splitting: any memo entry carrying a `"split"` key (object for a split module,
@@ -437,6 +523,27 @@ pub(super) fn parse_capacity_load(raw: &[u8]) -> Option<Map<String, Value>> {
     doc.get("nodes").and_then(Value::as_object).or_else(|| doc.as_object()).cloned()
 }
 
+const QUIET_NODE_FLAG: &str = "--quiet-node";
+/// Maximum slots materialized per host from untrusted `fab capacity --json` input.
+const MAX_SLOTS_PER_HOST: usize = 4096;
+
+fn free_slots(load: &Map<String, Value>, per: i64, speeds: &BTreeMap<String, f64>) -> Vec<(String, f64)> {
+    let per = per.max(1) as f64;
+    let mut out = Vec::new();
+    for (host, row) in load {
+        let Some(row) = row.as_object() else { continue };
+        let catalog = row.get("core_speed").and_then(Value::as_f64).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.0);
+        let speed = speeds.get(host).copied().filter(|s| s.is_finite() && *s != 0.0).unwrap_or(catalog);
+        let free = row.get("free_cores").and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(0.0);
+        let count = (free / per).floor().clamp(0.0, MAX_SLOTS_PER_HOST as f64) as usize;
+        for _ in 0..count {
+            out.push((host.clone(), speed));
+        }
+    }
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
 pub(super) fn fab_free_slots(fab: &str, root: &Path, cores: u32, timeout: Duration) -> (Vec<(String, f64)>, BTreeMap<String, f64>) {
     let mut cmd = Command::new(fab);
     cmd.args(["capacity", "--json"]).current_dir(root);
@@ -476,9 +583,9 @@ fn part_env(
     now: f64,
 ) -> BTreeMap<String, String> {
     let mut base = BTreeMap::new();
-    if let Ok(raw) = std::env::var("FAB_EXCLUDE_HOSTS") {
-        if !raw.trim().is_empty() {
-            base.insert("FAB_EXCLUDE_HOSTS".to_owned(), raw);
+    for name in ["FAB_EXCLUDE_HOSTS", "FAB_AVOID_HOSTS"] {
+        if let Some(raw) = std::env::var(name).ok().filter(|raw| !raw.trim().is_empty()) {
+            base.insert(name.to_owned(), raw);
         }
     }
     let expect = rung_expect(&part.modules, split, memo, s.memo_age_s as f64, cores, now);
@@ -491,7 +598,7 @@ pub(super) fn answer_job_cores(asked: &[&Unit], s: &RungSettings, wide_env: Opti
     let pieces: Vec<PlannedPiece> = asked
         .iter()
         .map(|u| PlannedPiece {
-            kind: if s.quiet_units.contains(&u.name) { PieceKind::Quiet } else { PieceKind::Piece },
+            kind: if u.quiet { PieceKind::Quiet } else { PieceKind::Piece },
             name: u.name.clone(),
         })
         .collect();
@@ -602,7 +709,7 @@ pub(super) fn run_parts(
             .map(|h| match h.join() {
                 Ok(pair) => pair,
                 Err(_) => (
-                    Ran { rc: Some(-1), parts: Vec::new(), out: "rung part worker panicked\n".to_owned(), nobase: BTreeMap::new() },
+                    Ran { rc: Some(-1), parts: Vec::new(), out: "rung part worker panicked\n".to_owned(), nobase: BTreeMap::new(), jobs: Vec::new() },
                     Vec::new(),
                 ),
             })
@@ -612,6 +719,7 @@ pub(super) fn run_parts(
     let mut all_parts = Vec::new();
     let mut out = String::new();
     let mut nobase = BTreeMap::new();
+    let mut jobs = Vec::new();
     for (ran, relayed) in results {
         for line in relayed {
             relay(&line);
@@ -624,8 +732,9 @@ pub(super) fn run_parts(
         all_parts.extend(ran.parts);
         out.push_str(&ran.out);
         nobase.extend(ran.nobase);
+        jobs.extend(ran.jobs);
     }
-    Ran { rc, parts: all_parts, out, nobase }
+    Ran { rc, parts: all_parts, out, nobase, jobs }
 }
 
 fn hold_deadline(s: &RungSettings) -> Option<Instant> {
@@ -979,51 +1088,9 @@ pub fn launch_order<'a>(units: &'a [Unit], memo: &Map<String, Value>) -> Vec<&'a
     out
 }
 
-pub fn rung_least(follow: bool, cores_min: u32) -> u32 {
-    if follow {
-        1
-    } else {
-        cores_min
-    }
-}
-
-pub fn rung_cores(cores: u32, least: u32, order: &[String], memo: &Map<String, Value>, max_age: u64, now: f64) -> u32 {
-    let (mut longest, mut total, mut unmeasured) = (0.0f64, 0.0f64, 0u32);
-    for name in order {
-        let seen = memo.get(name).filter(|v| now - v.get("at").and_then(Value::as_f64).unwrap_or(0.0) <= max_age as f64);
-        let took = seen.filter(|v| v.get("done").and_then(Value::as_bool) == Some(true)).and_then(|v| secs(v.get("s")));
-        match took {
-            Some(t) => {
-                longest = longest.max(t);
-                total += t;
-            }
-            None => unmeasured += 1,
-        }
-    }
-    let busy = if longest > 0.0 { (total / longest).ceil() as u32 } else { 0 } + unmeasured;
-    cores.min(busy).max(least.min(cores)).max(1)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{parts, rung_cores, rung_least};
-    use serde_json::{json, Map, Value};
-
-    fn memo(rows: &[(&str, f64)], at: f64) -> Map<String, Value> {
-        rows.iter().map(|(n, s)| ((*n).to_owned(), json!({"s": s, "done": true, "at": at}))).collect()
-    }
-
-    #[test]
-    fn a_module_job_asks_the_cores_its_measured_seconds_keep_busy() {
-        let names: Vec<String> = ["a", "b", "c"].iter().map(|s| (*s).to_owned()).collect();
-        let m = memo(&[("a", 30.0), ("b", 20.0), ("c", 10.0)], 1000.0);
-        assert_eq!(rung_cores(16, rung_least(true, 8), &names, &m, 86_400, 1000.0), 2);
-        assert_eq!(rung_cores(16, rung_least(false, 8), &names, &m, 86_400, 1000.0), 8);
-        // A unit with no fresh entry is one core of its own; never past push.tests_cores.
-        let m = memo(&[("a", 30.0)], 1000.0);
-        assert_eq!(rung_cores(2, rung_least(true, 8), &names, &m, 86_400, 1000.0), 2);
-        assert_eq!(rung_cores(16, 1, &names, &memo(&[("a", 30.0)], 0.0), 60, 1000.0), 3);
-    }
+    use super::parts;
 
     #[test]
     fn a_part_is_fenced_and_a_cut_part_has_no_exit() {

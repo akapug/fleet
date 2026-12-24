@@ -10,28 +10,34 @@
 //! pages after a rehome.
 //!
 //! Copying shares the conversation with another account, so `autoswitch.account_copy_auto_send` is off as shipped: the seat's
-//! lead is told once, with the exact choice. On, it is answered only for the account the fleet home points at now, in the
-//! switch pool and not in `switchrule.excluded_homes`, and only for a conversation that came from such an account.
+//! lead is told once, with the exact choice. On, it is answered only for the account the fleet home points at now, and only for
+//! a conversation that came from such accounts: each in the switch pool and named by the owner.
+//!
+//! WHOSE CONVERSATIONS MAY BE COPIED is one rule, fleetd_seats::accountpage::Closed, for this pass and for the
+//! homes that ask no question: an account is open only when the owner's burn order (`switchrule.fallback_order`) or
+//! `autoswitch.account_copy_shared` names it, whatever `switchrule.excluded_homes` holds out of the switch; every
+//! other one is closed, and so are a project's own (`capacity.homed_pools`) and one `autoswitch.account_copy_never`
+//! names.
 //!
 //! WHERE A CONVERSATION CAME FROM is in its own transcript, the record Claude Code raises the question from (measured on
 //! 2.1.347): a `session-owner` row names the account and organization it belongs to, and a `derived-from` row the session it
 //! was resumed, compacted or copied from. Nothing else proves it: the switch's last target, the seat record's homes and the
 //! transcript's place (the homes share one projects dir) say where a seat ran, never whose the conversation is. The account
-//! says nothing of what it holds: a seat whose project has an account of its own is a person's, and
-//! `autoswitch.account_copy_never` names the seats and projects fleet answers for nobody.
-use super::{email_of, login, read_json, real, rule, safe_secs, DialogBinding, DialogKey, DialogPane, HostAccount, Pass, DIALOG_SPENT};
-use fleetd_seats::accountpage::{drawn, never_names, read, Key, Page, Pages, Question, COPY_READS, EMAIL};
+//! says nothing of what it holds: a seat homed off the fleet home whose project has an account of its own is a person's (one homed
+//! on the fleet home was moved by the switch, and its transcript answers for it), and
+//! `autoswitch.account_copy_never` names the seats, projects and accounts fleet answers for nobody.
+use super::{helpers, email_of, login, read_json, real, rule, safe_secs, DialogBinding, DialogKey, DialogPane, HostAccount, Pass, DIALOG_SPENT};
+use fleetd_seats::duty::process_of;
+use fleetd_seats::host::claude_box_live;
+use fleetd_seats::accountpage::{drawn, forget_told, lists_read, never_names, note_told, phone_words, phone_words_unknown, question_id, unknown, read, same_question, told_by, Closed, Key, Page, Pages, Question, COPY_READS, EMAIL, FRONT_KEY, SENSOR, SHARED_KEY, UNNAMED};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-/// The family a Claude Code account's pool is listed under in capacity.homed_pools (publisher/mod.rs FAMILIES).
-const CLAUDE_POOL_FAMILY: &str = "anthropic";
-
 /// A transcript's `session-owner` and `derived-from` rows, the whole file read a line at a time. A row that names either and
 /// does not parse is an `Err`, never a row passed over; a last line still being written is left out.
-fn provenance(path: &Path) -> Result<Vec<Value>, String> {
+pub(super) fn provenance(path: &Path) -> Result<Vec<Value>, String> {
     let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(|e| e.to_string())?;
     let (mut reader, mut line, mut rows) = (BufReader::with_capacity(1 << 20, file), Vec::new(), Vec::new());
     while reader.read_until(b'\n', &mut line).map_err(|e| e.to_string())? > 0 && line.ends_with(b"\n") {
@@ -45,15 +51,39 @@ fn provenance(path: &Path) -> Result<Vec<Value>, String> {
     Ok(rows)
 }
 
-/// Why the question was not answered: no key went (a later pass may try again), or one did and nothing more will.
+/// Why the question was not answered: no key went (a later pass may try again), or one did and nothing more will. `Unread` is
+/// the last Enter gone with no read that proved it: a later pass may still read that it did ([`Pass::copy_went_through`]).
 enum Halt {
     Untouched(String),
     Stuck(String),
+    Unread(String),
+}
+
+/// What is filed of a key no read proved.
+fn unproven(key: DialogKey, option: &str) -> String {
+    format!("{key:?} on \"{option}\" was sent, but no read proved what it did")
+}
+
+/// The row of a question fleet answered: the seat's copied session is owed its name, and its helpers when it had any
+/// ([`helpers::before_copy`]).
+fn answered(bound: &Value, after: &Option<DialogBinding>, helpers: &Value, at: f64) -> Value {
+    let mut row = json!({"binding": bound, "after": after, "kind": "answered", "name": "owed", "at": at});
+    if !helpers.is_null() { row["helpers"] = helpers.clone(); }
+    row
+}
+
+/// How many more settles a pass gives the copied session to stand, so that its helpers follow at once: Claude Code
+/// took 7 s to copy a session of 230 MB. A later pass does what is still owed then.
+const FOLLOW_READS: usize = 10;
+
+/// Whether `now` was read whole and of the process that `asked` names (its pid and birth). Unknown is no proof.
+fn same_process(asked: &str, now: Option<&DialogBinding>) -> bool {
+    process_of(asked).is_some_and(|was| now.filter(|b| b.known()).and_then(|b| process_of(&b.generation)) == Some(was))
 }
 
 impl Pass<'_> {
     /// The question's pages (`seats.account_question_pages`, fleetd_seats::accountpage): the shipped ones when unset or unread.
-    fn pages(&self) -> Pages {
+    pub(super) fn pages(&self) -> Pages {
         Pages::of(Some(&self.s.get(fleetd_seats::accountpage::KEY))).0
     }
 
@@ -66,11 +96,40 @@ impl Pass<'_> {
         self.question_on(screen).is_some()
     }
 
-    /// Why `email`, signed in at `home`, is not an account fleet shares conversations among: excluded, or off the pool plan.
-    fn pool_account(&self, email: &str, home: &Path) -> Result<(), String> {
-        if self.rule.excluded.iter().any(|e| e.trim().eq_ignore_ascii_case(email)) {
-            return Err(format!("{email} is in switchrule.excluded_homes"));
+    /// AN UNPROVEN OWNER IS LOOKED AT AGAIN, in the same look: a pane whose owner changed while it was read is often a
+    /// question being answered. Read again until the owner is known, the question left, or [`COPY_READS`] reads are
+    /// spent; only then is anyone told. Where no key could go whoever owns it, nothing is read again.
+    pub(super) fn owner_proven(&self, seat: &str, mut pane: DialogPane, lines: &mut Vec<String>) -> DialogPane {
+        let known = |p: &DialogPane| p.binding.as_ref().is_some_and(DialogBinding::known);
+        if self.dry || !self.s.flag("autoswitch.account_copy_auto_send") || !self.asks_account(&pane.screen) {
+            return pane;
         }
+        let settle = safe_secs(self.num("autoswitch.dialog_settle_s"), 60.0, 0.0);
+        for _ in 0..COPY_READS {
+            if known(&pane) { break; }
+            std::thread::sleep(settle);
+            let was = pane.unproven();
+            match self.seams.pane(seat) {
+                Ok(Some(now)) if !now.screen.trim().is_empty() => pane = now,
+                Ok(_) => pane.why = Some("read again, it showed no screen".into()),
+                Err(e) => pane.why = Some(format!("read again, its pane did not read: {e}")),
+            }
+            if !self.asks_account(&pane.screen) {
+                lines.push(format!("account question {seat}: {was}, and read again the question had left the screen; fleet pressed nothing and told nobody"));
+                break;
+            }
+        }
+        pane
+    }
+
+    /// The accounts whose conversations are closed, by the settings now (fleetd_seats::accountpage::Closed).
+    fn closed(&self) -> Closed {
+        Closed::read(|key| self.s.words(key))
+    }
+
+    /// Why `email`, signed in at `home`, is not an account fleet shares conversations among: closed, or off the pool plan.
+    fn pool_account(&self, email: &str, home: &Path) -> Result<(), String> {
+        if let Some(why) = self.closed().why(email) { return Err(why); }
         let plan = login(home, self.now, self.num("autoswitch.token_margin_s"), self.bytes("autoswitch.claude_json_max_bytes")).map(|l| l.plan);
         if self.rule.pool_plan.is_empty() || !plan.is_some_and(|p| p.starts_with(&self.rule.pool_plan)) {
             return Err(format!("{email} is not in the switch pool"));
@@ -87,30 +146,37 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// Why `seat`'s project keeps its conversations to itself, or Ok: a seat of that project runs on an account the owner
-    /// excluded, so the project has an account of its own. A seat whose project is not recorded is a person's to place. Only a
+    /// Whether the record homes the seat on the fleet home itself (`accounts.fleet_home_path`), as written: the one home the
+    /// switch moves. The profile home that path leads to now is not it.
+    fn on_fleet_home(&self, rec: &Value) -> bool {
+        rec["config_home"].as_str().map(str::trim).zip(self.alias()).is_some_and(|(home, alias)| !home.is_empty() && Path::new(home) == alias)
+    }
+
+    /// Why `seat`'s project keeps its conversations to itself, or Ok: a seat of that project runs on an excluded account
+    /// nobody opened, so the project has an account of its own. A seat whose project is not recorded is a person's to place. Only a
     /// Claude Code seat is on a Claude account: another vendor's seat of the project names none and says nothing here.
     ///
     /// An excluded account `capacity.homed_pools` homes to ANOTHER project is that project's, by the owner's word, and
     /// a seat of this one placed on it is a guest there. Whose the conversation itself is stays `came_from_pool`'s to
     /// prove.
+    ///
+    /// A SEAT HOMED ON THE FLEET HOME IS NOT HELD BY ANOTHER SEAT'S HOME: the switch moved it, between accounts that
+    /// are each asked for here, so its project's own account is neither the one it leaves nor the one it goes to.
     fn project_shares(&self, rec: &Value) -> Result<(), String> {
         // By its folder's name, as never_copied reads it: a record may name the project or its path.
         let folder = |p: &str| Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_lowercase();
         let of = |r: &Value| r["project"].as_str().map(str::trim).map(folder).filter(|p| !p.is_empty());
         let project = of(rec).ok_or("its record names no project to hold against excluded accounts and autoswitch.account_copy_never")?;
-        let records = self.seams.records().map_err(|e| format!("the seat register did not read ({e})"))?;
+        if self.on_fleet_home(rec) { return Ok(()); }
+        let records = self.pass_records().map_err(|e| format!("the seat register did not read ({e})"))?;
         let max = self.bytes("autoswitch.claude_json_max_bytes");
         let native = self.s.text("seats.native_harness");
-        let owners = fleetd_seats::rehome::homed_owners(Some(&json!(self.s.words("capacity.homed_pools"))));
+        let closed = self.closed();
         // A guest only on positive, unambiguous evidence: the account (by address or its m- measured key) is homed by
         // Claude pools only to one other project, named. Another vendor's pool on the same address says nothing about the
         // Claude account; a blank project, this project, or two projects keep the refusal.
         let guest = |email: &str| {
-            let key = super::rule::measured_key(email);
-            let mine: Vec<&str> = owners.iter()
-                .filter(|(family, a, _)| family.as_str() == CLAUDE_POOL_FAMILY && (if a.starts_with("m-") { a.clone() } else { super::rule::measured_key(a) }) == key)
-                .map(|(_, _, p)| p.as_str()).collect();
+            let mine = closed.homed_to(email);
             let Some(first) = mine.first().map(|p| folder(p)) else { return false };
             !first.is_empty() && first != project && mine.iter().all(|p| folder(p) == first)
         };
@@ -118,8 +184,8 @@ impl Pass<'_> {
             let Some(home) = r["config_home"].as_str().filter(|h| !h.trim().is_empty()) else { continue };
             // An account that does not read may be the excluded one: it refuses.
             let email = email_of(Path::new(home), max).ok_or_else(|| format!("the account of {seat}, a seat of its project {project}, did not read"))?;
-            if self.rule.excluded.iter().any(|e| e.trim().eq_ignore_ascii_case(&email)) && !guest(&email) {
-                return Err(format!("its project {project} has an account of its own ({email}, in switchrule.excluded_homes)"));
+            if let Some(why) = closed.keeps_project(&email).filter(|_| !guest(&email)) {
+                return Err(format!("its project {project} has an account of its own: {why}"));
             }
         }
         Ok(())
@@ -189,16 +255,21 @@ impl Pass<'_> {
     }
 
     /// `pane` shows the account question: answer it when the setting and every check allow, else press nothing and tell the
-    /// seat's lead once per conversation generation. -> the pane read after the answer, or None while the question stands.
+    /// seat's lead once per conversation generation, unless the pane sensor told of it first ([`told_by`]). -> the pane read
+    /// after the answer, or None while the question stands.
     /// `asked` is the state file's `account_question`: what was told, answered or left stuck, by seat and generation.
     pub(super) fn account_question(&self, seat: &str, rec: &Value, pane: &DialogPane, accounts: Result<&[HostAccount], &String>,
                                    asked: &mut Map<String, Value>, lines: &mut Vec<String>) -> Option<DialogPane> {
         let question = self.question_on(&pane.screen)?;
         let binding = pane.binding.as_ref().filter(|b| b.known());
         let bound = binding.map_or_else(|| json!({"session": rec["session"]}), |b| json!(b));
-        let held = asked.get(seat).filter(|r| r["binding"] == bound || r["after"] == bound).cloned().unwrap_or(Value::Null);
+        let id = question_id(rec.as_object().unwrap_or(&Map::new()), Some(&question.email));
+        // What was told holds for that question alone: an unproven owner names no generation, and a rehome keeps the session.
+        let told = |r: &Value| r["kind"] != "told" || r["question"].is_null() || same_question(&r["question"], &id);
+        let held = asked.get(seat).filter(|r| (r["binding"] == bound || r["after"] == bound) && told(r)).cloned().unwrap_or(Value::Null);
         let on = self.s.flag("autoswitch.account_copy_auto_send");
-        let mut allowed = self.never_copied(seat, rec).and_then(|()| self.may_copy(&question, accounts));
+        let lists = lists_read(|key| Some(self.s.get(key)));
+        let mut allowed = lists.clone().and_then(|()| self.never_copied(seat, rec)).and_then(|()| self.may_copy(&question, accounts));
         let hold = (on && allowed.is_ok() && binding.is_some()).then(|| self.seams.held(seat));
         // Its whole transcript is read, so only where a key could go (a known generation, no hold), and a refusal is kept with
         // the row that told it.
@@ -213,7 +284,7 @@ impl Pass<'_> {
             (Some("stuck"), _) => Err(Halt::Stuck(held["why"].as_str().unwrap_or("stuck").to_owned())),
             (Some("answered"), _) => Err(Halt::Stuck("a second account question in a conversation already answered".into())),
             _ if !on => Err(Halt::Untouched("autoswitch.account_copy_auto_send is off".into())),
-            (_, None) => Err(Halt::Untouched("its pane or conversation generation is UNKNOWN".into())),
+            (_, None) => Err(Halt::Untouched(pane.unproven())),
             (_, Some(binding)) => allowed.clone().map_err(Halt::Untouched).and_then(|()| match &hold {
                 Some(Ok(None)) if checked => Ok(binding),
                 Some(Ok(Some(why))) => Err(Halt::Untouched(format!("the seat is held ({why})"))),
@@ -224,20 +295,42 @@ impl Pass<'_> {
         if self.dry {
             lines.push(match &blocked {
                 Ok(_) => format!("account question {seat}: WOULD choose \"Copy to {} and continue\", then \"Continue\"", question.email),
-                Err(Halt::Untouched(why) | Halt::Stuck(why)) => format!("account question {seat}: {why}; WOULD press nothing and tell its lead once"),
+                Err(Halt::Untouched(why) | Halt::Stuck(why) | Halt::Unread(why)) => format!("account question {seat}: {why}; WOULD press nothing and tell its lead once"),
             });
             return None;
         }
-        let (kind, why) = match blocked.and_then(|binding| self.answer_account(seat, binding, question.clone(), lines)) {
+        let mut last_enter = false;
+        let mut ran = Value::Null;
+        let (kind, why) = match blocked.and_then(|binding| {
+            ran = helpers::before_copy(self, rec, &binding.session, lines).unwrap_or_default();
+            self.answer_account(seat, binding, question.clone(), lines)
+        }) {
             Ok(after) => {
-                asked.insert(seat.to_owned(), json!({"binding": bound, "after": after.binding, "kind": "answered", "name": "owed", "at": self.now}));
+                forget_told(&self.root, seat);
+                asked.insert(seat.to_owned(), answered(&bound, &after.binding, &ran, self.now));
                 lines.push(format!("account question {seat}: its session was copied to {} and goes on there", question.email));
+                let settle = safe_secs(self.num("autoswitch.dialog_settle_s"), 60.0, 0.0);
+                self.helpers_follow(seat, rec, after.binding.as_ref(), asked, lines);
+                for _ in 0..FOLLOW_READS {
+                    if asked[seat]["helpers"].is_null() { break; }
+                    std::thread::sleep(settle);
+                    let owner = self.seams.pane(seat).ok().flatten().and_then(|p| p.binding);
+                    self.helpers_follow(seat, rec, owner.as_ref(), asked, lines);
+                }
                 return Some(after);
             }
             Err(Halt::Untouched(why)) => ("told", why),
             Err(Halt::Stuck(why)) => ("stuck", why),
+            Err(Halt::Unread(why)) => { last_enter = true; ("stuck", why) }
         };
         if held["kind"] == kind {
+            // A list that does not read stops every seat at the question: said once, not on every pass until it reads.
+            if lists.is_err() {
+                if held["why"] == why.as_str() { return None; }
+                let mut row = held.clone();
+                row["why"] = json!(why);
+                asked.insert(seat.to_owned(), row);
+            }
             lines.push(format!("account question {seat}: {why}; pressed nothing, its lead was told"));
             return None;
         }
@@ -248,6 +341,10 @@ impl Pass<'_> {
             Ok(()) => format!("\"{copy}\", then \"{go_on}\""),
             Err(no) => format!("a person decides, because fleet cannot vouch for \"{copy}\" ({no})"),
         };
+        // The one refusal the owner can end himself.
+        let ends = if why.contains(UNNAMED) || allowed.as_ref().is_err_and(|no| no.contains(UNNAMED)) {
+            format!(" Naming that account in {SHARED_KEY} ends this question for good; name it only if it is the owner's own.")
+        } else { String::new() };
         // Where the cursor starts on each page: its first option, then the second page's other one.
         let (first_at, then_at) = (pages.choose.options.first().map_or("", String::as_str),
             pages.confirm.options.iter().enumerate().find(|(i, _)| *i != pages.confirm.pick).map_or("", |(_, o)| o.as_str()));
@@ -255,24 +352,123 @@ impl Pass<'_> {
         let unchecked = if allowed.is_ok() && !checked { " Copy it only if its project has no account of its own and it holds no customer data: fleet did not check that." } else { "" };
         let pressed = if kind == "stuck" { "fleet sends it nothing more" } else { "fleet pressed nothing" };
         let body = format!("fleet-autoswitch: {seat} is stopped at Claude Code's account question ({}); {pressed}: {why}. The exact choice its pane \
-needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\", then on \"{then_at}\".{unchecked}", pages.choose.question);
-        let generation = fleetd_infra::crypto::sha256_hex(bound.to_string().as_bytes());
-        let told = self.tell_question(seat, &body, &format!("autoswitch/account-question/{kind}/{seat}/{}", generation.get(..16).unwrap_or_default()), lines);
-        lines.push(format!("account question {seat}: {why}; {pressed}; {told}"));
+needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\", then on \"{then_at}\".{unchecked}{ends}", pages.choose.question);
+        let generation = fleetd_infra::crypto::sha256_hex(json!([bound, id]).to_string().as_bytes());
+        let key = format!("autoswitch/account-question/{kind}/{seat}/{}", generation.get(..16).unwrap_or_default());
+        // The pane sensor told of this very question first: once is enough, unless fleet's own keys left it stuck since.
+        let sensor = told_by(&self.root, seat, &id).filter(|by| kind == "told" && by == SENSOR);
+        let (told, front, front_told) = match &sensor {
+            Some(by) => (format!("page: none, {by} told of it"), String::new(), true),
+            None => {
+                let told = self.tell_question(seat, &body, &key, &phone_words(seat), lines);
+                let (front, front_told) = self.tell_front(seat, &body, &key);
+                (told, front, front_told)
+            }
+        };
+        lines.push(format!("account question {seat}: {why}; {pressed}; {told}{front}.{ends}"));
+        // A row in the room alone woke nobody, so the pane sensor still pages for it.
+        if sensor.is_none() && (told.starts_with("page: ") || front.starts_with("; page: ")) {
+            if let Err(e) = note_told(&self.root, seat, "the autoswitch pass", &id, self.now) { lines.push(format!("account question {seat}: its telling was not kept ({e})")); }
+        }
         // A page that did not go is owed: the next pass tells it. A stuck attempt is kept either way, so it is never replayed.
-        if kind == "stuck" || told.starts_with("page: ") || told.ends_with("posted") {
-            let mut row = json!({"binding": bound, "kind": kind, "why": why, "source": source, "at": self.now});
+        if kind == "stuck" || (front_told && (told.starts_with("page: ") || told.ends_with("posted"))) {
+            let mut row = json!({"binding": bound, "question": id, "kind": kind, "why": why, "source": source, "at": self.now});
             let kept = drawn(&pane.screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize, self.num("autoswitch.account_question_rows_max").max(0.0) as usize, &pages);
             if !kept.is_empty() { row["rows"] = json!(kept); }
+            if last_enter {
+                row["last_enter"] = json!(true);
+                if !ran.is_null() { row["helpers"] = ran; }
+            }
             asked.insert(seat.to_owned(), row);
         }
         None
     }
 
+    /// Clear a seat's latched `unknown` row once the unknown page has left its pane.
+    pub(super) fn forget_unknown(&self, seat: &str, asked: &mut Map<String, Value>) {
+        if self.dry { return; }
+        if let Some(row) = asked.get_mut(seat).and_then(Value::as_object_mut) {
+            row.remove("unknown");
+            if row.is_empty() { asked.remove(seat); }
+        }
+    }
+
+    pub(super) fn unknown_page(&self, seat: &str, home: Option<&Path>, pane: &DialogPane, known: &[fleetd_seats::cliprompt::Prompt], asked: &mut Map<String, Value>, lines: &mut Vec<String>) -> bool {
+        if claude_box_live(&pane.screen) || rule::dialog_state(&pane.screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize) != "none" {
+            self.forget_unknown(seat, asked);
+            return false;
+        }
+        let (max, pages) = (self.num("autoswitch.account_question_rows_max").max(0.0) as usize, self.pages());
+        let on = |pane: &DialogPane| unknown(&pane.screen, max, &pages, known);
+        let Some(page) = on(pane) else {
+            self.forget_unknown(seat, asked);
+            return false;
+        };
+        let Some(binding) = pane.binding.as_ref().filter(|b| b.known()) else { return false };
+        let begins = if page.heading.is_empty() { "its first words did not read".to_owned() } else { format!("{:?}", page.heading) };
+        let body = format!("fleet-autoswitch: after the account switch {seat} shows a page fleet does not know: {begins}; fleet pressed nothing. A person answers it in its pane.");
+        let bound = json!(binding);
+        let stamp = fleetd_infra::crypto::sha256_hex(json!([bound, page.rows, page.heading]).to_string().as_bytes());
+        let key = format!("autoswitch/account-page/{seat}/{}", stamp.get(..16).unwrap_or_default());
+        if asked.get(seat).is_some_and(|row| row["unknown"]["binding"] == bound) {
+            if asked.get(seat).is_some_and(|row| row["unknown"]["front_owed"] == true) && !self.dry {
+                let (front, front_told) = self.tell_front(seat, &body, &key);
+                lines.push(format!("account question {seat}: the page fleet does not know still stands; pressed nothing{front}"));
+                if front_told {
+                    if let Some(u) = asked.get_mut(seat).and_then(|r| r.get_mut("unknown")).and_then(Value::as_object_mut) { u.remove("front_owed"); }
+                }
+                return true;
+            }
+            lines.push(format!("account question {seat}: the page fleet does not know still stands; pressed nothing, it was told"));
+            return true;
+        }
+        let calls = |(row, _): (Value, f64)| row["type"] == "assistant" && row["message"]["content"].as_array().is_some_and(|parts| parts.iter().any(|p| p["type"] == "tool_use"));
+        if home.and_then(|home| self.last_word(home, &binding.session)).is_some_and(calls) { return false; }
+        if self.dry {
+            lines.push(format!("account question {seat}: a page fleet does not know ({:?}); WOULD press nothing and tell its lead once", page.heading));
+            return true;
+        }
+        let settle = safe_secs(self.num("autoswitch.dialog_settle_s"), 60.0, 0.0);
+        for _ in 0..COPY_READS {
+            std::thread::sleep(settle);
+            let stands = matches!(self.seams.pane(seat), Ok(Some(now)) if now.binding.as_ref() == Some(binding) && on(&now).is_some_and(|p| p.heading == page.heading));
+            if !stands {
+                lines.push(format!("account question {seat}: a page fleet does not know showed and did not stand; pressed nothing and told nobody"));
+                return false;
+            }
+        }
+        let told = self.tell_question(seat, &body, &key, &phone_words_unknown(seat), lines);
+        let (front, front_told) = self.tell_front(seat, &body, &key);
+        lines.push(format!("account question {seat}: a page fleet does not know ({begins}); fleet pressed nothing; {told}{front}"));
+        // Once the primary lead/phone was told, latch so the owner is never re-phoned; if front delivery failed, retry only front.
+        if told.starts_with("page: ") || told.ends_with("posted") {
+            let mut row = json!({"kind": "told", "binding": bound, "heading": page.heading, "rows": page.rows, "at": self.now});
+            if !front_told { row["front_owed"] = json!(true); }
+            if let Some(held) = asked.entry(seat.to_owned()).or_insert_with(|| json!({})).as_object_mut() { held.insert("unknown".into(), row); }
+        }
+        true
+    }
+
+    /// Nothing when none is named, or it is the stopped seat or its lead. -> the words for the pass's line, and whether
+    /// nothing more is owed to it (the page's own key keeps a second try from posting twice).
+    fn tell_front(&self, seat: &str, body: &str, key: &str) -> (String, bool) {
+        let front = self.s.text(FRONT_KEY).trim().to_owned();
+        if front.is_empty() || front == seat || matches!(self.seams.lead(seat), Ok(Some(lead)) if lead == front) {
+            return (String::new(), true);
+        }
+        if super::resting(&self.root, &front, self.now) {
+            return (format!("; {FRONT_KEY} {front} rests or is archived, so it was not paged"), true);
+        }
+        match self.seams.say(&self.s.text("autoswitch.chat_room"), body, Some(&front), Some(&format!("{key}/front"))) {
+            Ok(()) => (format!("; page: {FRONT_KEY} {front}"), true),
+            Err(e) => (format!("; page to {FRONT_KEY} {front} failed ({e})"), false),
+        }
+    }
+
     /// Whom a question fleet leaves standing is told to: the seat's lead, unless the seat is its own lead or has none.
     /// Then no seat can read the page, since its pane is the one the question blocks. The owner is phoned instead, when
     /// `autoswitch.push_alarm_classes` names `account_question`, and the room is told either way.
-    fn tell_question(&self, seat: &str, body: &str, key: &str, lines: &mut Vec<String>) -> String {
+    fn tell_question(&self, seat: &str, body: &str, key: &str, phone: &str, lines: &mut Vec<String>) -> String {
         let who = match self.seams.lead(seat) {
             Ok(Some(lead)) if lead != seat => return self.page_to(Ok(Some(lead)), body, key),
             Ok(Some(_)) => "it is its own lead",
@@ -283,17 +479,28 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
         if !self.phone_alarm_enabled("account_question") {
             return format!("{who} and autoswitch.push_alarm_classes does not name account_question, so the owner's phone was not paged; the room: {posted}");
         }
-        // The phone's words name no account or path.
-        let phone = format!("{seat} is stopped at Claude Code's account question, and fleet pressed nothing: its pane needs a person. Fleet alerts has the exact choice.");
-        if self.phone_alarm(&phone, lines) {
+        if self.phone_alarm(phone, lines) {
             format!("page: the owner's phone, as {who}; the room: {posted}")
         } else {
             format!("{who}, and the owner's phone page did not go; the room: {posted}")
         }
     }
 
+    /// The helpers a copy fleet made is owed ([`helpers::follow_copy`]), once `owner` reads the copied session.
+    pub(super) fn helpers_follow(&self, seat: &str, rec: &Value, owner: Option<&DialogBinding>, asked: &mut Map<String, Value>, lines: &mut Vec<String>) {
+        let Some(row) = asked.get_mut(seat).filter(|row| row["kind"] == "answered" && row["helpers"].is_array()) else { return };
+        let Some(owner) = owner.filter(|b| b.known()) else { return };
+        if helpers::follow_copy(self, seat, rec, &owner.session, row, lines) {
+            if let Some(row) = row.as_object_mut() { row.remove("helpers"); }
+        }
+    }
+
     pub(super) fn name_copy(&self, seat: &str, read: &Result<Option<DialogPane>, String>, asked: &mut Map<String, Value>, lines: &mut Vec<String>) {
         let Some(row) = asked.get_mut(seat).filter(|row| row["name"] == "owed") else { return };
+        // The name is owed to the copy alone: resumed, closed or left for another conversation, it is owed no more.
+        if let (Ok(Some(DialogPane { binding: Some(now), .. })), Some(copy), Some(of)) = (read, row["after"]["session"].as_str(), row["after"]["generation"].as_str()) {
+            if now.known() && (now.session != copy || !same_process(of, Some(now))) { row["name"] = json!("ended"); return; }
+        }
         let last_rows = self.num("autoswitch.dialog_last_rows").max(1.0) as usize;
         let clear = |screen: &str| !screen.trim().is_empty() && !self.asks_account(screen) && rule::dialog_state(screen, last_rows) == "none";
         let (kind, why) = match read {
@@ -301,7 +508,7 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
             Ok(None) => ("no-pane", "it has no live pane".to_owned()),
             Ok(Some(pane)) if !clear(&pane.screen) => ("screen", "its screen is blank or shows a question".to_owned()),
             Ok(Some(pane)) => match pane.binding.as_ref().filter(|b| b.known()) {
-                None => ("owner", "its pane or conversation generation is UNKNOWN".to_owned()),
+                None => ("owner", pane.unproven()),
                 Some(_) if self.dry => {
                     lines.push(format!("session name {seat}: WOULD type /rename and the seat's name into its copied session"));
                     return;
@@ -349,28 +556,58 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
                 if pressed || e.contains(DIALOG_SPENT) { Halt::Stuck(why) } else { Halt::Untouched(why) }
             })?;
             pressed = true;
+            let last = key == DialogKey::Enter && now.page == Page::Confirm;
+            let halt = |why: String| if last { Halt::Unread(why) } else { Halt::Stuck(why) };
             lines.push(format!("account question {seat}: {key:?} on \"{}\" {} ({})", now.options[at], if sent.confirmed { "sent" } else { "UNKNOWN" }, sent.window));
             if !sent.confirmed {
-                return Err(Halt::Stuck(format!("the host did not confirm {key:?} on \"{}\" ({})", now.options[at], sent.why.as_deref().unwrap_or("no reason given"))));
+                return Err(halt(format!("the host did not confirm {key:?} on \"{}\" ({})", now.options[at], sent.why.as_deref().unwrap_or("no reason given"))));
             }
             std::thread::sleep(settle);
-            let unproven = || Halt::Stuck(format!("{key:?} on \"{}\" was sent, but no read proved what it did", now.options[at]));
+            let unproven = || halt(unproven(key, &now.options[at]));
             let read = || self.seams.pane(seat).ok().flatten().filter(|p| !p.screen.trim().is_empty());
-            let mut pane = read().ok_or_else(unproven)?;
-            // Claude Code draws the copied conversation anew, which can outlast one settle.
-            for _ in 0..COPY_READS {
-                if key != DialogKey::Enter || now.page != Page::Confirm || self.question_on(&pane.screen).is_none() { break; }
-                std::thread::sleep(settle);
-                pane = read().ok_or_else(unproven)?;
+            if last {
+                // Claude Code draws the copied conversation anew, which can outlast one settle: until these reads are spent the
+                // old page, a blank screen and a pane that does not read are "not yet". The copy is a conversation of its own, so
+                // the generation may change here, and only here; the pane and its process may not.
+                for look in 0..=COPY_READS {
+                    if look > 0 { std::thread::sleep(settle); }
+                    if let Some(pane) = read().filter(|p| self.goes_on(&p.screen) && same_process(&binding.generation, p.binding.as_ref()) && p.binding.as_ref().is_some_and(|b| b.pane == binding.pane)) {
+                        return Ok(pane);
+                    }
+                }
+                return Err(unproven());
             }
-            let seen = self.question_on(&pane.screen);
-            if key == DialogKey::Enter && now.page == Page::Confirm {
-                // The copy is a conversation of its own, so the generation may change here, and only here; the pane may not.
-                let same_pane = pane.binding.as_ref().is_none_or(|b| b.pane == binding.pane);
-                return if seen.is_none() && same_pane { Ok(pane) } else { Err(unproven()) };
-            }
+            let pane = read().ok_or_else(unproven)?;
             let expected = |q: &Question| now.moved_to(step_key, next, q);
-            now = seen.filter(|q| pane.binding.as_ref() == Some(binding) && expected(q)).ok_or_else(unproven)?;
+            now = self.question_on(&pane.screen).filter(|q| pane.binding.as_ref() == Some(binding) && expected(q)).ok_or_else(unproven)?;
         }
+    }
+
+    /// Whether `screen` is Claude Code's own after the copy: no account question, and its input box live or the old limit menu
+    /// over it. A shell or a page fleet does not know is neither.
+    fn goes_on(&self, screen: &str) -> bool {
+        !self.asks_account(screen) && (claude_box_live(screen) || rule::dialog_state(screen, self.num("autoswitch.dialog_last_rows").max(1.0) as usize) != "none")
+    }
+
+    /// A SEAT FILED STUCK WHOSE COPY WAS MADE, read by a later pass: no read proved its last Enter, on "Continue", and now the
+    /// question is gone, Claude Code's input box is live and the process is the one that was asked, on another conversation than it
+    /// was asked on. It is filed as answered and no key goes for it. A shell, another page, another process and a person who went
+    /// back to the old conversation stay stuck.
+    pub(super) fn copy_went_through(&self, seat: &str, read: &Result<Option<DialogPane>, String>, asked: &mut Map<String, Value>, lines: &mut Vec<String>) {
+        let Some(row) = asked.get_mut(seat).filter(|row| row["kind"] == "stuck") else { return };
+        let confirm = self.pages().confirm;
+        // A row from before `last_enter` was kept names that key in its reason alone.
+        if row["last_enter"] != true && confirm.options.get(confirm.pick).is_none_or(|pick| row["why"] != unproven(DialogKey::Enter, pick).as_str()) { return; }
+        let Ok(Some(pane)) = read else { return };
+        let copied = same_process(row["binding"]["generation"].as_str().unwrap_or_default(), pane.binding.as_ref())
+            && pane.binding.as_ref().is_some_and(|b| row["binding"]["session"].as_str().is_some_and(|old| old != b.session));
+        if self.asks_account(&pane.screen) || !claude_box_live(&pane.screen) || !copied { return; }
+        if self.dry {
+            lines.push(format!("account question {seat}: its session was copied after all; WOULD file it as answered and press nothing"));
+            return;
+        }
+        forget_told(&self.root, seat);
+        *row = answered(&row["binding"], &pane.binding, &row["helpers"], self.now);
+        lines.push(format!("account question {seat}: its session was copied after all: the question is gone and the same process shows its input box; pressed nothing"));
     }
 }

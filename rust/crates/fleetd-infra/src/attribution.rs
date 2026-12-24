@@ -34,6 +34,11 @@ pub const FOOTER_VERBS: &[&str] = &[
     "authored with", "authored by", "authored-with", "authored-by",
 ];
 
+/// Python's `str.isspace` for one character (Rust's white space plus the four separators U+001C..U+001F).
+pub fn py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
 /// Python's `str.splitlines()`: every line boundary Python reads, `\r\n` as one.
 pub fn py_splitlines(s: &str) -> Vec<&str> {
     let (mut lines, bytes, mut start, mut i) = (Vec::new(), s.as_bytes(), 0usize, 0usize);

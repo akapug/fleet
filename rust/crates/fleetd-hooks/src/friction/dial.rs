@@ -1,3 +1,5 @@
+//! The number is spoken to a seat by [`crate::refusaltell`] on its next prompt.
+//!
 //! Answers even when `frictionpilot.enabled` is off: the dial belongs to the hooks layer and lives in the authored
 //! registry's `host.friction_dial` block (`<fab_home>/_global/registry-authored.json`), written under the shared
 //! `<global>/.state/registry.lock` via `fleetd_store::registry_write::set_host_value`.

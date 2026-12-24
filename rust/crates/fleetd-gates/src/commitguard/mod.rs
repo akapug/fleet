@@ -11,6 +11,8 @@
 //!     fleetd commit-guard lane-discipline --staged             the commit's venue: no origination on the shared trunk (rail_venue.rs)
 //!     fleetd commit-guard in-flight-gate                       no commit while this room's gate runs (rail_venue.rs)
 //!     fleetd commit-guard private-name --staged [--audience A] [--admit-file PATH] [--admit-id-len N]   (rail_private_name.rs)
+//!     fleetd commit-guard private-name --change [--pass WORD]          the same lists over the lines this commit adds
+//!     fleetd commit-guard private-name-range BASE TIP [--pass WORD]    the same over a lane's range, before the queue
 //!     fleetd commit-guard retired-word --staged [--ledger PATH] [--binding-enabled 0|1]   ratchet participation (rail_scope.rs)
 //!     fleetd commit-guard hardcode --staged                    hardcode-rung participation (rail_scope.rs)
 //!     fleetd commit-guard hostpath --pre-push [remote [url]]   host paths in a push to a remote not proven private (hostpath.rs)
@@ -24,6 +26,7 @@
 //!     fleetd commit-guard commit-note [--ref R] [--carry C]    the commit -> session note (commit_note.rs; post-commit)
 //!     fleetd commit-guard record-provenance                    an opted-out commit's identity beside its sha (post-commit)
 //!     fleetd commit-guard install [--repo DIR]... [--registered] [--repos-from FILE] [--apply] [--profile leak|rail]
+//!     fleetd commit-guard regressions [--repo DIR]... [--repos-from FILE] [--registered]   the guard census
 //! ```
 //!
 //! Rail conversion requires review of both existing hook bodies. The repo operator records their exact lowercase SHA-256
@@ -51,13 +54,14 @@ mod rail_seam_declare;
 mod rail_staged;
 mod rail_transaction;
 pub mod rail_venue;
+pub mod regressions;
 pub mod secret;
 pub mod trailer;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "usage: fleetd commit-guard identity|verify-carry|conflict-marker|secret|never-track|runner-manifest|seam-declare|change-note|help-companion|lane-discipline|in-flight-gate|private-name|retired-word|hardcode|hostpath|shared-history|push-land|lease-fence|push-tests|train-ticket|authorship|trailer|commit-message|commit-note|record-provenance|install ARGS...";
+pub const USAGE: &str = "usage: fleetd commit-guard identity|verify-carry|conflict-marker|secret|never-track|runner-manifest|seam-declare|change-note|help-companion|lane-discipline|in-flight-gate|private-name|private-name-range|retired-word|hardcode|hostpath|shared-history|push-land|lease-fence|push-tests|train-ticket|authorship|trailer|commit-message|commit-note|record-provenance|install ARGS...|regressions ARGS...";
 
 struct Roots<'a> {
     estate: &'a Path,
@@ -81,9 +85,22 @@ pub fn run_in(repo: &git::Repo, args: &[String], estate: &Path, global: &Path, s
     dispatch(repo, args, Roots { estate, global }, || Ok(global.to_path_buf()), stdin, out, err)
 }
 
+/// A guarded repository is put on the installer's record by its own hooks, at a commit and at a push: a clone armed before
+/// there was a record is in no list, and unrecorded its hooks move with no release. It judges nothing, so it says nothing.
+fn record_guarded(repo: &git::Repo, estate: &Path) {
+    let common = repo.git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]).text();
+    let Some(top) = common.trim_end().strip_suffix("/.git").map(Path::new) else { return };
+    if fleetd_infra::guardhooks::armed(top).is_ok_and(|guards| !guards.is_empty()) {
+        let _ = fleetd_infra::guardhooks::record(estate, top);
+    }
+}
+
 fn dispatch(repo: &git::Repo, args: &[String], Roots { estate, global }: Roots<'_>, custody_root: impl FnOnce() -> Result<PathBuf, String>, stdin: &mut dyn Read, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let repo = repo.clone();
     let rest = args.get(1..).unwrap_or(&[]);
+    if matches!(args.first().map(String::as_str), Some("identity" | "shared-history")) {
+        record_guarded(&repo, estate);
+    }
     match args.first().map(String::as_str) {
         Some("identity") => identity::main(rest, &repo, err),
         Some("verify-carry") if rest.is_empty() => conflict::verify_carry(&repo, err),
@@ -97,6 +114,10 @@ fn dispatch(repo: &git::Repo, args: &[String], Roots { estate, global }: Roots<'
         Some("lane-discipline") => rail_venue::lane_discipline(rest, &repo, err),
         Some("in-flight-gate") => rail_venue::in_flight_gate(rest, &repo, err),
         Some("private-name") => rail_private_name::main(rest, &repo, err),
+        Some("private-name-range") if !rest.is_empty() => {
+            let argv: Vec<String> = std::iter::once("--range".to_owned()).chain(rest.iter().cloned()).collect();
+            rail_private_name::main(&argv, &repo, err)
+        }
         Some("retired-word") => rail_scope::retired_word(rest, &repo, err),
         Some("hardcode") => rail_scope::hardcode(rest, &repo, err),
         Some("hostpath") => hostpath::main(rest, &repo, stdin, err),
@@ -110,6 +131,7 @@ fn dispatch(repo: &git::Repo, args: &[String], Roots { estate, global }: Roots<'
         Some("commit-note") => commit_note::main(rest, &repo, out, err),
         Some(w @ ("commit-message" | "record-provenance")) => provenance::main(w, rest, &repo, global, err),
         Some("install") => install::main(rest, estate, global, out, err),
+        Some("regressions") => regressions::main(rest, estate, global, out, err),
         Some("-h" | "--help") => {
             let _ = writeln!(out, "{USAGE}");
             0

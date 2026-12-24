@@ -118,7 +118,7 @@ impl World {
     fn wake(&self, host: &TypingHost, now: f64) -> Option<String> {
         let register = self.duty.register();
         let settings = DutyRecipeSettings { global: &self.duty.global_dir };
-        let waker = DutyWaker { duty: &self.duty, register: &register, host_name: "headless", host, settings: &settings, now, waking: None };
+        let waker = DutyWaker { duty: &self.duty, register: &register, host_name: "headless", host, settings: &settings, now, waking: None, asking: None };
         let free = || Some(false);
         let seams = ParkSeams::new(&self.duty, &register, Some(&free), Some(waker), None, now);
         self.duty.wall_park_due(&seams, SEAT, &register.get_map(SEAT).unwrap().unwrap(), now)
@@ -126,13 +126,13 @@ impl World {
     /// The typed-line wall gate at `now` (hold_episode's own read takes the real clock).
     fn gate(&self, now: f64) -> Option<(String, String)> {
         let register = self.duty.register();
-        let holds = DutyHolds { duty: &self.duty, register: &register, waking: None };
+        let holds = DutyHolds { duty: &self.duty, register: &register, waking: None, asking: None };
         holds.pane_wall_hold(SEAT, &register.get_map(SEAT).unwrap().unwrap(), now)
     }
     fn ordinary(&self, host: &TypingHost, now: f64) -> String {
         let register = self.duty.register();
         let settings = DutyRecipeSettings { global: &self.duty.global_dir };
-        let waker = DutyWaker { duty: &self.duty, register: &register, host_name: "headless", host, settings: &settings, now, waking: None };
+        let waker = DutyWaker { duty: &self.duty, register: &register, host_name: "headless", host, settings: &settings, now, waking: None, asking: None };
         waker.resume(SEAT, "[from beacons] [reach] a row", "ordinary").unwrap().map(|(s, _)| s).unwrap_or_default()
     }
 }
@@ -208,7 +208,7 @@ fn a_claude_seat_at_its_limit_dialog_is_never_held_by_the_read_wall() {
     let dialog = "You've hit your 5-hour limit · resets 1:10am (America/Los_Angeles)\n";
     let line = crate::health::pane_line_state(&record, &DutyRecipeSettings { global: &world.duty.global_dir }, dialog, T0);
     assert_eq!(line.0, crate::state::LINE_REFUSING, "{line:?}");
-    let holds = DutyHolds { duty: &world.duty, register: &register, waking: None };
+    let holds = DutyHolds { duty: &world.duty, register: &register, waking: None, asking: None };
     assert_eq!(holds.pane_wall_hold(SEAT, &record, T0), None);
     match crate::host::Holds::hold_episode(&holds, SEAT) {
         Ok((None, None)) => {}
@@ -283,7 +283,7 @@ fn timeless_devin_page_rests_on_its_spent_meter_and_only_the_door_wakes_it() {
     let host = TypingHost { sends: RefCell::default() };
     let register = world.duty.register();
     let settings = DutyRecipeSettings { global };
-    let waker = DutyWaker { duty: &world.duty, register: &register, host_name: "headless", host: &host, settings: &settings, now: until, waking: None };
+    let waker = DutyWaker { duty: &world.duty, register: &register, host_name: "headless", host: &host, settings: &settings, now: until, waking: None, asking: None };
     let seams = Seams { lanes: &|_| (vec![], None), tickets: &|_| (Some(vec![]), None), stop: None, resume: None,
         waker: Some(&waker), quiet: None, tell: &|_, _, _| {}, hands: None };
     let tick = |now| world.duty.wall_door_turn(&door, &seams, &|_| None,

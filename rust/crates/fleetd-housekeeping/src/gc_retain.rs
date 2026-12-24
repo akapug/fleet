@@ -864,6 +864,7 @@ fn skipped(path: &Path, reason: &str) -> String {
 /// The `<file>.trim-tmp.<nonce>` a trim killed between its temp's create and its rename left beside `path`. The temp is
 /// a copy of rows the file still holds, and the caller's lock admits one trim of this file, so every such name is stale;
 /// its per-run nonce means no later trim reuses it, so without this sweep each crash keeps a copy of the kept rows.
+// writes: fleet's own
 fn sweep_trim_temps(path: &Path) {
     let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else { return };
     let prefix = format!("{base}.trim-tmp.");
@@ -882,6 +883,7 @@ fn sweep_trim_temps(path: &Path) {
 }
 
 /// Drop this file's rows older than its age budget, under the caller's lock. -> (line, bytes dropped).
+// writes: fleet's own
 fn trim(ctx: &Ctx, path: &Path, policy: &Policy, trash: &mut Trash, stamp: &str) -> Result<(String, u64), String> {
     let days = budget(ctx, policy)?.1;
     let cut = trim_cutoff(path, ctx.now - days as f64 * DAY)?;
@@ -1006,6 +1008,7 @@ pub fn trim_proxy_usage(settings: &Settings, global: &Path, now: f64, apply: boo
 }
 
 /// [`trim_proxy_usage`] with a seam run after the unlocked copy and before the lock (tests: move/shrink the ledger).
+// writes: fleet's own
 pub fn trim_proxy_usage_hooked(settings: &Settings, global: &Path, now: f64, apply: bool, before_lock: &mut dyn FnMut(&Path)) -> TrimOut {
     let path = global.join(PROXY_LEDGER);
     let mut out = TrimOut::default();
@@ -1124,6 +1127,7 @@ pub fn trim_proxy_usage_hooked(settings: &Settings, global: &Path, now: f64, app
 }
 
 #[allow(clippy::too_many_arguments)]
+// writes: fleet's own
 fn trim_proxy_live(path: &Path, now: f64, days: i64, cut: u64, trash: &mut Trash, stamp: &str,
                    before_lock: &mut dyn FnMut(&Path)) -> Result<String, String> {
     let dir = trash.root_for(path).join("proxy-usage");
@@ -1225,6 +1229,7 @@ fn trim_proxy_live(path: &Path, now: f64, days: i64, cut: u64, trash: &mut Trash
 /// Run the proxy-usage trim for the release-gc timer: applies (or reports), records the step in `.state/gcloop-rs.json`
 /// where `fleet gc --status` reads it (step name `proxy-usage-trim`, shown `by fleetd-rs`), and posts the gc pass's one
 /// FYI row to `gcloop.room` when it acted or failed, as the resident's pass does.
+// writes: fleet's own
 pub fn trim_proxy_usage_tick(global: &Path, state_root: &Path, now: f64, apply: bool) -> TrimOut {
     let settings = Settings::load(global);
     if !apply {
@@ -1553,26 +1558,6 @@ pub struct Trash {
 /// Move-time size manifest written inside `<trash>/gcloop/<stamp>/`.
 pub const SIZE_MANIFEST_NAME: &str = ".trash-size.json";
 
-/// Iterative `(allocated bytes, nodes)` of one moved item on disk, never following symlinks.
-fn moved_tree_stats(path: &Path) -> (u64, u64) {
-    let (mut total, mut nodes) = (0u64, 0u64);
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(here) = stack.pop() {
-        let Ok(md) = fs::symlink_metadata(&here) else { continue };
-        let alloc = md.blocks().saturating_mul(512);
-        total = total.saturating_add(if alloc == 0 { md.size() } else { alloc });
-        nodes = nodes.saturating_add(1);
-        if md.is_dir() {
-            if let Ok(rd) = fs::read_dir(&here) {
-                for e in rd.flatten() {
-                    stack.push(e.path());
-                }
-            }
-        }
-    }
-    (total, nodes)
-}
-
 impl Trash {
     pub fn new(root: PathBuf, now: f64, fences: Vec<PathBuf>, mount_dir: Option<String>, copy_out: Vec<String>) -> Trash {
         let rel = PathBuf::from("gcloop").join(stamp_of(now));
@@ -1615,6 +1600,7 @@ impl Trash {
     }
 
     /// A rename on one filesystem, else a copy then an unlink of the source on EXDEV.
+    // writes: ~/.trash, for fleet's own old files; shipped gcloop.trash_dir
     pub fn moved(&self, path: &Path, dest: &Path) -> io::Result<PathBuf> {
         match fs::rename(path, dest) {
             Ok(()) => {}
@@ -1648,13 +1634,14 @@ impl Trash {
     /// Account one moved destination in its stamp directory's move-time manifest (`<stamp>/.trash-size.json`).
     fn record_moved(&mut self, dest: &Path) {
         let Some(stamp_dir) = dest.parent().and_then(Path::parent) else { return };
-        let (bytes, nodes) = moved_tree_stats(dest);
+        let (bytes, nodes) = fleetd_tasks::workgc::tree_stats(dest);
         let entry = self.moved_sizes.entry(stamp_dir.to_path_buf()).or_insert((0, 0));
         entry.0 = entry.0.saturating_add(bytes);
         entry.1 = entry.1.saturating_add(nodes);
     }
 
     /// Flush accumulated move-time sizes to `<stamp>/.trash-size.json` (best-effort atomic merge).
+    // writes: fleet's own
     fn flush_manifests(&mut self) {
         let pending = std::mem::take(&mut self.moved_sizes);
         for (stamp_dir, (add_bytes, add_nodes)) in pending {
@@ -1695,6 +1682,7 @@ impl std::fmt::Display for PutError {
     }
 }
 
+// writes: ~/.trash, for fleet's own old files; shipped gcloop.trash_dir
 fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir(dst)?;
     for e in fs::read_dir(src)? {
@@ -1825,6 +1813,7 @@ pub fn trash_base(victim: &Path, configured: &Path, mount_dir: &str, copy_out: &
 }
 
 /// Record a per-mount trash in the configured trash's registry, so the reap finds it.
+// writes: fleet's own
 pub fn register(configured: &Path, trash: &Path) -> io::Result<()> {
     create_dir_0700(configured)?;
     let name = trash.to_string_lossy().into_owned();
@@ -1873,6 +1862,7 @@ fn take_lock(path: &Path, victim: &Path) -> io::Result<fleetd_infra::fs::LockGua
 }
 
 /// Enforce one row -> (lines, items, bytes, acts).
+// writes: ~/.trash, for fleet's own old files; shipped gcloop.trash_dir
 fn reap(ctx: &Ctx, row: &Row, trash: &mut Trash, stamp: &str) -> (Vec<String>, usize, u64, Vec<(String, String)>) {
     let (mut lines, mut acts, mut items, mut reaped) = (Vec::new(), Vec::new(), 0usize, 0u64);
     let p = row.policy;

@@ -554,40 +554,15 @@ fn word_map(words: &[String]) -> BTreeMap<String, String> {
     out
 }
 
-pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
-    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
-    let (mut pi, mut ti, mut star, mut mti) = (0, 0, None, 0);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            pi += 1;
-            mti = ti;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mti += 1;
-            ti = mti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
 fn match_family_map<'a>(table: &'a BTreeMap<String, String>, family: &str) -> Option<&'a str> {
     if let Some(v) = table.get(family) {
         return Some(v.as_str());
     }
-    table.iter().find_map(|(pat, val)| ((pat.contains('*') || pat.contains('?')) && glob_match(pat, family)).then_some(val.as_str()))
+    table.iter().find_map(|(pat, val)| ((pat.contains('*') || pat.contains('?')) && fleetd_infra::glob::fnmatch_case(family, pat)).then_some(val.as_str()))
 }
 
 fn match_family_list(list: &[String], family: &str) -> bool {
-    list.iter().any(|x| x == family || ((x.contains('*') || x.contains('?')) && glob_match(x, family)))
+    list.iter().any(|x| x == family || ((x.contains('*') || x.contains('?')) && fleetd_infra::glob::fnmatch_case(family, x)))
 }
 
 fn parse_span_s(raw: &str) -> Option<f64> {
@@ -990,6 +965,7 @@ impl Pass {
         self.run_pass_with(&s, &cfg, dark_only, now)
     }
 
+    // writes: fleet's own
     fn run_pass_with(&mut self, s: &Settings, cfg: &PassConfig, dark_only: bool, now: f64) -> Result<PassOutcome, String> {
         let run_lock = Arc::clone(&self.run_lock);
         let _inproc = run_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1757,9 +1733,7 @@ mod hardening_tests {
 
     #[test]
     fn http_post_loopback_clamps_extreme_timeout_without_panicking() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let port = 1; // privileged: nothing listens there and no test can take it, as one could a freed port
         for bad in [1e30, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
             assert!(http_post_loopback(port, "/v1/messages", &[], b"{}", bad).is_err());
         }

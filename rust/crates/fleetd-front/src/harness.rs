@@ -299,6 +299,12 @@ pub fn serve(
             if let Some(denied) = may_end_pane(global, state_root, caller, session, handle) {
                 return CliAnswer::refuse(2, format!("fleet harness stop: refused - {denied}"));
             }
+            // A seat's helpers end with its pane, so it goes through its restart door (fleetd-seats helperdoor).
+            match fleetd_seats::helperdoor::in_pane(&state_root.join("seats"), handle) {
+                Ok(None) => {}
+                Err(why) => return CliAnswer::refuse(2, format!("fleet harness stop: refused - whether a seat's helpers run in pane {handle} is UNKNOWN: {why}; a bare close would cut them untold. `fleet seat stop SEAT` ends a seat and lists them for its next start")),
+                Ok(Some((seat, running))) => return CliAnswer::refuse(2, format!("fleet harness stop: refused - pane {handle} is seat {seat}'s and {running} helper(s) of it run, which a bare close cuts untold. `fleet seat relaunch {seat}` waits for them and brings the seat back; `fleet seat stop {seat}` ends it now and lists them for its next start")),
+            }
         }
     }
 
@@ -323,7 +329,7 @@ pub fn serve(
                 };
                 CliAnswer::out(0, vec![json_doc_line(&json!({"adapter": adapter}))])
             }
-            Err(why) => crate::sessioncat::defer("harness", why),
+            Err(why) => fleetd_seats::sessions_catalog::defer("harness", why),
         },
         "worktree-panes" => {
             let Some(path) = rest.first() else {
@@ -332,7 +338,7 @@ pub fn serve(
             let word = metaharness_word(peer_env);
             let found = match host::detect_for(&settings, word) {
                 Ok(found) => found,
-                Err(why) => return crate::sessioncat::defer("harness", why),
+                Err(why) => return fleetd_seats::sessions_catalog::defer("harness", why),
             };
             match host::PaneCensus::read(found, word) {
                 Ok(census) => CliAnswer::out(0, vec![json_doc_line(&json!({"panes": census.at(Path::new(path))}))]),
@@ -362,7 +368,7 @@ pub fn serve(
             }
             let template = match settings.text("seats.home_branch_template") {
                 Ok(template) => template,
-                Err(_) => return crate::sessioncat::defer("harness", "cli.run.harness.setting"),
+                Err(_) => return fleetd_seats::sessions_catalog::defer("harness", "cli.run.harness.setting"),
             };
             let claim = seat_home_claim_one(&template, rest[0], rest[1], rest[2]);
             CliAnswer::out(0, vec![json_doc_line(&json!({"claim": claim}))])
@@ -384,7 +390,7 @@ pub fn serve(
             }
             let template = match settings.text("seats.home_branch_template") {
                 Ok(template) => template,
-                Err(_) => return crate::sessioncat::defer("harness", "cli.run.harness.setting"),
+                Err(_) => return fleetd_seats::sessions_catalog::defer("harness", "cli.run.harness.setting"),
             };
             let claims: Vec<Value> = items
                 .iter()
@@ -402,7 +408,7 @@ pub fn serve(
             };
             let found = match host::detect_for(&settings, metaharness_word(peer_env)) {
                 Ok(found) => found,
-                Err(why) => return crate::sessioncat::defer("harness", why),
+                Err(why) => return fleetd_seats::sessions_catalog::defer("harness", why),
             };
             let Some((_name, host)) = found else {
                 return refuse_json("stop: no metaharness adapter is installed".to_string());
@@ -497,6 +503,33 @@ mod tests {
         let unknown = serve(&d, &d, None, None, None, None, &["nope".to_string()]);
         assert_eq!(unknown.rc, 2);
         assert!(unknown.notes[0].contains("unknown sub-verb 'nope'"), "{:?}", unknown.notes);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stop_refuses_a_seats_pane_while_its_helpers_run() {
+        let d = dir("stop-helpers");
+        let helpers = d.join("cfg/projects/p/sid/subagents");
+        for folder in [d.join("seats"), helpers.clone()] { std::fs::create_dir_all(folder).unwrap(); }
+        std::fs::write(d.join("cfg/projects/p/sid.jsonl"), "{}\n").unwrap();
+        std::fs::write(d.join("seats/lead.json"), json!({"seat": "lead", "harness": "claude-native", "handle": "pane-lead", "session": "sid", "config_home": d.join("cfg"), "started_at": 1.0}).to_string()).unwrap();
+        std::fs::write(helpers.join("agent-a1.meta.json"), r#"{"description":"a lane"}"#).unwrap();
+        std::fs::write(helpers.join("agent-a1.jsonl"), "{\"type\":\"user\",\"timestamp\":\"2026-12-23T00:00:00Z\",\"message\":{\"content\":\"go\"}}\n").unwrap();
+        let caller = json!({"name": "seat-a", "capabilities": ["seats.manage"]});
+        let a = serve(&d, &d, Some(&caller), None, None, None, &["stop".to_string(), "pane-lead".to_string()]);
+        assert_eq!(a.rc, 2);
+        assert!(a.notes[0].contains("seat lead's and 1 helper(s)") && a.notes[0].contains("fleet seat relaunch lead"), "{:?}", a.notes);
+        // What does not read is no "none": its meta torn, its session's transcript not found, its record torn.
+        let refuses = |what: &str| {
+            let a = serve(&d, &d, Some(&caller), None, None, None, &["stop".to_string(), "pane-lead".to_string()]);
+            assert!(a.rc == 2 && a.notes[0].contains("is UNKNOWN") && a.notes[0].contains(what), "{what}: {:?}", a.notes);
+        };
+        std::fs::write(helpers.join("agent-a1.meta.json"), "{\"descr").unwrap();
+        refuses("agent-a1.meta.json");
+        std::fs::remove_file(d.join("cfg/projects/p/sid.jsonl")).unwrap();
+        refuses("no session whose transcript is found");
+        std::fs::write(d.join("seats/lead.json"), "{\"seat\": \"le").unwrap();
+        refuses("the record of lead did not read");
         let _ = std::fs::remove_dir_all(&d);
     }
 

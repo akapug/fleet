@@ -111,7 +111,7 @@ const DRAIN_PASS_MARGIN_S: u64 = 60;
 /// a burst of releases that change fabd costs one restart, not one each. 0 never holds.
 const RESTART_INTERVAL_KEY: &str = "fabd_node.restart_min_interval_s";
 const RESTART_INTERVAL_DEFAULT_S: i64 = 3600;
-/// `<fabd_node.root>/<this>`: the restart a pass owes and held, and since when (`{"release": <sha>, "since": <epoch s>}`).
+/// `<fabd_node.root>/<this>`: the restart a pass owes and held, and since when (`{"release": <sha>, "since": <epoch s>, "unit_sha256": <the unit fabd runs>, "policy": <a policy change is owed>}`).
 /// The unit and policy are written before the hold, so this file, not their diff, is what makes the next pass restart.
 const DEFER_MARK: &str = "follow-defer.json";
 
@@ -207,12 +207,12 @@ pub fn expand_fleet_path(raw: &str, global: &Path) -> String {
     }
 }
 
+pub(crate) use fleetd_infra::shell::quote as sh_quote;
 pub(crate) fn conf_str<'a>(c: &'a Conf, k: &str) -> &'a str { c.get(k).and_then(Value::as_str).unwrap_or("") }
 pub(crate) fn conf_i64(c: &Conf, k: &str, d: i64) -> i64 { c.get(k).and_then(Value::as_i64).unwrap_or(d) }
 fn conf_bool(c: &Conf, k: &str, d: bool) -> bool { c.get(k).and_then(Value::as_bool).unwrap_or(d) }
 fn conf_words(c: &Conf, k: &str) -> Vec<String> { json_words(c.get(k)) }
 fn place(c: &Conf) -> &str { let f = conf_str(c, "fabd_node.front_host"); if f.is_empty() { conf_str(c, "fabd_node.host") } else { f } }
-pub(crate) fn sh_quote(s: &str) -> String { if is_safe_ascii(s, b"@%+=:,./-_") { s.to_string() } else { format!("'{}'", s.replace('\'', "'\"'\"'")) } }
 pub(crate) fn tail_chars(s: &str, max: usize) -> &str {
     if s.len() <= max { return s; }
     let mut i = s.len() - max;
@@ -521,7 +521,7 @@ fn parse_login_rows(text: &str, label: &str) -> Result<Vec<(String, LoginSpec)>,
 fn render_logins(logins: &[(String, LoginSpec)], includes: &[String]) -> Result<String, String> {
     let bad: Vec<&String> = includes.iter().filter(|p| !is_login_include(p)).collect();
     if !bad.is_empty() { return Err(format!("fabd_node.ssh_includes {bad:?} is not plain ssh config text")); }
-    let mut lines = vec!["# Rendered by each fabd-node pass (`fleetd tick fabd_node`) from the inventory rows' `login`; a hand edit goes.".into()];
+    let mut lines = vec![format!("{} (`fleetd tick fabd_node`) from the inventory rows' `login`; a hand edit goes.", crate::node_contact::RENDERED_LOGINS)];
     for (host, login) in logins {
         lines.push(format!("Host {host}"));
         if let Some(u) = &login.user { lines.push(format!("    User {u}")); }
@@ -532,7 +532,7 @@ fn render_logins(logins: &[(String, LoginSpec)], includes: &[String]) -> Result<
     Ok(lines.join("\n") + "\n")
 }
 
-fn own_config(argv: &[String]) -> Option<&str> {
+pub(crate) fn own_config(argv: &[String]) -> Option<&str> {
     for (i, w) in argv.iter().enumerate() {
         if w == "-F" { return argv.get(i + 1).map(String::as_str); }
         if let Some(rest) = w.strip_prefix("-F").filter(|r| !r.is_empty()) { return Some(rest); }
@@ -540,6 +540,7 @@ fn own_config(argv: &[String]) -> Option<&str> {
     None
 }
 
+// writes: fleet's own
 fn apply_logins_with_io<R, W, D>(
     conf: &mut Map<String, Value>, state_dir: &str, includes: &[String],
     mut read_file: R, mut write_file: W, mut remove_file: D, say: &mut dyn FnMut(&str),
@@ -646,11 +647,13 @@ where R: FnMut(&str) -> Result<Option<String>, String>, W: FnMut(&str, &str) -> 
     pretty_canonical_json(&Value::Object(root), "fabd.json").map(Some)
 }
 
+// writes: fleet's own
 pub(crate) fn write_private_local(path: &Path, text: &str, mode: u32) -> Result<(), String> {
     if let Some(p) = path.parent() { fs::create_dir_all(p).map_err(|e| format!("creating {}: {e}", p.display()))?; }
     replace_atomic(path, text.as_bytes(), ReplaceOptions { mode: mode & 0o777 }).map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
+// writes: fleet's own
 fn write_policy_local(path: &Path, doc: &DoorPolicyDoc, say: &mut dyn FnMut(&str)) -> Result<bool, String> {
     let raw = read_text_opt(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let mode = if raw.is_some() { fs::symlink_metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600) } else { 0o600 };
@@ -698,7 +701,7 @@ fn apply_policy(conf: &Conf, release: &Path, say: &mut dyn FnMut(&str)) -> Resul
 }
 
 
-fn toml_to_json(v: &toml::Value) -> Value {
+pub(crate) fn toml_to_json(v: &toml::Value) -> Value {
     match v {
         toml::Value::String(s) => Value::String(s.clone()),
         toml::Value::Integer(i) => json!(i),
@@ -710,17 +713,20 @@ fn toml_to_json(v: &toml::Value) -> Value {
     }
 }
 
+/// A node catalog's rows: (host, its `[node.disk]` table).
+type NodeDiskRows = Vec<(String, Map<String, Value>)>;
+
 /// Every live `[[node]]` row of the node catalog (`<fab home>/nodes.toml`), as (host, its `[node.disk]` table, empty when
-/// it has none). A decommissioned row is no node.
-fn node_disk_rows() -> Vec<(String, Map<String, Value>)> {
+/// it has none). A decommissioned row is no node. Err: the catalog is there and does not read, which says nothing of its nodes.
+fn node_disk_rows() -> Result<NodeDiskRows, String> {
     let fab = TICK_ENV
         .with(|cell| cell.borrow().as_ref().and_then(|e| e.extra.get("FAB_HOME")).map(PathBuf::from))
         .or_else(fleetd_infra::fabhome::fab_home);
-    let Some(fab) = fab else { return Vec::new(); };
-    let Ok(text) = read_text(&fab.join("nodes.toml")) else { return Vec::new(); };
-    let Ok(doc) = toml::from_str::<toml::Table>(&text) else { return Vec::new(); };
-    let Some(nodes) = doc.get("node").and_then(toml::Value::as_array) else { return Vec::new(); };
-    nodes.iter().filter_map(toml::Value::as_table)
+    let Some(path) = fab.map(|f| f.join("nodes.toml")) else { return Ok(Vec::new()); };
+    let Some(text) = read_text_opt(&path).map_err(|e| format!("{}: {e}", path.display()))? else { return Ok(Vec::new()); };
+    let doc = toml::from_str::<toml::Table>(&text).map_err(|e| format!("{}: invalid TOML: {}", path.display(), e.message()))?;
+    let Some(nodes) = doc.get("node").and_then(toml::Value::as_array) else { return Ok(Vec::new()); };
+    Ok(nodes.iter().filter_map(toml::Value::as_table)
         .filter(|tbl| tbl.get("status").and_then(toml::Value::as_str) != Some("decommissioned"))
         .filter_map(|tbl| {
             let host = tbl.get("host").and_then(toml::Value::as_str).filter(|h| !h.is_empty())?;
@@ -728,7 +734,7 @@ fn node_disk_rows() -> Vec<(String, Map<String, Value>)> {
                 .and_then(|d| toml_to_json(&toml::Value::Table(d.clone())).as_object().cloned()).unwrap_or_default();
             Some((host.to_owned(), disk))
         })
-        .collect()
+        .collect())
 }
 
 /// A host that may name its own policy file under [`NODE_DISK_DIR`].
@@ -934,6 +940,7 @@ fn write_disk_at(conf: &Conf, path: &str, doc: &Value) -> Result<bool, String> {
 }
 
 /// Remove each `<host>.json` in `dir` that `keep` does not name (a node the catalog dropped, or whose row is refused).
+// writes: fleet's own
 fn prune_node_disk(conf: &Conf, dir: &str, keep: &BTreeSet<String>) -> Result<bool, String> {
     if !conf_str(conf, "fabd_node.front_host").is_empty() {
         let Ok(rd) = fs::read_dir(dir) else { return Ok(false) };
@@ -967,7 +974,13 @@ fn apply_disk(conf: &Conf, release: &Path, say: &mut dyn FnMut(&str)) -> Result<
         cat.insert("node".into(), Value::String(host.to_owned()));
         merge_disk_policy(&text, &base, cat, &format!("nodes.toml [node.disk] of {host}"))
     };
-    let rows = node_disk_rows();
+    let rows = match node_disk_rows() {
+        Ok(rows) => rows,
+        Err(e) => {
+            say(&format!("fabd-node: WARNING: the node catalog does not read ({e}), so every node keeps the disk policy it has"));
+            return Ok(false);
+        }
+    };
     let own = rows.iter().find(|(h, _)| h == place(conf)).map(|(_, d)| d.clone()).unwrap_or_default();
     let doc = render(place(conf), own).map_err(|e| format!("fabd-node: rendering the disk policy for {} failed: {e}", place(conf)))?;
     let state = format!("{}/state", conf_str(conf, "fabd_node.root"));
@@ -1063,18 +1076,7 @@ fn proc_holders(paths: &[String]) -> (BTreeSet<String>, Vec<String>) {
     (held, still)
 }
 
-fn tree_bytes(top: &Path) -> u64 {
-    let Ok(rd) = fs::read_dir(top) else { return 0; };
-    rd.flatten().fold(0u64, |acc, e| {
-        let p = e.path();
-        match fs::symlink_metadata(&p) {
-            Ok(m) if is_real_dir(&m) => acc.saturating_add(tree_bytes(&p)),
-            Ok(m) => acc.saturating_add(m.len()),
-            Err(_) => acc,
-        }
-    })
-}
-
+// writes: fleet's own
 fn remove_sealed(path: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(path)?;
     if !is_real_dir(&m) {
@@ -1088,6 +1090,7 @@ fn remove_sealed(path: &Path) -> io::Result<()> {
     fs::remove_dir_all(path)
 }
 
+// writes: fleet's own
 pub(crate) fn append_line(path: &Path, line: &str) -> io::Result<()> {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true).mode(0o644);
@@ -1095,9 +1098,13 @@ pub(crate) fn append_line(path: &Path, line: &str) -> io::Result<()> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "append target must be a regular file"));
     }
-    writeln!(file, "{line}")
+    let mut buf = String::with_capacity(line.len() + 1);
+    buf.push_str(line);
+    buf.push('\n');
+    file.write_all(buf.as_bytes())
 }
 
+// writes: fleet's own
 fn prune_with_holders<H>(root: &Path, keep: i64, apply: bool, holders: H, say: &mut dyn FnMut(&str)) -> Result<i32, String>
 where H: FnOnce(&[String]) -> (BTreeSet<String>, Vec<String>) {
     let releases = root.join("releases");
@@ -1145,7 +1152,7 @@ where H: FnOnce(&[String]) -> (BTreeSet<String>, Vec<String>) {
         if held.contains(&real_map[name.as_str()]) || held.contains(&js) { reasons.push("live-process".to_string()); }
         if !doubt.is_empty() { reasons.push("custody-unknown".to_string()); }
         if !reasons.is_empty() { say(&format!("prune: keep {name} ({})", reasons.join(", "))); continue; }
-        let size = tree_bytes(&releases.join(name));
+        let size = crate::fabd_state::tree_bytes(&releases.join(name));
         if !apply { say(&format!("prune: would remove releases/{name} ({size} bytes)")); continue; }
         let aside = releases.join(format!("{PRUNE_ASIDE}{name}-{}", std::process::id()));
         fs::rename(releases.join(name), &aside).map_err(|e| format!("prune: renaming releases/{name}: {e}"))?;
@@ -1647,6 +1654,11 @@ fn same_fabd(conf: &Conf, release: &Path, on_disk: &str, python: Option<&str>, b
     (fabd_digest(&kept)? == digest).then(|| (release_name(&kept), digest))
 }
 
+/// The fabd beside the front as one look finds it, by systemd and its socket. Only `Down` is systemd's word that it does not
+/// run: a pass that took `Starting` or `Unread` for it restarted a live fabd past every hold.
+enum FrontFabd { Up, Starting, Down, Unread(String) }
+
+// writes: fleet's own
 fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &mut dyn FnMut(&str)) -> Result<i32, String> {
     let commit = release_name(release);
     let c12 = head_chars(&commit, 12);
@@ -1662,7 +1674,14 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
     // A state move or export (fabd_state.rs) holds this lock while fabd is stopped: a pass never restarts it mid-act.
     let _follow_lock = LockGuard::exclusive_until(&Path::new(root).join(".follow.lock"), Instant::now() + LOCK_WAIT, LOCK_POLL)
         .map_err(|e| format!("fabd-node: locking {root}/.follow.lock (a fabd state move or export holds it while fabd is stopped): {e}"))?;
+    let mark = Path::new(root).join(DEFER_MARK);
+    let owed = read_defer_mark(&mark)?;
     let policy_changed = apply_policy(conf, release, say)?;
+    if policy_changed {
+        // Said at once: the next pass reads this policy as unchanged, so a pass that fails below would lose the restart.
+        let since = owed.as_ref().map_or_else(now_epoch_s, |o| o.since);
+        write_defer_mark(&mark, &commit, &DeferMark { since, unit: owed.as_ref().and_then(|o| o.unit.clone()), policy: true })?;
+    }
     if apply_disk(conf, release, say)? { say(&format!("fabd-node: {unit}'s disk policy updated on {fh}")); }
     let python = if checked { None } else { resolve_python(conf, release, say) };
     let budget = stop_budget_s(release);
@@ -1670,23 +1689,50 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
     let on_disk = read_text_opt(&path).map_err(|e| format!("fabd-node: reading {}: {e}", path.display()))?;
     let unit_changed = on_disk.as_deref() != Some(text.as_str());
     let (qu, sock) = (sh_quote(unit), format!("{root}/state/run/fabd.sock"));
-    let front_up = |timeout_s| remote(conf, &format!("systemctl --user is-active -q {qu}"), None, timeout_s).0 == 0 && fleetd_infra::accept::connect(Path::new(&sock)).is_ok();
-    let mark = Path::new(root).join(DEFER_MARK);
-    let owed_since = read_defer_mark(&mark)?;
+    let look = |timeout_s| match remote(conf, &format!("systemctl --user is-active -q {qu}"), None, timeout_s) {
+        (0, _) if fleetd_infra::accept::connect(Path::new(&sock)).is_ok() => FrontFabd::Up,
+        (0, _) => FrontFabd::Starting,
+        (3 | 4, _) => FrontFabd::Down,
+        (rc, said) => FrontFabd::Unread(format!("rc {rc}: {}", tail_chars(&said, 200))),
+    };
+    let ready = conf_i64(conf, "fabd_node.ready_s", 60).max(0) as u64;
+    // A fabd that is starting re-adopts its jobs before it binds its socket: it gets fabd_node.ready_s, as after a restart.
+    let come_up = |timeout_s| {
+        let until = Instant::now() + Duration::from_secs(ready);
+        loop {
+            match look(timeout_s) {
+                FrontFabd::Starting if Instant::now() < until => thread::sleep(Duration::from_millis(500)),
+                seen => return seen,
+            }
+        }
+    };
+    let up = match come_up(30) {
+        FrontFabd::Up => true,
+        FrontFabd::Down => false,
+        FrontFabd::Starting => { say(&format!("fabd-node: WARNING: {unit} is active and took no call on {sock} for {ready}s; it is restarted")); false }
+        FrontFabd::Unread(why) => return Err(format!("fabd-node: whether {unit} runs on {fh} did not read ({why}), so nothing is restarted; the next pass looks again")),
+    };
+    let owed_since = owed.as_ref().map(|o| o.since);
+    // The unit is written just before the restart it owes, so while it still reads as it did when the restart was first
+    // held, fabd runs what it names; with no policy change held either, a live that came back to that leaves nothing owed.
+    let unit_now = on_disk.as_deref().map(|t| sha256_hex(t.as_bytes()));
+    let owes = owed.as_ref().is_some_and(|o| o.policy || o.unit.is_none() || o.unit != unit_now);
+    let settle = |say: &mut dyn FnMut(&str)| -> Result<(), String> {
+        if owed.is_none() { return Ok(()); }
+        fs::remove_file(&mark).map_err(|e| format!("fabd-node: clearing the owed-restart mark {}: {e}", mark.display()))?;
+        say(&format!("fabd-node: the restart {unit} owed is dropped: live came back to what it runs"));
+        Ok(())
+    };
     let fence = state.join(crate::engine::DISPATCH_FENCE_REL);
     // A release that changes nothing fabd runs leaves it up on the release its unit names. Decided before the unit is
     // written, so the unit, the process and fabd's own release_commit agree.
-    if unit_changed && !policy_changed && owed_since.is_none() {
+    if unit_changed && !policy_changed && !owes {
         if let Some((kept, digest)) = on_disk.as_deref().and_then(|t| same_fabd(conf, release, t, python.as_deref(), budget, checked)) {
-            if front_up(30) {
+            if up {
                 if fence.exists() { lift_fence_here(conf, &state, &fence, say)?; }
+                settle(say)?;
                 let k12 = head_chars(&kept, 12);
-                let follow = Path::new(root).join("follow.jsonl");
-                let last = read_text_opt(&follow).ok().flatten().and_then(|t| t.lines().next_back().and_then(|l| serde_json::from_str::<Value>(l).ok()));
-                if last.as_ref().is_none_or(|v| val_str(v, "kept") != Some(kept.as_str()) || val_str(v, "selected") != Some(commit.as_str())) {
-                    let row = json!({ "at": now_utc_iso(), "kept": kept, "selected": commit, "fabd_sha256": digest, "unit": unit }).to_string();
-                    append_line(&follow, &row).map_err(|e| format!("fabd-node: appending {}: {e}", follow.display()))?;
-                }
+                note_kept(Path::new(root), &json!({ "kept": kept, "selected": commit, "fabd_sha256": digest, "unit": unit }))?;
                 say(&format!(
                     "fabd-node: {unit} keeps release {k12} on {fh}: {c12}'s bin/fabd is the same build (sha256 {}) and fabd's policy and unit settings are unchanged, so it is not restarted",
                     head_chars(&digest, 16),
@@ -1695,19 +1741,23 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
             }
         }
     }
-    let ready = conf_i64(conf, "fabd_node.ready_s", 60).max(0) as u64;
     let kept = node_attempts_outlive(&state, switch_timeout_s(ready, budget));
     let mut drain = None;
-    if front_up(30) {
-        if !unit_changed && !policy_changed && owed_since.is_none() {
+    if up {
+        if !unit_changed && !policy_changed && !owes {
             // A fence an earlier pass left (its check failed, or it stopped before the check) is checked again each pass.
             if fence.exists() { lift_fence_here(conf, &state, &fence, say)?; }
+            settle(say)?;
             say(&format!("fabd-node: {unit} already runs {c12} on {fh}")); return Ok(0);
         }
         // A held restart leaves the unit on the release fabd runs (it is written below, just before the restart), so the
         // unit, the process and fabd's release_commit agree, and the mark says what is owed and since when.
         let runs = on_disk.as_deref().and_then(unit_release).map_or_else(|| "a release its unit does not name".to_owned(), |r| release_name(&r));
-        match restart_hold(conf, &commit, &mark, owed_since, kept, last_restart_s(Path::new(root)))? {
+        // The mark is written first, so the restart stays owed whatever this pass decides.
+        let first = owed.clone().unwrap_or(DeferMark { since: now_epoch_s(), unit: unit_now.clone(), policy: false });
+        let owe = DeferMark { policy: first.policy || policy_changed, ..first };
+        write_defer_mark(&mark, &commit, &owe)?;
+        match restart_hold(conf, &commit, &mark, owe.since, kept, last_restart_s(Path::new(root)))? {
             Owed::Hold(hold) => { say(&format!("{hold}; {unit} runs {} until then", head_chars(&runs, 12))); return Ok(0); }
             Owed::Go(line) => if let Some(line) = line { say(&line); },
             Owed::Drain { min_s, held } => match drain_for_restart(conf, &commit, min_s, held, budget, kept, say) {
@@ -1726,7 +1776,9 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
         write_private_local(&path, &text, 0o644)
             .inspect_err(|_| resume_drain(&drain, say))
             .map_err(|e| format!("fabd-node: writing {}: {e}", path.display()))?;
-        let (rc, said) = remote(conf, &format!("systemctl --user daemon-reload && systemctl --user enable -q {}", sh_quote(&format!("{unit}.service"))), None, 120);
+        // `enable` reloads the manager itself unless told not to, and the manager answers no one during a reload: one is enough.
+        let enable = format!("systemctl --user enable --no-reload -q {}", sh_quote(&format!("{unit}.service")));
+        let (rc, said) = remote(conf, &format!("{enable} && systemctl --user daemon-reload"), None, 120);
         if rc != 0 {
             // Put the unit back as it was, so it names the release fabd runs and the next pass writes and reloads it again.
             let back = match on_disk.as_deref() {
@@ -1750,7 +1802,7 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
         resume_drain(&drain, say);
         return Err(format!("fabd-node: {unit} on {fh} did not come back on {c12} (rc {rc}): {}", tail_chars(&said, 300)));
     }
-    if !(0..=ready.saturating_mul(2)).any(|_| if front_up(15) { true } else { thread::sleep(Duration::from_millis(500)); false }) {
+    if !(0..=ready.saturating_mul(2)).any(|_| matches!(look(15), FrontFabd::Up) || { thread::sleep(Duration::from_millis(500)); false }) {
         return Err(format!("fabd-node: {unit} on {fh} did not come back on {c12} (rc 3): not ready after {ready}s"));
     }
     lift_fence_here(conf, &state, &fence, say)?;
@@ -1773,6 +1825,7 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
 fn now_epoch_s() -> u64 { std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
 /// Lift the dispatch fence the fabd beside the front booted under, or keep it and page (lift_dispatch_fence).
+// writes: fleet's own
 fn lift_fence_here(conf: &Conf, state: &Path, fence: &Path, say: &mut dyn FnMut(&str)) -> Result<(), String> {
     let text = read_text(fence).unwrap_or_default();
     let id = text.lines().next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
@@ -1876,12 +1929,30 @@ where M: FnOnce() -> Result<(), String>, P: FnOnce() -> Result<(), String>, R: F
     Ok(format!("fabd-node: dispatch fence {id} lifted: fabd.json states and the restarted fabd runs {FENCED_KEY} = {required}"))
 }
 
-/// Since when a restart is owed: the mark a held pass left, or None when no pass held one. A mark that does not read
+/// The restart a pass owes: since when, the sha256 of the unit as it read when the restart was first held (what fabd runs;
+/// None in a mark that does not say), and whether a policy change is part of it (true in a mark that does not say).
+#[derive(Clone)]
+struct DeferMark {
+    since: u64,
+    unit: Option<String>,
+    policy: bool,
+}
+
+/// The restart that is owed: the mark a held pass left, or None when no pass held one. A mark that does not read
 /// fails the pass closed: its "since" is what lets the ceiling fire, so it is never guessed.
-fn read_defer_mark(mark: &Path) -> Result<Option<u64>, String> {
+fn read_defer_mark(mark: &Path) -> Result<Option<DeferMark>, String> {
     let Some(text) = read_text_opt(mark).map_err(|e| format!("fabd-node: reading the owed-restart mark {}: {e}", mark.display()))? else { return Ok(None) };
-    serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("since").and_then(Value::as_u64)).map(Some)
+    serde_json::from_str::<Value>(&text).ok().and_then(|v| Some(Some(DeferMark {
+        since: v.get("since").and_then(Value::as_u64)?,
+        unit: val_str(&v, "unit_sha256").map(str::to_owned),
+        policy: v.get("policy") != Some(&Value::Bool(false)),
+    })))
         .ok_or_else(|| format!("fabd-node: the owed-restart mark {} has no \"since\" ({}); remove it to start the hold over", mark.display(), head_chars(text.trim(), 120)))
+}
+
+fn write_defer_mark(mark: &Path, commit: &str, owe: &DeferMark) -> Result<(), String> {
+    write_private_local(mark, &json!({ "release": commit, "since": owe.since, "unit_sha256": owe.unit, "policy": owe.policy }).to_string(), 0o644)
+        .map_err(|e| format!("fabd-node: writing the owed-restart mark: {e}"))
 }
 
 /// Whether a restart keeps fabd's node attempts: a node holds a lost session's attempt node.lifeline_adopt_grace_s (fabd.json's
@@ -1944,14 +2015,11 @@ enum Owed {
 /// The restart a pass owes: held inside fabd_node.restart_min_interval_s of the last restart, then while fabd runs a land
 /// gate or a job the restart would end (`running_past`, `kept`) past fabd_node.defer_restart_running_s: Hold(the line),
 /// Go when nothing holds it, Drain once a gate or job hold has lasted fabd_node.defer_restart_max_s (Go, said, when
-/// fabd_node.defer_drain_max_s is 0). The mark is written first, so the restart stays owed whatever this pass decides;
+/// fabd_node.defer_drain_max_s is 0). The caller wrote `mark` first, so the restart stays owed whatever this pass decides;
 /// jobs that do not read hold the restart (fail closed) and fail the pass.
-fn restart_hold(conf: &Conf, commit: &str, mark: &Path, owed_since: Option<u64>, kept: bool, last_restart: Option<u64>) -> Result<Owed, String> {
+fn restart_hold(conf: &Conf, commit: &str, mark: &Path, since: u64, kept: bool, last_restart: Option<u64>) -> Result<Owed, String> {
     let (c12, unit, root) = (head_chars(commit, 12), conf_str(conf, "fabd_node.front_unit"), conf_str(conf, "fabd_node.root"));
     let now = now_epoch_s();
-    let since = owed_since.unwrap_or(now);
-    write_private_local(mark, &json!({ "release": commit, "since": since }).to_string(), 0o644)
-        .map_err(|e| format!("fabd-node: writing the owed-restart mark: {e}"))?;
     let owed = format!("owed since {} ({}s)", UtcTimestamp::from_unix_parts(i64::try_from(since).unwrap_or(0), 0).map_or_else(|| since.to_string(), UtcTimestamp::format_utc_seconds), now.saturating_sub(since));
     let gap = u64::try_from(conf_i64(conf, RESTART_INTERVAL_KEY, RESTART_INTERVAL_DEFAULT_S)).unwrap_or(0);
     if let Some(ago) = last_restart.map(|t| now.saturating_sub(t)).filter(|&ago| ago < gap) {
@@ -1993,6 +2061,12 @@ fn restart_hold(conf: &Conf, commit: &str, mark: &Path, owed_since: Option<u64>,
     Ok(Owed::Drain { min_s, held })
 }
 
+/// One admin.dispatch call to the fabd this pass restarts (its lease is the one a
+/// rollback takes): `pause` fences fabd's dispatch until the lease lapses (fabd.rollback_pause_ttl_s) or `not_after_ms`,
+/// `renew` extends it, `resume` lifts it. A pause's `reason` rides in each queued job's reason beside the id, so the
+/// queue says a drain, not a rollback. The token is fabd_node.admin_token, under fabd_node.root unless absolute. Each action
+/// is safe to repeat, so a call the socket lost (exit 94, no answer of fabd's) is asked again for up to fabd_node.ready_s:
+/// one lost call left dispatch paused until the next pass, or sent a restart under the jobs its drain waited for.
 fn admin_dispatch(conf: &Conf, action: &str, id: &str, reason: Option<&str>, not_after_ms: u64) -> Result<Value, crate::client_cli::AdminRefusal> {
     let root = Path::new(conf_str(conf, "fabd_node.root"));
     let tok = Path::new(conf_str(conf, "fabd_node.admin_token"));
@@ -2004,7 +2078,13 @@ fn admin_dispatch(conf: &Conf, action: &str, id: &str, reason: Option<&str>, not
     body.insert("pause_id".into(), json!(id));
     body.insert("not_after_ms".into(), json!(not_after_ms));
     if let Some(r) = reason { body.insert("reason".into(), json!(r)); }
-    crate::client_cli::admin_rpc(&root.join("state/run/fabd.sock"), token, "admin.dispatch", body)
+    let until = Instant::now() + Duration::from_secs(conf_i64(conf, "fabd_node.ready_s", 60).max(0) as u64);
+    loop {
+        match crate::client_cli::admin_rpc(&root.join("state/run/fabd.sock"), token.clone(), "admin.dispatch", body.clone()) {
+            Err(lost) if lost.exit == 94 && Instant::now() < until => thread::sleep(Duration::from_millis(500)),
+            said => return said,
+        }
+    }
 }
 
 /// The drain at fabd_node.defer_restart_max_s, before the restart it owes: pause fabd's dispatch so no new attempt
@@ -2084,7 +2164,7 @@ fn plan(release_arg: Option<&Path>, fleet_home: &Path, say: &mut dyn FnMut(&str)
         say(&format!("fabd-node: plan: fabd runs beside the front on {}; this pass would render {} as:\n{text}", conf_str(&conf, "fabd_node.front_host"), unit_path.display()));
         let runs = read_text_opt(&unit_path).ok().flatten().as_deref().and_then(unit_release).map(|r| release_name(&r));
         let mark = Path::new(conf_str(&conf, "fabd_node.root")).join(DEFER_MARK);
-        let owed = read_defer_mark(&mark)?.map(|since| format!(
+        let owed = read_defer_mark(&mark)?.map(|DeferMark { since, .. }| format!(
             "a restart is owed since {} ({})", UtcTimestamp::from_unix_parts(i64::try_from(since).unwrap_or(0), 0).map_or_else(|| since.to_string(), UtcTimestamp::format_utc_seconds), mark.display(),
         ));
         say(&format!("fabd-node: plan: {} runs {}; {}", conf_str(&conf, "fabd_node.front_unit"), runs.as_deref().unwrap_or("a release its unit does not name"), owed.as_deref().unwrap_or("no restart is owed")));
@@ -2158,10 +2238,67 @@ fn nothing_to_follow(release_arg: Option<&Path>, conf: &Conf) -> bool {
     release_arg.is_none() && conf_str(conf, "fabd_node.front_host").is_empty() && conf_str(conf, "fabd_node.host").is_empty()
 }
 
+/// The release fabd stays on when live went back for a fault that is not fabd's; None: this pass follows live.
+fn kept_over_a_setback(release_arg: Option<&Path>, live: &Path, conf: &Conf, fleet_home: &Path, say: &mut dyn FnMut(&str)) -> Result<Option<PathBuf>, String> {
+    let link = live_link(conf, fleet_home)?;
+    if conf_str(conf, "fabd_node.front_host").is_empty() || release_arg.is_some_and(|a| a != link) { return Ok(None); }
+    let (path, record) = (front_unit_path(conf)?, link.with_file_name("follow-state.json"));
+    let text = read_text_opt(&path).map_err(|e| format!("fabd-node: reading {}: {e}", path.display()))?;
+    let Some(runs) = text.as_deref().and_then(unit_release).filter(|r| canon(r) != canon(live)) else { return Ok(None) };
+    let state: Value = match read_text_opt(&record).map(|t| t.map(|t| serde_json::from_str(&t))) {
+        Ok(None) => return Ok(None),
+        Ok(Some(Ok(v))) => v,
+        Ok(Some(Err(e))) => { say(&format!("fabd-node: WARNING: {} does not read ({e}), so why live moved is unknown and fabd follows it", record.display())); return Ok(None); }
+        Err(e) => { say(&format!("fabd-node: WARNING: {} does not read ({e}), so why live moved is unknown and fabd follows it", record.display())); return Ok(None); }
+    };
+    let (was, now) = (release_name(&runs), release_name(live));
+    let Some(back) = state.get("taken_back").filter(|b| val_str(b, "sha") == Some(was.as_str()) && val_str(b, "relief") == Some(now.as_str())) else { return Ok(None) };
+    let Some(units) = back.get("units").and_then(Value::as_array) else { return Ok(None) };
+    let (units, unit) = (json_words(Some(&Value::Array(units.clone()))), conf_str(conf, "fabd_node.front_unit"));
+    if units.iter().any(|u| *u == format!("{unit}.service")) { return Ok(None); }
+    let root = Path::new(conf_str(conf, "fabd_node.root"));
+    if let Err(e) = check_front_schema(&runs, &root.join("state"), unit) {
+        say(&format!("fabd-node: {unit} follows live back to {}: {e}", head_chars(&now, 12)));
+        return Ok(None);
+    }
+    let fault = if units.is_empty() { "the front's own fault".to_owned() } else { format!("the fault of {}", units.join(", ")) };
+    let why = format!("{} was taken back for {fault}, not fabd's", head_chars(&was, 12));
+    note_kept(root, &json!({ "kept": was, "selected": now, "unit": unit, "why": why }))?;
+    say(&format!("fabd-node: {unit} stays on {}; live is {}: {why}", head_chars(&was, 12), head_chars(&now, 12)));
+    Ok(Some(runs))
+}
+
+/// Append `row`, that fabd was kept on one release (`kept`) while another was `selected`, to follow.jsonl, once.
+fn note_kept(root: &Path, row: &Value) -> Result<(), String> {
+    let follow = root.join("follow.jsonl");
+    let last = last_row(&follow);
+    if last.as_ref().is_some_and(|v| ["kept", "selected"].iter().all(|k| v.get(k) == row.get(k))) { return Ok(()); }
+    let mut row = row.clone();
+    row["at"] = json!(now_utc_iso());
+    append_line(&follow, &row.to_string()).map_err(|e| format!("fabd-node: appending {}: {e}", follow.display()))
+}
+
+fn last_row(follow: &Path) -> Option<Value> {
+    read_text_opt(follow).ok().flatten().and_then(|t| t.lines().next_back().and_then(|l| serde_json::from_str(l).ok()))
+}
+
+/// What `fab capacity` says when live is not the release this fabd runs from: both, and why. None: they are the same, or
+/// fabd runs from no estate.
+pub(crate) fn live_note(release: &Path, root: &Path) -> Option<(String, String)> {
+    let releases = release.parent().filter(|p| p.ends_with("releases"))?;
+    let (runs, live) = (release_name(release), release_name(&fs::canonicalize(releases.with_file_name("live")).ok()?));
+    if runs == live { return None; }
+    let row = last_row(&root.join("follow.jsonl")).filter(|v| val_str(v, "kept") == Some(runs.as_str()) && val_str(v, "selected") == Some(live.as_str()));
+    let why = row.map_or_else(|| "fabd-node's next pass follows live".to_owned(), |v| val_str(&v, "why").unwrap_or("live's fabd is the same build").to_owned());
+    let line = format!("fabd runs {}, live is {}: {why}", head_chars(&runs, 12), head_chars(&live, 12));
+    Some((live, line))
+}
+
 fn follow(release_arg: Option<&Path>, fleet_home: &Path, require_schema_check: bool, say: &mut dyn FnMut(&str)) -> Result<i32, String> {
     let conf = load_settings(fleet_home)?;
     if nothing_to_follow(release_arg, &conf) { say("fabd-node: fabd_node.host is empty, so no node runs fabd; nothing to do"); return Ok(0); }
-    let release = pick_release(release_arg, &conf, fleet_home, say)?;
+    let mut release = pick_release(release_arg, &conf, fleet_home, say)?;
+    if let Some(runs) = kept_over_a_setback(release_arg, &release, &conf, fleet_home, say)? { release = runs; }
     let commit = release_name(&release);
     let c12 = head_chars(&commit, 12);
     if !release.join("artifact-manifest.json").is_file() { return Err(format!("fabd-node: {} is no release (no artifact-manifest.json)", release.display())); }
@@ -3235,5 +3372,57 @@ mod fabd_node_hardening_tests {
         symlink(&rel, &evil_link).unwrap();
         let inj = front_unit_text(&conf, &evil_link, None, 30);
         assert!(inj.is_err(), "front_unit_text must refuse newline in release name: {inj:?}");
+    }
+
+    // danger: lost-data: multi-syscall writeln! on an O_APPEND file interleaves concurrent appends mid-line and corrupts ledgers
+    #[test]
+    fn append_line_issues_one_write_syscall_per_call_and_never_interleaves_concurrent_lines() {
+        let s = Scratch::new("append-line-atomic");
+        let single = s.path().join("single.log");
+        #[cfg(target_os = "linux")]
+        {
+            let syscw = || -> u64 {
+                fs::read_to_string("/proc/thread-self/io")
+                    .expect("/proc/thread-self/io")
+                    .lines()
+                    .find_map(|l| l.strip_prefix("syscw: ")?.parse().ok())
+                    .expect("syscw line")
+            };
+            const N: u64 = 20;
+            let before = syscw();
+            for i in 0..N {
+                append_line(&single, &format!("row-{i}")).unwrap();
+            }
+            let delta = syscw().saturating_sub(before);
+            assert_eq!(
+                delta, N,
+                "append_line must issue 1 write(2) syscall per call (got {delta} for {N} calls)"
+            );
+        }
+
+        let conc = std::sync::Arc::new(s.path().join("concurrent.log"));
+        let pad = "x".repeat(64);
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let p = std::sync::Arc::clone(&conc);
+            let pad = pad.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..100usize {
+                    append_line(&p, &format!("t{tid}:i{i}:{pad}")).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let content = fs::read_to_string(conc.as_ref()).unwrap();
+        let mut lines: Vec<&str> = content.lines().collect();
+        lines.sort_unstable();
+        let pad_ref = pad.as_str();
+        let mut expected: Vec<String> = (0..8usize)
+            .flat_map(|tid| (0..100usize).map(move |i| format!("t{tid}:i{i}:{pad_ref}")))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(lines, expected.iter().map(String::as_str).collect::<Vec<_>>());
     }
 }

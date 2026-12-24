@@ -37,7 +37,7 @@ pub struct Baked {
     pub notes: hooks::Notes,
 }
 
-fn selector(env: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
+pub(crate) fn selector(env: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
     SELECTORS.into_iter().find(|key| match env(key) {
         None => false,
         Some(v) if matches!(*key, "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM") => std::fs::canonicalize(&v).map_or(true, |p| p != Path::new("/dev/null")),
@@ -99,13 +99,28 @@ pub fn baked(global: &Path, fab_home: &Path, repo: &Repo, top: &Path) -> Result<
     Ok(Baked { allowed, patterns, admit, freeze, catch_up, edit_checks_timeout, private_name_min_len_in_code, notes })
 }
 
+pub(crate) fn read_following(path: &Path) -> std::io::Result<Vec<u8>> {
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        fleetd_infra::fs::read_regular(&std::fs::canonicalize(path)?)
+    } else {
+        fleetd_infra::fs::read_regular(path)
+    }
+}
+
 /// Whether `path` is the land door's hook (scripts/land-door-hook), which chains every door to `<common dir>/hooks`.
 fn is_land_door(path: &Path) -> Result<bool, String> {
-    match fleetd_infra::fs::read_regular(path) {
+    match read_following(path) {
         Ok(raw) => Ok(String::from_utf8_lossy(&raw).lines().take(3).any(|l| l == LAND_DOOR_HEADER)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(format!("unreadable hook {}: {e}", path.display())),
     }
+}
+
+/// The paths a `--repos-from` file names: its non-empty, non-comment lines. Both guard verbs read the list this way.
+pub(crate) fn repos_from(file: &Path) -> Result<Vec<PathBuf>, String> {
+    let raw = fleetd_infra::fs::read_regular(file).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&raw).lines().map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#')).map(PathBuf::from).collect())
 }
 
 /// A hook file's text: None when there is none, Err when one is there and does not read.
@@ -117,8 +132,28 @@ fn read_hook(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// (top, the hooks directory to write), or why not.
-pub fn venue(repo: &Repo) -> Result<(PathBuf, PathBuf), String> {
+pub(crate) fn read_tracked(path: &Path) -> Result<Option<String>, String> {
+    match read_following(path) {
+        Ok(raw) => String::from_utf8(raw).map(Some).map_err(|_| format!("unreadable guard artifact: {} is not UTF-8", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("unreadable guard artifact: {}: {e}", path.display())),
+    }
+}
+
+pub(crate) const CHAINED_VENUE: &str = "fab-hooks";
+pub(crate) const MIRROR_DOORS: [&str; 4] = ["pre-commit", "pre-merge-commit", "post-commit", "commit-msg"];
+pub(crate) const CHAINED_DOORS: [&str; 2] = ["pre-commit", "pre-push"];
+
+/// Where the guard is written.
+pub struct Venue {
+    pub top: PathBuf,
+    pub hooks: PathBuf,
+    pub mirror: Option<PathBuf>,
+    pub runs: PathBuf,
+}
+
+/// The venue, or why not.
+pub fn venue(repo: &Repo) -> Result<Venue, String> {
     let top = repo.toplevel().ok_or("Git ownership read UNKNOWN: not inside a work tree")?;
     let repo = Repo { root: top.clone(), env: repo.env.clone() };
     let (gitdir, common) = repo.dirs().ok_or("Git ownership read UNKNOWN: rev-parse")?;
@@ -131,19 +166,119 @@ pub fn venue(repo: &Repo) -> Result<(PathBuf, PathBuf), String> {
     let own = common.join("hooks");
     let runs = super::git::git_path(&repo, "hooks").ok_or("Git ownership read UNKNOWN: --git-path hooks")?;
     if canon(&runs) == canon(&own) {
-        return Ok((top, own));
+        return Ok(Venue { top, hooks: own, mirror: None, runs });
     }
     let mut door_chain = true;
     for d in hooks::DOORS.iter().take(4) {
         door_chain &= is_land_door(&runs.join(d))?;
     }
     if door_chain {
-        return Ok((top, own));
+        return Ok(Venue { top, hooks: own, mirror: None, runs });
+    }
+    if let Some(chained) = chained_venue(&repo, &top, &runs)? {
+        let mirror = legacy_mirror(&canon(&runs), &own)?;
+        return Ok(Venue { top, hooks: chained, mirror, runs });
     }
     Err(format!("core.hooksPath runs {}, which is neither this repository's own {} nor the land door's chain to it; this installer does not write it (the repository owner chains the guard there)", runs.display(), own.display()))
 }
 
-fn canon(p: &Path) -> PathBuf {
+fn chained_venue(repo: &Repo, top: &Path, runs: &Path) -> Result<Option<PathBuf>, String> {
+    let configured = repo.git(&["config", "--path", "--get", "core.hooksPath"]);
+    if !configured.ok() || configured.text().trim().is_empty() {
+        return Ok(None);
+    }
+    let (real, real_top) = (canon(runs), canon(top));
+    let Ok(rel) = real.strip_prefix(&real_top) else { return Ok(None) };
+    if rel.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let spec = format!(":(literal){}", rel.display());
+    let tracked = repo.git(&["ls-files", "-z", "--", spec.as_str()]);
+    if !tracked.ok() || tracked.out.is_empty() {
+        return Ok(None);
+    }
+    let (_, common) = repo.dirs().ok_or("Git ownership read UNKNOWN: rev-parse")?;
+    Ok(Some(canon(&common).join(CHAINED_VENUE)))
+}
+
+fn legacy_venue_at(text: &str) -> Option<usize> {
+    text.match_indices("hooks/").map(|(i, _)| i)
+        .find(|i| *i == 0 || !matches!(text.as_bytes()[i - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+fn names_venue(text: &str) -> bool {
+    text.contains(&format!("{CHAINED_VENUE}/")) || legacy_venue_at(text).is_some()
+}
+
+fn chained_first(text: &str) -> bool {
+    for row in text.lines() {
+        if row.trim().is_empty() || row.trim_start().starts_with('#') {
+            continue;
+        }
+        let asked = row.find(&format!("{CHAINED_VENUE}/"));
+        let legacy = legacy_venue_at(row);
+        if asked.is_some_and(|a| legacy.is_none_or(|l| a < l)) {
+            return true;
+        }
+        if legacy.is_some() {
+            return false;
+        }
+    }
+    false
+}
+
+fn reads_legacy(hooks: &Path, name: &str) -> Result<bool, String> {
+    let mut text = match read_tracked(&hooks.join(name))? {
+        Some(t) => t,
+        None => return Ok(false),
+    };
+    if !names_venue(&text) {
+        if let Some(chain) = read_tracked(&hooks.join("chain"))? {
+            text.push('\n');
+            text.push_str(&chain);
+        }
+    }
+    if !names_venue(&text) {
+        return Ok(false);
+    }
+    Ok(!chained_first(&text))
+}
+
+fn legacy_mirror(runs: &Path, own: &Path) -> Result<Option<PathBuf>, String> {
+    for door in MIRROR_DOORS {
+        if reads_legacy(runs, door)? {
+            return Ok(Some(own.to_path_buf()));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn chains(text: &str, door: &str) -> bool {
+    let needle = format!("/{CHAINED_VENUE}/{door}");
+    text.lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| {
+        l.match_indices(&needle).any(|(i, n)| {
+            let after = i + n.len();
+            after == l.len() || !matches!(l.as_bytes()[after], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_')
+        })
+    })
+}
+
+fn chained_notices(runs: &Path, venue_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for door in CHAINED_DOORS {
+        let chained = match read_tracked(&runs.join(door)) {
+            Ok(Some(t)) => chains(&t, door),
+            _ => false,
+        };
+        if !chained {
+            out.push(format!("{} does not chain the guard at {}; add this line to it, before anything that execs or reads stdin: fab_chain=\"$(git rev-parse --path-format=absolute --git-common-dir)/{CHAINED_VENUE}/{door}\"; if [ -x \"$fab_chain\" ]; then \"$fab_chain\" \"$@\" || exit $?; fi",
+                runs.join(door).display(), venue_dir.join(door).display()));
+        }
+    }
+    out
+}
+
+pub(crate) fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
@@ -223,6 +358,19 @@ pub fn installed_profile(hooks_dir: &Path) -> Result<Option<&'static str>, Strin
     Ok(found.then_some("leak"))
 }
 
+fn mirror_plan(mdir: &Path, rendered: &[(&'static str, String)]) -> Result<Plan, String> {
+    for door in MIRROR_DOORS {
+        if let Some(old) = read_hook(&mdir.join(door))? {
+            if !hooks::managed(&old) {
+                return Err(format!("legacy guard {} is a hand-written hook no installer manages; the repository owner cures it", mdir.join(door).display()));
+            }
+        }
+    }
+    let rendered_mirror: Vec<(&'static str, String)> = rendered.iter()
+        .filter(|(d, _)| MIRROR_DOORS.contains(d)).cloned().collect();
+    plan(mdir, &rendered_mirror)
+}
+
 /// One planned write: (path, new text, why).
 type Plan = Vec<(PathBuf, String, String)>;
 
@@ -233,7 +381,15 @@ fn plan(hooks_dir: &Path, rendered: &[(&'static str, String)]) -> Result<Plan, S
         let user = hooks_dir.join(format!("{door}.fab-user"));
         match read_hook(&path)? {
             Some(old) if old == *text => {}
-            Some(old) if hooks::managed(&old) => out.push((path, text.clone(), "replace the managed hook".to_owned())),
+            Some(old) if hooks::managed(&old) => {
+                // It names this very release and profile and is not its text: an edit, or a setting baked since. One copy a door,
+                // the last.
+                let writer = |t: &str| (t.lines().find(|l| l.starts_with(hooks::MANAGED)).map(str::to_owned), baked_value(t, "native_fleetd"));
+                if writer(&old) == writer(text) {
+                    out.push((hooks_dir.join(format!("{door}.{REPLACED}")), old, format!("keep the {door} that is not this release's text as its rollback preimage")));
+                }
+                out.push((path, text.clone(), "replace the managed hook".to_owned()));
+            }
             Some(old) => {
                 match read_hook(&user)? {
                     Some(kept) if kept != old => return Err(format!("{} is a hand-written hook and {} already holds different bytes; the repository owner reconciles them", path.display(), user.display())),
@@ -247,23 +403,42 @@ fn plan(hooks_dir: &Path, rendered: &[(&'static str, String)]) -> Result<Plan, S
     Ok(out)
 }
 
-pub fn registered(global: &Path, fab_home: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut out = std::collections::BTreeSet::new();
-    for file in [global.join("registry.json"), fab_home.join("_global").join("registry-authored.json")] {
-        let raw = match fleetd_infra::fs::read_regular(&file) {
-            Ok(r) => r,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("registry {} unreadable: {e}", file.display())),
-        };
-        let doc: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| format!("registry {} invalid JSON: {e}", file.display()))?;
-        for rec in doc.get("projects").and_then(serde_json::Value::as_object).into_iter().flat_map(|m| m.values()) {
-            let retired = rec.get("retired").is_some_and(|r| !r.is_null() && r != &serde_json::Value::Bool(false));
-            if let (Some(path), false) = (rec.get("path").and_then(serde_json::Value::as_str), retired) {
-                out.insert(PathBuf::from(path));
-            }
-        }
+pub use fleetd_infra::guardhooks::registered;
+use fleetd_infra::guardhooks::REPLACED;
+
+/// The release of `estate` that `path` resolves into (`<estate>/releases/<name>/...`).
+pub(crate) fn release_of(path: &Path, estate: &Path) -> Option<PathBuf> {
+    let (real, releases) = (std::fs::canonicalize(path).ok()?, estate.join("releases"));
+    let std::path::Component::Normal(name) = real.strip_prefix(std::fs::canonicalize(&releases).ok()?).ok()?.components().next()? else { return None };
+    Some(releases.join(name))
+}
+
+/// The release whose programs the hooks written here run: this program's own, never the link `live`. A hook is this
+/// program's text, and only its own release's programs are known to take the words that text says. The gc now keeps
+/// a release a hook names, and the follower moves the hooks with each flip (fleetd-infra guardhooks.rs). A program
+/// outside the estate has no release; it writes for the one that serves (`main` refuses that with --apply).
+pub fn guard_release(estate: &Path) -> Result<PathBuf, String> {
+    let release = std::env::current_exe().ok().and_then(|exe| release_of(&exe, estate)).or_else(|| release_of(&estate.join("live"), estate))
+        .ok_or_else(|| format!("no release of {} is this program's or serves, so a hook would name no guard program", estate.display()))?;
+    let fleetd = release.join("bin").join("fleetd");
+    if !std::fs::metadata(&fleetd).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+        return Err(format!("the guard program {} is not an executable file, so every hook that names it would refuse", fleetd.display()));
     }
-    Ok(out.into_iter().collect())
+    Ok(release)
+}
+
+/// Record the repository before a hook names a release in it: the gc keeps what a recorded repository's hooks name, and the
+/// follower moves them. Unrecorded, the release could be collected under its hooks.
+fn record_guarded(estate: &Path, top: &Path) -> Result<(), String> {
+    fleetd_infra::guardhooks::record(estate, top).map_err(|e| format!("cannot record {} as guarded in {}: {e}; no hook written", top.display(), estate.display()))
+}
+
+/// Record the hooks just installed, so the follower knows them for this program's text (fleetd-infra guardhooks.rs `wrote`). One
+/// not recorded is only put to the installer again: the hooks stand.
+fn record_written(estate: &Path, top: &Path, rendered: &[(&'static str, String)], lines: &mut Vec<String>) {
+    if let Err(e) = fleetd_infra::guardhooks::wrote(estate, top, rendered) {
+        lines.push(format!("what was written is NOT on record ({e}); the next pass installs it again"));
+    }
 }
 
 /// The verb.
@@ -290,6 +465,10 @@ pub fn main(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, 
             }
         }
     }
+    if apply && !std::env::current_exe().is_ok_and(|exe| release_of(&exe, estate).is_some()) {
+        let _ = writeln!(err, "fab work: REFUSED guard install: this program is not of a release in {}, so the hooks it writes could name words that release does not know; run {} commit-guard install", estate.display(), estate.join("live/bin/fleetd").display());
+        return 1;
+    }
     let rail = profile.as_deref() == Some("rail");
     if profile.as_deref().is_some_and(|p| p != "leak" && p != "rail") {
         let _ = writeln!(err, "fab work: REFUSED guard install: the native installer writes the leak profile, or converts a rail with --profile rail. Nothing else is authorized; original owner cures this repository.");
@@ -306,8 +485,8 @@ pub fn main(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, 
         }
     }
     if let Some(file) = from {
-        match fleetd_infra::fs::read_regular(Path::new(&file)) {
-            Ok(raw) => repos.extend(String::from_utf8_lossy(&raw).lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(PathBuf::from)),
+        match repos_from(Path::new(&file)) {
+            Ok(rows) => repos.extend(rows),
             Err(e) => {
                 let _ = writeln!(err, "fab work: REFUSED guard install: --repos-from {file}: {e}");
                 return 1;
@@ -332,7 +511,7 @@ pub fn main(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, 
     for repo in &repos {
         let env = |k: &str| std::env::var(k).ok();
         let done = if rail { install_rail(repo, estate, global, &fab_home, apply, &env) } else { install(repo, estate, global, &fab_home, apply, downgrade, &env) };
-        match done {
+        match done.and_then(|mut lines| { lines.extend(row_merge_driver(repo, estate, apply)?); Ok(lines) }) {
             Ok(lines) => {
                 armed += 1;
                 for l in lines {
@@ -352,6 +531,33 @@ pub fn main(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, 
             if apply { "written" } else { "planned" }, if apply { "" } else { "; dry run: nothing written, --apply writes it" });
     }
     rc
+}
+
+/// Git's driver for the rows a repository's .gitattributes marks `merge=jsonl-keyed`: the live fleetd's merge-file. Git
+/// reads a driver only from configuration, never from the tree, and every worktree of a clone shares that configuration.
+fn row_merge_driver(root: &Path, estate: &Path, apply: bool) -> Result<Option<String>, String> {
+    const KEY: &str = "merge.jsonl-keyed.driver";
+    let repo = Repo::at(root);
+    let top = venue(&repo)?.top;
+    let marks = |t: String| t.lines().any(|l| !l.trim_start().starts_with('#') && l.split_whitespace().any(|w| w == "merge=jsonl-keyed"));
+    match fleetd_infra::fs::read_regular(&top.join(".gitattributes")) {
+        Ok(raw) if marks(String::from_utf8_lossy(&raw).into_owned()) => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!(".gitattributes does not read: {e}")),
+    }
+    let fleetd = estate.join("live").join("bin").join("fleetd");
+    let fleetd = fleetd.to_string_lossy().replace('\'', "'\\''");
+    // The driver's stdout is git's: `git merge-tree --write-tree` echoes a merge driver's stdout into its own answer,
+    // so land-door merge-file's one JSON line would stand before the tree oid the land rehearsal reads. Silence it.
+    let want = format!("exec '{fleetd}' land-door merge-file --path %P --base %O --ours %A --theirs %B --out %A >/dev/null");
+    if repo.git(&["config", "--local", "--get", KEY]).text().trim() == want {
+        return Ok(None);
+    }
+    if apply && !repo.git(&["config", "--local", KEY, &want]).ok() {
+        return Err(format!("git config {KEY} was not written"));
+    }
+    Ok(Some(format!("set {KEY} (rows marked merge=jsonl-keyed join by their key)")))
 }
 
 /// The installer lock (`<git common dir>/native-guard.lock`) both profiles take before they read a plan and hold until the
@@ -381,12 +587,14 @@ fn land_door_runs_tests(repo: &Repo, own: &Path) -> Result<bool, String> {
 /// is the only way it replaces a pre-push that runs the push-tests rung (the leak pre-push runs none), and the drop is kept
 /// and logged.
 #[allow(clippy::too_many_arguments)]
+// writes: <repository>/.git/hooks; asked fleetd commit-guard install --apply
 pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply: bool, downgrade_push_tests: bool, env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<String>, String> {
     if let Some(key) = selector(env) {
         return Err(format!("ambient Git selector {key} makes guard ownership UNKNOWN; remove it for this command"));
     }
     let repo = Repo::at(root);
-    let (top, hooks_dir) = venue(&repo)?;
+    let venue = venue(&repo)?;
+    let (top, hooks_dir) = (venue.top, venue.hooks);
     let repo = Repo::at(&top);
     // Held across the plan, the publish, the downgrade log and the config commit: one installer at a time plans and writes a venue.
     let _lock = installer_lock(&repo, apply, "guard")?;
@@ -394,9 +602,9 @@ pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply
     if installed_profile(&hooks_dir)? == Some("rail") {
         return Err(RAIL_REFUSED.into());
     }
-    let live = estate.join("live");
-    let fleetd = live.join("bin").join("fleetd");
-    let fleet = live.join("entry-points").join("fleet");
+    let release = guard_release(estate)?;
+    let fleetd = release.join("bin").join("fleetd");
+    let fleet = release.join("entry-points").join("fleet");
     let b = baked(global, fab_home, &repo, &top)?;
     let subs = hooks::Subs {
         fleetd: fleetd.to_string_lossy().into_owned(),
@@ -434,7 +642,15 @@ pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply
             downgraded = Some(format!("DOWNGRADE: {}", line.trim_end()));
         }
     }
+    let mirror_steps = match &venue.mirror {
+        Some(mdir) => mirror_plan(mdir, &rendered)?,
+        None => Vec::new(),
+    };
     let mut lines: Vec<String> = steps.iter().map(|(p, _, why)| format!("write {} ({why})", p.display())).collect();
+    lines.extend(mirror_steps.iter().map(|(p, _, why)| format!("write {} ({why}; the tracked chain still reads the legacy venue)", p.display())));
+    if hooks_dir.file_name() == Some(std::ffi::OsStr::new(CHAINED_VENUE)) {
+        lines.extend(chained_notices(&canon(&venue.runs), &hooks_dir));
+    }
     lines.extend(downgraded);
     if !apply {
         lines.push("dry run: nothing written; --apply writes it".into());
@@ -442,7 +658,8 @@ pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply
     }
     // ONE TRANSACTION (rail_transaction.rs): every hook, a dropped pre-push's kept copy and the downgrade log are published
     // in order and the config commit is the last step; a failure anywhere puts every published file back, so a drop is never
-    // published without its record.
+    // published without its record. The mirror's doors publish inside the same completion, before the config commit, so a
+    // mirror that cannot be written rolls the chained venue back with it.
     use super::rail_transaction::{apply as publish, snapshot, PlannedWrite};
     let old = steps.iter().map(|(path, _, _)| snapshot(path).map_err(|e| format!("snapshot {}: {e}", path.display())))
         .collect::<Result<Vec<_>, _>>()?;
@@ -452,17 +669,33 @@ pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply
         bytes: text.as_bytes(),
         mode: if why.ends_with("rollback preimage") || why.ends_with("downgrade log") { 0o600 } else { 0o755 },
     }).collect();
-    publish(&hooks_dir, &writes, || {
+    let mirror_old = mirror_steps.iter().map(|(path, _, _)| snapshot(path).map_err(|e| format!("snapshot {}: {e}", path.display())))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mirror_writes: Vec<_> = mirror_steps.iter().zip(&mirror_old).map(|((path, text, _), expected)| PlannedWrite {
+        path,
+        expected: expected.as_ref(),
+        bytes: text.as_bytes(),
+        mode: expected.as_ref().map_or(0o755, |v| v.mode | 0o100),
+    }).collect();
+    record_guarded(estate, &top)?;
+    let commit = || {
         let o = repo.git(&["config", "--local", "fab.guard.profile", "leak"]);
         if o.ok() { Ok(()) } else { Err("Git ownership read UNKNOWN: config (rc 1)".into()) }
-    })?;
+    };
+    match &venue.mirror {
+        Some(mdir) if !mirror_writes.is_empty() => publish(&hooks_dir, &writes, || publish(mdir, &mirror_writes, commit))?,
+        _ => publish(&hooks_dir, &writes, commit)?,
+    }
     if b.freeze {
         // Best effort after the commit, as before: a hooks directory left writable is no lost guard.
-        if let Ok(meta) = std::fs::metadata(&hooks_dir) {
-            let _ = std::fs::set_permissions(&hooks_dir, std::fs::Permissions::from_mode(meta.permissions().mode() & 0o7777 & !0o222));
+        for dir in std::iter::once(&hooks_dir).chain(venue.mirror.iter()) {
+            if let Ok(meta) = std::fs::metadata(dir) {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(meta.permissions().mode() & 0o7777 & !0o222));
+            }
         }
     }
-    lines.push(format!("native leak guard installed; {} hook(s) changed", steps.len()));
+    record_written(estate, &top, &rendered, &mut lines);
+    lines.push(format!("native leak guard installed; {} hook(s) changed", steps.len() + mirror_steps.len()));
     Ok(lines)
 }
 
@@ -471,7 +704,7 @@ pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply
 pub const RAIL_RUNGS: [(&str, &[&str]); 5] = [
     ("pre-commit", &["lane-discipline", "identity", "in-flight-gate", "retired-word", "extraction-carry", "conflict-marker", "private-name",
         "secret", "seam-declare", "runner-manifest", "change-note", "help-companion", "hardcode", "never-track"]),
-    ("pre-merge-commit", &["identity", "retired-word", "extraction-carry", "conflict-marker", "hardcode", "never-track"]),
+    ("pre-merge-commit", &["identity", "retired-word", "extraction-carry", "conflict-marker", "private-name", "hardcode", "never-track"]),
     ("commit-msg", &["trailer", "commit-message"]),
     ("pre-push", &["shared-history", "push-land", "lease-fence", "push-tests", "hostpath"]),
     ("post-commit", &[]),
@@ -480,8 +713,10 @@ pub const RAIL_NATIVE: [&str; 21] = ["trailer", "commit-message", "lane-discipli
     "private-name", "secret", "seam-declare", "runner-manifest", "change-note", "help-companion", "hardcode", "never-track", "shared-history",
     "push-land", "lease-fence", "push-tests", "hostpath"];
 const RETIRED_RUNGS: [&str; 3] = ["trunk-door", "seam-ratchet", "seam-land"];
-/// Rungs the leak profile's pre-commit runs natively that the rail profile does not carry: a rail conversion of a leak chain recognises them and drops them with the leak body it replaces, never refusing the conversion as missing.
-pub const LEAK_ONLY_RUNGS: [&str; 1] = ["edit-checks"];
+/// Rungs that run the checks binary and no `fleetd commit-guard` rung, over a commit's or a push's files: a rail conversion of
+/// a leak chain recognises them and never refuses as missing. The rail's own pre-push runs push-checks too (hooks.rs
+/// PUSH_CHECKS); edit-checks goes with the leak body it replaces.
+pub const CHECKS_RUNGS: [&str; 2] = ["edit-checks", "push-checks"];
 const PREIMAGE: &str = "prior-preimage";
 /// A restored leak chain's native door, kept beside its rail successor.
 const LEAK_PREIMAGE: &str = "leak-preimage";
@@ -564,6 +799,14 @@ fn native_leak_door(door: &str, body: &str) -> bool {
     hooks::sealed(body) && head.contains(&hooks::MARK) && head.contains(&format!("{} {door} leak-profile native v1", hooks::MANAGED).as_str())
 }
 
+/// A native rail door sealed for `door`, by this installer or by a hand that wrote the digest anew: the seal cannot tell. It needs
+/// no reviewed pin because nothing of it survives: the whole text is replaced, the rungs it ran are still required of the
+/// replacement ([`required_rungs`]), and one that names this release and is not its text is kept beside it ([`plan`]).
+fn native_rail_door(door: &str, body: &str) -> bool {
+    let head: Vec<&str> = body.lines().take(8).collect();
+    hooks::sealed(body) && head.contains(&hooks::RAIL_MARK) && head.contains(&format!("{} {door} rail-profile native v1", hooks::MANAGED).as_str())
+}
+
 fn known_message_door(door: &str, body: &str) -> bool {
     let (line, scanner) = match door {
         "commit-msg" => ("commit-msg v4", ".fab-scanners/trailer_rung.py"),
@@ -598,7 +841,7 @@ fn required_rungs(door: &str, installed: Option<&str>) -> std::collections::BTre
     }
     want.retain(|r| !RETIRED_RUNGS.contains(&r.as_str()));
     // A leak-only rung the installed leak chain runs natively is dropped with the leak body the rail replaces it with.
-    if door == "pre-commit" { want.retain(|r| !LEAK_ONLY_RUNGS.contains(&r.as_str())); }
+    want.retain(|r| !CHECKS_RUNGS.contains(&r.as_str()));
     want
 }
 
@@ -616,9 +859,18 @@ fn rendered_rungs(text: &str) -> std::collections::BTreeSet<&str> {
         let line = line.strip_prefix("FAB_NEVER_TRACK_DOOR=merge ").unwrap_or(line);
         // A pre-push rung reads git's ref lines from the hook's one read of its stdin (hooks.rs RAIL_PUSH).
         let line = line.strip_prefix("fab_push_refs | ").unwrap_or(line);
+        // The private-name change rung (hooks.rs CHANGE_RUNG) runs under `timeout`, so its verdict is booked by its own
+        // `case "$fab_change_rc"` and is not on this line. Only that bounded form runs without an `||` refusal, and the
+        // bound is the whole call: nothing else here reads without one.
+        let bounded = line.strip_prefix("timeout \"$fab_change_time\" ");
+        let line = bounded.unwrap_or(line);
         let call = line.strip_prefix("\"$native_fleetd\" commit-guard ")?;
-        let (cmd, refusal) = call.split_once(" || ")?;
-        if !matches!(refusal, "exit $?" | "fab_merge_refused $?") {
+        let (cmd, refusal) = match call.split_once(" || ") {
+            Some((cmd, refusal)) => (cmd, refusal),
+            None if bounded.is_some() => (call, ""),
+            None => return None,
+        };
+        if !matches!(refusal, "" | "exit $?" | "fab_merge_refused $?") {
             return None;
         }
         match cmd.split_whitespace().next()? {
@@ -651,7 +903,7 @@ fn declared(repo: &Repo) -> Result<Option<String>, String> {
 }
 
 /// A baked shell value `<key>=<value>` from a hook's text (its quotes dropped).
-fn baked_value(text: &str, key: &str) -> Option<String> {
+pub(crate) fn baked_value(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|l| l.strip_prefix(&format!("{key}="))).map(|v| v.trim().trim_matches('\'').trim_matches('"').to_owned()).filter(|v| !v.is_empty())
 }
 
@@ -707,7 +959,8 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
         return Err(format!("ambient Git selector {key} makes guard ownership UNKNOWN; remove it for this command"));
     }
     let repo = Repo::at(root);
-    let (top, hooks_dir) = venue(&repo)?;
+    let venue = venue(&repo)?;
+    let (top, hooks_dir) = (venue.top, venue.hooks);
     let repo = Repo::at(&top);
     // The same lock as the leak installer, taken before the plan is read, not just while publishing it.
     let _lock = installer_lock(&repo, apply, "rail")?;
@@ -722,7 +975,7 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
         None => (None, None),
     };
     if kept.is_none() && declared.as_deref() == Some("leak") {
-        return Err(format!("this repository declares the leak profile; the rail profile converts a rail, it never re-births a leak repository (a leak chain restores the rail only from the reviewed legacy pre-push it kept as {KEPT_PRE_PUSH})"));
+        return Err(format!("this repository declares the leak profile; the rail profile converts a rail, it never re-births a leak repository (a leak chain restores the rail only from the reviewed legacy pre-push it kept as {KEPT_PRE_PUSH}). A fresh leak-profile checkout with nothing kept is declared a rail first: git config fab.guard.profile rail; git config fab.audience LOCAL|TEAM|WORLD; chmod u+w on the frozen hooks directory and pin each sealed leak hook's exact sha256 under its door name in {RAIL_PREDECESSORS} (mode 0600), then run --profile rail --apply again"));
     }
     if kept.is_none() && declared.as_deref() != Some("rail") && installed != Some("rail") {
         return Err("no rail here: the rail profile converts a declared or installed rail; to birth one, declare it first (git config fab.guard.profile rail)".into());
@@ -731,7 +984,7 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
         return Err("the legacy fleet.guard.profile declaration would contradict the restored rail; remove it first (git config --unset fleet.guard.profile)".into());
     }
     let restoring = kept.is_some();
-    let accepted = |door: &str, body: &str| pins.as_ref().is_some_and(|p| p.matches(door, body)) || known_message_door(door, body)
+    let accepted = |door: &str, body: &str| pins.as_ref().is_some_and(|p| p.matches(door, body)) || known_message_door(door, body) || native_rail_door(door, body)
         || (restoring && native_leak_door(door, body));
     let lineage = |door: &str, current: Option<&str>| {
         let mut want = required_rungs(door, current);
@@ -782,12 +1035,12 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
     }
     let admit_id_len = pre_commit.and_then(|t| baked_value(t, "private_name_id_len")).and_then(|v| v.parse().ok())
         .unwrap_or(super::rail_private_name::ADMIT_ID_LEN);
-    let live = estate.join("live");
+    let release = guard_release(estate)?;
     let b = baked(global, fab_home, &repo, &top)?;
     let subs = hooks::RailSubs {
         base: hooks::Subs {
-            fleetd: live.join("bin").join("fleetd").to_string_lossy().into_owned(),
-            fleet: live.join("entry-points").join("fleet").to_string_lossy().into_owned(),
+            fleetd: release.join("bin").join("fleetd").to_string_lossy().into_owned(),
+            fleet: release.join("entry-points").join("fleet").to_string_lossy().into_owned(),
             hooks_dir: hooks_dir.to_string_lossy().into_owned(),
             identity_allow: b.allowed,
             secret_patterns: b.patterns,
@@ -839,7 +1092,15 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
             None => format!("git -C {} config --local --unset fab.guard.profile", top.display()),
         });
     }
+    let mirror_steps = match &venue.mirror {
+        Some(mdir) => mirror_plan(mdir, &rendered)?,
+        None => Vec::new(),
+    };
     let mut lines: Vec<String> = steps.iter().map(|(p, _, why)| format!("write {} ({why})", p.display())).collect();
+    lines.extend(mirror_steps.iter().map(|(p, _, why)| format!("write {} ({why}; the tracked chain still reads the legacy venue)", p.display())));
+    if hooks_dir.file_name() == Some(std::ffi::OsStr::new(CHAINED_VENUE)) {
+        lines.extend(chained_notices(&canon(&venue.runs), &hooks_dir));
+    }
     if let Some(v18) = kept.as_deref() {
         lines.insert(0, format!("restore: {KEPT_PRE_PUSH} (sha256 {}) is a reviewed legacy pre-push that ran the push-tests rung; this leak chain converts to the native rail",
             fleetd_infra::crypto::sha256_hex(v18.as_bytes())));
@@ -876,13 +1137,51 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
         bytes: text.as_bytes(),
         mode: if why.ends_with("rollback preimage") { 0o600 } else { expected.as_ref().map_or(0o755, |v| v.mode | 0o100) },
     }).collect();
-    publish(&hooks_dir, &writes, || {
+    let mirror_old = mirror_steps.iter().map(|(path, _, _)| snapshot(path).map_err(|e| format!("snapshot {}: {e}", path.display())))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mirror_writes: Vec<_> = mirror_steps.iter().zip(&mirror_old).map(|((path, text, _), expected)| PlannedWrite {
+        path,
+        expected: expected.as_ref(),
+        bytes: text.as_bytes(),
+        mode: expected.as_ref().map_or(0o755, |v| v.mode | 0o100),
+    }).collect();
+    record_guarded(estate, &top)?;
+    let record = || {
         // Git locks and replaces its local configuration atomically. It is the final step, so
         // a nonzero status rolls back the hooks and a successful config write has no later failure.
         let config = repo.git(&["config", "--local", "fab.guard.profile", "rail"]);
         if config.ok() { Ok(()) } else { Err("could not record the rail guard profile in Git config".into()) }
-    })?;
-    lines.push(format!("native rail guard installed; {} file(s) changed{}", steps.len(),
+    };
+    match &venue.mirror {
+        Some(mdir) if !mirror_writes.is_empty() => publish(&hooks_dir, &writes, || publish(mdir, &mirror_writes, record))?,
+        _ => publish(&hooks_dir, &writes, record)?,
+    }
+    record_written(estate, &top, &rendered, &mut lines);
+    lines.push(format!("native rail guard installed; {} file(s) changed{}", steps.len() + mirror_steps.len(),
         if rollback.is_empty() { String::new() } else { format!("; rollback: {}", rollback.join(" && ")) }));
     Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The configured row merge driver must silence its own stdout: `git merge-tree --write-tree` echoes a merge
+    /// driver's stdout into its answer, so land-door merge-file's JSON line would stand before the tree oid the
+    /// land rehearsal reads. Reverting the ` >/dev/null` on the `want` string turns this red.
+    #[test]
+    fn the_row_merge_driver_silences_its_stdout() {
+        let dir = std::env::temp_dir().join(format!("fleetd-gates-row-merge-driver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(dir.join(".gitattributes"), "rows.jsonl merge=jsonl-keyed jsonl-key=id\n").expect("attributes");
+        let repo = Repo::at(&dir);
+        assert!(repo.git(&["init", "-q"]).ok(), "git init");
+        let line = row_merge_driver(&dir, &dir.join("estate"), true).expect("the driver installs").expect("and names a line");
+        let _ = line;
+        let got = repo.git(&["config", "--local", "--get", "merge.jsonl-keyed.driver"]).text();
+        assert!(got.trim().ends_with("--out %A >/dev/null"),
+            "the driver's stdout must never reach merge-tree's answer, so the command ends with the redirect: {got}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

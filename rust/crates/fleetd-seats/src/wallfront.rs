@@ -1668,22 +1668,38 @@ mod hardening_tests {
     const DECLARED: usize = 256 * 1024 * 1024;
     const HEAP_BOUND: u64 = 64 * 1024 * 1024;
 
+    /// Whether this is the child process that runs only the test `name`: its parent runs that child here and fails with it.
+    fn alone(name: &str) -> bool {
+        const CHILD: &str = "FLEET_TEST_WALLFRONT_HEAP_ALONE";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let test = format!("{}::{name}", module_path!().split_once("::").expect("a module of the crate").1);
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .expect("the child test runs");
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains("1 passed"), "{test} alone: {said}");
+        false
+    }
+
     fn heap_bytes() -> u64 {
         fleetd_infra::heap::mallinfo().map(|m| m.in_use + m.mmap).unwrap_or(0)
     }
 
-    /// Runs `f` on a thread while polling the process heap; returns f's result and the peak heap delta.
-    /// A polling loop without sleeps is the check-sanctioned wait (checks/wallclock.go).
+    /// Runs `f` on a thread while looking at the process heap; returns f's result and the peak heap delta. The look
+    /// waits the event itself (`rust/testsupport/wait.rs` `until`, one look every 2 ms), never a wall-clock guess of how
+    /// long the read needs (checks/wallclock.go).
     fn heap_peak_while<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> (R, u64) {
         let base = heap_bytes();
         let handle = thread::spawn(f);
         let mut peak = base;
-        let mut polls = 0usize;
-        while !handle.is_finished() && polls < 50_000_000 {
+        crate::testwait::until("the read thread ends", || {
             peak = peak.max(heap_bytes());
-            polls += 1;
-            thread::yield_now();
-        }
+            handle.is_finished()
+        });
         (handle.join().expect("read thread panicked"), peak.saturating_sub(base))
     }
 
@@ -1711,6 +1727,7 @@ mod hardening_tests {
 
     #[test]
     fn bounded_body_client_request_allocates_only_arrivals() {
+        if !alone("bounded_body_client_request_allocates_only_arrivals") { return; }
         let head = format!("POST /v1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {DECLARED}\r\n\r\n").into_bytes();
         let (mut reader, writer) = held_stream(head);
         let (err, peak) = heap_peak_while(move || {
@@ -1724,6 +1741,7 @@ mod hardening_tests {
 
     #[test]
     fn bounded_body_upstream_allocates_only_arrivals() {
+        if !alone("bounded_body_upstream_allocates_only_arrivals") { return; }
         let (mut reader, writer) = held_stream(Vec::new());
         let (err, peak) = heap_peak_while(move || {
             read_upstream_body(&mut reader, false, Some(DECLARED as u64), DECLARED)
@@ -1737,6 +1755,7 @@ mod hardening_tests {
 
     #[test]
     fn bounded_body_chunked_allocates_only_arrivals() {
+        if !alone("bounded_body_chunked_allocates_only_arrivals") { return; }
         let head = b"10000000\r\n".to_vec();   // one 256 MiB chunk, the limit allows it exactly
         let (mut reader, writer) = held_stream(head);
         let (err, peak) = heap_peak_while(move || {

@@ -4,8 +4,9 @@
 //! `<global>/.state/friction-autopilot.json` under `<global>/.state/friction-autopilot.json.lock` when applying.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fleetd_infra::crypto::sha256_hex;
@@ -16,7 +17,11 @@ use fleetd_infra::time::{epoch_ts_f64, UtcTimestamp};
 use serde_json::{json, Map, Value};
 
 use super::outcome::cause_ref;
-use super::{category, excluded, json_answer, ledger_generations, stream_friction_file, token_of, Settings, MARK};
+use super::{
+    category, excluded, json_answer, ledger_generations, match_cursor, open_regular_stamped,
+    read_cursor_probes, stream_friction_file, token_of, CursorMatch, FileCursor, Settings,
+    FRICTION_CACHE_MAX, MARK,
+};
 
 /// Native task-verb operator bound by the front composition (`task.report`, `task.comment`, `task.update`).
 pub type NativeTaskOp = Arc<dyn Fn(&str, Vec<String>) -> Result<String, String> + Send + Sync>;
@@ -186,15 +191,6 @@ struct Judged {
     why: String,
 }
 
-fn io_error_name(e: &std::io::Error) -> &'static str {
-    match e.kind() {
-        std::io::ErrorKind::PermissionDenied => "PermissionError",
-        std::io::ErrorKind::NotADirectory => "NotADirectoryError",
-        std::io::ErrorKind::IsADirectory => "IsADirectoryError",
-        _ => "OSError",
-    }
-}
-
 fn names_remedy(text: &str) -> bool {
     if text.contains('`') && text.split('`').count() >= 3 {
         return true;
@@ -264,19 +260,184 @@ fn push_key_of(row: &Value) -> Option<String> {
     row.get("push").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|p| format!("push|{p}"))
 }
 
-fn read_friction_rows(global_dir: &Path, days: i64, now: f64, retain_days: i64) -> Result<Vec<Value>, String> {
+#[derive(Clone)]
+struct CachedRefusalRow {
+    at: f64,
+    guard: String,
+    seat: String,
+    key: String,
+    reason: Option<String>,
+    why: Option<String>,
+    event: Option<String>,
+}
+
+impl CachedRefusalRow {
+    fn approx_bytes(&self) -> usize {
+        96 + self.guard.len()
+            + self.seat.len()
+            + self.key.len()
+            + self.reason.as_ref().map_or(0, String::len)
+            + self.why.as_ref().map_or(0, String::len)
+            + self.event.as_ref().map_or(0, String::len)
+    }
+}
+
+#[derive(Clone)]
+struct CachedAutopilotFile {
+    path: PathBuf,
+    excluded: Vec<String>,
+    bypass_prefix: String,
+    cursor: FileCursor,
+    rows: Vec<CachedRefusalRow>,
+}
+
+static AUTOPILOT_FILE_CACHE: OnceLock<Mutex<Vec<Arc<CachedAutopilotFile>>>> = OnceLock::new();
+
+fn autopilot_cache() -> &'static Mutex<Vec<Arc<CachedAutopilotFile>>> {
+    AUTOPILOT_FILE_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(super) fn heap_reading() -> fleetd_infra::heap::Reading {
+    fleetd_infra::heap::Reading::new("hooks.friction.autopilot_cache", "AUTOPILOT_FILE_CACHE", "capped")
+        .bound(FRICTION_CACHE_MAX)
+        .read(autopilot_cache(), |r, held| {
+            let bytes: u64 = held
+                .iter()
+                .map(|e| {
+                    (e.path.as_os_str().len()
+                        + e.bypass_prefix.len()
+                        + e.rows.iter().map(CachedRefusalRow::approx_bytes).sum::<usize>()) as u64
+                })
+                .sum();
+            r.entries(held.len()).bytes(bytes)
+        })
+}
+
+fn scan_autopilot_file(path: &Path, settings: &Settings, out: &mut Vec<CachedRefusalRow>) -> std::io::Result<()> {
+    let (pre_stamp, pre_settled) = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => {
+            let (s, ok) = fleetd_infra::filecache::meta_stamp(&m);
+            (Some(s), ok)
+        }
+        Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let existing = autopilot_cache().lock().ok().and_then(|mut held| {
+        let pos = held.iter().position(|e| {
+            e.path == path
+                && e.excluded == settings.exclude_project_prefixes
+                && e.bypass_prefix == settings.bypass_prefix
+        })?;
+        fleetd_infra::filecache::touch(&mut held, pos);
+        Some(Arc::clone(held.last()?))
+    });
+    if let (Some(stamp), true, Some(cached)) = (pre_stamp, pre_settled, existing.as_ref()) {
+        if cached.cursor.stamp == stamp {
+            out.extend(cached.rows.iter().cloned());
+            return Ok(());
+        }
+    }
+
+    let Some((mut file, post_stamp)) = open_regular_stamped(path)? else {
+        return Ok(());
+    };
+    let fresh = || CachedAutopilotFile {
+        path: path.to_path_buf(),
+        excluded: settings.exclude_project_prefixes.clone(),
+        bypass_prefix: settings.bypass_prefix.clone(),
+        cursor: FileCursor::default(),
+        rows: Vec::new(),
+    };
+    let (mut entry, start_off) = match existing.as_ref() {
+        Some(cached) => match match_cursor(&mut file, &cached.cursor, post_stamp) {
+            CursorMatch::Unchanged => {
+                out.extend(cached.rows.iter().cloned());
+                return Ok(());
+            }
+            CursorMatch::Append => ((**cached).clone(), cached.cursor.read_to),
+            CursorMatch::Reset => (fresh(), 0),
+        },
+        None => (fresh(), 0),
+    };
+    file.seek(SeekFrom::Start(start_off))?;
+    fleetd_infra::lines::Lines::new(&file, start_off).for_each(|line| {
+        if line.terminated {
+            entry.cursor.read_to = line.at.saturating_add(line.len);
+        }
+        if !line.terminated || line.over_long {
+            return;
+        }
+        let Ok(row) = fleetd_infra::json::decode::<Value>(line.bytes()) else {
+            return;
+        };
+        if excluded(&row, &settings.exclude_project_prefixes)
+            || category(&row, &settings.bypass_prefix) != Some("refusal")
+        {
+            return;
+        }
+        let guard = token_of(row.get("guard"));
+        let Some(at) = row
+            .get("ts")
+            .and_then(Value::as_str)
+            .and_then(UtcTimestamp::parse_iso_utc)
+            .map(UtcTimestamp::as_unix_f64)
+        else {
+            return;
+        };
+        if guard.is_empty() {
+            return;
+        }
+        let cref = cause_ref(&row);
+        let key = cref.strip_prefix(REF_PREFIX).unwrap_or(&cref).to_owned();
+        let reason_tok = token_of(row.get("reason"));
+        let why = row
+            .get("why")
+            .and_then(Value::as_str)
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned);
+        let event = event_key_of(&row).or_else(|| push_key_of(&row)).or_else(|| {
+            row.get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|id| format!("row|{id}"))
+        });
+        entry.rows.push(CachedRefusalRow {
+            at,
+            guard,
+            seat: token_of(row.get("seat")),
+            key,
+            reason: (!reason_tok.is_empty()).then_some(reason_tok),
+            why,
+            event,
+        });
+    })?;
+    entry.cursor.stamp = post_stamp;
+    if let Ok((head, tail)) = read_cursor_probes(&mut file, entry.cursor.read_to) {
+        entry.cursor.head_probe = head;
+        entry.cursor.tail_probe = tail;
+    }
+    let entry = Arc::new(entry);
+    if let Ok(mut held) = autopilot_cache().lock() {
+        fleetd_infra::filecache::hold_newest(&mut held, FRICTION_CACHE_MAX, Arc::clone(&entry), |a, b| {
+            a.path == b.path && a.excluded == b.excluded && a.bypass_prefix == b.bypass_prefix
+        });
+    }
+    out.extend(entry.rows.iter().cloned());
+    Ok(())
+}
+
+fn read_friction_refusals(
+    global_dir: &Path,
+    days: i64,
+    now: f64,
+    settings: &Settings,
+) -> Result<Vec<CachedRefusalRow>, String> {
     let ledger = global_dir.join(".state").join("friction.jsonl");
     let mut rows = Vec::new();
-    for file in ledger_generations(&ledger, Some(days), now, retain_days) {
-        stream_friction_file(&file, |raw, terminated| {
-            if !terminated {
-                return;
-            }
-            if let Ok(row) = fleetd_infra::json::decode::<Value>(raw) {
-                rows.push(row);
-            }
-        })
-        .map_err(|e| format!("unreadable: {}", io_error_name(&e)))?;
+    for file in ledger_generations(&ledger, Some(days), now, settings.retain_days) {
+        scan_autopilot_file(&file, settings, &mut rows)
+            .map_err(|e| format!("unreadable: {}", fleetd_infra::unit_census::io_class(&e)))?;
     }
     Ok(rows)
 }
@@ -294,36 +455,27 @@ fn read_checkins(global_dir: &Path) -> Result<Vec<Value>, String> {
                 out.push(row);
             }
         })
-        .map_err(|e| format!("unreadable: {}", io_error_name(&e)))?;
+        .map_err(|e| format!("unreadable: {}", fleetd_infra::unit_census::io_class(&e)))?;
     }
     Ok(out)
 }
 
 fn load_follow_tasks(global_dir: &Path, tasks: Option<&fleetd_tasks::Tasks>) -> Result<BTreeMap<String, Value>, String> {
-    if let Some(tasks) = tasks.filter(|t| t.root() == global_dir) {
-        let rows = tasks
-            .rows_where(|_| true)
-            .map_err(|e| format!("the native task record would not read ({e})"))?;
-        let mut out = BTreeMap::new();
-        for raw in rows {
-            if let Some(obj) = raw.as_object() {
-                let row = fleetd_tasks::union::task_row(obj);
-                if let Some(id) = row.get("id").and_then(Value::as_str) {
-                    out.insert(id.to_owned(), Value::Object(row));
-                }
-            }
+    let own;
+    let tasks = match tasks.filter(|t| t.root() == global_dir) {
+        Some(tasks) => tasks,
+        None => {
+            own = fleetd_tasks::Tasks::open(global_dir);
+            &own
         }
-        return Ok(out);
-    }
-    let settings = fleetd_tasks::settings::Settings::load(global_dir)
-        .map_err(|e| format!("the native task record would not read ({e})"))?;
-    let record = fleetd_tasks::record::Record::open(global_dir, settings)
+    };
+    let rows = tasks
+        .native_rows_where(fleetd_tasks::NativeOnly::FrictionAutopilot, |_| true)
         .map_err(|e| format!("the native task record would not read ({e})"))?;
     let mut out = BTreeMap::new();
-    for raw in record.records() {
-        let row = fleetd_tasks::union::task_row(raw);
-        if let Some(id) = row.get("id").and_then(Value::as_str) {
-            out.insert(id.to_owned(), Value::Object(row));
+    for row in rows.iter().filter_map(Value::as_object).map(fleetd_tasks::union::task_row) {
+        if let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) {
+            out.insert(id, Value::Object(row));
         }
     }
     Ok(out)
@@ -362,47 +514,30 @@ fn closed_of(task: &Value) -> (Option<f64>, String) {
     (at, why.to_owned())
 }
 
-fn collect_causes(rows: &[Value], checkins: &[Value], now: f64, bar: &Bar, settings: &Settings) -> BTreeMap<String, Cause> {
+fn collect_causes(rows: &[CachedRefusalRow], checkins: &[Value], now: f64, bar: &Bar) -> BTreeMap<String, Cause> {
     let mut out: BTreeMap<String, Cause> = BTreeMap::new();
     for r in rows {
-        if excluded(r, &settings.exclude_project_prefixes) || category(r, &settings.bypass_prefix) != Some("refusal") {
+        if r.at > now || bar.observe_only_guards.contains(&r.guard) {
             continue;
         }
-        let guard = token_of(r.get("guard"));
-        let at = r
-            .get("ts")
-            .and_then(Value::as_str)
-            .and_then(UtcTimestamp::parse_iso_utc)
-            .map(UtcTimestamp::as_unix_f64);
-        let Some(at) = at else { continue };
-        if guard.is_empty() || at > now || bar.observe_only_guards.contains(&guard) {
-            continue;
-        }
-        let seat = token_of(r.get("seat"));
-        let cref = cause_ref(r);
-        let key = cref.strip_prefix(REF_PREFIX).unwrap_or(&cref).to_owned();
-        let reason_tok = token_of(r.get("reason"));
-        let cause = out.entry(key.clone()).or_insert_with(|| Cause {
-            key: key.clone(),
-            guard: guard.clone(),
-            reason: (!reason_tok.is_empty()).then_some(reason_tok),
+        let cause = out.entry(r.key.clone()).or_insert_with(|| Cause {
+            key: r.key.clone(),
+            guard: r.guard.clone(),
+            reason: r.reason.clone(),
             ..Cause::default()
         });
-        if let Some(why) = r.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()) {
-            cause.whys.push((at, why.to_owned()));
+        if let Some(why) = r.why.as_deref() {
+            cause.whys.push((r.at, why.to_owned()));
         }
-        let event = event_key_of(r)
-            .or_else(|| push_key_of(r))
-            .unwrap_or_else(|| format!("row|{}", r.get("id").and_then(Value::as_str).unwrap_or("")));
-        let event = if event == "row|" { format!("row|{}", cause.events.len()) } else { event };
+        let event = r.event.clone().unwrap_or_else(|| format!("row|{}", cause.events.len()));
         match cause.events.get_mut(&event) {
             Some((earliest, lines)) => {
                 *lines += 1;
-                *earliest = earliest.min(at);
+                *earliest = earliest.min(r.at);
             }
             None => {
-                cause.events.insert(event, (at, 1));
-                cause.hits.push((at, seat));
+                cause.events.insert(event, (r.at, 1));
+                cause.hits.push((r.at, r.seat.clone()));
             }
         }
     }
@@ -1452,7 +1587,7 @@ pub(super) fn run_pass(
     let run_with_state = |state: &mut State| -> (Map<String, Value>, Vec<Value>) {
         let since_at = causes_since(state, now, &bar);
         let span_days = ((now - since_at) / 86_400.0).ceil().max(1.0) as i64;
-        let rows = match read_friction_rows(global_dir, span_days, now, settings.retain_days) {
+        let rows = match read_friction_refusals(global_dir, span_days, now, &settings) {
             Ok(r) => r,
             Err(why) => {
                 let mut m = Map::new();
@@ -1470,7 +1605,7 @@ pub(super) fn run_pass(
                 return (m, Vec::new());
             }
         };
-        let causes = collect_causes(&rows, &checkins, now, &bar, &settings);
+        let causes = collect_causes(&rows, &checkins, now, &bar);
         let mut pass = Pass::new(causes, now, apply, &bar, global_dir, tasks, task_op);
         pass.step(state);
         (pass.rep, pass.events)
@@ -1483,7 +1618,7 @@ pub(super) fn run_pass(
         match create_private_dirs(parent) {
             Err(e) => {
                 let mut m = Map::new();
-                m.insert("unreadable".into(), json!(format!("unreadable: {} ({e})", io_error_name(&e))));
+                m.insert("unreadable".into(), json!(format!("unreadable: {} ({e})", fleetd_infra::unit_census::io_class(&e))));
                 m.insert("dry_run".into(), json!(false));
                 m
             }

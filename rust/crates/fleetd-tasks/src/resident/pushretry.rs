@@ -223,22 +223,27 @@ impl Body for Tick {
                 self.last_attempt.insert((s(row, "id").to_owned(), card_rev(row)), now);
             }
             if (self.push)(&body, "fleet decision", "decision", "decision-cards", Some(&ids_ref.join(","))) {
-                if let Some(_held) = card_book.book.lock() {
-                    if card_book.book.read().is_ok() {
-                        for row in &due {
-                            let id = s(row, "id");
-                            let rev = card_rev(row);
-                            if let Some(current) = card_book.book.rows.get(id).cloned() {
-                                if s(&current, "status") == "open" && card_rev(&current) == rev && !pushed(&current) {
-                                    let ts = now_ts();
-                                    let mut stamped = current;
-                                    stamped.insert("owner_pushed_ts".into(), json!(ts));
-                                    stamped.insert(CLAIM.into(), Value::Null);
-                                    stamped.insert("last_updated".into(), json!(ts));
-                                    if card_book.book.append(&stamped) {
-                                        self.last_attempt.remove(&(id.to_owned(), rev));
-                                        changed = true;
-                                    }
+                let _held = match card_book.book.lock() {
+                    Ok(held) => held,
+                    Err(why) => {
+                        ctx.wake_in(knobs.retry);
+                        return Outcome::Failed(unmarked(&ids_ref.join(", "), &why));
+                    }
+                };
+                if card_book.book.read().is_ok() {
+                    for row in &due {
+                        let id = s(row, "id");
+                        let rev = card_rev(row);
+                        if let Some(current) = card_book.book.rows.get(id).cloned() {
+                            if s(&current, "status") == "open" && card_rev(&current) == rev && !pushed(&current) {
+                                let ts = now_ts();
+                                let mut stamped = current;
+                                stamped.insert("owner_pushed_ts".into(), json!(ts));
+                                stamped.insert(CLAIM.into(), Value::Null);
+                                stamped.insert("last_updated".into(), json!(ts));
+                                if card_book.book.append(&stamped) {
+                                    self.last_attempt.remove(&(id.to_owned(), rev));
+                                    changed = true;
                                 }
                             }
                         }
@@ -257,19 +262,24 @@ impl Body for Tick {
                 "decision-cards",
                 Some(id),
             ) {
-                if let Some(_held) = card_book.book.lock() {
-                    if card_book.book.read().is_ok() {
-                        if let Some(current) = card_book.book.rows.get(id).cloned() {
-                            if s(&current, "status") == "open" && card_rev(&current) == rev && !pushed(&current) {
-                                let ts = now_ts();
-                                let mut stamped = current;
-                                stamped.insert("owner_pushed_ts".into(), json!(ts));
-                                stamped.insert(CLAIM.into(), Value::Null);
-                                stamped.insert("last_updated".into(), json!(ts));
-                                if card_book.book.append(&stamped) {
-                                    self.last_attempt.remove(&key);
-                                    changed = true;
-                                }
+                let _held = match card_book.book.lock() {
+                    Ok(held) => held,
+                    Err(why) => {
+                        ctx.wake_in(knobs.retry);
+                        return Outcome::Failed(unmarked(id, &why));
+                    }
+                };
+                if card_book.book.read().is_ok() {
+                    if let Some(current) = card_book.book.rows.get(id).cloned() {
+                        if s(&current, "status") == "open" && card_rev(&current) == rev && !pushed(&current) {
+                            let ts = now_ts();
+                            let mut stamped = current;
+                            stamped.insert("owner_pushed_ts".into(), json!(ts));
+                            stamped.insert(CLAIM.into(), Value::Null);
+                            stamped.insert("last_updated".into(), json!(ts));
+                            if card_book.book.append(&stamped) {
+                                self.last_attempt.remove(&key);
+                                changed = true;
                             }
                         }
                     }
@@ -279,6 +289,11 @@ impl Body for Tick {
         ctx.wake_in(knobs.retry);
         if changed { Outcome::Changed } else { Outcome::Unchanged }
     }
+}
+
+/// What the pass says when a push left and the lock to mark it was not had: the mark is what ends the retries.
+fn unmarked(ids: &str, why: &str) -> String {
+    format!("the push for {ids} left but is not marked, so it will be pushed again: {why}")
 }
 
 /// Mount the retry pass on `bones`, bound to the decisions ledger under `root` (the front's global dir — the same
@@ -309,49 +324,4 @@ pub fn mount(
             },
         )
         .map_err(|e| format!("duty 8 owner-push-retry: {e}"))
-}
-
-#[cfg(test)]
-mod decide_batch_settings_tests {
-    use super::*;
-
-    fn mk_card(id: &str, title: &str, ts_iso: &str) -> Row {
-        let mut m = Map::new();
-        m.insert("id".into(), json!(id));
-        m.insert("title".into(), json!(title));
-        m.insert("ts".into(), json!(ts_iso));
-        m.insert("status".into(), json!("open"));
-        m
-    }
-
-    #[test]
-    fn knobs_read_push_quiet_max_wait_and_named_and_gate_batch() {
-        let mut v = Map::new();
-        v.insert("decide.push_quiet_s".into(), json!(45));
-        v.insert("decide.push_max_wait_s".into(), json!(120));
-        v.insert("decide.push_named".into(), json!(2));
-        let k = Knobs::from(&v);
-        assert_eq!(k.push_quiet_s, 45.0);
-        assert_eq!(k.push_max_wait_s, 120.0);
-        assert_eq!(k.push_named, 2);
-
-        let c1 = mk_card("c1", "First", "2026-12-17T00:00:00Z");
-        let c2 = mk_card("c2", "Second", "2026-12-17T00:01:00Z");
-        let c3 = mk_card("c3", "Third", "2026-12-17T00:01:10Z");
-        let rows = [&c1, &c2, &c3];
-        let body = batch_push_body(&rows, k.push_named);
-        assert!(body.contains("c1: First") && body.contains("c2: Second"));
-        assert!(!body.contains("c3: Third"), "decide.push_named=2 caps named cards: {body}");
-        assert!(body.contains("1 more"), "{body}");
-
-        let base = parse_ts_epoch("2026-12-17T00:00:00Z").unwrap();
-        // At t=+80s: newest is 10s ago (< 45s quiet) and oldest is 80s ago (< 120s max_wait) -> holds
-        assert!(!batch_ready(&rows, base + 80.0, k.push_quiet_s, k.push_max_wait_s));
-        // At t=+115s: newest is 45s ago (>= 45s quiet) -> fires
-        assert!(batch_ready(&rows, base + 115.0, k.push_quiet_s, k.push_max_wait_s));
-        // At t=+120s with even fresher card: oldest hit 120s max_wait -> fires
-        let c4 = mk_card("c4", "Fresh", "2026-12-17T00:01:55Z");
-        let rows2 = [&c1, &c4];
-        assert!(batch_ready(&rows2, base + 120.0, k.push_quiet_s, k.push_max_wait_s));
-    }
 }

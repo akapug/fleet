@@ -4,9 +4,9 @@
 //! reads either join the in-flight walk for the same question or serve their last kept board marked STALE with its age.
 //!
 //! Completed boards are persisted atomically (unsynced temp + rename, `0o600`) to `<state>/.state/board-cache.json`.
-//! On cold start (fresh process with an empty in-memory cache), if a persisted board exists for the question and its
-//! walk began within `work.board_kept_s` plus `work.board_stale_max_s` (wall clock), it is served immediately with
-//! its measured age while triggering a single background refill to refresh it; an older one is never served.
+//! On cold start (fresh process with an empty in-memory cache), a persisted board is a kept board like a walked one:
+//! it ages by the wall clock, is served at once inside the same bound while the background refill refreshes it, and
+//! an older one is never served.
 //! What named commits say is saved beside it, at most once per walk, and the first walk of a process takes it back.
 
 use crate::board::{self, Env, Resident};
@@ -29,7 +29,7 @@ const POLL: Duration = Duration::from_millis(5);
 /// Maximum time a refill yields at a worktree boundary when a foreground reader is waiting on the resident lock.
 const REFILL_YIELD_MAX: Duration = Duration::from_millis(50);
 /// Persisted board snapshot version and bounded read size.
-const DISK_VERSION: u32 = 1;
+const DISK_VERSION: u32 = 2;
 const DISK_FILE: &str = "board-cache.json";
 const DISK_READ_MAX: u64 = 16 << 20;
 /// The kept git answers about named commits (`crate::kept::Saved`), beside it.
@@ -53,6 +53,18 @@ impl Answer {
 
     fn fail(code: i32, line: &str) -> Answer {
         Answer { stdout: String::new(), stderr: format!("{line}\n"), code }
+    }
+
+    /// This walked board as `actor` reads it now (`board::seen_by`).
+    fn seen_by(mut self, duty: &Env, st: &Settings, (_, words): &Key, actor: Option<&str>) -> Answer {
+        if self.stdout.is_empty() {
+            return self;
+        }
+        let Ok(grants) = crate::custody::Book::open(duty.root(), st).read() else {
+            return Answer::fail(1, board::CLAIMS_UNREAD);
+        };
+        self.stdout = board::seen_by(&self.stdout, words.iter().any(|w| w == "--json"), actor, &grants);
+        self
     }
 }
 
@@ -139,9 +151,8 @@ struct ActiveRefill {
     build: Arc<Build>,
 }
 
-type Key = (String, Option<String>, Vec<String>);
-/// The custody book's identity, `(dev, ino, size, mtime ns, ctime ns)`, None when absent or unreadable.
-type BookStat = Option<(u64, u64, u64, i64, i64)>;
+/// The question a board answers: the checkout and the words that change the answer (`board::question`).
+type Key = (String, Vec<String>);
 
 /// The last board a question was answered, from a walk that ended exit 0 (in memory or loaded from disk).
 #[derive(Clone)]
@@ -151,7 +162,6 @@ struct Board {
     as_of: f64,
     /// Monotonic instant when the walk began in this process (not meaningful when `from_disk` is true).
     began: Instant,
-    book: BookStat,
     /// True when loaded from `<state>/.state/board-cache.json` and not yet refreshed in this process.
     from_disk: bool,
 }
@@ -180,9 +190,8 @@ struct Book {
     disk_loaded: bool,
     /// The first walk has taken back the saved git answers.
     settled_loaded: bool,
-    /// Incremented whenever `work.claim` or `work.release` patches the kept snapshot, so an older
-    /// in-flight refill cannot overwrite a newer lane mutation.
-    mutation_rev: u64,
+    /// What `work.claim` and `work.release` changed since the refill in flight began, for the board it ends with.
+    changes: Vec<LaneChange>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -193,25 +202,43 @@ struct DiskCache {
 
 #[derive(Serialize, Deserialize)]
 struct DiskEntry {
-    cwd: String,
-    actor: Option<String>,
+    root: String,
     args: Vec<String>,
     stdout: String,
     stderr: String,
     code: i32,
     as_of: f64,
-    book: BookStat,
 }
 
-/// Lane metadata supplied by `work.claim` to update only that lane in the kept snapshot.
-pub(crate) struct LaneClaimUpdate<'a> {
-    pub root: &'a str,
-    pub lane: &'a str,
-    pub branch: &'a str,
-    pub path: &'a str,
-    pub holder: &'a str,
-    pub lease: &'a str,
-    pub ttl_s: u64,
+/// One lane `work.claim` or `work.release` changed.
+pub(crate) enum LaneChange {
+    Claim { root: String, lane: String, branch: String, path: String, holder: String, ttl_s: u64 },
+    Release { root: String, lane: String, path: String, retired: bool },
+}
+
+impl LaneChange {
+    /// Put this change into a kept board, and only its lane. Who holds it is read when the board is answered.
+    fn patch(&self, (_, args): &Key, board: &mut Board) -> bool {
+        let all = args.iter().any(|a| a == "--all");
+        if args.iter().any(|a| a == "--json") {
+            return match self {
+                LaneChange::Claim { .. } => patch_json_claim(board, all, self),
+                LaneChange::Release { root, lane, path, retired } => patch_json_release(board, all, root, lane, path, *retired),
+            };
+        }
+        let text = match self {
+            LaneChange::Claim { root, lane, path, .. } => board::text_with_room(&board.answer.stdout, root, lane, path),
+            LaneChange::Release { path, retired: true, .. } if !Path::new(path).exists() => {
+                board::text_without_room(&board.answer.stdout, path)
+            }
+            LaneChange::Release { .. } => None,
+        };
+        let changed = text.is_some();
+        if let Some(text) = text {
+            board.answer.stdout = text;
+        }
+        changed
+    }
 }
 
 /// The lane board's resident and its walks (one per duty).
@@ -223,23 +250,8 @@ pub(crate) struct Gate {
     wait_mu: Mutex<()>,
     released: Condvar,
     book: Mutex<Book>,
+    disk_io: Mutex<()>,
     refill_done: Condvar,
-}
-
-fn book_stat_path(root: &Path, st: &Settings) -> BookStat {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(root.join(&st.claims_file)).ok()?;
-    Some((
-        m.dev(),
-        m.ino(),
-        m.size(),
-        m.mtime() * 1_000_000_000 + m.mtime_nsec(),
-        m.ctime() * 1_000_000_000 + m.ctime_nsec(),
-    ))
-}
-
-fn book_stat(duty: &Env, st: &Settings) -> BookStat {
-    book_stat_path(duty.root(), st)
 }
 
 fn cache_path(root: &Path) -> PathBuf {
@@ -270,12 +282,11 @@ fn load_disk_cache(root: &Path) -> Vec<(Key, Board)> {
         .take(KEEP_MAX)
         .filter(|e| e.code == 0 && e.as_of.is_finite())
         .map(|e| {
-            let key = (e.cwd, e.actor, e.args);
+            let key = (e.root, e.args);
             let board = Board {
                 answer: Answer { stdout: e.stdout, stderr: e.stderr, code: e.code },
                 as_of: e.as_of,
                 began: now,
-                book: e.book,
                 from_disk: true,
             };
             (key, board)
@@ -288,15 +299,13 @@ fn snapshot_entries(boards: &HashMap<Key, Board>) -> Vec<DiskEntry> {
     rows.sort_by(|a, b| b.1.as_of.total_cmp(&a.1.as_of));
     rows.truncate(KEEP_MAX);
     rows.into_iter()
-        .map(|((cwd, actor, args), b)| DiskEntry {
-            cwd: cwd.clone(),
-            actor: actor.clone(),
+        .map(|((root, args), b)| DiskEntry {
+            root: root.clone(),
             args: args.clone(),
             stdout: b.answer.stdout.clone(),
             stderr: b.answer.stderr.clone(),
             code: b.answer.code,
             as_of: b.as_of,
-            book: b.book,
         })
         .collect()
 }
@@ -350,6 +359,14 @@ impl Gate {
     pub(crate) fn hold(&self, what: &str) -> Held<'_> {
         let guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
         self.mark(guard, what)
+    }
+
+    /// Wait until no walk is in flight. A walk leaves the book after its last write under the state root, so a test that
+    /// leaves one behind waits here before it removes that folder.
+    #[cfg(test)]
+    pub(crate) fn walk_ended(&self) {
+        let kept = lock(&self.book);
+        drop(self.refill_done.wait_while(kept, |book| book.active.is_some()).unwrap_or_else(|e| e.into_inner()));
     }
 
     /// Acquire the resident for one bounded step of a background refill, yielding first when a foreground
@@ -458,7 +475,7 @@ impl Gate {
     }
 
     /// Save the git answers a walk added, written after the resident is let go.
-    fn save_settled(&self, root: &Path, what: &str, st: &Settings) {
+    pub(crate) fn save_settled(&self, root: &Path, what: &str, st: &Settings) {
         let Some(saved) = self.with_resident(what, st, |resident| resident.kept(st).take_unsaved()) else { return };
         if let Ok(payload) = serde_json::to_vec(&saved) {
             // fail-open-allow: an unwritten file costs the next process its questions again, never a wrong answer.
@@ -469,14 +486,14 @@ impl Gate {
     /// Reserve the single refill slot (or return the already-active refill). If a new slot was reserved,
     /// returns `(active, Some(walk))` so the caller spawns the thread AFTER releasing `self.book` — avoiding
     /// any re-entrant lock in `Walk::drop` if thread creation fails.
-    fn reserve_refill(self: &Arc<Self>, kept: &mut Book, key: &Key) -> (Arc<ActiveRefill>, Option<Walk>) {
+    fn reserve_refill(self: &Arc<Self>, kept: &mut Book, key: &Key, actor: Option<&str>) -> (Arc<ActiveRefill>, Option<Walk>) {
         if let Some(active) = kept.active.as_ref() {
             return (Arc::clone(active), None);
         }
         let what = format!(
             "work.list for {} over {}",
-            key.1.as_deref().unwrap_or("a caller no seat holds"),
-            key.0
+            actor.unwrap_or("a caller no seat holds"),
+            if key.0.is_empty() { "every project" } else { &key.0 }
         );
         let active = Arc::new(ActiveRefill {
             key: key.clone(),
@@ -486,10 +503,10 @@ impl Gate {
             build: Arc::new(Build::default()),
         });
         kept.active = Some(Arc::clone(&active));
+        kept.changes.clear();
         let walk = Walk {
             gate: Arc::clone(self),
             active: Arc::clone(&active),
-            start_rev: kept.mutation_rev,
         };
         (active, Some(walk))
     }
@@ -498,7 +515,7 @@ impl Gate {
         let (duty, st) = (duty.clone(), st.clone());
         std::thread::Builder::new()
             .name("fleetd-board-walk".into())
-            .spawn(move || walk.run(&duty, &st))
+            .spawn(move || fleetd_infra::dutyio::fold("fleetd-board-walk", || walk.run(&duty, &st)))
             .is_ok()
     }
 
@@ -512,38 +529,32 @@ impl Gate {
         actor: Option<&str>,
         left: Duration,
     ) -> Answer {
-        if let Some(say) = board::stops(args) {
-            return Answer::of(&say);
-        }
-        let key: Key = (cwd.to_owned(), actor.map(str::to_owned), args.to_vec());
-        let book = book_stat(duty, st);
-        let json = args.iter().any(|a| a == "--json");
+        let key: Key = match board::question(args, cwd) {
+            Ok(key) => key,
+            Err(say) => return Answer::of(&say),
+        };
+        let seen = |answer: Answer| answer.seen_by(duty, st, &key, actor);
 
-        // Cold start: lazily load persisted boards once, and if a persisted answer exists for this question
-        // (or a persisted `--json` board for the same `(cwd, args)` adapted safely without leaking lease tokens),
-        // serve it immediately with its measured age while triggering a single background refill.
+        // A kept board is the answer at once, whatever its age inside the stale bound: young while its walk is
+        // within work.board_kept_s, STALE with its measured age past it, the re-read running behind on the gate's
+        // one refill thread. Only a question never walked reaches the wait below.
         self.ensure_disk_loaded(duty.root());
         {
             let mut kept = lock(&self.book);
-            let candidate = kept
-                .boards
-                .get(&key)
-                .filter(|b| b.from_disk && b.age() <= st.board.stale_for && (!json || b.book == book))
-                .cloned()
-                .or_else(|| {
-                    json.then(|| find_adapted_json(&kept.boards, cwd, actor, args, book, true, st.board.stale_for)).flatten()
-                });
-            if let Some(board) = candidate {
-                let (active, to_spawn) = self.reserve_refill(&mut kept, &key);
-                drop(kept);
-                let spawned = to_spawn.is_none_or(|w| Self::spawn_walk(w, duty, st));
-                let held_by = if spawned {
-                    format!("{}, since {} ({:.1}s)", active.what, crate::clock::iso(active.since), active.at.elapsed().as_secs_f64())
-                } else {
-                    "cold start background refill".to_owned()
-                };
+            if let Some(board) = kept.boards.get(&key).cloned() {
                 let age = board.age();
-                return stale(&board, age, Duration::ZERO, &held_by);
+                if age < st.board.fresh_for {
+                    drop(kept);
+                    return seen(young(&board, age, st));
+                }
+                if age <= st.board.stale_for {
+                    let (_, to_spawn) = self.reserve_refill(&mut kept, &key, actor);
+                    drop(kept);
+                    if let Some(walk) = to_spawn {
+                        let _ = Self::spawn_walk(walk, duty, st);
+                    }
+                    return seen(stale_behind(&board, age, &self.held_by()));
+                }
             }
         }
 
@@ -568,7 +579,7 @@ impl Gate {
                         continue;
                     }
                 } else {
-                    self.reserve_refill(&mut kept, &key)
+                    self.reserve_refill(&mut kept, &key, actor)
                 }
             };
             if let Some(walk) = to_spawn {
@@ -578,91 +589,52 @@ impl Gate {
             }
             let rem = until.saturating_duration_since(Instant::now());
             if let Some(answer) = active.build.wait(rem) {
-                return answer;
+                return seen(answer);
             }
             break;
         }
 
         let waited = started.elapsed();
         let held_by = self.held_by();
-        let kept = lock(&self.book);
-        if let Some(board) = kept.boards.get(&key) {
-            let age = board.age();
-            if age <= st.board.stale_for && (!json || board.book == book) {
-                return stale(board, age, waited, &held_by);
-            }
-        } else if json {
-            if let Some(board) = find_adapted_json(&kept.boards, cwd, actor, args, book, false, st.board.stale_for) {
-                let age = board.age();
-                if age <= st.board.stale_for {
-                    return stale(&board, age, waited, &held_by);
-                }
-            }
+        let kept = lock(&self.book).boards.get(&key).cloned();
+        if let Some(board) = kept.filter(|b| b.age() <= st.board.stale_for) {
+            return seen(stale(&board, board.age(), waited, &held_by));
         }
         Answer::fail(1, &board::warming(waited, &held_by))
     }
 
-    /// Patch ONLY the claimed lane in kept `--json` boards (in memory and on disk) after `work.claim` succeeds,
-    /// without touching the resident mutex or rescanning any other worktree.
-    pub(crate) fn record_lane_claim(&self, root: &Path, st: &Settings, update: &LaneClaimUpdate<'_>) {
-        self.ensure_disk_loaded(root);
-        let new_book = book_stat_path(root, st);
-        let entries = {
-            let mut kept = lock(&self.book);
-            kept.mutation_rev = kept.mutation_rev.wrapping_add(1);
-            let mut changed = false;
-            for ((_, actor, args), board) in &mut kept.boards {
-                if !args.iter().any(|a| a == "--json") {
-                    continue;
-                }
-                let all_flag = args.iter().any(|a| a == "--all");
-                if patch_json_claim(board, actor.as_deref(), all_flag, update) {
-                    board.book = new_book;
-                    changed = true;
-                }
-            }
-            changed.then(|| snapshot_entries(&kept.boards))
-        };
-        if let Some(entries) = entries {
-            save_disk_cache(root, entries);
-        }
+    /// Persist the latest in-memory boards serialized by `disk_io` (lock order: `disk_io` -> `book`), so an
+    /// older walk snapshot can never overwrite a newer `record_lane` write on disk.
+    fn persist_boards(&self, root: &Path) {
+        let _io = lock(&self.disk_io);
+        let entries = snapshot_entries(&lock(&self.book).boards);
+        save_disk_cache(root, entries);
     }
 
-    /// Patch ONLY the released lane in kept `--json` boards (in memory and on disk) after `work.release` succeeds.
-    pub(crate) fn record_lane_release(
-        &self,
-        root: &Path,
-        st: &Settings,
-        repo_root: &str,
-        lane: &str,
-        path: &str,
-        retired: bool,
-    ) {
+    /// Patch only the changed lane in the kept boards (in memory and on disk) after `work.claim` or
+    /// `work.release` succeeds, without touching the resident mutex or rescanning any other worktree. The board a refill
+    /// in flight ends with gets the same change.
+    pub(crate) fn record_lane(&self, root: &Path, change: LaneChange) {
         self.ensure_disk_loaded(root);
-        let new_book = book_stat_path(root, st);
-        let entries = {
+        let changed = {
             let mut kept = lock(&self.book);
-            kept.mutation_rev = kept.mutation_rev.wrapping_add(1);
             let mut changed = false;
-            for ((_, _, args), board) in &mut kept.boards {
-                if !args.iter().any(|a| a == "--json") {
-                    continue;
-                }
-                let all_flag = args.iter().any(|a| a == "--all");
-                if patch_json_release(board, all_flag, repo_root, lane, path, retired) {
-                    board.book = new_book;
-                    changed = true;
-                }
+            for (key, board) in &mut kept.boards {
+                changed |= change.patch(key, board);
             }
-            changed.then(|| snapshot_entries(&kept.boards))
+            if kept.active.is_some() {
+                kept.changes.push(change);
+            }
+            changed
         };
-        if let Some(entries) = entries {
-            save_disk_cache(root, entries);
+        if changed {
+            self.persist_boards(root);
         }
     }
 }
 
-fn patch_json_claim(board: &mut Board, actor: Option<&str>, all_flag: bool, update: &LaneClaimUpdate<'_>) -> bool {
+fn patch_json_claim(board: &mut Board, all_flag: bool, claim: &LaneChange) -> bool {
+    let LaneChange::Claim { root, lane, branch, path, holder, ttl_s } = claim else { return false };
     let Some(mut doc) = pyjson::loads(board.answer.stdout.trim_end()) else {
         return false;
     };
@@ -673,46 +645,40 @@ fn patch_json_claim(board: &mut Board, actor: Option<&str>, all_flag: bool, upda
         || fields
             .iter()
             .find(|(k, _)| k == "root")
-            .is_some_and(|(_, v)| matches!(v, PyJson::Str(r) if r == update.root));
+            .is_some_and(|(_, v)| matches!(v, PyJson::Str(r) if r == root));
     if !matches_repo {
         return false;
     }
     let Some((_, PyJson::Array(lanes))) = fields.iter_mut().find(|(k, _)| k == "lanes") else {
         return false;
     };
-    let own_lease = if actor == Some(update.holder) {
-        PyJson::str(update.lease)
-    } else {
-        PyJson::Null
-    };
     let mut updated = false;
     for entry in lanes.iter_mut() {
         let PyJson::Object(ref mut props) = entry else {
             continue;
         };
-        let same_lane = props.iter().any(|(k, v)| k == "lane" && matches!(v, PyJson::Str(s) if s == update.lane));
+        let same_lane = props.iter().any(|(k, v)| k == "lane" && matches!(v, PyJson::Str(s) if s == lane));
         let same_path = !all_flag
-            || props.iter().any(|(k, v)| k == "path" && matches!(v, PyJson::Str(s) if s == update.path));
+            || props.iter().any(|(k, v)| k == "path" && matches!(v, PyJson::Str(s) if s == path));
         if same_lane && same_path {
-            set_field(props, "branch", PyJson::str(update.branch));
-            set_field(props, "holder", PyJson::str(update.holder));
-            set_field(props, "lease", own_lease.clone());
-            set_field(props, "ttl_s", PyJson::Int(update.ttl_s.to_string()));
-            set_field(props, "path", PyJson::str(update.path));
+            set_field(props, "branch", PyJson::str(branch));
+            set_field(props, "holder", PyJson::str(holder));
+            set_field(props, "ttl_s", PyJson::Int(ttl_s.to_string()));
+            set_field(props, "path", PyJson::str(path));
             updated = true;
             break;
         }
     }
     if !updated {
         lanes.push(PyJson::Object(vec![
-            ("lane".into(), PyJson::str(update.lane)),
-            ("branch".into(), PyJson::str(update.branch)),
-            ("holder".into(), PyJson::str(update.holder)),
-            ("lease".into(), own_lease),
-            ("ttl_s".into(), PyJson::Int(update.ttl_s.to_string())),
+            ("lane".into(), PyJson::str(lane)),
+            ("branch".into(), PyJson::str(branch)),
+            ("holder".into(), PyJson::str(holder)),
+            ("lease".into(), PyJson::Null),
+            ("ttl_s".into(), PyJson::Int(ttl_s.to_string())),
             ("clean".into(), PyJson::Bool(true)),
             ("section".into(), PyJson::str("GUARDED")),
-            ("path".into(), PyJson::str(update.path)),
+            ("path".into(), PyJson::str(path)),
         ]));
     }
     board.answer.stdout = format!("{}\n", pyjson::dumps_spaced(&doc));
@@ -753,6 +719,9 @@ fn patch_json_release(
         same_lane && same_path
     };
     if retired {
+        if Path::new(path).exists() {
+            return false;
+        }
         lanes.retain(|e| !matches(e));
     } else if let Some(PyJson::Object(props)) = lanes.iter_mut().find(|e| matches(e)) {
         set_field(props, "holder", PyJson::Null);
@@ -771,70 +740,37 @@ fn set_field(props: &mut Vec<(String, PyJson)>, key: &str, value: PyJson) {
     }
 }
 
-/// Find the newest kept `--json` board for `(cwd, args)` from another actor and adapt it safely for `actor`:
-/// rewrites `"seat"` to `actor` and scrubs every lane's `"lease"` to `null` so no other seat's lease token leaks.
-fn find_adapted_json(
-    boards: &HashMap<Key, Board>,
-    cwd: &str,
-    actor: Option<&str>,
-    args: &[String],
-    book: BookStat,
-    only_from_disk: bool,
-    stale_for: Duration,
-) -> Option<Board> {
-    let best = boards
-        .iter()
-        .filter(|((c, _, a), b)| {
-            c == cwd && a.as_slice() == args && b.book == book && (!only_from_disk || b.from_disk) && b.age() <= stale_for
-        })
-        .max_by(|(_, a), (_, b)| a.as_of.total_cmp(&b.as_of))
-        .map(|(_, b)| b.clone())?;
-    let mut doc = pyjson::loads(best.answer.stdout.trim_end())?;
-    let PyJson::Object(ref mut fields) = doc else {
-        return None;
-    };
-    set_field(fields, "seat", PyJson::opt(actor));
-    if let Some((_, PyJson::Array(lanes))) = fields.iter_mut().find(|(k, _)| k == "lanes") {
-        for lane in lanes.iter_mut() {
-            if let PyJson::Object(ref mut props) = lane {
-                set_field(props, "lease", PyJson::Null);
-            }
-        }
-    }
-    let mut adapted = best;
-    adapted.answer.stdout = format!("{}\n", pyjson::dumps_spaced(&doc));
-    Some(adapted)
-}
-
 /// One walk on its own thread; dropped (ended or panicked), it releases the single refill slot and wakes waiters.
 struct Walk {
     gate: Arc<Gate>,
     active: Arc<ActiveRefill>,
-    start_rev: u64,
 }
 
 impl Walk {
     fn run(&self, duty: &Env, st: &Settings) {
-        let (cwd, actor, args) = &self.active.key;
+        let (root, args) = &self.active.key;
         // Wait for any current resident holder before beginning the walk (then immediately yield the lock
         // so per-worktree steps release it between worktrees and during subprocess I/O).
         drop(self.gate.hold_for_refill(&self.active.what));
         self.gate.restore_settled(duty.root(), &self.active.what, st);
-        let (as_of, began, book) = (crate::clock::now(), Instant::now(), book_stat(duty, st));
-        let answer = Answer::of(&board::list_gated(
+        let (as_of, began) = (crate::clock::now(), Instant::now());
+        let mut answer = Answer::of(&board::list_gated(
             duty,
             &self.gate,
             &self.active.what,
             st,
             args,
-            cwd,
-            actor.as_deref(),
+            root,
         ));
-        let mut to_persist = None;
         if answer.code == 0 {
-            let mut kept = lock(&self.gate.book);
-            // Do not overwrite a newer post-claim/post-release patched board with a pre-mutation walk.
-            if kept.mutation_rev == self.start_rev {
+            {
+                let mut kept = lock(&self.gate.book);
+                let mut board = Board { answer, as_of, began, from_disk: false };
+                // A lane claimed or released while the walk ran may have been read before it was.
+                for change in std::mem::take(&mut kept.changes) {
+                    change.patch(&self.active.key, &mut board);
+                }
+                answer = board.answer.clone();
                 // A board loaded from disk ages by the wall clock and leaves at the same bound as one walked here.
                 kept.boards.retain(|_, b| b.age() <= st.board.stale_for);
                 if kept.boards.len() >= KEEP_MAX && !kept.boards.contains_key(&self.active.key) {
@@ -847,23 +783,26 @@ impl Walk {
                         kept.boards.remove(&oldest);
                     }
                 }
-                kept.boards.insert(
-                    self.active.key.clone(),
-                    Board {
-                        answer: answer.clone(),
-                        as_of,
-                        began,
-                        book,
-                        from_disk: false,
-                    },
-                );
-                to_persist = Some(snapshot_entries(&kept.boards));
+                kept.boards.insert(self.active.key.clone(), board);
             }
-        }
-        if let Some(entries) = to_persist {
-            save_disk_cache(duty.root(), entries);
+            self.gate.persist_boards(duty.root());
         }
         self.gate.save_settled(duty.root(), &self.active.what, st);
+        self.finish(answer);
+    }
+
+    fn release_active(&self) {
+        let mut kept = lock(&self.gate.book);
+        if kept.active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &self.active)) {
+            kept.active = None;
+            self.gate.refill_done.notify_all();
+        }
+    }
+
+    fn finish(&self, answer: Answer) {
+        // Clear the single-flight slot BEFORE waking `build.wait` callers so a follow-up `work.list`
+        // for the same key cannot join an already-finished walk when `Walk::drop` is delayed under load.
+        self.release_active();
         *lock(&self.active.build.done) = Some(answer);
         self.active.build.ended.notify_all();
     }
@@ -871,22 +810,56 @@ impl Walk {
 
 impl Drop for Walk {
     fn drop(&mut self) {
-        let mut kept = lock(&self.gate.book);
-        if kept.active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &self.active)) {
-            kept.active = None;
-        }
-        self.gate.refill_done.notify_all();
+        self.release_active();
     }
+}
+
+/// A board young enough to be the answer, with one stderr line that says when its rooms were read.
+fn young(board: &Board, age: Duration, st: &Settings) -> Answer {
+    let mut answer = board.answer.clone();
+    answer.stderr.push_str(&format!(
+        "fab work: rooms read {} ({}s ago), claims read now; read again {}s after that (work.board_kept_s)\n",
+        crate::clock::iso(board.as_of),
+        age.as_secs(),
+        st.board.fresh_for.as_secs()
+    ));
+    answer
 }
 
 /// The last good board, marked STALE: one stderr line, and a `--json` board's own `stale` member.
 fn stale(board: &Board, age: Duration, waited: Duration, held_by: &str) -> Answer {
+    stale_marked(
+        board,
+        age,
+        held_by,
+        &format!(
+            "fab work: lane board STALE — the last board walked for this read, as of {} ({}s old): {held_by} holds the board's kept git answers, and this read's own walk did not end in the {}ms it waited; ask again for a fresh one",
+            crate::clock::iso(board.as_of),
+            age.as_secs(),
+            waited.as_millis()
+        ),
+    )
+}
+
+/// A kept board past `work.board_kept_s`, answered at once while its re-read runs behind on the gate's one refill
+/// thread: the same STALE mark, saying the fresh walk is the one behind this answer.
+fn stale_behind(board: &Board, age: Duration, held_by: &str) -> Answer {
+    stale_marked(
+        board,
+        age,
+        held_by,
+        &format!(
+            "fab work: lane board STALE — the last board walked for this question, as of {} ({}s old): {held_by} holds the board's kept git answers, and the walk refreshing it runs behind this answer; ask again once it lands",
+            crate::clock::iso(board.as_of),
+            age.as_secs(),
+        ),
+    )
+}
+
+/// The board's answer with its age marked: the `stale` member a `--json` board carries, and `line` on stderr.
+fn stale_marked(board: &Board, age: Duration, held_by: &str, line: &str) -> Answer {
     let as_of = crate::clock::iso(board.as_of);
     let age_s = age.as_secs();
-    let line = format!(
-        "fab work: lane board STALE — the last board walked for this read, as of {as_of} ({age_s}s old): {held_by} holds the board's kept git answers, and this read's own walk did not end in the {}ms it waited; ask again for a fresh one",
-        waited.as_millis()
-    );
     let mut answer = board.answer.clone();
     if let Some(mut doc) = pyjson::loads(answer.stdout.trim_end()).filter(|d| matches!(d, PyJson::Object(_))) {
         doc.set(
@@ -899,7 +872,7 @@ fn stale(board: &Board, age: Duration, waited: Duration, held_by: &str) -> Answe
         );
         answer.stdout = format!("{}\n", pyjson::dumps_spaced(&doc));
     }
-    answer.stderr.push_str(&line);
+    answer.stderr.push_str(line);
     answer.stderr.push('\n');
     answer
 }
@@ -925,7 +898,6 @@ mod tests {
             answer: Answer { stdout: "{\"seat\": \"seat-x\", \"lanes\": []}\n".into(), stderr: String::new(), code: 0 },
             as_of: 0.0,
             began: Instant::now(),
-            book: None,
             from_disk: false,
         };
         let said = stale(&board, Duration::from_secs(7), Duration::from_millis(1400), "work.list for seat-y, since x (7.0s)");
@@ -935,5 +907,154 @@ mod tests {
             "{\"seat\": \"seat-x\", \"lanes\": [], \"stale\": {\"as_of\": \"1970-01-01T00:00:00Z\", \"age_s\": 7, \"held_by\": \"work.list for seat-y, since x (7.0s)\"}}\n"
         );
         assert!(said.stderr.contains("STALE") && said.stderr.contains("(7s old)") && said.stderr.contains("1400ms"), "{}", said.stderr);
+    }
+
+    #[test]
+    fn walk_clears_active_slot_before_waking_waiters() {
+        let gate = Arc::new(Gate::default());
+        // A walk is keyed by the question every seat shares, a checkout and its words; who asked only names its holder.
+        let key: Key = ("/repo".into(), vec!["--json".into()]);
+        let (active, walk) = {
+            let mut kept = lock(&gate.book);
+            gate.reserve_refill(&mut kept, &key, Some("seat-a"))
+        };
+        let walk = walk.expect("first refill reserves the slot");
+        // Finish without dropping `walk` yet (simulating preemption before `Walk::drop` under load).
+        walk.finish(Answer { stdout: "{}".into(), stderr: String::new(), code: 0 });
+        assert!(active.build.wait(Duration::ZERO).is_some(), "waiter sees the finished answer");
+        assert!(
+            lock(&gate.book).active.is_none(),
+            "active slot must already be cleared before Walk::drop so a follow-up list starts a fresh walk"
+        );
+        let (active2, walk2) = {
+            let mut kept = lock(&gate.book);
+            gate.reserve_refill(&mut kept, &key, Some("seat-a"))
+        };
+        assert!(walk2.is_some(), "follow-up list must reserve a new walk rather than joining the finished one");
+        assert!(!Arc::ptr_eq(&active, &active2));
+        // Late Drop of the finished walk must not clear the newer active walk.
+        drop(walk);
+        assert!(
+            lock(&gate.book).active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &active2)),
+            "late Walk::drop of finished walk must not disturb a newer active walk"
+        );
+        drop(walk2);
+        assert!(lock(&gate.book).active.is_none());
+    }
+
+    #[test]
+    fn out_of_order_release_after_claim_does_not_drop_live_room() {
+        let dir = std::env::temp_dir().join(format!("boardgate-ooo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chat")).unwrap();
+        let room = dir.join("proj-wt/room-2");
+        std::fs::create_dir_all(&room).unwrap();
+        let root = dir.join("proj").display().to_string();
+        let room_str = room.display().to_string();
+        let now = crate::clock::now();
+
+        let gate = Gate::default();
+        let json_key: Key = (root.clone(), vec!["--json".into()]);
+        let text_key: Key = (root.clone(), vec![]);
+        let initial_json = format!(
+            "{}\n",
+            serde_json::json!({
+                "seat": serde_json::Value::Null,
+                "root": root,
+                "lanes": [{
+                    "lane": "room-2",
+                    "branch": "lane/room-2",
+                    "holder": "seat-a",
+                    "lease": serde_json::Value::Null,
+                    "ttl_s": 100,
+                    "clean": true,
+                    "section": "GUARDED",
+                    "path": room_str,
+                }]
+            })
+        );
+        let initial_text = format!("GUARDED lane rooms — claims and leases apply (read from {root}):\n");
+        {
+            let mut kept = lock(&gate.book);
+            kept.boards.insert(
+                json_key.clone(),
+                Board {
+                    answer: Answer { stdout: initial_json, stderr: String::new(), code: 0 },
+                    as_of: now,
+                    began: Instant::now(),
+                    from_disk: false,
+                },
+            );
+            kept.boards.insert(
+                text_key.clone(),
+                Board {
+                    answer: Answer { stdout: initial_text, stderr: String::new(), code: 0 },
+                    as_of: now,
+                    began: Instant::now(),
+                    from_disk: false,
+                },
+            );
+        }
+
+        // Simulate seat-b's Claim arriving at record_lane before seat-a's earlier Release { retired: true }.
+        gate.record_lane(
+            &dir,
+            LaneChange::Claim {
+                root: root.clone(),
+                lane: "room-2".into(),
+                branch: "lane/room-2".into(),
+                path: room_str.clone(),
+                holder: "seat-b".into(),
+                ttl_s: 600,
+            },
+        );
+        gate.record_lane(
+            &dir,
+            LaneChange::Release {
+                root: root.clone(),
+                lane: "room-2".into(),
+                path: room_str.clone(),
+                retired: true,
+            },
+        );
+
+        {
+            let kept = lock(&gate.book);
+            let json_board = kept.boards.get(&json_key).expect("kept json board");
+            let doc: serde_json::Value = serde_json::from_str(&json_board.answer.stdout).unwrap();
+            let lanes = doc["lanes"].as_array().unwrap();
+            assert_eq!(lanes.len(), 1, "live recreated room must not be dropped from json board: {doc}");
+            assert_eq!(lanes[0]["holder"], serde_json::json!("seat-b"), "late release must not wipe live holder: {doc}");
+
+            let text_board = kept.boards.get(&text_key).expect("kept text board");
+            assert!(
+                text_board.answer.stdout.contains("GUARDED room-2"),
+                "live recreated room must not be dropped from text board: {}",
+                text_board.answer.stdout
+            );
+        }
+
+        // Once the room directory is genuinely gone, Release { retired: true } drops it from both boards.
+        std::fs::remove_dir_all(&room).unwrap();
+        gate.record_lane(
+            &dir,
+            LaneChange::Release {
+                root,
+                lane: "room-2".into(),
+                path: room_str,
+                retired: true,
+            },
+        );
+        let kept = lock(&gate.book);
+        let json_board = kept.boards.get(&json_key).expect("kept json board");
+        let doc: serde_json::Value = serde_json::from_str(&json_board.answer.stdout).unwrap();
+        assert_eq!(doc["lanes"].as_array().unwrap().len(), 0, "actually retired room should be dropped: {doc}");
+        let text_board = kept.boards.get(&text_key).expect("kept text board");
+        assert!(
+            !text_board.answer.stdout.contains("GUARDED room-2"),
+            "actually retired room should be dropped from text board: {}",
+            text_board.answer.stdout
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

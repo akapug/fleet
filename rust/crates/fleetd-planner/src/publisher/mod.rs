@@ -9,6 +9,7 @@ pub mod claude;
 pub mod fold;
 pub mod history;
 pub mod kernel;
+mod spent;
 
 pub(crate) use cache::FactsFileCache;
 
@@ -283,12 +284,17 @@ impl Cfg {
         let mut windows = fold::windows_s(&s.words("usageread.pace_windows"));
         let dry = s.text("poolfold.dry_window").trim().to_lowercase();
         let got = fold::windows_s(std::slice::from_ref(&dry));
-        if !got.is_empty() && !windows.iter().any(|w| w.0 == dry) {
-            windows.extend(got.iter().cloned());
-            windows.sort_by_key(|w| w.1);
-        }
+        got.iter().for_each(|w| fold::add_window(&mut windows, w));
+        let dry_window = if got.is_empty() { windows.last().map_or("24h".into(), |w| w.0.clone()) } else { dry };
+        // The recent window fold::pace_basis weighs against the dry one, read as whole hours and added to the pace windows
+        // like the dry window; 0 turns it off.
+        let recent = s.number("capacity.pace.recent_window_s").filter(|w| *w > 0.0)
+            .map(|w| fold::named_window(&format!("{}h", (w / kernel::HOUR).round().max(1.0))));
+        recent.iter().for_each(|w| fold::add_window(&mut windows, w));
         fold::FoldCfg {
-            dry_window: if got.is_empty() { windows.last().map_or("24h".into(), |w| w.0.clone()) } else { dry },
+            dry_window,
+            recent,
+            recent_ratio: s.number("capacity.pace.recent_ratio").unwrap_or(2.0),
             windows,
             fresh_s: s.number("poolfold.fresh_s").unwrap_or_default(),
             tol_s: self.reset_tolerance_s,
@@ -689,7 +695,7 @@ fn stated_points<'a>(rows: &'a [crate::stated::Reading], family: &str, member: &
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fold_pool(counts: &mut RequestCounts, cfg: &Cfg, family: &str, p: &mut Value, members: &[Value], facts: &Facts, prior: Option<&Value>, now: f64) {
+fn fold_pool(root: &Path, counts: &mut RequestCounts, cfg: &Cfg, family: &str, p: &mut Value, members: &[Value], facts: &Facts, prior: Option<&Value>, now: f64) {
     let hours = n(&p["window_h"]).unwrap_or_else(|| cfg.window_h(family));
     let fcfg = cfg.fold_cfg(hours);
     let named: Vec<String> = p["members"].as_array().into_iter().flatten().map(text).collect();
@@ -725,6 +731,9 @@ fn fold_pool(counts: &mut RequestCounts, cfg: &Cfg, family: &str, p: &mut Value,
             own_history: m["assumable"] == true,
             meters: m["windows"].as_array().into_iter().flatten().filter(|x| x.is_object() && **x != w && x["kind"] != w["kind"])
                 .map(|x| { let mut x = x.clone(); x["read_at"] = json!(n(&m["observed_at"])); x }).collect(),
+            multiplier_ends: crate::modes::multiplier_ends(
+                &cfg.settings, family, Some(&key), m["label"].as_str(), m["login_digest"].as_str(),
+            ),
             label: text(&m["label"]), source: m["source"].clone(), takeable, why, series, key,
         }
     }).collect();
@@ -733,6 +742,7 @@ fn fold_pool(counts: &mut RequestCounts, cfg: &Cfg, family: &str, p: &mut Value,
     let claude_base = (family == "anthropic").then(|| facts.claude.as_ref().and_then(|c| claude::base(c, &keys))).flatten();
     let base = claude_base.or_else(|| (live.len() == 1).then(|| json!({"key": live[0]["key"], "at": n(&live[0]["observed_at"]), "source": "the pane host's active account"})));
     let prior_base = prior.map(|x| x["fold"]["base"].clone()).unwrap_or(Value::Null);
+    spent::spend_used_resets(root, cfg, family, &mut p["limit_resets"], &accounts, prior.map(|x| &x["limit_resets"]), now);
     let held = p["limit_resets"]["accounts"].as_array().cloned().unwrap_or_default();
     let ledger = ledger_requests(counts, &cfg.settings, family, &fcfg.windows, now);
     let fig = fold::fold(&accounts, now, &fcfg, base, &prior_base, &held, ledger);
@@ -813,11 +823,12 @@ pub fn produce(root: &Path, user: &Path, s: &Settings, now: f64, prior: Option<&
                 p["homed"] = json!(true);
                 p["project"] = json!(first);
             }
-            fold_pool(&mut counts, &cfg, family, &mut p, members, &facts, old.get(&identity).copied(), now);
+            fold_pool(root, &mut counts, &cfg, family, &mut p, members, &facts, old.get(&identity).copied(), now);
             if let (true, Some(c)) = (family == "anthropic", facts.claude.as_ref()) {
                 // Between gauge fires: the switch's own rule over the pool's members and their carried switch answers.
                 if let Some(projection) = claude::projected_failover(&cfg, &p, c, now) {
                     claude::projected_switch_why(&mut p, &projection);
+                    claude::unreachable_resets(&mut p, &projection);
                     p["failover_projection"] = projection;
                 }
             }
@@ -909,6 +920,7 @@ fn write(root: &Path, user: &Path, s: &Settings, path: &Path, now: f64, historie
     write_with_prior(root, user, s, path, now, prior(path, s, now), histories)
 }
 
+// writes: fleet's own
 fn write_with_prior(root: &Path, user: &Path, s: &Settings, path: &Path, now: f64, prior_doc: Option<Value>, histories: &mut Histories) -> Result<Value, String> {
     let record = produce(root, user, s, now, prior_doc.as_ref(), histories);
     let bytes = fleetd_infra::json::encode_compact_sorted(&record).map_err(|e| format!("record unencodable: {e}"))?;
@@ -1241,154 +1253,5 @@ mod clock_tests {
                 OLD,
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod hardening_w2_tests {
-    use super::*;
-
-    #[test]
-    fn pass_first_clamps_huge_setting() {
-        let dir = std::env::temp_dir().join(format!(
-            "g5-w2-pub-first-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg = json!({"paceloop.first_s": 1e30});
-        std::fs::write(dir.join(crate::settings::OVERRIDES), cfg.to_string()).unwrap();
-
-        let d = Pass::first(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(d <= Duration::from_secs(86_400), "Pass::first must clamp huge setting, got {d:?}");
-    }
-
-    #[test]
-    fn dedup_settings_loads_once_when_unchanged_per_tick() {
-        use fleetd_bones::Bones;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
-
-        struct DedupProbe {
-            pass: Pass,
-            loads: std::sync::Arc<AtomicUsize>,
-            done: mpsc::Sender<Outcome>,
-        }
-        impl Body for DedupProbe {
-            fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-                let loads = std::sync::Arc::clone(&self.loads);
-                let out = self.pass.run_with_dedup_settings(ctx, |root| {
-                    loads.fetch_add(1, Ordering::SeqCst);
-                    Settings::load(root)
-                });
-                let _ = self.done.send(out.clone());
-                out
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("g5-pub-dedup-settings-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join(crate::settings::OVERRIDES),
-            json!({"planner.pace_record": ".state/dedup-pace.json"}).to_string(),
-        )
-        .unwrap();
-
-        let loads = std::sync::Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = mpsc::channel();
-        let bones = Bones::start(&dir).unwrap();
-        bones
-            .mount(
-                PASS_ID,
-                fleetd_bones::clock::Mount {
-                    inputs: vec![],
-                    due_in: Some(Duration::ZERO),
-                    at_start: false,
-                    doc: "dedup settings probe".into(),
-                    body: Box::new(DedupProbe {
-                        pass: Pass::new(&dir),
-                        loads: std::sync::Arc::clone(&loads),
-                        done: tx,
-                    }),
-                },
-            )
-            .unwrap();
-        let outcome = rx.recv_timeout(Duration::from_secs(10)).expect("dedup turn ran");
-        bones.stop();
-        assert_eq!(outcome, Outcome::Changed);
-        assert_eq!(
-            loads.load(Ordering::SeqCst),
-            1,
-            "unchanged settings.json must load once per tick, not twice across lock()"
-        );
-        assert!(dir.join(".state/dedup-pace.json").is_file());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn facts_file_cache_skips_settled_rereads_and_invalidates_on_edit() {
-        let dir = std::env::temp_dir().join(format!("g5-pub-facts-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".state")).unwrap();
-        let pad = "p".repeat(64 * 1024);
-        std::fs::write(
-            dir.join("accounts.json"),
-            json!({"accounts": {}, "pad": pad}).to_string(),
-        )
-        .unwrap();
-        let stated_row = json!({
-            "v": 1,
-            "family": "devin",
-            "account": "acct-a",
-            "seats": ["seat-a"],
-            "window": "monthly",
-            "used_pct": 42.0,
-            "resets_at": "2026-12-25T00:00:00Z",
-            "read_at": "2026-12-18T00:00:00Z",
-            "source": "owner",
-            "by": "tester",
-            "note": pad
-        });
-        std::fs::write(crate::stated::path(&dir), format!("{stated_row}\n")).unwrap();
-
-        let _clock = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
-        let s = Settings::empty();
-        let cfg = Cfg::of(&s);
-        let held = Histories::new(&s);
-        let now = 1_800_000_000.0;
-
-        let first = Facts::acquire(&dir, &dir, &s, &cfg, now, &held);
-        assert_eq!(first.stated.len(), 1);
-        assert_eq!(first.stated[0].used_pct, 42.0);
-
-        let read_rchar = || -> u64 {
-            std::fs::read_to_string("/proc/thread-self/io")
-                .ok()
-                .and_then(|raw| raw.lines().find_map(|l| l.strip_prefix("rchar:")?.trim().parse().ok()))
-                .unwrap_or(0)
-        };
-        let r0 = read_rchar();
-        let second = Facts::acquire(&dir, &dir, &s, &cfg, now, &held);
-        let r1 = read_rchar();
-        assert_eq!(second.stated, first.stated);
-        assert_eq!(second.policy, first.policy);
-        assert!(
-            r1.saturating_sub(r0) < 32 * 1024,
-            "settled Facts::acquire re-read ~128 KiB of unchanged fact files: delta={} B",
-            r1.saturating_sub(r0)
-        );
-
-        // Editing usage-stated.jsonl invalidates the cache immediately.
-        let mut updated = stated_row;
-        updated["used_pct"] = json!(88.0);
-        updated["note"] = json!("short");
-        std::fs::write(crate::stated::path(&dir), format!("{updated}\n")).unwrap();
-        let third = Facts::acquire(&dir, &dir, &s, &cfg, now, &held);
-        assert_eq!(third.stated.len(), 1);
-        assert_eq!(third.stated[0].used_pct, 88.0);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,15 +8,16 @@ exclude = ["patched"]
 rquickjs-sys = { path = "patched/rquickjs-sys" }
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 license = "AGPL-3.0-only"
 
-# Test and dev builds keep line tables (file:line in panics and backtraces) but no full debuginfo. With full
-# debuginfo one workspace test build was a 60-114 GB target: past fab's warm-slot cap, so every land gate built
-# cold, and its writes held nodes out of placement (one node I/O-stalled, another under its hot-disk floor). The
-# lints the land gate passes clippy (scripts/land-gate: cargo clippy --all-targets -- -D warnings). A per-file
-# check that reads this table, as the edit-time check does, judges an edited.rs file with those same lints.
+# Test and dev builds carry no debug info ([profile.dev] below). A panic still prints its file:line and a
+# backtrace its function names; for a backtrace's lines set CARGO_PROFILE_DEV_DEBUG=line-tables-only for that run.
+# With full debuginfo one workspace test build was a 60-114 GB target: past fab's warm-slot cap, so every land
+# gate built cold, and its writes held nodes out of placement (one node I/O-stalled, another under its hot-disk
+# floor). The lints clippy judges the workspace with (cargo clippy --all-targets -- -D warnings). A per-file check
+# that reads this table, as the edit-time check does, judges an edited.rs file with those same lints.
 [workspace.metadata.check]
 clippy = "-D warnings"
 
@@ -33,13 +34,9 @@ fleetd-bones = ["host_fact=unix_sock_diag"]
 fleetd-fab = ["host_fact=user_slice_cpu"]
 fleetd-infra = ["host_fact=unix_sock_diag"]
 
+# Line tables were a fifth of every test program. Test programs are most of what a build node's drive takes. No
+# strip: a backtrace's function names are worth more than their bytes.
 [profile.dev]
-debug = "line-tables-only"
-
-# Third-party dependencies need no DWARF line tables in dev/test builds: workspace crates above still keep
-# debug = "line-tables-only" for panic file:line backtraces, while stripping debuginfo from vendored C and Rust
-# dependencies cuts linker input/output size, link-slot wait time, and warm target slot footprint below the 24 GiB cap.
-[profile.dev.package."*"]
 debug = 0
 
 # The hosted rules run on QuickJS's C engine against a CPU wall (hooks.rulehost.wall_budget_us, 50 ms) set for the
@@ -47,85 +44,66 @@ debug = 0
 # against an engine no seat runs.
 [profile.dev.package.rquickjs-sys]
 opt-level = 3
-debug = 0
 
 # A reload hashes the serving front's own image (fleetd-front handover.rs previous_release) so the next front can verify
 # the release it would fall back to: unoptimized, SHA-256 over a debug fleetd took seconds of a test's reload.
 [profile.dev.package.sha2]
 opt-level = 3
-debug = 0
 
 # Hot third-party compute crates used on every hook call, IPC frame, SQLite query, regex scan, and Ed25519 signature in
 # debug test builds (e.g. fleetd-front's 15,000-call RSS soak in suite_b and fleetd-hooks' 650-test suite). Compiling
-# these vendored dependencies optimized once per warm target slot preserves debug symbols and line tables for all
-# workspace crates while cutting test runtime CPU and wall-budget contention on 4-core CI nodes.
+# these vendored dependencies optimized once per warm target slot leaves the workspace crates as they are while cutting
+# test runtime CPU and wall-budget contention on 4-core CI nodes.
 [profile.dev.package.libsqlite3-sys]
 opt-level = 2
-debug = 0
 
 [profile.dev.package.rusqlite]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.regex-lite]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.serde]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.serde_core]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.serde_json]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.ed25519-dalek]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.curve25519-dalek]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.subtle]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.blake3]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.sha3]
 opt-level = 3
-debug = 0
 
 # sha3 delegates Keccak-p[1600] to keccak::p1600 and sponge buffering to digest/block-buffer/crypto-common/generic-array.
 # Without optimizing these crates too, SLH-DSA-SHAKE-128s signing (~2.3M SHAKE256 calls) ran Keccak at opt-level = 0
 # (~166 s in debug test builds).
 [profile.dev.package.keccak]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.digest]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.block-buffer]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.crypto-common]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.generic-array]
 opt-level = 3
-debug = 0
 
 [profile.dev.package.memchr]
 opt-level = 3
-debug = 0

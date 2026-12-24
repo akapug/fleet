@@ -11,7 +11,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, ReplaceOptions};
-use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -216,6 +215,10 @@ pub struct Wire {
     /// The natively joined caller's canonical session (main's Settlement.canonical), so a replay notes the same pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical: Option<String>,
+    /// A Stop's rule notes held for the seat's next answer that carries notes (crate::turnnote), so a replayed Stop
+    /// settlement keeps them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_notes: Vec<String>,
 }
 
 /// The Stop reads record's durable half: the kept facts and the cut flag `stopreads::line` reads.
@@ -240,6 +243,7 @@ pub fn to_wire(s: &Settlement) -> Wire {
         chat_name: s.chat_name.clone(),
         chat_dir: s.chat_dir.clone(),
         canonical: s.canonical.clone(),
+        held_notes: s.held_notes.clone(),
         reads: s.reads.as_deref().map(|rec| {
             let (facts, cut) = rec.wire();
             WireReads { facts, cut }
@@ -271,12 +275,11 @@ pub fn from_wire(w: &Wire) -> Option<Settlement> {
         chat_name: w.chat_name.clone(),
         chat_dir: w.chat_dir.clone(),
         canonical: w.canonical.clone(),
+        held_notes: w.held_notes.clone(),
     })
 }
 
-fn now() -> f64 {
-    UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0)
-}
+use fleetd_infra::time::now_epoch as now;
 
 /// Injectable file-sync operation for tests (`default_sync_file` calls `sync_all`).
 pub type SyncHook = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
@@ -387,9 +390,11 @@ impl Syncer {
                 let paths = std::mem::take(&mut inner.paths);
                 (target, paths)
             };
-            for p in &paths {
-                let _ = (state.hook)(p);
-            }
+            fleetd_infra::dutyio::fold("afterfx-sync", || {
+                for p in &paths {
+                    let _ = (state.hook)(p);
+                }
+            });
             let mut inner = state.mu.lock().unwrap_or_else(|e| e.into_inner());
             inner.synced = inner.synced.max(target);
             state.done.notify_all();
@@ -836,6 +841,11 @@ const COMPACT_INDEX_CHUNK_BYTES: usize = 256 << 10;
 pub const COMPACT_INDEX_MAX_BYTES: usize = 16 << 20;
 /// Hard entry cap on [`CompactIndex`] (128k distinct keys).
 pub const COMPACT_INDEX_MAX_ENTRIES: usize = 128_000;
+/// Hard byte cap on a single open (`pending`/`fail`) row buffered inside [`CompactIndex`].
+/// Oversized open rows stay unbuffered (`line: None`) and fall back safely to disk compaction.
+const COMPACT_INDEX_OPEN_ROW_MAX_BYTES: usize = 64 << 10;
+/// Hard aggregate byte cap on buffered open (`pending`/`fail`) rows in [`CompactIndex`].
+const COMPACT_INDEX_OPEN_MAX_BYTES: usize = 2 << 20;
 /// Sentinel empty slot in [`CompactIndex`]'s open-addressed index table.
 const COMPACT_INDEX_EMPTY_SLOT: u32 = u32::MAX;
 /// Initial power-of-two slot count when allocating [`CompactIndex`]'s open-addressed table.
@@ -924,15 +934,23 @@ impl IndexedRow {
     }
 }
 
+#[derive(Debug, Clone)]
+struct OpenRow {
+    slot: usize,
+    /// Latest open line (WITHOUT trailing `\n`), or `None` when the row exceeded
+    /// `COMPACT_INDEX_OPEN_ROW_MAX_BYTES` or `COMPACT_INDEX_OPEN_MAX_BYTES`.
+    line: Option<Vec<u8>>,
+}
+
 /// Tracks the observed generation and tail of the journal across self-appends
 /// and compactions so steady-state periodic and burst compactions verify the 64-byte tail probe
 /// and compact directly from memory (0 multi-MiB `read_regular` calls, 0 per-key `String` heap
-/// fragmentation). Open (`pending`/`fail`) rows are NEVER copied into the line chunks — only
-/// compact terminal rows (`done`/`conflict`/`drop`) are stored in fixed 256 KiB chunks with an
-/// open-addressed `Vec<u32>` hash table pointing directly at the key bytes inside each stored line,
-/// eliminating both superseded `pending` payload retention and `HashMap<String, usize>` overhead.
+/// fragmentation). Open (`pending`/`fail`) rows are NEVER copied into the append-only terminal
+/// `chunks` — only currently live open rows within `COMPACT_INDEX_OPEN_ROW_MAX_BYTES` /
+/// `COMPACT_INDEX_OPEN_MAX_BYTES` are held in `open_keys` and freed immediately when terminal,
+/// letting the 64-byte fast path succeed even while live tool hooks are in flight.
 /// Any inode swap, truncation, external append, observable same-size edit, symlink, cap overrun, or
-/// still-open row at compaction time falls back cleanly to full disk compaction.
+/// unbuffered oversized open row falls back cleanly to full disk compaction.
 #[derive(Debug, Clone)]
 pub struct CompactIndex {
     valid: bool,
@@ -944,9 +962,11 @@ pub struct CompactIndex {
     escaped_keys: Vec<u8>,
     entries: Vec<IndexedRow>,
     table: Vec<u32>,
-    // Slot of the first occurrence, as in the disk compactor. A pending row reserves its
-    // position but not its payload. A reopened drop keeps its existing indexed slot.
-    open_keys: HashMap<String, usize>,
+    // Slot of the first occurrence, as in the disk compactor, plus the latest open line when
+    // within budget. A reopened weak drop keeps its existing slot and overrides it while open.
+    open_keys: HashMap<String, OpenRow>,
+    open_bytes: usize,
+    open_unbuffered: usize,
     dropped: usize,
     all_canonical: bool,
 }
@@ -964,6 +984,8 @@ impl Default for CompactIndex {
             entries: Vec::new(),
             table: Vec::new(),
             open_keys: HashMap::new(),
+            open_bytes: 0,
+            open_unbuffered: 0,
             dropped: 0,
             all_canonical: false,
         }
@@ -982,6 +1004,8 @@ impl CompactIndex {
         self.entries = Vec::new();
         self.table = Vec::new();
         self.open_keys = HashMap::new();
+        self.open_bytes = 0;
+        self.open_unbuffered = 0;
         self.dropped = 0;
         self.all_canonical = false;
     }
@@ -991,9 +1015,38 @@ impl CompactIndex {
         self.entries.len()
     }
 
-    fn reserve_open(&mut self, key: &str) {
-        self.open_keys.insert(key.to_owned(), self.entries.len());
+    fn set_open_row(&mut self, key: &str, slot: usize, line_no_nl: &[u8]) {
+        if let Some(prev) = self.open_keys.remove(key) {
+            match prev.line {
+                Some(bytes) => self.open_bytes = self.open_bytes.saturating_sub(bytes.len()),
+                None => self.open_unbuffered = self.open_unbuffered.saturating_sub(1),
+            }
+        }
+        let line = if line_no_nl.len() <= COMPACT_INDEX_OPEN_ROW_MAX_BYTES
+            && self.open_bytes.saturating_add(line_no_nl.len()) <= COMPACT_INDEX_OPEN_MAX_BYTES
+        {
+            self.open_bytes = self.open_bytes.saturating_add(line_no_nl.len());
+            Some(line_no_nl.to_vec())
+        } else {
+            self.open_unbuffered = self.open_unbuffered.saturating_add(1);
+            None
+        };
+        self.open_keys.insert(key.to_owned(), OpenRow { slot, line });
+    }
+
+    fn remove_open_row(&mut self, key: &str) -> Option<usize> {
+        let prev = self.open_keys.remove(key)?;
+        match prev.line {
+            Some(bytes) => self.open_bytes = self.open_bytes.saturating_sub(bytes.len()),
+            None => self.open_unbuffered = self.open_unbuffered.saturating_sub(1),
+        }
+        Some(prev.slot)
+    }
+
+    fn reserve_open(&mut self, key: &str, line_no_nl: &[u8]) {
+        let slot = self.entries.len();
         self.entries.push(IndexedRow::default());
+        self.set_open_row(key, slot, line_no_nl);
     }
 
     /// Approximate heap bytes owned by this index (for `HooksDuty::census`).
@@ -1001,8 +1054,12 @@ impl CompactIndex {
         let chunks_cap: usize = self.chunks.iter().map(Vec::capacity).sum();
         let open_bytes: usize = self
             .open_keys
-            .keys()
-            .map(|k| k.capacity().saturating_add(std::mem::size_of::<(String, usize)>()))
+            .iter()
+            .map(|(k, v)| {
+                k.capacity()
+                    .saturating_add(v.line.as_ref().map_or(0, Vec::capacity))
+                    .saturating_add(std::mem::size_of::<(String, OpenRow)>())
+            })
             .sum();
         chunks_cap
             .saturating_add(self.chunks.capacity().saturating_mul(std::mem::size_of::<Vec<u8>>()))
@@ -1214,26 +1271,27 @@ impl CompactIndex {
         let key_bytes = key.as_bytes();
 
         if !terminal {
-            // Open (`pending`/`fail`) rows are NEVER buffered into `chunks`: track only the live
-            // key in `open_keys` (empty when quiet) so superseded payloads never bloat heap.
-            if self.open_keys.contains_key(key) {
+            // Open (`pending`/`fail`) rows are NEVER buffered into append-only `chunks`: track the
+            // live key and bounded latest line in `open_keys` (freed immediately on terminal).
+            if let Some(slot) = self.open_keys.get(key).map(|o| o.slot) {
                 self.dropped = self.dropped.saturating_add(1);
+                self.set_open_row(key, slot, line_no_nl);
             } else if let Some(idx) = self.find_entry(key_bytes) {
                 self.dropped = self.dropped.saturating_add(1);
                 // A redelivery reopens a weak drop. Keep its key in the table until replaced;
-                // the nonempty open map already forces disk compaction.
+                // `open_keys` overrides slot `idx` during fast-path compaction while open.
                 if !self.entries[idx].is_final_terminal() {
-                    self.open_keys.insert(key.to_owned(), idx);
+                    self.set_open_row(key, idx, line_no_nl);
                 }
             } else if self.entry_count() >= COMPACT_INDEX_MAX_ENTRIES {
                 self.invalidate();
             } else {
-                self.reserve_open(key);
+                self.reserve_open(key, line_no_nl);
             }
             return;
         }
 
-        let slot = self.open_keys.remove(key).or_else(|| self.find_entry(key_bytes));
+        let slot = self.remove_open_row(key).or_else(|| self.find_entry(key_bytes));
         if let Some(idx) = slot {
             self.dropped = self.dropped.saturating_add(1);
             if self.entries[idx].is_final_terminal() {
@@ -1298,7 +1356,7 @@ fn seed_index_from_canonical<'a>(
                 index.invalidate();
                 return;
             };
-            next.reserve_open(k_str);
+            next.reserve_open(k_str, line);
             continue;
         }
         let Some(row) = next.push_terminal_row(key, line, final_terminal, at) else {
@@ -1345,20 +1403,36 @@ pub fn compact_with_index(
     let stamp = JournalStamp::from_meta(&meta);
     let disk_len = stamp.len;
 
-    // Fast path: index matches file generation and 64-byte tail probe, with no
-    // open rows on disk. Total disk read is <= 64 bytes.
+    // Fast path: index matches file generation and 64-byte tail probe, and all live open rows
+    // (if any) are buffered within budget. Total disk read is <= 64 bytes.
     if index.valid
-        && index.open_keys.is_empty()
+        && index.open_unbuffered == 0
         && index.stamp == Some(stamp)
         && verify_tail_probe(&mut fh, disk_len, &index.tail_probe[..index.tail_probe_len as usize])
     {
         drop(fh);
+        let open_by_slot: HashMap<usize, (&str, &[u8])> = if index.open_keys.is_empty() {
+            HashMap::new()
+        } else {
+            let mut m = HashMap::with_capacity(index.open_keys.len());
+            for (k, open) in &index.open_keys {
+                if let Some(line) = open.line.as_deref() {
+                    m.insert(open.slot, (k.as_str(), line));
+                }
+            }
+            m
+        };
         let mut oldest_terminal_at: Option<f64> = None;
         let mut kept_bytes: usize = 0;
         let mut expired: usize = 0;
         let mut surviving: usize = 0;
-        for entry in &index.entries {
-            debug_assert!(entry.is_terminal(), "no open keys on the fast path");
+        for (idx, entry) in index.entries.iter().enumerate() {
+            if let Some(&(_, line)) = open_by_slot.get(&idx) {
+                kept_bytes = kept_bytes.saturating_add(line.len()).saturating_add(1);
+                surviving += 1;
+                continue;
+            }
+            debug_assert!(entry.is_terminal(), "non-open slot on the fast path must be terminal");
             if now - entry.at > retain_s {
                 expired += 1;
                 continue;
@@ -1382,7 +1456,12 @@ pub fn compact_with_index(
         }
         // Build compacted output in one contiguous mmap-sized pass.
         let mut out = Vec::with_capacity(kept_bytes);
-        for entry in &index.entries {
+        for (idx, entry) in index.entries.iter().enumerate() {
+            if let Some(&(_, line)) = open_by_slot.get(&idx) {
+                out.extend_from_slice(line);
+                out.push(b'\n');
+                continue;
+            }
             if now - entry.at > retain_s {
                 continue;
             }
@@ -1394,13 +1473,18 @@ pub fn compact_with_index(
             return None;
         }
         let after_bytes = out.len() as u64;
-        // Rebuild compact chunked index from surviving entries (zero per-key String allocations).
+        // Rebuild compact chunked index from surviving entries (zero per-key String allocations
+        // for terminal rows; live open rows re-inserted within open budget).
         let mut next = CompactIndex::default();
         if let Some(replacement) = JournalStamp::at_path(&file, after_bytes) {
             next.entries.reserve_exact(surviving);
             let mut ok = surviving <= COMPACT_INDEX_MAX_ENTRIES;
             if ok {
-                for entry in &index.entries {
+                for (idx, entry) in index.entries.iter().enumerate() {
+                    if let Some(&(k_str, line)) = open_by_slot.get(&idx) {
+                        next.reserve_open(k_str, line);
+                        continue;
+                    }
                     if now - entry.at > retain_s {
                         continue;
                     }
@@ -1410,9 +1494,9 @@ pub fn compact_with_index(
                         ok = false;
                         break;
                     };
-                    let idx = next.entries.len();
+                    let new_idx = next.entries.len();
                     next.entries.push(row);
-                    next.insert_table_entry(idx, key);
+                    next.insert_table_entry(new_idx, key);
                 }
             }
             if ok {
@@ -2351,6 +2435,7 @@ mod tests {
             chat_name: None,
             chat_dir: None,
             canonical: None,
+            held_notes: Vec::new(),
         }
     }
 }

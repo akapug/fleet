@@ -10,7 +10,8 @@
 //! hard floor is finish-aware (`placement.land.floor_finish_aware`, default on): while no node at the floor can start it,
 //! a node under the floor takes it when its learned walls finish it there sooner than the expected wait for a node at the
 //! floor (its running jobs' expected ends, else `placement.land.floor_wait_estimate_s` or the gate's own wait so far) plus
-//! its run there. Off, or with no estimate, the floor holds hard.
+//! its run there. Off, or with no estimate, the floor holds hard. p0 work that is no gate (a release build) holds a hard
+//! floor of its own only until `placement.land.floor_patience_s` too (`JobEngine::own_floor_terms`).
 //!
 //! Replaced: the p0 hold (`placement.p0_gate_outranks`), its preempt (`placement.gate_preempt_after_s`, which logged
 //! 2,523 "frees 0" lines), the gate floor (`placement.gate_floor.*`), the strict land floor (scripts/land
@@ -39,6 +40,33 @@ pub const LAND_FLOOR_WAIT_KEY: &str = "placement.land.floor_wait_estimate_s";
 /// and preflights) starts on none of the reserve's cores there, and the yield round sends young such work back to
 /// the queue until it fits. false: every land job owns it alike.
 pub const LAND_FIRST_KEY: &str = "placement.land.reserve_first";
+/// How long the cores that come free on one node stay with a land or p0 job waiting short of its least there
+/// (`JobEngine::core_hold`), from its first hold: the node stays the same while it can still run the job, the
+/// leasts of several such jobs add up, and new work below them starts on none of those cores unless it is over
+/// before the hold can fill. Nothing running is stopped or shrunk for it. Past it the job holds nothing more, and
+/// its reason says so.
+pub const LAND_HOLD_MAX_KEY: &str = "placement.land.hold_max_s";
+/// LAND_HOLD_MAX_KEY's default. Replayed over 48 h it saves p0 and train jobs 189 to 237 min of waiting for 348 to
+/// 936 idle core-min, as much as 1800 does.
+pub const DEFAULT_LAND_HOLD_MAX_S: u64 = 600;
+/// On how many nodes together the land work below a reserve priority (the queue's normal pre-gates and preflights) keeps the
+/// cores that come free (LAND_HOLD_MAX_KEY); a p0 job or a train gate always has its own node. Eight waiting pre-gates on
+/// five nodes could else keep a node's least each idle for the whole time. Their hold keeps off ordinary work alone, never a p0
+/// job or a train gate. 0: such work holds none. Nothing bounds one hold after another on a node: in the same 48 h the
+/// longest row of them was 14 min with 0 and 43 min with 1.
+pub const LAND_HOLD_NORMAL_NODES_KEY: &str = "placement.land.hold_normal_nodes";
+/// LAND_HOLD_NORMAL_NODES_KEY's default.
+pub const DEFAULT_LAND_HOLD_NORMAL_NODES: u64 = 0;
+/// After how long a wait any other job keeps the cores that come free on one node as a land or p0 job does, for at most
+/// LAND_HOLD_MAX_KEY and once: one such job in the whole pool at a time, the first in dispatch order, on the node the running
+/// jobs' expected ends free for it first. Without it a job of 10 cores waited 90 min while every freed core went to a small
+/// job that came later. It keeps off no more urgent work. A pinned job has its own hold (placement.pin_hold); background work
+/// holds none. 0: no such hold.
+pub const HOLD_AFTER_WAIT_KEY: &str = "placement.hold_after_wait_s";
+/// HOLD_AFTER_WAIT_KEY's default. Replayed over 10 h of jobs, counting as room only the starts the hold turned away: 144 to
+/// 211 waiting jobs start earlier, 1,705 to 2,369 min in all, for 137 to 201 idle core-min and 53 to 184 min of delay to the
+/// jobs turned away. 600 holds a node 80 % of the time, 1800 saves a third less.
+pub const DEFAULT_HOLD_AFTER_WAIT_S: u64 = 1200;
 pub const DEFAULT_LAND_FLOOR_MILLI: u32 = 500;
 pub const DEFAULT_LAND_PATIENCE_S: u64 = 300;
 /// LAND_FLOOR_WAIT_KEY's default: the land floor's own patience (300).
@@ -75,7 +103,8 @@ impl Kind {
 /// it leaves out keeps its shipped record). A record names its owner and how it lends:
 ///
 ///   {"owner": "land"|"booking"|"game"|"interactive"|"threads"|"project", "lend_share": 0..1, "yield_s": n,
-///    "preempt_age_cap_s": n | null, "project": P, "host": H, "cores": n}
+///    "preempt_age_cap_s": n | null, "short_loan_s": n, "project": P, "host": H, "cores": n}, and on the game record
+///    "max_jobs": n (0: no limit) and "mem_share": 0..1
 pub const TABLE_KEY: &str = "placement.reserves";
 
 /// One record of the table (`project` set: a project floor).
@@ -89,6 +118,10 @@ pub struct Record {
     pub reason_prefixes: Option<Vec<String>>,
     /// The game record's `lend_to_gates` (`Policy::game_borrower`).
     pub lend_to_gates: Option<bool>,
+    /// The project record's `short_loan_s` (`Policy::short_loan_s`).
+    pub short_loan_s: Option<u64>,
+    /// The game record's bounds on fab's jobs beside a game (`Policy::game_over`).
+    pub max_jobs: Option<u32>, pub mem_share: Option<f64>,
 }
 
 /// The shipped table: land lends all its idle part (a gate reclaims it within 60 s, the retired
@@ -102,9 +135,9 @@ pub fn shipped_table() -> Value {
     json!([
         { "owner": "threads", "lend_share": 1.0 },
         { "owner": "land", "lend_share": 1.0, "yield_s": 60 },
-        { "owner": "project", "lend_share": 1.0, "yield_s": 60, "preempt_age_cap_s": null },
+        { "owner": "project", "lend_share": 1.0, "yield_s": 60, "preempt_age_cap_s": null, "short_loan_s": 600 },
         { "owner": "booking", "lend_share": 0.5, "yield_s": 30, "preempt_age_cap_s": null },
-        { "owner": "game", "lend_share": 0.5, "yield_s": 10, "preempt_age_cap_s": null, "lend_to_gates": true },
+        { "owner": "game", "lend_share": 0.5, "yield_s": 10, "preempt_age_cap_s": null, "lend_to_gates": true, "max_jobs": 5, "mem_share": 0.7 },
         { "owner": "interactive", "lend_share": 0.5, "yield_s": 10, "preempt_age_cap_s": null },
     ])
 }
@@ -116,7 +149,7 @@ pub fn parse_table(v: &Value) -> Result<Vec<Record>, String> {
     let mut out: Vec<Record> = Vec::new();
     for r in rows {
         let o = r.as_object().ok_or_else(|| bad("rows must be objects".into()))?;
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "owner" | "lend_share" | "yield_s" | "preempt_age_cap_s" | "project" | "host" | "cores" | "reason_prefixes" | "lend_to_gates")) {
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "owner" | "lend_share" | "yield_s" | "preempt_age_cap_s" | "project" | "host" | "cores" | "reason_prefixes" | "lend_to_gates" | "short_loan_s" | "max_jobs" | "mem_share")) {
             return Err(bad(format!("names no field {k}")));
         }
         let owner = o.get("owner").and_then(Value::as_str).and_then(Kind::from_word).ok_or_else(|| bad("needs an owner (land, booking, game, interactive, threads or project)".into()))?;
@@ -135,6 +168,16 @@ pub fn parse_table(v: &Value) -> Result<Vec<Record>, String> {
             Some(_) if owner != Kind::Game || o.contains_key("project") => return Err(bad("only the game record names lend_to_gates".into())),
             Some(v) => Some(v.as_bool().ok_or_else(|| bad("lend_to_gates must be true or false".into()))?),
         };
+        let short_loan_s = match o.get("short_loan_s") {
+            None => None,
+            Some(_) if owner != Kind::Project || o.contains_key("project") => return Err(bad("only the project owner record, without a project name, names short_loan_s".into())),
+            Some(v) => Some(v.as_u64().ok_or_else(|| bad("short_loan_s must be whole seconds".into()))?),
+        };
+        if ["max_jobs", "mem_share"].iter().any(|k| o.contains_key(*k)) && (owner != Kind::Game || o.contains_key("project")) {
+            return Err(bad("only the game record names max_jobs and mem_share".into()));
+        }
+        let max_jobs = match o.get("max_jobs") { None => None, Some(n) => Some(n.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad("max_jobs must be a whole number of jobs (0: no limit)".into()))?) };
+        let mem_share = match o.get("mem_share") { None => None, Some(s) => Some(s.as_f64().filter(|f| f.is_finite() && *f > 0.0 && *f <= 1.0).ok_or_else(|| bad("mem_share must be a share above 0, at most 1".into()))?) };
         let floor = match o.get("project") {
             None => {
                 if ["host", "cores"].iter().any(|k| o.contains_key(*k)) { return Err(bad("host and cores belong to a project's floor".into())); }
@@ -155,7 +198,7 @@ pub fn parse_table(v: &Value) -> Result<Vec<Record>, String> {
                 Some(ProjectReserve { project, host, cores, lend_share })
             }
         };
-        out.push(Record { owner, lend_share, yield_s, age_cap_s, floor, reason_prefixes, lend_to_gates });
+        out.push(Record { owner, lend_share, yield_s, age_cap_s, floor, reason_prefixes, lend_to_gates, short_loan_s, max_jobs, mem_share });
     }
     Ok(out)
 }
@@ -171,6 +214,9 @@ pub struct Policy {
     game_prefixes: Vec<String>,
     /// The game record's `lend_to_gates`: whether a game lends to land gates, not only to work fab may stop.
     game_lends_gates: bool,
+    /// How soon a job nothing may stop must be over for a project floor to lend it its least (0: never).
+    pub short_loan_s: u64,
+    game_max_jobs: u32, game_mem_share: f64,
     pub land_floor_milli: u32,
     pub land_patience_s: u64,
     /// LAND_FINISH_AWARE_KEY (default true).
@@ -179,6 +225,12 @@ pub struct Policy {
     pub land_floor_wait_s: u64,
     /// LAND_FIRST_KEY (default true).
     pub land_first: bool,
+    /// LAND_HOLD_MAX_KEY (default DEFAULT_LAND_HOLD_MAX_S).
+    pub land_hold_max_s: u64,
+    /// LAND_HOLD_NORMAL_NODES_KEY (default DEFAULT_LAND_HOLD_NORMAL_NODES).
+    pub land_hold_normal_nodes: u64,
+    /// HOLD_AFTER_WAIT_KEY (default DEFAULT_HOLD_AFTER_WAIT_S).
+    pub hold_after_wait_s: u64,
 }
 
 fn idx(k: Kind) -> usize { Kind::ALL.iter().position(|x| *x == k).unwrap_or(0) }
@@ -189,11 +241,16 @@ impl Policy {
         let mut p = Policy {
             lend: get(LEND_KEY).and_then(Value::as_bool).unwrap_or(true),
             share: [1.0; 6], yield_s: [60; 6], age_cap_s: [None; 6], floors: Vec::new(), game_prefixes: Vec::new(), game_lends_gates: false,
+            game_max_jobs: 0, game_mem_share: 1.0,
+            short_loan_s: 0,
             land_floor_milli: get(LAND_FLOOR_KEY).and_then(Value::as_f64).map_or(DEFAULT_LAND_FLOOR_MILLI, |f| (f * 1000.0).round() as u32),
             land_patience_s: get(LAND_PATIENCE_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_PATIENCE_S),
             land_finish_aware: get(LAND_FINISH_AWARE_KEY).and_then(Value::as_bool).unwrap_or(true),
             land_floor_wait_s: get(LAND_FLOOR_WAIT_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_FLOOR_WAIT_S),
             land_first: get(LAND_FIRST_KEY).and_then(Value::as_bool).unwrap_or(true),
+            land_hold_max_s: get(LAND_HOLD_MAX_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_HOLD_MAX_S),
+            land_hold_normal_nodes: get(LAND_HOLD_NORMAL_NODES_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_HOLD_NORMAL_NODES),
+            hold_after_wait_s: get(HOLD_AFTER_WAIT_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_HOLD_AFTER_WAIT_S),
         };
         let shipped = parse_table(&shipped_table()).unwrap_or_default();
         let live = get(TABLE_KEY).and_then(|v| parse_table(v).ok()).unwrap_or_default();
@@ -204,6 +261,9 @@ impl Policy {
                 if r.age_cap_s.is_some() { p.age_cap_s[idx(k)] = r.age_cap_s; }
                 if let Some(px) = &r.reason_prefixes { p.game_prefixes = px.clone(); }
                 if let Some(g) = r.lend_to_gates { p.game_lends_gates = g; }
+                if let Some(s) = r.short_loan_s { p.short_loan_s = s; }
+                if let Some(n) = r.max_jobs { p.game_max_jobs = n; }
+                if let Some(s) = r.mem_share { p.game_mem_share = s; }
             }
         }
         p.floors = live.into_iter().filter_map(|r| r.floor).collect();
@@ -221,6 +281,17 @@ impl Policy {
     /// gate or land work, never a plain p0 job or a quiet ask) while the game record's `lend_to_gates` is on.
     pub fn game_borrower(&self, borrower: bool, gate: bool, quiet: bool) -> bool {
         self.lend && (borrower || (self.game_lends_gates && gate && !quiet))
+    }
+
+    /// Why `jobs` fab jobs whose memory needs sum to `mem_bytes` are too many beside a game on a node of
+    /// `mem_total_bytes` (0: unread, the job count alone judges): the game record's max_jobs, then its mem_share.
+    pub fn game_over(&self, jobs: u32, mem_bytes: u64, mem_total_bytes: u64) -> Option<String> {
+        if self.game_max_jobs > 0 && jobs > self.game_max_jobs {
+            return Some(format!("{jobs} jobs are past the game record's max_jobs {}", self.game_max_jobs));
+        }
+        let cap = (mem_total_bytes as f64 * self.game_mem_share) as u64;
+        (mem_total_bytes > 0 && mem_bytes > cap).then(|| format!("{} GB of memory needs are past the game record's mem_share {} of {} GB",
+            mem_bytes.div_ceil(crate::BYTES_PER_GIB), self.game_mem_share, mem_total_bytes / crate::BYTES_PER_GIB))
     }
 
     /// The project floors (the table's project records).
@@ -251,6 +322,9 @@ pub fn validate(key: &str, v: &Value) -> Option<Result<(), String>> {
     if key == LAND_PATIENCE_KEY { return Some(ok(v.is_u64(), "a whole number of seconds")); }
     if key == LAND_FIRST_KEY { return Some(ok(v.is_boolean(), "true or false")); }
     if key == LAND_FINISH_AWARE_KEY { return Some(ok(v.is_boolean(), "true or false")); }
+    if key == LAND_HOLD_MAX_KEY { return Some(ok(v.is_u64(), "a whole number of seconds (0: off)")); }
+    if key == LAND_HOLD_NORMAL_NODES_KEY { return Some(ok(v.is_u64(), "a whole number of nodes (0: none)")); }
+    if key == HOLD_AFTER_WAIT_KEY { return Some(ok(v.is_u64(), "a whole number of seconds (0: off)")); }
     if key == LAND_FLOOR_WAIT_KEY { return Some(ok(v.is_u64(), "a whole number of seconds")); }
     None
 }
@@ -377,6 +451,8 @@ mod tests {
                     json!([{"owner": "project", "project": "p", "host": "h"}]), json!([{"owner": "land", "host": "h"}]),
                     json!([{"owner": "threads", "yield_s": 3}]), json!([{"owner": "game"}, {"owner": "game"}]),
                     json!([{"owner": "game", "share": 0.5}]),
+                    json!([{"owner": "land", "max_jobs": 3}]), json!([{"owner": "booking", "mem_share": 0.5}]),
+                    json!([{"owner": "game", "max_jobs": -1}]), json!([{"owner": "game", "mem_share": 0}]),
                     json!([{"owner": "land", "lend_to_gates": true}]), json!([{"owner": "game", "lend_to_gates": "yes"}]),
                     json!([{"owner": "project", "project": "p", "host": "h", "cores": 2, "roles": ["keeper"]}])] {
             assert!(validate(TABLE_KEY, &bad).unwrap().is_err(), "{bad}");

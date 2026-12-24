@@ -12,6 +12,8 @@ pub(crate) const RUST_TOOLCHAIN: &str = "rust_toolchain";
 pub(crate) const BROWSER: &str = "browser";
 pub(crate) const INSTALLED_TARGETS_LIMIT: usize = 16 * 1024;
 pub(crate) const USER_MANAGER_ASK: &str = "user_manager=bus";
+/// What `fab test --docker` needs of its node (`"docker": true`), beside the grant it needs of its sender.
+pub(crate) const DOCKER_ASK: &str = "docker=socket";
 const UNSANDBOXED_ASKS: &[&str] = &["sandbox=bwrap", "root=uid0", "userns=1"];
 const SCRIPT_LIMIT: usize = 64 * 1024;
 const MAX_REQUIREMENTS: usize = 64;
@@ -72,6 +74,15 @@ fn declared_extra(extra: &BTreeMap<String, Value>) -> Result<BTreeSet<String>, F
 
 fn declared(req: &SubmitRequest) -> Result<BTreeSet<String>, FabError> {
     declared_extra(&req.extra)
+}
+
+/// Add `ask` to what a submit declares, as if its caller had said `--require ask`.
+pub(crate) fn require(req: &mut SubmitRequest, ask: &str) -> Result<(), FabError> {
+    if declared(req)?.contains(ask) { return Ok(()); }
+    let list = req.extra.entry("requires".to_owned()).or_insert_with(|| Value::Array(Vec::new()));
+    if list.is_null() { *list = Value::Array(Vec::new()); }
+    if let Some(list) = list.as_array_mut() { list.push(Value::from(ask)); }
+    Ok(())
 }
 
 pub(crate) fn declared_list(req: &SubmitRequest) -> Result<Vec<String>, FabError> {
@@ -515,6 +526,43 @@ const HOST_FACTS_SH: &str = r#"  P="${FAB_PROBE_ROOT:-}"; F=
   fi
   printf 'host_fact%s\n' "${F:- -}"
 "#;
+/// `lean_toolchain=VERSION` (such as v4.30.0): the login's Elan holds leanprover/lean4:VERSION, whose lean and lake a job
+/// runs (node_runner.rs REMOTE_RUN_SH links it into the job's home). Measured by the probe's `lean_toolchain VERSION...` line
+/// (`-` for none), read from the Elan home's own directories, so no elan runs in a liveness probe.
+pub(crate) const LEAN_TOOLCHAIN: &str = "lean_toolchain";
+const MAX_LEAN_TOOLCHAINS: usize = 32;
+/// The most bytes the `lean_toolchain` line holds: LEAN_TOOLCHAINS_SH prints at most 32 names (as many toolchains as
+/// RUST_TARGET_SH reads) of at most 128 bytes.
+pub(crate) const LEAN_LINE_LIMIT: usize = LEAN_TOOLCHAIN.len() + 1 + MAX_LEAN_TOOLCHAINS * 129;
+const LEAN_TOOLCHAINS_SH: &str = r#"  T=; N=0
+  if [[ -x $H/.elan/bin/lake && -x $H/.elan/bin/lean ]]; then
+    for D in "$H"/.elan/toolchains/leanprover--lean4---*; do
+      V=${D##*/leanprover--lean4---}
+      [[ $V =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ && $V != *..* && -x $D/bin/lake && -x $D/bin/lean ]] || continue
+      N=$((N+1)); [ "$N" -le 32 ] || break
+      T="$T $V"
+    done
+  fi
+  printf 'lean_toolchain%s\n' "${T:- -}"
+"#;
+pub(crate) const JOB_ASK_KINDS: [&str; 6] = ["sandbox", "root", "userns", "user_manager", "os", "docker"];
+/// The most bytes those lines hold.
+pub(crate) const JOB_ASK_LINES_LIMIT: usize = 112;
+/// $H, $P: capability_probes_sh and HOST_FACTS_SH, which come before it in one shell.
+const JOB_ASKS_SH: &str = r#"  A=-; O="${XDG_CACHE_HOME:-$H/.cache}/fleet/fab-ask-overlay"
+  if command -v bwrap >/dev/null 2>&1 && mkdir -p "$O" 2>/dev/null && bwrap --dev-bind / / --overlay-src "$O" --tmp-overlay /tmp --die-with-parent -- true </dev/null >/dev/null 2>&1; then A=bwrap; fi
+  printf 'sandbox %s\n' "$A"
+  A=-; if [ "$(stat -c %u /usr/bin/env 2>/dev/null)" = 0 ]; then A=uid0; fi
+  printf 'root %s\n' "$A"
+  A=-; if [[ -x $P/usr/local/libexec/fab-userns ]] && "$P/usr/local/libexec/fab-userns" -Urn true </dev/null >/dev/null 2>&1; then A=1; fi
+  printf 'userns %s\n' "$A"
+  A=-; if [[ -S $P/run/user/$UID/bus && -S $P/run/user/$UID/systemd/private ]]; then A=bus; fi
+  printf 'user_manager %s\n' "$A"
+  A=$(uname -s 2>/dev/null) || A=; A=${A,,}
+  printf 'os %s\n' "${A:--}"
+  A=-; if [[ -S $P/var/run/docker.sock && -w $P/var/run/docker.sock ]] && command -v docker >/dev/null 2>&1; then A=socket; fi
+  printf 'docker %s\n' "$A"
+"#;
 const MAX_CAPABILITY_PROBES: usize = 64;
 // The tag and newline plus one space and at most 128 literal bytes per name.
 pub(crate) const PROBE_LINE_LIMIT: usize = PROBE.len() + 1 + MAX_CAPABILITY_PROBES * 129;
@@ -560,6 +608,8 @@ pub(crate) fn capability_probes_sh(setting: Option<&Value>) -> Result<String, St
     }
     sh.push_str("  printf 'probe%s\\n' \"${L:- -}\"\n");
     sh.push_str(HOST_FACTS_SH);
+    sh.push_str(LEAN_TOOLCHAINS_SH);
+    sh.push_str(JOB_ASKS_SH);
     sh.push(')');
     // This is passed alongside the regular inventory script in a single bash -c argument.
     if sh.len() > SCRIPT_LIMIT { return Err(bad("rendered probes exceed the 64 KiB script limit")); }
@@ -571,11 +621,8 @@ pub(crate) enum Evidence { Supported, Unsupported, Unknown }
 
 pub(crate) fn evidence(node: &NodeRecord, requirement: &str) -> Evidence {
     let Some((kind, value)) = requirement.split_once('=') else { return Evidence::Unsupported; };
-    // An inventory declaration cannot speak for a job's mount namespace. The current local
-    // executor has no runner-owned, profile-bound witness producer, so this never claims proof.
-    if kind == "mount_propagation" {
-        return if value == "private" { Evidence::Unknown } else { Evidence::Unsupported };
-    }
+    // An inventory declaration cannot speak for a job's mount namespace, and nothing measures it: no node can hold it.
+    if kind == "mount_propagation" { return Evidence::Unsupported; }
     if kind == RUST_TOOLCHAIN {
         return match node.extra.get("capabilities").and_then(|doc| doc.get(RUST_TOOLCHAIN_TARGET)) {
             Some(Value::Array(pairs)) if pairs.iter().all(|v| v.as_str().is_some_and(known_literal)) => {
@@ -584,8 +631,10 @@ pub(crate) fn evidence(node: &NodeRecord, requirement: &str) -> Evidence {
             _ => Evidence::Unknown,
         };
     }
-    let cap = node.extra.get("capabilities").and_then(|doc| doc.get(kind));
-    match cap {
+    let caps = node.extra.get("capabilities");
+    match caps.and_then(|doc| doc.get(kind)) {
+        // Only the node's inventory could state it, and it was read and does not.
+        None if !measured(kind) && caps.is_some_and(Value::is_object) => Evidence::Unsupported,
         Some(Value::String(s)) if known_literal(s) => {
             if s == value { Evidence::Supported } else { Evidence::Unsupported }
         }
@@ -595,6 +644,18 @@ pub(crate) fn evidence(node: &NodeRecord, requirement: &str) -> Evidence {
         _ => Evidence::Unknown,
     }
 }
+
+/// Whether the node probe measures KIND: a node with no reading of one may hold it.
+pub(crate) fn measured(kind: &str) -> bool { kind == RUST_TOOLCHAIN || crate::probe::PROBE_CAPABILITIES.contains(&kind) }
+
+/// Since when KIND, once read on this node, has not been (probe::CAPABILITIES_UNREAD), in ms.
+pub(crate) fn unread_ms(node: &NodeRecord, kind: &str, now: u64) -> Option<u64> {
+    let read_as = if kind == RUST_TOOLCHAIN { RUST_TOOLCHAIN_TARGET } else { kind };
+    node.extra.get(crate::probe::CAPABILITIES_UNREAD)?.get(read_as)?.as_u64().map(|since| now.saturating_sub(since))
+}
+
+/// The KIND of a KIND=VALUE requirement.
+pub(crate) fn kind(requirement: &str) -> &str { requirement.split_once('=').map_or(requirement, |(k, _)| k) }
 
 /// What the node's inventory names of `kind`, for the words of a refusal.
 pub(crate) fn held<'a>(node: &'a NodeRecord, kind: &str) -> Vec<&'a str> {

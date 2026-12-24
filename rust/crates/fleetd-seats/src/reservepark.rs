@@ -2,9 +2,10 @@
 //! `capacity.hard_reserve` (`family=PCT`). The burn modes cut lanes to zero at it, but zero CHILD lanes still
 //! leaves the seat's own turn drawing. So at or under the reserve every seat that spends the pool RESTS here,
 //! through the one rest writer `fleet seat rest` and the owner's door use (`wake::rest`); when a reading shows the
-//! pool above its reserve again, the rest THIS consumer wrote is ended and the seat relaunched.
+//! pool above its reserve again, the rest THIS consumer wrote is ended, and the seat relaunched if its process is
+//! gone.
 //!
-//! AN UNREAD METER IS NEVER ROOM. A pool whose reading is UNKNOWN ends no park; a seat already parked stays parked, and the
+//! AN UNREAD METER IS NEVER ROOM. A pool whose reading is UNKNOWN ends no park before the park's own date; a seat already parked stays parked, and the
 //! seat named in `capacity.hard_reserve_page` is paged once per unread episode.
 //!
 //! WHAT IS NEVER DONE. Another hand's rest is never written over and never ended (`ours`). The consumer's own record,
@@ -33,8 +34,9 @@ pub const RECORD: &str = "reserve-park.json";
 pub const TICK: &str = "timer:kernel:tick:reserve-park";
 const UNBOUND_AT_REST: &str = "no seat domain is bound here, so the rest record alone holds this seat";
 
-/// One family's reading: RESERVED, ROOM or UNREAD, and why.
-pub type Readings = BTreeMap<String, (String, String)>;
+/// One family's reading: RESERVED, ROOM or UNREAD, why, and the pool's own reset when a RESERVED reading names one.
+pub type Readings = BTreeMap<String, (String, String, Option<f64>)>;
+const SAME_RESET_S: f64 = 300.0;
 
 /// The `park` word of a record entry this consumer wrote for a pool's hard reserve (an entry with none is one).
 pub const RESERVE: &str = "reserve";
@@ -47,7 +49,7 @@ const FALLBACK_BECAUSE: &str = "credit fallback: ";
 pub enum Gate {
     /// The key may start no row (why): the seat is parked.
     Held(String),
-    /// The key is open: the park this consumer wrote is ended and the seat relaunched.
+    /// The key is open: the park this consumer wrote is ended and a stopped seat relaunched.
     Open,
     /// The seat's key does not read (why): a park it holds stays, and none is written.
     Unread(String),
@@ -89,6 +91,11 @@ pub fn ours(rec: &RestRecord) -> bool {
     park_of_rest(rec).is_some()
 }
 
+/// The entry of a seat let go while its api-credit key is open: this open episode starts it no second time.
+fn woken(gates: &BTreeMap<String, Gate>, seat: &str, now: f64) -> Option<(String, Value)> {
+    matches!(gates.get(seat), Some(Gate::Open)).then(|| (seat.to_owned(), json!({"park": FALLBACK, "at": now, "woke": now})))
+}
+
 fn waived(rec: Option<&RestRecord>, entry: Option<&Value>) -> bool {
     let (Some(rec), Some(entry)) = (rec, entry.and_then(Value::as_object)) else { return false };
     let began = entry.get("at").and_then(Value::as_f64).unwrap_or(0.0);
@@ -108,6 +115,8 @@ pub enum Act {
     Rest,
     End,
     Adopt,
+    /// Give the park this consumer already holds its pool's reset as its end.
+    Date,
     Forget,
     Hold,
     /// Relaunch a stopped seat this consumer did not park (`capacity.fallback_wake_seats`, module doc).
@@ -118,7 +127,7 @@ pub type Step = (Act, String, String, String);
 
 /// Resolve both claims on the one rest before choosing a writer. A positive hold may always
 /// park an unrested seat. To release or wake, *both* readings must permit it. Transfer by
-/// marking our live rest directly, never through End (which also relaunches).
+/// marking our live rest directly, never through End (which also relaunches a stopped seat).
 #[allow(clippy::too_many_arguments)]
 fn plan(states: &Readings, gates: &BTreeMap<String, Gate>, seats: &[SeatRow], rested: &Map<String, Value>,
         current: &dyn Fn(&str) -> Reader<RestRecord>, now: f64, spends: &dyn Fn(&SeatRow, &str) -> bool,
@@ -129,7 +138,7 @@ fn plan(states: &Readings, gates: &BTreeMap<String, Gate>, seats: &[SeatRow], re
         let entry = rested.get(name);
         let gate = gates.get(name);
         let mut pools = states.iter().filter(|(family, _)| spends(seat, family));
-        let reserved = pools.clone().find(|(_, (state, _))| state == "RESERVED");
+        let reserved = pools.clone().find(|(_, (state, _, reset))| state == "RESERVED" && reset.is_none_or(|at| at > now));
         if reserved.is_none() && entry.is_none() && gate.is_none() {
             continue;
         }
@@ -146,7 +155,7 @@ fn plan(states: &Readings, gates: &BTreeMap<String, Gate>, seats: &[SeatRow], re
         };
         let live = rec.as_ref().filter(|r| !rest::over(r, now));
         let held = match (reserved, gate) {
-            (Some((pool, (_, why))), _) => Some((RESERVE, pool.as_str(), why)),
+            (Some((pool, (_, why, _))), _) => Some((RESERVE, pool.as_str(), why)),
             (_, Some(Gate::Held(why))) => Some((FALLBACK, FALLBACK, why)),
             _ => None,
         };
@@ -156,6 +165,11 @@ fn plan(states: &Readings, gates: &BTreeMap<String, Gate>, seats: &[SeatRow], re
                 Some(kind) if kind == park => {
                     if old != Some(park) || woke || (park == RESERVE && pool != family) {
                         steps.push((Act::Adopt, name.clone(), pool.into(), why.clone()));
+                    }
+                    let reset = reserved.filter(|_| park == RESERVE).and_then(|(_, (_, _, reset))| *reset);
+                    let until = live.and_then(|r| r.until);
+                    if reset.is_some_and(|at| until.is_none_or(|was| (was - at).abs() > SAME_RESET_S)) {
+                        steps.push((Act::Date, name.clone(), pool.into(), why.clone()));
                     }
                 }
                 None if live.is_some() => {
@@ -175,7 +189,14 @@ fn plan(states: &Readings, gates: &BTreeMap<String, Gate>, seats: &[SeatRow], re
             }
             continue;
         }
-        if pools.any(|(_, (state, _))| state != "ROOM")
+        // Our park whose date came: its pool's stated reset passed, whatever the meter reads since (a reading at the reserve
+        // with a reset still ahead held above).
+        let lapsed = old == Some(RESERVE) && rec.as_ref().is_some_and(|r| ours(r) && r.ended.is_none() && r.until.is_some() && rest::over(r, now));
+        if lapsed {
+            reserve.push((Act::End, name.clone(), family.into(), "its pool's own reset passed".into()));
+            continue;
+        }
+        if pools.any(|(_, (state, _, reset))| state != "ROOM" && reset.is_none_or(|at| at > now))
             || (!states.is_empty() && seat.family.as_deref().is_none_or(|f| f.trim().is_empty() || f.eq_ignore_ascii_case("unknown")))
         {
             continue;
@@ -185,7 +206,7 @@ fn plan(states: &Readings, gates: &BTreeMap<String, Gate>, seats: &[SeatRow], re
                 let why = if gate.is_some() { "its api-credit key opened" } else { "no api-credit fallback key names it now" };
                 (&mut fallback, FALLBACK, why.to_owned())
             } else {
-                let why = states.get(family).map(|(_, why)| why.clone()).unwrap_or_else(|| format!("{family} keeps no hard reserve now"));
+                let why = states.get(family).map(|(_, why, _)| why.clone()).unwrap_or_else(|| format!("{family} keeps no hard reserve now"));
                 (&mut reserve, family, why)
             };
             if live.is_some_and(ours) {
@@ -477,7 +498,7 @@ pub fn readings(global: &Path, s: &Setting) -> Result<Readings, String> {
     for w in &entries {
         let family = w.split_once('=').map_or("", |(f, _)| f.trim()).to_owned();
         if !family.is_empty() && valid_canon.contains(&resolve_family(&pf_map, &family)) {
-            out.insert(family.clone(), ("UNREAD".into(), format!("no pool of {family} read (no capacity-modes row names it)")));
+            out.insert(family.clone(), ("UNREAD".into(), format!("no pool of {family} read (no capacity-modes row names it)"), None));
         }
     }
     if out.is_empty() {
@@ -499,9 +520,14 @@ pub fn readings(global: &Path, s: &Setting) -> Result<Readings, String> {
         let why = row.get("why").and_then(Value::as_str).unwrap_or("");
         let pool = row.get("pool").and_then(Value::as_str).unwrap_or(family);
         *reading = match mode {
-            "RESERVED" => ("RESERVED".into(), format!("{pool}: {why}")),
-            "UNKNOWN" => ("UNREAD".into(), format!("{pool}: its meter did not read ({why}); a hard reserve never assumes room")),
-            other => ("ROOM".into(), format!("{pool}: mode {other}, above its hard reserve")),
+            "RESERVED" => {
+                let num = |key: &str| row.get(key).and_then(Value::as_f64).filter(|at| at.is_finite());
+                // A reset behind the reading itself is no end of what it read.
+                let reset = num("reset_at").filter(|at| num("read_at").or_else(|| num("at")).is_none_or(|read| *at > read));
+                ("RESERVED".into(), format!("{pool}: {why}"), reset)
+            }
+            "UNKNOWN" => ("UNREAD".into(), format!("{pool}: its meter did not read ({why}); a hard reserve never assumes room"), None),
+            other => ("ROOM".into(), format!("{pool}: mode {other}, above its hard reserve"), None),
         };
     }
     Ok(out)
@@ -551,7 +577,7 @@ impl Watch {
     /// Carry out one half's steps (`park`: `RESERVE` or `FALLBACK`) through the one rest writer and the relaunch door,
     /// keeping the record entry of each seat it parks, ends or wakes.
     #[allow(clippy::too_many_arguments)]
-    fn apply(&self, steps: Vec<Step>, park: &str, gates: &BTreeMap<String, Gate>, rested: &mut Map<String, Value>, global: &Path, now: f64,
+    fn apply(&self, steps: Vec<Step>, park: &str, states: &Readings, gates: &BTreeMap<String, Gate>, rested: &mut Map<String, Value>, global: &Path, now: f64,
              out: &mut Vec<Emitted>, whys: &mut Vec<String>) {
         let fallback = park == FALLBACK;
         let entry = |family: &str, at: f64| {
@@ -565,12 +591,7 @@ impl Watch {
             }
             ("seat.reserve_parked".into(), format!("{seat}@{}", now as i64), data)
         };
-        let relaunch = |seat: &str, whys: &mut Vec<String>| {
-            let (rc, line) = self.seams.relaunch(seat, &[]);
-            if rc.is_some_and(|rc| rc != 0) {
-                whys.push(format!("{seat} woken by no relaunch: {line}"));
-            }
-        };
+        let until = |family: &str| states.get(family).and_then(|(_, _, reset)| *reset).filter(|at| !fallback && *at > now);
         for (act, seat, family, why) in steps {
             match act {
                 Act::Hold => whys.push(format!("{seat} held: {why}")),
@@ -580,7 +601,13 @@ impl Watch {
                 Act::Adopt => {
                     rested.insert(seat, entry(&family, now));
                 }
-                Act::Rest => match rest::mark(global, &seat, &text(&family, &why), BY, ROLE, None, now) {
+                Act::Date => match rest::mark(global, &seat, &text(&family, &why), BY, ROLE, until(&family), now) {
+                    Err(e) => whys.push(format!("{seat}'s park not dated: {e}")),
+                    Ok(rec) => {
+                        rested.insert(seat, entry(&family, rec.at));
+                    }
+                },
+                Act::Rest => match rest::mark(global, &seat, &text(&family, &why), BY, ROLE, until(&family), now) {
                     Err(e) => whys.push(format!("{seat} not parked: {e}")),
                     Ok(rec) => {
                         rested.insert(seat.clone(), entry(&family, rec.at));
@@ -596,19 +623,27 @@ impl Watch {
                 Act::End => match rest::end(global, &seat, BY, ROLE, Some(&text(&family, &why)), now) {
                     Err(e) => whys.push(format!("{seat}'s park not ended: {e}")),
                     Ok(_) => {
-                        if matches!(gates.get(&seat), Some(Gate::Open)) {
-                            rested.insert(seat.clone(), json!({"park": FALLBACK, "at": now, "woke": now}));
+                        let done = self.seams.let_go(&self.duty, &seat, now, whys);
+                        rested.remove(&seat);
+                        if done.unread() {
+                            let mut pending = entry(&family, now);
+                            pending["wake"] = json!(true);
+                            rested.insert(seat.clone(), pending);
                         } else {
-                            rested.remove(&seat);
+                            rested.extend(woken(gates, &seat, now));
                         }
-                        out.push(event(&seat, &family, "end", &why));
-                        relaunch(&seat, whys);
+                        let mut ev = event(&seat, &family, "end", &why);
+                        ev.2["found"] = json!(done.found());
+                        out.push(ev);
                     }
                 },
                 Act::Wake => {
                     rested.insert(seat.clone(), json!({"park": FALLBACK, "at": now, "woke": now}));
                     out.push(event(&seat, &family, "wake", &why));
-                    relaunch(&seat, whys);
+                    // Named to be started once its key opens, and proven stopped by the plan.
+                    if let (Some(rc), line) = self.seams.relaunch(&seat, &[]) {
+                        whys.extend((rc != 0).then(|| format!("{seat} woken by no relaunch: {line}")));
+                    }
                 }
             }
         }
@@ -641,12 +676,15 @@ impl Pass for Watch {
                 return Vec::new();
             }
         };
+        // A seat whose process did not read when its park ended is out of the plan: a pool or a key that holds it now parks it
+        // as any seat, and only one that no step took up is asked again below.
+        let waiting = Seams::unread(&mut rested);
         let global = self.duty.fleet_global().to_path_buf();
         let current = |seat: &str| crate::wake::read::rest_record(&global, seat);
         let pf_map = provider_family_map(&s);
         let spends = |seat: &SeatRow, family: &str| seat.family.as_deref().is_some_and(|f| resolve_family(&pf_map, f) == resolve_family(&pf_map, family));
-        let pages: Vec<_> = states.iter().filter(|(_, (state, _))| state == "UNREAD")
-            .map(|(family, (_, why))| (family.clone(), why.clone())).collect();
+        let pages: Vec<_> = states.iter().filter(|(_, (state, _, _))| state == "UNREAD")
+            .map(|(family, (_, why, _))| (family.clone(), why.clone())).collect();
         let (mut out, mut whys) = (Vec::new(), Vec::new());
         let paged: BTreeSet<String> = pages.iter().map(|p| p.0.clone()).collect();
         for (family, why) in &pages {
@@ -657,8 +695,8 @@ impl Pass for Watch {
         }
         unread.retain(|f, _| paged.contains(f));
         let gates = match &self.gates {
-            None => rested.iter().filter(|(_, e)| park_of(e) == FALLBACK)
-                .map(|(name, _)| (name.clone(), Gate::Unread("fallback reader unbound".into()))).collect(),
+            None => rested.iter().chain(waiting.iter().filter(|(name, _)| seats.iter().any(|s| s.name == *name)).map(|(name, e)| (name, e)))
+                .filter(|(_, e)| park_of(e) == FALLBACK).map(|(name, _)| (name.clone(), Gate::Unread("fallback reader unbound".into()))).collect(),
             Some(read) => {
                 let names: Vec<_> = seats.iter().map(|s| s.name.clone()).collect();
                 read(&names, now).unwrap_or_else(|e| {
@@ -674,8 +712,19 @@ impl Pass for Watch {
             Err(e) => Reader::Unknown(e),
         };
         let (reserve, fallback) = plan(&states, &gates, &seats, &rested, &current, now, &spends, &wake, &stopped);
-        self.apply(reserve, RESERVE, &gates, &mut rested, &global, now, &mut out, &mut whys);
-        self.apply(fallback, FALLBACK, &gates, &mut rested, &global, now, &mut out, &mut whys);
+        // A pool or a key that holds the seat now, or a rest record that does not read: no second look starts it.
+        let stays: BTreeSet<String> = reserve.iter().chain(&fallback).filter(|s| matches!(s.0, Act::Rest | Act::Hold)).map(|s| s.1.clone()).collect();
+        self.apply(reserve, RESERVE, &states, &gates, &mut rested, &global, now, &mut out, &mut whys);
+        self.apply(fallback, FALLBACK, &states, &gates, &mut rested, &global, now, &mut out, &mut whys);
+        // A key that does not read starts nothing: its seat waits as it is. A pool's meter that does not read keeps no seat
+        // down whose park has ended.
+        let (held, ask): (Vec<_>, Vec<_>) = waiting.into_iter().filter(|(seat, _)| !rested.contains_key(seat))
+            .partition(|(seat, _)| stays.contains(seat) || matches!(gates.get(seat), Some(Gate::Unread(_))));
+        whys.extend(held.iter().map(|(seat, _)| format!("{seat} not started: its pool or its key holds it, or does not read")));
+        for seat in self.seams.look_again(&self.duty, ask, &mut rested, now, &mut whys) {
+            if !rested.contains_key(&seat) { rested.extend(woken(&gates, &seat, now)); }
+        }
+        rested.extend(held);
         if let Err(e) = keep_record(&self.path(), &json!({"v": 1, "seats": rested, "unread": unread})) {
             whys.push(format!("record not written ({e})"));
         }
@@ -718,15 +767,6 @@ pub fn mount_of(watch: Watch, setting: Setting, state: Arc<Mutex<ReserveParkStat
 mod tests {
     use super::*;
     use std::io::Write as _;
-
-    #[cfg(target_os = "linux")]
-    fn thread_rchar() -> u64 {
-        std::fs::read_to_string("/proc/thread-self/io")
-            .unwrap()
-            .lines()
-            .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
-            .unwrap()
-    }
 
     fn test_setting(extra: Vec<(&'static str, Value)>) -> Setting {
         let mut map = BTreeMap::new();
@@ -775,7 +815,7 @@ mod tests {
 
         // 10 steady-state reads (unchanged + incremental appends transitioning ROOM -> RESERVED -> ROOM).
         #[cfg(target_os = "linux")]
-        let b0 = thread_rchar();
+        let b0 = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar");
 
         for step in 0..10usize {
             if step == 3 {
@@ -794,7 +834,7 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            let delta = thread_rchar().saturating_sub(b0);
+            let delta = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar").saturating_sub(b0);
             eprintln!(
                 "AB_RESERVE_PARK: ledger_bytes={ledger_bytes} 10_reads_rchar={delta} B (baseline ~{} B)",
                 ledger_bytes * 10
@@ -806,11 +846,7 @@ mod tests {
         }
 
         // Heap census reports the bounded follower cache.
-        let hc = crate::heap_census();
-        let entry = hc
-            .iter()
-            .find(|r| r.owner == "seats.reservepark.modes_ledger")
-            .expect("heap_census must report seats.reservepark.modes_ledger");
+        let entry = crate::census_row::of("seats.reservepark.modes_ledger", crate::heap_census);
         assert!(entry.entries >= 1 && entry.bound == Some(MODES_CACHE_MAX_PATHS));
 
         // Truncation/rewrite must reset and reflect the new content.
@@ -847,11 +883,11 @@ mod tests {
             ("capacity.hard_reserve", json!(["zai=15"])),
             ("capacity.hard_reserve_page", json!(page_target)),
         ]);
-        let seams = Seams { setting, relaunch: None, tell, rows: None };
+        let seams = Seams { setting, relaunch: None, tell, rows: None, lands: None };
         let readings = Box::new(|| {
             Ok(BTreeMap::from([(
                 "zai".to_owned(),
-                ("UNREAD".to_owned(), "no capacity-modes row names it".to_owned()),
+                ("UNREAD".to_owned(), "no capacity-modes row names it".to_owned(), None),
             )]))
         });
         Watch {
@@ -969,7 +1005,7 @@ mod tests {
         let after_readings = calls.load(Ordering::Relaxed);
         assert!(after_readings <= 4, "readings must not re-fold settings per entry: {after_readings}");
 
-        let seams = Seams { setting: Arc::clone(&setting), relaunch: None, tell: None, rows: None };
+        let seams = Seams { setting: Arc::clone(&setting), relaunch: None, tell: None, rows: None, lands: None };
         let g = base.join("g");
         let s_read = Arc::clone(&setting);
         let mut watch = Watch {

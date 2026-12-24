@@ -6,31 +6,6 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Default 21 in-place console write routes (`fleetd/defaults.d/console.json` `console.write_routes`).
-pub const DEFAULT_WRITE_ROUTES: &[&str] = &[
-    "/api/owner/chat",
-    "/api/owner/chat/open",
-    "/api/owner/chat/read",
-    "/api/owner/dm",
-    "/api/owner/meld/open",
-    "/api/owner/react",
-    "/api/owner/reply",
-    "/api/owner/models",
-    "/api/owner/toggle",
-    "/api/owner/actuators",
-    "/api/owner/voice/tts",
-    "/api/owner/voice/stt",
-    "/api/owner/voice/eot",
-    "/api/decisions/verdict",
-    "/api/decisions/comment",
-    "/api/decisions/deliver",
-    "/api/decisions/file",
-    "/api/decisions/revise",
-    "/api/decisions/withdraw",
-    "/api/decisions/dismiss",
-    "/api/owner/experts",
-];
-
 /// Default chat reactions (`fleetd/defaults.d/console.json` `console.chat_reacts`).
 pub const DEFAULT_CHAT_REACTS: &[&str] = &["👍", "🎉", "🔥", "❤️", "👀"];
 
@@ -110,11 +85,11 @@ impl Default for PageBudgets {
         Self {
             bytes: btree(&[
                 ("*", 65_536), ("chat", 114_688), ("seats", 81_920), ("utilization", 131_072), ("features", 131_072),
-                ("whispers", 524_288), ("sensors", 98_304), ("roster", 262_144),
+                ("whispers", 524_288), ("sensors", 98_304), ("roster", 262_144), ("nodes", 393_216),
             ]),
             script_bytes: btree(&[
-                ("*", 3_072), ("home", 12_288), ("chat", 16_384), ("on-you", 8_192), ("models", 9_216),
-                ("sensors", 4_608), ("signing", 4_096), ("experts", 6_144), ("actuators", 6_144),
+                ("*", 4_096), ("home", 12_288), ("chat", 16_384), ("on-you", 8_192), ("models", 9_216),
+                ("sensors", 4_608), ("signing", 4_096), ("nodes", 6_144), ("experts", 6_144), ("actuators", 6_144),
             ]),
             linked: btree(&[("*", 0)]),
             requests: btree(&[("*", 1), ("signing", 2)]),
@@ -159,9 +134,11 @@ settings_struct! {
         tls_port: u16 = 7443,
         window_ttl_s: u64 = 43_200,
         window_request_s: u64 = 120,
-        write_routes: BTreeSet<String> = owned(DEFAULT_WRITE_ROUTES),
+        write_routes: BTreeSet<String> = crate::registry::default_write_routes().clone(),
         chat_reacts: Vec<String> = owned(DEFAULT_CHAT_REACTS),
         notice: String = String::new(),
+        /// The theme of a browser nobody chose one in: a name in assets/console_themes.css, or cream.
+        theme: String = "cream".into(),
         timezone: String = String::new(),
         user_mode: String = "vibecoder".into(),
         max_connections: usize = 32,
@@ -180,6 +157,7 @@ settings_struct! {
         timings_window: usize = 256,
         page_start_grace_s: f64 = 60.0,
         page_window_s: f64 = 1_800.0,
+        page_opens_days: u64 = 30,
         gauge_refresh_after_s: f64 = 600.0,
         max_memo_entries: usize = 2048,
         memo_max_bytes: usize = 134_217_728,
@@ -194,6 +172,7 @@ settings_struct! {
         default_chat_room: String = "fleet-main".into(),
         chat_rooms_shown: usize = 30,
         chat_rows_shown: usize = 40,
+        chat_exchanges: usize = 5,
         chat_presence_s: u64 = 900,
         chat_quiet_days: f64 = 1.0,
         chat_unread_cap: usize = 200,
@@ -227,6 +206,7 @@ settings_struct! {
         events_tail_bytes: usize = 262_144,
         plan_ttl_s: f64 = 60.0,
         settings_rows_shown: usize = 100,
+        whispers_turns_shown: usize = 40,
         whispers_window_h: u64 = 24,
         map_ttl_s: f64 = 60.0,
         map_search_s: f64 = 5.0,
@@ -239,12 +219,15 @@ settings_struct! {
         /// `console.owner_ask_label`: the label that marks a task row as one of the owner's asks, read from the records.
         /// The code holds no owner's name: this installation sets it to its own label in its config.
         owner_ask_label: String = "owner-ask".into(),
+        work_default: String = "probe".into(),
         /// `console.owner_wait_phrases`: the words in a task row's next step, note or last clock move that say the owner must act
         /// (`{owner}` is his name). A row that says one reads "waiting on you" on /on-you and sorts first.
         owner_wait_phrases: Vec<String> = owned(fleetd_infra::owner_wait::DEFAULT_PHRASES),
         /// `clock.zone`: the owner's clock, an IANA zone name (zoneinfo). Owner-facing times render in it, so the owner
         /// never does UTC math. The same key the morning report, the burn reset clock and the intent log read.
         clock_zone: String = "America/Los_Angeles".into(),
+        /// `console.not_now_hour`: the hour of his morning at which a card he put off waits for him again.
+        not_now_hour: usize = 9,
         max_log_read_bytes: usize = 262_144,
         max_log_rows: usize = 200,
         max_directory_records: usize = 500,
@@ -303,6 +286,11 @@ fn ov_f64_max(map: &Map<String, Value>, key: &str, max: f64, dst: &mut f64) {
         *dst = v;
     }
 }
+
+/// How long an approved hub window may write, in seconds; 0: until he signs out.
+pub(crate) const WINDOW_TTL: &str = "console.window_ttl_s";
+/// The lengths his Settings page offers.
+pub(crate) const WINDOW_LENGTHS: [u64; 3] = [43_200, 604_800, 0];
 
 fn ov_u64_between(map: &Map<String, Value>, key: &str, min: u64, max: u64, dst: &mut u64) {
     if let Some(v) = map.get(key).and_then(Value::as_u64).filter(|n| (min..=max).contains(n)) {
@@ -445,7 +433,7 @@ impl ConsoleSettings {
             "plan" | "big-asks" => self.plan_ttl_s,
             "map" => self.map_ttl_s,
             "loop" | "trace" => self.loop_ttl_s,
-            "whispers" | "sensors" | "progress" | "activity" | "pulse" | "fire" | "experts" => self.refresh_s as f64,
+            "whispers" | "sensors" | "progress" | "activity" | "pulse" | "fire" | "experts" | "rainbow-compact" => self.refresh_s as f64,
             k if k == crate::console_board::ALIAS_PAGE.key => self.refresh_s as f64,
             _ => 0.0,
         }
@@ -506,11 +494,13 @@ impl ConsoleSettings {
         ov_f64_max(map, "console.page_start_grace_s", 3_600.0, &mut self.page_start_grace_s);
 
         // The catalog keys the struct already holds. A value outside the catalog's bounds keeps the default.
+        ov_u64_between(map, "console.page_opens_days", 0, 366, &mut self.page_opens_days);
         ov_u64_between(map, "console.chat_presence_s", 30, 86_400, &mut self.chat_presence_s);
         ov_f64_between(map, "console.chat_quiet_days", 0.0, 365.0, &mut self.chat_quiet_days);
         ov_words(map, "console.chat_reacts", &mut self.chat_reacts);
         ov_usize_between(map, "console.chat_rooms_shown", 1, 10_000, &mut self.chat_rooms_shown);
         ov_usize_between(map, "console.chat_rows_shown", 1, 1_000, &mut self.chat_rows_shown);
+        ov_usize_between(map, "console.chat_exchanges", 0, 8, &mut self.chat_exchanges);
         ov_f64_between(map, "console.chat_ttl_s", 0.0, 3_600.0, &mut self.chat_ttl_s);
         ov_usize_between(map, "console.chat_unread_cap", 1, 100_000, &mut self.chat_unread_cap);
         ov_usize_between(map, "console.column_id_ch", 4, 80, &mut self.column_id_ch);
@@ -532,14 +522,17 @@ impl ConsoleSettings {
         ov_f64_between(map, "console.models_ttl_s", 0.0, 3_600.0, &mut self.models_ttl_s);
         ov_text(map, "console.morning_trend_file", &mut self.morning_trend_file);
         ov_text(map, "console.notice", &mut self.notice);
+        ov_text(map, "console.theme", &mut self.theme);
         if let Some(v) = nonempty_str(map, "console.timezone").or_else(|| nonempty_str(map, "fabd_node.reboot_window_tz")) {
             self.timezone = v.to_owned();
         }
         ov_text(map, "console.owner_ask_label", &mut self.owner_ask_label);
         ov_words(map, "console.owner_wait_phrases", &mut self.owner_wait_phrases);
+        if let Some(v) = nonempty_str(map, "tasks.work_default") { self.work_default = v.to_owned(); }
         // `clock.zone` is the owner's clock for every owner-facing time (the morning report, the burn clock, the intent
         // log all read it). The console reads the same key so its times are in the owner's zone, not UTC.
         if let Some(v) = nonempty_str(map, "clock.zone") { self.clock_zone = v.to_owned(); }
+        ov_usize_min(map, "console.not_now_hour", 0, &mut self.not_now_hour);
         ov_ranks_usize(map, "console.page_budget_bytes", &mut self.budgets.bytes);
         ov_ranks_f64(map, "console.page_budget_cold_ms", &mut self.budgets.cold_ms);
         ov_ranks_usize(map, "console.page_budget_linked", &mut self.budgets.linked);
@@ -562,8 +555,10 @@ impl ConsoleSettings {
         ov_f64_between(map, "console.signing_seats_ttl_s", 0.0, 3_600.0, &mut self.signing_seats_ttl_s);
         ov_f64_between(map, "console.signing_ttl_s", 0.0, 3_600.0, &mut self.signing_ttl_s);
         ov_usize_between(map, "console.slice_turns_shown", 1, 500, &mut self.slice_turns_shown);
+        ov_usize_between(map, "console.whispers_turns_shown", 1, 1_000, &mut self.whispers_turns_shown);
         ov_usize_between(map, "console.table_stack_px", 320, 2_000, &mut self.table_stack_px);
-        ov_u64_between(map, "console.window_ttl_s", 1, 86_400, &mut self.window_ttl_s);
+        // 0 is "until I sign out"; a value out of range or of another kind leaves what stood.
+        ov_u64_between(map, WINDOW_TTL, 0, 2_592_000, &mut self.window_ttl_s);
         ov_u64_between(map, "console.window_request_s", 1, 600, &mut self.window_request_s);
         ov_usize_between(map, "console.tray_max", 1, 64, &mut self.tray_max);
         ov_u64_between(map, "console.utilization_ttl_s", 1, 3_600, &mut self.utilization_ttl_s);
@@ -757,5 +752,10 @@ impl OwnerDoorSettings {
         }
         ov_u64_between(map, "owner_web.device_ttl_s", 30, 7_776_000, &mut self.device_ttl_s);
         ov_usize_min(map, "owner_web.max_sessions", 1, &mut self.max_sessions);
+        ov_u64_between(map, "owner_web.exchange_ttl_s", 10, 3_600, &mut self.exchange_ttl_s);
+        ov_u64_between(map, "owner_web.handoff_ttl_s", 30, 86_400, &mut self.handoff_ttl_s);
+        ov_usize_between(map, "owner_web.max_body_bytes", 1_024, 1_048_576, &mut self.max_body_bytes);
+        ov_u64_between(map, "owner_web.read_timeout_s", 1, 600, &mut self.read_timeout_s);
+        ov_usize_between(map, "owner_web.config_backups_shown", 1, 200, &mut self.config_backups_shown);
     }
 }

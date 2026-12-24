@@ -24,13 +24,9 @@ pub fn homed_projects(pools: Option<&Value>) -> Vec<String> {
         .filter(|p| !p.is_empty()).collect()
 }
 
-/// The accounts `capacity.homed_pools` homes to a project (`POOL=FAMILY:ACCOUNT[+ACCOUNT]:project=NAME`), lowercased.
-pub fn homed_accounts(pools: Option<&Value>) -> Vec<String> {
-    words(pools).iter().filter_map(|w| w.split_once('=')).filter_map(|(_, spec)| {
-        let mut parts = spec.split(':').skip(1);
-        let accounts = parts.next()?;
-        parts.any(|p| p.trim().starts_with("project=")).then(|| accounts.to_owned())
-    }).flat_map(|a| a.split('+').map(|x| x.trim().to_lowercase()).collect::<Vec<_>>()).filter(|a| !a.is_empty()).collect()
+pub fn measured_key(name: &str) -> String {
+    let canon = name.split('#').next().unwrap_or_default().trim().to_lowercase();
+    format!("m-{}", &fleetd_infra::crypto::sha256_hex(canon.as_bytes())[..16])
 }
 
 /// Each account `capacity.homed_pools` homes to a project (`POOL=FAMILY:ACCOUNT[+ACCOUNT]:project=NAME`), as
@@ -108,6 +104,70 @@ pub const HOMED_FIELD: &str = "rehomed_by";
 /// The mark a rehome onto `home` writes ([`HOMED_FIELD`]).
 pub fn homed_mark(home: &str, at: f64, by: &str) -> Value {
     json!({"home": home, "at": at, "by": by})
+}
+
+/// WHERE THE SEAT REALLY RAN: the seat record field `{home, account, process, at}` written once a process of the seat is proven
+/// alive on `home`, the account as its [`measured_key`] (null: not known). A start that was only let through, and then failed,
+/// leaves none. A restore goes by it ([`ran_on`]). TWO WRITERS, one order: what a start confirmed ([`Started`], marked
+/// `confirmed`) wins for its process whichever writes first; a live-set pass ([`note_ran`]) infers home and account only for a
+/// process no start confirmed (one fleet handed to a shell, or a restored pane).
+pub const RAN_FIELD: &str = "ran_on";
+
+fn native_claude(record: &Map<String, Value>) -> bool {
+    matches!(record.get("harness").and_then(Value::as_str), None | Some("claude" | crate::recipe::CLAUDE_NATIVE))
+}
+
+/// Stamp [`RAN_FIELD`] on a native Claude seat's `record` from a live look: its process `identity` (`proc:STARTTIME`) `pid` runs on
+/// `home`. -> whether it wrote: once a process, and again when the seat was rehomed since and that process still runs there. Of a
+/// process a start confirmed only that time moves, never the home or the account.
+pub fn note_ran(record: &mut Map<String, Value>, home: &str, pid: i32, identity: &str, at: f64) -> bool {
+    if home.trim().is_empty() || !native_claude(record) { return false; }
+    let process = format!("{pid} {identity}");
+    let rehomed = rehomed_at(record);
+    if let Some(ran) = record.get_mut(RAN_FIELD).filter(|ran| ran.get("process").and_then(Value::as_str) == Some(process.as_str())) {
+        let here = ran.get("home").and_then(Value::as_str) == Some(home);
+        if here && ran.get("at").and_then(Value::as_f64) >= rehomed { return false; }
+        if ran.get("confirmed") == Some(&Value::Bool(true)) {
+            if here { ran["at"] = json!(at); }
+            return here;
+        }
+    }
+    let Some(account) = account_of(Path::new(home)) else { return false };
+    record.insert(RAN_FIELD.into(), json!({"home": home, "account": measured_key(&account), "process": process, "at": at}));
+    true
+}
+
+/// The home a start runs on and its account's [`measured_key`] (None: it did not read), read as the pane opens. A rehome or a
+/// sign-in while the start finishes changes the record and the home, never what this process was started on.
+pub struct Started { home: String, account: Option<String> }
+
+impl Started {
+    pub fn on(record: &Map<String, Value>) -> Option<Started> {
+        let home = record.get("config_home").and_then(Value::as_str).filter(|h| !h.trim().is_empty())?;
+        Some(Started { home: home.to_owned(), account: account_of(Path::new(home)).as_deref().map(measured_key) })
+    }
+
+    /// Stamp the process this start proved, over whatever a live look inferred for it meanwhile. An account that did not read is
+    /// written as not known, never filled from a later look.
+    pub fn note(&self, record: &mut Map<String, Value>, pid: i32, identity: &str, at: f64) {
+        if !native_claude(record) { return; }
+        record.insert(RAN_FIELD.into(), json!({"home": self.home, "account": self.account, "process": format!("{pid} {identity}"), "at": at, "confirmed": true}));
+    }
+}
+
+fn rehomed_at(record: &Map<String, Value>) -> Option<f64> { record.get(HOMED_FIELD).and_then(|mark| mark.get("at")).and_then(Value::as_f64) }
+
+/// What the seat's last run says of `home` and `account` (a [`measured_key`]): it ran there on that account, on another, or on one that
+/// did not read as it started. None when it last ran elsewhere, never, or before its last rehome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ran { Here, OtherAccount, AccountNotKnown }
+
+pub fn ran_on(record: &Map<String, Value>, home: &Path, account: &str) -> Option<Ran> {
+    let ran = record.get(RAN_FIELD)?;
+    if !ran.get("home").and_then(Value::as_str).is_some_and(|on| same_dir(Path::new(on), home)) { return None; }
+    if ran.get("account").and_then(Value::as_str).is_some_and(|on| on != account) { return Some(Ran::OtherAccount); }
+    ran.get("at").and_then(Value::as_f64).filter(|at| rehomed_at(record).is_none_or(|moved| *at > moved))?;
+    Some(if ran.get("account").is_some_and(Value::is_string) { Ran::Here } else { Ran::AccountNotKnown })
 }
 
 /// Why the owner door put `record` on `home` and it still starts there, or None: its [`HOMED_FIELD`] names `home` and

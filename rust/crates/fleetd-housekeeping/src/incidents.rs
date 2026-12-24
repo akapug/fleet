@@ -13,11 +13,11 @@ use serde_json::{json, Value};
 use crate::incidents_dark::{dark_covers, dark_file_path, dark_live, DarkRecord};
 pub use crate::incidents_probes::{
     evaluate_paused_past_due, evaluate_timer_failed, extract_board_findings, load_pause_registry,
-    parse_board_owners, probe_agent_link, probe_baseload_switch_log, BOARD_OWNERS_SETTING,
+    probe_agent_link, probe_baseload_switch_log, board_reading_oks, BOARD_OWNERS_SETTING,
     probe_dead_lead, probe_front_socket_hello, probe_hog_tool_child, probe_hook_homes_drift,
-    probe_hub_power_on_ac, probe_kernel_oom, probe_land_flow, probe_login_expiry,
+    probe_hub_power_on_ac, probe_kernel_oom, probe_login_expiry,
     probe_quota_underburn, read_host_pressure, repair_agent_link, restart_residents_systemd,
-    scan_hog_tool_children, BoardFinding, LandFlowBars, PauseRegistryLoad,
+    scan_hog_tool_children, BoardFinding, PauseRegistryLoad,
 };
 use crate::settings::Settings;
 use crate::{atomic_write_bytes, CommandOutput};
@@ -95,7 +95,7 @@ pub struct IncidentSpec {
     pub every_s: Option<f64>,
 }
 
-/// The 21 live incident specifications (5 bounded auto-repairs + 16 probe+row/page sensors).
+/// The 23 live incident specifications (5 bounded auto-repairs + 18 probe+row/page sensors).
 pub const ENTRIES: &[IncidentSpec] = &[
     // --- 5 bounded auto-repairs ---
     IncidentSpec {
@@ -148,7 +148,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         self_probe: true,
         every_s: None,
     },
-    // --- 16 probe + bounded latched row/page sensors ---
+    // --- 17 probe + bounded latched row/page sensors ---
     IncidentSpec {
         id: "resident-vitals",
         summary: "resident memory growth and hook latency baseline (stack_pass)",
@@ -160,14 +160,24 @@ pub const ENTRIES: &[IncidentSpec] = &[
         every_s: None,
     },
     IncidentSpec {
-        id: "trunk-keeper-overdue",
-        summary: "trunk keeper verdict freshness",
+        id: "land-still",
+        summary: "every part of every landing system goes round (its log)",
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::FabLead,
-        units: &["fab-ci-trunk.timer", "fab-ci-trunk.service"],
+        units: &[],
         self_probe: false,
-        every_s: None,
+        every_s: Some(60.0),
+    },
+    IncidentSpec {
+        id: "main-red",
+        summary: "no test stays red on main (the log of the landing)",
+        repair_tier: None,
+        fallback_tier: None,
+        owner: AlertOwner::FabLead,
+        units: &[],
+        self_probe: false,
+        every_s: Some(60.0),
     },
     IncidentSpec {
         id: "early-units",
@@ -261,7 +271,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
     },
     IncidentSpec {
         id: "service-restart-loop",
-        summary: "user services free of auto-restart and NRestarts spikes",
+        summary: "user services free of restart loops",
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::OwnerAndFleetLead,
@@ -300,12 +310,22 @@ pub const ENTRIES: &[IncidentSpec] = &[
         every_s: None,
     },
     IncidentSpec {
-        id: "land-flow-speed",
-        summary: "land queue stall, landed-per-hour and red-train-gate bars over scripts/land-flow's JSON",
+        id: "start-history-silent",
+        summary: "builders who start are told what earlier helpers did on the same work (cv)",
         repair_tier: None,
         fallback_tier: None,
-        owner: AlertOwner::FabLead,
-        units: &["fleet-land-flow.timer"],
+        owner: AlertOwner::FleetLead,
+        units: &[],
+        self_probe: false,
+        every_s: Some(900.0),
+    },
+    IncidentSpec {
+        id: "edit-clippy-blind",
+        summary: "the Clippy check after an edit gives verdicts on the edited crate",
+        repair_tier: None,
+        fallback_tier: None,
+        owner: AlertOwner::FleetLead,
+        units: &[],
         self_probe: false,
         every_s: None,
     },
@@ -424,6 +444,8 @@ pub struct LeadSample {
     pub trailing_failed_deliveries: usize,
     pub newest_api_error: bool,
     pub context_pct: Option<f64>,
+    /// Why a running lead's transcript or context did not read: that lead is UNKNOWN, never healthy.
+    pub unread: Option<String>,
     pub rewind_path: Option<PathBuf>,
 }
 
@@ -457,7 +479,6 @@ pub struct IncidentSeams {
     pub pressure: Option<PressureFn>,
     pub socket_hello: Option<BoolFn>,
     pub handing_over: Option<BoolFn>,
-    pub flip_in_progress: Option<BoolFn>,
     pub flip_hold: Option<FlipHoldFn>,
     pub unit_uptime_s: Option<UnitUptimeFn>,
     pub alert: Option<AlertFn>,
@@ -474,7 +495,8 @@ pub struct IncidentSeams {
     pub tailnet_rebind: Option<Arc<dyn Fn() -> Result<String, String> + Send + Sync>>,
     pub restart_residents: Option<Arc<dyn Fn() -> Result<String, String> + Send + Sync>>,
     pub sync_hook_homes: Option<Arc<dyn Fn() -> Result<String, String> + Send + Sync>>,
-    pub keeper_overdue: Option<Arc<dyn Fn(f64) -> ProbeReading + Send + Sync>>,
+    /// What the watch over the landing systems holds: `land-still`, then `main-red`.
+    pub landing: Option<Arc<dyn Fn(f64) -> [ProbeReading; 2] + Send + Sync>>,
     pub quota_rooms: Option<QuotaRoomsFn>,
     pub lead_samples: Option<LeadSamplesFn>,
     pub vitals_reading: Option<VitalsReadingFn>,
@@ -526,6 +548,10 @@ struct EpisodeStore {
     episodes: BTreeMap<String, EpisodeState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     board_findings: BTreeMap<String, BoardFindingState>,
+    /// When each gate reading's standing explicit ok began, by `gate:<n>:reading:<label>`. A reading that is not ok ends
+    /// it; one that says neither (UNKNOWN) neither starts nor ends it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    board_ok_since: BTreeMap<String, f64>,
 }
 
 impl EpisodeState {
@@ -569,7 +595,7 @@ pub struct IncidentEngine {
     reprobe_due: BTreeMap<String, f64>,
     flip_reprobe_due: BTreeMap<String, f64>,
     oom_prev: BTreeMap<String, u64>,
-    restarts_prev: BTreeMap<String, u64>,
+    restart_history: crate::incidents_probes::RestartHistory,
     signing_cursors: BTreeMap<String, fleetd_chat::store::RoomVerifyCursor>,
 }
 
@@ -627,7 +653,7 @@ impl IncidentEngine {
             started_at,
             pass_count: 0,
             seams,
-            store: EpisodeStore { v: 1, episodes: BTreeMap::new(), board_findings: BTreeMap::new() },
+            store: EpisodeStore { v: 1, ..Default::default() },
             episodes_loaded_file: None,
             episodes_corrupt: None,
             last_status: BTreeMap::new(),
@@ -638,7 +664,7 @@ impl IncidentEngine {
             reprobe_due: BTreeMap::new(),
             flip_reprobe_due: BTreeMap::new(),
             oom_prev: BTreeMap::new(),
-            restarts_prev: BTreeMap::new(),
+            restart_history: BTreeMap::new(),
             signing_cursors: BTreeMap::new(),
         };
         engine.load_episodes("incident-episodes.json");
@@ -686,11 +712,7 @@ impl IncidentEngine {
                 }
             },
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                self.store = EpisodeStore {
-                    v: 1,
-                    episodes: BTreeMap::new(),
-                    board_findings: BTreeMap::new(),
-                };
+                self.store = EpisodeStore { v: 1, ..Default::default() };
                 self.episodes_corrupt = None;
             }
             Err(e) => {
@@ -702,6 +724,7 @@ impl IncidentEngine {
         }
     }
 
+    // writes: fleet's own
     fn save_episodes(&self, file_name: &str, max_bytes: usize) -> Result<(), String> {
         if let Some(err) = &self.episodes_corrupt {
             return Err(err.clone());
@@ -714,6 +737,7 @@ impl IncidentEngine {
         atomic_write_bytes(&path, &bytes).map_err(|e| e.to_string())
     }
 
+    // writes: fleet's own
     fn append_audit_row(&self, row: &Value) -> Result<(), String> {
         let path = self.audit_log_path();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -725,9 +749,9 @@ impl IncidentEngine {
             true,
         )
         .map_err(|e| format!("open {}: {e}", path.display()))?;
-        let line = serde_json::to_string(row).map_err(|e| e.to_string())?;
+        let mut line = serde_json::to_string(row).map_err(|e| e.to_string())?;
+        line.push('\n');
         f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-        f.write_all(b"\n").map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())
     }
 
@@ -992,29 +1016,24 @@ impl IncidentEngine {
                 let live_units = pass_units.user_units().as_ref().ok();
                 let limits = crate::incidents_probes::TimerCensusLimits::from_settings(settings);
                 crate::incidents_probes::probe_service_restart_loop(
-                    &mut self.restarts_prev,
-                    3,
+                    &mut self.restart_history,
+                    crate::incidents_probes::RestartRule::from_settings(settings),
+                    now,
                     limits,
                     live_units,
                 )
             }
             "kernel-oom" => {
-                let slices = settings.words("incidents.vitals.slices");
-                let names: Vec<String> = if slices.is_empty() {
-                    vec!["fleet.slice".into(), "agents.slice".into()]
-                } else {
-                    slices
+                let rendered = match crate::incidents_probes::user_unit_dir() {
+                    Some(dir) => crate::incidents_probes::fleet_unit_slices(&dir).map_err(|e| format!("{}: {e}", dir.display())),
+                    None => Err("no home to find the user unit dir under".into()),
                 };
-                let pairs: Vec<(String, u64)> = names
-                    .iter()
-                    .filter_map(|s| crate::incidents_probes::read_slice_oom_kills(s).map(|n| (s.clone(), n)))
-                    .collect();
-                let refs: Vec<(&str, u64)> = pairs.iter().map(|(s, n)| (s.as_str(), *n)).collect();
-                if refs.is_empty() {
-                    ProbeReading::unknown("not read: cgroup memory.events unavailable on this host")
-                } else {
-                    probe_kernel_oom(&refs, &mut self.oom_prev)
-                }
+                crate::incidents_probes::probe_slice_oom(
+                    &settings.words("incidents.vitals.slices"),
+                    rendered,
+                    &crate::incidents_probes::read_slice_oom_kills,
+                    &mut self.oom_prev,
+                )
             }
             "dead-lead" => {
                 let failed_bar = settings.int("incidents.dead_lead_failed_deliveries").max(1) as usize;
@@ -1027,9 +1046,12 @@ impl IncidentEngine {
                     None => ProbeReading::unknown("not read: lead seat sampler not bound"),
                 }
             }
-            "trunk-keeper-overdue" => match &self.seams.keeper_overdue {
-                Some(f) => f(now),
-                None => ProbeReading::unknown("not read: trunk keeper source not bound"),
+            "land-still" | "main-red" => match &self.seams.landing {
+                Some(f) => {
+                    let [still, red] = f(now);
+                    if spec.id == "main-red" { red } else { still }
+                }
+                None => ProbeReading::unknown("not read: the watch over the landing systems is not bound"),
             },
             "resident-vitals" => match &self.seams.vitals_reading {
                 Some(f) => f(now),
@@ -1057,23 +1079,19 @@ impl IncidentEngine {
                 },
                 None => ProbeReading::unknown("not read: hog-tool-child scanner not bound"),
             },
-            "board-unowned-red" => self.probe_board_unowned_red(settings, now, timeout),
-            "land-flow-speed" => {
-                let raw = settings.text("incidents.land_flow.path");
-                let raw = if raw.trim().is_empty() {
-                    "~/.cache/pack-vitals/land-flow.json".to_string()
-                } else {
-                    raw
-                };
-                let path = crate::gc_retain::expand_user(raw.trim());
-                let bars = LandFlowBars {
-                    max_age_s: settings.int("incidents.land_flow.max_age_s").max(0) as f64,
-                    oldest_bar_min: settings.number("incidents.land_flow.oldest_bar_min"),
-                    landed_per_h_min: settings.number("incidents.land_flow.landed_per_h_min"),
-                    train_red_max: settings.number("incidents.land_flow.train_red_max"),
-                };
-                Self::probe_land_flow_file(&path, &bars, settings, now)
-            }
+            "board-unowned-red" => self.probe_board_unowned_red(settings, now),
+            "start-history-silent" => crate::incidents_probes::probe_start_history(
+                &self.global.join(".state/start-history.jsonl"),
+                settings.int("incidents.start_history.window_s").max(1) as f64,
+                usize::try_from(settings.int("incidents.start_history.min_starts")).unwrap_or(1).max(1),
+                now,
+            ),
+            "edit-clippy-blind" => crate::incidents_probes::probe_edit_clippy(
+                &self.global.join(".state/editcheck.json"),
+                settings.int("incidents.edit_clippy.window_s").max(1) as f64,
+                usize::try_from(settings.int("incidents.edit_clippy.min_runs")).unwrap_or(1).max(1),
+                now,
+            ),
             _ => ProbeReading::unknown("no probe bound"),
         }
     }
@@ -1081,14 +1099,6 @@ impl IncidentEngine {
     fn http_probe_max_bytes(settings: &Settings) -> u64 {
         let configured = u64::try_from(settings.int("incidents.document_max_bytes")).unwrap_or(0);
         configured.max(crate::incidents_probes::DEFAULT_HTTP_JSON_MAX_BYTES)
-    }
-
-    /// `land-flow-speed`: read the JSON `scripts/land-flow` writes (bounded, no-follow, stat-cached)
-    /// and grade it with [`probe_land_flow`]; the file's own `now` epoch is the freshness clock, its
-    /// mtime the fallback when the document carries none. Age is always recomputed against live `now`.
-    fn probe_land_flow_file(path: &Path, bars: &LandFlowBars, settings: &Settings, now: f64) -> ProbeReading {
-        let cap = u64::try_from(settings.int("incidents.document_max_bytes")).unwrap_or(0).max(1024);
-        crate::incidents_probes::probe_land_flow_file_cached(path, cap, bars, now)
     }
 
     fn probe_health_endpoint(addr: &str, timeout: std::time::Duration, settings: &Settings) -> ProbeReading {
@@ -1100,49 +1110,32 @@ impl IncidentEngine {
         }
     }
 
-    fn probe_board_unowned_red(
-        &mut self,
-        settings: &Settings,
-        now: f64,
-        timeout: std::time::Duration,
-    ) -> ProbeReading {
-        let doc = if let Some(f) = &self.seams.board_digest {
-            match f(now) {
-                Ok(v) => v,
-                Err(why) => return ProbeReading::unknown(format!("not read: {why}")),
-            }
-        } else if let Some(addr) = &self.seams.loopback_health_addr {
-            let max_bytes = Self::http_probe_max_bytes(settings);
-            match crate::incidents_probes::fetch_http_json(addr, "/progress?format=json", timeout, max_bytes) {
-                Ok(v) => v,
-                Err(crate::incidents_probes::HttpJsonError::NotFound(msg)) => {
-                    return ProbeReading::unknown(format!("not read: /progress disabled ({msg})"));
-                }
-                Err(crate::incidents_probes::HttpJsonError::Timeout(msg)) => {
-                    let mut r = ProbeReading::unknown(format!("not read: {msg}"));
-                    r.timed_out = true;
-                    return r;
-                }
-                Err(
-                    crate::incidents_probes::HttpJsonError::InvalidAddr(msg)
-                    | crate::incidents_probes::HttpJsonError::Failed(msg),
-                ) => {
-                    return ProbeReading::unknown(format!("not read: {msg}"));
-                }
-            }
-        } else {
+    fn probe_board_unowned_red(&mut self, settings: &Settings, now: f64) -> ProbeReading {
+        let Some(read) = &self.seams.board_digest else {
             return ProbeReading::unknown("not read: board digest source not bound");
+        };
+        let doc = match read(now) {
+            Ok(v) => v,
+            Err(why) => return ProbeReading::unknown(format!("not read: {why}")),
         };
 
         let seat_rest_cb = self.seams.seat_is_rested.as_ref();
         let is_rested = |seat: &str| seat_rest_cb.and_then(|cb| cb(seat, now));
-        let board_owners = parse_board_owners(&settings.words(BOARD_OWNERS_SETTING));
+        let board_owners = fleetd_infra::duties::parse(Some(&json!(settings.words(BOARD_OWNERS_SETTING))));
         let findings = extract_board_findings(&doc, &is_rested, &board_owners);
 
         let present: BTreeSet<String> = findings.iter().map(|f| f.id.clone()).collect();
         self.store.board_findings.retain(|k, _| present.contains(k));
+        for (reading, ok) in board_reading_oks(&doc) {
+            if !ok {
+                self.store.board_ok_since.remove(&reading);
+            } else if self.store.board_ok_since.len() < BOARD_FINDINGS_MAX {
+                self.store.board_ok_since.entry(reading).or_insert(now);
+            }
+        }
 
         let threshold_s = settings.int("incidents.board_unowned_red_after_s").max(0) as f64;
+        let owned_bar_s = settings.int("incidents.board_owned_red_after_s").max(0) as f64;
         let mut standing_desc: Vec<String> = Vec::new();
         let mut pending_count = 0usize;
         let mut owned_count = 0usize;
@@ -1168,15 +1161,16 @@ impl IncidentEngine {
                 && f.owner
                     .as_deref()
                     .is_some_and(|seat| !f.owner_rested && is_rested(seat) != Some(true));
-            if recorded_live_owner {
+            let age_s = (now - entry.first_seen_at).max(0.0);
+            // An owned line is its owner's to mend: past the owned bar with the line still red, the owner is told once.
+            if recorded_live_owner && (owned_bar_s <= 0.0 || age_s + 1e-6 < owned_bar_s) {
                 owned_count += 1;
                 entry.paged = false;
                 entry.paged_target = None;
                 continue;
             }
 
-            let age_s = (now - entry.first_seen_at).max(0.0);
-            if age_s + 1e-6 < threshold_s {
+            if !recorded_live_owner && age_s + 1e-6 < threshold_s {
                 pending_count += 1;
                 continue;
             }
@@ -1310,20 +1304,12 @@ impl IncidentEngine {
         }
     }
 
-    fn flip_is_active(&self) -> bool {
-        if let Some(f) = &self.seams.flip_in_progress {
-            if f() {
-                return true;
-            }
-        }
-        crate::incidents_probes::is_lock_held(&self.global.join("current-resident-follow/lock"))
-    }
-
     fn handing_over(&self) -> bool {
         self.seams.handing_over.as_ref().is_some_and(|f| f())
     }
 
     /// Execute one bounded resident incident pass enforcing all 7 repair-order invariants.
+    // writes: fleet's own
     pub fn run_pass(&mut self, settings: &Settings, now: f64) -> IncidentSnapshot {
         self.pass_count = self.pass_count.saturating_add(1);
         let enabled = settings.bool("incidents.enabled");
@@ -1580,10 +1566,6 @@ impl IncidentEngine {
             }
             if self.handing_over() {
                 held_reasons.insert(id, "held: front handover in progress".into());
-                continue;
-            }
-            if self.flip_is_active() {
-                held_reasons.insert(id, "held: release flip in progress".into());
                 continue;
             }
             // Flip window hold (`Flips::hold` -> `incident-resume`), unless explicitly resumed.

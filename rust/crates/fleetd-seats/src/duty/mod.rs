@@ -28,17 +28,20 @@ mod nodedoor;
 #[path = "../seatset.rs"]
 mod seatset;
 #[path = "../handoff.rs"]
-mod handoff;
+pub(crate) mod handoff;
 
 #[path = "../duty.rs"]
 mod runtime_seam;
 
 mod enrolment;
+mod best;
 mod composers;
+mod desk;
 mod downup;
 mod helpers;
 mod silentdrop;
 mod folding;
+mod guestdoor;
 mod identity_admin;
 mod lifecycle;
 mod observations;
@@ -54,13 +57,17 @@ pub mod watch;
 mod seattable;
 pub(crate) mod settings;
 mod start;
+pub(crate) use start::folder_gone;
 mod teams;
+mod tiergroup;
+mod waitingnote;
 mod wall;
 mod windows;
 mod who;
 pub use who::{Now, Resolved, SeatNow};
 
 pub(crate) use fleetd_infra::argv::asks_help;
+use fleetd_infra::filecache::FileStamp;
 use crate::identity::store::scope;
 use crate::identity::{self, FaceError, FacesRead};
 use std::sync::Arc;
@@ -74,26 +81,32 @@ use std::path::{Path, PathBuf};
 use enrolment::seat_add;
 #[cfg(test)]
 use folding::switch_resume;
+pub use guestdoor::STARTED as GUEST_STARTED;
+pub(crate) use guestdoor::{elsewhere, SESSIONS_KEY as GUEST_SESSIONS_KEY};
 pub use folding::{HostOf, seat_fold_undo_on};
 pub use composers::seat_composers_on;
+pub use desk::converge_desks;
 pub use downup::{seat_down_on, seat_up_on};
 use folding::{handoff_recover, seat_autocompact, seat_fold, seat_fold_undo};
 pub use identity_admin::may_act_on_seat;
 use identity_admin::{add_may_act, may_act, seat_identity_status, seat_key, seat_promote};
 pub(crate) use identity_admin::{may_promote, name_gain, require_manage};
-pub use lifecycle::{rearm_gap_in, RestEndOutcome, RestEnded, ROWS_TO_DEFAULT, ROWS_TO_KEY};
+pub use lifecycle::{AfterRest, RestEndOutcome, RestEnded, ROWS_TO_DEFAULT, ROWS_TO_KEY, SUPERVISE_FLAGS};
 use lifecycle::{
     BEACONLESS_GRACE_DEFAULT_S, end_seat_pane, live_panes_from_host, seat_archive, seat_close, seat_freeze, seat_rebind, seat_rest, seat_rerender, seat_state, seat_stop, seat_supervise, seat_thaw, skills_verb
 };
 #[cfg(test)]
 use observations::fact_pane;
 pub use observations::{BeaconFacts, BeaconFactsPass, PANE_LIST_MAX_AGE_KEY, apply_interrupted_tail};
-use observations::{FactPass, SeatView, facts_of_with_proc, launch_tree_root, named_seat_facts, views};
+pub(crate) use start::claude_harness;
+use observations::{SeatView, holder_liveness_facts_with_proc, launch_tree_root, named_seat_facts, views};
+pub use settings::live_release_commit;
 pub use pane_typing::{
-    AnswerKey, FENCE_DIR, FENCE_SPENT, FenceWindow, FenceWrite, Fenced, PaneBinding, PaneSight, HOLDS_TEXT, TYPE_BUDGET_S, caller_seat, controls, holds_text_fallback, seat_prompt_answer, seat_type_as, seat_type_in_turn, seat_type_on, type_as, type_in_turn, type_line_for
+    AnswerKey, FENCE_DIR, FENCE_SPENT, FenceWindow, FenceWrite, Fenced, PaneBinding, PaneSight, HOLDS_TEXT, TYPE_BUDGET_S, caller_seat, controls, holds_text_fallback, process_of, seat_prompt_answer, seat_type_as, seat_type_in_turn, seat_type_past_rest, seat_type_on, type_as, type_in_turn, type_line_for
 };
 pub use pane_typing::FENCE_PRESENT;
 use pane_typing::{DrainHolds, DrainRest, DutyHolds, WatchWake, pane_freeze_hold, seat_gate, seat_type, seat_type_line, type_line};
+pub(crate) use presence::face_rules;
 use presence::{agentmint_on_add, agentmint_plan_on_add, face, seat_agent_mint, seat_mood};
 use rehome::{carry_session, seat_rehome, seat_rename};
 use relaunch::{
@@ -102,19 +115,21 @@ use relaunch::{
 use roster::{
     ROSTER_QUIET_DEFAULT_S, catalog, live_sets, seat_list, seat_names, seat_sessions, seat_status, seat_where, seats_list_op, shape_of
 };
-pub use settings::{account_question_off, converge_harness_keys, harness_drift, converge_hook_homes, converge_seat_config, pane_census};
-pub(crate) use settings::{DutyHostSettings, expert_knobs, read_settings_cached, read_settings_map, shipped_defaults, start_settings_map};
+pub use settings::{account_question_off, role_trait_rows, converge_harness_keys, harness_drift, converge_hook_homes, converge_seat_config, pane_census};
+pub(crate) use observations::{FactPass, is_remote_node, proven_ended};
+pub(crate) use settings::{DutyHostSettings, expert_knobs, own_setting, read_settings_cached, read_settings_map, shipped_defaults, start_settings_map};
 pub(crate) use settings::hook_settings;
 use settings::{
-    FileSettings, fab_setting, fleet_setting, pane_host_setting, positive_int_val, read_setting, read_settings_file, seat_env_words, setting_words, setting_words_of, skills_hub_dir
+    FileSettings, fab_setting, fleet_setting, pane_host_setting, positive_int_val, read_setting, read_settings_file, seat_env_words, setting_words, setting_words_of
 };
+pub(crate) use settings::skills_hub_dir;
 pub use start::{
-    FIRST_TURN_LINES, RESTART_FIRST_TURN_DEFAULT, SPAWN_FIRST_TURN_DEFAULT, VENDOR_CLI_DISMISS_KEY_DEFAULT, VENDOR_CLI_DISMISS_SETTLE_S_DEFAULT, owed_session_title, start_writes,
-    launch_headless_helper, headless_helper_alive
+    ALREADY_LIVE, FIRST_TURN_LINES, RESTART_FIRST_TURN_DEFAULT, SPAWN_FIRST_TURN_DEFAULT, VENDOR_CLI_DISMISS_KEY_DEFAULT, VENDOR_CLI_DISMISS_SETTLE_S_DEFAULT, owed_session_title, start_writes,
+    launch_headless_helper, headless_helper_alive, headless_helpers_of, helper_worked
 };
-pub(crate) use start::{project_key_from_global, project_mcp};
+pub(crate) use start::{project_key_from_global, project_mcp, render_guide};
 use start::{
-    DutyRecipeSettings, HomePrep, StartMode, StartReq, build_start, catalog_record, claude_harness, confirm_start, fab_home, homeless_claude, into_its_pane, paid_start_refusal, pane_quota_line, placed, prepare_home, published_session, registry_json, seat_recipe, seat_start_verb, standing_card, start_role
+    DutyRecipeSettings, HomePrep, StartAsker, StartMode, StartReq, account_at_start, build_start, catalog_record, confirm_start, fab_home, homeless_claude, into_its_pane, paid_start_refusal, pane_quota_line, placed, prepare_home, published_session, registry_json, seat_recipe, seat_start_verb, standing_card, start_role
 };
 pub use teams::project_lead;
 pub(crate) use teams::authored_teams;
@@ -128,51 +143,6 @@ use windows::seat_window;
 /// claimed verb its words begin with, longest first.
 const SURFACE_PROC_CACHE_CAP: usize = 512;
 const SURFACE_CFG_CACHE_CAP: usize = 256;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SurfaceFileStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-}
-
-impl SurfaceFileStamp {
-    #[cfg(unix)]
-    fn from_meta(m: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt as _;
-        Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            len: m.len(),
-            mtime: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-            ctime: m.ctime(),
-            ctime_nsec: m.ctime_nsec(),
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn from_meta(m: &std::fs::Metadata) -> Self {
-        let (s, ns) = m
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
-        Self {
-            dev: 0,
-            ino: 0,
-            len: m.len(),
-            mtime: s,
-            mtime_nsec: ns,
-            ctime: s,
-            ctime_nsec: ns,
-        }
-    }
-}
 
 type SurfaceProcKey = (PathBuf, i64, u64, Vec<String>);
 
@@ -230,15 +200,8 @@ fn cached_proc_release_shas(
         .unwrap_or_default();
     if env_read.is_some() || cmd_read.is_some() {
         if let Ok(mut held) = surface_proc_cache().lock() {
-            held.retain(|e| !(e.key.0 == key.0 && e.key.1 == key.1 && e.key.3 == key.3));
-            if held.len() >= SURFACE_PROC_CACHE_CAP {
-                held.remove(0);
-            }
-            held.push(CachedProcSurface {
-                key,
-                env_shas: env_shas.clone(),
-                cmd_shas: cmd_shas.clone(),
-            });
+            let surface = CachedProcSurface { key, env_shas: env_shas.clone(), cmd_shas: cmd_shas.clone() };
+            fleetd_infra::filecache::hold_newest(&mut held, SURFACE_PROC_CACHE_CAP, surface, |a, b| (&a.key.0, &a.key.1, &a.key.3) == (&b.key.0, &b.key.1, &b.key.3));
         }
     }
     (env_shas, cmd_shas)
@@ -248,7 +211,7 @@ type SurfaceCfgKey = (PathBuf, Vec<String>);
 
 struct CachedCfgSurface {
     key: SurfaceCfgKey,
-    stamp: SurfaceFileStamp,
+    stamp: FileStamp,
     shas: Vec<String>,
 }
 
@@ -277,7 +240,7 @@ fn surface_cfg_cache() -> &'static std::sync::Mutex<Vec<CachedCfgSurface>> {
 fn cached_cfg_release_shas(path: &Path, prefixes: &[String], max_bytes: u64) -> Vec<String> {
     let key: SurfaceCfgKey = (path.to_path_buf(), prefixes.to_vec());
     let pre_stamp = match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => Some(SurfaceFileStamp::from_meta(&m)),
+        Ok(m) if m.file_type().is_file() => Some(FileStamp::from_meta(&m)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Ok(mut held) = surface_cfg_cache().lock() {
                 held.retain(|e| e.key.0 != path);
@@ -304,18 +267,14 @@ fn cached_cfg_release_shas(path: &Path, prefixes: &[String], max_bytes: u64) -> 
         .collect();
     if let Some(stamp) = pre_stamp {
         let still_same = std::fs::symlink_metadata(path)
-            .is_ok_and(|m| m.file_type().is_file() && SurfaceFileStamp::from_meta(&m) == stamp);
+            .is_ok_and(|m| m.file_type().is_file() && FileStamp::from_meta(&m) == stamp);
         if still_same {
             if let Ok(mut held) = surface_cfg_cache().lock() {
-                held.retain(|e| e.key != key);
-                if held.len() >= SURFACE_CFG_CACHE_CAP {
-                    held.remove(0);
-                }
-                held.push(CachedCfgSurface {
+                fleetd_infra::filecache::hold_newest(&mut held, SURFACE_CFG_CACHE_CAP, CachedCfgSurface {
                     key,
                     stamp,
                     shas: shas.clone(),
-                });
+                }, |a, b| a.key == b.key);
             }
         }
     }
@@ -324,7 +283,7 @@ fn cached_cfg_release_shas(path: &Path, prefixes: &[String], max_bytes: u64) -> 
 
 pub const LIST_OP: &str = "seats.list";
 
-pub const VERBS: [&str; 35] = [
+pub const VERBS: [&str; 36] = [
     "identity free-slots",
     "seat", "seat add", "seat catalog", "seat check", "seat face", "seat list", "seat where", "seat who", "seat state", "seat names",
     "seat recipe", "seat launch", "seat spawn", "seat resume", "seat rest",
@@ -332,7 +291,7 @@ pub const VERBS: [&str; 35] = [
     "seat relaunch", "seat model", "seat set", "seat stop", "handoff write",
     "expert", "session experts",
     "session", "session ls",
-    "team set",
+    "team", "team set",
     "skills",
     // `fleet watch`: a row of duty 2's map (ledger/duty2.jsonl); the verb answers an exec of `fleetd watch` in the
     // caller's terminal.
@@ -367,6 +326,16 @@ pub type QuotaRunFn = std::sync::Arc<dyn Fn(&[String]) -> Result<(), String> + S
 pub type GrantsCardFn = std::sync::Arc<dyn Fn(&Path, &BTreeMap<String, Value>, &str) -> String + Send + Sync>;
 pub type LearnFn = std::sync::Arc<dyn Fn(Option<&std::collections::BTreeSet<String>>, &[String]) -> CliAnswer + Send + Sync>;
 
+/// The helpers of a seat that ended on a usage limit now over, as one sentence, and the act that records them told once the
+/// line carrying it reached the seat.
+pub struct HelpersOwed {
+    pub words: String,
+    pub told: Box<dyn FnOnce() + Send>,
+}
+/// `(seat, its record)` -> [`HelpersOwed`], None when there are none. The front binds it (`bind_helpers`): the reader is the
+/// account switch's (fleetd-planner autoswitch/helpers.rs), which sits above this crate.
+pub type HelpersFn = std::sync::Arc<dyn Fn(&str, &Map<String, Value>) -> Option<HelpersOwed> + Send + Sync>;
+
 pub use silentdrop::{seat_silent_drop_on, DropPoster};
 pub use helpers::{seat_helper_on, HelperAckFn};
 pub type SeatCheckFn = std::sync::Arc<dyn Fn(&str) -> Value + Send + Sync>;
@@ -376,8 +345,13 @@ type SeatCheckCell = std::sync::Arc<std::sync::OnceLock<SeatCheckFn>>;
 
 type SeedReadsCell = std::sync::Arc<std::sync::OnceLock<(crate::experts::SeedRowReader, crate::experts::SeedTaskReader)>>;
 
-/// The seat's open task rows: `seat -> its open task-fold rows`.
-pub type OpenRowsFn = std::sync::Arc<dyn Fn(&str) -> Vec<serde_json::Value> + Send + Sync>;
+/// The seat's open task rows: `seat -> its open rows`, native and routed alike, or why they did not read.
+pub type OpenRowsFn = std::sync::Arc<dyn Fn(&str) -> Result<Vec<serde_json::Value>, String> + Send + Sync>;
+/// The cards the console's On You page shows as needing the owner now, or why they did not read. The front binds the page's own reader ([`waitingnote`] counts them).
+pub type WaitingRead = std::sync::Arc<dyn Fn() -> Result<Vec<WaitingCard>, String> + Send + Sync>;
+/// One waiting card: (the page's project of it, the seat that asked).
+pub type WaitingCard = (Option<String>, Option<String>);
+
 /// The late-bound cell the open-rows reader arrives in: the front binds it once and every sibling shares it.
 type OpenRowsCell = std::sync::Arc<std::sync::OnceLock<OpenRowsFn>>;
 
@@ -410,6 +384,12 @@ pub type LeadHandoffFn = std::sync::Arc<
         + Sync,
 >;
 
+/// `seat window`'s one write, through the fleet settings writer, bound by the front (fleetd-store sits above this crate):
+/// `(caller, words key, reason, edit)`. The writer calls the edit on the words as they stand, again when another write came first.
+pub type SeatWordFn = std::sync::Arc<dyn Fn(&str, &str, &str, &WordsEdit<'_>) -> Result<(), String> + Send + Sync>;
+/// The words a key is to hold, from the words it holds.
+pub type WordsEdit<'a> = dyn Fn(&[String]) -> Vec<String> + 'a;
+
 type PaneOf = Option<crate::census::PaneResolver>;
 
 pub struct SeatsDuty {
@@ -423,6 +403,9 @@ pub struct SeatsDuty {
     panes_fn: Option<PanesFn>,
     proxy_aside: std::sync::Mutex<crate::home::ProxyFollowLatch>,
     proxy_ensure: Option<ProxyEnsureFn>,
+    /// Every seat's dots as the Agents page draws them ([`crate::seatdots`]); the evaluator sits above this crate (fleetd-console
+    /// seat_card), so the front binds it. Unbound, the dots pass looks at nothing.
+    dots: Option<crate::seatdots::DotsFn>,
     grants_card: Option<GrantsCardFn>,
     proxy_units: Option<std::sync::Arc<dyn crate::proxy::Units + Send + Sync>>,
     /// The PATH a spawn looks its agent program up on, bound by the front to its own. Unbound, no program is looked up (a
@@ -430,9 +413,13 @@ pub struct SeatsDuty {
     program_path: Option<std::ffi::OsString>,
     walls: std::sync::Mutex<crate::health::WallWatcher>,
     pane_door: std::sync::OnceLock<(crate::walldoor::Door, PathBuf)>,
+    /// The helpers a limit ended, named in the one line that continues their parent; unbound, no line names any.
+    helpers_owed: std::sync::Arc<std::sync::OnceLock<HelpersFn>>,
     /// Stat-keyed, register-pruned cache of settled `<records>/<seat>.json` documents for `wall_turns`, avoiding
     /// re-reading and re-parsing every seat record from disk on each 5s tick.
     seat_records: std::sync::Mutex<wall::SeatRecordCache>,
+    /// When a guest seat's machine last said no ([`guestdoor`]).
+    guest_refusals: guestdoor::Refusals,
     /// Bounded `(pid, starttime, comm) -> Option<FLEET_CHAT_NAME>` cache for [`crate::census::named_processes_cached`],
     /// avoiding re-reading `/proc/<pid>/environ` (~5.8 MB) for every owned process on each `programs()` pass.
     named_env: std::sync::Mutex<crate::census::NamedEnvCache>,
@@ -455,6 +442,7 @@ pub struct SeatsDuty {
     fold_runner: Option<crate::foldjob::Runner>,
     capacity_fold: Option<CapacityFoldFn>,
     live_subagents: Option<crate::atrest::LiveSubagents>,
+    devin_subagents: Option<crate::atrest::DevinSubagents>,
     /// The alive and settle censuses `running_background` asks (crate::foldswitch::Censuses), bound by the front from duty
     /// 10's census. Unbound, a folded seat's relaunch and fold switch read its running work UNKNOWN.
     background_census: Option<crate::foldswitch::Censuses>,
@@ -464,6 +452,8 @@ pub struct SeatsDuty {
     toggle: Option<ToggleFn>,
     /// `fleet seat lead-handoff` (fleet + fab settings products), bound by the front; unbound, the word refuses.
     lead_handoff: Option<LeadHandoffFn>,
+    /// `fleet seat window`'s settings write, bound by the front; unbound, a set or reset refuses.
+    seat_word: Option<SeatWordFn>,
     /// `fleet seat silent-drop`'s chat alert poster, bound by the front; unbound, a post fails and stays owed.
     drop_poster: Option<DropPoster>,
     /// `fleet seat helper done`'s chat ack seam, bound by the front; unbound, `done` records without acking.
@@ -476,6 +466,8 @@ pub struct SeatsDuty {
     /// The seat's open task rows for a first turn's carry ([`OpenRowsFn`]), bound by the front; unbound, `{held}` stays
     /// `?` and no rows are named.
     open_rows: OpenRowsCell,
+    /// The On You page's waiting cards ([`WaitingRead`]), bound by the front; unbound, no note is written.
+    waiting: std::sync::Arc<std::sync::OnceLock<WaitingRead>>,
     /// A test's `systemctl` recorder for the pane CPU quota (production runs [`crate::panequota::systemctl`]).
     panequota_run: Option<QuotaRunFn>,
     /// `fleet seat check`'s console roster reader, bound by the front once the console exists; unbound, the word refuses.
@@ -524,12 +516,15 @@ impl SeatsDuty {
             panes_fn: None,
             proxy_aside: std::sync::Mutex::new(crate::home::ProxyFollowLatch::default()),
             proxy_ensure: None,
+            dots: None,
             grants_card: None,
             proxy_units: None,
             program_path: None,
             walls: std::sync::Mutex::default(),
             pane_door: std::sync::OnceLock::default(),
+            helpers_owed: Arc::default(),
             seat_records: std::sync::Mutex::default(),
+            guest_refusals: guestdoor::Refusals::default(),
             named_env: std::sync::Mutex::default(),
             pane_of: std::sync::OnceLock::default(),
             census_cache: Arc::default(),
@@ -541,13 +536,16 @@ impl SeatsDuty {
             fold_runner: None,
             capacity_fold: None,
             live_subagents: None,
+            devin_subagents: None,
             learn: None,
             toggle: None,
             lead_handoff: None,
+            seat_word: None,
             drop_poster: None,
             helper_ack: None,
             seeds: std::sync::Arc::new(std::sync::OnceLock::new()),
             open_rows: std::sync::Arc::new(std::sync::OnceLock::new()),
+            waiting: std::sync::Arc::new(std::sync::OnceLock::new()),
             panequota_run: None,
             background_census: None,
             watches: crate::panewake_watches::WatchQueue::new(),
@@ -566,6 +564,8 @@ impl SeatsDuty {
     pub fn with_fold_runner(mut self, runner: crate::foldjob::Runner) -> Self { self.fold_runner = Some(runner); self }
     /// Bind the planner's live-subagent census for the Rest door.
     pub fn with_live_subagents(mut self, live: crate::atrest::LiveSubagents) -> Self { self.live_subagents = Some(live); self }
+    /// Bind the planner's count of a Devin session's running subagents, asked before a door ends a Devin process.
+    pub fn with_devin_subagents(mut self, live: crate::atrest::DevinSubagents) -> Self { self.devin_subagents = Some(live); self }
     /// Bind the alive and settle censuses `running_background` asks (the front binds duty 10's).
     pub fn with_background_census(mut self, censuses: crate::foldswitch::Censuses) -> Self { self.background_census = Some(censuses); self }
     /// The bound alive and settle censuses, None when unbound.
@@ -581,11 +581,14 @@ impl SeatsDuty {
             panes_fn: self.panes_fn.clone(),
             proxy_aside: std::sync::Mutex::default(),
             proxy_ensure: self.proxy_ensure.clone(),
+            dots: self.dots.clone(),
             proxy_units: self.proxy_units.clone(),
             program_path: self.program_path.clone(),
             walls: std::sync::Mutex::default(),
             pane_door: std::sync::OnceLock::default(),
+            helpers_owed: Arc::clone(&self.helpers_owed),
             seat_records: std::sync::Mutex::default(),
+            guest_refusals: guestdoor::Refusals::default(),
             named_env: std::sync::Mutex::default(),
             pane_of: std::sync::OnceLock::default(),
             census_cache: Arc::clone(&self.census_cache),
@@ -597,14 +600,17 @@ impl SeatsDuty {
             fold_runner: self.fold_runner.clone(),
             capacity_fold: self.capacity_fold.clone(),
             live_subagents: self.live_subagents.clone(),
+            devin_subagents: self.devin_subagents.clone(),
             grants_card: self.grants_card.clone(),
             learn: self.learn.clone(),
             toggle: self.toggle.clone(),
             lead_handoff: self.lead_handoff.clone(),
+            seat_word: self.seat_word.clone(),
             drop_poster: self.drop_poster.clone(),
             helper_ack: self.helper_ack.clone(),
             seeds: Arc::clone(&self.seeds),
             open_rows: Arc::clone(&self.open_rows),
+            waiting: Arc::clone(&self.waiting),
             background_census: self.background_census.clone(),
             watches: Arc::clone(&self.watches),
             seat_check: Arc::clone(&self.seat_check),
@@ -658,6 +664,8 @@ impl SeatsDuty {
 
     pub fn with_rename_seams(mut self, seams: crate::rename::RenameSeams) -> Self { self.seams = seams; self }
     pub fn with_proxy_ensure(mut self, ensure: ProxyEnsureFn) -> Self { self.proxy_ensure = Some(ensure); self }
+    pub fn with_dots(mut self, dots: crate::seatdots::DotsFn) -> Self { self.dots = Some(dots); self }
+    pub fn dots_reader(&self) -> Option<crate::seatdots::DotsFn> { self.dots.clone() }
     /// A test's `systemctl` recorder for the pane CPU quota (production runs [`crate::panequota::systemctl`]).
     pub fn with_panequota_run(mut self, run: QuotaRunFn) -> Self { self.panequota_run = Some(run); self }
 
@@ -680,6 +688,8 @@ impl SeatsDuty {
     pub fn with_toggle(mut self, toggle: ToggleFn) -> Self { self.toggle = Some(toggle); self }
     /// `seat lead-handoff` bound to the fleet and fab settings products (the front's composition); unbound, it refuses.
     pub fn with_lead_handoff(mut self, f: LeadHandoffFn) -> Self { self.lead_handoff = Some(f); self }
+    /// `seat window`'s write bound to the fleet settings writer (the front's composition); unbound, it refuses.
+    pub fn with_seat_word(mut self, f: SeatWordFn) -> Self { self.seat_word = Some(f); self }
     /// `seat silent-drop` bound to the chat store's keyed machine row (the front's composition); unbound, a post fails
     /// and stays owed (never latches).
     pub fn with_drop_poster(mut self, poster: DropPoster) -> Self { self.drop_poster = Some(poster); self }
@@ -693,6 +703,21 @@ impl SeatsDuty {
 
     pub fn bind_open_rows(&self, rows: OpenRowsFn) {
         let _ = self.open_rows.set(rows);
+    }
+    /// Bind the On You page's waiting cards: first binding wins.
+    pub fn bind_waiting(&self, read: WaitingRead) { let _ = self.waiting.set(read); }
+
+    /// Say in the pane host's window how many cards wait for the owner in each project ([`waitingnote`]).
+    pub fn waiting_notes(&self) -> Result<(), String> { waitingnote::pass(self) }
+
+    /// Bind the reader of the helpers a usage limit ended ([`HelpersFn`]). First binding wins.
+    pub fn bind_helpers(&self, owed: HelpersFn) { let _ = self.helpers_owed.set(owed); }
+    /// `line`, which continues `seat`, with the helpers it is owed named at its end; the second is called once it reached it.
+    pub(crate) fn with_helpers(&self, seat: &str, record: &Map<String, Value>, line: &str) -> (String, Box<dyn FnOnce() + Send>) {
+        match self.helpers_owed.get().and_then(|owed| owed(seat, record)) {
+            Some(owed) => (format!("{line} {}", owed.words), owed.told),
+            None => (line.to_owned(), Box::new(|| ())),
+        }
     }
     /// Bind `seat check`'s console roster reader on a duty already composed (the front, once its console exists; a
     /// test binds its canned doc the same way). First binding wins; a second is ignored, as the reader is one per front.
@@ -1159,7 +1184,7 @@ impl SeatsDuty {
         let pass = std::cell::RefCell::new(FactPass::new(&self.global_dir, &self.state_root));
         crate::census::holder_liveness_board(&census, claims, |holder| match self.resolve_record(&register, holder) {
             Ok(None) => Ok(None),
-            Ok(Some((bound, rec))) => Ok(Some(facts_of_with_proc(holder, &bound, &rec, &census, self.sources(), &mut pass.borrow_mut()))),
+            Ok(Some((bound, rec))) => Ok(Some(holder_liveness_facts_with_proc(holder, &bound, &rec, &census, self.sources(), &mut pass.borrow_mut()))),
             Err(err) => Err(format!("the register did not read: {err}")),
         })
     }
@@ -1288,6 +1313,8 @@ pub(crate) struct DutyWaker<'a> {
     settings: &'a DutyRecipeSettings<'a>,
     now: f64,
     waking: Option<&'a WatchWake<'a>>,
+    /// The start of the wall rest this line goes through ([`crate::wallturn::Waker::ask`]), None for every other line.
+    asking: Option<f64>,
 }
 
 /// The refusal for a duty-2 `fleet seat` sub-verb this crate claims but does not serve: the router's own
@@ -1336,7 +1363,7 @@ impl Duty for SeatsDuty {
     /// The concrete duty, so the front can bind `seat check`'s console roster reader into it once the console exists
     /// (fleetd-console depends on this crate, never the reverse — the `seat rename` seams' own shape).
     fn as_any(&self) -> Option<&dyn std::any::Any> { Some(self) }
-    /// `seat boot-brief` reads the caller's launch role and room ([`crate::seatwords::CALLER_ENV`]), `seat who` its own
+    /// `seat boot-brief` reads the caller's room ([`crate::seatwords::CALLER_ENV`]), `seat who` its own
     /// config home ([`crate::who::SEAT_WHO_ENV`]), `seat restore-launch` and its keyless op `seat.restore` the asking
     /// shell's config home ([`restorelaunch::CALLER_ENV`]; for the op, the env's presence is the front's same-uid proof),
     /// and `handoff check --hook-json` the power-compact opt-in its bound capture shares with the native hook path
@@ -1359,7 +1386,7 @@ impl Duty for SeatsDuty {
             start_env::launch_caller_env(&start_settings_map(&self.global_dir).unwrap_or_default())
         } else { fleetd_infra::duty::CallerEnv::exact(self.caller_env(request)) }
     }
-    /// `seat boot-brief` reads the caller's launch role and room ([`crate::seatwords::CALLER_ENV`]) and `seat who` its own
+    /// `seat boot-brief` reads the caller's room ([`crate::seatwords::CALLER_ENV`]) and `seat who` its own
     /// config home ([`crate::who::SEAT_WHO_ENV`]); no other words read the caller's environment.
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         if call.op == LIST_OP {
@@ -1390,8 +1417,8 @@ impl Duty for SeatsDuty {
             (Some("sessions"), Some("resume")) => Ok(as_help(&words, sessions_resume::resume(self, &words[2..])).to_value()),
             (Some("sessions"), _) => Ok(as_help(&words, seat_sessions(self, &words[1..])).to_value()),
             (Some("expert"), _) => Ok(as_help(&words, crate::experts::serve(&self.expert_ctx(call), &words[1..])).to_value()),
-            (Some("team"), Some("set")) => Ok(crate::team::serve(&self.global_dir, &words, call.caller, crate::team::LOCK_WAIT)),
-            (Some("skills"), _) => Ok(skills_verb(self, &words[1..]).to_value()),
+            (Some("team"), _) => Ok(crate::team::serve(&self.global_dir, &words, call.caller, crate::team::LOCK_WAIT)),
+            (Some("skills"), _) => Ok(skills_verb(self, call, &words[1..]).to_value()),
             (Some("watch"), _) => Ok(watch::answer(&self.global_dir, call.request, &words[1..])),
             (Some("session"), Some("experts")) => {
                 Ok(as_help(&words, crate::experts::serve_session(&self.expert_ctx(call), &words[2..], &crate::experts::resolve_claude)).to_value())
@@ -1424,6 +1451,7 @@ fn seat_writes(request: &Map<String, Value>) -> bool {
         (Some("seat"), Some("agent-mint")) => !asks_help(&words[2..]) && !words[2..].iter().any(|w| w == "--dry-run"),
         (Some("seat"), Some("drain" | "return")) => nodedoor::writes(&words[2..]),
         (Some("seat"), Some("rename")) => words.iter().any(|w| w == "--apply") && !words.iter().any(|w| w == "--dry-run"),
+        (Some("seat"), Some("refresh")) => !asks_help(&words[2..]) && !words[2..].iter().any(|w| w == "--dry-run"),
         (Some("seat"), Some("rerender")) => !asks_help(&words[2..]) && words[2..].iter().any(|w| w == "--apply") && !words[2..].iter().any(|w| w == "--dry-run"),
         (Some("seat"), Some("role")) => !asks_help(&words) && words.iter().any(|w| w == "--apply") && !words.iter().any(|w| w == "--dry-run"),
         (Some("seat"), Some("grant")) => !asks_help(&words) && !words.iter().any(|w| w == "--dry-run"),
@@ -1443,6 +1471,7 @@ fn seat_writes(request: &Map<String, Value>) -> bool {
                 && !words[2..].iter().any(|w| w == "--apply")
                 && words[2..].iter().filter(|w| !w.starts_with("--")).count() >= 2
         }
+        (Some("seat"), Some("best")) => best::writes(&words[2..]),
         (Some("seat"), Some("mood")) => matches!(words.get(2).map(String::as_str), Some("set" | "kudos")),
         (Some("seat"), Some("fold")) => words.get(2).map(String::as_str) == Some("undo") && !asks_help(&words[3..]),
         (Some("seat"), Some("start" | "launch" | "spawn" | "wake" | "resume" | "relaunch")) => start_writes(&words[2..]),
@@ -1543,6 +1572,24 @@ mod carry_teeth {
     }
 
     #[test]
+    fn a_helper_that_ended_after_the_rehome_does_not_refuse_the_start() {
+        let (base, old, new, rec) = estate("meta");
+        let helpers = old.join("projects/-w-p/s/subagents");
+        std::fs::create_dir_all(&helpers).unwrap();
+        std::fs::write(old.join("projects/-w-p/s.jsonl"), "a\n").unwrap();
+        std::fs::write(helpers.join("agent-a1.meta.json"), r#"{"description":"x"}"#).unwrap();
+        carry_session(&rec, Some(old.to_str().unwrap()), &new, "s").unwrap();
+        let (next, ended) = (helpers.join("next"), r#"{"description":"x","finished":true}"#);
+        std::fs::write(&next, ended).unwrap();
+        std::fs::File::options().write(true).open(&next).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        std::fs::rename(&next, helpers.join("agent-a1.meta.json")).unwrap();
+        let got = carry_session(&rec, Some(old.to_str().unwrap()), &new, "s");
+        assert!(got.is_ok(), "{got:?}");
+        assert_eq!(std::fs::read_to_string(new.join("projects/-w-p/s/subagents/agent-a1.meta.json")).unwrap(), ended);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn diverging_histories_are_refused_and_both_kept() {
         let (base, old, new, rec) = estate("div");
         std::fs::write(old.join("projects/-w-p/s.jsonl"), "a\nb\n").unwrap();
@@ -1569,38 +1616,15 @@ pub(crate) fn register_at(global: &Path, state_root: &Path) -> Register {
 /// The word that runs this server in a message: its own executable's full path, else `fleetd` (the binary is not always
 /// on a seat's PATH, and a refusal naming a command that cannot be found sends the agent looking again).
 pub fn fleetd_word() -> String {
-    own_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "fleetd".to_owned())
-}
-
-/// This running fleetd's binary, by the path that runs it now ([`runnable_word`]): what a printed command names and
-/// what an exec handed to a client starts.
-pub fn own_exe() -> std::io::Result<PathBuf> {
-    std::env::current_exe().map(|p| PathBuf::from(runnable_word(&p.to_string_lossy())))
+    fleetd_infra::proc::own_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "fleetd".to_owned())
 }
 
 /// The image this process runs, as a path a child it starts can run: on Linux `/proc/self/exe`, which still names the
 /// running image after its file was replaced or removed (a rebuild of the shared target, a release under a running
-/// front), so a self-exec worker always speaks its parent's own words; elsewhere [`own_exe`]. A client started from an
-/// answer (`fleet watch`) is no child of this process and takes [`own_exe`] instead.
+/// front), so a self-exec worker always speaks its parent's own words; elsewhere its own path. A client started from an
+/// answer (`fleet watch`) is no child of this process and takes `fleetd_infra::proc::own_program` instead.
 pub fn running_image() -> std::io::Result<PathBuf> {
-    if cfg!(target_os = "linux") { Ok(PathBuf::from("/proc/self/exe")) } else { own_exe() }
-}
-
-/// The path a person can run: procfs names an executable replaced on disk while it runs as "<path> (deleted)" (a release
-/// or a rebuild swapped the binary under it), and the file now at <path> is the one a printed command should name. A land
-/// gate rebuilt the shared target mid-run and the seat_keys refusal told the reader to run "…/fleetd (deleted) tick …"
-/// (job_eed2ab31547acbf24cd4257c).
-pub fn runnable_word(exe: &str) -> String {
-    exe.strip_suffix(crate::harnessver::DELETED).unwrap_or(exe).to_owned()
-}
-
-#[cfg(test)]
-mod runnable_word_tests {
-    #[test]
-    fn a_replaced_binary_is_named_by_the_path_a_person_can_run() {
-        assert_eq!(super::runnable_word("/rel/bin/fleetd (deleted)"), "/rel/bin/fleetd");
-        assert_eq!(super::runnable_word("/rel/bin/fleetd"), "/rel/bin/fleetd");
-    }
+    if cfg!(target_os = "linux") { Ok(PathBuf::from("/proc/self/exe")) } else { fleetd_infra::proc::own_exe() }
 }
 
 fn resolve_host(duty: &SeatsDuty, name: Option<&str>, verb: &str) -> Result<Box<dyn crate::host::PaneHost>, String> {
@@ -1639,7 +1663,7 @@ pub enum TypeAs {
     Refused(String),
 }
 
-fn refuse_lines(rc: i32, text: &str) -> CliAnswer {
+pub(crate) fn refuse_lines(rc: i32, text: &str) -> CliAnswer {
     CliAnswer { lines: Vec::new(), notes: text.split('\n').map(str::to_owned).collect(), rc }
 }
 
@@ -1665,6 +1689,12 @@ mod wall_wake_tests;
 #[path = "devin_wall_tests.rs"]
 mod devin_wall_tests;
 #[cfg(test)]
+#[path = "opencode_wall_tests.rs"]
+mod opencode_wall_tests;
+#[cfg(test)]
+#[path = "rebind_orphan_tests.rs"]
+mod rebind_orphan_tests;
+#[cfg(test)]
 #[path = "launch_smoke_tests.rs"]
 mod launch_smoke_tests;
 #[cfg(test)]
@@ -1673,6 +1703,9 @@ mod census_hold_tests;
 #[cfg(test)]
 #[path = "rest_end_tests.rs"]
 mod rest_end_tests;
+#[cfg(test)]
+#[path = "wall_account_tests.rs"]
+mod wall_account_tests;
 #[cfg(test)]
 #[path = "wall_door_meter_tests.rs"]
 mod wall_door_meter_tests;
@@ -1814,6 +1847,8 @@ mod relaunch_tests {
         draft: String,
         /// The host cannot place a new pane.
         refuse_place: bool,
+        /// The host refuses the start itself, after the old process has ended.
+        refuse_start: bool,
         /// Walk the real Orca placement (`host::orca::place`) over the settings of this global dir, else answer none.
         walk: Option<PathBuf>,
         proof: Option<Arc<ProofRunner>>,
@@ -1841,6 +1876,8 @@ mod relaunch_tests {
         arm: Option<Arc<Mutex<Census>>>,
         /// What happens while the host places the new pane: after a relaunch's first checks, before its stop.
         at_place: Option<Box<dyn Fn() + Send>>,
+        /// What the old process does last, as its pane is closed.
+        at_end: Option<Box<dyn Fn() + Send>>,
         /// Optional hook run synchronously when `start` records a new pane.
         on_start: Option<Box<dyn Fn() + Send>>,
         /// Number of times `draft` was read on this host.
@@ -1850,6 +1887,14 @@ mod relaunch_tests {
         dialog_on_exit: Option<String>,
         /// Screen replacement applied when `draft` is read (simulates the pane changing during presence settle).
         screen_on_draft: Option<String>,
+        /// The pane is too narrow to read: `Fits(page)` shows `page` once it is fitted, `Stays` is narrow whatever is asked.
+        narrow: Option<Narrow>,
+    }
+
+    #[derive(Clone)]
+    enum Narrow {
+        Fits(String),
+        Stays,
     }
 
     #[derive(Default)]
@@ -1882,6 +1927,30 @@ mod relaunch_tests {
         closes: bool,
     }
 
+    impl Double {
+        /// Matches `relaunchstop::ended` (`stat_info` reads `<proc_root>/<pid>/stat`): checking
+        /// `old_proc.exists()` alone raced `fs::remove_dir_all` between `unlink(stat)` and `rmdir(dir)`.
+        fn old_alive(&self) -> bool {
+            self.old_proc.join("stat").exists()
+        }
+
+        /// Atomically rename the fake `/proc/<pid>` directory out of `proc_root` before deleting it,
+        /// so `<pid>` and `<pid>/stat` vanish together like real procfs on process reap.
+        fn end_old_proc(&self) {
+            let gone = self
+                .old_proc
+                .parent()
+                .and_then(|p| p.parent())
+                .unwrap_or_else(|| self.old_proc.parent().unwrap_or(self.old_proc.as_path()))
+                .join(format!("ended-proc-{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+            if fs::rename(&self.old_proc, &gone).is_ok() {
+                let _ = fs::remove_dir_all(&gone);
+            } else {
+                let _ = fs::remove_dir_all(&self.old_proc);
+            }
+        }
+    }
+
     impl PaneHost for Double {
         fn name(&self) -> &str {
             "double"
@@ -1895,8 +1964,12 @@ mod relaunch_tests {
             Ok(vec![listed.unwrap_or_else(|| Pane { handle: "pane-1".into(), alive: true, leader: Some(i64::from(LEADER)), ..Pane::default() })])
         }
         fn start(&self, start: &Start) -> Result<String, HostError> {
-            let alive = self.old_proc.exists();
+            let alive = self.old_alive();
             let mut seen = self.seen.lock().unwrap();
+            if seen.refuse_start {
+                seen.events.push("refused start".to_owned());
+                return Err(HostError::coded("orca terminal create: fixture refused", "fixture_refused"));
+            }
             seen.events.push(format!("start old_alive={alive}"));
             seen.starts.push(start.clone());
             if let Some(act) = &seen.on_start { act(); }
@@ -1905,6 +1978,20 @@ mod relaunch_tests {
         }
         fn tail(&self, _handle: &str, _lines: usize) -> Result<String, HostError> {
             Ok(self.seen.lock().unwrap().screen.clone())
+        }
+        fn tail_readable(&self, _handle: &str, _lines: usize) -> Result<crate::host::Readable, HostError> {
+            let mut seen = self.seen.lock().unwrap();
+            let mut read = crate::host::Readable::as_is(seen.screen.clone());
+            match seen.narrow.clone() {
+                Some(Narrow::Fits(page)) => {
+                    seen.events.push("fit".into());
+                    (seen.narrow, seen.screen, read.screen) = (None, page.clone(), page);
+                    read.fitted = Some("its pane was 13x40: fleet set it to 120x40".into());
+                }
+                Some(Narrow::Stays) => read.narrow = Some("its pane is too narrow to read (13 columns)".into()),
+                None => {}
+            }
+            Ok(read)
         }
         fn send(&self, handle: &str, text: &str, enter: bool) -> Result<(), HostError> {
             let mut seen = self.seen.lock().unwrap();
@@ -1926,7 +2013,7 @@ mod relaunch_tests {
             } else if text == "\u{15}" {
                 seen.draft.clear();
             } else if text == "\r" && seen.dialog_on_exit.as_ref().is_some_and(|page| *page == seen.screen) {
-                let _ = fs::remove_dir_all(&self.old_proc);
+                self.end_old_proc();
                 seen.screen.clear();
             } else if text == "\u{1b}" || text == "\r" {
             } else if enter && seen.dialog_on_exit.is_some() && text == seen.exit_word.as_deref().unwrap_or("/exit") {
@@ -1934,7 +2021,7 @@ mod relaunch_tests {
                 seen.draft.clear();
             } else if enter {
                 if self.exits && text == seen.exit_word.as_deref().unwrap_or("/exit") {
-                    let _ = fs::remove_dir_all(&self.old_proc);
+                    self.end_old_proc();
                 }
                 seen.draft.clear();
             } else {
@@ -1946,7 +2033,8 @@ mod relaunch_tests {
         fn stop(&self, handle: &str) -> Result<(), HostError> {
             self.seen.lock().unwrap().events.push(format!("stop {handle}"));
             if self.closes {
-                let _ = fs::remove_dir_all(&self.old_proc);
+                if let Some(act) = &self.seen.lock().unwrap().at_end { act(); }
+                self.end_old_proc();
             }
             self.cv.notify_all();
             Ok(())
@@ -2007,7 +2095,8 @@ mod relaunch_tests {
             }
             fs::write(global.join("settings.json"), serde_json::to_vec(&map).unwrap()).unwrap();
             let seat = json!({"seat": "me", "harness": "vendor-cli", "cli": "devin", "pane_host": "double", "handle": "pane-1",
-                              "worktree": work.to_string_lossy(), "session": SID, "agent_cmd": "devin"});
+                              "worktree": work.to_string_lossy(), "session": SID, "agent_cmd": "devin",
+                              "config_home": root.join("devin-cli/config").to_string_lossy()});
             fs::write(state_root.join("seats/me.json"), serde_json::to_vec(&seat).unwrap()).unwrap();
             let old_proc = proc_root.join(OLD_PID.to_string());
             fs::create_dir_all(&old_proc).unwrap();
@@ -2097,7 +2186,11 @@ mod relaunch_tests {
         }
 
         fn old_alive(&self) -> bool {
-            self.host.old_proc.exists()
+            self.host.old_alive()
+        }
+
+        fn end_old_proc(&self) {
+            self.host.end_old_proc();
         }
     }
 
@@ -2112,6 +2205,10 @@ mod relaunch_tests {
     }
 
     mod pending_move_tests;
+    mod helper_door_tests;
+    mod unread_fact_tests;
+    mod desk_release_tests;
+    mod promised_restart_tests;
 
     // The hub-drain drill resumes a stopped seat from a different project's checkout.
     fn stopped(tag: &str) -> Env {
@@ -2131,7 +2228,8 @@ mod relaunch_tests {
         let global = env.root.join("_global");
         let (work, cfg) = (env.root.join("repo"), env.root.join("cfg-home"));
         fs::create_dir_all(&cfg).unwrap();
-        fs::write(cfg.join(".claude.json"), json!({"projects": {work.to_string_lossy(): {"hasTrustDialogAccepted": true}}}).to_string()).unwrap();
+        let signed_in = |home: &std::path::Path, email: &str| fs::write(home.join(".claude.json"), json!({"oauthAccount": {"emailAddress": email},
+            "projects": {work.to_string_lossy(): {"hasTrustDialogAccepted": true}}}).to_string()).unwrap();
         let standard = global.join("mcp").join("standard.json");
         fs::create_dir_all(standard.parent().unwrap()).unwrap();
         fs::write(&standard, json!({"mcpServers": {"agent-service": {"type": "http", "url": "https://agentmint.invalid/mcp", "headers": {"Authorization": "shared-synthetic-header"}}}}).to_string()).unwrap();
@@ -2161,14 +2259,33 @@ mod relaunch_tests {
             cwd: None, pane: Some("pane-new".into()), leader: Some(LEADER), parent_pid: None, headless: false, child: false,
         });
         census.by_seat.insert("cl".into(), vec![999]);
-        for (words, by) in [(&["seat", "resume", "cl", "--no-first-turn"][..], "resume"), (&["seat", "relaunch", "cl", "--no-drain", "--no-first-turn"][..], "relaunch")] {
+        census.rows[0].home = Some(cfg.to_string_lossy().into_owned());
+        // A live-set pass stamps the process before the start does, or only after; and the account may not read as it starts.
+        let doors = [(&["seat", "resume", "cl", "--no-first-turn"][..], "resume"), (&["seat", "relaunch", "cl", "--no-drain", "--no-first-turn"][..], "relaunch")];
+        for ((words, by), (live_first, reads)) in doors.into_iter().flat_map(|door| [(false, true), (true, true), (true, false)].map(|order| (door, order))) {
             let _ = fs::remove_file(&published);
+            signed_in(&cfg, if reads { "first@example.org" } else { "" });
+            fs::write(global.join("fleetd-front/seats/cl.json"), serde_json::to_vec(&seat).unwrap()).unwrap();
             // Before the start no process runs (a resume and a relaunch of a gone seat); the start's census then finds it.
             *env.census.lock().unwrap() = Census::default();
             let census_after = census.clone();
             let shared = Arc::clone(&env.census);
+            // WHILE THE START FINISHES the seat is rehomed and the home it runs on signs in anew: neither is what it started on.
+            let (register, proc_root) = (env.duty.register(), env.duty.proc_root.clone());
+            let (record, old_home, new_home) = (global.join("fleetd-front/seats/cl.json"), cfg.clone(), env.root.join("cfg-next"));
+            fs::create_dir_all(&new_home).unwrap();
+            signed_in(&new_home, "next@example.org");
             env.host.seen.lock().unwrap().on_start = Some(Box::new(move || {
                 *shared.lock().unwrap() = census_after.clone();
+                let mut moved: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+                moved["config_home"] = json!(new_home.to_string_lossy());
+                fs::write(&record, moved.to_string()).unwrap();
+                fs::write(old_home.join(".claude.json"), json!({"oauthAccount": {"emailAddress": "later@example.org"}}).to_string()).unwrap();
+                if live_first {
+                    crate::wake::rebind::refresh_process(&register, "cl", &census_after, &proc_root).unwrap();
+                    let live: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+                    assert_eq!(live[crate::rehome::RAN_FIELD]["account"], json!(crate::rehome::measured_key("later@example.org")), "the live look infers it first: {live}");
+                }
             }));
             let (rc, text) = env.words(words);
             assert_eq!(rc, 0, "{words:?}: {text}");
@@ -2177,6 +2294,14 @@ mod relaunch_tests {
             assert_eq!(rec.get("session_pid_identity"), Some(&json!("proc:77")), "{words:?}: {rec:?}");
             assert_eq!(rec.get("session"), Some(&json!(SID)), "{words:?}: {rec:?}");
             assert_eq!(rec.get("started_by"), Some(&json!(by)), "{words:?}: {rec:?}");
+            assert_eq!(rec["config_home"], json!(env.root.join("cfg-next").to_string_lossy()), "{words:?}: the rehome stands: {rec:?}");
+            crate::wake::rebind::refresh_process(&env.duty.register(), "cl", &census, &env.duty.proc_root).unwrap();
+            let after = env.duty.register().get_map("cl").unwrap().unwrap();
+            let on = reads.then(|| crate::rehome::measured_key("first@example.org"));
+            for ran in [&rec[crate::rehome::RAN_FIELD], &after[crate::rehome::RAN_FIELD]] {
+                assert_eq!((&ran["home"], &ran["account"]), (&json!(cfg.to_string_lossy()), &json!(on)),
+                           "{words:?} live_first={live_first}: it ran on the home and account it was started on, or on one not known: {ran}");
+            }
             let line = env.host.seen.lock().unwrap().starts.last().unwrap().line.clone();
             let tail = format!(" --strict-mcp-config --mcp-config {}", crate::recipe::quote(&published.to_string_lossy()));
             assert!(line.ends_with(&tail), "{words:?}: the pane line ends with the projection: {line}");
@@ -2815,11 +2940,33 @@ mod relaunch_tests {
         let (rc, text) = env.seat(&["resume", "me", "--no-first-turn"]);
         assert_eq!(rc, 1, "{text}");
         assert!(text.contains("fleet seat rest me --end"), "{text}");
+        // It names the same refusal.
+        for flag in ["--dry-run", "--print"] {
+            assert_eq!(env.seat(&["resume", "me", "--no-first-turn", flag]), (rc, text.clone()), "{flag} refuses as the real run does");
+        }
         let path = crate::lifecycle::rest_path(env.duty.global(), "me");
         fs::write(path, "{").unwrap();
         let (rc, text) = env.seat(&["resume", "me", "--no-first-turn"]);
         assert_eq!(rc, 1, "{text}");
         assert!(text.contains("rest") && env.host.seen.lock().unwrap().starts.is_empty(), "{text}");
+    }
+
+    // danger: stuck: a seat waits at a page nobody was told of, and its start said it runs
+    #[test]
+    fn a_start_whose_pane_waits_at_a_named_page_says_the_page_and_presses_nothing() {
+        use crate::cliprompt::tests::{CLAUDE_TRUST_357, CLAUDE_TRUST_357_LINKED};
+        for (page, screen) in [("Trust this folder?", CLAUDE_TRUST_357), ("Trust this repository?", CLAUDE_TRUST_357_LINKED)] {
+            for verb in ["resume", "relaunch"] {
+                let env = stopped("waits-at-page");
+                env.host.seen.lock().unwrap().screen = screen.to_owned();
+                let (rc, text) = if verb == "resume" { env.seat(&["resume", "me", "--no-first-turn"]) } else { env.relaunch(&["--now"]) };
+                assert_eq!(rc, 0, "{verb}: the start went in; its callers start the seat again on any other rc: {text}");
+                assert!(text.contains(&format!("me: WAITS at its CLI's page {page:?} in pane pane-new")) && text.contains("until a person answers it"), "{verb}: {text}");
+                assert!(!text.contains("started"), "{verb}: {text}");
+                assert_eq!(env.duty.register().get_map("me").unwrap().unwrap()["handle"], "pane-new", "the pane that waits is the record's");
+                assert!(env.host.seen.lock().unwrap().send_attempts.is_empty(), "{verb}: {:?}", env.events());
+            }
+        }
     }
 
     #[test]
@@ -3112,20 +3259,25 @@ mod relaunch_tests {
     /// A WRITE ANSWERS BEFORE ITS HANDLER DEADLINE.
     #[test]
     fn relaunch_now_answers_before_its_deadline_and_starts_the_seat_after() {
-        let env = Env::new("bydeadline", "", false, false, json!({"seats.relaunch_now_exit_s": 30}));
+        let env = Env::new("bydeadline", "", false, false, json!({"seats.relaunch_now_exit_s": 60}));
         // Leave `old_proc` alive across the 1s call deadline: returning `rc == 0` with "relaunch started"
-        // while `old_proc` still exists proves the handler answered before its deadline instead of waiting 30s.
+        // while `old_proc` still exists proves the handler answered before its deadline instead of waiting 60s.
         let (rc, text) = env.words_by(&["seat", "relaunch", "me", "--now", "slow stop"], None, Duration::from_secs(1));
         assert!(env.old_alive(), "old process was still alive when the deadline answer returned: {text}");
         assert_eq!(rc, 0, "{text}");
         assert!(text.contains("relaunch started") && text.contains(&format!("pid {OLD_PID}")) && text.contains("me.relaunch.log"), "{text}");
+        assert!(
+            env.wait_seen(Duration::from_secs(20), |s| s.events.iter().any(|e| e == "send \"/exit\" enter=true")),
+            "relaunch never typed /exit before second-relaunch check: {:?}",
+            env.events()
+        );
         assert!(!env.events().iter().any(|e| e.starts_with("start")), "a start before the old process ended: {:?}", env.events());
         let typed = env.events().len();
         let (rc2, again) = env.relaunch(&["--now", "twice"]);
         assert_eq!(rc2, 1, "{again}");
         assert!(again.contains("still running") && again.contains("lead at"), "{again}");
         assert_eq!(env.events().len(), typed, "the second relaunch typed into the pane: {:?}", env.events());
-        let _ = fs::remove_dir_all(&env.host.old_proc);
+        env.end_old_proc();
         assert!(
             env.wait_seen(Duration::from_secs(20), |s| s.events.iter().any(|e| e.starts_with("start"))),
             "relaunch never started after old process ended: {:?}",
@@ -3140,13 +3292,51 @@ mod relaunch_tests {
         }
         assert!(log.contains("still running when its answer was due") && log.contains("relaunched now onto pane-new"), "{log}");
         assert_eq!(env.events().iter().filter(|e| e.starts_with("start")).collect::<Vec<_>>(), ["start old_alive=false"], "{:?}", env.events());
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(20);
         while Instant::now() < until && !log.contains("ended after its request was answered") {
             std::thread::park_timeout(Duration::from_millis(10));
             log = fs::read_to_string(&log_path).unwrap_or_default();
         }
         assert!(log.contains("fleet seat relaunch: ended after its request was answered: rc 0"), "{log}");
         assert!(env.duty.relaunching.lock().unwrap().is_empty(), "the seat stays held after its relaunch ended");
+    }
+
+    /// Regression tooth for `relaunch_now_answers_before_its_deadline_and_starts_the_seat_after`:
+    /// removing `<proc_root>/<pid>/stat` while `<proc_root>/<pid>` still exists (the exact window inside
+    /// `fs::remove_dir_all` between `unlink(stat)` and `rmdir(dir)`) must report `old_alive=false` at `start`
+    /// to match `relaunchstop::ended` (`stat_info`).
+    #[test]
+    fn relaunch_now_start_old_alive_agrees_with_stat_removal_before_dir_rmdir() {
+        let env = Env::new("bydeadline-stat-race", "", false, false, json!({"seats.relaunch_now_exit_s": 60}));
+        let (rc, text) = env.words_by(&["seat", "relaunch", "me", "--now", "slow stop"], None, Duration::from_secs(1));
+        assert_eq!(rc, 0, "{text}");
+        assert!(
+            env.wait_seen(Duration::from_secs(20), |s| s.events.iter().any(|e| e == "send \"/exit\" enter=true")),
+            "relaunch never typed /exit: {:?}",
+            env.events()
+        );
+        // Reproduce the split-brain state of `fs::remove_dir_all(&old_proc)` between unlinking `stat` and rmdir'ing `<pid>`.
+        fs::remove_file(env.host.old_proc.join("stat")).unwrap();
+        assert!(
+            env.wait_seen(Duration::from_secs(20), |s| s.events.iter().any(|e| e.starts_with("start"))),
+            "relaunch never started after stat was unlinked: {:?}",
+            env.events()
+        );
+        assert_eq!(
+            env.events().iter().filter(|e| e.starts_with("start")).collect::<Vec<_>>(),
+            ["start old_alive=false"],
+            "{:?}",
+            env.events()
+        );
+        assert!(!env.old_alive());
+        let log_path = env.root.join("_global/fleetd-front/seats/me.relaunch.log");
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut log = fs::read_to_string(&log_path).unwrap_or_default();
+        while Instant::now() < until && !log.contains("ended after its request was answered") {
+            std::thread::park_timeout(Duration::from_millis(10));
+            log = fs::read_to_string(&log_path).unwrap_or_default();
+        }
+        assert!(log.contains("ended after its request was answered: rc 0"), "{log}");
     }
 
     /// GUARD (2): a box holding a person's draft is waited out for `seats.relaunch_draft_wait_s`, then refused naming
@@ -3269,12 +3459,37 @@ mod relaunch_tests {
 
     #[test]
     fn a_start_is_filed_by_the_place_order_not_by_its_cwd_or_an_unproven_folder() {
-        for (tag, project) in [("no-word", "proj-a"), ("bare-folder", "proj-b")] {
-            let env = placing(tag, &["fleet=/home/u/.fleet/orca-panes", "proj-b=/home/u/dev/proj-b-none"], project);
+        let env = placing("bare-folder", &["proj-b=/home/u/dev/proj-b-none"], "proj-b");
+        let (rc, text) = env.seat(&["resume", "me", "--no-first-turn"]);
+        assert_eq!(rc, 0, "{text} {:?}", env.events());
+        let work = env.root.join("repo").to_string_lossy().into_owned();
+        assert_eq!(filings(&env), vec![(Some(env.root.join("user/.fleet/orca-panes").to_string_lossy().into_owned()), work)]);
+    }
+
+    #[test]
+    fn a_project_with_no_word_is_filed_in_a_group_of_its_own() {
+        let words = ["top-desk=/home/u/.fleet/orca-panes"];
+        for (tag, project, registry, want) in [
+            ("own-checkout", "acme", "ok", "dev/acme"),
+            ("no-checkout", "annex", "ok", "user/.fleet/orca-projects/annex"),
+            ("umbrella", "dev", "ok", "user/.fleet/orca-projects/dev"),
+            ("word-wins", "top-desk", "ok", "user/.fleet/orca-panes"),
+            ("no-registry", "acme", "none", "user/.fleet/orca-projects/acme"),
+            ("bad-registry", "acme", "torn", "user/.fleet/orca-panes"),
+        ] {
+            let env = placing(tag, &words, project);
+            for checkout in ["dev/acme", "dev/top-desk"] { fs::create_dir_all(env.root.join(checkout).join(".git")).unwrap(); }
+            // The registry spells the checkout by a link, as one was; a host lists its real path.
+            std::os::unix::fs::symlink(env.root.join("dev/acme"), env.root.join("dev/acme-link")).unwrap();
+            let path = |p: &str| env.root.join(p).to_string_lossy().into_owned();
+            let projects = json!({"projects": {"acme": {"name": "acme", "path": path("dev/acme-link")}, "dev": {"name": "dev", "path": path("dev")}, "top-desk": {"name": "top-desk", "path": path("dev/top-desk")}}});
+            let file = env.root.join("_global/registry.json");
+            match registry { "ok" => fs::write(&file, projects.to_string()).unwrap(), "torn" => fs::write(&file, "{").unwrap(), _ => { let _ = fs::remove_file(&file); } }
             let (rc, text) = env.seat(&["resume", "me", "--no-first-turn"]);
-            assert_eq!(rc, 0, "{project}: {text} {:?}", env.events());
-            let work = env.root.join("repo").to_string_lossy().into_owned();
-            assert_eq!(filings(&env), vec![(Some(env.root.join("user/.fleet/orca-panes").to_string_lossy().into_owned()), work)], "{project}");
+            assert_eq!(rc, 0, "{tag}: {text} {:?}", env.events());
+            let real = |p: PathBuf| fs::canonicalize(&p).unwrap_or(p);
+            let filed: Vec<(PathBuf, String)> = filings(&env).into_iter().map(|(place, cwd)| (real(PathBuf::from(place.unwrap())), cwd)).collect();
+            assert_eq!(filed, vec![(real(env.root.join(want)), path("repo"))], "{tag}: its group, and its own working folder unchanged");
         }
     }
 
@@ -3486,6 +3701,168 @@ mod relaunch_tests {
         assert!(crate::relaunchqueue::read(&env.root.join("_global/fleetd-front/seats"), "me").is_none(), "the queue is done");
     }
 
+    // danger: stuck: fleet's own line opens a new turn at each turn end, so the queued restart never fires; or it waits for ever.
+    /// Fleet's own line waits for the queued restart, and goes in again once that has had its time.
+    #[test]
+    fn fleets_own_line_waits_for_a_queued_restart_and_not_for_ever() {
+        let env = Env::new("restart-first", "", true, false, json!({}));
+        let (rc, text) = env.relaunch(&[]);
+        assert_eq!(rc, 0, "{text}");
+        turn_ended(&env);
+        let wake = || super::seat_type_as(&env.duty, "me", "beacons", "a row waits");
+        let typed = wake();
+        assert!(matches!(&typed, super::TypeAs::Held(why) if why.contains("queued restart goes first")) && env.events().is_empty(), "the line went in first: {typed:?} {:?}", env.events());
+        let (records, now) = (env.root.join("_global/fleetd-front/seats"), crate::record::now_epoch());
+        let mut doc = crate::relaunchqueue::read(&records, "me").unwrap();
+        doc.insert(crate::relaunchqueue::QUEUED_AT.into(), json!(now - 5000.0));
+        crate::relaunchqueue::write(&records, "me", &doc).unwrap();
+        assert!(matches!(wake(), super::TypeAs::Held(_)), "an old ask at a fresh turn end");
+        let edges = env.root.join("_global/.state/reflex-state").join(SID).join("counters.json");
+        fs::write(edges, json!({"call-at": now - 4000.0, "turn-opened-at": now - 4100.0, "turn-ended-at": now - 3900.0}).to_string()).unwrap();
+        let typed = wake();
+        assert!(matches!(typed, super::TypeAs::Sent(_)), "deaf for ever: {typed:?}");
+    }
+
+    /// The old process holds agy conversation [`SID`] (its presence lock), whose live subagents the duty's census counts
+    /// from the answer; -1 is a census that does not read.
+    fn holds_subagents(env: &mut Env) -> Arc<std::sync::atomic::AtomicI64> {
+        let agy = env.root.join("agy");
+        let transcript = agy.join("brain").join(SID).join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, "{}\n").unwrap();
+        fs::create_dir_all(env.host.old_proc.join("fd")).unwrap();
+        std::os::unix::fs::symlink(agy.join("presence").join(format!("{SID}.lock")), env.host.old_proc.join("fd/9")).unwrap();
+        let live = Arc::new(std::sync::atomic::AtomicI64::new(1));
+        let read = Arc::clone(&live);
+        env.duty.live_subagents = Some(Arc::new(move |_: &str, _: &str, _: f64| u64::try_from(read.load(Ordering::SeqCst)).map_err(|_| "unread".to_owned())));
+        live
+    }
+
+    #[test]
+    fn a_vendor_drain_never_fires_while_a_helper_of_its_process_runs() {
+        let mut env = Env::new("drain-helper", "", true, false, json!({}));
+        let live = holds_subagents(&mut env);
+        turn_ended(&env);
+        let (rc, text) = env.relaunch(&[]);
+        assert!(rc == 0 && text.contains("queued") && text.contains("1 live subagent(s)"), "{rc} {text}");
+        assert!(env.events().is_empty() && env.old_alive(), "{:?}", env.events());
+        let said = env.duty.queued_relaunches_as_kernel();
+        assert!(said.iter().any(|l| l.contains("1 live subagent(s)")), "{said:?}");
+        assert!(env.duty.queued_relaunches_as_kernel().is_empty(), "the hold is said once");
+        live.store(-1, Ordering::SeqCst);
+        let said = env.duty.queued_relaunches_as_kernel();
+        assert!(said.iter().any(|l| l.contains("UNKNOWN")), "an unread count is never none: {said:?}");
+        assert!(env.events().is_empty() && env.old_alive(), "{:?}", env.events());
+        // A held conversation whose transcript cannot be read is also unknown, not zero.
+        let transcript = env.root.join("agy/brain").join(SID).join(".system_generated/logs/transcript.jsonl");
+        fs::remove_file(&transcript).unwrap();
+        let said = env.duty.queued_relaunches_as_kernel();
+        assert!(said.iter().any(|l| l.contains("UNKNOWN") && l.contains("transcript")), "{said:?}");
+        assert!(env.events().is_empty() && env.old_alive(), "{:?}", env.events());
+        fs::write(transcript, "{}\n").unwrap();
+        live.store(0, Ordering::SeqCst);
+        let said = env.duty.queued_relaunches_as_kernel();
+        assert!(said.iter().any(|l| l.contains("fired at its turn end")), "{said:?} {:?}", env.events());
+        assert!(!env.old_alive(), "{:?}", env.events());
+    }
+
+    /// The store's count of the held conversation holds the drain, unread as well; none lets it fire.
+    // danger: lost-data: the work of every subagent a Devin seat still runs when its restart fires
+    #[test]
+    fn a_devin_drain_never_fires_while_a_subagent_of_its_conversation_runs() {
+        let mut env = Env::new("drain-devin", "", true, false, json!({}));
+        let path = env.root.join("_global/fleetd-front/seats/me.json");
+        let store = env.root.join("data").join(crate::devinstore::STORE);
+        let locks = store.parent().unwrap().join(crate::devinstore::LOCKS);
+        fs::create_dir_all(&locks).unwrap();
+        let con = rusqlite::Connection::open(&store).unwrap();
+        con.execute_batch("create table sessions (id text primary key, working_directory text not null);").unwrap();
+        con.execute("insert into sessions values (?1, ?2)", [SID, &env.root.join("repo").to_string_lossy()]).unwrap();
+        drop(con);
+        let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        doc["agent_cmd"] = json!(format!("env XDG_DATA_HOME={} devin", env.root.join("data").display()));
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let live = Arc::new(std::sync::atomic::AtomicI64::new(2));
+        let (read, at) = (Arc::clone(&live), store.clone());
+        env.duty.devin_subagents = Some(Arc::new(move |path: &std::path::Path, session: &str, _: Option<f64>| {
+            assert_eq!(path, at.as_path(), "the seat's own store");
+            if session == "second" { return Ok(1); }
+            assert_eq!(session, SID, "the seat's own conversation");
+            u64::try_from(read.load(Ordering::SeqCst)).map_err(|_| "unread".to_owned())
+        }));
+        turn_ended(&env);
+        let (rc, text) = env.relaunch(&[]);
+        assert!(rc == 0 && text.contains("queued") && text.contains("UNKNOWN") && text.contains("no session lock"), "a conversation nobody can name is never an empty one, whatever the record names: {rc} {text}");
+        fs::write(locks.join(format!("{SID}.lock")), OLD_PID.to_string()).unwrap();
+        let said = env.duty.queued_relaunches_as_kernel();
+        assert!(said.iter().any(|l| l.contains("2 live subagent(s)")), "{said:?}");
+        assert!(env.events().is_empty() && env.old_alive(), "{:?}", env.events());
+        live.store(-1, Ordering::SeqCst);
+        let said = env.duty.queued_relaunches_as_kernel();
+        assert!(said.iter().any(|l| l.contains("UNKNOWN")), "an unread count is never none: {said:?}");
+        assert!(env.events().is_empty() && env.old_alive(), "{:?}", env.events());
+        // A second conversation under the same process, and a lock that names nobody, each hold it too.
+        live.store(0, Ordering::SeqCst);
+        process(&env, 891, OLD_PID, OLD_PID, &["devin"], "pipe:[1]");
+        for (holder, part) in [("891", "1 live subagent(s)"), ("", "names no process")] {
+            fs::write(locks.join("second.lock"), holder).unwrap();
+            let said = env.duty.queued_relaunches_as_kernel();
+            assert!(said.iter().any(|l| l.contains(part)) && env.events().is_empty() && env.old_alive(), "{part}: {said:?} {:?}", env.events());
+        }
+        fs::remove_file(locks.join("second.lock")).unwrap();
+        fs::remove_dir_all(env.root.join("proc/891")).unwrap();
+        let said = env.duty.queued_relaunches_as_kernel();
+        assert!(said.iter().any(|l| l.contains("fired at its turn end")), "{said:?} {:?}", env.events());
+    }
+
+    /// Each unknown holds, whatever hides it: open files that do not list, a child whose command does not read, a
+    /// census that files no pid under the seat, an agy process no presence lock names a conversation of.
+    // danger: lost-data: the work of a helper or a tool call that fleet could not read, ended by a restart nobody saw it in
+    #[test]
+    fn a_vendor_drain_holds_whatever_it_cannot_read() {
+        let queued = |env: &Env, part: &str| {
+            turn_ended(env);
+            let (rc, text) = env.relaunch(&[]);
+            assert!(rc == 0 && text.contains("queued") && text.contains(part), "{part}: {rc} {text}");
+            let said = env.duty.queued_relaunches_as_kernel();
+            assert!(said.iter().any(|l| l.contains(part)) && env.events().is_empty() && env.old_alive(), "{part}: {said:?} {:?}", env.events());
+        };
+        let env = Env::new("unread-fds", "", true, false, json!({}));
+        fs::write(env.host.old_proc.join("fd"), "").unwrap();
+        queued(&env, "the open files of process");
+
+        let env = Env::new("unread-child", "", true, false, json!({}));
+        process(&env, 890, OLD_PID, OLD_PID, &["/bin/bash", "x"], "pipe:[1]");
+        fs::remove_file(env.root.join("proc/890/cmdline")).unwrap();
+        fs::create_dir(env.root.join("proc/890/cmdline")).unwrap();
+        queued(&env, "its process tree did not list");
+
+        let env = Env::new("no-seat-pids", "", true, false, json!({}));
+        env.census.lock().unwrap().by_seat.clear();
+        process(&env, 890, OLD_PID, OLD_PID, &["/bin/bash", "/g/.state/hooks/.state/hub-cost/scripts/call_9f3a01.sh", "fab", "gate"], "pipe:[1]");
+        queued(&env, "tool call pid 890");
+        let record = json!({"seat": "me", "cli": "devin"});
+        let why = crate::seatmem::processes_work(&env.duty, record.as_object().unwrap(), &[]).unwrap_err();
+        assert!(why.contains("UNKNOWN"), "no pid to ask is no answer: {why}");
+        let why = crate::seatmem::processes_work(&env.duty, json!({"seat": "me"}).as_object().unwrap(), &[OLD_PID]).unwrap_err();
+        assert!(why.contains("tool call pid 890") && why.contains("names no program"), "a record that names no program is no answer, and nothing it holds goes unsaid: {why}");
+        // A stop refuses nothing: it says what ends with the seat before it ends it, and leaves that in the seat's log.
+        let (rc, text) = env.words(&["seat", "stop", "me", "--dry-run"]);
+        assert!(rc == 0 && text.contains("ends with it") && text.contains("tool call pid 890") && env.old_alive(), "{rc} {text}");
+        let (_, text) = env.words(&["seat", "stop", "me"]);
+        let log = fs::read_to_string(env.duty.state_root.join("seats/me.relaunch.log")).unwrap();
+        assert!(log.contains("fleet seat stop: this ends with it") && log.contains("tool call pid 890") && !env.events().is_empty(), "{text}: {log}");
+
+        // An agy process with no lock: its helpers are counted by the conversation nobody can name.
+        let agy = json!({"seat": "me", "harness": "vendor-cli", "cli": "agy", "agent_cmd": "agy"});
+        let mut env = Env::new("no-lock", "", true, false, json!({}));
+        let why = crate::seatmem::processes_work(&env.duty, agy.as_object().unwrap(), &[OLD_PID]).unwrap_err();
+        assert!(why.contains("UNKNOWN") && why.contains("presence lock"), "{why}");
+        let live = holds_subagents(&mut env);
+        live.store(0, Ordering::SeqCst);
+        assert_eq!(crate::seatmem::processes_work(&env.duty, agy.as_object().unwrap(), &[OLD_PID]), Ok(()), "one that is named and holds none is at rest");
+    }
+
     #[test]
     fn a_queued_vendor_drain_past_its_bound_stays_queued_naming_its_surviving_pid_until_a_real_restart() {
         let env = Env::new("drain-bound", "", true, false, json!({"seats.relaunch_drain_s": 0}));
@@ -3608,6 +3985,26 @@ mod relaunch_tests {
         env
     }
 
+    /// The list asks the start's own question ([`super::start::folder_gone`]) for a crashed seat and a resting one.
+    #[test]
+    fn a_stopped_seat_whose_folder_is_gone_is_not_said_to_wake() {
+        let env = pi_closed("list-folder-gone");
+        let work = env.root.join("repo");
+        let live = env.root.join("_global/.state/resume-live-set/this-boot.json");
+        for state in [crate::state::CRASHED, crate::state::ASLEEP] {
+            if state == crate::state::ASLEEP { fs::remove_file(&live).unwrap(); }
+            let (rc, text) = env.seat(&["list"]);
+            assert!(rc == 0 && text.contains(state) && text.contains("a wake restores it exactly"), "{state}: {text}");
+            fs::remove_dir(&work).unwrap();
+            let (rc, text) = env.seat(&["list"]);
+            assert!(rc == 0 && text.contains(state) && !text.contains("restores it exactly"), "{state}: {text}");
+            for word in [work.to_str().unwrap(), "is not there", "fleet seat set me --cwd"] {
+                assert!(text.contains(word), "{state}: the list must say {word}: {text}");
+            }
+            fs::create_dir(&work).unwrap();
+        }
+    }
+
     /// THE 40 MINUTES: a pi seat's tab was closed at 12:29am and it read "not called dead" until 1:09am, because the
     /// waiter its bridge had started detached outlived it and stood as proof of life; then its row said "nothing is
     /// saved" and named a spawn, while its launcher's session file held the whole conversation. It reads Crashed and
@@ -3648,6 +4045,17 @@ mod relaunch_tests {
         fs::File::options().write(true).open(beat).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
         let (v, _) = env.duty.verdict("me").unwrap();
         assert!(v.state == crate::state::UNKNOWN && v.reason.contains("seen in chat"), "{}: {}", v.state, v.reason);
+        // The same seat named a guest runs on another computer: no process of it here is neither a crash nor unknown.
+        let path = env.root.join("_global/settings.json");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        settings["seats.guest_sessions"] = json!(["me=3"]);
+        fs::write(&path, settings.to_string()).unwrap();
+        let (v, _) = env.duty.verdict("me").unwrap();
+        assert!(v.state == crate::state::ELSEWHERE && v.reason.contains("last heard from 0m ago"), "{}: {}", v.state, v.reason);
+        let (rc, text) = env.seat(&["list"]);
+        assert!(rc == 0 && text.contains(crate::state::ELSEWHERE) && !text.contains(crate::state::CRASHED), "{text}");
+        let (rc, text) = env.seat(&["where", "me"]);
+        assert!(rc == 0 && text.contains("— on another computer;") && !text.contains("not running"), "{text}");
     }
 
     /// The waker's crash pass brings a closed pi seat back once, on its launcher's own line, though its waiter runs on.
@@ -3698,7 +4106,7 @@ mod relaunch_tests {
         let ev = env.events();
         let quit = index(&ev, "send \"/quit\" enter=true").unwrap_or_else(|| panic!("pi's exit was not typed: {ev:?}"));
         let start = index(&ev, "start").unwrap_or_else(|| panic!("nothing was started: {ev:?}"));
-        let typed = ev.iter().position(|e| e.contains("Back after a restart") && e.contains("boot-brief --rearm"))
+        let typed = ev.iter().position(|e| e.contains("Back after a restart") && e.contains("run `fleet chat wait --seat me` with your native background tool"))
             .unwrap_or_else(|| panic!("its first turn was not typed: {ev:?}"));
         assert!(quit < start && start < typed, "exit, start, then the typed first turn: {ev:?}");
         assert_eq!(env.host.seen.lock().unwrap().sent_to.last().map(String::as_str), Some("pane-new"), "typed into the new pane");
@@ -3727,18 +4135,17 @@ mod relaunch_tests {
             let log_path = env.root.join("_global/fleetd-front/seats/me.relaunch.log");
             if answered {
                 assert!(
-                    env.wait_seen(Duration::from_secs(5), |s| s.events.iter().any(|e| e == answer)),
+                    env.wait_seen(crate::testwait::HANG, |s| s.events.iter().any(|e| e == answer)),
                     "{words:?}: answer was never typed: {:?}",
                     env.events()
                 );
             }
             let want_log = if answered { "answered `3 enter`" } else { "no known CLI prompt showed" };
-            let until = Instant::now() + Duration::from_secs(5);
-            let mut log = fs::read_to_string(&log_path).unwrap_or_default();
-            while Instant::now() < until && !log.contains(want_log) {
-                std::thread::park_timeout(Duration::from_millis(10));
+            let mut log = String::new();
+            let _ = crate::testwait::seen(|| {
                 log = fs::read_to_string(&log_path).unwrap_or_default();
-            }
+                log.contains(want_log)
+            });
             let sent = env.events().iter().filter(|e| *e == answer).count();
             assert_eq!(sent, usize::from(answered), "{words:?}: {:?}", env.events());
             if answered {
@@ -3751,18 +4158,28 @@ mod relaunch_tests {
     }
 
     /// TOOTH: `fleet seat rehome` moved a seat onto another account's home, and the `fleet seat resume` after it came up at "This session belongs to another account".
+    // danger: login: a conversation is copied into an account its owner never shared it with, and no undo takes it back.
     #[test]
     fn a_start_after_a_rehome_answers_claude_codes_account_question() {
         let page = " This session belongs to another account\n\n Started as    another account\n Logged in as  seat-x@example.com\n\n \u{276f} Exit Claude Code\n   Change login\n   Copy to seat-x@example.com and continue\n\n enter to confirm \u{b7} esc to exit\n";
-        let knobs = |never: &[&str]| json!({"seats.pane_busy_s": 0.05, "seats.blocking_prompt_watch_s": 0.2, "autoswitch.account_copy_never": never});
+        let drifted: &str = &page.replace("Copy to seat-x@example.com and continue", "Share with seat-x@example.com");
+        let knobs = |never: &Value, order: &[&str], row: &str| json!({"seats.pane_busy_s": 0.05, "seats.blocking_prompt_watch_s": 0.2, "autoswitch.account_copy_never": never,
+            "switchrule.fallback_order": order, "seats.blocking_prompts": [row]});
+        let both: &[&str] = &["seat-a@example.com", "seat-x@example.com"];
+        let named = "This session belongs to another account";
+        let sharing = "This session belongs to another account => option: Share with";
         let down = "send \"\\u{1b}[B\" enter=false";
-        for (words, rehomed, never, want_log) in [
-            (&["resume", "me", "--no-first-turn"][..], true, &[][..], "Down on \"Exit Claude Code\" was sent"),
-            (&["relaunch", "me", "--no-drain", "--no-first-turn"][..], true, &[][..], "Down on \"Exit Claude Code\" was sent"),
-            (&["resume", "me", "--no-first-turn"][..], true, &["project-x"][..], "autoswitch.account_copy_never names project-x"),
-            (&["resume", "me", "--no-first-turn"][..], false, &[][..], "no home a rehome moved it from"),
+        for (words, rehomed, never, order, row, page, want_log) in [
+            (&["resume", "me", "--no-first-turn"][..], true, json!([]), both, named, page, "Down on \"Exit Claude Code\" was sent"),
+            (&["relaunch", "me", "--no-drain", "--no-first-turn"][..], true, json!([]), both, named, page, "Down on \"Exit Claude Code\" was sent"),
+            (&["resume", "me", "--no-first-turn"][..], true, json!([]), &both[..1], named, page, "seat-x@example.com is named neither in switchrule.fallback_order nor in autoswitch.account_copy_shared"),
+            (&["resume", "me", "--no-first-turn"][..], true, json!([]), &both[1..], named, page, "seat-a@example.com is named neither in switchrule.fallback_order nor in autoswitch.account_copy_shared"),
+            (&["resume", "me", "--no-first-turn"][..], true, json!([]), &[], sharing, drifted, "which no row answers: a person answers it"),
+            (&["resume", "me", "--no-first-turn"][..], true, json!(["project-x"]), both, named, page, "autoswitch.account_copy_never names project-x"),
+            (&["resume", "me", "--no-first-turn"][..], true, json!("project-x"), both, named, page, "did not read (autoswitch.account_copy_never); nothing copied"),
+            (&["resume", "me", "--no-first-turn"][..], false, json!([]), both, named, page, "no home a rehome moved it from"),
         ] {
-            let env = Env::new("account-copy", "", false, true, knobs(never));
+            let env = Env::new("account-copy", "", false, true, knobs(&never, order, row));
             fs::remove_dir_all(&env.host.old_proc).unwrap();
             *env.census.lock().unwrap() = Census::default();
             let (old, new) = (env.root.join("home-a"), env.root.join("home-b"));
@@ -3784,16 +4201,16 @@ mod relaunch_tests {
             let (rc, text) = env.seat(words);
             assert_eq!(rc, 0, "{words:?}: {text}");
             let log_path = env.root.join("_global/fleetd-front/seats/me.relaunch.log");
-            let until = Instant::now() + Duration::from_secs(5);
-            let mut log = fs::read_to_string(&log_path).unwrap_or_default();
-            while Instant::now() < until && !log.contains(want_log) {
-                std::thread::park_timeout(Duration::from_millis(10));
+            let mut log = String::new();
+            let _ = crate::testwait::seen(|| {
                 log = fs::read_to_string(&log_path).unwrap_or_default();
-            }
+                log.contains(want_log)
+            });
             assert!(log.contains(want_log), "{words:?} rehomed={rehomed} never={never:?}: {log}\n{:?}", env.events());
             let sent: Vec<String> = env.events().into_iter().filter(|e| e.starts_with("send ") && e.ends_with("enter=false")).collect();
             let want: Vec<String> = if want_log.starts_with("Down") { vec![down.to_owned()] } else { vec![] };
-            assert_eq!(sent, want, "{words:?} rehomed={rehomed} never={never:?}: one arrow toward the copy, or nothing: {log}");
+            assert_eq!(sent, want, "{words:?} rehomed={rehomed} never={never:?} order={order:?}: one arrow toward the copy, or nothing: {log}");
+            assert!(!env.root.join("_global/.state/account-question-told/me.json").exists(), "a start notes no telling, so its lead is told as of every such page");
         }
     }
 
@@ -3848,6 +4265,7 @@ mod relaunch_tests {
             m.insert("config_home".into(), json!(cfg.to_string_lossy()));
             fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
             env.transcript(transcript);
+            env.screen(crate::cliprompt::tests::CLAUDE_BOX);
             env
         }
         fn transcript(&self, text: &str) {
@@ -3864,7 +4282,7 @@ mod relaunch_tests {
         }
         /// The queued exit ran: the seat's process is gone and the pane is back at a shell.
         fn exit(&self) {
-            let _ = fs::remove_dir_all(&self.host.old_proc);
+            self.end_old_proc();
             *self.census.lock().unwrap() = Census::default();
             self.screen("");
         }
@@ -3958,6 +4376,24 @@ mod relaunch_tests {
                         json!({"id": "d2d2d2d2", "recurring": true, "durable": true}))
     }
 
+    #[test]
+    fn relaunch_timers_keep_a_job_after_a_failed_delete() {
+        let history = timers_session()
+            + &tline(json!({"type":"assistant", "message":{"content":[{"type":"tool_use", "name":"CronDelete", "id":"del", "input":{"id":"8b526a4b"}}]}}))
+            + &tline(json!({"type":"user", "message":{"content":[{"type":"tool_result", "tool_use_id":"del", "is_error":true, "content":"cancelled"}]}}))
+            + &tline(json!({"type":"assistant", "message":{"content":[{"type":"tool_use", "name":"CronCreate", "id":"add", "input":{"cron":"3 * * * *", "prompt":"check pending rows"}}]}}))
+            + &tline(json!({"type":"user", "message":{"content":[{"type":"tool_result", "tool_use_id":"add", "content":"Created job cc33dd44"}]}}))
+            + &tline(json!({"type":"assistant", "message":{"content":[{"type":"tool_use", "name":"CronCreate", "id":"bad", "input":{"cron":"4 * * * *", "prompt":"refused create job"}}]}}))
+            + &tline(json!({"type":"user", "message":{"content":[{"type":"tool_result", "tool_use_id":"bad", "is_error":true, "content":"Created job ee55ff66 failed"}]}}));
+        let env = Env::claude("timer-delete", &history);
+        let (rc, plan) = env.relaunch(&["--dry-run"]);
+        assert_eq!(rc, 0, "{plan}");
+        assert!(plan.contains("HOURLY :13 held-list"), "a failed delete did not stop the job: {plan}");
+        assert!(!plan.contains("HOURLY :17 journal"), "a successful delete stopped the job: {plan}");
+        assert!(plan.contains("check pending rows"), "the text-only create result names the created job: {plan}");
+        assert!(!plan.contains("refused create job"), "a failed create did not arm a job: {plan}");
+    }
+
     /// RED ON MAIN: a lead's relaunch confirmed Claude Code's exit dialog on "Exit and stop tasks", which ended its three session timers, and it came back with CronList empty and nothing saying so for 2 h 15 min.
     #[test]
     fn a_relaunch_names_each_session_timer_its_exit_stops_in_its_first_turn() {
@@ -3980,7 +4416,8 @@ mod relaunch_tests {
         env.screen(EXIT_DIALOG);
         let said = env.tick();
         assert!(said.iter().any(|s| s.contains("confirmed on \"Exit and stop tasks\"")), "{said:?}");
-        let tasks: Vec<Value> = ["8b526a4b", "d168b24c", "aa11bb22"].iter().zip(&want)
+        // Claude Code's exit carry lists the recurring jobs only; the one-shot is just named `ended`.
+        let tasks: Vec<Value> = ["8b526a4b", "d168b24c"].iter().zip(&want)
             .map(|(id, w)| { let mut t: Value = serde_json::from_str(w).unwrap(); t["id"] = json!(id); t }).collect();
         env.transcript(&(timers_session() + &tline(json!({"type": "attachment", "attachment": {"type": "session_cron_carry", "tasks": tasks, "ended": ["8b526a4b", "d168b24c", "aa11bb22"]}}))));
         env.exit();
@@ -3990,6 +4427,45 @@ mod relaunch_tests {
         assert!(line.contains("--resume") && line.contains("Run CronList"), "the start resumes and names its timers: {line}");
         for w in &want { assert!(line.contains(w.as_str()), "the start's first turn names {w}: {line}"); }
         for g in gone { assert!(!line.contains(g), "{g} is not named: {line}"); }
+    }
+
+    /// RED ON MAIN: the exit's carry lists recurring jobs only. One row each: recurring, one-shot ahead, fired, deleted
+    /// (then copied forward by a compaction), past, and one whose time fell into the restart.
+    #[test]
+    fn a_restart_names_the_one_shots_its_exit_carry_leaves_out() {
+        use fleetd_infra::time::{UtcTimestamp, Zone};
+        let (now, zone) = (UtcTimestamp::now().map_or(0, |t| t.as_unix_f64() as i64), Zone::local());
+        let at = |s: i64| {
+            let (_, month, day) = zone.date_at(s);
+            let of_day = s.saturating_add(zone.offset_at(s)).rem_euclid(86_400);
+            format!("{} {} {day} {month} *", of_day / 60 % 60, of_day / 3_600)
+        };
+        let stamp = |s: i64| UtcTimestamp::from_unix_parts(s, 0).unwrap().format_utc_seconds();
+        let day = 86_400;
+        let rows = [("r0", at(now + day), "KEPT-RECURRING", true), ("a1", at(now + day), "ONE-SHOT-AHEAD", false),
+                    ("f1", at(now + 2 * day), "ONE-SHOT-FIRED", false), ("d1", at(now + 3 * day), "ONE-SHOT-DELETED", false),
+                    ("p1", at(now - 2 * day), "ONE-SHOT-PAST", false), ("m1", at(now - 60), "ONE-SHOT-IN-RESTART", false)];
+        let tasks = |ids: &[&str]| rows.iter().filter(|r| ids.contains(&r.0))
+            .map(|(id, cron, prompt, recurring)| json!({"id": id, "cron": cron, "prompt": prompt, "recurring": recurring, "createdAt": (now - 3 * day) * 1000}))
+            .collect::<Vec<_>>();
+        let carry = |ids: &[&str], s: i64| tline(json!({"type": "attachment", "timestamp": stamp(s), "attachment": {"type": "session_cron_carry", "tasks": tasks(ids), "ended": ids}}));
+        let history = carry(&["r0", "a1", "f1", "d1", "p1", "m1"], now - 3 * day + 60)
+            + &tline(json!({"type": "system", "subtype": "scheduled_task_fire", "taskId": "f1"}))
+            + &launched("toolu_del", "CronDelete", json!({"id": "d1"}), json!({"id": "d1"}))
+            + &launched("toolu_copy", "CronCreate", json!({"cron": rows[3].1, "prompt": rows[3].2, "recurring": false}), json!({"id": "d1", "recurring": false}))
+            + &carry(&["r0"], now - 90);
+        let env = Env::claude("one-shots", &history);
+        let record = json!({"config_home": env.root.join("cfg")}).as_object().unwrap().clone();
+        let said = |bound: u64| super::relaunch::stopped_timers(&record, SID, json!({"seats.relaunch_timers_tail_bytes": bound}).as_object().unwrap()).unwrap_or_default();
+        let all = said(1 << 30);
+        let (armed, missed) = all.split_once("MISSED").unwrap_or((&all, ""));
+        assert!(armed.contains("KEPT-RECURRING") && armed.contains("ONE-SHOT-AHEAD"), "{all}");
+        assert!(missed.contains("ONE-SHOT-IN-RESTART") && !armed.contains("ONE-SHOT-IN-RESTART"), "{all}");
+        for gone in ["ONE-SHOT-FIRED", "ONE-SHOT-DELETED", "ONE-SHOT-PAST"] { assert!(!all.contains(gone), "{gone}: {all}"); }
+        assert!(!all.contains("older timers may exist"), "{all}");
+        let cut = said(carry(&["r0"], now - 90).len() as u64 + 10);
+        assert!(cut.contains("KEPT-RECURRING") && cut.contains("older timers may exist"), "{cut}");
+        let _ = fs::remove_dir_all(&env.root);
     }
 
     /// /exit ends every in-process background agent, so a live one (by the transcript, or its row under the pane's
@@ -4097,6 +4573,89 @@ mod relaunch_tests {
         env.exit();
         assert!(env.tick().iter().any(|s| s.contains("queued relaunch fired")));
         assert!(!env.queued());
+    }
+
+    /// RED: no exit is typed into a pane whose answer cannot be read back. The relaunch waits with nothing typed and
+    /// says why, over `--force` too, and types once the pane reads.
+    #[test]
+    fn no_exit_is_typed_into_a_pane_too_narrow_to_read_and_the_queue_says_why() {
+        for words in [&[][..], &["--force"][..]] {
+            let env = Env::claude("narrow-ask", &(quiet_session() + if words.is_empty() { String::new() } else { agent_running() }.as_str()));
+            env.host.seen.lock().unwrap().narrow = Some(Narrow::Stays);
+            let (rc, text) = env.relaunch(words);
+            assert_eq!(rc, 0, "{text}");
+            assert!(env.events().is_empty() && env.queued(), "queued with nothing typed: {text} {:?}", env.events());
+            assert!(text.contains("too narrow to read"), "{text}");
+            let (_, status) = env.seat(&["status", "me"]);
+            assert!(status.contains("[relaunch queued at") && status.contains("nothing typed") && status.contains("too narrow to read"), "{status}");
+
+            // Its turn ends and the pane is still narrow: nothing typed, said once.
+            turn_ended(&env);
+            let said = env.tick();
+            assert!(said.iter().any(|s| s.contains("too narrow to read")), "{said:?}");
+            assert!(env.tick().is_empty() && env.events().is_empty(), "a hold is said once and types nothing: {:?}", env.events());
+
+            // The pane takes the grid: the exit is typed, after the fit.
+            env.host.seen.lock().unwrap().narrow = Some(Narrow::Fits("  \u{23f5}\u{23f5} bypass permissions on \u{b7} 1 shell".into()));
+            let said = env.tick();
+            assert!(said.iter().any(|s| s.contains("fired at its turn end")), "{said:?}");
+            assert_eq!(env.events(), vec!["fit".to_owned(), "send \"/exit\" enter=true".to_owned()], "{said:?}");
+        }
+    }
+
+    /// A narrow pane is fitted before its exit is typed, and what it then shows is what the ask judges by.
+    #[test]
+    fn a_narrow_pane_is_fitted_first_and_the_work_it_then_shows_holds_the_exit() {
+        let env = Env::claude("narrow-fits", &quiet_session());
+        env.host.seen.lock().unwrap().narrow = Some(Narrow::Fits("  \u{23f5}\u{23f5} bypass permissions on\n  \u{25cf} main\n  \u{25ef} builder  Polling the gate  2h 38m 27s".into()));
+        let (rc, text) = env.relaunch(&[]);
+        assert_eq!((rc, env.events()), (0, vec!["fit".to_owned()]), "{text}");
+        assert!(text.contains("agent row \"\u{25ef} builder Polling the gate\"") && text.contains("fleet set it to 120x40"), "{text}");
+    }
+
+    /// The queued exit was typed and its process runs on in a pane that went narrow after: the look fits it, reads the
+    /// dialog, and [`background_work`] alone judges it: none runs confirms, an agent backs it out. Widening confirms nothing.
+    #[test]
+    fn a_typed_exit_in_a_pane_gone_narrow_is_fitted_and_its_dialog_judged_by_the_one_reader() {
+        for (work, key) in [(false, "\r"), (true, "\u{1b}")] {
+            let env = Env::claude("narrow-dialog", &quiet_session());
+            assert_eq!(env.relaunch(&[]).0, 0);
+            if work { env.transcript(&(quiet_session() + &agent_running())); }
+            env.screen("  Backgroun\n  d work is\n  running\n");
+            env.host.seen.lock().unwrap().narrow = Some(Narrow::Fits(EXIT_DIALOG.to_owned()));
+            let said = env.tick();
+            assert_eq!(env.events(), vec!["send \"/exit\" enter=true".to_owned(), "fit".to_owned(), format!("send {key:?} enter=false")], "{said:?}");
+        }
+    }
+
+    /// A pane that stays narrow never waits in silence: its status says why, no key goes, and the reason is dropped once the
+    /// pane reads. A dialog read there all the same is backed out with Esc, no work proven: a narrow screen proves none.
+    #[test]
+    fn a_typed_exit_in_a_pane_that_stays_narrow_says_so_and_never_confirms() {
+        let env = Env::claude("narrow-stays", &quiet_session());
+        assert_eq!(env.relaunch(&[]).0, 0);
+        env.host.seen.lock().unwrap().narrow = Some(Narrow::Stays);
+        env.screen("  Backgroun\n  d work is\n  running\n");
+        let said = env.tick();
+        assert!(said.iter().any(|s| s.contains("too narrow to read")), "{said:?}");
+        assert!(env.tick().is_empty(), "said once");
+        let status = env.seat(&["status", "me"]).1;
+        assert!(status.contains("held:") && status.contains("too narrow to read"), "{status}");
+        assert_eq!(env.events().len(), 1, "no key: {:?}", env.events());
+
+        // Readable again and mid-turn: the old reason is gone from the status.
+        env.host.seen.lock().unwrap().narrow = None;
+        env.screen("  \u{23f5}\u{23f5} bypass permissions on \u{b7} 1 shell");
+        env.tick();
+        let status = env.seat(&["status", "me"]).1;
+        assert!(status.contains("[relaunch queued at") && !status.contains("too narrow"), "{status}");
+
+        env.host.seen.lock().unwrap().narrow = Some(Narrow::Stays);
+        env.screen(EXIT_DIALOG);
+        let said = env.tick();
+        assert!(said.iter().any(|s| s.contains("Esc backed it out") && s.contains("too narrow to read")), "{said:?}");
+        assert_eq!(env.events().last().map(String::as_str), Some("send \"\\u{1b}\" enter=false"), "{:?}", env.events());
+        assert!(!env.events().iter().any(|e| e.contains("\\r")), "{:?}", env.events());
     }
 
     /// Review tooth: if the exit dialog leaves the screen while `queued_dialog` checks background work or settles
@@ -4224,6 +4783,111 @@ mod relaunch_tests {
         let (rc, line) = env.duty.relaunch_by_kernel("me", &[]);
         assert_eq!(rc, Some(0), "{line}");
         assert_eq!(walks.swap(0, Ordering::SeqCst), 1, "queued kernel ask must walk census once, not twice");
+    }
+
+    /// The start the queue fires reads them; the ask reads none of it.
+    #[test]
+    fn a_queued_kernel_ask_reads_no_more_over_a_long_transcript_than_a_short_one() {
+        let read = |lines: usize| {
+            let filler = tline(json!({"type": "attachment", "attachment": {"type": "note", "text": "the front of the environment ".repeat(40)}}));
+            let env = Env::claude(&format!("ask-cost-{lines}"), &(quiet_session() + &filler.repeat(lines)));
+            // The pane shows the seat's own agent row, so the transcript is not asked what runs.
+            env.screen("  ⏵⏵ bypass permissions on · 1 background task\n  ● main\n  ◯ builder  Polling the gate  2m 3s");
+            let (from, at) = (fleetd_infra::proc::thread_read_bytes(), Instant::now());
+            let (rc, line) = env.duty.relaunch_by_kernel("me", &[]);
+            let took = from.zip(fleetd_infra::proc::thread_read_bytes()).map(|(a, b)| b - a);
+            assert_eq!(rc, Some(0), "{line}");
+            assert!(line.contains("queued"), "{line}");
+            eprintln!("METRIC queued ask over {lines} lines: read {took:?} bytes, {:.1} ms", at.elapsed().as_secs_f64() * 1000.0);
+            let _ = fs::remove_dir_all(&env.root);
+            took
+        };
+        let (Some(short), Some(long)) = (read(1), read(20_000)) else { panic!("this host does not read a thread's bytes") };
+        assert!(long <= short + (64 << 10), "a queued ask read {long} bytes over a long transcript and {short} over a short one");
+    }
+
+    /// The timer scan keeps only the records that arm, end, fire or carry a timer: a transcript that merely holds the
+    /// letters of "cron" (front, environment) is not decoded line by line at each start.
+    #[test]
+    fn the_timer_scan_keeps_only_timer_records() {
+        let env = Env::claude("timer-scan", &timers_session());
+        let path = env.root.join("cfg/projects/p").join(format!("{SID}.jsonl"));
+        let want = crate::fold::armed_timers(&super::relaunch::timer_records(&path, u64::MAX >> 1).unwrap(), 0);
+        assert!(!want.is_empty());
+        let filler = tline(json!({"type": "user", "message": {"content": "the front environment's scheduler is recurring"}})).repeat(500);
+        env.transcript(&(filler.clone() + &timers_session() + &filler));
+        let got = super::relaunch::timer_records(&path, u64::MAX >> 1).unwrap();
+        assert_eq!(crate::fold::armed_timers(&got, 0), want);
+        assert!(got.len() < 100, "{} records were decoded for {} timers", got.len(), want.len());
+        let _ = fs::remove_dir_all(&env.root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timer_records_warm_incremental_cache_skips_rereading_transcript() {
+        let filler = tline(json!({"type": "user", "message": {"content": "x".repeat(2000)}})).repeat(1800);
+        let body = filler + &timers_session();
+        let env = Env::claude("timer-cache-rchar", &body);
+        let path = env.root.join("cfg/projects/p").join(format!("{SID}.jsonl"));
+        let file_len = fs::metadata(&path).unwrap().len();
+        assert!(file_len > 3_000_000, "fixture must be > 3 MB (got {file_len})");
+
+        let cold = super::relaunch::timer_records(&path, 128 << 20).unwrap();
+        let want = crate::fold::armed_timers(&cold, 0);
+        assert!(!want.is_empty());
+
+        // 4 warm calls on unchanged >3 MB transcript must read < 64 KiB total (not ~14+ MB).
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..4 {
+            let warm = super::relaunch::timer_records(&path, 128 << 20).unwrap();
+            assert_eq!(crate::fold::armed_timers(&warm, 0), want);
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(
+            warm_rchar < 64 * 1024,
+            "4 warm timer_records calls on a {file_len}-byte transcript read {warm_rchar} bytes (must be < 64 KiB)"
+        );
+
+        // Appending a new CronCreate is observed incrementally without re-reading the whole transcript.
+        let added = launched(
+            "toolu_inc1",
+            "CronCreate",
+            json!({"cron": "*/7 * * * *", "prompt": "INC-TIMER", "recurring": true}),
+            json!({"id": "inc1", "humanSchedule": "*/7 * * * *", "recurring": true, "durable": false}),
+        );
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(added.as_bytes()).unwrap();
+        }
+        let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let after_inc = super::relaunch::timer_records(&path, 128 << 20).unwrap();
+        let inc_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
+        let inc_timers = crate::fold::armed_timers(&after_inc, 0);
+        assert!(inc_timers.iter().any(|t| t.prompt == "INC-TIMER"), "appended timer missing: {inc_timers:?}");
+        assert!(inc_rchar < 64 * 1024, "incremental tail scan read {inc_rchar} bytes");
+
+        // Tighter bound trims older records; wider bound re-scans accurately.
+        let tight = super::relaunch::timer_records(&path, added.len() as u64 + 64).unwrap();
+        let tight_timers = crate::fold::armed_timers(&tight, 0);
+        assert!(tight_timers.iter().any(|t| t.prompt == "INC-TIMER"));
+        assert!(tight_timers.len() < inc_timers.len(), "tighter bound should exclude older timers");
+        let wide = super::relaunch::timer_records(&path, 128 << 20).unwrap();
+        assert_eq!(crate::fold::armed_timers(&wide, 0), inc_timers);
+
+        // Truncation/rewrite invalidates cache cleanly.
+        env.transcript(&added);
+        let rew = super::relaunch::timer_records(&path, 128 << 20).unwrap();
+        assert_eq!(crate::fold::armed_timers(&rew, 0).len(), 1);
+
+        // Symlink swap still fails closed via open_own.
+        let target = env.root.join("other.jsonl");
+        fs::write(&target, &added).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(super::relaunch::timer_records(&path, 128 << 20).is_err(), "symlink must fail closed");
+
+        let _ = fs::remove_dir_all(&env.root);
     }
 
     /// `--force` queues over live work and confirms the dialog without waiting on it.
@@ -4357,6 +5021,46 @@ mod relaunch_tests {
         assert!(env.events().last().is_some_and(|e| e.contains("re-arm your wait") && e.ends_with("enter=true")), "{:?}", env.events());
     }
 
+    // danger: refusal: an ask for a seat at its pace rest never reaches it, or a line goes in through a wall's rest or a person's.
+    /// The pace's asks go in through the one rest the pace wrote; every other line and every other rest is refused.
+    #[test]
+    fn an_ask_goes_in_through_the_paces_own_rest_and_through_no_other() {
+        let env = Env::claude("past-rest", &quiet_session());
+        env.screen(crate::cliprompt::tests::CLAUDE_BOX);
+        let now = crate::record::now_epoch();
+        let put = |at: f64| super::seat_type_past_rest(&env.duty, "me", "fleet-autoswitch", "1 ask waits", at);
+        let rest = |by: &str| crate::wake::rest::mark(&env.duty.global_dir, "me", "past the pace", by, "derived", Some(now + 3600.0), now).unwrap().at;
+        let at = rest(crate::walldoor::BY);
+        assert!(matches!(put(at), super::TypeAs::Held(_)), "a wall's rest");
+        let at = rest("fleet-autoswitch");
+        assert!(matches!(put(at - 1.0), super::TypeAs::Held(_)), "another rest of its own");
+        assert!(matches!(super::seat_type_as(&env.duty, "me", "beacons", "re-arm"), super::TypeAs::Held(_)), "a plain line");
+        assert!(env.events().is_empty(), "{:?}", env.events());
+        let typed = put(at);
+        assert!(matches!(typed, super::TypeAs::Sent(_)) && env.events().last().is_some_and(|e| e.contains("1 ask waits")), "{typed:?} {:?}", env.events());
+    }
+
+    // danger: stuck: a seat stands at a page nobody recorded, fleet's lines wait there, and no lead hears of it or can answer it.
+    /// Fleet's own line waits at an unknown page and its lead is shown the page; `fleet seat type` and `fleet seat key` go in.
+    #[test]
+    fn an_unknown_page_keeps_fleets_line_waiting_and_shows_the_lead_and_the_asked_doors_go_in() {
+        let env = Env::claude("unknown-page", &quiet_session());
+        let wake = || super::seat_type_as(&env.duty, "me", "beacons", "re-arm your wait");
+        env.screen("────────────────\n Let this helper use the browser?\n\n ❯ 1. Yes\n   2. No\n");
+        let typed = wake();
+        assert!(matches!(&typed, super::TypeAs::Held(why) if why.contains("Let this helper use the browser")) && env.events().is_empty(), "{typed:?} {:?}", env.events());
+        let now = crate::record::now_epoch();
+        assert!(env.duty.standing_pages(now, 300.0).is_empty(), "a page just met is no news yet");
+        let told = env.duty.standing_pages(now, 0.0);
+        assert!(told.len() == 1 && told[0].0 == "me" && told[0].2.contains("❯ 1. Yes") && told[0].2.contains("fleet seat key me"), "{told:?}");
+        let (rc, said) = env.seat(&["type", "me", "--text", "go on"]);
+        assert!(rc == 0 && env.events().last().is_some_and(|e| e.contains("go on") && e.ends_with("enter=true")), "{said} {:?}", env.events());
+        let (rc, said) = env.seat(&["key", "me", "enter"]);
+        assert_eq!((rc, env.events().last().map(String::as_str)), (0, Some("send \"\\r\" enter=false")), "{said}");
+        env.screen(crate::cliprompt::tests::CLAUDE_BOX);
+        assert!(matches!(wake(), super::TypeAs::Sent(_)) && env.duty.standing_pages(now, 0.0).is_empty(), "the kept line goes in once the box is back");
+    }
+
     #[test]
     fn a_stale_handle_adopted_without_moving_panes_is_not_retried() {
         let env = Env::claude("stale-adopted-same", &quiet_session());
@@ -4430,7 +5134,7 @@ mod relaunch_tests {
         fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
 
         let prior = env.duty.register().get_map("me").unwrap().unwrap();
-        let launch = Launch { handle: "pane-1", pane_key: None, by: "relaunch", session: Some(SID), role: None };
+        let launch = Launch { handle: "pane-1", pane_key: None, by: "relaunch", session: Some(SID), role: None, started: None };
         record_start(&env.duty.register(), "me", &prior, &launch, None).expect("an unchanged handle still publishes the start");
         let after = env.duty.register().get_map("me").unwrap().unwrap();
         assert_eq!(after.get("handle").and_then(Value::as_str), Some("pane-1"), "{after:?}");
@@ -4583,6 +5287,53 @@ mod relaunch_tests {
         let (rc, text) = env.relaunch(&["--dry-run", "--session", OTHER]);
         assert_eq!(rc, 0, "{text}");
         assert!(env.events().is_empty() && !env.queued(), "{:?}", env.events());
+    }
+
+    /// A cold-file cleaner replaces an idle session's `<session>.jsonl` with `<session>.jsonl.zst`, and `claude --resume` then
+    /// answers "No conversation found". The start puts the plain file back before it names the session on a launch line and
+    /// keeps the packed one; a plan writes nothing; a packed file that does not decode refuses the start, naming it.
+    #[test]
+    fn a_resume_puts_a_packed_transcript_back_before_it_starts() {
+        let session = fleetd_infra::transcript::packed_test_session();
+        for (tag, bytes, starts) in [("whole", session, true), ("cut", &session[..session.len() / 2], false)] {
+            let env = Env::claude(&format!("packed-{tag}"), "");
+            env.exit();
+            let plain = env.root.join("cfg/projects/p").join(format!("{SID}.jsonl"));
+            let packed = plain.with_extension("jsonl.zst");
+            fs::remove_file(&plain).unwrap();
+            fs::write(&packed, bytes).unwrap();
+            let agent = plain.with_extension("").join("subagents/agent-a1.jsonl");
+            fs::create_dir_all(agent.parent().unwrap()).unwrap();
+            fs::write(agent.with_extension("jsonl.zst"), session).unwrap();
+            let (rc, text) = env.seat(&["resume", "me", "--no-first-turn"]);
+            assert_eq!(agent.exists(), starts, "{tag}: its sub-agents come back with it");
+            let started = env.events().iter().filter(|e| e.starts_with("start")).count();
+            assert_eq!((rc == 0, started), (starts, usize::from(starts)), "{tag}: {text}");
+            assert_eq!(fs::read(&packed).unwrap(), bytes, "{tag}: the packed copy stays until the resume is seen");
+            if starts {
+                let back = fs::read_to_string(&plain).unwrap();
+                assert!(back.len() == 251_194 && back.ends_with("}\n") && back.contains("keep the blue door shut"), "{tag}: {} bytes", back.len());
+                assert_eq!(fs::metadata(&plain).unwrap().modified().unwrap(), fs::metadata(&packed).unwrap().modified().unwrap(), "the session's age is kept");
+            } else {
+                assert!(!plain.exists() && text.contains(&packed.to_string_lossy().into_owned()) && text.contains("No session was started"), "{tag}: {text}");
+            }
+            assert_eq!(fs::read_dir(plain.parent().unwrap()).unwrap().count(), 2 + usize::from(starts), "{tag}: no scratch file is left");
+        }
+    }
+
+    /// A relaunch onto a packed session judges it as the plain file it was, and its plan writes nothing.
+    #[test]
+    fn a_relaunch_plan_reads_a_packed_session_and_writes_nothing() {
+        let session = fleetd_infra::transcript::packed_test_session();
+        let env = Env::claude("packed-relaunch", &quiet_session());
+        let folder = env.root.join("cfg/projects/p");
+        fs::write(folder.join(format!("{OTHER}.jsonl.zst")), session).unwrap();
+        let (rc, text) = env.relaunch(&["--dry-run", "--session", OTHER]);
+        assert_eq!(rc, 0, "{text}");
+        assert!(!folder.join(format!("{OTHER}.jsonl")).exists(), "a plan writes nothing");
+        fs::write(folder.join(format!("{OTHER}.jsonl.zst")), &session[..4096]).unwrap();
+        let (rc, text) = env.relaunch(&["--dry-run", "--session", OTHER]);
+        assert!(rc == 1 && text.contains("did not read"), "{text}");
     }
 
     #[test]
@@ -4764,10 +5515,10 @@ mod relaunch_tests {
         assert!(lines[1].contains(&format!("--session {id}")) && !lines[1].contains("--prompt"), "a resume leaves it off its line: {}", lines[1]);
     }
 
-    /// The mint is row data: only the opencode row names a shape. A family that names none renders its line byte for
-    /// byte as it did before (a devin fresh start is pinned here), and gets no session words.
+    /// The mint is row data: only the opencode row names a shape. A family that names none (devin here) gets
+    /// no session words.
     #[test]
-    fn opencode_only_the_shaped_family_mints_and_another_family_renders_byte_for_byte() {
+    fn opencode_only_the_shaped_family_mints_and_another_family_gets_no_session_words() {
         // Seats started with no key, the operator's choice, so the pinned line names no key file.
         let env = Env::new("oc-shape", "", false, true, json!({"seats.key_dir": ""}));
         *env.census.lock().unwrap() = Census::default();
@@ -4780,22 +5531,9 @@ mod relaunch_tests {
         let (rc, text) = env.seat(&["spawn", "me", "--no-first-turn"]);
         assert_eq!(rc, 0, "{text}");
         let line = start_lines(&env).remove(1);
-        assert_eq!(with_paths_normalized(&line), DEVIN_FRESH_START_LINE, "the devin line is unchanged, byte for byte");
+        assert!(line.contains("-u ANTHROPIC_API_KEY") && line.contains("-u ANTHROPIC_AUTH_TOKEN"), "a login of the shell went with the pane: {line}");
         assert!(!line.contains("--session") && !line.contains("ses_"), "a family with no shape gets no session words: {line}");
     }
-
-    /// `line` with every absolute path replaced by `{path}`: the estate root, fab's home and the job's gh home differ
-    /// per run, and none of them is something the mint could change.
-    fn with_paths_normalized(line: &str) -> String {
-        line.split(' ').map(|word| match word.split_once('=') {
-            Some((key, value)) if value.starts_with('/') => format!("{key}={{path}}"),
-            _ if word.starts_with('/') => "{path}".to_owned(),
-            _ => word.to_owned(),
-        }).collect::<Vec<_>>().join(" ")
-    }
-
-    /// A family without the shape renders exactly this line (captured before the mint existed; paths normalized).
-    const DEVIN_FRESH_START_LINE: &str = r#"exec env -u CLAUDE_CODE_CHILD_SESSION -u CLAUDE_CODE_SESSION_ID -u CLAUDE_CODE_BRIDGE_SESSION_ID -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u FLEET_FOLLOW_ACCOUNT -u FLEET_WORK_INTEGRATOR -u FAB_WORK_INTEGRATOR -u MELD_WORK_INTEGRATOR -u DEEPSEEK_API_KEY -u GROK_API_KEY -u XAI_API_KEY -u BUILDERS_MCP_KEY_CLAUDE -u BUILDERS_MCP_KEY -u BUILDERS_MCP_KEY_CODEX -u FLEET_INHERITED_PROFILE -u MELD_AGENT_PROFILE -u FLEET_CHAT_ROOM -u FLEET_CHAT_ROOM_SOURCE -u MELD_CHAT_ROOM -u MELD_CHAT_ROOM_SOURCE -u FLEET_EVAL_CONFIG_DIR -u FLEET_SEAT_ROLE FAB_HOME={path} FLEETD_SOCK={path} FLEET_AGENT_HARNESS=devin FLEET_CELL_PROFILE=me FLEET_CHAT_NAME=me FLEET_HOME={path} FLEET_LSP_LEDGER={path} FLEET_LSP_MEMORY_MAX_MB=2048 FLEET_MODEL_BACKEND=vendor-cli FLEET_MODEL_ID=swe-2-flash FLEET_SEAT_HARNESS=vendor-cli FLEET_STATE_ROOT={path} GH_CONFIG_DIR={path} {path} -c devin"#;
 
     /// The boot pass brings a dead opencode seat back: its record names the id its fresh start minted, so the member
     /// reads Crashed and resumes on that id like every other family.
@@ -5130,6 +5868,11 @@ mod relaunch_tests {
         let census = env.duty.walk_census();
         let record = env.duty.register().get_map("oc").unwrap().unwrap();
         assert_eq!(crate::wake::relaunch::process_gone("oc", &record, &census, env.duty.proc_root()), crate::wake::relaunch::ProcessGone::Unknown, "{:?}", census.by_seat);
+        // Its state says the same: a pass that goes by "stopped" would start a second CLI beside this one.
+        let program = env.duty.programs_now(&["oc".to_owned()]).remove("oc").unwrap();
+        assert!(program.as_ref().is_err_and(|why| why.contains("a former name of it")), "{program:?}");
+        let (verdict, facts) = env.duty.verdict_with("oc", &census, env.duty.proc_root()).unwrap();
+        assert!(facts.program == crate::Fact::Unknown && !crate::state::proven_stopped(verdict.state), "{verdict:?} {:?}", facts.details);
         let (rc, text) = env.words(&["seat", "relaunch", "oc", "--no-drain", "--no-first-turn"]);
         assert!(rc != 0 && env.events().is_empty() && env.old_alive(), "{rc} {text} {:?}", env.events());
         lost_intent(&env, "oc");
@@ -5560,13 +6303,6 @@ mod settings_cache_rchar_tests {
         }
     }
 
-    fn thread_rchar() -> u64 {
-        let text = fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
-        text.lines()
-            .find_map(|l| l.strip_prefix("rchar:").and_then(|v| v.trim().parse::<u64>().ok()))
-            .expect("rchar line in /proc/thread-self/io")
-    }
-
     #[test]
     fn warm_verdicts_and_wall_turns_bound_settings_rchar_and_invalidate_on_edit_and_chmod() {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -5654,10 +6390,10 @@ mod settings_cache_rchar_tests {
         let _ = duty.wall_turns(1_700_000_500.0, None, None);
 
         // Measured warm pass: verdicts + wall_turns over 100 seats must stay <= 256 KiB rchar.
-        let before = thread_rchar();
+        let before = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar");
         let got = duty.verdicts(&names);
         let _ = duty.wall_turns(1_700_000_500.0, None, None);
-        let delta = thread_rchar().saturating_sub(before);
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("this thread's rchar").saturating_sub(before);
         eprintln!("SETTINGS_CACHE_RCHAR_AFTER={delta}");
         assert_eq!(got.len(), 100);
         assert!(

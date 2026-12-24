@@ -161,12 +161,8 @@ pub(crate) struct Live {
     pub(crate) floor: f64,
     pub(crate) any_project: Vec<String>,
     pub(crate) provider_families: Vec<String>,
-    #[allow(dead_code)]
     pub(crate) status_limit: u64,
-    #[allow(dead_code)]
     pub(crate) status_stale_max_s: f64,
-    #[allow(dead_code)]
-    pub(crate) lease_grace_s: u64,
     pub(crate) actuators_enabled: bool,
 }
 
@@ -253,7 +249,6 @@ impl Actuator {
             provider_families: s.capacity_provider_families,
             status_limit: s.custody_status_limit,
             status_stale_max_s: s.custody_status_stale_max_s,
-            lease_grace_s: s.custody_lease_grace_s,
             actuators_enabled: s.actuators_enabled,
         })
     }
@@ -751,22 +746,33 @@ impl Actuator {
         self.finish_act(ran)
     }
 
+    /// It gives the row back; it does not keep it free. Under `custody.trust` `yolo` the custody-outbox tick
+    /// (custodyserve `refill_on`) claims without being asked, so its next pass may hand the same row to a seat again under
+    /// a new receipt. To hold a row back, change the row or the trust, not only its claim.
     pub fn undo_claim(&self, receipt_id: &str, by: Option<&str>) -> Value {
+        // The answers the stored receipt decides alone come first: they read no estate and write nothing.
         let summary = match self.store_summary_refused() {
             Ok(doc) => doc,
             Err(r) => return refused_answer(&r),
         };
-        if let Some(rec) = receipt(&summary, receipt_id) {
-            let action = rec["payload"]["action"].as_str().unwrap_or("");
-            if action == "owner_handoff" {
-                if by != rec["payload"]["source"].as_str() {
-                    return err_answer("FAIL", "only the original owner may cancel an uncommitted owner handoff");
-                }
-                return err_answer(UNKNOWN, "owner handoff undo is not served by this build");
-            }
-            if matches!(action, "force" | "adopt") {
-                return err_answer(UNKNOWN, "native move undo is not served by this build");
-            }
+        let Some(rec) = receipt(&summary, receipt_id) else {
+            return err_answer(UNKNOWN, "receipt unread");
+        };
+        let Some(payload) = rec["payload"].as_object() else {
+            return err_answer(UNKNOWN, format!("receipt {receipt_id} payload is not an object"));
+        };
+        let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
+        if action == "owner_handoff" && by != payload.get("source").and_then(Value::as_str) {
+            return err_answer("FAIL", "only the original owner may cancel an uncommitted owner handoff");
+        }
+        if action == "adopt" && !by.is_some_and(|by| adoption_party(&rec["payload"], by)) {
+            return err_answer("FAIL", "only the previous owner or project lead may return this adoption");
+        }
+        if rec["state"].as_str() == Some("undone") {
+            return fields(answer("undone"), json!({"receipt_id": receipt_id, "replay": true}));
+        }
+        if matches!(action, "owner_handoff" | "force" | "adopt") {
+            return err_answer(UNKNOWN, format!("{action} undo is not served by this build"));
         }
         let raw = match self.read_refresh_evidence() {
             Ok(raw) => raw,
@@ -780,14 +786,8 @@ impl Actuator {
             if rec["state"].as_str() == Some("undone") {
                 return Ok((fields(answer("undone"), json!({"receipt_id": receipt_id, "replay": true})), true));
             }
-            let action = rec["payload"]["action"].as_str().unwrap_or("");
-            if rec["state"].as_str() != Some("acted") || !matches!(action, "claim" | "handoff") {
-                return Err(refused("FAIL", "receipt is not an active claim"));
-            }
+            undoable(doc, &rec)?;
             let after_state = rec["after"].clone();
-            if !after_state.is_object() || !same(doc, &after_state)? {
-                return Err(refused("FAIL", "newer work advanced the row or seat revision"));
-            }
             let row_id = rec["payload"]["row_id"].as_str().unwrap_or("").to_owned();
             let seat = rec["payload"]["seat"].as_str().unwrap_or("").to_owned();
             if snap["rows"].get(row_id.as_str()).is_none() || snap["seats"].get(seat.as_str()).is_none() {
@@ -820,6 +820,11 @@ impl Actuator {
             Ok((fields(answer("undone"), json!({"receipt_id": receipt_id})), true))
         });
         ran.unwrap_or_else(|r| refused_answer(&r))
+    }
+
+    pub fn may_return_adoption(&self, receipt_id: &str, caller: &str) -> Result<bool, String> {
+        let summary = self.store_summary_refused().map_err(|r| r.why)?;
+        Ok(receipt(&summary, receipt_id).is_some_and(|rec| adoption_party(&rec["payload"], caller)))
     }
 
     pub fn expire_leases(&self, snap: Option<&Value>, grace_s: Option<f64>, approve: bool) -> Value {
@@ -1025,7 +1030,7 @@ impl Actuator {
         old: Option<&str>,
         lead: Option<&str>,
         kind: &str,
-        undo: Option<String>,
+        undo: String,
         native: Option<NativeIntent>,
         native_now: impl FnOnce() -> Result<Value, String>,
         expected_lease: Option<&str>,
@@ -1125,7 +1130,7 @@ impl Actuator {
                 bump(doc, "row", row_id);
                 let ovr = override_insert(
                     doc, &rid, row_id, old.as_deref(), to, force, kind, lease.as_ref(), lead,
-                    undo.as_deref(),
+                    &undo,
                 )?;
                 // The receipt id contributes to the line length. Fit the actual append once, only after
                 // approval, and persist that exact witness before the append can become visible.
@@ -1356,15 +1361,16 @@ impl Actuator {
             recs.sort_by(|(ra, a), (rb, b)| {
                 b["at"].as_f64().partial_cmp(&a["at"].as_f64()).unwrap_or(std::cmp::Ordering::Equal).then_with(|| rb.cmp(ra))
             });
-            recs.into_iter().take(limit).map(|(rid, rec)| receipt_public(rid, rec, doc)).collect()
-        })
-    }
-
-    pub fn acts(&self, limit: usize) -> Value {
-        self.list_table("acts", limit, |doc| {
-            let mut rows: Vec<&Value> = doc["ledger"].as_array().into_iter().flatten().collect();
-            rows.sort_by_key(|r| std::cmp::Reverse(r["seq"].as_u64().unwrap_or(0)));
-            rows.into_iter().take(limit).cloned().collect()
+            recs.into_iter()
+                .take(limit)
+                .map(|(rid, rec)| {
+                    let mut item = receipt_public(rid, rec, doc);
+                    if undoable(doc, rec).is_ok() {
+                        item["undo"] = Value::String(format!("fleet undo custody:{rid}"));
+                    }
+                    item
+                })
+                .collect()
         })
     }
 
@@ -1749,6 +1755,25 @@ fn next_iid(doc: &mut Value, counter: &str) -> u64 {
     next
 }
 
+/// Whether `rec` is a claim or handoff that acted and still stands as it left the row and the seat, or why it cannot be
+/// undone: what `undo_claim` asks before it moves anything and `digest` asks before it offers the command.
+fn undoable(doc: &Value, rec: &Value) -> Result<(), Refused> {
+    let action = rec["payload"]["action"].as_str().unwrap_or("");
+    if rec["state"].as_str() != Some("acted") || !matches!(action, "claim" | "handoff") {
+        return Err(refused("FAIL", "receipt is not an active claim"));
+    }
+    if !rec["after"].is_object() || !same(doc, &rec["after"])? {
+        return Err(refused("FAIL", "newer work advanced the row or seat revision"));
+    }
+    Ok(())
+}
+
+fn adoption_party(payload: &Value, caller: &str) -> bool {
+    !caller.is_empty()
+        && payload["action"].as_str() == Some("adopt")
+        && ["source", "lead"].iter().any(|k| payload[*k].as_str().is_some_and(|s| s.to_lowercase() == caller.to_lowercase()))
+}
+
 /// A stored receipt, raw shape plus its id: {id, payload, state, before, after, at, iid}.
 fn receipt(doc: &Value, rid: &str) -> Option<Value> {
     let mut out = doc["receipts"].get(rid)?.as_object()?.clone();
@@ -1941,7 +1966,7 @@ fn override_insert(
     kind: &str,
     lease: Option<&Value>,
     lead: Option<&str>,
-    undo: Option<&str>,
+    undo: &str,
 ) -> Result<Value, Refused> {
     let stale: Vec<String> = override_items(doc)
         .into_iter()
@@ -1973,7 +1998,7 @@ fn override_insert(
         "displaced": lease.and_then(|l| l["receipt_id"].as_str()),
         "displaced_action": displaced_action,
         "lead": lead,
-        "undo": undo.map_or_else(|| format!("fleet undo custody:{rid}"), str::to_owned),
+        "undo": undo,
         "at": crate::clock::now(), "active": true,
     });
     overrides_items_mut(doc)?.insert(id.to_string(), rec.clone());
@@ -2157,10 +2182,13 @@ pub fn row_reason(row: &Value, seat: &str) -> Result<Option<(String, bool)>, &'s
     Ok(None)
 }
 
-/// The lead checks work before proposing an owner. No claim (even the current holder's)
-/// can be reused, and an unread blocker is not evidence of readiness.
-pub fn clear_for_offer(row: &Value) -> bool {
-    matches!(row_hold(row, None), Ok(None))
+/// Why no seat may be offered the row, None when one may. The lead checks work before proposing an owner: no claim (even the
+/// current holder's) can be reused, and an unread blocker is not evidence of readiness.
+pub fn offer_hold(row: &Value) -> Option<String> {
+    match row_hold(row, None) {
+        Ok(hold) => hold.map(|(why, _)| why),
+        Err(why) => Some(why.to_owned()),
+    }
 }
 
 fn row_hold(row: &Value, seat: Option<&str>) -> Result<Option<(String, bool)>, &'static str> {
@@ -2198,6 +2226,10 @@ pub fn row_blocker(row: &Value) -> Option<(String, bool)> {
 }
 
 pub(crate) fn row_block(row: &Value) -> Result<Option<(String, bool)>, ()> {
+    row_block_in(row, crate::archive::home_dir)
+}
+
+fn row_block_in(row: &Value, archives: impl FnOnce() -> Option<PathBuf>) -> Result<Option<(String, bool)>, ()> {
     let empty = Vec::new();
     let blockers = match row.get("operation_blockers") {
         None | Some(Value::Null) => &empty,
@@ -2239,7 +2271,13 @@ pub(crate) fn row_block(row: &Value) -> Result<Option<(String, bool)>, ()> {
         .as_array()
         .is_some_and(|a| !a.is_empty())
     {
-        return Ok(Some(("task comment archives unread".into(), true)));
+        let read = archives().ok_or_else(String::new).and_then(|dir| crate::archive::archived(row, &dir, blocked_comment));
+        match read {
+            Ok(None) => {}
+            Ok(Some(found)) => return Ok(Some((format!("blocked: {found}"), false))),
+            Err(why) if why.is_empty() => return Ok(Some(("task comment archives unread: no fab home is named".into(), true))),
+            Err(why) => return Ok(Some((format!("task comment archives unread: {why}"), true))),
+        }
     }
     for comment in row["comments"]
         .as_array()
@@ -2268,6 +2306,12 @@ fn blocked_line(line: &str) -> Option<String> {
 }
 
 pub fn standdown_hold(row: &Value, now: f64, lift_max_s: f64) -> Option<(String, bool)> {
+    row.as_object().and_then(|row| standdown_hold_map(row, now, lift_max_s))
+}
+
+/// [`standdown_hold`] over a row already read as a mapping: a seat's rows arrive as a `Map` (the task fold's `ViewMap`),
+/// and wrapping each one back in a `Value` to ask this would clone the row per candidate at every look (task/6062).
+pub fn standdown_hold_map(row: &Map<String, Value>, now: f64, lift_max_s: f64) -> Option<(String, bool)> {
     let raw = row.get("standdown").filter(|v| !v.is_null())?;
     let unreadable = |why: &str| Some((format!("stood down, but the stand-down does not read ({why})"), true));
     let Some(sd) = raw.as_object() else { return unreadable("not a mapping") };
@@ -2516,6 +2560,31 @@ fn antigravity_rooms<'a>(seat: &Value, rooms: &'a [Value], fam_map: &BTreeMap<St
 #[cfg(test)]
 mod work_status_tests {
     use super::*;
+
+    // danger: refusal: a row its seat stood down is handed out again once the line that says so moves to an archive.
+    #[test]
+    fn an_archived_block_holds_a_row_and_a_quiet_history_does_not() {
+        let dir = std::env::temp_dir().join(format!("g5-archived-block-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let archived = |first: &str, trigger: usize| {
+            let mut row = json!({"id": "project-b/7", "status": "open", "comments": [{"text": first}, {"text": "x".repeat(300)}, {"text": "last"}]});
+            crate::archive::Archive { dir: Some(dir.clone()), trigger, cap: 4096 }.fit(row.as_object_mut().unwrap()).unwrap();
+            assert!(!row["comment_archives"].as_array().unwrap().is_empty(), "{row}");
+            row
+        };
+        let read = |row: &Value| row_block_in(row, || Some(dir.clone())).unwrap();
+        // The second trigger is under one reference's own size, so the references fold into an index.
+        for trigger in [330, 120] {
+            assert_eq!(read(&archived("shipped 1616cbac", trigger)), None, "{trigger}");
+            assert_eq!(read(&archived("BLOCKED: waits for the box", trigger)), Some(("blocked: waits for the box".into(), false)), "{trigger}");
+        }
+        let mut other = archived("deployed", 330);
+        other["id"] = json!("project-b/8");
+        assert!(read(&other).is_some_and(|(_, unknown)| unknown), "another task's archive is no proof");
+        let lost = archived("landed", 330);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(read(&lost).is_some_and(|(why, unknown)| unknown && why.contains("is missing")));
+    }
 
     /// A native record's clock (`active`, revised after it ran late; `late`) is folded to `in_progress` by
     /// union::task_row, but it is no seat at work: the placement door reads record::work_status, as the board and

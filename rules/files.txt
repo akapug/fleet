@@ -7,6 +7,7 @@ chat_delivery.ts
 class_brief.ts
 compaction_block.ts
 credential_read.ts
+cut_text.ts
 door_notes.ts
 drain_note.ts
 fable_spawn.ts
@@ -23,7 +24,9 @@ max_command_chars.ts
 meld_first.ts
 memory_stamp.ts
 mood_ask.ts
+orca_send_note.ts
 owed_asks.ts
+owing_stop.ts
 owner_door.ts
 pane_typing.ts
 pkill_pattern.ts
@@ -47,7 +50,6 @@ speaker_line.ts
 stash_lane.ts
 state_claim.ts
 stop_clean.ts
-stop_midland.ts
 stop_quiet.ts
 subagent_cap.ts
 teammate_note.ts

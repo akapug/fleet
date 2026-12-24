@@ -1,5 +1,6 @@
 //! The capacity model: who may run how many lanes, and from what.
 
+use fleetd_infra::filecache::FileStamp;
 use crate::board::LiveReader;
 use crate::clock::Clock;
 use crate::settings::Settings;
@@ -224,7 +225,8 @@ pub struct Inputs {
     /// The lane cuts the main-seat pace made and that stand now: seat -> (lanes, until). A pace-owned limit, composed with the
     /// hard ceilings (`ceiling_under`) so it bounds a seat's own word at every door, and left out wherever the ceilings are
     /// (`cap_before_ceilings`), so the pace judges from the authorization and never from its own last cut.
-    pub pace_cuts: BTreeMap<String, (u64, f64)>,
+    /// A pre-wall drain (crate::autoswitch::drain) stands here as a cut to 0 lanes, its third word saying which it is.
+    pub pace_cuts: BTreeMap<String, (u64, f64, &'static str)>,
     pub(crate) pace_unread: Option<String>,
     shares: BTreeMap<String, Share>,
 }
@@ -292,7 +294,7 @@ impl Inputs {
         inputs.measured = crate::usagefold::published_ceilings(root, now);
         // An unread cut leaves the authorization standing, but the board must say why.
         if let Ok(s) = &inputs.settings {
-            match crate::autoswitch::pace_trims_with(root, s, now) {
+            match crate::autoswitch::lane_cuts_with(root, s, now) {
                 Ok(cuts) => inputs.pace_cuts = cuts,
                 Err(why) => inputs.pace_unread = Some(why),
             }
@@ -372,7 +374,7 @@ impl Inputs {
     pub fn next_expiry(&self) -> Option<f64> {
         let words = self.words.values().chain(self.ceilings.values()).filter_map(|w| w.ends);
         let budgets = self.budgets.values().filter_map(|b| self.clock.day_end(b.valid_until.as_deref()?));
-        let cuts = self.pace_cuts.values().map(|(_, until)| *until);
+        let cuts = self.pace_cuts.values().map(|(_, until, _)| *until);
         words
             .chain(budgets)
             .chain(cuts)
@@ -402,7 +404,7 @@ impl Inputs {
             credit: self.credit.clone(),
             agy_room: self.agy_room.clone(),
             measured: self.measured.clone(),
-            pace_cuts: self.pace_cuts.iter().filter(|(_, (_, until))| *until > when).map(|(s, c)| (s.clone(), *c)).collect(),
+            pace_cuts: self.pace_cuts.iter().filter(|(_, (_, until, ..))| *until > when).map(|(s, c)| (s.clone(), *c)).collect(),
             pace_unread: self.pace_unread.clone(),
             shares: BTreeMap::new(),
             clock,
@@ -514,7 +516,7 @@ impl Inputs {
         }
     }
 
-    fn own_word(&self, seat: &str) -> Option<i64> {
+    pub(crate) fn own_word(&self, seat: &str) -> Option<i64> {
         self.words.get(seat).and_then(CapWord::standing)
     }
 
@@ -547,8 +549,8 @@ impl Inputs {
             .filter_map(|w| w.standing().filter(|n| *n >= 0).map(|n| (n as u64, w)))
             .map(|(n, w)| Bound { lanes: n, said: format!("ceiling {}={n}", w.name), until: w.ends.map(crate::clock::utc_stamp) });
         // The main-seat pace's lane cut is the pace's own limit, never an ambient measured one: it bounds the own word too.
-        let cut = self.pace_cuts.get(seat).filter(|(_, until)| *until > self.clock.now)
-            .map(|(n, until)| Bound { lanes: *n, said: format!("pace cut {seat}={n}"), until: Some(crate::clock::utc_stamp(*until)) });
+        let cut = self.pace_cuts.get(seat).filter(|(_, until, _)| *until > self.clock.now)
+            .map(|(n, until, what)| Bound { lanes: *n, said: format!("{what} {seat}={n}"), until: Some(crate::clock::utc_stamp(*until)) });
         words.chain(cut).min_by_key(|b| b.lanes).filter(|b| cap.lanes_over(b.lanes))
     }
 
@@ -941,49 +943,14 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 const REGISTER_CACHE_CAP: usize = 1024;
-const REGISTER_RACY_S: f64 = 2.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct RegisterFileStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mode: u32,
-    mtime_ns: i128,
-    ctime_ns: i128,
-}
 
-type RegisterFileCache = HashMap<PathBuf, (RegisterFileStamp, Arc<Value>)>;
+type RegisterFileCache = HashMap<PathBuf, (FileStamp, Arc<Value>)>;
 
 static REGISTER_FILE_CACHE: OnceLock<Mutex<RegisterFileCache>> = OnceLock::new();
 
 fn register_file_cache() -> &'static Mutex<RegisterFileCache> {
     REGISTER_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn register_file_stat(path: &Path, now_s: f64) -> Option<(RegisterFileStamp, bool)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::symlink_metadata(path).ok()?;
-        if !m.is_file() {
-            return None;
-        }
-        let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
-        let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
-        let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
-            .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-        let settled = now_s - changed >= REGISTER_RACY_S;
-        Some((
-            RegisterFileStamp { dev: m.dev(), ino: m.ino(), len: m.len(), mode: m.mode(), mtime_ns, ctime_ns },
-            settled,
-        ))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, now_s);
-        None
-    }
 }
 
 /// One seat's register record as the register reads it: from the first folder of [`register_dirs`] that holds a file
@@ -1002,7 +969,7 @@ pub(crate) fn register_record(root: &Path, s: &Settings, seat: &str) -> Option<A
 }
 
 fn read_register_doc_cached(path: &Path, now_s: f64) -> Result<Arc<Value>, String> {
-    let before = register_file_stat(path, now_s);
+    let before = fleetd_infra::filecache::settled_file_at(path, now_s);
     if let Some((stamp, true)) = before {
         if let Ok(cache) = register_file_cache().lock() {
             if let Some((cached_stamp, doc)) = cache.get(path) {
@@ -1020,7 +987,7 @@ fn read_register_doc_cached(path: &Path, now_s: f64) -> Result<Arc<Value>, Strin
             let doc = Arc::new(val);
             if let Ok(mut cache) = register_file_cache().lock() {
                 if let Some((stamp, true)) = before {
-                    if register_file_stat(path, now_s).is_some_and(|(after, settled)| settled && after == stamp) {
+                    if fleetd_infra::filecache::settled_file_at(path, now_s).is_some_and(|(after, settled)| settled && after == stamp) {
                         if cache.len() >= REGISTER_CACHE_CAP && !cache.contains_key(path) {
                             cache.clear();
                         }
@@ -1386,7 +1353,7 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
         i.measured = BTreeMap::from([("a".to_owned(), (1, sip.to_owned())), ("c".to_owned(), (1, sip.to_owned()))]);
         // Control: an ordinary own word of 10 with no pace cut still ignores an ambient measured ceiling of 1.
         assert_eq!(i.spawn_limit("c").unwrap().limit, Limit::Lanes(10));
-        i.pace_cuts = BTreeMap::from([("a".to_owned(), (6, until)), ("z".to_owned(), (6, until))]);
+        i.pace_cuts = BTreeMap::from([("a".to_owned(), (6, until, "pace cut")), ("z".to_owned(), (6, until, "pace cut"))]);
         for read in [i.spawn_limit("a").unwrap().limit, i.spawn_door("a").unwrap().cap, i.door("a").unwrap().cap, i.limit("a").unwrap().limit] {
             assert_eq!(read, Limit::Lanes(6));
         }
@@ -1396,7 +1363,7 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
         // A hard cap lower than the cut stays; a cap of zero stays zero; a lapsed cut leaves the word and the hard cap alone.
         let hard = |cap: &str, cut: Option<f64>| {
             let mut h = inputs(json!({"subagent_cap.by_family": ["a=10"], "subagent_cap.ceiling": [format!("a={cap}")]}), vec![seat("a", "flash")]);
-            h.pace_cuts = cut.map(|u| BTreeMap::from([("a".to_owned(), (6, u))])).unwrap_or_default();
+            h.pace_cuts = cut.map(|u| BTreeMap::from([("a".to_owned(), (6, u, "pace cut"))])).unwrap_or_default();
             h.spawn_limit("a").unwrap().limit
         };
         assert_eq!(hard("2", Some(until)), Limit::Lanes(2));

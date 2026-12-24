@@ -793,8 +793,7 @@ mod tests {
         );
 
         // Cache must report live entries and finite bounds through proc_environ_cache_reading().
-        let entry = proc_environ_cache_reading();
-        assert_eq!(entry.owner, "front.caller.proc_environ");
+        let entry = crate::census_row::of("front.caller.proc_environ", || vec![proc_environ_cache_reading()]);
         assert_eq!(entry.source_field, "caller.rs:ProcEnvironCache::entries");
         assert!(entry.entries >= 1 && entry.bytes.is_some_and(|b| b > 0), "expected live entry: {entry:?}");
         assert!(entry.bound.is_some() && entry.bound_bytes.is_some(), "cache must report finite bounds: {entry:?}");

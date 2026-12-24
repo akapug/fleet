@@ -130,8 +130,9 @@ impl<T: Send + 'static> HeldStep<T> {
         let (tx, rx) = mpsc::channel();
         let inner = Arc::clone(&self.inner);
         let sess = session.to_string();
+        let duty = format!("whisper-{}", self.name);
         let spawned = std::thread::Builder::new()
-            .name(format!("whisper-{}", self.name))
+            .name(duty.clone())
             .spawn(move || {
                 struct DropGuard<'a, U>(&'a CarryBox<U>);
                 impl<U> Drop for DropGuard<'_, U> {
@@ -140,7 +141,7 @@ impl<T: Send + 'static> HeldStep<T> {
                     }
                 }
                 let _guard = DropGuard(&inner);
-                let out = work();
+                let out = fleetd_infra::dutyio::fold(&duty, work);
                 if let Err(mpsc::SendError(late)) = tx.send(out) {
                     inner.store_carry(&sess, late);
                 }
@@ -160,6 +161,12 @@ impl<T: Send + 'static> HeldStep<T> {
 pub(crate) fn state_step() -> &'static HeldStep<Option<String>> {
     static STEP: OnceLock<HeldStep<Option<String>>> = OnceLock::new();
     STEP.get_or_init(|| HeldStep::new("state"))
+}
+
+/// Process-wide held runner for the refusal tell's count (crate::refusaltell), under the state lane's wall.
+pub(crate) fn refusal_step() -> &'static HeldStep<Option<crate::refusaltell::Tell>> {
+    static STEP: OnceLock<HeldStep<Option<crate::refusaltell::Tell>>> = OnceLock::new();
+    STEP.get_or_init(|| HeldStep::new("refusals"))
 }
 
 /// Process-wide held runner for the prompt JIT store resolve (`inject.store_wall_ms`).

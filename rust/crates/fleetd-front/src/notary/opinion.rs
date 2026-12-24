@@ -2,6 +2,7 @@
 
 use super::chain::{each_line, int, num, open, row, text, Cursor, Look};
 use super::Limits;
+use fleetd_infra::mask::{mask_output, mask_text};
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -30,7 +31,6 @@ struct Rules {
     reads: Regex,
     refused: Regex,
     job: Regex,
-    assigned: Regex,
 }
 
 fn rules() -> &'static Rules {
@@ -46,7 +46,6 @@ fn rules() -> &'static Rules {
             reads: re(r"(?i)^\s*(cat|head|tail|less|more|ls|grep|rg|find|wc|stat|file|tree|du|df|date|pwd|whoami|id|which|echo)\b"),
             refused: re(r"(?i)BLOCKED|refused|denied|not permitted|no new privileges|Permission denied|No such file|Operation not permitted|Read-only file system|command not found|exit code [1-9]|EROFS|EACCES"),
             job: re(r"\bjob_[0-9a-f]{24}\b"),
-            assigned: re(r#"(?i)\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS)[A-Z0-9_]*)(\s*[=:]\s*)[^\s"']+"#),
         }
     })
 }
@@ -325,12 +324,39 @@ pub fn digest(entries: &[Entry], since: Option<f64>, until: Option<f64>, mut emb
     ]
 }
 
-/// `_masked`: a NAME=value whose name says key, token, secret or password shows its name and masks its value.
-pub fn masked(text_: &str) -> String {
-    rules().assigned.replace_all(text_, "${1}${2}[masked]").into_owned()
+/// The digest as every door shows it: the texts of the calls worth a look, and of their results, with their secrets masked
+/// (fleetd_infra::mask). The record keeps them as they were written.
+pub fn masked_digest(d: Vec<(String, PyJson)>) -> Vec<(String, PyJson)> {
+    let call = |call: PyJson| match call {
+        PyJson::Object(pairs) => PyJson::Object(pairs.into_iter().map(|(k, v)| match v {
+            PyJson::Str(s) if k == "text" => (k, PyJson::str(&mask_text(&s))),
+            PyJson::Str(s) if k == "result" => (k, PyJson::str(&mask_output(&s))),
+            other => (k, other),
+        }).collect()),
+        other => other,
+    };
+    d.into_iter().map(|(name, value)| match value {
+        PyJson::Array(calls) if name == "worth" => (name, PyJson::Array(calls.into_iter().map(call).collect())),
+        other => (name, other),
+    }).collect()
 }
 
-/// `digest_lines`: the digest for a person, each line tagged record or opinion.
+/// The masked digest as the Signing page asks for it: with the `count` newest calls, newest first, their texts masked too.
+pub fn page_digest(d: Vec<(String, PyJson)>, count: usize) -> Vec<(String, PyJson)> {
+    let shown = |call: &PyJson| match call {
+        PyJson::Object(pairs) => PyJson::Object(pairs.iter().filter(|(k, _)| ["seq", "t", "tool", "kind", "failed", "text"].contains(&k.as_str())).map(|(k, v)| (k.clone(), match v {
+            PyJson::Str(s) if k == "text" => PyJson::str(&mask_text(s)),
+            other => other.clone(),
+        })).collect()),
+        other => other.clone(),
+    };
+    d.into_iter().map(|(name, value)| match value {
+        PyJson::Array(calls) if name == "calls_sorted" => ("newest".into(), PyJson::Array(calls.iter().rev().take(count).map(shown).collect())),
+        other => (name, other),
+    }).collect()
+}
+
+/// `digest_lines`: the digest for a person, each line tagged record or opinion. It prints the texts it is given (`masked_digest`).
 pub fn digest_lines(seat: &str, d: &[(String, PyJson)]) -> Vec<String> {
     let get = |k: &str| d.iter().find(|(n, _)| n == k).map(|(_, v)| v).unwrap_or(&PyJson::Null);
     let n = |v: &PyJson| int(Some(v)).unwrap_or(0);
@@ -363,7 +389,7 @@ pub fn digest_lines(seat: &str, d: &[(String, PyJson)]) -> Vec<String> {
     for c in list(get("worth")) {
         let s = |k: &str| c.get(k).and_then(PyJson::as_str).unwrap_or("").to_string();
         let tool = c.get("tool").and_then(PyJson::as_str).unwrap_or("None");
-        out.push(format!("    record entry {}  {tool}  {}", n(c.get("seq").unwrap_or(&PyJson::Null)), masked(&s("text"))));
+        out.push(format!("    record entry {}  {tool}  {}", n(c.get("seq").unwrap_or(&PyJson::Null)), s("text")));
         let mut why: Vec<String> = list(c.get("flags").unwrap_or(&PyJson::Null)).iter().filter_map(|f| f.as_str().map(str::to_owned)).collect();
         if s("kind") == "network" {
             why.push("network".into());
@@ -372,7 +398,7 @@ pub fn digest_lines(seat: &str, d: &[(String, PyJson)]) -> Vec<String> {
             why.push("failed or refused".into());
         }
         let res = match int(c.get("result_seq")) {
-            Some(rs) if rs != 0 => format!(" | result entry {rs}: {}", cut(&masked(&s("result")).replace('\n', " "), 90)),
+            Some(rs) if rs != 0 => format!(" | result entry {rs}: {}", cut(&s("result").replace('\n', " "), 90)),
             _ => String::new(),
         };
         out.push(format!("      opinion  {}{res}", why.join(", ")));
@@ -474,6 +500,7 @@ impl Window {
     }
 
     /// Keep the window on disk: a window that cannot be written is still served, and the next start reads whole.
+    // writes: fleet's own
     fn save(&mut self) {
         let Some(at) = self.checkpoint.clone() else { return };
         let Ok(data) = serde_json::to_vec(&*self) else { return };

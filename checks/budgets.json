@@ -559,13 +559,6 @@
       "max_hub_cpu_s": 0.5
     },
     {
-      "scenario": "fleet-throughput-flags",
-      "max_resident_spawns": 0,
-      "max_resident_execs": 0,
-      "max_execs": 8,
-      "max_hub_cpu_s": 0.5
-    },
-    {
       "scenario": "fleet-who-flags",
       "max_resident_spawns": 0,
       "max_resident_execs": 0,

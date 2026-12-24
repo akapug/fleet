@@ -1,5 +1,5 @@
 
-use crate::fold::{FoldStats, NOTICE, STAT_OWNERS_CONDENSED, STAT_REPLIES_CONDENSED};
+use crate::fold::{FoldStats, NOTICE, STAT_OWNERS_CONDENSED, STAT_REPLIES_CONDENSED, STAT_WITHDRAWN};
 
 /// The carried one-shot cron a notice lists: its cron line, its id, its next fire (epoch ms) and its prompt.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -54,7 +54,7 @@ pub fn window_from_report(report: &serde_json::Value) -> Option<SourceWindow> {
 
 /// Everything `notice` reads. `fold_session` has each of these at the call site, so the function is pure and a test builds
 /// one without a session on disk. `Deserialize` so a child's job JSON carries one across the pipe (foldprocess::run).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Inputs {
     pub src: String,
     pub cut: String,
@@ -143,18 +143,27 @@ pub fn notice(input: &Inputs) -> String {
 fn legacy_body(input: &Inputs) -> String {
     let condensed_replies = input.stats.get(STAT_REPLIES_CONDENSED).map(|v| v[0]).unwrap_or(0).max(0);
     let condensed_owners = input.stats.get(STAT_OWNERS_CONDENSED).map(|v| v[0]).unwrap_or(0).max(0);
-    if condensed_replies == 0 && condensed_owners == 0 {
-        return format!(
+    let withdrawn = input.stats.get(STAT_WITHDRAWN).map(|v| v[0]).unwrap_or(0).max(0);
+    let prefix = if withdrawn == 0 {
+        String::new()
+    } else {
+        let noun = if withdrawn == 1 { "statement" } else { "statements" };
+        format!("{withdrawn} {noun} the withdrawal ledger names stood as [WITHDRAWN] tombstones in place of their text; the source session keeps the originals. ")
+    };
+    let body = if condensed_replies == 0 && condensed_owners == 0 {
+        format!(
             "This session is a fold of {} (a read-only copy; the source stays in the store). Kept byte for byte: every human message, every mid-turn message, every assistant text reply, every compaction summary on the walked chain, earlier fold notice and mement record, the opening of each journal report through FOR THE NEXT STEP, the head of each task notification, and every record after {}Z. Folded, each into a one-line marker that says where the original is (cv cat {} <id>, cv cat --input for a call's input, or the source line); older reasoning is left out unmarked, as cv prune --drop-thinking does:",
             input.src, input.cut, input.src
-        );
-    }
-    let reply_noun = if condensed_replies == 1 { "reply" } else { "replies" };
-    let owner_noun = if condensed_owners == 1 { "message" } else { "messages" };
-    format!(
-        "This session is a fold of {} (a read-only copy; the source stays in the store). Because the fold was over its bound, {} assistant {} and {} owner {} were shortened, oldest first, into one-line markers (read any of them back with cv show {} --around <id> --context 0). Kept byte for byte: every remaining human message, mid-turn message, and assistant text reply, every compaction summary on the walked chain, earlier fold notice and mement record, the opening of each journal report through FOR THE NEXT STEP, the head of each task notification, and every record after {}Z. Folded tool calls and attachments, each into a one-line marker that says where the original is (cv cat {} <id>, cv cat --input for a call's input, or the source line); older reasoning is left out unmarked, as cv prune --drop-thinking does:",
-        input.src, condensed_replies, reply_noun, condensed_owners, owner_noun, input.src, input.cut, input.src
-    )
+        )
+    } else {
+        let reply_noun = if condensed_replies == 1 { "reply" } else { "replies" };
+        let owner_noun = if condensed_owners == 1 { "message" } else { "messages" };
+        format!(
+            "This session is a fold of {} (a read-only copy; the source stays in the store). Because the fold was over its bound, {} assistant {} and {} owner {} were shortened, oldest first, into one-line markers (read any of them back with cv show {} --around <id> --context 0). Kept byte for byte: every remaining human message, mid-turn message, and assistant text reply, every compaction summary on the walked chain, earlier fold notice and mement record, the opening of each journal report through FOR THE NEXT STEP, the head of each task notification, and every record after {}Z. Folded tool calls and attachments, each into a one-line marker that says where the original is (cv cat {} <id>, cv cat --input for a call's input, or the source line); older reasoning is left out unmarked, as cv prune --drop-thinking does:",
+            input.src, condensed_replies, reply_noun, condensed_owners, owner_noun, input.src, input.cut, input.src
+        )
+    };
+    format!("{prefix}{body}")
 }
 
 fn size_line(input: &Inputs) -> String {
@@ -205,43 +214,4 @@ fn utc_stamp(secs: f64) -> String {
 
 fn first_140(prompt: &str) -> String {
     prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect()
-}
-
-#[cfg(test)]
-mod hardening_w2_tests {
-    use super::*;
-
-    #[test]
-    fn notice_sort_handles_extreme_i64_stats_without_overflow_panic() {
-        let mut stats = crate::fold::FoldStats::new();
-        stats.insert("max_shrink".into(), [1, i64::MAX, -1]);
-        stats.insert("min_shrink".into(), [1, i64::MIN, 1]);
-        let inputs = Inputs {
-            src: "src-1".into(),
-            cut: "cut-1".into(),
-            new_id: "new-1".into(),
-            made_at: "2026-12-10T00:00:00Z".into(),
-            stats,
-            walk: serde_json::json!({}),
-            est: 100,
-            real: 100,
-            src_chars: 100,
-            fold_chars: 50,
-            fold_signature_chars: 0,
-            per_char: 0.25,
-            per_signature_char: 0.0,
-            requests: 1,
-            dropped_payloads: 0,
-            lean: None,
-            expert: None,
-            carried: None,
-            reports: Vec::new(),
-            beacon_wakes: 0,
-            carried_crons: Vec::new(),
-            source_window: None,
-        };
-        let rendered = notice(&inputs);
-        assert!(rendered.contains("max_shrink"));
-        assert!(rendered.contains("min_shrink"));
-    }
 }

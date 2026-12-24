@@ -7,6 +7,8 @@
 //! gaps and device age. `write_unknown_bps` substitutes for missing/stale device evidence;
 //! `write_cold_bps` charges unobserved jobs. Above `write_writer_bps`, free bandwidth wins
 //! within a placement tier. Peaks age out at `write_history_ms`, capped at `write_max_kinds`.
+//! A kind whose measured peak is under `write_writer_bps` hardly writes: it is judged by the I/O stall bar
+//! `write_light_io_max_pct` where that is above the shared one; a kind with no measured peak keeps the shared one.
 //! All keys use the `placement.` namespace; the live settings override startup policy.
 use crate::{
     compiler_use::KindKey,
@@ -41,6 +43,11 @@ pub(crate) const CLAIM: &str = "write_reserved_bps";
 const SPEED: &str = "disk_speed";
 const DEVICE: &str = "hot_io";
 
+/// The I/O stall bar (full avg60, percent) of a kind that hardly writes.
+pub(crate) const LIGHT_IO: &str = "placement.write_light_io_max_pct";
+/// A chosen start, not a measured limit: above a slow disk's ordinary stall, below one that has all its tasks waiting most of the time.
+const DEFAULT_LIGHT_IO_MAX_PCT: f64 = 40.0;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Policy {
     budget_pct: u64,
@@ -52,6 +59,7 @@ pub(crate) struct Policy {
     cold_bps: u64,
     unknown_bps: u64,
     writer_bps: u64,
+    light_io_pct: f64,
 }
 
 pub(crate) fn validate(key: &str, value: &Value) -> Result<(), String> {
@@ -65,6 +73,9 @@ pub(crate) fn validate(key: &str, value: &Value) -> Result<(), String> {
         | "placement.write_cold_bps"
         | "placement.write_unknown_bps"
         | "placement.write_writer_bps" => value.as_u64().is_some_and(|v| v > 0),
+        LIGHT_IO => {
+            return if value.as_f64().is_some_and(|v| (0.0..=100.0).contains(&v)) { Ok(()) } else { Err(format!("{key} must be 0..=100 (0: one bar for every kind)")) };
+        }
         _ => return Err(format!("unknown write policy {key}")),
     };
     if valid {
@@ -106,6 +117,8 @@ impl Policy {
             cold_bps: get("placement.write_cold_bps", 1_000_000),
             unknown_bps: get("placement.write_unknown_bps", 6_000_000),
             writer_bps: get("placement.write_writer_bps", 2_000_000),
+            light_io_pct: snap.settings.get(LIGHT_IO).or_else(|| config.extra.get(LIGHT_IO))
+                .filter(|v| validate(LIGHT_IO, v).is_ok()).and_then(Value::as_f64).unwrap_or(DEFAULT_LIGHT_IO_MAX_PCT),
         }
     }
 
@@ -282,12 +295,20 @@ impl Policy {
         true
     }
 
-    pub(crate) fn demand(self, snap: &StoreSnapshot, kind: &KindKey, now: u64) -> u64 {
+    fn measured(self, snap: &StoreSnapshot, kind: &KindKey, now: u64) -> Option<u64> {
         snap.extra
             .get(BOOK)
             .and_then(|b| b.get(key(kind)))
             .and_then(|row| fresh(row, now, self.history_ms))
-            .unwrap_or(self.cold_bps)
+    }
+
+    pub(crate) fn demand(self, snap: &StoreSnapshot, kind: &KindKey, now: u64) -> u64 {
+        self.measured(snap, kind, now).unwrap_or(self.cold_bps)
+    }
+
+    /// The I/O stall bar of its own a kind has: its runs were measured and hardly write.
+    pub(crate) fn light_io_bar(self, snap: &StoreSnapshot, kind: &KindKey, now: u64) -> Option<f64> {
+        self.measured(snap, kind, now).filter(|bps| *bps < self.writer_bps).map(|_| self.light_io_pct)
     }
 
     // The new scope owned zero bytes at the pre-dispatch probe. Use that earlier node

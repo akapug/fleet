@@ -1,6 +1,6 @@
 # Land a lane
 
-`fleet land` takes the branch you are on, merges main into it, runs your project's test command through Fab, and pushes to main if the test passes. If the test fails, it refuses and main does not move.
+`fleet land` takes the branch you are on, merges main into it, runs your project's test command through Fab, and pushes to main if the test passes. If the test fails, it refuses and main does not move. After the push it also moves your project's main checkout forward, when that stands on main without changes. The `shared-ff:` line says what it did.
 
 It works with any git remote that your own `git push` can reach: a folder on disk, a git server over HTTP with a stored login, or SSH with a key.
 
@@ -14,14 +14,14 @@ You need a working install with Fab on this machine: [docs/install.md](install.m
 fleetd --registry-binding-home "$PWD"
 ```
 
-If you installed Fleet with `--service`, add the option to the service instead: the [install guide](install.md#other-ways-to-install) has the lines. A server that starts without the option refuses `fleet land` with `binding absent`, and nothing is pushed.
+If you installed Fleet with `--service`, one registered project needs no option: the server finds it when it starts. With several projects, add the option to the service; the [install guide](install.md#other-ways-to-install) has the lines. Until the server knows the checkout, `fleet land` refuses with `binding absent` and pushes nothing.
 
 The server does the push, so start it where `git push` to your remote already works without a question.
 
 **2. Name the test.** In another terminal, in the same checkout, with `make test` and `Makefile` replaced by your own test command and the files it depends on:
 
 ```sh
-fab settings set land.gate_cmd "fab test --repo $PWD --ref \$LAND_HEAD -- make test" --project demo --because "our test command"
+fab settings set land.gate_cmd "fab test --repo $(printf '%q' "$PWD") --ref \$LAND_HEAD -- make test" --project demo --because "our test command"
 fab settings set land.gate_trusted_paths Makefile --project demo --because "our test command"
 fab settings set land.gate_tools_sha "$(git rev-parse origin/main)" --project demo --because "our test command"
 ```
@@ -42,5 +42,4 @@ A lane that passes ends with `REPO GATE PASS` and `LANDED`. One that fails says 
 ## Limits in 0.1
 
 - One project for each running server.
-- The lane's own copy of the test files is the one that runs. A lane that edits its test is judged by the edited test, so read changes to test files in review.
-- When a trunk keeper is enrolled and main's red minutes over the last 24 hours pass `land.red_minutes_cap_per_day` (default 30, in `fleet settings`) while an open red episode names an owner, ordinary `fleet land` runs pause; fixes land with `fleet land --fix --apply`.
+- Your test command decides whose copy of the test files runs. The command above hands the lane's commit to Fab, so the lane's own copies run: read changes to test files in review. Fleet starts the command in a temporary folder that holds the lane's files, but the files of `land.gate_trusted_paths` as they were at the commit in `land.gate_tools_sha`. A command that tests that folder itself, such as a plain `make test`, runs your checked copies. Without `land.gate_tools_sha`, `fleet land --apply` refuses with `GATE POLICY UNREADABLE` and names the setting.

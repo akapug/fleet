@@ -15,7 +15,7 @@
 //
 // NOT EXPRESSED: nothing. Every effect this rung has is a refusal; it makes no `caller.after`, keeps no latch and
 // writes no record.
-import type { Facts, Host, Json, RungDescriptor, ShellCommand, ShellReadWord, Verdict } from "../host.d.ts";
+import type { Facts, Host, Json, RungDescriptor, ShellCommand, ShellRead, ShellReadWord, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
   id: "credential-read",
@@ -40,6 +40,7 @@ export const descriptor: RungDescriptor = {
     "env:HOME",
     "env:XDG_CONFIG_HOME",
     "env:GH_CONFIG_DIR",
+    "env.grep",
   ],
 };
 
@@ -127,8 +128,8 @@ function join(a: string, b: string): string {
 function normpath(path: string): string {
   if (path === "") return ".";
   const sep = "/";
-  let initialSlashes = path.startsWith(sep) ? 1 : 0;
-  if (initialSlashes && path.startsWith(sep + sep) && !path.startsWith(sep + sep + sep)) initialSlashes = 2;
+  // Python keeps a doubled first slash; Linux opens `//home/x` as `/home/x`, so one place has one spelling here.
+  const initialSlashes = path.startsWith(sep) ? 1 : 0;
   const kept: string[] = [];
   for (const comp of path.split(sep)) {
     if (comp === "" || comp === ".") continue;
@@ -450,6 +451,11 @@ function credentialMentioned(text: string, rows: readonly CredentialRow[]): bool
   return rows.some((row) => !row.deny && row.parts.length > 0 && row.parts.every((p) => clean.includes(p)));
 }
 
+/** The way on from a refused config.json: the one command that reads a model's, and whom to ask for any other. */
+const CONFIG_WAY_ON = " The name that matched is `config.json`, where some tools keep keys. A public model's is read on its " +
+  "node with `ssh NODE cat /models/MODEL/config.json`, not from a script, or ask the seat that owns the box. For a provider's, " +
+  "ask the seat that owns the provider.";
+
 /** `_credential_says(path)`: the refusal, naming only a redacted host line. */
 function credentialSays(path: string | null): string {
   const norm = typeof path === "string" && path ? normpath(path) : "";
@@ -471,8 +477,29 @@ function credentialSays(path: string | null): string {
       "Use the service's credential mechanism, or check file metadata with `stat`.";
   }
   return "this call reads a credentials file (redacted: <redacted>), and a credential's bytes in a transcript " +
-    "or a posted row stay there. Use the service's credential mechanism, or check file metadata with `stat`.";
+    "or a posted row stay there. Use the service's credential mechanism, or check file metadata with `stat`." +
+    (base === "config.json" ? CONFIG_WAY_ON : "");
 }
+
+const PROVIDERS: readonly string[] = ["providers", "provider"];
+
+/** Programs that copy a file's bytes elsewhere without printing them: every operand but the last is a source, or all of them
+ * when `-t` names the target. */
+const COPY_VERBS: readonly string[] = ["cp", "install", "rsync", "scp"];
+
+/** Whether a path names a provider's config file, `providers/NAME/config.json` under any directory, or with `whole` a folder
+ * that carries them: `<fleet home>/_global/providers` or one `NAME` in it. The script arm refuses every config.json by its
+ * name; an ordinary one stays readable here. A folder is told by its place, since a source tree has folders called providers
+ * too; one above the store is not seen. A glob counts when its last word can spell the name. */
+function holdsProviderConfig(path: string, glob: boolean, whole: boolean): boolean {
+  const [store, over, name] = ["", "", ...normpath(path).split("/")].slice(-3);
+  const spells = (want: string): boolean => name === want || glob && fnmatch(want, name);
+  return PROVIDERS.includes(store) && spells("config.json") ||
+    whole && (store === "_global" && PROVIDERS.includes(over) || over === "_global" && PROVIDERS.some(spells));
+}
+
+/** A flag of a copy verb that makes it go down: cp -r, -R, -a; rsync -a, -r; scp -r. */
+const COPIES_DOWN = /^-[A-Za-z]*[rRaA][A-Za-z]*$|^--(recursive|archive)$/;
 
 function isObject(value: Json): value is { readonly [key: string]: Json } {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -516,7 +543,7 @@ function readTarget(facts: Facts, host: Host, env: Env): ReadTarget {
 function readRefuses(facts: Facts, host: Host, env: Env): Verdict {
   const target = readTarget(facts, host, env);
   if (target.path === null) return target.unsure ? { kind: "cannot_decide", why: UNSURE } : { kind: "abstain" };
-  if (!isCredential(target.path, credentialCatalog(host, env))) return { kind: "abstain" };
+  if (!holdsProviderConfig(target.path, false, false) && !isCredential(target.path, credentialCatalog(host, env))) return { kind: "abstain" };
   return { kind: "refuse", reason: credentialSays(target.path) };
 }
 
@@ -827,12 +854,116 @@ function scriptReadsOne(text: string, cat: CredentialCatalog, env: Env, cwd: str
 
 // ---- the rung ------------------------------------------------------------------------------------------------------
 
+/** A variable whose name says it may hold a credential, read wider than SECRET_NAME: what `env | grep` prints is not one
+ *  named variable but every line that matches, so a doubtful name keeps the refusal. */
+const DOUBTFUL_NAME = /(?:TOKEN|SECRET|PASS|_PWD|PWD_|(?:^|_)PW(?:_|$)|(?:^|_)PAT(?:_|$)|(?:^|_)PEM(?:_|$)|KEY|CRED|AUTH|COOKIE|SESSION|SIGN|PRIVATE|DSN|BEARER|JWT|HMAC|NETRC|NPMRC|WEBHOOK)/iu;
+/** `grep` flags that keep it printing only lines that match: never `-v`, `-z`, a context flag or a file option. */
+const MATCHING_ONLY = /^(?:-[EFGiowxhsqcn]+|--color=never|--ignore-case|--only-matching|--extended-regexp)$/u;
+/** One alternative of such a pattern: a variable's name or the start of one, anchored or not. */
+const NAMED = /^(\^?)([A-Za-z_][A-Za-z0-9_]{2,})(=?)$/u;
+/** Words beside it that may give the shell variables the caller does not have. */
+const ENV_MUTATORS: readonly string[] = [
+  "source", ".", "eval", "exec", "set", "read", "mapfile", "export", "declare", "typeset", "readonly", "local",
+];
+/** Parameter-expansion or arithmetic assignments (`${VAR:=...}`, `$((VAR=...))`, `((VAR=...))`) write shell variables without
+ *  appearing in `shell.assigned` or `shell.bound`. */
+const PARAM_ASSIGN = /\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?:?=|\$\(\([^)]*=|\(\([^)]*=/u;
+/** The words a line beside such a listing may run in its own shell, each one that cannot change that shell. A shell word this
+ *  does not know (`alias`, `hash -p`, `trap`, `readarray`, a function's name) may make `env` or `grep` another command. */
+const KNOWN_BESIDE: readonly string[] = [
+  "env", "grep", "egrep", "rg", "cd", "pwd", "echo", "printf", "true", "false", ":", "test", "[", "ls", "cat", "head", "tail", "cut", "sed", "awk",
+  "sort", "uniq", "tr", "wc", "jq", "date", "id", "whoami", "hostname", "uname", "ps", "pgrep", "which", "file", "stat", "realpath", "readlink",
+  "basename", "dirname", "sleep", "git", "fab", "fleet", "python3", "bash", "sh", "ssh",
+];
+/** A function definition anywhere in the text, or a coprocess: either can answer for a word this rule reads as a program. */
+const REDEFINES = /(?:^|[\s;&|({])(?:function|coproc)\s|[\w.:[\]/+@-]\s*\(\s*\)/u;
+const PLAIN_WRAPPERS: readonly string[] = ["env", "timeout", "nice"];
+const SYSTEM_WRAPPERS: readonly string[] = [
+  "/usr/bin/env", "/bin/env", "/usr/bin/timeout", "/bin/timeout", "/usr/bin/nice", "/bin/nice",
+];
+
+/** Whether `text` hides an environment mutation, an `env` flag, a path-qualified wrapper (`./env`), or a stdout fd duplication
+ *  (`env>&2`, `env >& 2`, `1>&2`) that `shellread` drops or unwraps. */
+function hasHiddenEnvMutation(text: string): boolean {
+  if (PARAM_ASSIGN.test(text)) return true;
+  const fdDup = /(?:\d*)>&[^\s;&|()]*/gu;
+  for (let dup = fdDup.exec(text); dup !== null; dup = fdDup.exec(text)) {
+    const before = dup.index === 0 ? "" : text[dup.index - 1];
+    if (dup[0] !== "2>&1" || (before !== "" && !/[\s;&|({]/.test(before))) return true;
+  }
+  for (const seg of text.split(/[;\n&|(){}]+/u)) {
+    const toks = seg.trim().split(/\s+/u).filter((t) => t.length > 0);
+    let i = 0;
+    while (i < toks.length) {
+      const tok = toks[i];
+      if (tok === "!" || tok === "time") { i += 1; continue; }
+      if (/^\d*[<>]+$/u.test(tok)) { i += 2; continue; }
+      if (/^\d*[<>]/u.test(tok)) { i += 1; continue; }
+      break;
+    }
+    if (i >= toks.length) continue;
+    const raw = toks[i];
+    if (raw.includes("$'")) return true;
+    const plain = raw.replace(/['"\\]/g, "");
+    if (ENV_MUTATORS.includes(plain)) return true;
+    if ((plain.endsWith("/env") || plain.endsWith("/timeout") || plain.endsWith("/nice")) && !SYSTEM_WRAPPERS.includes(plain)) {
+      return true;
+    }
+    if (plain === "env" || plain === "/usr/bin/env" || plain === "/bin/env") {
+      for (let k = i + 1; k < toks.length; k += 1) {
+        const next = toks[k];
+        if (next.includes("$'")) return true;
+        const arg = next.replace(/['"\\]/g, "");
+        if (arg.startsWith("-")) return true;
+        if (!arg.includes("=")) break;
+      }
+    }
+  }
+  return false;
+}
+
+/** Whether the bare `env` at `at` prints only variables it names: `env | grep NAME` where neither NAME nor any variable of
+ *  the caller's whose line it would print is a credential's (host.d.ts `env.grep`: names only, never a value). The guard
+ *  was made for a whole environment in a transcript, tokens with it; anything this cannot read plainly stays that. */
+function namesItsVariables(host: Host, text: string, shell: ShellRead, at: number): boolean {
+  if (shell.unread !== null || shell.assigned.length > 0 || Object.keys(shell.bound).length > 0 || shell.cwd_unsettled) return false;
+  const commands = shell.commands;
+  if (REDEFINES.test(text) || hasHiddenEnvMutation(text)) return false;
+  // Only the line's own shell can change what its `env` and `grep` are; a child (`$(...)`, `bash -c`, ssh) cannot.
+  if (!commands.every((c) => c.origin !== "top" || (c.wrapped.every((w) => PLAIN_WRAPPERS.includes(w)) &&
+    (c.program === "" ? c.words.length === 0 : KNOWN_BESIDE.includes(c.program)) &&
+    !(c.program === "printf" && c.args.some((w) => w.dynamic || w.text.startsWith("-")))))) return false;
+  const dump = commands[at];
+  if (dump.origin !== "top" || dump.args.length > 0 || Object.keys(dump.assigns).length > 0) return false;
+  if (dump.redirects.some(([, to]) => to.dynamic || to.text !== "/dev/null")) return false;
+  if (dump.wrapped.length > 1 || dump.wrapped.some((w: string) => w !== "env")) return false;
+  if (dump.words.length > 0 && dump.words[0].text !== "env") return false;
+  const readers = commands.filter((c) => c.piped_from === at);
+  if (readers.length !== 1 || !["grep", "egrep"].includes(readers[0].program) || readers[0].origin !== "top") return false;
+  if (readers[0].words[0]?.text !== readers[0].program) return false; // A path of its own is another grep.
+  const args = readers[0].args;
+  if (args.some((w) => w.dynamic) || Object.keys(readers[0].assigns).length > 0 || readers[0].wrapped.length > 0) return false;
+  const flags = args.filter((w) => w.text.startsWith("-")).map((w) => w.text);
+  const patterns = args.filter((w) => !w.text.startsWith("-")).map((w) => w.text);
+  if (patterns.length !== 1 || !flags.every((f) => MATCHING_ONLY.test(f))) return false;
+  const whole = /^(\^?)\(([^()]+)\)(=?)$/u.exec(patterns[0]);
+  const spelled = whole === null ? patterns[0].split(/\\?\|/) : whole[2].split(/\\?\|/).map((p) => whole[1] + p + whole[3]);
+  const words: { readonly text: string; readonly anchored: boolean }[] = [];
+  for (const part of spelled) {
+    const m = NAMED.exec(part);
+    if (m === null || DOUBTFUL_NAME.test(m[2])) return false;
+    words.push({ text: m[2] + m[3], anchored: m[1] !== "" });
+  }
+  const printed = host.fact("env.grep", { words, ignore_case: flags.some((f) => f === "--ignore-case" || /^-[A-Za-z]*i/.test(f)) });
+  return printed !== null && !printed.opaque && printed.names.every((name) => !DOUBTFUL_NAME.test(name));
+}
+
 export function judge(facts: Facts, host: Host): Verdict {
   const env = environ(host);
   if (facts.tool !== null && FILE_TOOLS.includes(facts.tool)) return readRefuses(facts, host, env);
 
   // The shell reading is taken on first ask and cached locally for every later read in this call.
-  let parsed: { readonly commands: readonly ShellCommand[]; readonly scripts: readonly (readonly [string, string])[]; readonly unread: string | null } | null = null;
+  let parsed: ShellRead | null = null;
   const parse = () => parsed ?? (parsed = host.fact("shell.parse"));
   const read = (): readonly ShellCommand[] => parse().commands;
 
@@ -840,14 +971,15 @@ export function judge(facts: Facts, host: Host): Verdict {
   if (sent) return { kind: "refuse", reason: sent };
 
   // Inspect parsed executable words, not quoted commit messages or heredoc data.
-  const commands = read();
-  for (const command of commands) {
+  const shell = parse();
+  const commands = shell.commands;
+  for (const [at, command] of commands.entries()) {
     const args = command.args.filter((w) => !w.text.startsWith("-")).map((w) => w.text);
     const dumpsEnvironment = (command.program === "env" ||
       (command.words.length === 0 && command.wrapped.includes("env"))) && args.length === 0;
     const readsSecret = command.program === "printenv" &&
       (args.length === 0 || args.some((name) => SECRET_NAME.test(name)));
-    if (dumpsEnvironment || readsSecret) {
+    if ((dumpsEnvironment && !namesItsVariables(host, facts.command ?? "", shell, at)) || readsSecret) {
       return { kind: "refuse", reason: "This command prints environment credentials; name a non-secret variable instead." };
     }
   }
@@ -866,6 +998,7 @@ export function judge(facts: Facts, host: Host): Verdict {
 
   const hit = (value: ShellReadWord, cwd: string | null): string | null => {
     const text = value.text;
+    if (holdsProviderConfig(join(cwd ?? "", text), value.glob, false)) return "config.json";
     if (value.dynamic) {
       // A word the shell has yet to finish isn't a read, unless what it spells ends in a credential's name.
       const tail = rsplit1(text, "/");
@@ -889,10 +1022,15 @@ export function judge(facts: Facts, host: Host): Verdict {
   };
 
   const homeDir = env("HOME");
+  // pushd moves the shell as cd does and popd brings it back; the parser follows cd alone, so from the first pushd
+  // on the directory is kept here, and what follows reads from there as it does after a cd.
+  const stack: (string | null)[] = [];
+  let here: string | null | undefined;
   for (const c of commands) {
+    const cwd = here === undefined ? c.cwd : here;
     for (const [op, target] of c.redirects) {
       if (op === "<" || op === "<>") {
-        const matched = hit(target, c.cwd);
+        const matched = hit(target, cwd);
         if (matched) return { kind: "refuse", reason: credentialSays(matched) };
       }
     }
@@ -900,7 +1038,8 @@ export function judge(facts: Facts, host: Host): Verdict {
     if (searchesATree(c)) {
       for (const w of searchRoots(c)) {
         if (w.dynamic) continue;
-        const where = normpath(w.text.startsWith("/") ? w.text : join(c.cwd ?? "/", w.text));
+        const where = normpath(join(cwd ?? "/", w.text));
+        if (holdsProviderConfig(where, w.glob, true)) return { kind: "refuse", reason: credentialSays("config.json") };
         const prefix = globEscape(where) + "/";
         if (rows.some((row) => !row.deny && row.pattern.startsWith(prefix))) {
           return {
@@ -912,9 +1051,15 @@ export function judge(facts: Facts, host: Host): Verdict {
         }
       }
     }
+    if (COPY_VERBS.includes(name)) {
+      const sources = c.args.filter((w) => !w.text.startsWith("-"));
+      if (!c.args.some((w) => w.text === "-t" || w.text.startsWith("--target-directory"))) sources.pop();
+      const down = c.args.some((w) => COPIES_DOWN.test(w.text));
+      if (sources.some((w) => holdsProviderConfig(join(cwd ?? "", w.text), w.glob, down))) return { kind: "refuse", reason: credentialSays("config.json") };
+    }
     if (verbs.has(name)) {
       for (const value of verbFileArgs(c, homeDir)) {
-        const matched = hit(value, c.cwd);
+        const matched = hit(value, cwd);
         if (matched) return { kind: "refuse", reason: credentialSays(matched) };
       }
     }
@@ -923,14 +1068,21 @@ export function judge(facts: Facts, host: Host): Verdict {
       const t = w.text;
       for (let j = 0; j < options.length; j++) {
         if (t === options[j] && i + 1 < c.args.length) {
-          const matched = hit(c.args[i + 1], c.cwd);
+          const matched = hit(c.args[i + 1], cwd);
           if (matched) return { kind: "refuse", reason: credentialSays(matched) };
         }
         if (t.startsWith(optEq[j])) {
-          const matched = hit(word(t.slice(optEq[j].length), w.dynamic), c.cwd);
+          const matched = hit(word(t.slice(optEq[j].length), w.dynamic), cwd);
           if (matched) return { kind: "refuse", reason: credentialSays(matched) };
         }
       }
+    }
+    // Where the shell is for what follows: this command's own read is done with the directory it ran in.
+    const place = c.args.find((w) => !w.text.startsWith("-"));
+    if (name === "pushd") stack.push(cwd);
+    if (name === "popd") here = stack.pop() ?? cwd;
+    else if (name === "pushd" || name === "cd" && here !== undefined) {
+      here = place === undefined || place.dynamic ? cwd : cwd === null && !isabs(place.text) ? null : normpath(join(cwd ?? "", place.text));
     }
   }
   for (const [_program, text] of parse().scripts) {

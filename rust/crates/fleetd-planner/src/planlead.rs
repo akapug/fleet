@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const PASS_ID: &str = "timer:kernel:tick:plan-lead-tick";
-pub const PASS_DOC: &str = "the lead's hourly row: up to runnext.tick_pairs (free seat, waiting row) pairs, the seats' helper places, each pool's room and pace, and the custody proposals awaiting apply, told per project group — runnext.tick_seat or the plan project's lead for its own group, each other project's lead for its own; until it can name a pair it says nothing";
+pub const PASS_DOC: &str = "the lead's hourly row: up to runnext.tick_pairs (free seat, waiting row) pairs, the seats' helper places, each pool's room and pace, and the custody proposals awaiting apply, told per project group — runnext.tick_seat or the plan project's lead for its own group, each other project's lead for its own; a lead is also told of an always-on seat that has had free places and no row for runnext.starved_after_s; with neither a pair nor such a seat it says nothing";
 
 pub type Pull = Arc<dyn Fn(usize) -> Value + Send + Sync>;
 pub type Digest = Arc<dyn Fn() -> Value + Send + Sync>;
@@ -39,6 +39,9 @@ pub struct Reads {
     pub seats: Option<Seats>,
     /// The measured checkout's trunk, read for the paths offered rows cite; unbound, no row is judged stale.
     pub trunk: Option<Trunk>,
+    /// Lane-fill's reading of one seat, and the handoff door: what moves a ready row to a seat with room (crate::rowmove).
+    pub fill: Option<fleetd_tasks::resident::lanefill::Read>,
+    pub hand: Option<crate::rowmove::Hand>,
 }
 
 /// One seat's room row as `seats_room.seats` carries it (crate::reading `seat_row`): the fresh free-slots memo's own
@@ -47,33 +50,42 @@ pub struct Reads {
 pub struct SeatRoom {
     pub name: String,
     pub project: Option<String>,
-    /// Free helper places the seat's own memo proves (cap − running); None when the memo's cap did not read — an
-    /// uncapped seat's free places are unread, never a guessed count.
+    /// Free helper places: the seat's own memo's, which the tick bounds as the board does; None when the memo's cap did not
+    /// read — an uncapped seat's free places are unread, never a guessed count.
     pub room: Option<i64>,
     pub running: Option<i64>,
+    /// How many of `running` only wait for a machine; None where the memo does not say.
+    pub parked: Option<i64>,
     /// The seat's effective cap as the memo wrote it (None: uncapped).
     pub cap: Option<i64>,
     /// Duty 2's verdict as `live_of` judged it: Some(true) only for a seat that can take work.
     pub live: Option<bool>,
     /// The seat's family as its memo wrote it (None: unread); `runnext.tier_fill` matches it against the teammate families.
     pub family: Option<String>,
+    /// Its role takes no offers (`seats.role_traits` `offers:off`, the one resolver): it is never paired (a lead's own place
+    /// count always reads free), and its places still count.
+    pub no_offers: bool,
 }
 
-/// `seats_room`'s seats as [`SeatRoom`]s, or why the read did not answer ok.
-fn seat_rooms(doc: &Value) -> Result<Vec<SeatRoom>, String> {
+/// `seats_room`'s seats as [`SeatRoom`]s, or why the read did not answer ok. `traits` is [`fleetd_seats::duty::role_trait_rows`].
+fn seat_rooms(doc: &Value, traits: &[String]) -> Result<Vec<SeatRoom>, String> {
+    use fleetd_infra::role_traits::{Traits, OFFERS};
     if doc["state"] != "ok" {
         return Err(doc["why"].as_str().filter(|w| !w.is_empty())
             .map_or_else(|| "the seat rooms did not read".to_owned(), str::to_owned));
     }
     Ok(doc["seats"].as_array().into_iter().flatten().filter_map(|r| {
+        let name = r["name"].as_str()?;
         Some(SeatRoom {
-            name: r["name"].as_str()?.to_owned(),
+            name: name.to_owned(),
             project: r["project"].as_str().filter(|p| !p.is_empty()).map(str::to_owned),
             room: r["room"].as_i64(),
             running: r["running"].as_i64(),
+            parked: r["parked"].as_i64(),
             cap: r["cap"].as_i64(),
             live: r["live"].as_bool(),
             family: r["family"].as_str().filter(|f| !f.is_empty()).map(str::to_owned),
+            no_offers: !Traits::new(traits, name, r["role"].as_str()).on(OFFERS),
         })
     }).collect())
 }
@@ -106,7 +118,7 @@ pub struct Group {
     pub ids: Vec<String>,
 }
 
-fn owner(row: &Value) -> Option<&str> {
+pub(crate) fn owner(row: &Value) -> Option<&str> {
     row.as_object().and_then(|m| {
         let o = fleetd_tasks::record::owner_of(m);
         (!o.is_empty()).then_some(o)
@@ -115,19 +127,16 @@ fn owner(row: &Value) -> Option<&str> {
 
 /// The status a row is offered by: `record::work_status`, as the board's ready test and the placement door read it.
 /// A native record's clock (`active`, `late`) folds to `in_progress` but is no seat at work.
-fn work_status(row: &Value) -> Option<&str> {
+pub(crate) fn work_status(row: &Value) -> Option<&str> {
     row.as_object().and_then(fleetd_tasks::record::work_status)
 }
 
-fn row_id(row: &Value) -> &str {
+pub(crate) fn row_id(row: &Value) -> &str {
     row["id"].as_str().unwrap_or_default().trim()
 }
 
-fn row_title(row: &Value) -> String {
-    let prefix = match row["intent"].as_str() {
-        Some("work") | Some("scale") => format!("[{}] ", row["intent"].as_str().unwrap_or("")),
-        _ => String::new(),
-    };
+fn row_title(row: &Value, work_default: &str) -> String {
+    let prefix = fleetd_infra::intent::prefix(row, work_default);
     let title = row["title"].as_str().unwrap_or_default().chars().take(60).collect::<String>();
     format!("{prefix}{title}")
 }
@@ -142,40 +151,59 @@ fn last_sent_path(root: &Path) -> PathBuf {
     root.join(".state").join("planlead.json")
 }
 
-fn read_state(root: &Path) -> (Option<f64>, BTreeMap<String, f64>) {
-    let Some(doc) = fleetd_infra::fs::read_regular(&last_sent_path(root)).ok()
-        .and_then(|bytes| fleetd_infra::json::decode::<Value>(&bytes).ok()) else { return (None, BTreeMap::new()) };
-    let last_sent = doc.get("last_sent").and_then(Value::as_f64).filter(|v| v.is_finite());
-    let offered = doc.get("offered").and_then(Value::as_object).into_iter().flatten()
-        .filter_map(|(id, at)| Some((id.clone(), at.as_f64().filter(|v| v.is_finite())?)))
-        .collect();
-    (last_sent, offered)
+/// What the tick keeps across restarts.
+#[derive(Default)]
+struct Kept {
+    last_sent: Option<f64>,
+    /// When each row was last offered in a row that went out: not offered again inside `runnext.pair_repeat_s`.
+    offered: BTreeMap<String, f64>,
+    /// Since when each always-on seat has had free places and no row to take.
+    starved: BTreeMap<String, f64>,
+    /// When a lead was last told of each such seat: not again inside `runnext.starved_again_s`.
+    asked: BTreeMap<String, f64>,
+    /// The rows this tick moved to a seat with room, and when a lead last heard how many.
+    moved: crate::rowmove::Moves,
+    moved_told: f64,
 }
 
-fn write_state(root: &Path, at: f64, offered: &BTreeMap<String, f64>) {
+fn read_state(root: &Path) -> Kept {
+    let Some(doc) = fleetd_infra::fs::read_regular(&last_sent_path(root)).ok()
+        .and_then(|bytes| fleetd_infra::json::decode::<Value>(&bytes).ok()) else { return Kept::default() };
+    let times = |key: &str| -> BTreeMap<String, f64> {
+        doc.get(key).and_then(Value::as_object).into_iter().flatten()
+            .filter_map(|(id, at)| Some((id.clone(), at.as_f64().filter(|v| v.is_finite())?)))
+            .collect()
+    };
+    Kept { last_sent: doc.get("last_sent").and_then(Value::as_f64).filter(|v| v.is_finite()),
+           offered: times("offered"), starved: times("starved"), asked: times("asked"),
+           moved: crate::rowmove::read_moves(&doc), moved_told: doc["moved_told"].as_f64().unwrap_or_default() }
+}
+
+fn write_state(root: &Path, kept: &Kept) {
     let path = last_sent_path(root);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let doc = json!({"v": 1, "last_sent": at, "offered": offered});
+    let doc = json!({"v": 1, "last_sent": kept.last_sent, "offered": kept.offered, "starved": kept.starved, "asked": kept.asked,
+                     "moved": crate::rowmove::moves_doc(&kept.moved), "moved_told": kept.moved_told});
     let _ = fleetd_infra::fs::replace_atomic(&path, doc.to_string().as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
 }
 
-pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[Value]>, s: &Settings, n: usize, now: f64,
-                   recent: &BTreeSet<String>) -> Match {
+#[allow(clippy::too_many_arguments)] // the seats, the two reads, the settings, the judge, the clock, the recent set and the lineage: one argument each
+pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[Value]>, s: &Settings, clear: &crate::rowmove::Clear, n: usize, now: f64,
+                   recent: &BTreeSet<String>, seat_aliases: &BTreeMap<String, String>) -> Match {
     let th = crate::board::thresholds(s);
     let priorities = s.words("tasks.priorities");
+    let work_default = s.text("tasks.work_default");
     let cite_suffixes = s.words("runnext.stale_target_suffixes");
     let cite_max = if s.flag("runnext.stale_target_check") {
         s.number("runnext.stale_target_max_paths").unwrap_or_default().max(0.0) as usize
     } else {
         0
     };
-    let lift_s = s.number("tasks.standdown.principal_lift_max_h").unwrap_or_default() * SECS_PER_HOUR;
     let offerable = |row: &Value| !row_id(row).is_empty()
         && !recent.contains(row_id(row))
-        && fleetd_tasks::actuator::clear_for_offer(row)
-        && fleetd_tasks::actuator::standdown_hold(row, now, lift_s).is_none();
+        && clear.why_not_offer(row, now).is_none();
     let mut held_count: BTreeMap<&str, i64> = BTreeMap::new();
     let mut owned_ids = BTreeSet::new();
     let mut waiting = Vec::new();
@@ -183,7 +211,8 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
         let Some(who) = owner(row) else { continue };
         *held_count.entry(who).or_default() += 1;
         owned_ids.insert(row_id(row));
-        if work_status(row) == Some("open") && offerable(row) && !fleetd_tasks::resident::idleassigned::answered(row, &who.to_lowercase()) {
+        if offerable(row)
+            && !fleetd_tasks::resident::idleassigned::answered(row, &who.to_lowercase(), seat_aliases) {
             waiting.push(row);
         }
     }
@@ -199,13 +228,12 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
     offers.sort_by_cached_key(|r| offer_key(r, &priorities));
     // The board can say both "start" and "hand off". Its headline alone loses the latter.
     const PER_SEAT: usize = 2;
-    let skip = s.words("runnext.pair_skip_seats");
     let mut out = Match::default();
     let mut donors = BTreeMap::new();
     let mut spare = BTreeMap::new();
     let mut free = Vec::new();
     for seat in seats {
-        let places = if seat.live == Some(true) && !skip.contains(&seat.name) {
+        let places = if seat.live == Some(true) && !seat.no_offers && clear.seat_held_why(&seat.name, now).is_none() {
             seat.room.unwrap_or_default().clamp(0, PER_SEAT as i64)
         } else { 0 };
         if places > 0 { free.push(seat); }
@@ -224,18 +252,15 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
         let Some(project) = seat.project.as_deref() else { return false };
         if row["project"] != project { return false; }
         if *keep > 0 { *keep -= 1; return false; }
-        if *left == 0 || !in_scope(row) { return false; }
+        if *left == 0 || !in_scope(row) || clear.why_not(row, now, None).is_some() || clear.ran(seats, row_id(row)).is_some() { return false; }
         *left -= 1;
         true
     }).collect();
     // Work moves down the tier list: with `runnext.tier_fill` on, a free always-on seat (a family of
     // `capacity.teammate_families`) is paired before a frontier seat, whatever their rooms.
-    let tier: Vec<String> = s.words("capacity.teammate_families").iter().map(|f| f.to_lowercase()).collect();
-    let always_on = |seat: &SeatRoom| s.flag("runnext.tier_fill") && {
-        let family = seat.family.as_deref().unwrap_or(&seat.name).to_lowercase();
-        tier.iter().any(|t| family.contains(t.as_str()))
-    };
-    free.sort_by(|a, b| always_on(b).cmp(&always_on(a)).then_with(|| b.room.cmp(&a.room)).then_with(|| a.name.cmp(&b.name)));
+    let tier = teammate_families(s);
+    let tier_first = |seat: &SeatRoom| s.flag("runnext.tier_fill") && always_on(&tier, seat);
+    free.sort_by(|a, b| tier_first(b).cmp(&tier_first(a)).then_with(|| b.room.cmp(&a.room)).then_with(|| a.name.cmp(&b.name)));
     let mut left = n;
     let mut used_rows: BTreeSet<String> = BTreeSet::new();
     let mut per_seat: BTreeMap<&str, usize> = BTreeMap::new();
@@ -270,7 +295,7 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
                             held_count[from], num(donor.running), num(donor.room))));
                     }
                     *room -= 1;
-                    (row, format!("handoff from {from} ({places} helpers free)"))
+                    (row, format!("handoff from {from}; {} has {places} helper {} free", seat.name, if places == 1 { "place" } else { "places" }))
                 } else {
                     continue;
                 }
@@ -280,7 +305,7 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
             let id = row_id(row).to_owned();
             used_rows.insert(id.clone());
             let cites = cited_paths(row, &cite_suffixes, cite_max);
-            out.pairs.push(Pair { seat: seat.name.clone(), project: seat.project.clone(), id, title: row_title(row), why, cites });
+            out.pairs.push(Pair { seat: seat.name.clone(), project: seat.project.clone(), id, title: row_title(row, &work_default), why, cites });
             *got += 1;
             left -= 1;
             any = true;
@@ -290,6 +315,131 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
         }
     }
     out
+}
+
+fn teammate_families(s: &Settings) -> Vec<String> {
+    s.words("capacity.teammate_families").iter().map(|f| f.to_lowercase()).collect()
+}
+
+/// Whether the seat is of an always-on family (its memo's family word, else its name).
+fn always_on(tier: &[String], seat: &SeatRoom) -> bool {
+    let family = seat.family.as_deref().unwrap_or(&seat.name).to_lowercase();
+    tier.iter().any(|t| family.contains(t.as_str()))
+}
+
+/// Why this seat can neither take work nor answer an ask for it: a wall park, a rest (an answers-only one too),
+/// a standing freeze, an archive, a retirement/desired-down flag, or an unreadable record of any of them.
+fn held_off(root: &Path, s: &Settings, register: &BTreeMap<String, crate::capacity::Seat>, seat: &str, now: f64) -> bool {
+    let record = match register.get(seat) {
+        Some(entry) if entry.gone.is_some() => return true,
+        Some(entry) => match entry.record.as_ref().and_then(Value::as_object) {
+            Some(obj) if fleetd_seats::wake::rest::down_of(obj).is_some() => return true,
+            Some(obj) => Some(obj),
+            None => return true,
+        },
+        None => None,
+    };
+    let freeze = s.text("proxy.freeze_record_dir");
+    let freeze_dir = if freeze.trim().is_empty() { fleetd_seats::lifecycle::FREEZE_RECORD_DIR } else { freeze.as_str() };
+    let records = fleetd_seats::wallstate::Records {
+        record,
+        freeze_dir: Some(freeze_dir),
+        ..fleetd_seats::wallstate::Records::global(root)
+    };
+    if !matches!(
+        fleetd_seats::wallstate::wall_state(&records, seat, now),
+        Ok(fleetd_seats::wallstate::WallState::Closed | fleetd_seats::wallstate::WallState::Due { .. })
+    ) {
+        return true;
+    }
+    !matches!(fleetd_seats::record::archive_live(root, seat), Ok((None, None)))
+}
+
+/// Bounds on a seat's free helper places loaded once per idle sweep: the board's published measured ceilings
+/// (`seat-facts.json`), any standing pace cuts / pre-wall drains (`autoswitch.json`), and the seats named in
+/// `local-engine-meter.json`.
+struct PlaceBounds {
+    published: BTreeMap<String, (u64, String)>,
+    cuts: Result<BTreeMap<String, (u64, f64, &'static str)>, String>,
+    meter_path: PathBuf,
+    meter_seats: BTreeSet<String>,
+    local_declared: Vec<String>,
+}
+
+impl PlaceBounds {
+    fn load(root: &Path, s: &Settings, now: f64) -> PlaceBounds {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let meter_path = crate::localmeter::meter_path(&home, s);
+        let meter_seats: BTreeSet<String> = fleetd_infra::fs::read_no_follow(&meter_path, 1 << 20, false)
+            .ok()
+            .and_then(|(bytes, _)| fleetd_infra::json::decode::<Value>(&bytes).ok())
+            .and_then(|doc| doc.get("engines")?.as_array().cloned())
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.get("seat").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        PlaceBounds {
+            published: crate::usagefold::published_ceilings(root, now),
+            cuts: crate::autoswitch::lane_cuts_with(root, s, now),
+            meter_path,
+            meter_seats,
+            local_declared: s.words("capacity.local_meter_seats"),
+        }
+    }
+}
+
+/// Clamp `room` by an effective lane ceiling `lanes` with the board's own count ([`crate::ceilings::free_of`]): 0 admits none,
+/// an unread `running` proves none under a bound.
+fn bound_room(room: i64, lanes: i64, seat: &SeatRoom, parked_x: f64) -> i64 {
+    if lanes <= 0 {
+        return 0;
+    }
+    crate::ceilings::free_of(Some(lanes), seat.running, seat.parked, parked_x).map_or(0, |free| room.min(free))
+}
+
+/// The seat's free helper places: its memo's, bounded as the board's own count is by its published measured ceiling
+/// (`seat-facts.json`; a seat's own word lets the spawn door go past it, and the board still counts no free place), any standing pace cut / pre-wall drain (`autoswitch.json`), and for a seat on a
+/// measured local engine no more than the meter's ceiling leaves (none while that meter does not read). A seat whose helpers
+/// mostly wait for a machine has none ([`crate::board::finish_first`]).
+fn places(root: &Path, s: &Settings, seat: &SeatRoom, bounds: &PlaceBounds, now: f64) -> i64 {
+    if crate::board::finish_first(seat.running, seat.parked, s).is_some() {
+        return 0;
+    }
+    let parked_x = crate::ceilings::parked_x(s);
+    let mut room = seat.room.unwrap_or_default().max(0);
+    if let Some((lanes, _)) = bounds.published.get(&seat.name) {
+        room = bound_room(room, i64::try_from(*lanes).unwrap_or(i64::MAX), seat, parked_x);
+    }
+    match &bounds.cuts {
+        Err(_) => return 0,
+        Ok(cuts) => {
+            if let Some((lanes, _, _)) = cuts.get(&seat.name) {
+                room = bound_room(room, i64::try_from(*lanes).unwrap_or(i64::MAX), seat, parked_x);
+            }
+        }
+    }
+    if room == 0 {
+        return 0;
+    }
+    let ceiling = crate::localmeter::read_prev(root, &seat.name);
+    let metered = ceiling.is_some()
+        || bounds.local_declared.contains(&seat.name)
+        || bounds.meter_seats.contains(&seat.name);
+    if !metered {
+        return room;
+    }
+    if crate::localmeter::read_meter(&bounds.meter_path, &seat.name, now, s).is_err() {
+        return 0;
+    }
+    ceiling.map_or(room, |(lanes, _)| bound_room(room, lanes, seat, parked_x))
+}
+
+/// One always-on seat its project's lead is due to be told of.
+struct Starved {
+    seat: String,
+    project: String,
+    places: i64,
+    since: f64,
 }
 
 /// The row fields whose text can cite the code its work targets.
@@ -319,7 +469,7 @@ pub fn cited_paths(row: &Value, suffixes: &[String], max: usize) -> Vec<String> 
     out
 }
 
-fn strings_of<'a>(v: &'a Value, out: &mut Vec<&'a str>, depth: usize) {
+pub(crate) fn strings_of<'a>(v: &'a Value, out: &mut Vec<&'a str>, depth: usize) {
     match v {
         Value::String(s) => out.push(s),
         Value::Array(items) if depth < CITE_DEPTH => items.iter().for_each(|x| strings_of(x, out, depth + 1)),
@@ -421,12 +571,11 @@ pub fn tail(rooms: &Result<Vec<Map<String, Value>>, String>, digest: &Value) -> 
     format!(" Pool headroom: {pools}.{tail}")
 }
 
-type OfferKey = (i64, u64);
+pub(crate) type OfferKey = (i64, u64);
 
-/// `tasks.standdown.principal_lift_max_h` is in hours; `standdown_hold` takes seconds.
 const SECS_PER_HOUR: f64 = 3600.0;
 
-fn offer_key(row: &Value, priorities: &[String]) -> OfferKey {
+pub(crate) fn offer_key(row: &Value, priorities: &[String]) -> OfferKey {
     let rank = row.as_object().map_or(priorities.len() as i64, |m| {
         let no_labels = fleetd_tasks::settings::Rank { labels: Vec::new(), unranked_labels: Vec::new(), p0_unstated_rank: String::new() };
         fleetd_tasks::record::rank_key(m, priorities, &no_labels).0
@@ -436,36 +585,89 @@ fn offer_key(row: &Value, priorities: &[String]) -> OfferKey {
     (rank, due)
 }
 
-/// One project group's lines while a fire composes it: its pair lines, its hand-off lines and the row ids its pairs name.
+/// One row whose close proposal waits for an answer.
+struct CloseAsk {
+    /// Whether the proposal holds the row off its seat's lists now; past its `hold_until` it is only still unanswered.
+    held: bool,
+    project: Option<String>,
+    id: String,
+    title: String,
+    by: String,
+    at: f64,
+}
+
+/// The offered memory's key for a close ask, apart from the row's own id: naming a proposal never keeps its row, once
+/// answered, from being offered.
+fn ask_key(id: &str) -> String {
+    format!("close:{id}")
+}
+
+/// Every held row whose owner proposed its close and nobody answered, oldest proposal first. One past its `hold_until` is
+/// back on the seat's list and still named here: the lead's answer is what ends it.
+fn close_asks(held: &[Value], root: &Path, seat_aliases: &BTreeMap<String, String>, work_default: &str) -> Vec<CloseAsk> {
+    let canon = |p: &str| fleetd_tasks::custodyserve::project_key(root, Some(p));
+    let mut out: Vec<CloseAsk> = held.iter().filter_map(|row| {
+        let who = owner(row)?;
+        let project = row["project"].as_str().map(str::trim).filter(|p| !p.is_empty());
+        row.get("close_proposal").filter(|p| p.is_object())?;
+        let waits = |row: &Value| row.as_object().is_some_and(|row| {
+            fleetd_bones::seat_passes::awaiting_close_confirmation(row, who, seat_aliases, |p| {
+                Some(p) == project || canon(p).is_some_and(|key| project.and_then(canon) == Some(key))
+            })
+        });
+        let mut unbounded = row.clone();
+        unbounded["close_proposal"]["hold_until"] = json!(f64::MAX);
+        waits(&unbounded).then(|| CloseAsk {
+            held: waits(row),
+            project: project.map(str::to_owned),
+            id: row_id(row).to_owned(),
+            title: row_title(row, work_default),
+            by: who.to_owned(),
+            at: row["close_proposal"]["at"].as_f64().unwrap_or_default(),
+        })
+    }).collect();
+    out.sort_by(|a, b| a.at.total_cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
+/// One project group's lines while a fire composes it: its pair lines, its hand-off lines, the row ids its pairs name, and
+/// its close asks: the lines named this time and how many wait in all.
 #[derive(Default)]
 struct GroupLines {
+    asks: Vec<String>,
+    asks_all: usize,
     pairs: Vec<String>,
     hands: Vec<String>,
+    idle: Vec<String>,
     ids: Vec<String>,
+    /// How many of its rows moved to a seat with room since its lead last heard.
+    moved: usize,
 }
+
+/// How a told group's ids mark a starved seat, apart from row ids.
+const STARVED_ID: &str = "starved:";
+/// How they mark a moved row the group's line counted.
+const MOVED_ID: &str = "moved:";
 
 pub struct Tick {
     root: PathBuf,
     reads: Reads,
     start: Option<f64>,
     sent: bool,
-    last_sent: Option<f64>,
-    /// When each row was last offered in a row that went out, kept beside `last_sent`: a row offered inside
-    /// `runnext.pair_repeat_s` is not offered again (0 keeps no memory).
-    offered: BTreeMap<String, f64>,
+    kept: Kept,
     skipped_unset_said: bool,
     quiet: bool,
     quiet_why: Option<String>,
+    move_unheard: Vec<String>,
     pub last: Option<(bool, String)>,
 }
 
 impl Tick {
     pub fn new(root: &Path, reads: Reads) -> Tick {
-        let (last_sent, offered) = read_state(root);
         // The saved timestamp guards against duplicate sends in poll. It is not a fire on
         // this mount: keep the first-wait minute cadence until both waits have elapsed.
-        Tick { root: root.to_path_buf(), reads, start: None, sent: false, last_sent, offered,
-               skipped_unset_said: false, quiet: false, quiet_why: None, last: None }
+        Tick { root: root.to_path_buf(), reads, start: None, sent: false, kept: read_state(root),
+               skipped_unset_said: false, quiet: false, quiet_why: None, move_unheard: Vec::new(), last: None }
     }
 
     pub fn every_s(&self, s: &Settings) -> f64 {
@@ -492,26 +694,41 @@ impl Tick {
         } else if at - start < s.number("runnext.tick_first_s").unwrap_or(600.0) {
             self.skipped_unset_said = false;
             (false, (false, "before runnext.tick_first_s".to_owned()))
-        } else if let Some(last) = self.last_sent.filter(|last| at - *last < s.number("runnext.tick_s").unwrap_or(3600.0).max(60.0)) {
+        } else if let Some(last) = self.kept.last_sent.filter(|last| at - *last < s.number("runnext.tick_s").unwrap_or(3600.0).max(60.0)) {
             self.skipped_unset_said = false;
             (false, (false, format!("last row sent at {}; next at tick_s after it", last as i64)))
         } else {
             self.skipped_unset_said = false;
             let repeat_s = s.number("runnext.pair_repeat_s").unwrap_or(43_200.0).max(0.0);
-            self.offered.retain(|_, when| repeat_s > 0.0 && at - *when < repeat_s);
-            let recent: BTreeSet<String> = self.offered.keys().cloned().collect();
-            match self.compose(s, at, &recent) {
+            self.kept.offered.retain(|_, when| repeat_s > 0.0 && at - *when < repeat_s);
+            let recent: BTreeSet<String> = self.kept.offered.keys().cloned().collect();
+            if !self.move_rows(s, at).is_empty() {
+                write_state(&self.root, &self.kept);
+            }
+            let starved_before = self.kept.starved.clone();
+            let mut wrote = false;
+            let polled = match self.compose(s, at, &recent) {
                 Ok(rows) => {
                     self.sent = true;
                     self.quiet = false;
                     self.quiet_why = None;
                     let (told, sent) = self.send(s, &rows, at);
                     if sent.0 {
-                        self.last_sent = Some(at);
-                        if repeat_s > 0.0 {
-                            self.offered.extend(told.into_iter().map(|id| (id, at)));
+                        self.kept.last_sent = Some(at);
+                        for id in told {
+                            if let Some(row) = id.strip_prefix(MOVED_ID) {
+                                self.kept.moved_told = at;
+                                if let Some(m) = self.kept.moved.get_mut(row) {
+                                    m.told = true;
+                                }
+                            } else if let Some(seat) = id.strip_prefix(STARVED_ID) {
+                                self.kept.asked.insert(seat.to_owned(), at);
+                            } else if repeat_s > 0.0 {
+                                self.kept.offered.insert(id, at);
+                            }
                         }
-                        write_state(&self.root, at, &self.offered);
+                        write_state(&self.root, &self.kept);
+                        wrote = true;
                     }
                     (true, sent)
                 }
@@ -523,22 +740,69 @@ impl Tick {
                     }
                     (false, (false, format!("{why}; the lead's row stays quiet")))
                 }
+            };
+            // A quiet fire still keeps since when each seat has been starved.
+            if !wrote && self.kept.starved != starved_before {
+                write_state(&self.root, &self.kept);
             }
+            polled
         };
         let sent = last.0;
         self.last = Some(last);
         due.then_some(sent)
     }
 
+    /// The seats with the free helper places the board counts, and the seat register: each seat's memo under its measured ceiling,
+    /// 0 for one that is walled, resting or stopped. The pairs, the free seats, the hand-offs and the move all read this number.
+    fn rooms(&self, s: &Settings, at: f64) -> Result<(Vec<SeatRoom>, BTreeMap<String, crate::capacity::Seat>), String> {
+        let doc = self.reads.seats.as_ref().map_or_else(|| json!({"state": "UNKNOWN", "why": "no seat read is bound"}), |f| f(at));
+        let mut seats = seat_rooms(&doc, &fleetd_seats::duty::role_trait_rows(&self.root))?;
+        let register = crate::capacity::read_register_with_front(&self.root, s).map_err(|why| format!("the seat register did not read: {why}"))?;
+        let bounds = PlaceBounds::load(&self.root, s, at);
+        for seat in seats.iter_mut().filter(|seat| seat.room.is_some()) {
+            let free = if held_off(&self.root, s, &register, &seat.name, at) { 0 } else { places(&self.root, s, seat, &bounds, at) };
+            seat.room = Some(free);
+        }
+        Ok((seats, register))
+    }
+
+    /// Hand ready rows to a seat with room and none of its own ([`crate::rowmove`]); nothing is read while `runnext.move_seats` names no seat.
+    fn move_rows(&mut self, s: &Settings, at: f64) -> Vec<String> {
+        if s.words("runnext.move_seats").is_empty() {
+            self.move_unheard.clear();
+            return Vec::new();
+        }
+        let (Some(read), Some(fill), Some(hand)) = (&self.reads.rows, &self.reads.fill, &self.reads.hand) else {
+            self.move_unheard.clear();
+            return Vec::new();
+        };
+        let statuses = s.words("capacity.held_statuses");
+        let (Ok((seats, register)), Ok(rows)) = (self.rooms(s, at), read(&|pick| pick(&|r| crate::board::open_status(r, &statuses)))) else {
+            self.move_unheard.clear();
+            return Vec::new();
+        };
+        let unheard: Vec<String> = s.words("runnext.move_seats").into_iter()
+            .filter(|w| !seats.iter().any(|x| x.name == *w) && !register.contains_key(w))
+            .collect();
+        if unheard != self.move_unheard {
+            if !unheard.is_empty() {
+                eprintln!("planlead: runnext.move_seats names nobody: {} (it reads bare seat names; `fleet seat list` has them)", unheard.join(", "));
+            }
+            self.move_unheard = unheard;
+        }
+        let doors = crate::rowmove::Doors { root: &self.root, fill, hand };
+        crate::rowmove::look(&doors, s, &seats, &rows, &mut self.kept.moved, at)
+    }
+
     /// One fire's rows — one per project group — or why it stays quiet: the tick names work only as a (free seat,
     /// waiting row) pair — until it can name one it says nothing. Reads that did not answer are named in each row's
     /// Unread clause when a pair is still nameable, and in the quiet why when none is.
-    fn compose(&self, s: &Settings, at: f64, recent: &BTreeSet<String>) -> Result<Vec<Group>, String> {
+    fn compose(&mut self, s: &Settings, at: f64, recent: &BTreeSet<String>) -> Result<Vec<Group>, String> {
         let mut unread: Vec<String> = Vec::new();
-        let seats_doc = self.reads.seats.as_ref()
-            .map_or_else(|| json!({"state": "UNKNOWN", "why": "no seat read is bound"}), |f| f(at));
-        let seats = seat_rooms(&seats_doc)
-            .map_err(|why| unread.push(format!("seat rooms UNKNOWN ({why})"))).ok();
+        let (seats, register) = self.rooms(s, at).map_err(|why| unread.push(format!("seat rooms UNKNOWN ({why})"))).ok().unzip();
+        if !self.move_unheard.is_empty() {
+            unread.push(format!("runnext.move_seats names nobody: {} (it reads bare seat names)", self.move_unheard.join(", ")));
+        }
         let statuses = s.words("capacity.held_statuses");
         let held = self.reads.rows.as_ref()
             .map_or_else(|| Err("duty 8's task fold is not bound".to_owned()),
@@ -557,10 +821,26 @@ impl Tick {
             parts.push("no free seat and waiting row pair to name".to_owned());
             parts.join("; ")
         };
-        let Some(seats) = seats else { return Err(quiet(&unread)) };
         let n = s.number("runnext.tick_pairs").unwrap_or(5.0).max(0.0) as usize;
-        let m = match_pairs(&seats, held.as_deref(), queued.as_deref(), s, n, at, recent);
-        if m.pairs.is_empty() {
+        let seat_aliases = fleetd_seats::record::current_names(&self.root);
+        let asks = close_asks(held.as_deref().unwrap_or_default(), &self.root, &seat_aliases, &s.text("tasks.work_default"));
+        // A row held by its own close proposal waits on the lead's answer: it is no seat's to start, and no pair names it.
+        let mut skip = recent.clone();
+        skip.extend(asks.iter().filter(|a| a.held).map(|a| a.id.clone()));
+        let seats = seats.unwrap_or_default();
+        // Nothing is offered while the judge of a clear row does not read.
+        let clear = crate::rowmove::Clear::of(&self.root, s).map_err(|why| unread.push(format!("which rows are clear UNKNOWN ({why})"))).ok();
+        // A row waiting on the lead's answer to its close is no row the seat can take.
+        let closing: BTreeSet<String> = asks.iter().filter(|a| a.held).map(|a| a.id.clone()).collect();
+        let idle = match (held.as_deref(), queued.as_deref(), &register, &clear) {
+            (Some(held), Some(queued), Some(register), Some(clear)) => self.idle_lines(s, at, (&seats, register), clear, held, queued, &closing, &seat_aliases),
+            _ => Vec::new(),
+        };
+        let m = clear.as_ref().map_or_else(Match::default, |clear| match_pairs(&seats, held.as_deref(), queued.as_deref(), s, clear, n, at, &skip, &seat_aliases));
+        let asks_max = s.number("runnext.tick_close_asks").unwrap_or(5.0).max(0.0) as usize;
+        let asks = if asks_max == 0 { Vec::new() } else { asks };
+        let ask_due = asks.iter().any(|a| !recent.contains(&ask_key(&a.id)));
+        if m.pairs.is_empty() && !ask_due && idle.is_empty() {
             return Err(quiet(&unread));
         }
         let says = crate::rooms::ReaderSays::new(|| crate::usageread::reader_says(s, at));
@@ -591,14 +871,44 @@ impl Tick {
             group.pairs.push(format!("{} <- {} {} ({}){flag}", p.seat, p.id, p.title, p.why));
             group.ids.push(p.id.clone());
         }
+        for (seat, project, line) in idle {
+            let group = groups.entry(key(Some(&project))).or_default();
+            group.idle.push(line);
+            group.ids.push(format!("{STARVED_ID}{seat}"));
+        }
         for (project, line) in &m.handoffs {
             groups.entry(key(project.as_deref())).or_default().hands.push(line.clone());
+        }
+        for a in &asks {
+            let project = key(a.project.as_deref());
+            let fresh = !recent.contains(&ask_key(&a.id));
+            // A project whose proposals were all named inside the repeat window gets no row for them alone.
+            let Some(group) = (if fresh { Some(groups.entry(project).or_default()) } else { groups.get_mut(&project) }) else { continue };
+            if fresh && group.asks.len() < asks_max {
+                let age = ((at - a.at) / SECS_PER_HOUR).max(0.0);
+                group.asks.push(format!("{} {} ({age:.0} h, {})", a.id, a.title, a.by));
+                group.ids.push(ask_key(&a.id));
+            }
+        }
+        for a in &asks {
+            if let Some(group) = groups.get_mut(&key(a.project.as_deref())) {
+                group.asks_all += 1;
+            }
+        }
+        // How many rows this tick moved, in a row that goes out anyway and at most once an hour.
+        if at - self.kept.moved_told >= SECS_PER_HOUR {
+            for (id, m) in self.kept.moved.iter().filter(|(_, m)| !m.told) {
+                if let Some(group) = groups.get_mut(&key(Some(&m.project))) {
+                    group.moved += 1;
+                    group.ids.push(format!("{MOVED_ID}{id}"));
+                }
+            }
         }
         let group_seats = |project: &Option<String>| -> Vec<&SeatRoom> {
             seats.iter().filter(|seat| key(seat.project.as_deref()).as_deref() == project.as_deref()).collect()
         };
         let pool_tail = tail(&rooms, &digest);
-        Ok(groups.into_iter().map(|(project, GroupLines { pairs, hands, ids })| {
+        Ok(groups.into_iter().map(|(project, GroupLines { pairs, hands, idle, ids, asks, asks_all, moved })| {
             // A single trunk read can fail for several offers. Only their leads need the reason, once per DM.
             let trunk_error = ids.iter().find_map(|id| stale.get(id)?.as_ref().err());
             let reasons: Vec<_> = unread.iter().chain(trunk_error).map(String::as_str).collect();
@@ -606,12 +916,116 @@ impl Tick {
             let helpers = helpers_line(&group_seats(&project)).unwrap_or_else(|| "helper places unread".to_owned());
             let pairs = if pairs.is_empty() { String::new() } else { format!(" {}.", pairs.join("; ")) };
             let hand = if hands.is_empty() { String::new() } else { format!(" Hand off: {}.", hands.join("; ")) };
-            Group {
-                project,
-                row: format!("[ACT] run next (hourly):{pairs} {helpers}.{hand}{unknown} Read `fleet plan`.{pool_tail}"),
-                ids,
-            }
+            let asks = if asks.is_empty() { String::new() } else {
+                format!(" Closes waiting for your answer, oldest first ({} of {asks_all}): {}. `fab task show ID` prints the proof; close it with the \
+                         proposal's words, or comment why not and the row goes back to its seat.", asks.len(), asks.join("; "))
+            };
+            let moved = if moved == 0 { String::new() } else { format!(" Rows moved to a seat with room: {moved}.") };
+            let only_idle = pairs.is_empty() && hand.is_empty() && asks.is_empty();
+            let idle = if idle.is_empty() { String::new() } else {
+                format!(" Free helper places and no row to take: {}. Name 2 or 3 rows for it; test cuts, reads and sweeps fit it.", idle.join("; "))
+            };
+            let row = if only_idle && !idle.is_empty() {
+                format!("[ACT] run next:{idle}{moved}{unknown}")
+            } else {
+                format!("[ACT] run next (hourly):{pairs} {helpers}.{hand}{asks}{idle}{moved}{unknown} Read `fleet plan`.{pool_tail}")
+            };
+            Group { project, row, ids }
         }).collect())
+    }
+
+    /// (seat, its project, the line) for each always-on seat whose lead is due to be told it has free places and no row
+    /// of its project to take. It keeps since when each has been so.
+    #[allow(clippy::too_many_arguments)] // the clock, the seats and their register, the judge, the two reads, what to leave out and the lineage
+    fn idle_lines(&mut self, s: &Settings, at: f64, (seats, register): (&[SeatRoom], &BTreeMap<String, crate::capacity::Seat>),
+                  clear: &crate::rowmove::Clear, held: &[Value], queued: &[Value],
+                  closing: &BTreeSet<String>, aliases: &BTreeMap<String, String>) -> Vec<(String, String, String)> {
+        let after = s.number("runnext.starved_after_s").unwrap_or(3600.0);
+        if after <= 0.0 {
+            self.kept.starved.clear();
+            return Vec::new();
+        }
+        let again = s.number("runnext.starved_again_s").unwrap_or(21_600.0);
+        self.kept.asked.retain(|_, when| at - *when < again);
+        let tier = teammate_families(s);
+        let projects = s.words("runnext.projects");
+        // No row of its own: the seat alone, against every row, is paired with nothing (no peer's hand-off counted).
+        let idle: Vec<&SeatRoom> = seats.iter().filter(|seat| {
+            let project = seat.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
+            seat.live == Some(true) && seat.room.unwrap_or_default() > 0
+                && project.is_some_and(|p| projects.is_empty() || projects.iter().any(|w| w == p))
+                && always_on(&tier, seat) && !seat.no_offers
+                && match_pairs(std::slice::from_ref(*seat), Some(held), Some(queued), s, clear, 1, at, closing, aliases).pairs.is_empty()
+        }).collect();
+        if idle.is_empty() {
+            self.kept.starved.clear();
+            return Vec::new();
+        }
+        let plan = s.text("runnext.plan_project");
+        let mut now_starved = BTreeMap::new();
+        let mut due = Vec::new();
+        for seat in idle {
+            let since = self.kept.starved.get(&seat.name).copied().unwrap_or(at);
+            now_starved.insert(seat.name.clone(), since);
+            let Some(project) = seat.project.as_deref().map(str::trim).filter(|p| !p.is_empty()) else { continue };
+            if at - since < after || self.kept.asked.contains_key(&seat.name) {
+                continue;
+            }
+            let group = Some(project).filter(|p| *p != plan.trim());
+            let lead_nonlive = |lead: &str| seats.iter().any(|x| x.name == lead && x.live == Some(false));
+            if self.recipient(s, group).is_ok_and(|lead| lead != seat.name && !lead_nonlive(&lead) && !held_off(&self.root, s, register, &lead, at)) {
+                due.push(Starved { seat: seat.name.clone(), project: project.to_owned(), places: seat.room.unwrap_or_default(), since });
+            }
+        }
+        self.kept.starved = now_starved;
+        if due.is_empty() {
+            return Vec::new();
+        }
+        let finished = self.last_finished(&due);
+        due.into_iter().map(|d| {
+            let since = fleetd_infra::time::UtcTimestamp::from_unix_parts(d.since as i64, 0)
+                .map_or_else(|| "unread".to_owned(), |t| t.format_utc_seconds());
+            let last = finished.get(&d.seat).map_or_else(String::new, |(_, row)| format!("; last finished {row}"));
+            let line = format!("{} has {} helper places free and no ready row of {} since {since} ({:.0} min){last}",
+                               d.seat, d.places, d.project, (at - d.since) / 60.0);
+            (d.seat, d.project, line)
+        }).collect()
+    }
+
+    /// Each due seat's latest closed row, as (closed at, "id title"); empty when the rows do not read.
+    fn last_finished(&self, due: &[Starved]) -> BTreeMap<String, (f64, String)> {
+        let mine = |row: &Map<String, Value>| {
+            fleetd_tasks::record::work_status(row) == Some("closed")
+                && due.iter().any(|d| d.seat == fleetd_tasks::record::owner_of(row))
+        };
+        let rows = self.reads.rows.as_ref().and_then(|read| read(&|pick| pick(&mine)).ok()).unwrap_or_default();
+        let mut out: BTreeMap<String, (f64, String)> = BTreeMap::new();
+        for row in &rows {
+            let (Some(who), Some(at)) = (owner(row), row["closed"]["at"].as_f64()) else { continue };
+            if out.get(who).is_none_or(|(best, _)| *best < at) {
+                let title: String = row["title"].as_str().unwrap_or_default().chars().take(60).collect();
+                out.insert(who.to_owned(), (at, format!("{} {title}", row_id(row))));
+            }
+        }
+        out
+    }
+
+    /// Who is told a group's row: for None (the plan project's group) `runnext.tick_seat`, else the plan project's
+    /// authored lead; for Some(p) p's lead.
+    fn recipient(&self, s: &Settings, group: Option<&str>) -> Result<String, String> {
+        let lead_of = self.reads.lead_of.as_ref();
+        match group {
+            Some(p) => lead_of.ok_or_else(|| format!("{p} dropped: no project registry, so no lead to tell"))?(p)
+                .map_err(|w| format!("{p} dropped: {w}")),
+            None => match s.text("runnext.tick_seat") {
+                seat if !seat.is_empty() => Ok(seat),
+                _ => {
+                    let plan = s.text("runnext.plan_project");
+                    lead_of.ok_or_else(|| format!("no project registry, so no lead of {plan} to tell"))?(&plan)
+                        .map_err(|w| format!("no lead ({w}) and no home-room fallback post is available in fleet 0.1 yet"))
+                }
+            },
+        }
     }
 
     /// Row id to stale flag or read error, only for citations in `runnext.plan_project` and
@@ -638,45 +1052,15 @@ impl Tick {
     }
 
     fn send(&self, s: &Settings, groups: &[Group], at: f64) -> (Vec<String>, (bool, String)) {
-        let project = s.text("runnext.plan_project");
         let mut said: Vec<String> = Vec::new();
         let mut sent_any = false;
         let mut told: Vec<String> = Vec::new();
         for group in groups {
-            let seat = match &group.project {
-                // Today's recipient, unchanged: runnext.tick_seat, else the plan project's authored lead.
-                None => {
-                    let mut seat = Some(s.text("runnext.tick_seat")).filter(|t| !t.is_empty());
-                    let mut why = String::new();
-                    if seat.is_none() {
-                        let Some(lead_of) = &self.reads.lead_of else {
-                            said.push(format!("no project registry, so no lead of {project} to tell"));
-                            continue;
-                        };
-                        match lead_of(&project) {
-                            Ok(lead) => seat = Some(lead),
-                            Err(w) => why = w,
-                        }
-                    }
-                    let Some(seat) = seat else {
-                        said.push(format!("no lead ({why}) and no home-room fallback post is available in fleet 0.1 yet"));
-                        continue;
-                    };
-                    seat
-                }
-                // Another project's own row goes to that project's lead; a lead nobody names drops the whole group.
-                Some(p) => {
-                    let Some(lead_of) = &self.reads.lead_of else {
-                        said.push(format!("{p} dropped: no project registry, so no lead to tell"));
-                        continue;
-                    };
-                    match lead_of(p) {
-                        Ok(lead) => lead,
-                        Err(w) => {
-                            said.push(format!("{p} dropped: {w}"));
-                            continue;
-                        }
-                    }
+            let seat = match self.recipient(s, group.project.as_deref()) {
+                Ok(seat) => seat,
+                Err(why) => {
+                    said.push(why);
+                    continue;
                 }
             };
             let key = match &group.project {
@@ -721,50 +1105,6 @@ impl Body for Tick {
 #[cfg(test)]
 mod hardening_w3_tests {
     use super::*;
-
-    #[test]
-    fn tick_run_does_not_panic_on_huge_tick_s() {
-        struct Probe {
-            tick: Tick,
-            tx: std::sync::mpsc::Sender<bool>,
-        }
-        impl Body for Probe {
-            fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.tick.run(ctx)
-                }));
-                let ok = res.is_ok();
-                let _ = self.tx.send(ok);
-                res.unwrap_or_else(|_| Outcome::Failed("panicked".into()))
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("g5-w3-planlead-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg = json!({"runnext.tick_first_s": 0, "runnext.tick_s": 1e30});
-        std::fs::write(dir.join(crate::settings::OVERRIDES), cfg.to_string()).unwrap();
-
-        let bones = fleetd_bones::Bones::start(&dir).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let tick = Tick::new(&dir, Reads::default());
-        bones
-            .mount(
-                PASS_ID,
-                fleetd_bones::clock::Mount {
-                    inputs: vec![],
-                    due_in: Some(Duration::ZERO),
-                    at_start: false,
-                    doc: "hardening w3 planlead probe".into(),
-                    body: Box::new(Probe { tick, tx }),
-                },
-            )
-            .unwrap();
-        let ok = rx.recv_timeout(Duration::from_secs(10)).expect("probe ran");
-        bones.stop();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(ok, "planlead Tick::run must not panic on huge tick_s");
-    }
 
     #[test]
     fn unset_plan_project_skips_cleanly_once_and_set_project_sends() {

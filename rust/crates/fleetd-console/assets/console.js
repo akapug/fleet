@@ -2,53 +2,54 @@ const doc=document,all=s=>doc.querySelectorAll(s);
 let win;
 const load=b=>import("/console_windows.js").then(m=>m.open(b)).catch(()=>{if(b)b.textContent="Retry"});
 doc.addEventListener("click",({target:b})=>b.dataset?.win!=null&&load(b));
-try{if(doc.getElementById("hub-window")&&sessionStorage["fleet.approved.window"])load()}catch{}
+try{all("#hub-window")[0]&&{...localStorage,...sessionStorage}["fleet.approved.window"]&&load()}catch{}
 function settle(){
+  const n="numeric",w=Date();
   for(const t of all("time[datetime]")){
     const d=new Date(t.dateTime);
-    if(!isNaN(d)){t.textContent=d.toLocaleTimeString([],{hour:"numeric",minute:"2-digit",timeZoneName:"short"}).replace(/ (UTC|GMT).*/,"");t.title=d.toString()}
+    // A time of another day keeps its date, one of another year its year too.
+    if(+d)t.title=d,t.textContent=d.toLocaleString([],{...!w.startsWith(d.toDateString())&&{month:"short",day:n},...!w.includes(d.getFullYear())&&{year:n},hour:n,minute:n});
   }
 }
 function bottom(){
-  const r=doc.getElementById("rows");
+  const r=all("#rows")[0];
   if(!r)return;
   r.scrollTop=r.scrollHeight;
-  if(getComputedStyle(r).overflowY==="visible")r.lastElementChild?.scrollIntoView();
+  if(getComputedStyle(r).overflowY=="visible")r.lastElementChild?.scrollIntoView();
 }
-const keyOf=f=>[f.form?.dataset.write,f.form?.dataset.seat,f.name].join("|");
-const fields=()=>all("main textarea,main input[name],main select[name]");
+const K=f=>""+[f.form?.dataset.write,f.form?.dataset.seat,f.name],
+  F=()=>all("main :is(textarea,input[name],select[name])");
 async function refresh(){
   if(win)return win.refresh();
   try{
-    const p=new DOMParser().parseFromString(await(await fetch(location.href)).text(),"text/html");
-    if(!win)swap(p);
+    const p=new DOMParser().parseFromString(await(await fetch(location)).text(),"text/html");
+    win||swap(p);
   }catch{}
 }
 function swap(p){
-  const $=(s,d=doc)=>d.querySelector(s);
-  const now=doc.body.dataset,next=p.body.dataset;
+  const $=(s,d=doc)=>d.querySelector(s),
+    now=doc.body.dataset,next=p.body.dataset;
   if(next.key&&!now.key)return location.reload();
-  const r=$("#rows"),list=$(".items"),y=scrollY,top=list?.scrollTop;
-  const held=r&&r.scrollHeight-r.scrollTop-r.clientHeight<40?null:r?.scrollTop;
-  const saved=new Map([...fields()]
+  const r=$("#rows"),y=scrollY,top=$(".items")?.scrollTop,
+    held=r&&r.scrollHeight-r.scrollTop-r.clientHeight<40?null:r?.scrollTop,
+    sv=new Map([...F()]
     .filter(f=>f.value!==(f.options?(f.querySelector("[selected]")||f.options[0])?.value??"":f.defaultValue))
-    .map(f=>[keyOf(f),f.value]));
-  const folds=new Set([...all("main details[open]>summary")].map(x=>x.firstChild.textContent));
-  $("main").innerHTML=$("main",p).innerHTML;
-  for(const x of all("main details>summary"))if(folds.has(x.firstChild.textContent))x.parentNode.open=true;
-  if($(".asof"))$(".asof").innerHTML=$(".asof",p).innerHTML;
+    .map(f=>[K(f),f.value])),
+    o=new Set([...all("main details[open]>summary")].map(x=>x.firstChild.textContent));
+  for(const s of ["main",".asof"])if($(s))$(s).innerHTML=$(s,p).innerHTML;
+  for(const x of all("main details>summary"))if(o.has(x.firstChild.textContent))x.parentNode.open=1;
   doc.title=p.title;
-  $("link[rel=icon]").href=$("link[rel=icon]",p).href;
+  const i="link[rel=icon]";$(i).href=$(i,p).href;
   const n=+next.mentions;
-  if(n>+now.mentions&&window.Notification?.permission==="granted")new Notification("fleet",{body:n+" messages name you",tag:"fleet-mention"});
+  if(n>+now.mentions&&window.Notification?.permission=="granted")new Notification("fleet",{body:n+" messages name you",tag:"fleet-mention"});
   now.mentions=n;
-  for(const f of fields())if(saved.has(keyOf(f)))f.value=saved.get(keyOf(f));
+  for(const f of F())if(sv.has(K(f)))f.value=sv.get(K(f));
   settle();
   const a=$("#rows");
   if(a)a.scrollTop=held??a.scrollHeight;
-  if($(".items"))$(".items").scrollTop=top??0;
+  ($(".items")||{}).scrollTop=top??0;
   scrollTo(0,y);
   doc.dispatchEvent(new Event("swapped"));
 }
 settle();bottom();
-doc.addEventListener("visibilitychange",()=>{if(!doc.hidden)refresh()});
+doc.onvisibilitychange=()=>doc.hidden||refresh();

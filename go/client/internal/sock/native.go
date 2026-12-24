@@ -472,10 +472,13 @@ func (c *Client) IsNative() bool { return c.native }
 // Only these responses may safely retry once on the primary socket (preserving
 // the caller's own FD and SO_PEERCRED); all other post-connect errors remain terminal.
 func IsNativeZeroSideEffectRefusal(errCode, detail string) bool {
-	if errCode == "op_not_native" {
-		return true
-	}
-	return errCode == "hook_unavailable" && strings.HasPrefix(detail, "not_moved:")
+	return IsNativeZeroSideEffectResponse(proto.Response{Error: errCode, Detail: detail})
+}
+
+// IsNativeZeroSideEffectResponse is IsNativeZeroSideEffectRefusal on a Response.
+func IsNativeZeroSideEffectResponse(resp proto.Response) bool {
+	return resp.Error == "op_not_native" ||
+		(resp.Error == "hook_unavailable" && strings.HasPrefix(resp.Detail, "not_moved:"))
 }
 
 // IsFrontUnready reports whether a native-endpoint ok:false answer is the
@@ -487,7 +490,12 @@ func IsNativeZeroSideEffectRefusal(errCode, detail string) bool {
 // Python front's phase on each ask and hands the call back (not_moved) once
 // that front can take it.
 func IsFrontUnready(errCode, detail string) bool {
-	return errCode == "hook_unavailable" && strings.HasPrefix(detail, "front_unready:")
+	return IsFrontUnreadyResponse(proto.Response{Error: errCode, Detail: detail})
+}
+
+// IsFrontUnreadyResponse is IsFrontUnready on a Response.
+func IsFrontUnreadyResponse(resp proto.Response) bool {
+	return resp.Error == "hook_unavailable" && strings.HasPrefix(resp.Detail, "front_unready:")
 }
 
 // nativeUndecidedIdentity is every refusal by which the native front says it
@@ -510,6 +518,14 @@ func IsNativeDeferral(errCode, detail string) bool {
 	return nativeUndecidedIdentity[errCode] || IsNativeZeroSideEffectRefusal(errCode, detail)
 }
 
+// IsNativeDeferralResponse is IsNativeDeferral on a Response.
+func IsNativeDeferralResponse(resp proto.Response) bool {
+	return resp.Error == "identity_snapshot_unconfirmed" ||
+		resp.Error == "identity_snapshot_stale" ||
+		resp.Error == "authentication_required" ||
+		IsNativeZeroSideEffectResponse(resp)
+}
+
 // CallOrDefer is Call (CallPaged when out is set) for a client DialKeyForOp
 // returned, with the native front's deferral honored: when the native front
 // answers a refusal IsNativeDeferral names, the same request is asked ONCE of
@@ -519,9 +535,9 @@ func IsNativeDeferral(errCode, detail string) bool {
 // its own and never an allow.
 // capacityDeferral reports whether a native op_not_native answer deferred because the native front
 // was saturated or slow rather than because the op is unrouted.
-func capacityDeferral(errCode, detail string) bool {
-	return errCode == "op_not_native" &&
-		(strings.HasPrefix(detail, "saturated:") || strings.HasPrefix(detail, "slow:"))
+func capacityDeferral(resp proto.Response) bool {
+	return resp.Error == "op_not_native" &&
+		(strings.HasPrefix(resp.Detail, "saturated:") || strings.HasPrefix(resp.Detail, "slow:"))
 }
 
 // deferralTaker reports whether the Python primary can take a native deferral: true when there is
@@ -544,7 +560,7 @@ func (c *Client) CallOrDefer(primarySock string, req proto.Request, timeout time
 	}
 	began := time.Now()
 	resp, err := call(c, timeout)
-	if err != nil || resp.OK || !c.native || !IsNativeDeferral(resp.Error, resp.Detail) {
+	if err != nil || resp.OK || !c.native || !IsNativeDeferralResponse(resp) {
 		return resp, err
 	}
 	remaining := func() time.Duration {
@@ -558,7 +574,7 @@ func (c *Client) CallOrDefer(primarySock string, req proto.Request, timeout time
 	// its last answer stands if the deadline runs out, and no dial or call runs with a spent budget.
 	const maxDeferStep = 100 * time.Millisecond
 	sleep := firstStep
-	for timeout > 0 && capacityDeferral(resp.Error, resp.Detail) && !deferralTaker(primarySock) {
+	for timeout > 0 && capacityDeferral(resp) && !deferralTaker(primarySock) {
 		left := remaining()
 		if left < 2*sleep {
 			return resp, nil
@@ -588,7 +604,7 @@ func (c *Client) CallOrDefer(primarySock string, req proto.Request, timeout time
 			return last, nil
 		}
 		resp = nextResp
-		if resp.OK || !IsNativeDeferral(resp.Error, resp.Detail) {
+		if resp.OK || !IsNativeDeferralResponse(resp) {
 			return resp, nil
 		}
 	}

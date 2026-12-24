@@ -3,7 +3,6 @@ package fabd
 import (
 	"context"
 	"errors"
-	"net"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -125,45 +124,32 @@ func TestCurrentAClosedDoorWaitIsOffAtZero(t *testing.T) {
 }
 
 func TestCurrentEveryAddressRefusingIsAClosedDoor(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	ln.Close() // nothing listens there now: connection refused
-	door := &Door{Hosts: []string{"127.0.0.1", "localhost"}, Port: port, DoorProbeS: 1}
-	_, err = pickHost(door, nil)
+	door := &Door{Hosts: []string{"127.0.0.1", "localhost"}, Port: "8724"}
+	refused := lostHost{host: "localhost", why: "Connection refused", closed: true}
+	_, err := pickHost(door, []lostHost{{host: "127.0.0.1", why: "Connection refused", closed: true}, refused})
 	var un *Unreachable
 	if !errors.As(err, &un) || !un.Unsent || !un.Closed {
 		t.Fatalf("every address refusing = %#v; want an unsent, closed Unreachable", err)
 	}
-	_, err = pickHost(door, []lostHost{{host: "127.0.0.1", why: "no TCP answer within 1s"}})
+	_, err = pickHost(door, []lostHost{{host: "127.0.0.1", why: "Connection timed out"}, refused})
 	if !errors.As(err, &un) || un.Closed {
 		t.Fatalf("an address that timed out = %#v; want an Unreachable that is not a closed door", err)
 	}
 }
 
 func TestCurrentCallHostsClosedRequiresEveryAddressClosed(t *testing.T) {
-	saved := probeHost
-	t.Cleanup(func() { probeHost = saved })
-	probeHost = func(host, _ string, _ time.Duration) string {
-		if host == "127.0.0.1" {
-			return ""
-		}
-		return "dial tcp localhost:8724: connect: connection refused"
-	}
-	door := &Door{Hosts: []string{"127.0.0.1", "localhost"}, Port: "8724", DoorProbeS: 1}
+	door := &Door{Hosts: []string{"127.0.0.1", "localhost"}, Port: "8724"}
 	_, err := callHosts(&Binding{Gateway: door}, func(one *Binding) (map[string]any, error) {
 		return nil, &Unreachable{Msg: "project.onboard: bridge exit 75", Unsent: true, Closed: true}
 	})
 	var un *Unreachable
 	if !errors.As(err, &un) || !un.Unsent || !un.Closed {
-		t.Fatalf("closed dial + refused probe = %#v; want unsent closed Unreachable", err)
+		t.Fatalf("every address closed = %#v; want unsent closed Unreachable", err)
 	}
 	_, err = callHosts(&Binding{Gateway: door}, func(one *Binding) (map[string]any, error) {
-		return nil, &Unreachable{Msg: "project.onboard: banner", Unsent: true, Closed: false}
+		return nil, &Unreachable{Msg: "project.onboard: banner", Unsent: true, Closed: one.Gateway.Host == "localhost"}
 	})
 	if !errors.As(err, &un) || !un.Unsent || un.Closed {
-		t.Fatalf("non-closed dial + refused probe = %#v; want unsent non-closed Unreachable", err)
+		t.Fatalf("one address not closed = %#v; want unsent non-closed Unreachable", err)
 	}
 }

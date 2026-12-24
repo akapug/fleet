@@ -21,6 +21,7 @@ use super::{
     current_branch, git_config_env, pinned_push, project_root, queue_line, random16, refresh_push_tracking, rejection,
     repogate, shared_ff, End, Lander, Pushing, Stop,
 };
+use super::room::Room;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -494,39 +495,21 @@ fn log_text(where_: &Path, args: &[&str], bound: Duration) -> String {
 /// land and removed when this drops. The lane's checkout is never its working directory: a reader the lane changed would
 /// judge the lane that changed it.
 struct Reader {
-    repo_dir: PathBuf,
-    room: PathBuf,
+    room: Room,
     argv: Vec<String>,
     repo: String,
     timeout: Duration,
-    git_bound: Duration,
 }
 
 impl Reader {
     fn open(cfg: &Config, where_: &Path, base: &str, words: &[(&str, &str)], repo: &str, git_bound: Duration, said_chars: usize) -> Result<Self, String> {
-        let real = super::realpath(&project_root(where_));
-        let room = PathBuf::from(format!("{}-wt", real.to_string_lossy().trim_end_matches('/')))
-            .join("peeks")
-            .join(format!("status-reader-{}", fleetd_infra::crypto::hex_encode(&random16())));
-        if let Some(parent) = room.parent() {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(|e| format!("{READER_KEY}: cannot make {}: {e}", parent.display()))?;
-        }
-        let reader = Reader {
-            repo_dir: where_.to_owned(),
+        let room = Room::open(where_, "status-reader", base, git_bound, said_chars).map_err(|e| format!("{READER_KEY}: {e}"))?;
+        Ok(Reader {
             room,
             argv: cfg.status_reader.iter().map(|w| put_in(w, words)).collect(),
             repo: repo.to_owned(),
             timeout: cfg.reader_timeout,
-            git_bound,
-        };
-        let room_s = reader.room.to_string_lossy().into_owned();
-        // No hook of the repository runs for this checkout: it is a reader's working directory, not a working tree.
-        let added = git::run(where_, &["-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", "--detach", &room_s, base], git_bound, &[]);
-        if !added.ok() {
-            return Err(format!("{READER_KEY}: the trunk's checkout at {} did not check out: {}", short(base), added.said(said_chars)));
-        }
-        Ok(reader)
+        })
     }
 
     /// The reader's verdict on the head its argv names: Ok(its last line of output) when it exits 0 within
@@ -535,7 +518,7 @@ impl Reader {
         let shown = self.argv.iter().take(4).cloned().collect::<Vec<_>>().join(" ");
         let mut cmd = Command::new(&self.argv[0]);
         cmd.args(&self.argv[1..])
-            .current_dir(&self.room)
+            .current_dir(self.room.path())
             .env("GH_REPO", &self.repo)
             .env("GH_PROMPT_DISABLED", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -561,17 +544,6 @@ impl Reader {
                 Err(format!("`{shown}` exited {code}: {said}"))
             }
         }
-    }
-}
-
-impl Drop for Reader {
-    fn drop(&mut self) {
-        let room_s = self.room.to_string_lossy().into_owned();
-        git::run(&self.repo_dir, &["worktree", "remove", "--force", &room_s], self.git_bound, &[]);
-        if self.room.exists() {
-            let _ = std::fs::remove_dir_all(&self.room);
-        }
-        git::run(&self.repo_dir, &["worktree", "prune"], self.git_bound, &[]);
     }
 }
 
@@ -659,7 +631,7 @@ impl Lander {
         row.insert("push_rc".into(), json!(pushed.code));
         say.extend(pushed.lines.iter().cloned());
         if let Some(clock) = pushed.expired {
-            let line = super::super::rung::push_timeout_line(clock, queue.as_secs(), s.push_timeout.as_secs(), &pushed.lines);
+            let line = super::super::rung::push_timeout_line(clock, queue.as_secs(), s.push_timeout.as_secs());
             say.push(line.clone());
             return Err(Stop::new("push", line));
         }

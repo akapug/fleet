@@ -1,7 +1,6 @@
 
 use crate::backing::{PageData, SourceReport};
 use crate::settings::ConsoleSettings;
-use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -14,13 +13,14 @@ pub type SettingsRead = Arc<dyn Fn(&str, &str, usize) -> Result<Value, String> +
 
 #[derive(Clone, Debug)]
 pub(crate) struct BoardRead {
-    pub(crate) doc: Value,
+    /// The held board document, shared: a warm draw reads it without cloning the whole JSON tree.
+    pub(crate) doc: Arc<Value>,
     /// `Some(age)` when served from the held cache; `None` when read synchronously on this draw.
     pub(crate) held_age: Option<Duration>,
 }
 
 struct BoardColdFlight {
-    result: Mutex<Option<Result<Value, String>>>,
+    result: Mutex<Option<Result<Arc<Value>, String>>>,
     cond: Condvar,
 }
 
@@ -29,7 +29,7 @@ impl BoardColdFlight {
         Self { result: Mutex::new(None), cond: Condvar::new() }
     }
 
-    fn finish(&self, outcome: Result<Value, String>) {
+    fn finish(&self, outcome: Result<Arc<Value>, String>) {
         let mut res = self.result.lock().unwrap_or_else(|p| p.into_inner());
         if res.is_none() {
             *res = Some(outcome);
@@ -37,7 +37,7 @@ impl BoardColdFlight {
         }
     }
 
-    fn wait(&self) -> Result<Value, String> {
+    fn wait(&self) -> Result<Arc<Value>, String> {
         let mut res = self.result.lock().unwrap_or_else(|p| p.into_inner());
         while res.is_none() {
             res = self.cond.wait(res).unwrap_or_else(|p| p.into_inner());
@@ -48,7 +48,7 @@ impl BoardColdFlight {
 
 #[derive(Default)]
 struct BoardCacheState {
-    cached: Option<(Instant, Value)>,
+    cached: Option<(Instant, Arc<Value>)>,
     filling: bool,
     cold_flight: Option<Arc<BoardColdFlight>>,
 }
@@ -81,10 +81,10 @@ impl BoardCache {
 
     pub(crate) fn get_or_refresh(&self, op: &LocalOp, ttl_s: f64) -> Result<BoardRead, String> {
         let Ok(ttl) = Duration::try_from_secs_f64(ttl_s) else {
-            return capacity_board_doc(op).map(|doc| BoardRead { doc, held_age: None });
+            return capacity_board_doc(op).map(|doc| BoardRead { doc: Arc::new(doc), held_age: None });
         };
         if ttl.is_zero() {
-            return capacity_board_doc(op).map(|doc| BoardRead { doc, held_age: None });
+            return capacity_board_doc(op).map(|doc| BoardRead { doc: Arc::new(doc), held_age: None });
         }
         let flight = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -111,10 +111,10 @@ impl BoardCache {
                                 }
                             }
                             let _guard = FillGuard(cache.clone());
-                            match capacity_board_doc(&op) {
+                            match fleetd_infra::dutyio::fold("console-cap-board", || capacity_board_doc(&op)) {
                                 Ok(fresh) => {
                                     let mut g = cache.state.lock().unwrap_or_else(|p| p.into_inner());
-                                    g.cached = Some(((cache.now)(), fresh));
+                                    g.cached = Some(((cache.now)(), Arc::new(fresh)));
                                 }
                                 Err(_) => {
                                     // Drop the stale board when refresh fails so the next draw
@@ -158,7 +158,7 @@ impl BoardCache {
             }
         }
         let mut cold_guard = ColdFlightGuard { cache: self.clone(), flight: Arc::clone(&flight), done: false };
-        let res = capacity_board_doc(op);
+        let res = capacity_board_doc(op).map(Arc::new);
         {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             match &res {
@@ -253,48 +253,18 @@ pub fn verb_json(verb: &Verb) -> Result<Value, String> {
     serde_json::from_str(&verb.stdout).map_err(|e| format!("the answer is no JSON: {e}"))
 }
 
-const STAGES: &[(&str, &str)] = &[
-    ("building", "Being built"),
-    ("review", "In review"),
-    ("landed", "Landed, waiting for its check"),
-    ("todo", "To do"),
-];
-const WORK_KEYS: &[&str] = &[
-    "id", "title", "status", "owner", "project", "priority", "last_updated", "ts", "labels", "continued_as",
-];
-
 fn priority_rank(row: &Value) -> u32 {
     str_at(row, "priority").and_then(|p| p.strip_prefix('P')).and_then(|n| n.parse().ok()).unwrap_or(9)
 }
 
-fn current_ledger(row: &Value) -> bool {
-    str_at(row, "id").is_some_and(|id| id.starts_with("task/")) && matches!(str_at(row, "project"), None | Some("fleet"))
-}
-
-fn epoch(stamp: Option<&Value>) -> Option<f64> {
-    UtcTimestamp::parse_iso_utc(stamp?.as_str()?).map(UtcTimestamp::as_unix_f64)
-}
-
-fn now_s() -> f64 {
-    UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
-}
+use fleetd_infra::time::now_epoch as now_s;
 
 pub(crate) fn tasks(op: &LocalOp) -> Result<(Vec<Value>, Vec<String>), String> {
     let verb = task_verb(op, "task.list", &["--json", "--all-projects"])?;
     check_exit(verb.exit, &verb.stderr)?;
     let listed: Vec<Value> = serde_json::from_str(if verb.stdout.trim().is_empty() { "[]" } else { &verb.stdout })
         .map_err(|e| format!("fab task list --json is no JSON list: {e}"))?;
-    let rows = listed.iter().map(|row| {
-        let mut out: Map<String, Value> = WORK_KEYS.iter()
-            .map(|&k| (k.to_owned(), row.get(k).cloned().unwrap_or(Value::Null))).collect();
-        let stage = row.get("stage").and_then(Value::as_array);
-        out.extend([
-            ("stage".into(), stage.and_then(|s| s.first()).cloned().unwrap_or_else(|| json!("todo"))),
-            ("sub".into(), stage.and_then(|s| s.get(1)).cloned().unwrap_or(Value::Null)),
-            ("updated_at".into(), epoch(row.get("last_updated")).map_or(Value::Null, Value::from)),
-        ]);
-        Value::Object(out)
-    }).collect();
+    let rows = listed.iter().map(crate::home_work::work_row).collect();
     let notes = verb.stderr.lines().filter_map(|l| l.strip_prefix("fab task: ")).map(str::to_owned).collect();
     Ok((rows, notes))
 }
@@ -318,14 +288,14 @@ pub fn work(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<Strin
     let (mut current, mut exceptions, mut lineage) = (Vec::new(), Vec::new(), Vec::new());
     let own = crate::home_work::own_projects_only(&rows);
     for row in rows.iter().filter(|r| matches(r)) {
-        if !own && !current_ledger(row) { lineage.push(row); }
+        if !own && !crate::home_work::current_ledger(row) { lineage.push(row); }
         else if str_at(row, "priority") == Some("P3") { exceptions.push(row); }
         else { current.push(row); }
     }
     let cap = settings.work_rows_shown;
     let shown = if lineage_on { &lineage } else { &current };
     let at = |r: &Value| r.get("updated_at").and_then(Value::as_f64).unwrap_or(0.0);
-    let stages: Vec<Value> = STAGES.iter().map(|&(key, label)| {
+    let stages: Vec<Value> = crate::home_work::STAGES.iter().map(|&(key, label)| {
         let mut members: Vec<&Value> = shown.iter().copied().filter(|r| str_at(r, "stage") == Some(key)).collect();
         members.sort_by(|a, b| priority_rank(a).cmp(&priority_rank(b)).then_with(|| at(b).total_cmp(&at(a))));
         json!({"key": key, "label": label, "count": members.len(), "rows": members.into_iter().take(cap).collect::<Vec<_>>()})
@@ -340,47 +310,44 @@ pub fn work(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<Strin
     ok("task ledger", "fab task list --json --all-projects", facts)
 }
 
-fn turn_key(row: &Map<String, Value>) -> String {
-    match row.get("turn") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
-    }
-}
-
-fn flatten_whispers(seat_map: &Map<String, Value>) -> Vec<Value> {
-    let mut checks: BTreeMap<(String, String), [Vec<String>; 3]> = BTreeMap::new();
-    let mut pending = Vec::new();
-    for (seat_key, seat_val) in seat_map {
-        for obj in seat_val.as_array().into_iter().flatten().filter_map(Value::as_object) {
-            let seat = nonempty_str(obj, "seat").unwrap_or(seat_key);
-            if obj.get("kind").and_then(Value::as_str) == Some("check") {
-                let Some(note) = nonempty_str(obj, "note") else { continue };
-                let slot = checks.entry((seat.to_owned(), turn_key(obj))).or_default();
-                slot[0].push(note.to_owned());
-                match obj.get("verdict").and_then(Value::as_str) {
-                    Some("matched") => slot[1].push(note.to_owned()),
-                    Some("not_matched") => slot[2].push(note.to_owned()),
-                    _ => {}
-                }
-            } else {
-                pending.push((seat.to_owned(), obj));
-            }
+/// The fire log's rows with each check line (`kind: check`, fleetd-hooks settle/firelog.rs) folded onto the one
+/// turn that armed it, as that turn's `checked`, `matched` and `not_matched` notes; and how many checks found no
+/// turn here (theirs is older than the rows). A turn number repeats in every session, so a check names its session.
+/// A line written before it did goes to the latest earlier turn of that number that fired the note.
+pub(crate) fn join_checks(rows: Vec<Value>) -> (Vec<Value>, u64) {
+    let (checks, mut turns): (Vec<Value>, Vec<Value>) = rows.into_iter().partition(|r| str_at(r, "kind") == Some("check"));
+    let mut by_turn: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    let key = |r: &Value| {
+        let turn = match r.get("turn") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+        };
+        (str_at(r, "seat").unwrap_or_default().to_owned(), turn)
+    };
+    let at = |r: &Value| r.get("t").and_then(Value::as_f64).unwrap_or(f64::NEG_INFINITY);
+    for (i, turn) in turns.iter().enumerate() { by_turn.entry(key(turn)).or_default().push(i); }
+    let mut unplaced = 0;
+    for check in &checks {
+        let Some(note) = str_at(check, "note").filter(|n| !n.is_empty()) else { continue };
+        let session = str_at(check, "session");
+        let armed = by_turn.get(&key(check)).into_iter().flatten().copied().filter(|&i| {
+            let turn = &turns[i];
+            at(turn) <= at(check)
+                && (session.is_none() || str_at(turn, "session") == session)
+                && turn.get("fired").and_then(Value::as_array).is_none_or(|f| f.iter().any(|n| n.as_str() == Some(note)))
+        }).max_by(|&a, &b| at(&turns[a]).total_cmp(&at(&turns[b])));
+        let Some(turn) = armed.and_then(|i| turns[i].as_object_mut()) else { unplaced += 1; continue };
+        let verdict = match str_at(check, "verdict") {
+            Some("matched") => Some("matched"),
+            Some("not matched" | "not_matched") => Some("not_matched"),
+            _ => None,
+        };
+        for k in std::iter::once("checked").chain(verdict) {
+            if let Value::Array(notes) = turn.entry(k.to_owned()).or_insert_with(|| json!([])) { notes.push(json!(note)); }
         }
     }
-    pending.into_iter().map(|(seat, obj)| {
-        let mut out = obj.clone();
-        out.insert("seat".into(), Value::String(seat.clone()));
-        if let Some(buckets) = checks.get(&(seat, turn_key(&out))) {
-            for (k, items) in ["checked", "matched", "not_matched"].into_iter().zip(buckets) {
-                if items.is_empty() { continue; }
-                if let Value::Array(arr) = out.entry(k.to_owned()).or_insert_with(|| Value::Array(Vec::new())) {
-                    arr.extend(items.iter().cloned().map(Value::String));
-                }
-            }
-        }
-        Value::Object(out)
-    }).collect()
+    (turns, unplaced)
 }
 
 pub fn whispers(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> PageData {
@@ -408,7 +375,14 @@ pub fn whispers(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<S
     let Some(seat_map) = by_seat.as_object() else {
         return failed("whisper fire log", &what, "the answer is no seat map".into());
     };
-    ok("whisper fire log", &what, json_map(json!({"hours": hours, "seat": seat, "rows": flatten_whispers(seat_map)})))
+    let rows = seat_map.iter().flat_map(|(key, rows)| rows.as_array().into_iter().flatten().filter_map(Value::as_object).map(move |row| {
+        let mut row = row.clone();
+        let seat = nonempty_str(&row, "seat").unwrap_or(key).to_owned();
+        row.insert("seat".into(), Value::String(seat));
+        Value::Object(row)
+    })).collect();
+    let (rows, unplaced) = join_checks(rows);
+    ok("whisper fire log", &what, json_map(json!({"hours": hours, "seat": seat, "rows": rows, "checks_unplaced": unplaced, "turns_shown": settings.whispers_turns_shown})))
 }
 
 pub const CAPACITY_WORDS: [&str; 4] = ["capacity", "board", "--json", "--all"];
@@ -425,14 +399,71 @@ fn capacity_board_doc(op: &LocalOp) -> Result<Value, String> {
     said.and(parsed)
 }
 
-fn is_inactive_seat(live: Option<&str>) -> bool {
+pub(crate) fn is_inactive_seat(live: Option<&str>) -> bool {
     live.is_some_and(|w| w.eq_ignore_ascii_case("retired") || w.eq_ignore_ascii_case("archived") || w.eq_ignore_ascii_case("gone"))
+}
+
+/// Net free lanes across living seats, never overcounting a shared pool.
+///
+/// Grouping living seats by `effective_cap_evidence.pool_id`: when `modes` (or `mode.by_pool`) gives `lanes` for that
+/// pool, cap the pool's free headroom at `(lanes - used).max(0)` bounded above by `sum(available)`; without a `modes`
+/// entry, offset `sum(available)` by `sum(overcommitted)`. Unpooled seats contribute their own `available.max(0)`.
+pub(crate) fn board_free_lanes(doc: &Value) -> (Option<u64>, usize, usize) {
+    let mut mode_pools: BTreeMap<String, (i64, Option<i64>)> = BTreeMap::new();
+    for m in doc.get("modes").and_then(Value::as_array).into_iter().flatten() {
+        if let (Some(pool), Some(lanes)) = (str_at(m, "pool").filter(|p| !p.is_empty()), m.get("lanes").and_then(Value::as_i64)) {
+            mode_pools.insert(pool.to_owned(), (lanes, m.get("used").and_then(Value::as_i64)));
+        }
+        for (pool, sub) in m.get("by_pool").and_then(Value::as_object).into_iter().flatten() {
+            if !pool.is_empty() {
+                if let Some(lanes) = sub.get("lanes").and_then(Value::as_i64) {
+                    mode_pools.entry(pool.clone()).or_insert((lanes, sub.get("used").and_then(Value::as_i64)));
+                }
+            }
+        }
+    }
+    let mut by_pool: BTreeMap<String, (i64, i64, i64, bool)> = BTreeMap::new();
+    let (mut unpooled_free, mut seats_total, mut seats_read) = (0i64, 0usize, 0usize);
+    for p in doc.get("projects").and_then(Value::as_object).into_iter().flat_map(|m| m.values()) {
+        for s in p.get("seats").and_then(Value::as_array).into_iter().flatten() {
+            if is_inactive_seat(str_at(s, "live")) { continue; }
+            seats_total += 1;
+            let pool_id = s.pointer("/effective_cap_evidence/pool_id").and_then(Value::as_str).filter(|p| !p.is_empty());
+            let run = s.get("running").and_then(Value::as_i64).unwrap_or(0).max(0);
+            let avail = s.get("available").and_then(Value::as_i64);
+            if let Some(pid) = pool_id {
+                let entry = by_pool.entry(pid.to_owned()).or_default();
+                entry.2 += run;
+                if let Some(a) = avail {
+                    seats_read += 1;
+                    entry.0 += a.max(0);
+                    let over = s.get("overcommitted").and_then(Value::as_i64)
+                        .or_else(|| Some((s.get("running").and_then(Value::as_i64)? - s.get("effective_cap").and_then(Value::as_i64)?).max(0)))
+                        .unwrap_or(0).max(0);
+                    entry.1 += over;
+                    entry.3 = true;
+                }
+            } else if let Some(a) = avail {
+                seats_read += 1;
+                unpooled_free += a.max(0);
+            }
+        }
+    }
+    if seats_read == 0 { return (None, 0, seats_total); }
+    let mut total = unpooled_free;
+    for (pid, (sum_avail, sum_over, sum_run, any_read)) in by_pool {
+        if !any_read { continue; }
+        total += match mode_pools.get(&pid) {
+            Some(&(lanes, used_opt)) => sum_avail.min((lanes - used_opt.unwrap_or(sum_run)).max(0)),
+            None => (sum_avail - sum_over).max(0),
+        };
+    }
+    (Some(total.max(0) as u64), seats_read, seats_total)
 }
 
 fn summarize_board_lanes(doc: &Value) -> Value {
     let mut seats = 0u64;
     let mut free_seats = 0u64;
-    let mut free_lanes = 0u64;
     let mut seats_unknown = 0u64;
     let mut families_free = std::collections::BTreeSet::new();
     for p in doc.get("projects").and_then(Value::as_object).into_iter().flat_map(|m| m.values()) {
@@ -445,7 +476,6 @@ fn summarize_board_lanes(doc: &Value) -> Value {
                 Some(avail) => {
                     if avail > 0 {
                         free_seats += 1;
-                        free_lanes += avail as u64;
                         if let Some(fam) = str_at(s, "family").filter(|f| !f.is_empty()) {
                             families_free.insert(fam.to_owned());
                         }
@@ -455,46 +485,80 @@ fn summarize_board_lanes(doc: &Value) -> Value {
             }
         }
     }
+    let (free_lanes, _, _) = board_free_lanes(doc);
     json!({
         "state": "ok",
         "seats": seats,
         "free_seats": free_seats,
-        "free_lanes": free_lanes,
+        "free_lanes": free_lanes.unwrap_or(0),
         "seats_unknown": seats_unknown,
         "families_free": families_free.into_iter().collect::<Vec<_>>(),
         "basis": "fleet capacity board",
     })
 }
 
-pub fn capacity(sources: &LiveSources) -> PageData {
+/// The Capacity page before its board: what the accounts hold, from the reader `/quota?format=json` answers with.
+pub(crate) fn capacity_supply(quota: PageData) -> PageData {
+    let mut facts = Map::new();
+    let why = quota.sources.first().and_then(|s| s.why.clone()).unwrap_or_else(|| "the accounts did not read".into());
+    let doc = quota.facts.get("document").cloned();
+    facts.insert("supply".into(), doc.unwrap_or_else(|| json!({"state": "unread", "why": why})));
+    PageData::ready(quota.sources, facts)
+}
+
+pub fn capacity(mut base: PageData, sources: &LiveSources, cache: &BoardCache, ttl_s: f64) -> PageData {
     const NAME: &str = "capacity board";
-    let Some(op) = sources.op.as_ref() else { return unbound(NAME, "duty 10's fleet capacity board") };
     let what = format!("fleet {}", CAPACITY_WORDS.join(" "));
-    let doc = match capacity_board_doc(op) {
-        Ok(doc) => doc,
-        Err(why) => return failed(NAME, &what, why),
+    let read = match sources.op.as_ref() {
+        Some(op) => cache.get_or_refresh(op, ttl_s),
+        None => Err("duty 10's fleet capacity board is not bound to this console".to_owned()),
     };
-    let Some(projects) = doc.get("projects").and_then(Value::as_object) else {
-        return failed(NAME, &what, "the board answered no projects".into());
-    };
-    let records: Vec<Value> = projects.iter()
-        .flat_map(|(project, p)| p.get("seats").and_then(Value::as_array).into_iter().flatten().map(move |r| (project, r)))
-        .filter(|(_, r)| !str_at(r, "live").is_some_and(|w| w.eq_ignore_ascii_case("retired")))
-        .map(|(project, r)| json!({
-            "seat": r["seat"], "project": str_at(r, "project").unwrap_or(project.as_str()), "family": r["registered_family"],
-            "state": r["live"], "state_why": r["live_why"],
-            "running": r["running"], "running_why": r["running_why"],
-            "cap": r["cap"], "cap_source": r["cap_source"], "cap_why": r["cap_why"],
-            "room": r["available"], "room_why": r["effective_why"], "memo_age_s": r["memo_age_s"],
-        }))
-        .collect();
-    ok(NAME, &what, json_map(json!({"count": records.len(), "records": records, "read_at": doc["at"]})))
+    if let Some(pools) = base.facts.get_mut("supply").and_then(|s| s.get_mut("pools")).and_then(Value::as_array_mut) {
+        replace_weekly(pools, read.as_ref().map_err(String::as_str));
+    }
+    // No accounts file and no pool is an install that has read no account yet; anything else is a reading to show.
+    let supply = &base.facts["supply"];
+    let accounts_read = supply["pools"].as_array().is_some_and(|p| !p.is_empty()) || (supply["state"] != "unread" && supply["accounts"]["state"] != "missing");
+    let projects = read.as_ref().map_err(Clone::clone)
+        .and_then(|r| r.doc.get("projects").and_then(Value::as_object).ok_or_else(|| "the board answered no projects".to_owned()));
+    match projects {
+        Ok(projects) => {
+            let records: Vec<Value> = projects.iter()
+                .flat_map(|(project, p)| p.get("seats").and_then(Value::as_array).into_iter().flatten().map(move |r| (project, r)))
+                .filter(|(_, r)| !str_at(r, "live").is_some_and(|w| w.eq_ignore_ascii_case("retired")))
+                .map(|(project, r)| json!({
+                    "seat": r["seat"], "project": str_at(r, "project").unwrap_or(project.as_str()), "family": r["registered_family"],
+                    "state": r["live"], "state_why": r["live_why"],
+                    "running": r["running"], "running_why": r["running_why"],
+                    "cap": r["cap"], "cap_source": r["cap_source"], "cap_why": r["cap_why"],
+                    "room": r["available"], "room_why": r["effective_why"], "memo_age_s": r["memo_age_s"],
+                    "overcommitted": r["overcommitted"],
+                    "pool_id": r.pointer("/effective_cap_evidence/pool_id").cloned().unwrap_or(Value::Null),
+                }))
+                .collect();
+            let free_lanes = read.as_ref().ok().and_then(|r| board_free_lanes(&r.doc).0);
+            base.facts.extend([
+                ("count".to_owned(), json!(records.len())), ("records".to_owned(), Value::Array(records)),
+                ("free_lanes".to_owned(), free_lanes.map_or(Value::Null, |n| json!(n))),
+                ("read_at".to_owned(), read.as_ref().map_or(Value::Null, |r| r.doc["at"].clone())),
+            ]);
+            base.sources.push(SourceReport::ready(NAME, Path::new(&what), true, 0));
+        }
+        Err(why) if !accounts_read => return failed(NAME, &what, why),
+        Err(why) => {
+            base.facts.insert("board_why".into(), json!(why));
+            base.sources.push(SourceReport::unknown(NAME, Path::new(&what), true, why));
+        }
+    }
+    // Half a page is a page: each half that did not read says so in its own place.
+    base.state = "ok".into();
+    base
 }
 
 pub const TRACE_VERB: [&str; 2] = ["q", "trace"];
 
-pub fn trace_facts(doc: &Value, since: &str, until: &str) -> Map<String, Value> {
-    let events = doc.get("traceEvents").and_then(Value::as_array).cloned().unwrap_or_default();
+pub fn trace_facts(mut doc: Value, since: &str, until: &str) -> Map<String, Value> {
+    let events = match doc.get_mut("traceEvents").map(Value::take) { Some(Value::Array(events)) => events, _ => Vec::new() };
     let mut names: BTreeMap<(i64, i64), String> = BTreeMap::new();
     for e in &events {
         if e.get("ph").and_then(Value::as_str) != Some("M") { continue; }
@@ -503,8 +567,8 @@ pub fn trace_facts(doc: &Value, since: &str, until: &str) -> Map<String, Value> 
             names.insert((pid, tid), name.to_owned());
         }
     }
-    let rows: Vec<Value> = events.iter().filter(|e| e.get("ph").and_then(Value::as_str) != Some("M")).map(|e| {
-        let mut row = e.as_object().cloned().unwrap_or_default();
+    let rows: Vec<Value> = events.into_iter().filter(|e| e.get("ph").and_then(Value::as_str) != Some("M")).map(|e| {
+        let mut row = if let Value::Object(row) = e { row } else { Map::new() };
         let pid = row.get("pid").and_then(Value::as_i64).unwrap_or(0);
         let tid = row.get("tid").and_then(Value::as_i64).unwrap_or(0);
         let seat = names.get(&(pid, 0)).or_else(|| names.get(&(pid, tid))).cloned().unwrap_or_default();
@@ -513,7 +577,7 @@ pub fn trace_facts(doc: &Value, since: &str, until: &str) -> Map<String, Value> 
         row.insert("track".into(), Value::String(track));
         Value::Object(row)
     }).collect();
-    let other = doc.get("otherData").cloned().unwrap_or(Value::Null);
+    let other = doc.get_mut("otherData").map_or(Value::Null, Value::take);
     let total: u64 = other.get("events").and_then(Value::as_object).map(|c| c.values().filter_map(Value::as_u64).sum()).unwrap_or(0);
     json_map(json!({
         "rows": rows, "events_total": total,
@@ -555,7 +619,7 @@ pub fn trace(sources: &LiveSources, query: &Map<String, Value>) -> PageData {
         Ok(doc) => doc,
         Err(e) => return failed(NAME, &what, format!("the answer is no JSON: {e}")),
     };
-    ok(NAME, &what, trace_facts(&doc, since, until))
+    ok(NAME, &what, trace_facts(doc, since, until))
 }
 
 pub fn settings_page(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> PageData {
@@ -591,6 +655,9 @@ fn adapt_transport(raw: Value) -> Result<(Value, Option<u64>), String> {
     let mut notes = Vec::new();
     if let Some(window_s) = obj.get("window_s").and_then(Value::as_u64) {
         notes.push(Value::String(format!("census window: {window_s}s")));
+    }
+    if let Some(why) = nonempty_str(&obj, "watch_why") {
+        notes.push(Value::String(format!("room watch fallback (polling): {why}")));
     }
     obj.insert("lines".into(), json!([summary]));
     obj.insert("notes".into(), Value::Array(notes));
@@ -667,7 +734,16 @@ fn gemini_room(p: &Value) -> bool {
 fn weekly_card(read: &BoardRead) -> Option<Value> {
     let board = &read.doc;
     let rooms = board["pools"]["rooms"].as_array()?;
-    let accounts = rooms.iter().filter(|r| gemini_room(r) && r["account"].is_string());
+    // The board can carry two rooms for one account, the one its weekly meter reads and an older one without it: an
+    // account is one row, from the room that reads.
+    let mut accounts: Vec<&Value> = Vec::new();
+    for r in rooms.iter().filter(|r| gemini_room(r) && r["account"].is_string()) {
+        match accounts.iter_mut().find(|kept| kept["account"] == r["account"]) {
+            Some(kept) if kept["weekly_meter"]["left"].is_null() => *kept = r,
+            Some(_) => {}
+            None => accounts.push(r),
+        }
+    }
     let mut draw = Vec::new();
     let mut notes = Vec::new();
     let mut unread = false;
@@ -879,7 +955,6 @@ pub fn read(key: &str, sources: &LiveSources, settings: &ConsoleSettings, query:
         "work" if sources.op.is_some() => Some(work(sources, settings, query)),
         "whispers" if sources.op.is_some() => Some(whispers(sources, settings, query)),
         "settings" if sources.settings.is_some() => Some(settings_page(sources, settings, query)),
-        "capacity" if sources.op.is_some() => Some(capacity(sources)),
         "trace" if sources.op.is_some() => Some(trace(sources, query)),
         _ => None,
     }

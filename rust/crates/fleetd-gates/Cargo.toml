@@ -5,16 +5,31 @@ edition.workspace = true
 license.workspace = true
 autotests = false
 
+# They hold no test: without this each is built a second time as a test program.
+[[bin]]
+name = "fab-gate-mint"
+path = "src/bin/fab-gate-mint.rs"
+test = false
+
+[[bin]]
+name = "fleet-land"
+path = "src/bin/fleet-land.rs"
+test = false
+
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
 # The Judge, and the object ids its receipts and the train door share.
 fleetd-judge = { path = "../fleetd-judge" }
+# The new landing system; its commands are words of `fleet land`.
+fleetd-land = { path = "../fleetd-land" }
 # Duty 5's clock: the trunk keeper's watches are bodies this duty owns on it (src/watch.rs).
 fleetd-bones = { path = "../fleetd-bones" }
 # The canonical project registry read (registry_read: merge, authored_entry), which the declared gate's authority binds.
 fleetd-store = { path = "../fleetd-store" }
-fleetd-tasks = { path = "../fleetd-tasks" }
+# The land door's own private-name measure (export::land::increases): a commit's private-name rung counts a name in its
+# added lines with the same reader the land refuses it with, so the two can never disagree about a name.
 fleetd-release = { path = "../fleetd-release" }
+fleetd-tasks = { path = "../fleetd-tasks" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
 

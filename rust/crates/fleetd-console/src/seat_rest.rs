@@ -1,17 +1,48 @@
 //! The console's side of a seat's rest record: the ONE record `fleet seat rest` writes and the seats, wake and hooks readers read, at `fleetd_seats::lifecycle::rest_path` (`<global>/<seats.rest_dir>/<seat>.json`).
 
-use fleetd_seats::lifecycle::{rest_dir, rest_path};
+use fleetd_seats::lifecycle::{rest_dir_at, rest_path, REST_DIR_KEY};
 use fleetd_seats::record::valid_name;
-use fleetd_seats::wake::{read::rest_record, rest, Reader};
+use fleetd_seats::wake::{read::rest_record_in, rest, Reader};
+use crate::backing::read_cached_bounded_bytes;
 use crate::decisions::DecisionStore;
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Resolve the seat rest directory (`seats.rest_dir`) from a stat-cached read of `<global>/settings.json`
+/// so hot console loops (`activity_lanes`, `console_board`, `live_furloughs`) pay zero repeat `settings.json` reads.
+pub(crate) fn cached_rest_dir(global: &Path) -> PathBuf {
+    let setting = read_cached_bounded_bytes(&global.join("settings.json"), 1 << 20)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|doc| doc.get(REST_DIR_KEY).and_then(Value::as_str).map(str::to_owned));
+    rest_dir_at(global, setting.as_deref())
+}
 
 /// The retired console-private folder, `<global>/rest/`, and where it is set aside once imported (kept, never deleted).
 const LEGACY_DIR: &str = "rest";
 const LEGACY_ASIDE: &str = "rest.imported";
+
+/// The why the page writes on a rest he gave no reason for (assets/console_seats.js, crate::look_seats::more): no reason.
+const UNSAID: &str = "Rested from the console";
+
+/// A standing rest's line ([`rest::phrase_named`]) in the words of a page: "resting since T, by you". Its times stay stamps,
+/// which the page draws in the reader's zone. None when `phrase` is no such line.
+pub(crate) fn plain(phrase: &str) -> Option<String> {
+    if rest::says_answers(phrase) { return phrase.split_once(": \"").map(|(words, _)| words.to_owned()); }
+    let (kind, line) = phrase.strip_prefix("RESTING (")?.split_once(" since ")?;
+    let (at, line) = line.split_once(": \"")?;
+    let (because, line) = line.rsplit_once("\"; recorded by ")?;
+    let who = match kind.strip_prefix("rest set by ").or_else(|| kind.strip_prefix("derived rest by ")) {
+        Some(who) => format!("by {who}"),
+        None if kind == "owner pause" => "by you".to_owned(),
+        None => kind.to_owned(),
+    };
+    let until = line.trim_end_matches(')').rsplit_once("; until ").map(|(_, t)| format!(", until {t}")).unwrap_or_default();
+    let why = if because.is_empty() || because == UNSAID { String::new() } else { format!(": \"{because}\"") };
+    Some(format!("resting since {at}, {who}{until}{why}"))
+}
 
 /// Verify that every path component from `root` down to `dir` is a real directory (never a symlink).
 /// Returns `Ok(false)` only when a component is genuinely `NotFound`; symlinks, non-directories,
@@ -90,14 +121,14 @@ pub(crate) fn import_legacy(store: &DecisionStore, now: f64) -> Result<Vec<Strin
 /// Every live furlough on the one rest path, in seat order. A record that will not read is UNKNOWN, never absent, so
 /// it answers Err naming it.
 pub(crate) fn live_furloughs(global: &Path, now: f64) -> Result<Vec<rest::RestRecord>, String> {
-    let dir = rest_dir(global);
+    let dir = cached_rest_dir(global);
     if !existing_real_dir(global, &dir)? {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
     for path in crate::owner_reads::sorted_json_paths(&dir, false)? {
         let Some(seat) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-        match rest_record(global, seat) {
+        match rest_record_in(&dir, seat) {
             Reader::Read(rec) if !rest::over(&rec, now) && rec.kind.as_deref() == Some("furlough") => out.push(rec),
             Reader::Read(_) | Reader::Absent => {}
             Reader::Unknown(why) => return Err(format!("unreadable rest record {}: {why}", path.display())),
@@ -109,6 +140,7 @@ pub(crate) fn live_furloughs(global: &Path, now: f64) -> Result<Vec<rest::RestRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleetd_seats::lifecycle::rest_dir;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};

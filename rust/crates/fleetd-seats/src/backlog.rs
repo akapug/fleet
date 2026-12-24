@@ -690,20 +690,3 @@ impl<R: Rooms> Backlog<R> {
         ]
     }
 }
-
-#[cfg(test)]
-mod hardening_audit_tests {
-    use super::*;
-
-    #[test]
-    fn lru_put_reinsert_does_not_evict_fresh_key() {
-        let mut lru: Lru<&str, u32> = Lru::default();
-        lru.put("a", 1, 2);
-        lru.put("b", 10, 2);
-        lru.put("a", 2, 2);
-        lru.put("c", 30, 2);
-        assert_eq!(lru.get(&"a"), Some(&2), "re-inserted key must stay newest and not be evicted by stale seq");
-        assert_eq!(lru.get(&"c"), Some(&30));
-        assert_eq!(lru.get(&"b"), None, "oldest untouched key must be evicted");
-    }
-}

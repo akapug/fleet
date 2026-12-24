@@ -1,11 +1,10 @@
 //! `fab node drain|maintain|return`: a node's maintenance hold bound to a drain generation, on the one record every
 //! placement already reads (`StoreSnapshot::node_holds`, the hold `fab maint` sets).
 //!
-//! A RED hold is a drain asked for as one (`fab node drain NODE --red-hold`, action `red-hold`, whose reason must
-//! start with [`RED_PREFIX`]; a plain drain is a full drain whatever its reason says). It fences land and gate work
-//! only (a job whose class is not `bulk`: a land, a push proof, the keeper, a land-authority gate), so ordinary
-//! work still places there; it never replaces a live hold, withdraws no launch, projects no maintenance marker, and
-//! lasts `node.red_hold_ttl_s` unless `fab node return` ends it first.
+//! Plain holds of several setters stand together too: `StoreSnapshot::node_holds` has the strictest (a power or
+//! reboot transition, a drain, maintenance, then a desk user's reserve), which is the one every reader meets, and
+//! `StoreSnapshot::under_holds` the others, each with its own reason and end. Each is set, renewed and cleared by
+//! its own reason prefix ([`stand`], [`end`]), and when the strictest ends the next rises ([`rise`]).
 
 use crate::store::{JobRecord, JobState, NodeHold, StoreSnapshot};
 use crate::{FabConfig, FabError};
@@ -78,6 +77,76 @@ pub fn is_red(hold: &NodeHold) -> bool {
     hold.extra.get(KIND_KEY).and_then(Value::as_str) == Some(RED_KIND)
 }
 
+/// Every hold in force on `host`: its one maintenance hold (`node_holds`) and its RED hold.
+pub fn holds_on<'a>(snap: &'a StoreSnapshot, host: &str, now: u64) -> impl Iterator<Item = &'a NodeHold> + 'a {
+    [plain(snap, host, now), snap.red_holds.get(host)].into_iter().flatten().filter(move |h| live(h, now))
+}
+
+/// The plain hold in force on `host`: its `node_holds` one, or from that one's end until the next dispatch pass moves it up
+/// ([`rise`]) the first live one under it.
+pub fn plain<'a>(snap: &'a StoreSnapshot, host: &str, now: u64) -> Option<&'a NodeHold> {
+    snap.node_holds.get(host).into_iter().chain(snap.under_holds.get(host).into_iter().flatten()).find(|h| live(h, now))
+}
+
+/// The hold in force on `host` that `fab node return` ends: its RED hold, else its one other hold.
+pub fn returnable<'a>(snap: &'a StoreSnapshot, host: &str, now: u64) -> Option<&'a NodeHold> {
+    holds_on(snap, host, now).max_by_key(|h| is_red(h))
+}
+
+/// Whether `hold` is a desk user's reserve (crate::reserves::is_game_hold), by the site's reserve table.
+pub fn is_reserve(snap: &StoreSnapshot, config: &FabConfig, hold: &NodeHold) -> bool {
+    crate::reserves::Policy::read(&snap.settings, &config.extra).is_game_hold(hold)
+}
+
+/// How much a plain hold keeps off its node; the strictest of a node's stands in `node_holds`.
+pub(crate) fn strictness(hold: &NodeHold, reserve: bool) -> u8 {
+    if hold.reason.starts_with(crate::node_lifecycle::POWER_HOLD_PREFIX) || hold.reason.starts_with("node-reboot:") { 3 }
+    else if gen_of(hold).is_some() { 2 } else { u8::from(!reserve) }
+}
+
+/// Set the plain hold `hold` on its node: in place of the first of the node's holds `own` names, else beside them all.
+pub fn stand(snap: &mut StoreSnapshot, config: &FabConfig, hold: NodeHold, own: impl Fn(&NodeHold) -> bool, now: u64) -> Option<NodeHold> {
+    let host = hold.host.clone();
+    let mut all: Vec<NodeHold> = snap.node_holds.remove(&host).into_iter().chain(snap.under_holds.remove(&host).unwrap_or_default())
+        .filter(|h| live(h, now)).collect();
+    let replaced = match all.iter().position(own) {
+        Some(i) => Some(std::mem::replace(&mut all[i], hold)),
+        None => { all.push(hold); None }
+    };
+    let policy = crate::reserves::Policy::read(&snap.settings, &config.extra);
+    // A stable sort: among equals the older stays first, so a renewal never moves the hold a reader meets.
+    all.sort_by_key(|h| std::cmp::Reverse(strictness(h, policy.is_game_hold(h))));
+    let mut all = all.into_iter();
+    snap.node_holds.extend(all.next().map(|h| (host.clone(), h)));
+    let under: Vec<NodeHold> = all.collect();
+    if !under.is_empty() { snap.under_holds.insert(host, under); }
+    replaced
+}
+
+/// End the strictest of `host`'s plain holds that `own` names; the next one rises.
+pub fn end(snap: &mut StoreSnapshot, host: &str, own: impl Fn(&NodeHold) -> bool, now: u64) -> Option<NodeHold> {
+    if snap.node_holds.get(host).is_some_and(&own) {
+        let ended = snap.node_holds.remove(host);
+        rise(snap, host, now);
+        return ended;
+    }
+    let under = snap.under_holds.get_mut(host)?;
+    let ended = under.iter().position(own).map(|i| under.remove(i));
+    if under.is_empty() { snap.under_holds.remove(host); }
+    ended
+}
+
+/// Where `host`'s plain hold has ended, the strictest of those under it takes its place. Whether anything moved.
+pub fn rise(snap: &mut StoreSnapshot, host: &str, now: u64) -> bool {
+    if snap.node_holds.get(host).is_some_and(|h| live(h, now)) { return false; }
+    let Some(under) = snap.under_holds.remove(host) else { return false };
+    let mut under = under.into_iter().filter(|h| live(h, now));
+    if let Some(next) = under.next() { snap.node_holds.insert(host.to_owned(), next); }
+    let rest: Vec<NodeHold> = under.collect();
+    if !rest.is_empty() { snap.under_holds.insert(host.to_owned(), rest); }
+    true
+}
+
 /// `hold` keeps a job off its node: every job while it lives, whoever submitted it, save a drain's own generation's
 /// return canary; a RED hold only land and gate work (`land`).
 pub fn fences(hold: &NodeHold, canary: Option<&str>, land: bool, now: u64) -> bool {
@@ -94,7 +163,7 @@ pub fn fences(hold: &NodeHold, canary: Option<&str>, land: bool, now: u64) -> bo
 /// `canary`, if any) is not the canary of. A plain hold fences placement only; a drain fences the launch too, so a drain
 /// set between an attempt's placement and its launch sends it back to the queue unlaunched.
 pub fn launch_withdrawn(holds: &BTreeMap<String, NodeHold>, host: &str, canary: Option<&str>, now: u64) -> Option<String> {
-    let hold = holds.get(host).filter(|h| live(h, now) && !is_red(h))?;
+    let hold = holds.get(host).filter(|h| live(h, now))?;
     let gen = gen_of(hold)?;
     (canary != Some(gen)).then(|| format!("launch_withdrawn: {host} is draining ({gen})"))
 }
@@ -145,7 +214,7 @@ fn stale(node: &str, msg: String, kind: &str) -> FabError {
 }
 
 /// The hold a drain of `node` by `actor` sets now, or why none: a live plain hold of another's is never replaced (its
-/// setter clears it first); a drain hold, anyone's, is replaced by a new generation, so the older generation's return
+/// setter clears it first), save a desk user's reserve, which stands on under the drain; a drain hold, anyone's, is replaced by a new generation, so the older generation's return
 /// is stale. `red`: the request asked for a RED hold by its action (never read from the reason, so a full drain whose
 /// reason happens to start with node-red: stays a full drain).
 #[allow(clippy::too_many_arguments)]
@@ -153,15 +222,16 @@ pub fn drain_hold(snap: &StoreSnapshot, config: &FabConfig, node: &str, actor: &
     if !snap.nodes.contains_key(node) {
         return Err(FabError::not_found(format!("node '{node}' not found")));
     }
-    if let Some(h) = snap.node_holds.get(node).filter(|h| live(h, now) && gen_of(h).is_none() && h.holder != actor) {
+    // `plain`, not `node_holds`: a hold under one that ran out is in force before a dispatch pass has moved it up.
+    if let Some(h) = plain(snap, node, now).filter(|h| !red && gen_of(h).is_none() && h.holder != actor && !is_reserve(snap, config, h)) {
         return Err(stale(node, format!("HELD: {node} is held by {} ({}); a drain never replaces another's hold: its setter clears it (fab maint {node} clear) first", h.holder, crate::node_lifecycle::display_maint_reason(&h.reason)), "HELD"));
     }
     let red = red && !maintain;
-    if let Some(h) = snap.node_holds.get(node).filter(|h| red && live(h, now)) {
-        return Err(stale(node, format!("HELD: {node} is already held by {} ({}); a RED hold never replaces a live hold", h.holder, crate::node_lifecycle::display_maint_reason(&h.reason)), "HELD"));
+    if let Some(h) = holds_on(snap, node, now).find(|h| red && gen_of(h).is_some()) {
+        return Err(stale(node, format!("HELD: {node} is already held by {} ({}); a RED hold never replaces a live drain or RED hold", h.holder, crate::node_lifecycle::display_maint_reason(&h.reason)), "HELD"));
     }
     // A booking waits under a hold (op_node_drain displaces it): a RED hold is no maintenance, so it never takes a booked node.
-    if let Some(b) = snap.bookings.get(node).filter(|b| red && b.is_live_at(now)) {
+    if let Some(b) = snap.bookings.live_on(node, now).next().filter(|_| red) {
         return Err(stale(node, format!("BOOKED: {node} is booked by {} until {}; a RED hold never takes a booked node", b.owner, b.expires_ms / 1000), "BOOKED"));
     }
     let gen = new_gen(now);
@@ -181,7 +251,7 @@ pub fn drain_hold(snap: &StoreSnapshot, config: &FabConfig, node: &str, actor: &
 
 /// Why a return of `node` under `gen`, proven by `canary_job`, may not clear its hold now; None: it may.
 pub fn refuse_return(snap: &StoreSnapshot, node: &str, gen: &str, canary_job: &str, now: u64) -> Option<FabError> {
-    let Some(hold) = snap.node_holds.get(node).filter(|h| live(h, now)) else {
+    let Some(hold) = returnable(snap, node, now) else {
         return Some(stale(node, format!("NOT_DRAINED: {node} is under no hold; nothing to return"), "NOT_DRAINED"));
     };
     let Some(current) = gen_of(hold) else {
@@ -202,7 +272,7 @@ pub fn refuse_return(snap: &StoreSnapshot, node: &str, gen: &str, canary_job: &s
 pub fn marker_lines(snap: &StoreSnapshot, now: u64) -> BTreeMap<String, String> {
     snap.node_holds
         .values()
-        .filter(|h| live(h, now) && !is_red(h) && !h.host.is_empty() && !h.host.starts_with('.') && !h.host.contains('/'))
+        .filter(|h| live(h, now) && !h.host.is_empty() && !h.host.starts_with('.') && !h.host.contains('/'))
         .map(|h| (h.host.clone(), marker_line(h)))
         .collect()
 }
@@ -292,11 +362,9 @@ mod tests {
         red.extra.insert(KIND_KEY.to_owned(), json!(RED_KIND));
         assert!(fences(&red, None, true, 10), "land and gate work waits off a RED-held node");
         assert!(!fences(&red, None, false, 10), "ordinary work still places there");
-        let mut holds = BTreeMap::new();
-        holds.insert("n1".to_owned(), red.clone());
-        assert_eq!(launch_withdrawn(&holds, "n1", None, 10), None, "a RED hold fences placement only");
         let mut snap = StoreSnapshot::new("d", 1, "w".to_owned());
-        snap.node_holds = holds;
+        snap.red_holds.insert("n1".to_owned(), red);
+        assert_eq!(launch_withdrawn(&snap.node_holds, "n1", None, 10), None, "a RED hold fences placement only");
         assert!(marker_lines(&snap, 10).is_empty(), "a RED hold is no maintenance: no marker");
         assert!(fences(&hold("alice", Some("d1-aa"), None), None, false, 10), "a plain drain fences ordinary work as before");
     }

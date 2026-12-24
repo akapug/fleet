@@ -18,8 +18,7 @@ use serde_json::{json, Map, Value};
 
 use super::git::{cached_registry, file_sig};
 use super::reply_cache::{
-    cached_prompt_census, cached_stop_reply_file, empty_census_value, lru_push, lru_touch,
-    project_census_for_entries,
+    cached_prompt_census, cached_stop_reply_file, empty_census_value, project_census_for_entries,
 };
 use super::seat::resolved_seat;
 use super::{is_py_space, read_json_opt, realpath, LiveFactContext, LiveReader};
@@ -29,18 +28,17 @@ use crate::door_store::ScopeRead;
 /// ([`super::live_reader`]).
 pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("dropwatch.bound", read_dropwatch_bound),
-    ("lane.rows", read_lane_rows), ("lane.dirty", read_lane_dirty), ("lane.land", read_lane_land),
-    ("lane.prior_art", read_lane_prior_art),
+    ("lane.rows", read_lane_rows), ("lane.dirty", read_lane_dirty),
+    ("lane.stop_ordered", read_lane_stop_ordered),
     ("stop.context", read_stop_context), ("chat.inbox", read_chat_inbox), ("chat.beacon", read_chat_beacon),
-    ("stop.held", read_stop_held), ("stop.mood", read_stop_mood), ("stop.away", |c, _| read_stop_check(c, "away")),
-    ("stop.reply_data", read_stop_reply_data), ("stop.sensor", |c, _| read_stop_check(c, "sensor")),
-    ("stop.paused", |c, _| read_stop_check(c, "paused")), ("door.said", read_door_said),
+    ("stop.reply_data", read_stop_reply_data),
+    ("door.said", read_door_said),
     ("door.store_routes", read_door_store_routes), ("door.store_entries", read_door_store_entries),
     ("door.unread_routes", |_, _| Ok(json!([]))), ("door.sensor_admit", read_door_sensor_admit),
     ("store.gloss", read_store_gloss), ("registry.project", read_registry_project),
     ("registry.cwd_project", read_registry_project), ("saguide.own_projects", read_saguide_own_projects),
     ("caller.cwd", read_caller_cwd), ("caller.lineage", |c, _| Ok(caller_lineage(c.caller_pid))),
-    ("skill.automatic", read_skill_automatic),
+    ("skill.automatic", read_skill_automatic), ("env.grep", |c, a| read_env_grep(c.caller_pid, a)),
     ("transcript.inside", read_transcript_inside), ("transcript.model", read_transcript_model),
     ("friction.passes", read_friction_passes), ("angles.named", read_angles_named),
     ("quote.key", |_, a| Ok(Value::String(blake2b_hex(a.as_str().unwrap_or("").as_bytes(), 8)))),
@@ -50,15 +48,6 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("pane.composer", read_pane_composer), ("pane.present", read_pane_present), ("pane.custody", read_pane_custody),
 ];
 
-/// Builder-brief prose only. The caller supplies crate hints, never a path or verdict.
-fn read_lane_prior_art(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    use fleetd_tasks::work::prior_art::{self, Policy};
-    let root = ctx.fallback_root.get().map(PathBuf::as_path);
-    let crates = args.as_str().unwrap_or_default();
-    let policy = Policy::from_values(|key| ctx.settings.get(key));
-    Ok(Value::String(prior_art::note(root, ctx.now_epoch as u64, policy, crates, None)))
-}
-
 // A path a reader joins is read inside a fn of its own, where checks/statecensus.go sees it.
 fn read_dropwatch_bound(c: &LiveFactContext, _: &Value) -> Result<Value, String> {
     Ok(Value::Bool(c.global_dir.join(".state/dropwatch").is_dir()))
@@ -67,6 +56,184 @@ fn read_dropwatch_bound(c: &LiveFactContext, _: &Value) -> Result<Value, String>
 /// `lane.rows`: the rows the call's `TaskStop` names, never the whole census.
 fn read_lane_rows(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     Ok(lane_rows(ctx, call_task(ctx)))
+}
+
+fn read_lane_stop_ordered(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let Some(path) = ctx.payload.get("transcript_path").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return Ok(Value::Null);
+    };
+    let scan = ctx.settings.get("saiddone.scan_bytes").or_else(|| super::catalog_default("saiddone.scan_bytes"))
+        .and_then(Value::as_i64).filter(|n| *n > 0).unwrap_or(4 << 20);
+    let Ok(tail) = crate::transcript_tail::read_tail(Path::new(path), scan as u64, &ctx.settings) else {
+        return Ok(Value::Null);
+    };
+    let raw = tail.as_slice();
+    let begin = if tail.truncated {
+        let Some(nl) = raw.iter().position(|&b| b == b'\n') else { return Ok(Value::Null) };
+        nl + 1
+    } else {
+        0
+    };
+    let Some(end) = raw[begin..].iter().rposition(|&b| b == b'\n').map(|p| begin + p) else {
+        return Ok(Value::Null);
+    };
+    let session = ctx.payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let has = |line: &[u8], needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
+    let newest = raw[begin..end].split(|&b| b == b'\n').rev().find_map(|line| {
+        let (user, queued) = (has(line, b"\"user\""), has(line, b"\"queued_command\""));
+        if !user && !queued {
+            return None;
+        }
+        let Value::Object(obj) = serde_json::from_slice::<Value>(line).ok()? else { return None };
+        if queued && obj.get("type").and_then(Value::as_str) == Some("attachment") {
+            return typed_midturn(obj, session, ctx);
+        }
+        is_stop_turn_opener(&obj, session).then(|| stop_owner_prompt(&obj, session, ctx))
+    });
+    let Some(Some(prompt)) = newest else { return Ok(Value::Null) };
+    Ok(if orders_a_stop(&prompt) { Value::String(prompt) } else { Value::Null })
+}
+
+/// The words of a `queued_command` attachment the person typed while the turn ran, by the owner-words record's own reader
+/// (`Ledgers::backfill_row`). Outer None: not his (a machine notice, a line fleet typed), which neither orders a stop nor
+/// takes his order back, so the read goes on to what came before it. `Some(None)`: whose words they are did not read, so
+/// nothing older counts as his newest word.
+fn typed_midturn(d: Map<String, Value>, session: Option<&str>, ctx: &LiveFactContext) -> Option<Option<String>> {
+    if session.is_some_and(|want| d.get("sessionId").and_then(Value::as_str).is_some_and(|have| have != want)) {
+        return None;
+    }
+    let ledgers = crate::settle::owner_provenance::Ledgers::new(&ctx.global_dir, &ctx.settings);
+    match ledgers.backfill_row(&Value::Object(d)) {
+        Ok(row) => row?.get("text").and_then(Value::as_str).map(|words| Some(words.to_owned())),
+        Err(()) => Some(None),
+    }
+}
+
+fn is_stop_turn_opener(d: &Map<String, Value>, session: Option<&str>) -> bool {
+    if d.get("type").and_then(Value::as_str) != Some("user")
+        || d.get("isSidechain").is_some_and(super::truthy)
+        || d.get("isMeta").is_some_and(super::truthy)
+        || d.contains_key("toolUseResult")
+    {
+        return false;
+    }
+    if let (Some(want), Some(have)) = (session, d.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty())) {
+        if have != want {
+            return false;
+        }
+    }
+    let Some(content) = d.get("message").and_then(Value::as_object).and_then(|m| m.get("content")) else {
+        return false;
+    };
+    match content {
+        Value::String(_) => true,
+        Value::Array(blocks) => {
+            !blocks.is_empty() && !blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        }
+        _ => false,
+    }
+}
+
+/// Returns the turn-opening prompt text when the record carries no machine stamp, frame, poster mark, local-command
+/// envelope, fleet upkeep wire, or fleet-typed/relayed send; else None.
+fn stop_owner_prompt(d: &Map<String, Value>, session: Option<&str>, ctx: &LiveFactContext) -> Option<String> {
+    use crate::settle::owner_provenance::{
+        injected_prompt, opens_a_machine_envelope, poster_mark, prompt_words, upkeep_prompt, Ledgers,
+        OWNER_PROMPT_SOURCES,
+    };
+    if injected_prompt(d)
+        || ["isCompactSummary", "isSynthetic", "agentId", "agent_id"]
+            .iter()
+            .any(|k| d.get(*k).is_some_and(super::truthy))
+    {
+        return None;
+    }
+    if let Some(origin) = d.get("turnOrigin").filter(|v| !v.is_null()) {
+        if origin.as_str() != Some("human") {
+            return None;
+        }
+    }
+    if let Some(source) = d.get("promptSource").filter(|v| !v.is_null()) {
+        if !source.as_str().is_some_and(|s| OWNER_PROMPT_SOURCES.contains(&s)) {
+            return None;
+        }
+    }
+    let msg = d.get("message").and_then(Value::as_object)?;
+    if msg.get("role").and_then(Value::as_str).is_some_and(|r| r != "user") {
+        return None;
+    }
+    let prompt = prompt_words(msg.get("content"))?;
+    let lead = prompt.trim_start_matches(is_py_space);
+    if opens_a_machine_envelope(&prompt)
+        || poster_mark(&prompt)
+        || lead.starts_with("<command-name>")
+        || lead.starts_with("<local-command-")
+        || upkeep_prompt(&prompt, &ctx.settings)
+    {
+        return None;
+    }
+    let rec_session = d.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()).or(session);
+    let ts = d.get("timestamp").and_then(Value::as_str);
+    if Ledgers::new(&ctx.global_dir, &ctx.settings).fleet_typed_words(&prompt, ts, rec_session) != Some(false) {
+        return None;
+    }
+    Some(prompt)
+}
+
+/// The words a sentence that orders a stop names it by: a demonstrative, `now`, or any helper word a lane's row wears.
+const STOP_OBJECTS: [&str; 19] = [
+    "it", "that", "them", "this", "him", "her", "both", "now", "everything", "all", "helper", "subagent", "agent", "builder", "worker", "lane",
+    "seat", "task", "run",
+];
+
+/// Compound-noun modifiers after a stop verb ("Stop hook ...", "Stop guard ...", "Kill switch ...") that are nouns
+/// naming a mechanism rather than imperative stop orders.
+const NON_IMPERATIVE_NEXT: [&str; 17] = [
+    "hook", "hooks", "guard", "guards", "rule", "rules", "rung", "rungs", "check", "checks", "switch", "switches",
+    "signal", "signals", "condition", "conditions", "reason",
+];
+
+/// Whether a turn's words order a stop: some sentence of his own (a paste is not his) opens with a stop verb (`stop`,
+/// `kill`, `abort`, `halt`, `interrupt`, `shut ... down`), past a polite opener or "you can", is no question, is not a
+/// compound noun ("Stop hook ..."), and names what it stops (`STOP_OBJECTS`). "you can ..." with a condition ("once he has
+/// committed") is leave for later, not an order now. "stop the dirty live helper now" and "you can shut him down" order
+/// one; "carry on with the slice", "why did the helper stop?", "\"Stop it?\"", "don't stop it", "Stop hook fails on this
+/// task." and "stop the land first" do not.
+fn orders_a_stop(prompt: &str) -> bool {
+    /// Words that may open a sentence before the verb ("please kill that helper", "now stop it").
+    const OPENER: [&str; 7] = ["please", "now", "just", "immediately", "ok", "okay", "yes"];
+    const CONDITION: [&str; 7] = ["when", "once", "after", "if", "until", "unless", "before"];
+    const CLOSING_PUNCT: &str = "\"')]\u{201d}\u{2019}\u{00bb}";
+    let mut sentences: Vec<(Vec<String>, bool)> = vec![(Vec::new(), false)];
+    for word in crate::settle::owner_provenance::mask_pasted(prompt).split(super::is_py_space).filter(|w| !w.is_empty()) {
+        let trimmed_close = word.trim_end_matches(|c| CLOSING_PUNCT.contains(c));
+        let end = trimmed_close.chars().last().filter(|c| matches!(c, '.' | '!' | '?'));
+        let clean: String = word.chars().filter(|c| c.is_alphanumeric() || *c == '\'').flat_map(char::to_lowercase).collect();
+        let sentence = sentences.last_mut().expect("one sentence to start");
+        if !clean.is_empty() {
+            sentence.0.push(clean);
+        }
+        if end.is_some() {
+            sentence.1 = end == Some('?');
+            sentences.push((Vec::new(), false));
+        }
+    }
+    sentences.iter().any(|(words, question)| {
+        let Some(open) = words.iter().position(|w| !OPENER.contains(&w.as_str())) else { return false };
+        let leave = words[open] == "you" && words.get(open + 1).is_some_and(|w| w == "can");
+        let said = &words[if leave { open + 2 } else { open }..];
+        let Some((verb, rest)) = said.split_first() else { return false };
+        let stops = match verb.as_str() {
+            "stop" | "kill" | "abort" | "halt" | "interrupt" => true,
+            "shut" => rest.iter().take(4).any(|w| w == "down"),
+            _ => false,
+        };
+        !question
+            && stops
+            && !(leave && rest.iter().any(|w| CONDITION.contains(&w.as_str())))
+            && !rest.first().is_some_and(|next| NON_IMPERATIVE_NEXT.contains(&next.as_str()))
+            && rest.iter().any(|w| STOP_OBJECTS.contains(&w.as_str()))
+    })
 }
 
 /// The agent a `TaskStop` names, as the lane rules' `taskOf` reads it: `task_id` when it is truthy, else `shell_id`;
@@ -160,19 +327,26 @@ fn scan_session_lane_rows(ctx: &LiveFactContext, task: Option<&str>) -> Option<V
             let label = read_json_opt(&path.with_file_name(format!("agent-{stem}.meta.json"))).ok().flatten()
                 .and_then(|d| d.get("description").and_then(Value::as_str).map(|s| s.trim().to_string()))
                 .filter(|s| !s.is_empty());
-            let (last_say_read, last_say, last_say_age_s, last_cwd) = match read_tail_string_with(&path, tail_bytes, &ctx.settings) {
+            let (last_say_read, last_say, last_say_age_s, tail) = match read_tail_string_with(&path, tail_bytes, &ctx.settings) {
                 Ok(text) => {
-                    let (said_text, said_at, cwd) = tail_last_said_and_cwd(&text);
-                    let said_text = said_text.map(said_head);
-                    let age = said_at.as_deref().and_then(fleetd_infra::time::strptime_head_epoch).map(|at| ((ctx.now_epoch as i64) - at).max(0));
-                    (true, said_text, age, cwd)
+                    let mut tail = tail_facts(&text);
+                    let said_text = tail.said.take().map(said_head);
+                    let age = tail.said_at.as_deref().and_then(fleetd_infra::time::strptime_head_epoch).map(|at| ((ctx.now_epoch as i64) - at).max(0));
+                    (true, said_text, age, tail)
                 }
-                Err(_) => (false, None, None, None),
+                Err(_) => (false, None, None, TailFacts::default()),
             };
-            let worktree = own_linked_worktree(last_cwd.as_deref(), ctx);
+            // Most helpers stand in their parent's folder and go to their lane by command: the one other tree they went to is
+            // theirs. Of two, one clean says nothing of the other, so neither is named.
+            let worktree = own_linked_worktree(tail.cwd.as_deref(), ctx).or_else(|| {
+                let here = ctx.scalars.cwd.as_deref().and_then(tree_above);
+                let trees: BTreeSet<String> = tail.went_to.iter().filter_map(|dir| tree_above(dir)).filter(|t| here.as_ref() != Some(t)).collect();
+                trees.first().filter(|_| trees.len() == 1).and_then(|tree| own_linked_worktree(Some(tree), ctx))
+            });
+            let folder = worktree.clone().or(tail.cwd);
             rows.push(json!({
                 "agent": agent, "label": label, "worktree": worktree,
-                "last_say": last_say, "last_say_age_s": last_say_age_s, "last_say_read": last_say_read,
+                "last_say": last_say, "last_say_age_s": last_say_age_s, "last_say_read": last_say_read, "folder": folder,
             }));
         }
     }
@@ -289,10 +463,41 @@ fn own_linked_worktree(cwd: Option<&str>, ctx: &LiveFactContext) -> Option<Strin
     Some(wt_canon.to_string_lossy().into_owned())
 }
 
-fn tail_last_said_and_cwd(text: &str) -> (Option<String>, Option<String>, Option<String>) {
+/// What the tail of a helper's transcript says of it.
+#[derive(Default)]
+struct TailFacts {
+    said: Option<String>,
+    said_at: Option<String>,
+    cwd: Option<String>,
+    /// The folders its commands went to (`cd DIR`, `git -C DIR`).
+    went_to: BTreeSet<String>,
+}
+
+/// The absolute folders a tool call's input goes to by `cd ` or `-C `.
+fn folders_gone_to(input: &str) -> Vec<String> {
+    ["cd ", "-C "].iter().flat_map(|mark| input.match_indices(mark).map(move |(at, _)| (at, at + mark.len())))
+        .filter(|(at, _)| !input[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '-'))
+        .map(|(_, from)| input[from..].trim_start_matches(['"', '\'', '\\', ' ']))
+        .filter(|rest| rest.starts_with('/'))
+        .map(|rest| rest.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ';' | '&' | '|' | ')' | '`')).next().unwrap_or(rest).to_owned())
+        .collect()
+}
+
+/// The checkout `dir` lies in, by its real path: the nearest folder at or above it that holds a `.git`.
+fn tree_above(dir: &str) -> Option<String> {
+    let tree = Path::new(dir).ancestors().find(|d| d.join(".git").exists())?;
+    Some(fs::canonicalize(tree).ok()?.to_string_lossy().into_owned())
+}
+
+fn tail_facts(text: &str) -> TailFacts {
     let (mut said_text, mut said_at, mut last_cwd) = (None, None, None);
+    let mut went_to = BTreeSet::new();
     for line in text.lines() {
         let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(line) else { continue };
+        let blocks = rec.get("message").and_then(|m| m["content"].as_array());
+        for call in blocks.into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+            went_to.extend(folders_gone_to(&call["input"].to_string()));
+        }
         if let Some(cwd) = rec.get("cwd").and_then(Value::as_str).map(str::trim).filter(|s| s.starts_with('/')) {
             last_cwd = Some(cwd.to_string());
         }
@@ -312,7 +517,7 @@ fn tail_last_said_and_cwd(text: &str) -> (Option<String>, Option<String>, Option
         };
         if body.is_some() { said_text = body; }
     }
-    (said_text, said_at, last_cwd)
+    TailFacts { said: said_text, said_at, cwd: last_cwd, went_to }
 }
 
 fn read_lane_dirty(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
@@ -426,12 +631,6 @@ fn git_stat_key(worktree: &Path) -> Option<GitStatKey> {
     Some([stamp(&dir.join("index")).unwrap_or_default(), stamp(&dir.join("HEAD"))?, tip])
 }
 
-fn read_lane_land(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    let agent = args.as_str().unwrap_or("");
-    if agent.is_empty() { return Ok(Value::Null); }
-    Ok(read_json_opt(&ctx.global_dir.join(".state/lanes/lands").join(format!("{agent}.json"))).ok().flatten().filter(Value::is_object).unwrap_or(Value::Null))
-}
-
 fn session_seat_in_roster(rows: &Map<String, Value>, sid: &str) -> Option<String> {
     let mut current: Option<&str> = None;
     let mut history: Option<&str> = None;
@@ -455,10 +654,8 @@ fn session_seat_in_roster(rows: &Map<String, Value>, sid: &str) -> Option<String
 }
 
 fn read_stop_context(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    let sb = |k: &str, d: bool| ctx.settings.get(k).and_then(Value::as_bool).unwrap_or(d);
     let last = ctx.payload.get("last_assistant_message").and_then(Value::as_str).map(str::to_string);
     let active = ctx.payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
-    let native_enabled = sb("stop.native_enabled", true);
     let store = stop_store(ctx);
     let mut roster_cache: Option<(Arc<Map<String, Value>>, bool)> = None;
     let seat = if let Some(named) = ctx.scalars.seat.as_deref().filter(|s| !s.is_empty()) {
@@ -484,16 +681,13 @@ fn read_stop_context(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> 
         (s, _) => s,
     };
     let keeping = seat.as_deref().is_some_and(|s| s.ends_with(fleetd_seats::foldswitch::KEEPER_SUFFIX));
+    let nested_run = !keeping && seat.as_deref().is_some_and(|s| nested_run(ctx, s));
     let room = stop_room(ctx);
     let mut guard = |key: &str| {
         seat.as_deref()
             .is_some_and(|s| guard_enabled_cached(ctx, &store, &mut roster_cache, key, s))
     };
-    let (inbox_enabled, beacon_enabled, paused_enabled) = (
-        guard("stop_guard.inbox"),
-        guard("stop_guard.beacon"),
-        guard("stop_guard.paused"),
-    );
+    let (inbox_enabled, beacon_enabled) = (guard("stop_guard.inbox"), guard("stop_guard.beacon"));
     let daemon_home = ctx.environ.get("HOME").map(String::as_str);
     let session = ctx.session_id();
     let (unseated_taught, inbox_taught, beacon_taught) = match session {
@@ -513,37 +707,25 @@ fn read_stop_context(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> 
     };
     if let Some(rec) = ctx.stop_reads.as_deref().filter(|_| !active) {
         rec.word("seat", seat.as_deref());
-        if seat.is_some() && native_enabled {
+        if seat.is_some() {
             rec.flag("rest", false);
             rec.word("session", session);
             rec.word("room", Some(room.as_str()));
             rec.flag("stop_guard.inbox", inbox_enabled);
             rec.flag("stop_guard.beacon", beacon_enabled);
-            rec.flag("stop_guard.paused", paused_enabled);
-            for kind in ["away", "reply", "sensor"] {
-                rec.flag(kind, false);
-            }
-            if paused_enabled {
-                rec.flag("paused", false);
-            }
-        } else if seat.is_none() {
+            rec.flag("reply", false);
+        } else {
             rec.flag("taught.stop-unseated", unseated_taught);
         }
     }
     Ok(json!({
         "stop_hook_active": active,
-        "native_enabled": native_enabled, "store_ok": true, "store_reason": null,
-        "seat": seat, "seat_error": null, "session": session,
-        "primary_room": room,
-        "keeping": keeping, "delivery_held": false, "phase_drain": false,
+        "seat": seat, "session": session, "keeping": keeping, "nested_run": nested_run,
         "inbox_enabled": inbox_enabled, "beacon_enabled": beacon_enabled,
         "unseated_taught": unseated_taught, "inbox_taught": inbox_taught, "beacon_taught": beacon_taught,
         "stop_line_chars": stop_line_chars,
         "helper_nag": helper_nag,
-        "has_last_assistant_message": last.is_some(), "last_assistant_message": last, "last_assistant_message_truncated": false,
-        "away_ending_applicable": false, "away_ending_mode": "off", "away_ending_enforced": false,
-        "away_turn_marker": "", "away_owner_door": true,
-        "sensor_stop_block_enabled": sb("sensors.stop_block", false), "paused_guard_enabled": paused_enabled,
+        "has_last_assistant_message": last.is_some(), "last_assistant_message": last,
     }))
 }
 
@@ -672,67 +854,10 @@ fn helper_nag_for_stop(ctx: &LiveFactContext, seat: &str, session: Option<&str>)
     }))
 }
 
-/// One Stop check's answer for this Stop, read live.
 fn stop_ok() -> Value { json!({ "status": "ok", "hold": null, "reason": null }) }
 fn stop_not_moved(reason: &str) -> Value { json!({ "status": "not_moved", "hold": null, "reason": reason }) }
 fn sanitize_segment(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect()
-}
-
-fn stop_check_answer(ctx: &LiveFactContext, kind: &str) -> Option<Value> {
-    match kind {
-        "sensor" => Some(stop_sensor_answer(ctx)),
-        "away" => Some(stop_not_moved("stop.away_ending")),
-        "paused" => Some(stop_not_moved("stop.paused_block")),
-        _ => Some(stop_not_moved("stop.unknown")),
-    }
-}
-
-fn stop_sensor_answer(ctx: &LiveFactContext) -> Value {
-    use fleetd_store::{store_jit as sj, store_model as sm, store_resolve as sr};
-    let project = ctx.scalars.cwd.as_deref().and_then(|c| project_for_cwd(ctx, c));
-    let custom_adopted = ctx.environ.get("FLEET_ADOPTED_DIR").is_some_and(|v| !v.is_empty());
-    let routes_sensor = |e: &sm::StoreEntry| {
-        let rs = sm::routes(&e.keywords);
-        e.injects_into(project.as_deref(), true) && rs.contains("stop.end") && rs.iter().any(|r| r.starts_with("sensor."))
-    };
-    let (has_unread, bound) = if !custom_adopted {
-        let read = sj::lane_read_strict(&ctx.global_dir, project.as_deref(), ctx.now_epoch);
-        (!read.unread.is_empty(), read.lane.candidates().iter().any(|e| routes_sensor(e)))
-    } else {
-        let roots = sm::scoped_roots(&ctx.global_dir, &ctx.environ, project.as_deref());
-        let (files, walk_unread) = sm::scoped_walk(&roots);
-        let read = sm::rows_of_read_shared(&ctx.global_dir, &roots, &files, sj::racy_s(&ctx.global_dir), ctx.now_epoch);
-        let superseded = sr::superseded_row_indices(&read.rows, project.as_deref(), ctx.now_epoch);
-        let bound = read.rows.iter().enumerate().any(|(i, e)| {
-            !superseded.contains(&i)
-                && sr::jit_candidate(e)
-                && !sm::expired(e, ctx.now_epoch)
-                && routes_sensor(e)
-        });
-        (!walk_unread.is_empty() || !read.unread.is_empty(), bound)
-    };
-    if !has_unread && !bound { stop_ok() } else { stop_not_moved("stop.sensor_block") }
-}
-
-fn read_stop_check(ctx: &LiveFactContext, kind: &str) -> Result<Value, String> {
-    let Some(doc) = resolved_seat(ctx).and_then(|_| stop_check_answer(ctx, kind)) else {
-        return Ok(stop_ok());
-    };
-    let hold = doc.get("hold").cloned().unwrap_or(Value::Null);
-    if let Some(rec) = ctx.stop_reads.as_deref().filter(|_| !hold.is_null()) {
-        // A check that held: the text checks record that they held (`stopreads.check`); inbox and beacon, that their
-        // refusal is taught (the chain taps `taught.<kind>`).
-        match kind {
-            "away" | "sensor" | "paused" => rec.flag(kind, true),
-            _ => rec.holding(kind),
-        }
-    }
-    Ok(json!({
-        "status": doc.get("status").and_then(Value::as_str).unwrap_or("ok"),
-        "hold": hold,
-        "reason": doc.get("reason").cloned().unwrap_or(Value::Null),
-    }))
 }
 
 fn read_chat_inbox(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
@@ -786,6 +911,16 @@ pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cens
     if live && beacon_covers(ctx, &store, &rows, &seat, now) {
         return Ok(stop_ok());
     }
+    // Rows that only just came are named and the turn ends: none is latched or crossed, so each still wakes the
+    // waiter, holds a later Stop once it is older than the bound, and, for a seat with no waiter, is the beacon
+    // check's and the deaf-seat wake's (fleetd-chat deafwake.rs). The hold stays for what it was made for: rows that
+    // sat unread past the bound.
+    if read.unread.is_empty() && all_young(ctx, &rows, now) {
+        let ids: Vec<String> = rows.iter().take(3).map(|(_, row)| rid(row).chars().take(8).collect()).collect();
+        let more = if rows.len() > ids.len() { format!(" and {} more", rows.len() - ids.len()) } else { String::new() };
+        return Ok(json!({ "status": "ok", "hold": null, "reason": null,
+            "young": format!("[fleet stop-guard] {} new for you ({}{more}): `fleet chat read` when you next work.", rows.len(), ids.join(" ")) }));
+    }
     if let Some(rec) = rec {
         rec.holding("inbox");
     }
@@ -816,6 +951,14 @@ pub fn read_chat_inbox_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cens
         hold.push_str(&format!("Unread state UNKNOWN: {} did not read, so rows to you may be waiting there: `fleet chat read --dm --seat {seat}` and `fleet chat read --caught-up`", read.unread.join("; ")));
     }
     Ok(json!({ "status": "ok", "hold": hold, "reason": null, "latch": inbox_latch_args(&latch, &ids, &seat, session, &whole) }))
+}
+
+/// Whether every one of `rows` is younger than `seats.inbox_note_max_age_s`; a stamp or a bound that does not read is not.
+fn all_young(ctx: &LiveFactContext, rows: &[(String, Map<String, Value>)], now: f64) -> bool {
+    let Some(bound) = ctx.settings.get("seats.inbox_note_max_age_s").and_then(Value::as_f64) else { return false };
+    !rows.is_empty() && rows.iter().all(|(_, row)| {
+        row.get("ts").and_then(Value::as_str).and_then(fleetd_chat::readop::parse_ts_epoch).is_some_and(|at| now - (at as f64) < bound)
+    })
 }
 
 fn beacon_covers(ctx: &LiveFactContext, store: &fleetd_chat::store::ChatStore, rows: &[(String, Map<String, Value>)], seat: &str, now: f64) -> bool {
@@ -872,7 +1015,6 @@ fn guard_enabled_cached(
     let list = match key {
         "stop_guard.inbox" => "stop_guard.inbox_seats",
         "stop_guard.beacon" => "stop_guard.beacon_seats",
-        "stop_guard.mood" => "stop_guard.mood_seats",
         _ => return host,
     };
     let words: Vec<&str> = ctx.settings.get(list).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
@@ -900,10 +1042,6 @@ fn guard_enabled_cached(
 }
 
 pub const BEACON_LATCH: &str = "stopbeacon";
-
-/// The Stop's mood latch kind, beside the beacon's: `<chat>/<room>.stopmood.<seat>[.<sid8>]` holds the ask epoch the
-/// one hold this Stop is owed already said, so the re-stop passes and only a fresh ask holds again.
-pub const MOOD_LATCH: &str = "stopmood";
 
 fn live_waiter(
     ctx: &LiveFactContext,
@@ -946,7 +1084,7 @@ fn live_waiter(
         .iter()
         .filter_map(|&(pid, start)| Some((i32::try_from(pid).ok()?, start?)))
         .collect();
-    let res = fleetd_seats::census::seat_waiter_with_hints(proc, proc_root, seat, &hint_pids, std::time::Duration::ZERO, || register.walk_options());
+    let res = fleetd_seats::census::seat_waiter_with_hints(proc, proc_root, Some(&ctx.global_dir), seat, &hint_pids, std::time::Duration::ZERO, || register.walk_options());
     let stored = match &res {
         Ok(v) => Ok(*v),
         Err(e) => Err((e.kind(), e.to_string())),
@@ -1102,120 +1240,6 @@ fn newest_arm(global_dir: &Path, seat: &str) -> Option<Arm> {
     best.map(|(_, arm)| arm)
 }
 
-fn read_stop_mood(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    let Some(seat) = resolved_seat(ctx) else { return Ok(stop_ok()) };
-    // The feature switch (alive.mood): off, nothing asks, so nothing holds.
-    if !ctx.settings.get("alive.mood").and_then(Value::as_bool).unwrap_or(true) {
-        return Ok(stop_ok());
-    }
-    let store = stop_store(ctx);
-    let mut roster = None;
-    if !guard_enabled_cached(ctx, &store, &mut roster, "stop_guard.mood", &seat) {
-        return Ok(stop_ok());
-    }
-    let seat_arg = Value::String(seat.clone());
-    let asked = super::mood::read_asked(ctx, &seat_arg)?;
-    let Some(at) = asked.get("at").filter(|v| v.is_number()).cloned() else { return Ok(stop_ok()) };
-    let Some(asked_at) = at.as_f64() else { return Ok(stop_ok()) };
-    let interval = ctx.settings.get("mood.ask_every_s").and_then(Value::as_f64).unwrap_or(28800.0);
-    if interval <= 0.0 {
-        // 0 asks nothing (mood.ask_every_s), so a mark left over from before holds nothing either.
-        return Ok(stop_ok());
-    }
-    if ctx.now_epoch - asked_at < interval {
-        // Inside the grace the interval gives the seat to answer: not yet open.
-        return Ok(stop_ok());
-    }
-    let checkin = super::mood::read_checkin(ctx, &seat_arg)?;
-    if let Some(why) = checkin.get("not_moved").and_then(Value::as_str) {
-        return Ok(stop_not_moved(why));
-    }
-    let answered = [checkin.get("own"), checkin.get("last")]
-        .into_iter()
-        .flatten()
-        .filter_map(|side| side.get("at").and_then(Value::as_f64))
-        .any(|at| at >= asked_at);
-    if answered {
-        return Ok(stop_ok());
-    }
-    let latch = fleetd_chat::stopread::latch_path(&store, &stop_room(ctx), &seat, ctx.session_id(), MOOD_LATCH);
-    let epoch = at.to_string();
-    let said = read_regular(&latch).ok().map(|b| String::from_utf8_lossy(&b).trim().to_string());
-    if let Some(rec) = ctx.stop_reads.as_deref() {
-        rec.word("mood.asked", Some(&epoch));
-        rec.word("mood.latch", said.as_deref());
-    }
-    if said.as_deref() == Some(epoch.as_str()) {
-        return Ok(stop_ok());
-    }
-    if let Some(rec) = ctx.stop_reads.as_deref() {
-        rec.holding("mood");
-    }
-    let hold = "mood ask open: one line, `fleet seat mood set <word> --rating 1-5 [--why \"...\"] [--blocker \"... pain:<slug>\"]` (5 happy), then carry on; a re-stop passes".to_string();
-    Ok(json!({
-        "status": "ok",
-        "hold": hold,
-        "reason": null,
-        "latch": { "path": latch.display().to_string(), "epoch": epoch },
-    }))
-}
-
-fn read_stop_held(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    let answer = json!({ "status": "ok", "hold": null, "reason": null });
-    let (Some(rec), Some(seat)) = (ctx.stop_reads.as_deref(), resolved_seat(ctx)) else {
-        return Ok(answer);
-    };
-    let gate = ctx.settings.get("stopguard.held_gate").and_then(Value::as_str).unwrap_or("refuse");
-    if gate != "observe" && gate != "refuse" {
-        return Ok(answer);
-    }
-    let keys = held_keys(ctx, &seat);
-    let as_values = |v: &BTreeSet<String>| v.iter().cloned().map(Value::String).collect::<Vec<_>>();
-    rec.ids("held.keys", Some(&as_values(&keys)));
-    if keys.is_empty() {
-        return Ok(answer);
-    }
-    let latch = fleetd_chat::stopread::latch_path(&stop_store(ctx), &stop_room(ctx), &seat, ctx.session_id(), "stopheld");
-    let said: BTreeSet<String> = read_json_opt(&latch)
-        .ok()
-        .flatten()
-        .and_then(|d| d.as_array().cloned())
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect();
-    rec.ids("held.said", Some(&as_values(&said)));
-    if !keys.is_subset(&said) {
-        rec.flag("held.sub", false);
-    }
-    Ok(answer)
-}
-
-fn held_keys(ctx: &LiveFactContext, seat: &str) -> BTreeSet<String> {
-    let safe = sanitize_segment(seat);
-    let name = format!("stopguard-slots-{}.json", if safe.is_empty() { "seat" } else { &safe });
-    let Some(doc) = read_json_opt(&ctx.global_dir.join(".state").join(name)).ok().flatten() else { return BTreeSet::new() };
-    let num = |k: &str| doc.get(k).and_then(Value::as_f64);
-    let fresh_s = ctx.settings.get("stopguard.held_memo_s").and_then(Value::as_f64).unwrap_or(1800.0);
-    let family = doc.get("family").and_then(Value::as_str).unwrap_or("");
-    let exempt = ctx.settings.get("stopguard.held_exempt_families").and_then(Value::as_array);
-    let usable = doc.get("v").and_then(Value::as_i64) == Some(1)
-        && doc.get("free").and_then(Value::as_i64).unwrap_or(0) > 0
-        && (0.0..fresh_s).contains(&(ctx.now_epoch - num("at").unwrap_or(0.0)))
-        && !family.is_empty()
-        && !exempt.is_some_and(|e| e.iter().any(|f| f.as_str() == Some(family)));
-    if !usable {
-        return BTreeSet::new();
-    }
-    let field = |o: &Value, k: &str| o.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    doc.get("offers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|o| o.get("mine") == Some(&Value::Bool(true)))
-        .map(|o| format!("{}|{}", field(o, "id"), field(o, "st")))
-        .collect()
-}
 
 const REPLY_INDEX_CACHE_CAP: usize = 16;
 
@@ -1273,7 +1297,7 @@ pub(crate) fn build_reply_index_v2(ctx: &LiveFactContext) -> Arc<(Vec<Value>, Ma
             h.lens == lens && ctx.now_epoch < h.until && h.roots == roots && h.files == sigs && h.words == words
         }) {
             let data = Arc::clone(&held[pos].data);
-            lru_touch(&mut held, pos);
+            fleetd_infra::filecache::touch(&mut held, pos);
             return data;
         }
     }
@@ -1316,39 +1340,85 @@ pub(crate) fn build_reply_index_v2(ctx: &LiveFactContext) -> Arc<(Vec<Value>, Ma
     if !read.unverified && sigs.iter().chain(words.iter()).all(|sig| wall - sig.changed_s() >= racy) {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         held.retain(|h| h.lens != lens);
-        lru_push(&mut held, REPLY_INDEX_CACHE_CAP, HeldReplyIndex { lens, roots, files: sigs, words, until, data: Arc::clone(&data) });
+        fleetd_infra::filecache::hold_newest(&mut held, REPLY_INDEX_CACHE_CAP, HeldReplyIndex { lens, roots, files: sigs, words, until, data: Arc::clone(&data) }, |_, _| false);
     }
     data
 }
 
+/// Whether `steer` was already spent: for this session and agent (the `mark_scope_note` record), and for a door note's own
+/// steer (`door.store.*`, `door.reflex.*`) also by any other context of the seat ([`seat_heard`]).
 fn read_door_said(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let steer = args.get("steer").and_then(Value::as_str).or_else(|| args.as_str()).unwrap_or("");
     if steer.is_empty() { return Ok(Value::Bool(false)); }
-    let sid = ctx.session_id().unwrap_or("anon");
-    let hash = sha256_hex(format!("{sid}:{steer}").as_bytes());
-    if ctx.state_root.join("door-said").join(hash).exists() { return Ok(Value::Bool(true)); }
-    if let Some(session) = ctx.session_id() {
-        let seg = sanitize_segment(session);
-        let trimmed = seg.trim_matches('.');
-        let safe = if trimmed.is_empty() { "default" } else { trimmed };
-        let agent = ctx.payload.get("agent_id").and_then(Value::as_str).filter(|s| !s.is_empty());
-        let path = ctx.state_root.join(".state/scope-notes").join(format!("{safe}.json"));
-        if let Ok(Some(doc)) = super::seat::read_json_cached(&path) {
-            if doc.get("entries").and_then(Value::as_array).is_some_and(|entries| {
-                entries.iter().any(|e| {
-                    e.get("steer").and_then(Value::as_str) == Some(steer)
-                        && e.get("agent").and_then(Value::as_str) == agent
-                })
-            }) {
-                return Ok(Value::Bool(true));
-            }
-        }
-    }
-    Ok(Value::Bool(false))
+    let spent = scope_marked(ctx, steer);
+    let reflex = steer.starts_with(crate::door_index::REFLEX_STEER);
+    if !reflex && (spent || !steer.starts_with(crate::door_index::STORE_STEER)) { return Ok(Value::Bool(spent)); }
+    Ok(Value::Bool(seat_heard(ctx, steer, reflex) || spent))
+}
+
+fn scope_marked(ctx: &LiveFactContext, steer: &str) -> bool {
+    let Some(session) = ctx.session_id() else { return false };
+    scope_spent(&ctx.state_root, session, ctx.payload.get("agent_id").and_then(Value::as_str).filter(|s| !s.is_empty()), steer)
+}
+
+/// Whether `session` (its helper `agent`, else the session itself) was given the note `steer`.
+pub(crate) fn scope_spent(state_root: &std::path::Path, session: &str, agent: Option<&str>, steer: &str) -> bool {
+    let seg = sanitize_segment(session);
+    let trimmed = seg.trim_matches('.');
+    let safe = if trimmed.is_empty() { "default" } else { trimmed };
+    let path = state_root.join(".state/scope-notes").join(format!("{safe}.json"));
+    let Ok(Some(doc)) = super::seat::read_json_cached(&path) else { return false };
+    doc.get("entries").and_then(Value::as_array).is_some_and(|entries| {
+        entries.iter().any(|e| {
+            e.get("steer").and_then(Value::as_str) == Some(steer) && e.get("agent").and_then(Value::as_str) == agent
+        })
+    })
 }
 
 fn door_scope_dir(ctx: &LiveFactContext, cwd: &str) -> std::path::PathBuf {
-    ctx.state_root.join(".state/rulehost/door-index").join(project_for_cwd(ctx, cwd).unwrap_or_else(|| "default".to_string()))
+    crate::door_index::scope_dir(&ctx.global_dir, &ctx.settings, project_for_cwd(ctx, cwd).as_deref())
+}
+
+const DOOR_MARKS_MAX: usize = 4096;
+static DOOR_MARKS: LazyLock<Mutex<std::collections::HashMap<String, f64>>> = LazyLock::new(Mutex::default);
+
+/// Whether `key` is already marked inside `window` seconds. Pure when unheard or expired (never creates a fresh mark before
+/// delivery settles); when already active and `renew_if_active` is true, extends the quiet window while the act goes on.
+fn is_heard(key: &str, window: f64, now: f64, renew_if_active: bool) -> bool {
+    if window <= 0.0 { return false; }
+    let mut marks = DOOR_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = marks.get_mut(key) else { return false };
+    if now - *at < window {
+        if renew_if_active { *at = now; }
+        true
+    } else {
+        false
+    }
+}
+
+fn record_mark(key: String, now: f64) {
+    let mut marks = DOOR_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    if marks.len() >= DOOR_MARKS_MAX && !marks.contains_key(&key) {
+        if let Some(oldest) = marks.iter().min_by(|a, b| a.1.total_cmp(b.1)).map(|(k, _)| k.clone()) { marks.remove(&oldest); }
+    }
+    marks.insert(key, now);
+}
+
+/// Record that `seat` received a delivered door note `steer` at `now` (called on settled delivery, never before refusal or
+/// deferral can drop the note).
+pub(crate) fn mark_seat_heard(global_dir: &Path, seat: &str, steer: &str, now: f64) {
+    if crate::door_index::is_door_steer(steer) {
+        record_mark(format!("{}\0{seat}\0{steer}", global_dir.display()), now);
+    }
+}
+
+/// Whether another context of this seat heard `steer` inside `door.quiet_s`: a note is one line per seat, not one
+/// per helper. `renew`: each act inside an active quiet window starts the quiet again, so a reflex waits for the
+/// act to stop without poisoning an expired window. A call that names no seat has its context's own mark only.
+fn seat_heard(ctx: &LiveFactContext, steer: &str, renew: bool) -> bool {
+    let Some(seat) = resolved_seat(ctx) else { return false };
+    let quiet = ctx.settings.get("door.quiet_s").and_then(Value::as_f64).unwrap_or(86_400.0);
+    is_heard(&format!("{}\0{seat}\0{steer}", ctx.global_dir.display()), quiet, ctx.now_epoch, renew)
 }
 
 fn read_door_store_routes(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
@@ -1372,7 +1442,8 @@ fn read_door_store_entries(ctx: &LiveFactContext, args: &Value) -> Result<Value,
             let mut map = Map::new();
             for r in routes {
                 let items: Vec<Value> = s.buckets.get(&r).and_then(Value::as_array)
-                    .map(|l| l.iter().filter(|e| inc || e.get("pinned").and_then(Value::as_bool).unwrap_or(false)).cloned().collect())
+                    .map(|l| l.iter().filter(|e| inc || e.get("pinned").and_then(Value::as_bool).unwrap_or(false))
+                        .cloned().collect())
                     .unwrap_or_default();
                 map.insert(r, Value::Array(items));
             }
@@ -1395,6 +1466,27 @@ fn door_sensor_not_moved(reason: &str) -> Value {
     map.insert("status".into(), Value::String("not_moved".into()));
     map.insert("reason".into(), Value::String(reason.to_string()));
     Value::Object(map)
+}
+
+/// The mark of the sensor-bound entry `args.id` for this seat (a call that names no seat: its session).
+fn sensor_mark(ctx: &LiveFactContext, args: &Value) -> Option<String> {
+    let id = args.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let who = resolved_seat(ctx).unwrap_or_else(|| format!("session {}", ctx.session_id().unwrap_or("")));
+    Some(format!("{}\0{who}\0sensor {id}", ctx.global_dir.display()))
+}
+
+/// The reading, unless the seat heard this entry since the sensor last read otherwise and inside `door.quiet_s`: one line a seat and red.
+fn sensor_line(ctx: &LiveFactContext, args: &Value, entry: &Value) -> Value {
+    let quiet = ctx.settings.get("door.quiet_s").and_then(Value::as_f64).unwrap_or(86_400.0);
+    let said = sensor_mark(ctx, args).is_some_and(|key| {
+        if is_heard(&key, quiet, ctx.now_epoch, false) {
+            true
+        } else {
+            if quiet > 0.0 { record_mark(key, ctx.now_epoch); }
+            false
+        }
+    });
+    door_sensor_ok(entry.get("reading").and_then(Value::as_str).filter(|_| !said))
 }
 
 /// `door.sensor_admit`: reads the board duty 5's sensor look publishes (`fleetd_bones::sensors::board_path`,
@@ -1421,17 +1513,19 @@ fn read_door_sensor_admit(ctx: &LiveFactContext, args: &Value) -> Result<Value, 
                         if entry.get("state").and_then(Value::as_str) == Some(want_state)
                             && entry.get("trust").and_then(Value::as_str) == Some(sensors::TRUSTED)
                         {
-                            return Ok(door_sensor_ok(entry.get("reading").and_then(Value::as_str)));
+                            return Ok(sensor_line(ctx, args, entry));
                         }
                     }
                 } else if let Some(entry) = readings.get(cell) {
                     if entry.get("trust").and_then(Value::as_str) == Some(sensors::TRUSTED) {
-                        return Ok(door_sensor_ok(entry.get("reading").and_then(Value::as_str)));
+                        return Ok(sensor_line(ctx, args, entry));
                     }
                 }
             }
         }
     }
+    // The sensor reads otherwise now: its next red is a new one.
+    if let Some(key) = sensor_mark(ctx, args) { DOOR_MARKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&key); }
     Ok(door_sensor_ok(None))
 }
 
@@ -1460,11 +1554,7 @@ fn read_registry_project(ctx: &LiveFactContext, args: &Value) -> Result<Value, S
 /// `home_repo` of the release at `release_root`; None when none names one. One owner for the SubagentStart fence
 /// (chains.rs) and `saguide.own_projects`.
 pub(crate) fn measured_repo(settings: &BTreeMap<String, Value>, release_root: Option<&Path>) -> Option<String> {
-    let named = ["land.meter.repo", "keeper_lag.repo"].into_iter().find_map(|k| settings.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()));
-    named.map(str::to_string).or_else(|| {
-        let raw = read_regular(&release_root?.join("artifact-manifest.json")).ok()?;
-        serde_json::from_slice::<Value>(&raw).ok()?.get("home_repo")?.as_str().filter(|s| !s.is_empty()).map(str::to_string)
-    })
+    fleetd_seats::oldcopy::measured_repo(&|key| settings.get(key).cloned(), release_root)
 }
 
 /// `saguide.own_projects`: the floor (`inject::DEFAULT_OWN_PROJECTS`) plus the registry project of [`measured_repo`] for
@@ -1483,6 +1573,50 @@ fn read_caller_cwd(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     Ok(json!({ "not_moved": "skill-cue.caller_cwd" }))
 }
 
+/// Whether this Stop is a run the seat started inside its own session, not the seat's enrolled session: an `agy
+/// --print` helper inherits FLEET_CHAT_NAME, so it was held for the seat's beacon and the seat's rows. Four facts
+/// say so together: the Stop's session is not the one the seat's record holds; the record's session process is
+/// alive under the start it was recorded with; and the nearest process above this hook that runs the same program
+/// as that session is another process. A fold, a `/clear` or a resume keeps the recorded process or ends it, so a
+/// seat whose record lags its new session still owes its waiter; a record or a tree that does not read says no.
+fn nested_run(ctx: &LiveFactContext, seat: &str) -> bool {
+    if !fleetd_seats::record::valid_name(seat) {
+        return false;
+    }
+    let Some(record) = super::seat::read_json_cached(&ctx.front_state_root().join("seats").join(format!("{seat}.json"))).ok().flatten() else {
+        return false;
+    };
+    let text = |key: &str| record.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let (Some(sid), Some(enrolled)) = (ctx.session_id(), text("session")) else { return false };
+    let Some(pid) = record.get("session_pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()) else { return false };
+    let born = fleetd_infra::proc::process_starttime(pid).map(|at| format!("proc:{at}"));
+    if sid == enrolled || born.is_none() || born.as_deref() != text("session_pid_identity") {
+        return false;
+    }
+    let Some((program, _)) = fleetd_infra::proc::process_comm_and_ppid(pid) else { return false };
+    runs_under_another(ctx.caller_pid.and_then(|p| u32::try_from(p).ok()), pid, &program, fleetd_infra::proc::process_comm_and_ppid)
+}
+
+/// Whether the nearest process from `from` up that runs `program` is one other than `session`. No such process, or a tree
+/// that stops reading first: false.
+fn runs_under_another(from: Option<u32>, session: u32, program: &str, parent: impl Fn(u32) -> Option<(String, u32)>) -> bool {
+    let mut at = from.unwrap_or(0);
+    for _ in 0..NESTED_LINEAGE_MAX {
+        if at <= 1 {
+            return false;
+        }
+        let Some((comm, up)) = parent(at) else { return false };
+        if at == session || comm == program {
+            return at != session;
+        }
+        at = up;
+    }
+    false
+}
+
+/// How far up `nested_run` reads: a hook runs a few shells under its own harness.
+const NESTED_LINEAGE_MAX: usize = 16;
+
 pub const LINEAGE_MAX: usize = 8;
 
 pub fn caller_lineage(pid: Option<i32>) -> Value {
@@ -1498,6 +1632,111 @@ pub fn caller_lineage(pid: Option<i32>) -> Value {
         }
     }
     Value::Array(out)
+}
+
+/// `env.grep` (host.d.ts): which variables of the caller's process a grep of `env` prints, by name. Read from the process
+/// itself: the hook request carries only the variables the front asks for, so its map cannot say that nothing else matches.
+fn read_env_grep(caller: Option<i32>, args: &Value) -> Result<Value, String> {
+    use fleetd_seats::census::ProcFs;
+    #[derive(serde::Deserialize)]
+    struct Word {
+        text: String,
+        anchored: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Ask {
+        words: Vec<Word>,
+        ignore_case: bool,
+    }
+    let ask: Ask = serde_json::from_value(args.clone()).map_err(|e| format!("env.grep wants {{words, ignore_case}}: {e}"))?;
+    let raw = match caller.map(|pid| fleetd_seats::census::RealProc::default().file(pid, "environ")) {
+        Some(Ok(raw)) if !raw.is_empty() => raw,
+        _ => return Ok(Value::Null),
+    };
+    Ok(env_grep(&raw, &ask.words.iter().map(|w| (w.text.as_str(), w.anchored)).collect::<Vec<_>>(), ask.ignore_case))
+}
+
+/// Grep prints lines, so a value's own later lines count too, under the variable they belong to.
+fn env_grep(raw: &[u8], words: &[(&str, bool)], ignore_case: bool) -> Value {
+    let fold = |t: &str| if ignore_case { t.to_lowercase() } else { t.to_owned() };
+    let words: Vec<(String, bool)> = words.iter().map(|(t, a)| (fold(t), *a)).collect();
+    let (mut names, mut opaque) = (BTreeSet::new(), false);
+    for pair in raw.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let pair = String::from_utf8_lossy(pair);
+        let name = pair.split('=').next().unwrap_or_default();
+        let pem = pair.contains("-----BEGIN ");
+        for line in pair.lines() {
+            let said = fold(line);
+            if words.iter().any(|(t, anchored)| if *anchored { said.starts_with(t) } else { said.contains(t) }) {
+                names.insert(name.to_owned());
+                opaque |= pem || credential_shaped(line);
+            }
+        }
+    }
+    json!({ "names": names, "opaque": opaque })
+}
+
+/// A value with a credential's shape: a URL carrying credentials (authority `@` or secret query parameter), a PEM
+/// header, a bearer/basic header, a provider key prefix matching `judge.secret_value_patterns`, a base64-like secret,
+/// or an unbroken run of 24+ letters/digits/hyphens mixing letters and digits. A doubtful line keeps the refusal.
+fn credential_shaped(line: &str) -> bool {
+    let value = line.split_once('=').map_or(line, |(_, v)| v);
+    let login = value.split_once("://").is_some_and(|(_, rest)| rest.split('/').next().is_some_and(|host| host.contains('@')));
+    if login {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("://") {
+        if let Some((_, query)) = lower.split_once('?') {
+            if query.split('&').any(|kv| {
+                let k = kv.split('=').next().unwrap_or("");
+                matches!(
+                    k,
+                    "token" | "access_token" | "api_key" | "apikey" | "key" | "secret" | "password" | "passwd" | "pwd" | "pw" | "auth" | "sig" | "signature"
+                )
+            }) {
+                return true;
+            }
+        }
+    }
+    if value.contains("-----BEGIN ") || lower.starts_with("bearer ") || lower.starts_with("basic ") {
+        return true;
+    }
+    let has_known_prefix = value
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ':' | '='))
+        .any(|tok| {
+            let b = tok.as_bytes();
+            ((tok.starts_with("AKIA") || tok.starts_with("ASIA"))
+                && tok.len() >= 20
+                && b[4..20].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+                || (tok.starts_with("sk-") && tok.len() >= 23)
+                || (["ghp_", "gho_", "ghu_", "ghs_", "ghr_"].iter().any(|p| tok.starts_with(p)) && tok.len() >= 24)
+                || (tok.starts_with("github_pat_") && tok.len() >= 30)
+                || (tok.len() >= 15
+                    && tok.starts_with("xox")
+                    && matches!(b.get(3), Some(b'a' | b'b' | b'p' | b'r' | b's'))
+                    && b.get(4) == Some(&b'-'))
+                || (tok.starts_with("AIza") && tok.len() >= 35)
+                || (tok.starts_with("glpat-") && tok.len() >= 24)
+                || (tok.starts_with("eyJ") && tok.matches('.').count() >= 2 && tok.len() >= 30)
+        });
+    if has_known_prefix {
+        return true;
+    }
+    let alnum_or_dash = value.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).any(|run| {
+        run.len() >= 24 && run.bytes().any(|b| b.is_ascii_digit()) && run.bytes().any(|b| b.is_ascii_alphabetic())
+    });
+    if alnum_or_dash {
+        return true;
+    }
+    value
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '/' | '=' | '-')))
+        .any(|run| {
+            run.len() >= 24
+                && (run.contains('+') || run.ends_with('='))
+                && run.bytes().any(|b| b.is_ascii_digit())
+                && run.bytes().any(|b| b.is_ascii_alphabetic())
+        })
 }
 
 fn read_skill_automatic(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
@@ -2111,7 +2350,7 @@ fn read_pane_target(_: &LiveFactContext, args: &Value) -> Result<Value, String> 
        else { json!({ "handle": null, "why": "its target flag names no pane (the host refuses the send)" }) })
 }
 
-/// How long a row the producer wrote answers before [`read_pane_meta`] asks the host again.
+/// How long a row the producer wrote answers before [`read_pane_meta`] asks the host again, when `seats.pane_list_ttl_s` names no number.
 const PANE_STATE_TTL_S: f64 = 2.0;
 
 fn pane_state_ttl(settings: &BTreeMap<String, Value>) -> f64 {
@@ -2120,9 +2359,7 @@ fn pane_state_ttl(settings: &BTreeMap<String, Value>) -> f64 {
         .unwrap_or(PANE_STATE_TTL_S)
 }
 
-fn pane_state_now_s() -> f64 {
-    std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
+use fleetd_infra::time::now_epoch as pane_state_now_s;
 
 /// Whether a row still answers. Only a row THIS producer wrote carries `pane_state_at`: past its hold
 /// the host is asked again, so neither a hit nor a miss stays true forever. A row another writer left
@@ -2181,6 +2418,7 @@ const PANE_MISS: &str = "the pane host names no such pane";
 /// A pane the host HELD a list of and names none of is not a failure but a reading, and it is written:
 /// the miss answers from the file for a whole hold ([`PANE_STATE_TTL_S`]) rather than spending
 /// `host.list` again on every call.
+// writes: fleet's own
 fn produce_pane_state(ctx: &LiveFactContext, handle: &str, path: &Path) -> Option<Value> {
     let Ok(Some(host)) = fleetd_seats::host::shared_for(&ctx.settings) else { return None };
     let Ok(rows) = host.list(None) else { return None };
@@ -2272,41 +2510,17 @@ fn read_pane_composer(ctx: &LiveFactContext, args: &Value) -> Result<Value, Stri
 }
 
 /// `pane.present`: why a person is in the pane the send targets, or null when the send may go.
-///
-/// Every failure keeps the presence answer this fact read: the setting off or unread, a caller the host
-/// named no pane for, a target mounted, absent or named twice, a host with no strict parked query, or a
-/// host that did not build — the host the SETTINGS name (`seats.pane_host`, `seats.orca_exe`, …), never
-/// a default host or one this process merely runs under. A precomputed file cannot enforce the
-/// parked precondition or stand in for a fresh typing sample on a producer hit.
 fn read_pane_present(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
-    let answer = read_pane_meta(ctx, args)
-        .map(|meta| match meta.get("pane_state_at").and_then(Value::as_f64) {
-            // Preserve the reader contract for rows supplied by another writer.
-            None => meta.get("present").cloned().unwrap_or(Value::Null),
-            Some(_) if meta.get("composer_why").and_then(Value::as_str) == Some(PANE_MISS) => Value::Null,
-            Some(_) => pane_handle(args).map_or(Value::Null, |handle| sample_pane_presence(ctx, handle, &meta)),
-        })
-        .unwrap_or(Value::Null);
-    let Some(handle) = args.as_array().and_then(|a| a.get(1)).and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty()) else {
-        return Ok(answer);
-    };
-    let settings = fleetd_seats::host::MapSettings(&ctx.settings);
-    // The shape the rule judged from the argv (`ordinary_text`: static text with an explicit Enter). Its
-    // text is the argv's own and never comes here; only the SHAPE stands in for conjunct 2.
-    let relay = args.as_array().and_then(|a| a.get(2)).and_then(Value::as_bool).filter(|ordinary| *ordinary)
-        .map(|_| fleetd_seats::host::Relay::judged());
-    let named = ctx.environ.get(fleetd_seats::host::PANE_ENV).map(String::as_str).map(str::trim).filter(|h| !h.is_empty()).unwrap_or_default();
-    let Some(caller) = fleetd_seats::host::Caller::new(named) else { return Ok(answer) };
-    // Conjuncts 1-3 are host-free and refuse before any host read is spent. Conjunct 4 — the strict
-    // parked proof — is the host's own read: a host that proves nothing parked is NOT proof, and the
-    // caller keeps the presence answer. The host is the one the SETTINGS name (`host_of` reads its exe,
-    // runner and timeouts from that map), never a default host or one this process merely runs under.
-    if !fleetd_seats::host::relay_candidate(fleetd_seats::host::parked_relay_enabled(&settings), relay.as_ref(), Some(&caller), handle) {
-        return Ok(answer);
-    }
-    let Ok(Some(host)) = fleetd_seats::host::shared_for(&ctx.settings) else { return Ok(answer) };
-    let waives = fleetd_seats::host::parked_relay_waives(true, relay.as_ref(), Some(&caller), handle, host.parked(handle));
-    Ok(if waives { Value::Null } else { answer })
+    Ok(
+        read_pane_meta(ctx, args)
+            .map(|meta| match meta.get("pane_state_at").and_then(Value::as_f64) {
+                // Preserve the reader contract for rows supplied by another writer.
+                None => meta.get("present").cloned().unwrap_or(Value::Null),
+                Some(_) if meta.get("composer_why").and_then(Value::as_str) == Some(PANE_MISS) => Value::Null,
+                Some(_) => pane_handle(args).map_or(Value::Null, |handle| sample_pane_presence(ctx, handle, &meta)),
+            })
+            .unwrap_or(Value::Null),
+    )
 }
 
 fn sample_pane_presence(ctx: &LiveFactContext, handle: &str, meta: &Value) -> Value {
@@ -2324,11 +2538,16 @@ fn sample_pane_presence(ctx: &LiveFactContext, handle: &str, meta: &Value) -> Va
     json!(fleetd_seats::host::attended(&mut read, settle_s, &mut |_| std::thread::sleep(settle)))
 }
 
+/// `pane.custody`: whether the box holds exactly this seat's own unsent text (crate::panecustody). Never of a Claude Code
+/// pane: the rule asks there only once the box was seen changing, which is a person typing.
 fn read_pane_custody(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let a = args.as_array();
     let (seat, h, draft) = (a.and_then(|x| x.first()).and_then(Value::as_str).unwrap_or(""), a.and_then(|x| x.get(1)).and_then(Value::as_str).unwrap_or(""), a.and_then(|x| x.get(2)).and_then(Value::as_str).unwrap_or(""));
     if seat.is_empty() || h.is_empty() { return Ok(Value::Bool(false)); }
-    Ok(Value::Bool(read_json_opt(&ctx.global_dir.join(".state/panes/custody").join(format!("{seat}.json"))).ok().flatten().and_then(|m| m.get(h).and_then(Value::as_str).map(|s| s == draft)).unwrap_or(false)))
+    let meta = read_pane_meta(ctx, args);
+    if !fleetd_seats::host::draft_counts(pane_agent(ctx, h, meta.as_ref()).as_deref()) { return Ok(Value::Bool(false)); }
+    let rows = crate::panecustody::live(&ctx.global_dir, &ctx.settings, ctx.now_epoch);
+    Ok(Value::Bool(crate::panecustody::explains(&rows, seat, h, draft)))
 }
 
 fn read_transcript_model(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
@@ -2388,12 +2607,45 @@ fn friction_generation_paths(base: &Path, since: f64, now: f64, retain_days: i64
     out
 }
 
+trait PairKey {
+    fn pair(&self) -> (&str, &str);
+}
+
+impl std::hash::Hash for dyn PairKey + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.pair().hash(state);
+    }
+}
+
+impl PartialEq for dyn PairKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.pair() == other.pair()
+    }
+}
+
+impl Eq for dyn PairKey + '_ {}
+
+impl PairKey for (String, String) {
+    fn pair(&self) -> (&str, &str) { (&self.0, &self.1) }
+}
+
+impl PairKey for (&str, &str) {
+    fn pair(&self) -> (&str, &str) { *self }
+}
+
+impl<'a> std::borrow::Borrow<dyn PairKey + 'a> for (String, String) {
+    fn borrow(&self) -> &(dyn PairKey + 'a) { self }
+}
+
+type GuardReasonMap = std::collections::HashMap<(String, String), Vec<i64>>;
+
 #[derive(Default)]
 struct FrictionFileIndex {
     dev: u64,
     ino: u64,
     offset: u64,
-    entries: std::collections::HashMap<(String, String), Vec<i64>>,
+    entries: GuardReasonMap,
+    refusals: std::collections::HashMap<String, GuardReasonMap>,
     /// The last up-to-FRICTION_VERIFY_BYTES bytes ending at `offset`: the resume proof of the generation's checkpoint.
     tail: Vec<u8>,
     /// When it was last counted, in the index's own order.
@@ -2406,6 +2658,13 @@ impl FrictionFileIndex {
         self.tail.len()
             + self.entries.iter().map(|((guard, reason), at)| {
                 std::mem::size_of::<((String, String), Vec<i64>)>() + guard.len() + reason.len() + at.capacity() * std::mem::size_of::<i64>()
+            }).sum::<usize>()
+            + self.refusals.iter().map(|(seat, rows)| {
+                std::mem::size_of::<(String, GuardReasonMap)>()
+                    + seat.len()
+                    + rows.iter().map(|((guard, reason), at)| {
+                        std::mem::size_of::<((String, String), Vec<i64>)>() + guard.len() + reason.len() + at.capacity() * std::mem::size_of::<i64>()
+                    }).sum::<usize>()
             }).sum::<usize>()
     }
 }
@@ -2439,7 +2698,8 @@ fn note_friction_bytes(n: u64) {
     FRICTION_BYTES_READ.set(FRICTION_BYTES_READ.get().wrapping_add(n));
 }
 
-const FRICTION_CKPT_SCHEMA: i64 = 1;
+/// 2: the seats' refusals ride beside the stamps.
+const FRICTION_CKPT_SCHEMA: i64 = 2;
 const FRICTION_CKPT_KIND: &str = "friction-index-fold";
 /// A checkpoint bigger than this is no checkpoint (the fold keeps stamps, never rows; past it the whole read is the answer).
 const FRICTION_CKPT_MAX_BYTES: u64 = 16 << 20;
@@ -2454,33 +2714,65 @@ fn friction_ckpt_path(ledger: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn hexu(v: Option<&Value>) -> Option<u64> {
-    u64::from_str_radix(v?.as_str()?, 16).ok()
+fn hexu(v: &str) -> Option<u64> {
+    u64::from_str_radix(v, 16).ok()
 }
 
-/// Serialize a file's index as its checkpoint doc: the cursor and the state the fold needs to resume (never the
-/// rows: `tail` re-proves the prefix, the stamps carry the fold forward).
-fn friction_ckpt_doc(entry: &FrictionFileIndex) -> Value {
-    let stamps: Vec<Value> = entry
+#[derive(serde::Serialize)]
+struct FrictionCkptOut<'a> {
+    schema: i64,
+    kind: &'static str,
+    dev: String,
+    ino: String,
+    offset: String,
+    tail: String,
+    stamps: Vec<(&'a str, &'a str, &'a [i64])>,
+    refusals: Vec<(&'a str, &'a str, &'a str, &'a [i64])>,
+}
+
+#[derive(serde::Deserialize)]
+struct FrictionCkptIn {
+    schema: i64,
+    kind: String,
+    dev: String,
+    ino: String,
+    offset: String,
+    tail: String,
+    stamps: Vec<(String, String, Vec<i64>)>,
+    refusals: Vec<(String, String, String, Vec<i64>)>,
+}
+
+/// Serialize a file's index directly as its checkpoint doc (no intermediate Value DOM over 100k+ stamps).
+fn friction_ckpt_bytes(entry: &FrictionFileIndex) -> Option<Vec<u8>> {
+    let stamps: Vec<(&str, &str, &[i64])> = entry
         .entries
         .iter()
-        .map(|((guard, reason), ats)| json!([guard, reason, ats]))
+        .map(|((guard, reason), ats)| (guard.as_str(), reason.as_str(), ats.as_slice()))
         .collect();
-    json!({
-        "schema": FRICTION_CKPT_SCHEMA,
-        "kind": FRICTION_CKPT_KIND,
-        "dev": format!("{:x}", entry.dev),
-        "ino": format!("{:x}", entry.ino),
-        "offset": format!("{:x}", entry.offset),
-        "tail": hex_encode(&entry.tail),
-        "stamps": stamps,
-    })
+    let mut refusals = Vec::new();
+    for (seat, rows) in &entry.refusals {
+        for ((guard, reason), ats) in rows {
+            refusals.push((seat.as_str(), guard.as_str(), reason.as_str(), ats.as_slice()));
+        }
+    }
+    let doc = FrictionCkptOut {
+        schema: FRICTION_CKPT_SCHEMA,
+        kind: FRICTION_CKPT_KIND,
+        dev: format!("{:x}", entry.dev),
+        ino: format!("{:x}", entry.ino),
+        offset: format!("{:x}", entry.offset),
+        tail: hex_encode(&entry.tail),
+        stamps,
+        refusals,
+    };
+    fleetd_infra::json::encode(&doc).ok()
 }
 
 static FRICTION_CKPT_WRITES: OnceLock<Mutex<std::collections::HashMap<PathBuf, (f64, u64)>>> = OnceLock::new();
 
 /// Write the entry's checkpoint beside its generation file, at most one write per FRICTION_CKPT_WRITE_EVERY_S a file
 /// (and none when the cursor has not moved since the last): a cold fold writes its first checkpoint ungated.
+// writes: fleet's own
 fn maybe_write_friction_ckpt(path: &Path, entry: &FrictionFileIndex) {
     let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
     {
@@ -2491,7 +2783,7 @@ fn maybe_write_friction_ckpt(path: &Path, entry: &FrictionFileIndex) {
             }
         }
     }
-    let Ok(bytes) = fleetd_infra::json::encode(&friction_ckpt_doc(entry)) else { return };
+    let Some(bytes) = friction_ckpt_bytes(entry) else { return };
     if bytes.len() as u64 > FRICTION_CKPT_MAX_BYTES {
         return;
     }
@@ -2509,21 +2801,18 @@ fn maybe_write_friction_ckpt(path: &Path, entry: &FrictionFileIndex) {
 /// FRICTION_VERIFY_BYTES.
 fn friction_ckpt_seed(file: &mut fs::File, path: &Path, dev: u64, ino: u64, len: u64) -> Option<FrictionFileIndex> {
     let (bytes, _) = read_no_follow(&friction_ckpt_path(path), FRICTION_CKPT_MAX_BYTES, false).ok()?;
-    let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
-    let m = doc.as_object()?;
-    if m.get("schema").and_then(Value::as_i64) != Some(FRICTION_CKPT_SCHEMA)
-        || m.get("kind").and_then(Value::as_str) != Some(FRICTION_CKPT_KIND)
-    {
+    let doc: FrictionCkptIn = fleetd_infra::json::decode(&bytes).ok()?;
+    if doc.schema != FRICTION_CKPT_SCHEMA || doc.kind != FRICTION_CKPT_KIND {
         return None;
     }
-    if hexu(m.get("dev"))? != dev || hexu(m.get("ino"))? != ino {
+    if hexu(&doc.dev)? != dev || hexu(&doc.ino)? != ino {
         return None;
     }
-    let offset = hexu(m.get("offset"))?;
+    let offset = hexu(&doc.offset)?;
     if offset > len {
         return None;
     }
-    let tail = hex_decode_lower(m.get("tail")?.as_str()?)?;
+    let tail = hex_decode_lower(&doc.tail)?;
     if tail.len() as u64 > offset {
         return None;
     }
@@ -2537,18 +2826,80 @@ fn friction_ckpt_seed(file: &mut fs::File, path: &Path, dev: u64, ino: u64, len:
             return None;
         }
     }
-    let mut entries = std::collections::HashMap::new();
-    for cell in m.get("stamps")?.as_array()? {
-        let cell = cell.as_array()?;
-        if cell.len() != 3 {
-            return None;
-        }
-        let guard = cell[0].as_str()?.to_owned();
-        let reason = cell[1].as_str()?.to_owned();
-        let ats: Vec<i64> = cell[2].as_array()?.iter().map(Value::as_i64).collect::<Option<Vec<i64>>>()?;
+    let mut entries = GuardReasonMap::new();
+    for (guard, reason, ats) in doc.stamps {
         entries.insert((guard, reason), ats);
     }
-    Some(FrictionFileIndex { dev, ino, offset, entries, tail, used: 0 })
+    let mut refusals: std::collections::HashMap<String, GuardReasonMap> = std::collections::HashMap::new();
+    for (seat, guard, reason, ats) in doc.refusals {
+        refusals.entry(seat).or_default().insert((guard, reason), ats);
+    }
+    Some(FrictionFileIndex { dev, ino, offset, entries, refusals, tail, used: 0 })
+}
+
+#[derive(Default)]
+struct FrictionLine<'a> {
+    guard: Option<std::borrow::Cow<'a, str>>,
+    reason: Option<std::borrow::Cow<'a, str>>,
+    ts: Option<std::borrow::Cow<'a, str>>,
+    kind: Option<std::borrow::Cow<'a, str>>,
+    seat: Option<std::borrow::Cow<'a, str>>,
+}
+
+struct OptCowStr<'a>(Option<std::borrow::Cow<'a, str>>);
+
+impl<'de> serde::Deserialize<'de> for OptCowStr<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptCowStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("any json value") }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> { Ok(OptCowStr(Some(std::borrow::Cow::Borrowed(v)))) }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> { Ok(OptCowStr(Some(std::borrow::Cow::Owned(v.to_owned())))) }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> { Ok(OptCowStr(Some(std::borrow::Cow::Owned(v)))) }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(OptCowStr(None)) }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(OptCowStr(None)) }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(OptCowStr(None)) }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(OptCowStr(None)) }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(OptCowStr(None)) }
+            fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(OptCowStr(None)) }
+            fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> { d.deserialize_any(self) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptCowStr(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptCowStr(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FrictionLine<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = FrictionLine<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("friction row object") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = FrictionLine::default();
+                while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "guard" => out.guard = map.next_value::<OptCowStr<'de>>()?.0,
+                        "reason" => out.reason = map.next_value::<OptCowStr<'de>>()?.0,
+                        "ts" => out.ts = map.next_value::<OptCowStr<'de>>()?.0,
+                        "kind" => out.kind = map.next_value::<OptCowStr<'de>>()?.0,
+                        "seat" => out.seat = map.next_value::<OptCowStr<'de>>()?.0,
+                        _ => { map.next_value::<serde::de::IgnoredAny>()?; }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_map(V)
+    }
 }
 
 fn parse_friction_into(
@@ -2574,27 +2925,46 @@ fn parse_friction_into(
             break;
         }
         pos += n as u64;
-        index.tail.extend_from_slice(&line);
-        if index.tail.len() > FRICTION_VERIFY_BYTES {
-            let over = index.tail.len() - FRICTION_VERIFY_BYTES;
-            index.tail.drain(..over);
-        }
         let Ok(text) = std::str::from_utf8(&line) else { continue };
-        let Ok(row) = serde_json::from_str::<Value>(text) else { continue };
-        let (Some(g), Some(r)) = (
-            row.get("guard").and_then(Value::as_str),
-            row.get("reason").and_then(Value::as_str),
-        ) else {
+        let Ok(row) = serde_json::from_str::<FrictionLine<'_>>(text) else { continue };
+        let (Some(g), Some(r)) = (row.guard.as_deref(), row.reason.as_deref()) else {
             continue;
         };
         if let Some(at) = row
-            .get("ts")
-            .and_then(Value::as_str)
+            .ts
+            .as_deref()
             .and_then(fleetd_infra::time::strict_ts_epoch)
             .map(|e| e as i64)
         {
-            index.entries.entry((g.to_owned(), r.to_owned())).or_default().push(at);
+            let pair = (g, r);
+            if let Some(ats) = index.entries.get_mut(&pair as &dyn PairKey) {
+                ats.push(at);
+            } else {
+                index.entries.entry((g.to_owned(), r.to_owned())).or_default().push(at);
+            }
+            // Every row but the kinds that are no refusal (NON_REFUSAL_KINDS covers rewrite and declared-unfit too).
+            let counted = row.kind.as_deref().is_none_or(|k| !fleetd_infra::friction::NON_REFUSAL_KINDS.contains(&k));
+            if let Some(seat) = row.seat.as_deref().filter(|_| counted) {
+                if let Some(ats) = index.refusals.get_mut(seat).and_then(|m| m.get_mut(&pair as &dyn PairKey)) {
+                    ats.push(at);
+                } else {
+                    index
+                        .refusals
+                        .entry(seat.to_owned())
+                        .or_default()
+                        .entry((g.to_owned(), r.to_owned()))
+                        .or_default()
+                        .push(at);
+                }
+            }
         }
+    }
+    drop(reader);
+    if pos > start {
+        let tail_len = (pos as usize).min(FRICTION_VERIFY_BYTES);
+        index.tail.resize(tail_len, 0);
+        file.seek(SeekFrom::Start(pos - tail_len as u64)).map_err(|e| format!("{}: {e}", path.display()))?;
+        file.read_exact(&mut index.tail).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     index.offset = pos;
     note_friction_bytes(pos - start);
@@ -2608,14 +2978,31 @@ fn parse_friction_into(
     Ok(())
 }
 
+fn in_window(ats: &[i64], since: f64, now: f64) -> i64 {
+    ats.iter().filter(|&&at| since <= at as f64 && at as f64 <= now).count() as i64
+}
+
 impl FrictionIndex {
     fn bytes(&self) -> usize {
         self.files.values().map(FrictionFileIndex::bytes).sum()
     }
 
-    /// The rows of `path` with this guard and reason in `since..=now`. The count is taken before the limit is kept: a file
-    /// dropped for it is read again from the ledger, so the limit costs a read and never a count.
+    /// The rows of `path` with this guard and reason in `since..=now`.
     fn count(&mut self, path: &Path, guard: &str, reason: &str, since: f64, now: f64, max_bytes: usize) -> Result<i64, String> {
+        let pair = (guard, reason);
+        let count = self.read(path, max_bytes, |entry| {
+            entry
+                .entries
+                .get(&pair as &dyn PairKey)
+                .map_or(0, |ats| in_window(ats, since, now))
+        })?;
+        Ok(count.unwrap_or(0))
+    }
+
+    /// What `ask` reads of `path`'s index, brought up to the file's end; None when there is no such file. The answer is taken
+    /// before the limit is kept: a file dropped for it is read again from the ledger, so the limit costs a read and never a
+    /// count.
+    fn read<T>(&mut self, path: &Path, max_bytes: usize, ask: impl FnOnce(&FrictionFileIndex) -> T) -> Result<Option<T>, String> {
         use std::os::unix::fs::MetadataExt;
         let mut opts = OpenOptions::new();
         opts.read(true);
@@ -2623,7 +3010,7 @@ impl FrictionIndex {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 self.files.remove(path);
-                return Ok(0);
+                return Ok(None);
             }
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
@@ -2659,25 +3046,12 @@ impl FrictionIndex {
         if entry.offset > 0 {
             maybe_write_friction_ckpt(path, entry);
         }
-        let key = (guard.to_owned(), reason.to_owned());
-        let count = entry
-            .entries
-            .get(&key)
-            .map(|ts_list| {
-                ts_list
-                    .iter()
-                    .filter(|&&at| {
-                        let at = at as f64;
-                        since <= at && at <= now
-                    })
-                    .count() as i64
-            })
-            .unwrap_or(0);
+        let answer = ask(entry);
         while self.bytes() > max_bytes {
             let Some(oldest) = self.files.iter().min_by_key(|(_, held)| held.used).map(|(path, _)| path.clone()) else { break };
             self.files.remove(&oldest);
         }
-        Ok(count)
+        Ok(Some(answer))
     }
 }
 
@@ -2695,6 +3069,26 @@ pub(crate) fn count_friction_passes(global_dir: &Path, guard: &str, reason: &str
         total += index.count(&path, guard, reason, since, now, max_bytes)?;
     }
     Ok(total)
+}
+
+pub(crate) fn refusals_by_guard(global_dir: &Path, seat: &str, prefix: &str, since: f64, now: f64, retain_days: i64, max_bytes: usize) -> Result<BTreeMap<String, BTreeMap<String, i64>>, String> {
+    let base = global_dir.join(".state").join("friction.jsonl");
+    let mut index = FRICTION_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+    for path in friction_generation_paths(&base, since, now, retain_days) {
+        index.read(&path, max_bytes, |entry| {
+            let Some(rows) = entry.refusals.get(seat) else { return };
+            for ((guard, reason), ats) in rows.iter().filter(|((_, r), _)| prefix.is_empty() || !r.starts_with(prefix)) {
+                let n = in_window(ats, since, now);
+                if n > 0 {
+                    let raw = reason.rsplit(':').next().unwrap_or_default();
+                    let check = if guard == "stop-guard" && raw == "stop-ending" { "stop-beacon" } else { raw }.to_owned();
+                    *out.entry(guard.clone()).or_default().entry(check).or_default() += n;
+                }
+            }
+        })?;
+    }
+    Ok(out)
 }
 
 fn read_friction_passes(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
@@ -3610,5 +4004,94 @@ mod pkill_reach_security_tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reflex_past_quiet_in_spent_session_does_not_silence_other_contexts() {
+        let dir = PathBuf::from(format!("/tmp/g5-reflex-quiet-{}", std::process::id()));
+        let key = format!("{}\0seat-a\0door.reflex.file-now", dir.display());
+        mark_seat_heard(&dir, "seat-a", "door.reflex.file-now", 100.0);
+        // Inside 3600s quiet: active mark suppresses and renews to 200.0.
+        assert!(is_heard(&key, 3600.0, 200.0, true));
+        assert!(is_heard(&key, 3600.0, 3750.0, false), "renewal at 200.0 extends quiet through 3800.0");
+        // Past quiet (90000.0 > 200.0 + 3600.0): expired check must NOT overwrite the mark to 90000.0.
+        assert!(!is_heard(&key, 3600.0, 90_000.0, true));
+        assert!(!is_heard(&key, 3600.0, 90_005.0, true), "a later context must still hear the reflex once quiet expired");
+    }
+}
+
+#[cfg(test)]
+mod nested_run_tests {
+    use super::runs_under_another;
+
+    /// A seat's own session holds a turn end for the seat; a helper run of the same program under its name does not.
+    #[test]
+    fn only_a_nearer_run_of_the_same_program_is_nested() {
+        let tree = |pid: u32| {
+            let row = |comm: &str, up: u32| Some((comm.to_owned(), up));
+            match pid {
+                100 => row("agy", 1),     // the seat's enrolled session
+                110 => row("bash", 100),  // its hook shell
+                200 => row("agy", 110),   // a one-shot run it started
+                210 => row("sh", 200),    // that run's hook shell
+                300 => row("node", 1),    // another program altogether
+                _ => None,
+            }
+        };
+        let nested = |from: Option<u32>| runs_under_another(from, 100, "agy", tree);
+        assert!(nested(Some(210)) && nested(Some(200)), "the one-shot run's own Stop");
+        assert!(!nested(Some(110)) && !nested(Some(100)), "the seat's own Stop holds as before");
+        assert!(!nested(Some(300)) && !nested(Some(999)) && !nested(None), "what cannot be told is the seat's own");
+        assert!(!runs_under_another(Some(5), 100, "agy", |_| Some(("sh".into(), 5))), "a tree with no end stops reading");
+    }
+}
+
+#[cfg(test)]
+mod stop_ordered_tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_verb_that_opens_a_sentence_orders_a_stop() {
+        for prompt in [
+            "stop the dirty live helper now",
+            "Stop it.",
+            "please kill that helper",
+            "abort them",
+            "halt now",
+            "the count is off. stop that run",
+            "interrupt the helper",
+            "you can shut him down, ive got wwhat i need fo rnow",
+            "ok you can stop her",
+            "shut down both helpers",
+        ] {
+            assert!(orders_a_stop(prompt), "{prompt:?} orders a stop");
+        }
+    }
+
+    #[test]
+    fn a_question_a_negation_or_another_object_is_no_order() {
+        for prompt in [
+            "carry on with the slice",
+            "why did the helper stop?",
+            "don't stop it, it is still writing",
+            "stop the land first",
+            "the helper should stop when it is done",
+            "I asked it to stop",
+            "stop?",
+            "\"Stop it?\"",
+            "(kill that helper?)",
+            "Fix fleetd-hooks. Stop hook fails on this task.",
+            "Read stop_quiet.ts. Stop guard must protect this lane.",
+            "Look at the logs. Kill switch broke this run.",
+            "the run should stop",
+            "please do not stop it",
+            "can you shut him down?",
+            "you can't shut him down",
+            "you can stop him once he has committed",
+            "shut the lid of that box",
+            "shut down the server",
+        ] {
+            assert!(!orders_a_stop(prompt), "{prompt:?} orders no stop");
+        }
     }
 }

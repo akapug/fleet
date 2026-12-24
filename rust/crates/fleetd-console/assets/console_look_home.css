@@ -1,0 +1,9 @@
+
+.headline{max-width:none;margin:0 0 10px;font-size:var(--t-md);overflow-wrap:anywhere}
+.headline.warn{padding-left:10px;border-left:3px solid var(--warn)}
+.reasons{margin:0 0 12px;padding-left:28px}
+.reasons li{max-width:none;margin:2px 0;overflow-wrap:anywhere}
+.said-twice{max-width:none;margin:0 0 10px;overflow-wrap:anywhere}
+.moods{margin:0 0 12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.moods a{font-size:var(--t-md);word-spacing:.12em}
+.tiles.status{grid-template-columns:repeat(3,minmax(0,1fr));margin:0}
+@media (max-width:760px){.tiles.status{grid-template-columns:repeat(2,minmax(0,1fr))}.tiles.status .tile{padding:8px 10px}}

@@ -34,7 +34,7 @@ pub const LOOK_S: &str = "tasks.owner_wait.look_s";
 pub const LOOK_S_DEFAULT: f64 = 300.0;
 /// The console keys the page and this pass both read, so the two never disagree on what an owner's ask is.
 const LABEL: &str = "console.owner_ask_label";
-const PHRASES: &str = "console.owner_wait_phrases";
+pub(super) const PHRASES: &str = "console.owner_wait_phrases";
 
 /// A row ended by its `state`.
 const ENDED: [&str; 4] = ["closed", "done", "archived", "abandoned"];
@@ -92,16 +92,21 @@ impl Late {
     }
 }
 
+/// Whether `row` carries the owner's ask, by the label `Knobs::label` names; a blank label marks none.
+pub fn is_owner_ask(row: &Map<String, Value>, label: &str) -> bool {
+    !label.is_empty() && row.get("labels").and_then(Value::as_array).is_some_and(|ls| ls.iter().filter_map(Value::as_str).any(|l| l == label))
+}
+
 /// Each open owner-ask row that waits on the owner and is late by the grace at `now`, by id.
 pub fn late_waiting(rows: &BTreeMap<String, Arc<Map<String, Value>>>, k: &Knobs, now: f64) -> Vec<Late> {
     let mut out = Vec::new();
     for (id, row) in rows {
         let text = |f: &str| row.get(f).and_then(Value::as_str).map(str::trim).unwrap_or("");
-        if k.label.is_empty() || ENDED.contains(&text("state")) || ENDED.contains(&text("status")) { continue; }
-        let labelled = row.get("labels").and_then(Value::as_array).is_some_and(|ls| ls.iter().filter_map(Value::as_str).any(|l| l == k.label));
+        if ENDED.contains(&text("state")) || ENDED.contains(&text("status")) { continue; }
         let Some(due) = row.get("due").and_then(Value::as_f64).filter(|d| d.is_finite() && *d > 0.0) else { continue };
-        if !labelled || now - due < k.grace_s { continue; }
-        if !fleetd_infra::owner_wait::waits_on_owner(&Value::Object((**row).clone()), &k.owner, &k.phrases) { continue; }
+        let val = Value::Object((**row).clone());
+        if (!is_owner_ask(row, &k.label) && !fleetd_infra::owner_wait::marked_waits_on_owner(&val)) || now - due < k.grace_s { continue; }
+        if !fleetd_infra::owner_wait::waits_on_owner(&val, &k.owner, &k.phrases) { continue; }
         out.push(Late { id: id.clone(), project: text("project").to_owned(), title: text("title").to_owned(), due });
     }
     out

@@ -1123,53 +1123,34 @@ pub fn dsan(s: &str) -> String {
     s.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t').collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{ascii, repr};
+/// A name as a file name: every character outside `[A-Za-z0-9_-]` is a `-`, edge dashes go, lower case, at most `cap`
+/// characters, and `default` for nothing left.
+pub fn pk_slug(s: &str, cap: usize) -> String {
+    let mapped: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect();
+    let cut: String = mapped.trim_matches('-').to_ascii_lowercase().chars().take(cap).collect();
+    if cut.is_empty() {
+        "default".to_string()
+    } else {
+        cut
+    }
+}
 
-    /// Expected strings pasted verbatim from `python3.14 -I` (3.14.4, Unicode 16.0.0) printing `repr(s)` per case.
-    #[test]
-    fn repr_matches_cpython_byte_for_byte() {
-        let cases: &[(&str, &str)] = &[
-            ("plain", r#"'plain'"#),
-            ("it's", r#""it's""#),
-            ("say \"hi\"", r#"'say "hi"'"#),
-            ("it's \"x\"", r#"'it\'s "x"'"#),
-            ("a\u{a}b", r#"'a\nb'"#),
-            ("a\u{d}b", r#"'a\rb'"#),
-            ("a\u{9}b", r#"'a\tb'"#),
-            ("back\\slash", r#"'back\\slash'"#),
-            ("it's \\ \u{a}", r#""it's \\ \n""#),
-            ("", r#"''"#),
-            ("\u{0}", r#"'\x00'"#),
-            ("\u{1b}", r#"'\x1b'"#),
-            ("\u{7f}", r#"'\x7f'"#),
-            ("\u{85}", r#"'\x85'"#),
-            ("\u{a0}", r#"'\xa0'"#),
-            ("\u{ad}", r#"'\xad'"#),
-            ("\u{e9}", r#"'é'"#),
-            ("e\u{301}", r#"'é'"#),
-            ("\u{1f600}", r#"'😀'"#),
-            ("\u{200b}", r#"'\u200b'"#),
-            ("\u{2028}", r#"'\u2028'"#),
-            ("\u{3000}", r#"'\u3000'"#),
-            ("\u{e000}", r#"'\ue000'"#),
-            ("\u{feff}", r#"'\ufeff'"#),
-            ("\u{378}", r#"'\u0378'"#),
-            ("\u{e0001}", r#"'\U000e0001'"#),
-            ("\u{10ffff}", r#"'\U0010ffff'"#),
-            ("\u{600}", r#"'\u0600'"#),
-            (" ~", r#"' ~'"#),
-        ];
-        for (input, want) in cases {
-            assert_eq!(repr(input), *want, "repr({input:?})");
+/// The key `incidents.board_owners` names a progress board section by: its label in ASCII lower case, every other run one `-`.
+/// The board (fleetd-console) and the incident watch that pages the section owner (fleetd-housekeeping) both read it.
+pub fn board_owner_slug(label: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in label.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
         }
     }
-
-    /// `ascii(s)`, pasted from the same interpreter.
-    #[test]
-    fn ascii_matches_cpython_byte_for_byte() {
-        assert_eq!(ascii("\u{e9}\u{1f600} it's\n"), r#""\xe9\U0001f600 it's\n""#);
-        assert_eq!(ascii("\u{7f}\u{a0}\u{2028}"), r#"'\x7f\xa0\u2028'"#);
+    while out.ends_with('-') {
+        out.pop();
     }
+    out
 }

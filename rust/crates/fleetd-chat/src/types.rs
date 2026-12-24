@@ -21,13 +21,6 @@ pub enum SigVerdict {
     #[serde(rename = "BAD-SIG")] BadSig,
 }
 
-impl SigVerdict {
-    /// Human-readable display badge so callers never silently accept a tampered row.
-    pub(crate) fn badge(self) -> &'static str {
-        match self { Self::Verified => "[VERIFIED]", Self::Unsigned => "[UNSIGNED]", Self::BadSig => "[BAD-SIG]" }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Redaction {
     pub by: String, pub at: String, pub because: String,
@@ -103,56 +96,6 @@ pub struct VerifySummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomSummary {
     pub room: String, pub is_dm: bool, pub rows: usize, pub last_ts: Option<String>, pub last_from: Option<String>,
-}
-
-/// Ack disposition for an addressed message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AckState { Done, Blocked }
-
-/// Checked evidence attached to a `done` ack on an `[ACT]` ask.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AckEvidence {
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub reply: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub sha: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub task: Option<String>,
-}
-
-impl AckEvidence {
-    pub fn is_empty(&self) -> bool { self.reply.is_none() && self.sha.is_none() && self.task.is_none() }
-}
-
-/// Persistent ack state record written to `state/ack/<slug>.jsonl`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AckRecord {
-    pub ts: String, pub seat: String, pub row: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub rows: Vec<String>,
-    pub state: AckState,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub session: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub note: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub evidence: Option<AckEvidence>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub break_glass: bool,
-    #[serde(default, flatten)] pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-impl AckRecord {
-    pub(crate) fn all_rows(&self) -> Vec<&str> {
-        if self.rows.is_empty() { vec![self.row.as_str()] } else { self.rows.iter().map(String::as_str).collect() }
-    }
-}
-
-/// Classification of a pending obligation item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING-KEBAB-CASE")]
-pub enum PendingKind { Owed, DoneUnchecked, Blocked }
-
-/// One owed obligation in `pending`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingItem {
-    pub room: String, pub row_id: String, pub ts: String, pub from: String, pub addressee: String,
-    pub is_act: bool, pub kind: PendingKind, pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub evidence: Option<AckEvidence>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub note: Option<String>,
 }
 
 /// Seat roster membership entry.

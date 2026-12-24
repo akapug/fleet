@@ -253,6 +253,48 @@ fn read(verbs: &dyn Verbs, census: &Census, seat: &str, tail: u64) -> SeatRow {
     SeatRow { row }
 }
 
+/// What a seat's transcript tail says of whether it still answers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Answering {
+    /// Trailing prompt deliveries whose turn ended in an API error or in no reply at all.
+    pub failed_deliveries: usize,
+    pub context_pct: Option<f64>,
+    /// Why the context, or the whole tail, did not read.
+    pub unread: Option<String>,
+}
+
+pub(crate) fn answering(verbs: &dyn Verbs, census: &Census, seat: &str, tail: u64) -> Answering {
+    let row = read(verbs, census, seat, tail).row;
+    let words = |key: &str| row.get(key).and_then(PyJson::as_str);
+    let lines = words("transcript").and_then(|path| crate::gather::tail_lines(Path::new(path), tail)).unwrap_or_default();
+    Answering {
+        failed_deliveries: failed_deliveries(&lines),
+        context_pct: match row.get("pct") { Some(PyJson::Float(pct)) => Some(*pct), _ => None },
+        unread: words("why").map(str::to_owned),
+    }
+}
+
+/// The trailing prompts that failed. A prompt is a main-chain `user` record a person or a hook typed (text, not a tool's result,
+/// not meta, not a compaction summary); it failed when its last reply before the next prompt is an API error, or it has none.
+fn failed_deliveries(lines: &[String]) -> usize {
+    // The failed run before the open prompt, and whether the open prompt stands failed; None before the first prompt.
+    let (mut run, mut open) = (0, None);
+    let settle = |run: usize, open: Option<bool>| match open { Some(true) => run + 1, Some(false) => 0, None => run };
+    for record in lines.iter().filter_map(|line| serde_json::from_str::<Value>(line).ok()) {
+        let flag = |key: &str| crate::pytext::py_truthy(record.get(key));
+        match record.get("type").and_then(Value::as_str) {
+            _ if flag("isSidechain") => {}
+            Some("assistant") if open.is_some() => open = Some(flag("isApiErrorMessage")),
+            Some("user") if !flag("isMeta") && !flag("isCompactSummary")
+                && !crate::fold::text_of(record.pointer("/message/content").unwrap_or(&Value::Null)).trim().is_empty() => {
+                (run, open) = (settle(run, open), Some(true));
+            }
+            _ => {}
+        }
+    }
+    settle(run, open)
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The live process's resolved window (autocompact.py `_child_window_env`, `_settings_window_env`, `window`)
 // ---------------------------------------------------------------------------------------------------------------------

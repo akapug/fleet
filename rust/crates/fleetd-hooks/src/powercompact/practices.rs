@@ -152,6 +152,15 @@ fn first_turn_path(state_root: &Path, session: &str) -> Option<PathBuf> {
 /// The bound on a staged first-turn message read back: both budgets' ceilings and their cut lines.
 const FIRST_TURN_MAX_BYTES: u64 = 16 * 1024;
 
+/// Between the parts of a staged message: each prompt answer takes one, so none passes the 10,000 characters at which Claude
+/// Code files an answer away.
+const PART: char = '\u{c}';
+
+/// The staged message of `first` and then `page`, each its own prompt answer's; an empty one takes no turn.
+pub(crate) fn in_turns(first: &str, page: &str) -> String {
+    [first, page].into_iter().filter(|p| !p.trim().is_empty()).collect::<Vec<_>>().join(&PART.to_string())
+}
+
 /// Stage (or, for "", clear) the session's first-turn message: the start's settle, once its answer has left.
 pub(crate) fn stage_first_turn(state_root: &Path, session: &str, text: &str, generation: u64) {
     let Some(path) = first_turn_path(state_root, session) else { return };
@@ -176,17 +185,23 @@ pub(crate) fn pending_first_turn(state_root: &Path, session: &str) -> Option<(St
     // fail-open-allow: no staged message, or one this read cannot take whole, adds nothing to the prompt's answer.
     let (bytes, cut) = fleetd_infra::fs::read_no_follow(&path, FIRST_TURN_MAX_BYTES, false).ok()?;
     let text = String::from_utf8(bytes).ok().filter(|t| !cut && !t.trim().is_empty())?;
+    let text = text.split(PART).next().unwrap_or_default().to_owned();
     Some((fleetd_infra::crypto::sha256_hex(text.as_bytes()), text))
 }
 
-/// The first-turn message reached the seat: removed, unless a newer start staged another since (its digest differs).
+/// The first-turn message reached the seat: its next part takes its place, or it is removed, unless a newer start staged another since (its digest differs).
 pub(crate) fn first_turn_delivered(state_root: &Path, session: &str, digest: &str) {
     let Some(path) = first_turn_path(state_root, session) else { return };
     super::fallback::with_first_turn_lock(&path, None, || {
-        if pending_first_turn(state_root, session).is_some_and(|(d, _)| d == digest) {
-            fs::remove_file(&path)?;
+        if pending_first_turn(state_root, session).is_none_or(|(d, _)| d != digest) {
+            return Ok(());
         }
-        Ok(())
+        let (bytes, _) = fleetd_infra::fs::read_no_follow(&path, FIRST_TURN_MAX_BYTES, false)?;
+        match String::from_utf8_lossy(&bytes).split_once(PART) {
+            Some((_, next)) => fleetd_infra::fs::replace_atomic(&path, next.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
+                .map_err(std::io::Error::other),
+            None => fs::remove_file(&path),
+        }
     });
 }
 

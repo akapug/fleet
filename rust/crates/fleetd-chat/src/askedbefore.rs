@@ -1,0 +1,727 @@
+//! The record is the one `ownerproof` proves a quote against, held once ([`crate::ackop_cache::owner_prompts`]). A prompt counts only when
+//! the record says he alone typed it, it is not private, not withdrawn, and does not read as an agent's text put into a pane
+//! ([`his_own`]). What he pasted or quoted helps to FIND a prompt, since he often answers under a quote of the question, and is never
+//! shown as his.
+//!
+//! His yes covers a KIND of question more often than its words, so `asked_before.kinds` points from a kind to the record he spoke on
+//! it in ([`pointers`]). A pointer grants nothing: what he granted is `compaction.standing_grant_records`, read by the same reader.
+//!
+//! His words are shown. Nothing here says that they are a yes. A lookup that fails or runs late lets the row go with no note;
+//! `fleet asks add` says "not checked" and takes the card.
+
+use crate::ackop_cache::{owner_prompts, withdrawn, OwnerPrompt, OwnerPrompts};
+use crate::ownerproof::{clean, holds_word, minute, names_him, owner_label, setting, AROUND, ID_SHOWN};
+use crate::render::launder;
+use crate::settings::Settings;
+use fleetd_infra::heap::Reading;
+use fleetd_infra::ownerwords::{excerpt, fold, lower_in_place, strip_pasted_with, STOP};
+use fleetd_infra::regex::{python, Regex};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::Duration;
+
+/// Words any two of his prompts share, so a question is not matched on them (compared by [`stem`]).
+const COMMON: &str = "\
+    one two three four five six seven eight nine ten first second last next new old good bad right wrong same \
+    different thing things something anything nothing everything everyone someone anyone nobody person people \
+    people's man day days week month year hour hours minute minutes time times today tonight tomorrow yesterday \
+    morning evening night noon late early soon ago once again still already yet ever never always often usually \
+    really actually maybe perhaps please thank thanks sorry sure say says said saying tell told telling ask asked \
+    asking asks answer answered answers question questions know knows known think thinks thought see sees seen saw \
+    look looks looking find finds found take takes taken took give gives given gave put puts keep keeps kept go goes \
+    gone going went come comes came coming want wants wanted need needs needed use uses used using work works worked \
+    working do doing done run runs ran running start starts started starting stop stops stopped show shows shown try \
+    tries tried help helps call calls called send sent sends turn turned stand stands stood stay stays leave leaves \
+    left hold holds held wait waits waiting move moves moved bring brings brought happen happens happened become self \
+    himself itself yourself themselves whoever whether while until since after before during between against without \
+    within through back away down up around near above below much many less least enough every another whole part \
+    parts half full empty big small large little long short high low free open closed close ready live clean true \
+    false yes no not note line lines word words row rows page list step steps way ways place side end ends point case \
+    kind kinds sort reason reasons fact facts number numbers name names named idea plan message messages chat reply \
+    lead agent agents claude fleet owner seat seats task lane decide decided decision decisions mission control \
+    standing act fyi yield status urgent hurry card cards contact proposed instead exactly because though however \
+    therefore also like just only even quite rather either neither other others";
+/// Words of a ruling: a prompt that holds one answers a question more often than one that does not.
+const RULING: &[&str] = &[
+    "yes", "no", "always", "never", "stop", "dont", "don't", "should", "shouldn't", "feel free", "authorized", "go ahead", "approve",
+    "approved", "approves", "you can", "do it", "canonically", "i want", "we want", "love to", "pls", "please", "why does", "why do",
+    "why is", "why would",
+];
+/// A model's name inside a seat's name: a prompt that opens with such a name was sent by that seat.
+const MODELS: &[&str] = &["claude", "codex", "grok", "neon", "glm", "qwen", "expert", "flash", "next", "ai", "fable"];
+/// What a terminal draws and nobody types: a prompt that holds one is a pane copied whole.
+const DRAWN: &[char] = &['\u{25cf}', '\u{23bf}', '\u{276f}', '\u{2500}', '\u{2502}', '\u{253c}', '\u{2237}', '\u{23f5}', '\u{256d}', '\u{256e}', '\u{256f}', '\u{2570}'];
+/// A quoted span of this many words or more is somebody's text; a shorter one is a term he names.
+const QUOTED_WORDS: usize = 4;
+/// Fewer words of his own than this say nothing on their own.
+const LEAST_WORDS: usize = 3;
+/// A prompt that shares one word with the question is not about it.
+const LEAST_SHARED: usize = 2;
+/// How the score weighs a word (BM25's k and b), the most one rare word counts, and what a question's own sentence,
+/// a ruling word and age add or take.
+const K: f64 = 1.0;
+const B: f64 = 0.45;
+const RARE_MOST: f64 = 5.5;
+const ASKING: f64 = 1.6;
+const RULED: f64 = 1.35;
+const AGED_SHARE: f64 = 0.4;
+const AGED_DAYS: f64 = 60.0;
+/// Lookups running at once: past it one more is not started, so a disk that hangs holds a few threads and no more.
+const RUNNING_MOST: usize = 4;
+/// The shared words a hit names.
+const SHARED_SHOWN: usize = 5;
+/// How much of the sentence that hands over the question a note repeats.
+const SENTENCE_CHARS: usize = 160;
+
+static INDEX: Mutex<Option<Index>> = Mutex::new(None);
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn census() -> Vec<Reading> {
+    vec![Reading::new("chat.askedbefore.index", "askedbefore.rs:INDEX", "one record's index").bound(1).read(&INDEX, |r, held| {
+        r.entries(held.iter().count()).bytes(held.as_ref().map_or(0, Index::bytes))
+    })]
+}
+
+/// Who asks: the settings' root, the root of the seat register, and the seat (its family decides whether it is shown his words).
+#[derive(Clone)]
+pub struct Asker {
+    pub global: PathBuf,
+    pub seats: PathBuf,
+    pub seat: Option<String>,
+}
+
+pub enum Found {
+    /// The lines that show his earlier words, and the ids of their records. A pointer: no door holds a question on it.
+    Said { lines: String, ids: Vec<String> },
+    Nothing,
+    /// His record is not there: he has said nothing yet, and a door says no word of it.
+    NoRecord,
+    NotChecked(String),
+}
+
+fn words(settings: &Settings, key: &str) -> Vec<String> {
+    setting(settings, key).as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+/// Whether the two doors look at all (`asked_before.enabled`).
+pub fn enabled(global: &Path) -> bool {
+    setting(&Settings::new(global), "asked_before.enabled").as_bool() == Some(true)
+}
+
+/// The rule a note names after his words: what a seat decides itself, and what stays his.
+pub fn rule(global: &Path) -> String {
+    let settings = Settings::new(global);
+    format!(
+        "Read what he said, then decide by the standing rules ({}); if that settles it, name the record and do not ask him again. \
+         Money, buying, logins, passwords, public pushes and posts, deleting what cannot come back and his own \
+         ~/.claude/settings.json are still {}'s to answer.",
+        setting(&settings, "asked_before.rule").as_str().unwrap_or(""), owner_label(&settings)
+    )
+}
+
+/// The note for a seat about to send `text` by the shell act `act`, with a key that is the question's own: None when it hands
+/// the owner no question, or the lookup has no answer in its time: a note that only says so teaches the writer nothing.
+pub fn note(asker: &Asker, act: &str, text: &str, most: Option<Duration>) -> Option<(String, String)> {
+    let settings = Settings::new(&asker.global);
+    if !enabled(&asker.global) || !words(&settings, "asked_before.shell_acts").iter().any(|a| holds_word(act, a)) {
+        return None;
+    }
+    let owners = crate::postop::owner_names(&settings);
+    let sentence = fleetd_infra::owner_wait::hands_a_question(text, &owners, &words(&settings, "asked_before.question_patterns"))?;
+    let said = match look_for(asker, text, most, true) {
+        Found::Said { lines, .. } => lines,
+        Found::Nothing => "  No earlier words of his found on it.".to_string(),
+        Found::NoRecord | Found::NotChecked(_) => return None,
+    };
+    Some(told(asker, &settings, "this hands", &sentence, &said))
+}
+
+/// The note on `sentence` with the key that is the question's own.
+fn told(asker: &Asker, settings: &Settings, what: &str, sentence: &str, said: &str) -> (String, String) {
+    let head = format!("[fleet asked-before] {what} {} a question: \"{}\"", owner_label(settings), launder(&excerpt(sentence, 0, SENTENCE_CHARS)));
+    let key = fleetd_infra::crypto::sha256_hex(sentence.to_lowercase().as_bytes())[..16].to_string();
+    (key, format!("{head}\n{said}\n  {}", rule(&asker.global)))
+}
+
+/// The questions a text of one turn is read for, at the most.
+const TURN_QUESTIONS: usize = 3;
+/// A line of fewer words than this is looked up with the line before it.
+const SAYS_WHAT: usize = 8;
+
+/// The notes for a seat whose turn ended on `text`, the words the owner reads in its pane: one for each question put to him there
+/// that his record holds earlier words near. A line is read by `asked_before.pane_patterns`, where "you" is him, and by
+/// `asked_before.question_patterns` when it asks (a line that only says what waits on him is a status).
+pub fn turn_notes(asker: &Asker, text: &str) -> Vec<(String, String)> {
+    let settings = Settings::new(&asker.global);
+    let (pane, named) = (words(&settings, "asked_before.pane_patterns"), words(&settings, "asked_before.question_patterns"));
+    if !enabled(&asker.global) || pane.is_empty() || !text.contains('?') {
+        return Vec::new();
+    }
+    let owners = crate::postop::owner_names(&settings);
+    let mut fenced = false;
+    let (mut asked, mut before): (Vec<(String, String)>, &str) = (Vec::new(), "");
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        // "OK to do that?" says nothing of what: the line before it does.
+        let about = if line.split_whitespace().count() < SAYS_WHAT { format!("{before} {line}") } else { line.to_string() };
+        before = line;
+        if line.starts_with("```") {
+            fenced = !fenced;
+        }
+        if fenced || line.starts_with('>') || !line.contains('?') {
+            continue;
+        }
+        let question = fleetd_infra::owner_wait::question_in(line, &owners, &pane)
+            .or_else(|| fleetd_infra::owner_wait::hands_a_question(line, &owners, &named).filter(|s| s.contains('?')));
+        asked.extend(question.filter(|q| !asked.iter().any(|(a, _)| a == q)).map(|q| (q, about)));
+    }
+    asked.truncate(TURN_QUESTIONS);
+    let notes = asked.iter().filter_map(|(sentence, about)| match look_for(asker, about, None, true) {
+        Found::Said { lines, .. } => {
+            let said = format!("{lines}\n  If one of these answers it: decide and say so, or take the question back in your next text. If he has answered since, go by that.");
+            Some(told(asker, &settings, "your last text puts to", sentence, &said))
+        }
+        Found::Nothing | Found::NoRecord | Found::NotChecked(_) => None,
+    });
+    notes.collect()
+}
+
+/// His earlier words nearest to `text`. It answers within `asked_before.limit_ms` (or `most`, when that is less), whatever the disk
+/// does: the read runs on a thread of its own, and one that comes late still leaves the index ready for the next.
+pub fn look(asker: &Asker, text: &str, most: Option<Duration>) -> Found {
+    look_for(asker, text, most, false)
+}
+
+/// Reads his record and builds its index on a thread of its own, so the first question after a start is answered in its time.
+pub fn warm(global: PathBuf) {
+    let run = move || {
+        let settings = Settings::new(&global);
+        let Some(now) = fleetd_infra::time::UtcTimestamp::now().map(|t| t.unix_parts().0) else { return };
+        let _ = fleetd_infra::dutyio::fold("asked-before-warm", || search(&Asker { seats: global.clone(), global, seat: None }, &settings, "", now, true));
+    };
+    let _ = std::thread::Builder::new().name("asked-before-warm".into()).spawn(run);
+}
+
+/// [`look`], and with `general` the kinds that are for every question no other kind is for.
+fn look_for(asker: &Asker, text: &str, most: Option<Duration>, general: bool) -> Found {
+    let settings = Settings::new(&asker.global);
+    let limit = Duration::from_millis(setting(&settings, "asked_before.limit_ms").as_u64().unwrap_or(0));
+    let limit = most.map_or(limit, |m| m.min(limit));
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let slot = Slot;
+    if RUNNING.fetch_add(1, Ordering::SeqCst) >= RUNNING_MOST {
+        return Found::NotChecked(format!("{RUNNING_MOST} lookups already run"));
+    }
+    let (tx, rx) = mpsc::channel();
+    let (asker, text) = (asker.clone(), text.to_string());
+    let Some(now) = fleetd_infra::time::UtcTimestamp::now().map(|t| t.unix_parts().0) else {
+        return Found::NotChecked("the clock does not read".into());
+    };
+    let run = move || {
+        let _slot = slot;
+        let _ = tx.send(fleetd_infra::dutyio::fold("asked-before", || search(&asker, &settings, &text, now, general)));
+    };
+    if let Err(e) = std::thread::Builder::new().name("asked-before".into()).spawn(run) {
+        return Found::NotChecked(format!("no thread: {e}"));
+    }
+    match rx.recv_timeout(limit) {
+        Ok(Ok(found)) => found,
+        Ok(Err(why)) => Found::NotChecked(why),
+        Err(mpsc::RecvTimeoutError::Timeout) => Found::NotChecked(format!("no answer within {} ms", limit.as_millis())),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Found::NotChecked("the lookup ended without an answer".into()),
+    }
+}
+
+/// What `asked_before.kinds` says of `text`: for each kind it is of, that he spoke on it, when, and
+/// where to read it. None of his words is repeated: one message answers several kinds, and is read whole or not at all. An
+/// entry is "record id | which part | kind | what it does not cover | pattern"; one with no pattern is for a question of no other
+/// kind, asked with `general`. An id that does not prove to be a message he typed himself (withdrawn, changed, another's) gives nothing.
+fn pointers(asker: &Asker, settings: &Settings, text: &str, general: bool, show: usize) -> (Vec<String>, Vec<String>) {
+    let flat = fold(text);
+    let entries: Vec<[String; 5]> = words(settings, "asked_before.kinds").iter()
+        .filter_map(|e| e.splitn(5, '|').map(|p| p.trim().to_string()).collect::<Vec<_>>().try_into().ok()).collect();
+    let of = |e: &&[String; 5]| !e[4].is_empty() && python(&format!("(?i){}", e[4])).is_ok_and(|rx| rx.is_match(&flat));
+    let mut mine: Vec<&[String; 5]> = entries.iter().filter(of).take(show).collect();
+    if mine.is_empty() && general {
+        mine = entries.iter().filter(|e| e[4].is_empty()).collect();
+    }
+    let file = setting(settings, fleetd_infra::ownerwords::RECORD_KEY);
+    let at = std::collections::BTreeMap::from([(fleetd_infra::ownerwords::RECORD_KEY.to_string(), file)]);
+    let whose = Whose::said_by(settings);
+    let (mut lines, mut ids) = (Vec::new(), Vec::<String>::new());
+    for [id, part, kind, not, _] in mine {
+        let Ok(Value::Object(row)) = fleetd_store::grants::standing_row(&asker.global, &at, id) else { continue };
+        let said = row.get("text").and_then(Value::as_str).unwrap_or("");
+        if fleetd_infra::ownerwords::private(&row) || whose.doubt(&speakers(&row), his_own(said).as_deref()).is_some() {
+            continue;
+        }
+        let when = fleetd_store::grants::pacific(row.get("at").and_then(Value::as_str).unwrap_or(""));
+        let short: String = id.chars().take(ID_SHOWN).collect();
+        lines.push(launder(&format!(
+            "  {} spoke on this kind of question before: {kind}. {when}, record {short}, {part}. What this list does not count under it (fleet's limit, not his words): {not}.",
+            owner_label(settings)
+        )));
+        if !ids.contains(id) {
+            ids.push(id.clone());
+            let place = row.get("place").and_then(|p| p.get("record")).and_then(Value::as_str).unwrap_or(id);
+            if let Some(session) = row.get("session").and_then(Value::as_str) {
+                lines.push(launder(&format!("  Read it whole: cv show {session} --around {place} --context {AROUND}")));
+            }
+        }
+    }
+    (lines, ids)
+}
+
+fn search(asker: &Asker, settings: &Settings, text: &str, now: i64, general: bool) -> Result<Found, String> {
+    let file = setting(settings, fleetd_infra::ownerwords::RECORD_KEY);
+    let record = fleetd_infra::ownerwords::record_path(&asker.global, file.as_str(), None);
+    // Only a record known to be absent: one that cannot be looked at is read below, and says why it did not.
+    if matches!(record.try_exists(), Ok(false)) {
+        return Ok(Found::NoRecord);
+    }
+    let gone = withdrawn(&record)?;
+    let prompts = owner_prompts(&record)?;
+    let show = setting(settings, "asked_before.shown").as_u64().unwrap_or(0) as usize;
+    let (spoke, named) = pointers(asker, settings, text, false, show);
+    if !spoke.is_empty() {
+        return Ok(Found::Said { lines: spoke.join("\n"), ids: named });
+    }
+    let (spoke, named) = if general { pointers(asker, settings, text, true, show) } else { Default::default() };
+    let hits = {
+        let mut held = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+        let index = Index::caught_up(&mut held, &record, &prompts, Whose::said_by(settings));
+        index.nearest(text, now, show, &prompts, &gone)
+    };
+    if hits.is_empty() {
+        return Ok(if spoke.is_empty() { Found::Nothing } else { Found::Said { lines: spoke.join("\n"), ids: named } });
+    }
+    let withheld = withheld(asker, settings);
+    let width = setting(settings, "quote_check.context_chars").as_u64().unwrap_or(0) as usize;
+    let mut lines = vec![match &withheld {
+        None => "  What he said before that comes nearest. It is shown, never a yes: his words cover what he was answering, nothing more.".to_string(),
+        Some(why) => format!("  He said something near it before; his words are not shown here ({why}). Ask your lead to read these records."),
+    }];
+    for hit in &hits {
+        let row = &prompts.at(hit.place).row;
+        let short: String = row.id.chars().take(ID_SHOWN).collect();
+        let shared: Vec<&str> = hit.shared.iter().take(SHARED_SHOWN).map(|(word, _)| word.as_str()).collect();
+        let mut line = format!("  {}, record {short} (shares: {})", minute(&row.at), shared.join(", "));
+        if withheld.is_none() {
+            let own = his_own(&row.text).unwrap_or_default();
+            if clean(&row.text, settings) {
+                line.push_str(&format!(": \"{}\"", excerpt(&own, hit.around(&own, width), width)));
+            } else {
+                line.push_str(": it also holds what looks like a secret, so it is not shown");
+            }
+            if let Some(session) = &row.session {
+                line.push_str(&format!("; what he was answering: cv show {session} --around {} --context {AROUND}", row.place));
+            }
+        }
+        lines.push(launder(&line));
+    }
+    lines.extend(spoke);
+    let ids = hits.iter().map(|h| prompts.at(h.place).row.id.clone()).chain(named).collect();
+    Ok(Found::Said { lines: lines.join("\n"), ids })
+}
+
+/// Why the asker is given dates and ids alone: its family is one the owner keeps his household's words from, or is not known.
+fn withheld(asker: &Asker, settings: &Settings) -> Option<String> {
+    let kept = words(settings, "asked_before.ids_only_families");
+    if kept.is_empty() {
+        return None;
+    }
+    let record = asker.seat.as_deref().and_then(|seat| fleetd_seats::record::record_read(&asker.seats, seat).ok().flatten());
+    let Some(record) = record else { return Some("the asking seat has no readable record".into()) };
+    let key = fleetd_seats::record::NAME_FAMILIES_KEY;
+    let names = fleetd_seats::record::name_families_of(Some(&setting(settings, key)));
+    let word = fleetd_seats::record::family_word(&fleetd_seats::record::NameFacts::of_map(&record), &names);
+    let said = ["family", "model", "upstream_model"].iter().filter_map(|k| record.get(*k).and_then(Value::as_str)).map(str::to_lowercase);
+    match word {
+        Err(_) => Some("the asking seat's model family is not known".into()),
+        Ok(word) => said.chain([word]).any(|w| kept.iter().any(|k| w.contains(&k.to_lowercase()))).then(|| "this seat's model family is given dates and ids alone".into()),
+    }
+}
+
+/// Who typed a record row, as the record names them: one name, or one per tagged segment; none on a row older than the field. A row
+/// no trusted source gives to a person (`ownerwords::attributed`) names what it is from instead, whatever its field says.
+pub fn speakers(m: &serde_json::Map<String, Value>) -> Vec<String> {
+    if let Err(from) = fleetd_infra::ownerwords::attributed(m) {
+        return vec![from.to_owned()];
+    }
+    match m.get("speaker") {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() { Vec::new() } else { vec![t.to_owned()] }
+        }
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whose words a row of the owner's record holds. The one judge of it: what is shown as his before a question, and what the quote
+/// check calls his nearest record (fleetd-hooks facts/ownerwords.rs), both ask it.
+#[derive(Clone, PartialEq)]
+pub struct Whose {
+    owners: Vec<String>,
+    openers: Vec<String>,
+}
+
+impl Whose {
+    pub fn of(global: &Path) -> Self {
+        Self::said_by(&Settings::new(global))
+    }
+
+    fn said_by(settings: &Settings) -> Self {
+        Self { owners: crate::postop::owner_names(settings), openers: words(settings, "asked_before.agent_openers") }
+    }
+
+    /// Why a prompt with these `speakers` and these `own` words ([`his_own`]) is not proven to be his, or None when it is.
+    pub fn doubt(&self, speakers: &[String], own: Option<&str>) -> Option<String> {
+        if speakers.is_empty() {
+            Some("the record does not say who typed it".into())
+        } else if !names_him(speakers, &self.owners) {
+            Some(format!("typed by {}", speakers.join(", ")))
+        } else if own.is_none_or(|own| agent_wrote(own, &self.owners, &self.openers)) {
+            Some("it reads as an agent's text put into his pane".into())
+        } else {
+            None
+        }
+    }
+}
+
+/// His own words in a prompt: what he pasted, and every quoted span of [`QUOTED_WORDS`] words or more, leaves an ellipsis. A quote
+/// that never closes is not his from there on, and one that closes without an opening is not his up to there. None for a copied pane.
+pub fn his_own(text: &str) -> Option<String> {
+    if text.contains(DRAWN) {
+        return None;
+    }
+    let flat: Vec<char> = fold(&strip_pasted_with(text, " \u{2026} ")).chars().collect();
+    let (mut out, mut depth, mut start, mut i) = (String::new(), 0usize, 0usize, 0usize);
+    while i < flat.len() {
+        if flat[i] != '"' {
+            if depth == 0 {
+                out.push(flat[i]);
+            }
+            i += 1;
+            continue;
+        }
+        let from = i;
+        while flat.get(i) == Some(&'"') {
+            i += 1;
+        }
+        let before = from == 0 || " ([{-".contains(flat[from - 1]);
+        let after = flat.get(i).is_none_or(|c| " ,.;:!?)]}".contains(*c));
+        match (depth, before && !after, after && !before) {
+            (0, _, true) => out = " \u{2026} ".to_string(),
+            (0, ..) => (depth, start) = (1, i),
+            (_, true, _) => depth += 1,
+            _ => {
+                depth -= 1;
+                if depth == 0 {
+                    let span: String = flat[start..from].iter().collect();
+                    out.push_str(&if span.split_whitespace().count() >= QUOTED_WORDS { " \u{2026} ".to_string() } else { format!("\"{span}\"") });
+                }
+            }
+        }
+    }
+    if depth > 0 {
+        out.push_str(" \u{2026}");
+    }
+    Some(fold(&out))
+}
+
+/// Whether his "own" words read as an agent's text that was typed into a pane: they open as one (a seat's name, or one of
+/// `openers`), speak of him by name, or tell a seat which chat command to run.
+fn agent_wrote(own: &str, owners: &[String], openers: &[String]) -> bool {
+    let low = lower_in_place(own);
+    let opening = low.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let mut first = opening.split_whitespace();
+    let mut word = first.next().unwrap_or("");
+    let from = word == "from";
+    if from || word == "to" {
+        word = first.next().unwrap_or("");
+    }
+    if from && word.ends_with(':') {
+        return true;
+    }
+    if word == "the" {
+        word = first.next().unwrap_or("");
+    }
+    word.split('-').skip(1).any(|part| MODELS.iter().any(|m| part.starts_with(m)))
+        || openers.iter().any(|o| opening.starts_with(o.to_lowercase().as_str()))
+        || owners.iter().any(|name| holds_word(&low, name))
+        || ["fleet chat read", "fleet chat post", "fleet chat dm"].iter().any(|verb| holds_word(&low, verb))
+}
+
+/// A word without its ending, so "limits" and "limit" are one.
+fn stem(word: &str) -> &str {
+    let cut = if word.len() > 4 { ["'s", "ing", "ed", "es", "s"].iter().find_map(|end| word.strip_suffix(end)).unwrap_or(word) } else { word };
+    if cut.len() > 4 { cut.strip_suffix('e').unwrap_or(cut) } else { cut }
+}
+
+fn common() -> &'static HashSet<&'static str> {
+    static WORDS: OnceLock<HashSet<&str>> = OnceLock::new();
+    WORDS.get_or_init(|| COMMON.split_whitespace().map(stem).collect())
+}
+
+/// One term of a text: what it is matched by, and as it is written.
+struct Term {
+    key: String,
+    shown: String,
+}
+
+/// The terms of a folded text: its words by [`stem`], and each two neighbours joined ("break glass" is "breakglass"). Paths, ids,
+/// numbers, tags and seats' names name one moment, not a matter, and are left out.
+fn terms(flat: &str) -> (Vec<Term>, Vec<Term>) {
+    static TAG: OnceLock<Regex> = OnceLock::new();
+    let tag = TAG.get_or_init(|| python(r"\[[A-Za-z :]+\]").expect("a fixed pattern compiles"));
+    let low = tag.replace_all(flat, " ").to_lowercase();
+    let kept = |c: char| c.is_ascii_alphanumeric() || c == '%' || c == '\'';
+    let (mut single, mut raw) = (Vec::new(), Vec::new());
+    for token in low.split_whitespace() {
+        let token = token.split('@').next().unwrap_or("");
+        if token.trim_end_matches('/').contains('/') {
+            continue;
+        }
+        for name in token.split(|c: char| !kept(c) && c != '-') {
+            if name.split('-').skip(1).any(|p| ["claude", "expert", "codex", "next", "neon", "grok"].contains(&p)) {
+                continue;
+            }
+            for word in name.split('-').map(|w| w.trim_matches('\'')).filter(|w| !w.is_empty()) {
+                let digits = word.trim_start_matches(|c: char| c.is_ascii_digit());
+                let number = digits.len() < word.len() && matches!(digits, "" | "am" | "pm" | "z" | "%");
+                let id = word.len() >= 7 && word.bytes().all(|b| b.is_ascii_hexdigit()) && word.bytes().any(|b| b.is_ascii_digit());
+                if number || id {
+                    continue;
+                }
+                raw.extend(word.split('\'').filter(|w| !w.is_empty()).map(str::to_string));
+                if word.len() > 2 && !STOP.contains(&word) {
+                    single.push(Term { key: stem(word).to_string(), shown: word.to_string() });
+                }
+            }
+        }
+    }
+    let whole = |w: &String| w.len() > 2 && !STOP.contains(&w.as_str());
+    let joined = raw.windows(2).filter(|p| whole(&p[0]) && whole(&p[1])).map(|p| Term { key: p.concat(), shown: p.join(" ") }).collect();
+    (single, joined)
+}
+
+fn hash(kind: u8, key: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (kind, key).hash(&mut hasher);
+    hasher.finish()
+}
+
+const SINGLE: u8 = 0;
+const JOINED: u8 = 1;
+
+struct Doc {
+    place: usize,
+    at: i64,
+    terms: u32,
+    ruling: bool,
+}
+
+/// The prompts that are his own, by the terms they hold. It follows the record: what was appended is added.
+struct Index {
+    record: PathBuf,
+    /// How many prompts of the record it has read, and the last one's id: another there means the record was replaced.
+    read: usize,
+    last: String,
+    whose: Whose,
+    docs: Vec<Doc>,
+    /// By term, the places in `docs` that hold it and how often.
+    held: HashMap<u64, Vec<(u32, u32)>>,
+}
+
+struct Hit {
+    place: usize,
+    score: f64,
+    /// The terms it shares with the question, the heaviest first: as written there, and the weight.
+    shared: Vec<(String, f64)>,
+}
+
+impl Hit {
+    /// The place, in characters, his own words are shown around: where most of what is shared stands within `width`.
+    fn around(&self, own: &str, width: usize) -> usize {
+        let weigh: HashMap<&str, f64> = self.shared.iter().flat_map(|(word, w)| word.split(' ').map(move |p| (stem(p), *w))).collect();
+        let low = lower_in_place(own);
+        let (mut at, mut marks) = (0usize, Vec::new());
+        for word in low.split(' ') {
+            let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+            if let Some(w) = bare.split('-').find_map(|p| weigh.get(stem(p))) {
+                marks.push((at, *w));
+            }
+            at += word.chars().count() + 1;
+        }
+        let near = |mid: usize| marks.iter().filter(|(p, _)| p.abs_diff(mid) <= width / 2).map(|(_, w)| w).sum::<f64>();
+        marks.iter().map(|(p, _)| *p).fold((0, 0.0), |best, p| if near(p) > best.1 { (p, near(p)) } else { best }).0
+    }
+}
+
+impl Index {
+    fn bytes(&self) -> u64 {
+        let lists: usize = self.held.values().map(|v| std::mem::size_of::<(u64, Vec<(u32, u32)>)>() + v.capacity() * std::mem::size_of::<(u32, u32)>()).sum();
+        (lists + self.docs.capacity() * std::mem::size_of::<Doc>()) as u64
+    }
+
+    fn caught_up<'a>(slot: &'a mut Option<Index>, record: &Path, prompts: &OwnerPrompts, whose: Whose) -> &'a mut Index {
+        let stands = slot.as_ref().is_some_and(|i| {
+            i.record == record && i.whose == whose && i.read <= prompts.len() && (i.read == 0 || prompts.at(i.read - 1).row.id == i.last)
+        });
+        if !stands {
+            *slot = None;
+        }
+        let index = slot.get_or_insert_with(|| Index { record: record.to_path_buf(), read: 0, last: String::new(), whose, docs: Vec::new(), held: HashMap::new() });
+        while index.read < prompts.len() {
+            let prompt = prompts.at(index.read);
+            index.add(index.read, prompt);
+            index.last.clone_from(&prompt.row.id);
+            index.read += 1;
+        }
+        index
+    }
+
+    fn add(&mut self, place: usize, prompt: &OwnerPrompt) {
+        let Some(at) = prompt.at else { return };
+        if prompt.row.private {
+            return;
+        }
+        let own = his_own(&prompt.row.text);
+        if self.whose.doubt(&prompt.row.speakers, own.as_deref()).is_some() {
+            return;
+        }
+        let own = own.unwrap_or_default();
+        let written = own.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| w.len() >= 2).count();
+        if written < LEAST_WORDS {
+            return;
+        }
+        let low = lower_in_place(&own);
+        let (single, joined) = terms(&fold(&strip_pasted_with(&prompt.row.text, " ")));
+        let mut counts: HashMap<u64, u32> = HashMap::new();
+        for term in &single {
+            *counts.entry(hash(SINGLE, &term.key)).or_default() += 1;
+        }
+        for term in &joined {
+            counts.insert(hash(JOINED, &term.key), 1);
+        }
+        let n = self.docs.len() as u32;
+        self.docs.push(Doc { place, at, terms: single.len() as u32, ruling: RULING.iter().any(|w| holds_word(&low, w)) });
+        for (term, count) in counts {
+            self.held.entry(term).or_default().push((n, count));
+        }
+    }
+
+    fn holding(&self, kind: u8, key: &str) -> &[(u32, u32)] {
+        self.held.get(&hash(kind, key)).map_or(&[], Vec::as_slice)
+    }
+
+    /// The prompts typed by `now` that come nearest to `text`, best first, one of each wording.
+    fn nearest(&self, text: &str, now: i64, show: usize, prompts: &OwnerPrompts, gone: &dyn Fn(&str) -> bool) -> Vec<Hit> {
+        let before = |n: u32| self.docs[n as usize].at <= now;
+        let (count, sum) = self.docs.iter().filter(|d| d.at <= now).fold((0f64, 0f64), |(n, sum), d| (n + 1.0, sum + f64::from(d.terms)));
+        if count == 0.0 {
+            return Vec::new();
+        }
+        let mean = (sum / count).max(1.0);
+        let mut scores: HashMap<u32, (f64, Vec<(String, f64)>)> = HashMap::new();
+        for ((kind, key), (shown, times)) in question(text) {
+            let mut held: HashMap<u32, u32> = self.holding(SINGLE, &key).iter().copied().collect();
+            if kind == JOINED {
+                held.extend(self.holding(JOINED, &key).iter().copied());
+            }
+            held.retain(|n, _| before(*n));
+            if held.is_empty() {
+                continue;
+            }
+            let df = held.len() as f64;
+            let weight = times.sqrt() * (1.0 + (count - df + 0.5) / (df + 0.5)).ln().min(RARE_MOST);
+            for (n, times) in held {
+                let (doc, times) = (&self.docs[n as usize], f64::from(times));
+                let (score, shared) = scores.entry(n).or_default();
+                *score += weight * times * (K + 1.0) / (times + K * (1.0 - B + B * f64::from(doc.terms) / mean));
+                shared.push((shown.clone(), weight));
+            }
+        }
+        let mut hits: Vec<Hit> = scores.into_iter().filter(|(_, (_, shared))| shared.len() >= LEAST_SHARED).map(|(n, (score, mut shared))| {
+            let doc = &self.docs[n as usize];
+            let days = (now - doc.at) as f64 / 86_400.0;
+            shared.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let score = score * if doc.ruling { RULED } else { 1.0 } * (1.0 - AGED_SHARE + AGED_SHARE * (-days / AGED_DAYS).exp());
+            Hit { place: doc.place, score, shared }
+        }).collect();
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.place.cmp(&a.place)));
+        let mut worded: HashSet<&str> = HashSet::new();
+        hits.retain(|h| worded.len() < show && !gone(&prompts.at(h.place).row.id) && worded.insert(prompts.at(h.place).low.as_str()));
+        hits
+    }
+}
+
+/// A question's terms with how often it says each, its asking sentences counted more.
+fn question(text: &str) -> HashMap<(u8, String), (String, f64)> {
+    static RX: OnceLock<[Regex; 2]> = OnceLock::new();
+    let [stop, asks] = RX.get_or_init(|| [r"[.!?]\s", r"(?i)\?|\bquestion\b|'s (?:yes|word|call)\b|\bproposed\b|\bone yes\b"].map(|p| python(p).expect("a fixed pattern compiles")));
+    let flat = fold(text);
+    let mut out: HashMap<(u8, String), (String, f64)> = HashMap::new();
+    let ends = stop.find_iter(&flat).map(|m| m.end()).chain([flat.len()]);
+    let mut from = 0;
+    for end in ends {
+        let sentence = &flat[from..end];
+        from = end;
+        let counts = if asks.is_match(sentence) { ASKING } else { 1.0 };
+        let (single, joined) = terms(sentence);
+        let single = single.into_iter().filter(|t| !common().contains(t.key.as_str())).map(|t| (SINGLE, t));
+        for (kind, term) in single.chain(joined.into_iter().map(|t| (JOINED, t))) {
+            out.entry((kind, term.key)).or_insert_with(|| (term.shown, 0.0)).1 += counts;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // danger: stuck: a disk that hangs under the owner's record holds every chat row of every seat
+    #[test]
+    fn a_lookup_that_hangs_answers_not_checked_in_its_time() {
+        let dir = std::env::temp_dir().join(format!("fleet-asked-hang-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"chat.owner_names": ["Robin"], "asked_before.limit_ms": 100}"#).unwrap();
+        std::fs::write(dir.join(".state/owner-words.jsonl"), "{\"id\": \"a\", \"at\": \"2026-12-09T11:29:01Z\", \"speaker\": \"robin\", \"text\": \"never move the heater\"}\n").unwrap();
+        let asker = Asker { global: dir.clone(), seats: dir.clone(), seat: None };
+        // Every lookup needs the index, which stays taken until the callers have their answers.
+        let held = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = mpsc::channel();
+        let asks = std::thread::spawn(move || {
+            let _ = tx.send(note(&asker, "fleet chat post main", "question for Robin: move the heater?", None).map_or("the row goes with no note".into(), |(_, text)| text));
+            // Lookups that hang do not pile up: past a few, the next is not started.
+            for _ in 0..RUNNING_MOST {
+                if let Found::NotChecked(why) = look(&asker, "move the heater?", None) {
+                    let _ = tx.send(why);
+                }
+            }
+        });
+        let answers: Vec<String> = (0..=RUNNING_MOST).map(|_| rx.recv_timeout(Duration::from_secs(30)).expect("an answer while the lookup hangs")).collect();
+        drop(held);
+        asks.join().unwrap();
+        assert_eq!(answers[0], "the row goes with no note", "{answers:?}");
+        assert!(answers[1].contains("no answer within 100 ms"), "{answers:?}");
+        assert_eq!(answers.last().unwrap(), "4 lookups already run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

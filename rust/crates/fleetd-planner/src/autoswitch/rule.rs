@@ -39,6 +39,8 @@ pub struct Rule {
     pub pool_plan: String,
     pub fallback: Vec<String>,
     pub excluded: Vec<String>,
+    /// switchrule.last_resort_homes: accounts ranked after every other eligible one, taken only when none of those has room.
+    pub last_resort: Vec<String>,
     pub models: Vec<String>,
     pub proof_fresh_s: f64,
 }
@@ -56,6 +58,7 @@ impl Rule {
             blind: s.get("switchrule.blind_destination").as_bool() == Some(true),
             pool_plan: s.text("switchrule.pool_plan").to_lowercase(),
             fallback: s.words("switchrule.fallback_order"), excluded: s.words("switchrule.excluded_homes"),
+            last_resort: s.words("switchrule.last_resort_homes"),
             models: s.words("switchrule.proof_models").into_iter().map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect(),
             proof_fresh_s: n("switchrule.proof_fresh_s"),
         }
@@ -77,6 +80,33 @@ impl Rule {
     }
 
     pub fn excluded(&self, email: &str) -> bool { self.excluded.iter().any(|e| e == email) }
+
+    pub fn last_resort(&self, email: &str) -> bool { !email.is_empty() && self.last_resort.iter().any(|e| e.trim().eq_ignore_ascii_case(email)) }
+
+    /// Rows (indices) in pick order: the reset order, every switchrule.last_resort_homes account after all the others.
+    pub fn rank(&self, idx: &[usize], rows: &[Row], now: f64) -> Vec<usize> {
+        let (first, last): (Vec<usize>, Vec<usize>) = reset_order(idx, rows, now, &self.fallback).into_iter().partition(|&i| !self.last_resort(&rows[i].email));
+        first.into_iter().chain(last).collect()
+    }
+
+    /// Stamps each eligible last-resort row with what the pick did with it: passed over, or taken because no other account
+    /// had room. The words name no account: `why` is opaque evidence (the switch's candidate evidence and the pace record carry
+    /// it), so the address passed over for lives only in the switch's own lines and notice.
+    pub fn say_last_resort(&self, rows: &mut [Row], target: Option<usize>) {
+        let taken = target.is_some_and(|t| self.last_resort(&rows[t].email));
+        for (i, r) in rows.iter_mut().enumerate() {
+            if !r.ok || !self.last_resort(&r.email) { continue; }
+            let said = if Some(i) == target {
+                "taken as a last resort (switchrule.last_resort_homes): no other account has room".to_owned()
+            } else if taken {
+                "a last resort (switchrule.last_resort_homes), passed over for another last resort".to_owned()
+            } else {
+                "a last resort (switchrule.last_resort_homes), passed over: another account has room".to_owned()
+            };
+            let kept: Vec<&str> = r.why.as_deref().unwrap_or_default().split("; ").filter(|p| !p.is_empty() && !p.contains("last_resort_homes")).collect();
+            r.why = Some(kept.into_iter().chain([said.as_str()]).collect::<Vec<_>>().join("; "));
+        }
+    }
 
     pub fn verdict(&self, row: &Row, hard: bool) -> (bool, Option<String>) {
         let w = row.w.clone().unwrap_or_default();
@@ -171,7 +201,7 @@ pub fn choose(rule: &Rule, rows: &mut [Row], hard: bool, now: f64) -> Option<usi
         } else { why };
     }
     let ok: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].ok).collect();
-    let mut eligible = reset_order(&ok, rows, now, &rule.fallback);
+    let mut eligible = rule.rank(&ok, rows, now);
     let live: Vec<usize> = eligible.iter().copied().filter(|&i| {
         let r = &rows[i];
         r.basis.as_deref() == Some(MEASURED) || r.proven || r.proof.as_deref() == Some(PENDING)
@@ -186,22 +216,24 @@ pub fn choose(rule: &Rule, rows: &mut [Row], hard: bool, now: f64) -> Option<usi
     }
     if eligible.is_empty() && hard {
         let blind: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].unmeasured && rows[i].takeable != Some(false) && rule.verdict(&rows[i], true).0).collect();
-        if let Some(&i) = reset_order(&blind, rows, now, &rule.fallback).first() {
+        if let Some(&i) = rule.rank(&blind, rows, now).first() {
             let r = &mut rows[i];
             r.ok = true; r.w = Some(Reading::default());
             r.why = Some("picked UNMEASURED: the active account is at a hard wall, so any untried account beats staying".into());
             eligible = vec![i];
         }
     }
-    eligible.first().copied()
+    let target = eligible.first().copied();
+    rule.say_last_resort(rows, target);
+    target
 }
 
 /// Where an ending login goes: among the rows the pick left eligible, in pick order, the first whose own login outlasts
 /// `bar`, else the one whose login lasts longest.
-pub fn lasting(rows: &[Row], now: f64, bar: f64, order: &[String]) -> Option<usize> {
+pub fn lasting(rule: &Rule, rows: &[Row], now: f64, bar: f64) -> Option<usize> {
     let ok: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].ok).collect();
     let life = |i: usize| rows[i].switch_until.unwrap_or_default();
-    let ranked = reset_order(&ok, rows, now, order);
+    let ranked = rule.rank(&ok, rows, now);
     ranked.iter().copied().find(|&i| life(i) > bar).or_else(|| ranked.into_iter().reduce(|best, i| if life(i) > life(best) { i } else { best }))
 }
 
@@ -254,10 +286,7 @@ pub struct Observed {
     pub says: String,
 }
 
-pub fn measured_key(name: &str) -> String {
-    let canon = name.split('#').next().unwrap_or_default().trim().to_lowercase();
-    format!("m-{}", &fleetd_infra::crypto::sha256_hex(canon.as_bytes())[..16])
-}
+pub use fleetd_seats::rehome::measured_key;
 
 pub fn observed(words: &[String], email: &str, last_good: Option<f64>, recorded_reset: Option<f64>, now: f64) -> Option<Observed> {
     let key = measured_key(email);

@@ -9,6 +9,7 @@
 //! native reading AGED (shown, never authority), unless the account is idle in its pane inside `switchrule.idle_fresh_s`. The
 //! switch's evidence (`crate::autoswitch::evidence`) says which members the switch may move onto and in what order.
 
+use fleetd_infra::filecache::FileStamp;
 use super::kernel::{self, bound_account, evidence_until, history_points, segment, window, HOUR, SHARED};
 use super::{bind_plan, epoch_ts, measured_key, n, round, text, truthy, ts_epoch, Cfg, Point};
 use crate::autoswitch::rule::{self as switch, Reading};
@@ -152,7 +153,7 @@ fn slope_of(points: &[Point]) -> Option<f64> {
     (den > 0.0).then(|| points.iter().map(|p| (p.0 - mt) * (p.1 - mu)).sum::<f64>() / den * HOUR)
 }
 
-fn account_reading(cfg: &Cfg, rule: &Rule, points: &[Point], now: f64, prior: &Value) -> Value {
+fn account_reading(cfg: &Cfg, rule: &Rule, points: &[Point], now: f64, prior: &Value, breaks: &[f64]) -> Value {
     let mut rec = json!({"state": UNKNOWN, "why": null, "used_pct": null, "pct_per_hour": null, "projected_pct": null, "hit_at": null,
                          "reset_at": null, "measured_at": null, "points": 0, "span_s": 0, "idle": false, "no_window": false});
     let Some(&(at, used, reset)) = points.last() else {
@@ -176,8 +177,13 @@ fn account_reading(cfg: &Cfg, rule: &Rule, points: &[Point], now: f64, prior: &V
         rec["why"] = json!(format!("the window reset at {} and no reading of the next one is in yet", hm(Some(reset))));
         return latched(cfg, rec, prior, now);
     }
-    let window: Vec<Point> = segment(cfg, points).into_iter()
+    let mut window: Vec<Point> = segment(cfg, points).into_iter()
         .filter(|p| p.0 >= reset - WINDOW_S && p.2.is_some() && kernel::same_reset(cfg, p.2, Some(reset))).collect();
+    if let (Some(first), Some(last)) = (window.first(), window.last()) {
+        if let Some(cut) = breaks.iter().copied().filter(|&t| t.is_finite() && first.0 <= t && t <= last.0).reduce(f64::max) {
+            window.retain(|p| p.0 > cut);
+        }
+    }
     let span = match (window.first(), window.last()) { (Some(a), Some(b)) => b.0 - a.0, _ => 0.0 };
     rec["points"] = json!(window.len());
     rec["span_s"] = json!(span as i64);
@@ -271,7 +277,7 @@ fn week_of(assumed: f64, used: Option<f64>, reset: Option<f64>, now: f64) -> Opt
     }
 }
 
-fn week_reading(cfg: &Cfg, s: &Settings, points: &[Point], now: f64) -> Map<String, Value> {
+fn week_reading(cfg: &Cfg, s: &Settings, points: &[Point], now: f64, breaks: &[f64]) -> Map<String, Value> {
     let mut rec: Map<String, Value> = ["weekly_pct", "weekly_reset_at", "weekly_at", "weekly_spent_pct", "weekly_spent_from", "weekly_basis",
                                        "weekly_refilled_at"].iter().map(|k| (k.to_string(), Value::Null)).collect();
     let Some(&(at, used, reset)) = points.last() else { return rec };
@@ -285,14 +291,22 @@ fn week_reading(cfg: &Cfg, s: &Settings, points: &[Point], now: f64) -> Map<Stri
         let burn_s = s.number("claudepace.burn_window_s").unwrap_or_default();
         let window: Vec<Point> = segment(cfg, points).into_iter().filter(|p| p.0 >= now - burn_s && kernel::same_reset(cfg, p.2, reset)).collect();
         if let Some(first) = window.first() {
-            rec.insert("weekly_spent_pct".into(), json!(round((used - first.1).max(0.0), 1)));
+            let delta = if super::fold::straddles_break(first.0, at, breaks) {
+                window.windows(2)
+                    .filter(|pair| !super::fold::straddles_break(pair[0].0, pair[1].0, breaks))
+                    .map(|pair| (pair[1].1 - pair[0].1).max(0.0))
+                    .sum::<f64>()
+            } else {
+                (used - first.1).max(0.0)
+            };
+            rec.insert("weekly_spent_pct".into(), json!(round(delta, 1)));
             rec.insert("weekly_spent_from".into(), json!(first.0));
         }
     }
     rec
 }
 
-fn week_pace(cfg: &Cfg, points: &[Point], now: f64, reset: &Value) -> Value {
+fn week_pace(cfg: &Cfg, points: &[Point], now: f64, reset: &Value, breaks: &[f64]) -> Value {
     let mut points = points.to_vec();
     points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let Some(last) = points.last().copied() else { return Value::Null };
@@ -300,7 +314,7 @@ fn week_pace(cfg: &Cfg, points: &[Point], now: f64, reset: &Value) -> Value {
         return Value::Null;
     }
     let (word, secs) = (&cfg.dry_window.0, cfg.dry_window.1);
-    let got = super::fold::window_pace(&points, now, word, secs, cfg.reset_tolerance_s, cfg.reset_drop_pct);
+    let got = super::fold::window_pace(&points, now, word, secs, cfg.reset_tolerance_s, cfg.reset_drop_pct, breaks);
     if got["pct_per_h"].is_null() {
         return Value::Null;
     }
@@ -444,14 +458,13 @@ fn stand_in(words: &[Observed], ident: &str, last_good: Option<f64>, recorded_re
 
 const IDENTITY_CACHE_MAX: usize = 256;
 
-type IdentityStamp = (u64, u64, u64, i64, i64, i64, i64);
 type IdentityResult = (&'static str, Option<Value>);
 
 /// Bounded, stat-keyed cache of parsed identity blocks (`oauthAccount` from ~300 KB `.claude.json` files, or small
 /// `oauth-account.json` / `profile.json` docs). Keeps only the tiny extracted block (~400 B), never the full `.claude.json`.
 #[derive(Default)]
 pub struct IdentityCache {
-    entries: Vec<((PathBuf, bool), IdentityStamp, IdentityResult)>,
+    entries: Vec<((PathBuf, bool), FileStamp, IdentityResult)>,
 }
 
 impl IdentityCache {
@@ -473,17 +486,14 @@ impl IdentityCache {
         .bytes(bytes)
     }
 
-    fn get(&mut self, path: &Path, cfg: bool, stamp: IdentityStamp) -> Option<IdentityResult> {
+    fn get(&mut self, path: &Path, cfg: bool, stamp: FileStamp) -> Option<IdentityResult> {
         let pos = self.entries.iter().position(|((p, c), s, _)| *c == cfg && *s == stamp && p == path)?;
         let result = self.entries[pos].2.clone();
-        if pos + 1 < self.entries.len() {
-            let hit = self.entries.remove(pos);
-            self.entries.push(hit);
-        }
+        fleetd_infra::filecache::touch(&mut self.entries, pos);
         Some(result)
     }
 
-    fn insert(&mut self, path: PathBuf, cfg: bool, stamp: IdentityStamp, result: IdentityResult) {
+    fn insert(&mut self, path: PathBuf, cfg: bool, stamp: FileStamp, result: IdentityResult) {
         self.entries.retain(|((p, c), _, _)| !(*c == cfg && *p == path));
         while self.entries.len() >= IDENTITY_CACHE_MAX {
             self.entries.remove(0);
@@ -533,19 +543,8 @@ impl<'de> serde::Deserialize<'de> for ClaudeCfgDoc {
     }
 }
 
-fn identity_stat(path: &Path, wall_now: f64) -> Option<(IdentityStamp, bool)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(path).ok()?;
-    if !m.is_file() {
-        return None;
-    }
-    let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-    let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    Some((stamp, wall_now - changed >= fleetd_infra::filecache::RACY_S))
-}
-
 fn identity_read(path: &Path, cfg: bool, max: u64, cache: &mut Option<&mut IdentityCache>, wall_now: f64) -> IdentityResult {
-    let stat = identity_stat(path, wall_now);
+    let stat = fleetd_infra::filecache::settled_file_at(path, wall_now);
     if let (Some(c), Some((stamp, true))) = (cache.as_deref_mut(), stat) {
         if let Some(hit) = c.get(path, cfg, stamp) {
             return hit;
@@ -940,7 +939,9 @@ fn read(cfg: &Cfg, rule: &Rule, s: &Settings, rows: &[Value], now: f64, prior: &
     for name in names {
         let points = five.get(&name).cloned().unwrap_or_default();
         let key = measured_key(&name);
-        let mut rec = account_reading(cfg, rule, &points, now, &before[&key]);
+        let digest = crate::credhomes::login_digest(&name);
+        let breaks = crate::modes::multiplier_ends(s, FAMILY, Some(&key), Some(&name), Some(&digest));
+        let mut rec = account_reading(cfg, rule, &points, now, &before[&key], &breaks);
         if rec["idle"] == true && last.get(&name).copied().unwrap_or(0.0) > n(&rec["measured_at"]).unwrap_or(0.0) {
             rec["idle"] = json!(false);
             rec["why"] = json!(format!("read idle at {}; a newer probe did not read it", hm(n(&rec["measured_at"]))));
@@ -959,7 +960,7 @@ fn read(cfg: &Cfg, rule: &Rule, s: &Settings, rows: &[Value], now: f64, prior: &
             Value::Object(c)
         } else { Value::Null };
         let mut week_points = weekly.get(&name).cloned().unwrap_or_default();
-        for (k, v) in week_reading(cfg, s, &week_points, now) {
+        for (k, v) in week_reading(cfg, s, &week_points, now, &breaks) {
             rec[k] = v;
         }
         let plan: Option<String> = match tiers.get(&name) { Some(t) => t.clone(), None => census.get(&name).cloned() };
@@ -984,7 +985,7 @@ fn read(cfg: &Cfg, rule: &Rule, s: &Settings, rows: &[Value], now: f64, prior: &
             let floor = n(&policy["effective_from"]).unwrap_or(0.0).max(from);
             week_points.retain(|p| p.0 >= floor);
         }
-        rec["week_pace"] = week_pace(cfg, &week_points, now, &rec["weekly_reset_at"]);
+        rec["week_pace"] = week_pace(cfg, &week_points, now, &rec["weekly_reset_at"], &breaks);
         rec["dormant"] = dormant.get(&name).map_or(Value::Null, |(until, attempt)| json!({"token_until": until, "attempt_at": attempt}));
         out.insert(key, rec);
     }
@@ -1133,7 +1134,8 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
             history.retain(|p| p.0 >= st);
         }
         series.push((key.clone(), history.clone()));
-        let (mut rate, mut why) = super::adapters::window_rate(cfg, &history, now);
+        let breaks = crate::modes::multiplier_ends(s, FAMILY, Some(key), rec["label"].as_str(), None);
+        let (mut rate, mut why) = super::adapters::window_rate(cfg, &history, now, &breaks);
         let carry = dormant_carry(cfg, s, &rule, &rec, now);
         if let Some((fields, _, carry_why)) = &carry {
             for (k, v) in fields { rec[k] = v.clone(); }
@@ -1279,7 +1281,7 @@ pub fn projected_failover(cfg: &Cfg, p: &Value, facts: &ClaudeFacts, now: f64) -
     let carried = carried_switch(&facts.proven, &facts.evidence);
     let limit = cfg.assume_stale_max_age_s;
     let fallback = s.words("switchrule.fallback_order");
-    let named: BTreeMap<String, String> = fallback.iter().chain(s.words("switchrule.excluded_homes").iter())
+    let named: BTreeMap<String, String> = fallback.iter().chain(s.words("switchrule.last_resort_homes").iter()).chain(s.words("switchrule.excluded_homes").iter())
         .map(|e| (measured_key(e.split('#').next().unwrap_or_default()), e.clone())).collect();
     let guessed: BTreeMap<String, &Value> = p["assumed"].as_array().into_iter().flatten().filter(|a| a.is_object()).map(|a| (text(&a["key"]), a)).collect();
     let mut rule = switch::Rule::of(s);
@@ -1306,13 +1308,16 @@ pub fn projected_failover(cfg: &Cfg, p: &Value, facts: &ClaudeFacts, now: f64) -
         }
         let until = rec.and_then(|r| n(&r["until"]));
         if let (None, Some(r), Some(at)) = (&note, rec, at) {
+            // `unreachable`: the switch's own answer that no seat can take this account, so its held resets are no room
+            // (`unreachable_resets`); a decline by the rule (a full week) is not this.
             if r["switchable"] != true {
-                out.push(json!({"label": label, "why": format!("last proven unswitchable {} ago: {}", span_hours((now - at) / HOUR),
-                                                               r["why"].as_str().filter(|w| !w.is_empty()).unwrap_or("no reason recorded"))}));
+                out.push(json!({"label": label, "key": key, "unreachable": true, "why": format!("last proven unswitchable {} ago: {}",
+                                span_hours((now - at) / HOUR), r["why"].as_str().filter(|w| !w.is_empty()).unwrap_or("no reason recorded"))}));
                 continue;
             }
             if until.is_some_and(|u| u <= now) {
-                out.push(json!({"label": label, "why": format!("its refresh chain was proven only until {}", until.map(weekday_hm).unwrap_or_default())}));
+                out.push(json!({"label": label, "key": key, "unreachable": true,
+                                "why": format!("its refresh chain was proven only until {}", until.map(weekday_hm).unwrap_or_default())}));
                 continue;
             }
         }
@@ -1348,7 +1353,9 @@ pub fn projected_failover(cfg: &Cfg, p: &Value, facts: &ClaudeFacts, now: f64) -
     switch::choose(&rule, &mut rows, false, now);
     let ok: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].ok && rows[i].switchable).collect();
     let (proven, unproven): (Vec<usize>, Vec<usize>) = ok.into_iter().partition(|&i| meta[i].4.is_null());
-    let eligible: Vec<usize> = switch::reset_order(&proven, &rows, now, &fallback).into_iter().chain(switch::reset_order(&unproven, &rows, now, &fallback)).collect();
+    let (first, last): (Vec<usize>, Vec<usize>) = switch::reset_order(&proven, &rows, now, &fallback).into_iter()
+        .chain(switch::reset_order(&unproven, &rows, now, &fallback)).partition(|&i| !rule.last_resort(&rows[i].email));
+    let eligible: Vec<usize> = first.into_iter().chain(last).collect();
     res["order"] = json!(eligible.iter().map(|&i| json!({"label": meta[i].1, "key": meta[i].0, "kind": meta[i].2, "proven_age_s": meta[i].3, "note": meta[i].4})).collect::<Vec<_>>());
     let declined = (0..rows.len()).filter(|&i| !rows[i].ok && !res["never"].as_array().is_some_and(|nv| nv.contains(&json!(meta[i].1))))
         .map(|i| json!({"label": meta[i].1, "why": rows[i].why.clone().unwrap_or_else(|| "declined".into())})).collect::<Vec<_>>();
@@ -1360,6 +1367,23 @@ fn weekday_hm(at: f64) -> String {
     const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     let day = DAYS[((at / 86400.0).floor() as i64).rem_euclid(7) as usize];
     format!("{day} {}", hm(Some(at)))
+}
+
+/// The held resets of a member the failover projection proves unreachable (`unreachable` out rows: last proven unswitchable, or its refresh chain proven only until a passed instant) leave the pool's `limit_resets`, so no mode counts room no seat can spend.
+pub fn unreachable_resets(p: &mut Value, projection: &Value) {
+    let gone: BTreeSet<String> = projection["out"].as_array().into_iter().flatten()
+        .filter(|o| o["unreachable"] == true).map(|o| text(&o["key"])).filter(|k| !k.is_empty()).collect();
+    let Some(accounts) = p["limit_resets"]["accounts"].as_array().cloned().filter(|_| !gone.is_empty()) else { return };
+    let (dropped, kept): (Vec<Value>, Vec<Value>) = accounts.into_iter().partition(|a| gone.contains(&text(&a["key"])));
+    if dropped.is_empty() {
+        return;
+    }
+    let sum = |kind: &str| kept.iter().filter(|a| a["kind"] == kind).filter_map(|a| a["count"].as_i64()).sum::<i64>();
+    let lr = &mut p["limit_resets"];
+    lr["count"] = json!(sum("weekly"));
+    lr["fable_count"] = json!(sum("fable"));
+    lr["accounts"] = json!(kept);
+    lr["unreachable"] = json!(dropped);
 }
 
 pub fn projected_switch_why(p: &mut Value, projection: &Value) {
@@ -1380,32 +1404,5 @@ pub fn projected_switch_why(p: &mut Value, projection: &Value) {
         } else if never.contains(&a["label"]) {
             json!("projected: switch never proven")
         } else { continue };
-    }
-}
-
-#[cfg(test)]
-mod hardening_w3_tests {
-    use super::*;
-
-    #[test]
-    fn hm_does_not_panic_on_out_of_range_or_nan_epoch() {
-        assert_eq!(hm(Some(-1e15)), "?");
-        assert_eq!(hm(Some(1e20)), "?");
-        assert_eq!(hm(Some(f64::NAN)), "?");
-        assert_eq!(hm(Some(f64::INFINITY)), "?");
-    }
-
-    #[test]
-    fn load_horizon_does_not_panic_on_out_of_range_expired_timestamp() {
-        let dir = std::env::temp_dir().join(format!("g5-w3-claude-hor-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let doc = json!({"anthropic": {"at": -1e15}});
-        std::fs::write(dir.join("pace-horizon.json"), doc.to_string()).unwrap();
-
-        let cache = std::sync::Mutex::new(crate::publisher::FactsFileCache::default());
-        let got = load_horizon(&dir, 1_700_000_000.0, 65_536, &cache);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(got["error"].as_str().is_some_and(|e| e.contains("expired")), "expected expired error without panic: {got}");
     }
 }

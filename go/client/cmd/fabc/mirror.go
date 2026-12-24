@@ -56,10 +56,10 @@ func cmdMirror(argv []string) int {
 	if len(argv) > 0 && argv[0] == "ensure" {
 		return mirrorEnsureVerb(argv[1:])
 	}
-	return execPython("mirror.py", append([]string{"mirror"}, argv...))
+	return execFabd("mirror", argv)
 }
 
-func cmdSource(argv []string) int { return execPython("mirror.py", append([]string{"src"}, argv...)) }
+func cmdSource(argv []string) int { return execFabd("src", argv) }
 
 // mirrorEnsureVerb is cmd_mirror's ensure branch: --repo taken first (a missing value is a usage refusal), then
 // --all or one target, the lines printed together on stdout when every ensure answered 0, else on stderr.

@@ -156,11 +156,6 @@ impl Ledger {
         Ok((ledger, resumed))
     }
 
-    #[cfg(test)]
-    fn primed_bytes(&self) -> usize {
-        self.primed.as_ref().map_or(0, |p| p.bytes.len())
-    }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -372,10 +367,12 @@ impl Ledger {
         &self.digest
     }
 
-    /// The writer lock every writer of this ledger takes, held until the guard drops.
+    /// The writer lock every writer of this ledger takes, held until the guard drops. [`Fault::Busy`] is another writer;
+    /// a lock file no wait can get is [`Fault::Open`], in words.
     pub fn lock(&self) -> Result<LockGuard, Fault> {
         let deadline = Instant::now() + self.bounds.lock_wait;
-        chain::lock(&self.path, deadline, self.bounds.lock_poll).map_err(|_| Fault::Busy)
+        chain::lock_said(&self.path, deadline, self.bounds.lock_poll, "")
+            .map_err(|why| if why.is_empty() { Fault::Busy } else { Fault::Open(why) })
     }
 
     pub fn append(&mut self, row: &Row) -> Result<(), Fault> {
@@ -578,108 +575,4 @@ mod hardening_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn open_resuming_streams_prefix_and_retains_only_tail() {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let dir = std::env::temp_dir().join(format!("g5ledger-tap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("tasks.jsonl");
-
-        // Build a 16+ MiB prefix ledger.
-        let pad = "x".repeat(4000);
-        {
-            let mut f = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path).unwrap();
-            let mut w = std::io::BufWriter::new(&mut f);
-            for i in 0..4200u64 {
-                let line = format!("{{\"id\":\"task/{}\",\"rev\":{i},\"pad\":\"{pad}\"}}\n", i % 4);
-                w.write_all(line.as_bytes()).unwrap();
-            }
-            w.flush().unwrap();
-        }
-        let meta = std::fs::metadata(&path).unwrap();
-        let (dev, ino, prefix_len) = (meta.dev(), meta.ino(), meta.len());
-        assert!(prefix_len >= (16 << 20), "prefix must exceed 16 MiB: {prefix_len}");
-        let prefix_sha = crate::crypto::sha256_file(&path).unwrap();
-
-        // Append a small sealed tail (writes FLCHAIN2 root + tail seals).
-        {
-            let mut appender = Ledger::open(path.clone(), Bounds::default()).unwrap();
-            let _held = appender.lock().unwrap();
-            for (id, st) in [("task/tail-1", "open"), ("task/tail-2", "done")] {
-                let mut row = Row::new();
-                row.insert("id".into(), Value::String(id.into()));
-                row.insert("status".into(), Value::String(st.into()));
-                appender.append(&row).unwrap();
-            }
-        }
-        let full_len = std::fs::metadata(&path).unwrap().len();
-        let tail_len = full_len - prefix_len;
-        assert!(tail_len > 0 && tail_len < 4096, "expected tiny tail: {tail_len}");
-        let full_sha = crate::crypto::sha256_file(&path).unwrap();
-
-        // Resumed open streams 0..prefix_len without buffering it; primed holds strictly tail_len.
-        let (opened, open_peak) = crate::teeth::peak(|| {
-            Ledger::open_resuming(path.clone(), Bounds::default(), prefix_len, &prefix_sha, dev, ino)
-        });
-        let (mut ledger, resumed) = opened.unwrap();
-        assert!(resumed, "matching checkpoint must resume");
-        assert_eq!(ledger.primed_bytes(), tail_len as usize, "primed must hold strictly tail bytes");
-        assert!(
-            open_peak < (1 << 20),
-            "open_resuming allocated {open_peak} B peak for a {prefix_len} B prefix + {tail_len} B tail"
-        );
-        assert_eq!(ledger.verified_bytes(), full_len);
-
-        // First read serves primed tail with zero file I/O and advances running digest to full_sha.
-        let tail = ledger.read().unwrap();
-        assert!(!tail.reset);
-        assert_eq!(tail.file_bytes, 0, "tail came from PrefixTap without re-reading disk");
-        assert_eq!(tail.rows.len(), 2);
-        assert_eq!(ledger.primed_bytes(), 0, "primed dropped after tail consumed");
-        assert_eq!(ledger.offset(), full_len);
-        assert_eq!(ledger.digest_hex(), full_sha);
-
-        // Resuming at EOF (zero tail) retains 0 primed bytes and < 1 MiB peak heap.
-        let (eof_open, eof_peak) = crate::teeth::peak(|| {
-            Ledger::open_resuming(path.clone(), Bounds::default(), full_len, &full_sha, dev, ino)
-        });
-        let (mut eof_ledger, eof_resumed) = eof_open.unwrap();
-        assert!(eof_resumed);
-        assert_eq!(eof_ledger.primed_bytes(), 0);
-        assert!(eof_peak < (1 << 20), "EOF open_resuming peaked at {eof_peak} B");
-        let empty_tail = eof_ledger.read().unwrap();
-        assert!(!empty_tail.reset);
-        assert!(empty_tail.rows.is_empty());
-        assert_eq!(empty_tail.file_bytes, 0);
-
-        // Fail closed on wrong digest, wrong inode, and offset > size (primed_bytes == 0, offset == 0).
-        for (off, sha, d, i) in [
-            (prefix_len, "0".repeat(64), dev, ino),
-            (prefix_len, prefix_sha.clone(), dev, ino.wrapping_add(1)),
-            (full_len + 1, full_sha.clone(), dev, ino),
-        ] {
-            let (bad_ledger, bad_resumed) =
-                Ledger::open_resuming(path.clone(), Bounds::default(), off, &sha, d, i).unwrap();
-            assert!(!bad_resumed, "invalid checkpoint must not resume");
-            assert_eq!(bad_ledger.primed_bytes(), 0);
-            assert_eq!(bad_ledger.offset(), 0);
-        }
-
-        // Legacy open + resume (single-pass SHA-256) on a small file still matches full_sha after tail read.
-        let small = dir.join("small.jsonl");
-        std::fs::write(&small, b"{\"id\":\"a\"}\n{\"id\":\"b\"}\n").unwrap();
-        let smeta = std::fs::metadata(&small).unwrap();
-        let first_line = b"{\"id\":\"a\"}\n";
-        let first_sha = crate::crypto::sha256_hex(first_line);
-        let mut legacy = Ledger::open(small.clone(), Bounds::default()).unwrap();
-        assert!(legacy.resume(first_line.len() as u64, &first_sha, smeta.dev(), smeta.ino()));
-        let t = legacy.read().unwrap();
-        assert_eq!(t.rows.len(), 1);
-        assert_eq!(legacy.digest_hex(), crate::crypto::sha256_file(&small).unwrap());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

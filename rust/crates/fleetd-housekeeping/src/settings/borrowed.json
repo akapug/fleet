@@ -1,5 +1,12 @@
 {
   "keys": {
+    "timerhealth.restart_loop_max": {
+      "type": "int",
+      "default": 5,
+      "min": 1,
+      "max": 100000,
+      "doc": "The incident watch's restart-loop probe reads a user service RED when systemd restarted it at least this many times (NRestarts) inside incidents.restart_window_s and it has not since stayed active for window / this many seconds."
+    },
     "seats.do_not_track": {
       "type": "bool",
       "default": true,
@@ -66,7 +73,7 @@
       "default": 3600,
       "min": 300,
       "max": 604800,
-      "doc": "How long `fleet doctor`'s relevance scorer check lets the newest `score` row in <state root>/.state/relevance-ledger.jsonl trail the fire ledger's last write before it is a FAULT; a fire ledger quiet this long reads ok, since there is nothing to score. One hour: at about 400 fire turns an hour, a live scorer writes a row every few seconds."
+      "doc": "Seconds. `fleet doctor`'s relevance scorer check reads UNKNOWN when the hooks' fire ledger (<fleet global>/.state/inject-ledger.jsonl) is absent (n/a on a person's own install, which has recorded none yet) or was last written longer ago than this, since there is no recent fire to judge by; and it is a FAULT when the newest `score` row in relevance-ledger.jsonl beside it trails the last fire by more than this. One hour: at about 400 fire turns an hour, a live scorer writes a row every few seconds."
     },
     "seatdoctor.relevance_tail_bytes": {
       "type": "int",
@@ -124,7 +131,7 @@
       "default": 300,
       "min": 0,
       "max": 86400,
-      "doc": "Seconds an index.lock may sit in a shared checkout before stale-lock healing moves it aside into <git dir>/fleet-stale-locks/, only when no process has it open."
+      "doc": "Seconds an index.lock may sit in a shared checkout before it is named as dead, when no process has it open and no git is at work there; `fleet shared-ff --apply --unlock` moves it aside into <git dir>/fleet-stale-locks/."
     },
     "stack.hub.disk_paths": {
       "type": "words",

@@ -40,19 +40,9 @@ pub struct DoorSettings {
     #[serde(default = "DoorSettings::default_gc_hub_trash_hold_secs")]
     pub gc_hub_trash_hold_secs: u64,
     pub start_rehearsal_timeout_secs: u64,
-    pub front_swap_budget_ms: u64,
     pub drain_calls_timeout_secs: u64,
     #[serde(default = "DoorSettings::default_callbound_end_grace_s")]
     pub(crate) callbound_end_grace_s: u64,
-    #[serde(default = "DoorSettings::default_swap_meter_call_ms")]
-    pub(crate) swap_meter_call_ms: u64,
-    #[serde(default = "DoorSettings::default_swap_meter_every_ms")]
-    pub(crate) swap_meter_every_ms: u64,
-    #[serde(default = "DoorSettings::default_swap_meter_settle_max_s")]
-    pub(crate) swap_meter_settle_max_s: u64,
-    #[serde(default = "DoorSettings::default_swap_meter_settle_samples")]
-    pub(crate) swap_meter_settle_samples: u64,
-    pub node_state_filename: String,
     /// Where a seat's pins live in the judge's shape: `<estate>/pins/<seat> -> ../releases/<sha>`.
     pub pins_dir: String,
     /// The judge's second pin directory, `<estate>/seats/<seat> -> ../releases/<sha>`.
@@ -120,9 +110,7 @@ impl DoorSettings {
     pub const DEFAULT_GC_NODE_TRASH_REAP_SECS: u64 = 6 * 3600;
     pub const DEFAULT_GC_HUB_TRASH_HOLD_SECS: u64 = 24 * 3600;
     pub const DEFAULT_START_REHEARSAL_TIMEOUT_SECS: u64 = 120;
-    pub const DEFAULT_FRONT_SWAP_BUDGET_MS: u64 = 5000;
     pub const DEFAULT_DRAIN_CALLS_TIMEOUT_SECS: u64 = 60;
-    pub const DEFAULT_NODE_STATE_FILENAME: &'static str = "node-release.json";
     pub const DEFAULT_PINS_DIR: &'static str = "pins";
     pub const DEFAULT_SEATS_DIR: &'static str = "seats";
     pub const DEFAULT_FRONT_PINS_DIR: &'static str = "front-seats";
@@ -185,14 +173,8 @@ impl Default for DoorSettings {
             gc_node_trash_reap_secs: Self::DEFAULT_GC_NODE_TRASH_REAP_SECS,
             gc_hub_trash_hold_secs: Self::DEFAULT_GC_HUB_TRASH_HOLD_SECS,
             start_rehearsal_timeout_secs: Self::DEFAULT_START_REHEARSAL_TIMEOUT_SECS,
-            front_swap_budget_ms: Self::DEFAULT_FRONT_SWAP_BUDGET_MS,
             drain_calls_timeout_secs: Self::DEFAULT_DRAIN_CALLS_TIMEOUT_SECS,
             callbound_end_grace_s: Self::default_callbound_end_grace_s(),
-            swap_meter_call_ms: Self::default_swap_meter_call_ms(),
-            swap_meter_every_ms: Self::default_swap_meter_every_ms(),
-            swap_meter_settle_max_s: Self::default_swap_meter_settle_max_s(),
-            swap_meter_settle_samples: Self::default_swap_meter_settle_samples(),
-            node_state_filename: Self::DEFAULT_NODE_STATE_FILENAME.to_owned(),
             pins_dir: Self::DEFAULT_PINS_DIR.to_owned(),
             seats_dir: Self::DEFAULT_SEATS_DIR.to_owned(),
             front_pins_dir: Self::DEFAULT_FRONT_PINS_DIR.to_owned(),
@@ -388,9 +370,7 @@ fn walk_sorted_rel_paths(
     skip_name: Option<&str>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), ReleaseError> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(cur)?
-        .filter_map(|e| e.ok().map(|de| de.path()))
-        .collect();
+    let mut entries = fs::read_dir(cur)?.map(|e| e.map(|de| de.path())).collect::<Result<Vec<PathBuf>, _>>()?;
     entries.sort();
     for path in entries {
         let rel = path
@@ -413,6 +393,7 @@ fn walk_sorted_rel_paths(
     Ok(())
 }
 
+// writes: fleet's own
 fn strip_write_bits_recursive(dir: &Path, write_mask: u32) -> Result<(), ReleaseError> {
     let mut dirs = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -443,6 +424,7 @@ fn strip_write_bits_recursive(dir: &Path, write_mask: u32) -> Result<(), Release
 }
 
 /// Restore owner write bits recursively so GC or cleanup can remove a sealed release tree.
+// writes: fleet's own
 pub fn unseal_tree_for_removal(dir: &Path) -> Result<(), ReleaseError> {
     if !dir.exists() {
         return Ok(());
@@ -487,6 +469,7 @@ pub fn mint_and_seal(
 }
 
 /// `mint_and_seal`'s body, for a caller holding the estate lock.
+// writes: fleet's own
 fn mint_and_seal_locked(
     estate_root: &Path,
     source_dir: &Path,
@@ -560,7 +543,12 @@ fn mint_and_seal_locked(
                     target: Some(target_str),
                 },
             );
-        } else if meta.file_type().is_file() {
+        } else if !meta.file_type().is_file() {
+            return Err(ReleaseError::Tampered {
+                path: rel_key,
+                detail: "unexpected non-regular special file in the release source".to_owned(),
+            });
+        } else {
             let bytes = read_regular(&src_path)?;
             let mode = meta.permissions().mode();
             if mode & 0o111 != 0 {
@@ -615,6 +603,7 @@ fn mint_and_seal_locked(
     Ok((final_dir, manifest))
 }
 
+// writes: fleet's own
 pub fn write_staged_manifest(
     release_dir: &Path,
     sha: &str,
@@ -724,6 +713,7 @@ impl StageDirGuard {
 }
 
 impl Drop for StageDirGuard {
+    // writes: fleet's own
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
             let _ = unseal_tree_for_removal(&path);
@@ -952,7 +942,6 @@ pub enum JournalEventKind {
     FlipIntent,
     FlipOrphaned,
     RestartPending,
-    RestartCandidateBound,
     UnitsRemoving,
     UnitsRemoved,
     RestartComplete,
@@ -1065,7 +1054,8 @@ fn parse_journal_line(line: &str) -> Option<JournalEntry> {
         to_sha,
         recovered: obj.get("recovered").and_then(|v| v.as_bool()).unwrap_or(false),
         note: obj.get("note").and_then(|v| v.as_str()).map(|s| s.to_owned()),
-        extra: BTreeMap::new(),
+        // The follower's completion names the front process it proved ([`record_live_flip`]); no judge row ever did.
+        extra: obj.get(RESTART_INSTANCE_KEY).map(|v| (RESTART_INSTANCE_KEY.to_owned(), v.clone())).into_iter().collect(),
     })
 }
 
@@ -1094,15 +1084,10 @@ pub fn read_journal(path: &Path) -> Result<Vec<JournalEntry>, ReleaseError> {
 
 type JournalKey<'a> = (&'static str, &'a str);
 
-struct RestartDebt<'a> {
-    row: &'a JournalEntry,
-    bound: Option<(u64, FrontInstance)>,
-}
-
 #[derive(Default)]
 struct JournalReplay<'a> {
     flip_intents: BTreeMap<JournalKey<'a>, (usize, &'a JournalEntry)>,
-    restart_pending: BTreeMap<JournalKey<'a>, RestartDebt<'a>>,
+    restart_pending: BTreeMap<JournalKey<'a>, &'a JournalEntry>,
     units_removing: BTreeMap<JournalKey<'a>, &'a JournalEntry>,
     // Track selection order by the intent's file position. Legacy rows need not carry sequence numbers.
     selections: BTreeMap<&'static str, (usize, &'a JournalEntry)>,
@@ -1120,7 +1105,7 @@ impl<'a> JournalReplay<'a> {
         let key = (channel, selected.op_id.as_str());
         let debt = self.restart_pending.get(&key)?;
         // A later unresolved intent may have moved the pointers, even to the same SHA.
-        (std::ptr::eq(selected, debt.row)
+        (std::ptr::eq(selected, *debt)
             && !self.flip_intents.values().any(|&(index, intent)| {
                 intent.channel.as_str() == channel && index > position
             }))
@@ -1153,28 +1138,17 @@ impl<'a> JournalReplay<'a> {
                         }
                     }
                     if seen_debts.insert(key) {
-                        replay.restart_pending.insert(key, RestartDebt { row: e, bound: None });
+                        replay.restart_pending.insert(key, e);
                     }
                 }
-                JournalEventKind::RestartCandidateBound | JournalEventKind::RestartComplete => {
-                    if replay.selected_key(e.channel) != Some(key) {
-                        continue;
-                    }
-                    let Some(debt) = replay.restart_pending.get_mut(&key) else { continue };
-                    if e.seq <= debt.row.seq || !same_selection(e, debt.row) {
-                        continue;
-                    }
-                    let Some(instance) = journal_instance(e) else { continue };
-                    match &debt.bound {
-                        None if e.kind == JournalEventKind::RestartCandidateBound => {
-                            debt.bound = Some((e.seq, instance));
-                        }
-                        Some((seq, expected)) if e.kind == JournalEventKind::RestartComplete
-                            && e.seq > *seq && &instance == expected =>
-                        {
-                            replay.restart_pending.remove(&key);
-                        }
-                        _ => {}
+                // Only the channel's selected debt closes, and only on a completion that names the front process proven to
+                // serve it. A judge completion names none, so its debts stay held for the GC.
+                JournalEventKind::RestartComplete => {
+                    let proven = replay.selected_key(e.channel) == Some(key)
+                        && replay.restart_pending.get(&key).is_some_and(|debt| e.seq > debt.seq && same_selection(e, debt))
+                        && journal_instance(e).is_some();
+                    if proven {
+                        replay.restart_pending.remove(&key);
                     }
                 }
                 JournalEventKind::UnitsRemoving => {
@@ -1198,7 +1172,7 @@ pub fn reduce_journal(entries: &[JournalEntry]) -> ReducedJournal {
     let replay = JournalReplay::read(entries);
     ReducedJournal {
         open_flip_intents: replay.flip_intents.into_values().map(|(_, row)| row.clone()).collect(),
-        open_restart_pending: replay.restart_pending.into_values().map(|debt| debt.row.clone()).collect(),
+        open_restart_pending: replay.restart_pending.into_values().cloned().collect(),
         open_units_removing: replay.units_removing.into_values().cloned().collect(),
         next_seq: replay.max_seq + 1,
     }
@@ -1336,6 +1310,7 @@ fn resolve_link_sha(link_path: &Path, channel_root: &Path) -> Option<String> {
     read_link_sha(link_path)
 }
 
+// writes: fleet's own
 fn finish_selection_pointers(
     estate_root: &Path,
     channel: Channel,
@@ -1366,7 +1341,7 @@ fn finish_selection_pointers(
 /// - Open `flip-intent` where `current` == `to_sha` (or any of the three pointers does): the flip landed partway; finish
 ///   ALL THREE pointers from the release, then append `restart-pending` (`recovered: true`).
 /// - Open `flip-intent` where no pointer names `to_sha`: the flip never landed; append `flip-orphaned` (`recovered: true`).
-/// - Open `restart-pending` / `units-removing` -> reported so the caller completes them.
+/// - Open `restart-pending` / `units-removing` -> reported.
 ///
 /// `atomic_flip` and every mutating door verb call this while holding the estate lock. A caller that reaches here without
 /// the lock (`follow`, `nightly`) still runs it under `estate_lock` below.
@@ -1585,7 +1560,8 @@ impl PreFlipGateReport {
     }
 }
 
-fn atomic_swap_symlink(link_path: &Path, target: &Path) -> Result<(), ReleaseError> {
+// writes: fleet's own
+pub(crate) fn atomic_swap_symlink(link_path: &Path, target: &Path) -> Result<(), ReleaseError> {
     if let Some(parent) = link_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1606,6 +1582,7 @@ fn atomic_swap_symlink(link_path: &Path, target: &Path) -> Result<(), ReleaseErr
 }
 
 /// Atomically create or update `<estate_root>/current` (or `current-staging` for `Staging`) to `releases/<sha>`.
+// writes: fleet's own
 pub fn point_current_link(estate_root: &Path, channel: Channel, sha: &str, settings: &DoorSettings) -> Result<PathBuf, ReleaseError> {
     validate_sha(sha, settings.release_sha_hex_len)?;
     let _lock = EstateLockGuard::acquire(estate_root, settings)?;
@@ -1674,8 +1651,34 @@ fn require_expected_front(
     Ok(())
 }
 
+/// Every pointer this door is about to move is its own, or nothing moves. An estate whose front another follower moves
+/// (`current` and `front` name its `live`, `bin` is a directory) was left with two pointers on the target and the third
+/// refused, and every hub client reads its release through them.
+fn require_own_pointers(estate_root: &Path, channel: Channel, release_dir: &Path, settings: &DoorSettings) -> Result<(), ReleaseError> {
+    let root = channel.releases_root(estate_root, settings);
+    let refuse = |why: String| Err(ReleaseError::Blocked(format!("{why}; nothing moved")));
+    for link in [channel.current_link(estate_root, settings), channel.front_link(estate_root, settings), channel.bin_link(estate_root, settings)] {
+        let target = match fs::symlink_metadata(&link) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.file_type().is_symlink() => return refuse(format!("{} is not this door's link", link.display())),
+            Ok(_) => fs::read_link(&link)?,
+        };
+        let real_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if !estate_root.join(&target).starts_with(&root) && !fs::canonicalize(&link).is_ok_and(|real| real.starts_with(&real_root)) {
+            return refuse(format!("{} names {}, outside {}: another follower moves this front (fab release follow --break-glass SHA --reason TEXT)",
+                link.display(), target.display(), root.display()));
+        }
+    }
+    if !release_dir.join(&settings.bin_link).exists() && fs::symlink_metadata(channel.bin_link(estate_root, settings)).is_ok() {
+        return refuse(format!("{} ships no {}, and the link would stay on the release before it", release_dir.display(), settings.bin_link));
+    }
+    Ok(())
+}
+
 /// `atomic_flip`'s body, for a caller holding the estate lock.
 #[allow(clippy::too_many_arguments)]
+// writes: fleet's own
 fn flip_locked(
     estate_root: &Path,
     channel: Channel,
@@ -1738,6 +1741,7 @@ fn flip_locked(
         });
     }
     gates.check()?;
+    require_own_pointers(estate_root, channel, &release_dir, &settings.door)?;
 
     let journal_path = estate_root.join(&settings.door.journal_filename);
     let existing = read_journal(&journal_path)?;
@@ -1811,7 +1815,7 @@ fn flip_locked(
     })
 }
 
-/// Opaque instance identity and epoch reserved by the trusted front manager, not inferred from a PID or SHA.
+/// The front process a restart was proven on: an identity no later process can share, and when it was selected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrontInstance {
     pub instance: String,
@@ -1824,43 +1828,16 @@ impl FrontInstance {
     }
 }
 
-const RESTART_INSTANCE_KEY: &str = "restart_instance";
+pub const RESTART_INSTANCE_KEY: &str = "restart_instance";
 
 fn journal_instance(row: &JournalEntry) -> Option<FrontInstance> {
     let instance: FrontInstance = serde_json::from_value(row.extra.get(RESTART_INSTANCE_KEY)?.clone()).ok()?;
     instance.valid().then_some(instance)
 }
 
-pub struct RoutedFrontProof {
-    pub release: String,
-    pub instance: FrontInstance,
-    pub challenge: [u8; 16],
-}
-
-/// The trusted front manager binds the instance for this selection independently of what the
-/// routed probe returns. These calls run under the estate lock and must not reenter the door.
-/// Only `start_unbound` may start the selected front. It is not called on retries after the
-/// journal binds that selection to an instance. Reservation and routed proof are read-only.
-pub trait RestartFrontManager {
-    /// Run an already-authorized restart adapter after the selected journal row and both links
-    /// have been verified. A manager that supervises startup elsewhere has nothing to do here.
-    fn start_unbound(&mut self, _selection: &JournalEntry) -> Result<(), ReleaseError> {
-        Ok(())
-    }
-
-    fn expected_instance(&mut self, selection: &JournalEntry) -> Result<FrontInstance, ReleaseError>;
-
-    /// A bounded challenge round trip through the channel's routed endpoint, not a private
-    /// candidate socket or a cached health record.
-    fn prove_routed(
-        &mut self,
-        channel: Channel,
-        challenge: [u8; 16],
-    ) -> Result<RoutedFrontProof, ReleaseError>;
-}
-
 // A crash can leave a partial last record. Delimit it before a retry so it cannot eat the next proof row.
-// The reader already ignores the resulting malformed line. These writes use the same estate lock.
+// The reader already ignores the resulting malformed line.
+// writes: fleet's own
 fn delimit_journal_tail(path: &Path) -> Result<(), ReleaseError> {
     use std::io::{Read, Seek, SeekFrom, Write};
     // fail-open-allow: no fail-open (every error propagates); a read+append open of the journal to delimit a torn tail
@@ -1877,66 +1854,51 @@ fn delimit_journal_tail(path: &Path) -> Result<(), ReleaseError> {
     Ok(())
 }
 
-/// Bind a pending selection to the manager's reserved instance before trying its routed proof.
-/// Only that instance can discharge this debt, including after a timeout or process crash.
-#[allow(clippy::too_many_arguments)]
-pub fn complete_restart(
-    estate_root: &Path,
-    op_id: &str,
-    channel: Channel,
-    from_sha: Option<String>,
-    to_sha: &str,
-    recovered: bool,
-    settings: &DoorSettings,
-    now_secs: u64,
-    manager: &mut impl RestartFrontManager,
+/// One flip of the live front, as the release follower records it.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveFlip<'a> {
+    pub op_id: &'a str,
+    pub from: &'a str,
+    pub to: &'a str,
+}
+
+/// Record a flip of the live front in the estate journal, in the row shape its readers have always parsed (`action`, `commit`, an ISO `ts`): the console's releases-behind count, the incident watch's flip window, and the doctor's and the hooks verb's windows of unanswered hooks.
+///
+/// `flip-intent` opens the flip before the front is touched. `restart-pending` and `restart-complete` close it once the
+/// follower has proven `serving`, the process that now answers. `flip-orphaned` ends an intent whose candidate never
+/// served. A row already there for this `op_id` is not written twice, so a recovered activation replays this safely.
+///
+/// The estate lock is not taken: a GC pass holds it for as long as it walks, and a flip never waits on its own record.
+/// Each row is one append.
+pub fn record_live_flip(
+    estate_root: &Path, flip: LiveFlip<'_>, actions: &[JournalEventKind], serving: Option<&FrontInstance>,
+    settings: &DoorSettings, now_secs: u64,
 ) -> Result<(), ReleaseError> {
-    let _lock = EstateLockGuard::acquire(estate_root, settings)?;
-    let journal_path = estate_root.join(&settings.journal_filename);
-    let existing = read_journal(&journal_path)?;
-    let replay = JournalReplay::read(&existing);
-    let debt = replay.selected_key(channel)
-        .filter(|key| key.1 == op_id)
-        .and_then(|key| replay.restart_pending.get(&key))
-        .filter(|debt| debt.row.from_sha == from_sha && debt.row.to_sha == to_sha)
-        .ok_or_else(|| ReleaseError::Blocked(format!("restart {op_id} is not the selected pending operation")))?;
-    for link in [channel.current_link(estate_root, settings), channel.front_link(estate_root, settings)] {
-        if read_link_sha(&link).as_deref() != Some(to_sha) {
-            return Err(ReleaseError::Blocked(format!("restart {op_id} no longer names the selected release")));
-        }
+    let path = estate_root.join(&settings.journal_filename);
+    let entries = read_journal(&path)?;
+    let mut seq = reduce_journal(&entries).next_seq;
+    let ts = i64::try_from(now_secs).ok()
+        .and_then(|s| fleetd_infra::time::UtcTimestamp::from_unix_parts(s, 0))
+        .map(fleetd_infra::time::UtcTimestamp::format_utc_seconds)
+        .ok_or_else(|| ReleaseError::Usage(format!("{now_secs} is no journal time")))?;
+    if path.exists() {
+        delimit_journal_tail(&path)?;
     }
-
-    let mut row = debt.row.clone();
-    row.seq = replay.max_seq + 1;
-    row.ts = now_secs;
-    row.recovered |= recovered;
-    row.note = None;
-    row.extra.clear();
-    let expected = if let Some((_, expected)) = &debt.bound {
-        expected.clone()
-    } else {
-        manager.start_unbound(debt.row)?;
-        let expected = manager.expected_instance(debt.row)?;
-        if !expected.valid() {
-            return Err(ReleaseError::Blocked(format!("restart {op_id} has no valid reserved front instance")));
+    for action in actions {
+        if entries.iter().any(|e| e.op_id == flip.op_id && e.kind == *action) {
+            continue;
         }
-        row.kind = JournalEventKind::RestartCandidateBound;
-        row.extra.insert(RESTART_INSTANCE_KEY.to_owned(), serde_json::to_value(&expected)?);
-        delimit_journal_tail(&journal_path)?;
-        append_jsonl_line(&journal_path, &row)?;
-        row.seq += 1;
-        expected
-    };
-
-    let challenge = fleetd_infra::crypto::random_bytes::<16>()?;
-    let proof = manager.prove_routed(channel, challenge)?;
-    if proof.challenge != challenge || proof.release != to_sha || proof.instance != expected {
-        return Err(ReleaseError::Blocked(format!("restart {op_id} did not prove the bound instance on the routed endpoint")));
+        let mut row = serde_json::json!({
+            "action": action, "channel": "production", "commit": flip.to, "from": flip.from,
+            "op_id": flip.op_id, "seq": seq, "ts": ts, "verb": "follow",
+        });
+        if let Some(instance) = serving.filter(|_| *action == JournalEventKind::RestartComplete) {
+            row[RESTART_INSTANCE_KEY] = serde_json::to_value(instance)?;
+        }
+        append_jsonl_line(&path, &row)?;
+        seq += 1;
     }
-    row.kind = JournalEventKind::RestartComplete;
-    row.extra.insert(RESTART_INSTANCE_KEY.to_owned(), serde_json::to_value(&expected)?);
-    delimit_journal_tail(&journal_path)?;
-    append_jsonl_line(&journal_path, &row)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1989,13 +1951,8 @@ pub fn rollback(
 }
 
 /// Operator hand rollback to the channel's kept rollback release.
-///
-/// What it needs: the kept target, a reason and a name. It needs no proof of the name (`proof` says what proved it, or
-/// that nothing did): it only goes back to the release that last served, and it is wanted when the front is down and may
-/// prove nobody. A name the caller's key disproves is refused before this (duty::serve_release_argv_as).
-#[allow(clippy::too_many_arguments)]
 pub fn hand_rollback(
-    estate_root: &Path, channel: Channel, target_sha: &str, actor: &str, reason: &str, proof: &str,
+    estate_root: &Path, channel: Channel, target_sha: &str, actor: &str, reason: &str,
     settings: &ReleaseSettings, now_secs: u64,
 ) -> Result<FlipOutcome, ReleaseError> {
     validate_sha(target_sha, settings.sha_hex_len)?;
@@ -2020,7 +1977,6 @@ pub fn hand_rollback(
         ("action".to_owned(), serde_json::json!("rollback")),
         ("hand_rollback".to_owned(), serde_json::json!(true)),
         ("actor".to_owned(), serde_json::json!(actor)),
-        ("actor_proof".to_owned(), serde_json::json!(proof)),
         ("reason".to_owned(), serde_json::json!(reason)),
     ]);
     flip_locked(estate_root, channel, target_sha, &gates, true, true, None, extra, settings, now_secs)
@@ -2129,6 +2085,7 @@ pub fn load_pins(estate_root: &Path, settings: &DoorSettings) -> Result<PinsStat
     }
 }
 
+// writes: fleet's own
 pub fn pin_release(
     estate_root: &Path,
     sha: &str,
@@ -2146,6 +2103,7 @@ pub fn pin_release(
     Ok(state)
 }
 
+// writes: fleet's own
 pub fn unpin_release(
     estate_root: &Path,
     sha: &str,
@@ -2251,6 +2209,7 @@ fn read_seat_prior(record: &Path) -> Result<Option<Option<String>>, ReleaseError
 }
 
 #[allow(clippy::too_many_arguments)]
+// writes: fleet's own
 pub fn seat_pin(
     estate_root: &Path,
     seat: &str,
@@ -2345,6 +2304,7 @@ pub fn seat_pin(
 }
 
 /// `fab release door seat-unpin <seat> [--dry-run]`: put back the exact link the seat's first pin replaced (the door's own record's `prior_link`), else remove `<estate>/front-seats/<seat>` so its hook runs the estate's `front`; then retire only the door's own record.
+// writes: fleet's own
 pub fn seat_unpin(
     estate_root: &Path,
     seat: &str,
@@ -2429,6 +2389,7 @@ pub fn load_hold(estate_root: &Path, settings: &DoorSettings) -> Result<HoldStat
     }
 }
 
+// writes: fleet's own
 pub fn set_hold(
     estate_root: &Path,
     reason: Option<String>,
@@ -2633,6 +2594,7 @@ struct GcScope<'a> {
     link_roots: &'a [&'a Path],
 }
 
+// writes: fleet's own
 fn run_gc_locked(
     estate_root: &Path,
     channel: Channel,
@@ -2923,6 +2885,7 @@ fn run_gc_locked(
     Ok(report)
 }
 
+// writes: fleet's own
 fn reap_trash(
     trash_root: &Path,
     settings: &DoorSettings,
@@ -2989,6 +2952,7 @@ fn trash_stamp(name: &str, settings: &DoorSettings) -> Option<u64> {
 }
 
 /// Reap the stage directories a crashed mint left under the releases dir (`.staging-*`), so litter never accumulates.
+// writes: fleet's own
 fn reap_stage_litter(
     channel_root: &Path,
     settings: &DoorSettings,
@@ -3022,26 +2986,8 @@ fn read_manifest_minted_at(release_dir: &Path, settings: &DoorSettings) -> Optio
 }
 
 // ---------------------------------------------------------------------------
-// Companion ops: start-rehearsal, front-swap-meter, drain-calls, node-release
+// Companion ops: start-rehearsal, drain-calls, node-release
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrontSwapMeter {
-    pub sha: String,
-    pub duration_ms: u64,
-    pub budget_ms: u64,
-    pub within_budget: bool,
-}
-
-pub fn measure_front_swap(sha: &str, duration_ms: u64, settings: &DoorSettings) -> FrontSwapMeter {
-    let (_, _, bad) = settings.evaluate_swap_meter(&[Some(duration_ms)], 0);
-    FrontSwapMeter {
-        sha: sha.to_owned(),
-        duration_ms,
-        budget_ms: settings.front_swap_budget_ms,
-        within_budget: duration_ms <= settings.front_swap_budget_ms && bad == 0,
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DrainCallsOutcome {
@@ -3066,12 +3012,8 @@ pub fn evaluate_drain_calls(
 
 impl DoorSettings {
     fn default_callbound_end_grace_s() -> u64 { 3 }
-    fn default_swap_meter_call_ms() -> u64 { 2000 }
-    fn default_swap_meter_every_ms() -> u64 { 200 }
-    fn default_swap_meter_settle_max_s() -> u64 { 90 }
-    fn default_swap_meter_settle_samples() -> u64 { 10 }
 
-    /// Overlay `callbound.end_grace_s` and `deploy.swap_meter_*` from a fleet `settings.json` file.
+    /// Overlay `callbound.end_grace_s` from a fleet `settings.json` file.
     pub(crate) fn with_fleet_settings(&self, settings_path: &Path, at: f64) -> Self {
         let mut out = self.clone();
         let Ok(raw) = read_regular(settings_path) else { return out };
@@ -3082,120 +3024,12 @@ impl DoorSettings {
                 .filter(|v| (lo..=hi).contains(v))
         };
         if let Some(v) = read_u64("callbound.end_grace_s", 0, 60) { out.callbound_end_grace_s = v; }
-        if let Some(v) = read_u64("deploy.swap_meter_call_ms", 50, 60_000) { out.swap_meter_call_ms = v; }
-        if let Some(v) = read_u64("deploy.swap_meter_every_ms", 0, 5_000) { out.swap_meter_every_ms = v; }
-        if let Some(v) = read_u64("deploy.swap_meter_settle_max_s", 0, 1_800) { out.swap_meter_settle_max_s = v; }
-        if let Some(v) = read_u64("deploy.swap_meter_settle_samples", 0, 1_000) { out.swap_meter_settle_samples = v; }
         out
     }
-
-    /// Evaluate a front-swap meter observation stream against the configured `deploy.swap_meter_*` bounds.
-    /// `beat_latencies_ms` contains `Some(ms)` for an answered beat or `None` for refused/unanswered.
-    /// Returns `(settled, answered_within_call_ms, failed_or_over_deadline)`.
-    pub(crate) fn evaluate_swap_meter(
-        &self,
-        beat_latencies_ms: &[Option<u64>],
-        elapsed_after_restart_s: u64,
-    ) -> (bool, usize, usize) {
-        if self.swap_meter_every_ms == 0 {
-            return (true, 0, 0);
-        }
-        let mut ok = 0usize;
-        let mut bad = 0usize;
-        let mut streak = 0u64;
-        for sample in beat_latencies_ms {
-            match sample {
-                Some(ms) if *ms <= self.swap_meter_call_ms => {
-                    ok += 1;
-                    streak += 1;
-                }
-                _ => {
-                    bad += 1;
-                    streak = 0;
-                }
-            }
-        }
-        let settled = if self.swap_meter_settle_samples == 0 {
-            true
-        } else {
-            streak >= self.swap_meter_settle_samples && elapsed_after_restart_s <= self.swap_meter_settle_max_s
-        };
-        (settled, ok, bad)
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum NodeReleasePhase {
-    Pull,
-    Resident,
-    Collect,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct NodeReleaseState {
-    pub pulled_sha: Option<String>,
-    pub resident_sha: Option<String>,
-    pub last_collected_at: Option<u64>,
-    #[serde(default, flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-/// Execute `node_release` (`pull` / `resident` / `collect`) state transition.
-///
-/// A node's `collect` is the door's release gc run on the node's estate after a follow moved it (node_release.py
-/// `collect` -> `deploy._gc_held`), so it only has meaning once a resident is installed and running a release. Collecting
-/// with nothing resident would mark a node collected that never ran a release; it refuses instead.
-pub fn run_node_release(
-    estate_root: &Path,
-    phase: NodeReleasePhase,
-    sha: Option<&str>,
-    settings: &ReleaseSettings,
-    now_secs: u64,
-) -> Result<NodeReleaseState, ReleaseError> {
-    let _lock = EstateLockGuard::acquire(estate_root, &settings.door)?;
-    let state_path = estate_root.join(&settings.door.node_state_filename);
-    let mut state: NodeReleaseState = match read_regular(&state_path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => NodeReleaseState {
-            pulled_sha: None,
-            resident_sha: None,
-            last_collected_at: None,
-            extra: BTreeMap::new(),
-        },
-        Err(e) => return Err(e.into()),
-    };
-
-    match phase {
-        NodeReleasePhase::Pull => {
-            let target = sha.ok_or_else(|| ReleaseError::Usage("pull requires sha".to_owned()))?;
-            validate_sha(target, settings.sha_hex_len)?;
-            let dir = Channel::Prod
-                .releases_root(estate_root, &settings.door)
-                .join(target);
-            verify_artifact(&dir, None, &settings.door)?;
-            state.pulled_sha = Some(target.to_owned());
-        }
-        NodeReleasePhase::Resident => {
-            let target = sha
-                .or(state.pulled_sha.as_deref())
-                .ok_or_else(|| ReleaseError::Blocked("no pulled release to activate".to_owned()))?;
-            validate_sha(target, settings.sha_hex_len)?;
-            state.resident_sha = Some(target.to_owned());
-        }
-        NodeReleasePhase::Collect => {
-            // A collect runs the door's release gc over the resident's release after a follow moved the node. With no
-            // resident there is nothing to collect over, so the collect records NOTHING (leaves `last_collected_at` as
-            // it was). Marking a bare node collected would claim a collect that never had a release to judge.
-            if state.resident_sha.is_some() {
-                state.last_collected_at = Some(now_secs);
-            }
-        }
-    }
-
-    atomic_write_file(&state_path, &serde_json::to_vec_pretty(&state)?)?;
-    Ok(state)
-}
+/// What an answer owes after the pointers moved: the restart that makes it true is journaled as pending, not done.
+pub(crate) const RESTART_OWED: &str = "; restart owed: the running front keeps its release until it is restarted";
 
 /// Dispatch any `DoorCommand` verb.
 pub fn run_door_command(
@@ -3224,7 +3058,7 @@ pub fn run_door_command(
         } => {
             let outcome = atomic_flip(estate_root, channel, &sha, &gates, false, settings, now_secs)?;
             Ok(CommandOutput::ok(
-                format!("flipped {} -> {}", channel.as_str(), outcome.to_sha),
+                format!("flipped {} -> {}{RESTART_OWED}", channel.as_str(), outcome.to_sha),
                 Some(serde_json::to_value(&outcome)?),
             ))
         }
@@ -3236,7 +3070,7 @@ pub fn run_door_command(
         } => {
             let outcome = atomic_flip(estate_root, channel, &sha, &gates, true, settings, now_secs)?;
             Ok(CommandOutput::ok(
-                format!("hotfix {} -> {} ({reason})", channel.as_str(), outcome.to_sha),
+                format!("hotfix {} -> {} ({reason}){RESTART_OWED}", channel.as_str(), outcome.to_sha),
                 Some(serde_json::to_value(&outcome)?),
             ))
         }
@@ -3261,7 +3095,7 @@ pub fn run_door_command(
                 now_secs,
             )?;
             Ok(CommandOutput::ok(
-                format!("rolled back {} -> {}", channel.as_str(), outcome.to_sha),
+                format!("rolled back {} -> {}{RESTART_OWED}", channel.as_str(), outcome.to_sha),
                 Some(serde_json::to_value(&outcome)?),
             ))
         }
@@ -3396,9 +3230,9 @@ pub fn run_door_command(
         DoorCommand::RestartResidentsPaced { units: unit_list, live_jobs, batch_size } => {
             do_restart_residents(estate_root, &unit_list, live_jobs, batch_size, settings)
         }
-        DoorCommand::HandRollback { channel, target_sha, actor, reason, proof } => {
-            let outcome = hand_rollback(estate_root, channel, &target_sha, &actor, &reason, &proof, settings, now_secs)?;
-            Ok(CommandOutput::ok(format!("hand-rolled back {} -> {} (actor={actor})", channel.as_str(), outcome.to_sha), Some(serde_json::to_value(&outcome)?)))
+        DoorCommand::HandRollback { channel, target_sha, actor, reason } => {
+            let outcome = hand_rollback(estate_root, channel, &target_sha, &actor, &reason, settings, now_secs)?;
+            Ok(CommandOutput::ok(format!("hand-rolled back {} -> {} (actor={actor}){RESTART_OWED}", channel.as_str(), outcome.to_sha), Some(serde_json::to_value(&outcome)?)))
         }
         DoorCommand::RollbackHold { channel, target_sha, reason, expires_at, clear } => {
             if clear {
@@ -3458,19 +3292,6 @@ pub fn run_door_command(
         }
         DoorCommand::GateUnits { channel, sha, scope, unit_dir, bed } => {
             do_unit_door(estate_root, channel, &sha, scope.as_deref(), unit_dir, Some(bed), settings)
-        }
-        DoorCommand::InstallLandResident { dest_key, repo_dir, queue_dir, unit_dir, tmpdir, enable_boot } => {
-            let mut spec = units::LandResidentUnitSpec::new(dest_key, repo_dir, queue_dir, &settings.units);
-            spec.tmpdir = tmpdir;
-            let dir = unit_dir.unwrap_or_else(|| estate_root.join("systemd").join("user"));
-            let installed = units::install_land_resident_unit(&spec, &dir, enable_boot, &settings.units)?;
-            Ok(CommandOutput::ok(
-                installed.switches.iter().fold(
-                    format!("land-resident installed unit={} path={}", installed.unit_name, installed.unit_path.display()),
-                    |said, line| format!("{said}\n{line}"),
-                ),
-                Some(serde_json::to_value(&installed)?),
-            ))
         }
         DoorCommand::BoxWeight { apply, settings_file, unit_dir } => {
             let sf = settings_file.unwrap_or_else(|| PathBuf::from(crate::probes::resolve_settings_path(&settings.door.fleet_settings_path, "FLEET_HOME", ".fleet")));
@@ -3581,8 +3402,8 @@ fn do_restart_residents(
     let batch_size = batch_size_override.unwrap_or(settings.units.fab_restart_replace_batch_size);
     let replace_plan = units::plan_restart_replace(live_jobs, batch_size, settings.units.fab_restart_replace_interval_secs)?;
     Ok(CommandOutput::ok(
-        format!("planned {} resident restart(s), {} paced replace wave(s) for {} live job(s)", plan.units.len(), replace_plan.waves.len(), replace_plan.total_jobs),
-        Some(serde_json::json!({ "units": plan.units, "skipped": plan.skipped, "replace_plan": replace_plan })),
+        format!("planned {} resident restart(s), {} left out, {} paced replace wave(s) for {} live job(s)", plan.units.len(), plan.skipped.len(), replace_plan.waves.len(), replace_plan.total_jobs),
+        Some(serde_json::json!({ "units": plan.units, "skipped": plan.skipped, "reasons": plan.reasons, "replace_plan": replace_plan })),
     ))
 }
 
@@ -3652,19 +3473,15 @@ mod utf8_slice_tests {
     }
 
     #[test]
-    fn door_settings_overlay_callbound_and_swap_meter_knobs() {
-        let dir = std::env::temp_dir().join(format!("g5-door-swap-meter-{}", std::process::id()));
+    fn door_settings_overlay_the_call_bound() {
+        let dir = std::env::temp_dir().join(format!("g5-door-call-bound-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("settings.json");
         std::fs::write(
             &cfg,
             r#"{
-                "callbound.end_grace_s": 5,
-                "deploy.swap_meter_call_ms": 500,
-                "deploy.swap_meter_every_ms": 100,
-                "deploy.swap_meter_settle_max_s": 30,
-                "deploy.swap_meter_settle_samples": 3
+                "callbound.end_grace_s": 5
             }"#,
         ).unwrap();
         let base = super::DoorSettings {
@@ -3675,17 +3492,6 @@ mod utf8_slice_tests {
         assert_eq!(s.callbound_end_grace_s, 5);
         assert_eq!(super::evaluate_drain_calls(1, 9, &s), super::DrainCallsOutcome::Waiting { active_calls: 1 });
         assert_eq!(super::evaluate_drain_calls(1, 10, &s), super::DrainCallsOutcome::TimedOut { active_calls: 1 });
-
-        // Swap meter: beat over call_ms (600 > 500) resets streak; 3 consecutive <= 500 within 30s settles
-        assert_eq!(s.evaluate_swap_meter(&[Some(100), Some(600), Some(100), Some(100)], 5), (false, 3, 1));
-        assert_eq!(s.evaluate_swap_meter(&[Some(600), Some(100), Some(200), Some(300)], 5), (true, 3, 1));
-        // Exceeding settle_max_s (31 > 30) reads not settled
-        assert_eq!(s.evaluate_swap_meter(&[Some(100), Some(100), Some(100)], 31), (false, 3, 0));
-
-        // swap_meter_every_ms = 0 disables meter (settled immediately)
-        std::fs::write(&cfg, r#"{"deploy.swap_meter_every_ms": 0}"#).unwrap();
-        let off = base.with_fleet_settings(&cfg, 1_700_000_000.0);
-        assert_eq!(off.evaluate_swap_meter(&[None], 999), (true, 0, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

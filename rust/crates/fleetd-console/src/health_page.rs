@@ -1,0 +1,587 @@
+//! WHAT DID NOT READ SAYS SO, WITH ITS WHY. An unread source is never a 0, a "none" or a missing block, and it holds the
+//! headline back from "well". A count that covers less than its window because the front restarted says since when.
+
+use crate::backing::PageData;
+use crate::{look, look_feed};
+use crate::pages_b2::{arr_field, fopt, row_window, sopt, sv, uopt};
+use crate::pages_people_trace::{clip, is_down_intent, is_proven_down, is_trouble};
+use crate::render::{ago_words, esc};
+use fleetd_infra::time::age_m_dh;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+const PATH: &str = "/health";
+/// The page's sections: the word in the address and the word on the tab. The menu's table (crate::navplan) draws them.
+pub(crate) const TABS: [(&str, &str); 4] = [("now", "Now"), ("agents", "Readiness"), ("orca", "Orca"), ("speed", "Speed")];
+/// Under this uptime the counts say they began at the restart.
+const RECENT_START_S: u64 = 1800;
+/// Lines of one kind on Now, agent names in one row, and claims on one page, before the rest is a count and a link.
+const LINES_MAX: usize = 6;
+const NAMES_MAX: usize = 6;
+const CLAIMS_PAGE: usize = 25;
+
+/// The page: the tab its address names.
+pub fn draw(data: &PageData, query: &Map<String, Value>) -> String {
+    let on = look::tab_on(&TABS, query);
+    let ops = Ops::of(data);
+    let body = match on {
+        "agents" => agents(&ops, query),
+        "orca" => orca(data, &ops),
+        "speed" => speed(data),
+        _ => now(data, &ops),
+    };
+    format!(
+        "{}{}",
+        crate::navplan::held_strip("health", on, false),
+        look::sheet(on, &body)
+    )
+}
+
+fn pill(cls: &str, text: &str) -> String { format!("<span class=\"pill {cls}\">{}</span>", esc(text)) }
+fn count(n: usize, one: &str, many: &str) -> String { format!("{n} {}", if n == 1 { one } else { many }) }
+fn ms(v: Option<f64>) -> String { v.map_or_else(|| "not measured".into(), |ms| if ms.fract() == 0.0 { format!("{ms:.0} ms") } else { format!("{ms:.1} ms") }) }
+fn strings<'a>(m: &'a Map<String, Value>, k: &str) -> Vec<&'a str> {
+    m.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect()
+}
+/// The first lines as list items; the rest in a folded detail so nothing is dropped off the page.
+fn items(lines: &[String]) -> String {
+    let mut out: String = lines.iter().take(LINES_MAX).map(|l| format!("<li>{l}</li>")).collect();
+    if lines.len() > LINES_MAX {
+        let rest: String = lines[LINES_MAX..].iter().map(|l| format!("<li>{l}</li>")).collect();
+        let _ = write!(out, "<li><details><summary>and {} more</summary><ul class=\"lines\">{rest}</ul></details></li>", lines.len() - LINES_MAX);
+    }
+    out
+}
+fn unread(what: &str, why: &str) -> String { format!("<p class=\"notice warn\">{} not read: {}</p>", esc(what), esc(why)) }
+
+/// What the agents' own records say, or why they were not read.
+struct Ops<'a> { facts: Option<&'a Map<String, Value>>, why: &'a str }
+
+/// One agent that should be up and is not proven so.
+struct Down { seat: String, state: String, reason: String }
+
+struct Readiness { verdict: String, signals: Vec<(String, String, String)>, down: Vec<Down> }
+
+#[derive(Default)]
+struct Notary { altered: Vec<String>, unproved: Vec<String>, sound: BTreeSet<String>, why: Option<String> }
+
+struct Claim { what: String, holder: String, left_s: Option<u64> }
+
+impl<'a> Ops<'a> {
+    fn of(data: &'a PageData) -> Self {
+        Ops {
+            facts: data.facts.get("ops").and_then(Value::as_object),
+            why: data.facts.get("ops_why").and_then(Value::as_str).unwrap_or("the agents' records are not bound to this console"),
+        }
+    }
+    fn get(&self, k: &str) -> &'a Value { self.facts.and_then(|m| m.get(k)).unwrap_or(&Value::Null) }
+    fn records(&self) -> &'a [Value] { self.get("records").as_array().map_or(&[], Vec::as_slice) }
+
+    fn readiness(&self) -> Option<Readiness> {
+        self.facts?;
+        let state = |r: &Value| match sv(r, "state") { "" => sv(r, "status").to_owned(), s => s.to_owned() };
+        let down = |r: &Value| Down { seat: sv(r, "seat").to_owned(), state: state(r), reason: sv(r, "reason").to_owned() };
+        let read = self.get("readiness");
+        if read.is_object() {
+            let by_seat: BTreeMap<&str, &Value> = self.records().iter().map(|r| (sv(r, "seat"), r)).collect();
+            return Some(Readiness {
+                verdict: sopt(read, "verdict").unwrap_or("CAN'T TELL").to_owned(),
+                signals: arr_field(read, "signals").iter().map(|s| (sv(s, "signal").to_owned(), sv(s, "state").to_owned(), sv(s, "said").to_owned())).collect(),
+                down: arr_field(read, "trouble").iter().filter_map(Value::as_str).map(|seat| by_seat.get(seat).map_or_else(
+                    || Down { seat: seat.to_owned(), state: String::new(), reason: String::new() }, |r| down(r))).collect(),
+            });
+        }
+        // No readiness check is bound: the records and the pane host alone, and the two signals only the check reads say so.
+        let (mut owed, mut working, mut listening, mut put_down, mut trouble) = (0usize, 0usize, 0usize, 0usize, Vec::new());
+        for r in self.records() {
+            let st = state(r);
+            if st.eq_ignore_ascii_case("working") { working += 1; } else if st.eq_ignore_ascii_case("listening") { listening += 1; }
+            if is_down_intent(&st) { put_down += 1; continue; }
+            owed += 1;
+            if is_trouble(&st) { trouble.push(down(r)); }
+        }
+        let pane = match (uopt_of(self.get("panes")), self.get("pane_error").as_str().filter(|s| !s.is_empty())) {
+            (Some(n), _) => ("GREEN", format!("the pane host answered: {n} panes listed")),
+            (None, why) => ("UNKNOWN", why.unwrap_or("pane host is not bound to this console").to_owned()),
+        };
+        let seats = if trouble.iter().any(|d| is_proven_down(&d.state)) { "RED" } else if trouble.is_empty() { "GREEN" } else { "UNKNOWN" };
+        let unbound = "the readiness check is not bound to this console";
+        let signals: Vec<(String, String, String)> = [
+            ("pane host", pane.0, pane.1),
+            ("seats", seats, format!("{} of {owed} owed seats are not proven up", trouble.len())),
+            ("listeners", "GREEN", format!("{working} working, {listening} listening, {put_down} put down on purpose")),
+            ("families", "UNKNOWN", unbound.to_owned()),
+            ("shared checkout", "UNKNOWN", unbound.to_owned()),
+        ].into_iter().map(|(a, b, c)| (a.to_owned(), b.to_owned(), c)).collect();
+        let any = |w: &str| signals.iter().any(|s| s.1 == w);
+        let verdict = if any("RED") { "NOT READY" } else if any("UNKNOWN") { "CAN'T TELL" } else { "READY" };
+        Some(Readiness { verdict: verdict.to_owned(), signals, down: trouble })
+    }
+
+    fn notary(&self) -> Notary {
+        let mut out = Notary::default();
+        if self.facts.is_none() {
+            out.why = Some(self.why.to_owned());
+            return out;
+        }
+        let names: BTreeSet<&str> = self.records().iter().map(|r| sv(r, "seat")).collect();
+        let held = self.get("notary");
+        out.why = sopt(held, "why").map(str::to_owned);
+        let own = self.records().iter().filter_map(|r| {
+            r.get("notary").filter(|n| n.is_object() || n.as_str().is_some_and(|s| !s.is_empty())).map(|n| (sv(r, "seat"), n))
+        });
+        let shared = arr_field(held, "lines").iter().map(|l| (sv(l, "seat"), l)).filter(|(s, _)| s.is_empty() || names.contains(s));
+        for (seat, n) in shared.chain(own) {
+            let line = n.as_str().or_else(|| sopt(n, "line")).map_or_else(
+                || format!("{seat} notary: {} entries recorded; check: {}", uopt(n, "entries").map_or_else(|| "unknown".into(), |e| e.to_string()), sopt(n, "check").unwrap_or("not stated")),
+                str::to_owned,
+            );
+            match n.get("rc").and_then(Value::as_i64) {
+                Some(0) => { out.sound.insert(if seat.is_empty() { line } else { seat.to_owned() }); }
+                Some(1) if !out.altered.contains(&line) => out.altered.push(line),
+                Some(1) => {}
+                _ if line.is_empty() || out.unproved.contains(&line) => {}
+                _ => out.unproved.push(line),
+            }
+        }
+        out
+    }
+
+    /// The live claims, and why the book did not read. Both can hold: a record's own claims stand without the book.
+    fn claims(&self) -> (Vec<Claim>, Option<&'a str>) {
+        let mut out = Vec::new();
+        let own = self.records().iter().flat_map(|r| arr_field(r, "claims").iter().map(|c| (sv(r, "seat"), c)));
+        for (seat, c) in arr_field_of(self.get("claims")).iter().map(|c| ("", c)).chain(own) {
+            let what = c.as_str().or_else(|| sopt(c, "resource")).or_else(|| sopt(c, "what")).unwrap_or("");
+            if what.is_empty() { continue; }
+            let holder = sopt(c, "holder").or_else(|| sopt(c, "seat")).unwrap_or(seat);
+            out.push(Claim { what: what.to_owned(), holder: holder.to_owned(), left_s: c.get("left_s").and_then(uopt_of) });
+        }
+        out.sort_by(|a, b| a.what.cmp(&b.what).then_with(|| a.holder.cmp(&b.holder)));
+        let why = if self.facts.is_none() { Some(self.why) }
+            else if let Some(w) = self.get("claims_why").as_str() { Some(w) }
+            else if self.get("claims").is_null() { Some("no claims book is bound to this page") }
+            else { None };
+        (out, why)
+    }
+
+    /// (tone, word) of Orca's release, and the releases to update at the desktop when the hub's own window is behind.
+    fn orca(&self) -> Option<(&'static str, &'static str)> {
+        let o = self.get("orca");
+        o.is_object().then(|| orca_tone(sv(o, "color")))
+    }
+    fn orca_ask(&self) -> Option<String> {
+        let o = self.get("orca");
+        let gui = arr_field(o, "parts").iter().find(|p| sv(p, "role") == "gui" && sv(p, "color") == "red")?;
+        Some(format!("Update Orca at the desktop, {} to {}", sopt(gui, "version").unwrap_or("an unread release"), sopt(o, "bar").unwrap_or("the newest")))
+    }
+}
+
+fn uopt_of(v: &Value) -> Option<u64> { v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)) }
+fn arr_field_of(v: &Value) -> &[Value] { v.as_array().map_or(&[], Vec::as_slice) }
+fn orca_tone(color: &str) -> (&'static str, &'static str) {
+    match color { "green" => ("ok", "CURRENT"), "red" => ("bad", "BEHIND"), _ => ("warn", "CHECK") }
+}
+
+// -- Now ------------------------------------------------------------------------------------
+
+struct Tile<'a> { id: &'a str, href: &'a str, lab: &'a str, big: String, sub: String, tone: &'a str }
+
+fn tile(t: &Tile<'_>) -> String {
+    let id = if t.id.is_empty() { String::new() } else { format!(" id=\"{}\"", t.id) };
+    format!("<a class=\"tile {}\"{id} href=\"{}\"><span class=\"lab\">{}</span><span class=\"big\">{}</span><span class=\"sub\">{}</span></a>", t.tone, esc(t.href), esc(t.lab), esc(&t.big), esc(&t.sub))
+}
+
+fn now(data: &PageData, ops: &Ops<'_>) -> String {
+    let front_why = (data.state == "unknown").then(|| data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("front gauges unavailable"));
+    let status = data.facts.get("status").and_then(Value::as_str).unwrap_or(if front_why.is_some() { "UNKNOWN" } else { &data.state });
+    let old = data.facts.get("old_orca_daemons").unwrap_or(&Value::Null);
+    let (ready, notary, (claims, claims_why)) = (ops.readiness(), ops.notary(), ops.claims());
+    let ask = ops.orca_ask();
+
+    let mut wrong = Vec::new();
+    // First, as no other tab has them; the readiness signals below are all on theirs.
+    let mut dark: Vec<String> = notary.unproved.iter().map(|l| format!("<a href=\"/signing?tab=agents\">{}</a>", esc(&clip(&unproved_words(l), 240)))).collect();
+    for line in &notary.altered { wrong.push(format!("{} {}", pill("bad", "ALTERED"), esc(&clip(line, 220)))); }
+    if status != "UNKNOWN" {
+        for r in strings(&data.facts, "reasons") {
+            wrong.push(if Some(r) == sopt(old, "line") { old_daemons_line(old) } else { reason_line(r) });
+        }
+    } else if let Some(why) = front_why {
+        dark.push(format!("speed and calls: {}", esc(why)));
+    } else {
+        dark.extend(strings(&data.facts, "reasons").iter().map(|r| esc(r.trim_start_matches("UNKNOWN: "))));
+    }
+    match &ready {
+        Some(r) => {
+            let said = |s: &(String, String, String)| {
+                let line = format!("{}: {}", esc(signal_name(&s.0)), esc(&clip(&signal_words(s), 260)));
+                if s.0 == "seats" { format!("<a id=\"readiness\" href=\"{PATH}?tab=agents\">{line}</a>") } else { line }
+            };
+            wrong.extend(r.signals.iter().filter(|s| s.1 == "RED").map(said));
+            if r.verdict == "NOT READY" && !r.signals.iter().any(|s| s.1 == "RED") { wrong.push("the readiness check says fleet is not ready".into()); }
+            dark.extend(r.signals.iter().filter(|s| s.1 != "RED" && s.1 != "GREEN").map(said));
+            if r.verdict != "READY" && r.verdict != "NOT READY" && r.signals.is_empty() { dark.push("the readiness check could not tell".into()); }
+        }
+        None => dark.push(format!("agents, Orca, notary and claims: {}", esc(ops.why))),
+    }
+    if let Some(why) = notary.why.as_deref().filter(|_| ready.is_some()) { dark.push(format!("the notary logs did not read: {}", esc(why))); }
+    if let Some(why) = claims_why.filter(|_| ready.is_some()) { dark.push(format!("the claims book did not read: {}", esc(why))); }
+    if ask.is_none() {
+        for c in arr_field(ops.get("orca"), "parts").iter().filter(|p| sv(p, "role") == "client" && sv(p, "color") == "red") {
+            wrong.push(format!("Orca on {} runs {}, another release than the hub's window: panes typed there may not reach the hub", esc(sopt(c, "host").unwrap_or("a client")), esc(sopt(c, "version").unwrap_or("an unread release"))));
+        }
+    }
+
+    let gaps = if dark.is_empty() { String::new() } else { format!(" {} not known.", count(dark.len(), "thing is", "things are")) };
+    let (mood, word, says) = if !wrong.is_empty() { (look_feed::Mood::Bad, "Needs attention.", format!("Fleet has {} wrong.{gaps}", count(wrong.len(), "thing", "things"))) }
+        else if !dark.is_empty() { (look_feed::Mood::Unsure, "Can't tell.", format!("Nothing that read is wrong, but{gaps}")) }
+        else if ask.is_some() { (look_feed::Mood::Unsure, "One thing for you.", "Fleet itself is well.".to_owned()) }
+        else { (look_feed::Mood::Good, "Well.", "Fleet is well.".to_owned()) };
+    let mut out = look_feed::verdict(mood, &format!("<b>{word}</b> {}", esc(&says)));
+    let _ = write!(out, "<p class=\"ask\"><b>For you:</b> {}</p>", match &ask {
+        Some(a) => format!("{}{}. Agents never restart it. <a href=\"{PATH}?tab=orca\">What runs what</a>", esc(a), behind_since(ops)),
+        None if ready.is_none() => "not known until the agents' records read.".to_owned(),
+        None => "nothing.".to_owned(),
+    });
+    if !wrong.is_empty() { let _ = write!(out, "<h2>Wrong</h2><ul class=\"lines\">{}</ul>", items(&wrong)); }
+    if !dark.is_empty() { let _ = write!(out, "<h2>Not known</h2><ul class=\"lines\">{}</ul>", items(&dark)); }
+
+    let g = data.facts.get("gauges").unwrap_or(&Value::Null);
+    let bars = data.facts.get("bars").unwrap_or(&Value::Null);
+    // What a line above says is not said again by a reading.
+    let above = |mark: &str| wrong.iter().take(LINES_MAX).chain(dark.iter().take(LINES_MAX)).any(|l| l.contains(mark));
+    let mut tiles = String::new();
+    let speed_tab = format!("{PATH}?tab=speed");
+    let agents_tab = format!("{PATH}?tab=agents");
+    let orca_tab = format!("{PATH}?tab=orca");
+    if !above("id=\"readiness\"") { tiles.push_str(&tile(&match &ready {
+        Some(r) => {
+            let top = groups(&r.down).into_iter().next().map_or(String::new(), |t| format!("; {} for one reason", t.who.len()));
+            let of = r.signals.iter().find(|s| s.0 == "seats").and_then(|s| s.2.split(" of ").nth(1)?.split(' ').next()?.parse::<u64>().ok());
+            Tile { id: "readiness", href: &agents_tab, lab: "Agents not confirmed running", big: r.down.len().to_string(), sub: format!("{}{}", of.map_or_else(|| "of those that should be up".into(), |n| format!("of {n} that should be up")), if r.down.len() > 1 { top } else { String::new() }), tone: if r.down.is_empty() { "" } else { "warn" } }
+        }
+        None => Tile { id: "readiness", href: &agents_tab, lab: "Agents not confirmed running", big: "not read".into(), sub: clip(ops.why, 90), tone: "warn" },
+    })); }
+    let holders: BTreeSet<&str> = claims.iter().map(|c| c.holder.as_str()).collect();
+    tiles.push_str(&tile(&Tile {
+        id: "claims", href: &format!("{PATH}?tab=agents#claims"), lab: "Work reserved by agents",
+        big: match claims_why { Some(_) if claims.is_empty() => "not read".into(), _ => claims.len().to_string() },
+        sub: claims_why.map_or_else(|| format!("by {}", count(holders.len(), "agent", "agents")), |w| clip(w, 90)),
+        tone: if claims_why.is_some() { "warn" } else { "" },
+    }));
+    let bar = sopt(ops.get("orca"), "bar").map_or_else(|| "the newest release is not known".to_owned(), |b| format!("the newest is {b}"));
+    tiles.push_str(&tile(&match ops.orca() {
+        Some((tone, word)) => Tile { id: "orca", href: &orca_tab, lab: "Orca", big: word.to_lowercase(), sub: bar, tone: if tone == "ok" { "" } else { "warn" } },
+        None => Tile { id: "orca", href: &orca_tab, lab: "Orca", big: if ops.facts.is_some() { "no reading".into() } else { "not read".into() }, sub: clip(if ops.facts.is_some() { NO_ORCA } else { ops.why }, 90), tone: if ops.facts.is_some() { "" } else { "warn" } },
+    }));
+    tiles.push_str(&tile(&Tile {
+        id: "notary", href: "/signing", lab: "Agents' signed records",
+        big: if !notary.altered.is_empty() { format!("{} ALTERED", notary.altered.len()) } else if notary.why.is_some() { "not read".into() } else if notary.sound.is_empty() && notary.unproved.is_empty() { "none kept".into() } else { format!("{} sound", notary.sound.len()) },
+        sub: match (&notary.why, notary.unproved.len()) { (Some(w), _) => clip(w, 90), (None, _) => names(&notary.sound) },
+        tone: if !notary.altered.is_empty() || notary.why.is_some() || !notary.unproved.is_empty() { "warn" } else { "" },
+    }));
+    let notes = strings(&data.facts, "notes");
+    let gauge = |lab: &str, p95: &str, n: &str, bar: &str, note: &str| {
+        let (p, limit) = (fopt(g, p95), fopt(bars, bar));
+        let sub = if p.is_some() { format!("19 of 20 are faster; limit {}; {}", ms(limit), uopt(g, n).map_or_else(|| "samples not counted".into(), |n| count(n as usize, "sample", "samples"))) }
+            else { notes.iter().find(|s| s.starts_with(note)).map_or_else(|| front_why.unwrap_or("no sample").to_owned(), |s| s.replace(" (console.page_window_s)", "")) };
+        let over = p.zip(limit).is_none_or(|(p, l)| p > l);
+        tile(&Tile { id: "", href: &speed_tab, lab, big: ms(p), sub, tone: if over { "warn" } else { "" } })
+    };
+    tiles.push_str(&gauge("Hook speed", "hook_p95_ms", "hook_samples", "hook_p95_ms", "hook latency"));
+    tiles.push_str(&gauge("Chat page speed", "chat_page_p95_ms", "chat_page_samples", "chat_p95_ms", "chat page latency"));
+    let lost = uopt(g, "unanswered_calls");
+    if !above(NO_ANSWER) { tiles.push_str(&tile(&Tile {
+        id: "", href: &speed_tab, lab: "Calls unanswered", big: lost.map_or_else(|| "not read".into(), |n| n.to_string()),
+        sub: format!("{}; limit {}", covers(g), uopt(bars, "unanswered_max").map_or_else(|| "not read".into(), |n| n.to_string())),
+        tone: if lost.is_none() || lost > uopt(bars, "unanswered_max") { "warn" } else { "" },
+    })); }
+    let up = uopt(g, "uptime_s");
+    tiles.push_str(&tile(&Tile {
+        id: "", href: &speed_tab, lab: "Front process up", big: up.map_or_else(|| "not read".into(), |s| age_m_dh(s as f64)),
+        sub: format!("process {}; {} calls, {} refused", num(g, "pid"), num(g, "total_calls"), num(g, "refused_calls")),
+        tone: if up.is_none() { "warn" } else { "" },
+    }));
+    let _ = write!(out, "<h2>Readings <small>the front's own status: {}</small></h2><div class=\"tiles\">{tiles}</div>", pill(match status { "ok" => "ok", "UNKNOWN" => "warn", _ => "bad" }, status));
+    out
+}
+
+const NO_ORCA: &str = "nothing read an Orca release: the panes here run in another host, or its sensor is not bound";
+
+fn num(g: &Value, k: &str) -> String { uopt(g, k).map_or_else(|| "not read".into(), |n| n.to_string()) }
+
+/// What a windowed count covers: the window, or less when the front restarted inside it.
+fn covers(g: &Value) -> String {
+    let (up, window) = (uopt(g, "uptime_s"), fopt(g, "window_s").unwrap_or(0.0));
+    match up {
+        Some(s) if s < RECENT_START_S => format!("only since the restart {} ago", ago_words(s)),
+        Some(s) if window <= 0.0 || (s as f64) < window => format!("since the start {} ago", ago_words(s)),
+        Some(_) => format!("in the last {}", ago_words(window as u64)),
+        None => "over an unread time".into(),
+    }
+}
+
+fn names(all: &BTreeSet<String>) -> String {
+    let mut out = all.iter().take(NAMES_MAX).cloned().collect::<Vec<_>>().join(", ");
+    if all.len() > NAMES_MAX { let _ = write!(out, " and {} more", all.len() - NAMES_MAX); }
+    out
+}
+
+fn behind_since(ops: &Ops<'_>) -> String {
+    let age = fopt(ops.get("orca"), "since").zip(fleetd_infra::time::UtcTimestamp::now()).map(|(at, now)| now.as_unix_f64() - at);
+    age.filter(|s| *s >= 0.0).map_or_else(String::new, |s| format!(", waiting {}", age_m_dh(s)))
+}
+
+/// Agents on an old Orca daemon, in one short line: the names and the longest wait.
+fn old_daemons_line(old: &Value) -> String {
+    let who: BTreeSet<String> = arr_field(old, "seats").iter().map(|r| sv(r, "seat").to_owned()).collect();
+    let stuck = uopt(old, "drifted_count").unwrap_or(0) as usize;
+    let mut bits = Vec::new();
+    if !who.is_empty() {
+        let longest = arr_field(old, "seats").iter().filter_map(|r| fopt(r, "age_s")).filter(|s| s.is_finite() && *s >= 0.0).fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.max(s))));
+        bits.push(format!("{} still on an old Orca daemon{}: {}", count(who.len(), "agent", "agents"), longest.map_or_else(String::new, |s| format!(", up to {}", age_m_dh(s))), names(&who)));
+    }
+    if stuck > 0 { bits.push(format!("{} cannot hand over its panes", count(stuck, "Orca daemon", "Orca daemons"))); }
+    if bits.is_empty() { bits.push(sopt(old, "line").unwrap_or("an old Orca daemon").to_owned()); }
+    format!("{} <a href=\"{PATH}?tab=orca\">Orca</a>", esc(&bits.join("; ")))
+}
+
+// -- Agents ---------------------------------------------------------------------------------
+
+/// Agents down for one state and reason.
+struct Group { state: String, reason: String, who: Vec<String> }
+
+/// The reason without the record dump in its tail ("(seen: retired=False; ...)"), so agents down alike count together.
+fn groups(down: &[Down]) -> Vec<Group> {
+    let mut by: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for d in down {
+        let why = d.reason.split(" (seen: ").next().unwrap_or("").trim();
+        by.entry((d.state.to_lowercase(), if why.is_empty() { "its record gives no reason".into() } else { why.to_owned() })).or_default().push(d.seat.clone());
+    }
+    let mut out: Vec<Group> = by.into_iter().map(|((state, reason), who)| Group { state, reason, who }).collect();
+    out.sort_by(|a, b| is_proven_down(&b.state).cmp(&is_proven_down(&a.state)).then_with(|| b.who.len().cmp(&a.who.len())));
+    out
+}
+
+/// What a signal is called on the page.
+fn signal_name(key: &str) -> &str {
+    match key { "pane host" => "Agent windows", "seats" => "Agents", "listeners" => "At work", "families" => "Model families", "shared checkout" => "Shared code folder", other => other }
+}
+
+/// A signal in words a stranger can read. The check's own words (crate::seats_readiness) stay in ?format=json; words this
+/// does not know are shown as they are.
+fn signal_words(s: &(String, String, String)) -> String {
+    let said = signal_said(s);
+    match s.0.as_str() {
+        "seats" => said.strip_suffix(" owed seats are not proven up").and_then(|n| n.split_once(" of "))
+            .map_or_else(|| said.to_owned(), |(n, of)| format!("{n} of the {of} that should be running are not confirmed running")),
+        "families" => family_words(said).unwrap_or_else(|| said.to_owned()),
+        "pane host" => said.strip_prefix("the pane host answered: ").and_then(|r| r.strip_suffix(" panes listed")).map_or_else(|| said.to_owned(), |n| format!("the program that holds them answered: {n} open")),
+        _ => said.to_owned(),
+    }
+}
+
+/// "3 clear, 1 walled (a (WHY)), 4 unknown (b (UNKNOWN), ..), 26 down, written 2m ago": how many can work now, which
+/// cannot and why, which nobody could tell.
+fn family_words(said: &str) -> Option<String> {
+    const WHY: [(&str, &str); 8] = [
+        (" (UNKNOWN)", ""), ("TURN-STARVED", "its turns get no answer"), ("QUOTA-WALL", "its quota is used up"), ("QUOTA-402", "its quota is used up"),
+        ("RATE-LIMITED", "asked to slow down"), ("AUTH-401", "its sign-in is refused"), ("AUTH-UNAVAILABLE", "it cannot sign in"), ("PROXY-COOLDOWN", "resting after errors"),
+    ];
+    let (mut rest, written) = said.split_once(", written ").unwrap_or((said, ""));
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let mut depth = 0i32;
+        let end = rest.char_indices().find(|(_, c)| {
+            depth += match c { '(' => 1, ')' => -1, _ => 0 };
+            *c == ',' && depth == 0
+        }).map_or(rest.len(), |(i, _)| i);
+        let (count, tail) = rest[..end].trim().split_once(' ')?;
+        let count: usize = count.parse().ok()?;
+        let (word, listed) = tail.split_once(" (").map_or((tail, ""), |(w, l)| (w, l.strip_suffix(')').unwrap_or(l)));
+        let names = WHY.iter().fold(listed.to_owned(), |s, (code, plain)| s.replace(code, plain));
+        let names = if names.is_empty() { names } else { format!(": {names}") };
+        out.push(match word {
+            "clear" => format!("{count} can work now{names}"),
+            "walled" => format!("{count} cannot{names}"),
+            "unknown" => format!("{count} not known{names}"),
+            "down" => format!("{count} have no agent running"),
+            _ => return None,
+        });
+        rest = rest.get(end + 1..).unwrap_or("");
+    }
+    Some(format!("{}{}", out.join("; "), if written.is_empty() { String::new() } else { format!(" (read {written})") }))
+}
+
+/// A signed record nobody could check, in one plain sentence: whose, and why.
+fn unproved_words(line: &str) -> String {
+    let Some((seat, rest)) = line.split_once(" notary: ") else { return line.to_owned() };
+    let why = rest.rsplit_once("UNKNOWN: ").map_or(rest, |(_, w)| w);
+    format!("{seat}'s signed record was not checked: {}", look_feed::unchecked(why))
+}
+
+/// A reason of the front's own status without the setting that holds its limit.
+fn reason_words(r: &str) -> String {
+    let Some((head, rest)) = r.split_once(" exceeds ") else { return r.to_owned() };
+    let Some((limit, tail)) = rest.split_once('(').and_then(|(_, l)| l.split_once(')')) else { return r.to_owned() };
+    let head = match head.split_once(' ') {
+        Some(("unanswered", n)) => format!("{NO_ANSWER}: {}", n.trim_start_matches("calls ")),
+        _ => head.replacen(" p95 ", ", 1 in 20 takes longer than ", 1),
+    };
+    format!("{head}, over the limit of {limit}{tail}")
+}
+/// The reason in one line, and which calls it was behind one press: a long list hid the count it belongs to.
+fn reason_line(r: &str) -> String {
+    let said = reason_words(r);
+    let at = said.find("over the limit of ").and_then(|i| said[i..].find(": ").map(|j| i + j)).filter(|i| said.len() - i > 80);
+    let Some(at) = at else { return esc(&clip(&said, 300)) };
+    format!("{}<details><summary>Which</summary>{}</details>", esc(&said[..at]), esc(&clip(&said[at + 2..], 600)))
+}
+const NO_ANSWER: &str = "calls that got no answer";
+
+/// A signal's own words; the seats signal's list of names is the table under it.
+fn signal_said(s: &(String, String, String)) -> &str {
+    if s.0 == "seats" { s.2.split(" proven up: ").next().map_or(s.2.as_str(), |h| if h.len() < s.2.len() { &s.2[..h.len() + " proven up".len()] } else { h }) } else { &s.2 }
+}
+
+fn agents(ops: &Ops<'_>, query: &Map<String, Value>) -> String {
+    let mut out = String::new();
+    match ops.readiness() {
+        None => out.push_str(&format!("<h2 id=\"readiness\">Readiness</h2>{}", unread("Readiness", ops.why))),
+        Some(r) => {
+            let tone = match r.verdict.as_str() { "READY" => "ok", "NOT READY" => "bad", _ => "warn" };
+            let _ = write!(out, "<h2 id=\"readiness\">Readiness {} <small><a href=\"/seats\">every agent</a></small></h2><table>", pill(tone, &r.verdict));
+            for s in &r.signals {
+                let tone = match s.1.as_str() { "GREEN" => "ok", "RED" => "bad", _ => "warn" };
+                let _ = write!(out, "<tr><td class=\"key\">{} <b>{}</b></td><td>{}</td></tr>", pill(tone, &s.1), esc(signal_name(&s.0)), esc(&clip(&signal_words(s), 600)));
+            }
+            out.push_str("</table>");
+            if !r.down.is_empty() {
+                let _ = write!(out, "<h2>Not confirmed running <small>{}, by reason</small></h2><table><tr><th>Agents</th><th>State</th><th>Why</th><th>Who</th></tr>", r.down.len());
+                for g in groups(&r.down) {
+                    let named = |who: &[String]| esc(&who.iter().map(|w| if g.state.is_empty() || g.state == "unknown" { w.clone() } else { format!("{w} ({})", g.state) }).collect::<Vec<_>>().join(", "));
+                    let who = if g.who.len() <= NAMES_MAX { named(&g.who) } else { format!("<details><summary>{} names</summary>{}</details>", g.who.len(), named(&g.who)) };
+                    let _ = write!(out, "<tr><td data-l=\"Agents\" class=\"num\">{}</td><td data-l=\"State\">{}</td><td data-l=\"Why\">{}</td><td data-l=\"Who\">{who}</td></tr>", g.who.len(), pill(if is_proven_down(&g.state) { "bad" } else { "warn" }, if g.state.is_empty() { "no record" } else { &g.state }), esc(&clip(&g.reason, 300)));
+                }
+                out.push_str("</table>");
+            }
+        }
+    }
+    let (claims, why) = ops.claims();
+    let _ = write!(out, "<h2 id=\"claims\">Claims <small>the work each agent has reserved, so no other starts it</small></h2>");
+    if let Some(why) = why { out.push_str(&unread("The claims book", why)); }
+    if claims.is_empty() {
+        if why.is_none() { out.push_str("<p class=\"sub\">No live claims.</p>"); }
+        return out;
+    }
+    let (shown, nav) = row_window(&claims, query, "claims", PATH, CLAIMS_PAGE);
+    out.push_str("<table><tr><th>What</th><th>Held by</th><th>Left</th></tr>");
+    for c in shown {
+        let _ = write!(out, "<tr><td data-l=\"What\"><code>{}</code></td><td data-l=\"Held by\">{}</td><td data-l=\"Left\">{}</td></tr>", esc(&c.what), esc(if c.holder.is_empty() { "not named" } else { &c.holder }), c.left_s.map_or_else(|| "not stated".into(), ago_words));
+    }
+    let _ = write!(out, "</table>{nav}");
+    out
+}
+
+// -- Orca -----------------------------------------------------------------------------------
+
+fn orca(data: &PageData, ops: &Ops<'_>) -> String {
+    let mut out = String::new();
+    let o = ops.get("orca");
+    if let Some((tone, word)) = ops.orca() {
+        // Each part's words repeat where the newest release was read; the heading says it once.
+        let from = format!(" ({})", sv(o, "bar_from"));
+        let plain = |s: &str| esc(&clip(&s.replace(&from, ""), 600));
+        let _ = write!(out, "<section data-sensor=\"orca-version\"><h2>Orca release {} <small>{}</small></h2>", pill(tone, word),
+            sopt(o, "bar").map_or_else(|| "the newest release is not known".into(), |b| format!("the newest is {}, from {}", esc(b), esc(sopt(o, "bar_from").and_then(|f| f.split(" (").next()).unwrap_or("an unnamed source")))));
+        if let Some(a) = ops.orca_ask() { let _ = write!(out, "<p class=\"ask\"><b>For you:</b> {}{}.</p>", esc(&a), behind_since(ops)); }
+        let parts = arr_field(o, "parts");
+        let _ = write!(out, "<p class=\"sub\">{}</p>", plain(sv(o, "detail")));
+        if !parts.is_empty() {
+            out.push_str("<table><tr><th>What</th><th>Runs</th><th>Reading</th></tr>");
+            for p in parts {
+                let (tone, word) = orca_tone(sv(p, "color"));
+                let what = match sv(p, "role") { "gui" => "the hub's window".to_owned(), "daemon" => "a pane daemon".to_owned(), "client" => format!("the window on {}", sopt(p, "host").unwrap_or("a client")), r => r.to_owned() };
+                let _ = write!(out, "<tr><td class=\"key\" data-l=\"What\">{} {}</td><td data-l=\"Runs\">{}</td><td data-l=\"Reading\">{}</td></tr>", pill(tone, word), esc(&what), esc(sopt(p, "version").unwrap_or("not read")), plain(sv(p, "detail")));
+            }
+            out.push_str("</table>");
+        }
+        out.push_str("</section>");
+    } else {
+        out.push_str(&format!("<h2>Orca release</h2><p class=\"sub\">{}.</p>", esc(if ops.facts.is_some() { NO_ORCA } else { ops.why })));
+    }
+    let Some(old) = data.facts.get("old_orca_daemons").filter(|v| v.is_object()) else {
+        out.push_str(&format!("<h2>Agents on an old daemon</h2>{}", unread("Which daemon each agent runs on was", "no daemon sensor answered this console")));
+        return out;
+    };
+    let (tone, word) = match sopt(old, "status").unwrap_or("ok") { "overdue" => ("bad", "OVERDUE"), "drifted" => ("bad", "STUCK"), "stale" => ("warn", "MIXED"), _ => ("ok", "CLEAN") };
+    let mut rows = String::new();
+    for r in arr_field(old, "seats") {
+        let exe = sopt(r, "daemon_exe").or_else(|| sopt(r, "host_exe")).unwrap_or("not read");
+        let age = fopt(r, "age_s").filter(|v| v.is_finite() && *v >= 0.0).map(|s| format!(", age {}", age_m_dh(s))).unwrap_or_default();
+        let late = if r.get("overdue").and_then(Value::as_bool) == Some(true) { " (OVERDUE)" } else { "" };
+        let _ = write!(rows, "<li>{}: <span title=\"{}\">daemon {}</span>, since {}{age}{late}</li>", esc(sopt(r, "seat").unwrap_or("not named")), esc(exe), esc(sopt(r, "daemon_version").unwrap_or("release not read")), esc(sopt(r, "since_iso").unwrap_or("a time not read")));
+    }
+    for d in arr_field(old, "drifted_daemons") {
+        let _ = write!(rows, "<li>daemon {} process {}: its start time drifted {} ms (limit {} ms), so it is STUCK and cannot hand over its panes</li>", esc(sopt(d, "version").unwrap_or("release not read")), num(d, "pid"), num(d, "drift_ms"), num(d, "limit_ms"));
+    }
+    let body = if rows.is_empty() { format!("<p class=\"sub\">{}</p>", esc(sopt(old, "line").unwrap_or("0 seats on an old Orca daemon"))) } else { format!("<ul class=\"lines\">{rows}</ul>") };
+    let _ = write!(out, "<section data-sensor=\"old-orca-daemons\"><h2>Agents on an old daemon {}</h2>{body}</section>", pill(tone, word));
+    out
+}
+
+// -- Speed ----------------------------------------------------------------------------------
+
+fn speed(data: &PageData) -> String {
+    if data.state == "unknown" {
+        return format!("<h2>Speed</h2>{}", unread("The front's gauges were", data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("front gauges unavailable")));
+    }
+    let null = Value::Null;
+    let (g, bars, con) = (data.facts.get("gauges").unwrap_or(&null), data.facts.get("bars").unwrap_or(&null), data.facts.get("console").unwrap_or(&null));
+    let mut out = format!("<h2>Speed <small>measured {}</small></h2><table><tr><th>What</th><th>Half are faster than</th><th>19 of 20 are faster than</th><th>Limit</th><th>Samples</th><th>Newest</th></tr>", esc(&covers(g)));
+    for (what, half, most, limit, n, newest) in [
+        ("Hooks", "hook_p50_ms", "hook_p95_ms", "hook_p95_ms", "hook_samples", "hook_newest_age_s"),
+        ("Chat page", "chat_page_p50_ms", "chat_page_p95_ms", "chat_p95_ms", "chat_page_samples", "chat_page_newest_age_s"),
+    ] {
+        let _ = write!(out, "<tr><td data-l=\"What\"><b>{what}</b></td><td data-l=\"Half faster than\">{}</td><td data-l=\"19 of 20 faster than\">{}</td><td data-l=\"Limit\">{}</td><td data-l=\"Samples\">{}</td><td data-l=\"Newest\">{}</td></tr>",
+            ms(fopt(g, half)), ms(fopt(g, most)), ms(fopt(bars, limit)), num(g, n), fopt(g, newest).map_or_else(|| "none since the start".into(), |s| format!("{} ago", ago_words(s.max(0.0) as u64))));
+    }
+    out.push_str("</table>");
+    let notes: Vec<String> = strings(&data.facts, "notes").iter().map(|n| esc(n)).collect();
+    if !notes.is_empty() { let _ = write!(out, "<ul class=\"lines\">{}</ul>", items(&notes)); }
+    let row = |k: &str, v: String| format!("<dt>{k}</dt><dd>{}</dd>", esc(&v));
+    let _ = write!(out, "<div class=\"two\"><div><h2>Front process</h2><dl>{}{}{}{}{}{}{}</dl></div><div><h2>Console</h2><dl>{}{}{}{}</dl></div></div>",
+        row("Process", num(g, "pid")), row("Up", uopt(g, "uptime_s").map_or_else(|| "not read".into(), |s| age_m_dh(s as f64))),
+        row("Calls", num(g, "total_calls")), row("Refused", num(g, "refused_calls")),
+        row("Unanswered", format!("{} (limit {})", num(g, "unanswered_calls"), num(bars, "unanswered_max"))),
+        row("Connections that said nothing", num(g, "silent_dials")), row("Frames refused", num(g, "refused_frames")),
+        row("Pages drawn", num(con, "draws")), row("Middle draw", ms(fopt(con, "median_build_ms"))),
+        row("Listener refusals", num(con, "listener_refusals")), row("Listens on", format!("{}:{}", sopt(con, "bind").unwrap_or("not read"), num(con, "port"))));
+    for (title, key) in [("Unanswered calls", "unanswered"), ("Refused frames", "refused")] {
+        let lines: Vec<String> = arr_field(g, key).iter().rev().filter_map(|c| serde_json::from_value::<crate::health::UnansweredCall>(c.clone()).ok()).map(|c| esc(&crate::health::name_call(&c))).collect();
+        if !lines.is_empty() { let _ = write!(out, "<h2>{title}</h2><ul class=\"lines\">{}</ul>", items(&lines)); }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stranger_can_read_what_the_checks_say() {
+        assert_eq!(family_words("3 clear, 1 walled (glm53 (TURN-STARVED)), 4 unknown (a (UNKNOWN), b (UNKNOWN), 2 more), 26 down, written 2m ago").unwrap(),
+            "3 can work now; 1 cannot: glm53 (its turns get no answer); 4 not known: a, b, 2 more; 26 have no agent running (read 2m ago)");
+        assert_eq!(family_words("the readiness check is not bound"), None, "words of another shape are shown as they are");
+        let seats = ("seats".to_owned(), "UNKNOWN".to_owned(), "50 of 68 owed seats are not proven up: a (unknown), b (gone)".to_owned());
+        assert_eq!(signal_words(&seats), "50 of the 68 that should be running are not confirmed running");
+        assert_eq!(unproved_words("x notary: entry count unknown; no witnessed head; check: UNKNOWN: the log could not be proved within the status byte budget (notary.prefix_hash_bytes); use --audit"),
+            "x's signed record was not checked: it is too long to check on every look");
+        assert_eq!(reason_words("unanswered calls 1 exceeds console.health_unanswered_max (0): work.list at 10:51:36Z"), "calls that got no answer: 1, over the limit of 0: work.list at 10:51:36Z");
+        assert_eq!(reason_line("unanswered calls 1 exceeds console.health_unanswered_max (0): work.list at 10:51:36Z"), "calls that got no answer: 1, over the limit of 0: work.list at 10:51:36Z");
+        let many = format!("unanswered calls 256 exceeds console.health_unanswered_max (0): {}", "hello at 15:23:01Z; ".repeat(9));
+        assert!(reason_line(&many).starts_with("calls that got no answer: 256, over the limit of 0<details><summary>Which</summary>hello at"), "{}", reason_line(&many));
+    }
+}

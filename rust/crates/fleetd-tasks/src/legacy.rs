@@ -8,7 +8,7 @@
 
 use crate::argv::Parsed;
 use crate::clock::now;
-use crate::record::{closed, s, Row};
+use crate::record::{closed, s, Record, Row};
 use crate::text::{self, repr};
 use crate::union::{Paths, Rows};
 use crate::verbs::{bare_verdict, flag, hold_why, plain, row_evidence, switch, truthy, CLAIM_REF, REFS_MAX};
@@ -28,14 +28,91 @@ pub(crate) fn open(row: &Row) -> bool {
     LEGACY_OPEN.contains(&s(row, "status"))
 }
 
+/// The one tie-break between an id's two records, which every reader and writer of either asks: the native record, live or closed.
 pub(crate) fn pick(native: Option<&Row>, legacy: Option<&Row>) -> Home {
     match (native, legacy) {
-        (Some(n), _) if !closed(n) => Home::Native,
-        (_, Some(l)) if open(l) => Home::Legacy,
+        (Some(n), Some(l)) if closed(n) && open(l) && !written_by_close(n, l) => Home::Legacy,
+        (Some(n), Some(l)) if closed(n) && written_after_close(n, l) => Home::Legacy,
         (Some(_), _) => Home::Native,
-        (_, Some(_)) => Home::Legacy,
-        _ => Home::Absent,
+        (None, Some(_)) => Home::Legacy,
+        (None, None) => Home::Absent,
     }
+}
+
+/// Who a routed row says wrote it and when: each record on it that names a writer (`by`) beside a time (`ts` or `at`): a
+/// comment, an observation, a correction, a rank; and its close. The union folds no history, so this is what it can say.
+pub(crate) fn writes(row: &Row) -> Vec<(String, f64)> {
+    fn walk(v: &Value, out: &mut Vec<(String, f64)>) {
+        match v {
+            Value::Array(all) => all.iter().for_each(|v| walk(v, out)),
+            Value::Object(m) => {
+                if let (Some(by), Some(at)) = (m.get("by").and_then(Value::as_str), first_stamp(m, &["ts", "at"])) {
+                    out.push((by.to_owned(), at));
+                }
+                m.values().for_each(|v| walk(v, out));
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    row.values().for_each(|v| walk(v, &mut out));
+    out.extend(row.get("closed_by").and_then(Value::as_str).map(str::to_owned).zip(first_stamp(row, &["closed_at"])));
+    out
+}
+
+/// A routed row's last write, by its own stamp.
+pub(crate) fn last_write(row: &Row) -> Option<f64> {
+    first_stamp(row, &["last_updated"])
+}
+
+fn stamp_of(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|n| n.is_finite()).or_else(|| v.as_str().and_then(crate::clock::parse_stamp))
+}
+
+/// First non-null stamp field present on `row`; a present but unparseable field yields None rather than falling back to
+/// an older creation stamp (`ts`).
+fn first_stamp(row: &Row, keys: &[&str]) -> Option<f64> {
+    for k in keys {
+        if let Some(v) = row.get(*k).filter(|v| !v.is_null()) {
+            return stamp_of(v);
+        }
+    }
+    None
+}
+
+fn close_stamps(native: &Row, legacy: &Row) -> (Option<f64>, Option<f64>) {
+    let closed_at = match native.get("closed").and_then(|c| c.get("at")).filter(|v| !v.is_null()) {
+        Some(v) => stamp_of(v),
+        None => first_stamp(native, &["at", "ts"]),
+    };
+    let written = first_stamp(legacy, &["last_updated", "closed_at", "at", "ts"]);
+    (written, closed_at)
+}
+
+/// Whether the open copy `legacy` is as old as `native`'s close, by both rows' own stamps: a routed row's last write is its
+/// `last_updated`, and either row's else its `at` or `ts`.
+fn written_by_close(native: &Row, legacy: &Row) -> bool {
+    matches!(close_stamps(native, legacy), (Some(written), Some(closed)) if written <= closed)
+}
+
+/// Whether `legacy` was written strictly after `native`'s close, by both rows' own stamps.
+fn written_after_close(native: &Row, legacy: &Row) -> bool {
+    matches!(close_stamps(native, legacy), (Some(written), Some(closed)) if written > closed)
+}
+
+/// The routed rows that speak for their id ([`pick`]), open and closed.
+pub(crate) fn routed<'a>(rows: &'a Rows, record: &'a Record) -> impl Iterator<Item = (&'a str, &'a Row)> {
+    rows.rows.iter().map(|(id, row)| (id.as_str(), &**row)).filter(|(id, row)| pick(record.get(id), Some(*row)) == Home::Legacy)
+}
+
+/// Whether a routed row was continued as another row, which speaks for it.
+pub(crate) fn continued(row: &Row) -> bool {
+    row.get("continued_as").is_some_and(truthy)
+}
+
+/// The open rows only the routed union holds: those of [`routed`] that are open and not continued as another row.
+pub(crate) fn routed_open<'a>(rows: &'a Rows, record: &'a Record) -> impl Iterator<Item = (&'a str, &'a Row)> {
+    routed(rows, record).filter(|(_, row)| open(row) && !continued(row))
 }
 
 pub(crate) fn home(rows: &Rows, paths: &Paths, id: &str) -> Result<(PathBuf, String), String> {
@@ -91,9 +168,17 @@ pub(crate) struct Write {
     ref_paths: Vec<String>,
     because: String,
     moved: Option<String>,
+    /// task/6062: `standdown`'s ask. `--until` as it was written (None for `--end WHY`, which takes the hold off), the
+    /// deadline once parsed, and the first words of an ended hold's reason.
+    until_asked: Option<String>,
+    end: bool,
+    until: Option<f64>,
+    was: Option<String>,
     /// The rank the door mints into this write's `observed` record (the sig-v2 epistemic-rank port): `told` for
     /// the CLI door, `measured` for an in-process machine write. Set by the caller, never read from the request.
     pub(crate) observed_rank: &'static str,
+    /// The lead's close ends a pending proposal, which is the check a hold asks for (`close::Decision::confirms`).
+    pub(crate) confirms: bool,
 }
 
 impl Write {
@@ -107,6 +192,8 @@ impl Write {
         let (priority, project) = (flag(&got.opts, "priority").map(str::to_owned), flag(&got.opts, "project").map(str::to_owned));
         let (add_labels, remove_labels) = crate::update::label_args(got);
         let ref_paths = crate::update::ref_asked(got);
+        // task/6062: `standdown ID --end WHY` takes a hold off, so its text is the flag's and it stands alone.
+        let end = verb == "standdown" && got.opts.contains_key("end");
         let note = match verb {
             "update" if !ref_paths.is_empty() => "ref update".to_owned(),
             "update" if project.is_some() => "project move".to_owned(),
@@ -114,8 +201,12 @@ impl Write {
             "update" => format!("priority {}", priority.as_deref().unwrap_or_default()),
             "observed" => flag(&got.opts, "evidence").unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "),
             "claim" => String::new(),
+            "standdown" if end => flag(&got.opts, "end").unwrap_or("").to_owned(),
             _ => got.text.join(" "),
         };
+        if end && note.trim().is_empty() {
+            return Err("--end needs the reason the hold ended".to_owned());
+        }
         if verb != "claim" && note.trim().is_empty() {
             return Err(format!("a {verb} needs nonempty {}", if verb == "observed" { "evidence" } else { "text" }));
         }
@@ -140,7 +231,12 @@ impl Write {
             ref_paths,
             because: crate::update::because(got),
             moved: None,
+            until_asked: (verb == "standdown" && !end).then(|| flag(&got.opts, "until").unwrap_or("").to_owned()),
+            end,
+            until: None,
+            was: None,
             observed_rank: "told",
+            confirms: false,
         })
     }
 
@@ -198,6 +294,30 @@ impl Write {
             row.insert("comments".into(), Value::Array(comments));
             return Ok(Some(row));
         }
+        if self.verb == "standdown" {
+            // task/6062: the hold is written in the ledger the row lives in, by the shapes the native record writes
+            // (crate::update::hold_over and end_hold), so a row the stand-down verb once refused by name ("no task
+            // <id> in the native record") can be stood down, renewed and ended like a native one.
+            if !open(prev) {
+                return Err(format!("{id} is {status}; nothing to stand down"));
+            }
+            let mut row = derived(prev, now);
+            if self.end {
+                let Some(hold) = crate::update::hold_of(prev) else { return Err(format!("{id} is not stood down")); };
+                self.was = Some(crate::update::was_held(hold));
+                crate::update::end_hold(&mut row, &by, &self.note, now)?;
+                return Ok(Some(row));
+            }
+            let until = crate::update::until_of(self.until_asked.as_deref().unwrap_or_default(), now)?;
+            let hold = Value::Object(crate::update::hold_over(prev, &self.note, &by, until, now));
+            let same = |key: &str| prev.get("standdown").and_then(|h| h.get(key)) == hold.get(key);
+            if same("reason") && same("until") && same("by") {
+                return Ok(None);
+            }
+            self.until = Some(until);
+            row.insert("standdown".into(), hold);
+            return Ok(Some(row));
+        }
         if !open(prev) {
             return Err(format!("{id} is already {status}; nothing was recorded"));
         }
@@ -214,7 +334,7 @@ impl Write {
             return Err(format!("{} says only that the work is finished, and a close must say what was observed: name the path, the command, the count, the row or job id, or the quoted output that settles it (task/1117)", repr(&note)));
         }
         let mut labels: Vec<Value> = prev.get("labels").and_then(Value::as_array).cloned().unwrap_or_default();
-        let held = (self.verb == "close" && !self.qa.is_empty()).then(|| hold_why(prev, &note, self.fold.as_ref(), self.proof.is_some())).flatten();
+        let held = (self.verb == "close" && !self.qa.is_empty()).then(|| hold_why(prev, &note, self.fold.as_ref(), self.proof.is_some() || self.confirms)).flatten();
         if let Some(why) = held {
             let asked = prev.get("qa_close").filter(|q| q.is_object());
             if labels.iter().any(|l| l.as_str() == Some(self.qa.as_str())) && asked.and_then(|a| a.get("reason")).and_then(Value::as_str) == Some(note.as_str()) {
@@ -238,6 +358,9 @@ impl Write {
                 observed["commit"] = proof.clone();
             }
             seen.insert("observed".into(), observed);
+            if crate::verbs::close::reverted(self.observed_rank, &note) {
+                seen.remove("close_proposal");
+            }
             labels.retain(|l| self.qa.is_empty() || l.as_str() != Some(self.qa.as_str()));
             seen.insert("labels".into(), Value::Array(labels));
             seen.remove("qa_close");
@@ -321,6 +444,8 @@ impl Write {
         }
         match self.verb.as_str() {
             "claim" => format!("{id} is yours ({CLAIM_REF}{})", self.by),
+            "standdown" if self.end => format!("stand-down ended {id} (was: {})", self.was.as_deref().unwrap_or("")),
+            "standdown" => format!("stood down {id} until {}", crate::clock::iso(self.until.unwrap_or(self.now))),
             "observed" if self.observed_close => format!("observed and closed {id}"),
             "observed" => format!("observed {id}"),
             "comment" => format!("commented on {id}"),

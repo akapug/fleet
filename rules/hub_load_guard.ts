@@ -97,8 +97,19 @@ function escapeRe(text: string): string {
   return text.replace(/[\\^$.*+?()[\]{}|-]/g, "\\$&");
 }
 
-/** First configured hub-load phrase matched with letter boundaries (so `load` matches `load`, `load5`, `HUB_LOAD`
- *  while never matching `download`, `payload`, `reload`, `workload`, `loaded`; `pinned` never matches `unpinned`). */
+/** A cause said in words. The noun alone ("asks for a cause") claims none. */
+const CAUSE = /\b(?:because|due to|caus(?:ed|ing) by|the cause (?:is|was)|causes|driven by|comes? from|came from|mostly from|explains|why|culprit|to blame)\b|\bit(?: is|'s|\u2019s) [^.!?\n]{0,80}, not\b/i;
+const QUOTES = "\"'`\u201c\u201d";
+
+/** A cause stands in the line that holds `low[start, end)`, and the phrase is no quoted name ("hub load", a rule). */
+function causeBeside(low: string, start: number, end: number): boolean {
+  if (start > 0 && end < low.length && QUOTES.includes(low[start - 1]) && QUOTES.includes(low[end])) return false;
+  const to = low.indexOf("\n", end);
+  return CAUSE.test(low.slice(low.lastIndexOf("\n", start) + 1, to < 0 ? low.length : to));
+}
+
+/** First configured hub-load phrase with a cause beside it, matched with letter boundaries (so `load` matches
+ *  `load`, `load5`, `HUB_LOAD` while never matching `download`, `payload`, `reload`, `workload`, `loaded`; `pinned` never matches `unpinned`). */
 function matchedTrigger(text: string, words: readonly string[]): string | null {
   const low = text.toLowerCase();
   for (let i = 0; i < words.length; i++) {
@@ -115,7 +126,7 @@ function matchedTrigger(text: string, words: readonly string[]): string | null {
       const end = start + m[0].length;
       const leftOk = start === 0 || !isAsciiLetter(low.charCodeAt(start - 1));
       const rightOk = end >= low.length || !isAsciiLetter(low.charCodeAt(end));
-      if (leftOk && rightOk) return phrase;
+      if (leftOk && rightOk && causeBeside(low, start, end)) return phrase;
       re.lastIndex = start + 1;
     }
   }
@@ -354,8 +365,8 @@ export function judge(facts: Facts, host: Host): Verdict {
     ? " (Stop is refused once; a re-stop passes.)"
     : " Include busy/visible/unattributed/births from this turn's reading in the post.";
   const reason = missingInText.length > 0
-    ? `${TAG} You explained hub load (matched: ${trigger}) without the four reaper figures (missing: ${missingInText.join(", ")}). Run \`${cmd}\` first and cite busy/visible/unattributed/births read this turn.${stopTail}`
-    : `${TAG} You explained hub load (matched: ${trigger}) with figures not read this turn (missing from this turn's tool output: ${notReadMissing.join(", ")}). Run \`${cmd}\` first and cite the current reading.${stopTail}`;
+    ? `${TAG} You gave a cause for the hub's load (matched: ${trigger}) without the four reaper figures (missing: ${missingInText.join(", ")}). Run \`${cmd}\` first and cite busy/visible/unattributed/births read this turn.${stopTail}`
+    : `${TAG} You gave a cause for the hub's load (matched: ${trigger}) with figures not read this turn (missing from this turn's tool output: ${notReadMissing.join(", ")}). Run \`${cmd}\` first and cite the current reading.${stopTail}`;
 
   return {
     kind: "refuse",

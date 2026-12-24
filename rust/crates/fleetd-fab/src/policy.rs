@@ -29,6 +29,9 @@ pub const ADMIN_OPERATOR_CAPS: &[&str] = &[
 
 pub const ADMIN_GRANTLESS_REPO_CAPS: &[&str] = &["job.read"];
 
+/// The rights that let a principal land in a repo: either one is enough.
+pub const LAND_CAPS: &[&str] = &["job.land", "land.write"];
+
 /// Capabilities that a holder may delegate via `grant.share` / `grant.unshare`.
 pub const SHAREABLE_CAPS: &[&str] = &[
     "source.read", "input.read", "job.submit", "job.read", "room.use", "worktree.use",
@@ -223,7 +226,7 @@ impl PolicyEngine {
             .unwrap_or(store.snapshot())
             .jobs
             .get(job_id)
-            .ok_or_else(|| FabError::not_found(format!("job '{job_id}' not found")))?;
+            .ok_or_else(|| FabError::no_job(job_id))?;
         if request_project != job.project {
             self.ensure_credential_stands(store, actor)?;
             return Err(FabError::forbidden("DENIED"));
@@ -236,6 +239,23 @@ impl PolicyEngine {
             Some(&job.repo),
         )?;
         Ok(beyond)
+    }
+
+    /// Whether any standing principal holds a land right on this repo, as `authorize` reads one. Where none does, a land key
+    /// cannot be told right from wrong.
+    pub fn land_right_held(store: &dyn FabStore, project: &str, repo: &str) -> bool {
+        let snap = store.snapshot();
+        snap.grants.iter().any(|g| {
+            !g.revoked && LAND_CAPS.contains(&g.capability.as_str())
+                && g.project.as_deref().is_none_or(|p| p == project) && g.repo.as_deref() == Some(repo)
+                && snap.principals.get(&g.principal).is_some_and(|p| p.active)
+        })
+    }
+
+    /// The registered repos no standing principal may land in, as project/repo.
+    pub fn repos_without_land_right(store: &dyn FabStore) -> Vec<String> {
+        store.snapshot().repos.values().filter(|r| !Self::land_right_held(store, &r.project, &r.name))
+            .map(|r| format!("{}/{}", r.project, r.name)).collect()
     }
 
     /// Validate that `capability` is known in the capability taxonomy.
@@ -271,9 +291,15 @@ pub fn op_uses_key_as_idempotency(op: &str, params: &Value) -> bool {
         "job.submit" | "job.cancel" | "job.reconcile" | "agreement.publish" | "trunk.declare" => {
             true
         }
-        "config.set" => params.get("doc").is_some(),
+        "config.set" => sets_project_config(params),
         _ => false,
     }
+}
+
+/// Whether a config.set writes a project's own config document, whole (`doc`) or one setting of it (`path`), rather than
+/// a service-wide key: its `key` is then the idempotency key.
+pub fn sets_project_config(params: &Value) -> bool {
+    params.get("doc").is_some() || params.get("path").is_some()
 }
 
 pub fn extract_idempotency_key<'a>(op: &str, params: &'a Value) -> Option<&'a str> {
@@ -298,6 +324,11 @@ pub fn canonical_payload_hash(op: &str, params: &Value) -> Result<String, FabErr
         if op == "job.submit" {
             obj.remove("keep_on_loss");
             obj.remove("attached");
+            // Who a job is for is read from the caller's branches and environment: a branch cut at the same commit
+            // changes it, so the same submit under the same key would be refused as another.
+            for hint in ["serves", "lane_head", "supersede_key"] {
+                obj.remove(hint);
+            }
         }
     }
     let envelope = serde_json::json!({

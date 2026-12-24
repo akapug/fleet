@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -237,6 +238,133 @@ func TestMeldAgreeForeignBindingSemanticsAndNoUpload(t *testing.T) {
 			if tgt != "target/reviewed" {
 				t.Fatalf("stray source.check against %q (all=%v)", tgt, got)
 			}
+		}
+	})
+}
+
+func TestMeldCasesAllowsProjectAndRefusesForeignBinding(t *testing.T) {
+	tip := strings.Repeat("e", 40)
+	casesFake := func(t *testing.T, state string, gotArgs *[]string) (string, func() []string) {
+		t.Helper()
+		return meldFake(t, state, tip, func(req, resp map[string]any) {
+			if req["op"] == "chat.meld" {
+				if raw, ok := req["args"].([]any); ok {
+					args := make([]string, 0, len(raw))
+					for _, a := range raw {
+						args = append(args, fmt.Sprint(a))
+					}
+					*gotArgs = args
+				}
+				data := resp["data"].(map[string]any)
+				data["posts"] = []any{}
+				data["lines"] = []string{"PLAN CASES: ok"}
+			}
+		})
+	}
+
+	t.Run("cases --project passes through to server via CLI", func(t *testing.T) {
+		inDir(t, t.TempDir())
+		state := t.TempDir()
+		key := seatKey(t, state)
+		var gotArgs []string
+		sock, ops := casesFake(t, state, &gotArgs)
+		stdout, stderr, rc := runCLI(t, "", "chat", "meld", "--sock", sock, "--key-file", key,
+			"cases", "--project", "foo")
+		if rc != 0 || strings.Join(ops(), ",") != "chat.meld" || !strings.Contains(stdout, "PLAN CASES: ok") {
+			t.Fatalf("rc=%d ops=%q stdout=%q stderr=%q", rc, strings.Join(ops(), ","), stdout, stderr)
+		}
+		want := []string{"cases", "--project", "foo"}
+		if !reflect.DeepEqual(gotArgs, want) {
+			t.Fatalf("chat.meld args=%v, want %v", gotArgs, want)
+		}
+	})
+
+	t.Run("cases --project with --seat and --json passes through via CLI", func(t *testing.T) {
+		inDir(t, t.TempDir())
+		state := t.TempDir()
+		key := seatKey(t, state)
+		var gotArgs []string
+		sock, ops := casesFake(t, state, &gotArgs)
+		_, stderr, rc := runCLI(t, "", "chat", "meld", "--sock", sock, "--key-file", key,
+			"--seat", "alice", "cases", "--project", "foo", "--json")
+		if rc != 0 || strings.Join(ops(), ",") != "chat.meld" {
+			t.Fatalf("rc=%d ops=%q stderr=%q", rc, strings.Join(ops(), ","), stderr)
+		}
+		want := []string{"--seat", "alice", "cases", "--project", "foo", "--json"}
+		if !reflect.DeepEqual(gotArgs, want) {
+			t.Fatalf("chat.meld args=%v, want %v", gotArgs, want)
+		}
+	})
+
+	t.Run("cases --project passes through via chatMeldCall", func(t *testing.T) {
+		inDir(t, t.TempDir())
+		state := t.TempDir()
+		var gotArgs []string
+		sock, ops := casesFake(t, state, &gotArgs)
+		transport := chatTransport{sock: sock, keyFile: seatKey(t, state), timeoutMs: 2000}
+		rc := chatMeldCall(transport, map[string]any{"via": "meld", "args": []string{"cases", "--project", "foo"}})
+		if rc != 0 || strings.Join(ops(), ",") != "chat.meld" {
+			t.Fatalf("rc=%d ops=%q", rc, strings.Join(ops(), ","))
+		}
+		want := []string{"cases", "--project", "foo"}
+		if !reflect.DeepEqual(gotArgs, want) {
+			t.Fatalf("chat.meld args=%v, want %v", gotArgs, want)
+		}
+	})
+
+	t.Run("cases refuses --fabd-repo before RPC", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			args []string
+			want string
+		}{
+			{"invalid path", []string{"cases", "--fabd-repo", "/x"}, "--fabd-repo"},
+			{"valid repo name", []string{"cases", "--fabd-repo", "reviewed"}, "explicit foreign target binding on meld agree or say only"},
+			{"combined with project and invalid repo", []string{"cases", "--project", "foo", "--fabd-repo", "/x"}, "--fabd-repo"},
+			{"combined with project and valid repo", []string{"cases", "--project", "foo", "--fabd-repo", "reviewed"}, "explicit foreign target binding on meld agree or say only"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				inDir(t, t.TempDir())
+				state := t.TempDir()
+				key := seatKey(t, state)
+				var gotArgs []string
+				sock, ops := casesFake(t, state, &gotArgs)
+				cliArgs := append([]string{"chat", "meld", "--sock", sock, "--key-file", key}, tc.args...)
+				_, stderr, rc := runCLI(t, "", cliArgs...)
+				if rc != 2 || len(ops()) != 0 || !strings.Contains(stderr, tc.want) {
+					t.Fatalf("cli %v: rc=%d ops=%v stderr=%q want=%q", tc.args, rc, ops(), stderr, tc.want)
+				}
+				transport := chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}
+				if rc := chatMeldCall(transport, map[string]any{"via": "meld", "args": tc.args}); rc != 2 || len(ops()) != 0 {
+					t.Fatalf("call %v: rc=%d ops=%v", tc.args, rc, ops())
+				}
+			})
+		}
+	})
+
+	t.Run("other meld verbs still refuse --project before RPC", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"pack", "r", "--project", "foo"},
+			{"invite", "bob", "topic", "--project", "foo"},
+			{"join", "r", "--project", "foo"},
+			{"recv", "r", "--project", "foo"},
+		} {
+			t.Run(args[0], func(t *testing.T) {
+				inDir(t, t.TempDir())
+				state := t.TempDir()
+				key := seatKey(t, state)
+				var gotArgs []string
+				sock, ops := casesFake(t, state, &gotArgs)
+				cliArgs := append([]string{"chat", "meld", "--sock", sock, "--key-file", key}, args...)
+				_, stderr, rc := runCLI(t, "", cliArgs...)
+				if rc != 2 || len(ops()) != 0 || !strings.Contains(stderr, "explicit foreign target binding on meld agree or say only") {
+					t.Fatalf("cli %v: rc=%d ops=%v stderr=%q", args, rc, ops(), stderr)
+				}
+				transport := chatTransport{sock: sock, keyFile: key, timeoutMs: 2000}
+				if rc := chatMeldCall(transport, map[string]any{"via": "meld", "args": args}); rc != 2 || len(ops()) != 0 {
+					t.Fatalf("call %v: rc=%d ops=%v", args, rc, ops())
+				}
+			})
 		}
 	})
 }

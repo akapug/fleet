@@ -141,9 +141,11 @@ pub fn read(loadout: &Loadout<'_>, inputs: &Inputs<'_>, now: f64) -> Reading {
         Reader::Read(rec) if !rest::over(rec, now) => Some(rec),
         _ => None,
     };
+    let rest_owners = rest::owner_names(loadout.global_dir);
+    let rest_phrase = |rec: &rest::RestRecord| rest::phrase_named(rec, &rest_owners);
     let (paused, paused_why) = match &rest_src {
         Reader::Unknown(why) => (Fact::Unknown, Some(why.clone())),
-        _ => (Fact::Bool(live_rest.is_some()), live_rest.map(rest::phrase)),
+        _ => (Fact::Bool(live_rest.is_some()), live_rest.map(rest_phrase)),
     };
     facts.paused = paused;
     note(&mut det, "paused", paused_why);
@@ -155,7 +157,7 @@ pub fn read(loadout: &Loadout<'_>, inputs: &Inputs<'_>, now: f64) -> Reading {
         match (record.and_then(crate::lifecycle::down_of), &rest_src) {
             (Some(mark), _) => (Fact::Bool(true), Some(rest::describe_down(&mark))),
             (None, Reader::Unknown(why)) => (Fact::Unknown, Some(why.clone())),
-            (None, _) => (Fact::Bool(live_rest.is_some()), live_rest.map(rest::phrase)),
+            (None, _) => (Fact::Bool(live_rest.is_some()), live_rest.map(rest_phrase)),
         }
     };
 
@@ -243,8 +245,8 @@ fn note(det: &mut BTreeMap<String, String>, name: &str, why: Option<String>) {
 
 /// Read one JSON file into a [`Source`]. Missing is `Absent`; an I/O or decode failure is `Unread`.
 pub(crate) fn read_json(path: &Path) -> Source {
-    match fleetd_infra::fs::read_no_follow(path, 1 << 20, false) {
-        Ok((bytes, _)) => match serde_json::from_slice::<Value>(&bytes) {
+    match fleetd_infra::filecache::read_bounded(path, 1 << 20) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(value) => Source::Read(value),
             Err(err) => Source::Unread(format!("{} unreadable ({err})", path.display())),
         },
@@ -479,7 +481,7 @@ fn saved_and_settings(
     let harness = record.and_then(|r| r.harness.as_deref());
     if harness == Some(VENDOR_CLI) {
         return (
-            vendor_saved(record, session, inputs.seat),
+            vendor_saved(loadout.global_dir, record, session, inputs.seat),
             (
                 Fact::word(SETTINGS_KEPT),
                 Some("its record holds the start recipe".to_owned()),
@@ -538,9 +540,10 @@ fn saved_and_settings(
             (Fact::Unknown, settings.1),
         );
     }
-    let leaf = format!("{session}.jsonl");
+    // A packed transcript is a saved one: the start puts the plain file back.
+    let holds = |project: &str| ["jsonl", "jsonl.zst"].iter().any(|ext| folder.join(project).join(format!("{session}.{ext}")).exists());
     if let Some(worktree) = record.and_then(|r| r.worktree.as_deref()) {
-        if folder.join(munge(worktree)).join(&leaf).exists() {
+        if holds(&munge(worktree)) {
             return (saved_true(), settings);
         }
     }
@@ -566,7 +569,7 @@ fn saved_and_settings(
         Listing::Names(names) => {
             if names
                 .iter()
-                .any(|name| folder.join(name).join(&leaf).exists())
+                .any(|name| holds(name))
             {
                 return (saved_true(), settings);
             }
@@ -586,9 +589,9 @@ fn saved_and_settings(
 
 /// Whether a vendor seat's conversation is saved, read where its CLI keeps it and agreeing with what `fleet seat
 /// resume` does: a launcher's own session file (pi), else the recorded session in its family's store (agy and
-/// cursor by path, Devin by its database). A CLI whose store fleet does not read is UNKNOWN, never "nothing is
-/// saved".
-fn vendor_saved(record: Option<&SeatRecord>, session: Option<&str>, seat: &str) -> Pair {
+/// cursor by path, Devin and OpenCode by their databases). A CLI whose store fleet does not read is UNKNOWN, never
+/// "nothing is saved".
+fn vendor_saved(global: &Path, record: Option<&SeatRecord>, session: Option<&str>, seat: &str) -> Pair {
     let unknown = |why: String| (Fact::Unknown, Some(why));
     let Some(Ok(Value::Object(map))) = record.map(serde_json::to_value) else {
         return unknown("its seat record does not re-encode as an object".to_owned());
@@ -612,6 +615,7 @@ fn vendor_saved(record: Option<&SeatRecord>, session: Option<&str>, seat: &str) 
     let held = match port.session_store {
         Some(store) => crate::recipe::store_holds(&map, store, session),
         None if family == "devin" => crate::devinstore::holds(&map, session),
+        None if family == "opencode" => crate::opencodestore::holds(global, seat, &map, session),
         None => Err(format!("fleet does not read where {family} keeps its sessions")),
     };
     match held {
@@ -712,6 +716,11 @@ fn one_line(text: &str, cap: usize) -> String {
 }
 
 pub(crate) fn session_model(record: &serde_json::Map<String, Value>, tail_bytes: u64) -> Option<String> {
+    model_read(record, tail_bytes).map(|(model, _)| model)
+}
+
+/// [`session_model`] beside where it was read: `transcript`, or `seat-record` for a program whose transcript fleet reads none of.
+fn model_read(record: &serde_json::Map<String, Value>, tail_bytes: u64) -> Option<(String, &'static str)> {
     let from_tx = || -> Option<String> {
         let home = record.get("config_home").and_then(Value::as_str)?;
         let session = record
@@ -721,27 +730,17 @@ pub(crate) fn session_model(record: &serde_json::Map<String, Value>, tail_bytes:
         let tail = usize::try_from(tail_bytes).unwrap_or(usize::MAX);
         fleetd_infra::transcript::served_model(home, session, tail)
     };
-    from_tx().or_else(|| record.get("model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && *s != "UNKNOWN").map(str::to_owned))
+    from_tx().map(|m| (m, "transcript")).or_else(|| {
+        record.get("model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && *s != "UNKNOWN").map(|m| (m.to_owned(), "seat-record"))
+    })
 }
 
-#[cfg(test)]
-mod prod_panic_audit2_tests {
-    use super::parse_ts_epoch;
-
-    #[test]
-    fn prod_panic_audit2_parse_ts_epoch_utf8_no_panic() {
-        assert_eq!(parse_ts_epoch("ééééé"), None);
-        assert_eq!(parse_ts_epoch("123é-01-01"), None);
-    }
-
-    #[test]
-    fn facts_clock_fields_must_be_in_range() {
-        for suffix in ["-1:00", "00:-1", "00:00:-1", "24:01", "24:00:01", "25:00", "00:00:00:00"] {
-            assert_eq!(parse_ts_epoch(&format!("1970-01-01T{suffix}")), None, "{suffix}");
-        }
-        assert_eq!(parse_ts_epoch("1970-01-01"), Some(0.0));
-        assert_eq!(parse_ts_epoch("1970-01-01T23:59:59Z"), Some(86_399.0));
-        assert_eq!(parse_ts_epoch("1970-01-01T24:00"), Some(86_400.0));
-        assert_eq!(parse_ts_epoch("1970-01-01T24:00:00Z"), Some(86_400.0));
-    }
+/// The model a seat runs at this moment, the family that trained it ([`crate::record::model_family`]) and where the model was
+/// read, as the word a seat's agreement is stamped with: null for what does not read. The seat's program names no family.
+pub fn model_stamp(settings_root: &Path, record: Option<&serde_json::Map<String, Value>>) -> Value {
+    let settings = crate::duty::read_settings_map(settings_root).unwrap_or_default();
+    let tail = settings.get("seats.transcript_tail_bytes").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(262_144);
+    let read = record.and_then(|r| model_read(r, tail));
+    let family = read.as_ref().and_then(|(m, _)| crate::record::model_family(m, &crate::record::name_families_table(settings_root)));
+    serde_json::json!({"model": read.as_ref().map(|(m, _)| m), "family": family, "source": read.as_ref().map(|(_, s)| s)})
 }

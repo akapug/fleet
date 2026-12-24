@@ -1,5 +1,6 @@
 
 pub mod catalog;
+mod changes_cache;
 pub mod cli;
 pub mod hostbinding;
 pub mod models;
@@ -11,6 +12,7 @@ pub mod rungs;
 pub mod scoped;
 pub mod shipmode;
 pub mod stale;
+pub mod swings;
 pub mod timed;
 pub mod val;
 pub mod wordgrammar;
@@ -27,9 +29,35 @@ use products::Product;
 use scoped::Scope;
 use val::Value;
 
+/// How many hours before a `--until` dose ends it is listed and its setter told.
+pub const ENDING_NOTICE_KEY: &str = "settings.ending_notice_h";
+
 /// Duty 11 handler for all 12 `settings.*` ops over `<global>/settings.json` (and optional fab home).
 pub struct SettingsDuty {
     fold: Fold,
+    seat_said: std::sync::OnceLock<SeatSaid>,
+}
+
+/// What one seat reads for a key, and the settings words that do nothing: `explain KEY --seat S`, and every write or
+/// explain of the two profile keys and `runnext.move_seats`. The front binds it to duty 2, which has the seats' records.
+pub type SeatSaid = Box<dyn Fn(Option<&str>, &str) -> Vec<String> + Send + Sync>;
+
+const MOVE_SEATS: &str = "runnext.move_seats";
+
+/// `(asked, seat, key)` of a CLI call the seat reader adds lines to: `asked` is the call as the settings verbs know it.
+fn seat_asked(call: &Call<'_>) -> Option<(serde_json::Map<String, SerdeValue>, Option<String>, String)> {
+    let argv: Vec<&str> = call.request.get("argv")?.as_array()?.iter().filter_map(SerdeValue::as_str).collect();
+    let profiles = [fleetd_infra::scoped_words::PROFILES, fleetd_infra::scoped_words::PROFILE_OF];
+    let judged = |key: &&str| profiles.contains(key) || *key == MOVE_SEATS;
+    let (seat, key) = match (call.op, argv.as_slice()) {
+        ("settings.cli_read" | "settings.cli_owner", ["explain", key, "--seat", seat] | ["explain", "--seat", seat, key]) => (Some(*seat), *key),
+        ("settings.cli_read" | "settings.cli_owner", ["explain", key]) if judged(key) => (None, *key),
+        ("settings.cli_write", ["set" | "revert", key, ..]) if judged(key) => (None, *key),
+        _ => return None,
+    };
+    let mut asked = call.request.clone();
+    if seat.is_some() { asked.insert("argv".into(), serde_json::json!(["explain", key])); }
+    Some((asked, seat.map(str::to_owned), key.to_owned()))
 }
 
 impl SettingsDuty {
@@ -55,11 +83,32 @@ impl SettingsDuty {
                 fleet: Some(fleet),
                 fab,
             },
+            seat_said: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Bind what `fleet settings explain KEY --seat S` asks; the first binding stands.
+    pub fn bind_seat_said(&self, said: SeatSaid) {
+        let _ = self.seat_said.set(said);
     }
 
     pub fn fold(&self) -> &Fold {
         &self.fold
+    }
+
+    /// Both products' doses that end within `settings.ending_notice_h` of `now` and change what their key reads, soonest
+    /// first, with that window in hours. A window of 0 lists none.
+    pub fn ending(&self, now: f64) -> Result<(f64, Vec<products_write::Ending>), String> {
+        let hours = self.fold.fleet.as_ref()
+            .and_then(|p| p.lookup(ENDING_NOTICE_KEY, None))
+            .and_then(|(v, _)| val::as_f64(&v))
+            .unwrap_or(0.0);
+        let mut rows = Vec::new();
+        for product in [&self.fold.fleet, &self.fold.fab].into_iter().flatten().filter(|_| hours > 0.0) {
+            rows.extend(product.ending(now, hours * 3600.0)?);
+        }
+        rows.sort_by(|a, b| a.until.cmp(&b.until).then_with(|| a.key.cmp(&b.key)));
+        Ok((hours, rows))
     }
 
     pub fn console_read(&self, product: &str, q: &str, cap: usize) -> Result<SerdeValue, String> {
@@ -92,11 +141,15 @@ impl SettingsDuty {
                 })
             })
             .collect();
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "product": product, "version": p.version()?, "keys": entries.len(), "not_default": changed.len(),
             "q": q, "matched": matched.len(), "rows": rows,
             "prefixes": prefixes.iter().map(|(k, n)| serde_json::json!([k, n])).collect::<Vec<_>>(),
-        }))
+        });
+        if !p.cat.entry_warnings().is_empty() {
+            out["entry_warnings"] = serde_json::json!(p.cat.entry_warnings());
+        }
+        Ok(out)
     }
 }
 
@@ -183,7 +236,8 @@ impl Duty for SettingsDuty {
             return Err(Refusal::new("authentication_required"));
         };
         let gate = CallerGate::from_caller(caller, &self.fold);
-        let req_obj = SerdeValue::Object(call.request.clone());
+        let seat_asked = seat_asked(call);
+        let req_obj = SerdeValue::Object(seat_asked.as_ref().map_or_else(|| call.request.clone(), |(asked, _, _)| asked.clone()));
         let req_val = val::from_serde(&req_obj);
         let server = Server {
             fold: &self.fold,
@@ -192,7 +246,16 @@ impl Duty for SettingsDuty {
         };
         let resp = server.dispatch(call.op, &req_val);
         if resp.get("ok").and_then(val::as_bool) == Some(true) {
-            let data = resp.get("data").cloned().unwrap_or(Value::Null);
+            let mut data = resp.get("data").cloned().unwrap_or(Value::Null);
+            if let (Some((_, seat, key)), Some(0)) = (&seat_asked, data.get("rc").and_then(val::as_i64)) {
+                let key = self.fold.fleet.as_ref().and_then(|p| p.cat.resolve_key(key)).unwrap_or(key);
+                let said = self.seat_said.get().map_or_else(|| vec!["  the seats' words: UNKNOWN, this front has no seat register".to_owned()], |f| f(seat.as_deref(), key));
+                let mut doc = val::to_serde(&data);
+                if let Some(out) = doc.get_mut("out").and_then(SerdeValue::as_array_mut) {
+                    out.extend(said.into_iter().map(SerdeValue::String));
+                }
+                data = val::from_serde(&doc);
+            }
             Ok(duty::raw_data(val::dumps_compact(&data)))
         } else {
             let code = resp
@@ -233,6 +296,29 @@ fn static_error_code(code: &str) -> &'static str {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn seat_asked_reads_move_seats_words_like_the_profile_keys() {
+        struct Nobody;
+        impl fleetd_infra::duty::Roster for Nobody {
+            fn known(&self, _: &str) -> Option<bool> { None }
+        }
+        let asked = |op: &str, argv: &[&str]| {
+            let doc = serde_json::json!({"argv": argv});
+            let request = doc.as_object().unwrap();
+            let call = fleetd_infra::duty::Call { op, request, caller: None, roster: &Nobody,
+                                                  deadline: std::time::Instant::now() + std::time::Duration::from_secs(60) };
+            seat_asked(&call).map(|(_, seat, key)| (seat, key))
+        };
+        assert_eq!(asked("settings.cli_read", &["explain", "runnext.move_seats"]),
+                   Some((None, "runnext.move_seats".to_owned())));
+        assert_eq!(asked("settings.cli_read", &["explain", "--seat", "seat-a", "runnext.move_seats"]),
+                   Some((Some("seat-a".to_owned()), "runnext.move_seats".to_owned())));
+        assert_eq!(asked("settings.cli_write", &["set", "runnext.move_seats", "seat-free", "--because", "x"]),
+                   Some((None, "runnext.move_seats".to_owned())));
+        assert_eq!(asked("settings.cli_read", &["explain", "runnext.move_rows"]), None);
+        assert_eq!(asked("settings.cli_read", &["get", "runnext.move_seats"]), None);
+    }
 
     #[test]
     fn settings_duty_shares_cached_merged_catalogs_across_calls() {

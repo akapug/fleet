@@ -213,7 +213,7 @@ elif [ "$already" = 0 ] && [ "$is_prebuilt" = 1 ]; then
 elif [ "$already" = 0 ]; then
     mkdir -p "$runtime/releases" "$runtime/build"
     printf 'install: building fleetd, fabd and the client (a first build takes a few minutes)...\n'
-    ( cd "$root/rust" && CARGO_TARGET_DIR="$runtime/build/target" cargo build --locked -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd ) >&2
+    ( cd "$root/rust" && CARGO_TARGET_DIR="$runtime/build/target" cargo build --locked --features fleetd-infra/text-compiled-in -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd ) >&2
     built_fleetd="$runtime/build/target/debug/fleetd"
     built_fabd="$runtime/build/target/debug/fabd"
     [ -x "$built_fleetd" ] && [ -x "$built_fabd" ] || { printf 'install: the build finished without fleetd or fabd\n' >&2; exit 1; }
@@ -266,6 +266,8 @@ if [ "$service" = 1 ]; then
     # A systemd user service starts with a short PATH: without this one, the server would not find the agent programs
     # this shell finds, such as ~/.local/bin/claude. systemd reads % and backslash as its own marks.
     unit_path=$(printf '%s' "$live/entry-points:$live/bin:$PATH" | sed 's/%/%%/g; s/["\\]/\\&/g')
+    # No option: the server then lands for the one registered project. The home_repo of a release built here is Fleet's own
+    # checkout, seldom a project, and a server told to bind a folder that is none does not start.
     cat >"$units/fleet-fleetd-current.service" <<EOF
 [Unit]
 Description=Fleet server (fleetd)

@@ -81,15 +81,9 @@ fn refused_lines(text: &str, rc: i32) -> CliAnswer {
 
 pub const TOOLS_USAGE: &str = "usage: fleet tools [--json]\n\
 Every shipped piece and its verbs, read from the shipped catalog (and routes.json when installed). Read-only.";
-const SHIPPED_PIECES_JSON: &str = include_str!("../../fleetd-release/src/shipped_pieces.json");
-#[cfg(test)]
-const FEATURES_HEAD: &str = "Features";
-#[cfg(test)]
-const COMMANDS_HEAD: &str = "Where each old command went";
-#[cfg(test)]
-const TEAM_HEAD: &str = "Team tools";
-#[cfg(test)]
-const UNKNOWN: &str = "UNKNOWN";
+fn shipped_pieces_json() -> &'static str {
+    fleetd_infra::tree_text!(include_str!("../../fleetd-release/src/shipped_pieces.json"))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolVerb {
@@ -103,121 +97,6 @@ pub struct Tool {
     pub section: String,
     pub status: String,
     pub verbs: Vec<ToolVerb>,
-}
-
-/// Python `str.splitlines()` (covers `\r\n`, `\n`, `\r`, and Unicode line breaks).
-#[cfg(test)]
-fn py_splitlines(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut chars = text.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        let brk = matches!(
-            c,
-            '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-        );
-        if !brk {
-            continue;
-        }
-        out.push(&text[start..i]);
-        let mut end = i + c.len_utf8();
-        if c == '\r' && matches!(chars.peek(), Some((_, '\n'))) {
-            if let Some((j, _)) = chars.next() {
-                end = j + 1;
-            }
-        }
-        start = end;
-    }
-    if start < text.len() {
-        out.push(&text[start..]);
-    }
-    out
-}
-
-#[cfg(test)]
-fn cells(line: &str) -> Vec<String> {
-    line.trim().trim_matches('|').split('|').map(|c| c.trim().to_owned()).collect()
-}
-
-#[cfg(test)]
-fn verbs_in(cell: &str) -> Vec<String> {
-    let b = cell.as_bytes();
-    let mut found = Vec::new();
-    let mut i = 0;
-    'scan: while i < b.len() {
-        if b[i] != b'`' {
-            i += 1;
-            continue;
-        }
-        let start = i + 1;
-        let mut j = start;
-        let mut matched = false;
-        for product in ["fleet", "fab", "lab"] {
-            if b[start..].starts_with(product.as_bytes()) {
-                j = start + product.len();
-                matched = true;
-                break;
-            }
-        }
-        if matched {
-            let mut groups = 0;
-            while j + 1 < b.len() && b[j] == b' ' && (b[j + 1].is_ascii_lowercase() || b[j + 1].is_ascii_digit()) {
-                j += 2;
-                while j < b.len() && (b[j].is_ascii_lowercase() || b[j].is_ascii_digit() || b[j] == b'-') {
-                    j += 1;
-                }
-                groups += 1;
-            }
-            if groups > 0 {
-                if let Some(close) = b[j..].iter().position(|c| *c == b'`') {
-                    found.push(cell[start..j].to_owned());
-                    i = j + close + 1;
-                    continue 'scan;
-                }
-            }
-        }
-        i += 1;
-    }
-    found
-}
-
-#[cfg(test)]
-fn dedupe(items: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut out = Vec::new();
-    for item in items {
-        if !out.contains(&item) {
-            out.push(item);
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-type FeatureRow = (String, String, Option<String>);
-#[cfg(test)]
-type CommandRow = (String, Vec<String>);
-
-#[cfg(test)]
-fn feature_rows(text: &str) -> (Vec<FeatureRow>, Vec<CommandRow>) {
-    let mut features: Vec<FeatureRow> = Vec::new();
-    let mut commands: Vec<CommandRow> = Vec::new();
-    let (mut part, mut section): (Option<String>, Option<String>) = (None, None);
-    for line in py_splitlines(text) {
-        if let Some(head) = line.strip_prefix("## ") {
-            part = Some(head.trim().to_owned());
-            section = None;
-        } else if line.starts_with("### ") && part.as_deref() == Some(FEATURES_HEAD) {
-            section = Some(line[4..].trim().to_owned());
-        } else if line.starts_with('|') && !line.starts_with("| Feature |") && !line.starts_with("|---") {
-            let c = cells(line);
-            if part.as_deref() == Some(FEATURES_HEAD) && c.len() == 5 && !features.iter().any(|f| f.0 == c[0]) {
-                features.push((c[0].clone(), c[1].clone(), section.clone()));
-            } else if part.as_deref() == Some(COMMANDS_HEAD) && c.len() == 2 {
-                commands.push((c[0].clone(), dedupe(verbs_in(&c[1]))));
-            }
-        }
-    }
-    (features, commands)
 }
 
 fn longest<'a, T>(words: &[String], entries: &'a BTreeMap<String, T>) -> Option<(String, &'a T)> {
@@ -322,53 +201,12 @@ fn parse_routes_maps(routes_doc: &Value) -> Result<RouteMaps, String> {
     Ok((routes, aliases))
 }
 
-#[cfg(test)]
-fn kit(features_text: &str, routes_doc: &Value) -> Result<Vec<Tool>, String> {
-    let (routes, aliases) = parse_routes_maps(routes_doc)?;
-    let (features, commands) = feature_rows(features_text);
-    let mut listed: Vec<(String, Vec<String>)> = Vec::new();
-    for (name, verbs) in commands {
-        match listed.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, have)) => *have = dedupe(have.iter().cloned().chain(verbs)),
-            None => listed.push((name, verbs)),
-        }
-    }
-    for (name, _status, section) in &features {
-        if section.as_deref() == Some(TEAM_HEAD) && !listed.iter().any(|(n, _)| n == name) {
-            listed.push((name.clone(), Vec::new()));
-        }
-    }
-    let order = |name: &str| features.iter().position(|f| f.0 == name).unwrap_or(features.len());
-    let mut tools: Vec<Tool> = listed
-        .into_iter()
-        .map(|(name, verbs)| {
-            let (status, section) = match features.iter().find(|f| f.0 == name) {
-                Some((_, status, section)) => (
-                    status.clone(),
-                    section.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| UNKNOWN.to_owned()),
-                ),
-                None => (UNKNOWN.to_owned(), UNKNOWN.to_owned()),
-            };
-            let verbs = verbs
-                .into_iter()
-                .map(|v| {
-                    let route = route_of(&v, &routes, &aliases);
-                    ToolVerb { verb: v, route }
-                })
-                .collect();
-            Tool { name, section, status, verbs }
-        })
-        .collect();
-    tools.sort_by_key(|t| order(&t.name));
-    Ok(tools)
-}
-
 fn shipped_kit(routes_doc: Option<&Value>) -> Result<Vec<Tool>, String> {
     let tables = match routes_doc {
         Some(doc) => Some(parse_routes_maps(doc)?),
         None => None,
     };
-    let catalog: Value = serde_json::from_str(SHIPPED_PIECES_JSON)
+    let catalog: Value = serde_json::from_str(shipped_pieces_json())
         .map_err(|e| format!("shipped_pieces.json did not parse: {e}"))?;
     let pieces = catalog
         .get("pieces")
@@ -610,13 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn toolkit_verbs_and_routes_match_catalog() {
-        assert_eq!(
-            verbs_in("`fleet chat meld` and `fab task show --json`, `fleetd x`, `lab`"),
-            vec!["fleet chat meld", "fab task show"]
-        );
-        assert_eq!(verbs_in("`fleet -x` `fab y-z 9"), Vec::<String>::new());
-
+    fn a_verbs_route_folds_its_aliases_and_children() {
         // Old alias target keeps the original route; bare old + new child is new+old.
         let routes: BTreeMap<String, String> = [
             ("fleet example", "new"),
@@ -656,21 +488,5 @@ mod tests {
         assert_eq!(route_of("fleet example list", &frag_routes, &empty_aliases), "new");
         assert_eq!(route_of("fleet example", &frag_routes, &empty_aliases), "new+old");
         assert_eq!(route_of("fleet absent", &frag_routes, &empty_aliases), "unrouted");
-    }
-
-    #[test]
-    fn toolkit_preserves_team_rows_without_verbs_and_unknown_status() {
-        let text = "## Features\n### Team tools\n| Secret access | not started | | | gap |\n\
-                    ## Where each old command went\n| Uncatalogued | `fleet absent` |\n";
-        let tools = kit(text, &json!({"routes": {}})).unwrap();
-        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["Secret access", "Uncatalogued"]);
-        assert!(tools[0].verbs.is_empty());
-        assert_eq!(tools[1].status, "UNKNOWN");
-        assert_eq!(tools[1].section, "UNKNOWN");
-        assert_eq!(tools[1].verbs[0].route, "unrouted");
-        let rendered = render_tools(&tools);
-        assert!(rendered[0].contains("not a runtime availability check"));
-        assert!(rendered.iter().any(|l| l.contains("no verb yet")));
     }
 }

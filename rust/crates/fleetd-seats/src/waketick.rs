@@ -1,4 +1,5 @@
 
+use crate::bootproof::Booted;
 use crate::wake::boot::{Action, PassConfig, PassHooks, PassRow, SeatEval};
 use crate::wake::live_set::{HOLD_MARKER, LIVE_DIR, RECORD};
 use crate::SeatsDuty;
@@ -52,7 +53,11 @@ pub struct Settings {
 
 impl Settings {
     fn read(bones: &Bones) -> Self {
-        let s = bones.settings();
+        Self::of(bones.settings())
+    }
+
+    /// The waker's settings as the file stands at a look.
+    fn of(s: &fleetd_bones::settings::Settings) -> Self {
         let num = |k: &str, d: f64| s.raw(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(d);
         Self {
             enabled: s.raw("seats.seat_wake").and_then(Value::as_bool).unwrap_or(true),
@@ -86,6 +91,8 @@ struct State {
     /// The last mass-crash reading: what the pass over a crash seat-health raised resumed, or why it did not.
     mass_crash: Option<String>,
     events: Vec<(String, String, String)>,
+    /// Why the last look's waiting notes were not written.
+    notes: Option<String>,
 }
 
 pub(crate) struct LiveHooks<'a> {
@@ -369,6 +376,9 @@ struct BootProgress {
     pending: BTreeSet<String>,
     checking: BTreeMap<String, BootProofSlot>,
     rows: BTreeMap<String, PassRow>,
+    /// What this boot brings the seats back with; None until the first save.
+    #[serde(default)]
+    booted: Option<Booted>,
 }
 
 impl BootProgress {
@@ -376,13 +386,21 @@ impl BootProgress {
         if let Some(raw) = record.get(BOOT_PROGRESS) {
             let previous = raw.get("boot").and_then(Value::as_str).ok_or("the boot return progress has no boot id")?;
             if previous == boot {
-                return serde_json::from_value(raw.clone()).map_err(|e| format!("the boot return progress does not read: {e}"));
+                let mut kept: Self = serde_json::from_value(raw.clone()).map_err(|e| format!("the boot return progress does not read: {e}"))?;
+                // Progress an earlier release left without it: what this boot began with is not known.
+                kept.booted.get_or_insert_default();
+                return Ok(kept);
             }
         }
         Ok(Self { boot: boot.into(), ..Self::default() })
     }
 
-    fn save(&self, global: &Path, done: Option<f64>) -> Result<(), String> {
+    fn save(&mut self, global: &Path, done: Option<f64>) -> Result<(), String> {
+        let release = fleetd_infra::proc::own_release();
+        let booted = self.booted.get_or_insert_with(|| began(global, &self.boot));
+        if done.is_some() {
+            booted.end(release.as_deref());
+        }
         // reserve_try writes under this same record lock. The outer boot-pass lock protects the wave, not `tries`.
         let _record = crate::wake::lock_file(&state_dir(global).join(format!("{RECORD}.lock")))?;
         let mut record = read_record(global)?;
@@ -393,10 +411,40 @@ impl BootProgress {
             record.insert("done_at".into(), json!(stamp(at)));
             record.insert("boot".into(), json!(self.rows.values().collect::<Vec<_>>()));
             record.insert("boot_by".into(), json!(BOOT_BY));
+            record.insert("booted".into(), json!(self.booted));
         } else {
             record.insert(BOOT_PROGRESS.into(), json!(self));
         }
         crate::wake::write_atomic_json(&state_dir(global).join(RECORD), &Value::Object(record))
+    }
+}
+
+fn began(global: &Path, boot: &str) -> Booted {
+    Booted { boot_id: boot.to_owned(), ..Booted::here(global, Path::new("/proc"), fleetd_infra::proc::own_release()) }
+}
+
+/// Keep what this boot began with at the waker's first look, before the pane host answers: a release that takes over while
+/// the pass waits for it is not the one the machine booted.
+fn mark_boot(global: &Path, boot: &str) -> Result<(), String> {
+    let marked = |record: &Map<String, Value>| {
+        done_this_boot(record, boot).is_some() || record.get(BOOT_PROGRESS).and_then(|p| p.get("boot")).and_then(Value::as_str) == Some(boot)
+    };
+    if marked(&read_record(global)?) {
+        return Ok(());
+    }
+    let Some(_wave) = boot_lock(global)? else { return Ok(()) };
+    let record = read_record(global)?;
+    if marked(&record) { Ok(()) } else { BootProgress::read(&record, boot)?.save(global, None) }
+}
+
+/// The one lock of whoever advances the boot return; None while another caller holds it.
+fn boot_lock(global: &Path) -> Result<Option<fleetd_infra::fs::LockGuard>, String> {
+    let state = state_dir(global);
+    crate::home::create_private_dir(&state).map_err(|e| e.to_string())?;
+    match fleetd_infra::fs::LockGuard::try_exclusive(&state.join(format!("{RECORD}.boot.lock"))) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(format!("the boot pass lock did not read: {e}")),
     }
 }
 
@@ -431,13 +479,10 @@ fn note_failed_lead(duty: &SeatsDuty, register: &crate::record::Register, boot: 
 pub fn boot_acts(duty: &SeatsDuty, boot: &str, cfg: &PassConfig, members: &[String], hooks: &mut impl PassHooks) -> Result<BootStep, String> {
     let register = duty.register();
     let global = &register.global_dir();
-    let state = state_dir(global);
-    crate::home::create_private_dir(&state).map_err(|e| e.to_string())?;
-    let _wave = match fleetd_infra::fs::LockGuard::try_exclusive(&state.join(format!("{RECORD}.boot.lock"))) {
-        Ok(lock) => lock,
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(BootStep { rows: Vec::new(), reading: "the other boot caller is advancing this wave".into() }),
-        Err(e) => return Err(format!("the boot pass lock did not read: {e}")),
+    let Some(_wave) = boot_lock(global)? else {
+        return Ok(BootStep { rows: Vec::new(), reading: "the other boot caller is advancing this wave".into() });
     };
+    let settings = crate::bootproof::Watch::open();
     let record = read_record(global)?;
     if let Some(at) = done_this_boot(&record, boot) {
         return Ok(BootStep { rows: Vec::new(), reading: format!("ran this boot at {at}") });
@@ -533,8 +578,13 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, cfg: &PassConfig, members: &[Stri
         if rebind { hooks.0.rebind(BOOT_BY); }
     }
     let done = progress.pending.is_empty() && progress.checking.is_empty();
+    progress.booted.get_or_insert_with(|| began(global, boot)).add(settings.read());
+    // The finished return of this boot spends the plan saved before it, also when it started nothing (every seat down, a
+    // hold, manual mode): an unspent plan would order a later reboot. A plan that does not read is said, and the boot
+    // still finishes.
+    let unspent = (done && !cfg.has_drain_manifest).then(|| crate::wake::boot::resolve_undrained_plan(global, boot, cfg.btime, cfg.now).err()).flatten();
     progress.save(global, done.then_some(cfg.now))?;
-    let reading = if cfg.held {
+    let mut reading: String = if cfg.held {
         "automatic boot return held; no seats started".into()
     } else if !active {
         format!("manual boot return ({BOOT_MODE} or seats.seat_wake off): no seats started; run `fleet seat resume <seat>` for a Planned seat")
@@ -543,6 +593,7 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, cfg: &PassConfig, members: &[Stri
     } else {
         format!("boot return continues on the next look: {} waiting to start; {} awaiting process proof", progress.pending.len(), progress.checking.len())
     };
+    if let Some(why) = unspent { reading.push_str(&format!("; {why}")); }
     Ok(BootStep { rows, reading })
 }
 
@@ -772,6 +823,20 @@ impl Tick {
 
 impl Body for Tick {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        let came = self.look(ctx);
+        // Last, with every wake out: what waits for the owner, said in the pane host's window.
+        if self.settings.enabled {
+            let why = self.duty.waiting_notes().err();
+            hold(&self.state).notes = why;
+        }
+        came
+    }
+}
+
+impl Tick {
+    /// The waker's look itself: the relaunches, the live set, the crash and boot passes.
+    fn look(&mut self, ctx: &mut Ctx) -> Outcome {
+        self.settings = Settings::of(&ctx.settings());
         let look_s = if self.settings.look_s.is_finite() {
             self.settings.look_s.clamp(1.0, 86_400.0 * 365.0)
         } else {
@@ -789,6 +854,8 @@ impl Body for Tick {
         // marker cleared returned (follow_hold); its drained seats' stops queued, and on a return its seats started tier by
         // tier and proven back. At rest it is one listdir of the marker directory and one of the drain records.
         lost.extend(self.duty.node_drains_as_kernel());
+        // A HOME THE LAST FLIP'S PASS MET IN THE MIDDLE OF A TURN (crate::duty::desk): judged once its seat is between turns.
+        lost.extend(self.duty.desks_again());
         if !lost.is_empty() { hold(&self.state).relaunch = Some(lost.join("; ").chars().take(400).collect()); }
         let boot = host_boot_id();
         let btime = host_btime();
@@ -836,7 +903,9 @@ impl Body for Tick {
             return if quiet { Outcome::Unchanged } else { Outcome::Changed };
         };
         let duty = Arc::clone(&self.duty);
-        let members = match boot_due(&global, &boot, now, || duty.read_panes().map(|_| ()), &mut self.ready_at, self.settings.boot_settle_s) {
+        let due = mark_boot(&global, &boot)
+            .and_then(|()| boot_due(&global, &boot, now, || duty.read_panes().map(|_| ()), &mut self.ready_at, self.settings.boot_settle_s));
+        let members = match due {
             Ok(m) => m,
             Err(reading) => {
                 hold(&self.state).boot = Some(reading);
@@ -893,6 +962,7 @@ impl Body for Projection {
         if let Some(said) = &st.width { lines.push(format!("  width {said}")); }
         if let Some(said) = &st.relaunch { lines.push(format!("  relaunch {said}")); }
         if let Some(said) = &st.follow { lines.push(format!("  proxy follow {said}")); }
+        if let Some(said) = &st.notes { lines.push(format!("  waiting notes {said}")); }
         if let Some(said) = &st.mass_crash { lines.push(format!("  mass crash {said}")); }
         let start = st.events.len().saturating_sub(10);
         for (by, seat, act) in &st.events[start..] {
@@ -981,6 +1051,11 @@ mod carry_bound_tests {
         assert_eq!(done["boot_id"], boot);
         assert_eq!(done["boot"].as_array().unwrap().len(), members.len());
         assert!(done["boot"].as_array().unwrap().iter().all(|row| row["action"] == "resumed"));
+        assert_eq!(done["booted"]["boot_id"], boot);
+        let read = done["booted"]["settings"].as_object().unwrap();
+        for key in ["seats.seat_wake", "fleet_wake.resume_tries_per_boot", BOOT_MODE, "seats.node_return_batch"] {
+            assert!(read.get(key).and_then(Value::as_str).is_some_and(|d| d.len() == 16), "the pass read {key}: {read:?}");
+        }
         boot_acts(&duty, boot, &cfg, &members, &mut harness).unwrap();
         assert_eq!(harness.starts.len(), 8, "no second sweep of the same boot");
         std::fs::remove_dir_all(&root).unwrap();
@@ -1137,6 +1212,7 @@ mod carry_bound_tests {
                 (s.to_owned(), BootProofSlot { since: 100.0, attempts_before })
             }).into(),
             rows: [slot("lost", RESERVED), slot("made", "start accepted; process not present yet"), slot("ambiguous", RESERVED)].into(),
+            booted: None,
         }.save(&root, None).unwrap();
         let mut record = read_record(&root).unwrap();
         record.insert("tries".into(), json!({"boot": boot, "seats": {
@@ -1163,6 +1239,42 @@ mod carry_bound_tests {
         assert!(saved["boot"].as_array().unwrap().iter().any(|row| row["seat"] == "ambiguous"
             && row["action"] == "unproven" && row["why"].as_str().unwrap_or_default().contains("not repeated automatically")));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A plan saved for one reboot is spent by that boot's finished return, also when a hold or the manual mode started
+    /// nothing: left unused, it would order a later reboot nobody meant it for.
+    #[test]
+    fn a_boot_that_starts_nothing_still_spends_the_plan_saved_before_it() {
+        struct Down;
+        impl PassHooks for Down {
+            fn rebind(&mut self, _: &str) {}
+            fn eval_seat(&mut self, _: &str) -> SeatEval {
+                SeatEval { has_record: true, record_error: None, state: crate::state::CRASHED.into(), state_reason: "fixture power cut".into(), resume_refusal: None, drain_rest: None }
+            }
+            fn start_seat(&mut self, seat: &str) -> Result<String, String> { panic!("{seat} was started") }
+            fn prove_live(&mut self, _: &str) -> Result<(), String> { Err("no process".into()) }
+        }
+        for (case, held, settings, others) in [
+            ("held", true, json!({}), "resume"),
+            ("manual", false, json!({"seats.seat_wake": false}), "resume"),
+            ("all-down", false, json!({}), "down"),
+        ] {
+            let root = std::env::temp_dir().join(format!("g5-plan-spent-{case}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("fleetd-front/seats")).unwrap();
+            std::fs::write(root.join("settings.json"), settings.to_string()).unwrap();
+            std::fs::write(root.join("fleetd-front/seats/a.json"), json!({"seat":"a","role":"worker"}).to_string()).unwrap();
+            let plan = root.join(crate::wake::rebootplan::PLAN_NAME);
+            std::fs::write(&plan, json!({"v":1,"preset":"as-is","others":others,"seats":{},"saved_at":10.0,"used_at":null,"used_epoch":null,"used_boot":null}).to_string()).unwrap();
+            let duty = SeatsDuty::new(&root, &root.join("fleetd-front"), None);
+            let cfg = PassConfig { btime: Some(50.0), now: 100.0, resume_tries_per_boot: 2, reattach_orphans: false, held, has_drain_manifest: false };
+            boot_acts(&duty, "boot-one", &cfg, &["a".to_owned()], &mut Down).unwrap();
+            let read: Value = serde_json::from_str(&std::fs::read_to_string(&plan).unwrap()).unwrap();
+            assert_eq!(read["used_boot"], "boot-one", "{case}: the finished boot return left the plan armed for a later reboot");
+            let next = crate::wake::boot::resolve_undrained_plan(&root, "boot-two", Some(500.0), 600.0).unwrap();
+            assert!(next.is_none(), "{case}: the next reboot obeyed the old plan");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     #[test]
@@ -1301,6 +1413,32 @@ mod mass_crash_tests {
 #[cfg(test)]
 mod mass_crash_second_wave_tests {
     use super::*;
+
+    #[test]
+    fn the_waker_switched_on_after_the_start_looks() {
+        let root = std::env::temp_dir().join(format!("waketick-live-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        let write = |on: bool| {
+            std::fs::write(root.join("settings.json.new"), json!({"bones.seat_wake.look_s": 1, "seats.seat_wake": on}).to_string()).unwrap();
+            std::fs::rename(root.join("settings.json.new"), root.join("settings.json")).unwrap();
+        };
+        write(false);
+        let duty = Arc::new(SeatsDuty::new(&root, &root, None).with_runtime(root.join("proc"), Arc::new(|_| crate::census::Census::default()), Arc::new(|| Ok(Vec::new()))));
+        let bones = Bones::start(&root).unwrap();
+        mount(&bones, duty).unwrap();
+        write(true);
+        let words: Vec<String> = ["q", PROJECTION].iter().map(|w| (*w).to_string()).collect();
+        let mut said = String::new();
+        for _ in 0..600 {
+            said = bones.cli(&words).lines.join("\n");
+            if said.contains("  boot ") { break; }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(said.contains("  boot "), "the waker never looked: {said}");
+    }
 
     #[test]
     fn a_second_wave_inside_the_window_is_run_after_it_never_discarded() {
@@ -1582,11 +1720,8 @@ mod proxy_follow_tests {
         let s = Settings::read(&Bones::start(&root).unwrap());
         let _ = std::fs::remove_dir_all(&root);
         assert!((s.proxy_wait_s - 0.05).abs() < 1e-9);
-        // Bind then drop an ephemeral port so nothing listens on it.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_port = listener.local_addr().unwrap().port();
-        drop(listener);
-        assert!(!wait_for_proxy_port(closed_port, s.proxy_wait_s));
+        // Port 1 is privileged: nothing listens there and no test can take it, as one could a freed port.
+        assert!(!wait_for_proxy_port(1, s.proxy_wait_s));
         // Live listener answers immediately.
         let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let open_port = live.local_addr().unwrap().port();
@@ -1646,5 +1781,216 @@ mod proxy_follow_tests {
             assert_eq!(text.contains("proxy follow"), want,
                 "gate {on}: the look must show its follow reading={want}; projection said {text:?}");
         }
+    }
+}
+
+// FLEET_TEST_QUIET = this estate's looks run on the seat waker's own clock: a look's gate is due only a `seats.live_set_every_s` after the start, so a second look is waited for on that clock, never slept for.
+#[cfg(test)]
+mod start_reads_no_live_set_tests {
+    use super::*;
+
+    /// A pid above any kernel's `pid_max` (Linux default 4194304, so no pid can reach it on a stock box), and
+    /// parseable as an `i32` by the product's own intent reader (`wake.rs:2833` filters `pid <= i32::MAX`), so
+    /// `/proc` never holds it and `check_writer` reads the intent's writer proven gone.
+    const GONE_PID: i64 = 2_147_480_000;
+    /// The estate's state root, apart from its global dir: the duty reads seat records and relaunch intents from
+    /// `<state_root>/seats` (`duty/relaunch.rs`), while the live set is written under the global dir's `.state`.
+    const STATE: &str = "state";
+    /// The look is the tick's own arm; the live-set gate is what the teeth hold.
+    const LOOK_S: f64 = 0.05;
+    /// The shortest live-set period the catalog allows (`seats.live_set_every_s`, min 30): a later look is due on the
+    /// waker's clock within that, so waiting for it costs one period, not a sleep.
+    const EVERY: i64 = 30;
+    /// The boot pass waits this long for the pane host to restore its own panes (`fleet_wake.boot_settle_s`, shipped
+    /// default 90). A look before it has answered runs the live-set pass; after it, the once-a-boot pass holds the
+    /// estate. The teeth hold the gate, so they look inside the settle, where the live-set pass runs.
+    const SETTLE_S: f64 = 3600.0;
+
+    /// What the waker's own projection says of its last look: the projection is the tick's own reading of what it did.
+    fn projection(e: &Estate) -> String {
+        let words: Vec<String> = ["q".to_owned(), PROJECTION.to_owned()].to_vec();
+        e.bones.cli(&words).lines.join("; ")
+    }
+
+    /// The estate: a fleet root with a seat, the settings the teeth hold, and the seat waker's look mounted on it.
+    fn estate(settings: Value) -> (std::path::PathBuf, Bones) {
+        let root = std::env::temp_dir().join(format!("g5-live-gate-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(STATE).join("seats")).unwrap();
+        std::fs::create_dir_all(root.join("proc")).unwrap();
+        std::fs::write(root.join("settings.json"), settings.to_string()).unwrap();
+        let bones = Bones::start(&root).unwrap();
+        (root, bones)
+    }
+
+    struct Estate {
+        root: std::path::PathBuf,
+        /// Every census a start walks, in order. A walk that reads no file writes here, so a test counts the walks it
+        /// never asked for.
+        walks: Arc<Mutex<Vec<crate::census::Census>>>,
+        /// The seat waker's own clock, held so a test runs the looks itself.
+        bones: Bones,
+    }
+
+    impl Estate {
+        fn new(settings: Value, census: crate::census::Census) -> Estate {
+            let walks: Arc<Mutex<Vec<crate::census::Census>>> = Arc::new(Mutex::new(Vec::new()));
+            let (root, bones) = estate(settings);
+            // The duty's state root is the estate's state root: it reads seat records and relaunch intents from
+            // `<state_root>/seats`, while the live set is written under the global dir's `.state`.
+            let duty = Arc::new(SeatsDuty::new(&root, &root.join(STATE), None).with_runtime(
+                root.join("proc"),
+                Arc::new({
+                    let walks = Arc::clone(&walks);
+                    move |_| {
+                        let found = census.clone();
+                        walks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(found.clone());
+                        found
+                    }
+                }),
+                Arc::new(|| Ok(Vec::new())),
+            ));
+            mount(&bones, Arc::clone(&duty)).unwrap();
+            crate::testwait::until("the seat waker's look", || bones.job(TICK).is_some_and(|j| j.runs >= 1));
+            Estate { root, walks, bones }
+        }
+        /// Look on the waker's own clock until the live-set gate is DUE and the walk has happened: the walk is the
+        /// event, never a time guessed. A look whose gate is not yet due walks nothing, so waiting for one look alone
+        /// is waiting for the wrong event. The walk is still the MIDDLE of its look, which files the live set after
+        /// it, so one more look must END before what that look wrote is read.
+        fn settle_walked(&mut self) -> Vec<crate::census::Census> {
+            crate::testwait::until("the seat waker's live-set walk", || {
+                let _ = self.bones.ask(TICK);
+                (!self.walked().is_empty()).then_some(())
+            });
+            let walks = self.walked();
+            self.settle_look();
+            walks
+        }
+        /// Look once more on the waker's own clock: the LOOK is the event, for the tooth whose whole point is a look
+        /// that walks nothing (the promised skip). Its gate is not yet due, so it walks nothing and must still run.
+        fn settle_look(&mut self) {
+            let runs = self.bones.job(TICK).map(|j| j.runs).unwrap_or(0);
+            crate::testwait::until("the seat waker's next look", || {
+                let _ = self.bones.ask(TICK);
+                (self.bones.job(TICK).is_some_and(|j| j.runs > runs)).then_some(())
+            });
+        }
+        /// What the live-set pass walked: every census a look took, in order.
+        fn walked(&self) -> Vec<crate::census::Census> {
+            self.walks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        }
+        /// The seats this boot's live set names: `live_of` files what the walk found, and `write_live_set` writes it.
+        fn live_names(&self) -> BTreeSet<String> {
+            let boot = host_boot_id().unwrap_or_default();
+            let path = state_dir(&self.root).join(LIVE_DIR).join(format!("{boot}.json"));
+            std::fs::read_to_string(path).map(|t| serde_json::from_str::<Value>(&t).unwrap_or(Value::Null)).ok()
+                .and_then(|doc| doc.get("seats").and_then(Value::as_object).cloned())
+                .map(|seats| seats.keys().cloned().collect())
+                .unwrap_or_default()
+        }
+        /// A relaunch intent left by a resident that stopped before it finished: `lost_relaunches` reads it and starts
+        /// the seat once the census proves its process gone. Written through the ONE intent writer
+        /// (`wake::relaunch::write_intent`), never `fs::write` on a path under the seats tree: the record_teeth
+        /// tripwire scans every crate's `src/` for a hand-written seat-path write and it cannot tell a fixture from
+        /// production, nor should it have to. Its random hex suffix is what `replay_lost` lists (it filters names
+        /// ending in `PENDING`), so the fixture gains no shape it did not have.
+        ///
+        /// The resident is proven GONE through `check_writer`, the product's own reader of `/proc`: a pid above any
+        /// kernel's `pid_max` (`GONE_PID`) has no stat, so the mark reads gone exactly as the hand-written
+        /// `"born": 1` did. A fixture that cannot prove its writer gone is skipped by `replay_lost` (wake.rs:2837),
+        /// so the assertion fails loudly rather than silently passing on a seat the replay never looked at.
+        fn pending_intent(&self, seat: &str, args: &[&str]) {
+            let resident = crate::wake::relaunch::ResidentMark { pid: GONE_PID as i32, born: Some(1) };
+            assert!(
+                crate::wake::relaunch::check_writer(self.root.join("proc").as_path(), &resident)
+                    == crate::wake::relaunch::WriterState::Gone,
+                "the fixture's resident must read gone, or replay_lost skips the intent and the tooth proves nothing"
+            );
+            crate::wake::relaunch::write_intent(
+                &self.root.join(STATE).join("seats"),
+                seat,
+                &args.iter().map(|&a| a.to_owned()).collect::<Vec<String>>(),
+                "lead",
+                false,
+                &resident,
+            )
+            .unwrap_or_else(|why| panic!("the one intent writer refused the fixture: {why}"));
+        }
+        /// A seat record through the REGISTER, the sole writer of `<state>/seats/<seat>.json`: the lost seat's record is
+        /// what `replay_lost` reads to judge whether its process is gone before it starts it again.
+        fn put_seat(&self, seat: &str) {
+            let reg = crate::record::Register::new(self.root.join(STATE).join("seats"), self.root.join("launch")).with_global_dir(self.root.to_path_buf());
+            let mut rec = serde_json::Map::new();
+            rec.insert("v".into(), json!(2));
+            rec.insert("seat".into(), json!(seat));
+            rec.insert("harness".into(), json!("claude-native"));
+            crate::record::put_map(&reg, seat, &mut rec).unwrap();
+        }
+        fn relaunch_log(&self, seat: &str) -> String {
+            std::fs::read_to_string(self.root.join(STATE).join("seats").join(format!("{seat}.relaunch.log"))).unwrap_or_default()
+        }
+        fn pending_names(&self) -> Vec<String> {
+            std::fs::read_dir(self.root.join(STATE).join("seats")).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(crate::wake::relaunch::PENDING)).collect()).unwrap_or_default()
+        }
+    }
+
+    impl Drop for Estate {
+        fn drop(&mut self) {
+            self.bones.stop();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// One main of `seat`, as the census files a process the walk found: `live_of` keeps a non-child row whose pid is in
+    /// `by_seat`, and `process_gone` calls a seat with a non-empty `by_seat` Live.
+    fn census_with(seat: &str, pid: i32) -> crate::census::Census {
+        let mut census = crate::census::Census::default();
+        census.rows.push(crate::census::Row {
+            pid, ppid: 1, starttime: 777, comm: "claude".into(), kind: crate::census::Kind::Anthropic, cli: "claude",
+            seat: Some(seat.to_owned()), home: None, session: None, session_via: None, attribution: "env",
+            family_env: None, session_shared: false, harness_pid: None, cwd: None, pane: None, leader: None,
+            parent_pid: None, headless: false, child: false,
+        });
+        census.by_seat.insert(seat.to_owned(), vec![pid]);
+        census
+    }
+
+    #[test]
+    fn a_start_walks_nothing_for_the_live_set_and_a_later_look_walks_it() {
+        let census = census_with("s1", 4242);
+        let mut estate = Estate::new(json!({"seats.seat_wake": true, "bones.seat_wake.look_s": LOOK_S, "seats.live_set_every_s": EVERY, "fleet_wake.boot_settle_s": SETTLE_S, "seats.pane_host": "none"}), census);
+        let first = estate.walked();
+        assert!(first.is_empty(), "a start walks the processes for the live set although it promised to read nothing for it: walked {} census; projection {:?}", first.len(), projection(&estate));
+        // THE LATER LOOK, ON THE WAKER'S OWN CLOCK: the gate is then due, the walk happens, and the live set names the
+        // seat the walk found. Without this half a gate that never skips would pass the assertion above and cure nothing.
+        let walks = estate.settle_walked();
+        assert_eq!(walks.len(), 1, "a later look must walk the processes once: walked {}", walks.len());
+        assert_eq!(estate.live_names().into_iter().collect::<Vec<_>>(), vec!["s1".to_owned()], "the live set must name the seat the walk found: projection {:?}", projection(&estate));
+    }
+
+    /// THE PROC READ the lost seat must survive is stated here, because the estate stubs none of it: `replay_lost`
+    /// first asks `check_writer` of the INTENT's writer (`wake.rs:2837`, skipped unless the mark reads gone — proved
+    /// in [`Estate::pending_intent`]) and then `process_gone` of the SEAT, which reaches /proc through
+    /// `session_holders`. The census names s1 at a pid this test does NOT hold, so the census proves nothing about
+    /// s2 and the verdict rests on /proc alone: that is the tooth.
+    #[test]
+    fn a_look_right_after_a_start_still_finds_a_seat_lost_while_fleetd_was_down() {
+        // A census that names s1 at pid 4242, a pid on this box that holds something which is not s1: s2 is not in
+        // the census at all, so the replay must still read s2 gone and start it.
+        let mut estate = Estate::new(json!({"seats.seat_wake": true, "bones.seat_wake.look_s": LOOK_S, "seats.live_set_every_s": EVERY, "fleet_wake.boot_settle_s": SETTLE_S, "seats.pane_host": "none"}), census_with("s1", 4242));
+        // The intent is written AFTER the look, so the look that finds it is the look whose gate is still due, and so
+        // walks nothing: that is the promise, and the lost seat must be found all the same.
+        estate.put_seat("s2");
+        estate.pending_intent("s2", &["s2"]);
+        let runs = estate.bones.job(TICK).map(|j| j.runs).unwrap_or(0);
+        estate.settle_look();
+        let said = estate.relaunch_log("s2");
+        let projection = projection(&estate);
+        assert!(said.contains("s2"), "a look right after a start must still find a seat lost while fleetd was down: projection {projection:?}");
+        assert!(said.contains("relaunched now"), "the seat is gone, so the look starts it once: the seat's log said {said:?}");
+        assert_eq!(estate.pending_names().len(), 0, "the intent is finished, so it is removed: {}", estate.pending_names().join("; "));
+        assert!(estate.bones.job(TICK).map_or(0, |j| j.runs) > runs, "the look that found it ran: runs {} against {runs}", estate.bones.job(TICK).map_or(0, |j| j.runs));
     }
 }

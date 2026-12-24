@@ -53,8 +53,8 @@ fn chars_prefix(s: &str, n: usize) -> String {
 
 
 const PHONE_KINDS_KEY: &str = "notify.phone_kinds";
-const PHONE_KINDS_DEFAULT: [&str; 8] =
-    ["decision", "release", "login", "storm", "milestone", "late-row", "seat-stall", "unnamed"];
+const PHONE_KINDS_DEFAULT: [&str; 7] =
+    ["decision", "release", "login", "storm", "milestone", "seat-stall", "unnamed"];
 const VAULT_TIMEOUT_KEY: &str = "notify.vault_timeout_s";
 const VAULT_TIMEOUT_DEFAULT: f64 = 2.0;
 const BODY_MAX_KEY: &str = "notify.ntfy_body_max_bytes";
@@ -381,12 +381,20 @@ fn record(global: &Path, row: &PushRow) -> bool {
     }
 }
 
+pub trait WebLeg {
+    /// Whether a device would be sent to now.
+    fn ready(&self) -> bool;
+    /// Send the card(s) `reference` names; Ok when a push service took it.
+    fn send(&self, reference: &str) -> Result<(), String>;
+}
+
 struct Notifier<'a> {
     settings: &'a Settings,
     env: BTreeMap<String, String>,
     host: &'a Host,
     global: &'a Path,
     now: Option<u64>,
+    web: Option<&'a dyn WebLeg>,
 }
 
 impl Notifier<'_> {
@@ -413,7 +421,12 @@ impl Notifier<'_> {
     }
 
     fn configured(&self) -> bool {
-        self.settings.switched_on() && self.endpoint().is_some()
+        self.settings.switched_on() && (self.endpoint().is_some() || self.web_leg().is_some())
+    }
+
+    /// The Web Push leg when it has a device to reach; his opt-out word quiets it like ntfy.
+    fn web_leg(&self) -> Option<&dyn WebLeg> {
+        self.web.filter(|web| !self.opted_out() && web.ready())
     }
 
     fn unreachable_note(&self) -> Option<String> {
@@ -498,7 +511,7 @@ impl Notifier<'_> {
             return legs;
         }
         record(self.global, &row);
-        let out = self.send_legs(body, title, priority);
+        let out = self.send_legs(body, title, priority, reference);
         let accepted = out.iter().any(|(_, ok, _)| *ok);
         record(
             self.global,
@@ -507,7 +520,7 @@ impl Notifier<'_> {
         out
     }
 
-    fn send_legs(&self, body: &str, title: &str, priority: Option<&str>) -> Vec<(String, bool, String)> {
+    fn send_legs(&self, body: &str, title: &str, priority: Option<&str>, reference: Option<&str>) -> Vec<(String, bool, String)> {
         if !self.settings.switched_on() {
             return vec![("switch".to_string(), false, "alive.notifications is off".to_string())];
         }
@@ -524,6 +537,10 @@ impl Notifier<'_> {
                 Ok(()) => out.push(("ntfy".to_string(), true, String::new())),
                 Err(e) => out.push(("ntfy".to_string(), false, self.scrub(&e, &url))),
             }
+        }
+        if let Some(web) = self.web_leg() {
+            let sent = web.send(reference.unwrap_or(""));
+            out.push(("webpush".to_string(), sent.is_ok(), sent.err().map(|e| chars_prefix(&e, 200)).unwrap_or_default()));
         }
         out
     }
@@ -546,20 +563,29 @@ fn resident_host_for(global: &Path) -> Host {
 }
 
 pub fn owner_push(global: &Path, body: &str, title: &str, kind: &str, source: &str, reference: Option<&str>) -> bool {
+    push_through(global, &resident_host_for(global), None, body, title, kind, source, reference)
+}
+
+/// [`owner_push`] of a decision card, with the Web Push leg beside ntfy when the front binds one.
+pub fn owner_push_card(global: &Path, web: Option<&dyn WebLeg>, body: &str, title: &str, reference: &str) -> bool {
+    push_through(global, &resident_host_for(global), web, body, title, "decision", "decision-cards", Some(reference))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_through(global: &Path, host: &Host, web: Option<&dyn WebLeg>, body: &str, title: &str, kind: &str, source: &str, reference: Option<&str>) -> bool {
     let settings = Settings::read(global);
-    let host = resident_host_for(global);
-    let notifier = Notifier { settings: &settings, env: host.env.clone(), host: &host, global, now: None };
+    let notifier = Notifier { settings: &settings, env: host.env.clone(), host, global, now: None, web };
     notifier.deliver(body, title, None, kind, source, reference).iter().any(|(_, ok, _)| *ok)
 }
 
-pub fn owner_unreachable_note(global: &Path) -> Option<String> {
-    owner_unreachable_note_with(global, &resident_host_for(global))
+pub fn owner_unreachable_note(global: &Path, web: Option<&dyn WebLeg>) -> Option<String> {
+    unreachable_through(global, &resident_host_for(global), web)
 }
 
 /// [`owner_unreachable_note`] over an explicit host environment.
-pub fn owner_unreachable_note_with(global: &Path, host: &Host) -> Option<String> {
+fn unreachable_through(global: &Path, host: &Host, web: Option<&dyn WebLeg>) -> Option<String> {
     let settings = Settings::read(global);
-    let notifier = Notifier { settings: &settings, env: host.env.clone(), host, global, now: None };
+    let notifier = Notifier { settings: &settings, env: host.env.clone(), host, global, now: None, web };
     notifier.unreachable_note()
 }
 
@@ -710,11 +736,11 @@ fn vault_topic(settings: &Settings, caps: Option<&BTreeSet<String>>, ctx: &Duty1
     };
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("notify-vault-read".into()).spawn(move || {
-        let read = match crate::secrets_cli::read_secret(&global, &state_root, REFERENCE) {
+        let read = fleetd_infra::dutyio::fold("notify-vault-read", || match crate::secrets_cli::read_secret(&global, &state_root, REFERENCE) {
             Ok(topic) => Read::Topic(topic),
             Err("secret_missing") => Read::Missing,
             Err(why) => Read::Refused(why),
-        };
+        });
         drop(slot);
         let _ = tx.send(read);
     });
@@ -819,7 +845,7 @@ fn notify_verb_outcome(args: &[&str], ctx: &Duty14Context, host: &Host, outcome:
     } else if !vault_why.is_empty() {
         vault_said = format!("the vault's {REFERENCE} {vault_why}");
     }
-    let notifier = Notifier { settings: &settings, env, host, global: &ctx.global, now: ctx.now_override };
+    let notifier = Notifier { settings: &settings, env, host, global: &ctx.global, now: ctx.now_override, web: None };
     let kind = opts.kind.as_deref().map_or(UNNAMED.to_string(), |k| k.trim().to_lowercase());
     let (reaches, rule) = notifier.phone_rule(&kind);
     let legs = notifier.legs();
@@ -869,6 +895,42 @@ fn notify_verb_outcome(args: &[&str], ctx: &Duty14Context, host: &Host, outcome:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kinds an unreadable list falls back to are the shipped ones: a kind nothing sends any more leaves both.
+    #[test]
+    fn the_fallback_phone_kinds_are_the_shipped_default() {
+        let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet();
+        let default = fleetd_store::settings::val::to_serde(shipped.default_of(PHONE_KINDS_KEY).unwrap());
+        assert_eq!(default, serde_json::json!(PHONE_KINDS_DEFAULT));
+    }
+
+    /// Web Push alone reaches the owner, its answer is the push's answer and is recorded, and his mute stops it.
+    #[test]
+    fn the_web_leg_answers_for_itself_and_obeys_the_switch() {
+        struct Web(Result<(), String>, std::cell::Cell<usize>);
+        impl WebLeg for Web {
+            fn ready(&self) -> bool { true }
+            fn send(&self, reference: &str) -> Result<(), String> {
+                assert_eq!(reference, "card-1");
+                self.1.set(self.1.get() + 1);
+                self.0.clone()
+            }
+        }
+        let global = std::env::temp_dir().join(format!("web-leg-{}", std::process::id()));
+        std::fs::create_dir_all(&global).unwrap();
+        let mut host = Host::resident();
+        host.env.clear();
+        let push = |web: &Web| push_through(&global, &host, Some(web), "b", "t", "decision", "decision-cards", Some("card-1"));
+        let (good, bad) = (Web(Ok(()), Default::default()), Web(Err("answered 403".into()), Default::default()));
+        assert!(unreachable_through(&global, &host, None).is_some());
+        assert_eq!(unreachable_through(&global, &host, Some(&good)), None);
+        assert!(push(&good) && !push(&bad));
+        assert!(std::fs::read_to_string(ledger_path(&global)).unwrap().contains(r#"["webpush",false,"answered 403"]"#));
+        std::fs::write(global.join("settings.json"), r#"{"alive.notifications": false}"#).unwrap();
+        assert!(!push(&good) && unreachable_through(&global, &host, Some(&good)).is_some());
+        assert_eq!((good.1.get(), bad.1.get()), (1, 1), "a muted push sends nothing");
+        let _ = std::fs::remove_dir_all(&global);
+    }
 
     #[test]
     fn vault_slot_is_single_flight_per_estate_and_isolated_across_estates() {

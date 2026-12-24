@@ -55,27 +55,96 @@ pub(super) struct LiveSetNames {
     pub(super) stale: BTreeMap<String, String>,
 }
 
-pub(super) fn live_sets(global_dir: &Path) -> Option<LiveSetNames> {
-    let live = global_dir.join(".state").join("resume-live-set");
-    let names = match std::fs::read_dir(&live) {
-        Ok(entries) => entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(_) => return None,
-    };
-    let mut records: Vec<(std::time::SystemTime, String)> = Vec::new();
-    for name in names.into_iter().filter(|n| n.ends_with(".json")) { records.push((std::fs::metadata(live.join(&name)).ok()?.modified().ok()?, name)); }
-    records.sort();
-    records.reverse();
-    // fail-open-allow: inherited read of the kernel boot label; an unread label does not authorize or perform a write.
-    let boot = fleetd_infra::proc::host_boot_id().unwrap_or_default();
-    let boot_name = (!boot.is_empty()).then(|| format!("{boot}.json"));
-    let before = records.iter().map(|(_, n)| n).find(|n| n.trim_end_matches(".json") != boot).cloned();
+const LIVE_SET_CACHE_CAP: usize = 32;
+const LIVE_SET_RACY_COARSE_NS: i64 = 2_000_000_000;
+const LIVE_SET_RACY_SUBSEC_NS: i64 = 50_000_000;
+
+#[derive(Clone, PartialEq, Eq)]
+struct LiveDirStamp {
+    dev: u64,
+    ino: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LiveFileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+}
+
+#[derive(Clone)]
+struct CachedLiveSets {
+    dir_stamp: LiveDirStamp,
+    boot: String,
+    file_stamps: Vec<(String, LiveFileStamp)>,
+    docs: Vec<Value>,
+}
+
+static LIVE_SET_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, CachedLiveSets>>> =
+    std::sync::OnceLock::new();
+
+fn live_set_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, CachedLiveSets>> {
+    LIVE_SET_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "seats.roster.live_set_cache",
+                "duty/roster.rs:LIVE_SET_CACHE",
+                "stat-stamped .state/resume-live-set cache",
+            )
+            .bound(LIVE_SET_CACHE_CAP);
+            let Some(held) = LIVE_SET_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes: u64 = c.values().map(|v| {
+                    v.file_stamps.iter().map(|(_, s)| s.size).sum::<u64>().saturating_add(256)
+                }).sum();
+                r.entries(c.len()).bytes(bytes).estimate()
+            })])
+        });
+        std::sync::Mutex::new(std::collections::HashMap::new())
+    })
+}
+
+fn live_stamp_settled(mtime_ns: i64, mtime_nsec: i64, ctime_ns: i64, ctime_nsec: i64, now_ns: i64) -> bool {
+    let margin = if mtime_nsec == 0 && ctime_nsec == 0 { LIVE_SET_RACY_COARSE_NS } else { LIVE_SET_RACY_SUBSEC_NS };
+    now_ns.saturating_sub(mtime_ns) >= margin && now_ns.saturating_sub(ctime_ns) >= margin
+}
+
+fn live_dir_stamp_at(path: &Path, now_ns: i64) -> Option<(LiveDirStamp, bool)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
+    let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
+    let settled = live_stamp_settled(mtime_ns, meta.mtime_nsec(), ctime_ns, meta.ctime_nsec(), now_ns);
+    Some((LiveDirStamp { dev: meta.dev(), ino: meta.ino(), mtime_ns, ctime_ns }, settled))
+}
+
+fn live_file_stamp_at(path: &Path, now_ns: i64) -> Option<(LiveFileStamp, bool)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
+    let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
+    let settled = live_stamp_settled(mtime_ns, meta.mtime_nsec(), ctime_ns, meta.ctime_nsec(), now_ns);
+    Some((LiveFileStamp { dev: meta.dev(), ino: meta.ino(), size: meta.size(), mtime_ns, ctime_ns }, settled))
+}
+
+fn live_sets_from_docs(global_dir: &Path, docs: &[Value]) -> LiveSetNames {
     let bound = crate::wake::live_set::carry_bound(read_setting(global_dir, crate::wake::live_set::CARRY_KEY).as_ref());
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let mut out = LiveSetNames::default();
-    for name in boot_name.into_iter().chain(before) {
-        let bytes = match fleetd_infra::fs::read_regular(&live.join(&name)) { Ok(b) => b, Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, Err(_) => return None };
-        let doc = serde_json::from_slice::<Value>(&bytes).ok()?;
+    for doc in docs {
         let mut names = std::collections::BTreeSet::new();
         match doc.get("seats").or_else(|| doc.get("live")) {
             Some(Value::Array(items)) => names.extend(items.iter().filter_map(Value::as_str).map(str::to_owned)),
@@ -91,7 +160,70 @@ pub(super) fn live_sets(global_dir: &Path) -> Option<LiveSetNames> {
         }
         out.sets.push(names);
     }
-    Some(out)
+    out
+}
+
+pub(super) fn live_sets(global_dir: &Path) -> Option<LiveSetNames> {
+    let now_ns = fleetd_infra::time::unix_now_ns()
+        .map_or(0, |ns| ns.clamp(0, i128::from(i64::MAX)) as i64);
+    live_sets_at(global_dir, now_ns)
+}
+
+fn live_sets_at(global_dir: &Path, now_ns: i64) -> Option<LiveSetNames> {
+    let live = global_dir.join(".state").join("resume-live-set");
+    // fail-open-allow: inherited read of the kernel boot label; an unread label does not authorize or perform a write.
+    let boot = fleetd_infra::proc::host_boot_id().unwrap_or_default();
+    let dir_stamp = live_dir_stamp_at(&live, now_ns);
+    if let Some((ref stamp, true)) = dir_stamp {
+        let cached = live_set_cache().lock().ok().and_then(|g| g.get(&live).cloned());
+        if let Some(entry) = cached.filter(|e| e.dir_stamp == *stamp && e.boot == boot) {
+            let files_unchanged = entry.file_stamps.iter().all(|(name, expected)| {
+                live_file_stamp_at(&live.join(name), now_ns)
+                    .is_some_and(|(cur, settled)| settled && cur == *expected)
+            });
+            if files_unchanged {
+                return Some(live_sets_from_docs(global_dir, &entry.docs));
+            }
+        }
+    }
+    let names = match std::fs::read_dir(&live) {
+        Ok(entries) => entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return None,
+    };
+    let mut records: Vec<(std::time::SystemTime, String)> = Vec::new();
+    let mut file_stamps: Vec<(String, LiveFileStamp)> = Vec::new();
+    let mut all_settled = matches!(dir_stamp, Some((_, true)));
+    for name in names.into_iter().filter(|n| n.ends_with(".json")) {
+        let path = live.join(&name);
+        records.push((std::fs::metadata(&path).ok()?.modified().ok()?, name.clone()));
+        match live_file_stamp_at(&path, now_ns) {
+            Some((st, settled)) => {
+                if !settled { all_settled = false; }
+                file_stamps.push((name, st));
+            }
+            None => all_settled = false,
+        }
+    }
+    records.sort();
+    records.reverse();
+    let boot_name = (!boot.is_empty()).then(|| format!("{boot}.json"));
+    let before = records.iter().map(|(_, n)| n).find(|n| n.trim_end_matches(".json") != boot).cloned();
+    let mut docs = Vec::new();
+    for name in boot_name.into_iter().chain(before) {
+        let bytes = match fleetd_infra::fs::read_regular(&live.join(&name)) { Ok(b) => b, Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, Err(_) => return None };
+        let doc = serde_json::from_slice::<Value>(&bytes).ok()?;
+        docs.push(doc);
+    }
+    if let (Some((stamp, true)), true) = (dir_stamp, all_settled) {
+        if let Ok(mut guard) = live_set_cache().lock() {
+            if guard.len() >= LIVE_SET_CACHE_CAP && !guard.contains_key(&live) {
+                guard.clear();
+            }
+            guard.insert(live, CachedLiveSets { dir_stamp: stamp, boot, file_stamps, docs: docs.clone() });
+        }
+    }
+    Some(live_sets_from_docs(global_dir, &docs))
 }
 
 /// A value's shape for a reason line, never its content.
@@ -180,7 +312,7 @@ pub(super) fn seat_status(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
             "why": why, "senders": [], "last_24h": {"state": "NOT MEASURED", "requests": null, "why": "fleet 0.1 does not read sidecar proxy logs for this verb yet, so its requests are UNKNOWN, not zero", "senders": []}});
         rows.push(json!({"seat": v.seat, "harness": v.record.get("harness"), "family": v.record.get("family"), "state": v.state,
             "reason": v.reason, "handle": v.record.get("handle"), "role": v.record.get("role"), "worktree": v.record.get("worktree"),
-            "rest": live.map(crate::wake::rest::phrase), "requests": requests,
+            "rest": live.map(|r| crate::wake::rest::phrase_named(r, &crate::wake::rest::owner_names(&duty.global_dir))), "requests": requests,
             "stale_binary": harness.get(&v.seat).and_then(crate::harnessver::behind_phrase),
             "maintenance": rested.as_ref().and_then(|r| crate::nodedrain::status_phrase(r, now)),
             "relaunch": crate::relaunchqueue::read(&duty.state_root.join("seats"), &v.seat).map(|q| crate::relaunchqueue::phrase(&q)),
@@ -275,6 +407,7 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
             row.insert("state".into(), json!(v.state));
             row.insert("reason".into(), json!(v.reason));
             row.insert("family_unset".into(), json!(family_unset(v)));
+            row.insert("home".into(), crate::seathome::home_of(Some(&duty.global_dir), &v.seat, &v.record).json());
             Value::Object(row)
         }).collect();
         let mut doc = json!({"seats": rows, "hidden": hidden, "hidden_states": hide});
@@ -283,18 +416,19 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     }
     if total == 0 { return CliAnswer::out(0, vec!["fleet seat: no seats yet".into()]); }
     let wide = views.iter().map(|v| v.seat.chars().count()).max().unwrap_or(0).max(4);
-    let head = format!("{:<wide$}  {:<13} {:<13} {:<12} {:<18} {:<10}", "SEAT", "FAMILY", "MODEL", "PROGRAM", "WINDOW", "STATE", wide = wide);
+    let head = format!("{:<wide$}  {:<13} {:<13} {:<12} {:<18} {:<10} {}", "SEAT", "FAMILY", "MODEL", "PROGRAM", "WINDOW", "STATE", "HOME", wide = wide);
     let mut lines = vec![head];
     for v in &views {
         let w = crate::seatwords::five_words(&v.seat, &v.record);
         let flag = if family_unset(v) { format!("  FAMILY UNSET: `fleet seat set {} --family WORD` records it", v.seat) } else { String::new() };
-        lines.push(format!("{:<wide$}  {:<13} {:<13} {:<12} {:<18} {:<10} {}{flag}",
+        lines.push(format!("{:<wide$}  {:<13} {:<13} {:<12} {:<18} {:<10} {}; {}{flag}",
             v.seat,
             w["family"].as_str().unwrap_or("-"),
             w["model"].as_str().unwrap_or("-"),
             w["program"].as_str().unwrap_or("-"),
             w["window"].as_str().unwrap_or("-"),
             v.state,
+            crate::seathome::home_of(Some(&duty.global_dir), &v.seat, &v.record).words(),
             v.reason,
             wide = wide));
     }
@@ -304,6 +438,11 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     }
     if let Some(why) = unread {
         lines.push(format!("which states are hidden is UNKNOWN ({why}), so every seat is shown; setting {LIST_HIDDEN_KEY}"));
+    }
+    let passed = record::leftovers_passed_by(&duty.global_dir, &duty.state_root);
+    if passed > 0 {
+        let old = duty.global_dir.join("seats");
+        lines.push(format!("{passed} leftover seat record(s) in {} passed by: each of those seats has its record in {}", old.display(), duty.state_root.join("seats").display()));
     }
     CliAnswer::out(0, lines)
 }
@@ -435,20 +574,24 @@ pub(super) fn seat_where(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat where: the register did not read: {err}")),
     };
     let facts = named_seat_facts(duty, asked, &bound, &record);
-    let alive = match facts.program.as_word() { Some(crate::state::RUNNING) => Some(true), Some(crate::state::NOT_RUNNING) => Some(false), _ => None };
     let crate::state::Verdict { state, reason, .. } = facts.classify();
+    // A seat on another computer is neither alive nor dead by this box's processes.
+    let away = state == crate::state::ELSEWHERE;
+    let alive = match facts.program.as_word() { Some(crate::state::RUNNING) => Some(true), Some(crate::state::NOT_RUNNING) if !away => Some(false), _ => None };
     if flags.contains("--json") {
         let mut doc = record.clone();
         doc.insert("alive".into(), alive.map(Value::Bool).unwrap_or(Value::Null));
         doc.insert("state".into(), Value::from(state));
         doc.insert("state_reason".into(), Value::from(reason));
         let settings_map = read_settings_map(&duty.global_dir).unwrap_or_default();
-        let tail = settings_map.get("seats.transcript_tail_bytes").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(65_536);
+        let tail = settings_map.get("seats.transcript_tail_bytes").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(262_144);
+        doc.insert("helpers".into(), crate::helperdoor::read(&duty.state_root.join("seats"), &bound).and_then(|d| serde_json::to_value(d).ok()).unwrap_or(Value::Null));
         doc.insert("session_model".into(), crate::facts::session_model(&record, tail).map(Value::String).unwrap_or(Value::Null));
+        doc.insert("does".into(), does(duty, &bound, &record).into_iter().map(|(name, said)| (name.to_owned(), json!({"value": said.value, "why": said.why}))).collect::<Map<_, _>>().into());
         return CliAnswer::out(0, vec![Value::Object(doc).to_string()]);
     }
     let role = record.get("role").and_then(Value::as_str).unwrap_or("UNKNOWN");
-    let live = match alive { Some(true) => "LIVE", Some(false) => "not running", None => "liveness UNKNOWN" };
+    let live = match alive { Some(true) => "LIVE", Some(false) => "not running", None if away => "on another computer", None => "liveness UNKNOWN" };
     let head = match record.get("handle").and_then(Value::as_str) {
         Some(h) => format!("orca handle {h}"), None => "no pane handle on its record".into(),
     };
@@ -457,7 +600,16 @@ pub(super) fn seat_where(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     for k in ["harness", "worktree", "room"] {
         if let Some(v) = record.get(k).and_then(Value::as_str) { line.push_str(&format!("; {k} {v}")); }
     }
-    CliAnswer::out(0, vec![line])
+    let does = does(duty, &bound, &record).into_iter().map(|(name, said)| format!("{name} {} ({})", said.value, said.why)).collect::<Vec<_>>().join("; ");
+    let helpers = crate::helperdoor::read(&duty.state_root.join("seats"), &bound).filter(crate::helperdoor::Door::speaks).map(|d| format!("  helpers: {}", crate::helperdoor::tally(&d)));
+    CliAnswer::out(0, [line, format!("  does: {does}")].into_iter().chain(helpers).collect())
+}
+
+/// What the seat does and why, every trait of `seats.role_traits` (fleetd_infra::role_traits, the one resolver).
+fn does(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>) -> Vec<(&'static str, fleetd_infra::role_traits::Said)> {
+    use fleetd_infra::role_traits::{Traits, TRAITS};
+    let traits = Traits::new(&role_trait_rows(&duty.global_dir), seat, record.get("role").and_then(Value::as_str));
+    TRAITS.iter().map(|(name, ..)| (*name, traits.get(name))).collect()
 }
 
 pub(super) fn catalog(register: &Register, rest: &[String]) -> CliAnswer {
@@ -515,12 +667,8 @@ pub(super) fn seat_names(global_dir: &Path, register: &Register, rest: &[String]
     if check {
         if drift.is_empty() && kept.is_empty() { return CliAnswer::out(0, vec!["fleet seat names: every seat reads CANONICAL".into()]); }
         // Nothing renames a seat at relaunch, so a name off the pattern is reported and kept, never promised a rename.
-        let lines = rows.iter().filter(|r| r.class != record::CANONICAL).map(|r| match r.proposed.as_deref() {
-            Some(name) if r.class == record::KEPT =>
-                format!("{}: differs from pattern {name}; owner-chosen name (formerly {}), kept", r.seat, r.former.join(", ")),
-            Some(name) if r.why.is_empty() => format!("{}: differs from pattern {name} (kept)", r.seat),
-            _ => format!("{} -> UNKNOWN ({})", r.seat, r.why.chars().filter(|&c| c == '\t' || !c.is_control()).collect::<String>()),
-        }).collect();
+        let lines = rows.iter().filter(|r| r.class != record::CANONICAL)
+            .map(|r| format!("{}{}{}", r.seat, if r.class == record::UNKNOWN { " -> " } else { ": " }, r.said())).collect();
         return CliAnswer::out(if drift.is_empty() { 0 } else { 1 }, lines);
     }
     let lines = rows.iter().map(|r| {

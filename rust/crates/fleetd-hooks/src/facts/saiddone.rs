@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::shell::is_py_space;
+use fleetd_infra::time::{days_from_civil, UtcTimestamp, Zone};
 use serde_json::{Map, Value};
 
 use super::LiveFactContext;
@@ -62,6 +63,104 @@ pub(super) fn read_state(ctx: &LiveFactContext, args: &Value) -> Result<Value, S
         Some(Value::Null) | Some(Value::Bool(false)) | None => Value::Object(Map::new()),
         Some(doc) => doc,
     })
+}
+
+/// Where the owner's zone rules are read, the planner's own default (`fleetd-planner/src/settings.rs` `clock.zoneinfo_dir`),
+/// which no shipped catalog carries.
+const ZONEINFO_DIR: &str = "/usr/share/zoneinfo";
+
+/// The instant `text` names as a clock time in the owner's zone (`clock.zone`, the Pacific the owner reads), or none when
+/// it names no clock time. The rule asks this instead of computing a zone offset itself: QuickJS holds no `Date`
+/// (crate::quickjs), so a wall clock arithmetic a rule does is a wall clock arithmetic it cannot do.
+pub fn read_clock_sentence_due_at(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let text = args.as_str().ok_or("saiddone.clock_due_at wants the promise's sentence")?;
+    let dir = zone_setting(ctx, "clock.zoneinfo_dir", ZONEINFO_DIR);
+    let name = zone_setting(ctx, "clock.zone", "UTC");
+    let zone = Zone::load(Path::new(&dir), &name).unwrap_or_else(|_| Zone::utc());
+    let now = UtcTimestamp::now().map(|t| t.unix_parts().0).unwrap_or(ctx.now_epoch as i64);
+    let (y, m, d) = zone.date_at(now);
+    let midnight = days_from_civil(y, m, d) * 86_400;
+    let Some(hours) = named_hour(text) else { return Ok(Value::Null) };
+    let mut want = zone.wall_to_utc(midnight + hours);
+    if want < now {
+        want = zone.wall_to_utc(midnight + 86_400 + hours);
+    }
+    Ok(Value::from(want as f64))
+}
+
+/// A `clock.*` setting read as owned text: `live_setting` hands back the settings document's own `Value`, so its
+/// `&str` borrows a temporary the caller's expression does not live past (E0515). The owned copy is the one that
+/// outlives the read.
+fn zone_setting(ctx: &LiveFactContext, key: &str, fallback: &str) -> String {
+    super::seat::live_setting(ctx, key)
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// The seconds past the zone's midnight `text` names, or none when it names no clock time.
+///
+/// A digit run is an hour only when it carries a clock marker — an am/pm, `o'clock`, `:MM`, or a trailing `Z`/`UTC`
+/// (`saiddone.time_pattern`'s own spellings) — so a task number ("task/77", "at 11 files"), a version ("1.2") and a
+/// span ("in 3 days") read as no time, and the promise is reminded as today rather than at a guess. `noon` and
+/// `midnight` are the words themselves. The hour rolls to the next one at or after now (`outbound_due_at`'s and
+/// `reset_said`'s roll), read in the zone in force at the candidate, as Python's
+/// `datetime(..., tzinfo=ZoneInfo(zone)).timestamp()` reads it (`Zone::wall_to_utc`, fold=0).
+fn named_hour(text: &str) -> Option<i64> {
+    let low = text.to_ascii_lowercase();
+    if low.contains("noon") {
+        return Some(12 * 3600);
+    }
+    if low.contains("midnight") {
+        return Some(0);
+    }
+    let bytes = low.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !bytes[at].is_ascii_digit() {
+            at += 1;
+            continue;
+        }
+        let end = bytes[at..].iter().position(|b| !b.is_ascii_digit()).map_or(bytes.len(), |n| at + n);
+        let Ok(value) = low[at..end].parse::<i64>() else { at = end; continue };
+        // The marker after the digits: `:MM` for a 24-hour clock, an am/pm, an `o'clock`, or a `Z`/`UTC`.
+        let mut tail = end;
+        while tail < bytes.len() && (bytes[tail] == b' ' || bytes[tail] == b'.') {
+            tail += 1;
+        }
+        let mut minutes: Option<i64> = None;
+        let head = &low[tail..];
+        if let Some(parsed) = head.strip_prefix(':').and_then(|m| m.get(..2)).and_then(|m| m.parse::<i64>().ok()) {
+            if value < 24 && parsed < 60 {
+                minutes = Some(parsed);
+                tail += 3;
+                while tail < bytes.len() && (bytes[tail] == b' ' || bytes[tail] == b'.') {
+                    tail += 1;
+                }
+            }
+        }
+        let rest = &low[tail..];
+        if let Some(minutes) = minutes {
+            let hour = if rest.starts_with("pm") || rest.starts_with("p.m") {
+                (value % 12) + 12
+            } else if rest.starts_with("am") || rest.starts_with("a.m") {
+                value % 12
+            } else {
+                value
+            };
+            return Some(hour * 3600 + minutes * 60);
+        }
+        if rest.starts_with("pm") || rest.starts_with("p.m") {
+            return Some(((value % 12) + 12) * 3600);
+        }
+        if rest.starts_with("am") || rest.starts_with("a.m") || rest.starts_with("o'clock") {
+            return Some((value % 12) * 3600);
+        }
+        if value < 24 && (rest.starts_with('z') || rest.starts_with("utc")) {
+            return Some(value * 3600);
+        }
+        at = end;
+    }
+    None
 }
 
 /// The seat's state document as it stands, or none when it is absent, unreadable or not JSON.
@@ -541,6 +640,31 @@ mod tests {
         let rows = agy_turn(&l, None)["agy"].as_array().unwrap().clone();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["step_index"], 3);
+    }
+
+    #[test]
+    fn a_clock_time_with_minutes_keeps_its_meridian() {
+        let h = 3600;
+        for (text, want) in [
+            ("first at 4:30 PM", 16 * h + 30 * 60),
+            ("at 12:30 AM", 30 * 60),
+            ("at 12:30 PM", 12 * h + 30 * 60),
+            ("readings at 11:15 pm", 23 * h + 15 * 60),
+            ("at 4:30", 4 * h + 30 * 60),
+            // No meridian: the clock of 24 hours, as it stands.
+            ("at 14:30", 14 * h + 30 * 60),
+            ("at 12:30", 12 * h + 30 * 60),
+            ("at 6 PM", 18 * h),
+            ("at 9 am", 9 * h),
+            ("tonight's 6 o'clock", 6 * h),
+            ("by noon", 12 * h),
+        ] {
+            assert_eq!(named_hour(text), Some(want), "{text:?} read as {:?}", named_hour(text));
+        }
+        // A digit run carrying no clock marker is no time at all, so the promise is reminded as today.
+        for text in ["task/77", "at 11 files", "in 3 days", "version 1.2"] {
+            assert_eq!(named_hour(text), None, "{text:?} must read as no time");
+        }
     }
 
     #[test]

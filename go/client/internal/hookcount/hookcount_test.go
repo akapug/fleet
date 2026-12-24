@@ -142,9 +142,13 @@ func TestAppendRotatesUnderTheByteBound(t *testing.T) {
 	if _, err := os.Stat(live + ".3"); !os.IsNotExist(err) {
 		t.Fatalf(".3 should have been dropped, stat err = %v", err)
 	}
-	// Every retained row still parses.
+	// Every retained row still parses, and none of the three is empty.
 	for _, name := range []string{live, live + ".1", live + ".2"} {
-		for _, row := range readLines(t, name) {
+		rows := readLines(t, name)
+		if len(rows) == 0 {
+			t.Fatalf("%s holds no row", name)
+		}
+		for _, row := range rows {
 			if row["why"] != "dial_failed" {
 				t.Fatalf("row in %s: %v", name, row)
 			}
@@ -168,7 +172,7 @@ func TestAppendNeverWritesPastAFailedRotation(t *testing.T) {
 
 func TestAppendNamesTheCallersSeat(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("FLEET_CHAT_NAME", "demo-reader")
+	t.Setenv("FLEET_CHAT_NAME", "gemini-demojc-2")
 	AppendDetail(sockIn(t, root), "PostToolUse", "hook_unavailable", "the hook queue is full")
 	for _, bad := range []string{"", ".", "..", "a/b"} {
 		t.Setenv("FLEET_CHAT_NAME", bad)
@@ -178,7 +182,7 @@ func TestAppendNamesTheCallersSeat(t *testing.T) {
 	if len(rows) != 5 {
 		t.Fatalf("want 5 rows, got %d: %v", len(rows), rows)
 	}
-	if rows[0]["seat"] != "demo-reader" {
+	if rows[0]["seat"] != "gemini-demojc-2" {
 		t.Fatalf("the seat's miss names no seat: %v", rows[0])
 	}
 	for _, row := range rows[1:] {

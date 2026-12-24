@@ -163,6 +163,7 @@ fn through(path: &Path, mtime: f64) -> String {
     best.unwrap_or_else(|| epoch_ts(mtime))
 }
 
+// writes: fleet's own
 fn copy_durable(src: &Path, dest: &Path) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = fleetd_infra::fs::open_no_follow(src, OpenOptions::new().read(true), true)?;
@@ -201,6 +202,7 @@ fn copy_durable(src: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// writes: fleet's own
 fn record(journal: &Path, room: &str, entry: Value) -> io::Result<()> {
     // Lock the journal directory inode itself rather than a sidecar `.lock` file so concurrent
     // writers serialize without leaving extra files in `journal/` (duty 13 `gc_mounted` parity).

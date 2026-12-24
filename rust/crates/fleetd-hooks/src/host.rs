@@ -71,19 +71,6 @@ impl Fault {
             Self::UnknownRule => "unknown-rule",
         }
     }
-
-    /// A bound or the engine itself failed: the call has NO answer and the caller gets `Err`, never a verdict.
-    pub fn is_host_failure(self) -> bool {
-        matches!(
-            self,
-            Self::Wall
-                | Self::Steps
-                | Self::Memory
-                | Self::Stack
-                | Self::Engine
-                | Self::UnknownRule
-        )
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -170,6 +157,8 @@ pub enum HostError {
         path: String,
         why: String,
     },
+    /// The rule ran past its CPU limit for a load, and past it again on the second try.
+    LoadPastLimit { rule: String, path: String, why: String },
     /// The file read at `path` hashes to `actual`, but the caller's pinned manifest expects
     /// `expected`. The refusal names the rule and both digests so a coverage lie is visible.
     DigestMismatch {
@@ -197,6 +186,7 @@ impl HostError {
         match self {
             Self::NotFound { .. } => "rule-not-found",
             Self::Unreadable { .. } => "rule-unreadable",
+            Self::LoadPastLimit { .. } => "rule-load-past-limit",
             Self::DigestMismatch { .. } => "digest-mismatch",
             Self::ManifestMismatch { .. } => "manifest-mismatch",
             Self::DirUnreadable { .. } => "dir-unreadable",
@@ -215,6 +205,11 @@ impl std::fmt::Display for HostError {
             Self::Unreadable { rule, path, why } => {
                 write!(f, "rule {rule:?} at {path} is unreadable: {why}")
             }
+            Self::LoadPastLimit { rule, path, why } => write!(
+                f,
+                "rule {rule:?} at {path} did not load in two tries: {why}. The server does not start with a rule missing. \
+                 A slow or busy computer can cause this. To try again, run: fleetd (a systemd service tries again by itself)"
+            ),
             Self::DigestMismatch {
                 rule,
                 path,
@@ -503,6 +498,10 @@ pub trait Engine: Send + Sync {
     /// The rule file extension this engine reads, without the dot (e.g. `js`).
     fn extension(&self) -> &'static str;
     fn compile(&self, file: &str, source: &str) -> Result<Compiled, String>;
+    /// [`Self::compile`] as the server starts, where no call waits on it: an engine with a longer limit for that uses it.
+    fn compile_at_start(&self, file: &str, source: &str) -> Result<Compiled, String> {
+        self.compile(file, source)
+    }
     fn run(&self, rule: &Compiled, call: &Call, facts: &mut dyn FactHost) -> ScriptOutcome;
     /// Run one call's chain `rules` in order over the call's fact host `facts`, handing each outcome to `sink` as it lands; `sink` returning false ends the chain before the next rule.
     fn run_chain(&self, rules: &[&Compiled], call: &Call, facts: &mut Box<dyn FactHost>, _hold: Hold, sink: &mut dyn FnMut(ScriptOutcome, std::time::Duration, u64) -> bool) {
@@ -632,14 +631,22 @@ impl HostedHost {
                 });
             }
             // The SAME `source` is compiled: no second read, no re-derived copy.
-            let compiled =
-                engine
-                    .compile(&path_text, &source)
-                    .map_err(|why| HostError::Unreadable {
-                        rule: pin.id.clone(),
-                        path: path_text,
-                        why,
-                    })?;
+            // A load past its CPU limit is tried once more: the first run of code is the slow one (a cold cache, an
+            // emulator translating it), and a rule that spins is past the limit again. Never skipped: no rule, no start.
+            let past = |why: &str| why.starts_with(crate::quickjs::LOAD_PAST_WALL);
+            let mut loaded = engine.compile_at_start(&path_text, &source);
+            if let Some(why) = loaded.as_ref().err().filter(|why| past(why)) {
+                eprintln!("fleetd: start: rule {:?}: {why}; trying it once more", pin.id);
+                loaded = engine.compile_at_start(&path_text, &source);
+            }
+            let compiled = loaded.map_err(|why| {
+                let (rule, path) = (pin.id.clone(), path_text);
+                if past(&why) {
+                    HostError::LoadPastLimit { rule, path, why }
+                } else {
+                    HostError::Unreadable { rule, path, why }
+                }
+            })?;
             rules.push(Rule {
                 id: pin.id.clone(),
                 digest: actual,

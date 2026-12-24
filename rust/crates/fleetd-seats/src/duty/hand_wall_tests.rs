@@ -280,20 +280,367 @@ fn a_derived_wall_rest_its_seat_ran_past_is_ended_and_released() {
     }
 }
 
-/// A rest a person ordered (role `owner`) is never ended by its seat's run, even a wall's past its date with a call after it.
-/// (With `seats.wall_rest_resume` on, a hand's wall rest is the door's to resume at its date: hand_wall's other teeth.)
 #[test]
-fn an_owner_rest_its_seat_ran_past_is_never_touched() {
-    let estate = Estate::new(json!({"seats.wall_rest_resume": false}));
+fn an_owner_rest_its_seat_ran_past_is_ended_for_a_wall_and_kept_for_another_reason() {
+    for (because, wall) in [("walled: the owner pauses it until the reset", true), ("on loan to another project until then", false)] {
+        let estate = Estate::new(json!({"seats.wall_rest_resume": false}));
+        let register = estate.duty.register();
+        let mut rec = register.get_map(SEAT).unwrap().expect("the seat's record");
+        rec.insert("session".into(), json!("sess-owner"));
+        record::put_map(&register, SEAT, &mut rec).unwrap();
+        let (at, until) = (1_797_774_679.0, 1_797_811_236.0);
+        let rested = rest::mark(&estate.global, SEAT, because, "owner-a", "owner", Some(until), at).unwrap();
+        let hooks = crate::gather::counters_path(&estate.global, "sess-owner");
+        fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        fs::write(&hooks, json!({"call-at": until + 300.0}).to_string()).unwrap();
+        let lines = Pass::new().tick(&estate, until + 600.0);
+        if wall {
+            let ended = estate.record().ended.unwrap_or_else(|| panic!("an owner's wall rest its seat ran past is ended: {lines:?}"));
+            assert_eq!(ended.by, walldoor::BY);
+        } else {
+            assert_eq!(estate.record(), rested, "a rest for another reason is the owner's to end: {lines:?}");
+        }
+    }
+}
+
+/// THE STANDING ONES. A rest written before the wall door took hands' rests has no date, so nothing ever read it
+/// again. The door dates it as `fleet seat rest` would have, and resumes its seat once. A loan or a consolidation
+/// stays, whoever wrote it.
+#[test]
+fn a_standing_open_ended_wall_rest_is_dated_and_ended_whoever_set_it_and_another_reason_stays() {
+    for (because, wall) in [
+        ("the owner closed its pane himself, 12-16: its free limit is used up for a while still.", true),
+        ("policy seat consolidation before the hub reboot: on loan from a colleague; closed until intentionally brought back", false),
+    ] {
+        let estate = Estate::new(json!({"seats.wall_rest_undated_s": 7200}));
+        let at = 1_797_445_407.0;
+        let rested = rest::mark(&estate.global, SEAT, because, "owner-a", "owner", None, at).unwrap();
+        let pass = Pass::new();
+        let early = pass.tick(&estate, at + 3600.0);
+        assert!(pass.resumed.borrow().is_empty(), "nothing before its date: {early:?}");
+        assert_eq!(estate.record().until, wall.then_some(at + 7200.0), "{because}: {early:?}");
+        let lines = pass.tick(&estate, at + 7201.0);
+        pass.tick(&estate, at + 7300.0);
+        assert_eq!(pass.resumed.borrow().len(), usize::from(wall), "{because}: {lines:?}");
+        if wall {
+            assert!(estate.record().ended.is_some(), "{lines:?}");
+        } else {
+            assert_eq!((estate.record(), estate.entry()), (rested, None), "{lines:?}");
+        }
+    }
+}
+
+#[test]
+fn an_open_ended_rest_for_a_wall_is_a_wall_rest_the_door_ends() {
+    let estate = Estate::new(json!({"seats.wall_rest_undated_s": 7200}));
+    let (rc, said) = estate.rest(&["--because", "its free messages for today are used up; it waits here for the owner to press Resume"]);
+    assert_eq!(rc, 0, "{said}");
+    assert!(said.contains("WALL rest") && said.contains("is the wall door's"), "{said}");
+    let rested = estate.record();
+    let until = rested.until.expect("a wall rest has its date, never an owner's open-ended pause");
+    assert!((until - rested.at - 7200.0).abs() < 1.0, "dated by seats.wall_rest_undated_s: {rested:?}");
+    assert_eq!(estate.entry().expect("the wall door holds it")["hand"], json!("lead-a"));
+    let pass = Pass::new();
+    assert!(pass.tick(&estate, until - 1.0).is_empty());
+    let lines = pass.tick(&estate, until + 1.0);
+    assert_eq!(pass.resumed.borrow().len(), 1, "one pass past its date resumes it, no person acting: {lines:?}");
+    assert!(rest::over(&estate.record(), until + 1.0));
+
+    for (tiers, table) in [(json!(["scheduled", "always-on"]), true), (json!([]), false)] {
+        let estate = Estate::new(json!({"seats.wall_back_tiers": tiers}));
+        if table {
+            let board = estate.global.join("token-board");
+            fs::create_dir_all(&board).unwrap();
+            fs::write(board.join("tier-table.json"), json!({"meters": [{"match": {"pool": format!("seat {SEAT}")}, "tier": "paced"}]}).to_string()).unwrap();
+        }
+        let (rc, said) = estate.rest(&["--because", "at its weekly limit"]);
+        assert_eq!(rc, 0, "{said}");
+        let pause = estate.record();
+        assert_eq!((pause.until, estate.entry()), (None, None), "tiers {tiers}, table {table}: an owner's pause stands: {said}");
+    }
+}
+
+/// BREAK 1 tooth: non-wall owner pauses mentioning "limit", "firewall", or a negated "wall" must remain owner pauses
+/// (never converted to 6h WALL rests or adopted by `lapsed_walls`), while explicit quota/rate wall phrases still match.
+#[test]
+fn non_wall_owner_pauses_with_limit_or_firewall_or_negated_wall_stay_owner_pauses() {
+    for reason in [
+        "limit concurrency while hub is loaded",
+        "memory limit",
+        "firewall maintenance",
+        "not a wall — owner paused",
+        "no wall; owner paused",
+        "not walled, manual hold",
+        "non-wall pause",
+    ] {
+        let estate = Estate::new(json!({"seats.wall_rest_undated_s": 7200}));
+        let (rc, said) = estate.rest(&["--because", reason]);
+        assert_eq!(rc, 0, "{reason}: {said}");
+        let pause = estate.record();
+        assert_eq!(
+            (pause.until, estate.entry()),
+            (None, None),
+            "non-wall owner pause {reason:?} must stay open-ended with no wall-door entry: {said}"
+        );
+
+        // A dated owner rest (no --wall) with the same non-wall wording must not be adopted as a lapsed wall rest.
+        let now = record::now_epoch();
+        rest::mark(&estate.global, SEAT, reason, "owner-a", "owner", Some(now - 60.0), now - 3600.0).unwrap();
+        let pass = Pass::new();
+        let lines = pass.tick(&estate, now);
+        assert_eq!(estate.entry(), None, "dated non-wall rest {reason:?} must not be adopted: {lines:?}");
+        assert!(pass.resumed.borrow().is_empty(), "dated non-wall rest {reason:?} must not resume: {lines:?}");
+    }
+
+    for wall_reason in [
+        "at its weekly limit",
+        "hit rate limit",
+        "daily usage limit reached",
+        "walled until reset",
+        "hit a wall on this account",
+        "API Error (429)",
+        "daily quota exhausted",
+        "free messages for today are used up",
+    ] {
+        let estate = Estate::new(json!({"seats.wall_rest_undated_s": 7200}));
+        let (rc, said) = estate.rest(&["--because", wall_reason]);
+        assert_eq!(rc, 0, "{wall_reason}: {said}");
+        let rested = estate.record();
+        assert!(rested.until.is_some(), "real wall reason {wall_reason:?} must become a dated WALL rest: {said}");
+        assert!(estate.entry().is_some(), "real wall reason {wall_reason:?} must be handed to wall door: {said}");
+    }
+}
+
+/// BREAK 2 tooth: `seats.wall_back_tiers` must resolve real board pool names (`claude max pool`, `codex pool`,
+/// `gemini models pool`, `copilot pool`, `zai pool`, `grok+cursor pool`, `qwen4 pool (unmetered)`) and fail closed
+/// when `tier-table.json` is present and a seat's tier is unknown.
+#[test]
+fn wall_back_tiers_excludes_paced_board_pools_and_fails_closed_on_unknown_tier() {
+    let estate = Estate::new(json!({
+        "seats.wall_back_tiers": ["scheduled", "always-on"],
+        "seats.wall_rest_undated_s": 7200
+    }));
+    let board = estate.global.join("token-board");
+    fs::create_dir_all(&board).unwrap();
+    fs::write(board.join("tier-table.json"), json!({
+        "meters": [
+            {"match": {"pool": "claude max pool"}, "tier": "paced"},
+            {"match": {"pool": "claude and gpt models pool"}, "tier": "marginal"},
+            {"match": {"pool": "codex pool"}, "tier": "paced"},
+            {"match": {"pool": "gemini models pool"}, "tier": "paced"},
+            {"match": {"pool": "gemini models pool acct1"}, "tier": "paced"},
+            {"match": {"pool": "copilot pool"}, "tier": "marginal"},
+            {"match": {"pool": "zai pool"}, "tier": "scheduled"},
+            {"match": {"pool": "grok+cursor pool"}, "tier": "scheduled"},
+            {"match": {"pool": "opencodeGo pool"}, "tier": "scheduled"},
+            {"match": {"pool": "qwen4 pool (unmetered)"}, "tier": "always-on"}
+        ]
+    }).to_string()).unwrap();
+
     let register = estate.duty.register();
-    let mut rec = register.get_map(SEAT).unwrap().expect("the seat's record");
-    rec.insert("session".into(), json!("sess-owner"));
+    let rest_seat = |seat: &str| {
+        let req = json!({"op": WORDS_OP, "words": ["seat", "rest", seat, "--because", "at its weekly limit"]});
+        let caller = json!({"name": "lead-a", "capabilities": ["seats.manage"]});
+        let call = Call { op: WORDS_OP, request: req.as_object().unwrap(), caller: Some(&caller), roster: &NoRoster, deadline: Instant::now() + Duration::from_secs(60) };
+        let ans = estate.duty.call(&call).expect("SeatsDuty::call answered");
+        let text = ["lines", "notes"].iter().filter_map(|k| ans.get(*k).and_then(Value::as_array)).flatten()
+            .filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+        (ans["rc"].as_i64().unwrap_or(-1), text)
+    };
+
+    // Seats that MUST stay open-ended owner pauses (paced, marginal, or unknown tier while tier-table.json exists).
+    let excluded = [
+        ("demo-claude", json!({"seat": "demo-claude", "harness": "claude-native", "family": "claude", "worktree": estate.root.join("tree"), "pane_host": "headless"})),
+        ("native-no-family", json!({"seat": "native-no-family", "harness": "claude-native", "worktree": estate.root.join("tree"), "pane_host": "headless"})),
+        ("demo-codex", json!({"seat": "demo-codex", "harness": "claude-proxy", "family": "codex", "worktree": estate.root.join("tree"), "pane_host": "headless"})),
+        ("gem-1", json!({"seat": "gem-1", "harness": "vendor-cli", "family": "gemini", "worktree": estate.root.join("tree"), "pane_host": "headless"})),
+        ("cop-1", json!({"seat": "cop-1", "harness": "vendor-cli", "family": "copilot", "worktree": estate.root.join("tree"), "pane_host": "headless"})),
+        ("unlisted-1", json!({"seat": "unlisted-1", "harness": "vendor-cli", "family": "unlisted-new", "worktree": estate.root.join("tree"), "pane_host": "headless"})),
+    ];
+    for (seat, mut rec) in excluded {
+        record::put_map(&register, seat, rec.as_object_mut().unwrap()).unwrap();
+        let (rc, said) = rest_seat(seat);
+        assert_eq!(rc, 0, "{seat}: {said}");
+        let Reader::Read(pause) = read::rest_record(&estate.global, seat) else { panic!("{seat}: rest did not read") };
+        let entry = Door::new(&estate.global).held().unwrap().get(seat).cloned();
+        assert_eq!(
+            (pause.until, entry),
+            (None, None),
+            "{seat} must NOT auto-convert to a WALL rest when excluded or unknown in tier-table.json: {said}"
+        );
+    }
+
+    // Seats in allowed tiers (scheduled / always-on) MUST still convert to WALL rests.
+    let allowed = [
+        ("zai-1", json!({"seat": "zai-1", "harness": "claude-proxy", "family": "zai", "worktree": estate.root.join("tree"), "pane_host": "headless"})),
+        ("grok-1", json!({"seat": "grok-1", "harness": "vendor-cli", "family": "grok", "worktree": estate.root.join("tree"), "pane_host": "headless"})),
+        ("ocgo-1", json!({"seat": "ocgo-1", "harness": "claude-proxy", "family": "opencode-go", "worktree": estate.root.join("tree"), "pane_host": "headless"})),
+        ("qwen-local", json!({"seat": "qwen-local", "harness": "claude-proxy", "family": "qwen4", "worktree": estate.root.join("tree"), "pane_host": "headless"})),
+    ];
+    for (seat, mut rec) in allowed {
+        record::put_map(&register, seat, rec.as_object_mut().unwrap()).unwrap();
+        let (rc, said) = rest_seat(seat);
+        assert_eq!(rc, 0, "{seat}: {said}");
+        let Reader::Read(rested) = read::rest_record(&estate.global, seat) else { panic!("{seat}: rest did not read") };
+        let entry = Door::new(&estate.global).held().unwrap().get(seat).cloned();
+        assert!(rested.until.is_some() && entry.is_some(), "{seat} in allowed tier must become a WALL rest: {said}");
+    }
+}
+
+/// Bonus tooth: `Door::adopt` replacing an open existing `wall-door.json` entry preserves `home`, `account`, and `rerouted`.
+#[test]
+fn door_adopt_preserves_home_account_and_rerouted_from_open_entry() {
+    let estate = Estate::new(json!({}));
+    let now = record::now_epoch();
+    let until = now + 3600.0;
+    let home = json!(estate.global.join("claude-home-a"));
+    let derived = rest::mark(&estate.global, SEAT, "walled until reset", walldoor::BY, walldoor::ROLE, Some(until), now - 60.0).unwrap();
+    fs::write(estate.global.join(".state").join(walldoor::RECORD), json!({
+        SEAT: {
+            "until": until,
+            "since": now - 120.0,
+            "rest_at": derived.at,
+            "resume_at": until,
+            "resumed": null,
+            "released": null,
+            "stopped": false,
+            "rerouted": ["lane/carried-work (tip abcdef123456, worktree /tmp/wt)"],
+            "home": home,
+            "account": "acct-a@example.invalid",
+            "source": "its error"
+        }
+    }).to_string()).unwrap();
+
+    let adopted_rest = rest::mark(&estate.global, SEAT, "hand rest over wall", "lead-a", "owner", Some(until), now).unwrap();
+    Door::new(&estate.global).adopt(SEAT, &adopted_rest).unwrap();
+    let adopted_entry = estate.entry().expect("adopted entry");
+    assert_eq!(adopted_entry["home"], home, "adopt must preserve home: {adopted_entry}");
+    assert_eq!(adopted_entry["account"], json!("acct-a@example.invalid"), "adopt must preserve account: {adopted_entry}");
+    assert_eq!(
+        adopted_entry["rerouted"],
+        json!(["lane/carried-work (tip abcdef123456, worktree /tmp/wt)"]),
+        "adopt must preserve rerouted: {adopted_entry}"
+    );
+}
+
+/// BREAK 3 tooth: a closed-pane seat that kept its stale `handle` with `stopped == false` must fall through
+/// `DutyWaker::resume -> Ok(None)` to `resume()` instead of logging `busy (no live CLI process of this seat)`
+/// and permanently marking `resumed`.
+#[test]
+fn paneless_resume_fires_for_closed_pane_seat_with_stale_handle_when_stopped_false() {
+    let estate = Estate::new(json!({}));
+    let register = estate.duty.register();
+    let mut rec = register.get_map(SEAT).unwrap().unwrap();
+    rec.insert("handle".into(), json!("pane_stale_closed"));
+    rec.insert("pane_host".into(), json!("headless"));
     record::put_map(&register, SEAT, &mut rec).unwrap();
-    let (at, until) = (1_797_774_679.0, 1_797_811_236.0);
-    let rested = rest::mark(&estate.global, SEAT, "walled: the owner pauses it until the reset", "owner-a", "owner", Some(until), at).unwrap();
-    let hooks = crate::gather::counters_path(&estate.global, "sess-owner");
-    fs::create_dir_all(hooks.parent().unwrap()).unwrap();
-    fs::write(&hooks, json!({"call-at": until + 300.0}).to_string()).unwrap();
-    let lines = Pass::new().tick(&estate, until + 600.0);
-    assert_eq!(estate.record(), rested, "an owner's rest is the owner's to end: {lines:?}");
+
+    let now = record::now_epoch();
+    let until = now + 3600.0;
+    let derived = rest::mark(&estate.global, SEAT, "walled until reset", walldoor::BY, walldoor::ROLE, Some(until), now + 1.0).unwrap();
+    fs::write(estate.global.join(".state").join(walldoor::RECORD), json!({
+        SEAT: {
+            "until": until,
+            "since": now - 120.0,
+            "rest_at": derived.at,
+            "resume_at": until,
+            "resumed": null,
+            "released": null,
+            "stopped": false,
+            "rerouted": [],
+            "source": "its error"
+        }
+    }).to_string()).unwrap();
+
+    let pass = Pass::new();
+    let lines = pass.tick(&estate, until + 1.0);
+    let resumed = pass.resumed.borrow().clone();
+    let entry = estate.entry().expect("closed entry");
+    assert_eq!(
+        resumed.len(),
+        1,
+        "closed-pane seat with stale handle and stopped=false must fall through to resume(): lines={lines:?} entry={entry}"
+    );
+    assert_eq!(resumed[0].0, SEAT);
+    let said = entry["resume_said"].as_str().unwrap_or("");
+    assert!(
+        said.contains("found no pane to type into, so it was resumed instead"),
+        "expected paneless resume fallback, got: {said:?} (lines={lines:?})"
+    );
+}
+
+#[test]
+fn a_dated_rest_the_owner_wrote_for_a_wall_brings_the_seat_back_at_its_date() {
+    let estate = Estate::new(json!({}));
+    assert_eq!(estate.rest(&["--until", "2h", "--because", "used up for today"]).0, 0);
+    let rested = estate.record();
+    let until = rested.until.expect("a dated rest");
+    assert_eq!((rested.role.as_deref(), rested.kind.as_deref()), (Some("owner"), None), "{rested:?}");
+    let pass = Pass::new();
+    pass.tick(&estate, until - 1.0);
+    assert!(pass.resumed.borrow().is_empty(), "nothing before its date");
+    let lines = pass.tick(&estate, until + 1.0);
+    pass.tick(&estate, until + 60.0);
+    assert_eq!(pass.resumed.borrow().len(), 1, "{lines:?}");
+}
+
+#[test]
+fn a_later_rest_for_another_reason_over_a_wall_rest_is_no_wall_rest() {
+    for first in [&["--until", "2h", "--because", "weekly limit for now"][..], &["--until", "2h", "--wall", "--because", "weekly limit for now"][..]] {
+        let estate = Estate::new(json!({}));
+        assert_eq!(estate.rest(first).0, 0);
+        let until = estate.record().until.expect("a dated wall rest");
+        let (rc, said) = estate.rest(&["--because", "on loan to another project"]);
+        assert_eq!(rc, 0, "{said}");
+        assert!(!said.contains("WALL rest") && estate.record().until.is_none(), "{first:?}: {said}");
+        let pass = Pass::new();
+        let lines = pass.tick(&estate, until + 1.0);
+        assert!(pass.resumed.borrow().is_empty(), "{first:?}: the loan stays past the wall's end: {lines:?}");
+        assert!(estate.record().ended.is_none(), "{lines:?}");
+
+        let estate = Estate::new(json!({}));
+        assert_eq!(estate.rest(first).0, 0);
+        let until = estate.record().until.expect("a dated wall rest");
+        let (rc, said) = estate.rest(&[]);
+        assert_eq!(rc, 0, "{said}");
+        assert!(said.contains("WALL rest") && estate.record().until.is_some_and(|at| (at - until).abs() < 1.0), "{first:?}: {said}");
+    }
+}
+
+/// The two halves of one wall: the door stops the seat at it, and whoever's rest stands at its end brings it back, once. A
+/// rest that says no reason keeps the wall's end and its one wake; one for another reason is that reason's, and nothing wakes it.
+#[test]
+fn a_seat_the_door_stopped_is_woken_once_at_its_reset_and_never_out_of_another_reasons_rest() {
+    for (over, wakes) in [(None, 1), (Some(&[][..]), 1), (Some(&["--because", "on loan to another project"][..]), 0)] {
+        let estate = Estate::new(json!({}));
+        let now = UtcTimestamp::now().unwrap().as_unix_f64();
+        let page = json!({"uuid": "p-1", "at": now - 600.0, "error": "rate_limit", "text": "API Error: 429 You hit your weekly limit. Resets in 2 days"});
+        let answer = Arc::new(std::sync::Mutex::new(walldoor::Answer::Not("no turn of its own ran".into())));
+        let read = Arc::clone(&answer);
+        let door = Door::new(&estate.global).with_answered(Arc::new(move |_, _, _| read.lock().unwrap().clone()));
+        let (stops, resumes) = (Cell::new(0), Cell::new(0));
+        let tick = |now: f64| {
+            let stop = |_: &str, _: &str| { stops.set(stops.get() + 1); Ok(Said { ok: true, words: "stopped".into() }) };
+            let resume = |_: &str, _: &str| { resumes.set(resumes.get() + 1); Ok(Said { ok: true, words: "resumed".into() }) };
+            let (lanes, tickets) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None));
+            let seams = Seams { lanes: &lanes, tickets: &tickets, stop: Some(&stop), resume: Some(&resume), waker: None, quiet: None, tell: &|_, _, _| {}, hands: None };
+            estate.duty.wall_door_turn(&door, &seams, &|_| Some(page.clone()), &|_, _, _| Err("no meter".into()), now)
+        };
+        let lines = tick(now);
+        assert_eq!((stops.get(), estate.entry().unwrap()["stopped"].clone()), (1, json!(true)), "{lines:?}");
+        let until = estate.record().until.expect("the wall's end");
+        if let Some(words) = over {
+            let (rc, said) = estate.rest(words);
+            assert_eq!(rc, 0, "{said}");
+        }
+        tick(until - 5.0);
+        assert_eq!(resumes.get(), 0, "{over:?}: nothing before the reset");
+        let lines = tick(until + 1.0);
+        assert_eq!(resumes.get(), wakes, "{over:?}: {lines:?}");
+        assert_eq!(estate.record().ended.is_some(), wakes == 1, "{over:?}: only the wall's own rest ends");
+        tick(until + 60.0);
+        *answer.lock().unwrap() = walldoor::Answer::Answered("a turn of its own".into());
+        for later in [130.0, 300.0, 86_400.0] { tick(until + later); }
+        assert_eq!((resumes.get(), stops.get()), (wakes, 1), "{over:?}: woken once, stopped once: {}", estate.entry().unwrap());
+    }
 }

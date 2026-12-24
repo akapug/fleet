@@ -41,7 +41,7 @@ pub(super) fn serve(
 fn proof(tasks: &Tasks, map: &BTreeMap<String, Value>, id: &str, number: &str, now: f64) -> Option<String> {
     // Follow.ledger_rows(include_closed=True), not the routed union or a second Record::open.
     let key = format!("task/{number}");
-    let mut rows = tasks.rows_where(|r| r.get("id").and_then(Value::as_str) == Some(key.as_str())).ok()?;
+    let mut rows = tasks.native_rows_where(fleetd_tasks::NativeOnly::FrictionOutcome, |r| r.get("id").and_then(Value::as_str) == Some(key.as_str())).ok()?;
     let task = fleetd_tasks::union::task_row(rows.pop()?.as_object()?);
     if task.get("status")?.as_str()? != "closed" {
         return None;

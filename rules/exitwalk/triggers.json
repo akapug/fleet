@@ -43,33 +43,6 @@
         }
       }
     },
-    "stop_midland": {
-      "event": "PreToolUse",
-      "tool": "TaskStop",
-      "tool_input": {
-        "task_id": "exitwalk-lane"
-      },
-      "facts": {
-        "setting:lane_ledger.stop_midland": true,
-        "lane.rows": [
-          {
-            "agent": "exitwalk-lane",
-            "label": "exitwalk lane",
-            "worktree": "/tmp/exitwalk",
-            "branch": "lane/exitwalk",
-            "running": true,
-            "exists": true,
-            "ahead": 1
-          }
-        ],
-        "lane.land": {
-          "lane": "lane/exitwalk",
-          "state": "queued",
-          "where": "hub",
-          "age_s": 120
-        }
-      }
-    },
     "sidechain_beacon": {
       "event": "PreToolUse",
       "tool": "Bash",
@@ -81,7 +54,14 @@
       "facts": {
         "payload:agent_id": "agent-1",
         "seat.chat_name": "exitwalk-seat"
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "=cat >",
+          "how": "skip",
+          "detail": "a `cat >` body is a data form the rung proves, not a command exit — the way out is the prose 'say it without the flag word'"
+        }
+      ]
     },
     "actions": {
       "event": "PreToolUse",
@@ -135,7 +115,14 @@
           "/owner/write"
         ],
         "setting:judge.owner_queue_paths": []
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "=fleet chat post --room owner",
+          "how": "command",
+          "command": "fleet chat post --room owner"
+        }
+      ]
     },
     "stash_lane": {
       "event": "PreToolUse",
@@ -167,7 +154,90 @@
           "subject": "WIP on lane/someone-else: their work",
           "proven": true
         }
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "=git stash pop",
+          "how": "skip",
+          "detail": "the refused call itself, quoted at the sentence's head, not a way out"
+        },
+        {
+          "match": "=git stash apply 'stash^{/uniquetag}'",
+          "how": "command",
+          "command": "git stash apply 'stash^{/exitwalk-wip}'",
+          "facts": {
+            "git.calls": [
+              {
+                "at": "/tmp/exitwalk-wt",
+                "verb": "stash",
+                "rest": [
+                  {
+                    "text": "apply",
+                    "dynamic": false
+                  },
+                  {
+                    "text": "stash^{/exitwalk-wip}",
+                    "dynamic": false
+                  }
+                ],
+                "help": false
+              }
+            ]
+          }
+        },
+        {
+          "match": "=git stash apply <sha>",
+          "how": "command",
+          "command": "git stash apply 9f8e7d6c5b4a",
+          "facts": {
+            "git.calls": [
+              {
+                "at": "/tmp/exitwalk-wt",
+                "verb": "stash",
+                "rest": [
+                  {
+                    "text": "apply",
+                    "dynamic": false
+                  },
+                  {
+                    "text": "9f8e7d6c5b4a",
+                    "dynamic": false
+                  }
+                ],
+                "help": false
+              }
+            ]
+          }
+        },
+        {
+          "match": "=git stash push -m <tag>",
+          "how": "command",
+          "command": "git stash push -m exitwalk-wip",
+          "facts": {
+            "git.calls": [
+              {
+                "at": "/tmp/exitwalk-wt",
+                "verb": "stash",
+                "rest": [
+                  {
+                    "text": "push",
+                    "dynamic": false
+                  },
+                  {
+                    "text": "-m",
+                    "dynamic": false
+                  },
+                  {
+                    "text": "exitwalk-wip",
+                    "dynamic": false
+                  }
+                ],
+                "help": false
+              }
+            ]
+          }
+        }
+      ]
     },
     "image_read": {
       "event": "PreToolUse",
@@ -328,7 +398,17 @@
           ]
         },
         "git.other_remote_tips": []
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "=git commit --amend",
+          "how": "command",
+          "command": "git commit --amend --no-edit",
+          "facts": {
+            "git.push_words": []
+          }
+        }
+      ]
     },
     "spawn_wip": {
       "event": "PreToolUse",
@@ -347,7 +427,24 @@
         "setting:spawn.wip_seat_max": 0,
         "setting:spawn.wip_project_max": 0,
         "setting:spawn.new_work_needs_owner_clearance": true
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "PRIOR-ART: <sha",
+          "how": "brief",
+          "line": "PRIOR-ART: lane/devin-exitwalk-predecessor | stopped: its tip landed on main 12-22"
+        },
+        {
+          "match": "PRIOR-ART: none-found",
+          "how": "brief",
+          "line": "PRIOR-ART: none-found fleet q lanes sweep 12-23\nOWNER-CLEARED-NEW: chat row 0123abcd"
+        },
+        {
+          "match": "OWNER-CLEARED-NEW:",
+          "how": "skip",
+          "detail": "the second half of the none-found exit — it is tried together with `PRIOR-ART: none-found`, never alone"
+        }
+      ]
     },
     "subagent_cap": {
       "event": "PreToolUse",
@@ -527,7 +624,22 @@
           "loop_bodies": [],
           "cwd_unsettled": false
         }
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "=fleet away status",
+          "how": "skip",
+          "detail": "the read-back the text names ('`fleet away status` reads both'), not the way out"
+        },
+        {
+          "match": "=fleet away",
+          "how": "command",
+          "command": "fleet away",
+          "facts": {
+            "git.calls": []
+          }
+        }
+      ]
     },
     "public_push": {
       "event": "PreToolUse",
@@ -644,7 +756,30 @@
           "error": null
         },
         "path.realpath": "/home"
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "=Grep",
+          "how": "skip",
+          "detail": "the tool's own name in '`Grep` has unknown recursive work' — the refused call, not a way out"
+        },
+        {
+          "match": "=rg",
+          "how": "skip",
+          "detail": "'as `rg` does' — a comparison of what the tool does, not a way out"
+        },
+        {
+          "match": "=path",
+          "how": "input",
+          "set": {
+            "path": "/tmp/exitwalk"
+          },
+          "facts": {
+            "path.realpath": "/tmp/exitwalk"
+          },
+          "detail": "a path inside one checkout: the fabricated path.stat answers dir for it, the flat realpath is overridden off the protected /home"
+        }
+      ]
     },
     "hub_load_guard": {
       "event": "Stop",
@@ -665,7 +800,7 @@
         "setting:hub_load_guard.seats": [],
         "env:FLEET_SEAT_ROLE": "lead",
         "payload:stop_hook_active": false,
-        "payload:last_assistant_message": "Hub load is high right now; several seats are pinned on the shared hub.",
+        "payload:last_assistant_message": "Hub load is high right now; several seats are pinned on the shared hub because of git.",
         "payload:session_id": "sess-exitwalk",
         "payload:agent_id": "agent-exitwalk",
         "payload:transcript_path": "/tmp/exitwalk-transcript.jsonl"
@@ -772,7 +907,20 @@
           "empty": true,
           "why": "the pattern matches the empty string, so it matches every command line"
         }
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "=pkill -x NAME",
+          "how": "command",
+          "command": "pkill -x exitwalk-probe",
+          "facts": {
+            "pkill.matches_empty": {
+              "empty": false,
+              "why": "an exact-name pattern cannot match an empty command line"
+            }
+          }
+        }
+      ]
     },
     "legacy_fence": {
       "event": "PreToolUse",
@@ -804,7 +952,29 @@
           "fab-release-follow.timer"
         ],
         "setting:legacy_fence.instead": "`fab release door deploy|hotfix|promote|rollback <sha>` from the release fab on PATH (`fab release door status` reads it), or leave it to the release follower's timer (`fleetd tick release follow run --channel <channel> --timer`)"
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "=systemctl start fab-release-follow.service",
+          "how": "skip",
+          "detail": "the refused call itself, quoted ('runs the retired follower's unit'), not a way out"
+        },
+        {
+          "match": "deploy|hotfix|promote|rollback",
+          "how": "command",
+          "command": "fab release door deploy 9f8e7d6c5b4a"
+        },
+        {
+          "match": "=fab release door status",
+          "how": "command",
+          "command": "fab release door status"
+        },
+        {
+          "match": "fleetd tick release follow run",
+          "how": "command",
+          "command": "fleetd tick release follow run --channel stable --timer"
+        }
+      ]
     },
     "memory_stamp": {
       "event": "PreToolUse",
@@ -836,7 +1006,14 @@
           "*_index.md"
         ],
         "setting:memory.stamp_siblings_max": 4096
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "=check: <evidence>",
+          "how": "memory-check",
+          "check": "fleet release door status"
+        }
+      ]
     },
     "pane_typing": {
       "event": "PreToolUse",
@@ -960,7 +1137,14 @@
           "why": null
         },
         "pane.custody": false
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "fleet seat type",
+          "how": "command",
+          "command": "fleet seat type exitwalk-seat --text \"probe line\""
+        }
+      ]
     },
     "fable_spawn": {
       "event": "PreToolUse",
@@ -976,7 +1160,20 @@
         "setting:capacity.fable_lanes_allowed": false,
         "setting:capacity.fable_reasoned_spawns_per_day": 3,
         "setting:capacity.fable_reason_min_chars": 40
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "=FABLE: <why this needs Fable and not Opus>",
+          "how": "brief",
+          "line": "FABLE: this widget's cross-file invariant proof is why Fable and not Opus",
+          "facts": {
+            "friction.passes": {
+              "count": 0,
+              "why": null
+            }
+          }
+        }
+      ]
     },
     "post_guard": {
       "event": "PreToolUse",
@@ -1005,43 +1202,23 @@
       "tool": null,
       "tool_input": {},
       "facts": {
+        "payload:agent_id": null,
         "stop.context": {
           "stop_hook_active": false,
-          "native_enabled": true,
-          "store_ok": true,
-          "store_reason": null,
           "seat": "exitwalk-seat",
-          "seat_error": null,
           "session": "sess-exitwalk",
-          "primary_room": "exitwalk",
           "keeping": false,
-          "delivery_held": false,
-          "phase_drain": false,
           "inbox_enabled": true,
           "beacon_enabled": false,
           "unseated_taught": false,
           "inbox_taught": true,
           "beacon_taught": false,
           "has_last_assistant_message": false,
-          "last_assistant_message": null,
-          "last_assistant_message_truncated": false,
-          "away_ending_applicable": false,
-          "away_ending_mode": "off",
-          "away_ending_enforced": false,
-          "away_turn_marker": "",
-          "away_owner_door": false,
-          "sensor_stop_block_enabled": false,
-          "paused_guard_enabled": false
+          "last_assistant_message": null
         },
         "chat.inbox": {
           "status": "ok",
           "hold": "2 rows addressed to this seat wait unread in room exitwalk; fleet chat read shows them.",
-          "reason": null,
-          "latch": null
-        },
-        "stop.mood": {
-          "status": "ok",
-          "hold": null,
           "reason": null,
           "latch": null
         }
@@ -1071,7 +1248,17 @@
         ],
         "setting:judge.rail_profile": "rail,leak",
         "shared.top": "/tmp/shared-checkout"
-      }
+      },
+      "exit_tries": [
+        {
+          "match": "=fab work",
+          "how": "command",
+          "command": "fab work claim exitwalk-probe",
+          "facts": {
+            "git.calls": []
+          }
+        }
+      ]
     }
   }
 }

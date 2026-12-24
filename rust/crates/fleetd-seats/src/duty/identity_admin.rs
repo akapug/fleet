@@ -166,7 +166,15 @@ pub(crate) fn require_manage(duty: &SeatsDuty, call: &Call<'_>, label: &str, tar
         .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     match duty.may_manage(&held) {
         Ok(true) => Ok(()),
-        Ok(false) => Err(CliAnswer::refuse(2, format!("{label}: refused - {} holds no seats.manage", actor.unwrap_or("caller")))),
+        Ok(false) => {
+            // The seat that earns `seats.manage` by its name ([`crate::keycheck::name_grants`]) is the one to ask.
+            let lead = start_settings_map(&duty.global_dir).ok().and_then(|s| s.get("seats.integrator_seat").and_then(Value::as_str).map(str::to_owned));
+            let ask = match lead.filter(|name| !name.is_empty() && Some(name.as_str()) != actor) {
+                Some(name) => format!("ask the lead, {name}"),
+                None => "ask a seat that holds it".to_owned(),
+            };
+            Err(CliAnswer::refuse(2, format!("{label}: refused - {} holds no seats.manage; {ask}", actor.unwrap_or("caller"))))
+        }
         Err(err) => Err(CliAnswer::refuse(1, format!("{label}: refused - {}", err.detail.unwrap_or_else(|| err.reason.to_owned())))),
     }
 }
@@ -351,6 +359,7 @@ type Looked = Result<Option<crate::cliprompt::Asked>, String>;
 fn cursor_line(name: &str, before: &Looked, now: &Looked) -> Option<String> {
     let arrow = matches!(crate::host::keys::name_of(name).as_str(), "up" | "down");
     Some(match now {
+        Ok(Some((page, _))) if crate::cliprompt::HELPER_PAGES.contains(&page.as_str()) => format!("it stands in a helper's page now (last line {page:?}); `esc` goes back one page"),
         Ok(Some((question, Ok(row)))) => format!("its page asks {question:?}; the cursor is on {row:?}{}", if now == before { ", the row it was on before the key" } else { "" }),
         Ok(Some((question, Err(why)))) => format!("its page asks {question:?}; the cursor's row is UNKNOWN ({why})"),
         Ok(None) if arrow => "the cursor's row is UNKNOWN: no seats.blocking_prompts question shows on its screen".to_owned(),
@@ -389,12 +398,24 @@ pub(super) fn seat_key(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Re
     let read = || if questions.is_empty() { Ok(String::new()) } else { host.tail(handle, crate::host::SUBMIT_TAIL_LINES).map_err(|e| e.to_string()) };
     let before = read().map(|screen| crate::cliprompt::cursor(&screen, &questions));
     if crate::host::keys::refused_here(name, matches!(before, Ok(Some(_)))) {
-        return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat} {name}: the key that ends a turn is typed only through the interrupt note door, so the seat knows fleet typed it rather than the user; that door serves `fleet seat rest` and `fleet seat relaunch --now`. `esc` goes in only while its pane waits on its CLI's own question (seats.blocking_prompts), which it dismisses; {}. Ctrl+B backgrounds the subagent and keeps its work: `fleet seat key {seat} ctrl+b`",
+        return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat} {name}: the key that ends a turn is typed only through the interrupt note door, so the seat knows fleet typed it rather than the user; that door serves `fleet seat rest` and `fleet seat relaunch --now`. `esc` goes in only while its pane waits on its CLI's own question (seats.blocking_prompts), which it dismisses, or stands in a helper's page, where it goes back one page; {}. Ctrl+B backgrounds the subagent and keeps its work: `fleet seat key {seat} ctrl+b`",
             match &before { Ok(Some((question, _))) => format!("its page asks {question:?}, where one `esc` dismisses it and `{name}` is more than that"), Ok(None) => "no such question shows on its screen".to_owned(), Err(why) => format!("its screen did not read ({why})") })));
     }
     // An Enter takes the row the cursor is on, and grok's limit page, whose first row buys credits, marks none.
     if let ("enter", Ok(Some((question, Err(why))))) = (crate::host::keys::name_of(name).as_str(), &before) {
         return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat} enter: its page asks {question:?} and the cursor's row is UNKNOWN ({why}), so what Enter would choose is unknown; nothing was typed. `up` or `down` moves the cursor and names its row; else a person answers in the pane")));
+    }
+    // An Enter on the account question's copy joins two accounts whoever presses it, so it asks the rule fleet's own answer asks.
+    if data == b"\r" && crate::healthtick::own_login(&record) {
+        use crate::host::Settings as _;
+        let at = before.as_ref().ok().and_then(|b| b.as_ref()).and_then(|(_, at)| at.as_ref().ok()).map(String::as_str);
+        let rule = crate::accountpage::Closed::of(|key| Some(hs.get(key).unwrap_or(Value::Null)));
+        let last_rows = hs.number("autoswitch.dialog_last_rows").unwrap_or(6.0).max(1.0) as usize;
+        let may = host.tail(handle, crate::host::SUBMIT_TAIL_LINES).map_err(|e| format!("its screen did not read ({e})"))
+            .and_then(|screen| crate::accountpage::enter_may_go(seat, &record, rule, &screen, at, last_rows, &crate::accountpage::Pages::from_settings(&hs).0));
+        if let Err(why) = may {
+            return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat} enter: it may copy this conversation into another account, and {why}; nothing was typed. A copy cannot be taken back: the owner names an account of his in {}, or a person answers in the pane", crate::accountpage::SHARED_KEY)));
+        }
     }
     Ok(match host.answer(handle, &crate::host::keys::text_of(data)) {
         Ok(()) => {

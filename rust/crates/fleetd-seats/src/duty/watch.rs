@@ -191,15 +191,9 @@ pub(crate) fn answer(global: &Path, request: &Map<String, Value>, args: &[String
         Ok(plan) => plan,
         Err(why) => return CliAnswer::refuse(2, why).to_value(),
     };
-    // procfs names a binary replaced while it runs "<path> (deleted)", which no client can start (a land gate relinked
-    // the shared target's fleetd under a running front and both watch teeth exited 127); the path itself runs.
-    let exe = match super::own_exe().map(|p| fs::canonicalize(&p).unwrap_or(p)) {
-        Ok(p) if p.is_file() => p.to_string_lossy().into_owned(),
-        Ok(p) => {
-            let gone = format!("fleet watch: this fleetd's binary is gone from {} (removed while it runs); nothing ran", p.display());
-            return CliAnswer::refuse(1, gone).to_value();
-        }
-        Err(e) => return CliAnswer::refuse(1, format!("fleet watch: this fleetd's own path does not read: {e}")).to_value(),
+    let exe = match fleetd_infra::proc::own_program() {
+        Ok(exe) => exe,
+        Err(why) => return CliAnswer::refuse(1, format!("fleet watch: {why}; nothing ran")).to_value(),
     };
     let cwd = request.get("cwd").and_then(Value::as_str).unwrap_or("").to_owned();
     let mut argv = vec![exe, "watch".to_owned(), "--global".to_owned(), global.to_string_lossy().into_owned()];
@@ -333,8 +327,9 @@ impl Events {
             "at": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0),
             "kind": kind, "seat": self.seat, "sent": sent.is_ok(), "why": sent.as_ref().err(), "summary": summary,
         });
+        let line = format!("{row}\n");
         let journaled = fleetd_infra::fs::open_no_follow(&self.journal, fs::OpenOptions::new().append(true).create(true).mode(0o600), false)
-            .and_then(|mut file| writeln!(file, "{row}"));
+            .and_then(|mut file| file.write_all(line.as_bytes()));
         if let Err(e) = journaled {
             eprintln!("fleet watch: the {kind} event was not journaled in {}: {e}", self.journal.display());
         }

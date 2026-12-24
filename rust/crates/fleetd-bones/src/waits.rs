@@ -20,7 +20,7 @@ pub type Setting = Box<dyn Fn(&str) -> Value + Send>;
 struct View {
     meter: PathBuf,
     gates: PathBuf,
-    max_bytes: u64,
+    live: crate::settings::Live,
     setting: Setting,
     lands: Lands,
     lanes: Lanes,
@@ -84,15 +84,16 @@ impl Body for View {
         let hours = flag_str(args, "--hours").and_then(|s| s.parse().ok()).unwrap_or(GATE_HOURS);
         let seat = flag_str(args, "--seat").filter(|s| !s.is_empty());
         let floor = (self.setting)("bones.waits.min_s").as_f64().unwrap_or(MIN_S);
+        let max_bytes = self.live.now().ledger_read_max_bytes;
         let mut why = BTreeMap::new();
         let jobs = if (self.setting)("land.meter.enabled") == Value::Bool(false) {
             None
         } else {
             let stale_after_s = (self.setting)("landproj.stale_after_s").as_u64().unwrap_or(600);
-            read(meter_jobs(&self.meter, self.max_bytes, stale_after_s), "fab-job", &mut why)
+            read(meter_jobs(&self.meter, max_bytes, stale_after_s), "fab-job", &mut why)
         };
         let lands = read((self.lands)(now), "land", &mut why);
-        let gates = read(gate_rows(&self.gates, self.max_bytes), "gate", &mut why);
+        let gates = read(gate_rows(&self.gates, max_bytes), "gate", &mut why);
         let lanes = read((self.lanes)(seat, now), "lane", &mut why);
         let rows = collect_waits(now, jobs.as_ref(), lands.as_deref(), gates.as_deref(), lanes.as_deref(), &why, hours);
         Some(serve_waits(&rows, args, now, floor).0)
@@ -105,7 +106,7 @@ pub fn mount(bones: &Bones, global: &Path, fab_global: &Path, setting: Setting, 
     let body = View {
         meter: global.join(".state/land-meter.json"),
         gates: fab_global.join("gate-jobs.jsonl"),
-        max_bytes: bones.settings().ledger_read_max_bytes,
+        live: bones.live(),
         setting, lands, lanes,
     };
     bones.project("waits", 5, Mount {

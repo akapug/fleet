@@ -26,20 +26,24 @@ pub fn harness_of(record: &serde_json::Map<String, Value>) -> Option<String> {
 /// ([`crate::record::record_path`]), else `<global>/seats/<seat>.json`: its harness and its family, each None when the
 /// record does not read or names none.
 pub fn record_words(state_root: Option<&Path>, global_dir: &Path, seat: &str) -> (Option<String>, Option<String>) {
-    let seat = seat.trim();
-    if seat.is_empty() || seat.contains('/') {
-        return (None, None);
-    }
-    let front = global_dir.join("fleetd-front");
-    let record = state_root
-        .and_then(|root| crate::record::record_read(root, seat).ok().flatten())
-        .or_else(|| crate::record::record_read(&front, seat).ok().flatten())
-        .or_else(|| crate::record::record_read(global_dir, seat).ok().flatten());
-    let Some(record) = record else {
+    let Some(record) = record_of(state_root, global_dir, seat) else {
         return (None, None);
     };
     let family = record.get("family").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).map(str::to_owned);
     (harness_of(&record), family)
+}
+
+/// The seat's record, where [`record_words`] reads it.
+pub fn record_of(state_root: Option<&Path>, global_dir: &Path, seat: &str) -> Option<serde_json::Map<String, Value>> {
+    let seat = seat.trim();
+    if seat.is_empty() || seat.contains('/') {
+        return None;
+    }
+    let front = global_dir.join("fleetd-front");
+    state_root
+        .and_then(|root| crate::record::record_read(root, seat).ok().flatten())
+        .or_else(|| crate::record::record_read(&front, seat).ok().flatten())
+        .or_else(|| crate::record::record_read(global_dir, seat).ok().flatten())
 }
 
 /// The seat's harness as its record names it (under `state_root`, else `<global>/fleetd-front`, else `<global>`), or None.
@@ -116,20 +120,8 @@ pub fn entry_bound(entry: Option<&Value>) -> Option<i64> {
 /// The default carry bound for `family` from `powercompact.optin_default_bytes` words: the family's own word, else the `*`
 /// word. None when neither names a positive whole number.
 pub fn bound_from_words(words: Option<&Value>, family: Option<&str>) -> Option<i64> {
-    let words = words?.as_array()?;
-    let (mut own, mut any) = (None, None);
-    for w in words.iter().filter_map(Value::as_str) {
-        let Some((name, n)) = w.split_once('=') else { continue };
-        let (name, n) = (name.trim(), n.trim());
-        let Some(bytes) = n.parse::<i64>().ok().filter(|v| *v > 0) else { continue };
-        if family.is_some_and(|f| !f.is_empty() && f == name) {
-            own = Some(bytes);
-        }
-        if name == "*" {
-            any = Some(bytes);
-        }
-    }
-    own.or(any)
+    let words = words?.as_array()?.iter().filter_map(Value::as_str);
+    fleetd_infra::scoped_words::pick(words, fleetd_infra::scoped_words::Who { family, ..Default::default() }, |n| n.parse::<i64>().ok().filter(|v| *v > 0))
 }
 
 #[cfg(test)]

@@ -6,13 +6,12 @@ use crate::loops::{
     CursorMark, DecodeAction, FileTail, LoopState, LoopsSettings, RawEvent, LOOP_LEDGER,
 };
 use crate::{heal, Bones, Mounter};
-use fleetd_infra::tail::{seek_since, stat_key};
+use fleetd_infra::tail::seek_since;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Read as IoRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 pub(crate) use fleetd_infra::json::truthy_opt as truthy;
 
 /// Bisection grain & line probe count matching `fleetd_infra::ledger_resume`.
@@ -42,7 +41,6 @@ struct Tail {
     reads: Vec<Read>,
     fold: Option<(Fold, f64)>,
     heal: Option<(heal::Fold, f64)>,
-    max_bytes: u64,
     /// The cursor `reads[0]` held for the inode it rotated away from, kept until `reads[1]`
     /// has adopted it — a rotation can land while a run is between the two reads, after which
     /// `reads[0]`'s identity already names the new file and the old cursor would be lost.
@@ -59,21 +57,20 @@ fn handoff_rotated(reads: &mut [Read], donor: Option<CursorMark>) {
         Some(mark) => mark,
         None => {
             let Some(mark) = reads[0].tail.mark() else { return };
-            if stat_key(&reads[0].tail.path).ok().flatten().is_some_and(|st| (st.dev, st.ino) == mark.identity) { return; }
             mark
         }
     };
-    if reads[1].tail.identity == Some(mark.identity) { return; }
-    let Ok(Some(rot)) = stat_key(&reads[1].tail.path) else { return };
-    if (rot.dev, rot.ino) == mark.identity && rot.size >= mark.offset {
-        reads[1].tail.adopt_mark(&mark);
-    }
+    // Stage the mark for `reads[1]`'s own poll instead of adopting it here: the poll applies a
+    // staged `rotation_donor` atomically when its stat shows that inode on its path, so a
+    // rotation landing between this hand-off and that poll cannot reset the read to byte 0 and
+    // re-emit the file. A mark for an inode that never arrives is discarded unused.
+    reads[1].tail.rotation_donor = Some(mark);
 }
 
 impl Body for Tail {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
-        let (mut polled, mut faults, mut budget) = (Vec::new(), Vec::new(), self.max_bytes);
+        let (mut polled, mut faults, mut budget) = (Vec::new(), Vec::new(), ctx.settings().ledger_read_max_bytes);
         let mut more_why: Option<String> = None;
         for i in 0..self.reads.len() {
             if i == 1 {
@@ -133,7 +130,7 @@ impl Body for Tail {
         }
         let moved = !polled.is_empty();
         for (_, e) in polled {
-            ctx.emit_at(&e.etype, &e.key, e.data, instant(e.at));
+            ctx.emit_at(&e.etype, &e.key, e.data, crate::clock::safe_system_time(e.at));
         }
         match (faults.is_empty(), moved) {
             (false, _) => Outcome::Failed(faults.join("; ")),
@@ -141,10 +138,6 @@ impl Body for Tail {
             (true, false) => Outcome::Unchanged,
         }
     }
-}
-
-fn instant(at: f64) -> SystemTime {
-    crate::clock::safe_system_time(at)
 }
 
 pub fn py_str(v: &Value) -> String {
@@ -475,11 +468,10 @@ fn seek_release_tail(actions: Vec<String>, retain_s: f64) -> ColdSeeker {
 }
 
 fn mount_tail(bones: &Bones, name: &str, doc: &str, reads: Vec<Read>, fold: Option<(Fold, f64)>) -> Result<(), String> {
-    mount_reads(bones, name, doc, Tail { reads, fold, heal: None, max_bytes: 0, donor: None })
+    mount_reads(bones, name, doc, Tail { reads, fold, heal: None, donor: None })
 }
 
-fn mount_reads(bones: &Bones, name: &str, doc: &str, mut body: Tail) -> Result<(), String> {
-    body.max_bytes = bones.settings().ledger_read_max_bytes;
+fn mount_reads(bones: &Bones, name: &str, doc: &str, body: Tail) -> Result<(), String> {
     let inputs = body.reads.iter().map(|r| Input::File(r.tail.path.clone())).collect();
     let body = Box::new(body);
     let m = Mount { inputs, due_in: None, at_start: true, doc: doc.into(), body };
@@ -498,12 +490,13 @@ pub fn mount(bones: &Bones, fold: Option<&Fold>, heal: Option<&heal::Fold>, fab:
     let global = bones.state_root().to_path_buf();
     let state = global.join(".state");
     let journal = global.join("artifacts").join("fleet").join("journal.jsonl");
-    let actions = settings.release_flip_actions.clone();
+    // The start's words choose how far back the first read starts; each row after is read under the words of its moment.
+    let live = bones.live();
     let flips = read_seeking(
         "release",
         journal.clone(),
-        seek_release_tail(actions.clone(), settings.retain.as_secs_f64()),
-        Box::new(move |l, _| release(l, &actions)),
+        seek_release_tail(settings.release_flip_actions.clone(), settings.retain.as_secs_f64()),
+        Box::new(move |l, _| release(l, &live.now().release_flip_actions)),
     );
     mount_tail(bones, "release", "the release journal's flips, as release.flipped", vec![flips], None)?;
     let lsp = read("seat-lsp", state.join("seat-lsp.jsonl"), Box::new(|l, _| seat_lsp(l)));
@@ -517,14 +510,14 @@ pub fn mount(bones: &Bones, fold: Option<&Fold>, heal: Option<&heal::Fold>, fab:
         Box::new(move |l, now| label(l, now, window)),
     );
     let heals = || heal.map(|h| (Arc::clone(h), window / 86_400.0));
-    mount_reads(bones, "labels", "calibrate's rule labels, as rule.label", Tail { reads: vec![labels], fold: None, heal: heals(), max_bytes: 0, donor: None })?;
+    mount_reads(bones, "labels", "calibrate's rule labels, as rule.label", Tail { reads: vec![labels], fold: None, heal: heals(), donor: None })?;
     let ledger = state.join("inject-ledger.jsonl");
     let rotated = state.join("inject-ledger.jsonl.1");
     let injects = vec![
         read_seeking("inject", ledger, seek_window(window, MONOTONIC_SEEK_SLACK_S, ts_field_iso), Box::new(move |l, now| inject(l, now, window))),
         read_seeking("inject.1", rotated, seek_window(window, MONOTONIC_SEEK_SLACK_S, ts_field_iso), Box::new(move |l, now| inject(l, now, window))),
     ];
-    mount_reads(bones, "inject", "the inject ledger's pinned fires, as rule.pinned", Tail { reads: injects, fold: None, heal: heals(), max_bytes: 0, donor: None })?;
+    mount_reads(bones, "inject", "the inject ledger's pinned fires, as rule.pinned", Tail { reads: injects, fold: None, heal: heals(), donor: None })?;
     let horizon = loops.horizon_s();
     let folds = || Some((Arc::clone(fold), horizon));
     let own = read_seeking(
@@ -583,10 +576,10 @@ fn land_cost(line: &str, _now: f64) -> DecodeAction {
     events(vec![RawEvent { etype: "land.cost".into(), at, key: format!("landcost/{ident}"), data: Value::Object(data) }])
 }
 
-pub fn mount_land_cost(mounter: &Mounter, ledger: &Path, heal_fold: &heal::Fold, window_days: f64, max_bytes: u64) -> Result<(), String> {
+pub fn mount_land_cost(mounter: &Mounter, ledger: &Path, heal_fold: &heal::Fold, window_days: f64) -> Result<(), String> {
     let reads = vec![read("land-cost", ledger.to_path_buf(), Box::new(land_cost))];
     let inputs: Vec<Input> = reads.iter().map(|r| Input::File(r.tail.path.clone())).collect();
-    let body = Tail { reads, fold: None, heal: Some((Arc::clone(heal_fold), window_days)), max_bytes, donor: None };
+    let body = Tail { reads, fold: None, heal: Some((Arc::clone(heal_fold), window_days)), donor: None };
     let m = Mount { inputs, due_in: None, at_start: true, doc: "the land ledger's cost rows, as land.cost".into(), body: Box::new(body) };
     mounter.mount("timer:kernel:tail:land-cost", m)
 }
@@ -725,9 +718,14 @@ mod tests {
         assert_ne!(tail.identity, donor.map(|d| d.identity));
         assert!(keys(&slice).contains(&"N0"), "reads[0] emits the new live file's row: {slice:?}");
         handoff_rotated(&mut reads, donor);
-        assert_eq!(reads[1].tail.identity, donor.map(|d| d.identity));
+        assert_eq!(
+            reads[1].tail.rotation_donor,
+            donor,
+            "the hand-off stages reads[0]'s mark for reads[1]'s own poll"
+        );
         let Read { tail, decode } = &mut reads[1];
         let slice = tail.poll_bounded(0.0, u64::MAX, decode);
+        assert_eq!(tail.identity, donor.map(|d| d.identity));
         assert_eq!(keys(&slice), ["L4", "L5"], "rotated .1 must resume at the donor offset, not re-emit L0-L3");
 
         // Without the donor the same poll resets reads[1] to byte 0 and re-emits the whole file —
@@ -743,20 +741,5 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(test)]
-mod hardening_tests {
-    use super::*;
-
-    #[test]
-    fn instant_does_not_panic_on_huge_or_non_finite_epochs() {
-        for bad in [1e30_f64, 1e19_f64, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1.0] {
-            let _ = instant(bad);
-        }
-        assert_eq!(instant(f64::NAN), std::time::UNIX_EPOCH);
-        assert_eq!(instant(-1.0), std::time::UNIX_EPOCH);
-        assert!(instant(1_700_000_000.5) > std::time::UNIX_EPOCH);
     }
 }

@@ -13,6 +13,7 @@ mod ackop_cache;
 pub mod activity;
 pub mod address;
 pub mod backlog_rooms;
+pub mod askedbefore;
 pub mod attendance;
 pub mod beaconcensus;
 pub mod board_beacons;
@@ -20,6 +21,7 @@ pub mod bootsettle;
 pub mod beaconpass;
 pub mod agreement;
 mod agreement_pub;
+pub mod askdue;
 pub mod beacons;
 pub mod boundary;
 pub mod chat_read;
@@ -51,16 +53,23 @@ pub mod needs_act;
 pub mod owedasks;
 pub mod owner_cards;
 pub mod owneraway;
+pub mod ownerclock;
 mod owedindex;
 mod outboundguard;
 pub mod outbox;
+pub mod ownerasked;
+mod ownerorder;
+pub mod ownerproof;
+pub mod modelstamp;
 pub mod ownerread;
 pub mod ownerrelay;
+pub mod pasted;
 pub mod pending;
 pub mod positionkeep;
 pub mod post;
 pub mod postop;
 pub mod reach;
+mod reachsaid;
 pub mod read;
 pub mod readop;
 pub mod redact;
@@ -82,6 +91,7 @@ pub mod settings;
 mod span_index;
 pub mod statkey;
 pub mod stopread;
+mod sendcheck;
 mod shaguard;
 pub mod store;
 pub mod tags;
@@ -95,6 +105,7 @@ pub mod wordre;
 pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     let mut out = ackop_cache::census();
     out.extend(activity::census());
+    out.extend(askedbefore::census());
     out.extend(boundary::census());
     out.extend(cursor::census());
     out.extend(delivery::census());
@@ -110,6 +121,7 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     out.extend(owedindex::census());
     out.extend(owner_cards::census());
     out.extend(pending::census());
+    out.extend(reachsaid::census());
     out.extend(roster::census());
     out.extend(rotate::census());
     out.extend(rotate_flush::census());
@@ -122,13 +134,13 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     out
 }
 
+pub use ackop_cache::withdrawn as owner_words_withdrawn;
 pub use duty::{chat_pending_writes, chat_post_prepare_writes, ChatDuty, SERVED_OPS};
 pub use error::{ChatError, Result, RC_CLEAN, RC_FINDING, RC_UNKNOWN};
-pub use read::VerifiedReadRow;
 pub use store::ChatStore;
 pub use types::{
-    AckEvidence, AckRecord, AckState, ChatRow, FlushMark, FlushReport, InMemorySearchIndex, Ksig,
-    PendingItem, PendingKind, Redaction, RestoreReport,
+    ChatRow, FlushMark, FlushReport, InMemorySearchIndex, Ksig,
+    Redaction, RestoreReport,
     RetentionReport, RoomSummary, RosterEntry, SearchHit, SearchIndex, SeatRenameRecord,
     SigVerdict, VerifyRowResult, VerifySummary,
 };
@@ -137,6 +149,12 @@ pub use types::{
 #[cfg(test)]
 #[path = "../../fleetd-infra/tests/support/teeth.rs"]
 mod teeth;
+// The one wait for an event (rust/testsupport/wait.rs); `wait` is this crate's own module.
+#[cfg(test)]
+#[path = "../../../testsupport/wait.rs"]
+mod testwait;
+#[cfg(test)]
+pub(crate) mod testkit;
 #[cfg(test)]
 #[global_allocator]
 static PEAK: teeth::PeakCounting = teeth::PeakCounting;

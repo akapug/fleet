@@ -67,8 +67,9 @@ pub fn lag_words(behind_by: Option<u64>, behind_s: Option<f64>) -> String {
 
 /// THE BOARD'S HARNESS BADGE: one seat's last reading (`readings`) as a green/yellow/red badge and the words that
 /// say what to do. Green: it runs the newest installed release. Yellow: no reading yet, an UNKNOWN reading, or
-/// behind within `bound` (the stale-binary bound asks it to relaunch at its idle). Red: behind past `bound`, so the
-/// ask did not move it and a person should.
+/// behind within `bound` (the stale-binary bound asks it to relaunch at its idle). Behind with its relaunch queued
+/// is yellow however far behind: it was asked and waits, for the reason the words give. Red: behind past `bound`
+/// with nothing queued, so the ask did not move it and a person should.
 pub fn harness_badge(seat: &str, reading: Option<&Value>, now: f64, bound: LagBound) -> (&'static str, String) {
     let Some(reading) = reading.filter(|r| r.is_object()) else {
         return ("yellow", format!("no harness reading: the seat-harness pass ({}) has not read it, or {} leaves its family out", harnessver::LOOK_KEY, harnessver::FAMILIES_KEY));
@@ -81,9 +82,14 @@ pub fn harness_badge(seat: &str, reading: Option<&Value>, now: f64, bound: LagBo
             let behind_s = reading.get("installed_at").and_then(Value::as_f64).map(|at| (now - at).max(0.0));
             let lag = lag_words(behind_by, behind_s);
             let (running, installed) = (word("running"), word("installed"));
-            if bound.past(behind_by, behind_s) {
-                ("red", format!("behind {lag}: runs {running}, {installed} installed; past {LAG_RELEASES_KEY} {} / {LAG_DAYS_KEY} {}, so the \
-                                 idle ask did not move it: relaunch it at its idle (`fleet seat relaunch {seat}`)", bound.releases, bound.days))
+            if let Some(queued) = reading.get(harnessver::QUEUED).and_then(Value::as_str) {
+                ("yellow", format!("behind {lag}: runs {running}, {installed} installed; {queued}"))
+            } else if bound.past(behind_by, behind_s) {
+                // A reading that says nobody asked is not an ask that failed.
+                let why = word("why");
+                let asked = why.find("not asked:").map_or("so the idle ask did not move it", |at| &why[at..]);
+                ("red", format!("behind {lag}: runs {running}, {installed} installed; past {LAG_RELEASES_KEY} {} / {LAG_DAYS_KEY} {}, {asked}: \
+                                 relaunch it at its idle (`fleet seat relaunch {seat}`)", bound.releases, bound.days))
             } else {
                 ("yellow", format!("behind {lag}: runs {running}, {installed} installed; {} asks it to relaunch at its idle", harnessver::ENABLED_KEY))
             }
@@ -628,49 +634,53 @@ pub fn seat_pids(proc_root: &Path, records: &[(String, Map<String, Value>)], har
             by_seat.entry(seat.clone()).or_insert(pid);
         }
     }
-    let mut hs_best: BTreeMap<String, (f64, u32)> = BTreeMap::new();
-    if let Some(entries) = harness_sessions_dir.and_then(|d| std::fs::read_dir(d).ok()) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(bytes) = fleetd_infra::filecache::read_bounded(&p, 64 * 1024) else { continue };
-            let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else { continue };
-            let Some(seat) = map.get("seat").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let Some(pid) = map
-                .get("pid")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .or_else(|| p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()))
-                .filter(|v| *v > 0)
-            else {
-                continue;
-            };
-            let start = json_start_ticks(&map);
-            if !harness_session_pid_alive(proc_root, pid, start.as_deref()) {
-                continue;
-            }
-            let at = map.get("at").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(f64::NEG_INFINITY);
-            let replace = match hs_best.get(seat) {
-                None => true,
-                Some(&(best_at, best_pid)) => match at.total_cmp(&best_at) {
-                    std::cmp::Ordering::Greater => true,
-                    std::cmp::Ordering::Equal => pid > best_pid,
-                    std::cmp::Ordering::Less => false,
-                },
-            };
-            if replace {
-                hs_best.insert(seat.to_owned(), (at, pid));
-            }
-        }
-    }
-    for (seat, (_, pid)) in hs_best {
+    for (seat, pid) in harness_sessions_dir.map(|d| harness_session_pids(proc_root, d)).unwrap_or_default() {
         by_seat.entry(seat).or_insert(pid);
     }
     by_seat.into_iter().collect()
+}
+
+/// Each seat's newest live `<dir>/<pid>.json` the hook host filed. Its `start` ticks must match, so a reused pid is no seat's.
+pub fn harness_session_pids(proc_root: &Path, dir: &Path) -> BTreeMap<String, u32> {
+    let mut hs_best: BTreeMap<String, (f64, u32)> = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else { return BTreeMap::new() };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = fleetd_infra::filecache::read_bounded(&p, 64 * 1024) else { continue };
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        let Some(seat) = map.get("seat").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(pid) = map
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .or_else(|| p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()))
+            .filter(|v| *v > 0)
+        else {
+            continue;
+        };
+        let start = json_start_ticks(&map);
+        if !harness_session_pid_alive(proc_root, pid, start.as_deref()) {
+            continue;
+        }
+        let at = map.get("at").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(f64::NEG_INFINITY);
+        let replace = match hs_best.get(seat) {
+            None => true,
+            Some(&(best_at, best_pid)) => match at.total_cmp(&best_at) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => pid > best_pid,
+                std::cmp::Ordering::Less => false,
+            },
+        };
+        if replace {
+            hs_best.insert(seat.to_owned(), (at, pid));
+        }
+    }
+    hs_best.into_iter().map(|(seat, (_, pid))| (seat, pid)).collect()
 }
 
 /// THE ONE OLD-DAEMON REPORT (/health's `old-orca-daemons` sensor and crate::orcaroll's roll read this same answer):

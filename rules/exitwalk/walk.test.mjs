@@ -7,7 +7,12 @@
 //  1. teeth: the walker walked over the planted dead-exit fixture MUST report it dead and the walk MUST go red.
 //     Were the walker too weak to catch a lying exit, this test fails — the proof a planted dead exit turns it red.
 //  2. walk: every rule of rules/files.txt that refuses, walked. Any EXIT-DEAD or EXIT-DEAD-SCHEMA among them fails
-//     this test. UNTRIGGERABLE rows are listed in the report, never failed (this slice's honest bound).
+//     this test, and so does any UNCOVERED exit: a named way out nobody tried (EXIT-UNDECLARED), a declared
+//     exit_tries row that matched no backtick token (the refusal text moved under it), or a try the fabricated
+//     facts could not carry (EXIT-UNTESTED). UNTRIGGERABLE rows are listed in the report, never failed (this
+//     slice's honest bound); OTHER-SURFACE, SOCIAL-EXIT, PROSE-EXIT and the quoted mentions are honest classes,
+//     listed not failed.
+// gate-suite: 120 ^rules/
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -25,7 +30,11 @@ test("teeth: a planted dead exit turns the walker red", async () => {
 });
 
 test("walk: every way out a refusal names is tried once and works", async () => {
-  const { rows, dead, ok } = await walk({ includeFixture: false });
+  const { rows, dead, uncovered, ok } = await walk({ includeFixture: false });
+  // Coverage first: an exit nobody tried, a stale declaration or an untestable try is the hole this walk exists to
+  // close — named, never admitted.
+  assert.equal(uncovered.length, 0, "uncovered exits:\n" + uncovered.join("\n"));
+  assert.equal(ok, true, "the walk is red: " + dead.map((r) => r.rule).join(", "));
   const lines = dead.map((r) => {
     const exit = r.exits.find((e) => e.result === "EXIT-DEAD" || e.result === "EXIT-DEAD-SCHEMA");
     return r.rule + ": " + (exit ? exit.result + " " + (exit.detail ?? "") : r.verdict);

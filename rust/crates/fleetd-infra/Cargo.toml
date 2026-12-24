@@ -4,13 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Shared Fleet primitives without daemon or policy dependencies."
-# Integration tests link into one suite binary (tests/suite.rs); shell_read_work keeps its own: its counting allocator is
-# the binary's #[global_allocator].
+# Integration tests link into one suite binary (tests/suite.rs).
 autotests = false
 
 [features]
 # Opt-in only from integration-test dev dependencies, not a default runtime API.
 test-support = []
+# A debug build that is to run away from its source tree holds the texts it ships, as every release does (src/treetext.rs).
+text-compiled-in = []
 
 [dependencies]
 blake3 = { version = "=1.8.5", default-features = false, features = ["pure"] }
@@ -29,10 +30,17 @@ base64ct = { version = "=1.8.3", features = ["alloc"] }
 # here, never in a duty crate. regex-lite: no dependencies, no unsafe, Python's ASCII dialect minus lookaround.
 regex-lite = { version = "=0.1.9" }
 toml = "=0.8.23"
+# A cold session transcript's zstd bytes (transcript.rs). Pure Rust: the `zstd` program is on no unit's PATH, and the C
+# binding would build for every platform. Its `hash` feature is off: a cleaner's streamed frame carries no checksum.
+ruzstd = { version = "=0.8.3", default-features = false, features = ["std"] }
 # Transitive feature unification (same invariant as serde/rc and self dev-dep test-support): rustls in
 # fleetd-console/fleetd-front enables zeroize's default (`alloc`); unifying it here keeps every `-p <crate>` build on
 # the same metadata hash as `--workspace` without adding new vendored crates.
 zeroize = "=1.9.0"
+# The one ring token in the workspace: rustls selects its TLS provider through it, and webpush.rs spends the same
+# audited primitives (P-256 ECDH/ECDSA, AES-128-GCM, HKDF-SHA256) on RFC 8291/8292 web push. No crate names ring::
+# in its own source but this one.
+ring = { version = "=0.17.14", features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"

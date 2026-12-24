@@ -1,4 +1,5 @@
 
+use fleetd_infra::filecache::FileStamp;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -51,16 +52,9 @@ fn reject_non_regular(path: &Path) -> Result<bool, String> {
 const DIR_CACHE_CAP: usize = 64;
 const DIR_PROBE_BYTES: usize = 64;
 
-type DirStamp = (u64, u64, u64, i128, i128, u32);
-
-fn dir_stamp(meta: &fs::Metadata) -> DirStamp {
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-    (meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns, meta.mode())
-}
 
 struct DirBoundEntry {
-    stamp: DirStamp,
+    stamp: FileStamp,
     parsed_end: u64,
     tail_probe: Vec<u8>,
     sessions: HashMap<String, String>,
@@ -107,11 +101,7 @@ fn approx_dir_bytes(path: &Path, sessions: &HashMap<String, String>, trailing: &
 }
 
 fn lru_put_dir(vec: &mut Vec<(PathBuf, DirBoundEntry)>, path: PathBuf, entry: DirBoundEntry) {
-    vec.retain(|(p, _)| p != &path);
-    while vec.len() >= DIR_CACHE_CAP {
-        vec.remove(0);
-    }
-    vec.push((path, entry));
+    fleetd_infra::filecache::hold_newest(vec, DIR_CACHE_CAP, (path, entry), |a, b| a.0 == b.0);
 }
 
 fn evict_dir_bound(path: &Path) {
@@ -148,20 +138,17 @@ fn cached_latest_bound_seat(path: &Path, session: &str) -> Result<Option<String>
         evict_dir_bound(path);
         return Err(format!("directives destination is not a regular file: {}", path.display()));
     }
-    let stamp = dir_stamp(&meta);
+    let stamp = FileStamp::from_meta(&meta);
     let append_candidate = {
         let mut held = dir_bound_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held.iter().position(|(p, _)| p == path) {
             if held[pos].1.stamp == stamp {
                 let ans = held[pos].1.latest(session).map(str::to_owned);
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return Ok(ans);
             }
             let e = &held[pos].1;
-            if e.stamp.0 == stamp.0 && e.stamp.1 == stamp.1 && stamp.2 > e.stamp.2 && e.parsed_end <= stamp.2 {
+            if e.stamp.dev == stamp.dev && e.stamp.ino == stamp.ino && stamp.len > e.stamp.len && e.parsed_end <= stamp.len {
                 Some((e.stamp, e.parsed_end, e.tail_probe.clone(), e.sessions.clone()))
             } else {
                 held.remove(pos);
@@ -185,8 +172,8 @@ fn cached_latest_bound_seat(path: &Path, session: &str) -> Result<Option<String>
         if let Ok(fmeta) = fh.metadata() {
             let probe_len = prev_probe.len();
             if fmeta.is_file()
-                && fmeta.dev() == prev_stamp.0
-                && fmeta.ino() == prev_stamp.1
+                && fmeta.dev() == prev_stamp.dev
+                && fmeta.ino() == prev_stamp.ino
                 && fmeta.len() >= prev_end
             {
                 if let Some(read_start) = prev_end.checked_sub(probe_len as u64) {
@@ -215,9 +202,9 @@ fn cached_latest_bound_seat(path: &Path, session: &str) -> Result<Option<String>
                                 (prev_end, prev_probe)
                             };
                             let ans = trailing.get(session).or_else(|| sessions.get(session)).cloned();
-                            let after_stamp = dir_stamp(&fmeta);
+                            let after_stamp = FileStamp::from_meta(&fmeta);
                             if fs::symlink_metadata(path)
-                                .is_ok_and(|m| m.file_type().is_file() && dir_stamp(&m) == after_stamp)
+                                .is_ok_and(|m| m.file_type().is_file() && FileStamp::from_meta(&m) == after_stamp)
                             {
                                 let approx = approx_dir_bytes(path, &sessions, &trailing);
                                 let mut held = dir_bound_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -260,7 +247,7 @@ fn cached_latest_bound_seat(path: &Path, session: &str) -> Result<Option<String>
     }
     let ans = trailing.get(session).or_else(|| sessions.get(session)).cloned();
     if let Ok(post) = fs::symlink_metadata(path) {
-        if post.file_type().is_file() && dir_stamp(&post) == stamp {
+        if post.file_type().is_file() && FileStamp::from_meta(&post) == stamp {
             let keep = DIR_PROBE_BYTES.min(end);
             let tail_probe = bytes[end - keep..end].to_vec();
             let approx = approx_dir_bytes(path, &sessions, &trailing);
@@ -334,18 +321,18 @@ pub fn bind(
         .map_err(|e| format!("append directives {}: {e}", path.display()))?;
     if let Ok(post) = file.metadata() {
         if post.is_file() {
-            let new_stamp = dir_stamp(&post);
+            let new_stamp = FileStamp::from_meta(&post);
             let mut held = dir_bound_cache().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = held.iter().position(|(p, _)| p == &path) {
-                let can_advance = held[pos].1.stamp.0 == new_stamp.0
-                    && held[pos].1.stamp.1 == new_stamp.1
-                    && held[pos].1.parsed_end == held[pos].1.stamp.2
-                    && new_stamp.2 == held[pos].1.stamp.2.saturating_add(line.len() as u64);
+                let can_advance = held[pos].1.stamp.dev == new_stamp.dev
+                    && held[pos].1.stamp.ino == new_stamp.ino
+                    && held[pos].1.parsed_end == held[pos].1.stamp.len
+                    && new_stamp.len == held[pos].1.stamp.len.saturating_add(line.len() as u64);
                 if can_advance {
                     let entry = &mut held[pos].1;
                     entry.sessions.insert(session.to_string(), seat.to_string());
                     entry.trailing.clear();
-                    entry.parsed_end = new_stamp.2;
+                    entry.parsed_end = new_stamp.len;
                     let mut combined_tail = Vec::with_capacity(entry.tail_probe.len() + line.len());
                     combined_tail.extend_from_slice(&entry.tail_probe);
                     combined_tail.extend_from_slice(line.as_bytes());

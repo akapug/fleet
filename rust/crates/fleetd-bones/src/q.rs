@@ -106,7 +106,7 @@ fn heal_verb(loops: &Loops, args: &[String], words: &[String], by: Option<&str>)
         by,
         args,
         secs(SystemTime::now()),
-        loops.settings(),
+        &loops.settings(),
     );
     CliAnswer::out(rc, lines).as_help(words)
 }
@@ -157,7 +157,7 @@ fn loops_section(
 }
 
 fn loops_lines(shared: &Shared, regs: &[Registration], loops: &Loops, args: &[String]) -> Option<Vec<String>> {
-    let values = shared.settings.values.clone();
+    let values = shared.live.now().values.clone();
     let ticks: BTreeMap<String, Option<f64>> = {
         let book = hold(&shared.book);
         book.jobs
@@ -186,7 +186,7 @@ fn heal_section(
         .collect();
     let record = Some(loops.global().join(".state").join(heal::UNMEASURED_FILE));
     let around = heal::Around { obligations, record, loops: loops_lines(shared, regs, loops, args) };
-    let settings = HealSettings::from_values(&shared.settings.values);
+    let settings = HealSettings::now(&shared.live, &shared.settings);
     match heal::query(&hold(healing), args, secs(now), &settings, around) {
         Ok(lines) => CliAnswer {
             lines,
@@ -440,7 +440,8 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
         .filter(|(_, j)| j.cost.calls > 0 || j.runs > 0)
         .map(|(id, j)| (id, &j.cost, j))
         .collect();
-    jobs.sort_by_key(|j| std::cmp::Reverse(j.1.cpu));
+    // A job's worker counts in its place, so a costly one is never cut from the top; no clock figure holds it.
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.1.cpu + j.2.worker.cpu));
     let total: Duration = jobs.iter().map(|j| j.1.cpu).sum();
     let untriggered = book
         .jobs
@@ -511,8 +512,21 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
         } else {
             1000.0 * c.cpu.as_secs_f64() / c.calls as f64
         };
+        let w = &j.worker;
+        let worker = if w.calls == 0 {
+            String::new()
+        } else {
+            format!(
+                "worker (off the clock) {:.2}s in {} passes  max {:.3}s  wall {:.1}s  read {}  ",
+                w.cpu.as_secs_f64(),
+                w.calls,
+                w.max.as_secs_f64(),
+                w.wall.as_secs_f64(),
+                bytes(w.read)
+            )
+        };
         out.push(format!(
-            "{:<40} {:>8.2}s {:>5.1}%  {:>6} calls  {:>7.1}ms/call  max {:.3}s  wall {:.1}s  read {}  {}",
+            "{:<40} {:>8.2}s {:>5.1}%  {:>6} calls  {:>7.1}ms/call  max {:.3}s  wall {:.1}s  read {}  {worker}{}",
             id,
             c.cpu.as_secs_f64(),
             share,
@@ -553,6 +567,12 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
                 passes,
                 millis
             ));
+        }
+        if let Some(latest) = records.iter().rev().find(|r| !r.reads.is_empty()) {
+            let mut parts = latest.reads.clone();
+            parts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let named = parts.iter().map(|(n, b)| format!("{n} {}", bytes(Some(*b)))).collect::<Vec<_>>().join(", ");
+            out.push(format!("reads by source, newest {}: {named}", latest.name));
         }
         let mut threads: BTreeMap<String, u64> = BTreeMap::new();
         if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
@@ -622,8 +642,8 @@ fn isolated_check_children_line(mut checks: Vec<fleetd_infra::child::CheckChildI
             }
             if c.fallback_runs > 0 {
                 match c.last_fallback_reason {
-                    Some(why) => notes.push(format!("{} direct fallback (billed to resident: {why})", c.fallback_runs)),
-                    None => notes.push(format!("{} direct fallback (billed to resident)", c.fallback_runs)),
+                    Some(why) => notes.push(format!("{} direct fallback (billed to the front's children: {why})", c.fallback_runs)),
+                    None => notes.push(format!("{} direct fallback (billed to the front's children)", c.fallback_runs)),
                 }
             }
             let suffix = if notes.is_empty() {
@@ -647,10 +667,11 @@ fn isolated_check_children_line(mut checks: Vec<fleetd_infra::child::CheckChildI
 }
 
 fn schedule(shared: &Shared, r: &Registration) -> String {
+    let now = shared.live.now();
     let given = r
         .schedule_setting
         .as_deref()
-        .and_then(|k| shared.settings.raw(k))
+        .and_then(|k| now.raw(k))
         .and_then(Value::as_str);
     let when = given.map(str::to_owned).or_else(|| {
         r.schedule_default
@@ -728,7 +749,6 @@ fn watch_enabled_setting(job_name: &str) -> Option<(&'static str, bool)> {
         "kernel:tick:leftovers" => Some(("bones.leftovers.enabled", true)),
         "kernel:tick:proxyfork" => Some(("bones.proxyfork.enabled", true)),
         "kernel:tail:said-done" | "kernel:sub:said-done-due" => Some(("saiddone.enabled", true)),
-        "kernel:tick:lane-slots" | "kernel:sub:lane-slot-empty" => Some(("bones.laneslots.enabled", true)),
         "kernel:sub:outbound-watch" | "kernel:remedy:outbound-dm" => Some(("bones.outbound.enabled", true)),
         "kernel:tick:seat-health" | "kernel:sub:seat-health-page" => Some(("bones.seathealth.enabled", true)),
         "kernel:tick:idle-seat" | "kernel:sub:idle-seat-wake" => Some(("bones.idleseat.enabled", true)),
@@ -736,7 +756,6 @@ fn watch_enabled_setting(job_name: &str) -> Option<(&'static str, bool)> {
         "kernel:tick:helper-pool" | "kernel:remedy:helper-pool-release" => Some(("helperpool.enabled", true)),
         "kernel:sub:unearned" | "kernel:sub:drift-bar" => Some(("heal.enabled", true)),
         "kernel:tick:desktop-wake" => Some(("bones.desktop_wake.enabled", true)),
-        "kernel:tick:stalled-lanes" => Some(("bones.stalled_lanes.enabled", false)),
         "kernel:sub:keeper-lag" => Some(("bones.keeper_lag.enabled", true)),
         "kernel:tick:pressure-memory" => Some(("bones.pressure.enabled", true)),
         "kernel:tick:obligation-digest" => Some(("actuators.recovery.enabled", true)),
@@ -750,7 +769,8 @@ fn setting_disables_interval(shared: &Shared, key: Option<&str>) -> bool {
     let Some(k) = key.filter(|s| !s.is_empty() && !s.starts_with('(') && !s.starts_with("LITERAL")) else {
         return false;
     };
-    let Some(v) = shared.settings.values.get(k) else {
+    let now = shared.live.now();
+    let Some(v) = now.raw(k) else {
         return false;
     };
     match v {
@@ -780,7 +800,8 @@ fn jobs(shared: &Shared, kernel: &Kernel, regs: &[Registration], args: &[String]
             ..CliAnswer::default()
         };
     }
-    let units = loaded_units(shared.settings.units_read_timeout);
+    let settings = shared.live.now();
+    let units = loaded_units(settings.units_read_timeout);
     let ran = remedies(kernel);
     let book = hold(&shared.book);
     let mut rows = Vec::new();
@@ -807,7 +828,8 @@ fn jobs(shared: &Shared, kernel: &Kernel, regs: &[Registration], args: &[String]
             let mounted = j.is_some_and(|j| j.mounted);
             let schedule = match j {
                 Some(j) if mounted && !j.inputs.is_empty() => "on input".to_string(),
-                Some(j) if mounted && j.due.is_some() => "deadline".into(),
+                // The wheel takes `due` when the run falls due and the run arms the next one; `period` stands between.
+                Some(j) if mounted && (j.due.is_some() || j.period.is_some()) => "deadline".into(),
                 _ if mounted => "kernel".into(),
                 Some(j) if j.mounted_at.is_some() => "retired".into(),
                 Some(j) => j.unbuilt_schedule().into(),
@@ -833,10 +855,10 @@ fn jobs(shared: &Shared, kernel: &Kernel, regs: &[Registration], args: &[String]
         let now_s = secs(SystemTime::now());
         let (enabled_setting, enabled) = match watch_enabled_setting(r.name()) {
             Some((k, default_on)) => {
-                let on = fleetd_infra::settings_until::over(&shared.settings.values, k, now_s)
+                let on = fleetd_infra::settings_until::over(&settings.values, k, now_s)
                     .or_else(|| {
                         if k == FOLLOW_ENABLED_KEY {
-                            fleetd_infra::settings_until::over(&shared.settings.values, FOLLOW_ENABLED_LEGACY, now_s)
+                            fleetd_infra::settings_until::over(&settings.values, FOLLOW_ENABLED_LEGACY, now_s)
                         } else {
                             None
                         }
@@ -1095,11 +1117,11 @@ mod tests {
         ])
         .expect("fallback rows produce line");
         assert!(
-            fb_line.contains("editcheck x1 ~1.0MB write ~256.0KB (1 unmeasured, 2 direct fallback (billed to resident: unit_not_started))"),
+            fb_line.contains("editcheck x1 ~1.0MB write ~256.0KB (1 unmeasured, 2 direct fallback (billed to the front's children: unit_not_started))"),
             "{fb_line}"
         );
         assert!(
-            fb_line.contains("editcheck-clippy x0 ~0B write ~0B (3 direct fallback (billed to resident: empty_slice))"),
+            fb_line.contains("editcheck-clippy x0 ~0B write ~0B (3 direct fallback (billed to the front's children: empty_slice))"),
             "{fb_line}"
         );
     }

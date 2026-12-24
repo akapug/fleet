@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"io"
 	"os"
-	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -31,12 +29,12 @@ func nativeRouteCapture(t *testing.T, fn func() routeOutcome) (routeOutcome, str
 }
 
 func TestNoRouteHandlerExecsAReleaseScript(t *testing.T) {
-	for _, verb := range []string{"fab ci trunk", "fab land", "fab train", "fleet land", "fleet fire", "fleet memory check", "fab work install-guard", "fab work clone"} {
+	for _, verb := range []string{"fab land", "fab train", "fleet land", "fleet fire", "fleet memory check", "fab work install-guard", "fab work clone"} {
 		if routeHandlers[verb] == nil {
 			t.Errorf("%s has no native handler", verb)
 		}
 	}
-	for _, verb := range []string{"fleet plainland", "fab landmerge", "fleet toy witness"} {
+	for _, verb := range []string{"fleet plainland", "fab landmerge", "fleet toy witness", "fab ci trunk"} {
 		if routeHandlers[verb] != nil {
 			t.Errorf("%s still has a handler; it is retired by its routes.json row", verb)
 		}
@@ -51,35 +49,6 @@ func TestTestSplitIsRetiredByName(t *testing.T) {
 	got, out, _ := nativeRouteCapture(t, func() routeOutcome { return serveTestSplit([]string{"--help"}, routeCall{verb: "fab test split"}) })
 	if got.exit != 0 || !strings.HasPrefix(out, "fab test split: retired; ") {
 		t.Fatalf("help: %+v %s", got, out)
-	}
-}
-
-func TestCiTrunkRunsTheReleasesKeeperPassInTheCaller(t *testing.T) {
-	release := t.TempDir()
-	var argv []string
-	old := routeExec
-	routeExec = func(path string, a []string, env []string) error {
-		argv = append([]string{path}, a...)
-		return os.ErrPermission
-	}
-	t.Cleanup(func() { routeExec = old })
-	got, _, errw := nativeRouteCapture(t, func() routeOutcome {
-		return serveCiTrunk([]string{"--json"}, routeCall{verb: "fab ci trunk", release: release})
-	})
-	if !got.served || got.exit != 2 || argv != nil || !strings.Contains(errw, "ships no executable") {
-		t.Fatalf("no fleetd: %+v %v %s", got, argv, errw)
-	}
-	fleetd := filepath.Join(release, "bin", "fleetd")
-	os.MkdirAll(filepath.Dir(fleetd), 0o755)
-	os.WriteFile(fleetd, []byte("#!/bin/sh\n"), 0o755)
-	got, _, errw = nativeRouteCapture(t, func() routeOutcome {
-		return serveCiTrunk([]string{"--json", "--reds"}, routeCall{verb: "fab ci trunk", release: release})
-	})
-	if want := []string{fleetd, fleetd, "tick", "ci_trunk", "--json", "--reds"}; !reflect.DeepEqual(argv, want) {
-		t.Fatalf("exec %v, want %v", argv, want)
-	}
-	if got.exit != 2 || !strings.Contains(errw, "cannot exec") {
-		t.Fatalf("a failed exec: %+v %s", got, errw)
 	}
 }
 
@@ -125,16 +94,26 @@ func TestTrainLandsAsFleetLandAndRefusesTheReadLedger(t *testing.T) {
 	}
 }
 
-func TestFireServesOnlyListAndRefusesEveryOtherWord(t *testing.T) {
-	for _, args := range [][]string{nil, {"start", "x"}, {"stop"}} {
+func TestFireServesListAndStopsAndRefusesEveryOtherWord(t *testing.T) {
+	for _, args := range [][]string{nil, {"start", "x"}, {"why", "x"}} {
 		got, _, errw := nativeRouteCapture(t, func() routeOutcome { return serveFire(args, routeCall{verb: "fleet fire"}) })
 		if !got.served || got.exit != 2 || !strings.Contains(errw, "fleet serves only fleet fire list") {
 			t.Errorf("%v: %+v %s", args, got, errw)
 		}
 	}
-	parent, usage, _ := nativeRouteCapture(t, func() routeOutcome { return serveFire([]string{"--help"}, routeCall{verb: "fleet fire"}) })
-	if parent.exit != 0 || !strings.Contains(usage, "usage: fleet fire list") {
-		t.Fatalf("fire help: %+v %s", parent, usage)
+	for _, args := range [][]string{{"--help"}, {"stop", "--help"}, {"lift", "-h"}, {"stops", "--help"}} {
+		helped, usage, _ := nativeRouteCapture(t, func() routeOutcome { return serveFire(args, routeCall{verb: "fleet fire"}) })
+		if helped.exit != 0 || !strings.Contains(usage, "usage: fleet fire list") || !strings.Contains(usage, "fleet fire lift STOP --by NAME") {
+			t.Fatalf("%v: %+v %s", args, helped, usage)
+		}
+	}
+	// A stop word is the front's: with no front to ask it fails as itself, never as a word nobody serves.
+	t.Setenv("FLEETD_SOCK", t.TempDir()+"/none.sock")
+	for _, args := range [][]string{{"stops"}, {"stop", "x"}, {"lift", "s1", "--by", "pat"}} {
+		got, _, errw := nativeRouteCapture(t, func() routeOutcome { return serveFire(args, routeCall{verb: "fleet fire"}) })
+		if got.exit != 2 || strings.Contains(errw, "REFUSED") || !strings.Contains(errw, "fleet fire "+args[0]+":") {
+			t.Errorf("%v: %+v %s", args, got, errw)
+		}
 	}
 	got, out, _ := nativeRouteCapture(t, func() routeOutcome { return serveFire([]string{"list", "--help"}, routeCall{verb: "fleet fire"}) })
 	if got.exit != 0 || !strings.Contains(out, "usage: fleet fire list") {

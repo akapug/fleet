@@ -60,7 +60,9 @@ impl Estate {
         let global = root.join("_global");
         let state = global.join("front");
         for dir in [state.join("seats"), root.join("proc")] { fs::create_dir_all(dir).unwrap(); }
-        fs::write(global.join("settings.json"), "{}").unwrap();
+        // No Orca of the box the test runs on: the wall door binds a pane waker when `seats.orca_exe` is found, so its
+        // tick read a node with Orca installed one way and a node without it another.
+        fs::write(global.join("settings.json"), r#"{"seats.orca_exe": "/nonexistent/orca"}"#).unwrap();
         let pty = Arc::new(Mutex::new(Pty { screen: screen.map(str::to_owned), live: true, writes: vec![] }));
         let rows: Rows = Arc::default();
         let post_fails = Arc::new(AtomicBool::new(false));
@@ -175,13 +177,16 @@ fn a_pane_that_does_not_read_never_holds_the_rest_and_the_answer_says_so() {
 #[test]
 fn the_wall_doors_own_tick_ends_its_rest_whatever_the_pane_shows() {
     let e = Estate::new(Some(CLAUDE_ACCOUNT));
+    // The door asks the machine for its pane host; this one names none, so no node's own host answers for the fixture. (With a
+    // host and no live CLI the door resumes the seat instead: hand_wall_tests.)
+    fs::write(e.global.join("settings.json"), json!({"seats.pane_host": "none"}).to_string()).unwrap();
     let until = ahead();
     e.walled(until);
     let lines = seams(|s| e.duty.wall_door_turn(&Door::new(&e.global), s, &|_| None, &|_, _, _| Err("no meter is bound here".into()), until + 1.0));
     let Reader::Read(held) = read::rest_record(&e.global, SEAT) else { panic!("the rest record reads") };
     assert!(held.by == walldoor::BY && rest::over(&held, until + 1.0), "{held:?}");
     assert!(lines.iter().any(|l| l.starts_with("walled-seat: wall door did not type")), "{lines:?}");
-    assert!(!e.entry()["resumed"].is_null() && e.entry()["released"].is_null(), "{}", e.entry());
+    assert!(e.entry()["resumed"].is_null() && e.entry()["released"].is_null() && e.entry()["resume_tries"] == json!(1), "nothing was typed, so its turn is still owed: {}", e.entry());
     assert!(e.rows().is_empty() && e.writes().is_empty(), "the tick says what it always said");
 }
 

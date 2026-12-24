@@ -233,6 +233,8 @@ pub(super) fn carry_session(record: &Map<String, Value>, old_home: Option<&str>,
     let slug = wt.replace(['/', '.'], "-");
     let (src_dir, dst_dir) = (Path::new(old).join("projects").join(&slug), new_home.join("projects").join(&slug));
     let (src, dst) = (src_dir.join(format!("{sid}.jsonl")), dst_dir.join(format!("{sid}.jsonl")));
+    // A session a cold-file cleaner packed is carried as the plain file the resume needs.
+    fleetd_infra::transcript::restore(old, sid).map_err(|why| format!("; no session was carried (its packed transcript could not be put back: {why})"))?;
     // THE CARRY IS PROVED BY ITS RESULT: the new home holds the old one's final transcript, or a history it extends. With no
     // final source there is no proof (a copy already on the new home may be older than the last turn), so it is refused;
     // a relaunch that carried consumes `rehomed_from` (`seat_relaunch`), so a later one never asks for a source again.
@@ -260,6 +262,7 @@ pub(super) fn carry_session(record: &Map<String, Value>, old_home: Option<&str>,
 /// same inode is already carried. `Ok(true)` = linked or copied. TWO HISTORIES THAT DIVERGE (neither file a prefix
 /// of the other: the conversation went on in both homes) are refused, both copies kept: replacing the shorter one
 /// on length alone would drop the turns only it holds.
+// writes: <the agent's new claude home>/projects; asked fleet seat rehome
 fn copy_if_longer(src: &Path, dst: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let s = std::fs::metadata(src)?;
@@ -268,6 +271,14 @@ fn copy_if_longer(src: &Path, dst: &Path) -> std::io::Result<bool> {
         Err(_) => { if std::fs::hard_link(src, dst).is_err() { std::fs::copy(src, dst)?; } return Ok(true); }
     };
     if d.ino() == s.ino() && d.dev() == s.dev() { return Ok(false); }
+    // A HELPER'S META IS A STATE, NOT A HISTORY: Claude Code replaces it whole when the helper ends or goes on, so a
+    // helper that ended between the rehome and the stop read as "diverging" and refused the start of its seat. The one
+    // written last stands.
+    if src.to_str().is_some_and(|p| p.ends_with(".meta.json")) {
+        if s.modified()? <= d.modified()? { return Ok(false); }
+        std::fs::copy(src, dst)?;
+        return Ok(true);
+    }
     let (short, long) = if d.len() < s.len() { (dst, src) } else { (src, dst) };
     if !prefix_of(short, long)? {
         return Err(std::io::Error::other(format!("{} and {} hold diverging histories, so neither replaces the other", src.display(), dst.display())));

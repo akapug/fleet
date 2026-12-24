@@ -1046,7 +1046,7 @@ fn a_node_is_asked_once_per_span_and_its_held_minutes_are_cut_to_the_window() {
     }
     impl Nodes for CountingNodes {
         fn read(&mut self, _node: &str, req: &Request) -> Result<Answer, String> {
-            self.asked.push(req.until);
+            self.asked.push(req.since);
             Ok(transcript::local_answer(req))
         }
     }
@@ -1054,9 +1054,9 @@ fn a_node_is_asked_once_per_span_and_its_held_minutes_are_cut_to_the_window() {
     let mut nodes = CountingNodes { asked: Vec::new() };
     let r1 = reader.rates(&found, NOW, 10, 8 << 20, None, Some(&mut nodes), None);
     let _r2 = reader.rates(&found, NOW + 60.0, 10, 8 << 20, None, Some(&mut nodes), None);
-    assert_eq!(nodes.asked, vec![NOW]);
+    assert_eq!(nodes.asked, vec![NOW - 600.0]);
     let _r3 = reader.rates(&found, NOW + 180.0, 10, 8 << 20, None, Some(&mut nodes), None);
-    assert_eq!(nodes.asked, vec![NOW, NOW + 180.0]);
+    assert_eq!(nodes.asked, vec![NOW - 600.0, NOW - 420.0]);
     // Only the event inside [NOW-600, NOW] was counted (1 attempt, not the one at NOW-1200).
     assert_eq!(r1.rows[0].attempts, Some(1));
 }
@@ -1078,7 +1078,7 @@ fn each_family_reads_its_provider() {
     };
     assert_eq!(got(&["codex"]), (0.05, Some("codex".into())));
     assert_eq!(got(&["openai-codex"]), (0.05, Some("openai".into())));
-    assert_eq!(got(&["alpha-morph-ultra-ds41f", "acme-morph-ultra-k31"]), (0.01, Some("morph".into())));
+    assert_eq!(got(&["alpha-morph-demolc-ds41f", "acme-morph-ultra-k31"]), (0.01, Some("morph".into())));
     assert_eq!(got(&["codex", "morph"]), (0.01, Some("morph".into())));
     assert_eq!(got(&["zai"]), (0.01, None));
     let custom = make_settings(&[("bones.key429.share", json!(0.02))]);

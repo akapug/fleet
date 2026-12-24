@@ -112,7 +112,7 @@ const WRITES: &[&[&str]] = &[
     &["seat", "supervise"], &["seat", "rebind"], &["seat", "succeed"], &["seat", "stop"], &["seat", "spawn"],
     &["seat", "resume"], &["seat", "relaunch"], &["seat", "recut"], &["seat", "molt"],
     &["seat", "helper"], &["seat", "role"], &["seat", "rename"], &["seat", "grant"], &["seat", "park"],
-    &["seat", "unpark"], &["seat", "silent-drop"], &["seat", "model"], &["seat", "face"], &["seat", "lead-handoff"], &["harness", "stop"],
+    &["seat", "unpark"], &["seat", "silent-drop"], &["seat", "model"], &["seat", "face"], &["seat", "best"], &["seat", "lead-handoff"], &["harness", "stop"],
     &["handoff", "write"], &["handoff", "recover"], &["now", "capture"], &["now", "carry"],
     &["session", "ask"], &["note", "set"], &["note", "retire"], &["note", "restore"], &["note", "rm"],
     &["store", "backup"], &["projects", "move"], &["projects", "state"], &["projects", "residency"],
@@ -126,7 +126,7 @@ const WRITES: &[&[&str]] = &[
     &["secrets", "remove"], &["secrets", "admin-grant"], &["accounts", "set"], &["accounts", "rm"],
     &["accounts", "seed"], &["accounts", "store"], &["incidents", "dark"], &["index", "cap"],
     &["precompute", "refresh"], &["stale", "sweep"], &["offpeak"], &["score", "refresh"],
-    &["throughput", "expect"], &["task", "mirror"], &["autoswitch"], &["burn", "certify"],
+    &["task", "mirror"], &["autoswitch"], &["burn", "certify"],
     &["upstream-watch"], &["heal", "judge"], &["landlease", "pass"], &["landlease", "release"],
 ];
 
@@ -268,12 +268,6 @@ pub fn writes(words: &[String]) -> bool {
         }
     }
     false
-}
-
-/// Convenience wrapper for `&[&str]` slices.
-pub fn writes_slice(words: &[&str]) -> bool {
-    let owned: Vec<String> = words.iter().map(|s| (*s).to_string()).collect();
-    writes(&owned)
 }
 
 /// Classifier for `Duty::writes` (`cli.run` JSON request map).

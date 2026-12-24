@@ -6,7 +6,7 @@
 //! - durable `owner-writes.jsonl` receipts written under `fleetd_infra::fs::LockGuard` with
 //!   `fleetd_infra::time::UtcTimestamp` and strict secret redaction (no secret/config echo).
 
-use crate::door_pages::{DOOR_PAGE, FORMS_PAGE};
+use crate::door_pages::SIGN_OUT_PAGE;
 use crate::http::{
     cookie_value, read_http_head, token_equal, url_decode, write_http_response, HeadRead,
     HttpRequest, HttpResponse, OwnerAuthority,
@@ -31,7 +31,6 @@ use std::time::{Duration, Instant};
 const LOOPBACK_NAMES: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 const LOOPBACK_ONLY: &str = "the owner's door answers on loopback only";
 
-const EMOJIS: [&str; 7] = ["👍", "✅", "❤️", "👀", "🎉", "🙏", "❌"];
 
 const SESSION_COOKIE: &str = "fleet_owner";
 
@@ -50,7 +49,7 @@ pub enum BackendOutcome {
     Unknown(String),
 }
 
-/// Domain seam backing the Owner Door's 18 GET `/api/*` reads and 49 domain POST writes.
+/// Domain seam backing the Owner Door's 19 GET `/api/*` reads and 50 domain POST writes.
 pub trait OwnerDoorBackend: Send + Sync {
     fn read_api(&self, path: &str, param: &str) -> Result<Value, (u16, String)>;
     fn write_api(&self, path: &str, payload: Value) -> BackendOutcome;
@@ -279,7 +278,8 @@ impl OwnerDoor {
             Err(why) => return json_err(403, why),
         };
         let (path, query_raw) = target_path_query(&req.target);
-        let query = route_query(&query_raw);
+        // Only the page that sends an old address on reads a word with no value ("/forms?account=" adds an account).
+        let query = route_query(&query_raw, matches!(path.as_str(), "/" | "/forms"));
         if req.method == "GET" {
             // Keep literal clients and existing browser sessions on their original origin.
             // New browser navigations go to the advertised name before sign-in.
@@ -302,9 +302,12 @@ impl OwnerDoor {
     fn get(&self, path: &str, query: &Map<String, Value>, req: &HttpRequest, host: &str) -> HttpResponse {
         match path {
             "/auth" => self.auth_get(query, host),
-            "/" => self.door_page(req),
-            "/forms" => self.forms_page(),
+            "/" | "/forms" => self.door_page(query, req, host),
             _ if KNOWN_GET_API_ENDPOINTS.contains(&path) => {
+                // They answer from the owner's own files, so all of them are his; nothing probes one.
+                if !self.is_owner(req) {
+                    return crate::signed::refusal();
+                }
                 let param_val = query.get(get_api_param_name(path)).and_then(Value::as_str).unwrap_or("");
                 match self.backend.read_api(path, param_val) {
                     Ok(val) => HttpResponse::json(200, val),
@@ -340,10 +343,6 @@ impl OwnerDoor {
         format!("http://{}:{}/", host_printable(&self.settings.canonical_name()), self.settings.port)
     }
 
-    fn console_url(&self) -> Option<String> {
-        self.console_url_on(&self.settings.canonical_name())
-    }
-
     // A host-only cookie must land on the same admitted host that set it.
     fn console_url_on(&self, host: &str) -> Option<String> {
         (self.settings.console_port != 0).then(|| {
@@ -357,35 +356,27 @@ impl OwnerDoor {
             .map_err(|e| json_err(503, format!("the owner's session could not be saved ({e}); sign in again")))
     }
 
-    fn owner_html(&self, console: String, page_key: Option<&str>) -> String {
-        DOOR_PAGE
-            .replacen("@@SLOT0@@", &script_json(&Value::String(console)), 1)
-            .replacen("@@SLOT3@@", &script_json(&serde_json::json!(page_key)), 1)
-            .replacen("@@SLOT1@@", &script_json(&serde_json::json!(self.settings.mood_stickers)), 1)
-            .replacen("@@SLOT2@@", &script_json(&serde_json::json!(EMOJIS)), 1)
+    fn owner_html(&self, console: String) -> String {
+        let main = SIGN_OUT_PAGE.replacen("@@SLOT0@@", &script_json(&Value::String(console.clone())), 1);
+        crate::render::door_shell("Sign out", &console, &main)
     }
 
     /// GET / on the loopback door keeps its own sign-in and origin.
-    fn door_page(&self, req: &HttpRequest) -> HttpResponse {
-        let mut page = self.owner_html(self.console_url().unwrap_or_default(), None);
-        let token = cookie_value(req.header("cookie"), SESSION_COOKIE);
-        if !self.valid_owner_session(&token) {
-            page = page.replacen(
-                "</style>",
-                "</style><p class=\"why\">Reading only: sign in with <code>fleet door</code> to write.</p>",
-                1,
-            );
+    /// A form that moved to the page of its subject is opened there, so every old link still lands on what it named. A
+    /// session he has here keeps the name he came by, for its cookie is that name's alone; without one every link uses
+    /// the console's own name.
+    fn door_page(&self, query: &Map<String, Value>, req: &HttpRequest, host: &str) -> HttpResponse {
+        let signed_in = self.valid_owner_session(&cookie_value(req.header("cookie"), SESSION_COOKIE));
+        let console = if signed_in { self.console_url_on(host) } else { self.console_url_on(&self.settings.canonical_name()) };
+        if let (Some(console), Some(to)) = (&console, crate::press::moved(query)) {
+            return redirect_302(b"This is on its own page now.\n", format!("Location: {}{to}\r\n", console.trim_end_matches('/')));
         }
-        html_ok(page)
-    }
-
-    /// GET /forms uses the same console link as the door.
-    fn forms_page(&self) -> HttpResponse {
-        let console = self.console_url().unwrap_or_default();
-        // ownerforms.page fills its one slot with plain `json.dumps`, not
-        // ownerweb's `_script_json`.
-        let slot = serde_json::to_string(&console).unwrap_or_else(|_| "\"\"".to_owned());
-        html_ok(FORMS_PAGE.replacen("@@SLOT0@@", &slot, 1))
+        // Signed out already: nothing to press, so say so, and how to come back.
+        if !signed_in {
+            let main = r#"<section class="asked-form"><h2>You are signed out</h2><p>Sign in with <code>fleet door</code> to change things again.</p><p><a href="/">Back to the console</a></p></section>"#;
+            return html_ok(crate::render::door_shell("Signed out", &console.unwrap_or_default(), main));
+        }
+        html_ok(self.owner_html(console.unwrap_or_default()))
     }
 
     fn post(&self, path: &str, req: &HttpRequest, body: &[u8], host_name: &str) -> HttpResponse {
@@ -604,13 +595,13 @@ impl OwnerDoor {
         if let Some(why) = self.auth_origin_error(req) {
             return Some(why);
         }
-        let expected_bearer = format!("Bearer {}", self.bearer);
-        let has_bearer = req.header("authorization").is_some_and(|auth| token_equal(auth, &expected_bearer));
-        let cookie_tok = cookie_value(req.header("cookie"), SESSION_COOKIE);
-        if !has_bearer && !self.valid_owner_session(&cookie_tok) {
-            return Some("a write carries the owner's bearer or session cookie");
-        }
-        None
+        (!self.is_owner(req)).then_some("a write carries the owner's bearer or session cookie")
+    }
+
+    /// Whether the request carries the door's bearer or a live session.
+    fn is_owner(&self, req: &HttpRequest) -> bool {
+        req.header("authorization").is_some_and(|auth| token_equal(auth, &format!("Bearer {}", self.bearer)))
+            || self.valid_owner_session(&cookie_value(req.header("cookie"), SESSION_COOKIE))
     }
 
     fn take_exchange(&self, token: &str) -> bool {
@@ -721,10 +712,6 @@ impl OwnerAuthority for OwnerDoor {
         };
         // Console responses can contain private values; retain no body or output.
         self.write_receipt_locked(&self.receipt(path, status, outcome, &[], device))
-    }
-
-    fn device_controls(&self, page_key: &str) -> Option<String> {
-        Some(self.owner_html("/".to_owned(), Some(page_key)))
     }
 
     fn device_read(&self, path: &str, param: &str) -> Result<Value, (u16, String)> {
@@ -865,14 +852,14 @@ fn target_path_query(target: &str) -> (String, String) {
 
 /// `parse_qs` for the door: percent-decoded, `+` as space, last duplicate
 /// wins, and — as parse_qs with keep_blank_values=False — pairs whose decoded
-/// key or value is empty are dropped entirely.
-fn route_query(raw: &str) -> Map<String, Value> {
+/// key or value is empty are dropped entirely, unless `blank` keeps a key that has no value.
+fn route_query(raw: &str, blank: bool) -> Map<String, Value> {
     let mut query = Map::new();
     for pair in raw.split('&').filter(|x| !x.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = url_decode(key);
         let value = url_decode(value);
-        if key.is_empty() || value.is_empty() {
+        if key.is_empty() || (value.is_empty() && !blank) {
             continue;
         }
         query.insert(key, Value::String(value));
@@ -1029,7 +1016,7 @@ fn req_key(map: &Map<String, Value>, key: &str, msg: &str) -> Result<(), String>
     if map.contains_key(key) { Ok(()) } else { Err(msg.into()) }
 }
 
-/// Validate the JSON payload shape for every one of the 49 domain POST routes.
+/// Validate the JSON payload shape for every one of the 50 domain POST routes.
 pub fn validate_post_shape(path: &str, payload: &Map<String, Value>) -> Result<(), String> {
     let keys: &[&str] = match path {
         "/api/decisions/verdict" => &["id", "choice"],
@@ -1055,6 +1042,7 @@ pub fn validate_post_shape(path: &str, payload: &Map<String, Value>) -> Result<(
         "/api/owner/dm" => &["seat", "text"],
         "/api/owner/react" => &["room", "id", "emoji"],
         "/api/owner/reply" => &["room", "to", "text"],
+        "/api/owner/break-glass" => &["sha", "reason"],
         "/api/owner/kudos" => &["seat", "sticker"],
         "/api/owner/seat" => &["seat", "action"],
         "/api/owner/seat/rename" => &["seat", "new"],
@@ -1077,6 +1065,13 @@ pub fn validate_post_shape(path: &str, payload: &Map<String, Value>) -> Result<(
         "/api/owner/furlough/recall" => &[],
         "/api/owner/modules/switch" => &["piece", "state", "expected"],
         "/api/owner/prune" => &["sid"],
+        "/api/owner/node" => {
+            req_strs(payload, &["node", "action"])?;
+            return match payload.get("action").and_then(Value::as_str) {
+                Some("free" | "down") => Ok(()),
+                _ => Err("action must be \"free\" or \"down\"".into()),
+            };
+        }
         "/api/owner/posture" => {
             if !matches!(req_str(payload, "action")?, "away" | "back" | "notice" | "clear") {
                 return Err("action must be \"away\", \"back\", \"notice\" or \"clear\"".into());

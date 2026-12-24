@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 
 use fleetd_infra::fs::{open_no_follow, read_regular};
 use fleetd_infra::json;
+use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Value};
 
 use crate::prompt_lanes::join_within_budget;
-use crate::settle::{atomic_write_no_sync, pk_slug};
+use crate::settle::{atomic_write_no_sync};
 
 const TAG: &str = "[self-sense] ";
 const MB: u64 = 1024 * 1024;
@@ -143,7 +144,7 @@ struct CursorState {
 }
 
 fn cursor_path(global_dir: &Path, session: &str) -> PathBuf {
-    global_dir.join(".state").join("selfsense").join(format!("{}.json", pk_slug(session)))
+    global_dir.join(".state").join("selfsense").join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)))
 }
 
 fn load_cursor(path: &Path) -> Option<CursorState> {
@@ -395,9 +396,9 @@ fn load_owner_rows(global_dir: &Path, settings: &BTreeMap<String, Value>) -> Vec
         }
         let at = doc
             .get("at")
-            .or_else(|| doc.get("ts"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
+            .and_then(Value::as_str)
+            .and_then(UtcTimestamp::parse_iso_utc)
+            .map_or(0.0, UtcTimestamp::as_unix_f64);
         let words = content_words(text);
         rows.push(OwnerRow { at, text: text.to_owned(), words });
     }

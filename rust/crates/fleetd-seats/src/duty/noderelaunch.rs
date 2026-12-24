@@ -87,7 +87,8 @@ pub(super) fn hub(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<St
     let queued = CliAnswer::out(0, vec![format!("fleet seat relaunch: {seat} queued on node {node} for session {session}; outcome: {}", log.display())]);
     let ask = Forward { seat: seat.to_owned(), node: node.to_owned(), session, cwd, extra, record: record.clone(), fresh };
     let (caller, sibling) = (call.caller.cloned(), duty.sibling());
-    match std::thread::Builder::new().name(format!("relaunch-{seat}")).spawn(move || ask.run(&sibling, caller.as_ref(), held)) {
+    let duty_name = format!("relaunch-{seat}");
+    match std::thread::Builder::new().name(duty_name.clone()).spawn(move || fleetd_infra::dutyio::fold(&duty_name, || ask.run(&sibling, caller.as_ref(), held))) {
         Ok(_) => queued,
         Err(e) => refused(&format!("its relaunch-{seat} thread did not start ({e}); nothing was sent to node {node}")),
     }
@@ -212,6 +213,9 @@ fn local(duty: &SeatsDuty, seat: &str, bound: &(String, String)) -> Result<Optio
     let census = duty.walk_census();
     if !census.complete() {
         return Err("destination local census UNKNOWN (the process table did not read whole, so absence is unproven)".to_owned());
+    }
+    if let Some(why) = census.names_unproven.get(seat) {
+        return Err(format!("destination local census UNKNOWN ({why}, so absence is unproven)"));
     }
     let pids = census.by_seat.get(seat).cloned().unwrap_or_default();
     let named: Vec<&crate::census::Row> = census.rows.iter().filter(|r| pids.contains(&r.pid) || (r.headless && r.seat.as_deref() == Some(seat))).collect();

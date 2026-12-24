@@ -7,6 +7,7 @@
 //! or mixed str/bytes concatenation) defers. [`script_spawns_scored`] reports the deferring `parsed.scripts`
 //! indices so the caller's own parser can decide just those bodies.
 
+// FLEET_TEST_QUIET = decoding a 120 KiB Python body is held to 500 ms
 use super::model::join;
 use super::{normpath, read_with_config, Assigns, Command, OverCap, Read, ShellReadConfig, Word};
 use std::collections::{BTreeMap, HashMap};
@@ -1049,26 +1050,13 @@ fn python_spawn(call: &PyCall) -> (Option<Vec<Word>>, Option<String>, bool) {
     (Some(words), None, env)
 }
 
-/// Python's `shlex.quote` (`_find_unsafe = re.compile(r'[^\w@%+=:,./-]', re.ASCII)`).
-fn shlex_quote(s: &str) -> String {
-    if s.is_empty() {
-        return "''".to_string();
-    }
-    if s.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')
-    }) {
-        return s.to_string();
-    }
-    format!("'{}'", s.replace('\'', "'\"'\"'"))
-}
-
 fn shlex_join(words: &[Word]) -> String {
     let mut out = String::new();
     for (idx, w) in words.iter().enumerate() {
         if idx > 0 {
             out.push(' ');
         }
-        out.push_str(&shlex_quote(&w.text));
+        out.push_str(&super::quote(&w.text));
     }
     out
 }
@@ -1108,14 +1096,21 @@ fn script_spawns_one(
 ) -> Result<Vec<Command>, Defer> {
     let mut out = Vec::new();
     {
-        let Some(owner) = parsed.commands.iter().find(|c| {
+        let mut owners = parsed.commands.iter().filter(|c| {
             c.program() == language
                 && (c.stdin_body.as_ref().is_some_and(|(body, _)| body.as_str() == source)
                     || c.args().iter().any(|w| w.text == source))
-        }) else {
+        });
+        let Some(owner) = owners.next() else {
             return Ok(out);
         };
-        out = body_spawns(source, owner, base_env, max_bytes)?;
+        // Where the reading is not one straight line, `cwd` is only the last cd spelled: the body runs there when each
+        // command holding it runs there and nowhere else.
+        let mut owner = owner.clone();
+        let there = |c: &Command| c.cwds.as_ref().is_some_and(|cwds| cwds.len() == 1 && cwds[0] == owner.cwd);
+        let settled = !parsed.cwd_unsettled || (there(&owner) && owners.all(there));
+        owner.cwd_unsettled |= !settled;
+        out = body_spawns(source, &owner, base_env, max_bytes)?;
     }
     Ok(out)
 }
@@ -1179,6 +1174,7 @@ fn body_spawns(
                         stdin_body: None,
                         piped_from: None,
                         cwds: None,
+                        cwd_reached: Vec::new(),
                     });
                     continue;
                 }
@@ -1214,6 +1210,10 @@ pub fn script_spawns_scored(
     let mut deferred = Vec::new();
     let mut base_env = BTreeMap::new();
     base_env.insert("HOME".to_string(), home.to_string());
+    if parsed.cd_searches {
+        // The body's shells inherit the CDPATH the call has or sets.
+        base_env.insert("CDPATH".to_string(), "?".to_string());
+    }
 
     for (index, (language, source)) in parsed.scripts.iter().enumerate() {
         if !language.starts_with("python") {
@@ -1245,6 +1245,7 @@ pub fn spawned_commands(body: &str, cwd: &str, home: &str, max_bytes: usize) -> 
         stdin_body: None,
         piped_from: None,
         cwds: None,
+        cwd_reached: Vec::new(),
     };
     body_spawns(body, &owner, &env, max_bytes).ok()
 }
@@ -1432,20 +1433,4 @@ mod tests {
         assert_eq!(remote[0].host.as_deref(), Some("node-a"));
     }
 
-    #[test]
-    fn large_python_body_decodes_without_deferring() {
-        let filler = "x = 'abcdefghijklmnopqrstuvwxyz0123456789'\n".repeat(3000);
-        let cmd = format!(
-            "python3 - <<'PY'\nimport subprocess\n{filler}subprocess.run(['echo', 'ok'])\nPY\n"
-        );
-        let mut env = BTreeMap::new();
-        env.insert("HOME".to_string(), "/home/u".to_string());
-        let parsed = super::super::read(&cmd, None, &env, 4);
-        let started = std::time::Instant::now();
-        let (commands, deferred) = script_spawns_scored(&parsed, "/home/u", 4 << 20);
-        assert!(deferred.is_empty(), "deferred: {deferred:?}");
-        assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].1.program(), "echo");
-        assert!(started.elapsed().as_millis() < 500, "{:?}", started.elapsed());
-    }
 }

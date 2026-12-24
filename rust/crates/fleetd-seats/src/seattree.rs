@@ -1,56 +1,23 @@
+//! A seat's room in its repository: how far it stands behind its trunk, its folder moved or made afresh, and the rows of
+//! `<global>/.state/seat-tree.jsonl`.
 
-//! It never discards work: no reset, no checkout of another branch, no clean. A read or a move
-//! that fails never stops a start. The rows go to `<global>/.state/seat-tree.jsonl`, one per stale
-//! start: refreshed, refresh-failed or warned.
-
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The setting: commits behind the repo's own trunk a start's tree may be before the start acts;
-/// 0 turns the check off (the rollback).
+/// Commits behind its trunk a seat's home may be at a start before it is saved and refreshed; 0 is off (the rollback).
 pub(crate) const LIMIT_KEY: &str = "seats.launch_stale_behind_max";
-/// The seat home's branch template (`seat/{seat}` by default): the one named branch a start may
-/// fast-forward.
+/// The seat home's branch template (`seat/{seat}` by default): the one named branch a running seat's clean home is moved off.
 pub(crate) const BRANCH_KEY: &str = "seats.home_branch_template";
-/// The trunk refs, first found wins: the remote's main, else the branch its HEAD names.
-const BASES: [&str; 2] = ["refs/remotes/origin/main", "refs/remotes/origin/HEAD"];
-const LIMIT_DEFAULT: i64 = 1000;
+/// The shipped catalog default of [`LIMIT_KEY`]: about four hours of fleet's trunk (its doc has the count).
+const LIMIT_DEFAULT: i64 = 200;
 /// The shipped catalog default of [`BRANCH_KEY`].
-const BRANCH_DEFAULT: &str = "seat/{seat}";
-/// Seconds one local git read or move may take; a start never waits longer on its tree.
+pub(crate) const BRANCH_DEFAULT: &str = "seat/{seat}";
+/// Seconds one local git read or move may take.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
-const JOIN: &str = "\n\n";
-
-/// What a stale tree gets: moved to its trunk, or left with the reason it stays.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Said {
-    /// A tree a move cannot cost anything: fast-forward (or detach) to the trunk.
-    Refresh,
-    /// Any other stale tree: the joined plain reasons it was not moved.
-    Warn(String),
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct Tree {
-    /// The checkout's top folder.
-    pub top: String,
-    /// The trunk ref read, short (`origin/main`).
-    pub base: String,
-    /// Commits on the trunk the tree's HEAD does not hold.
-    pub behind: i64,
-    /// Commits HEAD holds that the trunk does not (work a move must keep).
-    pub outside: i64,
-    /// The branch HEAD names, `None` when detached.
-    pub branch: Option<String>,
-    /// Tracked files changed in the tree (untracked ones git itself protects).
-    pub dirty: usize,
-    /// How old the trunk ref's tip is, as git says it (`%cr`; at the most, when last fetched).
-    pub age: String,
-}
 
 /// One bounded git call's answer: exit code (-1 when it did not run or was stopped), stdout, stderr.
 struct Ran {
@@ -240,6 +207,14 @@ fn repo_of_room(path: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Whether `new` lies in the room directory of another repository than the one `old` is a checkout of. Git moves no worktree
+/// from one repository to another.
+pub(crate) fn of_another_repo(old: &str, new: &str) -> bool {
+    let common = |at: &Path| git(at, &["rev-parse", "--path-format=absolute", "--git-common-dir"], true).word();
+    let main = repo_of_room(&resolve_room_path(new, false)).or_else(|| repo_of_room(Path::new(new)));
+    main.is_some_and(|main| matches!((common(Path::new(old)), common(&main)), (Some(a), Some(b)) if a != b))
+}
+
 /// Plans a fresh room at `new`, or says why none can be made, with nothing touched: NEW lies under a `<root>-wt` room
 /// directory whose `<root>` is a repository's main checkout with a trunk ref, and is not there yet (or an empty folder).
 pub(crate) fn plan_room_make(new: &str) -> Result<RoomMake, String> {
@@ -252,10 +227,8 @@ pub(crate) fn plan_room_make(new: &str) -> Result<RoomMake, String> {
     }
     let resolved = resolve_room_path(new, false);
     let main = repo_of_room(&resolved).or_else(|| repo_of_room(Path::new(new))).ok_or_else(|| format!("{new} lies under no <repo>-wt room directory of a repository's main checkout, so no repository owns a room there: name NEW as <repo>-wt/seats/<name>"))?;
-    let (base, sha) = BASES.iter().find_map(|r| {
-        let sha = git(&main, &["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")], true).word()?;
-        Some((r.trim_start_matches("refs/remotes/").to_owned(), sha))
-    }).ok_or_else(|| format!("{} names no origin/main to make the room at", main.display()))?;
+    let trunk = fleetd_infra::trunk::start_from(&main, None)?;
+    let (base, sha) = trunk.map(|t| (t.short().to_owned(), t.sha)).ok_or_else(|| format!("{} names no origin/main to make the room at", main.display()))?;
     let canon_new = resolved.to_string_lossy().into_owned();
     let stale = worktrees(&main)?.iter().any(|(p, prunable)| *prunable && (p == new || *p == canon_new));
     Ok(RoomMake { main, new: new.to_owned(), base, sha, stale })
@@ -335,21 +308,15 @@ pub(crate) fn move_back(m: &RoomMove) -> Result<(), String> {
     repair_nested(&m.main, &m.old, &m.nested)
 }
 
-/// The tree at `path` against its trunk, or `None` when it is no git checkout or names no trunk
-/// ref. A tree at most `limit` behind is read no further (the start's cost stays two rev-parses
-/// and one count). Local refs only: no fetch.
-fn read(path: &Path, limit: i64) -> Option<Tree> {
+/// Commits on the trunk that the checkout at `path` does not hold, or `None` when it is no git checkout or names no trunk
+/// ref. Local refs only: the caller fetches.
+pub(crate) fn behind(path: &Path) -> Option<i64> {
     if path.as_os_str().is_empty() || !path.is_dir() {
         return None;
     }
     let top = fleetd_infra::revlist_cache::show_toplevel_no_spawn(path)
         .or_else(|| git(path, &["rev-parse", "--show-toplevel"], true).word().map(PathBuf::from))?;
-    let (base, base_sha) = BASES.iter().find_map(|r| {
-        let sha = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(&top, r)
-            .or_else(|| git(&top, &["rev-parse", "--verify", "-q", r], true).word())?;
-        Some((r.trim_start_matches("refs/remotes/").to_owned(), sha))
-    })?;
-    let full = format!("refs/remotes/{base}");
+    let base_sha = fleetd_infra::trunk::start_from(&top, None).ok()??.sha;
     let head_sha = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(&top, "HEAD")
         .or_else(|| git(&top, &["rev-parse", "--verify", "-q", "HEAD"], true).word())
         .unwrap_or_default();
@@ -357,46 +324,17 @@ fn read(path: &Path, limit: i64) -> Option<Tree> {
         .map(|(_, common)| common)
         .unwrap_or_else(|| top.clone());
     let behind_u64 = fleetd_infra::revlist_cache::count_one_way(&cache_repo, &head_sha, &base_sha, || {
-        git(&top, &["rev-list", "--count", &format!("HEAD..{full}")], true)
+        git(&top, &["rev-list", "--count", &format!("HEAD..{base_sha}")], true)
             .word()
             .and_then(|w| w.parse::<u64>().ok())
             .ok_or_else(|| "git rev-list failed".to_owned())
     })
     .ok()?;
-    let behind = i64::try_from(behind_u64).ok()?;
-    if behind <= limit {
-        return Some(Tree { top: top.to_string_lossy().into_owned(), base, behind, outside: 0, branch: None, dirty: 0, age: String::new() });
-    }
-    let outside_u64 = fleetd_infra::revlist_cache::count_one_way(&cache_repo, &base_sha, &head_sha, || {
-        git(&top, &["rev-list", "--count", &format!("{full}..HEAD")], true)
-            .word()
-            .and_then(|w| w.parse::<u64>().ok())
-            .ok_or_else(|| "git rev-list failed".to_owned())
-    })
-    .ok()?;
-    let outside = i64::try_from(outside_u64).ok()?;
-    let status = git(&top, &["status", "--porcelain", "--untracked-files=no"], true);
-    if !status.ok() {
-        return None;
-    }
-    let dirty = status.out.lines().filter(|l| !l.trim().is_empty()).count();
-    let branch = match fleetd_infra::revlist_cache::symbolic_ref_head_no_spawn(&top) {
-        Some(b) => b,
-        None => git(&top, &["symbolic-ref", "-q", "--short", "HEAD"], true).word(),
-    };
-    let age = git(&top, &["log", "-1", "--format=%cr", &full], true).word().unwrap_or_default();
-    Some(Tree {
-        top: top.to_string_lossy().into_owned(),
-        base,
-        behind,
-        outside,
-        branch,
-        dirty,
-        age,
-    })
+    i64::try_from(behind_u64).ok()
 }
 
-fn limit_of(settings: &Map<String, Value>) -> i64 {
+/// The limit as an int; the shipped default when the map names none, 0 (off) when it does not read as one.
+pub(crate) fn limit_of(settings: &Map<String, Value>) -> i64 {
     let Some(v) = settings.get(LIMIT_KEY) else { return LIMIT_DEFAULT };
     let n = match v {
         Value::Number(n) => n.as_i64().unwrap_or(0),
@@ -407,8 +345,9 @@ fn limit_of(settings: &Map<String, Value>) -> i64 {
     n.max(0)
 }
 
-/// The branch a start of `seat` in `top` may fast-forward: `seats.home_branch_template` with `{seat}` and `{repo}` filled (`{repo}` is the project checkout's basename, read from the checkout's git common dir).
-fn home_branch(settings: &Map<String, Value>, seat: &str, top: &Path) -> Option<String> {
+/// The seat's home branch: `seats.home_branch_template` with `{seat}` and `{repo}` filled (`{repo}` is the project
+/// checkout's basename, read from the checkout's git common dir). `None` when the template reads empty.
+pub(crate) fn home_branch(settings: &Map<String, Value>, seat: &str, top: &Path) -> Option<String> {
     let template = match settings.get(BRANCH_KEY) {
         None => BRANCH_DEFAULT.to_owned(),
         Some(Value::String(s)) => s.clone(),
@@ -424,130 +363,16 @@ fn home_branch(settings: &Map<String, Value>, seat: &str, top: &Path) -> Option<
     Some(template.replace("{seat}", seat).replace("{repo}", &repo))
 }
 
-fn verdict(tree: &Tree, limit: i64, branch_ok: Option<&str>) -> Option<Said> {
-    if limit <= 0 || tree.behind <= limit {
-        return None;
-    }
-    let mut why = Vec::new();
-    if tree.dirty > 0 {
-        why.push(format!("it has {} changed tracked file{}", tree.dirty, if tree.dirty == 1 { "" } else { "s" }));
-    }
-    if tree.outside > 0 {
-        why.push(format!("it holds {} commit{} not on {}", tree.outside, if tree.outside == 1 { "" } else { "s" }, tree.base));
-    }
-    if let Some(b) = tree.branch.as_deref() {
-        if branch_ok != Some(b) {
-            why.push(format!("it is on branch {b}, not the seat's own {}", branch_ok.unwrap_or("home branch")));
-        }
-    }
-    Some(if why.is_empty() { Said::Refresh } else { Said::Warn(why.join(" and ")) })
-}
-
-fn warning(tree: &Tree, why: &str) -> String {
-    format!(
-        "WARNING: your working tree {} ({}) is {} commits behind {} (that ref's tip is from {}; no fetch was made) and was not moved because {}. Code you read here may be old: fetch, then work from a fresh worktree off {} before you port, cite or build on it.",
-        tree.top,
-        tree.branch.as_deref().unwrap_or("detached HEAD"),
-        tree.behind,
-        tree.base,
-        if tree.age.is_empty() { "UNKNOWN" } else { tree.age.as_str() },
-        why,
-        tree.base
-    )
-}
-
-fn judge(settings: &Map<String, Value>, seat: &str, path: &Path) -> (Option<Tree>, Option<Said>) {
-    let limit = limit_of(settings);
-    if limit <= 0 {
-        return (None, None);
-    }
-    let Some(tree) = read(path, limit) else { return (None, None) };
-    if tree.behind <= limit {
-        return (Some(tree), None);
-    }
-    let said = verdict(&tree, limit, home_branch(settings, seat, Path::new(&tree.top)).as_deref());
-    (Some(tree), said)
-}
-
-/// `text` with the stale-tree warning after it when the record's tree will start stale; `text` alone otherwise (a tree the start will fast-forward carries no warning: it will not be stale).
-pub(crate) fn with_warning(settings: &Map<String, Value>, seat: &str, path: Option<&str>, text: &str) -> String {
-    if text.is_empty() {
-        return text.to_owned();
-    }
-    let Some(path) = path.filter(|s| !s.is_empty()) else { return text.to_owned() };
-    let (tree, said) = judge(settings, seat, Path::new(path));
-    match (tree, said) {
-        (Some(tree), Some(Said::Warn(why))) => format!("{text}{JOIN}{}", warning(&tree, &why)),
-        _ => text.to_owned(),
-    }
-}
-
-fn refresh(tree: &Tree) -> Result<(), String> {
-    let base = tree.base.as_str();
-    let top = Path::new(&tree.top);
-    let ran = if tree.branch.is_some() {
-        git(top, &["merge", "--ff-only", "--quiet", "--no-overwrite-ignore", base], false)
-    } else {
-        git(top, &["checkout", "--quiet", "--detach", "--no-overwrite-ignore", base], false)
-    };
-    if ran.ok() {
-        return Ok(());
-    }
-    let raw = if ran.err.trim().is_empty() { ran.out.trim() } else { ran.err.trim() };
-    let tail: String = raw.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
-    Err(if tail.is_empty() { format!("git exited {}", ran.code) } else { tail })
-}
-
-fn record_row(global_dir: &Path, seat: &str, tree: &Tree, state: &str, why: &str) -> Option<Value> {
+/// One row, with the time it was written; never fails the caller (a row that cannot be written must not stop a start).
+pub(crate) fn record_row(global_dir: &Path, mut row: Value) {
     let dir = global_dir.join(".state");
-    fs::create_dir_all(&dir).ok()?;
     let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| (d.as_secs_f64() * 1000.0).round() / 1000.0).unwrap_or(0.0);
-    let mut bytes = fleetd_infra::json::encode(&json!({
-        "at": at,
-        "seat": seat,
-        "path": tree.top,
-        "base": tree.base,
-        "behind": tree.behind,
-        "branch": tree.branch,
-        "state": state,
-        "why": why,
-    }))
-    .ok()?;
+    row["at"] = at.into();
+    let Ok(mut bytes) = fleetd_infra::json::encode(&row) else { return };
     bytes.push(b'\n');
     let mut options = OpenOptions::new();
     options.create(true).append(true);
-    let mut fh = fleetd_infra::fs::open_no_follow(&dir.join("seat-tree.jsonl"), &mut options, false).ok()?;
-    fh.write_all(&bytes).ok()?;
-    fleetd_infra::json::decode::<Value>(&bytes[..bytes.len() - 1]).ok()
-}
-
-fn record_unread(global_dir: &Path, seat: &str, path: &Path, why: &str) -> Option<Value> {
-    let tree = Tree { top: path.to_string_lossy().into_owned(), base: "UNKNOWN".into(), behind: -1, outside: 0, branch: None, dirty: 0, age: String::new() };
-    record_row(global_dir, seat, &tree, "unread", why)
-}
-
-/// The effect: called once per real start (never a plan), before the pane host starts the seat in `path`.
-pub(crate) fn at_start(settings: &Map<String, Value>, global_dir: &Path, seat: &str, path: &Path) -> Option<Value> {
-    let (tree, said) = judge(settings, seat, path);
-    let (tree, said) = match (tree, said) {
-        (Some(tree), Some(said)) => (tree, said),
-        _ => return None,
-    };
-    match said {
-        Said::Refresh => {
-            let (state, why) = match refresh(&tree) {
-                Ok(()) => ("refreshed", String::new()),
-                Err(exc) => ("refresh-failed", exc),
-            };
-            record_row(global_dir, seat, &tree, state, &why)
-        }
-        Said::Warn(why) => record_row(global_dir, seat, &tree, "warned", &why),
-    }
-}
-
-pub(crate) fn at_start_unread(global_dir: &Path, seat: &str, path: &Path, why: &str) -> Option<Value> {
-    record_unread(global_dir, seat, path, why)
-
+    let _ = fs::create_dir_all(&dir).and_then(|()| fleetd_infra::fs::open_no_follow(&dir.join("seat-tree.jsonl"), &mut options, false)).and_then(|mut fh| fh.write_all(&bytes));
 }
 
 #[cfg(test)]
@@ -589,15 +414,15 @@ mod hardening_w2_tests {
         let fsmon_cmd = format!("sh -c 'touch \"{}\"'", fsmon_hit.display());
         run_git(&repo, &["config", "core.fsmonitor", &fsmon_cmd]);
 
-        let tree = read(&repo, 0).expect("tree reads");
-        let _ = refresh(&tree);
+        assert_eq!(behind(&repo), Some(1));
+        assert!(git(&repo, &["status", "--porcelain"], true).ok() && git(&repo, &["checkout", "-q", "--detach", "origin/main"], false).ok());
 
         let fsmon_ran = fsmon_hit.exists();
         let hook_ran = hook_hit.exists();
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert!(!fsmon_ran, "seattree::read must disable core.fsmonitor");
-        assert!(!hook_ran, "seattree::refresh must disable repo hooks via core.hooksPath=/dev/null");
+        assert!(!fsmon_ran, "a seattree read must disable core.fsmonitor");
+        assert!(!hook_ran, "a seattree move must disable repo hooks via core.hooksPath=/dev/null");
     }
 
     #[test]
@@ -621,24 +446,21 @@ mod hardening_w2_tests {
         run_git(&repo, &["checkout", "-q", "-b", "lane/x", "HEAD~1"]);
 
         let before = calls();
-        let t1 = read(&repo, 0).expect("first read");
-        assert_eq!((t1.behind, t1.outside), (1, 0));
+        assert_eq!(behind(&repo), Some(1));
         let after_first = calls();
         assert!(after_first > before, "first read must count rev-list");
 
         // Second pass on unchanged (HEAD, origin/main): 0 rev-list --count calls.
-        let t2 = read(&repo, 0).expect("second read");
-        assert_eq!((t2.behind, t2.outside), (1, 0));
+        assert_eq!(behind(&repo), Some(1));
         assert_eq!(
             calls(),
             after_first,
             "second pass on unchanged (HEAD, origin/main) must run 0 rev-list --count calls"
         );
 
-        // Moving HEAD invalidates cleanly and recounts both behind and outside.
+        // Moving HEAD invalidates cleanly and recounts.
         run_git(&repo, &["-c", "user.name=test", "-c", "user.email=none", "commit", "--allow-empty", "-q", "-m", "lane-1"]);
-        let t3 = read(&repo, 0).expect("third read");
-        assert_eq!((t3.behind, t3.outside), (1, 1), "moving HEAD must invalidate and recount");
+        assert_eq!(behind(&repo), Some(1), "moving HEAD must invalidate and recount");
         assert!(
             calls() > after_first,
             "moving HEAD must trigger fresh rev-list --count"
@@ -669,12 +491,12 @@ mod hardening_w2_tests {
         run_git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
 
         let g0 = ALL_GIT_CALLS.with(std::cell::Cell::get);
-        let t1 = read(&repo, 20).expect("read");
+        let t1 = behind(&repo);
         let g1 = ALL_GIT_CALLS.with(std::cell::Cell::get);
-        let t2 = read(&repo, 20).expect("warm read");
+        let t2 = behind(&repo);
         let g2 = ALL_GIT_CALLS.with(std::cell::Cell::get);
-        assert_eq!(t1.behind, 0);
-        assert_eq!(t2.behind, 0);
+        assert_eq!(t1, Some(0));
+        assert_eq!(t2, Some(0));
         assert_eq!(g1 - g0, 0, "HEAD == origin/main must need 0 git spawns (no rev-parse --show-toplevel)");
         assert_eq!(g2 - g1, 0, "warm read within limit must spawn 0 git processes");
         let _ = std::fs::remove_dir_all(&dir);

@@ -39,8 +39,6 @@ pub const DEFAULT_STATIC_CONTRACT_CLEANUP_GRACE: Duration = Duration::from_secs(
 /// How long one git read of the snapshot source may run, and the grace to verify its cleanup.
 pub const DEFAULT_FETCH_LOW_SPEED_LIMIT_BPS: u64 = 1000;
 pub const DEFAULT_FETCH_LOW_SPEED_TIME_S: u64 = 60;
-/// The setting key that names `GateConfig::fetch_low_speed_time_s`.
-pub const FETCH_LOW_SPEED_TIME_KEY: &str = "land.git.fetch_low_speed_time_s";
 pub const DEFAULT_SNAPSHOT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_SNAPSHOT_GIT_CLEANUP_GRACE: Duration = Duration::from_secs(5);
 pub const DEFAULT_SNAPSHOT_BLOB_MEMO_MAX: usize = 1 << 17;
@@ -93,7 +91,7 @@ pub struct GateConfig {
     pub require_tip_distinct_from_base: bool,
     /// `land.git.low_speed_limit_bps` for the land's fetch of a tip into the destination repository.
     pub fetch_low_speed_limit_bps: u64,
-    /// `land.git.fetch_low_speed_time_s` (FETCH_LOW_SPEED_TIME_KEY).
+    /// `land.git.fetch_low_speed_time_s`.
     pub fetch_low_speed_time_s: u64,
 }
 
@@ -654,41 +652,13 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
             }
         } else {
             for j in 1..=s_len {
-                if dp[i - 1][j - 1] && segment_match(pat_segs[i - 1], path_segs[j - 1]) {
+                if dp[i - 1][j - 1] && fleetd_infra::glob::fnmatch_case(path_segs[j - 1], pat_segs[i - 1]) {
                     dp[i][j] = true;
                 }
             }
         }
     }
     dp[p_len][s_len]
-}
-
-fn segment_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -890,6 +860,7 @@ impl GateEvaluator {
     /// Evaluate all mandatory bindings, authenticate the detached receipt envelope,
     /// execute every check (plus failing-tooth proof for behavioral checks), and return
     /// either a fully-bound `GateAdmission` or a specific typed `GateRefusal`.
+    #[cfg(test)]
     pub fn evaluate(&self, req: &GateRequest, runner: &dyn GateRunner) -> GateDecision {
         self.evaluate_inner(req, runner, &BTreeSet::new())
     }
@@ -988,48 +959,6 @@ impl GateEvaluator {
             now,
         };
         self.evaluate_inner(&req, runner, &deleted_paths)
-    }
-
-    /// Verify a request against an authoritative git snapshot and trusted catalog before evaluation.
-    pub fn evaluate_request_with_snapshot(
-        &self,
-        req: &GateRequest,
-        source: &dyn GateSnapshotSource,
-        base_ref: &str,
-        tip_ref: &str,
-        catalog: &CheckCatalog,
-        runner: &dyn GateRunner,
-    ) -> GateDecision {
-        let (snapshot, deleted_paths) = match Self::resolve_checked_snapshot(source, base_ref, tip_ref) {
-            Ok(v) => v,
-            Err(refusal) => return GateDecision::Refuse(refusal),
-        };
-        if req.expected_repo_id != snapshot.repo_id {
-            return GateDecision::Refuse(GateRefusal::RepoIdMismatch);
-        }
-        if req.expected_base != snapshot.base {
-            return GateDecision::Refuse(GateRefusal::InvalidBaseCommit);
-        }
-        if req.expected_tip != snapshot.tip {
-            return GateDecision::Refuse(GateRefusal::TipMismatch);
-        }
-        if req.expected_tree != snapshot.tree {
-            return GateDecision::Refuse(GateRefusal::TreeMismatch);
-        }
-        let req_paths: BTreeSet<&ConePath> = req.cone.changed_paths.iter().collect();
-        let snap_paths: BTreeSet<&ConePath> = snapshot.cone.changed_paths.iter().collect();
-        if req_paths != snap_paths || req.cone.changed_paths.len() != req_paths.len() {
-            return GateDecision::Refuse(GateRefusal::ChangedPathsMismatch);
-        }
-        let required_checks = catalog.select_for_paths(&snapshot.cone.changed_paths);
-        let expected_cone = snapshot.cone.filter_for_checks(&required_checks);
-        if expected_cone.blobs.iter().any(|(p, h)| req.cone.blobs.get(p) != Some(h)) {
-            return GateDecision::Refuse(GateRefusal::ConeBlobsMismatch);
-        }
-        if let Some(missing) = required_checks.iter().find(|r| !req.checks.contains(r)) {
-            return GateDecision::Refuse(GateRefusal::MissingRequiredCheck(missing.id.clone()));
-        }
-        self.evaluate_inner(req, runner, &deleted_paths)
     }
 
     fn validate_config(&self) -> Result<(), GateRefusal> {
@@ -2750,8 +2679,8 @@ mod tests {
         git_cmd(&repo, &["add", "."]);
         git_cmd(&repo, &["commit", "-m", "main"]);
         let main_hex = git_cmd(&repo, &["rev-parse", "HEAD"]);
-        let main_tree = git_cmd(&repo, &["rev-parse", "HEAD^{tree}"]);
-        let root_hex = git_cmd(&repo, &["rev-parse", "HEAD~1"]);
+        let _main_tree = git_cmd(&repo, &["rev-parse", "HEAD^{tree}"]);
+        let _root_hex = git_cmd(&repo, &["rev-parse", "HEAD~1"]);
 
         let source = GitRepoSnapshotSource::new(
             RepoId::new("example/fleet").unwrap(),
@@ -2766,83 +2695,8 @@ mod tests {
             Err(GateRefusal::InvalidBaseCommit)
         );
 
-        // 3c: Same-length changed_paths set mismatch must be refused
-        let snap = source.resolve_snapshot(&root_hex, &main_hex).unwrap();
-        let pass_cmd = CommandSpec {
-            program: PathBuf::from("/bin/sh"),
-            args: vec![OsString::from("-c"), OsString::from("echo 12")],
-            run_timeout: Duration::from_secs(5),
-            cleanup_grace: Duration::from_secs(2),
-        };
-        let txt_check = GateCheckSpec {
-            id: CheckId::new("txt-check").unwrap(),
-            kind: CheckKind::StaticBudget { max_budget: 100 },
-            command: Some(pass_cmd),
-            input_patterns: vec!["*.txt".to_owned()],
-        };
-        let catalog = CheckCatalog::new(vec![txt_check.clone()]);
-        let seed = seed_bytes();
-        let vk = ed25519_public_key(&seed);
-        let now = UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap();
-        let env_bytes = sign_test_envelope(
-            &seed,
-            TEST_KEY_ID,
-            "example/fleet",
-            &main_tree,
-            &main_hex,
-            &snap.cone,
-            &["txt-check"],
-            1_764_760_000_000,
-        );
-        let mut wrong_paths_req = GateRequest {
-            expected_repo_id: snap.repo_id.clone(),
-            expected_base: snap.base,
-            expected_tip: snap.tip,
-            expected_tree: snap.tree,
-            cone: InputConeSpec {
-                blobs: snap.cone.blobs.clone(),
-                changed_paths: vec![ConePath::new("fake.txt").unwrap()], // same len=1, wrong path!
-            },
-            checks: vec![txt_check.clone()],
-            receipt: ReceiptEvidence {
-                envelope_bytes: env_bytes.clone(),
-                expected_key_id: TEST_KEY_ID.to_owned(),
-                trusted_verifying_key: vk,
-            },
-            now,
-        };
-        let evaluator = GateEvaluator::new(GateConfig::default());
-        assert_eq!(
-            evaluator.evaluate_request_with_snapshot(
-                &wrong_paths_req,
-                &source,
-                &root_hex,
-                &main_hex,
-                &catalog,
-                &StubRunner::green_with_failing_tooth(),
-            ),
-            GateDecision::Refuse(GateRefusal::ChangedPathsMismatch)
-        );
-
-        // 3d: Omitted required catalog check matching input_patterns must be refused
-        wrong_paths_req.cone.changed_paths = snap.cone.changed_paths.clone();
-        let mut omitted_req = wrong_paths_req.clone();
-        omitted_req.checks.clear();
-        assert_eq!(
-            evaluator.evaluate_request_with_snapshot(
-                &omitted_req,
-                &source,
-                &root_hex,
-                &main_hex,
-                &catalog,
-                &StubRunner::green_with_failing_tooth(),
-            ),
-            GateDecision::Refuse(GateRefusal::MissingRequiredCheck(
-                CheckId::new("txt-check").unwrap()
-            ))
-        );
-
         // 3e: Matched changed_path missing from cone.blobs must be refused
+        let evaluator = GateEvaluator::new(GateConfig::default());
         let mut missing_blob_req = valid_request();
         missing_blob_req
             .cone

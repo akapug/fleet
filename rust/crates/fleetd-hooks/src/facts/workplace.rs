@@ -1,0 +1,286 @@
+//! Both answer null wherever they cannot tell (no checkout, an unread register, a git that did not answer, a merge or a
+//! rebase under way): the rules behind them refuse only on a home that was read. Local refs only, never a fetch.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, OnceLock};
+
+use fleetd_seats::oldcopy;
+use fleetd_store::store_jit::FileSig;
+use serde_json::{json, Map, Value};
+
+use super::git::{branch_lease, cached_registry, file_sig, find_git_dir, git_common_dir, head_branch, run_git_bounded};
+use super::{catalog_default, read_json_opt, realpath, LiveFactContext, LiveReader};
+
+pub(crate) static READERS: &[(&str, LiveReader)] = &[("seat.home", read_seat_home), ("lane.behind", read_lane_behind), ("lane.lease_record", read_lane_lease_record), ("copy.old", read_old_copies)];
+
+/// The projects whose seat homes are no workplace, each named by its main checkout's folder, its registry key or its
+/// registry name; "*" is every project. Empty turns the whole rule off.
+const HOMES_KEY: &str = "shared_checkout.home_projects";
+/// How many trunk commits a lane may lack before its first edit is told to take main in, by project; 0 is off.
+const BEHIND_KEY: &str = "shared_checkout.lane_behind_max";
+const HOME_BRANCH_KEY: &str = "seats.home_branch_template";
+/// Seconds one local git read may take on the answer path.
+const GIT_S: f64 = 2.0;
+/// What a merge, rebase, pick or revert under way leaves in the worktree's git directory.
+const IN_FLIGHT: [&str; 5] = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"];
+/// The first word of the lock reason fab work claim leaves on a room.
+const LEASE_LOCK: &str = "lease:";
+
+fn setting(ctx: &LiveFactContext, key: &str) -> Option<Value> {
+    ctx.settings.get(key).or_else(|| catalog_default(key)).cloned()
+}
+
+/// The worktree a path stands in: its top, its own git directory, and the names its project goes by.
+struct Checkout {
+    top: String,
+    gitdir: PathBuf,
+    linked: bool,
+    names: Vec<String>,
+}
+
+impl Checkout {
+    fn at(ctx: &LiveFactContext, path: &str) -> Option<Checkout> {
+        let mut dir = PathBuf::from(path);
+        while !dir.is_dir() {
+            if !dir.pop() { return None; }
+        }
+        let real = realpath(dir.to_str()?).ok()?;
+        let top = Path::new(&real).ancestors().find(|d| fs::symlink_metadata(d.join(".git")).is_ok())?;
+        let gitdir = find_git_dir(top.to_str()?)?;
+        let common = git_common_dir(&gitdir);
+        let main = Path::new(&common).parent()?.to_str()?;
+        let mut names: Vec<String> = Path::new(main).file_name().and_then(|n| n.to_str()).map(str::to_owned).into_iter().collect();
+        let registry = cached_registry(ctx);
+        for (_, key) in registry.roots.iter().filter(|(root, _)| root == main) {
+            names.push(key.clone());
+            names.extend(registry.projects.get(key).and_then(|p| p.get("name")).and_then(Value::as_str).map(str::to_owned));
+        }
+        Some(Checkout { top: top.to_str()?.to_owned(), linked: gitdir != common, gitdir: PathBuf::from(gitdir), names })
+    }
+
+    fn in_flight(&self) -> bool {
+        IN_FLIGHT.iter().any(|name| fs::symlink_metadata(self.gitdir.join(name)).is_ok())
+    }
+
+    /// A room, by its lease lock. A lock that does not read counts as one: the guard cannot tell, so it stands aside.
+    fn leased(&self) -> bool {
+        match fleetd_infra::fs::read_regular(&self.gitdir.join("locked")) {
+            Ok(why) => why.starts_with(LEASE_LOCK.as_bytes()),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
+    fn head(&self) -> Option<String> {
+        head_branch(self.gitdir.to_str()?)
+    }
+
+    fn git(&self, args: &[&str]) -> Option<String> {
+        run_git_bounded(&self.top, args, GIT_S).filter(|(code, _)| *code == 0).map(|(_, out)| out.trim().to_owned())
+    }
+
+    /// The trunk's branch and commit as last fetched: the start every home and room shares, read and never fetched here.
+    fn trunk(&self) -> Option<fleetd_infra::trunk::Trunk> {
+        fleetd_infra::trunk::start_from(Path::new(&self.top), None).ok()?
+    }
+
+    /// The branch a checkout or switch of word would put here: a local branch, the one it stood on before for a dash,
+    /// or one git makes from a single remote's. None: a commit, a tag, a path, or nothing git knows.
+    fn branch_of(&self, word: &str, at: &str, verb: &str) -> Option<String> {
+        if word == "-" {
+            return self.git(&["rev-parse", "--symbolic-full-name", "@{-1}"])?.strip_prefix("refs/heads/").map(str::to_owned);
+        }
+        if word.is_empty() || word.starts_with('-') { return None; }
+        let local = format!("refs/heads/{word}");
+        if self.git(&["show-ref", "--verify", "--hash", &local]).is_some() {
+            return Some(word.to_owned());
+        }
+        if self.git(&["rev-parse", "--verify", "--quiet", &format!("{word}^{{commit}}")]).is_some()
+            || verb == "checkout" && fs::symlink_metadata(Path::new(at).join(word)).is_ok()
+        {
+            return None;
+        }
+        let remote = self.git(&["for-each-ref", "--format=%(refname)", &format!("refs/remotes/*/{word}")])?;
+        (remote.lines().count() == 1).then(|| word.to_owned())
+    }
+}
+
+/// One seat record as last read: its file's stat, and the home it names.
+type Home = (FileSig, Option<String>);
+
+/// The seat whose record names top as its folder. Each record is parsed again only when its file moved.
+fn seat_at(ctx: &LiveFactContext, top: &str) -> Option<String> {
+    static HELD: OnceLock<Mutex<(PathBuf, BTreeMap<String, Home>)>> = OnceLock::new();
+    let dir = ctx.front_state_root().join("seats");
+    let mut guard = HELD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0 != dir {
+        *guard = (dir.clone(), BTreeMap::new());
+    }
+    let racy = ctx.now_epoch - fleetd_store::store_jit::racy_s(&ctx.global_dir);
+    let mut seen = BTreeMap::new();
+    for entry in fs::read_dir(&dir).ok()?.flatten() {
+        let path = entry.path();
+        let Some(seat) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")).map(str::to_owned) else { continue };
+        let Some(sig) = file_sig(path.clone()) else { continue };
+        let home = match guard.1.remove(&seat) {
+            Some((old, home)) if old == sig && sig.changed_s() < racy => home,
+            _ => read_json_opt(&path).ok().flatten()
+                .filter(|record| record.get("retired").is_none_or(|r| r.is_null() || *r == Value::Bool(false)))
+                .and_then(|record| record.get("worktree").and_then(Value::as_str).filter(|w| w.starts_with('/')).map(str::to_owned))
+                .and_then(|home| realpath(&home).ok()),
+        };
+        seen.insert(seat, (sig, home));
+    }
+    guard.1 = seen;
+    guard.1.iter().find(|(_, (_, home))| home.as_deref() == Some(top)).map(|(seat, _)| seat.clone())
+}
+
+/// seat.home {path, act, word, verb} or {act: edit, paths}: the registered home path stands in and whose it is, when the act is one its
+/// setting speaks of; null for every other call.
+/// - attach: git checkout or switch of word would put a branch here that is neither the trunk's nor the home's own;
+///   create: word is the branch it would make. lane names the branch.
+/// - edit: paths are the files a call writes; answered for the first one a home's git tracks, which path then names.
+/// - door: word is the trunk as last fetched, and the home stands off its trunk branch. A registered home of any project
+///   while the setting names one (empty is the rollback: the shared-checkout guard is then as it was), since this
+///   act only opens what the shared-checkout guard would refuse.
+fn read_seat_home(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let ask = args.as_object().ok_or("seat.home wants {path, act, word, verb} or {act, paths}")?;
+    let word = |key: &str| ask.get(key).and_then(Value::as_str).unwrap_or("");
+    let answer = if word("act") == "edit" {
+        let paths = ask.get("paths").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+        edited_home(ctx, paths)
+    } else {
+        home_of(ctx, word("path"), word("act"), word("word"), word("verb"))
+    };
+    Ok(answer.unwrap_or(Value::Null))
+}
+
+fn projects(ctx: &LiveFactContext) -> Vec<String> {
+    let named = setting(ctx, HOMES_KEY).unwrap_or_default();
+    named.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned).collect()
+}
+
+/// The checkout `path` stands in and its seat, when it is a registered home that nothing holds mid-merge. `any`: in
+/// every project, not only the ones the setting names.
+fn registered(ctx: &LiveFactContext, path: &str, projects: &[String], any: bool) -> Option<(Checkout, String)> {
+    if projects.is_empty() || !path.starts_with('/') { return None; }
+    let here = Checkout::at(ctx, path)?;
+    let on = any || projects.iter().any(|p| p == "*" || here.names.contains(p));
+    if !on || here.leased() || here.in_flight() { return None; }
+    let seat = seat_at(ctx, &here.top)?;
+    Some((here, seat))
+}
+
+/// How many written paths one call asks git about: a recursive copy names every leaf.
+const EDITS_MAX: usize = 2000;
+
+fn edited_home<'a>(ctx: &LiveFactContext, paths: impl Iterator<Item = &'a str>) -> Option<Value> {
+    let projects = projects(ctx);
+    let mut homes: BTreeMap<PathBuf, Option<usize>> = BTreeMap::new();
+    let mut found: Vec<(Checkout, String, Vec<&str>)> = Vec::new();
+    for path in paths.take(EDITS_MAX) {
+        let folder = Path::new(path).parent()?.to_path_buf();
+        let at = *homes.entry(folder).or_insert_with_key(|folder| {
+            let (here, seat) = registered(ctx, folder.to_str()?, &projects, false)?;
+            Some(found.iter().position(|(held, _, _)| held.top == here.top).unwrap_or_else(|| {
+                found.push((here, seat, Vec::new()));
+                found.len() - 1
+            }))
+        });
+        if let Some(at) = at { found[at].2.push(path); }
+    }
+    found.into_iter().find_map(|(here, seat, paths)| {
+        let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--full-name", "--"];
+        args.extend(&paths);
+        let tracked = here.git(&args)?;
+        let first = tracked.split('\0').find(|name| !name.is_empty())?;
+        Some(json!({ "home": here.top, "seat": seat, "lane": null, "path": format!("{}/{first}", here.top) }))
+    })
+}
+
+fn home_of(ctx: &LiveFactContext, path: &str, act: &str, word: &str, verb: &str) -> Option<Value> {
+    let (here, seat) = registered(ctx, path, &projects(ctx), act == "door")?;
+    let mut lane = Value::Null;
+    match act {
+        "attach" | "create" => {
+            let branch = if act == "create" { word.to_owned() } else { here.branch_of(word, path, verb)? };
+            let own = setting(ctx, HOME_BRANCH_KEY).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+                .replace("{seat}", &seat).replace("{repo}", here.names.first()?);
+            if branch.is_empty() || branch == own || here.trunk().is_some_and(|t| t.branch() == branch) { return None; }
+            lane = json!(branch);
+        }
+        "door" => {
+            let trunk = here.trunk()?;
+            if word != trunk.short() || here.head().as_deref() == Some(trunk.branch()) { return None; }
+        }
+        _ => return None,
+    }
+    Some(json!({ "home": here.top, "seat": seat, "lane": lane, "path": null }))
+}
+
+/// lane.behind path: a lane's linked worktree that lacks more trunk commits than its project allows, by the trunk as
+/// last fetched; null within the limit, off a lane, mid-merge, or while the lane waits at the land door.
+fn read_lane_behind(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    Ok(behind_of(ctx, args.as_str().ok_or("lane.behind wants a path")?).unwrap_or(Value::Null))
+}
+
+/// lane.lease_record path: the holder and the end `fab work claim` last wrote for the lane checked out there. The lease
+/// book drops a grant that has ended; this record stays. It proves no lease: a refusal's words read it, no verdict does.
+fn read_lane_lease_record(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    Ok(lease_record_of(ctx, args.as_str().ok_or("lane.lease_record wants a path")?).unwrap_or(Value::Null))
+}
+
+/// copy.old paths: each old copy one of `paths` stands in, once, by its real folder ([`oldcopy::Known`]). `today` is the
+/// checkout this release serves. Stats and one small read, no git: file reads wait on this. The folders found in no
+/// marked tree are remembered, up to CLEAN_MAX of them, while the markers stay the same.
+fn read_old_copies(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    const CLEAN_MAX: usize = 4096;
+    static CLEAN: LazyLock<Mutex<(Option<Value>, HashSet<PathBuf>)>> = LazyLock::new(Mutex::default);
+    let paths = args.get("paths").and_then(Value::as_array).ok_or("copy.old wants {paths}")?;
+    let get = |key: &str| setting(ctx, key);
+    let known = oldcopy::Known::read(&get);
+    let mut held = CLEAN.lock().unwrap_or_else(|e| e.into_inner());
+    let markers = get("legacy_fence.tree_markers");
+    if held.0 != markers || held.1.len() > CLEAN_MAX { *held = (markers, HashSet::new()); }
+    let mut found: Vec<oldcopy::OldCopy> = Vec::new();
+    for path in paths.iter().filter_map(Value::as_str) {
+        let Some(copy) = realpath(path).ok().and_then(|real| known.at(Path::new(&real), &mut held.1)) else { continue };
+        if !found.iter().any(|f| f.root == copy.root) { found.push(copy); }
+    }
+    drop(held);
+    let today = if found.is_empty() { None } else { oldcopy::measured_repo(&get, super::state_claim::running_release_root().as_deref()) };
+    let copies: Vec<Value> = found.iter().map(|c| json!({ "root": c.root.to_str(), "legacy": c.legacy, "date": c.date })).collect();
+    Ok(json!({ "copies": copies, "today": today }))
+}
+
+fn lease_record_of(ctx: &LiveFactContext, path: &str) -> Option<Value> {
+    let here = Checkout::at(ctx, path).filter(|c| path.starts_with('/') && c.linked)?;
+    let (branch, common) = (here.head()?, git_common_dir(here.gitdir.to_str()?));
+    let (holder, ends) = branch_lease(&common, &branch)?;
+    let ends_at = ends.as_deref().and_then(fleetd_infra::time::UtcTimestamp::parse_iso_utc).map(fleetd_infra::time::UtcTimestamp::as_unix_f64);
+    let repo = Path::new(&common).parent()?.to_str()?;
+    Some(json!({ "lane": branch.strip_prefix("lane/")?, "repo": repo, "holder": holder, "ends": ends_at.and(ends), "ends_at": ends_at }))
+}
+
+fn limit_for(limits: &Map<String, Value>, names: &[String]) -> u64 {
+    names.iter().find_map(|n| limits.get(n)).or_else(|| limits.get("*")).and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn behind_of(ctx: &LiveFactContext, path: &str) -> Option<Value> {
+    let limits = setting(ctx, BEHIND_KEY)?;
+    let limits = limits.as_object()?;
+    if !path.starts_with('/') || limits.values().all(|v| v.as_u64().unwrap_or(0) == 0) { return None; }
+    let here = Checkout::at(ctx, path).filter(|c| c.linked)?;
+    let limit = limit_for(limits, &here.names);
+    if limit == 0 || here.in_flight() { return None; }
+    let (lane, trunk) = (here.head()?, here.trunk()?);
+    if lane == trunk.branch() { return None; }
+    let tip = &trunk.sha;
+    let head = fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(Path::new(&here.top), &format!("refs/heads/{lane}"))?;
+    let behind = fleetd_infra::revlist_cache::count_one_way(Path::new(&here.top), &head, tip, || {
+        here.git(&["rev-list", "--count", &format!("{head}..{tip}")]).and_then(|n| n.parse::<u64>().ok()).ok_or_else(|| "git rev-list did not answer".to_owned())
+    }).ok()?;
+    if behind <= limit { return None; }
+    Some(json!({ "top": here.top, "lane": lane, "base": trunk.short(), "behind": behind, "limit": limit }))
+}

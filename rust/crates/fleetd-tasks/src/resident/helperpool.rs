@@ -3,7 +3,7 @@ use super::{secs, values, Tell};
 use crate::Keep;
 use fleetd_bones::clock::{hold, Body, Ctx, Input, JsonlCursor, Mount, Outcome};
 use fleetd_bones::kernel::{Answer, Breach, Obligation};
-use fleetd_bones::lane_passes::fnmatch_case;
+use fleetd_infra::glob::fnmatch_case;
 use fleetd_bones::{Bones, Opener};
 use fleetd_infra::tail::{stat_key, StatKey};
 use serde_json::{json, Map, Value};
@@ -51,6 +51,7 @@ struct Knobs {
     settle_s: f64,
     result_chars: usize,
     act_chars: usize,
+    work_default: String,
 }
 
 fn pairs(words: &[String]) -> BTreeMap<String, String> {
@@ -80,6 +81,7 @@ impl Knobs {
             settle_s: count(v, "helperpool.result_settle_s", 15, 0, 3600)? as f64,
             result_chars: count(v, "helperpool.result_chars", 6000, 200, 200_000)? as usize,
             act_chars: count(v, "helperpool.act_chars", 1500, 80, 20_000)? as usize,
+            work_default: text(v, "tasks.work_default", "work")?,
         })
     }
 
@@ -87,7 +89,7 @@ impl Knobs {
         let mut out: BTreeSet<String> = self.opt_in.iter().cloned().collect();
         for (seat, rec) in records {
             let fam = super::text(&Value::Object(rec.clone()), "family").unwrap_or("").to_owned();
-            if !fam.is_empty() && self.families.iter().any(|p| fnmatch_case(p, &fam)) {
+            if !fam.is_empty() && self.families.iter().any(|p| fnmatch_case(&fam, p)) {
                 out.insert(seat.clone());
             }
         }
@@ -225,8 +227,8 @@ impl State {
         let (claims, free): (Vec<&Pooled>, Vec<&Pooled>) = open.iter().partition(|r| r.claimed.is_some());
         let helpers: Vec<(String, &str)> = k.panes.keys().map(|s| (s.clone(), "pane")).chain(keyed.iter().map(|s| (s.clone(), "dm"))).collect();
         let title = |r: &Pooled| {
-            let intent = match r.str("intent") {
-                Some("work") => "[work] ",
+            let intent = match r.str("intent").and_then(fleetd_infra::intent::read) {
+                Some("probe") => "[probe] ",
                 Some("scale") => "[scale] ",
                 _ => "",
             };
@@ -263,18 +265,14 @@ fn squeeze(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn brief(row: &Pooled, seat: &str, lead: &str, path: &Path, chars: usize) -> String {
+fn brief(row: &Pooled, seat: &str, lead: &str, path: &Path, chars: usize, work_default: &str) -> String {
     let mut act = squeeze(row.str("next").unwrap_or(""));
     if act.chars().count() > chars {
         act = act.chars().take(chars.saturating_sub(1)).collect::<String>() + "…";
     }
     let needs = row.needs().into_iter().collect::<Vec<_>>().join(",");
     let id = row.str("id").unwrap_or("");
-    let intent = match row.str("intent") {
-        Some("work") => "[work] ",
-        Some("scale") => "[scale] ",
-        _ => "",
-    };
+    let intent = fleetd_infra::intent::prefix_map(&row.raw, work_default);
     format!("[ACT] @{seat} helper pool: {intent}{id} is yours now (size {}, needs {}): {}. Do: {act}. When done, write your whole result \
         (verdict lines, evidence) to {} in ONE write; the pool closes {id} and hands it to {lead}, or close it yourself: fab task \
         close {id} <one line>. The next row comes by itself; no need to ask.", row.size().map_or("None".into(), |s| s.to_string()),
@@ -521,7 +519,7 @@ impl Part {
         }
         let lead = row.str("owner").unwrap_or("the lead");
         let path = self.io.result_dir(k).join(result_name(id));
-        match (self.io.tell)(seat, &brief(row, seat, lead, &path, k.act_chars), &format!("helper-pool/claim/{id}@{seat}")) {
+        match (self.io.tell)(seat, &brief(row, seat, lead, &path, k.act_chars, &k.work_default), &format!("helper-pool/claim/{id}@{seat}")) {
             Ok(()) => (Some(true), format!("{id} claimed for {seat} via dm")),
             Err(why) => {
                 let _ = (self.io.mark)(id, seat, false, &format!("undelivered to {seat}: {why}"));

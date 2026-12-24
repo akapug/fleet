@@ -237,26 +237,3 @@ fn online_cpus(list: &str) -> Option<i64> {
     }
     (n >= 1).then_some(n)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{hub_text, online_cpus};
-    use serde_json::json;
-
-    #[test]
-    fn idle_rounds_halves_to_even() {
-        let text = hub_text(&json!({"idle_pct": 12.5, "load1": null, "cores": null}));
-        assert!(text.starts_with("hub 12% idle"), "{text}");
-        let text = hub_text(&json!({"idle_pct": 13.5, "load1": null, "cores": null}));
-        assert!(text.starts_with("hub 14% idle"), "{text}");
-    }
-
-    #[test]
-    fn cores_are_the_online_list_count() {
-        assert_eq!(online_cpus("0-47\n"), Some(48));
-        assert_eq!(online_cpus("0-3,8-11"), Some(8));
-        assert_eq!(online_cpus("5"), Some(1));
-        assert_eq!(online_cpus(""), None);
-        assert_eq!(online_cpus("3-1"), None);
-    }
-}

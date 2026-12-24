@@ -1,12 +1,40 @@
 use super::*;
 
 pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
-    const USAGE: &str = "usage: fleet seat fold <seat> [--dry-run] [--switch] [--json]   |   fleet seat fold <seat> --from-session [<id>] [--dry-run] [--json]   |   fleet seat fold status <seat|job> [--json]   |   fleet seat fold undo <seat> [--json]";
-    let (rest, from) = crate::foldcarry::take_flag(rest);
+    // The usage line names each keep flag beside the bounds its value is held to, read from the catalog under the name
+    // of the setting that flag overrides: a caller refused for a value outside them is told what the right range is.
+    let usage = || -> String {
+        // Every keep flag is named, beside the bounds its value is held to: the accepted shape is the same whether the
+        // caller named a flag or not, so a refusal never shows a usage that does not offer what it refuses.
+        let bounds = crate::foldcarry::keep_bounds_lines();
+        let mut shape = String::from("[--dry-run] [--switch]");
+        for flag in &crate::foldcarry::keep_flag_words() {
+            let found = bounds.iter().find(|line| line.starts_with(&format!("{flag} ")));
+            let line: String = match found {
+                // Each one's line already names its flag and its range: "--keep-recent-s takes 0 to 86400 (…'s bounds)".
+                Some(line) => format!("[{line}]"),
+                None => format!("{flag} N"),
+            };
+            shape.push(' ');
+            shape.push_str(&line);
+        }
+        format!(
+            "usage: fleet seat fold <seat> {shape} [--json]   |   fleet seat fold <seat> --from-session [<id>] [--dry-run] \
+             [--json]   |   fleet seat fold status <seat|job> [--json]   |   fleet seat fold undo <seat> [--json]"
+        )
+    };
+    let (rest, keep) = match crate::foldcarry::take_keep_flags(rest) {
+        Ok(taken) => taken,
+        Err(why) => return CliAnswer::refuse(2, format!("fleet seat fold: {why}; {}", usage())),
+    };
+    let (rest, from) = crate::foldcarry::take_flag(&rest);
     let Scan::Words(words, flags) = parse(&rest, &["--dry-run", "--json", "--switch"]) else {
         // A flag this verb does not take (an unbuilt mode, a typo) is named back, so the caller sees the accepted form.
-        return CliAnswer::refuse(2, format!("fleet seat fold: that flag is not taken; {USAGE}"));
+        return CliAnswer::refuse(2, format!("fleet seat fold: that flag is not taken; {}", usage()));
     };
+    if !keep.is_empty() && (from.is_some() || words.first().map(String::as_str) == Some("status")) {
+        return CliAnswer::refuse(2, format!("fleet seat fold: a keep flag shapes a fold, and neither --from-session nor status makes one; {}", usage()));
+    }
     let as_json = flags.contains("--json");
     if words.first().map(String::as_str) == Some("status") {
         return match words.get(1).filter(|_| words.len() == 2) {
@@ -18,10 +46,10 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
                     None => job,
                 }
             }
-            None => CliAnswer::refuse(2, USAGE.into()),
+            None => CliAnswer::refuse(2, usage()),
         };
     }
-    let Some(seat) = words.first().filter(|_| words.len() == 1) else { return CliAnswer::refuse(2, USAGE.into()); };
+    let Some(seat) = words.first().filter(|_| words.len() == 1) else { return CliAnswer::refuse(2, usage()); };
     let dry = flags.contains("--dry-run");
     let switch = flags.contains("--switch");
     if !dry || switch {
@@ -31,7 +59,7 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     }
     if let Some(named) = from {
         if switch {
-            return CliAnswer::refuse(2, format!("fleet seat fold: --from-session carries into the conversation it runs now, which --switch would leave; {USAGE}"));
+            return CliAnswer::refuse(2, format!("fleet seat fold: --from-session carries into the conversation it runs now, which --switch would leave; {}", usage()));
         }
         return seat_carry(duty, seat, named, dry, as_json);
     }
@@ -61,6 +89,10 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     let placement = if dry {
         None
     } else {
+        // A fold reads its source by its plain name; one a cold-file cleaner packed is put back first.
+        if let Err(why) = fleetd_infra::transcript::restore(home, session) {
+            return CliAnswer::refuse(1, format!("fleet seat fold: the packed transcript of session {session} could not be put back ({why}); nothing was placed"));
+        }
         match placement_target(&record, home, session) {
             Ok(bound) => Some(bound),
             Err(why) => return CliAnswer::refuse(1, format!("fleet seat fold: {why}; nothing was placed")),
@@ -69,6 +101,9 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     let path = match &placement {
         Some((target, _)) => PathBuf::from(&target.source),
         None => match crate::facts::newest_transcript(home, session) {
+            Some(path) if fleetd_infra::transcript::is_packed(&path) => {
+                return CliAnswer::refuse(1, format!("fleet seat fold: session {session}'s transcript is packed ({}); a fold puts the plain file back first, and a dry run writes nothing", path.display()));
+            }
             Some(path) => path,
             None => return CliAnswer::refuse(1, format!("fleet seat fold: no transcript for session {session} under {home}")),
         },
@@ -100,11 +135,12 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     let rows_block = duty
         .open_rows
         .get()
-        .map(|f| {
-            let rows = f(seat);
-            crate::openrows::p0_p1_block_within(&rows, seat, crate::openrows::DEFAULT_CARRY_MAX_BYTES)
-        })
+        .and_then(|f| f(seat).ok())
+        .map(|rows| crate::openrows::p0_p1_block_within(&rows, seat, crate::openrows::DEFAULT_CARRY_MAX_BYTES))
         .unwrap_or_default();
+    // What the seat measured as its best rides every fold (crate::best), as it rides every compaction.
+    let best = crate::best::carried(&duty.global_dir, &duty.state_root, seat, settings_map.get(crate::best::SETTING));
+    let rows_block = [best, rows_block].into_iter().filter(|b| !b.is_empty()).collect::<Vec<_>>().join("\n\n");
     let carried = match (carried, rows_block.is_empty()) {
         (Some(seed), false) => Some(format!("{seed}\n\n{rows_block}")),
         (None, false) => Some(rows_block),
@@ -141,6 +177,14 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         (Ok(t), Ok(c)) => (t, c),
         (Err(why), _) | (_, Err(why)) => return CliAnswer::refuse(1, why),
     };
+    let (keep_recent_s, keep_recent_tokens, collapse_after_s) =
+        keep.iter().fold((keep_recent_s, keep_recent_tokens, collapse_after_s), |(s, t, c), (flag, n)| {
+            let n = *n;
+            // Each flag's own name, from the one place that names it beside the setting it overrides: a knob is the
+            // knob its flag names, never a knob chosen by the order the flags happen to sit in.
+            let named = |i: usize| flag.as_str() == crate::foldcarry::KEEP_FLAGS[i].flag;
+            if named(0) { (n, t, c) } else if named(1) { (s, n, c) } else if named(2) { (s, t, n) } else { (s, t, c) }
+        });
     let beacon_patterns = match crate::host::Settings::words(&settings, crate::fold::BEACON_PATTERNS_SETTING) {
         Ok(words) => words,
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {err}")),
@@ -176,6 +220,12 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
                              "lean_options": lean_options,
                              "expert_pack_max_bytes": expert_pack_max_bytes,
                          }, "carried": carried});
+    let owner_record = fleetd_infra::ownerwords::record_path(
+        &duty.global_dir,
+        settings_map.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str),
+        None,
+    );
+    job["withdrawn"] = json!({"global": duty.global_dir.to_string_lossy(), "owner_record": owner_record.to_string_lossy()});
     let work_dir = duty.faces_state_dir().join("folds").join(placement.as_ref().map_or(session, |(target, _)| target.session.as_str()))
         .join(format!("{}-{}", iso_utc(now as f64).replace(['-', ':'], ""), new_id.replace('-', "")));
     job["work_dir"] = json!(work_dir.to_string_lossy());
@@ -370,7 +420,7 @@ pub(super) fn switch_resume(duty: &SeatsDuty, by: &str, seat: &str, old: &str, n
              run and report here. Re-arm your waiter, then continue."
         );
         for (i, line) in [format!("/resume {new}"), first].into_iter().enumerate() {
-            match type_line(duty, host.as_ref(), seat, &line, TYPE_BUDGET_S, &mut clock) {
+            match type_line(duty, host.as_ref(), seat, &line, false, None, TYPE_BUDGET_S, &mut clock) {
                 TypeAs::Sent(_) => resumed |= i == 0,
                 other => return Err(other),
             }
@@ -419,6 +469,7 @@ pub(super) fn switch_resume(duty: &SeatsDuty, by: &str, seat: &str, old: &str, n
 /// Give the placed fold `new` the seat's name: the two rows Claude Code writes for `/rename`, at the end of a transcript no
 /// process has opened yet. A `/rename` typed after the `/resume` cannot do it: mid-turn the resume waits and the rename runs
 /// at once, on the conversation being left (measured on 2.1.348).
+// writes: <the agent's claude home>/projects/*.jsonl; asked fleet seat fold
 fn title_fold(duty: &SeatsDuty, seat: &str, new: &str) -> Result<(), String> {
     use std::io::Write as _;
     let record = duty.register().get_map(seat).map_err(|e| format!("the register did not read: {e}"))?.ok_or("no seat record")?;
@@ -463,6 +514,10 @@ fn fold_placed(global: &Path, seat: &str, target: &crate::foldresume::Target, st
     let vn = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
     let h = &report["history"];
     let window = crate::foldnotice::window_from_report(report).map(|w| format!("  {}", crate::foldnotice::window_line(&w)));
+    let withdrawn = report.pointer("/withdrawn/count").and_then(Value::as_i64).unwrap_or(0);
+    let withdrawn_line = (withdrawn > 0).then(|| {
+        format!("  withdrawn: {withdrawn} statement(s) the withdrawal ledger names stand as [WITHDRAWN] tombstones; the source keeps the originals")
+    });
     CliAnswer::out(0, [
         format!("fleet seat fold: PLACED from {}", s("source")),
         format!("  new session: {}", s("new_session")),
@@ -474,7 +529,7 @@ fn fold_placed(global: &Path, seat: &str, target: &crate::foldresume::Target, st
         format!("  placed: {}", s("placed")),
         format!("  switch: fleet seat relaunch <seat> --session {} --why \"fold\"", s("new_session")),
         format!("  rollback: {}", s("rollback")),
-    ].into_iter().chain(window).collect())
+    ].into_iter().chain(window).chain(withdrawn_line).collect())
 }
 
 fn fold_report(seat: &str, new_id: &str, made_at: &str, carried: Option<&str>, answer: &Value, as_json: bool) -> CliAnswer {
@@ -491,10 +546,12 @@ fn fold_report(seat: &str, new_id: &str, made_at: &str, carried: Option<&str>, a
     let notice = written.last().and_then(|r| r["message"]["content"].as_str()).unwrap_or_default();
     let out = answer.pointer("/report/out").and_then(Value::as_str);
     let window = answer.get("report").and_then(crate::foldnotice::window_from_report);
+    let withdrawn = answer.pointer("/report/withdrawn/count").and_then(Value::as_i64).unwrap_or(0);
     if as_json {
         let mut doc = json!({
             "seat": seat, "new_session": new_id, "out": out, "made_at": made_at, "placed": false,
             "records": written.len(), "carried": carried, "notice": notice,
+            "withdrawn": {"count": withdrawn, "ids": answer.pointer("/report/withdrawn/ids").cloned().unwrap_or(json!([]))},
         });
         if let Some(w) = &window {
             doc["source_tail_bytes"] = json!(w.tail_bytes);
@@ -508,6 +565,9 @@ fn fold_report(seat: &str, new_id: &str, made_at: &str, carried: Option<&str>, a
         format!("  {} records, the notice carries the seat's seed", written.len()),
     ];
     lines.extend(window.map(|w| format!("  {}", crate::foldnotice::window_line(&w))));
+    if withdrawn > 0 {
+        lines.push(format!("  withdrawn: {withdrawn} statement(s) the withdrawal ledger names stand as [WITHDRAWN] tombstones; the source keeps the originals"));
+    }
     lines.extend(out.map(|out| format!("  fold file: {out}")));
     CliAnswer::out(0, lines)
 }
@@ -553,6 +613,17 @@ fn fold_undo(duty: &SeatsDuty, call: &Call<'_>, seat: &str, hosts: HostOf<'_>) -
     }
     let racy = verbs.settings.number("fleetd.stat_racy_s").map_err(|e| format!("fleetd.stat_racy_s did not read ({e})"))?;
     let stamp = fr::transcript_stamp(&target.source, Some((racy * 1e9) as i64)).map_err(|e| words(&e))?;
+    // The fold's original may have been packed while idle; put the plain file back before way_back checks it.
+    if let Ok(tr) = fr::read_transition(&duty.global_dir, seat, &target.session) {
+        let same_home = tr.row.get("config_home").and_then(Value::as_str) == Some(target.home.as_str());
+        let same_project = tr.row.get("project").and_then(Value::as_str) == Some(target.project.as_str());
+        if same_home && same_project {
+            if let Some(prev) = tr.row.get("previous").and_then(Value::as_str).filter(|s| fleetd_infra::transcript::session_id(s)) {
+                fleetd_infra::transcript::restore(&target.home, prev)
+                    .map_err(|why| format!("the packed original transcript of session {prev} could not be put back ({why})"))?;
+            }
+        }
+    }
     let back = fr::way_back(&duty.global_dir, seat, &target).map_err(|e| words(&e))?;
     let destination = fr::project_transcript(&target.project, &target.home, &back).map_err(|e| words(&e))?;
     let dest_stamp = fr::transcript_stamp(&destination, None).map_err(|e| words(&e))?;
@@ -613,7 +684,7 @@ impl crate::host::Holds for FoldHolds<'_> {
     fn hold_episode(&self, seat: &str) -> Result<(Option<String>, Option<String>), crate::host::HostError> {
         // The one hold read the typers share (freeze through pane_freeze_hold, desired-down, rest, an open wall park).
         let register = self.0.register();
-        DutyHolds { duty: self.0, register: &register, waking: None }.hold_episode(seat)
+        DutyHolds { duty: self.0, register: &register, waking: None, asking: None }.hold_episode(seat)
     }
 }
 
@@ -678,54 +749,27 @@ pub(super) fn seat_autocompact(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     crate::autocompact::gauge(&ask, &verbs, &names, &census)
 }
 
+impl SeatsDuty {
+    /// Whether `seat` still answers, from its transcript tail: the dead-lead probe's two transcript arms.
+    pub fn answering(&self, seat: &str, census: &crate::census::Census) -> crate::autocompact::Answering {
+        let verbs = FoldVerbs::gauge(self, census.clone());
+        match crate::host::Settings::number(&verbs.settings, "seats.transcript_tail_bytes") {
+            Ok(tail) if tail > 0.0 => crate::autocompact::answering(&verbs, census, seat, tail as u64),
+            _ => crate::autocompact::Answering { unread: Some("seats.transcript_tail_bytes is no byte count".to_owned()), ..Default::default() },
+        }
+    }
+}
+
 /// `%Y-%m-%dT%H:%M:%SZ` in UTC, the clock a fold notice prints.
 /// The float is truncated toward zero here (`as i64`), not floored as gmtime does; only a pre-1970 instant tells them apart.
 fn iso_utc(secs: f64) -> String {
     fleetd_infra::time::epoch_ts(secs as i64)
 }
 
-fn seat_claude_roots(global: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(global.join("seats")) else { return Vec::new(); };
-    let mut out = BTreeSet::new();
-    for entry in entries.flatten() {
-        let fam = entry.path();
-        let mut found = vec![fam.join("claude").join("projects")];
-        if let Ok(instances) = std::fs::read_dir(fam.join("instances")) {
-            for inst in instances.flatten() {
-                found.push(inst.path().join("claude").join("projects"));
-            }
-        }
-        for path in found {
-            if path.is_dir() {
-                if let Ok(real) = std::fs::canonicalize(&path) {
-                    out.insert(real.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-    out.into_iter().collect()
-}
-
 fn run_cv_show(global: &Path, cv_exe: &str, tmpdir: Option<&str>, timeout: std::time::Duration, argv: &[&str]) -> Result<Vec<u8>, String> {
     let mut cmd = std::process::Command::new(cv_exe);
     cmd.args(argv);
-    let mut roots: Vec<String> = std::env::var("CLUSTERVISION_CLAUDE_ROOTS")
-        .unwrap_or_default()
-        .split(':')
-        .filter(|part| !part.is_empty())
-        .map(str::to_owned)
-        .collect();
-    for seat_root in seat_claude_roots(global) {
-        if !roots.contains(&seat_root) {
-            roots.push(seat_root);
-        }
-    }
-    if !roots.is_empty() {
-        cmd.env("CLUSTERVISION_CLAUDE_ROOTS", roots.join(":"));
-    }
-    if let Some(dir) = tmpdir.map(str::trim).filter(|s| !s.is_empty() && Path::new(s).is_dir()) {
-        cmd.env("TMPDIR", dir);
-    }
+    crate::sessions_catalog::apply_cv_env(&mut cmd, global, tmpdir.map_or("", str::trim));
     let got = fleetd_infra::child::capped(&mut cmd, None, timeout, crate::sessions::CV_MAX_OUTPUT_BYTES).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             crate::sessions::CV_CLAUSE.to_owned()

@@ -18,6 +18,10 @@ const WaitMuxFeature = "job-wait-mux/1"
 
 const WaitMuxFollowFeature = "job-wait-mux-follow/1"
 
+// WaitMuxHeldFeature is the hello capability of a fabd that holds a stream's waits side by side and cancels them one by
+// one; without it a second wait on a stream lies unread until the first is answered.
+const WaitMuxHeldFeature = "job-wait-mux-held/1"
+
 const waitMuxOp = "job.wait.mux"
 
 // A post-hello wire refusal is an answer, not connection admission. In
@@ -88,12 +92,13 @@ func FollowScope(b *Binding, project string) (*Binding, func()) {
 }
 
 type waitMuxBinding struct {
-	binding Binding // authentication, host policy, and project snapshotted at opt-in
-	ctx     context.Context
-	cancel  context.CancelFunc
-	opening chan struct{}  // serializes connection negotiation, never a legacy or mux wait
-	need    string         // a hello capability the stream needs besides WaitMuxFeature; "" for none
-	stream  *waitMuxStream // guarded by opening
+	binding   Binding // authentication, host policy, and project snapshotted at opt-in
+	ctx       context.Context
+	cancel    context.CancelFunc
+	opening   chan struct{}  // serializes connection negotiation, never a legacy or mux wait
+	need      string         // a hello capability the stream needs besides WaitMuxFeature; "" for none
+	isCarrier bool           // this is the carrier's own stream: it asks fabd, never a carrier
+	stream    *waitMuxStream // guarded by opening
 }
 
 func waitMuxClosed() *Refused {
@@ -125,8 +130,8 @@ func (m *waitMuxBinding) follow(ctx context.Context, request Request, lead bool)
 	stop := context.AfterFunc(m.ctx, cancel)
 	defer stop()
 	defer cancel()
-	reply, err := followAnswered(ctx, &m.binding, lead, request, func(ctx context.Context) (map[string]any, error) {
-		return m.once(ctx, request)
+	reply, err := followAnswered(ctx, &m.binding, lead, request, func(ctx context.Context, reached func()) (map[string]any, error) {
+		return m.once(ctx, request, reached)
 	})
 	if m.ctx.Err() != nil && errors.Is(err, context.Canceled) {
 		return nil, waitMuxClosed()
@@ -134,88 +139,100 @@ func (m *waitMuxBinding) follow(ctx context.Context, request Request, lead bool)
 	return reply, err
 }
 
-func (m *waitMuxBinding) once(ctx context.Context, request Request) (map[string]any, error) {
-	s, legacy, err := m.acquire(ctx)
+func (m *waitMuxBinding) once(ctx context.Context, request Request, reached func()) (map[string]any, error) {
+	s, legacy, host, err := m.acquire(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if legacy != nil || s.host != "" { // a carrier that answers says nothing yet of its fabd
+		reached()
 	}
 	if legacy != nil {
 		// Use the very channel whose successful hello lacked the capability.
 		// A second dial might reach a different peer; never infer its capabilities.
 		defer legacy.close()
 		reply, err := legacy.exchange(ctx, &m.binding, request, nil, sinkTo{}, callTimeout)
-		m.forgetOnLoss(err)
+		m.forgetOnLoss(host, err)
 		return reply, err
 	}
 	return s.wait(ctx, request)
 }
 
-func (m *waitMuxBinding) forgetOnLoss(err error) {
+func (m *waitMuxBinding) forgetOnLoss(host string, err error) {
 	var un *Unreachable
-	if len(m.binding.Gateway.Hosts) > 1 && errors.As(err, &un) {
+	if host != "" && len(m.binding.Gateway.Hosts) > 1 && errors.As(err, &un) && heldHost(m.binding.Gateway) == host {
 		forgetHost(m.binding.Gateway)
 	}
 }
 
 type waitNegotiation struct {
 	conn    *callConn
+	host    string
 	maxJobs int64 // zero only when a successful hello did not advertise mux
 }
 
-func (m *waitMuxBinding) acquire(ctx context.Context) (*waitMuxStream, *callConn, error) {
+func (m *waitMuxBinding) acquire(ctx context.Context) (*waitMuxStream, *callConn, string, error) {
 	select {
 	case m.opening <- struct{}{}:
 		defer func() { <-m.opening }()
 	case <-ctx.Done():
-		return nil, nil, ctx.Err()
+		return nil, nil, "", ctx.Err()
 	}
 	if m.ctx.Err() != nil {
-		return nil, nil, waitMuxClosed()
+		return nil, nil, "", waitMuxClosed()
 	}
 	if m.stream != nil {
 		select {
 		case <-m.stream.done:
 			m.stream = nil
 		default:
-			return m.stream, nil, nil
+			return m.stream, nil, m.stream.host, nil
 		}
 	}
-	negotiated, err := throughDrain(ctx, m.binding.Gateway, waitMuxOp, func() (*waitNegotiation, error) {
-		return routeCall(&m.binding, waitMuxOp, func(one *Binding) (*waitNegotiation, error) {
-			return negotiateWait(ctx, one, m.need)
+	negotiated := m.carried(ctx)
+	if negotiated == nil {
+		var err error
+		negotiated, err = throughDrain(ctx, m.binding.Gateway, waitMuxOp, func() (*waitNegotiation, error) {
+			return routeCall(&m.binding, waitMuxOp, func(one *Binding) (*waitNegotiation, error) {
+				return negotiateWait(ctx, one, m.need, callTimeout)
+			})
 		})
-	})
-	if err != nil {
-		return nil, nil, err
+		if err != nil {
+			return nil, nil, "", err
+		}
 	}
 	if negotiated.maxJobs == 0 {
-		return nil, negotiated.conn, nil
+		return nil, negotiated.conn, negotiated.host, nil
 	}
 	// The winning caller's context owned the opening handshake only. From
 	// here on, closing its own wait must not close any other member's read.
 	c := negotiated.conn
 	if !c.stop() {
 		c.close()
-		return nil, nil, ctx.Err()
+		return nil, nil, "", ctx.Err()
 	}
 	c.stop = nil
 	if err := c.raw.SetDeadline(time.Time{}); err != nil {
 		c.close()
-		return nil, nil, unreachable(waitMuxOp, err)
+		return nil, nil, "", unreachable(waitMuxOp, err)
 	}
 	s := &waitMuxStream{
-		conn: c, scope: m, maxJobs: negotiated.maxJobs, done: make(chan struct{}),
+		conn: c, host: negotiated.host, scope: m, maxJobs: negotiated.maxJobs, done: make(chan struct{}),
 		pending: make(map[int64]waitMember), jobs: make(map[string]bool),
 	}
 	m.stream = s
 	go s.readReplies()
-	return s, nil, nil
+	return s, nil, s.host, nil
 }
 
-func negotiateWait(ctx context.Context, b *Binding, need string) (*waitNegotiation, error) {
-	c, err := openCall(ctx, b, waitMuxOp, callTimeout)
+func negotiateWait(ctx context.Context, b *Binding, need string, timeout time.Duration) (*waitNegotiation, error) {
+	c, err := openCall(ctx, b, waitMuxOp, timeout)
 	if err != nil {
 		return nil, err
+	}
+	host := "" // a carrier's stream names no address to forget
+	if b.Gateway != nil {
+		host = b.Gateway.Host
 	}
 	take := false
 	defer func() {
@@ -240,9 +257,9 @@ func negotiateWait(ctx context.Context, b *Binding, need string) (*waitNegotiati
 	}
 	if !named || !needed {
 		take = true
-		return &waitNegotiation{conn: c}, nil
+		return &waitNegotiation{conn: c, host: host}, nil
 	}
-	reply, err := c.exchange(ctx, b, Request{Op: waitMuxOp, Fields: map[string]any{"project": b.Project}}, nil, sinkTo{}, callTimeout)
+	reply, err := c.exchange(ctx, b, Request{Op: waitMuxOp, Fields: map[string]any{"project": b.Project}}, nil, sinkTo{}, timeout)
 	var refused *Refused
 	var unchanged *Unchanged
 	switch {
@@ -258,7 +275,7 @@ func negotiateWait(ctx context.Context, b *Binding, need string) (*waitNegotiati
 		return nil, waitMuxProtocol("opener did not return a positive max_jobs")
 	}
 	take = true
-	return &waitNegotiation{conn: c, maxJobs: maxJobs}, nil
+	return &waitNegotiation{conn: c, host: host, maxJobs: maxJobs}, nil
 }
 
 func positiveWireInt(v any) (int64, bool) {
@@ -272,6 +289,7 @@ func positiveWireInt(v any) (int64, bool) {
 
 type waitMuxStream struct {
 	conn    *callConn
+	host    string
 	scope   *waitMuxBinding
 	maxJobs int64
 	done    chan struct{} // closed only after the failed or closed channel is reaped
@@ -394,7 +412,7 @@ func (s *waitMuxStream) writeFrame(frame any) {
 
 func (s *waitMuxStream) readReplies() {
 	err := s.receive()
-	s.scope.forgetOnLoss(err)
+	s.scope.forgetOnLoss(s.host, err)
 	s.mu.Lock()
 	s.err = err
 	s.pending, s.jobs = nil, nil

@@ -618,6 +618,7 @@ pub fn cores_state_path(state_root: &Path) -> PathBuf {
 }
 
 /// Update `<state_root>/vitals-cores.json` under `LockGuard` on `<path>.lock`.
+// writes: fleet's own
 pub fn apply_cores(
     fab_nodes: &[Map<String, Value>],
     by_host: &mut BTreeMap<String, Map<String, Value>>,
@@ -1440,7 +1441,8 @@ fn age_hm(left_s: i64) -> String {
 
 /// the source implementation `load_card_bookings`: the fab booking on each host whose purpose declares cards
 /// (`fab book HOST ... --purpose "cards=mi25 ..."`), read once per run from `fab book list`. A failed read gives
-/// none, never a guess. Returns {host: {id, holder, state, left_s, left, started, yielded, purpose, cards}}.
+/// none, never a guess. Returns {host: {id, holder, state, left_s, left, started, yielded, purpose, cards}}, the host's first
+/// card booking, with each further one in its `also` list (one node may have a booking for each of its cards).
 pub fn load_card_bookings(fab_cli: &str, cwd: Option<&Path>) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     let Some(fab) = which_bin(fab_cli) else { return out };
@@ -1504,28 +1506,24 @@ pub fn load_card_bookings(fab_cli: &str, cwd: Option<&Path>) -> BTreeMap<String,
         if host.is_empty() || cards.is_empty() {
             continue;
         }
-        out.insert(
-            host.to_string(),
-            json!({
-                "id": id, "holder": holder, "state": state, "left_s": left_s,
-                "left": left_s.map(age_hm), "started": started, "yielded": yielded,
-                "purpose": purpose, "cards": cards,
-            }),
-        );
+        let booking = json!({
+            "id": id, "holder": holder, "state": state, "left_s": left_s,
+            "left": left_s.map(age_hm), "started": started, "yielded": yielded,
+            "purpose": purpose, "cards": cards,
+        });
+        match out.get_mut(host) {
+            None => { out.insert(host.to_string(), booking); }
+            Some(first) => match first.get_mut("also").and_then(Value::as_array_mut) {
+                Some(also) => also.push(booking),
+                None => first["also"] = json!([booking]),
+            },
+        }
     }
     out
 }
 
 /// One bounded child's stdout, None when it could not answer (vitals_probe.py `child`).
-fn probe_child(argv: &[&str], timeout_s: i64) -> Option<String> {
-    let mut cmd = Command::new(argv[0]);
-    cmd.args(&argv[1..]);
-    let got = fleetd_infra::child::bounded(&mut cmd, None, Duration::from_secs(timeout_s.max(1) as u64)).ok()?;
-    got.ok().then(|| got.out_text())
-}
-
-/// [`probe_child`] over an owned argv (the smi argv, whose binary a seam may name).
-fn probe_child_refs(argv: &[String], timeout_s: i64) -> Option<String> {
+fn probe_child(argv: &[impl AsRef<std::ffi::OsStr>], timeout_s: i64) -> Option<String> {
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     let got = fleetd_infra::child::bounded(&mut cmd, None, Duration::from_secs(timeout_s.max(1) as u64)).ok()?;
@@ -1659,7 +1657,7 @@ pub fn probe_local_box(settings: &VitalsSettings) -> Map<String, Value> {
         meminfo: read_bounded(Path::new("/proc/meminfo"), PROBE_READ_BYTES),
         loadavg: read_bounded(Path::new("/proc/loadavg"), 256),
         cpus_online: read_bounded(Path::new("/sys/devices/system/cpu/online"), 4096),
-        smi: probe_child_refs(&smi_argv(), settings.probe_timeout_s).unwrap_or_default(),
+        smi: probe_child(&smi_argv(), settings.probe_timeout_s).unwrap_or_default(),
         amdgpu: String::new(),
         claim: if settings.claim_file.is_empty() {
             String::new()
@@ -2079,6 +2077,7 @@ where
 }
 
 /// Publish the vitals document: returns `(state, detail)` where `state` is `"off"`, `"yielded"`, or `"published"`.
+// writes: fleet's own
 pub fn publish_with<P>(
     settings: &VitalsSettings,
     state_root: &Path,
@@ -2140,6 +2139,7 @@ pub fn render_timer_units(interval_s: i64, cwd: &Path, slice_name: &str) -> (Str
 }
 
 /// Install systemd timer units; injectable `systemctl_runner` for testability.
+// writes: ~/.config/systemd/user; asked fleet vitals collect --install-timer
 pub fn install_timer_with<R>(
     settings: &VitalsSettings,
     cwd: &Path,

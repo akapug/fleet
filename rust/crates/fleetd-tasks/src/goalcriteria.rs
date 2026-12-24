@@ -252,6 +252,7 @@ fn open_cards(root: &Path, st: &Settings) -> Result<Cards, String> {
     cards.max_options = st.max_options;
     cards.citations = st.citations;
     cards.citation_due_h = st.citation_due_h;
+    cards.set_command_words(st.refuse_pasted_command, &st.needs_command_words);
     cards
         .book
         .read()
@@ -463,19 +464,9 @@ fn entry(r: &Record, row: &Row, cards: &Cards) -> Value {
     })
 }
 
-fn propose_card(
-    t: &Tasks,
-    r: &mut Record,
-    cards: &mut Cards,
-    row: &Row,
-    by: &str,
-    knobs: &Knobs,
-    revise: bool,
-) -> Result<(Row, bool), String> {
-    let goal = row
-        .get("goal")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "row carries no criteria goal".to_owned())?;
+/// The words and options of the card that asks the owner to approve `goal`, or why there can be none. A verb that writes the
+/// goal first asks this first, so a refused card never leaves a goal behind that waits on it.
+fn card_text(cards: &Cards, title: &str, goal: &Map<String, Value>, knobs: &Knobs) -> Result<(String, Vec<Value>), String> {
     let words = goal.get("words").and_then(Value::as_str).unwrap_or("");
     let crit_lines: Vec<String> = goal
         .get("criteria")
@@ -498,11 +489,31 @@ fn propose_card(
         "label": "Yes, done means these",
         "consequence": "Every criterion and child must pass, then report to the owner."
     })];
+    match cards.pasted_command(title, &context, &options) {
+        Some(why) => Err(why),
+        None => Ok((context, options)),
+    }
+}
+
+fn propose_card(
+    t: &Tasks,
+    r: &mut Record,
+    cards: &mut Cards,
+    row: &Row,
+    by: &str,
+    knobs: &Knobs,
+    revise: bool,
+) -> Result<(Row, bool), String> {
+    let goal = row
+        .get("goal")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "row carries no criteria goal".to_owned())?;
     let rid = s(row, "id").to_owned();
     let version = goal.get("criteria_version").and_then(Value::as_u64).unwrap_or(1);
     let refs = vec![rid.clone(), format!("goal-criteria:v{version}")];
     let title = s(row, "title").to_owned();
     let owner = s(row, "owner").to_owned();
+    let (context, options) = card_text(cards, &title, goal, knobs)?;
 
     let carries = |cand: &Row| {
         cand.get("title").and_then(Value::as_str) == Some(title.as_str())
@@ -592,12 +603,8 @@ fn propose_card(
     Ok((written, true))
 }
 
-fn locate_chat_row(t: &Tasks, ref_id: &str, verb: &str) -> Result<(Row, String), String> {
-    let chat_dir = t
-        .custody_domain()
-        .map(|d| d.chat_dir)
-        .unwrap_or_else(|| t.root().join("chat"));
-    let store = fleetd_chat::store::ChatStore::new(&chat_dir, t.root());
+pub(crate) fn locate_chat_row(t: &Tasks, ref_id: &str, verb: &str) -> Result<(Row, String), String> {
+    let store = t.chat_store();
     let located = fleetd_chat::locate::locate_rows(&store, &[ref_id.to_owned()], verb);
     let (rid, room) = located
         .into_iter()
@@ -691,6 +698,21 @@ fn verify_owner_word(t: &Tasks, cards: &Cards, row: &Row, ref_id: &str, knobs: &
     Ok(json!({"ref": ref_id, "ts": at}))
 }
 
+/// The state this write moved the row through, when it moved one: the row it left, the row it landed as, and the
+/// reason. `None` when the state stands, so a revise that only records evidence tells nobody. `prev_state` is read
+/// before the append because the append moves the row it was read from.
+fn moved(prev_state: &str, saved: &Row, reason: &str) -> Option<crate::goals::StateChange> {
+    let to = s(saved, "state").to_owned();
+    (!prev_state.is_empty() && prev_state != to).then(|| (saved.clone(), prev_state.to_owned(), to, reason.to_owned()))
+}
+
+/// Hand the write's state move to [`run`], which tells. `prev_state` is read before the append moves the row.
+fn record(prev_state: &str, saved: &Row, reason: &str, state_change: &mut Option<crate::goals::StateChange>) {
+    if let Some(change) = moved(prev_state, saved, reason) {
+        *state_change = Some(change);
+    }
+}
+
 fn stop_text(e: Stop) -> String {
     match e {
         Stop::No(why) | Stop::Same(why) => why,
@@ -725,19 +747,20 @@ pub(crate) fn run(
     seat: Option<&str>,
     roster: &dyn Roster,
     body: Option<&str>,
-) -> Say {
+) -> (Say, Option<crate::goals::StateChange>) {
     let mut say = Say::default();
     let Some(by) = seat.filter(|s| !s.is_empty()) else {
-        return say.fail(2, "fab goal: author UNKNOWN; no seat key proved");
+        return (say.fail(2, "fab goal: author UNKNOWN; no seat key proved"), None);
     };
     let parsed = match parse(args) {
         Ok(p) => p,
-        Err(why) => return say.fail(2, &format!("fab goal: {why}")),
+        Err(why) => return (say.fail(2, &format!("fab goal: {why}")), None),
     };
-    let res = execute(t, &parsed, by, roster, body, &mut say);
+    let mut state_change = None;
+    let res = execute(t, &parsed, by, roster, body, &mut say, &mut state_change);
     match res {
-        Ok(()) => say,
-        Err(why) => say.fail(2, &format!("fab goal: {why}")),
+        Ok(()) => (say, state_change),
+        Err(why) => (say.fail(2, &format!("fab goal: {why}")), None),
     }
 }
 
@@ -748,6 +771,7 @@ fn execute(
     roster: &dyn Roster,
     body: Option<&str>,
     say: &mut Say,
+    state_change: &mut Option<crate::goals::StateChange>,
 ) -> Result<(), String> {
     if p.sub == "reconcile" {
         if !p.words.is_empty() {
@@ -944,6 +968,8 @@ fn execute(
                     "report": Value::Null,
                     "superseded": Value::Null,
                 });
+                let carded = old.as_ref().map_or(title.as_str(), |row| s(row, "title"));
+                card_text(&cards, carded, goal_obj.as_object().expect("made as one"), &knobs)?;
                 let written = if let Some(existing) = old {
                     let mut new = existing.clone();
                     new.insert("criteria_goal".into(), Value::Bool(true));
@@ -1084,6 +1110,7 @@ fn execute(
                         new_goal.insert("next_key".into(), Value::from(next_key));
                         new_goal.insert("criteria_version".into(), Value::from(cur_ver + 1));
                         new_goal.insert("card_rev".into(), Value::Null);
+                        card_text(&cards, s(&row, "title"), &new_goal, &knobs)?;
                         new.insert("goal".into(), Value::Object(new_goal));
                         let saved = append(r, new, "revise", by, Value::from("revise criteria"), Some(row), false)
                             .map_err(stop_text)?;
@@ -1168,8 +1195,10 @@ fn execute(
                         }
                         new_goal.insert("criteria".into(), Value::Array(crits));
                         new.insert("goal".into(), Value::Object(new_goal));
+                        let prev_state = s(&row, "state").to_owned();
                         let saved = append(r, new, "revise", by, Value::from(format!("measure {key}")), Some(row), false)
                             .map_err(stop_text)?;
+                        record(&prev_state, &saved, &format!("measure {key}"), state_change);
                         say.out(&format!("{} measure recorded", s(&saved, "id")));
                         Ok(())
                     }
@@ -1197,8 +1226,11 @@ fn execute(
                         new.insert("goal".into(), Value::Object(new_goal));
                         new.insert("state".into(), Value::from("abandoned"));
                         new.insert("closed".into(), json!({"why": format!("superseded ({owner_ref})"), "by": by, "at": now(), "rank": "told"}));
-                        let saved = append(r, new, "abandoned", by, Value::from(format!("superseded ({owner_ref})")), Some(row), false)
+                        let reason = format!("superseded ({owner_ref})");
+                        let prev_state = s(&row, "state").to_owned();
+                        let saved = append(r, new, "abandoned", by, Value::from(reason.clone()), Some(row), false)
                             .map_err(stop_text)?;
+                        record(&prev_state, &saved, &reason, state_change);
                         say.out(&format!("{} supersede recorded", s(&saved, "id")));
                         Ok(())
                     }
@@ -1250,8 +1282,11 @@ fn execute(
                         new.insert("goal".into(), Value::Object(new_goal));
                         new.insert("state".into(), Value::from("done"));
                         new.insert("closed".into(), json!({"why": format!("reported {post_id}"), "by": by, "at": now(), "rank": "told"}));
-                        let saved = append(r, new, "done", by, Value::from(format!("reported {post_id}")), Some(row), false)
+                        let reason = format!("reported {post_id}");
+                        let prev_state = s(&row, "state").to_owned();
+                        let saved = append(r, new, "done", by, Value::from(reason.clone()), Some(row), false)
                             .map_err(stop_text)?;
+                        record(&prev_state, &saved, &reason, state_change);
                         say.out(&format!("{} report recorded", s(&saved, "id")));
                         Ok(())
                     }

@@ -156,7 +156,11 @@ fn refresh_expert(duty: &SeatsDuty, sid: Option<&str>, project: &str, path: &Pat
     if std::fs::create_dir_all(&dir).is_err() { return Some(format!("fleet handoff: expert registry refresh failed: {} could not be made", dir.display())); }
     let wait = super::read_settings_map(&duty.global_dir).ok().and_then(|s| s.get("handoff.experts_lock_wait_s").and_then(Value::as_f64)).filter(|w| w.is_finite()).unwrap_or(2.0).clamp(0.0, 86_400.0 * 365.0);
     let deadline = std::time::Instant::now().checked_add(fleetd_infra::time::safe_duration_secs(wait)).unwrap_or_else(std::time::Instant::now);
-    let Ok(_lock) = fleetd_infra::fs::LockGuard::exclusive_until(&dir.join("session-experts.json.lock"), deadline, std::time::Duration::from_millis(50)) else { return Some("fleet handoff: experts registry busy; not refreshed".into()); };
+    let lock = dir.join("session-experts.json.lock");
+    let _lock = match fleetd_infra::fs::LockGuard::exclusive_until(&lock, deadline, std::time::Duration::from_millis(50)) {
+        Ok(held) => held,
+        Err(e) => return Some(format!("fleet handoff: {}; not refreshed", fleetd_infra::fs::lock_refusal(&lock, &e, "experts registry busy"))),
+    };
     let (sid, where_) = (sid.filter(|s| !s.is_empty())?, dir.join("session-experts.json"));
     let failed = |why: String| Some(format!("fleet handoff: expert registry refresh failed: {why}"));
     let mut table: Map<String, Value> = match fleetd_infra::fs::read_regular(&where_) {
@@ -386,7 +390,7 @@ fn compaction_floor(start: Option<f64>, transcript: &str, now: f64, event_fresh_
     floor
 }
 
-fn safe_session_key(session: &str) -> String {
+pub(crate) fn safe_session_key(session: &str) -> String {
     session.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(80).collect()
 }
 

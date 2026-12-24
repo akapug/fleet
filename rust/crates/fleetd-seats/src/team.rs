@@ -450,6 +450,46 @@ pub fn diff(before: &[Value], after: &[Value]) -> Vec<String> {
 
 pub const SET_USAGE: &str = "usage: fleet team set PROJECT --expect V [--add SEAT:ROLE:FAMILY]... [--remove SEAT]... [--role SEAT:ROLE]... [--no-lead] --reason TEXT [--apply]\n  --expect is the version you read (fleet team PROJECT; 0 when none is authored). Leaving off --apply is a preview that writes nothing.\n  Only the project's lead, the owner's door, or a seat holding seats.manage may change a team.";
 
+/// `fleet team`'s usage: the read, and where the write is.
+pub const USAGE: &str = "usage: fleet team PROJECT [--json]\n  Who is on the project's team, in which role, the version, who set it and why, and the line that puts a seat on it. Reads only; fleet projects list names the projects.\n  fleet team set --help changes a team.";
+
+fn show(global: &Path, args: &[String], now: f64) -> Result<Vec<String>, (i32, String)> {
+    let json = args.iter().any(|a| a == "--json");
+    let words: Vec<&String> = args.iter().filter(|a| *a != "--json").collect();
+    let [key] = words.as_slice() else { return Err((2, format!("fleet team: name one project\n{USAGE}"))) };
+    if key.starts_with('-') {
+        return Err((2, format!("fleet team: unknown flag {key}\n{USAGE}")));
+    }
+    let unknown = |why: String| (1, format!("fleet team {key}: UNKNOWN: {why}"));
+    if !registered(global).map_err(unknown)?.contains_key(key.as_str()) {
+        return Err((1, format!("fleet team {key}: no such project. Next: fleet projects list")));
+    }
+    let team = home_policy(global).and_then(|policy| team_of(global, key, &policy)).map_err(unknown)?;
+    let said = |k: &str| team.as_ref().and_then(|t| t.said.get(k)).cloned().unwrap_or(Value::Null);
+    let (v, members) = team.as_ref().map_or((0, Vec::new()), |t| (t.v, t.members.clone()));
+    if json {
+        return Ok(vec![serde_json::json!({"project": key, "v": v, "members": members, "by": said("by"), "ts": said("ts"), "reason": said("reason")}).to_string()]);
+    }
+    let mut lines = match &team {
+        None => vec![format!("{key}: no team is set (version 0)")],
+        Some(_) => {
+            let ago = said("ts").as_f64().map(|ts| ((now - ts).max(0.0) / 60.0) as u64).map_or_else(|| "at an unknown time".to_owned(), |m| match m {
+                0..=119 => format!("{m} min ago"),
+                120..=2879 => format!("{} hours ago", m / 60),
+                _ => format!("{} days ago", m / 1440),
+            });
+            vec![format!("{key}: version {v}, set by {} {ago}", said("by").as_str().unwrap_or("an unknown seat"))]
+        }
+    };
+    lines.extend(members.iter().map(|m| format!("  {:<9} {} ({})", m["role"].as_str().unwrap_or("?"), m["seat"].as_str().unwrap_or("?"), m["family"].as_str().unwrap_or("?"))));
+    if let Some(why) = said("reason").as_str().filter(|r| !r.is_empty()) {
+        lines.push(format!("  why: {why}"));
+    }
+    lines.push(format!("Put a seat on it: fleet team set {key} --expect {v} --add SEAT:builder:FAMILY --reason TEXT --apply"));
+    lines.push(format!("Who may: its lead, a seat holding {TEAM_GRANT}, or the owner on the Projects page"));
+    Ok(lines)
+}
+
 pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The capability that writes any project's team from a seat (the registry grant): the integrator's `seats.manage`.
@@ -459,11 +499,13 @@ pub fn serve(global: &Path, words: &[String], caller: Option<&Value>, lock_wait:
     let answer = |rc: i32, lines: Vec<String>, notes: Vec<String>| serde_json::json!({"lines": lines, "notes": notes, "rc": rc});
     let refuse = |rc: i32, note: String| answer(rc, Vec::new(), vec![note]);
     let args = words.get(1..).unwrap_or_default();
+    let set = args.first().map(String::as_str) == Some("set");
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
-        return answer(0, SET_USAGE.lines().map(str::to_owned).collect(), Vec::new());
+        return answer(0, if set { SET_USAGE } else { USAGE }.lines().map(str::to_owned).collect(), Vec::new());
     }
-    if args.first().map(String::as_str) != Some("set") {
-        return refuse(2, format!("fleet team: fleetd serves fleet team set (read a team with fleet team PROJECT)\n{SET_USAGE}"));
+    if !set {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        return show(global, args, now).map_or_else(|(rc, why)| refuse(rc, why), |lines| answer(0, lines, Vec::new()));
     }
     let (mut pos, mut add, mut remove, mut roles) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut expect, mut reason, mut no_lead, mut apply) = (None, None, false, false);

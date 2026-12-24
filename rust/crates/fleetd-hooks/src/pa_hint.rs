@@ -10,11 +10,20 @@
 //! grep: a seat `pa_hint.grep_hint_seats` names has its admitted grep answered, in the same PreToolUse answer, with the
 //! one pa call for that pattern ([`PaHints::grep_hint`]: `def NAME`, `refs NAME` or `grep 'PATTERN'`, its words read
 //! by the rewrite's own walk), at most once per `pa_hint.grep_hint_every_s` per seat ([`GrepHintClock`]). A refused
-//! call never carries it, and a failed test run carries its debugger line instead ([`test_failure`]).
+//! call never carries it, and a failed test run carries the failure itself instead ([`test_failure`]).
 
 use serde_json::{Map, Value};
 
+mod red;
 pub(crate) mod test_failure;
+mod unfilter;
+mod heard;
+mod whose_red;
+
+/// Process-wide heap census readings for `pa_hint` caches.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    vec![heard::census()]
+}
 
 /// `judge.pa_equivalents` default: none — a team ships its own `SHAPE=TEXT` rows (an overlay's
 /// `judge.pa_equivalents` carries the texts that name its assistant tool's calls).
@@ -596,7 +605,7 @@ mod tests {
     /// The shipped catalog and this module's defaults are one text: a reader without the setting reads what it ships.
     #[test]
     fn the_shipped_settings_hold_these_defaults() {
-        let shipped: Value = serde_json::from_str(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")).unwrap();
+        let shipped: Value = serde_json::from_str(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))).unwrap();
         let default = |key: &str| shipped["keys"][key]["default"].clone();
         assert_eq!(default("judge.pa_equivalents"), json!(default_equivalents()));
         assert_eq!(default("judge.pa_equivalent_rules"), json!(DEFAULT_RULES));

@@ -159,7 +159,24 @@ pub fn seat_rows(
         .and_then(Value::as_str)
         .unwrap_or("");
     if is_agy(path) {
-        return agy(path, now, k);
+        let (mut rows, why) = agy(path, now, k);
+        if why.is_some() {
+            return (rows, why);
+        }
+        // The verdicts the board, the spawn door and lane-fill count by: a helper waiting on its own task still runs.
+        let verdicts = match running(session, now) {
+            Ok(verdicts) => verdicts,
+            Err(why) => return (Vec::new(), Some(why)),
+        };
+        for row in &mut rows {
+            let Some(verdict) = row["id"].as_str().and_then(|id| verdicts.get(id).copied()) else { continue };
+            let (state, state_why) = agy_state(verdict);
+            row["running"] = json!(verdict);
+            row["ended_at"] = if verdict == Some(false) { row["mtime"].clone() } else { Value::Null };
+            row["state"] = json!(state);
+            row["state_why"] = json!(state_why);
+        }
+        return (rows, None);
     }
     let Some(sess) = session_dir(session) else {
         return (
@@ -279,13 +296,12 @@ fn session_dir(payload: &Value) -> Option<PathBuf> {
     path.strip_suffix(".jsonl").map(PathBuf::from)
 }
 
-/// Normalize an agy conversation transcript path into its canonical on-disk spelling
-/// (`.../<id>/.system_generated/logs/transcript.jsonl`), or return `None` when `path` does not name
-/// an agy conversation transcript.
-///
-/// agy 1.5.30 hook payloads report `transcriptPath` as `<brain>/<id>/.system_generated/logs/<id>.jsonl`,
-/// while agy writes only `<brain>/<id>/.system_generated/logs/transcript.jsonl`. Lexical `.` and `..`
-/// components are resolved first so traversal cannot smuggle `..` as `<id>` or shift parent depth.
+/// The transcript agy writes of the conversation `path` belongs to
+/// (`<brain>/<id>/.system_generated/logs/transcript.jsonl`), or None when `path` is no file of an agy
+/// conversation's logs. Any `.jsonl` under that `logs` folder names it: agy's hook has named it `<id>.jsonl`
+/// (1.5.30, never written), `transcript_full.jsonl` (1.6.2) and rotated `chunks/` files, and each name this did not
+/// know read as a Claude session with no helpers. Lexical `.` and `..` are resolved first, so traversal cannot
+/// smuggle `..` as `<id>` or shift the parent.
 pub fn agy_transcript_of(path: &str) -> Option<String> {
     if path.is_empty() || path.ends_with('/') {
         return None;
@@ -305,24 +321,20 @@ pub fn agy_transcript_of(path: &str) -> Option<String> {
             other => parts.push(other),
         }
     }
-    let n = parts.len();
-    if n < 4 || parts[n - 3..n - 1] != [".system_generated", "logs"] {
+    let named = |word: &str| !matches!(word, "" | "." | "..") && !word.contains(['\\', '\0']);
+    let at = parts.windows(2).rposition(|w| w == [".system_generated", "logs"])?;
+    let id = at.checked_sub(1).map(|i| parts[i])?;
+    let file = parts[at + 2..].last()?.strip_suffix(".jsonl")?;
+    if !named(id) || !named(file) {
         return None;
     }
-    let id = parts[n - 4];
-    if id.is_empty() || id == "." || id == ".." || id.contains(['\\', '\0']) {
-        return None;
-    }
-    let file = parts[n - 1];
-    if file != "transcript.jsonl" && file.strip_suffix(".jsonl") != Some(id) {
-        return None;
-    }
-    parts[n - 1] = "transcript.jsonl";
+    parts.truncate(at + 2);
+    parts.push("transcript.jsonl");
     let joined = parts.join("/");
     Some(if is_abs { format!("/{joined}") } else { joined })
 }
 
-/// Rewrite agy 1.5.30's hook transcript spelling (`.../<id>/.system_generated/logs/<id>.jsonl`) to
+/// Rewrite any other spelling of an agy conversation's transcript to
 /// the written file (`.../<id>/.system_generated/logs/transcript.jsonl`); leave `transcript.jsonl`
 /// and non-agy paths unchanged.
 pub fn normalize_agy_transcript_path(path: &str) -> std::borrow::Cow<'_, str> {
@@ -415,6 +427,15 @@ fn agy_is_running(child_path: &Path, k: &Knobs) -> Option<bool> {
     Some(!done)
 }
 
+/// A lane row's state and its reason for an agy helper's running verdict.
+fn agy_state(running: Option<bool>) -> (&'static str, Option<&'static str>) {
+    match running {
+        Some(true) => (WORKING, None),
+        Some(false) => (ENDED, None),
+        None => (UNKNOWN, Some(TAIL_UNREAD)),
+    }
+}
+
 fn agy(path: &str, now: f64, k: &Knobs) -> (Vec<Value>, Option<String>) {
     let normalized = agy_transcript_of(path);
     let path = normalized.as_deref().unwrap_or(path);
@@ -460,11 +481,7 @@ fn agy(path: &str, now: f64, k: &Knobs) -> (Vec<Value>, Option<String>) {
         };
         let spawned_at = st.ctime() as f64 + st.ctime_nsec() as f64 / 1e9;
         let age_s = (now - mtime).max(0.0) as i64;
-        let (state, state_why) = match running {
-            Some(true) => (WORKING, None),
-            Some(false) => (ENDED, None),
-            None => (UNKNOWN, Some(TAIL_UNREAD)),
-        };
+        let (state, state_why) = agy_state(running);
         out.push(json!({
             "id": id,
             "agent": id,
@@ -484,23 +501,70 @@ fn agy(path: &str, now: f64, k: &Knobs) -> (Vec<Value>, Option<String>) {
     (out, None)
 }
 
-fn scan_agy_ids(bytes: &[u8], ids: &mut Vec<String>) {
-    for line in String::from_utf8_lossy(bytes).lines() {
-        if !line.contains("Created the following subagent:") {
-            continue;
-        }
-        let Ok(rec) = fleetd_infra::json::decode::<Value>(line.as_bytes()) else {
-            continue;
-        };
-        let Some(content) = rec.get("content").and_then(Value::as_str) else {
-            continue;
-        };
-        for cid in conversation_ids(content) {
-            if !ids.contains(&cid) {
-                ids.push(cid);
-            }
+/// The text of an agy record that IS a spawn, or None for one that only quotes an envelope: agy answers
+/// `invoke_subagent` with a `GENERIC` record that opens on the envelope, below its own time stamps and its note of
+/// a hook's change. A command's output or a file view that shows a transcript carries the same words further in.
+pub fn agy_spawn_text(rec: &Value) -> Option<&str> {
+    let content = rec.get("content").and_then(Value::as_str).filter(|_| rec.get("type").and_then(Value::as_str) == Some("GENERIC"))?;
+    let own = ["Created At:", "Completed At:", "A pre-tool hook changed the arguments of this tool call"];
+    let first = content.lines().find(|l| !l.trim().is_empty() && !own.iter().any(|p| l.starts_with(p)))?;
+    first.starts_with("Created the following subagent:").then_some(content)
+}
+
+const AGY_SPAWN_NEEDLE: &[u8] = b"Created the following subagent:";
+/// Upper bound on a single cold streaming pass of an AGY parent transcript: beyond this size,
+/// seek to the trailing `AGY_MAX_BYTES` window so pathological multi-GiB files stay bounded.
+const AGY_STREAM_MAX_BYTES: u64 = 512 << 20;
+
+fn scan_agy_line(line: &[u8], ids: &mut Vec<String>) {
+    if !line.windows(AGY_SPAWN_NEEDLE.len()).any(|w| w == AGY_SPAWN_NEEDLE) {
+        return;
+    }
+    let Ok(rec) = fleetd_infra::json::decode::<Value>(line) else {
+        return;
+    };
+    let Some(content) = agy_spawn_text(&rec) else {
+        return;
+    };
+    for cid in conversation_ids(content) {
+        if !ids.contains(&cid) {
+            ids.push(cid);
         }
     }
+}
+
+/// Stream complete JSONL lines from `file` starting at `start_off`, returning the byte offset past the last
+/// newline scanned (so an incomplete trailing line is re-read once finished).
+fn stream_agy_ids(file: &mut std::fs::File, start_off: u64, skip_first_partial: bool, ids: &mut Vec<String>) -> io::Result<u64> {
+    use io::BufRead;
+    file.seek(SeekFrom::Start(start_off))?;
+    let mut rdr = io::BufReader::with_capacity(64 * 1024, file);
+    let mut buf = Vec::new();
+    let mut pos = start_off;
+    let mut cursor = start_off;
+    let mut first = skip_first_partial;
+    loop {
+        buf.clear();
+        let n = rdr.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let ended_nl = buf.ends_with(b"\n");
+        if first {
+            first = false;
+            pos = pos.saturating_add(n as u64);
+            if ended_nl {
+                cursor = pos;
+            }
+            continue;
+        }
+        scan_agy_line(&buf, ids);
+        pos = pos.saturating_add(n as u64);
+        if ended_nl {
+            cursor = pos;
+        }
+    }
+    Ok(cursor)
 }
 
 fn read_proof(file: &mut std::fs::File, end: u64) -> io::Result<Vec<u8>> {
@@ -516,8 +580,8 @@ fn read_proof(file: &mut std::fs::File, end: u64) -> io::Result<Vec<u8>> {
 
 /// Read an AGY parent transcript's spawned child conversation IDs incrementally through `KEPT` (bounded by
 /// `lane_ledger.read_cache_bytes`). An unchanged transcript reads 0 bytes; an appended transcript reads only the
-/// bytes gained since the last whole line. `read_cache_bytes == 0` bypasses the cache. Files over 16 MiB return
-/// empty without reading (preserving `read_capped(path, 16 << 20)` semantics).
+/// bytes gained since the last whole line. Streams line-by-line so long-lived AGY transcripts (>16 MiB) are
+/// scanned accurately without holding the whole file in memory or silently returning empty.
 fn agy_ids_kept(path: &Path, k: &Knobs) -> io::Result<Vec<String>> {
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -531,15 +595,15 @@ fn agy_ids_kept(path: &Path, k: &Knobs) -> io::Result<Vec<String>> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
     let len = meta.len();
-    if len > AGY_MAX_BYTES {
-        return Ok(Vec::new());
-    }
     let cap = k.read_cache_bytes;
     if cap == 0 {
-        let mut bytes = Vec::new();
-        file.take(AGY_MAX_BYTES).read_to_end(&mut bytes)?;
         let mut ids = Vec::new();
-        scan_agy_ids(&bytes, &mut ids);
+        let (start, skip_first) = if len > AGY_STREAM_MAX_BYTES {
+            (len.saturating_sub(AGY_MAX_BYTES), true)
+        } else {
+            (0, false)
+        };
+        let _ = stream_agy_ids(&mut file, start, skip_first, &mut ids)?;
         return Ok(ids);
     }
     let ident = Ident::of(&meta);
@@ -547,31 +611,18 @@ fn agy_ids_kept(path: &Path, k: &Knobs) -> io::Result<Vec<String>> {
     if let Some(AgyHit::Exact(ids)) = prior {
         return Ok(ids);
     }
-    let (mut cursor, mut ids) = match prior {
+    let (start_off, skip_first, mut ids) = match prior {
         Some(AgyHit::Append { cursor, proof, ids })
             if cursor <= len
                 && read_proof(&mut file, cursor).ok().as_deref() == Some(proof.as_slice()) =>
         {
-            (cursor, ids)
+            (cursor, false, ids)
         }
-        _ => (0u64, Vec::new()),
+        _ if len > AGY_STREAM_MAX_BYTES => (len.saturating_sub(AGY_MAX_BYTES), true, Vec::new()),
+        _ => (0u64, false, Vec::new()),
     };
-    let chunk_start = cursor;
-    file.seek(SeekFrom::Start(chunk_start))?;
-    let mut chunk = Vec::new();
-    (&mut file).take(AGY_MAX_BYTES.saturating_sub(chunk_start)).read_to_end(&mut chunk)?;
-    scan_agy_ids(&chunk, &mut ids);
-    if let Some(last_nl) = chunk.iter().rposition(|&b| b == b'\n') {
-        cursor = chunk_start.saturating_add((last_nl + 1) as u64);
-    }
-    let proof_start = cursor.saturating_sub(AGY_PROOF_BYTES);
-    let proof = if proof_start >= chunk_start {
-        let lo = (proof_start - chunk_start) as usize;
-        let hi = (cursor - chunk_start) as usize;
-        chunk[lo..hi].to_vec()
-    } else {
-        read_proof(&mut file, cursor).unwrap_or_default()
-    };
+    let cursor = stream_agy_ids(&mut file, start_off, skip_first, &mut ids)?;
+    let proof = read_proof(&mut file, cursor).unwrap_or_default();
     let out = ids.clone();
     kept(cap, |c| c.keep_agy(path, ident, cursor, proof, ids, cap));
     Ok(out)
@@ -2610,7 +2661,7 @@ mod tests {
         assert!(rows.is_empty() && why.as_deref() == Some("no session transcript for this seat"));
         let agy = json!({"transcript_path": dir.join("brain/conv/.system_generated/logs/transcript.jsonl").to_string_lossy(), "session_id": "conv"});
         let (rows, why) = seat_rows(Some(&agy), "agy", now, &k, false, &planner());
-        assert!(rows.is_empty() && why.is_none(), "{why:?}");
+        assert!(rows.is_empty() && why.is_some_and(|w| w.contains("agy conversation transcript")), "a missing one is UNKNOWN, not no lanes");
 
         let lead =
             json!({"session_id": "sess", "transcript_path": parent_path(&proj).to_string_lossy()});
@@ -3006,11 +3057,12 @@ mod hardening_tests {
         );
         let other_s = parent_logs.join("other.jsonl").to_string_lossy().into_owned();
 
-        // Recognition: accept canonical, hook <id>.jsonl, and normalized ./.. forms; reject non-matching and `..` as <id>.
+        // Recognition: any .jsonl under a conversation's logs names it, however agy spells the file (transcript_full.jsonl,
+        // chunks/); a path outside one and `..` as <id> do not.
         assert!(is_agy(&canonical_s));
         assert!(is_agy(&hook_s));
         assert!(is_agy(&dotdot_s));
-        assert!(!is_agy(&other_s));
+        assert!(is_agy(&other_s));
         assert!(!is_agy("../../.system_generated/logs/...jsonl"));
         assert!(!is_agy("../.system_generated/logs/transcript.jsonl"));
         assert!(!is_agy("/brain/..//.system_generated/logs/..jsonl"));
@@ -3028,7 +3080,7 @@ mod hardening_tests {
         let child_logs = brain.join("child-cid-1").join(".system_generated").join("logs");
         std::fs::create_dir_all(&child_logs).unwrap();
         std::fs::write(child_logs.join("transcript.jsonl"), "{}\n").unwrap();
-        let spawn = json!({"content": format!("Created the following subagent: {}", json!({"conversationId": "child-cid-1"}))});
+        let spawn = json!({"type": "GENERIC", "content": format!("Created the following subagent: {}", json!({"conversationId": "child-cid-1"}))});
         std::fs::write(&canonical, format!("{spawn}\n")).unwrap();
 
         for p in [&hook_s, &dotdot_s] {
@@ -3043,6 +3095,32 @@ mod hardening_tests {
             assert_eq!(direct_rows[0]["running"], json!(true));
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A helper that ended its turn with a background task of its own open still runs (agy says waiting_for_dependents): the
+    /// lane rows say what the one census says of it, and an unread census is no rows.
+    #[test]
+    fn an_agy_lane_row_carries_the_one_censuss_verdict() {
+        let dir = std::env::temp_dir().join(format!("g5-census-agy-one-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = |cid: &str| {
+            let logs = dir.join("brain").join(cid).join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            logs.join("transcript.jsonl")
+        };
+        let spawn = json!({"type": "GENERIC", "content": format!("Created the following subagent: {}", json!({"conversationId": "kid"}))});
+        std::fs::write(logs("p"), format!("{spawn}\n")).unwrap();
+        std::fs::write(logs("kid"), format!("{}\n", json!({"type": "PLANNER_RESPONSE", "status": "DONE"}))).unwrap();
+        let k = Knobs::of(&Map::new()).unwrap();
+        let session = json!({"transcript_path": logs("p").to_string_lossy()});
+        let now = crate::clock::now();
+        let waits = |_: &Value, _: f64| Ok::<_, String>(BTreeMap::from([("kid".to_owned(), Some(true))]));
+        let (rows, why) = seat_rows(Some(&session), "neon", now, &k, false, &waits);
+        assert!(why.is_none() && rows.len() == 1, "{rows:?} {why:?}");
+        assert_eq!((&rows[0]["running"], &rows[0]["state"], &rows[0]["ended_at"]), (&json!(true), &json!(WORKING), &Value::Null));
+        let unread = |_: &Value, _: f64| Err::<BTreeMap<String, Option<bool>>, _>("over budget".to_owned());
+        assert_eq!(seat_rows(Some(&session), "neon", now, &k, false, &unread), (Vec::new(), Some("over budget".to_owned())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3079,7 +3157,7 @@ mod hardening_tests {
 
         let mut spawns = String::new();
         for cid in ["c-working", "c-done", "c-killed", "c-unread"] {
-            let line = json!({"content": format!("Created the following subagent: {}", json!({"conversationId": cid}))});
+            let line = json!({"type": "GENERIC", "content": format!("Created the following subagent: {}", json!({"conversationId": cid}))});
             spawns.push_str(&format!("{line}\n"));
         }
         std::fs::write(&canonical, spawns).unwrap();
@@ -3098,6 +3176,57 @@ mod hardening_tests {
         assert_eq!(by_id["c-killed"]["state"], json!(ENDED));
         assert_eq!(by_id["c-unread"]["running"], Value::Null, "{by_id:?}");
         assert_eq!(by_id["c-unread"]["state"], json!(UNKNOWN));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_lane_census_handles_transcript_full_chunks_and_large_parent_over_16mib() {
+        let dir = std::env::temp_dir().join(format!("g5-census-agy-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let brain = dir.join("brain");
+        let parent_logs = brain.join("parent-big").join(".system_generated").join("logs");
+        let chunk_dir = parent_logs.join("chunks").join("transcript");
+        let child_logs = brain.join("child-live").join(".system_generated").join("logs");
+        std::fs::create_dir_all(&chunk_dir).unwrap();
+        std::fs::create_dir_all(&child_logs).unwrap();
+
+        let canonical = parent_logs.join("transcript.jsonl");
+        let full = parent_logs.join("transcript_full.jsonl");
+        let chunk = chunk_dir.join("00000001.jsonl");
+        let canonical_s = canonical.to_string_lossy().into_owned();
+        assert_eq!(agy_transcript_of(&full.to_string_lossy()).as_deref(), Some(canonical_s.as_str()));
+        assert_eq!(agy_transcript_of(&chunk.to_string_lossy()).as_deref(), Some(canonical_s.as_str()));
+
+        // Parent transcript > 16 MiB (mirrors long-lived AGY sessions whose transcript grows past 16 MiB).
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&canonical).unwrap();
+            let filler = json!({"step_index": 1, "type": "GENERIC", "content": "x".repeat(4000)}).to_string();
+            let filler_line = format!("{filler}\n");
+            for _ in 0..4300 {
+                f.write_all(filler_line.as_bytes()).unwrap();
+            }
+            let spawn = json!({"type": "GENERIC", "content": format!("Created the following subagent: {}", json!({"conversationId": "child-live"}))});
+            writeln!(f, "{spawn}").unwrap();
+        }
+        assert!(std::fs::metadata(&canonical).unwrap().len() > 16 * 1024 * 1024);
+        std::fs::write(
+            child_logs.join("transcript.jsonl"),
+            format!("{}\n", json!({"type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command"}]})),
+        )
+        .unwrap();
+
+        let k = Knobs::of(&Map::new()).unwrap();
+        let running = |_: &Value, _: f64| Ok::<_, String>(BTreeMap::new());
+        let now = crate::clock::now();
+        for p in [&canonical_s, &full.to_string_lossy().into_owned(), &chunk.to_string_lossy().into_owned()] {
+            let (rows, why) = seat_rows(Some(&json!({"transcript_path": p})), "neon", now, &k, false, &running);
+            assert!(why.is_none(), "seat_rows failed for {p}: {why:?}");
+            assert_eq!(rows.len(), 1, "large >16 MiB AGY transcript must still report live child for {p}: {rows:?}");
+            assert_eq!(rows[0]["id"], json!("child-live"));
+            assert_eq!(rows[0]["running"], json!(true));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

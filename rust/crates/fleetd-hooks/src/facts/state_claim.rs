@@ -1,4 +1,5 @@
 
+use fleetd_infra::filecache::FileStamp;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,7 @@ const HEADROOM_SHARE_MAX: f64 = 1.0;
 /// `killpg`+reaped and QuickJS can finish answering before `apart::call_cap` fires.
 /// `state_claim.headroom_share` of `left_ms`, clamped to [`HEADROOM_MIN_MS_DEFAULT`]..=[`HEADROOM_MAX_MS_DEFAULT`]
 /// (each its `state_claim.headroom_*` setting over the shipped default).
-fn call_deadline_headroom_ms(left_ms: f64, settings: &BTreeMap<String, Value>) -> f64 {
+pub(super) fn call_deadline_headroom_ms(left_ms: f64, settings: &BTreeMap<String, Value>) -> f64 {
     let num = |key: &str, default: f64| {
         settings.get(key).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(default)
     };
@@ -236,32 +237,6 @@ fn git_before(git_bin: Option<&Path>, at: &str, args: &[&str], deadline: Instant
 const REMOTE_CONFIG_CACHE_CAP: usize = 64;
 const REMOTE_CONFIG_MAX_BYTES: u64 = 256 << 10;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ConfigStat {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-}
-
-impl ConfigStat {
-    fn from_meta(m: &fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt as _;
-        Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            len: m.len(),
-            mtime: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-            ctime: m.ctime(),
-            ctime_nsec: m.ctime_nsec(),
-        }
-    }
-}
-
 #[derive(Clone)]
 struct ParsedRemotes {
     remotes: Vec<String>,
@@ -271,7 +246,7 @@ struct ParsedRemotes {
 #[derive(Default)]
 struct RemoteConfigCache {
     seq: u64,
-    entries: std::collections::HashMap<PathBuf, (u64, ConfigStat, Option<ParsedRemotes>)>,
+    entries: std::collections::HashMap<PathBuf, (u64, FileStamp, Option<ParsedRemotes>)>,
 }
 
 static REMOTE_CONFIG_CACHE: OnceLock<Mutex<RemoteConfigCache>> = OnceLock::new();
@@ -361,7 +336,7 @@ fn read_remotes_no_spawn(at: &str) -> Option<ParsedRemotes> {
     if !meta.file_type().is_file() || meta.len() > REMOTE_CONFIG_MAX_BYTES {
         return None;
     }
-    let stamp = ConfigStat::from_meta(&meta);
+    let stamp = FileStamp::from_meta(&meta);
     {
         let mut cache = remote_config_cache().lock().unwrap_or_else(|p| p.into_inner());
         if cache.entries.get(&common).is_some_and(|(_, st, _)| *st == stamp) {
@@ -379,7 +354,7 @@ fn read_remotes_no_spawn(at: &str) -> Option<ParsedRemotes> {
     if !fmeta.is_file() || fmeta.len() > REMOTE_CONFIG_MAX_BYTES {
         return None;
     }
-    let fstamp = ConfigStat::from_meta(&fmeta);
+    let fstamp = FileStamp::from_meta(&fmeta);
     let mut buf = Vec::with_capacity(fmeta.len() as usize);
     // fail-open-allow: failed git config read declines zero-spawn remote cache and falls through to git
     file.take(REMOTE_CONFIG_MAX_BYTES + 1).read_to_end(&mut buf).ok()?;
@@ -621,7 +596,7 @@ fn live_release(ctx: &LiveFactContext) -> Option<LiveRelease> {
 /// The physical package of this executable, not the release selected by the caller or a follow pointer.
 /// As in the front's phase.rs, packaged executables are under `<estate>/{releases,releases-staging}/<sha>/bin/`.
 pub(crate) fn running_release_root() -> Option<PathBuf> {
-    let exe = std::env::current_exe().and_then(fs::canonicalize).ok()?;
+    let exe = fleetd_infra::proc::own_exe().and_then(fs::canonicalize).ok()?;
     let bin = exe.parent()?;
     let root = bin.parent()?;
     let channel = root.parent()?.file_name()?.to_str()?;
@@ -668,14 +643,12 @@ fn read_assigned(ctx: &LiveFactContext, subject: &str, object: Option<&str>) -> 
     let Some(obj) = object.filter(|s| !s.is_empty()) else {
         return Ok(holds(None, "task ledger: no object seat named".into()));
     };
-    let owner = if let Some(tasks) = ctx.tasks.get().filter(|t| t.root() == ctx.global_dir) {
-        tasks.owner_of(subject)
-    } else {
-        super::refocus_goal::cached_owner_of(&ctx.global_dir, subject)
-    };
-    match owner {
-        Ok(Some(owner)) => Ok(holds(Some(owner == obj), format!("task ledger: {subject} owner {owner}"))),
-        Ok(None) => Ok(holds(Some(false), format!("task ledger: no record {subject}"))),
+    match super::refocus_goal::tasks_of(ctx).and_then(|tasks| tasks.row_nonblocking(subject)) {
+        Ok(Some(row)) => {
+            let owner = fleetd_tasks::record::owner_of(&row);
+            Ok(holds(Some(owner == obj), format!("task ledger: {subject} owner {owner}")))
+        }
+        Ok(None) => Ok(holds(None, format!("task ledger: {subject} not in the folded view; absence not proven"))),
         Err(why) => Ok(holds(None, format!("task ledger unreadable: {why}"))),
     }
 }
@@ -762,9 +735,11 @@ fn stuck_word_holds(word: &str) -> bool {
 }
 
 /// Which of the selected release's tables names `subject`: rules (`rules/*.ts`), facts (`rules/host.d.ts`, for
-/// `exists` only), settings (ledger `setting:` rows and the embedded catalog, if bound to this release), or verbs
-/// (ledger `invocation:`/`routes_retired:` rows). Ok(None) only when every table was read and none names it;
-/// Err names the unread tables, so missing evidence is never "the release holds no such thing".
+/// `exists` only), settings (the embedded catalog when this process runs from the release, else the catalogs it
+/// ships) or verbs (the `routes.json` it ships). These are the files scripts/stage-fleetd puts in a release; the
+/// `ledger/` this read before is the source tree's and no release carries it, so every name read UNREAD. Ok(None)
+/// only when every table was read and none names it; Err names the unread tables, so missing evidence is never "the
+/// release holds no such thing".
 fn tables_hold(
     root: &Path,
     subject: &str,
@@ -785,21 +760,22 @@ fn tables_hold(
             Err(_) => unread.push("rules/host.d.ts"),
         }
     }
-    let catalog_is_bound = running_release_root()
+    let bound = running_release_root()
         .is_some_and(|running| fs::canonicalize(root).is_ok_and(|selected| selected == running));
-    if catalog_is_bound {
-        if super::hooks_catalog().resolve(subject).is_some() {
-            return Ok(Some("setting"));
-        }
-    } else {
+    if bound && super::hooks_catalog().resolve(subject).is_some() {
+        return Ok(Some("setting"));
+    }
+    let names = release_names(root, deadline).map_err(|()| "not read in time".to_string())?;
+    if names.settings.as_ref().is_some_and(|keys| keys.contains(subject)) {
+        return Ok(Some("setting"));
+    }
+    if names.settings.is_none() {
         unread.push("settings catalog");
     }
-    match ledger_rows(root, deadline) {
-        Ok(Some(rows)) if setting_named(&rows, subject) => return Ok(Some("setting")),
-        Ok(Some(rows)) if verb_named(&rows, subject) => return Ok(Some("verb")),
-        Ok(Some(_)) => {}
-        Ok(None) => unread.push("ledger/"),
-        Err(()) => return Err("not read in time".into()),
+    match &names.verbs {
+        Some(verbs) if verb_named(verbs, subject) => return Ok(Some("verb")),
+        Some(_) => {}
+        None => unread.push(ROUTES),
     }
     if unread.is_empty() { Ok(None) } else { Err(unread.join(", ")) }
 }
@@ -888,41 +864,11 @@ fn read_host_dts_fact_table(path: &Path) -> Result<Arc<String>, ()> {
     Ok(arc)
 }
 
-fn setting_named(rows: &BTreeSet<String>, subject: &str) -> bool {
-    rows.iter().any(|id| {
-        ["setting:", "setting_retired:"].iter().any(|prefix| {
-            id.strip_prefix(prefix)
-                .and_then(|rest| rest.split_once(".json:"))
-                .is_some_and(|(_, key)| key == subject)
-        })
-    })
-}
-
-/// `subject` as a verb of the release's CLI table: the ledger's `invocation:` route/alias rows (fleet and fab
-/// products share the words router's one namespace) and its `routes_retired:`/`aliases_retired:` rows — a verb that
-/// was retired still names a thing that exists/existed. Matching is on the words after the product name, at word
-/// boundaries in either direction.
-fn verb_named(rows: &BTreeSet<String>, subject: &str) -> bool {
-    const PREFIXES: [&str; 7] = [
-        "invocation:routes:fleet ",
-        "invocation:aliases:fleet ",
-        "invocation:q:fleet ",
-        "invocation:routes:fab ",
-        "invocation:aliases:fab ",
-        "routes_retired:",
-        "aliases_retired:",
-    ];
+/// `subject` as a verb of the release's route table, matched on the words after the product name, at word boundaries in
+/// either direction.
+fn verb_named(verbs: &BTreeSet<String>, subject: &str) -> bool {
     let wanted = normalize_verb(subject);
-    if wanted.is_empty() {
-        return false;
-    }
-    rows.iter().any(|id| {
-        PREFIXES.iter().any(|p| {
-            id.strip_prefix(p)
-                .map(|verb| verb_prefix_match(&normalize_verb(verb), &wanted))
-                .unwrap_or(false)
-        })
-    })
+    !wanted.is_empty() && verbs.iter().any(|verb| verb_prefix_match(verb, &wanted))
 }
 
 fn normalize_verb(text: &str) -> String {
@@ -943,84 +889,89 @@ fn verb_prefix_match(a: &str, b: &str) -> bool {
         || b.strip_prefix(a).is_some_and(|r| r.starts_with(' '))
 }
 
-type LedgerSig = Vec<(PathBuf, u64, Option<SystemTime>)>;
-type LedgerCache = BTreeMap<PathBuf, (LedgerSig, Arc<BTreeSet<String>>)>;
-const LEDGER_CACHE_MAX: usize = 16;
+/// The route table a release ships at its root (scripts/stage-fleetd): its verbs, their aliases, and the retired ones,
+/// which still name a thing that existed.
+const ROUTES: &str = "routes.json";
+const ROUTE_TABLES: [&str; 5] = ["routes", "aliases", "wraps", "not_yet", "retired"];
+/// The settings catalogs a release ships.
+const CATALOGS: [&str; 2] = ["fleetd/defaults.json", "fleetd/fab-defaults.json"];
+const CATALOG_TABLES: [&str; 2] = ["keys", "retired"];
 
-static LEDGER_CACHE: OnceLock<Mutex<LedgerCache>> = OnceLock::new();
+/// What a release's shipped tables name; None is a table that did not read.
+#[derive(Default)]
+struct ReleaseNames {
+    verbs: Option<BTreeSet<String>>,
+    settings: Option<BTreeSet<String>>,
+}
 
-/// Non-blocking heap census of `hooks.state_claim.ledger`.
+type NamesSig = Vec<Option<(u64, Option<SystemTime>)>>;
+type NamesCache = BTreeMap<PathBuf, (NamesSig, Arc<ReleaseNames>)>;
+const NAMES_CACHE_MAX: usize = 16;
+
+/// Each release's names, held until one of its table files' stat moves.
+static NAMES_CACHE: OnceLock<Mutex<NamesCache>> = OnceLock::new();
+
+fn names_size(held: &NamesCache) -> (usize, usize) {
+    let sets = || held.values().flat_map(|(_, names)| [&names.verbs, &names.settings]).flatten().flatten();
+    (sets().count(), sets().map(|name| name.capacity() + std::mem::size_of::<String>()).sum())
+}
+
+/// Non-blocking heap census of `hooks.state_claim.release_names`.
 pub(crate) fn cache_census() -> Value {
-    let Some(lock) = LEDGER_CACHE.get() else {
-        return json!({"entries": 0, "rows": 0, "bytes": 0, "bound": LEDGER_CACHE_MAX, "skipped": false});
+    let held = NAMES_CACHE.get().map(Mutex::try_lock);
+    let skipped = matches!(held, Some(Err(_)));
+    let (entries, (rows, bytes)) = match &held {
+        Some(Ok(map)) => (map.len(), names_size(map)),
+        _ => (0, (0, 0)),
     };
-    match lock.try_lock() {
-        Ok(map) => {
-            let mut rows = 0usize;
-            let mut bytes = map.len() * (std::mem::size_of::<(PathBuf, (LedgerSig, Arc<BTreeSet<String>>))>() + 32);
-            for (k, (sig, set)) in map.iter() {
-                rows = rows.saturating_add(set.len());
-                bytes = bytes
-                    .saturating_add(k.as_os_str().len())
-                    .saturating_add(sig.capacity() * std::mem::size_of::<(PathBuf, u64, Option<SystemTime>)>())
-                    .saturating_add(sig.iter().map(|(p, _, _)| p.as_os_str().len()).sum::<usize>())
-                    .saturating_add(set.len() * (std::mem::size_of::<String>() + 24))
-                    .saturating_add(set.iter().map(String::capacity).sum::<usize>());
-            }
-            json!({
-                "entries": map.len(),
-                "rows": rows,
-                "bytes": bytes as u64,
-                "bound": LEDGER_CACHE_MAX,
-                "skipped": false,
-            })
-        }
-        Err(_) => json!({"entries": 0, "rows": 0, "bytes": 0, "bound": LEDGER_CACHE_MAX, "skipped": true}),
-    }
+    json!({"entries": entries, "rows": rows, "bytes": bytes, "bound": NAMES_CACHE_MAX, "skipped": skipped})
 }
 
-/// Each ledger dir's rows, held until a ledger file's stat moves; one entry per ledger dir read.
-static CACHE: OnceLock<Mutex<LedgerCache>> = OnceLock::new();
-
-/// The state-claim rung's held ledger rows.
+/// The state-claim rung's held release names.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let Some(cache) = CACHE.get() else { return Vec::new() };
-    vec![fleetd_infra::heap::Reading::new("hooks.state_claim.ledger_rows", "facts/state_claim.rs:CACHE", "ledger dirs").read(cache, |r, held| {
-        r.of(held.values().map(|(_, rows)| rows.len()).sum(), held)
-    })]
+    let Some(cache) = NAMES_CACHE.get() else { return Vec::new() };
+    vec![fleetd_infra::heap::Reading::new("hooks.state_claim.release_names", "facts/state_claim.rs:NAMES_CACHE", "NAMES_CACHE_MAX")
+        .bound(NAMES_CACHE_MAX)
+        .read(cache, |r, held| {
+            let (_, bytes) = names_size(held);
+            r.entries(held.len()).bytes(bytes as u64)
+        })]
 }
 
-fn ledger_rows(root: &Path, deadline: Option<Instant>) -> Result<Option<Arc<BTreeSet<String>>>, ()> {
-    let dir = root.join("ledger");
-    let Ok(entries) = fs::read_dir(&dir) else { return Ok(None); };
-    let mut sig: LedgerSig = entries.flatten().filter_map(|e| {
-        let path = e.path();
-        (path.extension().and_then(|x| x.to_str()) == Some("jsonl")).then(|| {
-            let m = e.metadata().ok();
-            (path, m.as_ref().map(|m| m.len()).unwrap_or(0), m.and_then(|m| m.modified().ok()))
-        })
-    }).collect();
-    sig.sort_by(|a, b| a.0.cmp(&b.0));
-    let key = fs::canonicalize(&dir).unwrap_or(dir);
-    let cache = LEDGER_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Some((prev, rows)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        if *prev == sig { return Ok(Some(Arc::clone(rows))); }
-    }
+/// The names in `tables` of one shipped JSON file: an object's keys, or a list's strings.
+fn table_names(path: &Path, tables: &[&str]) -> Option<BTreeSet<String>> {
+    let doc: Value = fleetd_infra::json::decode(&fleetd_infra::fs::read_regular(path).ok()?).ok()?;
     let mut out = BTreeSet::new();
-    for (path, _, _) in &sig {
-        if deadline.is_some_and(|d| Instant::now() >= d) { return Err(()); }
-        let Ok(bytes) = fleetd_infra::fs::read_regular(path) else { return Ok(None); };
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            if let Ok(v) = fleetd_infra::json::decode::<Value>(line.as_bytes()) {
-                if let Some(id) = v.get("id").and_then(Value::as_str) { out.insert(id.to_string()); }
-            }
+    for table in tables {
+        match doc.get(*table) {
+            Some(Value::Object(rows)) => out.extend(rows.keys().cloned()),
+            Some(Value::Array(rows)) => out.extend(rows.iter().filter_map(Value::as_str).map(str::to_string)),
+            _ => {}
         }
     }
-    let rows = Arc::new(out);
+    (!out.is_empty()).then_some(out)
+}
+
+fn release_names(root: &Path, deadline: Option<Instant>) -> Result<Arc<ReleaseNames>, ()> {
+    let files = [ROUTES, CATALOGS[0], CATALOGS[1]].map(|name| root.join(name));
+    let sig: NamesSig = files.iter().map(|f| fs::metadata(f).ok().map(|m| (m.len(), m.modified().ok()))).collect();
+    let key = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let cache = NAMES_CACHE.get_or_init(Default::default);
+    if let Some((held, names)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if *held == sig { return Ok(Arc::clone(names)); }
+    }
+    if deadline.is_some_and(|d| Instant::now() >= d) { return Err(()); }
+    let verbs = table_names(&files[0], &ROUTE_TABLES).map(|rows| rows.iter().map(|verb| normalize_verb(verb)).collect());
+    // Both catalogs or neither: a key missing from half the settings is not known to be missing.
+    let settings = table_names(&files[1], &CATALOG_TABLES).zip(table_names(&files[2], &CATALOG_TABLES)).map(|(mut fleet, fab)| {
+        fleet.extend(fab);
+        fleet
+    });
+    let names = Arc::new(ReleaseNames { verbs, settings });
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= LEDGER_CACHE_MAX && !guard.contains_key(&key) { guard.clear(); }
-    guard.insert(key, (sig, Arc::clone(&rows)));
-    Ok(Some(rows))
+    if guard.len() >= NAMES_CACHE_MAX && !guard.contains_key(&key) { guard.clear(); }
+    guard.insert(key, (sig, Arc::clone(&names)));
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -1275,6 +1226,65 @@ mod tests {
         fs::write(root.join("rules/host.d.ts"), "export interface FactTable {\n  \"synthetic.fact\": x;\n}\n").unwrap();
     }
 
+    /// The tables scripts/stage-fleetd ships beside rules/, and no `ledger/`.
+    fn ship_tables(root: &Path, setting: &str) {
+        fs::create_dir_all(root.join("fleetd")).unwrap();
+        fs::write(root.join(ROUTES), r#"{"routes":{"fleet synthetic verb":"new"},"retired":{"fab old-verb":{}}}"#).unwrap();
+        fs::write(root.join(CATALOGS[0]), json!({"keys": {setting: {}}}).to_string()).unwrap();
+        fs::write(root.join(CATALOGS[1]), r#"{"keys":{"synthetic.fab_key":{}},"retired":["synthetic.gone"]}"#).unwrap();
+    }
+
+    /// The live release's own shape, as staged: every name reads, and one no table holds reads as absent, not UNREAD.
+    #[test]
+    fn a_command_form_the_release_does_not_ship_is_refused_by_name() {
+        let fixture = scratch("command-form-refusal");
+        let rel = fixture.join("synthetic-release");
+        synthetic_release(&rel);
+        ship_tables(&rel, "synthetic.shipped_only");
+        let ctx = ctx_at(&fixture, Some(&rel));
+        for subject in ["fleet chat waiter", "fleet chat wait", "fleet synthetic verb"] {
+            let got = read_live(&ctx, subject, &[], soon()).unwrap();
+            let source = got["source"].as_str().unwrap_or("");
+            if subject == "fleet synthetic verb" {
+                assert_eq!(got["holds"], json!(true), "{subject}: {got}");
+                assert!(source.contains(subject), "{subject}: {got}");
+            } else {
+                assert_eq!(got["holds"], json!(false), "{subject}: {got}");
+                assert!(
+                    source.contains(&format!("holds no rule, verb or setting {subject}")),
+                    "{subject}: {got}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&fixture);
+    }
+
+    #[test]
+    fn a_staged_release_answers_verbs_and_settings_without_a_ledger() {
+        let fixture = scratch("shipped-tables");
+        let rel = fixture.join("synthetic-release");
+        synthetic_release(&rel);
+        ship_tables(&rel, "synthetic.shipped_only");
+        assert!(!rel.join("ledger").exists());
+        let ctx = ctx_at(&fixture, Some(&rel));
+        for (subject, want) in [
+            ("fleet synthetic verb", true), ("fab old-verb", true), ("synthetic.fab_key", true), ("synthetic.gone", true),
+            ("synthetic.shipped_only", true), ("synthetic-rule", true), ("never-shipped", false),
+        ] {
+            let got = read_exists(&ctx, subject, None).unwrap();
+            assert_eq!(got["holds"], json!(want), "{subject}: {got}");
+        }
+        // The files a real release is staged from parse into both tables.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let verbs = table_names(&repo.join("go/kept-client/routes.json"), &ROUTE_TABLES).unwrap();
+        assert!(verbs.contains("fleet chat react"), "{} verbs", verbs.len());
+        for file in ["shipped_fleet.json", "shipped_fab.json"] {
+            let keys = table_names(&repo.join("rust/crates/fleetd-store/src/settings").join(file), &CATALOG_TABLES).unwrap();
+            assert!(keys.len() > 100, "{file}: {} keys", keys.len());
+        }
+        let _ = fs::remove_dir_all(fixture);
+    }
+
     fn assert_setting(ctx: &LiveFactContext, subject: &str, expected: Option<bool>) {
         let exists = read_exists(ctx, subject, None).unwrap();
         let live = read_live(ctx, subject, &[], soon()).unwrap();
@@ -1308,12 +1318,12 @@ mod tests {
         if let Some(fixture) = std::env::var_os(FIXTURE) {
             let fixture = PathBuf::from(fixture);
             let same_root_alias = fixture.join("synthetic-release-alias");
-            let other_with_ledger = fixture.join("with-ledger/releases/synthetic-other");
-            let different_name = fixture.join("no-ledger/releases/synthetic-other");
-            let same_name = fixture.join("no-ledger/releases/synthetic-release");
+            let other_with_tables = fixture.join("with-tables/releases/synthetic-other");
+            let different_name = fixture.join("no-tables/releases/synthetic-other");
+            let same_name = fixture.join("no-tables/releases/synthetic-release");
             assert_setting(&ctx_at(&fixture, None), "state_claim.enabled", Some(true));
             assert_setting(&ctx_at(&fixture, Some(&same_root_alias)), "state_claim.enabled", Some(true));
-            assert_setting(&ctx_at(&fixture, Some(&other_with_ledger)), "synthetic.ledger_only", Some(true));
+            assert_setting(&ctx_at(&fixture, Some(&other_with_tables)), "synthetic.shipped_only", Some(true));
             for other in [&different_name, &same_name] {
                 assert_setting(&ctx_at(&fixture, Some(other)), "state_claim.enabled", None);
             }
@@ -1323,18 +1333,17 @@ mod tests {
         // Run a copy of just this test in a labeled synthetic package, so /proc/self/exe is real evidence.
         let fixture = scratch("synthetic-packaged");
         let running = fixture.join("running/releases-staging/synthetic-release");
-        let with_ledger = fixture.join("with-ledger/releases/synthetic-other");
+        let with_tables = fixture.join("with-tables/releases/synthetic-other");
         for rel in [
             &running,
-            &with_ledger,
-            &fixture.join("no-ledger/releases/synthetic-other"),
-            &fixture.join("no-ledger/releases/synthetic-release"),
+            &with_tables,
+            &fixture.join("no-tables/releases/synthetic-other"),
+            &fixture.join("no-tables/releases/synthetic-release"),
         ] {
             synthetic_release(rel);
         }
         std::os::unix::fs::symlink(&running, fixture.join("synthetic-release-alias")).unwrap();
-        fs::create_dir_all(with_ledger.join("ledger")).unwrap();
-        fs::write(with_ledger.join("ledger/synthetic.jsonl"), r#"{"id":"setting:synthetic.json:synthetic.ledger_only"}"#).unwrap();
+        ship_tables(&with_tables, "synthetic.shipped_only");
         let exe = running.join("bin/synthetic-test");
         let current = std::env::current_exe().unwrap();
         if fs::hard_link(&current, &exe).is_err() {
@@ -1357,11 +1366,85 @@ mod tests {
         assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
     }
 
+    #[test]
+    fn bound_release_missing_fab_catalog_marks_settings_catalog_unread() {
+        const FIXTURE: &str = "STATE_CLAIM_BOUND_MISSING_FAB_CATALOG_FIXTURE";
+        if let Some(fixture) = std::env::var_os(FIXTURE) {
+            let fixture = PathBuf::from(fixture);
+            let running = fixture.join("running/releases-staging/synthetic-release");
+            // Fleet keys in hooks_catalog() still resolve as present on a bound release.
+            assert_eq!(tables_hold(&running, "state_claim.enabled", true, None), Ok(Some("setting")));
+            // Fab keys omitted by hooks_catalog() MUST report settings catalog unread when fab-defaults.json is absent,
+            // never Ok(None) (which would let a false "work.spare_rooms does not exist" claim pass).
+            assert_eq!(
+                tables_hold(&running, "work.spare_rooms", true, None),
+                Err("settings catalog".to_string()),
+                "bound release missing fab-defaults.json must mark settings catalog unread"
+            );
+            let got = read_exists(&ctx_at(&fixture, None), "work.spare_rooms", None).unwrap();
+            assert_eq!(got["holds"], Value::Null, "{got}");
+            assert!(got["source"].as_str().unwrap_or("").contains("settings catalog"), "{got}");
+            return;
+        }
+
+        let fixture = scratch("bound-missing-fab");
+        let running = fixture.join("running/releases-staging/synthetic-release");
+        synthetic_release(&running);
+        fs::create_dir_all(running.join("fleetd")).unwrap();
+        fs::write(running.join(ROUTES), r#"{"routes":{"fleet chat post":"new"}}"#).unwrap();
+        fs::write(running.join(CATALOGS[0]), r#"{"keys":{"state_claim.enabled":{}}}"#).unwrap();
+        // Deliberately omit CATALOGS[1] (`fleetd/fab-defaults.json`).
+        let exe = running.join("bin/synthetic-test");
+        let current = std::env::current_exe().unwrap();
+        if fs::hard_link(&current, &exe).is_err() {
+            fs::copy(&current, &exe).unwrap();
+        }
+        let exact = concat!(module_path!(), "::bound_release_missing_fab_catalog_marks_settings_catalog_unread")
+            .trim_start_matches("fleetd_hooks::");
+        let mut attempts = 0usize;
+        // busy-loop-allow: retry transient ETXTBSY if a sibling test thread forked while copying exe
+        let result = loop {
+            match std::process::Command::new(&exe).args(["--exact", exact]).env(FIXTURE, &fixture).output() {
+                Ok(out) => break out,
+                Err(err) if (err.kind() == std::io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)) && attempts < 200 => {
+                    attempts += 1;
+                    std::thread::yield_now();
+                }
+                Err(err) => panic!("spawn synthetic test exe failed after {attempts} retries: {err}"),
+            }
+        };
+        let _ = fs::remove_dir_all(fixture);
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+    }
+
     fn thread_rchar() -> Option<u64> {
         let text = fs::read_to_string("/proc/thread-self/io").ok()?;
         text.lines()
             .find_map(|l| l.strip_prefix("rchar:"))
             .and_then(|v| v.trim().parse::<u64>().ok())
+    }
+
+    /// A `LiveFactContext` over `global`/`state` bound to one warm resident task fold (`Tasks::open` + `open_rows`),
+    /// as fleetd-front binds it at startup. Shared by the assigned/ledger-goal fold test and the unfolded-view test.
+    fn ctx_with_warm_tasks(fixture: &Path, global: &Path, seat: &str) -> LiveFactContext {
+        let tasks = Arc::new(fleetd_tasks::Tasks::open(global));
+        let _ = tasks.open_rows().unwrap();
+        let holder = Arc::new(OnceLock::new());
+        let _ = holder.set(Arc::clone(&tasks));
+        let payload = serde_json::Map::new();
+        let scalars = super::super::Scalars::from_payload_with_seat(crate::Event::PreToolUse, &payload, Some(seat));
+        LiveFactContext::new(
+            global.to_path_buf(),
+            fixture.join("state"),
+            scalars,
+            payload,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            super::super::FactCaps::default(),
+            None,
+        )
+        .with_tasks(holder)
     }
 
     fn seed_big_follow(dir: &Path) {
@@ -1413,25 +1496,7 @@ mod tests {
         seed_big_follow(&global);
         assert!(fs::metadata(global.join("follow.jsonl")).unwrap().len() >= (6 << 20));
 
-        // Warm duty 8's one resident task fold once (as fleetd-front does at startup).
-        let tasks = Arc::new(fleetd_tasks::Tasks::open(&global));
-        assert!(!tasks.open_rows().unwrap().is_empty());
-
-        let holder = Arc::new(OnceLock::new());
-        let _ = holder.set(Arc::clone(&tasks));
-        let payload = serde_json::Map::new();
-        let scalars = super::super::Scalars::from_payload_with_seat(crate::Event::PreToolUse, &payload, Some("seat-alpha"));
-        let ctx = LiveFactContext::new(
-            global.clone(),
-            fixture.join("state"),
-            scalars,
-            payload,
-            BTreeMap::new(),
-            BTreeMap::new(),
-            super::super::FactCaps::default(),
-            None,
-        )
-        .with_tasks(holder);
+        let ctx = ctx_with_warm_tasks(&fixture, &global, "seat-alpha");
 
         let before = thread_rchar();
         for _ in 0..5 {
@@ -1467,7 +1532,7 @@ mod tests {
             assert!(delta < (1 << 20), "incremental append refresh read {delta} bytes (expected <1 MiB)");
         }
 
-        // Standalone unbound fallback (no Tasks wired) must also keep RECORD_CACHE warm across calls.
+        // Standalone unbound fallback (no Tasks wired) must also keep TASKS_CACHE warm across calls.
         let unbound_payload = serde_json::Map::new();
         let unbound_scalars = super::super::Scalars::from_payload_with_seat(crate::Event::PreToolUse, &unbound_payload, Some("seat-beta"));
         let unbound = LiveFactContext::new(
@@ -1490,8 +1555,34 @@ mod tests {
         let u1 = thread_rchar();
         if let (Some(a), Some(b)) = (u0, u1) {
             let delta = b.saturating_sub(a);
-            assert!(delta < (1 << 20), "unbound RECORD_CACHE warm reads read {delta} bytes (expected <1 MiB)");
+            assert!(delta < (1 << 20), "unbound TASKS_CACHE warm reads read {delta} bytes (expected <1 MiB)");
         }
+        let _ = fs::remove_dir_all(fixture);
+    }
+
+    #[test]
+    fn read_assigned_unfolded_view_never_claims_no_record() {
+        let fixture = scratch("unfolded-no-record");
+        let global = fixture.join("global");
+        fs::create_dir_all(&global).unwrap();
+
+        // Empty routed union (no routes file, no fleet ledger) and an empty native record: the folded view is empty, so
+        // row_nonblocking answers Ok(None) for a subject that may well exist in a record this snapshot never folded.
+        let ctx = ctx_with_warm_tasks(&fixture, &global, "seat-alpha");
+
+        // The folded view is empty, so task/7777 is not in it. read_assigned must answer holds(null) (UNREAD, absence
+        // not proven), never holds(false) "no record": a snapshot that folded nothing cannot prove a row is absent.
+        let ans = read_assigned(&ctx, "task/7777", Some("seat-alpha")).unwrap();
+        assert_eq!(
+            ans["holds"],
+            json!(null),
+            "an unfolded view must answer holds(null) UNREAD, never holds(false) claiming no record: {ans}"
+        );
+        assert!(
+            ans["source"].as_str().unwrap().contains("not in the folded view"),
+            "source must say absence is not proven: {ans}"
+        );
+
         let _ = fs::remove_dir_all(fixture);
     }
 

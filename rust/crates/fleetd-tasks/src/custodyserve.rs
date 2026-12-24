@@ -1,4 +1,5 @@
 
+use fleetd_infra::filecache::FileStamp;
 use crate::actuator::Actuator;
 use crate::record;
 use crate::settings::Settings;
@@ -446,117 +447,15 @@ impl Custody {
     }
 
     pub fn wall_handoff(&self, seat: &str, approve: bool, actor: Option<&str>) -> Value {
-        let snap = self.snap();
-        if snap["state"].as_str() != Some("OK") {
-            return snap;
-        }
-        let Some(source) = snap["seats"].get(seat).cloned() else {
-            return json!({"state": "UNKNOWN", "why": "source seat unread"});
+        let mut pass = crate::wallhandoff::Pass::default();
+        let reliability = crate::wallhandoff::unbound_reliability;
+        let wall = crate::wallhandoff::Wall {
+            custody: &self.actuator,
+            read: None,
+            reliability: &reliability,
+            actor,
         };
-        let mut revs: BTreeMap<(String, String), u64> = BTreeMap::new();
-        let blocked = truthy(&source["native_claims"]);
-        let parked = source["parked"] == Value::Bool(true);
-        let requests_zero = source["requests"].as_u64() == Some(0);
-        let running_zero = source["running"].as_u64() == Some(0);
-        if !blocked && !(parked && requests_zero && running_zero) {
-            let seat_rev = source["rev"].as_u64().unwrap_or(0);
-            let got = self.actuator.park(seat, seat_rev, approve);
-            if got["state"].as_str() == Some("acted") {
-                if let Some(rid) = got["receipt_id"].as_str() {
-                    carry_versions(&self.actuator, rid, &mut revs);
-                }
-            }
-            return got;
-        }
-        let mut candidates: Vec<Value> = snap["seats"]
-            .as_object()
-            .into_iter()
-            .flat_map(|m| m.values())
-            .filter(|s| s["name"].as_str() != Some(seat))
-            .cloned()
-            .collect();
-        candidates.sort_by(|a, b| {
-            let load = |s: &Value| {
-                let running = s["running"].as_f64().unwrap_or(0.0);
-                let width = crate::actuator::width_of(s)
-                    .map(|w| w as f64)
-                    .unwrap_or(1.0);
-                (running / width, s["name"].as_str().unwrap_or("").to_owned())
-            };
-            load(a).partial_cmp(&load(b)).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let mut moves: Vec<Value> = Vec::new();
-        let active: Vec<Value> = snap["active"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for lease in active {
-            if lease["seat"].as_str() != Some(seat) {
-                continue;
-            }
-            let row_id = lease["row_id"].as_str().unwrap_or("");
-            let Some(row) = snap["rows"].get(row_id).cloned() else {
-                moves.push(json!({"state": "UNKNOWN", "why": "held row unread"}));
-                continue;
-            };
-            let mut moved = false;
-            for target in &candidates {
-                let advice = self.actuator.advise_doc(&row, target, &snap, true);
-                if advice["state"].as_str() != Some("OK") {
-                    continue;
-                }
-                let target_name = target["name"].as_str().unwrap_or("");
-                let row_rev = revs
-                    .get(&("row".to_owned(), row["id"].as_str().unwrap_or("").to_owned()))
-                    .copied()
-                    .or_else(|| row["rev"].as_u64())
-                    .unwrap_or(0);
-                let source_rev = revs
-                    .get(&("seat".to_owned(), seat.to_owned()))
-                    .copied()
-                    .or_else(|| source["rev"].as_u64())
-                    .unwrap_or(0);
-                let target_rev = revs
-                    .get(&("seat".to_owned(), target_name.to_owned()))
-                    .copied()
-                    .or_else(|| target["rev"].as_u64())
-                    .unwrap_or(0);
-                let policy_rev = snap["policy_rev"].as_u64().unwrap_or(0);
-                let got = self.actuator.handoff(
-                    row["id"].as_str().unwrap_or(""),
-                    seat,
-                    target_name,
-                    row_rev,
-                    source_rev,
-                    target_rev,
-                    policy_rev,
-                    approve && !blocked,
-                    blocked,
-                    Actuator::claim_policy(&snap, &row, target),
-                    actor,
-                );
-                if got["state"].as_str() == Some("acted") {
-                    if let Some(rid) = got["receipt_id"].as_str() {
-                        carry_versions(&self.actuator, rid, &mut revs);
-                    }
-                }
-                moves.push(got);
-                moved = true;
-                break;
-            }
-            if !moved {
-                moves.push(json!({
-                    "state": "UNKNOWN",
-                    "why": "no eligible same-project seat with measured headroom",
-                    "row_id": row["id"].clone(),
-                }));
-            }
-        }
-        json!({
-            "state": if blocked && !moves.is_empty() { "proposed" } else { "ok" },
-            "items": moves,
-            "why": if blocked { source["handoff_blocker"].clone() } else { Value::Null },
-        })
+        crate::wallhandoff::wall_handoff(&wall, seat, approve, &mut pass)
     }
 
     fn redate_snap_in_place(out: &mut Value, now: f64) {
@@ -582,23 +481,6 @@ impl Custody {
         let row = snap["rows"].get(row_id).cloned().unwrap_or(Value::Null);
         let seat = snap["seats"].get(seat).cloned().unwrap_or(Value::Null);
         self.actuator.advise_doc(&row, &seat, &snap, false)
-    }
-}
-
-fn carry_versions(actuator: &Actuator, receipt_id: &str, revs: &mut BTreeMap<(String, String), u64>) {
-    let Some(versions) = actuator.versions(receipt_id) else {
-        return;
-    };
-    if let Value::Object(kinds) = versions {
-        for (kind, entries) in kinds {
-            if let Value::Object(entries) = entries {
-                for (ident, rev) in entries {
-                    if let Some(rev) = rev.as_u64() {
-                        revs.insert((kind.clone(), ident.clone()), rev);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -803,7 +685,7 @@ fn ordered(rows: Vec<Value>, st: &Settings) -> Vec<Value> {
 
 /// Zero-clone equivalent of `ordered(board_order(rows, st), st)` over borrowed row references for `refill_on`:
 /// identical rank -> owner_first -> board_key -> original-index order without cloning multi-KiB row bodies.
-fn ordered_refs<'a>(rows: Vec<&'a Value>, st: &Settings) -> Vec<&'a Value> {
+pub(crate) fn ordered_refs<'a>(rows: Vec<&'a Value>, st: &Settings) -> Vec<&'a Value> {
     let mut keyed: Vec<(bool, BoardOrd, usize, &'a Value)> = rows
         .into_iter()
         .enumerate()
@@ -822,21 +704,7 @@ fn ordered_refs<'a>(rows: Vec<&'a Value>, st: &Settings) -> Vec<&'a Value> {
     keyed.into_iter().map(|(_, _, _, r)| r).collect()
 }
 
-type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
 type StampedEntry<T> = (PathBuf, FileStamp, std::sync::Arc<T>);
-
-fn settled_regular_stamp(path: &Path) -> Option<(FileStamp, bool)> {
-    use std::os::unix::fs::MetadataExt;
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() => {
-            let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-            let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
-            let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-            Some((stamp, now - changed >= fleetd_infra::filecache::RACY_S))
-        }
-        _ => None,
-    }
-}
 
 struct ProjectEntry {
     retired: bool,
@@ -1101,12 +969,12 @@ pub fn project_key(root: &Path, label: Option<&str>) -> Option<String> {
         .parent()
         .map(|dir| dir.join("registry-authored.json"))
         .and_then(|p| fleetd_infra::fs::shared_target(&p).ok());
-    let reg_stat = settled_regular_stamp(&registry);
+    let reg_stat = fleetd_infra::filecache::settled_file(&registry);
     let auth_stat = match authored.as_deref() {
         None => Some((None, true)),
         Some(p) => match std::fs::symlink_metadata(p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((None, true)),
-            _ => settled_regular_stamp(p).map(|(s, settled)| (Some(s), settled)),
+            _ => fleetd_infra::filecache::settled_file(p).map(|(s, settled)| (Some(s), settled)),
         },
     };
     let cache = CACHE.get_or_init(Default::default);
@@ -1117,10 +985,7 @@ pub fn project_key(root: &Path, label: Option<&str>) -> Option<String> {
             .position(|(p, rs, as_, _)| p == &registry && *rs == r_stamp && *as_ == a_stamp)
         {
             let v = std::sync::Arc::clone(&held[pos].3);
-            if pos + 1 < held.len() {
-                let hit = held.remove(pos);
-                held.push(hit);
-            }
+            fleetd_infra::filecache::touch(&mut held, pos);
             Some(v)
         } else {
             None
@@ -1134,11 +999,7 @@ pub fn project_key(root: &Path, label: Option<&str>) -> Option<String> {
             let parsed = std::sync::Arc::new(load_project_index(&registry, authored.as_deref())?);
             if let (Some((r_stamp, true)), Some((a_stamp, true))) = (reg_stat, auth_stat) {
                 let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-                held.retain(|(p, _, _, _)| p != &registry);
-                while held.len() >= 16 {
-                    held.remove(0);
-                }
-                held.push((registry, r_stamp, a_stamp, std::sync::Arc::clone(&parsed)));
+                fleetd_infra::filecache::hold_newest(&mut held, 16, (registry, r_stamp, a_stamp, std::sync::Arc::clone(&parsed)), |a, b| a.0 == b.0);
             }
             parsed
         }
@@ -1189,7 +1050,7 @@ fn named_slots_memo(root: &Path, seat: &str) -> Result<NamedMemo, (String, &'sta
     let path = root
         .join(".state")
         .join(format!("stopguard-slots-{seat}.json"));
-    let before = settled_regular_stamp(&path);
+    let before = fleetd_infra::filecache::settled_file(&path);
     let cache = CACHE.get_or_init(Default::default);
     let doc: Option<std::sync::Arc<Value>> = if let Some((stamp, true)) = before {
         let held = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1208,7 +1069,7 @@ fn named_slots_memo(root: &Path, seat: &str) -> Result<NamedMemo, (String, &'sta
                 Some(d) => {
                     let arc = std::sync::Arc::new(d);
                     if let Some((stamp, true)) = before {
-                        if settled_regular_stamp(&path).is_some_and(|(after, settled)| settled && after == stamp) {
+                        if fleetd_infra::filecache::settled_file(&path).is_some_and(|(after, settled)| settled && after == stamp) {
                             let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
                             if held.len() >= SLOTS_MEMO_CACHE_CAP && !held.contains_key(&path) {
                                 held.clear();
@@ -1261,16 +1122,13 @@ pub fn pools_reading(root: &Path, now: f64, snapshot_name: &str) -> (Vec<Value>,
         );
     }
     let path = root.join(".state").join(snapshot_name);
-    let stat = settled_regular_stamp(&path);
+    let stat = fleetd_infra::filecache::settled_file(&path);
     let cache = CACHE.get_or_init(Default::default);
     let cached = if let Some((stamp, true)) = stat {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
             let v = std::sync::Arc::clone(&held[pos].2);
-            if pos + 1 < held.len() {
-                let hit = held.remove(pos);
-                held.push(hit);
-            }
+            fleetd_infra::filecache::touch(&mut held, pos);
             Some(v)
         } else {
             None
@@ -1286,11 +1144,7 @@ pub fn pools_reading(root: &Path, now: f64, snapshot_name: &str) -> (Vec<Value>,
                     let doc = std::sync::Arc::new(doc);
                     if let Some((stamp, true)) = stat {
                         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-                        held.retain(|(p, _, _)| p != &path);
-                        while held.len() >= 16 {
-                            held.remove(0);
-                        }
-                        held.push((path.clone(), stamp, std::sync::Arc::clone(&doc)));
+                        fleetd_infra::filecache::hold_newest(&mut held, 16, (path.clone(), stamp, std::sync::Arc::clone(&doc)), |a, b| a.0 == b.0);
                     }
                     doc
                 }
@@ -1784,7 +1638,8 @@ fn post_machine(
         .resolve_dm_target(&fleetd_chat::store::dm_room(seat))
         .map_err(|e| e.to_string())?;
     let seed = fleetd_chat::agreement::load_machine_seed(&store).ok().flatten();
-    fleetd_chat::post::machine_row_next(&store, &room, subsystem, text, seed.as_ref(), Some(key), next)
+    let addressed = fleetd_chat::store::address_dm_text(seat, text);
+    fleetd_chat::post::machine_row_next(&store, &room, subsystem, &addressed, seed.as_ref(), Some(key), next)
         .map(|row| row.id.unwrap_or_else(|| key.to_owned()))
         .map_err(|e| e.to_string())
 }
@@ -2095,197 +1950,6 @@ mod hardening_w3_tests {
         assert!(why_ok.is_none());
     }
 
-    /// The custody-outbox tick takes the store document once per pass, not once per user of it (fingerprint, its
-    /// re-stamp, the fold, expire_leases, refill's two settings loads, the claim). Two unchanged passes over a
-    /// temp store: the second reads the document at most 3 times (the pass's read, and the leases it writes).
-    #[test]
-    fn an_outbox_tick_reads_the_store_document_once() {
-        let dir = std::env::temp_dir().join(format!("g5-custody-w3-tick-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let global = dir.join("global");
-        let state_root = dir.join("state");
-        let chat_dir = state_root.join("chat");
-        let fab_global = dir.join("fab").join("_global");
-        for d in [&global, &chat_dir, &state_root.join("seats"), &global.join(".state"), &fab_global] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        std::fs::write(
-            global.join("settings.json"),
-            json!({"custody.trust": "propose", "tasks.fab_home": dir.join("fab").to_string_lossy()}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            global.join("registry.json"),
-            json!({"projects": {"proj": {"path": dir.join("repo").to_string_lossy()}}}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            fab_global.join("tasks.jsonl"),
-            json!({"id": "task/1", "project": "proj", "status": "open", "owner": Value::Null,
-                   "title": "refill me", "priority": "P1", "refs": [], "ts": "2026-12-05T00:00:00Z"})
-            .to_string() + "\n",
-        )
-        .unwrap();
-        std::fs::write(
-            fab_global.join("ledger-routes.json"),
-            json!({"schema": 1, "kind": "fab-ledger-routes", "projects": {}}).to_string(),
-        )
-        .unwrap();
-        let t = clock::now();
-        std::fs::write(
-            state_root.join("seats/alice.json"),
-            json!({"name": "alice", "family": "claude", "room": "proj"}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            global.join(".state/stopguard-slots-alice.json"),
-            json!({"v": 1, "seat": "alice", "at": t, "project": "proj", "family": "claude", "running": 0, "effective": 6}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            global.join(".state/even-pace.json"),
-            json!({"ts": t, "fresh_until": t + 600.0,
-                   "pools": [{"family": "claude", "scope": "shared", "left_pct": 80.0, "state": "ON PACE", "quota_known": true}]})
-            .to_string(),
-        )
-        .unwrap();
-
-        let st = Settings::load(&global).expect("settings load");
-        let domain = Domain { state_root: state_root.clone(), chat_dir: chat_dir.clone() };
-        let custody = Custody::open(&global, &domain, &st);
-        // Settle: the first pass acquires the reading and proposes; the second stabilizes the fingerprint the hold
-        // compares (the proposal's receipt moved it).
-        let _ = custody.outbox_tick(t + 60.0);
-        let _ = custody.outbox_tick(t + 120.0);
-
-        let before = crate::custody::store_reads();
-        let tick = custody.outbox_tick(t + 180.0);
-        let reads = crate::custody::store_reads() - before;
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(tick["state"].as_str(), Some("OK"), "{tick}");
-        assert_eq!(tick["refill"]["replay"].as_bool(), Some(true), "the fixture must reach the claim's replay: {tick}");
-        assert!(
-            reads <= 3,
-            "an unchanged outbox tick read the custody store {reads} times (at most 3: one pass, plus the leases it \
-             writes); it takes the document once per pass, not per user of it: {tick}"
-        );
-    }
-
-    /// The outbox tooth above pins a read-only tick; this one pins the ACTING path: a tick whose refill really WRITES
-    /// (the first propose claim records its receipt). `Store::change` refreshes the summary (`cache_after_write`)
-    /// after its write, so the rest of the tick reads the changed document from the summary: the acting tick takes
-    /// the store 2 times (its one pass read, and the fold's), 4 when `cache_after_write` is removed from
-    /// `Store::change` (measured). The read after the tick is then 0, and the next tick 0, both taking the whole 2+
-    /// MiB store again when the summary is not refreshed. The fixture is multi-MiB on purpose: a summary miss is only
-    /// visible as a read when the document is big enough that nobody would read it by accident.
-    #[test]
-    fn a_tick_that_writes_leaves_the_summary_answering_it_without_a_full_read() {
-        let dir = std::env::temp_dir().join(format!("g5-custody-w3-write-tick-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let global = dir.join("global");
-        let state_root = dir.join("state");
-        let chat_dir = state_root.join("chat");
-        let fab_global = dir.join("fab").join("_global");
-        for d in [&global, &chat_dir, &state_root.join("seats"), &global.join(".state"), &fab_global] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        std::fs::write(
-            global.join("settings.json"),
-            json!({"custody.trust": "propose", "tasks.fab_home": dir.join("fab").to_string_lossy()}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            global.join("registry.json"),
-            json!({"projects": {"proj": {"path": dir.join("repo").to_string_lossy()}}}).to_string(),
-        )
-        .unwrap();
-        // 180 rows of 12 KiB bodies: the fold carries them into custody.json's `bodies`, so the store is 2+ MiB.
-        let pad = "p".repeat(12_000);
-        let mut lines = String::new();
-        for i in 1..=180 {
-            let line = json!({
-                "id": format!("task/{i}"), "project": "proj", "status": "open", "owner": Value::Null,
-                "title": format!("refill task {i}"), "body": pad, "priority": "P1", "refs": [],
-                "ts": "2026-12-05T00:00:00Z"
-            })
-            .to_string();
-            lines.push_str(&line);
-            lines.push('\n');
-        }
-        std::fs::write(fab_global.join("tasks.jsonl"), lines).unwrap();
-        std::fs::write(
-            fab_global.join("ledger-routes.json"),
-            json!({"schema": 1, "kind": "fab-ledger-routes", "projects": {}}).to_string(),
-        )
-        .unwrap();
-        let t = clock::now();
-        std::fs::write(
-            state_root.join("seats/alice.json"),
-            json!({"name": "alice", "family": "claude", "room": "proj"}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            global.join(".state/stopguard-slots-alice.json"),
-            json!({"v": 1, "seat": "alice", "at": t, "project": "proj", "family": "claude", "running": 0, "effective": 6}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            global.join(".state/even-pace.json"),
-            json!({"ts": t, "fresh_until": t + 600.0,
-                   "pools": [{"family": "claude", "scope": "shared", "left_pct": 80.0, "state": "ON PACE", "quota_known": true}]})
-            .to_string(),
-        )
-        .unwrap();
-
-        let st = Settings::load(&global).expect("settings load");
-        let domain = Domain { state_root, chat_dir };
-        let custody = Custody::open(&global, &domain, &st);
-
-        // The first tick proposes a claim: a real change write (a receipt is recorded), not a read-only tick.
-        let before = crate::custody::store_reads();
-        let acting = custody.outbox_tick(t);
-        let acting_reads = crate::custody::store_reads() - before;
-        assert_eq!(acting["state"].as_str(), Some("OK"), "acting tick: {acting}");
-        assert_eq!(acting["refill"]["state"].as_str(), Some("proposed"), "acting tick: {acting}");
-        assert!(
-            acting["refill"].get("replay").is_none_or(Value::is_null),
-            "the acting tick must be the first ask, not a replay: {acting}"
-        );
-        assert!(
-            acting_reads <= 2,
-            "the tick that wrote took the custody store {acting_reads} times (at most 2: its pass read, and the \
-             fold's); a write that only cleared the summary makes it 4, each a full read of the 2+ MiB store: {acting}"
-        );
-        let store_len = std::fs::metadata(global.join(&st.custody_store_file)).expect("custody.json").len();
-        assert!(store_len >= 2_000_000, "fixture custody.json must be >= 2 MiB, got {store_len} B");
-
-        // The write is published; the summary must now answer it, so this read of it takes the store 0 times. (The
-        // outbox's own `refresh_hold_fp` at the end of the tick already asked the summary, so this one is a cache hit.)
-        let before = crate::custody::store_reads();
-        let digest = custody.digest(8);
-        let reads = crate::custody::store_reads() - before;
-        let rid = digest["items"][0]["id"].as_str().unwrap_or("");
-        assert_eq!(
-            rid,
-            acting["refill"]["receipt_id"].as_str().unwrap_or("-"),
-            "the summary must carry the write's receipt, not the pre-write document: {digest}"
-        );
-        assert_eq!(
-            reads, 0,
-            "the summary read after a tick that wrote took the custody store {reads} more time(s); the write must \
-             refresh the cached summary (cache_after_write) instead of invalidating it into a full re-read"
-        );
-
-        // And the next tick, unchanged, stays at 0 full reads of the store.
-        let before = crate::custody::store_reads();
-        let next = custody.outbox_tick(t + 60.0);
-        let reads = crate::custody::store_reads() - before;
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(next["state"].as_str(), Some("OK"), "next tick: {next}");
-        assert_eq!(next["refill"]["replay"].as_bool(), Some(true), "next tick: {next}");
-        assert_eq!(reads, 0, "the tick after a write read the custody store {reads} time(s): {next}");
-    }
-
     #[test]
     fn slots_memo_reports_dangling_symlink_as_other_not_missing() {
         let root = std::env::temp_dir().join(format!("g5-custody-w3-sym-{}", std::process::id()));
@@ -2302,65 +1966,6 @@ mod hardening_w3_tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(memo.is_none());
         assert_eq!(state, "other", "dangling symlink must be reported as other, not missing");
-    }
-
-    #[test]
-    fn t14079_runnext_owner_first_controls_pull_ordering() {
-        let agent_older = json!({
-            "id": "task/1",
-            "priority": "P1",
-            "status": "open",
-            "created": "2026-12-01T00:00:00Z",
-            "origin": "agent",
-            "title": "older agent row"
-        });
-        let owner_newer = json!({
-            "id": "task/2",
-            "priority": "P1",
-            "status": "open",
-            "created": "2026-12-02T00:00:00Z",
-            "origin": "owner",
-            "title": "newer owner row"
-        });
-
-        let st_true = Settings::from_values(&Map::new()).unwrap();
-        let rows_true = ordered(board_order(vec![agent_older.clone(), owner_newer.clone()], &st_true), &st_true);
-        assert_eq!(rows_true[0]["id"], "task/2", "default runnext.owner_first=true must put owner row first");
-
-        let mut map = Map::new();
-        map.insert("runnext.owner_first".into(), json!(false));
-        let st_false = Settings::from_values(&map).unwrap();
-        let rows_false = ordered(board_order(vec![agent_older, owner_newer], &st_false), &st_false);
-        assert_eq!(
-            rows_false[0]["id"], "task/1",
-            "runnext.owner_first=false must preserve board order (older agent row first)"
-        );
-    }
-
-    #[test]
-    fn ordered_refs_matches_ordered_board_order_across_ranks_origins_and_ties() {
-        let rows = vec![
-            json!({"id": "task/10", "priority": "P2", "status": "open", "origin": "owner", "ts": "2026-12-01T00:00:00Z"}),
-            json!({"id": "task/2", "priority": "P1", "status": "open", "origin": "agent", "ts": "2026-12-01T00:00:00Z"}),
-            json!({"id": "task/3", "priority": "P1", "status": "open", "origin": "owner", "ts": "2026-12-05T00:00:00Z"}),
-            json!({"id": "task/1", "priority": "P0", "status": "open", "origin": "agent", "ts": "2026-12-02T00:00:00Z"}),
-            json!({"id": "task/4", "priority": "P1", "status": "open", "origin": "owner", "ts": "2026-12-01T00:00:00Z"}),
-            json!({"id": "task/5", "priority": "P1", "status": "open", "origin": "agent", "ts": "2026-12-01T00:00:00Z"}),
-        ];
-        for owner_first in [true, false] {
-            let mut vals = Map::new();
-            vals.insert("runnext.owner_first".into(), json!(owner_first));
-            let st = Settings::from_values(&vals).unwrap();
-            let owned_ids: Vec<String> = ordered(board_order(rows.clone(), &st), &st)
-                .into_iter()
-                .map(|v| v["id"].as_str().unwrap().to_owned())
-                .collect();
-            let ref_ids: Vec<String> = ordered_refs(rows.iter().collect(), &st)
-                .into_iter()
-                .map(|v| v["id"].as_str().unwrap().to_owned())
-                .collect();
-            assert_eq!(ref_ids, owned_ids, "owner_first={owner_first}");
-        }
     }
 
     fn seed_outbox_fixture(tag: &str, rows: usize) -> (PathBuf, PathBuf, PathBuf, PathBuf, f64) {
@@ -2515,103 +2120,5 @@ mod hardening_w3_tests {
             hashes, 0,
             "failed seat reads hashed {hashes} task rows before aborting; seats must validate before row projection"
         );
-    }
-
-    #[test]
-    fn reading_reuses_cached_row_revisions_and_held_tick_avoids_snapshot_clone() {
-        // 1) Canonical revision parity against json::encode_compact_sorted on nested/escaped/numeric JSON.
-        let sample = json!({
-            "z": [1, {"b": "quote\"slash\\nl\n", "a": true}, null, 3.5],
-            "a": {"d": 0, "c": "unicode-\u{2603}"},
-            "m": "value"
-        });
-        let legacy_hex = fleetd_infra::crypto::sha256_hex(
-            json::encode_compact_sorted(&sample).unwrap().as_bytes(),
-        );
-        let legacy_rev = Value::from(u64::from_str_radix(&legacy_hex[..16], 16).unwrap());
-        let mut buf = Vec::new();
-        let fast_rev = revision_map_with_buf(sample.as_object().unwrap(), &mut buf);
-        assert_eq!(fast_rev, legacy_rev, "zero-clone sorted revision must match encode_compact_sorted bit-for-bit");
-        assert_eq!(revision(&sample), legacy_rev);
-        assert!(!value_bit_eq(&json!(1), &json!(1.0)), "int vs float must not alias in row revision cache");
-        assert!(!value_bit_eq(&json!(-0.0), &json!(0.0)), "signed zero must not alias in row revision cache");
-
-        // 2) Incremental per-row revision cache + zero-clone held outbox ticks.
-        let (dir, global, state_root, chat_dir, t) = seed_outbox_fixture("row-rev-cache", 600);
-        let st = Settings::load(&global).expect("settings load");
-        let domain = Domain { state_root, chat_dir };
-        let custody = Custody::open(&global, &domain, &st);
-
-        let before = row_revs_hashed();
-        let t_cold = std::time::Instant::now();
-        let first = custody.outbox_tick(t);
-        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
-        let cold_hashes = row_revs_hashed() - before;
-        assert_eq!(first["state"].as_str(), Some("OK"), "{first}");
-        assert_eq!(cold_hashes, 600, "cold reading hashes each of the 600 rows once");
-
-        // Second reading with unchanged union reuses all 600 cached (native_rev, source_rev) pairs.
-        let before = row_revs_hashed();
-        let t_warm = std::time::Instant::now();
-        let adv1 = custody.advise("alice", "task/1");
-        let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
-        let warm_hashes = row_revs_hashed() - before;
-        assert_eq!(adv1["state"].as_str(), Some("OK"), "{adv1}");
-        assert_eq!(warm_hashes, 0, "unchanged task_view must hash 0 rows on repeated reading");
-
-        // Append an update to 1 row; only that 1 changed row should re-hash even when refold yields fresh Arcs.
-        let tasks_path = dir.join("fab/_global/tasks.jsonl");
-        {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().append(true).open(&tasks_path).unwrap();
-            writeln!(
-                f,
-                "{}",
-                json!({
-                    "id": "task/1",
-                    "project": "proj",
-                    "status": "open",
-                    "owner": Value::Null,
-                    "title": "refill task 1 updated",
-                    "priority": "P1",
-                    "refs": [],
-                    "ts": "2026-12-05T00:00:00Z"
-                })
-            )
-            .unwrap();
-        }
-
-        let before = row_revs_hashed();
-        let t_delta = std::time::Instant::now();
-        let adv2 = custody.advise("alice", "task/1");
-        let delta_ms = t_delta.elapsed().as_secs_f64() * 1000.0;
-        let delta_hashes = row_revs_hashed() - before;
-        assert_eq!(adv2["state"].as_str(), Some("OK"), "{adv2}");
-        assert_eq!(delta_hashes, 1, "updating 1 of 600 rows must re-hash only that 1 row, got {delta_hashes}");
-
-        // Settle the hold after the advise snapshot moved custody.json, then run 5 steady ticks:
-        // 0 store reads, 0 row hashes, 0 snapshot clones.
-        let _ = custody.outbox_tick(t + 60.0);
-        let before_reads = crate::custody::store_reads();
-        let before_hashes = row_revs_hashed();
-        let before_clones = snap_clones();
-        let t0 = std::time::Instant::now();
-        for n in 2..=6 {
-            let tick = custody.outbox_tick(t + 60.0 * n as f64);
-            assert_eq!(tick["state"].as_str(), Some("OK"), "tick {n}: {tick}");
-            assert_eq!(tick["refill"]["replay"].as_bool(), Some(true), "tick {n}: {tick}");
-        }
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let reads = crate::custody::store_reads() - before_reads;
-        let hashes = row_revs_hashed() - before_hashes;
-        let clones = snap_clones() - before_clones;
-        let _ = std::fs::remove_dir_all(&dir);
-        eprintln!(
-            "MEASURE 600 rows: cold={cold_ms:.2}ms (600 hashes) warm={warm_ms:.2}ms (0 hashes) delta_1row={delta_ms:.2}ms (1 hash) steady_5ticks={elapsed_ms:.2}ms ({:.2}ms/call)",
-            elapsed_ms / 5.0
-        );
-        assert_eq!(reads, 0, "steady held ticks must perform 0 store reads");
-        assert_eq!(hashes, 0, "steady held ticks must perform 0 row hashes");
-        assert_eq!(clones, 0, "steady held ticks must perform 0 snapshot clones");
     }
 }

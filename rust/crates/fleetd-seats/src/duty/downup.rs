@@ -193,3 +193,56 @@ pub fn seat_up_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], units: &dy
     }
     CliAnswer::out(0, vec![format!("fleet seat up: {seat}: {cleared}; proxy {done}")])
 }
+
+impl SeatsDuty {
+    /// Start again the proxy of each running seat whose own proxy is dead.
+    ///
+    /// A proxy stopped on purpose stays stopped: a desired-down seat, a seat whose rest stands (one that does not read
+    /// holds), and a seat with no live program, whose own start brings its proxy up. A rest that only says its provider's
+    /// wall stands (the wall door's own, or kind `wall`) holds nothing: without its proxy the seat cannot see the wall end. Both marks are read again just
+    /// before the act, and the down mark once more after it, so a `seat down` in flight always ends with no proxy.
+    pub fn revive_proxies(&self, spent: &BTreeSet<String>) -> Result<Vec<Value>, String> {
+        let Some(units) = self.proxy_units.as_deref() else { return Ok(Vec::new()) };
+        let raw = if self.fact_settings.is_some() { None } else { read_settings_map(&self.global_dir).ok() };
+        let setting = setting_lookup(self, &raw);
+        let setting_fn: crate::proxy::Setting<'_> = &setting;
+        let probe_s = setting("seats.proxy_probe_s").and_then(|v| v.as_f64()).ok_or("seats.proxy_probe_s has no answer")?;
+        let stopped = |record: &Map<String, Value>, seat: &str| crate::wake::rest::down_of(record).is_some()
+            || match crate::wake::read::rest_record(&self.global_dir, seat) {
+                crate::wake::Reader::Absent => false,
+                crate::wake::Reader::Read(rest) => {
+                    let walled = rest.kind.as_deref() == Some("wall")
+                        || (rest.by == crate::walldoor::BY && rest.role.as_deref() == Some(crate::walldoor::ROLE));
+                    !walled && !crate::wake::rest::over(&rest, record::now_epoch())
+                }
+                crate::wake::Reader::Unknown(_) => true,
+            };
+        let records = self.records()?;
+        let mut live: Option<crate::waketick::Live> = None;
+        let mut rows = Vec::new();
+        for (seat, record) in &records {
+            if crate::proxy::own(record).is_some() || stopped(record, seat) { continue; }
+            let Some(port) = crate::proxy::proxy_port(record) else { continue };
+            if units.answers(port, probe_s) { continue; }
+            // The process table is walked only once a proxy's port is silent.
+            let live = live.get_or_insert_with(|| crate::waketick::live_of(&self.walk_census_cached_with_records(&records)));
+            if !live.contains_key(seat) || !crate::proxy::dead(record, setting_fn, &self.proc_root, units) { continue; }
+            let mut row = json!({"seat": seat, "unit": crate::proxy::transient_unit(record), "pids": []});
+            if !spent.contains(seat) {
+                let Ok(Some(record)) = self.register().get_map(seat) else { continue };
+                if stopped(&record, seat) { continue; }
+                let done = crate::proxy::start(&record, setting_fn, &self.proc_root, units);
+                if self.register().get_map(seat).ok().flatten().is_some_and(|r| crate::wake::rest::down_of(&r).is_some()) {
+                    let wait_s = setting("seats.exit_wait_s").and_then(|v| v.as_f64()).unwrap_or(30.0);
+                    crate::proxy::stop(&record, setting_fn, wait_s, &self.proc_root, units, &crate::proxy::RealStop)?;
+                    continue;
+                }
+                row["rc"] = json!(i32::from(done.is_err()));
+                row["action"] = json!(if done.is_ok() { "started" } else { "unstartable" });
+                if let Err(why) = done { row["err"] = json!(why); }
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+}

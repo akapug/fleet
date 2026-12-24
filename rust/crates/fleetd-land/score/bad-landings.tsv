@@ -1,0 +1,51 @@
+# kind	bad	cure	catcher file	catcher test ('|' = any of them)	form	then	note
+# kind: P product, L lander or gate, M main red or stale. form: test = one test a chooser can name; check = a rule in checks/, the ledger or Clippy; none.
+# then: had = the test stood at the bad landing and could go red there; new = written or sharpened with the cure; blind = it stood but was not compiled in, or green on a wrong stand-in.
+P	85a7e940ba	e050c5918e	go/fabclient/closed_door_unit_test.go	TestAClosedDoorOnThisMachineCostsNoUnitAndIsAskedLessAndLess	test	new	430 waiting clients made 5,500 units
+P	f52f6f5f42	2da95b684b	rust/crates/fleetd-seats/src/duty/mod.rs	a_queued_kernel_ask_reads_no_more_over_a_long_transcript_than_a_short_one	test	new	a start read 128 MiB of transcript
+P	36f73abf12	5afae33a57	rust/crates/fleetd-console/src/registry.rs	the_shipped_write_routes_are_the_default_and_name_every_page_write	test	new	signed-in devices lost the owner controls
+P	0bb2c50831	29d5936284	rust/crates/fleetd-fab/src/probe.rs	@quiet build node at its ancestor cap	test	new	file cache counted as used memory
+P	bf6615d461	a335dc178a	rust/crates/fleetd-fab/tests/scratch_book_boot.rs	a_kind_measured_by_enough_sampled_runs_is_charged_its_own_peak_not_its_familys_prior	test	new	memory need never fell to a kind's own peak
+P	dbce168298	03512aef77	rust/crates/fleetd-front/tests/autoswitch_agy_binds.rs	orca_account_list_uses_runtime_socket_without_spawning_cli	test	blind	the stand-in answered what Orca never does
+P	94ad7f54d0	9ba59de784	rust/crates/fleetd-tasks/tests/owner.rs	owed_imports_through_the_store_the_front_proved_the_seat_in	test	new	a second, empty identity store
+P	314d578fa3	27c798ec47	rust/crates/fleetd-fab/tests/receipts_survive_restart.rs	a_replayed_submit_answers_the_same_job_after_each_of_two_restarts	test	new	a finished build admitted again after a restart
+P	3043aca863	4bca10af0e	-	-	none	new	the cure brought no test: older finished jobs read NOT_FOUND
+P	a7083746fc	d6c6287196	rust/crates/fleetd-seats/tests/hook_rows_follow_the_events_setting.rs	every_tool_an_adapter_maps_to_a_judged_name_fires_the_row	test	new	a secret file could be read unjudged
+P	90b5c184b5	218222383c	rust/crates/fleetd-tasks/tests/workgc.rs	a_landed_room_leaves_the_disk_and_not_for_the_trash	test	new	261 GB never deleted
+P	e62272a4e8	0875cbd6d2	rust/crates/fleetd-fab/tests/node_runner_env_git_parity.rs	declared_tmp_tmpfs_mb_sizes_the_job_tmpfs_the_runner_mounts	test	new	a node's declared tmpfs ignored
+P	8a5031b818	052e2833d7	rust/crates/fleetd-tasks/tests/current_dead_seat_sweep.rs	a_lifted_rest_returns_the_rows_the_sweep_handed_its_lead_to_the_seat	test	new	rows never came back after a rest
+P	46b34c85c0	cb6785a32f	rust/crates/fleetd-seats/tests/start_env_parity_1209.rs	row2_carry_budgets_ride_at_their_shipped_defaults	test	new	agents committed under a wrong identity
+P	e8abc83eda	565cafb3aa	-	-	none	new	a fix deleted three client patches, 1,276 lines
+P	af0aca0de6	537dd0b085	go/cmd/fabclient/main_test.go	@fab: exit=	test	new	the exit footer went missing
+P	b6d3e5d239	03cc2df86a	rust/crates/fleetd-release/tests/prebuilt_install.rs	the_shipped_install_upgrades_its_own_layout_and_refuses_a_foreign_one	test	new	the nightly refused every install it should upgrade
+P	30192687a5	82609f88db	rust/crates/fleetd-seats/tests/prior_setting_seat__start_model.rs	a_recorded_model_never_governs_a_resume_a_relaunch_or_a_spawn	test	new	the model chain deleted as dead code
+P	9c03e7dc13	08600117c2	rust/crates/fleetd-hooks/src/door_index.rs	@PARSES	test	new	100 MB/s read on one thread
+P	e1f252b05a	cf7eaa82bc	rust/crates/fleetd-front/src/fab_alarm.rs	claims_idle_stays_quiet_when_every_waiter_waits_there_on_disk|refusal_reads_rule_led_host_clauses	test	new	alarm nobody could act on
+L	9483f407d8	1b866e0b2d	scripts/land-handover-test	*	test	new	a handover left the lander dead
+L	faf58d9a4e	7ca2e44f39	scripts/land-test-preflight	*	test	new	tickets waited for the whole job
+L	94d77339a0	83f9c60ec5	scripts/land-test	stacked_pregate_tests	test	new	a red ticket rode the train again
+L	c29e328a91	be35a3a54c	scripts/land-test	land-test-inline	test	new	a regeneration dropped the prune
+L	1b866e0b2d	e1384a4ed6	rust/crates/fleetd-release/tests/current_land_repin.rs	a_unit_that_would_restart_an_older_lander_is_handed_over|a_unit_file_naming_an_older_checkout_is_handed_over	test	new	an old lander could come back
+L	25f3e65e74	b0712c72e2	go/staging/pillar_test.go	TestPillarJudgesEveryScenarioStepAsTheRunnerRunsIt	test	new	proven scenarios read as unproven
+L	a6c1795479	7c3251165d	scripts/land-gate-test	*	test	new	the gate checked a merge it did not make
+L	5ad17de81f	1409e0bf7e	-	-	none	new	the mutation runner said HELD without a test
+L	1494594ac5	103f3758d8	checks/unwired.go	UNWIRED_TEST	check	new	a test file compiled into nothing; a second reading of git disagrees: no bad landing
+L	aa66a2e89c	67cbc7ffe5	rust/crates/fleetd-gates/tests/train_tickets.rs	a_refused_runs_green_timing_unit_stands_only_on_a_co_signed_ticket	test	new	tickets' settings retired as unused
+M	2c77b29aa	92ceca0b04	-	clippy unused_mut	check	had	Clippy
+M	03e7c14ec	92ceca0b04	rust/crates/fleetd-store/tests/settings_prior_parity.rs	shipped_catalogs_match_prior_key_set	test	had	a setting without its allow row
+M	0acb261302	834fae8572	checks/budget.go	budget	check	had	line budget
+M	ecdca4a1b0	63243cceab	ledger/check.py	check_hotfixes	check	had	ledger row
+M	fce8c3d2ed	854693dcaa	ledger/check.py	STALE_GAP	check	had	ledger row
+M	a5cb4d8bca	e23bedd57e	rust/crates/fleetd-hooks/tests/duty6_polish.rs	@calls_at_once(	test	had	a test hung for 900 s
+M	3df88881c5	d9788b6597	rust/crates/fleetd-front/tests/duty11_resident_bodies.rs	registry_names_pass_publishes_names_hints_and_bumps_generation_on_change|registry_names_pass_publishes_error_envelope_when_unreadable_and_recovers	test	blind	bad only together: the test was compiled into nothing until 3221f0579f
+M	8a49d7a450	acf2c575f9	rust/crates/fleetd-fab/tests/placement_health_sensor.rs	stuck_detects_running_job_without_live_process_and_cures_to_unknown	test	had	red only on a box whose disk is 90 % full
+M	4ce082de92	5dbe740c5e	rust/crates/fleetd-tasks/tests/board.rs	*	test	had	red only beside a loaded suite
+M	99d6b35afc	d7f961d7ac	scripts/land-test	builder_gate_reuse_tests	test	new	bad only together: the fixture lacked a table this change began to read
+M	3d4c5ca92f	346253f773	rust/crates/fleetd-front/tests/bones_blackbox.rs	the_clock_at_rest_has_run_only_its_start_folds_each_with_its_trigger	test	had	it pinned a wake no test front mounts
+M	dbf864e304	9e72802180	rust/crates/fleetd-seats/tests/duty2_ledger_routes.rs	duty_two_gap_setting_rows_with_a_current_reader_are_stale	test	new	stale ledger rows
+M	c05363720b	784aad90ac	ledger/prior_front_inventory.py	UNPROVED	check	had	ledger anchor by line number
+M	81ce51b3fd	cb48fc7457	checks/defaultoff.go	default-off	check	had	a switch without its off record
+M	517ba2b09	59584940fe	-	-	none	new	a test module compiled twice; landed in one push with its cure
+M	cd13110860	55d97a6744	go/staging/scenarios	staging tasks, task-verbs	check	had	staging sent a retired flag
+M	4a1201f40c	64d32416b6	rust/crates/fleetd-fab/tests/gap_fab_dispatch_launch.rs	a_job_an_overrun_moved_off_its_node_is_placed_on_another_at_the_next_dispatch_round	test	had	the change's own test was red
+M	8ab30e0084	5b19c3d4b5	checks/admissions.go	test-presence	check	had	admission row for a check

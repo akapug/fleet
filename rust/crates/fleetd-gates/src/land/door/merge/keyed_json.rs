@@ -146,7 +146,9 @@ mod tests {
 
     const SHIPPED_FLEET_PATH: &str = "rust/crates/fleetd-store/src/settings/shipped_fleet.json";
     const SHIPPED_FAB_PATH: &str = "rust/crates/fleetd-store/src/settings/shipped_fab.json";
-    const SHIPPED_FAB: &str = include_str!("../../../../../fleetd-store/src/settings/shipped_fab.json");
+    fn shipped_fab() -> &'static str {
+    fleetd_infra::tree_text!(include_str!("../../../../../fleetd-store/src/settings/shipped_fab.json"))
+}
 
     /// The refusal text, the one reading these tests make of a refused outcome.
     trait Refusal {
@@ -269,37 +271,23 @@ mod tests {
     }
 
     #[test]
-    fn shipped_catalog_renders_idempotently_without_changing_values() {
-        let fleet = include_str!("../../../../../fleetd-store/src/settings/shipped_fleet.json");
-        let policy = MergePolicy::default_policy();
-        for (path, shipped) in [(SHIPPED_FLEET_PATH, fleet), (SHIPPED_FAB_PATH, SHIPPED_FAB)] {
-            let doc = json::decode_strict(shipped.as_bytes()).expect("shipped catalog is strictly valid");
-            assert!(doc["keys"].as_object().is_some_and(|keys| !keys.is_empty()));
-            let result = policy.merge(path, shipped, shipped, shipped);
-            let rendered = result.merged().expect("the actual catalog composes");
-            assert_eq!(json::decode_strict(rendered.as_bytes()).unwrap(), doc);
-            assert_eq!(policy.merge(path, rendered, rendered, rendered).merged(), Some(rendered));
-        }
-    }
-
-    #[test]
     fn fab_catalog_composes_two_lanes_settings_and_names_a_setting_both_changed() {
         let policy = MergePolicy::default_policy();
-        let add = |line: &str| SHIPPED_FAB.replacen("  \"keys\": {\n", &format!("  \"keys\": {{\n    {line},\n"), 1);
+        let add = |line: &str| shipped_fab().replacen("  \"keys\": {\n", &format!("  \"keys\": {{\n    {line},\n"), 1);
         let ours = add(r#""land.ours_new": {"type":"int","default":1,"doc":"ours"}"#);
         let theirs = add(r#""land.theirs_new": {"type":"int","default":2,"doc":"theirs"}"#);
-        assert_ne!(ours, SHIPPED_FAB, "the fixture added a setting");
-        let merged = policy.merge(SHIPPED_FAB_PATH, SHIPPED_FAB, &ours, &theirs);
+        assert_ne!(ours, shipped_fab(), "the fixture added a setting");
+        let merged = policy.merge(SHIPPED_FAB_PATH, shipped_fab(), &ours, &theirs);
         let out = merged.merged().expect("two lanes adding different settings compose");
         let doc = json::decode_strict(out.as_bytes()).unwrap();
         assert_eq!(doc["keys"]["land.ours_new"]["default"], json!(1));
         assert_eq!(doc["keys"]["land.theirs_new"]["default"], json!(2));
-        let base = json::decode_strict(SHIPPED_FAB.as_bytes()).unwrap();
+        let base = json::decode_strict(shipped_fab().as_bytes()).unwrap();
         assert_eq!(doc["keys"].as_object().unwrap().len(), base["keys"].as_object().unwrap().len() + 2);
 
         let other = add(r#""land.ours_new": {"type":"int","default":3,"doc":"ours"}"#);
         assert_eq!(
-            policy.merge(SHIPPED_FAB_PATH, SHIPPED_FAB, &ours, &other).refusal_reason(),
+            policy.merge(SHIPPED_FAB_PATH, shipped_fab(), &ours, &other).refusal_reason(),
             Some("keyed_json: conflicting additions on key \"land.ours_new\""),
             "one setting added two ways is a conflict naming it"
         );

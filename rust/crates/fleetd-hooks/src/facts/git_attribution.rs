@@ -360,7 +360,7 @@ fn spawn_ls_remote_refresh(key: LsRemoteKey, at: &str, destination: &str, patter
             let _guard = RefreshGuard { key: spawn_key.clone() };
             let pat_refs: Vec<&str> = pats_owned.iter().map(String::as_str).collect();
             let bg_budget = Budget { deadline: Instant::now() + LS_REMOTE_BG_TIMEOUT };
-            match fetch_ls_remote_oids(&at_owned, &dest_owned, &pat_refs, bg_budget) {
+            match fleetd_infra::dutyio::fold("git-ls-remote-refresh", || fetch_ls_remote_oids(&at_owned, &dest_owned, &pat_refs, bg_budget)) {
                 Ok(oids) => {
                     let mut cache = ls_remote_cache().lock().unwrap_or_else(|e| e.into_inner());
                     cache.tick = cache.tick.wrapping_add(1);
@@ -409,6 +409,21 @@ fn refreshed_oids(key: &LsRemoteKey, budget: Budget) -> Option<Arc<Vec<String>>>
     let (refreshing, _) = ended.wait_timeout_while(refreshing, wait, |keys| keys.contains(key)).unwrap_or_else(|e| e.into_inner());
     drop(refreshing);
     fresh_ls_remote(key)
+}
+
+/// Whether `tips` fit under the cap of a tips answer (`git.published_tips`, `git.other_remote_tips`: one cap), with room
+/// for its other fields.
+pub(super) fn tips_fit_answer(ctx: &LiveFactContext, tips: &[String]) -> bool {
+    let cap = ctx.caps.cap_for("git.published_tips").min(ctx.caps.cap_for("git.other_remote_tips"));
+    tips.iter().map(|t| t.len() + 3).sum::<usize>() + (8 << 10) <= cap
+}
+
+/// The one way out for tips past the cap: an answer over it leaves the rule unanswered, which allows the push. They are
+/// bounded to the push ([`attribution_clean::bound_for_push`]); None where that fails or is too long as well, and the
+/// caller then vouches for nothing.
+fn tips_within_cap(ctx: &LiveFactContext, at: &str, target: Option<&str>, tips: Vec<String>, budget: Budget) -> Option<Vec<String>> {
+    if tips_fit_answer(ctx, &tips) { return Some(tips); }
+    attribution_clean::bound_for_push(ctx, at, target, &tips, budget).filter(|bound| tips_fit_answer(ctx, bound))
 }
 
 /// Whether the push at `at` sends a credited commit that `published` does not cover: what the rule would refuse.
@@ -811,8 +826,7 @@ pub(crate) fn read_git_published_tips(ctx: Option<&LiveFactContext>, args: &Valu
     let was_fresh = network.as_ref().is_some_and(|key| fresh_ls_remote(key).is_some());
     let (mut ok, mut commits) = match live_commits(at, &destination, budget, &patterns) {
         Ok(commits) => (true, commits),
-        Err(LiveErr::Truncated) => return Err("git.published_tips output truncated".into()),
-        Err(LiveErr::Unreadable) => (false, tracking_commits(at, &target, &destination, budget)),
+        Err(LiveErr::Truncated | LiveErr::Unreadable) => (false, tracking_commits(at, &target, &destination, budget)),
     };
     // A network destination answers from what is held, so a first or stale read can miss commits it already has. That
     // costs nothing while the push is clean past them; one it would refuse waits for the read under way. A read that
@@ -829,6 +843,11 @@ pub(crate) fn read_git_published_tips(ctx: Option<&LiveFactContext>, args: &Valu
         if let Some(bound) = ctx.and_then(|c| attribution_clean::bound_for_push(c, at, named.as_deref(), &commits, budget)) {
             commits = bound;
         }
+    }
+    if let Some(ctx) = ctx {
+        let fit = tips_within_cap(ctx, at, named.as_deref(), commits, budget);
+        ok &= fit.is_some();
+        commits = fit.unwrap_or_default();
     }
     Ok(json!({ "ok": ok, "commits": commits, "target": target, "destination": destination }))
 }
@@ -886,7 +905,6 @@ pub(crate) fn read_git_other_remote_tips(ctx: Option<&LiveFactContext>, args: &V
         None => {
             let (rc, out) = match run_attr_git_budget(at, &["remote"], None, budget) {
                 Ok(res) => res,
-                Err(AttrGitErr::Truncated) => return Err("git.other_remote_tips output truncated".into()),
                 Err(_) => return Ok(json!([])),
             };
             if rc != 0 { return Ok(json!([])); }
@@ -903,7 +921,6 @@ pub(crate) fn read_git_other_remote_tips(ctx: Option<&LiveFactContext>, args: &V
             None => {
                 let (rc, fetched) = match run_attr_git_budget(at, &["remote", "get-url", "--all", "--", name], None, budget) {
                     Ok(res) => res,
-                    Err(AttrGitErr::Truncated) => return Err("git.other_remote_tips output truncated".into()),
                     Err(_) => continue,
                 };
                 if rc != 0 { continue; }
@@ -916,11 +933,15 @@ pub(crate) fn read_git_other_remote_tips(ctx: Option<&LiveFactContext>, args: &V
         if !verified { continue; }
         match live_commits(at, &urls[0], budget, &["refs/heads/*", "refs/tags/*"]) {
             Ok(commits) => extra.extend(commits),
-            Err(LiveErr::Truncated) => return Err("git.other_remote_tips output truncated".into()),
-            Err(LiveErr::Unreadable) => {}
+            Err(LiveErr::Truncated | LiveErr::Unreadable) => {} // it lends nothing
         }
     }
-    Ok(Value::Array(extra.into_iter().map(Value::String).collect()))
+    let extra: Vec<String> = extra.into_iter().collect();
+    let extra = match ctx {
+        Some(ctx) => tips_within_cap(ctx, at, target, extra, budget).unwrap_or_default(),
+        None => extra,
+    };
+    Ok(json!(extra))
 }
 
 const SCAN_COMMITS_CACHE_MAX: usize = 256;
@@ -989,7 +1010,23 @@ fn scan_commits_key(
     Some((common, revs, excl_digest, cap, words.to_owned()))
 }
 
+/// The credit a scan of this hook call read, by what it scanned: `(at, revs)`, `[sha, said]`.
+pub(crate) type CreditRead = std::sync::Mutex<HashMap<(String, Vec<String>), Value>>;
+
+/// `git.scan_commits`. A credit once read in this call stands until a scan that ran no longer finds it: a later scan of
+/// the same revs that git could not run (its time ran out, a tip failed it) answers that credit, never "cannot tell", which
+/// allows the push. Where no scan of the call read one, a failed scan is still null: nothing says the push carries any.
 pub(crate) fn read_git_scan_commits(ctx: Option<&LiveFactContext>, args: &Value) -> Result<Value, String> {
+    let answer = scan_commits(ctx, args)?;
+    let Some(ctx) = ctx else { return Ok(answer); };
+    let key = (args["at"].as_str().unwrap_or_default().to_string(), req_str_list(args.as_object().ok_or("git.scan_commits wants object")?, "revs", "git.scan_commits")?);
+    let mut read = ctx.credit_read.lock().unwrap_or_else(|e| e.into_inner());
+    if answer["rc"] != json!(0) { return Ok(read.get(&key).cloned().unwrap_or(answer)); }
+    if answer["hit"].is_null() { read.remove(&key); } else { read.insert(key, answer.clone()); }
+    Ok(answer)
+}
+
+fn scan_commits(ctx: Option<&LiveFactContext>, args: &Value) -> Result<Value, String> {
     let obj = args.as_object().ok_or("git.scan_commits wants object")?;
     let at = obj.get("at").and_then(Value::as_str).ok_or("git.scan_commits wants at: string")?;
     let revs = req_str_list(obj, "revs", "git.scan_commits")?;
@@ -1160,6 +1197,9 @@ pub(crate) fn read_git_scan_commits(ctx: Option<&LiveFactContext>, args: &Value)
 
 const SCAN_FORMAT: &str = "--format=%x1e%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B";
 
+/// Characters of a credit line an answer carries; the refusal shows 120.
+const SAID_MAX: usize = 1024;
+
 fn find_credit_hit(out: &str, marks: &[String], models: &[String]) -> Option<(String, String)> {
     for row in out.split('\x1e') {
         let mut parts = row.splitn(6, '\x00');
@@ -1168,7 +1208,8 @@ fn find_credit_hit(out: &str, marks: &[String], models: &[String]) -> Option<(St
         let author = format!("{an} <{ae}>");
         let committer = format!("{cn} <{ce}>");
         if let Some(said) = credit(msg, &author, &committer, marks, models) {
-            return Some((sha.to_owned(), said));
+            // Cut: a credit line longer than the answer's cap would leave the rule unanswered.
+            return Some((sha.to_owned(), said.chars().take(SAID_MAX).collect()));
         }
     }
     None
@@ -2142,7 +2183,7 @@ mod tests {
         assert_eq!(ssh_count(), 2, "fresh post-refresh hit must trigger 0 new ssh invocations");
 
         // 4. Verify heap registration with finite bound.
-        let reading = crate::facts::heap_test::cache_reading("hooks.git_attribution.ls_remote");
+        let reading = crate::census_row::of("hooks.git_attribution.ls_remote", fleetd_infra::heap::registered);
         assert_eq!(reading.bound, Some(LS_REMOTE_CACHE_MAX));
         assert!(reading.entries >= 1, "heap reading must report live entries: {reading:?}");
     }
@@ -2318,5 +2359,69 @@ mod tests {
         age_ls_remote_cache_entry(&key, LS_REMOTE_CACHE_TTL + Duration::from_secs(1));
         let stale = read_git_published_tips(Some(&ctx), &ask).unwrap();
         assert_eq!((&stale["ok"], &stale["commits"]), (&json!(true), &json!([theirs])), "{stale}");
+    }
+
+    /// Tips that do not fit and cannot be bounded to the push (its source is unreadable), or whose bound is itself too
+    /// long (a merge of many published branches), vouch for nothing: an answer over the cap would allow the push.
+    #[test]
+    fn tips_that_neither_fit_nor_bound_vouch_for_nothing() {
+        let tmp = TmpDir::new("no-fit");
+        let bare = tmp.path().join("origin.git");
+        fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "-q", "--bare"]);
+        let repo = tmp.path().join("work");
+        init_repo(&repo);
+        let repo = fs::canonicalize(&repo).unwrap();
+        let base = commit(&repo, "base.txt", "0\n", "base");
+        let mut merge = vec!["commit-tree".to_string(), "HEAD^{tree}".into(), "-m".into(), "merge".into()];
+        for i in 0..8 {
+            let tip = git(&repo, &["commit-tree", "HEAD^{tree}", "-p", &base, "-m", &format!("branch {i}")]);
+            git(&repo, &["push", "-q", bare.to_str().unwrap(), &format!("{tip}:refs/heads/b{i}")]);
+            merge.extend(["-p".into(), tip]);
+        }
+        let merged = git(&repo, &merge.iter().map(String::as_str).collect::<Vec<_>>());
+        git(&repo, &["update-ref", "refs/heads/main", &merged]);
+        git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        let ask = |command: &str| {
+            let mut ctx = push_ctx(&repo, command);
+            let mut caps = super::super::FactCaps::default();
+            // Room for five commit ids.
+            caps.per_fact_json_bytes.insert("git.published_tips".into(), (8 << 10) + 5 * 43);
+            ctx.caps = std::sync::Arc::new(caps);
+            read_git_published_tips(Some(&ctx), &json!({ "at": repo.to_str().unwrap(), "target": "origin", "seconds": 30.0 })).unwrap()
+        };
+        let long_bound = ask("git push origin main");
+        git(&repo, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+        let no_bound = ask("git push origin main $MORE");
+        let of = |answer: &Value| json!([answer["ok"], answer["commits"]]);
+        assert_eq!([of(&long_bound), of(&no_bound)], [json!([false, []]), json!([false, []])], "[long bound, no bound]");
+    }
+
+    /// The rule scans a credited push again past an upstream's tips. That second scan can fail (its time ran out, a tip
+    /// is not here), and "cannot tell" allowed the push although the first had read a credit.
+    #[test]
+    fn a_credit_once_read_outlives_a_later_scan_that_fails() {
+        let tmp = TmpDir::new("credit-stands");
+        let repo = tmp.path().join("work");
+        init_repo(&repo);
+        let base = commit(&repo, "base.txt", "0\n", "base");
+        let bad = commit(&repo, "bad.txt", "1\n", "bad\n\nCo-Authored-By: Claude <bot@example.com>");
+        let ctx = push_ctx(&repo, "git push origin main");
+        let scan = |revs: &str, past: &str, seconds: f64| {
+            read_git_scan_commits(Some(&ctx), &json!({
+                "at": repo.to_str().unwrap(), "revs": [revs], "excluded": [past], "cap": 200, "seconds": seconds,
+                "marks": ["anthropic"], "models": ["claude"],
+            }))
+            .unwrap()
+        };
+        let absent = "1".repeat(40);
+        assert_ne!(scan(&bad, &absent, 30.0)["rc"], json!(0), "no scan has read a credit yet");
+        let first = scan(&bad, &base, 30.0);
+        assert_eq!(first["hit"][0], json!(bad), "{first}");
+        assert_eq!(scan(&bad, &absent, 30.0), first, "a tip git does not have");
+        assert_eq!(scan(&bad, &"2".repeat(40), 1e-6), first, "no time left");
+        assert_ne!(scan("main~1", &absent, 30.0)["rc"], json!(0), "another push keeps its own answer");
+        assert_eq!(scan(&bad, &bad, 30.0)["hit"], json!(null), "a scan that ran clears it");
+        assert_ne!(scan(&bad, &absent, 30.0)["rc"], json!(0), "and it stays cleared");
     }
 }

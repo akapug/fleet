@@ -1,0 +1,1487 @@
+//! A. Everything around the merge: what a change must have before main, and what the log says of it after.
+//!
+//! `enter_merge` merges and swaps. Between the two stands `Way::pass`, outside every lock, and nothing but the change's own
+//! secret scan and type check takes time there. No test is asked for one change alone: those chosen for it are named in its
+//! row and run behind it, on a newer head. For a change with a danger the first of them start beside the type check: one that is
+//! red by the time that has passed, and green on main without the change, keeps it out. Nobody waits for them.
+//!
+//! What passed before main moved still counts after it as long as the text merges (`Joined::Behind`): the head that comes of it
+//! is type-checked behind the change (`joined`, `engine`), or in a busy project a check slower than the landings would never
+//! end. Where main does not build now, nobody waits for that: a change is checked on the newest head that did build, plus
+//! itself, and that pass counts as on any older main; it is merged onto main as it is and goes in ([crate::joined::RedFlows]
+//! bounds it). One that holds commits of main newer than that head, or clashes with it, is checked on main itself; who fails
+//! there for another's fault waits until main is mended. So it is for a danger that was read: the read is of its own commit, or of an
+//! older one that holds the same change (`same_change`), and does not depend on main. What the newest merge touches is looked at each time, and a danger that was not there before is judged anew.
+//!
+//! So it is for one that deletes too: when main does not build with it, a person's word takes it out like any other change. Only
+//! a migration one way has to pass on the very tree that goes in, or what came between touches none of its parts: what ran
+//! once does not run back. The same holds for every change under `Joined::Door`.
+//!
+//! Main is the truth. The commit message carries what the log needs, and one routine writes the rows, in main's own order,
+//! for every commit since the last one the log names: our own landing, another way in, or one we died on.
+
+mod book;
+mod history;
+pub(crate) mod parts;
+mod same_change;
+mod together;
+
+use crate::danger;
+use crate::desk::{branch_of, seat_of};
+use crate::engine::FALL_WORD;
+use crate::joined::RedFlows;
+use crate::enter_merge::{Before, Merge, Merged, Merger, Pass, Passing, Repo, Take, Went};
+use crate::kinds::*;
+use crate::log::{Event, Log};
+use crate::seams::{Ask, Choose, Enter, For, Lack, Road, Run, Time};
+use crate::watch::{NOT_IN, NOT_READ};
+use crate::words;
+use book::{Book, Lost, Stay};
+use parts::Parts;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
+use together::{Checking, Line};
+
+/// A main that stays unread is written down again after this long, so that whoever watches sees it last.
+const UNREAD_AGAIN_MS: u64 = 60_000;
+/// So much is kept of why main did not take a change.
+const WHY_LEN: usize = 300;
+/// Cap on cached commit -> `Arc<Parts>` entries per door so memory stays bounded.
+const PARTS_CACHE_MAX: usize = 1024;
+/// Cap on distinct raw `parts` command outputs cached for content deduplication.
+const PARTS_TEXT_MAX: usize = 32;
+
+#[derive(Default)]
+struct PartsCache {
+    by_commit: HashMap<Oid, Arc<Parts>>,
+    by_text: HashMap<Vec<u8>, Arc<Parts>>,
+    whole: Option<Arc<Parts>>,
+}
+
+impl PartsCache {
+    fn insert_commit(&mut self, commit: Oid, parts: Arc<Parts>) {
+        if self.by_commit.len() >= PARTS_CACHE_MAX && !self.by_commit.contains_key(&commit) {
+            self.by_commit.clear();
+        }
+        self.by_commit.insert(commit, parts);
+    }
+}
+
+/// Settings of the door itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    /// One door check or chosen test, its wait for a free place with it.
+    pub check_ms: u64,
+    /// How often main may move under one change before the answer is a fault.
+    pub swaps: u32,
+    /// How many later landings are looked at to name the one a conflict is with.
+    pub names: usize,
+    /// So many type checks run at once: what mends main first, then the change that has waited longest. More at once than the
+    /// boxes can do only moves the queue to where nobody keeps that order. Never more than there are rooms
+    /// ([Run::at_once]). None: every check starts as it comes.
+    #[serde(default)]
+    pub checks_at_once: Option<usize>,
+    /// After so many passed checks lost to main's moving a change has the road: nobody else goes in until it is in or out, or
+    /// [Way::road_ms] is over. 0: never.
+    #[serde(default = "road_after")]
+    pub road_after: u32,
+    /// Up to so many plain changes that wait for one of [checks_at_once](Self::checks_at_once) are merged one on the other, and
+    /// one type check answers for all of them ([together]). 0: each is checked by itself.
+    #[serde(default)]
+    pub together: usize,
+    /// How long changes go on into a main that does not build, checked on the last head that did.
+    #[serde(default)]
+    pub red_flows: RedFlows,
+}
+
+pub const ROAD_AFTER: u32 = 2;
+fn road_after() -> u32 {
+    ROAD_AFTER
+}
+
+/// The other parts, as the door uses them. Who may hand in is asked before: `right` reads it from the caller's key.
+pub struct Others<'a> {
+    pub run: Arc<dyn Run + 'a>,
+    /// Runs the first chosen tests of a danger beside its type check, and may go on when the change is on main. None: they run
+    /// behind it, as every other change's.
+    pub beside: Option<Arc<dyn Run>>,
+    pub choose: Arc<dyn Choose + 'a>,
+    pub log: Arc<dyn Log + 'a>,
+    pub time: Arc<dyn Time + 'a>,
+}
+
+pub struct Door<'a> {
+    project: Project,
+    limits: Limits,
+    git: Merger,
+    others: Others<'a>,
+    /// The newest commit of main that the log names. Held while rows of landings are written.
+    main: Mutex<Oid>,
+    book: RwLock<Book>,
+    /// What we know of a commit that is on its way to main, for its row.
+    made: Mutex<HashMap<Oid, Made>>,
+    /// Cached project parts per commit, deduplicated by raw output so identical part graphs share one `Arc<Parts>`.
+    parts: Mutex<PartsCache>,
+    line: Line,
+    /// Changes that have passed and are not on main yet, and since when.
+    ready: Mutex<BTreeMap<ChangeId, u64>>,
+    /// Where each change on its way stands now.
+    stand: Mutex<BTreeMap<ChangeId, Stand>>,
+    /// Chosen tests of dangers that had no answer yet when the type check had one.
+    late: Mutex<Vec<Look>>,
+    /// When it was last written that main is not read.
+    unread_ms: AtomicU64,
+}
+
+#[derive(Clone)]
+struct Stand {
+    /// So many checks were begun for it: each after the first because main moved, or a box gave no answer.
+    checks: u32,
+    at: Step,
+    since_ms: u64,
+}
+
+#[derive(Clone)]
+enum Step {
+    /// It waits for its turn to be checked.
+    Turn,
+    /// This check runs, on this commit.
+    Check(&'static str, Oid),
+    Passed,
+    /// This other change goes before it.
+    Behind(String),
+}
+
+type Look = std::thread::JoinHandle<Vec<Proof>>;
+/// So many of its chosen tests are asked beside the type check of a danger, all from the part of the likeliest: each part more
+/// is one more to build, and twenty from everywhere build the whole project and answer minutes after the change is in.
+const BESIDE: usize = 20;
+
+#[derive(Clone)]
+struct Made {
+    touched: Touched,
+    chosen: Vec<TestId>,
+    waited: Vec<Waited>,
+}
+
+/// Stands in the message of every commit made here.
+#[derive(Debug, Serialize, Deserialize)]
+struct Record {
+    change: ChangeId,
+    author: String,
+    asked_at_ms: u64,
+    #[serde(default)]
+    undoes: Option<ChangeId>,
+    #[serde(default)]
+    because: Option<Because>,
+    /// What it was merged over, when a part of it had been on main before and went out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    over: Option<Oid>,
+}
+/// How often a change that waits for main to build again looks.
+const MENDED: std::time::Duration = std::time::Duration::from_millis(50);
+const RECORD: &str = "Land-Record: ";
+
+impl Record {
+    /// `gone` is the commit that a take-out takes back: other readers of main know a revert by Git's own line.
+    fn message(&self, gone: Option<&Oid>) -> Result<String, Fault> {
+        let word = |id: &ChangeId| id.0.split_whitespace().collect::<Vec<_>>().join(" ");
+        let first = match (&self.undoes, &self.because) {
+            (Some(gone), Some(Because::Test(test))) => format!("take out {}: {test} is red", word(gone)),
+            (Some(gone), Some(Because::Word { by, .. })) => format!("take out {}: {by} said so", word(gone)),
+            _ => format!("land {}", word(&self.change)),
+        };
+        let row = serde_json::to_string(self).map_err(|e| Fault(e.to_string()))?;
+        let reverts = gone.map_or(String::new(), |c| format!("This reverts commit {c}.\n\n"));
+        Ok(format!("{first}\n\n{reverts}{RECORD}{row}\n"))
+    }
+    fn read(message: &str) -> Option<Self> {
+        message.lines().rev().find_map(|l| l.strip_prefix(RECORD)).and_then(|row| serde_json::from_str(row).ok())
+    }
+}
+
+/// One change on its way: an author's, or one going out (`change` is None).
+struct Way<'a> {
+    door: &'a Door<'a>,
+    record: &'a Record,
+    change: Option<&'a Change>,
+    take: &'a Take,
+    /// The free place at the checks that it stood for, until its check takes it.
+    place: Mutex<Option<Checking<'a>>>,
+    /// It has passed, and those that are checked together let it go first.
+    way: Mutex<Option<Passing<'a>>>,
+    at: Mutex<At>,
+    /// How long its own type check took, the last time that it passed.
+    own_ms: AtomicU64,
+    /// Whether another family read this very change as an older commit, once somebody had to ask.
+    read_as: OnceLock<bool>,
+}
+
+#[derive(Default)]
+struct At {
+    /// The last tree that passed, and when.
+    passed: Option<(Merged, Made)>,
+    /// Types ran on the last good head, not the merge waiting to go in.
+    on_good: bool,
+    at_ms: u64,
+    refused: Option<Refusal>,
+    waited: Vec<Waited>,
+    /// It was checked with others and finds out by itself now.
+    alone: bool,
+}
+
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<'a> Door<'a> {
+    /// Opens the door of one repository over its store. Landings of main that the log does not name are written first; an
+    /// empty log starts at the head.
+    pub fn open(project: Project, store: &Path, limits: Limits, others: Others<'a>) -> Result<Self, Fault> {
+        let own = store.join(".git");
+        let store = if own.exists() { own } else { store.to_owned() };
+        let (remote, trunk) = (Some(project.url.clone()), project.trunk.clone());
+        let guard = project.guard.clone();
+        let mut git = Merger::new(Repo { store, remote, trunk, joins: project.joins.clone(), name: String::new(), email: String::new(), swaps: limits.swaps, guard });
+        git.road_after = limits.road_after;
+        // Asked now, before any check has run for nothing, and again at every push.
+        git.guard().map_err(Fault)?;
+        let mut book = Book::default();
+        book.read(others.log.after(0, usize::MAX)?);
+        let head = git.head().map_err(Fault)?;
+        let known = book.last.clone();
+        let main = Mutex::new(known.clone().unwrap_or_else(|| head.clone()));
+        let door = Self { project, limits, git, others, main, book: RwLock::new(book), made: Mutex::default(), parts: Mutex::default(), line: Line::default(), ready: Mutex::default(), stand: Mutex::default(), late: Mutex::default(), unread_ms: AtomicU64::new(0) };
+        if known.is_none() {
+            door.write_down(&history::commit(&door.git, &head).map_err(Fault)?)?;
+        }
+        door.catch_up(&head)?;
+        let owed = door.book().owed();
+        for commit in owed {
+            door.tell_out(&history::commit(&door.git, &commit).map_err(Fault)?)?;
+        }
+        Ok(door)
+    }
+
+    /// Writes down what is on main and not in the log, and the answers that came too late for the door.
+    pub fn follow(&self) -> Result<(), Fault> {
+        let ended: Vec<Look> = held(&self.late).extract_if(.., |look| look.is_finished()).collect();
+        let late: Vec<Event> = ended.into_iter().flat_map(|look| look.join().unwrap_or_default()).map(Event::Answered).collect();
+        if !late.is_empty() {
+            self.others.log.append_all(self.now(), late)?;
+            self.read_log()?;
+        }
+        match self.git.head() {
+            Ok(head) => self.catch_up(&head),
+            Err(why) => {
+                let now = self.now();
+                if now.saturating_sub(self.unread_ms.load(Ordering::Relaxed)) >= UNREAD_AGAIN_MS {
+                    self.unread_ms.store(now, Ordering::Relaxed);
+                    self.tried(NOT_READ, &why)?;
+                }
+                Err(Fault(why))
+            }
+        }
+    }
+
+    /// One row for whoever watches: main took nothing, or gave nothing, and why.
+    fn tried(&self, what: &str, why: &str) -> Result<(), Fault> {
+        let words: Vec<&str> = why.split_whitespace().collect();
+        let did = format!("{what}: {}", words.join(" ").chars().take(WHY_LEN).collect::<String>());
+        self.append(Event::Beat { part: "enter".into(), round: 0, did, ended: None })
+    }
+
+    /// The changes that passed longer ago than this and have not landed: the way to main is blocked behind the checks.
+    pub fn stalls(&self, over_ms: u64) -> Vec<String> {
+        let now = self.now();
+        let road = self.road().map_or(String::new(), |r| format!(": {r}"));
+        held(&self.ready).iter().filter(|(_, since)| now.saturating_sub(**since) > over_ms).map(|(c, since)| format!("{} passed {} s ago and is not on main{road}", c.0, now.saturating_sub(*since) / 1000)).collect()
+    }
+
+    /// What each change on its way waits for now, in words, and since when.
+    pub fn waits_on(&self) -> BTreeMap<ChangeId, (String, u64)> {
+        let road = self.road().map_or(String::new(), |r| format!(": {r}"));
+        let words = |s: &Stand| {
+            let now = match &s.at {
+                Step::Turn => "waits for its turn to be checked".into(),
+                Step::Check(what, on) => self.others.run.at(on).map_or((*what).into(), |at| format!("{what} {at}")),
+                Step::Passed => format!("its checks have passed, and it goes on main next{road}"),
+                Step::Behind(who) => format!("stands behind {who}"),
+            };
+            if s.checks > 1 { format!("{now} (check {}, main has moved since the first)", s.checks) } else { now }
+        };
+        let stand = held(&self.stand).clone();
+        stand.into_iter().map(|(c, s)| (c, (words(&s), s.since_ms))).collect()
+    }
+
+    fn stands(&self, change: &ChangeId, at: Step) {
+        let since_ms = self.now();
+        let mut all = held(&self.stand);
+        let stand = all.entry(change.clone()).or_insert(Stand { checks: 0, at: Step::Turn, since_ms });
+        stand.checks += u32::from(matches!(at, Step::Check(..)));
+        (stand.at, stand.since_ms) = (at, since_ms);
+    }
+
+    fn now(&self) -> u64 {
+        self.others.time.now_ms()
+    }
+
+    fn book(&self) -> RwLockReadGuard<'_, Book> {
+        self.book.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn append(&self, event: Event) -> Result<(), Fault> {
+        self.others.log.append(self.now(), event)?;
+        self.read_log()
+    }
+
+    fn read_log(&self) -> Result<(), Fault> {
+        let mut book = self.book.write().unwrap_or_else(PoisonError::into_inner);
+        let new = self.others.log.after(book.read_to(), usize::MAX)?;
+        book.read(new);
+        Ok(())
+    }
+
+    /// Writes the row of every commit main took up to this one.
+    fn catch_up(&self, to: &Oid) -> Result<(), Fault> {
+        let mut main = held(&self.main);
+        if self.book().at(to).is_some() {
+            return Ok(());
+        }
+        for c in history::since(&self.git, &main, to).map_err(Fault)? {
+            self.write_down(&c)?;
+            *main = c.place.commit;
+        }
+        Ok(())
+    }
+
+    fn write_down(&self, c: &history::Commit) -> Result<(), Fault> {
+        let made = held(&self.made).get(&c.place.commit).cloned();
+        let made = match made {
+            Some(made) => made,
+            None => {
+                let paths = self.git.between(&c.place.parent, &c.place.commit).map_err(Fault)?;
+                let touched = self.touched(paths, self.parts_at(&c.place.commit)?.as_ref(), &c.place);
+                let chosen = self.choose(&c.place, &touched);
+                Made { touched, chosen, waited: vec![] }
+            }
+        };
+        let (change, author, asked_at_ms, undoes) = match Record::read(&c.message) {
+            Some(r) => (r.change, r.author, r.asked_at_ms, r.undoes),
+            None => (ChangeId(c.place.commit.to_string()), c.author.clone(), c.at_ms, None),
+        };
+        let out = undoes.is_some();
+        let Made { touched, chosen, waited } = made;
+        self.append(Event::Landed(Landed { change, author, place: c.place.clone(), touched, chosen, asked_at_ms, waited, undoes }))?;
+        held(&self.made).remove(&c.place.commit);
+        if out { self.tell_out(c) } else { Ok(()) }
+    }
+
+    /// The rows by which the authors hear that their changes are out: those that were in only through this one, then its own.
+    fn tell_out(&self, c: &history::Commit) -> Result<(), Fault> {
+        match Record::read(&c.message) {
+            Some(Record { undoes: Some(change), because: Some(because), .. }) => {
+                let with = self.book().went_with(&change, &c.place.commit);
+                for other in with {
+                    let why = format!("it was in only through {}, which went out {because}; enter it again as it is, and it lands by itself", change.0);
+                    self.append(Event::TakenOut { change: other, commit: c.place.commit.clone(), because: Because::Word { by: FALL_WORD.into(), why } })?;
+                }
+                let untold = self.book().untold.contains_key(&c.place.commit);
+                if untold { self.append(Event::TakenOut { change, commit: c.place.commit.clone(), because }) } else { Ok(()) }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn choose(&self, place: &Place, touched: &Touched) -> Vec<TestId> {
+        self.others.choose.choose(place, touched, &self.book().past, self.project.chosen_core_ms).tests.into_iter().map(|p| p.test).collect()
+    }
+
+    /// The project's command runs in the store, with {commit} filled in, and checks nothing out.
+    fn parts_at(&self, commit: &Oid) -> Result<Arc<Parts>, Fault> {
+        let mut words = self.project.parts.iter().map(|w| w.replace("{commit}", commit.as_str()));
+        let Some(program) = words.next() else {
+            let mut cache = held(&self.parts);
+            return Ok(cache.whole.get_or_insert_with(|| Arc::new(Parts::whole())).clone());
+        };
+        if let Some(parts) = held(&self.parts).by_commit.get(commit).cloned() {
+            return Ok(parts);
+        }
+        let out = self.git.project(&program, words).map_err(|e| Fault(format!("the project's parts command: {e}")))?;
+        {
+            let mut cache = held(&self.parts);
+            if let Some(parts) = cache.by_text.get(&out).cloned() {
+                cache.insert_commit(commit.clone(), parts.clone());
+                return Ok(parts);
+            }
+        }
+        let parsed = Arc::new(Parts::read(&String::from_utf8_lossy(&out))?);
+        let mut cache = held(&self.parts);
+        let parts = if let Some(existing) = cache.by_text.get(&out).cloned() {
+            existing
+        } else {
+            if cache.by_text.len() >= PARTS_TEXT_MAX {
+                cache.by_text.clear();
+            }
+            cache.by_text.insert(out, parsed.clone());
+            parsed
+        };
+        cache.insert_commit(commit.clone(), parts.clone());
+        Ok(parts)
+    }
+
+    fn touched(&self, paths: BTreeSet<String>, parts: &Parts, at: &Place) -> Touched {
+        let mut dangers = danger::of(&self.project.dangers, &paths);
+        if !dangers.is_empty() {
+            // A file that is new, gone or unread stays what its path makes it.
+            let text = |commit: &Oid, path: &str| self.git.contents(&format!("{commit}:{path}"));
+            let only_tests = |p: &str| p.ends_with(".rs") && matches!((text(&at.parent, p), text(&at.commit, p)), (Ok(a), Ok(b)) if danger::only_tests(&a, &b));
+            dangers = danger::of(&self.project.dangers, &paths.iter().filter(|p| !only_tests(p)).cloned().collect());
+        }
+        Touched { parts: parts.touched(&paths), paths, dangers }
+    }
+
+    /// The landings that brought a conflict: each one after which it is there and before which it was not.
+    fn clash(&self, take: &Take, paths: &[String]) -> Result<Vec<ChangeId>, String> {
+        let head = self.git.head()?;
+        self.catch_up(&head).map_err(|e| e.0)?;
+        let from = match &take.over {
+            Some(over) => over.clone(),
+            None => history::fork(&self.git, &head, &take.tip)?,
+        };
+        let (mut with, mut before) = (Vec::new(), false);
+        for at in history::touching(&self.git, &from, &head, paths, self.limits.names)? {
+            let now = self.git.conflicts(&at, take);
+            if now && !before {
+                with.push(self.book().at(&at).map_or_else(|| ChangeId(at.to_string()), |s| s.landed.change.clone()));
+            }
+            before = now;
+        }
+        Ok(with)
+    }
+
+    /// The landing that holds this change: the one that brought its tip, else the newest, which has the same content.
+    fn already(&self, w: &Way, tip: &Oid) -> Result<Landed, String> {
+        let head = self.git.head()?;
+        self.catch_up(&head).map_err(|e| e.0)?;
+        if w.change.is_some() && history::holds(&self.git, &head, tip)? {
+            let brought = history::brought(&self.git, &head, tip)?;
+            let book = self.book();
+            // One that went out and came back is on main by its last landing.
+            let stands = |c: Oid| book.stays(&book.at(&c)?.landed.change).next_back().filter(|s| s.out.is_none());
+            if let Some(stay) = [Some(tip.clone()), brought].into_iter().flatten().find_map(stands) {
+                return Ok(Landed::clone(&stay.landed));
+            }
+        }
+        let newest = Landed::clone(&self.book().at(&head).ok_or("the head has no row")?.landed);
+        if w.change.is_some() {
+            return Ok(newest);
+        }
+        let (place, r) = (newest.place, w.record);
+        Ok(Landed { change: r.change.clone(), author: r.author.clone(), place, touched: Touched::default(), chosen: vec![], asked_at_ms: r.asked_at_ms, waited: vec![], undoes: r.undoes.clone() })
+    }
+
+    /// Writes down that a change is on main through this landing of another one. False: that one is out again by now.
+    fn in_through(&self, c: &Change, l: &Landed) -> Result<bool, Fault> {
+        // Rows of take-outs are written under the same lock, so the one that takes it out reads this row or is read here.
+        let _main = held(&self.main);
+        if self.book().at(&l.place.commit).is_none_or(|s| s.out.is_some()) {
+            return Ok(false);
+        }
+        let through = Some(Through { change: l.change.clone(), commit: l.place.commit.clone() });
+        self.append(Event::Asked(Change { through, ..c.clone() }))?;
+        Ok(true)
+    }
+
+    /// The log can trail the line: count parents already queued for the same push against the limit too.
+    fn flow_head(&self, head: &Oid) -> Result<Option<Oid>, String> {
+        let bound = self.limits.red_flows;
+        let good = {
+            let book = self.book();
+            let Some(good) = book.builds.flows(self.now(), bound) else { return Ok(None) };
+            if book.at(head).is_some() {
+                return Ok(Some(good.place.commit.clone()));
+            }
+            good.place.commit.clone()
+        };
+        let count = self.git.git(&["rev-list", "--first-parent", "--count", &format!("{good}..{head}")])?;
+        let n = count.trim().parse::<usize>().map_err(|e| format!("cannot count landings after {good}: {e}"))?;
+        Ok((n < bound.landings).then_some(good))
+    }
+
+    /// The head that a change is checked on while these parts do not build on main: the last that did, with the change merged
+    /// onto it. None: main builds them, that is over ([RedFlows]), or the change needs main as it is: it holds commits of main
+    /// newer than that head, or does not merge there cleanly.
+    fn on_built(&self, take: &Take, head: &Oid, parts: &BTreeSet<String>) -> Result<Option<Place>, Fault> {
+        if self.project.joined != Joined::Behind || !self.book().builds.red_in(parts) {
+            return Ok(None);
+        }
+        let Some(good) = self.flow_head(head).map_err(Fault)? else { return Ok(None) };
+        let holds = |commit: &Oid| history::holds(&self.git, &good, commit).map_err(Fault);
+        if !holds(&history::fork(&self.git, head, &take.tip).map_err(Fault)?)? || !take.over.as_ref().map_or(Ok(true), holds)? {
+            return Ok(None);
+        }
+        Ok(match self.git.merge(&good, take) {
+            Merge::Clean(m) if m.stale.is_empty() => Some(m.place),
+            _ => None,
+        })
+    }
+
+    /// Whether a change is red only because main under it does not build. Then it comes back: at once, where it can be checked
+    /// on the last head that did (`at_once`, asked for once), else when main builds again.
+    fn others_fault(&self, red: &Proof, take: &Take, at_once: &mut bool) -> Result<bool, Fault> {
+        let Check::Types(parts) = &red.check else { return Ok(false) };
+        if !self.main_is_red(red)? {
+            return Ok(false);
+        }
+        if *at_once && self.on_built(take, &red.place.parent, parts)?.is_some() {
+            *at_once = false;
+            return Ok(true);
+        }
+        let until = self.now().saturating_add(self.limits.check_ms);
+        while self.now() < until {
+            self.read_log()?;
+            if !self.book().builds.red_in(parts) {
+                return Ok(true);
+            }
+            std::thread::sleep(MENDED);
+        }
+        Err(Fault(format!("main does not build at {} and nobody has mended it in {} ms", red.place.parent, self.limits.check_ms)))
+    }
+
+    /// What a red type check is worth: nobody is told of a red before another box says red too. Is it green there, that counts.
+    /// Is there no other box, it is no answer.
+    fn sure(&self, ask: &Ask, red: Proof) -> Result<Proof, Fault> {
+        if red.answer != Answer::Failed || !matches!(ask.check, Check::Types(_)) {
+            return Ok(red);
+        }
+        use crate::take_out::box_of;
+        let missing = || Answer::NotAnswered(format!("red on {} in job {}, and no second box says so", red.runner, red.job));
+        let Some(first) = box_of(&red.runner) else { return Ok(Proof { answer: missing(), ..red }) };
+        let again = self.others.run.run_but(std::slice::from_ref(ask), &[first.to_owned()].into());
+        let Some(mut said) = again.into_iter().find(|p| p.check == ask.check && p.place == ask.place) else {
+            return Ok(Proof { answer: missing(), ..red });
+        };
+        // A pass goes straight into the book, so check the box before recording it.
+        if box_of(&said.runner).is_none_or(|second| second == first) {
+            said.answer = missing();
+        }
+        self.append(Event::Answered(said.clone()))?;
+        Ok(said)
+    }
+
+    /// Whether main under this red does not build either. It is asked when nobody knows.
+    fn main_is_red(&self, red: &Proof) -> Result<bool, Fault> {
+        if self.project.joined != Joined::Behind || !matches!(red.check, Check::Types(_)) {
+            return Ok(false);
+        }
+        // Not on main: what was checked under it is of those that passed with it, so that built.
+        let head = self.git.head().map_err(Fault)?;
+        if !history::holds(&self.git, &head, &red.place.parent).map_err(Fault)? {
+            return Ok(false);
+        }
+        self.catch_up(&red.place.parent)?;
+        self.read_log()?;
+        let under = self.book().at(&red.place.parent).map(|s| s.landed.place.clone()).ok_or_else(|| Fault(format!("{} is main and has no row", red.place.parent)))?;
+        if self.book().builds.good(&under.commit) {
+            return Ok(false);
+        }
+        let ask = Ask { check: red.check.clone(), place: under, why: For::Door, change: None, wall_ms: self.limits.check_ms };
+        // The log holds individual answers, not a verdict. A matching red saves only the first run.
+        let matches = |p: &Proof| p.check == ask.check && p.place == ask.place;
+        let prior = self.book().builds.said(&ask.place.commit).filter(|p| matches(p) && p.answer == Answer::Failed && crate::take_out::box_of(&p.runner).is_some()).cloned();
+        let said = if let Some(prior) = prior {
+            prior
+        } else {
+            let Some(said) = self.others.run.run(std::slice::from_ref(&ask)).into_iter().find(matches) else {
+                return Err(Fault("nobody says whether main builds".into()));
+            };
+            self.append(Event::Answered(said.clone()))?;
+            said
+        };
+        match self.sure(&ask, said)?.answer {
+            Answer::Passed => Ok(false),
+            Answer::Failed => Ok(true),
+            Answer::NotAnswered(why) => Err(Fault(format!("nobody says whether main builds: {why}"))),
+        }
+    }
+
+    fn put(&self, record: &Record, take: &Take, change: Option<&Change>) -> Result<Entered, Fault> {
+        let way = Way { door: self, record, change, take, place: Mutex::default(), way: Mutex::default(), at: Mutex::default(), own_ms: AtomicU64::default(), read_as: OnceLock::new() };
+        let went = self.git.enter(take, &way);
+        held(&self.stand).remove(&record.change);
+        held(&self.ready).remove(&record.change);
+        let mut at = held(&way.at);
+        let merged = match went {
+            Went::In { merged, lost, behind_ms } => {
+                if let Some(made) = held(&self.made).get_mut(&merged.place.commit).filter(|_| lost > 0 || behind_ms > 0) {
+                    wait(&mut made.waited, WaitedOn::Swap, self.now().saturating_sub(at.at_ms) + behind_ms);
+                }
+                merged
+            }
+            Went::Unknown(why) => {
+                // Main may hold it all the same. Then its row is written with the next one, and with what we know of it.
+                // Its author hears why; the row is for whoever watches, since the next one may fare no better.
+                if at.passed.is_some() {
+                    self.tried(NOT_IN, &format!("{}: {why}", record.change.0))?;
+                }
+                return Err(Fault(why));
+            }
+            ended => {
+                // The project's hook can refuse every push as well as one: main takes nothing either way.
+                if let (Went::Refused(words), true) = (&ended, at.passed.is_some()) {
+                    self.tried(NOT_IN, &format!("{}: {words}", record.change.0))?;
+                }
+                if let Some((m, _)) = &at.passed {
+                    held(&self.made).remove(&m.place.commit);
+                }
+                return match ended {
+                    Went::Conflict(mut words) => {
+                        let paths: Vec<String> = words.keys().cloned().collect();
+                        words.retain(|_, said| !said.is_empty());
+                        Ok(Entered::Refused(Refusal::Conflict { with: self.clash(take, &paths).map_err(Fault)?, paths, words }))
+                    }
+                    Went::Refused(words) => Ok(Entered::Refused(Refusal::Hook(words))),
+                    Went::AlreadyIn => Ok(Entered::Landed(Box::new(self.already(&way, &take.tip).map_err(Fault)?))),
+                    _ => Ok(Entered::Refused(at.refused.take().ok_or_else(|| Fault("refused without a reason".into()))?)),
+                };
+            }
+        };
+        self.catch_up(&merged.place.commit)?;
+        let landed = self.book().at(&merged.place.commit).map(|s| Landed::clone(&s.landed)).ok_or_else(|| Fault(format!("{} is on main and has no row", merged.place.commit)))?;
+        Ok(Entered::Landed(Box::new(landed)))
+    }
+
+    /// What a change that was taken out is merged over when it comes back: the fork from the head it first landed on. Not
+    /// when its author already built on the commit that took it out.
+    fn over(&self, c: &Change) -> Result<Option<Oid>, String> {
+        let head = held(&self.main).clone();
+        let mut stays: Vec<Stay> = self.book().stays(&c.id).cloned().collect();
+        if stays.is_empty() && history::holds(&self.git, &head, &c.tip)? {
+            let brought = history::brought(&self.git, &head, &c.tip)?;
+            stays.extend(brought.and_then(|b| self.book().at(&b).cloned()));
+        }
+        if stays.last().is_none_or(|s| s.out.is_none()) {
+            stays.clear();
+        }
+        let mut gone = Vec::new();
+        for stay in stays {
+            let Some(out) = &stay.out else { continue };
+            if !history::holds(&self.git, &c.tip, &out.place.commit)? {
+                gone.push(stay);
+            }
+        }
+        // Newer commits of its branch can be on main while older ones went out.
+        let branch = branch_of(&c.id);
+        gone.extend(self.lost(branch, &c.tip)?.into_iter().map(|o| o.stay));
+        gone.extend(self.fell(branch, &c.tip)?.map(|(_, stay)| stay));
+        let mut over: Option<Oid> = None;
+        for stay in gone {
+            let from = self.root(&stay, &c.tip)?;
+            if match &over { None => true, Some(o) => history::holds(&self.git, o, &from)? } {
+                over = Some(from);
+            }
+        }
+        Ok(over)
+    }
+
+    /// What of this commit was not on main yet when that landing came, whatever it was merged over then.
+    fn root(&self, stay: &Stay, tip: &Oid) -> Result<Oid, String> {
+        let place = &stay.landed.place;
+        let over = Record::read(&history::commit(&self.git, &place.commit)?.message).and_then(|r| r.over);
+        history::fork(&self.git, over.as_ref().unwrap_or(&place.parent), tip)
+    }
+
+    /// The commits of this branch that its newest landing found on main already, by another change that is out of main: up to
+    /// this one, and that change's landing. Nobody handed them in by themselves, so no row tells of them.
+    fn fell(&self, branch: &str, tip: &Oid) -> Result<Option<(Oid, Stay)>, String> {
+        if !self.book().any_out {
+            return Ok(None);
+        }
+        let Some(landed) = self.book().newest(branch).cloned() else { return Ok(None) };
+        let upto = history::fork(&self.git, &landed.place.parent, tip)?;
+        if upto == *tip || self.book().at(&upto).is_some() {
+            return Ok(None);
+        }
+        let Some(by) = history::brought(&self.git, &landed.place.parent, &upto)? else { return Ok(None) };
+        let Some(stay) = self.book().at(&by).cloned() else { return Ok(None) };
+        let Some(out) = stay.out.as_ref().filter(|_| stay.landed.place.parent != upto) else { return Ok(None) };
+        let over = Record::read(&history::commit(&self.git, &landed.place.commit)?.message).and_then(|r| r.over);
+        let taken = match &over { Some(o) => *o != upto && history::holds(&self.git, &upto, o)?, None => false };
+        if taken || history::holds(&self.git, tip, &out.place.commit)? {
+            return Ok(None);
+        }
+        // Main can have it again by another way.
+        let (head, from) = (held(&self.main).clone(), self.root(&stay, tip)?);
+        let whole = Take { tip: upto.clone(), over: Some(from), joins_history: false, message: String::new() };
+        Ok((!matches!(self.git.merge(&head, &whole), Merge::AlreadyIn)).then_some((upto, stay)))
+    }
+
+    /// What went out of main of this branch and is in this commit, whose author has not built on the commit that took it out.
+    fn lost(&self, branch: &str, tip: &Oid) -> Result<Vec<Lost>, String> {
+        let mut lost = Vec::new();
+        for o in self.book().lost(branch) {
+            let Some(out) = &o.stay.out else { continue };
+            let mut back = false;
+            for came in &o.since {
+                back = back || history::holds(&self.git, came, &o.tip)?;
+            }
+            if !back && history::holds(&self.git, tip, &o.tip)? && !history::holds(&self.git, tip, &out.place.commit)? {
+                lost.push(o);
+            }
+        }
+        Ok(lost)
+    }
+}
+
+impl Door<'_> {
+    /// The same for whoever has passed with the dangers `passed`.
+    fn lost_by(&self, take_out: bool, passed: Option<&BTreeSet<Danger>>, next: &Merged, strange: bool, touched: impl FnOnce() -> Result<Touched, Fault>) -> Result<Option<&'static str>, Fault> {
+        self.read_log()?;
+        if self.project.joined != Joined::Behind || self.project.types.is_empty() || !next.stale.is_empty() {
+            return Ok(Some("here a pass counts only where the others touched none of its parts"));
+        }
+        let touched = touched()?;
+        // What it passed with was read. A danger that came by the new merge was not looked at, and it is asked again.
+        let known = passed.is_some_and(|passed| touched.dangers.is_subset(passed));
+        Ok(match take_out {
+            false if !known => Some("with it the change touches a danger that it did not touch before"),
+            _ if strange => Some("with it the change brings what no check of it has seen"),
+            true => None,
+            false if one_way(&touched) => Some("what migrates one way passes only on the very tree that goes in"),
+            false if self.red_too_long(&touched.parts) => Some("there parts of it do not build, and that has gone on too long"),
+            false => None,
+        })
+    }
+
+    fn red_too_long(&self, parts: &BTreeSet<String>) -> bool {
+        let book = self.book();
+        book.builds.red_in(parts) && book.builds.flows(self.now(), self.limits.red_flows).is_none()
+    }
+
+    /// Whether `theirs` touched a file that defines or configures `Check::Secrets` (`secrets_files` or `Danger::Guard`),
+    /// invalidating prior secret scans of a change before it enters main.
+    pub(super) fn scan_changed(&self, theirs: &BTreeSet<String>) -> bool {
+        !self.project.secrets.is_empty()
+            && (danger::any(&self.project.secrets_files, theirs)
+                || danger::of(&self.project.dangers, theirs).contains(&Danger::Guard))
+    }
+
+    /// Whether a clean 3-way re-merge whose added lines in `paths` were already scanned still needs `Check::Secrets` to run
+    /// again after `theirs` landed on main: true when any of `paths` is a danger or `theirs` touched a scan-definition or
+    /// guard path that may have changed the scan rules or allow list.
+    pub(super) fn rescan_same_lines(&self, paths: &BTreeSet<String>, theirs: &BTreeSet<String>) -> bool {
+        !self.project.secrets.is_empty()
+            && (!danger::of(&self.project.dangers, paths).is_empty() || self.scan_changed(theirs))
+    }
+}
+
+impl Way<'_> {
+    /// Why its pass does not count for this newer merge that others landed beside. None: it does.
+    fn lost_by(&self, next: &Merged, strange: bool) -> Result<Option<&'static str>, Fault> {
+        let passed = held(&self.at).passed.as_ref().map(|(_, made)| made.touched.dangers.clone());
+        self.door.lost_by(self.change.is_none(), passed.as_ref(), next, strange, || Ok(self.touched(next)?.0))
+    }
+
+    fn ask(&self, check: Check, place: &Place, why: For) -> Ask {
+        Ask { check, place: place.clone(), why, change: Some(self.record.change.clone()), wall_ms: self.door.limits.check_ms }
+    }
+
+    /// The checks a merged tree owes: not those that stand for this very tree. `types_on`: the tree the types are asked of.
+    fn owed(&self, merged: &Merged, touched: &Touched, types_on: &Place) -> Vec<Check> {
+        let project = &self.door.project;
+        let mut owed = Vec::new();
+        if !project.secrets.is_empty() {
+            owed.push(Check::Secrets);
+        }
+        if !project.types.is_empty() && parts::built(&touched.parts) {
+            owed.push(Check::Types(touched.parts.clone()));
+        }
+        let book = self.door.book();
+        // Of two that broke main the first to go out leaves a head that still does not build.
+        if self.change.is_none() && book.builds.red_in(&touched.parts) {
+            owed.retain(|c| *c == Check::Secrets);
+        }
+        owed.retain(|c| book.stands(c, if matches!(c, Check::Types(_)) { types_on } else { &merged.place }).is_none());
+        owed
+    }
+
+    /// Runs what is owed. A box that does not answer is asked once more; then it is a fault, never a yes.
+    fn check(&self, merged: &Merged, types_on: &Place, mut owed: Vec<Check>) -> Result<Option<Refusal>, Fault> {
+        let mut lost = String::new();
+        for _ in 0..2 {
+            if owed.is_empty() {
+                return Ok(None);
+            }
+            let types = owed.iter().any(|c| matches!(c, Check::Types(_)));
+            self.door.stands(&self.record.change, Step::Turn);
+            let own = held(&self.place).take();
+            let _place = own.or_else(|| self.door.at_once().filter(|_| types).map(|_| {
+                // Everybody waits for who has the road, so it goes before all that only wait for a place.
+                let has_road = self.door.road().is_some_and(|r| !r.over && r.who == self.record.change.0);
+                self.door.line.wait(&|| self.door.at_once().unwrap_or(usize::MAX), self.first(), if has_road { 0 } else { self.record.asked_at_ms })
+            }));
+            let on = |c: &Check| if matches!(c, Check::Types(_)) { types_on } else { &merged.place };
+            let asks: Vec<Ask> = owed.iter().map(|c| self.ask(c.clone(), on(c), if self.first() { For::Out } else { For::Door })).collect();
+            self.door.stands(&self.record.change, Step::Check(if types { "type check" } else { "the look at what the change adds" }, merged.place.commit.clone()));
+            let mut red = None;
+            for (ask, proof) in asks.iter().zip(self.door.others.run.run(&asks)) {
+                if proof.check != ask.check || proof.place != ask.place {
+                    lost = format!("asked for {:?} and was told of {:?}", ask.check, proof.check);
+                    continue;
+                }
+                self.door.append(Event::Answered(proof.clone()))?;
+                let proof = self.door.sure(ask, proof)?;
+                match &proof.answer {
+                    Answer::Passed => {
+                        if matches!(proof.check, Check::Types(_)) {
+                            self.own_ms.store(proof.ended_ms.saturating_sub(proof.started_ms), Ordering::Relaxed);
+                        }
+                        owed.retain(|c| *c != proof.check);
+                    }
+                    Answer::Failed => red = Some(Refusal::Red(Box::new(proof))),
+                    Answer::NotAnswered(why) => lost = why.clone(),
+                }
+            }
+            if red.is_some() {
+                return Ok(red);
+            }
+            // One in the chain still waits for the one under it, and no group begins while there is a chain.
+            if owed.is_empty() && !self.first() && !self.door.git.chained() {
+                *held(&self.way) = self.door.git.has_passed();
+            }
+        }
+        if owed.is_empty() { Ok(None) } else { Err(Fault(format!("no answer for {owed:?}: {lost}"))) }
+    }
+
+    /// The dangers of this way that nobody of another family has read. A red test alone takes no change out that deleted data
+    /// or migrated one way: taking the commit out does not take back what it did. That needs somebody's word.
+    fn unread(&self, touched: &Touched) -> BTreeSet<Danger> {
+        let Some(c) = self.change else {
+            let word = matches!(&self.record.because, Some(Because::Word { by, .. }) if !crate::engine::is_own_word(by));
+            return touched.dangers.iter().copied().filter(|d| !word && matches!(d, Danger::Deletes | Danger::OneWayMigration)).collect();
+        };
+        let read = || c.read.as_ref().is_some_and(|r| r.tip == c.tip && is_other(&r.family, &c.author_family));
+        if touched.dangers.is_empty() || read() || *self.read_as.get_or_init(|| self.read_before(c)) { BTreeSet::new() } else { touched.dangers.clone() }
+    }
+
+    /// Whether a commit under this one was read by another family and holds the same change. That goes into the log, by the
+    /// commit that was read, or it does not count; and so it is where nobody can say.
+    fn read_before(&self, c: &Change) -> bool {
+        let door = self.door;
+        let look = || -> Result<bool, Fault> {
+            let main = held(&door.main).clone();
+            let reads: Vec<(Oid, String, String)> = door.book().reads.iter().filter(|(_, by, family)| is_other(family, &c.author_family) && !seat_of(by).eq_ignore_ascii_case(seat_of(&c.author))).cloned().collect();
+            if reads.is_empty() {
+                return Ok(false);
+            }
+            let Some(tip) = same_change::under(&door.git, &main, &c.tip, |at| reads.iter().any(|(tip, ..)| tip == at)).map_err(Fault)? else { return Ok(false) };
+            // Somebody else can have handed that one in: then it is of that one's family too.
+            let of_its_own = |family: &str| door.book().asked_by(&tip, |asked| is_unknown(asked) || !is_other(family, asked));
+            let Some((_, by, _)) = reads.iter().find(|(read, _, family)| *read == tip && !of_its_own(family)) else { return Ok(false) };
+            if !same_change::same(&door.git, &main, &tip, &c.tip).map_err(Fault)? {
+                return Ok(false);
+            }
+            door.append(Event::Beat { part: "enter".into(), round: 0, did: words::say_read_as(c, by, &tip), ended: None })?;
+            Ok(true)
+        };
+        look().unwrap_or_else(|why| {
+            drop(door.tried("nobody can say whether an older commit that was read holds the same change", &why.0)); // fail-open-allow: it is refused, as without this row
+            false
+        })
+    }
+
+    /// The chosen tests of a change that enters only when they are green.
+    fn guarded(&self, place: &Place, chosen: &[TestId]) -> Result<Option<Refusal>, Fault> {
+        let asks: Vec<Ask> = chosen.iter().map(|t| self.ask(Check::Test(t.clone()), place, For::Guarded)).collect();
+        if asks.is_empty() {
+            return Ok(None);
+        }
+        let proofs = self.door.others.run.run(&asks);
+        for a in &proofs {
+            self.door.append(Event::Answered(a.clone()))?;
+        }
+        if let Some(red) = proofs.iter().find(|a| a.answer == Answer::Failed) {
+            return Ok(Some(Refusal::Red(Box::new(red.clone()))));
+        }
+        let green = |ask: &&Ask| proofs.iter().any(|a| a.check == ask.check && a.place == *place && a.answer == Answer::Passed);
+        match asks.iter().find(|ask| !green(ask)) {
+            Some(ask) => Err(Fault(format!("a danger waits for its tests, and {:?} gave no answer", ask.check))),
+            None => Ok(None),
+        }
+    }
+
+    /// Asks the likeliest tests of a danger, for whoever is there when they answer.
+    fn look(&self, place: &Place, chosen: &[TestId]) -> Option<Look> {
+        let run = self.door.others.beside.clone().filter(|_| !chosen.is_empty())?;
+        let part = |t: &TestId| <[String; 3]>::from(t.clone())[0].clone();
+        let likeliest = chosen.first().map(part);
+        let asks: Vec<Ask> = chosen.iter().filter(|t| Some(part(t)) == likeliest).take(BESIDE).map(|t| self.ask(Check::Test(t.clone()), place, For::Guarded)).collect();
+        Some(std::thread::spawn(move || run.run(&asks)))
+    }
+
+    /// What the look saw until now. Red here and green on main without it keeps the change out; nothing else does, and an
+    /// answer that is not there yet is one behind main.
+    fn seen(&self, look: Look) -> Result<Option<Refusal>, Fault> {
+        if !look.is_finished() {
+            held(&self.door.late).push(look);
+            return Ok(None);
+        }
+        let mut red = None;
+        for proof in look.join().unwrap_or_default() {
+            let green_without = || self.door.book().last_landed_passed(&proof.check);
+            if proof.answer == Answer::Failed && green_without() {
+                red = Some(Refusal::Red(Box::new(proof.clone())));
+            }
+            self.door.append(Event::Answered(proof))?;
+        }
+        Ok(red)
+    }
+
+    fn touched(&self, merged: &Merged) -> Result<(Touched, Arc<Parts>), Fault> {
+        let parts = self.door.parts_at(&merged.place.commit)?;
+        Ok((self.door.touched(merged.paths.clone(), &parts, &merged.place), parts))
+    }
+
+    fn try_pass(&self, merged: &Merged) -> Result<Option<Refusal>, Fault> {
+        let mut at = held(&self.at);
+        if let Some((old, _)) = at.passed.take() {
+            held(&self.door.made).remove(&old.place.commit);
+        }
+        if !merged.stale.is_empty() {
+            return Err(Fault(format!("made from other files, and nobody makes them again yet: {:?}", merged.stale)));
+        }
+        let (touched, _) = self.touched(merged)?;
+        let unread = self.unread(&touched);
+        if !unread.is_empty() {
+            return Ok(Some(Refusal::ReadFirst(unread)));
+        }
+        let mut chosen = self.door.choose(&merged.place, &touched);
+        if let Some(Because::Test(red)) = &self.record.because {
+            chosen.retain(|t| t != red);
+            chosen.insert(0, red.clone());
+        }
+        // While main does not build, this stands in for the merged tree in all that has to build: types and chosen tests.
+        let built = match self.change.filter(|_| !one_way(&touched) && !self.door.project.types.is_empty()) {
+            Some(_) => self.door.on_built(self.take, &merged.place.parent, &touched.parts)?,
+            None => None,
+        };
+        let on = built.as_ref().unwrap_or(&merged.place);
+        let danger = self.change.is_some() && !touched.dangers.is_empty();
+        let first = self.change.is_some() && !danger && self.door.project.publish_after == PublishAfter::ChosenTests;
+        let from = self.door.now();
+        let look = if danger { self.look(on, &chosen) } else { None };
+        let took = || self.door.now().saturating_sub(from);
+        // Both start on the same tree at the same moment.
+        let ((red, door_ms), (untested, tests_ms)) = std::thread::scope(|s| {
+            let tests = s.spawn(|| (if first { self.guarded(on, &chosen) } else { Ok(None) }, took()));
+            let door = (self.check(merged, on, self.owed(merged, &touched, on)), took());
+            (door, tests.join().unwrap_or_else(|_| (Err(Fault("the runner of the chosen tests ended".into())), took())))
+        });
+        for end in [red, untested] {
+            if let Some(no) = end? {
+                return Ok(Some(no));
+            }
+        }
+        if let Some(no) = look.map_or(Ok(None), |look| self.seen(look))? {
+            return Ok(Some(no));
+        }
+        wait(&mut at.waited, WaitedOn::Types, door_ms);
+        if first {
+            wait(&mut at.waited, WaitedOn::ChosenTests, tests_ms);
+        }
+        at.on_good = built.is_some();
+        self.ready(&mut at, merged, touched, chosen);
+        Ok(None)
+    }
+
+    fn ready(&self, at: &mut At, merged: &Merged, touched: Touched, chosen: Vec<TestId>) {
+        let made = Made { touched, chosen, waited: at.waited.clone() };
+        held(&self.door.made).insert(merged.place.commit.clone(), made.clone());
+        at.at_ms = self.door.now();
+        at.passed = Some((merged.clone(), made));
+    }
+}
+
+/// Whether this is the name of a family, and of another one.
+fn is_other(family: &str, than: &str) -> bool {
+    !is_unknown(family) && !family.trim().eq_ignore_ascii_case(than.trim())
+}
+
+/// What is written of a seat whose family nobody could say.
+fn is_unknown(family: &str) -> bool {
+    family.trim().is_empty() || family.trim().eq_ignore_ascii_case("unknown")
+}
+
+/// Whether its pass is good for the very tree alone, also where others are joined behind it.
+fn one_way(t: &Touched) -> bool {
+    t.dangers.contains(&Danger::OneWayMigration)
+}
+
+fn wait(all: &mut Vec<Waited>, on: WaitedOn, ms: u64) {
+    match all.iter_mut().find(|w| w.on == on) {
+        Some(w) => w.ms += ms,
+        None => all.push(Waited { on, ms }),
+    }
+}
+
+impl Way<'_> {
+    fn pass_alone(&self, merged: &Merged) -> Pass {
+        held(&self.door.ready).remove(&self.record.change);
+        let end = self.try_pass(merged);
+        drop(held(&self.place).take());
+        if !matches!(end, Ok(None)) {
+            drop(held(&self.way).take());
+        }
+        match end {
+            Ok(None) => {
+                self.door.stands(&self.record.change, Step::Passed);
+                held(&self.door.ready).insert(self.record.change.clone(), self.door.now());
+                Pass::Yes
+            }
+            Ok(Some(no)) => {
+                held(&self.at).refused = Some(no);
+                Pass::Red(String::new())
+            }
+            Err(e) => Pass::Unknown(e.0),
+        }
+    }
+}
+
+impl Before for Way<'_> {
+    fn pass(&self, merged: &Merged) -> Pass {
+        self.pass_alone(merged)
+    }
+
+    fn pass_with_others(&self, merged: &Merged) -> Pass {
+        self.pass_together(merged).unwrap_or_else(|e| Pass::Unknown(e.0))
+    }
+
+    /// By the parts of the new merged tree, which has what the change builds against and what the others do.
+    fn apart(&self, merged: &Merged, theirs: &BTreeSet<String>) -> bool {
+        let at = held(&self.at);
+        let (Some((_, before)), Ok((touched, parts))) = (&at.passed, self.touched(merged)) else { return false };
+        merged.stale.is_empty() && touched == before.touched && parts.touched(theirs).is_disjoint(&touched.parts)
+    }
+
+    fn way(&self) -> Option<Passing<'_>> {
+        held(&self.way).take()
+    }
+
+    fn first(&self) -> bool {
+        self.change.is_none()
+    }
+
+    /// One whose pass is lost with every move of main ([Way::counts]), once it is read. Before that it is refused at once and
+    /// nobody stands on it.
+    fn exact(&self, merged: &Merged) -> bool {
+        let behind = self.door.project.joined == Joined::Behind;
+        self.change.is_some() && self.touched(merged).is_ok_and(|(t, _)| if behind { one_way(&t) } else { !t.dangers.is_empty() } && self.unread(&t).is_empty())
+    }
+
+    fn lost(&self) -> u32 {
+        self.door.book().lost_passes(&self.record.change)
+    }
+
+    fn name(&self) -> String {
+        self.record.change.0.clone()
+    }
+
+    fn behind(&self, who: &str) {
+        self.door.stands(&self.record.change, Step::Behind(who.into()));
+    }
+
+    /// Three times the usual check, or its own last one and a usual one more: a change whose check is long by itself would
+    /// else never be done in time. The wall of a check is the end of it.
+    fn road_ms(&self) -> u64 {
+        let wall = self.door.limits.check_ms;
+        let Some(usual) = self.door.book().usual_check_ms() else { return wall };
+        usual.saturating_mul(3).max(usual.saturating_add(self.own_ms.load(Ordering::Relaxed))).min(wall)
+    }
+
+    /// A take-out waits for nobody: main is mended by it.
+    fn stands_back(&self, merged: &Merged, theirs: &BTreeSet<String>) -> bool {
+        self.change.is_some() && (!theirs.is_disjoint(&merged.paths) || !self.apart(merged, theirs))
+    }
+
+    fn counts(&self, was: &Merged, next: &Merged, theirs: &BTreeSet<String>, strange: bool) -> bool {
+        if !strange && next.paths == was.paths && next.paths.is_disjoint(theirs) && self.apart(next, theirs) {
+            return true;
+        }
+        let lost = match self.lost_by(next, strange) {
+            Ok(None) => return true,
+            Ok(Some(why)) => why.into(),
+            Err(e) => e.0,
+        };
+        // Else nobody knows afterwards why a green change was checked again. A row that is not written changes nothing.
+        let did = words::say_pass_lost(&self.record.change, &next.place.parent, &lost);
+        let _ = self.door.append(Event::Beat { part: "enter".into(), round: 0, did, ended: None });
+        false
+    }
+
+    fn scan(&self, merged: &Merged) -> Pass {
+        let owed = !self.door.project.secrets.is_empty() && self.door.book().stands(&Check::Secrets, &merged.place).is_none();
+        match self.check(merged, &merged.place, owed.then_some(Check::Secrets).into_iter().collect()) {
+            Ok(None) => Pass::Yes,
+            Ok(Some(no)) => {
+                held(&self.at).refused = Some(no);
+                Pass::Red(String::new())
+            }
+            Err(e) => Pass::Unknown(e.0),
+        }
+    }
+
+    fn scan_changed(&self, theirs: &BTreeSet<String>) -> bool {
+        self.door.scan_changed(theirs)
+    }
+
+    fn rescan_same_lines(&self, paths: &BTreeSet<String>, theirs: &BTreeSet<String>) -> bool {
+        self.door.rescan_same_lines(paths, theirs)
+    }
+
+    fn expired(&self, merged: &Merged) -> Result<bool, String> {
+        if !held(&self.at).on_good {
+            return Ok(false);
+        }
+        Ok(self.door.flow_head(&merged.place.parent)?.is_none())
+    }
+
+    fn going(&self, merged: &Merged) {
+        let mut at = held(&self.at);
+        if let Some((old, made)) = at.passed.take_if(|(old, _)| old.place != merged.place) {
+            held(&self.door.made).remove(&old.place.commit);
+            let since = at.at_ms;
+            let touched = self.touched(merged).map_or(made.touched, |(touched, _)| touched);
+            self.ready(&mut at, merged, touched, made.chosen);
+            at.at_ms = since;
+        }
+    }
+}
+
+impl Door<'_> {
+    fn undo_landed(&self, landed: Landed, because: &Because) -> Result<Entered, Fault> {
+        let id = ChangeId(format!("undo {} of {}", landed.place.commit, landed.change.0));
+        let record = Record { change: id, author: landed.author, asked_at_ms: self.now(), undoes: Some(landed.change), because: Some(because.clone()), over: None };
+        let message = record.message(Some(&landed.place.commit))?;
+        let take = Take { tip: landed.place.parent, over: Some(landed.place.commit), joins_history: false, message };
+        self.put(&record, &take, None)
+    }
+}
+
+impl Enter for Door<'_> {
+    fn enter(&self, c: &Change) -> Result<Entered, Fault> {
+        if c.project != self.project.name || c.id.0.trim().is_empty() || c.author.trim().is_empty() {
+            return Err(Fault(format!("this is the door of {}, and a change of it has an id and an author", self.project.name)));
+        }
+        self.read_log()?;
+        let record = Record { change: c.id.clone(), author: c.author.clone(), asked_at_ms: c.asked_at_ms, undoes: None, because: None, over: self.over(c).map_err(Fault)? };
+        let take = Take { tip: c.tip.clone(), over: record.over.clone(), joins_history: true, message: record.message(None)? };
+        let mut end = self.put(&record, &take, Some(c))?;
+        let mut at_once = true;
+        while let Entered::Refused(Refusal::Red(p)) = &end {
+            if !self.others_fault(p, &take, &mut at_once)? {
+                break;
+            }
+            end = self.put(&record, &take, Some(c))?;
+        }
+        match &end {
+            Entered::Refused(why) => self.append(Event::Refused { change: c.id.clone(), author: c.author.clone(), why: why.clone() })?,
+            Entered::Landed(l) if l.change != c.id && !self.in_through(c, l)? => return self.enter(c),
+            Entered::Landed(_) => {}
+        }
+        Ok(end)
+    }
+
+    fn lacks(&self, branch: &str, tip: &Oid) -> Result<Vec<Lack>, Fault> {
+        self.read_log()?;
+        let part = |(commit, stay): (Oid, Stay)| Some(Lack::Part { commit, with: stay.landed.change.clone(), out: stay.out?.place.commit.clone() });
+        let lost = self.lost(branch, tip).map_err(Fault)?;
+        // Handed in by itself once, a part has its own row.
+        let fell = self.fell(branch, tip).map_err(Fault)?.filter(|(_, stay)| lost.iter().all(|o| o.stay.landed.place.commit != stay.landed.place.commit));
+        Ok(lost.into_iter().map(|o| o.lack).chain(fell.and_then(part)).collect())
+    }
+
+    fn brought(&self, tip: &Oid) -> Result<Option<Landed>, Fault> {
+        let head = self.git.head().map_err(Fault)?;
+        self.catch_up(&head)?;
+        if !history::holds(&self.git, &head, tip).map_err(Fault)? {
+            return Ok(None);
+        }
+        let by = history::brought(&self.git, &head, tip).map_err(Fault)?;
+        // On main's own line the next commit stands on it.
+        Ok(by.and_then(|by| self.book().at(&by).map(|s| Landed::clone(&s.landed))).filter(|l| l.place.parent != *tip))
+    }
+
+    fn undo(&self, change: &ChangeId, because: &Because) -> Result<Entered, Fault> {
+        self.read_log()?;
+        let stay = self.book().stays(change).next_back().cloned();
+        let landed = match stay {
+            None => return Err(Fault(format!("{} never landed", change.0))),
+            Some(Stay { out: Some(out), .. }) => return Ok(Entered::Landed(Box::new(Landed::clone(&out)))),
+            Some(stay) => Landed::clone(&stay.landed),
+        };
+        self.undo_landed(landed, because)
+    }
+
+    fn undo_at(&self, change: &ChangeId, commit: &Oid, because: &Because) -> Result<Option<Entered>, Fault> {
+        self.read_log()?;
+        let stay = self.book().at(commit).filter(|s| s.landed.change == *change).cloned();
+        match stay {
+            None => Err(Fault(format!("{} never landed as {commit}", change.0))),
+            Some(Stay { out: Some(_), .. }) => Ok(None),
+            Some(stay) => self.undo_landed(Landed::clone(&stay.landed), because).map(Some),
+        }
+    }
+
+    fn road(&self) -> Option<Road> {
+        self.git.road()
+    }
+
+    fn waiting(&self) -> usize {
+        self.line.waiting()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::log::Rows;
+    use crate::seams::Choice;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    struct NoRun;
+    impl Run for NoRun {
+        fn run(&self, _: &[Ask]) -> Vec<Proof> {
+            Vec::new()
+        }
+    }
+    struct NoChoose;
+    impl Choose for NoChoose {
+        fn choose(&self, _: &Place, _: &Touched, _: &crate::seams::Past, _: u64) -> Choice {
+            Choice::default()
+        }
+    }
+    struct FixedTime;
+    impl Time for FixedTime {
+        fn now_ms(&self) -> u64 {
+            1_000
+        }
+    }
+
+    fn count_commits(store: &Path) -> usize {
+        let out = Command::new("git")
+            .args(["--git-dir", store.to_str().unwrap(), "cat-file", "--batch-check=%(objecttype)", "--batch-all-objects"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).lines().filter(|l| *l == "commit").count()
+    }
+
+    #[test]
+    fn clash_skips_squashed_and_writes_no_commits() {
+        let dir = std::env::temp_dir().join(format!("land-enter-clash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&dir).status().unwrap().success());
+        let rows = [
+            ("refs/heads/main", 1, None, "1\n2\n3\n4\n5\n6\n7\n8\n9\n"),
+            ("refs/heads/main", 2, Some(1), "1\n2\n3\n4\n5\n6\n7\n8\nNINE1\n"),
+            ("refs/heads/main", 3, Some(2), "1\n2\n3\n4\n5\n6\n7\n8\nNINE2\n"),
+            ("refs/heads/main", 4, Some(3), "EINS\n2\n3\n4\n5\n6\n7\n8\nNINE2\n"),
+            ("refs/heads/main", 5, Some(4), "EINS\n2\n3\n4\n5\n6\n7\n8\nNINE3\n"),
+            ("refs/heads/main", 6, Some(5), "EINS\n2\n3\n4\n5\n6\n7\n8\nNINE4\n"),
+            ("refs/heads/mine", 7, Some(1), "ONE\n2\n3\n4\n5\n6\n7\n8\n9\n"),
+        ];
+        let mut script = String::new();
+        for (r, mark, from, body) in rows {
+            let parent = from.map_or(String::new(), |f| format!("from :{f}\n"));
+            script.push_str(&format!(
+                "commit {r}\nmark :{mark}\nauthor A <a@a> {} +0000\ncommitter A <a@a> {} +0000\ndata 2\nc{mark}\n{parent}M 100644 inline lib/a\ndata {}\n{body}\n",
+                1700000000 + mark,
+                1700000000 + mark,
+                body.len()
+            ));
+        }
+        script.push_str("get-mark :4\nget-mark :7\n");
+        let mut fi = Command::new("git")
+            .args(["--git-dir", dir.to_str().unwrap(), "fast-import", "--quiet", "--force"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        fi.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        let out = fi.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let marks: Vec<Oid> = String::from_utf8_lossy(&out.stdout).lines().map(|l| Oid::try_from(l.to_string()).unwrap()).collect();
+        let (theirs, mine) = (marks[0].clone(), marks[1].clone());
+
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "name": "toy",
+            "url": dir.to_string_lossy(),
+            "trunk": "main",
+            "secrets": [],
+            "types": [],
+            "test": [],
+            "parts": [],
+            "dangers": {},
+            "door_core_ms": 0,
+            "chosen_core_ms": 0
+        }))
+        .unwrap();
+        let limits: Limits = serde_json::from_value(serde_json::json!({"check_ms": 60_000, "swaps": 10, "names": 50})).unwrap();
+        let others = Others { run: Arc::new(NoRun), beside: None, choose: Arc::new(NoChoose), log: Arc::new(Rows::default()), time: Arc::new(FixedTime) };
+        let door = Door::open(project, &dir, limits, others).unwrap();
+
+        let take = Take { tip: mine, over: None, joins_history: true, message: "land mine".into() };
+        door.git.squashed_calls.store(0, Ordering::SeqCst);
+        let commits_before = count_commits(&dir);
+        let with = door.clash(&take, &["lib/a".into()]).unwrap();
+        let commits_after = count_commits(&dir);
+        let squashed_calls = door.git.squashed_calls.load(Ordering::SeqCst);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(with, vec![ChangeId(theirs.to_string())]);
+        assert_eq!(squashed_calls, 0, "Door::clash must not call squashed()");
+        assert_eq!(commits_after, commits_before, "Door::clash must not write throwaway commit objects");
+    }
+
+    fn git(dir: &Path, args: &[&str], stdin: &str) -> String {
+        let mut child = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if !stdin.is_empty() {
+            child.stdin.as_mut().unwrap().write_all(stdin.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn commit(store: &Path, parent: Option<&Oid>, files: &[(&str, &str)], n: usize) -> Oid {
+        let from = parent.map_or(String::new(), |o| format!("from {o}\n"));
+        let mut s = format!(
+            "reset refs/tips/t\n\ncommit refs/tips/t\nmark :1\nauthor Ann <ann@example.invalid> {n} +0000\ncommitter Ann <ann@example.invalid> {n} +0000\ndata 2\nc\n{from}"
+        );
+        for (path, text) in files {
+            s += &format!("M 100644 inline \"{path}\"\ndata {}\n{text}\n", text.len());
+        }
+        s += "\nget-mark :1\n";
+        let out = git(store, &["fast-import", "--quiet", "--force"], &s);
+        Oid::try_from(out.trim().to_string()).unwrap()
+    }
+
+    fn open_door(name: &str, parts_cmd: Vec<String>) -> (std::path::PathBuf, Door<'static>, Oid, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("land-enter-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (main, store) = (dir.join("main.git"), dir.join("store.git"));
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        git(&main, &["init", "--bare", "-q", "-b", "trunk"], "");
+        git(&store, &["init", "--bare", "-q", "-b", "trunk"], "");
+        let c0 = commit(&store, None, &[("parts.txt", "lib\napp lib\n"), ("app/a.rs", "fn a() {}\n")], 1);
+        git(&store, &["push", "-q", main.to_str().unwrap(), &format!("{c0}:refs/heads/trunk")], "");
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "name": "toy",
+            "url": main.to_str().unwrap(),
+            "trunk": "trunk",
+            "secrets": [],
+            "types": ["check"],
+            "test": [],
+            "proof": "",
+            "tests": [],
+            "parts": parts_cmd,
+            "dangers": {},
+            "joined": "behind",
+            "readers": "fleet",
+            "door_core_ms": 1,
+            "chosen_core_ms": 1
+        }))
+        .unwrap();
+        let limits = Limits { check_ms: 1_000, swaps: 10, names: 10, checks_at_once: None, road_after: ROAD_AFTER, together: 0, red_flows: Default::default() };
+        let others = Others { run: Arc::new(NoRun), beside: None, choose: Arc::new(NoChoose), log: Arc::new(Rows::default()), time: Arc::new(FixedTime) };
+        (dir, Door::open(project, &store, limits, others).unwrap(), c0, store)
+    }
+
+    fn merged_pair(store: &Path, c0: &Oid) -> (Merged, Merged) {
+        let mk = |body: &str, n: usize| {
+            let c = commit(store, Some(c0), &[("app/a.rs", body)], n);
+            Merged { place: Place { commit: c.clone(), tree: c, parent: c0.clone() }, paths: BTreeSet::from(["app/a.rs".into()]), stale: BTreeSet::new(), chosen: vec![] }
+        };
+        (mk("v1\n", 2), mk("v2\n", 3))
+    }
+
+    #[test]
+    fn parts_at_deduplicates_identical_output_across_distinct_commits() {
+        let cmd = ["git", "show", "{commit}:parts.txt"].into_iter().map(String::from).collect();
+        let (dir, door, c0, store) = open_door("parts-dedup", cmd);
+        let c1 = commit(&store, Some(&c0), &[("app/a.rs", "fn a() { let _ = 1; }\n")], 2);
+        let c2 = commit(&store, Some(&c1), &[("parts.txt", "lib\napp lib\nweb lib\n")], 3);
+        let c_bad = commit(&store, Some(&c1), &[("parts.txt", "app missing_dep\n")], 4);
+
+        let p0 = door.parts_at(&c0).unwrap();
+        let p1 = door.parts_at(&c1).unwrap();
+        assert!(Arc::ptr_eq(&p0, &p1), "distinct commits with identical parts output must share one Arc<Parts>");
+
+        let p2 = door.parts_at(&c2).unwrap();
+        assert!(!Arc::ptr_eq(&p0, &p2), "changed parts output must produce a distinct Arc<Parts>");
+        assert!(p2.touched(&BTreeSet::from(["web/x.rs".into()])).contains("web"));
+
+        assert!(door.parts_at(&c_bad).is_err(), "invalid parts output must still fail identically");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn way_going_removes_superseded_made_entry() {
+        let (dir, door, c0, store) = open_door("way-going-made", vec![]);
+        let (merged1, merged2) = merged_pair(&store, &c0);
+        let (c1, c2) = (&merged1.place.commit, &merged2.place.commit);
+        let record = Record { change: ChangeId("c".into()), author: "ann".into(), asked_at_ms: 1, undoes: None, because: None, over: None };
+        let take = Take { tip: c1.clone(), over: None, joins_history: true, message: String::new() };
+        let way = Way { door: &door, record: &record, change: None, take: &take, place: Mutex::default(), way: Mutex::default(), at: Mutex::default(), own_ms: AtomicU64::default(), read_as: OnceLock::new() };
+
+        way.ready(&mut held(&way.at), &merged1, Touched::default(), vec![]);
+        assert!(held(&door.made).contains_key(c1));
+
+        way.going(&merged2);
+        assert!(!held(&door.made).contains_key(c1), "superseded commit OID must be removed from Door.made when Way::going replaces it");
+        assert!(held(&door.made).contains_key(c2), "replacement commit OID must be present in Door.made");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passed_going_removes_superseded_and_aborted_made_entries() {
+        let (dir, door, c0, store) = open_door("passed-going-made", vec![]);
+        let (merged1, merged2) = merged_pair(&store, &c0);
+        let (c1, c2) = (&merged1.place.commit, &merged2.place.commit);
+        let change = ChangeId("c".into());
+        let made = Made { touched: Touched::default(), chosen: vec![], waited: vec![] };
+
+        {
+            let passed = together::Passed::new(&door, &change, made.clone(), c1.clone());
+            passed.going(&merged1);
+            assert!(held(&door.made).contains_key(c1));
+            passed.going(&merged2);
+            assert!(!held(&door.made).contains_key(c1), "superseded commit OID must be removed by Passed::going");
+            assert!(held(&door.made).contains_key(c2));
+        }
+        assert!(!held(&door.made).contains_key(c2), "aborted Passed must clean up its Door.made entry on drop");
+
+        {
+            let passed = together::Passed::new(&door, &change, made, c2.clone());
+            passed.going(&merged2);
+            passed.keep_made();
+        }
+        assert!(held(&door.made).contains_key(c2), "landed/unknown Passed must keep its Door.made entry for write_down");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

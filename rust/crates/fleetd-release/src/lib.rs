@@ -13,12 +13,12 @@ pub mod canary;
 pub mod door;
 pub mod duty;
 pub mod export;
-pub mod export_pieces;
 pub mod follow;
 pub mod release_follower;
 mod release_follower_build;
-pub mod release_follow_rehearse;
-pub mod release_follow_repin;
+pub mod release_follow_cost;
+pub mod release_follow_outputs;
+pub mod release_follow_proof;
 pub mod release_follow_watch;
 mod gc_holds;
 pub mod pieces;
@@ -88,8 +88,6 @@ pub enum ReleaseError {
     InvalidCpuWeight(u32),
     CpuIdleForbidden(String),
     InvalidPathDir { dir: String, reason: String },
-    ExportRefused(Vec<export_pieces::ExportRefusal>),
-    PieceDependencyBlocked { piece: String, dependents: Vec<String> },
     /// A verb another duty owns by the ledger (`ledger/rows.jsonl`): refused here by name, never answered "ok".
     OtherDuty { verb: String, owner: String },
     Io(std::io::Error),
@@ -109,8 +107,6 @@ impl ReleaseError {
             | Self::ChannelMismatch { .. }
             | Self::ForbiddenSlice(_)
             | Self::CpuIdleForbidden(_)
-            | Self::ExportRefused(_)
-            | Self::PieceDependencyBlocked { .. }
             | Self::OtherDuty { .. } => ExitCode::Blocked,
             Self::LockBusy(_) => ExitCode::TempFail,
             Self::NotFound(_)
@@ -151,14 +147,6 @@ impl fmt::Display for ReleaseError {
             Self::InvalidPathDir { dir, reason } => {
                 write!(f, "invalid unit PATH dir '{dir}': {reason}")
             }
-            Self::ExportRefused(refusals) => {
-                write!(f, "export refused ({} violation(s))", refusals.len())
-            }
-            Self::PieceDependencyBlocked { piece, dependents } => write!(
-                f,
-                "piece '{piece}' required by installed dependent(s): {}",
-                dependents.join(", ")
-            ),
             Self::OtherDuty { verb, owner } => {
                 write!(f, "{verb} is not served by duty 7: the ledger gives it to {owner}")
             }
@@ -196,7 +184,6 @@ pub struct ReleaseSettings {
     pub units: units::UnitsSettings,
     pub follow: follow::FollowSettings,
     pub canary: canary::CanarySettings,
-    pub export_pieces: export_pieces::ExportPiecesSettings,
     #[serde(default)]
     pub lag: releaselag::LagSettings,
     /// How the export follow starts a release's HARM-1 run and asks whether it still runs
@@ -229,7 +216,6 @@ impl Default for ReleaseSettings {
             units: units::UnitsSettings::default(),
             follow: follow::FollowSettings::default(),
             canary: canary::CanarySettings::default(),
-            export_pieces: export_pieces::ExportPiecesSettings::default(),
             lag: releaselag::LagSettings::default(),
             harm1_launch: None,
         }
@@ -346,7 +332,6 @@ pub enum DoorCommand {
         target_sha: String,
         actor: String,
         reason: String,
-        proof: String,
     },
     RollbackHold {
         channel: door::Channel,
@@ -374,7 +359,6 @@ pub enum DoorCommand {
     SettingCanaryStatus,
     InstallUnits { channel: door::Channel, sha: String, scope: Option<String>, unit_dir: Option<PathBuf> },
     GateUnits { channel: door::Channel, sha: String, scope: Option<String>, unit_dir: Option<PathBuf>, bed: bool },
-    InstallLandResident { dest_key: String, repo_dir: String, queue_dir: String, unit_dir: Option<PathBuf>, tmpdir: Option<String>, enable_boot: bool },
     BoxWeight { apply: bool, settings_file: Option<PathBuf>, unit_dir: Option<PathBuf> },
     PointCurrent { channel: door::Channel, sha: String },
     DrainCalls {
@@ -396,12 +380,6 @@ pub enum DoorCommand {
 pub enum RouteCommand {
     FabReleaseFollow(follow::FollowAction),
     FabReleaseNightly(follow::NightlyAction),
-    FabReleaseExportFollow(export_pieces::ExportFollowAction),
-    FleetPieces(export_pieces::PiecesAction),
-    FabSliceLimits {
-        policy: units::SlicePolicy,
-        cgroup_cpu_idle: Option<String>,
-    },
     Door(DoorCommand),
 }
 
@@ -417,26 +395,6 @@ pub fn dispatch(
         }
         RouteCommand::FabReleaseNightly(action) => {
             follow::run_nightly_action(&settings.estate_root, action, settings, now_secs)
-        }
-        RouteCommand::FabReleaseExportFollow(action) => {
-            export_pieces::run_export_follow(&settings.estate_root, action, &settings.export_pieces, now_secs)
-        }
-        RouteCommand::FleetPieces(action) => {
-            export_pieces::run_pieces_action(&settings.estate_root, action, &settings.export_pieces, now_secs)
-        }
-        RouteCommand::FabSliceLimits {
-            policy,
-            cgroup_cpu_idle,
-        } => {
-            units::validate_slice_policy(&policy, &settings.units)?;
-            if let Some(raw) = cgroup_cpu_idle.as_deref() {
-                units::verify_cgroup_readback(raw, &settings.units)?;
-            }
-            let val = serde_json::to_value(&policy)?;
-            Ok(CommandOutput::ok(
-                format!("slice {} cpu_weight={}", policy.slice, policy.cpu_weight),
-                Some(val),
-            ))
         }
         RouteCommand::Door(door_cmd) => {
             door::run_door_command(&settings.estate_root, door_cmd, settings, now_secs)
@@ -552,6 +510,11 @@ pub fn read_jsonl_lines<T: serde::de::DeserializeOwned>(path: &Path) -> Result<V
     Ok(out)
 }
 
+// The one wait for an event (rust/testsupport/wait.rs).
+#[cfg(test)]
+#[path = "../../../testsupport/wait.rs"]
+mod testwait;
+
 /// The unit tests' allocator: System's, counting each thread's heap high water for the ledger-stream memory teeth.
 #[cfg(test)]
 #[path = "../../fleetd-infra/tests/support/teeth.rs"]
@@ -639,7 +602,7 @@ mod persistence_audit11_teeth {
     }
 
     #[test]
-    fn atomic_write_file_and_piece_backup_restore_respect_umask_and_private_mode() {
+    fn atomic_write_file_respects_the_umask() {
         use std::os::unix::fs::PermissionsExt;
 
         if let Some(child_target) = std::env::var_os("AUDIT11_UMASK_CHILD_PATH") {
@@ -653,7 +616,7 @@ mod persistence_audit11_teeth {
         let status = std::process::Command::new("sh")
             .args([
                 "-c",
-                "umask 077 && exec \"$1\" --exact persistence_audit11_teeth::atomic_write_file_and_piece_backup_restore_respect_umask_and_private_mode --nocapture",
+                "umask 077 && exec \"$1\" --exact persistence_audit11_teeth::atomic_write_file_respects_the_umask --nocapture",
             ])
             .arg("--")
             .arg(&exe)
@@ -668,41 +631,6 @@ mod persistence_audit11_teeth {
             "atomic_write_file widened mode to {mode:04o} past umask 0077"
         );
 
-        let estate = dir.join("estate");
-        let piece_rel = "conf/private.conf";
-        let piece_path = estate.join(piece_rel);
-        fs::create_dir_all(piece_path.parent().unwrap()).unwrap();
-        fs::write(&piece_path, b"private-piece-data").unwrap();
-        fs::set_permissions(&piece_path, fs::Permissions::from_mode(0o600)).unwrap();
-
-        let settings = export_pieces::ExportPiecesSettings::default();
-        let mut reg = export_pieces::PiecesRegistry::default();
-        reg.register(export_pieces::PieceSpec {
-            id: "priv".to_owned(),
-            description: "private piece".to_owned(),
-            depends_on: Vec::new(),
-            files: vec![piece_rel.to_owned()],
-            installed: true,
-        });
-        let manifest = reg.uninstall("priv", &estate, &settings, 42).unwrap();
-        let backup_file = estate
-            .join(&settings.pieces_backup_dir)
-            .join(&manifest.backup_id)
-            .join(piece_rel);
-        let backup_mode = fs::metadata(&backup_file).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            backup_mode & 0o077,
-            0,
-            "piece backup widened 0600 file to {backup_mode:04o}"
-        );
-
-        reg.restore("priv", &manifest.backup_id, &estate, &settings).unwrap();
-        let restored_mode = fs::metadata(&piece_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            restored_mode & 0o077,
-            0,
-            "piece restore widened 0600 file to {restored_mode:04o}"
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

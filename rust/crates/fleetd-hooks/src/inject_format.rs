@@ -3,7 +3,7 @@
 //! - `inject.entry_render`, `inject.pointer_gloss_chars`
 //! - `inject.cooldown_escape_pct`, `inject.window_cap_ladder`, `inject.prose_budget_by`
 //! - `inject.prompt_budget`, `inject.prompt_pinned_pct`
-//! - `inject.lean_keeps`
+//! - `inject.lean_keeps`, `inject.seat_keeps`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -322,13 +322,13 @@ pub(crate) fn seat_window_tokens(
             }
         }
     }
-    let model = environ
-        .get("FLEET_MODEL_ID")
-        .or_else(|| environ.get("FLEET_MODEL_FAMILY"))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())?;
-    let mut found = None;
-    if let Some(arr) = setting(settings, "seat.model_windows").and_then(Value::as_array) {
+    let arr = setting(settings, "seat.model_windows").and_then(Value::as_array)?;
+    let lookup = |model: &str| {
+        let model = model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        let mut found = None;
         for item in arr {
             let Some(word) = item.as_str() else { continue };
             let Some((k, v)) = word.split_once('=') else { continue };
@@ -340,8 +340,12 @@ pub(crate) fn seat_window_tokens(
                 }
             }
         }
-    }
-    found
+        found
+    };
+    environ
+        .get("FLEET_MODEL_ID")
+        .and_then(|m| lookup(m))
+        .or_else(|| environ.get("FLEET_MODEL_FAMILY").and_then(|m| lookup(m)))
 }
 
 /// Narrow or widen `flat` to the tier the seat's context window reaches (`inject.window_cap_ladder`).
@@ -406,7 +410,7 @@ pub(crate) fn is_lean_profile(environ: &BTreeMap<String, String>, home: Option<&
     }
 }
 
-/// Line kinds kept under the lean profile (`inject.lean_keeps`, default `["store", "state"]`).
+/// Line kinds kept under the lean profile (`inject.lean_keeps`, else its shipped default).
 /// Returns `None` outside lean (every kind rides).
 pub(crate) fn lean_keeps(
     settings: &Settings,
@@ -425,7 +429,39 @@ pub(crate) fn lean_keeps(
             .filter(|w| allowed.contains(*w))
             .map(str::to_string)
             .collect(),
-        None => ["store", "state"].into_iter().map(str::to_string).collect(),
+        None => ["store", "posture", "reflex", "state"].into_iter().map(str::to_string).collect(),
     };
     Some(keep)
+}
+
+/// What one prompt's text is held to: the seat's own word (`inject.seat_keeps`, fleetd_infra::seatkeeps), which is its
+/// whole list; for a seat with no word, the lean profile's [`lean_keeps`], which speaks only of [`LINE_KINDS`].
+pub(crate) struct Keeps {
+    seat: Option<BTreeSet<String>>,
+    lean: Option<BTreeSet<String>>,
+}
+
+impl Keeps {
+    pub(crate) fn keeps(&self, kind: &str) -> bool {
+        match &self.seat {
+            Some(kept) => kept.contains(kind),
+            None => !LINE_KINDS.contains(&kind) || self.lean.as_ref().is_none_or(|kept| kept.contains(kind)),
+        }
+    }
+
+    /// Whether the seat has a word: the away notice is said to it whatever the word holds.
+    pub(crate) fn by_seat(&self) -> bool {
+        self.seat.is_some()
+    }
+}
+
+/// `seat_words` is the live `inject.seat_keeps`, so a word set now holds the next prompt.
+pub(crate) fn keeps(
+    settings: &Settings,
+    seat_words: Option<&Value>,
+    environ: &BTreeMap<String, String>,
+    home: Option<&str>,
+    seat: Option<&str>,
+) -> Keeps {
+    Keeps { seat: fleetd_infra::seatkeeps::of_value(seat_words, seat), lean: lean_keeps(settings, environ, home) }
 }

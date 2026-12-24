@@ -1,44 +1,61 @@
-// Ported by hand, line for line: what a hand act is (`hand_kind`: an edit, a heredoc that writes, `sed -i`, a test run),
-// what scratch is (`scratch`, with Python's `os.path.join` and `normpath`), who hears it (`sidechain`, `seat_of`, `main_turn_only`) and the
-// line. The world is asked as facts: the call's environment (`env`, what `caller.environ` holds), the shell reading
-// (`shell.parse`, its local commands as `call.local()` keeps them), the seat (`seat.of`), the session's window (the
-// host's `state.session`), the seat's subagent budget as the spawn door reads it (`subagent_cap.qualification`, judged as
-// `subagent_cap.main_agent_only` judges it) and the live subagents (`subagents.live`).
+// A seat with helper places orchestrates: told so where its CLI's start text does not reach it, and told again, inside a
+// running turn, once its own calls pile up while places are free and rows are ready.
 //
-// THE WINDOW IS THE HOST'S SESSION STATE. Python's rung keeps each session's row in memory (`_SESSIONS`: the act times
-// and when the line was last said) and `count` steps it once per counted act. Here that row is the `state.session`
-// value `{acts, said}`, stepped the same way at the host's clock and written back with `set_state` (compare-and-set on
-// the version read), so the count lives where the answer is made. A row this rule cannot read, or a window past
-// WINDOW_HELD acts (the host's per-entry bound), defers: `not_moved:lead-hand.window`.
+// The line is said on the call that passes `lead.hand_own_calls`, only when `width.room` reads a free place AND ready work: an
+// `[ACT]` ask just sent to the seat, or a ready row (the width sensor's own numbers, one reader). A stretch of hand work, from one helper start to the next,
+// hears it again after `lead.hand_window_s`, then each time after a pause `lead.hand_pause_x` times as long. Never to a helper, never to a seat
+// of width 1 or 0, never a refusal.
+//
+// THE ROW is the host's `state.session` value: the count since the last helper start, when the line was last said, and one tally
+// a day (own calls, helpers started, lines said, lines a helper start followed within ANSWERED_S). `fleet q width --days N`
+// reads the same rows, so the reading is what the rule counted.
 import type { Effect, Facts, Host, Json, RungDescriptor, SessionState, ShellCommand, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
   id: "lead-hand",
-  events: [
-    "PostToolUse:Edit", "PostToolUse:Write", "PostToolUse:NotebookEdit", "PostToolUse:MultiEdit", "PostToolUse:Bash",
-    "PostToolUseFailure:Bash",
-  ],
+  events: ["PostToolUse", "PostToolUseFailure"],
   phase: "judge",
   cost: "cheap",
   facts: [
-    "setting:lead.hand_steer_enabled", "setting:lead.hand_scratch", "setting:lead.hand_steer", "payload:agent_id",
-    "payload:transcript_path", "payload:session_id", "env", "shell.parse", "seat.of",
-    "setting:lead.hand_window_s", "setting:lead.hand_edits_per_hour", "state.session", "subagent_cap.qualification",
-    "subagents.live",
+    "setting:lead.hand_steer_enabled", "setting:lead.hand_scratch", "setting:lead.hand_steer", "setting:lead.orchestrator_line",
+    "setting:lead.hand_window_s", "setting:lead.hand_pause_x", "setting:lead.hand_own_calls", "payload:agent_id", "payload:tool_input", "payload:transcript_path",
+    "payload:session_id", "env", "shell.parse", "seat.of", "state.session", "width.room",
   ],
   effects: ["set_state"],
 };
 
 const ABSTAIN: Verdict = { kind: "abstain" };
-/** lead_hand.MAX_ACTS: the acts one session holds. */
-const MAX_ACTS = 1024;
-/** The acts one `state.session` entry holds under the host's per-entry bound (session_state.rs DEFAULT_MAX_ENTRY_BYTES,
- *  16 KiB, about 20 bytes an act); a window past it defers rather than drop an act Python would count. */
-const WINDOW_HELD = 640;
-const WINDOW_DEFER: Verdict = { kind: "cannot_decide", why: "not_moved:lead-hand.window" }; // recorded-literal: its own deferral code
-// recorded-literal: lead_hand.py `main_turn_only`'s `except` tuple, FamilyUnknown (a ValueError) named as the fact names it
-const CAUGHT: readonly string[] = ["OSError", "ValueError", "TypeError", "KeyError", "AttributeError", "FamilyUnknown"];
+/** A helper start speaks for its seat this long: a line it follows this soon was answered, and none is said sooner after it. */
+const ANSWERED_S = 600;
+/** A look that found no free place or no ready row is not repeated sooner: the slots memo behind it moves no faster. */
+const LOOK_S = 60;
+/** The days one session's row keeps. */
+const DAYS_KEPT = 8;
 const EDIT_TOOLS: readonly string[] = ["Edit", "Write", "NotebookEdit", "MultiEdit"];
+/** A helper start, in each CLI's own word where the adapter leaves it (Devin's `run_subagent`). */
+const START_TOOLS: readonly string[] = ["Agent", "Task", "Workflow", "run_subagent", "invoke_subagent", "spawn_subagent"];
+/** Work sent to a helper that already runs, or wakes for it: its address is the helper's id, a peer's is a name. */
+const SEND_TOOL = "SendMessage";
+/** The tools that look, or wait on the seat's own command, by each CLI's name for them. */
+const LOOK_TOOLS: readonly string[] = [
+  "Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "BashOutput", "find_file_by_name", "get_output", "webfetch", "web_search",
+  "web_fetch", "list_dir", "list_directory", "lsp", "grep_search", "find_by_name", "codebase_search", "search_web", "read_url_content",
+];
+/** What of `fleet` and `fab` hands work out, talks about it or lands it. */
+const DOORS: readonly string[] = [
+  "chat", "task", "land", "work", "dispatch", "seat", "expert", "plan", "capacity", "store", "meld", "agents",
+];
+/** A land command that only looks at its queue. */
+const LAND_LOOKS = /^(?:--?)?(?:status|show|log|logs|list|tickets?)$/;
+/** What a background command (`tasks/b1x2.output`) or a helper (`tasks/a` and its hex id) of the seat's session writes. */
+const TASK_OUTPUT = /\/tasks\/([^/]+)\.output$/;
+const HELPER_ID = /^a[0-9a-f]{12,}$/;
+const GIT_LANDS: readonly string[] = ["push", "merge", "fetch"];
+const NEUTRAL: readonly string[] = ["cd", "echo", "printf", "true", "false", ":", "export", "set", "date", "pwd", "test", "[", "wait", "exit"];
+/** Programs that read what they are given: by their files, or, with none named, the command before them in the pipe. */
+const FILTERS: readonly string[] = ["cat", "head", "tail", "ls", "wc", "stat", "less", "sort", "uniq", "cut", "column", "tee", "tr", "grep", "rg", "sed", "awk", "jq"];
+/** Filters whose first word is a script or a pattern, not a file. */
+const SCRIPTED: readonly string[] = ["tr", "grep", "rg", "sed", "awk", "jq"];
 const WRITES: readonly string[] = [">", ">>", ">|", "<>"];
 const IN_PLACE = /^(?:--in-place(?:=[^\n]*)?|-[a-zA-Z]*i[^\n]*)(?=\n?$)/u;
 const SED_VALUED: readonly string[] = ["-e", "-f", "--expression", "--file", "-l", "--line-length"];
@@ -54,76 +71,6 @@ function truthy(value: Json | undefined): boolean {
   if (Array.isArray(value)) return value.length > 0;
   if (typeof value === "object") return Object.keys(value).length > 0;
   return value !== false && value !== 0 && value !== "";
-}
-
-function pyFloat(n: number): string {
-  if (Number.isNaN(n)) return "nan";
-  if (!Number.isFinite(n)) return n > 0 ? "inf" : "-inf";
-  const [mantissa, exp] = n.toExponential().split("e");
-  const e = Number(exp);
-  const digits = mantissa.replace("-", "").replace(".", "");
-  const sign = n < 0 ? "-" : "";
-  if (e < -4 || e >= 16) {
-    const body = digits.length > 1 ? digits[0] + "." + digits.slice(1) : digits;
-    return sign + body + "e" + (e < 0 ? "-" : "+") + String(Math.abs(e)).padStart(2, "0");
-  }
-  if (e < 0) return sign + "0." + "0".repeat(-e - 1) + digits;
-  const whole = digits.length > e + 1 ? digits.slice(0, e + 1) + "." + digits.slice(e + 1) : digits + "0".repeat(e + 1 - digits.length) + ".0";
-  return sign + whole;
-}
-
-function pyReprText(text: string): string {
-  const quote = text.includes("'") && !text.includes('"') ? '"' : "'";
-  let out = quote;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0) as number;
-    if (ch === "\\" || ch === quote) out += "\\" + ch;
-    else if (ch === "\t") out += "\\t";
-    else if (ch === "\n") out += "\\n";
-    else if (ch === "\r") out += "\\r";
-    else if (cp !== 0x20 && /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}]/u.test(ch)) {
-      out += cp <= 0xff ? "\\x" + cp.toString(16).padStart(2, "0") : cp <= 0xffff ? "\\u" + cp.toString(16).padStart(4, "0")
-        : "\\U" + cp.toString(16).padStart(8, "0");
-    } else out += ch;
-  }
-  return out + quote;
-}
-
-function pyRepr(value: Json): string {
-  if (typeof value === "string") return pyReprText(value);
-  if (Array.isArray(value)) return "[" + value.map(pyRepr).join(", ") + "]";
-  if (value !== null && typeof value === "object") {
-    const map = value as { readonly [key: string]: Json };
-    return "{" + Object.keys(map).map((k) => pyReprText(k) + ": " + pyRepr(map[k])).join(", ") + "}";
-  }
-  return pyStr(value);
-}
-
-/** Python's str() of a JSON value. */
-function pyStr(value: Json): string {
-  if (typeof value === "string") return value;
-  if (value === null) return "None";
-  if (value === true) return "True";
-  if (value === false) return "False";
-  if (typeof value === "number") return Number.isSafeInteger(value) ? String(value) : pyFloat(value);
-  return pyRepr(value);
-}
-
-/** `for x in value`: a str's characters, a list's items, a dict's keys; anything else raises. */
-function each(value: Json): Json[] {
-  if (typeof value === "string") return Array.from(value);
-  if (Array.isArray(value)) return [...value];
-  if (value !== null && typeof value === "object") return Object.keys(value);
-  throw new TypeError("object is not iterable");
-}
-
-/** Python's round() of a float to an int: half to even. */
-function pyRound(x: number): number {
-  const floor = Math.floor(x);
-  const diff = x - floor;
-  if (diff < 0.5) return floor;
-  if (diff > 0.5) return floor + 1;
-  return floor % 2 === 0 ? floor : floor + 1;
 }
 
 /** posixpath.normpath. */
@@ -159,7 +106,17 @@ function scratch(host: Host, path: string, cwd: string | null): boolean {
   p = normpath(p);
   if (p.startsWith("/dev/")) return true;
   const fragments = host.fact("setting", "lead.hand_scratch");
-  return (truthy(fragments) ? each(fragments) : []).some((s) => (p + "/").includes(pyStr(s)));
+  return Array.isArray(fragments) && fragments.some((s) => typeof s === "string" && (p + "/").includes(s));
+}
+
+/** Every folder `command` may run in; [null] when none can be said, and then a relative path is no scratch. */
+function foldersOf(command: ShellCommand): readonly (string | null)[] {
+  return command.cwds && command.cwds.length > 0 ? command.cwds : [null];
+}
+
+/** Whether a path a command writes is scratch in every folder the command may run in. */
+function scratchFor(host: Host, path: string, command: ShellCommand): boolean {
+  return foldersOf(command).every((cwd) => scratch(host, path, cwd));
 }
 
 function sed(host: Host, command: ShellCommand): boolean {
@@ -179,17 +136,17 @@ function sed(host: Host, command: ShellCommand): boolean {
     i += 1;
   }
   files = script ? files : files.slice(1);
-  return files.length === 0 || files.some((f) => !scratch(host, f, command.cwd));
+  return files.length === 0 || files.some((f) => !scratchFor(host, f, command));
 }
 
 function heredoc(host: Host, command: ShellCommand, after: ShellCommand | null): boolean {
-  if (command.redirects.some(([op, w]) => WRITES.includes(op) && !scratch(host, w.text, command.cwd))) return true;
+  if (command.redirects.some(([op, w]) => WRITES.includes(op) && !scratchFor(host, w.text, command))) return true;
   if (after !== null && after.program === "tee" &&
-      after.args.some((w) => !w.text.startsWith("-") && !scratch(host, w.text, after.cwd))) return true;
+      after.args.some((w) => !w.text.startsWith("-") && !scratchFor(host, w.text, after))) return true;
   const body = command.stdin_body ? command.stdin_body[0] : "";
   if (PYTHON.test(command.program) && PY_WRITES.test(body)) {
     const paths = Array.from(body.matchAll(PY_PATHS), (m) => m[1]);
-    return paths.length === 0 || paths.some((p) => !scratch(host, p, command.cwd));
+    return paths.length === 0 || paths.some((p) => !scratchFor(host, p, command));
   }
   return false;
 }
@@ -206,21 +163,69 @@ function test(command: ShellCommand): boolean {
   return false;
 }
 
-function handKind(facts: Facts, host: Host): string | null {
-  if (facts.tool !== null && EDIT_TOOLS.includes(facts.tool)) {
-    const path = facts.target;
-    return path !== null && scratch(host, path, facts.cwd) ? null : "edit";
+/** A file whose reading is no look: a helper's result or scratch. The output of the seat's own command is a look wherever it lies. */
+function quiet(host: Host, path: string, cwd: string | null): boolean {
+  const task = TASK_OUTPUT.exec(path);
+  return task === null ? scratch(host, path, cwd) : HELPER_ID.test(task[1]);
+}
+
+/** Whether every file `command` names is quiet; null when it names none. */
+function scratchFiles(host: Host, command: ShellCommand): boolean | null {
+  const words = command.args.map((w) => w.text).filter((w) => !w.startsWith("-") && !/^\d+$/.test(w));
+  const files = (SCRIPTED.includes(command.program) ? words.slice(1) : words)
+    .concat(command.redirects.filter(([op]) => WRITES.includes(op)).map(([, w]) => w.text).filter((w) => w !== "/dev/null"));
+  return files.length === 0 ? null : files.every((f) => foldersOf(command).every((cwd) => quiet(host, f, cwd)));
+}
+
+function atADoor(command: ShellCommand): boolean {
+  const words = command.args.map((w) => w.text);
+  if (command.program === "fleet" || command.program === "fab") {
+    return words.length > 0 && DOORS.includes(words[0]) && !(words[0] === "land" && words.some((w) => LAND_LOOKS.test(w)));
   }
-  if (facts.tool !== "Bash" || !NOT_BLANK.test(facts.command ?? "")) return null;
+  if (command.program === "git") {
+    let i = 0;
+    while (words[i] === "-C" || words[i] === "-c") i += 2;
+    return GIT_LANDS.includes(words[i] ?? "");
+  }
+  const script = command.program === "bash" || command.program === "sh" ? words[0] ?? "" : command.program;
+  return (script === "land" || script.endsWith("/land")) && !words.some((w) => LAND_LOOKS.test(w));
+}
+
+/** Whether a shell line is the seat's own looking, building or waiting: any such command in it, or a file it reads that is not
+ *  scratch. A filter with no file of its own takes the side of the command it follows. */
+function ownLine(host: Host): boolean {
   const commands = host.fact("shell.parse").commands.filter((c) => c.origin !== "remote");
-  const kinds: Set<string> = new Set();
-  commands.forEach((command, at) => {
-    if (command.program === "sed" && sed(host, command)) kinds.add("sed");
-    else if (command.stdin_body !== null && heredoc(host, command, at + 1 < commands.length ? commands[at + 1] : null)) {
-      kinds.add("heredoc");
-    } else if (test(command)) kinds.add("test");
-  });
-  return ["sed", "heredoc", "test"].find((k) => kinds.has(k)) ?? null;
+  let door = false;
+  let reads = false;
+  for (let at = 0; at < commands.length; at += 1) {
+    const command = commands[at];
+    if (command.program === "sed" && sed(host, command)) return true;
+    if (command.stdin_body !== null && heredoc(host, command, at + 1 < commands.length ? commands[at + 1] : null)) return true;
+    if (test(command)) return true;
+    if (NEUTRAL.includes(command.program) || command.program === "") continue;
+    if (atADoor(command)) door = true;
+    else if (PYTHON.test(command.program)) reads = reads || scratchFiles(host, command) !== true || command.stdin_body !== null;
+    else if (FILTERS.includes(command.program)) reads = reads || scratchFiles(host, command) === false;
+    else return true;
+  }
+  return reads && !door;
+}
+
+/** `start`: a helper started. `sent`: a helper of the seat's got its next work. `own`: the seat looked or built by its own hand. null: neither, and nothing is counted. */
+function actOf(facts: Facts, host: Host): "start" | "sent" | "own" | null {
+  const tool = facts.tool;
+  if (tool === null) return null;
+  if (START_TOOLS.includes(tool)) return facts.event === "PostToolUse" ? "start" : null;
+  if (tool === SEND_TOOL) {
+    const input = facts.event === "PostToolUse" ? host.fact("payload", "tool_input") : null;
+    const to = input !== null && typeof input === "object" && !Array.isArray(input) ? (input as { readonly [key: string]: Json }).to : null;
+    return typeof to === "string" && HELPER_ID.test(to) ? "sent" : null;
+  }
+  if (EDIT_TOOLS.includes(tool) || LOOK_TOOLS.includes(tool)) {
+    return facts.target !== null && quiet(host, facts.target, facts.cwd) ? null : "own";
+  }
+  if (tool === "Bash") return NOT_BLANK.test(facts.command ?? "") && ownLine(host) ? "own" : null;
+  return tool.startsWith("mcp__") && !tool.startsWith("mcp__fleet") ? "own" : null;
 }
 
 function sidechain(host: Host): boolean {
@@ -228,31 +233,6 @@ function sidechain(host: Host): boolean {
   if (typeof agent === "string" && NOT_BLANK.test(agent)) return true;
   const path = host.fact("payload", "transcript_path");
   return typeof path === "string" && path.includes("/subagents/");
-}
-
-// A budget that READ 0 (subagent_cap.main_agent_only): the cap 0, its qualification measured. A read that raised the
-// door's own exceptions is unread, never 0; any other is a failure, thrown.
-function mainTurnOnly(host: Host, seat: string): boolean {
-  const got = host.fact("subagent_cap.qualification", seat);
-  if ("not_moved" in got) return false;
-  if ("raised" in got) {
-    if (!CAUGHT.includes(got.raised)) throw new Error(got.raised + ": " + got.text);
-    return false;
-  }
-  if (got.cap !== 0) return false;
-  const evidence = got.evidence;
-  const q = evidence !== null && typeof evidence === "object" && !Array.isArray(evidence) ? (evidence as Record<string, Json>)["qualification"] : null;
-  const basis = q !== null && q !== undefined && typeof q === "object" && !Array.isArray(q) ? (q as Record<string, Json>)["basis"] : null;
-  return basis !== "unmeasured";
-}
-
-function line(host: Host, n: number, minutes: number, running: string): string {
-  const steer = host.fact("setting", "lead.hand_steer");
-  let text = truthy(steer) ? pyStr(steer) : "";
-  for (const [key, value] of [["{n}", String(n)], ["{minutes}", String(minutes)], ["{running}", running]]) {
-    text = text.split(key).join(value);
-  }
-  return text;
 }
 
 /** Python's float() / int() of a setting value: a number, a bool, or a string of digits; anything else throws. */
@@ -270,51 +250,124 @@ function sessionKey(raw: Json): string {
   return typeof raw === "string" ? raw : JSON.stringify(raw) ?? "";
 }
 
-/** `count(session, now)` on the host's row -> the acts in the window, the first, whether the line is due, and the write. */
-function count(host: Host, session: Json): { acts: number; first: number; due: boolean; now: number; effect: Effect } | null {
-  const snap = host.fact("state.session", "lead-hand") as SessionState;
-  if (snap === null || typeof snap !== "object" || typeof snap.version !== "number" || typeof snap.now !== "number") {
-    return null;
+interface Day {
+  readonly day: number;
+  own: number;
+  starts: number;
+  said: number;
+  answered: number;
+}
+
+interface Row {
+  own: number;
+  since: number | null;
+  said: number | null;
+  open: boolean;
+  /** Lines said since the last helper start: each makes the pause before the next `lead.hand_pause_x` times as long. */
+  times: number;
+  looked: number | null;
+  told: number | null;
+  days: Day[];
+}
+
+function num(value: Json | undefined): number | null {
+  return typeof value === "number" ? value : null;
+}
+
+function rowOf(held: Json): Row {
+  const map = held !== null && typeof held === "object" && !Array.isArray(held) ? held as { readonly [key: string]: Json } : {};
+  const days: Day[] = [];
+  for (const raw of Array.isArray(map.days) ? map.days as readonly Json[] : []) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const d = raw as { readonly [key: string]: Json };
+    const day = num(d.day);
+    if (day !== null) days.push({ day, own: num(d.own) ?? 0, starts: num(d.starts) ?? 0, said: num(d.said) ?? 0, answered: num(d.answered) ?? 0 });
   }
-  const window = pyNumber(host.fact("setting", "lead.hand_window_s"), false);
-  const limit = pyNumber(host.fact("setting", "lead.hand_edits_per_hour"), true);
-  const now = snap.now;
-  const held = snap.state as Json;
-  let prior: number[] = [];
-  let said: number | null = null;
-  if (held !== null) {
-    if (typeof held !== "object" || Array.isArray(held)) return null;
-    const row = held as { readonly [key: string]: Json };
-    const acts = row.acts;
-    const at = row.said ?? null;
-    if (!Array.isArray(acts) || !acts.every((t) => typeof t === "number") || (at !== null && typeof at !== "number")) return null;
-    prior = acts as number[];
-    said = at as number | null;
-  }
-  const kept = prior.filter((t) => 0 <= now - t && now - t < window);
-  const acts = kept.slice(Math.max(0, kept.length - (MAX_ACTS - 1))).concat([now]);
-  if (acts.length > WINDOW_HELD) return null;
-  const due = acts.length > limit && (said === null || now - said >= window);
-  if (due) said = now;
-  const effect: Effect = {
-    op: "set_state",
-    args: { rule: "lead-hand", session: sessionKey(session), agent: null, expect: snap.version, value: { acts, said } },
+  return {
+    own: num(map.own) ?? 0, since: num(map.since), said: num(map.said), open: map.open === true, times: num(map.times) ?? 0, looked: num(map.looked),
+    told: num(map.told), days,
   };
-  return { acts: acts.length, first: acts[0], due, now, effect };
+}
+
+function today(row: Row, now: number): Day {
+  const day = Math.floor(now / 86400);
+  const last = row.days[row.days.length - 1];
+  if (last !== undefined && last.day === day) return last;
+  const fresh: Day = { day, own: 0, starts: 0, said: 0, answered: 0 };
+  row.days = row.days.concat([fresh]).slice(-DAYS_KEPT);
+  return fresh;
+}
+
+function filled(host: Host, key: "lead.hand_steer" | "lead.orchestrator_line", slots: { readonly [slot: string]: string | number }): string {
+  const template = host.fact("setting", key);
+  let text = typeof template === "string" ? template : "";
+  for (const slot of Object.keys(slots)) text = text.split("{" + slot + "}").join(String(slots[slot]));
+  return text;
+}
+
+/** Whether the seat's present context began at a boundary its CLI's start text does not cross: Devin starts no session after a
+ *  compaction, and Grok reads no hook's words at a start (fleetd-hooks adapters.rs `grok_answer`). */
+function unheardStart(host: Host, snap: SessionState): number | null {
+  const epoch = snap.epoch ?? null;
+  if (epoch === null) return null;
+  return epoch.vouch === "precompact" || host.fact("env", "FLEET_AGENT_HARNESS") === "grok" ? epoch.at : null;
 }
 
 export function judge(facts: Facts, host: Host): Verdict {
   if (!truthy(host.fact("setting", "lead.hand_steer_enabled")) || sidechain(host)) return ABSTAIN;
   const session = host.fact("payload", "session_id");
-  if (!truthy(session) || handKind(facts, host) === null) return ABSTAIN;
+  if (!truthy(session)) return ABSTAIN;
+  const act = actOf(facts, host);
+  if (act === null) return ABSTAIN;
   const of = host.fact("seat.of");
   if ("not_moved" in of || !of.seat) return ABSTAIN;
-  const counted = count(host, session);
-  if (counted === null) return WINDOW_DEFER;
-  const wrote: readonly Effect[] = [counted.effect];
-  if (!counted.due || mainTurnOnly(host, of.seat)) return { kind: "abstain", effects: wrote };
-  const running = host.fact("subagents.live", { enough: null }).live;
-  const text = line(host, counted.acts, Math.max(1, pyRound((counted.now - counted.first) / 60)),
-    running === null ? "an unread number of" : String(running));
-  return text ? { kind: "note", text, effects: wrote } : { kind: "abstain", effects: wrote };
+  const snap = host.fact("state.session", "lead-hand");
+  const now = snap.now;
+  const row = rowOf(snap.state as Json);
+  const day = today(row, now);
+  if (act !== "own") {
+    if (row.open && row.said !== null && now - row.said <= ANSWERED_S) day.answered += 1;
+    if (act === "start") day.starts += 1;
+    row.own = 0;
+    row.since = now;
+    row.open = false;
+    row.times = 0;
+  } else {
+    day.own += 1;
+    row.own += 1;
+    row.since = row.since ?? now;
+  }
+
+  const unheard = unheardStart(host, snap);
+  const tell = unheard !== null && row.told !== unheard;
+  const past = act === "own" && now - (row.since ?? now) >= ANSWERED_S &&
+    row.own >= pyNumber(host.fact("setting", "lead.hand_own_calls"), true) &&
+    (row.said === null || now - row.said >= pyNumber(host.fact("setting", "lead.hand_window_s"), false) *
+      Math.max(1, pyNumber(host.fact("setting", "lead.hand_pause_x"), false)) ** Math.max(0, row.times - 1));
+  const lines: string[] = [];
+  if ((tell || past) && (row.looked === null || now - row.looked >= LOOK_S)) {
+    row.looked = now;
+    const room = host.fact("width.room", of.seat);
+    if (room !== null && tell) {
+      row.told = unheard;
+      if (room.width > 1) lines.push(filled(host, "lead.orchestrator_line", { width: room.width }));
+    }
+    const work = room === null ? [] : (room.asks ?? []).map((a) => "[ACT] " + a.id + " from " + a.from).concat(room.ready).slice(0, 3);
+    if (room !== null && past && room.width > 1 && room.free > 0 && work.length > 0) {
+      const minutes = Math.max(1, Math.round((now - (row.since ?? now)) / 60));
+      lines.push(filled(host, "lead.hand_steer", {
+        n: row.own, minutes, free: room.free, width: room.width, running: room.running, rows: work.join(", "),
+      }));
+      row.said = now;
+      row.open = true;
+      row.times += 1;
+      day.said += 1;
+    }
+  }
+  const effect: Effect = {
+    op: "set_state",
+    args: { rule: "lead-hand", session: sessionKey(session), agent: null, expect: snap.version, value: { seat: of.seat, ...row } as unknown as Json },
+  };
+  const text = lines.filter((line) => line !== "").join("\n");
+  return text ? { kind: "note", text, effects: [effect] } : { kind: "abstain", effects: [effect] };
 }

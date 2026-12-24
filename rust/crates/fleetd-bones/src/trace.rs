@@ -1,15 +1,17 @@
 
 use crate::clock::{hold, Body, Ctx, Event, Outcome, Shared};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const US: f64 = 1_000_000.0;
 const HOUR: f64 = 3600.0;
+const TRACE_SHAPE_RETAIN_S: f64 = 24.0 * HOUR;
 const PID_BASE: i64 = 1;
 const LEAD: &str = "";
 const SYNTHETIC: &str = "<synthetic>";
@@ -39,9 +41,14 @@ const SEEK_PROBE_STRIDES: [u64; 10] = [
 /// (with at least `TRACE_CACHE_SHRINK_MIN_CAP` slots), reclaiming heap without thrashing small vecs.
 const TRACE_CACHE_SHRINK_FACTOR: usize = 4;
 const TRACE_CACHE_SHRINK_MIN_CAP: usize = 64;
+/// Default maximum non-metadata trace events returned by `fleet q trace --json` when `--limit` is omitted.
+const DEFAULT_JSON_MAX_ROWS: usize = 20_000;
+/// Hard serialized JSON byte ceiling for `fleet q trace --json` so the wire frame stays well below
+/// `fleetd.max_response_bytes` (16 MiB, including JSON string escaping of quotes on the wire).
+const TRACE_JSON_MAX_BYTES: usize = 8 << 20;
 pub const DOC: &str = "a period as one Chrome Trace Event JSON document, from records that already exist, no text \
---since T [--until T] [--seat S ...] [--session SEAT=ID ...] [--json]";
-const USAGE: &str = "usage: fleet q trace --since T [--until T] [--seat S ...] [--session SEAT=ID ...] [--json]";
+--since T [--until T] [--seat S ...] [--session SEAT=ID ...] [--limit N] [--json]";
+const USAGE: &str = "usage: fleet q trace --since T [--until T] [--seat S ...] [--session SEAT=ID ...] [--limit N] [--json]";
 /// Relative path under `chat_dir` where `fleetd-chat` appends one compact JSONL record per delivered chat row
 /// (`fleetd_chat::delivery::delivery_log_path`).
 const DELIVERY_REL: [&str; 3] = ["state", "delivery", "deliveries.jsonl"];
@@ -65,11 +72,21 @@ pub struct Sources {
 pub(crate) struct View {
     sources: Sources,
     shared: Arc<Shared>,
+    /// Where the held shapes are kept over a restart ([`keep_shapes`]).
+    kept: PathBuf,
 }
 
+/// The held shapes' checkpoint under the state root, beside the other folds'.
+pub(crate) const KEPT_REL: &str = "folds/trace-shapes.ckpt";
+/// The checkpoint is written again once this many transcript bytes were read since the last: what a restart may read twice.
+const KEEP_EVERY_BYTES: u64 = 64 << 20;
+/// How long one trace reads transcripts: half the front's 30 s for a call, so it always ends while its caller waits. A
+/// seven-day ask of 27 seats lost its caller at 30 s and read on for minutes, 33 GB and 5 GB of memory for nobody.
+const READ_FOR: Duration = Duration::from_secs(15);
+
 impl View {
-    pub(crate) fn new(sources: Sources, shared: Arc<Shared>) -> View {
-        View { sources, shared }
+    pub(crate) fn new(sources: Sources, shared: Arc<Shared>, root: &Path) -> View {
+        View { sources, shared, kept: root.join(KEPT_REL) }
     }
 }
 
@@ -79,19 +96,24 @@ impl Body for View {
     }
 
     fn query(&self, args: &[String]) -> Option<Vec<String>> {
+        self.answer(args)?.ok()
+    }
+
+    fn answer(&self, args: &[String]) -> Option<Result<Vec<String>, String>> {
         let ring: Vec<Event> = hold(&self.shared.book).ring.iter().cloned().collect();
         let limits = TraceCacheLimits {
             max_files: self.shared.settings.trace_cache_max_files,
             max_bytes: self.shared.settings.trace_cache_max_bytes,
         };
-        let (lines, _rc) = serve(&self.sources, &ring, args, now(), limits);
-        Some(lines)
+        load_shapes(&self.kept, limits);
+        let served = serve(&self.sources, &ring, args, now(), limits, Instant::now() + READ_FOR);
+        keep_shapes(&self.kept, limits, KEEP_EVERY_BYTES);
+        Some(served.map(|(lines, _rc)| lines))
     }
 }
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
+use fleetd_infra::time::now_epoch as now;
+use fleetd_infra::transcript;
 
 /// A record opened for reading through duty 0's no-follow open.
 fn open(path: &Path) -> std::io::Result<File> {
@@ -121,10 +143,10 @@ fn parse_since(word: &str, now: f64) -> Option<f64> {
     word.parse::<f64>().ok().or_else(|| epoch(word))
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Req {
-    mid: String,
-    model: String,
+    mid: Box<str>,
+    model: Box<str>,
     n: [u64; 5],
 }
 
@@ -147,18 +169,97 @@ fn request_of(rec: &Value) -> Option<Req> {
     Some(Req { mid: mid.into(), model: model.into(), n: [num("input_tokens"), num("cache_read_input_tokens"), write - w1, w1, num("output_tokens")] })
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Shape {
     at: f64,
-    kind: String,
-    request: Option<Req>,
-    tools: Vec<(String, String)>,
-    results: Vec<(String, bool)>,
-    agent: Option<String>,
+    kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<Box<Req>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extra: Option<Box<Extra>>,
+}
+
+fn slice_empty<T>(s: &[T]) -> bool {
+    s.is_empty()
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Extra {
+    #[serde(default, skip_serializing_if = "slice_empty")]
+    tools: Box<[(Box<str>, Box<str>)]>,
+    #[serde(default, skip_serializing_if = "slice_empty")]
+    results: Box<[(Box<str>, bool)]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rare: Option<Box<Rare>>,
+}
+
+/// The record types a line is drawn from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Kind {
+    User,
+    Attachment,
+    System,
+    Queue,
+    Other,
+}
+
+impl Kind {
+    fn of(word: &str) -> Kind {
+        match word {
+            "user" => Kind::User,
+            "attachment" => Kind::Attachment,
+            "system" => Kind::System,
+            "queue-operation" => Kind::Queue,
+            _ => Kind::Other,
+        }
+    }
+
+    /// What a request answers: the newest one before it is where its slice starts.
+    fn is_input(self) -> bool {
+        matches!(self, Kind::User | Kind::Attachment | Kind::System)
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Rare {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<Box<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_ms: Option<f64>,
-    origin: Option<String>,
-    hook: Option<String>,
-    queue: Option<String>,
+    /// A user record's origin, an attachment's hook event or a queue record's operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<Box<str>>,
+}
+
+impl Shape {
+    /// Nothing but a time.
+    fn is_bare(&self) -> bool {
+        self.request.is_none() && self.extra.is_none()
+    }
+
+    fn tools(&self) -> &[(Box<str>, Box<str>)] {
+        self.extra.as_deref().map_or(&[], |e| &e.tools)
+    }
+
+    fn results(&self) -> &[(Box<str>, bool)] {
+        self.extra.as_deref().map_or(&[], |e| &e.results)
+    }
+
+    fn rare(&self) -> Option<&Rare> {
+        self.extra.as_deref().and_then(|e| e.rare.as_deref())
+    }
+}
+
+/// Hold `s` unless no line draws it: a bare record that is no input, and a bare input another input follows (a request
+/// starts at the newest one), are most of a transcript's records.
+fn push_shape(out: &mut Vec<Shape>, s: Shape) {
+    if s.is_bare() && !s.kind.is_input() {
+        return;
+    }
+    match out.last_mut() {
+        Some(last) if s.kind.is_input() && last.is_bare() => *last = s,
+        _ => out.push(s),
+    }
 }
 
 struct TraceShapeEntry {
@@ -201,9 +302,17 @@ impl Default for TraceCacheLimits {
 #[derive(Default)]
 struct TraceShapeCache {
     tick: u64,
+    /// The tick a running document's pass began at: what the pass has read so far is newer. None between passes.
+    pass: Option<u64>,
     bytes: usize,
     limits: TraceCacheLimits,
     entries: BTreeMap<PathBuf, TraceShapeEntry>,
+    /// The checkpoint this process has read, once.
+    loaded: Option<PathBuf>,
+    /// New transcript bytes scanned since the checkpoint was last written.
+    unkept: u64,
+    /// (device, inode) -> the bytes ever scanned of it, [from, to). They stay when its shapes are evicted.
+    scanned: HashMap<(u64, u64), (u64, u64)>,
 }
 
 impl TraceShapeCache {
@@ -270,6 +379,15 @@ impl TraceShapeCache {
             self.evict_to_limits(limits.max_files, limits.max_bytes);
             return;
         }
+        // A pass over more than the cache holds keeps what it read first and leaves the rest out. To drop its own earlier
+        // files for the later ones held none of them by the next pass, which then read every transcript cold again.
+        if let Some(pass) = self.pass {
+            let (files, bytes) = self.entries.values().filter(|e| e.tick > pass)
+                .fold((1, entry.bytes), |(n, b), e| (n + 1, b.saturating_add(e.bytes)));
+            if files > limits.max_files || bytes > limits.max_bytes {
+                return;
+            }
+        }
         entry.tick = self.next_tick();
         self.bytes = self.bytes.saturating_add(entry.bytes);
         self.entries.insert(path, entry);
@@ -284,6 +402,110 @@ fn trace_shape_cache() -> &'static Mutex<TraceShapeCache> {
         fleetd_infra::heap::register(|| Some(vec![trace_shape_cache_census()]));
         Mutex::new(TraceShapeCache::default())
     })
+}
+
+/// One held transcript in the checkpoint. It is believed only as a held entry is: the same inode, and the same bytes before
+/// `offset` (`tail`), else the transcript is read as if it were never held.
+#[derive(Serialize, Deserialize)]
+struct Kept<S> {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    /// None: from the transcript's first record.
+    covered_from: Option<f64>,
+    prefix_end: Option<u64>,
+    offset: u64,
+    tail: [u8; 32],
+    shapes: S,
+}
+
+/// The checkpoint's payload. Raise [`KEPT_VERSION`] whenever [`Shape`] or what `shape_of` puts in it changes: a field that is
+/// absent reads as its default, so shapes of another build would draw wrong rows and say nothing.
+#[derive(Serialize, Deserialize)]
+struct KeptDoc<S> {
+    v: u32,
+    held: Vec<Kept<S>>,
+}
+const KEPT_VERSION: u32 = 2;
+
+/// Put the shapes an earlier process held back in the cache, once a process: a restart then reads what was appended since,
+/// not every transcript's last hours again. No checkpoint, one that does not
+/// read, or one of another version is a cold start.
+fn load_shapes(at: &Path, limits: TraceCacheLimits) {
+    if limits.is_disabled() {
+        return;
+    }
+    let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
+    if cache.loaded.as_deref() == Some(at) {
+        return;
+    }
+    cache.loaded = Some(at.to_path_buf());
+    // fail-open-allow: the checkpoint is a copy of what the transcripts say; without it they are read again.
+    let Some(doc) = fleetd_infra::checkpoint::load(at).ok()
+        .and_then(|c| serde_json::from_slice::<KeptDoc<Vec<Shape>>>(&c.payload).ok())
+        .filter(|doc| doc.v == KEPT_VERSION) else { return };
+    for k in doc.held {
+        cache.scanned.insert((k.dev, k.ino), (k.prefix_end.unwrap_or(k.offset), k.offset));
+        if cache.entries.contains_key(&k.path) {
+            continue;
+        }
+        let bytes = entry_heap_bytes(&k.path, &k.shapes, k.shapes.capacity());
+        cache.insert_with_limits(k.path, TraceShapeEntry {
+            tick: 0, dev: k.dev, ino: k.ino, len: 0, mtime_ns: 0, ctime_ns: 0,
+            covered_from: k.covered_from.unwrap_or(f64::NEG_INFINITY), prefix_end: k.prefix_end,
+            offset: k.offset, tail_sha256: k.tail, shapes: k.shapes, bytes,
+        }, limits);
+    }
+}
+
+/// Write the held shapes once `every` new transcript bytes were scanned since the last write, so the writes follow the new
+/// rows and not the draws.
+fn keep_shapes(at: &Path, limits: TraceCacheLimits, every: u64) {
+    let payload = {
+        let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if limits.is_disabled() || cache.unkept < every {
+            return;
+        }
+        cache.unkept = 0;
+        let kept: Vec<Kept<&[Shape]>> = cache.entries.iter().map(|(path, e)| Kept {
+            path: path.clone(), dev: e.dev, ino: e.ino,
+            covered_from: e.covered_from.is_finite().then_some(e.covered_from), prefix_end: e.prefix_end,
+            offset: e.offset, tail: e.tail_sha256, shapes: e.shapes.as_slice(),
+        }).collect();
+        serde_json::to_vec(&KeptDoc { v: KEPT_VERSION, held: kept })
+    };
+    if let Ok(payload) = payload {
+        // fail-open-allow: an unwritten checkpoint costs the next start a cold read, never a wrong row.
+        let _ = fleetd_infra::checkpoint::save(at, "fleetd-bones::trace", &[], &payload);
+    }
+}
+
+/// Transcripts whose scanned bytes are remembered. Past it all are forgotten, which costs one more write; the files a draw
+/// lists are far fewer.
+const SCANNED_MAX: usize = 4096;
+
+/// Count toward the next checkpoint the bytes of [from, to) no scan has read before. A window the cache cannot hold is
+/// scanned again on every draw, and those bytes must not write the checkpoint again.
+fn note_scanned((dev, ino): (u64, u64), from: u64, to: u64) {
+    if to <= from {
+        return;
+    }
+    let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
+    if cache.scanned.len() >= SCANNED_MAX && !cache.scanned.contains_key(&(dev, ino)) {
+        cache.scanned.clear();
+    }
+    let new = match cache.scanned.get_mut(&(dev, ino)) {
+        Some(seen) => {
+            let new = seen.0.saturating_sub(from) + to.saturating_sub(seen.1);
+            *seen = (seen.0.min(from), seen.1.max(to));
+            new
+        }
+        None => {
+            cache.scanned.insert((dev, ino), (from, to));
+            to - from
+        }
+    };
+    cache.unkept = cache.unkept.saturating_add(new);
 }
 
 fn trace_shape_cache_census() -> fleetd_infra::heap::Reading {
@@ -319,24 +541,30 @@ fn file_dev_ino(_meta: &std::fs::Metadata) -> (u64, u64) {
 }
 
 fn req_heap_bytes(req: &Req) -> usize {
-    req.mid.capacity().saturating_add(req.model.capacity())
+    req.mid.len().saturating_add(req.model.len())
 }
 
 fn shape_heap_bytes(s: &Shape) -> usize {
-    let mut n = s.kind.capacity();
+    let mut n = 0usize;
     if let Some(req) = &s.request {
-        n = n.saturating_add(req_heap_bytes(req));
+        n = n.saturating_add(std::mem::size_of::<Req>()).saturating_add(req_heap_bytes(req));
     }
-    n = n.saturating_add(s.tools.capacity().saturating_mul(std::mem::size_of::<(String, String)>()));
-    for (id, name) in &s.tools {
-        n = n.saturating_add(id.capacity()).saturating_add(name.capacity());
-    }
-    n = n.saturating_add(s.results.capacity().saturating_mul(std::mem::size_of::<(String, bool)>()));
-    for (id, _) in &s.results {
-        n = n.saturating_add(id.capacity());
-    }
-    for v in [&s.agent, &s.origin, &s.hook, &s.queue].into_iter().flatten() {
-        n = n.saturating_add(v.capacity());
+    if let Some(extra) = &s.extra {
+        n = n.saturating_add(std::mem::size_of::<Extra>());
+        n = n.saturating_add(extra.tools.len().saturating_mul(std::mem::size_of::<(Box<str>, Box<str>)>()));
+        for (id, name) in extra.tools.iter() {
+            n = n.saturating_add(id.len()).saturating_add(name.len());
+        }
+        n = n.saturating_add(extra.results.len().saturating_mul(std::mem::size_of::<(Box<str>, bool)>()));
+        for (id, _) in extra.results.iter() {
+            n = n.saturating_add(id.len());
+        }
+        if let Some(rare) = &extra.rare {
+            n = n.saturating_add(std::mem::size_of::<Rare>());
+            for v in [&rare.agent, &rare.note].into_iter().flatten() {
+                n = n.saturating_add(v.len());
+            }
+        }
     }
     n
 }
@@ -388,29 +616,40 @@ fn cut(s: &str, n: usize) -> String {
 
 fn shape_of(rec: &Value) -> Option<Shape> {
     let at = epoch(rec.get("timestamp")?.as_str()?)?;
-    let kind = rec["type"].as_str().unwrap_or_default().to_owned();
-    let mut out = Shape { at, kind, request: request_of(rec), tools: vec![], results: vec![], agent: None, turn_ms: None, origin: None, hook: None, queue: None };
+    let kind = Kind::of(rec["type"].as_str().unwrap_or_default());
+    let mut tools: Vec<(Box<str>, Box<str>)> = Vec::new();
+    let mut results: Vec<(Box<str>, bool)> = Vec::new();
     for block in rec["message"]["content"].as_array().into_iter().flatten() {
         match (block["type"].as_str(), block["id"].as_str(), block["tool_use_id"].as_str()) {
-            (Some("tool_use"), Some(id), _) => out.tools.push((id.into(), cut(block["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("?"), 64))),
-            (Some("tool_result"), _, Some(id)) => out.results.push((id.into(), block["is_error"].as_bool().unwrap_or(false))),
+            (Some("tool_use"), Some(id), _) => tools.push((
+                id.into(),
+                cut(block["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("?"), 64).into_boxed_str(),
+            )),
+            (Some("tool_result"), _, Some(id)) => results.push((id.into(), block["is_error"].as_bool().unwrap_or(false))),
             _ => {}
         }
     }
-    out.agent = rec["toolUseResult"]["agentId"].as_str().map(str::to_owned);
-    if out.kind == "user" {
-        out.origin = rec["origin"]["kind"].as_str().map(|k| cut(k, 32));
-    }
-    if out.kind == "system" && rec["subtype"] == "turn_duration" {
-        out.turn_ms = rec["durationMs"].as_f64();
-    }
-    if out.kind == "attachment" && rec["attachment"]["type"] == "hook_additional_context" {
-        out.hook = Some(cut(rec["attachment"]["hookEvent"].as_str().filter(|h| !h.is_empty()).unwrap_or("?"), 32));
-    }
-    if out.kind == "queue-operation" {
-        out.queue = rec["operation"].as_str().map(|o| cut(o, 16));
-    }
-    Some(out)
+    let rare = Rare {
+        agent: rec["toolUseResult"]["agentId"].as_str().map(Into::into),
+        turn_ms: rec["durationMs"].as_f64().filter(|_| kind == Kind::System && rec["subtype"] == "turn_duration"),
+        note: match kind {
+            Kind::User => rec["origin"]["kind"].as_str().map(|k| cut(k, 32).into_boxed_str()),
+            Kind::Attachment if rec["attachment"]["type"] == "hook_additional_context" => {
+                Some(cut(rec["attachment"]["hookEvent"].as_str().filter(|h| !h.is_empty()).unwrap_or("?"), 32).into_boxed_str())
+            }
+            Kind::Queue => rec["operation"].as_str().map(|o| cut(o, 16).into_boxed_str()),
+            _ => None,
+        },
+    };
+    let rare = (rare != Rare::default()).then(|| Box::new(rare));
+    let extra = (!tools.is_empty() || !results.is_empty() || rare.is_some()).then(|| {
+        Box::new(Extra {
+            tools: tools.into_boxed_slice(),
+            results: results.into_boxed_slice(),
+            rare,
+        })
+    });
+    Some(Shape { at, kind, request: request_of(rec).map(Box::new), extra })
 }
 
 /// Find the first unescaped `"timestamp": "<ISO-8601>"` inside `buf` without allocating or parsing JSON.
@@ -488,25 +727,6 @@ fn is_ignored_record_type(raw: &[u8]) -> bool {
     )
 }
 
-/// Read up to `buf.len()` bytes starting at `offset`, capped at `limit`.
-fn read_bounded_at(file: &mut File, offset: u64, limit: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-    if offset >= limit {
-        return Ok(0);
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let want = usize::try_from(limit - offset).unwrap_or(buf.len()).min(buf.len());
-    let mut got = 0usize;
-    while got < want {
-        match file.read(&mut buf[got..want]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(got)
-}
-
 /// Probe a bounded 16 KiB window at `offset` (stepping forward by exponentially growing strides if `offset` lands
 /// inside a multi-MiB snapshot/flow line) and return `(timestamp, probe_offset)` of the first stamped record found.
 /// Only when sparse strides run past `limit` inside a small trailing span (`<= 4 * GRAIN`) does it scan forward
@@ -518,7 +738,7 @@ fn probe_ts_bounded(file: &mut File, offset: u64, limit: u64) -> Option<(f64, u6
         if pos >= limit {
             break;
         }
-        let Ok(n) = read_bounded_at(file, pos, limit, &mut buf) else {
+        let Ok(n) = fleetd_infra::fs::read_bounded_at(file, pos, limit, &mut buf) else {
             return None;
         };
         if n == 0 {
@@ -543,7 +763,7 @@ fn probe_ts_bounded(file: &mut File, offset: u64, limit: u64) -> Option<(f64, u6
         let mut tail = Vec::with_capacity(8192);
         let mut pos = offset;
         while pos < limit {
-            let Ok(n) = read_bounded_at(file, pos, limit, &mut scan_buf) else {
+            let Ok(n) = fleetd_infra::fs::read_bounded_at(file, pos, limit, &mut scan_buf) else {
                 return None;
             };
             if n == 0 {
@@ -587,6 +807,11 @@ fn seek(fh: &mut BufReader<File>, limit: u64, since: f64) -> u64 {
     if limit <= SEEK_STOP_SPAN {
         return 0;
     }
+    // A transcript that began inside the window (a new helper's) is read whole: one probe says so.
+    let mut head = [0u8; SEEK_PROBE_CHUNK];
+    if fleetd_infra::fs::read_bounded_at(fh.get_mut(), 0, limit, &mut head).is_ok_and(|n| find_unescaped_ts(&head[..n]).is_some_and(|ts| ts >= since)) {
+        return 0;
+    }
     let mut step = SEEK_STOP_SPAN;
     let mut hi = limit;
     let mut lo;
@@ -620,7 +845,7 @@ fn seek(fh: &mut BufReader<File>, limit: u64, since: f64) -> u64 {
     }
     // If `lo` already sits right after a newline (e.g. from tail-newline fallback), start there without skipping a line.
     let mut prev = [0u8; 1];
-    if read_bounded_at(fh.get_mut(), lo - 1, lo, &mut prev).ok() == Some(1) && prev[0] == b'\n' {
+    if fleetd_infra::fs::read_bounded_at(fh.get_mut(), lo - 1, lo, &mut prev).ok() == Some(1) && prev[0] == b'\n' {
         return lo.min(limit);
     }
     if fh.seek(SeekFrom::Start(lo)).is_err() {
@@ -706,7 +931,7 @@ fn scan_shapes_range(
         let Ok(rec) = serde_json::from_slice::<Value>(&raw) else { continue };
         if let Some(shape) = shape_of(&rec) {
             if shape.at >= keep_from {
-                shapes.push(shape);
+                push_shape(&mut shapes, shape);
             } else {
                 skipped_earlier = true;
                 out_of_order_skip = true;
@@ -729,7 +954,9 @@ fn scan_shapes_from(fh: &mut BufReader<File>, start_off: u64, keep_from: f64, hi
 
 fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mut Vec<String>) -> Vec<Shape> {
     let (lo, hi) = (t0 - HOUR, t1 + HOUR);
-    let prune_before = lo - HOUR;
+    let prune_before = lo.min(t1 - TRACE_SHAPE_RETAIN_S) - HOUR;
+    // A transcript packed in part or whole opens as a scratch copy of all its rows.
+    let open = |path: &Path| if transcript::partly_packed(path) { transcript::open_own(path) } else { open(path) };
     if limits.is_disabled() {
         trace_shape_cache()
             .lock()
@@ -757,7 +984,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
     match std::fs::symlink_metadata(path) {
         Ok(smeta) if smeta.file_type().is_file() => {
             let (sdev, sino, slen, smtime_ns, sctime_ns, settled) = chat_meta_stamp(&smeta);
-            if slen == 0 {
+            if slen == 0 && !transcript::partly_packed(path) {
                 trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(path);
                 return Vec::new();
             }
@@ -798,6 +1025,9 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
         }
     }
 
+    // The scratch copy of a packed one has a stat of its own, so what is held of it goes by the file on disk, as it was
+    // before the copy: read whole again when that changes, never extended.
+    let packed = transcript::partly_packed(path).then(|| std::fs::symlink_metadata(path).ok());
     let mut file = match open(path) {
         Ok(f) => f,
         Err(e) => {
@@ -806,9 +1036,10 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
             return Vec::new();
         }
     };
-    let meta = file.metadata().ok();
-    let fstamp = meta.as_ref().map(chat_meta_stamp);
-    let file_len = fstamp.map_or(0, |s| s.2);
+    let copied = file.metadata().ok();
+    let file_len = copied.as_ref().map_or(0, |m| m.len());
+    let fstamp = packed.as_ref().unwrap_or(&copied).as_ref().map(chat_meta_stamp);
+    let disk_len = fstamp.map_or(0, |s| s.2);
     let dev_ino = fstamp.map(|s| (s.0, s.1));
     let (fmtime_ns, fctime_ns) = fstamp.map_or((0, 0), |s| (s.3, s.4));
     let is_still_same = |dev: u64, ino: u64, len: u64, mtime_ns: i128, ctime_ns: i128| {
@@ -825,7 +1056,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
         Covered,
         ExtendPrefix(u64),
     }
-    let candidate = dev_ino.and_then(|(dev, ino)| {
+    let candidate = dev_ino.filter(|_| packed.is_none()).and_then(|(dev, ino)| {
         let cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
         cache.entries.get(path).and_then(|e| {
             if e.dev != dev || e.ino != ino || file_len < e.offset {
@@ -879,6 +1110,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                 WarmPlan::Covered => {
                     let mut fh = BufReader::new(file);
                     let delta = scan_shapes_from(&mut fh, cached_offset, cached_covered_from, hi);
+                    note_scanned((dev, ino), cached_offset, delta.end_pos);
                     let new_tail = if delta.reached_eof {
                         if delta.end_pos == cached_offset {
                             Ok(cached_tail)
@@ -913,6 +1145,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                                     if delta.skipped_earlier || delta.out_of_order_skip {
                                         entry.prefix_end = None;
                                     }
+                                    entry.shapes.reserve_exact(delta.shapes.len());
                                     entry.shapes.extend(delta.shapes);
                                     prune_entry(path, entry, prune_before);
                                     entry.offset = delta.end_pos;
@@ -927,6 +1160,9 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                                         entry.ctime_ns = 0;
                                     }
                                     entry.bytes = entry_heap_bytes(path, &entry.shapes, entry.shapes.capacity());
+                                    if entry.bytes > limits.max_bytes {
+                                        prune_entry(path, entry, lo - HOUR);
+                                    }
                                     let new_bytes = entry.bytes;
                                     st.bytes = st.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
                                     hit = Some(collect_window(&entry.shapes, lo, hi));
@@ -955,12 +1191,14 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                     let mut fh = BufReader::new(file);
                     let new_start = seek(&mut fh, old_prefix_end, lo);
                     let prefix = scan_shapes_range(&mut fh, new_start, Some(old_prefix_end), lo, hi);
+                    note_scanned((dev, ino), new_start, prefix.end_pos);
                     if file_len >= fleetd_infra::fs::COLD_FADVISE_BYTES && prefix.end_pos > new_start {
                         fleetd_infra::fs::fadvise_dontneed_range(fh.get_ref(), new_start, prefix.end_pos - new_start);
                     }
                     let prefix_complete = prefix.reached_eof && prefix.end_pos == old_prefix_end;
                     let delta = (prefix_complete && file_len > cached_offset).then(|| {
                         let d = scan_shapes_from(&mut fh, cached_offset, lo, hi);
+                        note_scanned((dev, ino), cached_offset, d.end_pos);
                         if file_len >= fleetd_infra::fs::COLD_FADVISE_BYTES && d.end_pos > cached_offset {
                             fleetd_infra::fs::fadvise_dontneed_range(fh.get_ref(), cached_offset, d.end_pos - cached_offset);
                         }
@@ -1003,6 +1241,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                                         let new_offset = if let Some(d) = delta_opt {
                                             delta_bad_order = d.skipped_earlier || d.out_of_order_skip;
                                             merged.extend(d.shapes);
+                                            merged.shrink_to_fit();
                                             d.end_pos
                                         } else {
                                             cached_offset
@@ -1031,6 +1270,9 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                                         }
                                         prune_entry(path, entry, prune_before);
                                         entry.bytes = entry_heap_bytes(path, &entry.shapes, entry.shapes.capacity());
+                                        if entry.bytes > limits.max_bytes {
+                                            prune_entry(path, entry, lo - HOUR);
+                                        }
                                         let new_bytes = entry.bytes;
                                         st.bytes = st.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
                                         hit = Some(collect_window(&entry.shapes, lo, hi));
@@ -1072,6 +1314,9 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
     let mut fh = BufReader::new(file);
     let start_off = seek(&mut fh, file_len, lo);
     let scan = scan_shapes_from(&mut fh, start_off, lo, hi);
+    if let Some(id) = dev_ino {
+        note_scanned(id, start_off, scan.end_pos);
+    }
     let tail_sha256 = if scan.reached_eof && dev_ino.is_some() {
         read_tail_sha256(fh.get_mut(), scan.end_pos).ok()
     } else {
@@ -1083,9 +1328,9 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
     drop(fh);
     let out = collect_window(&scan.shapes, lo, hi);
     if let (Some((dev, ino)), Some(tail_sha256)) = (dev_ino, tail_sha256) {
-        let still_same = is_still_same(dev, ino, file_len, fmtime_ns, fctime_ns);
+        let still_same = is_still_same(dev, ino, disk_len, fmtime_ns, fctime_ns);
         let (cached_len, cached_mtime_ns, cached_ctime_ns) = if still_same {
-            (file_len, fmtime_ns, fctime_ns)
+            (disk_len, fmtime_ns, fctime_ns)
         } else {
             (0, 0, 0)
         };
@@ -1097,7 +1342,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
         } else {
             lo
         };
-        let prefix_end = if scan.out_of_order_skip {
+        let prefix_end = if scan.out_of_order_skip || packed.is_some() {
             None
         } else {
             Some(scan.first_kept_offset.unwrap_or(scan.end_pos))
@@ -1116,7 +1361,7 @@ fn shapes(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits, failures: &mu
                     ctime_ns: cached_ctime_ns,
                     covered_from,
                     prefix_end,
-                    offset: scan.end_pos,
+                    offset: if packed.is_some() { disk_len } else { scan.end_pos },
                     tail_sha256,
                     shapes: cached_shapes,
                     bytes,
@@ -1149,13 +1394,13 @@ fn session_files(homes: &[PathBuf], want: &BTreeSet<&str>, fresh_after: f64) -> 
     for root in roots {
         for (_, project, _) in dirs(&root).into_iter().filter(|d| d.2) {
             for (name, path, is_dir) in dirs(&project) {
-                if let Some(session) = name.strip_suffix(".jsonl").filter(|s| want.contains(s)) {
+                if let Some(session) = transcript::stem(&name).filter(|s| want.contains(s)) {
                     if fresh(&path) { out.push((path, session.to_owned(), LEAD.to_owned(), None)); }
                 } else if is_dir && name != "memory" && want.contains(name.as_str()) {
                     for (file, sub, _) in dirs(&path.join("subagents")) {
-                        let Some(agent) = file.strip_prefix("agent-").and_then(|a| a.strip_suffix(".jsonl")) else { continue };
+                        let Some(agent) = transcript::stem(&file).and_then(|f| f.strip_prefix("agent-")) else { continue };
                         if !fresh(&sub) { continue; }
-                        let meta = fleetd_infra::filecache::read_bounded(&sub.with_extension("meta.json"), 65536).ok()
+                        let meta = fleetd_infra::filecache::read_bounded(&transcript::plain_name(&sub).with_extension("meta.json"), 65536).ok()
                             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                             .and_then(|d| d["agentType"].as_str().map(str::to_owned));
                         out.push((sub, name.clone(), agent.to_owned(), meta));
@@ -1168,13 +1413,13 @@ fn session_files(homes: &[PathBuf], want: &BTreeSet<&str>, fresh_after: f64) -> 
 }
 
 /// The session a transcript path from `session_files` belongs to: `<project>/<session>.jsonl` for a lead,
-/// `<project>/<session>/subagents/agent-<id>.jsonl` for a helper.
+/// `<project>/<session>/subagents/agent-<id>.jsonl` for a helper, packed or not.
 fn session_of(path: &Path) -> Option<&str> {
     let parent = path.parent()?;
     if parent.file_name()? == "subagents" {
         parent.parent()?.file_name()?.to_str()
     } else {
-        path.file_stem()?.to_str()
+        transcript::stem(path.file_name()?.to_str()?)
     }
 }
 
@@ -1270,35 +1515,42 @@ fn draw_line(tr: &mut Trace, seat: &str, session: &str, agent: &str, kind: Optio
         if let Some(req) = &sh.request {
             match msgs.iter_mut().find(|m| m.2.mid == req.mid) {
                 Some(held) => held.1 = held.1.max(at),
-                None => msgs.push((last_input.unwrap_or(at), at, req.clone())),
+                None => msgs.push((last_input.unwrap_or(at), at, Req::clone(req))),
             }
-        } else if ["user", "attachment", "system"].contains(&sh.kind.as_str()) {
+        } else if sh.kind.is_input() {
             last_input = Some(at);
         }
-        for (id, name) in &sh.tools {
-            open.entry(id.clone()).or_insert((at, name.clone()));
+        for (id, name) in sh.tools() {
+            open.entry(id.as_ref()).or_insert((at, name.as_ref()));
         }
-        for (id, is_error) in &sh.results {
-            let Some((began, name)) = open.remove(id) else { continue };
-            if !seen.1.insert(id.clone()) {
+        for (id, is_error) in sh.results() {
+            let Some((began, name)) = open.remove(id.as_ref()) else { continue };
+            if !seen.1.insert(id.to_string()) {
                 continue;
             }
             if began <= t1 && at >= t0 {
-                tr.add("tool call", json!({"ph": "b", "name": name, "cat": "tool", "id": id, "pid": pid, "tid": tid, "ts": us(began),
-                                           "args": {"tool_use_id": id, "error": is_error}}));
-                tr.events.push(json!({"ph": "e", "name": name, "cat": "tool", "id": id, "pid": pid, "tid": tid, "ts": us(at).max(us(began) + 1)}));
+                tr.add("tool call", json!({"ph": "b", "name": name, "cat": "tool", "id": id.as_ref(), "pid": pid, "tid": tid, "ts": us(began),
+                                           "args": {"tool_use_id": id.as_ref(), "error": is_error}}));
+                tr.events.push(json!({"ph": "e", "name": name, "cat": "tool", "id": id.as_ref(), "pid": pid, "tid": tid, "ts": us(at).max(us(began) + 1)}));
             }
-            if let Some(agent) = &sh.agent {
-                out.spawns.push((agent.clone(), if SPAWN_TOOLS.contains(&name.as_str()) { "spawn" } else { "message" }, began));
+            if let Some(agent) = sh.rare().and_then(|r| r.agent.as_deref()) {
+                out.spawns.push((agent.to_owned(), if SPAWN_TOOLS.contains(&name) { "spawn" } else { "message" }, began));
             }
         }
-        if let Some(ms) = sh.turn_ms.filter(|ms| at >= t0 && at - ms / 1000.0 <= t1) {
+        let Some(rare) = sh.rare() else { continue };
+        if let Some(ms) = rare.turn_ms.filter(|ms| at >= t0 && at - ms / 1000.0 <= t1) {
             tr.add("turn", json!({"ph": "X", "name": "turn", "cat": "turn", "pid": pid, "tid": turns, "ts": us(at - ms / 1000.0),
                                   "dur": ((ms * 1000.0) as i64).max(1)}));
         }
         if (t0..=t1).contains(&at) {
-            for (kind, cat, word, what) in [("hook", "hook", "hook context ", &sh.hook), ("queue", "queue", "queue ", &sh.queue), ("turn origin", "turn", "input ", &sh.origin)] {
-                if let Some(what) = what {
+            let drawn = match sh.kind {
+                Kind::Attachment => Some(("hook", "hook", "hook context ")),
+                Kind::Queue => Some(("queue", "queue", "queue ")),
+                Kind::User => Some(("turn origin", "turn", "input ")),
+                Kind::System | Kind::Other => None,
+            };
+            if let Some((kind, cat, word)) = drawn {
+                if let Some(what) = rare.note.as_deref() {
                     tr.add(kind, json!({"ph": "i", "s": "t", "name": format!("{word}{what}"), "cat": cat, "pid": pid, "tid": turns, "ts": us(at)}));
                 }
             }
@@ -1307,7 +1559,7 @@ fn draw_line(tr: &mut Trace, seat: &str, session: &str, agent: &str, kind: Optio
     msgs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut prior: Option<f64> = None;
     for (mut start, end, req) in msgs {
-        if end < t0 || start > t1 || !seen.0.insert(req.mid.clone()) {
+        if end < t0 || start > t1 || !seen.0.insert(req.mid.to_string()) {
             continue;
         }
         if let Some(p) = prior.filter(|p| start < *p) {
@@ -1318,7 +1570,7 @@ fn draw_line(tr: &mut Trace, seat: &str, session: &str, agent: &str, kind: Optio
         let ctx = unc + read + w5 + w1;
         tr.add("request", json!({"ph": "X", "name": format!("request {}", req.model), "cat": "request", "pid": pid, "tid": tid,
             "ts": us(start), "dur": (us(end) - us(start)).max(1),
-            "args": {"model": req.model, "uncached": unc, "cached_read": read, "cache_write_5m": w5, "cache_write_1h": w1, "output": outp, "context": ctx}}));
+            "args": {"model": req.model.as_ref(), "uncached": unc, "cached_read": read, "cache_write_5m": w5, "cache_write_1h": w1, "output": outp, "context": ctx}}));
         tr.add("context", json!({"ph": "C", "name": format!("context {label}"), "pid": pid, "tid": tid, "ts": us(end),
                                  "args": {"context": ctx, "cached_read": read}}));
         out.requests.push((start, end));
@@ -1743,14 +1995,21 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
         }
     }
     if !eff.is_disabled() {
-        let still_same = std::fs::symlink_metadata(path).ok().is_some_and(|m| {
-            m.file_type().is_file() && {
-                let (d2, i2, l2, m2, c2, _) = chat_meta_stamp(&m);
-                (d2, i2, l2, m2, c2) == (dev, ino, len, mtime_ns, ctime_ns)
+        let (same_file, still_same) = std::fs::symlink_metadata(path).ok().map_or((false, false), |m| {
+            if !m.file_type().is_file() {
+                return (false, false);
             }
+            let (d2, i2, l2, m2, c2, _) = chat_meta_stamp(&m);
+            let same = d2 == dev && i2 == ino && l2 >= end_pos;
+            (same, same && (l2, m2, c2) == (len, mtime_ns, ctime_ns))
         });
-        if still_same {
+        if same_file {
             if let Ok(tail_sha256) = read_tail_sha256(&mut fh, end_pos) {
+                let (cached_len, cached_mtime_ns, cached_ctime_ns) = if still_same {
+                    (len, mtime_ns, ctime_ns)
+                } else {
+                    (0, 0, 0)
+                };
                 let data_kind = ChatTailData::Rooms(complete_rows);
                 let bytes = chat_tail_entry_bytes(path, &data_kind);
                 let covered_from = if reached_bof { f64::NEG_INFINITY } else { t0 };
@@ -1760,9 +2019,9 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
                         tick: 0,
                         dev,
                         ino,
-                        len,
-                        mtime_ns,
-                        ctime_ns,
+                        len: cached_len,
+                        mtime_ns: cached_mtime_ns,
+                        ctime_ns: cached_ctime_ns,
                         covered_from,
                         offset: end_pos,
                         tail_sha256,
@@ -2062,14 +2321,21 @@ fn tail_deliveries(chat_dir: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) 
         }
     }
     if !eff.is_disabled() {
-        let still_same = std::fs::symlink_metadata(&path).ok().is_some_and(|m| {
-            m.file_type().is_file() && {
-                let (d2, i2, l2, m2, c2, _) = chat_meta_stamp(&m);
-                (d2, i2, l2, m2, c2) == (dev, ino, len, mtime_ns, ctime_ns)
+        let (same_file, still_same) = std::fs::symlink_metadata(&path).ok().map_or((false, false), |m| {
+            if !m.file_type().is_file() {
+                return (false, false);
             }
+            let (d2, i2, l2, m2, c2, _) = chat_meta_stamp(&m);
+            let same = d2 == dev && i2 == ino && l2 >= end_pos;
+            (same, same && (l2, m2, c2) == (len, mtime_ns, ctime_ns))
         });
-        if still_same {
+        if same_file {
             if let Ok(tail_sha256) = read_tail_sha256(&mut fh, end_pos) {
+                let (cached_len, cached_mtime_ns, cached_ctime_ns) = if still_same {
+                    (len, mtime_ns, ctime_ns)
+                } else {
+                    (0, 0, 0)
+                };
                 let data_kind = ChatTailData::Deliveries(complete_recs);
                 let bytes = chat_tail_entry_bytes(&path, &data_kind);
                 let covered_from = if reached_bof { f64::NEG_INFINITY } else { cutoff };
@@ -2079,9 +2345,9 @@ fn tail_deliveries(chat_dir: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) 
                         tick: 0,
                         dev,
                         ino,
-                        len,
-                        mtime_ns,
-                        ctime_ns,
+                        len: cached_len,
+                        mtime_ns: cached_mtime_ns,
+                        ctime_ns: cached_ctime_ns,
                         covered_from,
                         offset: end_pos,
                         tail_sha256,
@@ -2099,7 +2365,14 @@ fn tail_deliveries(chat_dir: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) 
 /// The chat directory a trace reads, with the lane-naming function its rows are labelled by.
 type ChatSource<'a> = Option<(&'a Path, fn(&str) -> String)>;
 
-fn build(
+/// [`build_until`] with all the time it wants.
+#[cfg(test)]
+fn build(t0: f64, t1: f64, seats: (&BTreeMap<String, Vec<String>>, &BTreeSet<String>), homes: &[PathBuf], chat: ChatSource<'_>, ring: &[Event], limits: TraceCacheLimits) -> Value {
+    build_until(t0, t1, seats, homes, chat, ring, limits, Instant::now() + Duration::from_secs(3600)).unwrap()
+}
+
+#[allow(clippy::too_many_arguments)] // the window, its sources and the two bounds a read keeps
+fn build_until(
     t0: f64,
     t1: f64,
     (seats, explicit_seats): (&BTreeMap<String, Vec<String>>, &BTreeSet<String>),
@@ -2107,7 +2380,8 @@ fn build(
     chat: ChatSource<'_>,
     ring: &[Event],
     limits: TraceCacheLimits,
-) -> Value {
+    until: Instant,
+) -> Result<Value, String> {
     let mut tr = Trace::default();
     let mut notes = Vec::new();
     let by_session: HashMap<&str, &str> = seats.iter().flat_map(|(seat, ids)| ids.iter().map(move |s| (s.as_str(), seat.as_str()))).collect();
@@ -2122,18 +2396,23 @@ fn build(
         if explicit_seats.is_empty() {
             cache.retain_active(|p| session_of(p).is_some_and(|s| by_session.contains_key(s)));
         }
+        cache.pass = Some(cache.tick);
     }
     trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).apply_limits(limits);
     let (mut seen, mut failures) = ((BTreeSet::new(), BTreeSet::new()), Vec::new());
     let mut lines: BTreeMap<(String, String), Line> = BTreeMap::new();
-    for (path, session, agent, kind) in &files {
+    for (n, (path, session, agent, kind)) in files.iter().enumerate() {
         if lines.contains_key(&(session.clone(), agent.clone())) {
             continue;
+        }
+        if Instant::now() >= until {
+            return Err(format!("stopped after {n} of {} transcripts, so its caller still hears it; ask a shorter --since or fewer --seat", files.len()));
         }
         let got = shapes(path, t0, t1, limits, &mut failures);
         let line = draw_line(&mut tr, by_session[session.as_str()], session, agent, kind.as_deref(), &got, (t0, t1), &mut seen);
         lines.insert((session.clone(), agent.clone()), line);
     }
+    trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).pass = None;
     // The edges between lines: an agent's spawn (its parent's call to its first request) and its stop.
     for ((session, agent), got) in &lines {
         let Some(parent) = lines.get(&(session.clone(), LEAD.to_owned())).filter(|_| agent != LEAD) else { continue };
@@ -2229,11 +2508,150 @@ fn build(
     if ring.is_empty() {
         notes.push("no bones event: the ring is the live resident's memory, bounded (bones.ring_events), and an export outside it carries none".into());
     }
-    tr.document(t0, t1, notes)
+    Ok(tr.document(t0, t1, notes))
 }
 
 fn flags<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
     args.windows(2).filter(|w| w[0] == name).map(|w| w[1].as_str()).collect()
+}
+
+fn parse_limit(args: &[String]) -> Result<Option<usize>, String> {
+    let mut limit = None;
+    for (i, arg) in args.iter().enumerate() {
+        if arg != "--limit" {
+            continue;
+        }
+        let parsed = args
+            .get(i + 1)
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("fleet q trace: --limit takes a positive integer ({USAGE})"))?;
+        limit = Some(parsed);
+    }
+    Ok(limit)
+}
+
+fn cap_json_doc(doc: &mut Value, explicit_limit: Option<usize>, default_max_rows: usize, max_bytes: usize) -> String {
+    let is_meta = |e: &Value| e.get("ph").and_then(Value::as_str) == Some("M");
+    let total_rows = doc["traceEvents"]
+        .as_array()
+        .map_or(0, |a| a.iter().filter(|e| !is_meta(e)).count());
+    let row_cap = explicit_limit.unwrap_or(default_max_rows);
+    if total_rows <= row_cap {
+        if let Some(other) = doc.get_mut("otherData").and_then(Value::as_object_mut) {
+            other.insert("truncated".into(), json!(false));
+            other.insert("total_rows".into(), json!(total_rows));
+            other.insert("shown_rows".into(), json!(total_rows));
+        }
+        let encoded = doc.to_string();
+        if encoded.len() <= max_bytes {
+            return encoded;
+        }
+    }
+
+    let events = doc
+        .get_mut("traceEvents")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    let mut meta: Vec<Value> = Vec::new();
+    let mut meta_bytes: Vec<usize> = Vec::new();
+    let mut meta_by_pid_tid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut rows: Vec<(i64, usize, Value)> = Vec::new();
+    for (idx, ev) in events.into_iter().enumerate() {
+        if is_meta(&ev) {
+            let m_idx = meta.len();
+            let pid = ev.get("pid").and_then(Value::as_i64).unwrap_or(0);
+            let tid = ev.get("tid").and_then(Value::as_i64).unwrap_or(0);
+            meta_bytes.push(ev.to_string().len() + 1);
+            meta_by_pid_tid.entry((pid, tid)).or_default().push(m_idx);
+            meta.push(ev);
+        } else {
+            let ts = ev.get("ts").and_then(Value::as_i64).unwrap_or(i64::MIN);
+            rows.push((ts, idx, ev));
+        }
+    }
+    rows.sort_unstable_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+
+    let make_note = |shown: usize| {
+        format!(
+            "truncated to {shown} newest of {total_rows} trace rows (limit {row_cap}, byte cap {max_bytes} B); \
+             pass --limit N, a shorter --since, or --seat S"
+        )
+    };
+    let base_bytes = {
+        if let Some(other) = doc.get_mut("otherData").and_then(Value::as_object_mut) {
+            other.insert("truncated".into(), json!(true));
+            other.insert("total_rows".into(), json!(total_rows));
+            other.insert("shown_rows".into(), json!(total_rows));
+            if let Some(notes) = other.get_mut("notes").and_then(Value::as_array_mut) {
+                notes.push(json!(make_note(total_rows)));
+            }
+        }
+        let n = doc.to_string().len() + 64;
+        if let Some(notes) = doc
+            .get_mut("otherData")
+            .and_then(|o| o.get_mut("notes"))
+            .and_then(Value::as_array_mut)
+        {
+            notes.pop();
+        }
+        n
+    };
+
+    let mut used_bytes = base_bytes;
+    let mut used_meta = vec![false; meta.len()];
+    let mut kept: Vec<(i64, usize, Value)> = Vec::new();
+    for (ts, idx, ev) in rows {
+        if kept.len() >= row_cap {
+            break;
+        }
+        let row_bytes = ev.to_string().len() + 1;
+        let pid = ev.get("pid").and_then(Value::as_i64).unwrap_or(0);
+        let tid = ev.get("tid").and_then(Value::as_i64).unwrap_or(0);
+        let mut add_meta: Vec<usize> = Vec::new();
+        let mut add_meta_bytes = 0usize;
+        for key in [(pid, 0), (pid, tid)] {
+            if let Some(indices) = meta_by_pid_tid.get(&key) {
+                for &m_idx in indices {
+                    if !used_meta[m_idx] && !add_meta.contains(&m_idx) {
+                        add_meta.push(m_idx);
+                        add_meta_bytes += meta_bytes[m_idx];
+                    }
+                }
+            }
+        }
+        if used_bytes.saturating_add(row_bytes).saturating_add(add_meta_bytes) > max_bytes {
+            break;
+        }
+        used_bytes += row_bytes + add_meta_bytes;
+        for m_idx in add_meta {
+            used_meta[m_idx] = true;
+        }
+        kept.push((ts, idx, ev));
+    }
+
+    kept.sort_unstable_by_key(|(ts, idx, _)| (*ts, *idx));
+    let shown_rows = kept.len();
+    let mut out_events: Vec<Value> = Vec::with_capacity(shown_rows + used_meta.iter().filter(|&&b| b).count());
+    for (m_idx, ev) in meta.into_iter().enumerate() {
+        if used_meta[m_idx] {
+            out_events.push(ev);
+        }
+    }
+    for (_, _, ev) in kept {
+        out_events.push(ev);
+    }
+    doc["traceEvents"] = Value::Array(out_events);
+    if let Some(other) = doc.get_mut("otherData").and_then(Value::as_object_mut) {
+        other.insert("truncated".into(), json!(true));
+        other.insert("total_rows".into(), json!(total_rows));
+        other.insert("shown_rows".into(), json!(shown_rows));
+        if let Some(notes) = other.get_mut("notes").and_then(Value::as_array_mut) {
+            notes.push(json!(make_note(shown_rows)));
+        }
+    }
+    doc.to_string()
 }
 
 pub(crate) fn serve(
@@ -2242,14 +2660,19 @@ pub(crate) fn serve(
     args: &[String],
     now: f64,
     limits: TraceCacheLimits,
-) -> (Vec<String>, i32) {
+    until: Instant,
+) -> Result<(Vec<String>, i32), String> {
     let Some(since) = flags(args, "--since").first().copied() else {
-        return (vec![format!("fleet q trace: --since is required ({USAGE})")], 2);
+        return Ok((vec![format!("fleet q trace: --since is required ({USAGE})")], 2));
+    };
+    let explicit_limit = match parse_limit(args) {
+        Ok(n) => n,
+        Err(msg) => return Ok((vec![msg], 2)),
     };
     let t0 = parse_since(since, now);
     let t1 = flags(args, "--until").first().map_or(Some(now), |u| parse_since(u, now));
     let (Some(t0), Some(t1)) = (t0, t1.filter(|t1| t0.is_some_and(|t0| *t1 > t0))) else {
-        return (vec!["fleet q trace: --since/--until take 6h, 90m, an epoch or an ISO stamp, since before until".into()], 2);
+        return Ok((vec!["fleet q trace: --since/--until take 6h, 90m, an epoch or an ISO stamp, since before until".into()], 2));
     };
     let mut seats = sources.seats.as_ref().map(|f| f()).unwrap_or_default();
     let mut explicit_seats = BTreeSet::new();
@@ -2265,7 +2688,7 @@ pub(crate) fn serve(
         }
     }
     let homes = sources.homes.as_ref().map(|f| f()).unwrap_or_default();
-    let doc = build(
+    let mut doc = build_until(
         t0,
         t1,
         (&seats, &explicit_seats),
@@ -2273,14 +2696,15 @@ pub(crate) fn serve(
         sources.chat_dir.as_deref().map(|d| (d, sources.lane)),
         ring,
         limits,
-    );
+        until,
+    )?;
     if args.iter().any(|a| a == "--json") {
-        return (vec![doc.to_string()], 0);
+        return Ok((vec![cap_json_doc(&mut doc, explicit_limit, DEFAULT_JSON_MAX_ROWS, TRACE_JSON_MAX_BYTES)], 0));
     }
     let other = &doc["otherData"];
     let edges: u64 = other["edges"].as_object().map_or(0, |e| e.values().filter_map(Value::as_u64).sum());
-    (vec![format!("trace {}..{}: {} events ({}), {edges} edges ({})", other["from"].as_str().unwrap_or_default(),
-                  other["until"].as_str().unwrap_or_default(), doc["traceEvents"].as_array().map_or(0, Vec::len), other["events"], other["edges"])], 0)
+    Ok((vec![format!("trace {}..{}: {} events ({}), {edges} edges ({})", other["from"].as_str().unwrap_or_default(),
+                  other["until"].as_str().unwrap_or_default(), doc["traceEvents"].as_array().map_or(0, Vec::len), other["events"], other["edges"])], 0))
 }
 
 #[cfg(test)]
@@ -2424,16 +2848,7 @@ mod tests {
             warm_rchar as f64 / 1024.0
         );
 
-        let registered = fleetd_infra::heap::registered();
-        let reading = registered
-            .iter()
-            .find(|r| r.owner == "bones.trace.trace-shapes")
-            .unwrap_or_else(|| {
-                panic!(
-                    "trace-shapes cache must be registered in fleetd_infra::heap::registered(), got: {:?}",
-                    registered.iter().map(|r| &r.owner).collect::<Vec<_>>()
-                )
-            });
+        let reading = crate::census_row::of("bones.trace.trace-shapes", fleetd_infra::heap::registered);
         assert_eq!(reading.bound_kind, "trace.cache_max_files");
         assert_eq!(reading.bound, Some(limits.max_files));
         assert_eq!(reading.bound_bytes, Some(limits.max_bytes as u64));
@@ -2474,7 +2889,7 @@ mod tests {
         let wide = shapes(&path, now_ts - 15_000.0, now_ts, limits, &mut failures);
         assert!(failures.is_empty());
         assert_eq!(wide.len(), 3, "earlier window must fall back to cold scan and return early record");
-        assert_eq!(wide[0].request.as_ref().unwrap().mid, "msg_early_01");
+        assert_eq!(wide[0].request.as_ref().unwrap().mid.as_ref(), "msg_early_01");
 
         // (a) 1-byte tamper inside 4 KiB tail preserving exact file length & mtime must invalidate cache.
         let orig_meta = std::fs::metadata(&path).unwrap();
@@ -2493,7 +2908,7 @@ mod tests {
         }
         let after_tamper = shapes(&path, now_ts - 15_000.0, now_ts, limits, &mut failures);
         assert_eq!(
-            after_tamper.last().and_then(|s| s.request.as_ref()).map(|r| r.mid.as_str()),
+            after_tamper.last().and_then(|s| s.request.as_ref()).map(|r| r.mid.as_ref()),
             Some("msg_last_09"),
             "1-byte tail tamper preserving len & mtime must invalidate cache"
         );
@@ -2502,7 +2917,7 @@ mod tests {
         std::fs::write(&path, &early_line).unwrap();
         let after_trunc = shapes(&path, now_ts - 15_000.0, now_ts, limits, &mut failures);
         assert_eq!(after_trunc.len(), 1, "truncation must drop removed lines");
-        assert_eq!(after_trunc[0].request.as_ref().unwrap().mid, "msg_early_01");
+        assert_eq!(after_trunc[0].request.as_ref().unwrap().mid.as_ref(), "msg_early_01");
 
         // (b2) Unlink + recreate at same path (larger size) must invalidate cache.
         let _ = std::fs::remove_file(&path);
@@ -2515,7 +2930,7 @@ mod tests {
         let after_recreate = shapes(&path, now_ts - 15_000.0, now_ts, limits, &mut failures);
         let mids: Vec<&str> = after_recreate
             .iter()
-            .filter_map(|s| s.request.as_ref().map(|r| r.mid.as_str()))
+            .filter_map(|s| s.request.as_ref().map(|r| r.mid.as_ref()))
             .collect();
         assert_eq!(mids, vec!["msg_recreate_01", "msg_recreate_02"]);
     }
@@ -2552,7 +2967,7 @@ mod tests {
         assert!(failures.is_empty());
         let orig_mids: Vec<&str> = orig_shapes
             .iter()
-            .filter_map(|s| s.request.as_ref().map(|r| r.mid.as_str()))
+            .filter_map(|s| s.request.as_ref().map(|r| r.mid.as_ref()))
             .collect();
         assert_eq!(orig_mids, vec!["msg_inode_orig_head", "msg_inode_tail"]);
 
@@ -2590,7 +3005,7 @@ mod tests {
         assert!(failures.is_empty());
         let swap_mids: Vec<&str> = after_swap
             .iter()
-            .filter_map(|s| s.request.as_ref().map(|r| r.mid.as_str()))
+            .filter_map(|s| s.request.as_ref().map(|r| r.mid.as_ref()))
             .collect();
         assert_eq!(
             swap_mids,
@@ -2626,7 +3041,7 @@ mod tests {
         let mut failures = Vec::new();
         let got1 = shapes(&path, now_ts - 1800.0, now_ts, limits, &mut failures);
         assert_eq!(got1.len(), 1, "incomplete trailing line must wait for newline");
-        assert_eq!(got1[0].request.as_ref().unwrap().mid, "msg_p1");
+        assert_eq!(got1[0].request.as_ref().unwrap().mid.as_ref(), "msg_p1");
 
         // Finish writing the newline and append a future line > hi of the first query.
         let l3_future = padded_assistant_line(now_ts + 7200.0, "msg_p3_future", "claude-opus-5-5", 64);
@@ -2639,12 +3054,12 @@ mod tests {
 
         // First query breaks early on l3_future (> t1 + HOUR) so it must NOT advance cached offset past l3_future.
         let got2 = shapes(&path, now_ts - 1800.0, now_ts, limits, &mut failures);
-        let mids2: Vec<&str> = got2.iter().filter_map(|s| s.request.as_ref().map(|r| r.mid.as_str())).collect();
+        let mids2: Vec<&str> = got2.iter().filter_map(|s| s.request.as_ref().map(|r| r.mid.as_ref())).collect();
         assert_eq!(mids2, vec!["msg_p1", "msg_p2"]);
 
         // Wider query up to now + 3h must see all three records including msg_p3_future.
         let got3 = shapes(&path, now_ts - 1800.0, now_ts + 10_800.0, limits, &mut failures);
-        let mids3: Vec<&str> = got3.iter().filter_map(|s| s.request.as_ref().map(|r| r.mid.as_str())).collect();
+        let mids3: Vec<&str> = got3.iter().filter_map(|s| s.request.as_ref().map(|r| r.mid.as_ref())).collect();
         assert_eq!(mids3, vec!["msg_p1", "msg_p2", "msg_p3_future"]);
     }
 
@@ -2686,10 +3101,7 @@ mod tests {
             limits.max_bytes
         );
 
-        let reading = fleetd_infra::heap::registered()
-            .into_iter()
-            .find(|r| r.owner == "bones.trace.trace-shapes")
-            .expect("bones.trace.trace-shapes must appear in fleetd_infra::heap::registered()");
+        let reading = crate::census_row::of("bones.trace.trace-shapes", fleetd_infra::heap::registered);
         assert_eq!(reading.bound_kind, "trace.cache_max_files");
         assert_eq!(reading.entries, entries);
         assert_eq!(reading.bytes, Some(bytes as u64));
@@ -2729,6 +3141,99 @@ mod tests {
         assert_eq!(local.bytes, 800);
     }
 
+    /// The window's transcripts were just over the cache's bound, and a pass that drops its own earlier files for its
+    /// later ones leaves the next pass, in the same order, none it can use. What fits stays warm; only the rest is read
+    /// again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_window_larger_than_the_cache_reads_only_the_overflow_again() {
+        const LINE: usize = 256 * 1024;
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let defaults = TraceCacheLimits::default();
+        let limits = TraceCacheLimits { max_files: 4, max_bytes: defaults.max_bytes };
+        {
+            let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
+            cache.apply_limits(TraceCacheLimits { max_files: 0, max_bytes: 0 });
+            cache.apply_limits(limits);
+        }
+        let scratch = ScratchDir::new("overflow");
+        let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+        let home = scratch.path().join("home");
+        let folder = home.join("projects/-work");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut seats = BTreeMap::new();
+        for i in 0..6 {
+            let session = format!("0000000{i}-3333-4222-8333-944455550001");
+            let line = padded_assistant_line(now_ts - 300.0, &format!("msg_over_{i}"), "claude-opus-5-5", LINE);
+            std::fs::write(folder.join(format!("{session}.jsonl")), line).unwrap();
+            seats.insert(format!("seat-{i}"), vec![session]);
+        }
+        let unfiltered = BTreeSet::new();
+        let load = || {
+            let before = fleetd_infra::proc::thread_read_bytes().expect("thread_read_bytes");
+            let doc = build(now_ts - 3600.0, now_ts, (&seats, &unfiltered), std::slice::from_ref(&home), None, &[], limits);
+            (doc, fleetd_infra::proc::thread_read_bytes().expect("thread_read_bytes").saturating_sub(before))
+        };
+        let (first, cold) = load();
+        let (again, warm) = load();
+        trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).apply_limits(defaults);
+        println!("six transcripts, a cache of four: the first load read {cold} bytes, the next {warm}");
+        assert_eq!(first["otherData"]["events"]["request"], 6, "{}", first["otherData"]);
+        assert_eq!(again, first);
+        assert!(cold > 6 * LINE as u64, "the first load is cold, read {cold}");
+        assert!(warm * 2 < cold, "four of six were held, and the next load read {warm} of {cold} bytes");
+    }
+
+    #[test]
+    fn a_packed_transcript_is_drawn_as_its_plain_file_was() {
+        use fleetd_infra::transcript::stored_frame;
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = ScratchDir::new("packed");
+        let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+        let session = "77770000-1111-4222-8333-944455556666";
+        let folder = scratch.path().join("home/projects/-work");
+        let helpers = folder.join(session).join("subagents");
+        std::fs::create_dir_all(&helpers).unwrap();
+        let (lead, helper) = (folder.join(format!("{session}.jsonl")), helpers.join("agent-a1.jsonl"));
+        std::fs::write(helpers.join("agent-a1.meta.json"), r#"{"agentType":"reader"}"#).unwrap();
+        std::fs::write(&lead, padded_assistant_line(now_ts - 300.0, "msg_lead", "claude-opus-5-5", 4000)).unwrap();
+        std::fs::write(&helper, padded_assistant_line(now_ts - 200.0, "msg_helper", "claude-opus-5-5", 4000)).unwrap();
+        let seats = BTreeMap::from([("seat-p".to_owned(), vec![session.to_owned()])]);
+        let home = scratch.path().join("home");
+        let limits = TraceCacheLimits::default();
+        let draw = |limits| build(now_ts - 3600.0, now_ts, (&seats, &BTreeSet::new()), std::slice::from_ref(&home), None, &[], limits);
+        let plain = draw(limits);
+        assert_eq!(plain["otherData"]["events"]["request"], 2, "{}", plain["otherData"]);
+
+        let twin = |path: &Path| path.with_extension("jsonl.zst");
+        for path in [&lead, &helper] {
+            std::fs::write(twin(path), stored_frame(&std::fs::read(path).unwrap())).unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+        for limits in [limits, limits, TraceCacheLimits { max_files: 0, ..limits }] {
+            assert_eq!(draw(limits), plain, "packed");
+        }
+        // What is held of a packed one goes by the packed file, so an unchanged one is not unpacked at each draw.
+        draw(limits);
+        {
+            let cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
+            let (held, disk) = (&cache.entries[&twin(&lead)], std::fs::metadata(twin(&lead)).unwrap());
+            let (dev, ino, len, mtime_ns, ctime_ns, _) = chat_meta_stamp(&disk);
+            assert_eq!((held.dev, held.ino, held.len, held.mtime_ns, held.ctime_ns, held.offset), (dev, ino, len, mtime_ns, ctime_ns, len));
+        }
+
+        // The session goes on: its new rows stand alone in a new plain file, empty at first.
+        for (text, requests) in [(String::new(), 2), (padded_assistant_line(now_ts - 100.0, "msg_later", "claude-opus-5-5", 10), 3)] {
+            std::fs::write(&lead, text).unwrap();
+            let doc = draw(limits);
+            assert_eq!(doc["otherData"]["events"]["request"], requests, "{}", doc["otherData"]);
+        }
+        std::fs::remove_file(&lead).unwrap();
+        std::fs::write(twin(&lead), &stored_frame(&[b'x'; 200])[..60]).unwrap();
+        let damaged = draw(limits);
+        assert!(damaged["otherData"].to_string().contains("1 transcript read failure(s)"), "said, never no rows: {}", damaged["otherData"]);
+    }
+
     #[test]
     fn trace_shape_cache_zero_limits_disable_caching_and_clear_entries() {
         let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2764,7 +3269,7 @@ mod tests {
             assert_eq!(cache.entries.len(), 0, "max_files=0 must clear existing entries and insert none");
             assert_eq!(cache.bytes, 0);
         }
-        let reading = trace_shape_cache_census();
+        let reading = crate::census_row::of("bones.trace.trace-shapes", || vec![trace_shape_cache_census()]);
         assert_eq!(reading.bound, Some(0));
         assert_eq!(reading.bound_bytes, Some(defaults.max_bytes as u64));
         assert_eq!(reading.entries, 0);
@@ -2782,7 +3287,7 @@ mod tests {
             assert_eq!(cache.entries.len(), 0, "max_bytes=0 must clear existing entries and insert none");
             assert_eq!(cache.bytes, 0);
         }
-        let reading = trace_shape_cache_census();
+        let reading = crate::census_row::of("bones.trace.trace-shapes", || vec![trace_shape_cache_census()]);
         assert_eq!(reading.bound, Some(defaults.max_files));
         assert_eq!(reading.bound_bytes, Some(0));
         assert_eq!(reading.entries, 0);
@@ -2848,7 +3353,7 @@ mod tests {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let (_lines, rc) = serve(&sources, &[], &args, now_ts, limits);
+        let (_lines, rc) = serve(&sources, &[], &args, now_ts, limits, Instant::now() + READ_FOR).unwrap();
         assert_eq!(rc, 0);
         {
             let cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -3023,7 +3528,7 @@ mod tests {
         let oracle_shapes = collect_window(&oracle_scan.shapes, t0 - HOUR, t1 + HOUR);
         let cached_shapes = shapes(&path, t0, t1, limits, &mut Vec::new());
         let mids = |v: &[Shape]| -> Vec<String> {
-            v.iter().filter_map(|s| s.request.as_ref().map(|r| r.mid.clone())).collect()
+            v.iter().filter_map(|s| s.request.as_ref().map(|r| r.mid.to_string())).collect()
         };
         assert_eq!(mids(&cached_shapes), mids(&oracle_shapes), "seek must match linear byte-0 scan");
 
@@ -3121,5 +3626,416 @@ mod tests {
             widen_rchar,
             widen_rchar as f64 / 1_048_576.0
         );
+    }
+
+    /// One tool call as Claude Code writes it: the request, its result and the hook records between, which no line draws.
+    fn call_lines(at: f64, id: &str, pad: usize) -> String {
+        let pad = "p".repeat(pad);
+        let line = |v: Value| format!("{v}\n");
+        let mut out = line(json!({"type": "assistant", "timestamp": iso(at), "message": {"id": format!("msg_{id}"), "model": "claude-opus-5-5",
+            "content": [{"type": "tool_use", "id": format!("toolu_{id}"), "name": "REPL", "input": {"code": pad}}],
+            "usage": {"input_tokens": 10, "cache_read_input_tokens": 200, "output_tokens": 15}}}));
+        for _ in 0..2 {
+            out.push_str(&line(json!({"type": "attachment", "timestamp": iso(at + 1.0), "attachment": {"type": "hook_success", "stdout": pad}})));
+        }
+        out.push_str(&line(json!({"type": "user", "timestamp": iso(at + 1.0), "message": {"content": [{"type": "tool_result", "tool_use_id": format!("toolu_{id}"), "content": pad}]}})));
+        out
+    }
+
+    /// A window of `files` transcripts of `calls` calls each, one seat's session apiece.
+    fn busy_window(home: &Path, now_ts: f64, files: usize, calls: usize) -> (BTreeMap<String, Vec<String>>, Vec<PathBuf>, u64) {
+        let project = home.join("projects/-work");
+        std::fs::create_dir_all(&project).unwrap();
+        let (mut seats, mut paths, mut bytes) = (BTreeMap::new(), Vec::new(), 0);
+        for f in 0..files {
+            let session = format!("busy-{f:03}");
+            let text: String = (0..calls).map(|c| call_lines(now_ts - 3000.0 + c as f64 * 5.0, &format!("{f:03}_{c:04}"), 1500)).collect();
+            let path = project.join(format!("{session}.jsonl"));
+            std::fs::write(&path, &text).unwrap();
+            bytes += text.len() as u64;
+            seats.insert(format!("seat-{f:03}"), vec![session]);
+            paths.push(path);
+        }
+        (seats, paths, bytes)
+    }
+
+    fn read_by<T>(f: impl FnOnce() -> T) -> (T, u64) {
+        let before = fleetd_infra::proc::thread_read_bytes().expect("thread_read_bytes");
+        let out = f();
+        (out, fleetd_infra::proc::thread_read_bytes().expect("thread_read_bytes").saturating_sub(before))
+    }
+
+    fn append_call(path: &Path, at: f64, id: &str) -> u64 {
+        let new = call_lines(at, id, 1500);
+        std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(new.as_bytes()).unwrap();
+        new.len() as u64
+    }
+
+    /// An ask nobody waits for any more ends: seven days of 27 seats read on for minutes after its caller had gone.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_trace_past_its_time_stops_reading_and_says_so() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = ScratchDir::new("past-its-time");
+        let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+        let (seats, _, whole) = busy_window(scratch.path(), now_ts, 24, 200);
+        let homes = [scratch.path().to_path_buf()];
+        let limits = TraceCacheLimits { max_files: 256, max_bytes: 64 << 20 };
+        let ask = |until| {
+            *trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()) = TraceShapeCache::default();
+            read_by(|| build_until(now_ts - 3600.0, now_ts, (&seats, &BTreeSet::new()), &homes, None, &[], limits, until))
+        };
+        let (all, read) = ask(Instant::now() + READ_FOR);
+        assert!(all.is_ok() && read >= whole, "the whole window read {read} of {whole} bytes");
+        let (late, read) = ask(Instant::now());
+        let why = late.unwrap_err();
+        assert!(why.contains("stopped after 0 of 24 transcripts") && why.contains("shorter --since"), "{why}");
+        assert!(read < whole / 100, "a late ask read {read} of {whole} bytes");
+    }
+
+    /// Half the cap's bytes a record hold it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_refresh_of_a_busy_window_reads_the_new_rows_not_the_window() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = ScratchDir::new("busy-window");
+        let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+        let (files, calls) = (24, 200);
+        let (seats, paths, whole) = busy_window(scratch.path(), now_ts, files, calls);
+        let records = files * calls * 4;
+        let limits = TraceCacheLimits { max_files: 256, max_bytes: records * (64 << 20) / 156_626 / 2 };
+        let homes = [scratch.path().to_path_buf()];
+        let draw = || build(now_ts - 3600.0, now_ts, (&seats, &BTreeSet::new()), &homes, None, &[], limits);
+        *trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()) = TraceShapeCache::default();
+        let (cold, cold_read) = read_by(draw);
+        assert_eq!(cold["otherData"]["events"]["tool call"], files * calls);
+        assert!(cold_read >= whole, "the cold draw read {cold_read} of {whole} bytes: the measure sees no reads");
+        let new: u64 = paths.iter().enumerate().map(|(f, p)| append_call(p, now_ts - 10.0, &format!("{f:03}_new"))).sum();
+        let (warm, warm_read) = read_by(draw);
+        assert_eq!(warm["otherData"]["events"]["tool call"], files * (calls + 1));
+        // Each grown transcript: its new rows, and the 4 KiB tail checked before and after them.
+        let ceiling = new + files as u64 * 16 * 1024;
+        assert!(warm_read <= ceiling, "a refresh read {warm_read} bytes for {new} new ({whole} in the window), over {ceiling}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_restart_reads_the_kept_shapes_and_the_new_rows() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = ScratchDir::new("restart");
+        let kept = scratch.path().join(KEPT_REL);
+        let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+        let (files, calls) = (12, 100);
+        let (seats, paths, whole) = busy_window(scratch.path(), now_ts, files, calls);
+        let limits = TraceCacheLimits::default();
+        let homes = [scratch.path().to_path_buf()];
+        let restart = || *trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()) = TraceShapeCache::default();
+        let draw = || {
+            load_shapes(&kept, limits);
+            let doc = build(now_ts - 3600.0, now_ts, (&seats, &BTreeSet::new()), &homes, None, &[], limits);
+            keep_shapes(&kept, limits, whole / 2);
+            doc
+        };
+        restart();
+        draw();
+        let written = std::fs::metadata(&kept).expect("the first draw keeps its shapes");
+        let mut new: u64 = append_call(&paths[0], now_ts - 10.0, "000_new");
+        draw();
+        assert_eq!(std::fs::metadata(&kept).unwrap().modified().unwrap(), written.modified().unwrap(), "a draw of few new rows writes nothing");
+        new += append_call(&paths[1], now_ts - 9.0, "001_new");
+        // Another transcript at a held path is read whole, never drawn from what was kept of the old one.
+        let swapped = call_lines(now_ts - 100.0, "swapped", 1500);
+        std::fs::remove_file(&paths[2]).unwrap();
+        std::fs::write(&paths[2], &swapped).unwrap();
+        new += swapped.len() as u64;
+        restart();
+        let (after, read) = read_by(draw);
+        restart();
+        let cold = build(now_ts - 3600.0, now_ts, (&seats, &BTreeSet::new()), &homes, None, &[], limits);
+        assert_eq!(after, cold, "the kept shapes draw what the transcripts say");
+        let ceiling = written.len() + new + files as u64 * 24 * 1024;
+        assert!(read <= ceiling && ceiling < whole / 2, "after a restart the draw read {read} bytes, over {ceiling} ({whole} in the window)");
+    }
+
+    /// Shapes kept by a build that says another version are not drawn, whatever they hold: here none, which would draw an
+    /// empty hour and say nothing.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn kept_shapes_of_another_version_are_a_cold_read() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = ScratchDir::new("kept-version");
+        let kept = scratch.path().join(KEPT_REL);
+        let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+        let (files, calls) = (4, 50);
+        let (seats, _paths, whole) = busy_window(scratch.path(), now_ts, files, calls);
+        let limits = TraceCacheLimits::default();
+        let homes = [scratch.path().to_path_buf()];
+        let restart = || *trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()) = TraceShapeCache::default();
+        let draw = || {
+            load_shapes(&kept, limits);
+            build(now_ts - 3600.0, now_ts, (&seats, &BTreeSet::new()), &homes, None, &[], limits)
+        };
+        restart();
+        let cold = draw();
+        keep_shapes(&kept, limits, 1);
+        let mut doc: Value = serde_json::from_slice(&fleetd_infra::checkpoint::load(&kept).unwrap().payload).unwrap();
+        for held in doc["held"].as_array_mut().unwrap() {
+            held["shapes"] = json!([]);
+        }
+        let mut drawn_as = |v: Value| {
+            doc["v"] = v;
+            fleetd_infra::checkpoint::save(&kept, "test", &[], &serde_json::to_vec(&doc).unwrap()).unwrap();
+            restart();
+            read_by(draw)
+        };
+        let (own, _) = drawn_as(json!(KEPT_VERSION));
+        assert_ne!(own, cold, "the emptied shapes of this version are the ones drawn, so the next asserts can fail");
+        for other in [json!(KEPT_VERSION + 1), Value::Null] {
+            let (after, read) = drawn_as(other.clone());
+            assert_eq!(after, cold, "version {other} must be read cold");
+            assert!(read >= whole, "version {other}: read {read} of {whole} bytes");
+        }
+    }
+
+    /// A window over the cap is scanned again by every draw. Those bytes are not new, so they write no checkpoint.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn draws_of_a_window_over_the_cap_do_not_rewrite_the_kept_shapes() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = ScratchDir::new("kept-over-cap");
+        let kept = scratch.path().join(KEPT_REL);
+        let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+        let (files, calls) = (12, 50);
+        let (seats, paths, whole) = busy_window(scratch.path(), now_ts, files, calls);
+        let homes = [scratch.path().to_path_buf()];
+        let limits = TraceCacheLimits { max_files: 2, max_bytes: 64 << 20 };
+        *trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()) = TraceShapeCache::default();
+        let draw = || build(now_ts - 3600.0, now_ts, (&seats, &BTreeSet::new()), &homes, None, &[], limits);
+        let stamp = || std::fs::metadata(&kept).unwrap().modified().unwrap();
+        draw();
+        keep_shapes(&kept, limits, whole / 2);
+        let first = stamp();
+        for _ in 0..3 {
+            let (_, read) = read_by(draw);
+            assert!(read >= whole / 2, "the window must be over the cap: a draw read {read} of {whole}");
+            keep_shapes(&kept, limits, whole / 2);
+            assert_eq!(stamp(), first, "a draw with no new row wrote the kept shapes again");
+        }
+        let new = append_call(&paths[0], now_ts - 10.0, "000_new");
+        draw();
+        keep_shapes(&kept, limits, new);
+        assert_ne!(stamp(), first, "new rows still count toward the next write");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn short_window_trace_does_not_prune_wider_cached_window_into_cold_rescan() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = ScratchDir::new("short-window-no-prune");
+        let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+        let path = scratch.path().join("session.jsonl");
+        let limits = TraceCacheLimits::default();
+        *trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()) = TraceShapeCache::default();
+
+        // Build a ~4 MiB transcript spanning [now - 6h, now - 5m].
+        let mut body = String::with_capacity(4_500_000);
+        for i in 0..80 {
+            let at = now_ts - 6.0 * HOUR + (i as f64) * 260.0;
+            body.push_str(&padded_assistant_line(at, &format!("msg_w_{i:03}"), "claude-opus-5-5", 52_000));
+        }
+        std::fs::write(&path, &body).unwrap();
+        let _settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(10));
+
+        let mut failures = Vec::new();
+        let wide1 = shapes(&path, now_ts - 6.0 * HOUR, now_ts, limits, &mut failures);
+        assert!(failures.is_empty());
+        assert_eq!(wide1.len(), 80);
+
+        // Intervening 1h draw must not destroy the cached 6h shapes.
+        let narrow = shapes(&path, now_ts - HOUR, now_ts, limits, &mut failures);
+        assert!(failures.is_empty());
+        assert!(!narrow.is_empty());
+
+        let (wide2, read_after_short) = read_by(|| shapes(&path, now_ts - 6.0 * HOUR, now_ts, limits, &mut failures));
+        assert!(failures.is_empty());
+        assert_eq!(wide2.len(), wide1.len());
+        assert!(
+            read_after_short < 64 * 1024,
+            "6h shapes() after an intervening 1h draw must stay warm (< 64 KiB), got {read_after_short} B"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn six_hour_live_scale_subagent_fleet_stays_warm_under_default_limits() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = ScratchDir::new("live-scale-310");
+        let now_ts = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+        let t0 = now_ts - 6.0 * HOUR;
+        let t1 = now_ts;
+        let limits = TraceCacheLimits::default();
+        *trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()) = TraceShapeCache::default();
+
+        let home = scratch.path().join("home");
+        let project = home.join("projects/-work");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let mut seats = BTreeMap::new();
+        let mut lead_paths = Vec::new();
+        let mut sub_paths = Vec::new();
+        // 26 leads + 284 subagents = 310 transcript files (matching live 6h hub count).
+        for i in 0..26usize {
+            let sid = format!("60000000-0000-4000-8000-{i:012}");
+            let lead = project.join(format!("{sid}.jsonl"));
+            std::fs::write(
+                &lead,
+                padded_assistant_line(now_ts - 3600.0 + i as f64, &format!("msg_lead_{i:02}"), "claude-opus-5-5", 2048),
+            )
+            .unwrap();
+            lead_paths.push(lead);
+            seats.insert(format!("seat-{i:02}"), vec![sid.clone()]);
+
+            let sub_dir = project.join(&sid).join("subagents");
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            let sub_count = if i < 24 { 11 } else { 10 }; // 24*11 + 2*10 = 284 subagents
+            for _j in 0..sub_count {
+                let idx = sub_paths.len();
+                let agent = format!("sub{idx:04}");
+                let sub = sub_dir.join(format!("agent-{agent}.jsonl"));
+                // Pad subagents past #256 (~80 KiB each => > 4.3 MiB overflow past 256-file cap).
+                let pad = if 26 + idx >= 256 { 80 * 1024 } else { 512 };
+                std::fs::write(
+                    &sub,
+                    padded_assistant_line(now_ts - 1800.0 + idx as f64, &format!("msg_sub_{idx:04}"), "claude-opus-5-5", pad),
+                )
+                .unwrap();
+                sub_paths.push(sub);
+            }
+        }
+        assert_eq!(lead_paths.len() + sub_paths.len(), 310);
+
+        let _settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(10));
+        let explicit = BTreeSet::new();
+
+        // 1. Cold draw populates cache.
+        let _cold1 = build(t0, t1, (&seats, &explicit), std::slice::from_ref(&home), None, &[], limits);
+
+        // 2. Append 1 line (~2 KiB) to lead #0 and run a warm draw measuring thread rchar.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&lead_paths[0]).unwrap();
+            f.write_all(padded_assistant_line(now_ts - 30.0, "msg_lead_00_append", "claude-opus-5-5", 2048).as_bytes()).unwrap();
+            f.flush().unwrap();
+        }
+        let (warm_doc, warm_rchar) = read_by(|| {
+            build(t0, t1, (&seats, &explicit), std::slice::from_ref(&home), None, &[], limits)
+        });
+        eprintln!(
+            "310-file 6h warm trace rchar: {} bytes ({:.2} KiB), size_of::<Shape>() = {} B",
+            warm_rchar,
+            warm_rchar as f64 / 1024.0,
+            std::mem::size_of::<Shape>()
+        );
+
+        // Parity oracle: uncached cold build must match warm build byte-for-byte.
+        let cold_oracle = build(
+            t0,
+            t1,
+            (&seats, &explicit),
+            std::slice::from_ref(&home),
+            None,
+            &[],
+            TraceCacheLimits { max_files: 0, max_bytes: 0 },
+        );
+        assert_eq!(warm_doc, cold_oracle, "warm 310-file build must match cold oracle exactly");
+        assert!(
+            warm_rchar < 64 * 1024,
+            "warm 310-file 6h /trace after 1-line append read {warm_rchar} bytes ({:.2} MiB), expected < 64 KiB",
+            warm_rchar as f64 / 1_048_576.0
+        );
+        assert!(
+            std::mem::size_of::<Shape>() <= 40,
+            "Shape inline size {} B must be <= 40 B so 1000+ transcripts fit inside trace.cache_max_bytes",
+            std::mem::size_of::<Shape>()
+        );
+
+        // 3. Re-warm cache, then verify truncation & atomic-rename rotation on an overflow subagent (#270).
+        let _rewarm = build(t0, t1, (&seats, &explicit), std::slice::from_ref(&home), None, &[], limits);
+        let target_sub = &sub_paths[270];
+        // Truncate to a shorter replacement record.
+        std::fs::write(
+            target_sub,
+            padded_assistant_line(now_ts - 20.0, "msg_sub_0270_truncated", "claude-opus-5-5", 256),
+        )
+        .unwrap();
+        let after_trunc = build(t0, t1, (&seats, &explicit), std::slice::from_ref(&home), None, &[], limits);
+        let oracle_trunc = build(
+            t0,
+            t1,
+            (&seats, &explicit),
+            std::slice::from_ref(&home),
+            None,
+            &[],
+            TraceCacheLimits { max_files: 0, max_bytes: 0 },
+        );
+        assert_eq!(after_trunc, oracle_trunc, "truncation on subagent #270 must invalidate and match cold oracle");
+
+        // Re-warm, then rotate via atomic rename (new inode).
+        let _rewarm2 = build(t0, t1, (&seats, &explicit), std::slice::from_ref(&home), None, &[], limits);
+        let tmp_sub = target_sub.with_extension("jsonl.rot");
+        std::fs::write(
+            &tmp_sub,
+            format!(
+                "{}{}",
+                padded_assistant_line(now_ts - 15.0, "msg_sub_0270_rot_a", "claude-opus-5-5", 256),
+                padded_assistant_line(now_ts - 10.0, "msg_sub_0270_rot_b", "claude-opus-5-5", 256),
+            ),
+        )
+        .unwrap();
+        std::fs::rename(&tmp_sub, target_sub).unwrap();
+        let after_rot = build(t0, t1, (&seats, &explicit), std::slice::from_ref(&home), None, &[], limits);
+        let oracle_rot = build(
+            t0,
+            t1,
+            (&seats, &explicit),
+            std::slice::from_ref(&home),
+            None,
+            &[],
+            TraceCacheLimits { max_files: 0, max_bytes: 0 },
+        );
+        assert_eq!(after_rot, oracle_rot, "rotation on subagent #270 must invalidate and match cold oracle");
+        assert_eq!(after_rot["otherData"]["events"]["request"], 312);
+    }
+
+    // danger: refusal: byte ceiling must bound trace --json even when row count is below default_max_rows
+    #[test]
+    fn cap_json_doc_enforces_byte_cap_when_rows_exceed_max_bytes() {
+        let mut tr = Trace::default();
+        let (p_old, t_old) = tr.tid("older-seat", "lead", "lead old");
+        let (p_new, t_new) = tr.tid("newer-seat", "lead", "lead new");
+        for i in 0..400i64 {
+            let (pid, tid) = if i < 200 { (p_old, t_old) } else { (p_new, t_new) };
+            tr.add("row", json!({
+                "ph": "i", "s": "t", "name": "row from", "cat": "chat",
+                "pid": pid, "tid": tid, "ts": 1_700_000_000_000_000i64 + i * 1_000,
+                "args": {"room": "fleet-general", "id": format!("r_{i:04}"), "from": "newer-seat", "bytes": 128}
+            }));
+        }
+        let mut doc = tr.document(1_700_000_000.0, 1_700_000_400.0, Vec::new());
+        let byte_cap = 8_192usize;
+        let encoded = cap_json_doc(&mut doc, Some(10_000), DEFAULT_JSON_MAX_ROWS, byte_cap);
+        assert!(encoded.len() <= byte_cap, "encoded {} B exceeded byte_cap {} B", encoded.len(), byte_cap);
+        let parsed: Value = serde_json::from_str(&encoded).unwrap();
+        let other = &parsed["otherData"];
+        assert_eq!(other["truncated"], json!(true));
+        assert_eq!(other["total_rows"], json!(400));
+        let shown = other["shown_rows"].as_u64().unwrap() as usize;
+        assert!(shown > 0 && shown < 400, "expected partial newest slice, got shown={shown}");
+        assert_eq!(other["events"]["row"], json!(400), "exact full event count must remain intact");
+        let out = parsed["traceEvents"].as_array().unwrap();
+        let meta: Vec<&Value> = out.iter().filter(|e| e["ph"] == "M").collect();
+        let data: Vec<&Value> = out.iter().filter(|e| e["ph"] != "M").collect();
+        assert_eq!(data.len(), shown);
+        assert_eq!(meta.len(), 2, "only metadata for kept newer-seat pid/tid should be retained: {meta:?}");
+        assert_eq!(data.last().unwrap()["ts"], json!(1_700_000_000_000_000i64 + 399 * 1_000));
     }
 }

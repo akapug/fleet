@@ -303,15 +303,22 @@ mod tests {
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
 
+    /// The global store of a fleet home of its own: a project's store is its sibling, so a root right under the temp dir
+    /// left `<temp>/alpha/premises/prior-cap-ok.md` behind and every later run found it live.
     fn temp_root(tag: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
+        let home = std::env::temp_dir().join(format!(
             "fleetd-store-wire-{tag}-{}-{n}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join("_global");
         std::fs::create_dir_all(dir.join("premises")).unwrap();
         dir
+    }
+
+    fn drop_root(root: &Path) {
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     fn write_settings(root: &Path, body: &str) {
@@ -375,7 +382,7 @@ mod tests {
                 .any(|i| i.id == "legacy-row" && i.code == "superseded_missing_successor"),
             "override should flag archived_old without successor: {custom_issues:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        drop_root(&root);
     }
 
     #[test]
@@ -458,7 +465,7 @@ mod tests {
                 .any(|i| i.id == "cap-ok" && i.code == "routing_confidence_over_cap"),
             "lint should flag routing prior over custom 0.40 cap: {issues:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        drop_root(&root);
     }
 
     #[test]
@@ -485,7 +492,7 @@ mod tests {
         let (out, err, rc) = cmd_lifecycle(&root, "retract", &ns, None, "seat-a", false, now);
         assert_eq!(rc, 0, "custom owner name should be accepted: err={err}");
         assert!(out.contains("RETRACTED 'owner-rule'"), "out={out}");
-        let _ = std::fs::remove_dir_all(&root);
+        drop_root(&root);
     }
 
     #[test]
@@ -517,7 +524,7 @@ mod tests {
         assert_ne!(rc, 0, "unknown retract_permission must fail closed as approve_all");
         let (_out, err, rc) = cmd_lifecycle(&root, "retire", &ns_soft2, None, "", true, now);
         assert_eq!(rc, 0, "verified owner succeeds under fail-closed approve_all: {err}");
-        let _ = std::fs::remove_dir_all(&root);
+        drop_root(&root);
     }
 
     #[test]
@@ -599,7 +606,7 @@ mod tests {
             out_top.contains("near-duplicate of 'orig-thermal'"),
             "override top_cells=1 should emit near-duplicate note via rank leg: {out_top}"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        drop_root(&root);
     }
 
     #[test]
@@ -631,7 +638,7 @@ mod tests {
             );
         }
         assert!(has_premise_warrant(&root, "owner 2026-12-18: keep the latch shut"));
-        let _ = std::fs::remove_dir_all(&root);
+        drop_root(&root);
     }
 
     #[test]
@@ -786,6 +793,6 @@ mod tests {
         let e2 = store_verbs::get(&root, "c-stub", None, now + 6.0).unwrap();
         assert_eq!(e2.display.source, "explicit");
 
-        let _ = std::fs::remove_dir_all(&root);
+        drop_root(&root);
     }
 }

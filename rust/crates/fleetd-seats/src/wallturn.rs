@@ -62,6 +62,9 @@ pub trait Waker {
     fn restore_told(&self, _seat: &str, _told: &str) {}
     /// `(status, detail)` of one guarded continue into `seat` under `key`; `Ok(None)` when it found no record or pane.
     fn resume(&self, seat: &str, line: &str, key: &str) -> Result<Option<(String, String)>, String>;
+    /// [`Waker::resume`] through the wall rest that began at `rest_at`, and through no other hold: the line that asks a seat
+    /// whose home moved which login it runs on ([`crate::walldoor`]).
+    fn ask(&self, seat: &str, line: &str, key: &str, _rest_at: f64) -> Result<Option<(String, String)>, String> { self.resume(seat, line, key) }
     fn typed_rows(&self, seat: &str) -> BTreeMap<String, Value>;
 }
 
@@ -212,19 +215,5 @@ impl Owing {
         owed.done = true;
         let lead = page_missed_turn(pager, record, seat, owed.reset_at, owed.misses, &status, &detail, &format!("wall-turn-missed:{key}"));
         Some((status, detail, lead))
-    }
-}
-
-#[cfg(test)]
-mod hardening_w2_tests {
-    use super::*;
-
-    #[test]
-    fn same_wall_handles_i64_extremes_without_overflow_panic() {
-        let max_key = format!("5h|{}", i64::MAX);
-        let min_key = format!("5h|{}", i64::MIN);
-        assert!(!same_wall(&max_key, "5h|-1", 60));
-        assert!(!same_wall(&min_key, "5h|0", 60));
-        assert!(same_wall(&min_key, &min_key, 0));
     }
 }

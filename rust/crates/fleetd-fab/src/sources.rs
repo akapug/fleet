@@ -10,39 +10,18 @@ use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 const SOURCE_GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const SOURCE_UNBUNDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const SOURCE_GIT_MAX_BYTES: usize = 16 << 20;
-pub const SOURCE_COMPACT_PACKS: usize = 32;
+pub const SOURCE_COMPACT_PACKS: usize = fleetd_infra::gitstore::MAX_PACKS;
 const SOURCE_COMPACT_TIMEOUT: Duration = Duration::from_secs(600);
 
-fn pack_count(bare: &Path) -> usize {
-    fs::read_dir(bare.join("objects").join("pack"))
-        .map(|dir| dir.filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().ends_with(".pack")).count())
-        .unwrap_or(0)
-}
-
-pub fn compact_store(bare: &Path, git_exe: &str, max_packs: usize, timeout: Duration) -> Result<Option<usize>, FabError> {
-    if pack_count(bare) <= max_packs {
-        return Ok(None);
-    }
-    let Ok(lock) = LockGuard::try_exclusive(&bare.join("fabd-compact.lock")) else {
-        return Ok(None);
-    };
-    let mut cmd = Command::new(git_exe);
-    cmd.arg("--git-dir").arg(bare).args(["-c", "pack.threads=1", "repack", "-d", "-q", "--geometric=2"]);
-    let got = run_git_bounded(&mut cmd, timeout);
-    drop(lock);
-    let got = got?;
-    if !got.ok() {
-        return Err(FabError::internal(format!("git repack failed: {}", got.err_text().trim())));
-    }
-    Ok(Some(pack_count(bare)))
-}
-
+/// Remove the upload bundles a dead ingest left in `bare`. Call it only under the store's ingest lock: an ingest
+/// holds that lock from its bundle's write to its remove, so a bundle seen under it is no live writer's. A fabd
+/// killed between the two left 42 of them, 2.3 GB, that nothing removed.
 fn sweep_dead_uploads(bare: &Path) {
     let Ok(rd) = fs::read_dir(bare) else { return };
     for e in rd.flatten() {
@@ -55,12 +34,13 @@ fn sweep_dead_uploads(bare: &Path) {
 }
 
 fn compact_later(bare: &Path, git_exe: &str, max_packs: usize) {
-    if pack_count(bare) <= max_packs {
+    if fleetd_infra::gitstore::pack_count(bare) <= max_packs {
         return;
     }
     let (store, git) = (bare.to_path_buf(), git_exe.to_owned());
     let spawned = std::thread::Builder::new().name("source-compact".into()).spawn(move || {
-        if let Err(err) = compact_store(&store, &git, max_packs, SOURCE_COMPACT_TIMEOUT) {
+        fleetd_infra::isolation::background();
+        if let Err(err) = fleetd_infra::gitstore::compact_store(&store, &git, max_packs, SOURCE_COMPACT_TIMEOUT) {
             eprintln!("fabd: rolling up {}'s packs failed: {err}", store.display());
         }
     });
@@ -81,6 +61,13 @@ fn run_git_bounded(cmd: &mut Command, timeout: Duration) -> Result<fleetd_infra:
         )));
     }
     Ok(got)
+}
+
+/// Whether `by`'s history holds the commit `of`; None: the store lacks one of them, or git did not answer.
+pub(crate) fn holds_in_history(bare: &Path, of: &str, by: &str, limit: Duration) -> Option<bool> {
+    let mut cmd = Command::new("git");
+    cmd.arg("--git-dir").arg(bare).args(["merge-base", "--is-ancestor", of, by]);
+    match run_git_bounded(&mut cmd, limit).ok()?.code() { Some(0) => Some(true), Some(1) => Some(false), _ => None }
 }
 
 pub const INPUT_MANIFEST_FORMAT: &str = "fabd-input-2";
@@ -337,6 +324,8 @@ pub struct SourceStore {
     deferred: Mutex<Option<String>>,
     /// Pack count above which `source_put` triggers background geometric repack (defaults to `SOURCE_COMPACT_PACKS`).
     compact_packs: usize,
+    /// Read by each source.check and source.put for its whole call, written by `retire_repos` while it takes a store out.
+    in_use: RwLock<()>,
 }
 
 impl SourceStore {
@@ -367,6 +356,7 @@ impl SourceStore {
             held_manifests: Mutex::new(BTreeMap::new()),
             deferred: Mutex::new(None),
             compact_packs: SOURCE_COMPACT_PACKS,
+            in_use: RwLock::new(()),
         })
     }
 
@@ -714,6 +704,72 @@ impl SourceStore {
         Ok(repos_dir.join(p).join(format!("{r}.git")))
     }
 
+    pub(crate) fn use_repos(&self, project: &str) -> Result<std::sync::RwLockReadGuard<'_, ()>, FabError> {
+        let used = self.in_use.read().map_err(|_| FabError::internal("source store lock poisoned"))?;
+        // fail-open-allow: only a folder not made yet is passed over; every other error refuses the call.
+        match fs::File::open(self.repos_dir.join(Self::sanitize_segment(project)?)) {
+            Ok(dir) => dir.set_modified(std::time::SystemTime::now())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // its first upload makes it
+            Err(e) => return Err(e.into()),
+        }
+        Ok(used)
+    }
+
+    pub(crate) fn retire_repos(&self, now: i64, keep_s: i64, idle_since: &dyn Fn(&str) -> Result<i64, String>, over: &dyn Fn() -> bool, did: &mut crate::retention::Swept) {
+        const ASIDE: &str = ".retired-";
+        let before = now.saturating_sub(keep_s);
+        let names = match crate::retention::open_dir(&self.repos_dir).and_then(|d| d.list_names()) {
+            Ok(names) => names,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => { did.kept.push(format!("every source store stays, {} does not read: {e}", self.repos_dir.display())); return; }
+        };
+        for name in names {
+            if over() { return; }
+            let Some(name) = name.to_str() else { continue };
+            // A store taken aside by a round that ended before it was gone.
+            if name.starts_with(ASIDE) {
+                if did.list.is_none() { let _ = fs::remove_dir_all(self.repos_dir.join(name)); }
+                continue;
+            }
+            if Self::sanitize_segment(name).is_err() || !idle_since(name).is_ok_and(|at| at < before) { continue; }
+            let dir = self.repos_dir.join(name);
+            let Some(tree) = Self::idle_store(&dir, before) else { continue };
+            if did.listed(&["source store", name, "", &fleetd_infra::time::epoch_ts(tree.newest), &tree.bytes.to_string()]) {
+                did.repos += 1;
+                did.repo_bytes += tree.bytes;
+                continue;
+            }
+            let aside = self.repos_dir.join(format!("{ASIDE}{name}"));
+            {
+                // Never wait: an upload can take minutes, and every check behind a waiting writer would wait with it.
+                let Ok(_alone) = self.in_use.try_write() else { continue };
+                // Both witnesses again, now that no check or upload runs.
+                let untouched = fs::symlink_metadata(&dir).and_then(|m| m.modified()).ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).is_some_and(|t| i64::try_from(t.as_secs()).is_ok_and(|s| s < before));
+                if !untouched || !idle_since(name).is_ok_and(|at| at < before) || fs::rename(&dir, &aside).is_err() { continue; }
+            }
+            did.repos += 1;
+            did.repo_bytes += tree.bytes;
+            eprintln!("fabd: retention: removed the source store of project {name} ({} bytes): no submit for {} days", tree.bytes, keep_s / 86_400);
+            if let Err(e) = fs::remove_dir_all(&aside) { did.kept.push(format!("{} was not removed: {e}", aside.display())); }
+        }
+    }
+
+    /// The tree at `dir` when nothing in it was written since `before` and it holds only caches of uploads.
+    fn idle_store(dir: &Path, before: i64) -> Option<crate::retention::Tree> {
+        let held = crate::retention::open_dir(dir).ok()?;
+        let tree = crate::retention::Tree::of(&held).ok().filter(|t| t.newest < before && !t.keep && !t.odd)?;
+        let stores: Vec<PathBuf> = held.list_names().ok()?.into_iter().filter(|n| n.to_string_lossy().ends_with(".git")).map(|n| dir.join(n)).collect();
+        let caches = |bare: &PathBuf| {
+            let mut refs = Command::new("git");
+            refs.arg("--git-dir").arg(bare).args(["for-each-ref", "--format=%(refname)"]);
+            // git can end 0 and only warn that it left out a broken ref.
+            run_git_bounded(&mut refs, SOURCE_GIT_TIMEOUT).is_ok_and(|got| got.ok() && got.err.is_empty()
+                && got.out_text().lines().all(|r| ["refs/fab-tips/", "refs/fabd/tips/", "refs/fabd/land/"].iter().any(|c| r.starts_with(c))))
+        };
+        (!stores.is_empty() && stores.iter().all(caches)).then_some(tree)
+    }
+
     fn source_path(&self, project: &str, repo: &str, rev: &str) -> Result<PathBuf, FabError> {
         let v = Self::sanitize_segment(rev)?;
         Ok(self.bare_repo_dir(project, repo)?.join(format!("{v}.pack")))
@@ -757,6 +813,7 @@ impl SourceStore {
     ) -> Result<Value, FabError> {
         let bare = self.bare_repo_dir(project, repo)?;
         let path = self.source_path(project, repo, rev)?;
+        let _used = self.use_repos(project)?;
         let tree = Self::git_tree_of(&bare, rev);
         let present = tree.is_some() || path.exists();
         let size = if path.exists() { fs::metadata(&path)?.len() } else { 0 };
@@ -854,6 +911,7 @@ impl SourceStore {
         if rev.starts_with('-') {
             return Err(FabError::bad_request(format!("invalid source rev '{rev}'")));
         }
+        let _used = self.use_repos(project)?;
         let digest = sha256_hex(bytes);
         if bytes.starts_with(b"# v2 git bundle\n") || bytes.starts_with(b"# v3 git bundle\n") {
             fs::create_dir_all(&bare)?;
@@ -1059,21 +1117,6 @@ impl SourceStore {
         self.keep_uploaded(project, digest, &final_path, full_bytes.len() as u64)?;
         let evicted = self.evict_past_limits(project, digest)?;
         Ok(json!({ "digest": digest, "complete": true, "received_bytes": full_bytes.len(), "total_size": total_size, "evicted": evicted }))
-    }
-
-    pub fn read_blob(&self, project: &str, digest: &str) -> Result<Vec<u8>, FabError> {
-        let Some((final_path, _)) = self.resolve_existing_blob(project, digest, true)? else {
-            return Err(FabError::not_found(format!("blob '{digest}' not found in project '{project}'")));
-        };
-        let bytes = match read_regular(&final_path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(FabError::not_found(format!("blob '{digest}' not found in project '{project}'")));
-            }
-            Err(e) => return Err(e.into()),
-        };
-        self.touch(project, digest, &final_path, bytes.len() as u64)?;
-        Ok(bytes)
     }
 
     fn manifest_path(&self, project: &str, digest: &str) -> Result<PathBuf, FabError> {
@@ -1378,7 +1421,7 @@ mod persistence_audit11_teeth {
         let (final_path, _) = store.blob_paths("proj", &digest).unwrap();
         fs::create_dir_all(final_path.parent().unwrap()).unwrap();
         symlink(&victim, &final_path).unwrap();
-        assert!(store.read_blob("proj", &digest).is_err(), "read_blob must refuse symlinked blob");
+        assert!(store.resolve_existing_blob("proj", &digest, true).is_err(), "a symlinked blob is refused");
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -1527,12 +1570,16 @@ mod source_compact_tests {
         let bare = store.bare_repo_dir("p", "r").unwrap();
         let pack_count = |bare: &Path| fs::read_dir(bare.join("objects").join("pack")).unwrap()
             .filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().ends_with(".pack")).count();
+        // One deadline for the whole wait, and the pack-count loop burns it: on a loaded node the loop runs to expiry and
+        // the lock wait behind it is already expired, so `exclusive_until` takes its one immediate attempt, finds the
+        // roll-up still holding the lock and the assert reads a store mid-repack. Each wait gets its own full deadline
+        // instead.
         let deadline = Instant::now() + Duration::from_secs(30);
         while pack_count(&bare) > TEST_BAR && Instant::now() < deadline {
             std::thread::park_timeout(Duration::from_millis(10));
         }
         // the roll-up holds its lock until git is done: wait for it before reading the store
-        let _quiet = LockGuard::exclusive_until(&bare.join("fabd-compact.lock"), deadline, Duration::from_millis(50)).unwrap();
+        let _quiet = LockGuard::exclusive_until(&bare.join("fabd-compact.lock"), Instant::now() + Duration::from_secs(30), Duration::from_millis(50)).unwrap();
         let packs = pack_count(&bare);
         assert!(packs <= 2, "{} uploads left {packs} packs; the store was never rolled up", TEST_BAR + 1);
         for tip in &tips {
@@ -1566,7 +1613,7 @@ mod source_compact_tests {
             assert_eq!(h.join().unwrap()["tip"], tip);
         }
         let bare = store.bare_repo_dir("p", "r").unwrap();
-        assert_eq!(pack_count(&bare), 1, "four puts of one held tip, at once, must unbundle it once");
+        assert_eq!(fleetd_infra::gitstore::pack_count(&bare), 1, "four puts of one held tip, at once, must unbundle it once");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1603,15 +1650,6 @@ mod source_compact_tests {
         let left: Vec<_> = fs::read_dir(&bare).unwrap().filter_map(Result::ok)
             .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".bundle")).collect();
         assert!(left.is_empty(), "bundles left in the store: {left:?}");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_store_at_or_under_compact_packs_is_left_alone() {
-        let dir = std::env::temp_dir().join(format!("fab-source-compact-under-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("objects").join("pack")).unwrap();
-        assert_eq!(compact_store(&dir, "git", 0, Duration::from_secs(5)).unwrap(), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -2351,7 +2389,7 @@ mod input_index_teeth {
         plant(&dir, &format!("p/blobs/{}/{a}", &a[..2]), &body, HOUR_MS);
         let s = open(&dir, 100);
         assert_eq!(s.index.lock().unwrap().blobs[&format!("p/{a}")].size_bytes, 60);
-        s.read_blob("p", &a).unwrap();
+        assert!(s.use_blob("p", &a, 30).unwrap());
         assert_eq!(s.index.lock().unwrap().blobs[&format!("p/{a}")].size_bytes, 60, "a read did not remove a file");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2370,7 +2408,7 @@ mod input_index_teeth {
         fs::write(outside.join("blobs").join(&a), b"not this store's").unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("inputs/linked")).unwrap();
 
-        open(&dir, 120).read_blob("p", &a).expect("a is the oldest file, and now the last used");
+        assert!(open(&dir, 120).use_blob("p", &a, 30).unwrap(), "a is the oldest file, and now the last used");
         let s = open(&dir, 120);
         for d in [&a, &b, &c, &d] { assert!(has(&s, d), "both layouts resolve after a restart"); }
         assert_eq!(put(&s, &[b'1'; 30]), b, "the sharded-layout blob, least recently used, goes first");
@@ -2394,7 +2432,7 @@ mod input_index_teeth {
         let s = open(&dir, 1 << 30);
         assert_eq!(put(&s, b"new"), idle, "8 days unused, and the old index never listed it: it could not be evicted");
         assert!(has(&s, &used), "the older release saw it used an hour ago");
-        s.read_blob("p", &used).expect("read");
+        assert!(s.use_blob("p", &used, 4).unwrap());
         assert_eq!(fs::read_to_string(dir.join("inputs/lru_index.json")).unwrap(), index, "a rollback finds its index file");
         fs::remove_dir_all(dir).unwrap();
     }

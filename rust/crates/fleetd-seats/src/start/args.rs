@@ -130,6 +130,8 @@ pub fn start_model(
         if text("family") != Some("claude") || super::start_env::family_model_in(record, &oauth).is_some() {
             return None;
         }
+    } else if crate::proxytriple::direct_endpoint(record).is_some() && text("family") != Some("claude") {
+        return None;
     }
     if let Some(opted) = opted_out(record, settings) {
         return Some(opted);

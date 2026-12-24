@@ -15,6 +15,8 @@ use std::time::Instant;
 
 use fleetd_infra::argv::asks_help;
 use fleetd_infra::duty::CliAnswer as Answer;
+use fleetd_infra::heap::locked as relock;
+use fleetd_infra::transcript;
 use serde_json::Value as JsonValue;
 
 type Defer = &'static str;
@@ -95,7 +97,7 @@ impl LoopEstate {
 pub struct LoopMount {
     /// Held folds, least recently read first.
     slots: Mutex<Vec<(PathBuf, Arc<Slot>)>>,
-    /// The thread folding each transcript for [`LoopMount::read_within`], while it runs or until its answer is taken.
+    /// The thread folding each transcript for [`LoopMount::read_within`], while it runs.
     runners: Mutex<HashMap<PathBuf, Arc<Runner>>>,
 }
 
@@ -119,8 +121,36 @@ struct Runner {
     cv: Condvar,
 }
 
-fn relock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+/// Ensures a spawned `loop-fold` worker always retires its `LoopMount::runners` entry and wakes any waiting
+/// `read_within` callers—both on normal completion (even when every caller already timed out) and on unwind.
+struct RunnerGuard {
+    mount: Arc<LoopMount>,
+    path: PathBuf,
+    runner: Option<Arc<Runner>>,
+}
+
+impl RunnerGuard {
+    fn complete(&mut self, got: Result<Arc<Slot>, FoldErr>) {
+        let Some(runner) = self.runner.take() else {
+            return;
+        };
+        {
+            let mut runners = relock(&self.mount.runners);
+            if runners.get(&self.path).is_some_and(|r| Arc::ptr_eq(r, &runner)) {
+                runners.remove(&self.path);
+            }
+        }
+        if Arc::strong_count(&runner) > 1 {
+            *relock(&runner.done) = Some(got);
+            runner.cv.notify_all();
+        }
+    }
+}
+
+impl Drop for RunnerGuard {
+    fn drop(&mut self) {
+        self.complete(Err(FoldErr::Defer("cli.run.loop.panic")));
+    }
 }
 
 impl Default for LoopMount {
@@ -188,10 +218,12 @@ impl LoopMount {
                     runners.insert(path.to_path_buf(), Arc::clone(&r));
                     let (me, p, theirs) = (Arc::clone(self), path.to_path_buf(), Arc::clone(&r));
                     let spawned = std::thread::Builder::new().name("loop-fold".into()).spawn(move || {
-                        let slot = me.slot(&p, cap);
-                        let got = fold_read(&slot, &p, &home).map(|()| slot);
-                        *relock(&theirs.done) = Some(got);
-                        theirs.cv.notify_all();
+                        fleetd_infra::dutyio::fold("loop-fold", || {
+                            let mut guard = RunnerGuard { mount: Arc::clone(&me), path: p.clone(), runner: Some(theirs) };
+                            let slot = me.slot(&p, cap);
+                            let got = fold_read(&slot, &p, &home).map(|()| slot);
+                            guard.complete(got);
+                        });
                     });
                     if spawned.is_err() {
                         runners.remove(path);
@@ -216,10 +248,6 @@ impl LoopMount {
             return Within::Folding(read, end);
         };
         drop(done);
-        let mut runners = relock(&self.runners);
-        if runners.get(path).is_some_and(|r| Arc::ptr_eq(r, &runner)) {
-            runners.remove(path);
-        }
         match got {
             Ok(slot) => Within::Ready(slot),
             Err(e) => Within::Failed(e),
@@ -833,14 +861,17 @@ fn user_home() -> Result<String, Defer> {
 }
 
 /// `Folds.read`: the fold of `path`, resumed when the file only grew; a shrink, a new file, or a same-size rewrite starts
-/// over. A line Python's fold would crash on discards the fold and defers.
+/// over. A transcript that is packed, in part or whole, has its rows out of the file at `path`: it is unpacked and read from
+/// its start once, and again only when that file is another. A line Python's fold would crash on discards the fold and defers.
 fn fold_read(slot: &Slot, path: &Path, home: &[u16]) -> Result<(), FoldErr> {
     let mut held = relock(&slot.fold);
     let meta = fs::metadata(path).map_err(|_| FoldErr::Os)?;
     let key: Key =
         (meta.ino(), meta.dev(), meta.size(), (meta.mtime(), meta.mtime_nsec()), (meta.ctime(), meta.ctime_nsec()));
+    let packed = transcript::partly_packed(path);
     let mut fold = held.take();
-    if fold.as_ref().is_some_and(|f| (f.key.0, f.key.1) != (key.0, key.1) || key.2 < f.offset) {
+    let other = |f: &Fold| if packed { f.key != key } else { (f.key.0, f.key.1) != (key.0, key.1) || key.2 < f.offset };
+    if fold.as_ref().is_some_and(other) {
         fold = None;
     }
     if let Some(f) = fold.as_ref() {
@@ -853,13 +884,13 @@ fn fold_read(slot: &Slot, path: &Path, home: &[u16]) -> Result<(), FoldErr> {
         }
     }
     let mut fold = fold.unwrap_or_else(|| Fold::new(key));
-    let end = key.2;
-    *relock(&slot.reading) = Some((fold.offset, end));
+    *relock(&slot.reading) = Some((fold.offset, key.2));
     let done = (|| -> Result<(), FoldErr> {
         if meta.is_dir() {
             return Err(FoldErr::Os);
         }
-        let mut file = File::open(path).map_err(|_| FoldErr::Os)?;
+        let mut file = if packed { transcript::open(path) } else { File::open(path) }.map_err(|_| FoldErr::Os)?;
+        let end = if packed { file.metadata().map_err(|_| FoldErr::Os)?.len() } else { key.2 };
         file.seek(SeekFrom::Start(fold.offset)).map_err(|_| FoldErr::Os)?;
         let mut reader = BufReader::with_capacity(1 << 20, file);
         let (mut pos, mut buf) = (fold.offset, Vec::new());
@@ -1058,21 +1089,10 @@ fn getmtime(p: &Path) -> Option<f64> {
     Some(m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
 }
 
-/// `fnmatch` for a pattern of `*` and `?` and literal characters (a `[` set defers before here).
-fn fnmatch(name: &[char], pat: &[char]) -> bool {
-    match pat.split_first() {
-        None => name.is_empty(),
-        Some(('*', rest)) => (0..=name.len()).any(|at| fnmatch(&name[at..], rest)),
-        Some(('?', rest)) => !name.is_empty() && fnmatch(&name[1..], rest),
-        Some((c, rest)) => name.first() == Some(c) && fnmatch(&name[1..], rest),
-    }
-}
-
 /// glob's `_glob1`: the names in `dir` the pattern matches, hidden names left out unless the pattern is hidden; `dironly`
 /// keeps directories (links followed). A directory that does not list is no names.
 fn glob1(dir: &str, pat: &str, dironly: bool) -> Result<Vec<String>, Defer> {
     let Ok(it) = fs::read_dir(if dir.is_empty() { "." } else { dir }) else { return Ok(Vec::new()) };
-    let pat: Vec<char> = pat.chars().collect();
     let mut out = Vec::new();
     for entry in it {
         let Ok(entry) = entry else { return Ok(out) };
@@ -1087,10 +1107,10 @@ fn glob1(dir: &str, pat: &str, dironly: bool) -> Result<Vec<String>, Defer> {
                 continue;
             }
         }
-        if name.starts_with('.') && pat.first() != Some(&'.') {
+        if name.starts_with('.') && !pat.starts_with('.') {
             continue;
         }
-        if fnmatch(&name.chars().collect::<Vec<_>>(), &pat) {
+        if fleetd_infra::glob::fnmatch_case(&name, pat) {
             out.push(name);
         }
     }
@@ -1225,7 +1245,8 @@ fn transcript_dirs(homes: &[String], roots: &[String]) -> Vec<String> {
     out
 }
 
-/// `locate(session, cwd, dirs)`: the newest `<dir>/<project>/<session>.jsonl`, the cwd's folder probed first.
+/// `locate(session, cwd, dirs)`: the newest `<dir>/<project>/<session>.jsonl`, or its packed twin, the cwd's folder probed
+/// first.
 fn locate(session: Option<&str>, cwd: Option<&Py>, dirs: &[String]) -> Result<(Option<String>, String), Defer> {
     let Some(session) = session.filter(|s| !s.is_empty()) else {
         return Ok((None, "no session is bound to this seat yet".into()));
@@ -1249,6 +1270,8 @@ fn locate(session: Option<&str>, cwd: Option<&Py>, dirs: &[String]) -> Result<(O
             let p = pjoin(&pjoin(d, &name), &base);
             if lexists(Path::new(&p)) {
                 found.push(p);
+            } else if let Some((packed, _)) = transcript::in_folder(&Path::new(d).join(&name), session) {
+                found.push(utf8(&packed)?);
             }
         }
     }
@@ -2330,11 +2353,6 @@ mod tests {
 
     #[test]
     fn glob_pieces_match_pythons() {
-        let p = |s: &str| s.chars().collect::<Vec<_>>();
-        assert!(fnmatch(&p("abc"), &p("a*")));
-        assert!(fnmatch(&p("abc"), &p("a?c")));
-        assert!(!fnmatch(&p("abc"), &p("a?")));
-        assert!(fnmatch(&p(""), &p("*")));
         assert!(!truthy(Some(&Py::Int("-0".into()))) && truthy(Some(&Py::Int("10".into()))) && !truthy(Some(&Py::Float(-0.0))));
         assert_eq!(split("/a/b/c"), ("/a/b".into(), "c".into()));
         assert_eq!(split("/a"), ("/".into(), "a".into()));
@@ -2376,5 +2394,71 @@ mod tests {
         assert_eq!(window_estimate(&f).unwrap(), Some(1000000));
         let bad = format!("{}\n", r#"[{"role":"assistant","usage":1}]"#);
         assert!(consume(&mut f, bad.as_bytes(), &units("/home/u")).is_err());
+    }
+
+    #[test]
+    fn timed_out_fold_releases_runner_and_evicts_slot_past_cap() {
+        let dir = std::env::temp_dir().join(format!("cli-loop-runner-leak-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let line = concat!(
+            r#"{"type":"assistant","timestamp":"2026-11-08T00:00:01Z","message":{"id":"m1","role":"assistant","#,
+            r#""usage":{"input_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"output_tokens":7}}}"#,
+            "\n"
+        );
+        let t1 = dir.join("one.jsonl");
+        let t2 = dir.join("two.jsonl");
+        fs::write(&t1, line).unwrap();
+        fs::write(&t2, line).unwrap();
+
+        let mount = Arc::new(LoopMount::new());
+        let slot1 = mount.slot(&t1, 1);
+        let hold = relock(&slot1.fold);
+        assert!(matches!(mount.read_within(&t1, 0.0, 1, units("/home/u")), Within::Folding(_, _)));
+        assert_eq!(mount.census_counts().0, 1);
+
+        let runner = Arc::clone(relock(&mount.runners).get(&t1).expect("in-flight runner"));
+        let weak_runner = Arc::downgrade(&runner);
+        drop(hold);
+        drop(slot1);
+
+        {
+            let mut done = relock(&runner.done);
+            while done.is_none() {
+                done = runner.cv.wait(done).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        drop(runner);
+        assert_eq!(mount.census_counts().0, 0);
+        while weak_runner.strong_count() > 0 {
+            std::thread::yield_now();
+        }
+
+        let slot2 = match mount.read_within(&t2, 10.0, 1, units("/home/u")) {
+            Within::Ready(slot) => slot,
+            Within::Folding(_, _) => panic!("expected t2 fold to finish"),
+            Within::Failed(_) => panic!("expected t2 fold to succeed"),
+        };
+        drop(slot2);
+        let held: Vec<PathBuf> = relock(&mount.slots).iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(held, vec![t2]);
+        assert_eq!(mount.census_counts().0, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runner_guard_drop_clears_runners_and_wakes_waiter_on_panic() {
+        let mount = Arc::new(LoopMount::new());
+        let path = PathBuf::from("/nonexistent/panic-transcript.jsonl");
+        let runner = Arc::new(Runner::default());
+        relock(&mount.runners).insert(path.clone(), Arc::clone(&runner));
+        assert_eq!(mount.census_counts().0, 1);
+
+        let guard = RunnerGuard { mount: Arc::clone(&mount), path, runner: Some(Arc::clone(&runner)) };
+        drop(guard);
+
+        assert_eq!(mount.census_counts().0, 0);
+        assert!(matches!(*relock(&runner.done), Some(Err(FoldErr::Defer("cli.run.loop.panic")))));
     }
 }

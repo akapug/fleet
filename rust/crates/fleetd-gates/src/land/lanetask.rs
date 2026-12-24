@@ -52,7 +52,7 @@ impl LaneTask {
 
 /// The task a lane name cites: a literal `task/N` anywhere in it, else a leading 5-6 digit number (after `lane/`)
 /// that is followed by no letter or digit.
-pub fn literal_task_from_lane(lane: &str) -> Option<String> {
+fn literal_task_from_lane(lane: &str) -> Option<String> {
     if let Some(pos) = lane.find("task/") {
         let rest = &lane[pos + 5..];
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -116,7 +116,7 @@ mod tests {
         let d = repo("rows");
         bind(&d, "ns-work", "task/71001");
         assert_eq!(lane_task(&d, "ns-work").rows(), vec!["task/71001".to_owned()], "the recorded binding");
-        assert_eq!(lane_task(&d, "lane/12023-preview").rows(), vec!["task/22023".to_owned()], "the cited number");
+        assert_eq!(lane_task(&d, "lane/72023-preview").rows(), vec!["task/72023".to_owned()], "the cited number");
         assert!(lane_task(&d, "ns-free").rows().is_empty(), "a lane bound to nothing names no row");
         assert_eq!(lane_task(&d, "ns-work").resolve("ns-work"), (Some("task/71001".to_owned()), None));
         let _ = std::fs::remove_dir_all(&d);
@@ -125,10 +125,10 @@ mod tests {
     #[test]
     fn a_contradictory_lane_names_both_rows_and_resolves_to_none() {
         let d = repo("contra");
-        bind(&d, "lane/12023-x", "task/71002");
-        let lt = lane_task(&d, "lane/12023-x");
-        assert_eq!(lt.rows(), vec!["task/71002".to_owned(), "task/22023".to_owned()], "both are measured");
-        let (tid, why) = lt.resolve("lane/12023-x");
+        bind(&d, "lane/72023-x", "task/71002");
+        let lt = lane_task(&d, "lane/72023-x");
+        assert_eq!(lt.rows(), vec!["task/71002".to_owned(), "task/72023".to_owned()], "both are measured");
+        let (tid, why) = lt.resolve("lane/72023-x");
         assert!(tid.is_none() && why.is_some_and(|w| w.contains("contradictory")));
         let _ = std::fs::remove_dir_all(&d);
     }

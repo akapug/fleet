@@ -6,6 +6,7 @@
 
 use crate::health::{pane_mark, pane_reading, fold_reading, ApiSettings, LedgerInput, MainBinding, PaneSettings, PaneWatch, Reading};
 use crate::health_read::{live_fold, own_row, recorded_failure, seat_api_reading, seat_api_reading_with_aside, seat_hold, ApiFold, HangSettings, HangWatch, HealthReadCache, WriteWatch, SCREEN_CHARS};
+use crate::accountpage::{self, Pages};
 use crate::SeatsDuty;
 use fleetd_bones::bnw::Tell;
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
@@ -47,6 +48,9 @@ pub type CensusFn = Arc<dyn Fn() -> crate::census::Census + Send + Sync>;
 pub type DialogDebtFn = Arc<dyn Fn() -> Result<BTreeMap<String, Value>, String> + Send + Sync>;
 pub type WakeFn = Arc<dyn Fn(&str, &str, &str, f64) -> Result<Option<(String, String)>, String> + Send + Sync>;
 
+/// The owner's phone `(title, body)`, or why it did not go (fleetd-front binds duty 14's push).
+pub type PhoneFn = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+
 /// The wall clock seat-health reads, in epoch seconds: the Tick's and the page subscription's `now`, the projection's, the
 /// pane tail's and the continue remedy's fresh read. Unbound, each reads the time it always did (the bones clock's
 /// `ctx.now`, else the system time). A test binds one frozen clock, so a wall its fixture states (a turn that ended 1 s
@@ -67,11 +71,13 @@ pub struct Bindings {
     /// The dialog-debt rows (`fleet q seat-health`'s "stuck on limit-dialog debt" section); unbound, none is read.
     pub dialog: Option<DialogDebtFn>,
     pub waker: Option<WakeFn>,
+    /// The owner's phone; unbound, nothing is sent there.
+    pub phone: Option<PhoneFn>,
     /// The wall clock every seat-health read takes its `now` from; unbound, the clock it always read ([`WallFn`]).
     pub wall: Option<WallFn>,
 }
 
-/// The settings this pass reads, at the front's start (duty 5's clock reads its settings once); each default is the
+/// The settings this pass reads, as the file stands at each look and each page (`Settings::refresh`); each default is the
 /// shipped catalog's (rust/crates/fleetd-store/src/settings/shipped_fleet.json).
 #[derive(Clone)]
 struct Settings {
@@ -91,6 +97,11 @@ struct Settings {
     /// `seats.write_mbps_max`: the disk write rate (MB/s, write_bytes between two looks) at which a seat's write sensor
     /// fires; 0 turns it off.
     write_mbps_max: f64,
+    /// `seats.turn_stall_s` and `seats.working_write_s`, the turn reader's own bars ([`Tick::seat_not_stuck`]).
+    turn_stall_s: f64,
+    working_write_s: f64,
+    /// `seats.transcript_tail_bytes`: how much of a transcript's end is read for a turn end ([`Tick::finished_a_turn`]).
+    transcript_tail_bytes: u64,
     rescuer: Value,
     integrator: String,
     continue_remedy: bool,
@@ -103,17 +114,43 @@ struct Settings {
     mass_crash_window_s: f64,
 }
 
+/// Claude Code's account question as fleet's settings draw it: how many rows a page may end above, and its pages.
+fn account_pages(duty: &SeatsDuty) -> (usize, Pages) {
+    let hs = crate::duty::DutyHostSettings { global: duty.global(), state_root: duty.state_root() };
+    let rows = crate::host::Settings::number(&hs, "autoswitch.dialog_last_rows").unwrap_or(6.0).max(1.0) as usize;
+    (rows, Pages::from_settings(&hs).0)
+}
+
+/// Whether a seat runs Claude Code on a login of its own, the only seat its account question comes to: a proxied one has none.
+pub(crate) fn own_login(record: &Map<String, Value>) -> bool {
+    matches!(record.get("harness").and_then(Value::as_str), None | Some("claude" | "claude-native"))
+}
+
 impl Settings {
     /// The pane sensor's settings for one seat: its CLI's `seats.vendor_cli_idle_marker` patterns (its record's `cli`, else
     /// its program row's CLI, as the turn reader resolves it; unknown: every word).
     fn pane_for(&self, record: &Map<String, Value>) -> PaneSettings {
         let cli = record.get("cli").and_then(Value::as_str).filter(|s| !s.is_empty())
             .or_else(|| crate::recipe::program_row(record).map(|f| f.cli.unwrap_or(f.name)));
-        PaneSettings { idle: crate::cliprompt::markers_for(&self.idle_words, cli), ..self.pane.clone() }
+        let account = self.pane.account.clone().filter(|_| own_login(record));
+        PaneSettings { idle: crate::cliprompt::markers_for(&self.idle_words, cli), account, ..self.pane.clone() }
     }
 
     fn read(bones: &Bones, duty: &SeatsDuty) -> Settings {
-        let s = bones.settings();
+        Settings::of(bones.settings(), duty)
+    }
+
+    /// The settings now, but for the api fold's window and checkpoint cadence: the fold is built with them at the mount
+    /// and holds no turn older than its window. `seats.pane_tail_lines` sizes the pane cache there too.
+    fn refresh(&mut self, s: &fleetd_bones::settings::Settings, duty: &SeatsDuty) {
+        *self = Settings { window_s: self.window_s, checkpoint_every_s: self.checkpoint_every_s, ..Settings::of(s, duty) };
+    }
+
+    fn look_s(s: &fleetd_bones::settings::Settings) -> f64 {
+        s.raw("bones.seathealth.look_s").and_then(Value::as_f64).unwrap_or(60.0)
+    }
+
+    fn of(s: &fleetd_bones::settings::Settings, duty: &SeatsDuty) -> Settings {
         let (duty_global, duty_state_root) = (duty.global(), duty.state_root());
         let num = |key: &str, default: f64| s.raw(key).and_then(Value::as_f64).unwrap_or(default);
         let flag = |key: &str, default: bool| s.raw(key).and_then(Value::as_bool).unwrap_or(default);
@@ -121,7 +158,7 @@ impl Settings {
         let rescuer_key = text("bones.seathealth.rescuer_setting", crate::fold::RESCUER);
         Settings {
             enabled: flag("bones.seathealth.enabled", true),
-            look_s: num("bones.seathealth.look_s", 60.0),
+            look_s: Settings::look_s(s),
             window_s: num("bones.seathealth.api_window_s", 1800.0),
             checkpoint_every_s: num("bones.seathealth.checkpoint_every_s", 300.0),
             api: ApiSettings {
@@ -149,16 +186,14 @@ impl Settings {
                 prompts: crate::cliprompt::table(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }),
                 prompt_stall_s: num("seats.prompt_stall_s", 60.0),
                 prompt_repeat_s: num("seats.blocking_prompt_repeat_s", 900.0),
+                // The turn reader's own word for "shows nothing new", read as it reads it; a file that does not read presses nothing.
+                page_still_s: crate::host::Settings::number(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }, crate::gather::keys::FRAME_STALE_S).unwrap_or(0.0),
                 // The status bars a CLI draws under its composer (fleetd_bones PaneChrome), read as the table above is: the
                 // file, else the shipped default; a file that does not read keeps the shipped bars.
-                chrome: {
-                    let host = crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root };
-                    match crate::host::Settings::words(&host, fleetd_bones::seat_passes::PANE_CHROME_KEY) {
-                        Ok(patterns) => fleetd_bones::seat_passes::PaneChrome::new(&patterns),
-                        Err(_) => fleetd_bones::seat_passes::PaneChrome::default(),
-                    }
-                },
+                chrome: crate::cliprompt::chrome(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }),
                 idle: Vec::new(),
+                min_cols: num(crate::health::MIN_COLS_KEY, crate::health::MIN_COLS_DEFAULT as f64).max(0.0) as usize,
+                account: Some(account_pages(duty)),
             },
             // The empty-prompt table the turn reader reads (crate::cliprompt), read as the chrome is: a pane at its CLI's
             // empty prompt is between turns before any row under it is weighed.
@@ -175,6 +210,11 @@ impl Settings {
                 confirm_s: num("seats.hang_confirm_s", 60.0),
             },
             write_mbps_max: num("seats.write_mbps_max", 10.0),
+            turn_stall_s: crate::host::Settings::number(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }, crate::gather::keys::TURN_STALL_S).unwrap_or(0.0),
+            working_write_s: crate::host::Settings::number(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }, crate::working::WORKING_WRITE_S)
+                .unwrap_or(crate::working::WORKING_WRITE_DEFAULT_S),
+            transcript_tail_bytes: crate::host::Settings::number(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }, "seats.transcript_tail_bytes")
+                .map_or(262_144, |bytes| bytes as u64),
             rescuer: if rescuer_key.is_empty() { Value::Null } else { s.raw(&rescuer_key).cloned().unwrap_or(Value::Null) },
             integrator: text("seats.integrator_seat", "").trim().to_owned(),
             continue_remedy: flag("bones.seathealth.continue_remedy", true),
@@ -807,8 +847,60 @@ impl Tick {
             }
         };
         let r = pane_reading(pane_watch, seat, now, pane_settings, &mut look, &mut owed, Some(&mut answer), Some(&mut live));
+        if r.looked_s == 0.0 && pane_watch.account.get(seat) == Some(&false) { accountpage::forget_told(self.duty.global(), seat); }
         let firing = r.firing?;
+        if firing {
+            if let Some(said) = self.finished_a_turn(seat, record, now) {
+                // The stretch is over: a pane that still shows this past that turn end begins a new one.
+                self.pane.stuck.remove(seat);
+                self.pane.look.remove(seat);
+                return Some(event(seat, "pane", false, Some(&said), None, None, fresh_s));
+            }
+            if let Some(said) = self.seat_not_stuck(seat, record, now, pass) {
+                return Some(event(seat, "pane", false, Some(&said), None, None, fresh_s));
+            }
+        }
         Some(event(seat, "pane", firing, r.reading.as_deref(), r.why.as_deref(), r.since, fresh_s))
+    }
+
+    fn finished_a_turn(&self, seat: &str, record: &Map<String, Value>, now: f64) -> Option<String> {
+        let since = self.pane.stuck.get(seat)?.since;
+        let session = record.get("session").and_then(Value::as_str).filter(|s| !s.trim().is_empty())?;
+        let ended = crate::working::turn_completed_after(self.duty.global(), record, session, since, now, self.settings.transcript_tail_bytes)?;
+        Some(format!("it ended a turn at {}, after this look at its screen began, so the screen does not hold it", clock_hm(ended)))
+    }
+
+    /// A DRAWN LINE ALONE NEVER MAKES A SEAT BROKEN. Before a still screen with no known row pages, the seat's own
+    /// state is asked, the one `fleet seat state` prints (`SeatsDuty::verdict_with`): why the seat is not stuck, or
+    /// None and the page stands. Working counts only with a sign off the screen (`working::pane_in_flight`: a live tool
+    /// process, a fresh model call), since that reader also calls a frozen spinner Working for `seats.turn_stall_s`;
+    /// and only until the screen has stood that long, so a hung tool is called too (0 or unread: it never counts).
+    /// Listening counts only when the seat's hooks dated the turn's end, since a quiet pane alone reads "between turns"
+    /// for a CLI that hangs, and when no page of the CLI lies over the prompt (its hint row names esc, or it is the
+    /// exit dialog's "exit:"): a woken seat could not take a row there. An error screen and a CLI's question are seen
+    /// on the pane and are not asked about.
+    fn seat_not_stuck(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<String> {
+        let (tail, since) = self.pane.stuck.get(seat).map(|s| (s.tail.clone(), s.since))?;
+        let (kind, _) = pane_mark(&tail, &self.settings.pane_for(record))?;
+        if kind != "frozen" && kind != "busy" && kind != crate::health::UNDRAWN { return None; }
+        let proc = self.bind.proc.clone().unwrap_or_else(|| self.duty.proc_root().to_path_buf());
+        let census = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
+        let (verdict, facts) = self.duty.verdict_lazy_with(seat, census, &proc).ok()?;
+        let detail = |key: &str| facts.details.get(key).cloned().unwrap_or_default();
+        if verdict.state == crate::state::WORKING {
+            if now - since >= self.settings.turn_stall_s { return None; }
+            let own = census.by_seat.get(seat).and_then(|pids| pids.first()).map(|pid| i64::from(*pid));
+            return crate::working::pane_in_flight(self.duty.global(), &proc, record, own, None, now, self.settings.working_write_s)
+                .map(|sign| format!("its screen is drawn over, its turn is running ({sign})"));
+        }
+        let over_prompt = tail.lines().rev().filter(|l| !l.trim().is_empty()).take(3)
+            .any(|l| l.trim_start().to_lowercase().starts_with("exit:") || l.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == "esc"));
+        if verdict.state != crate::state::LISTENING || over_prompt { return None; }
+        let session = record.get("session").and_then(Value::as_str).filter(|s| !s.trim().is_empty())?;
+        match self.duty.session_turn(session, now, record) {
+            (Some("IDLE"), ended) => Some(format!("its screen is drawn over, it rests between turns ({ended}) and a row wakes it ({})", detail("listener"))),
+            _ => None,
+        }
     }
 
     fn walk_pass_census<'p>(duty: &SeatsDuty, bind_census: Option<&CensusFn>, pass: &'p mut Pass) -> &'p crate::census::Census {
@@ -916,7 +1008,10 @@ impl Tick {
                     false,
                 );
                 let live = match got {
-                    (Some(t), _) if !t.trim().is_empty() => Some(pane_mark(&t, &self.settings.pane_for(record)).is_none_or(|(kind, _)| kind == "busy")),
+                    (Some(t), _) if !t.trim().is_empty() => match pane_mark(&t, &self.settings.pane_for(record)) {
+                        Some((kind, _)) if crate::health::no_verdict(&kind) => None,
+                        mark => Some(mark.is_none_or(|(kind, _)| kind == "busy")),
+                    },
                     _ => None,
                 };
                 self.rested_look.insert(seat.to_owned(), (now, live));
@@ -929,6 +1024,8 @@ impl Tick {
             let words = if pane && live == Some(true) { format!("held on purpose ({why}), yet its pane shows a live CLI: the hold may be stale") } else { quiet.clone() };
             let mut m = event(seat, sensor, false, Some(&words), None, None, self.settings.fresh_s());
             m.insert("rested".into(), json!(why));
+            // Held from work, but it answers: a reader that asks whether a message will be answered goes by this.
+            if crate::wake::rest::says_answers(why) { m.insert(crate::wake::rest::ANSWERS_ONLY.into(), json!(true)); }
             if pane {
                 m.insert("live".into(), json!(live));
             }
@@ -936,6 +1033,7 @@ impl Tick {
         }).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_seat(
         &mut self,
         seat: &str,
@@ -944,6 +1042,7 @@ impl Tick {
         archive_absent: bool,
         now: f64,
         pass: &mut Pass,
+        fact_pass: &mut crate::duty::FactPass<'_>,
     ) -> Vec<Map<String, Value>> {
         if let Some(why) = hold_why {
             return self.rested(seat, why, record, now, pass);
@@ -953,15 +1052,9 @@ impl Tick {
         // A seat with a live main process is not Crashed: only the others are judged.
         let live = census.rows.iter().any(|r| r.seat.as_deref() == Some(seat) && !r.child && !r.headless);
         if !live {
-            match self.duty.boot_eval(seat, census) {
-                Ok((state, why)) => {
-                    if state == crate::state::CRASHED {
-                        pass.crashed.insert(seat.to_owned(), why);
-                    }
-                }
-                Err(_) => {
-                    pass.unread.insert(seat.to_owned());
-                }
+            let (state, why) = self.duty.boot_eval_with_record(seat, seat, record, census, fact_pass);
+            if state == crate::state::CRASHED {
+                pass.crashed.insert(seat.to_owned(), why);
             }
         }
         let api = self.api(seat, record, now, archive_absent);
@@ -987,6 +1080,7 @@ impl Body for Tick {
     }
 
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        self.settings.refresh(&ctx.settings(), &self.duty);
         let look_s = if self.settings.look_s.is_finite() {
             self.settings.look_s.clamp(1.0, 86_400.0 * 365.0)
         } else {
@@ -1079,7 +1173,7 @@ impl Body for Tick {
                         Some(rows) => rows().map(|r| IdleIndex::build_maps(&r, false)),
                     });
                     if let Ok(idx) = index {
-                        if idx.unclaimed(seat, 0, project).0 > 0 {
+                        if own_login(record) || idx.unclaimed(seat, 0, project).0 > 0 {
                             needed.push((host.to_owned(), handle.to_owned(), false));
                         }
                     }
@@ -1091,9 +1185,11 @@ impl Body for Tick {
         }
 
         // Phase 3: evaluate all sensors per seat using prefetched panes and cached state.
+        let duty = Arc::clone(&self.duty);
+        let mut fact_pass = duty.fact_pass();
         let mut events = Vec::new();
         for (seat, record, hold_why, archive_absent) in &seats_in_pass {
-            events.extend(self.read_seat(seat, record, hold_why.as_deref(), *archive_absent, now, &mut pass));
+            events.extend(self.read_seat(seat, record, hold_why.as_deref(), *archive_absent, now, &mut pass, &mut fact_pass));
         }
 
         self.read_cache.prune(&active_seats, &active_counters, &active_folds);
@@ -1179,13 +1275,12 @@ struct Due {
 struct Page {
     state: Arc<Mutex<SeatHealthState>>,
     opener: Opener,
-    fresh_s: f64,
     wall: Option<WallFn>,
 }
 
 impl Body for Page {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let (now, fresh_s) = (wall_at(self.wall.as_ref(), ctx.now), self.fresh_s);
+        let (now, fresh_s) = (wall_at(self.wall.as_ref(), ctx.now), Settings::look_s(&ctx.settings()) * 3.0);
         let due: Vec<Due> = {
             let st = hold(&self.state);
             st.seats.iter().flat_map(|(seat, held)| SENSORS.iter().filter_map(move |sensor| {
@@ -1205,7 +1300,7 @@ impl Body for Page {
         let mut failed = Vec::new();
         for d in due {
             let (seat, sensor, since) = (d.seat, d.sensor, d.since);
-            let (state, fresh, s2, n2, wall) = (Arc::clone(&self.state), self.fresh_s, seat.clone(), sensor.clone(), self.wall.clone());
+            let (state, fresh, s2, n2, wall) = (Arc::clone(&self.state), fresh_s, seat.clone(), sensor.clone(), self.wall.clone());
             let ob = Obligation {
                 id: format!("{PREFIX}{seat}/{sensor}@{since}"),
                 owner: seat.clone(),
@@ -1230,7 +1325,9 @@ impl Body for Page {
                     })
                 }),
             };
-            if let Err(e) = self.opener.obligate(ob) {
+            // Over a discharged one: a reading that went stale for a moment ends the obligation, not the episode, and a page held
+            // back ([`Answer::Retry`]) must come again with it. One that was made is on record and is not made twice.
+            if let Err(e) = self.opener.obligate_over_discharged(ob) {
                 failed.push(e);
             }
         }
@@ -1245,6 +1342,7 @@ struct Pager {
     fold: Arc<Mutex<ApiFold>>,
     duty: Arc<SeatsDuty>,
     settings: Settings,
+    live: fleetd_bones::settings::Live,
     bind: Bindings,
     continued: BTreeMap<String, Vec<f64>>,
     /// Dedup keys already posted for a mid-length walled notice (`bones/seat-health-walled/<seat>/api@<since>`).
@@ -1433,6 +1531,7 @@ impl Pager {
     }
 
     fn page(&mut self, b: &Breach) -> Answer {
+        self.settings.refresh(&self.live.now(), &self.duty);
         let a = b.args;
         let (seat, sensor) = (a["seat"].as_str().unwrap_or(""), a["sensor"].as_str().unwrap_or(""));
         let held = hold(&self.state).seats.get(seat).and_then(|m| m.get(sensor)).cloned();
@@ -1444,6 +1543,12 @@ impl Pager {
         };
         let reading = held.reading.as_deref().or_else(|| a["reading"].as_str()).unwrap_or("?").to_owned();
         let since = a["since"].as_i64().unwrap_or(0);
+        let helpers = self.duty.register().get_map(seat).ok().flatten().and_then(|record| {
+            match self.bind.census.as_ref() {
+                Some(f) => self.duty.helpers_running_with_census(&record, &f()),
+                None => self.duty.helpers_running(&record),
+            }
+        });
         let mut skipped = String::new();
         if remedy.as_deref() == Some("continue") && self.settings.continue_remedy {
             match self.continue_once(seat, since, &held, a) {
@@ -1462,7 +1567,117 @@ impl Pager {
         } else {
             String::new()
         };
-        Answer::Done(self.deliver(b, seat, |which| seathealth_page_text(seat, sensor, &reading, since, which, &undo, held.screen.as_deref()) + &skipped))
+        let press = if sensor == "pane" { self.account_question_press(seat, &reading) } else { None };
+        let Some((press, id)) = press else {
+            let session = || self.duty.register().get_map(seat).ok().flatten().and_then(|r| r.get("session").and_then(Value::as_str).map(str::to_owned));
+            let hs = crate::duty::DutyHostSettings { global: self.duty.global(), state_root: self.duty.state_root() };
+            let own_prompt = reading.strip_prefix("blocked at a CLI prompt: ")
+                .is_some_and(|p| accountpage::Pages::from_settings(&hs).0.is_own_prompt(p.split(" (its pane was read ").next().unwrap_or(p)));
+            if sensor == "pane" && (reading.starts_with("its pane shows no prompt:") || own_prompt) && accountpage::unknown_told(&self.pass_state(), seat, session().as_deref()) {
+                return Answer::Done(format!("not paged: the autoswitch pass told of the page fleet does not know that {seat} stands at"));
+            }
+            return Answer::Done(self.deliver(b, seat, |which| seathealth_page_text(seat, sensor, &reading, since, which, &undo, held.screen.as_deref(), helpers) + &skipped));
+        };
+        // The autoswitch pass tells of the same question, and a redraw of the page opens a new episode here: told once, by whichever
+        // met it first.
+        let global = self.duty.global();
+        if let Some(by) = accountpage::told_by(global, seat, &id) {
+            return Answer::Done(format!("not paged: {by} told of the account question {seat} stands at"));
+        }
+        let mut since = since as f64 / 1e6;
+        if let Some(wait) = self.pass_answers_s() {
+            since = accountpage::first_sight(global, seat, &id, since);
+            let left = since + wait - wall_at(self.bind.wall.as_ref(), SystemTime::now());
+            if left > 0.0 && accountpage::pass_gave_up(&self.pass_state(), seat, &id).is_none() {
+                let look = if self.settings.look_s.is_finite() { self.settings.look_s.max(1.0) } else { 60.0 };
+                return Answer::Retry { why: format!("{seat}'s account question is fleet's own pass's to answer until {}; it is paged then, or once a pass says it cannot", clock_hm(since + wait)),
+                                       after: fleetd_infra::time::safe_duration_secs(left.clamp(0.05, look)) };
+            }
+        }
+        // Asked again: the pass notes its telling before it files its row, and both may have come since.
+        if let Some(by) = accountpage::told_by(global, seat, &id) {
+            return Answer::Done(format!("not paged: {by} told of the account question {seat} stands at"));
+        }
+        let text = |which: &str| format!("[ACT] @{seat} is stopped: pane since {} ({which}). {reading}. {press}", clock_hm(since));
+        let (mut lead, front) = (self.deliver(b, seat, text), self.deliver_front(b, seat, text));
+        // A page into the stopped seat's own pane told nobody, so the owner is phoned now; what did not go is left to the
+        // autoswitch pass, which phones him too.
+        let mut told = (lead.starts_with("paged @") && !lead.starts_with(&format!("paged @{seat} "))) || front.starts_with("; paged @");
+        if !told {
+            match self.phone_owner(seat) {
+                Ok(()) => { told = true; lead.push_str("; the owner's phone was paged"); }
+                Err(e) => lead.push_str(&format!("; the owner's phone was not paged ({e})")),
+            }
+        }
+        let noted = if told {
+            accountpage::note_told(global, seat, accountpage::SENSOR, &id, crate::record::now_epoch()).map_or_else(|e| format!("; its telling was not kept ({e})"), |()| String::new())
+        } else { String::new() };
+        Answer::Done(format!("{lead}{front}{noted}"))
+    }
+
+    /// THE QUESTION IS FLEET'S TO ANSWER FIRST while `autoswitch.account_copy_auto_send` is on: how long after its
+    /// first sight the page waits for the pass, two of its periods (`autoswitch.every`), so that a pass that is dead or
+    /// skips never keeps it silent. None: off, no wait.
+    fn pass_answers_s(&self) -> Option<f64> {
+        let hs = crate::duty::DutyHostSettings { global: self.duty.global(), state_root: self.duty.state_root() };
+        let on = crate::host::Settings::get(&hs, crate::harnesskeys::ACCOUNT_COPY_KEY).is_ok_and(|on| on == true);
+        let every = crate::host::Settings::text(&hs, "autoswitch.every").ok().and_then(|e| fleetd_infra::time::span_secs(&e)).filter(|s| *s > 0.0);
+        on.then(|| 2.0 * every.unwrap_or(300.0))
+    }
+
+    fn pass_state(&self) -> PathBuf {
+        let hs = crate::duty::DutyHostSettings { global: self.duty.global(), state_root: self.duty.state_root() };
+        let name = crate::host::Settings::text(&hs, "autoswitch.state_file").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "autoswitch.json".into());
+        self.duty.global().join(".state").join(name)
+    }
+
+    /// The owner's phone page for `seat`, whose lead and front are itself or nobody, when `autoswitch.push_alarm_classes` names
+    /// `account_question`: the autoswitch pass's own words and settings.
+    fn phone_owner(&self, seat: &str) -> Result<(), String> {
+        use crate::host::Settings as _;
+        let hs = crate::duty::DutyHostSettings { global: self.duty.global(), state_root: self.duty.state_root() };
+        if !hs.get("autoswitch.push_alarm_classes")?.as_array().is_some_and(|a| a.iter().any(|c| c == "account_question")) {
+            return Err("autoswitch.push_alarm_classes does not name account_question".into());
+        }
+        let phone = self.bind.phone.as_ref().ok_or("no phone door is bound here")?;
+        phone(&hs.text("autoswitch.push_title").unwrap_or_default(), &accountpage::phone_words(seat)).map(|_| ())
+    }
+
+    /// What a pane at Claude Code's account question needs pressed, when `reading` or the pane's own rows say it stands at one
+    /// (crate::accountpage), and which question that is. The autoswitch pass proves whose the conversation is; this sensor does
+    /// not, and says so.
+    fn account_question_press(&self, seat: &str, reading: &str) -> Option<(String, Value)> {
+        let (last_rows, pages) = account_pages(&self.duty);
+        let record = self.duty.register().get_map(seat).ok().flatten().unwrap_or_default();
+        let shown = self.bind.pane.as_ref().and_then(|p| p(seat, &record, false).0).and_then(|tail| accountpage::read(&tail, last_rows, &pages));
+        let go_on = &pages.confirm.options.get(pages.confirm.pick)?;
+        let choice = match &shown {
+            Some(q) if q.page == accountpage::Page::Confirm => format!("\"{go_on}\" (it copies the session to {})", q.email),
+            Some(q) => format!("\"{}\", then \"{go_on}\"", pages.choose.options.get(pages.choose.pick)?.replace(accountpage::EMAIL, &q.email)),
+            None if reading.contains(&pages.choose.question) => format!("\"{}\", then \"{go_on}\"", pages.choose.options.get(pages.choose.pick)?),
+            None => return None,
+        };
+        let id = accountpage::question_id(&record, shown.as_ref().map(|q| q.email.as_str()));
+        Some((format!("A person decides; the exact choice its pane needs to go on: {choice}. Move the cursor there before Enter: the first page starts on \"{}\". \
+Choose it only if this conversation may be shared with that account; this sensor did not check that (.state/autoswitch.log says why fleet did not press it).", pages.choose.options.first()?), id))
+    }
+
+    /// The same row to the seat that fronts the owner (`console.voice_front_lead`), beside the rescuer or lead: a lead
+    /// can be the stopped seat itself, or not see it. Nothing when none is named, or it is the stopped seat or already
+    /// told.
+    fn deliver_front(&self, b: &Breach, seat: &str, text: impl FnOnce(&str) -> String) -> String {
+        let hs = crate::duty::DutyHostSettings { global: self.duty.global(), state_root: self.duty.state_root() };
+        let front = crate::host::Settings::text(&hs, accountpage::FRONT_KEY).unwrap_or_default().trim().to_owned();
+        if front.is_empty() || front == seat || self.route(seat).0.first().is_some_and(|(who, _)| *who == front) {
+            return String::new();
+        }
+        if let Some(why) = self.bind.blocked.as_ref().and_then(|blocked| blocked(&front)) {
+            return format!("; {} @{front} {why}", accountpage::FRONT_KEY);
+        }
+        match self.bind.tell.as_ref().map_or(Err("no chat door is bound here".to_owned()), |t| t(&front, &text(accountpage::FRONT_KEY), &format!("bones/{}/front", b.id))) {
+            Ok(()) => format!("; paged @{front} ({})", accountpage::FRONT_KEY),
+            Err(err) => format!("; page undelivered to @{front} ({}): {err}", accountpage::FRONT_KEY),
+        }
     }
 }
 
@@ -1498,6 +1713,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
         fold: Arc::clone(&fold),
         duty: Arc::clone(&duty),
         settings: settings.clone(),
+        live: bones.live(),
         bind: bind.clone(),
         continued: BTreeMap::new(),
         walled_told: BTreeSet::new(),
@@ -1508,7 +1724,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
         due_in: None,
         at_start: false,
         doc: "each firing seat-health episode opens seat-health/<seat>/<sensor>@<since> on the seat".to_owned(),
-        body: Box::new(Page { state: Arc::clone(&state), opener: bones.opener(), fresh_s: settings.fresh_s(), wall: bind.wall.clone() }),
+        body: Box::new(Page { state: Arc::clone(&state), opener: bones.opener(), wall: bind.wall.clone() }),
     })?;
     bones.mount(TICK, Mount {
         inputs: Vec::new(),
@@ -1803,6 +2019,37 @@ mod account_question_page_tests {
 mod working_pane_tests {
     use super::*;
 
+    #[test]
+    fn the_sensor_switched_on_after_the_start_looks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = std::env::temp_dir().join(format!("healthtick-live-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        let write = |on: bool| {
+            std::fs::write(root.join("settings.json.new"), json!({"bones.seathealth.look_s": 1, "bones.seathealth.enabled": on}).to_string()).unwrap();
+            std::fs::rename(root.join("settings.json.new"), root.join("settings.json")).unwrap();
+        };
+        write(false);
+        let bones = Bones::start(&root).unwrap();
+        let duty = Arc::new(SeatsDuty::new(&root, &root, None));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let wall: WallFn = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            1000.0
+        });
+        mount(&bones, duty, Bindings { wall: Some(wall), ..Bindings::default() }).unwrap();
+        bones.ask(TICK).unwrap();
+        write(true);
+        for _ in 0..600 {
+            if reads.load(Ordering::SeqCst) > 0 { break; }
+            std::thread::park_timeout(Duration::from_millis(25));
+        }
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(reads.load(Ordering::SeqCst) > 0, "the sensor stayed off after the write");
+    }
+
     const DEVIN_NARROW_SCREEN: &str = "[... 28\n(3\nrunning)\n↓\n";
     /// The same pane's output stream at that minute: its tool lines wrapped to 8-column fragments, no composer row.
     const DEVIN_NARROW_STREAM: &str = concat!(
@@ -1875,7 +2122,8 @@ mod working_pane_tests {
         }
         let subagents = |now: f64| Some(json!({"turn-open": 0, "turn-opened-at": now - 900.0, "call-at": now - 310.0, "turn-ended-at": now - 300.0, "helper-call-at": now - 28.0}));
         assert_eq!(fired(&looks("subagents", DEVIN_NARROW_STREAM, &subagents)), Vec::<String>::new(), "subagent calls after the turn end are a turn running: never paged");
-        let ended = |now: f64| Some(json!({"turn-open": 0, "turn-opened-at": now - 900.0, "call-at": now - 310.0, "turn-ended-at": now - 300.0, "helper-call-at": now - 600.0}));
+        // One turn end, before the looks began: a turn that ends after them wins over the screen.
+        let ended = |_: f64| Some(json!({"turn-open": 0, "turn-opened-at": 300.0, "call-at": 890.0, "turn-ended-at": 900.0, "helper-call-at": 600.0}));
         assert!(fired(&looks("ended", DEVIN_NARROW_STREAM, &ended)).iter().any(|r| r.contains("its pane shows no prompt")), "a turn end with no work after it: the still pane still pages");
         // A spinner whose counter stands still is the same inference from a still pane: working while the hooks are live.
         let spinner = "doing work\n✻ Pondering… (4m 32s · ↓ 114.0k tokens)\n";
@@ -1884,5 +2132,157 @@ mod working_pane_tests {
         let idle = "────────────────────\n❭ Ask Devin to build features, fix bugs, or work on your code\n────────────────────\nSWE-2 Flash High · bypass\n";
         let at_prompt = looks("idle", idle, &|_| None);
         assert!(!at_prompt.is_empty() && fired(&at_prompt).is_empty(), "a pane at its idle composer reads as before: {at_prompt:?}");
+    }
+
+    // danger: refusal: a relaunch advised for a seat that is finishing turns cuts it and its helpers.
+    /// A turn that ended before it, or in an API error, clears nothing; and a pane that stays dead after its last turn
+    /// end is still called, one stretch later.
+    #[test]
+    fn a_turn_that_ended_after_the_look_began_wins_over_any_screen() {
+        const DEAD: &str = "work output\nsome output that stopped\n";
+        let clock = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+        // Whether each look fired, the looks `minutes` before `clock`, over a transcript whose one reply ended at `ended`.
+        let looks = |name: &str, ended: f64, error: bool, minutes: &[f64]| {
+            let root = std::env::temp_dir().join(format!("g5-healthtick-turn-wins-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("seats")).unwrap();
+            std::fs::create_dir_all(root.join("cfg/projects/p")).unwrap();
+            let line = json!({"type": "assistant", "isApiErrorMessage": error, "timestamp": crate::pytext::epoch_ts(ended), "message": {"stop_reason": "end_turn"}});
+            std::fs::write(root.join("cfg/projects/p/made-up-session.jsonl"), format!("{line}\n")).unwrap();
+            let (bones, mut tick) = tick_over(&root, DEAD);
+            let Value::Object(record) = json!({"seat": "devin-seat", "harness": "claude-native", "session": "made-up-session", "config_home": root.join("cfg")}) else { unreachable!() };
+            let out: Vec<bool> = minutes.iter().map(|m| {
+                let event = tick.pane("devin-seat", &record, clock - 60.0 * m, &mut Pass::default()).expect("the pane sensor read");
+                event["firing"] == json!(true)
+            }).collect();
+            bones.stop();
+            let _ = std::fs::remove_dir_all(&root);
+            out
+        };
+        assert_eq!(looks("after", clock - 300.0, false, &[11.0, 0.0]), [false, false], "a turn ended inside the stretch: not broken");
+        assert_eq!(looks("before", clock - 900.0, false, &[11.0, 0.0]), [false, true], "a turn ended before the look began clears nothing");
+        assert_eq!(looks("api-error", clock - 300.0, true, &[11.0, 0.0]), [false, true], "a turn that ended in an API error is no proof");
+        assert_eq!(looks("dies-after", clock - 1500.0, false, &[31.0, 20.0, 9.0, -2.0]), [false, false, false, true], "a pane dead since its last turn end is called, one stretch later");
+    }
+
+    // danger: refusal: a relaunch advised for a seat that is finishing turns cuts it and its helpers.
+    /// The turn end their hooks dated wins over the screen; none dated, one before the look began or an API error
+    /// clears nothing; a box left half drawn is told after its stretch unless a turn ended in between.
+    #[test]
+    fn a_turn_end_the_hooks_dated_wins_over_the_screen_for_every_family() {
+        const NEON: &str = ", 286 tokensr 6s";
+        const DEVIN: &str = "[... 28\n(3\nrunning)\n\u{2193}\n";
+        let bar: &'static str = Box::leak(format!("work output\n{} lead-seat \u{2500}\n", "\u{2500}".repeat(60)).into_boxed_str());
+        // Each look, the second a stretch after the first, over a hook record written between them.
+        let looks = |name: &str, cli: &str, tail: &'static str, hooks: Option<Value>| {
+            let root = std::env::temp_dir().join(format!("g5-healthtick-hook-wins-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("seats")).unwrap();
+            let (bones, mut tick) = tick_over(&root, tail);
+            let Value::Object(record) = json!({"seat": "devin-seat", "harness": "vendor-cli", "cli": cli, "session": "made-up-session", "config_home": root.join("cfg")}) else { unreachable!() };
+            let counters = crate::gather::counters_path(&root, "made-up-session");
+            let out: Vec<bool> = [10_000.0, 10_660.0].iter().map(|now| {
+                if let Some(hooks) = hooks.as_ref().filter(|_| *now > 10_000.0) {
+                    std::fs::create_dir_all(counters.parent().unwrap()).unwrap();
+                    std::fs::write(&counters, hooks.to_string()).unwrap();
+                }
+                tick.pane("devin-seat", &record, *now, &mut Pass::default()).is_some_and(|event| event["firing"] == json!(true))
+            }).collect();
+            bones.stop();
+            let _ = std::fs::remove_dir_all(&root);
+            out
+        };
+        let ended = |at: f64| Some(json!({"turn-calls": 147, "call-at": at - 3.0, "call-edges": 2, "turn-ended-at": at}));
+        let cases = [("neon", "agy", NEON), ("devin", "devin", DEVIN), ("bar", "claude", bar)];
+        let paged: Vec<&str> = cases.iter().filter(|(name, cli, tail)| looks(&format!("{name}-after"), cli, tail, ended(10_300.0)) != [false, false]).map(|case| case.0).collect();
+        assert_eq!(paged, Vec::<&str>::new(), "a turn ended inside the stretch: none is broken");
+        for (name, cli, tail) in cases {
+            assert_eq!(looks(&format!("{name}-none"), cli, tail, None), [false, true], "{name}: an unknown turn end clears nothing");
+            assert_eq!(looks(&format!("{name}-before"), cli, tail, ended(9_000.0)), [false, true], "{name}: a turn ended before the look began");
+            let error = Some(json!({"turn-ended-at": 10_300.0, "turn-ended-error": "server_error"}));
+            assert_eq!(looks(&format!("{name}-error"), cli, tail, error), [false, true], "{name}: an API error is no finished turn");
+        }
+    }
+
+    // danger: stuck: a seat that stands still and is told to nobody loses every row owed to it.
+    /// The seat's own state decides: at rest with a waiter, or in a turn, it is not paged and the reading says so; with
+    /// no waiter, with a turn nobody closed, or under a CLI's page, it is.
+    #[test]
+    fn a_drawn_over_screen_pages_only_a_seat_its_own_state_does_not_clear() {
+        const STREAM: &str = ", 286 tokensr 6s";
+        const FOOTER: &str = "> ,jh,kj lkj lj\n────────────────────────────────────────\n  ● [07:23:01] bash call.sh 'fleet chat wait' running\n────────────────────────────────────────\n                    Gemini Neon · high · 1 task(s) · /tasks\n";
+        const PAGE: &str = "Settings\n  Theme\n  enter to confirm · esc to cancel\n";
+        let clock = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+        let ended = json!({"turn-opened-at": clock - 900.0, "call-at": clock - 800.0, "turn-ended-at": clock - 790.0});
+        let open = json!({"turn-ended-at": clock - 9000.0, "turn-opened-at": clock - 8000.0, "call-at": clock - 7000.0, "helper-call-at": clock - 400.0});
+        // The last pane event after `minutes` on one screen: (firing, reading). `turn`: None, or a turn the seat state calls
+        // Working, with (true) or without (false) a live tool process under the seat's own.
+        let stood_for = |minutes: f64, name: &str, tail: &'static str, hooks: &Value, waits: bool, turn: Option<bool>| {
+            let root = std::env::temp_dir().join(format!("g5-healthtick-drawn-over-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("seats")).unwrap();
+            std::fs::create_dir_all(root.join("proc")).unwrap();
+            std::fs::write(root.join("settings.json"), json!({"seats.hook_recent_s": 3600}).to_string()).unwrap();
+            let (bones, mut tick) = tick_over(&root, tail);
+            tick.bind.proc = Some(root.join("proc"));
+            tick.bind.census = Some(Arc::new(move || {
+                let mut census = crate::census::Census::default();
+                census.by_seat.insert("devin-seat".to_owned(), vec![4242]);
+                if waits { census.waiters.insert("devin-seat".to_owned(), vec![4243]); }
+                census
+            }));
+            let Value::Object(mut record) = json!({"seat": "devin-seat", "harness": "vendor-cli", "cli": "agy", "family": "gemini-agy", "session": "made-up-session", "ts": "2026-12-23T01:10:52Z"}) else { unreachable!() };
+            for (pid, child) in [(4242, "4300"), (4300, "")] {
+                if turn != Some(true) { break; }
+                let dir = root.join(format!("proc/{pid}"));
+                std::fs::create_dir_all(dir.join(format!("task/{pid}"))).unwrap();
+                std::fs::write(dir.join(format!("task/{pid}/children")), child).unwrap();
+                std::fs::write(dir.join("cmdline"), if child.is_empty() { "bash\0-c\0source /x/shell-snapshots/snapshot-bash-1.sh && make\0" } else { "agy\0" }).unwrap();
+            }
+            if turn.is_some() {
+                std::fs::create_dir_all(root.join("driver")).unwrap();
+                std::fs::write(root.join("driver/state.json"), json!({"dispatch": true, "row": "task/1"}).to_string()).unwrap();
+                record.insert("driver_state".into(), json!(root.join("driver")));
+            }
+            crate::record::put_map(&tick.duty.register(), "devin-seat", &mut record).unwrap();
+            let counters = crate::gather::counters_path(&root, "made-up-session");
+            std::fs::create_dir_all(counters.parent().unwrap()).unwrap();
+            std::fs::write(&counters, hooks.to_string()).unwrap();
+            tick.pane("devin-seat", &record, clock - 60.0 * minutes, &mut Pass::default());
+            let last = tick.pane("devin-seat", &record, clock, &mut Pass::default()).expect("the pane sensor read");
+            let state = tick.duty.verdict_with("devin-seat", &tick.bind.census.clone().unwrap()(), &root.join("proc")).map(|(v, _)| format!("{}: {}", v.state, v.reason));
+            bones.stop();
+            let _ = std::fs::remove_dir_all(&root);
+            (last["firing"] == json!(true), format!("{} [seat state {state:?}]", last["reading"].as_str().unwrap_or("")))
+        };
+        let stood = |name: &str, tail: &'static str, hooks: &Value, waits: bool, turn: Option<bool>| stood_for(11.0, name, tail, hooks, waits, turn);
+        const SPINNER: &str = "✻ Pondering… (4m 32s · ↓ 114.0k tokens)\n                    Gemini Neon · high\n";
+        for (name, tail) in [("stream", STREAM), ("footer", FOOTER), ("spinner", SPINNER)] {
+            let (firing, said) = stood(&format!("drawn-turn-{name}"), tail, &open, true, Some(false));
+            assert!(firing && said.contains("[seat state Ok(\"Working"), "{name}, Working with no sign off the screen is called at bones.seathealth.pane_min: {said}");
+            let (firing, said) = stood_for(21.0, &format!("hung-tool-{name}"), tail, &open, true, Some(true));
+            assert!(firing, "{name}, one tool past seats.turn_stall_s is called: {said}");
+        }
+        for (name, tail) in [("stream", STREAM), ("footer", FOOTER)] {
+            let (firing, said) = stood(&format!("rest-{name}"), tail, &ended, true, None);
+            assert!(!firing && said.contains("drawn over, it rests between turns") && said.contains("pid 4243"), "{name}, at rest with its waiter: {said}");
+            let (firing, said) = stood(&format!("turn-{name}"), tail, &open, true, Some(true));
+            assert!(!firing && said.contains("drawn over, its turn is running (a live tool process"), "{name}, in a turn: {said}");
+            let (firing, said) = stood(&format!("deaf-{name}"), tail, &ended, false, None);
+            assert!(firing && said.contains("its pane shows no prompt"), "{name}, no waiter: nothing wakes it, so it is called: {said}");
+            let (firing, said) = stood(&format!("hung-{name}"), tail, &open, true, None);
+            assert!(firing && said.contains("its pane shows no prompt"), "{name}, a turn that opened and went silent is called, waiter or not: {said}");
+        }
+        let (firing, said) = stood("page", PAGE, &ended, true, None);
+        assert!(firing && said.contains("esc to cancel"), "under a CLI's page a row is not taken: {said}");
+        for (name, tail, says) in [
+            ("exit-heading", "Background work is running\nThe following will stop when you\nexit: ↓\n", "blocked at a CLI prompt"),
+            ("exit-row", "The following will stop when you\nexit: ↓\n", "its pane shows no prompt: exit: ↓"),
+        ] {
+            let (firing, said) = stood(name, tail, &ended, true, None);
+            assert!(firing && said.contains(says), "{name}: a seat at its exit dialog is called: {said}");
+        }
+        let (firing, said) = stood("error", "API Error: 400 invalid_request_error\n", &ended, true, None);
+        assert!(firing && said.contains("api error"), "an error screen is seen, not inferred: {said}");
     }
 }

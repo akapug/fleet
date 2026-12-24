@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"strconv"
@@ -83,6 +84,7 @@ type Unreachable struct {
 	// connection dropped. It is Unsent too. A read asks again on a connection of its own (onUsableMaster); a write stays
 	// one call and says nothing was sent.
 	SharedEnd bool
+	master    os.FileInfo // that master's socket as the call found it
 }
 
 func (e *Unreachable) Error() string { return e.Msg }
@@ -264,11 +266,14 @@ const codeDraining = "DRAINING"
 
 var drainRedial = 2 * time.Second
 
+// reconnectDraw is a wait drawn at random from [0, window): a var so a test can take it out of the clock.
+var reconnectDraw = func(window time.Duration) time.Duration { return rand.N(window) }
+
 var restartWait = func(door *Door) time.Duration { return seconds(doorSetting(door, "door_restart_wait_s")) }
 
 // dial is call, and while fabd is stopping or its door is closed, call again: a DRAINING refusal, a closed door (nothing
 // listening there, as between one fabd's exit and the next one's start) and unsent no-answers after DRAINING are dialed
-// again, up to drainRedial apart, until the stopping fabd's wait_s and restartWait have passed from the first (transport.py
+// again, less and less often, until the stopping fabd's wait_s and restartWait have passed from the first (transport.py
 // _redialing, which armed on DRAINING alone). No request went out on any of them, so this holds for every op. When a fabd
 // answers, one line says so (transport.py _answered_after_drain): the refusal's line is otherwise a follower's last, and a
 // follow whose job then ran an hour with no new state read as an hour in this wait.
@@ -303,6 +308,7 @@ func throughDrain[T any](ctx context.Context, door *Door, op string, once func()
 	var zero T
 	var deadline, began time.Time
 	var wait time.Duration
+	redial := drainRedial
 	closed := false // the wait was armed by a closed door, not a DRAINING refusal
 	for {
 		if err := ctx.Err(); err != nil {
@@ -349,9 +355,12 @@ func throughDrain[T any](ctx context.Context, door *Door, op string, once func()
 			return zero, &Unreachable{Msg: fmt.Sprintf("%s; fabd was stopping, and no fabd answered by the end of its drain and %d s more%s",
 				un.Msg, int64(wait/time.Second), neverSent(op)), Unsent: true}
 		}
-		if err := followSleep(ctx, min(drainRedial, deadline.Sub(now))); err != nil {
+		// Drawn at random over a window that doubles up to half the wait: every client of one restart starts here at the same
+		// moment, and a fixed step brought them all back as one.
+		if err := followSleep(ctx, min(reconnectDraw(redial), deadline.Sub(now))); err != nil {
 			return zero, err
 		}
+		redial = min(2*redial, max(drainRedial, wait/2))
 	}
 }
 
@@ -376,7 +385,8 @@ var ResendSafe = map[string]bool{"job.artifacts": true, "source.put": true, "nod
 
 // resending is one call, and for a ResendSafe op that got no answer, the same call again after each of retryDelays. Once
 // one of them went out, the no-answer it ends on is afterSent's.
-func resending(op string, door *Door, once func() (map[string]any, error)) (map[string]any, error) {
+func resending(op string, door *Door, call func() (map[string]any, error)) (map[string]any, error) {
+	once := func() (map[string]any, error) { return admitted(op, door, call) }
 	reply, err := once()
 	if !ResendSafe[op] {
 		return reply, err
@@ -423,8 +433,9 @@ func afterSent(op string, sent, last *Unreachable) *Unreachable {
 // silentMaster is a call's channel on a standing shared master that gave no hello within mux_answer_s: a master whose
 // route is gone. No request frame went out, so the call may dial again on a connection of its own for every op.
 type silentMaster struct {
-	path  string
-	after int64
+	path   string
+	master os.FileInfo // its socket as the call found it
+	after  int64
 }
 
 func (e *silentMaster) Error() string {
@@ -451,10 +462,10 @@ var SafeReads = map[string]bool{
 }
 
 // sharedEnd marks a no-answer on a channel of a standing shared master (standing) that ended before fabd's hello.
-func sharedEnd(standing bool, err error) error {
+func sharedEnd(standing bool, master os.FileInfo, err error) error {
 	var un *Unreachable
 	if standing && errors.As(err, &un) && !un.Closed {
-		un.SharedEnd = true
+		un.SharedEnd, un.master = true, master
 		un.Msg += sharedEndUnsent
 	}
 	return err
@@ -465,10 +476,15 @@ func onUsableMaster[T any](b *Binding, op string, once func(*Binding) (T, error)
 	var silent *silentMaster
 	if !errors.As(err, &silent) {
 		var un *Unreachable
-		if !errors.As(err, &un) || !un.SharedEnd || !SafeReads[op] {
+		if !errors.As(err, &un) || !un.SharedEnd {
 			return reply, err
 		}
-		// The master still carries its other channels: leave it standing and read on a connection of this call's own.
+		// A full master keeps its channels and takes no more calls: the next one makes a fresh master, once. Calls that
+		// failed with this one leave that fresh one standing.
+		retireMaster(controlPath(b.Gateway), un.master)
+		if !SafeReads[op] {
+			return reply, err
+		}
 		errLine("%s; %s is a read, so it asks again on a connection of its own", un.Msg, op)
 		door := *b.Gateway
 		door.NoMux = true
@@ -476,7 +492,7 @@ func onUsableMaster[T any](b *Binding, op string, once func(*Binding) (T, error)
 		fresh.Gateway = &door
 		return once(&fresh)
 	}
-	dropMaster(silent.path)
+	retireMaster(silent.path, silent.master)
 	door := *b.Gateway
 	door.NoMux = true
 	fresh := *b
@@ -520,11 +536,18 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
 	// A channel on a master that already stands answers fabd's hello at once; one that does not within mux_answer_s is
 	// on a master whose route is gone. A call that makes the master (or shares none) waits its own timeout.
 	shared, answerIn := "", time.Duration(0)
+	var master os.FileInfo
 	if b.Gateway != nil {
 		shared = controlPath(b.Gateway)
 		if shared != "" {
-			if _, err := os.Stat(shared); err == nil {
-				answerIn = seconds(doorSetting(b.Gateway, "mux_answer_s"))
+			if st, err := os.Lstat(shared); err == nil {
+				master, answerIn = st, seconds(doorSetting(b.Gateway, "mux_answer_s"))
+			}
+		}
+		if shared == "" || !masterStands(shared) { // this call would start an ssh, and in a systemd scope if it shares
+			if listens, known := ownListener(b.Gateway.Host, b.Gateway.Port); known && !listens {
+				return nil, &Unreachable{Msg: fmt.Sprintf("%s: ssh: connect to host %s port %s: Connection refused", op,
+					b.Gateway.Host, b.Gateway.Port), Unsent: true, Closed: true}
 			}
 		}
 		g, err := newGateway(b.Gateway, shared)
@@ -575,9 +598,9 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
 			return nil, ctx.Err()
 		}
 		if silent(err) {
-			return nil, &silentMaster{path: shared, after: int64(answerIn / time.Second)}
+			return nil, &silentMaster{path: shared, master: master, after: int64(answerIn / time.Second)}
 		}
-		return nil, sharedEnd(answerIn > 0, closedDoor(gw, unsent(callFailure(gw, op, err))))
+		return nil, sharedEnd(answerIn > 0, master, closedDoor(gw, unsent(callFailure(gw, op, err))))
 	}
 	ack, err := readDoc(greet)
 	if err != nil {
@@ -585,9 +608,9 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
 			return nil, ctx.Err()
 		}
 		if silent(err) {
-			return nil, &silentMaster{path: shared, after: int64(answerIn / time.Second)}
+			return nil, &silentMaster{path: shared, master: master, after: int64(answerIn / time.Second)}
 		}
-		return nil, sharedEnd(answerIn > 0, closedDoor(gw, unsent(callFailure(gw, op, err))))
+		return nil, sharedEnd(answerIn > 0, master, closedDoor(gw, unsent(callFailure(gw, op, err))))
 	}
 	if !replyOK(ack) {
 		refused := refusedFrom(ack)
@@ -696,6 +719,23 @@ func streamRaw(conn net.Conn, path string, offset, length int64) error {
 	return err
 }
 
+// admitted makes a call again when fabd refused its connection as full: nothing was admitted, so any op may ask again
+// (client.submit_full_attempts, client.submit_full_backoff_s). A job.submit has its own count in CallRetrying.
+func admitted(op string, door *Door, call func() (map[string]any, error)) (map[string]any, error) {
+	attempts, backoff := doorSetting(door, "submit_full_attempts"), seconds(doorSetting(door, "submit_full_backoff_s"))
+	for tried := int64(0); ; tried++ {
+		reply, err := call()
+		full := connectionsFull(err)
+		if full == nil || tried >= attempts || backoff <= 0 {
+			return reply, err
+		}
+		wait := backoff << tried
+		errLine("fabd refused the connection as full (%s); asking %s again in %.1f s, %d of %d (client.submit_full_attempts)",
+			full.Detail, op, wait.Seconds(), tried+1, attempts)
+		fullSleep(wait)
+	}
+}
+
 // fullSleep is CallRetrying's wait between full refusals; a test swaps it.
 var fullSleep = time.Sleep
 
@@ -708,12 +748,23 @@ var fullSleep = time.Sleep
 func CallRetrying(b *Binding, request proto.Request, sayKey string) (map[string]any, error) {
 	attempts, backoff := doorSetting(b.Gateway, "submit_full_attempts"), doorSetting(b.Gateway, "submit_full_backoff_s")
 	var sent *Unreachable // a dial of an earlier attempt that went out: a full refusal after it does not unsend it
+	wasFull := false
 	for tried := int64(0); ; tried++ {
 		reply, err := callAnsweredSince(b, request, sayKey, &sent)
 		full := connectionsFull(err)
 		if full == nil {
-			return reply, err
+			// A drop after a full refusal is the same busy fabd: one more try of the same request and key, not the end.
+			var un *Unreachable
+			if !wasFull || tried >= attempts || !errors.As(err, &un) || un.Closed || sayKey == "" && !un.Unsent {
+				return reply, err
+			}
+			delay := seconds(backoff) << tried
+			errLine("%s; fabd refused the connection as full before that, so the same request is asked again in %g s, %d of %d (client.submit_full_attempts)",
+				un.Msg, delay.Seconds(), tried+1, attempts)
+			fullSleep(delay)
+			continue
 		}
+		wasFull = true
 		if tried >= attempts {
 			if sent == nil {
 				return reply, err

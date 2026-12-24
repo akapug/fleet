@@ -14,8 +14,9 @@ use serde_json::{json, Map, Value};
 
 use super::{catalog_default, is_py_space, LiveFactContext, LiveReader};
 use crate::settle::owner_provenance::Ledgers;
+use fleetd_chat::askedbefore::Whose;
 
-pub(crate) static READERS: &[(&str, LiveReader)] = &[("ownerwords.find", read_find), ("ownerwords.nearest", read_nearest)];
+pub(crate) static READERS: &[(&str, LiveReader)] = &[("ownerwords.find", read_find), ("ownerwords.nearest", read_nearest), ("ownerwords.asked", read_asked), ("ownerwords.names", read_names)];
 
 const K_CONTEXT: &str = "quote_check.context_chars";
 const K_MISS_MB: &str = "quote_check.miss_scan_mb";
@@ -25,46 +26,25 @@ const HELD_MAX: usize = 16;
 const HUMAN: &[u8] = b"\"turnOrigin\":\"human\"";
 const QUEUED: &[u8] = b"\"queued_command\"";
 
-const STOP: &[&str] = &[
-    "the", "and", "for", "that", "this", "with", "you", "your", "are", "was", "were", "but", "not", "have", "has", "had",
-    "his", "her", "him", "she", "they", "them", "their", "there", "then", "than", "what", "when", "where", "which", "who",
-    "why", "how", "all", "any", "can", "could", "would", "should", "will", "shall", "just", "about", "into", "from",
-    "over", "under", "also", "its", "it's", "i'm", "im", "dont", "don't", "doesnt", "doesn't", "did", "does", "been",
-    "being", "our", "ours", "out", "off", "too", "very", "more", "most", "some", "such", "only", "own", "same", "other",
-    "each", "few", "both", "here", "now", "get", "got", "let", "lets", "make", "made", "like", "well", "yes", "yeah",
-    "okay", "ok",
-];
-
-pub(crate) fn fold_char(c: char) -> char {
-    match c {
-        '\u{2018}' | '\u{2019}' => '\'',
-        '\u{201c}' | '\u{201d}' => '"',
-        '\u{2014}' | '\u{2013}' => '-',
-        _ => c,
-    }
+/// `ownerwords.asked`: the note for an act that hands the owner a question, from the one lookup `fleet asks add` makes too
+/// (fleetd_chat::askedbefore), or null. It never fails: a lookup that is late or cannot read says so in the note, and the act goes.
+fn read_asked(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let word = |n: usize| args.get(n).and_then(Value::as_str).unwrap_or("");
+    let asker = fleetd_chat::askedbefore::Asker {
+        global: ctx.global_dir.clone(),
+        seats: ctx.front_state_root().to_path_buf(),
+        seat: super::seat::resolved_seat(ctx),
+    };
+    let most = ctx.deadline.map(|end| {
+        let left = end.saturating_duration_since(std::time::Instant::now()).as_secs_f64() * 1000.0;
+        fleetd_infra::time::safe_duration_secs((left - super::state_claim::call_deadline_headroom_ms(left, &ctx.settings)).max(0.0) / 1000.0)
+    });
+    Ok(fleetd_chat::askedbefore::note(&asker, word(0), word(1), most).map_or(Value::Null, |(key, text)| json!({"key": key, "text": text})))
 }
 
-pub(crate) fn fold(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for word in text.split(is_py_space).filter(|w| !w.is_empty()) {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.extend(word.chars().map(fold_char));
-    }
-    out
-}
-
-fn lower_in_place(flat: &str) -> String {
-    flat.chars()
-        .map(|c| {
-            let mut low = c.to_lowercase();
-            match (low.next(), low.next()) {
-                (Some(one), None) => one,
-                _ => c,
-            }
-        })
-        .collect()
+/// `ownerwords.names`: the names he goes by, so the rule knows a quote given to him by name.
+fn read_names(ctx: &LiveFactContext, _args: &Value) -> Result<Value, String> {
+    Ok(json!(setting_words(ctx, "chat.owner_names").iter().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect::<Vec<_>>()))
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -106,22 +86,8 @@ fn words(text: &str) -> BTreeSet<String> {
     content_words(&fold(text).to_lowercase())
 }
 
-pub(crate) use fleetd_infra::ownerwords::withdrawn_path;
-
-fn excerpt(flat: &str, at: usize, width: usize) -> String {
-    let chars: Vec<char> = flat.chars().collect();
-    let end = chars.len().min(at.saturating_sub(width / 2).saturating_add(width));
-    let start = end.saturating_sub(width);
-    let mut out = String::new();
-    if start > 0 {
-        out.push('\u{2026}');
-    }
-    out.extend(&chars[start..end]);
-    if end < chars.len() {
-        out.push('\u{2026}');
-    }
-    out
-}
+pub(crate) use fleetd_infra::ownerwords::{fold, fold_char, withdrawn_path};
+use fleetd_infra::ownerwords::{STOP, excerpt, lower_in_place, strip_pasted, Span, WordIndex};
 
 fn cite(id: &str) -> String {
     let short: String = id.chars().take(8).collect();
@@ -135,16 +101,6 @@ fn cite(id: &str) -> String {
 fn when(at: &str) -> String {
     let at = if at.is_empty() { "date unknown" } else { at };
     at.chars().take(16).map(|c| if c == 'T' { ' ' } else { c }).collect()
-}
-
-fn os_error_name(e: &std::io::Error) -> &'static str {
-    match e.kind() {
-        ErrorKind::NotFound => "FileNotFoundError",
-        ErrorKind::PermissionDenied => "PermissionError",
-        ErrorKind::IsADirectory => "IsADirectoryError",
-        ErrorKind::NotADirectory => "NotADirectoryError",
-        _ => "OSError",
-    }
 }
 
 fn lines(data: &[u8], end: usize) -> impl Iterator<Item = (usize, &[u8])> {
@@ -173,67 +129,50 @@ struct Row {
     at: String,
     seat: Option<String>,
     session: Option<String>,
+    /// Who typed it, as the record names them, and his own words in it: pasted and quoted text left out.
+    speakers: Vec<String>,
+    own: Option<String>,
+    /// The whole prompt folded: what names it (`twin_key`), never what a lookup reads as his.
     flat: String,
+    /// `body()` lowered: what he pasted is another's text, so no quote is found in it.
     low: String,
     /// Folded text with `<pasted_content ...>...</pasted_content>` removed when present; `None` matches `flat`.
     body_no_paste: Option<String>,
+    /// The content words of `own`, which the nearest record is looked for by.
     seen: BTreeSet<String>,
+    /// A DM he typed in the console (fleetd_infra::ownerwords::private): the seat that has it may quote it, no other is shown it.
+    private: bool,
+    /// A trusted source gives the words to a person (`fleetd_infra::ownerwords::attributed`); without one they are no order.
+    proven: bool,
 }
 
 impl Row {
+    /// `width` characters of his words around `at`, or that they are private.
+    fn shown(&self, at: usize, width: usize) -> String {
+        if self.private { "(a private message, not shown)".to_string() } else { excerpt(self.body(), at, width) }
+    }
+
     fn body(&self) -> &str {
         self.body_no_paste.as_deref().unwrap_or(&self.flat)
     }
 }
 
-fn strip_pasted(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find("<pasted_content") {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + "<pasted_content".len()..];
-        let boundary = after
-            .as_bytes()
-            .first()
-            .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_');
-        if !boundary {
-            out.push_str("<pasted_content");
-            rest = after;
-            continue;
-        }
-        let Some(gt) = after.find('>') else {
-            out.push_str("<pasted_content");
-            rest = after;
-            continue;
-        };
-        let inside = &after[gt + 1..];
-        out.push(' ');
-        let mut scan = inside;
-        let mut closed = None;
-        while let Some(cpos) = scan.find("</pasted_content") {
-            let cafter = &scan[cpos + "</pasted_content".len()..];
-            let cboundary = cafter
-                .as_bytes()
-                .first()
-                .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_');
-            if cboundary {
-                if let Some(cgt) = cafter.find('>') {
-                    closed = Some(&cafter[cgt + 1..]);
-                    break;
-                }
-            }
-            scan = cafter;
-        }
-        match closed {
-            Some(rem) => rest = rem,
-            None => {
-                rest = "";
-                break;
-            }
-        }
+/// The ids a withdrawal stands on now, beside `record` (crate::secondtime reads none of them back to a model).
+pub(crate) fn withdrawn_ids(record: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let mut gone = Withdrawals::new(withdrawn_path(record));
+    gone.refresh();
+    gone.ids.iter().cloned().collect()
+}
+
+/// [`withdrawn_ids`] of a sidecar that read whole, else why it did not: a caller that hands the owner's words to a model
+/// must not take "none withdrawn" from a file it could not read.
+pub(crate) fn withdrawn_ids_read(record: &std::path::Path) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut gone = Withdrawals::new(withdrawn_path(record));
+    gone.refresh();
+    match gone.why {
+        Some(why) => Err(why),
+        None => Ok(gone.ids.into_iter().collect()),
     }
-    out.push_str(rest);
-    out
 }
 
 struct Withdrawals {
@@ -268,14 +207,14 @@ impl Withdrawals {
                 return;
             }
             Err(e) => {
-                self.why = Some(format!("the withdrawal record did not read ({})", os_error_name(&e)));
+                self.why = Some(format!("the withdrawal record did not read ({})", fleetd_infra::unit_census::io_class(&e)));
                 return;
             }
         };
         let meta = match file.metadata() {
             Ok(m) => m,
             Err(e) => {
-                self.why = Some(format!("the withdrawal record did not read ({})", os_error_name(&e)));
+                self.why = Some(format!("the withdrawal record did not read ({})", fleetd_infra::unit_census::io_class(&e)));
                 return;
             }
         };
@@ -287,7 +226,7 @@ impl Withdrawals {
             let data = match read_at(&mut file, self.offset, meta.len() - self.offset) {
                 Ok(d) => d,
                 Err(e) => {
-                    self.why = Some(format!("the withdrawal record did not read ({})", os_error_name(&e)));
+                    self.why = Some(format!("the withdrawal record did not read ({})", fleetd_infra::unit_census::io_class(&e)));
                     return;
                 }
             };
@@ -325,6 +264,8 @@ struct Index {
     every: Vec<Row>,
     /// `every` less the withdrawn rows, by position: the rows a lookup reads.
     rows: Vec<usize>,
+    /// Which of `every` hold a word, by position.
+    held: WordIndex,
     ids: HashSet<String>,
     df: HashMap<String, usize>,
     why: Option<String>,
@@ -344,6 +285,7 @@ impl Index {
             head: Vec::new(),
             every: Vec::new(),
             rows: Vec::new(),
+            held: WordIndex::default(),
             ids: HashSet::new(),
             df: HashMap::new(),
             why: None,
@@ -392,7 +334,7 @@ impl Index {
                 return;
             }
             Err(e) => {
-                self.why = Some(format!("the record did not read ({})", os_error_name(&e)));
+                self.why = Some(format!("the record did not read ({})", fleetd_infra::unit_census::io_class(&e)));
                 return;
             }
         };
@@ -403,7 +345,7 @@ impl Index {
                 return;
             }
             Err(e) => {
-                self.why = Some(format!("the record did not read ({})", os_error_name(&e)));
+                self.why = Some(format!("the record did not read ({})", fleetd_infra::unit_census::io_class(&e)));
                 return;
             }
         };
@@ -425,7 +367,7 @@ impl Index {
                     self.ino = Some(key);
                 }
                 Err(e) => {
-                    self.why = Some(format!("the record did not read ({})", os_error_name(&e)));
+                    self.why = Some(format!("the record did not read ({})", fleetd_infra::unit_census::io_class(&e)));
                     return;
                 }
             }
@@ -433,7 +375,7 @@ impl Index {
         let data = match read_at(&mut file, self.offset, meta.len() - self.offset) {
             Ok(d) => d,
             Err(e) => {
-                self.why = Some(format!("the record did not read ({})", os_error_name(&e)));
+                self.why = Some(format!("the record did not read ({})", fleetd_infra::unit_census::io_class(&e)));
                 return;
             }
         };
@@ -466,20 +408,27 @@ impl Index {
         if !self.ids.insert(id.to_string()) {
             return true;
         }
+        let given = fleetd_infra::ownerwords::attributed(row);
+        let proven = given.is_ok();
+        // Only what he typed of it is read as his; a prompt that is not his is held whole, and named for what it is.
+        let text = given.as_deref().unwrap_or(text);
         let flat = fold(text);
-        let low = lower_in_place(&flat);
-        let seen = if flat.contains(['\u{0130}', '\u{03a3}']) { words(&flat) } else { content_words(&low) };
+        let body_no_paste = text.contains("<pasted_content").then(|| fold(&strip_pasted(text)));
+        let body = body_no_paste.as_deref().unwrap_or(&flat);
+        let low = lower_in_place(body);
+        let own = fleetd_chat::askedbefore::his_own(text);
+        let seen = words(own.as_deref().unwrap_or(""));
         let at = row.get("at").and_then(Value::as_str).unwrap_or("").to_string();
         let seat = row.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
         let session = row.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-        let body_no_paste = text.contains("<pasted_content").then(|| fold(&strip_pasted(text)));
+        self.held.add(self.every.len() as u32, &low);
         if !self.gone.ids.contains(id) {
             self.rows.push(self.every.len());
             for w in &seen {
                 *self.df.entry(w.clone()).or_default() += 1;
             }
         }
-        self.every.push(Row { id: id.to_string(), at, seat, session, flat, low, body_no_paste, seen });
+        self.every.push(Row { id: id.to_string(), at, seat, session, speakers: fleetd_chat::askedbefore::speakers(row), own, flat, low, body_no_paste, seen, private: fleetd_infra::ownerwords::private(row), proven });
         true
     }
 
@@ -492,7 +441,7 @@ impl Index {
     ) {
         self.refresh();
         let Some(path) = transcript.filter(|t| !t.is_empty()).map(PathBuf::from) else { return };
-        let unreadable = |e: &std::io::Error| Some(format!("active transcript unreadable ({})", os_error_name(e)));
+        let unreadable = |e: &std::io::Error| Some(format!("active transcript unreadable ({})", fleetd_infra::unit_census::io_class(e)));
 
         struct WarmTailHit {
             tail: crate::transcript_tail::TailRead,
@@ -630,24 +579,24 @@ impl Index {
     }
 
     fn find(&self, span: &str) -> Option<(&Row, usize)> {
-        let low = fold(span).to_lowercase();
-        let pieces: Vec<&str> = low.split("...").flat_map(|p| p.split('\u{2026}')).map(|p| p.trim_matches(is_py_space)).filter(|p| !p.is_empty()).collect();
-        if pieces.is_empty() {
-            return None;
-        }
-        'rows: for row in self.rows.iter().rev().map(|n| &self.every[*n]) {
-            let (mut at, mut first) = (0usize, None);
-            for piece in &pieces {
-                let Some(hit) = row.low[at..].find(piece).map(|p| at + p) else { continue 'rows };
-                first.get_or_insert(hit);
-                at = hit + piece.len();
-            }
-            return Some((row, row.low[..first.unwrap_or(0)].chars().count()));
-        }
-        None
+        self.find_where(span, &|_| true)
     }
 
-    fn nearest(&self, text: &str, ignore: &HashSet<String>) -> Option<(&Row, Vec<String>)> {
+    /// [`Self::find`] among the rows `keep` admits.
+    fn find_where(&self, span: &str, keep: &dyn Fn(&Row) -> bool) -> Option<(&Row, usize)> {
+        let span = Span::of(span);
+        let at = |n: usize| {
+            let row = &self.every[n];
+            let at = span.within(&row.low).filter(|_| !self.gone.ids.contains(&row.id) && keep(row))?;
+            Some((row, row.low[..at].chars().count()))
+        };
+        match self.held.may_hold(&span) {
+            Some(held) => held.iter().rev().find_map(|n| at(*n as usize)),
+            None => self.rows.iter().rev().find_map(|n| at(*n)),
+        }
+    }
+
+    fn nearest(&self, text: &str, ignore: &HashSet<String>, whose: &Whose) -> Option<(&Row, Vec<String>)> {
         let want: BTreeSet<String> = words(text).into_iter().filter(|w| !ignore.contains(w)).collect();
         if want.is_empty() || self.rows.is_empty() {
             return None;
@@ -663,12 +612,14 @@ impl Index {
             .map(|p| (format!("{} {}", p[0], p[1]), idf[p[0]] + idf[p[1]]))
             .collect();
         let (mut best, mut score) = (None, 0.0f64);
-        for row in self.rows.iter().map(|n| &self.every[*n]) {
+        for row in self.rows.iter().map(|n| &self.every[*n]).filter(|r| !r.private) {
             let mut got: f64 = want.iter().filter(|w| row.seen.contains(*w)).map(|w| idf[w.as_str()]).sum();
             if got > 0.0 {
-                got += pairs.iter().filter(|(pair, _)| row.low.contains(pair.as_str())).map(|(_, s)| s).sum::<f64>();
+                let low = own_low(row);
+                got += pairs.iter().filter(|(pair, _)| low.contains(pair.as_str())).map(|(_, s)| s).sum::<f64>();
             }
-            if got >= score && got > 0.0 {
+            // The proof is asked of a row that would be shown, never of the whole record.
+            if got >= score && got > 0.0 && whose.doubt(&row.speakers, row.own.as_deref()).is_none() {
                 (best, score) = (Some(row), got); // rows run oldest first, so a tie goes to the newer record
             }
         }
@@ -679,9 +630,14 @@ impl Index {
     }
 }
 
-fleetd_infra::heap_size!(Row; id, at, seat, session, flat, low, body_no_paste, seen);
+fleetd_infra::heap_size!(Row; id, at, seat, session, speakers, own, flat, low, body_no_paste, seen);
 fleetd_infra::heap_size!(Withdrawals; path, ids, why);
-fleetd_infra::heap_size!(Index; path, head, every, rows, ids, df, why, active, gone);
+fleetd_infra::heap_size!(Index; path, head, every, rows, held, ids, df, why, active, gone);
+
+/// His own words in a row, lowered one character for one.
+fn own_low(row: &Row) -> String {
+    lower_in_place(row.own.as_deref().unwrap_or(""))
+}
 
 static INDEX_HELD: OnceLock<Mutex<HashMap<PathBuf, Index>>> = OnceLock::new();
 
@@ -728,12 +684,26 @@ fn read_find(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let transcript = args.get(1).and_then(Value::as_str);
     let width = setting_int(ctx, K_CONTEXT, 300).max(0) as usize;
     let reader = Ledgers::new(&ctx.global_dir, &ctx.settings);
+    let whose = Whose::of(&ctx.global_dir);
+    // The words stand in his own prompt before another's, however new that one is.
+    let look = |idx: &Index| -> Option<Value> {
+        let his = |row: &Row| whose.doubt(&row.speakers, row.own.as_deref()).is_none();
+        // A row that holds the span but is not proven his is ANSWERED as what it is, never read past for another row: the
+        // question is whether these words are presented as his, and a row of another's standing in the record is the
+        // answer to it. Only a row no one holds is a miss, and a miss is `{hit: null, why: null}`, never the reading of a
+        // row that could not be read.
+        let (row, at) = idx.find_where(span, &his).or_else(|| idx.find(span))?;
+        let doubt = whose.doubt(&row.speakers, row.own.as_deref());
+        let excerpt = if doubt.is_none() { row.shown(at, width) } else { String::new() };
+        Some(json!({"id": row.id, "at": row.at, "excerpt": excerpt, "cite": cite(&row.id), "doubt": doubt,
+                    "his": his(row), "unnamed": row.speakers.is_empty()}))
+    };
     Ok(with_index(record_path(ctx), |idx| {
         idx.refresh();
-        let mut hit = if idx.rows.is_empty() { None } else { idx.find(span) };
+        let mut hit = if idx.rows.is_empty() { None } else { look(idx) };
         if hit.is_none() || idx.why.is_some() {
             idx.refresh_miss(transcript, miss_cap(ctx), &ctx.settings, &reader);
-            hit = idx.find(span);
+            hit = look(idx);
         }
         // The record's `why` blocks a hit only when the record exists but cannot be trusted (corrupt, unreadable).
         // An absent record ("no record yet") leaves the transcript as the fresher source: the harness re-stamps a
@@ -744,10 +714,7 @@ fn read_find(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
         let absent_record = idx.why.as_ref().is_some_and(|w| w.starts_with("no record yet at "));
         match (&idx.why, hit) {
             (Some(why), Some(_)) if !absent_record => json!({"hit": null, "why": why}),
-            (Some(_), Some((row, at))) | (None, Some((row, at))) => json!({
-                "hit": {"id": row.id, "at": row.at, "excerpt": excerpt(&row.flat, at, width), "cite": cite(&row.id)},
-                "why": null,
-            }),
+            (_, Some(hit)) => json!({"hit": hit, "why": null}),
             (Some(why), None) => json!({"hit": null, "why": why}),
             (None, None) => json!({"hit": null, "why": null}),
         }
@@ -772,6 +739,7 @@ fn read_nearest(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let transcript = ctx.payload.get("transcript_path").and_then(Value::as_str);
     let reader = Ledgers::new(&ctx.global_dir, &ctx.settings);
     let ignore = ignore_words(ctx);
+    let whose = Whose::of(&ctx.global_dir);
     Ok(with_index(record_path(ctx), |idx| {
         idx.refresh_miss(transcript, miss_cap(ctx), &ctx.settings, &reader);
         if let Some(why) = &idx.why {
@@ -780,17 +748,18 @@ fn read_nearest(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
         let clause = if idx.rows.is_empty() {
             " His record is empty here (no rows): nothing to compare.".to_string()
         } else {
-            match idx.nearest(sentence, &ignore) {
+            match idx.nearest(sentence, &ignore, &whose) {
                 None => " No record of his shares a rare word with it.".to_string(),
                 Some((row, shared)) => {
-                    let at = shared.iter().find_map(|w| row.low.find(w.as_str())).map_or(0, |b| row.low[..b].chars().count());
+                    let low = own_low(row);
+                    let at = shared.iter().find_map(|w| low.find(w.as_str())).map_or(0, |b| low[..b].chars().count());
                     let short: String = row.id.chars().take(8).collect();
                     let names: Vec<&str> = shared.iter().take(4).map(String::as_str).collect();
                     format!(
                         " Nearest record of his (shares {}): record {short} ({}): \"{}\"",
                         names.join(", "),
                         when(&row.at),
-                        excerpt(&row.flat, at, width)
+                        excerpt(row.own.as_deref().unwrap_or(""), at, width)
                     )
                 }
             }
@@ -820,6 +789,7 @@ struct RelayRec {
     recipient: String,
     by: String,
     at: String,
+    row_id: String,
 }
 
 struct DirectivesActs {
@@ -833,6 +803,12 @@ struct DirectivesActs {
 }
 
 impl DirectivesActs {
+    /// He wrote it to this seat: the row names it, its session is bound to it, or nobody's session is this one.
+    fn typed_here(&self, row: &Row, seat: Option<&str>, session: Option<&str>) -> bool {
+        let owner = row.seat.as_deref().or_else(|| row.session.as_deref().and_then(|s| self.sessions.get(s).map(String::as_str)));
+        (seat.is_some() && owner == seat) || (owner.is_none() && session.is_some() && row.session.as_deref() == session)
+    }
+
     fn new(path: PathBuf) -> Self {
         Self {
             path,
@@ -902,7 +878,7 @@ impl DirectivesActs {
                     }
                 }
                 "relay" => {
-                    if let (Some(id), Some(source_id), Some(recipient), Some(by), Some(_row_id)) = (
+                    if let (Some(id), Some(source_id), Some(recipient), Some(by), Some(row_id)) = (
                         line.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()),
                         line.get("source_id").and_then(Value::as_str).filter(|s| !s.is_empty()),
                         line.get("recipient").and_then(Value::as_str).filter(|s| !s.is_empty()),
@@ -915,6 +891,7 @@ impl DirectivesActs {
                             recipient: recipient.to_string(),
                             by: by.to_string(),
                             at,
+                            row_id: row_id.to_string(),
                         });
                     }
                 }
@@ -925,7 +902,7 @@ impl DirectivesActs {
     }
 }
 
-fleetd_infra::heap_size!(RelayRec; source_id, recipient, by, at);
+fleetd_infra::heap_size!(RelayRec; source_id, recipient, by, at, row_id);
 fleetd_infra::heap_size!(DirectivesActs; path, sessions, slugs, closed, relays);
 
 static ACTS_HELD: OnceLock<Mutex<HashMap<PathBuf, DirectivesActs>>> = OnceLock::new();
@@ -961,8 +938,15 @@ struct OpenDirective {
     at: f64,
     words: String,
     slug: String,
-    relayed_by: Option<String>,
-    source_id: Option<String>,
+    relay: Option<Relay>,
+}
+
+/// Who relayed an owner's words to this seat, from which of his records, on which chat row.
+struct Relay {
+    by: String,
+    source_id: String,
+    row_id: String,
+    at: String,
 }
 
 fn setting_bool(ctx: &LiveFactContext, key: &str, default: bool) -> bool {
@@ -1101,6 +1085,25 @@ fn take_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// The newest words he wrote to this seat, no older than a directive stays open: their id as a line prints it, when, and what.
+pub(crate) fn newest_here(ctx: &LiveFactContext, seat: &str) -> Option<(String, f64, String)> {
+    let horizon = s_int(&ctx.settings, K_DIR_AGE, 24).max(1) as f64 * 3600.0;
+    let record = record_path(ctx);
+    let sidecar = acts_path(&record);
+    with_index(record, |idx| {
+        idx.refresh();
+        with_acts(sidecar, |acts| {
+            acts.refresh();
+            idx.rows.iter().map(|&pos| &idx.every[pos])
+                .filter(|row| row.proven && !row.body().trim().is_empty() && acts.typed_here(row, Some(seat), ctx.session_id()))
+                .filter_map(|row| Some((row, UtcTimestamp::parse_iso_utc(&row.at)?.as_unix_f64())))
+                .filter(|(_, at)| (-300.0..=horizon).contains(&(ctx.now_epoch - at)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(row, at)| (take_chars(&row.id, SHOWN_ID), at, row.body().to_string()))
+        })
+    })
+}
+
 fn open_directives(
     settings: &BTreeMap<String, Value>,
     rec_path: PathBuf,
@@ -1145,13 +1148,7 @@ fn open_directives(
                 if now - at > horizon || at - now > 300.0 {
                     continue;
                 }
-                let owner = row
-                    .seat
-                    .as_deref()
-                    .or_else(|| row.session.as_deref().and_then(|s| acts.sessions.get(s).map(String::as_str)));
-                let mine = (seat.is_some() && owner == seat)
-                    || (owner.is_none() && session.is_some() && row.session.as_deref() == session);
-                if !mine || acts.closed.contains(&row.id) {
+                if !row.proven || !acts.typed_here(row, seat, session) || acts.closed.contains(&row.id) {
                     continue;
                 }
                 if let Some(key) = twin(row) {
@@ -1171,8 +1168,7 @@ fn open_directives(
                         at,
                         words: words.to_string(),
                         slug,
-                        relayed_by: None,
-                        source_id: None,
+                        relay: None,
                     });
                 }
             }
@@ -1189,7 +1185,7 @@ fn open_directives(
                         continue;
                     }
                     let words = src.body();
-                    if words.is_empty() {
+                    if words.is_empty() || !src.proven {
                         continue;
                     }
                     let slug = acts
@@ -1202,8 +1198,12 @@ fn open_directives(
                         at,
                         words: words.to_string(),
                         slug,
-                        relayed_by: Some(rec.by.clone()),
-                        source_id: Some(rec.source_id.clone()),
+                        relay: Some(Relay {
+                            by: rec.by.clone(),
+                            source_id: rec.source_id.clone(),
+                            row_id: rec.row_id.clone(),
+                            at: rec.at.clone(),
+                        }),
                     });
                 }
             }
@@ -1220,6 +1220,53 @@ pub(crate) fn directives_prompt_lines(ctx: &LiveFactContext, seat: Option<&str>)
         return json!({ "text": "", "ids": [] });
     }
     directives_text(&ctx.settings, record_path(ctx), ctx.now_epoch, seat, ctx.session_id())
+}
+
+/// The ids of every directive of his that is still open, whichever seat holds it and however old: an ask by the directives'
+/// own pattern that no act closed (crate::secondtime asks whether a repeat is one of them), in a row a trusted source gives
+/// to him (`fleetd_infra::ownerwords::attributed`), as the readers beside it ask.
+pub(crate) fn open_directive_ids(settings: &BTreeMap<String, Value>, record: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let min_chars = s_int(settings, K_DIR_MIN, 60).max(0) as usize;
+    let pattern = s_get(settings, K_DIR_ASK).or_else(|| crate::facts::catalog_default(K_DIR_ASK)).and_then(Value::as_str).unwrap_or("");
+    let Ok(re) = py_regex(pattern) else { return Default::default() };
+    with_index(record.to_path_buf(), |idx| {
+        idx.refresh();
+        with_acts(acts_path(record), |acts| {
+            acts.refresh();
+            idx.rows.iter().map(|&pos| &idx.every[pos]).filter(|row| row.proven && !acts.closed.contains(&row.id) && asks(row.body(), min_chars, &re))
+                .map(|row| row.id.clone()).collect()
+        })
+    })
+}
+
+/// Relayed owner directives one compaction carries.
+const CARRY_RELAYS_MAX: u64 = 64;
+
+/// The open directives others relayed to `recipient`, as the compaction carry keeps them: a reminder with its source, never
+/// the owner's own word to this seat. The record is the one `fleet chat post --relay-owner` writes (fleetd-chat ownerrelay).
+pub(crate) fn relayed_directives(
+    global_dir: &std::path::Path,
+    settings: &BTreeMap<String, Value>,
+    now: f64,
+    recipient: &str,
+) -> Vec<Value> {
+    if !s_get(settings, K_DIR_ENABLED).and_then(Value::as_bool).unwrap_or(true) {
+        return Vec::new();
+    }
+    let rec = fleetd_infra::ownerwords::record_path(global_dir, settings.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str), None);
+    let mut settings = settings.clone();
+    settings.insert(K_DIR_SHOWN.into(), Value::from(CARRY_RELAYS_MAX));
+    let (open, _) = open_directives(&settings, rec, now, Some(recipient), None);
+    open.into_iter()
+        .filter_map(|d| {
+            let relay = d.relay?;
+            Some(json!({
+                "kind": "relayed_reminder", "reminder_id": d.id, "relay_row_id": relay.row_id, "source_owner_id": relay.source_id,
+                "source_text": d.words, "authenticated_sender": relay.by, "recipient": recipient, "relayed_at": relay.at,
+                "direct_owner_authority": false, "closes_source": false,
+            }))
+        })
+        .collect()
 }
 
 /// The seat's open directives, newest first, at most `max`, each whole (slug, id, epoch, words): the aftlog's open asks
@@ -1271,13 +1318,13 @@ fn directives_text(
         let hit = find_phrase(&d.words, &broad, false);
         let ex = directive_quote(&d.words, quote_chars, hit);
         let age = crate::settle::ownerask::oa_age(now - d.at);
-        let line = match &d.relayed_by {
-            Some(by) => format!(
+        let line = match &d.relay {
+            Some(relay) => format!(
                 "- [{}] {} [RELAYED by {} from {}], {} ago: \"{}\" closed by: nothing yet",
                 d.slug,
                 take_chars(&d.id, 10),
-                by,
-                take_chars(d.source_id.as_deref().unwrap_or(""), 8),
+                relay.by,
+                take_chars(&relay.source_id, 8),
                 age,
                 ex
             ),
@@ -1301,6 +1348,26 @@ fn directives_text(
         return json!({ "text": "", "ids": [], "bind": bind_needed });
     }
     json!({ "text": lines.join("\n"), "ids": ids, "bind": bind_needed })
+}
+
+/// The open directives' lines inside a prompt note (`directives_text` wrote them) and what they say, without the age: a
+/// directive that only grew older is the same directive (crate::chains holds an unchanged list back on a notice).
+pub(crate) fn directives_in(note: &str) -> Option<(std::ops::Range<usize>, String)> {
+    let head = format!("{DIR_TAG} Open directives, ");
+    let start = if note.starts_with(&head) { 0 } else { note.find(&format!("\n{head}"))? + 1 };
+    let (mut end, mut said) = (start, String::new());
+    for (n, line) in note[start..].split_inclusive('\n').enumerate() {
+        if n > 0 && !line.starts_with("- [") {
+            break;
+        }
+        end += line.len();
+        let line = line.trim_end();
+        match line.split_once(" ago: \"").and_then(|(lead, words)| Some((lead.rsplit_once(", ")?.0, words))) {
+            Some((who, words)) if n > 0 => said.push_str(&format!("{who}\0{words}\n")),
+            _ => said.push_str(line),
+        }
+    }
+    Some((start..end, said))
 }
 
 fn collect_strings(v: &Value, depth: usize, out: &mut Vec<String>) {
@@ -1433,6 +1500,53 @@ mod hardening_tests {
     use super::*;
 
     #[test]
+    fn a_private_message_is_found_by_its_quote_and_none_of_its_words_are_shown() {
+        let mut idx = Index::new(PathBuf::from("/nonexistent/owner-words.jsonl"));
+        let row = |id: &str, room: &str, text: &str| json!({"id": id, "at": "2026-12-22T00:00:00Z", "speaker": "default", "speaker_by": "console",
+            "place": {"room": room, "record": id}, "text": text}).as_object().unwrap().clone();
+        let whose = Whose::of(std::path::Path::new("/nonexistent"));
+        // Other prompts, so that a shared word weighs something.
+        for (id, text) in [("cccccccc", "water the tomatoes"), ("dddddddd", "shade them at noon"), ("eeeeeeee", "paint the shed")] {
+            assert!(idx.add(&row(id, "general", text)));
+        }
+        assert!(idx.add(&row("aaaaaaaa", "dm-seat-a", "never tell: the quetzal ledger stays closed")));
+        let (hit, at) = idx.find("quetzal ledger stays closed").expect("the seat that has the message may quote it");
+        let told = hit.shown(at, 300);
+        assert!(told.contains("private message") && !told.contains("never") && !told.contains("quetzal"), "{told}");
+        assert!(idx.nearest("which quetzal ledger", &HashSet::new(), &whose).is_none(), "another seat was shown a private message");
+        assert!(idx.add(&row("bbbbbbbb", "general", "open the quetzal ledger")));
+        assert_eq!(idx.nearest("which quetzal ledger", &HashSet::new(), &whose).unwrap().0.shown(0, 300), "open the quetzal ledger");
+    }
+
+    #[test]
+    fn a_quote_is_looked_up_at_the_same_cost_however_long_the_record_is() {
+        let held = |rows: usize| {
+            let mut idx = Index::new(PathBuf::from("/nonexistent/owner-words.jsonl"));
+            for n in 0..rows {
+                let row = json!({"id": format!("id{n}"), "at": "2026-12-22T00:00:00Z", "text": format!("prompt {n}: water bed number{n} at noon and leave the shed open")});
+                assert!(idx.add(row.as_object().unwrap()));
+            }
+            idx
+        };
+        let cost = |idx: &Index| {
+            let hit = format!("er bed number{} at no", idx.every.len() / 2);
+            let once = || {
+                let from = fleetd_infra::time::thread_cpu().unwrap();
+                for _ in 0..50 {
+                    assert_eq!(idx.find(&hit).map(|(row, _)| row.id.clone()), Some(format!("id{}", idx.every.len() / 2)));
+                    assert!(idx.find("never let a purple walrus drive it").is_none());
+                }
+                fleetd_infra::time::thread_cpu().unwrap() - from
+            };
+            (0..5).map(|_| once()).min().unwrap()
+        };
+        let (short, long) = (held(400), held(12_800));
+        assert_eq!(long.find("at noon").map(|(row, _)| row.id.as_str()), Some("id12799"), "the newest, and a quote of two words is still found");
+        let (few, many) = (cost(&short), cost(&long));
+        assert!(many < few * 4, "a record 32 times as long made a lookup cost {many:?}, against {few:?}");
+    }
+
+    #[test]
     fn miss_cap_bytes_clamps_extreme_values_without_shift_overflow() {
         assert_eq!(miss_cap_bytes(i64::MAX), (MAX_MISS_MB as u64) << 20);
         assert_eq!(miss_cap_bytes(1 << 44), (MAX_MISS_MB as u64) << 20);
@@ -1446,6 +1560,22 @@ mod hardening_tests {
         let text = "a".repeat(200);
         let q = directive_quote(&text, 40, Some(usize::MAX));
         assert!(!q.is_empty());
+    }
+
+    // danger: reached-people: a prompt no person is proven to have typed is counted among the owner's open directives
+    #[test]
+    fn an_open_directive_id_is_only_a_row_proven_to_be_his() {
+        let dir = std::env::temp_dir().join(format!("g5-ownerwords-open-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ask = "please make sure you keep the made-up ledger report running from end to end every day";
+        let his = json!({"id": "11111111-0000", "at": "2026-12-23T00:00:00Z", "seat": "seat-a", "session": "sess-1", "text": ask});
+        let program = json!({"id": "22222222-0000", "at": "2026-12-23T00:00:00Z", "seat": "seat-a", "session": "sess-1", "text": format!("[fleet lead seat-a, typed by its script] {ask}")});
+        let path = dir.join("owner-words.jsonl");
+        std::fs::write(&path, format!("{his}\n{program}\n")).unwrap();
+        let ids = open_directive_ids(&BTreeMap::new(), &path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ids.contains("11111111-0000") && !ids.contains("22222222-0000"), "{ids:?}");
     }
 }
 

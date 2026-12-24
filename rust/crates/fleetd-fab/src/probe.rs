@@ -1,14 +1,18 @@
 //! Bounded background probes for `NodeRecord` and the `JobEngine` quarantine map.
 
 use crate::engine::JobEngine;
-use crate::node_runner::{NodeRunner, RUST_TARGET_SH, SshOutput};
-use crate::requirements::{self, BROWSER, HOST_FACT, INSTALLED_TARGETS_LIMIT, PROBE, RUST_TARGET, RUST_TOOLCHAIN_TARGET};
+use crate::node_runner::{ssh_refused_at_handshake, NodeRunner, RUST_TARGET_SH, SshOutput};
+use crate::requirements::{self, BROWSER, HOST_FACT, INSTALLED_TARGETS_LIMIT, JOB_ASK_KINDS, LEAN_TOOLCHAIN, PROBE, RUST_TARGET, RUST_TOOLCHAIN_TARGET};
 
 /// Every `capabilities` key the node probe writes into a node record, in the order of the readings
 /// `commit_outcome` zips with it. Tests that compare state across the async local probe strip exactly these.
-pub const PROBE_CAPABILITIES: [&str; 5] = [RUST_TARGET, RUST_TOOLCHAIN_TARGET, BROWSER, PROBE, HOST_FACT];
+pub const PROBE_CAPABILITIES: [&str; 12] = [RUST_TARGET, RUST_TOOLCHAIN_TARGET, BROWSER, PROBE, HOST_FACT, LEAN_TOOLCHAIN,
+    JOB_ASK_KINDS[0], JOB_ASK_KINDS[1], JOB_ASK_KINDS[2], JOB_ASK_KINDS[3], JOB_ASK_KINDS[4], JOB_ASK_KINDS[5]];
+/// A node record's kinds of PROBE_CAPABILITIES whose last reading stands though a later probe did not read them: each with
+/// the first such probe's time in ms. One missed answer never empties what a node was measured to hold.
+pub const CAPABILITIES_UNREAD: &str = "capabilities_unread";
 use crate::store::{FabStore, NodeRecord};
-use crate::{now_ms, FabConfig, FabError};
+use crate::{now_ms, ErrorCode, FabConfig, FabError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -443,6 +447,9 @@ pub enum ProbeOutcome {
     Answered(RemoteAnswer),
     Unreachable { reason: String },
     TimedOut { elapsed_ms: u64, timeout_ms: u64 },
+    /// The box was not heard for a cause that says nothing of it: an sshd that dropped the handshake, or an ssh that never
+    /// started here. It reads NO_ANSWER, as a timeout does, and never fences placement by itself.
+    NoAnswer { reason: String },
     Skipped,
 }
 
@@ -654,6 +661,12 @@ fn parse_probes(lines: &[&str]) -> Option<Vec<String>> { parse_tag_list(lines, P
 /// hold, `-` none, absent or duplicated unknown.
 fn parse_host_facts(lines: &[&str]) -> Option<Vec<String>> { parse_tag_list(lines, HOST_FACT) }
 
+/// The probe's one `lean_toolchain` line (requirements::LEAN_TOOLCHAIN), read as parse_probes reads its line.
+fn parse_lean_toolchains(lines: &[&str]) -> Option<Vec<String>> { parse_tag_list(lines, LEAN_TOOLCHAIN) }
+
+/// The probe's one line for each kind a job may ask of its login (requirements::JOB_ASK_KINDS), in their order.
+fn parse_job_asks(lines: &[&str]) -> [Value; JOB_ASK_KINDS.len()] { JOB_ASK_KINDS.map(|kind| json!(parse_tag_list(lines, kind))) }
+
 fn parse_tag_list(lines: &[&str], tag: &str) -> Option<Vec<String>> {
     let mut rows = lines.iter().filter(|l| **l == tag || l.strip_prefix(tag).is_some_and(|r| r.starts_with(' ')));
     let row = *rows.next()?;
@@ -691,13 +704,19 @@ pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u
     match reply {
         None => ProbeOutcome::TimedOut { elapsed_ms, timeout_ms },
         Some(Err(err)) if err.message.contains("timed out") => ProbeOutcome::TimedOut { elapsed_ms, timeout_ms },
+        // The call's own failure (ssh did not start here, its reply ran past the cap), not the box's; a host name ssh cannot
+        // take is no box to reach.
+        Some(Err(err)) if err.code != ErrorCode::BadRequest => ProbeOutcome::NoAnswer { reason: err.to_string().chars().take(200).collect() },
         Some(Err(err)) => ProbeOutcome::Unreachable { reason: err.to_string().chars().take(200).collect() },
         Some(Ok(out)) => {
             let mut lines = out.stdout.lines();
             let boot = lines.next().map(str::trim).unwrap_or("");
             if out.rc != 0 || boot.is_empty() {
                 let why = if out.stderr.is_empty() { String::new() } else { format!(": {}", out.stderr) };
-                return ProbeOutcome::Unreachable { reason: format!("probe rc {}{why}", out.rc).chars().take(200).collect() };
+                let reason = format!("probe rc {}{why}", out.rc).chars().take(200).collect();
+                // An sshd that drops a burst's surplus, or is too slow to greet, is running: that box is busy, not down.
+                let busy = out.rc == 255 && (ssh_refused_at_handshake(&out.stderr) || out.stderr.contains("during banner exchange"));
+                return if busy { ProbeOutcome::NoAnswer { reason } } else { ProbeOutcome::Unreachable { reason } };
             }
             let load_1m = lines
                 .next()
@@ -753,6 +772,8 @@ pub struct RustTargetInventory {
     pub browsers: serde_json::Value,
     pub probes: serde_json::Value,
     pub host_facts: serde_json::Value,
+    pub lean_toolchains: serde_json::Value,
+    pub job_asks: [serde_json::Value; JOB_ASK_KINDS.len()],
 }
 
 impl RustTargetInventory {
@@ -763,14 +784,23 @@ impl RustTargetInventory {
             browsers: Value::Null,
             probes: Value::Null,
             host_facts: Value::Null,
+            lean_toolchains: Value::Null,
+            job_asks: Default::default(),
         }
+    }
+
+    /// Each reading, in PROBE_CAPABILITIES order.
+    fn readings(self) -> [Value; PROBE_CAPABILITIES.len()] {
+        let [sandbox, root, userns, user_manager, os, docker] = self.job_asks;
+        [self.default_targets, self.toolchain_targets, self.browsers, self.probes, self.host_facts, self.lean_toolchains,
+            sandbox, root, userns, user_manager, os, docker]
     }
 }
 
 pub trait NodeProber: Send + Sync {
     fn handles(&self, _host: &str) -> bool { true }
     fn probe(&self, host: &str, timeout: Duration) -> ProbeOutcome;
-    /// `None` leaves independently registered inventory alone; a null field clears stale proof.
+    /// `None` leaves independently registered inventory alone; a null field was not read, so its last reading stands, aged.
     fn rust_targets(&self, _host: &str, _timeout: Duration) -> Option<RustTargetInventory> { None }
     /// Local Playwright browser builds under `node.browsers_dir`; `None` leaves registered proof alone.
     fn browsers(&self, _host: &str) -> Option<Vec<String>> { None }
@@ -845,14 +875,16 @@ impl NodeProber for LocalHostProber {
         // Same policy and single bounded child as the remote placement read. Only the first
         // line belongs to the capability probe; rustup output must never supply that reading.
         probe.args(["-c", &self.inventory_script, "placement-rustup", &(INSTALLED_TARGETS_LIMIT + 1).to_string()]);
-        let limit = 2 * INSTALLED_TARGETS_LIMIT + 384 + requirements::PROBE_LINE_LIMIT;
+        let limit = 2 * INSTALLED_TARGETS_LIMIT + 384 + requirements::PROBE_LINE_LIMIT + requirements::LEAN_LINE_LIMIT + requirements::JOB_ASK_LINES_LIMIT;
         Some(match fleetd_infra::child::capped(&mut probe, None, timeout, limit) {
             Ok(out) if out.finished() && out.code() == Some(0) => std::str::from_utf8(&out.out).ok().map(|text| {
                 let mut inv = RustTargetInventory::parse(text);
-                // The capability probe's two lines (`probe`, then `host_fact`) come before rustup's output.
-                let head: Vec<&str> = text.lines().take(2).collect();
+                // The capability probe's lines (`probe`, `host_fact`, `lean_toolchain`, a job's asks) come before rustup's output.
+                let head: Vec<&str> = text.lines().take(3 + JOB_ASK_KINDS.len()).collect();
                 inv.probes = json!(parse_probes(&head));
                 inv.host_facts = json!(parse_host_facts(&head));
+                inv.lean_toolchains = json!(parse_lean_toolchains(&head));
+                inv.job_asks = parse_job_asks(&head);
                 inv
             }).unwrap_or_default(),
             _ => RustTargetInventory::default(),
@@ -874,7 +906,10 @@ fn target_record<'a>(output: &'a str, kind: &str, qualified: bool) -> Option<Vec
 fn remote_target_inventory(reply: &SshOutput) -> RustTargetInventory {
     if reply.rc != 0 { return RustTargetInventory::default(); }
     let mut inv = reply.stdout.splitn(3, '\n').nth(2).map(RustTargetInventory::parse).unwrap_or_default();
-    inv.host_facts = json!(parse_host_facts(&reply.stdout.lines().collect::<Vec<_>>()));
+    let lines: Vec<&str> = reply.stdout.lines().collect();
+    inv.host_facts = json!(parse_host_facts(&lines));
+    inv.lean_toolchains = json!(parse_lean_toolchains(&lines));
+    inv.job_asks = parse_job_asks(&lines);
     inv
 }
 
@@ -968,7 +1003,7 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
     if !matches!(outcome, ProbeOutcome::Skipped) {
         node.extra.remove(COMPUTE_STAMP_KEY);
         // Keep the latest observation truthful (NO_ANSWER), without treating a timeout as proof of recovery.
-        if matches!(outcome, ProbeOutcome::TimedOut { .. }) && unreachable(node) {
+        if matches!(outcome, ProbeOutcome::TimedOut { .. } | ProbeOutcome::NoAnswer { .. }) && unreachable(node) {
             remember_unreachable(node);
         } else {
             node.extra.remove(PRIOR_UNREACHABLE);
@@ -1103,12 +1138,16 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
                 None => { node.extra.remove(BROWSERS_KEY); }
             }
         }
-        ProbeOutcome::TimedOut { elapsed_ms, timeout_ms } => {
+        ProbeOutcome::TimedOut { .. } | ProbeOutcome::NoAnswer { .. } => {
             node.extra.remove(REMOTE_PROBE_LOAD_KEY);
             node.extra.remove(COMPUTE_USAGE_KEY);
             node.extra.remove(BROWSERS_KEY);
             forget_stall(node);
-            let reason = format!("probe timed out after {elapsed_ms}ms (limit {timeout_ms}ms)");
+            let reason = match outcome {
+                ProbeOutcome::TimedOut { elapsed_ms, timeout_ms } => format!("probe timed out after {elapsed_ms}ms (limit {timeout_ms}ms)"),
+                ProbeOutcome::NoAnswer { reason } => reason.clone(),
+                _ => unreachable!("this arm's outcomes"),
+            };
             for (k, v) in [("up", json!(false)), ("probe_state", json!("NO_ANSWER")), ("no_answer", json!(true)), ("probe_pending", json!(true)), ("reason", json!(reason))] {
                 node.extra.insert(k.to_owned(), v);
             }
@@ -1123,6 +1162,105 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
             }
         }
     }
+}
+
+/// What a node's probes have gone unanswered since this fabd first read it, held or not. Totals, so a reader that looks every
+/// few minutes misses no silence in between; they start again with fabd.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct ProbeSilence {
+    /// The last answer; None before the first.
+    answered_at_ms: Option<u64>,
+    /// The answer the silence now running began at (its first failed probe when none came before); None while it answers.
+    silent_since_ms: Option<u64>,
+    /// Silences begun, and the milliseconds of those that ended.
+    silences: u64,
+    silent_ms: u64,
+    /// The silence now running: its first failed probe, which of the ways it went unanswered, and the load then.
+    #[serde(default)]
+    began_ms: u64,
+    #[serde(default)]
+    why: String,
+    #[serde(default)]
+    load: Option<f64>,
+    /// Answers that came back after their probe's deadline and were thrown away, and how long the last of them took.
+    #[serde(default)]
+    late: u64,
+    #[serde(default)]
+    late_ms: u64,
+}
+
+fn silence_of(node: &NodeRecord) -> ProbeSilence {
+    node.extra.get(PROBE_SILENCE_KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+}
+
+/// Count an answer that came too late to be used. It says nothing itself: the silence's last line does.
+fn count_late(node: &mut NodeRecord, took_ms: u64) {
+    let mut s = silence_of(node);
+    s.late = s.late.saturating_add(1);
+    s.late_ms = took_ms;
+    node.extra.insert(PROBE_SILENCE_KEY.to_owned(), json!(s));
+}
+
+fn note_thrown(store: &Mutex<Box<dyn FabStore>>, host: &str, took: Duration) {
+    if let Ok(mut guard) = store.lock() {
+        if let Some(node) = guard.snapshot_mut().nodes.get_mut(host) { count_late(node, took.as_millis() as u64); }
+    }
+}
+
+pub(crate) const PROBE_SILENCE_KEY: &str = "probe_silence";
+
+/// Count `outcome` into the node's silences, before apply_probe_outcome drops the load it had. The words for fabd's log when
+/// a silence begins or ends; None on every probe between.
+fn note_silence(node: &mut NodeRecord, outcome: &ProbeOutcome, now: u64) -> Option<String> {
+    let (at, failed) = match outcome {
+        ProbeOutcome::Skipped => return None,
+        ProbeOutcome::Answered(a) => (a.at_ms, None),
+        ProbeOutcome::Measured(r) => (r.measured_at_ms, None),
+        ProbeOutcome::TimedOut { elapsed_ms, timeout_ms } => (now, Some(("no answer in time", format!("its probe timed out after {elapsed_ms} ms (limit {timeout_ms} ms)")))),
+        ProbeOutcome::NoAnswer { reason } => (now, Some((if reason.starts_with("not asked") { "never asked" } else { "no answer in time" }, reason.clone()))),
+        ProbeOutcome::Unreachable { reason } => (now, Some(("unreachable", reason.clone()))),
+    };
+    let mut s = silence_of(node);
+    let (host, secs) = (&node.host, |ms: u64| ms as f64 / 1000.0);
+    let load_said = |load: Option<f64>| load.map_or_else(|| "its load then unread".to_owned(), |l| format!("load {l:.1} on {} threads then", node.total_cores));
+    let words = match (failed, s.silent_since_ms) {
+        (Some((kind, why)), None) => {
+            s.silent_since_ms = Some(s.answered_at_ms.unwrap_or(at));
+            s.silences += 1;
+            (s.began_ms, s.why) = (at, kind.to_owned());
+            s.load = node.extra.get(REMOTE_PROBE_LOAD_KEY).and_then(Value::as_f64).or(node.measured_load_1m);
+            let last = s.answered_at_ms.map_or_else(|| "no answer yet from it since fabd started".to_owned(), |t| format!("last answer {:.1} s ago", secs(at.saturating_sub(t))));
+            Some(format!("fabd: node {host}: silent ({kind}): {why}; {last}, {}", load_said(s.load)))
+        }
+        (Some(_), Some(_)) => None,
+        (None, since) => {
+            let late = std::mem::take(&mut s.late);
+            s.answered_at_ms = Some(at);
+            s.silent_since_ms = None;
+            since.map(|t| {
+                let ms = at.saturating_sub(t);
+                s.silent_ms = s.silent_ms.saturating_add(ms);
+                let kind = if late == 0 { s.why.clone() } else { format!("answer thrown away: {late} came back too late, the last after {} ms", s.late_ms) };
+                format!("fabd: node {host}: answers again after {:.1} s of silence ({kind}); it began {:.1} s ago, its last answer then {:.1} s old, {}",
+                    secs(ms), secs(at.saturating_sub(s.began_ms)), secs(s.began_ms.saturating_sub(t)), load_said(s.load))
+            })
+        }
+    };
+    node.extra.insert(PROBE_SILENCE_KEY.to_owned(), json!(s));
+    words
+}
+
+/// Why the free memory of a node whose last probe ran out of time (NO_ANSWER) is unknown: no probe ever read it, or the last
+/// reading is older than placement.reading_max_age_ms (0: any age stands). A box short of memory answers late first, and an
+/// unread figure must not fall back to the inventory's whole RAM there. One timeout after a fresh reading fences nothing.
+pub(crate) fn memory_unanswered(node: &NodeRecord, now: u64, max_age_ms: u64) -> Option<String> {
+    if node.memory_total_bytes == 0 || node.extra.get("probe_state").and_then(Value::as_str) != Some("NO_ANSWER") { return None; }
+    if node.memory_available_bytes == 0 {
+        return Some(format!("memory_unread: {}'s probe got no answer in time, and none has read its free memory yet", node.host));
+    }
+    let age = now.saturating_sub(node.extra.get(crate::light_node::MEMORY_READ_KEY).and_then(Value::as_u64)?);
+    (max_age_ms > 0 && age > max_age_ms).then(|| format!(
+        "memory_unread: {}'s probe gets no answer in time, and its last memory reading is {} s old, past placement.reading_max_age_ms {max_age_ms}", node.host, age / 1000))
 }
 
 pub(crate) const PRIOR_UNREACHABLE: &str = "prior_unreachable";
@@ -1182,42 +1320,44 @@ impl ProbePool {
         }
     }
 
+    /// Queue `task` for a worker. False when none will run it: the pool is closed, or no thread could be started and none runs.
     pub fn submit<F: FnOnce() + Send + 'static>(&self, task: F) -> bool {
         let (lock, cv) = &*self.inner;
-        let spawn_idx = {
-            let Ok(mut g) = lock.lock() else { return false; };
-            if g.closed { return false; }
-            g.queue.push_back(Box::new(task));
-            if g.idle == 0 && g.workers < g.max_workers {
+        let Ok(mut g) = lock.lock() else { return false; };
+        if g.closed { return false; }
+        g.queue.push_back(Box::new(task));
+        // A notified worker is still idle until it reacquires the lock. Don't
+        // count it again for every host submitted in the same sweep.
+        if g.queue.len() <= g.idle || g.workers >= g.max_workers { cv.notify_one(); return true; }
+        // Started under the lock, so a start that fails takes back this task and no other.
+        let inner = Arc::clone(&self.inner);
+        let started = thread::Builder::new().name(format!("{}-{}", self.prefix, g.workers + 1)).spawn(move || {
+            let (lock, cv) = &*inner;
+            loop {
+                let task = {
+                    let Ok(mut g) = lock.lock() else { return; };
+                    loop {
+                        if let Some(t) = g.queue.pop_front() { break Some(t); }
+                        if g.closed { break None; }
+                        g.idle += 1;
+                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        g.idle = g.idle.saturating_sub(1);
+                    }
+                };
+                let Some(task) = task else { return };
+                // A task that panics has said so on stderr; its worker stays for the next one.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+            }
+        });
+        match started {
+            Ok(h) => {
                 g.workers += 1;
-                Some(g.workers)
-            } else {
-                cv.notify_one();
-                None
-            }
-        };
-        if let Some(idx) = spawn_idx {
-            let inner = Arc::clone(&self.inner);
-            if let Ok(h) = thread::Builder::new().name(format!("{}-{idx}", self.prefix)).spawn(move || {
-                let (lock, cv) = &*inner;
-                loop {
-                    let task = {
-                        let Ok(mut g) = lock.lock() else { return; };
-                        loop {
-                            if let Some(t) = g.queue.pop_front() { break Some(t); }
-                            if g.closed { break None; }
-                            g.idle += 1;
-                            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
-                            g.idle = g.idle.saturating_sub(1);
-                        }
-                    };
-                    match task { Some(t) => t(), None => return }
-                }
-            }) {
                 if let Ok(mut hs) = self.handles.lock() { hs.push(h); }
+                true
             }
+            Err(_) if g.workers > 0 => { cv.notify_one(); true }
+            Err(_) => { g.queue.pop_back(); false }
         }
-        true
     }
 
     pub fn shutdown_nowait(&self) {
@@ -1236,23 +1376,72 @@ impl Drop for ProbePool {
     fn drop(&mut self) { self.shutdown_nowait(); }
 }
 
-#[derive(Default)]
-struct ProbeCompletion { done: bool, answered_at: Option<Instant> }
+#[test]
+fn a_waking_probe_worker_covers_only_one_queued_host() {
+    // Model one sleeper that cannot reacquire the lock until both submits finish.
+    // No scheduling race: the first wake is still outstanding at the second submit.
+    for limit in [1, 2] {
+        let pool = ProbePool::new(limit, "probe-burst");
+        {
+            let mut state = pool.inner.0.lock().unwrap();
+            state.workers = 1;
+            state.idle = 1;
+        }
+        assert!(pool.submit(|| {}));
+        assert_eq!(pool.inner.0.lock().unwrap().workers, 1, "reuse the sleeper");
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(pool.submit(move || { let _ = tx.send(()); }));
+        pool.shutdown_wait();
+        assert_eq!(pool.inner.0.lock().unwrap().workers, limit, "grow only up to the bound");
+        assert_eq!(rx.try_recv().is_ok(), limit == 2, "a spare worker must drain the burst");
+    }
+}
 
-struct ProbeSlot { completion: Mutex<ProbeCompletion>, cv: Condvar, timed_out: AtomicBool }
+/// One box's probe in flight. However its worker leaves, a panic included, the box is out of flight and the sweep goes on.
+struct InFlight { host: String, slot: Arc<ProbeSlot>, in_flight: Arc<Mutex<HashMap<String, Arc<ProbeSlot>>>> }
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Ok(mut inf) = self.in_flight.lock() { inf.remove(&self.host); }
+        self.slot.with(|s| s.done = true);
+    }
+}
+
+/// Who spoke first for one box in one sweep: its probe, or the sweep at the probe's deadline. The first decides, once, so
+/// a box that answered in time is never written NO_ANSWER while its answer waits for the store or its inventory still runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict { Reported, Overdue }
+
+#[derive(Default)]
+struct ProbeState { asked_at: Option<Instant>, verdict: Option<Verdict>, published_at: Option<Instant>, done: bool }
+
+#[derive(Default)]
+struct ProbeSlot { state: Mutex<ProbeState>, cv: Condvar }
 
 impl ProbeSlot {
-    fn new() -> Self {
-        Self { completion: Mutex::new(ProbeCompletion::default()), cv: Condvar::new(), timed_out: AtomicBool::new(false) }
+    fn with<R>(&self, f: impl FnOnce(&mut ProbeState) -> R) -> R {
+        let out = f(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+        self.cv.notify_all();
+        out
     }
-    fn mark_done(&self, answered_at: Option<Instant>) {
-        if let Ok(mut completion) = self.completion.lock() {
-            *completion = ProbeCompletion { done: true, answered_at };
-            self.cv.notify_all();
+    /// Take the verdict; false when the other side already has it.
+    fn take(&self, verdict: Verdict) -> bool { self.with(|s| s.verdict.is_none() && { s.verdict = Some(verdict); true }) }
+    fn published_at(&self) -> Option<Instant> { self.with(|s| s.published_at) }
+    /// A probe the next sweep finds still in flight is hung, unless its answer only waits for the store, or was published
+    /// within the last `timeout` (its inventory still runs).
+    fn hung(&self, timeout: Duration) -> bool {
+        self.with(|s| s.verdict != Some(Verdict::Reported) || s.published_at.is_some_and(|at| at.elapsed() > timeout))
+    }
+    /// Until the probe is done, `stopped` is set or the box has had `timeout` since a worker asked it; one no worker has
+    /// asked by `give_up` ends the wait too.
+    fn wait(&self, timeout: Duration, give_up: Instant, stopped: &AtomicBool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.done && !stopped.load(Ordering::SeqCst) {
+            let left = state.asked_at.map_or(give_up, |at| at + timeout).saturating_duration_since(Instant::now());
+            if left.is_zero() { return; }
+            state = self.cv.wait_timeout(state, left.min(Duration::from_millis(20))).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    fn is_done(&self) -> bool { self.completion.lock().map(|c| c.done).unwrap_or(true) }
-    fn answered_at(&self) -> Option<Instant> { self.completion.lock().ok()?.answered_at }
 }
 
 fn timely_probe(started: Instant, answered_at: Instant, deadline: Duration) -> Option<Duration> {
@@ -1264,12 +1453,13 @@ pub struct NodeProbeRunner {
     engine: Arc<JobEngine>,
     prober: Arc<dyn NodeProber>,
     remote: Option<Arc<NodeRunner>>,
+    contact: Arc<crate::node_contact::NodeContact>,
     /// `placement.stall_psi_scope` and `placement.host_io_pressure_max_pct`, read over each remote answer's stall PSI (`remote_stall_psi`).
     stall: StallScope,
     probe_timeout_ms: u64,
     probe_interval_ms: u64,
     node_quarantine_ms: u64,
-    in_flight: Arc<Mutex<HashSet<String>>>,
+    in_flight: Arc<Mutex<HashMap<String, Arc<ProbeSlot>>>>,
     probe_pool: Mutex<Option<Arc<ProbePool>>>,
     stop: Arc<(Mutex<bool>, Condvar)>,
     stopped: Arc<AtomicBool>,
@@ -1283,12 +1473,12 @@ pub struct NodeProbeRunner {
 impl NodeProbeRunner {
     pub fn new(store: Arc<Mutex<Box<dyn FabStore>>>, engine: Arc<JobEngine>, prober: Arc<dyn NodeProber>, config: &FabConfig) -> Self {
         Self {
-            store, engine, prober, remote: None,
+            store, engine, prober, remote: None, contact: Arc::clone(&config.node_contact),
             stall: StallScope::of(config),
             probe_timeout_ms: config.probe_timeout_ms,
             probe_interval_ms: config.probe_interval_ms,
             node_quarantine_ms: config.node_quarantine_ms,
-            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             probe_pool: Mutex::new(None),
             stop: Arc::new((Mutex::new(false), Condvar::new())),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -1309,8 +1499,27 @@ impl NodeProbeRunner {
         let Ok(guard) = self.store.lock() else { return Vec::new(); };
         guard.snapshot().nodes.keys().filter_map(|host| {
             let local = self.prober.handles(host);
-            (local || self.remote.is_some()).then(|| (host.clone(), local))
+            (local || (self.remote.is_some() && !self.contact.left(host))).then(|| (host.clone(), local))
         }).collect()
+    }
+
+    /// Fence the nodes the inventory no longer names (`NodeContact::left`): nothing probes them, so their record reads
+    /// UNREACHABLE for that reason until the inventory names them again. Answers those not fenced before.
+    pub(crate) fn fence_left(&self) -> Result<Vec<String>, crate::FabError> {
+        let mut guard = self.store.lock().map_err(|_| crate::FabError::internal("store lock poisoned"))?;
+        let left: Vec<String> = guard.snapshot().nodes.values()
+            .filter(|n| n.host != "local" && !self.prober.handles(&n.host) && self.contact.left(&n.host))
+            .filter(|n| !unreachable(n) || n.extra.get("reason").and_then(Value::as_str) != Some(crate::node_contact::left_words(&n.host).as_str()))
+            .map(|n| n.host.clone()).collect();
+        for host in &left {
+            if let Some(node) = guard.snapshot_mut().nodes.get_mut(host) {
+                apply_probe_outcome(node, &ProbeOutcome::Unreachable { reason: crate::node_contact::left_words(host) });
+            }
+        }
+        if !left.is_empty() { guard.commit()?; }
+        drop(guard);
+        if let Some(remote) = &self.remote { for host in &left { remote.drop_watch(host); } }
+        Ok(left)
     }
 
     pub(crate) fn remote_hosts(&self) -> Vec<String> {
@@ -1367,95 +1576,113 @@ impl NodeProbeRunner {
         if self.is_stopped() { return; }
         let hosts = self.hosts();
         if hosts.is_empty() { return; }
+        if let (Some(remote), Ok(guard)) = (&self.remote, self.store.lock()) {
+            remote.follow_cache_credit(guard.snapshot().settings.get(crate::node_runner::CACHE_CREDIT_PRESSURE));
+        }
 
         let timeout_ms = self.probe_timeout_ms.max(1);
         let timeout = Duration::from_millis(timeout_ms);
         let quarantine_ms = self.node_quarantine_ms.max(self.probe_interval_ms.saturating_mul(2));
-        let started = Instant::now();
-        let deadline = started + timeout;
+        // Each box's deadline begins when a worker asks it: a full pool's queue is fabd's wait, not the box's silence. Every
+        // round of workers ends within one timeout, unless a local probe hangs.
+        let give_up = Instant::now() + timeout * (hosts.len().div_ceil(DEFAULT_PROBE_POOL_WORKERS) as u32 + 1);
         let shared = self.probe_pool.lock().ok().and_then(|g| g.clone());
         let scoped = if shared.is_none() {
             Some(Arc::new(ProbePool::new(hosts.len().min(DEFAULT_PROBE_POOL_WORKERS), "fabd-probe")))
         } else { None };
         let pool = shared.as_ref().or(scoped.as_ref()).expect("probe pool");
 
-        let (mut launched, mut already_hung) = (Vec::new(), Vec::new());
+        let (mut launched, mut already_hung, mut unasked) = (Vec::new(), Vec::new(), Vec::new());
         for (host, local) in hosts {
-            let can_launch = self.in_flight.lock().map(|mut inf| inf.insert(host.clone())).unwrap_or(false);
-            if !can_launch { already_hung.push((host, local)); continue; }
-            let slot = Arc::new(ProbeSlot::new());
+            let slot = Arc::new(ProbeSlot::default());
+            let earlier = {
+                let Ok(mut inf) = self.in_flight.lock() else { return };
+                let earlier = inf.get(&host).cloned();
+                if earlier.is_none() { inf.insert(host.clone(), Arc::clone(&slot)); }
+                earlier
+            };
+            if let Some(earlier) = earlier {
+                if earlier.hung(timeout) { already_hung.push((host, local)); }
+                continue;
+            }
             let (slot_w, prober, store, engine, in_flight, stopped, host_w, scope) = (
                 Arc::clone(&slot), Arc::clone(&self.prober), Arc::clone(&self.store),
-                Arc::clone(&self.engine), Arc::clone(&self.in_flight), Arc::clone(&self.stopped), host.clone(), self.stall.clone(),
+                Arc::clone(&self.engine), InFlight { host: host.clone(), slot: Arc::clone(&slot), in_flight: Arc::clone(&self.in_flight) },
+                Arc::clone(&self.stopped), host.clone(), self.stall.clone(),
             );
             let remote = if local { None } else { self.remote.clone() };
+            let contact = Arc::clone(&self.contact);
             let submitted = pool.submit(move || {
-                let in_time = || !slot_w.timed_out.load(Ordering::SeqCst) && !stopped.load(Ordering::SeqCst);
-                let remaining = || deadline.saturating_duration_since(Instant::now());
-                let mut answered_at = None;
-                if let Some(remote) = remote {
-                    if in_time() {
-                        let left = remaining();
-                        let probe_start_ms = now_ms();
-                        let mut replies = if left.is_zero() { BTreeMap::new() }
-                            else { remote.place_probe(std::slice::from_ref(&host_w), &[], Some(left)) };
-                        let reply = if remaining().is_zero() { None } else { replies.remove(&host_w) };
-                        let mut outcome = remote_outcome(reply.as_ref(), started.elapsed().as_millis() as u64, timeout_ms, &scope);
-                        let mut targets = reply.as_ref().and_then(|r| r.as_ref().ok()).map(remote_target_inventory).unwrap_or_default();
-                        if let ProbeOutcome::Answered(ref mut answer) = outcome {
-                            answer.disk_probe_started_ms = Some(probe_start_ms);
-                            targets.browsers = answer.browsers.as_ref().map_or(Value::Null, |b| json!(b));
-                            targets.probes = answer.probes.as_ref().map_or(Value::Null, |p| json!(p));
-                        }
-                        if in_time() {
-                            answered_at = Self::commit_outcome(&store, &engine, &host_w, &outcome, quarantine_ms, Some(targets), false, Some(&slot_w));
-                        }
+                let _in_flight = in_flight;
+                let stopped = || stopped.load(Ordering::SeqCst);
+                if stopped() { return; }
+                let started = Instant::now();
+                slot_w.with(|s| s.asked_at = Some(started));
+                let remaining = || (started + timeout).saturating_duration_since(Instant::now());
+                let publish = |outcome: &ProbeOutcome, targets| {
+                    // An answer from a node the inventory dropped meanwhile must not read it UP again.
+                    if stopped() || (!local && contact.left(&host_w)) { return; }
+                    if !slot_w.take(Verdict::Reported) {
+                        if matches!(outcome, ProbeOutcome::Answered(_) | ProbeOutcome::Measured(_)) { note_thrown(&store, &host_w, started.elapsed()); }
+                        return;
                     }
+                    let at = Self::commit_outcome(&store, &engine, &host_w, outcome, quarantine_ms, targets, local);
+                    slot_w.with(|s| s.published_at = at);
+                };
+                if let Some(remote) = remote {
+                    let left = remaining();
+                    let probe_start_ms = now_ms();
+                    let mut replies = if left.is_zero() { BTreeMap::new() }
+                        else { remote.place_probe(std::slice::from_ref(&host_w), &[], Some(left)) };
+                    let (late, got) = (remaining().is_zero(), replies.remove(&host_w));
+                    if late && matches!(&got, Some(Ok(out)) if out.rc == 0) { note_thrown(&store, &host_w, started.elapsed()); }
+                    let reply = if late { None } else { got };
+                    let mut outcome = remote_outcome(reply.as_ref(), started.elapsed().as_millis() as u64, timeout_ms, &scope);
+                    let mut targets = reply.as_ref().and_then(|r| r.as_ref().ok()).map(remote_target_inventory).unwrap_or_default();
+                    if let ProbeOutcome::Answered(ref mut answer) = outcome {
+                        answer.disk_probe_started_ms = Some(probe_start_ms);
+                        targets.browsers = answer.browsers.as_ref().map_or(Value::Null, |b| json!(b));
+                        targets.probes = answer.probes.as_ref().map_or(Value::Null, |p| json!(p));
+                    }
+                    publish(&outcome, Some(targets));
                 } else {
                     let outcome = prober.probe(&host_w, timeout);
-                    if in_time() {
-                        let targets = if matches!(outcome, ProbeOutcome::Measured(_)) {
-                            prober.rust_targets(&host_w, remaining()).map(|mut inv| {
-                                inv.browsers = prober.browsers(&host_w).map_or(Value::Null, |b| json!(b));
-                                inv
-                            })
-                        } else { None };
-                        if in_time() {
-                            answered_at = Self::commit_outcome(&store, &engine, &host_w, &outcome, quarantine_ms, targets, true, None);
+                    publish(&outcome, None);
+                    // The inventory follows the reading it is no part of: rustup's time never makes the box silent.
+                    if matches!(outcome, ProbeOutcome::Measured(_)) && slot_w.published_at().is_some() {
+                        if let Some(mut inv) = prober.rust_targets(&host_w, remaining()) {
+                            inv.browsers = prober.browsers(&host_w).map_or(Value::Null, |b| json!(b));
+                            if !stopped() { Self::commit_outcome(&store, &engine, &host_w, &ProbeOutcome::Skipped, quarantine_ms, Some(inv), true); }
                         }
                     }
                 }
-                if let Ok(mut inf) = in_flight.lock() { inf.remove(&host_w); }
-                slot_w.mark_done(answered_at);
             });
-            if submitted { launched.push((host, local, slot)); }
-            else if let Ok(mut inf) = self.in_flight.lock() { inf.remove(&host); }
+            if submitted { launched.push((host, local, slot)); } else { unasked.push((host, local)); }
         }
 
-        let note_timeout = |host: &str, local: bool, elapsed_ms| {
-            let outcome = ProbeOutcome::TimedOut { elapsed_ms, timeout_ms };
-            // A remote slot past its deadline drops its late answer (`timed_out`); the row reads NO_ANSWER.
+        let note = |host: &str, local: bool, outcome: ProbeOutcome| {
+            // The sweep has taken the box's verdict, so its late answer is dropped and the row reads NO_ANSWER.
+            if !local && self.contact.left(host) { return; }
             let targets = (!local).then(RustTargetInventory::default);
-            let _ = Self::commit_outcome(&self.store, &self.engine, host, &outcome, quarantine_ms, targets, local, None);
+            let _ = Self::commit_outcome(&self.store, &self.engine, host, &outcome, quarantine_ms, targets, local);
         };
         for (host, local) in already_hung {
             if self.is_stopped() { return; }
-            note_timeout(&host, local, timeout_ms);
+            note(&host, local, ProbeOutcome::TimedOut { elapsed_ms: timeout_ms, timeout_ms });
+        }
+        for (host, local) in unasked {
+            if self.is_stopped() { return; }
+            note(&host, local, ProbeOutcome::NoAnswer { reason: "not asked: no probe worker could start on the scheduler's host".to_owned() });
         }
         for (host, local, slot) in &launched {
-            while !slot.is_done() && !self.is_stopped() {
-                let now = Instant::now();
-                if now >= deadline { break; }
-                let rem = deadline.saturating_duration_since(now).min(Duration::from_millis(20));
-                if let Ok(g) = slot.completion.lock() {
-                    if g.done { break; }
-                    let _ = slot.cv.wait_timeout(g, rem);
-                }
-            }
-            if !slot.is_done() && !self.is_stopped() {
-                slot.timed_out.store(true, Ordering::SeqCst);
-                let elapsed_ms = (started.elapsed().as_millis() as u64).max(timeout_ms);
-                note_timeout(host, *local, elapsed_ms);
+            slot.wait(timeout, give_up, &self.stopped);
+            if !self.is_stopped() && slot.take(Verdict::Overdue) {
+                let (done, asked_at) = slot.with(|s| (s.done, s.asked_at));
+                note(host, *local, match asked_at {
+                    _ if done => ProbeOutcome::NoAnswer { reason: "its probe ended without a reading (fabd's log has the panic)".to_owned() },
+                    None => ProbeOutcome::NoAnswer { reason: "not asked: every probe worker of the scheduler was busy".to_owned() },
+                    Some(at) => ProbeOutcome::TimedOut { elapsed_ms: (at.elapsed().as_millis() as u64).max(timeout_ms), timeout_ms },
+                });
             }
         }
         if let Some(p) = scoped { p.shutdown_nowait(); }
@@ -1470,7 +1697,7 @@ impl NodeProbeRunner {
         let Ok(mut seen) = self.first_up.lock() else { return; };
         let mut late = HashSet::new();
         for (host, _, slot) in launched {
-            let Some(at) = slot.answered_at() else { continue; };
+            let Some(at) = slot.published_at() else { continue; };
             if let Some(elapsed) = timely_probe(started, at, deadline) {
                 if seen.insert(host.clone()) {
                     eprintln!("fabd: node {host}: first probe answered within {:.1} s of serve", elapsed.as_secs_f64());
@@ -1497,28 +1724,26 @@ impl NodeProbeRunner {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn commit_outcome(store: &Arc<Mutex<Box<dyn FabStore>>>, engine: &Arc<JobEngine>, host: &str, outcome: &ProbeOutcome, quarantine_ms: u64, targets: Option<RustTargetInventory>, local: bool, remote_slot: Option<&ProbeSlot>) -> Option<Instant> {
+    fn commit_outcome(store: &Arc<Mutex<Box<dyn FabStore>>>, engine: &Arc<JobEngine>, host: &str, outcome: &ProbeOutcome, quarantine_ms: u64, targets: Option<RustTargetInventory>, local: bool) -> Option<Instant> {
         // A remote probe observes; quarantine stays with the local sensor and the executor's own failures.
         let answered = matches!(outcome, ProbeOutcome::Answered(_) | ProbeOutcome::Measured(_));
         match outcome {
             ProbeOutcome::Skipped if targets.is_none() => return None,
             ProbeOutcome::Skipped | ProbeOutcome::Answered(_) => {},
             ProbeOutcome::Measured(_) => engine.unquarantine_node(host),
-            ProbeOutcome::TimedOut { .. } | ProbeOutcome::Unreachable { .. } if !local => {},
-            ProbeOutcome::TimedOut { .. } | ProbeOutcome::Unreachable { .. } => {
+            ProbeOutcome::TimedOut { .. } | ProbeOutcome::NoAnswer { .. } | ProbeOutcome::Unreachable { .. } if !local => {},
+            ProbeOutcome::TimedOut { .. } | ProbeOutcome::NoAnswer { .. } | ProbeOutcome::Unreachable { .. } => {
                 let until = if quarantine_ms > 0 { now_ms().saturating_add(quarantine_ms) } else { u64::MAX };
                 engine.quarantine_node(host, until);
             }
         }
         if let Ok(mut guard) = store.lock() {
-            // A deadline can clear the proof while a transport is still returning.
-            if remote_slot.is_some_and(|slot| slot.timed_out.load(Ordering::SeqCst)) { return None; }
             let write_policy = engine.write_policy(guard.snapshot());
             if let Some(node) = guard.snapshot_mut().nodes.get_mut(host) {
                 let capabilities_only = matches!(outcome, ProbeOutcome::Skipped);
                 let observed_before = (!local).then(|| node.clone());
                 let prev_caps = node.extra.get("capabilities").cloned();
+                let silence = note_silence(node, outcome, now_ms());
                 apply_probe_outcome(node, outcome);
                 if let ProbeOutcome::Answered(answer) = outcome {
                     write_policy.device(node, answer.hot_io.as_ref(), answer.at_ms);
@@ -1532,14 +1757,24 @@ impl NodeProbeRunner {
                             node.extra.remove(BROWSERS_KEY);
                         }
                     }
+                    let was_unread = node.extra.remove(CAPABILITIES_UNREAD);
+                    let mut unread = was_unread.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
                     let caps = node.extra.entry("capabilities".to_owned()).or_insert_with(|| json!({}));
                     if !caps.is_object() { *caps = json!({}); }
-                    for (kind, reading) in PROBE_CAPABILITIES.into_iter().zip([targets.default_targets, targets.toolchain_targets, targets.browsers, targets.probes, targets.host_facts]) {
+                    for (kind, reading) in PROBE_CAPABILITIES.into_iter().zip(targets.readings()) {
+                        if reading.is_null() && caps.get(kind).is_some_and(|had| !had.is_null()) {
+                            unread.entry(kind).or_insert_with(|| json!(now_ms()));
+                            continue;
+                        }
+                        unread.remove(kind);
                         if caps.get(kind) != Some(&reading) {
                             caps_changed = true;
                             caps[kind] = reading;
                         }
                     }
+                    let unread = (!unread.is_empty()).then_some(Value::Object(unread));
+                    caps_changed |= was_unread != unread;
+                    if let Some(unread) = unread { node.extra.insert(CAPABILITIES_UNREAD.to_owned(), unread); }
                     if prev_caps.as_ref() != node.extra.get("capabilities") {
                         caps_changed = true;
                     }
@@ -1559,6 +1794,7 @@ impl NodeProbeRunner {
                 });
                 if guard.commit().is_ok() {
                     let published_at = answered.then(Instant::now);
+                    if let Some(words) = silence { eprintln!("{words}"); }
                     if local || caps_changed || placement_changed { engine.ring_dispatch(); }
                     return published_at;
                 } else if let (Some(before), Some(node)) = (observed_before, guard.snapshot_mut().nodes.get_mut(host)) {
@@ -1989,7 +2225,7 @@ mod remote_probe_tests {
         let publish = |io| NodeProbeRunner::commit_outcome(&store, &engine, "worker", &ProbeOutcome::Answered(RemoteAnswer {
             boot_id: "boot-worker".into(), at_ms: 1500, io_pressure_full_pct: Some(io), stall_source: Some("fab".into()),
             ..RemoteAnswer::default()
-        }), 0, None, false, None);
+        }), 0, None, false);
         assert!(publish(1.0).is_some());
         assert!(publish(80.0).is_some());
         assert_eq!(writes.lock().unwrap().0, 2, "a pressure-only update in the same second must commit");
@@ -2052,6 +2288,55 @@ mod remote_probe_tests {
         let tags: Vec<&str> = no_tree.lines().skip(2).collect();
         assert!(tags.contains(&"fab_io_psi_full_avg60 -"), "{no_tree}");
         assert_eq!(remote_stall_psi(&tags, "fab"), (Some(89.5), Some(0.0), Some("node".to_owned())));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A node whose init makes no slices (no user.slice) or whose login has no user@$UID.service runs fab's jobs
+    /// outside fab.slice. Fabricating fab_*_psi_full_avg60 0 there masks host-wide I/O and memory stalls and fails
+    /// placement open; reporting unknown ("-") falls back to node-wide /proc/pressure.
+    #[test]
+    fn probe_sh_sliceless_or_unmanaged_login_falls_back_to_node_stall_psi() {
+        let dir = std::env::temp_dir().join(format!("fleetd-probe-sliceless-psi-{}-{}", std::process::id(), now_ms()));
+        let (pp, cg) = (dir.join("pressure"), dir.join("cg"));
+        let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+        let user_mgr = cg.join(format!("user.slice/user-{0}.slice/user@{0}.service", uid.trim()));
+        fs::create_dir_all(&pp).unwrap();
+        fs::create_dir_all(&user_mgr).unwrap();
+        let psi = |some: &str, full: &str| format!("some avg10={some} avg60={some} avg300=0.00 total=1\nfull avg10={full} avg60={full} avg300=0.00 total=1\n");
+        fs::write(pp.join("cpu"), psi("2.50", "0.00")).unwrap();
+        fs::write(pp.join("io"), psi("90.00", "89.50")).unwrap();
+        fs::write(pp.join("memory"), psi("45.00", "42.00")).unwrap();
+        fs::write(cg.join("cgroup.controllers"), "cpu io memory\n").unwrap();
+        let run = || {
+            let out = std::process::Command::new("bash").arg("-uc").arg(format!("CS=fab.slice\n{}", crate::node_runner::PROBE_SH))
+                .env("FABD_PRESSURE_ROOT", &pp).env("FABD_CGROUP_ROOT", &cg).env("FABD_PROBE_CPU_WINDOW_S", "0").output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        // Idle systemd login with user@$UID.service present, no fab.slice yet: fab ran nothing since boot -> 0.
+        let idle = run();
+        let tags: Vec<&str> = idle.lines().skip(2).collect();
+        assert!(tags.contains(&"fab_io_psi_full_avg60 0"), "{idle}");
+        assert!(tags.contains(&"fab_mem_psi_full_avg60 0"), "{idle}");
+        assert_eq!(remote_stall_psi(&tags, "fab"), (Some(0.0), Some(0.0), Some("fab".to_owned())));
+        // Systemd host whose login has no user@$UID.service (even if a system fab.slice exists): jobs run outside fab.slice -> unknown -> node-wide.
+        fs::remove_dir_all(&user_mgr).unwrap();
+        fs::create_dir_all(cg.join("fab.slice")).unwrap();
+        fs::write(cg.join("fab.slice/io.pressure"), psi("0.00", "0.00")).unwrap();
+        fs::write(cg.join("fab.slice/memory.pressure"), psi("0.00", "0.00")).unwrap();
+        let unmanaged = run();
+        let tags: Vec<&str> = unmanaged.lines().skip(2).collect();
+        assert!(tags.contains(&"fab_io_psi_full_avg60 -"), "{unmanaged}");
+        assert!(tags.contains(&"fab_mem_psi_full_avg60 -"), "{unmanaged}");
+        assert_eq!(remote_stall_psi(&tags, "fab"), (Some(89.5), Some(42.0), Some("node".to_owned())));
+        // Sliceless init (no user.slice, no fab.slice): unknown -> node-wide stall PSI, never false 0.
+        fs::remove_dir_all(cg.join("user.slice")).unwrap();
+        fs::remove_dir_all(cg.join("fab.slice")).unwrap();
+        let sliceless = run();
+        let tags: Vec<&str> = sliceless.lines().skip(2).collect();
+        assert!(tags.contains(&"fab_io_psi_full_avg60 -"), "{sliceless}");
+        assert!(tags.contains(&"fab_mem_psi_full_avg60 -"), "{sliceless}");
+        assert_eq!(remote_stall_psi(&tags, "fab"), (Some(89.5), Some(42.0), Some("node".to_owned())));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2295,6 +2580,23 @@ mod remote_probe_tests {
         let gone = compute_usage(&run("gone-docker.slice").lines().collect::<Vec<_>>()).unwrap();
         assert_eq!(gone["docker"]["cpu_usec"], json!(0), "{gone}");
         assert_eq!(gone["total"]["cpu_usec"], json!(123_456_789u64), "{gone}");
+        // A login that ran no job since boot has no compute slice yet: 0. A login without user@$UID.service or a node
+        // whose init makes no slices at all runs its jobs outside fab.slice, where nobody can tell fab's share: unknown, never 0.
+        fs::remove_dir_all(&user).unwrap();
+        let idle = compute_usage(&run("fab-docker.slice").lines().collect::<Vec<_>>()).unwrap();
+        assert_eq!(idle["total"]["cpu_usec"], json!(1000), "{idle}");
+        fs::remove_dir_all(cg.join(format!("user.slice/user-{0}.slice/user@{0}.service", uid.trim()))).unwrap();
+        let unmanaged = compute_usage(&run("fab-docker.slice").lines().collect::<Vec<_>>()).unwrap();
+        assert_eq!(unmanaged["user"]["cpu_usec"], Value::Null, "{unmanaged}");
+        assert_eq!(unmanaged["user"]["memory_bytes"], Value::Null, "{unmanaged}");
+        assert_eq!(unmanaged["docker"]["cpu_usec"], json!(1000), "{unmanaged}");
+        assert_eq!(unmanaged["total"]["cpu_usec"], Value::Null, "{unmanaged}");
+        fs::remove_dir_all(cg.join("user.slice")).unwrap();
+        let sliceless = compute_usage(&run("gone-docker.slice").lines().collect::<Vec<_>>()).unwrap();
+        assert_eq!(sliceless["user"]["cpu_usec"], Value::Null, "{sliceless}");
+        assert_eq!(sliceless["docker"]["cpu_usec"], Value::Null, "{sliceless}");
+        assert_eq!(sliceless["docker"]["memory_bytes"], Value::Null, "{sliceless}");
+        assert_eq!(sliceless["total"]["cpu_usec"], Value::Null, "{sliceless}");
         // No cgroup v2 tree: unknown, never 0, and no total.
         fs::remove_file(cg.join("cgroup.controllers")).unwrap();
         let unread = compute_usage(&run("gone-docker.slice").lines().collect::<Vec<_>>()).unwrap();
@@ -2650,31 +2952,67 @@ mod remote_probe_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Only the inactive half counted as room, so jobs were refused beside memory the kernel would hand over. The
+    /// active half is room too while the capped cgroup's own memory.pressure is under the bar; refaults of a working
+    /// set are what the kernel counts there. dirty, writeback and shmem pages are never room.
     #[test]
-    fn remote_probe_sh_includes_mem_avail_reader_and_apply_sets_memory_available() {
-        assert!(crate::node_runner::PROBE_SH.contains("MemAvailable:"));
-        assert!(crate::node_runner::PROBE_SH.contains("mem_avail_kb"));
-        let mut node: NodeRecord = serde_json::from_value(json!({
-            "host": "build-b", "total_cores": 32, "status": "online",
-            "labels": {}, "last_seen_ms": 1000, "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0
-        }))
-        .unwrap();
-        let mem = 64u64 * 1024 * 1024 * 1024;
-        apply_probe_outcome(
-            &mut node,
-            &ProbeOutcome::Answered(RemoteAnswer {
-                boot_id: "boot-build-b".into(),
-                load_1m: Some(1.75),
-                mem_avail_bytes: Some(mem),
-                at_ms: 5000,
-                ..RemoteAnswer::default()
-            }),
-        );
-        assert_eq!(node.memory_available_bytes, mem);
-        assert_eq!(node.extra.get(REMOTE_PROBE_LOAD_KEY), Some(&json!(1.75)));
-        assert!(!node.extra.contains_key("load"), "raw remote load must not feed placement health");
-        assert_eq!(node.measured_load_1m, None);
-        assert_eq!(node.measured_at_ms, None);
+    fn active_page_cache_is_room_until_the_capped_cgroup_reads_memory_pressure() {
+        let root = std::env::temp_dir().join(format!("fleetd-probe-active-cache-{}-{}", std::process::id(), now_ms()));
+        let (proc, user) = (root.join("proc"), root.join("cg/user.slice"));
+        fs::create_dir_all(&proc).unwrap();
+        fs::create_dir_all(&user).unwrap();
+        fs::write(proc.join("meminfo"), "MemAvailable: 222253912 kB\n").unwrap();
+        fs::write(root.join("cg/cgroup.controllers"), "cpu io memory\n").unwrap();
+        fs::write(user.join("memory.max"), "200789721088\n").unwrap();
+        fs::write(user.join("memory.current"), "191035867136\n").unwrap();
+        let stat = |shmem: u64, dirty: u64, writeback: u64, refaults: u64| fs::write(user.join("memory.stat"), format!(
+            "anon 25939234816\nfile 158140690432\nshmem {shmem}\nfile_dirty {dirty}\nfile_writeback {writeback}\n\
+             inactive_file 71673384960\nactive_file 84892753920\nworkingset_refault_file {refaults}\n")).unwrap();
+        let pressure = |avg10: &str, avg60: &str| fs::write(user.join("memory.pressure"), format!(
+            "some avg10={avg10} avg60={avg60} avg300=0.00 total=49049\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=42593\n")).unwrap();
+        let probe_at = |policy: Value| {
+            let mut cfg = crate::FabConfig::default();
+            crate::daemon::apply_policy_map(&mut cfg, policy.as_object().unwrap());
+            let script = crate::node_runner::probe_script(&crate::node_runner::NodeRunnerConfig::from_fab_config(&cfg));
+            let out = std::process::Command::new("bash").arg("-uc").arg(script)
+                .env("FABD_PROC_ROOT", &proc).env("FABD_SYS_ROOT", root.join("sys")).env("FABD_CGROUP_ROOT", root.join("cg"))
+                .env("FABD_PRESSURE_ROOT", root.join("pressure")).env("FABD_PROBE_CPU_WINDOW_S", "0")
+                .env("HOME", &root).env("R", &root).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let ProbeOutcome::Answered(a) = remote_outcome(Some(&Ok(ssh_ok(&String::from_utf8(out.stdout).unwrap()))), 1, 1000, "fab") else { panic!() };
+            a.mem_avail_bytes.map(|b| b / 1024)
+        };
+        let probe = || probe_at(json!({}));
+        // cap - (current - reclaimable), in KiB; the first credits the clean inactive list alone.
+        let (inactive_only, both) = (Some(79_311_864), Some(162_214_944));
+        stat(1_574_543_360, 211_890_176, 0, 0);
+        pressure("0.00", "0.00");
+        assert_eq!(probe(), both, "calm: the clean active list is room too");
+        // The same box while its working set comes back from disk: the refaults read as pressure, at once or sustained.
+        stat(1_574_543_360, 211_890_176, 0, 14_290_680);
+        pressure("0.27", "0.86");
+        assert_eq!(probe(), both, "refaults that cost no job its time take nothing back");
+        for (avg10, avg60) in [("7.00", "0.86"), ("0.00", "5.00"), ("100.00", "100.00")] {
+            pressure(avg10, avg60);
+            assert_eq!(probe(), inactive_only, "some avg10={avg10} avg60={avg60}: the active list is in use");
+        }
+        pressure("0.27", "0.86");
+        assert_eq!(probe_at(json!({"placement.cache_credit_pressure_max_pct": 0.5})), inactive_only, "a lower bar");
+        assert_eq!(probe_at(json!({"placement.cache_credit_pressure_max_pct": 0})), inactive_only, "0 never credits it");
+        pressure("7.00", "7.00");
+        assert_eq!(probe_at(json!({"placement.cache_credit_pressure_max_pct": 10})), both, "a higher bar");
+        for bad in ["", "some avg10=0.00\n", "some avg10=nan avg60=0.00\n", "full avg10=0.00 avg60=0.00\n"] {
+            fs::write(user.join("memory.pressure"), bad).unwrap();
+            assert_eq!(probe(), inactive_only, "pressure unread: {bad:?}");
+        }
+        fs::remove_file(user.join("memory.pressure")).unwrap();
+        assert_eq!(probe(), inactive_only, "no pressure file");
+        // Pages no reclaim can take at once stay charged whatever the lists hold: 40 GB of tmpfs leaves 118140690432 of
+        // file, less 1 GiB dirty and 2 GiB being written.
+        pressure("0.00", "0.00");
+        stat(40_000_000_000, 1 << 30, 2 << 30, 0);
+        assert_eq!(probe(), Some((200_789_721_088u64 - 191_035_867_136 + 118_140_690_432 - (3 << 30)) / 1024));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2839,6 +3177,179 @@ mod remote_probe_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // danger: stuck: a job asking what no probe measures waits for ever.
+    /// Each is measured now, one line a kind; a box without it reads none, and a line that did not come is unknown.
+    #[test]
+    fn the_probe_measures_what_a_job_may_ask_of_its_login() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fleetd-asks-{}-{}", std::process::id(), now_ms()));
+        let program = |path: PathBuf, body: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let cfg = FabConfig::for_dir(dir.join("state"));
+        let script = crate::node_runner::probe_script(&crate::node_runner::NodeRunnerConfig::from_fab_config(&cfg));
+        let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+        let reply = |box_: &Path| {
+            let home = box_.join("login");
+            fs::create_dir_all(&home).unwrap();
+            let out = std::process::Command::new("bash").arg("-uc").arg(&script)
+                .env("HOME", &home).env("FABD_LOGIN_HOME", &home).env("R", dir.join("node-root"))
+                .env("FABD_PROBE_CPU_WINDOW_S", "0").env("PATH", "/usr/bin:/bin").env("FAB_PROBE_ROOT", box_)
+                .output().expect("run the probe");
+            assert!(out.status.success(), "probe failed: {}", String::from_utf8_lossy(&out.stderr));
+            ssh_ok(&String::from_utf8(out.stdout).unwrap())
+        };
+        let evidence = |reply: &SshOutput, need: &str| {
+            let mut n: NodeRecord = serde_json::from_value(json!({
+                "host": "box", "total_cores": 8, "status": "online", "labels": {}, "last_seen_ms": 0,
+                "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0,
+            })).unwrap();
+            n.extra.insert("capabilities".into(), Value::Object(PROBE_CAPABILITIES.into_iter().map(str::to_owned).zip(remote_target_inventory(reply).readings()).collect()));
+            requirements::evidence(&n, need)
+        };
+        let asks = ["sandbox=bwrap", "root=uid0", "userns=1", "user_manager=bus", "docker=socket"];
+        // The box's own programs, as its login finds them; its socket stands where the login's manager keeps it.
+        let (able, bare, old) = (dir.join("able"), dir.join("bare"), dir.join("old"));
+        program(able.join("login/.local/bin/bwrap"), "exit 0");
+        program(able.join("login/.local/bin/stat"), "echo 0");
+        program(able.join("usr/local/libexec/fab-userns"), "exit 0");
+        program(able.join("login/.local/bin/docker"), "exit 0");
+        fs::create_dir_all(able.join("var/run")).unwrap();
+        let run = able.join("run/user").join(uid.trim());
+        fs::create_dir_all(run.join("systemd")).unwrap();
+        // A socket's path holds 108 bytes, which a test's scratch may pass: bound at a short one, then moved here.
+        for (name, at) in [("bus", run.join("bus")), ("private", run.join("systemd/private")), ("docker", able.join("var/run/docker.sock"))] {
+            let short = std::env::temp_dir().join(format!("ask-{}-{}", std::process::id(), name.len()));
+            let _ = fs::remove_file(&short);
+            let _kept = std::os::unix::net::UnixListener::bind(&short).unwrap();
+            fs::rename(&short, at).unwrap();
+        }
+        program(bare.join("login/.local/bin/bwrap"), "echo 'bwrap: No permissions to create a new namespace' >&2; exit 1");
+        program(bare.join("login/.local/bin/stat"), "echo 65534");
+        // A bwrap older than 0.10 starts a sandbox and knows no overlay.
+        program(old.join("login/.local/bin/bwrap"), "case \" $* \" in *' --overlay-src '*) exit 1;; esac");
+        let (able, bare, old) = (reply(&able), reply(&bare), reply(&old));
+        for ask in asks {
+            assert_eq!(evidence(&able, ask), requirements::Evidence::Supported, "{ask}: {}", able.stdout);
+            assert_eq!(evidence(&bare, ask), requirements::Evidence::Unsupported, "{ask}: {}", bare.stdout);
+            let kind = requirements::kind(ask);
+            let silent: String = able.stdout.lines().filter(|l| !l.starts_with(&format!("{kind} "))).map(|l| format!("{l}\n")).collect();
+            assert_eq!(evidence(&ssh_ok(&silent), ask), requirements::Evidence::Unknown, "{ask}: an unread line is unknown");
+        }
+        assert_eq!(evidence(&old, "sandbox=bwrap"), requirements::Evidence::Unsupported);
+        for not in ["sandbox=other", "userns=sandboxed", "os=plan9"] {
+            assert_eq!(evidence(&able, not), requirements::Evidence::Unsupported, "{not}");
+        }
+        for reply in [&able, &bare, &old] { assert_eq!(evidence(reply, "os=linux"), requirements::Evidence::Supported, "{}", reply.stdout); }
+
+        let local = LocalHostProber::for_config(&cfg).rust_targets("local", Duration::from_secs(10)).unwrap().readings();
+        for (kind, reading) in PROBE_CAPABILITIES.into_iter().zip(local) {
+            assert!(kind == BROWSER || kind.starts_with("rust_") || reading.is_array(), "the local probe reads its {kind} line: {reading}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // danger: stuck: a box held out of work leaves no word of when or why.
+    /// One line as a silence begins and one as it ends, none for the probes between, and totals a slower reader can difference.
+    #[test]
+    fn a_silence_is_said_as_it_begins_and_as_it_ends_and_counted_whole() {
+        let mut node: NodeRecord = serde_json::from_value(json!({
+            "host": "box", "total_cores": 32, "status": "online", "labels": {}, "last_seen_ms": 0,
+            "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0,
+        })).unwrap();
+        let answer = |at_ms, load| ProbeOutcome::Answered(RemoteAnswer { boot_id: "boot-a".into(), at_ms, load_1m: Some(load), ..Default::default() });
+        let late = ProbeOutcome::TimedOut { elapsed_ms: 5000, timeout_ms: 5000 };
+        let gone = ProbeOutcome::Unreachable { reason: "probe rc 255: no route".into() };
+        let mut see = |outcome: &ProbeOutcome, now| {
+            let words = note_silence(&mut node, outcome, now);
+            apply_probe_outcome(&mut node, outcome);
+            (words, node.extra[PROBE_SILENCE_KEY].clone())
+        };
+        let (words, count) = see(&late, 1_000);
+        assert_eq!(words.as_deref(), Some("fabd: node box: silent (no answer in time): its probe timed out after 5000 ms (limit 5000 ms); no answer yet from it since fabd started, its load then unread"));
+        assert_eq!((&count["silent_since_ms"], &count["silences"], &count["why"]), (&json!(1_000), &json!(1), &json!("no answer in time")));
+        assert_eq!(see(&answer(4_000, 480.25), 4_100).0.as_deref(), Some("fabd: node box: answers again after 3.0 s of silence (no answer in time); it began 3.0 s ago, its last answer then 0.0 s old, its load then unread"));
+        assert_eq!(see(&answer(9_000, 481.0), 9_100).0, None, "an answer after an answer");
+        let (words, count) = see(&late, 15_500);
+        assert_eq!(words.as_deref(), Some("fabd: node box: silent (no answer in time): its probe timed out after 5000 ms (limit 5000 ms); last answer 6.5 s ago, load 481.0 on 32 threads then"));
+        assert_eq!((&count["silent_since_ms"], &count["silences"], &count["silent_ms"]), (&json!(9_000), &json!(2), &json!(3_000)));
+        assert_eq!((see(&late, 20_500).0, see(&gone, 25_500).0, see(&ProbeOutcome::Skipped, 26_000).0), (None, None, None), "one silence, one line");
+        let (words, count) = see(&answer(72_000, 12.0), 72_100);
+        assert_eq!(words.as_deref(), Some("fabd: node box: answers again after 63.0 s of silence (no answer in time); it began 56.5 s ago, its last answer then 6.5 s old, load 481.0 on 32 threads then"));
+        assert_eq!((&count["answered_at_ms"], &count["silent_since_ms"], &count["silent_ms"]), (&json!(72_000), &json!(null), &json!(66_000)));
+        assert!(see(&gone, 80_000).0.is_some_and(|w| w.contains("silent (unreachable): probe rc 255: no route; last answer 8.0 s ago, load 12.0")));
+        // An answer that came back after its probe's deadline is what the silence's last line says it was.
+        count_late(&mut node, 6_200);
+        let said = note_silence(&mut node, &answer(90_000, 3.0), 90_100);
+        assert!(said.as_deref().is_some_and(|w| w.contains("(answer thrown away: 1 came back too late, the last after 6200 ms)")), "{said:?}");
+        let never = ProbeOutcome::NoAnswer { reason: "not asked: every probe worker of the scheduler was busy".into() };
+        assert!(note_silence(&mut node, &never, 95_000).is_some_and(|w| w.contains("silent (never asked): ")));
+    }
+
+    /// lean_toolchain=VERSION (requirements::LEAN_TOOLCHAIN): the probe reads the login's Elan home on every pass, so a job
+    /// that runs lake or lean places only on a node that can run that toolchain. A toolchain counts when its lean and lake
+    /// are there and so is the lake that a job's PATH finds; a node with no Elan holds none; a reply without the line is
+    /// unknown. A gate of a Lean repo once ran an hour on a node whose new disk had no Elan before it failed.
+    #[test]
+    fn the_probe_measures_the_logins_lean_toolchains_for_require() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fleetd-lean-{}-{}", std::process::id(), now_ms()));
+        let program = |path: PathBuf| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let toolchain = |home: &Path, name: &str, programs: &[&str]| {
+            for p in programs { program(home.join(".elan/toolchains").join(name).join("bin").join(p)); }
+        };
+        let cfg = FabConfig::for_dir(dir.join("state"));
+        let script = crate::node_runner::probe_script(&crate::node_runner::NodeRunnerConfig::from_fab_config(&cfg));
+        let reply = |home: &Path| {
+            fs::create_dir_all(home).unwrap();
+            let out = std::process::Command::new("bash").arg("-uc").arg(&script)
+                .env("HOME", home).env("FABD_LOGIN_HOME", home).env("R", dir.join("node-root"))
+                .env("FABD_PROBE_CPU_WINDOW_S", "0").env("PATH", "/usr/bin:/bin")
+                .output().expect("run the probe");
+            assert!(out.status.success(), "probe failed: {}", String::from_utf8_lossy(&out.stderr));
+            ssh_ok(&String::from_utf8(out.stdout).unwrap())
+        };
+        let node = |reply: &SshOutput| {
+            let inv = remote_target_inventory(reply);
+            let mut n: NodeRecord = serde_json::from_value(json!({
+                "host": "box", "total_cores": 8, "status": "online", "labels": {}, "last_seen_ms": 0,
+                "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0,
+            })).unwrap();
+            n.extra.insert("capabilities".into(), Value::Object(PROBE_CAPABILITIES.into_iter().map(str::to_owned).zip(inv.readings()).collect()));
+            n
+        };
+        let (held, need) = (dir.join("held"), "lean_toolchain=v4.30.0");
+        for shim in ["lake", "lean"] { program(held.join(".elan/bin").join(shim)); }
+        toolchain(&held, "leanprover--lean4---v4.30.0", &["lean", "lake"]);
+        toolchain(&held, "leanprover--lean4---v4.35.0-rc1", &["lean", "lake"]);
+        toolchain(&held, "leanprover--lean4---v4.31.0", &["lean"]); // cut short: no lake
+        toolchain(&held, "local-build", &["lean", "lake"]); // a linked name, not a release
+        toolchain(&held, "leanprover--lean4---v4 bad", &["lean", "lake"]);
+        let got = node(&reply(&held));
+        assert_eq!(requirements::held(&got, "lean_toolchain"), vec!["v4.30.0", "v4.35.0-rc1"]);
+        assert_eq!(requirements::evidence(&got, need), requirements::Evidence::Supported);
+        assert_eq!(requirements::evidence(&got, "lean_toolchain=v4.31.0"), requirements::Evidence::Unsupported);
+
+        let bare = reply(&dir.join("bare"));
+        assert_eq!(requirements::evidence(&node(&bare), need), requirements::Evidence::Unsupported, "no Elan: none held");
+        let unshimmed = dir.join("unshimmed");
+        toolchain(&unshimmed, "leanprover--lean4---v4.30.0", &["lean", "lake"]);
+        assert_eq!(requirements::evidence(&node(&reply(&unshimmed)), need), requirements::Evidence::Unsupported, "no lake on the job PATH");
+
+        let silent: String = bare.stdout.lines().filter(|l| !l.starts_with("lean_toolchain")).map(|l| format!("{l}\n")).collect();
+        assert_eq!(requirements::evidence(&node(&ssh_ok(&silent)), need), requirements::Evidence::Unknown, "an unread line is unknown");
+
+        let local = LocalHostProber::for_config(&cfg).rust_targets("local", Duration::from_secs(10)).unwrap();
+        assert!(local.readings()[PROBE_CAPABILITIES.iter().position(|k| *k == "lean_toolchain").unwrap()].is_array(), "the local probe reads its line");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// --require probe=NAME (requirements::PROBE): the periodic probe, run as the job login, measures each
     /// node.capability_probes name and commits the ones that hold, so a job that needs a device and a program places on
     /// every node that has them now, never on one an inventory line or a --host pin remembers.
@@ -2897,7 +3408,7 @@ mod remote_probe_tests {
         let engine = Arc::new(JobEngine::new(cfg, store.clone(), Arc::new(crate::engine::LocalProcessExecutor::new(dir.join("results"), 1))));
         let commit = |outcome: ProbeOutcome, probes: Value| {
             let inv = RustTargetInventory { probes, ..RustTargetInventory::default() };
-            NodeProbeRunner::commit_outcome(&store, &engine, "box", &outcome, 0, Some(inv), false, None);
+            NodeProbeRunner::commit_outcome(&store, &engine, "box", &outcome, 0, Some(inv), false);
             let guard = store.lock().unwrap();
             let node = guard.snapshot().nodes["box"].clone();
             node
@@ -2915,9 +3426,17 @@ mod remote_probe_tests {
         let node = commit(ProbeOutcome::Answered(none), json!([]));
         assert_eq!(requirements::evidence(&node, "probe=vm"), requirements::Evidence::Unsupported);
 
-        // An unanswered probe never keeps the last reading: the kind reads unknown.
-        let node = commit(ProbeOutcome::TimedOut { elapsed_ms: 5000, timeout_ms: 5000 }, Value::Null);
-        assert_eq!(requirements::evidence(&node, "probe=vm"), requirements::Evidence::Unknown);
+        // An unanswered probe keeps the last reading, and since when it has not been read; the next answer replaces it.
+        let missed = || commit(ProbeOutcome::TimedOut { elapsed_ms: 5000, timeout_ms: 5000 }, Value::Null);
+        commit(ProbeOutcome::TimedOut { elapsed_ms: 1, timeout_ms: 1 }, json!(["vm"]));
+        let node = missed();
+        let since = node.extra["capabilities_unread"]["probe"].as_u64().expect("since when the kind is unread");
+        assert_eq!(missed().extra["capabilities_unread"]["probe"], since, "the age counts from the first miss");
+        assert_eq!(requirements::evidence(&node, "probe=vm"), requirements::Evidence::Supported);
+        assert!(node.extra["capabilities_unread"].get("host_fact").is_none(), "a kind never read has no last reading to keep");
+        let node = commit(ProbeOutcome::TimedOut { elapsed_ms: 1, timeout_ms: 1 }, json!([]));
+        assert_eq!(requirements::evidence(&node, "probe=vm"), requirements::Evidence::Unsupported);
+        assert!(node.extra.get("capabilities_unread").and_then(|u| u.get("probe")).is_none());
 
         // The setting is judged at load: a path in programs, a relative path, an unknown key or an empty probe refuses.
         for bad in [json!({"x": {"programs": ["/usr/bin/qemu"]}}), json!({"x": {"rw": ["dev/kvm"]}}),
@@ -3008,10 +3527,12 @@ mod remote_probe_tests {
             browsers: json!(prober.browsers("local").unwrap()),
             probes: Value::Null,
             host_facts: Value::Null,
+            lean_toolchains: Value::Null,
+            job_asks: Default::default(),
         };
         let reading = prober.sample_host("local", Duration::from_millis(50));
         assert!(NodeProbeRunner::commit_outcome(
-            &store, &engine, "local", &ProbeOutcome::Measured(reading), 0, Some(inv), true, None
+            &store, &engine, "local", &ProbeOutcome::Measured(reading), 0, Some(inv), true
         ).is_some());
 
         let guard = store.lock().unwrap();

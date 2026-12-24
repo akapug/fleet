@@ -6,6 +6,10 @@
 //! rests and the duty's census proves no process under the old name, nothing will read it again, so it goes once
 //! the new link stands. The agent key follows the same rule;
 //!
+//! The seat's FACE stays with its key (`<global>/.state/faces.json`, crate::identity). The namespace binds the face with its
+//! holder's name (`face.binding` pair), so the plan refuses a new name that looks like another holder's of the same face, and
+//! the step after chat asks again under the faces lock and moves the name the claim is read by. It is undone like the rest.
+//!
 //! State also moves the entries INSIDE the flat seat-keyed files `seats.rename_keyed_state_files` names (by default
 //! the power-compaction opt-in file), in [`keyed`]; the same undo rule holds.
 //!
@@ -179,6 +183,8 @@ pub struct Plan {
     key: Option<KeyPlan>,
     /// The seat's agent-service key (crate::agentmint), when the old name holds one.
     agent_key: Option<AgentKeyPlan>,
+    /// The face the seat's key wears, when it wears one, and the rules its pair is checked by.
+    face: Option<(String, crate::identity::FaceRules)>,
     /// The enrolled identity's current label, when the chat half knows one (`self.identity`'s `name`).
     identity: Option<String>,
     /// Whether the chat rename already ran (`label.casefold() == new`).
@@ -466,6 +472,10 @@ impl<'a> Rename<'a> {
             }
         }
         let agent_key = self.agent_key_plan(&record)?;
+        let face = match key.as_ref() {
+            Some(key) => self.face_plan(&key.public)?,
+            None => None,
+        };
         let title = title_of(&record, old, new, self.global_dir);
         if self.seams.moves.is_some() {
             for (_, facts) in record::register_facts(self.register).map_err(|err| PlanStop::Refused(err.to_string()))? {
@@ -485,7 +495,7 @@ impl<'a> Rename<'a> {
         // The rest is the plan's own read of the rest book; the process is the caller's census, never a second reader here.
         let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
         let old_links_go = self.process == crate::wake::relaunch::ProcessGone::Gone && state.rests(now);
-        Ok(Plan { state, keyed, wall, park, moves, record, key, agent_key, identity: enrolled, chat_done, authority, title, old_links_go })
+        Ok(Plan { state, keyed, wall, park, moves, record, key, agent_key, face, identity: enrolled, chat_done, authority, title, old_links_go })
     }
 
     pub fn preview(&self, plan: &Plan) -> Answer {
@@ -537,6 +547,9 @@ impl<'a> Rename<'a> {
             let link = if goes { format!("{link} ({})", old_link_word(goes)) } else { link };
             let keep = agent.keep.as_ref().map(|id| format!("; keep {id} in the record")).unwrap_or_default();
             lines.push(format!("  agent key: {link}{keep}"));
+        }
+        if let Some((face, _)) = plan.face.as_ref() {
+            lines.push(format!("  face: {face} stays worn, under {new}"));
         }
         lines.push(format!("  pane: {pane}"));
         lines.extend(plan.authority.iter().map(|a| format!("  {}", a.line())));
@@ -595,6 +608,15 @@ impl<'a> Rename<'a> {
                 }
             }
             Err(err) => return rolled_back(&self.old, &self.new, "chat", &err.to_string(), done, said),
+        }
+        // The face's name, once the store answers the new label: a claim made since the plan is seen under the faces lock.
+        match self.face_step(&plan, &mut said) {
+            Ok(undo) => {
+                if let Some(undo) = undo {
+                    done.push(("face", undo));
+                }
+            }
+            Err(why) => return rolled_back(&self.old, &self.new, "face", &why, done, said),
         }
         // Steps 2 and 3: record, then lineage, through the record half, which hands back named undos.
         let side = RenameRecordSide::new(self.register, self.global_dir, self.old.clone(), self.new.clone());
@@ -683,6 +705,52 @@ impl<'a> Rename<'a> {
         let (old, new) = (self.old.clone(), self.new.clone());
         let undo_lease = lease.cloned();
         Ok(Some(Box::new(move || chat.undo_rename(undo_lease.as_deref(), &public, &old, &new, &key))))
+    }
+
+    /// The new name, beside the name each enrolled key has now, as the chat half reads the identity store.
+    fn with_names<T>(&self, ask: impl FnOnce(&crate::identity::Names<'_>) -> T) -> T {
+        let now = || -> Result<std::collections::BTreeMap<String, String>, String> {
+            let Some(chat) = self.seams.chat.as_ref() else { return Ok(Default::default()) };
+            Ok(chat.others().map_err(|err| err.to_string())?.into_iter().map(|(key, _project, label)| (key, label)).collect())
+        };
+        ask(&crate::identity::Names { mine: &self.new, now: &now })
+    }
+
+    /// Why the face the seat wears stops the rename, in words.
+    fn face_refusal(&self, err: &crate::identity::FaceError) -> String {
+        use crate::identity::FaceError;
+        match err {
+            FaceError::Taken { holder, .. } => format!(
+                "{} looks like the name of {}, which wears the same face (kaomoji_taken); two seats share a face only under names that do not look alike, so take another name",
+                self.new,
+                holder.as_deref().unwrap_or("another seat")
+            ),
+            FaceError::NamesUnread(why) => format!("another seat wears the same face, and whether {} looks like its name is not known ({why})", self.new),
+            other => format!("whether {} may wear {}'s face is not known ({other})", self.new, self.old),
+        }
+    }
+
+    /// The face the seat's key wears, checked with the new name before any write ([`crate::identity::rename_check`]).
+    fn face_plan(&self, public: &str) -> Result<Option<(String, crate::identity::FaceRules)>, PlanStop> {
+        let state_root = self.register.records_dir().parent().unwrap_or(self.global_dir);
+        let rules = crate::duty::face_rules(self.global_dir, state_root).map_err(|why| PlanStop::Refused(format!("the face settings do not read ({why})")))?;
+        let state = crate::identity::state_dir_of(self.global_dir);
+        match self.with_names(|names| crate::identity::rename_check(&state, public, names, &rules)) {
+            Ok(row) => Ok(row.and_then(|row| row.face).map(|face| (face, rules))),
+            Err(err) => Err(PlanStop::Refused(self.face_refusal(&err))),
+        }
+    }
+
+    /// The face's step: the pair asked again under the faces lock, then the claim's name moved.
+    fn face_step(&self, plan: &Plan, said: &mut Vec<String>) -> Result<Option<StepUndo>, String> {
+        let (Some((face, rules)), Some(key)) = (plan.face.as_ref(), plan.key.as_ref()) else { return Ok(None) };
+        let state = crate::identity::state_dir_of(self.global_dir);
+        let Some(was) = self.with_names(|names| crate::identity::rename(&state, &key.public, names, rules)).map_err(|err| self.face_refusal(&err))? else {
+            return Ok(None);
+        };
+        said.push(format!("face: {face} stays worn, under {}", self.new));
+        let public = key.public.clone();
+        Ok(Some(Box::new(move || crate::identity::put_name(&state, &public, was.name).map_err(|err| Error::refused(format!("the face's name was not put back ({err})"))))))
     }
 
     fn key_step(&self, plan: &Plan, said: &mut Vec<String>) -> Result<Option<StepUndo>, Error> {

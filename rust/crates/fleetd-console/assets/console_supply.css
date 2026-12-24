@@ -1,0 +1,40 @@
+
+.lead{font-size:var(--t-md);margin:0 0 10px}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));gap:8px;margin:0 0 12px}
+.fact{border:1px solid var(--line);border-radius:8px;padding:6px 12px;min-width:0}
+.fact:hover{border-color:var(--line2);background:var(--hover)}
+.fact b{font-size:var(--t-xl);line-height:1.2;font-weight:600}
+.fact small{display:block;font-size:var(--t-xs);overflow-wrap:anywhere}
+.fact.warn b{color:var(--warn)}
+.fact.unread b{font-size:var(--t-md);color:var(--mut)}
+.left{display:inline-block;width:72px;height:8px;border-radius:4px;background:var(--line2);overflow:hidden;margin-right:8px;vertical-align:middle}
+.left i{display:block;height:8px;background:var(--ok)}
+.left.low i{background:var(--bad)}
+.quiet{margin:8px 0 0;font-size:var(--t-sm)}
+.quiet summary{font-weight:400;color:var(--mut)}
+td .quiet{margin:0}
+.two{display:grid;gap:0 28px}
+.two>*{min-width:0}
+.sheet .line td{white-space:nowrap}
+.sheet .line td.cut{max-width:0;width:60%;overflow:hidden;text-overflow:ellipsis}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+@media (min-width:1200px){.two{grid-template-columns:minmax(0,5fr) minmax(0,2fr)}}
+@media (max-width:760px){.facts{grid-template-columns:1fr 1fr}.fact{padding:4px 10px}.fact b{font-size:var(--t-lg)}.num{text-align:left}
+.sheet thead{display:none!important}.sheet .scroll>table.cols td[data-l]{display:inline-block;width:auto;padding:0 14px 2px 0}.sheet .line td.cut{max-width:none;width:auto;white-space:normal}.sheet .line td{white-space:normal}}
+.pick{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.pick input[name=q]{width:14rem;flex:1 1 12rem;max-width:22rem}
+.pick :is(select,button){font:inherit;font-size:var(--t-sm);color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px;padding:6px 8px;max-width:14rem}
+.take td.cut{max-width:0;width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (max-width:760px){.take td.cut{max-width:none;width:auto;white-space:normal}}
+.pool{margin:0;border-bottom:1px solid var(--line);padding:6px 0}.pool summary small{margin-left:4px}.pool summary b{margin-left:6px}
+.projects td:first-child{max-width:0;width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.take .seats{min-width:14rem}
+@media (min-width:761px){.take td:has(>.quiet){min-width:9rem}}
+@media (max-width:760px){.sheet .projects td:first-child{max-width:none}
+
+.aside{display:none}
+.sheet .scroll>table:is(.line,.take,.pools) tr{display:flex;flex-wrap:wrap;gap:0 12px;padding:6px 10px;margin:4px 0;font-size:var(--t-sm)}
+.sheet .scroll>table:is(.line,.take,.pools) :is(td,td[data-l]){padding:0 0 2px}
+.sheet :is(.line,.take) td.cut{flex:1 1 100%;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.sheet .line td[data-l]{color:var(--mut)}.sheet .line td[data-l=State]{color:var(--fg)}.sheet :is(.line td[data-l],.pools td[data-l=Pace])::before{content:none}
+.sheet .take td.seats{order:1;flex:1 1 100%}.sheet .pools td:first-child{order:-2;flex:1 1 55%}.sheet .pools td[data-l=Pace]{order:-1}
+.sheet td[data-l]>.quiet{display:inline-block;vertical-align:top}}

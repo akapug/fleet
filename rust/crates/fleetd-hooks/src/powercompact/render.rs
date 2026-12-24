@@ -100,6 +100,30 @@ pub struct Carry<'a> {
     pub cuts: &'a [Value],
 }
 
+/// One owner word's line, without its reply mark ([`mark_lines`]).
+pub(super) fn owner_entry(w: &OwnerWord) -> String {
+    let doubt = if w.id.starts_with(fleetd_infra::ownerwords::LISTED_ID) { " [NOT PROVEN his: agy's list does not say who typed it]" } else { "" };
+    format!("  - [{} {}]{}{doubt}: {}", w.id, w.ts, if w.is_correction { " [CORRECTION]" } else { "" }, w.text)
+}
+
+/// `block` with each of `words`' lines (newest first) given its reply mark after its id and time, within `room` more
+/// bytes: the oldest mark is the first left out, and no word or other line ever is.
+pub(super) fn mark_lines(mut block: String, words: &[OwnerWord], mut room: usize) -> String {
+    let mut from = 0;
+    for w in words {
+        let Some(at) = block[from..].find(&owner_entry(w)).map(|i| from + i) else { continue };
+        from = at + 1;
+        let marks = w.reply.marks();
+        if marks.is_empty() {
+            continue;
+        }
+        let Some(mark) = marks.into_iter().find(|m| m.len() <= room) else { break };
+        room -= mark.len();
+        block.insert_str(at + format!("  - [{} {}]", w.id, w.ts).len(), &mark);
+    }
+    block
+}
+
 fn first_chars(s: &str, n: usize) -> &str {
     s.char_indices().nth(n).map_or(s, |(i, _)| &s[..i])
 }
@@ -281,11 +305,7 @@ fn verbatim_with_frame_inner(
 ) -> (String, usize) {
     let selfcheck_whole = selfcheck_line(frame, None);
     let tag = VERBATIM_TAG.to_string();
-    let entries: Vec<String> = c
-        .owner_words
-        .iter()
-        .map(|w| format!("  - [{} {}]{}: {}", w.id, w.ts, if w.is_correction { " [CORRECTION]" } else { "" }, w.text))
-        .collect();
+    let entries: Vec<String> = c.owner_words.iter().map(owner_entry).collect();
     let owner_section: Vec<String> =
         if entries.is_empty() { vec![NO_OWNER.into()] } else { std::iter::once(OWNER_HEAD.to_string()).chain(entries.iter().cloned()).collect() };
     let mut relayed_lines = Vec::new();
@@ -379,13 +399,14 @@ fn verbatim_with_frame_inner(
         }
         lines.extend(spilled(&over));
         lines.push(witness_line);
-        return (lines.join("\n"), 0);
+        return (mark_lines(lines.join("\n"), c.owner_words, usize::MAX), 0);
     };
     if over.is_empty() && full_text.len() <= cap {
-        return (full_text, 0);
+        let room = cap - full_text.len();
+        return (mark_lines(full_text, c.owner_words, room), 0);
     }
     if write_overflow {
-        write_text(overflow, &full_text);
+        write_text(overflow, &mark_lines(full_text, c.owner_words, usize::MAX));
     }
     let at = overflow.display();
     // The owner's words claim the answer's room first, newest first, each whole; the fixed lines are counted at their
@@ -516,7 +537,9 @@ fn verbatim_with_frame_inner(
         let pointer = format!("Read {at} for the full verbatim carry.");
         return (if pointer.len() <= cap { pointer } else { at.to_string() }, total);
     }
-    (block, missing)
+    // Marks come last: every word and section is placed without them, and they take only what that leaves.
+    let room = cap - block.len();
+    (mark_lines(block, c.owner_words, room), missing)
 }
 
 pub fn steering_hint(c: &Carry<'_>, instructions: &str, max_bytes: usize) -> String {

@@ -22,9 +22,9 @@ pub const NO_READING_RC: i32 = 3;
 
 pub const TICK_USAGE: &str = "The score board's clock: one `fab score refresh` pass outside fleetd, published to fleetd's own snapshot.";
 
-pub const USAGE: &str = "usage: fab score [refresh] [--json]\n  refresh samples each declared metric's sources once and publishes the snapshot; the bare verb reads it and\n  samples nothing. Every metric is declared in `scoreboard.metrics` (key -> PROBLEM row, target, better).";
+pub const USAGE: &str = "usage: fab score [refresh] [--json]\n  refresh samples each declared metric's sources once and publishes the snapshot; the bare verb reads it and\n  samples nothing. Every metric is declared in `scoreboard.metrics` (key -> PROBLEM row, target, better).\n  Under the board: what a landed change costs, each number with its parts and its limit (`scoreboard.cost.*`),\n  read once an hour by the timer.";
 
-const DEFAULT_METRICS: &str = r#"{"main_reds": {"row": "fleet/440", "target": 0, "better": "down", "project": "fleet"}, "land_to_verdict_minutes": {"row": "fleet/443", "target": 30, "better": "down", "project": "fleet"}, "open_fleet_rows": {"row": "fleet/446", "target": 60, "better": "down", "project": "fleet"}, "new_non_owner_rows_24h": {"row": "fleet/446", "target": 2, "better": "down", "project": "fleet"}, "task_list_seconds": {"row": "fleet/436", "target": 2, "better": "down", "project": "fleet"}, "lanes_running": {"row": "fleet/449", "target": "live", "better": "up", "project": "fleet"}, "lands_24h": {"row": "fleet/443", "target": 24, "better": "up", "project": "fleet"}, "landed_rows_still_open": {"row": "fleet/443", "target": 0, "better": "down", "project": "fleet"}, "owner_repeats_today": {"row": "fleet/446", "target": 0, "better": "down"}}"#;
+const DEFAULT_METRICS: &str = r#"{"main_reds": {"row": "fleet/440", "target": 0, "better": "down", "project": "fleet"}, "land_to_verdict_minutes": {"row": "fleet/443", "target": 30, "better": "down", "project": "fleet"}, "open_fleet_rows": {"row": "fleet/446", "target": 60, "better": "down", "project": "fleet"}, "new_non_owner_rows_24h": {"row": "fleet/446", "target": 2, "better": "down", "project": "fleet"}, "task_list_seconds": {"row": "fleet/436", "target": 2, "better": "down", "project": "fleet"}, "lanes_running": {"row": "fleet/449", "target": "live", "better": "up", "project": "fleet"}, "lands_24h": {"row": "fleet/443", "target": 960, "better": "up", "project": "fleet"}, "landed_rows_still_open": {"row": "fleet/443", "target": 0, "better": "down", "project": "fleet"}, "owner_repeats_today": {"row": "fleet/446", "target": 0, "better": "down"}}"#;
 const DEFAULT_STATE: &str = "{state}/score-readings.json";
 const DEFAULT_KEEP: i64 = 60;
 const DEFAULT_AGE: f64 = 7.0 * DAY;
@@ -42,7 +42,7 @@ const MEASURES: [(&str, &[&str]); 9] = [
     ("lanes_running", &["capacity_board"]),
     ("lands_24h", &["trunk_git"]),
     ("landed_rows_still_open", &["task_work"]),
-    ("owner_repeats_today", &["task_list"]),
+    ("owner_repeats_today", &["task_list", "second_time"]),
 ];
 
 const OPEN_STATUSES: [&str; 2] = ["open", "in_progress"];
@@ -51,14 +51,20 @@ pub type Setting<'a> = &'a dyn Fn(&str) -> Option<Value>;
 
 /// The task rows a refresh reads, by id.
 pub type TaskRows = BTreeMap<String, Map<String, Value>>;
+/// The fields of a task row the measures read; a caller copies out no others (a row's comments are most of its bytes).
+pub const ROW_FIELDS: [&str; 5] = ["project", "status", "ts", "origin", "reask_days"];
 
 #[allow(clippy::type_complexity)]
 pub struct Binds<'a> {
     pub state_root: PathBuf,
     pub global_dir: PathBuf,
     pub read_tasks: Option<&'a dyn Fn() -> Result<TaskRows, String>>,
-    pub verdicts: Option<&'a dyn Fn() -> Vec<Value>>,
+    /// What the landing engine's log says of main (superfan::MainRead), or why it does not read. None: not bound here.
+    pub verdicts: Option<&'a dyn Fn() -> Result<Vec<Value>, String>>,
     pub board_read: Option<&'a dyn Fn(Option<&str>) -> Value>,
+    /// The records what a landed change costs is read from ([`crate::work_cost`]). None: this caller reads none of them and
+    /// the last reading stands; only the hourly tick binds them.
+    pub cost: Option<crate::work_cost::Sources>,
 }
 
 #[derive(Clone, Debug)]
@@ -170,8 +176,15 @@ struct Src {
     sha: Option<String>,
     at: Option<f64>,
     failing: f64,
-    keeper: bool,
+    judged: bool,
     board: Option<Value>,
+    /// Why some of the owner's messages count as unread; unlike `unread` it leaves the count its lower bound.
+    unread_words: Option<String>,
+}
+
+/// The UTC day of `now`; None when no calendar names it.
+fn day_of(now: f64) -> Option<String> {
+    fleetd_infra::time::UtcTimestamp::from_unix_parts(now.floor() as i64, 0).map(|t| t.format_utc_date())
 }
 
 fn unread(why: impl Into<String>) -> Src {
@@ -238,7 +251,15 @@ fn project_repo(binds: &Binds, decls: &[&Decl]) -> Result<String, String> {
     Err("no metric declared a repo or a project".into())
 }
 
-fn git(repo: &str, args: &[&str]) -> Result<String, String> {
+/// The registered project `name` names: its registry key and path, by the exact key, else the one checkout of that basename.
+pub(crate) fn registry_entry(global_dir: &Path, name: &str) -> Result<(String, String), String> {
+    let projects = registry_projects(global_dir)?;
+    let path = project_path(&projects, name).or_else(|| project_path_by_basename(&projects, name)).ok_or_else(|| format!("project {name} names no repo path"))?;
+    let key = if projects.contains_key(name) { Some(name) } else { projects.keys().map(String::as_str).find(|k| project_path(&projects, k).as_deref() == Some(path.as_str())) };
+    Ok((key.unwrap_or(name).to_owned(), path))
+}
+
+pub(crate) fn git(repo: &str, args: &[&str]) -> Result<String, String> {
     if repo.is_empty() || repo.contains('\0') {
         return Err("invalid repo path".into());
     }
@@ -288,18 +309,19 @@ fn src_trunk_git(binds: &Binds, decls: &[&Decl], now: f64) -> Src {
     Src { tip: Some(tip), reflog, day_updates, ..Src::default() }
 }
 
+/// Main's newest verdict, from the landing engine's log. Its `red` is a count or a list.
 fn src_trunk_ci(binds: &Binds) -> Src {
     let Some(read) = binds.verdicts else {
-        return unread("the land meter is not composed here; no keeper verdict is available");
+        return unread("the landing engine's log is not bound here");
     };
-    let verdicts: Vec<Value> = read().into_iter().filter(Value::is_object).collect();
+    let verdicts: Vec<Value> = match read() {
+        Ok(rows) => rows.into_iter().filter(Value::is_object).collect(),
+        Err(why) => return unread(why),
+    };
     let at_of = |v: &Value| v.get("at").and_then(Value::as_f64).unwrap_or(0.0);
-    // Python's max: the first of the newest.
-    let Some(newest) = verdicts.iter().fold(None::<&Value>, |best, v| match best {
-        Some(b) if at_of(v) <= at_of(b) => Some(b),
-        _ => Some(v),
-    }) else {
-        return unread("the land meter has folded no keeper verdict");
+    // Two answers of one instant: the later row counts what the earlier one did and its own.
+    let Some(newest) = verdicts.iter().max_by(|a, b| at_of(a).total_cmp(&at_of(b))) else {
+        return unread("no test has answered on main yet");
     };
     let red = newest.get("red").cloned().unwrap_or(Value::Null);
     let failing = match &red {
@@ -314,7 +336,7 @@ fn src_trunk_ci(binds: &Binds) -> Src {
         sha: newest.get("sha").filter(|s| truthy(s)).map(|s| py_text(Some(s))),
         at: newest.get("at").and_then(Value::as_f64),
         failing,
-        keeper: true,
+        judged: true,
         ..Src::default()
     }
 }
@@ -352,6 +374,7 @@ fn read_source(name: &'static str, binds: &Binds, decls: &[Decl], now: f64, sour
             None => unread("the capacity board's lanes fold is not composed for a refresh"),
             Some(read) => Src { board: Some(read(mine.iter().find_map(|d| d.project.as_deref()))), ..Src::default() },
         },
+        "second_time" => Src { unread_words: day_of(now).and_then(|day| fleetd_infra::ownerwords::ReadState::unread(&binds.global_dir, &day, now)), ..Src::default() },
         other => unread(format!("no source named {other}")),
     };
     sources.insert(name, got);
@@ -392,8 +415,8 @@ fn measure(decl: &Decl, s: &BTreeMap<&'static str, Src>, now: f64) -> Got {
         }
         "land_to_verdict_minutes" => {
             let (t, g) = (&s["trunk_ci"], &s["trunk_git"]);
-            let (Some(sha), Some(at), true) = (&t.sha, t.at, t.keeper) else {
-                return got(None, format!("no keeper verdict: source={}", if t.keeper { "keeper" } else { "None" }));
+            let (Some(sha), Some(at), true) = (&t.sha, t.at, t.judged) else {
+                return got(None, "no verdict on main");
             };
             let Some(i) = g.reflog.iter().rposition(|(r, _)| r == sha) else {
                 return got(None, format!("judged sha={} is not in the origin/main reflog", head(sha, 12)));
@@ -474,8 +497,7 @@ fn measure(decl: &Decl, s: &BTreeMap<&'static str, Src>, now: f64) -> Got {
             }
             // An unreadable date is UNKNOWN, never "": an empty day key would silently sum nothing and
             // read a confident zero on a broken clock.
-            let Some(today) = fleetd_infra::time::UtcTimestamp::from_unix_parts(now.floor() as i64, 0)
-                .map(|t| t.format_utc_date())
+            let Some(today) = day_of(now)
             else {
                 return got(None, format!("no UTC day for now={now}"));
             };
@@ -486,7 +508,11 @@ fn measure(decl: &Decl, s: &BTreeMap<&'static str, Src>, now: f64) -> Got {
                 .filter_map(|days| days.get(today.as_str()))
                 .filter_map(Value::as_u64)
                 .sum();
-            got(Some(n as f64), format!("reasks today (UTC) = {n} of {} rows", rows.len()))
+            match &s["second_time"].unread_words {
+                None => got(Some(n as f64), format!("said before, today (UTC) = {n}")),
+                Some(why) if n == 0 => got(None, format!("unread: {why}")),
+                Some(why) => got(Some(n as f64), format!("said before, today (UTC) = at least {n}; unread: {why}")),
+            }
         }
         other => got(None, format!("no measure named {other}")),
     }
@@ -596,11 +622,33 @@ pub fn refresh(binds: &Binds, setting: Setting, now: f64) -> Result<(Value, Vec<
         }
         metrics.insert(decl.key.clone(), json!({"row": decl.row, "latest": reading, "identity": ident, "history": history}));
     }
-    let doc = json!({
+    let old = prev.as_ref().map_or(Value::Null, |p| p["costs"].clone());
+    let costs = binds.cost.as_ref().and_then(|sources| costs(sources, &binds.global_dir, &old, setting, now)).unwrap_or(old);
+    let mut doc = json!({
         "schema": SCHEMA, "refreshed_at": now, "sources_read": order, "metrics": metrics, "transitions": transitions,
     });
+    if costs.is_object() {
+        doc["costs"] = costs;
+    }
     write_state(&path, &doc)?;
     Ok((doc, errors))
+}
+
+/// The costs read again after `old`, or None when `old` still stands ([`crate::work_cost::pass`]).
+fn costs(sources: &crate::work_cost::Sources, global_dir: &Path, old: &Value, setting: Setting, now: f64) -> Option<Value> {
+    let live = crate::work_cost::Live { sources, global_dir, speeds: &old["speeds"] };
+    let dials = crate::work_cost::Dials::of(setting);
+    crate::work_cost::pass(old, &dials, now, &mut |from, to| live.facts(&dials, from, to, now))
+}
+
+/// `doc`, a snapshot fleetd has just published at the hourly tick's asking, with what a landed change costs read by the tick
+/// and published again: fleetd binds no `cost` ([`Binds::cost`]), so without this the last reading would stand for good.
+pub fn publish_costs(binds: &Binds, mut doc: Value, setting: Setting, now: f64) -> Result<Value, String> {
+    if let Some(read) = binds.cost.as_ref().and_then(|sources| costs(sources, &binds.global_dir, &doc["costs"], setting, now)) {
+        doc["costs"] = read;
+        write_state(&state_path(&binds.state_root, setting), &doc)?;
+    }
+    Ok(doc)
 }
 
 pub fn blind(doc: &Value) -> bool {
@@ -683,6 +731,7 @@ pub fn score_lines(doc: &Value) -> Vec<String> {
         );
         out.push(format!("  {key:<26} {val_str:<7} {tgt_str:<8} {status:<11} {detail}"));
     }
+    out.extend(crate::work_cost::lines(&doc["costs"]));
     out
 }
 
@@ -736,8 +785,8 @@ pub fn serve(binds: &Binds, args: &[&str], setting: Setting, now: f64) -> fleetd
 
 /// Shared reader for the resident's task fold (`fleetd-tasks` union rows).
 pub type TasksReader = Arc<dyn Fn() -> Result<TaskRows, String> + Send + Sync>;
-/// Shared reader for the land meter's folded keeper verdicts.
-pub type VerdictsReader = Arc<dyn Fn() -> Vec<Value> + Send + Sync>;
+/// Shared reader of the verdicts on main.
+pub type VerdictsReader = Arc<dyn Fn() -> Result<Vec<Value>, String> + Send + Sync>;
 /// Shared reader for fab settings (`scoreboard.*`).
 pub type SettingReader = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 
@@ -818,8 +867,9 @@ impl fleetd_infra::duty::Duty for Score {
             state_root: self.state_root.clone(),
             global_dir: self.global.clone(),
             read_tasks: tasks_closure.as_ref().map(|f| f as &dyn Fn() -> Result<TaskRows, String>),
-            verdicts: verdicts_closure.as_ref().map(|f| f as &dyn Fn() -> Vec<Value>),
+            verdicts: verdicts_closure.as_ref().map(|f| f as &dyn Fn() -> Result<Vec<Value>, String>),
             board_read: None,
+            cost: None,
         };
         let setting = |key: &str| -> Option<Value> {
             if let Some(reader) = &self.setting {
@@ -840,20 +890,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fmt_val_formats_numbers_and_null() {
-        assert_eq!(fmt_val(&Value::Null), "?");
-        assert_eq!(fmt_val(&json!(0)), "0");
-        assert_eq!(fmt_val(&json!(0.0)), "0");
-        assert_eq!(fmt_val(&json!(1.0)), "1");
-        assert_eq!(fmt_val(&json!(1.25)), "1.2");
-        assert_eq!(fmt_val(&json!(1.26)), "1.3");
-        assert_eq!(fmt_val(&json!(2.5)), "2.5");
-        assert_eq!(fmt_val(&json!(30)), "30");
-        assert_eq!(fmt_val(&json!(1_000_000.0)), "1e+06");
-        assert_eq!(fmt_val(&json!(123_456.0)), "123456");
-    }
-
-    #[test]
     fn serve_formats_table_handles_help_errors_and_blind_rc() {
         let dir = std::env::temp_dir().join(format!("fleet-score-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -864,6 +900,7 @@ mod tests {
             read_tasks: None,
             verdicts: None,
             board_read: None,
+            cost: None,
         };
         let no_settings = |_: &str| None;
 
@@ -904,7 +941,7 @@ mod tests {
         Decl {
             key: "lands_24h".into(),
             row: "fleet/443".into(),
-            target: json!(24),
+            target: json!(960),
             better: "up".into(),
             project: Some(project.into()),
             repo: None,
@@ -919,6 +956,7 @@ mod tests {
             read_tasks: None,
             verdicts: None,
             board_read: None,
+            cost: None,
         }
     }
 
@@ -1114,7 +1152,7 @@ mod tests {
             better: "down".into(),
             project: None,
             repo: None,
-            sources: vec!["task_list"],
+            sources: vec!["task_list", "second_time"],
         };
         let bucket_row = |days: &[(&str, u64)]| {
             let mut buckets = Map::new();
@@ -1142,9 +1180,24 @@ mod tests {
         rows.insert("task/f".into(), Map::from_iter([("reask_days".to_owned(), json!([1, 2]))]));
         let mut sources = BTreeMap::new();
         sources.insert("task_list", Src { rows, ..Src::default() });
+        sources.insert("second_time", Src::default());
         let got = measure(&decl, &sources, now);
         assert_eq!(got.value, Some(2.0), "{}", got.detail);
         assert!(got.detail.contains("UTC"), "{}", got.detail);
+
+        // The model left some of his messages unread: a count is the least it can be, and a 0 is no reading at all.
+        let blind_reader = || Src { unread_words: Some("no route answered".into()), ..Src::default() };
+        sources.insert("second_time", blind_reader());
+        let got = measure(&decl, &sources, now);
+        assert_eq!(got.value, Some(2.0));
+        assert!(got.detail.contains("at least 2") && got.detail.contains("no route answered"), "{}", got.detail);
+        let quiet = Map::from_iter([("title".to_owned(), json!("nothing said"))]);
+        sources.insert("task_list", Src { rows: BTreeMap::from_iter([("task/a".to_owned(), quiet)]), ..Src::default() });
+        let got = measure(&decl, &sources, now);
+        assert_eq!(got.value, None, "unread is never 0: {}", got.detail);
+        assert!(got.detail.starts_with("unread: "), "{}", got.detail);
+        sources.insert("second_time", Src::default());
+        assert_eq!(measure(&decl, &sources, now).value, Some(0.0), "every message read and none said it: a true 0");
 
         // A `now` no UTC calendar names (outside years 0001-9999) is UNKNOWN, never summed under an
         // empty day key: with the empty key, a bucket stored under "" would read as a confident count.

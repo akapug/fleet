@@ -1,127 +1,17 @@
-//! Seat wake, memory, capacity, value, idle-seat, rest-live, reserve-park & wall-park passes.
+//! Seat memory, value, idle-seat, rest-live & reserve-park passes.
 
 #![forbid(unsafe_code)]
 
-use super::{clock_day_hm, compact_text, format_span, parse_ts_epoch, row_owner};
+use super::{clock_day_hm, compact_text, format_span, parse_ts_epoch};
 use fleetd_infra::time::pk_span;
-use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::fs::{read_regular, replace_atomic, LockGuard, ReplaceOptions};
-use fleetd_infra::json;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-
-// ============================================================================
-// 2. Seat Wake (`seatwake.py`)
-// ============================================================================
-
-pub const WAKE_HANDS: [&str; 6] = ["refused", "unknown", "failed", "capped", "unproven", "outside"];
-
-pub fn is_rest_refusal(why: &str) -> bool {
-    why.starts_with("RESTING (")
-}
-
-pub fn classify_wake_refusal(why: &str) -> (&'static str, &str) {
-    if why.contains("UNKNOWN") {
-        return ("unknown", why);
-    }
-    let quiet = is_rest_refusal(why)
-        || ["rest", "desired-down", "stood down", "retired", "paused or frozen"]
-            .iter()
-            .any(|w| why.contains(w));
-    (if quiet { "skip" } else { "refused" }, why)
-}
-
-pub fn first_turn_line(template: &str, seat: &str, width: Option<&str>, held: Option<i64>) -> String {
-    let mut text = template.replace("{seat}", seat);
-    if text.contains("{held}") || text.contains("{width}") {
-        text = text
-            .replace("{width}", width.unwrap_or("UNKNOWN"))
-            .replace("{held}", &held.map_or_else(|| "?".to_string(), |h| h.to_string()));
-    }
-    text.trim().to_string()
-}
-
-/// Reserve one boot-try for `seat` in `seat-wake.json` under `LockGuard` + atomic replace.
-pub fn reserve_boot_try(
-    record_path: &Path,
-    boot_id: &str,
-    seat: &str,
-    by: &str,
-    now_iso: &str,
-    cap: usize,
-    lock_wait: Duration,
-) -> Result<Result<(), String>, String> {
-    if let Some(parent) = record_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
-    }
-    let mut lock_os = record_path.as_os_str().to_os_string();
-    lock_os.push(".lock");
-    let _guard = LockGuard::exclusive_until(
-        &PathBuf::from(lock_os),
-        Instant::now() + lock_wait,
-        Duration::from_millis(10),
-    )
-    .map_err(|e| format!("lock: {e}"))?;
-    let mut doc: Value = match read_regular(record_path) {
-        Ok(b) => json::decode(&b).map_err(|e| format!("decode: {e}"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"v": 1}),
-        Err(e) => return Err(format!("read: {e}")),
-    };
-    let tries = doc.get("tries").and_then(Value::as_object);
-    let same_boot = tries.and_then(|t| t.get("boot")).and_then(Value::as_str) == Some(boot_id);
-    let mut seats_map = if same_boot {
-        tries
-            .and_then(|t| t.get("seats"))
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default()
-    } else {
-        serde_json::Map::new()
-    };
-    let arr = seats_map
-        .entry(seat.to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let list = arr.as_array_mut().ok_or_else(|| "bad tries array".to_string())?;
-    if by != "hand" && list.len() >= cap {
-        let last = list.last().and_then(Value::as_object);
-        let at = last.and_then(|l| l.get("at")).and_then(Value::as_str).unwrap_or("?");
-        let last_by = last.and_then(|l| l.get("by")).and_then(Value::as_str).unwrap_or("?");
-        return Ok(Err(format!(
-            "started {} time(s) this boot (fleet_wake.resume_tries_per_boot {cap}), the last at {at} by {last_by}, and it is not up",
-            list.len()
-        )));
-    }
-    list.push(json!({"at": now_iso, "by": by}));
-    doc["tries"] = json!({"boot": boot_id, "seats": seats_map});
-    let mut bytes = json::encode(&doc).map_err(|e| format!("encode: {e}"))?;
-    bytes.push(b'\n');
-    replace_atomic(record_path, &bytes, ReplaceOptions { mode: 0o600 })
-        .map_err(|e| format!("write: {e}"))?;
-    Ok(Ok(()))
-}
 
 // ============================================================================
 // 3. Seat Memory (`seatmem.py`)
 // ============================================================================
 
 pub const SEAT_MEM_CEILING_KEY: &str = "seats.memory_ceiling_mb";
-
-/// Parse `<family>=<MB>` ceiling words into `{family: KiB}`.
-pub fn memory_ceilings(words: &[&str]) -> BTreeMap<String, u64> {
-    let mut out = BTreeMap::new();
-    for word in words {
-        let Some((name, val)) = word.split_once('=') else { continue };
-        let name = name.trim();
-        let Some(mb) = py_int(val).filter(|mb| *mb > 0) else { continue };
-        let mb = mb as u64;
-        if !name.is_empty() {
-            out.insert(name.to_string(), mb * 1024);
-        }
-    }
-    out
-}
 
 /// A JSON number as Python's `str` prints it: an integer bare, a float with its `.0`.
 fn py_number_str(v: &Value) -> String {
@@ -132,37 +22,6 @@ fn py_number_str(v: &Value) -> String {
             if f.fract() == 0.0 && f.is_finite() { format!("{f:.1}") } else { f.to_string() }
         }
     }
-}
-
-/// Python `int(text)` over a decimal string: surrounding whitespace, an optional sign, digits a single `_` may separate.
-fn py_int(text: &str) -> Option<i64> {
-    let s = text.trim();
-    let (neg, body) = match s.as_bytes().first() {
-        Some(b'-') => (true, &s[1..]),
-        Some(b'+') => (false, &s[1..]),
-        _ => (false, s),
-    };
-    if body.is_empty() || body.starts_with('_') || body.ends_with('_') || body.contains("__") {
-        return None;
-    }
-    if !body.chars().all(|c| c.is_ascii_digit() || c == '_') {
-        return None;
-    }
-    let v = body.chars().filter(|c| *c != '_').collect::<String>().parse::<i64>().ok()?;
-    Some(if neg { -v } else { v })
-}
-
-/// Sum `VmRSS` + `VmSwap` (KiB) from Linux `/proc/<pid>/status` text.
-pub fn memory_kb_from_status(status_text: &str) -> Option<u64> {
-    let (mut rss, mut swap) = (None, 0u64);
-    for line in status_text.lines() {
-        let Some((k, rest)) = line.split_once(':') else { continue };
-        if k == "VmRSS" || k == "VmSwap" {
-            let n: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            if k == "VmRSS" { rss = Some(n); } else { swap = n; }
-        }
-    }
-    rss.map(|r| r + swap)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -191,6 +50,14 @@ impl SeatMemState {
             self.seats.len()
         )];
         let mb = |v: Option<i64>| v.map_or_else(|| "?".into(), |kb| (kb / 1024).to_string());
+        // A Devin seat is bounded in its conversation's message nodes, every other in memory.
+        let sizes = |d: &Value| {
+            let n = |key: &str| d.get(key).and_then(Value::as_i64);
+            match (n("nodes"), n("ceiling_nodes")) {
+                (Some(nodes), limit) => format!("{nodes} message nodes over {}", limit.map_or_else(|| "?".into(), |l| l.to_string())),
+                _ => format!("{} MB over {} MB", mb(n("kb")), mb(n("ceiling_kb"))),
+            }
+        };
         for (seat, (at, d)) in &self.seats {
             let action = d.get("action").and_then(Value::as_str).unwrap_or("");
             let pid = d.get("pid").and_then(Value::as_i64).map_or_else(|| "?".into(), |p| p.to_string());
@@ -205,10 +72,9 @@ impl SeatMemState {
                 ));
             } else {
                 lines.push(format!(
-                    "  {seat:<26} {action} {}: pid {pid} at {} MB over {} MB: {}",
+                    "  {seat:<26} {action} {}: pid {pid} at {}: {}",
                     clock_day_hm(*at),
-                    mb(d.get("kb").and_then(Value::as_i64)),
-                    mb(d.get("ceiling_kb").and_then(Value::as_i64)),
+                    sizes(d),
                     d.get("said").and_then(Value::as_str).unwrap_or("")
                 ));
             }
@@ -216,169 +82,15 @@ impl SeatMemState {
         if let Some((at, seats)) = &self.now {
             for (seat, d) in seats {
                 lines.push(format!(
-                    "  {seat:<26} now {}: {} MB over {} MB: {}",
+                    "  {seat:<26} now {}: {}: {}",
                     clock_day_hm(*at),
-                    mb(d.get("kb").and_then(Value::as_i64)),
-                    mb(d.get("ceiling_kb").and_then(Value::as_i64)),
+                    sizes(d),
                     d.get("why").and_then(Value::as_str).unwrap_or("")
                 ));
             }
         }
         lines
     }
-}
-
-// ============================================================================
-// 4. Seat Capacity (`seatcapacity.py`)
-// ============================================================================
-
-pub const OPEN_TASK_STATUSES: [&str; 6] = ["open", "active", "triage", "todo", "in_progress", "claimed"];
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct QueueEntry {
-    pub kind: String,
-    pub id: String,
-    pub label: String,
-    pub at: Option<f64>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SeatCapacityReading {
-    pub cap: Option<i64>,
-    pub cap_source: Option<String>,
-    pub cap_why: Option<String>,
-    pub queue: Option<Vec<QueueEntry>>,
-    pub queue_why: Option<String>,
-    pub first: Option<QueueEntry>,
-}
-
-/// Compute a seat's routing queue from task rows, dispatch rows, and running lane rows.
-pub fn compute_seat_queue(
-    seat: &str,
-    lane_rows: &[Value],
-    task_rows: Option<&BTreeMap<String, Value>>,
-    task_why: Option<&str>,
-    dispatch_rows: Option<&[Value]>,
-    dispatch_why: Option<&str>,
-) -> (Option<Vec<QueueEntry>>, Option<String>) {
-    let running_rows: BTreeSet<String> = lane_rows
-        .iter()
-        .filter(|r| r.get("running").and_then(Value::as_bool) == Some(true))
-        .filter_map(|r| r.get("row").and_then(Value::as_str).map(str::to_lowercase))
-        .collect();
-    let running_names: BTreeSet<String> = lane_rows
-        .iter()
-        .filter(|r| r.get("running").and_then(Value::as_bool) == Some(true))
-        .flat_map(|r| {
-            ["branch", "label"]
-                .into_iter()
-                .filter_map(move |k| r.get(k).and_then(Value::as_str).map(String::from))
-        })
-        .collect();
-    let want = seat.to_lowercase();
-    let claim_mark = format!("claimed:{want}");
-    let mut entries = Vec::new();
-    let mut whys = Vec::new();
-    let mut read_any = false;
-
-    match task_rows {
-        None => whys.push(task_why.unwrap_or("the task fold did not read").to_string()),
-        Some(rows) => {
-            read_any = true;
-            if let Some(w) = task_why.filter(|s| !s.is_empty()) {
-                whys.push(w.to_string());
-            }
-            let mut held: Vec<(&String, &Value)> = rows
-                .iter()
-                .filter(|(id, row)| {
-                    let st = row.get("status").and_then(Value::as_str).unwrap_or("");
-                    if !OPEN_TASK_STATUSES.contains(&st) {
-                        return false;
-                    }
-                    let owned = row_owner(row).is_some_and(|o| o.to_lowercase() == want);
-                    let claimed = row
-                        .get("refs")
-                        .and_then(Value::as_array)
-                        .is_some_and(|refs| {
-                            refs.iter()
-                                .filter_map(Value::as_str)
-                                .any(|r| r.to_lowercase() == claim_mark)
-                        });
-                    (owned || claimed) && !running_rows.contains(&id.to_lowercase())
-                })
-                .collect();
-            held.sort_by(|(id_a, a), (id_b, b)| {
-                let ta = a.get("ts").or_else(|| a.get("created")).and_then(parse_ts_epoch).unwrap_or(0.0);
-                let tb = b.get("ts").or_else(|| b.get("created")).and_then(parse_ts_epoch).unwrap_or(0.0);
-                ta.total_cmp(&tb).then_with(|| id_a.cmp(id_b))
-            });
-            for (id, row) in held {
-                let label: String = row
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or(id.as_str())
-                    .chars()
-                    .take(80)
-                    .collect();
-                entries.push(QueueEntry {
-                    kind: "task".into(),
-                    id: id.clone(),
-                    label,
-                    at: row.get("ts").or_else(|| row.get("created")).and_then(parse_ts_epoch),
-                });
-            }
-        }
-    }
-
-    match dispatch_rows {
-        None => whys.push(dispatch_why.unwrap_or("no dispatch fold is bound here").to_string()),
-        Some(drows) => {
-            read_any = true;
-            let mut open: Vec<&Value> = drows
-                .iter()
-                .filter(|d| {
-                    let st = d.get("status").and_then(Value::as_str).unwrap_or("open");
-                    let recip = d.get("recipient").and_then(Value::as_str).unwrap_or("").to_lowercase();
-                    let lane = d.get("lane").and_then(Value::as_str).unwrap_or("");
-                    let did = d.get("id").and_then(Value::as_str).unwrap_or("");
-                    matches!(st, "open" | "held")
-                        && recip == want
-                        && !running_names.contains(lane)
-                        && !running_rows.contains(&did.to_lowercase())
-                })
-                .collect();
-            open.sort_by(|a, b| {
-                let ka = (
-                    a.get("ts").and_then(Value::as_str).unwrap_or(""),
-                    a.get("id").and_then(Value::as_str).unwrap_or(""),
-                );
-                let kb = (
-                    b.get("ts").and_then(Value::as_str).unwrap_or(""),
-                    b.get("id").and_then(Value::as_str).unwrap_or(""),
-                );
-                ka.cmp(&kb)
-            });
-            for d in open {
-                let lane = d
-                    .get("lane")
-                    .or_else(|| d.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("?");
-                let id = d.get("id").and_then(Value::as_str).unwrap_or(lane).to_string();
-                entries.push(QueueEntry {
-                    kind: "dispatch".into(),
-                    id,
-                    label: lane.chars().take(80).collect(),
-                    at: d.get("ts").and_then(parse_ts_epoch),
-                });
-            }
-        }
-    }
-
-    if !read_any {
-        return (None, Some(if whys.is_empty() { "no queue source read".into() } else { whys.join("; ") }));
-    }
-    (Some(entries), (!whys.is_empty()).then(|| whys.join("; ")))
 }
 
 // ============================================================================
@@ -789,14 +501,12 @@ fn canonical_seat<'a>(name: &'a str, seat_aliases: &'a BTreeMap<String, String>)
         .unwrap_or(name)
 }
 
-fn same_seat(a: &str, b: &str, seat_aliases: &BTreeMap<String, String>) -> bool {
+/// Whether two seat names are one seat today: equal, or each the same current name under the rename lineage (`seat_aliases` is [`fleetd_seats::record::current_names`]).
+pub fn same_seat(a: &str, b: &str, seat_aliases: &BTreeMap<String, String>) -> bool {
     a.eq_ignore_ascii_case(b)
         || canonical_seat(a, seat_aliases).eq_ignore_ascii_case(canonical_seat(b, seat_aliases))
 }
 
-/// A proposal survives handoffs, project moves, seat renames, and machine trunk proofs. Only the
-/// proposing seat's (or its rename-lineage alias's) current request to this project's lead waits on
-/// confirmation, not its other claimants.
 pub fn awaiting_close_confirmation(
     row: &Map<String, Value>,
     seat: &str,
@@ -824,6 +534,10 @@ fn awaiting_close_fields_with(
     if !proposal_matches {
         return false;
     }
+    let bounded = proposal.get("hold_until").and_then(Value::as_f64);
+    if bounded.is_some_and(|until| fleetd_infra::time::unix_now_ns().is_some_and(|ns| ns as f64 / 1e9 >= until)) {
+        return false;
+    }
     match row.field("ev").and_then(Value::as_str) {
         Some("close_proposal") => row
             .field("by")
@@ -831,14 +545,11 @@ fn awaiting_close_fields_with(
             .is_some_and(|by| same_seat(by, seat, seat_aliases)),
         Some("observed") => {
             // Machine trunk proof (`observed.rank == "measured"`) stamps top-level `ev` and `by`
-            // without retiring an open close proposal. CLI observations (`rank == "told"`), unranked
-            // observations, and any comment posted after `close_proposal.at` still supersede it.
+            // without retiring an open close proposal. CLI observations (`rank == "told"`) and unranked
+            // observations still supersede it.
             let Some(observed) = row.field("observed").and_then(Value::as_object) else {
                 return false;
             };
-            if observed.get("rank").and_then(Value::as_str) != Some("measured") {
-                return false;
-            }
             if let (Some(row_by), Some(obs_by)) = (
                 row.field("by").and_then(Value::as_str),
                 observed.get("by").and_then(Value::as_str),
@@ -847,31 +558,48 @@ fn awaiting_close_fields_with(
                     return false;
                 }
             }
-            let proposal_at = proposal.get("at").and_then(parse_ts_epoch);
-            if let (Some(prop_at), Some(obs_at)) = (
-                proposal_at,
-                observed.get("ts").and_then(parse_ts_epoch),
-            ) {
-                if obs_at < prop_at {
-                    return false;
-                }
-            }
-            let superseded_by_comment = proposal_at.is_some_and(|prop_at| {
-                row.field("comments")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .any(|c| {
-                        c.get("at")
-                            .or_else(|| c.get("ts"))
-                            .and_then(parse_ts_epoch)
-                            .is_some_and(|at| at > prop_at)
-                    })
-            });
-            !superseded_by_comment
+            let at = |v: Option<&Value>| v.and_then(parse_ts_epoch);
+            let before = at(proposal.get("at")).zip(at(observed.get("ts"))).is_some_and(|(prop, obs)| obs < prop);
+            observed.get("rank").and_then(Value::as_str) == Some("measured")
+                && !before
+                && unanswered(row, proposal, seat, seat_aliases)
+        }
+        Some("comment") => bounded.is_some() && unanswered(row, proposal, seat, seat_aliases),
+        Some("handoff") => {
+            bounded.is_some()
+                && row.field("by").and_then(Value::as_str) == Some(MACHINE_SENDER)
+                && unanswered(row, proposal, seat, seat_aliases)
         }
         _ => false,
     }
+}
+
+/// The name the resident's own passes write under (fleetd-tasks `SENDER`).
+const MACHINE_SENDER: &str = "fleetd";
+
+/// Whether nobody but the proposing seat has spoken on the row since its close proposal: no other seat's comment and no
+/// observation short of a machine's. On a proposal with no `hold_until` the seat's own comment counts too. A proposal with
+/// no readable time and a `hold_until` proves no order, so only a row without comments reads unanswered then.
+fn unanswered(
+    row: &impl RowFields,
+    proposal: &Value,
+    seat: &str,
+    seat_aliases: &BTreeMap<String, String>,
+) -> bool {
+    let bounded = proposal.get("hold_until").is_some_and(Value::is_number);
+    let proposed = proposal.get("at").and_then(parse_ts_epoch);
+    let since = |at: Option<&Value>| match (proposed, at.and_then(parse_ts_epoch)) {
+        (Some(prop), Some(at)) => at > prop,
+        _ => bounded,
+    };
+    let told = row.field("observed").and_then(Value::as_object).is_some_and(|o| {
+        o.get("rank").and_then(Value::as_str) != Some("measured") && since(o.get("ts"))
+    });
+    let answered = row.field("comments").and_then(Value::as_array).into_iter().flatten().any(|c| {
+        since(c.get("at").or_else(|| c.get("ts")))
+            && !(bounded && c.get("by").and_then(Value::as_str).is_some_and(|by| same_seat(by, seat, seat_aliases)))
+    });
+    !told && !answered
 }
 
 fn filed_at_fields(row: &impl RowFields) -> f64 {
@@ -912,6 +640,11 @@ pub fn progress_at(row: &Value, owner_lower: &str) -> Option<f64> {
     progress_at_fields(row, owner_lower)
 }
 
+/// [`is_drain_priority_row`] over a record's own map: work that only reads, which an advisory-only seat may still take.
+pub fn read_only_row(row: &Map<String, Value>) -> bool {
+    is_drain_priority_row(row)
+}
+
 /// Whether a task row is tagged as independent read/eval/batch work suitable for prioritizing during
 /// end-of-cycle API-credit drain: any ref in (`needs:read-only`, `api-drain`, `helper-pool`) or any
 /// label in (`read-only`, `api-drain`), matched case-insensitively after trimming.
@@ -949,31 +682,59 @@ fn row_title<R: RowFields>(row: &R, rid: &str) -> Option<String> {
 }
 
 fn has_active_blocker<R: RowFields>(row: &R) -> bool {
-    row.field("operation_blockers")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter()
-                .any(|b| b.get("state").and_then(Value::as_str) != Some("clear"))
-        })
+    match row.field("operation_blockers") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .any(|b| b.get("state").and_then(Value::as_str) != Some("clear")),
+        Some(_) => true,
+    }
 }
 
 fn has_blocked_marker<R: RowFields>(row: &R) -> bool {
-    let marker = |line: &str| blocked_marker(line).is_some();
-    if row.field("next").and_then(Value::as_str).and_then(|act| act.lines().next()).is_some_and(&marker) {
+    if row
+        .field("next")
+        .and_then(Value::as_str)
+        .and_then(|act| act.lines().next())
+        .is_some_and(is_blocked_line)
+    {
         return true;
     }
-    row.field("comments").and_then(Value::as_array).into_iter().flatten().any(|c| {
-        c.get("text").and_then(Value::as_str).into_iter().flat_map(|t| t.lines()).any(&marker)
-    })
+    row.field("comments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .into_iter()
+                .flat_map(|t| t.lines())
+                .any(is_blocked_line)
+        })
 }
 
-fn blocked_marker(line: &str) -> Option<String> {
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let p = prefix.as_bytes();
+    (bytes.len() >= p.len() && bytes[..p.len()].eq_ignore_ascii_case(p)).then(|| &s[p.len()..])
+}
+
+fn is_blocked_line(line: &str) -> bool {
     let t = line.trim_start_matches([' ', '\t']);
-    let rest = t.strip_prefix("BLOCKED")?.trim_start_matches([' ', '\t']);
-    let rest = rest.strip_prefix("(proven)").map_or(rest, |r| r.trim_start_matches([' ', '\t']));
-    let captured = rest.strip_prefix(':')?.trim_start_matches([' ', '\t']);
-    captured.chars().next().filter(|c| !c.is_whitespace())?;
-    Some(captured.trim().chars().take(200).collect())
+    let Some(rest) = strip_ascii_prefix_ignore_case(t, "BLOCKED") else {
+        return false;
+    };
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let rest = strip_ascii_prefix_ignore_case(rest, "(proven)")
+        .map_or(rest, |r| r.trim_start_matches([' ', '\t']));
+    let Some(captured) = rest.strip_prefix(':') else {
+        return false;
+    };
+    captured
+        .trim_start_matches([' ', '\t'])
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_whitespace())
 }
 
 #[derive(Clone, Debug)]
@@ -1053,7 +814,9 @@ impl IdleIndex {
             for s in &marks {
                 *idx.held.entry(s.clone()).or_insert(0) += 1;
             }
-            if st == "open" && !carried && !has_active_blocker(row) && !has_blocked_marker(row) {
+            let needs_offer_check = (st == "open" && !carried) || owner.is_none() || include_stale;
+            let blocked = needs_offer_check && (has_active_blocker(row) || has_blocked_marker(row));
+            if st == "open" && !carried && !blocked {
                 let project = row.field("project").and_then(Value::as_str).filter(|p| !p.is_empty());
                 let mut actionable = |seat: &str| {
                     !project.is_some_and(|p| {
@@ -1085,7 +848,7 @@ impl IdleIndex {
                 if !marks.contains(&mine) {
                     *idx.held.entry(mine.clone()).or_insert(0) += 1;
                 }
-                if include_stale {
+                if include_stale && !blocked {
                     let only_self = marks.is_empty() || (marks.len() == 1 && marks.contains(&mine));
                     if let Some(scope) = row.field("project").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                         if only_self {
@@ -1097,19 +860,19 @@ impl IdleIndex {
                         }
                     }
                 }
-            } else if let Some(scope) = row.field("project").and_then(Value::as_str).filter(|s| !s.is_empty())
-                .filter(|_| !has_active_blocker(row) && !has_blocked_marker(row))
-            {
-                idx.free
-                    .entry(scope.to_lowercase())
-                    .or_default()
-                    .push(FreeRow {
-                        filed_at: filed_at_fields(row),
-                        rid: rid.clone(),
-                        title: row_title(row, rid),
-                        marks,
-                        drain_priority: is_drain_priority_row(row),
-                    });
+            } else if !blocked {
+                if let Some(scope) = row.field("project").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    idx.free
+                        .entry(scope.to_lowercase())
+                        .or_default()
+                        .push(FreeRow {
+                            filed_at: filed_at_fields(row),
+                            rid: rid.clone(),
+                            title: row_title(row, rid),
+                            marks,
+                            drain_priority: is_drain_priority_row(row),
+                        });
+                }
             }
         }
         for list in idx.unstarted.values_mut() {
@@ -1180,6 +943,12 @@ impl IdleIndex {
             }
         }
         out
+    }
+
+    /// Unowned rows of `project` whose `claimed:` mark names a holder `live` accepts: that seat's own, for no other to take.
+    pub fn free_held_by(&self, project: Option<&str>, live: impl Fn(&str) -> bool) -> BTreeSet<String> {
+        let sc = project.map(str::to_lowercase).and_then(|s| self.free.get(&s));
+        sc.into_iter().flatten().filter(|e| e.marks.iter().any(|m| live(m))).map(|e| e.rid.clone()).collect()
     }
 
     pub fn unclaimed(&self, seat: &str, limit: usize, project: Option<&str>) -> (usize, Vec<String>) {
@@ -1278,7 +1047,7 @@ fn role_word(role: Option<&str>) -> &str {
     role.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("UNKNOWN")
 }
 
-fn is_build_slot(role: Option<&str>) -> bool {
+pub fn is_build_slot(role: Option<&str>) -> bool {
     !is_not_build_slot(role)
 }
 
@@ -1459,8 +1228,6 @@ pub fn idleseat_undercap_wake_text(
 // 7. Rest Live & Reserve Park (`restlive.py` + `reservepark.py`)
 // ============================================================================
 
-pub const RESERVE_BY: &str = "hard-reserve";
-
 #[derive(Clone, Debug, Default)]
 pub struct RestLiveState {
     pub seats: BTreeMap<String, (String, f64)>,
@@ -1484,19 +1251,6 @@ impl RestLiveState {
         }
         lines
     }
-}
-
-pub fn reserve_because(family: &str, why: &str) -> String {
-    let phrase = format!("hard reserve {family}: {}", compact_text(why, 400));
-    phrase.chars().take(400).collect()
-}
-
-pub fn is_our_reserve_rest(rec: &Value) -> bool {
-    rec.get("by").and_then(Value::as_str) == Some(RESERVE_BY)
-        && rec
-            .get("because")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.starts_with("hard reserve "))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1525,111 +1279,6 @@ impl ReserveParkState {
             lines.push(format!("  {seat:<24} {fam:<10} since {}  {why}", clock_day_hm(*at)));
         }
         lines
-    }
-}
-
-// ============================================================================
-// 8. Wall Park & Pure Cannot-Work Reducer (`wallpark.py`)
-// ============================================================================
-
-fn py_array_json(items: &[String]) -> String {
-    format!("[{}]", items.join(", "))
-}
-
-fn py_quote(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
-}
-
-fn py_float(x: f64) -> String {
-    if x.fract() == 0.0 && x.abs() < 1e16 {
-        format!("{x:.1}")
-    } else {
-        format!("{x}")
-    }
-}
-
-pub fn make_offer_id(
-    claim_id: &str,
-    from_seat: &str,
-    source_incarnation: &str,
-    to_seat: &str,
-    receiver_incarnation: &str,
-    offer_generation: u64,
-) -> String {
-    let payload = py_array_json(&[
-        py_quote(claim_id),
-        py_quote(from_seat),
-        py_quote(source_incarnation),
-        py_quote(to_seat),
-        py_quote(receiver_incarnation),
-        offer_generation.to_string(),
-    ]);
-    sha256_hex(payload.as_bytes())[..24].to_string()
-}
-
-pub fn make_probe_attempt_id(episode_id: &str, incarnation: &str, target_at: f64) -> String {
-    let payload = py_array_json(&[
-        py_quote(episode_id),
-        py_quote(incarnation),
-        py_float(target_at),
-    ]);
-    sha256_hex(payload.as_bytes())[..24].to_string()
-}
-
-#[derive(Clone, Debug)]
-pub struct CwSeatState {
-    pub seat: String,
-    pub incarnation: String,
-    pub can_work: bool,
-    pub free_lanes: usize,
-    pub claims: Vec<String>,
-    pub meter_known: bool,
-    pub blocked: bool,
-    pub held: bool,
-    pub degraded: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct CwOfferState {
-    pub offer_id: String,
-    pub claim_id: String,
-    pub from_seat: String,
-    pub to_seat: String,
-    pub transferred: bool,
-    pub cancelled: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct CannotWorkState {
-    pub seats: BTreeMap<String, CwSeatState>,
-    pub hub_blocked: bool,
-    pub offers: BTreeMap<String, CwOfferState>,
-}
-
-impl CannotWorkState {
-    pub fn available_lanes(&self, seat_name: &str, exclude_offer_id: Option<&str>) -> usize {
-        if self.hub_blocked {
-            return 0;
-        }
-        let Some(seat) = self.seats.get(seat_name) else { return 0 };
-        if !seat.can_work || !seat.meter_known || seat.blocked || seat.held || seat.degraded {
-            return 0;
-        }
-        let pending = self
-            .offers
-            .values()
-            .filter(|o| {
-                o.to_seat == seat_name
-                    && !o.transferred
-                    && !o.cancelled
-                    && exclude_offer_id.is_none_or(|ex| o.offer_id != ex)
-            })
-            .count();
-        seat.free_lanes.saturating_sub(pending)
-    }
-
-    pub fn seat_can_accept_work(&self, seat_name: &str) -> bool {
-        self.available_lanes(seat_name, None) > 0
     }
 }
 
@@ -1739,66 +1388,4 @@ mod idle_index_build_maps_tests {
         assert_eq!(Arc::strong_count(&arc_rows), 1);
     }
 
-    #[test]
-    fn reserve_boot_try_refuses_symlink_and_directory_record() {
-        use std::os::unix::fs::symlink;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let tmp = std::env::temp_dir().join(format!(
-            "fleetd-bones-lifecycle-boot-try-{}-{nanos}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        // Live symlink to valid v1 JSON must be refused, not followed.
-        let target = tmp.join("outside.json");
-        std::fs::write(&target, r#"{"v": 1}"#).unwrap();
-        let link = tmp.join("seat-wake-live.json");
-        symlink(&target, &link).unwrap();
-        let err = reserve_boot_try(
-            &link,
-            "boot-1",
-            "alpha",
-            "boot",
-            "2026-12-17T10:00:00Z",
-            2,
-            Duration::from_secs(2),
-        )
-        .expect_err("live symlink record_path must fail closed");
-        assert!(err.starts_with("read:"), "expected read error, got: {err}");
-
-        // Dangling symlink must be refused with read error, not treated as NotFound.
-        let dangling = tmp.join("seat-wake-dangling.json");
-        symlink(tmp.join("absent-target.json"), &dangling).unwrap();
-        let err = reserve_boot_try(
-            &dangling,
-            "boot-1",
-            "alpha",
-            "boot",
-            "2026-12-17T10:00:00Z",
-            2,
-            Duration::from_secs(2),
-        )
-        .expect_err("dangling symlink record_path must fail closed");
-        assert!(err.starts_with("read:"), "expected read error, got: {err}");
-
-        // Directory at record_path must be refused with read error.
-        let dir_rec = tmp.join("seat-wake-dir.json");
-        std::fs::create_dir(&dir_rec).unwrap();
-        let err = reserve_boot_try(
-            &dir_rec,
-            "boot-1",
-            "alpha",
-            "boot",
-            "2026-12-17T10:00:00Z",
-            2,
-            Duration::from_secs(2),
-        )
-        .expect_err("directory record_path must fail closed");
-        assert!(err.starts_with("read:"), "expected read error, got: {err}");
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
 }

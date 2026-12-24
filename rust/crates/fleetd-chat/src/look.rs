@@ -81,8 +81,20 @@ pub fn rest_of(store: &ChatStore, seat: &str, now: f64) -> (bool, Option<f64>) {
     }
 }
 
+/// Whether `seat` stands at a rest for pace, which leaves it open for asks ([`fleetd_seats::wake::rest::ANSWERS_ONLY`]).
+pub fn answers_only(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, now: f64) -> bool {
+    use fleetd_seats::wake::{rest, Reader};
+    matches!(rest_record(store, settings, seat), Reader::Read(rec) if !rest::over(&rec, now) && rest::answers_only(&rec))
+}
+
 pub fn rest_refusal(store: &ChatStore, seat: &str, now: f64, hold_s: f64) -> Option<String> {
-    let held = rest_holds_waits(store, seat, now, hold_s)?;
+    let mut held = rest_holds_waits(store, seat, now, hold_s)?;
+    let register = fleetd_seats::record::Register::new(store.global_dir.join("seats"), store.settings_root().join("seats"));
+    if let Ok(Some(record)) = register.get_map(seat) {
+        if let Some(Ok(_)) = fleetd_seats::served::end_by_served_turn(store.settings_root(), seat, &record, now) {
+            held = rest_holds_waits(store, seat, now, hold_s)?;
+        }
+    }
     Some(format!("fleet chat wait for {seat}: {seat} is {held}, so its waiter does not re-arm and nothing was armed. Finish the step in hand, checkpoint, and end your turn; the rest's end (`fleet seat rest {seat} --end`) brings the seat back."))
 }
 
@@ -91,8 +103,13 @@ pub fn rest_holds_waits(store: &ChatStore, seat: &str, now: f64, hold_s: f64) ->
     use fleetd_seats::wake::{rest, Reader};
     match rest_record(store, &store.settings(), seat) {
         Reader::Absent => None,
-        Reader::Read(rec) if rest::over(&rec, now) || rec.until.is_some_and(|until| until <= now + hold_s) => None,
-        Reader::Read(rec) => Some(rest::phrase(&rec)),
+        // A seat that rests for pace answers asks: its watch stays armed, and [`look`] rings it for those alone.
+        Reader::Read(rec) if rest::over(&rec, now) || rest::answers_only(&rec) || rec.until.is_some_and(|until| until <= now + hold_s) => None,
+        // The wall door's own rest is an account's, and the seat that reads this is running: no date of it is said here.
+        Reader::Read(rec) if rec.by == fleetd_seats::walldoor::BY && rec.role.as_deref() == Some(fleetd_seats::walldoor::ROLE) => {
+            Some("RESTING (its last turn was refused at a limit; fleet ends this rest itself at the first turn a model answers)".into())
+        }
+        Reader::Read(rec) => Some(rest::phrase_named(&rec, &rest::owner_names(store.settings_root()))),
         Reader::Unknown(why) => Some(format!("held by a rest record that will not read ({why})")),
     }
 }
@@ -141,6 +158,14 @@ pub fn look(
     for f in found {
         let ev = WakeEvent { room: f.room.clone(), rows: vec![f.row.clone()], at: f.at, start: f.start, line: f.line.clone() };
         if doorbell::record(&settings, &mut st, &ev, seat, names, now) {
+            // Stamped once at record, so a look under a rest needs no row.
+            if crate::restroute::admits(store, &settings, seat, &f.row, now)
+                || (answers_only(store, &settings, seat, now) && crate::pending::Pending { store, settings: &settings }.asks_seat(&f.row, names))
+            {
+                if let Some(entry) = st.unrung.last_mut() {
+                    entry.insert("rest_pass".into(), Value::Bool(true));
+                }
+            }
             if !st.unrung.is_empty() && st.since.is_none() {
                 st.since = Some(now);
             }
@@ -154,6 +179,11 @@ pub fn look(
         let held = st.owed.len() + st.unrung.len();
         return Ok(Look { recheck: Some(reset), held, wall: Some(reset), ..Look::default() });
     }
+    if st.since.is_none() && !st.unrung.is_empty() {
+        st.since = Some(now);
+        stale = true;
+    }
+    let since = st.since;
     let (aside, rest_until) = rest_aside(store, seat, &mut st, now);
     let held = st.owed.len() + st.unrung.len();
     let moved = doorbell::forget_read(store, &settings, &mut st, seat, session, now);
@@ -175,7 +205,11 @@ pub fn look(
     if let Some(until) = rest_until {
         recheck = Some(recheck.map_or(until, |r| r.min(until)));
     }
-    let whole = doorbell::with_aside(st, aside);
+    let mut whole = doorbell::with_aside(st, aside);
+    // What stood without the rows set aside reads as nothing held: the time those wait since stays theirs.
+    if whole.since.is_none() && !whole.unrung.is_empty() {
+        whole.since = since;
+    }
     if stale {
         keep(store, seat, &whole);
     }
@@ -202,7 +236,4 @@ fn keep(store: &ChatStore, seat: &str, st: &doorbell::DoorbellState) {
     }
 }
 
-/// Epoch seconds now, as the doorbell keeps time.
-pub fn epoch_now() -> f64 {
-    fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 / 1e9)
-}
+pub use fleetd_infra::time::now_epoch as epoch_now;

@@ -115,7 +115,7 @@ pub fn proxies(root: &Path, s: &Settings) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(root.join(INSTANCES_REL)).into_iter().flatten().flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| !n.starts_with('.') && globs.iter().any(|g| crate::proxywatch::glob_match(g, n)))
+        .filter(|n| !n.starts_with('.') && globs.iter().any(|g| fleetd_infra::glob::fnmatch_case(n, g)))
         .collect();
     out.sort();
     out

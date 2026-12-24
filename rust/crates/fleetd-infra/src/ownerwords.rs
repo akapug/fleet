@@ -3,7 +3,11 @@
 //! `settle::directives`, `settle::ownerask`) and duty 9's `fleet chat ack <owner-directive|rel-id> done|reopen|slug`
 //! (fleetd-chat `ackop`) all call [`record_path`], so a directive the writer records is one the ack can close.
 
+use crate::shell::is_py_space;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 /// The setting that names the record.
 pub const RECORD_KEY: &str = "quote_check.record_file";
@@ -43,6 +47,305 @@ pub fn twin_key(at: &str, words: &str) -> Option<String> {
     (!at.is_empty()).then(|| format!("{at}\u{0}{words}"))
 }
 
+/// A DM he typed in his console (fleetd-chat `ownerproof::keep_typed` keeps it whole, its lane in `place.room`): only he and that
+/// seat read it, so a reader that writes where every seat reads leaves its words out.
+pub fn private(row: &serde_json::Map<String, serde_json::Value>) -> bool {
+    row.get("speaker_by").and_then(|v| v.as_str()) == Some("console")
+        && row.get("place").and_then(|p| p.get("room")).and_then(|v| v.as_str()).is_some_and(|room| room.starts_with("dm-"))
+}
+
+/// The head of a record id taken from a program's own list of what stood in its box (fleetd-hooks `agy_typed_row`). The list names
+/// no typist, and that fleet did not type a line does not say who did.
+pub const LISTED_ID: &str = "agy-";
+
+/// The words of a record row that a trusted source gives to the person at the keys, or who else they are from. The one door
+/// from the record to proof: an order, a grant and a quote of his stand on `Ok` alone; an `Err` row is context, shown as not
+/// proven. Two sources give a row to a person: his signed-in console, for that very message, and Claude Code's own stamp on
+/// that prompt (human, typed or queued; both writers ask it), which a tool typing into a pane gets too, so a program's
+/// part is taken out by its fixed heads. WHICH person it was is the row's `speaker`.
+pub fn attributed(row: &serde_json::Map<String, serde_json::Value>) -> Result<std::borrow::Cow<'_, str>, &'static str> {
+    let word = |k: &str| row.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    if word("speaker_by") == "console" {
+        return Ok(word("text").into());
+    }
+    if word("id").starts_with(LISTED_ID) {
+        return Err("someone its list does not name");
+    }
+    crate::programtext::typed_part(word("text")).ok_or("a program")
+}
+
+/// What a model call says when the model was reached and wrote no text (it thought to its token limit): an unusable answer,
+/// not an outage. fleetd-actuators `superfan` writes it and the second-time reader tells the two apart by it.
+pub const NO_TEXT: &str = "carried no text block";
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReadState {
+    /// The record this cursor is in.
+    pub record: String,
+    /// Every whole row before this byte has been answered (or passed, see `unread_days`).
+    pub offset: u64,
+    /// Unusable answers to the row at the cursor so far.
+    pub tries: u64,
+    /// The yeses the model already gave to the row at the cursor, as (row id, its answer): a silence after them loses none.
+    pub held: Vec<(String, String)>,
+    /// No ask before this clock.
+    pub retry_at: f64,
+    /// Why the last ask left its message unread; empty when it was answered.
+    pub why: String,
+    /// Messages passed without a usable answer, by the UTC day he wrote them.
+    pub unread_days: BTreeMap<String, u64>,
+}
+
+/// How long new words may wait for the reader before they count as unread: it runs after a turn, not at once.
+const READ_GRACE_S: f64 = 1800.0;
+
+impl ReadState {
+    fn path(global: &Path) -> PathBuf {
+        global.join(".state").join("second-time.json")
+    }
+
+    /// None when no pass has run here.
+    pub fn load(global: &Path) -> Result<Option<Self>, String> {
+        match crate::fs::read_regular(&Self::path(global)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| format!("second-time.json does not read: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("second-time.json does not read: {e}")),
+        }
+    }
+
+    pub fn save(&self, global: &Path) -> Result<(), String> {
+        let path = Self::path(global);
+        crate::fs::create_private_dirs(&global.join(".state")).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        crate::fs::replace_atomic(&path, &bytes, crate::fs::ReplaceOptions { mode: 0o600 }).map(|_| ()).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Why the day's count of his repeats is not whole, or None when every message of his was read.
+    pub fn unread(global: &Path, day: &str, now: f64) -> Option<String> {
+        let state = match Self::load(global) {
+            Ok(Some(state)) => state,
+            Ok(None) => return Some("no message of his has been read yet".into()),
+            Err(why) => return Some(why),
+        };
+        if let Some(n) = state.unread_days.get(day).filter(|n| **n > 0) {
+            return Some(format!("{n} of his messages today got no usable answer"));
+        }
+        let meta = match std::fs::metadata(&state.record) {
+            Ok(meta) => meta,
+            Err(e) => return Some(format!("his record does not read: {e}")),
+        };
+        if meta.len() <= state.offset {
+            return None;
+        }
+        if !state.why.is_empty() {
+            return Some(state.why);
+        }
+        let written = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64());
+        (now - written > READ_GRACE_S).then(|| "his newest messages have waited over 30 minutes for the reader".into())
+    }
+}
+
+pub const STOP: &[&str] = &[
+    "the", "and", "for", "that", "this", "with", "you", "your", "are", "was", "were", "but", "not", "have", "has", "had",
+    "his", "her", "him", "she", "they", "them", "their", "there", "then", "than", "what", "when", "where", "which", "who",
+    "why", "how", "all", "any", "can", "could", "would", "should", "will", "shall", "just", "about", "into", "from",
+    "over", "under", "also", "its", "it's", "i'm", "im", "dont", "don't", "doesnt", "doesn't", "did", "does", "been",
+    "being", "our", "ours", "out", "off", "too", "very", "more", "most", "some", "such", "only", "own", "same", "other",
+    "each", "few", "both", "here", "now", "get", "got", "let", "lets", "make", "made", "like", "well", "yes", "yeah",
+    "okay", "ok",
+];
+
+pub fn fold_char(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{201c}' | '\u{201d}' => '"',
+        '\u{2014}' | '\u{2013}' => '-',
+        _ => c,
+    }
+}
+
+pub fn fold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split(is_py_space).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.extend(word.chars().map(fold_char));
+    }
+    out
+}
+
+pub fn lower_in_place(flat: &str) -> String {
+    flat.chars()
+        .map(|c| {
+            let mut low = c.to_lowercase();
+            match (low.next(), low.next()) {
+                (Some(one), None) => one,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+pub fn excerpt(flat: &str, at: usize, width: usize) -> String {
+    let chars: Vec<char> = flat.chars().collect();
+    let end = chars.len().min(at.saturating_sub(width / 2).saturating_add(width));
+    let start = end.saturating_sub(width);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('\u{2026}');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+pub fn strip_pasted(text: &str) -> String {
+    strip_pasted_with(text, " ")
+}
+
+/// [`strip_pasted`] with `mark` where a block stood, for a reader who must see that something is left out there.
+pub fn strip_pasted_with(text: &str, mark: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("<pasted_content") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + "<pasted_content".len()..];
+        let boundary = after
+            .as_bytes()
+            .first()
+            .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        if !boundary {
+            out.push_str("<pasted_content");
+            rest = after;
+            continue;
+        }
+        let Some(gt) = after.find('>') else {
+            out.push_str("<pasted_content");
+            rest = after;
+            continue;
+        };
+        let inside = &after[gt + 1..];
+        out.push_str(mark);
+        let mut scan = inside;
+        let mut closed = None;
+        while let Some(cpos) = scan.find("</pasted_content") {
+            let cafter = &scan[cpos + "</pasted_content".len()..];
+            let cboundary = cafter
+                .as_bytes()
+                .first()
+                .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+            if cboundary {
+                if let Some(cgt) = cafter.find('>') {
+                    closed = Some(&cafter[cgt + 1..]);
+                    break;
+                }
+            }
+            scan = cafter;
+        }
+        match closed {
+            Some(rem) => rest = rem,
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A quote as it is looked up: folded, lowered and cut at its ellipses once, however many prompts are asked for it.
+pub struct Span {
+    pieces: Vec<String>,
+}
+
+impl Span {
+    pub fn of(span: &str) -> Self {
+        let want = fold(span).to_lowercase();
+        let pieces = want.split("...").flat_map(|p| p.split('\u{2026}')).map(|p| p.trim_matches(is_py_space)).filter(|p| !p.is_empty());
+        Self { pieces: pieces.map(str::to_owned).collect() }
+    }
+
+    pub fn within(&self, low: &str) -> Option<usize> {
+        let (mut at, mut first) = (0usize, None);
+        for piece in &self.pieces {
+            let hit = low[at..].find(piece).map(|p| at + p)?;
+            first.get_or_insert(hit);
+            at = hit + piece.len();
+        }
+        first
+    }
+}
+
+/// [`Span::within`] for a quote asked of one text.
+pub fn find_span(low: &str, span: &str) -> Option<usize> {
+    Span::of(span).within(low)
+}
+
+/// Which prompts hold a word, so that a quote is compared with the few prompts that hold its rarest word and never with
+/// the whole record. A word is what stands between two spaces of a folded, lowered prompt.
+#[derive(Clone, Default)]
+pub struct WordIndex {
+    prompts: HashMap<String, Vec<u32>>,
+}
+
+impl WordIndex {
+    /// Adds prompt `n`; the numbers only grow.
+    pub fn add(&mut self, n: u32, low: &str) {
+        for word in low.split(' ').filter(|w| !w.is_empty()) {
+            match self.prompts.get_mut(word) {
+                Some(held) if held.last() == Some(&n) => {}
+                Some(held) => held.push(n),
+                None => {
+                    self.prompts.insert(word.to_owned(), vec![n]);
+                }
+            }
+        }
+    }
+
+    /// The prompts holding `word`, oldest first.
+    pub fn holding(&self, word: &str) -> &[u32] {
+        self.prompts.get(word).map_or(&[], Vec::as_slice)
+    }
+
+    /// The prompts `span` can stand in, oldest first. A quote may start or end inside a word, so only a word with others of
+    /// its piece on both sides is looked up; None when it has none, and then every prompt must be asked.
+    pub fn may_hold(&self, span: &Span) -> Option<&[u32]> {
+        let inner = |piece| {
+            let words: Vec<&str> = str::split(piece, ' ').collect();
+            let last = words.len().saturating_sub(1);
+            words.into_iter().take(last).skip(1).map(|w| self.holding(w))
+        };
+        span.pieces.iter().flat_map(|p| inner(p.as_str())).min_by_key(|held| held.len())
+    }
+}
+
+crate::heap_size!(WordIndex; prompts);
+
+/// The one append every writer of the record makes, under its folder's lock where it checks an id first.
+pub fn append_rows(path: &Path, rows: &[serde_json::Value]) -> Result<usize, String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let Some(parent) = path.parent() else { return Ok(0) };
+    crate::fs::create_private_dirs(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let body: String = rows.iter().map(|row| crate::pyjson::dumps_spaced_utf8(&crate::pyjson::PyJson::from(row)) + "\n").collect();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true).create(true).mode(0o600);
+    let mut fh = crate::fs::open_no_follow(path, &mut opts, true).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !fh.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    fh.write_all(body.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(rows.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,5 +371,33 @@ mod tests {
         assert_eq!(record_path(g, Some("{fleet}/w.jsonl"), None), Path::new("/h/.fleet/w.jsonl"));
         assert_eq!(record_path(g, Some("~/w.jsonl"), Some("/home/x/")), Path::new("/home/x/w.jsonl"));
         assert_eq!(acts_path(Path::new("/r/words")), Path::new("/r/words.directives.jsonl"));
+    }
+
+    #[test]
+    fn a_message_no_model_answered_is_unread() {
+        let global = std::env::temp_dir().join(format!("second-time-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        let record = record_path(&global, None, None);
+        std::fs::write(&record, "12345\n").unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let day = "2026-12-22";
+        assert!(ReadState::unread(&global, day, now).unwrap().contains("read yet"), "no pass is not a zero");
+        let mut state = ReadState { record: record.to_string_lossy().into_owned(), offset: 6, ..ReadState::default() };
+        state.save(&global).unwrap();
+        assert_eq!(ReadState::load(&global).unwrap(), Some(state.clone()));
+        assert_eq!(ReadState::unread(&global, day, now), None, "every message read");
+        state.offset = 0;
+        state.save(&global).unwrap();
+        assert_eq!(ReadState::unread(&global, day, now), None, "words just written wait their turn");
+        assert!(ReadState::unread(&global, day, now + 3600.0).is_some(), "words nobody read in an hour");
+        state.why = "no route answered".into();
+        state.save(&global).unwrap();
+        assert_eq!(ReadState::unread(&global, day, now).as_deref(), Some("no route answered"));
+        state = ReadState { offset: 6, unread_days: BTreeMap::from([(day.to_owned(), 1)]), why: String::new(), ..state };
+        state.save(&global).unwrap();
+        assert!(ReadState::unread(&global, day, now).is_some(), "a passed message is unread on its day");
+        assert_eq!(ReadState::unread(&global, "2026-12-23", now), None, "and only on its day");
+        let _ = std::fs::remove_dir_all(&global);
     }
 }

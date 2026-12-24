@@ -28,7 +28,7 @@
 {"id":"invocation:shape:fleet creds --json","duty":10}
 {"id":"invocation:shape:fleet offpeak --json","duty":10}
 {"id":"invocation:shape:fleet capacity --help","duty":10}
-{"id":"invocation:shape:fleet capacity set fleet-main-morph-ultra-ds41f <n> --until <v> --because <v>","duty":10}
+{"id":"invocation:shape:fleet capacity set fleet-main-morph-demolc-ds41f <n> --until <v> --because <v>","duty":10}
 {"id":"invocation:shape:fleet capacity show <seat>","duty":10}
 {"id":"invocation:shape:fleet capacity stated","duty":10}
 {"id":"invocation:shape:fleet offpeak --apply","duty":10}

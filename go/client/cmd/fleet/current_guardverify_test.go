@@ -14,6 +14,7 @@ import (
 type guardFixture struct {
 	t                           *testing.T
 	repo, home, release, fleetd string
+	guard                       string // the fleetd a hook names: the release's own path; fleetd is the installer's, through live
 }
 
 func newGuardFixture(t *testing.T) *guardFixture {
@@ -26,7 +27,7 @@ func newGuardFixture(t *testing.T) *guardFixture {
 	if err := os.Symlink("releases/r1", filepath.Join(estate, "live")); err != nil {
 		t.Fatal(err)
 	}
-	f.fleetd = filepath.Join(estate, "live", "bin", "fleetd")
+	f.fleetd, f.guard = filepath.Join(estate, "live", "bin", "fleetd"), filepath.Join(f.release, "bin", "fleetd")
 	cmd := exec.Command("git", "init", "-q", f.repo)
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -99,10 +100,10 @@ func wantGuard(t *testing.T, got guardVerdict, state guardState, reason string) 
 func TestGuardChainArmedOnlyWhenEveryDoorIsTheSealedFleetGuard(t *testing.T) {
 	f := newGuardFixture(t)
 	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "pre-commit: no hook at")
-	f.arm(f.own(), f.fleetd)
+	f.arm(f.own(), f.guard)
 	got := verifyGuardChain(f.repo)
 	wantGuard(t, got, guardArmed, "")
-	if !got.armed() || len(got.Hooks) != len(guardDoors) || got.Hooks[3].Release != f.fleetd {
+	if !got.armed() || len(got.Hooks) != len(guardDoors) || got.Hooks[3].Release != f.guard {
 		t.Fatalf("hooks %+v", got.Hooks)
 	}
 	// One door short is not armed, whichever it is.
@@ -114,7 +115,7 @@ func TestGuardChainArmedOnlyWhenEveryDoorIsTheSealedFleetGuard(t *testing.T) {
 
 func TestGuardChainRefusesAnEditedOrForeignHook(t *testing.T) {
 	f := newGuardFixture(t)
-	f.arm(f.own(), f.fleetd)
+	f.arm(f.own(), f.guard)
 	pre := filepath.Join(f.own(), "pre-commit")
 	raw, _ := os.ReadFile(pre)
 	f.put(pre, strings.Replace(string(raw), "commit-guard rungs", "--version", 1), 0o755)
@@ -122,26 +123,26 @@ func TestGuardChainRefusesAnEditedOrForeignHook(t *testing.T) {
 	f.put(pre, "#!/bin/sh\nexit 0\n", 0o755)
 	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "not the fleet's native leak guard for pre-commit")
 	// A sealed guard of another door in this door's place is not this door's guard.
-	f.put(pre, sealed("pre-push", f.fleetd, ""), 0o755)
+	f.put(pre, sealed("pre-push", f.guard, ""), 0o755)
 	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "not the fleet's native leak guard for pre-commit")
 	prior := "#!/bin/sh\n" + guardManaged + "pre-commit leak-profile v15\n# native leak guard v1\nnative_release=" + f.release + "\n"
 	f.put(pre, prior, 0o755)
 	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "not the fleet's native leak guard for pre-commit")
-	f.put(pre, sealed("pre-commit", f.fleetd, ""), 0o644)
+	f.put(pre, sealed("pre-commit", f.guard, ""), 0o644)
 	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "is not executable")
 }
 
-func TestGuardChainTrustsOnlyThisFleetHomesLiveFleetd(t *testing.T) {
+func TestGuardChainTrustsOnlyAReleaseOfThisFleetHome(t *testing.T) {
 	f := newGuardFixture(t)
-	elsewhere := filepath.Join(filepath.Dir(f.home), "other", "live", "bin", "fleetd")
+	elsewhere := filepath.Join(filepath.Dir(f.home), "other", "releases", "r1", "bin", "fleetd")
 	f.put(elsewhere, "#!/bin/sh\n", 0o755)
 	f.arm(f.own(), elsewhere)
 	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "is not one of this fleet home's")
-	f.arm(f.own(), filepath.Join(f.release, "bin", "fleetd"))
-	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "is not an estate's live")
-	f.arm(f.own(), filepath.Join(f.home, "_global", "artifacts", "fleet", "gone", "live", "bin", "fleetd"))
-	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "is gone")
 	f.arm(f.own(), f.fleetd)
+	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "is no release's own releases/<sha>/bin/fleetd")
+	f.arm(f.own(), filepath.Join(f.home, "_global", "artifacts", "fleet", "runtime", "releases", "gone", "bin", "fleetd"))
+	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "is gone")
+	f.arm(f.own(), f.guard)
 	if err := os.Chmod(filepath.Join(f.release, "bin", "fleetd"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +156,7 @@ func TestGuardChainFollowsCoreHooksPathAndTheLandDoorChain(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
-	f.arm(f.own(), f.fleetd)
+	f.arm(f.own(), f.guard)
 	// The guard in the repository's own hooks is not what git runs while core.hooksPath names an empty directory.
 	wantGuard(t, verifyGuardChain(f.repo), guardNotArmed, "pre-commit: no hook at "+door)
 	landDoor := "#!/bin/sh\n" + landDoorHeader + "\nchain() { :; }\n" + landDoorChains[0] + "\nrefs=x\n" + landDoorChains[1] + "\n"
@@ -178,7 +179,7 @@ func TestGuardChainFollowsCoreHooksPathAndTheLandDoorChain(t *testing.T) {
 
 func TestGuardChainUnknownIsNeverArmed(t *testing.T) {
 	f := newGuardFixture(t)
-	f.arm(f.own(), f.fleetd)
+	f.arm(f.own(), f.guard)
 	guardFleetHome = func() (string, error) { return "", errors.New("no fleet home") }
 	got := verifyGuardChain(f.repo)
 	wantGuard(t, got, guardUnknown, "fleet home")

@@ -767,16 +767,48 @@ pub(crate) fn stale_daemons_note(proc_root: &Path, estate_root: &Path, live_sha:
     if stale.is_empty() {
         return String::new();
     }
-    let items: Vec<String> = stale
+    // One entry a unit and release, however many processes it runs; `follow status` lists every process.
+    let mut units: std::collections::BTreeMap<(&str, &str), Vec<u32>> = std::collections::BTreeMap::new();
+    for d in &stale { units.entry((&d.unit, &d.running_sha)).or_default().push(d.pid); }
+    let mut items: Vec<String> = units
         .iter()
-        .map(|d| {
-            format!(
-                "{}@{} (pid {})",
-                d.unit,
-                &d.running_sha[..d.running_sha.len().min(12)],
-                d.pid
-            )
+        .take(STALE_UNITS_NAMED)
+        .map(|((unit, sha), pids)| {
+            let more = if pids.len() > 1 { format!(" and {} more", pids.len() - 1) } else { String::new() };
+            format!("{unit}@{} (pid {}{more})", &sha[..sha.len().min(12)], pids[0])
         })
         .collect();
+    if units.len() > STALE_UNITS_NAMED { items.push(format!("{} more unit(s)", units.len() - STALE_UNITS_NAMED)); }
     format!("; stale resident daemons: {}", items.join(", "))
+}
+
+/// The most units the stale-daemon note names.
+const STALE_UNITS_NAMED: usize = 10;
+
+#[cfg(test)]
+mod stale_note_tests {
+    use super::*;
+
+    #[test]
+    fn the_stale_daemon_note_names_a_unit_once_and_stays_short() {
+        let root = std::env::temp_dir().join(format!("stale-note-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (proc_root, estate) = (root.join("proc"), root.join("estate"));
+        let (old, live) = ("a".repeat(40), "b".repeat(40));
+        fs::create_dir_all(estate.join("releases").join(&old)).unwrap();
+        let exe = estate.join("releases").join(&old).join("bin/fabd");
+        let mk = |pid: u32, unit: &str| {
+            let dir = proc_root.join(pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(&exe, dir.join("exe")).unwrap();
+            fs::write(dir.join("cgroup"), format!("0::/user.slice/app.slice/{unit}\n")).unwrap();
+        };
+        for pid in 100..160 { mk(pid, "fleet-aaa.service"); }
+        for n in 0..40 { mk(500 + n, &format!("fleet-check-{n:02}.service")); }
+        let said = stale_daemons_note(&proc_root, &estate, &live);
+        assert_eq!(said.matches("fleet-aaa.service").count(), 1, "{said}");
+        assert!(said.contains("(pid 100 and 59 more)") && said.contains("31 more unit(s)"), "{said}");
+        assert!(said.len() < 1000, "{} characters", said.len());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

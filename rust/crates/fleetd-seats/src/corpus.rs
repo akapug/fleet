@@ -15,13 +15,13 @@
 //!   corpus.claude_cleanup_days, so Claude Code's own cleanup never deletes a transcript before it is copied. A settings
 //!   file outside the fleet home is the user's: it is raised only when their settings name that key, else said and left.
 
-use fleetd_infra::fs::{open_no_follow, read_no_follow, statvfs, LockGuard};
+use fleetd_infra::fs::{configwrite, open_no_follow, read_no_follow, statvfs, LockGuard};
 use fleetd_infra::text::repr as py_repr;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -530,6 +530,7 @@ fn load_manifest(dest: &str) -> Result<Map<String, Value>, Refused> {
 }
 
 /// json.dumps(doc) through one atomic rename.
+// writes: ~/corpus-archive; shipped corpus.argv
 fn save_json(path: &Path, doc: &Value) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -673,6 +674,7 @@ fn prefix_sha(old: &Path, new: &Path, buf: usize) -> io::Result<Option<String>> 
 /// THE ONE removal of an archived snapshot: old goes only when prefix_sha proves its bytes an exact prefix of new, a
 /// different file. The removal row is appended to condense.jsonl and fsynced, with every directory from the kept
 /// snapshot and the log to the root, BEFORE the remove. -> the removed size, or None when old stays.
+// writes: ~/corpus-archive; shipped corpus.argv
 fn drop_superseded(dest: &str, old: &Path, new: &Path, why: &str, buf: usize) -> Option<u64> {
     let receipt = state_path(dest, CONDENSED).ok()?;
     let size = fs::symlink_metadata(old).ok()?.len();
@@ -718,6 +720,7 @@ fn drop_superseded(dest: &str, old: &Path, new: &Path, why: &str, buf: usize) ->
 }
 
 /// Link scratch tmp into <dest>/<date>/<rel>, or the first free <date>.<n>/<rel>: never over another file.
+// writes: ~/corpus-archive; shipped corpus.argv
 fn land(tmp: &Path, dest: &str, date: &str, rel: &str) -> io::Result<PathBuf> {
     for n in 0u64.. {
         let daily = if n == 0 { date.to_string() } else { format!("{date}.{n}") };
@@ -747,6 +750,7 @@ enum Landed {
 /// One transcript into the dated archive: stream-copied hashing en route into scratch, fsynced, then linked no-clobber
 /// into the first free slot. A hash equal to the recorded one means the bytes are archived already (mtime churn): the
 /// scratch goes and the cursor is refreshed.
+// writes: ~/corpus-archive; shipped corpus.argv
 fn copy_one(row: &Row, dest: &str, date: &str, man: &mut Map<String, Value>, refs: &mut HashMap<String, Vec<String>>,
             cost: &mut Cost, st: &Settings) -> io::Result<(Landed, u64)> {
     let prev = man.get(&row.p).and_then(Value::as_object).cloned().unwrap_or_default();
@@ -872,118 +876,50 @@ fn retention_reading(config_dir: &str, want: i64) -> (&'static str, String) {
     }
 }
 
-/// Write text over path in one rename, only while path still is the file st read (None: still absent).
-fn swap_in(path: &Path, text: &str, st: Option<&fs::Metadata>) -> io::Result<bool> {
-    let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
-    let mode = st.map(|s| s.mode() & 0o7777).unwrap_or(0o666);
-    let result = (|| -> io::Result<bool> {
-        let mut f = open_no_follow(&tmp, OpenOptions::new().write(true).create_new(true).mode(mode), false)?;
-        if st.is_some() {
-            f.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        f.write_all(text.as_bytes())?;
-        f.flush()?;
-        f.sync_all()?;
-        drop(f);
-        match st {
-            None => match fs::hard_link(&tmp, path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-                Err(e) => return Err(e),
-            },
-            Some(st) => {
-                let cur = fs::metadata(path)?;
-                if (cur.ino(), cur.len(), mtime_ns(&cur)) != (st.ino(), st.len(), mtime_ns(st)) {
-                    return Ok(false);
-                }
-                fs::rename(&tmp, path)?;
-            }
-        }
-        if let Some(parent) = path.parent() {
-            fsync_dir(parent)?;
-        }
-        Ok(true)
-    })();
-    if fs::symlink_metadata(&tmp).is_ok() {
-        let _ = fs::remove_file(&tmp); // own scratch only
-    }
-    result
-}
-
 /// Raise one config dir's settings.json cleanupPeriodDays to at least want; never lowers a larger value, keeps every
 /// other key and the mode, writes through a symlinked settings.json -> (state, detail). `copy` first leaves the one copy
 /// fleet keeps beside a file of the user's (crate::seathooks::BACKUP_SUFFIX).
-fn ensure_claude_retention(config_dir: &str, want: i64, copy: bool) -> (&'static str, String) {
+/// It goes through the config writer, as every other writer of a home's settings.json does.
+// writes: <claude home>/settings.json; named corpus.claude_cleanup_days
+fn ensure_claude_retention(config_dir: &str, want: i64, copy: bool, backups: &Path) -> (&'static str, String) {
     use fleetd_infra::pyjson::PyJson;
     if !is_dir(config_dir) {
         return ("fail", format!("{config_dir} is not a directory"));
     }
     let path = PathBuf::from(realpath(&join(config_dir, "settings.json")));
     let shown = path.display().to_string();
-    let attempt = || -> io::Result<Option<(&'static str, String)>> {
-        let (raw, st) = match open_no_follow(&path, OpenOptions::new().read(true), true) {
-            Ok(mut f) => {
-                let st = f.metadata()?;
-                let mut b = Vec::new();
-                f.read_to_end(&mut b)?;
-                (Some(b), Some(st))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
-            Err(e) => return Err(e),
-        };
-        let mut body = match &raw {
-            Some(b) if !b.is_empty() => fleetd_infra::pyjson::loads(&String::from_utf8_lossy(b))
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "settings.json does not parse"))?,
-            _ => PyJson::Object(Vec::new()),
+    let (mut said, mut locked) = (("fail", String::new()), false);
+    let saved = configwrite::update(&path, "json", backups, |got| {
+        let mut body = if got.content.is_empty() { PyJson::Object(Vec::new()) } else {
+            fleetd_infra::pyjson::loads(&got.content).ok_or_else(|| format!("{shown} does not parse; left untouched"))?
         };
         if !matches!(body, PyJson::Object(_)) {
-            return Ok(Some(("fail", format!("{shown} root is not an object; left untouched"))));
+            return Err(format!("{shown} root is not an object; left untouched"));
         }
         let held = body.get(RETENTION_KEY).cloned();
-        if let Some(d) = held.as_ref().and_then(days) {
-            if d >= want as f64 {
-                return Ok(Some(("ok", format!("{shown} {RETENTION_KEY}={}", py_str(held.as_ref())))));
-            }
+        if held.as_ref().and_then(days).is_some_and(|d| d >= want as f64) {
+            said = ("ok", format!("{shown} {RETENTION_KEY}={}", py_str(held.as_ref())));
+            return Ok(None);
         }
-        if let (true, Some(raw), Some(st)) = (copy, &raw, &st) {
-            let beside = PathBuf::from(format!("{shown}{}", crate::seathooks::BACKUP_SUFFIX));
-            match open_no_follow(&beside, OpenOptions::new().write(true).create_new(true).mode(st.mode() & 0o777), false) {
-                Ok(mut kept) => {
-                    kept.set_permissions(fs::Permissions::from_mode(st.mode() & 0o777))?;
-                    kept.write_all(raw)?;
-                    kept.sync_all()?;
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
+        // The first look is before the lock: the copy waits for the second.
+        if copy && locked && got.exists && !crate::seathooks::has_copy(&path) {
+            crate::seathooks::keep_copy(&path, &got.content)?;
         }
+        locked = true;
         body.set(RETENTION_KEY, PyJson::int(want));
-        let mut text = String::new();
-        text.push_str(&fleetd_infra::pyjson::dumps_indented_utf8(&body, 2));
-        text.push('\n');
-        if swap_in(&path, &text, st.as_ref())? {
-            let was = match &held {
-                None => "absent".to_string(),
-                Some(v) => fleetd_infra::pyjson::dumps_spaced(v),
-            };
-            let state = if st.is_none() { "created" } else { "raised" };
-            return Ok(Some((state, format!("{shown} {RETENTION_KEY} {was} -> {want}"))));
-        }
-        Ok(None)
-    };
-    for _ in 0..3 {
-        match attempt() {
-            Ok(Some(done)) => return done,
-            Ok(None) => continue,
-            Err(e) => return ("fail", format!("{config_dir}: OSError: {e}")),
-        }
+        let was = held.as_ref().map_or_else(|| "absent".to_string(), fleetd_infra::pyjson::dumps_spaced);
+        said = (if got.exists { "raised" } else { "created" }, format!("{shown} {RETENTION_KEY} {was} -> {want}"));
+        Ok(Some(fleetd_infra::pyjson::dumps_indented_utf8(&body, 2) + "\n"))
+    });
+    match saved {
+        Ok(_) => said,
+        Err(why) => ("fail", format!("{config_dir}: {why}")),
     }
-    ("fail", format!("{shown} kept changing under the write; tried 3 times"))
 }
 
 /// ensure_claude_retention over the census; apply=false plans read only. A settings file whose real path is outside
 /// `fleet_home` is the user's and is only read, unless their settings name the key (0.1.2 raised every one).
-fn retention_heal(dirs: &[(String, String)], fleet_home: &str, st: &Settings, apply: bool) -> Vec<(String, String, String, String)> {
+fn retention_heal(dirs: &[(String, String)], fleet_home: &str, st: &Settings, apply: bool, backups: Result<&Path, &str>) -> Vec<(String, String, String, String)> {
     let (want, own) = (st.claude_cleanup_days, realpath(fleet_home));
     dirs.iter()
         .map(|(label, path)| {
@@ -993,7 +929,7 @@ fn retention_heal(dirs: &[(String, String)], fleet_home: &str, st: &Settings, ap
                 let detail = format!("{path}/settings.json is yours, left as it is ({RETENTION_KEY}={held})");
                 (label.clone(), path.clone(), LEFT.to_string(), detail)
             } else if apply {
-                let (state, detail) = ensure_claude_retention(path, want, users);
+                let (state, detail) = backups.map_or_else(|why| ("fail", why.to_owned()), |dir| ensure_claude_retention(path, want, users, dir));
                 (label.clone(), path.clone(), state.to_string(), detail)
             } else {
                 let state = if reading == "ok" { "ok" } else { "would-raise" };
@@ -1024,9 +960,12 @@ struct Report {
 
 /// The verb's engine; copies only when not dry. Per-file fail-open; the manifest is saved even on a partial run, and
 /// errored files stay out of it so they retry.
-fn backup(dest: &str, specs: &[Spec], dirs: &[(String, String)], fleet_home: &str, st: &Settings, dry: bool, now: f64) -> Result<Report, Refused> {
+// writes: ~/corpus-archive; shipped corpus.argv
+fn backup(dest: &str, specs: &[Spec], dirs: &[(String, String)], global_dir: &str, st: &Settings, dry: bool, now: f64) -> Result<Report, Refused> {
     state_path(dest, "manifest.json")?; // refuse an older-only state before any write
-    let heal = retention_heal(dirs, fleet_home, st, !dry);
+    let words = crate::duty::hook_settings(Path::new(global_dir));
+    let backups = crate::seathooks::backups_dir(&words);
+    let heal = retention_heal(dirs, &parent(global_dir), st, !dry, backups.as_deref().map_err(String::as_str));
     let started = Instant::now();
     let mut cost = Cost::default();
     if !dry {
@@ -1201,7 +1140,7 @@ pub fn main(args: &[String], environ: Environ, fleet_home: Option<PathBuf>, sett
     let dest = absolute(&expanduser(&dest_raw, environ));
     let dirs = claude_config_dirs(&user_home, &state_root, &st);
     let specs = source_specs(&user_home, &state_root, environ, &st, tmp_roots);
-    let rep = match backup(&dest, &specs, &dirs, &fleet_home, &st, dry, now) {
+    let rep = match backup(&dest, &specs, &dirs, &state_root, &st, dry, now) {
         Ok(rep) => rep,
         Err(Refused(why)) => {
             let _ = writeln!(err, "fleet corpus backup: REFUSED: {why}");

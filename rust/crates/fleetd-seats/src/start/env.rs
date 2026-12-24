@@ -1,16 +1,19 @@
 
+use crate::host::orca::STATUS_PLUGIN;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 pub const STRIPPED: [&str; 6] = ["CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"];
-pub const SCRUBBED: [&str; 4] = ["FLEET_FOLLOW_ACCOUNT", "FLEET_WORK_INTEGRATOR", "FAB_WORK_INTEGRATOR", "MELD_WORK_INTEGRATOR"];
+pub const SCRUBBED: [&str; 5] = ["FLEET_FOLLOW_ACCOUNT", "FLEET_WORK_INTEGRATOR", "FAB_WORK_INTEGRATOR", "MELD_WORK_INTEGRATOR", crate::harnesskeys::ACCOUNT_DIALOG_OFF];
 /// The ambient vendor keys, builders MCP keys, inherited profiles, room pins and leak surfaces a host unsets at every start.
 pub const LAUNCH_UNSET_KEY: &str = "seats.launch_unset";
 pub const ROLE_ENV: &str = "FLEET_SEAT_ROLE";
 pub const PLUGIN_DIRS_ENV: &str = "CLAUDE_CODE_PLUGIN_DIRS";
 pub const CARRY_PLUGIN_KEY: &str = "carry.plugin_dir";
+/// The seats that load fleet's plugin for the Orca window their pane is in: seat names, `*` all, empty none.
+pub const ORCA_STATUS_KEY: &str = "seats.orca_status_hooks";
 /// The release estate root (fleetd-seats duty/settings `release_roots` reads the same key) and its shipped default, so the
 /// carry plugin resolves from the release the install runs.
 const ESTATE_ROOT_KEY: &str = "release.follow.estate_root";
@@ -19,8 +22,26 @@ const DEFAULT_ESTATE_ROOT: &str = "{global}/artifacts/fleet/runtime";
 pub const SUBAGENT_MODEL_ENV: &str = "CLAUDE_CODE_SUBAGENT_MODEL";
 /// A headless helper's marker carried from its start to its hook calls: the hooks duty promotes it to the payload's
 /// `agent_id`/`agent_type` (the fields a Claude subagent's own hook payload carries), so every hook treats the helper
-/// as a child agent of its seat, never as the seat's main process.
+/// as a child agent of its seat, never as the seat's main process. It is a marker OF the helper's own start and nothing
+/// else: a start that is not that helper sheds it ([`HELPER_AGENT_ENV`] is not in [`unset_names`], so nothing else can
+/// put it back), the way [`ROLE_ENV`] sheds for anyone but a recorded lead (start.rs `start_env::role`).
 pub const HELPER_AGENT_ENV: &str = "FLEET_HELPER_AGENT";
+/// The extra request headers Claude Code sends, one `Name: value` a line.
+pub const CUSTOM_HEADERS_ENV: &str = "ANTHROPIC_CUSTOM_HEADERS";
+/// The header that names a headless helper's row to the seat's local gate, which marks no other session: without it
+/// a `claude -p` looks like the seat's main chat there and goes before it.
+pub const RUNNER_HEADER: &str = "x-fleet-runner";
+
+/// Name ROW to the local gate a Claude helper's start goes through; a start with no such gate, so a vendor's, gets nothing.
+/// Headers already set stay. The row's id keeps letters, digits, `/` and `-` alone, so it can add no header of its own.
+pub fn mark_runner(env: &mut BTreeMap<String, String>, row: &str) {
+    let row: String = row.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-')).collect();
+    if row.is_empty() || !env.get("ANTHROPIC_BASE_URL").is_some_and(|url| crate::proxytriple::on_loopback(url)) { return; }
+    let headers = env.entry(CUSTOM_HEADERS_ENV.to_owned()).or_default();
+    if !headers.is_empty() { headers.push('\n'); }
+    headers.push_str(&format!("{RUNNER_HEADER}: {row}"));
+}
+
 pub const MODEL_LABEL: &str = "FLEET_MODEL_ID";
 pub const LSP_KEY: &str = "seat.lsp_memory_max_mb";
 pub const LSP_ENV: &str = "FLEET_LSP_MEMORY_MAX_MB";
@@ -96,6 +117,15 @@ pub fn family_model_in(record: &Map<String, Value>, oauth: &[String]) -> Option<
     })
 }
 
+pub fn tier_pins(settings: &Map<String, Value>) -> BTreeMap<String, String> {
+    words(settings, "seat.model_tier_models").iter().filter_map(|w| w.split_once('=')).filter_map(|(tier, id)| {
+        let tier = tier.trim().to_ascii_uppercase();
+        let id = id.trim();
+        let reads = matches!(tier.as_str(), "OPUS" | "SONNET" | "HAIKU" | "FABLE") && !id.is_empty() && !id.contains(|c: char| c.is_whitespace() || c.is_control());
+        reads.then(|| (format!("ANTHROPIC_DEFAULT_{tier}_MODEL"), id.to_owned()))
+    }).collect()
+}
+
 fn expand(path: &str) -> String {
     match path.strip_prefix("~/") {
         Some(rest) => std::env::var("HOME").map_or_else(|_| path.to_owned(), |h| format!("{}/{rest}", h.trim_end_matches('/'))),
@@ -136,27 +166,32 @@ pub fn carry_source(global: &std::path::Path, settings: &Map<String, Value>) -> 
 
 fn carry_source_with_release(global: &std::path::Path, settings: &Map<String, Value>, release: Option<&Path>) -> String {
     let named = plugin_folder(settings, CARRY_PLUGIN_KEY);
-    if !named.is_empty() { return named; }
-    if let Some(installed) = running_release_carry_folder_at(release) { return installed; }
+    if named.is_empty() { shipped_plugin(global, settings, release, "fleet-carry") } else { named }
+}
+
+/// The folder of the plugin `name` a release ships: the running release's estate, else the settings' (see
+/// [`carry_folder`]); empty when neither holds it.
+fn shipped_plugin(global: &Path, settings: &Map<String, Value>, release: Option<&Path>, name: &str) -> String {
+    if let Some(installed) = running_release_plugin_at(release, name) { return installed; }
     let raw = text(settings.get(ESTATE_ROOT_KEY))
         .or_else(|| text(settings.get(ESTATE_ROOT_LEGACY_KEY)))
         .unwrap_or(DEFAULT_ESTATE_ROOT);
     let root = raw.replace("{global}", &global.to_string_lossy());
     let root = expand(&root);
     let root = if root.starts_with('/') { root } else { format!("{}/{}", global.to_string_lossy(), root) };
-    let shipped = format!("{}/live/plugins/fleet-carry", root.trim_end_matches('/'));
+    let shipped = format!("{}/live/plugins/{name}", root.trim_end_matches('/'));
     if std::path::Path::new(&shipped).join(".claude-plugin/plugin.json").is_file() { shipped } else { String::new() }
 }
 
-/// [`carry_folder_with_release`]'s running-release leg: `<estate>/live/plugins/fleet-carry`, the
+/// [`shipped_plugin`]'s running-release leg: `<estate>/live/plugins/<name>`, the
 /// estate the release tree's grandparent (`<estate>/releases/<sha>`), `live` naming the serving
 /// release in both the hub's and a stranger's install layout — so a release flip's old front still
 /// answers for the release now serving. None outside an installed layout, or when the folder holds
 /// no `.claude-plugin/plugin.json`.
-fn running_release_carry_folder_at(release: Option<&Path>) -> Option<String> {
+fn running_release_plugin_at(release: Option<&Path>, name: &str) -> Option<String> {
     let release = release?;
     let estate = release.parent()?.parent()?;
-    let candidate = estate.join("live/plugins/fleet-carry");
+    let candidate = estate.join("live/plugins").join(name);
     candidate.join(".claude-plugin/plugin.json").is_file().then(|| candidate.to_string_lossy().into_owned())
 }
 
@@ -228,7 +263,7 @@ pub fn plugin_dirs(global: &std::path::Path, settings: &Map<String, Value>, load
     let carry = carry_folder(global, settings);
     let ours: Vec<&str> = [cv.as_str(), carry.as_str()].into_iter().filter(|f| !f.is_empty()).collect();
     let Some(inherited) = inherited else { return if loads.is_empty() { PluginDirs::Leave } else { PluginDirs::Set(loads.join(":")) }; };
-    let mut dirs: Vec<&str> = inherited.split(':').filter(|d| !d.is_empty() && !ours.contains(d) && sealed_plugin(d).is_none()).collect();
+    let mut dirs: Vec<&str> = inherited.split(':').filter(|d| !d.is_empty() && !ours.contains(d) && !is_plugin(d, STATUS_PLUGIN) && sealed_plugin(d).is_none()).collect();
     dirs.extend(loads.iter().map(String::as_str));
     if dirs.is_empty() { PluginDirs::Unset } else { PluginDirs::Set(dirs.join(":")) }
 }
@@ -242,23 +277,43 @@ pub fn loadable(folders: impl IntoIterator<Item = String>) -> Vec<String> {
 
 /// The folders this seat loads as the settings and the release name them, before [`out_of_seal`] moves a sealed one to
 /// its copy: what a start materializes (crate::duty::plugin_copy::loads) into the list [`plugin_dirs`] and
-/// [`merge_saved_plugin_dirs`] take.
-pub fn decided_sources(seat: &str, global: &std::path::Path, settings: &Map<String, Value>, carries: bool) -> Vec<String> {
+/// [`merge_saved_plugin_dirs`] take. `status` is the plugin the pane host answered for this seat
+/// ([`crate::host::PaneHost::status_plugin`]).
+pub fn decided_sources(seat: &str, global: &std::path::Path, settings: &Map<String, Value>, carries: bool, status: Option<&str>) -> Vec<String> {
     let cv = plugin_folder(settings, "precompute.cv_plugin");
     let carry = carry_source(global, settings);
     let named = !cv.is_empty() && words(settings, "precompute.cv_seats").iter().any(|s| s == seat);
-    [(cv, named), (carry, carries)].into_iter().filter(|(folder, wanted)| *wanted && !folder.is_empty()).map(|(folder, _)| folder).collect()
+    let status = status.map(|name| shipped_plugin(global, settings, crate::identity::running_release_root().as_deref(), name)).unwrap_or_default();
+    [(cv, named), (carry, carries), (status, true)].into_iter().filter(|(folder, wanted)| *wanted && !folder.is_empty()).map(|(folder, _)| folder).collect()
+}
+
+/// Whether `folder` is a copy of the plugin `name`, whichever release or estate it stands in.
+fn is_plugin(folder: &str, name: &str) -> bool { Path::new(folder).file_name().is_some_and(|f| f == name) }
+
+/// Whether this seat's start asks its pane host for a status plugin: [`ORCA_STATUS_KEY`] names it, and Orca's own hooks
+/// neither stand in its config home nor ride one of `lists` (the plugin lists this start knows). Orca puts them into the
+/// homes it manages, and a home that has them gets nothing twice; one whose settings do not read may have them, an Err.
+pub fn wants_status_plugin(seat: &str, record: &Map<String, Value>, settings: &Map<String, Value>, lists: &[Option<&str>]) -> Result<bool, String> {
+    if !words(settings, ORCA_STATUS_KEY).iter().any(|s| s == seat || s == "*") { return Ok(false); }
+    if lists.iter().flatten().any(|list| list.split(':').any(|d| is_plugin(d, "orca-status-hooks"))) { return Ok(false); }
+    let Some(home) = text(record.get("config_home")) else { return Ok(false) };
+    let held = Path::new(home).join("settings.json");
+    let unread = |e: std::io::Error| format!("{} did not read ({e}), so it may hold Orca's hooks: no status plugin is loaded", held.display());
+    if !held.try_exists().map_err(unread)? { return Ok(true); }
+    let bytes = held.canonicalize().and_then(|file| fleetd_infra::fs::read_regular(&file)).map_err(unread)?;
+    Ok(!String::from_utf8_lossy(&bytes).contains(".orca/agent-hooks"))
 }
 
 /// A \`CLAUDE_CODE_PLUGIN_DIRS\` the seat record saved rides over the list the start computed (it is not a refused name,
 /// recipe::SEAT_ENV_REFUSED), so a stale saved list used to REPLACE the folders this start decided: the seat carried
 /// \`FLEET_CARRY_DIR\` and the function hooks while no plugin folder loaded. Keep both lists — \`ours\` first, then the saved
 /// folders \`ours\` does not already name, each listed once. A saved folder inside a sealed release ([`sealed_plugin`]:
-/// a list saved before launches loaded the copy) is dropped, never handed to the harness to write into.
+/// a list saved before launches loaded the copy) is dropped, never handed to the harness to write into, and so is a saved
+/// copy of the status plugin: only this start's own answer loads it, so taking a seat off its setting is enough.
 pub fn merge_saved_plugin_dirs(ours: &[String], saved: &str) -> String {
     let mut dirs: Vec<&str> = ours.iter().map(String::as_str).collect();
     for folder in saved.split(':') {
-        if !folder.is_empty() && !dirs.contains(&folder) && sealed_plugin(folder).is_none() { dirs.push(folder); }
+        if !folder.is_empty() && !dirs.contains(&folder) && !is_plugin(folder, STATUS_PLUGIN) && sealed_plugin(folder).is_none() { dirs.push(folder); }
     }
     dirs.join(":")
 }
@@ -648,6 +703,15 @@ pub fn real_host(proc_root: &Path) -> (PathBuf, PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_homes_own_word_turns_the_account_question_off() {
+        let off = crate::harnesskeys::ACCOUNT_DIALOG_OFF;
+        let record = serde_json::json!({"launch_env": {off: "1", "MINE": "y"}}).as_object().unwrap().clone();
+        assert!(unset_names(&Map::new(), &record).iter().any(|n| n == off));
+        assert_eq!(crate::recipe::adopted_env(&record).into_keys().collect::<Vec<_>>(), ["MINE"]);
+        assert!(crate::recipe::SEAT_ENV_REFUSED.contains(&off));
+    }
     use serde_json::json;
 
     fn tmp(tag: &str) -> PathBuf {
@@ -781,16 +845,16 @@ mod tests {
         std::fs::write(plugin.join(".claude-plugin/plugin.json"), "{}").unwrap();
         std::os::unix::fs::symlink(&release, estate.join("live")).unwrap();
         let want = estate.join("live/plugins/fleet-carry").to_string_lossy().into_owned();
-        assert_eq!(running_release_carry_folder_at(Some(&release)).as_deref(), Some(want.as_str()));
-        assert_eq!(running_release_carry_folder_at(None), None, "no running release, no guess");
+        assert_eq!(running_release_plugin_at(Some(&release), "fleet-carry").as_deref(), Some(want.as_str()));
+        assert_eq!(running_release_plugin_at(None, "fleet-carry"), None, "no running release, no guess");
         // a tree whose estate ships no plugin resolves nothing either way
         let bare = t.join("bare/releases/0123456789abcdef");
         std::fs::create_dir_all(bare.join("bin")).unwrap();
         std::os::unix::fs::symlink(&bare, t.join("bare/live")).unwrap();
-        assert_eq!(running_release_carry_folder_at(Some(&bare)), None);
+        assert_eq!(running_release_plugin_at(Some(&bare), "fleet-carry"), None);
         // no plugin.json under live: nothing resolves through the release either
         std::fs::remove_file(estate.join("live/plugins/fleet-carry/.claude-plugin/plugin.json")).unwrap();
-        assert_eq!(running_release_carry_folder_at(Some(&release)), None);
+        assert_eq!(running_release_plugin_at(Some(&release), "fleet-carry"), None);
     }
 
     #[test]
@@ -802,7 +866,7 @@ mod tests {
         let c = carry.to_string_lossy().into_owned();
         let mut s = Map::new();
         s.insert(CARRY_PLUGIN_KEY.to_owned(), json!(c));
-        let loads = |s: &Map<String, Value>, carries| loadable(decided_sources("s", &t, s, carries).into_iter().map(|f| out_of_seal(&t, f)));
+        let loads = |s: &Map<String, Value>, carries| loadable(decided_sources("s", &t, s, carries, None).into_iter().map(|f| out_of_seal(&t, f)));
         assert_eq!(plugin_dirs(&t, &s, &loads(&s, true), None), PluginDirs::Set(c.clone()));
         assert_eq!(plugin_dirs(&t, &s, &loads(&s, false), None), PluginDirs::Leave);
         assert_eq!(plugin_dirs(&t, &s, &loads(&s, false), Some(&format!("/orca/view:{c}"))), PluginDirs::Set("/orca/view".into()));
@@ -826,9 +890,9 @@ mod tests {
         let c = carry.to_string_lossy().into_owned();
         let mut s = Map::new();
         s.insert(CARRY_PLUGIN_KEY.to_owned(), json!(c.clone()));
-        let ours = loadable(decided_sources("s", &t, &s, true));
+        let ours = loadable(decided_sources("s", &t, &s, true, None));
         assert_eq!(ours, vec![c.clone()], "the carry folder is what this start decided");
-        assert!(loadable(decided_sources("s", &t, &s, false)).is_empty(), "a seat that does not carry decides no folder");
+        assert!(loadable(decided_sources("s", &t, &s, false, None)).is_empty(), "a seat that does not carry decides no folder");
         // A saved list that never heard of the carry folder must not drop it, and must not double it either.
         assert_eq!(merge_saved_plugin_dirs(&ours, "/orca/view"), format!("{c}:/orca/view"), "ours leads, the saved list rides behind");
         assert_eq!(merge_saved_plugin_dirs(&ours, &format!("{c}:/orca/view")), format!("{c}:/orca/view"), "listed once, not twice");

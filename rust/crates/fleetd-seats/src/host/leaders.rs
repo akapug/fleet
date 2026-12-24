@@ -6,6 +6,7 @@
 //! UNREADABLE IS UNKNOWN. A log that will not read adds nothing (the map keeps what earlier looks read), and a pid whose
 //! birth will not read leads nothing: the leader is `None`, never a guess.
 
+use fleetd_infra::filecache::FileStamp;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
@@ -28,32 +29,18 @@ pub fn daemon_log(user_data: &str) -> PathBuf {
     DAEMON_LOG.iter().fold(PathBuf::from(user_data), |path, part| path.join(part))
 }
 
-const CURSOR_RACY_S: f64 = 2.0;
 const HEAD_READ_BUF_BYTES: usize = 512;
-type CursorStamp = (u64, u64, u64, u32, i128, i128);
 
-fn cursor_stat(path: &Path) -> Option<(CursorStamp, bool)> {
-    use std::os::unix::fs::MetadataExt;
-    // Follow symlinks on purpose, matching `head_of` and `Tail::read`.
-    let m = std::fs::metadata(path).ok()?;
-    if !m.is_file() {
-        return None;
-    }
-    let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
-    let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
-    let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
-    let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
-        .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    let settled = now - changed >= CURSOR_RACY_S;
-    Some(((m.dev(), m.ino(), m.len(), m.mode(), mtime_ns, ctime_ns), settled))
+/// Follows a link on purpose, matching `head_of` and `Tail::read`.
+fn followed_stat(path: &Path) -> Option<(FileStamp, bool)> {
+    std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|m| fleetd_infra::filecache::meta_stamp(&m))
 }
 
-/// A cursor on one of the log's names that also knows the generation it is reading by its first line.
 struct Cursor {
     path: PathBuf,
     tail: Tail,
     head: Vec<u8>,
-    last_stamp: Option<CursorStamp>,
+    last_stamp: Option<FileStamp>,
 }
 
 impl Cursor {
@@ -63,10 +50,10 @@ impl Cursor {
 
     /// The whole lines appended since the last look, at most `max` bytes; a new generation is read from its start.
     fn read(&mut self, max: u64) -> io::Result<Vec<u8>> {
-        let before = cursor_stat(&self.path);
+        let before = followed_stat(&self.path);
         if self.tail.at() > 0 && !self.head.is_empty() {
             if let Some((stamp, true)) = before {
-                if self.last_stamp == Some(stamp) && self.tail.at() == stamp.2 {
+                if self.last_stamp == Some(stamp) && self.tail.at() == stamp.len {
                     return Ok(Vec::new());
                 }
             }
@@ -99,9 +86,9 @@ impl Cursor {
         }
         self.last_stamp = match before {
             Some((stamp, true))
-                if self.tail.at() == stamp.2
+                if self.tail.at() == stamp.len
                     && !self.head.is_empty()
-                    && cursor_stat(&self.path).is_some_and(|(after, settled)| settled && after == stamp) =>
+                    && followed_stat(&self.path).is_some_and(|(after, settled)| settled && after == stamp) =>
             {
                 Some(stamp)
             }

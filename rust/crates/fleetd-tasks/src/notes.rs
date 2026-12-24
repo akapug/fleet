@@ -292,10 +292,7 @@ impl Notes<'_> {
         &self,
         mutate: impl FnOnce(&mut Map<String, Value>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let held = self.lock();
-        let Some(_held) = held else {
-            return Err("fleet notes are locked by another writer (or the lock could not be taken) — nothing written".into());
-        };
+        let _held = self.lock().map_err(|why| format!("fleet notes are locked — nothing written: {why}"))?;
         let mut notes = self.read_strict()?;
         let out = mutate(&mut notes)?;
         let mut text =
@@ -306,21 +303,23 @@ impl Notes<'_> {
         Ok(out)
     }
 
-    fn lock(&self) -> Option<LockGuard> {
-        let parent = self.path.parent()?;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .ok()?;
+    fn lock(&self) -> Result<LockGuard, String> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| format!("{} could not be made ({e})", parent.display()))?;
+        }
         if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return None;
+            return Err(format!("{} is a symlink, and the notes must be a file", self.path.display()));
         }
         let lock = PathBuf::from(format!("{}.lock", self.path.display()));
         let deadline = Instant::now()
             .checked_add(self.st.ledger.lock_wait)
             .unwrap_or_else(|| Instant::now() + std::time::Duration::from_secs(3600));
-        LockGuard::exclusive_until(&lock, deadline, self.st.ledger.lock_poll).ok()
+        LockGuard::exclusive_until(&lock, deadline, self.st.ledger.lock_poll)
+            .map_err(|e| fleetd_infra::fs::lock_refusal(&lock, &e, "another writer holds the lock"))
     }
 
     fn list(&self, as_json: bool) -> Answer {
@@ -911,7 +910,7 @@ mod hardening_w3_tests {
         let b = Bounds::of(&st);
         let notes = Notes { path: dir.join("notes.json"), receipts: None, st: &st, b: &b };
         let guard = notes.lock();
-        assert!(guard.is_some());
+        assert!(guard.is_ok(), "{:?}", guard.as_ref().err());
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }

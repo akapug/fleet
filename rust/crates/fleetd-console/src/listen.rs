@@ -2,11 +2,10 @@
 
 use crate::door::OwnerDoor;
 use crate::http::{write_http_response, Console, HttpResponse};
-use fleetd_infra::accept::{shutdown_tcp_listener, AcceptLimits, Acceptor};
+use fleetd_infra::accept::shutdown_tcp_listener;
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -187,6 +186,25 @@ pub fn host_is_name(host_header: &str, name: &str, port: u16) -> bool {
     matches!(split_host(host_header), Some((got, Some(p))) if p == port && got == name)
 }
 
+/// The port a browser leaves out of an `https` address, its Host and its Origin.
+const HTTPS_PORT: u16 = 443;
+
+/// The TLS door's address as a browser spells it: `https://NAME:PORT`, and no port on 443.
+pub fn https_base(name: &str, port: u16) -> String {
+    let name = host_printable(name);
+    if port == HTTPS_PORT { format!("https://{name}") } else { format!("https://{name}:{port}") }
+}
+
+/// The Host a TLS listener on `port` checks: a Host without a port names 443 there and nowhere else, so on every other
+/// port it is still refused by [`host_is_name`] and [`host_allowed`].
+pub fn tls_host(host_header: &str, port: u16) -> std::borrow::Cow<'_, str> {
+    if port == HTTPS_PORT && matches!(split_host(host_header), Some((_, None))) {
+        format!("{}:{HTTPS_PORT}", host_header.trim()).into()
+    } else {
+        host_header.into()
+    }
+}
+
 /// True when `name` (a Host's lowercase name) is a loopback spelling or the console's own `host_name`.
 pub fn is_local_name(name: &str, host_name: &str) -> bool {
     is_loopback_name(name) || (!host_name.is_empty() && name == host_name)
@@ -284,10 +302,6 @@ impl ConnectionLimiter {
     pub fn try_admit_stream(self: &Arc<Self>, max_streams: usize) -> Option<StreamGuard> {
         try_inc(&self.streams, max_streams).then(|| StreamGuard { limiter: Arc::clone(self) })
     }
-}
-
-pub fn bind_local_ipc(socket: &Path, limits: AcceptLimits) -> Result<Arc<Acceptor>, String> {
-    Acceptor::bind(socket.to_path_buf(), limits)
 }
 
 /// Running TCP HTTP listener handle with clean shutdown on `stop()` or `Drop`.
@@ -443,7 +457,7 @@ where
                             }
                         };
                         let Some((s, ip)) = job else { break; };
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(s, ip, &closing, serving_port)));
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold(worker_name, || handler(s, ip, &closing, serving_port))));
                     }
                 }) {
                     Ok(wh) => workers.push(wh),
@@ -652,16 +666,13 @@ mod tests {
             s.set_nonblocking(true).unwrap();
             s
         }).collect();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let refused = || conns.iter().rev().any(|s| {
             let mut status = [0; 12];
             matches!(s.peek(&mut status), Ok(12)) && &status == b"HTTP/1.1 503"
         });
-        while std::time::Instant::now() < deadline {
-            if lock_unpoison(&srv.worker_tids).len() >= DOOR_MAX_WORKERS && refused() { break; }
-            thread::park_timeout(Duration::from_millis(10));
-        }
-        assert!(refused(), "an overflow connection must receive a 503");
+        crate::testwait::until("every worker is up and an overflow connection has its 503", || {
+            lock_unpoison(&srv.worker_tids).len() >= DOOR_MAX_WORKERS && refused()
+        });
         let live = count_live_worker_tids(&srv, "fleetd-door-req");
         drop(conns);
         srv.stop();

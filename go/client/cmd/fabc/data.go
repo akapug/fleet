@@ -614,7 +614,8 @@ func fetchArtifactsOnce(b *fabd.Binding, project, jobID, base string, say func(s
 	defer os.RemoveAll(scratch)
 	tarPath := filepath.Join(scratch, "artifacts.tar")
 	request := proto.Request{Op: "job.artifacts", Fields: map[string]any{"project": project, "job": jobID}}
-	if _, err := fabd.CallSink(b, request, tarPath, most, dataTimeout); err != nil {
+	reply, err := fabd.CallSink(b, request, tarPath, most, dataTimeout)
+	if err != nil {
 		var refused *fabd.Refused
 		var full *fabd.SinkFull
 		if errors.As(err, &full) {
@@ -687,5 +688,16 @@ func fetchArtifactsOnce(b *fabd.Binding, project, jobID, base string, say func(s
 			say("artifacts in " + destination)
 		}
 	}
+	if len(bad) == 0 && reply["confirm"] == true {
+		confirmArtifacts(b, project, jobID, raw)
+	}
 	return len(bad) == 0, true
+}
+
+// confirmArtifacts tells fabd that this delivery stands unpacked with every file checked, naming the manifest it came with: the
+// node may then remove its copy early (node.gc_out_fetched_h). One call and no retry, and its failure is no failure of the
+// fetch: output nobody confirmed only stays its days.
+func confirmArtifacts(b *fabd.Binding, project, jobID string, manifest []byte) {
+	sum := sha256.Sum256(manifest)
+	_, _ = fabd.Call(b, proto.Request{Op: "job.artifacts_received", Fields: map[string]any{"project": project, "job": jobID, "manifest": hex.EncodeToString(sum[:])}}, "", 20*time.Second)
 }

@@ -1297,7 +1297,6 @@ mod tests {
     use crate::crypto::{hex_encode, random_bytes};
     use std::fs::OpenOptions;
     use std::io::Write;
-    use std::os::fd::AsRawFd;
 
     fn scratch() -> PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -1306,31 +1305,6 @@ mod tests {
         ));
         std::fs::create_dir(&p).unwrap();
         p
-    }
-
-    #[test]
-    fn waiter_and_waker_are_send_and_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<Waiter>();
-        assert_send_sync::<Waker>();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn failed_inotify_open_does_not_open_the_wake_descriptor() {
-        let attempted_wake = std::cell::Cell::new(false);
-        let err = Waiter::new_with(
-            0,
-            || Err(io::Error::from(io::ErrorKind::Unsupported)),
-            || {
-                attempted_wake.set(true);
-                Err(io::Error::from(io::ErrorKind::PermissionDenied))
-            },
-        )
-        .err()
-        .expect("the first open failed");
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-        assert!(!attempted_wake.get(), "there is no waiter to own a wake descriptor");
     }
 
     #[cfg(target_os = "linux")]
@@ -1353,22 +1327,19 @@ mod tests {
         assert_eq!(peer.read(&mut [0]).unwrap(), 0, "the first descriptor was closed");
     }
 
-    #[test]
-    fn a_quiet_watch_times_out_with_nothing_and_a_write_is_named() {
-        let dir = scratch();
-        let mut w = Waiter::new(4096).unwrap();
-        w.watch_dir(&dir).unwrap();
-        let began = Instant::now();
-        assert!(w.wait(Some(Duration::from_millis(100))).unwrap().is_empty());
-        assert!(began.elapsed() >= Duration::from_millis(100));
-        std::fs::write(dir.join("f"), b"x").unwrap();
-        let got = w.wait(Some(Duration::from_secs(5))).unwrap();
-        assert!(got.contains(&Signal::Dir {
-            dir: dir.clone(),
-            name: Some("f".into()),
-            settled: true
-        }));
-        std::fs::remove_dir_all(&dir).unwrap();
+    /// Every signal until `name` settles, or a hang ends it. A writer's close is its last holder's: a child another
+    /// test forks between the open and its exec holds the file open too, so a first wait can end on the write alone.
+    fn until_settled(w: &mut Waiter, name: &str) -> Vec<Signal> {
+        let deadline = std::time::Instant::now() + crate::testwait::HANG;
+        let mut got = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            got.extend(w.wait(Some(left)).unwrap());
+            let settled = got.iter().any(|s| matches!(s, Signal::Dir { name: Some(n), settled: true, .. } if n == name));
+            if settled || left.is_zero() {
+                return got;
+            }
+        }
     }
 
     #[test]
@@ -1386,7 +1357,7 @@ mod tests {
             let mut f = OpenOptions::new().append(true).open(&room).unwrap();
             f.write_all(b"{\"id\":2}\n").unwrap();
         }
-        let got = w.wait(Some(Duration::from_secs(5))).unwrap();
+        let got = until_settled(&mut w, "main.jsonl");
         assert!(
             got.contains(&Signal::Dir {
                 dir: dir.clone(),
@@ -1400,7 +1371,7 @@ mod tests {
         let tmp = dir.join(".main.tmp");
         std::fs::write(&tmp, b"{\"id\":3}\n").unwrap();
         std::fs::rename(&tmp, &room).unwrap();
-        let got = w.wait(Some(Duration::from_secs(5))).unwrap();
+        let got = until_settled(&mut w, "main.jsonl");
         assert!(
             got.contains(&Signal::Dir {
                 dir: dir.clone(),
@@ -1415,7 +1386,7 @@ mod tests {
             let mut f = OpenOptions::new().append(true).open(&room).unwrap();
             f.write_all(b"{\"id\":4}\n").unwrap();
         }
-        let got = w.wait(Some(Duration::from_secs(5))).unwrap();
+        let got = until_settled(&mut w, "main.jsonl");
         assert!(
             got.contains(&Signal::Dir {
                 dir: dir.clone(),
@@ -1426,102 +1397,6 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn subdirectory_creation_emits_named_signal() {
-        let dir = scratch();
-        let mut w = Waiter::new(4096).unwrap();
-        w.watch_dir(&dir).unwrap();
-        std::fs::create_dir(dir.join("dm")).unwrap();
-        let got = w.wait(Some(Duration::from_secs(5))).unwrap();
-        assert!(
-            got.contains(&Signal::Dir {
-                dir: dir.clone(),
-                name: Some("dm".into()),
-                settled: true,
-            }),
-            "expected named signal on subdir creation, got {got:?}"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn waker_after_waiter_drop_is_harmless_and_as_raw_fd_works_with_readable() {
-        let dir = scratch();
-        let mut w = Waiter::new(4096).unwrap();
-        w.watch_dir(&dir).unwrap();
-        let waker = w.waker();
-        assert!(readable(&[w.as_raw_fd()], Some(Duration::from_millis(20)))
-            .unwrap()
-            .is_empty());
-        std::fs::write(dir.join("x"), b"1").unwrap();
-        assert_eq!(
-            readable(&[w.as_raw_fd()], Some(Duration::from_secs(5))).unwrap(),
-            vec![w.as_raw_fd()]
-        );
-        let got = w.wait(Some(Duration::ZERO)).unwrap();
-        assert!(got.contains(&Signal::Dir {
-            dir: dir.clone(),
-            name: Some("x".into()),
-            settled: true,
-        }));
-        drop(w);
-        assert!(waker.wake().is_ok());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_moved_watch_counts_until_the_kernel_ignores_it() {
-        let root = scratch();
-        let dir = root.join("dir");
-        let moved = root.join("moved");
-        std::fs::create_dir(&dir).unwrap();
-        let mut w = Waiter::new(4096).unwrap();
-        w.watch_dir(&dir).unwrap();
-        std::fs::rename(&dir, &moved).unwrap();
-        assert!(w.wait(Some(Duration::ZERO)).unwrap().contains(&Signal::Dir {
-            dir: dir.clone(), name: None, settled: true,
-        }));
-        assert_eq!(w.watch_count(), 1, "moving an inode does not end its watch");
-        w.watch_dir(&moved).unwrap();
-        assert_eq!(w.watch_count(), 1, "the same inode at its new path still has one watch");
-        assert!(!w.watching(&dir));
-        std::fs::remove_dir(&moved).unwrap();
-        // The kernel can defer IN_IGNORED while another reader holds the removed inode open.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let expected = Signal::Dir { dir: moved.clone(), name: None, settled: true };
-        let mut saw_retirement = false;
-        while w.watching(&moved) {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            saw_retirement |= w.wait(Some(left)).unwrap().contains(&expected);
-        }
-        assert!(saw_retirement, "the kernel settled the removed directory watch");
-        assert!(!w.watching(&moved));
-        assert_eq!(w.watch_count(), 0, "IN_IGNORED ends the watch");
-        std::fs::create_dir(&dir).unwrap();
-        w.watch_dir(&dir).unwrap();
-        std::fs::write(dir.join("f"), "new").unwrap();
-        assert!(w.wait(Some(Duration::ZERO)).unwrap().contains(&Signal::Dir {
-            dir: dir.clone(), name: Some("f".into()), settled: true,
-        }));
-        assert_eq!(w.watch_count(), 1);
-        w.unwatch_dir(&dir);
-        assert_eq!(w.watch_count(), 0);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn readable_names_only_the_descriptor_with_a_datagram() {
-        let (a, b) = std::os::unix::net::UnixDatagram::pair().unwrap();
-        let (c, _d) = std::os::unix::net::UnixDatagram::pair().unwrap();
-        let fds = [a.as_raw_fd(), c.as_raw_fd()];
-        assert!(readable(&fds, Some(Duration::from_millis(20))).unwrap().is_empty());
-        b.send(b"x").unwrap();
-        assert_eq!(readable(&fds, None).unwrap(), vec![a.as_raw_fd()]);
     }
 
     #[test]

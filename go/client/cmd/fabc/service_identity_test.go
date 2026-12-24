@@ -6,6 +6,24 @@ import (
 	"testing"
 )
 
+// fabd can stay on a release that live left: capacity says both, once, and a fabd on live adds no line.
+func TestCapacityNamesTheLiveReleaseFabdDoesNotRun(t *testing.T) {
+	const note = "fabd runs aaaaaaaaaaaa, live is bbbbbbbbbbbb: a reason"
+	for _, identity := range []map[string]any{{"release_commit": "a", "live_note": note}, {"release_commit": "a"}} {
+		setupEnv(t, func(string, map[string]any) map[string]any {
+			return map[string]any{"ok": true, "nodes": []any{}, "queued": []any{}, "fabd": identity}
+		})
+		code, out, stderr := captureLogCommand(t, "capacity")
+		want := 0
+		if identity["live_note"] != nil {
+			want = 1
+		}
+		if code != 0 || strings.Count(out, note+"\n") != want || strings.Count(out, "live is") != want {
+			t.Fatalf("exit=%d out=%s stderr=%s", code, out, stderr)
+		}
+	}
+}
+
 func TestCapacityReportsServingIdentityAndOldServerUnknown(t *testing.T) {
 	for _, known := range []bool{false, true} {
 		for _, flag := range []string{"", "--meter", "--json"} {

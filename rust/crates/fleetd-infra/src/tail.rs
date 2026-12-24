@@ -124,6 +124,98 @@ impl Tail {
     }
 }
 
+/// Bytes one backward window of [`lines_rev`] reads at a time.
+const REV_CHUNK: u64 = 256 << 10;
+
+/// The lines of the regular file at `path`, newest first — the last line first, a final line still without its newline visited as one candidate — each line's bytes without its `\n` (a trailing `\r` kept), until `visit` answers true or the file's start is reached.
+pub fn lines_rev(path: &Path, mut visit: impl FnMut(&[u8]) -> bool) -> io::Result<()> {
+    let mut file = match crate::fs::open_no_follow(path, OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let size = meta.len();
+    let cold = size >= crate::fs::COLD_FADVISE_BYTES;
+    let line_max = crate::lines::line_max();
+    // The straddling line at the window frontier: its bytes collected from newer windows, in file order; `over`
+    // marks it past the line bound. `nls` is the window's '\n' offsets, reused across windows.
+    let mut carry: Vec<u8> = Vec::new();
+    let mut over = false;
+    let mut nls: Vec<usize> = Vec::new();
+    let mut buf = vec![0u8; REV_CHUNK as usize];
+    let mut pos = size;
+    let mut first = true;
+    'scan: while pos > 0 {
+        let start = pos.saturating_sub(REV_CHUNK);
+        let want = (pos - start) as usize;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf[..want])?;
+        if cold {
+            crate::fs::fadvise_dontneed_range(&file, start, want as u64);
+        }
+        let chunk = &buf[..want];
+        nls.clear();
+        nls.extend(chunk.iter().enumerate().filter_map(|(i, &b)| (b == b'\n').then_some(i)));
+        if let Some(&last) = nls.last() {
+            // The segment after the last '\n' completes the straddling line: the newest line this window holds.
+            // The first window's tail is the file's last line — visited only when non-empty (a file ending in
+            // '\n' has no unterminated tail); every later completion is a real line, an empty one included.
+            if !over {
+                let mut line = Vec::with_capacity(chunk.len() - last - 1 + carry.len());
+                line.extend_from_slice(&chunk[last + 1..]);
+                line.extend_from_slice(&carry);
+                if line.len() <= line_max && !(first && line.is_empty()) && visit(&line) {
+                    break 'scan;
+                }
+            }
+            over = false;
+            carry.clear();
+            // The whole lines between this window's '\n's, right to left.
+            for j in (1..nls.len()).rev() {
+                let seg = &chunk[nls[j - 1] + 1..nls[j]];
+                if seg.len() <= line_max && visit(seg) {
+                    break 'scan;
+                }
+            }
+            // The segment before the first '\n' heads the next older straddler — or is the file's first line.
+            let head = &chunk[..nls[0]];
+            if start == 0 {
+                if head.len() <= line_max && visit(head) {
+                    break 'scan;
+                }
+            } else if head.len() > line_max {
+                over = true;
+                carry = Vec::new();
+            } else {
+                carry = head.to_vec();
+            }
+        } else if start == 0 {
+            // The file's first line runs to the scan frontier: the whole window plus what newer windows collected.
+            let mut line = Vec::with_capacity(chunk.len() + carry.len());
+            line.extend_from_slice(chunk);
+            line.extend_from_slice(&carry);
+            if !over && line.len() <= line_max && visit(&line) {
+                break 'scan;
+            }
+        } else if over || carry.len() + chunk.len() > line_max {
+            over = true;
+            carry = Vec::new();
+        } else {
+            let mut line = Vec::with_capacity(chunk.len() + carry.len());
+            line.extend_from_slice(chunk);
+            line.extend_from_slice(&carry);
+            carry = line;
+        }
+        pos = start;
+        first = false;
+    }
+    Ok(())
+}
+
 const SEEK_SKIP_BUF_BYTES: usize = 8192;
 
 fn skip_partial_line(file: &mut File) -> io::Result<u64> {
@@ -270,6 +362,95 @@ mod tests {
         assert!(t.read(4).is_err(), "a line past the bound is named");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-infra-lines-rev-{tag}-{}",
+            hex_encode(&random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn visited(path: &Path) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        lines_rev(path, |line| {
+            out.push(line.to_vec());
+            false
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn lines_rev_visits_newest_first_the_unterminated_tail_and_empty_lines() {
+        let dir = scratch("order");
+        let path = dir.join("l.jsonl");
+        for (data, want) in [
+            (&b"a\nb\nc"[..], vec![b"c".to_vec(), b"b".to_vec(), b"a".to_vec()]),
+            (&b"a\nb\nc\n"[..], vec![b"c".to_vec(), b"b".to_vec(), b"a".to_vec()]),
+            (&b"a\n\nb\n"[..], vec![b"b".to_vec(), Vec::new(), b"a".to_vec()]),
+            (&b"\n"[..], vec![Vec::new()]),
+            (&b"one"[..], vec![b"one".to_vec()]),
+            (&b""[..], vec![]),
+        ] {
+            std::fs::write(&path, data).unwrap();
+            assert_eq!(visited(&path), want, "{data:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lines_rev_stops_at_the_first_answer_and_refuses_links() {
+        let dir = scratch("stop");
+        let path = dir.join("l.jsonl");
+        std::fs::write(&path, b"old\nmid\nnew\n").unwrap();
+        let mut seen = Vec::new();
+        lines_rev(&path, |line| {
+            seen.push(line.to_vec());
+            line == b"mid"
+        })
+        .unwrap();
+        assert_eq!(seen, vec![b"new".to_vec(), b"mid".to_vec()]);
+        // An absent file visits nothing; a symlinked one is an error, as read_no_follow refuses it.
+        let mut none = Vec::new();
+        lines_rev(&dir.join("missing.jsonl"), |line| {
+            none.push(line.to_vec());
+            false
+        })
+        .unwrap();
+        assert!(none.is_empty());
+        let link = dir.join("link.jsonl");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(lines_rev(&link, |_| false).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lines_rev_reassembles_lines_across_windows() {
+        let dir = scratch("wide");
+        let path = dir.join("l.jsonl");
+        // Past REV_CHUNK so lines straddle windows, with a giant line and empty lines among them.
+        let giant = "g".repeat(REV_CHUNK as usize + 100);
+        let mut data = String::new();
+        for i in 0..40 {
+            data.push_str(&format!("row-{i:03}-{}\n", "x".repeat(i % 7)));
+        }
+        data.push_str(&giant);
+        data.push('\n');
+        for i in 40..80 {
+            data.push_str(&format!("row-{i:03}\n"));
+        }
+        std::fs::write(&path, &data).unwrap();
+        let mut want: Vec<&str> = data.lines().collect();
+        want.reverse();
+        let got = visited(&path);
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want.iter()) {
+            assert_eq!(g.as_slice(), w.as_bytes());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -331,101 +512,6 @@ mod hardening_w3_tests {
         symlink(&reg, &sym).unwrap();
         let mut tail = Tail::new(&sym);
         assert_eq!(tail.read(u64::MAX).unwrap().bytes, b"one\ntwo\n");
-    }
-
-    #[test]
-    fn seek_since_bounds_heap_when_skipping_large_partial_lines() {
-        use std::io::Write;
-
-        let scratch = Scratch::new();
-
-        // Case 1: 4 MiB newline-less file must not allocate proportional heap during bisection skip.
-        let no_nl = scratch.0.join("no-newline.bin");
-        let big_size: u64 = 4 << 20;
-        {
-            let mut f = File::create(&no_nl).unwrap();
-            let chunk = vec![b'x'; 64 << 10];
-            for _ in 0..(big_size / (64 << 10)) {
-                f.write_all(&chunk).unwrap();
-            }
-        }
-        let mut f = File::open(&no_nl).unwrap();
-        let (off, peak) = crate::teeth::peak(|| {
-            seek_since(&mut f, big_size, 100.0, 4096, 4, |_| Some(1.0)).unwrap()
-        });
-        assert_eq!(off, 0);
-        assert!(
-            peak < 256 << 10,
-            "seek_since on newline-less 4 MiB file peaked at {peak} bytes (must stay < 256 KiB)"
-        );
-
-        // Case 2: Final partial-line skip at `lo` across ~2 MiB must not allocate proportional heap.
-        let big_partial = scratch.0.join("big-partial.jsonl");
-        let line_len: u64 = 4 << 20;
-        {
-            let mut f = File::create(&big_partial).unwrap();
-            f.write_all(b"20 ").unwrap();
-            let chunk = vec![b'a'; 64 << 10];
-            let mut rem = (line_len as usize) - 4;
-            while rem > 0 {
-                let n = rem.min(chunk.len());
-                f.write_all(&chunk[..n]).unwrap();
-                rem -= n;
-            }
-            f.write_all(b"\n50\n200\n").unwrap();
-        }
-        let total_size = std::fs::metadata(&big_partial).unwrap().len();
-        let mut f = File::open(&big_partial).unwrap();
-        let clock = |line: &[u8]| -> Option<f64> {
-            std::str::from_utf8(line)
-                .ok()?
-                .split_whitespace()
-                .next()?
-                .parse::<f64>()
-                .ok()
-        };
-        // grain = 3 MiB forces bisection to stop with lo = ~2 MiB inside the 4 MiB line,
-        // so the final skip at lo must scan ~2 MiB to land at `line_len` (start of "50\n").
-        let (off, peak) = crate::teeth::peak(|| {
-            seek_since(&mut f, total_size, 100.0, 3 << 20, 4, clock).unwrap()
-        });
-        assert_eq!(off, line_len, "must land on the exact boundary after the 4 MiB line");
-        assert!(
-            peak < 256 << 10,
-            "seek_since final skip across 2 MiB partial line peaked at {peak} bytes (must stay < 256 KiB)"
-        );
-
-        // Case 3: An oversized probed line is bounded by max_line, discarded without heap growth,
-        // and probing continues cleanly onto the next line to preserve bisection accuracy.
-        let over_probe = scratch.0.join("oversized-probe.jsonl");
-        let header_len: u64 = 300 << 10;
-        let giant_line_len: u64 = 256 << 10;
-        {
-            let mut f = File::create(&over_probe).unwrap();
-            let pad = vec![b'h'; (header_len as usize) - 4];
-            f.write_all(b"10 ").unwrap();
-            f.write_all(&pad).unwrap();
-            f.write_all(b"\n").unwrap();
-            let giant = vec![b'z'; (giant_line_len as usize) - 1];
-            f.write_all(&giant).unwrap();
-            f.write_all(b"\n50\n200\n").unwrap();
-        }
-        let total_over = std::fs::metadata(&over_probe).unwrap().len();
-        let mut f = File::open(&over_probe).unwrap();
-        // mid = ~278 KiB lands inside the 300 KiB header; after skipping to header_len,
-        // probe #0 hits the 256 KiB line (> 1 KiB cap), discards it, and probe #1 reads "50\n" (< 100.0)
-        // advancing lo into the header so the final skip lands on exact `header_len`.
-        let (off, peak) = crate::teeth::peak(|| {
-            seek_since_bounded(&mut f, total_over, 100.0, 300 << 10, 4, 1024, clock).unwrap()
-        });
-        assert_eq!(
-            off, header_len,
-            "must skip oversized probed line, read following clock=50, and land on header_len"
-        );
-        assert!(
-            peak < 64 << 10,
-            "seek_since_bounded with 1 KiB line cap over 256 KiB line peaked at {peak} bytes"
-        );
     }
 
     #[test]

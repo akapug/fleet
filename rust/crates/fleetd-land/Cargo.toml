@@ -1,0 +1,32 @@
+[package]
+name = "fleetd-land"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+description = "The landing system: a change enters main at once, single tests run behind it, a guilty change goes out alone."
+
+# They hold no test: without this each is built a second time as a test program.
+[[bin]]
+name = "land-behind"
+path = "src/bin/land-behind.rs"
+test = false
+
+[[bin]]
+name = "land-shop"
+path = "src/bin/land-shop.rs"
+test = false
+
+[dependencies]
+fleetd-infra = { path = "../fleetd-infra" }
+# The project list, the teams, the settings and what the forge last said of a repository's visibility.
+fleetd-store = { path = "../fleetd-store" }
+# Tells a danger that changes only its own test modules from one that changes the program (src/danger.rs). Vendored.
+proc-macro2 = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+# A closed log is kept packed (log.rs). The same one that fleetd-infra reads packed transcripts with.
+ruzstd = { version = "=0.8.3", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

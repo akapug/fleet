@@ -34,7 +34,7 @@ func TestCurrentLandReportUsesOnlyTheReleaseFabHomeHelper(t *testing.T) {
 
 // The composed Go/Rust test: the writer's sibling .fab has a landed run and
 // the legacy .fleet has a different, valid run. Starting no front is part of the contract.
-func TestCurrentLandReportReadsTheNativeLedgerOffline(t *testing.T) {
+func TestLandReportReadsTheNativeLedgerOffline(t *testing.T) {
 	fleetd := os.Getenv("CURRENT_LAND_REPORT_TEST_FLEETD")
 	if fleetd == "" {
 		t.Skip("requires the Current fleetd built on this test tree")

@@ -14,7 +14,7 @@ import (
 )
 
 const gateUsage = "usage: fab gate [run] [--repo DIR] [--plan] [--json] | list [--limit N] [--json] | show RECEIPT [--json]\nlist and show read the shared receipt ledger here (gateread.go); a gate run is the release's fab front (fleetd-gates gate_run.rs; the node's bin/fab-gate-mint mints the receipt), which writes that ledger. Native observed TEST runs/history are fab ci run and fab ci.\n"
-const ciUsage = "usage: fab ci [--limit N] [--before ROW] [--json] | show JOB | run [native fab test options]\nReads native job history, not a keeper verdict; an empty or incomplete page never means green. Use fab ci trunk through the release front for the canonical trunk keeper (fleetd tick ci_trunk, fleetd-gates keeper). Old ledger imports are not implemented.\n"
+const ciUsage = "usage: fab ci [--limit N] [--before ROW] [--json] | show JOB | run [native fab test options]\nReads native job history, not a keeper verdict; an empty or incomplete page never means green. fleet q main says how main stands. Old ledger imports are not implemented.\n"
 const deriveUsage = "usage: fab derive [--limit N] [--before ROW] [--json] | status OP [--json]\nReads native LAND jobs/operations without upgrading job success, old receipts or absent review evidence into LANDED.\n"
 const cellUsage = "usage: fab cell status | join|send --profile NAME [transport arguments]\nOptional explicit FAB_CELL_BIN (legacy MELD_CELL_BIN) transport; never discovers a signer or reads credentials. No transport means OFF, not an attestation.\n"
 const modulesUsage = "usage: fab modules [view] [--repo DIR] [--tip REF] [--json]\nTracked Python module census, not the old ownership/debt registry.\n"
@@ -43,8 +43,6 @@ func cmdCI(args []string) int {
 		case "run":
 			// Observed TEST execution stays distinct from declared gate receipts.
 			return cmdTestObserved(args[1:], "TEST", true)
-		case "trunk":
-			return die("fab ci trunk: use the release's fab front, which serves the canonical trunk keeper (fleetd tick ci_trunk, fleetd-gates keeper); bare fab ci reads TEST history")
 		}
 	}
 	return gateJobs(args, "TEST")

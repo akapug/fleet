@@ -4,25 +4,16 @@
 // `pane.composer`, `pane.present`); the reason texts (`_pane.holds_text`, `present_refusal`, `refusal`) are PURE and are
 // ported below.
 //
-// NOT EXPRESSED: two effects, both writes.
-//   - `panecustody.record(seat, handle, text)`: the send records its own custody so a later Enter can be admitted. A
-//     verdict carries no write, so this is not something the rule does; the caller's send must record it.
-//   - `panetyped.record_quietly(...)` (via `_typed`): every send that types text is written to the typed record so the
-//     owner-words reader never takes it for the owner's. Also a write.
-// The ADMIT side (`panecustody.admit`, which SPENDS a record) is a fact the rule asks: `pane.custody` answers whether this
-// seat's own send explains the composer, and the host spends the record as it answers. STUB until the facts lane.
+// CUSTODY. An allowed send that types text and leaves the Enter to a later call records it (`panecustody_record`), so the
+// box it fills is known to be this seat's own. `pane.custody` answers whether the box holds exactly such a text, and every
+// allowed send that submits drops the seat's records for the pane (`panecustody_spend`).
 //
 // NOT EXPRESSED, and named so a reader sees it: `_seat_of(call)` reads the calling seat (`_seat.of`) inside a try; an
 // unreadable seat is no custody, never a refused send. The rule asks `seat.of` for it; a `not_moved` is no seat here.
 // HOSTED, AND WHERE IT DEFERS. Non-pane-send calls (99.9%+ of Bash calls) abstain natively in QuickJS with zero
-// external probes using the static `pane.tables` reader. A send's `pane.target` is Python's `_pane.target`, read
-// natively (rust/crates/fleetd-rulehost/src/pane_facts.rs). A send that names no pane, or a pane the shell has yet to
-// settle, and types no text is answered here (Python's CANT_TELL); one that types text goes whole as
-// `not_moved:pane-typing.typed_record`, since Python writes its typed row. A send that names a pane carries
-// `{not_moved: "pane-typing.pane_send"}` beside its handle, so Python's `pane_typing.py` runs whole — performing live
-// pane inspection, presence checks, `panecustody.admit`/`record`, and `panetyped.record_quietly` with zero wrong allows.
-// Script-parity fixtures still exercise all refusal/allow/custody branches end-to-end.
-import type { Facts, Host, Json, PaneGrammar, RungDescriptor, ShellWord, Verdict } from "../host.d.ts";
+// external probes using the static `pane.tables` reader. A send's pane reads are native facts. A send that names no pane, or
+// a pane the shell has yet to settle, is Python's CANT_TELL; a `watch` over a pane host defers, and writes no row.
+import type { Effect, Facts, Host, Json, PaneGrammar, RungDescriptor, ShellWord, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
   id: "pane-typing",
@@ -31,6 +22,7 @@ export const descriptor: RungDescriptor = {
   cost: "costly",
   facts: ["pane.tables", "shell.parse", "seat.of", "pane.target", "pane.agent", "pane.composer",
           "pane.present", "pane.custody"],
+  effects: ["panecustody_record", "panecustody_spend", "panetyped_record"],
 };
 
 /** `hosts.sends/texts/submits/targets()` over every pane host: one fact, since a rule reads no module. */
@@ -185,14 +177,57 @@ function flagValue(program: string, words: readonly string[], flags: readonly st
 }
 
 /** `_text(c, words)`: the text a send types and whether it is dynamic, or (null, false) when it types none. The dynamic
- *  flag belongs to the custody RECORD (an effect, NOT EXPRESSED), so the rule uses only the text; the return keeps both,
- *  as the rung's does. */
+ *  flag belongs to the custody record: a text the shell has yet to expand is never recorded, its words being unread. */
 function textOf(program: string, argv: readonly ShellWord[], words: readonly string[],
                 hostTable_: HostTable): [string | null, boolean] {
   const value = flagValue(program, words, hostTable_.texts[program] ?? [], hostTable_);
   if (!value) return [null, false];
   for (const w of argv) if (w.text === value) return [value, w.dynamic];
   return [value, false];
+}
+
+/** tmux key names, which press a key and type no words. */
+const KEY_NAMES = /^(Enter|KPEnter|Escape|Tab|BTab|Space|BSpace|Up|Down|Left|Right|Home|End|PageUp|PageDown|PPage|NPage|IC|DC|F[0-9]+|[CMS]-.+)$/;
+
+/** The prompts a send types, each as its words and whether the shell has yet to expand them or a key came that the words cannot
+ *  follow: `textOf`'s for a host with a text flag, one prompt. `tmux send-keys` types its arguments after the options, run
+ *  together; under `-l` a key name too. Without `-l` every key name is the key it names: Space is a blank and Enter ends one
+ *  prompt, so a send that ends a prompt and types more is two prompts, and the words are read as the pane receives them. */
+function typedPrompts(program: string, argv: readonly ShellWord[], words: readonly string[],
+                      hostTable_: HostTable): [string | null, boolean][] {
+  if (program !== "tmux") {
+    const [text, dynamic] = textOf(program, argv, words, hostTable_);
+    // `--text="$m"` is one unsettled word ending in the value.
+    return [[text, dynamic || argv.some((w) => w.dynamic && text !== null && w.text.endsWith("=" + text))]];
+  }
+  if (words[0] !== "send-keys") return [];
+  let i = 1;
+  let literal = false;
+  while (i < words.length && words[i].length > 1 && words[i].startsWith("-") && words[i] !== "--") {
+    const flags = words[i].slice(1);
+    const valued = flags.search(/[tN]/);
+    if ((valued < 0 ? flags : flags.slice(0, valued)).includes("l")) literal = true;
+    i += valued >= 0 && valued === flags.length - 1 ? 2 : 1;
+  }
+  if (words[i] === "--") i += 1;
+  const rest = argv.slice(i);
+  if (literal) {
+    const joined = rest.map((w) => w.text).join("");
+    return [[joined === "" ? null : joined, rest.some((w) => w.dynamic)]];
+  }
+  // A row is one prompt's words, so a send that types two prompts asks for two.
+  const prompts: [string | null, boolean][] = [];
+  let text = "";
+  let unread = false;
+  for (const w of rest) {
+    if (w.dynamic) { text += w.text; unread = true; continue; }
+    if (w.text === "Enter" || w.text === "KPEnter") { if (text !== "") prompts.push([text, unread]); text = ""; unread = false; continue; }
+    if (w.text === "Space") { text += " "; continue; }
+    if (KEY_NAMES.test(w.text)) { unread = true; continue; }
+    text += w.text;
+  }
+  if (text !== "") prompts.push([text, unread]);
+  return prompts;
 }
 
 /** `pane_typing._ordinary_relay`: only static text and explicit Enter among target/text flags may pass the ordinary
@@ -228,6 +263,20 @@ function ordinaryRelay(program: string, words: readonly string[], text: string |
   return entered;
 }
 
+/** `_submits(words, program)`: whether this send submits, leaving nothing in the box. */
+function submits(program: string, words: readonly string[], hostTable_: HostTable): boolean {
+  return words.some((w) => (hostTable_.submits[program] ?? []).includes(w));
+}
+
+/** Whether a send that types no text is an Enter resting on this seat's own unsent text. Keys that submit nothing never are,
+ *  and a box this call already submitted explains no second Enter. */
+function custodyAdmits(host: Host, seat: string | null, pane: string, draft: string, entered: boolean, effects: Effect[]): boolean {
+  if (seat === null || !host.fact("pane.custody", seat, pane, draft) || !entered) return false;
+  if (effects.some((e) => e.op === "panecustody_spend" && e.args.pane === pane)) return false;
+  effects.push({ op: "panecustody_spend", args: { seat, pane, draft } });
+  return true;
+}
+
 /** `hosts.draft_counts(agent)`: False for a Claude Code pane (SUGGESTING). */
 const SUGGESTING = new Set(["claude", "claude-native", "claude-proxy"]);
 function draftCounts(agent: string | null): boolean {
@@ -251,33 +300,52 @@ export function judge(_facts: Facts, host: Host): Verdict {
   } catch (_err) {
     seat = null;
   }
+  const effects: Effect[] = [];
   const commands = host.fact("shell.parse").commands.filter((c) => c.origin !== "remote");
+  // The first send this rule could not decide: every later send is still judged, and the rows still asked for.
+  let unsure: string | null = null;
   for (const c of commands) {
     // `pane_typing._commands`: a `watch` runs its command through `sh -c` on every tick, and Python reads that command with
     // `shellread.watch_text`. The rule host has no second shell read, so a watch whose words name a pane host defers.
     if (c.program === "watch" && c.args.some((w) => splitWords(w.text).some((t) => Object.prototype.hasOwnProperty.call(hostTable_.sends, t)))) {
-      return { kind: "cannot_decide", why: "not_moved:pane-typing.watch" };
+      unsure = unsure ?? "not_moved:pane-typing.watch";
+      continue;
     }
     const pairs: ShellWord[] = c.args.map((w) => ({ text: w.text, dynamic: w.dynamic }));
     for (const argv of typedSends(c.program, pairs, hostTable_)) {
-      const said = judgeSend(host, c.program, argv, seat, hostTable_);
-      if (said !== null) return said;
+      const said = judgeSend(host, c.program, argv, seat, hostTable_, effects);
+      if (said === null) continue;
+      if (said.kind !== "cannot_decide") return said;
+      unsure = unsure ?? said.why;
     }
   }
-  return { kind: "abstain" };
+  if (unsure !== null) {
+    return effects.some((e) => e.op === "panetyped_record")
+      ? { kind: "note", text: "pane-typing let this send through unread: " + unsure, effects }
+      : { kind: "cannot_decide", why: unsure };
+  }
+  return effects.length > 0 ? { kind: "abstain", effects } : { kind: "abstain" };
 }
 
 /** `pane_typing._judge_send`: one send's answer, or null when it may type. */
 function judgeSend(host: Host, program: string, argv: readonly ShellWord[], seat: string | null,
-                   hostTable_: HostTable): Verdict | null {
+                   hostTable_: HostTable, effects: Effect[]): Verdict | null {
   const words = argv.map((w) => w.text);
   const target = host.fact("pane.target", program, words);
   const [text, dynamic] = textOf(program, argv, words, hostTable_);
+  const typed = typedPrompts(program, argv, words, hostTable_);
+  // One row for each prompt the send types, into `to` (null when the call names no settled pane); a prompt whose words did not
+  // read is a row with no digest, and the pane's prompts in its window are passed over.
+  const record = (to: string | null): void => {
+    for (const [text, unread] of typed) {
+      if (text === null) continue;
+      effects.push({ op: "panetyped_record", args: { via: "hand/" + program, to: to === "" ? null : to, text: unread ? null : text } });
+    }
+  };
   // `if why or any(d for t, d in argv if t == handle)`: an unsettled handle is no handle. Read before the deferral a
   // handle carries, so a send naming no pane is answered here as Python answers it.
   if (target.why !== null || (target.handle !== null && argv.some((w) => w.dynamic && w.text === target.handle))) {
-    // Python writes a send's typed row first (`_typed`), a write no effect says yet: a send that types text goes whole.
-    if (text !== null) return { kind: "cannot_decide", why: "not_moved:pane-typing.typed_record" }; // recorded-literal: its own deferral code
+    record(null);
     return { kind: "cannot_decide", why: target.why ?? "the pane handle is unsettled" };
   }
   if ("not_moved" in target && target.not_moved) {
@@ -285,22 +353,36 @@ function judgeSend(host: Host, program: string, argv: readonly ShellWord[], seat
   }
   if (target.handle === null) return { kind: "cannot_decide", why: "it names no pane (the host types into its active terminal)" };
   const handle = target.handle;
+  const entered = submits(program, words, hostTable_);
+  // Custody is a named seat's over a named pane; an empty handle (`--terminal ''`) names none.
+  const sender = handle === "" ? null : seat;
   const agent = host.fact("pane.agent", program, handle);
   if (!draftCounts(agent)) {
     if (!(text !== null && isBoxKeys(text))) {
       const person = host.fact("pane.present", program, handle, ordinaryRelay(program, words, text, dynamic, hostTable_));
-      if (person && !(text === null && seat !== null &&
-                      host.fact("pane.custody", seat as string, handle, host.fact("pane.composer", program, handle).text))) {
-        return { kind: "refuse", reason: presentRefusal(program, handle, person) };
+      const held = person && text === null ? host.fact("pane.composer", program, handle).text : "";
+      if (person && !(text === null && custodyAdmits(host, seat, handle, held, entered, effects))) {
+        return { kind: "refuse", reason: presentRefusal(program, handle, person) + pasteWayOut(text, held) };
       }
     }
+    record(handle);
+    if (sender !== null && entered) effects.push({ op: "panecustody_spend", args: { seat: sender, pane: handle, draft: null } });
     return null;
   }
   const draft = host.fact("pane.composer", program, handle);
-  if (draft.why) return { kind: "cannot_decide", why: draft.why };
-  if (text === null && seat !== null && host.fact("pane.custody", seat as string, handle, draft.text)) return null;
+  if (draft.why) {
+    record(handle);
+    return { kind: "cannot_decide", why: draft.why };
+  }
+  if (text === null && custodyAdmits(host, seat, handle, draft.text, entered, effects)) return null;
   const said = refusal(program, handle, draft.text);
-  if (said) return { kind: "refuse", reason: said };
+  if (said) return { kind: "refuse", reason: said + pasteWayOut(text, draft.text) };
+  record(handle);
+  if (sender !== null && entered) {
+    effects.push({ op: "panecustody_spend", args: { seat: sender, pane: handle, draft: null } });
+  } else if (sender !== null && text !== null && !dynamic) {
+    effects.push({ op: "panecustody_record", args: { seat: sender, pane: handle, text } });
+  }
   return null;
 }
 
@@ -424,6 +506,13 @@ function longSend(words: readonly ShellWord[], spellings: readonly (readonly str
   return null;
 }
 // END shared:pane-grammar
+
+/** The way out an Enter refused beside a paste placeholder is told: the placeholder shows nobody's words, so no record of the
+ *  seat's own send admits it. */
+function pasteWayOut(text: string | null, draft: string): string {
+  if (text !== null || !splitWords(draft).join(" ").toLowerCase().startsWith("[pasted text #")) return "";
+  return " A paste placeholder does not show whose text it is: once the box is empty, send the text and its Enter in one call.";
+}
 
 /** `_pane.present_refusal(program, handle, person)`. */
 function presentRefusal(program: string, handle: string, person: string): string {

@@ -1,19 +1,19 @@
 
+use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_planner::proxymgmt::{self, parse_top_scalar, valid_secret_filename};
 use fleetd_infra::fs::{open_no_follow, read_no_follow, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::ledger_resume::{daily_path_for_day, latest_daily_day, utc_day};
-use fleetd_infra::time::UtcTimestamp;
+use fleetd_infra::time::{now_epoch as now_epoch_f64, UtcTimestamp};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::TcpStream;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const V: i64 = 1;
 const LEDGER: &str = "proxy-usage.jsonl";
@@ -26,21 +26,6 @@ const SEAT_CACHE_MAX: usize = 512;
 pub(crate) const SEEN_CACHE_MAX: usize = SEAT_CACHE_MAX;
 const CONFIG_CACHE_MAX: usize = 128;
 const AUTH_CACHE_MAX: usize = 512;
-
-type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let st = fs::symlink_metadata(path).ok()?;
-    st.file_type().is_file().then_some((
-        st.dev(),
-        st.ino(),
-        st.size(),
-        st.mtime(),
-        st.mtime_nsec(),
-        st.ctime(),
-        st.ctime_nsec(),
-    ))
-}
 
 #[derive(Clone)]
 struct SeatSnap {
@@ -177,7 +162,7 @@ impl Default for MeterSettings {
 
 fn load_settings(global: &Path) -> MeterSettings {
     let path = global.join(crate::settings::SETTINGS_FILE);
-    let stamp = file_stamp(&path);
+    let stamp = FileStamp::of_file(&path);
     if let Some(st) = stamp {
         let guard = meter_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cp, cst, cs)) = &guard.settings {
@@ -196,7 +181,7 @@ fn load_settings(global: &Path) -> MeterSettings {
     if let Some(n) = m.get("proxyusage.timeout_s").and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0) { out.timeout_s = n.clamp(0.1, 60.0); }
     if let Some(n) = m.get("proxyusage.meter_every_s").and_then(Value::as_u64) { out.meter_every_s = n.min(86_400); }
     if let Some(st) = stamp {
-        if file_stamp(&path) == Some(st) {
+        if FileStamp::of_file(&path) == Some(st) {
             let mut guard = meter_cache().lock().unwrap_or_else(|e| e.into_inner());
             guard.settings = Some((path, st, out.clone()));
         }
@@ -204,14 +189,8 @@ fn load_settings(global: &Path) -> MeterSettings {
     out
 }
 
-fn now_epoch_f64() -> f64 {
-    UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or_else(|| {
-        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-    })
-}
-
 fn read_config_snap(config_path: &Path) -> ConfigSnap {
-    let stamp = file_stamp(config_path);
+    let stamp = FileStamp::of_file(config_path);
     if let Some(st) = stamp {
         let guard = meter_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cst, snap)) = guard.configs.get(config_path) {
@@ -237,7 +216,7 @@ fn read_config_snap(config_path: &Path) -> ConfigSnap {
         },
     };
     if let Some(st) = stamp {
-        if file_stamp(config_path) == Some(st) {
+        if FileStamp::of_file(config_path) == Some(st) {
             let mut guard = meter_cache().lock().unwrap_or_else(|e| e.into_inner());
             if guard.configs.len() >= CONFIG_CACHE_MAX && !guard.configs.contains_key(config_path) {
                 guard.configs.clear();
@@ -249,7 +228,7 @@ fn read_config_snap(config_path: &Path) -> ConfigSnap {
 }
 
 fn read_auth_file_cached(p: &Path, name: &str) -> Result<(String, String), String> {
-    let stamp = file_stamp(p);
+    let stamp = FileStamp::of_file(p);
     if let Some(st) = stamp {
         let guard = meter_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cst, res)) = guard.auth_files.get(p) {
@@ -274,7 +253,7 @@ fn read_auth_file_cached(p: &Path, name: &str) -> Result<(String, String), Strin
         Ok((idx, email.to_owned()))
     })();
     if let Some(st) = stamp {
-        if file_stamp(p) == Some(st) {
+        if FileStamp::of_file(p) == Some(st) {
             let mut guard = meter_cache().lock().unwrap_or_else(|e| e.into_inner());
             if guard.auth_files.len() >= AUTH_CACHE_MAX && !guard.auth_files.contains_key(p) {
                 guard.auth_files.clear();
@@ -336,8 +315,9 @@ fn curate(record: &Value, accounts: &HashMap<String, String>) -> Option<Map<Stri
         if let Some(val) = chosen { kept.insert(key.to_owned(), val); }
     }
     if let Some(block) = obj.get("allowance_details") {
-        if let Some(folded) = crate::goallowance::allowance_of(&json!({"allowance_details": block})) {
-            kept.insert("allowance".into(), folded);
+        if let Some(counted) = block.get("allowance").and_then(Value::as_f64) {
+            let source = block.get("billing_source").and_then(Value::as_str).unwrap_or_default();
+            kept.insert("allowance".into(), json!({"counted": counted, "billing_source": source}));
         }
     }
     Some(kept)
@@ -404,7 +384,7 @@ fn http_pop(port: u16, path: &str, count: usize, secret: &str, timeout: Duration
 }
 
 fn read_seat_snap_cached(path: &Path, name: &str) -> Option<(String, SeatSnap)> {
-    let stamp = file_stamp(path);
+    let stamp = FileStamp::of_file(path);
     if let Some(st) = stamp {
         let guard = meter_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cst, cached)) = guard.seats.get(path) {
@@ -430,7 +410,7 @@ fn read_seat_snap_cached(path: &Path, name: &str) -> Option<(String, SeatSnap)> 
             )
         });
     if let Some(st) = stamp {
-        if file_stamp(path) == Some(st) {
+        if FileStamp::of_file(path) == Some(st) {
             let mut guard = meter_cache().lock().unwrap_or_else(|e| e.into_inner());
             if guard.seats.len() >= SEAT_CACHE_MAX && !guard.seats.contains_key(path) {
                 guard.seats.clear();
@@ -797,14 +777,14 @@ impl ProxyUsageTicker {
                 if wake >= next_meter {
                     let s = load_settings(&global);
                     if s.meter_every_s > 0 {
-                        let _ = meter.run_pass(now_epoch_f64());
+                        let _ = fleetd_infra::dutyio::fold("fleetd-proxy-usage", || meter.run_pass(now_epoch_f64()));
                         next_meter = Instant::now() + Duration::from_secs(s.meter_every_s);
                     } else {
                         next_meter = Instant::now() + Duration::from_secs(60);
                     }
                 }
                 if wake >= next_witness {
-                    let report = notary_witness.run_pass(&global);
+                    let report = fleetd_infra::dutyio::fold("fleetd-proxy-usage", || notary_witness.run_pass(&global));
                     for (seat, why) in &report.errors {
                         eprintln!("notary-witness: {seat}: {why}");
                     }
@@ -827,6 +807,7 @@ impl ProxyUsageTicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use std::io::{BufWriter, Read};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1185,19 +1166,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn thread_io() -> (u64, u64) {
-        let text = fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
-        let mut rchar = 0u64;
-        let mut syscr = 0u64;
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("rchar:") {
-                rchar = v.trim().parse().unwrap_or(0);
-            } else if let Some(v) = line.strip_prefix("syscr:") {
-                syscr = v.trim().parse().unwrap_or(0);
-            }
-        }
-        (rchar, syscr)
-    }
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testsupport/thread_io.rs"));
 
     /// Hub Phase 5 regression + A/B `/proc/thread-self/io` proof for `fleetd-proxy-usage`:
     /// Repeated passes over 60 seat JSONs, a sidecar `config.yaml`, and 20 auth pool `.json` files
@@ -1394,6 +1363,7 @@ mod tests {
         // management sidecar listens on its port and normally answers one empty page, so the seat answers READ; its
         // stop flag lets the test end that. `serve == false` is a seat whose proxy does not run — nothing listens.
         let mut stops: HashMap<String, Arc<AtomicBool>> = HashMap::new();
+        let mut failing: HashMap<String, Arc<AtomicBool>> = HashMap::new();
         let mut ports: HashMap<String, u16> = HashMap::new();
         let mut handles: HashMap<String, thread::JoinHandle<()>> = HashMap::new();
         // The seat record is written by the crate's OWN sanctioned writer (`fleetd_seats::record::put_map`),
@@ -1416,9 +1386,11 @@ mod tests {
                 let bound = listener.local_addr().unwrap().port();
                 let stop = Arc::new(AtomicBool::new(false));
                 stops.insert(name.to_owned(), Arc::clone(&stop));
+                let fail = Arc::new(AtomicBool::new(false));
+                failing.insert(name.to_owned(), Arc::clone(&fail));
                 ports.insert(name.to_owned(), bound);
                 let partial = name == "partial";
-                let (srv, s2) = (Arc::new(listener), Arc::clone(&stop));
+                let (srv, s2, f2) = (Arc::new(listener), Arc::clone(&stop), fail);
                 let handle = thread::spawn(move || {
                     let mut page = 0;
                     while !s2.load(Ordering::Acquire) {
@@ -1432,11 +1404,15 @@ mod tests {
                         let _ = stream.read(&mut buf);
                         // Each partial pass pops one distinct request, then hits the same second-page error.
                         page += 1;
-                        let (code, body) = match (partial, page) {
-                            (false, _) => ("200 OK", "[]"),
-                            (true, 1) => ("200 OK", r#"[{"request_id":"first"}]"#),
-                            (true, 3) => ("200 OK", r#"[{"request_id":"second"}]"#),
-                            _ => ("503 Unavailable", "[]"),
+                        let (code, body) = if f2.load(Ordering::Acquire) {
+                            ("503 Unavailable", "[]")
+                        } else {
+                            match (partial, page) {
+                                (false, _) => ("200 OK", "[]"),
+                                (true, 1) => ("200 OK", r#"[{"request_id":"first"}]"#),
+                                (true, 3) => ("200 OK", r#"[{"request_id":"second"}]"#),
+                                _ => ("503 Unavailable", "[]"),
+                            }
                         };
                         let resp = format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                         let _ = stream.write_all(resp.as_bytes());
@@ -1511,15 +1487,14 @@ mod tests {
                 "a seat that answers must still draw its READ marker: {first:?}");
         }
 
-        // ---- pass 2: bravo's proxy stops. Its answer CHANGED (READ -> UNREADABLE), so it draws one row, and only one;
-        // charlie keeps answering the same, so it draws nothing new.
-        // Stopping is a connection to the parked listener, so the sidecar thread wakes and exits; the flag alone
-        // would leave it parked in `accept` and the port would keep answering.
-        stops.get("bravo").unwrap().store(true, Ordering::Release);
-        let _ = TcpStream::connect(("127.0.0.1", ports.get("bravo").copied().unwrap()));
-        if let Some(handle) = handles.remove("bravo") {
-            let _ = handle.join();
-        }
+        // ---- pass 2: bravo's proxy stops answering. Its answer CHANGED (READ -> UNREADABLE HTTP 503), so it draws
+        // one row, and only one; charlie keeps answering the same, so it draws nothing new.
+        // Stopping it by closing the listener is not done here: closing frees bravo's ephemeral port for any other
+        // test's `bind(("127.0.0.1", 0))` in this binary, which then takes the meter's connect and resets or
+        // refuses it, so pass 2 and pass 3 see two different reasons (104 then 111) and bravo draws two rows
+        // (job_0db7b02f6e94018cb8e4ca11, 2 of 5 whole runs). Keeping the listener bound and answering 503 changes
+        // the answer without ever handing the port away.
+        failing.get("bravo").unwrap().store(true, Ordering::Release);
         let _ = meter.run_pass(now_epoch_f64());
         let second = rows();
         assert!(unreadable(&second, "archived").is_empty(),

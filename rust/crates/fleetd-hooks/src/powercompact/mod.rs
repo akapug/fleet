@@ -16,19 +16,21 @@
 //! front's settlement knows; a send the front counts delivered that the seat never shows is beyond it.
 
 mod attach;
+pub mod check;
 pub mod condense;
 pub(crate) mod delegated;
 pub mod fallback;
 mod incident;
+pub mod lineage;
 pub(crate) mod owners;
 pub(crate) mod practices;
-pub(crate) use practices::{first_turn_delivered, pending_first_turn, stage_first_turn};
+pub(crate) use practices::{first_turn_delivered, in_turns, pending_first_turn, stage_first_turn};
 mod render;
+mod replies;
 mod score;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -36,11 +38,12 @@ use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
 use fleetd_infra::heap::Reading;
 use serde_json::Value;
 
-pub use attach::{fold_carry, hook_compact, inline_carry, precompact, precompact_in, release, render_manifest, settle_consume, settle_precompact, FoldCarry, AGY_CARRY_TAG, CONSUME, PLUGIN_ROW_FRESH_S, PRECOMPACT, RESERVE_S, RULES_FILE};
-pub(crate) use attach::{agy_checkpoint_carry, delegated_within};
+pub use attach::{fold_carry, hook_compact, inline_carry, precompact, precompact_in, release, render_manifest, settle_consume, settle_precompact, standing_head, FoldCarry, AGY_CARRY_TAG, CONSUME, PLUGIN_ROW_FRESH_S, PRECOMPACT, RESERVE_S, RULES_FILE};
+pub(crate) use attach::{agy_checkpoint_carry, best_ever, delegated_within};
 pub use condense::{active_withdrawals, extract_tool_outcome_hint_with_meta, record_restore, record_withdrawal, Withdrawal, WITHDRAWN_TOMBSTONE_PREFIX};
 pub use incident::{settle_incident, INCIDENT};
 pub use owners::{capture, distinct, OwnerReader, OwnerWord};
+pub use replies::Reply;
 pub use score::{settle_score, FOLD_WAIT, SCORE};
 pub use render::{incomplete_banner, not_inline_line, not_inline_variants, older_owner_note, stale_banner, steering_hint, Carry, InlineCarry, CARRY_TAG, KEEP_IN_REPLY};
 
@@ -133,8 +136,17 @@ impl<'a> Knobs<'a> {
     pub(crate) fn inline_max_bytes(&self, seat: Option<&str>) -> usize {
         self.seat_int(seat, "inline_max_bytes")
             .filter(|v| *v >= 0)
+            .or_else(|| fleetd_seats::profiles::int(self.settings, self.state_root, self.global_dir, seat, INLINE_MAX_BYTES_SETTING))
             .or_else(|| self.setting_int(INLINE_MAX_BYTES_SETTING).filter(|v| *v >= 0))
             .map_or(DEFAULT_INLINE_MAX_BYTES, |v| v as usize)
+    }
+
+    /// `compaction.powercompact_reply_marks`: how many of the newest owner words carry their reply mark.
+    fn reply_marks(&self) -> usize {
+        self.setting_int(replies::MARKS_SETTING)
+            .filter(|v| *v >= 0)
+            .or_else(|| crate::facts::catalog_default(replies::MARKS_SETTING).and_then(Value::as_i64))
+            .map_or(10, |v| v as usize)
     }
 
     /// The carry bound: the entry (a bare number or the object's `max_carry_bytes`), else the seat family's word in
@@ -181,7 +193,8 @@ impl<'a> Knobs<'a> {
         if let Some(t) = self.seat_int(seat, "tail_budget_tokens").filter(|v| *v >= 0) {
             return usize::try_from(t.saturating_mul(BYTES_PER_TOKEN)).unwrap_or(usize::MAX);
         }
-        self.setting_int(TAIL_BUDGET_SETTING)
+        fleetd_seats::profiles::int(self.settings, self.state_root, self.global_dir, seat, TAIL_BUDGET_SETTING)
+            .or_else(|| self.setting_int(TAIL_BUDGET_SETTING))
             .filter(|v| *v >= 0)
             .map_or(DEFAULT_TAIL_MAX_BYTES, |t| {
                 usize::try_from(t.saturating_mul(BYTES_PER_TOKEN)).unwrap_or(usize::MAX)
@@ -269,6 +282,16 @@ fn reserved_path(global_dir: &Path, session: &str) -> PathBuf {
     store_dir(global_dir).join(format!("{}.reserved.json", safe_name(session)))
 }
 
+/// The seat fleet's own carry files bind `session` to (its last publish, else its compaction manifest), for a reader of
+/// a prompt list that names no seat.
+pub(crate) fn bound_seat(global_dir: &Path, session: &str) -> Option<String> {
+    ["heard", "manifest"].iter().find_map(|kind| {
+        let bytes = fleetd_infra::fs::read_regular(&store_dir(global_dir).join(format!("{}.{kind}.json", safe_name(session)))).ok()?;
+        let doc: Value = serde_json::from_slice(&bytes).ok()?;
+        doc.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
+    })
+}
+
 /// `_overflow_path`: one fold generation's full verbatim carry.
 fn overflow_path(global_dir: &Path, session: &str, epoch: &str, attempt: &str) -> PathBuf {
     let gen = fleetd_infra::crypto::sha256_hex(format!("{epoch}|{attempt}").as_bytes());
@@ -277,18 +300,12 @@ fn overflow_path(global_dir: &Path, session: &str, epoch: &str, attempt: &str) -
 
 const TEXT_FILE_CACHE_CAP: usize = 64;
 
-pub(super) type FileStamp = (u64, u64, u64, i128, i128, u32);
-
-pub(super) fn file_stamp(meta: &fs::Metadata) -> FileStamp {
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-    (meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns, meta.mode())
-}
+pub(super) use fleetd_infra::filecache::FileStamp;
 
 struct TextFileMeta {
     stamp: FileStamp,
     sha256: String,
-    owner_lines: usize,
+    held: Held,
 }
 
 static TEXT_FILE_CACHE: OnceLock<Mutex<Vec<(PathBuf, TextFileMeta)>>> = OnceLock::new();
@@ -297,12 +314,22 @@ fn text_file_cache() -> &'static Mutex<Vec<(PathBuf, TextFileMeta)>> {
     TEXT_FILE_CACHE.get_or_init(Default::default)
 }
 
-fn count_owner_lines(bytes: &[u8]) -> usize {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .take_while(|l| !l.starts_with("Sources: "))
-        .filter(|l| l.starts_with("  - [") && !l.starts_with("  - [reminder="))
-        .count()
+/// What a whole-carry write weighs the file on disk by ([`fallback::write_whole`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Held {
+    /// The newest owner word's time, 0 when it holds none.
+    newest: f64,
+    /// It says itself that the seat's earlier sessions are missing from it.
+    short: bool,
+}
+
+/// A line of a word that only looks like an owner line (a pasted list's "  - [see foo]") carries no time, so it counts for
+/// nothing.
+fn held_of(bytes: &[u8]) -> Held {
+    let text = String::from_utf8_lossy(bytes);
+    let stamp = |l: &str| l.strip_prefix("  - [")?.split(']').next()?.split_once(' ').and_then(|(_, ts)| lineage::stamp_epoch(ts));
+    let newest = text.lines().take_while(|l| !l.starts_with("Sources: ")).filter(|l| !l.starts_with("  - [reminder=")).filter_map(stamp).fold(0.0, f64::max);
+    Held { newest, short: text.starts_with(lineage::SHORT_MARK) }
 }
 
 fn text_cache_put(path: PathBuf, meta: TextFileMeta) {
@@ -320,36 +347,36 @@ fn text_cache_evict(path: &Path) {
     }
 }
 
-pub(super) fn cached_owner_lines(path: &Path) -> usize {
+fn cached_held(path: &Path) -> Held {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => m,
         _ => {
             text_cache_evict(path);
-            return 0;
+            return Default::default();
         }
     };
-    let stamp = file_stamp(&meta);
+    let stamp = FileStamp::from_meta(&meta);
     {
         let mut held = text_file_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held.iter().position(|(p, e)| p == path && e.stamp == stamp) {
-            let lines = held[pos].1.owner_lines;
+            let found = held[pos].1.held;
             if pos + 1 < held.len() {
                 let hit = held.remove(pos);
                 held.push(hit);
             }
-            return lines;
+            return found;
         }
     }
     let Ok(bytes) = fleetd_infra::fs::read_regular(path) else {
         text_cache_evict(path);
-        return 0;
+        return Default::default();
     };
-    let lines = count_owner_lines(&bytes);
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && file_stamp(&m) == stamp) {
+    let found = held_of(&bytes);
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && FileStamp::from_meta(&m) == stamp) {
         let sha256 = fleetd_infra::crypto::sha256_hex(&bytes);
-        text_cache_put(path.to_path_buf(), TextFileMeta { stamp, sha256, owner_lines: lines });
+        text_cache_put(path.to_path_buf(), TextFileMeta { stamp, sha256, held: found });
     }
-    lines
+    found
 }
 
 pub(super) fn is_cached_regular(path: &Path) -> bool {
@@ -361,7 +388,7 @@ pub(super) fn is_cached_regular(path: &Path) -> bool {
         text_cache_evict(path);
         return false;
     }
-    let stamp = file_stamp(&meta);
+    let stamp = FileStamp::from_meta(&meta);
     let mut held = text_file_cache().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pos) = held.iter().position(|(p, e)| p == path && e.stamp == stamp) {
         if pos + 1 < held.len() {
@@ -378,7 +405,7 @@ pub(crate) fn census() -> Vec<Reading> {
     let text_base = Reading::new(
         "hooks.powercompact.text_meta",
         "powercompact/mod.rs:TEXT_FILE_CACHE",
-        "TEXT_FILE_CACHE_CAP (64) stat-keyed text file digests and owner-line counts",
+        "TEXT_FILE_CACHE_CAP (64) stat-keyed text file digests and newest owner-word times",
     )
     .bound(TEXT_FILE_CACHE_CAP);
     let text = match TEXT_FILE_CACHE.get() {
@@ -393,6 +420,7 @@ pub(crate) fn census() -> Vec<Reading> {
     };
     let mut out = vec![text];
     out.extend(owners::census());
+    out.extend(lineage::census());
     out.extend(fallback::census());
     out.extend(delegated::census());
     out
@@ -405,7 +433,7 @@ fn write_text_checked(path: &Path, text: &str) -> std::io::Result<bool> {
     let mut known_different = false;
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => {
-            let stamp = file_stamp(&meta);
+            let stamp = FileStamp::from_meta(&meta);
             let cached_same = {
                 let mut held = text_file_cache().lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pos) = held.iter().position(|(p, e)| p == path && e.stamp == stamp) {
@@ -430,9 +458,9 @@ fn write_text_checked(path: &Path, text: &str) -> std::io::Result<bool> {
                 match fleetd_infra::fs::read_regular(path) {
                     Ok(b) => {
                         let file_sha = fleetd_infra::crypto::sha256_hex(&b);
-                        let lines = count_owner_lines(&b);
-                        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && file_stamp(&m) == stamp) {
-                            text_cache_put(path.to_path_buf(), TextFileMeta { stamp, sha256: file_sha, owner_lines: lines });
+                        let held = held_of(&b);
+                        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && FileStamp::from_meta(&m) == stamp) {
+                            text_cache_put(path.to_path_buf(), TextFileMeta { stamp, sha256: file_sha, held });
                         }
                         if b == text.as_bytes() {
                             return Ok(false);
@@ -458,9 +486,9 @@ fn write_text_checked(path: &Path, text: &str) -> std::io::Result<bool> {
             text_cache_put(
                 path.to_path_buf(),
                 TextFileMeta {
-                    stamp: file_stamp(&post),
+                    stamp: FileStamp::from_meta(&post),
                     sha256: digest,
-                    owner_lines: count_owner_lines(text.as_bytes()),
+                    held: held_of(text.as_bytes()),
                 },
             );
         } else {

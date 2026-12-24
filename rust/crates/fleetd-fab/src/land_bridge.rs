@@ -207,6 +207,7 @@ impl LandBridge for GateLandBridge {
                     receipt,
                     now,
                     attempt: attempt.to_owned(),
+                    attempt_lands_once: true,
                     source_bare_path,
                 },
             )
@@ -570,6 +571,7 @@ impl GateLandBridge {
                     },
                     now,
                     attempt,
+                    attempt_lands_once: false,
                     source_bare_path: None,
                 },
             )
@@ -969,7 +971,8 @@ pub fn finish_audits_into_log(directory: &Path, log_path: &Path) -> Option<Strin
     if let Some(ref why) = reason {
         // fail-open-allow: append-only job log line when audit result is unreadable
         if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(log_path) {
-            let _ = writeln!(fh, "fabd localrun: {why}");
+            let line = format!("fabd localrun: {why}\n");
+            let _ = fh.write_all(line.as_bytes());
         }
     }
     reason
@@ -1045,12 +1048,6 @@ fn is_agreement_word(s: &str) -> bool {
         })
 }
 
-fn is_lower_hex(s: &str, len: usize) -> bool {
-    s.len() == len
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn is_valid_branch_ref(r: &str) -> bool {
     if !r.starts_with("refs/heads/")
         || r.ends_with('/')
@@ -1075,7 +1072,7 @@ fn is_valid_branch_ref(r: &str) -> bool {
 fn req_hex_field<'a>(doc: &'a Map<String, Value>, field: &str, len: usize) -> Result<&'a str, FabError> {
     doc.get(field)
         .and_then(Value::as_str)
-        .filter(|s| is_lower_hex(s, len))
+        .filter(|s| fleetd_infra::crypto::is_lower_hex(s, len))
         .ok_or_else(|| {
             let kind = if len == 40 { "full lowercase 40-hex" } else { "lowercase SHA256" };
             record_invalid(format!("{field} must be {kind}"))
@@ -1251,7 +1248,7 @@ fn validate_agreement_v2_patch(
             let mode = fobj.get(mode_k).and_then(Value::as_str).unwrap_or("");
             let oid = fobj.get(oid_k).and_then(Value::as_str).unwrap_or("");
             if !matches!(mode, "000000" | "100644" | "100755" | "120000" | "160000")
-                || !is_lower_hex(oid, 40)
+                || !fleetd_infra::crypto::is_lower_hex(oid, 40)
             {
                 return Err(record_invalid("file modes and full object ids are malformed"));
             }

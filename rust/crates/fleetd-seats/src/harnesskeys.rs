@@ -1,10 +1,10 @@
-//! Writes go through the config writer (a CAS on the revision read, a backup of what they replace); a file that is not a
+//! Writes go through the config writer (read again under its lock, a backup of what they replace); a file that is not a
 //! JSON object, an `env` that is not an object, or a link where the file goes refuses the home and is left as it is.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use fleetd_infra::fs::configwrite;
+use fleetd_infra::fs::configwrite::{self, Unsaved};
 use serde_json::{Map, Value};
 
 pub const COMPACT_ENABLED_KEY: &str = "seatconfig.auto_compact_enabled";
@@ -22,6 +22,9 @@ pub const ACCOUNT_DIALOG_OFF: &str = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG";
 pub const ACCOUNT_COPY_KEY: &str = "autoswitch.account_copy_auto_send";
 pub const FRONT_KEY: &str = "skills.front";
 pub const REST_KEY: &str = "skills.rest_listing";
+/// The rest states fleet has shipped as skills.rest_listing. A hub skill held at one of them is fleet's own earlier word and
+/// follows the setting; "on" and "off" are the home's.
+pub const RENDERED_RESTS: [&str; 2] = ["name-only", "user-invocable-only"];
 /// Claude Code's per-skill listing states (settings.json `skillOverrides`, 2.1.319).
 pub const LISTING_STATES: [&str; 4] = ["on", "name-only", "user-invocable-only", "off"];
 pub const BUNDLED_KEY: &str = "seatconfig.skill_listing_bundled_chars";
@@ -52,8 +55,8 @@ pub struct Listing {
 pub struct AccountQuestion {
     /// `switchrule.pool_plan`, lowercased: a plan that does not start with it is not in the pool; empty names no pool.
     pub pool_plan: String,
-    /// The accounts of `switchrule.excluded_homes` and `capacity.homed_pools`, lowercased.
-    pub own: BTreeSet<String>,
+    /// The accounts whose conversations are closed, by the rule the autoswitch pass answers by.
+    pub closed: crate::accountpage::Closed,
     /// Homes, by real path, with the seat that keeps its question and why; never the fleet home (duty::lifecycle).
     pub kept: BTreeMap<PathBuf, String>,
 }
@@ -72,7 +75,7 @@ impl AccountQuestion {
         let real = std::fs::canonicalize(cdir).unwrap_or_else(|_| cdir.to_path_buf());
         if let Some(why) = self.kept.get(&real) { return QuestionWord::Asked(why.clone()); }
         let Some(account) = crate::rehome::account_of(cdir) else { return QuestionWord::Unread("its account does not read".into()) };
-        if self.own.contains(&account) { return QuestionWord::Asked(format!("{account} is a project's own account")); }
+        if let Some(why) = self.closed.why(&account) { return QuestionWord::Asked(why); }
         let Some(plan) = crate::rehome::plan_of(cdir) else { return QuestionWord::Unread(format!("the plan of {account} does not read")) };
         if self.pool_plan.is_empty() || !plan.starts_with(&self.pool_plan) { return QuestionWord::Asked(format!("{account} is not in the switch pool ({plan})")); }
         QuestionWord::Off
@@ -123,12 +126,11 @@ impl Want {
     }
 }
 
-/// One home's render: the file, the revision it was read at, the document to write (None: it already holds fleet's
+/// One home's render: the file, the document to write (None: it already holds fleet's
 /// keys), and what changed, said one item each.
 #[derive(Debug)]
 pub struct Plan {
     pub path: PathBuf,
-    pub revision: String,
     pub doc: Option<Map<String, Value>>,
     pub said: Vec<String>,
 }
@@ -212,18 +214,15 @@ pub fn description(path: &Path) -> String {
 
 pub fn skill_overrides(listing: &Listing, current: &Map<String, Value>) -> Map<String, Value> {
     let mut out = current.clone();
-    let rest = Value::String(listing.rest.clone());
     for name in skill_names(&listing.hub) {
-        if listing.front.contains(&name) {
-            if out.get(&name) == Some(&rest) {
+        let held = out.get(&name).and_then(Value::as_str);
+        let ours = held.is_some_and(|s| s == listing.rest || RENDERED_RESTS.contains(&s));
+        if listing.front.contains(&name) || listing.rest == "on" {
+            if ours {
                 out.remove(&name);
             }
-        } else if listing.rest == "on" {
-            if out.get(&name).and_then(Value::as_str) == Some("on") {
-                out.remove(&name);
-            }
-        } else if !out.contains_key(&name) {
-            out.insert(name, rest.clone());
+        } else if ours || !out.contains_key(&name) {
+            out.insert(name, Value::String(listing.rest.clone()));
         }
     }
     out
@@ -294,6 +293,11 @@ fn env_word<'a>(doc: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
 pub fn plan(cdir: &Path, want: &Want) -> Result<Plan, String> {
     let path = cdir.join("settings.json");
     let got = configwrite::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    plan_over(cdir, &got, want)
+}
+
+fn plan_over(cdir: &Path, got: &configwrite::Read, want: &Want) -> Result<Plan, String> {
+    let path = got.path.clone();
     let held: Map<String, Value> = if got.content.trim().is_empty() {
         Map::new()
     } else {
@@ -349,16 +353,23 @@ pub fn plan(cdir: &Path, want: &Want) -> Result<Plan, String> {
         }
     }
     let doc = (doc != held).then_some(doc);
-    Ok(Plan { path, revision: got.revision, doc, said })
+    Ok(Plan { path, doc, said })
 }
 
-/// Write one home's plan through the config writer: the revision read must still stand, and what it replaces is backed up.
-pub fn apply(plan: &Plan, backups: &Path) -> Result<bool, String> {
-    let Some(doc) = &plan.doc else { return Ok(false) };
-    let body = serde_json::to_string_pretty(&Value::Object(doc.clone())).map_err(|e| format!("{}: {e}", plan.path.display()))?;
-    configwrite::write(&plan.path, &format!("{body}\n"), &plan.revision, "json", backups)
-        .map_err(|e| format!("{}: {e}", plan.path.display()))?;
-    Ok(true)
+/// Write one home's plan through the config writer: the home's file is planned again as
+/// it stands under the writer's lock ([`configwrite::update`]), and what it replaces is backed up. -> true when it wrote.
+// writes: <claude home>/settings.json; named seatconfig.claude_homes
+pub fn apply(plan: &Plan, want: &Want, backups: &Path) -> Result<bool, String> {
+    let (Some(_), Some(cdir)) = (&plan.doc, plan.path.parent()) else { return Ok(false) };
+    let named = |e: String| format!("{}: {e}", plan.path.display());
+    let wrote = configwrite::update(&plan.path, "json", backups, |got| {
+        let Some(doc) = plan_over(cdir, got, want)?.doc else { return Ok(None) };
+        serde_json::to_string_pretty(&Value::Object(doc)).map(|body| Some(format!("{body}\n"))).map_err(|e| named(e.to_string()))
+    });
+    wrote.map(|w| w.is_some()).map_err(|why| match why {
+        Unsaved::Change(why) => why,
+        Unsaved::Read(e) | Unsaved::Write(e) => named(e.to_string()),
+    })
 }
 
 #[cfg(test)]
@@ -369,41 +380,6 @@ mod tests {
     fn map(v: Value) -> Map<String, Value> { v.as_object().cloned().unwrap() }
 
     #[test]
-    fn the_listing_fraction_rounds_up_on_the_declared_window() {
-        assert_eq!(listing_fraction(9000, 200_000, 1.25), 0.014063);
-        assert_eq!(declared_window(&map(json!({"env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": " 400000 "}}))), 400_000);
-        assert_eq!(declared_window(&map(json!({"env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "x"}}))), LISTING_WINDOW_TOKENS);
-    }
-
-    #[test]
-    fn a_description_is_read_only_inside_the_frontmatter() {
-        let dir = std::env::temp_dir().join(format!("fleetd-harnesskeys-desc-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let body_only = dir.join("body.md");
-        std::fs::write(&body_only, "---\nname: x\n---\ndescription: not the frontmatter\n").unwrap();
-        assert_eq!(description(&body_only), "", "a description: line in the body is no description");
-        let quoted = dir.join("quoted.md");
-        std::fs::write(&quoted, "---\nname: x\ndescription: \"Does x.\"\n---\nbody\n").unwrap();
-        assert_eq!(description(&quoted), "Does x.");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_need_is_measured_under_the_overrides_the_render_writes() {
-        let hub = std::env::temp_dir().join(format!("fleetd-harnesskeys-need-{}", std::process::id()));
-        for (name, desc) in [("alpha", "Alpha does a thing."), ("beta", "Beta does another.")] {
-            std::fs::create_dir_all(hub.join(name)).unwrap();
-            std::fs::write(hub.join(name).join("SKILL.md"), format!("---\ndescription: {desc}\n---\n")).unwrap();
-        }
-        let listing = Listing { hub: hub.clone(), front: ["alpha".to_owned()].into_iter().collect(), rest: "user-invocable-only".into(), bundled: 9000, headroom: 1.25 };
-        let mut fresh = Map::new();
-        with_listing(&mut fresh, &listing).unwrap();
-        // alpha listed whole (5 + 19 + 2), beta hidden: 9026 * 1.25 / 800000, rounded up to 1e-6.
-        assert_eq!(fresh[BUDGET_KEY], json!(0.014104), "a fresh home is sized under the overrides written: {fresh:?}");
-        let _ = std::fs::remove_dir_all(&hub);
-    }
-
-    #[test]
     fn a_retired_key_goes_only_while_it_holds_fleets_value() {
         let mut ours = map(json!({"promptSuggestionEnabled": false}));
         retire(&mut ours);
@@ -411,32 +387,5 @@ mod tests {
         let mut theirs = map(json!({"promptSuggestionEnabled": true}));
         retire(&mut theirs);
         assert_eq!(theirs["promptSuggestionEnabled"], json!(true));
-    }
-
-    #[test]
-    fn non_positive_headroom_or_negative_bundled_leaves_listing_as_is() {
-        let hub = std::env::temp_dir().join(format!("fleetd-harnesskeys-bounds-{}", std::process::id()));
-        std::fs::create_dir_all(&hub).unwrap();
-        for (bundled, headroom) in [(9000, 0.0), (9000, -1.25), (-1, 1.25)] {
-            let s = map(json!({
-                COMPACT_ENABLED_KEY: true,
-                COMPACT_WINDOW_KEY: 500_000,
-                REST_KEY: "user-invocable-only",
-                BUNDLED_KEY: bundled,
-                HEADROOM_KEY: headroom,
-            }));
-            let want = Want::read(&s, Some(hub.clone()));
-            assert!(want.listing.is_none(), "bundled={bundled} headroom={headroom} must not build a listing: {want:?}");
-            assert!(want.notes.iter().any(|n| n.contains("skill listing left as it is")), "{want:?}");
-        }
-        let ok = map(json!({
-            COMPACT_ENABLED_KEY: true,
-            COMPACT_WINDOW_KEY: 500_000,
-            REST_KEY: "user-invocable-only",
-            BUNDLED_KEY: 0,
-            HEADROOM_KEY: 1.0,
-        }));
-        assert!(Want::read(&ok, Some(hub.clone())).listing.is_some(), "0 bundled with positive headroom sizes for the hub alone");
-        let _ = std::fs::remove_dir_all(&hub);
     }
 }

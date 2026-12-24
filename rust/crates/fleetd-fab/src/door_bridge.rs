@@ -19,7 +19,9 @@ pub const BRIDGE_CHUNK: usize = 1 << 20;
 pub const BRIDGE_UNAVAILABLE_EXIT: i32 = 75;
 pub const DOOR_BRIDGE_FLAG: &str = "--door-bridge";
 const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a caller gives a bridge to answer the probe: a door that hangs holds its caller no longer. The probe ends when
+/// the bridge exits, so a test hands in its own patience and a busy node refuses it no good bridge.
+pub const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const BRIDGE_PROBE_CAP: usize = 16 << 10;
 
 fn is_safe_word(w: &str) -> bool {
@@ -81,13 +83,13 @@ fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
 }
 
-fn probe_door_bridge_support(path: &Path) -> Result<(), String> {
+fn probe_door_bridge_support(path: &Path, patience: Duration) -> Result<(), String> {
     if !is_executable_file(path) {
         return Err(format!("gateway bridge '{}' is not an executable file", path.display()));
     }
     let mut cmd = Command::new(path);
     cmd.arg(DOOR_BRIDGE_FLAG);
-    let out = fleetd_infra::child::capped(&mut cmd, None, BRIDGE_PROBE_TIMEOUT, BRIDGE_PROBE_CAP)
+    let out = fleetd_infra::child::capped(&mut cmd, None, patience, BRIDGE_PROBE_CAP)
         .map_err(|e| format!("gateway bridge '{}' could not be probed: {e}", path.display()))?;
     if !out.finished() {
         return Err(format!(
@@ -127,15 +129,40 @@ fn probe_door_bridge_support(path: &Path) -> Result<(), String> {
     }
 }
 
-fn resolve_default_bridge_argv(explicit: Option<&str>) -> Result<Vec<String>, FabError> {
+fn resolve_default_bridge_argv(explicit: Option<&str>, patience: Duration) -> Result<Vec<String>, FabError> {
     if let Some(path_str) = explicit {
-        probe_door_bridge_support(Path::new(path_str)).map_err(FabError::bad_request)?;
+        probe_door_bridge_support(Path::new(path_str), patience).map_err(FabError::bad_request)?;
         return Ok(vec![path_str.to_owned(), DOOR_BRIDGE_FLAG.to_owned()]);
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = fleetd_infra::proc::own_exe() {
         return Ok(vec![exe.to_string_lossy().into_owned(), DOOR_BRIDGE_FLAG.to_owned()]);
     }
     Err(FabError::internal("unable to resolve gateway bridge executable"))
+}
+
+/// gateway.max_startups N: from the Nth login still under way sshd drops 30 in 100 of the new ones, from twice N
+/// all. A lone N is no such setting: OpenSSH 10.2 reads it as 10:30:N, so random drops begin at 10 whatever is set;
+/// another sshd here reads N:30:N and drops every new login from the Nth on.
+pub(crate) const MAX_STARTUPS: &str = "gateway.max_startups";
+/// Twice it is the largest number sshd reads.
+const MAX_STARTUPS_CEILING: u64 = i32::MAX as u64 / 2;
+/// gateway.log_level: sshd names a login it drops at INFO and below, never at ERROR.
+pub(crate) const LOG_LEVEL: &str = "gateway.log_level";
+const DEFAULT_LOG_LEVEL: &str = "INFO";
+const LOG_LEVELS: [&str; 9] = ["QUIET", "FATAL", "ERROR", "INFO", "VERBOSE", "DEBUG", "DEBUG1", "DEBUG2", "DEBUG3"];
+/// A door that starts with a longer sshd.log begins a new one and keeps that one as sshd.log.1.
+const LOG_MAX_BYTES: u64 = 64 << 20;
+
+/// What the door's settings refuse, as they are loaded (daemon.rs) and as they are set (server.rs): a value sshd would not
+/// read ends the door at fabd's next start. None: not one of them.
+pub(crate) fn validate(key: &str, v: &Value) -> Option<Result<(), String>> {
+    match key {
+        MAX_STARTUPS => Some(v.as_u64().filter(|n| (1..=MAX_STARTUPS_CEILING).contains(n)).map(drop)
+            .ok_or_else(|| format!("policy.{key} must be a whole number from 1 to {MAX_STARTUPS_CEILING}: the logins under way at which sshd begins to drop new ones"))),
+        LOG_LEVEL => Some(v.as_str().filter(|s| LOG_LEVELS.contains(s)).map(drop)
+            .ok_or_else(|| format!("policy.{key} must be one of sshd's levels: {}", LOG_LEVELS.join(", ")))),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -158,7 +185,8 @@ pub struct GatewayConfig {
 }
 
 impl GatewayConfig {
-    pub fn from_fab_config(cfg: &FabConfig, bridge_socket: PathBuf) -> Result<Option<Self>, FabError> {
+    /// `patience` bounds the probe of a bridge the config names (`BRIDGE_PROBE_TIMEOUT` in the daemon).
+    pub fn from_fab_config(cfg: &FabConfig, bridge_socket: PathBuf, patience: Duration) -> Result<Option<Self>, FabError> {
         let Some(gw_val) = cfg.extra.get("gateway").filter(|v| !v.is_null()) else {
             return Ok(None);
         };
@@ -188,14 +216,14 @@ impl GatewayConfig {
             .unwrap_or("/usr/sbin/sshd")
             .to_owned();
         let explicit_bridge = gw.get("bridge").and_then(Value::as_str);
-        let bridge_argv = resolve_default_bridge_argv(explicit_bridge)?;
+        let bridge_argv = resolve_default_bridge_argv(explicit_bridge, patience)?;
         let str_pol = |k: &str, d: &str| -> String {
             cfg.extra.get(k).and_then(Value::as_str).unwrap_or(d).to_owned()
         };
         let u64_pol = |k: &str, d: u64| -> u64 {
             cfg.extra.get(k).and_then(Value::as_u64).unwrap_or(d)
         };
-        let log_level = str_pol("gateway.log_level", "ERROR");
+        let log_level = str_pol(LOG_LEVEL, DEFAULT_LOG_LEVEL);
         if !is_safe_directive_word(&log_level) {
             return Err(FabError::bad_request(format!("'{log_level}' cannot appear in sshd_config LogLevel")));
         }
@@ -218,7 +246,7 @@ impl GatewayConfig {
             log_level,
             login_grace_s: u64_pol("gateway.login_grace_s", 20),
             max_sessions: u64_pol("gateway.max_sessions", 64),
-            max_startups: u64_pol("gateway.max_startups", 64),
+            max_startups: u64_pol(MAX_STARTUPS, 64),
             client_alive_s: u64_pol("gateway.client_alive_s", 30),
             ipqos,
             restart_backoff_s: u64_pol("gateway.restart_backoff_s", 2).max(1),
@@ -388,6 +416,7 @@ impl GatewayDaemon {
         Some(format!("{} {}", parts.next()?, parts.next()?))
     }
 
+    // writes: fleet's own
     pub fn prepare(&self) -> Result<(), FabError> {
         if !self.dir.exists() {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
@@ -429,7 +458,7 @@ impl GatewayDaemon {
                 "PermitUserEnvironment no\nPermitUserRC no\nPermitTTY no\nPermitTunnel no\n",
                 "AllowTcpForwarding no\nAllowStreamLocalForwarding no\nAllowAgentForwarding no\nX11Forwarding no\n",
                 "GatewayPorts no\nDisableForwarding yes\nPrintMotd no\nPrintLastLog no\nUseDNS no\n",
-                "LogLevel {log_level}\nLoginGraceTime {grace}\nMaxSessions {max_sess}\nMaxStartups {max_start}\n",
+                "LogLevel {log_level}\nLoginGraceTime {grace}\nMaxSessions {max_sess}\nMaxStartups {max_start}:30:{all_dropped}\n",
                 "ClientAliveInterval {alive}\nIPQoS {ipqos}\n"
             ),
             port = self.cfg.port,
@@ -443,6 +472,7 @@ impl GatewayDaemon {
             grace = self.cfg.login_grace_s,
             max_sess = self.cfg.max_sessions,
             max_start = self.cfg.max_startups,
+            all_dropped = self.cfg.max_startups.saturating_mul(2),
             alive = self.cfg.client_alive_s,
             ipqos = self.cfg.ipqos,
         );
@@ -450,6 +480,7 @@ impl GatewayDaemon {
             .map_err(|e| FabError::internal(format!("write sshd_config: {e}")))
     }
 
+    // writes: fleet's own
     pub fn write_keys(&self, rows: &[(String, String)]) -> Result<(), FabError> {
         let sock = self.cfg.bridge_socket.to_string_lossy();
         let mut out = String::new();
@@ -462,8 +493,12 @@ impl GatewayDaemon {
             .map_err(|e| FabError::internal(format!("write authorized_keys: {e}")))
     }
 
+    // writes: fleet's own
     fn spawn_sshd(&self) -> Result<Child, FabError> {
         let log_path = self.dir.join("sshd.log");
+        if fs::symlink_metadata(&log_path).is_ok_and(|m| m.is_file() && m.len() > LOG_MAX_BYTES) {
+            if let Err(e) = fs::rename(&log_path, self.dir.join("sshd.log.1")) { eprintln!("fabd: gateway log {} stays as it is: {e}", log_path.display()); }
+        }
         let log_out = open_no_follow(&log_path, OpenOptions::new().create(true).append(true), false)?;
         let log_err = log_out.try_clone()?;
         let mut cmd = Command::new(&self.cfg.sshd_bin);
@@ -621,8 +656,8 @@ impl Drop for GatewayDaemon {
     }
 }
 
-pub fn gateway_bridge_argv(python: &str, compiled: &Path, fallback_script: &Path, named: bool) -> Result<Vec<String>, FabError> {
-    match probe_door_bridge_support(compiled) {
+pub fn gateway_bridge_argv(python: &str, compiled: &Path, fallback_script: &Path, named: bool, patience: Duration) -> Result<Vec<String>, FabError> {
+    match probe_door_bridge_support(compiled, patience) {
         Ok(()) => return Ok(vec![compiled.to_string_lossy().into_owned(), DOOR_BRIDGE_FLAG.to_owned()]),
         Err(msg) if named => return Err(FabError::bad_request(msg)),
         Err(_) => {}

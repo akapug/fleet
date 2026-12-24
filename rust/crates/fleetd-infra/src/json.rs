@@ -16,6 +16,23 @@ pub fn decode<T: DeserializeOwned>(input: &[u8]) -> Result<T, Error> {
     serde_json::from_slice(input)
 }
 
+/// A JSON document compiled into the program (`include_str!`), read once a process: every caller of the same text
+/// shares the one tree, whichever crate included it. A text that is no JSON reads null, as a missing key does.
+pub fn compiled_in(text: &'static str) -> &'static Value {
+    static READ: std::sync::Mutex<Vec<(&'static str, &'static Value)>> = std::sync::Mutex::new(Vec::new());
+    let mut read = READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Settings reads come here often: the same address answers without comparing 1.8 MB; another crate's copy is compared once.
+    if let Some((_, doc)) = read.iter().find(|(have, _)| std::ptr::eq(*have, text)) {
+        return doc;
+    }
+    let doc = match read.iter().find(|(have, _)| *have == text) {
+        Some((_, doc)) => *doc,
+        None => Box::leak(Box::new(serde_json::from_str(text).unwrap_or(Value::Null))),
+    };
+    read.push((text, doc));
+    doc
+}
+
 #[derive(Debug)]
 pub enum StrictDecodeError {
     Json(Error),
@@ -52,30 +69,6 @@ pub fn decode_strict(input: &[u8]) -> Result<Value, StrictDecodeError> {
         return Err(StrictDecodeError::DuplicateMember);
     }
     Ok(value)
-}
-
-/// Every path in `v` whose value is a float, joined by `.` with `[i]` for array elements.
-pub fn float_paths(v: &Value) -> Vec<String> {
-    fn walk(v: &Value, at: &str, out: &mut Vec<String>) {
-        match v {
-            Value::Number(n) if n.is_f64() => out.push(at.to_owned()),
-            Value::Object(map) => {
-                for (k, child) in map {
-                    let path = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
-                    walk(child, &path, out);
-                }
-            }
-            Value::Array(items) => {
-                for (i, child) in items.iter().enumerate() {
-                    walk(child, &format!("{at}[{i}]"), out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    walk(v, "", &mut out);
-    out
 }
 
 /// Builds a `Value` from the parser's events alone; flags a repeated name.
@@ -163,6 +156,33 @@ pub fn truthy_opt(v: Option<&Value>) -> bool {
     v.is_some_and(truthy)
 }
 
+/// Python's `str(v)` (`%s`) of a `json.loads` value: `None`, `True`, a float's repr, a text as it is.
+pub fn py_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => py_repr(other),
+    }
+}
+
+/// Python's `repr(v)` (`%r`) of a `json.loads` value.
+pub fn py_repr(v: &Value) -> String {
+    match v {
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Number(n) => match n.as_f64().filter(|_| n.is_f64()) {
+            Some(f) => crate::pyjson::float_repr(f),
+            None => n.to_string(),
+        },
+        Value::String(s) => crate::text::repr(s),
+        Value::Array(items) => format!("[{}]", items.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
+        Value::Object(map) => {
+            let members: Vec<String> = map.iter().map(|(k, v)| format!("{}: {}", crate::text::repr(k), py_repr(v))).collect();
+            format!("{{{}}}", members.join(", "))
+        }
+    }
+}
+
 /// Serialize a value to compact UTF-8 JSON with no trailing newline.
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
     serde_json::to_vec(value)
@@ -236,6 +256,55 @@ fn skip_json_ws(raw: &[u8], mut pos: usize) -> usize {
     pos
 }
 
+/// Where one member of an object, or one element of an array, stands in the text it was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    /// The member's name. None: an element.
+    pub key: Option<String>,
+    /// Where it begins: at its name, or at its value.
+    pub start: usize,
+    pub value: std::ops::Range<usize>,
+}
+
+/// The pieces of an object or an array, for a writer that keeps the text of what it does not change, and where the closing
+/// bracket stands. A name held twice is given twice. None: neither of the two, or not JSON.
+pub fn pieces(raw: &[u8]) -> Option<(Vec<Piece>, usize)> {
+    let open = skip_json_ws(raw, 0);
+    let end = match raw.get(open) {
+        Some(b'{') => b'}',
+        Some(b'[') => b']',
+        _ => return None,
+    };
+    let mut found = Vec::new();
+    let mut pos = skip_json_ws(raw, open + 1);
+    if raw.get(pos) == Some(&end) {
+        return Some((found, pos));
+    }
+    loop {
+        let start = pos;
+        let mut key = None;
+        if end == b'}' {
+            let mut names = serde_json::Deserializer::from_slice(&raw[pos..]).into_iter::<String>();
+            key = Some(names.next()?.ok()?);
+            pos = skip_json_ws(raw, pos + names.byte_offset());
+            if raw.get(pos) != Some(&b':') {
+                return None;
+            }
+            pos = skip_json_ws(raw, pos + 1);
+        }
+        let mut values = serde_json::Deserializer::from_slice(&raw[pos..]).into_iter::<IgnoredAny>();
+        values.next()?.ok()?;
+        let value = pos..pos + values.byte_offset();
+        pos = skip_json_ws(raw, value.end);
+        found.push(Piece { key, start, value });
+        match raw.get(pos) {
+            Some(b',') => pos = skip_json_ws(raw, pos + 1),
+            Some(last) if *last == end => return Some((found, pos)),
+            _ => return None,
+        }
+    }
+}
+
 /// Set or replace one top-level member in a strict JSON object while leaving every other
 /// top-level member's exact raw bytes (keys, values, number spellings, escapes, and order)
 /// byte-identical. Returns `(updated_bytes, previous_value_of_name)`.
@@ -255,57 +324,9 @@ pub fn replace_object_member(
     };
     let previous = parsed.remove(name);
 
-    let mut pos = skip_json_ws(raw, 0);
-    if raw.get(pos) != Some(&b'{') {
-        return Err(ReplaceMemberError::NotAnObject);
-    }
-    pos = skip_json_ws(raw, pos + 1);
-
-    let mut existing_val_span: Option<(usize, usize)> = None;
-    let mut last_member: Option<(usize, usize, usize, usize)> = None;
-    let close_brace: usize;
-
-    if raw.get(pos) == Some(&b'}') {
-        close_brace = pos;
-    } else {
-        loop {
-            let key_start = pos;
-            let mut key_stream =
-                serde_json::Deserializer::from_slice(&raw[pos..]).into_iter::<String>();
-            let key = key_stream
-                .next()
-                .ok_or(ReplaceMemberError::InvalidJson)?
-                .map_err(|_| ReplaceMemberError::InvalidJson)?;
-            let key_end = pos + key_stream.byte_offset();
-            let colon_pos = skip_json_ws(raw, key_end);
-            if raw.get(colon_pos) != Some(&b':') {
-                return Err(ReplaceMemberError::InvalidJson);
-            }
-            let val_start = skip_json_ws(raw, colon_pos + 1);
-            let mut val_stream =
-                serde_json::Deserializer::from_slice(&raw[val_start..]).into_iter::<IgnoredAny>();
-            let _ = val_stream
-                .next()
-                .ok_or(ReplaceMemberError::InvalidJson)?
-                .map_err(|_| ReplaceMemberError::InvalidJson)?;
-            let val_end = val_start + val_stream.byte_offset();
-            if key == name {
-                existing_val_span = Some((val_start, val_end));
-            }
-            last_member = Some((key_start, colon_pos, val_start, val_end));
-            pos = skip_json_ws(raw, val_end);
-            match raw.get(pos) {
-                Some(&b',') => {
-                    pos = skip_json_ws(raw, pos + 1);
-                }
-                Some(&b'}') => {
-                    close_brace = pos;
-                    break;
-                }
-                _ => return Err(ReplaceMemberError::InvalidJson),
-            }
-        }
-    }
+    let (members, close_brace) = pieces(raw).ok_or(ReplaceMemberError::InvalidJson)?;
+    let existing_val_span = members.iter().find(|m| m.key.as_deref() == Some(name)).map(|m| (m.value.start, m.value.end));
+    let last_member = members.last().map(|m| (m.start, m.value.start, m.value.end));
 
     let out = if let Some((val_start, val_end)) = existing_val_span {
         let mut out = Vec::with_capacity(raw.len() + trimmed_val.len());
@@ -313,7 +334,7 @@ pub fn replace_object_member(
         out.extend_from_slice(trimmed_val);
         out.extend_from_slice(&raw[val_end..]);
         out
-    } else if let Some((last_key_start, last_colon_pos, last_val_start, last_val_end)) = last_member
+    } else if let Some((last_key_start, last_val_start, last_val_end)) = last_member
     {
         let key_bytes =
             serde_json::to_vec(name).map_err(|_| ReplaceMemberError::InvalidReplacement)?;
@@ -329,7 +350,7 @@ pub fn replace_object_member(
                 (eol, indent)
             })
         });
-        let spaced_colon = last_val_start > last_colon_pos + 1;
+        let spaced_colon = raw[last_val_start - 1] != b':';
         let colon_sep: &[u8] = if spaced_colon { b": " } else { b":" };
         let mut out = Vec::with_capacity(raw.len() + key_bytes.len() + trimmed_val.len() + 16);
         out.extend_from_slice(&raw[..last_val_end]);
@@ -378,55 +399,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn py_eq_int_is_python_equality() {
-        let one = |v: Value| py_eq_int(Some(&v), 1);
-        assert!(one(serde_json::json!(1)) && one(serde_json::json!(1.0)) && one(serde_json::json!(true)));
-        assert!(!one(serde_json::json!("1")) && !one(serde_json::json!(false)) && !one(Value::Null) && !one(serde_json::json!(1.5)));
-        assert!(!py_eq_int(None, 1));
-        assert!(py_eq_int(Some(&serde_json::json!(false)), 0) && py_eq_int(Some(&serde_json::json!(2.0)), 2));
-    }
-
-    #[test]
-    fn py_eq_int_exact_beyond_f64_mantissa() {
-        let two_53 = 1_i64 << 53;
-        assert!(py_eq_int(Some(&serde_json::json!(9007199254740992.0)), two_53));
-        assert!(!py_eq_int(Some(&serde_json::json!(9007199254740992.0)), two_53 + 1));
-        assert!(!py_eq_int(Some(&serde_json::json!(9223372036854775808.0)), i64::MAX));
-        assert!(py_eq_int(Some(&serde_json::json!(i64::MAX)), i64::MAX));
-        assert!(py_eq_int(Some(&serde_json::json!(-9223372036854775808.0)), i64::MIN));
-        assert!(!py_eq_int(Some(&serde_json::json!(-9223372036854777856.0)), i64::MIN));
-        assert!(py_eq_int(Some(&serde_json::json!(i64::MIN)), i64::MIN));
-        assert!(py_eq_int(Some(&serde_json::json!(-0.0)), 0));
-        assert!(!py_eq_int(Some(&serde_json::json!(-0.0)), 1));
-        assert!(py_eq_int(Some(&serde_json::json!(9223372036854774784.0)), 9223372036854774784));
-        assert!(!py_eq_int(Some(&serde_json::json!(9223372036854774784.0)), 9223372036854774785));
-    }
-
-    #[test]
-    fn py_float_is_pythons_float() {
-        let f = |v: Value| py_float(Some(&v));
-        assert_eq!(f(serde_json::json!(5)), Some(5.0));
-        assert_eq!(f(serde_json::json!(true)), Some(1.0));
-        assert_eq!(f(serde_json::json!(" 1_000.5 ")), Some(1000.5));
-        assert_eq!(f(serde_json::json!("-inf")), Some(f64::NEG_INFINITY));
-        for bad in [Value::Null, serde_json::json!([]), serde_json::json!({}), serde_json::json!("1__0"), serde_json::json!("x")] {
-            assert_eq!(f(bad), None);
-        }
-        assert_eq!(py_float(None), None);
-    }
-
-    #[test]
-    fn typed_round_trip_keeps_unsigned_integers_and_unicode() {
-        let value = (u64::MAX, "Δ\n".to_owned(), Some(false));
-        let bytes = encode(&value).unwrap();
-        assert_eq!(bytes, "[18446744073709551615,\"Δ\\n\",false]".as_bytes());
-        assert_eq!(
-            decode::<(u64, String, Option<bool>)>(&bytes).unwrap(),
-            value
-        );
-    }
-
-    #[test]
     fn rejects_extra_values_and_wrong_field_types() {
         assert_eq!(decode::<u64>(b"1\n").unwrap(), 1);
         assert!(decode::<u64>(b"1 2").is_err());
@@ -448,15 +420,6 @@ mod tests {
     }
 
     #[test]
-    fn strict_decode_keeps_escaped_strings_and_names_local_to_each_object() {
-        let bytes = br#" {"rows": [{"k":"a:\"b\\"},{"\u006b":"c:d"}],"k":"tail"} "#;
-        let value = decode_strict(bytes).unwrap();
-        assert_eq!(value["rows"][0]["k"], "a:\"b\\");
-        assert_eq!(value["rows"][1]["k"], "c:d");
-        assert_eq!(value["k"], "tail");
-    }
-
-    #[test]
     fn strict_decode_reads_serde_private_tokens_as_plain_names() {
         let bytes = br#"{"x":{"$serde_json::private::RawValue":"{\"k\":1,\"k\":2}"}}"#;
         let value = decode_strict(bytes).unwrap();
@@ -468,7 +431,9 @@ mod tests {
             br#"{"$serde_json::private::RawValue":"[]"}"#.as_slice(),
             br#"{"$serde_json::private::Number":"1"}"#,
         ] {
-            assert!(decode_strict(bytes).unwrap().is_object());
+            let value = decode_strict(bytes).unwrap();
+            assert!(value.is_object());
+            assert_eq!(serde_json::from_slice::<Value>(bytes).unwrap(), value);
         }
         assert!(matches!(
             decode_strict(

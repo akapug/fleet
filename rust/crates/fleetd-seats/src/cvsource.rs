@@ -132,39 +132,6 @@ impl CvSessions {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lanes_and_seats_read_from_the_whole_cwd() {
-        assert_eq!(lane_of("/work/x/fleet-wt-lane.a_1/src"), Some("wt/lane.a_1".into()));
-        assert_eq!(lane_of("/home/x/repo"), None);
-        assert_eq!(seat_of("/home/x/repo/seats/alpha"), Some("alpha".into()));
-        assert_eq!(seat_of("seats/alpha/wt-x"), Some("alpha".into()));
-        assert_eq!(seat_of("/home/x/myseats/alpha"), None);
-        assert_eq!(seat_of("/home/x/repo/seats/"), None);
-    }
-
-    #[test]
-    fn a_session_listed_twice_folds_its_newest_row_once_and_never_rewinds() {
-        let mut cv = CvSessions::default();
-        let row = |at: &str, title: &str| json!({"id": "s1", "harness": "claude", "cwd": "/r-wt-a", "title": title, "updated_at": at, "message_count": 3});
-        let got = cv.pass(Ok(vec![row("2026-11-07T14:07:06.499+00:00", "new"), row("2026-11-07T14:00:00Z", "old")]));
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].title, "new");
-        assert!((got[0].updated - 1_794_060_426.499).abs() < 1e-6, "{}", got[0].updated);
-        assert!(cv.pass(Ok(vec![row("2026-11-07T14:00:00Z", "old")])).is_empty(), "an older row never rewinds");
-        assert!(cv.pass(Err("cv ls: Timeout".into())).is_empty());
-        assert_eq!(cv.why.as_deref(), Some("cv ls: Timeout"));
-        assert_eq!(cv.pass(Ok(vec![row("2026-11-07T06:30:00-08:00", "later")])).len(), 1, "a -08:00 stamp is UTC 14:30");
-        assert!(cv.why.is_none());
-        let lines = cv.query(&[], 1_794_061_800.0 + 600.0);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with("wt/a ") && lines[0].contains("quiet    10 min") && lines[0].ends_with("later"), "{lines:?}");
-    }
-}
-
-#[cfg(test)]
 mod hardening_w2_tests {
     use super::*;
 

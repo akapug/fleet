@@ -8,6 +8,7 @@ use std::fs::OpenOptions;
 use fleetd_infra::fs::open_no_follow;
 use fleetd_infra::time::UtcTimestamp;
 
+use super::changes_cache::{self, LedgerErr, LedgerRead};
 use super::products::{read_file, Product};
 use super::products_write::{temporary_phrase, TEMPORARY_WORDS};
 use super::timed;
@@ -46,38 +47,64 @@ impl Product {
         let Some((doc, pairs)) = raw_doc.as_ref().and_then(|d| val::as_map(d).map(|p| (d, p))) else {
             return vec![format!("{head}: no overrides in {}'s host override", self.name)];
         };
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        let ledger = match open_no_follow(&self.changes_path(), &mut opts, true) {
-            Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => Some(f),
-            Ok(_) => return vec![format!("{head}: {}'s changes ledger is not a regular file", self.name)],
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return vec![format!("{head}: {}'s changes ledger did not read: {e}", self.name)],
-        };
-        let mut latest: HashMap<String, Wrote> = HashMap::new();
-        if let Some(file) = ledger {
-            for line in fleetd_infra::lines::Lines::new(file, 0).text().map_while(Result::ok) {
-                let Ok(row) = val::loads_strict(line.trim()) else { continue };
-                let field = |k: &str| row.get(k).and_then(Value::as_str);
-                let key = field("key").unwrap_or("");
-                // A readback row (scripts/land dial_trials) measures a change; it never wrote the key, so it is no reason.
-                if key.is_empty() || field("phase") == Some("refused") || field("op") == Some("readback") {
-                    continue;
-                }
-                let ts = field("ts").unwrap_or("");
-                let Some(at) = UtcTimestamp::parse_rfc3339(ts).or_else(|| UtcTimestamp::parse_iso_utc(ts)).map(UtcTimestamp::as_unix_f64) else {
-                    continue;
+        let mut latest_owned: HashMap<String, Wrote> = HashMap::new();
+        let cached_ledger = match changes_cache::load(&self.changes_path()) {
+            Ok(LedgerRead::Absent) => None,
+            Ok(LedgerRead::Cached(c)) => Some(c),
+            Ok(LedgerRead::TooLarge) => {
+                let mut opts = OpenOptions::new();
+                opts.read(true);
+                let file = match open_no_follow(&self.changes_path(), &mut opts, true) {
+                    Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => f,
+                    Ok(_) => return vec![format!("{head}: {}'s changes ledger is not a regular file", self.name)],
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Self::render_stale_lines(&head, doc, pairs, self, days, now, &latest_owned, None);
+                    }
+                    Err(e) => return vec![format!("{head}: {}'s changes ledger did not read: {e}", self.name)],
                 };
-                latest.insert(key.to_string(), Wrote {
-                    at,
-                    ts: ts.to_string(),
-                    who: field("who").or_else(|| field("by")).unwrap_or("").to_string(),
-                    why: field("why").or_else(|| field("because")).unwrap_or("").to_string(),
-                });
+                for line in fleetd_infra::lines::Lines::new(file, 0).text().map_while(Result::ok) {
+                    let Ok(row) = val::loads_strict(line.trim()) else { continue };
+                    let field = |k: &str| row.get(k).and_then(Value::as_str);
+                    let key = field("key").unwrap_or("");
+                    if key.is_empty() || field("phase") == Some("refused") || field("op") == Some("readback") {
+                        continue;
+                    }
+                    let ts = field("ts").unwrap_or("");
+                    let Some(at) = UtcTimestamp::parse_rfc3339(ts).or_else(|| UtcTimestamp::parse_iso_utc(ts)).map(UtcTimestamp::as_unix_f64) else {
+                        continue;
+                    };
+                    latest_owned.insert(key.to_string(), Wrote {
+                        at,
+                        ts: ts.to_string(),
+                        who: field("who").or_else(|| field("by")).unwrap_or("").to_string(),
+                        why: field("why").or_else(|| field("because")).unwrap_or("").to_string(),
+                    });
+                }
+                None
             }
-        }
-        let condition = self.phrases(CONDITION_WORDS);
-        let temporary = self.phrases(TEMPORARY_WORDS);
+            Err(LedgerErr::NotRegular) => {
+                return vec![format!("{head}: {}'s changes ledger is not a regular file", self.name)];
+            }
+            Err(LedgerErr::Io(e)) => {
+                return vec![format!("{head}: {}'s changes ledger did not read: {e}", self.name)];
+            }
+        };
+        Self::render_stale_lines(&head, doc, pairs, self, days, now, &latest_owned, cached_ledger.as_deref())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_stale_lines(
+        head: &str,
+        doc: &Value,
+        pairs: &[(String, Value)],
+        product: &Product,
+        days: f64,
+        now: f64,
+        latest_owned: &HashMap<String, Wrote>,
+        cached: Option<&changes_cache::CachedChanges>,
+    ) -> Vec<String> {
+        let condition = product.phrases(CONDITION_WORDS);
+        let temporary = product.phrases(TEMPORARY_WORDS);
         let mut keys: Vec<(&str, &Value)> = pairs.iter().filter(|(k, _)| !k.starts_with('_')).map(|(k, v)| (k.as_str(), v)).collect();
         keys.sort_unstable_by_key(|(k, _)| *k);
         let mut listed = Vec::new();
@@ -87,12 +114,16 @@ impl Product {
                 continue;
             }
             let shown = clip(&val::repr_py(v), 80);
-            match latest.get(k) {
+            let found = cached
+                .and_then(|c| c.latest_writes.get(k))
+                .map(|w| (w.at, w.ts.as_str(), w.who.as_str(), w.why.as_str()))
+                .or_else(|| latest_owned.get(k).map(|w| (w.at, w.ts.as_str(), w.who.as_str(), w.why.as_str())));
+            match found {
                 None => listed.push(format!("{k} = {shown} | no ledger row: nothing records who set it or why")),
-                Some(w) => {
-                    let age = (now - w.at) / 86400.0;
-                    if let (true, Some(p)) = (age > days, temporary_phrase(&w.why, &condition).or_else(|| temporary_phrase(&w.why, &temporary))) {
-                        listed.push(format!("{k} = {shown} | set {} by {} ({age:.0} days) | [{p}] {}", w.ts, w.who, clip(&w.why, 160)));
+                Some((at, ts, who, why)) => {
+                    let age = (now - at) / 86400.0;
+                    if let (true, Some(p)) = (age > days, temporary_phrase(why, &condition).or_else(|| temporary_phrase(why, &temporary))) {
+                        listed.push(format!("{k} = {shown} | set {ts} by {who} ({age:.0} days) | [{p}] {}", clip(why, 160)));
                     }
                 }
             }

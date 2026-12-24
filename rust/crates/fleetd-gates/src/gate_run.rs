@@ -14,7 +14,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Where the node writes the receipt, the command's output and the home profile, under the job's worktree.
 pub const OUT: &str = ".fab-gate";
@@ -29,6 +29,8 @@ const ARTIFACT_BASE: &str = ".fab-artifacts";
 const FOOTER_OK: &str = "IMPORTED and READ BACK \u{2014} gate:{id} is in the binding ledger (confirmed by fab gate show, not by the import's own rc)";
 /// The job's command: the shipped minter, run with the spec as its one argument. `$FAB_INPUT_DIR` is the job's input.
 pub const LAUNCH: &str = r#"m="$FAB_INPUT_DIR/fab-gate-mint"; [ -f "$m" ] || m="$FAB_INPUT_DIR/in/fab-gate-mint"; [ -f "$m" ] || { echo "fab-gate[node]: the job's input carries no fab-gate-mint" >&2; exit 97; }; exec "$m" mint "$1""#;
+/// The caller's variable a submitting gate hands to the fab client (LandDuty::caller_env asks the front for it).
+pub const EXCLUDE_HOSTS: &str = "FAB_EXCLUDE_HOSTS";
 const SUBMIT_BOUND: Duration = Duration::from_secs(900);
 const READ_BOUND: Duration = Duration::from_secs(300);
 const FOLLOW_BOUND: Duration = Duration::from_secs(3 * 24 * 3600);
@@ -43,24 +45,25 @@ pub const USAGE: &str = "usage: fab gate [run] [--repo DIR] [--plan] [--detach] 
 The project's declared gate command (the authored registry's `gate` block, else the tree's gate.json) runs as one fabd job
 of its committed HEAD; the node's fab-gate-mint writes the receipt, and fleetd imports it into the shared ledger.
 A gate's --cores MIN:MAX is a seat's ask: fabd shrinks it toward its use between bursts. --strict WHY declares MIN a need
-(never shrunk under) and makes a --host pin and a --min-core-speed floor hard; it needs no --host.";
+(never shrunk under) and makes a --host pin and a --min-core-speed floor hard; it needs no --host.
+A gate that names no cores, here or in its declaration, is held to dispatch.unasked_max_cores like any job (p0 excepted).";
 
 const CUT: [(&str, &str); 15] = [
-    ("equiv", "the trunk keeper's own rerun of each red module alone (`fab ci trunk`)"),
+    ("equiv", "the landing engine, which asks a red test again on its own (`fleet q main`)"),
     ("fab", "`fab gate --join JOB` and `fab gate --import JOB`, on fabd's job ids"),
     ("window", "`fleet land`, which lands a lane that is no redder than main"),
     ("retired-word", "the retired-word scanner the guard hooks run themselves (`fab work install-guard`)"),
     ("slice-timings", "nothing: fleet 0.1 runs no sliced suites"),
     ("shadow", "nothing: fleet 0.1 runs no sliced suites"),
     ("provenance", "`fab gate show ID`, which names where the receipt ran"),
-    ("quarantine", "the trunk keeper, which counts a red only when its rerun alone agrees (`fab ci trunk`)"),
+    ("quarantine", "the landing engine, which counts a red only when a second run agrees (`fleet q main`)"),
     ("measure", "`fab gate`, which submits the job itself"),
     ("submit", "`fab gate`, which submits the job itself"),
     ("observe", "`fab job get JOB`"),
     ("wait", "`fab gate --join JOB`"),
     ("fetch", "`fab gate --import JOB`"),
     ("kill", "`fab kill JOB`"),
-    ("canary", "the trunk keeper judges main's whole suite after every land (`fab ci trunk`)"),
+    ("canary", "the landing engine runs main's tests behind every land (`fleet q main`)"),
 ];
 const REFUSED_FLAGS: [(&str, &str); 9] = [
     ("--sliced", "fleet 0.1 runs no sliced suites; the declared command runs whole"),
@@ -170,6 +173,8 @@ pub struct Ctx<'a> {
     pub cwd: &'a Path,
     pub seat: Option<&'a str>,
     pub tools: &'a GateTools,
+    /// The caller's FAB_EXCLUDE_HOSTS (EXCLUDE_HOSTS): the nodes this gate avoids, as `fab test` reads it from its own shell.
+    pub exclude_hosts: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -193,8 +198,14 @@ impl Said {
     }
 }
 
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+use fleetd_infra::time::now_epoch as now;
+
+/// Whether `answer` runs a gate for these words (cmd_run), and so submits a job; every other word reads or imports one.
+pub fn submits(args: &[String]) -> bool {
+    match args.first().map_or("", String::as_str) {
+        "--join" | "--import" | "--join-shards" | "-h" | "--help" => false,
+        word => word.is_empty() || word == "run" || word.starts_with('-'),
+    }
 }
 
 /// `fab gate <words>` as the front answers it.
@@ -338,12 +349,17 @@ fn fab(ctx: &Ctx<'_>, args: &[String], dir: &Path, bound: Duration) -> (i32, Str
     for name in git::SELECTION_ENV {
         cmd.env_remove(name);
     }
+    // The caller's exclusions, never the front's own.
+    match ctx.exclude_hosts {
+        Some(hosts) => cmd.env(EXCLUDE_HOSTS, hosts),
+        None => cmd.env_remove(EXCLUDE_HOSTS),
+    };
     let (code, out, err) = git::bounded(cmd, "the fab client", bound, None);
     (code, String::from_utf8_lossy(&out).into_owned(), err)
 }
 
 /// The fab client's last JSON object on stdout.
-fn last_json(out: &str) -> Option<Map<String, Value>> {
+pub(crate) fn last_json(out: &str) -> Option<Map<String, Value>> {
     let lines: Vec<&str> = out.lines().collect();
     (0..lines.len()).rev().filter(|&i| lines[i].starts_with('{')).find_map(|i| {
         serde_json::from_str::<Value>(lines[i..].join("\n").trim()).ok().and_then(|v| v.as_object().cloned())

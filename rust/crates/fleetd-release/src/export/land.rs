@@ -26,9 +26,10 @@ pub struct PrivateLand {
     pub paths: Vec<(String, usize)>,
 }
 
+/// One row of the allow file (`leak.allow_file`): a finding an id admits at its path.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AllowRow {
+pub struct AllowRow {
     code: String,
     path: String,
     #[serde(default)]
@@ -159,7 +160,10 @@ fn added_over(path: &str, before: &BTreeMap<usize, i64>, after: &BTreeMap<usize,
         .sum()
 }
 
-fn increases(path: &str, before: &[u8], after: &[u8], names: &[String], parts: &[Vec<String>], allow: &[AllowRow]) -> usize {
+/// What `path`'s text adds over `before`, per names entry (allow rows subtracted): the one-line measure a commit's
+/// private-name rung (fleetd-gates rail_private_name) reads a changed line with, so the commit and the land count a
+/// name the same way.
+pub fn increases(path: &str, before: &[u8], after: &[u8], names: &[String], parts: &[Vec<String>], allow: &[AllowRow]) -> usize {
     added_over(path, &entry_counts(before, parts), &entry_counts(after, parts), names, allow)
 }
 

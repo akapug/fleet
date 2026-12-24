@@ -111,7 +111,7 @@ func digestOf(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// TestFetchArtifactsChecksEachFileAndRetriesADamagedStream: scripts/land's regeneration copies its files back from
+// TestFetchArtifactsChecksEachFileAndRetriesADamagedStream: a caller copies a job's files back from
 // .fab-artifacts/<job>/, so a damaged copy must never take that name, a damaged stream is fetched again, and a refusal is
 // not.
 func TestFetchArtifactsChecksEachFileAndRetriesADamagedStream(t *testing.T) {
@@ -162,6 +162,60 @@ func TestFetchArtifactsChecksEachFileAndRetriesADamagedStream(t *testing.T) {
 	mu.Unlock()
 	if FetchArtifacts(b, "p", "job_1", nil) || calls != 1 {
 		t.Fatalf("a refusal was retried (%d calls) or called delivered", calls)
+	}
+}
+
+// TestOnlyAnUnpackedDeliveryIsConfirmed: a node may delete output its receiver confirmed, so the client says "received" once,
+// after every file stands checked under the job's name, naming the manifest it unpacked, and never for a damaged stream, a cut
+// one, one that came with a failed file, or a fabd that did not ask.
+func TestOnlyAnUnpackedDeliveryIsConfirmed(t *testing.T) {
+	const body = "{\"rows\": 3}\n"
+	digests := map[string]string{"out.json": digestOf(body)}
+	whole := delivery(t, digests, map[string]string{"out.json": body})
+	manifest, _ := json.Marshal(map[string]any{"files": digests, "failed": map[string]string{}})
+	for name, c := range map[string]struct {
+		reply     map[string]any
+		stream    []byte
+		delivered bool
+		confirms  int
+	}{
+		"whole":             {map[string]any{"ok": true, "confirm": true}, whole, true, 1},
+		"fabd did not ask":  {map[string]any{"ok": true}, whole, true, 0},
+		"damaged":           {map[string]any{"ok": true, "confirm": true}, delivery(t, digests, map[string]string{"out.json": "x"}), false, 0},
+		"cut in the middle": {map[string]any{"ok": true, "confirm": true}, whole[:700], false, 0},
+		"refused":           {map[string]any{"ok": false, "error": "NO_ARTIFACTS", "detail": "none"}, nil, false, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			var said []map[string]any
+			base := filepath.Join(t.TempDir(), ArtifactBase)
+			b := fakeFabd(t, func(req map[string]any) (map[string]any, []byte) {
+				if req["op"] == "job.artifacts" {
+					return c.reply, c.stream
+				}
+				if got, err := os.ReadFile(filepath.Join(base, "job_1", "out.json")); err != nil || string(got) != body {
+					t.Errorf("confirmed before the delivery stood: %q, %v", got, err)
+				}
+				mu.Lock()
+				said = append(said, req)
+				mu.Unlock()
+				return map[string]any{"ok": false, "error": "UNAVAILABLE", "detail": "the node is away"}, nil
+			})
+			t.Setenv("FAB_ARTIFACT_RETRY_S", "0")
+			t.Setenv("FAB_ARTIFACT_TRIES", "2")
+			t.Setenv("FAB_ARTIFACT_DIR", base)
+			if got := FetchArtifacts(b, "p", "job_1", nil); got != c.delivered {
+				t.Fatalf("delivered = %v", got)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(said) != c.confirms {
+				t.Fatalf("%d confirmations, want %d: %v", len(said), c.confirms, said)
+			}
+			if c.confirms == 1 && (said[0]["op"] != "job.artifacts_received" || said[0]["project"] != "p" || said[0]["job"] != "job_1" || said[0]["manifest"] != digestOf(string(manifest))) {
+				t.Fatalf("confirmed %v", said[0])
+			}
+		})
 	}
 }
 

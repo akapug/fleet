@@ -1,7 +1,7 @@
 //! Multi-fleet relay (`room.*`), rising-fence state home leases (`state.*`),
 //! and fork-refusing notary witness (`witness.*`).
 
-use crate::store::{FabStore, RoomDelivery, RoomGrant, RoomOp, StateLease, WitnessHead, ZERO_HASH};
+use crate::store::{FabStore, RoomDelivery, RoomGrant, RoomOp, StateLease, StoreSnapshot, WitnessHead, ZERO_HASH};
 use crate::{now_ms, ErrorCode, FabConfig, FabError};
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
 use serde_json::{json, Value};
@@ -140,7 +140,7 @@ pub fn room_share(
 
     let fleet = fleet_of(&*store, actor)
         .ok_or_else(|| FabError::forbidden("a room is shared by a principal of a fleet"))?;
-    if !store.snapshot().principals.contains_key(&grantee) {
+    if store.snapshot().enrolled(&grantee).is_err() {
         return Err(FabError::bad_request("principal: no such principal"));
     }
     let consumer = params
@@ -148,7 +148,7 @@ pub fn room_share(
         .and_then(Value::as_str)
         .unwrap_or(actor)
         .to_owned();
-    if consumer == grantee || fleet_of(&*store, &consumer).as_deref() != Some(fleet.as_str()) {
+    if consumer == grantee || store.snapshot().enrolled(&consumer).is_err() || fleet_of(&*store, &consumer).as_deref() != Some(fleet.as_str()) {
         return Err(FabError::forbidden(
             "the consumer is a principal of the sharing fleet, never the grantee",
         ));
@@ -238,44 +238,33 @@ pub fn room_unshare(
         .ok_or_else(|| FabError::bad_request("principal"))?
         .to_owned();
 
-    let grant_ids: Vec<String> = store
-        .snapshot()
-        .room_grants
-        .iter()
-        .filter(|g| {
-            g.granted_by == actor
-                && g.project == project
-                && g.room == room
-                && g.grantee == grantee
-                && g.revoked_ms.is_none()
-        })
-        .map(|g| g.grant_id.clone())
-        .collect();
-    if grant_ids.is_empty() {
+    let (revoked, dropped, unknown) = end_grants(store.snapshot_mut(), config, |g| {
+        g.granted_by == actor && g.project == project && g.room == room && g.grantee == grantee
+    });
+    if revoked == 0 {
         return Ok(json!({
             "unchanged": format!(
                 "room.unshare {room} from {grantee}: already not shared by you: nothing was written and nobody was told"
             )
         }));
     }
+    store.commit()?;
+    Ok(json!({ "revoked": revoked, "dropped": dropped, "unknown": unknown }))
+}
 
+/// Ends every standing grant `ends` names and settles the posts sent on it: how many grants, posts dropped, posts whose
+/// outcome stays unknown. The caller commits.
+pub(crate) fn end_grants(snapshot: &mut StoreSnapshot, config: &FabConfig, ends: impl Fn(&RoomGrant) -> bool) -> (usize, u64, u64) {
     let now = now_ms();
     let window_ms = now
         .saturating_add(config.room_final_ack_window_s.saturating_mul(1000));
-    let mut dropped = 0u64;
-    let mut unknown = 0u64;
-    let snapshot = store.snapshot_mut();
-    for grant in snapshot
-        .room_grants
-        .iter_mut()
-        .filter(|g| grant_ids.contains(&g.grant_id))
-    {
+    let mut grant_ids = Vec::new();
+    for grant in snapshot.room_grants.iter_mut().filter(|g| g.revoked_ms.is_none() && ends(g)) {
         grant.revoked_ms = Some(now);
+        grant_ids.push(grant.grant_id.clone());
     }
-    for delivery in snapshot.room_deliveries.values_mut() {
-        if !grant_ids.contains(&delivery.grant_id) || delivery.state != "PENDING" {
-            continue;
-        }
+    let (mut dropped, mut unknown) = (0u64, 0u64);
+    for delivery in snapshot.room_deliveries.matching_mut(|d| grant_ids.contains(&d.grant_id) && d.state == "PENDING") {
         delivery.settled_ms = Some(now);
         if delivery.pulled_ms.is_none() {
             delivery.state = "DROPPED".to_owned();
@@ -289,8 +278,7 @@ pub fn room_unshare(
             unknown += 1;
         }
     }
-    store.commit()?;
-    Ok(json!({ "revoked": grant_ids.len(), "dropped": dropped, "unknown": unknown }))
+    (grant_ids.len(), dropped, unknown)
 }
 
 pub fn room_post(

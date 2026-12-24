@@ -141,19 +141,10 @@ fn prefix(name: &str) -> String {
     if head.is_empty() { name.to_owned() } else { head.to_owned() }
 }
 
-fn os_error_name(e: &std::io::Error) -> &'static str {
-    match e.kind() {
-        std::io::ErrorKind::NotFound => "FileNotFoundError",
-        std::io::ErrorKind::PermissionDenied => "PermissionError",
-        std::io::ErrorKind::NotADirectory => "NotADirectoryError",
-        _ => "OSError",
-    }
-}
-
 /// {tid: (name, ticks)} of one process's threads, or why its task dir did not read.
 fn thread_ticks(proc_root: &Path, pid: u32) -> Result<BTreeMap<String, (String, u64)>, String> {
     let base = proc_root.join(pid.to_string()).join("task");
-    let unread = |e: &std::io::Error| format!("{}/{pid}/task unreadable ({})", proc_root.display(), os_error_name(e));
+    let unread = |e: &std::io::Error| format!("{}/{pid}/task unreadable ({})", proc_root.display(), fleetd_infra::unit_census::io_class(e));
     let mut out = BTreeMap::new();
     for entry in std::fs::read_dir(&base).map_err(|e| unread(&e))? {
         let tid = entry.map_err(|e| unread(&e))?.file_name().to_string_lossy().into_owned();
@@ -374,7 +365,8 @@ fn for_breach(kinds: &[&str], facts: &Facts, settings: &FrameCardSettings) -> Ve
 pub fn for_items(items: &[StackItem], facts: &Facts, settings: &FrameCardSettings) -> Vec<String> {
     let kinds: Vec<&str> = items
         .iter()
-        .filter(|i| i.state == LayerState::Broken)
+        // A CPU reading that names its processes is its own parts read.
+        .filter(|i| i.state == LayerState::Broken && !i.reading.contains(super::hub::MOST_CPU))
         .map(|i| ITEM_KINDS.iter().find(|(name, _)| *name == i.item).map_or(i.item.as_str(), |(_, kind)| *kind))
         .collect();
     for_breach(&kinds, facts, settings)

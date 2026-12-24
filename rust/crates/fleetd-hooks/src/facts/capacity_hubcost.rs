@@ -1,6 +1,7 @@
 //! Hub-cost, capacity, stack, team, plan-pace, proxy, subagent-cap, and
 //! family-lanes fact readers.
 
+use fleetd_infra::filecache::FileStamp;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -49,13 +50,16 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("planpace.summary", |c, _| fresh_planpace(c).and_then(|d| d.get("summary").cloned()).ok_or_else(|| UNWIRED_PACE.into())),
     ("planpace.tokens", |c, _| fresh_planpace(c).and_then(|d| d.get("tokens").cloned()).ok_or_else(|| UNWIRED_PACE.into())),
     ("planpace.error_pressure", |c, _| fresh_planpace(c).and_then(|d| d.get("error_pressure").cloned()).ok_or_else(|| UNWIRED_PACE.into())),
-    ("subagents.resumes", read_subagents_resumes), ("subagents.live", |_, _| Ok(unwired_census())),
+    // Duty 10's census (fleetd-planner census.rs) says whether a message wakes a finished helper; unwired, none is known to.
+    ("subagents.resumes", |_, _| Ok(Value::Bool(false))), ("subagents.live", |_, _| Ok(unwired_census())),
     ("subagent_cap.qualification", |c, a| Ok(cap_fact(c, a, "qualification"))),
     ("subagent_cap.limit", |c, a| Ok(cap_fact(c, a, "limit"))),
     ("familylanes.share", |c, a| Ok(cap_share(c, a))),
     // Duty 10's width sensor (fleetd-planner width.rs `notes`) serves `width.notes` through ChainConfig::external_facts.
     // An unwired host has no width clauses to say on the turn.
     ("width.notes", |_, _| Ok(Value::Array(Vec::new()))),
+    // The same sensor serves `width.room`, the seat's free helper places and ready rows; unwired, it is unread.
+    ("width.room", |_, _| Ok(Value::Null)),
     // The same sensor serves `width.owing`, the open lane deficits; unwired, none is open.
     ("width.owing", |_, _| Ok(Value::Array(Vec::new()))),
     // The homed-waste clause is served by duty 10's planner facts (fleetd-planner facts.rs `homed_waste`, through the
@@ -113,8 +117,18 @@ fn read_hubcost_live_trap(ctx: &LiveFactContext, args: &Value) -> Result<Value, 
 
 fn read_hubcost_owner_lifted(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     let lifted = ctx.environ.get("FAB_ALLOW_LOCAL_SUITE").map(String::as_str) == Some("1")
-        && Path::new(ctx.environ.get("HOME").map(String::as_str).filter(|s| !s.is_empty()).unwrap_or("/")).join(".config/fab/allow-local-build").exists();
+        && flag_live(&Path::new(ctx.environ.get("HOME").map(String::as_str).filter(|s| !s.is_empty()).unwrap_or("/")).join(".config/fab/allow-local-build"));
     Ok(Value::Bool(lifted))
+}
+
+/// The owner's flag lapses: it counts for N hours after it was last written, N the number on its first line (empty: 4).
+/// The same rule as the shell shims that read this file, so a flag left standing opens neither.
+fn flag_live(flag: &Path) -> bool {
+    let Ok(text) = read_regular(flag) else { return false };
+    let digits: String = String::from_utf8_lossy(&text).lines().next().unwrap_or("").chars().filter(char::is_ascii_digit).collect();
+    let hours: u64 = if digits.is_empty() { 4 } else { digits.parse().unwrap_or(0) };
+    let age = flag.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    age.is_some_and(|a| a.as_secs() < hours.saturating_mul(3600))
 }
 
 fn git_index_entry_count(index_path: &Path) -> u64 {
@@ -189,11 +203,7 @@ fn cached_foreign_book(path: &Path, sig: BookSig) -> Result<Option<Arc<Value>>, 
         && fleetd_infra::tail::stat_key(&delta_path).ok().flatten() == delta_sig
     {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|e| e.path != path);
-        if held.len() >= BOOK_CACHE_MAX {
-            held.remove(0);
-        }
-        held.push(CachedBook { path: path.to_path_buf(), sig, delta_sig, doc: Arc::clone(&doc) });
+        fleetd_infra::filecache::hold_newest(&mut held, BOOK_CACHE_MAX, CachedBook { path: path.to_path_buf(), sig, delta_sig, doc: Arc::clone(&doc) }, |a, b| a.path == b.path);
     }
     Ok(Some(doc))
 }
@@ -205,19 +215,32 @@ fn want_strs<'a>(args: &'a Value, filter_key: &str) -> Vec<&'a str> {
         .unwrap_or_default()
 }
 
-fn pick_doc_entries(doc: &Value, key: &str, want: &[&str]) -> Value {
+fn pick_doc_entries(doc: &Value, key: &str, want: &[&str], own: Option<&[String]>) -> Value {
     let mut m = Map::new();
     if let Some(Value::Object(all)) = doc.get(key) {
         for &k in want {
-            if let Some(v) = all.get(k) {
-                m.insert(k.to_owned(), v.clone());
-            }
+            let Some(v) = all.get(k) else { continue };
+            let kept = match v {
+                Value::Object(cells) => Value::Object(cells.iter()
+                    .filter(|(bucket, _)| crate::hubcost::book::cell_of_own(bucket, own))
+                    .map(|(bucket, cell)| (bucket.clone(), cell.clone())).collect()),
+                other => other.clone(),
+            };
+            m.insert(k.to_owned(), kept);
         }
     }
     Value::Object(m)
 }
 
+/// Every tree's cells: what a caller that asked for no tree gets ([`book_entries_of`]).
 fn read_hubcost_book_entries(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    book_entries_of(ctx, args, None)
+}
+
+/// The published book (crate::hubcost::book_path; one of another version is corrupt), only the cells a verdict in
+/// the trees `own` reads. A rule knows a tree by the `repo` that `hubcost.tree` answered it, so the call's host
+/// passes those: the cells of every other tree took the answer past the fact's cap and left the guard blind.
+pub(super) fn book_entries_of(ctx: &LiveFactContext, args: &Value, own: Option<&[String]>) -> Result<Value, String> {
     let path = crate::hubcost::book_path(&ctx.global_dir, &ctx.settings);
     let mut sig = match fleetd_infra::tail::stat_key(&path) {
         Ok(Some(s)) => s,
@@ -240,8 +263,8 @@ fn read_hubcost_book_entries(ctx: &LiveFactContext, args: &Value) -> Result<Valu
         json!({
             "status": "ok",
             "now": ctx.now_epoch,
-            "rows": pick_doc_entries(doc, "rows", &want_shapes),
-            "programs": pick_doc_entries(doc, "programs", &want_families),
+            "rows": pick_doc_entries(doc, "rows", &want_shapes, own),
+            "programs": pick_doc_entries(doc, "programs", &want_families, None),
         })
     };
 
@@ -250,7 +273,7 @@ fn read_hubcost_book_entries(ctx: &LiveFactContext, args: &Value) -> Result<Valu
             return json!({ "status": "stale" });
         }
         let held = book.read().unwrap_or_else(|e| e.into_inner());
-        let (rows, programs) = held.read_published_entries(&want_shapes, &want_families);
+        let (rows, programs) = held.read_published_entries(&want_shapes, &want_families, own);
         json!({
             "status": "ok",
             "now": ctx.now_epoch,
@@ -318,7 +341,7 @@ fn read_hubcost_commands(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
 
 fn read_hubcost_conf(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     let num = |k: &str, d: f64| ctx.settings.get(k).and_then(Value::as_f64).filter(|f| f.is_finite()).unwrap_or(d);
-    Ok(json!({ "heavy_cpu_s": num("hub_cost.heavy_cpu_s", 15.0), "background_wall_s": num("hub_cost.background_wall_s", 30.0) }))
+    Ok(json!({ "heavy_cpu_s": num("hub_cost.heavy_cpu_s", 180.0), "background_wall_s": num("hub_cost.background_wall_s", 30.0) }))
 }
 
 fn read_hubcost_host(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
@@ -533,12 +556,6 @@ fn read_team_roles(ctx: &LiveFactContext, args: &Value) -> Result<Value, String>
 /// What a plan-pace fact no duty was wired to serve says.
 const UNWIRED_PACE: &str = "duty 10's plan-pace facts are not wired into this rule host";
 
-fn read_subagents_resumes(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    let hit = ctx.payload.get("tool_input").and_then(|t| t.get("to").or_else(|| t.get("recipient"))).and_then(Value::as_str).filter(|s| !s.is_empty())
-        .is_some_and(|t| ctx.state_root.join("subagents/finished").join(format!("{t}.json")).is_file());
-    Ok(Value::Bool(hit))
-}
-
 fn unwired_census() -> Value {
     json!({ "live": null, "why": { "reader": "census", "what": "the live subagent census", "how": "duty 10's census is not wired into this rule host" }, "parts": {} })
 }
@@ -564,6 +581,7 @@ fn cap_settings_and_fp(settings: &BTreeMap<String, Value>) -> (Map<String, Value
     (map, blake2b_hex(&canon, 8))
 }
 
+// writes: fleet's own
 pub(crate) fn merge_cap_snapshot(global_dir: &Path, settings: &BTreeMap<String, Value>, updates: &BTreeMap<String, Map<String, Value>>, now: f64) {
     let dir = global_dir.join(".state/rulehost");
     if fs::create_dir_all(&dir).is_err() { return; }
@@ -791,28 +809,14 @@ fn cap_share(ctx: &LiveFactContext, args: &Value) -> Value {
     }
 }
 
-type SnapFileStamp = (u64, u64, u64, i64, i64, i64, i64);
-type EnabledEntry = (Option<SnapFileStamp>, Option<bool>);
-type SeatNameMap = BTreeMap<PathBuf, (SnapFileStamp, String)>;
+type EnabledEntry = (Option<FileStamp>, Option<bool>);
+type SeatNameMap = BTreeMap<PathBuf, (FileStamp, String)>;
 type SeatDirCache = BTreeMap<PathBuf, SeatNameMap>;
-
-fn snap_file_stat(path: &Path) -> Option<(SnapFileStamp, bool)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = fs::symlink_metadata(path).ok()?;
-    if !m.is_file() {
-        return None;
-    }
-    let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-    let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
-    let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
-        .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    Some((stamp, now - changed >= fleetd_infra::filecache::RACY_S))
-}
 
 fn publish_enabled(global_dir: &Path, settings: &BTreeMap<String, Value>) -> bool {
     static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, EnabledEntry>>> = OnceLock::new();
     let settings_path = global_dir.join("settings.json");
-    let stat = snap_file_stat(&settings_path);
+    let stat = fleetd_infra::filecache::settled_file(&settings_path);
     let settled = stat.is_none_or(|(_, s)| s);
     let stamp = stat.map(|(st, _)| st);
     if settled {
@@ -858,11 +862,11 @@ fn seat_names_cached(seats_dir: &Path) -> Vec<String> {
     }
     let mut out = Vec::with_capacity(live_paths.len());
     let mut live_set = BTreeSet::new();
-    let mut updates: Vec<(PathBuf, SnapFileStamp, String)> = Vec::new();
+    let mut updates: Vec<(PathBuf, FileStamp, String)> = Vec::new();
     for p in live_paths {
         let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
         live_set.insert(p.clone());
-        let stat = snap_file_stat(&p);
+        let stat = fleetd_infra::filecache::settled_file(&p);
         if let Some((stamp, true)) = stat {
             let hit = {
                 let guard = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
@@ -899,6 +903,7 @@ fn seat_names_cached(seats_dir: &Path) -> Vec<String> {
     out
 }
 
+// writes: fleet's own
 fn publish_rulehost_snapshots(global_dir: &Path, settings: &BTreeMap<String, Value>, now: f64) {
     let dir = global_dir.join(".state/rulehost");
     if fs::create_dir_all(&dir).is_err() { return; }
@@ -944,7 +949,7 @@ fn publish_rulehost_snapshots(global_dir: &Path, settings: &BTreeMap<String, Val
 
 struct SnapSlot {
     root: PathBuf,
-    settings: Arc<BTreeMap<String, Value>>,
+    settings: Arc<crate::facts::LiveSettings>,
     book: Arc<crate::hubcost::book::SharedBook>,
     cadence: Duration,
     next: Instant,
@@ -976,6 +981,21 @@ impl SnapScheduler {
         }
         rounds.fetch_sub(1, Ordering::SeqCst);
     }
+
+    #[cfg(test)]
+    fn publish_slot_live(&self, id: u64, now: f64) {
+        let pair = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .map(|slot| (slot.root.clone(), Arc::clone(&slot.settings)));
+        if let Some((root, live)) = pair {
+            let settings = live.current();
+            let enabled = publish_enabled(&root, &settings);
+            self.publish_due(id, &root, &settings, now, enabled);
+        }
+    }
 }
 
 static SCHED: OnceLock<Arc<SnapScheduler>> = OnceLock::new();
@@ -1000,9 +1020,10 @@ fn scheduler() -> &'static Arc<SnapScheduler> {
                 if !due.is_empty() {
                     drop(map);
                     let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
-                    for (id, root, settings) in due {
+                    for (id, root, live) in due {
+                        let settings = live.current();
                         let enabled = publish_enabled(&root, &settings);
-                        bg.publish_due(id, &root, &settings, now, enabled);
+                        fleetd_infra::dutyio::fold("rulehost-snap", || bg.publish_due(id, &root, &settings, now, enabled));
                     }
                     map = bg.entries.lock().unwrap_or_else(|e| e.into_inner());
                     continue;
@@ -1154,13 +1175,20 @@ impl SnapshotClock {
     #[cfg(test)]
     pub(crate) fn start(global_dir: PathBuf, settings: BTreeMap<String, Value>) -> Self {
         let hooks_state = global_dir.join(".state/hooks");
-        Self::start_with_root(global_dir, hooks_state, settings)
+        let live = Arc::new(crate::facts::LiveSettings::new(global_dir.clone(), None, settings));
+        Self::start_with_root(global_dir, hooks_state, live)
     }
 
     /// `start` with the hook chain's own state root (`ChainConfig::state_root`, where `hubcost.trap_env` points the rule
-    /// and the trap effect writes wrappers) rather than the default `<global>/.state/hooks`.
-    pub(crate) fn start_with_root(global_dir: PathBuf, hooks_state: PathBuf, settings: BTreeMap<String, Value>) -> Self {
+    /// and the trap effect writes wrappers) rather than the default `<global>/.state/hooks`. Reads `live` on every tick
+    /// so live `settings.json` changes (e.g. `door.rules`) publish into the exact scope folder readers and health check.
+    pub(crate) fn start_with_root(
+        global_dir: PathBuf,
+        hooks_state: PathBuf,
+        live: Arc<crate::facts::LiveSettings>,
+    ) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let settings = live.current();
         let cad = fleetd_infra::time::safe_duration_secs(settings.get(SNAP_CADENCE_KEY).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(30.0).clamp(1.0, 50.0));
         let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
         let book_conf = crate::hubcost::book::BookConf::from_settings(&settings);
@@ -1169,10 +1197,10 @@ impl SnapshotClock {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let sched = scheduler();
         let (active, done) = mpsc::channel();
-        let watch = crate::hubcost::watch::spawn_tracked(hooks_state.clone(), settings.clone(), Some(active.clone()));
-        let adopt = crate::hubcost::adopt::spawn_tracked(hooks_state, settings.clone(), Some(active.clone()));
+        let watch = crate::hubcost::watch::spawn_tracked(hooks_state.clone(), (*settings).clone(), Some(active.clone()));
+        let adopt = crate::hubcost::adopt::spawn_tracked(hooks_state, (*settings).clone(), Some(active.clone()));
         let rounds = Arc::new(AtomicUsize::new(0));
-        let slot = SnapSlot { root: global_dir, settings: Arc::new(settings), book, cadence: cad, next: Instant::now() + cad, active, rounds: Arc::clone(&rounds) };
+        let slot = SnapSlot { root: global_dir, settings: live, book, cadence: cad, next: Instant::now() + cad, active, rounds: Arc::clone(&rounds) };
         sched.entries.lock().unwrap_or_else(|e| e.into_inner()).insert(id, slot);
         sched.wake.notify_all();
         Self { id, watch, adopt, deadline: Mutex::new(None), done: Mutex::new(done), drained: OnceLock::new(), rounds }
@@ -1277,6 +1305,33 @@ mod snapshot_clock_shutdown_tests {
         scheduler().publish_due(clock.id, &root, &settings, 1.0, enabled);
         assert!(scopes.is_file(), "a clock round publishes the door index");
         assert!(root.join(".state/rulehost/gloss.json").is_file(), "a clock round publishes the gloss map");
+        drop(clock);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn live_door_rules_change_publishes_the_new_scope_folder_on_the_next_clock_round() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(100);
+        let root = std::env::temp_dir().join(format!(
+            "snapshot-door-live-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("premises")).unwrap();
+        fs::write(root.join("registry.json"), r#"{"projects":{}}"#).unwrap();
+        fs::write(root.join("settings.json"), r#"{"door.rules":["read-pane"]}"#).unwrap();
+        let initial = crate::facts::load_effective_settings_in_release(&root, None);
+        let live = Arc::new(crate::facts::LiveSettings::new(root.clone(), None, initial));
+        let clock = SnapshotClock::start_with_root(root.clone(), root.join(".state/hooks"), Arc::clone(&live));
+        scheduler().publish_slot_live(clock.id, 10.0);
+        assert!(crate::door_index::health(&root, &live.current(), 10.0).folder_found, "initial scope published");
+
+        // Live edit to settings.json (as `fleet settings set door.rules ...` writes): new scope key.
+        fs::write(root.join("settings.json"), r#"{"door.rules":["read-pane","unlisted"]}"#).unwrap();
+        assert!(!crate::door_index::health(&root, &live.current(), 11.0).folder_found, "live door.rules moves to new scope key");
+        scheduler().publish_slot_live(clock.id, 12.0);
+        assert!(crate::door_index::health(&root, &live.current(), 12.0).folder_found, "clock round publishes the live door.rules scope");
         drop(clock);
         let _ = fs::remove_dir_all(root);
     }
@@ -1644,7 +1699,7 @@ mod cap_snapshot_tests {
         assert!(live["rows"]["delta run"]["0"].is_array(), "{live}");
         let reloaded = SharedBook::load(&root, &conf);
         let replay = reloaded.book_arc();
-        let (rows, programs) = replay.read().unwrap().read_published_entries(&["delta run"], &["delta"]);
+        let (rows, programs) = replay.read().unwrap().read_published_entries(&["delta run"], &["delta"], None);
         assert_eq!(live["rows"], Value::Object(rows));
         assert_eq!(live["programs"], Value::Object(programs));
         println!("one appended change wrote {written} B for a {} B book", initial.len());
@@ -1960,7 +2015,7 @@ mod cap_snapshot_tests {
         let (active, _done) = mpsc::channel();
         let slot = SnapSlot {
             root: global.clone(),
-            settings: Arc::new(settings),
+            settings: Arc::new(crate::facts::LiveSettings::new(global.clone(), None, settings)),
             book: Arc::clone(&shared),
             cadence: Duration::from_secs(3600),
             next: Instant::now() + Duration::from_secs(3600),
@@ -2007,7 +2062,7 @@ mod cap_snapshot_tests {
         assert!(before_bytes > 8 * 1024, "the ledger must start meaningfully sized: {before_bytes}");
 
         let shared = SharedBook::load(&root, &conf);
-        let (rows_before, _) = shared.book_arc().read().unwrap().read_published_entries(&["trimshape-000 run"], &[]);
+        let (rows_before, _) = shared.book_arc().read().unwrap().read_published_entries(&["trimshape-000 run"], &[], None);
         assert!(rows_before.contains_key("trimshape-000 run"), "rows folded at load: {rows_before:?}");
         shared.compact_batched(&conf, now + 1.0).expect("compact");
         let after_bytes = fs::metadata(&ledger).unwrap().len();
@@ -2020,7 +2075,7 @@ mod cap_snapshot_tests {
         assert!(append_native_row(&root, &[json!(["posttrim run", 0])], Some(95.0), Some(12.0), None, now + 2.0).unwrap());
         let reloaded = SharedBook::load(&root, &conf);
         let replay = reloaded.book_arc();
-        let (rows_after, _) = replay.read().unwrap().read_published_entries(&["trimshape-000 run", "posttrim run"], &[]);
+        let (rows_after, _) = replay.read().unwrap().read_published_entries(&["trimshape-000 run", "posttrim run"], &[], None);
         assert_eq!(rows_after["trimshape-000 run"], rows_before["trimshape-000 run"], "a folded row must not double-count after the trim");
         assert!(rows_after.contains_key("posttrim run"), "a post-trim append must be read: {rows_after:?}");
 

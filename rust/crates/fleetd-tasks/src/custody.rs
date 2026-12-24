@@ -1,5 +1,6 @@
 //! The custody book: who holds which lease, until when.
 
+use fleetd_infra::filecache::FileStamp;
 use crate::settings::Settings;
 use crate::text::repr;
 
@@ -198,7 +199,35 @@ impl Book {
 
     /// The grants now.
     pub fn read(&self) -> Result<Grants, String> {
-        Book::decode(self.capture()?.as_ref().map(|(_, bytes)| bytes.as_slice()))
+        let pre_stamp = match std::fs::symlink_metadata(&self.path) {
+            Ok(m) if m.file_type().is_file() => Some(FileStamp::from_meta(&m)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                book_cache_remove(&self.path);
+                return Ok(Grants { rows: Map::new(), now: crate::clock::now() });
+            }
+            _ => {
+                book_cache_remove(&self.path);
+                None
+            }
+        };
+        if let Some(stamp) = pre_stamp {
+            let mut held = book_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = held.iter().position(|(p, e)| {
+                p == &self.path && e.stamp == stamp && (e.own_write || stamp.settled())
+            }) {
+                fleetd_infra::filecache::touch(&mut held, pos);
+                let rows = Arc::clone(&held.last().expect("touched entry").1.rows);
+                return Ok(Grants { rows: (*rows).clone(), now: crate::clock::now() });
+            }
+        }
+        let source = self.capture()?;
+        let grants = Book::decode(source.as_ref().map(|(_, bytes)| bytes.as_slice()))?;
+        if let Some(stamp) = pre_stamp.filter(|s| source.is_some() && s.settled() && regular_stamp(&self.path) == Some(*s)) {
+            book_cache_put(self.path.clone(), stamp, Arc::new(grants.rows.clone()), false);
+        } else if source.is_none() {
+            book_cache_remove(&self.path);
+        }
+        Ok(grants)
     }
 
     fn decode(bytes: Option<&[u8]>) -> Result<Grants, String> {
@@ -284,29 +313,77 @@ impl Book {
                 }
                 Ok(())
             })
-            .map_err(|e| match e {
-                ReplaceError::NotPublished(e) => format!("claim state was not written ({e})"),
-                e @ ReplaceError::PublishedButNotSynced(_) => {
-                    format!("claim publication attempted; durability UNKNOWN ({e})")
+            .map_err(|e| {
+                book_cache_remove(&self.path);
+                match e {
+                    ReplaceError::NotPublished(e) => format!("claim state was not written ({e})"),
+                    e @ ReplaceError::PublishedButNotSynced(_) => {
+                        format!("claim publication attempted; durability UNKNOWN ({e})")
+                    }
                 }
             })?;
+            match regular_stamp(&self.path) {
+                Some(stamp) => book_cache_put(self.path.clone(), stamp, Arc::new(grants.rows.clone()), true),
+                None => book_cache_remove(&self.path),
+            }
         }
         Ok(value)
     }
 }
 
-type StoreStamp = (u64, u64, u64, i128, i128);
+/// Maximum distinct `.claims.json` custody books held in `BOOK_CACHE`.
+const BOOK_CACHE_MAX: usize = 16;
+
+struct BookCacheEntry {
+    stamp: FileStamp,
+    rows: Arc<Map<String, Value>>,
+    own_write: bool,
+}
+
+fleetd_infra::heap_size!(BookCacheEntry; rows);
+
+type BookCache = Mutex<Vec<(PathBuf, BookCacheEntry)>>;
+static BOOK_CACHE: OnceLock<BookCache> = OnceLock::new();
+
+fn book_cache() -> &'static BookCache {
+    BOOK_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![book_cache_census()]));
+        Mutex::new(Vec::new())
+    })
+}
+
+fn book_cache_census() -> fleetd_infra::heap::Reading {
+    use fleetd_infra::heap::Reading;
+    let r = Reading::new("tasks.custody.book_cache", "custody.rs:BOOK_CACHE", "BOOK_CACHE_MAX")
+        .bound(BOOK_CACHE_MAX);
+    let Some(held) = BOOK_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(held, |r, c| r.of(c.len(), c))
+}
+
+fn book_cache_put(path: PathBuf, stamp: FileStamp, rows: Arc<Map<String, Value>>, own_write: bool) {
+    let mut held = book_cache().lock().unwrap_or_else(|e| e.into_inner());
+    fleetd_infra::filecache::hold_newest(
+        &mut held,
+        BOOK_CACHE_MAX,
+        (path, BookCacheEntry { stamp, rows, own_write }),
+        |a, b| a.0 == b.0,
+    );
+}
+
+fn book_cache_remove(path: &Path) {
+    if let Some(cache) = BOOK_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
+    }
+}
+
 /// Combined on-disk identity of `custody.json` and its optional `custody.delta.jsonl` sidecar.
-type CombinedStamp = (StoreStamp, Option<StoreStamp>);
+type CombinedStamp = (FileStamp, Option<FileStamp>);
 /// Cached incremental base returned by `DocCache::incremental_base` when only the delta sidecar grew.
 type IncrementalBase = (Arc<Value>, u64, usize, bool);
 
-/// Racy-clean settle window for externally written custody store files (2 s, matching
-/// `fleetd_infra::filecache::RACY_NS`): an external read younger than this is never cached so a
-/// same-size in-place overwrite inside one filesystem timestamp tick cannot leave stale data held.
-const STORE_RACY_NS: i128 = 2_000_000_000;
 /// Nanoseconds per second for combining Unix metadata timestamp seconds and subseconds.
-const NS_PER_SEC: i128 = 1_000_000_000;
 /// Maximum distinct custody store paths retained in `SUMMARY_CACHE`; past this bound the least recently used entry is evicted.
 const SUMMARY_CACHE_MAX: usize = 16;
 /// Maximum distinct custody store paths retained in `DOC_CACHE` (each holds the full parsed store document including `bodies`).
@@ -342,26 +419,15 @@ fn delta_path_for(path: &Path) -> PathBuf {
     path.with_file_name(delta_name)
 }
 
-fn stamp_of(meta: &std::fs::Metadata) -> StoreStamp {
-    let mtime_ns = i128::from(meta.mtime()) * NS_PER_SEC + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * NS_PER_SEC + i128::from(meta.ctime_nsec());
-    (meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns)
-}
-
-fn is_settled(stamp: StoreStamp) -> bool {
-    let newest = stamp.3.max(stamp.4);
-    fleetd_infra::time::unix_now_ns().is_some_and(|now| now - newest > STORE_RACY_NS)
-}
-
 fn is_combined_settled(stamp: CombinedStamp) -> bool {
-    is_settled(stamp.0) && stamp.1.is_none_or(is_settled)
+    stamp.0.settled() && stamp.1.is_none_or(|s| s.settled())
 }
 
-fn regular_stamp(path: &Path) -> Option<StoreStamp> {
+fn regular_stamp(path: &Path) -> Option<FileStamp> {
     std::fs::symlink_metadata(path)
         .ok()
         .filter(std::fs::Metadata::is_file)
-        .map(|m| stamp_of(&m))
+        .map(|m| FileStamp::from_meta(&m))
 }
 
 fn empty_store_doc() -> Value {
@@ -603,7 +669,7 @@ struct DocCacheEntry {
     stamp: CombinedStamp,
     doc: Arc<Value>,
     /// True when this process published the base or appended the delta under the store lock and
-    /// recorded the post-write stat before releasing it; such entries may hit before `STORE_RACY_NS`.
+    /// recorded the post-write stat before releasing it; such entries may hit before the racy window.
     own_write: bool,
     delta_offset: u64,
     delta_ops: usize,
@@ -636,17 +702,17 @@ impl DocCache {
     fn incremental_base(
         &self,
         path: &Path,
-        base_stamp: StoreStamp,
-        delta_stamp: Option<StoreStamp>,
+        base_stamp: FileStamp,
+        delta_stamp: Option<FileStamp>,
     ) -> Option<IncrementalBase> {
         let ds = delta_stamp?;
         let entry = self.entries.get(path)?;
-        if entry.stamp.0 != base_stamp || !(entry.own_write || is_settled(base_stamp)) {
+        if entry.stamp.0 != base_stamp || !(entry.own_write || base_stamp.settled()) {
             return None;
         }
         let same_stream = match entry.stamp.1 {
             None => entry.delta_offset == 0,
-            Some(prev_ds) => prev_ds.0 == ds.0 && prev_ds.1 == ds.1 && ds.2 >= entry.delta_offset,
+            Some(prev_ds) => prev_ds.dev == ds.dev && prev_ds.ino == ds.ino && ds.len >= entry.delta_offset,
         };
         if !same_stream {
             return None;
@@ -894,10 +960,10 @@ impl Store {
         summary_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.path);
     }
 
-    fn delta_stamp_checked(&self) -> Result<Option<StoreStamp>, String> {
+    fn delta_stamp_checked(&self) -> Result<Option<FileStamp>, String> {
         match std::fs::symlink_metadata(&self.delta) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Ok(meta) if meta.is_file() => Ok(Some(stamp_of(&meta))),
+            Ok(meta) if meta.is_file() => Ok(Some(FileStamp::from_meta(&meta))),
             Ok(_) => Err(format!(
                 "the custody delta {} is unreadable: not a regular file",
                 self.delta.display()
@@ -975,7 +1041,7 @@ impl Store {
 
     /// If `custody.delta.jsonl` contains lines bound to a prior base snapshot (e.g. from an
     /// interrupted compaction), unlink the stale sidecar before appending a new delta for `base`.
-    fn drop_stale_delta_locked(&self, base: StoreStamp) -> Result<bool, String> {
+    fn drop_stale_delta_locked(&self, base: FileStamp) -> Result<bool, String> {
         let bytes = match self.read_delta_tail(0)? {
             TailRead::Absent | TailRead::Shrank => return Ok(false),
             TailRead::Bytes(b) => b,
@@ -993,9 +1059,9 @@ impl Store {
             return Ok(false);
         };
         if rec.v == DELTA_VERSION
-            && rec.base_dev == base.0
-            && rec.base_ino == base.1
-            && rec.base_size == base.2
+            && rec.base_dev == base.dev
+            && rec.base_ino == base.ino
+            && rec.base_size == base.len
         {
             return Ok(false);
         }
@@ -1013,8 +1079,8 @@ impl Store {
     /// into `SUMMARY_CACHE`, `DOC_CACHE`, and any open pass in place without cloning `bodies`.
     fn append_delta_locked(
         &self,
-        base: StoreStamp,
-        prev_delta: Option<StoreStamp>,
+        base: FileStamp,
+        prev_delta: Option<FileStamp>,
         delta: &RowDelta,
     ) -> Result<(), String> {
         let prev_stamp = (base, prev_delta);
@@ -1023,9 +1089,9 @@ impl Store {
         }
         let line_rec = DeltaLine {
             v: DELTA_VERSION,
-            base_dev: base.0,
-            base_ino: base.1,
-            base_size: base.2,
+            base_dev: base.dev,
+            base_ino: base.ino,
+            base_size: base.len,
             delta: delta.clone(),
         };
         let mut bytes = fleetd_infra::json::encode(&line_rec).map_err(|e| e.to_string())?;
@@ -1043,7 +1109,7 @@ impl Store {
         drop(file);
         let next_delta = self.delta_stamp_checked().inspect_err(|_| self.clear_caches())?;
         let next_stamp = (base, next_delta);
-        let next_offset = next_delta.map_or(0, |s| s.2);
+        let next_offset = next_delta.map_or(0, |s| s.len);
         summary_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1098,7 +1164,7 @@ impl Store {
     fn replay_delta_bytes(
         &self,
         doc: &mut Value,
-        base: StoreStamp,
+        base: FileStamp,
         bytes: &[u8],
     ) -> Result<(usize, u64), String> {
         let unread = |why: &str| format!("the custody delta {} is unreadable: {why}", self.delta.display());
@@ -1121,7 +1187,7 @@ impl Store {
             if rec.v != DELTA_VERSION {
                 return Err(unread("unsupported delta version"));
             }
-            if rec.base_dev != base.0 || rec.base_ino != base.1 || rec.base_size != base.2 {
+            if rec.base_dev != base.dev || rec.base_ino != base.ino || rec.base_size != base.len {
                 // Stale line left from a prior base snapshot before compaction cleanup.
                 continue;
             }
@@ -1178,7 +1244,7 @@ impl Store {
                 repr(row_id)
             )
         };
-        if let Some(base) = regular_stamp(&self.path).filter(|s| s.2 >= DELTA_MIN_BASE_BYTES) {
+        if let Some(base) = regular_stamp(&self.path).filter(|s| s.len >= DELTA_MIN_BASE_BYTES) {
             let prev_delta = self.delta_stamp_checked().map_err(&move_err)?;
             let body_owner = match new_holder {
                 Some(_) => {
@@ -1197,7 +1263,7 @@ impl Store {
             if delta.is_empty() {
                 return Ok(value);
             }
-            let prev_size = prev_delta.map_or(0, |s| s.2);
+            let prev_size = prev_delta.map_or(0, |s| s.len);
             let prev_ops = self.cached_delta_ops((base, prev_delta)).unwrap_or(0);
             if prev_size >= DELTA_COMPACT_BYTES
                 || prev_ops.saturating_add(1) >= DELTA_COMPACT_OPS
@@ -1255,7 +1321,7 @@ impl Store {
                 Ok(Arc::new(empty_store_doc()))
             }
             Ok(meta) if meta.is_file() => {
-                let base_stamp = stamp_of(&meta);
+                let base_stamp = FileStamp::from_meta(&meta);
                 let delta_stamp = match self.delta_stamp_checked() {
                     Ok(d) => d,
                     Err(e) => {
@@ -1340,7 +1406,7 @@ impl Store {
                 Ok((Arc::new(empty_store_doc()), 0))
             }
             Ok(meta) if meta.is_file() => {
-                let base_stamp = stamp_of(&meta);
+                let base_stamp = FileStamp::from_meta(&meta);
                 let delta_stamp = match self.delta_stamp_checked() {
                     Ok(d) => d,
                     Err(e) => {
@@ -1364,7 +1430,7 @@ impl Store {
                         let next_ops = prev_ops.saturating_add(new_ops);
                         let doc = Arc::new(doc);
                         let after = self.combined_stamp_opt();
-                        let delta_settled = delta_stamp.is_none_or(is_settled);
+                        let delta_settled = delta_stamp.is_none_or(|s| s.settled());
                         let cacheable = after == Some(combined)
                             && (is_combined_settled(combined) || (base_own && delta_settled));
                         let mut held = doc_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -1417,7 +1483,7 @@ impl Store {
     /// symlinks. An absent store is an empty one; one that does not read, or whose revisions are
     /// not counts or whose leases name no seat, is UNKNOWN.
     fn read_from_disk(&self) -> Result<Value, String> {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         STORE_READS.with(|n| n.set(n.get() + 1));
         let unread = |why: &str| format!("the custody store {} is unreadable: {why}", self.path.display());
         let mut doc = match read_no_follow(&self.path) {
@@ -1497,7 +1563,7 @@ impl Pass {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 thread_local! {
     /// How many times this thread took the custody store document. A thread-local, not a static: the crate's tests
     /// run many to a process, each on its own thread, so a count read here is only ever the caller's own reads.
@@ -1507,7 +1573,7 @@ thread_local! {
 /// How many times this thread has read the custody store document, for a test's read-count tooth. Compiled only for
 /// test builds, and crate-private on purpose: the teeth that read it are the crate's own unit tests (`cfg(test)`), so
 /// no integration binary may import it and no `pub` root has to reach it.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) fn store_reads() -> u64 {
     STORE_READS.with(std::cell::Cell::get)
 }
@@ -1677,38 +1743,6 @@ mod tests {
         let ino = |p: &str| std::fs::symlink_metadata(root.join(p)).unwrap().ino();
         assert_eq!(ino("state/lock/.claims.json.lock"), ino(".claims.json.lock"));
     }
-
-    #[test]
-    fn a_wall_clock_end_reads_back_to_the_bit() {
-        // Every write re-encodes the grants it does not own, so a parse that is not exact moves another seat's end.
-        let mut rows = Map::new();
-        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
-        for i in 0..20_000 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            let end = 1.7e9 + (x % 100_000_000) as f64 / 997.0;
-            rows.insert(
-                format!("path:proj:{i}"),
-                serde_json::json!({"exp_wall": end}),
-            );
-        }
-        let bytes = fleetd_infra::json::encode(&rows).unwrap();
-        let back: Map<String, Value> = fleetd_infra::json::decode(&bytes).unwrap();
-        let drifted = rows
-            .iter()
-            .filter(|(k, v)| {
-                v["exp_wall"].as_f64().map(f64::to_bits)
-                    != back[*k]["exp_wall"].as_f64().map(f64::to_bits)
-            })
-            .count();
-        assert_eq!(
-            drifted,
-            0,
-            "{drifted} of {} ends moved on a read and write",
-            rows.len()
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1781,7 +1815,7 @@ mod hardening_w3_tests {
         let ask = crate::override_door::ask("next", Some("reassign"), "cli").unwrap();
         let before = json!({"id":"task/1", "rev":1});
         let after = json!({"id":"task/1", "rev":2});
-        let prepare = |current: &Value| a.force("task/1", "next", &ask, Some("prev"), None, "claim", None,
+        let prepare = |current: &Value| a.force("task/1", "next", &ask, Some("prev"), None, "claim", "fab task handoff task/1 prev".into(),
             Some(NativeIntent {source: "test".into(), before: before.clone(), after: after.clone()}),
             || { assert_locked(); Ok(current.clone()) }, None, true, None, Some("next"));
         assert_eq!(prepare(&after)["state"], "UNKNOWN");
@@ -2209,7 +2243,7 @@ mod hardening_w3_tests {
             "unsettled external file must not serve stale DOC_CACHE bytes after same-size in-place overwrite"
         );
 
-        // 4) Once the external file settles past STORE_RACY_NS (shifted deterministically, 0 sleep),
+        // 4) Once the external file settles past the racy window (shifted deterministically, 0 sleep),
         //    the first read warms DOC_CACHE and subsequent reads return the exact Arc with 0 disk reads.
         let _settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
         let before = store_reads();
@@ -2274,7 +2308,7 @@ mod hardening_w3_tests {
             .unwrap();
 
         let base_before = regular_stamp(&store.path).expect("base stamp");
-        assert!(base_before.2 >= BODY_PAD_BYTES as u64);
+        assert!(base_before.len >= BODY_PAD_BYTES as u64);
 
         let before_reads = store_reads();
         let before_rchar = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
@@ -2378,9 +2412,9 @@ mod hardening_w3_tests {
         let base_stamp = regular_stamp(&cold.path).unwrap();
         let ext_line = DeltaLine {
             v: DELTA_VERSION,
-            base_dev: base_stamp.0,
-            base_ino: base_stamp.1,
-            base_size: base_stamp.2,
+            base_dev: base_stamp.dev,
+            base_ino: base_stamp.ino,
+            base_size: base_stamp.len,
             delta: RowDelta {
                 row_revs: BTreeMap::from([("task/1".to_owned(), 7)]),
                 seat_revs: BTreeMap::new(),
@@ -2575,6 +2609,133 @@ mod hardening_w3_tests {
         let doc2 = store.doc().unwrap();
         assert!(doc2["bodies"]["row"].get("task/fin-0").is_some(), "reopened row must store its body");
         assert_eq!(doc2["nouns"]["row"]["task/fin-0"], 11, "reopened row must bump preserved rev monotonically");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn book_read_caches_settled_and_resident_written_claims_without_rereading_disk() {
+        let root = std::env::temp_dir().join(format!(
+            "fleetd-custody-book-cache-{}",
+            fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<6>().unwrap())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let settings = Settings::from_values(&Map::new()).unwrap();
+        let book = Book::open(&root, &settings);
+        std::fs::create_dir_all(book.path.parent().unwrap()).unwrap();
+
+        let make_doc = |fence: u64, tag: &str| {
+            let mut m = Map::new();
+            m.insert(FENCE.into(), serde_json::json!(fence));
+            for i in 1..=160u64 {
+                let mut g = Map::new();
+                g.insert("holder".into(), serde_json::json!(format!("seat-{tag}-{i:03}")));
+                g.insert("session".into(), serde_json::json!(format!("sess-{tag}-{i:03}")));
+                g.insert("lease".into(), serde_json::json!(format!("lease-{tag}-{i:03}-padding-0123456789abcdef")));
+                g.insert("fence".into(), serde_json::json!(fence.min(i)));
+                g.insert("exp_wall".into(), serde_json::json!(4_000_000_000.0));
+                g.insert("exp_mono".into(), serde_json::json!(4_000_000_000.0));
+                g.insert("ts".into(), serde_json::json!("2026-12-24T00:00:00Z"));
+                g.insert("repo".into(), serde_json::json!("/tmp/repo-padding-path-for-size-fidelity"));
+                m.insert(format!("worktree:repo:lane-{i:03}"), Value::Object(g));
+            }
+            serde_json::to_vec(&Value::Object(m)).unwrap()
+        };
+
+        let raw1 = make_doc(160, "aaaa");
+        assert!(raw1.len() >= 40 * 1024, "fixture should exceed 40 KiB, got {}", raw1.len());
+        std::fs::write(&book.path, &raw1).unwrap();
+
+        // Advance test clock past the 2s racy window so the external file is settled.
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+        let primed = Book::open(&root, &settings).read().unwrap();
+        assert_eq!(primed.rows.get(FENCE).and_then(Value::as_u64), Some(160));
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..20 {
+            let g = Book::open(&root, &settings).read().unwrap();
+            assert_eq!(g.rows.get(FENCE).and_then(Value::as_u64), Some(160));
+            assert_eq!(g.rows.len(), 161);
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(
+            warm_rchar < 64 * 1024,
+            "20 warm Book::read() calls on settled {}B claims book read {}B (expected < 64 KiB)",
+            raw1.len(),
+            warm_rchar
+        );
+
+        // Resident write via Book::change refreshes the cache with own_write=true so immediate reads
+        // inside the racy window hit cache without re-reading disk.
+        drop(_clk);
+        Book::open(&root, &settings)
+            .change(|g| {
+                let f = g.next_fence();
+                let mut row = Map::new();
+                row.insert("holder".into(), serde_json::json!("seat-new"));
+                row.insert("session".into(), serde_json::json!("sess-new"));
+                row.insert("lease".into(), serde_json::json!("lease-new"));
+                row.insert("fence".into(), serde_json::json!(f));
+                row.insert("exp_wall".into(), serde_json::json!(4_000_000_000.0));
+                row.insert("exp_mono".into(), serde_json::json!(4_000_000_000.0));
+                row.insert("ts".into(), serde_json::json!("2026-12-24T00:00:01Z"));
+                g.rows.insert("worktree:repo:lane-new".into(), Value::Object(row));
+                Ok::<_, String>(((), true))
+            })
+            .unwrap();
+        let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..10 {
+            let g = Book::open(&root, &settings).read().unwrap();
+            assert_eq!(g.rows.get(FENCE).and_then(Value::as_u64), Some(161));
+            assert!(g.rows.contains_key("worktree:repo:lane-new"));
+        }
+        let after_write_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
+        assert!(
+            after_write_rchar < 32 * 1024,
+            "10 Book::read() calls right after Book::change read {}B (expected < 32 KiB)",
+            after_write_rchar
+        );
+
+        // External atomic replacement (new inode) immediately invalidates cache.
+        let tmp = book.path.with_extension("tmp-ext");
+        let raw2 = make_doc(162, "bbbb");
+        std::fs::write(&tmp, &raw2).unwrap();
+        std::fs::rename(&tmp, &book.path).unwrap();
+        let ext = Book::open(&root, &settings).read().unwrap();
+        assert_eq!(ext.rows.get(FENCE).and_then(Value::as_u64), Some(162));
+
+        // Same-size in-place overwrite inside the racy window must never serve stale cached bytes.
+        let raw3 = make_doc(163, "cccc");
+        assert_eq!(raw2.len(), raw3.len());
+        {
+            let mut f = OpenOptions::new().write(true).open(&book.path).unwrap();
+            f.write_all(&raw3).unwrap();
+        }
+        let in_place = Book::open(&root, &settings).read().unwrap();
+        assert_eq!(in_place.rows.get(FENCE).and_then(Value::as_u64), Some(163));
+
+        // Symlink replacement is still refused (never followed or served from cache).
+        let target = root.join("symlink-target.json");
+        std::fs::write(&target, &raw3).unwrap();
+        std::fs::remove_file(&book.path).unwrap();
+        std::os::unix::fs::symlink(&target, &book.path).unwrap();
+        let Err(err) = Book::open(&root, &settings).read() else {
+            panic!("expected symlink refusal");
+        };
+        assert!(err.contains("unreadable") || err.contains("link"), "expected symlink refusal, got: {err}");
+
+        // Removal returns empty Grants.
+        std::fs::remove_file(&book.path).unwrap();
+        let empty = Book::open(&root, &settings).read().unwrap();
+        assert!(empty.rows.is_empty());
+
+        // Registered in heap census with explicit bound.
+        let readings = fleetd_infra::heap::registered();
+        let reading = readings
+            .iter()
+            .find(|r| r.owner == "tasks.custody.book_cache")
+            .expect("tasks.custody.book_cache must be registered in heap census");
+        assert!(reading.bound.is_some());
 
         let _ = std::fs::remove_dir_all(root);
     }

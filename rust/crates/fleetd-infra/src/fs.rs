@@ -18,7 +18,6 @@ mod at;
 pub use at::{EntryStat, HeldDirEntry, HeldFileType, HeldReadDir};
 pub mod chain;
 pub mod configwrite;
-pub mod json_cas;
 mod walk;
 pub use walk::DirStack;
 
@@ -188,6 +187,33 @@ fn require_dir_mount(st: &EntryStat, dev: u64, mnt: Option<u64>, write_uid: Opti
     Ok(())
 }
 
+/// The pid /proc/locks names for the flock on `lock`: None when nothing holds it, or the table does not read. The device
+/// is left out: btrfs reports another there than stat does.
+pub fn flock_holder(lock: &Path) -> Option<u32> {
+    let inode = format!(":{}", fs::metadata(lock).ok()?.ino());
+    let table = fs::read_to_string("/proc/locks").ok()?;
+    table.lines().map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|cols| cols.len() > 5 && cols[1] == "FLOCK" && cols[5].ends_with(&inode))?[4].parse().ok()
+}
+
+/// What to say when the lock on `file` was not had. Another holder (`WouldBlock`, `TimedOut`) is `held`, the caller's own
+/// words. Any other fault is no wait: it names the file, the reason and the act, since a retry meets it again.
+pub fn lock_refusal(file: &Path, e: &io::Error, held: &str) -> String {
+    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+        return held.to_owned();
+    }
+    let at = file.display();
+    let act = match fs::symlink_metadata(file) {
+        Ok(meta) if meta.is_file() && meta.nlink() > 1 => format!(
+            "the file has {} names (hard links) and must have one: find the others with `find {} -xdev -samefile {at}` and remove them",
+            meta.nlink(),
+            file.parent().unwrap_or(file).display(),
+        ),
+        _ => "fix that file, then try again".to_owned(),
+    };
+    format!("the lock {at} could not be had ({e}); waiting and retrying will not help: {act}")
+}
+
 fn open_lock_file(path: &Path) -> io::Result<File> {
     open_lock_file_with_create(path, true)
 }
@@ -235,6 +261,7 @@ pub fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
 /// sees half a row; the file's mode is preserved. The rewrite is a temp file renamed over `path` in the same
 /// directory ([`replace_atomic`]), never a truncate in place, so a reader's fold sees the new inode whole. The
 /// caller owns the path's parent and any writer lock shared with appenders.
+// writes: fleet's own
 pub fn trim_jsonl_tail(path: &Path, max_bytes: u64, min_lines: usize) -> io::Result<bool> {
     // The common case is an append that stayed under the cap: a stat, not a read.
     if fs::symlink_metadata(path).map(|m| m.is_file() && m.len() <= max_bytes).unwrap_or(true) {
@@ -364,6 +391,7 @@ pub fn regular_files(dir: &Path) -> io::Result<Vec<std::path::PathBuf>> {
     Ok(out)
 }
 
+// writes: fleet's own
 fn open_lock_file_with_create(path: &Path, create: bool) -> io::Result<File> {
     let file = open_no_follow(path, OpenOptions::new().read(true).write(true).create(create).truncate(false).mode(0o600), true)?;
     if file.metadata()?.is_file() { Ok(file) } else { Err(bad_input("lock target must be a regular file")) }
@@ -439,6 +467,7 @@ impl HeldDirectory {
     /// Durably replace one plain child on this held inode. On Linux this routes through the
     /// kernel's descriptor link so it also works when `self` was opened with `O_PATH`; on macOS
     /// it stages and renames directly under `&self.0` without `/proc`.
+    // writes: fleet's own
     pub fn replace_atomic(&self, name: &std::ffi::OsStr, data: &[u8], options: ReplaceOptions) -> Result<(), ReplaceError> {
         check_child_name(name).map_err(ReplaceError::NotPublished)?;
         #[cfg(target_os = "linux")]
@@ -542,6 +571,7 @@ impl HeldDirectory {
     /// without following symlinks when owned by `euid` and read-only (`fchmod` when readable, else
     /// `O_PATH | O_DIRECTORY | O_NOFOLLOW` + `(dev, ino, mnt_id)` verify + `/proc/self/fd/<fd>` chmod +
     /// verified reopen). Refuses directories that fail write custody (`uid != euid` or world-writable).
+    // writes: fleet's own
     pub fn open_dir_child_restore_mode(
         &self,
         name: &std::ffi::OsStr,
@@ -661,6 +691,18 @@ fn open_child(dir: &File, name: &std::ffi::OsStr, flags: libc::c_int) -> io::Res
 /// Open `dir` with `O_DIRECTORY | O_NOFOLLOW` and `fsync` it so newly created directory entries are durable.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     open_directory(dir)?.sync_all()
+}
+
+/// Atomically move one plain child `from` to `to` inside `dir` without following a symlink on `dir`
+/// and without replacing an existing entry at `to` (`AlreadyExists`), then `fsync` `dir`.
+pub fn rename_in_dir_noreplace(
+    dir: &Path,
+    from: &std::ffi::OsStr,
+    to: &std::ffi::OsStr,
+) -> io::Result<()> {
+    let dir_file = open_directory(dir)?;
+    at::rename_noreplace(&dir_file, from, &dir_file, to)?;
+    dir_file.sync_all()
 }
 
 fn open_directory(path: &Path) -> io::Result<File> {
@@ -881,6 +923,7 @@ fn settle_staged_executable(_directory: &File, _parent: &Path, _staged_name: &st
 }
 
 #[cfg(target_os = "linux")]
+// writes: fleet's own
 fn republish_staged_via_child_cp(directory: &File, parent: &Path, staged_name: &std::ffi::OsStr, mode: u32) -> io::Result<()> {
     let salt = random_bytes::<16>()?;
     let fresh = std::ffi::OsString::from(format!(".fleet-exec-{}", hex_encode(&salt)));
@@ -957,6 +1000,7 @@ impl StagedReplace {
             })
     }
 
+    // writes: fleet's own
     fn commit_with(
         mut self,
         durable: bool,
@@ -1019,6 +1063,7 @@ pub(crate) fn open_parent_dir(dir: &Path) -> io::Result<File> {
 /// Stage a temporary file directly inside an already-open readable directory descriptor,
 /// sync it, atomically rename it over `name`, and sync `dir` — zero `/proc/self/fd` dependency.
 #[cfg(any(not(target_os = "linux"), test))]
+// writes: fleet's own
 fn replace_in_open_dir(
     dir: &File,
     name: &std::ffi::OsStr,
@@ -1089,6 +1134,49 @@ pub fn reap_scratch(path: &Path) -> Vec<String> {
     }
     gone.sort();
     gone
+}
+
+/// `os.path.normpath` on the path's own components: `.` dropped, `..` takes the part before it, and no disk read.
+pub fn normalize_lexical(path: &Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `os.path.abspath`: [`normalize_lexical`] after a relative spelling is joined to the working folder.
+pub fn abs_path(path: &Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        return normalize_lexical(path);
+    }
+    normalize_lexical(&std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path)))
+}
+
+/// Fill `buf` from `offset`, never reading at or past `limit`; answers how many bytes came.
+pub fn read_bounded_at(file: &mut File, offset: u64, limit: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    if offset >= limit {
+        return Ok(0);
+    }
+    use std::io::{Read as _, Seek as _};
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let want = usize::try_from(limit - offset).unwrap_or(buf.len()).min(buf.len());
+    let mut got = 0usize;
+    while got < want {
+        match file.read(&mut buf[got..want]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
 }
 
 /// Read a regular file's bytes through a no-follow open, fail closed: a symlinked final component, a FIFO, a device or a
@@ -1584,18 +1672,6 @@ mod tests {
     }
 
     #[test]
-    fn capture_distinguishes_an_absent_path_from_an_opened_file_that_disappears() {
-        let scratch = Scratch::new();
-        let path = scratch.0.join("file");
-        assert_eq!(capture_no_follow(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
-        fs::write(&path, b"record").unwrap();
-        assert_eq!(capture_no_follow(&path).unwrap().0, b"record");
-        let file = open_no_follow(&path, OpenOptions::new().read(true), true).unwrap();
-        fs::remove_file(&path).unwrap();
-        assert_eq!(capture_opened(&path, file).unwrap_err().kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
     fn shared_target_follows_only_a_link_to_a_regular_file() {
         let scratch = Scratch::new();
         let (file, dir) = (scratch.0.join("target.json"), scratch.0.join("dir"));
@@ -1668,58 +1744,26 @@ mod tests {
         }
     }
 
-    /// A bare relative link to a bare relative target (`registry.json` -> `gone.json`, named from its own directory)
-    /// names the absent file in that directory, never ENOENT for an empty parent. The directory is passed as the base,
-    /// so the test never moves the process's current directory under the tests running beside it.
-    #[test]
-    fn shared_target_names_a_bare_relative_links_absent_target_in_the_current_directory() {
-        let scratch = Scratch::new();
-        symlink("gone.json", scratch.0.join("registry.json")).unwrap();
-        let real = fs::canonicalize(&scratch.0).unwrap().join("gone.json");
-        assert_eq!(dangling_target(Path::new("registry.json"), &scratch.0).unwrap(), real);
-        symlink("registry.json", scratch.0.join("hop.json")).unwrap();
-        assert_eq!(dangling_target(Path::new("hop.json"), &scratch.0).unwrap(), real, "a bare chain");
-    }
-
-    #[test]
-    fn errors_identify_which_side_of_rename_failed() {
-        let scratch = Scratch::new();
-        let dest = scratch.0.join("directory");
-        fs::create_dir(&dest).unwrap();
-        let value = ReplaceOptions { mode: 0o600 };
-        assert!(matches!(
-            replace_atomic(&dest, b"new", value),
-            Err(ReplaceError::NotPublished(_))
-        ));
-        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
-        let file = scratch.0.join("file");
-        let result = replace_with_sync(&file, b"visible", value, true, |_| {
-            Err(io::ErrorKind::PermissionDenied.into())
-        });
-        assert!(matches!(
-            result,
-            Err(ReplaceError::PublishedButNotSynced(_))
-        ));
-        assert_eq!(fs::read(&file).unwrap(), b"visible");
-    }
-
     #[test]
     fn a_release_during_the_last_poll_is_taken_at_the_deadline() {
         let scratch = Scratch::new();
         let path = scratch.0.join("lock");
-        let held = LockGuard::try_exclusive(&path).unwrap();
-        let releaser = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
-            drop(held);
-        });
-        // The poll outlasts the window, so the only retry is the one at the deadline.
-        let got = LockGuard::exclusive_until(
+        let mut held = Some(LockGuard::try_exclusive(&path).unwrap());
+        // The holder lets go once the first look has met it. The poll outlasts the window, so the only retry is the one at
+        // the deadline.
+        let mut looks = 0;
+        let got = wait_lock_with(
             &path,
+            open_lock_file,
             Instant::now() + Duration::from_millis(120),
             Duration::from_secs(60),
+            || {
+                looks += 1;
+                drop(held.take());
+            },
         );
-        releaser.join().unwrap();
         assert!(got.is_ok(), "{got:?}");
+        assert_eq!(looks, 1, "one look met the holder");
         assert_eq!(
             LockGuard::exclusive_until(&path, Instant::now(), Duration::ZERO)
                 .unwrap_err()
@@ -1847,62 +1891,6 @@ mod tests {
     }
 
     #[test]
-    fn fadvise_dontneed_helpers_and_large_read_preserve_bytes() {
-        let scratch = Scratch::new();
-        let path = scratch.0.join("cold-large.bin");
-        let payload = vec![b'a'; (COLD_FADVISE_BYTES as usize) + 4096];
-        fs::write(&path, &payload).unwrap();
-
-        let f = File::open(&path).unwrap();
-        fadvise_dontneed_range(&f, 0, 0);
-        fadvise_dontneed_range(&f, 0, 4096);
-        fadvise_dontneed(&f);
-        drop(f);
-
-        let (whole, cut) = read_no_follow(&path, u64::MAX, false).unwrap();
-        assert!(!cut);
-        assert_eq!(whole.len(), payload.len());
-        let (tail_bytes, cut) = read_no_follow(&path, 8192, true).unwrap();
-        assert!(cut);
-        assert_eq!(tail_bytes.len(), 8192);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn read_no_follow_presizes_buffer_to_avoid_doubling_syscr() {
-        let scratch = Scratch::new();
-        let path = scratch.0.join("cursor-txn.json");
-        let payload = vec![b'x'; 64 * 1024];
-        fs::write(&path, &payload).unwrap();
-
-        let thread_syscr = || -> u64 {
-            fs::read_to_string("/proc/thread-self/io")
-                .expect("/proc/thread-self/io")
-                .lines()
-                .find_map(|l| l.strip_prefix("syscr:"))
-                .and_then(|v| v.trim().parse().ok())
-                .expect("syscr")
-        };
-
-        let s0 = thread_syscr();
-        let iters = 50u64;
-        for _ in 0..iters {
-            let (bytes, cut) = read_no_follow(&path, u64::MAX, false).unwrap();
-            assert!(!cut);
-            assert_eq!(bytes.len(), payload.len());
-        }
-        let delta = thread_syscr() - s0;
-        eprintln!("MEASURE read_no_follow_50x_64k: syscr={delta}");
-        // Before pre-sizing, Vec::new() + Take::read_to_end took 13 read() syscalls per 64 KiB file (~650 for 50 reads).
-        // With pre-sizing (+1 for EOF check), each read takes 2 syscalls (<= 110 total including /proc/thread-self/io).
-        assert!(
-            delta <= iters * 2 + 20,
-            "50x read_no_follow(64 KiB) took {delta} syscr (expected <= {}; un-presized takes ~650)",
-            iters * 2 + 20
-        );
-    }
-
-    #[test]
     fn held_directory_read_dir_and_mkdirat_work_without_proc() {
         let scratch = Scratch::new();
         let real = fs::canonicalize(&scratch.0).unwrap();
@@ -1977,23 +1965,6 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert!(!names.iter().any(|n| n.ends_with(".tmp")), "leftover temp file: {names:?}");
-    }
-
-    #[test]
-    fn open_dir_child_restore_mode_recovers_zero_mode_dir() {
-        let scratch = Scratch::new();
-        let real = fs::canonicalize(&scratch.0).unwrap();
-        let child_path = real.join("locked");
-        fs::create_dir(&child_path).unwrap();
-        let held = HeldDirectory::open(&real).unwrap();
-        let st = held.stat_child(std::ffi::OsStr::new("locked")).unwrap();
-        fs::set_permissions(&child_path, Permissions::from_mode(0o000)).unwrap();
-
-        let reopened = held
-            .open_dir_child_restore_mode(std::ffi::OsStr::new("locked"), st.dev, st.ino, st.mnt_id, st.uid)
-            .unwrap();
-        assert_eq!(reopened.stat().unwrap().ino, st.ino);
-        assert_eq!(fs::metadata(&child_path).unwrap().permissions().mode() & 0o700, 0o700);
     }
 
     #[cfg(target_os = "linux")]

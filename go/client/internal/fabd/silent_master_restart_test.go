@@ -8,15 +8,9 @@ import (
 
 // A silent master saw no hello. Only the fresh dial knows whether the write went out.
 func TestSilentMasterFreshDialAcrossRestart(t *testing.T) {
-	oldSSH, oldProbe, oldRedial := sshPath, probeHost, drainRedial
-	t.Cleanup(func() { sshPath, probeHost, drainRedial = oldSSH, oldProbe, oldRedial })
+	oldSSH, oldRedial := sshPath, drainRedial
+	t.Cleanup(func() { sshPath, drainRedial = oldSSH, oldRedial })
 	sshPath, drainRedial = "/bin/true", time.Millisecond
-	probeHost = func(host, _ string, _ time.Duration) string {
-		if host == "alternate" {
-			return "dial tcp alternate:8724: connect: connection refused"
-		}
-		return ""
-	}
 	b := &Binding{Gateway: &Door{Hosts: []string{"primary", "alternate"}, Port: "8724"}}
 	if got, want := restartWait(b.Gateway), time.Duration(shipped["door_restart_wait_s"])*time.Second; got != want || want <= 0 {
 		t.Fatalf("restart wait of a door that names none = %s; want the shipped %s", got, want)

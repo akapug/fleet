@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 pub mod file_store;
+#[path = "../../../../testsupport/wait.rs"]
+pub mod wait;
 
 use fleetd_fab::{FabError, FabService};
 use serde_json::{json, Value};
@@ -16,7 +18,22 @@ pub const FOLLOW_ROUNDS: u32 = 6;
 /// The bound on any step that must happen (a job reaching a state, a probe returning once released): a test waits
 /// on the event itself, and this only ends a wait for one that never comes. Loaded land pre-gates ran the suite at
 /// many times its quiet wall, so a test never needs the step within a time of its own.
-pub const PATIENCE: Duration = Duration::from_secs(20);
+pub const PATIENCE: Duration = wait::HANG;
+
+/// A `job.kinds` value that lays `columns` over every shipped kind.
+pub fn every_kind(columns: Value) -> Value {
+    fleetd_fab::job_kinds::Table::shipped().doc_rows().as_array().expect("job.kinds rows").iter().map(|shipped| {
+        let mut row = columns.clone();
+        row["kind"] = shipped["kind"].clone();
+        row
+    }).collect()
+}
+
+/// Every kind counts a start the node's reading saw as ramped (`ramp_s` 0).
+pub fn no_ramp() -> Value { every_kind(json!({ "ramp_s": 0 })) }
+
+/// No kind is charged memory it did not ask and nothing measured (`memory_gb` null).
+pub fn no_unseen_memory() -> Value { every_kind(json!({ "memory_gb": null })) }
 
 /// Put a runnable copy of the executable `src` at `dst` for a test to exec, with no write descriptor on it left anywhere (fleetd-front tests/common's helper, task test-exec-race).
 pub fn install_executable(src: &std::path::Path, dst: &std::path::Path) {
@@ -33,8 +50,12 @@ pub fn install_executable(src: &std::path::Path, dst: &std::path::Path) {
     assert!(out.status.success(), "cp {} {}: {}", src.display(), dst.display(), String::from_utf8_lossy(&out.stderr));
 }
 
-/// Polls `check` until it holds or `within` passes; whether it held.
+/// Polls `check` until it holds or `within` passes; whether it held. A wait of `PATIENCE` is `wait::seen`'s: it ends sooner
+/// once a test of this binary hung.
 pub fn eventually(within: Duration, mut check: impl FnMut() -> bool) -> bool {
+    if within == PATIENCE {
+        return wait::seen(check).is_some();
+    }
     let end = Instant::now() + within;
     loop {
         if check() {
@@ -45,31 +66,6 @@ pub fn eventually(within: Duration, mut check: impl FnMut() -> bool) -> bool {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-/// A job can commit its terminal state while a worker still owns the store. Even after the last
-/// strong reference goes away, `SqliteStore::drop` closes SQLite before releasing `fabd.lock`.
-/// Wait for both before reopening `root`.
-pub fn close_for_restart(svc: FabService, root: &Path) {
-    let store = std::sync::Arc::downgrade(&svc.store());
-    drop(svc);
-    let lock_path = root.join(fleetd_fab::DEFAULT_LOCK_FILE_NAME);
-    let released = eventually(scale_duration(Duration::from_secs(10)), || {
-        if store.strong_count() != 0 {
-            return false;
-        }
-        match fleetd_infra::fs::LockGuard::try_exclusive(&lock_path) {
-            Ok(_guard) => true,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => false,
-            Err(err) => panic!("failed to probe {} after FabService drop: {err}", lock_path.display()),
-        }
-    });
-    assert!(
-        released,
-        "fabd.lock at {} still held after FabService drop (store strong_count={})",
-        lock_path.display(),
-        store.strong_count()
-    );
 }
 
 /// Scale a wall/CPU time bound by `FAB_CORE_SPEED` (fleetd_infra::time::scaled_wall) so tests keep their exact bound on
@@ -117,23 +113,21 @@ pub fn follow_to_running(call: impl FnMut(Value) -> Value, project: &str, job_id
 pub fn close(svc: FabService, root: &Path) {
     let store = Arc::downgrade(&svc.store());
     drop(svc);
+    wait::until("the last owner of the dropped service's store lets go", || store.strong_count() == 0);
+    lock_free(root);
+}
+
+/// Wait until nothing holds `root`'s `fabd.lock`, before another process or service opens it. A holder that is dead can
+/// leave it held: a child it was forking duplicates the lock's descriptor until that child reaches exec.
+pub fn lock_free(root: &Path) {
     let lock_path = root.join(fleetd_fab::DEFAULT_LOCK_FILE_NAME);
-    let released = eventually(scale_duration(Duration::from_secs(10)), || {
-        if store.strong_count() != 0 {
-            return false;
-        }
+    wait::until(&format!("{} is free", lock_path.display()), || {
         match fleetd_infra::fs::LockGuard::try_exclusive(&lock_path) {
             Ok(_guard) => true,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => false,
-            Err(err) => panic!("failed to probe {} after FabService drop: {err}", lock_path.display()),
+            Err(err) => panic!("failed to probe {}: {err}", lock_path.display()),
         }
     });
-    assert!(
-        released,
-        "fabd.lock at {} still held after FabService drop (store strong_count={})",
-        lock_path.display(),
-        store.strong_count()
-    );
 }
 
 /// Follow a job to its end on an in-process service, each wait clamped to the service's own wait.max_ms
@@ -187,30 +181,72 @@ pub fn prior_fabc() -> PathBuf {
             let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
             fs::create_dir_all(tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
             let out = tmp.join(format!("fabc-prior-{}", std::process::id()));
-            let mut cmd = Command::new("go");
-            cmd.current_dir(kept_client_source()?)
-                .env("GOTOOLCHAIN", "local")
-                .env("GOFLAGS", "-buildvcs=false")
-                .env("GOPROXY", "off")
-                .stdin(Stdio::null())
-                .args(["build", "-o"])
-                .arg(&out)
-                .arg("./cmd/fabc");
-            if std::env::var_os("GOCACHE").filter(|v| !v.is_empty()).is_none() {
-                cmd.env("GOCACHE", tmp.join("gocache"));
-            }
-            let ran = cmd.output().map_err(|e| format!("go build ./cmd/fabc: {e}"))?;
-            if !ran.status.success() || !out.is_file() {
-                return Err(format!(
-                    "go build ./cmd/fabc ({}): {}",
-                    ran.status,
-                    String::from_utf8_lossy(&ran.stderr)
-                ));
-            }
+            go_build(&kept_client_source()?, "./cmd/fabc", &out)?;
             Ok(out)
         })
         .clone()
         .unwrap_or_else(|why| panic!("prior's fabc client: {why}"))
+}
+
+/// This tree's own fab client (go/cmd/fabclient) under the name a release gives it, built once per test binary.
+pub fn fabclient() -> PathBuf {
+    static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fabclient-{}", std::process::id())).join("fabclient");
+            fs::create_dir_all(out.parent().expect("a directory")).map_err(|e| format!("create {}: {e}", out.display()))?;
+            go_build(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../go"), "./cmd/fabclient", &out)?;
+            Ok(out)
+        })
+        .clone()
+        .unwrap_or_else(|why| panic!("this tree's fabclient: {why}"))
+}
+
+fn go_build(module: &Path, package: &str, out: &Path) -> Result<(), String> {
+    let mut cmd = Command::new("go");
+    cmd.current_dir(module)
+        .env("GOTOOLCHAIN", "local")
+        .env("GOFLAGS", "-buildvcs=false")
+        .env("GOPROXY", "off")
+        .stdin(Stdio::null())
+        .args(["build", "-o"])
+        .arg(out)
+        .arg(package);
+    if std::env::var_os("GOCACHE").filter(|v| !v.is_empty()).is_none() {
+        cmd.env("GOCACHE", Path::new(env!("CARGO_TARGET_TMPDIR")).join("gocache"));
+    }
+    let ran = cmd.output().map_err(|e| format!("go build {package}: {e}"))?;
+    if !ran.status.success() || !out.is_file() {
+        return Err(format!("go build {package} ({}): {}", ran.status, String::from_utf8_lossy(&ran.stderr)));
+    }
+    Ok(())
+}
+
+/// A node runner's settings for a test's own node: no watch, one probe worker, the shipped names. `root` is its node root,
+/// `ssh` the stand-in that runs the remote command here.
+pub fn runner_config(root: &str, ssh: &Path) -> fleetd_fab::node_runner::NodeRunnerConfig {
+    fleetd_fab::node_runner::NodeRunnerConfig {
+        compute_memory_percent: 90.0,
+        cache_credit_pressure_max_pct: 5.0,
+        node_root: root.to_owned(),
+        ssh_cmd: vec![ssh.to_string_lossy().into_owned()],
+        watch_bin: "fabd".into(),
+        ssh_timeout: Duration::from_secs(60),
+        node_exit_watch: false,
+        node_watch_calls: false,
+        channel_timings: Default::default(),
+        max_probe_workers: 1,
+        compute_slice: "fab.slice".into(),
+        docker_slice: "fab-docker.slice".into(),
+        browsers_dir: ".cache/ms-playwright".into(),
+        capability_probes: String::new(),
+    }
+}
+
+/// A script the test may run at `path`.
+pub fn write_exec(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 }
 
 /// State a device for each of `hosts` in the settings of the fleet home `fleet`, so a fabd served with it enrols them.

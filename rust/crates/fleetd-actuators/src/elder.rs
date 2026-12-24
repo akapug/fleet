@@ -26,11 +26,7 @@ fn no(code: &'static str, why: impl Into<String>) -> Refused {
 
 fn valid_id(s: &str) -> bool { !s.is_empty() && !s.starts_with('-') && !s.chars().any(char::is_control) }
 
-/// Python's shlex.quote.
-fn quote(s: &str) -> String {
-    let safe = |c: char| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c);
-    if !s.is_empty() && s.chars().all(safe) { s.to_owned() } else { format!("'{}'", s.replace('\'', "'\"'\"'")) }
-}
+use fleetd_infra::shell::quote;
 
 /// Resolve an absolute path like Python's `Path.resolve(strict=False)`, failing closed on non-NotFound errors,
 /// unresolved `..` components, or dangling symlinks so a fallback never leaves lexical `..` or links inside a root.

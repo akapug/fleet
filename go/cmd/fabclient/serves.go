@@ -10,7 +10,7 @@ import (
 	"github.com/akapug/fleet/go/fabclient"
 )
 
-func servesWords(words []string, repoDir string) (map[string]any, error) {
+func servesWords(words []string, repoDir, ref string) (map[string]any, error) {
 	out := map[string]any{}
 	land := map[string]any{}
 	for _, word := range words {
@@ -36,8 +36,8 @@ func servesWords(words []string, repoDir string) (map[string]any, error) {
 		}
 	}
 	if _, named := out["lane"]; !named {
-		if branch := fabclient.SupersedeBranch(repoDir); branch != "" {
-			out["lane"] = branch
+		if lane, _ := fabclient.SubmitLane(repoDir, ref); lane != "" {
+			out["lane"] = lane
 		}
 	}
 	if len(out) == 0 {
@@ -46,8 +46,6 @@ func servesWords(words []string, repoDir string) (map[string]any, error) {
 	return out, nil
 }
 
-// parseHubPorts validates repeatable --hub-port values as TCP ports 1..=65535, deduplicated and
-// sorted ascending, matching rust/crates/fleetd-fab/src/compute_options.rs.
 func parseHubPorts(raw []string) ([]int, error) {
 	if len(raw) == 0 {
 		return nil, nil

@@ -1,0 +1,37 @@
+/* A form pressed where the thing it changes is shown (crate::press): what it is, its fields, one main button, then the answer. */
+.press{max-width:34rem;margin:0}
+.press.ask,#set .press{margin:6px 0 12px;padding:12px 14px;border:1px solid var(--accent);border-radius:10px;background:var(--card)}
+.press h3{margin:0 0 2px;font-size:var(--t-base)}
+.press .sub{margin:0 0 10px;font-size:var(--t-sm)}
+.press label{display:block;margin:0 0 10px;font-size:var(--t-sm);color:var(--mut)}
+.press label :is(input,select,textarea){display:block;width:100%;min-height:38px;margin-top:3px;font-size:var(--t-base);color:var(--fg)}
+.press button{min-height:36px;margin:0 8px 6px 0;padding:6px 14px;cursor:pointer;border-color:var(--accent);border-radius:8px}
+.press button:hover{background:var(--hover)}
+.press button:disabled{opacity:.6;cursor:default}
+.press button[aria-pressed=true]{background:var(--soft);font-weight:600}
+.press button.soft{border-color:transparent;background:none;color:var(--mut)}
+.press button.risky{border-color:var(--bad);color:var(--bad)}
+.press>button:first-of-type:not(.risky,.soft,[name]){background:var(--soft)}
+.press output{display:block}
+.press output:not(:empty),.press-said:not(:empty){margin:8px 0 0;padding:8px 12px;border-left:4px solid var(--ok);background:var(--elev);color:var(--fg);font-size:var(--t-sm);white-space:pre-wrap;overflow-wrap:anywhere}
+.press output.bad:not(:empty),.press-said.bad:not(:empty){border-color:var(--bad)}
+.sheet>.press-said,.press-said{position:sticky;top:calc(var(--bar) + 8px);z-index:4;margin:0 0 12px;max-width:46rem}
+.sheet .press-said.here{position:static;margin:8px 0 12px}.now>.press-said{grid-column:1/-1}
+:is(.press output,.press-said) details{margin-top:6px;color:var(--mut)}:is(.press output,.press-said) summary{cursor:pointer}
+.press output,.press-said{scroll-margin-bottom:16px}
+.presses{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,17rem),1fr));gap:22px 28px;margin:12px 0}
+main .me+.press{display:flex;flex-wrap:wrap;align-items:center;gap:2px 12px;max-width:none;margin:-8px 0 14px;font-size:var(--t-sm);color:var(--mut)}
+main .me+.press :is(button,output){margin:0}
+main .me.out{margin:18px 0 0}
+.asked-form{max-width:62rem;margin:0 0 20px;padding:14px 16px;border:1px solid var(--accent);border-radius:12px;background:var(--card);scroll-margin-top:calc(var(--bar) + 10px)}
+.asked-form h2:first-child,.asked-form form h2{margin:0 0 4px;font-size:var(--t-md)}
+.asked-form .note{padding:10px 0;border-top:1px solid var(--line)}.asked-form .note p{margin:0 0 4px;white-space:pre-wrap;overflow-wrap:anywhere}
+.earlier details{margin:8px 0}.earlier ul{margin:6px 0 10px;padding-left:18px;font-size:var(--t-sm);overflow-wrap:anywhere}
+.press textarea.code{font:13px/1.5 ui-monospace,monospace;min-height:20rem}
+.press:has(textarea.code){max-width:none}
+/* A long form stands in two columns where the window has room; an odd last field keeps its half, so the button starts a new line. */
+@media (min-width:1100px){
+ .asked-form .press:has(>label:nth-of-type(4)){max-width:none}
+ .asked-form .press:has(>label:nth-of-type(4))>label{display:inline-block;box-sizing:border-box;width:50%;padding-right:24px;vertical-align:top}
+ .asked-form .press:has(>label:nth-of-type(4))>label:nth-of-type(odd):last-of-type{width:100%;padding-right:calc(50% + 24px)}
+}

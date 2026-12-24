@@ -441,3 +441,25 @@ impl Store {
         PoolCensus { kind, records, error: census.error }
     }
 }
+
+#[cfg(test)]
+mod codex_pool_policy_compat_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn codexstore_accepts_policy_file_bootstrapped_by_infra() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!("fleet-codexstore-policy-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&root);
+        let pool = root.join("pool");
+        fs::create_dir_all(&pool).unwrap();
+        let policy = fleetd_infra::codex_pool_policy::policy_path(&root);
+        fleetd_infra::codex_pool_policy::ensure_valid(&policy).expect("bootstrap initial policy");
+        let store = Store::new(&root);
+        let doc = store.read_policy().expect("codexstore reads bootstrapped policy");
+        assert_eq!(doc, PolicyDoc { v: 1, revision: 0, updated_at: 0.0, withdrawn: Vec::new() });
+        assert!(!store.legacy_census(&pool).unknown());
+        let _ = fs::remove_dir_all(&root);
+    }
+}

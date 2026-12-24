@@ -292,6 +292,7 @@ fn load_state(state_path: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
+// writes: fleet's own
 fn save_state(state_path: &Path, state: &Map<String, Value>) -> Result<(), String> {
     if let Some(parent) = state_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create upgrades state dir ({e})"))?;
@@ -585,13 +586,10 @@ where
             let tag_raw = settings.text(ORCA_TAG_KEY);
             let tag_path = (!tag_raw.trim().is_empty()).then(|| expand_path(tag_raw.trim(), None));
             let proc_root = Path::new("/proc");
-            #[cfg(unix)]
             let uid = {
                 use std::os::unix::fs::MetadataExt as _;
                 fs::metadata(proc_root.join("self")).ok().map(|m| m.uid())
             };
-            #[cfg(not(unix))]
-            let uid = None;
             let look = fleetd_seats::versionlag::OrcaLook {
                 proc_root,
                 uid,
@@ -740,7 +738,7 @@ pub fn read_seat_pids_under_proc(fleet_global: &Path, proc_root: &Path) -> Vec<(
             by_seat.entry(seat).or_insert(pid);
         }
     }
-    for (seat, pid) in read_harness_session_pids(&front.join("harness-sessions"), proc_root) {
+    for (seat, pid) in fleetd_seats::versionlag::harness_session_pids(proc_root, &front.join("harness-sessions")) {
         by_seat.entry(seat).or_insert(pid);
     }
     for (seat, pid) in read_seat_pids(&fleet_global.join("seats")) {
@@ -756,13 +754,11 @@ fn read_seat_pids(seats_dir: &Path) -> Vec<(String, u32)> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
+        let file = entry.file_name();
+        let Some(stem) = file.to_str().and_then(fleetd_infra::seat_name::record_of) else { continue };
         let Ok((bytes, _)) = read_no_follow(&path, 256 * 1024, false) else { continue };
         let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else { continue };
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned();
-        let seat = map.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&stem).to_owned();
+        let seat = map.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(stem).to_owned();
         let pid = map
             .get("session_pid")
             .and_then(Value::as_u64)
@@ -774,82 +770,4 @@ fn read_seat_pids(seats_dir: &Path) -> Vec<(String, u32)> {
         }
     }
     out
-}
-
-fn json_start_ticks(map: &Map<String, Value>) -> Option<String> {
-    match map.get("start") {
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        }
-        Some(Value::Number(n)) => n.as_u64().map(|v| v.to_string()),
-        _ => None,
-    }
-}
-
-fn proc_start_ticks(proc_root: &Path, pid: u32) -> Option<String> {
-    let stat_path = proc_root.join(pid.to_string()).join("stat");
-    let (bytes, _) = read_no_follow(&stat_path, 4096, false).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let after = text.rsplit_once(')')?.1;
-    let ticks = after.split_whitespace().nth(19)?.trim();
-    (!ticks.is_empty()).then(|| ticks.to_owned())
-}
-
-fn harness_session_pid_alive(proc_root: &Path, pid: u32, expected_start: Option<&str>) -> bool {
-    if !proc_root.join(pid.to_string()).is_dir() {
-        return false;
-    }
-    if let Some(expected) = expected_start.map(str::trim).filter(|s| !s.is_empty()) {
-        if proc_start_ticks(proc_root, pid).is_some_and(|actual| actual != expected) {
-            return false;
-        }
-    }
-    true
-}
-
-fn read_harness_session_pids(hs_dir: &Path, proc_root: &Path) -> Vec<(String, u32)> {
-    let Ok(entries) = fs::read_dir(hs_dir) else { return Vec::new() };
-    let mut best: std::collections::BTreeMap<String, (f64, u32)> = std::collections::BTreeMap::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok((bytes, _)) = read_no_follow(&path, 256 * 1024, false) else { continue };
-        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else { continue };
-        let Some(seat) = map.get("seat").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let Some(pid) = map
-            .get("pid")
-            .and_then(Value::as_u64)
-            .and_then(|p| u32::try_from(p).ok())
-            .or_else(|| path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()))
-            .filter(|p| *p > 0)
-        else {
-            continue;
-        };
-        let start = json_start_ticks(&map);
-        if !harness_session_pid_alive(proc_root, pid, start.as_deref()) {
-            continue;
-        }
-        let at = map
-            .get("at")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-            .unwrap_or(f64::NEG_INFINITY);
-        let replace = match best.get(seat) {
-            None => true,
-            Some(&(best_at, best_pid)) => match at.total_cmp(&best_at) {
-                std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Equal => pid > best_pid,
-                std::cmp::Ordering::Less => false,
-            },
-        };
-        if replace {
-            best.insert(seat.to_owned(), (at, pid));
-        }
-    }
-    best.into_iter().map(|(seat, (_, pid))| (seat, pid)).collect()
 }

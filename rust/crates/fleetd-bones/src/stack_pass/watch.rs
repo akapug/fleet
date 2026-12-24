@@ -1,421 +1,6 @@
 
-use super::{fmt_g, LayerState, MeterReading, StackItem, RESIDENTS_RING_MAX};
-use fleetd_infra::fs::{read_regular, replace_atomic, ReplaceOptions};
-use fleetd_infra::json::{decode, encode, py_eq_int};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-
-
-pub const BREACH_PARTS: [&str; 2] = ["land", "release"];
-
-#[derive(Clone, Debug)]
-pub struct BreachSettings {
-    pub lead_seat: String,
-    pub meter_seat: String,
-    pub land_path_seat: String,
-    pub wake_min: f64,
-    pub repeat_min: f64,
-    pub escalate_after_repeats: usize,
-    pub escalation_chain: Vec<String>,
-    pub act_grace_min: f64,
-    pub task_grace_max_h: f64,
-    pub stop_guard_unanswered_min: f64,
-    pub higher: Option<String>,
-}
-
-impl Default for BreachSettings {
-    fn default() -> Self {
-        Self {
-            lead_seat: String::new(),
-            meter_seat: String::new(),
-            land_path_seat: String::new(),
-            wake_min: 10.0,
-            repeat_min: 30.0,
-            escalate_after_repeats: 2,
-            escalation_chain: Vec::new(),
-            act_grace_min: 20.0,
-            task_grace_max_h: 4.0,
-            stop_guard_unanswered_min: 15.0,
-            higher: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct BreachDelivery {
-    pub kind: String,
-    pub target: String,
-    pub key: String,
-    pub text: String,
-    #[serde(default)]
-    pub at: f64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct BreachEpisode {
-    pub id: String,
-    pub owner: String,
-    pub since: f64,
-    pub sent: Vec<BreachDelivery>,
-    #[serde(default)]
-    pub receipt_at: f64,
-    #[serde(default)]
-    pub grace_until: f64,
-    #[serde(default)]
-    pub task: Option<String>,
-    #[serde(default)]
-    pub pending: Option<BreachDelivery>,
-}
-
-fn norm_seat(s: &str) -> String {
-    s.trim().trim_start_matches('@').to_ascii_lowercase()
-}
-
-/// First choice for a land breach, before the ordinary stack lead (stack_breaches.py `_owner`).
-pub(super) fn land_owner(path: &str, meter: &str) -> Option<String> {
-    [path, meter].into_iter().map(norm_seat).find(|s| !s.is_empty())
-}
-
-pub struct BreachEpisodes {
-    pub settings: BreachSettings,
-    pub path: Option<PathBuf>,
-    pub rows: BTreeMap<String, BreachEpisode>,
-    pub clears: BTreeMap<String, BreachDelivery>,
-    clear_cursor: String,
-    pub view: BTreeMap<String, MeterReading>,
-    pub lead: String,
-    pub scores: BTreeMap<String, BTreeMap<String, f64>>,
-    pub error: Option<String>,
-    pub unread: bool,
-}
-
-impl BreachEpisodes {
-    pub fn open(settings: BreachSettings, path: Option<PathBuf>) -> Self {
-        let mut ep = Self {
-            settings,
-            path: path.clone(),
-            rows: BTreeMap::new(),
-            clears: BTreeMap::new(),
-            clear_cursor: String::new(),
-            view: BTreeMap::new(),
-            lead: String::new(),
-            scores: BTreeMap::new(),
-            error: None,
-            unread: false,
-        };
-        if let Some(p) = path {
-            match read_regular(&p) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    ep.unread = true;
-                    ep.error = Some(format!("breach state unreadable: {e}"));
-                }
-                Ok(b) => match decode::<Value>(&b) {
-                    Ok(doc) => {
-                        if py_eq_int(doc.get("v"), 1) {
-                            if let Ok(rows) = serde_json::from_value::<
-                                BTreeMap<String, BreachEpisode>,
-                            >(
-                                doc.get("episodes").cloned().unwrap_or(json!({}))
-                            ) {
-                                if let Ok(clears) = serde_json::from_value::<
-                                    BTreeMap<String, BreachDelivery>,
-                                >(
-                                    doc.get("clears").cloned().unwrap_or(json!({}))
-                                ) {
-                                    ep.rows = rows;
-                                    ep.clears = clears;
-                                    return ep;
-                                }
-                            }
-                        }
-                        ep.unread = true;
-                        ep.error = Some("breach state unreadable: invalid v1 document".into());
-                    }
-                    Err(e) => {
-                        ep.unread = true;
-                        ep.error = Some(format!("breach state unreadable: {e}"));
-                    }
-                },
-            }
-        }
-        ep
-    }
-
-    fn save(&mut self) -> bool {
-        if self.unread {
-            return false;
-        }
-        if let Some(p) = &self.path {
-            let doc = json!({"v": 1, "episodes": self.rows, "clears": self.clears});
-            match encode(&doc).map_err(|e| e.to_string()).and_then(|bytes| {
-                replace_atomic(p, &bytes, ReplaceOptions { mode: 0o600 })
-                    .map_err(|e| e.to_string())
-            }) {
-                Ok(()) => self.error = None,
-                Err(e) => {
-                    self.error = Some(format!("breach state not saved: {e}"));
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    fn owner_for(&self, part: &str, lead: &str) -> String {
-        let path = if part == "land" { self.settings.land_path_seat.as_str() } else { "" };
-        land_owner(path, &self.settings.meter_seat).unwrap_or_else(|| lead.to_owned())
-    }
-
-    fn targets(&self, owner: &str, lead: &str) -> Vec<String> {
-        let repeats = self.settings.escalate_after_repeats.max(1);
-        let mut out = vec![owner.to_string(); repeats.saturating_sub(1)];
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        for cand in std::iter::once(lead.to_string())
-            .chain(self.settings.escalation_chain.iter().map(|s| norm_seat(s)))
-        {
-            if !cand.is_empty() && cand != owner && seen.insert(cand.clone()) {
-                out.push(cand);
-            }
-        }
-        if let Some(h) = &self.settings.higher {
-            if !h.is_empty() {
-                out.push(h.clone());
-            }
-        }
-        if out.is_empty() {
-            out.push(owner.to_string());
-        }
-        out
-    }
-
-    fn recover(&mut self, part: &str, evidence: &str) -> bool {
-        let Some(row) = self.rows.remove(part) else {
-            return true;
-        };
-        let mut escalated: Vec<String> = Vec::new();
-        for x in row.sent.iter().chain(row.pending.iter()) {
-            if x.target != row.owner && !escalated.contains(&x.target) {
-                escalated.push(x.target.clone());
-            }
-        }
-        for (n, target) in escalated.into_iter().enumerate() {
-            let key = format!("{}/clear/{n}", row.id);
-            self.clears.insert(
-                key.clone(),
-                BreachDelivery {
-                    kind: "clear".into(),
-                    target,
-                    key,
-                    text: format!("{} cleared: {evidence}.", row.id),
-                    at: 0.0,
-                },
-            );
-        }
-        if let Some(p) = row.pending {
-            if p.kind == "clear" {
-                self.clears.insert(p.key.clone(), p);
-            }
-        }
-        self.save()
-    }
-
-    pub fn observe<S>(&mut self, readings: &BTreeMap<String, MeterReading>, now: f64, mut send: S)
-    where
-        S: FnMut(&BreachDelivery, f64) -> Option<String>,
-    {
-        let lead = {
-            let l = norm_seat(&self.settings.lead_seat);
-            if !l.is_empty() {
-                l
-            } else {
-                norm_seat(&self.settings.meter_seat)
-            }
-        };
-        self.view = readings.clone();
-        self.lead = lead.clone();
-        if self.unread {
-            return;
-        }
-        for part in BREACH_PARTS {
-            let reading = readings.get(part);
-            if self.rows.contains_key(part) && reading.is_some_and(|r| r.state == LayerState::Ok) {
-                let text = reading.map_or("", |r| r.text.as_str()).to_string();
-                let _ = self.recover(part, &text);
-            }
-            let Some(reading) = reading.filter(|r| r.state == LayerState::Broken) else {
-                continue;
-            };
-            if !self.rows.contains_key(part) {
-                let owner = self.owner_for(part, &lead);
-                if owner.is_empty() {
-                    continue;
-                }
-                let id = format!("stack/breach/{part}/{}", (now * 1000.0).round() as i64);
-                self.rows.insert(
-                    part.to_string(),
-                    BreachEpisode {
-                        id,
-                        owner,
-                        since: now,
-                        sent: Vec::new(),
-                        receipt_at: 0.0,
-                        grace_until: 0.0,
-                        task: None,
-                        pending: None,
-                    },
-                );
-                if !self.save() {
-                    continue;
-                }
-            }
-            let pending = {
-                let row = self.rows.get(part).expect("inserted");
-                if let Some(p) = &row.pending {
-                    Some(p.clone())
-                } else {
-                    let ready = match row.sent.last() {
-                        Some(last) => last.at + self.settings.repeat_min * 60.0,
-                        None => row.since + self.settings.wake_min * 60.0,
-                    };
-                    if now < ready.max(row.grace_until) {
-                        None
-                    } else {
-                        let targets = self.targets(&row.owner, &lead);
-                        if row.sent.len() >= targets.len() {
-                            None
-                        } else {
-                            let n = row.sent.len() + 1;
-                            let target = targets[n - 1].clone();
-                            let esc = if target != row.owner {
-                                format!(", escalated from {}", row.owner)
-                            } else {
-                                String::new()
-                            };
-                            let text = format!(
-                                "{part}: {}; unresolved for {}m (notice {n}{esc}). Route a named cure or report its blocker; add a clocked task with `--ref {}`.",
-                                reading.text,
-                                ((now - row.since) / 60.0).floor() as i64,
-                                row.id
-                            );
-                            Some(BreachDelivery {
-                                kind: "ask".into(),
-                                target,
-                                key: format!("{}/{n}", row.id),
-                                text,
-                                at: 0.0,
-                            })
-                        }
-                    }
-                }
-            };
-            let Some(mut p) = pending else {
-                continue;
-            };
-            if let Some(row) = self.rows.get_mut(part) {
-                row.pending = Some(p.clone());
-            }
-            if !self.save() {
-                continue;
-            }
-            if let Some(err) = send(&p, now) {
-                self.error = Some(format!("{part} alarm: {err}"));
-                continue;
-            }
-            p.at = now;
-            if let Some(row) = self.rows.get_mut(part) {
-                row.pending = None;
-                row.sent.push(p);
-            }
-            let _ = self.save();
-        }
-        let next_key = self
-            .clears
-            .keys()
-            .find(|k| k.as_str() > self.clear_cursor.as_str())
-            .or_else(|| self.clears.keys().next())
-            .cloned();
-        if let Some(key) = next_key {
-            self.clear_cursor = key.clone();
-            if let Some(p) = self.clears.get(&key).cloned() {
-                if let Some(err) = send(&p, now) {
-                    self.error = Some(format!("{key}: {err}"));
-                } else {
-                    self.clears.remove(&key);
-                    let _ = self.save();
-                }
-            }
-        }
-    }
-
-    pub fn answer(
-        &mut self,
-        seat: &str,
-        part: &str,
-        eid: &str,
-        receipt_at: f64,
-        now: f64,
-        task: Option<String>,
-    ) -> bool {
-        let seat = norm_seat(seat);
-        let Some(row) = self.rows.get_mut(part) else {
-            return false;
-        };
-        if row.owner != seat || row.sent.is_empty() || row.id != eid {
-            return false;
-        }
-        let floor_after = row.sent[0].at.max(row.receipt_at);
-        if !(floor_after < receipt_at && receipt_at <= now) {
-            return false;
-        }
-        row.receipt_at = receipt_at;
-        row.grace_until = receipt_at + self.settings.act_grace_min * 60.0;
-        row.task = task;
-        self.save()
-    }
-
-    pub fn stop_reason(&self, seat: &str, now: f64) -> Option<String> {
-        if self.unread {
-            return None;
-        }
-        let seat = norm_seat(seat);
-        let mut due = Vec::new();
-        let mut ids = Vec::new();
-        for (part, row) in &self.rows {
-            let Some(reading) = self.view.get(part) else {
-                continue;
-            };
-            if row.owner == seat && !row.sent.is_empty() && reading.state == LayerState::Broken {
-                let since = row.sent[0].at.max(row.receipt_at);
-                let limit = (since + self.settings.stop_guard_unanswered_min * 60.0)
-                    .max(row.grace_until);
-                if now >= limit {
-                    due.push(format!(
-                        "{} unanswered {}m: {}",
-                        row.id,
-                        ((now - since) / 60.0).floor() as i64,
-                        reading.text
-                    ));
-                    ids.push(row.id.clone());
-                }
-            }
-        }
-        if due.is_empty() {
-            return None;
-        }
-        let refs = ids
-            .iter()
-            .map(|id| format!("--ref {id}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        Some(format!(
-            "{}. Before a quiet ending, route a named cure: `fab task add \"<cure>\" --act \"<next step>\" --due <when> --owner <seat> {refs}` (published by you, with the id as a --ref, not in the title); a row that already carries the ref answers when you hand it to another owner. A blocker statement does not answer this guard.",
-            due.join("; ")
-        ))
-    }
-}
+use super::{fmt_g, LayerState, StackItem, RESIDENTS_RING_MAX};
+use std::collections::BTreeMap;
 
 
 const MB: f64 = 1024.0 * 1024.0;
@@ -499,6 +84,8 @@ pub struct CheckChildrenSample {
     pub unknown_io: u64,
     pub fallback_runs: u64,
     pub by_label: BTreeMap<String, u64>,
+    /// (rchar, wchar) of the commands this process itself ran to their end (`fleetd_infra::child::reaped_io`).
+    pub own: (u64, u64),
 }
 
 impl CheckChildrenSample {
@@ -1113,7 +700,7 @@ impl ResidentState {
                     String::new()
                 };
                 let fallback = if ch.window_fallback_runs > 0 {
-                    format!(", {} direct fallback (billed to resident)", ch.window_fallback_runs)
+                    format!(", {} direct fallback (billed to the front's children)", ch.window_fallback_runs)
                 } else {
                     String::new()
                 };
@@ -1140,6 +727,18 @@ impl ResidentState {
                     "check children io",
                     LayerState::Ok,
                     reading,
+                    "tracked separately from resident",
+                ));
+            }
+        }
+        if let (Some((from, first)), Some((to, last))) = (self.check_ring.first(), self.check_ring.last()) {
+            if to > from && last.own != (0, 0) {
+                let mbps = |a: u64, b: u64| b.saturating_sub(a) as f64 / (to - from) / MB;
+                out.push(StackItem::new(
+                    "front children io",
+                    LayerState::Ok,
+                    format!("{:.1} MB/s read, {:.1} MB/s write over {}m (git and the other commands the front ran to their end)",
+                        mbps(first.own.0, last.own.0), mbps(first.own.1, last.own.1), ((to - from) / 60.0) as i64),
                     "tracked separately from resident",
                 ));
             }
@@ -1247,27 +846,6 @@ impl ResidentState {
     }
 }
 
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TrustState {
-    Unchecked,
-    Staged,
-    Trusted,
-    Disagree,
-}
-
-impl TrustState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TrustState::Unchecked => "unchecked",
-            TrustState::Staged => "staged",
-            TrustState::Trusted => "trusted",
-            TrustState::Disagree => "disagree",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowUnit {
     Calls,
@@ -1292,301 +870,10 @@ pub fn window_words(w: Window) -> String {
     }
 }
 
-pub fn slug(name: &str) -> String {
-    let mut out = String::new();
-    let mut prev_sep = true;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_sep = false;
-        } else if !prev_sep {
-            out.push('_');
-            prev_sep = true;
-        }
-    }
-    out.trim_matches('_').to_string()
-}
-
-pub fn sensor_id(layer: &str, item: &str) -> String {
-    format!("{layer}.{}", slug(item))
-}
-
-pub fn near(a: f64, b: f64, pct: f64) -> bool {
-    (a - b).abs() <= a.abs().max(b.abs()) * pct / 100.0
-}
-
-pub fn two_agree(a: f64, b: f64, bar: f64, agree_pct: f64) -> bool {
-    (a >= bar) == (b >= bar) || near(a, b, agree_pct)
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SensorTrust {
-    pub version: String,
-    pub state: TrustState,
-    pub since: Option<f64>,
-    pub agree: u64,
-    pub disagree: u64,
-    pub onset: Option<f64>,
-    pub why: Option<String>,
-    pub streak: u64,
-    pub second: String,
-    pub last: Option<f64>,
-    pub measured_at: Option<f64>,
-    pub agreement: Option<bool>,
-}
-
-impl SensorTrust {
-    pub fn new(version: impl Into<String>) -> Self {
-        Self {
-            version: version.into(),
-            state: TrustState::Staged,
-            since: None,
-            agree: 0,
-            disagree: 0,
-            onset: None,
-            why: None,
-            streak: 0,
-            second: String::new(),
-            last: None,
-            measured_at: None,
-            agreement: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct SensorJudgeConfig {
-    pub stage_s: f64,
-    pub min_looks: u64,
-    pub disagree_looks: u64,
-    pub max_gap_s: f64,
-    pub one_window: bool,
-}
-
-pub fn judge_sensor(
-    t: &mut SensorTrust,
-    agree: Option<bool>,
-    said: &str,
-    now: f64,
-    cfg: &SensorJudgeConfig,
-) -> bool {
-    let before = (
-        t.version.clone(),
-        t.state,
-        t.since,
-        t.agree,
-        t.disagree,
-        t.onset,
-        t.why.clone(),
-        t.last,
-    );
-    let last = t.last;
-    t.second = said.to_string();
-    t.measured_at = agree.map(|_| now);
-    t.agreement = agree;
-    let gap_ok = last.is_some_and(|l| {
-        let d = now - l;
-        d >= 0.0 && d <= cfg.max_gap_s
-    });
-    if !gap_ok || agree != Some(true) {
-        t.since = None;
-        t.agree = 0;
-        if t.state != TrustState::Disagree {
-            t.state = TrustState::Staged;
-        }
-    }
-    t.last = if agree == Some(true) { Some(now) } else { None };
-    match agree {
-        None => {
-            t.streak = 0;
-        }
-        Some(true) => {
-            t.streak = 0;
-            if t.state == TrustState::Disagree {
-                t.state = TrustState::Staged;
-                t.since = Some(now);
-                t.agree = 0;
-                t.onset = None;
-            }
-            if t.since.is_none() {
-                t.since = Some(now);
-            }
-            if last != Some(now) {
-                t.agree += 1;
-            }
-            if t.state == TrustState::Staged
-                && t.since.is_some_and(|s| now - s >= cfg.stage_s)
-                && t.agree >= cfg.min_looks
-            {
-                t.state = TrustState::Trusted;
-            }
-        }
-        Some(false) if !cfg.one_window => {
-            t.streak = 0;
-        }
-        Some(false) => {
-            t.streak += 1;
-            if t.streak >= cfg.disagree_looks && t.state != TrustState::Disagree {
-                t.state = TrustState::Disagree;
-                t.onset = Some(now);
-                t.why = Some(said.to_string());
-                t.disagree += 1;
-            }
-        }
-    }
-    let after = (
-        t.version.clone(),
-        t.state,
-        t.since,
-        t.agree,
-        t.disagree,
-        t.onset,
-        t.why.clone(),
-        t.last,
-    );
-    before != after
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BoardReading {
-    pub layer: String,
-    pub item: String,
-    pub state: LayerState,
-    pub reading: String,
-    pub bar: String,
-    pub trust: TrustState,
-    pub second: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum BoardRead {
-    Ok(BoardReading),
-    Stale { age_s: f64, reading: BoardReading },
-    Unknown(String),
-}
-
-#[derive(Clone, Debug)]
-pub struct SensorBoard {
-    pub at: Option<f64>,
-    pub max_age_s: f64,
-    pub readings: BTreeMap<String, BoardReading>,
-    pub trust: BTreeMap<String, SensorTrust>,
-    pub distrusted: BTreeSet<String>,
-}
-
-impl SensorBoard {
-    pub fn new(max_age_s: f64) -> Self {
-        Self {
-            at: None,
-            max_age_s,
-            readings: BTreeMap::new(),
-            trust: BTreeMap::new(),
-            distrusted: BTreeSet::new(),
-        }
-    }
-
-    pub fn read(&self, sid: &str, now: f64) -> BoardRead {
-        let (Some(at), Some(row)) = (self.at, self.readings.get(sid)) else {
-            return BoardRead::Unknown("sensor missing from board".into());
-        };
-        let age = now - at;
-        if age < 0.0 || age > self.max_age_s {
-            return BoardRead::Stale {
-                age_s: age,
-                reading: row.clone(),
-            };
-        }
-        if !matches!(row.state, LayerState::Ok | LayerState::Amber | LayerState::Broken)
-            || row.trust != TrustState::Trusted
-        {
-            let why = if row.reading.is_empty() {
-                "sensor not trusted".into()
-            } else {
-                row.reading.clone()
-            };
-            return BoardRead::Unknown(why);
-        }
-        BoardRead::Ok(row.clone())
-    }
-
-    pub fn distrust(&self, layer: &str, items: &[StackItem]) -> Vec<StackItem> {
-        items
-            .iter()
-            .map(|item| {
-                let sid = sensor_id(layer, &item.item);
-                if self.distrusted.contains(&sid) && item.state != LayerState::Unmeasured {
-                    let reading = self
-                        .readings
-                        .get(&sid)
-                        .map(|r| r.reading.clone())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "UNKNOWN (sensor comparison is being published)".into());
-                    StackItem::new(
-                        item.item.clone(),
-                        LayerState::Unmeasured,
-                        reading,
-                        item.bar.clone(),
-                    )
-                } else {
-                    item.clone()
-                }
-            })
-            .collect()
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn check_resident_growth(
-    state: &ResidentState,
-    settings: &ResidentSettings,
-    agree_pct: f64,
-) -> (Option<bool>, String) {
-    let Some(detail) = &state.resident_growth else {
-        return (None, "UNKNOWN (no resident memory growth samples)".into());
-    };
-    let mut compared = Vec::new();
-    let mut diffs = Vec::new();
-    for (unit, g) in detail {
-        if g.span < settings.growth_min_s {
-            continue;
-        }
-        let (Some(rss), Some(smaps)) = (g.mb_h, g.smaps_mbh) else {
-            continue;
-        };
-        compared.push(format!("{unit}: status {rss:+.0} vs smaps {smaps:+.0} MB/h"));
-        if !two_agree(rss, smaps, settings.growth_mb_h, agree_pct) {
-            diffs.push(format!("{unit}: status {rss:+.0} vs smaps {smaps:+.0} MB/h"));
-        }
-    }
-    if compared.is_empty() {
-        return (
-            None,
-            format!(
-                "UNKNOWN (no comparable status/smaps floor slope of {}s for any resident)",
-                settings.growth_min_s as i64
-            ),
-        );
-    }
-    if diffs.is_empty() {
-        (
-            Some(true),
-            format!(
-                "status vs smaps_rollup agree on {} resident(s) ({})",
-                compared.len(),
-                compared.join("; ")
-            ),
-        )
-    } else {
-        (
-            Some(false),
-            format!("status vs smaps_rollup disagree ({})", diffs.join("; ")),
-        )
-    }
-}
-
 #[cfg(test)]
 mod resident_growth_tests {
     use super::*;
+    use crate::sensors::check_resident_growth;
     use crate::stack_pass::layer_state;
     use crate::stack_pass::look::{self, LookSettings};
 
@@ -1816,31 +1103,6 @@ mod resident_growth_tests {
         assert_eq!(layer_state(std::slice::from_ref(&item)), LayerState::Ok);
         let (agree, said) = check_resident_growth(&st, &settings, 25.0);
         assert_eq!(agree, Some(true), "{said}");
-        let mut board = SensorBoard::new(120.0);
-        let sid = sensor_id("hub", &item.item);
-        board.at = Some(T0 + 40.0 * STEP);
-        board.readings.insert(
-            sid.clone(),
-            BoardReading {
-                layer: "hub".into(),
-                item: item.item.clone(),
-                state: item.state,
-                reading: item.reading.clone(),
-                bar: item.bar.clone(),
-                trust: TrustState::Trusted,
-                second: Some(said),
-            },
-        );
-        match board.read(&sid, T0 + 40.0 * STEP + 5.0) {
-            BoardRead::Ok(r) => assert_eq!(r.state, LayerState::Ok),
-            other => panic!("expected BoardRead::Ok, got {other:?}"),
-        }
-        // An AMBER reading is a read, not Unknown: a trusted sensor over its soft bar still answers.
-        board.readings.get_mut(&sid).unwrap().state = LayerState::Amber;
-        match board.read(&sid, T0 + 40.0 * STEP + 5.0) {
-            BoardRead::Ok(r) => assert_eq!(r.state, LayerState::Amber),
-            other => panic!("expected BoardRead::Ok for an amber reading, got {other:?}"),
-        }
     }
 
     #[test]
@@ -2062,57 +1324,6 @@ mod resident_growth_tests {
     }
 
     #[test]
-    fn breach_episodes_open_refuses_symlink_dangling_symlink_and_directory() {
-        use std::os::unix::fs::symlink;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let tmp = std::env::temp_dir().join(format!(
-            "fleetd-bones-watch-breach-{}-{nanos}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        // Live symlink to valid v1 JSON must be refused (unread = true).
-        let target = tmp.join("outside.json");
-        std::fs::write(&target, r#"{"v": 1, "episodes": {}, "clears": {}}"#).unwrap();
-        let link = tmp.join("breaches-live.json");
-        symlink(&target, &link).unwrap();
-        let ep_live = BreachEpisodes::open(BreachSettings::default(), Some(link));
-        assert!(ep_live.unread, "live symlink must mark breach state unread");
-        assert!(ep_live.error.is_some(), "live symlink must record error");
-
-        // Dangling symlink must be refused (unread = true), never silently treated as absent.
-        let dangling = tmp.join("breaches-dangling.json");
-        symlink(tmp.join("does-not-exist.json"), &dangling).unwrap();
-        let ep_dangling = BreachEpisodes::open(BreachSettings::default(), Some(dangling));
-        assert!(
-            ep_dangling.unread,
-            "dangling symlink must mark breach state unread"
-        );
-        assert!(
-            ep_dangling.error.is_some(),
-            "dangling symlink must record error"
-        );
-
-        // Directory at state path must be refused (unread = true).
-        let dir_path = tmp.join("breaches-dir.json");
-        std::fs::create_dir(&dir_path).unwrap();
-        let ep_dir = BreachEpisodes::open(BreachSettings::default(), Some(dir_path));
-        assert!(ep_dir.unread, "directory path must mark breach state unread");
-        assert!(ep_dir.error.is_some(), "directory path must record error");
-
-        // Genuinely absent path stays clean (unread = false, error = None).
-        let absent = tmp.join("breaches-absent.json");
-        let ep_absent = BreachEpisodes::open(BreachSettings::default(), Some(absent));
-        assert!(!ep_absent.unread, "absent path must stay clean");
-        assert!(ep_absent.error.is_none(), "absent path must have no error");
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
     fn check_children_io_surfaces_on_own_line_without_altering_resident_rate() {
         let settings = ResidentSettings {
             read_window_s: 600.0,
@@ -2170,6 +1381,7 @@ mod resident_growth_tests {
                     ("editcheck".to_string(), 3),
                     ("tick-release-export-check".to_string(), 2),
                 ]),
+                own: (0, 0),
             },
             &settings,
         );
@@ -2229,7 +1441,7 @@ mod resident_growth_tests {
             .expect("fallback-only runs must surface check children io");
         assert_eq!(
             fallback_only.reading,
-            "0.0 MB/s read, 0.0 MB/s write over 10m (0 runs, 3 direct fallback (billed to resident))"
+            "0.0 MB/s read, 0.0 MB/s write over 10m (0 runs, 3 direct fallback (billed to the front's children))"
         );
 
         // Case 2: mixed isolated + fallback runs report both cleanly without inflating isolated MB/s.
@@ -2255,7 +1467,7 @@ mod resident_growth_tests {
             .expect("mixed runs surface check children io");
         assert_eq!(
             mixed.reading,
-            "1.0 MB/s read, 0.2 MB/s write over 10m (2 runs: editcheck x2, 4 direct fallback (billed to resident))"
+            "1.0 MB/s read, 0.2 MB/s write over 10m (2 runs: editcheck x2, 4 direct fallback (billed to the front's children))"
         );
     }
 }

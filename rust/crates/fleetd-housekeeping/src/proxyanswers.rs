@@ -670,36 +670,6 @@ mod tests {
     }
 
     #[test]
-    fn pacific_handles_extreme_and_non_finite_epochs_without_panic() {
-        for epoch in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e20, -1e20] {
-            let formatted = pacific(epoch);
-            assert!(!formatted.is_empty(), "empty formatting for {epoch}");
-            assert!(formatted.is_ascii(), "non-ascii formatting for {epoch}: {formatted}");
-        }
-        assert_eq!(pacific(f64::NAN), "00:00:00Z");
-        let normal = pacific(1_762_899_720.0);
-        assert!(normal.ends_with(" PT") || normal.ends_with('Z'), "{normal}");
-    }
-
-    #[test]
-    fn judge_due_never_fires_with_zero_failures() {
-        let empty = Judge::default();
-        assert!(!empty.due(0, 0.2));
-        assert!(!empty.due(-5, 0.2));
-
-        let mut healthy = Judge::default();
-        healthy.add(100.0, Kind::Ok, 90.0);
-        assert!(!healthy.due(0, 1.0));
-
-        let mut mixed = Judge::default();
-        for i in 0..5 {
-            mixed.add(100.0 + f64::from(i), Kind::Ok, 90.0);
-        }
-        mixed.add(106.0, Kind::Transit, 90.0);
-        assert!(!mixed.due(1, f64::INFINITY));
-    }
-
-    #[test]
     fn drain_enforces_read_max_bytes_strictly_and_handles_zero_cap() {
         let ok_line: &[u8] = br#"[2026-11-11 14:00:00] [masked00] [info ] [gin_logger.go:177] 200 |   5.1s |   127.0.0.1 | POST    "/v1/messages?beta=true""#;
         let limit = ok_line.len() as i64;

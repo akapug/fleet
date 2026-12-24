@@ -95,6 +95,9 @@ pub struct LandProposalRequest {
     pub receipt: LandReceipt,
     pub now: UtcTimestamp,
     pub attempt: String,
+    /// The attempt names one caller's one land (a submit's idempotency key): once landed it is answered from its receipt,
+    /// wherever the trunk went since. Other attempts are names a caller may use again.
+    pub attempt_lands_once: bool,
     /// Optional bare source repo (from `SourceStore`) to fetch `tip_ref` from if not yet in `repo_path`.
     pub source_bare_path: Option<PathBuf>,
 }
@@ -638,24 +641,25 @@ impl GateLandCoordinator {
         };
 
         // 3. Idempotent retry reconciliation: if the destination ref ALREADY moved to this
-        //    transition's candidate_tree, reconcile queue + receipt store and return the SAME
-        //    terminalized attempt/receipt without failing StaleBase or double-recording.
+        //    transition's candidate_tree, or past its tip, or this very attempt landed it once, reconcile queue +
+        //    receipt store and return the SAME terminalized attempt/receipt without failing StaleBase, landing a
+        //    second time or double-recording.
         if let Ok(tip_oid) = resolve_commit_oid(&repo_path, &req.tip_ref) {
             if let (Ok(tip_tree_oid), Ok(dest_tree_oid)) = (
                 resolve_tree_oid(&repo_path, &tip_oid),
                 resolve_tree_oid(&repo_path, &dest_base_hex),
             ) {
-                if dest_tree_oid == tip_tree_oid {
-                    if let Some(outcome) = self.reconcile_landed_retry(
-                        &req.trunk,
-                        &target_ref,
-                        expected_base_oid.as_deref(),
-                        &dest_base_hex,
-                        &tip_tree_oid,
-                        declaration_version,
-                    )? {
-                        return Ok(outcome);
-                    }
+                let same_tree = dest_tree_oid == tip_tree_oid;
+                let has_tip = same_tree || is_ancestor(&repo_path, &tip_oid, &dest_base_hex)?;
+                let landed = |k: &TransitionKey, r: &PersistedTransitionReceipt| {
+                    let this_land = req.attempt_lands_once && r.attempt == req.attempt && r.phase == TransitionPhase::Landed;
+                    let in_trunk = (same_tree || (has_tip && r.tip_oid == tip_oid))
+                        && expected_base_oid.as_ref().is_none_or(|exp| k.observed_base == *exp);
+                    k.trunk == req.trunk && k.destination_ref == target_ref && k.candidate_tree == tip_tree_oid
+                        && k.declaration_version == declaration_version && (in_trunk || (this_land && r.tip_oid == tip_oid))
+                };
+                if let Some(outcome) = self.reconcile_landed_retry(&req.trunk, landed)? {
+                    return Ok(outcome);
                 }
             }
         }
@@ -854,27 +858,10 @@ impl GateLandCoordinator {
     fn reconcile_landed_retry(
         &self,
         trunk: &str,
-        target_ref: &str,
-        expected_base_oid: Option<&str>,
-        dest_oid: &str,
-        candidate_tree: &str,
-        declaration_version: u64,
+        landed: impl Fn(&TransitionKey, &PersistedTransitionReceipt) -> bool,
     ) -> Result<Option<LandProposalOutcome>, CoordinatorError> {
         let mut guard = self.lock_state()?;
-        let matched_key = guard
-            .receipts
-            .iter()
-            .find(|(k, r)| {
-                k.trunk == trunk
-                    && k.destination_ref == target_ref
-                    && k.candidate_tree == candidate_tree
-                    && k.declaration_version == declaration_version
-                    && match expected_base_oid {
-                        Some(exp) => k.observed_base == exp,
-                        None => r.tip_oid == dest_oid || k.candidate_tree == candidate_tree,
-                    }
-            })
-            .map(|(k, _)| k.clone());
+        let matched_key = guard.receipts.iter().find(|(k, r)| landed(k, r)).map(|(k, _)| k.clone());
         let Some(key) = matched_key else {
             return Ok(None);
         };
@@ -1183,6 +1170,7 @@ impl GateLandCoordinator {
                 },
                 now: req.now,
                 attempt: req.attempt,
+                attempt_lands_once: false,
                 source_bare_path: None,
             },
         )?;
@@ -1299,6 +1287,16 @@ fn resolve_tree_oid(repo_path: &Path, spec: &str) -> Result<String, CoordinatorE
         )));
     }
     Ok(hex)
+}
+
+/// Whether `oid` is `of` or one of its ancestors.
+fn is_ancestor(repo_path: &Path, oid: &str, of: &str) -> Result<bool, CoordinatorError> {
+    let out = git_cmd(repo_path, &["merge-base", "--is-ancestor", oid, of])?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(CoordinatorError::RefUpdateFailed(format!("git merge-base {oid} {of}: {}", String::from_utf8_lossy(&out.stderr).trim()))),
+    }
 }
 
 fn ensure_commit_present(

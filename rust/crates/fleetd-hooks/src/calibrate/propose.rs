@@ -108,18 +108,10 @@ impl StoreSnap {
     }
 }
 
-fn local_door_rules(global: &Path) -> Vec<String> {
-    let bytes = match read_regular(&global.join("local-names.json")) { Ok(b) => b, Err(_) => return Vec::new() };
-    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else { return Vec::new(); };
-    doc.get("door-rules").and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
-        .unwrap_or_default()
-}
-
 pub(crate) fn door_rules(cfg: &Cfg) -> (Vec<String>, HashSet<String>) {
     let listed = cfg.words("door.rules", &[]);
     let mut keep: HashSet<String> = listed.iter().cloned().collect();
-    keep.extend(local_door_rules(&cfg.global));
+    keep.extend(fleetd_store::door_rules::local_rules(&cfg.global));
     (listed, keep)
 }
 

@@ -379,11 +379,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                     cfg.job_wait_default_timeout_ms = n;
                 }
             }
-            "job_wait_poll_ms" => {
-                if let Some(n) = value_u64(v).filter(|n| *n > 0) {
-                    cfg.job_wait_poll_ms = n;
-                }
-            }
             "service.stop_drain_s" => {
                 let secs = v.as_u64().filter(|s| Instant::now().checked_add(Duration::from_secs(*s)).is_some())
                     .ok_or_else(|| format!("policy.{k} must be a representable whole number of seconds >= 0"))?;
@@ -688,6 +683,10 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "placement.memory_family_prior" => {
                 cfg.book_policy.memory_family_prior = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?;
             }
+            crate::compiler_use::NET_PERCENTILE | crate::compiler_use::NET_MARGIN | crate::compiler_use::NET_FAMILY_RUNS | crate::compiler_use::NET_REPO_RUNS => {
+                crate::compiler_use::parse_net_rule(k, v)?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
             crate::compiler_use::MEMORY_OWN_RUNS => {
                 cfg.book_policy.memory_own_sampled_runs = crate::compiler_use::parse_memory_own(k, v)? as usize;
             }
@@ -759,7 +758,7 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "dispatch.launch_workers" => if let Some(n) = value_usize(v).filter(|n| *n > 0) { cfg.dispatch_caps.launch_workers = n; }
             "dispatch.class_first" | "dispatch_class_first" => if let Some(arr) = v.as_array() {
                 let mut classes = Vec::with_capacity(arr.len());
-                if arr.iter().all(|item| item.as_str().is_some_and(|s| matches!(s, "push-proof" | "gate-authority" | "keeper") && !classes.iter().any(|c: &String| c == s) && { classes.push(s.to_owned()); true })) {
+                if arr.iter().all(|item| item.as_str().is_some_and(|s| matches!(s, "release-build" | "push-proof" | "gate-authority" | "keeper") && !classes.iter().any(|c: &String| c == s) && { classes.push(s.to_owned()); true })) {
                     cfg.dispatch_class_first = classes;
                 }
             }
@@ -778,6 +777,7 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "placement.admit_by_measured_idle" | "placement.measured_idle_hosts" | "placement.busy_from_proc_stat"
             | "placement.stretch_exact_asks" | "placement.overcommit_kinds" | "placement.grant_lent_load" | "placement.grant_within_load"
             | "placement.learned_claim_max_factor" => {}
+            "placement.charge_model" | "placement.charge_shadow_examples" => {}
             // Retired (crate::reserves): the gate floor, the p0 hold and its
             // preempt. Reserves lend and land work takes the land reserve first; none of these lands in `extra`.
             k if crate::reserves::retired(k) => {}
@@ -785,11 +785,18 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             // patience replaced job.idle_claim_window_s, job.grow_past_placed, placement.exact_p0_yield_after_s and
             // node.pinned_drain_patience_s; none lands in `extra`.
             k if crate::grant_release::retired(k) => {}
+            // Retired (job_feed::retired): a wait is woken by its job's change, so there is no poll to pace.
+            k if crate::job_feed::retired(k) => {}
             "node.pinned_drain_max_hold_s" if !v.is_u64() => return Err(format!("policy.{k} must be a nonnegative whole number (0: unlimited)")),
             // crate::reserves: every reserve's lend share and yield, the kill switch and the one land floor, judged here and
             // read live from `extra` or a `config.set`.
             k if crate::reserves::validate(k, v).is_some() => {
                 crate::reserves::validate(k, v).unwrap_or(Ok(()))?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
+            // crate::job_kinds: what each kind of work needs from a node, read live from `extra` or a `config.set`.
+            k if crate::job_kinds::validate(k, v).is_some() => {
+                crate::job_kinds::validate(k, v).unwrap_or(Ok(()))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
             // crate::light_node: fit-tier and node-class history settings, read live from `extra` or a `config.set`.
@@ -851,6 +858,14 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 let n = v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of seconds"))?;
                 cfg.extra.insert(crate::engine::SPILL_WARM_WAIT_S.to_owned(), Value::from(n));
             }
+            crate::engine::IDLE_FLOOR_PCTS => {
+                crate::engine::parse_idle_floors(v)?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
+            crate::engine::DISK_OVERFLOW_KEEPS => {
+                crate::engine::parse_overflow_keeps(v)?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
             "placement.disk_overflow" | "disk_overflow" => {
                 // The node's overflow work volume (its rendered disk policy's work role) may take a job the hot tier
                 // refuses, its room made there; off (engine DEFAULT_DISK_OVERFLOW), admission judges the hot tier alone.
@@ -882,8 +897,14 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "job.restart_requeue" => { cfg.restart_requeue = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; }
             "job.cpu_burst" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "job.weight_by_claim" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            // JobEngine::unplaceable_cores (and JobEngine::job_tmpfs_mb) read them live (snap.settings, else cfg.extra).
-            crate::engine::REFUSE_UNPLACEABLE | crate::engine::REQUIRE_REPO_TOOLCHAIN | crate::engine::REQUIRE_TEST_NEEDS | crate::engine::TMPDIR_IN_SCRATCH => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            // JobEngine::job_tmp_on reads them live (snap.settings, else cfg.extra).
+            crate::job_tmp::MAX_GB | crate::job_tmp::NODE_PCT | crate::job_tmp::FULL_HOLD_S => { crate::job_tmp::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::start_use::LEARNED | crate::start_use::PCT | crate::start_use::RUNS | crate::start_use::KEPT | crate::start_use::QUIET_PCT => { crate::start_use::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            // JobEngine::unplaceable_cores reads them live (snap.settings, else cfg.extra).
+            crate::engine::UNASKED_MAX_CORES => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number >= 1"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::engine::REFUSE_UNPLACEABLE | crate::engine::REQUIRE_REPO_TOOLCHAIN | crate::engine::REQUIRE_TEST_NEEDS => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::incremental::SETTING => { crate::incremental::validate(v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::engine::RUSTC_RAM_TEMPS => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of GiB (0: off)"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "job.io_weight_held" | "job.io_weight_elastic" => {
                 v.as_u64().filter(|n| (1..=10_000).contains(n)).ok_or_else(|| format!("policy.{k} must be a whole number 1 to 10000"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
@@ -893,6 +914,7 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
+            "job.target_slots_max" if v.is_array() => { parse_reserve_words::<u32>(k, v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "job.target_slots_max" | "job.target_slot_poll_ms" => {
                 v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number >= 1"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
@@ -917,7 +939,13 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                     .ok_or_else(|| format!("policy.{k} must be a plain path (A-Z a-z 0-9 . _ / + : @ -, no '..')"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
-            "node.gc_docker" | "node.gc_docker_reclaim" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::node_gc::GC_OUT_FETCHED_H | crate::node_gc::GC_OUT_CAP_GB => {
+                v.as_u64().filter(|n| *n <= crate::node_gc::GC_OUT_MAX)
+                    .ok_or_else(|| format!("policy.{k} must be a whole number from 0 to {}", crate::node_gc::GC_OUT_MAX))?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
+            crate::node_gc::GC_CAP_FROM_SLOTS | crate::node_gc::GC_OPEN_HOMES | "node.gc_docker" | "node.gc_docker_reclaim" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::node_gc::GC_CACHE_HOLD => { crate::node_gc::parse_cache_hold(v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "node.gc_docker_reclaim_image" => {
                 v.as_str().filter(|s| crate::node_gc::reclaim_image_ok(s))
                     .ok_or_else(|| format!("policy.{k} must be an image pinned by digest, NAME@sha256:<64 hex> (a bare tag is refused)"))?;
@@ -926,10 +954,12 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "node.gc_timeout_s" => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // node_runner reads these from cfg.extra (DEFAULT_LIFELINE_ADOPT_GRACE_S, DEFAULT_LOG_STREAM_POLL_MS).
             "node.lifeline_adopt_grace_s" => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            // node_runner reads it from cfg.extra (DEFAULT_CACHE_CREDIT_PRESSURE_MAX_PCT).
+            crate::node_runner::CACHE_CREDIT_PRESSURE => { crate::node_runner::cache_credit_pressure(Some(v)).ok_or_else(|| format!("policy.{k} must be a percent from 0 to 100 (0: active page cache is never room)"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // node_runner reads these from cfg.extra (DEFAULT_ADOPT_PROBE_RETRIES, DEFAULT_ADOPT_SSH_PER_NODE, DEFAULT_SHIP_TRIES,
             // DEFAULT_SHIP_LINK_TRIES, DEFAULT_SHIP_LINK_WAIT_MS).
             "node.adopt_probe_retries" => { v.as_u64().filter(|n| *n <= 10).ok_or_else(|| format!("policy.{k} must be a whole number from 0 to 10"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            crate::node_runner::SHIPS_AT_ONCE | "node.ship_link_wait_ms" => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::node_runner::SHIPS_AT_ONCE | crate::node_runner::DOCKER_LEAST_CPUS | "node.ship_link_wait_ms" => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "node.adopt_ssh_per_node" | "node.ship_tries" | "node.ship_link_tries" => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a positive integer"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // engine reads it from cfg.extra (DEFAULT_ATTEMPT_HISTORY_MAX); 0 keeps none.
             // node_runner reads it from cfg.extra (DEFAULT_MAX_ARGV_BYTES): the most bytes a remote job's command may hold.
@@ -939,6 +969,11 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0 (0: no bound)"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
+            // retention.rs reads them from cfg.extra.
+            _ if crate::retention::KEYS.contains(&k) => {
+                crate::retention::validate(k, v)?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
             "job.attempt_history_max" => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // node_runner DOOR_SH reads it from cfg.extra (DEFAULT_RESIZE_MIN_INTERVAL_S): seconds, fractions allowed.
             "job.resize_min_interval_s" => {
@@ -946,28 +981,21 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
             "node.log_stream_poll_ms" => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number >= 1"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            crate::engine::MEASURED_CLAIM | crate::engine::CLAIM_SETTLE | crate::engine::CLAIM_GROWTH | crate::engine::WRAPPED_FAMILY | crate::engine::CREDITS_WRITTEN => {
+            // GatewayConfig::from_fab_config reads them from cfg.extra when the door starts.
+            crate::door_bridge::MAX_STARTUPS | crate::door_bridge::LOG_LEVEL => { crate::door_bridge::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::engine::MEASURED_CLAIM | crate::engine::CLAIM_SETTLE | crate::engine::CLAIM_GROWTH | crate::engine::CREDITS_WRITTEN | crate::engine::CREDITS_LEASES => {
                 crate::engine::validate_claim_setting(k, v)?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
             crate::engine::SCRATCH_UNSEEN_FLOOR | crate::engine::SCRATCH_ASK_STANDS | crate::engine::MEMORY_ASK_STANDS | crate::engine::SLOT_IDLE_PROBE => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::engine::SCRATCH_SEED_FILE => { v.as_str().ok_or_else(|| format!("policy.{k} must be a path (\"\" seeds nothing)"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "placement.leased_slot_net_of_existing" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            // engine/admission_terms.rs reads both live, from the settings over cfg.extra.
-            crate::admission::CHARGE_MODEL => {
-                v.as_str().filter(|s| matches!(*s, "live" | "shadow")).ok_or_else(|| format!("policy.{k} must be live or shadow"))?;
-                cfg.extra.insert(k.to_owned(), v.clone());
-            }
-            crate::admission::SHADOW_EXAMPLES_PER_CLASS => {
-                crate::admission::shadow_example_limit(v)?;
-                cfg.extra.insert(k.to_owned(), v.clone());
-            }
             "placement.leased_slot_fresh_s" => {
                 v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number >= 1"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
             // node_runner SLOT_SWEEP_SH: keep per crate 0 and generations under 2 each turn the release sweep off.
-            "job.target_slot_wait_max_s" | "job.target_slot_cap_measure_s" | "job.target_slot_closest_s" | "job.target_slot_closest_min_pct" | "node.warm_slot_keep_per_crate" | "node.gc_keep_generations" => {
+            "job.target_slot_wait_max_s" | "job.target_slot_cap_measure_s" | "job.target_slot_closest_s" | "job.target_slot_closest_min_pct" | "job.target_slot_settle_s" | "node.warm_slot_keep_per_crate" | "node.gc_keep_generations" => {
                 v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
@@ -976,7 +1004,16 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                     .ok_or_else(|| format!("policy.{k} must be an exit code in 1..=254"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
+            // engine/round_share.rs reads these live, from the settings over cfg.extra.
+            crate::engine::round_share::LOCK_HOLD_MAX | crate::engine::round_share::LOCK_REST_PCT | crate::engine::round_share::LOCK_WAIT_ALARM => {
+                crate::engine::round_share::validate(k, v).unwrap_or(Ok(()))?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
             "dispatch.blocked_wait_rank" => { cfg.dispatch_blocked_wait_rank = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; }
+            crate::engine::overtaken::OVERTAKEN_AFTER => {
+                crate::engine::overtaken::validate(k, v).unwrap_or(Ok(()))?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
             "dispatch.unplaced_reason_chars" => { cfg.unplaced_reason_chars = value_usize(v).filter(|n| *n >= 80).ok_or_else(|| format!("policy.{k} must be an integer >= 80"))?; }
             "placement.disk_written_fresh_s" => { cfg.disk_written_fresh_s = value_u64(v).filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be an integer >= 1"))?; }
             "placement.disk_refusal_claims_max" => { cfg.disk_refusal_claims_max = value_usize(v).ok_or_else(|| format!("policy.{k} must be a non-negative integer"))?; }
@@ -1021,6 +1058,14 @@ fn apply_policy_map_checked(cfg: &mut FabConfig, map: &Map<String, Value>) -> Re
         apply_policy_entry(&mut staged, k, v)?;
     }
     *cfg = staged;
+    Ok(())
+}
+
+/// One value of the fab settings file laid over the policy file's (crate::site_settings::at_start).
+pub(crate) fn apply_site_setting(cfg: &mut FabConfig, k: &str, v: Value) -> Result<(), String> {
+    let one = Map::from_iter([(k.to_owned(), v)]);
+    apply_policy_map_checked(cfg, &one)?;
+    record_taken(cfg, one.iter());
     Ok(())
 }
 
@@ -1206,20 +1251,6 @@ fn cmd_init(
     }))
 }
 
-fn toml_value_to_json(v: &toml::Value) -> Value {
-    match v {
-        toml::Value::String(s) => Value::String(s.clone()),
-        toml::Value::Integer(i) => json!(i),
-        toml::Value::Float(f) => json!(f),
-        toml::Value::Boolean(b) => Value::Bool(*b),
-        toml::Value::Datetime(dt) => Value::String(dt.to_string()),
-        toml::Value::Array(a) => Value::Array(a.iter().map(toml_value_to_json).collect()),
-        toml::Value::Table(t) => Value::Object(
-            t.iter().map(|(k, val)| (k.clone(), toml_value_to_json(val))).collect(),
-        ),
-    }
-}
-
 fn extract_ssh_config_from_executors(cfg: &FabConfig) -> Option<PathBuf> {
     let execs = cfg.extra.get("executors")?.as_object()?;
     for ex in execs.values() {
@@ -1256,14 +1287,25 @@ struct InventoryNodeSpec {
     reserve: crate::store::NodeReserve,
     hot_dir: Option<String>,
     capabilities: Option<Value>,
+    login: Option<crate::node_contact::StatedLogin>,
 }
+
+/// Which nodes fabd may dial from here on: the rows just read. Files that name no box at all say nothing of any.
+fn learn_contact(cfg: &FabConfig, (specs, read): &Inventory) {
+    cfg.node_contact.learn(read.values().any(|names_any| *names_any)
+        .then(|| specs.iter().map(|s| (s.host.clone(), s.login.clone())).collect()));
+}
+
+/// The boxes the inventory files name for work, and for each executor whose file was read, whether that file names any box
+/// at all (one decommissioned or left out is named too).
+type Inventory = (Vec<InventoryNodeSpec>, BTreeMap<String, bool>);
 
 fn load_inventory_nodes(
     root: &Path,
     cfg: &FabConfig,
     nodes_file_override: Option<&Path>,
     refused_reserve: impl Fn(&str, &str),
-) -> Result<Vec<InventoryNodeSpec>, String> {
+) -> Result<Inventory, String> {
     let mut sources: Vec<(String, PathBuf, Option<String>, BTreeSet<String>)> = Vec::new();
     if let Some(execs) = cfg.extra.get("executors").and_then(Value::as_object) {
         for (exec_id, ex) in execs {
@@ -1302,6 +1344,7 @@ fn load_inventory_nodes(
         }
     }
 
+    let mut read: BTreeMap<String, bool> = BTreeMap::new();
     let mut by_host: BTreeMap<String, InventoryNodeSpec> = BTreeMap::new();
     for (exec_id, nodes_path, node_root, excluded) in sources {
         let raw = fleetd_infra::fs::read_regular(&nodes_path)
@@ -1310,10 +1353,12 @@ fn load_inventory_nodes(
             .map_err(|e| format!("fabd: decode node inventory {}: {e}", nodes_path.display()))?;
         let doc: toml::Table = toml::from_str(&text)
             .map_err(|e| format!("fabd: parse node inventory {}: {e}", nodes_path.display()))?;
+        let names_any = read.entry(exec_id.clone()).or_default();
         let Some(rows) = doc.get("node").and_then(toml::Value::as_array) else {
             continue;
         };
         for row in rows.iter().filter_map(toml::Value::as_table) {
+            *names_any |= row.get("host").and_then(toml::Value::as_str).is_some_and(|s| !s.is_empty());
             if row.get("status").and_then(toml::Value::as_str) == Some("decommissioned") {
                 continue;
             }
@@ -1363,7 +1408,7 @@ fn load_inventory_nodes(
                 .and_then(toml::Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let capabilities = caps.map(|c| toml_value_to_json(&toml::Value::Table(c.clone())));
+            let capabilities = caps.map(|c| crate::fabd_node::toml_to_json(&toml::Value::Table(c.clone())));
             by_host.entry(host.to_owned()).or_insert(InventoryNodeSpec {
                 host: host.to_owned(),
                 executor: exec_id.clone(),
@@ -1376,10 +1421,12 @@ fn load_inventory_nodes(
                 reserve,
                 hot_dir,
                 capabilities,
+                login: row.get("login").and_then(toml::Value::as_table)
+                    .map(|l| crate::node_contact::StatedLogin { user: l.get("user").and_then(toml::Value::as_str).map(str::to_owned) }),
             });
         }
     }
-    Ok(by_host.into_values().collect())
+    Ok((by_host.into_values().collect(), read))
 }
 
 /// Registers the inventory's new nodes and refreshes the known ones. Answers why each new node was refused enrolment; one
@@ -1390,16 +1437,13 @@ pub fn ensure_inventory_nodes(
     nodes_file_override: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     // Only publish the rejected host and field, never inventory contents or paths.
-    let specs = load_inventory_nodes(root, svc.config(), nodes_file_override, |host, why| {
+    let inventory = load_inventory_nodes(root, svc.config(), nodes_file_override, |host, why| {
         if let Ok(mut error) = svc.inventory_error.lock() {
             *error = Some((host.to_owned(), why.to_owned()));
         }
     })?;
+    let (specs, read) = &inventory;
     if let Ok(mut error) = svc.inventory_error.lock() { *error = None; }
-    let mut refused = Vec::new();
-    if specs.is_empty() {
-        return Ok(refused);
-    }
     let existing: BTreeSet<String> = svc
         .store()
         .lock()
@@ -1409,20 +1453,45 @@ pub fn ensure_inventory_nodes(
         .keys()
         .cloned()
         .collect();
-    let admin = domain_admin_name(svc)?;
     {
         let store = svc.store();
         let mut guard = store.lock().map_err(|_| "fabd: store lock poisoned".to_owned())?;
+        // Cores come from the inventory alone, so a box with any was in the last good list. A file that names no box is a write
+        // cut short, not every box taken out at once: that list stands, as when the file does not read.
+        for (executor, _) in read.iter().filter(|(_, names_any)| !**names_any) {
+            let held = guard.snapshot().nodes.values().filter(|n| n.total_cores > 0 && n.executor.as_ref() == Some(executor)).count();
+            if held > 0 {
+                return Err(format!("fabd: the node inventory of {executor} names no box, and {held} are in use from its last good list"));
+            }
+        }
         let mut changed = false;
         for spec in specs.iter().filter(|s| existing.contains(&s.host)) {
             if let Some(node) = guard.snapshot_mut().nodes.get_mut(&spec.host) {
                 changed |= refresh_from_inventory(node, spec);
             }
         }
+        // A box the inventory no longer names (gone, renamed, decommissioned, excluded) keeps its record but not the cores the
+        // inventory gave it: it takes no new work from this reload on, as a restart reads it. Named again, it has them again.
+        let named: BTreeSet<&str> = specs.iter().map(|s| s.host.as_str()).collect();
+        let dropped = |n: &crate::store::NodeRecord| n.total_cores > 0 && !named.contains(n.host.as_str())
+            && n.executor.as_ref().is_some_and(|e| read.contains_key(e));
+        if guard.snapshot().nodes.values().any(dropped) {
+            guard.snapshot_mut().nodes.values_mut().filter(|n| dropped(n)).for_each(|n| n.total_cores = 0);
+            changed = true;
+        }
         if changed {
             guard.commit().map_err(|e| format!("fabd: record the node inventory: {e}"))?;
         }
     }
+    // Only a list taken as good says who is dialed: one refused above leaves the last good one standing here too.
+    learn_contact(svc.config(), &inventory);
+    for host in svc.fence_left_nodes().map_err(|e| format!("fabd: fence nodes the inventory left out: {e}"))? {
+        eprintln!("fabd: node {host}: {}", crate::node_contact::left_words(&host));
+    }
+    let specs = inventory.0;
+    let mut refused = Vec::new();
+    if specs.is_empty() { return Ok(refused); }
+    let admin = domain_admin_name(svc)?;
     for spec in specs {
         if existing.contains(&spec.host) {
             continue;
@@ -1528,7 +1597,8 @@ fn refresh_from_inventory(node: &mut crate::store::NodeRecord, spec: &InventoryN
     if node.disk_total_bytes == 0 {
         node.disk_total_bytes = spec.disk_free_gb.map_or(0, |gb| gb.saturating_mul(crate::BYTES_PER_GIB));
     }
-    if node.tmp_tmpfs_mb.is_none() {
+    // A capability the inventory states: dropped there, it is gone here, without a restart.
+    if spec.capabilities.is_some() {
         node.tmp_tmpfs_mb = spec.tmp_tmpfs_mb;
     }
     for (key, value) in [("node_root", spec.node_root.clone()), ("hot_dir", spec.hot_dir.clone())] {
@@ -1538,8 +1608,9 @@ fn refresh_from_inventory(node: &mut crate::store::NodeRecord, spec: &InventoryN
     }
     if let Some(mut caps) = spec.capabilities.clone() {
         if let Some(stated) = caps.as_object_mut() {
-            stated.remove(crate::requirements::PROBE);
-            stated.remove(crate::requirements::HOST_FACT);
+            for kind in [crate::requirements::PROBE, crate::requirements::HOST_FACT, crate::requirements::LEAN_TOOLCHAIN].into_iter().chain(crate::requirements::JOB_ASK_KINDS) {
+                stated.remove(kind);
+            }
             if let Some(had) = node.extra.get("capabilities").and_then(Value::as_object) {
                 for kind in crate::probe::PROBE_CAPABILITIES {
                     if let Some(reading) = had.get(kind) {
@@ -1571,9 +1642,23 @@ pub fn spawn_inventory_reload(
     let (root, nodes_file) = (root.to_path_buf(), nodes_file_override.map(Path::to_path_buf));
     let weak = Arc::downgrade(svc);
     std::thread::Builder::new().name("fabd-inventory".into()).spawn(move || {
-        let mut said: Option<String> = None;
+        let (mut said, mut stray, mut unjudged): (Option<String>, Option<String>, Option<String>) = (None, None, None);
+        let mut site = crate::site_settings::Held::default();
         let mut said_refused: Vec<String> = Vec::new();
         loop {
+            // Said at the start and when it changes, as the line below.
+            if let Some(now) = weak.upgrade().and_then(|svc| land_keys_unjudged(&svc)) {
+                if unjudged.as_ref() != Some(&now) && !(now.is_empty() && unjudged.is_none()) {
+                    eprintln!("fabd: {}", if now.is_empty() { "every repo has a principal that may land: a land key counts only from one of those" } else { now.as_str() });
+                }
+                unjudged = Some(now);
+            }
+            if let Some(svc) = weak.upgrade() { for line in site.take(&svc) { eprintln!("fabd: fab settings: {line}"); } }
+            // Said at the start and when it changes. An inventory that does not read is said below, and changes nothing here.
+            if let Some(Ok(now)) = weak.upgrade().map(|svc| stray_overflow_keeps(&root, &svc, nodes_file.as_deref())) {
+                if let Some(s) = now.as_ref().filter(|_| now != stray) { eprintln!("fabd: {s}; that keep holds nothing"); }
+                stray = now;
+            }
             let until = Instant::now() + every;
             loop {
                 if weak.upgrade().is_none_or(|s| s.is_draining()) {
@@ -1605,6 +1690,34 @@ pub fn spawn_inventory_reload(
     })
 }
 
+/// What to say of the repos where nobody holds a land right, so any submitter's land key counts there (server.rs
+/// judge_land_key); empty when there is none, None when the store cannot be read.
+fn land_keys_unjudged(svc: &FabService) -> Option<String> {
+    const NAMED: usize = 8; // the rest is counted: a long registry stays one readable line
+    let store = svc.store();
+    let repos = crate::policy::PolicyEngine::repos_without_land_right(store.lock().ok()?.as_ref());
+    if repos.is_empty() { return Some(String::new()); }
+    let more = repos.len().saturating_sub(NAMED);
+    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    Some(format!("WARNING: LAND KEYS NOT JUDGED in {} repo(s): no principal holds job.land or land.write there, so a job whose key names land work ranks as land work whoever sent it: {}{more}",
+        repos.len(), repos.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", ")))
+}
+
+/// What to say of the overflow keeps in force (placement.disk_overflow_keeps) whose box the node inventory does not name.
+/// A box renamed or taken out of the inventory keeps its node record, so the records alone never say it, and under its new
+/// name it has the default keep. With no inventory the records stand in.
+fn stray_overflow_keeps(root: &Path, svc: &FabService, nodes_file_override: Option<&Path>) -> Result<Option<String>, String> {
+    let mut known: BTreeMap<String, ()> = load_inventory_nodes(root, svc.config(), nodes_file_override, |_, _| {})?.0
+        .into_iter().map(|n| (n.host, ())).collect();
+    let store = svc.store();
+    let guard = store.lock().map_err(|_| "fabd: store lock poisoned".to_owned())?;
+    let snap = guard.snapshot();
+    let no_inventory = known.is_empty();
+    known.extend(snap.nodes.keys().filter(|h| no_inventory || h.as_str() == "local").map(|h| (h.clone(), ())));
+    Ok(crate::live_setting(&snap.settings, svc.config(), crate::engine::DISK_OVERFLOW_KEEPS)
+        .and_then(|keeps| crate::engine::overflow_keeps_strays(keeps, &known)))
+}
+
 /// The domain admin fabd acts as for its own registrations: one the fab database names, never a hardcoded "root".
 fn domain_admin_name(svc: &FabService) -> Result<String, String> {
     svc.store().lock().map_err(|_| "fabd: store lock poisoned".to_owned())?
@@ -1629,9 +1742,9 @@ fn cmd_check(
     }
     let cfg = load_fab_config(root, socket_override, settings_override)?;
     let bridge_sock = cfg.socket_path.parent().unwrap_or(root).join("bridge.sock");
-    let gw_cfg = crate::door_bridge::GatewayConfig::from_fab_config(&cfg, bridge_sock.clone())
+    let gw_cfg = crate::door_bridge::GatewayConfig::from_fab_config(&cfg, bridge_sock.clone(), crate::door_bridge::BRIDGE_PROBE_TIMEOUT)
         .map_err(|e| format!("fabd: check: gateway: {e}"))?;
-    let inv_nodes = load_inventory_nodes(root, &cfg, nodes_file_override, |_, _| {})?;
+    let (inv_nodes, _) = load_inventory_nodes(root, &cfg, nodes_file_override, |_, _| {})?;
     let inv_names: Vec<String> = inv_nodes.iter().map(|n| n.host.clone()).collect();
     let eff_ssh_cfg = node_ssh_config_override
         .map(Path::to_path_buf)
@@ -1691,8 +1804,11 @@ fn cmd_serve(
         .map_err(|e| format!("fabd: signals: {e}"))?;
     let mut cfg = load_fab_config(root, socket_override, settings_override)?;
     // config.set's ledger row goes where `fleet settings history` reads fab's (crate::policy_file).
-    cfg.settings_ledger = fleetd_infra::fabhome::fab_home().map(|h| h.join(crate::policy_file::LEDGER_REL));
-    cfg.fleet_settings = crate::scoreboard_follow::fleet_global(None).map(|g| g.join("settings.json"));
+    let fab_home = fleetd_infra::fabhome::fab_home();
+    cfg.settings_ledger = fab_home.as_ref().map(|h| h.join(crate::policy_file::LEDGER_REL));
+    cfg.fleet_settings = fleetd_infra::fabhome::fleet_home_in(&|k| std::env::var(k).ok()).map(|h| h.join("_global/settings.json"));
+    cfg.site_settings = fab_home.map(|h| h.join(crate::site_settings::FILE_REL));
+    for line in crate::site_settings::at_start(&mut cfg) { eprintln!("fabd: fab settings: {line}"); }
     cfg.node_ssh_config = node_ssh_config.or_else(|| extract_ssh_config_from_executors(&cfg));
     if cfg.local_executor_host.is_none() {
         let only_local = cfg
@@ -1707,16 +1823,27 @@ fn cmd_serve(
     }
     let sock_path = cfg.socket_path.clone();
     let bridge_sock = sock_path.parent().unwrap_or(root).join("bridge.sock");
-    let gw_cfg = crate::door_bridge::GatewayConfig::from_fab_config(&cfg, bridge_sock.clone())
+    let gw_cfg = crate::door_bridge::GatewayConfig::from_fab_config(&cfg, bridge_sock.clone(), crate::door_bridge::BRIDGE_PROBE_TIMEOUT)
         .map_err(|e| format!("fabd: gateway: {e}"))?;
     // Validate inventory.toml fail-closed before binding sockets or spawning threads.
-    let _ = load_inventory_nodes(root, &cfg, nodes_file_override.as_deref(), |_, _| {})?;
+    // Its rows say whom fabd may dial, and opening the service re-adopts running attempts over ssh.
+    learn_contact(&cfg, &load_inventory_nodes(root, &cfg, nodes_file_override.as_deref(), |_, _| {})?);
 
     let domain_id = cfg.domain_id.clone();
-    let svc = Arc::new(FabService::open(cfg).map_err(|e| format!("fabd: start: {e}"))?);
-    ensure_local_node(&svc)?;
-    for why in ensure_inventory_nodes(root, &svc, nodes_file_override.as_deref())? {
-        eprintln!("fabd: inventory: {why}");
+    let svc = Arc::new(FabService::open_ready(cfg, |svc| {
+        let refused = ensure_local_node(svc).and_then(|()| ensure_inventory_nodes(root, svc, nodes_file_override.as_deref())).map_err(crate::FabError::internal)?;
+        for why in refused { eprintln!("fabd: inventory: {why}"); }
+        Ok(())
+    }).map_err(|e| format!("fabd: start: {e}"))?);
+    {
+        let store = svc.store();
+        let guard = store.lock().map_err(|_| "fabd: start: the store lock is poisoned".to_owned())?;
+        let snap = guard.snapshot();
+        for (what, list) in [("in force", snap.bookings.past_first()), ("displaced", snap.displaced_bookings.past_first())] {
+            if !list.is_empty() {
+                eprintln!("fabd: bookings: carries {} {what} past the first of their nodes ({}); an older fabd reads only each node's first, and these hold nothing under it", list.len(), list.join(", "));
+            }
+        }
     }
     spawn_inventory_reload(root, &svc, nodes_file_override.as_deref(), INVENTORY_RELOAD_EVERY)
         .map_err(|e| format!("fabd: spawn inventory reload thread: {e}"))?;
@@ -1940,6 +2067,17 @@ pub fn run_argv(argv: &[String]) -> i32 {
             let folded = crate::client_cli::fold_modules_with_policy(&argv[1..], &FabConfig::default());
             println!("{}", folded.join(" "));
             return 0;
+        }
+        Some("src") => {
+            let cfg = match crate::mirror::MirrorConfig::from_env_or(&FabConfig::default().data_dir) {
+                Ok(c) => c,
+                Err(e) => { eprintln!("fab src: {e}"); return 1; }
+            };
+            let seat = ["FLEET_CHAT_NAME", "FAB_CHAT_NAME"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_default();
+            let got = crate::mirror::cmd_src(&cfg, &argv[1..], &seat, None, None);
+            print!("{}", got.stdout);
+            eprint!("{}{}", got.stderr, if got.stderr.is_empty() || got.stderr.ends_with('\n') { "" } else { "\n" });
+            return got.rc;
         }
         Some("mirror") => {
             let cfg = match crate::mirror::MirrorConfig::from_env_or(&FabConfig::default().data_dir) {
@@ -2248,7 +2386,7 @@ mod inventory_reserve_tests {
         std::fs::write(&path, format!("[[node]]\nhost = \"node-a\"\ncapabilities = {{ threads = 128 }}\nreserve = {reserve}\n")).expect("write");
         let out = load_inventory_nodes(&dir, &FabConfig::default(), Some(&path), |_, _| {});
         let _ = std::fs::remove_dir_all(&dir);
-        out.map(|specs| specs[0].reserve.at(crate::now_ms() as f64 / 1000.0))
+        out.map(|(specs, _)| specs[0].reserve.at(crate::now_ms() as f64 / 1000.0))
     }
 
     fn with_inventory(test: impl FnOnce(&FabService, &Path)) {
@@ -2295,6 +2433,18 @@ reserve = {{ threads = 4, ram_gb = 64, situational = {{ {fields}, until = 324721
     }
 
     #[test]
+    fn a_ram_tmp_size_the_inventory_drops_is_gone_from_the_node() {
+        with_inventory(|svc, path| {
+            let load = |caps: &str| {
+                std::fs::write(path, format!("[[node]]\nhost = \"node-a\"\ncapabilities = {{ threads = 128{caps} }}\n")).unwrap();
+                ensure_inventory_nodes(path.parent().unwrap(), svc, Some(path)).unwrap();
+                crate::engine::declared_tmp_tmpfs_mb(&svc.store().lock().unwrap().snapshot().nodes["node-a"])
+            };
+            assert_eq!([load(", tmp_tmpfs_mb = 9319"), load(", tmp_tmpfs_mb = 4096"), load("")], [Some(9319), Some(4096), None]);
+        });
+    }
+
+    #[test]
     fn unreadable_inventory_cannot_extend_the_last_good_reserve() {
         with_inventory(|svc, path| {
             reload(svc, path, "threads = 76, ram_gb = 90").unwrap();
@@ -2314,6 +2464,121 @@ reserve = {{ threads = 4, ram_gb = 64, situational = {{ {fields}, until = 324721
             assert_eq!(row["reserve_cores"], 4);
             assert_eq!(row["reserve_ram_gb"], 64.0);
         });
+    }
+
+    /// A box renamed in the inventory keeps its old node record (nothing takes one out), so its keep was never said to hold
+    /// nothing, while under the new name the box had the default.
+    #[test]
+    fn an_overflow_keep_of_a_renamed_box_is_named() {
+        with_inventory(|svc, path| {
+            let boxes = |other: &str| {
+                std::fs::write(path, format!("[[node]]\nhost = \"node-a\"\ncapabilities = {{ threads = 8 }}\n[[node]]\nhost = \"{other}\"\ncapabilities = {{ threads = 8 }}\n")).unwrap();
+                ensure_inventory_nodes(path.parent().unwrap(), svc, Some(path)).unwrap();
+                stray_overflow_keeps(path.parent().unwrap(), svc, Some(path)).unwrap()
+            };
+            assert_eq!(boxes("node-b"), None, "no keeps");
+            svc.dispatch("root", "config.set", json!({"key": crate::engine::DISK_OVERFLOW_KEEPS, "value": ["node-b=120"]})).unwrap();
+            assert_eq!(boxes("node-b"), None);
+            let said = boxes("node-c").expect("the keep names a box the inventory does not");
+            assert!(said.contains("no node is named node-b (nodes: node-a, node-c)"), "{said}");
+            assert!(svc.store().lock().unwrap().snapshot().nodes.contains_key("node-b"), "its record stays");
+            assert_eq!(boxes("node-b"), None, "named again");
+        });
+    }
+
+    /// A box taken out of the inventory takes no new work from the next reload, as it takes none after a restart.
+    // danger: stuck: jobs are sent to a box that was taken out, until fabd is restarted.
+    #[test]
+    fn a_box_the_inventory_drops_has_no_cores_until_it_is_named_again() {
+        with_inventory(|svc, path| {
+            let load = |rows: &str| {
+                std::fs::write(path, format!("[[node]]\nhost = \"node-a\"\ncapabilities = {{ threads = 8 }}\n{rows}")).unwrap();
+                ensure_inventory_nodes(path.parent().unwrap(), svc, Some(path)).unwrap();
+                let store = svc.store();
+                let guard = store.lock().unwrap();
+                ["node-a", "node-b"].map(|h| guard.snapshot().nodes[h].total_cores)
+            };
+            let b = "[[node]]\nhost = \"node-b\"\ncapabilities = { threads = 8 }\n";
+            assert_eq!(load(b), [8, 8]);
+            assert_eq!(load(&format!("{b}status = \"decommissioned\"\n").replace("capabilities", "#")), [8, 0], "decommissioned");
+            assert_eq!(load(b), [8, 8], "named again");
+            assert_eq!(load(""), [8, 0], "its rows are gone");
+        });
+    }
+
+    // danger: stuck: an inventory file cut short takes every box from work at once.
+    #[test]
+    fn the_last_box_an_inventory_drops_has_no_cores_either() {
+        with_inventory(|svc, path| {
+            let load = |rows: &str| {
+                std::fs::write(path, rows).unwrap();
+                let said = ensure_inventory_nodes(path.parent().unwrap(), svc, Some(path)).err();
+                (svc.store().lock().unwrap().snapshot().nodes["node-a"].total_cores, said)
+            };
+            let a = "[[node]]\nhost = \"node-a\"\ncapabilities = { threads = 8 }\n";
+            assert_eq!(load(a), (8, None));
+            for cut in ["", "[[node]]\n"] {
+                let (cores, said) = load(cut);
+                assert_eq!(cores, 8, "{cut:?}: the last good list stands");
+                assert!(said.is_some_and(|s| s.contains("names no box")), "{cut:?}: and it is said");
+            }
+            assert_eq!(load(&format!("{a}status = \"decommissioned\"\n")), (0, None), "the only box is out");
+            assert_eq!(load(a), (8, None), "named again");
+        });
+    }
+
+    /// A node's row holds no cores, so a round before the inventory is read takes a retry's finish for one core and ends it
+    /// FAILED, NO_VERDICT, though the node finishes it well inside its wall.
+    #[test]
+    fn no_round_judges_a_retry_before_its_node_has_its_cores() {
+        let dir = std::env::temp_dir().join(format!("fab-rounds-wait-{}", hex_encode(&random_bytes::<6>().unwrap())));
+        crate::sqlite_store::SqliteStore::initialize(&dir, "rounds").unwrap();
+        let mut cfg = FabConfig::for_dir(&dir);
+        cfg.local_fallback_enabled = false;
+        let argv = vec!["cargo".to_owned(), "test".to_owned()];
+        let job = {
+            let svc = FabService::open(cfg.clone()).unwrap();
+            svc.engine().stop_dispatch();
+            {
+                let store = svc.store();
+                let mut guard = store.lock().unwrap();
+                let snap = guard.snapshot_mut();
+                snap.projects.insert("p".into(), serde_json::from_value(json!({"name": "p", "description": "", "created_ms": 0})).unwrap());
+                snap.repos.insert("p/r".into(), serde_json::from_value(json!({"project": "p", "name": "r", "default_branch": "main", "created_ms": 0})).unwrap());
+                guard.commit().unwrap();
+            }
+            let ask = json!({"project": "p", "repo": "r", "argv": argv, "min_cores": 1, "max_cores": 16, "run_now": false, "kind": "TEST", "wall_ms": 1_800_000});
+            let job = svc.engine().submit_job("root", serde_json::from_value(ask).unwrap()).unwrap()["job"].as_str().unwrap().to_owned();
+            let store = svc.store();
+            let mut guard = store.lock().unwrap();
+            let snap = guard.snapshot_mut();
+            snap.nodes.insert("node-a".into(), serde_json::from_value(json!({
+                "host": "node-a", "total_cores": 16, "status": "online", "labels": {}, "last_seen_ms": crate::now_ms(),
+                "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0, "executor": "local-process",
+            })).unwrap());
+            for _ in 0..2 {
+                snap.wall_samples.push(serde_json::from_value(json!({"host": "node-a", "project": "p", "repo": "r", "actual_ms": 100_000,
+                    "finished_ms": crate::now_ms(), "family": crate::kind_identity::family_of(&argv), "cores": 16})).unwrap());
+            }
+            let row = snap.jobs.get_mut(&job).unwrap();
+            row.extra.insert("declared_wall_ms".into(), json!(1_800_000));
+            row.extra.insert("wall_by_ms".into(), json!(crate::now_ms() + 900_000));
+            row.extra.remove("last_reason");
+            guard.commit().unwrap();
+            job
+        };
+        let inventory = dir.join("inventory.toml");
+        std::fs::write(&inventory, "[[node]]\nhost = \"node-a\"\ncapabilities = { threads = 16 }\n").unwrap();
+        let svc = FabService::open_ready(cfg, |svc| {
+            assert!(svc.dispatch.lock().unwrap().is_none() && svc.watchdog.lock().unwrap().is_none(), "a round before the nodes have their facts");
+            ensure_inventory_nodes(&dir, svc, Some(&inventory)).map(drop).map_err(crate::FabError::internal)
+        }).unwrap();
+        assert!(svc.dispatch.lock().unwrap().is_some() && svc.watchdog.lock().unwrap().is_some());
+        svc.engine().dispatch_queued().unwrap();
+        let row = svc.engine().wait_job(&job, None, 0).unwrap();
+        assert!(!row.extra.get("reason").and_then(Value::as_str).unwrap_or("").starts_with("NO_VERDICT"), "{:?} {:?}", row.state, row.extra);
+        drop(svc);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2350,7 +2615,7 @@ mod capability_probe_inventory_tests {
         InventoryNodeSpec {
             host: "box".into(), executor: "nodes".into(), node_root: None, total_cores: 8, catalog_speed_milli: None,
             ram_gb: None, disk_free_gb: None, tmp_tmpfs_mb: None, reserve: Default::default(), hot_dir: None,
-            capabilities: Some(capabilities),
+            capabilities: Some(capabilities), login: None,
         }
     }
 

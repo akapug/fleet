@@ -1,0 +1,249 @@
+//! What a change must not bring, asked once when it is handed in, over the commits it brings: no commit that credits a
+//! model (the old lander's authorship rung, scripts/land asking `fleetd commit-guard authorship`), and no work row's tip
+//! on a release or export path (the old door's never-ship intake). Both are the old readers and the old words.
+//! And the project's own pre-push is asked here, before a reader is, and not first at the push.
+
+use super::{git, lanetask, never_ship};
+use crate::commitguard::{git::Repo as WorkTree, rail_push};
+use fleetd_infra::time::UtcTimestamp;
+use fleetd_land::enter_merge::{Merge, Merger, Repo, Take};
+use fleetd_land::kinds::{Fault, Place, Project};
+use fleetd_land::right::Entry;
+use serde_json::{Map, Value};
+use std::path::Path;
+use std::time::Duration;
+
+const GIT_BOUND: Duration = Duration::from_secs(30);
+const WHY_CAP: usize = 240;
+
+/// What the closed-task guard at `fleet land enter` read for one task row named in a lane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskRowState {
+    Open,
+    Closed { abandoned: bool, time: String, by: String, why: String },
+    Absent,
+}
+
+/// Every `task-N` (or `task/N`) cited by a lane's branch name, word-bounded before `task` and after the digits,
+/// in appearance order without duplicates. Avoids false matches like `task-foo`, `multitask-12`, or `task-12abc`.
+pub fn task_ids_from_lane(branch: &str) -> Vec<String> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let lower = branch.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut ids = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("task") {
+        let at = pos + rel;
+        pos = at + 4;
+        if lower[..at].chars().next_back().is_some_and(word) {
+            continue;
+        }
+        if !matches!(bytes.get(at + 4), Some(b'-' | b'/')) {
+            continue;
+        }
+        let rest = &lower[at + 5..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || digits > 9 || rest[digits..].chars().next().is_some_and(word) {
+            continue;
+        }
+        let Ok(n) = rest[..digits].parse::<u64>() else { continue };
+        if n == 0 {
+            continue;
+        }
+        let id = format!("task/{n}");
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn closed_time(row: &Map<String, Value>) -> String {
+    let closed = row.get("closed").and_then(Value::as_object);
+    let from_val = |v: &Value| -> Option<String> {
+        if let Some(secs) = v.as_f64() {
+            return UtcTimestamp::from_unix_parts(secs.floor() as i64, 0).map(UtcTimestamp::format_utc_seconds);
+        }
+        v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+    };
+    closed
+        .and_then(|c| c.get("at")).and_then(from_val)
+        .or_else(|| row.get("closed_at").and_then(from_val))
+        .or_else(|| row.get("ts").and_then(from_val))
+        .or_else(|| row.get("at").and_then(from_val))
+        .unwrap_or_else(|| "unknown time".to_owned())
+}
+
+/// Classify a task row (native or routed) for the closed-task guard at `fleet land enter`.
+pub fn classify_task_row(row: Option<&Map<String, Value>>) -> TaskRowState {
+    let Some(row) = row else { return TaskRowState::Absent };
+    if !fleetd_tasks::record::closed(row) {
+        return TaskRowState::Open;
+    }
+    let state = fleetd_tasks::record::s(row, "state");
+    let status = fleetd_tasks::record::s(row, "status");
+    let abandoned = state == "abandoned" || matches!(status, "archived" | "abandoned" | "dropped");
+    let closed = row.get("closed").and_then(Value::as_object);
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let by = closed.and_then(|c| text(c.get("by")))
+        .or_else(|| text(row.get("closed_by")))
+        .or_else(|| text(row.get("by")))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let raw_why = closed.and_then(|c| text(c.get("why")))
+        .or_else(|| text(row.get("closed_reason")))
+        .or_else(|| text(row.get("note")))
+        .unwrap_or_else(|| "no reason recorded".to_owned());
+    let flat = never_ship::one_line(&raw_why);
+    let why = if flat.chars().count() > WHY_CAP {
+        format!("{}...", flat.chars().take(WHY_CAP).collect::<String>())
+    } else {
+        flat
+    };
+    TaskRowState::Closed { abandoned, time: closed_time(row), by, why }
+}
+
+/// `place` is the change as `folder_head` read it on `branch`; `global` is the fleet home's `_global`. Ok holds what the
+/// author is told and is not refused for.
+pub(super) fn ask(
+    global: &Path,
+    entry: &Entry,
+    project: &Project,
+    branch: &str,
+    place: &Place,
+    because: Option<&str>,
+    tasks: Option<&dyn super::ports::TaskDoor>,
+) -> Result<Vec<String>, Fault> {
+    let mut notes = authorship(global, entry, place)?;
+    notes.extend(closed_task_rows(global, branch, because, tasks)?);
+    notes.extend(work_rows(global, entry, branch, place, tasks)?);
+    notes.extend(hooks(entry, project, place)?);
+    Ok(notes)
+}
+
+/// Refuses a lane whose name holds `task-N` when that row is closed or abandoned, unless the caller supplies a
+/// reason in words (`--because TEXT`). An unreadable or absent row lets the lane through and says so aloud.
+fn closed_task_rows(
+    global: &Path,
+    branch: &str,
+    because: Option<&str>,
+    tasks: Option<&dyn super::ports::TaskDoor>,
+) -> Result<Vec<String>, Fault> {
+    let ids = task_ids_from_lane(branch);
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut fallback: Option<fleetd_tasks::Tasks> = None;
+    let mut notes = Vec::new();
+    for id in ids {
+        let reading = match tasks.and_then(|t| t.row_state(global, &id)) {
+            Some(res) => res,
+            None => {
+                let store = fallback.get_or_insert_with(|| fleetd_tasks::Tasks::open(global));
+                store.row_strict(&id).map(|row| classify_task_row(row.as_ref()))
+            }
+        };
+        match reading {
+            Ok(TaskRowState::Open) => {}
+            Ok(TaskRowState::Closed { abandoned, time, by, why }) => {
+                let verb = if abandoned { "closed (abandoned)" } else { "closed" };
+                match because {
+                    None => {
+                        return Err(Fault(format!(
+                            "{id} was {verb} at {time} by {by}: {why}; enter again with --because 'REASON' (its reopening or a row that asks for it)"
+                        )));
+                    }
+                    Some(reason) => {
+                        notes.push(format!(
+                            "{id} was {verb} at {time} by {by}; entering with reason: {}",
+                            never_ship::one_line(reason.trim())
+                        ));
+                    }
+                }
+            }
+            Ok(TaskRowState::Absent) => {
+                notes.push(format!("{id} did not read (no such row in task record); letting lane enter"));
+            }
+            Err(why) => {
+                notes.push(format!("{id} did not read ({}); letting lane enter", never_ship::one_line(&why)));
+            }
+        }
+    }
+    Ok(notes)
+}
+
+/// The push the engine would make, made as a dry run from the author's folder: the change merged onto main of now. A
+/// conflict is the engine's to say.
+fn hooks(entry: &Entry, project: &Project, place: &Place) -> Result<Vec<String>, Fault> {
+    let Some(guard) = project.guard.as_ref().map(|g| entry.root.join(g)) else { return Ok(Vec::new()) };
+    let ran = git::run(&entry.lane, &["rev-parse", "--absolute-git-dir"], GIT_BOUND, &[]);
+    if !ran.ok() {
+        return Err(Fault(format!("{}: {}", entry.lane.display(), ran.said(200))));
+    }
+    let merger = Merger::new(Repo {
+        store: ran.out.trim().into(),
+        remote: Some(project.url.clone()),
+        trunk: project.trunk.clone(),
+        joins: project.joins.clone(),
+        name: String::new(),
+        email: String::new(),
+        swaps: 0,
+        guard: Some(guard),
+    });
+    let asked = || -> Result<Option<String>, String> {
+        let head = merger.head()?;
+        let take = Take { tip: place.commit.clone(), over: None, joins_history: true, message: "asked at hand-in".into() };
+        match merger.merge(&head, &take) {
+            Merge::Clean(merged) => merger.hook_says(&head, &merged.place.commit, &entry.lane),
+            Merge::Unknown(why) => Err(why),
+            Merge::Conflict(_) | Merge::AlreadyIn => Ok(None),
+        }
+    };
+    match asked() {
+        Ok(None) => Ok(Vec::new()),
+        Ok(Some(words)) => Err(Fault(format!("the project's pre-push hook refuses it, in its own words:\n{words}"))),
+        // Not an answer of the hooks: they are asked again at the push.
+        Err(why) => Ok(vec![format!("the pre-push hook was not asked now: {why}")]),
+    }
+}
+
+fn authorship(global: &Path, entry: &Entry, place: &Place) -> Result<Vec<String>, Fault> {
+    let args = ["--base", place.parent.as_str(), place.commit.as_str()].map(String::from);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let rc = rail_push::land_authorship(&args, &WorkTree::at(&entry.lane), global, &mut out, &mut err);
+    let (out, err) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+    match rc {
+        0 => Ok(err.lines().map(String::from).collect()),
+        // One line per refused tip, `TIP<TAB>words`; there is one tip.
+        1 => Err(Fault(out.trim_end().split_once('\t').map_or(out.trim_end(), |(_, words)| words).to_owned())),
+        _ => Err(Fault(err.trim_end().to_owned())),
+    }
+}
+
+fn work_rows(
+    global: &Path,
+    entry: &Entry,
+    branch: &str,
+    place: &Place,
+    tasks: Option<&dyn super::ports::TaskDoor>,
+) -> Result<Vec<String>, Fault> {
+    let refuse = |e: String| Fault(format!("never-ship: {}", never_ship::one_line(&e)));
+    let mut notes = Vec::new();
+    for row in lanetask::lane_task(&entry.lane, branch).rows() {
+        let read = never_ship::row_in_with(global, &row, tasks).map_err(refuse)?;
+        notes.extend(read.absent);
+        // The one reading: a row that still says `work` reads as `probe`, so it still refuses.
+        if read.intent.as_deref().and_then(fleetd_infra::intent::read) != Some("probe") {
+            continue;
+        }
+        // Main's own selectors, never the change's; both sides of a rename.
+        let manifest = never_ship::manifest_at(&entry.lane, &format!("refs/remotes/{}/{}", entry.remote, entry.branch)).map_err(refuse)?;
+        let diff = ["diff", "--name-only", "--no-renames", "-z", place.parent.as_str(), place.commit.as_str()];
+        let ran = git::run(&entry.lane, &diff, GIT_BOUND, &[]);
+        if !ran.ok() {
+            return Err(refuse(format!("{row}: the paths of the change did not read: {}", ran.said(200))));
+        }
+        let paths: Vec<String> = ran.out.split_terminator('\0').map(String::from).collect();
+        never_ship::check(manifest.as_deref(), Some(&row), read.intent.as_deref(), &paths).map_err(|no| refuse(never_ship::words(&no)))?;
+    }
+    Ok(notes)
+}

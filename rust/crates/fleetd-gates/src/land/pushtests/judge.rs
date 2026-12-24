@@ -71,14 +71,12 @@ impl Verdict {
     }
 }
 
-/// Options governing itemised comparison and keeper-skipped reds inside `judge_with_options`.
+/// Options governing itemised comparison inside `judge_with_options`.
 pub(crate) struct JudgeOptions<'a> {
     pub itemise: bool,
     pub item_chars: usize,
     pub items_max: usize,
     pub item_volatile: &'a [String],
-    pub keeper_inherited: &'a BTreeMap<String, Vec<String>>,
-    pub keeper_flaky: &'a BTreeMap<String, Vec<String>>,
 }
 
 enum VolatileMatcher {
@@ -148,25 +146,22 @@ fn scrub_standalone_hex12(input: &str) -> String {
     out
 }
 
-/// Whether test id `test` belongs to `unit` (the unit itself, or `UNIT::NAME`).
+/// Whether test id `test` belongs to `unit` (the unit itself, or `UNIT::NAME` under its target's name).
 pub fn of_unit(test: &str, unit: &str) -> bool {
-    test == unit || test.strip_prefix(unit).is_some_and(|rest| rest.starts_with("::"))
+    test == unit || test.strip_prefix(super::select::target_of(unit)).is_some_and(|rest| rest.starts_with("::"))
 }
 
 pub fn judge(rows: &BTreeMap<String, Receipt>, answers: &Answers, absent: &BTreeSet<String>, absent_tip: &BTreeSet<String>) -> Verdict {
-    let empty_map = BTreeMap::new();
     let opts = JudgeOptions {
         itemise: false,
         item_chars: 300,
         items_max: 400,
         item_volatile: &[],
-        keeper_inherited: &empty_map,
-        keeper_flaky: &empty_map,
     };
     judge_with_options(rows, answers, absent, absent_tip, &opts)
 }
 
-/// Extended judge supporting itemised comparison (`push.tests_itemise*`) and trunk-keeper skipped reds/flakes.
+/// Extended judge supporting itemised comparison (`push.tests_itemise*`).
 pub(crate) fn judge_with_options(
     rows: &BTreeMap<String, Receipt>,
     answers: &Answers,
@@ -195,21 +190,6 @@ pub(crate) fn judge_with_options(
         }
         if absent.contains(unit) && absent_tip.contains(unit) {
             out.unproven.insert(unit.clone(), "its target is absent on the tip and on base, so nothing ran that proves or refuses it".into());
-            continue;
-        }
-        let has_keeper_inh = opts.keeper_inherited.get(unit);
-        let has_keeper_flk = opts.keeper_flaky.get(unit);
-        if has_keeper_inh.is_some() || has_keeper_flk.is_some() {
-            if let Some(tests) = has_keeper_inh {
-                for test in tests {
-                    out.inherited.insert(test.clone(), unit.clone());
-                }
-            }
-            if let Some(tests) = has_keeper_flk {
-                for test in tests {
-                    out.flaky.insert(test.clone(), unit.clone());
-                }
-            }
             continue;
         }
         let Some(got) = answers.get(unit).filter(|a| !a.tip.is_empty()) else {

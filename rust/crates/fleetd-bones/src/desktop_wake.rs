@@ -827,13 +827,21 @@ fn echo_shape(outcome: &EchoOutcome) -> Value {
     })
 }
 
-fn judge_echo(driver: &Placement, shape: Option<&Value>, pane_error: Option<&str>, min_trips: u64) -> (&'static str, Vec<String>) {
-    if !driver.in_app_slice || driver.nice != Some(0) {
+/// Evaluate an `echo_*` probe run's driver placement and pane-shape bars.
+/// Exposed so tests can verify bar verdicts deterministically on synthetic samples without grading the build host.
+pub fn judge_echo_metrics(
+    in_app_slice: bool,
+    cgroup: &str,
+    nice: Option<i64>,
+    shape: Option<&Value>,
+    pane_error: Option<&str>,
+    min_trips: u64,
+) -> (&'static str, Vec<String>) {
+    if !in_app_slice || nice != Some(0) {
         return (
             "UNKNOWN",
             vec![format!(
-                "probe placement, not the bar: driver ran in {} at nice {:?}, not app.slice at 0",
-                driver.cgroup, driver.nice
+                "probe placement, not the bar: driver ran in {cgroup} at nice {nice:?}, not app.slice at 0"
             )],
         );
     }
@@ -895,6 +903,10 @@ fn judge_echo(driver: &Placement, shape: Option<&Value>, pane_error: Option<&str
         "PASS"
     };
     (verdict, said)
+}
+
+fn judge_echo(driver: &Placement, shape: Option<&Value>, pane_error: Option<&str>, min_trips: u64) -> (&'static str, Vec<String>) {
+    judge_echo_metrics(driver.in_app_slice, &driver.cgroup, driver.nice, shape, pane_error, min_trips)
 }
 
 fn measure_echo(
@@ -1039,6 +1051,7 @@ fn prune_kind(runs: &mut Map<String, Value>, prefix: &str, max_kept: usize) {
     }
 }
 
+// writes: fleet's own
 fn write_receipt_atomic(
     path: &Path,
     steady: (&str, Value),
@@ -1147,7 +1160,7 @@ pub fn run_probe_once(
 pub struct PlacedLauncher {
     /// Path or program name of `systemd-run` (default: `"systemd-run"`).
     pub systemd_run: PathBuf,
-    /// Binary to invoke for `desktop-wake --here`; `None` resolves `/proc/self/exe`.
+    /// Binary to invoke for `desktop-wake --here`; `None` is this fleetd's own path.
     pub exe: Option<PathBuf>,
 }
 
@@ -1170,9 +1183,9 @@ impl PlacedLauncher {
         let exe = self
             .exe
             .clone()
-            .or_else(|| std::fs::read_link("/proc/self/exe").ok())
+            .or_else(|| fleetd_infra::proc::own_exe().ok())
             .ok_or_else(|| {
-                "desktop-wake placement: cannot resolve current executable (/proc/self/exe)".to_owned()
+                "desktop-wake placement: this fleetd's own path does not read".to_owned()
             })?;
         let mut cmd = Command::new(&self.systemd_run);
         cmd.args([
@@ -1492,7 +1505,7 @@ impl Body for Tick {
             .name("desktop-wake-probe".into())
             .spawn(move || {
                 let _guard = InFlightGuard(Arc::clone(&flags));
-                let res = match launcher {
+                let res = fleetd_infra::dutyio::fold("desktop-wake-probe", || match launcher {
                     Launcher::Placed(ref placed) => {
                         if flags.stop.load(Ordering::Acquire) {
                             failed_probe("desktop-wake cancelled before launch".into())
@@ -1503,7 +1516,7 @@ impl Body for Tick {
                     Launcher::InProcess => {
                         run_probe_once(&state_root, &roots, base_dir.as_deref(), &s, &flags.stop)
                     }
-                };
+                });
                 record_completion(&held, res);
             });
         match spawned {

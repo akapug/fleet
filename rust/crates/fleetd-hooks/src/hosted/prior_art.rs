@@ -5,6 +5,8 @@
 //! sent six refused briefs for two builders in 62 s, five for another. The composer now says what the line lacks
 //! and gives the author's own line back with only that part left open.
 //!
+//! The label may also stand inside a line, as in a one-line brief.
+//!
 //! Which briefs are refused stays with rules/class_brief.ts. Every open part is a <...> that rule refuses unfilled, so
 //! sending the returned line unread is never enough.
 
@@ -35,7 +37,7 @@ pub(super) fn correction(payload: &serde_json::Map<String, Value>, source_owed: 
     let (description, prompt) = (said("description"), said("prompt"));
     let mut own: Option<(Label, &str)> = None;
     let mut history: Option<(Label, &str)> = None;
-    for (label, answer) in description.lines().chain(prompt.lines()).filter_map(labelled) {
+    for (label, answer) in description.lines().chain(prompt.lines()).flat_map(answers) {
         if answer.is_empty() || answer.starts_with('<') {
             continue;
         }
@@ -83,7 +85,7 @@ pub(super) fn correction(payload: &serde_json::Map<String, Value>, source_owed: 
             if answer.contains(":<") {
                 wrong.push("a <...> in it is still to be filled".to_owned());
             } else if let Some(clean) = clean_path_line(answer) {
-                wrong.push(format!("{clean} is followed by punctuation or a column that the rule does not accept"));
+                wrong.push(format!("{clean} is followed by text that the rule does not accept"));
                 line = match line.strip_prefix(&clean) {
                     Some(rest) => format!("{clean}{}", rest.trim_start_matches(|c: char| !c.is_whitespace())),
                     None => format!("{clean} | {line}"),
@@ -167,6 +169,35 @@ enum Label {
     History,
 }
 
+/// Every PRIOR-ART answer of one line: the line's own label, then each `PRIOR-ART:` inside it.
+fn answers(line: &str) -> impl Iterator<Item = (Label, &str)> {
+    labelled(line).into_iter().chain(inline(line).map(|answer| (Label::Hyphened, answer)))
+}
+
+/// The answers of the `PRIOR-ART:` labels inside a line, in capitals, each up to the next other label: the rule's
+/// `PRIOR_ART_INLINE`.
+fn inline(line: &str) -> impl Iterator<Item = &str> {
+    line.match_indices("PRIOR-ART").filter_map(move |(at, label)| {
+        let inside_word = line[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        let rest = &line[at + label.len()..];
+        let rest = rest.strip_prefix('`').unwrap_or(rest).trim_start_matches([' ', '\t']);
+        let answer = rest.strip_prefix(':').filter(|_| !inside_word)?;
+        Some(answer[..next_label(answer)].trim())
+    })
+}
+
+/// Where the next label other than PRIOR-ART starts (`LAYER:`, `OPS:`), or the end of the text.
+fn next_label(text: &str) -> usize {
+    text.match_indices([' ', '\t'])
+        .map(|(at, _)| at + 1)
+        .find(|&at| {
+            let rest = &text[at..];
+            let name = rest.bytes().take_while(|b| b.is_ascii_uppercase() || *b == b'-').count();
+            name >= 3 && !rest.starts_with(['-']) && !rest.starts_with("PRIOR-ART") && rest[name..].starts_with(':')
+        })
+        .unwrap_or(text.len())
+}
+
 /// The label and answer of one `PRIOR-ART:`-like line.
 fn labelled(line: &str) -> Option<(Label, &str)> {
     let line = line.trim_start().trim_start_matches(['-', '*', '`', ' ', '\t']);
@@ -215,7 +246,7 @@ fn has_extension(path: &str) -> bool {
     })
 }
 
-/// A path:line already present in the answer, stripped of trailing punctuation or `:col` that `SOURCE_LINE` rejects.
+/// A path:line already present in the answer, stripped of trailing text that `SOURCE_LINE` rejects (`x.rs:12–20`).
 fn clean_path_line(answer: &str) -> Option<String> {
     for word in words(answer) {
         let Some(path) = path_of(word) else { continue };
@@ -246,7 +277,7 @@ fn open_source(answer: &str, source: &str, open: &str) -> String {
 }
 
 /// Matches `rules/class_brief.ts`'s `SOURCE_WORD` + `SOURCE_LINE` so `names_source` never claims a line passed when
-/// `class_brief.ts` refused it (for trailing `.`, `:col`, or surrounding quotes).
+/// `class_brief.ts` refused it.
 fn is_source_word(raw: &str) -> bool {
     let w = raw.trim_start_matches('(');
     let rest = match w.split_once(':') {
@@ -265,10 +296,10 @@ fn is_source_word(raw: &str) -> bool {
     if digits == 0 || after.as_bytes()[0] == b'0' {
         return false;
     }
-    match after.as_bytes().get(digits) {
-        None => true,
-        Some(&b) => matches!(b, b')' | b',' | b';' | b'|' | b'-'),
-    }
+    let tail = &after[digits..];
+    let sentence_end = tail.strip_prefix(['.', ':']).is_some_and(|t| t.trim_matches([')', '\'', '"', ']']).is_empty());
+    let column = tail.strip_prefix(':').is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()));
+    tail.is_empty() || tail.starts_with([')', ',', ';', '|', '\'', '"', ']', '-']) || sentence_end || column
 }
 
 fn first_source_word(answer: &str) -> Option<&str> {

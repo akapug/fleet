@@ -32,9 +32,6 @@ impl Reading {
     /// Is the seat measured AND faulty? The only answer that opens an episode.
     pub fn is_unwell(&self) -> bool { matches!(self, Reading::Unwell(_)) }
 
-    /// Did the sensor NOT measure the seat? The third answer, never a quiet `Healthy`.
-    pub fn is_unknown(&self) -> bool { matches!(self, Reading::Unknown(_)) }
-
     /// The words a page would print, or `None` when there is no fault to page.
     pub fn words(&self) -> Option<&str> {
         match self {
@@ -49,48 +46,6 @@ impl Reading {
             Reading::Unknown(why) => Some(why),
             _ => None,
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SeatHealth {
-    /// The proxy-ledger and errored-turn sensor (`Reader.api_reading`).
-    pub api: Reading,
-    /// The pane sensor (`Reader.pane_reading`).
-    pub pane: Reading,
-    /// The fold-placement sensor (`Reader.fold_reading`).
-    pub fold: Reading,
-}
-
-impl SeatHealth {
-    /// Is ANY sensor measured and faulty? (A page opens on any one.)
-    pub fn any_unwell(&self) -> bool { self.api.is_unwell() || self.pane.is_unwell() || self.fold.is_unwell() }
-
-    /// Is any sensor unread? A seat whose sensor could not be read is not silently "fine".
-    pub fn any_unknown(&self) -> bool { !self.api.is_read() || !self.pane.is_read() || !self.fold.is_read() }
-}
-
-pub mod policy {
-    use super::Reading;
-
-    pub fn fold_unread_opens_episode(reading: &Reading) -> bool {
-        match reading {
-            Reading::Unwell(_) => true,
-            Reading::Healthy => false,
-            Reading::Unknown(_) => false,
-        }
-    }
-
-    pub fn unread_hold_suppresses(_reading: &Reading) -> bool {
-        false
-    }
-
-    pub fn unread_aside_suppresses(_reading: &Reading) -> bool {
-        false
-    }
-
-    pub fn unread_hold_authorizes_continue(_reading: &Reading) -> bool {
-        false
     }
 }
 
@@ -516,17 +471,7 @@ fn utc_hm(epoch: f64) -> (u32, u32) {
 }
 
 
-pub const ERROR_SCREENS: &[(&str, &str)] = &[
-    ("api error", "api error"),
-    ("login prompt", "login prompt"),
-    ("connection error", "connection error"),
-    ("crash", "crash"),
-    ("out of context", "out of context"),
-];
-
 pub const SPINNER_SAYS: &str = "its pane shows a busy spinner: ";
-pub const SPINNER_STALE: &str = "its spinner has not moved for %d min (stale read or hung subagent): %s";
-
 fn is_api_error(line: &str) -> bool {
     let lower = line.to_lowercase();
     if let Some(at) = lower.find("api error:") { return line[at + "api error:".len()..].trim_start().chars().next().is_some(); }
@@ -578,13 +523,15 @@ fn error_screen(line: &str) -> Option<&'static str> {
     } else { None }
 }
 
+/// `(?:^|\s)[marks]\s*$`: the row ends in one of these marks, alone. `45%`, `</div>` and `C#` are words, no prompt.
+fn ends_in_lone_mark(line: &str, marks: &[char]) -> bool {
+    let row = line.trim_end();
+    row.strip_suffix(marks).is_some_and(|before| before.is_empty() || before.ends_with(char::is_whitespace))
+}
+
 fn is_composer(line: &str) -> bool {
-    let trimmed_end = line.trim_end();
     // `(?:^|\s)[❯>]\s*$`
-    if let Some(last) = trimmed_end.chars().last() {
-        if last == '❯' || last == '>' { return true; }
-    }
-    if trimmed_end.ends_with('❯') || trimmed_end.ends_with('>') { return true; }
+    if ends_in_lone_mark(line, &['❯', '>']) { return true; }
     // `│\s*>\s*│`
     if let Some(at) = line.find('│') {
         let rest = line[at + '│'.len_utf8()..].trim_start();
@@ -664,9 +611,8 @@ fn spinner_tokens(line: &str) -> bool {
         if c == '·' {
             let mut j = i + c.len_utf8();
             while j < bytes.len() && (bytes[j] as char).is_whitespace() { j += 1; }
-            if j < bytes.len() && ((bytes[j] as char) == '↓' || line[j..].starts_with('↑')) {
-                let arrow_len = if (bytes[j] as char) == '↓' { '↓'.len_utf8() } else { '↑'.len_utf8() };
-                j += arrow_len;
+            if j < bytes.len() && line[j..].starts_with(['↓', '↑']) {
+                j += '↓'.len_utf8();
                 while j < bytes.len() && (bytes[j] as char).is_whitespace() { j += 1; }
                 if j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
                     while j < bytes.len() && matches!(bytes[j] as char, '0'..='9' | '.' | ',') { j += 1; }
@@ -724,8 +670,7 @@ fn is_shell(line: &str) -> bool {
     let t = line.trim_end();
     if t.is_empty() { return false; }
     // `(?:^|\s)(?:\$|%|#)\s*$`
-    let last = t.chars().last().unwrap();
-    if matches!(last, '$' | '%' | '#') { return true; }
+    if ends_in_lone_mark(t, &['$', '%', '#']) { return true; }
     // `[\w.@-]+@[\w.-]+:[^$#%]*[$#%]\s*$`
     let t2 = t.trim_end_matches(|c: char| c.is_whitespace());
     if let Some(last2) = t2.chars().last() {
@@ -836,9 +781,13 @@ fn is_overlay(tail: &str) -> bool {
 
 pub fn pane_mark(tail: &str, settings: &PaneSettings) -> Option<(String, String)> {
     let prompts = &settings.prompts;
+    // A HELPER'S PAGE FIRST: its exact last line says what the pane is, whatever the chat it covers still shows above.
+    if let Some(page) = crate::cliprompt::asking(tail, prompts).filter(|p| p.helper_page()) {
+        return Some(("prompt".to_owned(), crate::cliprompt::blocked(page)));
+    }
     let lines: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
     // AT ITS EMPTY PROMPT: the turn reader's own reader decides first, so no bar under the box is ever the row found.
-    if lines.is_empty() || crate::cliprompt::at_idle_prompt(tail, &settings.idle).is_some() { return None; }
+    if lines.is_empty() || crate::cliprompt::at_idle_prompt(tail, &settings.idle, &settings.chrome).is_some() { return None; }
     let last = pane_status(&lines, &settings.chrome)?;
     let collapsed = last.split_whitespace().collect::<Vec<_>>().join(" ");
     let head: String = collapsed.chars().take(120).collect();
@@ -863,11 +812,31 @@ pub fn pane_mark(tail: &str, settings: &PaneSettings) -> Option<(String, String)
     if let Some(prompt) = crate::cliprompt::asking(tail, prompts) {
         return Some(("prompt".to_owned(), crate::cliprompt::blocked(prompt)));
     }
+    // THE TOP OF THE BOX AND NOTHING UNDER IT: the deciding row is a rule with the session's name in it, so the input
+    // box is there and its prompt was not yet drawn when the look was taken. That look says nothing: it begins a
+    // stretch as a still pane does, so a CLI that dies with its box half drawn is told once the stretch has stood.
+    if rules_off(&last) && !is_box_edge(&last) {
+        return Some((UNDRAWN.to_owned(), format!("its pane ends at the top of its input box, the prompt not yet drawn under it: {head}")));
+    }
+    // TOO NARROW TO READ: only the missing prompt depends on rows a narrow screen cuts or wraps, so a screen under
+    // `seats.orca_pane_min_cols` (its width read off the screen, fleetd_bones `screen_cols`) says nothing of it.
+    if let Some(cols) = fleetd_bones::seat_passes::screen_cols(tail).filter(|cols| *cols < settings.min_cols) {
+        return Some((NARROW.to_owned(), format!("its pane is {cols} columns wide, under {MIN_COLS_KEY} {}: too narrow to read whether it shows a prompt ({head})", settings.min_cols)));
+    }
     Some(("frozen".to_owned(), format!("its pane shows no prompt: {head}")))
 }
 
+/// The [`pane_mark`] kind of a screen too narrow to read: the pane sensor reads it UNKNOWN, never broken.
+pub const NARROW: &str = "narrow";
+
+/// The [`pane_mark`] kind of a screen caught before its input box was drawn whole: told only when it stands a whole stretch.
+pub const UNDRAWN: &str = "undrawn";
+
+/// Whether one look of a [`pane_mark`] kind says nothing of the seat.
+pub fn no_verdict(kind: &str) -> bool { kind == NARROW || kind == UNDRAWN }
+
 pub use fleetd_bones::seat_passes::spinner_stale;
-use fleetd_bones::seat_passes::{boxed_composer, PaneChrome};
+use fleetd_bones::seat_passes::{boxed_composer, is_box_edge, rules_off, PaneChrome};
 
 
 pub const ROWS_PER_SEAT: usize = 512;
@@ -884,8 +853,6 @@ pub const CLASSES: &[&str] = &[
     "api_error",
     "overloaded_error",
 ];
-
-pub const REFUSAL_CLASS: &str = "content refusal (%s)";
 
 pub const OVERSIZE_CLASS: &str = "request over its cap";
 
@@ -993,14 +960,7 @@ fn transient_text(text: &str) -> bool {
         || l.contains("econnreset")
         || l.contains("econnrefused")
         || l.contains("socket hang up")
-        || l.contains(" 500")
-        || l.contains(" 502")
-        || l.contains(" 503")
-        || l.contains(" 504")
-        || l.starts_with("500")
-        || l.starts_with("502")
-        || l.starts_with("503")
-        || l.starts_with("504")
+        || ["500", "502", "503", "504"].iter().any(|code| contains_word(&l, code))
         || l.contains("terminated")
 }
 
@@ -1616,6 +1576,9 @@ pub struct ApiReading {
     pub retry_after_s: Option<i64>,
     /// The provider the run names.
     pub provider: Option<String>,
+    /// The provider the seat's own record names, whether or not a request failed in the window: the zone a refusal's bare
+    /// reset is read in ([`turn_reading`]).
+    pub vendor: Option<String>,
     /// The run's error sign (cause), when one error.
     pub cause: Option<String>,
     /// The content-refusal code the run's sign carries, when it is a refusal (`refusal_of`), else None.
@@ -1649,6 +1612,7 @@ impl ApiReading {
             wait_until: None,
             retry_after_s: None,
             provider: None,
+            vendor: None,
             cause: None,
             refusal: None,
             since: run.since,
@@ -1710,8 +1674,9 @@ pub fn ledger_reading<'a>(seat: &str, now: f64, input: LedgerInput<'a>) -> ApiRe
                 "the seat's main session is not bound, so its requests cannot be counted as its own".to_owned(),
             );
         }
-        return ApiReading { reading: Reading::Healthy, ..ApiReading::healthy(0, ApiRun::default()) };
+        return ApiReading { reading: Reading::Healthy, vendor: input.provider_from_record, ..ApiReading::healthy(0, ApiRun::default()) };
     }
+    let vendor = input.provider_from_record.clone();
     let run = state.run(seat, floor, main);
     let count = run.count;
     let mut bar = settings.api_errors;
@@ -1811,6 +1776,7 @@ pub fn ledger_reading<'a>(seat: &str, now: f64, input: LedgerInput<'a>) -> ApiRe
         wait_until,
         retry_after_s,
         provider,
+        vendor,
         cause: if count > 0 { run.sign.clone() } else { None },
         refusal: refusal.clone(),
         since: run.since,
@@ -1877,7 +1843,8 @@ pub fn turn_reading(
                 ending.get("retry_after_s").and_then(|v| v.as_i64()).filter(|s| *s >= 0).map(|s| at + s as f64)
             };
             if kind == "rate limit" {
-                let zone = got.provider.as_deref().and_then(|p| vendor_zone(p, &settings.vendor_reset_zone));
+                // No failed request need be in the ledger.
+                let zone = got.provider.as_deref().or(got.vendor.as_deref()).and_then(|p| vendor_zone(p, &settings.vendor_reset_zone));
                 // The ending, not this tick, fixes the omitted date/year. Re-reading a wall after
                 // midnight or during grace must neither roll it forward nor lose the grace.
                 let (dated, unreadable) = ahead(text_reset(&full, at, zone.as_deref(), false), at);
@@ -1952,6 +1919,8 @@ pub struct PaneWatch {
     /// The last pane look for a seat, `(at, reading)` (`_look[seat]`); `reading.live` says it may not be held.
     pub look: std::collections::BTreeMap<String, (f64, PaneRecord)>,
     pub prompt_answers: std::collections::BTreeMap<String, std::collections::BTreeMap<String, PromptReply>>,
+    /// Whether the last tail read of a seat's pane showed Claude Code's account question; no entry when the last look read none.
+    pub account: std::collections::BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1988,16 +1957,32 @@ pub struct PaneSettings {
     pub prompts: Vec<crate::cliprompt::Prompt>,
     pub prompt_stall_s: f64,
     pub prompt_repeat_s: f64,
+    /// `seats.frame_stale_s`: how long the same screen of a helper's page must stand before Esc goes in ([`page_look`]). 0: never.
+    pub page_still_s: f64,
     /// `seats.pane_chrome_patterns`: the status bars a CLI draws under its composer, skipped as the box edge is.
     pub chrome: PaneChrome,
     /// The seat's CLI's `seats.vendor_cli_idle_marker` patterns (crate::cliprompt `markers_for`): a tail at that empty
     /// prompt is between turns whatever bar is under it. None: the rows decide, as before.
     pub idle: Vec<String>,
+    /// [`MIN_COLS_KEY`]: the narrowest screen, in columns, whose missing prompt reads frozen; a narrower one reads too
+    /// narrow to read (UNKNOWN). 0: every width is read (the rollback).
+    pub min_cols: usize,
+    /// Claude Code's account question, as (the rows a page may end above, its pages), for a seat that can stand at it: its pane is
+    /// read though no row is owed to it. None: another CLI's seat, read only with rows owed.
+    pub account: Option<(usize, crate::accountpage::Pages)>,
 }
+
+/// The one width under which a pane is too narrow to read: the pane host fits a narrower one (host/orca/fit.rs), and a
+/// narrower one still seen with no prompt row is unread here, never frozen.
+pub const MIN_COLS_KEY: &str = "seats.orca_pane_min_cols";
+
+/// The shipped [`MIN_COLS_KEY`]: the widest row the pane grammar must see whole to judge a pane, Claude Code's spinner
+/// (`✻ Pondering… (4m 32s · ↓ 114.0k tokens)`, 39 columns), fits; Devin's status bar (42 and up) already wraps below it.
+pub const MIN_COLS_DEFAULT: usize = 40;
 
 impl Default for PaneSettings {
     fn default() -> Self {
-        PaneSettings { pane_every_s: 60.0, pane_min_s: 600.0, prompts: Vec::new(), prompt_stall_s: 60.0, prompt_repeat_s: 900.0, chrome: PaneChrome::default(), idle: Vec::new() }
+        PaneSettings { pane_every_s: 60.0, pane_min_s: 600.0, prompts: Vec::new(), prompt_stall_s: 60.0, prompt_repeat_s: 900.0, page_still_s: 600.0, chrome: PaneChrome::default(), idle: Vec::new(), min_cols: MIN_COLS_DEFAULT, account: None }
     }
 }
 
@@ -2046,11 +2031,16 @@ where
     let Some(held) = held else {
         return PaneRecord { firing: None, why: owed_why, ..Default::default() };
     };
-    if !held {
+    let at_account = |tail: &str| settings.account.as_ref().map(|(rows, pages)| crate::accountpage::read(tail, *rows, pages).is_some());
+    watch.account.remove(seat);
+    let first = if held { None } else { settings.account.as_ref().map(|_| look()) };
+    if !held && !first.as_ref().and_then(|(tail, _)| at_account(tail.as_deref()?)).unwrap_or(false) {
+        if first.is_some_and(|(tail, _)| tail.is_some_and(|t| !t.trim().is_empty())) { watch.account.insert(seat.to_owned(), false); }
         watch.stuck.remove(seat);
         return benign("no rows are owed to it");
     }
-    let (tail, why) = look();
+    let (tail, why) = first.unwrap_or_else(&mut *look);
+    if let Some(at) = tail.as_deref().filter(|t| !t.trim().is_empty()).and_then(at_account) { watch.account.insert(seat.to_owned(), at); }
     let Some(tail) = tail else {
         return PaneRecord {
             firing: None,
@@ -2062,12 +2052,18 @@ where
     let shown = marked.as_ref().and_then(|(kind, _)| {
         if kind == "prompt" { crate::cliprompt::asking(&tail, &settings.prompts) } else { None }
     });
-    prompt_appearance(watch, seat, shown.map(|p| p.text.as_str()));
+    prompt_appearance(watch, seat, shown.map(|p| if p.helper_page() { PAGE_REPLY } else { p.text.as_str() }));
     let Some((kind, words)) = marked else {
         watch.stuck.remove(seat);
         return benign("a prompt is on the pane");
     };
-    if kind == "frozen" || kind == "busy" {
+    if let Some(page) = shown.filter(|p| p.helper_page()) {
+        return page_look(watch, seat, now, settings, &tail, page, &words, look, answer, live);
+    }
+    if kind == NARROW {
+        return unread(watch, seat, words);
+    }
+    if kind == "frozen" || kind == "busy" || kind == UNDRAWN {
         if let Some(turn) = live.as_mut().and_then(|turn| turn()) {
             watch.stuck.remove(seat);
             let row = words.split_once(": ").map_or(words.as_str(), |(_, row)| row);
@@ -2141,11 +2137,72 @@ where
                         watch.stuck.remove(seat);
                         benign("a prompt is on the pane")
                     }
+                    Some((mkind, mwords)) if mkind == NARROW => unread(watch, seat, mwords),
                     Some((mkind, mwords)) => stretch_starts(watch, seat, &again, &mkind, &mwords, now),
                 };
             }
             if let Some(s) = watch.stuck.get_mut(seat) { s.confirmed = true; }
             stuck_read(&kind, &words, now, &prior.since)
+        }
+    }
+}
+
+/// The one memory of what was pressed on a seat's helper pages, whichever of them shows: two of them are one stand.
+const PAGE_REPLY: &str = "a helper's page";
+
+/// A SEAT LEFT IN A HELPER'S PAGE. Esc goes in once per stand, through the same gated typer as an answer, and only
+/// when the same screen has stood `page_still_s` (Devin redraws its timers over a page while a turn or that helper
+/// runs) AND the seat's own hooks name no running turn: Esc on a finished helper's page while the turn runs was
+/// never seen, so it is never tried here. When the input box is not back after it, nothing more is pressed and the
+/// reading fires, which tells the seat's lead once.
+#[allow(clippy::too_many_arguments)]
+fn page_look<F>(watch: &mut PaneWatch, seat: &str, now: f64, settings: &PaneSettings, tail: &str, page: &crate::cliprompt::Prompt, words: &str, look: &mut F, answer: PromptAnswer<'_>, live: LiveTurn<'_>) -> PaneRecord
+where
+    F: FnMut() -> (Option<String>, Option<String>),
+{
+    let reply = watch.prompt_answers.get(seat).and_then(|all| all.get(PAGE_REPLY)).copied().unwrap_or_default();
+    let stretch = watch.stuck.get(seat).cloned();
+    if reply.open {
+        let (words, since) = stretch.map_or((words.to_owned(), reply.last_at), |s| (s.mark, s.since));
+        return firing_read(Some(words), Some(since));
+    }
+    let Some(since) = stretch.filter(|s| s.tail == tail).map(|s| s.since) else {
+        return stretch_starts(watch, seat, tail, "prompt", words, now);
+    };
+    let waits = |why: &str| PaneRecord { firing: Some(false), reading: Some(format!("{words}{why}")), ..Default::default() };
+    if settings.page_still_s <= 0.0 {
+        return if now - since < settings.pane_min_s { waits("") } else { firing_read(Some(format!("{words}; seats.frame_stale_s is 0, so no esc is pressed")), Some(since)) };
+    }
+    if now - since < settings.page_still_s {
+        return waits("");
+    }
+    if let Some(turn) = live.and_then(|turn| turn()) {
+        return waits(&format!("; its own hooks read a turn running ({turn}), so no esc is pressed"));
+    }
+    if reply.last_at > 0.0 && now - reply.last_at < settings.prompt_repeat_s {
+        return waits("; esc brought it back before and is not pressed again inside seats.blocking_prompt_repeat_s");
+    }
+    match look() {
+        (Some(again), _) if again == tail => {}
+        (Some(again), _) => return match pane_mark(&again, settings) {
+            Some((_, words)) => stretch_starts(watch, seat, &again, "prompt", &words, now),
+            None => { watch.stuck.remove(seat); benign("a prompt is on the pane") }
+        },
+        (None, why) => return PaneRecord { firing: None, why: Some(format!("the confirming re-read did not read: {}", why.unwrap_or_else(|| "the pane did not read".to_owned()))), ..Default::default() },
+    }
+    let left = answer.map_or_else(|| Err("no gated prompt typer is bound".to_owned()), |answer| answer(seat, page));
+    let stood = ((now - since) / 60.0) as i64;
+    let replies = watch.prompt_answers.entry(seat.to_owned()).or_default();
+    replies.insert(PAGE_REPLY.to_owned(), PromptReply { last_at: now, open: left.is_err(), typed: left.is_ok() });
+    match left {
+        Ok(_) => {
+            watch.stuck.remove(seat);
+            benign(&format!("it stood in a helper's page for {stood}m ({:?}); esc brought its input box back", page.text))
+        }
+        Err(why) => {
+            let words = format!("it stands in a helper's page since {stood}m ({:?}) and esc did not bring its input box back: {why}. Nothing more is pressed; look at its pane, `fleet seat key {seat} esc` goes back one page", page.text);
+            if let Some(stretch) = watch.stuck.get_mut(seat) { stretch.mark.clone_from(&words); }
+            firing_read(Some(words), Some(since))
         }
     }
 }
@@ -2156,6 +2213,12 @@ fn prompt_appearance(watch: &mut PaneWatch, seat: &str, current: Option<&str>) {
             if Some(question.as_str()) != current { reply.open = false; }
         }
     }
+}
+
+/// A screen that gives no verdict ([`no_verdict`]): UNKNOWN with its reason, no stretch kept, so nothing pages and nothing advises a relaunch.
+fn unread(watch: &mut PaneWatch, seat: &str, words: String) -> PaneRecord {
+    watch.stuck.remove(seat);
+    PaneRecord { firing: None, why: Some(words), ..Default::default() }
 }
 
 fn benign(words: &str) -> PaneRecord {
@@ -2354,31 +2417,10 @@ fn py_int(text: &str) -> Option<i64> {
 }
 
 
-const SKIP_FLAG: &str = "--dangerously-skip-permissions";
-const MODE_FLAG: &str = "--permission-mode";
-
-pub fn permission_mode(argv: &[String]) -> Option<String> {
-    let mut at = 0;
-    while at < argv.len() {
-        let word = &argv[at];
-        if word == "--" { break; }
-        if word == SKIP_FLAG { return Some("bypassPermissions".to_owned()); }
-        let eq = format!("{MODE_FLAG}=");
-        if let Some(rest) = word.strip_prefix(&eq) {
-            return if rest.is_empty() { None } else { Some(rest.to_owned()) };
-        }
-        if word == MODE_FLAG { return argv.get(at + 1).cloned(); }
-        at += 1;
-    }
-    None
-}
-
 /// The doctor's verdict words (`doctor.py` `FAULT`/`UNKNOWN`/`OK`/`NA`).
 pub const FAULT: &str = "FAULT";
 pub const DOCTOR_UNKNOWN: &str = "UNKNOWN";
 pub const OK: &str = "ok";
-pub const NA: &str = "NA";
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
     pub name: String,
@@ -2394,27 +2436,6 @@ impl Check {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct StateVerdict {
-    pub state: String,
-    pub reason: String,
-}
-
-pub fn doctor_state(seat: &str, verdict: &StateVerdict) -> Check {
-    if verdict.state == "Crashed" {
-        let mut c = Check::new("state", FAULT, format!("Crashed: {}", verdict.reason));
-        c.remedy = "resume it on its session".to_owned();
-        c.would_do = Some(format!("fleet seat resume {seat}"));
-        return c;
-    }
-    if verdict.state == "Unknown" {
-        let mut c = Check::new("state", DOCTOR_UNKNOWN, format!("Unknown: {}", verdict.reason));
-        c.remedy = format!("`fleet seat state {seat}` names the fact that did not read");
-        return c;
-    }
-    Check::new("state", OK, format!("{}: {}", verdict.state, verdict.reason))
-}
-
 pub fn doctor_skills_link(record: &serde_json::Map<String, serde_json::Value>, status: crate::home::SkillsLinkStatus, detail: &str) -> Check {
     use crate::home::SkillsLinkStatus as S;
     match status {
@@ -2423,54 +2444,6 @@ pub fn doctor_skills_link(record: &serde_json::Map<String, serde_json::Value>, s
         S::Ok => Check::new("skills-link", OK, detail.to_owned()),
         S::Noncanonical | S::Unknown => Check::new("skills-link", DOCTOR_UNKNOWN, detail.to_owned()),
     }
-}
-
-pub fn doctor_api_wait(sample: &serde_json::Value, now: f64) -> Option<String> {
-    let cause = sample.get("cause").and_then(|c| c.as_str());
-    let (turn, sep) = match cause {
-        Some(c) => match c.split_once(" #") {
-            Some((t, _m)) => (t.to_owned(), true),
-            None => (c.to_owned(), false),
-        },
-        None => (String::new(), false),
-    };
-    let provider_label = agy_label_turn(&turn, sep);
-    let why = if sep && turn == "turn error (rate limit)" {
-        "the last turn ended on a rate limit".to_owned()
-    } else if let Some(label) = provider_label {
-        format!("the last turn stopped on provider error {label}")
-    } else if sign_remedy(cause) == Some("wait") {
-        let head = cause.unwrap_or("");
-        let head = head.split_once(" #").map(|(h, _)| h).unwrap_or(head);
-        let mut it = head.splitn(2, ' ');
-        let status = it.next().unwrap_or("");
-        let kind = it.next().unwrap_or("");
-        if status == "429" || kind == "rate_limit_error" {
-            if status == "429" {
-                "upstream rate limit (HTTP 429)".to_owned()
-            } else { "upstream rate limit".to_owned() }
-        } else if status == "503" || status == "529" {
-            format!("upstream overload (HTTP {status})")
-        } else { "upstream overload".to_owned() }
-    } else {
-        return None;
-    };
-    let deadline = sample.get("wait_until").and_then(as_f64_nonbool);
-    if let Some(d) = deadline {
-        let reset = crate::pytext::epoch_ts(d);
-        let reached = if d > now { "not reached" } else { "past" };
-        return Some(format!(
-            "{why}; {} {reset} ({reached})",
-            if provider_label.is_some() { "retry not before" } else { "reported retry time" }
-        ));
-    }
-    Some(format!("{why}; no retry time was proved"))
-}
-
-fn agy_label_turn(turn: &str, sep: bool) -> Option<&'static str> {
-    if !sep { return None; }
-    let inner = turn.strip_prefix("turn error (provider ")?.strip_suffix(')')?;
-    AGY_FAILURE_LABELS.iter().find(|(_, label)| *label == inner).map(|(_, label)| *label)
 }
 
 
@@ -2920,6 +2893,20 @@ pub fn tail_wall_state(tail: &str, pattern: &str, turn_end: Option<&str>, zone: 
     }
 }
 
+/// A seat's line by the wall its CLI's own store states ([`crate::opencodestore::wall`]), in [`tail_wall_state`]'s words.
+pub fn own_wall_state(wall: &WallReset) -> (&'static str, String) {
+    match &wall.banner {
+        Some(banner) if !wall.passed => (crate::state::LINE_REFUSING, format!("its own store says: {banner}")),
+        _ => (crate::state::LINE_CLEAR, wall.why.clone()),
+    }
+}
+
+/// [`wall_holds_typing`] over the wall its CLI's own store states: held to its end, free after it.
+pub fn own_wall_holds(wall: &WallReset) -> Option<(String, String)> {
+    let banner = wall.banner.as_deref().filter(|_| !wall.passed)?;
+    Some((format!("it is walled: its own store says: {banner}"), format!("pane-wall:{}", banner_digest(banner))))
+}
+
 pub fn wall_holds_typing(record: &serde_json::Map<String, serde_json::Value>, settings: &dyn crate::recipe::Settings, screen: &str, now: f64, meter: Option<Meter<'_>>, told: Option<&str>) -> Option<(String, String)> {
     if record.get("harness").and_then(serde_json::Value::as_str) != Some(crate::recipe::VENDOR_CLI) {
         return None;
@@ -2928,9 +2915,11 @@ pub fn wall_holds_typing(record: &serde_json::Map<String, serde_json::Value>, se
     let banner = reset.banner.as_deref().filter(|_| !reset.passed)?;
     let digest = banner_digest(banner);
     let told_at = told.filter(|t| t.ends_with(&format!("|{digest}"))).and_then(|t| t.split('|').nth(1)?.parse::<f64>().ok());
-    // A countdown with no clock re-counts from every read, so the reset told at first sight is the one that passes.
+    // A countdown with no clock re-counts from every read, so the reset told at first sight is the one that passes. A
+    // clock with no day reads as the new day's after midnight, so this banner's told reset frees it when it is earlier
+    // (the rule [`WallWatcher::forget_passed`] keeps for the statement).
     let at = match (reset.zone.is_some(), reset.at, told_at) {
-        (true, Some(at), _) => Some(at),
+        (true, Some(at), told) => Some(told.map_or(at, |told| at.min(told))),
         (_, _, Some(told)) => Some(told),
         (_, Some(at), None) => Some(at),
         (_, None, None) => reset.banner.as_deref().and_then(quota_window).zip(meter).and_then(|(w, m)| m(&w)).filter(|at| at.is_finite()),
@@ -2990,11 +2979,18 @@ impl WallWatcher {
     pub fn observe(&mut self, seat: &str, record: &serde_json::Map<String, serde_json::Value>, settings: &dyn crate::recipe::Settings, screen: &str, now: f64, meter: Option<Meter<'_>>) -> Option<WallReset> {
         let (pattern, turn_end) = (crate::recipe::wall_regex(record, settings).ok().flatten(), crate::recipe::turn_end(record));
         let reset = current_wall(record, settings, screen, now, meter);
+        if reset.banner.is_none() && ran_past(screen, pattern.as_deref(), turn_end) {
+            self.forget_passed(seat, screen, now, None);
+            self.lift_ran_past(seat, now);
+            return None;
+        }
+        self.observe_read(seat, reset, screen, now)
+    }
+
+    /// [`Self::observe`]'s once-per-banner rule over a wall already read: a pane's, or the seat's own store's.
+    pub fn observe_read(&mut self, seat: &str, reset: WallReset, screen: &str, now: f64) -> Option<WallReset> {
         if reset.banner.is_none() || reset.passed {
             self.forget_passed(seat, screen, now, reset.banner.as_deref());
-            if reset.banner.is_none() && ran_past(screen, pattern.as_deref(), turn_end) {
-                self.lift_ran_past(seat, now);
-            }
             return None;
         }
         let digest = banner_digest(reset.banner.as_deref().unwrap_or(""));
@@ -3027,7 +3023,6 @@ fn banner_digest(banner: &str) -> String {
 
 fleetd_infra::heap_size!(ApiRow; sign, session);
 fleetd_infra::heap_size!(ApiState; seats, retry, retry_s, provider);
-
 
 #[cfg(test)]
 mod v1_tests {
@@ -3074,8 +3069,8 @@ mod prompt_block_tests {
     /// A Devin seat's pane settings: the shipped chrome and Devin's shipped empty-prompt marker.
     fn pane_settings() -> PaneSettings {
         PaneSettings {
-            pane_every_s: 0.0, pane_min_s: 600.0, prompts: rows(), prompt_stall_s: 300.0, prompt_repeat_s: 900.0, chrome: PaneChrome::default(),
-            idle: crate::cliprompt::markers_for(&idle_words(), Some("devin")),
+            pane_every_s: 0.0, pane_min_s: 600.0, prompts: rows(), prompt_stall_s: 300.0, prompt_repeat_s: 900.0, page_still_s: 600.0, chrome: PaneChrome::default(),
+            idle: crate::cliprompt::markers_for(&idle_words(), Some("devin")), min_cols: MIN_COLS_DEFAULT, account: None,
         }
     }
 
@@ -3143,7 +3138,7 @@ mod prompt_block_tests {
     #[test]
     fn shipped_trust_and_bypass_pages_read_blocked_and_never_reach_the_typer() {
         const BYPASS: &str = "WARNING: Claude Code running in Bypass Permissions mode\n\n \u{276f} 1. No, exit\n   2. Yes, I accept\n\n enter to confirm \u{b7} esc to cancel\n";
-        let doc: serde_json::Value = serde_json::from_str(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))).unwrap();
         let shipped: Vec<crate::cliprompt::Prompt> = doc["keys"][crate::cliprompt::KEY]["default"].as_array().unwrap().iter()
             .filter_map(|r| r.as_str()).filter_map(crate::cliprompt::Prompt::parse).collect();
         assert!(shipped.len() > 8, "the shipped table was read: {}", shipped.len());
@@ -3244,9 +3239,9 @@ mod prompt_block_tests {
     #[test]
     fn a_devin_pane_at_its_empty_prompt_reads_between_turns_whatever_bar_is_under_it() {
         let devin = crate::cliprompt::markers_for(&idle_words(), Some("devin"));
-        assert!(crate::cliprompt::at_idle_prompt(DEVIN_IDLE_1219, &devin).is_some(), "the shared reader sees the empty prompt: {devin:?}");
+        assert!(crate::cliprompt::at_idle_prompt(DEVIN_IDLE_1219, &devin, PaneChrome::shipped()).is_some(), "the shared reader sees the empty prompt: {devin:?}");
         assert_eq!(pane_mark(DEVIN_IDLE_1219, &pane_settings()), None, "a Devin pane at its empty prompt is between turns");
-        assert!(crate::cliprompt::at_idle_prompt(DEVIN_TURN_1219, &devin).is_none(), "a turn in flight is not the empty prompt");
+        assert!(crate::cliprompt::at_idle_prompt(DEVIN_TURN_1219, &devin, PaneChrome::shipped()).is_none(), "a turn in flight is not the empty prompt");
         let turn = pane_mark(DEVIN_TURN_1219, &pane_settings());
         assert!(turn.as_ref().is_none_or(|(k, _)| k == "busy"), "a working Devin pane reads busy or healthy, never frozen: {turn:?}");
         assert!(pane_mark(DEVIN_STALE_1219, &pane_settings()).is_some_and(|(k, w)| k == "frozen" && w.contains("some output that stopped")),
@@ -3258,6 +3253,76 @@ mod prompt_block_tests {
         assert!(pane_mark(DEVIN_IDLE_1219, &neither).is_some_and(|(k, _)| k == "frozen"), "no marker and no chrome: the bar is the row found");
         // Another CLI's seat is read against its own word only: Devin's prompt on a grok seat's pane is no grok prompt.
         assert!(crate::cliprompt::markers_for(&idle_words(), Some("grok")).iter().all(|m| !m.contains("Ask Devin")));
+    }
+
+    const DEVIN_NARROW_1222: &str = concat!(
+        " ● ~/work/demo/seat…\n",
+        "─ Review assigned… ─\n",
+        "❭ Ask Devin to bui…\n",
+        "────────────────────\n",
+        "SWE-2 Flash High ·\n",
+        "bypass · 96\n",
+        "subagents ↓\n",
+    );
+    /// The same pane drawn 10 columns wide (synthetic, from the 20-column read): the prompt is cut inside Devin's own word.
+    const DEVIN_NARROWER: &str = "● ~/dev/…\n─ Revi… ─\n❭ Ask De…\n──────────\nSWE-2\nFlash\nHigh ·\nbypass ·\n96\nsubagents\n↓\n";
+    // danger: refusal: a relaunch advised for a live seat cuts its context and its helpers.
+    /// TOOTH: a screen caught with the rule Claude Code writes a session's name into as its deciding row was called
+    /// "shows no prompt". That bar is the top of the input box: the prompt is not yet drawn under it, so the look says
+    /// nothing. A shell under it, and a still pane with no such bar, are still told.
+    #[test]
+    fn a_named_bar_is_the_box_not_yet_drawn_and_a_dead_pane_is_still_told() {
+        let bar = format!("{} lead-claude-next \u{2282}(\u{25dc}\u{25d2}\u{25dd})\u{2283} \u{2500}", "\u{2500}".repeat(60));
+        let kind = |tail: String| pane_mark(&tail, &pane_settings()).map(|(kind, _)| kind);
+        for tail in [format!("work output\n{bar}\n"), format!("{bar}\n")] {
+            let read = kind(tail.clone());
+            assert!(read.as_deref().is_none_or(|k| k == "undrawn"), "{read:?}: {tail}");
+            let looks = still_looks(&tail, &pane_settings());
+            assert_eq!(looks[0].firing, Some(false), "one look at a half-drawn box says nothing: {tail}");
+            assert!(looks.iter().any(|r| r.firing == Some(true)), "one that stands the whole stretch is told: {tail}");
+        }
+        assert_eq!(kind(format!("{bar}\nuser@host:~$ \n")).as_deref(), Some("error"), "a shell under the bar: the CLI is gone");
+        assert_eq!(kind("work output\nsome output that stopped\n".to_owned()).as_deref(), Some("frozen"), "no bar: still told");
+    }
+
+    /// A 20-column pane whose screen shows no prompt row at all: what it is doing cannot be read off a screen this narrow.
+    const NARROW_NO_PROMPT: &str = "─ Review assigned… ─\nsome output that st\nopped here\n────────────────────\nSWE-2 Flash High ·\nbypass\n";
+
+    /// Thirty minutes of looks, one a minute, at a still pane showing `tail`, a row owed: every reading.
+    fn still_looks(tail: &str, settings: &PaneSettings) -> Vec<PaneRecord> {
+        let mut watch = PaneWatch::default();
+        (0..=30).map(|i| {
+            let mut look = || (Some(tail.to_owned()), None);
+            let mut owed = || (Some(true), None);
+            pane_reading(&mut watch, "devin-seat", 1000.0 + 60.0 * f64::from(i), settings, &mut look, &mut owed, None, None)
+        }).collect()
+    }
+
+    /// TOOTH. The empty-prompt reader counted its bottom four rows and the wrapped bar filled them, so the composer row
+    /// was never looked at and the bar's last fragment was the row found. A prompt cut at the pane's edge is the
+    /// prompt; a pane too narrow to show one reads UNKNOWN (too narrow to read), never broken; a narrow pane whose own
+    /// rows show an error or a shell still reads broken.
+    #[test]
+    fn a_narrow_pane_at_its_cut_prompt_is_between_turns_and_one_too_narrow_to_read_is_never_broken() {
+        let devin = crate::cliprompt::markers_for(&idle_words(), Some("devin"));
+        for (name, pane) in [("20 columns", DEVIN_NARROW_1222), ("10 columns", DEVIN_NARROWER)] {
+            assert!(crate::cliprompt::at_idle_prompt(pane, &devin, PaneChrome::shipped()).is_some(), "{name}: the shared empty-prompt reader (turn and pane) sees the cut prompt");
+            assert_eq!(pane_mark(pane, &pane_settings()), None, "{name}: a Devin pane at its cut prompt is between turns");
+            let read = still_looks(pane, &pane_settings());
+            assert!(read.iter().all(|r| r.firing == Some(false)), "{name}: never paged, never unread: {read:?}");
+        }
+        let read = still_looks(NARROW_NO_PROMPT, &pane_settings());
+        assert!(read.iter().all(|r| r.firing != Some(true)), "a pane too narrow to read is never paged broken: {read:?}");
+        assert!(read.iter().all(|r| r.firing.is_none() && r.why.as_deref().is_some_and(|w| w.contains("too narrow to read"))),
+            "a pane too narrow to read reads UNKNOWN and says why: {read:?}");
+        // The evidence that does not need the prompt row still reads at any width: an error screen, a shell where the CLI was.
+        for (name, pane) in [("api error", "────────────────────\nAPI Error: 500 {\"ty…\n"), ("shell", "────────────────────\nop@box:~/dev$ \n")] {
+            let read = still_looks(pane, &pane_settings());
+            assert_eq!(read[0].firing, Some(true), "{name}: a narrow pane's own error still pages at once: {read:?}");
+        }
+        // A wide pane with no prompt is read as it was: frozen, paged past bones.seathealth.pane_min.
+        let wide = format!("{}\nsome output that stopped\n{}\n", "─".repeat(80), "─".repeat(80));
+        assert!(still_looks(&wide, &pane_settings()).iter().any(|r| r.firing == Some(true) && r.reading.as_deref().is_some_and(|w| w.contains("its pane shows no prompt"))));
     }
 
     /// TOOTH: a working seat's pane tail is a spinner line, the composer `❯`, then the input box's bottom edge — and the box edge is the last non-empty row, so `pane_status` fell back to `lines.last()` and the seat paged as frozen with no prompt while it was taking turns.
@@ -3288,7 +3353,7 @@ mod prompt_block_tests {
         assert!(answered.answer.is_some() && named.answer.is_none(), "the fixture rows: {answered:?} {named:?}");
         let settings = PaneSettings {
             pane_every_s: 0.0, pane_min_s: 600.0,
-            prompts: vec![answered, named.clone()], prompt_stall_s: 300.0, prompt_repeat_s: 900.0, chrome: PaneChrome::default(), idle: Vec::new(),
+            prompts: vec![answered, named.clone()], prompt_stall_s: 300.0, prompt_repeat_s: 900.0, page_still_s: 600.0, chrome: PaneChrome::default(), idle: Vec::new(), min_cols: MIN_COLS_DEFAULT, account: None,
         };
         let typed = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let log = typed.clone();
@@ -3333,6 +3398,48 @@ mod prompt_block_tests {
         assert_eq!(calls.get(), 0, "a row with no `=>` never gets keys: {fired:?}");
         assert!(fired.reading.as_deref().is_some_and(|r| r.contains("blocked at a CLI prompt")),
             "the named-only dialog still reads blocked and pages: {fired:?}");
+    }
+
+    // danger: stuck: a seat stands in its helper's page for good, or Esc goes into a pane whose turn still runs and ends it.
+    /// Esc goes to a helper's page once, after the same screen stood page_still_s, with no turn running by the seat's hooks; one
+    /// that did not bring the input box back is never tried again on that stand, and the reading fires with why.
+    #[test]
+    fn a_helpers_page_gets_esc_once_after_it_stood_still_and_none_while_a_turn_runs() {
+        use crate::cliprompt::tests::HelperPane;
+        struct Keys(serde_json::Value);
+        impl crate::host::Settings for Keys {
+            fn get(&self, key: &str) -> Result<serde_json::Value, String> { if key == crate::cliprompt::KEY { Ok(self.0.clone()) } else { Err(key.to_owned()) } }
+        }
+        let prompts = crate::cliprompt::table(&Keys(serde_json::json!(["Yes, proceed"])));
+        let settings = PaneSettings { prompts, ..pane_settings() };
+        let page = HelperPane::finished();
+        let run = |screens: &dyn Fn(f64) -> String, running: bool, result: Result<String, String>| {
+            let typed = std::cell::RefCell::new(Vec::new());
+            let (mut watch, mut last, mut fired) = (PaneWatch::default(), PaneRecord::default(), 0);
+            for minute in 0..=40 {
+                let now = 1000.0 + 60.0 * f64::from(minute);
+                let mut look = || (Some(screens(now)), None);
+                let mut owed = || (Some(true), None);
+                let mut answer = |_: &str, p: &crate::cliprompt::Prompt| { typed.borrow_mut().push((now, p.spelled.clone())); result.clone() };
+                let mut live = || running.then(|| "a call is open".to_owned());
+                last = pane_reading(&mut watch, "devin-seat", now, &settings, &mut look, &mut owed, Some(&mut answer), Some(&mut live));
+                fired += usize::from(last.firing == Some(true));
+            }
+            (typed.into_inner(), last, fired)
+        };
+        let still = |_: f64| page.clone();
+        let (typed, last, fired) = run(&still, false, Err("its input box is not back; esc was pressed 2 time(s) and no more".into()));
+        assert_eq!(typed, [(1600.0, "esc".to_owned())], "once, at seats.frame_stale_s: {last:?}");
+        assert!(fired == 31 && last.since == Some(1000.0) && last.reading.as_deref().is_some_and(|r| r.contains("not back")), "one episode, with why: {fired} {last:?}");
+        let (typed, last, fired) = run(&still, true, Ok(String::new()));
+        assert!(typed.is_empty() && fired == 0, "a running turn gets no esc: {typed:?} {last:?}");
+        let (typed, last, fired) = run(&|now| format!("Running tools {now}\n{page}"), false, Ok(String::new()));
+        assert!(typed.is_empty() && fired == 0, "a screen that still changes gets no esc: {typed:?} {last:?}");
+        // Failed in one page and shown the next: still the same stand, no second try.
+        let (typed, last, _) = run(&|now| if now <= 1600.0 { page.clone() } else { HelperPane::list() }, false, Err("not back".into()));
+        assert_eq!(typed.len(), 1, "{last:?}");
+        let (typed, _, fired) = run(&|now| if now <= 1600.0 { page.clone() } else { HelperPane::chat() }, false, Ok(String::new()));
+        assert_eq!((typed.len(), fired), (1, 0));
     }
 
     #[test]

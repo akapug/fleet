@@ -9,7 +9,7 @@
 //!   `servicetier`, `start-rehearsal`).
 
 use crate::door::{Channel, DoorSettings, PreFlipGateReport, ProcSnapshot};
-use crate::follow::{DigestHandoverProbe, FollowSettings, HandoverPreconditions, HandoverProbe};
+use crate::follow::{FollowSettings, HandoverPreconditions, HandoverProbe};
 use crate::{validate_sha, ReleaseError, ReleaseSettings};
 use fleetd_infra::fs::read_regular;
 use serde::{Deserialize, Serialize};
@@ -20,45 +20,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-
-/// Parsed process metadata read from `/proc/<pid>/{stat,cmdline,cwd}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProcInfo {
-    pub pid: u32,
-    pub comm: String,
-    pub state: char,
-    pub utime_ticks: u64,
-    pub stime_ticks: u64,
-    pub cmdline: Vec<String>,
-    pub cwd: Option<String>,
-}
-
-/// Read `/proc/<pid>/stat`, `/proc/<pid>/cmdline`, and `/proc/<pid>/cwd` under `proc_root`.
-pub fn read_proc_info(proc_root: &Path, pid: u32) -> Result<ProcInfo, ReleaseError> {
-    let dir = proc_root.join(pid.to_string());
-    let stat_raw = String::from_utf8(read_regular(&dir.join("stat"))?)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let (comm, state, utime_ticks, stime_ticks) = parse_proc_stat(&stat_raw).ok_or_else(|| {
-        ReleaseError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("malformed /proc/{pid}/stat"),
-        ))
-    })?;
-
-    let cmdline = match read_regular(&dir.join("cmdline")) {
-        Ok(bytes) => parse_proc_cmdline(&bytes),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(err) => return Err(ReleaseError::Io(err)),
-    };
-
-    let cwd = match fs::read_link(dir.join("cwd")) {
-        Ok(path) => Some(path.display().to_string()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(ReleaseError::Io(err)),
-    };
-
-    Ok(ProcInfo { pid, comm, state, utime_ticks, stime_ticks, cmdline, cwd })
-}
 
 /// Parse `/proc/<pid>/stat`, handling spaces and parentheses inside `(comm)`.
 pub fn parse_proc_stat(raw: &str) -> Option<(String, char, u64, u64)> {
@@ -394,18 +355,6 @@ pub fn probe_handover_once(estate_root: &Path, proc_root: &Path, pid: u32, elaps
     let ready = read_ready_record(estate_root, settings);
     let proc_cwd = fs::read_link(proc_root.join(pid.to_string()).join("cwd")).ok().map(|p| p.display().to_string());
     HandoverProbe { elapsed_secs, ready_sha: ready.as_ref().and_then(|r| r.sha.clone()), ready_flag: ready.as_ref().is_some_and(|r| r.ready), proc_cwd }
-}
-
-/// Take one digest-only warm handover observation: active unit `MainPID`, `run/ready.json`, and `/proc/<pid>/{cwd,exe}`.
-pub fn probe_digest_handover_once(estate_root: &Path, proc_root: &Path, unit_name: &str, elapsed_secs: u64, settings: &FollowSettings, inspector: &dyn UnitInspector) -> Result<DigestHandoverProbe, ReleaseError> {
-    let active_main_pid = inspector.unit_main_pid(unit_name)?;
-    let ready = read_ready_record(estate_root, settings);
-    let read_proc_link = |name: &str| active_main_pid.and_then(|pid| fs::read_link(proc_root.join(pid.to_string()).join(name)).ok()).map(|p| p.display().to_string());
-    Ok(DigestHandoverProbe {
-        elapsed_secs, active_main_pid, ready_pid: ready.as_ref().and_then(|r| r.pid),
-        ready_sha: ready.as_ref().and_then(|r| r.sha.clone()), ready_flag: ready.as_ref().is_some_and(|r| r.ready),
-        proc_cwd: read_proc_link("cwd"), proc_exe: read_proc_link("exe"),
-    })
 }
 
 /// Count currently active `fleet-call-*.scope` units via `UnitInspector`.

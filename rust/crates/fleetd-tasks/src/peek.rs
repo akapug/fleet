@@ -120,18 +120,20 @@ fn resolve(cx: &Cx, root: &Path, word: &str) -> Result<String, String> {
 }
 
 /// The peek area's activity lock: reuse and removal share it, so a drop never acts on evidence a reuse just refreshed.
-fn activity(cx: &Cx, root: &Path) -> Option<fleetd_infra::fs::LockGuard> {
+fn activity(cx: &Cx, root: &Path) -> Result<fleetd_infra::fs::LockGuard, String> {
+    let lock = area(root).join(ACTIVITY);
     let deadline = Instant::now()
         .checked_add(cx.st.ledger.lock_wait)
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
-    fleetd_infra::fs::LockGuard::exclusive_until(&area(root).join(ACTIVITY), deadline, POLL).ok()
+    fleetd_infra::fs::LockGuard::exclusive_until(&lock, deadline, POLL)
+        .map_err(|e| fleetd_infra::fs::lock_refusal(&lock, &e, "peek activity lock unavailable: another peek holds it"))
 }
 
 fn peek(cx: &Cx, root: &Path, word: &str) -> Result<Room, String> {
     let sha = resolve(cx, root, word).map_err(|err| format!("fab work: peek cannot resolve '{word}' — {err}"))?;
     let place = area(root);
     std::fs::create_dir_all(&place).map_err(|e| format!("fab work: cannot create peek area {} — {}", place.display(), crate::text::strerror(&e)))?;
-    let _held = activity(cx, root).ok_or("fab work: peek activity lock unavailable")?;
+    let _held = activity(cx, root).map_err(|why| format!("fab work: {why}"))?;
     let path = place.join(&sha[..12]);
     let listed = cx.git.call(root, &["worktree", "list", "--porcelain", "-z"], crate::git::How { raw: true, read: true, ..Default::default() });
     let rooms = crate::board::worktrees(&listed).map_err(|e| format!("fab work: peek identity UNKNOWN; room retained: {e}"))?;
@@ -207,8 +209,9 @@ fn drop_room(cx: &Cx, root: &Path, candidate: &Path, target: &str, panes: Panes)
         let next = retire::next_command(root, candidate, "observation", None);
         return (1, vec![format!("fab work: no peek container at {} — nothing to drop; next: {next}", place.display())]);
     }
-    let Some(_held) = activity(cx, root) else {
-        return (1, vec![format!("fab work: {}", retire::kept_line(root, &path, &Keep::Unknown("peek activity lock unavailable".into()), None))]);
+    let _held = match activity(cx, root) {
+        Ok(held) => held,
+        Err(why) => return (1, vec![format!("fab work: {}", retire::kept_line(root, &path, &Keep::Unknown(why), None))]),
     };
     let phantom = retire::absent(&path);
     let mut observe = || -> Result<retire::Snap, Keep> {
@@ -220,7 +223,7 @@ fn drop_room(cx: &Cx, root: &Path, candidate: &Path, target: &str, panes: Panes)
         retire::snapshot(cx, root, &path, &Want { kind: "peek", phantom, lease_lock: None })
     };
     let mut last = |_: &retire::Snap| Ok(());
-    let mut remove = |snap: &retire::Snap| if snap.phantom { remove_record(snap) } else { retire::remove_room(cx, root, snap, None) };
+    let mut remove = |snap: &retire::Snap| if snap.phantom { remove_record(snap) } else { retire::remove_room(cx, root, snap, None, false) };
     let done = retire::retire(cx, root, &path, &mut observe, &mut last, &mut remove);
     if done.retired {
         clear_holds(&place, &path);
@@ -390,7 +393,7 @@ mod hardening_w3_tests {
         st.ledger.lock_wait = Duration::MAX;
         let cx = Cx::new(&st, &dir);
         let guard = activity(&cx, &root);
-        assert!(guard.is_some());
+        assert!(guard.is_ok(), "{:?}", guard.as_ref().err());
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }

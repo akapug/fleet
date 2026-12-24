@@ -17,6 +17,7 @@ use serde_json::{json, Map, Value};
 
 use super::store_dir;
 use crate::effects::ValidatedEffect;
+use crate::settle::owner_provenance::Ledgers;
 
 /// The effect a SessionStart(compact) answer stages for its fold's score ([`settle_score`]).
 pub const SCORE: &str = "powercompact_score";
@@ -30,6 +31,20 @@ pub(super) struct Fold<'a> {
     pub witness: &'a str,
     pub transcript: &'a str,
     pub asked_at: f64,
+    pub global_dir: &'a Path,
+    pub settings: &'a BTreeMap<String, Value>,
+}
+
+/// The carried owner words a send record shows fleet typed into the pane (panetyped.jsonl, the resume-turn digests, the
+/// relay texts): the harness stamps such a send as it stamps his own keys, so only the sender's record tells them apart.
+/// Never by what the words say; a send nothing recorded is not counted, nor one a record that does not read leaves unknown.
+fn machine_words(fold: &Fold<'_>, words: &[Value]) -> usize {
+    let ledgers = Ledgers::new(fold.global_dir, fold.settings);
+    let text = |w: &Value, k: &str| w.get(k).and_then(Value::as_str).map(str::to_string);
+    words
+        .iter()
+        .filter(|w| ledgers.fleet_typed_words(&text(w, "text").unwrap_or_default(), text(w, "ts").as_deref(), Some(fold.session)) == Some(true))
+        .count()
 }
 
 /// `score_compaction` (with `score_unverified_fold`'s empty manifest when `manifest` is None): the fold's row, measured
@@ -61,8 +76,11 @@ pub(super) fn effect(fold: &Fold<'_>, manifest: Option<&Map<String, Value>>, del
     tasks.sort();
     tasks.dedup();
     let text = |k: &str, default: &str| m.get(k).map(|v| super::owners::py_str(Some(v), "")).filter(|s| !s.is_empty()).unwrap_or_else(|| default.to_string());
+    let machine = machine_words(fold, &items("owner_words"));
+    let findings: Vec<String> = (machine > 0).then(|| format!("machine text among the owner's words: {machine}")).into_iter().collect();
     let row = json!({
         "v": 1,
+        "findings": findings,
         "seat": text("seat", fold.seat),
         "family": text("family", fold.family),
         "session_id": text("session_id", fold.session),
@@ -71,7 +89,7 @@ pub(super) fn effect(fold: &Fold<'_>, manifest: Option<&Map<String, Value>>, del
         "status": status,
         "reason": if reason.is_empty() && status == "ok" { "verified" } else { reason },
         "fidelity": {
-            "owner_words_kept": kept(&words), "owner_words_total": words.len(),
+            "owner_words_kept": kept(&words), "owner_words_total": words.len(), "owner_words_machine": machine,
             "obligations_kept": kept(&obligations), "obligations_total": obligations.len(),
             "relayed_kept": kept(&relayed), "relayed_total": relayed.len(),
             "recent_tail_kept": kept(&tail_texts), "recent_tail_total": tail_texts.len(),
@@ -152,6 +170,9 @@ pub fn settle_score(state_root: &Path, effect: &ValidatedEffect, fold_wait: Dura
     let mut row = row.clone();
     let transcript = effect.args.get("transcript").and_then(Value::as_str).unwrap_or("");
     let bound = fold_scan_bound(settings);
+    // A caller's zero stays zero (it does not wait); else the setting may only lengthen the wait.
+    let set = settings.get("carry.fold_wait_s").or_else(|| crate::facts::catalog_default("carry.fold_wait_s")).and_then(Value::as_u64).unwrap_or(0);
+    let fold_wait = if fold_wait.is_zero() { fold_wait } else { fold_wait.max(Duration::from_secs(set)) };
     let marks = settled_marks(transcript, row.get("asked_at").and_then(Value::as_f64).filter(|at| *at > 0.0), fold_wait, bound);
     row.insert("fold_id".into(), Value::String(marks.fold.unwrap_or_default()));
     row.insert("after_fold".into(), Value::String(marks.after.unwrap_or_default()));

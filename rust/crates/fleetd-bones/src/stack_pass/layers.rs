@@ -1,4 +1,5 @@
 
+use fleetd_infra::filecache::FileStamp;
 use super::{fab_items, fmt_g, queue_coverage, queue_hold, summarize_fab, FabSettings, LayerState, QueueCoverage, QueueHold, StackItem};
 use crate::clock::{hold, Body, Ctx, Mount, Outcome};
 use crate::kernel::secs;
@@ -9,7 +10,6 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read as _, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -42,8 +42,7 @@ pub struct Sources {
     pub fab: Option<Read<Value>>,
     /// The `fab whoami` shell-binding probe (`stack.fab.shell_probe`, `stack.fab.probe_cwd`, `stack.fab_timeout_s`).
     pub fab_bind: Option<Read<BindProbe>>,
-    pub land: Option<Read<LandQueue>>,
-    pub main: Option<Read<MainVerdict>>,
+    pub land: Option<Read<LandPace>>,
     pub live: Option<Read<LiveLag>>,
     pub seat_releases: Option<Read<SeatReleases>>,
     pub routes: Option<Read<Unanswered>>,
@@ -52,92 +51,39 @@ pub struct Sources {
     pub memory: Option<Read<super::Read<Vec<super::Read<super::CarryRecord>>>>>,
     /// The memory layer's fold-window leg: every live seat's newest session transcript bytes.
     pub session_sizes: Option<Read<super::Read<Vec<super::SessionSize>>>>,
+    /// The hub layer's seat memory leg: every live seat's process memory beside its family's ceiling.
+    pub seat_memory: Option<Read<Vec<super::SeatMemory>>>,
     pub esteem: Option<Read<super::Read<super::EsteemReading>>>,
     pub lanes: Option<Read<Lanes>>,
+    pub rooms: Option<Read<Rooms>>,
     pub census: Option<Read<Census>>,
-    pub settings_owed: Option<Read<u64>>,
+    pub settings_owed: Option<Read<SettingsOwed>>,
     pub default_off: Option<Read<DefaultOffCensus>>,
 }
 
-/// One rolling window of the land queue's terminal answers (duty 4's queue_metrics windows).
+/// The settings reader exceptions still owed on the follower's `origin/main`, and the ref they were counted on.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct LandWindow { pub hours: f64, pub answers: u64, pub pushed: u64, pub red: u64, pub conflict: u64 }
+pub struct SettingsOwed {
+    pub n: u64,
+    /// The tree read: `origin/main` at its sha. Empty names no tree.
+    pub tree: String,
+}
 
-/// One red terminal answer's evidence: when, whose, and the tests its detail names — the new reds beside the ones
-/// red on main too. `tests_unread` when the detail names neither set (an old row or another shape): the tests are
-/// unread then, never an empty list of failures.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LandRed { pub ts_s: f64, pub seat: String, pub new_reds: Vec<String>, pub on_main: Vec<String>, pub tests_unread: bool }
-
-/// Rolling 24h land-call-to-main p50 from the land run ledger (`door_wait_s` of pushed tickets).
+/// How changes land, as the landing system's log says it (fleetd-land pace.rs).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct LandP50 { pub p50_min: Option<f64>, pub known: u64, pub total: u64 }
-
-/// One part of the land gate on one node: the CPU seconds it costs now (the lower of its two newest green gates) and
-/// before (the highest of the up to five green gates ahead of those), from `scripts/land`'s gate-costs.jsonl. One tree
-/// costs 2 to 4 times as much CPU on one node as on another, so a price is only ever compared within a node; a half
-/// cached gate is cheap, never dear, so the highest before and the lower now leave one odd run out on both sides.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PartPrice { pub part: String, pub node: String, pub now_s: f64, pub before_s: f64 }
-
-/// What the gates' parts cost, and whether anybody still writes it: the newest row's time beside the last pushed
-/// RESULT's. A reader whose file stopped is the fault this keeps from looking like a calm one.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GatePrices { pub newest_s: f64, pub last_push_s: Option<f64>, pub parts: Vec<PartPrice> }
-
-/// The land queue as duty 4 reads it (fleetd-gates land/lander/queue_metrics.rs): the tickets actually waiting —
-/// the visible files minus the ones the land repo's main already holds — pre-gate green queued tickets not yet
-/// pushed, the oldest waiting one's age, the rolling windows of terminal answers, and the 24h pushed land-call p50.
-/// `source` (each land item's `StackItem::source`, the page's `from` line, never its reading) names the files read
-/// and the git read's fate (the main ref, stale and unknown counts, or why git fell back to the RESULT rows).
-/// Beside them the stall reading's evidence: the most recent land's time in the readable history — the newer of the
-/// last pushed RESULT row and the land repo main head's commit time, so a break-glass push that wrote no row still
-/// counts (None when neither names one) — the driver phase the newest driver transcript last entered (`train`,
-/// `bisect` or `pre-gate`; None when no transcript reads one), and the last red terminal answers, newest first, at
-/// most 3.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LandQueue {
-    pub tickets: Option<u64>,
-    pub qualified_not_pushed: Option<u64>,
+pub struct LandPace {
+    /// Changes asked for and not answered, and how long the oldest of them waits.
+    pub waiting: u64,
     pub oldest_wait_s: Option<f64>,
-    pub windows: Vec<LandWindow>,
-    pub p50_24h: Option<LandP50>,
-    pub last_push_s: Option<f64>,
-    pub driver_phase: Option<String>,
-    pub reds: Vec<LandRed>,
-    /// The gate parts' prices; Err names why the cost file did not read (a land gate of another shape writes none).
-    pub prices: Result<GatePrices, String>,
+    /// Changes on main in the last hour, by an ask and by a push past the landing system.
+    pub landed_1h: u64,
+    pub pushed_1h: u64,
+    /// Minutes from ask to main, half of the last 24 hours' within them. None: none landed.
+    pub half_min: Option<f64>,
+    /// The same of each earlier UTC day, oldest first: what the last 24 hours are read beside.
+    pub half_days: Vec<(String, f64)>,
     pub source: String,
 }
-
-impl Default for LandQueue {
-    fn default() -> Self {
-        LandQueue {
-            tickets: None, qualified_not_pushed: None, oldest_wait_s: None, windows: Vec::new(), p50_24h: None,
-            last_push_s: None, driver_phase: None, reds: Vec::new(), prices: Err("not read".into()), source: String::new(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum MainStatus {
-    /// Fresh whole-suite green verdict.
-    Green,
-    /// Whole-suite green verdict graded stale or broken by `mainstate::freshness`.
-    StaleGreen { age_s: Option<f64>, detail: String },
-    /// Whole-suite green verdict whose freshness did not read.
-    GreenFreshnessUnread { why: Option<String> },
-    /// Active red run starting at `since` (epoch seconds), with `verdict_age` summary text.
-    Red { since: f64, verdict_age: String },
-    /// Last verdict is incremental (no whole-suite run on this tip yet).
-    Incremental,
-    /// Last verdict has modules unread or a record gap.
-    Unread { why: String },
-}
-
-/// The trunk keeper's current verdict on main (duty 4's `watch::Land` fold).
-#[derive(Clone, Debug, PartialEq)]
-pub struct MainVerdict { pub status: MainStatus, pub verdict_at: f64, pub source: String }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OverdueSwitch { pub product: String, pub key: String, pub why: String }
@@ -148,7 +94,16 @@ pub struct DefaultOffCensus {
     pub switches: u64,
     pub overdue: Vec<OverdueSwitch>,
     pub source: String,
+    /// Which tree the census read: the catalogs this binary shipped with.
+    pub tree: String,
     pub readiness: Option<readiness::Reading>,
+}
+
+/// The tree a settings count read, as the item's own reading tail: the owed count reads a moving ref (`origin/main` at
+/// its sha), the default-off count the tree whose catalogs this binary baked in. Nothing reads as a tree, and a count
+/// that names none says so in those words.
+fn tree_words(tree: &str) -> String {
+    if tree.trim().is_empty() { "tree unnamed by its source".to_owned() } else { format!("tree {tree}") }
 }
 
 pub mod readiness;
@@ -203,27 +158,207 @@ fn family_words(families: &[(String, FamilyReleases)]) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Unanswered { pub verbs: u64, pub top: Vec<(String, u64)>, pub source: String, pub excused: u64 }
 
-/// The most bytes one look reads of one front recorder hour file for one pending timeout (deadlines.rs READ_MAX).
+/// The most bytes one look reads of one front recorder hour file (deadlines.rs READ_MAX).
 const RETRY_READ_MAX: u64 = 8 << 20;
+/// Maximum recorder hour files kept indexed at once (the routes window is 60 min; 4 covers boundary overlap).
+const RETRY_HOURS_CAP: usize = 4;
+/// Hard cap on indexed `(caller_id, route_key)` entries per hour file before falling back to direct scan.
+const RETRY_INDEX_MAX_ENTRIES: usize = 16_384;
+/// Maximum CLI word prefix length indexed from `values.words` for `cli.run` records.
+const RETRY_CLI_MAX_WORDS: usize = 8;
 
-/// Where the read for one timeout row stands: an answered call found, or the hour file (its start epoch) and offset
-/// the next look resumes at.
-#[derive(Clone, Debug, PartialEq)]
-enum Scan { Answered, Upto { hour_start: f64, offset: u64 } }
+/// Incremental per-hour index of `answer_ok == true` front-recorder calls: shared across ALL pending timeout
+/// rows so N timeouts in the same hour read the multi-MiB hour file ONCE instead of N times.
+#[derive(Debug, Default)]
+struct HourScan {
+    stamp: Option<FileStamp>,
+    offset: u64,
+    /// `(caller_id, encoded_route) -> newest `at`` seen with `answer_ok == true` up to `offset`.
+    latest: HashMap<(String, String), f64>,
+    /// True if `latest` hit `RETRY_INDEX_MAX_ENTRIES`; caller falls back to direct bounded scan so no answer is lost.
+    overflowed: bool,
+}
+
+impl HourScan {
+    fn reset(&mut self) {
+        self.stamp = None;
+        self.offset = 0;
+        self.latest.clear();
+        self.overflowed = false;
+    }
+
+    fn record_line(&mut self, line: &str) {
+        if !line.contains("\"answer_ok\"") {
+            return;
+        }
+        let Ok(r) = serde_json::from_str::<Value>(line) else { return };
+        if r.get("answer_ok") != Some(&Value::Bool(true)) {
+            return;
+        }
+        let Some(at) = r.get("at").and_then(Value::as_f64).filter(|t| t.is_finite()) else { return };
+        let principal = r.get("principal").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let seat = r.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty());
+        if principal.is_none() && seat.is_none() {
+            return;
+        }
+        let mut routes: Vec<String> = Vec::new();
+        let Some(op) = r.get("op").and_then(Value::as_str) else { return };
+        if op == "cli.run" {
+            let Some(verb) = r.get("verb").and_then(Value::as_str).filter(|v| !v.is_empty()) else { return };
+            routes.push(format!("c:{verb}"));
+            if let Some(words) = r.pointer("/values/words").and_then(Value::as_array) {
+                if words.first().and_then(Value::as_str) == Some(verb) {
+                    let mut prefix = verb.to_owned();
+                    for word in words.iter().skip(1).take(RETRY_CLI_MAX_WORDS - 1) {
+                        let Some(w) = word.as_str() else { break };
+                        prefix.push(' ');
+                        prefix.push_str(w);
+                        routes.push(format!("c:{prefix}"));
+                    }
+                }
+            }
+        } else if let Some((domain, action)) = op.split_once('.') {
+            if matches!(domain, "work" | "task") && !action.is_empty() {
+                routes.push(format!("n:{domain}.{action}"));
+            }
+        }
+        if routes.is_empty() {
+            return;
+        }
+        let mut callers = [principal, seat];
+        if callers[0] == callers[1] {
+            callers[1] = None;
+        }
+        for caller in callers.into_iter().flatten() {
+            for route in &routes {
+                let key = (caller.to_owned(), route.clone());
+                if let Some(prev) = self.latest.get_mut(&key) {
+                    if at > *prev {
+                        *prev = at;
+                    }
+                } else if self.latest.len() < RETRY_INDEX_MAX_ENTRIES {
+                    self.latest.insert(key, at);
+                } else {
+                    self.overflowed = true;
+                }
+            }
+        }
+    }
+
+    /// Advance this hour's index by at most `read_max` newly appended bytes.
+    /// Reads 0 bytes when the file's `FileStamp` is unchanged and `offset == len`; resets fail-closed from 0 on
+    /// inode swap, truncation, or same-length in-place overwrite.
+    fn advance(&mut self, path: &Path, read_max: u64) {
+        let Some(pre) = FileStamp::of_file(path) else {
+            self.reset();
+            return;
+        };
+        if let Some(prev) = self.stamp {
+            if prev.dev != pre.dev || prev.ino != pre.ino || pre.len < self.offset {
+                self.reset();
+            } else if pre.len == self.offset {
+                if prev == pre {
+                    return;
+                }
+                // Same-length in-place overwrite moved mtime/ctime: reset fail-closed and re-index from 0.
+                self.reset();
+            }
+        }
+        let mut f = match fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true) {
+            Ok(f) => f,
+            Err(_) => {
+                self.reset();
+                return;
+            }
+        };
+        let Ok(meta) = f.metadata() else {
+            self.reset();
+            return;
+        };
+        if !meta.is_file() {
+            self.reset();
+            return;
+        }
+        let post = FileStamp::from_meta(&meta);
+        if let Some(prev) = self.stamp {
+            if prev.dev != post.dev || prev.ino != post.ino || post.len < self.offset {
+                self.reset();
+            }
+        }
+        if post.len == self.offset && self.stamp == Some(post) {
+            return;
+        }
+        let mut buf = Vec::new();
+        if f.seek(SeekFrom::Start(self.offset)).is_err() || f.take(read_max).read_to_end(&mut buf).is_err() {
+            return;
+        }
+        let whole = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        for raw in buf[..whole].split(|b| *b == b'\n') {
+            if let Ok(line) = std::str::from_utf8(raw) {
+                self.record_line(line);
+            }
+        }
+        self.offset = self.offset.saturating_add(whole as u64);
+        self.stamp = Some(post);
+    }
+
+    fn has_answer(&self, ids: &[String], route_keys: &[String], after: f64) -> bool {
+        for id in ids {
+            for rk in route_keys {
+                if self.latest.get(&(id.clone(), rk.clone())).is_some_and(|&at| at > after) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Canonical index keys that match `same_route_verb(r, event)`.
+fn route_keys_for_event(event: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(route) = event.strip_prefix("fleet ").or_else(|| event.strip_prefix("fab ")) {
+        if route.split(' ').next().is_some_and(|w| !w.is_empty()) {
+            keys.push(format!("c:{route}"));
+        }
+    }
+    let mut parts = event.split(' ');
+    if let (Some("fab"), Some(domain @ ("work" | "task")), Some(action), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    {
+        if !action.is_empty() {
+            keys.push(format!("n:{domain}.{action}"));
+        }
+    }
+    keys
+}
 
 /// The front recorder's answered calls (fleetd-front recorder.rs: `<fleet global>/.state/frontrecord/<hour>.jsonl`, one
 /// line per call the front answered, with the caller's principal and seat ids), read for one question: was the caller
-/// of a socket-timeout row answered later for that verb? Each pending row keeps where its read reached, so a look reads only what
-/// was appended since; an answer once found stays found. A row leaving the ledger's hour leaves this too.
+/// of a socket-timeout row answered later for that verb? Each hour file keeps ONE shared incremental cursor and index,
+/// so N pending timeout rows scan each hour file once (reading only newly appended bytes on later looks); an answer
+/// once found stays found. A row leaving the ledger's hour leaves this too.
 #[derive(Debug)]
-pub struct RetryRecord { folder: PathBuf, scans: HashMap<(u64, String, String), Scan>, read_max: u64 }
+pub struct RetryRecord {
+    folder: PathBuf,
+    answered: HashSet<(u64, String, String)>,
+    hours: BTreeMap<i64, HourScan>,
+    read_max: u64,
+}
 
 impl RetryRecord {
     /// Over the recorder's folder.
-    pub fn new(folder: impl Into<PathBuf>) -> Self { RetryRecord { folder: folder.into(), scans: HashMap::new(), read_max: RETRY_READ_MAX } }
+    pub fn new(folder: impl Into<PathBuf>) -> Self {
+        RetryRecord {
+            folder: folder.into(),
+            answered: HashSet::new(),
+            hours: BTreeMap::new(),
+            read_max: RETRY_READ_MAX,
+        }
+    }
 
-    /// Bound each pending row's read per look to `read_max` bytes (`stack.routes.retry_read_bytes`). A smaller bound
-    /// spreads a long hour file over more looks; each row's cursor advances to the last whole line read.
+    /// Bound each look's read per hour file to `read_max` bytes (`stack.routes.retry_read_bytes`). A smaller bound
+    /// spreads a long hour file over more looks; the shared cursor advances to the last whole line read.
     pub fn with_read_max(mut self, read_max: u64) -> Self {
         self.read_max = read_max.clamp(1, RETRY_READ_MAX);
         self
@@ -232,32 +367,59 @@ impl RetryRecord {
     /// Whether the recorder holds the same verb answered ok (`answer_ok` true) after `after` (epoch s) whose principal or seat
     /// id is one of `ids`. `key` names the row (its ts in ms, seat and ledger verb). No ids (a seat the identities do not name)
     /// is never answered, and nothing is kept for it, so a seat enrolled later is read then.
-    fn answered_after(&mut self, key: (u64, String, String), ids: &[String], after: f64, now: f64) -> bool {
+    fn answered_after(
+        &mut self,
+        key: (u64, String, String),
+        ids: &[String],
+        after: f64,
+        now: f64,
+        advanced_hours: &mut HashSet<i64>,
+    ) -> bool {
+        if self.answered.contains(&key) {
+            return true;
+        }
         if ids.is_empty() {
             return false;
         }
-        let (mut hour_start, mut offset) = match self.scans.get(&key) {
-            Some(Scan::Answered) => return true,
-            Some(Scan::Upto { hour_start, offset }) => (*hour_start, *offset),
-            None => ((after / 3600.0).floor() * 3600.0, 0),
-        };
-        loop {
+        let route_keys = route_keys_for_event(&key.2);
+        if route_keys.is_empty() {
+            return false;
+        }
+        let start_hour = (after / 3600.0).floor() as i64;
+        let end_hour = (now / 3600.0).floor() as i64;
+        let mut h = start_hour;
+        let mut steps = 0usize;
+        while h <= end_hour && steps < 24 {
+            let hour_start = (h as f64) * 3600.0;
             let path = self.folder.join(format!("{}.jsonl", super::deadlines::hour_of(hour_start)));
-            let (hit, reached) = answered_in(&path, offset, ids, &key.2, after, self.read_max);
+            let scan = self.hours.entry(h).or_default();
+            if advanced_hours.insert(h) {
+                scan.advance(&path, self.read_max);
+            }
+            let hit = if scan.has_answer(ids, &route_keys, after) {
+                true
+            } else if scan.overflowed {
+                answered_in(&path, 0, ids, &key.2, after, self.read_max).0
+            } else {
+                false
+            };
             if hit {
-                self.scans.insert(key, Scan::Answered);
+                self.answered.insert(key);
                 return true;
             }
-            offset = reached;
-            // The hour `now` is in is read again from its offset next look; an hour already over is read once to its end.
-            if hour_start + 3600.0 > now {
-                break;
-            }
-            hour_start += 3600.0;
-            offset = 0;
+            h += 1;
+            steps += 1;
         }
-        self.scans.insert(key, Scan::Upto { hour_start, offset });
         false
+    }
+
+    fn prune_hours(&mut self, active_hours: &HashSet<i64>, now: f64) {
+        let now_hour = (now / 3600.0).floor() as i64;
+        self.hours.retain(|h, _| active_hours.contains(h) || *h >= now_hour - 1);
+        while self.hours.len() > RETRY_HOURS_CAP {
+            let Some(&oldest) = self.hours.keys().next() else { break };
+            self.hours.remove(&oldest);
+        }
     }
 }
 
@@ -323,6 +485,7 @@ pub fn routes_reading(ledger: &Value, record: &mut RetryRecord, ids_of: impl Fn(
         .collect();
     let source = ledger.pointer("/files/0/path").and_then(Value::as_str).unwrap_or("the NO ANSWER ledger").to_owned();
     let mut rows = HashSet::new();
+    let mut advanced_hours = HashSet::new();
     let mut excused = 0u64;
     for row in m60.get("verb_timeouts").and_then(Value::as_array).into_iter().flatten() {
         let (Some(ts_ms), Some(verb), Some(seat)) =
@@ -333,7 +496,7 @@ pub fn routes_reading(ledger: &Value, record: &mut RetryRecord, ids_of: impl Fn(
         }
         let key = (ts_ms as u64, seat.to_owned(), verb.to_owned());
         rows.insert(key.clone());
-        if record.answered_after(key, &ids_of(seat), ts_ms / 1000.0, now) {
+        if record.answered_after(key, &ids_of(seat), ts_ms / 1000.0, now, &mut advanced_hours) {
             excused += 1;
             if let Some(n) = top.iter_mut().find(|(v, _)| v == verb) {
                 n.1 = n.1.saturating_sub(1);
@@ -341,13 +504,53 @@ pub fn routes_reading(ledger: &Value, record: &mut RetryRecord, ids_of: impl Fn(
         }
     }
     top.retain(|(_, n)| *n > 0);
-    record.scans.retain(|k, _| rows.contains(k));
+    record.answered.retain(|k| rows.contains(k));
+    record.prune_hours(&advanced_hours, now);
     Ok(Unanswered { verbs: verbs.saturating_sub(excused), top, source, excused })
 }
 
 /// Lane refs not merged into origin/main, and those untouched past the abandoned line (name, last commit time).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lanes { pub unmerged: u64, pub abandoned: Vec<(String, f64)>, pub source: String }
+
+/// The finished rooms the work-gc step left on the disk over a day after they last moved (its own record), and when that
+/// step last ran and last worked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rooms {
+    pub standing: u64,
+    pub bytes: u64,
+    /// Rooms whose size no pass has walked yet, and rooms that did not say whether they landed.
+    pub unmeasured: u64,
+    pub unread: u64,
+    pub oldest: Option<(String, f64)>,
+    pub ok_at: Option<f64>,
+    pub failing: Option<String>,
+    pub source: String,
+}
+
+/// The work-gc step's record in `<global>/.state/gcloop.json`.
+pub fn gc_rooms(global: PathBuf) -> Read<Rooms> {
+    source(move |_, _| {
+        let path = global.join(".state/gcloop.json");
+        let bytes = fleetd_infra::filecache::read_bounded(&path, READ_CAP as u64)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let doc: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        let step = doc.pointer("/steps/work-gc").ok_or("the gc loop has no work-gc record")?;
+        let landed = step.get("landed").ok_or("the work-gc step has not counted its landed rooms yet")?;
+        let n = |k: &str| landed.get(k).and_then(Value::as_u64).ok_or_else(|| format!("its landed count has no {k}"));
+        let at = landed.get("at").and_then(Value::as_f64).ok_or("its landed count has no time")?;
+        let oldest = landed.get("rows").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|r| Some((r.get("path")?.as_str()?.to_owned(), at - r.get("idle_s")?.as_f64()?)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let ok = step.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        Ok(Rooms {
+            standing: n("rooms")?, bytes: n("bytes")?, unmeasured: n("unmeasured")?, unread: n("unread")?, oldest,
+            ok_at: step.get("last_ok").and_then(Value::as_f64),
+            failing: (!ok).then(|| step.get("error").and_then(Value::as_str).unwrap_or("no reason recorded").chars().take(160).collect()),
+            source: format!("{} steps.work-gc", path.display()),
+        })
+    })
+}
 
 /// The owed census cache: when it was taken, at which main, and its counts.
 #[derive(Clone, Debug, PartialEq)]
@@ -363,14 +566,13 @@ pub struct LayerSettings {
     pub held_excludes_stated_bookings: bool,
     pub idle_claimed_max_pct: f64,
     pub land_oldest_wait_max_min: f64,
-    pub land_bounce_max_pct: f64,
-    pub land_bounce_min_answers: u64,
-    pub land_window_h: f64,
-    pub land_no_land_max_min: f64,
-    pub land_verdict_max_min: f64,
-    pub land_part_price_max_ratio: f64,
+    pub land_p50_max_min: f64,
     pub abandoned_after_h: f64,
     pub abandoned_max: u64,
+    /// `stack.work.landed_rooms_max`: landed rooms that may stand over a day, and `stack.work.gc_ok_max_h`: hours since the
+    /// pass that takes them last worked.
+    pub landed_rooms_max: u64,
+    pub gc_ok_max_h: f64,
     pub census_max_age_h: f64,
     pub lane_refs: Vec<String>,
     /// `stack.fab.probe_cwd`: the registered checkout the `fab whoami` probe runs from; empty: the project
@@ -398,14 +600,11 @@ impl LayerSettings {
             held_excludes_stated_bookings: value(values, "stack.fab.held_excludes_stated_bookings")?.as_bool().unwrap_or(true),
             idle_claimed_max_pct: num("stack.fab.idle_claimed_max_pct")?,
             land_oldest_wait_max_min: num("stack.land.oldest_wait_max_min")?,
-            land_bounce_max_pct: num("stack.land.bounce_max_pct")?,
-            land_bounce_min_answers: num("stack.land.bounce_min_answers")? as u64,
-            land_window_h: num("stack.land.window_h")?,
-            land_no_land_max_min: num("stack.land.no_land_max_min")?,
-            land_verdict_max_min: num("stack.land.verdict_max_min")?,
-            land_part_price_max_ratio: num("stack.land.part_price_max_ratio")?,
+            land_p50_max_min: num("stack.land.p50_max_min")?,
             abandoned_after_h: num("stack.work.abandoned_after_h")?,
             abandoned_max: num("stack.work.abandoned_max")? as u64,
+            landed_rooms_max: num("stack.work.landed_rooms_max")? as u64,
+            gc_ok_max_h: num("stack.work.gc_ok_max_h")?,
             census_max_age_h: num("stack.work.census_max_age_h")?,
             lane_refs: words("stack.work.lane_refs")?,
             fab_probe_cwd: value(values, "stack.fab.probe_cwd")?.as_str().unwrap_or_default().trim().to_owned(),
@@ -436,6 +635,13 @@ impl<T> Taken<T> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceCost {
+    pub source: &'static str,
+    pub cpu_ms: f64,
+    pub read_bytes: Option<u64>,
+}
+
 /// What the layers look holds (in the hub's held reading): each bound source's last look; `bound` false before a mount.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LayerReads {
@@ -443,8 +649,7 @@ pub struct LayerReads {
     pub settings: Option<LayerSettings>,
     pub fab: Option<Taken<Value>>,
     pub fab_bind: Option<Taken<BindProbe>>,
-    pub land: Option<Taken<LandQueue>>,
-    pub main: Option<Taken<MainVerdict>>,
+    pub land: Option<Taken<LandPace>>,
     pub live: Option<Taken<LiveLag>>,
     pub seat_releases: Option<Taken<SeatReleases>>,
     pub routes: Option<Taken<Unanswered>>,
@@ -452,11 +657,14 @@ pub struct LayerReads {
     pub comms: Option<Taken<Vec<super::CommsSeat>>>,
     pub memory: Option<Taken<super::Read<Vec<super::Read<super::CarryRecord>>>>>,
     pub session_sizes: Option<Taken<super::Read<Vec<super::SessionSize>>>>,
+    pub seat_memory: Option<Taken<Vec<super::SeatMemory>>>,
     pub esteem: Option<Taken<super::Read<super::EsteemReading>>>,
     pub lanes: Option<Taken<Lanes>>,
+    pub rooms: Option<Taken<Rooms>>,
     pub census: Option<Taken<Census>>,
-    pub settings_owed: Option<Taken<u64>>,
+    pub settings_owed: Option<Taken<SettingsOwed>>,
     pub default_off: Option<Taken<DefaultOffCensus>>,
+    pub costs: Vec<SourceCost>,
     /// Why the latest look's settings did not read (the layers then keep their last readings, aging).
     pub error: Option<String>,
 }
@@ -467,7 +675,6 @@ pub struct Bound {
     pub fab: bool,
     pub fab_bind: bool,
     pub land: bool,
-    pub main: bool,
     pub live: bool,
     pub seat_releases: bool,
     pub routes: bool,
@@ -475,8 +682,10 @@ pub struct Bound {
     pub comms: bool,
     pub memory: bool,
     pub session_sizes: bool,
+    pub seat_memory: bool,
     pub esteem: bool,
     pub lanes: bool,
+    pub rooms: bool,
     pub census: bool,
     pub settings_owed: bool,
     pub default_off: bool,
@@ -565,6 +774,8 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
     let waits: Vec<f64> = queued.iter().filter_map(|q| q.get("waited_s").and_then(Value::as_f64)).filter(|w| w.is_finite() && *w >= 0.0).collect();
     let wait_limit_s = fab.queue_wait_max_min * 60.0;
     let wait_bar = format!("p95 < {}m", fmt_g(fab.queue_wait_max_min));
+    // A line with hidden jobs whose longest wait is under the bar: no wait in it, seen or not, can break one.
+    let short_line = matches!(&coverage, QueueCoverage::Partial(sq) if sq.all_under(wait_limit_s).is_some());
     let wait = match &coverage {
         QueueCoverage::Legacy | QueueCoverage::Complete(_) => match (queued.len(), p95(&waits)) {
             (0, _) => StackItem::new("queue wait p95", LayerState::Ok, "0 queued", wait_bar),
@@ -575,6 +786,11 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
             ),
             (_, None) => unread("queue wait p95", "no wait read", wait_bar),
         },
+        QueueCoverage::Partial(sq) if short_line => StackItem::new(
+            "queue wait p95", LayerState::Ok,
+            format!("at most {}, the longest of {} site-queued ({} hidden)", ago_words(sq.oldest_s.unwrap_or(0.0)), sq.count, sq.hidden),
+            wait_bar,
+        ),
         QueueCoverage::Partial(sq) => match (queued.len(), p95(&waits)) {
             (0, _) => unread(
                 "queue wait p95",
@@ -715,7 +931,7 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
                 }
             }
             QueueCoverage::Partial(sq) => {
-                if over_idle_bar || !unread_busy.is_empty() {
+                if !short_line && (over_idle_bar || !unread_busy.is_empty()) {
                     unread(
                         "idle claimed cores",
                         format!("{idle_reading}; 0 visible fab-queued, {} hidden of {} site-queued (unclassifiable, not charged to fab)", sq.hidden, sq.count),
@@ -767,267 +983,45 @@ pub fn fab_layer(fab: &FabSettings, s: &LayerSettings, reads: &LayerReads, now: 
     items
 }
 
-/// At most 4 test names, then "+N more" (a page's reading is read on a phone).
-fn cap_names(names: &[String]) -> String {
-    let mut out: Vec<String> = names.iter().take(4).cloned().collect();
-    if names.len() > 4 {
-        out.push(format!("+{} more", names.len() - 4));
-    }
-    out.join(", ")
+pub(super) const P50_LEG: &str = "ask to main, half of 24h";
+
+/// The best three earlier days and the usual of the last seven, for the p50's reading; empty with no earlier day.
+fn best_days(days: &[(String, f64)]) -> String {
+    let mut best: Vec<&(String, f64)> = days.iter().collect();
+    best.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let best: Vec<String> = best.iter().take(3).map(|(day, m)| format!("{} {m:.1}m", day.get(5..).unwrap_or(day))).collect();
+    let week: Vec<f64> = days.iter().rev().take(7).map(|d| d.1).collect();
+    let Some(usual) = crate::land_passes::median(&week) else { return String::new() };
+    format!("; best days {}; the usual of the last {} days {usual:.1}m", best.join(", "), week.len())
 }
 
-/// The stall reading's parts: the driver phase the newest transcript last entered and the last red answers with the
-/// tests they name and those tests' red-on-main share, so the page names a cause, not only a number. What nothing
-/// read says so (`driver phase unread`, `tests unread`), never a blank.
-fn stall_parts(q: &LandQueue, now: f64) -> String {
-    let phase = q.driver_phase.as_deref().unwrap_or("unread");
-    let mut parts = format!("driver phase {phase}");
-    if !q.reds.is_empty() {
-        let reds = q.reds.iter().take(3).map(|r| {
-            let ago = ago_words((now - r.ts_s).max(0.0));
-            let tests = if r.tests_unread {
-                "tests unread".to_string()
-            } else {
-                let mut sets = Vec::new();
-                if !r.new_reds.is_empty() {
-                    sets.push(format!("new reds: {}", cap_names(&r.new_reds)));
-                }
-                if !r.on_main.is_empty() {
-                    sets.push(format!("red on main too: {}", cap_names(&r.on_main)));
-                }
-                if sets.is_empty() { "no test named".to_string() } else { sets.join("; ") }
-            };
-            format!("{ago} ago {} ({tests})", r.seat)
-        }).collect::<Vec<_>>().join("; ");
-        parts = format!("{parts}; last reds: {reds}");
-    }
-    parts
+/// The land legs whose number says how bad land is, by leg name. The age of the oldest wait is none: it grows while nothing
+/// changes, so a caller asking whether a breach got worse never reads it.
+pub(super) fn land_measures(reads: &LayerReads) -> std::collections::BTreeMap<String, f64> {
+    let half = reads.land.as_ref().and_then(|t| t.good.as_ref()).and_then(|(_, p)| p.half_min);
+    half.filter(|m| m.is_finite()).map(|m| (P50_LEG.to_owned(), m)).into_iter().collect()
 }
 
-/// The land layer: duty 4's queue metrics, minutes since the last pushed land while tickets wait, the trunk keeper
-/// verdict (and its age), and 24h land-call p50 judged.
-pub fn land_layer(red_max_min: f64, p50_max_min: f64, s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
+/// The land layer: the oldest change that waits, the time from ask to main, and what landed in the last hour.
+pub fn land_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
     let wait_bar = format!("< {}m", fmt_g(s.land_oldest_wait_max_min));
-    let w = s.land_window_h;
-    let bounce_name = format!("land bounce share {}h", fmt_g(w));
-    let bounce_bar = format!("< {}% red or conflict", fmt_g(s.land_bounce_max_pct));
-    let landed_name = format!("landed per hour {}h", fmt_g(w));
-    let landed_bar = "> 0 while tickets wait";
-    let stall_bar = format!("< {}m while tickets wait", fmt_g(s.land_no_land_max_min));
-    let land_fresh = fresh(reads.bound.land, &reads.land, "land queue", s.max_age_s(), now);
-    let mut items = match &land_fresh {
-        Err(why) => vec![
-            unread("land tickets", why.clone(), "-"),
-            unread("oldest land wait", why.clone(), wait_bar),
-            unread(&bounce_name, why.clone(), bounce_bar),
-            unread(&landed_name, why.clone(), landed_bar),
-            unread("since last pushed land", why.clone(), stall_bar),
-        ],
-        Ok((_, q)) => {
-            let tickets = match q.tickets {
-                Some(n) => StackItem::new("land tickets", LayerState::Ok, format!("{n} queued (depth is a reading, never the alarm; the land record)"), "-").from_source(&q.source),
-                None => unread("land tickets", "tickets unread (the land record)", "-").from_source(&q.source),
-            };
-            let oldest = match (q.tickets, q.oldest_wait_s) {
-                (Some(0), _) => StackItem::new("oldest land wait", LayerState::Ok, "no ticket waits", wait_bar),
-                (_, Some(age)) => StackItem::new(
-                    "oldest land wait", if age >= s.land_oldest_wait_max_min * 60.0 { LayerState::Broken } else { LayerState::Ok },
-                    ago_words(age), wait_bar,
-                ),
-                (_, None) => unread("oldest land wait", "no ticket's enqueue time reads", wait_bar),
-            };
-            let window = q.windows.iter().find(|x| (x.hours - w).abs() < 1e-9);
-            let (bounce, landed) = match window {
-                None => {
-                    let have = q.windows.iter().map(|x| format!("{}h", fmt_g(x.hours))).collect::<Vec<_>>().join(", ");
-                    let why = format!("the queue metrics keep no {}h window (stack.land.window_h; they keep {have})", fmt_g(w));
-                    (unread(&bounce_name, why.clone(), bounce_bar), unread(&landed_name, why, landed_bar))
-                }
-                Some(x) => {
-                    let bounced = x.red + x.conflict;
-                    let bounce = if x.answers < s.land_bounce_min_answers {
-                        unread(&bounce_name, format!("{} answers in {}h, under the {} the share needs (stack.land.bounce_min_answers)", x.answers, fmt_g(w), s.land_bounce_min_answers), bounce_bar)
-                    } else {
-                        let share = pct(bounced as f64, x.answers as f64);
-                        StackItem::new(
-                            &bounce_name, if share >= s.land_bounce_max_pct { LayerState::Broken } else { LayerState::Ok },
-                            format!("{share:.0}% ({} red, {} conflict of {} answers)", x.red, x.conflict, x.answers), bounce_bar,
-                        )
-                    };
-                    let rate = x.pushed as f64 / x.hours.max(1e-9);
-                    let stalled = q.tickets.is_some_and(|n| n > 0) && x.pushed == 0;
-                    let landed = StackItem::new(
-                        &landed_name, if stalled { LayerState::Broken } else { LayerState::Ok },
-                        format!("{rate:.1}/h ({} pushed in {}h){}", x.pushed, fmt_g(x.hours), if stalled { "; tickets wait and nothing landed" } else { "" }),
-                        landed_bar,
-                    );
-                    (bounce, landed)
-                }
-            };
-            // Minutes since the last pushed land while tickets wait: red over stack.land.no_land_max_min. No pushed row in the
-            // readable history, a row time ahead of now, or tickets unread is UNMEASURED, never zero minutes; no ticket
-            // waiting is ok whatever the push age.
-            let parts = stall_parts(q, now);
-            let stall = match (q.tickets, q.last_push_s) {
-                (Some(0), _) => StackItem::new("since last pushed land", LayerState::Ok, "no ticket waits", &stall_bar),
-                (None, _) => unread("since last pushed land", format!("tickets unread; {parts}"), &stall_bar),
-                (_, None) => unread("since last pushed land", format!("no pushed land in the readable history (the land record); {parts}"), &stall_bar).from_source(&q.source),
-                (_, Some(ts)) if ts > now => unread("since last pushed land", format!("the last pushed row's time reads {} ahead of now; {parts}", ago_words(ts - now)), &stall_bar),
-                (_, Some(ts)) => {
-                    let age = now - ts;
-                    StackItem::new(
-                        "since last pushed land", if age >= s.land_no_land_max_min * 60.0 { LayerState::Broken } else { LayerState::Ok },
-                        format!("{} since the last pushed land; {parts}", ago_words(age)), &stall_bar,
-                    )
-                }
-            };
-            vec![tickets, oldest, bounce, landed, stall]
-        }
+    let half_bar = format!("< {}m", fmt_g(s.land_p50_max_min));
+    let (wait, half, hour) = ("oldest change waiting", P50_LEG, "landed in the last hour");
+    let p = match fresh(reads.bound.land, &reads.land, "landing log", s.max_age_s(), now) {
+        Err(why) => return vec![unread(wait, why.clone(), wait_bar), unread(half, why.clone(), half_bar), unread(hour, why, "-")],
+        Ok((_, p)) => p,
     };
-    let main_bar = format!("green, or red < {}m", fmt_g(red_max_min));
-    let verdict_age_bar = format!("< {}m", fmt_g(s.land_verdict_max_min));
-    match fresh(reads.bound.main, &reads.main, "trunk keeper", s.max_age_s(), now) {
-        Err(why) => items.push(unread("main", why, main_bar)),
-        Ok((_, m)) => {
-            let src = if m.source.is_empty() { String::new() } else { " (the keeper verdict)".to_string() };
-            let main_item = match &m.status {
-                MainStatus::Green => StackItem::new("main", LayerState::Ok, format!("main green{src}"), main_bar),
-                MainStatus::StaleGreen { age_s, detail } => {
-                    let why = if !detail.is_empty() {
-                        detail.clone()
-                    } else if let Some(a) = age_s.filter(|a| a.is_finite() && *a >= 0.0) {
-                        format!("{} old", ago_words(a))
-                    } else {
-                        "age unread".into()
-                    };
-                    unread("main", format!("main stale green ({why}){src}"), main_bar)
-                }
-                MainStatus::GreenFreshnessUnread { why } => {
-                    let tail = why.as_deref().filter(|w| !w.is_empty()).map(|w| format!(": {w}")).unwrap_or_default();
-                    unread("main", format!("main green, its freshness unread{tail}{src}"), main_bar)
-                }
-                MainStatus::Red { since, verdict_age } => {
-                    let red_bar = format!("red < {}m", fmt_g(red_max_min));
-                    if !since.is_finite() || *since > now {
-                        unread("main", format!("main RED, onset time unread ({verdict_age}){src}"), red_bar)
-                    } else {
-                        let mins = (now - since) / 60.0;
-                        StackItem::new(
-                            "main",
-                            if mins >= red_max_min { LayerState::Broken } else { LayerState::Ok },
-                            format!("main RED {}m ({verdict_age}){src}", mins as i64),
-                            red_bar,
-                        )
-                    }
-                }
-                MainStatus::Incremental => unread(
-                    "main",
-                    format!("last verdict is incremental (no whole-suite run on this tip yet){src}"),
-                    main_bar,
-                ),
-                MainStatus::Unread { why } => unread(
-                    "main",
-                    format!("{}{src}", if why.is_empty() { "last verdict has modules unread" } else { why.as_str() }),
-                    main_bar,
-                ),
-            };
-            items.push(main_item.from_source(&m.source));
-            let age_item = if !m.verdict_at.is_finite() || m.verdict_at <= 0.0 || m.verdict_at > now {
-                unread("keeper verdict age", "verdict timestamp unread or in the future", verdict_age_bar)
-            } else {
-                let age = now - m.verdict_at;
-                StackItem::new(
-                    "keeper verdict age",
-                    if age >= s.land_verdict_max_min * 60.0 { LayerState::Broken } else { LayerState::Ok },
-                    ago_words(age),
-                    verdict_age_bar,
-                )
-            };
-            items.push(age_item);
-        }
-    }
-    let p50_bar = format!("< {}m", fmt_g(p50_max_min));
-    let p50_item = match &land_fresh {
-        Err(why) => unread("land p50 24h", why.clone(), p50_bar),
-        Ok((_, q)) => match &q.p50_24h {
-            None => unread("land p50 24h", "land call history unavailable (the land record)", p50_bar).from_source(&q.source),
-            Some(p) => match p.p50_min.filter(|m| m.is_finite() && *m >= 0.0) {
-                None => unread("land p50 24h", format!("no land with a land call in 24h ({} lands; the land record)", p.total), p50_bar).from_source(&q.source),
-                Some(m) => StackItem::new(
-                    "land p50 24h",
-                    if m >= p50_max_min { LayerState::Broken } else { LayerState::Ok },
-                    format!("{m:.1}m land call to main ({} of {} lands; the land record)", p.known, p.total),
-                    p50_bar,
-                ).from_source(&q.source),
-            },
-        },
+    let state = |broken: bool| if broken { LayerState::Broken } else { LayerState::Ok };
+    let oldest = match p.oldest_wait_s {
+        None => StackItem::new(wait, LayerState::Ok, "none waits", wait_bar),
+        Some(age) => StackItem::new(wait, state(age >= s.land_oldest_wait_max_min * 60.0), format!("{} of {} waiting", ago_words(age), p.waiting), wait_bar),
     };
-    items.push(p50_item);
-    let qualified_item = match &land_fresh {
-        Err(why) => unread("lanes qualified, not pushed", why.clone(), "-"),
-        Ok((_, q)) => match (q.tickets, q.qualified_not_pushed) {
-            (Some(_), Some(0)) => StackItem::new(
-                "lanes qualified, not pushed",
-                LayerState::Ok,
-                "0 pre-gate green tickets queued (the land record)",
-                "-",
-            ).from_source(&q.source),
-            (Some(_), Some(n)) => StackItem::new(
-                "lanes qualified, not pushed",
-                LayerState::Ok,
-                format!("{n} pre-gate green ticket(s) queued, not yet pushed (the land record)"),
-                "-",
-            ).from_source(&q.source),
-            (None, _) => unread(
-                "lanes qualified, not pushed",
-                "tickets unread (the land record)",
-                "-",
-            ).from_source(&q.source),
-            (Some(_), None) => unread(
-                "lanes qualified, not pushed",
-                "pre-gate green count unread (the land record)",
-                "-",
-            ).from_source(&q.source),
-        },
+    let took = match p.half_min {
+        None => unread(half, "none landed by an ask in 24h", half_bar),
+        Some(m) => StackItem::new(half, state(m >= s.land_p50_max_min), format!("{m:.1}m{}", best_days(&p.half_days)), half_bar),
     };
-    items.push(qualified_item);
-    items.push(price_item(s, &land_fresh));
-    items
-}
-
-/// The gate's parts against their own price on the same node, and the price file against the lands it should follow.
-fn price_item(s: &LayerSettings, land: &Result<(f64, &LandQueue), String>) -> StackItem {
-    let name = "gate part prices";
-    let bar = format!("< {} x main's last green gates on the same node", fmt_g(s.land_part_price_max_ratio));
-    let prices = match land {
-        Err(why) => return unread(name, why.clone(), bar),
-        Ok((_, q)) => match &q.prices {
-            // A hub without lands may never have had a price file. A recent pushed RESULT is
-            // independent evidence that this is an active queue, not an unbound or idle hub.
-            // The cost reader's why names the file it tried (a state path): it is the item's source, never its reading.
-            Err(why) if q.windows.iter().any(|w| w.hours == 1.0 && w.pushed > 0) => {
-                return StackItem::new(name, LayerState::Broken, "lands pushed in the last hour but no gate price reads (the gate cost record)", bar)
-                    .from_source(why);
-            }
-            Err(why) => return unread(name, "no gate price reads (the gate cost record)", bar).from_source(why),
-            Ok(p) => p,
-        },
-    };
-    // The same patience a keeper verdict gets: lands that go on that long past the newest price have no reader left.
-    let quiet_s = prices.last_push_s.map_or(0.0, |at| at - prices.newest_s);
-    if quiet_s >= s.land_verdict_max_min * 60.0 {
-        return StackItem::new(name, LayerState::Broken,
-            format!("no price written for {} of lands: the last pushed land is that much newer than the newest row of gate-costs.jsonl", ago_words(quiet_s)), bar);
-    }
-    let over: Vec<String> = prices.parts.iter().filter(|p| p.now_s >= s.land_part_price_max_ratio * p.before_s)
-        .map(|p| format!("{} on {} {:.1}x ({} s of CPU, {} s before)", p.part, p.node, p.now_s / p.before_s, p.now_s.round(), p.before_s.round())).collect();
-    if !over.is_empty() {
-        return StackItem::new(name, LayerState::Broken, over.join("; "), bar);
-    }
-    if prices.parts.is_empty() {
-        return unread(name, "no part has the five green gates on one node a comparison needs yet", bar);
-    }
-    StackItem::new(name, LayerState::Ok, format!("{} part(s) compared, none over the bar", prices.parts.len()), bar)
+    let landed = StackItem::new(hour, LayerState::Ok, format!("{} by an ask, {} pushed past it", p.landed_1h, p.pushed_1h), "-");
+    [oldest, took, landed].into_iter().map(|i| i.from_source(&p.source)).collect()
 }
 
 pub fn live_layer(max_behind_min: f64, s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
@@ -1133,8 +1127,8 @@ impl LayerReads {
         self.settings.as_ref().map(|_| value).ok_or_else(|| format!("{what}: no look yet"))
     }
 
-    fn owed_now(&self, now: f64) -> Result<u64, String> {
-        self.debt_now(self.bound.settings_owed, &self.settings_owed, "settings allowances on origin/main", now).copied()
+    fn owed_now(&self, now: f64) -> Result<&SettingsOwed, String> {
+        self.debt_now(self.bound.settings_owed, &self.settings_owed, "settings allowances on origin/main", now)
     }
 
     fn off_now(&self, now: f64) -> Result<&DefaultOffCensus, String> {
@@ -1143,7 +1137,7 @@ impl LayerReads {
 
     /// The wake consumes exactly the same two readings as the work layer, never the unrelated lane census.
     pub(super) fn settings_counts(&self, now: f64) -> [Option<u64>; 2] {
-        [self.owed_now(now).ok(), self.off_now(now).ok().map(|c| c.overdue.len() as u64)]
+        [self.owed_now(now).ok().map(|o| o.n), self.off_now(now).ok().map(|c| c.overdue.len() as u64)]
     }
 }
 
@@ -1164,7 +1158,7 @@ pub fn tokens_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<Stac
 /// Layer 7 (`comms`): live seat wake paths and oldest unanswered addressed rows.
 pub fn comms_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
     let bar = format!("no live seat DEAF, none owing an addressed row past {}s", fmt_g(s.needs.unanswered_max_s));
-    match fresh(reads.bound.comms, &reads.comms, "seat comms", s.max_age_s(), now) {
+    match fresh(reads.bound.comms, &reads.comms, "seat comms", SLOW_LOOKS * s.max_age_s(), now) {
         Err(why) => vec![unread("seat wake and answers", why, bar)],
         Ok((_, seats)) => super::comms_row(seats, &s.needs, now).items,
     }
@@ -1180,12 +1174,22 @@ pub fn memory_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<Stac
     // The fold-window leg rides beside the carry item: a seat whose whole fold would exceed the child memory bound
     // shows AMBER (folds from its tail window) or BROKEN (tail fold off or too large) before it needs the fold.
     let fold_bar = "every live seat's session folds whole or from its tail window";
-    items.extend(match fresh(reads.bound.session_sizes, &reads.session_sizes, "seat session sizes", s.max_age_s(), now) {
+    items.extend(match fresh(reads.bound.session_sizes, &reads.session_sizes, "seat session sizes", SLOW_LOOKS * s.max_age_s(), now) {
         Err(why) => vec![unread("session fold window", why, fold_bar)],
         Ok((_, super::Read::Known(sizes))) => super::fold_window_items(sizes, &s.needs, now),
         Ok((_, super::Read::Unread(why))) => vec![unread("session fold window", why.clone(), fold_bar)],
     });
     items
+}
+
+/// The hub layer's `seat process memory` leg, read by the layers look; None on a front that binds no reader of it.
+pub fn seat_memory_leg(reads: &LayerReads, now: f64) -> Option<StackItem> {
+    if !reads.bound.seat_memory { return None; }
+    let max_age_s = reads.settings.as_ref().map_or_else(|| LayerSettings::defaults().max_age_s(), LayerSettings::max_age_s);
+    Some(match fresh(true, &reads.seat_memory, "seat process memory", max_age_s, now) {
+        Err(why) => unread("seat process memory", why, "each seat under its family's seats.memory_ceiling_mb"),
+        Ok((_, seats)) => super::seat_memory_item(seats),
+    })
 }
 
 /// Layer 9 (`esteem`): trusted claims over `<global>/.state/sensor-trust.json`.
@@ -1215,6 +1219,24 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
             ).from_source(&l.source)
         }
     };
+    let rooms_bar = format!("<= {} standing over a day, a pass that worked within {}h", s.landed_rooms_max, fmt_g(s.gc_ok_max_h));
+    let rooms = match fresh(reads.bound.rooms, &reads.rooms, "landed rooms", s.max_age_s(), now) {
+        Err(why) => unread("landed rooms", why, rooms_bar),
+        Ok((_, r)) => {
+            let late = r.ok_at.is_none_or(|t| now - t > s.gc_ok_max_h * 3600.0);
+            let gb = r.bytes as f64 / 1e9;
+            let unmeasured = if r.unmeasured > 0 { format!(" + {} unmeasured", r.unmeasured) } else { String::new() };
+            let unread = if r.unread > 0 { format!("; {} rooms did not answer", r.unread) } else { String::new() };
+            let oldest = r.oldest.as_ref().map(|(p, t)| format!("; oldest {p} ({})", ago_words(now - t))).unwrap_or_default();
+            let worked = r.ok_at.map_or_else(|| "no pass on record has worked".to_owned(), |t| format!("last pass that worked {} ago", ago_words(now - t)));
+            let failing = r.failing.as_ref().map(|w| format!(", the latest failed: {w}")).unwrap_or_default();
+            StackItem::new(
+                "landed rooms", if r.standing > s.landed_rooms_max || late { LayerState::Broken } else { LayerState::Ok },
+                format!("{} landed rooms stand over a day, {gb:.1} GB{unmeasured}{oldest}{unread}; {worked}{failing}", r.standing),
+                rooms_bar,
+            ).from_source(&r.source)
+        }
+    };
     let census_bar = format!("taken within {}h", fmt_g(s.census_max_age_h));
     let census = match fresh(reads.bound.census, &reads.census, "owed census", s.max_age_s(), now) {
         Err(why) => unread("owed census", why, census_bar),
@@ -1231,7 +1253,7 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
     };
     let settings_owed = match reads.owed_now(now) {
         Err(why) => unread("settings owed", why, "0 owed"),
-        Ok(n) => StackItem::new("settings owed", if n == 0 { LayerState::Ok } else { LayerState::Broken }, format!("{n} owed"), "0 owed"),
+        Ok(o) => StackItem::new("settings owed", if o.n == 0 { LayerState::Ok } else { LayerState::Broken }, format!("{} owed ({})", o.n, tree_words(&o.tree)), "0 owed"),
     };
     const DEFAULT_OFF_NAMES_MAX: usize = 8;
     let default_off = match reads.off_now(now) {
@@ -1239,7 +1261,7 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
         Ok(c) if c.overdue.is_empty() => StackItem::new(
             "default-off switches",
             LayerState::Ok,
-            format!("{} switches, none overdue ({})", c.switches, c.source),
+            format!("{} switches, none overdue ({}; {})", c.switches, c.source, tree_words(&c.tree)),
             "0 overdue",
         ),
         Ok(c) => {
@@ -1255,7 +1277,7 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
             StackItem::new(
                 "default-off switches",
                 LayerState::Broken,
-                format!("{} of {} overdue: {named}{more} ({})", c.overdue.len(), c.switches, c.source),
+                format!("{} of {} overdue: {named}{more} ({}, {})", c.overdue.len(), c.switches, c.source, tree_words(&c.tree)),
                 "0 overdue",
             )
         }
@@ -1263,6 +1285,7 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
     vec![
         unread("the work", "not probed here: it rests on layers 1-9", "-"),
         lanes,
+        rooms,
         census,
         settings_owed,
         default_off,
@@ -1274,20 +1297,43 @@ pub fn read_at(layer: &str, reads: &LayerReads) -> Option<f64> {
     fn at<T>(t: &Option<Taken<T>>) -> Option<f64> { t.as_ref().and_then(|t| t.good.as_ref().map(|g| g.0)) }
     let ats = match layer {
         "fab" => vec![at(&reads.fab)],
-        "land" => vec![at(&reads.land), at(&reads.main)],
+        "land" => vec![at(&reads.land)],
         "live" => vec![at(&reads.live), at(&reads.seat_releases)],
         "routes" => vec![at(&reads.routes)],
         "tokens" => vec![at(&reads.tokens)],
         "comms" => vec![at(&reads.comms)],
         "memory" => vec![at(&reads.memory), at(&reads.session_sizes)],
         "esteem" => vec![at(&reads.esteem)],
-        "work" => vec![at(&reads.lanes), at(&reads.census), at(&reads.settings_owed), at(&reads.default_off)],
+        "work" => vec![at(&reads.lanes), at(&reads.rooms), at(&reads.census), at(&reads.settings_owed), at(&reads.default_off)],
         _ => vec![],
     };
     ats.into_iter().flatten().reduce(f64::max)
 }
 
 // -- The look ---------------------------------------------------------------------------------------------------------
+
+fn timed<T>(costs: &mut Vec<SourceCost>, source: &'static str, read: impl FnOnce() -> T) -> T {
+    let from = fleetd_infra::proc::thread_cpu();
+    let mark = fleetd_infra::proc::thread_read_mark();
+    let got = read();
+    // The read delta closes before the second CPU read: a schedstat read's own rchar lands on the next io
+    // snapshot, so it stays out of this source's bytes and inside the next one's mark.
+    let read_bytes = fleetd_infra::proc::thread_read_delta(mark);
+    if let (Some(from), Some(to)) = (from, fleetd_infra::proc::thread_cpu()) {
+        costs.push(SourceCost { source, cpu_ms: 1000.0 * to.saturating_sub(from).as_secs_f64(), read_bytes });
+    }
+    got
+}
+
+/// The seats' wake paths and the sizes of their sessions cost more than all other sources together and move slowly:
+/// one look in this many reads them, and they stay fresh as many times longer.
+const SLOW_LOOKS: f64 = 5.0;
+
+/// Whether a slow source is due at `at`: never read, not read last time, or read that many looks ago (less half a one, for a
+/// look that came early).
+fn slow_due<T>(held: &Option<Taken<T>>, at: f64, look_s: f64) -> bool {
+    held.as_ref().is_none_or(|t| t.why.is_some() || at - t.asked >= (SLOW_LOOKS - 0.5) * look_s)
+}
 
 struct Look { state_root: PathBuf, hub: super::look::Held, sources: Sources }
 
@@ -1304,30 +1350,41 @@ impl Body for Look {
             }
         };
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(s.look_s.max(1.0)));
+        let (comms_due, sizes_due) = {
+            let held = &hold(&self.hub).layers;
+            (slow_due(&held.comms, at, s.look_s), slow_due(&held.session_sizes, at, s.look_s))
+        };
         // Each source is read with no lock held: the hub is taken only to fold what they returned.
-        let fab = self.sources.fab.as_ref().map(|f| f(&s, at));
-        let fab_bind = if s.fab_shell_probe { self.sources.fab_bind.as_ref().map(|f| f(&s, at)) } else { None };
-        let land = self.sources.land.as_ref().map(|f| f(&s, at));
-        let main = self.sources.main.as_ref().map(|f| f(&s, at));
-        let live = self.sources.live.as_ref().map(|f| f(&s, at));
-        let seat_releases = self.sources.seat_releases.as_ref().map(|f| f(&s, at));
-        let routes = self.sources.routes.as_ref().map(|f| f(&s, at));
-        let tokens = self.sources.tokens.as_ref().map(|f| f(&s, at));
-        let comms = self.sources.comms.as_ref().map(|f| f(&s, at));
-        let memory = self.sources.memory.as_ref().map(|f| f(&s, at));
-        let session_sizes = self.sources.session_sizes.as_ref().map(|f| f(&s, at));
-        let esteem = self.sources.esteem.as_ref().map(|f| f(&s, at));
-        let lanes = self.sources.lanes.as_ref().map(|f| f(&s, at));
-        let census = self.sources.census.as_ref().map(|f| f(&s, at));
-        let settings_owed = self.sources.settings_owed.as_ref().map(|f| f(&s, at));
-        let default_off = self.sources.default_off.as_ref().map(|f| f(&s, at));
+        let mut costs = Vec::new();
+        let fab = self.sources.fab.as_ref().map(|f| timed(&mut costs, "fab", || f(&s, at)));
+        let fab_bind = if s.fab_shell_probe { self.sources.fab_bind.as_ref().map(|f| timed(&mut costs, "fab_bind", || f(&s, at))) } else { None };
+        let land = self.sources.land.as_ref().map(|f| timed(&mut costs, "land", || f(&s, at)));
+        let live = self.sources.live.as_ref().map(|f| timed(&mut costs, "live", || f(&s, at)));
+        let seat_releases = self.sources.seat_releases.as_ref().map(|f| timed(&mut costs, "seat_releases", || f(&s, at)));
+        let routes = self.sources.routes.as_ref().map(|f| timed(&mut costs, "routes", || f(&s, at)));
+        let tokens = self.sources.tokens.as_ref().map(|f| timed(&mut costs, "tokens", || f(&s, at)));
+        let comms = self.sources.comms.as_ref().filter(|_| comms_due).map(|f| timed(&mut costs, "comms", || f(&s, at)));
+        let memory = self.sources.memory.as_ref().map(|f| timed(&mut costs, "memory", || f(&s, at)));
+        let session_sizes = self.sources.session_sizes.as_ref().filter(|_| sizes_due).map(|f| timed(&mut costs, "session_sizes", || f(&s, at)));
+        let seat_memory = self.sources.seat_memory.as_ref().map(|f| timed(&mut costs, "seat_memory", || f(&s, at)));
+        let esteem = self.sources.esteem.as_ref().map(|f| timed(&mut costs, "esteem", || f(&s, at)));
+        let lanes = self.sources.lanes.as_ref().map(|f| timed(&mut costs, "lanes", || f(&s, at)));
+        let rooms = self.sources.rooms.as_ref().map(|f| timed(&mut costs, "rooms", || f(&s, at)));
+        let census = self.sources.census.as_ref().map(|f| timed(&mut costs, "census", || f(&s, at)));
+        let settings_owed = self.sources.settings_owed.as_ref().map(|f| timed(&mut costs, "settings_owed", || f(&s, at)));
+        let default_off = self.sources.default_off.as_ref().map(|f| timed(&mut costs, "default_off", || f(&s, at)));
+        costs.sort_by(|a, b| b.cpu_ms.total_cmp(&a.cpu_ms));
+        for c in &costs {
+            if let Some(bytes) = c.read_bytes {
+                ctx.note_read(c.source, bytes);
+            }
+        }
         let mut hub = hold(&self.hub);
         let before = hub.layers.clone();
         let l = &mut hub.layers;
         if let Some(got) = fab { l.fab = Some(Taken::absorb(l.fab.take(), at, got)); }
         if let Some(got) = fab_bind { l.fab_bind = Some(Taken::absorb(l.fab_bind.take(), at, got)); } else if !s.fab_shell_probe { l.fab_bind = None; }
         if let Some(got) = land { l.land = Some(Taken::absorb(l.land.take(), at, got)); }
-        if let Some(got) = main { l.main = Some(Taken::absorb(l.main.take(), at, got)); }
         if let Some(got) = live { l.live = Some(Taken::absorb(l.live.take(), at, got)); }
         if let Some(got) = seat_releases { l.seat_releases = Some(Taken::absorb(l.seat_releases.take(), at, got)); }
         if let Some(got) = routes { l.routes = Some(Taken::absorb(l.routes.take(), at, got)); }
@@ -1335,21 +1392,24 @@ impl Body for Look {
         if let Some(got) = comms { l.comms = Some(Taken::absorb(l.comms.take(), at, got)); }
         if let Some(got) = memory { l.memory = Some(Taken::absorb(l.memory.take(), at, got)); }
         if let Some(got) = session_sizes { l.session_sizes = Some(Taken::absorb(l.session_sizes.take(), at, got)); }
+        if let Some(got) = seat_memory { l.seat_memory = Some(Taken::absorb(l.seat_memory.take(), at, got)); }
         if let Some(got) = esteem { l.esteem = Some(Taken::absorb(l.esteem.take(), at, got)); }
         if let Some(got) = lanes { l.lanes = Some(Taken::absorb(l.lanes.take(), at, got)); }
+        if let Some(got) = rooms { l.rooms = Some(Taken::absorb(l.rooms.take(), at, got)); }
         if let Some(got) = census { l.census = Some(Taken::absorb(l.census.take(), at, got)); }
         if let Some(got) = settings_owed { l.settings_owed = Some(Taken::absorb(l.settings_owed.take(), at, got)); }
         if let Some(got) = default_off { l.default_off = Some(Taken::absorb(l.default_off.take(), at, got)); }
+        l.costs = costs;
         l.settings = Some(s);
         l.error = None;
         // A look that read the same values again changed nothing but the times.
         let same = |a: &LayerReads, b: &LayerReads| {
             fn v<T: Clone>(t: &Option<Taken<T>>) -> Option<(Option<T>, Option<String>)> { t.as_ref().map(|t| (t.good.as_ref().map(|g| g.1.clone()), t.why.clone())) }
-            v(&a.fab) == v(&b.fab) && v(&a.fab_bind) == v(&b.fab_bind) && v(&a.land) == v(&b.land) && v(&a.main) == v(&b.main) && v(&a.live) == v(&b.live)
+            v(&a.fab) == v(&b.fab) && v(&a.fab_bind) == v(&b.fab_bind) && v(&a.land) == v(&b.land) && v(&a.live) == v(&b.live)
                 && v(&a.seat_releases) == v(&b.seat_releases) && v(&a.routes) == v(&b.routes)
                 && v(&a.tokens) == v(&b.tokens) && v(&a.comms) == v(&b.comms)
-                && v(&a.memory) == v(&b.memory) && v(&a.session_sizes) == v(&b.session_sizes) && v(&a.esteem) == v(&b.esteem)
-                && v(&a.lanes) == v(&b.lanes)
+                && v(&a.memory) == v(&b.memory) && v(&a.session_sizes) == v(&b.session_sizes) && v(&a.seat_memory) == v(&b.seat_memory) && v(&a.esteem) == v(&b.esteem)
+                && v(&a.lanes) == v(&b.lanes) && v(&a.rooms) == v(&b.rooms)
                 && v(&a.census) == v(&b.census) && v(&a.settings_owed) == v(&b.settings_owed)
                 && v(&a.default_off) == v(&b.default_off) && a.settings == b.settings
         };
@@ -1363,7 +1423,6 @@ pub fn mount(bones: &Bones, hub: &super::look::Held, sources: Sources) -> Result
         fab: sources.fab.is_some(),
         fab_bind: sources.fab_bind.is_some(),
         land: sources.land.is_some(),
-        main: sources.main.is_some(),
         live: sources.live.is_some(),
         seat_releases: sources.seat_releases.is_some(),
         routes: sources.routes.is_some(),
@@ -1371,8 +1430,10 @@ pub fn mount(bones: &Bones, hub: &super::look::Held, sources: Sources) -> Result
         comms: sources.comms.is_some(),
         memory: sources.memory.is_some(),
         session_sizes: sources.session_sizes.is_some(),
+        seat_memory: sources.seat_memory.is_some(),
         esteem: sources.esteem.is_some(),
         lanes: sources.lanes.is_some(),
+        rooms: sources.rooms.is_some(),
         census: sources.census.is_some(),
         settings_owed: sources.settings_owed.is_some(),
         default_off: sources.default_off.is_some(),
@@ -1382,7 +1443,7 @@ pub fn mount(bones: &Bones, hub: &super::look::Held, sources: Sources) -> Result
         inputs: Vec::new(),
         due_in: None,
         at_start: true,
-        doc: "the stack's layers above the hub: fab capacity, the land queue, the live release against main, unanswered verbs, \
+        doc: "the stack's layers above the hub: fab capacity, how changes land, the live release against main, unanswered verbs, \
               lanes and the owed census, each source the front binds"
             .into(),
         body: Box::new(body),
@@ -1413,6 +1474,25 @@ fn run(argv: &[String], dir: Option<&Path>, timeout: Duration) -> Result<String,
 /// fab layer's `fab client binds` item: `stack.fab.probe_cwd`, `stack.fab_timeout_s`.
 pub fn fabbind_probe(global: PathBuf) -> Read<BindProbe> {
     Arc::new(move |s: &LayerSettings, _now: f64| Ok(crate::ops_passes::fabbind::probe(&global, &s.fab_probe_cwd, s.fab_timeout_s)))
+}
+
+/// Return the most recent fresh `fab capacity --json` object held by the layers look (`layers.fab`)
+/// when it was read with the exact same `argv`, had no more recent failure (`why.is_none()`), and is
+/// within `1.5 * stack.fab_look_s` (floor 90 s). Returns `None` otherwise so callers fall back live.
+pub fn fresh_fab_capacity(hub: &super::look::Held, argv: &[String], now: f64) -> Option<Value> {
+    let g = hold(hub);
+    let settings = g.layers.settings.as_ref()?;
+    if settings.capacity_argv != argv {
+        return None;
+    }
+    let taken = g.layers.fab.as_ref()?;
+    if taken.why.is_some() {
+        return None;
+    }
+    let (at, doc) = taken.good.as_ref()?;
+    let max_age_s = (settings.look_s * 1.5).max(90.0);
+    let age = now - *at;
+    (age.is_finite() && (0.0..=max_age_s).contains(&age) && doc.is_object()).then(|| doc.clone())
 }
 
 pub fn fab_client() -> Read<Value> {
@@ -1453,9 +1533,7 @@ fn git(repo: &Path, args: &[&str], timeout: Duration) -> Result<String, String> 
     run(&argv, Some(repo), timeout)
 }
 
-/// Count only the settings reader exceptions still owed on the follower's origin/main. Never read a lane's
-/// working tree or the unrelated port census. Unchanged main costs a ref read, not a git process per look.
-pub fn git_settings_owed(repo: PathBuf) -> Read<u64> {
+pub fn git_settings_owed(repo: PathBuf) -> Read<SettingsOwed> {
     let held = Mutex::new(None::<(String, u64)>);
     source(move |s, _| {
         let timeout = fleetd_infra::time::safe_duration_secs(s.fab_timeout_s.max(1.0));
@@ -1463,8 +1541,9 @@ pub fn git_settings_owed(repo: PathBuf) -> Read<u64> {
             Some(sha) => sha,
             None => git(&repo, &["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"], timeout)?.trim().to_owned(),
         };
+        let tree = format!("origin/main {}", main.chars().take(10).collect::<String>());
         if let Some((sha, n)) = held.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            if *sha == main { return Ok(*n); }
+            if *sha == main { return Ok(SettingsOwed { n: *n, tree: tree.clone() }); }
         }
         let object = format!("{main}:checks/settings-readers-allow.json");
         let bytes = git(&repo, &["cat-file", "blob", &object], timeout)?;
@@ -1475,7 +1554,7 @@ pub fn git_settings_owed(repo: PathBuf) -> Read<u64> {
         }
         let n = owed.len() as u64;
         *held.lock().unwrap_or_else(|e| e.into_inner()) = Some((main, n));
-        Ok(n)
+        Ok(SettingsOwed { n, tree })
     })
 }
 
@@ -1523,38 +1602,12 @@ const GIT_LANES_MAX_LOOSE_DEPTH: usize = 32;
 const GIT_LANES_MAX_LOOSE_ENTRIES: usize = 100_000;
 const GIT_LANES_MAX_CACHED_ROWS: usize = 100_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStat {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-}
-
-impl FileStat {
-    fn from_meta(md: &std::fs::Metadata) -> Self {
-        Self {
-            dev: md.dev(),
-            ino: md.ino(),
-            len: md.len(),
-            mtime: md.mtime(),
-            mtime_nsec: md.mtime_nsec(),
-            ctime: md.ctime(),
-            ctime_nsec: md.ctime_nsec(),
-        }
+fn feed(s: &FileStamp, h: &mut fleetd_infra::crypto::Sha256Run) {
+    for part in [s.dev.to_le_bytes(), s.ino.to_le_bytes(), s.len.to_le_bytes()] {
+        h.update(&part);
     }
-
-    fn feed(&self, h: &mut fleetd_infra::crypto::Sha256Run) {
-        h.update(&self.dev.to_le_bytes());
-        h.update(&self.ino.to_le_bytes());
-        h.update(&self.len.to_le_bytes());
-        h.update(&self.mtime.to_le_bytes());
-        h.update(&self.mtime_nsec.to_le_bytes());
-        h.update(&self.ctime.to_le_bytes());
-        h.update(&self.ctime_nsec.to_le_bytes());
+    for part in [s.mtime, s.mtime_nsec, s.ctime, s.ctime_nsec] {
+        h.update(&part.to_le_bytes());
     }
 }
 
@@ -1562,7 +1615,7 @@ impl FileStat {
 struct GitLanesStamp {
     common_dir: PathBuf,
     origin_main_oid: String,
-    packed_refs: Option<FileStat>,
+    packed_refs: Option<FileStamp>,
     loose_tree_hash: String,
 }
 
@@ -1671,7 +1724,7 @@ fn walk_loose_ref_path(
     if ft.is_file() {
         h.update(b"F");
         feed_bytes(h, rel);
-        FileStat::from_meta(&md).feed(h);
+        feed(&FileStamp::from_meta(&md), h);
         return Some(());
     }
     if !ft.is_dir() {
@@ -1679,7 +1732,7 @@ fn walk_loose_ref_path(
     }
     h.update(b"D");
     feed_bytes(h, rel);
-    FileStat::from_meta(&md).feed(h);
+    feed(&FileStamp::from_meta(&md), h);
     let mut children = Vec::new();
     for entry in std::fs::read_dir(path).ok()? {
         let entry = entry.ok()?;
@@ -1704,7 +1757,7 @@ fn git_lanes_stamp(repo: &Path, lane_refs: &[String]) -> Option<GitLanesStamp> {
     let origin_main_oid =
         fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(repo, "refs/remotes/origin/main")?;
     let packed_refs = match std::fs::symlink_metadata(common_dir.join("packed-refs")) {
-        Ok(md) if md.file_type().is_file() => Some(FileStat::from_meta(&md)),
+        Ok(md) if md.file_type().is_file() => Some(FileStamp::from_meta(&md)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         _ => return None,
     };
@@ -2097,5 +2150,48 @@ mod tests {
         assert_eq!(ok2.unmerged, 0);
         assert_eq!(calls(), c1 + 3);
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn wave11a_fresh_fab_capacity_requires_matching_argv_no_error_and_freshness() {
+        let hub = std::sync::Arc::new(std::sync::Mutex::new(super::super::look::Hub::default()));
+        let argv = vec!["fab".to_owned(), "capacity".to_owned(), "--json".to_owned()];
+        assert!(fresh_fab_capacity(&hub, &argv, 1000.0).is_none(), "unbound hub returns None");
+
+        {
+            let mut g = hub.lock().unwrap();
+            let mut s = LayerSettings::defaults();
+            s.look_s = 60.0;
+            s.capacity_argv = argv.clone();
+            g.layers.settings = Some(s);
+            g.layers.fab = Some(Taken {
+                asked: 1000.0,
+                good: Some((1000.0, serde_json::json!({"nodes": [], "placement": {"queued": 4}}))),
+                why: None,
+            });
+        }
+        let hit = fresh_fab_capacity(&hub, &argv, 1060.0).expect("fresh within 1.5 * look_s");
+        assert_eq!(hit["placement"]["queued"], serde_json::json!(4));
+
+        // Different argv declines.
+        let other = vec!["/custom/fab".to_owned(), "capacity".to_owned(), "--json".to_owned()];
+        assert!(fresh_fab_capacity(&hub, &other, 1060.0).is_none(), "mismatched argv must decline");
+
+        // Stale past 1.5 * look_s (90 s) declines.
+        assert!(fresh_fab_capacity(&hub, &argv, 1091.0).is_none(), "stale reading must decline");
+
+        // Clock skew (now < at) declines.
+        assert!(fresh_fab_capacity(&hub, &argv, 999.0).is_none(), "negative age must decline");
+
+        // Latest probe error declines even when an older `good` reading is retained.
+        {
+            let mut g = hub.lock().unwrap();
+            g.layers.fab = Some(Taken {
+                asked: 1060.0,
+                good: Some((1000.0, serde_json::json!({"nodes": []}))),
+                why: Some("fab timeout".to_owned()),
+            });
+        }
+        assert!(fresh_fab_capacity(&hub, &argv, 1065.0).is_none(), "recent failure must decline to live fallback");
     }
 }

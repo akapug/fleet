@@ -3,6 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+// The one wait for an event (rust/testsupport/wait.rs).
+#[cfg(test)]
+#[path = "../../../testsupport/wait.rs"]
+pub(crate) mod wait;
+
 pub mod doctor;
 pub mod doctor_estate;
 pub mod doctor_store;
@@ -10,6 +15,8 @@ pub mod disk_fill;
 pub mod gc_disk;
 pub mod gc_loop;
 pub mod gc_packs;
+pub mod gc_keep;
+pub mod gc_plan;
 pub mod gc_retain;
 pub mod gc_rooms;
 pub mod gc_trash;
@@ -75,10 +82,7 @@ pub fn unix_now_s() -> i64 {
     UtcTimestamp::now().map_or(0, |t| t.unix_parts().0)
 }
 
-/// Current Unix time in seconds with its fraction, as Python's `time.time()` reads it.
-pub fn unix_now_f64() -> f64 {
-    UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
-}
+pub use fleetd_infra::time::now_epoch as unix_now_f64;
 
 /// Atomically write bytes to `path` via a sibling temporary file + `sync_all` + `rename`.
 pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -188,15 +192,20 @@ pub struct HousekeepingDuty {
     gc: gc_loop::GcCli,
     sources: Option<Sources>,
     owner_pager: Option<OwnerPager>,
+    shared_checkout: Option<SharedCheckout>,
     incidents: incidents::SharedIncidentSnapshot,
 }
 
 pub type Sources = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+/// The shared checkout duty 1's shared-ff pass keeps (`shared_ff.checkout`, else the release manifest's home_repo).
+pub type SharedCheckout = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 /// The seat-exemption review as the doctor reads it once a call: every off-word, or why the review did not read.
 type Exemptions = Result<fleetd_seats::exemptions::Reading, String>;
-/// What every seat of one doctor call is checked against: the project registry, and the process census once a seat needs it.
+/// What every seat of one doctor call is checked against: the project registry, one seats duty (its pane list is read once
+/// for all of them), and the process census once a seat needs it.
 struct SeatEstate {
     projects: doctor::Projects,
+    seats: fleetd_seats::SeatsDuty,
     census: std::cell::OnceCell<fleetd_seats::census::Census>,
 }
 /// Owner push callback for `fleet tmp-quota run` when a RED episode persists past `page_after_remedies`.
@@ -245,6 +254,7 @@ impl HousekeepingDuty {
             }),
             sources: None,
             owner_pager: None,
+            shared_checkout: None,
             incidents: Arc::default(),
         }
     }
@@ -268,6 +278,12 @@ impl HousekeepingDuty {
     /// Bind the owner push callback used by `fleet tmp-quota run` (duty 14's `owner_push`).
     pub fn with_owner_pager(mut self, pager: OwnerPager) -> Self {
         self.owner_pager = Some(pager);
+        self
+    }
+
+    /// Bind the checkout whose `index.lock` the estate doctor reads: the one the shared-ff pass heals.
+    pub fn with_shared_checkout(mut self, checkout: SharedCheckout) -> Self {
+        self.shared_checkout = Some(checkout);
         self
     }
 
@@ -359,14 +375,12 @@ impl HousekeepingDuty {
         gc_work::projects(&self.global, &fab_global).map(Some)
     }
 
-    /// Whether `seat`'s program runs, from one census of the process table; an unread one is not proof that it does.
-    fn seat_runs(&self, seat: &str, census: &std::cell::OnceCell<fleetd_seats::census::Census>) -> bool {
-        let duty = fleetd_seats::SeatsDuty::new(&self.global, &self.state_root, Some(self.chat_dir.clone()));
-        let proc_root = Path::new("/proc");
-        let census = census.get_or_init(|| {
-            duty.by_current_names(fleetd_seats::census::walk(&fleetd_seats::census::RealProc { root: proc_root.to_path_buf() }, &duty.walk_options()))
-        });
-        duty.verdict_with(seat, census, proc_root).is_ok_and(|(_, f)| f.program.as_word() == Some(fleetd_seats::state::RUNNING))
+    fn seat_estate(&self) -> SeatEstate {
+        SeatEstate {
+            projects: self.projects(),
+            seats: fleetd_seats::SeatsDuty::new(&self.global, &self.state_root, Some(self.chat_dir.clone())),
+            census: Default::default(),
+        }
     }
 
     fn seat_checks(&self, seat: &str, settings: &settings::Settings, exemptions: &Exemptions, estate: &SeatEstate, now_s: f64) -> Vec<doctor::Check> {
@@ -382,7 +396,17 @@ impl HousekeepingDuty {
             )],
             Err(e) => vec![doctor::Check::unknown("record", format!("its record does not read: {e}"))],
             Ok(Some(record)) => {
-                let mut checks = vec![
+                let proc_root = Path::new("/proc");
+                let census = estate.census.get_or_init(|| {
+                    let proc = fleetd_seats::census::RealProc { root: proc_root.to_path_buf() };
+                    estate.seats.by_current_names(fleetd_seats::census::walk(&proc, &estate.seats.walk_options()))
+                });
+                let read = estate.seats.verdict_with(seat, census, proc_root);
+                // An unread program is not proof that it runs.
+                let runs = read.as_ref().is_ok_and(|(_, f)| f.program.as_word() == Some(fleetd_seats::state::RUNNING));
+                let arm = fleetd_seats::wake::waiters::seat_arm_said(&self.global, Some(&record), seat);
+                let mut checks = doctor::program_checks(seat, &read, &arm);
+                checks.extend([
                     doctor::worktree_check(seat, record.get("worktree").and_then(Value::as_str)),
                     doctor::seat_skills_link_check(
                         &record,
@@ -391,13 +415,13 @@ impl HousekeepingDuty {
                         fab_global.as_deref(),
                         None,
                     ),
-                    doctor::project_check(seat, &record, &|| self.seat_runs(seat, &estate.census), &estate.projects, &|tree| {
+                    doctor::project_check(seat, &record, &|| runs, &estate.projects, &|tree| {
                         fleetd_store::ProjectLens::new(&self.global).project_for_cwd(tree)
                     }),
                     seat_health::seat_api_check(&self.global, seat, &record, now_s),
                     doctor::effort_check(&record, settings, &self.global),
                     doctor::harness_keys_check(&record, &self.global, &self.state_root),
-                ];
+                ]);
                 // Shown only for a record that holds an episode: one with none keeps the card it had.
                 if record.contains_key(fleetd_seats::lifecycle::PARK_FIELD) {
                     checks.push(doctor::wall_park_check(seat, &record));
@@ -553,31 +577,20 @@ impl HousekeepingDuty {
                 ctx.sources_lines = self.sources.as_ref().map(|read| read());
                 let mut checks = doctor_estate::check_estate(&ctx, now_f);
                 checks.push(doctor_estate::check_ptrace_names(&doctor_estate::ptrace_protected_units(&self.global), &ctx.units, ctx.install_kind()));
-                let seats = fleetd_seats::SeatsDuty::new(&self.global, &self.state_root, Some(self.chat_dir.clone()));
-                checks.push(doctor::orca_projects_check(&seats.host_projects(false)));
-                let shared_checkout = settings.text("shared_ff.checkout");
+                checks.push(doctor_estate::check_constitution(ctx.release_root.as_deref(), &self.global, now_f));
+                let estate = self.seat_estate();
+                checks.push(doctor::orca_projects_check(&estate.seats.host_projects(false)));
                 let stale_lock_s = settings.int(shared_ff::STALE_LOCK_KEY).max(0) as f64;
-                if !shared_checkout.is_empty() && stale_lock_s > 0.0 {
-                    if let Some((_, evidence)) = shared_ff::heal_stale_lock(
-                        Path::new(&shared_checkout),
-                        stale_lock_s,
-                        now_f,
-                        Path::new("/proc"),
-                        false,
-                    ) {
-                        checks.push(doctor::Check::new(
-                            "shared-ff-lock",
-                            doctor::FAULT,
-                            evidence,
-                            "fleet shared-ff",
-                            None,
-                        ));
-                    }
+                let shared_checkout = self.shared_checkout.as_ref().filter(|_| stale_lock_s > 0.0).and_then(|named| named());
+                // A young lock is a git write under way, no fault.
+                if let Some((shared_ff::Lock::Kept | shared_ff::Lock::Stale, evidence)) = shared_checkout
+                    .and_then(|root| shared_ff::heal_stale_lock(&root, stale_lock_s, now_f, Path::new("/proc"), false))
+                {
+                    checks.push(doctor::Check::new("shared-ff-lock", doctor::FAULT, evidence, "fleet shared-ff --apply --unlock", None));
                 }
                 let (names, unread) = self.expected_seats();
                 checks.extend(resident_growth::doctor_checks_live(&settings, &self.state_root, &[], now_f));
                 let exemptions = self.exemptions(&settings, &|| ctx.units.clone(), now_f);
-                let estate = SeatEstate { projects: self.projects(), census: Default::default() };
                 let rows: Vec<(String, Vec<doctor::Check>)> = Self::with_exempted(names, &exemptions)
                     .into_iter()
                     .map(|seat| { let checks = self.seat_checks(&seat, &settings, &exemptions, &estate, now_f); (seat, checks) })
@@ -603,7 +616,7 @@ impl HousekeepingDuty {
                         (Self::with_exempted(names, &exemptions), unread)
                     }
                 };
-                let estate = SeatEstate { projects: self.projects(), census: Default::default() };
+                let estate = self.seat_estate();
                 let rows: Vec<(String, Vec<doctor::Check>)> = names
                     .into_iter()
                     .map(|seat| { let checks = self.seat_checks(&seat, &settings, &exemptions, &estate, now_f); (seat, checks) })

@@ -3,7 +3,6 @@
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256, sha256_hex};
 use fleetd_infra::fs::{create_private_dirs, read_no_follow, replace_atomic, ReplaceError, ReplaceOptions};
 use fleetd_infra::json::{decode, encode};
-use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io;
@@ -235,12 +234,40 @@ fn prune(t: &mut VecDeque<(String, f64)>) -> f64 {
     now
 }
 
-fn now_s() -> f64 {
-    UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
-}
+use fleetd_infra::time::now_epoch as now_s;
 
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Whether `device` (a `login/node` binding) holds a live bound owner session right now, read
+/// fresh from the sessions file. Every mint, revoke and sliding renewal rewrites the file whole
+/// before it answers, so the file is authoritative even for a `SessionStore` another process
+/// owns — which is exactly the check a push sender needs before it spends a row's endpoint.
+/// Rows are `digest:proof`; the proof binds the session to THIS device id and nothing else.
+pub(crate) fn device_signed_in(state_root: &Path, device: &str) -> bool {
+    if state_root.as_os_str().is_empty() || device.is_empty() {
+        return false;
+    }
+    let Some(bytes) = read_bounded(&state_root.join(SESSIONS_FILE), 1024) else {
+        return false;
+    };
+    let Ok(doc) = decode::<Value>(&bytes) else {
+        return false;
+    };
+    let now = now_s();
+    doc["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let (h, until) = (row["h"].as_str()?, row["until"].as_f64()?);
+            (until > now).then_some(h)
+        })
+        .any(|h| match h.split_once(':') {
+            Some((digest, _)) if is_digest(digest) => constant_eq(bound_key(digest, device).as_bytes(), h.as_bytes()),
+            _ => false,
+        })
 }
 
 #[cfg(test)]

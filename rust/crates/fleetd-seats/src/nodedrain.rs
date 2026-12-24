@@ -519,7 +519,7 @@ pub fn drain(ports: &mut dyn Ports, global: &Path, node: &str, asked: Option<&st
                 continue;
             }
             Reader::Read(r) if !crate::wake::rest::over(r, now) && !mine => {
-                report.lines.push(format!("  {seat} ({picked}): left alone - {}", crate::wake::rest::phrase(r)));
+                report.lines.push(format!("  {seat} ({picked}): left alone - {}", crate::wake::rest::phrase_named(r, &crate::wake::rest::owner_names(global))));
                 continue;
             }
             _ => {}
@@ -740,7 +740,7 @@ pub fn step(ports: &mut dyn Ports, global: &Path, node: &str, cfg: &Config) -> V
                 let rest = ports.rest(seat);
                 if !ours(&rest, node, &gen, x.rest_at, now) {
                     let why = match &rest {
-                        Reader::Read(r) if !crate::wake::rest::over(r, now) => format!("its rest changed since the drain ({}); that hold stands", crate::wake::rest::phrase(r)),
+                        Reader::Read(r) if !crate::wake::rest::over(r, now) => format!("its rest changed since the drain ({}); that hold stands", crate::wake::rest::phrase_named(r, &crate::wake::rest::owner_names(global))),
                         Reader::Unknown(w) => format!("its rest record does not read ({w})"),
                         _ => "its maintenance rest was ended by another hand".to_owned(),
                     };

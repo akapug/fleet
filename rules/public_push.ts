@@ -293,10 +293,92 @@ function untold(reason: string): Verdict {
   return { kind: "refuse", reason };
 }
 
-/** A push to a name that is no address, no path and no remote this config holds. */
 function unknownRemote(name: string): Verdict {
-  return untold("this command pushes to `" + name + "`, and no remote of that name is known here, so nobody can tell where " +
-    "the push goes. Add the remote in its own command first, then push: the push is judged by the address the remote has then.");
+  return {
+    kind: "refuse",
+    name: "no-such-remote",
+    reason: "no such remote: this repository has no remote named `" + name + "`, so there is nowhere to push and git would fail. " +
+      "This is not about a public push. If `git remote` prints nothing, the repository is local only: a commit on the branch is " +
+      "already where every worktree of it reads, so skip the push. Else push to a remote it lists. " +
+      "Add the remote in its own command first, then push: the push is judged by the address the remote has then.",
+  };
+}
+
+/** The one narrow plain git shape that passes when a repository has no remote at all (`git add && git commit -m ... && git push ...`). */
+const PLAIN_REMOTELESS_VERBS: ReadonlySet<string> = new Set(["add", "commit", "status", "push"]);
+
+/** The `git push` options that take no word after them and name no program: past any other, the reader may take an option's
+ *  value for the remote, and the address behind it goes unseen. */
+const PLAIN_PUSH_OPTION = /^(?:--|-[ufqvnd46]+|--(?:set-upstream|force|force-with-lease(?:=.*)?|force-if-includes|quiet|verbose|dry-run|tags|follow-tags|all|branches|delete|prune|atomic|porcelain|progress|no-progress|verify|no-verify|thin|no-thin))$/;
+
+/** Whether `git commit`'s own flags carry a literal `-m`/`--message` and never launch an editor or interactive prompt. */
+function plainCommitArgs(args: readonly ShellReadWord[]): boolean {
+  let hasMessage = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (t === "--") break;
+    if (t === "-m" || t === "--message") {
+      if (i + 1 >= args.length) return false;
+      hasMessage = true;
+      i += 1;
+      continue;
+    }
+    if (t.startsWith("--message=")) {
+      hasMessage = true;
+      continue;
+    }
+    if (t.startsWith("--")) {
+      const name = t.split("=")[0];
+      if (["--edit", "--reedit-message", "--interactive", "--patch", "--reuse-message", "--file", "--template"].includes(name)) return false;
+      continue;
+    }
+    if (t.startsWith("-") && t.length > 1) {
+      const body = t.slice(1);
+      for (let k = 0; k < body.length; k += 1) {
+        const ch = body[k];
+        if (ch === "m") {
+          hasMessage = true;
+          if (k + 1 === body.length) {
+            if (i + 1 >= args.length) return false;
+            i += 1;
+          }
+          break;
+        }
+        if ("ecpiCFt".includes(ch)) return false;
+      }
+    }
+  }
+  return hasMessage;
+}
+
+/** Whether the whole command is only plain `git add`/`commit -m`/`status`/`push` with no wrappers, env assigns,
+ *  redirects, pre-verb flags, scripts, loops, or dynamic words: nothing in it can move cwd, add a remote, or run
+ *  another program. */
+function addsNoRemote(shell: ShellRead, again: boolean): boolean {
+  if (shell.unread !== null || shell.cwd_unsettled || shell.moved_unseen === true || again ||
+      shell.scripts.length > 0 || shell.loops > 0 || shell.loop_bodies.length > 0 ||
+      shell.assigned.length > 0 || Object.keys(shell.bound).length > 0 || shell.commands.length === 0) {
+    return false;
+  }
+  let hasPush = false;
+  for (const c of shell.commands) {
+    if (c.origin !== "top" || c.cwd_unsettled || c.wrapped.length > 0 ||
+        Object.keys(c.assigns).length > 0 || c.redirects.length > 0 ||
+        c.stdin_body !== null || c.piped_from !== null) {
+      return false;
+    }
+    if (c.program !== "git" || c.words.length < 2 || c.words[0].text !== "git") return false;
+    if (c.words.some((w: ShellReadWord) => w.dynamic)) return false;
+    const verb = c.args[0].text;
+    if (!PLAIN_REMOTELESS_VERBS.has(verb)) return false;
+    if (verb === "commit" && !plainCommitArgs(c.args.slice(1))) return false;
+    if (verb === "add" && c.args.slice(1).some((w: ShellReadWord) => /^-[A-Za-z]*[ipe]|^--(interactive|patch|edit)(=|$)/.test(w.text))) return false;
+    if (verb === "push") {
+      if (c.args.slice(1).some((w: ShellReadWord) => w.text.startsWith("-") && !PLAIN_PUSH_OPTION.test(w.text))) return false;
+      hasPush = true;
+    }
+  }
+  return hasPush;
 }
 
 /** A push that needs the list of public repositories while that list is there and does not read. The push to the
@@ -664,12 +746,16 @@ function verbFirst(args: readonly ShellReadWord[]): readonly ShellReadWord[] {
   return [...verbs, ...lead, ...args.slice(i)];
 }
 
-/** Git's verb, past its own options. */
+/** Git's verb, past its own options (synced with `facts/git.rs` `find_git_verb`; dynamic pre-verb words fail closed). */
 function gitVerb(args: readonly ShellWord[]): string | null {
   for (let i = 0; i < args.length; i += 1) {
-    const t = args[i].text;
-    if (["-C", "-c", "--git-dir", "--work-tree", "--namespace"].includes(t)) i += 1;
-    else if (!t.startsWith("-")) return t;
+    const w = args[i];
+    if (w.dynamic) return null;
+    const t = w.text;
+    if (["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source"].includes(t)) {
+      if (i + 1 >= args.length) return null;
+      i += 1;
+    } else if (!t.startsWith("-")) return t;
   }
   return null;
 }
@@ -1927,7 +2013,12 @@ export function judge(facts: Facts, host: Host): Verdict {
       const names = dest !== null ? [dest.text] : [];
       for (const [from, name] of [...edits.renamed].reverse()) if (names.includes(name)) names.push(from);
       const said = ask(at, names);
-      if (said.unknown.length > 0 && held) return unknownRemote(said.unknown[0]);
+      if (said.unknown.length > 0 && held) {
+        // From a repository that has no remote at all, nothing can leave the machine: git says so itself, and what stands
+        // before the push in the same line (`git add && git commit && git push origin lane`) is kept.
+        if (said.remoteless === true && set.length + edits.renamed.length === 0 && addsNoRemote(shell, again())) return null;
+        return unknownRemote(said.unknown[0]);
+      }
       if (said.unsettled) unsure = true;
       if (said.untold !== null && held) dark.push(untold("this command pushes where nobody can tell: " + said.untold + "."));
       for (const slug of said.slugs) goes.add(slug);

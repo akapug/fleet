@@ -39,9 +39,9 @@ fleet chat meld invite <reviewer> 'review the rounding fix' --tip <full commit i
 fleet chat meld agree <room> <full commit id> --author --bar 'tests stay green' --falsifiers 'unit tests' --findings none
 ```
 
-The reviewer runs `fleet chat meld join <room>`, reads the commit, then runs the same `agree` line without `--author`. `--falsifiers` names the checks that could have proved the change wrong. `fleet chat meld status` then says `state=agreed`. A new commit needs a new agreement.
+The reviewer runs `fleet chat meld join <room>`, reads the commit, then runs the same `agree` line without `--author`. The invite prints the room. If it says `RECIPIENT DOWN` instead, the room is made all the same: `fleet chat meld status` names it, so don't invite again. `--falsifiers` names the checks that could have proved the change wrong. `fleet chat meld status` then says `state=agreed`. A new commit needs a new agreement.
 
-`fab test` runs the commit, so commit first. A file you did not commit is not in the test.
+`fab test` runs your folder as it stands: edits and new files you did not commit go into the job, and so to the machine that runs it. Files your `.gitignore` names stay out, so keep secrets in those. A test can pass on a file your commit lacks: commit first, then run `fab test --ref HEAD -- COMMAND`, which runs exactly that commit.
 
 When the review is agreed, run `fleet land` from your lane to see what would happen, then `fleet land --apply` to land it. It tests your lane with main merged in and pushes only if the test passes. If it refuses, main has not moved: read the reason, fix your lane and try again.
 

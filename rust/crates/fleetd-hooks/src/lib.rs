@@ -12,11 +12,22 @@ use std::str::FromStr;
 use fleetd_infra::json;
 use serde_json::{Map, Value};
 
+#[cfg(test)]
+#[path = "../../../testsupport/census_row.rs"]
+mod census_row;
+/// The rule wall the crate's own tests run under: the file of tests/suite.rs, which names this crate from outside.
+#[cfg(test)]
+extern crate self as fleetd_hooks;
+#[cfg(test)]
+#[path = "../../../testsupport/rulewall.rs"]
+mod rulewall;
 pub mod adapters;
 pub mod aftlog;
+pub mod answer_limit;
 pub mod deferral;
 pub mod afterpool;
 pub mod apart;
+mod askedpane;
 mod away_ending;
 pub mod calibrate;
 pub mod chains;
@@ -28,21 +39,29 @@ pub mod editcheck;
 pub mod effects;
 pub mod facts;
 pub(crate) mod fireobserve;
+mod lookup;
 pub mod friction;
 pub mod friction_record;
 mod ghosttip;
+pub mod turnnote;
 mod heldwall;
+pub mod helper;
 pub mod holds;
 pub mod hooktext;
 pub mod host;
 pub mod hosted;
 pub mod hubcost;
 pub mod inject;
+pub mod localread;
 mod inject_format;
 pub mod pinned;
 pub mod pinnedlane;
+pub mod plancases;
 pub mod ownerbackfill;
+mod history;
 pub mod pa_hint;
+mod panecustody;
+mod peerenv;
 pub mod powercompact;
 pub mod prompt_hold;
 mod prompt_lanes;
@@ -51,12 +70,13 @@ mod selfsense;
 mod selfsense_tests;
 mod published;
 pub mod quickjs;
+mod refusaltell;
+pub mod secondtime;
 pub mod sessionstart;
 pub mod settle;
 pub mod spawnreserve;
 pub mod strip;
 pub mod tailmeter;
-pub mod throughput;
 pub mod transcript_tail;
 pub mod verbs;
 #[cfg(test)]
@@ -89,7 +109,6 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     out.extend(settle::owner_provenance::census());
     out.extend(settle::ownerask::census());
     out.extend(settle::ownerwords::census());
-    out.extend(settle::saiddone::due::census());
     out.extend(transcript_tail::census());
     out.push(adapters::checkpoint_census());
     out.extend(facts::seat::census());
@@ -99,6 +118,7 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     out.extend(published::census());
     out.extend(friction::census());
     out.extend(verbs::census());
+    out.extend(pa_hint::census());
     out
 }
 
@@ -155,6 +175,22 @@ impl Event {
     pub const fn is_gate(self) -> bool {
         matches!(self, Self::PreToolUse | Self::Stop)
     }
+
+    /// The events whose answer renders its notes as `additionalContext`, the one list every reader holds
+    /// (adapters.rs `is_context_event`, chains.rs's delivery gate, the answer carry). A Stop is NOT one of them:
+    /// its harness reads no context, so a note written at the turn's end waits in the session's carry
+    /// (crate::answer_limit) for the next prompt or tool answer to hand over, once.
+    pub const fn renders_notes(self) -> bool {
+        matches!(
+            self,
+            Self::PreToolUse
+                | Self::PostToolUse
+                | Self::PostToolUseFailure
+                | Self::SubagentStart
+                | Self::SessionStart
+                | Self::UserPromptSubmit
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,6 +239,8 @@ pub struct Call {
     caller_pid: Option<i32>,
     /// Wall-clock unix seconds when this hook call arrived at `HooksDuty::handle_policy` (before rule/fact latency).
     asked_at: Option<f64>,
+    /// The helper this call speaks for where its program's payload names none ([`helper::of`]).
+    helper: Option<String>,
     /// This call's own number, process-wide ([`Call::seq`]).
     seq: u64,
 }
@@ -214,6 +252,7 @@ pub struct Call {
 pub struct Bound {
     pub seat: String,
     pub session: Option<String>,
+    pub plan_bindings: Result<Vec<fleetd_tasks::PlanAssignment>, String>,
 }
 
 #[derive(Clone)]
@@ -240,6 +279,7 @@ impl Call {
             session_caller: None,
             harness_words: PeerEnviron(BTreeMap::new()),
             stop_reads: None,
+            helper: None,
             staged: Default::default(),
             bound: None,
             deadline: None,
@@ -256,28 +296,10 @@ impl Call {
     }
 
     /// Selected policy facts from the front's per-call process read, not the tool payload.
-    /// Do not expose the rest of the peer environment to hosted code or fact traces.
+    /// Do not expose the rest of the peer environment to hosted code or fact traces: [`peerenv`] holds the names.
     pub(crate) fn with_peer_environ(mut self, env: &Object) -> Self {
-        const KEYS: &[&str] = &[
-            "HOME",
-            "XDG_CONFIG_HOME",
-            "GH_CONFIG_DIR",
-            "FLEET_CHAT_NAME",
-            "MELD_CHAT_NAME",
-            "FLEET_SEAT",
-            // The seat's declared role (e.g. `lead`, `hubkeeper`), read by hub-load-guard.
-            "FLEET_SEAT_ROLE",
-            "FLEET_CHAT_DIR",
-            "FLEET_CHAT_ROOM",
-            "MELD_CHAT_ROOM",
-            "PWD",
-            "FLEET_POWER_COMPACT",
-            // The caller's command search path: legacy-fence resolves a bare `fab` on it, as the shell will, to tell a legacy
-            // client from the current one (rules/legacy_fence.ts). A list of directories, no credential.
-            "PATH",
-        ];
         self.peer_environ = Some(PeerEnviron(
-            KEYS.iter()
+            peerenv::HANDED.iter()
                 .filter_map(|&key| {
                     env.get(key)
                         .and_then(Value::as_str)
@@ -291,6 +313,21 @@ impl Call {
             }
         }
         self
+    }
+
+    /// The call speaks for the helper `id` ([`helper::of`]).
+    pub(crate) fn with_helper(mut self, id: String) -> Self {
+        self.helper = Some(id);
+        self
+    }
+
+    /// The payload the hosted rules and their facts read: the call's own, with a helper's id where they look for it.
+    pub(crate) fn rule_payload(&self) -> Object {
+        let mut payload = self.payload.clone();
+        if let Some(id) = &self.helper {
+            payload.insert("agent_id".into(), Value::String(id.clone()));
+        }
+        payload
     }
 
     /// The vendor adapter that spoke the call names its harness when the caller's environment did not
@@ -384,6 +421,7 @@ pub struct Judgment {
     pub notes: Vec<String>,
 }
 
+
 #[derive(Debug, PartialEq)]
 pub enum Verdict {
     Allow { updated_input: Option<Object> },
@@ -408,15 +446,6 @@ pub enum Decision {
 }
 
 impl Decision {
-    pub fn allows(&self) -> bool {
-        matches!(
-            self,
-            Self::Settled(Judgment {
-                verdict: Verdict::Allow { .. },
-                ..
-            })
-        )
-    }
 }
 
 /// The single adapter to the existing hosted TypeScript policy path.

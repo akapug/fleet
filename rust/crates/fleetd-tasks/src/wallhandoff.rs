@@ -1,14 +1,16 @@
 
 use crate::actuator::Actuator;
-use serde_json::{json, Value};
+use fleetd_bones::clock::{Body, Ctx, Input, Mount, Outcome};
+use fleetd_bones::Bones;
+use fleetd_seats::lifecycle::{episode, PARK_FIELD};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
-#[allow(dead_code)] // read only by `wall_episodes`, itself unserved until the mount lands
 const TERMINAL: [&str; 2] = ["woken", "cancelled"];
 
-/// Crate-internal until the wallpark projection and the kernel subscription mount bind it (the reach law's
-/// REACH_CALLERS_DEAD holds every pub item a composed duty's roots never call): its teeth live in `teeth` below.
-#[allow(dead_code)] // unserved until the mount lands; exercised by `teeth`/`estate_teeth`
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Episode {
     pub seat: String,
@@ -17,9 +19,6 @@ pub(crate) struct Episode {
     pub phase: String,
 }
 
-/// Crate-internal until the wallpark projection and the kernel subscription mount bind it (the reach law's
-/// REACH_CALLERS_DEAD holds every pub item a composed duty's roots never call): its teeth live in `teeth` below.
-#[allow(dead_code)] // unserved until the mount lands; exercised by `teeth`
 pub(crate) fn wall_episodes(state: &Value, _now: f64) -> Option<Vec<Episode>> {
     let mut held: Vec<Episode> = state
         .as_object()
@@ -52,8 +51,6 @@ pub enum Fire {
     More(String),
 }
 
-/// Crate-internal until the mount lands, exactly as `wall_episodes` (the reach law's REACH_CALLERS_DEAD).
-#[allow(dead_code)] // unserved until the mount lands; exercised by `teeth`/`estate_teeth`
 pub(crate) struct WallHandoffs<A> {
     key: Option<Vec<Episode>>,
     done: BTreeSet<String>,
@@ -64,7 +61,6 @@ impl<A> WallHandoffs<A>
 where
     A: FnMut(&mut Pass, &str) -> Value,
 {
-    #[allow(dead_code)] // unserved until the mount lands; exercised by `teeth`/`estate_teeth`
     pub(crate) fn new(action: A) -> WallHandoffs<A> {
         WallHandoffs {
             key: None,
@@ -74,7 +70,6 @@ where
     }
 
     /// One fire: `wall_handoff` for each seat the key names that the done set has not seen.
-    #[allow(dead_code)] // unserved until the mount lands; exercised by `teeth`/`estate_teeth`
     pub(crate) fn fire(&mut self, key: &[Episode], over_budget: &dyn Fn() -> bool) -> Fire {
         let key = key.to_vec();
         if self.key.as_ref() != Some(&key) {
@@ -106,15 +101,16 @@ pub struct Wall<'a> {
     pub custody: &'a Actuator,
     pub read: Option<&'a dyn Fn() -> Value>,
     pub reliability: &'a dyn Fn(&Value) -> Value,
+    pub actor: Option<&'a str>,
 }
 
 impl<'a> Wall<'a> {
-    #[allow(dead_code)] // unserved until the mount lands; the estate teeth build `Wall` by literal
     pub(crate) fn new(custody: &'a Actuator, reliability: &'a dyn Fn(&Value) -> Value) -> Wall<'a> {
         Wall {
             custody,
             read: None,
             reliability,
+            actor: None,
         }
     }
 
@@ -228,7 +224,7 @@ pub fn wall_handoff(wall: &Wall, seat: &str, approve: bool, pass: &mut Pass) -> 
                 approve && !blocked,
                 blocked,
                 Actuator::claim_policy(&snap, row, target),
-                None,
+                wall.actor,
             );
             pass.absorb_acted(wall, &got);
             moves.push(got);
@@ -244,6 +240,161 @@ pub fn wall_handoff(wall: &Wall, seat: &str, approve: bool, pass: &mut Pass) -> 
     json!({"state": if blocked && !moves.is_empty() { "proposed" } else { "ok" },
            "items": moves,
            "why": if blocked { source.get("handoff_blocker").cloned().unwrap_or(Value::Null) } else { Value::Null }})
+}
+
+// -- the kernel subscription --------------------------------------------------------------------------------------
+
+pub const JOB: &str = "timer:kernel:sub:wall-custody-handoff";
+
+pub type Members =
+    Arc<dyn Fn() -> Result<BTreeMap<String, Map<String, Value>>, String> + Send + Sync>;
+
+/// The fire's per-seat act, boxed so the body's type names nothing of the closure's captures.
+type Action = Box<dyn FnMut(&mut Pass, &str) -> Value + Send>;
+
+pub(crate) fn unbound_reliability(_snap: &Value) -> Value {
+    json!({"state": "UNKNOWN", "why": "no reliability reader is bound", "seats": {}})
+}
+
+/// `fleetd_seats::wallparksrc`'s `eval_park_map`: `lifecycle::episode` over only the three keys it
+/// inspects (`wall_park`, `harness`, `seat`), answering the held object when the episode validates.
+fn park_eval(seat: &str, record: &Map<String, Value>) -> Result<Option<Value>, String> {
+    let Some(held) = record.get(PARK_FIELD) else {
+        return Ok(None);
+    };
+    let mut mini = Map::with_capacity(3);
+    mini.insert(PARK_FIELD.to_owned(), held.clone());
+    if let Some(harness) = record.get("harness") {
+        mini.insert("harness".to_owned(), harness.clone());
+    }
+    if let Some(own) = record.get("seat") {
+        mini.insert("seat".to_owned(), own.clone());
+    } else {
+        mini.insert("seat".to_owned(), seat.into());
+    }
+    match episode(&Value::Object(mini)) {
+        Ok(Some(_)) => Ok(Some(held.clone())),
+        Ok(None) => Ok(None),
+        Err(why) => Err(why),
+    }
+}
+
+/// The subscription body: the seat register's standing wall episodes keyed by [`wall_episodes`], each handed off by [`WallHandoffs::fire`] over the duty's bound custody.
+struct WallHandoff {
+    members: Members,
+    handoffs: WallHandoffs<Action>,
+    held: BTreeMap<String, Value>,
+    /// Seats the current fire walked, so the run answers Changed only when it acted.
+    walked: Arc<AtomicUsize>,
+}
+
+impl WallHandoff {
+    /// One evaluation: the register's standing wall episodes keyed by [`wall_episodes`], the walk fired under `over_budget`.
+    fn sweep(&mut self, now: f64, over_budget: &dyn Fn() -> bool) -> Result<(usize, Option<String>), String> {
+        let evaluated = (self.members)()?;
+        let mut current: BTreeMap<String, Value> = BTreeMap::new();
+        for (seat, record) in evaluated {
+            match park_eval(&seat, &record) {
+                Ok(Some(held)) => {
+                    current.insert(seat, held);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    if let Some(old) = self.held.get(&seat) {
+                        current.insert(seat.clone(), old.clone());
+                    }
+                }
+            }
+        }
+        let state = Value::Object(
+            current
+                .iter()
+                .map(|(seat, held)| (seat.clone(), held.clone()))
+                .collect::<Map<String, Value>>(),
+        );
+        self.held = current;
+        let Some(key) = wall_episodes(&state, now) else {
+            return Ok((0, None));
+        };
+        self.walked.store(0, Ordering::SeqCst);
+        Ok(match self.handoffs.fire(&key, over_budget) {
+            Fire::Done => (self.walked.load(Ordering::SeqCst), None),
+            Fire::More(why) => (self.walked.load(Ordering::SeqCst), Some(why)),
+        })
+    }
+}
+
+impl Body for WallHandoff {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        let now = ctx
+            .now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let budget = ctx.job_budget_until;
+        let over_budget = move || budget.is_some_and(|until| std::time::Instant::now() > until);
+        match self.sweep(now, &over_budget) {
+            Err(why) => Outcome::Failed(format!("the seat register did not read: {why}")),
+            Ok((walked, more)) => {
+                let split = more.is_some();
+                if let Some(why) = more {
+                    ctx.more(why);
+                }
+                if walked > 0 || split {
+                    Outcome::Changed
+                } else {
+                    Outcome::Unchanged
+                }
+            }
+        }
+    }
+}
+
+pub fn mount(
+    bones: &Bones,
+    tasks: Arc<crate::Tasks>,
+    members: Members,
+    records_dir: PathBuf,
+) -> Result<(), String> {
+    let walked = Arc::new(AtomicUsize::new(0));
+    let walked2 = Arc::clone(&walked);
+    let reliability: Arc<dyn Fn(&Value) -> Value + Send + Sync> = Arc::new(unbound_reliability);
+    let tasks2 = Arc::clone(&tasks);
+    let action: Action = Box::new(move |pass: &mut Pass, seat: &str| {
+        walked2.fetch_add(1, Ordering::SeqCst);
+        let (tasks, reliability) = (Arc::clone(&tasks2), Arc::clone(&reliability));
+        tasks
+            .with_custody(|custody| {
+                let rel = move |snap: &Value| reliability(snap);
+                let wall = Wall::new(custody.actuator(), &rel);
+                wall_handoff(&wall, seat, false, pass)
+            })
+            .unwrap_or_else(|why| json!({"state": "UNKNOWN", "why": why}))
+    });
+    let mut body = WallHandoff {
+        members,
+        handoffs: WallHandoffs::new(action),
+        held: BTreeMap::new(),
+        walked,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let never = || false;
+    let _ = body.sweep(now, &never);
+    bones
+        .mount(
+            JOB,
+            Mount {
+                inputs: vec![Input::Dir(records_dir)],
+                due_in: None,
+                at_start: true,
+                doc: "each standing wall episode's seat parked, then its held rows offered to the best measured same-project seat (prior queue_pull.wall_handoffs)".to_owned(),
+                body: Box::new(body),
+            },
+        )
+        .map_err(|e| format!("{JOB}: {e}"))
 }
 
 #[cfg(test)]
@@ -467,11 +618,19 @@ impl Reader {
     fn set(&self, doc: Value) {
         *self.doc.lock().unwrap() = doc;
     }
+    /// Each call answers the doc dated at that call, as the live reader does: a doc dated once, when the estate was
+    /// built, went stale under the claims of a slow run ("custody evidence stale or undated").
     fn port(&self) -> impl Fn() -> Result<Value, String> + Send + Sync + 'static {
         let (doc, calls) = (self.doc.clone(), self.calls.clone());
         move || {
             *calls.lock().unwrap() += 1;
-            Ok(doc.lock().unwrap().clone())
+            let mut answer = doc.lock().unwrap().clone();
+            answer["at"] = json!(now());
+            answer["valid_until"] = json!(now() + 30.0);
+            for pool in answer["pools"].as_array_mut().into_iter().flatten() {
+                pool["valid_until"] = json!(now() + 300.0);
+            }
+            Ok(answer)
         }
     }
 }
@@ -638,6 +797,7 @@ fn a_wall_handoffs_pass_reads_custody_and_reliability_once_and_shares_revisions(
         custody: &act,
         read: Some(&counted),
         reliability: &rel,
+        actor: None,
     };
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen2 = seen.clone();
@@ -712,6 +872,7 @@ fn a_wall_handoffs_pass_reads_fresh_each_pass_and_nothing_when_empty() {
         custody: &act,
         read: Some(&counted),
         reliability: &rel,
+        actor: None,
     };
     let mut handoffs = WallHandoffs::new(move |pass: &mut Pass, seat: &str| {
         wall_handoff(&wall, seat, false, pass)
@@ -746,6 +907,56 @@ fn a_wall_handoffs_pass_reads_fresh_each_pass_and_nothing_when_empty() {
             lease_seat(&store_doc(&root), &format!("task/{}", i + 1)).as_deref(),
             Some("target-0"),
             "task/{}'s lease moved across the split",
+            i + 1
+        );
+    }
+}
+
+#[test]
+fn the_wall_handoff_fire_hands_off_past_its_budget_on_the_next_pass() {
+    let (root, settings, parked, rows, seats, reader, effects) = walled_estate(4);
+    let act = Actuator::open(&root, &settings)
+        .reading(reader.port())
+        .effect(effects.port());
+    lease_rows(&act, &parked);
+    reader.set(parked_reading(&rows, &seats, &parked));
+    act.snapshot();
+    let rel = reliability(&Arc::new(Mutex::new(0usize)));
+    let wall = Wall {
+        custody: &act,
+        read: None,
+        reliability: &rel,
+        actor: None,
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    let mut handoffs = WallHandoffs::new(move |pass: &mut Pass, seat: &str| {
+        let got = wall_handoff(&wall, seat, false, pass);
+        seen2.lock().unwrap().push(seat.to_owned());
+        got
+    });
+    let key = episode_key(&parked);
+
+    let calls = std::cell::Cell::new(0usize);
+    let first = handoffs.fire(&key, &|| {
+        calls.set(calls.get() + 1);
+        calls.get() >= 2
+    });
+    assert!(matches!(first, Fire::More(_)), "the spent budget split the pass");
+    let second = handoffs.fire(&key, &|| false);
+    assert!(matches!(second, Fire::Done), "the resumed pass finished");
+
+    let handed = seen.lock().unwrap().clone();
+    let mut sorted = handed.clone();
+    sorted.sort();
+    let mut once: Vec<String> = parked.clone();
+    once.sort();
+    assert_eq!(sorted, once, "each parked seat handed off exactly once: {handed:?}");
+    for (i, _) in parked.iter().enumerate() {
+        assert_eq!(
+            lease_seat(&store_doc(&root), &format!("task/{}", i + 1)).as_deref(),
+            Some("target-0"),
+            "task/{}'s lease moved across the budget split",
             i + 1
         );
     }

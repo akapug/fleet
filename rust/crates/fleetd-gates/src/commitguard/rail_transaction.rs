@@ -46,6 +46,7 @@ fn open_directory(path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
+// writes: <repository>/.git/hooks; asked fleetd commit-guard install --apply
 fn set_mode(dir: &File, mode: u32) -> io::Result<()> {
     let current = || Ok::<_, io::Error>(dir.metadata()?.permissions().mode() & 0o7777);
     if current()? != mode {
@@ -148,6 +149,7 @@ fn apply_in_directory(
     }
 }
 
+// writes: <repository>/.git/hooks; asked fleetd commit-guard install --apply
 fn restore_artifacts(hooks_dir: &Path, dir: &File, writes: &[PlannedWrite<'_>], errors: &mut Vec<String>) {
     let mut removed = false;
     for write in writes.iter().rev() {

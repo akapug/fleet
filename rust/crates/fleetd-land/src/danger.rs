@@ -1,0 +1,312 @@
+//! Which changes are a danger, by the paths they touch. A pattern that can not be read refuses the whole project at load:
+//! a guard that quietly matches nothing looks exactly like a guard.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+use std::path::Path;
+
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use serde::{Deserialize, Serialize};
+
+use crate::kinds::{Danger, Fault};
+
+pub const USAGE: &str = "usage: fleet land danger PROJECT.json PATH...\nWhich of these paths make a change a danger, by the project's own list. Reads only.\nPROJECT.json: the project's settings, or only {\"dangers\": {kind: [pattern, ..]}}";
+
+/// A path pattern from the root of the repository: `*` and `?` within one folder, `**` alone between slashes for any depth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Pattern(String);
+
+impl TryFrom<String> for Pattern {
+    type Error = String;
+    fn try_from(text: String) -> Result<Self, String> {
+        let why = if text.starts_with('!') {
+            "a pattern can not take a path off the list"
+        } else if text.contains(['[', ']', '{', '}', '\\']) || text.contains(char::is_control) {
+            "only *, ? and ** have a meaning; write ? for a bracket in a name"
+        } else if text.trim() != text || text.split('/').any(|s| matches!(s, "" | "." | "..")) {
+            "it is a path from the root of the repository, with no empty, . or .. step; a folder is written folder/**"
+        } else if text.split('/').any(|s| s != "**" && s.contains("**")) {
+            "** stands alone between slashes"
+        } else {
+            return Ok(Self(text));
+        };
+        Err(format!("the path pattern {text:?} can not be read: {why}"))
+    }
+}
+
+impl Pattern {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<Pattern> for String {
+    fn from(p: Pattern) -> Self {
+        p.0
+    }
+}
+
+/// `fleet land danger`: one line a path, so that a list can be tried before a change relies on it.
+pub fn say(project: &Path, paths: &[String]) -> Result<Vec<String>, Fault> {
+    #[derive(Deserialize)]
+    struct List {
+        dangers: BTreeMap<Danger, Vec<Pattern>>,
+    }
+    let unread = |e: String| Fault(format!("{}: {e}", project.display()));
+    // fail-open-allow: the error is the answer
+    let text = std::fs::read(project).map_err(|e| unread(e.to_string()))?;
+    let List { dangers } = serde_json::from_slice(&text).map_err(|e| unread(e.to_string()))?;
+    Ok(paths.iter().map(|p| format!("{p}: {:?}", of(&dangers, &BTreeSet::from([p.clone()])))).collect())
+}
+
+/// Whether any of `patterns` matches any path in `paths`.
+pub fn any(patterns: &[Pattern], paths: &BTreeSet<String>) -> bool {
+    !paths.is_empty() && patterns.iter().any(|p| matches_any(&p.0, paths))
+}
+
+/// The dangers of a change that touches these paths. A moved file counts with its old and its new path.
+pub fn of(dangers: &BTreeMap<Danger, Vec<Pattern>>, paths: &BTreeSet<String>) -> BTreeSet<Danger> {
+    if paths.is_empty() {
+        return BTreeSet::new();
+    }
+    dangers.iter().filter(|(_, patterns)| any(patterns, paths)).map(|(danger, _)| *danger).collect()
+}
+
+/// Whether a file of Rust is the same program before and after, when its test modules are left out. One that can not be read is not.
+pub fn only_tests(before: &[u8], after: &[u8]) -> bool {
+    program(before).is_some_and(|b| program(after) == Some(b))
+}
+
+/// The words of a file of Rust, without the modules at its top level that are built for tests alone.
+fn program(text: &[u8]) -> Option<String> {
+    let all: Vec<TokenTree> = std::str::from_utf8(text).ok()?.parse::<TokenStream>().ok()?.into_iter().collect();
+    let sharp = |t: &TokenTree| matches!(t, TokenTree::Punct(p) if p.as_char() == '#');
+    let within = |t: &TokenTree, by| matches!(t, TokenTree::Group(g) if g.delimiter() == by);
+    let for_tests = |t: &TokenTree| t.to_string().split_whitespace().collect::<String>() == "[cfg(test)]";
+    let benign = |t: &TokenTree| {
+        let TokenTree::Group(g) = t else { return false };
+        let mut inner = g.stream().into_iter();
+        let Some(TokenTree::Ident(id)) = inner.next() else { return false };
+        matches!(id.to_string().as_str(), "allow" | "warn" | "deny" | "forbid" | "expect" | "doc")
+            && !matches!(inner.next(), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+    };
+    let (mut kept, mut rest) = (TokenStream::new(), &all[..]);
+    while !rest.is_empty() {
+        // An attribute belongs to what comes after all of them, so they stay or go together.
+        // Outer attributes expand top-down: anything before `#[cfg(test)]` other than a built-in lint or doc attribute runs in non-test builds and can strip `#[cfg(test)]`.
+        let (mut marks, mut tests, mut blocked) = (0, false, false);
+        while let [a, b, ..] = &rest[marks..] {
+            if !sharp(a) || !within(b, Delimiter::Bracket) {
+                break;
+            }
+            if !tests && !blocked {
+                if for_tests(b) {
+                    tests = true;
+                } else if !benign(b) {
+                    blocked = true;
+                }
+            }
+            marks += 2;
+        }
+        let module = matches!(&rest[marks..], [TokenTree::Ident(word), TokenTree::Ident(_), body, ..] if word == "mod" && within(body, Delimiter::Brace));
+        let upto = if tests && module { marks + 3 } else { marks.max(1) };
+        if !(tests && module) {
+            kept.extend(rest[..upto].iter().cloned());
+        }
+        rest = &rest[upto..];
+    }
+    Some(kept.to_string())
+}
+
+/// Whether `pattern` (already validated by `Pattern::try_from`, so only `*`, `?`, and whole-segment `**` are special)
+/// matches any path in the sorted `paths` set. Uses O(log P) prefix pruning on `BTreeSet` and zero-allocation matching.
+fn matches_any(pattern: &str, paths: &BTreeSet<String>) -> bool {
+    let pats: Vec<&str> = pattern.split('/').collect();
+    let has_wild = |s: &str| s.as_bytes().iter().any(|&b| b == b'*' || b == b'?');
+
+    // Count leading literal segments (no `*` or `?`, hence also not `**`).
+    let lit_len = pats.iter().take_while(|s| !has_wild(s)).count();
+
+    // Exact literal path: O(log P) lookup.
+    if lit_len == pats.len() {
+        return paths.contains(pattern);
+    }
+
+    // All remaining segments are `**` (e.g. `**` or `dir/sub/**`): O(log P) prefix check.
+    if pats[lit_len..].iter().all(|&s| s == "**") {
+        if lit_len == 0 {
+            return !paths.is_empty();
+        }
+        let prefix = prefix_of(pattern, lit_len);
+        if paths.contains(prefix) {
+            return true;
+        }
+        let mut slash = String::with_capacity(prefix.len() + 1);
+        slash.push_str(prefix);
+        slash.push('/');
+        return paths
+            .range::<str, _>((Bound::Included(slash.as_str()), Bound::Unbounded))
+            .next()
+            .is_some_and(|p| p.starts_with(slash.as_str()));
+    }
+
+    // Leading literal directory prefix with a non-trivial suffix: only scan the matching range in `BTreeSet`.
+    if lit_len > 0 {
+        let prefix = prefix_of(pattern, lit_len);
+        let mut slash = String::with_capacity(prefix.len() + 1);
+        slash.push_str(prefix);
+        slash.push('/');
+        let rest = &pats[lit_len..];
+        let cut = slash.len();
+        return paths
+            .range::<str, _>((Bound::Included(slash.as_str()), Bound::Unbounded))
+            .take_while(|p| p.starts_with(slash.as_str()))
+            .any(|p| path_matches(&p[cut..], rest));
+    }
+
+    // Common case: `**/filename_pat` (one or more leading `**` followed by one non-`**` segment).
+    let star_prefix = pats.iter().take_while(|&&s| s == "**").count();
+    if star_prefix > 0 && star_prefix + 1 == pats.len() {
+        let last_pat = pats[star_prefix];
+        return paths.iter().any(|p| {
+            let file = p.rsplit_once('/').map_or(p.as_str(), |x| x.1);
+            seg_matches(file, last_pat)
+        });
+    }
+
+    // General wildcard pattern: zero-allocation two-pointer segment matcher, with a quick last-segment filter when possible.
+    let last_pat = *pats.last().unwrap();
+    let filter_last = last_pat != "**";
+    paths.iter().any(|p| {
+        if filter_last {
+            let file = p.rsplit_once('/').map_or(p.as_str(), |x| x.1);
+            if !seg_matches(file, last_pat) {
+                return false;
+            }
+        }
+        path_matches(p, &pats)
+    })
+}
+
+/// First `segments` `/`-separated segments of `pattern` as a slice of `pattern`.
+fn prefix_of(pattern: &str, segments: usize) -> &str {
+    let mut seen = 0usize;
+    for (idx, b) in pattern.bytes().enumerate() {
+        if b == b'/' {
+            seen += 1;
+            if seen == segments {
+                return &pattern[..idx];
+            }
+        }
+    }
+    pattern
+}
+
+/// Zero-allocation POSIX component glob matching `path` against pre-split `pats` (`**` matches 0+ segments).
+fn path_matches(path: &str, pats: &[&str]) -> bool {
+    let mut cur = Some(path);
+    let mut j = 0usize;
+    let mut star: Option<(usize, Option<&str>)> = None;
+    while let Some(rem) = cur {
+        if let Some(&"**") = pats.get(j) {
+            star = Some((j + 1, cur));
+            j += 1;
+            continue;
+        }
+        let (seg, next_rem) = match rem.split_once('/') {
+            Some((head, tail)) => (head, Some(tail)),
+            None => (rem, None),
+        };
+        if let Some(&pat) = pats.get(j) {
+            if seg_matches(seg, pat) {
+                cur = next_rem;
+                j += 1;
+                continue;
+            }
+        }
+        if let Some((after, Some(from))) = star {
+            let next_from = from.split_once('/').map(|(_, tail)| tail);
+            cur = next_from;
+            j = after;
+            star = Some((after, next_from));
+        } else {
+            return false;
+        }
+    }
+    pats[j..].iter().all(|&p| p == "**")
+}
+
+/// Zero-allocation single-segment glob (`*` and `?` only; `Pattern::try_from` rejects `[...]`).
+fn seg_matches(name: &str, pat: &str) -> bool {
+    if !pat.as_bytes().iter().any(|&b| b == b'*' || b == b'?') {
+        return name == pat;
+    }
+    if name.is_ascii() && pat.is_ascii() {
+        seg_matches_bytes(name.as_bytes(), pat.as_bytes())
+    } else {
+        seg_matches_unicode(name, pat)
+    }
+}
+
+fn seg_matches_bytes(s: &[u8], p: &[u8]) -> bool {
+    let (mut i, mut j, mut star) = (0, 0, None);
+    while i < s.len() {
+        match p.get(j) {
+            Some(b'*') => {
+                star = Some((j + 1, i));
+                j += 1;
+            }
+            Some(b'?') => {
+                i += 1;
+                j += 1;
+            }
+            Some(&c) if s[i] == c => {
+                i += 1;
+                j += 1;
+            }
+            _ => {
+                if let Some((after, from)) = star {
+                    i = from + 1;
+                    j = after;
+                    star = Some((after, from + 1));
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    p[j..].iter().all(|&b| b == b'*')
+}
+
+fn seg_matches_unicode(mut s: &str, mut p: &str) -> bool {
+    let mut star: Option<(&str, &str)> = None;
+    while let Some(sc) = s.chars().next() {
+        match p.chars().next() {
+            Some('*') => {
+                p = &p[1..];
+                star = Some((p, s));
+            }
+            Some('?') => {
+                s = &s[sc.len_utf8()..];
+                p = &p[1..];
+            }
+            Some(pc) if sc == pc => {
+                s = &s[sc.len_utf8()..];
+                p = &p[pc.len_utf8()..];
+            }
+            _ => {
+                if let Some((after, from)) = star {
+                    let fc = from.chars().next().unwrap();
+                    let next_from = &from[fc.len_utf8()..];
+                    s = next_from;
+                    p = after;
+                    star = Some((after, next_from));
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    p.bytes().all(|b| b == b'*')
+}

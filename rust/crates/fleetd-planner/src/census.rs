@@ -1,15 +1,16 @@
 
-use crate::settings::Settings;
+use crate::{machinewait, settings::Settings};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Bind the existing complete census to the Rest reader; the front connects the two duties.
+/// Bind the existing complete census to the Rest reader; the front connects the two duties. A rest ends a harness, so each
+/// read looks at the process table anew ([`Census::look_again`]).
 pub fn rest_reader(global: &Path) -> fleetd_seats::atrest::LiveSubagents {
     let (global, census) = (global.to_path_buf(), std::sync::Mutex::new(Census::default()));
     std::sync::Arc::new(move |session, path, budget| {
@@ -22,9 +23,16 @@ pub fn rest_reader(global: &Path) -> fleetd_seats::atrest::LiveSubagents {
         knobs.count_budget_s = budget;
         let now = fleetd_infra::time::UtcTimestamp::now().ok_or("the clock did not read")?.as_unix_f64();
         let payload = json!({"session_id": session, "transcript_path": path});
-        let got = census.lock().map_err(|_| "the Rest census is poisoned")?.live(&payload, None, now, &knobs);
+        let mut census = census.lock().map_err(|_| "the Rest census is poisoned")?;
+        census.look_again().map_err(|why| format!("the process table did not list ({why})"))?;
+        let got = census.live(&payload, None, now, &knobs);
         got["live"].as_u64().ok_or_else(|| got["why"]["how"].as_str().unwrap_or("the census did not read").to_owned())
     })
+}
+
+/// Bind the count of a Devin session's running subagents ([`crate::devin::running_of`]) to duty 2's relaunch door.
+pub fn devin_reader() -> fleetd_seats::atrest::DevinSubagents {
+    std::sync::Arc::new(crate::devin::running_of)
 }
 
 pub fn background_censuses(global: &Path) -> fleetd_seats::foldswitch::Censuses {
@@ -41,7 +49,10 @@ pub fn background_censuses(global: &Path) -> fleetd_seats::foldswitch::Censuses 
         }),
         settle: std::sync::Arc::new(move |transcript, sessions| {
             let k = knobs()?;
-            census.lock().ok()?.prefix_census(transcript, sessions, &k, Path::new("/proc"))
+            let mut census = census.lock().ok()?;
+            // A process table that does not list is UNKNOWN, which settles nothing.
+            census.look_again().ok()?;
+            census.prefix_census(transcript, sessions, &k, Path::new("/proc"))
         }),
         started: std::sync::Arc::new(|transcript| {
             let sess = transcript.with_extension("");
@@ -49,6 +60,29 @@ pub fn background_censuses(global: &Path) -> fleetd_seats::foldswitch::Censuses 
         }),
     }
 }
+
+/// A session's live subagents: how many, how many of them only wait for a machine, those that have reported and still
+/// count as open though nothing of their own runs, `{id, label}` each ([`REPORTED_MAX`] at most), and the background
+/// tasks whose output file was not written for `subagent_cap.quiet_task_s` ([`Census::quiet_tasks`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveSplit {
+    pub live: i64,
+    pub waiting: i64,
+    pub reported: Vec<Value>,
+    pub quiet: Vec<Value>,
+}
+
+/// The reported subagents, and the quiet background tasks, one count names.
+const REPORTED_MAX: usize = 8;
+/// Parents walked from a pid to the shell that writes a task's output file: shell, its wrapper and a few pipeline
+/// layers, so a loop or a deep build tree ends.
+const OWNER_HOPS: usize = 8;
+/// Leading argv words read as a command's start: an interpreter and its flag stand before the program.
+const ARGV_STARTS: usize = 3;
+/// Processes walked under one task's holders, so a build tree cannot make a census read all of /proc.
+const TREE_MAX: usize = 64;
+/// Characters of a task's command shown in a one-line note.
+const CMD_SHOWN: usize = 60;
 
 #[derive(Clone, Debug, Default)]
 pub struct Knobs {
@@ -59,6 +93,15 @@ pub struct Knobs {
     pub stop_statuses: Vec<String>,
     pub interrupt_marker: String,
     pub waiting_marker: String,
+    /// How long a child's transcript stands still before it counts as reported: the word of its shell's end may be on its
+    /// way (`subagent_cap.reported_quiet_s`).
+    pub reported_quiet_s: f64,
+    /// A background task whose output file was not written for this long is named to its seat (`subagent_cap.quiet_task_s`, 0 off).
+    pub quiet_task_s: f64,
+    /// Seconds inside a call that waits for somebody else past which a child reads as waiting (`subagent_cap.machine_call_s`, 0
+    /// off), and the commands that make such a call (`subagent_cap.machine_wait_commands`).
+    pub machine_call_s: f64,
+    pub machine_wait_commands: Vec<String>,
     pub count_budget_s: f64,
     pub shell_search_max: usize,
     /// Seconds one pass over the process table's task-output holders answers every count
@@ -85,6 +128,10 @@ impl Knobs {
             stop_statuses: s.words("subagent_cap.stop_statuses"),
             interrupt_marker: s.text("subagent_cap.interrupt_marker"),
             waiting_marker: s.text("subagent_cap.waiting_marker"),
+            reported_quiet_s: n("subagent_cap.reported_quiet_s"),
+            quiet_task_s: n("subagent_cap.quiet_task_s"),
+            machine_call_s: n("subagent_cap.machine_call_s").max(0.0),
+            machine_wait_commands: s.words("subagent_cap.machine_wait_commands"),
             count_budget_s: n("subagent_cap.count_budget_s").max(0.0),
             shell_search_max: n("lane_ledger.shell_search_max").max(0.0) as usize,
             shell_snapshot_s: n("subagent_cap.shell_snapshot_s").max(0.0),
@@ -565,9 +612,10 @@ pub struct Census {
     pub harness_walks: u64,
     /// How many full `/proc` `--resume` directory scans this census ran to populate `resume_index`.
     pub resume_proc_walks: u64,
-    /// The last pass over the process table's task-output holders and when it was taken (`Knobs::shell_snapshot_s`).
-    procs: Option<(Instant, Holders)>,
-    /// How many passes over /proc this census took (the bound its tooth reads).
+    /// The last pass over the process table's task-output holders and when it was taken (`Knobs::shell_snapshot_s`): the
+    /// one every census of this process shares ([`shared_holders`]).
+    procs: Option<(Instant, Arc<Holders>)>,
+    /// How many times this census found its pass past the window and asked for a newer one (the bound its tooth reads).
     pub walks: u64,
     /// Unchanged agy child transcript (running, waiting) verdicts (`agy_is_running`), keyed by child path.
     agy_tails: HashMap<PathBuf, (Stamp, u64, (bool, bool))>,
@@ -635,16 +683,30 @@ impl Census {
         json!({"live": live, "why": why, "parts": parts})
     }
 
+    /// The live subagents of `payload`'s session and how many of them only wait: a turn ended over its own background work, or
+    /// a call that waits for somebody else (`Knobs::machine_wait_commands`) open past `subagent_cap.machine_call_s`. A launch's
+    /// reserved lane is live and waits for nothing. None: the count did not read.
+    pub fn live_split(&mut self, payload: &Value, now: f64, k: &Knobs) -> Option<LiveSplit> {
+        let got = self.live(payload, None, now, k);
+        let part = |name: &str| got["parts"][name].as_i64().unwrap_or(0);
+        got["live"].as_i64().map(|live| LiveSplit {
+            live,
+            waiting: part("waiting") - part("reserved"),
+            reported: got["parts"]["reported"].as_array().cloned().unwrap_or_default(),
+            quiet: got["parts"]["quiet"].as_array().cloned().unwrap_or_default(),
+        })
+    }
+
     pub fn lanes(&mut self, payload: &Value, now: f64, k: &Knobs) -> Value {
         let live = self.live(payload, None, now, k);
-        let Some(sess) = session_dir(payload) else {
+        if session_dir(payload).is_none() {
             return json!({"live": live, "why": "no session transcript for this seat"});
-        };
+        }
         // A budget the row walk spent is a row half that did not read: the shells still read below, and the caller prints
         // the rows' half UNKNOWN naming it rather than a count without them.
         let mut rows_why = None;
         let mut rows: Vec<Value> = Vec::new();
-        match self.walk(&sess, now, k) {
+        match self.walk(payload, now, k) {
             Ok(walked) => {
                 for (stop, path, read) in walked {
                     rows.push(json!({"agent": stop, "path": path.to_string_lossy(), "running": read}));
@@ -684,8 +746,7 @@ impl Census {
     /// lane-end tick): the parent's stop search reads on from this census's cursor and a settled transcript is not read
     /// again, so a run reads what was appended since the last, never the parent's window once per child.
     pub fn running(&mut self, payload: &Value, now: f64, k: &Knobs) -> Result<BTreeMap<String, Option<bool>>, String> {
-        let sess = session_dir(payload).ok_or("no session transcript for this seat")?;
-        Ok(self.walk(&sess, now, k)?.into_iter().map(|(stop, _, read)| (stop, read)).collect())
+        Ok(self.walk(payload, now, k)?.into_iter().map(|(stop, _, read)| (stop, read)).collect())
     }
 
     /// Subagent transcript rows `(agent, path, running)` without the live count or shell-owner `/proc` scan.
@@ -698,14 +759,25 @@ impl Census {
         now: f64,
         k: &Knobs,
     ) -> Result<Vec<(String, PathBuf, Option<bool>)>, String> {
-        let sess = session_dir(payload).ok_or_else(|| "no session transcript for this seat".to_owned())?;
-        self.walk(&sess, now, k)
+        self.walk(payload, now, k)
     }
 
     /// The session's live subagent transcripts, each with its running verdict, or the walk's UNKNOWN in words.
-    fn walk(&mut self, sess: &Path, now: f64, k: &Knobs) -> Result<Vec<(String, PathBuf, Option<bool>)>, String> {
+    fn walk(&mut self, payload: &Value, now: f64, k: &Knobs) -> Result<Vec<(String, PathBuf, Option<bool>)>, String> {
+        if session_dir(payload).is_none() {
+            return Err("no session transcript for this seat".into());
+        }
         let start = Instant::now();
         let deadline = budget_deadline(start, k.count_budget_s);
+        let unread = |(_, what, how): (&str, &str, String)| format!("{what} did not read ({how})");
+        let sess = match layout(payload).map_err(unread)? {
+            Layout::Agy(tpath) => {
+                let walked = self.agy_walk(&tpath, None, now, k, deadline).map_err(unread)?;
+                return Ok(walked.into_iter().map(|(cid, path, read)| (cid, path, read.map(|r| r.0))).collect());
+            }
+            Layout::Claude(sess) => sess,
+        };
+        let sess = sess.as_path();
         let walked = transcripts(sess, now, Some(deadline), k).map_err(|Unread(what)| unread_words(what, start, None, k))?;
         let walked = walked
             .into_iter()
@@ -764,35 +836,38 @@ impl Census {
         why: &mut Map<String, Value>,
         parts: &mut Map<String, Value>,
     ) -> Option<u64> {
-        let tpath = payload.get("transcript_path").and_then(Value::as_str);
-        if let Some(tpath) = tpath.and_then(agy_transcript_of) {
-            return self.agy_count(&tpath, enough, now, k, why, parts);
-        }
-        let Some(sess) = session_dir(payload) else {
-            set(why, "parent-transcript", "the parent transcript", "not bound: the call names no transcript_path");
-            return None;
+        let sess = match layout(payload) {
+            Ok(Layout::Agy(tpath)) => return self.agy_count(&tpath, enough, now, k, why, parts),
+            Ok(Layout::Claude(sess)) => sess,
+            Err((reader, what, how)) => {
+                set(why, reader, what, &how);
+                return None;
+            }
         };
-        if let Some(foreign) = tpath.and_then(unread_harness) {
-            set(why, "harness", "the harness layout", foreign);
-            return None;
-        }
         let start = Instant::now();
         let deadline = budget_deadline(start, k.count_budget_s);
         let (mut count, mut waiting, mut walked) = (0u64, 0u64, 0u64);
+        let mut reported = Vec::new();
         let mut seen = BTreeSet::new();
         let mut phase = "walk";
         let got: Result<Option<BTreeMap<PathBuf, Vec<String>>>, Unread> = (|| {
             for (stop, path, st) in transcripts(&sess, now, Some(deadline), k)? {
                 walked += 1;
-                let Some((running, wait)) = self.is_running(&sess, &stop, &path, Some(&st), k) else {
+                let Some((running, wait, open)) = self.is_running(&sess, &stop, &path, Some(&st), k) else {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     set(why, "child-tail", "a child transcript's tail", &format!("{name} did not read"));
                     return Ok(None);
                 };
                 if running {
                     count += 1;
+                    if wait && now - mtime(&st) >= k.reported_quiet_s {
+                        let id = stop.rsplit('/').next().unwrap_or(&stop).to_owned();
+                        reported.push((id, path.clone(), self.tails.get(&path).map(|m| m.walk.shells.clone())));
+                    }
                     seen.insert(path);
-                    waiting += u64::from(wait);
+                    let in_machine = !open.is_empty() && k.machine_call_s > 0.0 && now - mtime(&st) >= k.machine_call_s
+                        && open.iter().all(|call| machinewait::waits(call, &k.machine_wait_commands));
+                    waiting += u64::from(wait || in_machine);
                     if enough.is_some_and(|e| count - waiting >= e) {
                         parts.insert("working".into(), json!(count - waiting));
                         parts.insert("waiting".into(), json!(waiting));
@@ -829,19 +904,143 @@ impl Census {
         }
         let held = held?;
         let held_n = held.len() as u64;
+        // One whose own shell still runs waits for it, a job's end or a test's, and goes on by itself: it has not reported.
+        let sid = sess.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let live = self.held_shells(&sid, k).ok()?;
+        let quiet = self.quiet_tasks(&sess, &live, now, k);
+        if !quiet.is_empty() {
+            parts.insert("quiet".into(), Value::Array(quiet));
+        }
+        let reported = reported.into_iter()
+            .filter(|(_, _, shells)| shells.as_ref().is_some_and(|own| !own.iter().any(|id| live.contains_key(id))))
+            .take(REPORTED_MAX).map(|(id, path, _)| json!({"id": id, "label": label_of(&path)})).collect();
+        parts.insert("reported".into(), Value::Array(reported));
         parts.insert("working".into(), json!(count - waiting));
         parts.insert("waiting".into(), json!(waiting + held_n));
         Some(count + held_n)
     }
 
-    fn is_running(&mut self, sess: &Path, stop: &str, path: &Path, st: Option<&fs::Metadata>, k: &Knobs) -> Option<(bool, bool)> {
+    /// The session's background tasks whose output file was not written for `k.quiet_task_s` and are nobody's wait:
+    /// `{id, cmd, since, started, helper, label}` each, `helper` empty for the seat's own. Named by state, never by age
+    /// alone: a task whose output file was written lately, one that only waits for somebody else
+    /// (`k.machine_wait_commands`), a proven seat waiter, the harness's idle wrapper, one whose own helper is not proven
+    /// finished and one whose starter did not read are left out.
+    fn quiet_tasks(&mut self, sess: &Path, live: &BTreeMap<String, Shell>, now: f64, k: &Knobs) -> Vec<Value> {
+        if k.quiet_task_s <= 0.0 {
+            return Vec::new();
+        }
+        let proc = Path::new("/proc");
+        let harness = self.cached_harness_started(sess, proc, k);
+        let mut silent: BTreeMap<String, Shell> = BTreeMap::new();
+        let mut since = BTreeMap::new();
+        for (id, shell) in live {
+            if harness.is_some_and(|h| shell.started.is_some_and(|at| at < h)) {
+                continue;
+            }
+            let Ok(printed) = fs::metadata(&shell.output).map(|st| mtime(&st)) else { continue };
+            if now - printed < k.quiet_task_s
+                || with_children(&shell.pids, proc).iter().any(|p| waits_for_another(*p, proc, &k.machine_wait_commands))
+                || !fleetd_tasks::laneboard::own_work_under(&shell.pids, proc)
+            {
+                continue;
+            }
+            since.insert(id.clone(), printed);
+            silent.insert(id.clone(), shell.clone());
+        }
+        if silent.is_empty() {
+            return Vec::new();
+        }
+        let deadline = budget_deadline(Instant::now(), k.count_budget_s);
+        let Ok((owners, unproven)) = self.shell_owners(sess, &silent, now, Some(deadline), k) else { return Vec::new() };
+        let mut out = Vec::new();
+        for (id, shell) in &silent {
+            let Some(Some(owner)) = owners.get(id) else { continue };
+            let own = owner.as_os_str().is_empty();
+            // The seat's own task has no helper to be running. Another's is named only when that helper is PROVEN not
+            // running, as `holders` asks it: `running` is built from the transcripts this count walked, and those drop any
+            // untouched for `k.live_max_age_s`, so a helper older than that stood outside the set and its task read as a
+            // finished helper's. Absent from the set, or a verdict that does not read, is not proof it has finished.
+            let stop = owner.file_stem().map(|n| n.to_string_lossy().trim_start_matches("agent-").to_owned()).unwrap_or_default();
+            let finished = own || self.is_running(sess, &stop, owner, None, k).map(|r| r.0) == Some(false);
+            if unproven.contains(id) || !finished || out.len() >= REPORTED_MAX {
+                continue;
+            }
+            let helper = owner.file_stem().map(|n| n.to_string_lossy().trim_start_matches("agent-").to_owned()).unwrap_or_default();
+            out.push(json!({"id": id, "cmd": command_of(&shell.pids, proc), "since": since.get(id), "started": shell.started,
+                            "helper": if own { String::new() } else { helper }, "label": if own { String::new() } else { label_of(owner) }}));
+        }
+        out
+    }
+
+    /// Whose work `pid`, found in `room`, is: a helper of one of `seats` (`(seat, census payload)`, the sessions the lane
+    /// memos count) by the task output it or a parent of it writes, or the session's task itself when no record names its
+    /// starter; else one of `asker`'s running helpers, the one whose open command names this room's path whole at its end,
+    /// or the only one whose transcript does. None: nothing says whose it is, and the caller says no more than the pid.
+    pub fn name_pid(&mut self, seats: &[(String, Value)], asker: &str, pid: i64, room: &str, now: f64, k: &Knobs) -> Option<String> {
+        let proc = Path::new("/proc");
+        let task = std::iter::successors(Some(pid), |p| stat_field(proc, *p, 1)?.parse().ok().filter(|up| *up > 1))
+            .take(OWNER_HOPS)
+            .find_map(|p| ["1", "2"].iter().find_map(|fd| task_output(&fs::read_link(proc.join(p.to_string()).join("fd").join(fd)).ok()?)));
+        let named = |path: &Path| {
+            let id = path.file_stem().map(|n| n.to_string_lossy().trim_start_matches("agent-").to_owned()).unwrap_or_default();
+            let label = label_of(path);
+            if label.is_empty() { format!("helper {id}") } else { format!("helper {id} ({label})") }
+        };
+        if let Some((sid, shell)) = &task {
+            let of = seats.iter().find_map(|(seat, payload)| {
+                session_dir(payload).filter(|s| s.file_name().is_some_and(|n| n.to_string_lossy() == sid.as_str())).map(|s| (seat, s))
+            });
+            if let Some((seat, sess)) = of {
+                let one = BTreeMap::from([(shell.clone(), Shell::default())]);
+                let deadline = budget_deadline(Instant::now(), k.count_budget_s);
+                let owner = self.shell_owners(&sess, &one, now, Some(deadline), k).ok().and_then(|(mut owners, _)| owners.remove(shell)?);
+                // The task block answers the pid: its helper, or the session's own task. What its output says is the
+                // answer, so the mention rules below never take the pid on a room another seat's helper merely named.
+                return Some(owner.filter(|o| !o.as_os_str().is_empty())
+                    .map(|owner| format!("{} of {seat}, task {shell}", named(&owner)))
+                    .unwrap_or_else(|| format!("task {shell} of {seat}'s session")));
+            }
+        }
+        let mut said = Vec::new();
+        for (seat, payload) in seats.iter().filter(|(seat, _)| seat == asker) {
+            let Some(sess) = session_dir(payload) else { continue };
+            for (stop, path, read) in self.walk(payload, now, k).unwrap_or_default() {
+                if read != Some(true) {
+                    continue;
+                }
+                // The room's path whole, at its END: `fleet-demotb-glm-2` is a room of its own and must not be answered for
+                // `fleet-demotb-glm` by a prefix of its path, whatever the command words around it.
+                let room_path = Path::new(room);
+                let at_end = |text: &str| {
+                    let got = Path::new(text);
+                    let end = got.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    !end.is_empty() && got.ends_with(room_path)
+                };
+                let named_room = |text: &str| tail(&path, k.tail_bytes).is_some_and(|lines| lines.iter().any(|l| l.contains(text)));
+                let open = self.is_running(&sess, &stop, &path, None, k).map(|r| r.2).unwrap_or_default();
+                if open.iter().flatten().any(|text| at_end(text)) {
+                    return Some(format!("{} of {seat}, whose open command names this room", named(&path)));
+                }
+                if named_room(room) {
+                    said.push(format!("{} of {seat}, the only running helper that names this room", named(&path)));
+                }
+            }
+        }
+        if let [only] = &said[..] {
+            return Some(only.clone());
+        }
+        // Nothing says whose it is: the caller says no more than the pid.
+        None
+    }
+
+    fn is_running(&mut self, sess: &Path, stop: &str, path: &Path, st: Option<&fs::Metadata>, k: &Knobs) -> Option<(bool, bool, Vec<Vec<String>>)> {
         let owned = if st.is_none() { fs::metadata(path).ok() } else { None };
         let meta = st.or(owned.as_ref());
         let stamp = meta.map(file_stamp);
         if let Some(s) = stamp {
             if let Some(&(kept, waiting)) = self.settled.get(path) {
                 if kept == s {
-                    return Some((false, waiting));
+                    return Some((false, waiting, Vec::new()));
                 }
             }
         }
@@ -884,7 +1083,7 @@ impl Census {
         } else {
             self.settled.remove(path);
         }
-        Some((running, walk.waiting))
+        Some((running, walk.waiting, walk.open))
     }
 
     /// Cached earliest start time of any live harness holding `sess`: reuses the lookup within `k.shell_snapshot_s`,
@@ -1049,14 +1248,31 @@ impl Census {
         Ok(self.held_table(k)?.get(sid).cloned().unwrap_or_default())
     }
 
+    /// Take a pass begun after this call, whatever the window holds: for a reader that ends a harness on the answer, where a
+    /// shell started since the shared pass would be lost work. Every other reader answers from the window's pass.
+    pub fn look_again(&mut self) -> std::io::Result<()> {
+        self.walks += 1;
+        self.procs = Some(shared_holders(0.0)?);
+        Ok(())
+    }
+
     /// Every session's live background shells, from the pass [`Census::held_shells`] shares.
     fn held_table(&mut self, k: &Knobs) -> std::io::Result<&Holders> {
         let fresh = self.procs.as_ref().is_some_and(|(at, _)| at.elapsed().as_secs_f64() < k.shell_snapshot_s);
         if !fresh {
             self.walks += 1;
-            self.procs = Some((Instant::now(), held_shell_snapshot(Path::new("/proc"))?));
+            self.procs = Some(shared_holders(k.shell_snapshot_s)?);
         }
-        self.procs.as_ref().map(|(_, all)| all).ok_or_else(|| std::io::Error::other("no process-table pass"))
+        self.procs.as_ref().map(|(_, all)| all.as_ref()).ok_or_else(|| std::io::Error::other("no process-table pass"))
+    }
+
+    /// Whether the message `payload` sends wakes a finished helper of its session: the addressee (`tool_input.to`, else
+    /// `recipient`) has a transcript there and is proven not running. An address that is no helper's, or a tail that does
+    /// not read, wakes nothing we know of.
+    pub fn resumes(&mut self, payload: &Value, k: &Knobs) -> bool {
+        let input = &payload["tool_input"];
+        let to = input["to"].as_str().or_else(|| input["recipient"].as_str()).filter(|t| !t.contains(['/', '\0']));
+        session_dir(payload).is_some_and(|sess| self.agent_alive(&with_ext(&sess, "jsonl"), to, k) == Some(false))
     }
 
     pub fn agent_alive(&mut self, transcript: &Path, agent: Option<&str>, k: &Knobs) -> Option<bool> {
@@ -1328,6 +1544,10 @@ pub fn session_dir(payload: &Value) -> Option<PathBuf> {
 }
 
 fn unread_harness(path: &str) -> Option<&'static str> {
+    // Cursor and Grok: `agent-transcripts/<id>/<id>.jsonl`, its helpers in `agent-transcripts/<id>/subagents/`.
+    if path.split('/').any(|part| part == "agent-transcripts") {
+        return Some("a Cursor or Grok session keeps its children outside the subagents tree this census reads");
+    }
     let mut head = [0u8; 256];
     // No-follow and non-blocking, regular files only: a FIFO here would hang the census, a link would read elsewhere.
     let n = open_regular(Path::new(path)).and_then(|(mut f, _)| f.read(&mut head)).ok()?;
@@ -1427,10 +1647,7 @@ fn tail(path: &Path, size: u64) -> Option<Vec<String>> {
             if guard.entries[pos].1.stamp == stamp && guard.entries[pos].1.bytes.len() >= want {
                 let start = guard.entries[pos].1.bytes.len() - want;
                 let lines = lines_from_tail_slice(&guard.entries[pos].1.bytes[start..], end > size);
-                if pos + 1 < guard.entries.len() {
-                    let hit = guard.entries.remove(pos);
-                    guard.entries.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut guard.entries, pos);
                 return Some(lines);
             }
             let e = &guard.entries[pos].1;
@@ -1547,13 +1764,32 @@ struct Walk {
     running: bool,
     newest: Option<String>,
     waiting: bool,
+    /// The tool calls of its own that have no result yet, each as the shell text it runs ([`machinewait::texts`]).
+    open: Vec<Vec<String>>,
+    /// The background shells it started whose end it was not told.
+    shells: Vec<String>,
 }
 
 fn tail_walk(lines: &[String], k: &Knobs) -> Walk {
     let (mut last, mut newest): (Option<Value>, Option<String>) = (None, None);
     let (mut started, mut done) = (BTreeSet::new(), BTreeSet::new());
+    let (mut calls, mut script): (BTreeMap<String, Vec<String>>, String) = Default::default();
     for line in lines {
         if let Ok(rec @ Value::Object(_)) = serde_json::from_str::<Value>(line) {
+            for block in content_blocks(rec.get("message")).into_iter().flatten() {
+                match (block["type"].as_str(), block["id"].as_str(), block["tool_use_id"].as_str()) {
+                    (Some("tool_use"), Some(id), _) => {
+                        if let Some(code) = block["input"]["code"].as_str() {
+                            code.clone_into(&mut script);
+                        }
+                        calls.insert(id.to_owned(), machinewait::texts(block, &script));
+                    }
+                    (Some("tool_result"), _, Some(id)) => {
+                        calls.remove(id);
+                    }
+                    _ => {}
+                }
+            }
             if matches!(rec.get("type").and_then(Value::as_str), Some("assistant" | "user")) {
                 last = Some(rec.clone());
             }
@@ -1568,12 +1804,14 @@ fn tail_walk(lines: &[String], k: &Knobs) -> Walk {
             done.extend(task_ids(line));
         }
     }
-    let parked = started.difference(&done).next().is_some();
+    let shells: Vec<String> = started.difference(&done).cloned().collect();
+    let parked = !shells.is_empty();
+    let open: Vec<Vec<String>> = calls.into_values().collect();
     let Some(last) = last else {
-        return Walk { running: true, newest, waiting: false };
+        return Walk { running: true, newest, waiting: false, open, shells };
     };
     if interrupted(&last, &k.interrupt_marker) {
-        return Walk { running: false, newest, waiting: false };
+        return Walk { running: false, newest, waiting: false, open: Vec::new(), shells };
     }
     let msg = last.get("message");
     let stop = msg.and_then(|m| m.get("stop_reason")).and_then(Value::as_str);
@@ -1581,9 +1819,16 @@ fn tail_walk(lines: &[String], k: &Knobs) -> Walk {
         && matches!(stop, Some("end_turn" | "stop_sequence"))
         && !thinking_only(msg);
     if parked {
-        return Walk { running: true, newest, waiting: ended };
+        return Walk { running: true, newest, waiting: ended, open, shells };
     }
-    Walk { running: !ended, newest, waiting: false }
+    Walk { running: !ended, newest, waiting: false, open, shells }
+}
+
+/// The description a child was started with, cut to 60 characters (its transcript's own `.meta.json`); empty when none reads.
+fn label_of(path: &Path) -> String {
+    let meta = path.with_extension("meta.json");
+    let doc = fleetd_infra::fs::read_regular(&meta).ok().and_then(|b| fleetd_infra::json::decode::<Value>(&b).ok());
+    doc.as_ref().and_then(|d| d["description"].as_str()).unwrap_or_default().trim().chars().take(60).collect()
 }
 
 fn content_blocks(msg: Option<&Value>) -> Option<&Vec<Value>> {
@@ -2177,12 +2422,125 @@ fn every_transcript(sess: &Path) -> Option<Vec<(PathBuf, f64)>> {
 pub struct Shell {
     pub pids: Vec<i64>,
     pub started: Option<f64>,
+    /// The task's output file: when it was last written is when the task last printed.
+    pub output: PathBuf,
 }
 
 /// {session id: {shell id: Shell}}: the process table's task-output holders by session.
 type Holders = BTreeMap<String, BTreeMap<String, Shell>>;
 
-fn held_shell_snapshot(proc: &Path) -> std::io::Result<Holders> {
+/// The newest pass over /proc, for every census of this process, and what it learned of each command line. The
+/// front holds four censuses (the spawn door's and the slots writer's, a rest's, a relaunch's, the team page's);
+/// each took its own pass. The lock is held through a pass, so readers that find it past the window together wait
+/// for one.
+fn shared_holders(window_s: f64) -> std::io::Result<(Instant, Arc<Holders>)> {
+    #[derive(Default)]
+    struct Shared {
+        last: Option<(Instant, Arc<Holders>)>,
+        told: HashMap<i64, Told>,
+    }
+    static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
+    let mut shared = SHARED.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, all)) = shared.last.as_ref().filter(|(at, _)| at.elapsed().as_secs_f64() < window_s) {
+        return Ok((*at, Arc::clone(all)));
+    }
+    let at = Instant::now();
+    let all = Arc::new(held_shell_snapshot(Path::new("/proc"), &mut shared.told)?);
+    shared.last = Some((at, Arc::clone(&all)));
+    Ok((at, all))
+}
+
+/// What one process image is: its start ticks, its name, and where its argv sits. A reused pid moves the first and an
+/// exec the last, so a command line read under one of these is that image's for good.
+type Image = (String, String, String, String);
+
+/// What the holders pass asks of a command line, kept for the image it was read from.
+struct Told {
+    image: Image,
+    sleeps: bool,
+    wraps: bool,
+}
+
+/// The fields of one `/proc/<pid>/stat` line a holders pass reads.
+struct Line {
+    parent: Option<i64>,
+    started: Option<f64>,
+    /// None where the line does not say where the argv sits: that command line is read at every pass.
+    image: Option<Image>,
+}
+
+/// One pass's readings: each process's stat line at most once, and a command line only for an image not met before.
+struct Pass<'a> {
+    proc: &'a Path,
+    lines: HashMap<i64, Line>,
+    told: &'a mut HashMap<i64, Told>,
+}
+
+impl<'a> Pass<'a> {
+    fn new(proc: &'a Path, told: &'a mut HashMap<i64, Told>) -> Self {
+        Pass { proc, lines: HashMap::new(), told }
+    }
+
+    fn line(&mut self, pid: i64) -> &Line {
+        let proc = self.proc;
+        self.lines.entry(pid).or_insert_with(|| {
+            let raw = fleetd_infra::fs::read_regular(&proc.join(pid.to_string()).join("stat")).unwrap_or_default();
+            let raw = String::from_utf8_lossy(&raw);
+            let name = raw.find('(').zip(raw.rfind(')')).and_then(|(a, b)| raw.get(a + 1..b)).unwrap_or_default();
+            let rest: Vec<&str> = raw.rfind(')').and_then(|end| raw.get(end + 1..)).unwrap_or_default().split_whitespace().collect();
+            let field = |n: usize| rest.get(n).copied();
+            Line {
+                parent: field(1).and_then(|v| v.parse().ok()),
+                started: field(19).and_then(|v| v.parse().ok()),
+                // proc(5) fields 22, 48 and 49; the kernel writes 0 for an argv this reader may not see.
+                image: field(19).zip(field(45).filter(|a| *a != "0").zip(field(46))).map(|(born, (from, to))| {
+                    (born.to_owned(), name.to_owned(), from.to_owned(), to.to_owned())
+                }),
+            }
+        })
+    }
+
+    /// (is it a `sleep`, is it a harness's shell wrapper); neither when its command line does not read.
+    fn told(&mut self, pid: i64) -> (bool, bool) {
+        let image = self.line(pid).image.clone();
+        if let Some(kept) = self.told.get(&pid).filter(|kept| Some(&kept.image) == image.as_ref()) {
+            return (kept.sleeps, kept.wraps);
+        }
+        let Some(argv) = cmdline(self.proc, pid) else { return (false, false) };
+        let (sleeps, wraps) = (argv.split(|&b| b == 0).next() == Some(b"sleep"), argv.windows(WRAPPER_MARK.len()).any(|w| w == WRAPPER_MARK));
+        if let Some(image) = image {
+            self.told.insert(pid, Told { image, sleeps, wraps });
+        }
+        (sleeps, wraps)
+    }
+
+    /// Whether holder `pid` is only waiting: a wrapper's `sleep`, or a wrapper whose every child sleeps.
+    fn idle(&mut self, pid: i64) -> Option<bool> {
+        let (sleeps, wraps) = self.told(pid);
+        if sleeps {
+            let parent = self.line(pid).parent?;
+            return Some(self.told(parent).1);
+        }
+        if wraps {
+            let kids = fleetd_infra::fs::read_regular(
+                &self.proc.join(pid.to_string()).join("task").join(pid.to_string()).join("children"),
+            )
+            .ok()?;
+            let kids = String::from_utf8(kids).ok()?;
+            let kids: Option<Vec<i64>> = kids.split_whitespace().map(|k| k.parse().ok()).collect();
+            return Some(kids?.into_iter().all(|k| self.told(k).0));
+        }
+        Some(false)
+    }
+
+    /// Forget every process this pass did not meet, so what is kept is no more than one pass's processes.
+    fn end(self) {
+        let lines = self.lines;
+        self.told.retain(|pid, _| lines.contains_key(pid));
+    }
+}
+
+fn held_shell_snapshot(proc: &Path, told: &mut HashMap<i64, Told>) -> std::io::Result<Holders> {
     let uid = fleetd_infra::peer::effective_uid();
     let boot = btime_of(proc);
     let hz = clock_ticks();
@@ -2198,20 +2556,22 @@ fn held_shell_snapshot(proc: &Path) -> std::io::Result<Holders> {
             let Ok(target) = fs::read_link(entry.path().join("fd").join(fd)) else { continue };
             if let Some(got) = task_output(&target) {
                 if seen.insert(got.clone()) {
-                    holders.push((pid, got.0, got.1));
+                    holders.push((pid, got.0, got.1, target));
                 }
             }
         }
     }
     let mut out: BTreeMap<String, BTreeMap<String, Shell>> = BTreeMap::new();
-    for (pid, session, shell) in holders {
-        if idle_holder(pid, proc) == Some(true) {
+    let mut pass = Pass::new(proc, told);
+    for (pid, session, shell, output) in holders {
+        if pass.idle(pid) == Some(true) {
             continue;
         }
         let got = out.entry(session).or_default().entry(shell).or_default();
         got.pids.push(pid);
+        got.output = output;
         let at = match (boot, hz) {
-            (Some(b), Some(hz)) => stat_field(proc, pid, 19).and_then(|t| t.parse::<f64>().ok()).map(|t| b + t / hz),
+            (Some(b), Some(hz)) => pass.line(pid).started.map(|t| b + t / hz),
             _ => None,
         };
         if let Some(at) = at {
@@ -2220,6 +2580,7 @@ fn held_shell_snapshot(proc: &Path) -> std::io::Result<Holders> {
             }
         }
     }
+    pass.end();
     Ok(out)
 }
 
@@ -2250,30 +2611,45 @@ fn cmdline(proc: &Path, pid: i64) -> Option<Vec<u8>> {
     fleetd_infra::fs::read_head(&proc.join(pid.to_string()).join("cmdline"), 8192).ok()
 }
 
+/// The words a harness's shell wrapper carries in its command line.
+const WRAPPER_MARK: &[u8] = b"shell-snapshots/snapshot-bash-";
+
 fn is_wrapper(pid: i64, proc: &Path) -> bool {
-    let mark = b"shell-snapshots/snapshot-bash-";
-    cmdline(proc, pid).is_some_and(|c| c.windows(mark.len()).any(|w| w == mark))
+    cmdline(proc, pid).is_some_and(|c| c.windows(WRAPPER_MARK.len()).any(|w| w == WRAPPER_MARK))
 }
 
-fn is_sleep(pid: i64, proc: &Path) -> bool {
-    cmdline(proc, pid).is_some_and(|c| c.split(|&b| b == 0).next() == Some(b"sleep"))
+fn argv_of(proc: &Path, pid: i64) -> Vec<String> {
+    let words = cmdline(proc, pid).unwrap_or_default();
+    words.split(|&b| b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect()
 }
 
-fn idle_holder(pid: i64, proc: &Path) -> Option<bool> {
-    if is_sleep(pid, proc) {
-        let parent: i64 = stat_field(proc, pid, 1)?.parse().ok()?;
-        return Some(is_wrapper(parent, proc));
+/// Whether `pid` runs one of `waits`, by its own words or past an interpreter's (`python3 wait.py`).
+fn waits_for_another(pid: i64, proc: &Path, waits: &[String]) -> bool {
+    let argv = argv_of(proc, pid);
+    (0..argv.len().min(ARGV_STARTS)).any(|at| machinewait::waits(&[argv[at..].join(" ")], waits))
+}
+
+/// `pids` and the processes under them: a wait whose output is piped or discarded holds no task file, its shell does.
+fn with_children(pids: &[i64], proc: &Path) -> Vec<i64> {
+    let mut all = pids.to_vec();
+    let mut at = 0;
+    while at < all.len() && all.len() < TREE_MAX {
+        let pid = all[at].to_string();
+        let kids = fleetd_infra::fs::read_regular(&proc.join(&pid).join("task").join(&pid).join("children")).unwrap_or_default();
+        for kid in String::from_utf8_lossy(&kids).split_whitespace().filter_map(|w| w.parse().ok()) {
+            if !all.contains(&kid) {
+                all.push(kid);
+            }
+        }
+        at += 1;
     }
-    if is_wrapper(pid, proc) {
-        let kids_bytes = fleetd_infra::fs::read_regular(
-            &proc.join(pid.to_string()).join("task").join(pid.to_string()).join("children"),
-        )
-        .ok()?;
-        let kids = String::from_utf8(kids_bytes).ok()?;
-        let kids: Option<Vec<i64>> = kids.split_whitespace().map(|k| k.parse().ok()).collect();
-        return Some(kids?.into_iter().all(|k| is_sleep(k, proc)));
-    }
-    Some(false)
+    all
+}
+
+/// The command a task runs: the first of its processes that is not the harness's wrapper, cut to 60 characters.
+fn command_of(pids: &[i64], proc: &Path) -> String {
+    let argv = pids.iter().filter(|p| !is_wrapper(**p, proc)).map(|p| argv_of(proc, *p)).find(|a| !a.is_empty()).unwrap_or_default();
+    argv.join(" ").chars().filter(|c| !c.is_control() && *c != '`').take(CMD_SHOWN).collect()
 }
 
 
@@ -2296,31 +2672,51 @@ pub(crate) fn normpath(path: &str) -> String {
     }
 }
 
+/// The agy conversation transcript `path` names: duty 8's one spelling rule, which the hook adapters read too.
+pub use fleetd_tasks::lane_census::agy_transcript_of;
+
 /// True when `path` names an agy conversation transcript (`agy_transcript_of`).
 pub(crate) fn is_agy_transcript(path: &str) -> bool {
     agy_transcript_of(path).is_some()
 }
 
-/// The agy conversation transcript `path` names, in the one form agy writes and this census reads (`<brain>/<id>/.system_generated/logs/transcript.jsonl`), or None when it names none.
-pub fn agy_transcript_of(path: &str) -> Option<String> {
-    let norm = normpath(path);
-    let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
-    let n = parts.len();
-    if n < 4
-        || parts[n - 3..n - 1] != [".system_generated", "logs"]
-        || matches!(parts[n - 4], "" | "." | "..")
-    {
-        return None;
+/// The transcript of the conversation agy's own store file `<root>/conversations/<id>.{db,pb}` holds:
+/// `<root>/brain/<id>/.system_generated/logs/transcript.jsonl`, whether or not it is there (a missing one reads UNKNOWN).
+fn agy_conversations_sibling(path: &str) -> Option<String> {
+    let store = PathBuf::from(normpath(path));
+    let id = store.file_name()?.to_str()?;
+    let id = id.strip_suffix(".db").or_else(|| id.strip_suffix(".pb"))?;
+    let folder = store.parent().filter(|d| d.file_name().is_some_and(|n| n == "conversations"))?;
+    agy_transcript_of(&agy_transcript(&folder.parent()?.join("brain"), id).to_string_lossy())
+}
+
+/// Where a session's helpers are recorded.
+enum Layout {
+    /// An agy conversation, by its transcript.
+    Agy(String),
+    /// The session directory a Claude-shaped harness keeps its `subagents/` tree in.
+    Claude(PathBuf),
+}
+
+/// The layout the session `payload` names, or (reader, what, how) naming why this census cannot read its helpers. Every
+/// count and every verdict asks it first: walked as a Claude session, a layout this census does not know has no
+/// `subagents/` folder and counts a false 0.
+fn layout(payload: &Value) -> Result<Layout, (&'static str, &'static str, String)> {
+    let tpath = payload.get("transcript_path").and_then(Value::as_str);
+    if let Some(agy) = tpath.and_then(|p| agy_transcript_of(p).or_else(|| agy_conversations_sibling(p))) {
+        return Ok(Layout::Agy(agy));
     }
-    if parts[n - 1] == "transcript.jsonl" {
-        return Some(norm);
+    let Some(sess) = session_dir(payload) else {
+        return Err(("parent-transcript", "the parent transcript", "not bound: the call names no transcript_path".into()));
+    };
+    match tpath.and_then(unread_harness) {
+        Some(foreign) => Err(("harness", "the harness layout", foreign.into())),
+        None => Ok(Layout::Claude(sess)),
     }
-    (parts[n - 1].strip_suffix(".jsonl") == Some(parts[n - 4]))
-        .then(|| up(&norm, 1).join("transcript.jsonl").to_string_lossy().into_owned())
 }
 
 pub(crate) fn agy_conversation_id(path: &str) -> Option<String> {
-    is_agy_transcript(path).then(|| normpath(path).rsplit('/').nth(3).unwrap_or_default().to_owned())
+    agy_transcript_of(path).map(|t| t.rsplit('/').nth(3).unwrap_or_default().to_owned())
 }
 
 fn up(path: &str, n: usize) -> PathBuf {
@@ -2429,20 +2825,19 @@ fn agy_task_at<'a>(at: &'a str, me: &str) -> Option<(u64, &'a str)> {
 
 impl AgyLedger {
     /// Reads `buf` to its last whole line; returns the bytes read. `me` is the transcript's own conversation id.
-    fn read(&mut self, buf: &[u8], me: &str, deadline: Option<Instant>) -> Result<usize, Unread> {
+    fn read(&mut self, buf: &[u8], me: &str) -> usize {
         let cut = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         for line in buf[..cut].split(|b| *b == b'\n') {
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Err(Unread("budget".into()));
-            }
-            let spawn = line.windows(31).any(|w| w == b"Created the following subagent:");
-            let task = !me.is_empty() && line.windows(6).any(|w| w == b"/task-");
+            // A record is JSON, so one that is not UTF-8 would not parse below either.
+            let Ok(text) = std::str::from_utf8(line) else { continue };
+            let spawn = text.contains("Created the following subagent:");
+            let task = !me.is_empty() && text.contains("/task-");
             if !spawn && !task {
                 continue;
             }
             let Ok(rec) = serde_json::from_slice::<Value>(line) else { continue };
             let Some(content) = rec.get("content").and_then(Value::as_str) else { continue };
-            if spawn {
+            if let Some(content) = fleetd_tasks::lane_census::agy_spawn_text(&rec).filter(|_| spawn) {
                 for cid in spawn_ids(content) {
                     if !self.ids.contains(&cid) {
                         self.ids.push(cid);
@@ -2453,7 +2848,7 @@ impl AgyLedger {
                 self.task_record(rec["type"].as_str().unwrap_or_default(), rec["status"].as_str().unwrap_or_default(), content, me);
             }
         }
-        Ok(cut)
+        cut
     }
 
     /// One record's word on this conversation's own background tasks. A RUNNING step "running as a background task with
@@ -2646,19 +3041,13 @@ fn tail_proof(slice: &[u8]) -> Vec<u8> {
     slice[slice.len() - n..].to_vec()
 }
 
-/// An agy transcript's ledger, read from byte `from` to its last whole line: (ledger, new cursor, tail proof).
-fn agy_ledger_read(path: &Path, from: u64, deadline: Option<Instant>) -> Result<(AgyLedger, u64, Vec<u8>), Unread> {
-    let unread = || Unread(path.to_string_lossy().into_owned());
-    let (mut f, _) = open_regular(path).map_err(|_| unread())?;
-    let mut raw = Vec::new();
-    f.seek(SeekFrom::Start(from)).and_then(|_| f.read_to_end(&mut raw)).map_err(|_| unread())?;
-    let mut ledger = AgyLedger::default();
-    let cut = ledger.read(&raw, &agy_me(path), deadline)?;
-    Ok((ledger, from + cut as u64, tail_proof(&raw[..cut])))
-}
+/// How much of an agy transcript one step reads. What a step read is kept, so a parent too big for one count's
+/// budget is read to its end over the next ones instead of from its start each time.
+const AGY_STEP_BYTES: u64 = 8 << 20;
 
 /// Incremental ledger shared by `agy_has_child`, `Census::agy_ids` and `agy_is_running`: reads 0 bytes on settled unchanged
-/// transcripts, 64-byte proof on active unchanged >4 KiB ones, and O(delta) on append-only growth.
+/// transcripts, 64-byte proof on active unchanged >4 KiB ones, and O(delta) on append-only growth. A read past `deadline` is
+/// "budget", and the next one goes on from where it stopped.
 fn agy_ledger_cached(parent: &Path, deadline: Option<Instant>) -> Result<AgyLedger, Unread> {
     let unread = || Unread(parent.to_string_lossy().into_owned());
     let st = match fs::symlink_metadata(parent) {
@@ -2691,50 +3080,49 @@ fn agy_ledger_cached(parent: &Path, deadline: Option<Instant>) -> Result<AgyLedg
         Some((e.cursor, e.stamp, e.proof.clone(), e.ledger.clone()))
     });
 
-    if let Some((cursor, cached_stamp, proof, mut ledger)) = held {
-        if len == cursor && cached_stamp == stamp && settled {
-            return Ok(ledger);
+    let (mut cursor, mut proof, mut ledger) = (0u64, Vec::new(), AgyLedger::default());
+    if let Some((held_cursor, cached_stamp, held_proof, held_ledger)) = held {
+        if len == held_cursor && cached_stamp == stamp && settled {
+            return Ok(held_ledger);
         }
-        if len == cursor && len > 4096 && !proof.is_empty() && cursor >= proof.len() as u64 {
-            if let Ok((mut f, _)) = open_regular(parent) {
-                let mut check = vec![0u8; proof.len()];
-                if f.seek(SeekFrom::Start(cursor - proof.len() as u64)).is_ok()
-                    && f.read_exact(&mut check).is_ok()
-                    && check == proof
-                {
-                    return Ok(ledger);
-                }
-            }
+        let proven = !held_proof.is_empty() && held_cursor >= held_proof.len() as u64 && {
+            let mut check = vec![0u8; held_proof.len()];
+            open_regular(parent).is_ok_and(|(mut f, _)| {
+                f.seek(SeekFrom::Start(held_cursor - held_proof.len() as u64)).is_ok() && f.read_exact(&mut check).is_ok()
+            }) && check == held_proof
+        };
+        if proven && len == held_cursor && len > 4096 {
+            return Ok(held_ledger);
         }
-        if len > cursor && cursor > 0 && !proof.is_empty() && cursor >= proof.len() as u64 {
-            let (mut f, _) = open_regular(parent).map_err(|_| unread())?;
-            let start = cursor - proof.len() as u64;
-            let mut raw = Vec::new();
-            f.seek(SeekFrom::Start(start)).and_then(|_| f.read_to_end(&mut raw)).map_err(|_| unread())?;
-            if raw.len() >= proof.len() && raw[..proof.len()] == proof[..] {
-                let delta = &raw[proof.len()..];
-                let cut = ledger.read(delta, &agy_me(parent), deadline)?;
-                let new_cursor = cursor + cut as u64;
-                let new_proof = if cut > 0 { tail_proof(&raw[..proof.len() + cut]) } else { proof };
-                if let Ok(mut c) = agy_spawn_cache().lock() {
-                    c.upsert(
-                        parent.to_path_buf(),
-                        AgySpawnEntry { tick: 0, dev: st.dev(), ino: st.ino(), cursor: new_cursor, stamp, proof: new_proof, ledger: ledger.clone() },
-                    );
-                }
-                return Ok(ledger);
-            }
+        if proven && len > held_cursor {
+            (cursor, proof, ledger) = (held_cursor, held_proof, held_ledger);
         }
     }
 
-    let (ledger, cursor, proof) = agy_ledger_read(parent, 0, deadline)?;
-    if let Ok(mut c) = agy_spawn_cache().lock() {
-        c.upsert(
-            parent.to_path_buf(),
-            AgySpawnEntry { tick: 0, dev: st.dev(), ino: st.ino(), cursor, stamp, proof, ledger: ledger.clone() },
-        );
+    let (mut f, _) = open_regular(parent).map_err(|_| unread())?;
+    f.seek(SeekFrom::Start(cursor)).map_err(|_| unread())?;
+    let (me, mut buf) = (agy_me(parent), Vec::new());
+    loop {
+        let got = (&mut f).take(AGY_STEP_BYTES).read_to_end(&mut buf).map_err(|_| unread())?;
+        let cut = ledger.read(&buf, &me);
+        if cut > 0 {
+            cursor += cut as u64;
+            proof = tail_proof(&buf[..cut]);
+            buf.drain(..cut);
+        }
+        if let Ok(mut c) = agy_spawn_cache().lock() {
+            c.upsert(
+                parent.to_path_buf(),
+                AgySpawnEntry { tick: 0, dev: st.dev(), ino: st.ino(), cursor, stamp, proof: proof.clone(), ledger: ledger.clone() },
+            );
+        }
+        if (got as u64) < AGY_STEP_BYTES {
+            return Ok(ledger);
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Unread("budget".into()));
+        }
     }
-    Ok(ledger)
 }
 
 pub fn agy_has_child(parent: &str, cid: &str) -> bool {
@@ -2894,8 +3282,17 @@ fn agy_msg_senders_cached(msg_dir: &Path, cid: &str) -> Vec<String> {
     candidates
 }
 
+/// Whether agy opened this conversation in a pane of its own: it then keeps `<agy home>/presence/<id>.lock`, which
+/// no helper has. A helper conversation a person resumes gets one, and is a main conversation from then on.
+fn agy_opened(path: &str, cid: &str) -> bool {
+    up(path, 5).join("presence").join(format!("{cid}.lock")).is_file()
+}
+
 fn agy_direct_parent(path: &str) -> Option<String> {
     let cid = agy_conversation_id(path)?;
+    if agy_opened(path, &cid) {
+        return None;
+    }
     let brain = up(path, 4);
     let norm = normpath(path);
     let mut candidates = agy_head_candidates_cached(Path::new(&norm), &cid);
@@ -2904,6 +3301,22 @@ fn agy_direct_parent(path: &str) -> Option<String> {
     }
     candidates.into_iter().map(|s| agy_transcript(&brain, &s).to_string_lossy().into_owned())
         .find(|p| Path::new(p).is_file() && agy_has_child(p, &cid))
+}
+
+/// The conversation that spawned the one a hook `payload` names, by agy's own records: `{"parent": id}` for a helper,
+/// `{"parent": null}` for a conversation agy opened in a pane, or `{"unread": why}`.
+pub(crate) fn caller_parent(payload: &Value) -> Value {
+    let named = payload.get("transcript_path").and_then(Value::as_str).and_then(agy_transcript_of);
+    let Some((own, cid)) = named.and_then(|own| agy_conversation_id(&own).map(|cid| (own, cid))) else {
+        return json!({"unread": "the call names no agy transcript"});
+    };
+    if agy_opened(&own, &cid) {
+        return json!({"parent": null});
+    }
+    match agy_direct_parent(&own).and_then(|p| agy_conversation_id(&p)) {
+        Some(parent) => json!({"parent": parent}),
+        None => json!({"unread": "no pane opened the conversation and no record names its parent"}),
+    }
 }
 
 pub(crate) fn agy_parent_transcript(path: &str, hint: Option<&str>) -> Option<String> {
@@ -3030,28 +3443,24 @@ impl Census {
         Ok(running)
     }
 
-    fn agy_count(&mut self, tpath: &str, enough: Option<u64>, now: f64, k: &Knobs, why: &mut Map<String, Value>,
-                 parts: &mut Map<String, Value>) -> Option<u64> {
-        let start = Instant::now();
-        let deadline = start + fleetd_infra::time::safe_duration_secs(k.count_budget_s);
+    #[allow(clippy::type_complexity)]
+    fn agy_walk(&mut self, tpath: &str, enough: Option<u64>, now: f64, k: &Knobs, deadline: Instant)
+                -> Result<Vec<(String, PathBuf, Option<(bool, bool)>)>, (&'static str, &'static str, String)> {
+        let walk = |how: String| ("census-walk", "the agy subagent transcript walk", how);
         let parent = agy_parent_transcript(tpath, None).unwrap_or_else(|| tpath.to_owned());
+        // A conversation whose transcript is not there says nothing of its helpers: UNKNOWN, never none.
+        if fs::symlink_metadata(&parent).is_err() {
+            return Err(("agy-transcript", "the agy conversation transcript", format!("{parent} is not there")));
+        }
         let brain = up(&parent, 4);
-        let done = |why: &mut Map<String, Value>, reader: &str, what: &str, how: &str| {
-            set(why, reader, what, how);
-            why.insert("ms".into(), json!(start.elapsed().as_millis() as u64));
-            None
-        };
-        let (mut count, mut waiting, mut seen) = (0, 0, BTreeSet::new());
-        let mut parents = vec![(parent.clone(), 0usize)];
+        let (mut out, mut working, mut seen) = (Vec::new(), 0u64, BTreeSet::new());
+        let mut parents = vec![(parent, 0usize)];
         while let Some((parent, depth)) = parents.pop() {
             let parent_dir = up(&parent, 3);
-            let ids = match self.agy_ids(Path::new(&parent), Some(deadline)) {
-                Ok(ids) => ids,
-                Err(Unread(how)) => return done(why, "census-walk", "the agy subagent transcript walk", &how),
-            };
+            let ids = self.agy_ids(Path::new(&parent), Some(deadline)).map_err(|Unread(how)| walk(how))?;
             for cid in ids {
                 if Instant::now() >= deadline {
-                    return done(why, "census-walk", "the agy subagent transcript walk", "budget");
+                    return Err(walk("budget".into()));
                 }
                 if !seen.insert(cid.clone()) {
                     continue;
@@ -3060,7 +3469,7 @@ impl Census {
                 let st = match fs::metadata(&child) {
                     Ok(st) => st,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => return done(why, "census-walk", "the agy subagent transcript walk", &child.to_string_lossy()),
+                    Err(_) => return Err(walk(child.to_string_lossy().into_owned())),
                 };
                 if now - mtime(&st) >= k.live_max_age_s {
                     continue;
@@ -3069,26 +3478,45 @@ impl Census {
                     parents.push((child.to_string_lossy().into_owned(), depth + 1));
                 }
                 let verdict = if self.agy_killed_cached(&parent_dir, &cid) {
-                    Ok((false, false))
+                    Some((false, false))
                 } else {
-                    self.agy_is_running_cached(&child, k, Some(deadline))
-                };
-                let (running, wait) = match verdict {
-                    Ok(v) => v,
-                    Err(Unread(how)) if how == "budget" => return done(why, "census-walk", "the agy subagent transcript walk", "budget"),
-                    Err(_) => return done(why, "child-tail", "an agy child transcript tail", "transcript.jsonl did not read"),
-                };
-                if running {
-                    count += 1;
-                    waiting += u64::from(wait);
-                    if enough.is_some_and(|e| count - waiting >= e) {
-                        parts.extend([("working".into(), json!(count - waiting)), ("waiting".into(), json!(waiting)), ("partial".into(), json!(true))]);
-                        return Some(count);
+                    match self.agy_is_running_cached(&child, k, Some(deadline)) {
+                        Ok(verdict) => Some(verdict),
+                        Err(Unread(how)) if how == "budget" => return Err(walk(how)),
+                        Err(_) => None,
                     }
+                };
+                working += u64::from(verdict == Some((true, false)));
+                out.push((cid, child, verdict));
+                if verdict.is_some_and(|v| v.0) && enough.is_some_and(|e| working >= e) {
+                    return Ok(out);
                 }
             }
         }
+        Ok(out)
+    }
+
+    fn agy_count(&mut self, tpath: &str, enough: Option<u64>, now: f64, k: &Knobs, why: &mut Map<String, Value>,
+                 parts: &mut Map<String, Value>) -> Option<u64> {
+        let start = Instant::now();
+        let walked = self.agy_walk(tpath, enough, now, k, budget_deadline(start, k.count_budget_s)).and_then(|rows| {
+            let verdicts: Option<Vec<(bool, bool)>> = rows.into_iter().map(|(_, _, verdict)| verdict).collect();
+            verdicts.ok_or_else(|| ("child-tail", "an agy child transcript tail", "transcript.jsonl did not read".to_owned()))
+        });
+        let verdicts = match walked {
+            Ok(verdicts) => verdicts,
+            Err((reader, what, how)) => {
+                set(why, reader, what, &how);
+                why.insert("ms".into(), json!(start.elapsed().as_millis() as u64));
+                return None;
+            }
+        };
+        let count = verdicts.iter().filter(|v| v.0).count() as u64;
+        let waiting = verdicts.iter().filter(|v| v.0 && v.1).count() as u64;
         parts.extend([("working".into(), json!(count - waiting)), ("waiting".into(), json!(waiting))]);
+        if enough.is_some_and(|e| count > 0 && count - waiting >= e) {
+            parts.insert("partial".into(), json!(true));
+        }
         Some(count)
     }
 }
@@ -3167,6 +3595,139 @@ mod tests {
         // A census that does not reserve (the rest reader, every non-door reader) counts the disk alone.
         assert_eq!(census.live(&payload, None, now, &knobs())["live"], json!(1));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Two censuses in one window take one pass, and a pass over processes that did not change reads no command line a
+    /// second time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unchanged_process_table_is_not_read_again() {
+        const SHELLS: usize = 20;
+        const ARGV: usize = 6000;
+        let dir = std::env::temp_dir().join(format!("census-held-once-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tasks = dir.join("sess-held-once/tasks");
+        fs::create_dir_all(&tasks).unwrap();
+        let mut kids: Vec<std::process::Child> = (0..SHELLS)
+            .map(|i| {
+                std::process::Command::new("sh")
+                    .args(["-c", "read line", "sh", &"x".repeat(ARGV)])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(fs::File::create(tasks.join(format!("b{i:08}.output"))).unwrap())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let read = |c: &mut Census, window: f64| {
+            let k = Knobs { shell_snapshot_s: window, ..knobs() };
+            let before = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+            let seen = c.held_shells("sess-held-once", &k).expect("/proc reads").len();
+            (seen, fleetd_infra::proc::thread_read_bytes().expect("rchar") - before)
+        };
+        let (mut one, mut two) = (Census::default(), Census::default());
+        let first = read(&mut one, 0.0);
+        let again = read(&mut one, 0.0);
+        let other = read(&mut two, 60.0);
+        for kid in &mut kids {
+            let _ = kid.kill();
+            let _ = kid.wait();
+        }
+        let _ = fs::remove_dir_all(&dir);
+        println!("held shells and bytes read: first {first:?}, the next pass {again:?}, another census in the window {other:?}");
+        assert_eq!((first.0, again.0, other.0), (SHELLS, SHELLS, SHELLS), "every pass sees every shell");
+        assert!(again.1 < (SHELLS * ARGV / 4) as u64, "the next pass read {} bytes: the command lines again", again.1);
+        assert!(other.1 < ARGV as u64, "another census in the window read {} bytes: a pass of its own", other.1);
+    }
+
+    /// A fold, a relaunch and a rest each end a harness, so each must see a shell started since the pass every other census
+    /// of the window still answers from: a stale answer here ends running work.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fold_and_a_rest_see_a_shell_started_since_the_shared_pass() {
+        let root = temp_dir("fresh-pass");
+        let sid = format!("fresh-pass-{}", std::process::id());
+        fs::write(root.join("settings.json"), json!({"subagent_cap.shell_snapshot_s": 60}).to_string()).unwrap();
+        // A process of its own stands in for the harness that holds the session: this test's would claim the shells the
+        // tests beside it start, which descend from it.
+        let mut harness = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = i64::from(harness.id());
+        let born = stat_field(Path::new("/proc"), pid, 19).unwrap();
+        fs::create_dir_all(root.join("sessions")).unwrap();
+        fs::write(root.join(format!("sessions/{pid}.json")), json!({
+            "sessionId": sid, "pid": pid, "procStart": born, "startedAt": 1000
+        }).to_string()).unwrap();
+        // A finished subagent that started the shell, the start far enough back that only the process table says it lives.
+        let transcript = root.join(format!("projects/p/{sid}.jsonl"));
+        let subs = transcript.with_extension("").join("subagents");
+        fs::create_dir_all(&subs).unwrap();
+        fs::write(&transcript, "").unwrap();
+        let start = json!({"type": "user", "toolUseResult": {"backgroundTaskId": "bfresh001"}, "message": {"content": [{"type": "tool_result"}]}});
+        let busy = json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "text", "text": "x".repeat(4000)}]}});
+        let end = json!({"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}});
+        fs::write(subs.join("agent-a.jsonl"), format!("{start}\n{}{end}\n", format!("{busy}\n").repeat(75))).unwrap();
+
+        let (rest, fold) = (rest_reader(&root), background_censuses(&root));
+        let own = BTreeSet::from([sid.clone()]);
+        let ask = || (rest(&sid, transcript.to_str().unwrap(), 30.0), (fold.settle)(&transcript, &own));
+        assert_eq!(ask(), (Ok(0), Some(Vec::new())), "nothing runs yet, and each census now holds a pass good for 60 s");
+
+        let tasks = root.join(format!("out/{sid}/tasks"));
+        fs::create_dir_all(&tasks).unwrap();
+        let mut shell = std::process::Command::new("sleep")
+            .arg("60")
+            .stdout(fs::File::create(tasks.join("bfresh001.output")).unwrap())
+            .spawn()
+            .unwrap();
+        let (rested, settled) = ask();
+        let shell_pid = shell.id();
+        for child in [&mut shell, &mut harness] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!(rested, Ok(1), "a rest counts the shell started since");
+        assert_eq!(settled, Some(vec![format!("shell bfresh001 of session {sid} (pid {shell_pid})")]), "a fold and a relaunch name it");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// What a pass keeps of a command line is the process image's: an exec under the same pid and start, and a reused pid,
+    /// are read again, and a process that is gone is forgotten.
+    #[test]
+    fn a_kept_command_line_ends_with_its_process_image() {
+        let dir = temp_dir("holder-image");
+        let out = dir.join("sess/tasks/b1.output");
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        fs::write(&out, b"").unwrap();
+        let proc = dir.join("proc");
+        fs::create_dir_all(proc.join("400/fd")).unwrap();
+        fs::create_dir_all(proc.join("400/task/400")).unwrap();
+        fs::create_dir_all(proc.join("401")).unwrap();
+        fs::write(proc.join("stat"), "btime 1700000000\n").unwrap();
+        std::os::unix::fs::symlink(&out, proc.join("400/fd/1")).unwrap();
+        fs::write(proc.join("400/task/400/children"), "401\n").unwrap();
+        let put = |pid: i64, name: &str, born: u64, argv_at: u64, argv: &[u8]| {
+            let zeros = |n: usize| " 0".repeat(n);
+            // After the name: field 4 is the parent, 22 the start, 48 and 49 the argv's two ends.
+            let line = format!("{pid} ({name}) S 1{} {born}{} {argv_at} {}\n", zeros(17), zeros(25), argv_at + argv.len() as u64);
+            fs::write(proc.join(format!("{pid}/stat")), line).unwrap();
+            fs::write(proc.join(format!("{pid}/cmdline")), argv).unwrap();
+        };
+        let wrapper: &[u8] = b"bash\0/tmp/shell-snapshots/snapshot-bash-1.sh\0";
+        let mut told = HashMap::new();
+        let mut live = || held_shell_snapshot(&proc, &mut told).unwrap().contains_key("sess");
+        put(400, "bash", 500, 9000, wrapper);
+        put(401, "bash", 600, 8000, b"bash\0work.sh\0");
+        assert!(live(), "a wrapper whose child works is live");
+        put(401, "bash", 600, 7000, b"sleep\x0060\0");
+        assert!(!live(), "the child became a sleep by exec: its argv moved, so it is read again");
+        put(401, "bash", 700, 7000, b"cargo\0");
+        assert!(live(), "another process took the pid: its start moved, so it is read again");
+        // Kept while the image holds: the file's own bytes moved and nothing says so.
+        fs::write(proc.join("401/cmdline"), b"sleep\x0060\0").unwrap();
+        assert!(live(), "an unchanged image is not read again");
+        fs::write(proc.join("400/task/400/children"), "").unwrap();
+        assert!(!live());
+        assert_eq!(told.keys().copied().collect::<Vec<_>>(), [400], "a process no pass met is forgotten");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Work per count is bounded: N counts inside `subagent_cap.shell_snapshot_s` take one pass over /proc, not N.
@@ -3433,7 +3994,7 @@ mod tests {
             knobs.notify_window_bytes = 64 << 10;
             knobs.stop_statuses = vec!["completed".into()];
             let census = std::cell::RefCell::new(Census {
-                procs: Some((Instant::now(), BTreeMap::new())), ..Census::default()
+                procs: Some((Instant::now(), Arc::default())), ..Census::default()
             });
             Self { root, folded, source, flow, proc, knobs, census }
         }
@@ -3519,10 +4080,10 @@ mod tests {
         let script = "/g/.state/hooks/.state/hub-cost/scripts/call_9f3a01.sh";
         plant_pid(&fixture.proc, 7, &["bash", script, "fleet chat wait --seat alice"]);
         let mut shells = BTreeMap::new();
-        shells.insert("sh1".to_owned(), Shell { pids: vec![7], started: None });
+        shells.insert("sh1".to_owned(), Shell { pids: vec![7], started: None, ..Shell::default() });
         let mut holders = BTreeMap::new();
         holders.insert(sid, shells);
-        fixture.census.borrow_mut().procs = Some((Instant::now(), holders));
+        fixture.census.borrow_mut().procs = Some((Instant::now(), Arc::new(holders)));
         assert_eq!(fixture.work_and_count().1, Some(0), "a wrapped fleet chat wait is the seat's waiter, so the prefix settles");
         plant_pid(&fixture.proc, 7, &["bash", script, "fab gate --join job_1"]);
         assert_eq!(fixture.work_and_count().1, Some(1), "a wrapped command that is not a waiter still holds the prefix");
@@ -3725,9 +4286,9 @@ mod tests {
                           "message":{"role":"assistant", "stop_reason":"end_turn", "content":[{"type":"text", "text":"done"}]}});
         fs::write(subs.join("agent-child.jsonl"), format!("{}\n{}\n{done}\n", start("b1"), start("b2"))).unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-        let live = ["b1", "b2", "own"].into_iter().map(|id| (id.to_owned(), Shell { pids: vec![7], started: Some(now - 1000.0) })).collect();
+        let live = ["b1", "b2", "own"].into_iter().map(|id| (id.to_owned(), Shell { pids: vec![7], started: Some(now - 1000.0), ..Shell::default() })).collect();
         let mut census = Census {
-            procs: Some((Instant::now(), BTreeMap::from([("sess".to_owned(), live)]))),
+            procs: Some((Instant::now(), Arc::new(BTreeMap::from([("sess".to_owned(), live)])))),
             ..Census::default()
         };
         let mut k = knobs();
@@ -3762,7 +4323,7 @@ mod tests {
         let mut k = knobs();
         k.shell_search_max = 8;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-        let live = |id: &str| BTreeMap::from([(id.to_owned(), Shell { pids: vec![1], started: Some(now - 1000.0) })]);
+        let live = |id: &str| BTreeMap::from([(id.to_owned(), Shell { pids: vec![1], started: Some(now - 1000.0), ..Shell::default() })]);
         let mut census = Census::default();
         let before = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         for id in ["b1", "b2", "b3", "b4", "b5", "b6"] {
@@ -3782,6 +4343,35 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A room whose path is a PREFIX of another's must not be claimed by it: `fleet-demotb-glm-2` is a room of its own. A helper
+    /// of `seat` whose open command names `fleet-demotb-glm-2`'s path is asked for the room `fleet-demotb-glm`: the room at the END of
+    /// its path is the one answered, so the other room's pid is named as nobody's rather than as this helper's.
+    #[test]
+    fn a_room_of_its_own_is_not_named_as_a_shorter_room_it_starts_like() {
+        let dir = temp_dir("roomend");
+        let sess = dir.join("seat-room");
+        let subs = sess.join("subagents");
+        fs::create_dir_all(&subs).unwrap();
+        // A running helper of the asker: its tail reads running, and its one open call names the longer room's path.
+        let call = json!({"type": "assistant", "timestamp": "2026-12-23T19:00:00Z", "message": {"stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "tail -f <seat-root>/rooms/seat-room-2/chat.jsonl"}}]}});
+        fs::write(subs.join("agent-h1.jsonl"), format!("{call}\n")).unwrap();
+        let payload = json!({"transcript_path": with_ext(&sess, "jsonl").to_string_lossy(), "session_id": "seat-room"});
+        let mut census = Census::default();
+        let seats = [("seat-room".to_owned(), payload)];
+        let k = knobs();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        // The pid is no task of any counted session, so the ask falls to the mention rules and only a room at the END of
+        // its path may answer. The control proves the rule really ran: asked for `seat-room-2`, the whole end of the path,
+        // the same helper is named.
+        let pid = std::process::id() as i64;
+        assert_eq!(census.name_pid(&seats, "seat-room", pid, "<seat-root>/rooms/seat-room/chat.jsonl", now, &k), None,
+            "seat-room-2 is a room of its own, and a helper naming it does not own this pid");
+        assert!(census.name_pid(&seats, "seat-room", pid, "<seat-root>/rooms/seat-room-2/chat.jsonl", now, &k).is_some(),
+            "the control: the helper's open command names seat-room-2's path whole at its end");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_old_shell_whose_search_read_whole_does_not_read_the_sessions_own_transcript() {
         use std::io::Write;
@@ -3797,7 +4387,7 @@ mod tests {
         drop(f);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         // No subagents folder: every_transcript lists none, so the search is whole. The shell is old.
-        let live = BTreeMap::from([("b1".to_owned(), Shell { pids: vec![1], started: Some(now - 1000.0) })]);
+        let live = BTreeMap::from([("b1".to_owned(), Shell { pids: vec![1], started: Some(now - 1000.0), ..Shell::default() })]);
         let mut census = Census::default();
         let before = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         let (owners, unproven) = census.shell_owners(&sess, &live, now, None, &knobs()).unwrap_or_else(|_| panic!("searched"));
@@ -3819,7 +4409,7 @@ mod tests {
         fs::File::create(&parent).unwrap().write_all(format!("{start}\n").as_bytes()).unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         // Young: started 10 s ago, under YOUNG_S. No agent transcripts.
-        let live = BTreeMap::from([("b1".to_owned(), Shell { pids: vec![1], started: Some(now - 10.0) })]);
+        let live = BTreeMap::from([("b1".to_owned(), Shell { pids: vec![1], started: Some(now - 10.0), ..Shell::default() })]);
         let mut census = Census::default();
         let (owners, unproven) = census.shell_owners(&sess, &live, now, None, &knobs()).unwrap_or_else(|_| panic!("searched"));
         assert!(unproven.is_empty());
@@ -3841,7 +4431,7 @@ mod tests {
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let live = |ids: std::ops::RangeInclusive<usize>| -> BTreeMap<String, Shell> {
-            ids.map(|i| (format!("b{i}"), Shell { pids: vec![1], started: Some(now - 1000.0) })).collect()
+            ids.map(|i| (format!("b{i}"), Shell { pids: vec![1], started: Some(now - 1000.0), ..Shell::default() })).collect()
         };
         let read = |census: &mut Census, ids: std::ops::RangeInclusive<usize>, k: &Knobs| {
             let (owners, unproven) = census.shell_owners(&sess, &live(ids.clone()), now, None, k).unwrap_or_else(|_| panic!("{ids:?} searched"));
@@ -3870,7 +4460,7 @@ mod tests {
 
     #[test]
     fn the_shell_memo_bound_ships_at_4096() {
-        let shipped: Value = serde_json::from_str(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")).unwrap();
+        let shipped: Value = serde_json::from_str(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))).unwrap();
         let row = &shipped["keys"]["subagent_cap.shell_memo_max"];
         assert_eq!((&row["type"], &row["default"], &row["min"], &row["max"]), (&json!("int"), &json!(4096), &json!(1), &json!(1_000_000)));
         assert_eq!(Settings::empty().get("subagent_cap.shell_memo_max"), json!(4096), "the planner's own default is the shipped one");
@@ -3915,6 +4505,9 @@ mod tests {
         let before = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         assert_eq!(census.agent_alive(&main, Some("c3"), &k), Some(false), "c3's stop is read");
         assert_eq!(census.agent_alive(&main, Some("c4"), &k), Some(true), "c4 still runs");
+        // A message wakes the finished one only: not the one that runs, and not an address that is no helper's.
+        let mut wakes = |to: &str| census.resumes(&json!({"transcript_path": main, "tool_input": {"to": to}}), &k);
+        assert_eq!([wakes("c3"), wakes("c4"), wakes("main")], [true, false, false]);
         let read = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(before);
         assert!(read < 256 << 10, "a stop appended to the parent is read alone, not the window again ({read} bytes)");
         let _ = fs::remove_dir_all(&dir);
@@ -4160,7 +4753,7 @@ mod tests {
         plant(2132827, &["bash", "/g/.state/hooks/.state/hub-cost/scripts/repl_6dbf942e.sh", "fleet", "chat", "wait", "--seat", "example-org-inc-claude"]);
         plant(2132829, &["fleet", "chat", "wait", "--seat", "example-org-inc-claude"]);
         plant(77, &["bash", "-c", "fab tail gate-host-a job_d2d4feef4e22727e0b8045d2"]);
-        let shell = |pids: Vec<i64>| BTreeMap::from([("b".to_owned(), Shell { pids, started: None })]);
+        let shell = |pids: Vec<i64>| BTreeMap::from([("b".to_owned(), Shell { pids, started: None, ..Shell::default() })]);
         let holders: Holders = BTreeMap::from([(own.to_owned(), shell(vec![2132826, 2132827, 2132829])), (sources[0].clone(), shell(vec![77]))]);
 
         let line = |v: Value| format!("{v}\n");
@@ -4198,7 +4791,7 @@ mod tests {
         let mut k = knobs();
         k.shell_snapshot_s = f64::INFINITY;
         k.stop_statuses = vec!["completed".into()];
-        let census = std::sync::Arc::new(std::sync::Mutex::new(Census { procs: Some((Instant::now(), holders)), ..Census::default() }));
+        let census = std::sync::Arc::new(std::sync::Mutex::new(Census { procs: Some((Instant::now(), Arc::new(holders))), ..Census::default() }));
         let (a, s, kk, ks, pp, ps) = (census.clone(), census.clone(), k.clone(), k.clone(), proc.clone(), proc.clone());
         let censuses = Censuses {
             alive: std::sync::Arc::new(move |t, agent| a.lock().unwrap().agent_alive(t, agent, &kk)),
@@ -4380,6 +4973,26 @@ mod hardening_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A parent bigger than one count's budget converges: each read past the deadline is "budget" and keeps what it read, so
+    /// the next goes on. RED ON THE OLD SOURCE: it began at byte 0 each time and a budget it missed once it missed for good.
+    #[test]
+    fn an_agy_parent_past_the_budget_is_read_to_its_end_over_the_next_reads() {
+        let dir = std::env::temp_dir().join(format!("g5-agy-steps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let parent = agy_transcript(&dir.join("brain"), "p");
+        fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        let spawn = |cid: &str| json!({"type": "GENERIC", "content": format!("Created the following subagent: {}", json!({"conversationId": cid}))}).to_string() + "\n";
+        let pad = json!({"type": "GENERIC", "content": "x".repeat(1 << 20)}).to_string() + "\n";
+        fs::write(&parent, spawn("first") + &pad.repeat(17) + &spawn("last")).unwrap();
+        let past = Some(Instant::now());
+        for _ in 0..2 {
+            assert_eq!(agy_ledger_cached(&parent, past).map(|l| l.ids).map_err(|Unread(how)| how), Err("budget".to_owned()));
+        }
+        let ids = agy_ledger_cached(&parent, past).map(|l| l.ids).map_err(|Unread(how)| how);
+        assert_eq!(ids, Ok(vec!["first".to_owned(), "last".to_owned()]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// P3 `planner-seatlive` A/B benchmark & regression tooth:
     /// 1. `agy_parent_transcript` / `agy_has_child` over a 4 MiB parent transcript + 4 children
     ///    reads the parent once (cold) then O(delta) on growth and ~0 B steady-state across 20 recounts
@@ -4411,7 +5024,7 @@ mod hardening_tests {
                 writeln!(
                     f,
                     "{}",
-                    json!({"type": "TOOL_RESULT", "content": format!("Created the following subagent: {}", json!({"conversationId": cid}))})
+                    json!({"type": "GENERIC", "content": format!("Created the following subagent: {}", json!({"conversationId": cid}))})
                 )
                 .unwrap();
             }
@@ -4484,7 +5097,7 @@ mod hardening_tests {
         writeln!(
             pf,
             "{}",
-            json!({"type": "TOOL_RESULT", "content": format!("Created the following subagent: {}", json!({"conversationId": child5_id}))})
+            json!({"type": "GENERIC", "content": format!("Created the following subagent: {}", json!({"conversationId": child5_id}))})
         )
         .unwrap();
         drop(pf);
@@ -4509,6 +5122,43 @@ mod hardening_tests {
             assert_eq!(r.bound, Some(AGY_CACHE_CAP));
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The hooks ask this of every agy call: a helper names its parent, a conversation agy opened in a pane names none, and
+    /// where neither record is there the question stays open. A helper resumed in a pane is a main conversation.
+    #[test]
+    fn a_helper_conversation_names_its_parent_until_a_pane_opens_it() {
+        let dir = std::env::temp_dir().join(format!("g5-caller-parent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (main, helper) = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222");
+        let home = |own: &str| dir.join("brain").join(own).join(".system_generated");
+        for (own, sender) in [(main, helper), (helper, main)] {
+            fs::create_dir_all(home(own).join("messages")).unwrap();
+            fs::create_dir_all(home(own).join("logs")).unwrap();
+            fs::write(home(own).join("messages/m.json"), json!({"sender": sender}).to_string()).unwrap();
+            fs::write(home(own).join("logs/transcript.jsonl"), "{}\n").unwrap();
+        }
+        let envelope = format!("Created At: x\nCreated the following subagent:\n{}", json!({"conversationId": helper}));
+        // A command's output and a file view quote the envelope; neither spawned anything.
+        let quoted = format!("Created At: x\nCommand exited with code 0.\n{envelope}");
+        let said = format!("{}\n{}\n", json!({"type": "GENERIC", "content": quoted}), json!({"type": "VIEW_FILE", "content": envelope}));
+        fs::write(home(main).join("logs/transcript.jsonl"), &said).unwrap();
+        let ask = |own: &str| caller_parent(&json!({"transcript_path": home(own).join(format!("logs/{own}.jsonl"))}));
+        assert!(ask(helper)["unread"].is_string(), "a quoted envelope is no spawn: {}", ask(helper));
+        fs::write(home(main).join("logs/transcript.jsonl"), format!("{said}{}\n", json!({"type": "GENERIC", "content": envelope}))).unwrap();
+        assert_eq!(ask(helper), json!({"parent": main}));
+        let open = |own: &str| {
+            fs::create_dir_all(dir.join("presence")).unwrap();
+            fs::write(dir.join("presence").join(format!("{own}.lock")), "").unwrap();
+        };
+        assert!(ask(main)["unread"].is_string(), "no lock and no parent proves nothing");
+        open(main);
+        assert_eq!(ask(main), json!({"parent": null}));
+        assert_eq!(ask(helper), json!({"parent": main}));
+        open(helper);
+        assert_eq!(ask(helper), json!({"parent": null}), "a helper resumed in a pane is a main conversation");
+        assert!(caller_parent(&json!({"transcript_path": "/home/u/.claude/projects/p/s.jsonl"}))["unread"].is_string());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4620,7 +5270,7 @@ mod hardening_tests {
         .unwrap();
         fs::write(proc.join("200/cmdline"), b"python3\0script.py\0").unwrap();
         std::os::unix::fs::symlink(&out_file, proc.join("200/fd/1")).unwrap();
-        let snap_link = held_shell_snapshot(&proc).unwrap();
+        let snap_link = held_shell_snapshot(&proc, &mut HashMap::new()).unwrap();
         assert!(
             snap_link["sess1"]["sh1"].started.is_none(),
             "held_shell_snapshot must refuse a symlinked /proc/stat"
@@ -4628,7 +5278,7 @@ mod hardening_tests {
         // Control: regular /proc/stat supplies boot time.
         fs::remove_file(proc.join("stat")).unwrap();
         fs::write(proc.join("stat"), "btime 1700000000\n").unwrap();
-        let snap_reg = held_shell_snapshot(&proc).unwrap();
+        let snap_reg = held_shell_snapshot(&proc, &mut HashMap::new()).unwrap();
         assert!(
             snap_reg["sess1"]["sh1"].started.is_some(),
             "regular /proc/stat must supply shell start time"
@@ -4659,13 +5309,13 @@ mod hardening_tests {
         fs::create_dir_all(proc.join("401")).unwrap();
         fs::write(proc.join("401/cmdline"), b"sleep\x0060\0").unwrap();
         assert!(
-            idle_holder(400, &proc).is_none(),
-            "idle_holder must refuse a symlinked /proc/<pid>/task/<pid>/children"
+            Pass::new(&proc, &mut HashMap::new()).idle(400).is_none(),
+            "a holders pass must refuse a symlinked /proc/<pid>/task/<pid>/children"
         );
         // Control: regular children file detects idle wrapper.
         fs::remove_file(proc.join("400/task/400/children")).unwrap();
         fs::write(proc.join("400/task/400/children"), "401\n").unwrap();
-        assert_eq!(idle_holder(400, &proc), Some(true));
+        assert_eq!(Pass::new(&proc, &mut HashMap::new()).idle(400), Some(true));
 
         // Control: real /proc/self/auxv still resolves clock ticks.
         assert!(
@@ -4742,7 +5392,7 @@ mod hardening_tests {
         let mut census = Census::default();
         let live_recent = BTreeMap::from([(
             "b_recent".to_owned(),
-            Shell { pids: vec![11], started: Some(now - 120.0) },
+            Shell { pids: vec![11], started: Some(now - 120.0), ..Shell::default() },
         )]);
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         let (owners, unproven) = census
@@ -4759,7 +5409,7 @@ mod hardening_tests {
         // Control: asking for `b_early` (`started = now - 10500s`) expands backward from `ix.floor` and finds it!
         let live_early = BTreeMap::from([(
             "b_early".to_owned(),
-            Shell { pids: vec![12], started: Some(now - 10500.0) },
+            Shell { pids: vec![12], started: Some(now - 10500.0), ..Shell::default() },
         )]);
         let (owners_early, unproven_early) = census
             .shell_owners(&sess, &live_early, now, None, &k)
@@ -4795,7 +5445,7 @@ mod hardening_tests {
         fs::remove_file(&big_fin).unwrap();
         let live_old_miss = BTreeMap::from([(
             "b_old_miss".to_owned(),
-            Shell { pids: vec![13], started: Some(now - 7200.0) },
+            Shell { pids: vec![13], started: Some(now - 7200.0), ..Shell::default() },
         )]);
         let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         let (owners_bt, unproven_bt) = census_bt
@@ -4812,7 +5462,7 @@ mod hardening_tests {
         // Fail-open control: transcript without head timestamps still finds `b_old_nots`.
         let live_old_nots = BTreeMap::from([(
             "b_old_nots".to_owned(),
-            Shell { pids: vec![14], started: Some(now - 7200.0) },
+            Shell { pids: vec![14], started: Some(now - 7200.0), ..Shell::default() },
         )]);
         let (owners_nots, unproven_nots) = census_bt
             .shell_owners(&sess, &live_old_nots, now, None, &k)
@@ -4862,13 +5512,13 @@ mod hardening_tests {
         let mut census_h = Census {
             procs: Some((
                 Instant::now(),
-                BTreeMap::from([(
+                Arc::new(BTreeMap::from([(
                     "sess-cure".to_owned(),
                     BTreeMap::from([(
                         "b_young_run".to_owned(),
-                        Shell { pids: vec![15], started: Some(now - 10.0) },
+                        Shell { pids: vec![15], started: Some(now - 10.0), ..Shell::default() },
                     )]),
-                )]),
+                )])),
             )),
             ..Census::default()
         };

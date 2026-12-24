@@ -70,8 +70,8 @@ var verbs = []Verb{
 	{
 		Name: "claim", Served: true,
 		Index: "claim <lane>", Line: "claim LANE",
-		Flags: []string{"[--ttl N]", "[--lease ID]", "[--task task/N [--whole|--part]]"},
-		Gloss: []string{"a lease and a private room <repo>-wt/<lane> on lane/<lane>"},
+		Flags: []string{"[--ttl N]", "[--lease ID]", "[--task task/N [--whole|--part]]", "[--at SHA]"},
+		Gloss: []string{"a lease and a private room <repo>-wt/<lane> on lane/<lane>; --at SHA cuts a NEW room on a commit that is not the trunk's tip"},
 	},
 	{
 		Name: "release", Served: true,
@@ -107,7 +107,9 @@ var verbs = []Verb{
 	{
 		Name:  "install-guard",
 		Index: "install-guard",
-		Flags: []string{"[--apply]", "[--profile leak|rail]", "[--registered]", "[--restore]"},
+		// The routed installer's own flags (fleetd commit-guard install, which the kept client's installGuard passes
+		// through), which the page guards hold this row to; --repo is the page header's.
+		Flags: []string{"[--apply]", "[--profile leak|rail]", "[--registered]", "[--restore]", "[--downgrade-push-tests]"},
 		Gloss: []string{"the repository's commit and push guards"},
 	},
 	{

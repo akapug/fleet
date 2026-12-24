@@ -98,6 +98,7 @@ func SubmitRetrying(b *Binding, fields map[string]any, key string) (map[string]a
 	for _, word := range strings.Split(ref.Detail, ",") {
 		if (word == "attached" && fields["attached"] == true) ||
 			(word == "supersede_key" && fields["supersede_key"] != nil) ||
+			(word == "lane_head" && fields["lane_head"] != nil) ||
 			(word == "serves" && fields["serves"] != nil) {
 			dropped = append(dropped, word)
 		}

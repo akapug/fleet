@@ -13,6 +13,80 @@ fn inherited_window(smap: &Map<String, Value>, record: &Map<String, Value>, seat
     (positive_int_val(smap.get("seatconfig.auto_compact_window")).or(Some(1_000_000)), "seatconfig.auto_compact_window")
 }
 
+/// The window a start of `seat` gets and who says it: its own word, else the environment's (seat.env, the record's launch
+/// words), else its memory profile's, else what it inherits.
+fn window_now(global: &Path, smap: &Map<String, Value>, record: &Map<String, Value>, seat: &str, cap: i64) -> (Option<i64>, String) {
+    if let Some(n) = crate::recipe::seat_window_override(&setting_words(smap, crate::recipe::SEAT_WINDOWS_KEY), seat, cap) {
+        return (Some(n), crate::recipe::SEAT_WINDOWS_KEY.into());
+    }
+    let (inherited, source) = inherited_window(smap, record, seat);
+    let get = |k: &str| smap.get(k);
+    if crate::profiles::used(get) && !matches!(source, "seat.env" | "record.launch_env") {
+        let native = smap.get("seats.native_family").and_then(Value::as_str).or(Some("claude"));
+        let named = crate::profiles::Named::of(global, seat, record, native);
+        let env = crate::recipe::family_env(&seat_env_words(smap), named.family.as_deref(), Some(seat));
+        let set = crate::profiles::value(get, named.who(), crate::recipe::SEAT_WINDOWS_KEY).and_then(|(name, v)| Some((name, v.parse::<i64>().ok()?)));
+        if let Some((name, n)) = set.filter(|(_, n)| *n <= cap && !env.contains_key(crate::recipe::WINDOW_ENV)) {
+            return (Some(n), format!("profile {name}"));
+        }
+    }
+    (inherited, source.into())
+}
+
+impl SeatsDuty {
+    /// What `fleet settings explain KEY --seat S` says: the value S reads for a key a memory profile may set, and which word won.
+    pub fn profile_said(&self, seat: Option<&str>, key: &str) -> Vec<String> {
+        use crate::recipe::{DEFAULT_WINDOW_CAP, SEAT_WINDOWS_KEY, WINDOW_CAP_KEY};
+        use fleetd_infra::scoped_words::{ARMS, PROFILE_KEYS};
+        let smap = match start_settings_map(&self.global_dir) { Ok(m) => m, Err(err) => return vec![format!("  the settings did not read: {err}")] };
+        let records = match self.records() { Ok(r) => r, Err(err) => return vec![format!("  the register did not read: {err}")] };
+        let get = |k: &str| smap.get(k);
+        let native = smap.get("seats.native_family").and_then(Value::as_str);
+        let mut out = Vec::new();
+        if key == "runnext.move_seats" {
+            let unheard: Vec<&str> = crate::profiles::list(smap.get(key)).into_iter()
+                .filter(|w| !records.contains_key(*w)).collect();
+            if !unheard.is_empty() {
+                out.push(format!("  {key}: {} names no seat fleet knows (it reads bare seat names; `fleet seat list` has them)", unheard.join(", ")));
+            }
+            return out;
+        }
+        if let Some(seat) = seat {
+            let Some(record) = records.get(seat) else { return vec![format!("  no seat named {seat}")] };
+            let named = crate::profiles::Named::of(&self.global_dir, seat, record, native);
+            let tier = named.tier.as_deref().unwrap_or("UNKNOWN");
+            let tier = fleetd_infra::scoped_words::TIERS.iter().find(|(_, word)| *word == tier).map_or_else(|| tier.to_owned(), |(number, word)| format!("{word}, {number}"));
+            let who = format!("  {seat} (family {}, tier {})", named.family.as_deref().unwrap_or("UNKNOWN"), tier);
+            let profile = crate::profiles::value(get, named.who(), key);
+            let env = crate::recipe::family_env(&seat_env_words(&smap), named.family.as_deref(), Some(seat));
+            out.push(if !PROFILE_KEYS.iter().any(|(k, _)| *k == key) {
+                format!("{who}: no profile sets {key}; the value above is every seat's")
+            } else if key == SEAT_WINDOWS_KEY {
+                let cap = smap.get(WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or(DEFAULT_WINDOW_CAP);
+                let (n, source) = window_now(&self.global_dir, &smap, record, seat, cap);
+                format!("{who}: {} from {source}, at its next start", n.map_or_else(|| "Claude Code's own".to_owned(), |n| n.to_string()))
+            } else if key == ARMS {
+                match crate::profiles::arm(get, named.who()) {
+                    Some((f, source)) => format!("{who}: {f} from {source}, at its next start"),
+                    None => format!("{who}: Claude Code's own, no word names it"),
+                }
+            } else if let Some(pct) = env.get("FLEET_CARRY_MAX_PCT").filter(|_| key == "compaction.carry_max_pct") {
+                format!("{who}: {pct} from seat.env, which wins over a profile, at its next start")
+            } else if let Some((name, value)) = profile {
+                format!("{who}: {value} from profile {name}")
+            } else {
+                format!("{who}: the value above, no profile of it sets {key}")
+            });
+        }
+        let table = crate::tiers::load_tier_table(&self.global_dir);
+        let named_other = |name: &str| native == Some(name)
+            || records.values().any(|r| r.get("family").and_then(Value::as_str) == Some(name))
+            || table.iter().any(|m| m.get("tier").and_then(Value::as_str) == Some(name));
+        out.extend(crate::profiles::unheard(get, |s| records.contains_key(s), named_other).into_iter().map(|l| format!("  {l}")));
+        out
+    }
+}
+
 pub(super) fn seat_window(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     use crate::recipe::{DEFAULT_WINDOW_CAP, MIN_WINDOW_TOKENS, SEAT_WINDOWS_KEY, WINDOW_CAP_KEY};
     let (words, flags) = match parse(rest, &["--json"]) {
@@ -27,13 +101,11 @@ pub(super) fn seat_window(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
         Ok(None) => return CliAnswer::refuse(1, format!("fleet seat window: no seat named {seat}")),
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat window: the register did not read: {err}")),
     };
-    // Raw, not resolved: this verb rewrites the whole file, and a resolved read would write lapsed doses' priors back
-    // without their ledger rows.
-    let mut smap = match read_settings_file(&duty.global_dir) { Ok(m) => (*m).clone(), Err(err) => return CliAnswer::refuse(1, format!("fleet seat window: {err}")) };
+    let smap = match read_settings_file(&duty.global_dir) { Ok(m) => m, Err(err) => return CliAnswer::refuse(1, format!("fleet seat window: {err}")) };
     let cap = smap.get(WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or(DEFAULT_WINDOW_CAP);
-    let (held, (reset_target, reset_source), as_json) = (setting_words(&smap, SEAT_WINDOWS_KEY), inherited_window(&smap, &record, seat), flags.contains("--json"));
+    let ((reset_target, reset_source), as_json) = (inherited_window(&smap, &record, seat), flags.contains("--json"));
     if words.len() == 1 {
-        let (window, source) = match crate::recipe::seat_window_override(&held, seat, cap) { Some(n) => (Some(n), SEAT_WINDOWS_KEY), None => (reset_target, reset_source) };
+        let (window, source) = window_now(&duty.global_dir, &smap, &record, seat, cap);
         if as_json { return CliAnswer::out(0, vec![json!({"seat": seat, "window": window, "source": source, "reset_target": reset_target, "reset_source": reset_source}).to_string()]); }
         let show = |n: Option<i64>| n.map(|v| v.to_string()).unwrap_or_else(|| "none".into());
         return CliAnswer::out(0, vec![format!("{seat}: window={} ({source}); reset_target={} ({reset_source})", show(window), show(reset_target))]);
@@ -52,10 +124,10 @@ pub(super) fn seat_window(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
     if tokens.is_some() && record.get("launcher").is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)) && v.as_str() != Some("")) {
         return CliAnswer::refuse(2, format!("fleet seat window: refused - seat {seat} uses a registered launcher that owns its launch command; reset to default is still permitted"));
     }
-    smap.insert(SEAT_WINDOWS_KEY.into(), Value::Array(crate::recipe::set_window_word(&held, seat, tokens).into_iter().map(Value::String).collect()));
-    let mut bytes = match serde_json::to_vec_pretty(&Value::Object(smap)) { Ok(b) => b, Err(err) => return CliAnswer::refuse(1, format!("fleet seat window: settings encode failed: {err}")) };
-    bytes.push(b'\n');
-    if let Err(err) = fleetd_infra::fs::replace_atomic(&duty.global_dir.join("settings.json"), &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }) {
+    let Some(write) = &duty.seat_word else { return CliAnswer::refuse(1, "fleet seat window: no settings writer is bound to this front's duty 2".into()) };
+    let who = call.caller_text("name").filter(|s| !s.is_empty()).unwrap_or("caller");
+    let edit = |held: &[String]| crate::recipe::set_window_word(held, seat, tokens);
+    if let Err(err) = write(who, SEAT_WINDOWS_KEY, &format!("fleet seat window {seat} {raw}"), &edit) {
         return CliAnswer::refuse(1, format!("fleet seat window: settings write failed: {err}"));
     }
     let (window, source) = (tokens.or(reset_target), if tokens.is_some() { SEAT_WINDOWS_KEY } else { reset_source });

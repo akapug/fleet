@@ -1,5 +1,5 @@
 
-use crate::bodies::epoch;
+use crate::bodies::{epoch, Lands};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::loops::{DecodeAction, FileTail, RawEvent};
 use fleetd_bones::seat_passes::SeatValueState;
@@ -13,16 +13,6 @@ pub const PRICES: &str = "timer:kernel:source:seat-value-prices";
 pub const ATTRIBUTION: &str = "timer:kernel:tail:seat-value-attribution";
 pub const MOOD: &str = "timer:kernel:tail:seat-value-mood";
 pub const BACKFILL: &str = ".state/seat-value-attribution.jsonl";
-/// The land door's record, as the release follower and the land meter read it (shipped_fleet.json).
-pub const LAND_RUNS_KEY: &str = "release.follow.land_runs";
-pub const LAND_RUNS_DEFAULT: &str = "~/.local/state/current-land/land_runs.jsonl";
-
-/// `release.follow.land_runs` as a path: `{global}` is the global dir and `~` the home; unset or empty is the default.
-pub fn land_runs_path(configured: Option<&str>, global: &Path) -> PathBuf {
-    let raw = configured.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(LAND_RUNS_DEFAULT);
-    let text = raw.replace("{global}", &global.to_string_lossy());
-    fleetd_infra::fs::configwrite::expand_path(&text, None)
-}
 
 type State = Arc<Mutex<SeatValueState>>;
 
@@ -96,20 +86,8 @@ fn row_at(row: &Map<String, Value>, now: f64) -> f64 {
     }
 }
 
-fn land(row: &Map<String, Value>, now: f64) -> DecodeAction {
-    let tip = row.get("tip").and_then(Value::as_str).filter(|t| !t.is_empty());
-    let (Some(tip), Some("pushed")) = (tip, row.get("outcome").and_then(Value::as_str)) else { return DecodeAction::Events(Vec::new()) };
-    let seat = row.get("seat").and_then(Value::as_str)
-        .filter(|s| *s != "unknown" && fleetd_infra::seat_name::valid_name(s));
-    let data = json!({"sha": tip, "by": seat});
-    DecodeAction::Events(vec![RawEvent { etype: "land.cost".into(), at: row_at(row, now), key: tip.to_owned(), data }])
-}
-
 pub fn decode(kind: &str, line: &str, now: f64) -> DecodeAction {
     let Ok(Value::Object(row)) = fleetd_infra::json::decode::<Value>(line.as_bytes()) else { return DecodeAction::Events(Vec::new()) };
-    if kind == "land.cost" {
-        return land(&row, now);
-    }
     let truthy = |v: Option<&Value>| match v {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
         Some(Value::String(s)) => !s.is_empty(),
@@ -164,27 +142,24 @@ impl Body for Tail {
     }
 }
 
-/// Fold the land door's record past `lands`'s cursor into `state` (an unmoved record reads no byte). While it does not
-/// read, the projection names a `lands` gap, so its zero reads UNKNOWN, never a measured zero.
-pub fn fold_lands(lands: &mut FileTail, state: &mut SeatValueState, now: f64) {
-    for e in lands.poll(now, |line, now| decode("land.cost", line, now)) {
-        state.apply(&e.etype, e.at, &e.data);
+/// Folds what the landing's logs say into `state`. One tip that landed twice is one land: the fold keys its contribution by
+/// it. While they do not read, the projection names a `lands` gap, so its zero reads UNKNOWN, never a measured zero.
+pub fn fold_lands(lands: Option<&Lands>, state: &mut SeatValueState) {
+    let (landed, why) = lands.map_or_else(|| (Vec::new(), Some("no reader of the landing's logs is bound here".into())), |read| read());
+    for l in landed {
+        let seat = Some(&l.seat).filter(|s| *s != "unknown" && fleetd_infra::seat_name::valid_name(s));
+        state.apply("land.cost", l.at_ms as f64 / 1000.0, &json!({"sha": l.tip, "by": seat}));
     }
-    let why = match lands.read_state {
-        fleetd_bones::loops::ReadState::Read => None,
-        fleetd_bones::loops::ReadState::Absent => Some(format!("{} is absent", lands.path.display())),
-        _ => Some(lands.why.clone().unwrap_or_else(|| format!("{} is not read", lands.path.display()))),
-    };
     match why {
         None => state.gaps.remove("lands"),
         Some(why) => state.gaps.insert("lands".into(), format!("{why}; lands are UNKNOWN, not zero")),
     };
 }
 
-/// `fleet q seat-value [--seat S]`: the land door's record is read when asked, so the answer holds every land it lists.
+/// `fleet q seat-value [--seat S]`: the landing's logs are read when asked, so the answer holds every land they list.
 struct SeatValue {
     state: State,
-    lands: Mutex<FileTail>,
+    lands: Option<Lands>,
 }
 
 impl Body for SeatValue {
@@ -195,15 +170,14 @@ impl Body for SeatValue {
     fn query(&self, args: &[String]) -> Option<Vec<String>> {
         let now = crate::bodies::now_epoch();
         let mut state = hold(&self.state);
-        fold_lands(&mut hold(&self.lands), &mut state, now);
+        fold_lands(self.lands.as_ref(), &mut state);
         let seat = args.iter().position(|a| a == "--seat").and_then(|i| args.get(i + 1)).map(String::as_str);
         Some(state.query(seat, now))
     }
 }
 
-pub fn mount(bones: &Bones, global: &Path, land_runs: &Path) -> Result<(), String> {
+pub fn mount(bones: &Bones, global: &Path, lands: Option<Lands>) -> Result<(), String> {
     let state: State = Arc::new(Mutex::new(SeatValueState::default()));
-    let lands = Mutex::new(FileTail::new("seat-value-lands", land_runs));
     bones.project("seat-value", 2, Mount { inputs: Vec::new(), due_in: None, at_start: false,
                                            doc: "lands, native task closes, keeper charges, walls, mood and declared prices [--seat S]".into(),
                                            body: Box::new(SeatValue { state: Arc::clone(&state), lands }) })?;

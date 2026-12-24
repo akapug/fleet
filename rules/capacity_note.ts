@@ -37,6 +37,11 @@ type Map = { readonly [key: string]: Json };
 const BUILD_ROLES: readonly string[] = ["lead", "builder"];
 const LAYER_LINE = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?LAYER`?[ \t]*:[ \t]*([^\n]*)/giu;
 const CHANGES = /^changes[ \t]*:[ \t]*([^\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+)/iu;
+/** The helper kinds that can change nothing. */
+const READ_KINDS: readonly string[] = ["explorer", "Explore", "research"];
+/** A brief that says, on a line's own start or as its whole clause, that the work only reads: such a spawn changes nothing, so
+ *  a broken layer below holds nothing of it whatever kind the harness names (a Codex spawn has no `explorer`). */
+const READS_ONLY = /\bchanges[ \t]*:[ \t]*(?:none|nothing)[ \t]*[,;(:-]?[ \t]*(?:strictly )?read[- ]only\b|(?:^|[\n.;:(|])[ \t*_-]*(?:this (?:is|work is) (?:a )?)?(?:strictly )?read[- ]only(?=[ \t*_]*(?:$|[\n.:;)|]|,? *(?:and )?(?:no|do not|don't|never)\b| +(?:work|task|audit|census|count|review|research|investigation|sweep|survey|trace|search|look|check)\b))|(?:^|[\n.;:(])[ \t*_-]*(?:do not|don't|never) (?:edit|change|write|modify)(?: or (?:edit|change|write|modify))? (?:any(?:thing| files?| code)|files?|code)(?=[ \t*_]*(?:$|[\n.;)]))/iu;
 const NOT_A_PATH: readonly string[] = ["none", "nothing", "n/a", "na", "-"];
 const BRIEF_MAX = 65536;
 const SPAWN_LINE = new RegExp("(?<![^\\n])[ \\t]*(?:[-*][ \\t]+)?`?SPAWN`?[ \\t]*:[ \\t]*[^" +
@@ -255,8 +260,8 @@ function stackCheck(host: Host, seat: string | null): [Verdict | null, string | 
   }
   // A read or a search changes nothing that exists, so the hold is one hint there (Python class_brief.READ_ONLY_TYPES), never a refusal: a helper that only reads starts as kind explorer and is not held.
   const kind = said(input["subagent_type"]);
-  if (kind === "explorer" || kind === "Explore" || kind === "research") {
-    return [null, "[fleet stack] " + phrase + ". This spawn is read-only (kind " + kind + "), so it is not held: a read or a search " +
+  if (READ_KINDS.includes(kind) || READS_ONLY.test(briefText(input))) {
+    return [null, "[fleet stack] " + phrase + ". This spawn is read-only (" + (READ_KINDS.includes(kind) ? "kind " + kind : "its brief says so") + "), so it is not held: a read or a search " +
       "changes nothing that exists. Work that changes something still owes `LAYER: <the layer this work is in: hub, fab, land, live, " +
       "routes, tokens, comms, memory, esteem or work> | changes: <existing path this work changes or deletes>`."];
   }
@@ -265,7 +270,7 @@ function stackCheck(host: Host, seat: string | null): [Verdict | null, string | 
     paste: "LAYER: <the layer this work is in: hub, fab, land, live, routes, tokens, comms, memory, esteem or work> | changes: <existing path this work changes or deletes>",
     why: "HELD: " + phrase + " (layer " + n + "; the work above it rests on it, fleet q stack). Name the existing path this " +
       "work changes or deletes. Work that touches nothing that exists is a second system beside the first; say which " +
-      "organ it belongs in. A helper that only reads starts as kind explorer and is not held.",
+      "organ it belongs in. A helper that only reads starts as kind explorer, or its line ends `| changes: none, read-only`, and is not held.",
   };
   return [{ kind: "missing", lines: [line], also: [], switches: ["stack.hold_spawns", "stack.hold_seats"], name: "stack-hold" }, null];
 }
@@ -367,6 +372,8 @@ function spawnRefusal(host: Host, reading: Map, seat: string): string | null {
   // `type(x) is int`: a bool, a float or a null is no count.
   if (!family || !Number.isSafeInteger(running) || !Number.isSafeInteger(budget)) return null;
   if ((running as number) < (budget as number)) return null;
+  // Over a mode's paced lanes under a spend override in force is no hold (teammate_note.ts states it).
+  if (said(lanes["override"]) !== "") return null;
   const input = dict(host.fact("payload", "tool_input")) ?? {};
   if (SPAWN_LINE.test(said(input["description"]) + "\n" + said(input["prompt"]))) return null;
   const room = dict(reading["seats_room"] ?? null);

@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use fleetd_infra::crypto::{dregg_seed_key, ed25519_public_key, hex_decode_lower, hex_encode, SDK_KEY_PATH};
 use fleetd_infra::fs::{HeldDirectory, LockGuard};
 
-use crate::settle::pk_slug;
 use fleetd_infra::pyjson::{self, PyJson};
 use serde_json::{json, Map, Value};
 
@@ -115,6 +114,8 @@ pub struct Caller {
     /// The pane: ORCA_TERMINAL_HANDLE, HERDR_PANE_ID, TMUX_PANE, the first that is set.
     pub pane: Option<String>,
     pub chat_name: Option<String>,
+    /// The program that spoke the call, by its adapter (None: Claude Code's own spelling).
+    pub program: Option<&'static str>,
     pub resume_turn: bool,
     resume_actor: String,
     resume_spiral: Option<String>,
@@ -176,6 +177,7 @@ impl Caller {
                 .find(|v| !v.is_empty())
                 .cloned(),
             chat_name: chat_name(env),
+            program: None,
             resume_turn: !matches!(home_env(env, "RESUME_TURN").map(str::to_lowercase).as_deref(), Some("0" | "off" | "no")),
             resume_actor: ["FLEET_ACTOR", "CLAUDE_CODE_SESSION_ID"].into_iter()
                 .find_map(|key| env.get(key).filter(|s| !s.is_empty()).map(String::as_str))
@@ -303,7 +305,10 @@ pub struct Answering<'a> {
 pub fn answer(a: &Answering<'_>) -> Value {
     let text = |key: &str| a.payload.get(key).and_then(Value::as_str);
     if text("agent_id").is_some_and(|s| !s.trim().is_empty()) {
-        return json!({"line": subagent_note()});
+        // The start a helper has of its own: its compaction, which dropped the line its brief began with, and an agy child's
+        // first (HooksDuty::handle_policy names it a helper).
+        let compact = constitution_path(a.global_dir, a.settings).map(|p| format!("\n{}", crate::inject::subagent_constitution_line(&p)));
+        return json!({"line": format!("{}{}", subagent_note(), compact.unwrap_or_default())});
     }
     let Some(session) = text("session_id").filter(|s| !s.is_empty()) else {
         return json!({"not_moved": "session-start.join"});
@@ -326,7 +331,7 @@ pub fn answer(a: &Answering<'_>) -> Value {
     let preserving = words(a.settings, "inject.context_preserving_sources");
     if !preserving.iter().any(|p| p == source) {
         let seen_dir = crate::settle::inject_seen_dir(a.global_dir, a.settings, a.daemon_home);
-        if !droppable(&seen_dir.join(format!("{}.json", pk_slug(session)))) {
+        if !droppable(&seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)))) {
             return json!({"not_moved": "session-start.suppression"});
         }
     }
@@ -340,10 +345,10 @@ pub fn answer(a: &Answering<'_>) -> Value {
     let boundary = json!({"session": session, "source": (!source.is_empty()).then_some(source), "pane": a.caller.pane, "epoch": epoch, "resume": resume});
     let homing = |cwd: Option<&str>| -> (Option<String>, Option<&'static str>) {
         if let Some(room) = &a.caller.chat_room {
-            return (Some(pk_slug(room)), Some(if a.caller.chat_room_derived { "derived" } else { "explicit" }));
+            return (Some(fleetd_infra::text::pk_slug(room, 60)), Some(if a.caller.chat_room_derived { "derived" } else { "explicit" }));
         }
         match cwd.and_then(|c| seam.0.room_of(c)) {
-            Some(room) => (Some(pk_slug(&room)), Some("derived")),
+            Some(room) => (Some(fleetd_infra::text::pk_slug(&room, 60)), Some("derived")),
             None => (None, None),
         }
     };
@@ -370,12 +375,41 @@ pub fn answer(a: &Answering<'_>) -> Value {
         (seat, effective, shown, None)
     };
     let covered = if source == "compact" { seam.0.covering(&seat, session) } else { None };
-    let line = join_banner(&seat, &shown, &scope_clause(effective.as_deref()), covered.as_deref(), seam, a.global_dir, a.settings);
+    let mut line = join_banner(&seat, &shown, &scope_clause(effective.as_deref()), covered.as_deref(), seam, a.global_dir, a.settings);
+    let kept = fleetd_infra::seatkeeps::of_value(a.settings.get(fleetd_infra::seatkeeps::KEY), Some(&seat));
+    let keeps = |kind: &str| kept.as_ref().is_none_or(|k| k.contains(kind));
+    if let Some(what) = orchestrator_line(a.global_dir, a.settings, &seat).filter(|_| keeps("hand")) {
+        line.push('\n');
+        line.push_str(&what);
+    }
+    let fresh = keeps("rules") && !matches!(source, "resume" | "compact") && !page_said(a.global_dir, session, source);
+    if let Some(page) = fresh.then(|| page_one(a.caller.program, a.global_dir, a.settings)).flatten() {
+        say_page(a.global_dir, session, source);
+        line.push_str("\n\n");
+        line.push_str(&page);
+    }
     let mut out = json!({"line": line, "boundary": boundary});
     if let Some(join) = join {
         out["join"] = join;
     }
     out
+}
+
+/// How old a seat's slots memo may be and still say its width at a start: a seat back from days away is told its last one.
+const WIDTH_MEMO_S: f64 = 7.0 * 86_400.0;
+
+/// What a seat with helper places is, in two lines (`lead.orchestrator_line`): said with every start and every compaction that
+/// starts a session, and beside agy's carry. A CLI whose start text does not cross one hears it at its next tool call
+/// (rules/lead_hand.ts). None for a width of 1 or 0, one nobody measured, or with `lead.hand_steer_enabled` off.
+pub(crate) fn orchestrator_line(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: &str) -> Option<String> {
+    let setting = |key: &str| settings.get(key).or_else(|| crate::facts::catalog_default(key));
+    if setting("lead.hand_steer_enabled").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let now = fleetd_infra::time::UtcTimestamp::now()?.as_unix_f64();
+    let width = fleetd_tasks::custodyserve::slots_memo(global_dir, seat, now, WIDTH_MEMO_S).0?.get("effective")?.as_i64()?;
+    let said = setting("lead.orchestrator_line")?.as_str()?.replace("{width}", &width.to_string());
+    (width > 1 && !said.is_empty()).then_some(said)
 }
 
 fn bound_seat(session: &str, roster: &Map<String, Value>, declared: Option<&str>) -> Option<String> {
@@ -427,8 +461,38 @@ fn guide_path(global_dir: &Path, settings: &BTreeMap<String, Value>) -> Option<S
 }
 
 /// The constitution the same reader points at (`chat.join_constitution_path`), when a file stands there.
-fn constitution_path(global_dir: &Path, settings: &BTreeMap<String, Value>) -> Option<String> {
+pub(crate) fn constitution_path(global_dir: &Path, settings: &BTreeMap<String, Value>) -> Option<String> {
     dir_setting(global_dir, settings, "chat.join_constitution_path").filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Page one of the constitution whole, where a context holds none of it: a startup and a clear print it beside the banner
+/// ([`answer`]), a compaction in its carry or the seat's first prompts after it (crate::powercompact::fold_carry). A resume
+/// still holds it, and so does a `program` whose guide file has it: they get the pointer alone.
+pub(crate) fn page_one(program: Option<&str>, global_dir: &Path, settings: &BTreeMap<String, Value>) -> Option<String> {
+    if program.is_some_and(|p| fleetd_seats::guide::PAGE_ONE_IN_GUIDE.contains(&p)) {
+        return None;
+    }
+    let max = settings.get(fleetd_seats::guide::CONSTITUTION_CHARS_KEY).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok())?;
+    fleetd_seats::guide::constitution_page_one(Path::new(&constitution_path(global_dir, settings)?), max)
+}
+
+/// How long a second hook call for the same start may trail the first: past the hook's own timeout (18 s) it is a new one.
+const SAME_START: Duration = Duration::from_secs(30);
+/// The start each session was last given page one for, by global dir and session, kept for [`SAME_START`]: two calls for one
+/// start print it once.
+static PAGE_SAID: std::sync::Mutex<BTreeMap<(PathBuf, String), (String, Instant)>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Whether `session` was already given page one for this `start` (its source, or a compaction's epoch).
+pub(crate) fn page_said(global_dir: &Path, session: &str, start: &str) -> bool {
+    let said = PAGE_SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    said.get(&(global_dir.to_path_buf(), session.to_owned())).is_some_and(|(was, at)| was == start && at.elapsed() < SAME_START)
+}
+
+/// Record that `session` is given page one for this `start`.
+pub(crate) fn say_page(global_dir: &Path, session: &str, start: &str) {
+    let mut said = PAGE_SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    said.retain(|_, (_, at)| at.elapsed() < SAME_START);
+    said.insert((global_dir.to_path_buf(), session.to_owned()), (start.to_owned(), Instant::now()));
 }
 
 fn join_banner(
@@ -597,7 +661,7 @@ fn session_started(global_dir: &Path, sid: &str, pane: Option<&str>, source: &st
 /// Drop `<seen_dir>/<slug>.json` under its lock. On contention defer the drop, not the epoch:
 /// PostCompact must never overwrite a vouched SessionStart marker or modify a busy seen file.
 fn drop_seen_file(seen_dir: &Path, session: &str) -> bool {
-    let slug = pk_slug(session);
+    let slug = fleetd_infra::text::pk_slug(session, 60);
     let (seen, lock) = (seen_dir.join(format!("{slug}.json")), seen_dir.join(format!("{slug}.json.lock")));
     if !seen_dir.is_dir() {
         return true;
@@ -656,7 +720,7 @@ fn forget_session(seen_dir: &Path, session: &str, epoch: Option<&Value>) -> bool
 }
 
 fn mark_epoch(seen_dir: &Path, session: &str, epoch: Option<&Value>) {
-    let path = seen_dir.join(format!("{}.json.epoch", pk_slug(session)));
+    let path = seen_dir.join(format!("{}.json.epoch", fleetd_infra::text::pk_slug(session, 60)));
     let _ = fs::remove_file(&path);
     let Some(Value::Object(map)) = epoch else { return };
     if map.is_empty() || fs::create_dir_all(seen_dir).is_err() { return; }
@@ -738,7 +802,7 @@ mod hardening_w3_tests {
         fs::create_dir_all(&dir).unwrap();
 
         let session = "sess-fifo-lock";
-        let lock = dir.join(format!("{}.json.lock", pk_slug(session)));
+        let lock = dir.join(format!("{}.json.lock", fleetd_infra::text::pk_slug(session, 60)));
         assert!(Command::new("mkfifo").arg(&lock).status().unwrap().success());
 
         let (tx, rx) = mpsc::channel();

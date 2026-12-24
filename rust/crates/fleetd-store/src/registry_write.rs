@@ -1,7 +1,7 @@
 
 use crate::registry_read::{
     apply_bindings, authority_record, bindings, checked_value, forgotten, merge_in_place, name_is_malformed,
-    proven_legacy_stamps, py_error_name, same_location, stamped_key, Resolutions, ARCHIVED_AUTHORED_KEY,
+    proven_legacy_stamps, same_location, stamped_key, Resolutions, ARCHIVED_AUTHORED_KEY,
     AUTHORED_FIELDS, LEGACY_STAMP_SEP, NEVER_MIGRATED, STAMP_SEP,
 };
 use fleetd_infra::child::bounded;
@@ -168,7 +168,7 @@ fn register_git_locked(projection_path: &Path, authored_path: &Path, req: &Reque
         let missing = |p: &Path| matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
         if missing(projection_path) && missing(authored_path) {
             let dir = authored_path.parent().ok_or_else(|| Refusal::ValueError("registry authored path has no parent directory".into()))?;
-            create_private_dirs(dir).map_err(|e| Refusal::ValueError(format!("{}: {e}", py_error_name(&e))))?;
+            create_private_dirs(dir).map_err(|e| Refusal::ValueError(format!("{}: {e}", fleetd_infra::unit_census::io_class(&e))))?;
             write_json(authored_path, &empty_registry())?;
         }
         if prior.as_ref().is_some_and(|prior| py_equal(prior, &record)) {
@@ -198,7 +198,7 @@ fn lock(projection: &Path, wait: Duration) -> Result<LockGuard, Refusal> {
         .parent()
         .ok_or_else(|| Refusal::ValueError("registry projection path has no parent directory".into()))?;
     let state = parent.join(".state");
-    create_private_dirs(&state).map_err(|e| Refusal::ValueError(format!("{}: {e}", py_error_name(&e))))?;
+    create_private_dirs(&state).map_err(|e| Refusal::ValueError(format!("{}: {e}", fleetd_infra::unit_census::io_class(&e))))?;
     let path = state.join(LOCK);
     let deadline = Instant::now() + wait;
     LockGuard::exclusive_until(&path, deadline, LOCK_POLL).map_err(|e| {
@@ -208,7 +208,7 @@ fn lock(projection: &Path, wait: Duration) -> Result<LockGuard, Refusal> {
                 path.display()
             ))
         } else {
-            Refusal::ValueError(format!("{}: {e}", py_error_name(&e)))
+            Refusal::ValueError(format!("{}: {e}", fleetd_infra::unit_census::io_class(&e)))
         }
     })
 }
@@ -219,7 +219,7 @@ fn read_layer(path: &Path) -> Result<PyJson, Refusal> {
     let bytes = match read_regular(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(empty_registry()),
-        Err(e) => return Err(Refusal::ValueError(format!("{}: {e}", py_error_name(&e)))),
+        Err(e) => return Err(Refusal::ValueError(format!("{}: {e}", fleetd_infra::unit_census::io_class(&e)))),
     };
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| Refusal::ValueError(format!("UnicodeDecodeError: {e}")))?;

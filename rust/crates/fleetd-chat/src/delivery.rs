@@ -23,7 +23,28 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The delegate mark's sentence (`MARKED`).
-pub const MARKED: &str = "a delegate of this session (a subagent or a Workflow agent) ran a chat read, ack or search within the last %d minutes, and a read cannot tell its seat's own run from the delegate's";
+pub const MARKED: &str = "a delegate of this session (a subagent or a Workflow agent) ran a chat read, ack or search within the last %d minutes, and nothing proves this call is its seat's own run and not the delegate's";
+
+/// The environment name that proves a chat call is its seat's own run: the harness session the tool hook saw make it. A
+/// delegate's shell carries the same session, name and parent process as its seat's, so the hook payload's `agent_id` is
+/// the one fact that tells them apart, and the hook hands it on by setting this name on the seat's own command alone
+/// (fleetd-hooks `chatdelivery::own_call`). The front reads it from the calling process (`Duty::caller_env`), never from a
+/// request field. A call without it is as unproven as before: inside the mark it delivers nothing.
+pub const OWN_CALL: &str = "FLEET_CHAT_OWN_CALL";
+
+/// What the hook puts in front of a whole command, whatever its pipes and joins: the name reaches every program of this one
+/// shell call and no other, and the command keeps its own quoting and exit code.
+pub fn own_call_prefix(session: &str) -> String {
+    std::format!("export {OWN_CALL}={session}; ")
+}
+
+/// `command` as the seat wrote it, without [`own_call_prefix`]: Claude Code hands PostToolUse the changed line.
+pub fn without_own_call(command: &str) -> &str {
+    command.strip_prefix("export ").and_then(|c| c.strip_prefix(OWN_CALL)).and_then(|c| c.strip_prefix('='))
+        .and_then(|c| c.split_once("; "))
+        .filter(|(session, _)| session.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+        .map_or(command, |(_, rest)| rest)
+}
 
 /// `DELIVERS[(cut, marked)]`: how the rows reach the seat when the discharge delivers nothing.
 pub fn delivers(cut: bool, marked: bool) -> &'static str {
@@ -72,7 +93,7 @@ fn delegate_path(store: &ChatStore, session: &str) -> PathBuf {
     store.chat_dir.join(std::format!("pulldelegate.{digest}"))
 }
 
-/// `mark_delegate`: a delegate of `session` (a subagent or a Workflow agent, which inherits its seat's session and name) is running a chat read, ack, search or wait now, so a read in `session` inside `chat.delegate_mark_s` cannot tell the seat's own run from the delegate's and delivers nothing ([`delegate_marked`]).
+/// `mark_delegate`: a delegate of `session` (a subagent or a Workflow agent, which inherits its seat's session and name) is running a chat read, ack, search or wait now, so a read in `session` inside `chat.delegate_mark_s` that does not prove it is the seat's own run ([`OWN_CALL`]) delivers nothing ([`delegate_marked`]).
 pub fn mark_delegate(store: &ChatStore, session: &str) -> std::io::Result<()> {
     if session.is_empty() {
         return Ok(());
@@ -84,12 +105,21 @@ pub fn mark_delegate(store: &ChatStore, session: &str) -> std::io::Result<()> {
     fh.set_modified(std::time::SystemTime::now())
 }
 
-/// Did a delegate of `session` run a call within the mark? A mark that cannot be read answers yes: the discharge then does
-/// nothing (never a false delivery).
+/// Whether a delegate of `session` was ever marked, at any age: only then does the seat's own call need its proof.
+pub fn ever_delegated(store: &ChatStore, session: &str) -> bool {
+    !session.is_empty() && fs::symlink_metadata(delegate_path(store, session)).is_ok()
+}
+
+/// May this call be a delegate's: did a delegate of `session` run a call within the mark, and is this call not proved the
+/// seat's own run ([`OWN_CALL`])? A mark that cannot be read answers yes: the discharge then does nothing (never a false
+/// delivery).
 pub fn delegate_marked(settings: &Settings, store: &ChatStore, session: Option<&str>) -> bool {
     let Some(session) = session.filter(|s| !s.is_empty()) else {
         return false;
     };
+    if store.own_call() == Some(session) {
+        return false;
+    }
     let path = delegate_path(store, session);
     let st = match fs::symlink_metadata(path) {
         Ok(st) if st.file_type().is_file() => st,
@@ -107,12 +137,7 @@ pub fn delegate_marked(settings: &Settings, store: &ChatStore, session: Option<&
     now_secs() - mtime < window
 }
 
-fn now_secs() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
+use fleetd_infra::time::now_epoch as now_secs;
 
 // ---------------------------------------------------------------------------
 // the [n] a read printed (seats_lastread)
@@ -334,15 +359,18 @@ fn update_whole(store: &ChatStore, seat: &str, edit: impl FnOnce(&mut WholeRows)
     }
 }
 
-pub(crate) fn record_whole(store: &ChatStore, room: &str, seat: &str, ids: &[String]) -> std::result::Result<(), String> {
+pub fn record_whole(store: &ChatStore, room: &str, seat: &str, ids: &[String]) -> std::result::Result<(), String> {
     let mut add = Vec::new();
-    let keys = BTreeMap::new();
+    let keys: BTreeMap<String, String> = crate::names::canonical(seat)
+        .into_iter()
+        .map(|c| (c, seat.to_string()))
+        .collect();
     let names = [seat.to_string()];
     crate::span_index::visit_receipt(&store.room_path(room), ids, |id, row| {
         let Some(sender) = row.get("from").and_then(Value::as_str) else { return };
         if crate::names::recipient_matches(sender, seat) { return; }
         let private = room.starts_with(crate::store::DM_PREFIX) || truthy(row.get("dm"));
-        if crate::pending::recipients(row, &keys, true).iter().any(|(to, _)| crate::names::recipient_matches(to, seat))
+        if crate::pending::recipients(row, &keys, false).iter().any(|(to, _)| crate::names::recipient_matches(to, seat))
             || crate::pending::is_ask(row, &names) || crate::inbox::is_invite(row, &names) {
             add.push((id.to_owned(), crate::pending::fold(sender), private));
         }
@@ -465,9 +493,10 @@ fn int_field(cur: &Value, key: &str) -> Option<u64> {
 /// nothing to read. The offset is trusted only on the file it names: a rotated or replaced file restarts at zero and parks
 /// every row through the row the cursor names. A complete pass reaching EOF without the row resets once to zero: duplicate
 /// replay is accepted, loss is forbidden.
-const TAIL_CACHE_MAX_ENTRIES: usize = 64;
-const TAIL_CACHE_MAX_BYTES: usize = 8 << 20;
+const TAIL_CACHE_MAX_ENTRIES: usize = 512;
+const TAIL_CACHE_MAX_BYTES: usize = 24 << 20;
 const TAIL_CACHE_MAX_ENTRY_BYTES: usize = 1 << 20;
+const TAIL_CACHE_WINDOWS_PER_ROOM: usize = 4;
 const TAIL_PROBE_BYTES: usize = 64;
 
 #[derive(Clone)]
@@ -485,6 +514,8 @@ struct RoomTail {
     bytes: Arc<Vec<u8>>,
     /// First up to `TAIL_PROBE_BYTES` bytes at offset 0 of the room file (detects same-inode head rewrites).
     file_head: Arc<[u8]>,
+    /// Monotonic LRU touch sequence across all cached windows.
+    seq: u64,
 }
 
 impl RoomTail {
@@ -499,11 +530,22 @@ impl RoomTail {
 
 #[derive(Default)]
 struct RoomTailCache {
-    lru: crate::statkey::Lru<PathBuf, RoomTail>,
+    rooms: HashMap<PathBuf, Vec<RoomTail>>,
+    total_entries: usize,
     total_bytes: usize,
+    seq: u64,
 }
 
 impl RoomTailCache {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn len(&self) -> usize {
+        self.total_entries
+    }
+
     fn slice_if_settled(
         &mut self,
         path: &std::path::Path,
@@ -511,46 +553,152 @@ impl RoomTailCache {
         off: u64,
         want_end: u64,
     ) -> Option<Vec<u8>> {
-        let entry = self.lru.get_mut(path)?;
-        let end = entry.end();
-        (entry.settled_stamp == Some(file_stamp) && entry.base <= off && want_end <= end)
-            .then(|| entry.bytes[(off - entry.base) as usize..(want_end - entry.base) as usize].to_vec())
+        let hit_idx = {
+            let windows = self.rooms.get(path)?;
+            windows.iter().position(|entry| {
+                entry.settled_stamp == Some(file_stamp) && entry.base <= off && want_end <= entry.end()
+            })?
+        };
+        let seq = self.next_seq();
+        let entry = &mut self.rooms.get_mut(path)?[hit_idx];
+        entry.seq = seq;
+        Some(entry.bytes[(off - entry.base) as usize..(want_end - entry.base) as usize].to_vec())
     }
 
-    fn snapshot(&mut self, path: &std::path::Path) -> Option<RoomTail> {
-        self.lru.get_mut(path).cloned()
+    /// Return the best cached window overlapping or touching `[off..want_end)` for `path`.
+    /// When a strictly adjacent historical chunk (`off == w.end()`, `want_end < fsize`) would exceed
+    /// `TAIL_CACHE_MAX_ENTRY_BYTES` if merged, skips `w` so the new chunk lands in a sibling window
+    /// instead of sliding `w` forward and evicting earlier chunks.
+    fn snapshot_for(
+        &mut self,
+        path: &std::path::Path,
+        off: u64,
+        want_end: u64,
+        fsize: u64,
+    ) -> Option<RoomTail> {
+        let best_idx = {
+            let windows = self.rooms.get(path)?;
+            windows
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| {
+                    if off > w.end() || want_end < w.base {
+                        return false;
+                    }
+                    if off == w.end()
+                        && want_end < fsize
+                        && w.bytes.len().saturating_add((want_end - off) as usize) > TAIL_CACHE_MAX_ENTRY_BYTES
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .max_by_key(|(_, w)| {
+                    let overlap = want_end.min(w.end()).saturating_sub(off.max(w.base));
+                    (overlap, w.end())
+                })
+                .map(|(i, _)| i)?
+        };
+        let seq = self.next_seq();
+        let entry = &mut self.rooms.get_mut(path)?[best_idx];
+        entry.seq = seq;
+        Some(entry.clone())
     }
 
-    fn insert(&mut self, path: PathBuf, entry: RoomTail) {
+    fn evict_one_global(&mut self) -> bool {
+        let victim = self
+            .rooms
+            .iter()
+            .flat_map(|(path, windows)| {
+                windows.iter().enumerate().map(move |(idx, w)| (w.seq, path, idx))
+            })
+            .min_by_key(|(seq, _, _)| *seq)
+            .map(|(_, path, idx)| (path.clone(), idx));
+        let Some((path, idx)) = victim else { return false };
+        let empty = if let Some(windows) = self.rooms.get_mut(&path) {
+            let gone = windows.swap_remove(idx);
+            self.total_entries = self.total_entries.saturating_sub(1);
+            self.total_bytes = self.total_bytes.saturating_sub(gone.bytes.len());
+            windows.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.rooms.remove(&path);
+        }
+        true
+    }
+
+    fn insert(&mut self, path: PathBuf, mut entry: RoomTail) {
         if entry.bytes.is_empty() || entry.bytes.len() > TAIL_CACHE_MAX_ENTRY_BYTES {
             return;
         }
-        if let Some(old) = self.lru.remove_val(&path) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
+        let new_end = entry.end();
+        if let Some(windows) = self.rooms.get_mut(&path) {
+            let mut i = 0;
+            while i < windows.len() {
+                let w = &windows[i];
+                let stale_inode = (w.dev, w.ino) != (entry.dev, entry.ino);
+                let stale_shrink = w.end() > entry.size || w.size > entry.size;
+                let overlaps = w.base < new_end && entry.base < w.end();
+                if stale_inode || stale_shrink || overlaps {
+                    let gone = windows.swap_remove(i);
+                    self.total_entries = self.total_entries.saturating_sub(1);
+                    self.total_bytes = self.total_bytes.saturating_sub(gone.bytes.len());
+                } else {
+                    i += 1;
+                }
+            }
+            while windows.len() >= TAIL_CACHE_WINDOWS_PER_ROOM {
+                // Prefer evicting the oldest non-EOF historical window so live EOF tails stay pinned.
+                let victim_idx = windows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| w.end() < entry.size)
+                    .min_by_key(|(_, w)| w.seq)
+                    .map(|(idx, _)| idx)
+                    .or_else(|| windows.iter().enumerate().min_by_key(|(_, w)| w.seq).map(|(idx, _)| idx));
+                let Some(idx) = victim_idx else { break };
+                let gone = windows.swap_remove(idx);
+                self.total_entries = self.total_entries.saturating_sub(1);
+                self.total_bytes = self.total_bytes.saturating_sub(gone.bytes.len());
+            }
+            if windows.is_empty() {
+                self.rooms.remove(&path);
+            }
         }
         let add = entry.bytes.len();
-        while self.lru.len() >= TAIL_CACHE_MAX_ENTRIES
+        while self.total_entries >= TAIL_CACHE_MAX_ENTRIES
             || self.total_bytes.saturating_add(add) > TAIL_CACHE_MAX_BYTES
         {
-            let Some((_, victim)) = self.lru.pop_oldest() else { break };
-            self.total_bytes = self.total_bytes.saturating_sub(victim.bytes.len());
+            if !self.evict_one_global() {
+                break;
+            }
         }
+        entry.seq = self.next_seq();
+        self.total_entries = self.total_entries.saturating_add(1);
         self.total_bytes = self.total_bytes.saturating_add(add);
-        self.lru.insert(path, entry, TAIL_CACHE_MAX_ENTRIES);
+        self.rooms.entry(path).or_default().push(entry);
     }
 
     fn remove(&mut self, path: &std::path::Path) {
-        if let Some(old) = self.lru.remove_val(path) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
+        if let Some(removed) = self.rooms.remove(path) {
+            self.total_entries = self.total_entries.saturating_sub(removed.len());
+            let bytes: usize = removed.iter().map(|w| w.bytes.len()).sum();
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
         }
     }
 
     fn heap_bytes(&self) -> usize {
-        self.lru
-            .values()
-            .map(RoomTail::heap_bytes)
-            .sum::<usize>()
-            .saturating_add(self.lru.len() * std::mem::size_of::<(PathBuf, u64)>())
+        self.rooms
+            .iter()
+            .map(|(path, windows)| {
+                path.as_os_str().len()
+                    + std::mem::size_of::<(PathBuf, Vec<RoomTail>)>()
+                    + windows.capacity().saturating_sub(windows.len()) * std::mem::size_of::<RoomTail>()
+                    + windows.iter().map(RoomTail::heap_bytes).sum::<usize>()
+            })
+            .sum()
     }
 }
 
@@ -632,6 +780,7 @@ fn merge_tail_window(
             base: snap.base,
             bytes: Arc::clone(&snap.bytes),
             file_head: Arc::clone(&snap.file_head),
+            seq: 0,
         });
     }
     let total_len = head_delta.len() + snap.bytes.len() + tail_delta.len();
@@ -651,6 +800,7 @@ fn merge_tail_window(
             base: comb_base,
             bytes: Arc::new(merged),
             file_head: Arc::clone(&snap.file_head),
+            seq: 0,
         });
     }
     // Slide the tail window forward on append-at-tail rather than collapsing the cache down to a
@@ -677,6 +827,7 @@ fn merge_tail_window(
             base: comb_base + drop_n as u64,
             bytes: Arc::new(kept),
             file_head: Arc::clone(&snap.file_head),
+            seq: 0,
         });
     }
     if assembled.len() <= TAIL_CACHE_MAX_ENTRY_BYTES {
@@ -690,6 +841,7 @@ fn merge_tail_window(
             base: off,
             bytes: Arc::new(assembled.to_vec()),
             file_head: Arc::clone(&snap.file_head),
+            seq: 0,
         });
     }
     None
@@ -732,7 +884,6 @@ fn read_cached_slice(
             return Ok(Some(hit));
         }
     }
-    let prior = room_tails().lock().ok().and_then(|mut held| held.snapshot(path));
     let mut fh = match fleetd_infra::fs::open_no_follow(path, fs::OpenOptions::new().read(true), true) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -756,6 +907,10 @@ fn read_cached_slice(
         return Ok(Some(Vec::new()));
     }
     let open_stamp = crate::statkey::stamp_of(&meta);
+    let prior = room_tails()
+        .lock()
+        .ok()
+        .and_then(|mut held| held.snapshot_for(path, off, want_end, fsize));
     if let Some(snap) = prior.filter(|s| {
         (s.dev, s.ino) == (dev, ino)
             && !s.bytes.is_empty()
@@ -829,6 +984,7 @@ fn read_cached_slice(
                 base: off,
                 bytes: Arc::new(buf.clone()),
                 file_head: Arc::from(file_head),
+                seq: 0,
             };
             if let Ok(mut held) = room_tails().lock() {
                 held.insert(path.to_path_buf(), entry);
@@ -945,10 +1101,6 @@ pub fn window(
     let data = if let Some(hit) = cached {
         hit
     } else {
-        let prior = room_tails()
-            .lock()
-            .ok()
-            .and_then(|mut held| held.snapshot(&path));
         let mut fh = match fleetd_infra::fs::open_no_follow(&path, fs::OpenOptions::new().read(true), true) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -983,6 +1135,10 @@ pub fn window(
             want_end = st.size().min(off.saturating_add(cap as u64));
         }
         let (dev, ino, fsize) = (st.dev(), st.ino(), st.size());
+        let prior = room_tails()
+            .lock()
+            .ok()
+            .and_then(|mut held| held.snapshot_for(&path, off, want_end, fsize));
         let mut reused: Option<Vec<u8>> = None;
         if let Some(snap) = prior.filter(|s| {
             (s.dev, s.ino) == (dev, ino)
@@ -1061,6 +1217,7 @@ pub fn window(
                         base: off,
                         bytes: Arc::new(buf.clone()),
                         file_head: Arc::from(file_head),
+                        seq: 0,
                     };
                     if let Ok(mut held) = room_tails().lock() {
                         held.insert(path, entry);
@@ -1185,7 +1342,7 @@ pub(crate) fn acks_of(row: &Row, seat: &str, session: &SessionKey) -> Vec<String
 }
 
 /// `{ack state path: [stamp, {row id: {sender}} withdrawn, {(seat, session): row ids acked}]}`: what [`recorded`] and
-/// [`withdrawn_by`] derive from a room's ack records, kept while the file stands at the settled stamp it was read at.
+/// [`acked_at`] derive from a room's ack records, kept while the file stands at the settled stamp it was read at.
 type AckViews = Mutex<
     HashMap<
         PathBuf,
@@ -1300,11 +1457,6 @@ pub fn recorded(
     session: &SessionKey,
 ) -> BTreeSet<String> {
     ack_view(store, room, Some(seat), session).0
-}
-
-/// `withdrawn_by(room)`: `{row id: {canonical sender}}` withdrawn in the room's ack records.
-pub fn withdrawn_by(store: &ChatStore, room: &str) -> HashMap<String, BTreeSet<String>> {
-    ack_view(store, room, None, &SessionKey::Of(None)).1
 }
 
 /// `acked_at`: the starts of the rows in `entries` this session of `seat` acked (or whose sender withdrew them).
@@ -2137,9 +2289,10 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
             "delivery.rs:TAILS",
             "TAIL_CACHE_MAX_BYTES",
         )
+        .bound(TAIL_CACHE_MAX_ENTRIES)
         .bound_bytes(TAIL_CACHE_MAX_BYTES as u64)
         .read(room_tails(), |r, held| {
-            r.entries(held.lru.len()).bytes(held.heap_bytes() as u64)
+            r.entries(held.len()).bytes(held.heap_bytes() as u64)
         }),
     );
     out
@@ -2477,6 +2630,23 @@ mod tests {
             ],
             "the first hot row is superseded by the second; the other head and the plain row stay"
         );
+    }
+
+    #[test]
+    fn record_whole_tracks_mid_sentence_mention_of_seat() {
+        let (root, store) = scratch("whole-mid-sentence");
+        let room = "ops";
+        let ts = fleetd_infra::time::epoch_ts_f64(crate::look::epoch_now() - 30.0);
+        let ask = json!({"from":"alice","id":"aaaaaaaaaaaa","text":"hey @bob please check this","ts":ts});
+        fs::write(store.room_path(room), format!("{ask}\n")).unwrap();
+        record_whole(&store, room, "bob", &["aaaaaaaaaaaa".to_string()]).unwrap();
+        let reply = json!({"from":"bob","text":"@alice checked"});
+        assert_eq!(
+            shown_answers(&store, reply.as_object().unwrap()).unwrap(),
+            json!(["aaaaaaaaaaaa"]),
+            "mid-sentence mention of a real seat delivered whole must settle on reply"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }
 

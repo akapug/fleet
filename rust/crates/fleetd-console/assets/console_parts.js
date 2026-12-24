@@ -13,7 +13,7 @@ function parts() {
       settle();
       const at = location.hash && document.getElementById(location.hash.slice(1));
       if (at && got.contains(at)) at.scrollIntoView();
-    }).catch(() => { const w = held.querySelector("[data-part-wait]"); if (w) w.prepend("Not answered: "); });
+    }).catch(() => held.querySelector("[data-part-wait]")?.prepend("Not answered: "));
   }
 }
 parts();

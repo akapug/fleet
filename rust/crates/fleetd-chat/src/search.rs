@@ -1,11 +1,14 @@
 
 use crate::read::{list_room_names, room_name_is_slug};
 use crate::readop::{now_epoch, parse_ts_epoch};
+use crate::ownerclock::OwnerClock;
 use crate::render::{clip, cut_tail, day_stamp, field, launder, py_repr, Budget, Row};
-use crate::search_cache::{evict, read_bounded_line, search_room_cached, CacheSearchOutcome};
+use crate::search_cache::{evict, read_bounded_line, read_row_span, search_room_cached, CacheSearchOutcome, HitRow, NewestHits};
 use crate::settings::Settings;
 use crate::store::{dm_room, slug, ChatStore, DM_PREFIX};
 use serde_json::Value;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -40,51 +43,106 @@ fn clean_text(m: &Row) -> String {
     launder(&field(m, "text", "").split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+/// A hit's time, as a read prints a row's.
+fn stamp(m: &Row, settings: &Settings) -> String {
+    let ts = field(m, "ts", "");
+    OwnerClock::of(settings).stamp(&ts).unwrap_or_else(|| day_stamp(&ts))
+}
+
 pub fn search_line(room: &str, m: &Row, full: bool, settings: &Settings) -> String {
     let (rid, clean) = (launder(&field(m, "id", "?")), clean_text(m));
     let (text, dropped, unit) = if full { clip(&clean, None, Some(settings.usize("chat.read_full_row_bytes"))) }
         else { clip(&clean, Some(settings.usize("chat.read_row_chars")), None) };
     let tail = if dropped > 0 { let cut = cut_tail(&rid, dropped, unit, full, None); format!(" {}", cut.strip_prefix('\n').unwrap_or(&cut)) } else { String::new() };
-    format!("[{rid}] {} {} {}: {text}{tail}", launder(room), day_stamp(&field(m, "ts", "")), launder(&field(m, "from", "?")))
+    format!("[{rid}] {} {} {}: {text}{tail}", launder(room), stamp(m, settings), launder(&field(m, "from", "?")))
 }
 
-struct EmitState<'a> {
-    settings: &'a Settings,
-    cap: usize,
-    addr: usize,
-    max_hits: usize,
-    full: bool,
-    out_budget: Budget,
-    addr_budget: Budget,
-    printed: Vec<String>,
-    held: Vec<String>,
-    hits: usize,
-    left: usize,
-    unshown: usize,
-    by_bytes: bool,
-    capped: bool,
-}
-
-impl<'a> EmitState<'a> {
-    fn emit(&mut self, room: &str, m: &Row) -> bool {
-        self.hits += 1;
-        let admitted = self.printed.len() < self.cap && {
-            let line = search_line(room, m, self.full, self.settings);
-            if self.out_budget.admit(&line) { self.printed.push(line); true } else { self.by_bytes = true; false }
-        };
-        if !admitted {
-            self.left += 1;
-            let (body, _, _) = clip(&clean_text(m), Some(self.addr), None);
-            let line = format!("[{}] {} {} {}: {body}", launder(&field(m, "id", "?")), launder(room), day_stamp(&field(m, "ts", "")), launder(&field(m, "from", "?")));
-            if self.addr_budget.admit(&line) { self.held.push(line); } else { self.unshown += 1; }
-        }
-        if self.hits >= self.max_hits { self.capped = true; return true; }
-        false
+fn materialize_hit<'a>(
+    room: usize,
+    hit: &'a HitRow,
+    opened: &HashMap<usize, File>,
+    targets: &[(String, PathBuf)],
+    faults: &mut Vec<String>,
+) -> Option<Cow<'a, Row>> {
+    match hit {
+        HitRow::Ready(m) => Some(Cow::Borrowed(m)),
+        HitRow::Span { at, len } => match opened.get(&room).map(|f| read_row_span(f, *at, *len)) {
+            Some(Ok(Some(m))) => Some(Cow::Owned(m)),
+            Some(Ok(None)) => None,
+            Some(Err(())) | None => {
+                let tag = format!("{} (unreadable)", targets[room].0);
+                if !faults.contains(&tag) {
+                    faults.push(tag);
+                }
+                None
+            }
+        },
     }
 }
 
+/// The newest of `hits` that fit, in time order: whole rows as `readop`'s newest-first read admits them, before them an
+/// address line for each older hit that fits its own budget, and first of all how many older ones were left out.
+/// Lazy `HitRow::Span` entries are materialized from disk on demand and stopped as soon as both budgets fill.
+fn newest_lines(
+    hits: &NewestHits,
+    opened: &HashMap<usize, File>,
+    targets: &[(String, PathBuf)],
+    not_stopped: bool,
+    faults: &mut Vec<String>,
+    full: bool,
+    settings: &Settings,
+) -> Vec<String> {
+    let (cap, addr) = (settings.usize("chat.search_max_rows"), settings.usize("chat.search_addr_chars"));
+    let (mut page, mut addresses) = (Budget::new(settings), Budget::new(settings));
+    let mut newest_first = hits.kept.iter().rev();
+    let mut lines = Vec::new();
+    let mut spill: Option<(&str, Cow<'_, Row>)> = None;
+    while lines.len() < cap {
+        let Some(((_, room, _), hit)) = newest_first.next() else { break; };
+        let Some(m) = materialize_hit(*room, hit, opened, targets, faults) else { continue; };
+        let room_name = targets[*room].0.as_str();
+        let line = search_line(room_name, &m, full, settings);
+        if !page.admit(&line) {
+            spill = Some((room_name, m));
+            break;
+        }
+        lines.push(line);
+    }
+    let (shown, left) = (lines.len(), hits.total.saturating_sub(lines.len()));
+    if left == 0 { lines.reverse(); return lines; }
+    let mut addr_full = false;
+    if let Some((room_name, m)) = spill {
+        let (body, _, _) = clip(&clean_text(&m), Some(addr), None);
+        let line = format!("[{}] {} {} {}: {body}", launder(&field(&m, "id", "?")), launder(room_name), stamp(&m, settings), launder(&field(&m, "from", "?")));
+        if addresses.admit(&line) {
+            lines.push(line);
+        } else {
+            addr_full = true;
+        }
+    }
+    if !addr_full {
+        for ((_, room, _), hit) in newest_first {
+            let Some(m) = materialize_hit(*room, hit, opened, targets, faults) else { continue; };
+            let room_name = targets[*room].0.as_str();
+            let (body, _, _) = clip(&clean_text(&m), Some(addr), None);
+            let line = format!("[{}] {} {} {}: {body}", launder(&field(&m, "id", "?")), launder(room_name), stamp(&m, settings), launder(&field(&m, "from", "?")));
+            if !addresses.admit(&line) { break; }
+            lines.push(line);
+        }
+    }
+    let named = lines.len() - shown;
+    let counted_whole = not_stopped && faults.is_empty();
+    let reason = if shown < cap { format!("chat.read_budget_bytes {} KiB", page.cap / 1024) } else { format!("chat.search_max_rows {cap}") };
+    lines.push(format!(
+        "fleet: {}{left} older matching row{} not printed ({reason}): the first {named} below only name the newest of them, {} left no line at all, and the last {shown} are the newest matches. `fleet chat read --id <id>` prints one whole; --room, --seat or a longer pattern reaches older ones. They stay owed, nothing was consumed.",
+        if counted_whole { "" } else { "at least " }, if left == 1 { "" } else { "s" }, left.saturating_sub(named),
+    ));
+    lines.reverse();
+    lines
+}
+
 #[allow(clippy::too_many_arguments)]
-fn stream_room_uncached(file: &File, name: &str, lowered: &str, ascii_hint: bool, seat: Option<&str>, cutoff: Option<i64>, line_cap: u64, deadline: Instant, emit: &mut EmitState<'_>, faults: &mut Vec<String>) -> bool {
+fn stream_room_uncached(file: &File, name: &str, lowered: &str, ascii_hint: bool, seat: Option<&str>, cutoff: Option<i64>, line_cap: u64, deadline: Instant, hits: &mut NewestHits, faults: &mut Vec<String>) -> bool {
     let mut reader = BufReader::new(file);
     if reader.seek(SeekFrom::Start(0)).is_err() { faults.push(format!("{name} (unreadable)")); return false; }
     let (mut buf, mut undecodable, mut torn, mut room_stopped, mut line_no) = (Vec::new(), 0usize, 0usize, false, 0usize);
@@ -108,7 +166,7 @@ fn stream_room_uncached(file: &File, name: &str, lowered: &str, ascii_hint: bool
         {
             continue;
         }
-        if emit.emit(name, &m) { break; }
+        hits.offer(parse_ts_epoch(&field(&m, "ts", "")), line_no as u64, m);
     }
     if undecodable > 0 { faults.push(format!("{name} (undecodable)")); } else if torn > 0 { faults.push(format!("{name} (torn-rows)")); }
     room_stopped
@@ -126,7 +184,7 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
             None => return (Vec::new(), vec![format!("fleet chat search: --since wants a duration (30m, 2h, 7d) or an ISO-8601 UTC time (2026-10-22T15:58Z) \u{2014} got {}. `fleet chat read --since N` is a row OFFSET, which is why a bare number is refused here rather than read as one.", py_repr(&Value::String(spec.to_string())))], 2),
         },
     };
-    let (cap, addr, max_hits, deadline_ms) = (settings.usize("chat.search_max_rows"), settings.usize("chat.search_addr_chars"), settings.usize("chat.search_max_hits"), settings.usize("chat.search_deadline_ms"));
+    let deadline_ms = settings.usize("chat.search_deadline_ms");
     let setting_deadline = Instant::now() + fleetd_infra::time::safe_duration_secs(deadline_ms as f64 / 1000.0);
     let deadline = caller_deadline.map_or(setting_deadline, |d| d.min(setting_deadline));
     let line_cap = settings.usize("chat.scan_cap_bytes").max(settings.usize("chat.read_budget_bytes")).max(65_536) as u64;
@@ -140,10 +198,13 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
     };
     let (lowered, cutoff) = (pattern.to_lowercase(), since.map(|s| now - s));
     let (ascii_hint, total_rooms) = (lowered.bytes().all(|b| (0x20..0x7f).contains(&b) && !matches!(b, b'\\' | b'"' | b'k')), targets.len());
-    let mut emit = EmitState { settings, cap, addr, max_hits, full, out_budget: Budget::new(settings), addr_budget: Budget::new(settings), printed: Vec::new(), held: Vec::new(), hits: 0, left: 0, unshown: 0, by_bytes: false, capped: false };
+    let spill_dir = store.state_family_dir("search-spill");
+    let mut hits = NewestHits::new(settings.usize("chat.search_max_hits"));
+    let mut opened: HashMap<usize, File> = HashMap::new();
     let (mut searched, mut faults, mut stopped) = (Vec::new(), Vec::new(), None);
 
-    'rooms: for (name, path) in targets {
+    for (at, (name, path)) in targets.iter().enumerate() {
+        hits.room = at;
         if Instant::now() >= deadline { stopped = Some(name.clone()); break; }
         let mut opts = OpenOptions::new();
         opts.read(true);
@@ -154,28 +215,26 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
         };
         let Ok(meta) = file.metadata() else { evict(path); searched.push(name.clone()); faults.push(format!("{name} (unreadable)")); continue; };
         if !meta.is_file() { evict(path); searched.push(name.clone()); faults.push(format!("{name} (unreadable)")); continue; }
-        let room_stopped = match search_room_cached(&file, path, meta.dev(), meta.ino(), meta.len(), name, &lowered, seat, cutoff, line_cap, deadline, |m| emit.emit(name, m), &mut faults) {
-            CacheSearchOutcome::Done { room_stopped } => room_stopped,
-            CacheSearchOutcome::FallbackStream => stream_room_uncached(&file, name, &lowered, ascii_hint, seat, cutoff, line_cap, deadline, &mut emit, &mut faults),
+        let room_stopped = match search_room_cached(&file, path, meta.dev(), meta.ino(), meta.len(), name, &lowered, seat, cutoff, line_cap, Some(&spill_dir), deadline, &mut hits, &mut faults) {
+            CacheSearchOutcome::Done { room_stopped } => {
+                if hits.kept.keys().any(|&(_, r, _)| r == at) {
+                    opened.insert(at, file);
+                    if opened.len() > 32 {
+                        let live_rooms: HashSet<usize> = hits.kept.keys().map(|&(_, r, _)| r).collect();
+                        opened.retain(|r, _| live_rooms.contains(r));
+                    }
+                }
+                room_stopped
+            }
+            CacheSearchOutcome::FallbackStream => stream_room_uncached(&file, name, &lowered, ascii_hint, seat, cutoff, line_cap, deadline, &mut hits, &mut faults),
         };
-        if emit.capped { break 'rooms; }
-        if room_stopped { stopped = Some(name.clone()); break 'rooms; }
+        if room_stopped { stopped = Some(name.clone()); break; }
         searched.push(name.clone());
     }
 
-    let had_printed = !emit.printed.is_empty();
-    let mut lines = emit.printed;
-    lines.extend(emit.held);
-    if emit.left > 0 {
-        let reason = if emit.by_bytes { format!("chat.read_budget_bytes {} KiB", emit.out_budget.cap / 1024) } else { format!("chat.search_max_rows {cap}") };
-        let extra = if emit.unshown > 0 { format!("; {} left no line at all", emit.unshown) } else { String::new() };
-        lines.push(format!(
-            "fleet: {}{} more row{} not printed ({reason}){extra}; an address line above names the row, it is not a shown row \u{2014} `fleet chat read --id <id>` prints one whole \u{2014} and they stay owed, nothing was consumed.",
-            if emit.capped { "at least " } else { "" }, emit.left, if emit.left == 1 { "" } else { "s" },
-        ));
-    }
+    let lines = newest_lines(&hits, &opened, targets, stopped.is_none(), &mut faults, full, settings);
+    let had_printed = !lines.is_empty();
     let mut notes = Vec::new();
-    if emit.capped { notes.push(format!("fleet chat search: stopped at chat.search_max_hits {max_hits} hits; narrow it with --room, --seat or --since to see the rest")); }
     if let Some(ref sroom) = stopped {
         notes.push(format!("fleet chat search: stopped at chat.search_deadline_ms {deadline_ms} in room {}; {} of {total_rooms} live room{} searched whole, the rest not read", launder(sroom), searched.len(), if total_rooms == 1 { "" } else { "s" }));
     }
@@ -226,5 +285,53 @@ mod failopen_hardening_tests {
         let (_lines, notes, code) = search_answer(&store, &settings, "needle", None, Some(pinned.as_slice()), None, None, false, false, None);
         assert_eq!(code, 0);
         assert!(notes.iter().any(|n| n.contains("devnull (unreadable)")), "search_answer must report non-regular /dev/null as unreadable fault, got notes={notes:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warm_common_pattern_search_materializes_only_budgeted_rows() {
+        use std::io::Write;
+        let scratch = Scratch::new("lazy-spans");
+        let store = scratch.store();
+        let settings = store.settings();
+        let room_path = store.room_path("busy");
+        let pad = "x".repeat(550);
+        {
+            let mut f = fs::File::create(&room_path).unwrap();
+            for i in 0..1200u64 {
+                let row = serde_json::json!({
+                    "id": format!("r{i:06x}"),
+                    "ts": format!("2026-12-23T{:02}:{:02}:{:02}Z", (i / 3600) % 24, (i / 60) % 60, i % 60),
+                    "from": "seat-a",
+                    "room": "busy",
+                    "text": format!("land status row={i:04} {pad}"),
+                });
+                writeln!(f, "{row}").unwrap();
+            }
+        }
+        let pinned = [("busy".to_string(), room_path.clone())];
+
+        // Cold search warms search_cache.
+        let (cold_lines, cold_notes, cold_rc) =
+            search_answer(&store, &settings, "land", None, Some(pinned.as_slice()), None, None, false, false, None);
+        assert_eq!(cold_rc, 0, "notes={cold_notes:?}");
+        assert!(cold_lines.len() >= 5, "expected printed hits + summary");
+        assert!(cold_lines[0].contains("older matching rows not printed"), "header={}", cold_lines[0]);
+        assert!(cold_lines.last().unwrap().contains("r0004af"), "newest row must be last: {:?}", cold_lines.last());
+
+        // Warm search over 1200 matching rows (~800 KB) must read only the rows admitted by page+address budgets,
+        // not all chat.search_max_hits (1000) rows from disk.
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let (warm_lines, warm_notes, warm_rc) =
+            search_answer(&store, &settings, "land", None, Some(pinned.as_slice()), None, None, false, false, None);
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert_eq!(warm_rc, 0);
+        assert_eq!(warm_lines, cold_lines, "warm output must match cold output verbatim");
+        assert_eq!(warm_notes, cold_notes);
+        assert!(
+            warm_rchar < 128 * 1024,
+            "warm search over 1200 matching rows read {warm_rchar} bytes (must be < 128 KiB)"
+        );
+        evict(&room_path);
     }
 }

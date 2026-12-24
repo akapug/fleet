@@ -2,6 +2,7 @@ package fabd
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -90,7 +93,12 @@ func heldHost(door *Door) string {
 	return ""
 }
 
+var holdSeq atomic.Uint64
+
 func holdHost(door *Door, host string) {
+	if door.DoorRememberS <= 0 {
+		return
+	}
 	path := heldPath(door)
 	if path == "" {
 		return
@@ -98,7 +106,7 @@ func holdHost(door *Door, host string) {
 	if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
 		return
 	}
-	part := fmt.Sprintf("%s.%d", path, os.Getpid())
+	part := fmt.Sprintf("%s.%d.%d", path, os.Getpid(), holdSeq.Add(1))
 	if os.WriteFile(part, []byte(host+"\n"), 0o600) != nil {
 		return
 	}
@@ -107,75 +115,99 @@ func holdHost(door *Door, host string) {
 	}
 }
 
-// forgetHost: a call through the remembered address got no answer, so the next call probes again, in order.
+// forgetHost: a call through the remembered address got no answer, so the next call looks again, in order.
 func forgetHost(door *Door) {
 	if path := heldPath(door); path != "" {
 		os.Remove(path)
 	}
 }
 
-// probeHost is transport.py's _probe: "" when host accepts a TCP connect on the door's port within wait, else why not.
-var probeHost = func(host, port string, wait time.Duration) string {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), wait)
-	if err != nil {
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			return fmt.Sprintf("no TCP answer within %ds", int64(wait/time.Second))
+// procNet holds the kernel's tables of this machine's sockets; a var so a test reads its own.
+var procNet = "/proc/net"
+
+func ownListener(host, port string) (listens, known bool) {
+	ip, want := net.ParseIP(host), 0
+	if _, err := fmt.Sscanf(port, "%d", &want); err != nil || ip == nil {
+		return false, false
+	}
+	own := ip.IsLoopback()
+	if addrs, err := net.InterfaceAddrs(); !own && err == nil {
+		for _, addr := range addrs {
+			at, ok := addr.(*net.IPNet)
+			own = own || ok && at.IP.Equal(ip)
 		}
-		return err.Error()
 	}
-	conn.Close()
-	return ""
+	if !own {
+		return false, false
+	}
+	for _, table := range []string{"tcp", "tcp6"} {
+		data, err := os.ReadFile(filepath.Join(procNet, table))
+		if err != nil {
+			if table == "tcp" || !errors.Is(err, os.ErrNotExist) {
+				return false, false // a table nobody could read says nothing of the door
+			}
+			break // a machine with no IPv6
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			// "  12: 0100007F:2214 00000000:0000 0A ...": the local address in the machine's byte order, a word at a time.
+			at := strings.Fields(line)
+			if len(at) < 4 || at[3] != "0A" {
+				continue
+			}
+			addr, hexPort, _ := strings.Cut(at[1], ":")
+			raw, err := hex.DecodeString(addr)
+			if n, perr := strconv.ParseUint(hexPort, 16, 16); err != nil || perr != nil || int(n) != want {
+				continue
+			}
+			for i := 0; i+4 <= len(raw); i += 4 {
+				binary.BigEndian.PutUint32(raw[i:], binary.NativeEndian.Uint32(raw[i:]))
+			}
+			if bound := net.IP(raw); bound.Equal(ip) || bound.IsUnspecified() {
+				return true, true
+			}
+		}
+	}
+	return false, true
 }
 
-// refusedConnect is a probe's why for a TCP connect nothing listened for (ECONNREFUSED), as net.Dial words it.
-func refusedConnect(why string) bool { return strings.HasSuffix(why, "connect: connection refused") }
+// lostHost is an address this call got no answer from before its request went out; closed when nothing listens there.
+type lostHost struct {
+	host, why string
+	closed    bool
+}
 
-type lostHost struct{ host, why string }
-
-// pickHost is transport.py's pick_host for a door of two or more addresses: the one remembered within
-// door_remember_s, else the first in order that accepts a TCP connect within door_probe_s, then remembered. failed
-// holds the addresses this call already lost: they are skipped, and named. With none left it is Unreachable (Unsent)
-// naming every address tried and why, and Closed when every one of them refused the connection: the door between two fabds.
+// pickHost is the address a call dials next on a door of two or more: the one that answered within
+// door_remember_s, else one a shared connection stands to, else the first in order; failed holds those this call
+// already lost. Nothing is connected here: ssh's own dial finds out whether the address answers (ConnectTimeout).
+// A bare connection given up is a login given up to the door's sshd, which past 15 s of them drops every login
+// from that address (PerSourcePenalties). With none left it is Unreachable (Unsent) naming every address and why,
+// Closed when nothing listens at any of them.
 func pickHost(door *Door, failed []lostHost) (string, error) {
-	return pickHostClosed(door, failed, false)
-}
-
-func pickHostClosed(door *Door, failed []lostHost, failedClosed bool) (string, error) {
-	tried := append([]lostHost(nil), failed...)
-	gone := map[string]bool{}
-	for _, lost := range tried {
-		gone[lost.host] = true
-	}
-	if len(tried) == 0 {
+	if len(failed) == 0 {
 		if held := heldHost(door); held != "" {
 			return held, nil
 		}
 	}
-	wait := time.Duration(door.DoorProbeS) * time.Second
-	if wait <= 0 {
-		wait = time.Second // as transport.py: a hand-written 0 never makes a probe that cannot pass
+	gone, closed, named := map[string]bool{}, true, []string(nil)
+	for _, lost := range failed {
+		gone[lost.host], closed = true, closed && lost.closed
+		named = append(named, lost.host+": "+lost.why)
 	}
-	probedClosed := true
+	next := ""
 	for _, host := range door.Hosts {
 		if gone[host] {
 			continue
 		}
-		why := probeHost(host, door.Port, wait)
-		if why == "" {
-			holdHost(door, host)
+		if path := controlPath(atHost(door, host)); path != "" && masterStands(path) {
 			return host, nil
 		}
-		tried = append(tried, lostHost{host, why})
-		probedClosed = probedClosed && refusedConnect(why)
+		next = firstNonEmpty(next, host)
 	}
-	named := make([]string, len(tried))
-	for i, lost := range tried {
-		named[i] = lost.host + ": " + lost.why
+	if next != "" {
+		return next, nil
 	}
-	closed := len(tried) > 0 && probedClosed && (len(failed) == 0 || failedClosed)
 	return "", &Unreachable{Msg: fmt.Sprintf("no address of the gateway answered on port %s: %s", door.Port,
-		strings.Join(named, "; ")), Unsent: true, Closed: closed}
+		strings.Join(named, "; ")), Unsent: true, Closed: closed && len(failed) > 0}
 }
 
 // atHost is transport.py's at_host: the door dialed at one of its addresses.
@@ -183,6 +215,9 @@ func atHost(door *Door, host string) *Door {
 	one := *door
 	one.Host = host
 	one.Hosts = nil
+	if one.SSHConnectTimeoutS <= 0 { // another address waits: ssh's own two minutes would hold the call from it
+		one.SSHConnectTimeoutS = max(door.DoorProbeS, 1)
+	}
 	return &one
 }
 
@@ -197,14 +232,14 @@ func unsent(err error) error {
 
 // callHosts is transport.py's _call_hosts: through the address pickHost gives, and when no answer came before the
 // request went out, through the next in order. Once the request went out, no answer is UNKNOWN and is never sent down
-// a second address. Any no-answer forgets the remembered address, so the next call probes again.
+// a second address. An answer remembers its address for every client on this key; a loss forgets only the address lost,
+// so the one another call has just moved to stays remembered.
 func callHosts[T any](b *Binding, one func(*Binding) (T, error)) (T, error) {
 	var zero T
 	var failed []lostHost
-	failedClosed := true
 	var drained *Unreachable // a stopping fabd at one address: the caller dials again through its stop
 	for {
-		host, err := pickHostClosed(b.Gateway, failed, failedClosed)
+		host, err := pickHost(b.Gateway, failed)
 		if err != nil {
 			var un *Unreachable
 			if drained != nil && errors.As(err, &un) {
@@ -217,16 +252,21 @@ func callHosts[T any](b *Binding, one func(*Binding) (T, error)) (T, error) {
 		reply, err := one(&at)
 		var un *Unreachable
 		if err == nil || !errors.As(err, &un) {
+			var refused *Refused
+			if (err == nil || errors.As(err, &refused)) && heldHost(b.Gateway) != host {
+				holdHost(b.Gateway, host)
+			}
 			return reply, err
 		}
-		forgetHost(b.Gateway)
+		if heldHost(b.Gateway) == host {
+			forgetHost(b.Gateway)
+		}
 		if !un.Unsent {
 			return zero, err
 		}
 		if un.Draining && (drained == nil || un.DrainWait > drained.DrainWait) {
 			drained = un
 		}
-		failedClosed = failedClosed && un.Closed
-		failed = append(failed, lostHost{host, un.Msg})
+		failed = append(failed, lostHost{host, un.Msg, un.Closed})
 	}
 }

@@ -5,9 +5,11 @@ const pn=()=>$("[data-live]"),rm=()=>$(".room[data-room]"),tx=()=>$("form.post t
 const kp=(k,v)=>{try{return v===undefined?localStorage[k]:(localStorage[k]=v);}catch{}};
 const lp=location.pathname,dec=decodeURIComponent;
 if(pn()&&!lp.startsWith("/chat/dm-"))kp("fleet.chat.room",dec(lp.slice(6)));
+else if($(".room>.notice.warn"))kp("fleet.chat.room","");
 else if(!pn()&&!location.search&&$(".raildrag")?.offsetWidth){
-  const l=all(".items a"),at=n=>n&&l.find(a=>dec(a.pathname)==="/chat/"+n),go=at(kp("fleet.chat.room"))||at(ds($(".items")).first);
-  if(go&&!$(".notice.warn"))location.replace(go.href);
+  // His last room may be on another tab, so it is opened by its name; a room that is gone is forgotten above.
+  const n=kp("fleet.chat.room")||ds($(".items")).first;
+  if(n&&!$(".notice.warn"))location.replace("/chat/"+encodeURIComponent(n));
 }
 $("#new")?.scrollIntoView();
 const low=r=>r.scrollHeight-r.scrollTop-r.clientHeight<40;
@@ -15,29 +17,33 @@ let end,top=0;
 const sized=new ResizeObserver(()=>{lt();if(end)bottom();});
 const lt=()=>{const r=$(R),b=$(".jump");if(b)b.hidden=end=low(r)||end&&r.scrollTop>=top;top=r?.scrollTop;};
 on("scroll",lt,cap);
-const dy=()=>{
-  const td=new Date().toDateString();
-  for(const t of all(R+" time")){
-    const d=new Date(t.dateTime);
-    if(d.toDateString()!==td)t.textContent=d.toLocaleDateString([],{month:"short",day:"numeric"})+", "+t.textContent;
-  }
-};
 on("click",async ev=>{
   const t=ev.target,row=cl(t,"article");
   if(t.matches(".jump"))bottom();
   else if(t.matches(".whole")){
     ev.preventDefault();
-    if("cut" in ds(t)){
-      const pg=await load("?full=1&last="+all(R+" article").length*2),r=pg&&all(R+" article",pg).find(a=>ds(a).id===ds(row).id);
-      if(!r||!ds(row).id)return location.assign(t.href);
-      $(".txt",row).textContent=$(".txt",r).textContent;delete ds(t).cut;
-    }
-    t.textContent=row.classList.toggle("open")?"Show less":"Show more";
-  }else if(cl(t,".quote")){
-    const to=ds(row).reply&&ro(ds(row).reply);
+    if("cut" in ds(t)&&!await full([row]))return location.assign(t.href);
+    flip(row,!row.matches(".open"));
+  }else if(cl(t,".quote,[data-to]")){
+    const id=ds(cl(t,"[data-to]"))?.to||ds(row)?.reply,to=id&&ro(id);
+    if(!row)ev.preventDefault();
     if(to){to.scrollIntoView({block:"center"});const c=to.classList;c.add("flash");setTimeout(()=>c.remove("flash"),1500);}
   }
 });
+const flip=(a,o)=>{a.classList.toggle("open",o);a.classList.toggle("shut",!o);$(".whole",a).textContent=o?"Show less":"Show more";};
+// The whole text of messages the page carries only the start of; false when one could not be had.
+const full=async rows=>{
+  const pg=await load("?full=1&last="+all(R+" article").length*2),by=new Map(pg?all(RA,pg).map(a=>[ds(a).id,a]):[]);
+  return rows.map(a=>{const r=by.get(ds(a).id);if(r){$(".txt",a).textContent=$(".txt",r).textContent;delete ds($(".whole",a)).cut;}return r;}).every(Boolean);
+};
+// A window with room for the third column shows long messages whole; one he shortened himself stays short.
+const wide=async()=>{
+  if(innerWidth<1500)return;
+  const w=all(R+" .long:not(.open,.shut)"),c=w.filter(a=>$("[data-cut]",a));
+  if(c.length)await full(c);
+  w.forEach(a=>$("[data-cut]",a)||flip(a,true));
+  if(end)bottom();
+};
 const of=()=>{
   if(window.Notification?.permission!=="default"||$(".notify"))return;
   const n=el("button","notify","Notify me when I am named");n.type="button";
@@ -71,18 +77,20 @@ async function draw(){
   r.replaceChildren(...$(R,pg).children,...fl);
   for(const a of all(A,r)){
     const o=old.get(ds(a).id);
+    if(o)for(const k of["tone","same"])if(k in ds(a))ds(o)[k]=ds(a)[k];else delete ds(o)[k];
     if(o&&$(".rx",o)?.innerHTML===$(".rx",a)?.innerHTML&&[".meta small",o.matches(".open")?"b":".txt"].every(s=>$(s,o)?.textContent===$(s,a)?.textContent))a.replaceWith(o);
   }
   if(after&&!$("#new"))ro(after)?.before(news);
   $("h2",now).replaceWith($("h2",next));
   $(".items").replaceChildren(...$(".items",pg).childNodes);
+  const side=$(".side",pg);if(side){$(".side")?.remove();$(".chat").append(side);}
   for(const k of["gen","unread"])if(ds(next)[k])ds(now)[k]=ds(next)[k];else delete ds(now)[k];
   D.title=pg.title;$("link[rel=icon]").href=$("link[rel=icon]",pg).href;
-  settle();dy();
+  settle();
   const same=mark&&ro(ds(mark).id);
   if(stay)bottom();
   else{end=false;if(same)r.scrollTop+=topOf(same)-y;}
-  lt();
+  lt();wide();
   D.dispatchEvent(new Event("fleet:chat-drawn"));
 }
 let line=Promise.resolve(),qd;
@@ -90,8 +98,9 @@ const pull=()=>qd||=line=line.then(()=>{qd=0;return draw();});
 let es;
 const ls=()=>{
   es?.close();
-  if(!pn()||D.hidden)return;
-  es=new EventSource(ds(pn()).live);
+  const u=ds(pn()||D.body).live;
+  if(!u||D.hidden)return;
+  es=win?win.follow(u):new EventSource(u);
   const ev=(k,f)=>es.addEventListener(k,f);
   ev("hello",e=>{if(e.data!==ds(pn())?.gen)pull();});
   ev("change",()=>{if(![...fl].some(a=>!a.done))pull();});
@@ -100,7 +109,7 @@ const ls=()=>{
 on("visibilitychange",ls);
 if(pn())refresh=pull;
 const voice=()=>{if(!voice.on&&$(".room[data-voice]")){voice.on=1;import("/console_voice.js").catch(()=>{voice.on=0})}};
-const rd=()=>{const r=$(R);lt();if(r)sized.observe(r);rl();of();dy();ls();wr();voice();};
+const rd=()=>{const r=$(R);lt();if(r)sized.observe(r);rl();of();ls();wr();voice();wide();};
 on("swapped",rd);
 let wrOn;
 function wr(){
@@ -143,6 +152,14 @@ on("click",ev=>{
   if(p){const r=cl(p,A);if(r&&rm())rx(r,ds(p).emoji);return;}
   if(!cl(ev.target,"button")&&cl(ev.target,".meta"))sb(cl(ev.target,RA));
 });
+// Reply on the agent's own answer: his words go to its lane, with the line they answer quoted above them. The card that
+// carries it is the exchange's newest turn, or the one answer alone when console.chat_exchanges is 0.
+on("click",ev=>{
+  const a=cl(ev.target,".exchanges .reply,.answer .reply")&&cl(ev.target,"article"),t=tx();
+  if(!a||!t)return;
+  t.value="> "+$(".txt",a).textContent.trim().split("\n")[0].slice(0,200)+"\n"+t.value;
+  t.focus();
+});
 bar.onclick=ev=>{
   const e=cl(ev.target,"button")?.textContent,row=cl(bar,"article");
   if(e==="Reply"){sr(row);tx().focus();}
@@ -164,6 +181,8 @@ function drawAc(t){
 }
 const pk=(t,i)=>{const k=tok(t);if(k)t.setRangeText(ac[i]+" ",k.start,k.end,"end");drawAc();};
 on("input",ev=>{if(ev.target===tx()){aci=0;drawAc(tx());}});
+// Words he quotes from a room's message (console_box.js) also reply to it.
+on("fleet:quote",ev=>{if(ev.detail&&rm()&&!ds(rm()).dm)sr(ev.detail);});
 on("keydown",ev=>{
   const t=tx(),k=ev.key,n=ac.length;
   if(ev.target!==t)return;

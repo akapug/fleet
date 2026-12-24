@@ -22,46 +22,6 @@ pub const ARGV_GUARD_PREFIX: &str = "[fleet argv-guard] BLOCKED: ";
 /// The agy spellings answered locally when not dynamically routed (`agy.py ANSWERED_HERE`).
 pub const ANSWERED_HERE: &[&str] = &["agy:PreInvocation"];
 
-/// Every static vendor event spelling and the canonical [`Event`] it maps to.
-/// `agy:PreInvocation` is intentionally absent: its adapter routes it dynamically per call.
-pub const VENDOR_EVENT_SPELLINGS: &[(&str, Event)] = &[
-    // agy:<Event>
-    ("agy:SessionStart", Event::SessionStart),
-    ("agy:PreToolUse", Event::PreToolUse),
-    ("agy:PostToolUse", Event::PostToolUse),
-    ("agy:Stop", Event::Stop),
-    // devin:<Event>
-    ("devin:SessionStart", Event::SessionStart),
-    ("devin:UserPromptSubmit", Event::UserPromptSubmit),
-    ("devin:PreToolUse", Event::PreToolUse),
-    ("devin:PostToolUse", Event::PostToolUse),
-    ("devin:Stop", Event::Stop),
-    ("devin:SubagentStop", Event::SubagentStop),
-    ("devin:PreCompact", Event::PreCompact),
-    ("devin:PostCompact", Event::PostCompact),
-    ("devin:SessionEnd", Event::SessionEnd),
-    // opencode:<Event>
-    ("opencode:PreToolUse", Event::PreToolUse),
-    ("opencode:SessionStart", Event::SessionStart),
-    // Cursor camelCase
-    ("preToolUse", Event::PreToolUse),
-    ("postToolUse", Event::PostToolUse),
-    ("beforeSubmitPrompt", Event::UserPromptSubmit),
-    ("stop", Event::Stop),
-    ("preCompact", Event::PreCompact),
-    ("sessionStart", Event::SessionStart),
-    ("sessionEnd", Event::SessionEnd),
-    ("subagentStop", Event::SubagentStop),
-];
-
-/// Map a static vendor event spelling to its canonical event name, or return `event` unchanged.
-pub fn hook_event_base(event: &str) -> &str {
-    VENDOR_EVENT_SPELLINGS
-        .iter()
-        .find(|(spelling, _)| *spelling == event)
-        .map_or(event, |(_, canonical)| canonical.as_str())
-}
-
 /// Extract the spoken event name from a hook request (`event` or `payload.hook_event_name`).
 pub fn extract_hook_event(request: &Object) -> Option<&str> {
     request
@@ -129,16 +89,6 @@ impl AdapterKind {
 
     pub fn is_answered_here(self, spoken: &str) -> bool {
         matches!(self, Self::Agy) && ANSWERED_HERE.contains(&spoken)
-    }
-
-    pub fn canonical_event(self, spoken: &str) -> Option<Event> {
-        match self {
-            Self::Cursor => cursor_canonical(spoken),
-            Self::Agy => agy_canonical(spoken),
-            Self::Devin => devin_canonical(spoken),
-            Self::Grok => spoken.parse().ok(),
-            Self::OpenCode => opencode_canonical(spoken),
-        }
     }
 
     pub fn importing_claude_hooks(harness: &str) -> Option<Self> {
@@ -222,15 +172,7 @@ pub fn should_deny_json(
 
 /// Render a canonical [`Judgment`] into harness stdout (`action`), `stderr`, and `exit`.
 pub fn render_judgment(event: Event, judgment: &Judgment, cfg: &AdapterConfig) -> RenderedAnswer {
-    let is_context_event = matches!(
-        event,
-        Event::PreToolUse
-            | Event::PostToolUse
-            | Event::PostToolUseFailure
-            | Event::SubagentStart
-            | Event::SessionStart
-            | Event::UserPromptSubmit
-    );
+    let is_context_event = event.renders_notes();
     let aside: String = if is_context_event {
         String::new()
     } else {
@@ -455,7 +397,7 @@ impl AdapterRuntime {
             return Some((conv, Some(AgyInvocationKey::Steps(start))));
         }
         let key = non_empty_str(payload, "transcriptPath")
-            .map(fleetd_tasks::lane_census::normalize_agy_transcript_path)
+            .map(resolve_agy_transcript_path)
             .and_then(|p| last_non_system_sdk_object(&p, self.cfg.agy_proof_bytes))
             .and_then(|r| r.get("step_index").and_then(Value::as_i64))
             .map(AgyInvocationKey::Record);
@@ -614,7 +556,7 @@ impl AdapterRuntime {
         }
         let conversation = non_empty_str(payload, "conversationId")?;
         let raw_path = non_empty_str(payload, "transcriptPath")?;
-        let path = fleetd_tasks::lane_census::normalize_agy_transcript_path(raw_path);
+        let path = resolve_agy_transcript_path(raw_path);
         let last = last_non_system_sdk_object(&path, self.cfg.agy_proof_bytes)?;
         let step = last.get("step_index").and_then(Value::as_i64)?;
         let content = last.get("content").and_then(Value::as_str).unwrap_or("");
@@ -1587,7 +1529,7 @@ fn agy_request(spoken: &str, payload: &Object) -> Result<(Event, Object), String
         let mapped = match tool.as_str() {
             "run_command" => "Bash".to_string(),
             "read_file" | "view_file" => "Read".to_string(),
-            "invoke_subagent" => "Agent".to_string(),
+            "invoke_subagent" | "manage_subagents" => "Agent".to_string(),
             "send_message" => "SendMessage".to_string(),
             _ => written.as_ref().map_or_else(|| tool.clone(), |(name, _)| (*name).to_string()),
         };
@@ -1664,12 +1606,69 @@ fn agy_request(spoken: &str, payload: &Object) -> Result<(Event, Object), String
     Ok((event, out))
 }
 
+/// Map `<root>/conversations/<id>.{db,pb}` to its sibling `<root>/brain/<id>/.system_generated/logs/transcript.jsonl`
+/// when that canonical transcript file exists on disk.
+fn resolve_agy_conversations_sibling(path: &str) -> Option<String> {
+    if path.is_empty() || path.ends_with('/') {
+        return None;
+    }
+    let is_abs = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let n = parts.len();
+    if n < 2 || parts[n - 2] != "conversations" {
+        return None;
+    }
+    let id = parts[n - 1]
+        .strip_suffix(".db")
+        .or_else(|| parts[n - 1].strip_suffix(".pb"))?;
+    if id.is_empty() || id == "." || id == ".." || id.contains(['\\', '\0']) {
+        return None;
+    }
+    parts.truncate(n - 2);
+    parts.extend(["brain", id, ".system_generated", "logs", "transcript.jsonl"]);
+    let joined = parts.join("/");
+    let candidate = if is_abs { format!("/{joined}") } else { joined };
+    let norm = fleetd_tasks::lane_census::agy_transcript_of(&candidate)?;
+    Path::new(&norm).is_file().then_some(norm)
+}
+
+fn resolve_agy_transcript_path(raw: &str) -> String {
+    if let Some(norm) = fleetd_tasks::lane_census::agy_transcript_of(raw) {
+        norm
+    } else if let Some(sibling) = resolve_agy_conversations_sibling(raw) {
+        sibling
+    } else {
+        raw.to_string()
+    }
+}
+
 fn normalize_agy_transcript_fields(out: &mut Object) {
     let raw = non_empty_str(out, "transcript_path")
         .or_else(|| non_empty_str(out, "transcriptPath"))
         .map(str::to_string);
-    if let Some(tp) = raw {
-        let normalized = fleetd_tasks::lane_census::normalize_agy_transcript_path(&tp).into_owned();
+    let resolved = match raw {
+        Some(tp) => Some(resolve_agy_transcript_path(&tp)),
+        None => non_empty_str(out, "artifactDirectoryPath")
+            .or_else(|| non_empty_str(out, "artifact_directory_path"))
+            .and_then(|dir| {
+                let candidate = format!("{}/.system_generated/logs/transcript.jsonl", dir.trim_end_matches('/'));
+                fleetd_tasks::lane_census::agy_transcript_of(&candidate)
+            }),
+    };
+    if let Some(normalized) = resolved {
         out.insert("transcript_path".to_string(), Value::String(normalized));
     }
 }
@@ -2218,8 +2217,8 @@ fn cp_trailing_bounds(raw: &[u8], base_offset: u64) -> (u64, Vec<u8>) {
 pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscriptCheckpoint> {
     let raw = non_empty_str(payload, "transcriptPath")
         .or_else(|| non_empty_str(payload, "transcript_path"))?;
-    let normalized = fleetd_tasks::lane_census::normalize_agy_transcript_path(raw);
-    let path = Path::new(normalized.as_ref());
+    let normalized = resolve_agy_transcript_path(raw);
+    let path = Path::new(&normalized);
 
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -2592,12 +2591,13 @@ mod hardening_tests {
             Some(("conv-1234".to_string(), Some(AgyInvocationKey::Record(5))))
         );
 
-        // 3. normalize_request (agy_request) normalizes <id>.jsonl -> transcript.jsonl and leaves others unchanged.
+        // 3. normalize_request (agy_request) names the written file for every .jsonl of the conversation's logs, however
+        // agy spells it, and leaves a path outside one unchanged.
         for (input, expected) in [
             (hook_s.as_str(), canonical_s.as_str()),
             (dotdot_s.as_str(), canonical_s.as_str()),
             (canonical_s.as_str(), canonical_s.as_str()),
-            (other_s.as_str(), other_s.as_str()),
+            (other_s.as_str(), canonical_s.as_str()),
             (trav_s.as_str(), trav_s.as_str()),
             (claude_s.as_str(), claude_s.as_str()),
         ] {
@@ -2612,20 +2612,93 @@ mod hardening_tests {
             );
         }
 
-        // 4. Non-matching <other>.jsonl and `..` traversal must NOT resolve to transcript.jsonl.
+        // 4. `..` traversal must NOT resolve to transcript.jsonl.
         let rt_fresh = AdapterRuntime::new(AdapterConfig::default());
-        for rejected in [other_s.as_str(), trav_s.as_str()] {
-            let p = make_payload(rejected);
-            assert!(
-                rt_fresh.route(AdapterKind::Agy, "agy:PreInvocation", &p).is_none(),
-                "rejected path must not route: {rejected}"
-            );
+        let p = make_payload(&trav_s);
+        assert!(rt_fresh.route(AdapterKind::Agy, "agy:PreInvocation", &p).is_none(), "rejected path must not route: {trav_s}");
+        assert_eq!(
+            rt_fresh.agy_invocation(&p),
+            Some(("conv-1234".to_string(), None)),
+            "rejected path must not read transcript.jsonl: {trav_s}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agy_adapter_normalizes_transcript_full_chunks_and_artifact_dir_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "agy-adapter-transcript-full-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let brain_conv = root.join("brain/conv-5678");
+        let logs = brain_conv.join(".system_generated/logs");
+        let chunks = logs.join("chunks/transcript");
+        let convs = root.join("conversations");
+        std::fs::create_dir_all(&chunks).unwrap();
+        std::fs::create_dir_all(&convs).unwrap();
+        let canonical = logs.join("transcript.jsonl");
+        let full = logs.join("transcript_full.jsonl");
+        let chunk = chunks.join("00000002.jsonl");
+        let db = convs.join("conv-5678.db");
+        std::fs::write(&canonical, "{\"step_index\":1}\n").unwrap();
+        std::fs::write(&full, "{\"step_index\":1}\n").unwrap();
+        std::fs::write(&chunk, "{\"step_index\":1}\n").unwrap();
+        std::fs::write(&db, b"sqlite").unwrap();
+        let canonical_s = canonical.to_string_lossy().into_owned();
+
+        let rt = AdapterRuntime::new(AdapterConfig::default());
+        for raw in [
+            full.to_string_lossy().into_owned(),
+            chunk.to_string_lossy().into_owned(),
+            db.to_string_lossy().into_owned(),
+        ] {
+            let payload = json!({
+                "conversationId": "conv-5678",
+                "transcriptPath": raw,
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": { "TypeName": "self", "Role": "Worker", "Prompt": "go" }
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let (ev, norm) = rt
+                .normalize_request(AdapterKind::Agy, "agy:PreToolUse", &payload)
+                .expect("agy:PreToolUse normalizes");
+            assert_eq!(ev, Event::PreToolUse);
             assert_eq!(
-                rt_fresh.agy_invocation(&p),
-                Some(("conv-1234".to_string(), None)),
-                "rejected path must not read transcript.jsonl: {rejected}"
+                norm.get("transcript_path").and_then(Value::as_str),
+                Some(canonical_s.as_str()),
+                "must normalize {raw} -> {canonical_s}"
             );
         }
+
+        // Artifact directory fallback when transcriptPath is absent.
+        let payload_art = json!({
+            "conversationId": "conv-5678",
+            "artifactDirectoryPath": brain_conv.to_string_lossy(),
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": { "TypeName": "self", "Role": "Worker", "Prompt": "go" }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let (_, norm_art) = rt
+            .normalize_request(AdapterKind::Agy, "agy:PreToolUse", &payload_art)
+            .expect("artifactDirectoryPath normalizes");
+        assert_eq!(
+            norm_art.get("transcript_path").and_then(Value::as_str),
+            Some(canonical_s.as_str()),
+            "artifactDirectoryPath fallback must resolve canonical transcript.jsonl"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

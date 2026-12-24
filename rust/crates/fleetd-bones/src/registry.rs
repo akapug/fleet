@@ -22,9 +22,10 @@ pub struct Registration {
     #[serde(default)] pub owner_ack: Option<OwnerAck>,
 }
 
-/// The owner's answer a drop carries: his words, typos kept, and when he said them (PT).
+/// The owner's answer a drop carries: when he said it (PT), and his words, typos kept, or in the public tree, which holds
+/// no words of his, the name of the record that does.
 #[derive(Clone, Debug, Deserialize)]
-pub struct OwnerAck { pub words: String, pub at: String }
+pub struct OwnerAck { pub at: String, #[serde(default)] pub words: Option<String>, #[serde(default)] pub record: Option<String> }
 
 impl Registration {
     /// The duty whose body this is; None for a row the map left unowned.
@@ -39,7 +40,10 @@ impl Registration {
     pub fn dropped(&self) -> Option<String> {
         if self.status.as_deref() != Some("drop") { return None; }
         let div = self.divergence.as_deref().unwrap_or("?");
-        let ack = self.owner_ack.as_ref().map_or_else(String::new, |a| format!(", owner {}: \"{}\"", a.at, a.words));
+        let ack = self.owner_ack.as_ref().map_or_else(String::new, |a| match &a.words {
+            Some(words) => format!(", owner {}: \"{words}\"", a.at),
+            None => format!(", owner {}", a.at),
+        });
         Some(format!("divergence {div}{ack}"))
     }
 
@@ -77,9 +81,9 @@ pub fn registrations() -> Result<Vec<Registration>, String> {
         if row.class != "timer" || row.status.as_deref() == Some("delete") { continue; }
         let reg: Registration = fleetd_infra::json::decode(line.as_bytes()).map_err(|e| format!("ledger line {}: {e}", n + 1))?;
         let named = |v: Option<&str>| v.is_some_and(|s| !s.trim().is_empty());
-        let acked = reg.owner_ack.as_ref().is_some_and(|a| named(Some(&a.words)) && named(Some(&a.at)));
+        let acked = reg.owner_ack.as_ref().is_some_and(|a| named(a.words.as_deref().or(a.record.as_deref())) && named(Some(&a.at)));
         if reg.status.as_deref() == Some("drop") && !(named(reg.divergence.as_deref()) && acked) {
-            return Err(format!("ledger line {}: a dropped job names its divergence and the owner's owner_ack {{words, at}}", n + 1));
+            return Err(format!("ledger line {}: a dropped job names its divergence and the owner's owner_ack {{words or record, at}}", n + 1));
         }
         out.push(reg);
     }
@@ -119,16 +123,16 @@ mod tests {
     fn every_scheduled_job_of_the_map_is_registered_once_with_its_owner() {
         let regs = registrations().unwrap();
         let rows = live_timer_rows();
-        assert!(rows >= 200, "the ledger holds the clock's scheduled jobs: {rows}");
+        assert!(rows >= 150, "the ledger holds the clock's scheduled jobs: {rows}");
         assert_eq!(regs.len(), rows, "one registration per timer row of ledger/duty5.jsonl not retired");
         assert!(!regs.iter().any(|r| r.id == "timer:kernel:tick:pressure-stall"), "a retired row is no job");
         let mut ids: Vec<&str> = regs.iter().map(|r| r.id.as_str()).collect();
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), rows, "one registration per job");
-        assert!(ids.contains(&"timer:kernel:tick:stalled-lanes"));
+        assert!(!ids.contains(&"timer:kernel:tick:stalled-lanes"), "a retired row is no job");
         assert!(ids.contains(&"timer:kernel:tick:desktop-wake"));
-        assert_eq!(regs.iter().filter(|r| r.is_unit_timer()).count(), 25);
+        assert_eq!(regs.iter().filter(|r| r.is_unit_timer()).count(), 22);
         let owned = regs.iter().filter(|r| r.duty().is_some()).count();
         assert_eq!(owned, rows, "each body names its duty");
         let others = regs
@@ -189,6 +193,23 @@ mod tests {
                 "{id} runs blocking subprocess/network probes and must declare \"clock\": \"look\" so it cannot stall bones-clock"
             );
         }
+    }
+
+    #[test]
+    fn retired_goal_clock_jobs_are_not_registered() {
+        let regs = registrations().unwrap();
+        for id in [
+            "timer:kernel:source:goal",
+            "timer:kernel:sub:goal-stall-notices",
+            "timer:kernel:sub:goal-ask-notice",
+            "timer:kernel:sub:goal-main",
+        ] {
+            assert!(
+                !regs.iter().any(|r| r.id == id),
+                "retired goal clock job {id} must not be registered in ledger/duty5.jsonl"
+            );
+        }
+        assert!(regs.iter().any(|r| r.id == "timer:kernel:sub:goal-ready-not-live"));
     }
 
     #[test]

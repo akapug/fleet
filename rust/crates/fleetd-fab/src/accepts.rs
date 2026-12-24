@@ -36,6 +36,7 @@ pub const SUBMIT: &[Read] = &[
     r("strict_reason", "engine.rs", r#"extra.get("strict_reason")"#), r("floor_hard", "engine.rs", r#"extra.get("floor_hard")"#),
     r("min_core_speed_milli", "engine.rs", r#"extra.get("min_core_speed_milli")"#),
     r("drain_canary", "server.rs", "req.extra.get(crate::node_drain::CANARY_KEY)"), r("booking", "engine.rs", "req.extra.get(BOOKING_KEY)"),
+    r("lane_head", "server.rs", "req.extra.get(crate::engine::overtaken::LANE_HEAD_KEY)"),
     r("isolated_home", "server.rs", r#"req.extra.get("isolated_home")"#), r("isolated_network", "server.rs", r#"params.get("isolated_network")"#),
     r("docker", "server.rs", r#"params.get("docker")"#), r("hub_ports", "server.rs", r#"params.get("hub_ports")"#),
     r("unsandboxed", "server.rs", r#"params.get("unsandboxed")"#), r("user_manager", "server.rs", r#"params.get("user_manager")"#),
@@ -62,8 +63,10 @@ pub const SUBMIT: &[Read] = &[
     r("placement.host", "server.rs", r#".get("host")"#), r("placement.strict", "server.rs", r#"placement.get("strict")"#),
     r("placement.quiet", "server.rs", r#"placement.get("quiet")"#), r("placement.executor", "server.rs", r#"placement.get("executor")"#),
     r("placement.min_core_speed", "server.rs", r#"placement.get("min_core_speed")"#), r("placement.min_core_speed_milli", "server.rs", r#"placement.get("min_core_speed_milli")"#),
-    r("placement.floor_hard", "server.rs", r#"placement.get("floor_hard")"#), r("placement.exclude_hosts", "server.rs", r#"placement.get("exclude_hosts")"#),
+    r("placement.floor_hard", "server.rs", r#"placement.get("floor_hard")"#), r("placement.exclude_hosts", "server.rs", r#"host_list(placement, "exclude_hosts")"#),
+    r("placement.avoid_hosts", "server.rs", "host_list(placement, crate::engine::AVOID_HOSTS_KEY)"),
     r("placement.requires", "requirements.rs", r#"p.get("requires")"#), r("placement.fallback", "server.rs", r#"placement.get("fallback")"#),
+    r("placement.work_kind", "server.rs", r#"placement.get("work_kind")"#),
 ];
 
 /// Fields taken unread because a job is whole without them; the first submit of each project that names one is told so
@@ -86,8 +89,10 @@ const NEVER_DID: &[(&str, &str)] = &[
 pub const CONFIG: &[Read] = &[
     r("ci.default_suite", "kind_identity.rs", r#"ci.get("default_suite")"#), r("ci.suites.*.kind", "kind_identity.rs", r#"own.get("kind")"#),
     r("ci.suites.*.argv", "kind_identity.rs", r#".get("argv")"#), r("ci.target_slot_max_gb", "compiler_use.rs", r#"ci.get("target_slot_max_gb")"#),
+    r("ci.compile_cache", "compiler_use.rs", r#"ci.get("compile_cache")"#), r("ci.rustc_ram_temps", "project_config.rs", r#"ci.get("rustc_ram_temps")"#),
     r("fab.docker_requires_ask", "node_runner.rs", r#"fab.get("docker_requires_ask")"#), r("fab.test.failure_debug", "node_runner.rs", r#"test.get("failure_debug")"#),
     r("fab.test.failure_debug_cap_s", "node_runner.rs", r#"test.get("failure_debug_cap_s")"#), r("fab.test.failure_debug_bin", "node_runner.rs", r#"test.get("failure_debug_bin")"#),
+    r("fab.p0_seats", "project_config.rs", r#"fab.get("p0_seats")"#),
 ];
 
 /// Sections a project config took and nothing reads, with what does the job instead. A doc that holds one keeps it.
@@ -145,7 +150,8 @@ fn unread_config<'a>(doc: &'a Map<String, Value>, at: &str, out: &mut Vec<(Strin
             }
         }
     });
-    for (k, v) in doc {
+    // A trial's end stands beside its key (project_config.rs), and is read with it.
+    for (k, v) in doc.iter().filter(|(k, _)| *k != fleetd_infra::settings_until::RECORDS) {
         let path = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
         if fits(&path, true) { continue; }
         match v.as_object() {

@@ -11,7 +11,7 @@ use chain::{report_words, Checker, Snapshot};
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use fleetd_infra::notary_chain::{resolve_seat_log, SeatLogError};
 use fleetd_infra::pyjson::{self, PyJson};
-use opinion::{digest, digest_lines, Embedder, Window};
+use opinion::{digest, digest_lines, masked_digest, Embedder, Window};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use witness::Witnesses;
 
 pub const USAGE: &str = "usage: fleet notary status SEAT [--log PATH] [--audit] [--json]
-       fleet notary digest SEAT [--log PATH] [--since ISO] [--until ISO] [--embedder URL] [--json]
-What a seat's agents asked to run, from its proxy or hook-recorded notary log: `status` is one line (entries recorded, the last head fabd's witness kept, and whether the log is unaltered since witnessed, self-signed only or ALTERED at entry N); `digest` sorts a period's calls for a person, the record and the sorter's opinion shown apart. SEAT's log is the `notary.log` in its proxy config, its hook-recorded `notary/notary.jsonl`, or --log. `status` checks the log against the witness's FIRST and LATEST kept heads: an endpoint check, which does not look at the heads kept between them. `status --audit` is the whole check: it reads every head the witness keeps and verifies the log from its first byte against each one, exits 3 when any page of them did not arrive, and runs outside the resident (fleet notary answers with the line to run), since it takes longer than a resident call may.";
+       fleet notary digest SEAT [--log PATH] [--since ISO] [--until ISO] [--embedder URL] [--json] [--unmasked]
+What a seat's agents asked to run, from its proxy or hook-recorded notary log: `status` is one line (entries recorded, the last head fabd's witness kept, and whether the log is unaltered since witnessed, self-signed only or ALTERED at entry N); `digest` sorts a period's calls for a person, the record and the sorter's opinion shown apart, with every password, token and key shown as [masked]; `--unmasked` prints them as the record holds them, and that use is itself recorded in `.state/notary-unmasked.jsonl` (when, whose log, who asked). SEAT's log is the `notary.log` in its proxy config, its hook-recorded `notary/notary.jsonl`, or --log. `status` checks the log against the witness's FIRST and LATEST kept heads: an endpoint check, which does not look at the heads kept between them. `status --audit` is the whole check: it reads every head the witness keeps and verifies the log from its first byte against each one, exits 3 when any page of them did not arrive, and runs outside the resident (fleet notary answers with the line to run), since it takes longer than a resident call may.";
 const DISCLAIMER: &str = "Notary receipt shows the record unaltered, its origin, and what that executor saw; not that the work is right.";
 const MIN_BUDGET: i64 = 1 << 20;
 
@@ -221,6 +221,40 @@ fn answer(lines: Vec<String>, rc: i32) -> CliAnswer {
     CliAnswer::out(rc, lines)
 }
 
+/// The word that asks for a digest's texts as the record holds them.
+const UNMASKED: &str = "--unmasked";
+
+/// A use of `--unmasked`, appended and synced before anything is read out: when, whose log, which period, and who asked.
+fn record_unmasked(home: &Home, seat: &str, asker: &str, log: &Path, since: Option<f64>, until: Option<f64>) -> Result<(), String> {
+    use fleetd_infra::ledger::{Bounds, Fault, Ledger};
+    let state = home.seats_dir.parent().filter(|p| p.is_dir()).ok_or("this fleet's folder is not there")?.join(".state");
+    fleetd_infra::fs::create_private_dirs(&state).map_err(|e| e.to_string())?;
+    let said = |fault: Fault| match fault {
+        Fault::Busy => "its writer lock is held".to_string(),
+        Fault::NotPrivate => "the ledger is a link, or another user's".into(),
+        Fault::Torn => "the ledger ends inside a row".into(),
+        Fault::TooBig(most) => format!("the row is over {most} bytes"),
+        Fault::Read(why) | Fault::Open(why) | Fault::Write(why) => why,
+    };
+    let bounds = Bounds { lock_wait: Duration::from_secs(2), ..Bounds::default() };
+    let mut ledger = Ledger::open(state.join("notary-unmasked.jsonl"), bounds).map_err(said)?;
+    let _held = ledger.lock().map_err(said)?;
+    ledger.read().map_err(said)?;
+    let row = serde_json::json!({
+        "at": fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()),
+        "seat": seat, "log": log.display().to_string(), "since": since, "until": until, "asker": asker,
+    });
+    ledger.append(row.as_object().expect("an object")).map_err(said)
+}
+
+/// How many of a seat's newest calls the Signing page's document carries: its feed shows this many lines in all.
+const NEWEST_CALLS: usize = 8;
+
+/// When the document was read; the page holds it for minutes and says so.
+fn now_epoch() -> Option<f64> {
+    fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64())
+}
+
 fn usage() -> CliAnswer {
     answer(USAGE.split('\n').map(str::to_owned).collect(), 2)
 }
@@ -275,7 +309,14 @@ fn error_type(e: &std::io::Error) -> String {
 
 impl Notary {
     pub fn answer(&self, home: &Home, args: &[String], resident: bool, embedder_url: Option<String>) -> CliAnswer {
+        self.answer_to(home, args, resident, embedder_url, "a caller that proved no seat")
+    }
+
+    /// `answer`, to `asker`, whom the record names when it asks for the texts unmasked.
+    pub fn answer_to(&self, home: &Home, args: &[String], resident: bool, embedder_url: Option<String>, asker: &str) -> CliAnswer {
         let mut args = args.to_vec();
+        let unmasked = args.iter().any(|a| a == UNMASKED);
+        args.retain(|a| a != UNMASKED);
         let as_json = args.iter().any(|a| a == "--json");
         args.retain(|a| a != "--json");
         let audit = args.iter().any(|a| a == "--audit");
@@ -288,6 +329,8 @@ impl Notary {
             return usage();
         };
         let embedder_url = take(&mut args, "--embedder").or(embedder_url);
+        // The Signing page's own ask: the newest calls beside the digest, every text masked. The verb's answer has neither.
+        let newest = take(&mut args, "--newest").and_then(|n| n.parse::<usize>().ok());
         if args.len() != 2 || !matches!(args[0].as_str(), "status" | "digest") {
             return usage();
         }
@@ -311,17 +354,25 @@ impl Notary {
             return answer(vec![format!(
                 "{seat}: the audit is not run inside the resident: it reads every head the witness keeps (123 MB for one seat on 11-22) and verifies the log from its first byte against each, longer than a resident call may take. Run it as its own process: NOTARY_WITNESS_CLIENT_ROOT={} {} notary status {seat} --log {log} --audit",
                 if limits.witness_root.is_empty() { "?" } else { &limits.witness_root },
-                std::env::current_exe().map_or("fleetd".into(), |p| p.display().to_string())
+                fleetd_seats::duty::fleetd_word()
             )], 2);
+        }
+        if unmasked {
+            if verb != "digest" {
+                return usage();
+            }
+            if let Err(why) = record_unmasked(home, seat, asker, &path, since, until) {
+                return answer(vec![format!("{seat}: not shown unmasked: its use could not be recorded ({why}); the digest without {UNMASKED} masks every secret")], 3);
+            }
         }
         if verb == "status" {
             return self.status(seat, &path, as_json, audit, &limits, Some(&*home.setting));
         }
-        self.digest(seat, &path, since, until, embedder_url, as_json, home, &limits)
+        self.digest(seat, &path, since, until, embedder_url, as_json, unmasked, newest, home, &limits)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn digest(&self, seat: &str, path: &Path, since: Option<f64>, until: Option<f64>, url: Option<String>, as_json: bool, home: &Home, limits: &Limits) -> CliAnswer {
+    fn digest(&self, seat: &str, path: &Path, since: Option<f64>, until: Option<f64>, url: Option<String>, as_json: bool, unmasked: bool, newest: Option<usize>, home: &Home, limits: &Limits) -> CliAnswer {
         let started = Instant::now();
         // A period with a start is held: the page's refills ask for one. One without reads whole and holds nothing, so a
         // person's whole-log digest never pins every entry of the log in this process.
@@ -351,12 +402,18 @@ impl Notary {
         }
         let mut embedder = url.map(|u| Embedder::new(&u, limits));
         let mut d = digest(&w.entries, since, until, embedder.as_mut(), limits.look);
+        if !unmasked {
+            d = masked_digest(d);
+        }
         let round = |x: f64| (x * 1000.0).round() / 1000.0;
         d.push(("cost_s".into(), PyJson::Float(round(started.elapsed().as_secs_f64()))));
         d.push(("embedder_calls".into(), PyJson::int(embedder.as_ref().map_or(0, |e| e.calls as i64))));
         d.push(("embedder_s".into(), PyJson::Float(embedder.as_ref().map_or(0.0, |e| round(e.seconds)))));
         if as_json {
-            let shown = PyJson::Object(d.into_iter().filter(|(k, _)| k != "calls_sorted").collect());
+            let shown = PyJson::Object(match newest {
+                Some(count) => opinion::page_digest(d, count),
+                None => d.into_iter().filter(|(k, _)| k != "calls_sorted").collect(),
+            });
             return answer(vec![pyjson::dumps_spaced(&shown)], 0);
         }
         answer(digest_lines(seat, &d), 0)
@@ -553,6 +610,20 @@ fn parse_genesis_identity(seat: &str, first: &[u8]) -> Result<GenesisIdentity, C
     })
 }
 
+/// An entry as the console may show it, and whether that differs from the record. The chain's own hash and public key are
+/// no secret, though a seat's token has the same look.
+fn entry_shown(entry: Value) -> (Value, bool) {
+    let mut shown = entry.clone();
+    fleetd_infra::mask::mask_value(&mut shown);
+    for own in ["prev", "pk"] {
+        if entry[own].as_str().is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
+            shown[own] = entry[own].clone();
+        }
+    }
+    let masked = shown != entry;
+    (shown, masked)
+}
+
 struct StatusCheck {
     words: String,
     at: Option<i64>,
@@ -611,7 +682,7 @@ impl NotaryDuty {
         let dir = match std::fs::read_dir(&seats_dir) {
             Ok(d) => d,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return serde_json::json!({"state": "ok", "proxied": 0, "rows": []});
+                return serde_json::json!({"state": "ok", "proxied": 0, "read_at": now_epoch(), "rows": []});
             }
             Err(e) => {
                 return serde_json::json!({"state": "UNKNOWN", "why": format!("seats folder unreadable: {e}")});
@@ -674,7 +745,7 @@ impl NotaryDuty {
                 digest_args.push("--since".into());
                 digest_args.push(since.clone());
             }
-            digest_args.push("--json".into());
+            digest_args.extend(["--json".into(), "--newest".into(), NEWEST_CALLS.to_string()]);
             let digest_ans = self.notary.answer(&home, &digest_args, true, None);
             let digest_val = digest_ans
                 .lines
@@ -694,6 +765,7 @@ impl NotaryDuty {
         serde_json::json!({
             "state": "ok",
             "proxied": proxied,
+            "read_at": now_epoch(),
             "rows": rows,
         })
     }
@@ -750,13 +822,17 @@ impl NotaryDuty {
             }
         };
         match target.find_entry(seq_i64, limits.read_chunk) {
-            Ok(Some(entry)) => serde_json::json!({
-                "kind": "entry",
-                "id": id,
-                "state": "ok",
-                "values": entry,
-                "command": format!("fleet notary digest {seat}"),
-            }),
+            Ok(Some(entry)) => {
+                let (values, masked) = entry_shown(serde_json::json!(entry));
+                serde_json::json!({
+                    "kind": "entry",
+                    "id": id,
+                    "state": "ok",
+                    "values": values,
+                    "masked": masked,
+                    "command": format!("fleet notary digest {seat}"),
+                })
+            }
             Ok(None) => serde_json::json!({
                 "kind": "entry",
                 "id": id,
@@ -799,8 +875,9 @@ fn genesis_meta(log_path: &Path, fallback_box: &str) -> (String, Value) {
     (box_name, begins)
 }
 
-fn never_writes(_request: &Map<String, Value>) -> bool {
-    false
+/// Only a digest asked for unmasked writes: its own use.
+fn writes_its_use(request: &Map<String, Value>) -> bool {
+    fleetd_infra::duty::words(request).is_some_and(|words| words.iter().any(|w| w == UNMASKED))
 }
 
 impl Duty for NotaryDuty {
@@ -828,11 +905,12 @@ impl Duty for NotaryDuty {
             return Ok(receipt::serve(args, cwd, &fab_home).to_value());
         }
         let home = self.home();
-        Ok(self.notary.answer(&home, args, true, None).to_value())
+        let asker = call.seat().map_or_else(|| "a caller that proved no seat".into(), |seat| format!("seat {seat}"));
+        Ok(self.notary.answer_to(&home, args, true, None, &asker).to_value())
     }
 
     fn writes(&self, op: &str) -> Option<Writes> {
-        (op == WORDS_OP).then_some(never_writes as Writes)
+        (op == WORDS_OP).then_some(writes_its_use as Writes)
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -860,16 +938,6 @@ pub fn cold_main(args: &[String]) -> i32 {
     }
     if matches!(args.first().map(String::as_str), Some("witness-seat" | "witness_seat")) {
         let (rc, stdout, stderr) = witness::witness_seat_cli(&args[1..]);
-        if !stdout.is_empty() {
-            print!("{stdout}");
-        }
-        if !stderr.is_empty() {
-            eprint!("{stderr}");
-        }
-        return rc;
-    }
-    if matches!(args.first().map(String::as_str), Some("write-land-receipt" | "write_land_receipt")) {
-        let (rc, stdout, stderr) = receipt::write_land_receipt_cli(&args[1..]);
         if !stdout.is_empty() {
             print!("{stdout}");
         }
@@ -908,7 +976,7 @@ pub fn cold_main(args: &[String]) -> i32 {
         seats_dir,
         checkpoint_dir: None,
     };
-    let out = Notary::default().answer(&home, &std::mem::take(&mut args), false, url);
+    let out = Notary::default().answer_to(&home, &std::mem::take(&mut args), false, url, &format!("user {} at a shell", fleetd_infra::fs::current_uid()));
     println!("{}", out.lines.join("\n"));
     out.rc
 }

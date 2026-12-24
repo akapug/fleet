@@ -61,8 +61,9 @@ const (
 	guardMark = "# native leak guard v2 (fleetd)"
 	// guardRailMark is the native rail guard's marker line (fleetd-gates commitguard hooks.rs RAIL_MARK).
 	guardRailMark = "# native rail guard v1 (fleetd)"
-	// guardLive is the tail every armed native_fleetd ends on: the estate's live link, never releases/<sha>.
-	guardLive      = "/live/bin/fleetd"
+	// guardBin is the tail every armed native_fleetd ends on, under guardReleases/<sha>: the release that wrote the hook.
+	guardBin       = "/bin/fleetd"
+	guardReleases  = "releases"
 	landDoorHeader = "# scripts/land-door-hook: the client half of fleet's land door."
 )
 
@@ -324,8 +325,8 @@ func sealedGuard(text, door, releases, mark string) (release, why string, unknow
 	if fleetd == "" || !filepath.IsAbs(fleetd) {
 		return fleetd, "the guard names no absolute native_fleetd", false
 	}
-	if !strings.HasSuffix(fleetd, guardLive) || strings.Contains(fleetd, "/releases/") {
-		return fleetd, "the guard's fleetd " + fleetd + " is not an estate's live " + guardLive + " (a pinned release goes away with its gc)", false
+	if release, ok := strings.CutSuffix(fleetd, guardBin); !ok || filepath.Base(filepath.Dir(release)) != guardReleases {
+		return fleetd, "the guard's fleetd " + fleetd + " is no release's own " + guardReleases + "/<sha>" + guardBin + ", so another release's programs can come under this hook; write it again: fab work install-guard --apply", false
 	}
 	real, err := filepath.EvalSymlinks(fleetd)
 	if errors.Is(err, fs.ErrNotExist) {

@@ -17,6 +17,16 @@ pub fn valid_registered_name(seat: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_' | b'.'))
 }
 
+/// The restart door's list of a seat's helpers, `<seat>.helpers.json`: it stands beside the record and is none.
+pub const HELPERS_FILE: &str = ".helpers.json";
+
+/// The seat a file of the records folder (`<state>/seats`) is the record of, by its file name; None for every other
+/// file there. Whoever lists that folder asks here, or a list beside a record reads as a second seat of that name
+/// with no home.
+pub fn record_of(file: &str) -> Option<&str> {
+    file.strip_suffix(".json").filter(|_| !file.ends_with(HELPERS_FILE))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{valid_name, valid_registered_name};

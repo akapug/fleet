@@ -10,7 +10,7 @@
 
 // The rest record is wake::rest, the one model of the file (main, rescue-1210 a d2-rest-readers).
 use fleetd_seats::lifecycle::{epoch_ts, rest_path};
-use fleetd_seats::wake::rest::{invalid, kind_words, over, RestRecord};
+use fleetd_seats::wake::rest::{invalid, kind_words_named, owner_names, over, RestRecord};
 use serde_json::{Map, Value};
 use std::path::Path;
 
@@ -162,11 +162,17 @@ fn scheduled(transcript: &Path, text: &str, now: f64) -> Option<Value> {
     (0.0..=FIRE_MAX_AGE_S).contains(&(now - at)).then_some(newest)
 }
 
+/// Whether this prompt is the session's own schedule firing, by the same positive proof the hold uses.
+pub(crate) fn fired_by_schedule(payload: &Map<String, Value>, now: f64) -> bool {
+    let field = |k: &str| payload.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    field("prompt").zip(field("transcript_path")).is_some_and(|(text, path)| scheduled(Path::new(path), text, now).is_some())
+}
+
 fn ts(epoch: Option<f64>) -> String { epoch.and_then(epoch_ts).unwrap_or_else(|| "None".into()) }
 
 fn cut(text: &str, n: usize) -> String { text.chars().take(n).collect() }
 
-fn rest_line(seat: &str, rec: &Result<Option<RestRecord>, String>) -> Option<String> {
+fn rest_line(global_dir: &Path, seat: &str, rec: &Result<Option<RestRecord>, String>) -> Option<String> {
     match rec {
         Ok(None) => None,
         Err(why) => Some(format!("fleet: this prompt is your own session schedule, and seat '{seat}' is held: its rest record does not \
@@ -176,7 +182,7 @@ fn rest_line(seat: &str, rec: &Result<Option<RestRecord>, String>) -> Option<Str
             let lifts = rec.until.map_or("no expiry recorded".to_owned(), |u| format!("until {}", ts(Some(u))));
             Some(format!("fleet: this prompt is your own session schedule, and seat '{seat}' is RESTING ({} since {}: \"{}\"; recorded by \
                           {}; {lifts}). It is refused before any model call; the schedule resumes by itself when the rest ends.",
-                         kind_words(rec), ts(Some(rec.at)), cut(&rec.because, 200), cut(&rec.by, 64)))
+                         kind_words_named(rec, &owner_names(global_dir)), ts(Some(rec.at)), cut(&rec.because, 200), cut(&rec.by, 64)))
         }
     }
 }
@@ -192,5 +198,5 @@ pub fn refusal(global_dir: &Path, seat: Option<&str>, payload: &Map<String, Valu
     let text = payload.get("prompt").and_then(Value::as_str)?;
     let transcript = payload.get("transcript_path").and_then(Value::as_str).filter(|p| !p.is_empty())?;
     scheduled(Path::new(transcript), text, now)?;
-    rest_line(seat, &held)
+    rest_line(global_dir, seat, &held)
 }

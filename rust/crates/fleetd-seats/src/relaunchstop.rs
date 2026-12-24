@@ -75,10 +75,12 @@ pub fn exit_dialog_answer(prompt: &crate::cliprompt::Prompt, answer: crate::clip
 }
 
 /// `--now`'s confirm: when `handle`'s screen shows the exit dialog, its option is chosen through [`PaneHost::answer`]
-/// (every other send is refused at a `seats.blocking_prompts` question). True once Enter went on it.
+/// (every other send is refused at a `seats.blocking_prompts` question). A pane shrunk too narrow to read after the
+/// exit was typed is fitted first ([`PaneHost::tail_readable`]). True once Enter went on it.
 fn confirm_exit_dialog(host: &dyn PaneHost, handle: &str, bounds: &Bounds, step_s: f64, clock: &mut BoxClock<'_>) -> bool {
+    let Ok(shown) = host.tail_readable(handle, bounds.tail_lines) else { return false };
+    let Some((prompt, true)) = exit_dialog(&shown.screen, &bounds.questions, &bounds.dialog).map(|(p, is)| (p.clone(), is)) else { return false };
     let read = || host.tail(handle, bounds.tail_lines).map_err(|e| e.to_string());
-    let Some((prompt, true)) = read().ok().and_then(|screen| exit_dialog(&screen, &bounds.questions, &bounds.dialog).map(|(p, is)| (p.clone(), is))) else { return false };
     let answer = exit_dialog_answer(&prompt, crate::cliprompt::Answer::Option(bounds.dialog.clone()));
     let send = |keys: &str| host.answer(handle, keys).map_err(|e| e.to_string());
     crate::cliprompt::answer(&answer, step_s, &read, &send, &mut |s| (clock.sleep)(s)).is_ok()
@@ -141,6 +143,12 @@ fn old_processes(seat: &str, record: &Map<String, Value>, census: &Census, proc_
     old
 }
 
+/// The processes a relaunch of `seat` would end, by the one census its stop acts on ([`custody_pane`]): what they still hold is
+/// asked of each before it ends them. None named is no proof that none runs.
+pub(crate) fn would_end(seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path) -> Vec<i32> {
+    old_processes(seat, record, census, proc_root).pids.into_keys().collect()
+}
+
 /// Whether `pid` is the one process a relaunch of `seat` would end: `--expect-pid`, asked by the callers that judged ONE process (crate::seatmem, crate::harnessver), so a seat that came back on another process since, or that runs two, is left alone.
 pub fn expect_held(seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path, pid: i32) -> Result<(), String> {
     if !census.complete() {
@@ -161,12 +169,15 @@ fn pid_list(pids: &BTreeMap<i32, Option<u64>>) -> String {
 
 /// Whether `pid` (seen born at `born`) has ended: no stat, a zombie, or another process under its pid. A stat that will not
 /// read for another reason is not proof it ended.
-pub(crate) fn ended(proc_root: &Path, pid: i32, born: Option<u64>) -> bool {
+pub(crate) fn ended(proc_root: &Path, pid: i32, born: Option<u64>) -> bool { matches!(runs(proc_root, pid, born), Ok(false)) }
+
+/// Whether `pid` still runs as the process seen born at `born`; Err when that cannot be told, which proves neither.
+pub(crate) fn runs(proc_root: &Path, pid: i32, born: Option<u64>) -> Result<bool, String> {
     match crate::wake::relaunch::stat_info(proc_root, pid) {
-        Err(std::io::ErrorKind::NotFound) => true,
-        Err(_) => false,
-        Ok((state, _)) if matches!(state.as_str(), "Z" | "X" | "x") => true,
-        Ok((_, now)) => born.is_some_and(|b| b != now),
+        Err(std::io::ErrorKind::NotFound) => Ok(false),
+        Err(why) => Err(format!("pid {pid} did not read ({why})")),
+        Ok((state, _)) if matches!(state.as_str(), "Z" | "X" | "x") => Ok(false),
+        Ok((_, now)) => born.map(|b| b == now).ok_or_else(|| format!("pid {pid} runs, but the start time it was queued with is not on record")),
     }
 }
 
@@ -250,21 +261,14 @@ const SIGKILL_REAP_S: f64 = 2.0;
 /// our own PID/PGID and any recycled PID whose start time no longer matches). Returns true if at least one signal
 /// was delivered.
 fn escalate_live(live: &BTreeMap<i32, Option<u64>>, sig: i32) -> bool {
-    let mut signaled = false;
-    for (&pid, &born) in live {
-        let Some(start) = born else { continue };
-        let Ok(pid_u32) = u32::try_from(pid) else { continue };
-        if matches!(
-            fleetd_infra::proc::signal_verified(pid_u32, start, sig),
-            Ok(
-                fleetd_infra::proc::VerifiedSignalOutcome::SignaledGroup
-                    | fleetd_infra::proc::VerifiedSignalOutcome::SignaledPid
-            )
-        ) {
-            signaled = true;
-        }
-    }
-    signaled
+    live.iter().fold(false, |signaled, (&pid, &born)| signals(pid, born, sig) || signaled)
+}
+
+/// Whether `sig` went to this one process; signal 0 asks whether one may, and sends none.
+fn signals(pid: i32, born: Option<u64>, sig: i32) -> bool {
+    use fleetd_infra::proc::VerifiedSignalOutcome::{SignaledGroup, SignaledPid};
+    let (Some(start), Ok(pid)) = (born, u32::try_from(pid)) else { return false };
+    matches!(fleetd_infra::proc::signal_verified(pid, start, sig), Ok(SignaledGroup | SignaledPid))
 }
 
 /// End `seat`'s live process `how` and wait for it: `Ok(typed)` (what went into its pane) once every one of its processes
@@ -284,6 +288,18 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
     let mut escalate = false;
     match how {
         Stop::Interrupt { exit_text } => {
+            // NO EXIT GOES WHERE ITS DIALOG CANNOT BE READ: fit a narrow pane before Escape/exit_text so `--now`
+            // never strands a seat deaf at an unreadable exit dialog with no relaunch queue record.
+            if !bounds.dialog.is_empty() {
+                if let Ok(read) = host.tail_readable(&handle, bounds.tail_lines) {
+                    if let Some(why) = read.narrow {
+                        return Err(format!("{verb}: {seat}: {why}, so {exit_text} would open an exit dialog nobody can read; nothing was typed, nothing was stopped and nothing was started. `fleet seat relaunch {seat} --no-drain` ends its pane's process instead"));
+                    }
+                    if let Some(said) = read.fitted {
+                        typed.push(said);
+                    }
+                }
+            }
             let why = format!("`fleet seat relaunch {seat} --now`");
             let box_deadline = (clock.now)() + bounds.draft_wait_s.max(0.0);
             let held = crate::host::wait_empty(host, &handle, box_deadline - (clock.now)(), &why, DRAFT_WAIT, bounds.presence_settle_s, clock).map_err(|e| refused_key(e, &typed))?;
@@ -365,6 +381,15 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
         }
         if can_escalate && sent_term && !sent_kill && now >= kill_at {
             sent_kill = true;
+            // Its helpers' and its own running commands go first, as its clean exit ends them (SIGKILL): left, they run on
+            // with nobody to read them. A fab job one of them follows is a job on its node and is not cancelled by it.
+            // A process a stop may not signal (our own, our group's leader) runs on, so its commands do too.
+            let shells: BTreeMap<i32, Option<u64>> = live.iter()
+                .filter(|&(&pid, &born)| signals(pid, born, 0))
+                .flat_map(|(pid, _)| crate::working::tool_trees(proc_root, i64::from(*pid))).map(|(pid, born)| (pid, Some(born))).collect();
+            if escalate_live(&shells, fleetd_infra::proc::SIGKILL) {
+                typed.push(format!("SIGKILL to {} process(es) of its running commands", shells.len()));
+            }
             if escalate_live(&live, fleetd_infra::proc::SIGKILL) {
                 typed.push("SIGKILL".to_owned());
                 kill_deadline = Some((now + SIGKILL_REAP_S).min(deadline));
@@ -592,21 +617,39 @@ mod stop_escalation_tests {
     struct GroupGuard {
         child: Option<Child>,
         pgid: i32,
+        /// What its processes said on stderr: a file, so that reading it waits for none of them.
+        stderr: std::fs::File,
     }
 
     impl GroupGuard {
         fn spawn(script: &str) -> (Self, BufReader<std::process::ChildStdout>) {
+            static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let said = std::env::temp_dir().join(format!("relaunchstop-{}-{}.err", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+            // fail-open-allow: a stderr file that does not open fails the test here
+            let stderr = std::fs::OpenOptions::new().read(true).append(true).create_new(true).open(&said).expect("the child's stderr file");
+            std::fs::remove_file(&said).expect("its name goes, the file stays open");
             let mut child = Command::new("/bin/sh")
                 .args(["-c", script])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(stderr.try_clone().expect("the child's stderr"))
                 .process_group(0)
                 .spawn()
                 .expect("spawn test process group");
             let pgid = child.id() as i32;
             let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-            (Self { child: Some(child), pgid }, stdout)
+            (Self { child: Some(child), pgid, stderr }, stdout)
+        }
+
+        /// The first line its script prints; when it ends with none, how it ended and what it said.
+        fn handshake(&mut self, out: &mut BufReader<std::process::ChildStdout>) -> String {
+            use std::io::{Read, Seek};
+            let mut line = String::new();
+            if out.read_line(&mut line).expect("read child handshake") > 0 { return line.trim().to_owned(); }
+            let status = self.wait();
+            let mut said = String::new();
+            let read = self.stderr.rewind().and_then(|()| self.stderr.read_to_string(&mut said));
+            panic!("child exited before handshake: {status}; stderr {said:?} ({read:?})");
         }
 
         fn pid(&self) -> i32 {
@@ -718,13 +761,6 @@ mod stop_escalation_tests {
         }
     }
 
-    fn read_line(reader: &mut BufReader<std::process::ChildStdout>) -> String {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).expect("read child handshake");
-        assert!(n > 0, "child exited before handshake");
-        line.trim().to_owned()
-    }
-
     /// Runs `stop_first` with a deterministic virtual clock plus one kernel `wait_gone` check per escalation stage
     /// (zero `std::thread::sleep`), so real signal delivery is observed deterministically without wall-clock races.
     fn run_stop_with_clock(
@@ -760,7 +796,7 @@ mod stop_escalation_tests {
         let (mut group, mut out) = GroupGuard::spawn(
             "trap '' HUP; sleep 300 >/dev/null 2>&1 & echo \"$!\"; wait",
         );
-        let child_pid: u32 = read_line(&mut out).parse().expect("grandchild pid");
+        let child_pid: u32 = group.handshake(&mut out).parse().expect("grandchild pid");
         let leader_pid = group.pid();
         let (_, leader_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), leader_pid)
             .expect("live leader stat_info");
@@ -789,11 +825,33 @@ mod stop_escalation_tests {
     }
 
     #[test]
+    fn a_killed_seat_leaves_no_command_shell_behind() {
+        let (mut group, mut out) = GroupGuard::spawn(
+            "trap '' HUP TERM; setsid sh -c 'trap \"\" HUP; echo $$; : /shell-snapshots/snapshot-x; sleep 300; :' & wait",
+        );
+        let shell: u32 = group.handshake(&mut out).parse().expect("the shell's pid");
+        let leader_pid = group.pid();
+        let (_, leader_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), leader_pid).expect("live leader");
+        let typed = run_stop_with_clock(
+            &FakeCloseHost::new(leader_pid),
+            &census_for(leader_pid, leader_start),
+            &Stop::End,
+            Some(leader_pid as u32),
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+        )
+        .expect("the seat ends");
+        assert!(typed.iter().any(|s| s.contains("of its running commands")), "{typed:?}");
+        group.wait();
+        assert!(fleetd_infra::wait::wait_gone(shell, Some(Duration::from_secs(5))).expect("wait_gone"), "its command runs on: {shell}");
+    }
+
+    #[test]
     fn stop_end_escalates_to_sigkill_when_process_ignores_sigterm() {
         let (mut group, mut out) = GroupGuard::spawn(
             "trap '' HUP TERM; (trap '' HUP TERM; exec sleep 300) >/dev/null 2>&1 & echo \"$!\"; wait",
         );
-        let child_pid: u32 = read_line(&mut out).parse().expect("grandchild pid");
+        let child_pid: u32 = group.handshake(&mut out).parse().expect("grandchild pid");
         let leader_pid = group.pid();
         let (_, leader_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), leader_pid)
             .expect("live leader stat_info");
@@ -822,10 +880,10 @@ mod stop_escalation_tests {
 
     #[test]
     fn stop_end_signals_only_target_pid_when_not_group_leader() {
-        let (_group, mut out) = GroupGuard::spawn(
+        let (mut group, mut out) = GroupGuard::spawn(
             "sleep 300 >/dev/null 2>&1 & t=$!; sleep 300 >/dev/null 2>&1 & b=$!; echo \"$t $b\"; wait",
         );
-        let line = read_line(&mut out);
+        let line = group.handshake(&mut out);
         let mut parts = line.split_whitespace();
         let target_pid: i32 = parts.next().expect("target pid").parse().expect("parse target");
         let bystander_pid: i32 = parts.next().expect("bystander pid").parse().expect("parse bystander");
@@ -860,8 +918,8 @@ mod stop_escalation_tests {
     #[test]
     fn stop_end_spares_recycled_pid_and_refuses_self_pid_and_pgid() {
         // 1. Recycled PID: mismatched start time must leave the unrelated live process untouched.
-        let (bystander, mut out) = GroupGuard::spawn("echo ready; exec sleep 300");
-        assert_eq!(read_line(&mut out), "ready");
+        let (mut bystander, mut out) = GroupGuard::spawn("echo ready; exec sleep 300");
+        assert_eq!(bystander.handshake(&mut out), "ready");
         let bystander_pid = bystander.pid();
         let (_, real_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), bystander_pid)
             .expect("bystander stat_info");
@@ -873,7 +931,12 @@ mod stop_escalation_tests {
             "recycled pid {bystander_pid} with mismatched starttime must never be signaled"
         );
 
-        // 2. Own PID: stop_first must refuse to signal itself and return still-running.
+        // 2. Own PID: stop_first must refuse to signal itself and return still-running, and a command this process runs
+        // lives on with it.
+        let (mut command, mut out) = GroupGuard::spawn(": /shell-snapshots/snapshot-x; echo ready; sleep 300; :");
+        assert_eq!(command.handshake(&mut out), "ready");
+        let command_pid = command.pid();
+        let (_, command_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), command_pid).expect("command stat_info");
         let own_pid = std::process::id() as i32;
         let (_, own_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), own_pid)
             .expect("own stat_info");
@@ -882,6 +945,8 @@ mod stop_escalation_tests {
         let err = run_stop_with_clock(&self_host, &self_census, &Stop::End, None, Duration::ZERO, Duration::ZERO)
             .expect_err("self pid must never be signaled");
         assert!(err.contains("still running") && !err.contains("SIGTERM") && !err.contains("SIGKILL"), "{err}");
+
+        assert!(!ended(Path::new("/proc"), command_pid, Some(command_start)), "a command of a process no stop may signal was ended");
 
         // 3. Own PGID (when distinct from own PID, e.g. test runner process group leader): must never be signaled.
         // fail-open-allow: test reads own /proc/self/stat to obtain test runner pgid
@@ -905,7 +970,7 @@ mod stop_escalation_tests {
     fn stop_close_escalates_after_pane_closed_but_not_when_tab_kept() {
         // 1. Host closed the pane (tmux `relaunch --no-drain`): surviving process escalates via SIGTERM.
         let (mut group, mut out) = GroupGuard::spawn("trap '' HUP; echo ready; exec sleep 300");
-        assert_eq!(read_line(&mut out), "ready");
+        assert_eq!(group.handshake(&mut out), "ready");
         let leader_pid = group.pid();
         let (_, leader_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), leader_pid)
             .expect("leader stat_info");
@@ -925,8 +990,8 @@ mod stop_escalation_tests {
         assert_eq!(status.signal(), Some(fleetd_infra::proc::SIGTERM), "{status:?}");
 
         // 2. Host kept the tab (`Stopped::NotYet`, Orca same-pane): Stop::Close must NOT signal the process.
-        let (kept, mut out2) = GroupGuard::spawn("echo ready; exec sleep 300");
-        assert_eq!(read_line(&mut out2), "ready");
+        let (mut kept, mut out2) = GroupGuard::spawn("echo ready; exec sleep 300");
+        assert_eq!(kept.handshake(&mut out2), "ready");
         let kept_pid = kept.pid();
         let (_, kept_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), kept_pid)
             .expect("kept stat_info");

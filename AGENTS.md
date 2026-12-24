@@ -25,7 +25,7 @@ Fleet has two programs and a command line:
 3. Run the test and the build. For a change in `rust/crates`, from the repository root:
 
 ```sh
-( cd rust && cargo build --locked -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+( cd rust && cargo build --locked --features fleetd-infra/text-compiled-in -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
 ( cd rust && cargo test --locked -p fleetd-infra --lib )
 ```
 

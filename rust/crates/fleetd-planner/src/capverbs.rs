@@ -432,7 +432,7 @@ a seat's own word and a scoped grant ({SCOPED_CAP}) each cover one word in {BY_F
         if new == standing {
             Ok(false)
         } else {
-            settings::write_words(call.state_root, key, &standing, &new, caller.who(), reason, call.now)
+            settings::write_words(call.state_root, key, &standing, &new, caller.who(), reason)
                 .map(|()| true)
         }
     };

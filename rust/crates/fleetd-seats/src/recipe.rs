@@ -1,6 +1,5 @@
 
 use crate::census::SHELL_COMMS;
-use crate::pytext::epoch_ts;
 use crate::pytext::py_repr;
 use crate::Error;
 
@@ -23,8 +22,6 @@ pub enum Lookup {
 }
 
 impl Lookup {
-    /// Is this a known absence (the benign default)?
-    pub fn is_absent(&self) -> bool { matches!(self, Lookup::Absent) }
 
     /// Is this an unreadable read (UNKNOWN)?
     pub fn is_unreadable(&self) -> bool { matches!(self, Lookup::Unreadable(_)) }
@@ -138,11 +135,6 @@ pub struct McpSource {
     pub none: Option<&'static str>,
 }
 
-pub const COUNTS: &[&str] = &["requests", "all-input", "uncached-input", "output", "usd", "opaque"];
-pub const METER_KINDS: &[&str] = &["minute", "session", "weekly", "monthly", "other"];
-pub const HOOK_HOMES: &[&str] = &["claude-settings", "gemini-hooks", "devin-config", "cursor-hooks"];
-pub const PUSHES: &[&str] = &["agent", "person-request"];
-
 #[derive(Debug, Clone)]
 pub struct Family {
     /// The word a record names (its `cli` for a vendor CLI).
@@ -156,7 +148,7 @@ pub struct Family {
     pub comms: &'static [&'static str],
     /// The turn source.
     pub turn: &'static str,
-    /// Where its hook config is written ([`HOOK_HOMES`]); None: a hookless CLI.
+    /// Where its hook config is written (claude-settings, gemini-hooks, devin-config or cursor-hooks); None: a hookless CLI.
     pub hooks: Option<&'static str>,
     /// Whether it speaks ACP.
     pub acp: bool,
@@ -194,6 +186,9 @@ pub struct Family {
     pub context: Option<&'static str>,
     /// The argv tail that has the CLI run a first prompt and stay interactive, `{prompt}` filled as one word.
     pub first_turn_argv: Option<&'static str>,
+    /// The argv tail that takes `first_turn_argv`'s place for a headless helper: the CLI runs that one prompt with no
+    /// terminal and exits. None: unmeasured, and its helper is started as its seat is.
+    pub print_argv: Option<&'static str>,
     /// Regex on the title of the limit DIALOG drawn over the composer (`harnesses.py` `wall_dialog`).
     pub wall_dialog: Option<&'static str>,
     /// Regex on the pane line printed when a turn finishes (`harnesses.py` `turn_end`).
@@ -264,7 +259,7 @@ const FAMILY_BASE: Family = Family {
     meters: &[], fold: None, port: None, compaction: "native", push: "agent", labels: &[],
     wakes_itself: None, mid_turn_input: false, models: &[], launcher: None,
     home_env: "XDG_CONFIG_HOME", own_session: None, exit_text: None, lost_regex: None,
-    mcp: None, context: None, first_turn_argv: None, wall_dialog: None, turn_end: None, no_turn: None,
+    mcp: None, context: None, first_turn_argv: None, print_argv: None, wall_dialog: None, turn_end: None, no_turn: None,
 };
 const FOLD_PORT_BASE: FoldPort = FoldPort {
     cv: None, window: None, resume: None, session_path: None, resume_argv: None, resume_types_first_turn: false,
@@ -347,13 +342,13 @@ pub static FAMILIES: &[Family] = &[
     Family {
         name: "agy", cli: Some("agy"), hooks: Some("gemini-hooks"), acp: true, meters: AGY_METERS,
         port: Some(AGY_PORT), wakes_itself: Some(true), mcp: Some(AGY_MCP), context: Some("agy"),
-        first_turn_argv: Some("--prompt-interactive {prompt}"), ..FAMILY_BASE
+        first_turn_argv: Some("--prompt-interactive {prompt}"), print_argv: Some("-p {prompt}"), ..FAMILY_BASE
     },
     Family {
         name: "devin", cli: Some("devin"), hooks: Some("devin-config"), acp: true, meters: DEVIN_METERS,
         port: Some(DEVIN_PORT), wakes_itself: Some(false), mid_turn_input: true, exit_text: Some("/exit"),
         lost_regex: Some(r"Agent connection lost|Devin crashed\. Send a message to attempt recovery"),
-        mcp: Some(DEVIN_MCP), context: Some("devin"), first_turn_argv: Some("-- {prompt}"), ..FAMILY_BASE
+        mcp: Some(DEVIN_MCP), context: Some("devin"), first_turn_argv: Some("-- {prompt}"), print_argv: Some("-p -- {prompt}"), ..FAMILY_BASE
     },
     Family {
         name: "opencode", cli: Some("opencode"), comms: &["opencode", "opencode2"], port: Some(OPENCODE_PORT), wakes_itself: Some(false),
@@ -896,15 +891,7 @@ pub fn split_words(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-pub fn quote(text: &str) -> String {
-    if text.is_empty() { return "''".to_owned(); }
-    let safe = !text.is_empty()
-        && text.chars().all(|c| {
-            c.is_ascii_alphanumeric() || c == '_' || "@%+=:,./-".contains(c)
-        });
-    if safe { return text.to_owned(); }
-    format!("'{}'", text.replace('\'', "'\"'\"'"))
-}
+pub use fleetd_infra::{glob::fnmatch_case, shell::quote};
 
 pub fn join(words: &[String]) -> String { words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ") }
 
@@ -941,9 +928,20 @@ pub struct Start {
     /// The first turn typed into the new pane once its process reads between turns, for a family whose argv carries none
     /// (a pi seat, a generic vendor CLI: `Family::first_turn_argv` None); never also on argv.
     pub typed_turn: Option<String>,
+    /// The part of that turn that lists the seat's cut helpers (crate::helperdoor), as read when the start was built.
+    pub helpers: Option<String>,
     /// The selector in the actual command after any one-off override.
     pub antigravity_model: Option<String>,
+    /// A headless Claude helper that takes its order as its second prompt ([`Start::order_second`]).
+    pub order_second: bool,
 }
+
+/// Under a window of this many tokens Claude Code makes no compaction summary ahead of time.
+pub const SUMMARY_AHEAD_WINDOW: i64 = 200_000;
+/// What Claude Code says when `--max-turns` ended a run; the session is kept and can be resumed.
+const TURNS_SPENT: &str = "Reached max turns";
+/// The prompt before a headless helper's order.
+pub const BEFORE_ORDER: &str = "Your order comes with the next message. Answer this one with the single word: ready. Run nothing.";
 
 /// POSIX portable environment variable name (`[A-Za-z_][A-Za-z0-9_]*`), shared by shell launch
 /// lines, in-place exec specs, and adopted record env/unset filters.
@@ -954,6 +952,39 @@ pub fn valid_env_name(name: &str) -> bool {
 }
 
 impl Start {
+    /// The first turn with `now` for its list of cut helpers, in the place of the one it was built with (after its own words
+    /// when it was built with none). A start is built before the process it follows is stopped, and that process starts and
+    /// ends helpers until then.
+    pub(crate) fn set_helpers(&mut self, now: Option<String>) {
+        let turn = self.first_turn.as_ref().or(self.typed_turn.as_ref());
+        let next = match (turn, &self.helpers, &now) {
+            (Some(turn), Some(was), Some(now)) => turn.replacen(was, now, 1),
+            (Some(turn), Some(was), None) => turn.replacen(&format!("\n\n{was}"), "", 1),
+            (Some(turn), None, Some(now)) => format!("{turn}\n\n{now}"),
+            _ => return,
+        };
+        self.helpers = now;
+        self.set_turn(next);
+    }
+
+    /// Adds a paragraph to the first turn this start carries, wherever it rides; a start with none is left as it is.
+    pub(crate) fn add_to_turn(&mut self, text: &str) {
+        let Some(turn) = self.first_turn.as_ref().or(self.typed_turn.as_ref()) else { return };
+        let next = format!("{turn}\n\n{text}");
+        self.set_turn(next);
+    }
+
+    /// The one place a built start's turn is replaced: typed later, one word of the argv, or quoted inside the shell line of
+    /// a start that goes through one.
+    fn set_turn(&mut self, new: String) {
+        let Some(old) = self.first_turn.clone() else { self.typed_turn = Some(new); return };
+        for word in self.argv.iter_mut().rev() {
+            if *word == old { word.clone_from(&new); } else if let Some(at) = word.rfind(&quote(&old)) { word.replace_range(at..at + quote(&old).len(), &quote(&new)); } else { continue }
+            self.first_turn = Some(new);
+            return;
+        }
+    }
+
     /// Resolve the pane's argv[0] before it is created, and carry the result on the line. Orca and tmux can inherit a
     /// different shell PATH than the service that checked the binary. Pin just this word so the pane runs the program
     /// checked here, without changing PATH for that program's children.
@@ -1015,6 +1046,18 @@ impl Start {
             pairs.push_str(&format!(" PATH={}:\"$PATH\"", quote(prefix)));
         }
         format!("exec env {} {} {}", unset, pairs, join(&self.argv))
+    }
+
+    /// The line of a headless helper whose order, argv's last word, is the second prompt of its session. Claude Code
+    /// makes a compaction's summary ahead of time only in a session of two prompts, each a turn of its own; a session
+    /// of one waits for the whole summary, 54 to 378 s on Qwen. When the first prompt fails, the order starts alone, as
+    /// it did before. A Stop hook that holds the first answer is no failure: it spends the one turn, Claude Code exits
+    /// 1 with [`TURNS_SPENT`], and the session stands.
+    pub fn order_second(&self, session: &str) -> String {
+        let mut words = self.clone();
+        let Some(order) = words.argv.pop() else { return self.line() };
+        let (session, order) = (quote(session), quote(&order));
+        format!("order() {{ {} \"$@\"; }}; got=$(order --session-id {session} --max-turns 1 {} 2>&1); ready=$?; printf '%s\\n' \"$got\"; case \"$ready:$got\" in 0:*|*'{TURNS_SPENT}'*) order --resume {session} {order};; esac; order {order}", words.line(), quote(BEFORE_ORDER))
     }
 
     pub fn exec_env(&self, inherited_path: Option<&str>) -> std::collections::BTreeMap<String, String> {
@@ -1782,6 +1825,7 @@ pub const SEAT_ENV_REFUSED: &[&str] = &[
     "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID", "ANTHROPIC_API_KEY",
     "FLEET_FOLLOW_ACCOUNT", "FLEET_WORK_INTEGRATOR", "FAB_WORK_INTEGRATOR", "MELD_WORK_INTEGRATOR",
     "FLEET_SEAT_ROLE", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "MCP_TOOL_TIMEOUT",
+    crate::harnesskeys::ACCOUNT_DIALOG_OFF,
 ];
 
 pub const FAMILY_ENV: &str = "FLEET_MODEL_FAMILY";
@@ -1827,6 +1871,17 @@ pub fn family_env(words: &[String], family: Option<&str>, seat: Option<&str>) ->
     out
 }
 
+/// Does any `seat.env` word scoped to `family` or `@seat` name `target` (including keys in [`SEAT_ENV_REFUSED`])?
+pub fn seat_env_names_key(words: &[String], family: Option<&str>, seat: Option<&str>, target: &str) -> bool {
+    let (family, seat) = (family.filter(|s| !s.is_empty()), seat.filter(|s| !s.is_empty()));
+    if family.is_none() && seat.is_none() { return false; }
+    words.iter().any(|word| {
+        let Some((scope, rest)) = word.split_once(':') else { return false };
+        let Some((name, _)) = rest.split_once('=') else { return false };
+        name == target && (family == Some(scope) || seat.is_some_and(|s| scope.strip_prefix('@') == Some(s)))
+    })
+}
+
 pub fn extra_model_rows(words: &[String], named: &[String], taken: &[String]) -> Vec<(String, String)> {
     let (mut seen, mut rows) = (taken.iter().cloned().collect::<std::collections::BTreeSet<_>>(), Vec::new());
     for word in words {
@@ -1856,10 +1911,14 @@ pub fn seat_window_override(words: &[String], seat: &str, cap: i64) -> Option<i6
         .next_back()
 }
 
-/// Replace `seat`'s words in `compaction.seat_windows` (`window.py` `set_window_word`).
+/// Replace `seat`'s words in `compaction.seat_windows` (`window.py` `set_window_word`). When its one word already stands, the
+/// list keeps its order.
 pub fn set_window_word(words: &[String], seat: &str, tokens: Option<i64>) -> Vec<String> {
-    let mut kept: Vec<String> = words.iter().filter(|w| w.split_once('=').map(|(who, _)| who != seat).unwrap_or(true)).cloned().collect();
-    if let Some(n) = tokens { kept.push(format!("{seat}={n}")); }
+    let (its, mut kept): (Vec<String>, Vec<String>) =
+        words.iter().cloned().partition(|w| w.split_once('=').is_some_and(|(who, _)| who == seat));
+    let word = tokens.map(|n| format!("{seat}={n}"));
+    if its.iter().eq(&word) { return words.to_vec(); }
+    kept.extend(word);
     kept
 }
 
@@ -1885,57 +1944,6 @@ fn bare(model: &str, suffix: &str) -> String {
     if !suffix.is_empty() && model.ends_with(suffix) {
         model[..model.len() - suffix.len()].to_owned()
     } else { model.to_owned() }
-}
-
-pub fn fnmatch_case(name: &str, pattern: &str) -> bool {
-    fn go(name: &[char], pat: &[char]) -> bool {
-        if pat.is_empty() { return name.is_empty(); }
-        match pat[0] {
-            '*' => {
-                // `*` matches any run (including empty).
-                if go(name, &pat[1..]) { return true; }
-                !name.is_empty() && go(&name[1..], pat)
-            }
-            '?' => !name.is_empty() && go(&name[1..], &pat[1..]),
-            '[' => {
-                if name.is_empty() { return false; }
-                let (matched, consumed) = match_class(name[0], &pat[1..]);
-                match consumed {
-                    Some(rest) => matched && go(&name[1..], rest),
-                    None => name[0] == '[' && go(&name[1..], &pat[1..]),
-                }
-            }
-            other => !name.is_empty() && name[0] == other && go(&name[1..], &pat[1..]),
-        }
-    }
-    let name: Vec<char> = name.chars().collect();
-    let pat: Vec<char> = pattern.chars().collect();
-    go(&name, &pat)
-}
-
-/// Match one char against a `[...]` class; returns (matched, remaining pattern after `]`), or (false, None)
-/// when the class is unterminated (fnmatch treats a lone `[` literally).
-fn match_class(c: char, pat: &[char]) -> (bool, Option<&[char]>) {
-    let negate = matches!(pat.first(), Some('!') | Some('^'));
-    let mut i = if negate { 1 } else { 0 };
-    let mut matched = false;
-    let mut first = true;
-    while i < pat.len() {
-        if pat[i] == ']' && !first {
-            let ok = if negate { !matched } else { matched };
-            return (ok, Some(&pat[i + 1..]));
-        }
-        first = false;
-        // A range `a-b`.
-        if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
-            if pat[i] <= c && c <= pat[i + 2] { matched = true; }
-            i += 3;
-        } else {
-            if pat[i] == c { matched = true; }
-            i += 1;
-        }
-    }
-    (false, None)
 }
 
 fn matching(table: &[(String, Vec<String>)], seat: &str, family: &str) -> Vec<(String, Vec<String>)> {
@@ -2508,56 +2516,6 @@ pub fn until_epoch(value: &serde_json::Value) -> (Option<f64>, Option<String>) {
         }
         _ => (None, Some("its record's `until` is empty".to_owned())),
     }
-}
-
-pub fn past_until(
-    record: &serde_json::Map<String, serde_json::Value>,
-    now: f64,
-) -> Option<String> {
-    let until = record.get("until")?;
-    match until {
-        serde_json::Value::Null => return None,
-        serde_json::Value::String(s) if s.is_empty() => return None,
-        _ => {}
-    }
-    let (epoch, why) = until_epoch(until);
-    if let Some(why) = why { return Some(why); }
-    let epoch = epoch?;
-    if epoch <= now {
-        Some(format!(
-            "its driver stops on its first pass: the record's `until` is {}, which is already past",
-            epoch_ts(epoch)
-        ))
-    } else { None }
-}
-
-pub fn missing_repo(
-    record: &serde_json::Map<String, serde_json::Value>,
-    node: Option<&str>,
-    fs: &dyn Fs,
-) -> Option<String> {
-    let repo = record.get("repo").and_then(|v| v.as_str())?;
-    if repo.is_empty() { return None; }
-    if let Some(node) = node {
-        if node != "hub" && node != "local" { return None; }
-    }
-    if !fs.is_dir(repo) {
-        return Some(format!("its record's `repo` {repo} is not a directory on this host"));
-    }
-    None
-}
-
-pub fn command_model(record: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
-    let command = record.get("agent_cmd")?.as_str()?;
-    let words = split_words(command).ok()?;
-    let at: Vec<usize> = words
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| w.as_str() == "--model")
-        .map(|(i, _)| i)
-        .collect();
-    if at.len() != 1 || at[0] + 1 >= words.len() { return None; }
-    Some(words[at[0] + 1].clone())
 }
 
 /// The spans are what makes a rewrite safe: the one word that moves is spliced in place, so every other

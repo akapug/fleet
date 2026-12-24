@@ -1,4 +1,15 @@
 // fleet-carry: fleet's verbatim carry and the most recent turns, inside Claude Code's own compaction.
+//
+// On a compaction of the main conversation (`auto`, `manual`, `plugin`), Claude Code compacts as its own first
+// (`next(e)`, its precomputed summary included). Then, after its summary and before what it kept:
+//   1. the carry file fleetd publishes for the session (powercompact.fallback_carry: every owner word, newest first),
+//      verbatim, as one message, inside FLEET_CARRY_MAX_PCT of the auto-compact threshold /context reports;
+//   2. the messages it was about to drop, newest first, kept by their engine handle (whole, tool calls and results
+//      included), until the kept tail holds FLEET_CARRY_TAIL_PCT of that threshold.
+// The carry file opens with the owner's STANDING GRANTS card and his standing rules when he set any (fleetd powercompact
+// standing_head), so a cut, which takes the oldest words, leaves them. The message ends with the fleet facts card.
+// `precompute` and a subagent's compaction pass through. A configured carry that fails leaves core's compaction
+// intact except for old synthetic messages carrying potentially withdrawn grants or rules.
 import type { On, Register, SessionCompactInput, SessionCompactResult, SessionMessage } from 'claude-code'
 
 /** compaction.carry_tail_pct: the kept tail, in percent of the auto-compact threshold. */
@@ -184,10 +195,44 @@ const tailSectionOf = (text: string) => {
   return (end >= 0 ? text.slice(start + 1, end) : text.slice(start + 1)).trimEnd()
 }
 
+/** An owner word's reply mark (powercompact replies.rs), after its id and time. */
+const REPLY_MARK = /^(  - \[\S+ [^\]\n]*\]) \[(?:answered [^\]\n]*|no reply seen|reply unknown)\]/
+
+/** `text` with its oldest owner words' reply marks dropped until it fits `maxChars`: a mark goes before any word. */
+const unmarked = (text: string, maxChars: number) => {
+  let over = text.length - maxChars
+  if (over <= 0) return text
+  const lines = text.split('\n')
+  const end = lines.findIndex(line => line.startsWith(SOURCES_LINE))
+  for (let i = (end < 0 ? lines.length : end) - 1; i >= 0 && over > 0; i -= 1) {
+    const bare = lines[i]!.replace(REPLY_MARK, '$1')
+    over -= lines[i]!.length - bare.length
+    lines[i] = bare
+  }
+  return lines.join('\n')
+}
+
+/** A pasted block of the owner's prompt longer than this gives way, to its first line and size, before any of his words do. */
+export const PASTE_KEEP_CHARS = 400
+const PASTE_SHORT = '[pasted, shortened here: '
+/** The carry with each long pasted block shortened to its first line and size: what he wrote around it stays whole. */
+export const shortPastes = (text: string) =>
+  text.replace(/<pasted_content id="([^"]*)">([\s\S]*?)<\/pasted_content id="\1">/g, (block, _id: string, body: string) => {
+    const pasted = body.trim()
+    if (pasted.length <= PASTE_KEEP_CHARS) return block
+    const lines = pasted.split('\n')
+    return `${PASTE_SHORT}${pasted.length} characters, ${lines.length} line(s), opening "${lines[0]!.trim().slice(0, 200)}"]`
+  })
+
 /** The carry text inside `maxTokens`: whole, or its first (newest) whole lines and a line naming the file for the rest,
  *  keeping the condensed RECENT WORKING TAIL inline when it fits beside the owner words. */
-export const bounded = (text: string, maxTokens: number, path: string) => {
+export const bounded = (whole: string, maxTokens: number, path: string, pastesUpTo = maxTokens) => {
   const maxChars = Math.floor(maxTokens / TOKENS_PER_CHAR)
+  // What gives way first: the reply marks, then the long pastes, then the oldest words.
+  const room = Math.min(maxChars, Math.floor(pastesUpTo / TOKENS_PER_CHAR))
+  const bare = unmarked(whole, room)
+  if (bare.length <= room) return { text: bare, cut: false }
+  const text = unmarked(shortPastes(whole), maxChars)
   if (text.length <= maxChars) return { text, cut: false }
   const tail = tailSectionOf(text)
   const tailFits = tail.length > 0 && tail.length <= Math.min(10_000, Math.floor(maxChars / 3)) && tail.length + 1200 < maxChars
@@ -233,7 +278,6 @@ export const pacific = (stamp: string) => {
  *  ones are only in the file. The SessionStart(compact) answer reads the same counts from this compaction's record. */
 export const partly = (inline: readonly string[], total: number, path: string) => {
   const older = total - inline.length
-  if (inline.length === 0) return `The carry holds no owner word inline; all ${total} are in ${path}.`
   const back = pacific(inline[inline.length - 1]!)
   if (older <= 0) return `The carry is inline: every owner word, back to ${back}; only what follows them runs past its bound, in ${path}.`
   return `The carry is partly inline: inline back to ${back}; ${older} older owner word(s) in ${path}.`
@@ -256,11 +300,16 @@ export const tailStart = (messages: readonly SessionMessage[], coreStart: number
   return start
 }
 
-/**
- * A compaction of a configured seat this plugin leaves as core made it, recorded where the carried ones are
- * (`<session>.carry.plugin.json`) with why (`skipped`) and the measures it went on: no owner-word counts, so the
- * SessionStart answer (powercompact inline_carry) reads it as no carry message, and the board as one path only.
- */
+// An unpinned last grant leaves no current card to contradict a retained one. Even if the replacement
+// cannot fit or the plugin fails, only keep synthetic carries that contain no standing instructions.
+function withoutStaleHead(result: SessionCompactResult): SessionCompactResult {
+  if (!result.messages) return result
+  const messages = result.messages.filter((m: SessionMessage) => !m.text.startsWith(TAG) ||
+    (!m.text.includes('STANDING GRANTS (') && !m.text.includes('HIS STANDING RULES,')))
+  return messages.length === result.messages.length ? result : { ...result, messages }
+}
+
+/** A skipped carry has no owner-word count, so the SessionStart answer knows to supply the current head. */
 async function skipped(
   $: Host,
   dir: string,
@@ -273,7 +322,7 @@ async function skipped(
   const stem = `${dir.replace(/\/+$/, '')}/${session.replace(/[^A-Za-z0-9._-]/g, '_')}`
   const row = { at: await $.clock.now(), session, trigger: e.trigger, skipped: why, messages_before: e.messages.length, ...measures }
   void $.fs.write(`${stem}.carry.plugin.json`, JSON.stringify(row) + '\n').catch(() => {})
-  return result
+  return withoutStaleHead(result)
 }
 
 export const register: Register = (on) => {
@@ -296,8 +345,8 @@ export const register: Register = (on) => {
       }
       return await carried($, e, result, plan)
     } catch (err) {
-      if (dir) await skipped($, dir, e, result, `error after core compacted: ${String(err).slice(0, 200)}`, {}).catch(() => result)
-      return result
+      if (!dir) return result
+      return skipped($, dir, e, result, `error after core compacted: ${String(err).slice(0, 200)}`, {}).catch(() => withoutStaleHead(result))
     }
   }).catch(($, e, next) => next(e))
 }
@@ -320,20 +369,27 @@ async function threshold($: Host, before: number | undefined) {
 async function carried(
   $: Host,
   e: SessionCompactInput,
-  result: SessionCompactResult & { messages: readonly SessionMessage[] },
+  core: SessionCompactResult & { messages: readonly SessionMessage[] },
   plan: Plan,
 ): Promise<SessionCompactResult> {
   const session = await $.session.id()
   const stem = `${plan.dir.replace(/\/+$/, '')}/${session.replace(/[^A-Za-z0-9._-]/g, '_')}`
   const path = `${stem}.fallback.carry.full.txt`
-  const limit = await threshold($, result.tokensBefore)
+  const limit = await threshold($, core.tokensBefore)
 
-  // Never duplicate a carry core already kept. On a quick repeat, the whole injected message must fit at half size.
-  if (result.messages.some((m) => m.text.startsWith(TAG))) return skipped($, plan.dir, e, result, 'what core kept already holds a carry message', {})
+  // A carry message core kept is of an earlier moment: grants and rules since taken back stand in it. This compaction's own
+  // takes its place, no larger than it, so nothing is held twice. On a quick repeat, the whole injected message must fit at
+  // half size.
+  const old = core.messages.filter((m) => m.text.startsWith(TAG)).reduce((n, m) => n + tokensOf(m), 0)
+  const result = old === 0 ? core : {
+    ...core,
+    messages: core.messages.filter((m) => !m.text.startsWith(TAG)),
+    tokensAfter: core.tokensAfter === undefined ? undefined : Math.max(0, core.tokensAfter - old),
+  }
   const mine = e.messages.findLastIndex((m) => m.text.startsWith(TAG))
   const since = mine < 0 ? 0 : e.messages.slice(mine + 1).reduce((n, m) => n + tokensOf(m), 0)
   const soon = mine >= 0 && since < (limit.tokens * (plan.tailPct + 10)) / 100
-  const halved = soon ? Math.floor(tokensOf(e.messages[mine]!) / 2) : Infinity
+  const halved = old > 0 ? old : soon ? Math.floor(tokensOf(e.messages[mine]!) / 2) : Infinity
 
   // Room: what the threshold leaves once FREE_PCT of it stays free and core's own compaction is counted. The owner's
   // words take it first, then the recent turns.
@@ -342,7 +398,7 @@ async function carried(
   const messageBudget = Math.min(room, halved)
   if (messageBudget <= 0) {
     const why = room <= 0 ? `no room: core's ${coreAfter} tokens leave nothing of the ${FREE_PCT}% of ${limit.tokens} kept free` : 'no room at half size: a repeat soon after a carried compaction'
-    return skipped($, plan.dir, e, result, why, { threshold: limit.tokens, core_after: coreAfter, room, soon, since })
+    return skipped($, plan.dir, e, core, why, { threshold: limit.tokens, core_after: coreAfter, room, soon, since })
   }
 
   // The last part of an added message always carries facts, but includes no values from an expired snapshot.
@@ -359,21 +415,15 @@ async function carried(
     factsWhy = `seat.facts not published: ${notPublished(err)}`
   }
   const card = factsCard(facts, plan.self, plan.facts, factsWhy, plan.scope)
-  // The owner's standing grants, as fleetd rendered and published them: the bytes go in as they are.
-  let grants = ''
-  try {
-    const raw = await $.fs.read(`${stem}.grants.txt`)
-    grants = typeof raw === 'string' ? raw.trimEnd() : ''
-  } catch {
-    grants = ''
-  }
   const noCarryIntro = `${TAG} The owner carry was not read inline; its existing pointer stands.`
-  const carryIntro = `${TAG} Below are the provenance-qualified owner words published for this session, newest first. `
+  const carryIntro = `${TAG} Below are the provenance-qualified owner words published for this seat, newest first. `
   const whole = 'The carry is inline: do not Read it again.'
+  const backTo = (inline: readonly string[]) => (inline.length ? ` It holds what the owner typed to this seat back to ${pacific(inline[inline.length - 1]!)}.` : '')
   // The longest opening a cut carry can have, counted before the cut is known.
   const sample = ['2026-11-24T00:00:00.000Z']
+  const pastesIn = ` Long pasted blocks are shortened to one line here; ${path} holds them whole.`
   const partialMax = Math.max(partly(sample, 1_000_000, path).length, partly(sample, 1, path).length) + 4
-  const reserved = Math.ceil((carryIntro.length + Math.max(whole.length, partialMax) + 6 + grants.length + card.length) * TOKENS_PER_CHAR)
+  const reserved = Math.ceil((carryIntro.length + Math.max(whole.length + backTo(sample).length, partialMax) + pastesIn.length + 6 + card.length) * TOKENS_PER_CHAR)
   const carryBudget = Math.min(Math.floor((limit.tokens * plan.maxPct) / 100), messageBudget - reserved)
 
   let carry: { text: string; cut: boolean } | undefined
@@ -387,19 +437,25 @@ async function carried(
     else if (carryBudget < 1000) miss = `no room: ${room} tokens past ${FREE_PCT}% of ${limit.tokens} free and core's ${coreAfter}`
     else {
       stamp = new Date((await $.fs.stat(path)).mtimeMs).toISOString()
-      carry = bounded(text, carryBudget, path)
+      // Long pastes also give way to the recent turns: the carry keeps them only where the kept tail's whole share fits too.
+      carry = bounded(text, carryBudget, path, carryBudget - Math.max(0, Math.floor((limit.tokens * plan.tailPct) / 100) - (room - reserved - carryBudget)))
       const all = ownerStamps(text)
       owners = { inline: carry.cut ? ownerStamps(carry.text) : all, total: all.length }
+      // The words stand under his grants and rules: a cut that reaches no word may have cut a grant short of its limits.
+      if (carry.cut && owners.inline.length === 0) {
+        miss = `no room: ${carryBudget} tokens end before his first word`
+        carry = undefined
+      }
     }
   } catch (err) {
     miss = `no carry file read: ${String(err)}`
   }
-  const intro = carry ? carryIntro + (carry.cut && owners ? partly(owners.inline, owners.total, path) : whole) : noCarryIntro
-  const message: SessionMessage = { role: 'user', text: [intro, carry?.text, grants, card].filter(Boolean).join('\n\n'), toolUses: [] }
+  const intro = carry ? carryIntro + (carry.cut && owners ? partly(owners.inline, owners.total, path) : whole + backTo(owners?.inline ?? [])) + (carry.text.includes(PASTE_SHORT) ? pastesIn : '') : noCarryIntro
+  const message: SessionMessage = { role: 'user', text: [intro, carry?.text, card].filter(Boolean).join('\n\n'), toolUses: [] }
   const carryTokens = tokensOf(message)
   if (carryTokens > messageBudget) {
     const why = soon ? `the carry message (${carryTokens} tokens) does not fit at half size (${messageBudget}): a repeat soon after a carried compaction` : `the carry message (${carryTokens} tokens) is past its budget (${messageBudget})`
-    return skipped($, plan.dir, e, result, why, { threshold: limit.tokens, core_after: coreAfter, room, soon, since, carry_tokens: carryTokens, message_budget: messageBudget, miss })
+    return skipped($, plan.dir, e, core, why, { threshold: limit.tokens, core_after: coreAfter, room, soon, since, carry_tokens: carryTokens, message_budget: messageBudget, miss })
   }
 
   // What core kept: its messages that carry a handle of e.messages, from the first one on; before it, its summary.
@@ -434,7 +490,6 @@ async function carried(
     miss,
     facts_as_of: facts ? cell(facts.as_of) : 'UNKNOWN',
     facts_chars: card.length,
-    grants_chars: grants.length,
     soon,
     threshold: limit.tokens,
     threshold_from: limit.from,

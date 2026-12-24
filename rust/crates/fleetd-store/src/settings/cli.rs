@@ -89,11 +89,7 @@ fn refused_out(product: &Product, sub: &str, why: &str) -> CliWriteOutcome {
 }
 
 fn unknown_key_detail(product: &Product, key: &str) -> String {
-    let why = match product.cat.retired_why(key) {
-        Some(w) => format!("retired: {w}"),
-        None => format!("{} settings explain lists them", product.name),
-    };
-    format!("{key} is not a settings key ({why})")
+    format!("{key} is not a settings key ({})", product.not_a_key(key))
 }
 
 fn unknown_arg_in(tail: &[String]) -> Option<&str> {
@@ -186,7 +182,10 @@ fn run_get(product: &Product, tail: &[String], project: Option<&str>) -> (i64, V
         let lines = product
             .entries(project)
             .into_iter()
-            .map(|(k, v, src)| format!("{k} = {} ({src})", val::repr_py(&v)))
+            .map(|(k, v, src)| match product.cat.fabd_reads(&k) {
+                Some(_) => format!("{k}: read by fabd alone; `{} settings get {k}` asks it", product.name),
+                None => format!("{k} = {} ({})", val::repr_py(&v), product.source_said(&k, project, &src)),
+            })
             .collect();
         return (0, lines, vec![]);
     };
@@ -194,7 +193,75 @@ fn run_get(product: &Product, tail: &[String], project: Option<&str>) -> (i64, V
         return unknown_key_err(product, "get", key);
     };
     let canon = product.cat.resolve_key(key).unwrap_or(key);
-    (0, vec![format!("{canon} = {} ({src})", val::repr_py(&v))], vec![])
+    let mut lines = vec![format!("{canon} = {} ({})", val::repr_py(&v), product.source_said(canon, project, &src))];
+    lines.extend(product.row_lines(canon, &v));
+    (0, lines, vec![])
+}
+
+/// Why a key only fabd reads is not written here, and the call that reaches its reader.
+pub(super) fn fabd_only(product: &str, key: &str) -> String {
+    format!(
+        "{key} is read by fabd alone, from its own settings, never from this host's override: `{product} settings` of this \
+         release takes it to fabd (config.set, with the caller's own right there)"
+    )
+}
+
+/// The catalog name of a key only fabd reads.
+fn fabds_own<'a>(product: &'a Product, key: &'a str) -> Option<&'a str> {
+    product.cat.resolve_key(key).filter(|k| product.cat.fabd_reads(k).is_some())
+}
+
+/// A verb on one key that only fabd reads (catalog `fabd_reads`): the lines this side has to say and the one call the
+/// caller's client then makes to fabd with its own right; the front lends it none. Err: why the write cannot go there.
+/// None: the verb is this side's own (another key, a list, or a line `run` refuses by name).
+pub fn fabd_ask(product: &Product, argv: &[String]) -> Option<Result<(Vec<String>, Value), String>> {
+    if asks_help(argv) {
+        return None;
+    }
+    let sub = argv.first()?.as_str();
+    let mut tail = argv[1..].to_vec();
+    let (project, wrong) = extract_project(product, &mut tail);
+    if wrong.is_some() {
+        return None;
+    }
+    let ask = |op: &str, key: &str, more: Vec<(&str, Value)>| {
+        let mut call = vec![
+            ("op".to_string(), Value::Str(op.to_string())),
+            ("key".to_string(), Value::Str(key.to_string())),
+            ("reads".to_string(), Value::Str(product.cat.fabd_reads(key).unwrap_or_default().to_string())),
+        ];
+        call.extend(more.into_iter().map(|(k, v)| (k.to_string(), v)));
+        Value::Object(call)
+    };
+    let default = |key: &str| product.cat.default_of(key).cloned().unwrap_or(Value::Null);
+    if let ("get" | "explain", [key]) = (sub, tail.as_slice()) {
+        let key = fabds_own(product, key)?;
+        let said = if sub == "explain" { product.explain_lines(key, &hostbinding::Host::live())? } else { vec![] };
+        return Some(Ok((said, ask("config.get", key, vec![("default", default(key))]))));
+    }
+    if !matches!(sub, "set" | "revert") {
+        return None;
+    }
+    let parsed = parse_write_flags(product, sub, &tail, sub == "revert").ok()?;
+    let key = parsed.operands.iter().take(if sub == "set" { 1 } else { usize::MAX }).find_map(|k| fabds_own(product, k))?;
+    if parsed.because.trim().is_empty() {
+        return Some(Err("settings writes need --because".to_string()));
+    }
+    let edits = !parsed.add.is_empty() || !parsed.drop.is_empty();
+    if project.is_some() || parsed.until.is_some() || parsed.pin || edits {
+        return Some(Err(format!("fabd holds one whole value of {key}, with no end time: --project, --until, --pin, --add and --drop do not reach it")));
+    }
+    let value = match (sub, parsed.operands.as_slice()) {
+        ("revert", [_]) => default(key),
+        ("revert", _) => return Some(Err(format!("{key} is read by fabd alone: revert it by itself"))),
+        (_, [_, raw]) => parse_cli_value(product.cat.entry(key)?.get("type").and_then(Value::as_str).unwrap_or("text"), raw, parsed.empty),
+        (_, [_]) if parsed.empty => parse_cli_value(product.cat.entry(key)?.get("type").and_then(Value::as_str).unwrap_or("text"), "", true),
+        _ => return None,
+    };
+    if let Some(why) = super::catalog::write_error(key, &value, product.cat.entry(key)?) {
+        return Some(Err(why));
+    }
+    Some(Ok((vec![], ask("config.set", key, vec![("value", value), ("because", Value::Str(parsed.because.clone()))]))))
 }
 
 fn run_explain(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<String>) {
@@ -265,8 +332,12 @@ fn run_search(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Stri
     }
     let (width, cap) = search_limits(product);
     let mut ranked = Vec::new();
-    for (key, entry) in &product.cat.keys {
-        let doc = entry.get("doc").and_then(Value::as_str).unwrap_or("");
+    let own = product.cat.keys.iter().map(|(key, entry)| {
+        let default = format!("default {}", val::repr_py(entry.get("default").unwrap_or(&Value::Null)));
+        (key, default, entry.get("doc").and_then(Value::as_str).unwrap_or(""))
+    });
+    let elsewhere = product.cat.read_elsewhere.iter().map(|(key, place)| (key, "not read here".to_string(), place.as_str()));
+    for (key, default, doc) in own.chain(elsewhere) {
         let name = key.to_lowercase();
         let description = doc.to_lowercase();
         let mut held = Vec::new();
@@ -279,7 +350,7 @@ fn run_search(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Stri
             }
         }
         if !held.is_empty() {
-            ranked.push((held, by_name, key, entry, doc));
+            ranked.push((held, by_name, key, default, doc));
         }
     }
     ranked.sort_unstable_by_key(|(held, named, key, _, _)| {
@@ -291,9 +362,8 @@ fn run_search(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Stri
         ranked.truncate(cap);
     }
     let mut out = Vec::with_capacity(ranked.len());
-    for (held, _, key, entry, doc) in ranked {
-        let def = entry.get("default").unwrap_or(&Value::Null);
-        let mut line = format!("{key} (default {}) — {}", val::repr_py(def), search_doc_line(doc, width));
+    for (held, _, key, default, doc) in ranked {
+        let mut line = format!("{key} ({default}) — {}", search_doc_line(doc, width));
         if held.len() < needles.len() {
             line.push_str(&format!("  [{} of {}: {}]", held.len(), needles.len(), held.join(", ")));
         }
@@ -355,7 +425,10 @@ struct ParsedWriteFlags {
     drop: Vec<String>,
     held_by: Option<String>,
     accept_loss: Option<String>,
+    other_side: Option<String>,
+    watches: Option<String>,
     empty: bool,
+    replace: bool,
     pin: bool,
     all: bool,
 }
@@ -408,10 +481,17 @@ fn parse_write_flags(
             out.held_by = Some(v);
         } else if let Some(v) = take_flag_if(tail, &mut i, "--accept-loss", true)? {
             out.accept_loss = Some(v);
+        } else if let Some(v) = take_flag_if(tail, &mut i, "--other-side", is_set)? {
+            out.other_side = Some(v);
+        } else if let Some(v) = take_flag_if(tail, &mut i, "--watches", is_set)? {
+            out.watches = Some(v);
         } else if take_flag_if(tail, &mut i, "--owner-said", true)?.is_some() {
             // accepted and ignored
         } else if arg == "--empty" && is_set {
             out.empty = true;
+            i += 1;
+        } else if arg == "--replace" && is_set {
+            out.replace = true;
             i += 1;
         } else if arg == "--pin" && is_set {
             out.pin = true;
@@ -457,9 +537,12 @@ fn run_set(
         expected_version: None,
         held_by: parsed.held_by.as_deref(),
         accept_loss: parsed.accept_loss.as_deref(),
+        other_side: parsed.other_side.as_deref(),
+        watches: parsed.watches.as_deref(),
         scope,
         drop_name: None,
         word_edit: None,
+        replace: parsed.replace,
         ends_elsewhere: false,
     };
     if !parsed.add.is_empty() || !parsed.drop.is_empty() {
@@ -480,13 +563,21 @@ fn run_set(
                 }
                 opts.drop_name = Some(name.as_str());
                 opts.refuse_clear = false;
-                return finish_write(product, "set", product.set_key(BY_FAMILY, Value::Array(vec![]), who, &opts, admit));
+                return with_swings(
+                    product,
+                    canon,
+                    finish_write(product, "set", product.set_key(BY_FAMILY, Value::Array(vec![]), who, &opts, admit)),
+                );
             }
         }
         opts.word_edit = Some(WordEdit { add: &parsed.add, drop: &parsed.drop });
         opts.until = parsed.until.as_deref();
         opts.refuse_clear = false;
-        return finish_write(product, "set", product.set_key(canon, Value::Array(vec![]), who, &opts, admit));
+        return with_swings(
+            product,
+            canon,
+            finish_write(product, "set", product.set_key(canon, Value::Array(vec![]), who, &opts, admit)),
+        );
     }
 
     let (key, raw_val) = if parsed.empty && parsed.operands.len() == 1 {
@@ -516,7 +607,18 @@ fn run_set(
         }
         other => other,
     };
-    finish_write(product, "set", res)
+    with_swings(product, canon, finish_write(product, "set", res))
+}
+
+fn with_swings(product: &Product, key: &str, outcome: CliWriteOutcome) -> CliWriteOutcome {
+    let CliWriteOutcome::Wrote { rc, mut out, err } = outcome else {
+        return outcome;
+    };
+    if rc != 0 {
+        return CliWriteOutcome::Wrote { rc, out, err };
+    }
+    out.extend(super::swings::note(product, key));
+    CliWriteOutcome::Wrote { rc, out, err }
 }
 
 fn run_revert(

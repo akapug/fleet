@@ -80,6 +80,8 @@ impl IoTotals {
 struct Row {
     body_io: IoTotals,
     conn_io: IoTotals,
+    /// The CPU the duty bodies' threads took: what the calls cost, apart from the front's own clocks and passes.
+    body_cpu: Duration,
     calls: u64,
     answered: u64,
     /// Calls whose answer never reached the client (it hung up mid-flight): their own counted row,
@@ -89,6 +91,8 @@ struct Row {
     hook_answers: u64,
     hook_handbacks: u64,
     refusals: BTreeMap<String, u64>,
+    /// Refused calls by the caller the front authenticated, so a refused share can name who made it.
+    refused_by: BTreeMap<String, u64>,
     /// Request read to answer written: what the caller waited.
     wall: Clock,
     /// The work a duty staged for an answer and the front settled once it was written (`Duty::settled`): run after
@@ -100,6 +104,7 @@ impl Row {
     fn add(&mut self, other: &Row) {
         self.body_io.add(&other.body_io);
         self.conn_io.add(&other.conn_io);
+        self.body_cpu += other.body_cpu;
         self.calls += other.calls;
         self.answered += other.answered;
         self.abandoned += other.abandoned;
@@ -109,12 +114,16 @@ impl Row {
 
     fn report(&self) -> Map<String, Value> {
         let refused = self.calls - self.answered - self.abandoned;
-        let mut row = json!({"calls": self.calls, "answered": self.answered, "refused": refused, "body_io": self.body_io, "conn_io": self.conn_io});
+        let mut row = json!({"calls": self.calls, "answered": self.answered, "refused": refused, "body_io": self.body_io, "conn_io": self.conn_io,
+            "body_cpu_us": self.body_cpu.as_micros() as u64});
         if self.abandoned > 0 {
             row["abandoned"] = json!(self.abandoned);
         }
         if !self.refusals.is_empty() {
             row["refusals"] = json!(self.refusals);
+        }
+        if !self.refused_by.is_empty() {
+            row["refused_by"] = json!(self.refused_by);
         }
         self.wall.report_into(&mut row);
         if self.settle.spans > 0 {
@@ -128,6 +137,9 @@ impl Row {
         }
     }
 }
+
+/// Callers an op's refusals are counted for by name; more than the seats a hub runs.
+pub(crate) const REFUSED_CALLERS_KEPT: usize = 256;
 
 pub struct Meter {
     started: Instant,
@@ -207,10 +219,13 @@ fn hook_unavailable_why(detail: Option<&str>) -> String {
 pub(crate) enum HookAnswer { Answered, HandedBack }
 
 impl Meter {
-    /// Called once on the executing thread before publishing its result. `op` is the routed duty op.
-    pub(crate) fn record_body_io(&self, op: String, io: crate::recorder::CallIo) {
+    /// Called once on the executing thread before publishing its result. `op` is the routed duty op — or the
+    /// `cli.run:<verb>` row a words-routed call's io lands on — `cpu` the thread's whole CPU: a body has a thread
+    /// of its own.
+    pub(crate) fn record_body(&self, op: String, io: crate::recorder::CallIo, cpu: Option<Duration>) {
         let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
         let row = rows.entry(op).or_default();
+        row.body_cpu += cpu.unwrap_or_default();
         if io.filled {
             row.body_io.add(&IoTotals { measured: 1, unavailable: 0, rchar: io.rchar, wchar: io.wchar });
         } else {
@@ -261,6 +276,16 @@ impl Meter {
         if refusal == Some("hook_unavailable") { self.record_unanswered(op, &hook_unavailable_why(refusal_detail)); }
     }
 
+    /// Who a refused call of `op` came from (None: no caller was authenticated). Past `REFUSED_CALLERS_KEPT` names an op's
+    /// newer callers count together, so callers cannot grow the row without bound.
+    pub(crate) fn record_refused_caller(&self, op: &str, caller: Option<&str>) {
+        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let by = &mut rows.entry(op.to_string()).or_default().refused_by;
+        let who = caller.unwrap_or("an unauthenticated caller");
+        let who = if by.contains_key(who) || by.len() < REFUSED_CALLERS_KEPT { who } else { "other callers" };
+        *by.entry(who.to_string()).or_default() += 1;
+    }
+
     /// One call to a table op whose client hung up before the answer left: counted as `abandoned`, never as answered or refused (the client saw neither).
     pub fn record_abandoned(&self, op: &str, took: Duration, settled: Option<Duration>) {
         let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
@@ -308,10 +333,16 @@ impl Meter {
         let (mut total, mut ops) = (Row::default(), BTreeMap::new());
         for (op, row) in rows.iter() { total.add(row); ops.insert(op.clone(), Value::Object(row.report())); }
         let hook = rows.get("hook");
+        let duty_io: Map<String, Value> = fleetd_infra::dutyio::snapshot()
+            .into_iter()
+            .map(|(name, runs, rchar)| (name, json!({"runs": runs, "rchar": rchar})))
+            .collect();
         json!({
             "pid": std::process::id(), "uptime_s": self.started.elapsed().as_secs(),
-            "totals": total.report(), "ops": ops,
-            "front_answers": {"answered": hook.map_or(0, |r| r.hook_answers), "handed_back": hook.map_or(0, |r| r.hook_handbacks)},
+            "totals": total.report(), "ops": ops, "duty_io": duty_io,
+            "front_answers": {"answered": hook.map_or(0, |r| r.hook_answers), "handed_back": hook.map_or(0, |r| r.hook_handbacks),
+                // Lifetime counts, so the follower's watch can difference two readings into one window's p95.
+                "wall_us_bits": hook.map_or([0; BUCKETS], |r| r.wall.buckets)},
         })
     }
 
@@ -332,6 +363,11 @@ impl Meter {
             }
             *fault = why;
         }
+    }
+
+    /// Live callers named across every op's `refused_by`, for the heap census.
+    pub(crate) fn refused_callers(&self) -> usize {
+        self.rows.lock().unwrap_or_else(|e| e.into_inner()).values().map(|r| r.refused_by.len()).sum()
     }
 
     /// Live `(rows, row_refusals, hook_samples_ms, unanswered_at, refused_at)` counts for the heap census.
@@ -402,6 +438,7 @@ impl FrontHealth for Meter {
             .collect();
         let bound = self.attempts.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((weak, global)) = bound {
+            out.extend(fleetd_release::release_follower::unpaged(&fleetd_release::release_follower::estate_root(&global)));
             if let Some(oldest) = weak.upgrade().and_then(|a| a.oldest_running_attempt()) {
                 let max_s = crate::settings::Settings::load(&global)
                     .map_or_else(
@@ -433,9 +470,9 @@ mod tests {
         use crate::recorder::CallIo;
         let m = Meter::default();
         let snapshot = Some(CallIo { filled: true, ..Default::default() });
-        m.record_body_io("a".into(), CallIo::delta(None, snapshot));
-        m.record_body_io("b".into(), CallIo::delta(snapshot, None));
-        m.record_body_io("b".into(), CallIo::delta(snapshot, snapshot));
+        m.record_body("a".into(), CallIo::delta(None, snapshot), Some(Duration::from_micros(700)));
+        m.record_body("b".into(), CallIo::delta(snapshot, None), Some(Duration::from_micros(300)));
+        m.record_body("b".into(), CallIo::delta(snapshot, snapshot), None);
         m.record_conn_io("a", CallIo::delta(snapshot, snapshot));
         m.record_conn_io("b", CallIo::delta(None, snapshot));
         let report = m.report();
@@ -444,8 +481,19 @@ mod tests {
         assert_eq!(report["ops"]["a"]["conn_io"]["measured"], 1);
         assert_eq!(report["ops"]["b"]["conn_io"]["unavailable"], 1);
         assert_eq!(report["totals"]["calls"], 0);
+        assert_eq!((&report["ops"]["a"]["body_cpu_us"], &report["totals"]["body_cpu_us"]), (&json!(700), &json!(1_000)));
         assert_eq!(report["totals"]["body_io"], json!({"measured": 1, "unavailable": 2, "rchar": 0, "wchar": 0}));
         assert_eq!(report["totals"]["conn_io"], json!({"measured": 1, "unavailable": 1, "rchar": 0, "wchar": 0}));
+    }
+
+    #[test]
+    fn refused_callers_are_counted_by_name_up_to_a_bound() {
+        let m = Meter::default();
+        for i in 0..REFUSED_CALLERS_KEPT + 5 { m.record_refused_caller("a", Some(&format!("seat-{i}"))); }
+        m.record_refused_caller("a", Some("seat-0"));
+        let by = m.report()["ops"]["a"]["refused_by"].clone();
+        assert_eq!((by["seat-0"].as_u64(), by["other callers"].as_u64()), (Some(2), Some(5)));
+        assert_eq!(by.as_object().unwrap().len(), REFUSED_CALLERS_KEPT + 1);
     }
 
     #[test]
@@ -470,6 +518,9 @@ mod tests {
         assert!(a["p99_ms"].as_f64().unwrap() <= 0.128, "{a}");
         assert_eq!(a["max_ms"], 50.0);
         assert_eq!(r["totals"]["calls"], 100);
+        assert_eq!(r["front_answers"]["wall_us_bits"], json!(vec![0; BUCKETS]), "no hook answered yet");
+        m.record("hook", None, None, Duration::from_micros(100), None, None);
+        assert_eq!(m.report()["front_answers"]["wall_us_bits"][7], 1, "100 us has seven significant bits");
     }
 
     #[test]

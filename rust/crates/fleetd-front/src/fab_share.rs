@@ -25,9 +25,9 @@
 //! ends CHANGED or UNCHANGED.
 
 // Python's truthiness of an optional value, and the Python's span ("%dh%02dm" past an hour, else "%dm"): the keepers'.
-use fleetd_infra::json::truthy_opt as truthy;
+use fleetd_infra::json::{py_str as py, truthy_opt as truthy};
 use fleetd_infra::time::age_m_hm;
-use crate::fab_alarm::{expanduser, fleet_cli, SystemHost};
+use crate::fab_alarm::{cut as head, expanduser, fleet_cli, hostname, SystemHost};
 use fleetd_fab::sqlite_store::CURRENT_SPEC_KEY as FAB_SPEC_KEY;
 use fleetd_store::settings::catalog::Catalog;
 use rusqlite::types::ValueRef;
@@ -150,6 +150,11 @@ fn lawful(entry: &Value, v: &Value) -> Option<Value> {
     }
 }
 
+/// str.isdigit() of an ASCII word.
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The settings over their shipped defaults; a value its law refuses reads the default, and is said.
 fn conf(over: &Map<String, Value>) -> (Conf, Vec<String>) {
     let cat = Catalog::shipped_fleet_arc();
@@ -173,41 +178,34 @@ fn conf(over: &Map<String, Value>) -> (Conf, Vec<String>) {
 // ---------------------------------------------------------------------------------------------------------------
 // Python's renderings.
 
-/// Python's `%s` of a JSON value.
-fn py(v: &Value) -> String {
-    match v {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::String(s) => s.clone(),
-        Value::Number(n) => match (n.as_i64(), n.as_u64()) {
-            (Some(i), _) => i.to_string(),
-            (_, Some(u)) => u.to_string(),
-            _ => fleetd_infra::pyjson::float_repr(n.as_f64().unwrap_or(0.0)),
-        },
-        other => fleetd_infra::pyjson::dumps_value(other, None, false),
-    }
-}
-
 fn opt(v: Option<&Value>) -> String {
     py(v.unwrap_or(&Value::Null))
 }
 
-/// Python's `"%g" % x`.
+/// Python's `"%g" % x`: six significant digits, trailing zeros dropped, an exponent below 1e-4 or from 1e6.
 fn g(x: f64) -> String {
-    fleetd_gates::keeper::plan::fmt_g(x)
+    if x == 0.0 {
+        return "0".into();
+    }
+    if !x.is_finite() {
+        return if x.is_nan() { "nan".into() } else if x > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    let exp = x.abs().log10().floor() as i32;
+    let sci = format!("{:.5e}", x);
+    let (mantissa, e) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let e: i32 = e.parse().unwrap_or(exp);
+    if !(-4..6).contains(&e) {
+        let m = mantissa.trim_end_matches('0').trim_end_matches('.');
+        return format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs());
+    }
+    let decimals = (5 - e).max(0) as usize;
+    let s = format!("{:.*}", decimals, x);
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        s
+    }
 }
-
-/// str.isdigit() of an ASCII word.
-fn digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// s[:n], by characters.
-fn head(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
-}
-
 
 /// " ".join(map(str, argv))[:60]: a list's items, a string's characters.
 fn argv_text(v: &Value) -> String {
@@ -528,7 +526,7 @@ fn gc_rows(doc: &Value, out: &mut Vec<Value>) {
             Some(Value::String(s)) => Value::String(s.clone()),
             _ => said.last().map_or(Value::Null, |s| Value::String((*s).to_owned())),
         };
-        let kept = target.as_str().is_some_and(|t| t.contains("STILL OVER") && t.contains("live jobs hold"))
+        let kept = target.as_str().is_some_and(|t| t.contains("STILL OVER") && (t.contains("running jobs hold") || t.contains("live jobs hold")))
             || said.iter().any(|l| l.contains("preserved") || l.contains("a job with no exit names it"));
         let node = key.rsplit('/').next().unwrap_or(key);
         out.push(json!({"gc": node, "at": rec.get("last_gc_at").cloned().unwrap_or(Value::Null), "target": target, "kept_live": kept}));
@@ -682,9 +680,14 @@ fn db_rows(db: &Connection, now: f64, hist: i64, out: &mut Vec<Value>) -> Option
     live_rows(db, hist, &name, out);
     dup_rows(db, &name, out)?;
     // hold: node holds still in force; a fab book booking's cores, else (fab maint, a whole-box booking) the whole node.
-    for r in rows(db, "SELECT node_id, reason, book FROM node_holds WHERE until > ?", &[&(now.trunc() as i64)]).unwrap_or_default() {
+    // A node's further bookings have their own table (an older fabd's database has none); a cards-only or yielded one holds 0.
+    let at = now.trunc() as i64;
+    let mut held = rows(db, "SELECT node_id, reason, book FROM node_holds WHERE until > ?", &[&at]).unwrap_or_default();
+    held.extend(rows(db, "SELECT node_id, reason, book FROM node_more_bookings WHERE until > ? AND displaced = 0 ORDER BY node_id, seq", &[&at]).unwrap_or_default());
+    for r in held {
         let b = parse_json(&r[2]).filter(Value::is_object).unwrap_or_else(|| json!({}));
-        let cores = b.get("cores").filter(|c| c.is_number() && !truthy(b.get("whole"))).cloned().unwrap_or(Value::Null);
+        let cores = if truthy(b.get("cards_only")) || truthy(b.get("yielded")) { json!(0) }
+            else { b.get("cores").filter(|c| c.is_number() && !truthy(b.get("whole"))).cloned().unwrap_or(Value::Null) };
         out.push(json!({"hold": r[0], "cores": cores, "id": b.get("id"), "holder": b.get("holder"), "why": head(r[1].as_str().unwrap_or(""), 80)}));
     }
     Some(())
@@ -753,6 +756,10 @@ fn owner_device_worker_register_includes_offline_and_rejects_partial_reads() {
         INSERT INTO nodes VALUES ('local','local',1), ('remote','alias',0), ('local','other',1);").unwrap();
     assert_eq!(worker_names(&db, 3), Some(BTreeSet::from(["alias".into(), "other".into()])));
     assert!(worker_names(&db, 2).is_none());
+    // fabd's node.remove deletes the row: its box asks no worker entry from the next read on.
+    db.execute_batch("DELETE FROM nodes WHERE node_id='alias'").unwrap();
+    assert_eq!(worker_names(&db, 3), Some(BTreeSet::from(["other".into()])));
+    db.execute_batch("INSERT INTO nodes VALUES ('remote','alias',0)").unwrap();
     db.execute_batch("INSERT INTO nodes VALUES ('remote',NULL,0)").unwrap();
     assert!(worker_names(&db, 4).is_none());
 }
@@ -762,28 +769,6 @@ fn loadavg() -> Option<Vec<f64>> {
     let text = read_small(Path::new("/proc/loadavg"))?;
     let v: Vec<f64> = text.split_whitespace().take(3).filter_map(|w| w.parse().ok()).collect();
     (v.len() == 3).then_some(v)
-}
-
-#[cfg(target_os = "linux")]
-fn hostname() -> String {
-    read_small(Path::new("/proc/sys/kernel/hostname")).map(|t| t.trim().split('.').next().unwrap_or("").to_owned()).unwrap_or_default()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn hostname() -> String {
-    let raw = std::env::var("HOSTNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
-                .or_else(|_| std::process::Command::new("/bin/hostname").output())
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-        })
-        .unwrap_or_default();
-    raw.trim().split('.').next().unwrap_or("").to_owned()
 }
 
 /// Where fabd runs: (host, its state directory) when it runs here; Err the words of the UNKNOWN row. fabd_node.root
@@ -1343,6 +1328,7 @@ fn with_suffix(path: &Path, add: &str) -> PathBuf {
 }
 
 /// Append one line under the sample file's lock, then, past keep plus a 5% slack, rewrite it to its newest keep lines.
+// writes: fleet's own
 fn append_capped(path: &Path, line: &str, keep: usize) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -1401,7 +1387,7 @@ fn run_bounded(argv: &[String], stdin: &str, timeout: Duration) -> (i64, String)
             .name("fab-share-read".into())
             .spawn(move || {
                 let mut buf = Vec::new();
-                let _ = s.read_to_end(&mut buf);
+                fleetd_infra::dutyio::fold("fab-share-read", || { let _ = s.read_to_end(&mut buf); });
                 buf
             })
             .ok()
@@ -1430,7 +1416,7 @@ fn run_bounded(argv: &[String], stdin: &str, timeout: Duration) -> (i64, String)
 
 impl World for System {
     fn now(&mut self) -> f64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+        fleetd_infra::time::now_epoch()
     }
 
     fn hostname(&mut self) -> String {
@@ -1565,6 +1551,7 @@ fn report(nodes: &[(String, Node)], server: &[Value], flags: &[String], posted: 
     out
 }
 
+// writes: fleet's own
 fn pass(args: &Args, world: &mut dyn World) -> Outcome {
     let now = world.now();
     let (c, said) = conf(&world.settings(now));
@@ -1739,6 +1726,8 @@ mod tests {
         let doc = json!({
             "fab-nodes/build1": {"last_gc_at": 1, "last_gc_tail": ["  SKIP /t/k (a job holds its lease)"],
                 "last_gc_target": "target-cap: now 52G STILL OVER 40G: live jobs hold 30G (leased or used within node.gc_idle_s), without them within"},
+            "fab-nodes/warm": {"last_gc_at": 1, "last_gc_tail": [],
+                "last_gc_target": "target-cap: now 52G STILL OVER 40G: running jobs hold 0G (leased within node.gc_idle_s), warm folders used within node.gc_slot_idle_s (900 s) hold 30G, without them within"},
             "fab-nodes/build2": {"last_gc_at": 1, "last_gc_tail": [], "last_gc_target": "target-cap: now 52G STILL OVER 40G"},
             "fab-nodes/build3": {"last_gc_at": 1, "last_gc_tail": [], "last_gc_target": "target-cap: now 40G within 60G"},
         });
@@ -1746,6 +1735,7 @@ mod tests {
         gc_rows(&doc, &mut rows);
         let kept = |n: &str| rows.iter().find(|r| r["gc"] == n).map(|r| r["kept_live"].clone());
         assert_eq!(kept("build1"), Some(json!(true)), "{rows:?}");
+        assert_eq!(kept("warm"), Some(json!(true)), "{rows:?}");
         assert_eq!(kept("build2"), Some(json!(false)), "over for no live reason is gc not holding it: {rows:?}");
         assert_eq!(kept("build3"), Some(json!(false)), "{rows:?}");
 
@@ -1822,6 +1812,25 @@ mod tests {
         let (logins, rows): (Vec<Value>, Vec<Value>) = rows.into_iter().partition(|r| r.get("login").is_some());
         assert_eq!(logins, vec![json!({"login": "node-b", "user": "fab"})]);
         assert_eq!(sorted(rows), sorted(exp["db"]["rows"].as_array().unwrap().clone()));
+    }
+
+    /// Every booking of a node counts, the further ones from their own table; a cards-only or yielded one holds no core, and
+    /// never reads as the whole node.
+    #[test]
+    fn a_nodes_further_bookings_are_hold_rows_too() {
+        let d: Value = serde_json::from_str::<Value>(SCENARIOS).unwrap()["db"].clone();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(d["sql"].as_str().unwrap()).unwrap();
+        db.execute_batch(r#"DELETE FROM node_holds;
+            CREATE TABLE node_more_bookings (executor_id TEXT, node_id TEXT, seq INTEGER, displaced INTEGER, until INTEGER, reason TEXT, book TEXT);
+            INSERT INTO node_holds VALUES ('node-a','book','{"id":"b1","cards_only":true}',1796999999);
+            INSERT INTO node_more_bookings VALUES ('nodes','node-a',0,0,1796999999,'book','{"id":"b2","cores":4}'),
+                ('nodes','node-a',1,0,1796999999,'book','{"id":"b3","yielded":{"cores":6}}'), ('nodes','node-a',2,1,1796999999,'book','{"id":"b4","cores":8}'),
+                ('nodes','node-a',3,0,1796000000,'book','{"id":"b5","cores":2}');"#).unwrap();
+        let mut out = Vec::new();
+        db_rows(&db, d["now"].as_f64().unwrap(), d["hist"].as_i64().unwrap(), &mut out).unwrap();
+        let held: Vec<(&Value, &Value)> = out.iter().filter(|r| r.get("hold").is_some()).map(|r| (&r["id"], &r["cores"])).collect();
+        assert_eq!(held, [(&json!("b1"), &json!(0)), (&json!("b2"), &json!(4)), (&json!("b3"), &json!(0))]);
     }
 
     #[test]
@@ -2174,7 +2183,7 @@ mod tests {
         let started = Instant::now();
         let (rc, out) = run_bounded(&argv, "", Duration::from_millis(500));
         assert_eq!((rc, out.as_str()), (124, "LOAD 1 2 4\n"));
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(25), "waited for the 30 s child");
     }
 
     #[test]

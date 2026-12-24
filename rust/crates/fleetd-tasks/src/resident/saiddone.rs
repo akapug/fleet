@@ -185,7 +185,18 @@ fn deliver_due(
             reminded.insert(id.clone());
             continue;
         }
-        if now - at > knobs.remind_fresh_s {
+        let mut anchor = at;
+        if let Some(due_at) = py_float(row.get("due_at")).filter(|t| t.is_finite()) {
+            if due_at > now {
+                let wait = (due_at - now).max(1.0);
+                next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
+                continue;
+            }
+            // Its due moment has arrived: the age the freshness bound reads is from there, so the row a morning wrote
+            // for tonight is still fresh when tonight comes.
+            anchor = anchor.max(due_at);
+        }
+        if now - anchor > knobs.remind_fresh_s {
             reminded.insert(id.clone());
             continue;
         }
@@ -193,14 +204,10 @@ fn deliver_due(
         if turns < knobs.remind_after_turns {
             continue;
         }
-        if let Some(due_at) = py_float(row.get("due_at")).filter(|t| t.is_finite()) {
-            if due_at > now {
-                let wait = (due_at - now).max(1.0);
-                next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
-                continue;
-            }
-        }
-        let text = saiddone_due_text(turns, sentence, knobs.sentence_chars);
+        let text = fleetd_chat::store::address_dm_text(
+            seat,
+            &saiddone_due_text(turns, sentence, knobs.sentence_chars),
+        );
         let key = format!("said-done/{id}");
         match tell(seat, &text, &key) {
             Ok(()) => {
@@ -259,7 +266,7 @@ pub fn mount(bones: &Bones, global: &Path, tell: Tell) -> Result<(), String> {
         Mount {
             inputs: vec![Input::Event("promise.due".into())],
             due_in: None,
-            at_start: false,
+            at_start: true,
             doc: "reminds a seat once when a timed unstarted promise crosses due".into(),
             body: Box::new(DueSub::new(state, global.to_path_buf(), tell)),
         },
@@ -321,7 +328,7 @@ mod tests {
         let rows = sent.lock().unwrap().clone();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "seat-a");
-        assert_eq!(rows[0].1, saiddone_due_text(3, long, 40));
+        assert_eq!(rows[0].1, format!("@seat-a {}", saiddone_due_text(3, long, 40)));
         assert_eq!(rows[0].2, "said-done/p1");
 
         // Second pass on the same state must stay silent.

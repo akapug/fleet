@@ -5,6 +5,7 @@ use super::{
     Station, Stop, Ticket, Waiter, RC_OK, RC_REFUSED,
 };
 use super::exact_descends as exact_ancestor;
+use super::room::Room;
 use git::{short, Repo};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -107,7 +108,7 @@ impl Lander {
 
     fn batch_run(&self, req: &Batch<'_>, where_: &Path, root: &Path, summary: &mut Map<String, Value>, out: &mut Answer) -> i32 {
         let destination = (|| -> Result<(String, String, String, String), Stop> {
-            self.refuse_own_driver(where_, None)?;
+            self.refuse_own_driver(where_)?;
             let (remote, branch) = trunk_of(where_).map_err(|why| Stop::new("remote", why))?;
             // A train pushes its composed head to the trunk itself; a github_pr project's trunk moves only by its pull
             // requests' merges (lander/github_pr.rs), one lane at a time.
@@ -315,61 +316,37 @@ impl Lander {
 
     fn patch_member_bytes(&self, dest: &Dest, base: &str, name: &str, bytes: &[u8], n: usize, seat: Option<&str>) -> Result<String, String> {
         let s = self.settings();
-        let real = realpath(&dest.root);
-        let room = PathBuf::from(format!("{}-wt", real.to_string_lossy().trim_end_matches('/')))
-            .join("peeks")
-            .join(format!("batch-patch-{n}-{}", fleetd_infra::crypto::hex_encode(&random16())));
-        let made = (|| -> Result<String, String> {
-            if let Some(parent) = room.parent() {
-                use std::os::unix::fs::DirBuilderExt;
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)
-                    .map_err(|e| format!("{}: {e}", parent.display()))?;
-            }
-            let room_s = room.to_string_lossy().into_owned();
-            let added = git::run(&dest.root, &["worktree", "add", "-q", "--detach", &room_s, base], s.git_timeout, &[]);
-            if !added.ok() {
-                return Err(format!("its room did not check {} out: {}", short(base), added.said(s.said_chars)));
-            }
-            let mailbox = bytes.starts_with(b"From ");
-            let identity = super::commit_identity(&room, seat, s.git_timeout);
-            let env: Vec<(&str, &str)> = identity.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let ran = if mailbox {
-                let ran = git::run_input(&room, &["am", "-q", "--keep-cr"], s.git_timeout, &env, Some(bytes));
-                if !ran.ok() {
-                    git::run(&room, &["am", "--abort"], s.git_timeout, &[]);
-                }
-                ran
-            } else {
-                let ran = git::run_input(&room, &["apply", "--index", "--whitespace=nowarn"], s.git_timeout, &[], Some(bytes));
-                if ran.ok() {
-                    git::run(&room, &["commit", "-q", "-m", &format!("land batch: {name}")], s.git_timeout, &env)
-                } else {
-                    ran
-                }
-            };
+        let made = Room::open(&dest.root, &format!("batch-patch-{n}"), base, s.git_timeout, s.said_chars)?;
+        let room = made.path();
+        let mailbox = bytes.starts_with(b"From ");
+        let identity = super::commit_identity(room, seat, s.git_timeout);
+        let env: Vec<(&str, &str)> = identity.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let ran = if mailbox {
+            let ran = git::run_input(room, &["am", "-q", "--keep-cr"], s.git_timeout, &env, Some(bytes));
             if !ran.ok() {
-                return Err(format!("it does not apply to {}: {}", short(base), ran.said(s.said_chars)));
+                git::run(room, &["am", "--abort"], s.git_timeout, &[]);
             }
-            let head = git::run(&room, &["rev-parse", "HEAD"], s.git_timeout, &[]);
-            let tip = git::py_strip(&head.out).to_owned();
-            if !head.ok() || !git::is_oid(&tip) {
-                return Err(format!("git rev-parse HEAD failed: {}", head.said(s.said_chars)));
+            ran
+        } else {
+            let ran = git::run_input(room, &["apply", "--index", "--whitespace=nowarn"], s.git_timeout, &[], Some(bytes));
+            if ran.ok() {
+                git::run(room, &["commit", "-q", "-m", &format!("land batch: {name}")], s.git_timeout, &env)
+            } else {
+                ran
             }
-            if tip == base {
-                return Err(format!("it changes nothing on {}", short(base)));
-            }
-            Ok(tip)
-        })();
-        let room_s = room.to_string_lossy().into_owned();
-        git::run(&dest.root, &["worktree", "remove", "--force", &room_s], s.git_timeout, &[]);
-        if room.exists() {
-            let _ = std::fs::remove_dir_all(&room);
+        };
+        if !ran.ok() {
+            return Err(format!("it does not apply to {}: {}", short(base), ran.said(s.said_chars)));
         }
-        git::run(&dest.root, &["worktree", "prune"], s.git_timeout, &[]);
-        made
+        let head = git::run(room, &["rev-parse", "HEAD"], s.git_timeout, &[]);
+        let tip = git::py_strip(&head.out).to_owned();
+        if !head.ok() || !git::is_oid(&tip) {
+            return Err(format!("git rev-parse HEAD failed: {}", head.said(s.said_chars)));
+        }
+        if tip == base {
+            return Err(format!("it changes nothing on {}", short(base)));
+        }
+        Ok(tip)
     }
 
     #[allow(clippy::too_many_arguments)]

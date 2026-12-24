@@ -1,13 +1,16 @@
 package fabclient
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -161,6 +164,10 @@ func controlPath(door *Door) string {
 		return ""
 	}
 	where := fmt.Sprintf("%s|%s|%s|%s", door.User, door.Host, door.Port, routeSource(door.Host, door.Port))
+	// Calls that name a master of their own share one among themselves, apart from everyone else's.
+	if own := os.Getenv("FAB_DOOR_MASTER"); own != "" {
+		where += "|" + own
+	}
 	sum := sha256.Sum256([]byte(where))
 	p := fmt.Sprintf("%s/%s-%s", control, name, hex.EncodeToString(sum[:])[:16])
 	if len(p) > 107 {
@@ -169,16 +176,76 @@ func controlPath(door *Door) string {
 	return p
 }
 
-// dropMasterWait bounds the ssh -O exit that ends a silent master: transport.py drop_master's timeout.
+// masterUnit is the command that runs an ssh in a scope of its own, or nil where no user systemd answers. A var so
+// a test names its own.
+var masterUnit = func() []string {
+	run, err := exec.LookPath("systemd-run")
+	if err != nil {
+		return nil
+	}
+	if _, err := os.Stat(os.Getenv("XDG_RUNTIME_DIR") + "/bus"); err != nil {
+		return nil
+	}
+	return []string{run, "--user", "--scope", "--quiet", "--collect", "--slice=" + masterSlice, "--"}
+}
+
+// masterSlice holds those scopes: the tier the tools' own work runs in, with its CPU class and memory line. With no slice
+// named systemd puts a scope beside the desktop's apps, where the tier guard froze each connection and moved it here.
+// The slice itself and not one below it: a slice below it ends with its last scope, and a scope asked for meanwhile is refused.
+const masterSlice = "agents-tools.slice"
+
+// masterUnitOff is set once a scope was refused in this process: its next masters are made without one.
+var masterUnitOff atomic.Bool
+
+// masterStands says whether some process listens at path. ssh takes over the socket a killed master left, so that file
+// alone is no master.
+func masterStands(path string) bool {
+	st, err := os.Stat(path)
+	if err != nil || st.Mode()&os.ModeSocket == 0 {
+		return err == nil
+	}
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err == nil {
+		conn.Close()
+	}
+	return !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, os.ErrNotExist)
+}
+
+// inUnit waits for the unit's command to become ssh (systemd-run --scope execs it in place): not in once it ended before
+// that, late once it took longer than limit.
+func inUnit(pid int, runner string, limit time.Duration) (in, late bool) {
+	comm := filepath.Base(runner)
+	comm = "(" + comm[:min(len(comm), 15)] + ") "
+	for end := time.Now().Add(limit); ; time.Sleep(5 * time.Millisecond) {
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			return false, false
+		}
+		_, state, waiting := bytes.Cut(stat, []byte(comm))
+		if !waiting {
+			return true, false
+		}
+		if ended := bytes.HasPrefix(state, []byte("Z")); ended || time.Now().After(end) {
+			return false, !ended
+		}
+	}
+}
+
+// dropMasterWait bounds the ssh -O stop that retires a master: transport.py drop_master's timeout.
 const dropMasterWait = 5 * time.Second
 
-// dropMaster is transport.py's drop_master: end the master at path (ssh -O
-// exit on its own socket), and take the socket away if it would not go.
-func dropMaster(path string) {
+func dropMaster(path string, was ...os.FileInfo) {
 	if path == "" || strings.ContainsAny(path, "\r\n\x00") {
 		return
 	}
-	cmd := exec.Command(sshPath, "-F", "none", "-o", "ControlPath="+path, "-O", "exit", "--", "fabd-master")
+	var match os.FileInfo
+	if len(was) > 0 {
+		match = was[0]
+		if st, err := os.Lstat(path); err != nil || !os.SameFile(st, match) {
+			return
+		}
+	}
+	cmd := exec.Command(sshPath, "-F", "none", "-o", "ControlPath="+path, "-O", "stop", "--", "fabd-master")
 	cmd.Dir = "/"
 	if cmd.Start() == nil {
 		done := make(chan struct{})
@@ -192,9 +259,17 @@ func dropMaster(path string) {
 			<-done
 		}
 	}
-	if st, err := os.Lstat(path); err == nil && st.Mode()&os.ModeSocket != 0 {
+	if st, err := os.Lstat(path); err == nil && st.Mode()&os.ModeSocket != 0 && (match == nil || os.SameFile(st, match)) {
 		os.Remove(path)
 	}
+}
+
+// retireMaster is dropMaster for the master a call was on: a fresh one another caller made at path since is left standing.
+func retireMaster(path string, was os.FileInfo) {
+	if was == nil {
+		return
+	}
+	dropMaster(path, was)
 }
 
 // gateway is client.py's _Gateway: one ssh channel as a socket. fabd sees
@@ -251,16 +326,47 @@ func newGateway(door *Door, path string) (*gateway, error) {
 	defer here.Close() // net.FileConn dups the fd; the *os.File stays ours to close.
 	there := os.NewFile(uintptr(fds[1]), "fabc-there")
 
-	cmd := exec.Command(sshPath, sshArgv(door, path)...)
-	cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = "/", there, there, errf
-	for _, env := range os.Environ() {
-		if !strings.HasPrefix(env, "SSH_AUTH_SOCK=") && !strings.HasPrefix(env, "SSH_ASKPASS=") &&
-			!strings.HasPrefix(env, "SSH_ASKPASS_REQUIRE=") && !strings.HasPrefix(env, "DISPLAY=") {
-			cmd.Env = append(cmd.Env, env)
+	start := func(unit []string) (*exec.Cmd, error) {
+		argv := append(append(unit[:len(unit):len(unit)], sshPath), sshArgv(door, path)...)
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = "/", there, there, errf
+		for _, env := range os.Environ() {
+			if !strings.HasPrefix(env, "SSH_AUTH_SOCK=") && !strings.HasPrefix(env, "SSH_ASKPASS=") &&
+				!strings.HasPrefix(env, "SSH_ASKPASS_REQUIRE=") && !strings.HasPrefix(env, "DISPLAY=") {
+				cmd.Env = append(cmd.Env, env)
+			}
+		}
+		cmd.Env = append(cmd.Env, "SSH_ASKPASS_REQUIRE=never")
+		return cmd, cmd.Start()
+	}
+	var cmd *exec.Cmd
+	if limit := doorSetting(door, "master_unit_s"); path != "" && limit > 0 && !masterUnitOff.Load() && !masterStands(path) {
+		if unit := masterUnit(); unit != nil { // this call makes the master
+			made, err := start(unit)
+			in, late := false, false
+			if err == nil {
+				in, late = inUnit(made.Process.Pid, unit[0], seconds(limit))
+			}
+			if in {
+				cmd = made
+			} else {
+				if err == nil {
+					made.Process.Kill()
+					made.Wait()
+				}
+				errf.Truncate(0) // what the unit's command said is not ssh's
+				errf.Seek(0, io.SeekStart)
+				if late { // a manager in a reload answers no one for seconds: this call shares nothing, the next one asks again
+					path = ""
+				} else {
+					masterUnitOff.Store(true)
+				}
+			}
 		}
 	}
-	cmd.Env = append(cmd.Env, "SSH_ASKPASS_REQUIRE=never")
-	err = cmd.Start()
+	if cmd == nil {
+		cmd, err = start(nil)
+	}
 	there.Close() // the child holds its dup; the parent's copy is done
 	if err != nil {
 		return fail(err)
@@ -360,13 +466,13 @@ func (g *gateway) silentEnd() string {
 	rc := g.exitCode()
 	after := fmt.Sprintf("%ds", int64(time.Since(g.started).Round(time.Second)/time.Second))
 	if rc == 255 {
-		over := "its own connection"
+		over, held := "its own connection", ""
 		if g.shared {
-			over = "a shared connection"
+			over, held = "a shared connection", ", the process holding it here was stopped"
 		}
 		return fmt.Sprintf("ssh to the fabd door %s ended (rc 255) %s into the call on %s and said nothing: the door dropped "+
-			"the connection (a restart of fabd there closes every channel) or the route stopped answering ssh's keepalive; "+
-			"run it again, and if it repeats read the door fabd's log", g.where, after, over)
+			"the connection (a restart of fabd there closes every channel)%s or the route stopped answering ssh's keepalive; "+
+			"run it again, and if it repeats read the door fabd's log", g.where, after, over, held)
 	}
 	return fmt.Sprintf("the fabd door %s ended the channel (ssh rc %d) %s into the call before fabd answered, and said nothing",
 		g.where, rc, after)

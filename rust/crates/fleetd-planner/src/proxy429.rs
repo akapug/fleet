@@ -4,9 +4,9 @@
 //! COST. One streamed pass from a bisected offset (`fleetd_infra::tail::seek_since`), never the whole file: the ledger is
 //! gigabytes on the hub.
 
+use fleetd_infra::filecache::FileStamp;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -30,17 +30,7 @@ const SCAN_CACHE_MAX_EVENTS_PER_FILE: usize = 65_536;
 const SCAN_CACHE_MAX_BYTES: usize = 8 << 20;
 const FILE_LAST_CACHE_MAX: usize = 256;
 const PROXY429_PROBE_BYTES: usize = 64;
-const PROXY429_RACY_NS: i128 = 2_000_000_000;
 
-type FileStamp = (u64, u64, u64, i128, i128);
-
-fn file_stamp(meta: &std::fs::Metadata) -> (FileStamp, bool) {
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-    let settled = fleetd_infra::time::unix_now_ns()
-        .is_some_and(|now| now - mtime_ns.max(ctime_ns) > PROXY429_RACY_NS);
-    ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
-}
 
 #[derive(Clone)]
 enum CachedRow {
@@ -349,15 +339,15 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
         let mut append_candidate: Option<ScanAppendCandidate> = None;
         let pre_meta = match std::fs::symlink_metadata(&seg.path) {
             Ok(meta) if meta.file_type().is_file() => {
-                let (stamp, settled) = file_stamp(&meta);
+                let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
                 if let Ok(mut cache) = scan_window_cache().lock() {
                     if let Some(entry) = cache.entries.get(&seg.path) {
                         if settled
                             && entry.stamp == stamp
-                            && entry.cursor == stamp.2
+                            && entry.cursor == stamp.len
                             && since >= entry.covered_since
                         {
-                            let span = stamp.2.saturating_sub(entry.base_offset);
+                            let span = stamp.len.saturating_sub(entry.base_offset);
                             if total_span.saturating_add(span) <= SPAN_MAX_BYTES {
                                 total_span = total_span.saturating_add(span);
                                 let rows = entry.rows.clone();
@@ -372,14 +362,14 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
                                 }
                                 continue;
                             }
-                        } else if entry.stamp.0 == stamp.0
-                            && entry.stamp.1 == stamp.1
-                            && (stamp.2 > entry.cursor || (stamp.2 == entry.cursor && entry.stamp == stamp))
+                        } else if entry.stamp.dev == stamp.dev
+                            && entry.stamp.ino == stamp.ino
+                            && (stamp.len > entry.cursor || (stamp.len == entry.cursor && entry.stamp == stamp))
                             && entry.cursor > 0
                             && !entry.tail_probe.is_empty()
                             && entry.cursor >= entry.tail_probe.len() as u64
                             && since >= entry.covered_since
-                            && stamp.2.saturating_sub(entry.base_offset) <= SPAN_MAX_BYTES
+                            && stamp.len.saturating_sub(entry.base_offset) <= SPAN_MAX_BYTES
                         {
                             append_candidate = Some(ScanAppendCandidate {
                                 stamp: entry.stamp,
@@ -425,7 +415,7 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
             return Err(format!("{} is not a regular file", seg.path.display()));
         }
         let flen = meta.len();
-        let (fstamp, _) = file_stamp(&meta);
+        let (fstamp, _) = fleetd_infra::filecache::meta_stamp(&meta);
 
         // Incremental O(delta) append fast path for active segments (64-byte tail-probe verified).
         if let Some(ScanAppendCandidate {
@@ -438,7 +428,7 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
         }) = append_candidate
         {
             let probe_len = prev_probe.len();
-            let same_inode = fstamp.0 == prev_stamp.0 && fstamp.1 == prev_stamp.1;
+            let same_inode = fstamp.dev == prev_stamp.dev && fstamp.ino == prev_stamp.ino;
             let span = flen.saturating_sub(base_offset);
             if same_inode
                 && (flen > prev_cursor || (flen == prev_cursor && fstamp == prev_stamp))
@@ -498,7 +488,7 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
                                 let new_probe = probe_slice[probe_slice.len() - keep_p..].to_vec();
                                 let approx_bytes = seg_approx_bytes(&seg.path, new_probe.len(), &rows);
                                 if std::fs::symlink_metadata(&seg.path)
-                                    .is_ok_and(|m| m.file_type().is_file() && file_stamp(&m).0 == fstamp)
+                                    .is_ok_and(|m| m.file_type().is_file() && fleetd_infra::filecache::meta_stamp(&m).0 == fstamp)
                                 {
                                     if let Ok(mut cache) = scan_window_cache().lock() {
                                         cache.insert(
@@ -598,7 +588,7 @@ fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowSca
             && pos == flen
             && pre_meta == Some(fstamp)
             && std::fs::symlink_metadata(&seg.path)
-                .is_ok_and(|m| m.file_type().is_file() && file_stamp(&m).0 == fstamp)
+                .is_ok_and(|m| m.file_type().is_file() && fleetd_infra::filecache::meta_stamp(&m).0 == fstamp)
         {
             let approx_bytes = seg_approx_bytes(&seg.path, tail_ring.len(), &cached_rows);
             if let Ok(mut cache) = scan_window_cache().lock() {
@@ -843,7 +833,7 @@ fn file_last_scan(
     mtime: f64,
     eff_most: u64,
 ) -> Result<FileLastScan, String> {
-    let said = |e: std::io::Error| format!("proxy log {} did not read ({})", path.display(), crate::key429::proxylog::io_kind(&e));
+    let said = |e: std::io::Error| format!("proxy log {} did not read ({})", path.display(), fleetd_infra::unit_census::io_class(&e));
     let floor = size.saturating_sub(eff_most);
     let mut end = size;
     let mut tail_probe = Vec::new();
@@ -882,7 +872,7 @@ fn file_last(path: &Path, most: u64) -> Result<(Option<Option<u16>>, f64), Strin
     let mut append_candidate: Option<FileLastAppendCandidate> = None;
     let pre = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => {
-            let (stamp, settled) = file_stamp(&meta);
+            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
             if let Ok(mut cache) = file_last_cache().lock() {
                 if let Some(entry) = cache.entries.get(&key) {
                     if settled && entry.stamp == stamp {
@@ -894,16 +884,16 @@ fn file_last(path: &Path, most: u64) -> Result<(Option<Option<u16>>, f64), Strin
                         }
                         return Ok(out);
                     }
-                    let same_inode = entry.stamp.0 == stamp.0 && entry.stamp.1 == stamp.1;
+                    let same_inode = entry.stamp.dev == stamp.dev && entry.stamp.ino == stamp.ino;
                     let grew_or_same_stamp =
-                        stamp.2 > entry.stamp.2 || (stamp.2 == entry.stamp.2 && entry.stamp == stamp);
-                    let delta = stamp.2.saturating_sub(entry.stamp.2);
+                        stamp.len > entry.stamp.len || (stamp.len == entry.stamp.len && entry.stamp == stamp);
+                    let delta = stamp.len.saturating_sub(entry.stamp.len);
                     if same_inode
                         && grew_or_same_stamp
                         && delta < eff_most
                         && !entry.tail_probe.is_empty()
                         && entry.tail_probe.ends_with(b"\n")
-                        && entry.stamp.2 >= entry.tail_probe.len() as u64
+                        && entry.stamp.len >= entry.tail_probe.len() as u64
                     {
                         append_candidate = Some(FileLastAppendCandidate {
                             stamp: entry.stamp,
@@ -922,7 +912,7 @@ fn file_last(path: &Path, most: u64) -> Result<(Option<Option<u16>>, f64), Strin
         }
     };
 
-    let said = |e: std::io::Error| format!("proxy log {} did not read ({})", path.display(), crate::key429::proxylog::io_kind(&e));
+    let said = |e: std::io::Error| format!("proxy log {} did not read ({})", path.display(), fleetd_infra::unit_census::io_class(&e));
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     let mut f = match fleetd_infra::fs::open_no_follow(path, &mut opts, true) {
@@ -943,7 +933,7 @@ fn file_last(path: &Path, most: u64) -> Result<(Option<Option<u16>>, f64), Strin
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0.0, |d| d.as_secs_f64());
-    let (fstamp, _) = file_stamp(&meta);
+    let (fstamp, _) = fleetd_infra::filecache::meta_stamp(&meta);
 
     if let Some(FileLastAppendCandidate {
         stamp: prev_stamp,
@@ -952,16 +942,16 @@ fn file_last(path: &Path, most: u64) -> Result<(Option<Option<u16>>, f64), Strin
         answer_offset: prev_offset,
     }) = append_candidate
     {
-        let same_inode = fstamp.0 == prev_stamp.0 && fstamp.1 == prev_stamp.1;
+        let same_inode = fstamp.dev == prev_stamp.dev && fstamp.ino == prev_stamp.ino;
         let probe_len = prev_probe.len();
         if same_inode
-            && (size > prev_stamp.2 || (size == prev_stamp.2 && fstamp == prev_stamp))
+            && (size > prev_stamp.len || (size == prev_stamp.len && fstamp == prev_stamp))
             && probe_len > 0
-            && prev_stamp.2 >= probe_len as u64
+            && prev_stamp.len >= probe_len as u64
         {
-            let delta = size - prev_stamp.2;
+            let delta = size - prev_stamp.len;
             if delta < eff_most {
-                let read_start = prev_stamp.2 - probe_len as u64;
+                let read_start = prev_stamp.len - probe_len as u64;
                 if let Ok(need) = usize::try_from(size - read_start) {
                     let mut patch = vec![0u8; need];
                     if f.seek(SeekFrom::Start(read_start)).is_ok()
@@ -972,7 +962,7 @@ fn file_last(path: &Path, most: u64) -> Result<(Option<Option<u16>>, f64), Strin
                         let keep_p = PROXY429_PROBE_BYTES.min(patch.len());
                         let new_probe = patch[patch.len() - keep_p..].to_vec();
                         let new_floor = size.saturating_sub(eff_most);
-                        let resolved = match newest_with_offset(appended, prev_stamp.2) {
+                        let resolved = match newest_with_offset(appended, prev_stamp.len) {
                             Some((got, off)) => Some((Some(got), Some(off))),
                             None if prev_answer.is_none() => Some((None, None)),
                             None if prev_offset.is_some_and(|off| off > new_floor || (new_floor == 0 && off == 0)) => {
@@ -982,7 +972,7 @@ fn file_last(path: &Path, most: u64) -> Result<(Option<Option<u16>>, f64), Strin
                         };
                         if let Some((answer, answer_offset)) = resolved {
                             if std::fs::symlink_metadata(path)
-                                .is_ok_and(|m| m.file_type().is_file() && file_stamp(&m).0 == fstamp)
+                                .is_ok_and(|m| m.file_type().is_file() && fleetd_infra::filecache::meta_stamp(&m).0 == fstamp)
                             {
                                 if let Ok(mut cache) = file_last_cache().lock() {
                                     cache.insert(
@@ -1016,7 +1006,7 @@ fn file_last(path: &Path, most: u64) -> Result<(Option<Option<u16>>, f64), Strin
     };
     if pre == Some(fstamp)
         && std::fs::symlink_metadata(path)
-            .is_ok_and(|m| m.file_type().is_file() && file_stamp(&m).0 == fstamp)
+            .is_ok_and(|m| m.file_type().is_file() && fleetd_infra::filecache::meta_stamp(&m).0 == fstamp)
     {
         if let Ok(mut cache) = file_last_cache().lock() {
             cache.insert(

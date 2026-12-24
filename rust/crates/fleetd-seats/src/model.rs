@@ -5,6 +5,7 @@ use super::{
 };
 use crate::host::{keys, Gated, PaneHost, Settings as _, Typed};
 use fleetd_infra::duty::{Call, CliAnswer};
+use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,8 @@ use std::path::{Path, PathBuf};
 pub const USAGE: &str = "usage: fleet seat model [<seat> [<model>]] [--dry-run] [--json] [--because TEXT]\n\
 Bare, each seat's recorded launch model beside the model its transcript says it runs; a mismatch is flagged.\n\
 With a seat and a model, the model is recorded as the seat's launch model and applied live when the window it \
-moves to holds the session's tokens, else at the session's next compact boundary. Nothing is changed by help.";
+moves to holds the session's tokens, else at the session's next turn end or compact boundary that can take it. Nothing \
+is changed by help.";
 
 const SUFFIX_KEY: &str = "seat.model_window_suffix";
 const WIDE_KEY: &str = "seat.model_window_wide";
@@ -88,10 +90,6 @@ impl Knobs {
             },
         })
     }
-}
-
-fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
 fn text<'a>(record: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -276,7 +274,7 @@ fn cached_probe(global: &Path, record: &Map<String, Value>, model: &str, k: &Kno
         if let Some(w) = named_window(k, model) { return (Some(w), WINDOWS_KEY.into()); }
     }
     let key = format!("{}{}|{model}", if proxy { "proxy:" } else { "" }, account_home.unwrap_or(""));
-    let at = now();
+    let at = crate::record::now_epoch();
     let path = probes_path(global);
     let mut held = read_object(&path).unwrap_or_default();
     if let Some(Value::Object(row)) = held.get(&key) {
@@ -318,13 +316,19 @@ fn transcript(record: &Map<String, Value>, k: &Knobs) -> Result<Vec<String>, Str
     crate::gather::tail_lines(&path, k.tail_bytes).ok_or_else(|| "transcript vanished or could not be read".to_owned())
 }
 
+/// A transcript row's own time. Claude Code writes it to the millisecond, which fleet's whole-second reader
+/// (`parse_ts_epoch`) refuses: read so, no served turn ever came after a typed switch.
+fn stamp(row: &Map<String, Value>) -> Option<f64> {
+    let at = row.get("timestamp").and_then(Value::as_str)?;
+    UtcTimestamp::parse_iso_utc(at).map(UtcTimestamp::as_unix_f64)
+}
+
 fn attached_model(lines: &[String], since: Option<f64>) -> Option<String> {
     for line in lines.iter().rev() {
         if !line.contains("\"attachment\"") || !line.contains("\"model\"") { continue; }
         let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else { continue };
         if let Some(since) = since {
-            let stamp = row.get("timestamp").and_then(Value::as_str).and_then(fleetd_infra::time::parse_ts_epoch);
-            if stamp.is_none_or(|s| s <= since) { continue; }
+            if stamp(&row).is_none_or(|s| s <= since) { continue; }
         }
         let Some(att) = row.get("attachment").and_then(Value::as_object) else { continue };
         if att.get("type").and_then(Value::as_str) == Some("model") {
@@ -336,30 +340,66 @@ fn attached_model(lines: &[String], since: Option<f64>) -> Option<String> {
     None
 }
 
-/// `fleet seat model`'s live column: the seat's own transcript ([`live_model`]), else its launch line's `--model`; (None,
-/// why) when neither reads. The commit-msg door's `Fleet-Model` trailer reads the same transcript reader
+/// `fleet seat model`'s live column: the seat's own transcript ([`served_in`]), else its launch line's `--model`; no model
+/// and why when neither reads. The commit-msg door's `Fleet-Model` trailer reads the same transcript rows
 /// ([`fleetd_infra::transcript::served_model`]) bound to the committing session, and never a launch line.
-fn live(record: &Map<String, Value>, k: &Knobs) -> (Option<String>, String) {
-    match live_model(record, k) {
-        (None, why) => match launch_model(record) {
-            Some(lm) => (Some(lm), "launch line --model".to_owned()),
-            None => (None, why),
-        },
-        found => found,
+struct Live { model: Option<String>, source: String, at: Option<f64>, tokens: Option<i64>, served: bool }
+
+fn live(record: &Map<String, Value>, k: &Knobs) -> Live {
+    let read = transcript(record, k);
+    let served = read.as_ref().ok().and_then(|lines| served_in(lines));
+    let tokens = read.as_ref().ok().and_then(|lines| tokens_in(lines));
+    match (served, read, launch_model(record)) {
+        (Some((model, at)), ..) => Live { model: Some(model), source: SERVED.into(), at, tokens, served: true },
+        (None, _, Some(line)) => Live { model: Some(line), source: "launch line --model".into(), at: None, tokens, served: false },
+        (None, Err(why), None) => Live { model: None, source: why, at: None, tokens, served: false },
+        (None, Ok(_), None) => Live { model: None, source: UNSERVED.into(), at: None, tokens, served: false },
     }
 }
 
-/// The model the seat's own transcript says it ANSWERED with: the newest main-chain assistant row's `message.model` ([`fleetd_infra::transcript::newest_main_model`]); unreadable is UNKNOWN.
+const SERVED: &str = "transcript assistant message";
+const UNSERVED: &str = "the transcript carries no main-chain assistant model";
+
+/// The newest main-chain answer among `lines`: the model that served it, and when.
+fn served_in(lines: &[String]) -> Option<(String, Option<f64>)> {
+    lines.iter().rev().find_map(|line| {
+        let model = fleetd_infra::transcript::assistant_model(line)?;
+        Some((model, serde_json::from_str::<Map<String, Value>>(line).ok().as_ref().and_then(stamp)))
+    })
+}
+
+/// Whether a turn served by `served` ran the model `wanted` names. Claude Code writes the served id without the window
+/// suffix, and a record may name a tier by its alias, so neither is a difference; the window is judged by its own
+/// evidence ([`window_said`]).
+fn served_as(k: &Knobs, wanted: &str, served: &str) -> bool {
+    let bare = |m: &str| m.strip_suffix(k.suffix.as_str()).unwrap_or(m).to_owned();
+    crate::recipe::same_model(&bare(&canonical_model(k, wanted)), &bare(served))
+}
+
+/// What proves the wide window a record names: only a session already past the base window; else UNKNOWN.
+fn window_said(k: &Knobs, recorded: Option<&str>, live: &Live) -> Option<String> {
+    recorded.filter(|r| live.served && !k.suffix.is_empty() && r.ends_with(&k.suffix))?;
+    Some(match live.tokens {
+        Some(t) if t > k.base => format!("wider than {}: the session carries {t} tokens", k.base),
+        _ => "UNKNOWN: a served id names no window".to_owned(),
+    })
+}
+
+/// The model the seat's own transcript says it ANSWERED with: the newest main-chain assistant row's `message.model` ([`served_in`]); unreadable is UNKNOWN.
 fn live_model(record: &Map<String, Value>, k: &Knobs) -> (Option<String>, String) {
     let lines = match transcript(record, k) { Ok(l) => l, Err(why) => return (None, why) };
-    match fleetd_infra::transcript::newest_main_model(lines.iter().map(String::as_str)) {
-        Some(m) => (Some(m), "transcript assistant message".into()),
-        None => (None, "the transcript carries no main-chain assistant model".into()),
+    match served_in(&lines) {
+        Some((m, _)) => (Some(m), SERVED.into()),
+        None => (None, UNSERVED.into()),
     }
 }
 
 fn context_tokens(record: &Map<String, Value>, k: &Knobs) -> (Option<i64>, Option<String>) {
     let lines = match transcript(record, k) { Ok(l) => l, Err(why) => return (None, Some(why)) };
+    match tokens_in(&lines) { Some(t) => (Some(t), None), None => (None, Some("the transcript carries no assistant usage".into())) }
+}
+
+fn tokens_in(lines: &[String]) -> Option<i64> {
     for line in lines.iter().rev() {
         if !line.contains("\"usage\"") { continue; }
         let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else { continue };
@@ -367,9 +407,9 @@ fn context_tokens(record: &Map<String, Value>, k: &Knobs) -> (Option<i64>, Optio
         let Some(usage) = row.get("message").and_then(|m| m.get("usage")).and_then(Value::as_object) else { continue };
         let total: i64 = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter()
             .filter_map(|key| usage.get(*key).and_then(Value::as_i64)).sum();
-        if total != 0 { return (Some(total), None); }
+        if total != 0 { return Some(total); }
     }
-    (None, Some("the transcript carries no assistant usage".into()))
+    None
 }
 
 fn context_window(record: &Map<String, Value>, k: &Knobs, observed: i64) -> (i64, String) {
@@ -429,6 +469,7 @@ fn read_object(path: &Path) -> Option<Map<String, Value>> {
     match fleetd_infra::json::decode::<Value>(&bytes).ok()? { Value::Object(m) => Some(m), _ => None }
 }
 
+// writes: fleet's own
 fn write_object(path: &Path, doc: &Map<String, Value>) -> Result<(), String> {
     if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
     let bytes = serde_json::to_vec(doc).map_err(|e| e.to_string())?;
@@ -440,15 +481,49 @@ fn pending(global: &Path, seat: &str) -> Option<Map<String, Value>> {
     read_object(&path).filter(|row| crate::pytext::py_truthy(row.get("model")))
 }
 
-struct Intent<'a> { model: &'a str, window: Option<i64>, why: &'a str, by: Option<&'a str>, because: Option<&'a str>, previous: Option<Value>, phase: &'a str }
+/// `served` is the model serving the seat when the switch was asked for, so a third model served later reads as a person's
+/// choice; `marks` are the moments already reached ([`TYPED`], [`REFUSED`], [`TOLD`]).
+struct Intent<'a> { model: &'a str, window: Option<i64>, why: &'a str, by: Option<&'a str>, because: Option<&'a str>, previous: Option<Value>, phase: &'a str, served: Option<&'a str>, marks: &'a [&'a str] }
+
+/// The pane took `/model`; the row waits for a turn the new model serves.
+const TYPED: &str = "typed_at";
+/// The pane refused the switch: no turn end tries it again, only a compact boundary.
+const REFUSED: &str = "refused_at";
+/// Someone who can act heard why.
+const TOLD: &str = "told_at";
+/// A compact boundary passed with the switch still pending.
+const COMPACTED: &str = "compacted_at";
 
 fn set_pending(global: &Path, seat: &str, i: Intent<'_>) -> Result<(), String> {
     let path = checked_state_path(global, seat)?;
-    let row = json!({"v": 1, "seat": seat, "model": i.model, "window": i.window, "because": i.because.filter(|b| !b.is_empty()),
-                     "why": i.why, "model_chosen_by": i.by, "phase": i.phase, "previous_model": i.previous.unwrap_or(Value::Null), "at": now()});
-    write_object(&path, row.as_object().expect("a pending row is an object"))
+    let at = crate::record::now_epoch();
+    let mut row = json!({"v": 1, "seat": seat, "model": i.model, "window": i.window, "because": i.because.filter(|b| !b.is_empty()),
+                     "why": i.why, "model_chosen_by": i.by, "phase": i.phase, "previous_model": i.previous.unwrap_or(Value::Null), "served": i.served, "at": at});
+    let row = row.as_object_mut().expect("a pending row is an object");
+    for mark in i.marks { row.insert((*mark).into(), json!(at)); }
+    write_object(&path, row)
 }
 
+/// Change `seat`'s row only while it is still the switch `was` read: a newer ask that replaced it stands untouched.
+fn update_pending(global: &Path, seat: &str, was: &Map<String, Value>, change: impl FnOnce(&mut Map<String, Value>)) -> Result<(), String> {
+    let path = checked_state_path(global, seat)?;
+    let Some(mut row) = pending(global, seat).filter(|r| r.get("at") == was.get("at") && r.get("model") == was.get("model")) else { return Ok(()) };
+    change(&mut row);
+    write_object(&path, &row)
+}
+
+/// One attempt at a seat's switch at a time: a turn end and a compact boundary can fall within one turn wait. The later
+/// moment waits `wait_s` for the earlier one and reads the row it left: turned away, it was lost, and a seat that then
+/// rests has no next turn end to clear its row.
+fn attempt_lock(global: &Path, seat: &str, wait_s: f64) -> Result<fleetd_infra::fs::LockGuard, String> {
+    let path = checked_state_path(global, seat)?.with_extension("lock");
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
+    let now = std::time::Instant::now();
+    let deadline = now.checked_add(safe_duration_secs(wait_s)).unwrap_or(now);
+    fleetd_infra::fs::LockGuard::exclusive_until(&path, deadline, safe_duration_secs(READ_TICK_S)).map_err(|e| format!("another attempt at this switch is running ({e})"))
+}
+
+// writes: fleet's own
 fn clear_pending(global: &Path, seat: &str) {
     if let Ok(path) = checked_state_path(global, seat) {
         let _ = std::fs::remove_file(path);
@@ -473,6 +548,31 @@ fn sleep(s: f64) {
     }
 }
 
+/// Why a live apply did not end in a switch the pane showed.
+enum Unapplied {
+    /// The moment was wrong (an open turn, a person in the pane, a hold): the next turn end may take it.
+    Wait(String),
+    /// The pane was asked and did not take it.
+    Refused(String),
+    /// Confirmed, but the pane did not show the model: the next served turn decides.
+    Unproven(String),
+}
+
+/// Whether the seat's own turn is over: IDLE, or WORKING on what outlives a turn (its helpers, a background shell).
+/// Those hold a rest or a close, never a `/model`: the composer is free and a helper keeps its own model. A lead
+/// with helpers is WORKING at nearly every turn end, so asking for IDLE alone never typed its switch.
+fn turn_over(state: Option<&str>, record: &Map<String, Value>, k: &Knobs) -> bool {
+    let ended = || {
+        let path = crate::facts::newest_transcript(text(record, "config_home")?, text(record, "session")?)?;
+        crate::working::ending(&path, k.tail_bytes)
+    };
+    match state {
+        Some("IDLE") => true,
+        Some(crate::working::WORKING) => matches!(ended(), Some(crate::working::Ending::Ended)),
+        _ => false,
+    }
+}
+
 fn turn_end_ready(duty: &SeatsDuty, host: &dyn PaneHost, record: &Map<String, Value>, k: &Knobs, wait: bool) -> Result<String, String> {
     if !matches!(text(record, "harness"), Some(crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY)) {
         return Err("only Claude Code's known model command may be typed".into());
@@ -482,10 +582,10 @@ fn turn_end_ready(duty: &SeatsDuty, host: &dyn PaneHost, record: &Map<String, Va
         .unwrap_or_else(std::time::Instant::now);
     loop {
         let (turn, turn_why) = match text(record, "session") {
-            Some(session) => duty.session_turn(session, now(), record),
+            Some(session) => duty.session_turn(session, crate::record::now_epoch(), record),
             None => (None, "the record names no session".to_owned()),
         };
-        let why = if turn == Some("IDLE") {
+        let why = if turn_over(turn, record, k) {
             let live = text(record, "handle").filter(|h| host.list(None).is_ok_and(|rows| rows.iter().any(|p| p.handle == *h && p.live())));
             match live { Some(handle) => return Ok(handle.to_owned()), None => "no live pane is the seat's".to_owned() }
         } else {
@@ -496,6 +596,11 @@ fn turn_end_ready(duty: &SeatsDuty, host: &dyn PaneHost, record: &Map<String, Va
         let tick = if k.quiet_s >= 2.0 { TURN_WAIT_TICK_S } else { READ_TICK_S };
         sleep(tick.min(remaining));
     }
+}
+
+/// [`turn_end_ready`] now, for the other command fleet types at a turn end (`/rename`, SeatsDuty::rename_session).
+pub(crate) fn turn_ended(duty: &SeatsDuty, host: &dyn PaneHost, record: &Map<String, Value>) -> Result<(), String> {
+    turn_end_ready(duty, host, record, &Knobs::read(&duty.global_dir)?, false).map(|_| ())
 }
 
 /// The word Claude Code's `/model` takes for `model`: the tier alias `seat.model_tier_models` maps to exactly this
@@ -511,84 +616,99 @@ fn pane_form(k: &Knobs, model: &str) -> String {
 
 /// The line where Claude Code says it kept its model (`Kept model as …`) in answer to THIS attempt: only below the last `/model <typed>` echo in the tail.
 fn kept_model(tail: &str, typed: &str) -> Option<String> {
-    let echo = format!("/model {typed}");
-    let lines: Vec<&str> = tail.lines().collect();
-    let ours = lines.iter().rposition(|l| l.trim_end().ends_with(echo.as_str()))?;
-    lines[ours + 1..].iter().find(|l| l.contains("Kept model")).map(|l| format!("the harness kept its model ({}): `/model {typed}` was not taken", l.trim()))
+    answered(tail, typed).find(|l| l.contains("Kept model")).map(|l| format!("the harness kept its model ({}): `/model {typed}` was not taken", l.trim()))
 }
 
-fn send(duty: &SeatsDuty, host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, model: &str, window: Option<i64>, k: &Knobs) -> Result<String, String> {
-    let handle = turn_end_ready(duty, host, record, k, true)?;
+/// Claude Code's `Set model to …` naming `family` in answer to THIS attempt. It asks "Switch model?" only when the switch
+/// would lose a warm cache (2.1.356: "This conversation is cached for the current model"), so after a compaction or a
+/// quiet hour this line is the whole answer.
+fn set_model(tail: &str, typed: &str, family: &str) -> bool {
+    answered(tail, typed).any(|l| l.contains("Set model to") && model_family(l).contains(family))
+}
+
+/// The lines below the last `/model <typed>` echo in the tail; none before the echo shows.
+fn answered<'a>(tail: &'a str, typed: &str) -> impl Iterator<Item = &'a str> {
+    let echo = format!("/model {typed}");
+    let lines: Vec<&str> = tail.lines().collect();
+    let from = lines.iter().rposition(|l| l.trim_end().ends_with(echo.as_str())).map_or(lines.len(), |at| at + 1);
+    lines.into_iter().skip(from)
+}
+
+fn send(duty: &SeatsDuty, host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, model: &str, window: Option<i64>, k: &Knobs) -> Result<String, Unapplied> {
+    use Unapplied::{Refused, Unproven, Wait};
+    let handle = turn_end_ready(duty, host, record, k, true).map_err(Wait)?;
     // A second read closes the turn -> send gap; no screen substring alone authorizes a model switch.
-    turn_end_ready(duty, host, record, k, false).map_err(|why| format!("the turn/composer changed before send: {why}"))?;
+    turn_end_ready(duty, host, record, k, false).map_err(|why| Wait(format!("the turn/composer changed before send: {why}")))?;
     if let Some(window) = window {
         let (latest, why) = context_tokens(record, k);
         if latest.is_none_or(|t| t > window) {
-            return Err(format!("the current context no longer fits the target window{}", why.map_or_else(|| format!(" ({} > {window})", py_num(latest)), |w| format!(": {w}"))));
+            return Err(Wait(format!("the current context no longer fits the target window{}", why.map_or_else(|| format!(" ({} > {window})", py_num(latest)), |w| format!(": {w}")))));
         }
     }
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     let register = duty.register();
-    let holds = DutyHolds { duty, register: &register, waking: None };
+    let holds = DutyHolds { duty, register: &register, waking: None, asking: None };
     let gated = Gated::new(host, Some(&holds), hs.number("seats.presence_settle_s").unwrap_or(2.0))
         .with_harness(text(record, "harness"));
     let typed = pane_form(k, model);
     match gated.type_into(seat, &handle, &format!("/model {typed}"), &mut sleep) {
         Typed::Sent => {}
-        Typed::Held { why, .. } => return Err(format!("the seat is held: {why}")),
-        Typed::Present(why) => return Err(format!("a person is present in its pane ({why})")),
-        Typed::Refused(why) => return Err(why),
+        Typed::Held { why, .. } => return Err(Wait(format!("the seat is held: {why}"))),
+        Typed::Present(why) => return Err(Wait(format!("a person is present in its pane ({why})"))),
+        Typed::Refused(why) => return Err(Refused(why)),
     }
-    let pane = |e: crate::host::HostError| format!("the model pane failed during the guarded apply (HostError: {e})");
+    let pane = |e: crate::host::HostError| Refused(format!("the model pane failed during the guarded apply (HostError: {e})"));
     let escape = || keys::type_key(host, &handle, ESCAPE).map_err(pane);
     let family = model_family(model);
+    let shown = || format!("confirmed `/model {typed}` and read the actual model on the pane");
     let mut confirmed = false;
     for _ in 0..CONFIRM_READS {
         let tail = host.tail(&handle, CONFIRM_TAIL).map_err(pane)?;
         if let Some(why) = kept_model(&tail, &typed) {
             escape()?;
-            return Err(why);
+            return Err(Refused(why));
         }
+        if set_model(&tail, &typed, &family) { return Ok(shown()); }
         if tail.contains("Switch model?") {
             if !tail.lines().filter(|l| l.contains("Yes, switch to")).any(|l| model_family(l).contains(&family)) {
                 escape()?;
-                return Err("unexpected model choice in the confirmation".into());
+                return Err(Refused("unexpected model choice in the confirmation".into()));
             }
             confirmed = true;
             break;
         }
         if tail.contains("Select a model") || tail.contains("Use /model") {
             escape()?;
-            return Err("unexpected model choice rather than the confirmation".into());
+            return Err(Refused("unexpected model choice rather than the confirmation".into()));
         }
         sleep(READ_TICK_S);
     }
     if !confirmed {
         escape()?;
-        return Err("the harness offered no exact switch confirmation".into());
+        return Err(Refused("the harness offered no exact switch confirmation".into()));
     }
     keys::type_key(host, &handle, ENTER).map_err(pane)?;
     for _ in 0..CONFIRM_READS {
         let tail = host.tail(&handle, READBACK_TAIL).map_err(pane)?;
         if let Some(why) = kept_model(&tail, &typed) {
             escape()?;
-            return Err(why);
+            return Err(Refused(why));
         }
-        if !tail.contains("Switch model?") && tail.lines().any(|l| model_family(l).starts_with(&family)) {
-            return Ok(format!("confirmed `/model {typed}` and read the actual model on the pane"));
+        if set_model(&tail, &typed, &family) || !tail.contains("Switch model?") && tail.lines().any(|l| model_family(l).starts_with(&family)) {
+            return Ok(shown());
         }
         sleep(READ_TICK_S);
     }
-    Err("the requested model was not displayed after confirmation".into())
+    Err(Unproven("the requested model was not displayed after confirmation".into()))
 }
 
-fn safe_send(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, model: &str, window: Option<i64>, k: &Knobs) -> Result<String, String> {
-    let host = resolve_host(duty, text(record, "pane_host"), "model")?;
+fn safe_send(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, model: &str, window: Option<i64>, k: &Knobs) -> Result<String, Unapplied> {
+    let host = resolve_host(duty, text(record, "pane_host"), "model").map_err(Unapplied::Refused)?;
     send(duty, host.as_ref(), seat, record, model, window, k)
 }
 
 fn verified(duty: &SeatsDuty, seat: &str, model: &str, because: Option<&str>, by: Option<&str>) -> Option<String> {
-    let at = now();
+    let at = crate::record::now_epoch();
     let settings = start_settings(&duty.global_dir);
     let wrote = duty.register().update_map(seat, |current| {
         // A proxy seat's `model` moves only when it is no alias of its own (moves_model).
@@ -606,7 +726,7 @@ fn verified(duty: &SeatsDuty, seat: &str, model: &str, because: Option<&str>, by
     }
 }
 
-fn record_live_selection(duty: &SeatsDuty, seat: &str, since: Option<f64>, requested: Option<&str>) -> (Option<String>, Option<String>) {
+fn record_live_selection(duty: &SeatsDuty, seat: &str, since: Option<f64>) -> (Option<String>, Option<String>) {
     let Ok(k) = Knobs::read(&duty.global_dir) else { return (None, None) };
     let register = duty.register();
     let Ok(Some(record)) = register.get_map(seat) else { return (None, None) };
@@ -621,66 +741,136 @@ fn record_live_selection(duty: &SeatsDuty, seat: &str, since: Option<f64>, reque
     }
     let key = launch_key(&record);
     let recorded = record.get(key).cloned();
-    let same = text(&record, key) == Some(chosen.as_str());
-    if same && (since.is_none() || requested != Some(chosen.as_str())) {
+    // An attachment names no window suffix. Read as another model it would rewrite a chosen `…[1m]` as a person's bare id,
+    // which a start does not honor (start_args::start_model).
+    if text(&record, key).is_some_and(|held| served_as(&k, held, &chosen)) {
         return (None, None);
     }
     let settings = start_settings(&duty.global_dir);
     let wrote = register.update_map(seat, |current| {
         if current.get(key) != recorded.as_ref() { return false; }
-        let mut fields = vec![("model_apply_verified", json!("transcript attachment")), ("upstream_model", json!(chosen)), ("live_model", json!(chosen))];
-        if !same {
-            fields.extend([(key, json!(chosen)), ("model_source", json!("launch")), ("model_chosen_by", json!(super::start_args::CHOSEN_INTERACTIVELY)), ("model_chosen_at", json!(now()))]);
-            if moves_model(current, &settings) { fields.push(("model", json!(chosen))); }
-        }
+        let mut fields = vec![("model_apply_verified", json!("transcript attachment")), ("upstream_model", json!(chosen)), ("live_model", json!(chosen)),
+            (key, json!(chosen)), ("model_source", json!("launch")), ("model_chosen_by", json!(super::start_args::CHOSEN_INTERACTIVELY)), ("model_chosen_at", json!(crate::record::now_epoch()))];
+        if moves_model(current, &settings) { fields.push(("model", json!(chosen))); }
         for (key, value) in fields { current.insert(key.into(), value); }
         true
     });
     match wrote {
-        Ok(true) if same => (Some(format!("confirmed the live-apply `{chosen}` by a later transcript attachment")), None),
         Ok(true) => (Some(format!("recorded harness-confirmed interactive `{chosen}` for the next launch")), None),
         Ok(false) => (None, Some("the launch model changed during reconciliation".into())),
         Err(e) => (None, Some(format!("the interactive launch record could not be written: {e}"))),
     }
 }
 
-pub fn apply_pending(duty: &SeatsDuty, seat: &str) -> (Option<String>, Option<String>) {
+/// Which of a seat's own moments the consumer runs at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment { TurnEnd, Compact }
+
+pub fn apply_pending(duty: &SeatsDuty, seat: &str, moment: Moment) -> (Option<String>, Option<String>) {
     let global = duty.global_dir.clone();
-    let Some(row) = pending(&global, seat) else { return record_live_selection(duty, seat, None, None) };
-    let model = row.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
-    if row.get("phase").and_then(Value::as_str).unwrap_or("compact") != "compact" {
-        let Some(attempt) = row.get("at").filter(|v| !v.is_boolean()).and_then(Value::as_f64).filter(|a| *a > 0.0) else {
-            return (None, Some("the pending live apply has no trustworthy attempt timestamp".into()));
-        };
-        let (line, why) = record_live_selection(duty, seat, Some(attempt), Some(&model));
-        if line.is_none() {
-            return (None, Some(why.unwrap_or_else(|| "only an idle-safe, window-deferred apply runs here; the last live apply needs proof again".into())));
-        }
-        clear_pending(&global, seat);
-        return (line, why);
+    if pending(&global, seat).is_none() {
+        return if moment == Moment::Compact { record_live_selection(duty, seat, None) } else { (None, None) };
     }
     let k = match Knobs::read(&global) { Ok(k) => k, Err(why) => return (None, Some(why)) };
+    // The attempt before this one waits as long for its turn's end, then types.
+    let _held = match attempt_lock(&global, seat, 2.0 * k.quiet_s) { Ok(held) => held, Err(why) => return (None, Some(why)) };
+    let Some(row) = pending(&global, seat) else { return (None, None) };
+    let model = text(&row, "model").unwrap_or("").to_owned();
     let record = match duty.register().get_map(seat) { Ok(Some(r)) => r, _ => return (None, Some("the seat has no record".into())) };
-    match safe_send(duty, seat, &record, &model, None, &k) {
-        Err(why) => (None, Some(why)),
-        Ok(line) => {
-            let text_of = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
-            let why = verified(duty, seat, &model, text_of("because").as_deref(), text_of("model_chosen_by").as_deref());
+    if text(&record, "harness") == Some(crate::recipe::VENDOR_CLI) {
+        clear_pending(&global, seat);
+        return (Some(format!("a vendor CLI takes its model at its start, so no switch to {model} waits")), None);
+    }
+    let not_applied = |why: String, refused: bool| {
+        note_unapplied(duty, seat, &row, &record, moment, &why, refused);
+        (None, Some(why))
+    };
+    let moment_of = |key: &str| row.get(key).and_then(Value::as_f64);
+    let typed = moment_of(TYPED);
+    let lines = transcript(&record, &k).unwrap_or_default();
+    if let Some((on, at)) = served_in(&lines) {
+        let since_typed = typed.is_none_or(|t| at.is_some_and(|a| a > t));
+        if since_typed && served_as(&k, &model, &on) {
             clear_pending(&global, seat);
-            (Some(line), why)
+            return (Some(format!("{seat} is served by {on}: the switch to {model} is done")), None);
+        }
+        let was = text(&row, "served");
+        if !served_as(&k, &model, &on) && was.is_some_and(|was| !served_as(&k, was, &on)) {
+            // The harness attaches the model a person selects; a fallback it takes by itself has no attachment.
+            if attached_model(&lines, moment_of("at")).is_some_and(|m| served_as(&k, &m, &on)) {
+                let (kept, _) = record_live_selection(duty, seat, moment_of("at"));
+                clear_pending(&global, seat);
+                return (Some(format!("{on} was chosen in the pane, so the switch to {model} is withdrawn{}", kept.map_or_else(String::new, |l| format!("; {l}")))), None);
+            }
+            return not_applied(format!("the seat is served by {on}, neither the model it ran when this was asked nor the one asked for"), false);
+        }
+        if was.is_none() && matches!((tier(&k.tiers, &model), tier(&k.tiers, &on)), (Some(a), Some(b)) if a != b) {
+            return not_applied(format!("the seat is served by {on}, another tier, and this older row does not say what served it when it was asked, so a person may have chosen it; ask again to switch it"), true);
+        }
+        if typed.is_some() && since_typed {
+            return not_applied(format!("`/model` was typed and the next turn was still served by {on}"), true);
         }
     }
+    if typed.is_some() { return (None, Some("typed; no turn has been served since".into())); }
+    if moment == Moment::TurnEnd && row.contains_key(REFUSED) { return (None, text(&row, "why").map(str::to_owned)); }
+    // A window that holds the session needs no compaction. One that is UNKNOWN waits for the first boundary, past which the
+    // session is as small as it gets.
+    let window = match (moment, cached_probe(&global, &record, &model, &k, false).0) {
+        (Moment::Compact, _) => None,
+        (Moment::TurnEnd, None) if !row.contains_key(COMPACTED) => return (None, text(&row, "why").map(str::to_owned)),
+        (Moment::TurnEnd, known) => known,
+    };
+    let (line, why) = match safe_send(duty, seat, &record, &model, window, &k) {
+        Ok(line) => (Some(line), verified(duty, seat, &model, text(&row, "because"), text(&row, "model_chosen_by"))),
+        Err(Unapplied::Unproven(why)) => (None, Some(why)),
+        Err(Unapplied::Wait(why)) => return not_applied(why, false),
+        Err(Unapplied::Refused(why)) => return not_applied(why, true),
+    };
+    let wrote = update_pending(&global, seat, &row, |row| {
+        row.remove(REFUSED);
+        row.insert(TYPED.into(), json!(crate::record::now_epoch()));
+    });
+    (line, wrote.err().or(why))
 }
 
-/// Skip the PostCompact worker only when there is no pending model switch and no candidate
+/// Keep why a pending switch did not apply on its row, and tell the seat's lead once: at a refusal, or when a second
+/// compact boundary passes with nothing but wrong moments.
+fn note_unapplied(duty: &SeatsDuty, seat: &str, row: &Map<String, Value>, record: &Map<String, Value>, moment: Moment, why: &str, refused: bool) {
+    let owed = !row.contains_key(TOLD) && (refused || (moment == Moment::Compact && row.contains_key(COMPACTED)));
+    let told = owed && tell_lead(duty, seat, row, record, why);
+    let _ = update_pending(&duty.global_dir, seat, row, |row| {
+        let at = json!(crate::record::now_epoch());
+        row.insert("why".into(), json!(why));
+        row.insert("tried_at".into(), at.clone());
+        row.remove(TYPED);
+        if refused { row.insert(REFUSED.into(), at.clone()); } else { row.remove(REFUSED); }
+        if told { row.insert(TOLD.into(), at.clone()); }
+        if moment == Moment::Compact { row.insert(COMPACTED.into(), at); }
+    });
+}
+
+/// One keyed line to the seat's lead ([`crate::lead::candidates`]), never to the seat itself. -> whether it was delivered.
+fn tell_lead(duty: &SeatsDuty, seat: &str, row: &Map<String, Value>, record: &Map<String, Value>, why: &str) -> bool {
+    let (Some(tell), Ok(settings)) = (&duty.seat_tell, read_settings_map(&duty.global_dir)) else { return false };
+    let setting = |key: &str| settings.get(key).cloned().or_else(|| (key == "proxywatch.outbox_lead_project").then(|| json!("fleet")));
+    let leads = crate::lead::candidates(&duty.global_dir, duty.chat_dir.as_deref(), record, &setting, crate::record::now_epoch());
+    let Some(lead) = leads.into_iter().find(|name| !name.eq_ignore_ascii_case(seat)) else { return false };
+    let model = text(row, "model").unwrap_or("");
+    let body = format!("[ACT] @{lead} {seat} is not on {model} yet: {why}. Its next compaction tries once more; `fleet seat model {seat} {model}` types it now if the pane is free, and `fleet seat model {seat}` shows where it stands.");
+    let key = format!("seats/pending-model/{seat}@{}", row.get("at").and_then(Value::as_f64).unwrap_or(0.0) as i64);
+    tell(&lead, &body, &key).map_or_else(|why| why.starts_with(fleetd_bones::bnw::REUSED), |()| true)
+}
+
+/// Skip the worker only when there is no pending model switch and, at a compact boundary, no candidate
 /// for interactive `/model` reconciliation. A missing own record can still be imported.
-pub fn has_boundary_work(global: &Path, state_root: &Path, seat: &str) -> bool {
+pub fn has_boundary_work(global: &Path, state_root: &Path, seat: &str, moment: Moment) -> bool {
     let Ok(pending_path) = checked_state_path(global, seat) else {
         return false;
     };
     if std::fs::symlink_metadata(&pending_path).is_ok_and(|m| m.is_file()) {
         return true;
     }
+    if moment == Moment::TurnEnd { return false; }
     let own = crate::record::record_path(state_root, seat);
     let Some(record) = read_object(&own) else {
         // get_map can import a legacy seat. Leave indexing and any import on the worker;
@@ -694,9 +884,9 @@ pub fn has_boundary_work(global: &Path, state_root: &Path, seat: &str) -> bool {
         && text(&record, "session").is_some()
 }
 
-/// [`apply_pending`] for a caller that holds roots, not a duty (the hooks front's PostCompact consumer).
-pub fn apply_pending_at(global: &Path, state_root: &Path, chat_dir: Option<PathBuf>, seat: &str) -> (Option<String>, Option<String>) {
-    apply_pending(&SeatsDuty::new(global, state_root, chat_dir), seat)
+/// [`apply_pending`] for a caller that holds roots, not a duty (the hooks front), its line to a lead posted through `tell`.
+pub fn apply_pending_at(global: &Path, state_root: &Path, chat_dir: Option<PathBuf>, tell: fleetd_bones::bnw::Tell, seat: &str, moment: Moment) -> (Option<String>, Option<String>) {
+    apply_pending(&SeatsDuty::new(global, state_root, chat_dir).with_seat_tell(tell), seat, moment)
 }
 
 // -- the verb ------------------------------------------------------------------------------------------------------------
@@ -733,19 +923,36 @@ fn doc(duty: &SeatsDuty, k: &Knobs, starts: &Map<String, Value>, seat: &str, rec
     let plain = DutyRecipeSettings { global: &duty.global_dir };
     let settings: &dyn crate::recipe::Settings = match &fold { Some(f) => f, None => &plain };
     let recorded = recorded(record);
-    let (live, live_source) = live(record, k);
+    let running = live(record, k);
+    let live = running.model.clone();
     let outside = |m: Option<&str>| m.and_then(|m| match crate::recipe::refusal(settings, record, m) { Ok(o) => o, Err(e) => Some(format!("UNKNOWN: {e}")) });
     let outside = outside(recorded).or_else(|| outside(live.as_deref()));
     let held = pending(&duty.global_dir, seat);
+    // A launch line carries its own suffix, so it is compared whole.
+    let agrees = |r: &str, l: &str| if running.served { served_as(k, r, l) } else { crate::recipe::same_model(r, l) };
     json!({
         "seat": seat, "recorded": recorded,
         "recorded_source": text(record, "model_source").unwrap_or(if recorded.is_some() { launch_key(record) } else { "unrecorded" }),
-        "live": live, "live_source": live_source, "start": super::start_args::start_model(record, starts),
+        "live": live, "live_source": running.source, "served_at": running.at.filter(|_| running.served).map(crate::pytext::epoch_ts),
+        "window": window_said(k, recorded, &running), "start": super::start_args::start_model(record, starts),
         "pending": held.as_ref().and_then(|h| h.get("model")).cloned().unwrap_or(Value::Null),
-        "mismatch": matches!((recorded, live.as_deref()), (Some(r), Some(l)) if !crate::recipe::same_model(r, l)),
+        "pending_says": held.as_ref().map(pending_says),
+        "mismatch": matches!((recorded, live.as_deref()), (Some(r), Some(l)) if !agrees(r, l)),
         "smaller": matches!((recorded, live.as_deref()), (Some(r), Some(l)) if smaller(&k.tiers, r, l)),
         "outside_name": outside,
     })
+}
+
+/// Where a pending switch stands, in words.
+fn pending_says(row: &Map<String, Value>) -> String {
+    let (model, why) = (text(row, "model").unwrap_or(""), text(row, "why").unwrap_or("no reason was recorded"));
+    if row.contains_key(TYPED) {
+        format!("switch to {model} typed, waiting for a turn it serves")
+    } else if row.contains_key(REFUSED) {
+        format!("switch to {model} refused, tried again at the next compact: {why}")
+    } else {
+        format!("switch to {model} pending the next turn end or compact that can take it: {why}")
+    }
 }
 
 fn one(duty: &SeatsDuty, k: &Knobs, seat: &str, record: &Map<String, Value>, as_json: bool) -> CliAnswer {
@@ -762,7 +969,8 @@ fn one(duty: &SeatsDuty, k: &Knobs, seat: &str, record: &Map<String, Value>, as_
         line.push_str(&format!("  SMALLER: a resume would start it on a smaller tier than it runs, and is refused (`fleet seat model {seat} {}` records the live one)", s("live").unwrap_or_default()));
     }
     if let Some(outside) = s("outside_name") { line.push_str(&format!("  OUTSIDE ITS NAME: {outside}")); }
-    if let Some(p) = s("pending") { line.push_str(&format!("; a switch to {p} waits for the next compact boundary")); }
+    if let Some(window) = s("window") { line.push_str(&format!("; its window: {window}")); }
+    if let Some(says) = s("pending_says") { line.push_str(&format!("; {says}")); }
     CliAnswer::out(0, vec![line])
 }
 
@@ -777,9 +985,17 @@ fn table(duty: &SeatsDuty, k: &Knobs, as_json: bool) -> CliAnswer {
         if d["mismatch"] == true { line.push_str("  MISMATCH"); }
         if d["smaller"] == true { line.push_str("  SMALLER"); }
         if !d["outside_name"].is_null() { line.push_str("  OUTSIDE ITS NAME"); }
-        if let Some(p) = d["pending"].as_str() { line.push_str(&format!("  (switch to {p} pending the next compact)")); }
+        if let Some(says) = d["pending_says"].as_str() { line.push_str(&format!("  ({says})")); }
         line
     }).collect();
+    // A record changed fleet-wide says nothing about what runs: the seats it left behind, by their last served turn.
+    let left: Vec<String> = docs.iter().filter(|d| d["mismatch"] == true && d["live_source"] == SERVED)
+        .map(|d| format!("  {} served by {} at {}, recorded {}", d["seat"].as_str().unwrap_or(""), d["live"].as_str().unwrap_or(""), d["served_at"].as_str().unwrap_or("a time its row does not name"), d["recorded"].as_str().unwrap_or("none")))
+        .collect();
+    if !left.is_empty() {
+        lines.push(format!("{} seat(s) still served by another model than recorded, by the last served turn:", left.len()));
+        lines.extend(left);
+    }
     if lines.is_empty() { lines.push("fleet seat model: no seat records to read".into()); }
     CliAnswer::out(0, lines)
 }
@@ -877,7 +1093,9 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     } else {
         text(&record, "model_source") == Some("launch")
     };
-    if same && chosen && pending(&duty.global_dir, seat).is_none() {
+    // A typed switch only waits for its first served turn: typing it again adds nothing.
+    let settled = pending(&duty.global_dir, seat).is_none_or(|p| p.contains_key(TYPED) && text(&p, "model") == recorded(&record));
+    if same && chosen && settled {
         return CliAnswer::out(0, vec![format!("fleet seat model {seat}: already recorded as its launch model: nothing was written and nobody was told")]);
     }
     let (variant, mut window, mut source) = resolve(&duty.global_dir, &record, &model, &k, !dry_run);
@@ -906,7 +1124,7 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     } else {
         None
     };
-    let chosen_at = now();
+    let chosen_at = crate::record::now_epoch();
     match register.update_map(seat, |current| {
         let key = launch_key(current);
         if moves_model(current, &settings_map) { current.insert("model".into(), json!(variant)); }
@@ -930,26 +1148,36 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
         return CliAnswer::out(0, lines);
     }
     let pend = |i: Intent<'_>, lines: &mut Vec<String>| if let Err(e) = set_pending(&duty.global_dir, seat, i) { lines.push(format!("fleet seat model: the pending switch did not write: {e}")); };
+    let serving = live_model(&record, &k).0;
+    let intent = Intent { model: &variant, window, why: "", by: Some(caller), because: because_opt, previous: record.get("upstream_model").cloned(), phase: "live-apply", served: serving.as_deref(), marks: &[] };
     if live_now {
         let Ok(Some(record)) = register.get_map(seat) else {
             return CliAnswer::refuse(1, "fleet seat model: the requested launch model was recorded, but live apply stopped when the record stopped reading".into());
         };
-        match safe_send(duty, seat, &record, &variant, window, &k) {
+        let held = attempt_lock(&duty.global_dir, seat, 0.0);
+        let sent = match &held { Ok(_) => safe_send(duty, seat, &record, &variant, window, &k), Err(why) => Err(Unapplied::Wait(why.clone())) };
+        match sent {
             Ok(line) => {
                 let why = verified(duty, seat, &variant, Some(because_opt.unwrap_or("owner-authorized switch request")), Some(caller));
-                clear_pending(&duty.global_dir, seat);
+                pend(Intent { why: "typed; no turn has been served since", marks: &[TYPED], ..intent }, &mut lines);
                 lines.push(format!("fleet seat model: {line}"));
                 if let Some(b) = because_opt { lines.push(format!("fleet seat model: {caller} asked for it because {b}")); }
                 if let Some(why) = why { lines.push(format!("fleet seat model: {why}")); }
             }
-            Err(why) => {
-                pend(Intent { model: &variant, window, why: &why, by: Some(caller), because: because_opt, previous: record.get("upstream_model").cloned(), phase: "live-apply" }, &mut lines);
-                lines.push(format!("fleet seat model: live model not switched yet ({why}); its launch record retains the requested model; re-run this command once the pane is idle"));
+            Err(unapplied) => {
+                // The caller hears a refusal here, so its lead is not told again.
+                let (why, marks, next): (_, &[&str], _) = match unapplied {
+                    Unapplied::Wait(why) => (why, &[], "the seat's next turn end types it"),
+                    Unapplied::Refused(why) => (why, &[REFUSED, TOLD], "its next compact boundary tries once more, or re-run this command"),
+                    Unapplied::Unproven(why) => (why, &[TYPED], "its next served turn decides"),
+                };
+                pend(Intent { why: &why, marks, ..intent }, &mut lines);
+                lines.push(format!("fleet seat model: live model not switched yet ({why}); its launch record retains the requested model; {next}"));
             }
         }
     } else {
         let why = format!("window {} does not hold {} tokens", py_num(window), py_num(tokens));
-        pend(Intent { model: &variant, window, why: &why, by: Some(caller), because: because_opt, previous: record.get("upstream_model").cloned(), phase: "compact" }, &mut lines);
+        pend(Intent { why: &why, phase: "compact", ..intent }, &mut lines);
         let reason = match (window, tokens) {
             (Some(w), Some(t)) => format!("window {w} does not hold the session's {t} tokens"),
             _ => format!("the window or the session's size is UNKNOWN: {}", tokens_why.as_deref().unwrap_or(&source)),
@@ -978,7 +1206,7 @@ fn vendor(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, model: &str
         clear_pending(&duty.global_dir, seat);
         return CliAnswer::out(0, vec![format!("fleet seat model {seat}: already recorded as its launch model and its line runs it: nothing was written")]);
     }
-    let chosen_at = now();
+    let chosen_at = crate::record::now_epoch();
     match duty.register().update_map(seat, |current| {
         current.extend(fields.clone());
         current.insert("model_source".into(), json!("launch"));
@@ -999,7 +1227,7 @@ mod tests {
     // Every estate is a temp dir and every pane is [`Fake`]: nothing here can reach a real pane host. The settings name
     // the headless host too, which refuses every send, so a path that ever resolved a host past the fake types nothing.
 
-    use super::{apply_pending, SeatsDuty};
+    use super::{apply_pending, Moment, SeatsDuty};
     use crate::host::{Draft, DraftState, HostError, Pane, PaneHost, Start};
     use fleetd_infra::duty::{Call, Duty, Roster, WORDS_OP};
     use serde_json::{json, Value};
@@ -1014,7 +1242,7 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Fake { sent: Arc<Mutex<Vec<(String, bool)>>>, aliases: Arc<Mutex<Vec<(String, String)>>>, keeps: Arc<Mutex<Option<String>>>, scrollback: Arc<Mutex<String>> }
+    struct Fake { sent: Arc<Mutex<Vec<(String, bool)>>>, aliases: Arc<Mutex<Vec<(String, String)>>>, keeps: Arc<Mutex<Option<String>>>, unasked: Arc<Mutex<bool>>, scrollback: Arc<Mutex<String>> }
 
     impl Fake {
         fn sent(&self) -> Vec<(String, bool)> { self.sent.lock().unwrap().clone() }
@@ -1039,6 +1267,7 @@ mod tests {
             let shipped = [("haiku", "claude-haiku-5-5"), ("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("fable", "claude-fable-5-2")];
             let own = self.aliases.lock().unwrap().iter().find(|(a, _)| *a == asked).map(|(_, m)| m.clone());
             let model = own.or_else(|| shipped.iter().find(|(a, _)| *a == asked).map(|(_, m)| (*m).to_owned())).unwrap_or(asked);
+            if *self.unasked.lock().unwrap() { return Ok(format!("{echo}  ⎿  Set model to {model}\n> ")); }
             let confirmed = self.sent().last().is_some_and(|(t, enter)| t == "\r" && !enter);
             Ok(if confirmed { format!("{echo}  {model}\n> ") } else { format!("{echo}Switch model?\n> 1. Yes, switch to {model}\n  2. No") })
         }
@@ -1054,8 +1283,6 @@ mod tests {
 
     const SEAT: &str = "alpha";
     const SESSION: &str = "s-0001";
-
-    fn now() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() }
 
     impl Estate {
         fn new(tag: &str) -> Estate {
@@ -1084,7 +1311,7 @@ mod tests {
             estate
         }
         fn turn(&self, busy: bool) {
-            let t = now();
+            let t = crate::record::now_epoch();
             let counters = if busy { json!({"turn-ended-at": t - 120.0, "turn-opened-at": t - 5.0, "call-at": t - 1.0}) }
                            else { json!({"turn-ended-at": t - 1.0, "call-at": t - 30.0}) };
             let path = self.global.join(".state/reflex-state").join(SESSION).join("counters.json");
@@ -1107,6 +1334,20 @@ mod tests {
             fs::read(self.global.join(".state/seat-model").join(format!("{SEAT}.json"))).ok().map(|b| serde_json::from_slice(&b).unwrap())
         }
         fn record(&self) -> Value { Value::Object(self.duty().register().get_map(SEAT).unwrap().unwrap()) }
+        /// One main-chain turn answered by `model` at `at`, the newest row of the seat's transcript, stamped to the
+        /// millisecond as Claude Code stamps it.
+        fn served(&self, model: &str, at: f64) {
+            let path = self.home.join(format!("projects/p/{SESSION}.jsonl"));
+            let row = json!({"type": "assistant", "timestamp": crate::pytext::epoch_ts(at).replace('Z', ".247Z"), "message": {"model": model, "stop_reason": "end_turn", "usage": {"input_tokens": 98563}}});
+            let held = fs::read_to_string(&path).unwrap_or_default();
+            fs::write(path, format!("{held}{row}\n")).unwrap();
+        }
+        /// A subagent of the session writes its transcript after the turn end: work in flight, the main turn over.
+        fn helper_writes(&self) {
+            let dir = self.home.join(format!("projects/p/{SESSION}/subagents"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("agent-a1.jsonl"), "{}\n").unwrap();
+        }
     }
 
     impl Drop for Estate {
@@ -1146,7 +1387,7 @@ mod tests {
         let attachment = json!({"type":"attachment", "attachment":{"type":"model", "identity":{"modelId":model}}});
         let transcript = fs::read_to_string(&path).unwrap();
         fs::write(path, format!("{transcript}{attachment}\n")).unwrap();
-        let (line, why) = apply_pending(&e.duty(), SEAT);
+        let (line, why) = apply_pending(&e.duty(), SEAT, Moment::Compact);
         assert!(line.is_some(), "{why:?}");
         assert_eq!(e.record()["model_chosen_by"], "interactive");
         let mut starts = super::start_settings(&e.global);
@@ -1162,7 +1403,10 @@ mod tests {
         assert_eq!(e.fake.sent(), vec![("/model opus".to_owned(), true), ("\r".to_owned(), false)], "the tier alias is the word the pane takes");
         let said = text(&out);
         assert!(said.contains("fleet seat model: confirmed `/model opus` and read the actual model on the pane"), "{said}");
-        assert!(e.pending().is_none(), "a proved switch leaves no pending record");
+        assert!(e.pending().is_some_and(|p| p["typed_at"].is_f64()), "a typed switch waits for a turn it serves");
+        e.served("claude-opus-5-5", crate::record::now_epoch() + 2.0);
+        assert!(apply_pending(&e.duty(), SEAT, Moment::TurnEnd).0.is_some());
+        assert!(e.pending().is_none(), "a served turn clears it");
         let record = e.record();
         assert_eq!(record["upstream_model"], "claude-opus-5-5[1m]");
         assert_eq!(record["live_model"], "claude-opus-5-5[1m]");
@@ -1186,15 +1430,17 @@ mod tests {
         assert_eq!(pending["because"], "cheaper");
 
         e.turn(true);
-        let (line, why) = apply_pending(&e.duty(), SEAT);
+        let (line, why) = apply_pending(&e.duty(), SEAT, Moment::Compact);
         assert!(line.is_none() && why.as_deref().is_some_and(|w| w.contains("turn not ended")), "{line:?} {why:?}");
         assert!(e.pending().is_some(), "a boundary that cannot type leaves the switch pending");
 
         e.turn(false);
-        let (line, why) = apply_pending(&e.duty(), SEAT);
+        let (line, why) = apply_pending(&e.duty(), SEAT, Moment::Compact);
         assert_eq!(line.as_deref(), Some("confirmed `/model opus` and read the actual model on the pane"), "{why:?}");
         assert_eq!(e.fake.sent(), vec![("/model opus".to_owned(), true), ("\r".to_owned(), false)]);
-        assert!(e.pending().is_none(), "the consumer clears what it applied");
+        assert!(e.pending().is_some_and(|p| p["typed_at"].is_f64()), "the pane's word alone clears nothing");
+        e.served("claude-opus-5-5", crate::record::now_epoch() + 2.0);
+        assert!(apply_pending(&e.duty(), SEAT, Moment::TurnEnd).0.is_some() && e.pending().is_none(), "the served turn does");
         let record = e.record();
         assert_eq!(record["upstream_model"], "claude-opus-5-5");
         assert_eq!(record["model_chosen_because"], "cheaper");
@@ -1319,8 +1565,8 @@ mod tests {
         assert!(e.pending().is_some(), "the switch stays pending");
 
         *e.fake.keeps.lock().unwrap() = None;
-        let (line, why) = apply_pending(&e.duty(), SEAT);
-        assert!(line.is_none(), "a live apply is cleared only by the harness's own attachment: {line:?} {why:?}");
+        let (line, why) = apply_pending(&e.duty(), SEAT, Moment::TurnEnd);
+        assert!(line.is_none() && why.is_some_and(|w| w.contains("kept its model")) && e.fake.sent().len() == 2, "a refused switch is not typed again at a turn end: {line:?}");
         e.fake.sent.lock().unwrap().clear();
         let out = text(&e.call(&["seat", "model", SEAT, "opus", "--because", "upgrade"]));
         assert!(out.contains("confirmed `/model opus` and read the actual model on the pane"), "{out}");
@@ -1405,6 +1651,151 @@ mod tests {
         assert_eq!(e.record()["model"], "gpt-6.3-astra", "{again}");
     }
 
+    fn upgraded(tag: &str) -> Estate {
+        let e = Estate::new(tag);
+        let mut settings: Value = serde_json::from_slice(&fs::read(e.global.join("settings.json")).unwrap()).unwrap();
+        settings["seat.model_tier_models"] = json!(["haiku=claude-haiku-5-5", "sonnet=claude-sonnet-5-5", "opus=claude-opus-5-6", "fable=claude-fable-5-2"]);
+        settings["seat.model_windows"] = json!(["claude-opus-5-6[1m]=1000000", "claude-opus-5-6=1000000"]);
+        fs::write(e.global.join("settings.json"), settings.to_string()).unwrap();
+        e.fake.aliases.lock().unwrap().push(("opus".into(), "claude-opus-5-6".into()));
+        let mut map = e.duty().register().get_map(SEAT).unwrap().unwrap();
+        for (k, v) in [("model", json!("claude-opus-5-6[1m]")), ("model_chosen_by", json!("lead")), ("model_chosen_at", json!(crate::record::now_epoch() - 60.0))] { map.insert(k.into(), v); }
+        map.remove("upstream_model");
+        crate::record::put_map(&e.duty().register(), SEAT, &mut map).unwrap();
+        e.served("claude-opus-5-5", crate::record::now_epoch() - 90.0);
+        let row = json!({"at": crate::record::now_epoch() - 60.0, "because": "opus 5.6 came out today, upgrade everyone", "model": "claude-opus-5-6[1m]",
+            "model_chosen_by": "lead", "phase": "compact", "previous_model": null, "seat": SEAT, "v": 1, "why": "window None does not hold 98563 tokens", "window": null});
+        fs::create_dir_all(e.global.join(".state/seat-model")).unwrap();
+        fs::write(e.global.join(".state/seat-model").join(format!("{SEAT}.json")), row.to_string()).unwrap();
+        e
+    }
+
+    /// A lead's turn ends while its helpers still write, which reads WORKING, never IDLE. The switch waited for IDLE, so no
+    /// compaction ever typed it.
+    #[test]
+    fn a_pending_switch_is_typed_at_a_turn_end_with_helpers_still_running() {
+        let e = upgraded("replay-1222");
+        e.turn(false);
+        e.helper_writes();
+        let typed = vec![("/model opus".to_owned(), true), ("\r".to_owned(), false)];
+        let (line, why) = apply_pending(&e.duty(), SEAT, Moment::TurnEnd);
+        assert_eq!(e.fake.sent(), typed, "{line:?} {why:?}");
+        for moment in [Moment::Compact, Moment::TurnEnd] {
+            assert!(apply_pending(&e.duty(), SEAT, moment).0.is_none());
+        }
+        assert_eq!(e.fake.sent(), typed, "a typed switch is typed once");
+        e.served("claude-opus-5-6", crate::record::now_epoch() + 2.0);
+        assert!(apply_pending(&e.duty(), SEAT, Moment::TurnEnd).0.is_some() && e.pending().is_none());
+        assert_eq!(e.record()["model"], "claude-opus-5-6[1m]");
+    }
+
+    /// The compaction itself runs inside a turn: it types nothing, says so on the row, and the turn's end types it.
+    #[test]
+    fn a_compaction_inside_a_turn_leaves_the_switch_to_that_turns_end() {
+        let e = upgraded("mid-compact");
+        e.turn(true);
+        assert!(apply_pending(&e.duty(), SEAT, Moment::Compact).0.is_none() && e.fake.sent().is_empty());
+        assert!(e.pending().unwrap()["why"].as_str().unwrap().contains("turn not ended: BUSY"));
+        e.turn(false);
+        assert!(apply_pending(&e.duty(), SEAT, Moment::TurnEnd).0.is_some());
+        assert_eq!(e.fake.asked().as_deref(), Some("opus"));
+    }
+
+    /// With no warm cache to lose Claude Code asks nothing and answers "Set model to …" (2.1.356): that is the switch, not a
+    /// missing confirmation to escape from.
+    #[test]
+    fn a_switch_the_harness_takes_without_asking_is_taken() {
+        let e = upgraded("unasked");
+        *e.fake.unasked.lock().unwrap() = true;
+        e.turn(false);
+        let (line, why) = apply_pending(&e.duty(), SEAT, Moment::TurnEnd);
+        assert!(line.is_some(), "{why:?}");
+        assert_eq!(e.fake.sent(), vec![("/model opus".to_owned(), true)]);
+    }
+
+    /// A model a person chose in the pane after the ask stands: the row is withdrawn and nothing is typed over it.
+    #[test]
+    fn a_model_chosen_by_hand_withdraws_the_pending_switch() {
+        let e = upgraded("by-hand");
+        let path = e.global.join(".state/seat-model").join(format!("{SEAT}.json"));
+        let mut row = e.pending().unwrap();
+        row["served"] = json!("claude-opus-5-5");
+        fs::write(&path, row.to_string()).unwrap();
+        e.served("claude-fable-5-2", crate::record::now_epoch());
+        e.turn(false);
+        assert!(apply_pending(&e.duty(), SEAT, Moment::TurnEnd).0.is_none() && e.pending().is_some(), "a fallback nobody selected withdraws nothing");
+        let transcript = e.home.join(format!("projects/p/{SESSION}.jsonl"));
+        let chose = json!({"type": "attachment", "timestamp": crate::pytext::epoch_ts(crate::record::now_epoch()), "attachment": {"type": "model", "identity": {"modelId": "claude-fable-5-2"}}});
+        fs::write(&transcript, format!("{}{chose}\n", fs::read_to_string(&transcript).unwrap())).unwrap();
+        assert!(apply_pending(&e.duty(), SEAT, Moment::TurnEnd).0.unwrap().contains("withdrawn"));
+        assert!(e.fake.sent().is_empty() && e.pending().is_none());
+        assert_eq!((e.record()["model"].clone(), e.record()["model_chosen_by"].clone()), (json!("claude-fable-5-2"), json!("interactive")));
+
+        // A row from before the serving model was kept cannot tell a person's pick from an old model of another tier.
+        let old = upgraded("by-hand-old-row");
+        old.served("claude-fable-5-2", crate::record::now_epoch());
+        old.turn(false);
+        assert!(apply_pending(&old.duty(), SEAT, Moment::TurnEnd).1.unwrap().contains("a person may have chosen it") && old.fake.sent().is_empty());
+    }
+
+    /// The harness's own attachment names no window suffix, so it never turns a chosen `…[1m]` into a person's bare id.
+    #[test]
+    fn an_attachment_without_the_window_suffix_is_the_recorded_model() {
+        let e = upgraded("attached");
+        super::clear_pending(&e.global, SEAT);
+        let path = e.home.join(format!("projects/p/{SESSION}.jsonl"));
+        let row = json!({"type": "attachment", "attachment": {"type": "model", "identity": {"modelId": "claude-opus-5-6"}}});
+        fs::write(&path, format!("{}{row}\n", fs::read_to_string(&path).unwrap())).unwrap();
+        assert_eq!(apply_pending(&e.duty(), SEAT, Moment::Compact), (None, None));
+        assert_eq!((e.record()["model"].clone(), e.record()["model_chosen_by"].clone()), (json!("claude-opus-5-6[1m]"), json!("lead")));
+    }
+
+    /// A pane that refuses is told to the lead once and not asked again at every turn end; each compaction asks once more.
+    #[test]
+    fn a_refused_switch_is_told_once_and_not_retried_each_turn() {
+        let e = upgraded("refused");
+        let mut settings: Value = serde_json::from_slice(&fs::read(e.global.join("settings.json")).unwrap()).unwrap();
+        settings["seats.integrator_seat"] = json!("lead");
+        fs::write(e.global.join("settings.json"), settings.to_string()).unwrap();
+        *e.fake.keeps.lock().unwrap() = Some("Kept model as `Opus 5.5`".into());
+        e.turn(false);
+        let told: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let attempt = |moment| {
+            let into = Arc::clone(&told);
+            let duty = e.duty().with_seat_tell(Arc::new(move |to: &str, body: &str, _key: &str| { into.lock().unwrap().push((to.to_owned(), body.to_owned())); Ok(()) }));
+            apply_pending(&duty, SEAT, moment)
+        };
+        for moment in [Moment::TurnEnd, Moment::TurnEnd, Moment::TurnEnd] { assert!(attempt(moment).0.is_none()); }
+        assert_eq!(e.fake.sent().iter().filter(|(t, _)| t == "/model opus").count(), 1);
+        assert!(attempt(Moment::Compact).0.is_none());
+        assert_eq!(e.fake.sent().iter().filter(|(t, _)| t == "/model opus").count(), 2);
+        let told = told.lock().unwrap();
+        assert!(told.len() == 1 && told[0].0 == "lead" && told[0].1.contains("kept its model"), "{told:?}");
+        let line = text(&e.call(&["seat", "model", SEAT]));
+        assert!(line.contains("refused, tried again at the next compact: the harness kept its model"), "{line}");
+    }
+
+    /// The table names each seat still served by another model, by its last served turn, whatever its record says.
+    #[test]
+    fn the_table_names_the_seats_the_record_left_behind() {
+        let e = upgraded("left-behind");
+        let table = text(&e.call(&["seat", "model"]));
+        assert!(table.contains("1 seat(s) still served by another model than recorded") && table.contains("alpha served by claude-opus-5-5 at 20"), "{table}");
+        e.served("claude-opus-5-6", crate::record::now_epoch());
+        let table = text(&e.call(&["seat", "model"]));
+        assert!(!table.contains("still served") && !table.contains("MISMATCH"), "{table}");
+    }
+
+    /// Claude Code's served id never carries the window suffix, so 5.6 served against 5.6[1m] recorded is the recorded model.
+    #[test]
+    fn a_served_model_is_the_recorded_one_whatever_its_window_suffix() {
+        let e = upgraded("suffix");
+        e.served("claude-opus-5-6", crate::record::now_epoch());
+        let d: Value = serde_json::from_str(&text(&e.call(&["seat", "model", SEAT, "--json"]))).unwrap();
+        assert_eq!((d["live"].clone(), d["mismatch"].clone()), (json!("claude-opus-5-6"), json!(false)), "{d}");
+        assert!(d["window"].as_str().unwrap().starts_with("UNKNOWN"), "98563 tokens fit either window: {d}");
+    }
+
     #[test]
     fn fold_settings_fails_closed_on_corrupt_symlink_and_invalid_override() {
         use crate::recipe::Settings;
@@ -1444,7 +1835,7 @@ mod tests {
         // read > 1.3 MiB rchar while 3 polls at 1 s stride read < 400 KiB.
         let cdir = e.global.join(".state/reflex-state").join(SESSION);
         fs::create_dir_all(&cdir).unwrap();
-        let t = now();
+        let t = crate::record::now_epoch();
         let busy = json!({
             "turn-ended-at": t - 120.0,
             "turn-opened-at": t - 5.0,
@@ -1508,6 +1899,8 @@ mod hardening_w2_tests {
             because: None,
             previous: None,
             phase: "pending",
+            served: None,
+            marks: &[],
         };
         assert!(set_pending(&dir, bad, intent).is_err(), "set_pending must refuse traversal");
         assert!(pending(&dir, bad).is_none(), "pending must refuse traversal");
@@ -1563,9 +1956,9 @@ mod hardening_w2_tests {
         std::fs::create_dir_all(root.join("seats")).unwrap();
 
         // No pending file and no seat record -> false.
-        assert!(!has_boundary_work(&global, &root, "demo-seat"));
+        assert!(!has_boundary_work(&global, &root, "demo-seat", Moment::Compact));
         // Invalid seat name -> false.
-        assert!(!has_boundary_work(&global, &root, "../escape"));
+        assert!(!has_boundary_work(&global, &root, "../escape", Moment::Compact));
 
         // Seat record without launch/adopted-launch model_source -> false.
         let own = root.join("seats/demo-seat.json");
@@ -1574,7 +1967,7 @@ mod hardening_w2_tests {
             json!({"seat": "demo-seat", "model_source": "default", "config_home": "/tmp/h", "session": "s1"}).to_string(),
         )
         .unwrap();
-        assert!(!has_boundary_work(&global, &root, "demo-seat"));
+        assert!(!has_boundary_work(&global, &root, "demo-seat", Moment::Compact));
 
         // Remote node seat -> false (transcript not bound locally).
         std::fs::write(
@@ -1582,7 +1975,7 @@ mod hardening_w2_tests {
             json!({"seat": "demo-seat", "model_source": "launch", "node": "other", "config_home": "/tmp/h", "session": "s1"}).to_string(),
         )
         .unwrap();
-        assert!(!has_boundary_work(&global, &root, "demo-seat"));
+        assert!(!has_boundary_work(&global, &root, "demo-seat", Moment::Compact));
 
         // Local seat with model_source == "launch" + config_home + session -> true (for interactive /model reconciliation).
         std::fs::write(
@@ -1590,24 +1983,26 @@ mod hardening_w2_tests {
             json!({"seat": "demo-seat", "model_source": "launch", "config_home": "/tmp/h", "session": "s1"}).to_string(),
         )
         .unwrap();
-        assert!(has_boundary_work(&global, &root, "demo-seat"));
+        assert!(has_boundary_work(&global, &root, "demo-seat", Moment::Compact));
+        // A turn end has nothing to do without a pending switch.
+        assert!(!has_boundary_work(&global, &root, "demo-seat", Moment::TurnEnd));
 
         // Remove own record, add pending file -> true.
         std::fs::remove_file(&own).unwrap();
-        assert!(!has_boundary_work(&global, &root, "demo-seat"));
+        assert!(!has_boundary_work(&global, &root, "demo-seat", Moment::Compact));
         std::fs::write(
             global.join(".state/seat-model/demo-seat.json"),
             json!({"model": "claude-opus-5-5", "phase": "compact"}).to_string(),
         )
         .unwrap();
-        assert!(has_boundary_work(&global, &root, "demo-seat"));
+        assert!(has_boundary_work(&global, &root, "demo-seat", Moment::Compact));
 
         // A missing own record does not rule out a legacy seat. The consumer's get_map
         // can import it, but the synchronous precheck must not perform that write.
         let legacy = global.join(super::super::launch_tree_root(&global)).join("family/instances/legacy-seat");
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join("spawn.json"), br#"{"model_source":"launch","session":"s1"}"#).unwrap();
-        assert!(has_boundary_work(&global, &root, "legacy-seat"));
+        assert!(has_boundary_work(&global, &root, "legacy-seat", Moment::Compact));
         assert!(!crate::record::record_path(&root, "legacy-seat").exists());
 
         let _ = std::fs::remove_dir_all(&dir);

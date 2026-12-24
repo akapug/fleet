@@ -97,6 +97,7 @@ fn parse_want_bytes(bytes: &[u8]) -> Option<(i64, i64, u32)> {
 static WANT_FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Record one want demand, preserving `first` from a live earlier entry within `ttl_s`.
+// writes: fleet's own
 pub fn record_want(demand_dir: &Path, label: &str, cores: u32, now_s: i64, ttl_s: i64) -> Result<WantRecordResult, WantError> {
     let _guard = WANT_FILES.lock().unwrap_or_else(|e| e.into_inner());
     let path = want_file_path(demand_dir, label)?;
@@ -116,6 +117,7 @@ pub fn record_want(demand_dir: &Path, label: &str, cores: u32, now_s: i64, ttl_s
 }
 
 /// Remove one want demand. Returns `true` if a demand file existed and was removed.
+// writes: fleet's own
 pub fn withdraw_want(demand_dir: &Path, label: &str) -> Result<bool, WantError> {
     let _guard = WANT_FILES.lock().unwrap_or_else(|e| e.into_inner());
     match std::fs::remove_file(want_file_path(demand_dir, label)?) {
@@ -123,26 +125,6 @@ pub fn withdraw_want(demand_dir: &Path, label: &str) -> Result<bool, WantError> 
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
         Err(err) => Err(WantError::Io(format!("withdraw want failed: {err}"))),
     }
-}
-
-/// Clear all demand files in `demand_dir`. Returns number of files removed.
-pub fn clear_wants(demand_dir: &Path) -> Result<usize, WantError> {
-    let _guard = WANT_FILES.lock().unwrap_or_else(|e| e.into_inner());
-    let entries = match std::fs::read_dir(demand_dir) {
-        Ok(rd) => rd,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(WantError::Io(format!("read demand dir failed: {err}"))),
-    };
-    let mut removed = 0usize;
-    for entry in entries {
-        let path = entry.map_err(|e| WantError::Io(format!("read demand entry failed: {e}")))?.path();
-        match std::fs::remove_file(&path) {
-            Ok(()) => removed += 1,
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(WantError::Io(format!("remove want {} failed: {err}", path.display()))),
-        }
-    }
-    Ok(removed)
 }
 
 /// Scan every live want under `demand_dir`.
@@ -159,6 +141,7 @@ pub fn live_wants(demand_dir: &Path, now_s: i64, ttl_s: i64, strict: bool) -> Re
 #[derive(PartialEq)]
 enum WantScan { Boot, Custody, Prune }
 
+// writes: fleet's own
 fn scan_wants(demand_dir: &Path, now_s: i64, ttl_s: i64, mode: WantScan) -> Result<WantLiveResult, WantError> {
     let _guard = WANT_FILES.lock().unwrap_or_else(|e| e.into_inner());
     let entries = match std::fs::read_dir(demand_dir) {
@@ -242,12 +225,6 @@ fn want_index_expires_from_the_last_send_without_a_scan() {
     index.update("host", 5, 108, 10);
     assert_eq!(index.cores("host", 118), 5);
     assert_eq!(index.cores("host", 119), 0);
-}
-
-/// Return cores held by a live want naming `host` (sanitized label match).
-pub fn wanted_cores_for_host(demand_dir: &Path, host: &str, now_s: i64, ttl_s: i64) -> Result<u32, WantError> {
-    let target = sanitize_want_label(host);
-    Ok(live_wants(demand_dir, now_s, ttl_s, false)?.demands.into_iter().find(|e| e.label == target).map_or(0, |e| e.cores))
 }
 
 
@@ -425,15 +402,6 @@ pub struct ExecutionCustody {
     pub executor: String, pub node: String, pub principal: String, pub operation: String,
 }
 
-impl ExecutionCustody {
-    fn is_valid_for_domain(&self, domain: &str) -> bool {
-        self.domain == domain && [
-            &self.domain, &self.project, &self.job, &self.attempt, &self.effect,
-            &self.boot, &self.executor, &self.node, &self.principal, &self.operation,
-        ].iter().all(|s| !s.is_empty())
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaintHolder {
     pub name: String, pub until: i64,
@@ -470,18 +438,6 @@ pub struct NodeHoldRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub book: Option<String>,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompletionClaim { pub holder: String, pub generation: String, pub execution: ExecutionCustody }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MaintenanceReleaseAudit {
-    pub actor: String, pub reason: String, pub executor: String, pub node: String,
-    pub holder: String, pub generation: String, pub execution: ExecutionCustody, pub remaining: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SurfaceHolder { pub principal: String, pub name: String, pub until: i64, pub live: bool }
 
 fn encode_maint_doc(doc: &MaintMetadata) -> Result<String, FabError> {
     Ok(format!("{MAINT_HOLD_PREFIX}{}", serde_json::to_string(doc).map_err(|e| FabError::internal(format!("encode maint doc: {e}")))?))
@@ -521,78 +477,6 @@ fn booked_u32(row: &NodeHoldRow, field: &str) -> Option<u32> {
 pub fn booked_cores(row: &NodeHoldRow) -> Option<u32> { booked_u32(row, "cores") }
 /// Memory booking GiB (`fab book HOST --mem-gb N`), or `None`.
 pub fn booked_mem_gb(row: &NodeHoldRow) -> Option<u32> { booked_u32(row, "mem_gb") }
-/// Whether this booking reserves only part of its node (cores, memory, or both).
-pub fn is_partial_booking(row: &NodeHoldRow) -> bool { booked_cores(row).is_some() || booked_mem_gb(row).is_some() }
-
-/// Whether this hold's run has started.
-/// Power holds, unreadable/legacy holds, and malformed bookings fail closed to `true`.
-pub fn hold_started<F: Fn(&ExecutionCustody) -> bool>(row: &NodeHoldRow, has_live_execution: F) -> bool {
-    if row.reason.starts_with(POWER_HOLD_PREFIX) { return true; }
-    if let Some(book_raw) = row.book.as_deref() {
-        return match serde_json::from_str::<Value>(book_raw) {
-            Ok(Value::Object(map)) => map.get("started").is_some_and(fleetd_infra::json::truthy),
-            _ => true,
-        };
-    }
-    let Some(doc) = parse_maint_metadata(&row.reason) else { return true };
-    doc.started.is_some() || doc.holders.values().any(|h| h.execution.as_ref().is_some_and(&has_live_execution))
-}
-
-/// Surface live holders for status display.
-pub fn surface_holders<F: Fn(&ExecutionCustody) -> bool>(reason: &str, now_s: i64, has_live_execution: F) -> Option<Vec<SurfaceHolder>> {
-    Some(parse_maint_metadata(reason)?.holders.into_iter().filter(|(_, h)| h.until > now_s).map(|(principal, h)| {
-        SurfaceHolder { principal, name: h.name, until: h.until, live: h.execution.as_ref().is_some_and(&has_live_execution) }
-    }).collect())
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum MaintAction {
-    Ask,
-    Record { token: String, reached: Vec<String> },
-    Share { target_id: String, target_name: String, hours: Option<f64> },
-    Deny { target_id: String },
-    Started,
-    Sync,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MaintOpResult {
-    pub ok: bool, pub node: String, pub held: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub already_holder: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub until: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authority: Option<String>,
-    #[serde(default)]
-    pub holders: Vec<SurfaceHolder>,
-}
-
-/// Snapshot of an observed execution attempt for fenced completion verification.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObservedExecution {
-    pub domain: String, pub project: String, pub job: String, pub attempt: String, pub effect: String,
-    pub fence: i64, pub max_fence: i64, pub node_fence: i64, pub current_node_fence: i64, pub boot: String,
-    pub executor: String, pub node: String, pub selected_node: String, pub principal: String, pub operation: String,
-    pub job_state: JobState, pub attempt_finished: bool, pub effect_done: bool, pub completion_proofs: Vec<CompletionClaim>,
-}
-
-impl ObservedExecution {
-    fn matches_custody(&self, c: &ExecutionCustody) -> bool {
-        self.domain == c.domain && self.project == c.project && self.job == c.job && self.attempt == c.attempt
-            && self.effect == c.effect && self.fence == c.fence && self.fence == self.max_fence
-            && self.node_fence == c.node_fence && self.current_node_fence == c.node_fence && self.boot == c.boot
-            && self.executor == c.executor && self.node == c.node && self.selected_node == c.node
-            && self.principal == c.principal && self.operation == c.operation
-    }
-
-    fn is_fenced_terminal_proof(&self, claim: &CompletionClaim) -> bool {
-        self.matches_custody(&claim.execution) && self.attempt_finished && self.effect_done
-            && self.job_state.is_terminal() && self.completion_proofs.contains(claim)
-    }
-}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct HoldFileState { holds: BTreeMap<String, NodeHoldRow> }
@@ -634,6 +518,7 @@ impl HoldStore {
         serde_json::from_slice(&bytes).map_err(|e| FabError::internal(format!("hold store corrupt JSON (fail-closed): {e}")))
     }
 
+    // writes: fleet's own
     fn save_unlocked(&self, state: &HoldFileState) -> Result<(), FabError> {
         let data = serde_json::to_vec(state).map_err(|e| FabError::internal(format!("serialize hold store failed: {e}")))?;
         replace_atomic(&self.state_path, &data, ReplaceOptions { mode: DEFAULT_STATE_FILE_MODE })
@@ -662,174 +547,9 @@ impl HoldStore {
         self.read_locked(|state| state.holds.get(&key).cloned())
     }
 
-    /// Insert or replace a raw hold row (used by power transitions and tests).
+    /// Insert or replace a raw hold row (the lifecycle tests set one).
     pub fn put_raw_hold(&self, row: NodeHoldRow) -> Result<(), FabError> {
         self.mutate_locked(|state| { state.holds.insert(hold_key(&row.executor_id, &row.node_id), row); Ok(((), true)) })
-    }
-
-    fn check_no_power_hold(existing: &NodeHoldRow, now_s: i64) -> Result<(), FabError> {
-        if existing.until > now_s && existing.reason.starts_with(POWER_HOLD_PREFIX) {
-            return Err(FabError::conflict("node has a power transition hold; only verified node.up may release it"));
-        }
-        Ok(())
-    }
-
-    /// Acquire or extend a maintenance hold (optionally bound to a native execution).
-    /// Refuses to overwrite an active `node-power:` hold.
-    #[allow(clippy::too_many_arguments)]
-    pub fn acquire_maint_hold(
-        &self, executor_id: &str, node_id: &str, principal: &str, name: &str,
-        reason: &str, until: i64, now_s: i64, custody: Option<ExecutionCustody>,
-    ) -> Result<NodeHoldRow, FabError> {
-        self.mutate_locked(|state| {
-            let key = hold_key(executor_id, node_id);
-            if let Some(existing) = state.holds.get(&key) { Self::check_no_power_hold(existing, now_s)?; }
-            let (new_reason, new_until) = if let Some(exec) = custody {
-                let mut holders: BTreeMap<String, MaintHolder> = state.holds.get(&key)
-                    .and_then(|r| active_maint_doc(r, now_s))
-                    .map(|d| d.holders.into_iter().filter(|(_, h)| h.until > now_s).collect()).unwrap_or_default();
-                holders.insert(principal.to_owned(), MaintHolder { name: name.to_owned(), until, execution: Some(exec), generation: Some(new_typed_id("maint")) });
-                let max_until = holders.values().map(|h| h.until).max().unwrap_or(until);
-                (encode_maint_doc(&MaintMetadata { reason: reason.to_owned(), holders, asks: BTreeMap::new(), started: None, drain: None })?, max_until)
-            } else { (encode_maint_reason(reason, principal, name, until), until) };
-            let row = unbooked_hold_row(executor_id, node_id, new_until, new_reason);
-            state.holds.insert(key, row.clone());
-            Ok((row, true))
-        })
-    }
-
-    /// Release a maintenance hold. Refuses to release an active `node-power:` hold.
-    pub fn release_maint_hold(&self, executor_id: &str, node_id: &str, now_s: i64, if_reason_prefix: Option<&str>) -> Result<bool, FabError> {
-        self.mutate_locked(|state| {
-            let key = hold_key(executor_id, node_id);
-            let Some(existing) = state.holds.get(&key) else { return Ok((false, false)) };
-            Self::check_no_power_hold(existing, now_s)?;
-            if if_reason_prefix.is_some_and(|prefix| !display_maint_reason(&existing.reason).starts_with(prefix)) { return Ok((false, false)); }
-            state.holds.remove(&key);
-            Ok((true, true))
-        })
-    }
-
-    /// Execute a `node.maintenance` operation (`ask`, `record`, `share`, `deny`, `started`, `sync`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn maintenance_op(
-        &self, executor_id: &str, node_id: &str, principal: &str, is_operator: bool,
-        action: MaintAction, now_s: i64, book_max_hours: f64,
-    ) -> Result<MaintOpResult, FabError> {
-        self.mutate_locked(|state| {
-            let key = hold_key(executor_id, node_id);
-            let active = state.holds.get(&key).filter(|r| r.until > now_s).cloned();
-            if matches!(action, MaintAction::Sync) {
-                if !is_operator { return Err(FabError::forbidden("node.maintenance sync requires operator")); }
-                return Ok((MaintOpResult {
-                    ok: true, node: node_id.to_owned(), held: active.is_some(), token: None, already_holder: None,
-                    until: active.map(|r| r.until), authority: Some("node_holds".to_owned()), holders: Vec::new(),
-                }, false));
-            }
-            let Some(mut row) = active else {
-                if matches!(action, MaintAction::Ask | MaintAction::Deny { .. }) {
-                    return Ok((MaintOpResult {
-                        ok: true, node: node_id.to_owned(), held: false, token: None,
-                        already_holder: Some(false), until: None, authority: None, holders: Vec::new(),
-                    }, false));
-                }
-                return Err(FabError::not_found("node has no active maintenance window"));
-            };
-            let Some(mut doc) = active_maint_doc(&row, now_s) else {
-                return Err(FabError::conflict("UNKNOWN_HOLDER: this window has no authenticated maintenance holders; its operator resets it through fab maint"));
-            };
-            let mut live_holders: BTreeMap<String, MaintHolder> = doc.holders.iter().filter(|(_, h)| h.until > now_s).map(|(k, v)| (k.clone(), v.clone())).collect();
-            let own = live_holders.contains_key(principal);
-            match action {
-                MaintAction::Ask => return Ok((maint_op_result(node_id, hold_token(row.until, &row.reason), own, row.until, live_holders), false)),
-                MaintAction::Record { token, reached } => {
-                    if own { return Err(FabError::bad_request("a holder does not ask itself")); }
-                    if token != hold_token(row.until, &row.reason) {
-                        return Err(FabError::conflict("HOLD_CHANGED: the maintenance window changed while holders were being asked; no ask recorded"));
-                    }
-                    if reached.is_empty() || reached.iter().any(|pid| !live_holders.contains_key(pid)) {
-                        return Err(FabError::bad_request("an ask needs at least one reached live holder"));
-                    }
-                    let unique: BTreeSet<String> = reached.into_iter().collect();
-                    doc.asks.insert(principal.to_owned(), MaintAsk { at: now_s, reached: unique.into_iter().collect(), state: "asked".to_owned(), denied_at: None, denied_by: None });
-                }
-                MaintAction::Started => {
-                    if !own && !is_operator { return Err(FabError::forbidden("only a live authenticated holder or a node operator marks this window started")); }
-                    doc.started.get_or_insert(now_s);
-                }
-                MaintAction::Share { target_id, target_name, hours } => {
-                    if !own { return Err(FabError::forbidden("only a live authenticated holder may share or deny this window")); }
-                    let until = match hours {
-                        Some(h) if h.is_finite() && h > 0.0 && h <= book_max_hours => now_s.saturating_add((h * 3600.0) as i64),
-                        Some(_) => return Err(FabError::bad_request("share hours must be positive and within node.book_max_hours")),
-                        None => row.until,
-                    };
-                    live_holders.insert(target_id, MaintHolder { name: target_name, until, execution: None, generation: None });
-                    doc.holders = live_holders.clone();
-                    row.until = row.until.max(until);
-                }
-                MaintAction::Deny { target_id } => {
-                    if !own { return Err(FabError::forbidden("only a live authenticated holder may share or deny this window")); }
-                    let ask = doc.asks.get_mut(&target_id).filter(|a| a.state == "asked").ok_or_else(|| FabError::not_found("target has no recorded ask for this window"))?;
-                    ask.state = "denied".to_owned(); ask.denied_at = Some(now_s); ask.denied_by = Some(principal.to_owned());
-                }
-                MaintAction::Sync => unreachable!(),
-            }
-            row.reason = encode_maint_doc(&doc)?;
-            let (new_tok, until) = (hold_token(row.until, &row.reason), row.until);
-            state.holds.insert(key, row);
-            Ok((maint_op_result(node_id, new_tok, own, until, live_holders), true))
-        })
-    }
-
-    /// Snapshot membership generations BEFORE remote exit lookup.
-    pub fn snapshot_bound_claims(&self, executor_id: &str, node_id: &str, now_s: i64) -> Result<Vec<CompletionClaim>, FabError> {
-        let key = hold_key(executor_id, node_id);
-        self.read_locked(|state| {
-            let Some(doc) = state.holds.get(&key).and_then(|r| active_maint_doc(r, now_s)) else { return Vec::new() };
-            doc.holders.into_iter().filter_map(|(principal, holder)| {
-                if holder.until <= now_s { return None; }
-                let (generation, execution) = (holder.generation?, holder.execution?);
-                (execution.principal == principal && execution.executor == executor_id && execution.node == node_id)
-                    .then_some(CompletionClaim { holder: principal, generation, execution })
-            }).collect()
-        })
-    }
-
-    /// CAS-reconcile bound holders whose execution has a persisted generation-bound
-    /// completion proof. Preserves unbound co-holders and other live bound holders.
-    pub fn reconcile_bound_completions(&self, domain_id: &str, now_s: i64, observed: &[ObservedExecution]) -> Result<Vec<MaintenanceReleaseAudit>, FabError> {
-        self.mutate_locked(|state| {
-            let mut audits = Vec::new();
-            for key in state.holds.keys().cloned().collect::<Vec<_>>() {
-                let Some(row) = state.holds.get(&key).cloned() else { continue };
-                let Some(mut doc) = active_maint_doc(&row, now_s) else { continue };
-                let removed: Vec<CompletionClaim> = doc.holders.iter().filter_map(|(principal, holder)| {
-                    let (gen, exec) = (holder.generation.as_ref()?, holder.execution.as_ref()?);
-                    if !exec.is_valid_for_domain(domain_id) || exec.principal != *principal { return None; }
-                    let claim = CompletionClaim { holder: principal.clone(), generation: gen.clone(), execution: exec.clone() };
-                    observed.iter().any(|obs| obs.is_fenced_terminal_proof(&claim)).then_some(claim)
-                }).collect();
-                if removed.is_empty() { continue; }
-                let dead: BTreeSet<String> = removed.iter().map(|c| c.holder.clone()).collect();
-                let remaining_holders: BTreeMap<String, MaintHolder> = doc.holders.into_iter().filter(|(pid, h)| !dead.contains(pid) && h.until > now_s).collect();
-                let remaining_names: Vec<String> = remaining_holders.keys().cloned().collect();
-                if remaining_holders.is_empty() { state.holds.remove(&key); } else {
-                    let new_until = remaining_holders.values().map(|h| h.until).max().unwrap_or(row.until);
-                    doc.holders = remaining_holders;
-                    state.holds.insert(key, unbooked_hold_row(&row.executor_id, &row.node_id, new_until, encode_maint_doc(&doc)?));
-                }
-                for claim in removed {
-                    audits.push(MaintenanceReleaseAudit {
-                        actor: "fabd/node-maintenance".to_owned(), reason: "fenced_cgroup_exit".to_owned(),
-                        executor: row.executor_id.clone(), node: row.node_id.clone(),
-                        holder: claim.holder, generation: claim.generation, execution: claim.execution, remaining: remaining_names.clone(),
-                    });
-                }
-            }
-            let dirty = !audits.is_empty();
-            Ok((audits, dirty))
-        })
     }
 
     fn with_power_state<R>(&self, f: impl FnOnce(&mut HoldFileState) -> Result<(R, bool), PowerUnsafe>) -> Result<R, PowerUnsafe> {
@@ -1007,11 +727,6 @@ pub fn apply_policy_entry(policy: &mut NodeLifecyclePolicy, key: &str, v: &Value
 pub struct WorkCensusJob {
     pub job_id: String, pub state: JobState, pub has_spec: bool,
     pub executor_id: Option<String>, pub selected_node_id: Option<String>, pub candidate_nodes: Vec<String>,
-}
-
-fn maint_op_result(node_id: &str, token: String, already_holder: bool, until: i64, live_holders: BTreeMap<String, MaintHolder>) -> MaintOpResult {
-    let holders = live_holders.into_iter().map(|(principal, h)| SurfaceHolder { principal, name: h.name, until: h.until, live: false }).collect();
-    MaintOpResult { ok: true, node: node_id.to_owned(), held: true, token: Some(token), already_holder: Some(already_holder), until: Some(until), authority: None, holders }
 }
 
 pub fn power_unsafe(e: impl fmt::Display) -> FabError { FabError::new(crate::ErrorCode::PowerUnsafe, e.to_string()) }

@@ -12,12 +12,12 @@ import (
 )
 
 const bookUsage = "usage: fab book [list [--hosts | --ended [--hours N]]] [--client-root DIR]\n" +
-	"       fab book HOST --hours N --cores N [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME]\n" +
-	"       fab book HOST --hours N --whole WHY [--start now|drained] [--prio P] [--purpose TEXT] [--holder NAME]\n" +
+	"       fab book HOST --hours N --cores N [--mem-gb N] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME] [--started]\n" +
+	"       fab book HOST --hours N --whole WHY [--start now|drained] [--prio P] [--purpose TEXT] [--holder NAME] [--started]\n" +
 	"       fab book HOST end (--id B | --holder NAME) [--force --why TEXT] [--by NAME]\n" +
 	"       fab book HOST yield --id B --why TEXT [--by NAME]\n" +
-	"       fab book HOST started\n" +
-	"       fab book HOST touch --why TEXT\n" +
+	"       fab book HOST started [--id B | --holder NAME]\n" +
+	"       fab book HOST touch [--id B | --holder NAME] --why TEXT\n" +
 	"       fab book HOST purpose [--id B] [--purpose TEXT | TEXT...]"
 
 func wantsHelpArg(args []string) bool {
@@ -418,11 +418,12 @@ func cmdBook(args []string) int {
 		return 0
 	}
 	if len(argv) > 1 && argv[1] == "started" {
-		if len(argv) != 2 {
-			fmt.Fprintln(os.Stderr, "fab book: started takes nothing after it ("+bookUsage+")")
+		fields, rest, err := whichBooking(argv[2:])
+		if err != nil || len(rest) > 0 {
+			fmt.Fprintln(os.Stderr, "fab book: started takes only --id B or --holder NAME ("+bookUsage+")")
 			return 1
 		}
-		reply, err := fabclient.NodeBook(b, host, "started", nil)
+		reply, err := fabclient.NodeBook(b, host, "started", fields)
 		if err != nil {
 			return bookErr(err)
 		}
@@ -432,16 +433,21 @@ func cmdBook(args []string) int {
 		return 0
 	}
 	if len(argv) > 1 && argv[1] == "touch" {
-		why, _, rest, err := takeFlag(argv[2:], "--why")
+		fields, rest, err := whichBooking(argv[2:])
+		why := ""
+		if err == nil {
+			why, _, rest, err = takeFlag(rest, "--why")
+		}
 		if err != nil || len(rest) > 0 {
-			fmt.Fprintln(os.Stderr, "fab book: touch takes only --why ("+bookUsage+")")
+			fmt.Fprintln(os.Stderr, "fab book: touch takes only --why, --id B or --holder NAME ("+bookUsage+")")
 			return 1
 		}
 		if strings.TrimSpace(why) == "" {
 			fmt.Fprintln(os.Stderr, "fab book: touch needs --why, what uses "+host+" outside fab: fab book "+host+" touch --why 'model refill over nc'")
 			return 1
 		}
-		reply, err := fabclient.NodeBook(b, host, "touch", map[string]any{"why": why})
+		fields["why"] = why
+		reply, err := fabclient.NodeBook(b, host, "touch", fields)
 		if err != nil {
 			return bookErr(err)
 		}
@@ -500,7 +506,19 @@ func cmdBook(args []string) int {
 	return bookSet(b, host, argv[1:])
 }
 
+// whichBooking takes the words that name one of a node's bookings: --id B, or --holder NAME. With neither, fabd takes the
+// caller's own and refuses, listing the ids, where it has none or several.
+func whichBooking(argv []string) (map[string]any, []string, error) {
+	vals, rest, err := takeFlagValues(argv, "--id", "--holder")
+	fields := map[string]any{}
+	for flag, v := range vals {
+		fields[strings.TrimPrefix(flag, "--")] = v
+	}
+	return fields, rest, err
+}
+
 func bookSet(b *fabclient.Binding, host string, rest []string) int {
+	started, rest := hasFlag(rest, "--started")
 	vals, rest, err := takeFlagValues(rest, "--hours", "--prio", "--cores", "--mem-gb", "--start", "--purpose", "--holder", "--whole")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
@@ -529,6 +547,9 @@ func bookSet(b *fabclient.Binding, host string, rest []string) int {
 			fields[name] = v
 		}
 	}
+	if started {
+		fields["started"] = true
+	}
 	for _, opt := range []struct {
 		flag, field, unit string
 	}{
@@ -552,6 +573,9 @@ func bookSet(b *fabclient.Binding, host string, rest []string) int {
 	state := fabclient.Str(book["state"])
 	fmt.Printf("fab book: %s booked for %s, %dh at prio %d (book=%s), %s\n",
 		host, fabclient.Str(book["holder"]), hours, prio, fabclient.Str(book["id"]), state)
+	if started {
+		fmt.Println("  marked started: its run began with the booking")
+	}
 	cores, gb := fabclient.NumInt(book["cores"]), fabclient.NumInt(book["mem_gb"])
 	if cores > 0 {
 		fmt.Printf("  %d cores of %s leave fab's placement from now on; the rest of %s takes work\n", cores, host, host)
@@ -576,7 +600,9 @@ func bookSet(b *fabclient.Binding, host string, rest []string) int {
 		return 0
 	}
 	fmt.Printf("  new placement on %s is refused from now on (DRAINING and ACTIVE both block it)\n", host)
-	fmt.Printf("  until its run starts, fab releases it when the node shows no work for it; mark the start: fab book %s started\n", host)
+	if !started {
+		fmt.Printf("  until its run starts, fab releases it when the node shows no work for it; mark the start: fab book %s started --id %s\n", host, fabclient.Str(book["id"]))
+	}
 	jobs, _ := reply["jobs"].([]any)
 	if len(jobs) == 0 {
 		fmt.Printf("  running on %s now: no fab job\n", host)

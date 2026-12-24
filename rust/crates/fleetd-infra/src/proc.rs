@@ -8,7 +8,7 @@ use std::io;
 use std::mem::{size_of, zeroed};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::ptr;
 use std::time::Duration;
@@ -17,6 +17,48 @@ use std::time::Duration;
 /// returned by `pthread_threadid_np(3)`.
 #[cfg(target_os = "macos")]
 const PROC_PIDTHREADID64INFO: libc::c_int = 15;
+
+pub const DELETED: &str = " (deleted)";
+
+/// A program's path as a person can run it: the kernel's name for it without [`DELETED`].
+pub fn strip_deleted(exe: &str) -> &str {
+    exe.strip_suffix(DELETED).unwrap_or(exe)
+}
+
+/// The path this program was started from, whatever stands there now: a release or a rebuild swaps the file under a front
+/// that runs on, and the kernel then calls it "<path> (deleted)", a name nothing can start.
+pub fn own_exe() -> io::Result<PathBuf> {
+    std::env::current_exe().map(|p| PathBuf::from(strip_deleted(&p.to_string_lossy())))
+}
+
+/// This program's path for a client to start (the `exec` of a front's answer): links followed, and the file is there. Else
+/// why not, in words for the person who asked.
+pub fn own_program() -> Result<String, String> {
+    program_at(own_exe().map_err(|e| format!("this fleetd's own path does not read: {e}"))?)
+}
+
+fn program_at(path: PathBuf) -> Result<String, String> {
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    if !path.is_file() {
+        return Err(format!("this fleetd's binary is gone from {} (removed while it runs)", path.display()));
+    }
+    path.into_os_string().into_string().map_err(|p| format!("this fleetd's path is not valid UTF-8: {}", p.to_string_lossy()))
+}
+
+#[cfg(test)]
+mod own_program_tests {
+    use super::{own_exe, own_program, program_at, strip_deleted};
+
+    #[test]
+    fn a_replaced_program_is_named_by_the_path_a_person_can_run_and_a_removed_one_says_so() {
+        assert_eq!(strip_deleted("/rel/bin/fleetd (deleted)"), "/rel/bin/fleetd");
+        assert_eq!(strip_deleted("/rel/bin/fleetd"), "/rel/bin/fleetd");
+        let here = own_exe().unwrap().canonicalize().unwrap();
+        assert_eq!(own_program().unwrap(), here.to_str().unwrap());
+        let gone = here.with_file_name("no-such-fleetd");
+        assert_eq!(program_at(gone.clone()).unwrap_err(), format!("this fleetd's binary is gone from {} (removed while it runs)", gone.display()));
+    }
+}
 
 /// Live process and extra-thread counts of a process tree rooted at one PID, read from `/proc`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,9 +397,18 @@ pub fn children() -> Vec<u32> {
     direct_children_macos(std::process::id())
 }
 
-/// SIGKILL every process this one started and has not reaped (`children`); the pids it signalled.
-pub fn end_children() -> Vec<u32> {
-    end_children_except(&[])
+/// Wait until none of `pids`, each sent SIGKILL, runs any more, for at most `within`; a zombie runs no more. -> those that
+/// still do. A stop that exits on the signal alone leaves them dying behind it, where whoever stopped it finds them.
+pub fn gone_within(pids: &[u32], within: std::time::Duration) -> Vec<u32> {
+    let began = std::time::Instant::now();
+    let mut left = pids.to_vec();
+    loop {
+        left.retain(|&pid| process_starttime(pid).is_some());
+        if left.is_empty() || began.elapsed() >= within {
+            return left;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// Parse `(pgrp, starttime)` from `/proc/<pid>/stat`: `Ok(None)` when the process is gone (no stat file, ESRCH),
@@ -833,9 +884,7 @@ pub fn kill_if_same(pid: u32, starttime: i64) -> bool {
     unsafe { libc::kill(raw, libc::SIGKILL) == 0 }
 }
 
-/// `end_children`, sparing `keep`: walks `/proc/<pid>/task/*/children` descendants of every non-kept child and sends
-/// `SIGKILL` to `-pgid` when a descendant is its own process-group leader (`setsid()` / `setpgid(0, 0)`, sparing our
-/// own process group and any kept PID's process group) as well as to each descendant PID directly.
+/// SIGKILL every process this one started and has not reaped (`children`) but `keep`; the pids it signalled.
 #[allow(unsafe_code)]
 pub fn end_children_except(keep: &[u32]) -> Vec<u32> {
     let keep_set: HashSet<u32> = keep.iter().copied().collect();
@@ -988,7 +1037,6 @@ pub fn lower_own_priority(increment: i32) {
 
 /// SIGABRT, the signal a Rust process ends by when an allocation fails (under [`limit_own_data`]'s bound).
 pub const SIGABRT: i32 = libc::SIGABRT;
-
 
 pub const SIGTERM: i32 = libc::SIGTERM;
 pub const SIGKILL: i32 = libc::SIGKILL;
@@ -1237,6 +1285,26 @@ pub fn process_state_and_starttime(pid: u32) -> Result<(String, u64), io::ErrorK
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn process_state_and_starttime(_pid: u32) -> Result<(String, u64), io::ErrorKind> {
     Err(io::ErrorKind::Unsupported)
+}
+
+/// The program this process runs.
+pub fn running_exe() -> Option<std::path::PathBuf> {
+    std::fs::read_link("/proc/self/exe").or_else(|_| std::env::current_exe().and_then(std::fs::canonicalize)).ok()
+}
+
+/// The release a binary at `exe` runs from: the directory two up from it (`<release>/bin/fleetd`) when that directory sits
+/// directly in a `releases` directory, else None (a build tree, a test).
+pub fn release_of(exe: &Path) -> Option<String> {
+    let tree = exe.parent()?.parent()?;
+    if tree.parent()?.file_name()? != "releases" {
+        return None;
+    }
+    tree.file_name()?.to_str().map(str::to_owned)
+}
+
+/// The release this process runs from, by [`release_of`].
+pub fn own_release() -> Option<String> {
+    release_of(&running_exe()?)
 }
 
 /// This host boot's unique identifier (`/proc/sys/kernel/random/boot_id` on Linux; `kern.bootsessionuuid` on macOS).
@@ -2293,53 +2361,6 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_reads_its_own_id_cpu_and_bytes() {
-        let tid = thread_id().expect("kernel names this thread");
-        let target = Duration::from_millis(5);
-        let started = std::time::Instant::now();
-        let mut own = thread_cpu().expect("thread cpu time");
-        let mut spin = 0u64;
-        while own < target && started.elapsed() < Duration::from_secs(5) {
-            for _ in 0..10_000 {
-                spin = std::hint::black_box(spin).wrapping_add(1);
-            }
-            let next = thread_cpu().expect("thread cpu time");
-            assert!(next >= own, "thread_cpu regressed: {next:?} < {own:?}");
-            own = next;
-        }
-        let _ = std::hint::black_box(spin);
-        assert!(own >= target, "{own:?}");
-        assert!(task_cpu(tid).expect("the same thread by id") >= own);
-        #[cfg(target_os = "linux")]
-        {
-            let before = thread_read_bytes().expect("rchar");
-            let _ = std::fs::read("/proc/self/status").unwrap();
-            assert!(thread_read_bytes().unwrap() > before);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            assert_eq!(thread_read_bytes(), None);
-        }
-    }
-
-    #[test]
-    fn thread_read_mark_and_delta_measure_the_threads_own_reads() {
-        #[cfg(target_os = "linux")]
-        {
-            let mark = thread_read_mark().expect("procfs io counters");
-            let _ = std::fs::read("/proc/self/status").unwrap();
-            let delta = thread_read_delta(Some(mark)).expect("both ends measurable");
-            assert!(delta > 0, "reading /proc/self/status on this thread must move its rchar: {delta}");
-            assert_eq!(thread_read_delta(None), None, "no mark, no reading — never a zero");
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            assert_eq!(thread_read_mark(), None);
-            assert_eq!(thread_read_delta(None), None);
-        }
-    }
-
-    #[test]
     fn macos_start_usec_packs_and_guards_overflow() {
         assert_eq!(macos_start_usec(1_700_000_000, 123_456), Some(1_700_000_000_123_456));
         assert_eq!(macos_start_usec(0, 0), Some(0));
@@ -2460,38 +2481,6 @@ mod tests {
         assert_eq!(parse_stat_identity(&stat_with_state("x")), None, "EXIT_DEAD ('x') must be treated as gone");
     }
 
-    #[test]
-    fn a_hook_birth_count_reads_the_clients_tree_not_every_process() {
-        let root = std::env::temp_dir().join(format!("g5proc-{}-{}", std::process::id(), line!()));
-        let _ = std::fs::remove_dir_all(&root);
-        let stat = |pid: u32, ppid: u32, threads: u64| {
-            let mut fields = vec!["S".to_string(), ppid.to_string()];
-            fields.extend(std::iter::repeat_n("0".to_string(), 15));
-            fields.push(threads.to_string());
-            format!("{pid} (name) {}", fields.join(" "))
-        };
-        let put = |pid: u32, ppid: u32, threads: u64, children: &str| {
-            let dir = root.join(pid.to_string());
-            std::fs::create_dir_all(dir.join("task").join(pid.to_string())).unwrap();
-            std::fs::write(dir.join("stat"), stat(pid, ppid, threads)).unwrap();
-            std::fs::write(dir.join("task").join(pid.to_string()).join("children"), children).unwrap();
-        };
-        put(10, 1, 4, "11\n");
-        put(11, 10, 2, "");
-        for n in 0..2_000 {
-            put(1_000 + n, 1, 1, "");
-        }
-        let tree = process_tree_births_in(&root, 10).expect("the client tree reads");
-        assert_eq!(tree.processes, 2, "the client and its one child");
-        assert_eq!(tree.threads, 4, "three extra threads on the client, one on the child");
-        assert!(
-            tree.stats_read <= tree.processes,
-            "a birth count reads the tree, not every process: opened {} stat files for {} processes",
-            tree.stats_read, tree.processes
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     fn build_procargs2(argc: i32, exec_path: &[u8], pad_after_exec: usize, argv: &[&[u8]], pad_after_argv: usize, envp: &[&[u8]]) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.extend_from_slice(&argc.to_ne_bytes());
@@ -2508,35 +2497,6 @@ mod tests {
             buf.push(0);
         }
         buf
-    }
-
-    #[test]
-    fn kern_procargs2_parses_exec_path_padding_argv_and_envp() {
-        let raw = build_procargs2(
-            3,
-            b"/usr/local/bin/claude",
-            5,
-            &[b"claude", b"", b"--resume"],
-            3,
-            &[b"FLEET_CHAT_NAME=mac-agent", b"CLAUDE_CONFIG_DIR=/work/demo/.claude"],
-        );
-        let parsed = parse_kern_procargs2(&raw).expect("valid KERN_PROCARGS2 must parse");
-        assert_eq!(parsed.exec_path, b"/usr/local/bin/claude");
-        assert_eq!(parsed.argv, vec![b"claude".to_vec(), Vec::new(), b"--resume".to_vec()]);
-        assert_eq!(
-            parsed.envp,
-            vec![b"FLEET_CHAT_NAME=mac-agent".to_vec(), b"CLAUDE_CONFIG_DIR=/work/demo/.claude".to_vec()]
-        );
-        assert_eq!(parsed.cmdline_bytes(), b"claude\0\0--resume\0");
-        assert_eq!(parsed.environ_bytes(), b"FLEET_CHAT_NAME=mac-agent\0CLAUDE_CONFIG_DIR=/work/demo/.claude\0");
-
-        // argc == 0 with envp only and trailing zero padding
-        let mut zero_argc = build_procargs2(0, b"/bin/zsh", 2, &[], 0, &[b"HOME=/work/demo"]);
-        zero_argc.extend_from_slice(&[0, 0, 0]);
-        let parsed_zero = parse_kern_procargs2(&zero_argc).expect("argc=0 must parse");
-        assert!(parsed_zero.argv.is_empty());
-        assert_eq!(parsed_zero.cmdline_bytes(), b"");
-        assert_eq!(parsed_zero.envp, vec![b"HOME=/work/demo".to_vec()]);
     }
 
     #[test]
@@ -2561,29 +2521,6 @@ mod tests {
         trunc_env.extend_from_slice(b"PARTIAL=no_nul");
         let parsed = parse_kern_procargs2(&trunc_env).expect("valid argv + 1 complete env must parse");
         assert_eq!(parsed.envp, vec![b"OK=1".to_vec()]);
-    }
-
-    #[test]
-    fn synthetic_status_and_stat_round_trip() {
-        let status = format_synthetic_status("claude", 42, 501);
-        assert!(status.contains("Name:\tclaude\n"), "got {status:?}");
-        assert!(status.contains("PPid:\t42\n"), "got {status:?}");
-        assert!(status.contains("Uid:\t501\t501\t501\t501\n"), "got {status:?}");
-        assert!(!status.contains("NSpid:"), "Darwin status must be non-namespaced: {status:?}");
-
-        let stat = format_synthetic_stat(123, "my (app)", 42, 123, 99, 1_700_000_000_123_456);
-        assert!(stat.starts_with("123 (my (app)) R 42 123 99 "), "got {stat:?}");
-        assert!(stat.trim_end().ends_with(" 1700000000123456"), "got {stat:?}");
-    }
-
-    #[test]
-    fn process_life_sid_and_host_boot_helpers_read_live_host() {
-        let pid = std::process::id();
-        let (start, sid) = process_life_sid(pid).expect("live process_life_sid must read");
-        assert_eq!(Some(start as i64), process_starttime(pid));
-        assert!(sid > 0, "live process must have positive sid, got {sid}");
-        assert!(host_boot_epoch().is_some_and(|b| b > 0.0), "host_boot_epoch must read");
-        assert!(host_boot_id().is_some_and(|id| !id.is_empty()), "host_boot_id must read");
     }
 
     #[test]

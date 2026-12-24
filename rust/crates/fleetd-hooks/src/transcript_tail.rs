@@ -1629,25 +1629,11 @@ mod tests {
         assert_eq!(tc.entries.len(), 1);
 
         // Verify live heap census reports finite entry + byte bounds.
-        // Retry briefly if a sibling parallel test holds CACHE during non-blocking peek().
         let scratch = Scratch::new("census-bound");
         let p = scratch.0.join("c.jsonl");
         fs::write(&p, vec![b'c'; 8192]).unwrap();
         let _ = read_tail_with(&p, 8192, DEFAULT_HOLD_BYTES, 4096, IDLE).unwrap();
-        let mut row = None;
-        for _ in 0..50 {
-            let readings = census();
-            let found = readings
-                .into_iter()
-                .find(|r| r.owner == "hooks.transcript_tail.windows")
-                .expect("hooks.transcript_tail.windows reading");
-            if found.skipped.is_none() {
-                row = Some(found);
-                break;
-            }
-            std::thread::yield_now();
-        }
-        let row = row.expect("census should acquire CACHE without skip");
+        let row = crate::census_row::of("hooks.transcript_tail.windows", census);
         assert_eq!(row.bound, Some(MAX_ENTRIES));
         let bound_b = row.bound_bytes.expect("finite bound_bytes");
         let reported_b = row.bytes.expect("reported bytes");

@@ -1,19 +1,21 @@
 
 use crate::capacity::{read_register, read_register_with_front, Seat};
+use crate::gz;
 use crate::orcaread::{append_lines, write_record};
 use crate::settings::Settings;
 use crate::vendorread::provider_blocks;
 use fleetd_bones::clock::{Body, Ctx, Outcome};
 use fleetd_infra::child::capped;
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
-use fleetd_infra::fs::read_no_follow;
+use fleetd_infra::fs::{read_no_follow, read_no_follow_meta};
+use fleetd_infra::heap::{HeapSize, Reading};
 use fleetd_infra::json::py_eq_int;
 use fleetd_infra::time::{days_from_civil, UtcTimestamp, Zone};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -52,6 +54,9 @@ const RATE_LIMIT_KIND: &str = "rate-limit";
 const DEVIN_FREE_EVIDENCE_S: f64 = 7.0 * 86_400.0;
 const DEVIN_LOG_TAIL: u64 = 1 << 18;
 const DEVIN_GZ_MAX: usize = 64 << 20;
+/// Bounded stat-keyed cache of closed `.log.gz` free-limit scans (dev, ino, len, mtime),
+/// eliminating repeated reads and decompressions of unchanged rotated Devin CLI logs.
+const GZ_CACHE_MAX: usize = 256;
 const OLD_DOWN: &str = "desired-down.json";
 const DEVIN_REFUSAL_LEADS: [&str; 2] = ["Reached free model rate limit", "Reached request rate limit"];
 
@@ -328,6 +333,103 @@ struct FreeSource {
     gzip: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GzStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+impl GzStamp {
+    #[cfg(unix)]
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        let (mtime_sec, mtime_nsec) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs() as i64, i64::from(d.subsec_nanos())));
+        Self { dev: 0, ino: 0, len: meta.len(), mtime_sec, mtime_nsec }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GzCacheEntry {
+    stamp: GzStamp,
+    latest: Option<(f64, f64)>,
+    last_used: u64,
+}
+
+impl HeapSize for GzCacheEntry {
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+}
+
+#[derive(Default)]
+struct GzCache {
+    tick: u64,
+    entries: HashMap<PathBuf, GzCacheEntry>,
+}
+
+impl GzCache {
+    fn lookup(&mut self, path: &Path, stamp: GzStamp) -> Option<Option<(f64, f64)>> {
+        let entry = self.entries.get_mut(path)?;
+        if entry.stamp != stamp {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.last_used = self.tick;
+        Some(entry.latest)
+    }
+
+    fn store(&mut self, path: PathBuf, stamp: GzStamp, latest: Option<(f64, f64)>, now: f64) {
+        if !self.entries.contains_key(&path) && self.entries.len() >= GZ_CACHE_MAX {
+            if now.is_finite() && now > 0.0 {
+                self.entries.retain(|_, e| (now - e.stamp.mtime_sec as f64) <= DEVIN_FREE_EVIDENCE_S);
+            }
+            while self.entries.len() >= GZ_CACHE_MAX {
+                let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone()) else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let last_used = self.tick;
+        self.entries.insert(path, GzCacheEntry { stamp, latest, last_used });
+    }
+}
+
+static GZ_CACHE: OnceLock<Mutex<GzCache>> = OnceLock::new();
+
+fn gz_cache() -> &'static Mutex<GzCache> {
+    GZ_CACHE.get_or_init(|| Mutex::new(GzCache::default()))
+}
+
+/// Heap census reading for the stat-keyed `.log.gz` refusal scan cache.
+pub(crate) fn gz_cache_census() -> Reading {
+    let reading = Reading::new("planner.moneyread.gz_cache", "moneyread.rs:GZ_CACHE", "GZ_CACHE_MAX")
+        .bound(GZ_CACHE_MAX);
+    match GZ_CACHE.get() {
+        Some(cache) => reading.read(cache, |r, held| r.of(held.entries.len(), &held.entries)),
+        None => reading.entries(0).bytes(0),
+    }
+}
+
 fn log_tail(path: &Path) -> Option<Vec<String>> {
     match read_no_follow(path, DEVIN_LOG_TAIL, true) {
         Ok((bytes, _)) => Some(String::from_utf8_lossy(&bytes).lines().map(str::to_owned).collect()),
@@ -335,15 +437,49 @@ fn log_tail(path: &Path) -> Option<Vec<String>> {
     }
 }
 
+fn gz_tail_with_meta(path: &Path, max_decompressed: usize) -> Option<(Vec<String>, GzStamp)> {
+    let (bytes, _, meta) = read_no_follow_meta(path, DEVIN_GZ_MAX as u64, false).ok()?;
+    let tail = gz::decompress_tail(&bytes, DEVIN_LOG_TAIL as usize, max_decompressed).ok()?;
+    let lines = String::from_utf8_lossy(&tail).lines().map(str::to_owned).collect();
+    Some((lines, GzStamp::from_meta(&meta)))
+}
+
 fn gz_tail(path: &Path) -> Option<Vec<String>> {
-    let bytes = match read_no_follow(path, DEVIN_GZ_MAX as u64, false) { Ok((b, _)) => b, Err(_) => return None };
-    let mut cmd = Command::new("gzip");
-    cmd.arg("-dc");
-    let got = match capped(&mut cmd, Some(&bytes), Duration::from_secs(TIMEOUT_S), DEVIN_GZ_MAX) { Ok(g) => g, Err(_) => return None };
-    if !got.ok() && !(got.finished() && got.out.len() >= DEVIN_GZ_MAX) { return None; }
-    let keep = DEVIN_LOG_TAIL as usize;
-    let slice = if got.out.len() > keep { &got.out[got.out.len() - keep..] } else { &got.out };
-    Some(String::from_utf8_lossy(slice).lines().map(str::to_owned).collect())
+    gz_tail_with_meta(path, DEVIN_GZ_MAX).map(|(lines, _)| lines)
+}
+
+fn scan_refusal_lines(lines: &[String], auth_files: Option<&[String]>) -> Option<(f64, f64)> {
+    let mut latest: Option<(f64, f64)> = None;
+    for line in lines {
+        if !DEVIN_REFUSAL_LEADS.iter().any(|lead| line.contains(lead)) { continue; }
+        if let Some(names) = auth_files {
+            let Some(named) = extract_auth_file(line) else { continue };
+            if !names.iter().any(|n| n.as_str() == named) { continue; }
+        }
+        if let Some(refusal) = devin_free_refusal(line).filter(|r| latest.is_none_or(|prev| r.0 > prev.0)) {
+            latest = Some(refusal);
+        }
+    }
+    latest
+}
+
+fn gz_scan_cached(path: &Path, now: f64) -> Option<Option<(f64, f64)>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let stamp = GzStamp::from_meta(&meta);
+    if let Ok(mut cache) = gz_cache().lock() {
+        if let Some(cached) = cache.lookup(path, stamp) {
+            return Some(cached);
+        }
+    }
+    let (lines, fd_stamp) = gz_tail_with_meta(path, DEVIN_GZ_MAX)?;
+    let latest = scan_refusal_lines(&lines, None);
+    if let Ok(mut cache) = gz_cache().lock() {
+        cache.store(path.to_path_buf(), fd_stamp, latest, now);
+    }
+    Some(latest)
 }
 
 fn devin_free_window(sources: &[FreeSource], now: f64) -> Value {
@@ -351,17 +487,16 @@ fn devin_free_window(sources: &[FreeSource], now: f64) -> Value {
                             "reset_at": Value::Null, "unit": "requests", "source": "measured", "kind": RATE_LIMIT_KIND});
     let (mut read, mut latest): (bool, Option<(f64, f64)>) = (false, None);
     for source in sources {
-        let Some(lines) = (if source.gzip { gz_tail(&source.path) } else { log_tail(&source.path) }) else { continue };
+        let found = if source.gzip && source.auth_files.is_none() {
+            let Some(hit) = gz_scan_cached(&source.path, now) else { continue };
+            hit
+        } else {
+            let Some(lines) = (if source.gzip { gz_tail(&source.path) } else { log_tail(&source.path) }) else { continue };
+            scan_refusal_lines(&lines, source.auth_files.as_deref())
+        };
         read = true;
-        for line in &lines {
-            if !DEVIN_REFUSAL_LEADS.iter().any(|lead| line.contains(lead)) { continue; }
-            if let Some(names) = &source.auth_files {
-                let Some(named) = extract_auth_file(line) else { continue };
-                if !names.iter().any(|n| n.as_str() == named) { continue; }
-            }
-            if let Some(refusal) = devin_free_refusal(line).filter(|r| latest.is_none_or(|prev| r.0 > prev.0)) {
-                latest = Some(refusal);
-            }
+        if let Some(refusal) = found.filter(|r| latest.is_none_or(|prev| r.0 > prev.0)) {
+            latest = Some(refusal);
         }
     }
     if !read { return window; }
@@ -935,7 +1070,7 @@ impl Body for Pass {
         }
         let (root, send, state_bg) = (self.root.clone(), Arc::clone(&self.send), Arc::clone(&self.state));
         match std::thread::Builder::new().name("moneyread".into()).spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refresh(&root, Some(now), None, &send)))
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold("moneyread", || refresh(&root, Some(now), None, &send))))
                 .unwrap_or_else(|_| Err("moneyread worker panicked".into()));
             if let Ok(mut guard) = state_bg.lock() {
                 guard.completed = Some(res);
@@ -1032,5 +1167,69 @@ mod hardening_w2_tests {
         bones.stop();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(ok, "moneyread Pass::run must not panic on huge moneyread.interval_s");
+    }
+
+    #[test]
+    fn gz_tail_fails_closed_on_oversized_corrupt_and_symlink_and_caches_valid() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+        use std::process::{Command, Stdio};
+
+        fn mk_gz(input: &[u8]) -> Vec<u8> {
+            let mut child = Command::new("gzip")
+                .args(["-c", "-9"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn gzip");
+            child.stdin.take().unwrap().write_all(input).expect("feed gzip");
+            let out = child.wait_with_output().expect("wait gzip");
+            assert!(out.status.success());
+            out.stdout
+        }
+
+        let dir = std::env::temp_dir().join(format!("g5-gz-tail-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Oversized decompressed payload fails closed (zip-bomb guard).
+        let big = vec![b'x'; 512 * 1024];
+        let bomb_path = dir.join("bomb.log.gz");
+        std::fs::write(&bomb_path, mk_gz(&big)).unwrap();
+        assert!(
+            gz_tail_with_meta(&bomb_path, 64 * 1024).is_none(),
+            "decompressed payload exceeding max_decompressed must fail closed"
+        );
+        assert!(
+            gz_tail_with_meta(&bomb_path, 512 * 1024).is_some(),
+            "decompressed payload within bound must succeed"
+        );
+
+        // 2. Corrupt gzip fails closed.
+        let bad_path = dir.join("bad.log.gz");
+        std::fs::write(&bad_path, b"not-a-gzip-stream").unwrap();
+        assert!(gz_tail(&bad_path).is_none());
+        assert!(gz_scan_cached(&bad_path, 1_800_000_000.0).is_none());
+
+        // 3. Symlink fails closed.
+        let real_path = dir.join("real.log.gz");
+        let line = b"2026-12-10T02:15:00Z Reached request rate limit. Your limit will reset in 30 minutes.\n";
+        std::fs::write(&real_path, mk_gz(line)).unwrap();
+        let link_path = dir.join("link.log.gz");
+        symlink(&real_path, &link_path).unwrap();
+        assert!(gz_tail(&link_path).is_none());
+        assert!(gz_scan_cached(&link_path, 1_800_000_000.0).is_none());
+
+        // 4. Valid file scans, populates bounded cache, and reports in census.
+        let first = gz_scan_cached(&real_path, 1_800_000_000.0).expect("valid gz scan");
+        assert!(first.is_some());
+        let second = gz_scan_cached(&real_path, 1_800_000_001.0).expect("cached gz scan");
+        assert_eq!(first, second);
+        let census = crate::census_row::of("planner.moneyread.gz_cache", || vec![gz_cache_census()]);
+        assert_eq!(census.bound, Some(GZ_CACHE_MAX));
+        assert!(census.entries >= 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

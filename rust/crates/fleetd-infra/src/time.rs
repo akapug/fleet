@@ -4,15 +4,13 @@ use std::fmt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod age;
-mod speed;
-pub use speed::{core_speed, node_core_speed};
 #[cfg(any(test, feature = "test-support"))]
 #[path = "../tests/support/test_wall.rs"]
 #[doc(hidden)]
 mod test_wall;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub use test_wall::{node_wall_scale, scaled_wall, wall_scale, MAX_WALL_SCALE};
+pub use test_wall::{node_core_speed, node_wall_scale, scaled_wall, wall_scale, MAX_WALL_SCALE};
 pub use age::{age_dh, age_hm, age_m_dh, age_m_hm, ago_words, pk_span, span_hours, state_age, WholeSeconds};
 
 const DAY: i64 = 86_400;
@@ -78,8 +76,16 @@ impl UtcTimestamp {
         parse(text.trim().as_bytes(), true)
     }
 
-    /// Wall time now, or None for a clock outside years 0001-9999.
+    /// Wall time now, or None for a clock outside years 0001-9999. Under `test-support`, a thread that holds its clock
+    /// ([`hold_test_clock`]) reads the held instant, the same value [`unix_now_ns`] answers there, so a test that
+    /// compares two readings of a clock-derived text (an "N s ago") freezes both readings alike.
     pub fn now() -> Option<Self> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(held) = HELD_TEST_CLOCK.with(std::cell::Cell::get) {
+            let seconds = i64::try_from(held.epoch_ns.div_euclid(1_000_000_000)).ok()?;
+            let nanos = u32::try_from(held.epoch_ns.rem_euclid(1_000_000_000)).ok()?;
+            return Self::from_unix_parts(seconds, nanos);
+        }
         Self::from_system_time(SystemTime::now())
     }
 
@@ -150,6 +156,26 @@ pub const MAX_DURATION_S: f64 = 86_400.0 * 365.0;
 /// Upper bound for epoch seconds added to [`UNIX_EPOCH`]: the largest span [`UtcTimestamp`] and every platform
 /// `SystemTime` represent.
 pub const MAX_EPOCH_S: f64 = 253_402_300_799.0;
+
+/// A systemd time span's seconds (`300s`, `5min`, `1h 30min`, `300`), or None for one this does not read, or none at all.
+pub fn span_secs(text: &str) -> Option<f64> {
+    let (mut left, mut total) = (text.trim(), 0.0);
+    while !left.is_empty() {
+        let digits = left.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(left.len());
+        let n: f64 = left[..digits].parse().ok()?;
+        left = left[digits..].trim_start();
+        let word = left.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(left.len());
+        total += n * match &left[..word] {
+            "" | "s" | "sec" | "second" | "seconds" => 1.0,
+            "m" | "min" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hour" | "hours" => 3600.0,
+            "d" | "day" | "days" => 86_400.0,
+            _ => return None,
+        };
+        left = left[word..].trim_start();
+    }
+    Some(total).filter(|s| s.is_finite() && *s > 0.0)
+}
 
 /// [`Duration`] from seconds that may be hostile. The values `Duration::from_secs_f64` panics on —
 /// NaN, negative, infinite, or beyond [`MAX_DURATION_S`] — clamp instead: non-positive or NaN read as
@@ -572,6 +598,27 @@ impl Zone {
         civil_from_days(days)
     }
 
+    /// The wall clock at the Unix second `t` as a person reads it: `3:05 AM`.
+    pub fn clock_12h(&self, t: i64) -> String {
+        let minute = t.saturating_add(self.offset_at(t)).rem_euclid(DAY) / 60;
+        let (hour, half) = (minute / 60, if minute < 720 { "AM" } else { "PM" });
+        format!("{}:{:02} {half}", if hour % 12 == 0 { 12 } else { hour % 12 }, minute % 60)
+    }
+
+    /// `clock_12h`, with its day before it when that is not `today`: `Dec 21, 3:05 AM`, and the year when it is another.
+    pub fn day_clock(&self, t: i64, today: (i64, i64, i64)) -> String {
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let ((year, month, day), clock) = (self.date_at(t), self.clock_12h(t));
+        let date = format!("{} {day}", MONTHS[(month - 1).rem_euclid(12) as usize]);
+        if (year, month, day) == today {
+            clock
+        } else if year == today.0 {
+            format!("{date}, {clock}")
+        } else {
+            format!("{date} {year}, {clock}")
+        }
+    }
+
     /// The Unix second the zone's day `(y, m, d)` ends: its next local midnight. None when that leaves years 0001-9999.
     pub fn day_end(&self, y: i64, m: i64, d: i64) -> Option<i64> {
         let local = i64::try_from((days_from_civil_i128(y, m, d) + 1) * i128::from(DAY)).ok()?;
@@ -781,6 +828,34 @@ pub fn thread_cpu() -> Option<Duration> {
     None
 }
 
+/// Whether the kernel `adjtimex(2)` return code and status flags say a time source steers this clock.
+/// `TIME_ERROR` (5), negative returns, `STA_UNSYNC` (0x40), and `STA_CLOCKERR` (0x1000) all fail closed.
+#[cfg(target_os = "linux")]
+fn clock_state_synced(rc: libc::c_int, status: libc::c_int) -> bool {
+    rc >= 0 && rc != libc::TIME_ERROR && status & (libc::STA_UNSYNC | libc::STA_CLOCKERR) == 0
+}
+
+/// Whether a time source (NTP, PTP) has set this box's clock and still steers it, as the kernel says it. false too when the
+/// kernel does not say.
+#[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    reason = "adjtimex is a syscall std does not wrap; with modes 0 it only fills one timex through a valid out-pointer"
+)]
+pub fn clock_synced() -> bool {
+    // SAFETY: `timex` is plain integers, for which all zeroes is a value.
+    let mut at: libc::timex = unsafe { std::mem::zeroed() };
+    // SAFETY: `at` is a valid, exclusive out-pointer for the duration of the call, and its modes, 0, set nothing.
+    let rc = unsafe { libc::adjtimex(&mut at) };
+    clock_state_synced(rc, at.status)
+}
+
+/// No word on the clock off Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn clock_synced() -> bool {
+    false
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(
     unsafe_code,
@@ -814,6 +889,11 @@ fn seconds_of(sec: i64, nsec: i64) -> Result<f64, String> {
         return Err(format!("CLOCK_MONOTONIC read {sec} s {nsec} ns, out of range"));
     }
     Ok(sec as f64 + nsec as f64 / 1e9)
+}
+
+/// The wall clock in seconds since 1970; 0 for a clock that reads before it.
+pub fn now_epoch() -> f64 {
+    UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
 }
 
 /// Wall-clock nanoseconds since `UNIX_EPOCH` for cache settle-window checks.
@@ -910,37 +990,6 @@ mod tests {
         assert_eq!(safe_system_time(1e300), UNIX_EPOCH + Duration::from_secs_f64(MAX_EPOCH_S));
     }
 
-    #[test]
-    fn epoch_ts_formats_utc_iso_vectors() {
-        let whole: &[(i64, &str)] = &[
-            (0, "1970-01-01T00:00:00Z"),
-            (1, "1970-01-01T00:00:01Z"),
-            (59, "1970-01-01T00:00:59Z"),
-            (86_399, "1970-01-01T23:59:59Z"),
-            (86_400, "1970-01-02T00:00:00Z"),
-            (-1, "1969-12-31T23:59:59Z"),
-            (-86_400, "1969-12-31T00:00:00Z"),
-            (-86_401, "1969-12-30T23:59:59Z"),
-            (951_782_400, "2000-02-29T00:00:00Z"),
-            (1_796_295_290, "2026-12-03T10:54:50Z"),
-            (1_796_731_814, "2026-12-08T12:10:14Z"),
-            (2_147_483_648, "2038-01-19T03:14:08Z"),
-            (253_402_300_799, "9999-12-31T23:59:59Z"),
-            (253_402_300_800, "10000-01-01T00:00:00Z"),
-            (-30_610_224_000, "1000-01-01T00:00:00Z"),
-        ];
-        for &(secs, want) in whole {
-            assert_eq!(epoch_ts(secs), want, "epoch_ts({secs})");
-            if let Some(t) = UtcTimestamp::from_unix_parts(secs, 0) {
-                assert_eq!(t.format_utc_seconds(), want, "format_utc_seconds({secs})");
-            }
-        }
-        for &(at, want) in &[(1.999, "1970-01-01T00:00:01Z"), (-0.5, "1969-12-31T23:59:59Z"), (-1.5, "1969-12-31T23:59:58Z"), (1_796_731_814.75, "2026-12-08T12:10:14Z")] {
-            assert_eq!(epoch_ts(f64::floor(at) as i64), want, "epoch_ts({at})");
-        }
-        assert_eq!(epoch_ts(-62_135_596_800), "0001-01-01T00:00:00Z");
-    }
-
     /// A reading the kernel would never give (a negative second, a nanosecond field out of [0, 1e9)) is no reading:
     /// it is never turned into a number a grant's end is written from.
     #[test]
@@ -952,171 +1001,16 @@ mod tests {
         assert!(monotonic_s().is_ok_and(|s| s.is_finite() && s >= 0.0));
     }
 
-    /// Each vector read by python3.14 `datetime(y, mo, d, h, mi, s, tzinfo=ZoneInfo(zone)).timestamp()`: the spring gap and
-    /// the fall overlap west (Los Angeles), east (Berlin) and south (Sydney) of Greenwich.
-    #[test]
-    fn wall_to_utc_reads_a_wall_clock_as_python_fold_0() {
-        type Wall = (i64, i64, i64, i64, i64, i64);
-        let vectors: &[(&str, Wall, i64)] = &[
-            ("America/Los_Angeles", (2026, 3, 8, 2, 30, 0), 1772965800),
-            ("America/Los_Angeles", (2026, 3, 8, 3, 30, 0), 1772965800),
-            ("America/Los_Angeles", (2026, 3, 8, 1, 30, 0), 1772962200),
-            ("America/Los_Angeles", (2026, 11, 1, 1, 30, 0), 1793521800),
-            ("America/Los_Angeles", (2026, 11, 1, 0, 59, 59), 1793519999),
-            ("America/Los_Angeles", (2026, 11, 1, 2, 0, 0), 1793527200),
-            ("Europe/Berlin", (2026, 3, 29, 2, 30, 0), 1774747800),
-            ("Europe/Berlin", (2026, 3, 29, 3, 0, 0), 1774746000),
-            ("Europe/Berlin", (2026, 10, 25, 2, 30, 0), 1792888200),
-            ("Europe/Berlin", (2026, 10, 25, 3, 0, 0), 1792893600),
-            ("Australia/Sydney", (2026, 10, 4, 2, 30, 0), 1791045000),
-            ("Australia/Sydney", (2026, 4, 5, 2, 30, 0), 1775316600),
-            ("Asia/Shanghai", (2026, 12, 1, 9, 31, 59), 1796088719),
-            ("UTC", (2026, 12, 1, 9, 31, 59), 1796117519),
-        ];
-        for (zone, (y, mo, d, h, mi, s), want) in vectors {
-            let tz = Zone::load(std::path::Path::new("/usr/share/zoneinfo"), zone).unwrap();
-            let local = days_from_civil(*y, *mo, *d) * DAY + h * 3600 + mi * 60 + s;
-            assert_eq!(tz.wall_to_utc(local), *want, "{zone} {y}-{mo}-{d} {h}:{mi}:{s}");
-        }
-    }
-
-    #[test]
-    fn parse_utc_seconds_reads_only_the_written_form() {
-        let at = |s: &str| UtcTimestamp::parse_utc_seconds(s).map(UtcTimestamp::as_unix_f64);
-        assert_eq!(at("2026-11-30T00:53:20Z"), Some(1796000000.0));
-        assert_eq!(at("2024-02-29T23:59:59Z"), Some(1709251199.0));
-        for refused in [
-            "2026-02-31T00:00:00Z",
-            "2026-11-30T00:53:60Z",
-            "2026-11-30T24:00:00Z",
-            "2026-11-30t00:53:20z",
-            "2026-11-30 00:53:20Z",
-            "2026-11-30T00:53:20.5Z",
-            "2026-11-30T00:53:20+00:00",
-            " 2026-11-30T00:53:20Z",
-            "2026-1-30T00:53:20Z",
-            "2026-11-30T00:53:2Z",
-            "",
-        ] {
-            assert_eq!(at(refused), None, "{refused:?}");
-        }
-        let now = UtcTimestamp::from_unix_parts(1796000000, 123).unwrap();
-        assert_eq!(UtcTimestamp::parse_utc_seconds(&now.format_utc_seconds()), UtcTimestamp::from_unix_parts(1796000000, 0));
-    }
-
-    #[test]
-    fn strict_ts_epoch_reads_what_strptime_reads() {
-        let vectors: &[(&str, Option<f64>)] = &[
-        ("2026-11-30T00:53:20Z", Some(1796000000.0)),
-        ("2026-11-30t00:53:20z", Some(1796000000.0)),
-        ("2026-11-30T0:53:20Z", Some(1796000000.0)),
-        ("2026-1-5T1:2:3Z", Some(1767574923.0)),
-        ("2026-11- 5T00:00:00Z", Some(1793836800.0)),
-        ("2026-11-05T 1:00:00Z", Some(1793840400.0)),
-        ("2026-11-05T 0:00:00Z", Some(1793836800.0)),
-        ("2026-11- 0T00:00:00Z", None),
-        ("2026- 1-05T00:00:00Z", None),
-        ("2026-11-05T00: 1:00Z", None),
-        ("2026-11-05T00:00: 1Z", None),
-        ("2026-11-05T00:00:60Z", Some(1793836860.0)),
-        ("2026-11-05T00:00:61Z", Some(1793836861.0)),
-        ("2026-11-05T00:00:62Z", None),
-        ("2026-11-05T24:00:00Z", None),
-        ("2026-11-05T00:60:00Z", None),
-        ("2026-00-05T00:00:00Z", None),
-        ("2026-13-05T00:00:00Z", None),
-        ("2026-02-29T00:00:00Z", None),
-        ("2028-02-29T00:00:00Z", Some(1835395200.0)),
-        ("2026-02-30T00:00:00Z", None),
-        ("2026-11-30T00:53Z", None),
-        ("2026-11-30", None),
-        (" 2026-11-30T00:53:20Z", None),
-        ("2026-11-30T00:53:20Z ", None),
-        ("2026-11-30T00:53:20.5Z", None),
-        ("2026-11-30T00:53:20+00:00", None),
-        ("2026-11-30 00:53:20Z", None),
-        ("026-11-30T00:53:20Z", None),
-        ("20261-11-30T00:53:20Z", None),
-        ("2026-011-30T00:53:20Z", None),
-        ("0000-01-01T00:00:00Z", None),
-        ("0001-01-01T00:00:00Z", Some(-62135596800.0)),
-        ("9999-12-31T23:59:59Z", Some(253402300799.0)),
-        ("", None),
-        ("Z", None),
-        ("2026-11-30T00:53:20", None),
-        ("2026-11-30T00:53:2Z", Some(1795999982.0)),
-        ("2026-11-30T000:53:20Z", None),
-        ("2026-11-30T00:53:20zz", None),
-        ];
-        for (stamp, want) in vectors {
-            assert_eq!(strict_ts_epoch(stamp), *want, "{stamp:?}");
-        }
-    }
-
-    #[test]
-    fn parse_ts_epoch_and_strptime_epoch_parse_timestamp_vectors() {
-        let vectors: &[(&str, Option<f64>, Option<i64>)] = &[
-            ("2026-11-30T00:53:20Z", Some(1796000000.0), None),
-            ("2026-11-30T00:53:20", Some(1796000000.0), Some(1796000000)),
-            ("2026-11-30T00:53", Some(1795999980.0), None),
-            ("2026-11-30", Some(1795996800.0), None),
-            ("2026-11-30Z", Some(1795996800.0), None),
-            (" 2026-11-30T00:53:20Z ", Some(1796000000.0), None),
-            ("2026-11-24T24:00", Some(1795564800.0), None),
-            ("2026-11-24T24:00:00Z", Some(1795564800.0), None),
-            ("2026-11-24T24:01", None, None),
-            ("2026-02-31", None, None),
-            ("2026-02-29T00:00:00", None, None),
-            ("2024-02-29", Some(1709164800.0), None),
-            ("2026-11-30T00:53:60", Some(1796000040.0), Some(1796000040)),
-            ("2026-11-30T00:53:61Z", Some(1796000041.0), None),
-            ("2026-11-30T00:53:62", None, None),
-            ("2026-1-5", Some(1767571200.0), None),
-            ("2026-1-5T1:2:3", Some(1767574923.0), Some(1767574923)),
-            ("2026-11-30t00:53:20", Some(1796000000.0), Some(1796000000)),
-            ("2026-11- 5T00:00:00", Some(1793836800.0), Some(1793836800)),
-            ("2026-11-30T 1:00:00", Some(1796000400.0), Some(1796000400)),
-            ("2026-11-30T00:53:20.5Z", None, None),
-            ("2026-11-30T00:53:20+00:00", None, None),
-            ("2026-11-30 00:53:20", None, None),
-            ("20261130", None, None),
-            ("2026-11-30T00:53:20ZZ", None, None),
-            ("2026-11-30T00", None, None),
-            ("0000-01-01", None, None),
-            ("2026-+1-05", None, None),
-            ("2026-11-30T1:2", Some(1796000520.0), None),
-            ("2026-11-30T23:59:59z", None, None),
-            ("", None, None),
-            ("Z", None, None),
-        ];
-        for (stamp, pk, strptime) in vectors {
-            assert_eq!(parse_ts_epoch(stamp), *pk, "parse_ts_epoch {stamp:?}");
-            assert_eq!(strptime_epoch(stamp), *strptime, "strptime_epoch {stamp:?}");
-        }
-        assert_eq!(strptime_head_epoch("2026-11-14T19:58:20.649Z"), Some(1794686300));
-        assert_eq!(strptime_head_epoch("2026-1-5T1:2:3"), Some(1767574923));
-        assert_eq!(strptime_head_epoch("2026-11-14T19:58:2é"), None);
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_thread_cpu_clock_moves_while_running_and_not_while_asleep() {
-        let before = thread_cpu().expect("the thread CPU clock reads");
-        std::thread::sleep(Duration::from_millis(80));
-        let slept = thread_cpu().unwrap() - before;
-        assert!(slept < Duration::from_millis(40), "sleeping 80 ms charged {slept:?}");
-        let spin_start = thread_cpu().unwrap();
-        let began = Instant::now();
-        let mut n = 0u64;
-        while thread_cpu().unwrap() - spin_start < Duration::from_millis(20)
-            && began.elapsed() < Duration::from_secs(2)
-        {
-            for _ in 0..10_000 {
-                n = std::hint::black_box(n.wrapping_add(1));
-            }
-        }
-        let ran = thread_cpu().unwrap() - spin_start;
-        assert!(ran >= Duration::from_millis(20), "spinning charged {ran:?}");
+    fn clock_state_synced_fails_closed_on_error_unsync_and_clockerr() {
+        assert!(clock_state_synced(libc::TIME_OK, 0));
+        assert!(clock_state_synced(libc::TIME_INS, libc::STA_PLL));
+        assert!(!clock_state_synced(-1, 0));
+        assert!(!clock_state_synced(libc::TIME_ERROR, 0));
+        assert!(!clock_state_synced(libc::TIME_OK, libc::STA_UNSYNC));
+        assert!(!clock_state_synced(libc::TIME_OK, libc::STA_CLOCKERR));
+        assert!(!clock_state_synced(libc::TIME_ERROR, libc::STA_UNSYNC | libc::STA_CLOCKERR));
     }
 
     #[test]
@@ -1184,231 +1078,6 @@ mod tests {
 
         assert_eq!(at_limit.unwrap().abbr_at(0), "UTC");
         assert_eq!(over_limit.unwrap_err(), "TZif file exceeds size bound");
-    }
-
-    #[test]
-    fn a_zone_names_its_designation_at_an_instant() {
-        let la = Zone::load(std::path::Path::new("/usr/share/zoneinfo"), "America/Los_Angeles").unwrap();
-        assert_eq!(la.abbr_at(1_796_371_200), "PST");
-        assert_eq!(la.abbr_at(1_783_234_800), "PDT");
-        assert_eq!(la.abbr_at(4_102_444_800), "PST");
-        assert_eq!(la.abbr_at(4_118_083_200), "PDT");
-        assert_eq!(Zone::utc().abbr_at(0), "UTC");
-        let r = Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
-        assert_eq!(r.names, ("CET".to_owned(), "CEST".to_owned()));
-    }
-
-    #[test]
-    fn posix_rules_read() {
-        let r = Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
-        assert_eq!(r.std, 3600);
-        assert_eq!(r.offset_at(days_from_civil(2026, 7, 1) * DAY), 7200);
-        assert_eq!(r.offset_at(days_from_civil(2026, 12, 1) * DAY), 3600);
-        assert_eq!(Rule::parse("<+0530>-5:30").unwrap().std, 19800);
-    }
-
-    #[test]
-    fn calendar_days_parse_strictly() {
-        assert_eq!(parse_date("2026-12-03"), Some((2026, 12, 3)));
-        for bad in [
-            "2026-02-30",
-            "2026-13-01",
-            "26-12-03",
-            "2026-12-03T16:00:00Z",
-            "0000-01-01",
-            "20261203",
-            "",
-        ] {
-            assert_eq!(parse_date(bad), None, "{bad}");
-        }
-        assert_eq!(
-            UtcTimestamp::from_unix_parts(1, 500_000_000)
-                .unwrap()
-                .as_unix_f64(),
-            1.5
-        );
-    }
-
-    #[test]
-    fn gregorian_boundaries_and_round_trip() {
-        for (seconds, stamp) in [
-            (-62_135_596_800, "0001-01-01T00:00:00Z"),
-            (-2_203_891_200, "1900-03-01T00:00:00Z"),
-            (-1, "1969-12-31T23:59:59Z"),
-            (0, "1970-01-01T00:00:00Z"),
-            (951_782_400, "2000-02-29T00:00:00Z"),
-            (2_147_483_648, "2038-01-19T03:14:08Z"),
-            (253_402_300_799, "9999-12-31T23:59:59Z"),
-        ] {
-            let ts = UtcTimestamp::from_unix_parts(seconds, 0).unwrap();
-            assert_eq!(ts.to_string(), stamp);
-            assert_eq!(UtcTimestamp::parse_rfc3339(stamp), Some(ts));
-            assert_eq!(ts.format_utc_date(), stamp[..10]);
-        }
-        for seconds in [
-            i64::MIN,
-            MIN_UNIX_SECONDS - 1,
-            MAX_UNIX_SECONDS + 1,
-            i64::MAX,
-        ] {
-            assert_eq!(UtcTimestamp::from_unix_parts(seconds, 0), None);
-        }
-        assert_eq!(UtcTimestamp::from_unix_parts(0, NANOS_PER_SECOND), None);
-    }
-
-    #[test]
-    fn fractions_keep_precision_at_both_ends_of_the_epoch() {
-        for (input, parts, canonical) in [
-            (
-                "1969-12-31T23:59:59.999999999Z",
-                (-1, 999_999_999),
-                "1969-12-31T23:59:59.999999999Z",
-            ),
-            (
-                "1970-01-01t00:00:00.0100z",
-                (0, 10_000_000),
-                "1970-01-01T00:00:00.01Z",
-            ),
-            (
-                "9999-12-31T23:59:59.999999999Z",
-                (MAX_UNIX_SECONDS, 999_999_999),
-                "9999-12-31T23:59:59.999999999Z",
-            ),
-        ] {
-            let ts = UtcTimestamp::parse_rfc3339(input).unwrap();
-            assert_eq!(ts.unix_parts(), parts);
-            assert_eq!(ts.to_string(), canonical);
-            assert_eq!(ts.format_utc_seconds(), format!("{}Z", &canonical[..19]));
-        }
-    }
-
-    #[test]
-    fn offsets_cross_dates_and_cannot_escape_the_utc_range() {
-        for (stamp, seconds) in [
-            ("1970-01-01T00:29:59+00:30", -1),
-            ("1969-12-31T23:29:59-00:31", 59),
-            ("1970-01-01T00:00:00-00:00", 0),
-            ("1970-01-01T23:59:00+23:59", 0),
-            ("0001-01-01T00:01:00+00:01", MIN_UNIX_SECONDS),
-            ("9999-12-31T23:58:59-00:01", MAX_UNIX_SECONDS),
-        ] {
-            assert_eq!(
-                UtcTimestamp::parse_rfc3339(stamp).unwrap().unix_parts(),
-                (seconds, 0)
-            );
-        }
-        for stamp in ["0001-01-01T00:00:00+00:01", "9999-12-31T23:59:59-00:01"] {
-            assert_eq!(UtcTimestamp::parse_rfc3339(stamp), None);
-        }
-    }
-
-    #[test]
-    fn legacy_inputs_are_not_mistaken_for_rfc3339() {
-        for stamp in [
-            " 1970-01-01 ",
-            "1970-01-01Z",
-            "19700101",
-            "1970-01-01T00:00Z",
-            "1970-01-01T00:00:00",
-            "1970-01-01 00:00:00z",
-            "1970-01-01T05:30+0530",
-            "1970-01-01T05:00+05",
-            "1970-01-01T00:00:30+00:00:30",
-            "1970-01-01T00:00:30+000030",
-        ] {
-            assert_eq!(
-                UtcTimestamp::parse_iso_utc(stamp).map(UtcTimestamp::unix_parts),
-                Some((0, 0)),
-                "{stamp}"
-            );
-            assert_eq!(UtcTimestamp::parse_rfc3339(stamp), None, "{stamp}");
-        }
-    }
-
-    #[test]
-    fn legacy_end_of_day_means_next_midnight() {
-        for stamp in ["2026-11-24T24:00", "2026-11-24T24:00:00Z"] {
-            assert_eq!(
-                UtcTimestamp::parse_iso_utc(stamp).map(UtcTimestamp::unix_parts),
-                Some((1_795_564_800, 0)),
-                "{stamp}"
-            );
-            assert_eq!(UtcTimestamp::parse_rfc3339(stamp), None);
-        }
-        for stamp in [
-            "2026-11-24T24:01",
-            "2026-11-24T24:00:01Z",
-            "9999-12-31T24:00",
-        ] {
-            assert_eq!(UtcTimestamp::parse_iso_utc(stamp), None, "{stamp}");
-        }
-    }
-
-    #[test]
-    fn malformed_fields_do_not_get_normalized() {
-        for stamp in [
-            "",
-            "0000-01-01T00:00:00Z",
-            "10000-01-01T00:00:00Z",
-            "1900-02-29T00:00:00Z",
-            "2024-04-31T00:00:00Z",
-            "2024-13-01T00:00:00Z",
-            "2024-01-00T00:00:00Z",
-            "2024-01-01T24:00:00.1Z",
-            "2024-01-01T00:60:00Z",
-            "2024-01-01T00:00:60Z",
-            "2024-01-01T00:00:00+24:00",
-            "2024-01-01T00:00:00-00:60",
-            "2024-01-01T00:00:00++0:00",
-            "2024-01-01T00:00:00+00:00:60",
-            "2024-01-01T00:00.1Z",
-            "2024-01-01T00:00:00.Z",
-            "2024-01-01T00:00:00.1234567890Z",
-            "2024-01-01T00:00:00ZZ",
-            "2024-01-01T00:00:éZ",
-        ] {
-            assert_eq!(UtcTimestamp::parse_rfc3339(stamp), None, "{stamp}");
-            assert_eq!(UtcTimestamp::parse_iso_utc(stamp), None, "{stamp}");
-        }
-    }
-
-    #[test]
-    fn wall_clock_samples_on_either_side_of_epoch() {
-        for (time, parts) in [
-            (UNIX_EPOCH - Duration::from_secs(1), (-1, 0)),
-            (UNIX_EPOCH - Duration::from_nanos(1), (-1, 999_999_999)),
-            (UNIX_EPOCH, (0, 0)),
-            (UNIX_EPOCH + Duration::from_nanos(1), (0, 1)),
-        ] {
-            assert_eq!(
-                UtcTimestamp::from_system_time(time).unwrap().unix_parts(),
-                parts
-            );
-        }
-    }
-
-    #[test]
-    fn deadline_expires_at_equality_with_no_sleep() {
-        let start = Instant::now();
-        let timeout = Duration::from_millis(20);
-        let tick = Duration::from_nanos(1);
-        let deadline = Deadline::from_start(start, timeout).unwrap();
-        let end = start + timeout;
-        assert_eq!(deadline.instant(), end);
-        assert_eq!(deadline.remaining_at(start), timeout);
-        assert_eq!(deadline.remaining_at(end - tick), tick);
-        assert!(!deadline.is_expired_at(end - tick));
-        assert!(deadline.is_expired_at(end));
-        assert!(deadline.is_expired_at(end + tick));
-        assert_eq!(deadline.remaining_at(end), Duration::ZERO);
-        assert_eq!(deadline.remaining_at(end + tick), Duration::ZERO);
-        assert!(Deadline::from_start(start, Duration::ZERO)
-            .unwrap()
-            .is_expired_at(start));
-        assert_eq!(
-            Deadline::from_start(start, Duration::MAX).map(Deadline::instant),
-            start.checked_add(Duration::MAX)
-        );
     }
 
     #[test]

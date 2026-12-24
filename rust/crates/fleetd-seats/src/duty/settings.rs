@@ -1,10 +1,10 @@
+use fleetd_infra::filecache::FileStamp;
 use super::*;
+use fleetd_infra::role_traits;
 
 const SETTINGS_CACHE_CAP: usize = 128;
-const SETTINGS_RACY_S: f64 = 2.0;
 
-type SettingsStamp = (u64, u64, u64, u32, i128, i128);
-type SettingsCacheEntry = (PathBuf, SettingsStamp, std::sync::Arc<Map<String, Value>>);
+type SettingsCacheEntry = (PathBuf, FileStamp, std::sync::Arc<Map<String, Value>>);
 
 fn settings_cache() -> &'static std::sync::Mutex<Vec<SettingsCacheEntry>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<SettingsCacheEntry>>> =
@@ -16,21 +16,6 @@ fn empty_settings_map() -> std::sync::Arc<Map<String, Value>> {
     static EMPTY: std::sync::OnceLock<std::sync::Arc<Map<String, Value>>> =
         std::sync::OnceLock::new();
     std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::new(Map::new())))
-}
-
-fn settings_stat(path: &Path) -> Option<(SettingsStamp, bool)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(path).ok()?;
-    if !m.is_file() {
-        return None;
-    }
-    let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
-    let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
-    let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
-    let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
-        .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    let settled = now - changed >= SETTINGS_RACY_S;
-    Some(((m.dev(), m.ino(), m.len(), m.mode(), mtime_ns, ctime_ns), settled))
 }
 
 /// The settings file as a reader resolves it now: an `--until` dose whose deadline passed reads as the value it
@@ -66,10 +51,33 @@ fn until_window(raw: &Map<String, Value>, now: f64) -> (f64, f64) {
 /// settings get` answers them: an override of one CLI's word never takes the others off the list.
 fn merge_keyed_words(map: &mut Map<String, Value>) {
     let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
+    let own_traits = map.get(role_traits::KEY).and_then(words).unwrap_or_default();
     for key in shipped_keyed() {
         let Some((base, over)) = shipped_defaults().get(key).and_then(words).zip(map.get(key).and_then(words)) else { continue };
-        map.insert(key.clone(), fleetd_infra::settings_keyed::merge_words(&base, &over).into());
+        let merged = if key == role_traits::KEY {
+            role_traits::merge_rows(&base, &over)
+        } else {
+            fleetd_infra::settings_keyed::merge_words(&base, &over)
+        };
+        map.insert(key.clone(), merged.into());
     }
+    // The lists seats.role_traits replaced, while the file still holds one: rows of their own between the shipped ones and
+    // the host's, as the store's resolver lays them.
+    let carried = role_traits::carried(&|k| map.get(k).cloned());
+    if !carried.is_empty() {
+        let shipped = shipped_defaults().get(role_traits::KEY).and_then(words).unwrap_or_default();
+        let beneath = role_traits::merge_rows(&shipped, &carried);
+        map.insert(role_traits::KEY.to_owned(), role_traits::merge_rows(&beneath, &own_traits).into());
+    }
+}
+
+/// The rows of `seats.role_traits` as `fleet settings get` answers them, for a reader outside this duty (the chat duty's
+/// review reroute): `Traits::new(&role_trait_rows(dir), seat, recorded role)`. A file that does not read answers the
+/// shipped rows, as an unreadable override does everywhere.
+pub fn role_trait_rows(settings_root: &Path) -> Vec<String> {
+    let file = read_settings_cached(settings_root).unwrap_or_else(|_| empty_settings_map());
+    own_setting(&file, role_traits::KEY).or_else(|| shipped_defaults().get(role_traits::KEY))
+        .and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
 }
 
 /// Resolve `_settings_until` expiry and keyed-word merges for `raw` at `now`, caching the merged `Arc`
@@ -91,10 +99,7 @@ fn resolve_settings_at(raw: std::sync::Arc<Map<String, Value>>, now: f64) -> std
             std::sync::Arc::ptr_eq(&e.raw, &raw) && e.valid_from <= now && now < e.valid_until
         }) {
             let out = std::sync::Arc::clone(&held[pos].merged);
-            if pos + 1 < held.len() {
-                let hit = held.remove(pos);
-                held.push(hit);
-            }
+            fleetd_infra::filecache::touch(&mut held, pos);
             return out;
         }
     }
@@ -124,15 +129,12 @@ fn resolve_settings_at(raw: std::sync::Arc<Map<String, Value>>, now: f64) -> std
 /// The settings file exactly as written, `_settings_until` doses unresolved: for a writer that rewrites the file.
 pub(super) fn read_settings_file(global: &Path) -> Result<std::sync::Arc<Map<String, Value>>, String> {
     let path = global.join("settings.json");
-    let before = settings_stat(&path);
+    let before = fleetd_infra::filecache::settled_file(&path);
     if let Some((stamp, true)) = before {
         let mut held = settings_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
             let doc = std::sync::Arc::clone(&held[pos].2);
-            if pos + 1 < held.len() {
-                let hit = held.remove(pos);
-                held.push(hit);
-            }
+            fleetd_infra::filecache::touch(&mut held, pos);
             return Ok(doc);
         }
     }
@@ -147,14 +149,10 @@ pub(super) fn read_settings_file(global: &Path) -> Result<std::sync::Arc<Map<Str
         Err(e) => return Err(format!("settings.json did not decode: {e}")),
     };
     if let Some((stamp, true)) = before {
-        if let Some((after_stamp, true)) = settings_stat(&path) {
+        if let Some((after_stamp, true)) = fleetd_infra::filecache::settled_file(&path) {
             if after_stamp == stamp {
                 let mut held = settings_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.retain(|(p, _, _)| p != &path);
-                while held.len() >= SETTINGS_CACHE_CAP {
-                    held.remove(0);
-                }
-                held.push((path, stamp, std::sync::Arc::clone(&map)));
+                fleetd_infra::filecache::hold_newest(&mut held, SETTINGS_CACHE_CAP, (path, stamp, std::sync::Arc::clone(&map)), |a, b| a.0 == b.0);
             }
         }
     }
@@ -176,11 +174,14 @@ impl crate::host::Settings for DutyHostSettings<'_> {
     }
 }
 
-/// One look at the panes of the pane host in effect ([`crate::host::detect_for`], [`crate::host::PaneCensus`]), for a duty that
-/// removes rooms: `word` is the caller's own [`crate::host::METAHARNESS_ENV`].
+/// One look at the panes of the pane host in effect ([`crate::host::detect_for`], [`crate::host::PaneCensus`]) and at the homes
+/// of the registered seats, for a duty that removes rooms: `word` is the caller's own [`crate::host::METAHARNESS_ENV`].
 pub fn pane_census(global: &Path, state_root: &Path, word: &str) -> Result<crate::host::PaneCensus, String> {
     let found = crate::host::detect_for(&DutyHostSettings { global, state_root }, word).map_err(|why| format!("metaharness identity did not read ({why}); pane inventory UNKNOWN"))?;
-    crate::host::PaneCensus::read(found, word)
+    let census = crate::host::PaneCensus::read(found, word)?;
+    let register = crate::record::Register::new(state_root.join("seats"), global.join("seats")).with_global_dir(global);
+    let seats = register.members_map().map_err(|why| format!("the seat register did not read ({why}); seat homes UNKNOWN"))?;
+    Ok(census.with_homes(seats.into_iter().filter_map(|(seat, rec)| Some((seat, rec.get("worktree")?.as_str()?.to_owned())))))
 }
 
 /// The seat facts' settings over one read of the settings file, resolved as [`DutyHostSettings`] resolves them: unbound
@@ -195,7 +196,7 @@ impl crate::host::Settings for FileSettings<'_> {
     }
 }
 
-fn file_value<'a>(file: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+pub(crate) fn own_setting<'a>(file: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
     if let Some(v) = file.get(key) {
         return Some(v);
     }
@@ -204,10 +205,9 @@ fn file_value<'a>(file: &'a Map<String, Value>, key: &str) -> Option<&'a Value> 
 
 /// One setting as duty 2 reads it: the settings file's value, else the shipped catalog's default (fleetd-store's `shipped_fleet.json`, the one table the settings store and the front's fold default from), so a key this duty reads has the catalog's shipped default, never a second hand-kept one.
 pub(super) fn fleet_setting(file: &Map<String, Value>, key: &str, state_root: &Path) -> Result<Value, String> {
-    if let Some(v) = file_value(file, key) {
-        return Ok(v.clone());
-    }
-    if let Some(v) = shipped_defaults().get(key) {
+    let value = own_setting(file, key).or_else(|| shipped_defaults().get(key));
+    crate::bootproof::note(key, value);
+    if let Some(v) = value {
         return Ok(v.clone());
     }
     match key {
@@ -227,7 +227,7 @@ pub(crate) fn hook_settings(global_dir: &Path) -> Map<String, Value> {
 fn hook_settings_in(mut map: Map<String, Value>, global_dir: &Path, running: Option<&Path>) -> Map<String, Value> {
     let global = global_dir.to_string_lossy().into_owned();
     for key in crate::seathooks::HOOK_PATH_KEYS {
-        if key == crate::seathooks::ESTATE_ROOT_KEY && file_value(&map, key).is_none() {
+        if key == crate::seathooks::ESTATE_ROOT_KEY && own_setting(&map, key).is_none() {
             if let Some(estate) = running {
                 map.insert(key.to_owned(), json!(estate.to_string_lossy()));
                 continue;
@@ -269,6 +269,12 @@ pub(super) fn launch_release_commit(global_dir: &Path, seat: &str) -> Option<Str
     crate::record::seat_release_commit_at(&estate_root, artifact_root.as_deref(), seat)
 }
 
+/// The live release commit of the estate the settings under `global_dir` name (its shipped default when they name none).
+pub fn live_release_commit(global_dir: &Path) -> Option<String> {
+    let (estate_root, _) = release_roots(global_dir)?;
+    crate::record::estate_live_release_commit(&estate_root)
+}
+
 /// The estate root (`release.follow.estate_root`) and the door's artifact root (`seats.artifact_root`) as the
 /// settings file, else the shipped default, names them: `{global}` and a leading `~` expanded, a relative one under the
 /// fleet global dir. None when the estate root does not read; the artifact root is optional.
@@ -294,7 +300,7 @@ fn release_roots_in(file: &Map<String, Value>, global_dir: &Path, running: Optio
         };
         Some(PathBuf::from(expanded))
     };
-    let estate_root = match file_value(file, crate::seathooks::ESTATE_ROOT_KEY) {
+    let estate_root = match own_setting(file, crate::seathooks::ESTATE_ROOT_KEY) {
         Some(_) => resolve(crate::seathooks::ESTATE_ROOT_KEY)?,
         None => running.map(Path::to_path_buf).or_else(|| resolve(crate::seathooks::ESTATE_ROOT_KEY))?,
     };
@@ -318,8 +324,9 @@ pub fn converge_seat_config(global_dir: &Path, state_root: &Path, release_root: 
         Ok(seat_homes) => {
             let skills = super::lifecycle::skills_sync_in(&duty, &seat_homes, "skills sync", true);
             let skills = if skills.rc == 0 { skills_tally(&skills.lines) } else { format!("refused ({})", skills.notes.join("; ")) };
-            let roles = super::lifecycle::roles_sync_in(&duty, &seat_homes, release_root, "roles", true);
+            // The guides first: a recipe leaves out the tool guide only where the home's rules file already holds it.
             let guides = super::lifecycle::guides_sync_in(&duty, &seat_homes, release_root, "guides", true);
+            let roles = super::lifecycle::roles_sync_in(&duty, &seat_homes, release_root, "roles", true);
             (skills, render_tally(&roles), render_tally(&guides))
         }
         Err(err) => (format!("refused ({err})"), format!("refused ({err})"), format!("refused ({err})")),
@@ -340,7 +347,7 @@ fn render_tally(answer: &CliAnswer) -> String {
         if line.starts_with("OK ") { ok += 1; }
         else if line.starts_with("CHANGE ") { written += 1; }
         else if line.starts_with("SKIP ") { aside += 1; }
-        else if line.starts_with("REFUSED ") || line.starts_with("roles: the overlay") { named.push(line.to_owned()); }
+        else if line.starts_with("REFUSED ") || line.starts_with("UNSET ") || line.starts_with("roles: the overlay") { named.push(line.to_owned()); }
     }
     let mut out = format!("{ok} current, {written} written, {aside} set aside");
     if !named.is_empty() {
@@ -444,7 +451,7 @@ pub(crate) fn expert_knobs(global: &Path, state_root: &Path) -> Result<crate::ex
 pub(crate) fn shipped_defaults() -> &'static Map<String, Value> {
     static DEFAULTS: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
     DEFAULTS.get_or_init(|| {
-        let catalog: Value = fleetd_infra::json::decode(SHIPPED_FLEET_CATALOG.as_bytes()).unwrap_or(Value::Null);
+        let catalog = fleetd_infra::json::compiled_in(shipped_fleet_catalog());
         let keys = catalog.get("keys").and_then(Value::as_object);
         keys.into_iter().flatten().filter_map(|(k, entry)| Some((k.clone(), entry.get("default")?.clone()))).collect()
     })
@@ -454,32 +461,36 @@ pub(crate) fn shipped_defaults() -> &'static Map<String, Value> {
 fn shipped_keyed() -> &'static [String] {
     static KEYED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     KEYED.get_or_init(|| {
-        let catalog: Value = fleetd_infra::json::decode(SHIPPED_FLEET_CATALOG.as_bytes()).unwrap_or(Value::Null);
+        let catalog = fleetd_infra::json::compiled_in(shipped_fleet_catalog());
         let keys = catalog.get("keys").and_then(Value::as_object);
         keys.into_iter().flatten().filter(|(_, entry)| entry["keyed"] == true).map(|(k, _)| k.clone()).collect()
     })
 }
-const SHIPPED_FLEET_CATALOG: &str = include_str!("../../../fleetd-store/src/settings/shipped_fleet.json");
+fn shipped_fleet_catalog() -> &'static str {
+    fleetd_infra::tree_text!(include_str!("../../../fleetd-store/src/settings/shipped_fleet.json"))
+}
 
-/// A shipped key's catalog bounds (`min`, `max`): a per-call override of a setting (`fleet watch --stall` over
-/// `watch.stall_s`) is held to the bounds the setting itself has, never a second hand-kept pair.
+/// The shipped catalog's own entry for a key (`min`, `max`, `default` and friends), read from the one table the front
+/// ships: a per-call override of a setting (`fleet watch --stall` over `watch.stall_s`, `fleet seat fold
+/// --keep-recent-s` over `compaction.fold_keep_recent_s`) is held to the bounds the setting ITSELF has, never to a
+/// second hand-kept pair. `None` when the catalog carries no such key.
+pub(crate) fn shipped_entry(key: &str) -> Option<&'static Value> {
+    let catalog = fleetd_infra::json::compiled_in(shipped_fleet_catalog());
+    catalog.get("keys").and_then(Value::as_object)?.get(key)
+}
+
+/// A shipped key's catalog bounds (`min`, `max`): a per-call override of a setting is held to the bounds the setting
+/// itself has. A key the catalog carries but names no bound for, and a key it carries no row for, are both `None`: the
+/// caller's own floor, if it has one, is what holds.
 pub(crate) fn shipped_bounds(key: &str) -> (Option<f64>, Option<f64>) {
-    type Bounds = std::collections::BTreeMap<String, (Option<f64>, Option<f64>)>;
-    static BOUNDS: std::sync::OnceLock<Bounds> = std::sync::OnceLock::new();
-    let all = BOUNDS.get_or_init(|| {
-        let catalog: Value = fleetd_infra::json::decode(SHIPPED_FLEET_CATALOG.as_bytes()).unwrap_or(Value::Null);
-        let keys = catalog.get("keys").and_then(Value::as_object);
-        keys.into_iter().flatten()
-            .map(|(k, entry)| (k.clone(), (entry.get("min").and_then(Value::as_f64), entry.get("max").and_then(Value::as_f64))))
-            .collect()
-    });
-    all.get(key).copied().unwrap_or((None, None))
+    let Some(entry) = shipped_entry(key) else { return (None, None) };
+    (entry.get("min").and_then(Value::as_f64), entry.get("max").and_then(Value::as_f64))
 }
 
 fn shipped_was() -> &'static std::collections::BTreeMap<String, Vec<String>> {
     static WAS: std::sync::OnceLock<std::collections::BTreeMap<String, Vec<String>>> = std::sync::OnceLock::new();
     WAS.get_or_init(|| {
-        let catalog: Value = fleetd_infra::json::decode(SHIPPED_FLEET_CATALOG.as_bytes()).unwrap_or(Value::Null);
+        let catalog = fleetd_infra::json::compiled_in(shipped_fleet_catalog());
         let keys = catalog.get("keys").and_then(Value::as_object);
         keys.into_iter()
             .flatten()
@@ -513,11 +524,8 @@ pub(crate) fn start_settings_map(global: &Path) -> Result<Map<String, Value>, St
 
 /// Keep Fab's bounds alongside its defaults; launch must validate the effective cap, not just parse it.
 fn shipped_fab_keys() -> &'static Map<String, Value> {
-    static KEYS: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
-    KEYS.get_or_init(|| {
-        let mut catalog: Value = fleetd_infra::json::decode(SHIPPED_FAB_CATALOG.as_bytes()).unwrap_or(Value::Null);
-        match catalog["keys"].take() { Value::Object(keys) => keys, _ => Map::new() }
-    })
+    static NONE: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(Map::new);
+    fleetd_infra::json::compiled_in(shipped_fab_catalog())["keys"].as_object().unwrap_or(&NONE)
 }
 
 /// Read-only effective Fab cap. Resolve expiry before validating the restored value. No settings or ledger writes.
@@ -550,7 +558,9 @@ pub(super) fn lsp_cap(fleet_home: &Path) -> Result<Option<(Value, String)>, Stri
     Ok(entry.get("default").map(|v| (v.clone(), format!("{source}{ended}"))))
 }
 
-const SHIPPED_FAB_CATALOG: &str = include_str!("../../../fleetd-store/src/settings/shipped_fab.json");
+fn shipped_fab_catalog() -> &'static str {
+    fleetd_infra::tree_text!(include_str!("../../../fleetd-store/src/settings/shipped_fab.json"))
+}
 
 pub(super) fn fab_setting(fleet_home: &Path, key: &str) -> Option<Value> {
     let path = fab_home(fleet_home).join("_global").join("settings.json");
@@ -570,7 +580,7 @@ pub(super) fn setting_words(map: &Map<String, Value>, key: &str) -> Vec<String> 
     map.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
 }
 
-pub(super) fn skills_hub_dir(global_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn skills_hub_dir(global_dir: &Path) -> Option<PathBuf> {
     std::env::var_os("FLEET_SKILLS_CANONICAL").map(PathBuf::from).filter(|p| p.is_dir())
         .or_else(|| { let p = global_dir.join("skills-hub"); p.is_dir().then_some(p) })
 }
@@ -657,20 +667,22 @@ pub(super) fn converge_seat_code_mode(global_dir: &Path, state_root: &Path, seat
     if real.starts_with(&proxy_root) {
         return Ok(());
     }
+    let words = hook_settings(global_dir);
+    let backups = crate::seathooks::backups_dir(&words)?;
     let listed = words_from_setting(&file, crate::seathooks::CODE_MODE_SEATS_KEY, global_dir);
     if listed.iter().any(|s| s == seat) {
-        crate::seathooks::converge_code_mode_file(&anchored, true, true)?;
+        crate::seathooks::converge_code_mode_file(&anchored, true, true, backups)?;
         return Ok(());
     }
     let Some(opted) = code_mode_homes_state(global_dir, state_root, &file) else {
         return Ok(());
     };
     if opted.contains(&real) {
-        crate::seathooks::converge_code_mode_file(&anchored, true, true)?;
+        crate::seathooks::converge_code_mode_file(&anchored, true, true, backups)?;
         return Ok(());
     }
     if claude_homes_set(global_dir, fleet_home, &file).contains(&real) {
-        crate::seathooks::converge_code_mode_file(&anchored, false, false)?;
+        crate::seathooks::converge_code_mode_file(&anchored, false, false, backups)?;
     }
     Ok(())
 }
@@ -820,5 +832,37 @@ mod tests {
         assert_eq!(after_second.get("seats.future_key"), Some(&json!(10)));
         assert!(!std::sync::Arc::ptr_eq(&before_second, &after_second));
         assert!(std::sync::Arc::ptr_eq(&after_second, &after_second_again));
+    }
+
+    #[test]
+    fn role_trait_rows_preserves_carried_traits_and_respects_mixed_case_overrides() {
+        let root = std::env::temp_dir().join(format!("role-traits-duty-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+        let doc = json!({
+            "goals.refresh_roles": ["lead"],
+            "goals.refresh_period_seats": ["*=6h"],
+            "chat.review_reroute_skip": ["Seat-B", "Seat-C"],
+            "runnext.pair_skip_seats": ["seat-b"],
+            "seats.role_traits": [
+                "*=brief:worker",
+                "seat:seat-b=goal_period:1h",
+                "seat:Seat-C=reviews:on"
+            ]
+        });
+        std::fs::write(root.join("settings.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
+        let rows = role_trait_rows(&root);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let b = role_traits::Traits::new(&rows, "seat-b", Some("lead"));
+        assert!(b.on(role_traits::GOAL_LOOP), "carried *=goal_loop:on must survive *=brief:worker: {rows:?}");
+        assert_eq!(b.get(role_traits::BRIEF).value, "worker", "override *=brief:worker must apply: {rows:?}");
+        assert!(!b.on(role_traits::REVIEWS), "carried reviews:off must survive seat:seat-b=goal_period:1h: {rows:?}");
+        assert!(!b.on(role_traits::OFFERS), "carried offers:off must survive seat:seat-b=goal_period:1h: {rows:?}");
+        assert_eq!(b.get(role_traits::GOAL_PERIOD).value, "1h", "override goal_period:1h must apply: {rows:?}");
+
+        let c = role_traits::Traits::new(&rows, "seat-c", Some("lead"));
+        assert!(c.on(role_traits::REVIEWS), "mixed-case seat:Seat-C=reviews:on must beat carried seat:seat-c=reviews:off: {rows:?}");
+        assert_eq!(c.get(role_traits::GOAL_PERIOD).value, "6h", "carried *=goal_period:6h must survive *=brief:worker: {rows:?}");
     }
 }

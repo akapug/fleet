@@ -24,6 +24,7 @@ const nodeUsage = `usage: fab node drain NODE [--reason R] [--within S] [--no-wa
        fab node maintain NODE [--reason R] [--within S] [--no-wait]
        fab node return NODE [--gen G]
        fab node status NODE
+       fab node remove NODE
 fab node: take a node out of fab for hardware work and put it back.
   drain     hold NODE for maintenance: no new job places or launches there (the holder's own strict pins wait too);
             running jobs finish, and this waits for them up to --within S (node.drain_wait_s), or returns at once
@@ -34,6 +35,8 @@ fab node: take a node out of fab for hardware work and put it back.
             (node.return_canary_command on node.return_canary_cores), then clear the hold, only for the drain
             generation that set it (--gen G, else the one holding now). Any failure leaves NODE held and says why.
   status    the hold, its generation, and the jobs still running on NODE.
+  remove    drop NODE's record: fab no longer has it. Take its row out of the node inventory first. Refused while a job
+            runs there or waits pinned to it, or it is booked; a hold on it goes with the record.
 `
 
 // drainCanaryEnv names the drain generation whose canaries a submit from this process is: a probe's own jobs place on
@@ -141,6 +144,15 @@ func cmdNode(argv []string) int {
 		return nodeDrain(binding, action, node, reason, waitS, noWait)
 	case "return":
 		return nodeReturn(binding, node, gen)
+	case "remove":
+		if reason != "" || withinFound || gen != "" || noWait {
+			return die(nodeUsage)
+		}
+		if _, err := fabd.Call(binding, proto.Request{Op: "node.remove", Fields: map[string]any{"node": node}}, "", 0); err != nil {
+			return answerErr(err)
+		}
+		fmt.Printf("REMOVED %s: fab has no record of it any more\n", node)
+		return 0
 	case "status":
 		reply, err := nodeDrainCall(binding, map[string]any{"action": "status", "node": node})
 		if err != nil {

@@ -785,10 +785,6 @@ pub fn wall_text(w: &Wall, now: f64) -> String {
     )
 }
 
-pub fn lift_hint(w: &Wall) -> String {
-    format!("a newer reading lifts it: fleet capacity stated add --family {} --account {} --window {} --used N", w.family_said, w.account, w.window)
-}
-
 fn same(a: Option<f64>, b: Option<f64>, tol: f64) -> bool {
     match (a, b) {
         (None, None) => true,

@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use fleetd_infra::role_traits;
 use fleetd_infra::time::UtcTimestamp;
 
 use super::catalog::{self, Catalog};
@@ -91,8 +92,8 @@ fn read_culture_settings_with_doc(
     read_file_shared(&resolve_culture_part_with_doc(global, name, "settings", release_root, Some(own_doc))?).0
 }
 
-pub const FLEET_USAGE: &str = "settings get [KEY] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--until TIME] [--pin] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] (a words key, edited from the list it reads live; subagent_cap.by_family --drop NAME takes out NAME's word) | revert KEY --because TEXT; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
-pub const FAB_USAGE: &str = "settings get [KEY] [--project P] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--until TIME] [--pin] [--project P] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] [--project P] (a words key, edited from the list it reads live) | revert KEY --because TEXT [--project P]; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
+pub const FLEET_USAGE: &str = "settings get [KEY] | explain [KEY [--seat S]] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace; subagent_cap.by_family --drop NAME takes out NAME's word) | revert KEY --because TEXT; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
+pub const FAB_USAGE: &str = "settings get [KEY] [--project P] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] [--project P] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] [--project P] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace) | revert KEY --because TEXT [--project P]; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
 
 /// One product (`fleet` or `fab`) with its catalog, override path, sibling path, and state root.
 #[derive(Clone, Debug)]
@@ -141,6 +142,22 @@ impl Product {
             projects_root: Some(fab_home.to_path_buf()),
             other_name: Some("fleet"),
             release_root: None,
+        }
+    }
+
+    /// Why `key` is no key of this product: read in another place or retired here, or the sibling product's own key
+    /// with the command that sets it there, or none. A key in the wrong product's file has no reader.
+    pub fn not_a_key(&self, key: &str) -> String {
+        if let Some(why) = self.cat.absent_why(key) {
+            return why;
+        }
+        let sibling = match self.name {
+            "fleet" => ("fab", Catalog::cached_fab()),
+            _ => ("fleet", Catalog::cached_fleet()),
+        };
+        match sibling.1.resolve_key(key) {
+            Some(canon) => format!("it is {0}'s: nothing reads it from {1}'s file; `{0} settings set {canon} VALUE --because TEXT`", sibling.0, self.name),
+            None => format!("{} settings explain lists them", self.name),
         }
     }
 
@@ -346,6 +363,27 @@ impl Product {
         pre: Option<&PreloadedLayers<'_>>,
         now: f64,
     ) -> Option<(Value, String)> {
+        let found = self.culture_or_default(canon, entry, own_doc, pre, now)?;
+        if self.name != "fleet" || canon != role_traits::KEY { return Some(found); }
+        // The lists seats.role_traits replaced, while this file still holds one, are rows of their own between the shipped
+        // rows and the host's: no seat changes when the key moves, a timed list still ends by its own clock, and a write of
+        // the new key edits its own rows alone. Reverting the retired key takes its rows out.
+        let held = |old: &str| own_doc.and_then(|doc| timed::view(doc, old, now).value).map(|v| val::to_serde(&v));
+        let rows: Vec<Value> = role_traits::carried(&held).into_iter().map(Value::Str).collect();
+        if rows.is_empty() { return Some(found); }
+        let names = role_traits::REPLACED.into_iter().filter(|old| held(old).is_some()).collect::<Vec<_>>().join(", ");
+        let merged = catalog::keyed_merge(entry, &found.0, &Value::Array(rows))?;
+        Some((merged, format!("{} under the rows of the retired {names}", found.1)))
+    }
+
+    fn culture_or_default(
+        &self,
+        canon: &str,
+        entry: &Value,
+        own_doc: Option<&Value>,
+        pre: Option<&PreloadedLayers<'_>>,
+        now: f64,
+    ) -> Option<(Value, String)> {
         let root = Some(self.state_root.as_path());
         // 4. Culture values cannot replace authority keys. Opted-in words may
         // still extend the shipped list, never a host/project override.
@@ -431,10 +469,44 @@ impl Product {
         PreloadedLayers { project, own, other, culture }
     }
 
+    /// `src` as a person is shown it: a live end (`... until T`) says what the key reads after it, the value the dose
+    /// replaced or the default.
+    pub fn source_said(&self, key: &str, project: Option<&str>, src: &str) -> String {
+        let after = src.split_once(" until ")
+            .and_then(|(_, end)| fleetd_infra::settings_until::parse_until_str(end))
+            .and_then(|at| self.lookup_at(key, project, at + 1.0));
+        match after {
+            Some((v, from)) => {
+                let default = if from.starts_with("default") { "the default " } else { "" };
+                format!("{src}, then {default}{}", val::repr_py(&v))
+            }
+            None => src.to_string(),
+        }
+    }
+
     /// All catalog keys with `(key, value, source)` sorted by key.
     pub fn entries(&self, project: Option<&str>) -> Vec<(String, Value, String)> {
         let (now, layers) = (Self::now_secs(), self.preload_layers(project));
         self.cat.keys.keys().filter_map(|k| self.lookup_with_layers(k, project, Some(&layers), now).map(|(v, s)| (k.clone(), v, s))).collect()
+    }
+
+    /// The value `canon` has in the sibling product's file, where nothing reads it: a key moved between the catalogs, or a
+    /// hand edit, leaves one there.
+    fn stranded(&self, canon: &str) -> Option<String> {
+        if self.cat.is_cross_read(canon) {
+            return None;
+        }
+        let sibling = self.other_name?;
+        let there = if sibling == "fab" { Catalog::cached_fab() } else { Catalog::cached_fleet() };
+        if there.resolve_key(canon).is_some() {
+            return None;
+        }
+        let path = self.other_path.as_deref()?;
+        match read_file(path) {
+            (_, Some(why)) => Some(format!("  {sibling}'s settings file {} does not read ({why}): a value there is UNKNOWN", path.display())),
+            (Some(doc), None) => doc.get(canon).map(|v| format!("  NOT READ: {} also sets it, to {}, and nothing reads it from there", path.display(), val::repr_py(v))),
+            (None, None) => None,
+        }
     }
 
     pub fn explain_lines(&self, key: &str, host: &hostbinding::Host) -> Option<Vec<String>> {
@@ -463,12 +535,27 @@ impl Product {
                 lines.push(format!("  {doc}"));
             }
         }
-        lines.push(format!("  this host reads {} ({src})", val::repr_py(&val)));
+        lines.push(match self.cat.fabd_reads(canon) {
+            Some(_) => "  fabd alone reads it, from its own settings; a value in this host's override does nothing".to_string(),
+            None => format!("  this host reads {} ({})", val::repr_py(&val), self.source_said(canon, None, &src)),
+        });
+        lines.extend(self.row_lines(canon, &val));
         if let Some(bind_line) = hostbinding::line(entry, host) {
             lines.push(format!("  {bind_line}"));
         }
+        if let Some(stray) = self.stranded(canon) {
+            lines.push(stray);
+        }
         lines.push("  source readers: UNKNOWN; 0 production, 0 test, 0 uncertain".to_string());
         Some(lines)
+    }
+
+    /// Every row of a table of rows as its reader has it, one a line: the entry's `shipped_rows` with `set`'s columns laid over.
+    pub(super) fn row_lines(&self, canon: &str, set: &Value) -> Vec<String> {
+        let words = |v: &Value| -> Vec<String> { val::as_list(v).unwrap_or_default().iter().filter_map(Value::as_str).map(str::to_owned).collect() };
+        self.cat.entry(canon).and_then(|e| e.get("shipped_rows")).map_or_else(Vec::new, |shipped| {
+            fleetd_infra::work_kinds::lines(&words(shipped), &words(set)).into_iter().map(|l| format!("  {l}")).collect()
+        })
     }
 
     /// The keys of the own override the catalog does not know (retired, or no key of this release): they change nothing.
@@ -521,7 +608,8 @@ impl Product {
                     } else {
                         let def = entry.get("default").unwrap_or(&Value::Null);
                         let tag = match tv.until {
-                            Some(u) => format!("override until {u}"),
+                            _ if self.cat.fabd_reads(k).is_some() => "DEAD override: fabd alone reads this key, from its own settings".to_string(),
+                            Some(u) => self.source_said(k, None, &format!("override until {u}")),
                             None => "override".to_string(),
                         };
                         lines.push(format!(
@@ -534,10 +622,7 @@ impl Product {
             } else if let Some(why) = self.cat.retired_why(k) {
                 lines.push(format!("{k}: IGNORED (retired: {why})"));
             } else {
-                lines.push(format!(
-                    "{k}: REFUSED ({k} is not a settings key ({} settings explain lists them)); the default stands",
-                    self.name
-                ));
+                lines.push(format!("{k}: REFUSED ({k} is not a settings key ({})); the default stands", self.not_a_key(k)));
             }
         }
         if lines.is_empty() {
@@ -553,12 +638,26 @@ impl Product {
     pub fn history_lines(&self, key: Option<&str>, last: Option<usize>) -> Vec<String> {
         let key = key.map(|k| k.trim_end_matches(['.', '*'])).filter(|k| !k.is_empty());
         let under = key.map(|k| format!("{k}."));
-        // (ts, line, a read back): scripts/land dial_trials writes a `readback` row when a dial it watches starts a trial
-        // and when it reads it back, beside the change it measures; it is shown and counted, never as a write.
+        // (ts, line, a read back): a `readback` row is written when a watched dial starts a trial
+        // and when it is read back, beside the change it measures; it is shown and counted, never as a write.
         let mut rows: Vec<(String, String, bool)> = Vec::new();
         let mut read_ledger = |path: &Path, default_prod: &str| {
-            // A ledger a line at a time (fleetd_infra::lines), never whole; one that does not read to its end adds no
-            // row, as a whole read that failed added none.
+            match super::changes_cache::load(path) {
+                Ok(super::changes_cache::LedgerRead::Cached(cached)) => {
+                    for item in &cached.history {
+                        if let (Some(want), Some(under)) = (key, under.as_deref()) {
+                            if item.key != want && !item.key.starts_with(under) {
+                                continue;
+                            }
+                        }
+                        rows.push((item.ts.clone(), item.format_line(default_prod), item.readback));
+                    }
+                    return;
+                }
+                Ok(super::changes_cache::LedgerRead::Absent) | Err(_) => return,
+                Ok(super::changes_cache::LedgerRead::TooLarge) => {}
+            }
+            // Streaming fallback when a ledger exceeds the cache's valid-row heap cap: a line at a time, never whole.
             // fail-open-allow: settings history reads each ledger as the base's whole read did, now a line at a time: a ledger that does not open adds no row, as before
             let Ok(file) = fs::File::open(path) else {
                 return;
@@ -593,13 +692,7 @@ impl Product {
                 let op = format!("{}{phase}{refused}", str_of("op", "action").unwrap_or("set"));
                 let who = str_of("who", "by").unwrap_or("unknown");
                 let why = str_of("why", "because").unwrap_or("");
-                let until = match obj.get("until") {
-                    Some(Value::Str(s)) if !s.is_empty() => format!(" until {s}"),
-                    Some(v @ (Value::Float(_) | Value::Int(_))) => {
-                        val::as_f64(v).and_then(timed::format_iso).map(|s| format!(" until {s}")).unwrap_or_default()
-                    }
-                    _ => String::new(),
-                };
+                let until = super::changes_cache::format_until(obj.get("until"));
                 let change_str = match obj.get("change").and_then(val::as_list) {
                     Some([old_v, new_v]) => {
                         format!("{} -> {}", val::repr_py(old_v), val::repr_py(new_v))

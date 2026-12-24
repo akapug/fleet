@@ -78,7 +78,7 @@
         "settings-lapse",
         "orca-projects"
       ],
-      "doc": "The gc steps a resident pass runs, in order: retention, work-gc and work-reap (native work operations, named not in 0.1 yet until their owners are bound), worktree-gc (native landed-worktree quarantine within the project registry), retire-rooms, disk and pack-index, and trash-reap, and memory-gc, and settings-lapse (rust/crates/fleetd-housekeeping/src/settings_lapse.rs: each --until dose whose deadline passed is written out of the fleet and fab host overrides, back to the value it replaced, one lapse row each in the settings-changes ledger, so a reader of the raw file sees what settings get shows), and orca-projects (rust/crates/fleetd-seats/src/hostprojects.rs: each Orca project whose folder is gone, removed through Orca's own remove call when seats.orca_prune_missing_projects is on, named when it is report). Each step stands alone: one that fails is recorded and the next runs."
+      "doc": "The gc steps a resident pass runs, in order: retention, work-gc and work-reap (native work operations, named not in 0.1 yet until their owners are bound), worktree-gc (native landed-worktree quarantine within the project registry), retire-rooms, disk (declared class retention, the RAM-scratch disk archive, fleet_estate's renames into disk.trash_path with a moves-ledger row each, report-only until disk.auto_apply, and the empty-slice reap, on with disk.slices.auto_apply: rust/crates/fleetd-housekeeping/src/gc_disk.rs) and pack-index, and trash-reap, and memory-gc, and settings-lapse (rust/crates/fleetd-housekeeping/src/settings_lapse.rs: each --until dose whose deadline passed is written out of the fleet and fab host overrides, back to the value it replaced, one lapse row each in the settings-changes ledger, so a reader of the raw file sees what settings get shows), and orca-projects (rust/crates/fleetd-seats/src/hostprojects.rs: each Orca project whose folder is gone, removed through Orca's own remove call when seats.orca_prune_missing_projects is on, named when it is report). Each step stands alone: one that fails is recorded and the next runs."
     },
     "gcloop.room": {
       "type": "text",
@@ -114,7 +114,7 @@
       "default": 8.0,
       "min": 0,
       "max": 100,
-      "doc": "The disk-free bar on the trash root's filesystem: free space below this percent makes the next `trash-reap` an EARLY ALARM pass, which deletes oldest-first, only past trash.min_age_h, and stops as soon as the projected free space is back over the bar. The gc loop's own pass measures the disk's fill instead (disk.fill.runway_h): this percent stands in only while that fill is unmeasured, or when disk.fill.runway_h is 0. The same 8% the hub layer's own `stack.hub.disk_free_min_pct` reads, so one reading arms both. `fleet gc --step trash-reap --apply --early` runs the alarm pass on demand."
+      "doc": "The disk-free bar on the trash root's filesystem: free space below this percent makes the next `trash-reap` an EARLY ALARM pass, which deletes oldest-first, only past trash.min_age_h, and stops as soon as the projected free space is back over the bar. The gc loop's own pass measures the disk's fill instead (disk.fill.runway_h), and its bar is the greater of that need and `stack.hub.disk_free_min_pct` of the filesystem, so it never stops while the hub layer still reads the disk as too full: this percent stands in only while that fill is unmeasured, or when disk.fill.runway_h is 0. `fleet gc --step trash-reap --apply --early` runs the alarm pass on demand."
     },
     "trash.per_pass": {
       "type": "int",
@@ -383,7 +383,7 @@
     "disk.auto_apply": {
       "type": "bool",
       "default": false,
-      "doc": "Whether the resident's scheduled gc pass applies the disk step (class retention, the RAM-scratch archive, the empty-slice reap). Off, the scheduled pass only reports what it would do; `fleet gc --step disk --apply` always applies. Off by default because the step deletes and moves files on a live machine; turn it on after reading one `fleet gc --step disk` report. Read by the runtime module (the gc loop's disk step).",
+      "doc": "Whether the resident's scheduled gc pass applies the disk step (class retention, the RAM-scratch archive; the empty-slice reap has its own gate, disk.slices.auto_apply). On, a scheduled pass writes its plan (disk.plan_dir), reads it back by its sha256 and acts on those entries alone. Off, it only writes and reports the plan; `fleet gc --step disk --apply --manifest PATH --manifest-sha256 HEX` acts on a reviewed one. Off by default because the step deletes and moves files on a live machine; turn it on after reading one plan. Read by the runtime module (the gc loop's disk step).",
       "off_because": "doc: 'Off by default because the step deletes and moves files on a live machine '",
       "off_class": "deliberate",
       "flip_row": "task/22364",
@@ -439,7 +439,7 @@
       "type": "words",
       "default": [],
       "empty_ok": true,
-      "doc": "Class tool_caches (regenerable build-tool caches): the cache roots; their direct children idle past idle_days are deleted, the root stays. Globs; `~` is the fleet home's user. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by the runtime module (the gc loop's disk step).",
+      "doc": "Class tool_caches (regenerable build-tool caches): the cache roots; their direct children idle past idle_days are renamed into disk.trash_path, or deleted when no declared trash is on their filesystem; the root stays. Globs; `~` is the fleet home's user. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by the runtime module (the gc loop's disk step).",
       "off_because": "doc: 'Ships EMPTY: a host declares its own list in its settings override (this repo is public)'",
       "off_class": "site",
       "flip_row": "task/22364",
@@ -451,7 +451,7 @@
       "default": 1,
       "min": 0,
       "max": 3650,
-      "doc": "Class tool_caches: days with no write (newest mtime over the tree) before a child of a cache root is deleted. Read by the runtime module (the gc loop's disk step)."
+      "doc": "Class tool_caches: days with no write (newest mtime over the tree) before a child of a cache root goes. Read by the runtime module (the gc loop's disk step)."
     },
     "disk.class.idle_unowned.paths": {
       "type": "words",
@@ -576,8 +576,8 @@
       "type": "text",
       "default": "",
       "empty_ok": true,
-      "doc": "The trash class fleet_estate renames into, as <this>/fleet-disk/<UTC stamp>/<the match's absolute path>. It must be an existing directory, not a link; a match on another filesystem stays (a rename never copies). Empty: no trash is declared, so the class reads UNKNOWN and moves nothing. Who empties it is the host's, never fleet's gc.",
-      "not_a_switch": "empty declares no trash; the class then moves nothing"
+      "doc": "The trash the disk step renames into, as <this>/fleet-disk/<UTC stamp>-<n>/<the match's absolute path>, a folder per entry. It must be an existing directory, not a link; a match on another filesystem stays (a rename never copies). Class tool_caches goes to <this>/fleet-cache/ the same way, and the trash reap frees it after trash.retention_days whatever it holds, by its row in gc.moves_ledger. Empty: no trash is declared, so fleet_estate reads UNKNOWN and moves nothing, and tool_caches deletes. Who empties it is the host's, never fleet's gc.",
+      "not_a_switch": "empty declares no trash; the disk step then moves nothing"
     },
     "gc.moves_ledger": {
       "type": "text",
@@ -585,6 +585,103 @@
       "empty_ok": true,
       "doc": "The moves ledger: one JSON row per tree or file fleet's gc moves into a trash, from the disk step's fleet_estate class and the door's release gc (the release door _do_gc): {v, at, owner, mover, path, dest, bytes, why}. It is the record of what fleet reclaimed, per owner per day. Empty reads <fleet global>/.state/gc-moves.jsonl. A ledger that cannot be written moves nothing more.",
       "not_a_switch": "empty reads <fleet global>/.state/gc-moves.jsonl"
+    },
+    "disk.plan_dir": {
+      "type": "text",
+      "default": "",
+      "empty_ok": true,
+      "doc": "Where the disk step writes its plan, one JSON-lines file per pass that would move or delete a file: a header, a row per entry (class, path, move or delete, identity, bytes) and the totals. An apply acts only on the entries of one plan, bound by its sha256. Empty reads <fleet global>/.state/disk-plan/. A plan that cannot be written moves and deletes nothing.",
+      "not_a_switch": "empty reads <fleet global>/.state/disk-plan/"
+    },
+    "disk.plan_keep": {
+      "type": "int",
+      "default": 200,
+      "min": 1,
+      "max": 100000,
+      "doc": "How many plans of the disk step are kept in disk.plan_dir, the newest first. What a pass did is in the moves ledger (gc.moves_ledger), never only here."
+    },
+    "disk.class.tool_caches.max_moves": {
+      "type": "int",
+      "default": 256,
+      "min": 0,
+      "max": 1000000,
+      "doc": "Class tool_caches: most entries one disk pass moves or deletes (or names, dry); the rest wait for the next pass."
+    },
+    "disk.durable_setting_words": {
+      "type": "words",
+      "default": [
+        "intent",
+        "journal",
+        "custody",
+        "ledger",
+        "receipt",
+        "evidence",
+        "record",
+        "outcome",
+        "history",
+        "verdict"
+      ],
+      "doc": "The words that make a setting's name the name of a record: a text setting of either catalog whose name holds one and ends in _dir, _path, _file, _root, _home, _store, _ledger or _journal (work.gc_intent_dir) keeps the place it names, everything under it and every folder above it from the disk step, whatever a class's paths say. Its shipped value counts beside the one set now. Empty: the classes that move or delete read UNKNOWN and take nothing."
+    },
+    "disk.class.tool_caches.tools": {
+      "type": "words",
+      "default": [
+        "go-build",
+        "go/pkg/mod",
+        "golangci-lint",
+        "gopls",
+        "uv",
+        "pip",
+        "npm",
+        ".npm",
+        "_cacache",
+        "yarn",
+        "deno",
+        "node-gyp",
+        "electron",
+        "ms-playwright",
+        "cargo/registry",
+        ".cargo/registry",
+        "cargo/git",
+        ".cargo/git",
+        "sccache",
+        "ccache",
+        ".gradle/caches",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache"
+      ],
+      "doc": "Class tool_caches: the folder names, or ends of a path, known as a tool's cache. A child of a declared cache root goes only when it or the root ends in one of these, or when it holds a CACHEDIR.TAG of its own with the specification's signature; a tag on the root, or lying under a folder called a cache says nothing. The rest is kept and counted in the report."
+    },
+    "disk.class.fleet_estate.work_files": {
+      "type": "words",
+      "default": [
+        ".patch",
+        ".diff",
+        ".md",
+        ".bundle"
+      ],
+      "empty_ok": true,
+      "doc": "Class fleet_estate: how the names of work files end. A match that holds one, or any git data (.git, HEAD, packed-refs), is never moved: the plan lists it as kept: holds work, for a person or a seat to read.",
+      "not_a_switch": "empty leaves git data alone as work"
+    },
+    "disk.class.fleet_estate.trash_days": {
+      "type": "number",
+      "default": 14,
+      "min": 14,
+      "max": 3650,
+      "doc": "Class fleet_estate: days what it moved stays in the trash, on the alarm path too, when that is longer than the trash's own bound (trash.retention_days)."
+    },
+    "disk.slices.auto_apply": {
+      "type": "bool",
+      "default": true,
+      "doc": "Whether the resident's scheduled gc pass stops the empty slices it finds (disk.slices.root, disk.slices.prefix), whatever disk.auto_apply says. Apart from that gate because stopping an empty slice loses no file, and left standing they slow the user manager until it starts no new scope in time. Only a slice that is empty, whose pid is gone and that rested disk.slices.idle_s is stopped. Off, the scheduled pass only reports them; `fleet gc --step disk --apply` always applies.",
+      "authority": {
+        "write": "seats.manage",
+        "act": "seats.manage",
+        "read": "rust/crates/fleetd-housekeeping/src/gc_loop.rs",
+        "steers": "whether the scheduled gc pass stops empty slice units rather than report only; an explicit verb run is unaffected"
+      }
     },
     "disk.slices.root": {
       "type": "text",

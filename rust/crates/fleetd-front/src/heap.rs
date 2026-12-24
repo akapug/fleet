@@ -1,4 +1,4 @@
-//! The heap census (duty 1): every long-lived in-memory structure of the front and its duties, each with its entries, heap bytes and bound, beside glibc's own count of its heap (mallinfo2), the process's RssAnon and its thread count, one JSON line every `fleetd.heap_census_s` appended to `fleetd.heap_census_file` beneath the state root.
+//! The heap census (duty 1): every long-lived in-memory structure of the front and its duties, each with its entries, heap bytes and bound, beside the allocator's own count of its heap (jemalloc or mallinfo2), the process's RssAnon and its thread count, one JSON line every `fleetd.heap_census_s` appended to `fleetd.heap_census_file` beneath the state root.
 //!
 //! Where a reading comes from: the front's own caches register here at start ([`register_front`]); each duty reports its
 //! own long-lived state ([`Duty::census`]); and each crate reports the process-wide statics it keeps outside any duty
@@ -15,7 +15,7 @@ use crate::pager::Pager;
 use crate::recorder::{Recorder, QUEUE_BYTES, QUEUE_MAX};
 use crate::settings::Settings;
 use fleetd_infra::duty::Duty;
-use fleetd_infra::heap::{mallinfo, read_process_memory, set_pass_deadline, take_sampled, Reading, UNBOUNDED};
+use fleetd_infra::heap::{mallinfo, read_process_memory, set_pass_deadline, take_sampled, Parts, Reading, UNBOUNDED};
 use serde_json::{json, Map, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -90,9 +90,9 @@ impl HeapCensus {
     }
 }
 
-/// One whole census line: every structure (biggest first), what reading each source cost, glibc's heap, RssAnon and the
-/// thread count. `counted_bytes` is the heap the structures account for; `uncounted_bytes` what glibc says is in use
-/// (arena and mapped) past it: data no reading holds, or a structure the census does not yet have. The structures are
+/// One whole census line: every structure (biggest first), what reading each source cost, the allocator's heap, RssAnon and
+/// the thread count. `counted_bytes` is the heap the structures account for; `parts` splits what the allocator holds
+/// resident ([`Parts`]): named by a reading, in use with no reading, kept by the allocator. The structures are
 /// read inside `budget` (fleetd_infra::heap::peek): `skipped` names each one this pass did not read and why, and
 /// `estimated` each one measured from a sample.
 struct ClearDeadline;
@@ -141,7 +141,7 @@ pub fn line(front: &HeapCensus, duties: &[Arc<dyn Duty>], release: Option<&str>,
     let mem = read_process_memory();
     let malloc = mallinfo();
     cost.insert("process".into(), json!(ms(at)));
-    let uncounted = malloc.map(|m| m.in_use.saturating_add(m.mmap).saturating_sub(counted));
+    let parts = malloc.map(|m| Parts::of(counted, &m));
     let now = fleetd_infra::time::UtcTimestamp::now();
     json!({
         "at": now.map(|t| t.format_utc_seconds()),
@@ -153,7 +153,7 @@ pub fn line(front: &HeapCensus, duties: &[Arc<dyn Duty>], release: Option<&str>,
         "threads": mem.threads,
         "malloc": malloc,
         "counted_bytes": counted,
-        "uncounted_bytes": uncounted,
+        "parts": parts,
         "unbounded": unbounded,
         "cost_ms": ms(started),
         "read_ms": read_ms,
@@ -250,7 +250,7 @@ impl TrimTicker {
         let thread = std::thread::Builder::new()
             .name("fleetd-heap-trim".into())
             .spawn(move || loop {
-                let every = trim_stride(&global);
+                let every = fleetd_infra::dutyio::fold("fleetd-heap-trim", || trim_stride(&global));
                 let (lock, cv) = &*stop_bg;
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let wait = if every.is_zero() { off_look } else { every };
@@ -259,9 +259,11 @@ impl TrimTicker {
                     break;
                 }
                 drop(guard);
-                if !every.is_zero() && !trim_stride(&global).is_zero() {
-                    trim(&trims_bg.0, min_free_bytes);
-                }
+                fleetd_infra::dutyio::fold("fleetd-heap-trim", || {
+                    if !every.is_zero() && !trim_stride(&global).is_zero() {
+                        trim(&trims_bg.0, min_free_bytes);
+                    }
+                });
                 let (lock, cv) = &*trims_bg;
                 let mut t = lock.lock().unwrap_or_else(|e| e.into_inner());
                 t.turns = t.turns.saturating_add(1);
@@ -502,6 +504,13 @@ pub(crate) fn register_front(census: &HeapCensus, c: FrontCaches<'_>) {
             "routes.table_x_reasons",
         )
     });
+    let m_callers = Arc::downgrade(c.meter);
+    census.register(move || {
+        let entries = m_callers.upgrade().map_or(0, |m| m.refused_callers());
+        // One more an op: the callers past the names it keeps, counted together.
+        let most = routes_len.saturating_mul(crate::meter::REFUSED_CALLERS_KEPT + 1);
+        reading("meter.row_refused_by", "meter.rs:Row::refused_by", entries, Some(most), None, None, "routes.table_x_callers")
+    });
     let m_hook = Arc::downgrade(c.meter);
     census.register(move || {
         let entries = m_hook.upgrade().map_or(0, |m| m.census_counts().2);
@@ -579,35 +588,6 @@ pub(crate) fn register_front(census: &HeapCensus, c: FrontCaches<'_>) {
 
     // The front's bounded /proc/<pid>/environ cache (caller.rs).
     census.register(crate::caller::proc_environ_cache_reading);
-
-    // The agreements the agreed-owed look has heard (land_autoland.rs).
-    crate::land_autoland::register_said(census);
-
-    // The front's incremental Fab proof-job cache feeding `fleet q lands` (landfab.rs).
-    census.register(|| {
-        let (entries, bound, bytes, _, _, _) = crate::landfab::proof_cache_census();
-        reading(
-            "landfab.proof_jobs",
-            "landfab.rs:ProofCache::jobs",
-            entries,
-            Some(bound),
-            Some(bytes),
-            Some(crate::landfab::PROOF_SCAN_CAP_BYTES),
-            "landfab.proof_jobs_max_and_scan_cap",
-        )
-    });
-    census.register(|| {
-        let (_, _, _, entries, bound, bytes) = crate::landfab::proof_cache_census();
-        reading(
-            "landfab.proof_pending",
-            "landfab.rs:ProofCache::pending",
-            entries,
-            Some(bound),
-            Some(bytes),
-            None,
-            "landfab.proof_pending_max",
-        )
-    });
 
     // The front's stat-keyed sidecar/config/auth caches for `fleetd-proxy-usage` (proxyusage.rs).
     census.register(|| {
@@ -853,6 +833,35 @@ mod tests {
         assert_eq!(line["skipped"]["test.held"], "skipped: busy", "{}", line["skipped"]);
         assert!(line["estimated"].as_array().unwrap().contains(&json!("test.big")), "{}", line["estimated"]);
         assert_eq!(line["budget_ms"], 200);
+    }
+
+    /// The line's three parts must add up to the process's resident memory, with a freed known block in `kept_bytes`
+    /// and a held one in `named_bytes`. One-sided against RssAnon here (a sibling test's malloc_trim lowers it, never
+    /// raises it); both sides are judged on a front of its own (tests/duty01_heap_census.rs).
+    #[test]
+    fn a_census_lines_parts_add_up_to_resident_memory() {
+        // 32 KiB blocks stay under the mmap threshold, in an arena; every 64th is held, so the freed rest cannot trim.
+        let (mut held, mut freed) = (Vec::new(), Vec::new());
+        for i in 0..8192usize {
+            let block = vec![1u8; 32 << 10];
+            if i % 64 == 63 { held.push(block) } else { freed.push(block) }
+        }
+        let held = Arc::new(Mutex::new(held));
+        let census = HeapCensus::new();
+        let probe = Arc::clone(&held);
+        census.register(move || {
+            let v = probe.lock().unwrap();
+            Reading::new("test.held", "heap.rs:tests::held", UNBOUNDED).of(v.len(), &*v)
+        });
+        drop(freed);
+        let line = line(&census, &[], None, BUDGET);
+        let part = |k: &str| line["parts"][k].as_u64().unwrap_or_else(|| panic!("no parts.{k}: {line}"));
+        let (named, unnamed, kept) = (part("named_bytes"), part("unnamed_bytes"), part("kept_bytes"));
+        let rss = line["rss_anon_bytes"].as_u64().unwrap();
+        assert_eq!(named + unnamed + kept, part("resident_bytes"), "{}", line["parts"]);
+        assert!(named + unnamed + kept + (48 << 20) >= rss, "{named} + {unnamed} + {kept} < {rss}");
+        assert!(named >= 4 << 20 && kept >= 200 << 20, "named {named}, unnamed {unnamed}, kept {kept}");
+        assert_eq!(std::hint::black_box(&held).lock().unwrap().len(), 128);
     }
 
     #[test]

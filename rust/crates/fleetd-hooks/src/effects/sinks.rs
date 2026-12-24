@@ -194,6 +194,14 @@ struct SessionStartSink {
     daemon_home: Option<String>,
 }
 
+/// A session's counters file. A free function, so the state census sees the counter ops write what the refocus fact reads.
+fn session_counters_path(state_root: &Path, session: &str) -> PathBuf {
+    state_root
+        .join(".state")
+        .join("counters")
+        .join(format!("{}.json", safe_segment(session)))
+}
+
 impl FleetEffectSink {
     pub fn new(state_root: impl Into<PathBuf>, config: EffectsConfig) -> Self {
         Self {
@@ -302,7 +310,7 @@ impl FleetEffectSink {
 
     /// Read a session's counter value (`0` if absent).
     pub fn read_counter(&self, session: &str, counter: &str) -> Result<i64, String> {
-        let path = self.counters_path(session);
+        let path = session_counters_path(&self.state_root, session);
         let bytes = match fleetd_infra::fs::read_regular(&path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -349,13 +357,6 @@ impl FleetEffectSink {
         };
         let path = self.receipts_path();
         append_jsonl_raw(&path, &row, &self.config).map_err(SinkError::Transient)
-    }
-
-    fn counters_path(&self, session: &str) -> PathBuf {
-        self.state_root
-            .join(".state")
-            .join("counters")
-            .join(format!("{}.json", safe_segment(session)))
     }
 
     fn apply_consume_note(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
@@ -453,7 +454,7 @@ impl FleetEffectSink {
         let session = req_str(&effect.args, "session")?;
         let expect = req_i64(&effect.args, "expect")?;
         let value = req_i64(&effect.args, "value")?;
-        let path = self.counters_path(session);
+        let path = session_counters_path(&self.state_root, session);
         let _guard = self
             .config
             .acquire_lock(&with_suffix(&path, ".lock"))
@@ -474,13 +475,17 @@ impl FleetEffectSink {
             )));
         }
         rec.counters.insert(counter.to_string(), value);
-        write_json_unsynced(&path, &rec, &self.config).map_err(SinkError::Transient)
+        write_json_unsynced(&path, &rec, &self.config).map_err(SinkError::Transient)?;
+        if let Ok(val) = serde_json::to_value(&rec) {
+            crate::facts::seat::cache_json_written(&path, val);
+        }
+        Ok(())
     }
 
     fn apply_reset_counter(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
         let counter = req_str(&effect.args, "counter")?;
         let session = req_str(&effect.args, "session")?;
-        let path = self.counters_path(session);
+        let path = session_counters_path(&self.state_root, session);
         let _guard = self
             .config
             .acquire_lock(&with_suffix(&path, ".lock"))
@@ -495,7 +500,11 @@ impl FleetEffectSink {
             Err(err) => return Err(SinkError::Transient(io_err(err))),
         };
         rec.counters.insert(counter.to_string(), 0);
-        write_json_unsynced(&path, &rec, &self.config).map_err(SinkError::Transient)
+        write_json_unsynced(&path, &rec, &self.config).map_err(SinkError::Transient)?;
+        if let Ok(val) = serde_json::to_value(&rec) {
+            crate::facts::seat::cache_json_written(&path, val);
+        }
+        Ok(())
     }
 
     fn apply_mark_scope_note(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
@@ -532,6 +541,12 @@ impl FleetEffectSink {
                 extra: BTreeMap::new(),
             });
             write_json_unsynced(&path, &rec, &self.config).map_err(SinkError::Transient)?;
+            if let Ok(val) = serde_json::to_value(&rec) {
+                crate::facts::seat::cache_json_written(&path, val);
+            }
+            if let Some(global_dir) = &self.notes_root {
+                crate::door_index::note_said(global_dir, steer);
+            }
         }
         Ok(())
     }
@@ -603,6 +618,7 @@ impl FleetEffectSink {
         ensure_parent(&path).map_err(SinkError::Transient)?;
         replace_atomic(&path, &doc, self.config.replace_options())
             .map_err(|e| SinkError::Transient(io_err(e)))?;
+        crate::facts::seat::cache_json_written(&path, serde_json::json!({ "version": next_version, "state": value.clone() }));
         let mut calls = guard.entries.get(&key).map(|e| e.calls.clone()).unwrap_or_default();
         calls.push_back(receipt.call_id.clone());
         while calls.len() > self.config.dedup_ring_capacity.max(1) { calls.pop_front(); }
@@ -629,7 +645,7 @@ impl FleetEffectSink {
             root: opt_str(&effect.args, "root"),
             bg: effect.args.get("bg").and_then(Value::as_bool).unwrap_or(false),
             recorded_at: now_rfc3339(),
-            extra: BTreeMap::new(),
+            extra: effect.args.get("hub_only").map(|v| ("hub_only".to_owned(), v.clone())).into_iter().collect(),
         };
         write_json_unsynced(&path, &rec, &self.config).map_err(SinkError::Transient)
     }
@@ -740,9 +756,9 @@ impl FleetEffectSink {
             let harness = obj.get("harness").and_then(Value::as_str).map(str::to_string);
             let incoming = obj.get("settles").and_then(Value::as_array).cloned();
             if let (Some(harness), Some(incoming)) = (harness, incoming) {
-                let mut marks: Vec<Value> = match fleetd_infra::fs::read_regular(&path) {
-                    Ok(raw) => match json::decode::<Value>(&raw) {
-                        Ok(Value::Object(old))
+                let mut marks: Vec<Value> = match crate::facts::seat::read_json_cached(&path) {
+                    Ok(Some(doc)) => match &*doc {
+                        Value::Object(old)
                             if old.get("harness").and_then(Value::as_str) == Some(harness.as_str()) =>
                         {
                             old.get("settles")
@@ -752,7 +768,7 @@ impl FleetEffectSink {
                         }
                         _ => Vec::new(),
                     },
-                    Err(_) => Vec::new(),
+                    _ => Vec::new(),
                 };
                 marks.extend(incoming);
                 let keep = crate::chatdelivery::SETTLES_KEPT;
@@ -763,7 +779,9 @@ impl FleetEffectSink {
             }
         }
         let bytes = serde_json::to_vec(&entry).map_err(|e| SinkError::Transient(io_err(e)))?;
-        crate::settle::atomic_write_no_sync(&path, &bytes, self.config.file_mode).map_err(|e| SinkError::Transient(io_err(e)))
+        crate::settle::atomic_write_no_sync(&path, &bytes, self.config.file_mode).map_err(|e| SinkError::Transient(io_err(e)))?;
+        crate::facts::seat::cache_json_written(&path, entry);
+        Ok(())
     }
 
     /// `boundary._spend`'s work, settled with the answer it belongs to: the cursor moves of the pass that said its line.
@@ -845,7 +863,8 @@ impl FleetEffectSink {
         if rel_path.is_absolute() || rel_path.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
             return Err(SinkError::Conflict(format!("{op}: invalid fleetd.chat_dir {rel:?}")));
         }
-        Ok(at.global_dir.join(rel_path))
+        let (_, state_root) = fleetd_chat::store::resolve_store_paths(&at.global_dir, None);
+        Ok(state_root.join(rel_path))
     }
 
     fn apply_beacon_latch(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
@@ -867,27 +886,6 @@ impl FleetEffectSink {
             replace_atomic(at, text.as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| SinkError::Transient(format!("{e:?}")))?;
         }
         Ok(())
-    }
-
-    /// stop_clean's mood latch: the open mood ask's epoch the `stop.mood` fact held for, written to the latch it
-    /// named, so the re-stop of the same ask passes and only a fresh ask holds again. Confined as the beacon latch
-    /// is: a `.stopmood.` file whose canonical parent is the estate's wired chat dir.
-    fn apply_mood_latch(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
-        use std::path::Component;
-        let path = PathBuf::from(req_str(&effect.args, "path")?);
-        let marker = format!(".{}.", crate::facts::lane_stop::MOOD_LATCH);
-        let reject = || SinkError::Conflict(format!("mood_latch: {} is no mood latch", path.display()));
-        if path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
-            return Err(reject());
-        }
-        let name = path.file_name().and_then(|n| n.to_str()).filter(|n| !n.starts_with('.') && n.contains(&marker)).ok_or_else(reject)?;
-        let chat_dir = fs::canonicalize(self.wired_chat_dir("mood_latch")?).map_err(|_| reject())?;
-        let parent = path.parent().and_then(|p| fs::canonicalize(p).ok()).ok_or_else(reject)?;
-        if !chat_dir.is_dir() || parent != chat_dir {
-            return Err(reject());
-        }
-        replace_atomic(&chat_dir.join(name), req_str(&effect.args, "epoch")?.as_bytes(), ReplaceOptions { mode: 0o644 })
-            .map_err(|e| SinkError::Transient(format!("{e:?}")))
     }
 
     fn apply_inbox_latch(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
@@ -972,8 +970,11 @@ impl FleetEffectSink {
         let dir = crate::settle::session_dir(&at.global_dir, session);
         fs::create_dir_all(&dir).map_err(|e| SinkError::Transient(e.to_string()))?;
         let text = format!("{}\n", fleetd_infra::pyjson::dumps_indented(&doc, 2));
-        replace_atomic(&dir.join("refocus_goal.json"), text.as_bytes(), ReplaceOptions { mode: 0o644 })
-            .map_err(|e| SinkError::Transient(format!("{e:?}")))
+        let goal_path = dir.join("refocus_goal.json");
+        replace_atomic(&goal_path, text.as_bytes(), ReplaceOptions { mode: 0o644 })
+            .map_err(|e| SinkError::Transient(format!("{e:?}")))?;
+        crate::facts::seat::cache_json_written(&goal_path, cursor.clone());
+        Ok(())
     }
 
     fn apply_consume_nag(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
@@ -1141,21 +1142,9 @@ impl FleetEffectSink {
             "keeper_nag_mark" => self.apply_keeper_nag_mark(effect)?,
             "beacon_latch" => self.apply_beacon_latch(effect)?,
             "inbox_latch" => self.apply_inbox_latch(effect)?,
-            "mood_latch" => self.apply_mood_latch(effect)?,
             "sensorgate_log" => self.apply_sensorgate_log(effect)?,
             "keep_goal_cursor" => self.apply_keep_goal_cursor(effect)?,
             "consume_nag" => self.apply_consume_nag(effect)?,
-            // `end_of_turn.hints`' spend: consume the session's pending hint and count the showing
-            // (crate::settle::endturn).
-            "endturn_hint_spend" => {
-                let at = self.estate("endturn_hint_spend")?;
-                crate::settle::endturn::spend(
-                    &at.global_dir,
-                    req_str(&effect.args, "session")?,
-                    req_str(&effect.args, "id")?,
-                    req_str(&effect.args, "tool")?,
-                );
-            }
             "editcheck_spend" => {
                 let at = self.estate("editcheck_spend")?;
                 crate::editcheck::spend(

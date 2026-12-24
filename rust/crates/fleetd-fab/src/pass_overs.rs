@@ -22,6 +22,10 @@ const WAITED_ON_MAX: usize = 12;
 /// The rule key of a node's outside demand (`fab want`) refusing a job's cores.
 pub const FAB_WANT_RULE: &str = "fab_want";
 pub const BOOKING_CURABLE_RULES: &[&str] = &["booked_cores", "claims_capacity", "insufficient_cores", "cores", "node_booked", "memory_admission"];
+/// The rules that running jobs' ends lift, or a pause in new starts does: a waiting land gate refused on a node by one of
+/// them starts there once the node takes nothing new (JobEngine::calm_hold). A refusal by another project's reserve, a
+/// booking, the disk or a requirement is not one: keeping the node would seat no gate.
+pub const HOLD_CURABLE_RULES: &[&str] = &["memory_admission", "io_settle", "node_loaded", "claims_capacity", "insufficient_cores", "cores"];
 /// The setting families a refusal may name: a dotted word outside them (a host, a seat such as `build.bot`) is no rule.
 const SETTING_PREFIXES: &[&str] = &["placement", "dispatch", "node", "job", "grant", "land", "reserve", "storage", "read", "ci", "launch"];
 
@@ -102,6 +106,19 @@ impl Table {
         self.rows.values()
             .filter(|r| r.last_ms >= since_ms && r.host.as_deref() == Some(host) && rules.contains(&r.rule.as_str()))
             .map(|r| r.job.clone()).collect()
+    }
+
+    /// The rule that refused `job` on each host at its last pass (empty when no refusal of it is kept).
+    pub fn last_refusals(&self, job: &str) -> BTreeMap<String, String> {
+        // Rows are in update order, so the last pass's are the newest.
+        let (mut at, mut by) = (None, BTreeMap::new());
+        for r in self.rows.values().rev() {
+            if at.is_some_and(|t| r.last_ms < t) { break; }
+            if r.job != job { continue; }
+            at = Some(r.last_ms);
+            if let Some(h) = &r.host { by.entry(h.clone()).or_insert_with(|| r.rule.clone()); }
+        }
+        by
     }
 
     /// What `job` waited on (`WAITED_ON_KEY`), or None when no refusal of it is kept. One entry a rule and host.

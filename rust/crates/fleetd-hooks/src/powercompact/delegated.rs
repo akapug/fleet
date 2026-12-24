@@ -1,4 +1,5 @@
 
+// FLEET_TEST_QUIET = rendering beside 260 omitted tasks is held to 350 ms, under the 500 ms git budget
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::MetadataExt;
@@ -357,14 +358,15 @@ impl Projection {
 }
 
 /// Collect `DELEGATED RESULTS` entries for `seat` once so callers trimming to remaining inline
-/// space never re-scan chat rooms, ack sidecars, `follow.jsonl`, or Fab job ledgers.
+/// space never re-scan chat rooms, ack sidecars, `follow.jsonl`, or Fab job ledgers. `open_rows` are the carry's open task
+/// rows, whose routed ones `follow.jsonl` does not hold.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_for_seat(
     global_dir: &Path, chat_dir: &Path, fab_home: &Path, settings: &BTreeMap<String, Value>,
-    environ: &BTreeMap<String, String>, payload: &Map<String, Value>, seat: &str,
+    environ: &BTreeMap<String, String>, payload: &Map<String, Value>, seat: &str, open_rows: &[Value],
 ) -> Option<Projection> {
     let tails = Tails { cache: TAILS.get_or_init(Default::default), cap: tail_cache_cap(settings) };
-    collect_with(&tails, global_dir, chat_dir, fab_home, settings, environ, payload, seat)
+    collect_with(&tails, global_dir, chat_dir, fab_home, settings, environ, payload, seat, open_rows)
 }
 
 /// Project and render `DELEGATED RESULTS` for `seat` strictly read-only within `budget` UTF-8 bytes.
@@ -375,13 +377,13 @@ pub(crate) fn render_for_seat(
     environ: &BTreeMap<String, String>, payload: &Map<String, Value>, seat: &str, budget: usize,
 ) -> Option<String> {
     if budget == 0 { return None; }
-    collect_for_seat(global_dir, chat_dir, fab_home, settings, environ, payload, seat)?.render(budget)
+    collect_for_seat(global_dir, chat_dir, fab_home, settings, environ, payload, seat, &[])?.render(budget)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_with(
     tails: &Tails<'_>, global_dir: &Path, chat_dir: &Path, fab_home: &Path, settings: &BTreeMap<String, Value>,
-    environ: &BTreeMap<String, String>, payload: &Map<String, Value>, seat: &str,
+    environ: &BTreeMap<String, String>, payload: &Map<String, Value>, seat: &str, open_rows: &[Value],
 ) -> Option<Projection> {
     let seat = seat.trim();
     if seat.is_empty() { return None; }
@@ -389,6 +391,7 @@ fn collect_with(
     let mut entries = Vec::new();
     let ask_ids = collect_chat(tails, global_dir, chat_dir, seat, &seat_cf, &mut entries);
     collect_tasks(tails, global_dir, settings, seat, &seat_cf, &ask_ids, &mut entries);
+    collect_routed(open_rows, seat, &seat_cf, &ask_ids, &mut entries);
     collect_fab_jobs(tails, global_dir, fab_home, environ, seat, &seat_cf, &mut entries);
     if entries.is_empty() { return None; }
     entries.sort_by(|a, b| b.ts.total_cmp(&a.ts).then_with(|| a.kind.cmp(b.kind)).then_with(|| a.source_id.cmp(&b.source_id)).then_with(|| a.actor.cmp(&b.actor)));
@@ -403,7 +406,7 @@ fn render_with(
     environ: &BTreeMap<String, String>, payload: &Map<String, Value>, seat: &str, budget: usize,
 ) -> Option<String> {
     if budget == 0 { return None; }
-    collect_with(tails, global_dir, chat_dir, fab_home, settings, environ, payload, seat)?.render(budget)
+    collect_with(tails, global_dir, chat_dir, fab_home, settings, environ, payload, seat, &[])?.render(budget)
 }
 
 fn clean(s: &str) -> String {
@@ -690,9 +693,7 @@ fn collect_tasks(
         let owner = str_of("owner");
         let creator = creators.get(&id).map(String::as_str).unwrap_or("");
         let asker = ["asker", "asked_by", "created_by"].iter().map(|k| str_of(k)).find(|s| !s.is_empty()).unwrap_or(creator);
-        let refs_match = row.get("refs").and_then(Value::as_array).is_some_and(|arr| {
-            arr.iter().filter_map(Value::as_str).any(|r| { let r = r.trim(); matches_seat(r.strip_prefix("seat:").unwrap_or(r), seat_cf) || chat_ask_ids.contains(r) })
-        });
+        let refs_match = names_seat(&row, seat_cf, chat_ask_ids);
         let (is_owner, is_asker) = (matches_seat(owner, seat_cf), matches_seat(asker, seat_cf));
         if !is_owner && !is_asker && !refs_match { continue; }
         let (state, base_recheck) = (str_of("state"), format!("fab task show {id}"));
@@ -717,6 +718,28 @@ fn collect_tasks(
                 recheck: base_recheck, ts: row.get("at").or_else(|| row.get("created")).and_then(parse_until_value).unwrap_or(0.0), land_claim: None,
             });
         }
+    }
+}
+
+/// Whether a task row's refs name the seat, or one of the chat asks it sent.
+fn names_seat(row: &Row, seat_cf: &str, chat_ask_ids: &BTreeSet<String>) -> bool {
+    row.get("refs").and_then(Value::as_array).is_some_and(|arr| {
+        arr.iter().filter_map(Value::as_str).any(|r| { let r = r.trim(); matches_seat(r.strip_prefix("seat:").unwrap_or(r), seat_cf) || chat_ask_ids.contains(r) })
+    })
+}
+
+/// The routed rows of `open_rows` (no native `state`) another seat owes this one: it filed them, or their refs name it.
+fn collect_routed(open_rows: &[Value], seat: &str, seat_cf: &str, chat_ask_ids: &BTreeSet<String>, out: &mut Vec<Entry>) {
+    for row in open_rows.iter().filter_map(Value::as_object).filter(|r| !r.contains_key("state")) {
+        let str_of = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").trim();
+        let (id, owner) = (str_of("id"), str_of("owner"));
+        let asked = matches_seat(str_of("filed_by"), seat_cf) || names_seat(row, seat_cf, chat_ask_ids);
+        if id.is_empty() || owner.is_empty() || matches_seat(owner, seat_cf) || !asked { continue; }
+        out.push(Entry {
+            kind: "task", source_id: id.to_string(), asker: seat.to_string(), actor_role: "to", actor: owner.to_string(),
+            outcome: format!("owed ({}: {})", str_of("status"), quoted_snippet(str_of("title"), MAX_SNIPPET_CHARS)),
+            recheck: format!("fab task show {id}"), ts: row.get("last_updated").or_else(|| row.get("ts")).and_then(parse_until_value).unwrap_or(0.0), land_claim: None,
+        });
     }
 }
 

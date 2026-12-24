@@ -1,0 +1,1 @@
+-p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fab-gate-mint

@@ -284,7 +284,7 @@ impl Jobs {
             if held.saturating_add(limits.memory_bytes) > limits.memory_bytes {
                 return Err(NotStarted::MemoryHeld(running));
             }
-            let now = now_s();
+            let now = crate::record::now_epoch();
             let hex: String = crate::fold::uuid4().chars().filter(|c| *c != '-').take(8).collect();
             let mut doc = Map::new();
             doc.insert("id".into(), json!(format!("fold-{}-{hex}", stamp(now))));
@@ -302,12 +302,13 @@ impl Jobs {
         self.tidy();
         let (tx, rx) = mpsc::channel();
         let (jobs, mut done) = (self.clone(), doc.clone());
-        let spawned = std::thread::Builder::new().name(format!("foldjob-{}", text(&doc, "id"))).spawn(move || {
-            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        let duty_name = format!("foldjob-{}", text(&doc, "id"));
+        let spawned = std::thread::Builder::new().name(duty_name.clone()).spawn(move || {
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || fleetd_infra::dutyio::fold(&duty_name, work))).unwrap_or_else(|_| {
                 CliAnswer::refuse(1, "fleet seat fold: the job failed: its work panicked".to_owned())
             });
             done.insert("state".into(), json!("done"));
-            done.insert("ended_at".into(), json!(now_s()));
+            done.insert("ended_at".into(), json!(crate::record::now_epoch()));
             done.insert("result".into(), answer.to_value());
             let _ = jobs.write(&done);
             let _ = tx.send(answer);
@@ -342,7 +343,7 @@ impl Jobs {
 
     fn sweep_work_dirs(&self) {
         let Some(folds) = self.dir.parent() else { return };
-        let (keep, now) = (self.keep_s(), now_s());
+        let (keep, now) = (self.keep_s(), crate::record::now_epoch());
         let busy: std::collections::BTreeSet<PathBuf> = self
             .records()
             .iter()
@@ -398,9 +399,9 @@ impl Jobs {
         let (id, seat, kind) = (text(&doc, "id"), text(&doc, "seat"), text(&doc, "kind"));
         let state = text(&doc, "state");
         if state == "running" {
-            let started = doc.get("started_at").and_then(Value::as_f64).unwrap_or_else(now_s);
+            let started = doc.get("started_at").and_then(Value::as_f64).unwrap_or_else(crate::record::now_epoch);
             let mut lines = receipt_lines(&doc, "fleet seat fold");
-            lines.push(format!("  running for {} s", (now_s() - started).max(0.0) as i64));
+            lines.push(format!("  running for {} s", (crate::record::now_epoch() - started).max(0.0) as i64));
             return CliAnswer::out(0, lines);
         }
         let mut lines = vec![format!(
@@ -460,10 +461,6 @@ fn newest_mtime(path: &Path) -> Option<f64> {
         }
     }
     Some(newest)
-}
-
-fn now_s() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
 fn stamp(secs: f64) -> String {

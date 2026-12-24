@@ -147,6 +147,7 @@ pub fn foreign_of(one: &Value, domain_id: &str) -> Value {
     })
 }
 
+// writes: fleet's own
 pub fn write(
     store: &ChatStore,
     one: &Value,
@@ -333,6 +334,7 @@ impl<'a> Journal<'a> {
         })
     }
 
+    // writes: fleet's own
     fn under_lock(&self, change: impl FnOnce(&mut Vec<Delivery>) -> Result<(), ChatError>) -> Result<(), ChatError> {
         let _lock = self.store.named_lock(JOURNAL_LOCK)?;
         let mut rows = load(&self.path)?;

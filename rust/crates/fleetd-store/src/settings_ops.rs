@@ -1,18 +1,15 @@
 //! 4-layer settings overlay engine (`default -> culture -> host -> project`),
 //! culture replacements block on `fleet.culture` & `authority`-bearing keys;
-//! opted-in words may add to the shipped list. Includes `--until` expiry,
-//! `changes.jsonl` ledger before atomic rename, and dual-gate authority checks.
+//! opted-in words may add to the shipped list. Reads only, `--until` expiry
+//! included: the one writer is `settings::products_write`.
 
 use crate::settings::{catalog, products::read_culture_settings_in, val};
 use crate::settings_catalog::{CatalogError, KeySpec, SettingsCatalog, SettingType};
-use crate::store_model::{lock_file, publish, Fence, WriteError};
 use crate::time;
 use fleetd_infra::{crypto, settings_until};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,57 +36,17 @@ pub struct ResolvedSetting {
     pub source: Option<String>,
 }
 
-/// Caller authorization context for dual-gate writes.
-#[derive(Clone, Debug, Default)]
-pub struct WriteAuth {
-    pub actor: String,
-    pub capabilities: HashSet<String>,
-    pub owner_said: Option<String>,
-    pub because: String,
-}
-
-impl WriteAuth {
-    pub fn has(&self, cap: &str) -> bool {
-        self.capabilities.contains(cap)
-    }
-}
-
-/// Audit record appended to `<state_root>/.state/changes.jsonl` BEFORE atomic rename of `settings.json`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ChangeRecord {
-    pub ts: String,
-    pub actor: String,
-    pub layer: SettingLayer,
-    pub project: Option<String>,
-    pub key: String,
-    pub old_value: Value,
-    pub new_value: Value,
-    pub until: Option<String>,
-    pub owner_said: Option<String>,
-    pub because: String,
-    pub action: String,
-}
-
-/// Errors returned by settings operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsError {
     Catalog(CatalogError),
-    Unauthorized(String),
-    CultureBlocked(String),
-    InvalidUntil(String),
     Invalid(String),
-    Write(WriteError),
 }
 
 impl std::fmt::Display for SettingsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Catalog(e) => write!(f, "{e}"),
-            Self::Unauthorized(m) => write!(f, "unauthorized: {m}"),
-            Self::CultureBlocked(m) => write!(f, "culture layer blocked: {m}"),
-            Self::InvalidUntil(m) => write!(f, "invalid --until: {m}"),
             Self::Invalid(m) => write!(f, "invalid: {m}"),
-            Self::Write(e) => write!(f, "{e}"),
         }
     }
 }
@@ -99,12 +56,6 @@ impl std::error::Error for SettingsError {}
 impl From<CatalogError> for SettingsError {
     fn from(value: CatalogError) -> Self {
         Self::Catalog(value)
-    }
-}
-
-impl From<WriteError> for SettingsError {
-    fn from(value: WriteError) -> Self {
-        Self::Write(value)
     }
 }
 
@@ -137,10 +88,6 @@ fn resolve_map_key(map: &Map<String, Value>, key: &str, now: f64) -> Option<(Val
     }
     let raw = map.get(key)?;
     unwrap_timed_value(raw, now)
-}
-
-fn io_err(e: impl std::fmt::Display) -> WriteError {
-    WriteError::Io(e.to_string())
 }
 
 /// A legacy inline timed wrapper `{ "value": <V>, "until"|"until_epoch": <T> }`, as [`unwrap_timed_value`] reads one.
@@ -436,47 +383,6 @@ pub fn is_culture_blocked(spec: &KeySpec) -> bool {
     spec.name == "fleet.culture" || spec.authority.is_some()
 }
 
-pub const SET_CAPABILITY: &str = "settings.set";
-pub const REVERT_CAPABILITY: &str = "settings.revert";
-
-/// Enforce dual-gate authority for writing `spec` as `verb_cap`:
-///   - Always requires the verb's own capability (`settings.set` or `settings.revert`) and a `because`.
-///   - If `spec.authority` is present, ALSO requires the key's `authority.write` capability
-///     (if non-empty) AND `owner_said` proof when `spec.ownersaid` or `authority.act == "owner"`.
-pub fn check_write_authority(
-    spec: &KeySpec,
-    auth: &WriteAuth,
-    verb_cap: &str,
-) -> Result<(), SettingsError> {
-    if !auth.has(verb_cap) {
-        return Err(SettingsError::Unauthorized(format!(
-            "missing required gate `{verb_cap}` for key `{}`",
-            spec.name
-        )));
-    }
-    if auth.because.trim().is_empty() {
-        return Err(SettingsError::Invalid("settings writes need because".into()));
-    }
-    if let Some(ref authority) = spec.authority {
-        if !authority.write.is_empty() && !auth.has(&authority.write) {
-            return Err(SettingsError::Unauthorized(format!(
-                "dual-gate refusal: key `{}` requires capability `{}` in addition to `{verb_cap}`",
-                spec.name, authority.write
-            )));
-        }
-    }
-    let needs_owner = spec.ownersaid || spec.authority.as_ref().is_some_and(|a| a.act == "owner");
-    let has_owner = auth.owner_said.as_deref().is_some_and(|s| !s.trim().is_empty());
-    if needs_owner && !has_owner {
-        let prefix = if spec.authority.is_some() { "dual-gate refusal: " } else { "" };
-        return Err(SettingsError::Unauthorized(format!(
-            "{prefix}key `{}` requires non-empty `owner_said` proof",
-            spec.name
-        )));
-    }
-    Ok(())
-}
-
 /// The override maps one resolution reads; [`SettingsEngine::effective`] reads each file once for every key.
 struct Layers {
     culture: Option<(String, Map<String, Value>)>,
@@ -487,15 +393,15 @@ struct Layers {
 /// Stateful 4-layer settings engine bound to `(state_root, catalog)`.
 pub struct SettingsEngine {
     state_root: PathBuf,
-    catalog: SettingsCatalog,
+    catalog: Arc<SettingsCatalog>,
     release_root: Option<PathBuf>,
 }
 
 impl SettingsEngine {
-    pub fn new(state_root: impl Into<PathBuf>, catalog: SettingsCatalog) -> Self {
+    pub fn new(state_root: impl Into<PathBuf>, catalog: impl Into<Arc<SettingsCatalog>>) -> Self {
         Self {
             state_root: state_root.into(),
-            catalog,
+            catalog: catalog.into(),
             release_root: None,
         }
     }
@@ -576,10 +482,10 @@ impl SettingsEngine {
     ) -> Result<ResolvedSetting, SettingsError> {
         let project = Self::validate_project(project)?;
         let spec = self.resolve_spec(key)?;
-        Ok(self.resolve_in(spec, &self.layers(project), now, false))
+        Ok(self.resolve_in(spec, &self.layers(project), now))
     }
 
-    fn resolve_in(&self, spec: &KeySpec, layers: &Layers, now: f64, invalid_is_unread: bool) -> ResolvedSetting {
+    fn resolve_in(&self, spec: &KeySpec, layers: &Layers, now: f64) -> ResolvedSetting {
         let resolved = |value, layer, until, source| ResolvedSetting {
             key: spec.name.clone(),
             value,
@@ -592,27 +498,28 @@ impl SettingsEngine {
             let strs = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_string)).collect::<Option<Vec<_>>>();
             if spec.keyed {
                 if let (Some(b), Some(o)) = (strs(base), strs(&over)) {
-                    return Value::Array(catalog::keyed_merge_words(&b, &o).into_iter().map(Value::String).collect());
+                    let merged = if spec.name == fleetd_infra::role_traits::KEY {
+                        fleetd_infra::role_traits::merge_rows(&b, &o)
+                    } else {
+                        catalog::keyed_merge_words(&b, &o)
+                    };
+                    return Value::Array(merged.into_iter().map(Value::String).collect());
                 }
             }
             over
         };
 
-        // An override that does not validate is skipped, or (main's `invalid_is_unread`) read as unread: Null at its layer.
+        // An override that does not validate is skipped.
         let mut base = resolved(spec.default.clone(), SettingLayer::Default, None, None);
-        let mut culture_unread = None;
         if let Some((name, culture)) = &layers.culture {
             if !is_culture_blocked(spec) {
                 if let Some((value, until)) = Self::lookup_in_map(culture, spec, now) {
                     if valid(&value) {
                         base = resolved(value, SettingLayer::Culture, until, None);
-                    } else if invalid_is_unread {
-                        culture_unread = Some(until);
                     }
                 }
             }
             if base.layer == SettingLayer::Default
-                && culture_unread.is_none()
                 && spec.name != "fleet.culture"
                 && spec.culture_adds
                 && spec.kind == SettingType::Words
@@ -633,15 +540,9 @@ impl SettingsEngine {
                 if valid(&value) {
                     return resolved(value, layer, until, None);
                 }
-                if invalid_is_unread {
-                    return resolved(Value::Null, layer, until, None);
-                }
             }
         }
 
-        if let Some(until) = culture_unread {
-            return resolved(Value::Null, SettingLayer::Culture, until, None);
-        }
         base
     }
 
@@ -661,7 +562,7 @@ impl SettingsEngine {
                 .catalog
                 .resolve(k)
                 .ok_or_else(|| CatalogError::UnknownKey(k.to_string()))?;
-            let res = self.resolve_in(spec, &layers, now, false);
+            let res = self.resolve_in(spec, &layers, now);
             out.insert(res.key.clone(), res);
         }
         Ok(out)
@@ -669,24 +570,11 @@ impl SettingsEngine {
 
     /// Snapshot of all effective values across the catalog.
     pub fn effective(&self, project: Option<&str>, now: f64) -> BTreeMap<String, ResolvedSetting> {
-        self.effective_with_unread(project, now, &[])
-    }
-
-    /// The same single read of the layers, but selected keys answer null on a present invalid override rather
-    /// than falling through to a lower layer. A consumer can keep an advisory UNKNOWN without changing other settings.
-    pub fn effective_with_unread(
-        &self,
-        project: Option<&str>,
-        now: f64,
-        unread_keys: &[&str],
-    ) -> BTreeMap<String, ResolvedSetting> {
         let layers = self.layers(project);
         self.catalog
             .keys()
             .iter()
-            .map(|(name, spec)| {
-                (name.clone(), self.resolve_in(spec, &layers, now, unread_keys.contains(&name.as_str())))
-            })
+            .map(|(name, spec)| (name.clone(), self.resolve_in(spec, &layers, now)))
             .collect()
     }
 
@@ -696,263 +584,42 @@ impl SettingsEngine {
         let bytes = fleetd_infra::json::encode(&eff).unwrap_or_default();
         crypto::sha256_hex(&bytes)
     }
-
-    /// Explain a key's effective value, type, authority, and all 4 layer values.
-    pub fn explain(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        now: f64,
-    ) -> Result<Value, SettingsError> {
-        let project = Self::validate_project(project)?;
-        let spec = self.resolve_spec(key)?;
-        let layers = self.layers(project);
-        let eff = self.resolve_in(spec, &layers, now, false);
-        let culture_value = layers.culture.as_ref()
-            .filter(|_| !is_culture_blocked(spec))
-            .and_then(|(_, map)| map.get(&spec.name));
-
-        let mut explanation = json!({
-            "key": spec.name,
-            "type": spec.kind,
-            "doc": spec.doc,
-            "effective": eff.value,
-            "layer": eff.layer,
-            "until": eff.until,
-            "culture_blocked": is_culture_blocked(spec),
-            "authority": spec.authority,
-            "layers": {
-                "default": spec.default,
-                "culture": culture_value,
-                "host": layers.host.get(&spec.name),
-                "project": layers.project.get(&spec.name),
-            }
-        });
-        if let Some(source) = eff.source {
-            explanation["source"] = json!(source);
-        }
-        Ok(explanation)
-    }
-
-    fn commit_write(
-        &self,
-        spec: &KeySpec,
-        project: Option<&str>,
-        auth: &WriteAuth,
-        now: f64,
-        set_to: Option<(&Value, Option<f64>, Option<&str>)>,
-    ) -> Result<SettingLayer, SettingsError> {
-        let project = Self::validate_project(project)?;
-        let (layer, target_path) = match project {
-            Some(p) => (SettingLayer::Project, self.project_path(p)),
-            None => (SettingLayer::Host, self.host_path()),
-        };
-        let fence = Fence::of(&self.state_root);
-        let _lock = lock_file(&target_path.with_extension("json.lock"), fence)?;
-        let old_effective = self.get(&spec.name, project, now)?.value;
-        let mut map = read_json_object(&target_path);
-
-        // Remove any legacy `was` alias keys when writing or reverting the canonical key.
-        for alias in &spec.was {
-            map.remove(alias);
-            settings_until::record_map(&mut map, alias, &Value::Null, None, None);
-        }
-        let (action, new_value, until) = match set_to {
-            Some((val, until_epoch, until_iso)) => {
-                let prev = map.remove(&spec.name);
-                map.insert(spec.name.clone(), val.clone());
-                settings_until::record_map(&mut map, &spec.name, val, prev.as_ref(), until_epoch);
-                ("set", val.clone(), until_iso.map(str::to_string))
-            }
-            None => {
-                map.remove(&spec.name);
-                settings_until::record_map(&mut map, &spec.name, &Value::Null, None, None);
-                ("revert", Value::Null, None)
-            }
-        };
-
-        // Step 1: Append to `changes.jsonl` BEFORE atomic rename!
-        let rec = ChangeRecord {
-            ts: time::iso_utc(now).unwrap_or_default(),
-            actor: auth.actor.clone(),
-            layer,
-            project: project.map(str::to_string),
-            key: spec.name.clone(),
-            old_value: old_effective,
-            new_value,
-            until,
-            owner_said: auth.owner_said.clone(),
-            because: auth.because.clone(),
-            action: action.to_string(),
-        };
-        self.append_change_ledger(&rec)?;
-
-        // Step 2: Atomic temp-file + rename write of `settings.json`.
-        let serialized = serde_json::to_vec_pretty(&Value::Object(map)).map_err(io_err)?;
-        publish(&target_path, &serialized, fence)?;
-        Ok(layer)
-    }
-
-    /// Set a key on either `Host` or `Project` layer, enforcing: 1.
-    pub fn set(
-        &self,
-        key: &str,
-        value: Value,
-        project: Option<&str>,
-        until: Option<&str>,
-        auth: &WriteAuth,
-        now: f64,
-    ) -> Result<ResolvedSetting, SettingsError> {
-        let spec = self.catalog.validate(key, &value)?;
-        check_write_authority(spec, auth, SET_CAPABILITY)?;
-
-        let (until_epoch, until_iso) = match until.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => {
-                let exp = time::parse_until_epoch(raw, now)
-                    .ok_or_else(|| SettingsError::InvalidUntil(format!("cannot parse `{raw}`")))?;
-                if exp <= now {
-                    return Err(SettingsError::InvalidUntil("expiry must be in the future".into()));
-                }
-                let iso = time::iso_utc(exp)
-                    .ok_or_else(|| SettingsError::InvalidUntil("out-of-range expiry".into()))?;
-                (Some(exp), Some(iso))
-            }
-            None => (None, None),
-        };
-
-        let layer = self.commit_write(spec, project, auth, now, Some((&value, until_epoch, until_iso.as_deref())))?;
-        Ok(ResolvedSetting {
-            key: spec.name.clone(),
-            value,
-            layer,
-            until: until_iso,
-            source: None,
-        })
-    }
-
-    /// Revert (remove) a key from the `Host` or `Project` layer, recording to `changes.jsonl` before atomic rename.
-    pub fn revert(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        auth: &WriteAuth,
-        now: f64,
-    ) -> Result<ResolvedSetting, SettingsError> {
-        let spec = self.resolve_spec(key)?;
-        check_write_authority(spec, auth, REVERT_CAPABILITY)?;
-        self.commit_write(spec, project, auth, now, None)?;
-        self.get(&spec.name, project, now)
-    }
-
-    /// Toggle a boolean setting on `Host` or `Project` layer.
-    pub fn toggle(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        auth: &WriteAuth,
-        now: f64,
-    ) -> Result<ResolvedSetting, SettingsError> {
-        let cur = self.get(key, project, now)?;
-        let Some(b) = cur.value.as_bool() else {
-            return Err(SettingsError::Catalog(CatalogError::InvalidValue {
-                key: cur.key,
-                reason: "toggle requires a boolean setting".into(),
-            }));
-        };
-        self.set(&cur.key, Value::Bool(!b), project, None, auth, now)
-    }
-
-    fn append_change_ledger(&self, rec: &ChangeRecord) -> Result<(), WriteError> {
-        let state_dir = self.state_root.join(".state");
-        fs::create_dir_all(&state_dir).map_err(io_err)?;
-        let ledger_path = state_dir.join("changes.jsonl");
-        let mut line = fleetd_infra::json::encode(rec).map_err(io_err)?;
-        line.push(b'\n');
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        let mut f = fleetd_infra::fs::open_no_follow(&ledger_path, &mut opts, true).map_err(io_err)?;
-        if !f.metadata().map_err(io_err)?.is_file() {
-            return Err(WriteError::Io("changes ledger is not a regular file".into()));
-        }
-        f.write_all(&line).map_err(io_err)?;
-        f.sync_all().map_err(io_err)
-    }
 }
 
 #[cfg(test)]
 mod audit16_tests {
     use super::*;
-
-    fn test_engine(global: &Path) -> (SettingsEngine, WriteAuth) {
-        let mut cat = SettingsCatalog::new();
-        cat.load_json_str(
-            "test.json",
-            r#"{"keys":{"demo.n":{"type":"int","default":1,"doc":"demo"}}}"#,
-        )
-        .unwrap();
-        let mut caps = HashSet::new();
-        caps.insert(SET_CAPABILITY.to_string());
-        caps.insert(REVERT_CAPABILITY.to_string());
-        let auth = WriteAuth {
-            actor: "tester".into(),
-            capabilities: caps,
-            owner_said: None,
-            because: "audit16".into(),
-        };
-        (SettingsEngine::new(global, cat), auth)
-    }
+    use std::fs;
 
     #[test]
     fn audit16_settings_engine_rejects_project_path_traversal() {
         let outer = std::env::temp_dir().join(format!("g5settingsops-trav-{}", std::process::id()));
         let _ = fs::remove_dir_all(&outer);
-        let estate = outer.join("estate");
-        let global = estate.join("_global");
+        let global = outer.join("estate").join("_global");
         fs::create_dir_all(&global).unwrap();
         let escaped = outer.join("escaped");
         fs::create_dir_all(&escaped).unwrap();
         fs::write(escaped.join("settings.json"), r#"{"demo.n":99}"#).unwrap();
 
-        let (engine, auth) = test_engine(&global);
-        let got = engine.get("demo.n", Some("../escaped"), 1000.0);
-        let set_res = engine.set("demo.n", json!(42), Some("../escaped"), None, &auth, 1000.0);
-        let escaped_raw = fs::read_to_string(escaped.join("settings.json")).unwrap();
+        let mut cat = SettingsCatalog::new();
+        cat.load_json_str("test.json", r#"{"keys":{"demo.n":{"type":"int","default":1,"doc":"demo"}}}"#).unwrap();
+        let got = SettingsEngine::new(&global, cat).get("demo.n", Some("../escaped"), 1000.0);
         let _ = fs::remove_dir_all(&outer);
 
         assert!(got.is_err(), "SettingsEngine::get must reject traversal project, got {got:?}");
-        assert!(set_res.is_err(), "SettingsEngine::set must reject traversal project, got {set_res:?}");
-        assert_eq!(escaped_raw, r#"{"demo.n":99}"#, "traversal set must never overwrite outside settings.json");
-    }
-
-    #[test]
-    fn audit16_append_change_ledger_refuses_symlink() {
-        let dir = std::env::temp_dir().join(format!("g5settingsops-sym-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let global = dir.join("_global");
-        fs::create_dir_all(global.join(".state")).unwrap();
-        let victim = dir.join("victim.txt");
-        fs::write(&victim, "keep\n").unwrap();
-        std::os::unix::fs::symlink(&victim, global.join(".state/changes.jsonl")).unwrap();
-
-        let (engine, auth) = test_engine(&global);
-        let res = engine.set("demo.n", json!(7), None, None, &auth, 1000.0);
-        let victim_after = fs::read_to_string(&victim).unwrap();
-        let _ = fs::remove_dir_all(&dir);
-
-        assert!(res.is_err(), "append_change_ledger must refuse symlink at changes.jsonl");
-        assert_eq!(victim_after, "keep\n", "append_change_ledger must never append through symlink");
     }
 }
 
 #[cfg(all(test, unix))]
 mod fail_open_wave7_tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn fail_open_wave7_settings_ops_refuses_symlinks() {
         let dir = std::env::temp_dir().join(format!("fleetd-store-ops-w7-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join(".state")).unwrap();
+        fs::create_dir_all(&dir).unwrap();
         let out_s = dir.join("out_settings.json");
         fs::write(&out_s, r#"{"foo":"bar"}"#).unwrap();
         let sym_s = dir.join("settings.json");
@@ -961,29 +628,10 @@ mod fail_open_wave7_tests {
         let raw = raw_setting_value(&dir, "foo");
         let map = read_json_object(&sym_s);
 
-        let out_c = dir.join("out_changes.jsonl");
-        fs::write(&out_c, "").unwrap();
-        std::os::unix::fs::symlink(&out_c, dir.join(".state/changes.jsonl")).unwrap();
-        let eng = SettingsEngine::new(&dir, SettingsCatalog::new());
-        let rec = ChangeRecord {
-            ts: "2026-12-08T00:00:00Z".into(),
-            actor: "test".into(),
-            layer: SettingLayer::Host,
-            project: None,
-            key: "foo".into(),
-            old_value: Value::Null,
-            new_value: Value::Bool(true),
-            until: None,
-            owner_said: None,
-            because: "test".into(),
-            action: "set".into(),
-        };
-        let app = eng.append_change_ledger(&rec);
 
         let _ = fs::remove_dir_all(&dir);
         assert!(raw.is_none(), "raw_setting_value must refuse symlink: {raw:?}");
         assert!(map.is_empty(), "read_json_object must refuse symlink: {map:?}");
-        assert!(app.is_err(), "append_change_ledger must refuse symlink: {app:?}");
     }
 
     #[test]

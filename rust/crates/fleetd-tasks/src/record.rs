@@ -6,6 +6,8 @@ use crate::settings::Settings;
 use fleetd_infra::crypto::Sha256Running;
 use fleetd_infra::fs::open_no_follow;
 use fleetd_infra::peer::effective_uid as euid;
+use fleetd_infra::taskid::own_id;
+pub use fleetd_infra::taskid::{normalize_id, num_id, row_id};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
@@ -22,7 +24,26 @@ pub fn s<'a>(row: &'a Row, key: &str) -> &'a str { row.get(key).and_then(Value::
 /// A number member of a row.
 pub fn f(row: &Row, key: &str) -> Option<f64> { row.get(key).and_then(Value::as_f64) }
 
-pub fn closed(row: &Row) -> bool { CLOSED.contains(&s(row, "state")) }
+/// Whether a row is closed, in either record's word: a native row's `state`, or a routed row's `status`, which has no state.
+pub fn closed(row: &Row) -> bool {
+    match s(row, "state") {
+        "" => !matches!(s(row, "status"), "" | "open" | "in_progress"),
+        state => CLOSED.contains(&state),
+    }
+}
+
+/// The stamp that counts toward an answer: the row's own last event, but a machine's proof is no one's act, so under
+/// it the act it replaced stands (none on a proof written before the act was kept). A stand-down is read apart.
+pub(crate) fn answer_stamp(row: &Row) -> Option<&Row> {
+    match s(row, "ev") {
+        "standdown" => None,
+        "observed" => match row.get("observed").and_then(Value::as_object) {
+            Some(o) if s(o, "rank") == "measured" => o.get("prior_act").and_then(Value::as_object),
+            _ => Some(row),
+        },
+        _ => Some(row),
+    }
+}
 
 /// What a write expects of the record it replaces: none (a new id), or exactly this row.
 pub enum Expect<'a> { Absent, Row(&'a Row) }
@@ -322,18 +343,6 @@ impl Record {
         self.read_slots(id, &matched)
     }
 
-    /// Heap bytes owned by the in-memory history index (fixed 24-byte slots + map overhead).
-    #[cfg(test)]
-    fn history_heap_bytes(&self) -> usize {
-        self.fold.history.capacity() * (std::mem::size_of::<(String, VecDeque<HistorySlot>)>() + 1)
-            + self
-                .fold
-                .history
-                .iter()
-                .map(|(k, v)| k.capacity() + v.capacity() * std::mem::size_of::<HistorySlot>())
-                .sum::<usize>()
-    }
-
     pub fn items(&self, include_closed: bool) -> Vec<&Row> { self.items_where(|r| include_closed || !closed(r)) }
 
     /// The records `keep` passes, in `items`' order: the filter runs before the sort, so a reader that wants a few rows
@@ -459,11 +468,23 @@ fn ledger_status(state: &str) -> Option<&'static str> {
 
 /// The task-row status a record state reads as, open and in-progress as they are and every other state closed.
 pub fn status(row: &Row) -> &'static str {
-    match ledger_status(s(row, "state")) { Some(open @ ("open" | "in_progress")) => open, _ => "closed" }
+    match ledger_status(s(row, "state")).unwrap_or(s(row, "status")) { "open" => "open", "in_progress" => "in_progress", _ => "closed" }
 }
 
 pub fn status_word(row: &Row) -> Option<&str> {
     row.get("status").and_then(Value::as_str).or_else(|| ledger_status(s(row, "state")))
+}
+
+/// A row's state in the native record's words: its `state`, or a routed row's `status` as the state it means.
+pub fn state_word(row: &Row) -> Option<&str> {
+    match (s(row, "state"), s(row, "status")) {
+        ("", "open") => Some("open"),
+        ("", "in_progress") => Some("active"),
+        ("", "closed") => Some("done"),
+        ("", "archived") => Some("abandoned"),
+        ("", _) => None,
+        (state, _) => Some(state),
+    }
 }
 
 /// The status word a row is judged STARTABLE by (may a seat begin it now?), which is not the word it is counted
@@ -518,36 +539,6 @@ fn sort_key(id: &str) -> (u8, String, u64, String) {
         Some((prefix, n)) => (2, prefix.to_owned(), n, String::new()),
         None => (1, String::new(), 0, id.to_owned()),
     }
-}
-
-pub fn num_id(token: &str) -> Option<u64> {
-    let lower = token.trim().to_ascii_lowercase();
-    let rest = lower.strip_prefix("task/").or_else(|| lower.strip_prefix("task-")).unwrap_or(&lower);
-    let digits = rest.strip_prefix('#').unwrap_or(rest);
-    (!digits.is_empty() && digits.len() <= 6 && digits.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| digits.parse().ok()).flatten()
-}
-
-fn own_id(id: &str) -> Option<(&str, u64)> {
-    let t = id.trim();
-    let at = t.rfind(['/', '#'])?;
-    let (prefix, n) = (&t[..at], &t[at + 1..]);
-    let prefix_ok = prefix.len() <= 64
-        && prefix.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-    let n_ok = !n.is_empty() && n.len() <= 9 && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit());
-    (prefix_ok && n_ok && !prefix.eq_ignore_ascii_case("task")).then(|| (prefix, n.parse().unwrap_or(0)))
-}
-
-pub fn normalize_id(token: &str) -> Option<String> {
-    if let Some(n) = num_id(token) { return Some(format!("task/{n}")); }
-    let lower = token.trim().to_ascii_lowercase();
-    let slug = lower.strip_prefix("task/").or_else(|| lower.strip_prefix("task-"))?;
-    let ok = (2..=64).contains(&slug.len())
-        && slug.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-        && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !slug.bytes().all(|b| b.is_ascii_digit());
-    ok.then(|| format!("task/{slug}"))
 }
 
 fn claim_epoch(row: &Row, prior: Option<&Row>) -> Option<f64> {
@@ -649,52 +640,6 @@ mod tests {
         assert_eq!(work_status(&row(serde_json::json!({"status": "in_progress"}))), Some("in_progress"));
         assert_eq!(work_status(&row(serde_json::json!({"status": "open"}))), Some("open"));
         assert_eq!(work_status(&row(serde_json::json!({}))), None);
-    }
-
-    #[test]
-    fn record_history_does_not_keep_note_bodies_resident_in_ram() {
-        let dir = std::env::temp_dir().join(format!(
-            "fleetd-record-history-heap-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("follow.jsonl");
-        let note = "x".repeat(2048);
-        let mut lines = String::new();
-        for i in 0..500usize {
-            let ev = if i == 0 { "add" } else { "comment" };
-            let row = serde_json::json!({
-                "id": "task/1",
-                "kind": "task",
-                "state": "open",
-                "at": 1_700_000_000.0 + i as f64,
-                "created": 1_700_000_000.0,
-                "ev": ev,
-                "by": "tester",
-                "note": note,
-            });
-            lines.push_str(&serde_json::to_string(&row).unwrap());
-            lines.push('\n');
-        }
-        std::fs::write(&path, lines).unwrap();
-
-        let settings = Settings::load(&dir).unwrap();
-        let rec = Record::open(&dir, settings).unwrap();
-        let hist_bytes = rec.history_heap_bytes();
-        let hist = rec.history("task/1").unwrap();
-        assert_eq!(hist.len(), 500);
-        assert_eq!(s(&hist[0], "ev"), "add");
-        assert_eq!(s(&hist[499], "note").len(), 2048);
-        assert_eq!(hist[0].get("was"), Some(&Value::Null));
-        let window = rec.history_between("task/1", 1_700_000_010.0, 1_700_000_015.0).unwrap();
-        assert_eq!(window.len(), 6);
-        assert!(rec.history_between("task/1", 1_800_000_000.0, 1_800_000_100.0).unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            hist_bytes < 64_000,
-            "Record::fold.history must not hold 1 MiB of history note payloads in RAM; got {hist_bytes} bytes"
-        );
     }
 
     /// A history slot is an offset into the ledger the fold read. When the file under it changes (rewritten in place, or

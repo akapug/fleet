@@ -391,13 +391,6 @@ pub(crate) fn harness_session_with_own_pid(
     found(doc.get("sessionId"), SessionVia::Harness, own.pid, path)
 }
 
-pub fn prior_session_action(lookup: &SessionLookup) -> Option<&str> {
-    match lookup {
-        SessionLookup::Found(info) => Some(info.session_id.as_str()),
-        SessionLookup::Absent | SessionLookup::Empty | SessionLookup::Unreadable(_) => None,
-    }
-}
-
 pub fn codex_session(pid: u32, config: &SessionConfig) -> SessionLookup {
     #[cfg(target_os = "macos")]
     if config.proc_root == Path::new(DEFAULT_PROC_ROOT) {
@@ -1162,10 +1155,6 @@ mod tests {
         assert_eq!(look(1001), SessionLookup::Empty);
         assert!(matches!(unreadable, SessionLookup::Unreadable(_)));
         assert_ne!(absent, unreadable);
-        for outcome in [&absent, &look(1001), &unreadable] {
-            assert_eq!(prior_session_action(outcome), None);
-        }
-        assert_eq!(prior_session_action(&look(1003)), Some(sid));
 
         assert_eq!(look(1004), SessionLookup::Empty);
         for pid in [1005, 1006, 1007] {
@@ -1174,7 +1163,6 @@ mod tests {
                 matches!(outcome, SessionLookup::Unreadable(_)),
                 "pid {pid}: {outcome:?}"
             );
-            assert_eq!(prior_session_action(&outcome), None);
         }
     }
 

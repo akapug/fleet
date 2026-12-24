@@ -1,6 +1,6 @@
 
 use crate::backing::{settled_dir_stamp, settled_link_stamp, FileStamp};
-use crate::seat_card::{badge, non_empty_len, read_file_bounded, read_json_doc, str_opt, SettingsRead};
+use crate::seat_card::{badge, badge_standing, non_empty_len, read_file_bounded, read_json_doc, str_opt, SettingsRead};
 use fleetd_seats::seathooks::{HookRows, OPENCODE_PLUGIN};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -74,10 +74,7 @@ impl HubSnapshot {
                     .position(|e| e.path == hub && e.link_stamp == link_stamp && e.dir_stamp == dir_stamp)
                 {
                     let snap = held[pos].snap.clone();
-                    if pos + 1 < held.len() {
-                        let hit = held.remove(pos);
-                        held.push(hit);
-                    }
+                    fleetd_infra::filecache::touch(&mut held, pos);
                     return (snap, true);
                 }
             }
@@ -88,11 +85,7 @@ impl HubSnapshot {
         if let Some((link_stamp, dir_stamp)) = stamps {
             if settled_link_stamp(hub) == Some(link_stamp) && settled_dir_stamp(hub) == Some(dir_stamp) {
                 if let Ok(mut held) = hub_cache().lock() {
-                    held.retain(|e| e.path != hub);
-                    while held.len() >= HUB_CACHE_MAX_ENTRIES {
-                        held.remove(0);
-                    }
-                    held.push(CachedHub { path: hub.to_path_buf(), link_stamp, dir_stamp, snap: snap.clone() });
+                    fleetd_infra::filecache::hold_newest(&mut held, HUB_CACHE_MAX_ENTRIES, CachedHub { path: hub.to_path_buf(), link_stamp, dir_stamp, snap: snap.clone() }, |a, b| a.path == b.path);
                 }
             }
         }
@@ -115,6 +108,8 @@ pub struct Culture {
     pub hook_rows: Option<Arc<HookRows>>,
     /// What a start's guide render reads (fleetd_seats::guide), for the rules badge; None leaves the guide unjudged.
     pub guides: Option<fleetd_seats::guide::Reads>,
+    /// Every seat's name judged among them all (fleetd_seats::record::judge_names), worked out once a page, for the name badge.
+    pub names: Option<Arc<std::collections::BTreeMap<String, fleetd_seats::record::NameRow>>>,
 }
 
 /// What the badges read beyond the seat's own files: the walk's live facts (its census's waiters) and the
@@ -180,6 +175,10 @@ pub(crate) fn vendor_cred_home(rec: &Map<String, Value>, culture: &Culture, open
         Some("agy") => effective_home(rec, culture.user_home.as_deref()).map(|h| h.join(".gemini")),
         Some("grok") => effective_home(rec, culture.user_home.as_deref()).map(|h| h.join(".grok")),
         Some("opencode") => opencode.map(|h| h.data.clone()),
+        // Devin keeps its login as `credentials.toml` in its data folder.
+        Some("devin") => launch_dir(rec, "XDG_DATA_HOME")
+            .or_else(|| effective_home(rec, culture.user_home.as_deref()).map(|h| h.join(".local/share")))
+            .map(|data| data.join("devin")),
         _ => None,
     }
 }
@@ -286,8 +285,19 @@ pub(crate) fn read_skill_names(dir: &Path) -> io::Result<BTreeSet<String>> {
         .collect())
 }
 
-/// The beacon badge: live proven waiter -> green; unproven / absent / unmeasured -> yellow (never fail-open).
-pub(crate) fn eval_waiter(waiter: &WaiterState) -> Value {
+/// Whether this state word is a seat taking a turn right now: the SAME word `fleet seat availability` prints, which is
+/// the one classifier's answer (`fleetd_seats::state::Facts::classify`, state.rs `if is_word(&self.turn, TURN_MID)` ->
+/// [`fleetd_seats::state::WORKING`]), handed in from the walk that stated the row and printed beside this badge. A seat
+/// mid-turn takes its rows at its next step, so nothing has to wake it; between turns it does, and only there is one owed.
+pub(crate) fn in_a_turn(state: Option<&str>) -> bool {
+    state.is_some_and(|word| word.eq_ignore_ascii_case(fleetd_seats::state::WORKING))
+}
+
+/// The beacon badge: live proven waiter -> green; unproven / absent / unmeasured -> yellow (never fail-open). A seat only its
+/// pane wakes (fleetd_seats::recipe::hookless) owes no waiter: its rows are typed there, so having none is green. A seat
+/// taking a turn (the row's own state word, never a second reading of it) owes none either: its rows reach it at its next
+/// step. Between turns with no waiter it stays yellow, word for word, and an unread state never turns it green by guess.
+pub(crate) fn eval_waiter(waiter: &WaiterState, rec: &Map<String, Value>, state: Option<&str>) -> Value {
     match waiter {
         WaiterState::Live(ids) if !ids.is_empty() => {
             badge("green", format!("a waiter of this seat is running (pid {})", ids[0]))
@@ -295,10 +305,16 @@ pub(crate) fn eval_waiter(waiter: &WaiterState) -> Value {
         WaiterState::Unproven(pid, why) => {
             badge("yellow", format!("a waiter of this seat (pid {pid}) could not be proven to wake it: {why}"))
         }
+        WaiterState::Live(_) | WaiterState::None if fleetd_seats::recipe::hookless(str_opt(rec, "harness").unwrap_or(""), Some(rec)) => {
+            badge("green", "only its pane wakes it: its rows are typed there, and no waiter is owed")
+        }
+        WaiterState::Live(_) | WaiterState::None if in_a_turn(state) => {
+            badge("green", "in a turn: its rows reach it at its next step; a waiter is owed when the turn ends")
+        }
         WaiterState::Live(_) | WaiterState::None => {
             badge("yellow", "no waiter running: nothing wakes this seat, rows wait unread")
         }
-        WaiterState::Unmeasured => badge("yellow", "the waiter was not measured by this walk"),
+        WaiterState::Unmeasured => badge_standing("the waiter was not measured by this walk"),
     }
 }
 
@@ -382,13 +398,13 @@ fn inspect_hooks(map: &Map<String, Value>, allow_grouped: bool) -> (usize, Optio
     (0, None)
 }
 
-/// One hook file's badge. `hook_home` is the kind of file it is (`fleetd_seats::recipe::HOOK_HOMES`), and `rows` what fleet would
+/// One hook file's badge. `hook_home` is the kind of file it is (`fleetd_seats::recipe`), and `rows` what fleet would
 /// write into it now: the file is red when the writer would change it, and the badge says the first change.
 fn hook_badge_from_doc(map: &Map<String, Value>, (label, hook_home): (&str, &str), hookless: bool, rows: Option<&HookRows>) -> Value {
     let (n, cmd) = inspect_hooks(map, !matches!(hook_home, "claude-settings" | "devin-config"));
     if n == 0 {
         return if hookless {
-            badge("yellow", "hookless harness")
+            badge_standing("hookless harness")
         } else {
             badge("red", format!("no hooks configured in {label}"))
         };
@@ -396,7 +412,7 @@ fn hook_badge_from_doc(map: &Map<String, Value>, (label, hook_home): (&str, &str
     match rows.and_then(|rows| rows.differences(hook_home, map)) {
         Some(Ok(differences)) => return match &differences[..] {
             // Devin reads its hooks only as it starts, and the file does not say whether that was before its last write.
-            [] if hook_home == "devin-config" => badge("yellow", format!("{n} hook entry(s) in {label}, as fleet writes them now; new at its next start")),
+            [] if hook_home == "devin-config" => badge_standing(format!("{n} hook entry(s) in {label}, as fleet writes them now; new at its next start")),
             [] => badge("green", format!("{n} hook entry(s) in {label}, as fleet writes them now")),
             [only] => badge("red", format!("{label}: {only}")),
             [first, rest @ ..] => badge("red", format!("{label}: {first}; {} more", rest.len())),
@@ -458,7 +474,7 @@ pub(crate) fn eval_hooks(
     let family = fleetd_seats::recipe::program_row(rec);
     // A CLI whose catalog row has no hook home runs none: the vendor home's settings.json is Claude's, not its own.
     if let Some(cli) = family.filter(|f| f.hooks.is_none()).and_then(|f| f.cli) {
-        return badge("yellow", format!("hookless harness: {cli} has no fleet hooks"));
+        return badge_standing(format!("hookless harness: {cli} has no fleet hooks"));
     }
     let hookless = rec.get("hookless") == Some(&Value::Bool(true))
         || named_family.is_some_and(|f| f.hooks.is_none());
@@ -493,7 +509,7 @@ pub(crate) fn eval_hooks(
                     SettingsRead::Broken(why) => return unreadable_hook_badge("settings.json", why),
                     SettingsRead::Missing(_) | SettingsRead::NoHome => {
                         return if hookless {
-                            badge("yellow", "hookless harness")
+                            badge_standing("hookless harness")
                         } else {
                             badge("red", format!("{label} missing"))
                         };
@@ -506,13 +522,13 @@ pub(crate) fn eval_hooks(
     match settings {
         SettingsRead::Broken(why) => unreadable_hook_badge("settings.json", why),
         SettingsRead::Ready(_, map) => hook_badge_from_doc(map, CLAUDE, hookless, rows),
-        SettingsRead::Missing(_) if hookless => badge("yellow", "hookless harness"),
+        SettingsRead::Missing(_) if hookless => badge_standing("hookless harness"),
         SettingsRead::Missing(_) => badge("red", "settings.json missing in config_home"),
         SettingsRead::NoHome => {
             if rec.get("hooks") == Some(&Value::Bool(true)) || non_empty_len(rec.get("hooks")).is_some() {
                 badge("green", "hooks declared on seat record")
             } else if hookless {
-                badge("yellow", "hookless harness")
+                badge_standing("hookless harness")
             } else {
                 badge("yellow", "unproven: no config_home set")
             }
@@ -683,7 +699,10 @@ fn opencode_mcps(home: &OpenCodeHome, max_bytes: usize, culture: &Culture) -> Va
             Err(why) => return badge("red", format!("{label} unreadable: {why}")),
         }
     }
-    badge("yellow", unproven.unwrap_or_else(|| format!("no MCP servers configured{}", assistant_suffix(false, culture))))
+    match unproven {
+        Some(why) => badge("yellow", why),
+        None => badge_standing(format!("no MCP servers configured{}", assistant_suffix(false, culture))),
+    }
 }
 
 struct McpCtx<'a> {
@@ -719,7 +738,7 @@ pub(crate) fn eval_mcps(
             })?
         });
     if let Some(why) = family.and_then(|f| f.mcp).and_then(|m| m.none) {
-        return badge("yellow", format!("{why}{}", assistant_suffix(false, culture)));
+        return badge_standing(format!("{why}{}", assistant_suffix(false, culture)));
     }
     let ctx = McpCtx { rec, config_home, worktree, max_bytes, culture };
     match settings {
@@ -926,10 +945,16 @@ fn mcp_files(ctx: &McpCtx<'_>, dir: Option<&Path>, settings_missing: bool) -> Va
             Err(why) => return badge("red", format!("{label} unreadable: {why}")),
         }
     }
-    if settings_missing && !any_present {
+    let devin = vendor_cli_word(ctx.rec) == Some("devin");
+    if devin && ctx.culture.hook_rows.as_ref().is_some_and(|rows| !rows.gives_devin_mcps()) {
+        badge("green", "does not apply: this estate gives Devin seats no MCP server (seats.devin_mcp_servers names none)")
+    } else if settings_missing && !any_present {
         badge("red", format!("no settings.json or mcp.json in config_home{}", assistant_suffix(false, ctx.culture)))
-    } else {
+    } else if devin {
+        // fleet writes Devin's MCP file itself (seats.devin_mcp_servers), so an empty one is not a settled fact.
         badge("yellow", format!("no MCP servers configured{}", assistant_suffix(false, ctx.culture)))
+    } else {
+        badge_standing(format!("no MCP servers configured{}", assistant_suffix(false, ctx.culture)))
     }
 }
 

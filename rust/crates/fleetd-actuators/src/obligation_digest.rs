@@ -27,6 +27,12 @@ pub type Tell = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync
 /// tick's clock `now` (`Ok(true)` skips sending the DM).
 pub type ObligationFilter = Arc<dyn Fn(&Value, SystemTime) -> Result<bool, String> + Send + Sync>;
 
+#[derive(Clone)]
+pub struct QuietDelivery {
+    pub already_rung: ObligationFilter,
+    pub tell: Tell,
+}
+
 fn state_word(state: State) -> &'static str {
     match state {
         State::Open => "Open",
@@ -131,6 +137,14 @@ pub fn tick(
     tick_with_filter(reader, tell, told, now, batch, None)
 }
 
+fn non_seat_owner(owner: &str) -> bool {
+    owner.is_empty()
+        || owner.eq_ignore_ascii_case("unowned")
+        || owner.eq_ignore_ascii_case("seat-manager")
+        || owner.eq_ignore_ascii_case("placer")
+        || owner.eq_ignore_ascii_case("fleetd")
+}
+
 /// As [`tick`], with an optional `skip` predicate (`Ok(true)` suppresses sending the overdue DM without
 /// marking the obligation `told` or consuming batch budget).
 pub fn tick_with_filter(
@@ -140,6 +154,20 @@ pub fn tick_with_filter(
     now: SystemTime,
     batch: usize,
     skip: Option<&ObligationFilter>,
+) -> Result<usize, String> {
+    tick_with_options(reader, tell, told, now, batch, skip, None)
+}
+
+/// As [`tick_with_filter`], with an optional [`QuietDelivery`] seam to write the recovery row
+/// without a wake when the owner was already rung for the same obligation within the last hour.
+pub fn tick_with_options(
+    reader: &RecoveryReader,
+    tell: &Tell,
+    told: &mut HashSet<String>,
+    now: SystemTime,
+    batch: usize,
+    skip: Option<&ObligationFilter>,
+    quiet: Option<&QuietDelivery>,
 ) -> Result<usize, String> {
     let rows = reader()?;
     let now_secs = secs(now);
@@ -171,7 +199,7 @@ pub fn tick_with_filter(
             continue;
         }
         let owner = ob.get("owner").and_then(Value::as_str).unwrap_or("").trim();
-        if owner.is_empty() || owner == "unowned" {
+        if non_seat_owner(owner) {
             continue;
         }
         if let Some(skip_fn) = skip {
@@ -186,7 +214,11 @@ pub fn tick_with_filter(
         attempted += 1;
         let text = recovery_notice(ob);
         let key = notice_key(ob);
-        match tell(owner, &text, &key) {
+        let deliver = match quiet {
+            Some(q) if matches!((q.already_rung)(ob, now), Ok(true)) => &q.tell,
+            _ => tell,
+        };
+        match deliver(owner, &text, &key) {
             Ok(()) => sent += 1,
             Err(why) => {
                 told.remove(&sig);
@@ -232,6 +264,7 @@ struct RecoveryTick {
     setting: Setting,
     told: HashSet<String>,
     skip: Option<ObligationFilter>,
+    quiet: Option<QuietDelivery>,
 }
 
 impl Body for RecoveryTick {
@@ -241,7 +274,15 @@ impl Body for RecoveryTick {
             return Outcome::Unchanged;
         }
         let batch = recovery_batch(&self.setting);
-        match tick_with_filter(&self.reader, &self.tell, &mut self.told, ctx.now, batch, self.skip.as_ref()) {
+        match tick_with_options(
+            &self.reader,
+            &self.tell,
+            &mut self.told,
+            ctx.now,
+            batch,
+            self.skip.as_ref(),
+            self.quiet.as_ref(),
+        ) {
             Ok(0) => Outcome::Unchanged,
             Ok(_) => Outcome::Changed,
             Err(why) => Outcome::Failed(why),
@@ -276,6 +317,19 @@ pub fn mount_with_filter(
     setting: Setting,
     skip: Option<ObligationFilter>,
 ) -> Result<(), String> {
+    mount_with_options(bones, reader, tell, setting, skip, None)
+}
+
+/// As [`mount_with_filter`], with an optional [`QuietDelivery`] seam to write the recovery row
+/// without a wake when the owner was already rung for the same obligation within the last hour.
+pub fn mount_with_options(
+    bones: &Bones,
+    reader: RecoveryReader,
+    tell: Tell,
+    setting: Setting,
+    skip: Option<ObligationFilter>,
+    quiet: Option<QuietDelivery>,
+) -> Result<(), String> {
     let every = bones
         .settings()
         .raw(EVERY_S_KEY)
@@ -295,6 +349,7 @@ pub fn mount_with_filter(
                     setting,
                     told: HashSet::new(),
                     skip,
+                    quiet,
                 }),
             },
         )

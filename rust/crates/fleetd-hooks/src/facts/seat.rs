@@ -1,6 +1,7 @@
 //! Seat, session, compaction, directives, interrupts, beacon, clock, mood,
 //! owed-asks, chat-delivery and per-session state fact readers (said-done's are facts/saiddone.rs, mood-ask's facts/mood.rs).
 
+use fleetd_infra::filecache::FileStamp;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -18,6 +19,7 @@ use super::{read_json_opt, LiveFactContext, LiveReader};
 pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("seat.of", read_seat_of), ("seat.chat_name", read_seat_chat_name), ("seat.chat_session", read_seat_chat_session),
     ("seat.record", read_seat_record), ("seat.names", read_seat_names), ("seat.sessions", read_seat_sessions),
+    ("seat.holder", read_seat_holder), ("seat.fresh_start_drain", read_seat_fresh_start_drain),
     ("spawn.roles", read_spawn_roles), ("prompt.provenance", read_prompt_provenance),
     ("sessionstart.answer", read_sessionstart_answer), ("compaction.carry", read_compaction_carry),
     ("directives.scope_note", read_directives_scope_note), ("directives.prompt_lines", read_directives_prompt_lines),
@@ -30,11 +32,78 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("chatdelivery.entry", read_chatdelivery_entry), ("chatdelivery.heads", read_chatdelivery_heads),
     ("chatdelivery.rest", read_chatdelivery_rest), ("saecho.pending", read_saecho_pending),
     ("saiddone.turn", super::saiddone::read_turn), ("saiddone.state", super::saiddone::read_state),
+    ("saiddone.clock_due_at", super::saiddone::read_clock_sentence_due_at),
     ("state.session", read_state_session),
 ];
 
 fn req_seat<'a>(fact: &str, args: &'a Value) -> Result<&'a str, String> {
     args.as_str().filter(|s| !s.is_empty()).ok_or_else(|| format!("{fact} wants a seat string"))
+}
+
+fn read_seat_fresh_start_drain(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    use fleetd_seats::relaunchqueue::{self as rq, FreshStartDrain};
+    let seat = req_seat("seat.fresh_start_drain", args)?;
+    let bound_h = ctx
+        .settings
+        .get(rq::FRESH_START_DRAIN_H)
+        .and_then(Value::as_f64)
+        .filter(|h| h.is_finite() && *h >= 0.0)
+        .unwrap_or(rq::FRESH_START_DRAIN_DEFAULT_H);
+    let primary = ctx.front_state_root().join("seats");
+    let fallback = ctx.global_dir.join("fleetd-front/seats");
+    let found = rq::fresh_start_drain(&primary, seat, ctx.now_epoch, bound_h).or_else(|| {
+        (primary != fallback)
+            .then(|| rq::fresh_start_drain(&fallback, seat, ctx.now_epoch, bound_h))
+            .flatten()
+    });
+    Ok(match found {
+        None => Value::Null,
+        Some(FreshStartDrain::Draining { why, since, bound_h }) => {
+            json!({"state": "draining", "why": why, "since": since, "bound_h": bound_h})
+        }
+        Some(FreshStartDrain::Expired { why, since, bound_h }) => {
+            json!({"state": "expired", "why": why, "since": since, "bound_h": bound_h})
+        }
+    })
+}
+
+/// `seat.holder`: the seat whose live record names pane `handle` (`<front state root>/seats/<seat>.json`'s `handle`), else
+/// null. The pane-typing rule asks it beside an orchestration send so a send to a fleet seat's pane gets ONE note naming
+/// fleet chat dm, never a refusal; a pane no seat record names, and an unread seat record, answer null — no note.
+fn read_seat_holder(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let Some(handle) = args.as_str().map(str::trim).filter(|h| !h.is_empty()) else {
+        return Ok(Value::Null);
+    };
+    let dir = ctx.front_state_root().join("seats");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(Value::Null),
+    };
+    let mut found: Option<String> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let seat = match path.file_stem().and_then(|s| s.to_str()) {
+            Some(seat) => seat,
+            None => continue,
+        };
+        if !fleetd_infra::seat_name::valid_name(seat) {
+            continue;
+        }
+        // A record that will not read names no holder: it is no evidence of one.
+        let Ok(Some(record)) = read_json_cached(&path) else { continue };
+        if record.get("handle").and_then(Value::as_str) != Some(handle) {
+            continue;
+        }
+        // A seat a standing archive set aside holds no pane for this answer.
+        if let Ok((None, None)) = fleetd_seats::record::archive_live(&ctx.global_dir, seat) {
+            found = Some(seat.to_string());
+            break;
+        }
+    }
+    Ok(found.map_or(Value::Null, Value::String))
 }
 
 fn single_path_segment(s: &str) -> bool {
@@ -172,10 +241,9 @@ const SEAT_RECORD_CACHE_MAX: usize = 512;
 const SEAT_RECORD_CACHE_MAX_BYTES: usize = 16 << 20;
 const SEAT_RECORD_ENTRY_MAX_BYTES: usize = 256 << 10;
 const SEAT_RECORD_MAX_BYTES: u64 = 1 << 20;
-const SEAT_RECORD_RACY_NS: i64 = 2_000_000_000;
 
-type SeatStamp = (u64, u64, u64, i64, i64);
-type SeatRecordSlot = (u64, SeatStamp, usize, Arc<Value>);
+type SeatStamp = fleetd_infra::filecache::FileStamp;
+type SeatRecordSlot = (u64, SeatStamp, usize, Arc<Value>, bool);
 
 #[derive(Default)]
 struct SeatRecordCache {
@@ -199,17 +267,19 @@ impl SeatRecordCache {
     }
 
     fn remove_path(&mut self, path: &Path) {
-        if let Some((old_tick, _, old_bytes, _)) = self.entries.remove(path) {
+        if let Some((old_tick, _, old_bytes, _, _)) = self.entries.remove(path) {
             self.order.remove(&old_tick);
             self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_bounded(
         &mut self,
         path: PathBuf,
         stamp: SeatStamp,
         arc: Arc<Value>,
+        self_written: bool,
         max_entries: usize,
         max_total_bytes: usize,
         max_entry_bytes: usize,
@@ -223,14 +293,14 @@ impl SeatRecordCache {
             || self.total_bytes.saturating_add(cost) > max_total_bytes
         {
             let Some((_, oldest)) = self.order.pop_first() else { break };
-            if let Some((_, _, old_bytes, _)) = self.entries.remove(&oldest) {
+            if let Some((_, _, old_bytes, _, _)) = self.entries.remove(&oldest) {
                 self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
             }
         }
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         self.order.insert(tick, path.clone());
-        self.entries.insert(path, (tick, stamp, cost, arc));
+        self.entries.insert(path, (tick, stamp, cost, arc, self_written));
         self.total_bytes = self.total_bytes.saturating_add(cost);
         true
     }
@@ -280,43 +350,57 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     out
 }
 
-fn settled_seat_stamp(meta: &fs::Metadata) -> Option<SeatStamp> {
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let mtime_ns = meta.mtime().checked_mul(1_000_000_000)?.checked_add(meta.mtime_nsec())?;
-    let ctime_ns = meta.ctime().checked_mul(1_000_000_000)?.checked_add(meta.ctime_nsec())?;
-    let now = fleetd_infra::time::unix_now_ns()?;
-    (now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(SEAT_RECORD_RACY_NS))
-        .then_some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
-}
-
 pub(crate) fn read_json_cached(path: &Path) -> Result<Option<Arc<Value>>, ()> {
     read_seat_record_cached(path)
 }
 
+/// Populate `SEAT_RECORD_CACHE` after this process atomically replaces a JSON file, so rapid follow-up reads
+/// within the 2 s settle window hit cache while any external modification invalidates via `FileStamp`.
+pub(crate) fn cache_json_written(path: &Path, val: Value) {
+    let Some(stamp) = fleetd_infra::filecache::FileStamp::of_file(path) else {
+        if let Ok(mut guard) = seat_record_cache().lock() {
+            guard.remove_path(path);
+        }
+        return;
+    };
+    if let Ok(mut guard) = seat_record_cache().lock() {
+        if stamp.len as usize > SEAT_RECORD_ENTRY_MAX_BYTES {
+            guard.remove_path(path);
+        } else {
+            guard.insert_bounded(
+                path.to_path_buf(),
+                stamp,
+                Arc::new(val),
+                true,
+                SEAT_RECORD_CACHE_MAX,
+                SEAT_RECORD_CACHE_MAX_BYTES,
+                SEAT_RECORD_ENTRY_MAX_BYTES,
+            );
+        }
+    }
+}
+
 fn read_seat_record_cached(path: &Path) -> Result<Option<Arc<Value>>, ()> {
     let pre_stamp = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => settled_seat_stamp(&m),
+        Ok(m) if m.file_type().is_file() => SeatStamp::from_meta(&m),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         _ => return Err(()),
     };
-    if let Some(stamp) = pre_stamp {
-        if let Ok(mut guard) = seat_record_cache().lock() {
-            if let Some((old_tick, cached_stamp, _, cached_val)) = guard.entries.get_mut(path) {
-                if *cached_stamp == stamp {
-                    let prev = *old_tick;
-                    let hit = Arc::clone(cached_val);
-                    guard.tick = guard.tick.wrapping_add(1);
-                    let next = guard.tick;
-                    if let Some(entry) = guard.entries.get_mut(path) {
-                        entry.0 = next;
-                    }
-                    if let Some(p) = guard.order.remove(&prev) {
-                        guard.order.insert(next, p);
-                    }
-                    return Ok(Some(hit));
+    let settled = pre_stamp.settled();
+    if let Ok(mut guard) = seat_record_cache().lock() {
+        if let Some((old_tick, cached_stamp, _, cached_val, self_written)) = guard.entries.get_mut(path) {
+            if *cached_stamp == pre_stamp && (settled || *self_written) {
+                let prev = *old_tick;
+                let hit = Arc::clone(cached_val);
+                guard.tick = guard.tick.wrapping_add(1);
+                let next = guard.tick;
+                if let Some(entry) = guard.entries.get_mut(path) {
+                    entry.0 = next;
                 }
+                if let Some(p) = guard.order.remove(&prev) {
+                    guard.order.insert(next, p);
+                }
+                return Ok(Some(hit));
             }
         }
     }
@@ -327,23 +411,21 @@ fn read_seat_record_cached(path: &Path) -> Result<Option<Arc<Value>>, ()> {
     };
     let val: Value = fleetd_infra::json::decode(&bytes).map_err(|_| ())?;
     let arc = Arc::new(val);
-    if bytes.len() > SEAT_RECORD_ENTRY_MAX_BYTES {
+    let post_stamp = SeatStamp::from_meta(&meta);
+    if bytes.len() > SEAT_RECORD_ENTRY_MAX_BYTES || !meta.file_type().is_file() || !post_stamp.settled() {
         if let Ok(mut guard) = seat_record_cache().lock() {
             guard.remove_path(path);
         }
-    } else if let Some(stamp) = settled_seat_stamp(&meta) {
-        if let Ok(mut guard) = seat_record_cache().lock() {
-            guard.insert_bounded(
-                path.to_path_buf(),
-                stamp,
-                Arc::clone(&arc),
-                SEAT_RECORD_CACHE_MAX,
-                SEAT_RECORD_CACHE_MAX_BYTES,
-                SEAT_RECORD_ENTRY_MAX_BYTES,
-            );
-        }
     } else if let Ok(mut guard) = seat_record_cache().lock() {
-        guard.remove_path(path);
+        guard.insert_bounded(
+            path.to_path_buf(),
+            post_stamp,
+            Arc::clone(&arc),
+            false,
+            SEAT_RECORD_CACHE_MAX,
+            SEAT_RECORD_CACHE_MAX_BYTES,
+            SEAT_RECORD_ENTRY_MAX_BYTES,
+        );
     }
     Ok(Some(arc))
 }
@@ -380,7 +462,7 @@ fn read_seat_record(ctx: &LiveFactContext, args: &Value) -> Result<Value, String
 /// `seat.names`: every seat the register holds a record for (`<front state root>/seats/<seat>.json`, a valid seat name), sorted.
 fn read_seat_names(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     let mut out: Vec<String> = fs::read_dir(ctx.front_state_root().join("seats")).ok().into_iter().flatten().flatten()
-        .filter_map(|e| { let p = e.path(); (p.extension().and_then(|s| s.to_str()) == Some("json")).then(|| p.file_stem()?.to_str().map(str::to_string)).flatten() })
+        .filter_map(|e| fleetd_infra::seat_name::record_of(e.file_name().to_str()?).map(str::to_string))
         .filter(|s| fleetd_infra::seat_name::valid_name(s))
         .collect();
     out.sort();
@@ -411,7 +493,16 @@ fn read_seat_sessions(ctx: &LiveFactContext, _: &Value) -> Result<Value, String>
     Ok(Value::Array(out.into_iter().map(Value::String).collect()))
 }
 
+/// `spawn.roles`: the role names of the selected culture's catalog, the ones a seat home's `agents/<role>.md` is rendered
+/// from (fleetd-seats roles). A culture that carries no roles has none; a catalog that does not read is said, never empty.
 fn read_spawn_roles(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let name = live_setting(ctx, "fleet.culture").and_then(|v| v.as_str().map(str::to_owned)).filter(|n| !n.is_empty()).unwrap_or_else(|| "plain".into());
+    if let Some(dir) = fleetd_store::settings::products::resolve_culture_dir(&ctx.global_dir, &name, None) {
+        return Ok(match fleetd_seats::roles::load(&dir) {
+            Ok(catalog) => Value::Array(catalog.unwrap_or_default().roles.keys().cloned().map(Value::String).collect()),
+            Err(_) => json!({ "not_moved": "seat-identity.roles" }),
+        });
+    }
     if let Some(arr) = ctx.settings.get("culture.roles").or_else(|| ctx.settings.get("spawn.roles")).and_then(Value::as_array) {
         return Ok(Value::Array(arr.iter().filter_map(|v| v.as_str().map(|s| Value::String(s.to_string()))).collect()));
     }
@@ -419,22 +510,9 @@ fn read_spawn_roles(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
 }
 
 const LIVE_SETTINGS_CACHE_MAX: usize = 128;
-type LiveSettingsStamp = (u64, u64, u64, i64, i64, i64, i64);
-type LiveSettingsEntry = (PathBuf, LiveSettingsStamp, Arc<Value>);
+type LiveSettingsEntry = (PathBuf, FileStamp, Arc<Value>);
 
 static LIVE_SETTINGS_CACHE: OnceLock<Mutex<Vec<LiveSettingsEntry>>> = OnceLock::new();
-
-fn live_settings_stamp(meta: &fs::Metadata) -> LiveSettingsStamp {
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.size(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-    )
-}
 
 /// Stat-validated, symlink-refusing, 2s-settle-guarded cache of `<global_dir>/settings.json` shared
 /// by `live_setting`, `live_carry_settings`, `owed_by::setting`, and `powercompact::Knobs`.
@@ -449,7 +527,7 @@ pub(crate) fn live_settings_doc(global_dir: &Path) -> Option<Arc<Value>> {
             return None;
         }
     };
-    let stamp = live_settings_stamp(&meta);
+    let stamp = FileStamp::from_meta(&meta);
     let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
     let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
     let settled = fleetd_infra::time::unix_now_ns().is_some_and(|now| now - mtime_ns.max(ctime_ns) >= 2_000_000_000);
@@ -458,10 +536,7 @@ pub(crate) fn live_settings_doc(global_dir: &Path) -> Option<Arc<Value>> {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
             let doc = Arc::clone(&held[pos].2);
-            if pos + 1 < held.len() {
-                let hit = held.remove(pos);
-                held.push(hit);
-            }
+            fleetd_infra::filecache::touch(&mut held, pos);
             return Some(doc);
         }
     }
@@ -471,7 +546,7 @@ pub(crate) fn live_settings_doc(global_dir: &Path) -> Option<Arc<Value>> {
         && fs::symlink_metadata(&path)
             .ok()
             .filter(|m| m.file_type().is_file())
-            .is_some_and(|m| live_settings_stamp(&m) == stamp);
+            .is_some_and(|m| FileStamp::from_meta(&m) == stamp);
     let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
     held.retain(|(p, _, _)| p != &path);
     if post_ok {
@@ -494,16 +569,26 @@ pub(crate) fn live_setting(ctx: &LiveFactContext, key: &str) -> Option<Value> {
     ctx.settings.get(key).cloned()
 }
 
-fn live_carry_settings(ctx: &LiveFactContext) -> std::collections::BTreeMap<String, Value> {
-    let mut settings = (*ctx.settings).clone();
-    if let Some(doc) = live_settings_doc(&ctx.global_dir) {
-        if let Some(m) = doc.as_object() {
-            for k in [fleetd_store::grants::RECORDS_SETTING, fleetd_store::grants::MAX_CHARS_SETTING] {
-                if let Some(v) = m.get(k) { settings.insert(k.to_string(), v.clone()); }
-            }
+pub(crate) fn live_carry_settings(global_dir: &Path, loaded: &std::collections::BTreeMap<String, Value>) -> std::collections::BTreeMap<String, Value> {
+    use fleetd_store::grants::{MAX_CHARS_SETTING, RECORDS_SETTING, RULES_MAX_CHARS_SETTING, RULES_SETTING};
+    const LIVE: [&str; 4] = [RECORDS_SETTING, MAX_CHARS_SETTING, RULES_SETTING, RULES_MAX_CHARS_SETTING];
+    let held = ["quote_check.record_file", "chat.owner_names", "seats.native_family"];
+    let mut out: std::collections::BTreeMap<String, Value> =
+        LIVE.iter().chain(&held).filter_map(|k| Some((k.to_string(), loaded.get(*k)?.clone()))).collect();
+    let doc = live_settings_doc(global_dir);
+    match doc.as_ref().and_then(|d| d.as_object()) {
+        Some(doc) => for k in LIVE {
+            match doc.get(k) {
+                Some(v) => out.insert(k.to_string(), v.clone()),
+                None => out.remove(k),
+            };
+        },
+        None if fs::symlink_metadata(global_dir.join("settings.json")).is_ok() => {
+            out.insert(RECORDS_SETTING.to_string(), Value::Null);
         }
+        None => {}
     }
-    settings
+    out
 }
 
 const NAG_FILE: &str = "precompact-nag.txt";
@@ -578,19 +663,27 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     let session = ctx.session_id().unwrap_or("");
     let caller_seat = crate::powercompact::caller_seat(ctx.bound.as_ref(), session, || resolved_seat(ctx));
     let (chat_dir, fab_home) = (ctx.chat_dir(), ctx.fab_home());
-    let card = match &caller_seat {
+    let head = match &caller_seat {
         crate::powercompact::CallerSeat::Seat(seat) => {
-            fleetd_store::grants::card(&ctx.global_dir, &live_carry_settings(ctx), seat.as_deref())
+            crate::powercompact::standing_head(&ctx.global_dir, Some(ctx.front_state_root()), &ctx.settings, seat.as_deref())
         }
         crate::powercompact::CallerSeat::Mismatch { .. } => String::new(),
     };
     let open_rows: Vec<Value> = if inject_on && carried.is_some() {
         match &caller_seat {
-            crate::powercompact::CallerSeat::Seat(Some(_)) => ctx
+            crate::powercompact::CallerSeat::Seat(Some(seat)) => ctx
                 .tasks
                 .get()
                 .filter(|tasks| tasks.root() == ctx.global_dir)
-                .and_then(|tasks| tasks.open_rows().ok())
+                .and_then(|tasks| {
+                    tasks
+                        .open_rows_nonblocking(|row| {
+                            // Its own rows, and every routed row: DELEGATED RESULTS reads the ones it asked another for.
+                            fleetd_tasks::record::owner_of(row).eq_ignore_ascii_case(seat.trim()) || !row.contains_key("state")
+                        })
+                        .ok()
+                        .or_else(|| tasks.native_open_rows_nonblocking(fleetd_tasks::NativeOnly::RoutedNotFolded).ok().flatten())
+                })
                 .unwrap_or_default(),
             _ => Vec::new(),
         }
@@ -629,7 +722,14 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     };
     let knobs = crate::powercompact::Knobs::new(&ctx.global_dir, &ctx.settings);
     let inline_cap = knobs.inline_max_bytes(seat_inline);
-    let base_parts = [plain.as_str(), card.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+    // What the seat measured as its best (fleetd_seats::best): fold_carry lays its own, this is the plain arm's.
+    let best = match &caller_seat {
+        crate::powercompact::CallerSeat::Seat(Some(seat)) if inject_on && compact => {
+            crate::powercompact::best_ever(&ctx.global_dir, Some(ctx.front_state_root()), &ctx.settings, seat)
+        }
+        _ => String::new(),
+    };
+    let base_parts = [head.as_str(), plain.as_str(), best.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
     let rows_block = match &caller_seat {
         crate::powercompact::CallerSeat::Seat(Some(seat)) if !open_rows.is_empty() => {
             if inline_cap == 0 {
@@ -646,6 +746,8 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
         }
         _ => String::new(),
     };
+    let program = ctx.session_start().0.and_then(|caller| caller.program);
+    let page = (inject_on && compact).then(|| crate::sessionstart::page_one(program, &ctx.global_dir, &ctx.settings)).flatten();
     let fold = if inject_on {
         crate::powercompact::fold_carry(
             &ctx.global_dir,
@@ -653,7 +755,7 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
             &ctx.environ,
             &ctx.payload,
             &caller_seat,
-            &card,
+            &head,
             Some(&chat_dir),
             Some(&fab_home),
             ctx.lane.as_deref(),
@@ -661,6 +763,7 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
             beside,
             Some(ctx.now_epoch),
             &open_rows,
+            page.as_deref(),
         )?
     } else {
         None
@@ -673,7 +776,7 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
         }
         return Ok(json!({"text": fold.text, "digest": sha256_hex(fold.text.as_bytes())}));
     }
-    let folded = [plain.as_str(), rows_block.as_str(), card.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let folded = [head.as_str(), plain.as_str(), best.as_str(), rows_block.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
     let delegated = if inject_on && compact {
         let budget = knobs.delegated_results_bytes();
         match &caller_seat {
@@ -686,6 +789,7 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
                     &ctx.environ,
                     &ctx.payload,
                     s,
+                    &open_rows,
                 );
                 let full = proj.as_mut().and_then(|p| p.render(budget));
                 let left = match knobs.inline_max_bytes(Some(s)) {
@@ -704,7 +808,10 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     let taken = folded.len() + delegated.as_ref().map(|d| d.len() + 2).unwrap_or(0) + beside;
     let typed_room = if inline_cap == 0 { usize::MAX } else { inline_cap.saturating_sub(taken + 2) };
     let typed = typed_pane_block(ctx, typed_room);
-    let text = [Some(typed), Some(folded), delegated].into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+    // Page one rides when the seat's inline cap has the room; without it the start line beside this note names the file.
+    let page_room = typed_room.saturating_sub(typed.len() + 2);
+    let page = page.filter(|p| p.len() <= page_room);
+    let text = [Some(typed), Some(folded), delegated, page].into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
     let digest = if text.is_empty() { Value::Null } else { Value::String(sha256_hex(text.as_bytes())) };
     let mut out = Map::from_iter([("text".into(), Value::String(text)), ("digest".into(), digest)]);
     if let Some(stamp) = nag_consume { out.insert("nag_consume".into(), stamp); }
@@ -749,7 +856,7 @@ fn read_refocus_turn(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> 
     let resolved = super::refocus_goal::resolve_goal(ctx, sid, transcript, scan, cap);
     let owed = resolved_seat(ctx).and_then(|s| {
         let max = live_setting(ctx, "refocus.owed_line_chars").and_then(|v| v.as_i64()).unwrap_or(700).max(0) as usize;
-        super::owed_by::owed_by(&ctx.global_dir, &ctx.chat_dir(), &ctx.settings, &ctx.environ, &s, ctx.now_epoch).line(max)
+        super::owed_by::owed_by(&ctx.global_dir, &ctx.chat_dir(), &ctx.settings, &s, ctx.now_epoch).line(max)
     });
     let goal_line = resolved.goal.as_ref().map(|g| g.line.clone());
     let line = [goal_line, owed].into_iter().flatten().collect::<Vec<_>>().join("\n");
@@ -906,6 +1013,7 @@ pub fn beacon_wake_state_with(
     let Ok(waiter) = fleetd_seats::census::seat_waiter_with_hints(
         proc,
         proc_root,
+        Some(&ctx.global_dir),
         seat,
         &hint_pids,
         std::time::Duration::from_secs(2),
@@ -1010,13 +1118,25 @@ fn read_state_session(ctx: &LiveFactContext, args: &Value) -> Result<Value, Stri
     if !single_path_segment(rule) {
         return Err("state.session rule id must be a single path segment".to_owned());
     }
-    match read_seat_record_cached(&session_state_path(ctx, rule)) {
-        Ok(Some(arc)) => match arc.as_object() {
-            Some(m) => Ok(json!({ "version": m.get("version").and_then(Value::as_u64).unwrap_or(0), "now": ctx.now_epoch, "state": m.get("state").cloned().unwrap_or(Value::Null) })),
-            None => Ok(json!({ "version": 0, "now": ctx.now_epoch, "state": null })),
-        },
-        _ => Ok(json!({ "version": 0, "now": ctx.now_epoch, "state": null })),
-    }
+    let held = read_seat_record_cached(&session_state_path(ctx, rule)).ok().flatten();
+    let row = held.as_ref().and_then(|doc| doc.as_object());
+    Ok(json!({
+        "version": row.and_then(|m| m.get("version")).and_then(Value::as_u64).unwrap_or(0),
+        "now": ctx.now_epoch,
+        "state": row.and_then(|m| m.get("state")).cloned().unwrap_or(Value::Null),
+        "epoch": context_epoch(ctx),
+    }))
+}
+
+/// The session's last context boundary, `{source, vouch, at}`, as the boundary marked it beside the inject seen-state
+/// (crate::sessionstart `mark_epoch`): `at` is the marker's own time, so two boundaries never read alike. Null: none stands.
+fn context_epoch(ctx: &LiveFactContext) -> Value {
+    let Some(sid) = ctx.session_id() else { return Value::Null };
+    let home = ctx.environ.get("HOME").map(String::as_str);
+    let marker = crate::settle::inject_seen_dir(&ctx.global_dir, &ctx.settings, home).join(format!("{}.json.epoch", fleetd_infra::text::pk_slug(sid, 60)));
+    let at = std::fs::metadata(&marker).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    let (Some(at), Ok(Some(doc))) = (at, read_seat_record_cached(&marker)) else { return Value::Null };
+    json!({ "source": doc.get("source"), "vouch": doc.get("vouch"), "at": at.as_secs_f64() })
 }
 
 #[cfg(test)]
@@ -1285,6 +1405,8 @@ mod rest_record_tests {
 
 #[cfg(test)]
 mod keeper_step {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testsupport/thread_io.rs"));
+
     #[test]
     fn the_hook_derivation_folds_the_keeper_step_in() {
         let root = std::env::temp_dir().join(format!("fleetd-hooks-keeper-step-{}", std::process::id()));
@@ -1335,13 +1457,6 @@ mod keeper_step {
         let first = super::read_seat_record(&ctx, &serde_json::json!("bench-seat")).unwrap();
         assert_eq!(first["model"], "claude-opus-5-5");
 
-        let thread_io = || -> (u64, u64) {
-            let text = std::fs::read_to_string("/proc/thread-self/io").expect("/proc/thread-self/io");
-            let get = |k: &str| -> u64 {
-                text.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().parse().ok()).expect(k)
-            };
-            (get("rchar:"), get("syscr:"))
-        };
         let (r0, s0) = thread_io();
         for _ in 0..50 {
             let got = super::read_seat_record(&ctx, &serde_json::json!("bench-seat")).unwrap();
@@ -1421,20 +1536,14 @@ mod keeper_step {
                 "expected cache filled near 16 MiB bound, got {} bytes",
                 guard.total_bytes
             );
-            assert!(
-                guard.entries.len() < count,
-                "byte bound must evict before 512-entry cap: entries={} count={count}",
-                guard.entries.len()
-            );
+            // Siblings read their own records through this cache: only this test's files are counted.
+            let kept = paths.iter().filter(|p| guard.entries.contains_key(*p)).count();
+            assert!(kept < count, "byte bound must evict before 512-entry cap: kept={kept} count={count}");
             assert!(!guard.entries.contains_key(&paths[0]), "oldest entry must be evicted first");
             assert!(guard.entries.contains_key(&paths[count - 1]), "newest entry must remain cached");
         }
 
-        let readings = super::census();
-        let rec = readings
-            .iter()
-            .find(|r| r.owner == "hooks.seat.records")
-            .expect("hooks.seat.records census reading");
+        let rec = crate::census_row::of("hooks.seat.records", super::census);
         assert_eq!(rec.bound, Some(super::SEAT_RECORD_CACHE_MAX));
         assert_eq!(rec.bound_bytes, Some(super::SEAT_RECORD_CACHE_MAX_BYTES as u64));
         let reported = rec.bytes.expect("census bytes");
@@ -1444,6 +1553,32 @@ mod keeper_step {
             super::SEAT_RECORD_CACHE_MAX_BYTES
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rapid_set_state_writes_hit_seat_record_cache() {
+        let root = std::env::temp_dir().join(format!("seat-wt-rchar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sink = crate::effects::sinks::FleetEffectSink::new(&root, crate::effects::EffectsConfig::default());
+        let pad = "v".repeat(10 * 1024);
+        let state_path = root.join("session-state/lead-hand/s-rapid.json");
+        let start = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        for v in 0..25i64 {
+            let eff = crate::effects::ValidatedEffect {
+                op: "set_state".into(),
+                args: serde_json::json!({
+                    "rule": "lead-hand", "session": "s-rapid", "expect": v,
+                    "value": { "n": v, "pad": &pad }
+                }).as_object().unwrap().clone(),
+            };
+            let rcpt = crate::effects::Receipt { call_id: format!("c{v}"), index: 0 };
+            crate::effects::Sink::apply(&sink, &rcpt, &eff).unwrap();
+            let got = super::read_json_cached(&state_path).unwrap().expect("cached state");
+            assert_eq!(got["version"], v + 1);
+        }
+        let delta = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(start);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(delta < 16 * 1024, "25 rapid set_state + read_json_cached cycles read {delta} B (expected < 16 KiB)");
     }
 
     #[test]
@@ -1548,6 +1683,60 @@ mod keeper_step {
             !store.join("folds").join("s-fold.after-fold-0.json").exists(),
             "late fleetd score must not poison the next fold's after-fold-0 claim"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: lost-data: a small memory profile takes the owner's words out of a compaction
+    #[test]
+    fn the_smallest_memory_profile_keeps_every_owner_word() {
+        use serde_json::{json, Value};
+        let root = std::env::temp_dir().join(format!("fleetd-hooks-profile-words-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let words: Vec<String> = (0..12).map(|i| format!("owner word number {i:02}")).collect();
+        let carried = |label: &str, of: Value| -> String {
+            let global = root.join(label).join("_global");
+            let state_root = global.join("fleetd-front");
+            std::fs::create_dir_all(state_root.join(".state/powercompact")).unwrap();
+            let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64() as i64;
+            let at = |ago: i64| fleetd_infra::time::UtcTimestamp::from_unix_parts(now - ago, 0).unwrap().to_string();
+            let mut rows: Vec<String> = words.iter().enumerate().map(|(i, text)| {
+                json!({"type": "user", "turnOrigin": "human", "origin": {"kind": "human"}, "promptSource": "typed", "sessionId": "s-small",
+                       "promptId": format!("prompt-{i}"), "uuid": format!("uuid-{i}"), "timestamp": at(300 - i as i64), "isSidechain": false,
+                       "message": {"role": "user", "content": text}}).to_string()
+            }).collect();
+            rows.push(json!({"type": "assistant", "sessionId": "s-small", "uuid": "answer-0", "timestamp": at(60),
+                             "message": {"role": "assistant", "content": [{"type": "text", "text": "the seat's own newest step"}]}}).to_string());
+            let transcript = root.join(label).join("s-small.jsonl");
+            std::fs::write(&transcript, rows.join("\n") + "\n").unwrap();
+            let settings = std::collections::BTreeMap::from([
+                ("inject.enabled".into(), json!(true)),
+                ("compaction.profile_of".into(), of),
+                ("compaction.profiles".into(), json!(["least:compaction.powercompact_tail_tokens=0", "least:compaction.carry_max_pct=1", "least:compaction.carry_days=1",
+                    "least:compaction.powercompact_inline_max_bytes=4000", "least:compaction.rules_chars=0", "least:compaction.practices_chars=0"])),
+            ]);
+            let environ = std::collections::BTreeMap::from([
+                ("HOME".into(), global.to_string_lossy().into_owned()),
+                ("FLEET_CHAT_NAME".into(), "heron".into()),
+                ("FLEET_POWER_COMPACT".into(), "1".into()),
+            ]);
+            let mut payload = crate::Object::new();
+            for (k, v) in [("session_id", json!("s-small")), ("transcript_path", json!(transcript)), ("cwd", json!(global)), ("source", json!("compact"))] {
+                payload.insert(k.into(), v);
+            }
+            let (_, effect) = crate::powercompact::precompact(&global, &settings, &environ, &payload, Some("heron"), false);
+            crate::powercompact::settle_precompact(&global, &settings, effect.as_ref().expect("precompact effect"));
+            let fallback = std::sync::Arc::new(std::sync::OnceLock::new());
+            fallback.set(state_root.clone()).unwrap();
+            let scalars = crate::facts::Scalars::from_payload_with_seat(crate::Event::SessionStart, &payload, Some("heron"));
+            let ctx = crate::facts::LiveFactContext::new(global, state_root, scalars, payload, environ, settings, crate::facts::FactCaps::default(), None)
+                .with_fallback_root(fallback);
+            super::read_compaction_carry(&ctx, &Value::Null).expect("compaction.carry succeeds").to_string()
+        };
+        let (today, least) = (carried("today", json!([])), carried("least", json!(["heron=least"])));
+        assert!(today.contains("own newest step") && !least.contains("own newest step"), "the profile is read: {today}\n\n{least}");
+        for word in &words {
+            assert!(least.contains(word.as_str()), "{word} is gone: {least}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

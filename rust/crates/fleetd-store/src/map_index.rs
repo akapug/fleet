@@ -181,12 +181,7 @@ fn kind_of(source: &str) -> &'static str {
     }
 }
 
-fn now_epoch_f64() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
+use fleetd_infra::time::now_epoch as now_epoch_f64;
 
 fn home_dir() -> Option<String> {
     std::env::var("HOME").ok().filter(|s| !s.is_empty())
@@ -2741,7 +2736,7 @@ impl MapIndex {
             .name("map-refresh".to_string())
             .spawn(move || {
                 fleetd_infra::isolation::background();
-                me.refresh();
+                fleetd_infra::dutyio::fold("map-refresh", || me.refresh());
             })
             .map(drop)
     }
@@ -2881,11 +2876,15 @@ impl MapIndex {
             } else {
                 e.id.as_str()
             };
+            let drill = match owner.as_deref().filter(|p| crate::store_scope::valid_project(p)) {
+                Some(p) => format!("fleet store get {tid} --project {}", fleetd_infra::shell::quote(p)),
+                None => format!("fleet store get {tid}"),
+            };
             hits.push(self.hit(
                 "store",
                 tid.clone(),
                 gist_src,
-                format!("fleet store get {tid}"),
+                drill,
                 score,
                 None,
                 owner,
@@ -3982,7 +3981,7 @@ impl MapIndex {
             let _ = thread::Builder::new()
                 .name("map-cv".to_string())
                 .spawn(move || {
-                    let res = me.run_source("cv", &terms_c, proj_c.as_deref(), until, reg_c.as_deref());
+                    let res = fleetd_infra::dutyio::fold("map-cv", || me.run_source("cv", &terms_c, proj_c.as_deref(), until, reg_c.as_deref()));
                     *relock(&slot_c) = Some(res);
                     cv_c.notify_all();
                 });
@@ -4222,12 +4221,13 @@ impl MapIndex {
                 }
             }
             let mut rows = Vec::new();
+            let pflag = crate::store_cmd_argv::project_flag(project);
             for (k, c) in by {
                 let name = k.strip_prefix("store:").unwrap_or(&k).to_string();
                 let drill = if k.matches(':').count() == 1 {
-                    format!("fleet store list --type {name}")
+                    format!("fleet store list --type {name}{pflag}")
                 } else {
-                    "fleet store list --all".to_string()
+                    format!("fleet store list --all{pflag}")
                 };
                 rows.push(RegionEntry {
                     kind: "store-domain".into(),

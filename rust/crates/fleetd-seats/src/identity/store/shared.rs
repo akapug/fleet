@@ -12,11 +12,25 @@ use super::open::{open_with_prewarm, prewarm as open_prewarm, Opened, Prewarm};
 use super::sqlite::Sqlite;
 use super::StoreError;
 
+/// How long an op waits for a handover under way before it is refused `STORAGE_BUSY`, counted from the op's own start,
+/// unless the front says otherwise ([`Shared::set_handing_wait`]): a store another process keeps busy
+/// can hold a handover, and the old front's take-back, open for as long as it likes, and each waiter keeps a call's thread.
+const HANDING_WAIT: Duration = Duration::from_secs(30);
+
 struct Gate {
     active: usize,
     closed: bool,
+    /// The store is let go for a next front that has not taken the socket yet: a call that comes meanwhile waits for how
+    /// that ends ([`Shared::take_back`], [`Shared::handed_over`]) instead of a refusal.
+    handing: bool,
+    /// Whether `self.store` has actually been closed (releasing `writer.lock`): `take_back` must only reopen when true.
+    released: bool,
+    /// How long an op waits while `handing`.
+    wait: Duration,
     #[cfg(test)]
     retire_waiters: usize,
+    #[cfg(test)]
+    admit_waiters: usize,
 }
 
 struct ActiveLease<'a>(&'a Shared);
@@ -113,19 +127,6 @@ pub fn project_repos_ro(root: &Path) -> Result<Option<ProjectRepos>, StoreError>
     super::sqlite::project_repos_ro(root, &Limits::default())
 }
 
-/// One live key's row: whose it is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveKey {
-    pub principal_id: Option<String>,
-    pub session_id: Option<String>,
-    pub incarnation_id: Option<String>,
-    pub label: Option<String>,
-}
-
-pub fn live_key_ro(root: &Path, public_key_hex: &str) -> Result<Option<LiveKey>, StoreError> {
-    super::sqlite::live_key_ro(root, &Limits::default(), public_key_hex)
-}
-
 /// Pre-warm the identity store at `root` via a read-only `validate_schema` before handover's `wait_gate` (never
 /// taking `writer.lock`), keeping the idle read-only handle open so the replaced front's close does no checkpoint.
 pub fn prewarm(root: &Path) -> Result<Option<Prewarm>, StoreError> {
@@ -153,8 +154,13 @@ pub fn at_with_prewarm(root: &Path, prewarm: &mut Option<Prewarm>) -> Result<Arc
             Mutex::new(Gate {
                 active: 0,
                 closed: false,
+                handing: false,
+                released: false,
+                wait: HANDING_WAIT,
                 #[cfg(test)]
                 retire_waiters: 0,
+                #[cfg(test)]
+                admit_waiters: 0,
             }),
             Condvar::new(),
         ),
@@ -183,13 +189,37 @@ impl Shared {
         }
     }
 
-    fn enter(&self) -> Result<ActiveLease<'_>, StoreError> {
-        let mut g = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
+    /// Count one more op in, waiting out a handover under way for at most `Gate.wait`.
+    fn admit(&self) -> Result<(), StoreError> {
+        let (lock, cv) = &self.gate;
+        #[cfg(test)]
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(not(test))]
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        {
+            if g.closed && g.handing {
+                g.admit_waiters += 1;
+            }
+        }
+        let wait = g.wait;
+        let (mut g, _) = cv.wait_timeout_while(g, wait, |g| g.closed && g.handing).unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        {
+            g.admit_waiters = g.admit_waiters.saturating_sub(1);
+        }
+        if g.closed && g.handing {
+            return Err(StoreError::new(code::STORAGE_BUSY, "the store is let go for a next front that has not taken over yet"));
+        }
         if g.closed {
             return Err(StoreError::bare(code::STORE_CLOSED));
         }
         g.active += 1;
-        Ok(ActiveLease(self))
+        Ok(())
+    }
+
+    fn enter(&self) -> Result<ActiveLease<'_>, StoreError> {
+        self.admit().map(|()| ActiveLease(self))
     }
 
     fn owns(&self, lease: &StoreLease) -> bool {
@@ -204,11 +234,7 @@ impl Shared {
         let Some(shared) = self.this.upgrade() else {
             return Err(StoreError::bare(code::STORE_CLOSED));
         };
-        let mut g = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
-        if g.closed {
-            return Err(StoreError::bare(code::STORE_CLOSED));
-        }
-        g.active += 1;
+        self.admit()?;
         Ok(StoreLease(shared))
     }
 
@@ -247,6 +273,28 @@ impl Shared {
         let _lease = self.enter()?;
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         body(&mut store)
+    }
+
+    /// Like [`Self::read`], except when a handover is open (`closed && handing`) it returns
+    /// `Ok(None)` immediately without blocking. Checked atomically under `gate` so callers holding
+    /// another lock (such as `Identities.held`) cannot race `hand_over_within` and park under it.
+    pub fn try_read_unless_handing<T>(
+        &self,
+        body: impl FnOnce(&mut Opened<Sqlite>) -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let _lease = {
+            let mut g = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed && g.handing {
+                return Ok(None);
+            }
+            if g.closed {
+                return Err(StoreError::bare(code::STORE_CLOSED));
+            }
+            g.active += 1;
+            ActiveLease(self)
+        };
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        body(&mut store).map(Some)
     }
 
     /// A write: as [`Shared::read`], and every reader of the identity map is told the store moved, whatever the body
@@ -295,11 +343,14 @@ impl Shared {
         {
             let mut g = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
             g.closed = true;
+            g.handing = false;
+            self.gate.1.notify_all();
         }
         {
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             store.close();
         }
+        self.gate.0.lock().unwrap_or_else(|e| e.into_inner()).released = true;
         let mut map = held().lock().unwrap_or_else(|e| e.into_inner());
         if map.get(&self.root).is_some_and(|weak| Weak::ptr_eq(weak, &self.this)) {
             map.remove(&self.root);
@@ -314,9 +365,16 @@ impl Shared {
     /// successor front takes ownership. Returns `true` when closed and unlocked (idempotent), or
     /// `false` if an admitted lease or store op stayed busy past `within`.
     pub fn retire_within(&self, within: Duration) -> bool {
+        self.retire_with(within, false)
+    }
+
+    fn retire_with(&self, within: Duration, handing: bool) -> bool {
         let (lock, cv) = &self.gate;
         let deadline = Instant::now() + within;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if handing && (!g.closed || g.handing) {
+            g.handing = true;
+        }
         g.closed = true;
         #[cfg(test)]
         {
@@ -338,7 +396,7 @@ impl Shared {
             g.retire_waiters = g.retire_waiters.saturating_sub(1);
         }
         drop(g);
-        match self.store.try_lock() {
+        let closed_store = match self.store.try_lock() {
             Ok(mut store) => {
                 store.close();
                 true
@@ -348,7 +406,74 @@ impl Shared {
                 true
             }
             Err(TryLockError::WouldBlock) => false,
+        };
+        if closed_store {
+            self.gate.0.lock().unwrap_or_else(|e| e.into_inner()).released = true;
         }
+        closed_store
+    }
+
+    /// How long an op waits for the next handover (`fleetd.handover_call_wait_s`).
+    pub fn set_handing_wait(&self, wait: Duration) {
+        self.gate.0.lock().unwrap_or_else(|e| e.into_inner()).wait = wait;
+    }
+
+    /// [`Shared::retire_within`] for a next front that is still to take the socket: this one serves on, so new ops wait
+    /// for the outcome instead of refusing. Call it again while it answers `false`.
+    pub fn hand_over_within(&self, within: Duration) -> bool {
+        self.retire_with(within, true)
+    }
+
+    /// The next front took the socket: the ops that waited refuse `STORE_CLOSED`, as every later one does.
+    pub fn handed_over(&self) {
+        self.gate.0.lock().unwrap_or_else(|e| e.into_inner()).handing = false;
+        self.gate.1.notify_all();
+    }
+
+    /// The next front did not come: open the store again, and admit the ops that waited. A store never let go is left as
+    /// it is. An `Err` (the store is held or busy) leaves them waiting, each up to `Gate.wait`: ask again.
+    pub fn take_back(&self) -> Result<(), StoreError> {
+        {
+            let mut g = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.handing {
+                return Ok(());
+            }
+            if !g.released {
+                // `hand_over_within` never closed `self.store` (an in-flight op or StoreLease still owns it):
+                // reopen admission immediately without closing SQLite or dropping `writer.lock`.
+                (g.closed, g.handing) = (false, false);
+                self.gate.1.notify_all();
+                return Ok(());
+            }
+        }
+        let mut opened = open_with_prewarm(&self.root, Sqlite::new(self.limits), &self.limits, &mut None)?;
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.handing {
+            // `close()` or `handed_over()` ended the handover while we reopened: never resurrect a closed store.
+            drop(g);
+            drop(store);
+            opened.close();
+            return Ok(());
+        }
+        store.close();
+        *store = opened;
+        // The next front may have written before it ended: every copy keyed on this count is read again.
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        (g.closed, g.handing, g.released) = (false, false, false);
+        self.gate.1.notify_all();
+        Ok(())
+    }
+
+    /// Whether the store is let go for a next front that has not taken the socket yet.
+    pub fn is_handing(&self) -> bool {
+        self.gate.0.lock().unwrap_or_else(|e| e.into_inner()).handing
+    }
+
+    /// Whether another front serves in this one's place: its store is let go and no handover is still open.
+    pub fn is_replaced(&self) -> bool {
+        let g = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed && !g.handing
     }
 
     /// Whether this opening has been retired or closed (no longer holds `writer.lock` or admits writes).
@@ -365,11 +490,14 @@ impl Shared {
         session_id: &str,
         incarnation_id: Option<&str>,
     ) -> Result<bool, StoreError> {
-        Ok(super::sqlite::live_key_ro(&self.root, &self.limits, public_key_hex)?.is_some_and(|k| {
-            k.principal_id.as_deref() == Some(principal_id)
-                && k.session_id.as_deref() == Some(session_id)
-                && k.incarnation_id.as_deref() == incarnation_id
-        }))
+        super::sqlite::key_is_live_ro(
+            &self.root,
+            &self.limits,
+            public_key_hex,
+            principal_id,
+            session_id,
+            incarnation_id,
+        )
     }
 
     /// Process-local `seatauth.Gate` counters (`proved`, `would_deny`, `refused`) served by `identity.stats`.
@@ -502,9 +630,138 @@ mod tests {
         first.close();
     }
 
+    /// A handover that is given up: an op that came while the store was let go is answered late, never refused, and one
+    /// that waits when the next front takes the socket refuses.
+    #[test]
+    fn an_op_during_a_handover_waits_and_the_store_can_be_taken_back() {
+        let root = TempRoot::new("hand-over");
+        let front = at(root.path()).expect("store opens");
+        assert!(front.hand_over_within(std::time::Duration::from_secs(1)));
+        assert!(front.is_retired() && front.is_handing() && !front.is_replaced());
+        // The next front holds the store and gives up.
+        let limits = super::Limits::default();
+        let mut next = crate::identity::store::open(root.path(), super::Sqlite::new(limits), &limits).expect("the next front opens it");
+        let caller = { let front = Arc::clone(&front); std::thread::spawn(move || front.read(|s| s.identities()).map(|rows| rows.len())) };
+        assert_eq!(front.take_back().expect_err("the next front still holds it").code, code::WRITER_LOCKED);
+        assert!(!caller.is_finished(), "the op waits");
+        next.close();
+        front.take_back().expect("taken back");
+        caller.join().unwrap().expect("answered late, not refused");
+        front.write(|_| Ok(())).expect("the store is whole again");
+        // The next handover goes through.
+        assert!(front.hand_over_within(std::time::Duration::from_secs(1)));
+        let caller = { let front = Arc::clone(&front); std::thread::spawn(move || front.read(|s| s.identities()).map(|rows| rows.len())) };
+        front.handed_over();
+        assert_eq!(caller.join().unwrap().unwrap_err().code, code::STORE_CLOSED);
+        assert!(front.is_replaced());
+        front.close();
+    }
+
+    /// Aborting a handover while an admitted `StoreLease` still owns the store must not close the
+    /// live SQLite handle or drop `writer.lock` out from under the lease.
+    #[test]
+    fn take_back_with_active_lease_keeps_store_open_and_preserves_writer_lock() {
+        use std::time::Duration;
+
+        let root = TempRoot::new("hand-over-active-lease");
+        let front = at(root.path()).expect("store opens");
+        let lease = front.hold().expect("lease admitted");
+        assert!(
+            !front.hand_over_within(Duration::from_millis(20)),
+            "active lease prevents retiring the store"
+        );
+        // Simulate an external SQLite write lock (the exact condition that times out a reload).
+        let busy = rusqlite::Connection::open(root.path().join("state.sqlite3")).expect("open sqlite");
+        busy.execute_batch("BEGIN IMMEDIATE").expect("take sqlite write lock");
+
+        front
+            .take_back()
+            .expect("unreleased store must reopen admission immediately without closing/reopening");
+        assert!(!front.is_handing() && !front.is_retired());
+        front
+            .read_under(&lease, |s| s.identities())
+            .expect("active lease must still read its open store");
+        busy.execute_batch("ROLLBACK").unwrap();
+        drop(busy);
+        front
+            .write_under(&lease, |_| Ok(()))
+            .expect("active lease must still commit/rollback writes");
+        drop(lease);
+        front.close();
+    }
+
+    /// Closing a store while a handover is open must wake ops parked in `admit()` with `STORE_CLOSED`
+    /// instead of leaving them deadlocked forever.
+    #[test]
+    fn close_during_handover_wakes_waiting_ops_with_store_closed() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = TempRoot::new("close-during-handover");
+        let front = at(root.path()).expect("store opens");
+        assert!(front.hand_over_within(Duration::from_secs(1)));
+
+        let (tx, rx) = mpsc::channel();
+        let reader = Arc::clone(&front);
+        let worker = std::thread::spawn(move || {
+            let res = reader.read(|s| s.identities()).map(|rows| rows.len());
+            let _ = tx.send(res);
+        });
+        crate::testwait::until("the worker parks in admit()", || {
+            front.gate.0.lock().unwrap_or_else(|e| e.into_inner()).admit_waiters > 0
+        });
+        front.close();
+
+        let err = rx
+            .recv_timeout(crate::testwait::HANG)
+            .expect("close() must wake ops parked in admit() during handover")
+            .expect_err("closed store must refuse waiting ops");
+        assert_eq!(err.code, code::STORE_CLOSED);
+        assert!(!front.is_handing() && front.is_replaced());
+        worker.join().unwrap();
+    }
+
+    /// `try_read_unless_handing` never blocks while a handover is open, refuses once replaced, and
+    /// reads normally once the store is open again.
+    #[test]
+    fn try_read_unless_handing_returns_none_during_handover_without_blocking() {
+        use std::time::Duration;
+
+        let root = TempRoot::new("try-read-handing");
+        let front = at(root.path()).expect("store opens");
+        assert!(front.try_read_unless_handing(|s| s.identities()).unwrap().is_some());
+        assert!(front.hand_over_within(Duration::from_secs(1)));
+        assert!(front.try_read_unless_handing(|s| s.identities()).unwrap().is_none());
+        front.take_back().expect("take back");
+        assert!(front.try_read_unless_handing(|s| s.identities()).unwrap().is_some());
+        assert!(front.hand_over_within(Duration::from_secs(1)));
+        front.handed_over();
+        assert_eq!(
+            front.try_read_unless_handing(|s| s.identities()).unwrap_err().code,
+            code::STORE_CLOSED
+        );
+        front.close();
+    }
+
+    /// A store kept busy for good while it is let go: the ops that wait are refused in bounded time, never held for ever.
+    #[test]
+    fn an_op_does_not_wait_for_ever_on_a_handover_that_never_ends() {
+        let root = TempRoot::new("hand-over-stuck");
+        let front = at(root.path()).expect("store opens");
+        front.set_handing_wait(std::time::Duration::from_millis(200));
+        assert!(front.hand_over_within(std::time::Duration::from_secs(1)));
+        let (done, answer) = std::sync::mpsc::channel();
+        let caller = Arc::clone(&front);
+        std::thread::spawn(move || done.send(caller.read(|s| s.identities()).map(|rows| rows.len())));
+        let refused = answer.recv_timeout(std::time::Duration::from_secs(30)).expect("the op is answered while the handover stays open");
+        assert_eq!(refused.unwrap_err().code, code::STORAGE_BUSY);
+        assert!(front.is_handing(), "the handover itself stays open");
+        front.close();
+    }
+
     #[test]
     fn retire_within_waits_for_held_lease_blocks_unleased_ops_and_rejects_foreign_lease() {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let root = TempRoot::new("retire-lease-drain");
         let other_root = TempRoot::new("retire-lease-foreign");
@@ -548,17 +805,10 @@ mod tests {
 
         // Concurrent `retire_within` blocks until `lease` drops, then closes and unlocks SQLite.
         let retiring = Arc::clone(&first);
-        let waiter = std::thread::spawn(move || retiring.retire_within(Duration::from_secs(2)));
-        let wait_deadline = Instant::now() + Duration::from_secs(2);
-        while first.gate.0.lock().unwrap_or_else(|e| e.into_inner()).retire_waiters == 0
-            && Instant::now() < wait_deadline
-        {
-            std::thread::yield_now();
-        }
-        assert!(
-            first.gate.0.lock().unwrap_or_else(|e| e.into_inner()).retire_waiters > 0,
-            "retire_within never entered wait loop"
-        );
+        let waiter = std::thread::spawn(move || retiring.retire_within(crate::testwait::HANG));
+        crate::testwait::until("retire_within enters its wait", || {
+            first.gate.0.lock().unwrap_or_else(|e| e.into_inner()).retire_waiters > 0
+        });
 
         first
             .write_under(&lease, |_| Ok(()))

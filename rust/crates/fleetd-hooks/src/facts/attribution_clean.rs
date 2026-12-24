@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::git::{find_git_dir, git_common_dir, read_git_push_words, remote_has_push_refspec_no_spawn};
-use super::git_attribution::{credit, is_oid, py_casefold, resolve_commit_ref_unambiguous, run_attr_git_budget, Budget};
+use super::git_attribution::{credit, is_oid, py_casefold, resolve_commit_ref_unambiguous, run_attr_git_budget, tips_fit_answer, Budget};
 use super::LiveFactContext;
 
 /// The word `git.published_tips` adds to a clean answer's exclusions so `git.scan_commits` knows the clean path ran.
@@ -329,7 +329,12 @@ fn bound_cache() -> &'static Mutex<BoundCache> {
 /// grows with the push, not with the destination's ref count. None where the push's sources are not plain words, or
 /// a read fails or overflows; the caller then answers every tip, as before.
 pub(super) fn bound_for_push(ctx: &LiveFactContext, at: &str, target: Option<&str>, tips: &[String], budget: Budget) -> Option<Vec<String>> {
-    let srcs = source_commits(ctx, at, target, budget)?;
+    // A push with no source words sends HEAD, as the rule reads it; past the answer cap, HEAD's bound stands for the rest.
+    let srcs = match source_commits(ctx, at, target, budget) {
+        Some(srcs) => srcs,
+        None if !tips_fit_answer(ctx, tips) => commits(at, &["HEAD".to_string()], budget)?,
+        None => return None,
+    };
     let cache_key = find_git_dir(at).and_then(|gd| {
         let common = git_common_dir(&gd);
         let cd = Path::new(&common);

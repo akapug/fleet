@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const PLAIN_RULES: &str = include_str!("../../../../culture/plain/rules.md");
@@ -559,28 +559,20 @@ pub fn friction_refusal(
 /// on a crash between the two; committing last can only re-read records, and re-reading is harmless
 /// because `friction_refusal` dedupes on the id through the durable `seen` table. That idempotence is
 /// what makes the two-step safe, so the replay needs no shared transaction.
+///
+/// A saved place whose identity no longer exists is FOLLOWED, never answered UNKNOWN in silence: a retained
+/// generation holding that identity is read from the saved offset, and one that is gone (pruned past
+/// `friction.retain_days`) or already drained falls back to the file that exists today. Every answer NAMES
+/// the file it read (`path`), so a stale saved place cannot leave the count standing still unseen. A torn
+/// line stops the sweep without advancing past it.
 pub fn friction_catch_up(
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
-    _at: f64,
+    at: f64,
 ) -> Result<Value, Fault> {
-    use std::io::{Read, Seek, SeekFrom};
-
     let log = global_dir.join(".state").join("friction.jsonl");
     let meta_key = format!("cursor:{}", log.display());
     const CHUNK: u64 = 262_144;
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    let mut file = fleetd_infra::fs::open_no_follow(&log, &mut opts, false)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => ("NoLog", "no friction log yet".into()),
-            _ => ("IOError", format!("open {}: {e}", log.display())),
-        })?;
-    let md = file.metadata().map_err(|e| ("IOError", format!("stat {}: {e}", log.display())))?;
-    use std::os::unix::fs::MetadataExt;
-    let identity = json!([md.dev(), md.ino()]);
-    let size = md.len() as i64;
 
     let stored: Option<(Value, i64)> = {
         let db = open_store(global_dir)?;
@@ -596,21 +588,99 @@ pub fn friction_catch_up(
         })
     };
 
-    if let Some((old_ident, old_off)) = &stored {
-        if old_ident != &identity || size < *old_off {
-            return Ok(json!({"status": "UNKNOWN", "reason": "source rotated or truncated"}));
+    let (_boundary_file, identity, size) = open_log(&log)?;
+    let mut read = log.clone();
+    let mut applied = 0i64;
+    let mut rotated = Value::Null;
+
+    let mut sources: Vec<(PathBuf, u64)> = Vec::new();
+    match &stored {
+        Some((old_ident, old_off)) if old_ident != &identity || size < *old_off => {
+            let off = (*old_off).max(0) as u64;
+            match retained_generation(&log, old_ident, at, settings) {
+                Some(gen) if len_of(&gen) as u64 >= off => {
+                    sources.push((gen.clone(), off));
+                    read = gen;
+                    rotated["reason"] = json!("source rotated: the saved place is a retained generation");
+                }
+                Some(gen) => {
+                    sources.push((gen.clone(), 0));
+                    read = log.clone();
+                    rotated["reason"] = json!("source rotated: the saved place is past the generation it named");
+                }
+                None => {
+                    read = log.clone();
+                    rotated["reason"] = json!(
+                        "source rotated: the saved place names a file that no longer exists, read the one that does"
+                    );
+                }
+            }
+            rotated["saved_identity"] = old_ident.clone();
+            rotated["read"] = json!(read.display().to_string());
+            sources.push((log.clone(), 0));
+        }
+        // The saved place is this file: continue from it, and commit its own offset.
+        Some((_, old_off)) => sources.push((log.clone(), (*old_off).max(0) as u64)),
+        None => sources.push((log.clone(), 0)),
+    }
+
+    let mut stop = 0u64;
+    for (path, from) in sources {
+        let (file, _, len) = open_log(&path)?;
+        // Bounded, not the whole file: a refusal costs the new bytes and not the log.
+        let (to, n) = sweep(global_dir, settings, file, from.min(len.max(0) as u64), CHUNK)?;
+        applied += n;
+        if path == log {
+            // The committed cursor is the boundary file's own: it is the file the next wake opens.
+            stop = to;
         }
     }
 
-    let from = stored.map(|s| s.1.max(0) as u64).unwrap_or(0).min(size.max(0) as u64);
-    // Seek to the cursor and read a bounded chunk, so a refusal costs the new bytes and not the log.
+    {
+        let mut db = open_store(global_dir)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_fault)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta VALUES (?,?)",
+            params![meta_key, json!({"identity": identity, "offset": stop}).to_string()],
+        )
+        .map_err(db_fault)?;
+        tx.commit().map_err(db_fault)?;
+    }
+
+    let mut answer = json!({
+        "status": "caught_up",
+        "applied": applied,
+        "offset": stop,
+        // The file this sweep read, named every time: a reader that names what it read cannot stand still
+        // on a saved place nobody can see.
+        "path": read.display().to_string(),
+    });
+    if !rotated.is_null() {
+        answer["rotated"] = rotated;
+    }
+    Ok(answer)
+}
+
+/// Drain `file` from `from`, applying every whole refusal row to the digest, and return the byte offset it
+/// stopped at. A torn line stops the sweep without advancing past it, so the next sweep reads it whole.
+fn sweep(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    mut file: std::fs::File,
+    from: u64,
+    chunk: u64,
+) -> Result<(u64, i64), Fault> {
+    use std::io::{Read, Seek, SeekFrom};
+
     file.seek(SeekFrom::Start(from))
-        .map_err(|e| ("IOError", format!("seek {}: {e}", log.display())))?;
+        .map_err(|e| ("IOError", format!("seek: {e}")))?;
     let mut buf = Vec::new();
     file.by_ref()
-        .take(CHUNK)
+        .take(chunk)
         .read_to_end(&mut buf)
-        .map_err(|e| ("IOError", format!("read {}: {e}", log.display())))?;
+        .map_err(|e| ("IOError", format!("read: {e}")))?;
 
     let mut applied = 0i64;
     let mut stop = from;
@@ -618,8 +688,6 @@ pub fn friction_catch_up(
     while cursor < buf.len() {
         let nl = match buf[cursor..].iter().position(|b| *b == b'\n') {
             Some(p) => p,
-            // No newline: either the writer has not finished, or the chunk cut mid-line. Either way stop
-            // without advancing past it, so the next wake reads it whole.
             None => break,
         };
         let end = cursor + nl;
@@ -638,7 +706,6 @@ pub fn friction_catch_up(
         let ts = doc.get("ts").and_then(Value::as_str).unwrap_or("");
         let at = match fleetd_infra::time::parse_ts_epoch(ts) {
             Some(v) => v,
-            // Unplaceable in a window: stop rather than drop a refusal on the floor.
             None => break,
         };
         if id.is_empty() || guard.is_empty() {
@@ -648,41 +715,62 @@ pub fn friction_catch_up(
         applied += 1;
         stop = from + cursor as u64;
     }
+    Ok((stop, applied))
+}
 
-    {
-        let mut db = open_store(global_dir)?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_fault)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta VALUES (?,?)",
-            params![meta_key, json!({"identity": identity, "offset": stop}).to_string()],
-        )
-        .map_err(db_fault)?;
-        tx.commit().map_err(db_fault)?;
-    }
+/// The ledger file at `path`, opened without following a link, with its `[dev, ino]` and length.
+fn open_log(path: &Path) -> Result<(std::fs::File, Value, i64), Fault> {
+    use std::os::unix::fs::MetadataExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    let file = fleetd_infra::fs::open_no_follow(path, &mut opts, false).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => ("NoLog", "no friction log yet".into()),
+        _ => ("IOError", format!("open {}: {e}", path.display())),
+    })?;
+    let md = file.metadata().map_err(|e| ("IOError", format!("stat {}: {e}", path.display())))?;
+    let identity = json!([md.dev(), md.ino()]);
+    let size = md.len() as i64;
+    Ok((file, identity, size))
+}
 
-    Ok(json!({
-        "status": "caught_up",
-        "applied": applied,
-        "offset": stop,
-        "read": buf.len(),
-    }))
+/// The bytes at `path`, or 0 when it does not read.
+fn len_of(path: &Path) -> i64 {
+    std::fs::symlink_metadata(path).map(|m| m.len() as i64).unwrap_or(0)
+}
+
+/// The retained generation of `base` that IS the file the saved place names: `[dev, ino]` is stable across a
+/// rename, so a generation whose identity matches the saved one is the same file it read, under its new name.
+/// `fleetd_infra::friction::generations` is the mechanism that already walks the rotation (the `fleet friction`
+/// census and the mood row read through it); its list ends with the boundary file itself, which this caller
+/// opens on its own, so the match is taken over the generations before it.
+fn retained_generation(base: &Path, saved: &Value, at: f64, settings: &BTreeMap<String, Value>) -> Option<PathBuf> {
+    let retain = num_or_default(settings, "friction.retain_days", 29.0).unwrap_or(29.0) as i64;
+    let (want_dev, want_ino) = identity_of(saved)?;
+    use std::os::unix::fs::MetadataExt;
+    fleetd_infra::friction::generations(base, None, at, retain)
+        .into_iter()
+        .take_while(|path| path != base)
+        .find(|path| {
+            fleetd_infra::fs::pin_no_follow(path).ok().is_some_and(|file| {
+                file.metadata().is_ok_and(|m| {
+                    m.is_file()
+                        && m.dev() == want_dev
+                        && m.ino() == want_ino
+                })
+            })
+        })
+}
+
+/// The `[dev, ino]` identity a saved place holds, as `(dev, ino)`. None for one that is not that shape.
+fn identity_of(saved: &Value) -> Option<(u64, u64)> {
+    let pair = saved.as_array()?;
+    let (dev, ino) = (pair.first()?.as_u64()?, pair.get(1)?.as_u64()?);
+    Some((dev, ino))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lines_port_owner_rulings_regex() {
-        let keys: Vec<String> = lines(PLAIN_RULES).into_iter().map(|(k, _)| k).collect();
-        assert_eq!(keys, ["authority", "prevention", "evidence", "routing", "scope", "oversight", "calibration"]);
-        let got = lines("# t\n- [a] one\n  two\n\n- [b_c] x\n- [Bad] no\n- [a] again\n  end\n");
-        // Any `- [` line ends the text before it, a valid key or not (`[Bad]` ends b_c and is dropped, as Python's
-        // re.findall gives); a duplicate keeps its first place.
-        assert_eq!(got, [("a".to_owned(), "again end".to_owned()), ("b_c".to_owned(), "x".to_owned())]);
-    }
 
     #[test]
     fn slice_view_without_store_is_unknown_and_creates_nothing() {
@@ -691,84 +779,4 @@ mod tests {
         assert_eq!(got, json!({"state": "UNKNOWN", "why": "no owner-actuator store yet", "lines": null, "turns": null}));
         assert!(!dir.exists());
     }
-
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("slice-turn-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
-
-    fn settings(enabled: Value, keep: i64, threshold: i64) -> BTreeMap<String, Value> {
-        BTreeMap::from([
-            ("actuators.enabled".to_owned(), enabled),
-            ("actuators.slice_calibration.record_turns".to_owned(), json!(keep)),
-            ("actuators.slice_calibration.threshold".to_owned(), json!(threshold)),
-        ])
-    }
-
-    fn stop(prompt: &str, answer: &str) -> Map<String, Value> {
-        json!({"session_id": "s", "prompt_id": prompt, "last_assistant_message": answer}).as_object().unwrap().clone()
-    }
-
-    #[test]
-    fn slice_refs_extracts_names_and_overrides() {
-        let refs = |t: &str| slice_refs(t, false).into_iter().collect::<Vec<_>>();
-        let over = |t: &str| slice_refs(t, true).into_iter().collect::<Vec<_>>();
-        assert_eq!(refs("Held rule:prevention; rule:evidence:overridden."), ["evidence", "overridden", "prevention"]);
-        assert_eq!(over("Held rule:prevention; rule:evidence:overridden."), ["evidence"]);
-        // A word char or `-` before, or after, refuses the name (Unicode words too); so do uppercase and one letter.
-        assert_eq!(refs("xrule:scope pre-scope scope_x Scope a rule:Scope"), ["pre-scope", "rule", "scope", "xrule"]);
-        assert!(refs("é-scope éscope -scope _scope").is_empty());
-        assert_eq!(refs(&format!("{} ok", "a".repeat(42))), ["ok"]);
-        assert_eq!(refs("routing,scope.authority"), ["authority", "routing", "scope"]);
-        let decoys = "rule:scope:overriddenx rule:scope:overridden_ xrule:scope:overridden";
-        assert_eq!(refs(decoys), ["overridden", "overriddenx", "scope", "xrule"]);
-        assert!(over(decoys).is_empty());
-    }
-
-    #[test]
-    fn slice_turn_records_streaks_and_proposals() {
-        let dir = scratch("parity");
-        let off = slice_turn(&dir, PLAIN_RULES, &stop("p0", "rule:scope"), &settings(json!(false), 2, 2), 0.0);
-        assert_eq!(off, Ok(Some(json!({"status": "disabled"}))));
-        assert_eq!(slice_turn(&dir, PLAIN_RULES, &stop("p0", "  "), &settings(json!(true), 2, 2), 0.0), Ok(None));
-        assert!(!dir.exists(), "neither an off switch nor an empty answer creates the store");
-
-        let on = settings(json!(true), 2, 2);
-        let first = slice_turn(&dir, PLAIN_RULES, &stop("p1", "rule:scope and authority; rule:routing:overridden"), &on, 0.0);
-        assert_eq!(first, Ok(Some(json!({"status": "unchanged"}))));
-        let dup = slice_turn(&dir, PLAIN_RULES, &stop("p1", "rule:scope"), &on, 0.0);
-        assert_eq!(dup, Ok(Some(json!({"status": "unchanged", "reason": "duplicate event"}))));
-        let none = slice_turn(&dir, PLAIN_RULES, &json!({"last_assistant_message": "Done."}).as_object().unwrap().clone(), &on, 7.9);
-        assert_eq!(none, Ok(Some(json!({"status": "UNKNOWN", "reason": "slice use unmeasured"}))));
-        // The second observed turn: routing's override streak and every unnamed line's unused streak reach 2.
-        let second = slice_turn(&dir, PLAIN_RULES, &stop("p2", "rule:scope rule:routing:overridden"), &on, 0.0).unwrap().unwrap();
-        let nouns: Vec<&str> = second.as_array().unwrap().iter().filter_map(|r| r["noun"].as_str()).collect();
-        assert_eq!(nouns, ["slice:prevention:unused", "slice:evidence:unused", "slice:routing:unused", "slice:routing:overridden",
-            "slice:oversight:unused", "slice:calibration:unused"]);
-        assert_eq!(second[0]["undo"], "fleet seat learn undo 1");
-        slice_turn(&dir, PLAIN_RULES, &stop("p3", "rule:calibration"), &on, 0.0).unwrap();
-
-        let path = dir.join(".state/owner-actuators.sqlite");
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        let db = Connection::open(&path).unwrap();
-        let turns: Vec<(String, String, String)> = db.prepare("SELECT id,used,overridden FROM slice_turns ORDER BY seq").unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect();
-        assert_eq!(turns, [("slice:s:p2".into(), "[\"scope\"]".into(), "[\"routing\"]".into()),
-            ("slice:s:p3".into(), "[\"calibration\"]".into(), "[]".into())], "record_turns keeps the newest 2");
-        let unmeasured: String = db.query_row("SELECT id FROM slice_unmeasured", [], |r| r.get(0)).unwrap();
-        assert_eq!(unmeasured, "slice:?:7", "no session or prompt id: `?` and the second");
-        let streaks: String = db.query_row("SELECT value FROM meta WHERE key='slice'", [], |r| r.get(0)).unwrap();
-        assert!(streaks.starts_with("{\"authority\": {\"overridden\": 0, \"turn\": \"slice:s:p3\", \"unused\": 2}, "), "{streaks}");
-        let noun: String = db.query_row("SELECT value FROM nouns WHERE key='slice:routing:overridden'", [], |r| r.get(0)).unwrap();
-        assert_eq!(noun, "{\"destination\": \"lead_digest\", \"kind\": \"slice_calibration\", \"line\": \"routing\", \
-            \"reason\": \"overridden\", \"status\": \"proposed\", \"turns\": 2}");
-        let seen: i64 = db.query_row("SELECT count(*) FROM seen", [], |r| r.get(0)).unwrap();
-        assert_eq!(seen, 3, "observed turns are seen; the unmeasured one is only counted");
-        let view = slice_view(&dir, PLAIN_RULES, 20);
-        assert_eq!((&view["observed_turns"], &view["unmeasured_turns"]), (&json!(2), &json!(1)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
 }

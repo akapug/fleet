@@ -1,20 +1,21 @@
 //! The spawn door's work-in-progress evidence (rules/spawn_wip.ts), as two facts.
 //!
-//! `lanes.unlanded`: the lanes of one checkout not merged into its base by ancestry, each with its tip, its age and
-//! the seat that wrote its tip (the `Fleet-Seat` trailer), plus the seat the front proved for this call (`seat`,
-//! from the call's bound key: never the payload's own `seat` field, which a caller writes). One `git for-each-ref
-//! --no-merged` answers every lane at once; the answer is held `cache_s` in this resident and says whether it was
-//! read by this call (`fresh`), so only a fresh, uncut read can back a refusal. A failed refresh serves the last
-//! read with its age and `stale_why`; with no read at all the fact says `unread`.
+//! `lanes.unlanded`: over the lanes of one checkout not merged into its base by ancestry, older than `min_age_h`
+//! and not settled by the verdicts file: their count, the oldest few, the calling seat's own (count and oldest),
+//! and the lane the brief's words name. Never the whole list. Each lane carries its tip, age and the seat that
+//! wrote its tip (the `Fleet-Seat` trailer), plus the seat the front proved for this call (`seat`, from the call's
+//! bound key: never the payload's own `seat` field, which a caller writes). One `git for-each-ref --no-merged`
+//! answers every lane at once; the read is kept `cache_s` in this resident. With `cache_s` above 0 (advise) no call
+//! waits for git: an older kept read is served with `stale_why`, none kept is `unread`, and either starts one read
+//! behind. With `cache_s` 0 (refuse) the call reads, so only a fresh, uncut read (`fresh`) can back a refusal.
 //!
 //! `lanes.content_landed`: which of the given tips main already holds by content, tools/prior-art's test: `git merge-tree`
 //! of the base and the tip is clean and writes the base's own tree (a squash-landed or merged-forward lane). One
 //! `merge-tree --stdin` for every tip not yet judged at this base commit (about 20 ms a tip on the hub, so the rule asks
 //! only for the lanes it would count or name), each answer held per (base commit, tip).
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Map, Value};
 
@@ -27,13 +28,15 @@ pub(crate) static READERS: &[(&str, LiveReader)] =
 /// git's own output cap (facts/git.rs): an answer this close to it may be cut, so its counts are lower bounds.
 const OUTPUT_CAP: usize = 512 << 10;
 const NEAR_CAP: usize = OUTPUT_CAP - (4 << 10);
+/// The deadline of a read behind: nobody waits on it, so a loaded hub's slow git still lands a reading.
+const BEHIND_S: f64 = 30.0;
 /// The most tips one `lanes.content_landed` call judges.
 const CONTENT_MAX: usize = 200;
 
 #[derive(Clone)]
 struct Held {
     read_epoch: f64,
-    lanes: Vec<Value>,
+    lanes: Arc<Vec<Value>>,
     partial: bool,
 }
 
@@ -71,13 +74,33 @@ fn remember(held: &mut Judged, at: &str, base: &str, found: &[(String, bool)]) {
     }
 }
 
+/// Past this many tips a checkout's latest judgments start over (the hub holds about 1,430 lanes).
+const LATEST_MAX: usize = 4096;
+
+/// Per checkout: tip -> its latest judgment at whatever base commit, for the calls that may not wait for git. A tip once
+/// on main by content stays so.
+fn latest() -> &'static Mutex<HashMap<String, HashMap<String, bool>>> {
+    static LATEST: OnceLock<Mutex<HashMap<String, HashMap<String, bool>>>> = OnceLock::new();
+    LATEST.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn keep_latest(at: &str, found: &[(String, bool)]) {
+    if let Ok(mut m) = latest().lock() {
+        let map = m.entry(at.to_string()).or_default();
+        if map.len() + found.len() > LATEST_MAX {
+            map.clear();
+        }
+        for (tip, landed) in found {
+            *map.entry(tip.clone()).or_insert(false) |= *landed;
+        }
+    }
+}
+
 fn is_oid(s: &str) -> bool {
     s.len() >= 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn now_epoch() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
+use fleetd_infra::time::now_epoch;
 
 fn text_arg<'a>(fact: &str, args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
     args.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| format!("{fact} wants {key}"))
@@ -154,21 +177,164 @@ fn git_out(at: &str, args: &[&str], seconds: f64, stdin: Option<&[u8]>) -> Resul
     }
 }
 
-fn answer(h: &Held, now: f64, fresh: bool, stale_why: Option<String>, seat: Option<&str>) -> Value {
-    json!({
-        "lanes": h.lanes,
+/// The rescue verdicts file: tab-separated `lane, tip, verdict, evidence, ...` with a header row. A row whose verdict
+/// starts with a settle word settles the lane at that tip (at any tip when the tip is blank).
+#[derive(Default)]
+struct Settled {
+    whole: HashSet<String>,
+    tips: HashMap<String, Vec<String>>,
+}
+
+impl Settled {
+    fn parse(text: &str, settle: &[String]) -> Self {
+        let mut s = Settled::default();
+        for line in text.split('\n') {
+            let mut cols = line.split('\t');
+            let (Some(lane), Some(tip), Some(verdict)) = (cols.next(), cols.next(), cols.next()) else { continue };
+            let lane = lane.trim();
+            let lane = lane.strip_prefix("origin/").unwrap_or(lane);
+            let verdict = verdict.trim().to_uppercase();
+            if lane.is_empty() || lane == "lane" || !settle.iter().any(|w| verdict.starts_with(w.as_str())) {
+                continue;
+            }
+            let tip = tip.trim().to_ascii_lowercase();
+            if tip.is_empty() {
+                s.whole.insert(lane.to_string());
+            } else if is_hex_prefix(&tip) {
+                s.tips.entry(lane.to_string()).or_default().push(tip);
+            }
+        }
+        s
+    }
+
+    fn holds(&self, lane: &str, tip: &str) -> bool {
+        self.whole.contains(lane) || self.tips.get(lane).is_some_and(|t| t.iter().any(|t| tip.starts_with(t.as_str())))
+    }
+}
+
+fn is_hex_prefix(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn strings(args: &Map<String, Value>, key: &str) -> Vec<String> {
+    args.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+fn field<'a>(lane: &'a Value, key: &str) -> &'a str {
+    lane.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// What the call asks of a kept read (`min_age_h`, `verdicts`, `settle`, `name_max`, `mine_max`, `words`).
+fn summary(ctx: &LiveFactContext, h: &Held, args: &Map<String, Value>, seat: Option<&str>) -> Map<String, Value> {
+    let mut verdicts_why = Value::Null;
+    let mut settled = Settled::default();
+    if let Some(path) = args.get("verdicts").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+        let settle: Vec<String> = strings(args, "settle").iter().map(|w| w.to_uppercase()).collect();
+        match super::read_text_with_settings(&json!(path), ctx.caps.path_read_max_bytes, &ctx.settings) {
+            Ok(got) => match got.get("text").and_then(Value::as_str) {
+                Some(text) => settled = Settled::parse(text, &settle),
+                None => verdicts_why = json!(format!("{path}: {}", field(&got, "error"))),
+            },
+            Err(why) => verdicts_why = json!(format!("{path}: {why}")),
+        }
+    }
+    let number = |key: &str| args.get(key).and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+    let min_age_s = number("min_age_h") * 3600.0;
+    let epoch = |l: &Value| l.get("epoch").and_then(Value::as_f64).unwrap_or(0.0);
+    let mut owed: Vec<&Value> =
+        h.lanes.iter().filter(|l| h.read_epoch - epoch(l) >= min_age_s && !settled.holds(field(l, "lane"), field(l, "tip"))).collect();
+    owed.sort_by(|a, b| epoch(a).total_cmp(&epoch(b)));
+    // `own` (advise) only names lanes: the answer's `seat`, the proven one, is what a refusal reads.
+    let whose = seat.or_else(|| args.get("own").and_then(Value::as_str).filter(|s| !s.is_empty()));
+    let mine: Vec<&Value> = match whose {
+        Some(seat) => owed
+            .iter()
+            .copied()
+            .filter(|l| l.get("seats").and_then(Value::as_array).is_some_and(|s| s.iter().any(|s| s.as_str() == Some(seat))))
+            .collect(),
+        None => Vec::new(),
+    };
+    let continued = strings(args, "words").iter().find_map(|w| {
+        let lw = w.to_ascii_lowercase();
+        h.lanes.iter().find(|l| field(l, "lane") == w || (is_hex_prefix(&lw) && field(l, "tip").starts_with(&lw)))
+    });
+    let first = |lanes: &[&Value], n: f64| lanes.iter().take(n as usize).map(|l| (*l).clone()).collect::<Vec<_>>();
+    let mut out = Map::new();
+    out.insert("owed_n".into(), json!(owed.len()));
+    out.insert("oldest".into(), json!(first(&owed, number("name_max"))));
+    out.insert("mine_n".into(), json!(mine.len()));
+    out.insert("mine".into(), json!(first(&mine, number("mine_max"))));
+    out.insert("continued".into(), json!(continued));
+    out.insert("verdicts_why".into(), verdicts_why);
+    out
+}
+
+fn answer(
+    ctx: &LiveFactContext,
+    h: &Held,
+    args: &Map<String, Value>,
+    now: f64,
+    fresh: bool,
+    stale_why: Option<String>,
+    seat: Option<&str>,
+) -> Value {
+    let mut out = summary(ctx, h, args, seat);
+    let rest = json!({
         "read_epoch": h.read_epoch,
         "age_s": (now - h.read_epoch).max(0.0),
         "fresh": fresh,
         "partial": h.partial,
         "stale_why": stale_why,
         "seat": seat,
-    })
+    });
+    if let Value::Object(rest) = rest {
+        out.extend(rest);
+    }
+    Value::Object(out)
 }
 
-/// Args `{at, base, refs, seconds, cache_s}`: `at` an absolute checkout, `base` the ref a landed lane is merged into,
-/// `refs` the ref prefix whose names (past three path parts: `refs/remotes/origin/`) are the lanes. `cache_s` 0 reads
-/// fresh every call.
+/// One `for-each-ref` of `refs` not merged into `base`, kept under `key`.
+fn read_and_keep(key: String, at: &str, base: &str, refs: &str, seconds: f64) -> Result<Held, String> {
+    let no_merged = format!("--no-merged={base}");
+    let format = "--format=%(refname:lstrip=3)%00%(objectname)%00%(committerdate:unix)%00%(trailers:key=Fleet-Seat,valueonly,separator=%x2C)";
+    let read_epoch = now_epoch();
+    let out = git_out(at, &["for-each-ref", no_merged.as_str(), format, refs], seconds, None)?;
+    let h = Held { read_epoch, partial: out.len() >= NEAR_CAP, lanes: Arc::new(parse_rows(&out)) };
+    if let Ok(mut m) = held().lock() {
+        m.insert(key, h.clone());
+    }
+    Ok(h)
+}
+
+/// Runs `work` behind the call, one a key at a time.
+fn once_behind(key: String, work: impl FnOnce() + Send + 'static) {
+    static BUSY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let busy = BUSY.get_or_init(|| Mutex::new(HashSet::new()));
+    if !busy.lock().map(|mut b| b.insert(key.clone())).unwrap_or(false) {
+        return;
+    }
+    // Dropped when the work returns or unwinds, and with the closure when no thread starts.
+    let taken = Taken(busy, key);
+    let _ = std::thread::Builder::new().name("lanes-read-behind".into()).spawn(move || {
+        let _taken = taken;
+        work();
+    });
+}
+
+/// A key [`once_behind`] holds; dropping it frees the key.
+struct Taken(&'static Mutex<HashSet<String>>, String);
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        if let Ok(mut b) = self.0.lock() {
+            b.remove(&self.1);
+        }
+    }
+}
+
+/// Args `{at, base, refs, seconds, cache_s}` and [`summary`]'s: `at` an absolute checkout, `base` the ref a landed lane is
+/// merged into, `refs` the ref prefix whose names (past three path parts: `refs/remotes/origin/`) are the lanes.
+/// `cache_s` 0 reads fresh every call; above 0 no call waits for git.
 fn read_lanes_unlanded(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     const FACT: &str = "lanes.unlanded";
     let obj = args.as_object().ok_or_else(|| format!("{FACT} wants {{at, base, refs, seconds, cache_s}}"))?;
@@ -182,24 +348,28 @@ fn read_lanes_unlanded(ctx: &LiveFactContext, args: &Value) -> Result<Value, Str
     let key = format!("{at}\0{base}\0{refs}");
     let now = now_epoch();
     let cached = held().lock().ok().and_then(|m| m.get(&key).cloned());
-    if let Some(h) = cached.as_ref().filter(|h| cache_s > 0.0 && now - h.read_epoch < cache_s) {
-        return Ok(answer(h, now, false, None, seat));
-    }
-    let no_merged = format!("--no-merged={base}");
-    let format = "--format=%(refname:lstrip=3)%00%(objectname)%00%(committerdate:unix)%00%(trailers:key=Fleet-Seat,valueonly,separator=%x2C)";
-    match git_out(at, &["for-each-ref", no_merged.as_str(), format, refs], seconds, None) {
-        Ok(out) => {
-            let h = Held { read_epoch: now, partial: out.len() >= NEAR_CAP, lanes: parse_rows(&out) };
-            if let Ok(mut m) = held().lock() {
-                m.insert(key, h.clone());
-            }
-            Ok(answer(&h, now, true, None, seat))
+    if cache_s > 0.0 {
+        let age = cached.as_ref().map(|h| now - h.read_epoch);
+        if age.is_none_or(|age| age >= cache_s) {
+            let (kept_as, at, base, refs) = (key.clone(), at.to_string(), base.to_string(), refs.to_string());
+            // A failed read keeps what was kept; the next call starts another.
+            once_behind(key, move || drop(read_and_keep(kept_as, &at, &base, &refs, BEHIND_S)));
         }
-        Err(why) => Ok(match cached {
-            Some(h) => answer(&h, now, false, Some(why), seat),
-            None => json!({ "unread": why }),
-        }),
+        return Ok(match cached {
+            Some(h) => {
+                let why = (now - h.read_epoch >= cache_s).then(|| "a newer read runs behind this call".to_string());
+                answer(ctx, &h, obj, now, false, why, seat)
+            }
+            None => json!({ "unread": "not read yet: a read runs behind this call" }),
+        });
     }
+    Ok(match read_and_keep(key, at, base, refs, seconds) {
+        Ok(h) => answer(ctx, &h, obj, now, true, None, seat),
+        Err(why) => match cached {
+            Some(h) => answer(ctx, &h, obj, now, false, Some(why), seat),
+            None => json!({ "unread": why }),
+        },
+    })
 }
 
 /// `merge-tree --stdin -z` answers, one a merge: status (1 clean, 0 conflicted), tree, conflicted paths, an empty field.
@@ -221,8 +391,10 @@ fn parse_merges(out: &str) -> Vec<(bool, String)> {
     merges
 }
 
-/// Args `{at, base, tips, seconds}`: which of `tips` (full shas) the base holds by content. Answer `{landed, checked,
-/// base, why}`: `checked` every tip judged (now or before, at this base commit), `why` what cut the judging short.
+/// Args `{at, base, tips, seconds, behind}`: which of `tips` (full shas) the base holds by content. Answer `{landed,
+/// checked, base, why}`: `checked` every tip judged, `why` what cut the judging short. With `behind` (advise) no git runs
+/// in the call: the answer is the latest judgments kept, at whatever base, and the judging runs behind it. Without
+/// (refuse) the call judges, and `checked` is at this base commit only.
 fn read_lanes_content_landed(_ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     const FACT: &str = "lanes.content_landed";
     let obj = args.as_object().ok_or_else(|| format!("{FACT} wants {{at, base, tips, seconds}}"))?;
@@ -238,6 +410,29 @@ fn read_lanes_content_landed(_ctx: &LiveFactContext, args: &Value) -> Result<Val
     if let Some(why) = unusable(at, &[base]) {
         return Ok(json!({ "landed": [], "checked": [], "base": null, "why": why }));
     }
+    if obj.get("behind").and_then(Value::as_bool) != Some(true) {
+        return Ok(judge(at, base, &tips, seconds));
+    }
+    let known = latest()
+        .lock()
+        .map(|m| m.get(at).map(|k| tips.iter().filter_map(|t| k.get(t).map(|v| (t.clone(), *v))).collect::<HashMap<_, _>>()))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let checked: Vec<&String> = tips.iter().filter(|t| known.contains_key(*t)).collect();
+    let landed: Vec<&String> = tips.iter().filter(|t| known.get(*t) == Some(&true)).collect();
+    let unjudged = tips.len() - checked.len();
+    let why = (unjudged > 0).then(|| format!("{unjudged} not judged yet, judged behind this call"));
+    let answer = json!({ "landed": landed, "checked": checked, "base": null, "why": why });
+    if !tips.is_empty() {
+        let (at, base) = (at.to_string(), base.to_string());
+        once_behind(format!("content\0{at}\0{base}"), move || drop(judge(&at, &base, &tips, BEHIND_S)));
+    }
+    Ok(answer)
+}
+
+/// [`read_lanes_content_landed`]'s judging: the tips not yet judged at this base commit, by one `merge-tree --stdin`.
+fn judge(at: &str, base: &str, tips: &[String], seconds: f64) -> Value {
     let commit_ref = format!("{base}^{{commit}}");
     let tree_ref = format!("{base}^{{tree}}");
     let (base_commit, base_tree) = match git_out(at, &["rev-parse", &commit_ref, &tree_ref], seconds, None) {
@@ -245,12 +440,12 @@ fn read_lanes_content_landed(_ctx: &LiveFactContext, args: &Value) -> Result<Val
             let mut it = out.lines().map(str::trim);
             match (it.next(), it.next()) {
                 (Some(c), Some(t)) if is_oid(c) && is_oid(t) => (c.to_string(), t.to_string()),
-                _ => return Ok(json!({ "landed": [], "checked": [], "base": null, "why": format!("{base} did not resolve in {at}") })),
+                _ => return json!({ "landed": [], "checked": [], "base": null, "why": format!("{base} did not resolve in {at}") }),
             }
         }
-        Err(why) => return Ok(json!({ "landed": [], "checked": [], "base": null, "why": why })),
+        Err(why) => return json!({ "landed": [], "checked": [], "base": null, "why": why }),
     };
-    let mut known: HashMap<String, bool> = judged().lock().map(|m| recall(&m, at, &base_commit, &tips)).unwrap_or_default();
+    let mut known: HashMap<String, bool> = judged().lock().map(|m| recall(&m, at, &base_commit, tips)).unwrap_or_default();
     let mut todo: Vec<&String> = tips.iter().filter(|t| !known.contains_key(*t)).collect();
     let mut why: Option<String> = None;
     if todo.len() > CONTENT_MAX {
@@ -270,6 +465,7 @@ fn read_lanes_content_landed(_ctx: &LiveFactContext, args: &Value) -> Result<Val
                 for (tip, landed) in &found {
                     known.insert(tip.clone(), *landed);
                 }
+                keep_latest(at, &found);
                 if let Ok(mut m) = judged().lock() {
                     remember(&mut m, at, &base_commit, &found);
                 }
@@ -279,12 +475,24 @@ fn read_lanes_content_landed(_ctx: &LiveFactContext, args: &Value) -> Result<Val
     }
     let checked: Vec<&String> = tips.iter().filter(|t| known.contains_key(*t)).collect();
     let landed: Vec<&String> = tips.iter().filter(|t| known.get(*t) == Some(&true)).collect();
-    Ok(json!({ "landed": landed, "checked": checked, "base": base_commit, "why": why }))
+    json!({ "landed": landed, "checked": checked, "base": base_commit, "why": why })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_work_that_panics_leaves_its_key_free() {
+        once_behind("panics".into(), || panic!("the read behind panics"));
+        let (ran, seen) = std::sync::mpsc::channel();
+        let again = (0..600).any(|_| {
+            let ran = ran.clone();
+            once_behind("panics".into(), move || { let _ = ran.send(()); });
+            seen.recv_timeout(std::time::Duration::from_millis(50)).is_ok()
+        });
+        assert!(again, "the key of a panicked work never runs again");
+    }
 
     #[test]
     fn rows_parse_with_and_without_a_seat() {

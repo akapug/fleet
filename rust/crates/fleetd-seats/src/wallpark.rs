@@ -14,6 +14,9 @@ pub const ENABLED_KEY: &str = "seats.wall_park_enabled";
 pub const USAGE: &str = "usage: fleet seat park SEAT | unpark SEAT --episode ID";
 const UNCHANGED_TAIL: &str = "nothing was written and nobody was told";
 
+/// Why [`Lifecycle::supersede`] closes a park.
+pub const SUPERSEDED: &str = "the seat was started again since it was parked, so this park holds nothing of it";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Refused {
     Why(String),
@@ -200,7 +203,7 @@ impl<'a> Lifecycle<'a> {
 
     fn lifecycle_lock(&self, seat: &str) -> Result<fleetd_infra::fs::LockGuard, Refused> {
         let path = self.seams.register().records_dir().join(format!("{seat}.lifecycle.lock"));
-        fleetd_infra::fs::LockGuard::try_exclusive(&path).map_err(|_| Refused::Why("seat lifecycle lock held/UNKNOWN".into()))
+        fleetd_infra::fs::LockGuard::try_exclusive(&path).map_err(|e| Refused::Why(fleetd_infra::fs::lock_refusal(&path, &e, "seat lifecycle lock held/UNKNOWN")))
     }
 
     fn guard<T>(&self, caller: &Caller, seat: &str, act: impl FnOnce(Map<String, Value>) -> Result<T, Refused>) -> Result<T, Refused> {
@@ -556,6 +559,26 @@ impl<'a> Lifecycle<'a> {
         })
     }
 
+    /// A PARK OF BEFORE THE SEAT'S LAST START. A live episode bound to another pane, tree or program than the record
+    /// names now holds nothing of the seat as it runs: its hold is released and it closes `cancelled` with `lifted`,
+    /// under the fence. It starts nothing. `Unchanged` when the episode is bound to the seat as it stands.
+    pub fn supersede(&self, caller: &Caller, seat: &str, expected: &str) -> Result<Map<String, Value>, Refused> {
+        let bound = |record: &Map<String, Value>| -> Result<bool, Refused> {
+            Ok(Self::still_held(record, expected)?.get("binding").and_then(Value::as_object) == Some(&binding(record)))
+        };
+        let own = || Refused::Unchanged { subject: format!("{seat} wall episode {expected}"), state: "bound to the seat as it stands".into() };
+        if bound(&self.read(seat)?)? {
+            return Err(own());
+        }
+        self.fence(caller, seat, |current| {
+            if bound(&current)? {
+                return Err(own());
+            }
+            let held = Self::still_held(&current, expected)?;
+            self.close_lifted(caller, seat, &current, &held, SUPERSEDED, &[])
+        })
+    }
+
     /// The proof that `record`'s seat ran past the held episode `held`: (its park time, when, what showed it), or
     /// `Unchanged` (the episode stands as it is: no park time, or nothing after it and its grace).
     fn progress_past(&self, seat: &str, record: &Map<String, Value>, held: &Map<String, Value>) -> Result<(f64, f64, String), Refused> {
@@ -640,7 +663,11 @@ impl<'a> Lifecycle<'a> {
     fn still_live(&self, seat: &str, record: &Map<String, Value>, held: Option<&Map<String, Value>>) -> bool {
         if let Some(process) = held.filter(|_| vendor(record)).and_then(|h| h.get("process")) {
             let (pid, start) = (process.get("pid").and_then(Value::as_i64), process.get("starttime").and_then(Value::as_u64));
-            return pid.zip(start).is_some_and(|(pid, start)| self.seams.starttime(pid) == Some(start));
+            // The seat started again in the same pane while parked is another birth of the same binding: it lives, and a
+            // relaunch at the reset would end the process it runs.
+            let pane = text(record, "handle").filter(|h| !h.is_empty());
+            return pid.zip(start).is_some_and(|(pid, start)| self.seams.starttime(pid) == Some(start))
+                || pane.is_some() && self.seams.census(seat).is_ok_and(|rows| rows.iter().any(|r| !r.child && !r.headless && r.pid > 0 && r.pane.as_deref() == pane));
         }
         let own = text(record, "session");
         self.seams.census(seat).is_ok_and(|rows| rows.iter().any(|r| !r.child && r.pid > 0 && (own.is_none() || r.session.is_none() || r.session.as_deref() == own)))

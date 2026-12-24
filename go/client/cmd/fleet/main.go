@@ -471,7 +471,7 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 		}
 	}
 	var unreadyWaited time.Duration
-	if err == nil && !resp.OK && c.IsNative() && sock.IsFrontUnready(resp.Error, resp.Detail) {
+	if err == nil && !resp.OK && c.IsNative() && sock.IsFrontUnreadyResponse(resp) {
 		nativePath := c.Path()
 		waitFrom := time.Now()
 		step := unreadyStep()
@@ -505,16 +505,16 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 				terminal.Store(lastPeer) // the restored response belongs to the previous peer
 				break
 			}
-			if resp.OK || !sock.IsFrontUnready(resp.Error, resp.Detail) {
+			if resp.OK || !sock.IsFrontUnreadyResponse(resp) {
 				break
 			}
 		}
 		unreadyWaited = time.Since(waitFrom)
-		if err == nil && !resp.OK && sock.IsFrontUnready(resp.Error, resp.Detail) {
+		if err == nil && !resp.OK && sock.IsFrontUnreadyResponse(resp) {
 			resp.Detail = fmt.Sprintf("%s; waited %dms for the Python front", resp.Detail, unreadyWaited.Milliseconds())
 		}
 	}
-	if err == nil && !resp.OK && c.IsNative() && sock.IsNativeZeroSideEffectRefusal(resp.Error, resp.Detail) {
+	if err == nil && !resp.OK && c.IsNative() && sock.IsNativeZeroSideEffectResponse(resp) {
 		// Typed zero-side-effect refusal from the native endpoint (e.g. op_not_native
 		// or hook_unavailable not_moved:*): retry the exact same hook request ONCE on
 		// primarySock so the caller's own FD and SO_PEERCRED reach Python's guard.
@@ -628,7 +628,8 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 		miss("call_failed", "", err.Error(), true)
 	}
 	if !resp.OK {
-		msg := resp.Error
+		code := resp.Error
+		msg := code
 		if msg == "" {
 			msg = "server returned ok:false"
 		}
@@ -636,9 +637,9 @@ func runHook(path string, timeout, hello time.Duration, eventOverride string, ta
 		// A rendered wrapper behind `--` still takes a call the front had no
 		// room for (resume.go); a deadline never starts it, it is spent.
 		if coldNoAnswer[msg] && (len(tail) == 0 || msg == "hook_deadline" || msg == "handler_deadline") {
-			unreadHook(resp.Error, resp.Detail)
+			unreadHook(code, resp.Detail)
 		}
-		miss(resp.Error, resp.Detail, msg, !replayBlocked) // the counter keeps the detail; the line stays code-only
+		miss(code, resp.Detail, msg, !replayBlocked) // hookcount.AppendFromFront counts the code and keeps the detail; the line stays code-only
 	}
 	// ok:true is an ANSWER — action verbatim on stdout, the body's own
 	// stderr when it wrote any, and the body's exit status when the
@@ -827,11 +828,15 @@ func markDown(path string) {
 }
 
 func chatWaitRearms(code string) bool {
-	switch code {
-	case "too_many_waits", "work_saturated", "authority_lost", "authority_unconfirmed", "handler_deadline":
-		return true
-	}
-	return false
+	return chatWaitRearmsResponse(proto.Response{Error: code})
+}
+
+func chatWaitRearmsResponse(resp proto.Response) bool {
+	return resp.Error == "too_many_waits" ||
+		resp.Error == "work_saturated" ||
+		resp.Error == "authority_lost" ||
+		resp.Error == "authority_unconfirmed" ||
+		resp.Error == "handler_deadline"
 }
 
 func chatWaitTransientRefusal(resp proto.Response) bool {
@@ -1768,32 +1773,38 @@ type unretried struct{ error }
 
 func (e unretried) Unwrap() error { return e.error }
 
-type authRefusal struct{ code, text string }
+type frontRefusal struct{ text string }
 
-func (e authRefusal) Error() string { return e.text }
+func (e frontRefusal) Error() string { return e.text }
 
-// authRefusalCode says code is an authentication refusal code of the front or of the native identity
-// snapshot (proto.RefusalMeaning; auth.rs ERR_IDENTITY_SNAPSHOT_*).
-func authRefusalCode(code string) bool {
-	switch code {
-	case "authentication_required", "authentication_failed", "authority_lost", "authority_unconfirmed",
-		"identity_snapshot_stale", "identity_snapshot_unconfirmed":
-		return true
-	}
-	return false
+func frontNoAnswerResponse(resp proto.Response) bool {
+	return resp.Error == "" ||
+		resp.Error == "not_implemented" ||
+		resp.Error == "unsupported_operation" ||
+		resp.Error == "op_not_native" ||
+		resp.Error == "op_not_bound" ||
+		resp.Error == "handler_deadline" ||
+		resp.Error == "work_saturated" ||
+		resp.Error == "too_many_waits" ||
+		resp.Error == "internal_error" ||
+		resp.Error == "invalid_handler_response" ||
+		resp.Error == "hook_unavailable" ||
+		resp.Error == "hook_deadline" ||
+		resp.Error == "backend_outcome_unknown" ||
+		resp.Error == "page_unread"
 }
 
-// frontRefusalErr is a routed handler's error for an ok:false front answer: an authentication refusal is typed
-// authRefusal so serve() writes no unanswered row; every other refusal (a missing route's not_implemented or
-// unsupported_operation included) keeps plain text and stays a route_no_answer row.
+// frontRefusalErr is a routed handler's error for an ok:false front answer: any refusal the front answered of
+// its own is typed frontRefusal so serve() writes no unanswered row; missing routes, deadlines, saturation,
+// and service faults keep plain text and stay a route_no_answer row.
 func frontRefusalErr(resp proto.Response) error {
 	return frontRefusalErrText(resp, resp.Text())
 }
 
 // frontRefusalErrText is frontRefusalErr with the handler's own prefix on the printed text.
 func frontRefusalErrText(resp proto.Response, text string) error {
-	if authRefusalCode(resp.Error) {
-		return authRefusal{code: resp.Error, text: text}
+	if !frontNoAnswerResponse(resp) {
+		return frontRefusal{text: text}
 	}
 	return errors.New(text)
 }
@@ -2558,7 +2569,7 @@ func runChatWait(args []string) {
 					continue
 				}
 			}
-			if err == nil && resp.Error != "" && !chatWaitRearms(resp.Error) {
+			if err == nil && resp.Error != "" && !chatWaitRearmsResponse(resp) {
 				if !chatWaitTransientRefusal(resp) {
 					fmt.Fprintln(os.Stderr, "fleetc:", resp.Text())
 					os.Exit(2)
@@ -2639,7 +2650,7 @@ func runChatWait(args []string) {
 			ackUntil, bounded := time.Now().Add(chatPatience), !carryUntil.IsZero()
 			if bounded && until.Before(ackUntil) {
 				// A carry owed bounds the acknowledgement by the loop's one cutoff, the earlier of the carry window and
-				// --timeout (demo-codex, meld-1795650172, meld-1795650609).
+				// --timeout (fleet-demopb-codex, meld-1795650172, meld-1795650609).
 				ackUntil = until
 			}
 			if *data.Ring == printed {

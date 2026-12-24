@@ -1,0 +1,371 @@
+//! The parts, one trait each, and the two things they all need: a clock and a place to run a check.
+//!
+//! A part gets what it needs through these traits, so the scoreboard's toy drives the same code as fleet: only `Run`,
+//! `Time`, the log and the repository under `Enter` are other ones there.
+
+use crate::clocks::Mark;
+use crate::kinds::{Answer, Because, Change, ChangeId, Check, Entered, Fault, Landed, Oid, Place, Proof, TestId, Touched};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::AtomicBool;
+
+pub trait Time: Send + Sync {
+    fn now_ms(&self) -> u64;
+}
+
+/// For whom a check runs. Only `Out`, `Door` and `Guarded` stand before the swap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum For {
+    /// What mends main: `Secrets` and `Types` of a change on its way out, and which change broke the build. Before all others.
+    Out,
+    /// Whether main's own newest head builds, one question at a time. Asked of another box than before, it waits for no place.
+    Main,
+    /// Every change: `Secrets` and `Types`, never a test.
+    Door,
+    /// The chosen tests of a change with a `Danger`, beside its type check. An ordinary change asks none, except in the
+    /// scoreboard's second arm (`PublishAfter::ChosenTests`), which waits for them.
+    Guarded,
+    /// Chosen tests that run behind the swap, on a newer head.
+    Chosen,
+    Behind,
+    Blame,
+}
+
+/// One check on one place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    pub check: Check,
+    pub place: Place,
+    pub why: For,
+    /// The change that caused it; none for the standing run.
+    pub change: Option<ChangeId>,
+    /// Over this it is stopped and is `NotAnswered`.
+    pub wall_ms: u64,
+}
+
+/// Runs checks side by side and answers one proof per ask, in the order asked. The only door to fab. Owner: C.
+pub trait Run: Send + Sync {
+    fn run(&self, asks: &[Ask]) -> Vec<Proof>;
+    /// The same on any box but these: a red must not be the box's own. A place of one box only answers as ever, and its
+    /// proofs say so by their `runner`.
+    fn run_but(&self, asks: &[Ask], _not_on: &BTreeSet<String>) -> Vec<Proof> {
+        self.run(asks)
+    }
+    /// Runs these asks alone (never coalesced with another test in the same job), on any box except `not_on`.
+    /// Non-batching runners already run only the caller's asks, so the default delegates to `run` / `run_but`.
+    fn run_solo(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> {
+        if not_on.is_empty() { self.run(asks) } else { self.run_but(asks, not_on) }
+    }
+    /// The same until `off`: then the answer has come from elsewhere, what was sent for this call is called off, and nothing else.
+    fn run_until(&self, asks: &[Ask], not_on: &BTreeSet<String>, _off: &AtomicBool) -> Vec<Proof> {
+        self.run_but(asks, not_on)
+    }
+    /// Where the checks of this commit run now, or what they wait for, in words.
+    fn at(&self, _commit: &Oid) -> Option<String> {
+        None
+    }
+    /// What the check printed that gave this proof. A place that keeps it in a file names the file as its job.
+    fn words(&self, proof: &Proof) -> Option<String> {
+        let kept = std::path::Path::new(&proof.job);
+        let said = kept.is_absolute().then(|| std::fs::read(kept).ok())??; // fail-open-allow: no words is an answer, and who asks goes on without
+        Some(String::from_utf8_lossy(&said).into_owned())
+    }
+    /// So many checks at once have a warm place now. None: whoever runs them has no such number.
+    fn at_once(&self) -> Option<usize> {
+        None
+    }
+    /// Every warm place is taken, or somebody waits for one: one more question holds up another.
+    fn full(&self) -> bool {
+        false
+    }
+    /// How long such a check usually takes in a warm place. None: nobody knows.
+    fn usual_ms(&self, _check: &Check) -> Option<u64> {
+        None
+    }
+}
+
+/// A. Puts a change on main, or says at once why not. Changes that touch different things do not wait for each other: the
+/// loser of a swap merges again onto the new head and keeps every proof whose inputs did not change.
+pub trait Enter: Send + Sync {
+    fn enter(&self, change: &Change) -> Result<Entered, Fault>;
+    /// Takes one landed change out of main as a new commit. A conflict with later changes is a `Refusal::Conflict` naming them.
+    fn undo(&self, change: &ChangeId, because: &Because) -> Result<Entered, Fault>;
+    /// The landing by which main has this commit. None: it is a commit of main's own line, which is nobody's change, or main
+    /// has it not. An `Enter` around another one passes this on.
+    fn brought(&self, _tip: &Oid) -> Result<Option<Landed>, Fault> {
+        Ok(None)
+    }
+    /// What this commit of a branch holds, and main lacks because it went out after the branch had handed it in: its newer
+    /// commits can have landed since. An `Enter` around another one passes this on.
+    fn lacks(&self, _branch: &str, _tip: &Oid) -> Result<Vec<Lack>, Fault> {
+        Ok(Vec::new())
+    }
+    /// Takes this one landing of a change out of main. None: it is out already, and nothing was done.
+    fn undo_at(&self, change: &ChangeId, _commit: &Oid, because: &Because) -> Result<Option<Entered>, Fault> {
+        self.undo(change, because).map(Some)
+    }
+    /// The change that all others wait for now, or the last one they waited for in vain.
+    fn road(&self) -> Option<Road> {
+        None
+    }
+    /// How many wait for the next check that is made for many.
+    fn waiting(&self) -> usize {
+        0
+    }
+}
+
+/// A change that lost its pass to main's moving too often: nobody else goes in until it is in or out, or its time is over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Road {
+    pub who: String,
+    pub for_ms: u64,
+    pub wait: usize,
+    /// Its time was over before its check had an end: the others go in, and it is checked on.
+    pub over: bool,
+}
+
+impl std::fmt::Display for Road {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (who, s, wait) = (&self.who, self.for_ms / 1000, self.wait);
+        if self.over {
+            return write!(f, "{who} had the road for {s} s and its check has no end: the {wait} that waited go in, and it stands first in line again");
+        }
+        write!(f, "{who} has had the road for {s} s, and {wait} wait behind it")
+    }
+}
+
+/// A part of a branch that is out of main.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lack {
+    /// An earlier change of it, for its own fault.
+    Own { change: ChangeId, because: Because },
+    /// An earlier change of it, only because the one that had brought it went.
+    Through { change: ChangeId },
+    /// Its commits up to this one, never handed in by themselves: they came with `with`, which `out` took out.
+    Part { commit: Oid, with: ChangeId, out: Oid },
+}
+
+/// Number of recent passed commit digests kept per test so `Passed` followed by `Failed`
+/// on the same commit still registers as unsteady without unbounded per-proof storage.
+const RECENT_PASSED: usize = 8;
+/// Cap on distinct failed commit digests retained per test before folding older ones into `overflow`.
+/// `Chooser`'s past-red weight `ln(1 + times) / 2` saturates at 7, so 64 leaves ample headroom for
+/// retroactive passes while strictly bounding per-test memory to O(1).
+const MAX_TRACKED_RED_COMMITS: usize = 64;
+
+fn commit_digest(commit: &Oid) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in commit.as_str().as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
+    h ^= h >> 33;
+    if h == 0 { 1 } else { h }
+}
+
+#[derive(Debug, Clone, Default)]
+struct TestPast {
+    core_ms: u64,
+    recent_passed: [u64; RECENT_PASSED],
+    passed_cursor: u8,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RedState {
+    commits: Vec<u64>,
+    overflow: u32,
+}
+
+impl RedState {
+    fn count(&self) -> u32 {
+        self.overflow.saturating_add(self.commits.len().min(u32::MAX as usize) as u32)
+    }
+}
+
+/// Compact per-unique-test summary of past test proofs for [`Choose::choose_past`]:
+/// keeps latest non-zero `core_ms` and live non-unsteady red counts in `O(#unique_tests)` memory.
+#[derive(Debug, Clone, Default)]
+pub struct Past {
+    tests: HashMap<TestId, TestPast>,
+    reds: HashMap<TestId, RedState>,
+}
+
+impl Past {
+    /// Folds one single-test answer into the per-test summary.
+    pub fn record(&mut self, test: &TestId, commit: &Oid, answer: &Answer, core_ms: u64) {
+        match answer {
+            Answer::Passed => {
+                let entry = self.tests.entry(test.clone()).or_default();
+                if core_ms != 0 {
+                    entry.core_ms = core_ms;
+                }
+                let digest = commit_digest(commit);
+                if !entry.recent_passed.contains(&digest) {
+                    let slot = usize::from(entry.passed_cursor) % RECENT_PASSED;
+                    entry.recent_passed[slot] = digest;
+                    entry.passed_cursor = entry.passed_cursor.wrapping_add(1);
+                }
+                let remove_empty = if let Some(red) = self.reds.get_mut(test) {
+                    if let Some(pos) = red.commits.iter().position(|&d| d == digest) {
+                        red.commits.swap_remove(pos);
+                    }
+                    red.commits.is_empty() && red.overflow == 0
+                } else {
+                    false
+                };
+                if remove_empty {
+                    self.reds.remove(test);
+                }
+            }
+            Answer::Failed => {
+                let entry = self.tests.entry(test.clone()).or_default();
+                if core_ms != 0 {
+                    entry.core_ms = core_ms;
+                }
+                let digest = commit_digest(commit);
+                if !entry.recent_passed.contains(&digest) {
+                    let red = self.reds.entry(test.clone()).or_default();
+                    if !red.commits.contains(&digest) {
+                        if red.commits.len() >= MAX_TRACKED_RED_COMMITS {
+                            red.commits.remove(0);
+                            red.overflow = red.overflow.saturating_add(1);
+                        }
+                        red.commits.push(digest);
+                    }
+                }
+            }
+            Answer::NotAnswered(_) => {
+                if core_ms != 0 {
+                    self.tests.entry(test.clone()).or_default().core_ms = core_ms;
+                }
+            }
+        }
+    }
+
+    /// Latest non-zero `core_ms` recorded for `test`, or `0` if none.
+    pub fn core_ms(&self, test: &TestId) -> u64 {
+        self.tests.get(test).map_or(0, |entry| entry.core_ms)
+    }
+
+    /// Live non-unsteady red counts per test.
+    pub fn live_reds(&self) -> impl Iterator<Item = (&TestId, u32)> {
+        self.reds.iter().map(|(test, state)| (test, state.count()))
+    }
+
+    /// Number of unique tests tracked in this summary.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.tests.len()
+    }
+}
+
+/// B. A handful of tests for a change, the likeliest to fail first, inside `core_ms`. `place.parent` to `place.commit` is the
+/// change as merged. `past` is the pre-folded per-test summary of answers from the log and prior runs. Pure: no clock, no network.
+pub trait Choose: Send + Sync {
+    fn choose(&self, place: &Place, touched: &Touched, past: &Past, core_ms: u64) -> Choice;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picked {
+    pub test: TestId,
+    pub core_ms: u64,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Choice {
+    pub tests: Vec<Picked>,
+    /// Tests that reach the change and did not fit. Their clocks run behind it.
+    pub left_out: usize,
+}
+
+/// C. A place that can run the tests of one project, and lists them: one listing of a head serves all its tests, and the heads
+/// between two listings are never built.
+pub trait Shop: Run {
+    fn list(&self, place: &Place) -> Result<Vec<Listed>, Fault>;
+    /// Asks them as `run` does and hands over the answers as soon as they are there, those that come together at once, so that
+    /// one slow test holds no other's answer. After a false more are begun only beside one that runs since before it, and those that were not have no answer.
+    fn each(&self, asks: &[Ask], said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) {
+        said(self.run(asks));
+    }
+}
+
+/// One test of a head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub test: TestId,
+    /// A digest of everything it would read there. None: not known, so no earlier pass counts.
+    pub reads: Option<String>,
+    /// It names a danger it guards.
+    pub danger: bool,
+}
+
+/// A red test and the changes that can be behind it: everything that landed after its last green, up to its first red.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Red {
+    pub test: TestId,
+    pub last_green: Option<Mark>,
+    pub first_red: Mark,
+    pub between: Vec<Landed>,
+}
+
+/// D. What asking that one test on all suspects at once came to. The guilty change goes out through `Enter::undo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Out(ChangeId),
+    /// The same commit answers red and green: the test is at fault, no change is.
+    Unsteady,
+    /// Red already at the last green, or no change flips it: the box or the test, with the proofs.
+    NoChange(Vec<Proof>),
+    /// Not enough answers yet. The red stays open and is asked again.
+    Open(String),
+}
+
+// A part that is only lent is the same part.
+impl<T: Run + ?Sized> Run for &T {
+    fn run(&self, asks: &[Ask]) -> Vec<Proof> {
+        (**self).run(asks)
+    }
+    fn run_but(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> {
+        (**self).run_but(asks, not_on)
+    }
+    fn run_solo(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> {
+        (**self).run_solo(asks, not_on)
+    }
+    fn run_until(&self, asks: &[Ask], not_on: &BTreeSet<String>, off: &AtomicBool) -> Vec<Proof> {
+        (**self).run_until(asks, not_on, off)
+    }
+    fn words(&self, proof: &Proof) -> Option<String> {
+        (**self).words(proof)
+    }
+    fn at_once(&self) -> Option<usize> {
+        (**self).at_once()
+    }
+    fn full(&self) -> bool {
+        (**self).full()
+    }
+    fn usual_ms(&self, check: &Check) -> Option<u64> {
+        (**self).usual_ms(check)
+    }
+}
+impl<T: Time + ?Sized> Time for &T {
+    fn now_ms(&self) -> u64 {
+        (**self).now_ms()
+    }
+}
+impl<T: Choose + ?Sized> Choose for &T {
+    fn choose(&self, place: &Place, touched: &Touched, past: &Past, core_ms: u64) -> Choice {
+        (**self).choose(place, touched, past, core_ms)
+    }
+}
+impl<T: Shop + ?Sized> Shop for &T {
+    fn list(&self, place: &Place) -> Result<Vec<Listed>, Fault> {
+        (**self).list(place)
+    }
+    fn each(&self, asks: &[Ask], said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) {
+        (**self).each(asks, said);
+    }
+}

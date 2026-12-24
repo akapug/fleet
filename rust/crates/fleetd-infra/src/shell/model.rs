@@ -1,7 +1,7 @@
 //! Data model, path helpers, Unicode digit table, wrapper table, and SSH argument helpers for
 //! `fleetd_infra::shell`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value};
 
@@ -122,7 +122,7 @@ pub(super) fn wrapper(name: &str) -> Option<Wrapper> {
         "env" => w(&["-u", "--unset", "-C", "--chdir", "-S", "--split-string"], 0, true),
         "nice" => w(&["-n", "--adjustment"], 0, false),
         "ionice" => w(&["-c", "--class", "-n", "--classdata", "-p", "-P", "-u"], 0, false),
-        "nohup" | "command" | "setsid" => w(&[], 0, false),
+        "nohup" | "command" | "builtin" | "setsid" => w(&[], 0, false),
         "exec" => w(&["-a"], 0, false),
         "time" => w(&["-f", "-o"], 0, false),
         // sudo(8): every option that takes a value, short and long (`-D /tmp git push` runs git, not /tmp).
@@ -664,33 +664,6 @@ pub(crate) fn join(a: &str, b: &str) -> String {
     }
 }
 
-/// Nearest ancestor at or above `path` containing a `.git` entry (without following `.git` itself),
-/// or `None` if `path` is outside every git checkout.
-pub fn git_checkout_root(path: &str) -> Option<String> {
-    if !path.starts_with('/') {
-        return None;
-    }
-    let mut at = normpath(path);
-    loop {
-        let probe = if at == "/" {
-            "/.git".to_string()
-        } else {
-            format!("{at}/.git")
-        };
-        if std::fs::symlink_metadata(&probe).is_ok() {
-            return Some(at);
-        }
-        if at == "/" {
-            return None;
-        }
-        match at.rfind('/') {
-            Some(0) => at = "/".to_string(),
-            Some(pos) => at.truncate(pos),
-            None => return None,
-        }
-    }
-}
-
 /// One shell word, with quotes removed.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Word {
@@ -744,6 +717,9 @@ pub struct Command {
     pub stdin_body: Option<(String, bool)>,
     pub piped_from: Option<usize>,
     pub cwds: Option<Vec<Option<String>>>,
+    /// Where more than one of `cwds` is left: the folder it runs in when every cd before it ran, then every other folder a
+    /// cd before it names. Empty when that is not one folder.
+    pub cwd_reached: Vec<String>,
 }
 
 impl Command {
@@ -767,6 +743,7 @@ impl Command {
             stdin_body: None,
             piped_from: None,
             cwds: None,
+            cwd_reached: Vec::new(),
         }
     }
 
@@ -895,6 +872,9 @@ impl Command {
                 )
             }),
         );
+        if self.cwds.as_ref().is_some_and(|cwds| cwds.len() > 1) {
+            map.insert("cwd_reached".into(), Value::from(self.cwd_reached.clone()));
+        }
         Value::Object(map)
     }
 }
@@ -944,8 +924,19 @@ pub struct Read {
     pub loops: u64,
     pub loop_bodies: Vec<LoopBody>,
     pub cwd_unsettled: bool,
+    /// The text holds something that may move the shell and that the reader does not follow: pushd, source, a trap or an
+    /// alias with a cd in it, autocd, a variable that spells a cd. No list of the cds it names says where a command runs.
+    pub moved_unseen: bool,
     pub(super) cwd_control: bool,
     pub(super) cwd_change: bool,
+    /// A form `folders` does not follow.
+    pub(super) cwd_opaque: bool,
+    /// A relative cd may land outside its folder: a CDPATH, the caller's or one the text names, or `cdable_vars`.
+    pub(super) cd_searches: bool,
+    /// A shell of the text resolves `..` physically (`set -P`): past a link that is not the path's own parent.
+    pub(super) cd_physical: bool,
+    /// Every folder a cd read so far names; None once one cannot be said.
+    pub(super) cds: Option<Vec<String>>,
     pub(super) floor: usize,
     pub(super) cap: usize,
 }
@@ -1146,6 +1137,9 @@ impl Read {
         map.insert("commands".into(), Value::Array(commands));
         map.insert("unread".into(), Value::from(self.unread.as_deref()));
         map.insert("cwd_unsettled".into(), Value::Bool(self.cwd_unsettled));
+        if self.moved_unseen {
+            map.insert("moved_unseen".into(), Value::Bool(true));
+        }
         if commands_only {
             return Ok(Value::Object(map));
         }
@@ -1264,11 +1258,6 @@ impl Assigns {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-}
-
-pub(super) fn dedup(items: impl Iterator<Item = Option<String>>) -> Vec<Option<String>> {
-    let mut seen = HashSet::new();
-    items.filter(|item| seen.insert(item.clone())).collect()
 }
 
 pub(super) fn looks_up(words: &[Word]) -> bool {

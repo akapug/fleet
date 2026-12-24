@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -630,6 +631,15 @@ func TestFabTestInputFollowOutsideAndTreeFlags(t *testing.T) {
 		t.Fatalf("escaping symlink submitted %d jobs, want 0", len(submits))
 	}
 
+	// A second --input is refused before anything is sent: the first directory was dropped without a word.
+	code, _, stderr = captureRun([]string{
+		"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
+		"--detach", "--quiet", "--input", inputDir, "--input=" + inputDir, "--input-follow-outside", "--tree", tree, "--", "true",
+	})
+	if code != 2 || !strings.Contains(stderr, "one --input") || len(submits) != 0 {
+		t.Fatalf("a second --input: code=%d submits=%d stderr=%q", code, len(submits), stderr)
+	}
+
 	code, _, stderr = captureRun([]string{
 		"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
 		"--detach", "--quiet", "--input-follow-outside", "--", "true",
@@ -738,6 +748,7 @@ func TestAttachedTestPrintsTheExitFooterLastAfterArtifacts(t *testing.T) {
 	logs := map[string]string{"job_footer_ok": "shard passed\n", "job_footer_red": "no newline at the end", "job_footer_lost": "cut\n"}
 	var mu sync.Mutex
 	next := ""
+	var submit map[string]any
 	rootDir := filepath.Join(t.TempDir(), "client-root")
 	startFakeServer(t, rootDir, "demo", "repo", func(c net.Conn, req map[string]any) (map[string]any, bool) {
 		mu.Lock()
@@ -746,6 +757,7 @@ func TestAttachedTestPrintsTheExitFooterLastAfterArtifacts(t *testing.T) {
 		case "source.check":
 			return map[string]any{"ok": true, "held": true, "tree": tree}, true
 		case "job.submit":
+			submit = req
 			return map[string]any{"ok": true, "job": next, "project_id": "demo", "state": "ACCEPTED",
 				"receipt": string(rcpt), "replayed": false}, true
 		case "job.wait":
@@ -779,6 +791,11 @@ func TestAttachedTestPrintsTheExitFooterLastAfterArtifacts(t *testing.T) {
 
 	// GT's shard shape: artifacts asked, the job SUCCEEDED; the footer is the last line, after "artifacts in".
 	code, lines := fabTest("job_footer_ok", "--artifact", "out/shard.json", "--artifact", "out/inventory.json")
+	// This client follows the job, so its submit says attached although --cancel-on-exit keeps nothing: killed outright it
+	// sends no cancel, and fabd ends the job after client.lost_grace_s.
+	if _, kept := submit["keep_on_loss"]; kept || submit["attached"] != true {
+		t.Fatalf("a followed --cancel-on-exit submit: attached=%v keep_on_loss=%v", submit["attached"], submit["keep_on_loss"])
+	}
 	last := lines[len(lines)-1]
 	if last != "fab: exit=0  LOG: n001:fabd/job_footer_ok  id=job_footer_ok" {
 		t.Fatalf("exit=%d last line = %q, want the exit footer; output:\n%s", code, last, strings.Join(lines, "\n"))
@@ -800,5 +817,111 @@ func TestAttachedTestPrintsTheExitFooterLastAfterArtifacts(t *testing.T) {
 		if strings.Contains(line, "fab: exit=") {
 			t.Fatalf("a job with no exit_code printed %q", line)
 		}
+	}
+}
+
+// lostCallerArgs carries the client's argv into this test binary run again as the client (TestLostCallerClient).
+const lostCallerArgs = "FABCLIENT_LOST_CALLER_ARGS"
+
+// TestLostCallerClient is no test of its own: it is the client process TestBoundedClientOutlivesItsCaller signals.
+func TestLostCallerClient(t *testing.T) {
+	raw := os.Getenv(lostCallerArgs)
+	if raw == "" {
+		t.Skip("runs only as TestBoundedClientOutlivesItsCaller's child")
+	}
+	var args []string
+	if err := json.Unmarshal([]byte(raw), &args); err != nil {
+		t.Fatal(err)
+	}
+	os.Exit(run(args))
+}
+
+// A --cancel-on-exit client whose caller is gone leaves no job waiting for nobody.
+func TestBoundedClientOutlivesItsCaller(t *testing.T) {
+	t.Setenv("FAB_HOME", t.TempDir())
+	t.Setenv("FLEET_CHAT_NAME", "")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	repoDir, tree := initGitBranchRepo(t, "main")
+	rcpt, _ := json.Marshal(map[string]any{"outcome": "ACCEPTED", "receipt_id": "rcpt_lost", "commit_seq": 1})
+	var mu sync.Mutex
+	var submit, cancel map[string]any
+	waiting := make(chan struct{})
+	var once sync.Once
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		switch req["op"] {
+		case "source.check":
+			return map[string]any{"ok": true, "held": true, "tree": tree}, true
+		case "job.submit":
+			mu.Lock()
+			submit = req
+			mu.Unlock()
+			return map[string]any{"ok": true, "job": "job_lost", "project_id": "demo", "state": "ACCEPTED",
+				"receipt": string(rcpt), "replayed": false}, true
+		case "job.cancel":
+			mu.Lock()
+			cancel = req
+			mu.Unlock()
+			return map[string]any{"ok": true, "state": "CANCELLED"}, true
+		case "job.wait":
+			once.Do(func() { close(waiting) })
+			time.Sleep(50 * time.Millisecond)
+			mu.Lock()
+			ended := cancel != nil
+			mu.Unlock()
+			doc := map[string]any{"job_id": "job_lost", "terminal": ended, "revision": 1, "state": "ACCEPTED", "node": nil}
+			if ended {
+				doc["state"], doc["revision"] = "CANCELLED", 2
+			}
+			return map[string]any{"ok": true, "job": doc}, true
+		case "job.log":
+			return map[string]any{"ok": true, "text": base64.StdEncoding.EncodeToString(nil), "next": 0,
+				"eof": true, "total": 0, "stored": 0}, true
+		default:
+			return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION", "detail": fmt.Sprint(req["op"])}, true
+		}
+	})
+
+	args, _ := json.Marshal([]string{"test", "--client-root", rootDir, "--repo", repoDir, "--tree", tree,
+		"--cores", "1", "--quiet", "--cancel-on-exit", "--", "true"})
+	client := exec.Command(os.Args[0], "-test.run=^TestLostCallerClient$")
+	client.Env = append(os.Environ(), lostCallerArgs+"="+string(args))
+	callerEnd, clientEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.Stderr = clientEnd
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_ = clientEnd.Close()
+	ended := make(chan error, 1)
+	go func() { ended <- client.Wait() }()
+	select {
+	case <-waiting:
+	case err := <-ended:
+		t.Fatalf("the client ended before it followed its job: %v", err)
+	case <-time.After(30 * time.Second):
+		_ = client.Process.Kill()
+		t.Fatal("the client never followed its job")
+	}
+	_ = callerEnd.Close() // the caller is gone: nobody reads the client's stderr
+	if err := client.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	var end error
+	select {
+	case end = <-ended:
+	case <-time.After(30 * time.Second):
+		_ = client.Process.Kill()
+		t.Fatal("the client did not end after TERM")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if cancel == nil || fabclient.Str(cancel["job"]) != "job_lost" {
+		t.Errorf("TERM with stderr's reader gone: the client ended (%v) and sent no job.cancel; its job waits for nobody", end)
+	}
+	if _, kept := submit["keep_on_loss"]; kept {
+		t.Errorf("a --cancel-on-exit submit asked to be kept: %v", submit["keep_on_loss"])
 	}
 }

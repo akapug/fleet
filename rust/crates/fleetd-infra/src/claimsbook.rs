@@ -83,6 +83,20 @@ pub fn live(grant: &Value, now: f64) -> bool {
     grant.get("exp_wall").and_then(Value::as_f64).is_some_and(|end| end > now)
 }
 
+/// The checkouts the book holds a lane in, ended leases with the rest, sorted, each once. A lease names its repository's common
+/// git directory, so the checkout is the folder it stands in. No book names none.
+pub fn repositories(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let book = path(root)?;
+    let raw = match crate::fs::read_regular(&book) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", book.display())),
+    };
+    let doc: Map<String, Value> = serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", book.display()))?;
+    let tops: std::collections::BTreeSet<PathBuf> = doc.values().filter_map(|row| row.get("repo")?.as_str()?.strip_suffix("/.git")).map(PathBuf::from).collect();
+    Ok(tops.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

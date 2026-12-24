@@ -29,13 +29,14 @@ pub const SENDER: &str = crate::beaconcensus::SENDER;
 const COPY_TEXT_MAX: usize = 4000;
 
 /// Where a row addressed to `seat` goes while `seat` rests: None when it is not resting (no rest record, or one
-/// past its `until`, and no desired-down mark on its record), when `seats.rest_rows_to` is `hold`, or when no one
-/// but the seat and the sender is named. An unreadable rest record routes too: every waker holds on it as a rest.
-/// The target is the first name of duty 2's paging order (`fleetd_seats::lead::candidates`: the seat's room
-/// project's lead, the outbox project's lead, then `seats.integrator_seat`, each through its stand-in when it
-/// rests), then `stack.lead_seat`; the seat itself, the sender and a name `down` reads gone are passed over, so a
-/// lead never gets its own row back. `record` is the seat's register record. The record names no successor of its
-/// own; a lead that has moved is followed through its rename lineage by `candidates`.
+/// past its `until`, and no desired-down mark on its record), when `seats.rest_rows_to` is `hold`, when it rests
+/// for pace only, or when no one but the seat and the sender is named. An unreadable rest record routes too: every
+/// waker holds on it as a rest. The target is the first name of duty 2's paging order
+/// (`fleetd_seats::lead::candidates`: the seat's room project's lead, the outbox project's lead, then
+/// `seats.integrator_seat`, each through its stand-in when it rests), then `stack.lead_seat`; the seat itself, the
+/// sender and a name `down` reads gone are passed over, so a lead never gets its own row back. `record` is the
+/// seat's register record. The record names no successor of its own; a lead that has moved is followed through its
+/// rename lineage by `candidates`.
 pub(crate) fn target(store: &ChatStore, settings: &Settings, seat: &str, sender: &str, now: f64, record: &dyn Fn() -> Map<String, Value>, down: &dyn Fn(&str) -> bool) -> Option<String> {
     use fleetd_seats::duty::{ROWS_TO_DEFAULT, ROWS_TO_KEY};
     let mode = settings.foreign(ROWS_TO_KEY).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| ROWS_TO_DEFAULT.into());
@@ -43,15 +44,31 @@ pub(crate) fn target(store: &ChatStore, settings: &Settings, seat: &str, sender:
         return None;
     }
     let record = record();
-    if !crate::look::rest_of(store, seat, now).0 && fleetd_seats::wake::rest::down_of(&record).is_none() {
+    // A seat resting for pace answers its asks itself: nothing goes to another seat.
+    if fleetd_seats::wake::rest::down_of(&record).is_none() && (!crate::look::rest_of(store, seat, now).0 || crate::look::answers_only(store, settings, seat, now)) {
         return None;
     }
-    let setting = |key: &str| settings.foreign(key);
     let lead = settings.foreign("stack.lead_seat").and_then(|v| v.as_str().map(|s| s.trim().to_owned())).filter(|s| !s.is_empty());
-    fleetd_seats::lead::candidates(store.settings_root(), Some(&store.chat_dir), &record, &setting, now)
+    leads(store, settings, &record, now)
         .into_iter()
         .chain(lead)
         .find(|c| !recipient_matches(c, seat) && !recipient_matches(c, sender) && !down(c))
+}
+
+/// Duty 2's paging order for the seat of `record` (`fleetd_seats::lead::candidates`), read through chat's settings.
+pub(crate) fn leads(store: &ChatStore, settings: &Settings, record: &Map<String, Value>, now: f64) -> Vec<String> {
+    fleetd_seats::lead::candidates(store.settings_root(), Some(&store.chat_dir), record, &|key| settings.foreign(key), now)
+}
+
+/// Would `row` reach `seat` through its rest?
+pub(crate) fn admits(store: &ChatStore, settings: &Settings, seat: &str, row: &Map<String, Value>, now: f64) -> bool {
+    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let control = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| matches!(w, "HOLD" | "STOP"));
+    if !control && !crate::address::declared_act(text) {
+        return false;
+    }
+    let from = row.get("from").and_then(Value::as_str).unwrap_or("");
+    !from.is_empty() && leads(store, settings, &record_of(store, seat), now).iter().any(|lead| recipient_matches(lead, from))
 }
 
 /// The seat's register record where no seat side is bound (a machine writer, a front without duty 2): the chat store's

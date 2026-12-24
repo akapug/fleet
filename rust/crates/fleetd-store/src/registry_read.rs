@@ -219,19 +219,39 @@ fn meta_sig(m: &std::fs::Metadata) -> Sig {
     )
 }
 
-fn location_sig(path: &Path) -> Option<Sig> {
-    std::fs::metadata(path).ok().map(|m| meta_sig(&m))
+/// A path as one read of the list found it: its signature, when it was made, and where it really lay.
+#[derive(Clone)]
+struct Seen {
+    sig: Sig,
+    made: Option<std::time::SystemTime>,
+    real: Option<PathBuf>,
+}
+
+impl Seen {
+    fn of(meta: &std::fs::Metadata, real: Option<PathBuf>) -> Seen {
+        Seen { sig: meta_sig(meta), made: meta.created().ok(), real }
+    }
+
+    /// Does path still lead to it? A file made or removed in a folder moves only the folder's size and times. Then it
+    /// is the same folder when its number, the time it was made and its real place are the same; that costs a walk of
+    /// the path, so it is asked last.
+    fn still(&self, path: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else { return false };
+        let now = meta_sig(&meta);
+        let same = |a: &Sig| (a.0, a.1, a.2);
+        now == self.sig || meta.is_dir() && same(&now) == same(&self.sig) && meta.created().ok() == self.made && path.canonicalize().ok() == self.real
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct Resolutions {
-    deps: BTreeMap<PathBuf, Option<Sig>>,
+    deps: BTreeMap<PathBuf, Option<Seen>>,
 }
 
 impl Resolutions {
     /// Re-stat every consulted path; any move since the merge is a changed source.
     fn unchanged(&self) -> bool {
-        self.deps.iter().all(|(path, was)| location_sig(path) == *was)
+        self.deps.iter().all(|(path, was)| was.as_ref().map_or_else(|| std::fs::metadata(path).is_err(), |w| w.still(path)))
     }
 }
 
@@ -240,8 +260,10 @@ fn resolved(path: &str, deps: &mut Resolutions) -> Option<String> {
     if !p.is_absolute() {
         return None;
     }
-    deps.deps.insert(p.to_path_buf(), location_sig(p));
-    p.canonicalize().ok().map(|c| c.to_string_lossy().into_owned())
+    let meta = std::fs::metadata(p).ok();
+    let real = p.canonicalize().ok();
+    deps.deps.insert(p.to_path_buf(), meta.map(|m| Seen::of(&m, real.clone())));
+    real.map(|c| c.to_string_lossy().into_owned())
 }
 
 pub(crate) fn same_location(one: Option<&str>, other: Option<&str>, deps: &mut Resolutions) -> bool {
@@ -1001,7 +1023,7 @@ fn estimate_pyjson_bytes(root: &PyJson) -> usize {
 fn estimate_deps_bytes(deps: &Resolutions) -> usize {
     deps.deps
         .keys()
-        .map(|p| p.as_os_str().len().saturating_add(std::mem::size_of::<Option<Sig>>()).saturating_add(48))
+        .map(|p| p.as_os_str().len().saturating_add(p.as_os_str().len()).saturating_add(std::mem::size_of::<Option<Seen>>()).saturating_add(48))
         .sum()
 }
 
@@ -1048,9 +1070,9 @@ impl Registry {
     }
 
     fn source_witness(&self, path: &Path) -> Result<SourceWitness, RegistryUnknown> {
-        let lmeta = std::fs::symlink_metadata(path).map_err(|e| unknown(py_error_name(&e)))?;
+        let lmeta = std::fs::symlink_metadata(path).map_err(|e| unknown(fleetd_infra::unit_census::io_class(&e)))?;
         if lmeta.file_type().is_symlink() {
-            let tmeta = std::fs::metadata(path).map_err(|e| unknown(py_error_name(&e)))?;
+            let tmeta = std::fs::metadata(path).map_err(|e| unknown(fleetd_infra::unit_census::io_class(&e)))?;
             Ok(SourceWitness {
                 target: meta_sig(&tmeta),
                 link: Some(meta_sig(&lmeta)),
@@ -1270,14 +1292,6 @@ impl Registry {
     }
 }
 
-pub fn py_error_name(e: &std::io::Error) -> &'static str {
-    match e.kind() {
-        std::io::ErrorKind::NotFound => "FileNotFoundError",
-        std::io::ErrorKind::PermissionDenied => "PermissionError",
-        _ => "OSError",
-    }
-}
-
 fn open_regular(path: &Path) -> Result<File, std::io::Error> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -1355,6 +1369,42 @@ mod fold_cache_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// danger: refusal: a file made in a project's folder refuses every read of the project list, and so every land
+    #[test]
+    fn a_folder_that_gets_a_file_has_not_moved_and_one_that_is_another_folder_has() {
+        let scratch = Scratch::new("moved");
+        let [one, two, link] = ["one", "two", "link"].map(|n| scratch.0.join(n));
+        for dir in [&one, &two] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&one, &link).unwrap();
+        let read = |path: &Path| {
+            let mut deps = Resolutions::default();
+            resolved(path.to_str().unwrap(), &mut deps).unwrap();
+            deps
+        };
+        let (direct, linked) = (read(&one), read(&link));
+        fs::write(one.join(".merge_file_x"), "x").unwrap();
+        assert!(direct.unchanged() && linked.unchanged(), "a file came into the folder");
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&two, &link).unwrap();
+        assert!(!linked.unchanged(), "the name leads to another folder");
+        let renamed = read(&link);
+        fs::rename(&two, scratch.0.join("three")).unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(scratch.0.join("three"), &link).unwrap();
+        assert!(!renamed.unchanged(), "the same folder lies somewhere else");
+        fs::remove_dir_all(&one).unwrap();
+        assert!(!direct.unchanged(), "the folder is gone");
+        fs::create_dir(&one).unwrap();
+        // Many disks give the new folder the old one's number at once; here the old answer is given the new number, so any disk shows it.
+        let mut before = direct;
+        let new = fs::metadata(&one).unwrap();
+        let was = before.deps.values_mut().next().unwrap().as_mut().unwrap();
+        (was.sig.0, was.sig.1) = (new.dev(), new.ino());
+        assert!(!before.unchanged(), "a later folder of the same name and number");
     }
 
     #[test]

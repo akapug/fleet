@@ -1,0 +1,144 @@
+{
+  "about": "{at} is the at sign, so this file holds no address. needle, address: what both scans say of the line. The push refuses either; the commit refuses a needle and warns of an address.",
+  "needles": [
+    "{at}quuxmail.invalid",
+    "zorblesk-box",
+    "vex{at}example.invalid"
+  ],
+  "own": "vex{at}example.invalid",
+  "allow": {
+    "rows": [
+      {
+        "code": "EMAIL",
+        "path": "notes/",
+        "token": "desk{at}zorbl.invalid",
+        "why": "a public desk"
+      }
+    ]
+  },
+  "lines": [
+    {
+      "what": "a needle that is an address's ending, alone",
+      "line": "ask anyone {at}quuxmail.invalid",
+      "needle": true,
+      "address": false
+    },
+    {
+      "what": "the same in capitals",
+      "line": "ask anyone {at}QuuxMail.INVALID",
+      "needle": true,
+      "address": false
+    },
+    {
+      "what": "an address with that ending",
+      "line": "ask frob{at}quuxmail.invalid",
+      "needle": true,
+      "address": true
+    },
+    {
+      "what": "a needle inside a longer word",
+      "line": "on xzorblesk-boxy",
+      "needle": true,
+      "address": false
+    },
+    {
+      "what": "a needle's words apart",
+      "line": "on zorblesk box",
+      "needle": false,
+      "address": false
+    },
+    {
+      "what": "a needle in the allow file",
+      "path": "checks/leak-allow.json",
+      "line": "{\"rows\": [{\"code\": \"EMAIL\", \"path\": \"a.md\", \"token\": \"frob\", \"why\": \"zorblesk-box\"}]}",
+      "needle": true,
+      "address": false
+    },
+    {
+      "what": "the committer's own address, a needle",
+      "line": "by vex{at}example.invalid",
+      "needle": false,
+      "address": false
+    },
+    {
+      "what": "an address on no list",
+      "line": "ask frob{at}zorbl.invalid",
+      "needle": false,
+      "address": true
+    },
+    {
+      "what": "two addresses",
+      "line": "frob{at}zorbl.invalid, wug+x{at}mail.zorbl.invalid",
+      "needle": false,
+      "address": true
+    },
+    {
+      "what": "a no-reply address",
+      "line": "From: <noreply{at}zorbl.invalid>",
+      "needle": false,
+      "address": true
+    },
+    {
+      "what": "a git remote",
+      "line": "git{at}zorbl.invalid:a/b.git",
+      "needle": false,
+      "address": true
+    },
+    {
+      "what": "a reserved example address",
+      "line": "ask frob{at}example.com",
+      "needle": false,
+      "address": false
+    },
+    {
+      "what": "a host under the reserved one",
+      "line": "ask frob{at}mail.example.com",
+      "needle": false,
+      "address": true
+    },
+    {
+      "what": "an address the allow file admits",
+      "line": "ask Desk{at}zorbl.invalid",
+      "needle": false,
+      "address": false
+    },
+    {
+      "what": "the same address in another folder",
+      "path": "docs/a.md",
+      "line": "ask desk{at}zorbl.invalid",
+      "needle": false,
+      "address": true
+    },
+    {
+      "what": "a systemd unit",
+      "line": "systemctl start frob{at}one.service",
+      "needle": false,
+      "address": false
+    },
+    {
+      "what": "a systemd unit's drop-in folder",
+      "line": "ls frob{at}one.service.d",
+      "needle": false,
+      "address": false
+    },
+    {
+      "what": "a host with no dot",
+      "line": "ssh frob{at}zorbl",
+      "needle": false,
+      "address": false
+    },
+    {
+      "what": "no address",
+      "line": "frob at zorbl.invalid",
+      "needle": false,
+      "address": false
+    },
+    {
+      "what": "an address in the file's name",
+      "path": "notes/frob{at}zorbl.invalid.txt",
+      "line": "text",
+      "needle": false,
+      "address": true
+    }
+  ]
+}

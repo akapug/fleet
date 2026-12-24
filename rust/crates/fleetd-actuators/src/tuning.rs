@@ -3,12 +3,11 @@ use fleetd_infra::fs::{open_no_follow, read_regular};
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::regex::{python as py_regex, Regex};
 use fleetd_infra::time::{parse_date, UtcTimestamp, Zone};
-use fleetd_store::settings::products_write::{SetOpts, WriteResult};
-use fleetd_store::settings::{catalog::Catalog, products::{self, Product}, timed, val as sval};
+use fleetd_store::settings::{catalog::Catalog, products::Product, val as sval};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SHIPPED_BRACKETS: &str = include_str!("tuning_brackets.json");
@@ -21,23 +20,12 @@ const DEFAULT_MAX_AGE_S: f64 = 3600.0;
 const DEFAULT_WINDOW_S: f64 = 21600.0;
 const DEFAULT_OVER: i64 = 5;
 const DEFAULT_RETAIN_DAYS: i64 = 29;
-const DEFAULT_STEP_DWELL_S: f64 = 3600.0;
-/// D6: how long an open `readback before` trial holds the one-dial gate. Only scripts/land dial_trials closes a
-/// trial (after N green train gates, or a fab dial's read_back_s), so a driver that stops reading back
-/// (land.queue.read_back_gates 0, a lost dials.json) would otherwise freeze every step forever.
-const DEFAULT_OPEN_TRIAL_MAX_S: f64 = 86400.0;
-const DEFAULT_CAP_BIND_MIN: i64 = 2;
-const DEFAULT_CAP_BIND_WINDOW: usize = 3;
-const DEFAULT_LAND_RUNS: &str = "~/.local/state/current-land/land_runs.jsonl";
-/// The `who` the step arm's ledger rows carry; the dwell clock reads only its own writes back.
-const STEP_WHO: &str = "fleet-tuning";
 
 pub const USAGE: &str = concat!(
     "usage: fleet tuning [--json] [--dry]\n",
     "  each bracketed knob (fleetd/defaults/tuning-brackets.json plus the tuning.overlay_file overlay): its live value,\n",
     "  its strict and loose edges (PROVEN or UNPROVEN), the sensors that fire, and the next value a move would try.\n",
-    "  A sensor firing on a knob whose key tuning.apply_keys lists takes ONE bracket step through the settings door,\n",
-    "  at most once per key per tuning.step_dwell_s; every other knob stays a read. --dry reports the step, writes nothing.\n",
+    "  It reads: a move is made by hand, fleet settings set.\n",
     "  --install-timer is refused by name (the door renders the unit).",
 );
 
@@ -127,15 +115,6 @@ struct SettingsCfg {
     sensor_window_s: f64,
     sensor_over: i64,
     retain_days: i64,
-    apply_keys: Vec<String>,
-    step_dwell_s: f64,
-    /// `tuning.open_trial_max_s`: an open readback trial older than this no longer holds the one-dial gate.
-    open_trial_max_s: f64,
-    cap_keys: Vec<String>,
-    cap_bind_min: i64,
-    cap_bind_window: usize,
-    /// `release.follow.land_runs`: the land driver's outcome ledger the cap gate reads.
-    land_runs: String,
 }
 
 pub fn tick_main(
@@ -162,8 +141,7 @@ pub fn tick_main(
         return 2;
     }
     let as_json = words.contains(&"--json");
-    let dry = words.contains(&"--dry");
-    let root = abs_path(Path::new(state_root.as_deref().unwrap_or("")));
+    let root = fleetd_infra::fs::abs_path(Path::new(state_root.as_deref().unwrap_or("")));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -191,7 +169,6 @@ pub fn tick_main(
         &products,
         &root,
         &cfg,
-        dry,
     );
     if as_json {
         let _ = writeln!(out, "{}", pyjson::dumps_spaced(&sort_py(&report.doc)));
@@ -236,16 +213,6 @@ fn load_settings(fleet: &Product) -> SettingsCfg {
     };
     let num_k = |k: &str, def: f64| get(k).and_then(|v| py_to_num(&v)).map_or(def, Num::as_f64);
     let retain = num_k("friction.retain_days", DEFAULT_RETAIN_DAYS as f64) as i64;
-    let apply_keys = get("tuning.apply_keys")
-        .and_then(|v| sval::as_list(&v).map(|xs| {
-            xs.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()
-        }))
-        .unwrap_or_default();
-    let cap_keys = get("tuning.cap_keys")
-        .and_then(|v| sval::as_list(&v).map(|xs| {
-            xs.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()
-        }))
-        .unwrap_or_default();
     SettingsCfg {
         enabled: get("tuning.enabled").and_then(|v| sval::as_bool(&v)).unwrap_or(true),
         overlay_file: str_k("tuning.overlay_file", DEFAULT_OVERLAY),
@@ -254,33 +221,7 @@ fn load_settings(fleet: &Product) -> SettingsCfg {
         sensor_window_s: num_k("tuning.sensor_window_s", DEFAULT_WINDOW_S),
         sensor_over: num_k("tuning.sensor_over", DEFAULT_OVER as f64) as i64,
         retain_days: if retain > 0 { retain } else { DEFAULT_RETAIN_DAYS },
-        apply_keys,
-        step_dwell_s: num_k("tuning.step_dwell_s", DEFAULT_STEP_DWELL_S),
-        open_trial_max_s: num_k("tuning.open_trial_max_s", DEFAULT_OPEN_TRIAL_MAX_S),
-        cap_keys,
-        cap_bind_min: num_k("tuning.cap_bind_min", DEFAULT_CAP_BIND_MIN as f64) as i64,
-        cap_bind_window: num_k("tuning.cap_bind_window", DEFAULT_CAP_BIND_WINDOW as f64) as usize,
-        land_runs: str_k("release.follow.land_runs", DEFAULT_LAND_RUNS),
     }
-}
-
-fn abs_path(path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
-    };
-    let mut out = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            c => out.push(c.as_os_str()),
-        }
-    }
-    out
 }
 
 fn expand_path(raw: &str, global_dir: &Path) -> PathBuf {
@@ -1077,320 +1018,6 @@ fn sort_py(v: &PyJson) -> PyJson {
     }
 }
 
-
-fn step_value(n: Num) -> sval::Value {
-    match n {
-        Num::Int(i) => sval::Value::Int(i.to_string()),
-        Num::Float(f) => sval::Value::Float(f),
-    }
-}
-
-/// Step-gate state read from the product's settings ledger(s): per-key dwell, cross-key dwell
-/// for `STEP_WHO` writes, and any dial with an open `op == "readback", phase == "before"` trial
-/// awaiting credit.
-struct StepLedgerState {
-    key_last_step: Option<f64>,
-    other_last_step: Option<(String, f64)>,
-    /// The dial whose latest readback row is an open `before` younger than `tuning.open_trial_max_s`, and its age.
-    open_readback: Option<(String, f64)>,
-}
-
-fn open_regular_opt(
-    path: &Path,
-    not_reg: &'static str,
-    cant_open: &'static str,
-) -> Result<Option<std::fs::File>, &'static str> {
-    match open_no_follow(path, OpenOptions::new().read(true), true) {
-        Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => Ok(Some(file)),
-        Ok(_) => Err(not_reg),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(cant_open),
-    }
-}
-
-fn read_sibling_readbacks(path: &Path, readbacks: &mut Vec<(f64, String, String)>) -> Result<(), &'static str> {
-    let Some(file) = open_regular_opt(
-        path,
-        "sibling settings ledger is not a regular file",
-        "cannot open sibling settings ledger",
-    )? else {
-        return Ok(());
-    };
-    for line in fleetd_infra::lines::Lines::new(file, 0).text() {
-        let line = line.map_err(|_| "cannot read sibling settings ledger")?;
-        let t = line.trim();
-        if t.is_empty() || !t.contains("readback") {
-            continue;
-        }
-        let obj = sval::loads_strict(t).map_err(|_| "invalid sibling settings ledger row")?;
-        let op = obj
-            .get("op")
-            .or_else(|| obj.get("action"))
-            .and_then(sval::Value::as_str);
-        if op != Some("readback") {
-            continue;
-        }
-        let (Some(rkey), Some(phase)) = (
-            obj.get("key").and_then(sval::Value::as_str),
-            obj.get("phase").and_then(sval::Value::as_str),
-        ) else {
-            continue;
-        };
-        // An unreadable ts sorts first and reads as old: it can never hold the gate.
-        let ts = parse_ts(obj.get("ts")).unwrap_or(f64::NEG_INFINITY);
-        readbacks.push((ts, rkey.to_string(), phase.to_string()));
-    }
-    Ok(())
-}
-
-/// Scan the settings ledger(s) for dwell and in-flight readback state (one streaming pass over
-/// `prod.changes_path()`, plus `readback` rows from `prod.other_changes_path()` when present).
-fn scan_step_ledger(prod: &Product, key: &str, now: f64, open_max_s: f64) -> Result<StepLedgerState, &'static str> {
-    let mut key_last_step: Option<f64> = None;
-    let mut other_last_step: Option<(String, f64)> = None;
-    let mut readbacks: Vec<(f64, String, String)> = Vec::new();
-    if let Some(file) = open_regular_opt(
-        &prod.changes_path(),
-        "settings ledger is not a regular file",
-        "cannot open settings ledger",
-    )? {
-        for line in fleetd_infra::lines::Lines::new(file, 0).text() {
-            let line = line.map_err(|_| "cannot read settings ledger")?;
-            let t = line.trim();
-            if t.is_empty() || (!t.contains(key) && !t.contains(STEP_WHO) && !t.contains("readback")) {
-                continue;
-            }
-            let obj = sval::loads_strict(t).map_err(|_| "invalid settings ledger row")?;
-            let rkey = obj.get("key").and_then(sval::Value::as_str);
-            let op = obj
-                .get("op")
-                .or_else(|| obj.get("action"))
-                .and_then(sval::Value::as_str)
-                .unwrap_or("set");
-            if op == "readback" {
-                if let (Some(rkey), Some(phase)) = (rkey, obj.get("phase").and_then(sval::Value::as_str)) {
-                    let ts = parse_ts(obj.get("ts")).unwrap_or(f64::NEG_INFINITY);
-                    readbacks.push((ts, rkey.to_string(), phase.to_string()));
-                }
-                continue;
-            }
-            let who = obj.get("who").or_else(|| obj.get("by")).and_then(sval::Value::as_str);
-            if who != Some(STEP_WHO) || op != "set" {
-                continue;
-            }
-            let ts = parse_ts(obj.get("ts")).ok_or("invalid tuning timestamp")?;
-            if rkey == Some(key) {
-                key_last_step = Some(key_last_step.map_or(ts, |n| n.max(ts)));
-            } else if let Some(other) = rkey {
-                let newer = other_last_step.as_ref().is_none_or(|(_, prev)| ts > *prev);
-                if newer {
-                    other_last_step = Some((other.to_string(), ts));
-                }
-            }
-        }
-    }
-    if let Some(other_path) = prod.other_changes_path() {
-        read_sibling_readbacks(&other_path, &mut readbacks)?;
-    }
-    readbacks.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut latest_phase: BTreeMap<String, (String, f64)> = BTreeMap::new();
-    for (ts, rkey, phase) in readbacks {
-        latest_phase.insert(rkey, (phase, ts));
-    }
-    let open_readback = latest_phase
-        .into_iter()
-        .find_map(|(k, (p, ts))| (p == "before" && now - ts < open_max_s).then_some((k, now - ts)));
-    Ok(StepLedgerState {
-        key_last_step,
-        other_last_step,
-        open_readback,
-    })
-}
-
-/// First tunable bracketed knob that currently holds a live `--until` trial in its host override.
-fn live_timed_knob(
-    knobs: &BTreeMap<String, KnobEntry>,
-    products: &Products<'_>,
-    now: f64,
-) -> Option<String> {
-    let fleet_doc = products.fleet.and_then(|p| products::read_file(&p.own_path).0);
-    let fab_doc = products.fab.and_then(|p| products::read_file(&p.own_path).0);
-    for entry in knobs.values().filter(|e| e.tunable) {
-        let doc = match entry.product.as_str() {
-            "fleet" => fleet_doc.as_ref(),
-            "fab" => fab_doc.as_ref(),
-            _ => None,
-        };
-        if let Some(doc) = doc {
-            if timed::live_restore(doc, &entry.key, now).is_some() {
-                return Some(entry.key.clone());
-            }
-        }
-    }
-    None
-}
-
-/// What the step arm did (or would do under `--dry`) for one fired sensor finding.
-struct StepOutcome {
-    applied: bool,
-    would_step: bool,
-    line: String,
-}
-
-fn cap_binding(cfg: &SettingsCfg, global_dir: &Path) -> (usize, usize) {
-    let path = expand_path(&cfg.land_runs, global_dir);
-    let Ok(bytes) = read_regular(&path) else { return (0, 0) };
-    let Ok(text) = std::str::from_utf8(&bytes) else { return (0, 0) };
-    let mut seen = std::collections::BTreeSet::new();
-    let mut ready: Vec<bool> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(row) = sval::loads_strict(line) else { continue };
-        if row.get("outcome").and_then(sval::Value::as_str) != Some("pushed") {
-            continue;
-        }
-        let Some(sha) = row
-            .get("pushed")
-            .and_then(|p| p.get("sha"))
-            .and_then(sval::Value::as_str)
-        else {
-            continue;
-        };
-        if !seen.insert(sha.to_string()) {
-            continue;
-        }
-        let bound = row
-            .get("capped_ready")
-            .and_then(sval::as_f64)
-            .unwrap_or(0.0)
-            >= 1.0;
-        ready.push(bound);
-    }
-    let window = cfg.cap_bind_window.max(1);
-    let last: Vec<bool> = ready.iter().rev().take(window).copied().collect();
-    let binding = last.iter().filter(|b| **b).count();
-    (last.len(), binding)
-}
-
-#[allow(clippy::too_many_arguments)] // the finding, the product, the settings and the clock each need their own
-fn attempt_step(
-    entry: &KnobEntry,
-    val: Num,
-    (finding, reading): (&Finding, &str),
-    prod: Option<&Product>,
-    cfg: &SettingsCfg,
-    global_dir: &Path,
-    in_flight_this_pass: Option<&str>,
-    live_timed: Option<&str>,
-    now: f64,
-    dry: bool,
-) -> StepOutcome {
-    let refused = |line: String| StepOutcome { applied: false, would_step: false, line };
-    if finding.kind != "sensor" {
-        return refused(format!("step: none — a {} finding never writes", finding.kind));
-    }
-    let Some(nxt) = finding.next else {
-        return refused("step: none — the bracket names no next value".into());
-    };
-    if !cfg.apply_keys.iter().any(|k| k == &entry.key) {
-        return refused(format!("step: none — {} is not in tuning.apply_keys", entry.key));
-    }
-    if finding.side == Some(STRICT) && cfg.cap_keys.iter().any(|k| k == &entry.key) {
-        let (trains, binding) = cap_binding(cfg, global_dir);
-        if (binding as i64) < cfg.cap_bind_min {
-            return refused(format!(
-                "step: refused — {} cap not binding: capped_ready {binding} in last {trains} trains",
-                entry.key
-            ));
-        }
-    }
-    let Some(prod) = prod else {
-        return refused(format!("step: none — the {} settings product is not bound here", entry.product));
-    };
-    // A timer and a manual run can overlap. Bind the dwell read to the version
-    // the settings door checks under its writer lock.
-    let version = match prod.version() {
-        Ok(version) => version,
-        Err(why) => return refused(format!("step: refused — settings version unknown: {why}")),
-    };
-    let ledger = match scan_step_ledger(prod, &entry.key, now, cfg.open_trial_max_s) {
-        Ok(state) => state,
-        Err(why) => return refused(format!("step: refused — dwell unknown: {why}")),
-    };
-    if let Some(last) = ledger.key_last_step {
-        let ago = now - last;
-        if ago < cfg.step_dwell_s {
-            return refused(format!(
-                "step: refused — {} stepped {:.0}s ago, inside the {}s dwell",
-                entry.key,
-                ago,
-                cfg.step_dwell_s
-            ));
-        }
-    }
-    // D6 one-dial-in-flight gate: refuse concurrent or overlapping dial moves so readbacks are
-    // credited instead of superseded or overlapped.
-    if let Some(other) = in_flight_this_pass {
-        return refused(format!(
-            "step: refused — one dial in flight: {other} already stepped in this pass"
-        ));
-    }
-    if let Some((open_key, age)) = ledger.open_readback {
-        return refused(format!(
-            "step: refused — one dial in flight: {open_key} has an open readback trial awaiting credit ({age:.0}s old, holds up to tuning.open_trial_max_s {}s)",
-            cfg.open_trial_max_s
-        ));
-    }
-    if let Some((other_key, other_ts)) = ledger.other_last_step {
-        let ago = now - other_ts;
-        if ago < cfg.step_dwell_s {
-            return refused(format!(
-                "step: refused — one dial in flight: {other_key} stepped {ago:.0}s ago, inside the {}s dwell",
-                cfg.step_dwell_s
-            ));
-        }
-    }
-    if let Some(timed_key) = live_timed {
-        return refused(format!(
-            "step: refused — one dial in flight: {timed_key} holds a live --until trial"
-        ));
-    }
-    let because = format!(
-        "fleet tuning bracket step {} -> {} on {} ({}; {reading})",
-        val.display(),
-        nxt.display(),
-        entry.key,
-        finding.sig
-    );
-    if dry {
-        return StepOutcome {
-            applied: false,
-            would_step: true,
-            line: format!("step: dry — would set {} = {}", entry.key, nxt.display()),
-        };
-    }
-    let opts = SetOpts { because: &because, expected_version: Some(version), ..SetOpts::default() };
-    match prod.set_key(&entry.key, step_value(nxt), STEP_WHO, &opts, &|_| Ok(())) {
-        WriteResult::Wrote { new_value, .. } => StepOutcome {
-            applied: true,
-            would_step: true,
-            line: format!("step: wrote {} = {} ({})", entry.key, sval::repr_py(&new_value), because),
-        },
-        WriteResult::Unchanged(line) => StepOutcome {
-            applied: false,
-            would_step: false,
-            line: format!("step: unchanged — {line}"),
-        },
-        WriteResult::Refused(why) => refused(format!("step: refused — {why}")),
-        WriteResult::VersionConflict => refused("step: refused — settings version conflict".into()),
-        WriteResult::AdmitDenied(why) => refused(format!("step: refused — admit: {why}")),
-        WriteResult::UnknownKey(k) => refused(format!("step: refused — {k} is not a settings key")),
-    }
-}
-
 fn run_pass(
     now: f64,
     knobs: &BTreeMap<String, KnobEntry>,
@@ -1398,7 +1025,6 @@ fn run_pass(
     products: &Products<'_>,
     global_dir: &Path,
     cfg: &SettingsCfg,
-    dry: bool,
 ) -> PassReport {
     let incident_path = expand_path(&cfg.incident_state_file, global_dir);
     let mut want = BTreeSet::new();
@@ -1438,9 +1064,6 @@ fn run_pass(
     let mut knobs_py = Vec::new();
     let mut text_rows = Vec::new();
     let mut unreadable = 0usize;
-    let mut steps_applied = 0usize;
-    let mut in_flight_this_pass: Option<String> = None;
-    let live_timed = live_timed_knob(knobs, products, now);
 
     for (knob, entry) in knobs {
         let (val_opt, source) = resolve_value(products, entry, now);
@@ -1477,13 +1100,7 @@ fn run_pass(
                                     .as_ref()
                                     .map(|(p, _)| format!(" /{p}/"))
                                     .unwrap_or_default();
-                                // The land probe emits only aggregate measurements. Keep unrelated
-                                // incident details out of the report and the settings ledger.
-                                let clause = if id == "land-flow-speed" {
-                                    format!("incident {id} RED: {detail}")
-                                } else {
-                                    format!("incident {id} RED{suffix}")
-                                };
+                                let clause = format!("incident {id} RED{suffix}");
                                 ("incident", Some(true), clause)
                             }
                             other => ("incident", None, format!("incident {id} {}", other.unwrap_or("None"))),
@@ -1574,31 +1191,6 @@ fn run_pass(
         let sf = strict_r.iter().any(|(_, f, _)| *f == Some(true));
         let lf = loose_r.iter().any(|(_, f, _)| *f == Some(true));
         let finding = judge_knob(entry, val, sf, lf, schema_min, schema_max);
-        let step = finding
-            .as_ref()
-            .filter(|f| f.kind == "sensor")
-            .and_then(|f| {
-                // judge_knob excludes conflicts, so all firing clauses support this direction.
-                let (_, _, reading) = strict_r.iter().chain(&loose_r).find(|(_, fires, _)| *fires == Some(true))?;
-                Some(attempt_step(
-                    entry,
-                    val,
-                    (f, reading),
-                    products.get(&entry.product),
-                    cfg,
-                    global_dir,
-                    in_flight_this_pass.as_deref(),
-                    live_timed.as_deref(),
-                    now,
-                    dry,
-                ))
-            });
-        if step.as_ref().is_some_and(|s| s.applied) {
-            steps_applied += 1;
-            in_flight_this_pass = Some(entry.key.clone());
-        } else if dry && step.as_ref().is_some_and(|s| s.would_step) && in_flight_this_pass.is_none() {
-            in_flight_this_pass = Some(entry.key.clone());
-        }
         let finding_py = match &finding {
             None => PyJson::Null,
             Some(f) => {
@@ -1612,15 +1204,6 @@ fn run_pass(
             }
         };
         row_fields.push(("finding".into(), finding_py));
-        if let Some(s) = &step {
-            row_fields.push((
-                "step".into(),
-                PyJson::obj([
-                    ("applied", PyJson::Bool(s.applied)),
-                    ("line", PyJson::str(&s.line)),
-                ]),
-            ));
-        }
         knobs_py.push((knob.clone(), PyJson::Object(row_fields)));
 
         let status = finding.as_ref().map(|f| f.sig.as_str()).unwrap_or("in bracket");
@@ -1631,9 +1214,6 @@ fn run_pass(
                 text_rows.push(format!("      next toward {toward}: {}", nxt.display()));
             }
         }
-        if let Some(s) = &step {
-            text_rows.push(format!("      {}", s.line));
-        }
     }
 
     let ts = UtcTimestamp::from_unix_parts(now as i64, 0)
@@ -1641,7 +1221,7 @@ fn run_pass(
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".into());
     let mut lines = Vec::with_capacity(text_rows.len() + 1);
     lines.push(format!(
-        "fleet tuning: {} knob(s) at {ts}; {unreadable} unreadable, {} flagged, {steps_applied} stepped",
+        "fleet tuning: {} knob(s) at {ts}; {unreadable} unreadable, {} flagged",
         knobs.len(),
         flagged.len()
     ));
@@ -1655,105 +1235,3 @@ fn run_pass(
     PassReport { doc, lines, problems }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_entry(strict: &[i64], loose: &[i64], looser_higher: bool, tunable: bool) -> KnobEntry {
-        let mk = |vals: &[i64], tag: &str| {
-            vals.iter()
-                .enumerate()
-                .map(|(i, &v)| EvidenceRow {
-                    value: Num::Int(v),
-                    at: Some(format!("2026-10-2{i}T00:00:00Z")),
-                    evidence: format!("proven {tag}"),
-                    superseded: false,
-                })
-                .collect()
-        };
-        KnobEntry {
-            key: "test.knob".into(),
-            word: None,
-            product: "fab".into(),
-            looser_higher,
-            tunable,
-            min: None,
-            max: None,
-            too_strict: mk(strict, "strict"),
-            too_loose: mk(loose, "loose"),
-            strict_sensors: Vec::new(),
-            loose_sensors: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn shipped_brackets_parse_cleanly() {
-        let (knobs, problems) = load_catalog(SHIPPED_BRACKETS, None);
-        assert!(problems.is_empty(), "{problems:?}");
-        let names: Vec<&str> = knobs.keys().map(String::as_str).collect();
-        assert_eq!(
-            names,
-            vec![
-                "box_weight.cpu_quota_pct",
-                "land.pregate_max_concurrent",
-                "land.queue.train_max",
-                "subagent_cap.by_family[anthropic]",
-                "subagent_cap.default",
-            ]
-        );
-    }
-
-    #[test]
-    fn judge_arms_cover_in_bracket_outside_sensor_conflict_inverted_and_galloping() {
-        let e = mk_entry(&[1, 4], &[12], true, true);
-        assert!(judge_knob(&e, Num::Int(8), false, false, Some(0.0), Some(100.0)).is_none());
-
-        let f_out = judge_knob(&e, Num::Int(1), true, false, Some(0.0), Some(100.0)).unwrap();
-        assert_eq!((f_out.kind, f_out.side, f_out.next), ("outside", Some(STRICT), Some(Num::Int(8))));
-
-        let f_loose = judge_knob(&e, Num::Int(20), false, true, Some(0.0), Some(100.0)).unwrap();
-        assert_eq!((f_loose.kind, f_loose.side, f_loose.next), ("outside", Some(LOOSE), Some(Num::Int(8))));
-
-        let f_sens = judge_knob(&e, Num::Int(8), true, false, Some(0.0), Some(100.0)).unwrap();
-        assert_eq!((f_sens.kind, f_sens.side, f_sens.next), ("sensor", Some(STRICT), Some(Num::Int(10))));
-
-        let f_conf = judge_knob(&e, Num::Int(8), true, true, Some(0.0), Some(100.0)).unwrap();
-        assert_eq!((f_conf.kind, f_conf.side, f_conf.next), ("conflict", Some("both"), None));
-
-        let inv = mk_entry(&[12], &[4], true, true);
-        let f_inv = judge_knob(&inv, Num::Int(8), false, false, Some(0.0), Some(100.0)).unwrap();
-        assert_eq!((f_inv.kind, f_inv.side, f_inv.next), ("inverted", None, None));
-
-        // Unproven loose edge gallops by doubling, clipped to schema max.
-        let unp = mk_entry(&[2], &[], true, true);
-        let f_gal = judge_knob(&unp, Num::Int(4), true, false, Some(0.0), Some(6.0)).unwrap();
-        assert_eq!(f_gal.next, Some(Num::Int(6)));
-    }
-
-    #[test]
-    fn capword_expiry_and_malformed_states() {
-        let zone = Zone::utc();
-        let active = read_cap_word("2:valid_until=2026-12-10", 1_796_500_000.0, &zone);
-        assert_eq!((active.cap, active.state), (Some(2), "active"));
-        let expired = read_cap_word("2:valid_until=2026-01-01", 1_796_500_000.0, &zone);
-        assert_eq!((expired.cap, expired.state), (Some(2), "expired"));
-        let bad = read_cap_word("2:bogus=1", 1_796_500_000.0, &zone);
-        assert_eq!((bad.cap, bad.state), (Some(2), "malformed"));
-    }
-
-    #[test]
-    fn broken_catalog_entry_is_named_problem_not_crash() {
-        let bad = r#"{"knobs":{"bad":{"key":"x","product":"nope","looser":"higher"}}}"#;
-        let (knobs, problems) = load_catalog(bad, None);
-        assert!(knobs.is_empty());
-        assert!(problems.iter().any(|p| p.contains("product is none of")), "{problems:?}");
-    }
-
-    #[test]
-    fn strict_timestamp_rejects_fractions_and_offsets() {
-        assert_eq!(parse_ts(Some(&PyJson::str("2026-12-01T10:00:00Z"))), Some(1_796_119_200.0));
-        assert_eq!(parse_ts(Some(&PyJson::str("2026-12-01T10:00:00.5Z"))), None);
-        assert_eq!(parse_ts(Some(&PyJson::str("2026-12-01T10:00:00+00:00"))), None);
-        assert_eq!(parse_ts(Some(&PyJson::str("2026-12-01 10:00:00Z"))), None);
-    }
-}

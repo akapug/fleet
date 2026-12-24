@@ -9,14 +9,13 @@
 use crate::home;
 use crate::recipe::{self, Lookup, Settings};
 use crate::Error;
-use fleetd_infra::fs::configwrite;
+use fleetd_infra::fs::configwrite::{self, Unsaved};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 const VENDOR_TRUST_KEY: &str = "seats.vendor_cli_trust_file";
-const ATTEMPTS: u32 = 3;
 /// `_git_says`'s `timeout=20`.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -118,8 +117,7 @@ pub fn ensure_agy_workspace(
 ) -> Result<Option<PathBuf>, Error> {
     if vendor_cli(record).as_deref() != Some("agy") { return Ok(None); }
     let (path, worktree, backups) = (real_or(&trust_file(home, "agy")?), vendor_worktree(record)?, home.backups_dir()?);
-    for _attempt in 0..ATTEMPTS {
-        let got = configwrite::read(&path).map_err(|e| Error::unreadable(format!("{} will not read: {}", path.display(), e.message)))?;
+    save_trust(&path, "json", "its trust file", &backups, |got| {
         let mut doc: serde_json::Value = if got.exists {
             let doc: serde_json::Value = serde_json::from_str(&got.content)
                 .map_err(|e| Error::refused(format!("{} is not JSON ({e})", path.display())))?;
@@ -135,13 +133,21 @@ pub fn ensure_agy_workspace(
         next.push(serde_json::Value::String(worktree_text));
         doc["trustedWorkspaces"] = serde_json::Value::Array(next);
         let text = serde_json::to_string_pretty(&doc).map_err(|e| Error::unreadable(format!("the trust document will not encode: {e}")))?;
-        match configwrite::write(&path, &format!("{text}\n"), &got.revision, "json", &backups) {
-            Ok(done) => return Ok(Some(done.path)),
-            Err(e) if e.is_conflict() => continue,
-            Err(e) => return Err(Error::refused(format!("{}: its trust file could not be written: {}", path.display(), e.message))),
-        }
-    }
-    Err(Error::refused(format!("{} changed under each of {ATTEMPTS} writes; its trust file was left alone", path.display())))
+        Ok(Some(format!("{text}\n")))
+    })
+}
+
+/// Bring the trust file at `path` to the text `change` answers ([`configwrite::update`]): the path when it was written.
+/// `what` names the entry in a refusal.
+// writes: ~/.gemini/antigravity-cli/settings.json, ~/.grok/trusted_folders.toml; asked fleet seat start
+fn save_trust(
+    path: &Path, typ: &str, what: &str, backups: &Path, change: impl FnMut(&configwrite::Read) -> Result<Option<String>, Error>,
+) -> Result<Option<PathBuf>, Error> {
+    configwrite::update(path, typ, backups, change).map(|wrote| wrote.map(|w| w.path)).map_err(|why| match why {
+        Unsaved::Change(why) => why,
+        Unsaved::Read(e) => Error::unreadable(format!("{} will not read: {}", path.display(), e.message)),
+        Unsaved::Write(e) => Error::refused(format!("{}: {what} could not be written: {}", path.display(), e.message)),
+    })
 }
 
 pub fn launch_target(start: &recipe::Start) -> Result<PathBuf, Error> {
@@ -278,8 +284,7 @@ pub fn ensure_grok_trust(
         return Err(Error::refused(format!("{seat}: its checkout path holds a control character; grok's trust entry is not written")));
     }
     let (path, backups) = (trust_file(home, "grok")?, home.backups_dir()?);
-    for _attempt in 0..ATTEMPTS {
-        let got = configwrite::read(&path).map_err(|e| Error::unreadable(format!("{} will not read: {}", path.display(), e.message)))?;
+    save_trust(&path, "toml", "grok's trust entry", &backups, |got| {
         let text = if got.exists { got.content.as_str() } else { "" };
         let doc: toml::Table = toml::from_str(text)
             .map_err(|e| Error::refused(format!("{} is not TOML ({e}); left unchanged", path.display())))?;
@@ -296,13 +301,8 @@ pub fn ensure_grok_trust(
         }
         let block = format!("[folders.{}]\ntrusted = true\ndecided_at = {}\n", toml_key(&folder_key), unix_now());
         let content = if text.trim().is_empty() { block } else { format!("{}\n\n{block}", text.trim_end_matches('\n')) };
-        match configwrite::write(&path, &content, &got.revision, "toml", &backups) {
-            Ok(done) => return Ok(Some(done.path)),
-            Err(e) if e.is_conflict() => continue,
-            Err(e) => return Err(Error::refused(format!("{}: grok's trust entry could not be written: {}", path.display(), e.message))),
-        }
-    }
-    Err(Error::refused(format!("{} changed under each of {ATTEMPTS} writes; its trust file was left alone", path.display())))
+        Ok(Some(content))
+    })
 }
 
 pub fn vendor_trust_at_launch(
@@ -336,6 +336,7 @@ pub fn opencode_config_dir(
     Ok(target)
 }
 
+// writes: fleet's own
 pub fn ensure_opencode_config(
     record: &serde_json::Map<String, serde_json::Value>,
     settings: &dyn Settings,

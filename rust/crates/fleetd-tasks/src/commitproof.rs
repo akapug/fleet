@@ -176,6 +176,18 @@ pub fn path_ref(text: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
 }
 
+/// The repo-relative path a row's ref names for the commit door, or None when it names none.
+pub(crate) fn named_path(text: &str) -> Option<String> {
+    let mut t = text;
+    while let Some((path, at)) = t.rsplit_once(':') {
+        if at.is_empty() || !at.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b',') {
+            break;
+        }
+        t = path;
+    }
+    path_ref(t).then(|| t.to_owned())
+}
+
 pub(crate) fn named_paths(row: &Row) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for r in row.get("refs").and_then(Value::as_array).into_iter().flatten() {
@@ -184,8 +196,10 @@ pub(crate) fn named_paths(row: &Row) -> Vec<String> {
             Value::Number(_) => r.to_string(),
             _ => continue,
         };
-        if path_ref(&t) && !out.iter().any(|p| p == &t) {
-            out.push(t);
+        if let Some(path) = named_path(&t) {
+            if !out.iter().any(|p| p == &path) {
+                out.push(path);
+            }
         }
     }
     out
@@ -367,6 +381,20 @@ pub fn row_lanes(row: &Row) -> Vec<String> {
     out
 }
 
+fn bound_lane_names(repos: &[Where], row_id: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(row_id) = row_id else { return out };
+    for at in repos {
+        let Some((_, common)) = vcs::common_of(&at.path) else { continue };
+        for (lane, task) in crate::paused::lane_bindings(&common) {
+            if task == row_id && !out.iter().any(|x| x == &lane) {
+                out.push(lane);
+            }
+        }
+    }
+    out
+}
+
 /// A lane ref with a dotted name is not also a path. Claims and prefix mappings locate repositories; they do not
 /// declare the row's scope. Validate the full ref before passing it to Git (no revision expressions).
 fn close_scope(row: &Row) -> (Vec<String>, Vec<String>) {
@@ -381,14 +409,6 @@ fn close_scope(row: &Row) -> (Vec<String>, Vec<String>) {
 pub(crate) fn has_close_scope(row: &Row) -> bool {
     let (paths, lanes) = close_scope(row);
     !paths.is_empty() || !lanes.is_empty()
-}
-
-fn git_config_task_lanes(checkout: &Path, row_id: &str) -> Vec<String> {
-    let Some((_, common)) = vcs::common_of(checkout) else { return Vec::new() };
-    crate::paused::lane_bindings(&common)
-        .into_iter()
-        .filter_map(|(lane, task)| (task == row_id).then_some(lane))
-        .collect()
 }
 
 /// Candidate checkouts and bound lane names recorded by `fab work claim` (in `<root>/<claims_file>` and in git config
@@ -412,6 +432,21 @@ fn claim_repos_and_lanes(
             lanes.push(lane);
         }
     };
+    let mut cfg_lanes_by_common: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut lookup_cfg_lanes = |checkout: &Path, id: &str| -> Vec<String> {
+        let Some((_, common)) = vcs::common_of(checkout) else {
+            return Vec::new();
+        };
+        cfg_lanes_by_common
+            .entry(common.clone())
+            .or_insert_with(|| {
+                crate::paused::lane_bindings(&common)
+                    .into_iter()
+                    .filter_map(|(lane, task)| (task == id).then_some(lane))
+                    .collect()
+            })
+            .clone()
+    };
     if let Ok(bytes) = crate::custody::read_no_follow(&root.join(claims_file)) {
         if let Ok(Value::Object(rows)) = fleetd_infra::json::decode::<Value>(&bytes) {
             let mut keys: Vec<&String> = rows.keys().collect();
@@ -427,7 +462,7 @@ fn claim_repos_and_lanes(
                     .filter(|l| !l.is_empty());
                 let matched_lane = claim_lane.is_some_and(|l| known_lanes.iter().any(|k| k == l));
                 let matched_grant_task = row_id.is_some_and(|id| grant.get("task").and_then(Value::as_str) == Some(id));
-                let cfg_lanes = row_id.map(|id| git_config_task_lanes(&checkout, id)).unwrap_or_default();
+                let cfg_lanes = row_id.map(|id| lookup_cfg_lanes(&checkout, id)).unwrap_or_default();
                 if matched_lane || matched_grant_task || !cfg_lanes.is_empty() {
                     push_repo(checkout);
                     if let Some(l) = claim_lane.filter(|_| matched_lane || matched_grant_task) {
@@ -447,10 +482,15 @@ fn claim_repos_and_lanes(
             if !seen_common.insert(common.clone()) {
                 continue;
             }
-            let cfg_lanes: Vec<String> = crate::paused::lane_bindings(&common)
-                .into_iter()
-                .filter_map(|(lane, task)| (task == id).then_some(lane))
-                .collect();
+            let cfg_lanes = cfg_lanes_by_common
+                .entry(common.clone())
+                .or_insert_with(|| {
+                    crate::paused::lane_bindings(&common)
+                        .into_iter()
+                        .filter_map(|(lane, task)| (task == id).then_some(lane))
+                        .collect()
+                })
+                .clone();
             if !cfg_lanes.is_empty() {
                 push_repo(checkout);
                 for l in cfg_lanes {
@@ -523,6 +563,16 @@ fn checkout(projects: &serde_json::Map<String, Value>, project: &str) -> Option<
     projects.get(project).and_then(|r| r.get("path")).and_then(Value::as_str).map(PathBuf::from).filter(|p| p.is_dir())
 }
 
+/// The checkouts a project's commits live in: its registered one and its declared extra ones; none when the registry does
+/// not read or names none. `union_fab_home` is the `tasks.fab_home` setting.
+pub(crate) fn project_checkouts(root: &Path, project: &str, union_fab_home: &str) -> Vec<PathBuf> {
+    let Ok(projects) = read_projects(root) else { return Vec::new() };
+    let Some(registered) = checkout(&projects, project) else { return Vec::new() };
+    let declared = project_override_list(&fab_home_for(root, union_fab_home), root, Some(project), EXTRA_REPOS_KEY);
+    let extras = extra_repos(root, &projects, project, &declared);
+    std::iter::once(registered).chain(extras.into_iter().map(|(path, _)| path)).collect()
+}
+
 fn registered_checkouts(projects: &serde_json::Map<String, Value>) -> Vec<PathBuf> {
     let mut keys: Vec<&String> = projects.keys().collect();
     keys.sort();
@@ -573,7 +623,7 @@ fn project_setting_list(root: &Path, project: &str, key: &str) -> Vec<String> {
 /// Resolve the fab home for `root`, honoring `tasks.fab_home` (`st.union_fab_home`) when set and otherwise matching
 /// `SettingsDuty::new(root)` (`fleetd_infra::fabhome::for_global(root)`), so sandboxed fronts and isolated tests stay
 /// inside their own fab home instead of reading process-global `$HOME/.fab`.
-pub(crate) fn fab_home_for(root: &Path, union_fab_home: &str) -> PathBuf {
+pub fn fab_home_for(root: &Path, union_fab_home: &str) -> PathBuf {
     fab_home_for_in(root, union_fab_home, &fleetd_infra::fabhome::process_env)
 }
 
@@ -732,19 +782,21 @@ pub(crate) fn proved(sha: String, shas: Vec<String>, trunk: String, trunk_sha: S
 enum Fit<'a> {
     Observation(Option<&'a str>),
     Close(Vec<String>),
+    UnscopedClose(Vec<String>),
     // Only for an unscoped proposal or its matching lead confirmation. Still prove trunk ancestry.
     LeadReview,
 }
 
-fn prove(tokens: &[String], repos: &[Where], paths: &[String], fit: Fit<'_>, git: &Git) -> Result<Option<Value>, String> {
-    let accepted = match fit {
+fn prove(tokens: &[String], repos: &[Where], paths: &[String], fit: Fit<'_>, git: &Git, file_bytes: usize) -> Result<Option<Value>, String> {
+    let accepted = match &fit {
         Fit::Observation(_) => ACCEPTED,
         Fit::LeadReview => "Each cited commit must be on the trunk; a row without scope needs project lead confirmation.",
         Fit::Close(_) => "Each cited commit must be on the trunk and touch a path named by the row or be authored on its recorded lane.",
+        Fit::UnscopedClose(_) => "Each cited commit must be on the trunk and touch a path named by the row, be authored on a lane the door's sensors bind to this row, or be a land merge whose second parent was authored on such a lane.",
     };
     let mut looked: Vec<String> = Vec::new();
     for at in repos {
-        match prove_in(&at.path, tokens, paths, at.branch.as_deref(), &fit, git) {
+        match prove_in(&at.path, tokens, paths, at.branch.as_deref(), &fit, git, file_bytes) {
             Verdict::Ok(record) => return Ok(Some(record)),
             Verdict::Refused(why) => return Err(format!("commit-citation proof: {why}. {accepted}")),
             Verdict::NoObject(why) => looked.push(format!("{} ({why})", at.path.display())),
@@ -755,20 +807,20 @@ fn prove(tokens: &[String], repos: &[Where], paths: &[String], fit: Fit<'_>, git
     Err(format!("commit-citation proof: {} {UNHELD} this close could read: {where_}. {accepted}", named.join(", ")))
 }
 
-fn is_chat_row_id(chat_dir: &Path, token: &str) -> bool {
+pub(crate) fn chat_row_tokens(chat_dir: &Path, tokens: &[String]) -> Vec<String> {
     use fleetd_chat::locate::locate_rows;
     use fleetd_chat::render::is_row_id;
     use fleetd_chat::store::ChatStore;
-    if !is_row_id(token) {
-        return false;
+    let eligible: Vec<String> = tokens.iter().filter(|t| is_row_id(t)).cloned().collect();
+    if eligible.is_empty() {
+        return Vec::new();
     }
     let store = ChatStore::new(chat_dir.to_path_buf(), chat_dir.to_path_buf());
-    let ids = vec![token.to_owned()];
-    locate_rows(&store, &ids, "the commit-citation door").first().is_some_and(Result::is_ok)
-}
-
-pub(crate) fn chat_row_tokens(chat_dir: &Path, tokens: &[String]) -> Vec<String> {
-    tokens.iter().filter(|t| is_chat_row_id(chat_dir, t)).cloned().collect()
+    locate_rows(&store, &eligible, "the commit-citation door")
+        .into_iter()
+        .zip(eligible)
+        .filter_map(|(res, tok)| res.ok().map(|_| tok))
+        .collect()
 }
 
 enum Verdict {
@@ -777,7 +829,7 @@ enum Verdict {
     NoObject(String),
 }
 
-fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&str>, fit: &Fit<'_>, git: &Git) -> Verdict {
+fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&str>, fit: &Fit<'_>, git: &Git, file_bytes: usize) -> Verdict {
     let mut shas: Vec<(String, String)> = Vec::new();
     for token in tokens {
         match resolve(repo, token, git) {
@@ -790,7 +842,7 @@ fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&st
             Ok(v) => v,
             Err(why) => return Verdict::NoObject(why),
         },
-        None => match trunk(repo, git) {
+        None => match trunk(repo, git, file_bytes) {
             Ok(v) => v,
             Err(why) => return Verdict::NoObject(why),
         },
@@ -830,7 +882,8 @@ fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&st
     }
     let mut lane_hits = None;
     let strict = matches!(fit, Fit::Close(_));
-    if strict || !paths.is_empty() {
+    let prove_paths = strict || !paths.is_empty() || matches!(fit, Fit::UnscopedClose(_));
+    if prove_paths {
         for (token, sha) in &shas {
             let files = if paths.is_empty() {
                 Vec::new()
@@ -856,8 +909,25 @@ fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&st
                             text::repr(token), lanes.join(", lane/")
                         ));
                     }
-                    Fit::Close(_) if paths.is_empty() => {
-                        return Verdict::Refused(format!("{} cannot prove a close: this row names no usable path or lane", text::repr(token)));
+                    Fit::UnscopedClose(lanes) if lanes.is_empty() => {
+                        return Verdict::Refused(format!(
+                            "{} cannot prove a close: this row names no usable path or lane",
+                            text::repr(token)
+                        ));
+                    }
+                    Fit::UnscopedClose(lanes) => {
+                        let hits = lane_hits.get_or_insert_with(|| lane_authorship(repo, lanes, &shas, git));
+                        if hits.contains_key(sha) {
+                            continue;
+                        }
+                        if let Some(lane) = merge_of_lane(repo, sha, lanes, git) {
+                            lane_hits.get_or_insert_with(serde_json::Map::new).insert(sha.to_owned(), lane);
+                            continue;
+                        }
+                        return Verdict::Refused(format!(
+                            "{} has no named path hit, proof of authorship on a lane bound to this row, or proof it is a land merge of such a lane",
+                            text::repr(token)
+                        ));
                     }
                     _ => {}
                 }
@@ -885,6 +955,21 @@ fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&st
     Verdict::Ok(record)
 }
 
+/// What `commit` merged in: its second parent. Its header ends at the first blank line; the message after it is its
+/// author's to write and names no parent. None when it is no merge, or does not read.
+fn second_parent(repo: &Path, commit: &str, git: &Git) -> Option<String> {
+    let ran = git.call(repo, &["cat-file", "commit", commit], How { unset: &SELECTION_ENV, ..How::default() });
+    if !ran.ok() {
+        return None;
+    }
+    ran.out.lines().take_while(|l| !l.is_empty()).filter_map(|l| l.strip_prefix("parent ")).nth(1).map(str::to_owned)
+}
+
+fn merge_of_lane(repo: &Path, commit: &str, lanes: &[String], git: &Git) -> Option<Value> {
+    let tip = second_parent(repo, commit, git)?;
+    lane_authorship(repo, lanes, &[(tip.clone(), tip.clone())], git).remove(&tip)
+}
+
 /// As in Repo::reflog_biography, use the branch's own authorship events, not its ancestry. A branch created at a
 /// trunk commit (or fast-forwarded to it) did not author it. A missing/expired reflog contributes no proof. Read
 /// each lane at most once, only on a path miss, and record the evidence by full cited SHA.
@@ -898,7 +983,9 @@ fn lane_authorship(repo: &Path, lanes: &[String], shas: &[(String, String)], git
         }
         for line in ran.out.lines() {
             let Some((sha, action)) = line.split_once(' ') else { continue };
-            if matches!(action.split(':').next(), Some("commit" | "commit (amend)" | "commit (initial)" | "commit (merge)" | "cherry-pick" | "revert" | "rebase (pick)"))
+            // `git merge X` books its own commit as `merge X: Merge made by ...`; its fast-forward writes no commit.
+            let merged = action.starts_with("merge ") && action.contains(": Merge made by ");
+            if (merged || matches!(action.split(':').next(), Some("commit" | "commit (amend)" | "commit (initial)" | "commit (merge)" | "cherry-pick" | "revert" | "rebase (pick)")))
                 && shas.iter().any(|(_, cited)| cited == sha)
             {
                 hits.insert(sha.to_owned(), Value::from(format!("lane/{lane}")));
@@ -919,7 +1006,17 @@ fn resolve(repo: &Path, token: &str, git: &Git) -> Result<String, String> {
     }
 }
 
-fn trunk(repo: &Path, git: &Git) -> Result<(String, String), String> {
+/// The trunk in git's compact spelling. The repository's own files answer all of it (crate::gitfiles, up to `file_bytes` of
+/// one, `work.git_file_bytes`); 0 asked git for each part, five programs whenever a ref or the config had moved.
+fn trunk_reference(repo: &Path, common: &Path, git: &Git, file_bytes: usize) -> Result<String, String> {
+    let mut kept = Kept::direct(if has_git_bin_override() { 0 } else { file_bytes });
+    let caps = Caps { sequence: 0, twin_window: 0, cherry: 0 };
+    Repo::new(&mut kept, git, git, repo.to_path_buf(), common.to_path_buf(), caps, 0)
+        .trunk_ref()
+        .map_err(|e| format!("the trunk does not read here: {e}"))
+}
+
+fn trunk(repo: &Path, git: &Git, file_bytes: usize) -> Result<(String, String), String> {
     let Some((git_dir, common)) = vcs::common_of(repo) else {
         return Err(format!("{} is no readable checkout", repo.display()));
     };
@@ -939,10 +1036,7 @@ fn trunk(repo: &Path, git: &Git) -> Result<(String, String), String> {
     let reference = match cached_ref {
         Some(r) => r,
         None => {
-            let mut kept = Kept::new(crate::kept::Bounds { buffer: 0, watch_max: 0, kept_for: std::time::Duration::ZERO, kept_bytes: 0, file_bytes: 0 });
-            let walk = Git { timeout: git.timeout };
-            let mut r = Repo::new(&mut kept, git, &walk, repo.to_path_buf(), common.clone(), Caps { sequence: 0, twin_window: 0, cherry: 0 }, 0);
-            let reference = r.trunk_ref().map_err(|e| format!("the trunk does not read here: {e}"))?;
+            let reference = trunk_reference(repo, &common, git, file_bytes)?;
             if let Some(st) = stamp {
                 let item_bytes = common.as_os_str().len() + reference.len() + 128;
                 let mut c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -1145,39 +1239,16 @@ pub(crate) fn commit_proof(
     if tokens.is_empty() {
         return Ok(None);
     }
-    let chat_dir = t
-        .custody_domain()
-        .map(|d| d.chat_dir)
-        .unwrap_or_else(|| t.root().join("chat"));
+    let chat_dir = t.chat_dir();
     let chat_tokens = chat_row_tokens(&chat_dir, &tokens);
     let tokens: Vec<String> = tokens.into_iter().filter(|tok| !chat_tokens.contains(tok)).collect();
     if tokens.is_empty() {
         return Ok(None);
     }
     let root = t.root();
-    let (paths, fit) = match purpose {
-        Purpose::Observation => (named_paths(row), Fit::Observation(row.get("id").and_then(Value::as_str))),
-        Purpose::Close | Purpose::LeadReview => {
-            let (paths, lanes) = close_scope(row);
-            let fit = if matches!(purpose, Purpose::LeadReview) && paths.is_empty() && lanes.is_empty() {
-                Fit::LeadReview
-            } else {
-                Fit::Close(lanes)
-            };
-            (paths, fit)
-        }
-    };
-    if let Some(dir) = override_repo
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .and_then(|d| normalize_checkout(PathBuf::from(d)))
-    {
-        if let Verdict::Ok(record) = prove_in(&dir, &tokens, &paths, None, &fit, git) {
-            return Ok(Some(record));
-        }
-    }
     let project = tagged_project(row);
     let fab_home = fab_home_for(root, &st.union_fab_home);
+    let (row_paths, row_lanes) = close_scope(row);
     let (repos, registry_unread) = project_repos(
         root,
         &fab_home,
@@ -1188,7 +1259,35 @@ pub(crate) fn commit_proof(
         &st.claims_file,
         &st.commit_proof_lane_repos,
     );
-    match prove(&tokens, &repos, &paths, fit, git) {
+    let (paths, fit) = match purpose {
+        Purpose::Observation => (row_paths, Fit::Observation(row.get("id").and_then(Value::as_str))),
+        Purpose::Close | Purpose::LeadReview => {
+            let mut lanes = row_lanes;
+            for name in bound_lane_names(&repos, row.get("id").and_then(Value::as_str)) {
+                if !lanes.iter().any(|x| x == &name) {
+                    lanes.push(name);
+                }
+            }
+            lanes.retain(|l| crate::gitfiles::refname_ok(format!("refs/heads/lane/{l}").as_bytes()));
+            let fit = match purpose {
+                Purpose::LeadReview if row_paths.is_empty() && lanes.is_empty() => Fit::LeadReview,
+                // A close on a row that names no path of its own: the bound lanes carry the proof.
+                Purpose::Close if row_paths.is_empty() => Fit::UnscopedClose(lanes),
+                _ => Fit::Close(lanes),
+            };
+            (row_paths, fit)
+        }
+    };
+    if let Some(dir) = override_repo
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .and_then(|d| normalize_checkout(PathBuf::from(d)))
+    {
+        if let Verdict::Ok(record) = prove_in(&dir, &tokens, &paths, None, &fit, git, st.board.git_file_bytes) {
+            return Ok(Some(record));
+        }
+    }
+    match prove(&tokens, &repos, &paths, fit, git, st.board.git_file_bytes) {
         Ok(proof) => Ok(proof),
         Err(why) => {
             let mut why = why;
@@ -1524,6 +1623,31 @@ mod close_tests {
     }
 
     #[test]
+    fn a_path_ref_with_a_line_suffix_still_names_the_file() {
+        let repo = Checkout::new("pathline");
+        let hit = repo.change("src/a.rs", "cure");
+        let other = repo.change("src/b.rs", "elsewhere");
+        let row = |refs: &[&str]| {
+            Row::from_iter([("id".to_owned(), json!("task/24045")), ("refs".to_owned(), json!(refs))])
+        };
+        for cite in ["src/a.rs:88", "src/a.rs:10-20,30", "src/a.rs:10:20"] {
+            let r = row(&[cite]);
+            assert!(has_close_scope(&r), "{cite} names no close scope");
+            let record = repo.check(&r, &hit, true).unwrap().unwrap();
+            assert_eq!(record["paths"], json!(["src/a.rs"]), "{cite}");
+        }
+        // The plain ref still proves, and a `:line` ref on a file the commit did not touch refuses.
+        assert!(repo.check(&row(&["src/a.rs"]), &hit, true).unwrap().is_some());
+        let miss = row(&["src/b.rs:88"]);
+        assert!(repo.check(&miss, &hit, true).unwrap_err().contains("touches none"));
+        assert!(repo.check(&miss, &other, true).unwrap().is_some());
+        // A `:` whose tail is no line number still names no path (`claimed:SEAT`, `lane/NAME`).
+        assert!(named_paths(&row(&["claimed:fleet-demoxb"])).is_empty());
+        assert!(named_paths(&row(&["lane/qwen-proxyusage-skip-1216"])).is_empty());
+        assert_eq!(named_paths(&row(&["src/a.rs:88"])), vec!["src/a.rs".to_owned()]);
+    }
+
+    #[test]
     fn close_accepts_lane_authorship_not_ancestry_or_a_branch_pointing_at_main() {
         let repo = Checkout::new("lane");
         let base = repo.change("src/base.rs", "shared");
@@ -1544,6 +1668,61 @@ mod close_tests {
         row.insert("refs".into(), json!(["src/base.rs"]));
         row.insert("lane".into(), json!("fix"));
         assert!(repo.check(&row, &format!("{base} {cure}"), true).unwrap().is_some());
+    }
+
+    /// A row that names only the lanes of `refs`: its close proves by `Fit::UnscopedClose`.
+    fn lanes_only(refs: &[&str]) -> Row {
+        Row::from_iter([("refs".to_owned(), json!(refs))])
+    }
+
+    #[test]
+    fn a_land_merge_proves_the_lane_that_wrote_its_second_parent() {
+        let repo = Checkout::new("landmerge");
+        repo.change("src/base.rs", "shared");
+        repo.git(&["checkout", "-qb", "lane/fix"]);
+        repo.change("src/fix.rs", "on lane");
+        repo.git(&["checkout", "-q", "main"]);
+        let trunk = repo.change("src/trunk.rs", "main moved on");
+        // The lane takes main in before its land, so its last commit is a merge git made by itself.
+        repo.git(&["checkout", "-q", "lane/fix"]);
+        repo.git(&["merge", "-q", "--no-edit", "main"]);
+        repo.git(&["branch", "lane/copy"]);
+        repo.git(&["checkout", "-q", "main"]);
+        repo.git(&["merge", "-q", "--no-ff", "-m", "land lane/fix", "lane/fix"]);
+        let land = repo.git(&["rev-parse", "HEAD"]);
+        assert_eq!(repo.git(&["rev-parse", "HEAD^1"]), trunk);
+        let record = repo.check(&lanes_only(&["lane/fix"]), &land, true).unwrap().unwrap();
+        assert_eq!(record["lanes"][&land], "lane/fix");
+        // A branch that only points at the landed tip, and one with no part in the land, prove nothing.
+        repo.git(&["branch", "lane/other", &trunk]);
+        for lane in ["lane/copy", "lane/other"] {
+            assert!(repo.check(&lanes_only(&[lane]), &land, true).unwrap_err().contains("no named path hit"), "{lane}");
+        }
+        // The lane works on after its land: the land is still its own.
+        repo.git(&["checkout", "-q", "lane/fix"]);
+        repo.change("src/fix.rs", "a second round");
+        assert_eq!(repo.check(&lanes_only(&["lane/fix"]), &land, true).unwrap().unwrap()["lanes"][&land], "lane/fix");
+    }
+
+    #[test]
+    fn a_parent_line_in_a_commit_message_is_no_parent() {
+        let repo = Checkout::new("forgedparent");
+        repo.change("src/base.rs", "shared");
+        repo.git(&["checkout", "-qb", "lane/fix"]);
+        let tip = repo.change("src/fix.rs", "never landed");
+        repo.git(&["checkout", "-q", "main"]);
+        // Once for a reader of any parent, twice for a reader of the second.
+        repo.git(&["commit", "-q", "--allow-empty", "-m", &format!("note\n\nparent {tip}\nparent {tip}")]);
+        let forged = repo.git(&["rev-parse", "HEAD"]);
+        assert!(repo.check(&lanes_only(&["lane/fix"]), &forged, true).unwrap_err().contains("no named path hit"));
+        // Nor is the FIRST parent of a merge: that is the trunk the land met, whoever wrote it.
+        repo.git(&["checkout", "-qb", "lane/first"]);
+        repo.change("src/first.rs", "on the trunk");
+        repo.git(&["checkout", "-q", "main"]);
+        repo.git(&["merge", "-q", "--ff-only", "lane/first"]);
+        repo.git(&["merge", "-q", "--no-ff", "-m", "land lane/fix", "lane/fix"]);
+        let land = repo.git(&["rev-parse", "HEAD"]);
+        assert!(repo.check(&lanes_only(&["lane/first"]), &land, true).unwrap_err().contains("no named path hit"));
     }
 }
 
@@ -1589,63 +1768,74 @@ mod hardening_w3_tests {
         assert_eq!(allowed, Some(sibling), "normal sibling repo must still resolve");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn part13q_commitproof_caches_trunk_ancestry_touched_and_message() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("fleet-commitproof-p13q-{}-{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let run = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-C"])
-                .arg(&dir)
-                .args(args)
-                .output()
-                .expect("git");
-            assert!(out.status.success(), "git {:?} failed", args);
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
-        run(&["init", "-q", "-b", "main"]);
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
-        run(&["add", "src/lib.rs"]);
-        run(&["commit", "-q", "-m", "fix(core): ship task/24093"]);
-        let sha = run(&["rev-parse", "HEAD"]);
-        let git = Git { timeout: std::time::Duration::from_secs(5) };
+    fn claim_repos_and_lanes_dedups_and_caches_large_git_config() {
+        let root = std::env::temp_dir().join(format!("g5-commitproof-claims-rchar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let main_repo = root.join("repo");
+        let git_dir = main_repo.join(".git");
+        std::fs::create_dir_all(git_dir.join("worktrees")).unwrap();
 
-        let e0 = crate::git::thread_git_execs();
-        assert_eq!(trunk(&dir, &git).unwrap().1, sha);
-        let e1 = crate::git::thread_git_execs();
-        assert!(e1 >= e0, "cold trunk() populates trunk_ref cache");
-        assert_eq!(trunk(&dir, &git).unwrap().1, sha);
-        let e1b = crate::git::thread_git_execs();
-        assert_eq!(e1b - e1, 0, "warm trunk() must resolve trunk_ref and refs/heads/main without spawning git");
+        let mut cfg = String::from("[core]\n\trepositoryformatversion = 0\n[branch \"lane/target\"]\n\tfabTask = task/999\n");
+        for i in 0..5000 {
+            cfg.push_str(&format!("[branch \"lane/other-{i:05}\"]\n\tremote = origin\n\tmerge = refs/heads/lane/other-{i:05}\n\tfabTask = task/{i}\n"));
+        }
+        assert!(cfg.len() > 380_000, "config fixture must match ~395 KB live size (got {})", cfg.len());
+        std::fs::write(git_dir.join("config"), &cfg).unwrap();
 
-        let f1 = touched_files(&dir, &sha, true, &git).unwrap();
-        let e2 = crate::git::thread_git_execs();
-        let f2 = touched_files(&dir, &sha, true, &git).unwrap();
-        let e3 = crate::git::thread_git_execs();
-        assert_eq!(f1, vec!["src/lib.rs".to_owned()]);
-        assert_eq!(f2, f1);
-        assert_eq!(e2 - e1b, 1, "cold touched_files spawns 1 git log");
-        assert_eq!(e3 - e2, 0, "warm touched_files must spawn 0 git");
+        let mut claims = serde_json::Map::new();
+        for i in 0..40 {
+            let wt = root.join(format!("wt-{i}"));
+            let wt_git = git_dir.join("worktrees").join(format!("wt-{i}"));
+            std::fs::create_dir_all(&wt).unwrap();
+            std::fs::create_dir_all(&wt_git).unwrap();
+            std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+            std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+            claims.insert(
+                format!("worktree:fleet:other-{i}"),
+                serde_json::json!({"repo": wt.to_string_lossy(), "task": format!("task/{i}")}),
+            );
+        }
+        std::fs::write(root.join("claims.json"), serde_json::to_string(&claims).unwrap()).unwrap();
+        let mut projects = serde_json::Map::new();
+        projects.insert("fleet".into(), serde_json::json!({"checkout": main_repo.to_string_lossy()}));
 
-        assert!(message_cites(&dir, &sha, "task/24093", &git));
-        let e4 = crate::git::thread_git_execs();
-        assert!(message_cites(&dir, &sha, "task/24093", &git));
-        let e5 = crate::git::thread_git_execs();
-        assert_eq!(e4 - e3, 1, "cold message_cites spawns 1 git log");
-        assert_eq!(e5 - e4, 0, "warm message_cites must spawn 0 git");
-
+        // 1. Even unsettled (freshly written .git/config), 40 claims sharing one common git dir
+        //    must read .git/config at most once (< 1.5 MiB), not 40+ times (~16+ MiB).
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let (repos, lanes) = claim_repos_and_lanes(&root, "claims.json", &projects, Some("task/999"), &[]);
+        let cold_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(lanes.iter().any(|l| l == "target"), "expected lane/target, got {lanes:?}");
+        assert!(!repos.is_empty(), "expected repo match");
         assert!(
-            fleetd_infra::heap::registered()
-                .iter()
-                .any(|r| r.owner == "tasks.commitproof.commit_meta_cache"),
-            "commit_meta_cache must register with heap census"
+            cold_rchar < 1_500_000,
+            "unsettled claim_repos_and_lanes over 40 claims read {cold_rchar} B (must be < 1.5 MiB)"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Once settled, 4 repeat calls must hit filecache (< 128 KiB total).
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let _ = claim_repos_and_lanes(&root, "claims.json", &projects, Some("task/999"), &[]);
+        let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..4 {
+            let (_, l) = claim_repos_and_lanes(&root, "claims.json", &projects, Some("task/999"), &[]);
+            assert!(l.iter().any(|x| x == "target"));
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
+        assert!(
+            warm_rchar < 128 * 1024,
+            "4 warm settled claim_repos_and_lanes calls read {warm_rchar} B (must be < 128 KiB)"
+        );
+
+        // 3. Appending a new binding invalidates cleanly.
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(git_dir.join("config")).unwrap();
+            writeln!(f, "[branch \"lane/added\"]\n\tfabTask = task/999").unwrap();
+        }
+        let (_, updated) = claim_repos_and_lanes(&root, "claims.json", &projects, Some("task/999"), &[]);
+        assert!(updated.iter().any(|l| l == "added"), "new config binding must be observed: {updated:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

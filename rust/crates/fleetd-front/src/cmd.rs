@@ -1,7 +1,7 @@
 
-use crate::sessioncat::{self, Res};
 use fleetd_infra::argv::{verb_parse, VerbStop};
 use fleetd_infra::duty::CliAnswer;
+use fleetd_seats::sessions_catalog::{self as sessioncat, Res};
 use serde_json::json;
 use std::path::Path;
 
@@ -34,11 +34,6 @@ pub fn serve(global: &Path, state_root: &Path, args: &[String]) -> CliAnswer {
         return CliAnswer::out(0, text.split('\n').map(str::to_owned).collect());
     }
     CliAnswer::out(0, vec![line])
-}
-
-/// Whether `fleet cmd` writes: it never does.
-pub fn writes(_args: &[&str]) -> bool {
-    false
 }
 
 #[cfg(test)]

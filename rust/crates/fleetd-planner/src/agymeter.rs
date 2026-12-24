@@ -411,6 +411,10 @@ pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>,
             notes.insert(a.id.clone(), note);
             continue;
         }
+        if let Some(other) = kept_other_login(kept, a, &home.name, &bucket, listing, now, bound) {
+            notes.insert(a.id.clone(), RowNote { source: None, why: Some(format!("{why}; {other}")) });
+            continue;
+        }
         let got = match kept_home(kept, a, &home.name, &bucket, now, bound) {
             Some(r) => Ok(r),
             None => agy::usage_doc(exec, &homes, home, &binary, timeout).and_then(|doc| home_reading(&doc, &bucket, now)),
@@ -430,8 +434,7 @@ pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>,
                         listing.readings.insert(a.id.clone(), Ok(level));
                         note
                     }
-                    Some(b) => RowNote { source: None, why: Some(format!(
-                        "{why}; {}'s registered home reads the same login as {}, so its reading is not this account's", home.name, b.name)) },
+                    Some(b) => RowNote { source: None, why: Some(format!("{why}; {}", other_login(&home.name, &b.name))) },
                     None => {
                         listing.readings.insert(a.id.clone(), Ok(r));
                         RowNote { source: Some(format!("agy usage --json ({})", home.name)), why: None }
@@ -442,6 +445,28 @@ pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>,
         notes.insert(a.id.clone(), note);
     }
     notes
+}
+
+/// Why the home registered for an account does not read it: another listed account's login is signed in there.
+fn other_login(home: &str, other: &str) -> String {
+    format!("{home}'s registered home reads the same login as {other}, so its reading is not this account's")
+}
+
+/// That answer, kept: an account past its weekly reset has no level to carry, so nothing held its row, and every
+/// pass of the switch asked the vendor CLI again and heard the same. It stands as long as a reading would, while
+/// the other account's own reading is current and this one is not the selected login.
+fn kept_other_login(kept: Option<(&Value, f64)>, a: &OrcaAccount, home: &str, bucket: &str, listing: &OrcaListing, now: f64, bound: f64) -> Option<String> {
+    let (doc, keep_for) = kept?;
+    let at = doc["at"].as_f64().filter(|at| (0.0..=bound - keep_for.max(0.0)).contains(&(now - at)));
+    if a.active || at.is_none() || doc["bucket"].as_str().is_some_and(|b| b != bucket) {
+        return None;
+    }
+    let row = doc["accounts"].as_array()?.iter().find(|r| r["account_id"].as_str() == Some(a.id.as_str()))?;
+    let why = row["why"].as_str()?;
+    listing.accounts.iter().filter(|b| b.id != a.id).find_map(|b| {
+        let fresh = listing.readings.get(&b.id).and_then(|g| g.as_ref().ok()).is_some_and(|r| orca_old(b, r, now, bound).is_none());
+        Some(other_login(home, &b.name)).filter(|said| fresh && why.ends_with(said.as_str()))
+    })
 }
 
 /// Weekly remaining fraction at or below which a non-ambient account is exhausted and cannot recover until its weekly reset.
@@ -1072,7 +1097,9 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
         // Keep the pane's account evidence for wall and switch readers, but pace every login from
         // the same weekly meter. In particular the pane's 24h fold can straddle a weekly reset.
         let best = best_got["name"].as_str().unwrap_or(lead);
-        let pace = if stale.is_none() { meter_pace(&doc["history"][best], now, s) } else { json!([]) };
+        let pace = if stale.is_none() {
+            meter_pace(&doc["history"][best], now, s, Some(best), best_got["login_digest"].as_str())
+        } else { json!([]) };
         let hist = if stale.is_none() && doc["history"][best].is_array() { doc["history"][best].clone() } else { json!([]) };
         let weekly = remaining.filter(|_| why.is_none() && group_of(best_got).as_ref() == Some(&group))
             .map(|f| json!({"left":100.0*f, "reset":best_got["resets_at"].as_f64(), "at":read, "pace":pace, "history":hist}));
@@ -1170,7 +1197,13 @@ pub(crate) const PACE_DAY_S: f64 = 86_400.0;
 const PACE_WINDOWS: [(&str, f64); 3] = [("1h", 3600.0), ("2h", 7200.0), ("24h", PACE_DAY_S)];
 
 /// One account's fold pace from the record's `history` (`[[at, remaining fraction],...]`, oldest first): per window, the samples since its last refill inside it; spent over the span they cover.
-pub fn meter_pace(history: &Value, now: f64, s: &Settings) -> Value {
+pub(crate) fn meter_pace(
+    history: &Value,
+    now: f64,
+    s: &Settings,
+    member: Option<&str>,
+    login_digest: Option<&str>,
+) -> Value {
     let mut points: Vec<(f64, f64)> = history.as_array().into_iter().flatten()
         .filter_map(|p| Some((p.get(0)?.as_f64()?, p.get(1)?.as_f64()?))).filter(|(t, _)| *t <= now).collect();
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1180,13 +1213,36 @@ pub fn meter_pace(history: &Value, now: f64, s: &Settings) -> Value {
     if let Some(cut) = points.windows(2).rposition(|w| w[1].1 > w[0].1 && w[1].1 >= w[0].1 + jump) {
         points.drain(..=cut);
     }
+    let breaks = crate::modes::multiplier_ends(s, "antigravity", member, member, login_digest);
     json!(PACE_WINDOWS.iter().map(|(word, secs)| {
-        let inside: Vec<&(f64, f64)> = points.iter().filter(|(t, _)| *t >= now - secs).collect();
-        let span = match (inside.first(), inside.last()) { (Some(a), Some(b)) => b.0 - a.0, _ => 0.0 };
-        let (spent, why) = if inside.len() < 2 || span < secs / 2.0 {
+        let inside: Vec<(f64, f64)> = points.iter().copied().filter(|(t, _)| *t >= now - secs).collect();
+        let (span, raw_spent, count) = if inside.len() < 2
+            || !crate::publisher::fold::straddles_break(inside[0].0, inside[inside.len() - 1].0, &breaks)
+        {
+            let span = match (inside.first(), inside.last()) { (Some(a), Some(b)) => b.0 - a.0, _ => 0.0 };
+            let drop = if inside.len() >= 2 { ((inside[0].1 - inside[inside.len() - 1].1) * 100.0).max(0.0) } else { 0.0 };
+            (span, drop, inside.len())
+        } else {
+            let (mut span, mut drop, mut seg_start, mut valid_pts) = (0.0, 0.0, 0usize, 0usize);
+            for i in 1..=inside.len() {
+                let end_seg = i == inside.len()
+                    || crate::publisher::fold::straddles_break(inside[i - 1].0, inside[i].0, &breaks);
+                if end_seg {
+                    let seg = &inside[seg_start..i];
+                    if seg.len() >= 2 {
+                        span += seg[seg.len() - 1].0 - seg[0].0;
+                        drop += ((seg[0].1 - seg[seg.len() - 1].1) * 100.0).max(0.0);
+                        valid_pts += seg.len();
+                    }
+                    seg_start = i;
+                }
+            }
+            (span, drop, valid_pts)
+        };
+        let (spent, why) = if count < 2 || span < secs / 2.0 {
             (None, Some(format!("the meter's samples cover {:.1}h of {word}", span / 3600.0)))
         } else {
-            (Some(((inside[0].1 - inside[inside.len() - 1].1) * 100.0).max(0.0)), None)
+            (Some(raw_spent), None)
         };
         json!({"window": word, "seconds": secs, "spent": spent, "pct_per_h": spent.map(|s| s / (span / 3600.0)), "floor": false,
                "short": [], "idle": [], "stale_base": [], "why": why})
@@ -1204,7 +1260,7 @@ pub(crate) fn joint_pace(root: &Path, s: &Settings, now: f64) -> Option<f64> {
     }
     let mut spent = 0.0;
     for login in logins(s, &doc) {
-        let day = |name: &String| meter_pace(&doc["history"][name], now, s).as_array()?.iter()
+        let day = |name: &String| meter_pace(&doc["history"][name], now, s, Some(name), None).as_array()?.iter()
             .find(|w| w["seconds"].as_f64() == Some(PACE_DAY_S))?["pct_per_h"].as_f64();
         spent += login.iter().find_map(day)? * (PACE_DAY_S / 3600.0) / 100.0;
     }
@@ -1749,5 +1805,51 @@ mod exhausted_cache_tests {
         let mut level_changed = make_listing(t3, false, true, 0.5, old_orca_at);
         let _ = reread_old(&exec, &s, Some((&doc2, 0.0)), &mut level_changed, t3);
         assert_eq!(acct1_calls.load(Ordering::SeqCst), 6, "must re-probe when Orca remaining changes");
+    }
+
+    #[test]
+    fn a_home_that_holds_another_login_is_not_asked_again_by_every_pass() {
+        let s = fixture_settings();
+        let listing = |now: f64, acct1_active: bool, acct2_age: f64| {
+            let reading = |remaining: f64, resets_at: f64, updated_at: f64| Ok(OrcaReading {
+                remaining, resets_at: Some(resets_at), five_hour: None, five_resets_at: None, group: Some("Gemini Models".into()), updated_at: Some(updated_at),
+            });
+            let account = |id: &str, name: &str, active: bool| OrcaAccount { id: id.to_owned(), name: name.into(), email: None, active, login_digest: None };
+            OrcaListing {
+                accounts: vec![account(ACCT1_ID, "acct1", acct1_active), account(ACCT2_ID, "acct2", !acct1_active)],
+                active_id: Some(if acct1_active { ACCT1_ID } else { ACCT2_ID }.to_owned()),
+                readings: BTreeMap::from([
+                    (ACCT1_ID.to_owned(), reading(0.0, BASE_NOW - HOUR_S, BASE_NOW - 74.0 * HOUR_S)),
+                    (ACCT2_ID.to_owned(), reading(0.07, BASE_NOW + 80.0 * HOUR_S, now - acct2_age)),
+                ]),
+            }
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let exec = move |_: &[String], env: &[(String, String)], _: &Path, _: f64| -> Result<String, String> {
+            if !env.iter().rev().any(|(k, v)| k == "HOME" && v == "/h/agy-homes/acct2") {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(agy_json(0.07, BASE_NOW + 80.0 * HOUR_S, BASE_NOW + HOUR_S))
+        };
+        let mut first = listing(BASE_NOW, false, 5.0);
+        let notes = reread_old(&exec, &s, None, &mut first, BASE_NOW);
+        let kept = orca_record(&s, &first, &notes, BASE_NOW);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for pass in 1..=3 {
+            let now = BASE_NOW + 300.0 * f64::from(pass);
+            let again = reread_old(&exec, &s, Some((&kept, 0.0)), &mut listing(now, false, 5.0), now);
+            assert!(again[ACCT1_ID].why.as_deref().unwrap_or("").contains("reads the same login as acct2"), "{:?}", again[ACCT1_ID].why);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "three switch passes inside the bound ask nothing");
+        let asks = |keep_for: f64, now: f64, active: bool, acct2_age: f64| {
+            let before = calls.load(Ordering::SeqCst);
+            let _ = reread_old(&exec, &s, Some((&kept, keep_for)), &mut listing(now, active, acct2_age), now);
+            calls.load(Ordering::SeqCst) - before
+        };
+        assert_eq!(asks(POLL_S, BASE_NOW + POLL_S, false, 5.0), 1, "the meter's own pass asks again");
+        assert_eq!(asks(0.0, BASE_NOW + MAX_AGE_S + 1.0, false, 5.0), 1, "so does anybody past the bound");
+        assert_eq!(asks(0.0, BASE_NOW + 300.0, true, 5.0), 1, "and once the account is the selected login");
+        assert_eq!(asks(0.0, BASE_NOW + 300.0, false, MAX_AGE_S + 60.0), 1, "and once the other account's reading is old");
     }
 }

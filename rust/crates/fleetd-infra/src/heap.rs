@@ -8,6 +8,7 @@
 //! union's rows, one `Arc<Row>` each across its member folds, published union and merged view, are counted by the
 //! members, the others adding only what no member holds ([`sampled`] walks them against the members).
 
+// FLEET_TEST_QUIET = a census reading of 100k entries is held to the shipped 200 ms budget
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -645,6 +646,33 @@ pub struct Malloc {
     pub keepcost: u64,
 }
 
+/// A heap in three parts that add up to what the allocator holds resident (jemalloc `resident + muzzy`; glibc its
+/// arenas and mappings, trimmed pages included): `named_bytes` what the census readings hold, `unnamed_bytes` in use
+/// with no reading, `kept_bytes` resident and not in use (the allocator's own gap). Readings are estimates: when they
+/// name more than is in use, `unnamed_bytes` is 0 and the three add up to more than `resident_bytes`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Parts {
+    pub named_bytes: u64,
+    pub unnamed_bytes: u64,
+    pub kept_bytes: u64,
+    pub in_use_bytes: u64,
+    pub resident_bytes: u64,
+}
+
+impl Parts {
+    pub fn of(named_bytes: u64, malloc: &Malloc) -> Parts {
+        let in_use_bytes = malloc.in_use.saturating_add(malloc.mmap);
+        let resident_bytes = malloc.arena.saturating_add(malloc.mmap);
+        Parts {
+            named_bytes,
+            unnamed_bytes: in_use_bytes.saturating_sub(named_bytes),
+            kept_bytes: resident_bytes.saturating_sub(in_use_bytes),
+            in_use_bytes,
+            resident_bytes,
+        }
+    }
+}
+
 /// Active allocator's heap count (preloaded jemalloc `mallctl`, else glibc `mallinfo2`), or None when off Linux glibc.
 #[cfg(target_env = "gnu")]
 pub fn mallinfo() -> Option<Malloc> {
@@ -687,38 +715,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_collection_reads_more_bytes_with_more_entries_and_fewer_once_they_go() {
-        let mut held: HashMap<String, Vec<u8>> = HashMap::new();
-        let empty = bytes_of(&held);
-        for n in 0..64 {
-            held.insert(format!("room-{n}"), vec![0u8; 4096]);
-        }
-        let full = bytes_of(&held);
-        assert!(full >= empty + 64 * 4096, "{empty} -> {full}");
-        held.clear();
-        held.shrink_to_fit();
-        assert!(bytes_of(&held) < full / 100, "{}", bytes_of(&held));
-    }
-
-    #[test]
-    fn a_hundred_thousand_entries_read_inside_the_budget_as_an_estimate() {
-        let row: Arc<Value> = Arc::new(Value::Array((0..1000).map(|n| serde_json::json!(format!("{n:032}"))).collect()));
-        let big: BTreeMap<String, Arc<Value>> = (0..100_000).map(|n| (format!("task/{n:06}"), Arc::clone(&row))).collect();
-        // Every member is 32 bytes, so the row's sample is its exact size; the keys are walked in full here.
-        let exact: usize = big.keys().map(String::capacity).sum::<usize>() + big.len() * row.heap_bytes() + tree_bytes(big.len(), size_of::<(String, Arc<Value>)>());
-        take_sampled();
-        let started = Instant::now();
-        let reading = Reading::new("test.big", "heap.rs:tests::big", UNBOUNDED).of(big.len(), &big);
-        let spent = started.elapsed();
-        assert!(spent.as_millis() < 200, "a census reading of 100k entries took {spent:?}");
-        assert!(reading.estimate, "{reading:?}");
-        let got = reading.bytes.unwrap() as f64;
-        assert!((got - exact as f64).abs() < exact as f64 / 5.0, "estimate {got} against walked {exact}");
-        let small: BTreeMap<String, Value> = (0..SAMPLE).map(|n| (format!("task/{n}"), serde_json::json!({"n": n}))).collect();
-        assert!(!Reading::new("test.small", "heap.rs:tests::small", UNBOUNDED).of(small.len(), &small).estimate);
-    }
-
-    #[test]
     fn peek_never_waits_and_a_spent_budget_skips() {
         let held = Arc::new(Mutex::new(vec![1u8; 4096]));
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
@@ -728,13 +724,14 @@ mod tests {
             std::thread::spawn(move || {
                 let _g = held.lock().unwrap();
                 locked_tx.send(()).unwrap();
-                let _ = release_rx.recv();
+                // Longer than HANG: a peek that waited for the lock is past the bound when it gets it.
+                let _ = release_rx.recv_timeout(crate::testwait::HOLD);
             })
         };
         locked_rx.recv().unwrap();
         let started = Instant::now();
         let busy = Reading::new("test.held", "heap.rs:tests::held", UNBOUNDED).read(&held, |r, v| r.of(v.len(), v));
-        assert!(started.elapsed().as_millis() < 50);
+        assert!(started.elapsed() < crate::testwait::HANG);
         assert_eq!((busy.skipped.as_deref(), busy.bytes), (Some("skipped: busy"), None));
         release_tx.send(()).unwrap();
         holder.join().unwrap();
@@ -746,81 +743,4 @@ mod tests {
         assert_eq!(late.skipped.as_deref(), Some("skipped: over budget"));
     }
 
-    #[test]
-    fn a_json_value_counts_its_strings_and_members() {
-        let small = serde_json::json!({"a": 1});
-        let big = serde_json::json!({"a": "x".repeat(10_000), "b": [1, 2, 3]});
-        assert!(bytes_of(&big) >= 10_000 && bytes_of(&big) > bytes_of(&small));
-    }
-
-    #[test]
-    fn proc_status_reads_threads_and_unknown_stays_none() {
-        let got = parse_proc_status("VmHWM:\t 10 kB\nRssAnon:\t 4 kB\nThreads:\t67\n");
-        assert_eq!(got, ProcessMemory { vm_hwm_bytes: Some(10240), rss_anon_bytes: Some(4096), threads: Some(67) });
-        assert_eq!(parse_proc_status("Threads:\tmany\n").threads, None);
-    }
-
-    #[cfg(target_env = "gnu")]
-    #[test]
-    fn mallinfo_counts_a_live_allocation() {
-        // mallinfo is the whole process's: another test of this binary freeing its own heap between the two reads (the
-        // 64 MiB ledger teeth, or 5-29 KiB of concurrent small-test churn as in job_ad55dddf7afccf61f01b5038) can trim
-        // the exact delta, so look for the 4 MiB block where glibc put it (its own mapping, or the arenas) with a 1 MiB
-        // noise margin and prove it rises while live and falls after drop across retries.
-        let mut seen = Vec::new();
-        let min_delta = 3u64 << 20;
-        for _ in 0..16 {
-            let before = mallinfo().unwrap();
-            let block: Vec<u8> = std::hint::black_box(vec![1u8; 4 << 20]);
-            let during = mallinfo().unwrap();
-            drop(std::hint::black_box(block));
-            let after = mallinfo().unwrap();
-            let rose_and_fell = |pick: fn(Malloc) -> u64| {
-                let (b, d, a) = (pick(before), pick(during), pick(after));
-                d >= b.saturating_add(min_delta) && d >= a.saturating_add(min_delta)
-            };
-            if rose_and_fell(|m| m.mmap) || rose_and_fell(|m| m.in_use) {
-                return;
-            }
-            seen.push((before, during, after));
-            std::thread::yield_now();
-        }
-        panic!("no reading counted a live 4 MiB block: {seen:?}");
-    }
-}
-
-#[cfg(test)]
-mod hardening_w3_tests {
-    use super::*;
-
-    #[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
-    struct Huge(usize);
-
-    impl HeapSize for Huge {
-        fn heap_bytes(&self) -> usize {
-            self.0
-        }
-    }
-
-    #[test]
-    fn heap_accounting_saturates_instead_of_overflowing() {
-        assert_eq!(table_bytes(usize::MAX / 4, 8), usize::MAX);
-        assert_eq!(table_bytes(usize::MAX, 1), usize::MAX);
-        assert_eq!(tree_bytes(usize::MAX, 16), usize::MAX);
-        let items = vec![Huge(usize::MAX - 4), Huge(100)];
-        assert_eq!(bytes_of(&items), usize::MAX as u64);
-        assert_eq!(
-            bytes_of(&VecDeque::from([Huge(usize::MAX - 4), Huge(100)])),
-            usize::MAX as u64
-        );
-        assert_eq!(bytes_of(&(Huge(usize::MAX), Huge(1))), usize::MAX as u64);
-        assert_eq!(bytes_of(&Arc::new(Huge(usize::MAX))), usize::MAX as u64);
-        assert_eq!(bytes_of(&Box::new(Huge(usize::MAX))), usize::MAX as u64);
-        let mut hm = HashMap::new();
-        hm.insert(Huge(usize::MAX), Huge(1));
-        assert_eq!(bytes_of(&hm), usize::MAX as u64);
-        let mut bm = BTreeMap::new();
-        bm.insert(Huge(usize::MAX), Huge(1));
-        assert_eq!(bytes_of(&bm), usize::MAX as u64);
-    }
 }

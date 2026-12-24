@@ -1,4 +1,5 @@
 
+use fleetd_infra::filecache::FileStamp;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::fs::{self, OpenOptions};
@@ -94,26 +95,13 @@ impl<K: Eq + Hash + Clone, V> BoundedMap<K, V> {
     }
 }
 
-type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let st = fs::symlink_metadata(path).ok()?;
-    st.file_type().is_file().then_some((
-        st.dev(),
-        st.ino(),
-        st.size(),
-        st.mtime(),
-        st.mtime_nsec(),
-        st.ctime(),
-        st.ctime_nsec(),
-    ))
-}
-
 #[derive(Clone, Debug)]
 struct CachedPending {
     command: String,
     recorded_at: Option<f64>,
     keys: Vec<Value>,
+    /// The rule read the whole call as commands `hub_cost.hub_only` names: their bound is `hub_cost.hub_only_cpu_s`.
+    hub_only: bool,
 }
 
 fn parse_pending_row(row: &Value) -> CachedPending {
@@ -128,7 +116,8 @@ fn parse_pending_row(row: &Value) -> CachedPending {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    CachedPending { command, recorded_at, keys }
+    let hub_only = row.get("hub_only").and_then(Value::as_bool).unwrap_or(false);
+    CachedPending { command, recorded_at, keys, hub_only }
 }
 
 #[derive(Clone, Debug)]
@@ -182,7 +171,7 @@ impl WatchCache {
     }
 
     fn read_pending(&mut self, path: &Path, max_entries: usize) -> Option<CachedPending> {
-        let stamp = file_stamp(path)?;
+        let stamp = FileStamp::of_file(path)?;
         if let Some((cached_stamp, cached)) = self.pending.get(&path.to_path_buf()) {
             if *cached_stamp == stamp {
                 return cached.clone();
@@ -192,7 +181,7 @@ impl WatchCache {
             .ok()
             .and_then(|(b, _)| serde_json::from_slice::<Value>(&b).ok())
             .map(|row| parse_pending_row(&row));
-        if file_stamp(path) == Some(stamp) {
+        if FileStamp::of_file(path) == Some(stamp) {
             self.pending.insert(path.to_path_buf(), (stamp, parsed.clone()), max_entries);
         }
         parsed
@@ -200,7 +189,7 @@ impl WatchCache {
 
     fn read_trap(&mut self, path: &Path, max_entries: usize) -> Option<TrapSaid> {
         let key = path.to_path_buf();
-        let Some(stamp) = file_stamp(path) else {
+        let Some(stamp) = FileStamp::of_file(path) else {
             self.traps.remove(&key);
             return None;
         };
@@ -210,7 +199,7 @@ impl WatchCache {
             }
         }
         let parsed = read_trap(path);
-        if file_stamp(path) == Some(stamp) {
+        if FileStamp::of_file(path) == Some(stamp) {
             self.traps.insert(key, (stamp, parsed.clone()), max_entries);
         }
         parsed
@@ -447,9 +436,9 @@ fn reclaim(state_root: &Path, id: &str, pend: &Path) {
     forget(state_root, id);
 }
 
-fn stop_note(cpu: f64, heavy_cpu_s: f64) -> String {
+fn stop_note(cpu: f64, key: &str, bound: f64) -> String {
     format!(
-        "[fleet] stopped: this call spent {cpu:.0} s of CPU on the machine every seat shares, over hub_cost.heavy_cpu_s ({heavy_cpu_s:.0}).\n"
+        "[fleet] stopped: this call spent {cpu:.0} s of CPU on the machine every seat shares, over {key} ({bound:.0}).\n"
     )
 }
 
@@ -668,11 +657,13 @@ fn arm_stop(cgroup_root: &Path, cgroup: String, grace_s: f64) {
     thread::Builder::new()
         .name("hub-cost-kill".into())
         .spawn(move || {
-            thread::sleep(grace);
-            let Some(dir) = cgroup_dir(&root, &cgroup) else { return };
-            if !members(&root, &cgroup).is_empty() {
-                let _ = write_no_follow(&dir.join("cgroup.kill"), "1");
-            }
+            fleetd_infra::dutyio::fold("hub-cost-kill", || {
+                thread::sleep(grace);
+                let Some(dir) = cgroup_dir(&root, &cgroup) else { return };
+                if !members(&root, &cgroup).is_empty() {
+                    let _ = write_no_follow(&dir.join("cgroup.kill"), "1");
+                }
+            });
         })
         .ok();
 }
@@ -737,7 +728,8 @@ pub fn pass_with_state(
     }
     let traps = state_root.join(".state/hub-cost");
     let cap = flag(settings, "hub_cost.cap", true);
-    let heavy_cpu_s = num(settings, "hub_cost.heavy_cpu_s", 60.0);
+    let heavy_cpu_s = num(settings, "hub_cost.heavy_cpu_s", 180.0);
+    let hub_only_cpu_s = num(settings, "hub_cost.hub_only_cpu_s", 120.0);
     let background_wall_s = num(settings, "hub_cost.background_wall_s", 30.0);
     let rate_cores = num(settings, "hub_cost.rate_cores", 1.0).clamp(0.01, 1024.0);
     let rate_window_s = num(settings, "hub_cost.rate_window_s", 300.0).clamp(1.0, 86400.0);
@@ -840,7 +832,9 @@ pub fn pass_with_state(
         };
         let (elapsed, rate) = update_rate(open, used, now, rate_window_s, watch_s);
         let short = open.age_known && elapsed < background_wall_s;
-        let mut over = if short { cpu >= heavy_cpu_s } else { rate.is_some_and(|r| r >= rate_cores) };
+        // The bound a call is admitted under is the one it is stopped at: admission reads the same list and the same setting.
+        let (bound_key, bound) = if parsed_pend.hub_only { ("hub_cost.hub_only_cpu_s", hub_only_cpu_s) } else { ("hub_cost.heavy_cpu_s", heavy_cpu_s) };
+        let mut over = if short { cpu >= bound } else { rate.is_some_and(|r| r >= rate_cores) };
         let last_rate = if short { None } else { rate };
         let transport = is_fab_transport(command, settings);
         let mut stuck_info: Option<(f64, f64)> = None;
@@ -883,7 +877,7 @@ pub fn pass_with_state(
         } else if let Some(r) = last_rate {
             rate_stop_note(r, rate_window_s, rate_cores)
         } else {
-            stop_note(cpu, heavy_cpu_s)
+            stop_note(cpu, bound_key, bound)
         };
         if write_no_follow(&stop_path, &note).is_err() {
             continue;
@@ -1003,10 +997,10 @@ pub(crate) fn spawn_tracked(
             let mut last_prune = f64::NEG_INFINITY;
             while !flag.load(Ordering::Relaxed) {
                 let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
-                let _ = pass_with_cache(&root, &settings, now, &cgroup_root, Some(&mut cache));
+                let _ = fleetd_infra::dutyio::fold("hub-cost-watch", || pass_with_cache(&root, &settings, now, &cgroup_root, Some(&mut cache)));
                 if now - last_prune >= sweep_s {
                     last_prune = now;
-                    let _ = super::prune_scripts_with_settings(&root, &settings, now);
+                    let _ = fleetd_infra::dutyio::fold("hub-cost-watch", || super::prune_scripts_with_settings(&root, &settings, now));
                 }
                 let next = std::time::Instant::now() + fleetd_infra::time::safe_duration_secs(period);
                 while !flag.load(Ordering::Relaxed) {
@@ -1085,19 +1079,7 @@ mod hardening_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn thread_io() -> (u64, u64) {
-        let text = fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
-        let mut rchar = 0u64;
-        let mut syscr = 0u64;
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("rchar:") {
-                rchar = v.trim().parse().unwrap_or(0);
-            } else if let Some(v) = line.strip_prefix("syscr:") {
-                syscr = v.trim().parse().unwrap_or(0);
-            }
-        }
-        (rchar, syscr)
-    }
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testsupport/thread_io.rs"));
 
     /// Hub Phase 5 regression + A/B `/proc/thread-self/io` proof for `hub-cost-watch`:
     /// 100 pending calls re-scanned across 10 watch ticks with `WatchCache` must drop both `rchar`
@@ -1189,7 +1171,7 @@ mod hardening_tests {
             let sdir = cgroup_root.join(scope.trim_start_matches('/'));
             fs::create_dir_all(&sdir).unwrap();
             fs::write(sdir.join("cpu.stat"), "usage_usec 1000000\n").unwrap();
-            fs::write(sdir.join("cgroup.procs"), format!("{}\n", 4_100_000 + i)).unwrap();
+            fs::write(sdir.join("cgroup.procs"), format!("{}\n", 2_000_000_001 + i)).unwrap();
         }
 
         let mut settings = BTreeMap::from([("hub_cost.pending_max".into(), serde_json::json!(16))]);

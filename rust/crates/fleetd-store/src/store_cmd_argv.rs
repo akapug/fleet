@@ -104,10 +104,25 @@ pub(crate) fn is_writecmd_verb(cmd: &str) -> bool {
     )
 }
 
+pub(crate) fn project_flag(project: Option<&str>) -> String {
+    project
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| format!(" --project {}", fleetd_infra::shell::quote(p)))
+        .unwrap_or_default()
+}
+
 pub(crate) fn usage(cmd: &str) -> Option<String> {
     let spec = verb_spec(cmd)?;
     let mut parts: Vec<String> = vec![format!("usage: fleet store {cmd}")];
-    parts.resize(1 + spec.pos, "<id>".to_string());
+    let words: &[&str] = match cmd {
+        "evidence" => &["<ts>", "<id>", "<delta>"],
+        "supersede" => &["<ts>", "<old-id>", "<new-id>"],
+        "retire" | "retract" => &["<ts>", "<id>"],
+        "rescope" => &["<id>", "<project|*|->"],
+        _ if spec.pos == 1 => &["<id>"],
+        _ => &[],
+    };
+    parts.extend(words.iter().map(|w| w.to_string()));
     let has_tail = spec.tail != TailPolicy::None;
     let mut opts: Vec<String> = spec
         .flags
@@ -124,7 +139,11 @@ pub(crate) fn usage(cmd: &str) -> Option<String> {
     if !tail_first && has_tail {
         parts.push("<text...>".to_string());
     }
-    Some(parts.join(" "))
+    let mut out = parts.join(" ");
+    if cmd == "revise" {
+        out.push_str("\n  <id> accepts bare id or <type>:<id>; a premise written by `add premise` is stored as prior (use prior:<id>, premise:<id>, or --type prior|premise).");
+    }
+    Some(out)
 }
 
 pub(crate) fn header_end(cmd: &str, rest: &[&str]) -> usize {

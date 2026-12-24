@@ -36,14 +36,9 @@ pub fn path(global: &Path) -> PathBuf {
     global.join(".state").join(FILE)
 }
 
-/// Python's `str.isspace` for one character (Rust's white space plus the four separators U+001C..U+001F).
-fn py_space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
-}
-
 /// `panetyped.digest(text)`: sha256 of `" ".join(text.split())`, the form a transcript's words are asked by.
 pub fn digest(text: &str) -> String {
-    let folded = text.split(py_space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let folded = text.split(crate::attribution::py_space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
     crate::crypto::sha256_hex(folded.as_bytes())
 }
 
@@ -56,14 +51,19 @@ pub fn record(global: &Path, via: &str, to: Option<&str>, text: &str, at: f64) -
 /// `record` under `cap`: after the append, a file past `cap.max_bytes` is FIFO-trimmed to its newest whole lines
 /// ([`crate::fs::trim_jsonl_tail`]). A trim failure is reported, never raised into the send: the row is already down.
 pub fn record_capped(global: &Path, via: &str, to: Option<&str>, text: &str, at: f64, cap: Cap) -> std::io::Result<bool> {
-    if text.trim_matches(py_space).is_empty() {
+    record_within(global, via, to, Some(text), at, cap, LOCK_WAIT)
+}
+
+/// [`record_capped`] for a door that may not hold a call up: it waits `wait` for the record's lock, no longer.
+pub fn record_within(global: &Path, via: &str, to: Option<&str>, text: Option<&str>, at: f64, cap: Cap, wait: Duration) -> std::io::Result<bool> {
+    if text.is_some_and(|t| t.trim_matches(crate::attribution::py_space).is_empty()) {
         return Ok(false);
     }
     let to = to.filter(|t| !t.is_empty());
-    append(global, cap, &PyJson::obj([
+    append(global, cap, wait, &PyJson::obj([
         ("at", PyJson::Float(at)),
-        ("chars", PyJson::int(text.chars().count() as i64)),
-        ("digest", PyJson::str(&digest(text))),
+        ("chars", text.map_or(PyJson::Null, |t| PyJson::int(t.chars().count() as i64))),
+        ("digest", text.map_or(PyJson::Null, |t| PyJson::str(&digest(t)))),
         ("to", PyJson::opt(to)),
         ("via", PyJson::str(via)),
     ]))
@@ -81,11 +81,11 @@ pub struct Submitted<'a> {
 
 pub fn record_submitted_capped(global: &Path, via: &str, to: Option<&str>, text: &str, verdict: Submitted<'_>, at: f64, cap: Cap) -> std::io::Result<bool> {
     let Submitted { submitted, enters, proof } = verdict;
-    if text.trim_matches(py_space).is_empty() {
+    if text.trim_matches(crate::attribution::py_space).is_empty() {
         return Ok(false);
     }
     let to = to.filter(|t| !t.is_empty());
-    append(global, cap, &PyJson::obj([
+    append(global, cap, LOCK_WAIT, &PyJson::obj([
         ("at", PyJson::Float(at)),
         ("chars", PyJson::int(text.chars().count() as i64)),
         ("digest", PyJson::str(&digest(text))),
@@ -103,14 +103,14 @@ const LOCK_STEP: Duration = Duration::from_millis(5);
 
 /// Append one row to the record, creating it private, then trim it to `cap` when it sits past the byte bound. The
 /// append and the trim share `<record>.lock`, so a trim's rename never loses a row another writer just appended.
-fn append(global: &Path, cap: Cap, row: &PyJson) -> std::io::Result<bool> {
+fn append(global: &Path, cap: Cap, wait: Duration, row: &PyJson) -> std::io::Result<bool> {
     let line = pyjson::dumps_spaced(row) + "\n";
     let p = path(global);
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let lock = p.with_file_name(format!("{}.lock", FILE));
-    let _held = crate::fs::LockGuard::exclusive_until(&lock, Instant::now() + LOCK_WAIT, LOCK_STEP)?;
+    let _held = crate::fs::LockGuard::exclusive_until(&lock, Instant::now() + wait, LOCK_STEP)?;
     let mut opts = OpenOptions::new();
     opts.append(true).create(true).mode(0o600);
     crate::fs::open_no_follow(&p, &mut opts, true)?.write_all(line.as_bytes())?;

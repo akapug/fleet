@@ -286,13 +286,20 @@ pub struct Domain {
 
 impl Domain {
     /// Read the record, or mint one for a root that has none, and count this start.
-    pub fn start(path: &Path) -> Result<Domain, String> { Self::start_with(path, None) }
-
-    pub fn start_for_store(path: &Path, sid: &str, sepoch: u64) -> Result<Domain, String> {
-        Self::start_with(path, Some((sid, sepoch)))
+    pub fn start(path: &Path) -> Result<Domain, String> {
+        let domain = Self::next(path, None)?;
+        domain.write(path)?;
+        Ok(domain)
     }
 
-    fn start_with(path: &Path, store: Option<(&str, u64)>) -> Result<Domain, String> {
+    /// Write this record as the root's: a start beside a serving front does it only once it has the socket.
+    pub fn write(&self, path: &Path) -> Result<(), String> {
+        let bytes = fleetd_infra::json::encode(self).map_err(|e| e.to_string())?;
+        replace(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The record this start will write, computed and not written.
+    pub fn next(path: &Path, store: Option<(&str, u64)>) -> Result<Domain, String> {
         let existing = match read_regular(path) {
             Ok(bytes) => {
                 let old: Domain = fleetd_infra::json::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -318,46 +325,43 @@ impl Domain {
             (Some(o), None) => (o.domain_id, next_epoch(o.epoch)?, o.rest),
             (None, None) => (hex_encode(&random_bytes::<16>().map_err(|e| format!("urandom: {e}"))?), 1, Map::new()),
         };
-        let domain = Domain { domain_id, epoch, schema_version: Some(SCHEMA_VERSION), state_model_floor: Some(STATE_MODEL_FLOOR), rest };
-        let bytes = fleetd_infra::json::encode(&domain).map_err(|e| e.to_string())?;
-        replace(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(domain)
+        Ok(Domain { domain_id, epoch, schema_version: Some(SCHEMA_VERSION), state_model_floor: Some(STATE_MODEL_FLOOR), rest })
     }
 }
 
-/// The release this front runs from: the directory two up from its binary (`<release>/bin/fleetd`) when that directory sits directly in a `releases` directory, else None (a build tree, a test).
-pub fn own_release() -> Option<String> {
-    release_of(&running_exe()?)
-}
-
-fn running_exe() -> Option<std::path::PathBuf> {
-    std::fs::read_link("/proc/self/exe")
-        .or_else(|_| std::env::current_exe().and_then(std::fs::canonicalize))
-        .ok()
-}
-
-/// The release a binary at `exe` runs from, by the hello rule above.
-pub fn release_of(exe: &Path) -> Option<String> {
-    let tree = exe.parent()?.parent()?;
-    if tree.parent()?.file_name()? != "releases" {
-        return None;
-    }
-    tree.file_name()?.to_str().map(str::to_owned)
-}
+/// The release this front runs from (fleetd_infra::proc::release_of).
+pub use fleetd_infra::proc::{own_release, release_of};
+use fleetd_infra::proc::running_exe;
 
 pub(crate) fn own_release_root() -> Option<std::path::PathBuf> {
     release_root_of(&running_exe()?).map(Path::to_path_buf)
 }
 
 /// What superfan's land watcher reads: the repository the release this process runs from was built for (None outside an
-/// installed release), and the pushes the land meter's own records hold.
+/// installed release), and the landing engine's log of the measured checkout.
 pub(crate) fn own_land_watch() -> fleetd_actuators::superfan::LandWatch {
     fleetd_actuators::superfan::LandWatch {
-        release_home: own_release_root().map(|tree| fleetd_gates::keeper::escalation::release_home(&tree)),
-        lands: Some(std::sync::Arc::new(|global: &Path, fab: &Path, repo: &Path, since: f64| {
-            fleetd_gates::land::lander::meter::trunk_lands(repo, global.parent().unwrap_or(global), fab, since)
-        })),
+        release_home: own_release_root().map(|tree| fleetd_gates::escalation::release_home(&tree)),
+        main: Some(std::sync::Arc::new(main_read)),
     }
+}
+
+/// What the landing engine's log of the project checked out at `repo` says of its main, for superfan and the score board.
+pub(crate) fn main_read(global: &Path, repo: &Path) -> Result<fleetd_actuators::superfan::MainRead, String> {
+    /// Every part of the engine writes once a minute: a log older than this says nothing of main now.
+    const STILL_S: f64 = 600.0;
+    let url = fleetd_infra::routeread::project_identity(repo);
+    let log = fleetd_land::lands::log_of(&global.join("land"), &url).ok_or_else(|| format!("no landing system stands for {url}"))?;
+    let snap = fleetd_land::heads::main_snapshot(&log).map_err(|e| e.0)?;
+    let at = |ms: u64| ms as f64 / 1000.0;
+    let written = snap.last_at_ms.map_or(0.0, at);
+    let age_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) - written;
+    if age_s > STILL_S {
+        return Err(fleetd_infra::reading::Unread::Stale { path: log, written, age_s, limit_s: STILL_S }.into());
+    }
+    let verdicts = snap.verdicts.into_iter().map(|v| serde_json::json!({"at": at(v.at_ms), "sha": v.commit, "red": v.red})).collect();
+    let lands = snap.landed.into_iter().map(|l| serde_json::json!({"sha": l.commit, "ts": at(l.at_ms), "by": l.author})).collect();
+    Ok(fleetd_actuators::superfan::MainRead { lands, verdicts })
 }
 
 /// Whether this process is the live resident's front: the `fleetd` binary of an INSTALLED release (the staged channel does not confer host-write authority) running inside the front's own systemd unit.

@@ -117,7 +117,7 @@ impl EffectsConfig {
         Duration::from_millis(self.lock_poll_ms.max(1))
     }
 
-    fn acquire_lock(&self, path: &Path) -> Result<LockGuard, String> {
+    pub(crate) fn acquire_lock(&self, path: &Path) -> Result<LockGuard, String> {
         ensure_parent(path)?;
         let deadline = self.lock_deadline()?;
         LockGuard::exclusive_until(path, deadline.instant(), self.lock_poll()).map_err(io_err)
@@ -143,6 +143,8 @@ pub enum Arg {
     Texts,
     /// Boolean.
     Bool,
+    /// Boolean, or not given at all (false): an effect written before the argument was named still runs.
+    BoolOrAbsent,
     /// Arbitrary JSON value.
     Json,
 }
@@ -177,7 +179,7 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "owed_told", phase: Phase::After, args: &[("seat", Arg::Text), ("ids", Arg::Texts)] },
     OpSpec { op: "owed_refresh", phase: Phase::After, args: &[("seat", Arg::Text)] },
     OpSpec { op: "hubcost_trap", phase: Phase::After, args: &[("folder", Arg::Text), ("script", Arg::Text), ("text", Arg::Text)] },
-    OpSpec { op: "hubcost_pend", phase: Phase::After, args: &[("tool_use_id", Arg::Text), ("keys", Arg::Json), ("command", Arg::TextOrNull), ("cwd", Arg::TextOrNull), ("root", Arg::TextOrNull), ("bg", Arg::Bool)] },
+    OpSpec { op: "hubcost_pend", phase: Phase::After, args: &[("tool_use_id", Arg::Text), ("keys", Arg::Json), ("command", Arg::TextOrNull), ("cwd", Arg::TextOrNull), ("root", Arg::TextOrNull), ("bg", Arg::Bool), ("hub_only", Arg::BoolOrAbsent)] },
     OpSpec { op: "hubcost_settle", phase: Phase::After, args: &[("tool_use_id", Arg::TextOrNull)] },
     OpSpec { op: "touch_seen", phase: Phase::After, args: &[("path", Arg::Text)] },
     OpSpec { op: "chat_delivery_publish", phase: Phase::After, args: &[("path", Arg::Text), ("entry", Arg::Json)] },
@@ -185,51 +187,31 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "saecho_sweep", phase: Phase::After, args: &[("agent_id", Arg::Text), ("chat_dir", Arg::Text), ("session_id", Arg::Json), ("transcript_path", Arg::TextOrNull), ("agent_transcript_path", Arg::TextOrNull), ("seat", Arg::Text)] },
     OpSpec { op: "subagent_tombstone", phase: Phase::After, args: &[("agent", Arg::Text), ("chat_dir", Arg::Text), ("session", Arg::Text)] },
     OpSpec { op: "stopreply_latch", phase: Phase::After, args: &[("path", Arg::Text), ("digest", Arg::Text)] },
-    OpSpec { op: "turn_close", phase: Phase::After, args: &[("session", Arg::Json), ("at", Arg::Json), ("failure", Arg::Json)] },
-    OpSpec { op: "clear_tools", phase: Phase::After, args: &[("session", Arg::Json), ("at", Arg::Json)] },
-    OpSpec { op: "tool_open", phase: Phase::After, args: &[("session", Arg::Json), ("tool", Arg::Text), ("tool_id", Arg::Text), ("at", Arg::Json)] },
-    OpSpec { op: "tool_close", phase: Phase::After, args: &[("session", Arg::Json), ("tool", Arg::Text), ("tool_id", Arg::Text)] },
-    OpSpec { op: "turn_open", phase: Phase::After, args: &[("payload", Arg::Json), ("at", Arg::Json)] },
-    OpSpec { op: "post_record", phase: Phase::After, args: &[("payload", Arg::Json), ("at", Arg::Json), ("home", Arg::TextOrNull)] },
     OpSpec { op: "directives_bind", phase: Phase::After, args: &[("seat", Arg::Text), ("session", Arg::Text), ("home", Arg::TextOrNull)] },
     OpSpec { op: "hooktext_teach", phase: Phase::After, args: &[("session", Arg::Text), ("kind", Arg::Text), ("home", Arg::TextOrNull)] },
-    OpSpec { op: "refocus_turns", phase: Phase::After, args: &[("session", Arg::Text), ("turns", Arg::Int)] },
     OpSpec { op: "mood_ask_mark", phase: Phase::After, args: &[("state_dir", Arg::Text), ("seat", Arg::Text), ("now", Arg::Json)] },
     OpSpec { op: "mood_blocker_write", phase: Phase::After, args: &[("seat", Arg::Text), ("blocker", Arg::Text)] },
-    OpSpec { op: "stoppaused_latch", phase: Phase::After, args: &[("path", Arg::Text), ("mark", Arg::Text)] },
     OpSpec { op: "beacon_latch", phase: Phase::After, args: &[("path", Arg::Text), ("state", Arg::Text), ("epoch", Arg::Text)] },
-    OpSpec { op: "mood_latch", phase: Phase::After, args: &[("path", Arg::Text), ("epoch", Arg::Text)] },
     OpSpec { op: "inbox_latch", phase: Phase::After, args: &[("path", Arg::Text), ("ids", Arg::Json), ("seat", Arg::Text), ("session", Arg::TextOrNull), ("whole", Arg::Json)] },
-    OpSpec { op: "held_latch", phase: Phase::After, args: &[("path", Arg::Text), ("kept", Arg::Texts)] },
     OpSpec { op: "sensorgate_log", phase: Phase::After, args: &[("row", Arg::Json)] },
-    OpSpec { op: "pk_event", phase: Phase::After, args: &[("verb", Arg::Text), ("target", Arg::Text), ("summary", Arg::Text), ("actor", Arg::TextOrNull)] },
-    OpSpec { op: "stopreads_line", phase: Phase::After, args: &[("line", Arg::Text)] },
     OpSpec { op: "sessionstart_join", phase: Phase::After, args: &[("seat", Arg::Text), ("session", Arg::Text), ("request", Arg::Json)] },
     OpSpec { op: "sessionstart_boundary", phase: Phase::After, args: &[("session", Arg::Text), ("source", Arg::TextOrNull), ("pane", Arg::TextOrNull), ("epoch", Arg::Json), ("resume", Arg::Json)] },
     OpSpec { op: "keep_goal_cursor", phase: Phase::After, args: &[("session", Arg::Text), ("cursor", Arg::Json)] },
     OpSpec { op: "consume_nag", phase: Phase::After, args: &[("session", Arg::Text), ("dev", Arg::Int), ("ino", Arg::Int), ("size", Arg::Int), ("mtime_ns", Arg::Int)] },
     OpSpec { op: "commit_skill_receipt", phase: Phase::After, args: &[("session", Arg::Text), ("identity", Arg::Text), ("skills", Arg::Texts)] },
-    OpSpec { op: "sensor_log", phase: Phase::After, args: &[("row", Arg::Json)] },
     OpSpec { op: "intent_append", phase: Phase::After, args: &[("text", Arg::Text), ("session", Arg::TextOrNull)] },
     OpSpec { op: "friction_record", phase: Phase::After, args: &[("guard", Arg::Text), ("reason", Arg::Text), ("session", Arg::TextOrNull), ("facts", Arg::Json)] },
     OpSpec { op: "spawn_reservation", phase: Phase::After, args: &[("id", Arg::Text)] },
-    OpSpec { op: "compactend_nag", phase: Phase::After, args: &[("session", Arg::Text), ("text", Arg::Text)] },
-    OpSpec { op: "reflex_latch", phase: Phase::After, args: &[("session", Arg::Text), ("latch", Arg::Json)] },
-    OpSpec { op: "greeted_mark", phase: Phase::After, args: &[("day", Arg::Text), ("ts", Arg::Text)] },
     OpSpec { op: "prompt_census_record", phase: Phase::After, args: &[("text", Arg::Text)] },
     OpSpec { op: "keeper_nag_mark", phase: Phase::After, args: &[("seat", Arg::Text), ("session", Arg::Text), ("count", Arg::Int)] },
-    OpSpec { op: "panecustody_record", phase: Phase::After, args: &[("seat", Arg::Text), ("pane", Arg::Text), ("text", Arg::TextOrNull), ("now", Arg::Json)] },
-    OpSpec { op: "ownerask_publish", phase: Phase::After, args: &[("seat", Arg::Text), ("doc", Arg::Json)] },
-    OpSpec { op: "inject_seen_save", phase: Phase::After, args: &[("session", Arg::Text), ("state", Arg::Json), ("home", Arg::TextOrNull)] },
-    OpSpec { op: "keeper_state_write", phase: Phase::After, args: &[("seat", Arg::Text), ("state", Arg::Json)] },
-    OpSpec { op: "keeper_result_write", phase: Phase::After, args: &[("path", Arg::Text), ("body", Arg::Text)] },
-    OpSpec { op: "seatlive_memo_write", phase: Phase::After, args: &[("state_dir", Arg::Text), ("seat", Arg::Text), ("doc", Arg::Json)] },
-    OpSpec { op: "seatlive_mood_write", phase: Phase::After, args: &[("state_dir", Arg::Text), ("seat", Arg::Text), ("doc", Arg::Json)] },
-    OpSpec { op: "tail_snapshot_write", phase: Phase::After, args: &[("path", Arg::Text), ("doc", Arg::Json)] },
-    OpSpec { op: "replyresolve_snapshot_write", phase: Phase::After, args: &[("path", Arg::Text), ("doc", Arg::Json)] },
-    OpSpec { op: "firelog_append", phase: Phase::After, args: &[("seat", Arg::Text), ("line", Arg::Text), ("home", Arg::TextOrNull)] },
+    // A pane send's custody: the text a seat typed and left for a later Enter, and the submit that drops it (`draft` is
+    // the box an Enter rests on, else null). The chain writes both with its verdict (crate::panecustody::commit).
+    OpSpec { op: "panecustody_record", phase: Phase::After, args: &[("seat", Arg::Text), ("pane", Arg::Text), ("text", Arg::Text)] },
+    OpSpec { op: "panecustody_spend", phase: Phase::After, args: &[("seat", Arg::Text), ("pane", Arg::Text), ("draft", Arg::TextOrNull)] },
+    // The typed record's row for a send a seat is let make, written by the same chain step (crate::panecustody::typed).
+    // `text` null is a send whose words the shell has yet to expand.
+    OpSpec { op: "panetyped_record", phase: Phase::After, args: &[("via", Arg::Text), ("to", Arg::TextOrNull), ("text", Arg::TextOrNull)] },
     OpSpec { op: "swallow_log", phase: Phase::After, args: &[("where", Arg::Text), ("exc", Arg::Text), ("msg", Arg::Text)] },
-    OpSpec { op: "endturn_hint_spend", phase: Phase::After, args: &[("session", Arg::Text), ("id", Arg::Text), ("tool", Arg::Text)] },
     // An edit-check finding shown on an answer: the settlement moves the session's delivered cursor past it.
     OpSpec { op: "editcheck_spend", phase: Phase::After, args: &[("session", Arg::Text), ("offset", Arg::Text)] },
     OpSpec { op: "saiddone_record", phase: Phase::After, args: &[("seat", Arg::Text), ("rows", Arg::Json), ("state", Arg::Json)] },
@@ -241,6 +223,7 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     // A SessionStart(compact) fold's score row, written as its one terminal row once the answer reached the seat.
     OpSpec { op: "powercompact_score", phase: Phase::After, args: &[("row", Arg::Json), ("transcript", Arg::Text)] },
     OpSpec { op: "powercompact_incident", phase: Phase::After, args: &[("session", Arg::Text), ("epoch", Arg::Text), ("attempt", Arg::Text), ("witness_sha", Arg::Text), ("seat", Arg::Text)] },
+    OpSpec { op: "answer_held", phase: Phase::After, args: &[("file", Arg::Text), ("said", Arg::Json)] },
     OpSpec { op: "powercompact_rules", phase: Phase::After, args: &[("session", Arg::Text), ("rules", Arg::Json), ("generation", Arg::Int), ("first_turn", Arg::Json)] },
     OpSpec { op: "turn_door", phase: Phase::After, args: &[("chat_dir", Arg::Text), ("latch", Arg::Text), ("cursor", Arg::Json), ("verb", Arg::Text), ("message", Arg::Json), ("seat", Arg::Text), ("session", Arg::Text)] },
 ];
@@ -352,6 +335,9 @@ impl ValidatedEffect {
             }
         }
         for (name, kind) in op_spec.args {
+            if *kind == Arg::BoolOrAbsent && !args.contains_key(*name) {
+                continue;
+            }
             let val = args.get(*name).ok_or_else(|| EffectError::MissingArg {
                 op: op.to_string(),
                 arg: (*name).to_string(),
@@ -382,7 +368,7 @@ fn arg_matches(kind: Arg, val: &Value) -> bool {
                     .iter()
                     .all(|item| item.as_str().is_some_and(|s| !s.is_empty()))
         }
-        (Arg::Bool, Value::Bool(_)) => true,
+        (Arg::Bool | Arg::BoolOrAbsent, Value::Bool(_)) => true,
         (Arg::Json, _) => true,
         _ => false,
     }

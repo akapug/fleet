@@ -101,17 +101,7 @@ pub enum CanaryDecision {
     TriggerRollback { reasons: Vec<String> },
 }
 
-pub fn read_release_health(estate_root: &Path, settings: &CanarySettings) -> Option<ReleaseHealth> {
-    serde_json::from_slice(&read_regular(&estate_root.join(&settings.health_filename)).ok()?).ok()
-}
-
 fn is_latency_bar(bar: &str) -> bool { bar == "hook p99" || (bar.starts_with("console page p95 (") && bar.ends_with(')')) }
-
-fn fabd_error_classes(h: &ReleaseHealth) -> Vec<String> {
-    h.extra.get("fabd_errors").and_then(serde_json::Value::as_array)
-        .map(|items| items.iter().filter_map(serde_json::Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned).collect())
-        .unwrap_or_default()
-}
 
 fn health_bars(h: &ReleaseHealth) -> Vec<(&str, &str)> {
     h.extra.get("bars").and_then(serde_json::Value::as_object)
@@ -131,7 +121,6 @@ fn check_identity_and_freshness(h: &ReleaseHealth, expected_sha: &str, expected_
 fn check_warmup(h: &ReleaseHealth, flip_ts: u64, settings: &CanarySettings) -> Result<(), String> {
     let settle_cutoff = flip_ts.saturating_add(settings.settle_window_secs);
     if h.sample_window_start < settle_cutoff { return Err(format!("pre_settle(window_start={}<cutoff={settle_cutoff})", h.sample_window_start)); }
-    if h.extra.get("front_settled").and_then(serde_json::Value::as_bool) == Some(false) { return Err("front_not_settled".to_owned()); }
     Ok(())
 }
 
@@ -157,10 +146,6 @@ fn metric_degradations(h: &ReleaseHealth, settings: &CanarySettings) -> Vec<Stri
 pub fn evaluate_reading(health: Option<&ReleaseHealth>, expected_sha: &str, expected_incarnation: &str, flip_ts: u64, now_secs: u64, settings: &CanarySettings) -> HealthVerdict {
     let Some(h) = health else { return HealthVerdict::Unknown { reason: "missing_or_unreadable_health".to_owned() }; };
     if let Err(reason) = check_identity_and_freshness(h, expected_sha, expected_incarnation, now_secs, settings) { return HealthVerdict::Unknown { reason }; }
-    let fabd_errors = fabd_error_classes(h);
-    if !fabd_errors.is_empty() {
-        return HealthVerdict::Degraded { reasons: fabd_errors.into_iter().map(|cls| format!("fabd error class: {cls}")).collect() };
-    }
     if let Err(reason) = check_warmup(h, flip_ts, settings) { return HealthVerdict::Unknown { reason }; }
     if let Err(reason) = check_confound(h, settings) { return HealthVerdict::ConfoundHold { reason }; }
     let mut reasons = metric_degradations(h, settings);
@@ -187,10 +172,6 @@ pub fn evaluate_canary_window(readings: &[ReleaseHealth], expected_sha: &str, ex
         if let Some(reason) = reset_err {
             consecutive_degraded = 0; last_degraded_end = None; pending_bars.clear(); last_unknown = Some(reason);
             continue;
-        }
-        let fabd_errors = fabd_error_classes(reading);
-        if !fabd_errors.is_empty() {
-            return CanaryDecision::TriggerRollback { reasons: fabd_errors.into_iter().map(|cls| format!("fabd error class: {cls}")).collect() };
         }
         if let Err(reason) = check_warmup(reading, flip_ts, settings) {
             consecutive_degraded = 0; last_degraded_end = None; pending_bars.clear(); last_unknown = Some(reason);
@@ -258,7 +239,6 @@ pub fn record_notice_idempotent(estate_root: &Path, notice: CanaryNotice, settin
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanaryActionOutcome {
     pub decision: CanaryDecision, pub rollback_performed: bool, pub notice: Option<NoticeOutcome>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub scoreboard: Option<crate::follow::ScoreboardRekeyOutcome>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -266,25 +246,13 @@ pub fn evaluate_and_act(
     estate_root: &Path, channel: door::Channel, current_sha: &str, rollback_target_sha: &str,
     incarnation: &str, flip_ts: u64, readings: &[ReleaseHealth], settings: &ReleaseSettings, now_secs: u64,
 ) -> Result<CanaryActionOutcome, ReleaseError> {
-    evaluate_and_act_with_scoreboard(
-        estate_root, channel, current_sha, rollback_target_sha, incarnation, flip_ts, readings, settings, now_secs,
-        |sha| crate::follow::default_scoreboard_trigger(estate_root, sha),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate_and_act_with_scoreboard<F: FnOnce(&str) -> Result<String, String>>(
-    estate_root: &Path, channel: door::Channel, current_sha: &str, rollback_target_sha: &str,
-    incarnation: &str, flip_ts: u64, readings: &[ReleaseHealth], settings: &ReleaseSettings, now_secs: u64,
-    trigger: F,
-) -> Result<CanaryActionOutcome, ReleaseError> {
     let decision = evaluate_canary_window(readings, current_sha, incarnation, flip_ts, now_secs, &settings.canary);
     match &decision {
         CanaryDecision::TriggerRollback { reasons } => {
             if let Some(hold) = active_rollback_hold(estate_root, channel, settings, now_secs)? {
                 return Ok(CanaryActionOutcome {
                     decision: CanaryDecision::RollbackHeld { target_sha: hold.target_sha, reason: hold.reason },
-                    rollback_performed: false, notice: None, scoreboard: None,
+                    rollback_performed: false, notice: None,
                 });
             }
             door::rollback(estate_root, channel, rollback_target_sha, Some(current_sha), settings, now_secs)?;
@@ -294,12 +262,9 @@ pub fn evaluate_and_act_with_scoreboard<F: FnOnce(&str) -> Result<String, String
                 incarnation: incarnation.to_owned(), reasons: reasons.clone(), extra: BTreeMap::new(),
             };
             let notice_outcome = record_notice_idempotent(estate_root, notice, &settings.canary)?;
-            let scoreboard = crate::follow::trigger_scoreboard_on_flip(
-                estate_root, channel, &crate::follow::PostFlipAction::RolledBack { previous: rollback_target_sha.to_owned() }, settings, trigger,
-            );
-            Ok(CanaryActionOutcome { decision, rollback_performed: true, notice: Some(notice_outcome), scoreboard })
+            Ok(CanaryActionOutcome { decision, rollback_performed: true, notice: Some(notice_outcome) })
         }
-        _ => Ok(CanaryActionOutcome { decision, rollback_performed: false, notice: None, scoreboard: None }),
+        _ => Ok(CanaryActionOutcome { decision, rollback_performed: false, notice: None }),
     }
 }
 
@@ -384,8 +349,7 @@ pub fn check_fork_watch(estate_root: &Path, channel: door::Channel, forks_per_se
 
 const SERVING_CANARY_KEYS: &[&str] = &[
     "fleetd.rust_native_ops", "fleetd.rust_native_ops_pilots", "fleetd.rust_native_hook_events",
-    "fleetd.rust_core", "fleetd.shadow_tap", "fleetd.shadow_tap_ops",
-    "fleetd.shadow_tap_queue", "fleetd.shadow_tap_queue_bytes", "console.write_routes",
+    "console.write_routes",
 ];
 const SETTING_ROLLBACK_MARKER: &str = "[release-canary-rollback]";
 

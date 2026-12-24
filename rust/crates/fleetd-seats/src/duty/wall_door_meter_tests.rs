@@ -123,18 +123,19 @@ fn the_look_that_ends_the_rest_at_the_meters_reset_does_not_rest_it_again() {
     assert!(!rest::over(&e.rest(), end - 1.0), "it rests until the date");
     let rested = e.rest();
     let lines = e.look(end + 1.0);
-    assert!(lines.iter().any(|l| l.contains("wall door did not type")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("wall door found no pane to type into, so it was resumed instead") || l.contains("wall door did not type: no pane waker")), "{lines:?}");
     // The resume at its date ends the rest it opened (wall tooth fault c), and no look rests it again.
     let same = |r: &rest::RestRecord| (r.at, r.until, r.by.clone()) == (rested.at, rested.until, rested.by.clone()) && r.ended.is_some();
-    for now in [end + 1.0, end + 61.0, end + 3600.0] {
+    for now in (0..6).map(|n| end + 1.0 + 600.0 * f64::from(n)) {
         let lines = e.look(now);
         assert!(rest::over(&e.rest(), now) && same(&e.rest()), "at {now} it is not rested again and its rest reads ended: {lines:?} {:?}", e.rest());
     }
-    assert!(e.entry()["resumed"].is_number(), "{}", e.entry());
+    // Nothing took its line, so it never read resumed: its lead was told once, after the last try.
+    assert!(e.entry()["resumed"].is_null() && e.entry()["release_why"].as_str().is_some_and(|w| w.contains("no answer after 5 tries")), "{}", e.entry());
     let Value::Object(entry) = e.entry() else { panic!("an entry") };
     let line = Door::first_line(&entry);
     assert!(line.contains("walled until 2026-12-15T08:44:00Z by your pool's meter"), "{line}");
-    assert!(e.told.borrow().iter().any(|t| t.contains("wall passed at 2026-12-15T08:44:00Z")), "{:?}", e.told.borrow());
+    assert_eq!(e.told.borrow().iter().filter(|t| t.contains("wall passed at 2026-12-15T08:44:00Z")).count(), 1, "{:?}", e.told.borrow());
 }
 
 #[test]
@@ -215,7 +216,7 @@ fn a_seat_not_proven_on_this_hosts_login_keeps_the_stated_wait_and_asks_no_meter
 /// THE INCIDENT: a proxied seat hit its weekly limit and was woken 30 times in the next four and a half hours, each
 /// wake ending on this sentence. The hook record held it, and the reader handed the door its first 160 characters:
 /// the reset stands behind them, so the door dated nothing and never rested the seat.
-const PROXY_PAGE: &str = "API Error: Request rejected (429) \u{b7} [fleet proxy: local refusal, nothing sent upstream] no available credential for model-a via provider openai-compatible-vendor-go: 1 cooling down (reset in 19h27m46s) (last error: cached 4h32m14s ago: UsageLimitError: usage limit reached (weekly, resets in 4d 10h). To keep going now, an owner or admin can turn on Use balance at https://example.invalid/usage/limits";
+const PROXY_PAGE: &str = "API Error: Request rejected (429) \u{b7} [fleet proxy: local refusal, nothing sent upstream] no available credential for model-a via provider openai-compatible-vendor-go: 1 cooling down (reset in 19h27m46s) (last error: cached 4h32m14s ago: UsageLimitError: usage limit reached (weekly, resets in 4d 10h). To keep going now, an owner or admin can turn on Use balance at https://example.invalid/usage/limit";
 
 /// The door's pass over the seat's own hook record, as the front binds it.
 fn look_recorded(e: &Estate, page: &str, ended: f64, now: f64) -> Vec<String> {
@@ -349,7 +350,7 @@ fn a_proxied_seat_is_rested_until_the_reset_its_recorded_refusal_names_and_nothi
     let heard = 4.0 * 3600.0 + 32.0 * 60.0 + 14.0;
     assert_eq!(e.rest().until, Some(ended - heard + (4.0 * 24.0 + 10.0) * 3600.0), "the later of its two resets, counted from when the vendor said it: {lines:?}");
     let register = e.duty.register();
-    let hold = crate::host::Holds::hold_episode(&DutyHolds { duty: &e.duty, register: &register, waking: None }, SEAT).unwrap();
+    let hold = crate::host::Holds::hold_episode(&DutyHolds { duty: &e.duty, register: &register, waking: None, asking: None }, SEAT).unwrap();
     assert_eq!(hold.1.as_deref(), Some("rest"), "the one gate every typer asks holds the seat: {hold:?}");
     let told = e.told.borrow().len();
     for minute in 1..=270 { look_recorded(&e, PROXY_PAGE, ended, now + f64::from(minute) * 60.0); }
@@ -380,8 +381,10 @@ fn on_pool_home(e: &Estate, account: &str) -> PathBuf {
     let profile = e.root.join(format!("profile-{account}"));
     fs::create_dir_all(&profile).unwrap();
     fs::write(profile.join(".claude.json"), json!({"oauthAccount": {"emailAddress": account}}).to_string()).unwrap();
-    let _ = fs::remove_file(&home);
+    let first = fs::remove_file(&home).is_err();
     std::os::unix::fs::symlink(&profile, &home).unwrap();
+    // The home has named its first account since before the wall; the switch after it is made now.
+    if first { assert!(std::process::Command::new("touch").args(["-h", "-d", "2026-12-01T00:00:00Z"]).arg(&home).status().unwrap().success()); }
     home
 }
 
@@ -398,7 +401,7 @@ fn a_wall_rest_ends_when_its_seats_home_moves_off_the_walled_account() {
     e.look(ended() + 600.0);
     let rested = e.rest();
     assert_eq!((rested.by.as_str(), rested.ended.is_none()), (walldoor::BY, true), "{}", rested.because);
-    assert!(rested.because.contains("no vendor CLI with a login on this host"), "the meter it could not read: {}", rested.because);
+    assert!(rested.because.contains("its pool did not read"), "the pool it could not read: {}", rested.because);
     assert!(e.asked.borrow().is_empty(), "a Claude seat's account meter is not the host's");
     // Control: the home still names the walled account, so the wall stands and the rest holds.
     e.look(ended() + 660.0);
@@ -409,10 +412,10 @@ fn a_wall_rest_ends_when_its_seats_home_moves_off_the_walled_account() {
     let after = e.rest();
     assert!(rest::over(&after, ended() + 720.0) && after.ended.is_some(), "the rest ends with the wall: {lines:?} {after:?}");
     assert_eq!((after.at, after.until), (rested.at, rested.until), "the door's own rest is the one ended");
-    assert!(e.entry()["resumed"].is_number() && e.entry()["moved_to"] == json!("pool-b@example.com"), "{}", e.entry());
+    assert!(e.entry()["resume_tries"] == json!(1) && e.entry()["moved_to"] == json!("pool-b@example.com"), "{}", e.entry());
     let Value::Object(entry) = e.entry() else { panic!("an entry") };
     assert!(Door::first_line(&entry).contains("your home moved onto pool-b@example.com"), "{}", Door::first_line(&entry));
-    assert!(e.told.borrow().iter().any(|t| t.contains("moved off pool-a@example.com")), "{:?}", e.told.borrow());
+    assert!(after.ended.as_ref().is_some_and(|end| end.because.as_deref().is_some_and(|b| b.contains("moved off pool-a@example.com"))), "{after:?}");
     // The same page read again is the same wall: it is not rested again.
     for now in [ended() + 780.0, ended() + 3600.0] {
         let lines = e.look(now);

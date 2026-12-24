@@ -92,6 +92,38 @@ func TestJobResizeReachesFabd(t *testing.T) {
 	}
 }
 
+// A waiting job says why it waits, on one line; its sender's new class for it goes to fabd as named, and a call that could
+// be read two ways sends nothing.
+func TestJobWaitingAndPriority(t *testing.T) {
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	var mu sync.Mutex
+	var reqs []map[string]any
+	startFakeServer(t, rootDir, "project-p", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		mu.Lock()
+		reqs = append(reqs, req)
+		mu.Unlock()
+		if req["op"] == "job.priority" {
+			return map[string]any{"ok": true, "said": "job_a waits as p0 now (it was normal)"}, true
+		}
+		return map[string]any{"ok": true, "queued": []any{map[string]any{"job_id": "job_a", "priority": "normal", "cpu_millicores": 4000,
+			"waited_s": 61, "submitted_by": "seat", "reason": "no node has\n4 cores free", "queue": map[string]any{"waiting_on": "pinned to n1"}}}}, true
+	})
+	code, out, errOut := captureRun([]string{"job", "list", "--waiting", "--client-root", rootDir})
+	if want := "job_a normal 4 cores waited 61s seat: waiting on the caller: pinned to n1; no node has 4 cores free\n"; code != 0 || out != want {
+		t.Fatalf("waiting: code=%d out=%q err=%q, want %q", code, out, errOut, want)
+	}
+	code, out, errOut = captureRun([]string{"job", "priority", "job_a", "p0", "--client-root", rootDir})
+	if last := reqs[len(reqs)-1]; code != 0 || !strings.Contains(out, "waits as p0") || last["job"] != "job_a" || last["priority"] != "p0" {
+		t.Fatalf("priority: code=%d out=%q err=%q sent %v", code, out, errOut, last)
+	}
+	sent := len(reqs)
+	for _, argv := range [][]string{{"job", "priority", "job_a"}, {"job", "list", "--waiting", "--running"}, {"job", "get", "job_a", "--waiting"}} {
+		if code, _, _ := captureRun(append(argv, "--client-root", rootDir)); code == 0 || len(reqs) != sent {
+			t.Fatalf("%v: code=%d, %d request(s) sent", argv, code, len(reqs)-sent)
+		}
+	}
+}
+
 // A successful queue pass is not a decision on job_a. Checking the reply is too late.
 func TestJobReconcileRefusedBeforeQueueSweep(t *testing.T) {
 	rootDir := filepath.Join(t.TempDir(), "client-root")

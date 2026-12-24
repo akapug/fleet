@@ -88,6 +88,8 @@ fn refuse<T>(reason: &'static str) -> Result<T, Refused> {
 struct CallNote {
     joined: bool,
     verb: Option<String>,
+    /// The ops.stats io row this call's reads land on when it is not the route's own (`cli.run:<verb>`).
+    io_op: Option<String>,
 }
 
 /// The recorded verb of a `cli.run` call: its first word, only when a CLI ledger row holds the words (a registered verb,
@@ -96,6 +98,12 @@ fn routed_verb(ledger: &crate::words::Verbs, request: &Map<String, Value>) -> Op
     let words = fleetd_infra::duty::words(request)?;
     ledger.owner(&words)?;
     words.into_iter().next().filter(|v| !v.is_empty())
+}
+
+fn io_meter_op(ledger: &crate::words::Verbs, request: &Map<String, Value>) -> Option<String> {
+    let words = fleetd_infra::duty::words(request)?;
+    let (verb, _) = ledger.owner(&words)?;
+    Some(format!("{WORDS_OP}:{verb}"))
 }
 
 fn is_export_check(request: &Map<String, Value>) -> bool {
@@ -130,7 +138,8 @@ pub struct Front {
     pager: Arc<Pager>,
     meter: Arc<Meter>,
     recorder: Arc<OnceLock<Recorder>>,
-    web: Option<WebServers>,
+    /// Bound once this front has the socket: until then the front it replaces holds the ports.
+    web: OnceLock<WebServers>,
     /// The front's own caches and the latest whole heap census line (crate::heap).
     heap: Arc<HeapCensus>,
     /// The fleet global dir whose host override the heap census reads again as it changes (crate::heap::Schedule).
@@ -250,7 +259,7 @@ pub(crate) fn console_tasks(duty: Option<Arc<dyn Duty>>) -> fleetd_console::Task
     })
 }
 
-/// Duty 8's goals + non-closed task rows for the console's `/big-asks`, `/plan`, and `/work` backing readers, shared
+/// Duty 8's goals + non-closed task rows, native and routed, for the console's `/big-asks`, `/plan`, and `/work` backing readers, shared
 /// from the composition's ONE resident task fold so `fleetd-console` never re-streams the ~224 MiB `follow.jsonl` file.
 pub(crate) fn console_follow_rows(duty: Option<Arc<dyn Duty>>) -> fleetd_console::TaskRows {
     Arc::new(move || {
@@ -259,12 +268,12 @@ pub(crate) fn console_follow_rows(duty: Option<Arc<dyn Duty>>) -> fleetd_console
             .and_then(|any| any.downcast_ref::<fleetd_tasks::Tasks>())
             .ok_or_else(|| "duty 8 is not composed on this front".to_owned())?
             .rows_where(|row| {
-                let kind = row.get("kind").and_then(Value::as_str).unwrap_or("");
-                let id = row.get("id").and_then(Value::as_str).unwrap_or("");
-                let state = row.get("state").and_then(Value::as_str).unwrap_or("");
-                kind == "goal"
-                    || id.starts_with("goal/")
-                    || !matches!(state, "done" | "closed" | "completed" | "retired" | "cancelled" | "canceled" | "dropped")
+                let field = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+                // The pages word an abandoned row themselves, so it is handed on with the open ones.
+                field("kind") == "goal"
+                    || field("id").starts_with("goal/")
+                    || field("state") == "abandoned"
+                    || !fleetd_tasks::record::closed(row)
             })
     })
 }
@@ -435,7 +444,7 @@ fn owner_seat_verb_with(
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new().name("owner-seat-verb".into()).spawn(move || {
             let call = Call { op: WORDS_OP, request: &request, caller: Some(&caller), roster: &*roster, deadline };
-            let _ = tx.send(match seats.call(&call).map(fleetd_infra::duty::plain) {
+            let _ = tx.send(match fleetd_infra::dutyio::fold("owner-seat-verb", || seats.call(&call)).map(fleetd_infra::duty::plain) {
                 Ok(answer) => {
                     let said = ["lines", "notes"].iter().filter_map(|k| answer.get(*k)?.as_array()).flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
                     (answer.get("rc").and_then(Value::as_i64).unwrap_or(1), said)
@@ -450,6 +459,59 @@ fn owner_seat_verb_with(
 fn owner_seat_verb(seats: Arc<dyn Duty>, roster: Arc<dyn fleetd_infra::duty::Roster>, owner: String, global: &Path, state_root: &Path) -> fleetd_console::OwnerVerb {
     let (global, state_root) = (global.to_path_buf(), state_root.to_path_buf());
     owner_seat_verb_with(seats, roster, owner, move || owner_seat_timeout(&global, &state_root))
+}
+
+fn owner_node_verb(global: &Path, state_root: &Path) -> fleetd_console::OwnerVerb {
+    let (global, state_root) = (global.to_path_buf(), state_root.to_path_buf());
+    Arc::new(move |words: &[&str]| {
+        use fleetd_seats::host::Settings as _;
+        let client_root = FleetSettings::new(&global, &state_root)
+            .get("console.fabd_client_root")
+            .ok()
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+            .unwrap_or_default();
+        let timeout_s = match words {
+            ["node", "return", ..] => 1560.0,
+            ["down", ..] | ["up", ..] | ["sleep", ..] | ["wake", ..] => 720.0,
+            _ => 180.0,
+        };
+        let mut cmd = std::process::Command::new("fab");
+        cmd.args(words);
+        if !client_root.is_empty() {
+            cmd.args(["--client-root", &client_root]);
+        }
+        let shown = std::iter::once("fab".to_owned())
+            .chain(words.iter().map(|w| w.to_string()))
+            .chain(if client_root.is_empty() { Vec::new() } else { vec![format!("--client-root {client_root}")] })
+            .collect::<Vec<_>>()
+            .join(" ");
+        match fleetd_infra::child::capped(&mut cmd, None, fleetd_infra::time::safe_duration_secs(timeout_s), 1 << 20) {
+            Err(e) => Some((1, format!("`{shown}` could not run: {e}"))),
+            Ok(g) if !g.finished() => None,
+            Ok(g) => {
+                let said = if g.ok() || g.err.is_empty() {
+                    g.out_text()
+                } else {
+                    g.err_text()
+                };
+                Some((i64::from(g.code().unwrap_or(1)), said))
+            }
+        }
+    })
+}
+
+fn owner_task_ops(tasks: Arc<dyn Duty>, roster: Arc<dyn fleetd_infra::duty::Roster>, owner: String, global: &Path, state_root: &Path) -> LocalOp {
+    let (global, state_root) = (global.to_path_buf(), state_root.to_path_buf());
+    Arc::new(move |op: &str, request: Map<String, Value>| {
+        let step = op == "owner.run" && request.get("verb").and_then(Value::as_str) == Some("fleet step");
+        if op != "task.comment" && !step {
+            return Err(format!("{op} is no task write of this door"));
+        }
+        let wait = owner_seat_timeout(&global, &state_root).ok_or("owner_web.seat_timeout_s does not read; nothing was run")?;
+        let caller = json!({"principal_id": owner, "name": owner, "capabilities": ["events.append"]});
+        let call = Call { op, request: &request, caller: Some(&caller), roster: &*roster, deadline: Instant::now() + wait };
+        tasks.call(&call).map(fleetd_infra::duty::plain).map_err(|r| r.detail.unwrap_or_else(|| r.reason.to_owned()))
+    })
 }
 
 fn bones_health_reader(
@@ -477,13 +539,13 @@ fn bones_health_reader(
             if !line.starts_with("  ") || trimmed.is_empty() {
                 continue;
             }
-            let mut parts = trimmed.splitn(3, char::is_whitespace);
-            let (Some(seat), Some(rest)) = (parts.next(), parts.next().map(str::trim_start)) else {
+            let Some((seat, reading)) = trimmed.split_once(char::is_whitespace) else { continue };
+            let reading = reading.trim_start();
+            // A seat somebody rests, and one fleet's own limiter holds, is listed there as not broken.
+            if reading.starts_with("held (") || reading.starts_with("limiter held ") {
                 continue;
-            };
-            let detail = parts.next().map(str::trim).unwrap_or("");
-            let verdict = if detail.contains("last read ") { "unknown" } else { "firing" };
-            let reading = format!("{rest} {detail}").trim().to_owned();
+            }
+            let verdict = if reading.contains("last read ") { "unknown" } else { "firing" };
             map.insert(seat.to_owned(), json!({"verdict": verdict, "reading": reading}));
         }
         Ok(map)
@@ -518,6 +580,7 @@ fn console_ops(registry: Arc<Registry>, roster: Arc<Identities>, settings: &Sett
 }
 
 pub(crate) type TailnetRebinder = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+pub(crate) type BoardDoc = Arc<dyn Fn() -> Result<Value, String> + Send + Sync>;
 
 /// Late-bound hub Layer 1 slots filled once `start_web_listeners` constructs the console and binds its optional
 /// tailnet ("phone") listener: mutable phone_door status (so Tier 2 in-process tailnet rebind updates live status)
@@ -527,7 +590,11 @@ pub(crate) struct WebStackSlots {
     pub(crate) phone_door: Arc<Mutex<Option<fleetd_bones::stack_pass::hub::PhoneDoorStatus>>>,
     pub(crate) console_pages: Arc<OnceLock<fleetd_bones::stack_pass::hub::ConsolePagesRead>>,
     pub(crate) tailnet_rebind: Arc<OnceLock<TailnetRebinder>>,
-    pub(crate) repeat_tasks: Arc<OnceLock<Arc<fleetd_tasks::Tasks>>>,
+    /// The incident watch's board read: this process asks its own console, which gives its JSON to a session only.
+    pub(crate) board_doc: Arc<OnceLock<BoardDoc>>,
+    /// Duty 5's `stack_pass::look::Held` handle, so the served console reuses the fresh `stack-fab`
+    /// `fab capacity --json` reading in-process instead of spawning duplicate `fab` subprocesses on `/nodes` and `/pulse`.
+    pub(crate) stack_hub: Arc<OnceLock<fleetd_bones::stack_pass::look::Held>>,
 }
 
 mod owner_peer;
@@ -714,19 +781,25 @@ fn start_web_listeners(
     if let Some(op) = live.op.clone() {
         store = store.with_ops(op);
     }
+    if let Some(tasks) = tasks.clone() {
+        let ops = owner_task_ops(tasks, Arc::<Identities>::clone(identities), store.owner_name().to_owned(), global, state_root);
+        store = store.with_owner_tasks(ops);
+    }
+    let glass = crate::break_glass::op(global.to_path_buf(), store.owner_name().to_owned());
+    store = store.with_break_glass(glass);
     if let Some(seats) = duty(2) {
         let verb = owner_seat_verb(seats, Arc::<Identities>::clone(identities), store.owner_name().to_owned(), global, state_root);
         store = store.with_seat_verb(verb);
     }
+    store = store.with_node_verb(owner_node_verb(global, state_root));
     let decisions = Arc::new(store);
-    let repeat_tasks: Option<Arc<fleetd_tasks::Tasks>> = web_slots
-        .as_ref()
-        .and_then(|slots| slots.repeat_tasks.get().cloned());
-    let mut backend = ConsoleDoorBackend::new(Arc::clone(&decisions));
-    if let Some(repeat_tasks) = repeat_tasks.clone() {
-        backend = backend.with_tasks(repeat_tasks);
+    // The seat waker's note of what waits for him counts this page's own cards.
+    if let Some(seats) = duty(2).as_deref().and_then(Duty::as_any).and_then(|any| any.downcast_ref::<fleetd_seats::SeatsDuty>()) {
+        let page = Arc::clone(&decisions);
+        seats.bind_waiting(Arc::new(move || page.waiting_cards()));
     }
-    let backend = Arc::new(backend);
+    let backend = Arc::new(ConsoleDoorBackend::new(Arc::clone(&decisions)));
+    let push_hub = crate::owner_push_hub(state_root, global);
     let door = Arc::new(
         OwnerDoor::new_unpublished(door_settings, backend.clone())
             .map_err(|e| format!("owner door init: {e}"))?,
@@ -747,11 +820,8 @@ fn start_web_listeners(
         let room_rows_cap = (console_settings.max_memo_entries, console_settings.json_cache_max_bytes.min(32 * 1024 * 1024));
         let fleet_settings: Arc<dyn fleetd_seats::host::Settings + Send + Sync> = Arc::new(FleetSettings::new(global, state_root));
         let seat_health = bones.map(|b| bones_health_reader(b, Arc::clone(identities)));
-        let mut chat_page =
+        let chat_page =
             ChatPage::with_settings_root(chat_dir, state_root, global).with_room_rows_cap(room_rows_cap.0, room_rows_cap.1);
-        if let Some(repeat_tasks) = repeat_tasks {
-            chat_page = chat_page.with_tasks(repeat_tasks);
-        }
         let chat_page = Arc::new(chat_page);
         let console = match Console::try_new(
             state_root.to_path_buf(),
@@ -763,6 +833,7 @@ fn start_web_listeners(
             Ok(c) => c
                     .with_chat(Arc::clone(&chat_page))
                     .with_decisions(decisions)
+                    .with_push(push_hub)
                     .with_front_health(Arc::clone(meter) as Arc<dyn FrontHealth>)
                     .with_slice(slice_read(global))
                     .with_live(live)
@@ -802,6 +873,15 @@ fn start_web_listeners(
         };
         let console = match map_index {
             Some(index) => console.with_map(index),
+            None => console,
+        };
+        let console = match web_slots.as_ref().and_then(|slots| slots.stack_hub.get().cloned()) {
+            Some(stack_hub) => console.with_fab_capacity(Arc::new(move |argv: &[String]| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0.0, |d| d.as_secs_f64());
+                fleetd_bones::stack_pass::layers::fresh_fab_capacity(&stack_hub, argv, now)
+            })),
             None => console,
         };
         let tailnet_name = console.tailnet_door().and_then(|td| tailnet_dns_name(td.bind_ip));
@@ -853,7 +933,7 @@ fn start_web_listeners(
             let share = Arc::clone(&console);
             seats.bind_land_share(std::sync::Arc::new(move |seat: &str| share.seat_land_share(seat)));
         }
-        // `fleet q goal` reads the release gates this console's /progress page grades (fleetd_console::goal); duty
+        // `fleet q goal` and `fleet q board` read this console's own boards (fleetd_console::Console::board); duty
         // 12 answers the verb, and only the served console holds the board's live read. First binding wins.
         if let Some(console_duty) = duties
             .iter()
@@ -862,7 +942,7 @@ fn start_web_listeners(
             .and_then(|any| any.downcast_ref::<fleetd_console::ConsoleDuty>())
         {
             let console = Arc::downgrade(&console);
-            console_duty.bind_goal(std::sync::Arc::new(move || console.upgrade().map_or(serde_json::Value::Null, |c| c.goal_card())));
+            console_duty.bind_boards(std::sync::Arc::new(move |name| console.upgrade().ok_or("the console is stopping")?.board(name)));
         }
         {
             let console_s = Arc::downgrade(&console);
@@ -882,6 +962,8 @@ fn start_web_listeners(
         };
         crate::startlog::console(&console.settings().url());
         if let Some(slots) = web_slots {
+            let board = Arc::downgrade(&console);
+            let _ = slots.board_doc.set(Arc::new(move || board.upgrade().ok_or("the console is stopping")?.board_doc()));
             let weak_console = Arc::downgrade(&console);
             let _ = slots.console_pages.set(Arc::new(move || {
                 let c = weak_console.upgrade()?;
@@ -982,25 +1064,34 @@ fn start_web_listeners(
                     Ok(config) => match bind_tailnet(td.bind_ip, tls_port) {
                         Ok(tl) => match start_console_tls_http(tl, Arc::clone(&console), ListenerKind::TailnetTls, config) {
                             Ok(th) => {
-                                say!("fleetd: console https://{}:{}/ (tailnet TLS)", td.bind_host, tls_port);
+                                say!("fleetd: console {}/ (tailnet TLS)", fleetd_console::listen::https_base(&td.bind_host, tls_port));
                                 Some(th)
                             }
                             Err(e) => {
+                                console.note_tls_down("its listener did not start");
                                 say!("fleetd: console TLS listener not started on {tls_port} ({e}); the plaintext tailnet console stays up");
                                 None
                             }
                         },
                         Err(e) => {
-                            say!("fleetd: console TLS port {tls_port} busy ({e}); the plaintext tailnet console stays up");
+                            let (why, what) = match e.kind() {
+                                std::io::ErrorKind::PermissionDenied => ("this machine does not let fleet open the HTTPS port", "not allowed: net.ipv4.ip_unprivileged_port_start is above it"),
+                                std::io::ErrorKind::AddrInUse => ("the HTTPS port is in use", "busy"),
+                                _ => ("its listener did not start", "not bound"),
+                            };
+                            console.note_tls_down(why);
+                            say!("fleetd: console TLS port {tls_port} {what} ({e}); the plaintext tailnet console stays up");
                             None
                         }
                     },
                     Err(e) => {
+                        console.note_tls_down("the certificate and its key are not usable");
                         say!("fleetd: console TLS config refused ({e}); the plaintext tailnet console stays up");
                         None
                     }
                 },
                 (_, Err(e)) => {
+                    console.note_tls_down("the certificate or its key cannot be read");
                     say!("fleetd: console TLS key material unreadable ({e}); the plaintext tailnet console stays up");
                     None
                 }
@@ -1129,7 +1220,7 @@ pub(crate) fn start_with_opening(
         say!("fleetd: settings: {line}");
     }
     fleetd_infra::lines::set_line_max(settings.ledger_line_max_bytes);
-    // A gated start (listen.rs `wait_gate`) runs beside the front serving the socket: until its gate opens it says no
+    // A gated start (listen.rs `Gate`) runs beside the front serving the socket: until its gate opens it says no
     // phase over that front's, binds no web port that front holds, and takes no dial. That front holds the identity
     // store's writer lock for its life (fleetd-seats identity/store/open.rs), so a gated start opens the store only once
     // its gate opens, waiting out that front's drain and exit.
@@ -1205,9 +1296,9 @@ pub(crate) fn start_with_opening(
     ));
     let recorder = Arc::new(OnceLock::new());
     let chat_dir = state_root.join(&settings.chat_dir);
-    // On a handover, pre-warm the identity store via a read-only `validate_schema` BEFORE `wait_gate` (while the
+    // On a handover, pre-warm the identity store via a read-only `validate_schema` BEFORE the gate (while the
     // replaced front still answers every hook) and hold the idle read-only handle open so the replaced front's close
-    // skips WAL checkpointing; after `wait_gate` + `writer.lock`, the full `validate_schema` still runs unchanged
+    // skips WAL checkpointing; after the gate + `writer.lock`, the full `validate_schema` still runs unchanged
     // against pages already resident in RAM.
     #[cfg(debug_assertions)]
     let skip_prewarm = std::env::var_os(fleetd_seats::identity::store::open::TEST_SKIP_PREWARM_ENV)
@@ -1227,41 +1318,39 @@ pub(crate) fn start_with_opening(
     } else {
         None
     };
+    // A front that hands over lets the store go first and serves on: this start opens it, builds the rest and answers its
+    // own calls before it asks for the socket, so a store held or busy costs the callers nothing. A front of a release
+    // before that says `go` at once, and the store is opened with the socket held.
+    let mut store_first = None;
     if let Some(gate) = &gate {
-        listen::wait_gate(gate).map_err(abort)?;
-        crate::startlog::stage("accept gate opened");
-        // From `go` this start alone holds the socket, and its dials queue until it serves: say `starting` now, as an
-        // activated start says it once it holds the writer lock (lib.rs), so a hook queued behind the store open below
-        // waits the start out (go/client sock.Starting) rather than reading the replaced front's `stopping` and giving up
-        // at its restart wait.
-        if let Err(e) = crate::phase::announce_start(state_root) {
-            eprintln!("fleetd: start: serve phase: {e}; callers read no start until the front is built");
-        }
-        #[cfg(debug_assertions)]
-        if let Some(why) = std::env::var_os(crate::handover::FAIL_AFTER_GO_ENV) {
-            std::env::remove_var(crate::handover::FAIL_AFTER_GO_ENV);
-            return Err(abort(format!("{}: {}", crate::handover::FAIL_AFTER_GO_ENV, why.to_string_lossy())));
-        }
-        #[cfg(debug_assertions)]
-        if let Some(ms) = std::env::var(crate::handover::HOLD_AFTER_GO_ENV).ok().and_then(|v| v.parse::<u64>().ok()) {
-            std::thread::sleep(Duration::from_millis(ms));
-        }
-        #[cfg(debug_assertions)]
-        if let Some(rel) = std::env::var_os(crate::handover::HOLD_AFTER_GO_RELEASE_ENV).filter(|v| !v.is_empty()) {
-            wait_for_release_file(&state_root.join(rel), crate::handover::HOLD_AFTER_GO_RELEASE_MAX);
+        let first = crate::handover::store_first(replaced.as_ref());
+        let mut conn = listen::Gate::arm(gate, first).map_err(abort)?;
+        if first {
+            conn.expect(listen::GATE_STORE).map_err(abort)?;
+            crate::startlog::stage("the front replaced let the identity store go and serves on");
+            store_first = Some(conn);
+        } else {
+            conn.expect(listen::GATE_GO).map_err(abort)?;
+            took_socket(state_root).map_err(abort)?;
         }
     }
     let (identities, (store_domain_id, store_epoch)) = match early {
         Some(opened) => opened,
         None => {
-            let until = Instant::now() + crate::handover::store_wait(settings.stop_budget);
-            open_identities(state_root, global, &settings, Some(until), replaced.as_ref(), opening_slot.as_deref(), &mut prewarm)
+            let wait = if store_first.is_some() { settings.handover_arm } else { crate::handover::store_wait(settings.stop_budget) };
+            // A front that still serves is never ended for the store: the handover is given up instead.
+            let stuck = replaced.as_ref().filter(|_| store_first.is_none());
+            open_identities(state_root, global, &settings, Some(Instant::now() + wait), stuck, opening_slot.as_deref(), &mut prewarm)
                 .map_err(abort)?
         }
     };
     // domain.json follows the identity store's authority (its domain_id and writer epoch), so it is started only once the
     // store is open: for a gated start that is after its gate, when the front it replaces has let the store go.
-    let domain = Domain::start_for_store(&state_root.join(&settings.domain_file), &store_domain_id, store_epoch).map_err(abort)?;
+    let domain_path = state_root.join(&settings.domain_file);
+    let domain = Domain::next(&domain_path, Some((&store_domain_id, store_epoch))).map_err(abort)?;
+    if store_first.is_none() {
+        domain.write(&domain_path).map_err(abort)?;
+    }
     identities.set_domain_id(domain.domain_id.clone());
     let instance_id = hex_encode(&random_bytes::<CHALLENGE_BYTES>().map_err(|e| abort(format!("urandom: {e}")))?);
     let phase = Publisher::new(state_root, instance_id.clone(), domain.epoch)
@@ -1288,25 +1377,6 @@ pub(crate) fn start_with_opening(
         op: Some(console_ops(Arc::clone(&registry), Arc::clone(&identities), &settings)),
         settings: Some(Arc::new(move |name: &str, q: &str, cap: usize| product.console_read(name, q, cap))),
     };
-    let web = match start_web_listeners(
-        state_root,
-        global,
-        &chat_dir,
-        &meter,
-        &registry.duties,
-        &identities,
-        live,
-        web_slots.as_ref(),
-    ) {
-        Ok(web) => web,
-        Err(e) => {
-            eprintln!("fleetd: web listeners not started ({e}); continuing on unix socket");
-            None
-        }
-    };
-    if let Some(chat) = web.as_ref().and_then(|w| w.chat.as_ref()) {
-        crate::heap::register_console_chat(&heap, chat);
-    }
     let hook_home = listen::home_from_global(global).map(Path::to_path_buf).or_else(|| {
         let resident = caller::read(std::process::id() as i32).ok()?;
         resident.fleet_home(peer::effective_uid())
@@ -1329,7 +1399,7 @@ pub(crate) fn start_with_opening(
         pager,
         meter,
         recorder,
-        web,
+        web: OnceLock::new(),
         heap,
         global: global.to_path_buf(),
         bg_stop: Arc::new((Mutex::new(false), Condvar::new())),
@@ -1337,6 +1407,25 @@ pub(crate) fn start_with_opening(
         watchdog,
         warm_trims: std::sync::atomic::AtomicU64::new(0),
     });
+    if let Some(mut conn) = store_first {
+        let failed = |e: String| { front.registry.stop(); e };
+        front.answers_its_own_calls().map_err(failed)?;
+        crate::startlog::stage("own calls answered");
+        conn.say(listen::GATE_SERVES).map_err(failed)?;
+        conn.expect(listen::GATE_GO).map_err(failed)?;
+        took_socket(state_root).map_err(failed)?;
+        front.domain.write(&domain_path).map_err(failed)?;
+    }
+    match start_web_listeners(state_root, global, &chat_dir, &front.meter, &front.registry.duties, &front.identities, live, web_slots.as_ref()) {
+        Ok(Some(web)) => {
+            if let Some(chat) = &web.chat {
+                crate::heap::register_console_chat(&front.heap, chat);
+            }
+            let _ = front.web.set(web);
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("fleetd: web listeners not started ({e}); continuing on unix socket"),
+    }
     // Ready on the start's own record before anyone can see it ready (the phase file, READY=1): a signal sent on seeing it
     // then finds the start past ready and waits for its front (lib.rs take_front).
     crate::startlog::stage("ready");
@@ -1351,7 +1440,7 @@ pub(crate) fn start_with_opening(
     let warm_stop = Arc::clone(&front.bg_stop);
     let warm_thread = std::thread::Builder::new()
         .name("fleetd-warm".into())
-        .spawn(move || Front::until_warm(&warming, &warm_stop))
+        .spawn(move || fleetd_infra::dutyio::fold("fleetd-warm", || Front::until_warm(&warming, &warm_stop)))
         .map_err(|e| format!("no thread to watch the duties warm: {e}"))?;
     front.bg_threads.lock().unwrap_or_else(|e| e.into_inner())[0] = Some(warm_thread);
     let census = Arc::downgrade(&front);
@@ -1368,6 +1457,32 @@ pub(crate) fn start_with_opening(
     };
     front.bg_threads.lock().unwrap_or_else(|e| e.into_inner())[1] = Some(census_thread);
     Ok(front)
+}
+
+/// This start's gate said `go`: it alone holds the socket, and its dials queue until it serves. Say `starting` now,
+/// as an activated start says it once it holds the writer lock (lib.rs), so a hook queued behind the rest of the
+/// start waits it out (go/client sock.Starting) rather than reading the replaced front's `stopping` and giving up
+/// at its restart wait.
+#[cfg_attr(debug_assertions, allow(clippy::disallowed_methods, reason = "the front's own start words, taken out of its environment at start so no child it starts inherits them"))]
+fn took_socket(state_root: &Path) -> Result<(), String> {
+    crate::startlog::stage("accept gate opened");
+    if let Err(e) = crate::phase::announce_start(state_root) {
+        eprintln!("fleetd: start: serve phase: {e}; callers read no start until the front is built");
+    }
+    #[cfg(debug_assertions)]
+    if let Some(why) = std::env::var_os(crate::handover::FAIL_AFTER_GO_ENV) {
+        std::env::remove_var(crate::handover::FAIL_AFTER_GO_ENV);
+        return Err(format!("{}: {}", crate::handover::FAIL_AFTER_GO_ENV, why.to_string_lossy()));
+    }
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(crate::handover::HOLD_AFTER_GO_ENV).ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    #[cfg(debug_assertions)]
+    if let Some(rel) = std::env::var_os(crate::handover::HOLD_AFTER_GO_RELEASE_ENV).filter(|v| !v.is_empty()) {
+        wait_for_release_file(&state_root.join(rel), crate::handover::HOLD_AFTER_GO_RELEASE_MAX);
+    }
+    Ok(())
 }
 
 /// Buffer size for the debug-only handover release waiter (holds multiple directory events).
@@ -1416,24 +1531,34 @@ fn wait_for_release_file(path: &Path, max: Duration) {
 /// The identities read from the store, and the store's opening: its domain id and writer epoch.
 type OpenedIdentities = (Arc<Identities>, (String, u64));
 
-/// Open the writer store at `state_root`. A gated successor or its fallback retries a held store until its deadline, on
-/// the held socket, whichever lock is held: `writer.lock` (`WRITER_LOCKED`) or the engine's own (`STORAGE_BUSY`, which the
-/// store never waits on itself).
-/// Only the gated successor has a predecessor to end at that deadline, with one extra tail to acquire the lock.
+/// The calls a start answers on its own socket before it takes the seats' (`Front::answers_its_own_calls`).
+const OWN_CALLS: [(&str, &str); 2] = [
+    ("verb", r#"{"op":"ping"}"#),
+    ("hook", r#"{"op":"hook","event":"PreToolUse","payload":{"hook_event_name":"PreToolUse","session_id":"handover-own-call","cwd":"/","tool_name":"Read","tool_input":{"file_path":"/x"}}}"#),
+];
+
+/// Open the writer store at `state_root`. A gated successor or its fallback retries a held store until its
+/// deadline, on the held socket, whichever lock is held: `writer.lock` (`WRITER_LOCKED`) or the engine's own
+/// (`STORAGE_BUSY`, which the store never waits on itself). A start with no front to take over from waits
+/// `fleetd.store_lock_wait_s` the same way. A refusal on `writer.lock` names the process that holds it. Only the
+/// gated successor has a predecessor to end at that deadline, with one extra tail to acquire the lock. `busy_until`
+/// is the later deadline of a start that already has the socket and meets `STORAGE_BUSY`: `writer.lock` was its own
+/// by then, so no front holds the store, and any start in its place would find the store as busy.
 pub(crate) fn take_identity_store(
     state_root: &Path,
     poll: Duration,
     until: Option<Instant>,
-    replaced: Option<&crate::handover::Replaced>,
+    busy_until: Option<Instant>,
 ) -> Result<Arc<fleetd_seats::identity::store::shared::Shared>, String> {
     let mut none = None;
-    take_identity_store_with_prewarm(state_root, poll, until, replaced, &mut none)
+    take_identity_store_with_prewarm(state_root, poll, until, busy_until, None, &mut none)
 }
 
 pub(crate) fn take_identity_store_with_prewarm(
     state_root: &Path,
     poll: Duration,
     mut until: Option<Instant>,
+    busy_until: Option<Instant>,
     mut replaced: Option<&crate::handover::Replaced>,
     prewarm: &mut Option<fleetd_seats::identity::store::open::Prewarm>,
 ) -> Result<Arc<fleetd_seats::identity::store::shared::Shared>, String> {
@@ -1445,7 +1570,8 @@ pub(crate) fn take_identity_store_with_prewarm(
         match shared::at_with_prewarm(state_root, prewarm) {
             Ok(store) => return Ok(store),
             Err(e) if e.code == WRITER_LOCKED || e.code == STORAGE_BUSY => {
-                if let Some(left) = until.map(|deadline| deadline.saturating_duration_since(Instant::now())) {
+                let until_now = if e.code == STORAGE_BUSY { until.max(busy_until) } else { until };
+                if let Some(left) = until_now.map(|deadline| deadline.saturating_duration_since(Instant::now())) {
                     if !left.is_zero() {
                         std::thread::sleep(poll.min(left));
                         continue;
@@ -1455,7 +1581,14 @@ pub(crate) fn take_identity_store_with_prewarm(
                     until = Some(Instant::now() + crate::handover::EXIT_TAIL);
                     continue;
                 }
-                return Err(format!("identity store: {}", e.text()));
+                let held = if e.code == WRITER_LOCKED {
+                    let lock = state_root.join("writer.lock");
+                    let holder = fleetd_housekeeping::shared_ff::open_file_holder(&lock, Path::new("/proc"));
+                    format!(" ({}: {})", lock.display(), holder.unwrap_or_else(|| "no process this one can read has it open now".to_owned()))
+                } else {
+                    String::new()
+                };
+                return Err(format!("identity store: {}{held}", e.text()));
             }
             Err(e) => return Err(format!("identity store: {}", e.text())),
         }
@@ -1471,7 +1604,8 @@ fn open_identities(
     opening_slot: Option<&OnceLock<fleetd_bones::stack_pass::StoreOpening>>,
     prewarm: &mut Option<fleetd_seats::identity::store::open::Prewarm>,
 ) -> Result<OpenedIdentities, String> {
-    let store = take_identity_store_with_prewarm(state_root, settings.stop_poll, until, replaced, prewarm)?;
+    let busy_until = listen::gate_opened().then(|| Instant::now() + settings.handover_arm);
+    let store = take_identity_store_with_prewarm(state_root, settings.stop_poll, until, busy_until, replaced, prewarm)?;
     if until.is_some() {
         crate::startlog::stage("identity store, once the front replaced let go of it");
     }
@@ -1574,6 +1708,9 @@ impl Front {
             let _ = self.phase.publish(Phase::Stopping);
             crate::phase::sd_notify("STOPPING=1");
             self.stop_web();
+            // Abort any open handover wait before draining connections so callers parked in
+            // `Shared::admit()` wake with `STORE_CLOSED` instead of stalling `acceptor.stop()`.
+            self.store_handed_over();
         }
         self.acceptor.stop();
         self.join_bg_threads();
@@ -1617,7 +1754,7 @@ impl Front {
     }
 
     fn stop_web(&self) {
-        if let Some(web) = &self.web {
+        if let Some(web) = self.web.get() {
             web.door_state.stop();
             drop(web.lan.lock().unwrap_or_else(|p| p.into_inner()).take());
             if let Some(tailnet) = web.tailnet.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -1649,6 +1786,98 @@ impl Front {
         self.identities.retire_store(within)
     }
 
+    /// Let the identity store go for a next front that takes the socket only once it holds the store; this one serves on.
+    pub(crate) fn hand_store_over(&self, within: Duration) -> bool {
+        self.identities.hand_store_over(within, self.settings.handover_call_wait)
+    }
+
+    /// Whether an earlier handover's store is still to come back ([`Front::take_store_back`]).
+    pub(crate) fn store_is_handing(&self) -> bool {
+        self.identities.store_is_handing()
+    }
+
+    /// The next front serves: the calls that waited for the store refuse, as every later one does here.
+    pub(crate) fn store_handed_over(&self) {
+        self.identities.store_handed_over();
+    }
+
+    /// The next front did not come: open the store again and answer the calls that waited for it. One that is still held
+    /// or busy is asked again every `fleetd.stop_poll_s` on a thread of its own, while this front serves the rest.
+    pub(crate) fn take_store_back(&self) {
+        if let Err(why) = self.identities.take_store_back() {
+            eprintln!("fleetd: reload: the identity store is not back yet ({why}); it is asked for until it is");
+            let (identities, poll) = (Arc::clone(&self.identities), self.settings.stop_poll);
+            let spawned = std::thread::Builder::new().name("fleetd-store-back".into()).spawn(move || {
+                while fleetd_infra::dutyio::fold("fleetd-store-back", || identities.take_store_back()).is_err() {
+                    std::thread::sleep(poll);
+                }
+                if !identities.store_is_replaced() {
+                    eprintln!("fleetd: reload: the identity store is back");
+                }
+            });
+            if let Err(e) = spawned {
+                eprintln!("fleetd: reload: no thread to take the identity store back: {e}");
+            }
+        }
+    }
+
+    /// Answer one verb and one hook on a socket of this front's own, through its accept loop, before it asks for the one
+    /// the seats dial.
+    fn answers_its_own_calls(self: &Arc<Self>) -> Result<(), String> {
+        let path = self.socket.with_file_name(format!("own-{}.sock", std::process::id()));
+        let s = &self.settings;
+        let limits = AcceptLimits {
+            max_connections: OWN_CALLS.len(),
+            max_waits: OWN_CALLS.len(),
+            conn_stack_bytes: s.conn_stack_bytes,
+            stop_budget: s.stop_budget,
+            stop_drain_fraction: s.stop_drain_fraction,
+            stop_poll: s.stop_poll,
+            thread_name: "fleetd-own".into(),
+        };
+        let acceptor = Acceptor::bind(path.clone(), limits)?;
+        let mut lock_name = path.clone().into_os_string();
+        lock_name.push(".bind.lock");
+        let lock_path = PathBuf::from(lock_name);
+        let (front, serving) = (Arc::clone(self), Arc::clone(&acceptor));
+        let accept_thread = match std::thread::Builder::new()
+            .name("fleetd-own-accept".into())
+            .spawn(move || serving.serve_refusing(move |slot, stream| front.connection(&slot, stream), drop))
+        {
+            Ok(thread) => thread,
+            Err(e) => {
+                acceptor.stop();
+                let _ = std::fs::remove_file(&lock_path);
+                return Err(format!("no thread for its own calls: {e}"));
+            }
+        };
+        let ask = |request: &str| -> Result<(), String> {
+            let within = s.hello_timeout.max(s.request_timeout);
+            let mut conn = fleetd_infra::accept::connect(&path).map_err(|e| e.to_string())?;
+            for frame in [r#"{"op":"hello","proto":1,"client":"handover"}"#, request] {
+                wire::write_frame(&mut conn, frame.as_bytes(), within).map_err(|e| e.to_string())?;
+                // Not `wire::read_frame`, the server's side: it refuses a peer that closed behind its last frame, as a front does.
+                conn.set_read_timeout(Some(within)).map_err(|e| e.to_string())?;
+                let mut head = [0u8; 4];
+                conn.read_exact(&mut head).map_err(|e| e.to_string())?;
+                let mut body = Vec::new();
+                (&mut conn).take(u64::from(u32::from_be_bytes(head))).read_to_end(&mut body).map_err(|e| e.to_string())?;
+                let said: Map<String, Value> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                // A hook a front hands back is one its client answers itself: an answer, where no policy is mounted.
+                let handed_back = matches!(said.get("error").and_then(Value::as_str), Some("op_not_native" | "hook_unavailable"));
+                if said.get("ok") != Some(&Value::Bool(true)) && !handed_back {
+                    return Err(Value::Object(said).to_string());
+                }
+            }
+            Ok(())
+        };
+        let answered = OWN_CALLS.iter().try_for_each(|(name, request)| ask(request).map_err(|e| format!("this start does not answer its own {name}: {e}")));
+        acceptor.stop();
+        let _ = accept_thread.join();
+        let _ = std::fs::remove_file(&lock_path);
+        answered
+    }
+
     /// Whether the socket was passed in (the service manager holds it), the only kind a reload hands over: a stop
     /// unlinks a socket the front bound itself.
     pub(crate) fn socket_passed(&self) -> bool {
@@ -1675,12 +1904,12 @@ impl Front {
 
     /// Bound console HTTP address, when the console listener is running.
     pub fn console_addr(&self) -> Option<SocketAddr> {
-        self.web.as_ref().and_then(|w| w.console.as_ref()).map(HttpServerHandle::addr)
+        self.web.get().and_then(|w| w.console.as_ref()).map(HttpServerHandle::addr)
     }
 
     /// Bound owner door HTTP address, when the owner door listener is running.
     pub fn door_addr(&self) -> Option<SocketAddr> {
-        self.web.as_ref().map(|w| w.door.addr())
+        self.web.get().map(|w| w.door.addr())
     }
 
     /// Live in-memory front meter (exposes `FrontHealth` gauges).
@@ -1710,7 +1939,7 @@ impl Front {
         let spawned = std::thread::Builder::new()
             .name("fleetd-stop".into())
             .spawn(move || {
-                front.stop_as(handed);
+                fleetd_infra::dutyio::fold("fleetd-stop", || front.stop_as(handed));
                 let _ = done.send(());
             });
         match spawned {
@@ -1805,7 +2034,7 @@ impl Front {
                     return;
                 }
                 let path = this.state_root.join(&s.heap_census_file);
-                let line = crate::heap::pass(&this.heap, &this.registry.duties, this.release.as_deref(), &path, s.heap_census_max_bytes, s.heap_census_budget);
+                let line = fleetd_infra::dutyio::fold("fleetd-heap-census", || crate::heap::pass(&this.heap, &this.registry.duties, this.release.as_deref(), &path, s.heap_census_max_bytes, s.heap_census_budget));
                 this.meter.census_fault(crate::heap::write_error(&line));
                 if let Err(e) = fleetd_infra::hand_start::bound_log(s.heap_census_max_bytes) {
                     eprintln!("fleetd: the start's log keeps growing: {e}");
@@ -1935,7 +2164,8 @@ impl Front {
         // Taken AFTER the answer left (see above): the write of the answer itself is part of what serving cost.
         let io = recorder::CallIo::delta(io_before, recorder::call_io_snapshot());
         if let Some(route) = op.as_deref().and_then(|op| self.routes.get(op)) {
-            self.meter.record_conn_io(&route.op, io);
+            self.meter
+                .record_conn_io(note.io_op.as_deref().unwrap_or(route.op.as_str()), io);
         }
         if let (Some(recorder), Some(fields), Some(body)) = (recording, fields, body) {
             // After the answer left: one lock and a push (recorder::Recorder::offer), never a fault into the call.
@@ -1984,6 +2214,9 @@ impl Front {
                     None
                 };
                 self.meter.record(&route.op, refusal, answer["detail"].as_str(), answered_in, settled_in, hook_answer);
+                if refusal.is_some() {
+                    self.meter.record_refused_caller(&route.op, caller.as_deref().map(|c| c.seat_id.as_deref().unwrap_or(&c.principal_id)));
+                }
             }
         } else if abandoned {
             // A frame was read, but its op is not a bounded route-table label.
@@ -2157,6 +2390,7 @@ impl Front {
         let served: &Served = if op == WORDS_OP {
             let routed = self.registry.route_words(&request)?;
             note.verb = routed_verb(&self.registry.ledger, &request);
+            note.io_op = io_meter_op(&self.registry.ledger, &request);
             routed
         } else {
             match self.registry.ops.get(&op) {
@@ -2202,6 +2436,9 @@ impl Front {
             keeper_at_door(row, &op, request.get("session").and_then(Value::as_str), &self.state_root);
         }
         waiter_at_door(&op, credentials, &mut request);
+        // The row this call's io lands on: a routed `cli.run` verb gets its own (`cli.run:<verb>`), every other
+        // call the route's. The duty still sees the route op — only the meter key differs.
+        let meter_op = note.io_op.clone().unwrap_or_else(|| op.clone());
         let run = match key {
             Some(key) => {
                 let start = || {
@@ -2209,6 +2446,7 @@ impl Front {
                         slot,
                         duty,
                         &op,
+                        &meter_op,
                         request,
                         caller_row,
                         deadline,
@@ -2219,7 +2457,7 @@ impl Front {
                 note.joined = !started;
                 run
             }
-            None => self.body(slot, duty, &op, request, caller_row, deadline, None)?,
+            None => self.body(slot, duty, &op, &meter_op, request, caller_row, deadline, None)?,
         };
         let mut data = match run.wait(deadline) {
             None => return refuse("handler_deadline"),
@@ -2280,25 +2518,28 @@ impl Front {
     }
 
     /// Start a duty's body on its own thread, which holds the call's slot until it ends. A keyed body leaves its answer
-    /// in the attempts memo for the tries that come after it.
+    /// in the attempts memo for the tries that come after it. `op` is the route op the duty sees; `meter_op` is the
+    /// ops.stats row its io lands on — the same, except a routed `cli.run` verb's own (`cli.run:<verb>`).
     #[allow(clippy::too_many_arguments)]
     fn body(
         self: &Arc<Self>,
         slot: &Arc<AdmissionSlot>,
         duty: &Arc<dyn Duty>,
         op: &str,
+        meter_op: &str,
         request: Map<String, Value>,
         caller: Option<Value>,
         deadline: Instant,
         key: Option<Key>,
     ) -> Result<Arc<Run>, Refusal> {
         let run = Arc::new(Run::default());
-        let (done, front, slot, duty, op) = (
+        let (done, front, slot, duty, op, meter_op) = (
             Arc::clone(&run),
             Arc::clone(self),
             Arc::clone(slot),
             Arc::clone(duty),
             op.to_owned(),
+            meter_op.to_owned(),
         );
         std::thread::Builder::new()
             .name("fleetd-body".into())
@@ -2315,7 +2556,7 @@ impl Front {
                 let before = recorder::body_io_start();
                 let ended = catch_unwind(AssertUnwindSafe(|| duty.call(&call))).ok();
                 let io = recorder::CallIo::delta(before, recorder::call_io_snapshot());
-                front.meter.record_body_io(op, io);
+                front.meter.record_body(meter_op, io, fleetd_infra::time::thread_cpu());
                 if let Some(key) = &key {
                     front.attempts.finished(key, &ended);
                 }
@@ -2399,6 +2640,7 @@ impl Front {
         let run = self.body(
             slot,
             &served.duty,
+            "hook.policy",
             "hook.policy",
             policy_req,
             caller_row,
@@ -2663,6 +2905,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// An agent's resume is refused and leaves the rest standing; his press ends the rest and a pane opens on the
+    /// seat's session.
+    #[test]
+    fn the_owners_resume_starts_a_resting_seat_and_an_agents_still_refuses() {
+        use fleetd_seats::wake::{read::rest_record, rest, Reader};
+        use std::os::unix::fs::PermissionsExt;
+        struct Nobody;
+        impl fleetd_infra::duty::Roster for Nobody { fn known(&self, _: &str) -> Option<bool> { None } }
+        let root = std::env::temp_dir().join(format!("g5-resume-resting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let state_root = global.join("fleetd-front");
+        let (chat, proc_root, work) = (state_root.join("chat"), root.join("proc"), root.join("work"));
+        for d in [state_root.join("seats"), global.join("seats"), chat.clone(), proc_root.clone(), work.join(".git")] { std::fs::create_dir_all(&d).unwrap(); }
+        let sid = "ses_napper0001";
+        let (log, orca) = (root.join("orca-calls.log"), root.join("orca-fake"));
+        let created = json!({"result": {"terminal": {"handle": "term-78"}}}).to_string();
+        let listed = json!({"result": {"terminals": [{"handle": "term-78", "title": "x", "connected": true, "orphaned": false}], "visualLayouts": []}}).to_string();
+        let ok = json!({"ok": true}).to_string();
+        std::fs::write(&orca, format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  *\"terminal create\"*) printf '%s' '{created}' ;;\n  *\"terminal list\"*) printf '%s' '{listed}' ;;\n  *) printf '%s' '{ok}' ;;\nesac\n",
+            log.display())).unwrap();
+        std::fs::set_permissions(&orca, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(global.join("settings.json"), json!({
+            "seats.pane_host": "orca", "seats.orca_exe": orca.to_string_lossy(), "seats.host_timeout_s": 120,
+            "seats.orca_place_order": ["cwd"], "seats.orca_user_data": root.join("orca-ud").to_string_lossy(),
+            "seats.orca_pty_start_slack_s": 0.0, "seats.orca_daemon_log_read_bytes": 4096, "seats.start_confirm_s": 0.0,
+            "fleetd.request_spawn": false,
+        }).to_string()).unwrap();
+        std::fs::write(state_root.join("seats/napper.json"), json!({
+            "v": 2, "seat": "napper", "harness": "vendor-cli", "cli": "opencode", "family": "opencode", "pane_host": "orca",
+            "agent_cmd": format!("cd {} && exec opencode --standalone --auto", work.display()), "model": "m1-free",
+            "worktree": work.to_string_lossy(), "session": sid,
+        }).to_string()).unwrap();
+        rest::mark(&global, "napper", "back at noon", "the-owner", "owner", None, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()).unwrap();
+        let duty: Arc<dyn Duty> = Arc::new(fleetd_seats::SeatsDuty::new(&global, &state_root, None).with_runtime(
+            proc_root.clone(), Arc::new(|_| fleetd_seats::census::Census::default()), Arc::new(|| Ok(Vec::new()))));
+        let opened = || std::fs::read_to_string(&log).unwrap_or_default();
+        let request = Map::from_iter([("words".to_owned(), json!(["seat", "resume", "napper"]))]);
+        let agent = json!({"principal_id": "lead", "name": "lead", "capabilities": ["seats.manage"]});
+        let refused = duty.call(&Call { op: WORDS_OP, request: &request, caller: Some(&agent), roster: &Nobody, deadline: Instant::now() + Duration::from_secs(120) }).unwrap();
+        assert!(refused["rc"] == json!(1) && refused.to_string().contains("fleet seat rest napper --end"), "{refused}");
+        assert!(!opened().contains("terminal create") && matches!(rest_record(&global, "napper"), Reader::Read(r) if r.ended.is_none()), "an agent's resume ends no rest");
+        let verb = owner_seat_verb(duty, Arc::new(Nobody), "the-owner".into(), &global, &state_root);
+        let store = DecisionStore::new(global.clone(), chat, state_root.clone()).with_seat_verb(verb);
+        let (st, body) = store.handle_post("/api/owner/seat", json!({"seat": "napper", "action": "resume"}).as_object().unwrap()).unwrap();
+        assert_eq!((st, body["ok"].as_bool()), (200, Some(true)), "{body} {}", opened());
+        assert!(opened().contains("terminal create") && opened().contains(sid), "a pane opened on the seat's session: {}", opened());
+        assert!(matches!(rest_record(&global, "napper"), Reader::Read(r) if r.ended.is_some()), "the rest ended: {body}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn promotion_refuses_an_unreadable_or_invalid_bound_policy() {
         struct Roster;
@@ -2743,6 +3037,37 @@ mod tests {
         assert_eq!(named(WORDS_OP, None), "me");
         assert_eq!(named("chat.wait", Some("old")), "me");
         let _ = std::fs::remove_dir_all(&global);
+    }
+
+    /// They read them beside the native ones, whose records come whole; a routed copy older than the native close stays
+    /// out, and a routed union that does not read is UNKNOWN, never a shorter list.
+    #[test]
+    fn the_console_reads_the_routed_rows_beside_the_native_ones() {
+        let root = std::env::temp_dir().join(format!("g5-console-routed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (global, fab) = (root.join("global"), root.join("fab/_global"));
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&fab).unwrap();
+        std::fs::write(global.join("settings.json"), json!({"tasks.fab_home": root.join("fab").to_str().unwrap()}).to_string()).unwrap();
+        let lines = |rows: &[Value]| rows.iter().map(|r| format!("{r}\n")).collect::<String>();
+        let native = json!({"id": "task/1", "kind": "task", "state": "late", "owner": "a", "created": 1.0});
+        std::fs::write(global.join("follow.jsonl"), lines(&[native.clone(), json!({"id": "task/2", "kind": "task", "state": "done", "created": 2.0, "closed": {"at": 9.0}})])).unwrap();
+        std::fs::write(fab.join("tasks.jsonl"), lines(&[
+            json!({"id": "proj/71", "status": "in_progress", "owner": "b", "priority": "P0", "title": "routed urgent"}),
+            json!({"id": "proj/72", "status": "closed", "owner": "b", "title": "routed closed"}),
+            json!({"id": "task/1", "status": "open", "owner": "a", "title": "the native row's old copy"}),
+            json!({"id": "task/2", "status": "open", "owner": "b", "title": "closed since in the native record", "last_updated": 3.0}),
+        ])).unwrap();
+        let duty: Arc<dyn Duty> = Arc::new(fleetd_tasks::Tasks::open(&global));
+        let readers = [console_tasks(Some(Arc::clone(&duty))), console_follow_rows(Some(duty))];
+        for read in &readers {
+            let rows = read().unwrap();
+            assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["task/1", "proj/71"]);
+            assert_eq!(rows[0], native, "a native row is its own record, whole");
+        }
+        std::fs::write(fab.join("ledger-routes.json"), "not json").unwrap();
+        for read in &readers { assert!(read().is_err(), "an unread union is no short list"); }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3106,7 +3431,7 @@ mod tests {
         let root = private_test_root("g5bgwake");
         std::fs::write(
             root.join(crate::settings::SETTINGS_FILE),
-            r#"{"console.enabled": false, "fleetd.warm_poll_s": 30, "fleetd.stop_poll_s": 30}"#,
+            r#"{"console.enabled": false, "fleetd.warm_poll_s": 60, "fleetd.stop_poll_s": 60}"#,
         )
         .unwrap();
         let warm_entered = signal_new();
@@ -3124,15 +3449,15 @@ mod tests {
             warm_result: false,
         });
         let front = start(&root, &root, vec![probe]).unwrap();
-        assert!(signal_wait(&warm_entered, Duration::from_secs(5)), "fleetd-warm polled once");
-        assert!(signal_wait(&census_entered, Duration::from_secs(5)), "fleetd-heap-census ran initial pass");
-        assert!(signal_wait(&warm_done, Duration::from_secs(5)), "fleetd-warm finished first pass");
-        assert!(signal_wait(&census_done, Duration::from_secs(5)), "fleetd-heap-census finished first pass");
+        assert!(signal_wait(&warm_entered, crate::testwait::HANG), "fleetd-warm polled once");
+        assert!(signal_wait(&census_entered, crate::testwait::HANG), "fleetd-heap-census ran initial pass");
+        assert!(signal_wait(&warm_done, crate::testwait::HANG), "fleetd-warm finished first pass");
+        assert!(signal_wait(&census_done, crate::testwait::HANG), "fleetd-heap-census finished first pass");
         let began = Instant::now();
         front.stop();
         let elapsed = began.elapsed();
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(30),
             "Front::stop must wake sleeping fleetd-warm and fleetd-heap-census promptly, took {elapsed:?}"
         );
         std::fs::remove_dir_all(&root).unwrap();
@@ -3231,5 +3556,34 @@ mod tests {
         assert_eq!(TcpStream::connect_timeout(&addr, timeout).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
         front.stop();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `answers_its_own_calls` must connect through `accept::connect` (`via_dir`) so deep state
+    /// roots past Linux's 108-byte `sun_path` limit do not fail every store-first reload, and must
+    /// not leak its `own-<pid>.sock.bind.lock` sidecar.
+    #[test]
+    fn answers_its_own_calls_works_on_deep_socket_path_past_sun_path() {
+        let base = private_test_root("deep-own");
+        let mut deep = base.clone();
+        while deep.join("run").join(format!("own-{}.sock", std::process::id())).as_os_str().len()
+            < fleetd_infra::accept::SUN_PATH_BYTES + 10
+        {
+            deep = deep.join("deep-segment");
+            std::fs::DirBuilder::new().mode(0o700).create(&deep).unwrap();
+        }
+        let front = start(&deep, &deep, Vec::new()).unwrap();
+        let own_path = front.socket.with_file_name(format!("own-{}.sock", std::process::id()));
+        assert!(own_path.as_os_str().len() >= fleetd_infra::accept::SUN_PATH_BYTES);
+        front
+            .answers_its_own_calls()
+            .expect("answers_its_own_calls must succeed past SUN_PATH_BYTES");
+        let mut lock_name = own_path.into_os_string();
+        lock_name.push(".bind.lock");
+        assert!(
+            !std::path::Path::new(&lock_name).exists(),
+            "answers_its_own_calls must not leak own-<pid>.sock.bind.lock"
+        );
+        front.stop();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

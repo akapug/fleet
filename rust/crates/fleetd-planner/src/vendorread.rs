@@ -610,7 +610,7 @@ impl Pass {
             .spawn(move || {
                 let opener = opener.lock().unwrap_or_else(|e| e.into_inner());
                 let go_guard = go_opener.as_ref().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
-                tick_with(&root, opener.as_ref(), go_guard.as_deref().map(Box::as_ref), now)
+                fleetd_infra::dutyio::fold("vendor-usage", || tick_with(&root, opener.as_ref(), go_guard.as_deref().map(Box::as_ref), now))
             })
             .map_err(|e| format!("the vendor probe's worker did not start: {e}"))?;
         self.worker = Some(Worker { started: Instant::now(), since: now, thread });

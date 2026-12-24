@@ -426,11 +426,6 @@ fn rooms_of(store: &ChatStore) -> Vec<String> {
     out
 }
 
-/// `paths.dm_room` re-exported for the caught-up lane filter (one owner of the name).
-pub fn lane_for(seat: &str) -> String {
-    dm_room(seat)
-}
-
 pub fn absent() -> Map<String, Value> {
     json!({"dev": Value::Null, "ino": Value::Null, "off": 0, "rid": Value::Null, "active": false, "base": 0})
         .as_object()
@@ -512,7 +507,10 @@ pub(crate) fn render_delivery(
     let (shown, cut) = crate::names::scrub_cut(&body, cap);
     let shown = if cut { crate::names::row_text(&body, rid, cap) } else { shown };
     let from = crate::names::sentence_safe(&from);
-    (format!("[fleet chat{where_} \u{2192} {seat} @{ts}] {from}: {header}{shown}"), !cut)
+    // His clock stands before the `@`: the readers of this line (fold.rs chat_at, prompt.rs parse_wake_line) take the UTC stamp
+    // from behind it, to the bracket.
+    let his = crate::ownerclock::OwnerClock::of(settings).beside(&ts);
+    (format!("[fleet chat{where_} \u{2192} {seat} {his}@{ts}] {from}: {header}{shown}"), !cut)
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,14 +1051,14 @@ fn run_watch(mut waiter: Waiter, shared: Arc<WatchShared>) {
             unwatched(&shared);
             return;
         };
-        dispatch_signals(&mut waiter, &signals, &shared, &dm);
+        fleetd_infra::dutyio::fold("chat-roomwatch", || dispatch_signals(&mut waiter, &signals, &shared, &dm));
         // A drain asked for before this pass: the waker brought us here, and the poll above already read the queue. One
         // more zero-timeout poll catches anything a write queued between the wake and now, then the pass is complete.
         let want = shared.drain_req.load(Ordering::SeqCst);
         let done = shared.drain_done.lock().map(|g| *g).unwrap_or(0);
         if want > done {
             if let Ok(more) = waiter.wait(Some(std::time::Duration::ZERO)) {
-                dispatch_signals(&mut waiter, &more, &shared, &dm);
+                fleetd_infra::dutyio::fold("chat-roomwatch", || dispatch_signals(&mut waiter, &more, &shared, &dm));
             }
             if let Ok(mut g) = shared.drain_done.lock() { *g = want; }
             shared.drain_cv.notify_all();
@@ -1295,18 +1293,18 @@ mod tests {
         let names = vec!["seat-b".to_string()];
         let peer = row(json!({"id":"p1","ts":"2026-12-03T01:00:00Z","from":"alice","text":"y".repeat(250)}));
         let d = delivery_line(&peer, "", "seat-b", &names, &st);
-        assert_eq!(d.len(), 253, "the 200-byte clip plus the header spends it: {d:?}");
+        assert_eq!(d.len(), 253 + "Dec 2, 5:00 PM PT ".len(), "the 200-byte clip plus the header spends it: {d:?}");
         assert!(d.ends_with("\u{2026} [fleet chat read --id p1 --full]"), "{d:?}");
         assert!(d.contains(crate::names::PEER_HEADER));
         let act = row(json!({"id":"a1","ts":"2026-12-03T01:00:00Z","from":"alice","text":format!("@seat-b [ACT] {}", "x".repeat(2000))}));
         let da = delivery_line(&act, "", "seat-b", &names, &st);
-        assert_eq!(da.len(), 1553, "an ask arrives whole: {da:?}");
+        assert_eq!(da.len(), 1553 + "Dec 2, 5:00 PM PT ".len(), "an ask arrives whole: {da:?}");
         assert!(da.ends_with("\u{2026} [fleet chat read --id a1 --full]"));
         // an owner-rail row loses its header, so its body has the whole clip.
         let own = row(json!({"id":"o1","ts":"2026-12-03T01:00:00Z","from":"owner","origin":"tui","text":"z".repeat(250)}));
         let do_ = delivery_line(&own, " dm", "seat-b", &names, &st);
-        assert_eq!(do_.len(), 256, "no header, so 200 clipped bytes + env: {do_:?}");
-        assert!(do_.starts_with("[fleet chat dm \u{2192} seat-b @"));
+        assert_eq!(do_.len(), 256 + "Dec 2, 5:00 PM PT ".len(), "no header, so 200 clipped bytes + env: {do_:?}");
+        assert!(do_.starts_with("[fleet chat dm \u{2192} seat-b Dec 2, 5:00 PM PT @2026-12-03T01:00:00Z] "));
         let _ = fs::remove_dir_all(&dir);
     }
 

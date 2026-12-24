@@ -1,0 +1,716 @@
+{
+  "ts": 1797938640.0030868,
+  "pool": {
+    "account_details": [
+      {
+        "aged": null,
+        "burn_pct_h": 0.375,
+        "current": true,
+        "evidence_until": 1797942703.2130003,
+        "label": "acct-1",
+        "member_key": "m-51d8e7f629cf4c66",
+        "meters": [
+          {
+            "kind": "7d",
+            "pct_per_h": 0.375,
+            "primary": true,
+            "reset_at": 1798516800.0,
+            "used_pct": 11.0,
+            "why": null
+          },
+          {
+            "kind": "5h",
+            "pct_per_h": 0.0,
+            "primary": false,
+            "reset_at": null,
+            "used_pct": 0.0,
+            "why": "no 5h window is open"
+          }
+        ],
+        "observed_at": 1797938503.213,
+        "reset_at": 1798516800.0,
+        "source": "pane host account list",
+        "switch_eligible": null,
+        "switch_why": "quota-only: routing candidate evidence unavailable, stale or for another active account/configuration",
+        "takeable": true,
+        "weekly_used_pct": 11.0,
+        "why": null
+      },
+      {
+        "aged": null,
+        "burn_pct_h": 1.875,
+        "current": false,
+        "evidence_until": 1798354800.0,
+        "label": "acct-2",
+        "member_key": "m-74ec654a9eb75c77",
+        "meters": [
+          {
+            "kind": "7d",
+            "pct_per_h": 1.875,
+            "primary": true,
+            "reset_at": 1798354800.0,
+            "used_pct": 100.0,
+            "why": null
+          },
+          {
+            "kind": "5h",
+            "pct_per_h": 0.0,
+            "primary": false,
+            "reset_at": null,
+            "used_pct": 0.0,
+            "why": ""
+          }
+        ],
+        "observed_at": 1797938485.238,
+        "reset_at": 1798354800.0,
+        "source": "pane host account list",
+        "switch_eligible": null,
+        "switch_why": "quota-only: routing candidate evidence unavailable, stale or for another active account/configuration",
+        "takeable": false,
+        "weekly_used_pct": 100.0,
+        "why": "weekly_all 100%"
+      },
+      {
+        "aged": null,
+        "burn_pct_h": 0.0,
+        "current": false,
+        "evidence_until": 1798030800.0,
+        "label": "acct-3",
+        "member_key": "m-e832526aa8baf0b9",
+        "meters": [
+          {
+            "kind": "7d",
+            "pct_per_h": 0.0,
+            "primary": true,
+            "reset_at": 1798030800.0,
+            "used_pct": 100.0,
+            "why": null
+          },
+          {
+            "kind": "5h",
+            "pct_per_h": 0.0,
+            "primary": false,
+            "reset_at": null,
+            "used_pct": 0.0,
+            "why": "no 5h window is open"
+          }
+        ],
+        "observed_at": 1797938485.706,
+        "reset_at": 1798030800.0,
+        "source": "pane host account list",
+        "switch_eligible": null,
+        "switch_why": "projected: not a target (last proven unswitchable 1.5h ago: its host copy has no live refresh chain)",
+        "takeable": false,
+        "weekly_used_pct": 100.0,
+        "why": "weekly_all 100%"
+      }
+    ],
+    "accounts": 3,
+    "actual_pct_per_h": 2.333,
+    "advisory_state": "BEHIND",
+    "assumed": [],
+    "authority_until": null,
+    "band": 0.15,
+    "banked": [],
+    "burn_span_h": 24.0,
+    "capacity_pct": 100.0,
+    "constraints": [
+      {
+        "actual_pct_per_h": 0.0,
+        "capacity_basis": "single-member scalar cancels",
+        "kind": "5h",
+        "known_through": 1797956640.0030868,
+        "next_reset_at": null,
+        "runout_at": null,
+        "unknown": []
+      }
+    ],
+    "credit_pct": null,
+    "credits": {},
+    "credits_balance_unread": [],
+    "credits_unread": [],
+    "deciding_axis": "horizon-reserve",
+    "drain_at": 1798030800.0,
+    "drain_dry_at": 1798793040.0030868,
+    "drain_need_pct_per_h": 3.477,
+    "drain_to": "acct-3",
+    "draw": [
+      {
+        "hours_to_reset": 160.6,
+        "label": "acct-1",
+        "pool_pct": 89.0,
+        "remaining_pct": 89.0,
+        "reset_at": 1798516800.0,
+        "size": 1.0,
+        "use_pct_per_h": 0.554,
+        "weighted": 0.554
+      }
+    ],
+    "draw_first": "acct-1",
+    "earned_weekly_resets": 0,
+    "earned_weekly_resets_by_member": {},
+    "estimated": [],
+    "even_pct_per_h": 1.786,
+    "evidence_until": 1797942703.2130003,
+    "expiry_pct_per_h": 0.5541718585004508,
+    "expiry_ratio": 0.676685389645593,
+    "failover_basis": null,
+    "failover_order": [],
+    "failover_projection": {
+      "basis": "projected",
+      "known": false,
+      "never": [],
+      "order": [],
+      "out": [
+        {
+          "label": "acct-3",
+          "why": "last proven unswitchable 1.5h ago: its host copy has no live refresh chain"
+        }
+      ],
+      "why": "the pool counts no takeable account besides the current one"
+    },
+    "families": [],
+    "family": "anthropic",
+    "fold": {
+      "accounts": [
+        {
+          "base": true,
+          "bound": "exact",
+          "credit_pct": 0.0,
+          "key": "m-51d8e7f629cf4c66",
+          "label": "acct-1",
+          "left_pct": 89.0,
+          "meters": [
+            {
+              "aged": false,
+              "kind": "5h",
+              "read_at": 1797938503.213,
+              "reset_at": null,
+              "used_pct": 0.0
+            }
+          ],
+          "next_reset_at": 1798516800.0,
+          "pace": [
+            {
+              "covered_h": 0.96,
+              "floor": false,
+              "floor_why": [],
+              "last_at": 1797938503.213,
+              "pct_per_h": 6.262,
+              "seconds": 3600,
+              "spent": 6.26,
+              "why": null,
+              "window": "1h"
+            },
+            {
+              "covered_h": 1.96,
+              "floor": false,
+              "floor_why": [],
+              "last_at": 1797938503.213,
+              "pct_per_h": 5.5,
+              "seconds": 7200,
+              "spent": 11.0,
+              "why": null,
+              "window": "2h"
+            },
+            {
+              "covered_h": 23.96,
+              "floor": false,
+              "floor_why": [],
+              "last_at": 1797938503.213,
+              "pct_per_h": 0.458,
+              "seconds": 86400,
+              "spent": 11.0,
+              "why": null,
+              "window": "24h"
+            }
+          ],
+          "read_at": 1797938503.213,
+          "reset_at": 1798516800.0,
+          "size": 1.0,
+          "size_why": null,
+          "source": "pane host account list",
+          "state": "fresh",
+          "takeable": true,
+          "taken": [
+            {
+              "at": 1797912000.0,
+              "kind": "observed"
+            }
+          ],
+          "unsized": false,
+          "used_pct": 11.0,
+          "why": null
+        },
+        {
+          "base": false,
+          "bound": "exact",
+          "credit_pct": 0.0,
+          "key": "m-74ec654a9eb75c77",
+          "label": "acct-2",
+          "left_pct": 0.0,
+          "meters": [
+            {
+              "aged": false,
+              "kind": "5h",
+              "read_at": 1797938485.238,
+              "reset_at": null,
+              "used_pct": 0.0
+            }
+          ],
+          "next_reset_at": 1798354800.0,
+          "pace": [
+            {
+              "covered_h": 0.96,
+              "floor": false,
+              "floor_why": [],
+              "last_at": 1797938485.238,
+              "pct_per_h": 0.0,
+              "seconds": 3600,
+              "spent": 0.0,
+              "why": null,
+              "window": "1h"
+            },
+            {
+              "covered_h": 1.96,
+              "floor": false,
+              "floor_why": [],
+              "last_at": 1797938485.238,
+              "pct_per_h": 0.5,
+              "seconds": 7200,
+              "spent": 1.0,
+              "why": null,
+              "window": "2h"
+            },
+            {
+              "covered_h": 23.96,
+              "floor": false,
+              "floor_why": [],
+              "last_at": 1797938485.238,
+              "pct_per_h": 1.875,
+              "seconds": 86400,
+              "spent": 45.0,
+              "why": null,
+              "window": "24h"
+            }
+          ],
+          "read_at": 1797938485.238,
+          "reset_at": 1798354800.0,
+          "size": 1.0,
+          "size_why": null,
+          "source": "pane host account list",
+          "state": "walled",
+          "takeable": false,
+          "taken": [
+            {
+              "at": 1797750000.0,
+              "kind": "observed"
+            }
+          ],
+          "unsized": false,
+          "used_pct": 100.0,
+          "why": "weekly_all 100%"
+        },
+        {
+          "base": false,
+          "bound": "exact",
+          "credit_pct": 0.0,
+          "key": "m-e832526aa8baf0b9",
+          "label": "acct-3",
+          "left_pct": 0.0,
+          "meters": [
+            {
+              "aged": false,
+              "kind": "5h",
+              "read_at": 1797938485.706,
+              "reset_at": null,
+              "used_pct": 0.0
+            }
+          ],
+          "next_reset_at": 1798030800.0,
+          "pace": [
+            {
+              "covered_h": 0.96,
+              "floor": false,
+              "floor_why": [],
+              "last_at": 1797938485.706,
+              "pct_per_h": 0.0,
+              "seconds": 3600,
+              "spent": 0.0,
+              "why": null,
+              "window": "1h"
+            },
+            {
+              "covered_h": 1.96,
+              "floor": false,
+              "floor_why": [],
+              "last_at": 1797938485.706,
+              "pct_per_h": 0.0,
+              "seconds": 7200,
+              "spent": 0.0,
+              "why": null,
+              "window": "2h"
+            },
+            {
+              "covered_h": 23.96,
+              "floor": false,
+              "floor_why": [],
+              "last_at": 1797938485.706,
+              "pct_per_h": 0.0,
+              "seconds": 86400,
+              "spent": 0.0,
+              "why": null,
+              "window": "24h"
+            }
+          ],
+          "read_at": 1797938485.706,
+          "reset_at": 1798030800.0,
+          "size": 1.0,
+          "size_why": null,
+          "source": "pane host account list",
+          "state": "walled",
+          "takeable": false,
+          "taken": [
+            {
+              "at": 1797426000.0,
+              "kind": "observed"
+            }
+          ],
+          "unsized": false,
+          "used_pct": 100.0,
+          "why": "weekly_all 100%"
+        }
+      ],
+      "at": 1797938640.0030868,
+      "base": {
+        "at": 1797938503.213,
+        "carried": false,
+        "key": "m-51d8e7f629cf4c66",
+        "label": "acct-1",
+        "source": "the pane host's active account"
+      },
+      "dry": {
+        "at": 1798230281.6661816,
+        "break_even_pct_per_h": 1.635,
+        "floor": false,
+        "known": true,
+        "label": "acct-2",
+        "pct_per_h": 2.333,
+        "reserve_at": null,
+        "reserve_known": true,
+        "through": 1798516800.0,
+        "until": 1798354800.0,
+        "why": null,
+        "window": "24h",
+        "window_h": 168.0
+      },
+      "ledger": {
+        "1h": {
+          "requests": 0,
+          "why": null
+        },
+        "24h": {
+          "requests": 0,
+          "why": null
+        },
+        "2h": {
+          "requests": 0,
+          "why": null
+        }
+      },
+      "next_reset": {
+        "at": 1798030800.0,
+        "refills": [
+          {
+            "floor": false,
+            "label": "acct-3",
+            "used_pct": 100.0
+          }
+        ]
+      },
+      "pace": [
+        {
+          "floor": false,
+          "idle": [],
+          "pct_per_h": 6.26,
+          "seconds": 3600,
+          "short": [],
+          "spent": 6.26,
+          "stale_base": [],
+          "why": null,
+          "window": "1h"
+        },
+        {
+          "floor": false,
+          "idle": [],
+          "pct_per_h": 6.0,
+          "seconds": 7200,
+          "short": [],
+          "spent": 12.0,
+          "stale_base": [],
+          "why": null,
+          "window": "2h"
+        },
+        {
+          "floor": false,
+          "idle": [],
+          "pct_per_h": 2.333,
+          "seconds": 86400,
+          "short": [],
+          "spent": 56.0,
+          "stale_base": [],
+          "why": null,
+          "window": "24h"
+        }
+      ],
+      "readings_at": 1797938503.213,
+      "reserve": {
+        "basis": "owner",
+        "fable": 1,
+        "valid_until": 1798185540.0,
+        "weekly": 1
+      },
+      "room": {
+        "beside": [],
+        "credit_pct": 0.0,
+        "lifted": [],
+        "of_pct": 300.0,
+        "out": [],
+        "pct": 89.0,
+        "unread": [],
+        "unsized": [],
+        "upper": []
+      },
+      "sustainable": {
+        "credit_pct": 0.0,
+        "pct_per_h": 3.4765626164439243,
+        "room_pct": 89.0,
+        "until": 1798030800.0
+      }
+    },
+    "horizon_at": 1798354800.0,
+    "horizon_from": "reset",
+    "includes_assumed": false,
+    "keys": [
+      "m-51d8e7f629cf4c66",
+      "m-74ec654a9eb75c77",
+      "m-e832526aa8baf0b9"
+    ],
+    "leg_ratio": 0.11,
+    "lifted": [],
+    "limit_resets": {
+      "accounts": [
+        {
+          "basis": "owner",
+          "count": 1,
+          "key": "m-51d8e7f629cf4c66",
+          "kind": "weekly",
+          "valid_until": 1798185540.0
+        },
+        {
+          "basis": "owner",
+          "count": 1,
+          "key": "m-51d8e7f629cf4c66",
+          "kind": "fable",
+          "valid_until": 1798675200.0
+        }
+      ],
+      "basis": "owner",
+      "count": 1,
+      "fable_count": 1
+    },
+    "measured_keys": [
+      "m-51d8e7f629cf4c66",
+      "m-74ec654a9eb75c77",
+      "m-e832526aa8baf0b9"
+    ],
+    "member_labels": {
+      "acct-3": "m-e832526aa8baf0b9",
+      "acct-1": "m-51d8e7f629cf4c66",
+      "acct-2": "m-74ec654a9eb75c77"
+    },
+    "member_logins": {},
+    "member_policy": {
+      "m-51d8e7f629cf4c66": {
+        "capacity_weight": 1,
+        "class": "Max 20x",
+        "effective_from": null,
+        "effective_until": null,
+        "epoch": null,
+        "state": "baseline",
+        "why": "no member policy; named baseline"
+      },
+      "m-74ec654a9eb75c77": {
+        "capacity_weight": 1,
+        "class": "Max 20x",
+        "effective_from": null,
+        "effective_until": null,
+        "epoch": null,
+        "state": "baseline",
+        "why": "no member policy; named baseline"
+      },
+      "m-e832526aa8baf0b9": {
+        "capacity_weight": 1,
+        "class": "Max 20x",
+        "effective_from": null,
+        "effective_until": null,
+        "epoch": null,
+        "state": "baseline",
+        "why": "no member policy; named baseline"
+      }
+    },
+    "member_seen": {
+      "m-51d8e7f629cf4c66": {
+        "at": 1797938640.0030868,
+        "current_at": 1797938640.0030868,
+        "usable": true,
+        "why": null
+      },
+      "m-74ec654a9eb75c77": {
+        "at": 1797938640.0030868,
+        "current_at": 1797933078.1018164,
+        "usable": false,
+        "why": "weekly_all 100%"
+      },
+      "m-e832526aa8baf0b9": {
+        "at": 1797938640.0030868,
+        "usable": false,
+        "why": "weekly_all 100%"
+      }
+    },
+    "members": [
+      "acct-1",
+      "acct-2",
+      "acct-3"
+    ],
+    "name": "claude max pool",
+    "next_reset_at": 1798030800.0,
+    "next_reset_h": 25.6,
+    "next_reset_label": "acct-3",
+    "normalised": false,
+    "order": [
+      "acct-1"
+    ],
+    "owner_target_pct_per_h": null,
+    "plans": [
+      "Max 20x"
+    ],
+    "pool_id": "claude max pool",
+    "quota_known": true,
+    "rate_basis": "pool spend over the last 24h",
+    "ratio": 0.21,
+    "remaining_pct": 89.0,
+    "reserve_held_pct": 25.0,
+    "reserve_on": "acct-1",
+    "reserve_pct": 25.0,
+    "reset_walk": {
+      "accounts": [
+        {
+          "label": "acct-3",
+          "reset_at": 1798030800.0,
+          "size": 1.0,
+          "strand_pct": 0.0,
+          "used_pct": 100.0
+        },
+        {
+          "label": "acct-2",
+          "reset_at": 1798354800.0,
+          "size": 1.0,
+          "strand_pct": 0.0,
+          "used_pct": 100.0
+        },
+        {
+          "label": "acct-1",
+          "reset_at": 1798516800.0,
+          "size": 1.0,
+          "strand_pct": 28.8,
+          "used_pct": 11.0
+        }
+      ],
+      "break_even_pct_per_h": 1.635,
+      "dry": "none",
+      "dry_at": null,
+      "dry_label": null,
+      "dry_until": null,
+      "duplicates": [],
+      "gaps": [],
+      "known": true,
+      "mode": "serial",
+      "reserve_breach_at": null,
+      "steps": [
+        {
+          "add_pct": 100.0,
+          "at": 1798030800.0,
+          "label": "acct-3"
+        },
+        {
+          "add_pct": 100.0,
+          "at": 1798354800.0,
+          "label": "acct-2"
+        },
+        {
+          "add_pct": 100.0,
+          "at": 1798516800.0,
+          "label": "acct-1"
+        }
+      ],
+      "strand_total_pct": 28.8,
+      "stranded": [],
+      "through": 1798516800.0,
+      "why": null
+    },
+    "runout_at": null,
+    "runout_known_through": 1798516800.0,
+    "runway_basis": "whole-pool forecast: current room and every member's dated refill (pacecore.forecast)",
+    "runway_h": null,
+    "scope": "shared",
+    "shortage_at": null,
+    "shortage_kind": null,
+    "state": "BEHIND",
+    "stranded": [],
+    "supply_pct": 89.0,
+    "sustainable_pct_per_h": 1.419,
+    "takeability_known": true,
+    "target_pct_per_h": 1.4186851316265028,
+    "target_ratio": 0.264,
+    "ts": 1797938640.0030868,
+    "undrawn": [
+      {
+        "label": "acct-2",
+        "pool_pct": null,
+        "why": "weekly_all 100%"
+      },
+      {
+        "label": "acct-3",
+        "pool_pct": null,
+        "why": "weekly_all 100%"
+      }
+    ],
+    "unit_basis": {
+      "estimated": [],
+      "measured": [],
+      "sizes": [
+        [
+          "m-51d8e7f629cf4c66",
+          1.0
+        ],
+        [
+          "m-74ec654a9eb75c77",
+          1.0
+        ],
+        [
+          "m-e832526aa8baf0b9",
+          1.0
+        ]
+      ],
+      "window_h": 168.0
+    },
+    "unread": [],
+    "unsized": [],
+    "usability_unread": [],
+    "wall": "OK",
+    "wall_by_h": null,
+    "why": null,
+    "window_h": 168.0
+  }
+}

@@ -136,7 +136,7 @@ fn resolve(address: String, deadline: Deadline) -> io::Result<SocketAddr> {
         std::thread::Builder::new().name("http-resolver".into()).spawn(move || {
             for (name, end, reply) in requests {
                 if end.is_expired() { continue; }
-                let addr = name.to_socket_addrs().and_then(|mut addrs| {
+                let addr = crate::dutyio::fold("http-resolver", || name.to_socket_addrs()).and_then(|mut addrs| {
                     addrs.next().ok_or_else(|| io::Error::new(ErrorKind::AddrNotAvailable, "no address"))
                 });
                 let _ = reply.send(addr);

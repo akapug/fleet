@@ -87,6 +87,9 @@ pub struct Proof {
     pub sink: fleetd_seats::census::Sink,
 }
 
+/// Pass-scoped holder liveness closure returned by [`SeatSide::holder_liveness_pass`].
+pub type HolderLivenessPass<'a> = Box<dyn FnMut(&str, Option<&str>) -> String + 'a>;
+
 /// The seat-side reads the census stands on.
 pub trait SeatSide: Send + Sync {
     /// The same resident owns the register snapshot and the `seats.list` review door.
@@ -119,6 +122,8 @@ pub trait SeatSide: Send + Sync {
     fn rest(&self, seat: &str, now: f64) -> (&'static str, String);
     /// Only its pane wakes it (`harnesses.hookless`).
     fn hookless(&self, record: &Map<String, Value>) -> bool;
+    /// A seat on another person's machine, whose waiting row starts a session there (fleetd-seats guestdoor.rs).
+    fn guest(&self, _seat: &str) -> bool { false }
     /// The seat's last proven turn (`state.last_turn`), `None` unread.
     fn last_turn(&self, session: Option<&str>, now: f64) -> Option<f64>;
     /// When the live run's newest turn opened (`state._hook_edges(...)[1]`), `Err` when its hook record is unread.
@@ -133,6 +138,11 @@ pub trait SeatSide: Send + Sync {
     }
     fn holder_liveness(&self, _holder: &str, _session: Option<&str>) -> String {
         "unknown".into()
+    }
+    /// Pass-scoped [`Self::holder_liveness`] sharing per-pass scratch state (register, settings, census, per-holder
+    /// liveness) across all claim rows in one `fleet chat claims` call; defaults to [`Self::holder_liveness`].
+    fn holder_liveness_pass(&self) -> HolderLivenessPass<'_> {
+        Box::new(|holder, session| self.holder_liveness(holder, session))
     }
     fn project_lead(&self, _project: &str) -> Result<Option<String>, String> {
         Ok(None)
@@ -505,6 +515,55 @@ pub fn pane_reach(typed: Result<Map<String, Value>, String>, agent: Option<bool>
     (word, why, owed)
 }
 
+/// The keys beside a row's own in a guest seat's ledger: its second session's start, and its lead told that none answered.
+pub const GUEST_AGAIN: &str = "again/";
+pub const GUEST_TOLD: &str = "told/";
+/// How many answer spells a row waits for its second session before its lead is told all the same (that machine is off, or
+/// the day's sessions are spent). Three of beacons.pane_answer_s's shipped 30 min outlast a session's own hour.
+const GUEST_AGAIN_SPELLS: f64 = 3.0;
+
+/// What a guest seat's started sessions came to ([`guest_reach`]).
+#[derive(Debug, PartialEq)]
+pub struct GuestReach {
+    pub word: &'static str,
+    pub why: String,
+    /// The row to start one more session for.
+    pub again: Option<String>,
+    /// The row its project's lead is owed a word about, as [`pane_reach`]'s unread.
+    pub unread: Option<Value>,
+}
+
+/// A GUEST'S SESSION THAT STARTED WELL MAY STILL DIE (killed, out of memory, refused by its provider), and nothing here
+/// sees it. So a start covers its row only for `bound` (`beacons.pane_answer_s`); then the guest's own answer does (a
+/// reply or an ack naming the row), else one more session is owed, else one word to the project's lead.
+pub fn guest_reach(typed: Result<Map<String, Value>, String>, now: f64, bound: f64, answered: impl Fn(&str) -> bool) -> GuestReach {
+    let covered = |why: &str| GuestReach { word: "covered", why: why.to_owned(), again: None, unread: None };
+    let rows = match typed {
+        Ok(rows) => rows,
+        Err(why) => return GuestReach { word: "UNPROVEN", why, again: None, unread: None },
+    };
+    let mark = |lead: &str, id: &str| rows.contains_key(&format!("{lead}{id}"));
+    let lost = rows.iter()
+        .filter(|(id, _)| !id.contains('/') && !mark(GUEST_TOLD, id))
+        .filter_map(|(id, at)| num(Some(at)).filter(|at| now - at >= bound).map(|at| (at, id)))
+        .filter(|(_, id)| !answered(id))
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    let Some((at, id)) = lost else {
+        return covered("a guest on its own machine: a waiting row starts its session there, and no started session owes an answer");
+    };
+    let twice = mark(GUEST_AGAIN, id);
+    if !twice && now - at < bound * GUEST_AGAIN_SPELLS {
+        return GuestReach {
+            word: "UNPROVEN",
+            why: format!("the session started for row {id} {} ago gave no answer; one more is owed", age(now - at)),
+            again: Some(id.clone()), unread: None,
+        };
+    }
+    let how = if twice { "nor did the second session" } else { "and its machine took no second session" };
+    let why = format!("the session started for row {id} gave no answer, {how}");
+    GuestReach { word: "UNPROVEN", unread: Some(json!({"wake": id, "at": at, "why": why, "guest": true})), why, again: None }
+}
+
 pub fn evidence_json(e: &Evidence) -> Value {
     json!({
         "oldest": e.oldest.as_ref().map(|(r, i)| json!([r, i])), "oldest_at": e.oldest_at,
@@ -837,10 +896,15 @@ impl Beacons {
         };
         let registered = fold_former_names(registered, &mut current_of);
         let registered_keys: BTreeSet<String> = registered.keys().cloned().collect();
-        let (admitted, seen, standing) = parts.time("census.roll", || {
+        let (mut admitted, seen, standing) = parts.time("census.roll", || {
             roll(&known, |name, row| crate::roster::last_seen(&self.store, name, row.as_object()), &registered_keys, &procs,
                  self.settings.number("chat.roster_quiet_s"), self.settings.number("beacons.attend_grace_s"), now)
         });
+        // A guest between two sessions beats, waits and runs nowhere, so the roll drops it once it is quiet; the pass is what
+        // starts its next session, so it is always read.
+        for name in known.keys().filter(|n| registry::valid_name(n) && self.seats.guest(n)) {
+            if !admitted.iter().any(|n| n.eq_ignore_ascii_case(name)) { admitted.push(name.clone()); }
+        }
         let names: Vec<String> = selected.map_or_else(|| current_names_only(admitted, &mut current_of), <[String]>::to_vec);
         let complete = procs.complete;
         let mut result: Map<String, Value> = BUCKETS.iter().map(|(_, b)| ((*b).to_owned(), json!([])))
@@ -1029,10 +1093,23 @@ impl Beacons {
                 why = format!("its live --follow wait cannot wake it: {follow_why}");
             }
         }
-        // A SEAT ONLY ITS PANE WAKES is judged by its pane, never by a wait.
-        let pane = agent.is_some() && self.seats.hookless(&record);
+        // A SEAT ONLY ITS PANE WAKES is judged by its pane, never by a wait. A guest has no program here whatever the
+        // census says of one (None while its last chat call is fresh, or on a walk that did not complete): it is always a
+        // seat its row wakes, never a DEAF one the re-arm below types into.
+        let guest = self.seats.guest(seat);
+        let pane = guest || (agent.is_some() && self.seats.hookless(&record));
         let mut pane_unread = Value::Null;
-        if pane && procs.complete {
+        let mut guest_again = None;
+        if guest {
+            // It has no process here to be deaf in, and between two sessions none there either: only its answers tell.
+            // Its acks are in its room's own ack file, which the owed index does not fold as answers.
+            let (acks, who) = (text(record.get("room")).map(|room| crate::pending::ack_map_shared(&self.store, room).0), seat.to_lowercase());
+            let reach = guest_reach(self.typed_rows(seat), now, self.settings.number("beacons.pane_answer_s"), |row| {
+                acks.as_ref().and_then(|map| map.get(row)).is_some_and(|by| by.contains_str(&who)) || crate::owedindex::answered(&self.store, seat, row)
+            });
+            (word, why, guest_again) = (reach.word.to_owned(), reach.why, reach.again);
+            pane_unread = reach.unread.unwrap_or(Value::Null);
+        } else if pane && procs.complete {
             let census_session = if mains.is_empty() { None } else { session.as_deref() };
             let (psession, since, pwhy) = match self.seats.process_start(seat, &record) {
                 Err(why) => (None, None, Some(why)),
@@ -1080,6 +1157,8 @@ impl Beacons {
             "owners": origins, "unattributed": origins.iter().filter(|o| !matches!(o.as_str(), Some("main" | "subagent"))).count(),
             "unlistable": !procs.complete, "pause": null, "rearm": null, "pane_woken": pane, "pane_unread": pane_unread,
         });
+        let mut row = row;
+        if let Some(id) = guest_again { row["guest_again"] = json!(id); }
         observe(row, roster_row.get("attendance"))
     }
 
@@ -1255,7 +1334,7 @@ impl SeatsReads {
         // former name in its environ, and a walk filed by that name split its process from its waiter.
         let walked = Arc::new(self.seats.by_current_names(fleetd_seats::census::walk(
             &self.proc,
-            &fleetd_seats::census::WalkOptions { vendored: vendored.clone(), state_dir: Some(self.state_root.clone()), ..Default::default() },
+            &fleetd_seats::census::WalkOptions { vendored: vendored.clone(), state_dir: Some(self.state_root.clone()), global_dir: Some(self.global_dir.clone()), ..Default::default() },
         )));
         if keep_incomplete || walked.complete() {
             *self.lock_held() = Some(HeldCensus { at: std::time::Instant::now(), vendored, census: Arc::clone(&walked) });
@@ -1274,7 +1353,9 @@ impl SeatsReads {
         let mut need_comms: Vec<String> = Vec::new();
         let mut recorded_seats: Vec<String> = Vec::new();
         for seat in seats {
-            if let Ok(Some(rec)) = self.seats.seat_record(seat) {
+            if self.guest(seat) {
+                out.insert(seat.clone(), None);
+            } else if let Ok(Some(rec)) = self.seats.seat_record(seat) {
                 if let Some(comm) = fleetd_seats::recipe::vendor_comm(&rec) {
                     need_comms.push(comm);
                 }
@@ -1378,10 +1459,12 @@ impl SeatSide for SeatsReads {
     fn current_name(&self, name: &str) -> Option<String> { self.seats.current_name_of()(name)?.ok() }
 
     fn down_verdict(&self, seat: &str) -> Option<(String, Option<bool>, Map<String, Value>)> {
+        // A guest between two sessions has no program anywhere, and a row still reaches it.
+        if self.guest(seat) { return None; }
         let rec = self.seats.seat_record(seat).ok().flatten()?;
         let need_comm = fleetd_seats::recipe::vendor_comm(&rec);
         let census = self.cached_census(seat, need_comm.as_deref());
-        let (v, facts) = self.seats.verdict_with(seat, &census, &self.proc.root).ok()?;
+        let (v, facts) = self.seats.verdict_lazy_with(seat, &census, &self.proc.root).ok()?;
         let down = |s: &str| matches!(s, fleetd_seats::state::CRASHED | fleetd_seats::state::GONE);
         if !down(v.state) { return None; }
         // A DOWN claim stands on a census walked now. The held census answers every live seat cheaply, but a process that
@@ -1391,7 +1474,7 @@ impl SeatSide for SeatsReads {
         let fresh = self.walk_now(need_comm.as_deref());
         let (v, facts) = if fresh.complete() {
             if fresh.by_seat.get(seat).is_some_and(|p| !p.is_empty()) { return None; }
-            self.seats.verdict_with(seat, &fresh, &self.proc.root).ok()?
+            self.seats.verdict_lazy_with(seat, &fresh, &self.proc.root).ok()?
         } else { (v, facts) };
         let saved = match facts.saved { fleetd_seats::Fact::Bool(b) => Some(b), _ => None };
         down(v.state).then(|| (v.state.to_owned(), saved, rec))
@@ -1399,25 +1482,29 @@ impl SeatSide for SeatsReads {
 
     fn seat_verdict(&self, seat: &str) -> Result<(String, String), String> {
         let census = self.seat_census(seat);
-        let (v, _) = self.seats.verdict_with(seat, &census, &self.proc.root)?;
+        let (v, _) = self.seats.verdict_lazy_with(seat, &census, &self.proc.root)?;
         Ok((v.state.to_owned(), v.reason))
     }
 
     fn holder_liveness(&self, holder: &str, session: Option<&str>) -> String {
-        let census = self.seat_census(holder);
-        if session.filter(|s| !s.is_empty()).is_some_and(|sid| {
-            census.rows.iter().any(|r| !r.child && !r.headless && r.session.as_deref() == Some(sid))
-        }) {
-            return "live".into();
-        }
-        match self.seats.verdict_with(holder, &census, &self.proc.root) {
-            Ok((v, _)) => match v.state {
-                "Listening" | "Working" | "Paused" | "Unattended" | "Frozen" | "Not listening" | "Stuck" | "Cut off" => "live".into(),
-                "Asleep" | "Saved only" | "Crashed" | "Gone" | "Retired" | "Archived" if census.complete() => "stale".into(),
-                _ => "unknown".into(),
-            },
-            Err(_) => "unknown".into(),
-        }
+        let mut pass = self.holder_liveness_pass();
+        pass(holder, session)
+    }
+
+    fn holder_liveness_pass(&self) -> HolderLivenessPass<'_> {
+        let mut check = self.seats.holder_liveness_fn(&self.proc.root);
+        let mut censuses: std::collections::HashMap<String, Arc<fleetd_seats::census::Census>> = std::collections::HashMap::new();
+        Box::new(move |holder, session| {
+            let census = censuses
+                .entry(holder.to_owned())
+                .or_insert_with(|| self.seat_census(holder));
+            if session.filter(|s| !s.is_empty()).is_some_and(|sid| {
+                census.rows.iter().any(|r| !r.child && !r.headless && r.session.as_deref() == Some(sid))
+            }) {
+                return "live".into();
+            }
+            check(holder, census).unwrap_or("unknown").to_owned()
+        })
     }
 
     fn facts(&self, seat: &str) -> SeatFacts {
@@ -1480,12 +1567,14 @@ impl SeatSide for SeatsReads {
     fn alive(&self, row: &Value) -> bool { registry::alive(row, &self.proc.root) }
 
     fn rest(&self, seat: &str, now: f64) -> (&'static str, String) {
-        fleetd_seats::wake::policy::census_rest_word(&fleetd_seats::wake::read::rest_record(&self.global_dir, seat), now)
+        fleetd_seats::wake::policy::census_rest_word(&fleetd_seats::wake::read::rest_record(&self.global_dir, seat), now, &fleetd_seats::wake::rest::owner_names(&self.global_dir))
     }
 
     fn hookless(&self, record: &Map<String, Value>) -> bool {
         record.get("harness").and_then(Value::as_str).is_some_and(|h| fleetd_seats::recipe::hookless(h, Some(record)))
     }
+
+    fn guest(&self, seat: &str) -> bool { self.seats.guest_sessions(seat).is_some() }
 
     fn last_turn(&self, session: Option<&str>, now: f64) -> Option<f64> {
         let (call, opened, ended) = fleetd_seats::gather::hook_edges(&self.global_dir, session?, now)?;
@@ -1794,7 +1883,7 @@ mod down_verdict_reuse_tests {
         symlink(&root, pid_dir.join("cwd")).unwrap();
         symlink("/dev/pts/41", pid_dir.join("fd/0")).unwrap();
 
-        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat)));
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
         let reads = SeatsReads::new(seats_duty, &global, &global, &proc_dir);
 
         // Populate self.held via one procs() walk.
@@ -1846,6 +1935,32 @@ mod down_verdict_reuse_tests {
             matches!(crashed, Some((ref st, _, _)) if st == fleetd_seats::state::GONE || st == fleetd_seats::state::CRASHED),
             "down_verdict must still detect a freshly dead seat; got {crashed:?}"
         );
+    }
+
+    /// The fresh walk knows its own fleet home, as the shared held one does: a waiter another fleet on the box has for
+    /// a seat of the same name is not this seat's.
+    #[test]
+    fn a_fresh_walk_counts_no_waiter_of_another_fleet_home() {
+        let root = std::env::temp_dir().join(format!("g5-two-homes-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&root);
+        let (ours, theirs, proc_dir) = (root.join("one/.fleet"), root.join("two/.fleet"), root.join("proc"));
+        let _guard = CleanProc { root: root.clone(), proc_dir: proc_dir.clone() };
+        let global = ours.join("_global");
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(&theirs).unwrap();
+        let sock = root.join("sock");
+        let _held = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        for (pid, home) in [(3048301, &ours), (3048302, &theirs)] {
+            let dir = proc_dir.join(pid.to_string());
+            fs::create_dir_all(dir.join("fd")).unwrap();
+            fs::write(dir.join("stat"), proc_stat_line(pid, "fleet", 1, pid, 33_466_846)).unwrap();
+            fs::write(dir.join("cmdline"), b"fleet\0chat\0wait\0--seat\0seat-a\0").unwrap();
+            fs::write(dir.join("environ"), format!("FLEET_HOME={}\0", home.display())).unwrap();
+            symlink(&sock, dir.join("fd/1")).unwrap();
+        }
+        let duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, None));
+        let reads = SeatsReads::new(duty, &global, &global, &proc_dir);
+        assert_eq!(reads.walk_now(None).waiters.get("seat-a"), Some(&vec![3048301]));
     }
 
     #[test]
@@ -1950,7 +2065,7 @@ mod down_verdict_reuse_tests {
         }
         fs::write(store.chat_dir.join(".roster.json"), serde_json::to_vec(&roster).unwrap()).unwrap();
 
-        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat)));
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
         let reads = Arc::new(SeatsReads::new(seats_duty, &global, &global, &proc_dir));
         let beacons = Beacons::new(store, Settings::new(&global), reads, &proc_dir);
 
@@ -2063,7 +2178,7 @@ mod down_verdict_reuse_tests {
         fs::write(store.chat_dir.join(".roster.json"), serde_json::to_vec(&roster).unwrap()).unwrap();
 
         let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
-        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat)));
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
         let reads = Arc::new(SeatsReads::new(seats_duty, &global, &global, &proc_dir));
         let beacons = Beacons::new(store.clone(), Settings::new(&global), reads, &proc_dir);
 
@@ -2213,7 +2328,7 @@ mod down_verdict_reuse_tests {
         body.push('\n');
         fs::write(&main_path, &body).unwrap();
 
-        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat)));
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
         let reads = Arc::new(SeatsReads::new(seats_duty, &global, &global, &proc_dir));
         let beacons = Beacons::new(store.clone(), Settings::new(&global), reads, &proc_dir);
 
@@ -2314,7 +2429,7 @@ mod down_verdict_reuse_tests {
         }) else { unreachable!() };
         fleetd_seats::record::put_map(&reg, seat_name, &mut rec).unwrap();
 
-        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat)));
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
         let reads = SeatsReads::new(Arc::clone(&seats_duty), &global, &global, &proc_dir);
 
         // Prime SeatsDuty's census cache for `proc_dir` (as `stack-fab`'s `read_seat_releases` does 100ms before `comms`).
@@ -2329,6 +2444,127 @@ mod down_verdict_reuse_tests {
         assert!(
             delta < 128 * 1024,
             "down_verdicts must reuse SeatsDuty's warm census cache instead of walking 300 fake PIDs again (< 128 KiB, got {delta} B)"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn serve_claims_dedups_holders_and_skips_transcript_reads() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!(
+            "fleetd-chat-serve-claims-rchar-{}",
+            crate::cursor::now_ns()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("global");
+        let chat = global.join("chat");
+        let proc_dir = root.join("proc");
+        let seat_name = "live-claim-seat";
+        let claude_cfg = global.join("seats").join(seat_name).join("claude");
+        let proj_dir = claude_cfg.join("projects").join("-tmp");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+
+        // Seed a realistic ~90 KiB settings.json (live ~/.fleet/_global/settings.json is ~88 KiB).
+        let settings_pad = "s".repeat(90_000);
+        fs::write(
+            global.join("settings.json"),
+            serde_json::to_vec(&json!({"seats.pane_list_max_age_s": 5.0, "_pad": settings_pad})).unwrap(),
+        )
+        .unwrap();
+
+        // Seed a >512 KiB transcript file for the live running seat.
+        let transcript = proj_dir.join("sess-live-14093.jsonl");
+        {
+            let mut f = fs::File::create(&transcript).unwrap();
+            let pad = "t".repeat(1000);
+            for i in 0..600u64 {
+                writeln!(f, "{}", json!({"type": "assistant", "ts": "2026-12-23T16:00:00Z", "n": i, "text": pad})).unwrap();
+            }
+        }
+
+        // Seed one live claude process in fake /proc for `seat_name`.
+        let pid = 21_000u64;
+        let pdir = proc_dir.join(pid.to_string());
+        fs::create_dir_all(pdir.join("fd")).unwrap();
+        let mut fields = vec!["S".to_owned(), "1".to_owned(), pid.to_string(), pid.to_string()];
+        fields.resize(19, "0".to_owned());
+        fields.push((1000 + pid).to_string());
+        fs::write(pdir.join("stat"), format!("{pid} (claude) {}\n", fields.join(" "))).unwrap();
+        fs::write(pdir.join("cmdline"), "/opt/claude/bin/claude\0--resume\0sess-live-14093\0").unwrap();
+        fs::write(
+            pdir.join("environ"),
+            format!(
+                "HOME={}\0CLAUDE_CONFIG_DIR={}\0FLEET_CHAT_NAME={seat_name}\0",
+                root.display(),
+                claude_cfg.display()
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/opt/claude/bin/claude", pdir.join("exe")).unwrap();
+        std::os::unix::fs::symlink(&root, pdir.join("cwd")).unwrap();
+
+        let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats"))
+            .with_global_dir(global.clone());
+        let Value::Object(mut rec) = json!({
+            "seat": seat_name,
+            "harness": "claude",
+            "session": "sess-live-14093",
+            "transcript": transcript.to_string_lossy(),
+            "ts": "2026-12-23T16:00:00Z",
+        }) else { unreachable!() };
+        fleetd_seats::record::put_map(&reg, seat_name, &mut rec).unwrap();
+
+        // Seed 25 live claims held by `seat_name` (without session field, matching worktree claims).
+        let exp = crate::readop::now_epoch() as f64 + 3600.0;
+        let mut claims_doc = serde_json::Map::new();
+        claims_doc.insert("_fence".into(), json!(100));
+        for i in 1..=25u64 {
+            claims_doc.insert(
+                format!("worktree:fleet:lane-{i:02}"),
+                json!({"holder": seat_name, "fence": i, "exp_wall": exp}),
+            );
+        }
+        fs::write(chat.join(".claims.json"), serde_json::to_vec(&claims_doc).unwrap()).unwrap();
+
+        let store = crate::store::ChatStore::new(chat.clone(), global.clone());
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
+        let reads = SeatsReads::new(Arc::clone(&seats_duty), &global, &global, &proc_dir);
+        let _primed = seats_duty.walk_census_cached_at(&proc_dir, &seats_duty.walk_options());
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let ans = crate::chat_read::serve_claims(&store, Some(&reads), None, &[]);
+        let delta_25 = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+
+        assert_eq!(ans.rc, 0, "notes={:?}", ans.notes);
+        assert_eq!(ans.lines.len(), 25, "expected 25 live claims");
+        assert!(ans.lines.iter().all(|l| !l.contains("[STALE]") && !l.contains("[UNKNOWN]")), "live claims must read live: {:?}", &ans.lines[..2]);
+        assert!(
+            delta_25 < 1024 * 1024,
+            "serve_claims over 25 claims for one live seat read {delta_25} bytes (must be < 1 MiB; was ~70 MB before pass-scoped dedup)"
+        );
+
+        // Scaling from 25 -> 125 live claims for the same holder must NOT scale rchar with claim count (O(1) per holder).
+        for i in 26..=125u64 {
+            claims_doc.insert(
+                format!("worktree:fleet:lane-{i:03}"),
+                json!({"holder": seat_name, "fence": i, "exp_wall": exp}),
+            );
+        }
+        claims_doc.insert("_fence".into(), json!(200));
+        fs::write(chat.join(".claims.json"), serde_json::to_vec(&claims_doc).unwrap()).unwrap();
+        let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let ans_125 = crate::chat_read::serve_claims(&store, Some(&reads), None, &[]);
+        let delta_125 = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
+
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(ans_125.rc, 0);
+        assert_eq!(ans_125.lines.len(), 125);
+        assert!(
+            delta_125.saturating_sub(delta_25) < 64 * 1024,
+            "adding 100 claims for the same holder added {} bytes (delta_25={delta_25}, delta_125={delta_125}; must be < 64 KiB)",
+            delta_125.saturating_sub(delta_25)
         );
     }
 }

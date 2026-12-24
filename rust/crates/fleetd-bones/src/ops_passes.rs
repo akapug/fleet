@@ -1,31 +1,15 @@
 
 #![forbid(unsafe_code)]
 
-use crate::health_passes::{atomic_write_json, clock_day_hm};
-use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::fs::LockGuard;
+use crate::health_passes::clock_day_hm;
 use fleetd_infra::json::encode_compact_sorted;
-use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 pub fn canonical_json(v: &Value) -> Result<String, String> {
     encode_compact_sorted(v).map_err(|e| e.to_string())
-}
-
-fn fmt_commas(n: i64) -> String {
-    let s = n.unsigned_abs().to_string();
-    let mut out = String::new();
-    for (i, ch) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 { out.push(','); }
-        out.push(ch);
-    }
-    if n < 0 { out.push('-'); }
-    out.chars().rev().collect()
 }
 
 // ============================================================================
@@ -176,9 +160,7 @@ pub mod rollout {
 
 pub mod fabbind {
     use super::*;
-    pub const REFUSED: &str = "no fabd bound";
     pub const NO_CHECKOUT: &str = "is no registered project's checkout";
-    pub const BIND_REFUSAL: &str = "fab: no fabd bound: set FABD_CLIENT_ROOT, or FABD_SOCKET and FABD_TOKEN_FILE";
     pub const SEEN_FILE: &str = "fabbind-seen.json";
 
     #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -188,57 +170,20 @@ pub mod fabbind {
     #[derive(Clone, Debug, PartialEq)]
     pub struct FabItem { pub item: String, pub state: String, pub reading: String, pub bar: String }
 
+    use fleetd_infra::filecache::FileStamp;
+
     const FABBIND_FILES_CAP: usize = 16;
     const FABBIND_RACY_NS: i128 = 2_000_000_000;
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct FileStamp {
-        dev: u64,
-        ino: u64,
-        len: u64,
-        mtime: i64,
-        mtime_nsec: i64,
-        ctime: i64,
-        ctime_nsec: i64,
-    }
-
-    impl FileStamp {
-        #[cfg(unix)]
-        fn from_meta(md: &std::fs::Metadata) -> Self {
-            use std::os::unix::fs::MetadataExt as _;
-            Self {
-                dev: md.dev(),
-                ino: md.ino(),
-                len: md.len(),
-                mtime: md.mtime(),
-                mtime_nsec: md.mtime_nsec(),
-                ctime: md.ctime(),
-                ctime_nsec: md.ctime_nsec(),
-            }
-        }
-
-        #[cfg(not(unix))]
-        fn from_meta(md: &std::fs::Metadata) -> Self {
-            let (s, ns) = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
-            Self { dev: 0, ino: 0, len: md.len(), mtime: s, mtime_nsec: ns, ctime: s, ctime_nsec: ns }
-        }
-
-        fn is_settled(&self) -> bool {
-            let mtime_ns = i128::from(self.mtime) * 1_000_000_000 + i128::from(self.mtime_nsec);
-            let ctime_ns = i128::from(self.ctime) * 1_000_000_000 + i128::from(self.ctime_nsec);
-            fleetd_infra::time::unix_now_ns()
-                .is_some_and(|now| now - mtime_ns.max(ctime_ns) >= FABBIND_RACY_NS)
-        }
+    fn settled(stamp: &FileStamp) -> bool {
+        fleetd_infra::time::unix_now_ns().is_some_and(|now| now - stamp.changed_ns() >= FABBIND_RACY_NS)
     }
 
     #[derive(Clone)]
     enum CachedFabbindValue {
         ClientRoot(String),
-        RegistryProjects(Option<Vec<PathBuf>>),
+        /// Each live git project's registry key, name and checkout.
+        RegistryProjects(Option<Vec<(String, String, PathBuf)>>),
     }
 
     struct CachedFabbindEntry {
@@ -280,7 +225,7 @@ pub mod fabbind {
             return None;
         }
         let stamp = FileStamp::from_meta(&md);
-        let hit = if stamp.is_settled() {
+        let hit = if settled(&stamp) {
             fabbind_files_cache()
                 .lock()
                 .ok()
@@ -292,7 +237,7 @@ pub mod fabbind {
     }
 
     fn cached_regular_store(path: &Path, stamp: FileStamp, val: CachedFabbindValue) {
-        if !stamp.is_settled() {
+        if !settled(&stamp) {
             return;
         }
         let unchanged = std::fs::symlink_metadata(path)
@@ -301,11 +246,7 @@ pub mod fabbind {
             return;
         }
         if let Ok(mut held) = fabbind_files_cache().lock() {
-            held.retain(|e| e.path != path);
-            if held.len() >= FABBIND_FILES_CAP {
-                held.remove(0);
-            }
-            held.push(CachedFabbindEntry { path: path.to_path_buf(), stamp, val });
+            fleetd_infra::filecache::hold_newest(&mut held, FABBIND_FILES_CAP, CachedFabbindEntry { path: path.to_path_buf(), stamp, val }, |a, b| a.path == b.path);
         }
     }
 
@@ -332,7 +273,7 @@ pub mod fabbind {
         root
     }
 
-    fn read_registry_git_projects_cached(path: &Path) -> Option<Option<Vec<PathBuf>>> {
+    fn read_registry_git_projects_cached(path: &Path) -> Option<Option<Vec<(String, String, PathBuf)>>> {
         let pre = cached_regular_lookup(path);
         if let Some((_, Some(CachedFabbindValue::RegistryProjects(projs)))) = &pre {
             return Some(projs.clone());
@@ -345,7 +286,7 @@ pub mod fabbind {
         };
         let projs = registry.get("projects").and_then(Value::as_object).map(|projects| {
             let mut active = Vec::new();
-            for row in projects.values() {
+            for (key, row) in projects {
                 let Some(obj) = row.as_object() else { continue };
                 if obj.get("kind").and_then(Value::as_str) != Some("git")
                     || obj.get("retired").and_then(Value::as_bool) == Some(true)
@@ -354,7 +295,8 @@ pub mod fabbind {
                 }
                 let p = obj.get("path").and_then(Value::as_str).unwrap_or("");
                 if !p.is_empty() {
-                    active.push(PathBuf::from(p));
+                    let name = obj.get("name").and_then(Value::as_str).unwrap_or(key);
+                    active.push((key.clone(), name.to_owned(), PathBuf::from(p)));
                 }
             }
             active
@@ -366,7 +308,8 @@ pub mod fabbind {
     }
 
     /// The registered checkout the shell probe runs from: `stack.fab.probe_cwd` when set, else the checkout of the
-    /// git project `console.fabd_client_root` is bound to in `<global>/registry.json`. UNKNOWN's why when neither
+    /// git project `console.fabd_client_root` is bound to: its `fabd-client.json` names the project, and
+    /// `<global>/registry.json` that project's checkout (a client root is never a checkout itself). UNKNOWN's why when neither
     /// names one: never guess a project from a directory's basename, and never run from the home directory.
     pub fn probe_checkout(global: &Path, probe_cwd: &str) -> Result<PathBuf, String> {
         let named = probe_cwd.trim();
@@ -385,16 +328,19 @@ pub mod fabbind {
         let Some(projects) = projects else {
             return Err("the fleet registry names no project map; set stack.fab.probe_cwd".to_owned());
         };
-        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let target = canonical(&PathBuf::from(client_root));
+        let bound = read_json_file(&Path::new(&client_root).join("fabd-client.json"))
+            .and_then(|doc| doc.get("project").and_then(Value::as_str).map(|p| p.trim().to_owned()))
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| format!("{client_root}/fabd-client.json names no project; set stack.fab.probe_cwd"))?;
         let matches: Vec<PathBuf> = projects
             .into_iter()
-            .filter(|p| canonical(p) == target)
+            .filter(|(key, name, _)| *key == bound || *name == bound)
+            .map(|(_, _, path)| path)
             .collect();
         match matches.len() {
             1 if matches[0].is_dir() => Ok(matches[0].clone()),
-            1 => Err("the project fleetd's fabd client root is bound to has no checkout in the fleet registry; set stack.fab.probe_cwd".to_owned()),
-            n => Err(format!("fleetd's fabd client root matches {n} registered projects, so it names no unique checkout; set stack.fab.probe_cwd")),
+            1 => Err(format!("project {bound}, which fleetd's fabd client root is bound to, has no checkout at {}; set stack.fab.probe_cwd", matches[0].display())),
+            n => Err(format!("fleetd's fabd client root is bound to project {bound}, which matches {n} registered projects; set stack.fab.probe_cwd")),
         }
     }
 
@@ -433,20 +379,6 @@ pub mod fabbind {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("fabbind state unreadable: {e}")),
         }
-    }
-
-    pub fn record_seen(state_dir: &Path, bad_line: Option<&str>, good: bool, now: f64) -> Result<(), String> {
-        fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
-        let path = state_dir.join(SEEN_FILE);
-        let _guard = LockGuard::exclusive_until(
-            &state_dir.join(format!("{SEEN_FILE}.lock")),
-            Instant::now() + Duration::from_secs(5),
-            Duration::from_millis(10),
-        ).map_err(|e| e.to_string())?;
-        let mut doc = load_seen(&path)?.unwrap_or_default();
-        if let Some(line) = bad_line { doc.bad = Some(now); doc.line = line.chars().take(160).collect(); }
-        else if good { doc.good = Some(now); }
-        atomic_write_json(&path, &doc, 0o644)
     }
 
     pub fn seen(state_dir: &Path, now: f64, window_s: f64) -> (Option<bool>, String) {
@@ -492,9 +424,16 @@ pub mod acts {
     pub struct ActRecord {
         pub id: String, pub from: String, pub to: Vec<String>, pub room: String,
         pub dm: bool, pub head: String, pub at: f64, pub closed: BTreeMap<String, ActClose>,
+        /// The asked seats that replied under it and heard nothing from its author since.
+        #[serde(default)]
+        pub answered: BTreeSet<String>,
     }
     #[derive(Clone, Debug, Default)]
-    pub struct ActsProjection { pub acts: BTreeMap<String, ActRecord>, pub early: BTreeMap<String, Vec<ActClose>> }
+    pub struct ActsProjection {
+        pub acts: BTreeMap<String, ActRecord>, pub early: BTreeMap<String, Vec<ActClose>>,
+        /// Each asked seat's reply, by its row id: (the ask, the seat).
+        pub replies: BTreeMap<String, (String, String)>,
+    }
 
     fn apply_close(rec: &mut ActRecord, close: ActClose) {
         let by = close.by.to_lowercase();
@@ -523,6 +462,25 @@ pub mod acts {
             if let Some(rec) = self.acts.get_mut(ask) { apply_close(rec, close); }
             else { self.early.entry(ask.to_string()).or_default().push(close); }
             self.early.retain(|_, rows| !rows.iter().all(|r| r.at < cut));
+        }
+        /// Row `row` of `from`, posted under row `to` (an ask, or a seat's reply to one): an asked seat's reply answers the ask
+        /// for that seat; its author's next word under the ask, or under that reply, opens it again. Never a close.
+        pub fn apply_reply(&mut self, row: &str, to: &str, from: &str) {
+            let from = from.trim().to_lowercase();
+            let (ask, by) = match self.replies.get(to) {
+                Some((ask, by)) => (ask.clone(), Some(by.clone())),
+                None => (to.to_string(), None),
+            };
+            let Some(rec) = self.acts.get_mut(&ask) else { return };
+            if rec.to.contains(&from) {
+                rec.answered.insert(from.clone());
+                self.replies.insert(row.to_string(), (ask, from));
+            } else if rec.from.trim().eq_ignore_ascii_case(&from) {
+                match by {
+                    Some(seat) => { rec.answered.remove(&seat); }
+                    None => rec.answered.clear(),
+                }
+            }
         }
         pub fn open_for(&self, seat: &str, now: f64, horizon_s: f64) -> Vec<&ActRecord> {
             let target = seat.to_lowercase();
@@ -564,371 +522,6 @@ pub mod acts {
     }
 }
 
-
-pub mod precompute {
-    use super::*;
-    pub const ARM_TABLE: &str = "tengu_amber_moleskin";
-    pub const ARM_SCALAR: &str = "tengu_amber_rokovoko";
-    pub const ARM_DEFAULT: f64 = 0.2;
-    pub const REPLY_RESERVE: i64 = 20_000;
-    pub const COMPACT_MARGIN: i64 = 13_000;
-    pub const MIN_ARM_WINDOW: i64 = 200_000;
-
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct BoundaryRow { pub at: Option<f64>, pub auto: bool, pub precomputed: bool, pub ms: Option<f64> }
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct CompactionSummary { pub n: usize, pub precomputed: usize, pub median_s: Option<f64>, pub max_s: Option<f64> }
-
-    pub fn boundary_row(line: &str) -> Option<BoundaryRow> {
-        let d: Value = serde_json::from_str(line).ok()?;
-        let obj = d.as_object()?;
-        if obj.get("type").and_then(Value::as_str) != Some("system")
-            || obj.get("subtype").and_then(Value::as_str) != Some("compact_boundary")
-            || obj.get("isSidechain").and_then(Value::as_bool) == Some(true) { return None; }
-        let meta = obj.get("compactMetadata").and_then(Value::as_object);
-        Some(BoundaryRow {
-            at: obj.get("timestamp").and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64),
-            auto: meta.and_then(|m| m.get("trigger")).and_then(Value::as_str) == Some("auto"),
-            precomputed: meta.and_then(|m| m.get("precomputed")).and_then(Value::as_bool) == Some(true),
-            ms: meta.and_then(|m| m.get("durationMs")).and_then(Value::as_f64),
-        })
-    }
-
-    fn valid_fraction(v: Option<&Value>) -> Option<f64> { v?.as_f64().filter(|f| (0.0..1.0).contains(f)) }
-
-    pub fn arm_fraction(feats: &Map<String, Value>, window: i64) -> f64 {
-        if let Some(table) = feats.get(ARM_TABLE).and_then(Value::as_object).filter(|t| !t.is_empty()) {
-            let all_ok = table.values().all(|v| v.as_object().is_some_and(|o| valid_fraction(o.get("repl")).is_some() && valid_fraction(o.get("sdk")).is_some()));
-            if all_ok {
-                if let Some(repl) = table.get(&window.to_string()).or_else(|| table.get("default")).and_then(Value::as_object).and_then(|e| valid_fraction(e.get("repl"))) {
-                    return repl;
-                }
-            }
-        }
-        valid_fraction(feats.get(ARM_SCALAR)).unwrap_or(ARM_DEFAULT)
-    }
-
-    pub fn arm_points(env: &BTreeMap<String, String>, feats: &Map<String, Value>) -> Option<(Option<i64>, i64)> {
-        let window: i64 = env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW").map(|s| s.parse().ok()).unwrap_or(Some(0))?;
-        let pct: f64 = env.get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").map(|s| s.parse().ok()).unwrap_or(Some(0.0))?;
-        if window <= REPLY_RESERVE { return None; }
-        let w = window - REPLY_RESERVE;
-        let compact = if pct > 0.0 && pct <= 100.0 { ((w as f64 * pct / 100.0).floor() as i64).min(w - COMPACT_MARGIN) } else { w - COMPACT_MARGIN };
-        if window < MIN_ARM_WINDOW { return Some((None, compact)); }
-        Some((Some((w - (w as f64 * arm_fraction(feats, window)).round() as i64).min(compact)), compact))
-    }
-
-    pub fn no_head_start(points: Option<(Option<i64>, i64)>) -> bool {
-        matches!(points, Some((None, _))) || matches!(points, Some((Some(a), c)) if a >= c)
-    }
-
-    pub fn head_start_cause(env: &BTreeMap<String, String>, points: Option<(Option<i64>, i64)>) -> Option<String> {
-        if !no_head_start(points) { return None; }
-        let (arm, compact) = points?;
-        if arm.is_none() {
-            return Some(format!("its precompute has no head start: its window is under {} tokens, where precompute never arms", fmt_commas(MIN_ARM_WINDOW)));
-        }
-        if let Some(pct) = env.get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").filter(|s| !s.is_empty()) {
-            return Some(format!("its precompute has no head start: CLAUDE_AUTOCOMPACT_PCT_OVERRIDE={pct} puts its compaction at its arm point (about {} tokens), so every compaction pays the whole summary and a relaunch cannot change that", fmt_commas(compact)));
-        }
-        Some(format!("its precompute has no head start: its compaction point is at or under its arm point (about {} tokens), so every compaction pays the whole summary", fmt_commas(compact)))
-    }
-
-    pub fn summary(rows: &[BoundaryRow]) -> Option<CompactionSummary> {
-        if rows.is_empty() { return None; }
-        let mut stalls: Vec<f64> = rows.iter().filter_map(|r| r.ms.map(|m| m / 1000.0)).collect();
-        stalls.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let median_s = (!stalls.is_empty()).then(|| {
-            let m = stalls.len() / 2;
-            let raw = if stalls.len() % 2 == 1 { stalls[m] } else { (stalls[m - 1] + stalls[m]) / 2.0 };
-            (raw * 10.0).round() / 10.0
-        });
-        Some(CompactionSummary { n: rows.len(), precomputed: rows.iter().filter(|r| r.precomputed).count(), median_s, max_s: stalls.last().map(|&v| (v * 10.0).round() / 10.0) })
-    }
-}
-
-
-pub mod sidecar {
-    pub const READONLY_CONSOLE_OPS: [&str; 11] = [
-        "work.list", "task.list", "hook.stats", "identity.stats", "chat.index",
-        "settings.get", "settings.list", "seat.list", "events.list", "sessions.list", "agreement.list",
-    ];
-    pub fn is_readonly_console_op(name: &str) -> bool { READONLY_CONSOLE_OPS.contains(&name) }
-    pub fn is_python_front_cmdline(raw_bytes: &[u8]) -> bool {
-        let parts: Vec<String> = raw_bytes.split(|&b| b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).to_string()).collect();
-        let Some(first) = parts.first() else { return false; };
-        let exe = std::path::Path::new(first).file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-        if exe.starts_with("python") { return true; }
-        parts.iter().any(|tok| {
-            let base = std::path::Path::new(tok).file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-            matches!(base.as_str(), "fleetd" | "fleetd.py") || tok == "fleetd.main"
-        })
-    }
-}
-
-
-pub mod actuators {
-    use super::*;
-    pub const NOUN_GATE_BACKOFF_S: [f64; 3] = [900.0, 3600.0, 14_400.0];
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    pub enum ReversibilityClass { A, B, C }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    pub enum OversightLevel { Propose, ActAndNotify, ActIntoDigest, ActAndLog }
-    impl OversightLevel {
-        pub fn next(self) -> Option<Self> {
-            match self { Self::Propose => Some(Self::ActAndNotify), Self::ActAndNotify => Some(Self::ActIntoDigest), Self::ActIntoDigest => Some(Self::ActAndLog), Self::ActAndLog => None }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(rename_all = "lowercase")]
-    pub enum TriStatus { Ok, Acted, Unknown }
-
-    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-    pub struct Reading { pub ok: bool, pub value: Value, pub rev: i64, pub source: String, pub ts: f64, pub freshness_s: f64, pub why: Option<String> }
-    impl Reading {
-        pub fn ok(value: Value, rev: i64, source: &str, ts: f64, freshness_s: f64) -> Self {
-            Self { ok: true, value, rev, source: source.into(), ts, freshness_s, why: None }
-        }
-        pub fn unknown(why: &str, source: &str, ts: f64) -> Self {
-            Self { ok: false, value: Value::Null, rev: 0, source: source.into(), ts, freshness_s: 0.0, why: Some(why.into()) }
-        }
-    }
-
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct Outcome { pub status: TriStatus, pub reason: String, pub receipt_id: Option<String>, pub should_wake: bool }
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct ActResult { pub summary: String, pub undo_payload: Value }
-
-    #[derive(Clone, Debug)]
-    pub struct ActuatorCapability {
-        pub actuator_id: String, pub reversibility_class: ReversibilityClass, pub noun_kind: String,
-        pub sensor_freshness_s: f64, pub evidence_coverage: Vec<String>, pub rate_limit_max: usize,
-        pub rate_limit_window_s: f64, pub hysteresis_band: Option<(f64, f64)>,
-        pub cost_1x_desc: String, pub cost_10x_desc: String, pub setting_key: String, pub undo_proof: String,
-    }
-
-    impl ActuatorCapability {
-        pub fn validate(&self) -> Result<(), String> {
-            if self.actuator_id.is_empty() || self.noun_kind.is_empty() || self.setting_key.is_empty() { return Err("capability identity, noun and setting are required".into()); }
-            if !self.sensor_freshness_s.is_finite() || self.sensor_freshness_s <= 0.0 || self.rate_limit_max < 1 || !self.rate_limit_window_s.is_finite() || self.rate_limit_window_s <= 0.0 {
-                return Err("positive finite freshness and rate limits required".into());
-            }
-            if self.evidence_coverage.is_empty() { return Err("explicit evidence coverage and preconditions required".into()); }
-            if self.reversibility_class == ReversibilityClass::A && self.undo_proof.is_empty() { return Err("Class A requires a named executed undo restoration test".into()); }
-            if let Some((lo, hi)) = self.hysteresis_band { if !lo.is_finite() || !hi.is_finite() || lo >= hi { return Err("hysteresis must have finite low < high".into()); } }
-            if self.cost_1x_desc.is_empty() || self.cost_10x_desc.is_empty() { return Err("cost measurement descriptions required".into()); }
-            Ok(())
-        }
-        fn contract(&self) -> Value {
-            let cls = match self.reversibility_class { ReversibilityClass::A => "A", ReversibilityClass::B => "B", ReversibilityClass::C => "C" };
-            serde_json::json!({"noun": self.noun_kind, "cls": cls, "coverage": self.evidence_coverage, "freshness": self.sensor_freshness_s, "setting": self.setting_key, "rate": [self.rate_limit_max, self.rate_limit_window_s], "band": self.hysteresis_band, "undo_proof": self.undo_proof})
-        }
-    }
-
-    pub fn idempotency_key(payload: &Value) -> Result<String, String> { Ok(sha256_hex(canonical_json(payload)?.as_bytes())) }
-
-    #[derive(Clone, Debug)]
-    pub struct Receipt {
-        pub receipt_id: String, pub actuator_id: String, pub noun_kind: String, pub noun_id: String,
-        pub pre_rev: i64, pub post_act_rev: i64, pub undo_payload: Value, pub agent_id: String,
-        pub overseer: Option<String>, pub level: OversightLevel, pub at: f64, pub read_ts: Option<f64>,
-        pub overridden: bool, pub override_actor: Option<String>, pub retracted: bool,
-    }
-    #[derive(Clone, Debug)]
-    pub struct Sample { pub actuator_id: String, pub receipt_id: Option<String>, pub verdict: String, pub measured: bool, pub closes_at: f64, pub cost_regression: bool }
-    #[derive(Clone, Debug, Default, PartialEq)]
-    pub struct Denominator {
-        pub acted_ok: usize, pub acted_harmful: usize, pub overridden: usize, pub retracted: usize,
-        pub quiet_ok: usize, pub quiet_harmful_miss: usize, pub unread_unknown: usize,
-        pub right_censored_unknown: usize, pub unmeasured_unknown: usize, pub cost_regressions: usize,
-        pub total: usize, pub unknown: usize,
-    }
-    #[derive(Clone, Debug)]
-    struct ConfigRow { cap: ActuatorCapability, contract: String, level: OversightLevel, enabled: bool, breaker: bool, graduated_n: usize }
-    #[derive(Clone, Debug, Default)]
-    struct NounRev { rev: i64, owner: Option<String> }
-
-    pub struct ActuatorEngine {
-        configs: BTreeMap<String, ConfigRow>, nouns: BTreeMap<(String, String), NounRev>,
-        receipts: BTreeMap<String, Receipt>, samples: BTreeMap<String, Sample>,
-        latches: BTreeMap<(String, String), bool>, sensor_health: BTreeMap<(String, String), (f64, bool)>,
-        unknown_after_s: f64, global_enabled: bool,
-    }
-
-    fn out(status: TriStatus, reason: impl Into<String>, receipt_id: Option<String>, should_wake: bool) -> Outcome {
-        Outcome { status, reason: reason.into(), receipt_id, should_wake }
-    }
-
-    impl ActuatorEngine {
-        pub fn new(unknown_after_s: f64) -> Self {
-            Self { configs: BTreeMap::new(), nouns: BTreeMap::new(), receipts: BTreeMap::new(), samples: BTreeMap::new(), latches: BTreeMap::new(), sensor_health: BTreeMap::new(), unknown_after_s, global_enabled: true }
-        }
-        pub fn register(&mut self, cap: ActuatorCapability, level: Option<OversightLevel>, automatic: Option<bool>) -> Result<(), String> {
-            cap.validate()?;
-            let mut lvl = level.unwrap_or(if cap.reversibility_class == ReversibilityClass::A { OversightLevel::ActIntoDigest } else { OversightLevel::Propose });
-            if cap.reversibility_class == ReversibilityClass::C && (automatic == Some(true) || lvl != OversightLevel::Propose) { return Err("Class C is code-locked non-automatic".into()); }
-            if automatic == Some(false) { lvl = OversightLevel::Propose; }
-            if automatic == Some(true) && lvl == OversightLevel::Propose { lvl = OversightLevel::ActAndNotify; }
-            let contract = canonical_json(&cap.contract())?;
-            if let Some(prev) = self.configs.get(&cap.actuator_id) {
-                return Err(if prev.contract != contract { "capability_changed: explicit migration required" } else { "remedy already registered" }.into());
-            }
-            self.configs.insert(cap.actuator_id.clone(), ConfigRow { cap, contract, level: lvl, enabled: true, breaker: false, graduated_n: 0 });
-            Ok(())
-        }
-        pub fn revision(&self, noun_kind: &str, noun_id: &str) -> i64 {
-            self.nouns.get(&(noun_kind.to_string(), noun_id.to_string())).map_or(0, |n| n.rev)
-        }
-        fn record_unknown(&mut self, aid: &str, noun_id: &str, reason: &str, now: f64) -> Outcome {
-            let entry = self.sensor_health.entry((aid.to_string(), noun_id.to_string())).or_insert((now, false));
-            let wake = now - entry.0 >= self.unknown_after_s && !entry.1;
-            if wake { entry.1 = true; }
-            out(TriStatus::Unknown, reason, None, wake)
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        pub fn compare_and_act<Pre, Act>(
-            &mut self, actuator_id: &str, noun_id: &str, reading: &Reading, decision_rev: i64,
-            payload: Value, agent_id: &str, overseer: Option<&str>, now: f64, automatic: bool,
-            precondition: Pre, act_fn: Act,
-        ) -> Result<Outcome, String>
-        where Pre: FnOnce(&Reading, &Value) -> Option<bool>, Act: FnOnce(&Reading, &Value) -> Result<ActResult, String> {
-            let cfg = self.configs.get(actuator_id).ok_or_else(|| format!("unknown actuator {actuator_id}"))?.clone();
-            if cfg.cap.reversibility_class == ReversibilityClass::C {
-                if automatic { return Err("Class C is code-locked non-automatic".into()); }
-                return Ok(out(TriStatus::Ok, "owner-gated proposal; no act", None, false));
-            }
-            if !self.global_enabled || !cfg.enabled { return Ok(out(TriStatus::Ok, "disabled", None, false)); }
-            if cfg.breaker { return Ok(out(TriStatus::Unknown, "circuit_breaker", None, false)); }
-            if !reading.ok { return Ok(self.record_unknown(actuator_id, noun_id, reading.why.as_deref().unwrap_or("typed reading required"), now)); }
-            let age = now - reading.ts;
-            if !age.is_finite() || !reading.freshness_s.is_finite() || age < 0.0 || age > cfg.cap.sensor_freshness_s.min(reading.freshness_s) {
-                return Ok(self.record_unknown(actuator_id, noun_id, "stale or invalid timestamp", now));
-            }
-            let Some(val_obj) = reading.value.as_object() else { return Ok(self.record_unknown(actuator_id, noun_id, "incomplete evidence coverage", now)); };
-            if cfg.cap.evidence_coverage.iter().any(|k| val_obj.get(k).is_none_or(Value::is_null)) {
-                return Ok(self.record_unknown(actuator_id, noun_id, "incomplete evidence coverage", now));
-            }
-            if reading.rev != decision_rev { return Ok(out(TriStatus::Unknown, "reading_revision_mismatch", None, false)); }
-            let envelope = serde_json::json!({"actuator_id": actuator_id, "contract": cfg.cap.contract(), "noun_kind": cfg.cap.noun_kind, "noun_id": noun_id, "decision_rev": decision_rev, "reading": reading, "payload": payload, "agent_id": agent_id});
-            let key = idempotency_key(&envelope)?;
-            if self.receipts.contains_key(&key) { return Ok(out(TriStatus::Ok, "already_recorded", Some(key), false)); }
-            let noun_key = (cfg.cap.noun_kind.clone(), noun_id.to_string());
-            let noun = self.nouns.entry(noun_key.clone()).or_default().clone();
-            if noun.rev != decision_rev { return Ok(out(TriStatus::Unknown, "decision_revision_conflict", None, false)); }
-            if noun.owner.as_deref().is_some_and(|o| o != actuator_id) { return Ok(out(TriStatus::Unknown, "noun_owned_by_other_actuator", None, false)); }
-            let pair_key = (actuator_id.to_string(), noun_id.to_string());
-            match precondition(reading, &payload) {
-                None => return Ok(self.record_unknown(actuator_id, noun_id, "precondition UNKNOWN", now)),
-                Some(false) => { self.sensor_health.remove(&pair_key); self.latches.insert(pair_key, true); return Ok(out(TriStatus::Ok, "known_negative", None, false)); }
-                Some(true) => {}
-            }
-            self.sensor_health.remove(&pair_key);
-            if let Some((lo, hi)) = cfg.cap.hysteresis_band {
-                let Some(sig) = val_obj.get("signal").and_then(Value::as_f64).filter(|s| s.is_finite()) else {
-                    return Ok(self.record_unknown(actuator_id, noun_id, "missing hysteresis signal", now));
-                };
-                if sig <= lo { self.latches.insert(pair_key.clone(), true); }
-                if sig < hi || !self.latches.get(&pair_key).copied().unwrap_or(true) { return Ok(out(TriStatus::Ok, "hysteresis", None, false)); }
-            }
-            let valid_ov = overseer.map(str::trim).filter(|o| !o.is_empty() && !o.eq_ignore_ascii_case(agent_id));
-            if valid_ov.is_none() || (cfg.level == OversightLevel::Propose && automatic) {
-                let why = if valid_ov.is_none() { "proposed; no act: overseer: independent seat unavailable" } else { "proposed; no act" };
-                return Ok(out(TriStatus::Ok, why, Some(key), false));
-            }
-            let recent_n = self.receipts.values().filter(|r| r.actuator_id == actuator_id && r.at > now - cfg.cap.rate_limit_window_s).count();
-            if recent_n >= cfg.cap.rate_limit_max { return Ok(out(TriStatus::Ok, "rate_limited", None, false)); }
-            let res = act_fn(reading, &payload)?;
-            let post = decision_rev.checked_add(1).ok_or_else(|| "revision overflow".to_string())?;
-            self.nouns.insert(noun_key, NounRev { rev: post, owner: Some(actuator_id.to_string()) });
-            let wake = cfg.cap.reversibility_class == ReversibilityClass::B && cfg.level == OversightLevel::ActAndNotify;
-            self.receipts.insert(key.clone(), Receipt {
-                receipt_id: key.clone(), actuator_id: actuator_id.to_string(), noun_kind: cfg.cap.noun_kind, noun_id: noun_id.to_string(),
-                pre_rev: decision_rev, post_act_rev: post, undo_payload: res.undo_payload, agent_id: agent_id.to_string(),
-                overseer: valid_ov.map(ToString::to_string), level: cfg.level, at: now, read_ts: None, overridden: false, override_actor: None, retracted: false,
-            });
-            self.latches.insert(pair_key, false);
-            Ok(out(TriStatus::Acted, res.summary, Some(key), wake))
-        }
-
-        pub fn undo<F>(&mut self, receipt_id: &str, actor: &str, reason: &str, now: f64, undo_fn: F) -> Result<Outcome, String>
-        where F: FnOnce(&Value) -> Result<bool, String> {
-            if actor.is_empty() || reason.is_empty() { return Err("undo requires actor and reason".into()); }
-            let Some(rec) = self.receipts.get(receipt_id).cloned() else { return Ok(out(TriStatus::Unknown, "receipt_missing", None, false)); };
-            if rec.overridden {
-                if rec.overseer.as_deref().is_some_and(|ov| ov.eq_ignore_ascii_case(actor))
-                    && !rec.override_actor.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(actor)) {
-                    if let Some(slot) = self.receipts.get_mut(receipt_id) { slot.override_actor = Some(actor.to_string()); }
-                    let (_, wake) = self.evaluate(&rec.actuator_id, 20, now)?;
-                    return Ok(out(TriStatus::Ok, "overseer judgement recorded on retracted act", Some(receipt_id.to_string()), wake));
-                }
-                return Ok(out(TriStatus::Ok, "already_undone", Some(receipt_id.to_string()), false));
-            }
-            if self.revision(&rec.noun_kind, &rec.noun_id) != rec.post_act_rev { return Err("newer_work_present".into()); }
-            if !undo_fn(&rec.undo_payload)? { return Err("undo did not establish restoration".into()); }
-            if let Some(noun) = self.nouns.get_mut(&(rec.noun_kind.clone(), rec.noun_id.clone())) { noun.rev = noun.rev.saturating_add(1); }
-            if let Some(slot) = self.receipts.get_mut(receipt_id) {
-                slot.overridden = true; slot.override_actor = Some(actor.to_string()); slot.retracted = actor.eq_ignore_ascii_case(&rec.agent_id);
-            }
-            let (_, wake) = self.evaluate(&rec.actuator_id, 20, now)?;
-            Ok(out(TriStatus::Acted, "restored", Some(receipt_id.to_string()), wake))
-        }
-
-        pub fn denominator(&self, actuator_id: &str, now: f64) -> Denominator {
-            let mut d = Denominator::default();
-            for r in self.receipts.values().filter(|r| r.actuator_id == actuator_id) {
-                d.total += 1;
-                if r.overridden && r.overseer.is_some() && r.override_actor == r.overseer { d.overridden += 1; }
-                if r.overridden && r.retracted && r.override_actor != r.overseer { d.retracted += 1; }
-                let sample = self.samples.values().find(|s| s.receipt_id.as_deref() == Some(r.receipt_id.as_str()));
-                if sample.is_some_and(|s| s.cost_regression) { d.cost_regressions += 1; }
-                if r.read_ts.is_none() { d.unread_unknown += 1; }
-                else if let Some(s) = sample {
-                    if s.closes_at > now { d.right_censored_unknown += 1; }
-                    else if !s.measured || s.verdict == "unknown" { d.unmeasured_unknown += 1; }
-                    else if s.verdict == "acted_ok" { d.acted_ok += 1; }
-                    else if s.verdict == "acted_harmful" { d.acted_harmful += 1; }
-                } else { d.unmeasured_unknown += 1; }
-            }
-            for s in self.samples.values().filter(|s| s.actuator_id == actuator_id && s.receipt_id.is_none()) {
-                d.total += 1;
-                if s.cost_regression { d.cost_regressions += 1; }
-                if s.closes_at > now { d.right_censored_unknown += 1; }
-                else if !s.measured || s.verdict == "unknown" { d.unmeasured_unknown += 1; }
-                else if s.verdict == "quiet_ok" { d.quiet_ok += 1; }
-                else if s.verdict == "quiet_harmful_miss" { d.quiet_harmful_miss += 1; }
-            }
-            d.unknown = d.unread_unknown + d.right_censored_unknown + d.unmeasured_unknown;
-            d
-        }
-
-        pub fn evaluate(&mut self, actuator_id: &str, min_samples: usize, now: f64) -> Result<(OversightLevel, bool), String> {
-            if min_samples < 20 { return Err("graduation requires at least 20 samples per rung".into()); }
-            let counts = self.denominator(actuator_id, now);
-            let acted_n = self.receipts.values().filter(|r| r.actuator_id == actuator_id).count();
-            let quiet_n = counts.total.saturating_sub(acted_n);
-            let bad = counts.cost_regressions > 0
-                || (counts.acted_harmful as f64 / acted_n.max(1) as f64) > 0.05
-                || ((counts.overridden + counts.retracted) as f64 / acted_n.max(1) as f64) > 0.05
-                || (counts.quiet_harmful_miss as f64 / quiet_n.max(1) as f64) > 0.05
-                || (counts.total >= min_samples && (counts.unknown as f64 / counts.total as f64) > 0.1);
-            let cfg = self.configs.get_mut(actuator_id).ok_or_else(|| format!("unknown actuator {actuator_id}"))?;
-            let (mut wake, known) = (false, counts.total.saturating_sub(counts.unknown));
-            if bad && cfg.level != OversightLevel::Propose { cfg.level = OversightLevel::Propose; cfg.graduated_n = known; wake = true; }
-            if !bad && cfg.cap.reversibility_class != ReversibilityClass::C && !cfg.breaker
-                && known >= cfg.graduated_n.saturating_add(min_samples) && counts.acted_ok >= min_samples / 2
-                && counts.quiet_ok >= min_samples / 2 && (counts.unknown as f64 / counts.total.max(1) as f64) <= 0.1 {
-                if let Some(next) = cfg.level.next() { cfg.level = next; cfg.graduated_n = known; }
-            }
-            Ok((cfg.level, wake))
-        }
-    }
-}
-
 #[cfg(test)]
 mod prod_panic_audit_tests {
     use super::rollout::{RolloutConfig, RolloutState};
@@ -952,12 +545,10 @@ mod prod_panic_audit_tests {
         let path = dir.join(fabbind::SEEN_FILE);
         std::fs::write(&path, "{corrupt-fabbind").unwrap();
 
-        let rec = fabbind::record_seen(&dir, None, true, 1000.0);
         let (ok, msg) = fabbind::seen(&dir, 1010.0, 60.0);
         let after = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert!(rec.is_err(), "fabbind::record_seen must refuse to overwrite corrupt state");
         assert_eq!(after, "{corrupt-fabbind", "corrupt fabbind-seen.json must remain intact");
         assert_eq!(ok, None);
         assert!(msg.contains("unreadable"), "fabbind::seen must report unreadable state, got: {msg}");
@@ -995,9 +586,13 @@ mod hardening_w2_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let project = dir.join("proj-a");
         std::fs::create_dir_all(&project).unwrap();
+        // The client root is a folder of its own, never the project's checkout: only the project it names leads there.
+        let client = dir.join("client");
+        std::fs::create_dir_all(&client).unwrap();
+        std::fs::write(client.join("fabd-client.json"), json!({"project": "proj-a"}).to_string()).unwrap();
 
         let mut settings = serde_json::Map::new();
-        settings.insert("console.fabd_client_root".into(), json!(project.display().to_string()));
+        settings.insert("console.fabd_client_root".into(), json!(client.display().to_string()));
         settings.insert("pad".into(), json!("p".repeat(64 * 1024)));
         std::fs::write(dir.join("settings.json"), serde_json::Value::Object(settings).to_string()).unwrap();
 

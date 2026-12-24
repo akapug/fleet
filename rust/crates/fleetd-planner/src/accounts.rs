@@ -366,6 +366,7 @@ fn format_retire_suffix(pattern: &str) -> String {
         .replace("%d", &format!("{d:02}"))
 }
 
+// writes: the folder of the retired account; asked fleet accounts store --retire --apply
 fn serve_store_retire(accounts_dir: &Path, suffix_pattern: &str, args: &[String]) -> CliAnswer {
     let apply = args.iter().any(|a| a == "--apply");
     let target = args

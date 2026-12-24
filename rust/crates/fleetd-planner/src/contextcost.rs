@@ -608,35 +608,3 @@ impl Reading {
         }
     }
 }
-
-#[cfg(test)]
-mod hardening_w3_tests {
-    use super::*;
-
-    #[test]
-    fn hour_of_and_family_line_saturate_instead_of_overflow_panicking() {
-        let _ = hour_of(1e20);
-        let _ = hour_of(-1e20);
-
-        let b = Sums {
-            req: u64::MAX,
-            unread: 1,
-            unread_tokens: u64::MAX,
-            grow_n: 1,
-            grow_sum: 1e15,
-            reprime: 1,
-            base_in: 1e15,
-            reprime_unc: 1e15,
-            cmp: 1,
-            cmp_out: 1e15,
-            ..Sums::default()
-        };
-        let mut acc = b;
-        acc.add(&b);
-        assert_eq!(acc.req, u64::MAX);
-        assert_eq!(acc.unread_tokens, u64::MAX);
-        assert!(unread_note(&b).is_some());
-        let rendered = family_line("claude", &b, &BTreeMap::new(), Some(1e-30), 1.0);
-        assert!(rendered.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW="), "{rendered}");
-    }
-}

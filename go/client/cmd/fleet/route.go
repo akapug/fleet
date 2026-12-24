@@ -138,7 +138,6 @@ var frontEntrances = map[string]bool{"fleet door": true}
 // verb here is refused when the door mints the release (`fleetc routes check`).
 var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fab init-local":         initLocalHandler,
-	"fab ci trunk":           serveCiTrunk,
 	"fab gate":               serveGateService,
 	"fab land":               serveFabLand,
 	"fab train":              serveTrain,
@@ -323,7 +322,6 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet stale doctor":          serveCLI("stale", "doctor"),
 	"fleet superfan":              serveCLI("superfan"),
 	"fleet upstream-watch":        serveCLI("upstream-watch"),
-	"fleet throughput":            serveCLI("throughput"),
 	"fleet jobs":                  serveCLI("jobs"),
 	"fleet notary":                serveCLI("notary"),
 	"fleet who":                   serveCLI("who"),
@@ -399,6 +397,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fab slice-limits":            serveCLI("slice-limits"),
 	"fab score":                   serveCLI("score"),
 	"fleet projects":              serveCLI("projects"),
+	"fleet team":                  serveCLI("team"),
 	"fleet team set":              serveCLI("team", "set"),
 	"fleet projects list":         serveCLI("projects", "list"),
 	"fleet pieces":                serveCLI("pieces"),
@@ -491,7 +490,7 @@ var fabVerbs = map[string]bool{"fab test": true, "fab build": true, "fab run": t
 	"fab ci": true, "fab ci show": true, "fab cell status": true, "fab derive": true,
 	"fab cell": true, "fab modules": true, "fab testset": true, "fab compose": true,
 	"fab trunk": true, "fleet pr": true,
-	"fab config": true, "fab catalog": true, "fab mirror": true, "fab src": true, "fab whoami": true, "fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true, "fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab storage-matrix": true, "fab book": true, "fab gc": true, "fab disk": true, "fab wake": true, "fab want": true,
+	"fab config": true, "fab catalog": true, "fab mirror": true, "fab src": true, "fab whoami": true, "fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true, "fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab node remove": true, "fab storage-matrix": true, "fab book": true, "fab gc": true, "fab disk": true, "fab wake": true, "fab want": true,
 	"fab sleep": true, "fab down": true, "fab up": true,
 	"fab scratch small": true, "fab scratch big": true, "fab scratch durable": true, "fab scratch restore": true, "fab scratch evicted": true,
 	"fab release": true, "fab release nightly run": true, "fab work peek": true,
@@ -1250,6 +1249,12 @@ func serve(release string, table *routeTable, product, verb string, domain route
 			os.Setenv("FLEETD_SOCK", front)
 		}
 	}
+	if product == "fab" && verb == "fab settings" && !fabBound() {
+		// A key only fabd reads is written and read there by the caller's own right (cmd/fabc/settings_fabd.go).
+		if root := settingsRoot(release); root != "" {
+			os.Setenv("FABD_CLIENT_ROOT", root)
+		}
+	}
 	handler, ok := routeHandlers[verb]
 	if (product == "fab" || verb == "fleet pr") && !ok {
 		if bindHop(release, verb, args) {
@@ -1318,18 +1323,23 @@ func serve(release string, table *routeTable, product, verb string, domain route
 			}
 		} else {
 			outcome.miss = fmt.Errorf("%v; this verb writes, so it was NOT retried and its outcome is unknown: "+
-				"check the seat's state before running it again", outcome.miss)
+				"the act may have gone through, so read it back instead of running it again: %s", outcome.miss, outcomeTells(domain))
 		}
+	}
+	if errors.Is(outcome.miss, os.ErrDeadlineExceeded) && !idempotent(verb, domain) {
+		outcome.miss = fmt.Errorf("%v; the client's read deadline passed while the request was in flight, "+
+			"so this verb's outcome is unknown: the act may have gone through, so read it back instead of "+
+			"running it again: %s", outcome.miss, outcomeTells(domain))
 	}
 	if call.beforeReady != nil {
 		outcome.miss = fmt.Errorf("%v; retried once after the front read ready, and it failed again: %w", call.beforeReady, outcome.miss)
 	}
 	why := "route_no_answer"
 	var preDial unretried
-	var auth authRefusal
+	var refused frontRefusal
 	if errors.As(outcome.miss, &preDial) {
 		why = "client_refused"
-	} else if errors.As(outcome.miss, &auth) {
+	} else if errors.As(outcome.miss, &refused) {
 		why = ""
 	}
 	if why != "" {
@@ -1337,6 +1347,15 @@ func serve(release string, table *routeTable, product, verb string, domain route
 	}
 	fmt.Fprintf(os.Stderr, "fleet front: %s: %v\n", verb, outcome.miss)
 	os.Exit(2)
+}
+
+func outcomeTells(domain routeDomain) string {
+	for _, read := range domain.Reads {
+		if !slices.Contains(domain.WrittenBy, read) {
+			return "run `" + read + "` to read the state back"
+		}
+	}
+	return "read the state itself: the table names no read of this verb's domain"
 }
 
 func idempotent(verb string, domain routeDomain) bool {
@@ -1363,9 +1382,9 @@ func fabBound() bool {
 
 var bindHops = map[string]bool{"fab trunk": true, "fleet pr": true,
 	"fab sleep": true, "fab down": true, "fab up": true, "fab whoami": true,
-	"fab gc": true, "fab disk": true, "fab book": true, "fab wake": true, "fab want": true,
+	"fab gc": true, "fab disk": true, "fab book": true, "fab wake": true, "fab want": true, "fab config": true,
 	"fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true,
-	"fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true}
+	"fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab node remove": true}
 
 func bindHop(release, verb string, args []string) bool {
 	declaring := verb == "fab trunk" && len(args) > 1 && args[1] == "declare"
@@ -1618,13 +1637,7 @@ func chatOpAnswer(call routeCall, op string, fields map[string]any) routeOutcome
 		return routeOutcome{miss: err}
 	}
 	if !resp.OK {
-		// The front answered with a refusal. Keep the CLI failure,
-		// but don't send it down the route_no_answer path.
-		if op == "chat.log_flush" && resp.Error == "invalid_request" {
-			fmt.Fprintf(os.Stderr, "fleet front: %s: %s\n", call.verb, resp.Text())
-			return routeOutcome{served: true, exit: 2}
-		}
-		return routeOutcome{miss: errors.New(firstErr(nil, resp.Text()))}
+		return routeOutcome{miss: frontRefusalErr(resp)}
 	}
 	data, err := chatAnswerOf(resp)
 	if err != nil {

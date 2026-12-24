@@ -16,13 +16,16 @@
 //! `opencode.json` lists it (crate::vendor_trust `ensure_opencode_config`): an `AGENTS.md` there would stand in for
 //! the owner's own rules, which OpenCode reads only when that file is absent.
 //!
+//! Beside the seats' files, a release's pass keeps the fleet's tool guide between its own two marks in [`TOOL_GUIDE_FILE`]
+//! ([`keep_tool_guide`]); a file without the marks is never written.
+//!
 //! A CLI with no word, a family the record does not bind and a Devin seat with no config home get nothing written, and no
 //! guide ever goes in the owner's own rules file, whichever seat's home it is in.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use fleetd_infra::fs::configwrite;
+use fleetd_infra::fs::configwrite::{self, Unsaved};
 use serde_json::{Map, Value};
 
 pub const GUIDE_BEGIN: &str =
@@ -39,6 +42,14 @@ pub const RULES_SKIP_KEY: &str = "seat.rules_imports_skip_families";
 pub const VENDOR_GUIDE_KEY: &str = "seats.vendor_cli_guide_file";
 /// The file of fleet's own a Claude home's guide goes in.
 pub const CLAUDE_GUIDE: &str = "rules/fleet-seat-guide.md";
+/// The constitution a start points at, and the most characters of its page one a start prints whole.
+pub const CONSTITUTION_PATH_KEY: &str = "chat.join_constitution_path";
+pub const CONSTITUTION_CHARS_KEY: &str = "chat.join_constitution_chars";
+/// The guide slot that holds page one, for a program that reads no context from its session start.
+pub const PAGE_ONE_SLOT: &str = "constitution_page_one";
+/// The programs whose shipped guides name [`PAGE_ONE_SLOT`]: their guide file outlives a compaction, so no start gives them
+/// the page a second time.
+pub const PAGE_ONE_IN_GUIDE: [&str; 2] = ["grok", "opencode"];
 /// The guide of a family with no file of its own.
 const DEFAULT_GUIDE: &str = "default";
 /// Maximum byte size of a culture manifest or seat config file read by guide checks.
@@ -231,13 +242,76 @@ fn seat_guide(guides: Option<&Path>, family: &str) -> Result<Option<(String, Str
     Ok(None)
 }
 
-fn render_file(path: &Path, guide: Option<Option<&str>>, seed: Option<&Seed>, front: &str, backups: Option<&Path>) -> Result<Option<PathBuf>, String> {
-    let got = if backups.is_none() {
-        configwrite::read_cached(path)
-    } else {
-        configwrite::read(path)
+pub const TOOL_GUIDE_FILE: &str = ".codex/AGENTS.md";
+/// The setting that holds that guide's words.
+pub const TOOL_GUIDE_KEY: &str = "culture.tool_guide";
+/// The setting that holds what stands around them in this one file (its heading and report line), `{guide}` for the words.
+pub const TOOL_GUIDE_FRAME_KEY: &str = "culture.tool_guide_frame";
+
+/// One mark line, `<!-- <tool> tool guide: begin ...` or `<!-- <tool> tool guide: end -->`: the tool it names and whether it ends.
+fn tool_mark(line: &str) -> Option<(&str, bool)> {
+    let (tool, rest) = line.strip_prefix("<!-- ")?.split_once(" tool guide: ")?;
+    if tool.is_empty() || !tool.chars().all(word_char) { return None; }
+    if rest.trim_end() == "end -->" { return Some((tool, true)); }
+    rest.starts_with("begin").then_some((tool, false))
+}
+
+/// What [`keep_tool_guide`] found: no file or no marks; marks and an unset frame; the block as it should be; a block that
+/// was written (or, `backups` None, would be). Only the last one writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolBlock { Unmarked, Unframed, Current, Changed }
+
+/// Put `guide`, inside `frame`, between the two marks of the file at `path`. Every byte outside the marks stays. Marks that
+/// are not one begin line then one end line, an empty guide, a file that does not read and mixed newlines are refused.
+// writes: ~/.codex/AGENTS.md, only between the tool guide's two marks, in a file that has them; named culture.tool_guide_frame
+pub(crate) fn keep_tool_guide(path: &Path, guide: &str, frame: &str, backups: Option<&Path>) -> Result<ToolBlock, String> {
+    let refuse = |why: String| format!("tool guide: {why}");
+    if matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) { return Ok(ToolBlock::Unmarked); }
+    let got = configwrite::read(path).map_err(|e| refuse(e.to_string()))?;
+    let text = got.content.replace("\r\n", "\n");
+    let (mut begins, mut ends, mut at) = (Vec::new(), Vec::new(), 0);
+    for line in text.split_inclusive('\n') {
+        match tool_mark(line) {
+            Some((tool, false)) => begins.push((tool, at + line.len())),
+            Some((tool, true)) => ends.push((tool, at)),
+            None => {}
+        }
+        at += line.len();
     }
-    .map_err(|e| format!("seat guide: {e}"))?;
+    let (from, to) = match (begins.as_slice(), ends.as_slice()) {
+        ([], []) => return Ok(ToolBlock::Unmarked),
+        (&[(begun, from)], &[(ended, to)]) if begun == ended && from <= to => (from, to),
+        _ => return Err(refuse(format!("{} begin and {} end marks do not pair up; the file is left alone", begins.len(), ends.len()))),
+    };
+    if frame.is_empty() { return Ok(ToolBlock::Unframed); }
+    let guide = guide.trim_matches('\n');
+    if guide.is_empty() { return Err(refuse(format!("{TOOL_GUIDE_KEY} holds no text; the file is left alone"))); }
+    if frame.matches("{guide}").count() != 1 { return Err(refuse(format!("{TOOL_GUIDE_FRAME_KEY} does not name {{guide}} once; the file is left alone"))); }
+    let body = frame.trim_matches('\n').replace("{guide}", guide);
+    let content = format!("{}{body}\n{}", &text[..from], &text[to..]);
+    if content == text { return Ok(ToolBlock::Current); }
+    if got.newline == configwrite::Newline::Mixed { return Err(refuse("mixed newline styles; the file is left alone".into())); }
+    if let Some(backups) = backups {
+        configwrite::write(path, &content, &got.revision, "markdown", backups).map_err(|e| refuse(e.to_string()))?;
+    }
+    Ok(ToolBlock::Changed)
+}
+
+// writes: <the agent's home>/rules, ~/.gemini/config/rules, ~/.grok/rules: at a start, and again while the agent runs when it is no longer fleet's; shipped seats.dot_remedies
+fn render_file(path: &Path, guide: Option<Option<&str>>, seed: Option<&Seed>, front: &str, backups: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let Some(backups) = backups else {
+        let got = configwrite::read_cached(path).map_err(|e| format!("seat guide: {e}"))?;
+        return Ok(rendered(&got, guide, seed, front)?.map(|_| path.to_path_buf()));
+    };
+    match configwrite::update(path, "markdown", backups, |got| rendered(got, guide, seed, front)) {
+        Ok(wrote) => Ok(wrote.map(|w| w.path)),
+        Err(Unsaved::Change(why)) => Err(why),
+        Err(Unsaved::Read(e) | Unsaved::Write(e)) => Err(format!("seat guide: {e}")),
+    }
+}
+
+/// The text [`render_file`] puts in a file that holds `got`, None when it already holds it.
+fn rendered(got: &configwrite::Read, guide: Option<Option<&str>>, seed: Option<&Seed>, front: &str) -> Result<Option<String>, String> {
     let normalized = got.content.replace("\r\n", "\n").replace('\r', "\n");
     let blocks = |text: &str, guide| with_guide(text, guide).map_err(|why| format!("seat guide: {why}"));
     let mut content = if guide == Some(None) { blocks(&normalized, None)? } else { normalized.clone() };
@@ -248,8 +322,27 @@ fn render_file(path: &Path, guide: Option<Option<&str>>, seed: Option<&Seed>, fr
     if got.newline == configwrite::Newline::Mixed {
         return Err("seat guide: mixed newline styles; the file is left alone".into());
     }
-    let Some(backups) = backups else { return Ok(Some(path.to_path_buf())) };
-    configwrite::write(path, &content, &got.revision, "markdown", backups).map(|w| Some(w.path)).map_err(|e| format!("seat guide: {e}"))
+    Ok(Some(content))
+}
+
+/// Page one of the constitution at `path`: its text up to the second `# ` heading, whole, or None when there is no file or
+/// the page is over `max` characters. It is never cut: a start that cannot print it whole points at the file.
+pub fn constitution_page_one(path: &Path, max: usize) -> Option<String> {
+    if max == 0 { return None; }
+    let raw = fleetd_infra::filecache::read_bounded(path, GUIDE_FILE_MAX_BYTES).ok()?;
+    let text = std::str::from_utf8(&raw).ok()?.trim();
+    let page = text.find("\n# ").map_or(text, |second| text[..second].trim_end());
+    (!page.is_empty() && page.chars().count() <= max).then(|| page.to_owned())
+}
+
+/// The page [`PAGE_ONE_SLOT`] holds under these settings, empty when there is none.
+fn page_one_slot(settings: &Map<String, Value>, global: &Path) -> String {
+    let word = settings.get(CONSTITUTION_PATH_KEY).and_then(Value::as_str).unwrap_or("").trim();
+    if word.is_empty() { return String::new(); }
+    let user_home = global.parent().and_then(Path::parent).unwrap_or(global);
+    let path = crate::home::expand_tilde(&word.replace("{global}", &global.to_string_lossy()), user_home);
+    let max = settings.get(CONSTITUTION_CHARS_KEY).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+    constitution_page_one(&path, max).unwrap_or_default()
 }
 
 fn text<'a>(record: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -260,6 +353,13 @@ fn text<'a>(record: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 /// none), the folder of the program's that must stand before a release writes there (a start makes it), and its front matter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target { pub path: PathBuf, pub family: Option<String>, pub home: PathBuf, front: &'static str }
+
+/// Whether a rules file the Claude home `home` loads holds `words`. Claude Code loads the home's `CLAUDE.md` and every `.md`
+/// of its `rules/` (Claude Code 2.1.348) into every session and every helper, so a helper there needs no second copy in its
+/// recipe. The file is asked, not the seat's record: a home no seat is registered on gets no guide.
+pub fn home_says(home: &Path, words: &str) -> bool {
+    [CLAUDE_GUIDE, "CLAUDE.md"].iter().any(|leaf| configwrite::read_cached(&home.join(leaf)).is_ok_and(|got| got.content.contains(words)))
+}
 
 /// What a guide render reads of the estate: for one start, for every record of a release's pass, or for a reader that asks
 /// whether a seat's file is current.
@@ -287,6 +387,8 @@ impl Reads {
         let words = |key: &str| -> Vec<String> {
             settings.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
         };
+        let mut slots = crate::roles::slot_values(settings);
+        slots.insert(PAGE_ONE_SLOT.to_owned(), page_one_slot(settings, global));
         Reads {
             culture: crate::identity::culture_dir(global, settings, release_root),
             seed: Seed::from_settings(settings),
@@ -295,7 +397,7 @@ impl Reads {
             estate: crate::home::estate_homes(&words(crate::seathooks::HOOK_HOMES_KEY), fleet_home),
             vendor_files: words(VENDOR_GUIDE_KEY),
             seats_dir: global.join("seats"),
-            slots: crate::roles::slot_values(settings),
+            slots,
         }
     }
 

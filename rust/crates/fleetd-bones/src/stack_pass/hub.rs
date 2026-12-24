@@ -30,8 +30,6 @@ pub struct Bars {
     pub page_p95_ms: f64,
     pub page_min_draws: usize,
     pub fab: FabSettings,
-    pub land_red_max_min: f64,
-    pub land_p50_max_min: f64,
     pub live_max_behind_min: f64,
     pub routes_max_old: u64,
     /// The bars and readers of the layers above the hub the layers look reads (layers.rs).
@@ -69,8 +67,6 @@ impl Bars {
                 disk_fill_max_pct: num("stack.fab.disk_fill_max_pct")?,
                 infra_fail_max_pct: num("stack.fab.infra_fail_max_pct")?,
             },
-            land_red_max_min: num("stack.land.red_max_min")?,
-            land_p50_max_min: num("stack.land.p50_max_min")?,
             live_max_behind_min: num("stack.live.max_behind_min")?,
             routes_max_old: num("stack.routes.max_old")? as u64,
             layers: super::layers::LayerSettings::read(values)?,
@@ -84,10 +80,17 @@ pub struct HubReading {
     pub disk_runways: Option<Result<Vec<super::runway::Runway>, String>>,
     /// The dead-trigger guard's verdicts, when a caller read them (a test injects a fixture); None reads none.
     pub dead_triggers: Option<Result<Vec<crate::dead_trigger::TriggerVerdict>, String>>,
+    /// Whether door notes still reach seats, when a front bound the reader; None reads none.
+    pub door_notes: Option<DoorNotes>,
+    /// Guard facts whose answer passed its byte cap since the hook host started; None where no reader is bound.
+    pub guard_facts_over: Option<Vec<GuardFactOver>>,
     pub cores: Option<usize>,
     pub load5: Option<f64>,
     pub load_per_core: Option<f64>,
     pub psi_cpu: Option<f64>,
+    /// While a CPU bar is broken, the processes that used the most CPU, or why they did not read (births.rs `busiest`);
+    /// None on a quiet look, and until the first read after the breach lands.
+    pub busiest: Option<Result<String, String>>,
     pub psi_memory: Option<f64>,
     pub mem_available_pct: Option<f64>,
     /// The fullest filesystem of `stack.hub.disk_paths` by free blocks, and by free inodes, with the path it read.
@@ -271,6 +274,14 @@ pub(super) fn sample_calls(manager: &Path) -> Option<BTreeMap<String, u64>> {
     Some(usec)
 }
 
+/// Whether load5 per core or cpu pressure is at or over its bar.
+pub(super) fn cpu_broken(bars: &Bars, r: &HubReading) -> bool {
+    r.load_per_core.is_some_and(|x| x >= bars.load_per_core) || r.psi_cpu.is_some_and(|x| x >= bars.psi_cpu_pct)
+}
+
+/// What a broken CPU reading says before its process names.
+pub(super) const MOST_CPU: &str = "most CPU: ";
+
 type Row<'a> = (Option<f64>, &'a str, &'a str, f64, bool, usize, &'a str);
 
 pub fn hub_items(bars: &Bars, r: &HubReading) -> Vec<StackItem> {
@@ -300,7 +311,16 @@ pub fn hub_items(bars: &Bars, r: &HubReading) -> Vec<StackItem> {
                 Some(x) => {
                     let broken = if high { x >= bar } else { x < bar };
                     let state = if broken { LayerState::Broken } else { LayerState::Ok };
-                    StackItem::new(name, state, format!("{x:.places$}{unit}"), bar_text)
+                    let mut reading = format!("{x:.places$}{unit}");
+                    // A broken CPU bar names the processes that eat the CPU.
+                    if broken && super::births::EFFECTS.contains(&name) {
+                        match &r.busiest {
+                            Some(Ok(names)) => reading.push_str(&format!(", {MOST_CPU}{names}")),
+                            Some(Err(why)) => reading.push_str(&format!(", {MOST_CPU}UNKNOWN ({why})")),
+                            None => {}
+                        }
+                    }
+                    StackItem::new(name, state, reading, bar_text)
                 }
             }
         })
@@ -321,8 +341,92 @@ pub fn hub_items(bars: &Bars, r: &HubReading) -> Vec<StackItem> {
     if let Some(item) = dead_triggers(r) {
         items.push(item);
     }
+    items.extend(r.door_notes.as_ref().map(door_notes_item));
+    items.extend(guard_facts_over(r));
     items.extend(super::runway::item(&r.disk_runways, bars.disk_runway_min_h));
     items
+}
+
+/// Whether the rule bound to an act still reaches the seat that does it (fleetd-hooks `door_index::health`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DoorNotes {
+    /// How long ago the index was last made equal to the store; with `round_read` false, how long that has been waited for.
+    pub index_age_s: f64,
+    pub round_read: bool,
+    /// Scope indexes the last round could not write, and store files it could not read.
+    pub scopes_failed: usize,
+    pub files_unread: usize,
+    /// The folder a hook call reads holds an index.
+    pub folder_found: bool,
+    /// How long ago a line was last said; None when none is on record.
+    pub line_age_s: Option<f64>,
+    /// `door.index_stale_s` and `door.silent_s`.
+    pub stale_s: f64,
+    pub silent_s: f64,
+}
+
+/// The front's door-note reader, called once per hub look.
+pub type DoorNotesRead = Arc<dyn Fn() -> DoorNotes + Send + Sync>;
+
+/// Hub item `door notes`: Broken when the index is older than its store, stands where no call reads it, or no line was said
+/// for `door.silent_s`. A fleet that did no bound act that long reads red too, and the row says what it counts.
+fn door_notes_item(d: &DoorNotes) -> StackItem {
+    let ago = fleetd_infra::time::ago_words;
+    let bar = format!("index at most {} behind its store, a line in the last {}", ago(d.stale_s), ago(d.silent_s));
+    if !d.round_read && d.index_age_s <= d.stale_s {
+        return StackItem::new("door notes", LayerState::Unmeasured, "the store is not indexed yet since this start", bar);
+    }
+    let mut red = Vec::new();
+    if !d.round_read {
+        red.push(format!("the store is not indexed since this start, {} ago", ago(d.index_age_s)));
+    } else if d.index_age_s > d.stale_s {
+        red.push(format!("index last made from its store {} ago", ago(d.index_age_s)));
+    }
+    if d.scopes_failed > 0 {
+        red.push(format!("{} scope index(es) not written", d.scopes_failed));
+    }
+    if d.files_unread > 0 {
+        red.push(format!("{} store file(s) not read", d.files_unread));
+    }
+    if !d.folder_found {
+        red.push("no index in the folder a hook call reads".to_owned());
+    }
+    match d.line_age_s {
+        None => red.push("no line on record".to_owned()),
+        Some(age) if age > d.silent_s => red.push(format!("last line {} ago", ago(age))),
+        Some(age) if red.is_empty() => {
+            let text = format!("index {} old, last line {} ago", ago(d.index_age_s), ago(age));
+            return StackItem::new("door notes", LayerState::Ok, text, bar);
+        }
+        Some(_) => {}
+    }
+    StackItem::new("door notes", LayerState::Broken, red.join("; "), bar)
+}
+
+/// One guard fact whose answer passed its byte cap: the rule that asked got none, so its guard judged nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuardFactOver {
+    pub fact: String,
+    pub times: u64,
+    pub last_bytes: usize,
+    pub cap: usize,
+    pub last_at: f64,
+}
+
+/// Amber, not broken: work goes on, a guard is blind, and a broken hub would hold every spawn. It counts from the
+/// hook host's start, so the release that cures the fact clears it.
+fn guard_facts_over(r: &HubReading) -> Option<StackItem> {
+    let over = r.guard_facts_over.as_ref()?;
+    let (name, bar) = ("guard facts over their cap", "every guard's fact answers within its byte cap");
+    if over.is_empty() {
+        return Some(StackItem::new(name, LayerState::Ok, "none since the hook host started", bar));
+    }
+    let said: Vec<String> = over.iter().map(|o| {
+        let at = fleetd_infra::time::UtcTimestamp::from_unix_parts(o.last_at.floor() as i64, 0)
+            .map_or_else(|| "at an unread time".to_owned(), |t| t.format_utc_seconds());
+        format!("{} judged nothing {} time(s), last {} of {} bytes {at}", o.fact, o.times, o.last_bytes, o.cap)
+    }).collect();
+    Some(StackItem::new(name, LayerState::Amber, join_few(&said), bar))
 }
 
 /// The dead-trigger guard's item: OK when every enabled trigger's target is live (or ignored via
@@ -428,7 +532,8 @@ pub struct CostSettings {
     pub window_s: f64,
     pub share_pct: f64,
     pub tick_ms: BTreeMap<String, f64>,
-    /// Calls an obligation family needs inside the window before its cost per call is judged (`bones.cost.family_calls`).
+    /// Calls a job or an obligation family needs inside the window, its first since start left out, before its cost per call is
+    /// judged (`bones.cost.family_calls`).
     pub family_calls: u64,
 }
 
@@ -507,17 +612,14 @@ pub fn clock_items(got: Option<&CostWindow>, settings: &CostSettings) -> Vec<Sta
     type Judged<'a> = (&'a str, f64, u64, f64, f64, Option<f64>);
     let mut worst: Option<Judged> = None;
     for (job, (mut cpu, mut calls)) in jobs {
-        // One act of an obligation is no rate: its cost per call is judged once the family has acted often enough. The share
-        // above counts every call.
-        if obligation_family(job).is_some() && calls < settings.family_calls {
-            continue;
-        }
+        // A few acts are no rate, and a cache that is refilled on the second call is as cold as one refilled on the first: a
+        // job or an obligation family is judged once it has acted often enough. The share above counts every call.
         let first = cold.get(job).copied();
         if let Some(first) = first {
             (cpu, calls) = (cpu - first, calls - 1);
-            if calls == 0 {
-                continue;
-            }
+        }
+        if calls < settings.family_calls {
+            continue;
         }
         let bar = settings.tick_budget(job);
         let ms = 1000.0 * cpu / calls as f64;
@@ -607,7 +709,7 @@ fn join_few(rows: &[String]) -> String {
     }
 }
 
-fn fmt_read_bytes(bytes: u64) -> String {
+pub(crate) fn fmt_read_bytes(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = KIB * 1024;
     if bytes >= MIB {
@@ -760,9 +862,10 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
     let mut read_rows: Vec<(u64, String)> = list
         .iter()
         .filter_map(|p| {
+            // A total since the console started: said with its builds, or it reads as one draw's.
             p.reads
                 .filter(|r| r.measured > 0)
-                .map(|r| (r.bytes, format!("{} {}", p.page, fmt_read_bytes(r.bytes))))
+                .map(|r| (r.bytes, format!("{} {} in {} builds", p.page, fmt_read_bytes(r.bytes), r.measured)))
         })
         .collect();
     read_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -774,7 +877,7 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
             String::new()
         }
     } else {
-        let mut clause = format!("; reads {}", join_few(&read_rows.into_iter().map(|(_, s)| s).collect::<Vec<_>>()));
+        let mut clause = format!("; reads since start: {}", join_few(&read_rows.into_iter().map(|(_, s)| s).collect::<Vec<_>>()));
         if unmeasured > 0 {
             clause.push_str(&format!(" ({unmeasured} unmeasured"));
             clause.push(')');
@@ -1262,6 +1365,27 @@ pub fn skills_item(look_s: f64, got: Option<&SkillsSnapshot>, now: f64) -> Stack
 #[cfg(test)]
 mod hardening_w2_tests {
     use super::*;
+
+    #[test]
+    fn the_door_notes_row_is_red_for_each_way_the_path_goes_silent() {
+        let good = DoorNotes { index_age_s: 40.0, round_read: true, folder_found: true, line_age_s: Some(3600.0),
+            stale_s: 600.0, silent_s: 86_400.0, ..DoorNotes::default() };
+        assert_eq!(door_notes_item(&good).state, LayerState::Ok);
+        for (bad, says) in [
+            (DoorNotes { index_age_s: 601.0, ..good.clone() }, "index last made"),
+            (DoorNotes { round_read: false, index_age_s: 601.0, ..good.clone() }, "not indexed since"),
+            (DoorNotes { scopes_failed: 1, ..good.clone() }, "not written"),
+            (DoorNotes { files_unread: 1, ..good.clone() }, "not read"),
+            (DoorNotes { folder_found: false, ..good.clone() }, "a hook call reads"),
+            (DoorNotes { line_age_s: None, ..good.clone() }, "no line on record"),
+            (DoorNotes { line_age_s: Some(86_401.0), ..good.clone() }, "last line 1d ago"),
+        ] {
+            let item = door_notes_item(&bad);
+            assert!(item.state == LayerState::Broken && item.reading.contains(says), "{says}: {item:?}");
+        }
+        let waiting = DoorNotes { round_read: false, folder_found: false, line_age_s: None, ..good };
+        assert_eq!(door_notes_item(&waiting).state, LayerState::Unmeasured, "a start has not read the store yet");
+    }
 
     #[test]
     fn sample_hub_does_not_panic_on_overflowing_cpu_online_range() {

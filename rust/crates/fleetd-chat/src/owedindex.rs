@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_STORES: usize = 128;
-const COMPACT_DEAD_MIN: usize = 1024;
 
 #[derive(Default)]
 struct Interner {
@@ -231,8 +230,6 @@ struct TextMentions {
     explicit_ask: bool,
     /// `reach::closed_meld_outcome(text)` computed once at fold time.
     closed_meld_outcome: bool,
-    /// True when a parsed `@mention` started with `.`, `_`, or `-` (accepted by `canonical` here, ignored by `pending::recipients`).
-    non_alnum_at_mention: bool,
 }
 
 fn at_runs(text: &str) -> Vec<String> {
@@ -272,7 +269,6 @@ fn scan_text_mentions(text: &str) -> TextMentions {
     let clean = address::strip_code_spans(text);
     let b = clean.as_bytes();
     let (mut answer_named, mut recip_canon) = (Vec::new(), Vec::new());
-    let mut non_alnum_at_mention = false;
     let edge = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-');
     let mut i = 0;
     while i < b.len() {
@@ -288,18 +284,17 @@ fn scan_text_mentions(text: &str) -> TextMentions {
     }
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'@' && (i == 0 || !edge(b[i - 1])) {
+        if b[i] == b'@'
+            && (i == 0 || !edge(b[i - 1]))
+            && b.get(i + 1).is_some_and(u8::is_ascii_alphanumeric)
+        {
             let mut j = i + 1;
             while j < b.len() && j - i <= 64 && edge(b[j]) { j += 1; }
             if j > i + 1 {
-                let starts_alnum = b[i + 1].is_ascii_alphanumeric();
                 let tok = clean[i + 1..j].trim_end_matches('.');
                 i = j;
                 if !tok.is_empty() && !address::broadcast_token(&format!("@{tok}")) {
                     if let Some(c) = canonical(tok).filter(|c| !c.is_empty()) {
-                        if !starts_alnum {
-                            non_alnum_at_mention = true;
-                        }
                         recip_canon.push(c);
                     }
                 }
@@ -317,7 +312,6 @@ fn scan_text_mentions(text: &str) -> TextMentions {
         declared_fyi_only,
         explicit_ask,
         closed_meld_outcome,
-        non_alnum_at_mention,
     }
 }
 
@@ -733,8 +727,9 @@ impl OwedIndex {
         }
     }
 
-    fn compact_if_due(&mut self) {
-        if self.dead < COMPACT_DEAD_MIN || self.dead <= self.live { return; }
+    /// Rebuild the columns once the cleared rows pass both `dead_min` (chat.owed_compact_dead_rows) and the rows still owed.
+    fn compact_if_due(&mut self, dead_min: usize) {
+        if self.dead < dead_min || self.dead <= self.live { return; }
         let mut kept: Vec<OweSlot> = self.slots.drain(..).filter(|s| !s.to.is_empty()).collect();
         kept.shrink_to_fit();
         self.by_to.clear(); self.by_from.clear(); self.by_id.clear(); self.by_pair.clear();
@@ -896,8 +891,7 @@ impl OwedIndex {
         let dm_unparseable = has_dm && row.dm.as_ref().and_then(|v| canonical(&py_str(v))).is_none();
         let needs_row_recipient = custom_dm_display
             || dm_unparseable
-            || (has_dm && !room.starts_with(DM_PREFIX))
-            || (!has_dm && !room.starts_with(DM_PREFIX) && row.mentions.non_alnum_at_mention);
+            || (has_dm && !room.starts_with(DM_PREFIX));
         let mut flags = 0u8;
         if row.is_review_ask() { flags |= SLOT_REVIEW_ASK; }
         if custom_dm_display { flags |= SLOT_CUSTOM_DM_DISPLAY; }
@@ -1101,7 +1095,7 @@ impl OwedIndex {
         self.alias_policy = policy;
         self.alias_policy_src = Some(alias_map);
         self.has_alias_policy = true;
-        self.compact_if_due();
+        self.compact_if_due(store.settings().usize("chat.owed_compact_dead_rows"));
         complete
     }
 
@@ -1796,7 +1790,7 @@ fn room_meld_closed(store: &ChatStore, idx: &mut OwedIndex, room: &str) -> bool 
     if got.fault.as_deref() == Some("unreadable") {
         return false;
     }
-    let closed = crate::meld::is_closed_room(got.rows.clone());
+    let closed = crate::meld::is_closed_room(store, got.rows.clone());
     if let Some(st) = idx.rooms.get_mut(room) {
         st.meld_closed = Some(closed);
     }
@@ -1918,6 +1912,13 @@ pub(crate) fn query_batch_meta_with(
         results.push(out);
     }
     results
+}
+
+/// Which of `rooms` are minted melds that are closed, by the verdict the comms counts cache per room.
+pub(crate) fn closed_melds<'a>(store: &ChatStore, rooms: BTreeSet<&'a str>) -> BTreeSet<&'a str> {
+    let idx_arc = store_index(&store.chat_dir);
+    let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
+    rooms.into_iter().filter(|room| room_meld_closed(store, &mut idx, room)).collect()
 }
 
 /// Execute one or more queries against one caught-up snapshot of the incremental owed index.
@@ -2174,7 +2175,8 @@ mod tests {
         assert_eq!(res[1][0].rid, "a3");
         assert!(res[2].is_empty(), "a5 should be answered cross-room by b1");
 
-        // Exercise dead-slot compaction (>= COMPACT_DEAD_MIN dead slots > live) and re-query parity.
+        // Dead-slot compaction runs at chat.owed_compact_dead_rows (dead slots > live), and the query answers the same.
+        std::fs::write(dir.join("settings.json"), r#"{"chat.owed_compact_dead_rows": 1000}"#).unwrap();
         let mut bulk = String::new();
         for i in 0..1100 {
             bulk.push_str(&serde_json::json!({
@@ -2201,6 +2203,7 @@ mod tests {
         assert!(faults.is_empty(), "unexpected faults: {faults:?}");
         assert_eq!(res2[0].len(), 1);
         assert_eq!(res2[0][0].rid, "keep1");
+        assert_eq!(store_index(&store.chat_dir).lock().unwrap().dead, 0, "1100 cleared rows pass the setting's 1000");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2368,18 +2371,15 @@ mod tests {
         )
         .unwrap();
 
-        let before = crate::pending::ACK_ACTS_CLONES.with(std::cell::Cell::get);
         let mut faults = Vec::new();
         let res = query_batch(
             &store,
             &[Query::To { names: BTreeSet::from(["alice".to_string()]), only_from_fold: None }],
             &mut faults,
         );
-        let after = crate::pending::ACK_ACTS_CLONES.with(std::cell::Cell::get);
         assert!(faults.is_empty(), "unexpected faults: {faults:?}");
         let rids: Vec<&str> = res[0].iter().map(|o| o.rid.as_str()).collect();
         assert_eq!(rids, vec!["r3"], "r1 is acked and r2 is withdrawn; only r3 remains owed");
-        assert_eq!(after, before, "query_batch must read ack_map_shared without cloning ack_acts");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2454,6 +2454,46 @@ mod tests {
                 res[0].iter().map(|o| &o.rid).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn scan_text_mentions_ignores_leading_punctuation_prose_fragments() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-owedindex-t948-prose-{}-{}",
+            std::process::id(),
+            crate::cursor::now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("rooms")).unwrap();
+        let store = ChatStore::new(&dir, &dir);
+        std::fs::write(
+            store.room_path("ops"),
+            concat!(
+                "{\"id\":\"r-only-prose\",\"from\":\"sender\",\"ts\":\"2026-12-20T10:00:01Z\",\"text\":\"owner @-notification LIVE on main; check @-address\"}\n",
+                "{\"id\":\"r-mixed\",\"from\":\"sender\",\"ts\":\"2026-12-20T10:00:02Z\",\"text\":\"owner @-notification LIVE on main for @worker-a\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let mut faults = Vec::new();
+        let res = query_batch(
+            &store,
+            &[
+                Query::From(BTreeSet::from(["sender".to_string()])),
+                Query::To {
+                    names: BTreeSet::from(["-notification".to_string(), "-address".to_string()]),
+                    only_from_fold: None,
+                },
+            ],
+            &mut faults,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(faults.is_empty(), "unexpected faults: {faults:?}");
+        assert!(res[1].is_empty(), "hyphen prose fragments must never index as owed recipients: {:?}", res[1].iter().map(|o| (&o.rid, &o.to)).collect::<Vec<_>>());
+        assert_eq!(res[0].len(), 1, "prose-only row must not mint an owed slot: {:?}", res[0].iter().map(|o| (&o.rid, &o.to)).collect::<Vec<_>>());
+        assert_eq!(res[0][0].rid, "r-mixed");
+        assert_eq!(res[0][0].to, BTreeSet::from(["worker-a".to_string()]));
     }
 }
 

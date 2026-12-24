@@ -166,7 +166,10 @@ pub fn main(args: &[String], repo: &Repo, err: &mut dyn Write) -> i32 {
     if violations.is_empty() {
         return 0;
     }
-    let _ = writeln!(err, "[fab conflict-marker] REFUSED: this commit stages merge-conflict marker lines:");
+    // The friction ledger keeps this first line only: it names the way out, and the place, so two different
+    // conflicts are not latched as one refusal tried again.
+    let at = violations[0].split(" — ").next().unwrap_or_default();
+    let _ = writeln!(err, "[fab conflict-marker] REFUSED: this commit stages merge-conflict marker lines: finish the merge at {at}, then run `git add` on it");
     let _ = writeln!(err, "[fab conflict-marker] delete the marker lines (finish the merge), then re-add; `git restore --staged <path>` unstages.");
     for v in &violations {
         let _ = writeln!(err, "[fab conflict-marker]   {v}");

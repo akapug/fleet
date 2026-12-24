@@ -113,7 +113,6 @@ if ! (cd "$rules" && printf '%s\n' *.ts | LC_ALL=C sort | cmp -s - files.txt); t
 fi
 [ ! -e "$dest/bin/fleetd" ] && [ ! -L "$dest/bin/fleetd" ] &&
     [ ! -e "$dest/bin/fabd" ] && [ ! -L "$dest/bin/fabd" ] &&
-    [ ! -e "$dest/bin/fabd-scoreboard-follow" ] && [ ! -L "$dest/bin/fabd-scoreboard-follow" ] &&
     [ ! -e "$dest/bin/fab-gate-mint" ] && [ ! -L "$dest/bin/fab-gate-mint" ] &&
     [ ! -e "$dest/bin/fleetc" ] && [ ! -L "$dest/bin/fleetc" ] &&
     [ ! -e "$dest/bin/fabc-client" ] && [ ! -L "$dest/bin/fabc-client" ] &&
@@ -127,6 +126,7 @@ fi
     [ ! -e "$dest/rules" ] && [ ! -L "$dest/rules" ] &&
     [ ! -e "$dest/culture" ] && [ ! -L "$dest/culture" ] &&
     [ ! -e "$dest/plugins/fleet-carry" ] && [ ! -L "$dest/plugins/fleet-carry" ] &&
+    [ ! -e "$dest/plugins/fleet-orca-status" ] && [ ! -L "$dest/plugins/fleet-orca-status" ] &&
     [ ! -e "$dest/lander" ] && [ ! -L "$dest/lander" ] &&
     [ ! -e "$dest/contrib/cultures" ] && [ ! -L "$dest/contrib/cultures" ] &&
     [ ! -e "$dest/docs/fleet/NEW_AGENT_GUIDE.md" ] && [ ! -L "$dest/docs/fleet/NEW_AGENT_GUIDE.md" ] &&
@@ -148,14 +148,16 @@ version=$("$binary" --version 2>/dev/null | awk 'NR == 1 { print $2 }') || versi
 [ -n "$version" ] || version=${FLEET_RELEASE_VERSION:-}
 case $version in *[!0-9A-Za-z.+-]*) version= ;; esac
 
-# Keep the caller's target and build flags (package-release cross-compiles these clients).
+# Keep the caller's target and build flags (package-release cross-compiles these clients). An optional fourth
+# argument is the -ldflags string (the checks build stamps its sources' digest, below).
 build_go_client() (
-    cd "$repo/$1" && GIT_CONFIG_GLOBAL=/dev/null GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 go build -o "$built/$2" "$3" || {
+    cd "$repo/$1" && GIT_CONFIG_GLOBAL=/dev/null GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 go build -ldflags "${4:-}" -o "$built/$2" "$3" || {
         printf 'stage-fleetd: bin/%s did not build from %s\n' "$2" "$1" >&2
         exit 1
     }
 )
 
+no_checks=
 # Build all clients before writing anything, so a failed build leaves no half-staged release.
 if [ -n "$client" ]; then
     built=$(mktemp -d)
@@ -186,13 +188,23 @@ if [ -n "$client" ]; then
     build_go_client go fabclient ./cmd/fabclient
     # The public export omits the checks module and lander but retains a reduced settings file.
     # Only an internal release ships the Edit/Write advisory, never the rest of checks/.
-    if [ -f "$repo/checks/go.mod" ] || [ -f "$repo/scripts/land" ]; then
+    # Where neither the tree nor its commit has the module, the manifest says so (no_checks_program): on that word alone the
+    # push hook goes on without its scan (fleetd-gates commitguard/hooks.rs PUSH_CHECKS). A module lost from the disk is no such word.
+    if [ -f "$repo/checks/go.mod" ]; then
         [ ! -L "$repo/checks" ] && [ -f "$repo/checks/go.mod" ] &&
             [ -f "$repo/checks/settings.json" ] && [ ! -L "$repo/checks/settings.json" ] || {
             printf '%s\n' 'stage-fleetd: expected the checks module and regular checks/settings.json' >&2
             exit 1
         }
-        build_go_client checks checks .
+        # Stamp the checks binary with its sources' digest (checks/stamp.go sourceStamp), so its edit preview can
+        # name when the tree's checks/ has moved on and a refusal may be the stale checker's own. The digest is the
+        # clientSum convention scripts/build-kept-fleet stamps the client with — per-file sha256 lines summed again —
+        # over the *.go/go.mod/go.sum sources alone: the module's data files are read live at run time.
+        checks_sum=$(cd -- "$repo/checks" && find . -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+        build_go_client checks checks . "-X main.sourceStamp=${checks_sum%% *}"
+    elif module=$(GIT_CONFIG_GLOBAL=/dev/null git -C "$repo" ls-tree HEAD -- checks/go.mod) && [ -z "$module" ]; then
+        no_checks=1
+        printf '%s\n' 'stage-fleetd: no checks module in this tree: this release ships no bin/checks, and its manifest says so' >&2
     fi
 fi
 # What this makes, a fresh estate's releases/ above $dest too, is writable by its owner alone whatever umask it
@@ -205,43 +217,38 @@ done < "$rules/files.txt"
 cp -R -- "$repo/culture" "$dest/culture"
 mkdir -p -- "$dest/plugins"
 cp -R -- "$repo/plugins/fleet-carry" "$dest/plugins/fleet-carry"
+cp -R -- "$repo/plugins/fleet-orca-status" "$dest/plugins/fleet-orca-status"
 cp -R -- "$repo/contrib/cultures" "$dest/contrib/cultures"
 install -m 0644 -- "$repo/docs/fleet/NEW_AGENT_GUIDE.md" "$dest/docs/fleet/NEW_AGENT_GUIDE.md"
 install -m 0644 -- "$repo/docs/fleet/CONSTITUTION.md" "$dest/docs/fleet/CONSTITUTION.md"
-if [ -f "$repo/scripts/land" ]; then
+# The follower's cost measurement of a staged release (release_follow_cost.rs), run from the release it judges.
+if [ -f "$repo/scripts/release-cost-live" ]; then
     mkdir -p -- "$dest/lander"
-    for file in land land-lock-adopt land-census land-flow land-revert-live; do
-        install -m 0755 -- "$repo/scripts/$file" "$dest/lander/$file"
-    done
-    install -m 0644 -- "$repo/scripts/land-flow.html" "$dest/lander/land-flow.html"
-else
-    printf '%s\n' 'stage-fleetd: no scripts/land in this tree: this release ships no lander' >&2
+    install -m 0755 -- "$repo/scripts/release-cost-live" "$dest/lander/release-cost-live"
 fi
-# Hard-link an already-0755 regular executable on the same filesystem ONLY under test runs (CARGO_MANIFEST_DIR set by
-# cargo test and scripts/cargo-test-par) so test fixtures avoid copying large debug binaries; production callers and
-# cross-fs / symlink / non-0755 sources always use install -m 0755 so a real release never shares a source inode.
+# Hard-link a regular executable on the same filesystem ONLY under test runs (CARGO_MANIFEST_DIR set by cargo test
+# and scripts/cargo-test-par) so test fixtures avoid copying large debug binaries; production callers and cross-fs
+# / symlink sources always use install -m 0755 so a real release never shares a source inode. The source's mode is
+# no bar: a fab job builds under umask 077, so its binaries are 0700, and a link asked only of 0755 ones copied
+# 650 MB per staged release on every node. The link takes 0755, as install gives; where it cannot, the copy is
+# made. A file its owner may not write is sealed, another release's: a link would unseal it and share its inode,
+# so it is copied.
 stage_bin() {
     src=$1
     dst=$2
-    find_src=$src
-    case "$find_src" in -*) find_src="./$find_src" ;; esac
-    if [ -n "${CARGO_MANIFEST_DIR:-}" ] && [ ! -L "$src" ] && [ -f "$src" ] && [ -x "$src" ] &&
-        [ -n "$(find "$find_src" -prune -perm 0755 2>/dev/null)" ] &&
+    if [ -n "${CARGO_MANIFEST_DIR:-}" ] && [ ! -L "$src" ] && [ -f "$src" ] && [ -x "$src" ] && [ -w "$src" ] &&
         ln -- "$src" "$dst" 2>/dev/null; then
-        return 0
+        chmod 0755 -- "$dst" 2>/dev/null && return 0
+        rm -f -- "$dst"
     fi
     install -m 0755 -- "$src" "$dst"
 }
 stage_bin "$binary" "$dest/bin/fleetd"
-# bin/fabd from FABD or beside FLEETD (none: this release ships none and says so); its scoreboard follower beside it.
+# bin/fabd from FABD or beside FLEETD (none: this release ships none and says so).
 if [ -f "$fabd" ] && [ -x "$fabd" ]; then
     stage_bin "$fabd" "$dest/bin/fabd"
 else
     printf 'stage-fleetd: no fabd beside %s: this release ships no bin/fabd\n' "$binary" >&2
-fi
-follow=$(dirname -- "$fabd")/fabd-scoreboard-follow
-if [ -f "$follow" ] && [ -x "$follow" ]; then
-    stage_bin "$follow" "$dest/bin/fabd-scoreboard-follow"
 fi
 mint=$(dirname -- "$binary")/fab-gate-mint
 if [ -f "$mint" ] && [ -x "$mint" ]; then
@@ -283,6 +290,7 @@ else
     {
         printf '{"commit":"%s","content_digest":"","digest_excluded":["artifact-manifest.json"]' "$commit"
         [ -z "$home" ] || printf ',"home_repo":"%s"' "$home"
+        [ -z "$no_checks" ] || printf ',"no_checks_program":true'
         [ -z "$version" ] || printf ',"package_version":"%s"' "$version"
         printf ',"schema":1,"staged_by":"scripts/stage-fleetd","tree":"%s"}\n' "$tree"
     } >"$manifest.tmp" && chmod 0644 "$manifest.tmp" && mv -f -- "$manifest.tmp" "$manifest"

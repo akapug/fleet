@@ -1,7 +1,6 @@
 
 use crate::settings_ops::SettingsEngine;
 use crate::store_act;
-use fleetd_infra::fs::read_no_follow;
 use fleetd_infra::json;
 use fleetd_infra::pyjson::{self, PyJson};
 use serde_json::{json, Value};
@@ -35,26 +34,18 @@ pub(crate) fn squash(text: &str) -> String {
     out
 }
 
-fn oserror_name(kind: std::io::ErrorKind) -> &'static str {
-    match kind {
-        std::io::ErrorKind::NotFound => "FileNotFoundError",
-        std::io::ErrorKind::PermissionDenied => "PermissionError",
-        _ => "OSError",
-    }
-}
-
 /// Tools just before `said` (nearest first), or `(None, reason)` if unreadable or absent in tail.
 pub(crate) fn readers_before(path: &Path, said: &str, tail_bytes: u64) -> (Option<Vec<Reader>>, Option<String>) {
     let want = squash(said);
     if want.is_empty() {
         return (None, Some("no sentence to look for".to_string()));
     }
-    let (bytes, cut) = match read_no_follow(path, tail_bytes, true) {
+    let (bytes, cut) = match fleetd_infra::transcript::tail(path, tail_bytes) {
         Ok(v) => v,
         Err(err) => {
             return (
                 None,
-                Some(format!("transcript unreadable ({}: {}) at {}", oserror_name(err.kind()), err, path.display())),
+                Some(format!("transcript unreadable ({}: {}) at {}", fleetd_infra::unit_census::io_class(&err), err, path.display())),
             );
         }
     };

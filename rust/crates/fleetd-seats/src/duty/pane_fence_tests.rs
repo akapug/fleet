@@ -46,7 +46,7 @@ impl PaneHost for FakeHost {
         let (text, n, hook) = {
             let mut pty = self.0.lock().unwrap();
             pty.draft_calls += 1;
-            pty.last_draft_at = epoch_s();
+            pty.last_draft_at = crate::record::now_epoch();
             let text = pty.drafts.pop_front().unwrap_or_else(|| pty.draft.clone());
             (text, pty.draft_calls, pty.on_draft.clone())
         };
@@ -411,6 +411,30 @@ fn a_rename_goes_once_between_turns_with_the_title_a_start_gives() {
     assert_eq!(start::session_title(&world.duty.global_dir, SEAT, &record), Ok(Some("its own".into())), "a name the seat's own line gives stands");
     world.edit(|record| { record.insert("harness".into(), json!("vendor-cli")); });
     assert_eq!(rename(), Ok(None), "no vendor CLI is sent a Claude command");
+}
+
+/// A SEAT WITH HELPERS GETS ITS NAME: its own turn has ended and its box is free, whatever its helpers do.
+#[test]
+fn a_rename_goes_to_a_seat_whose_helpers_work_on_after_its_turn() {
+    let world = World::guarded();
+    world.pty.lock().unwrap().screen = CLEAR.into();
+    let home = world.root.join("copied-home");
+    fs::create_dir_all(home.join("projects/p")).unwrap();
+    world.edit(|record| { record.insert("config_home".into(), json!(home)); });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let dir = world.root.join("_global/.state/reflex-state").join(S1);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("counters.json"), json!({"call-at": now - 60.0, "turn-opened-at": now - 90.0, "turn-ended-at": now - 20.0, "helper-call-at": now - 2.0}).to_string()).unwrap();
+    let binding = world.sight();
+    let rename = |stop: &str| {
+        let row = json!({"type": "assistant", "timestamp": crate::pytext::epoch_ts(now - 20.0), "message": {"role": "assistant", "stop_reason": stop, "content": [{"type": "text", "text": "x"}]}});
+        fs::write(home.join(format!("projects/p/{S1}.jsonl")), format!("{row}\n")).unwrap();
+        world.duty.rename_session(SEAT, &binding, ROWS, &cleared)
+    };
+    assert!(rename("tool_use").is_err(), "its own turn is not over");
+    assert_eq!(world.writes(), Vec::<String>::new());
+    sent(&rename("end_turn").unwrap().unwrap());
+    assert_eq!(world.writes().len(), 1);
 }
 
 /// The account question's page with its cursor on `row`, as the caller reads it.

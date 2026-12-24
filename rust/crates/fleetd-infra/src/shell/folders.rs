@@ -1,0 +1,309 @@
+//! The folders each command of a text may run in: a may-analysis over the shell's own list grammar, so that one cd it
+//! cannot settle leaves only the commands after it unknown, never the whole call.
+//!
+//! An and-or list holds two sets, the folders it may be in when its last status is zero and when it is not: a cd that
+//! ran leaves its target, a cd that failed the folder it started in. A subshell, a pipeline's members and a background
+//! list keep theirs to themselves; a branch leaves the folders of every way through it. What this grammar does not
+//! follow (a function, a case, an eval, an unclosed construct) is marked `opaque`, and the reader then names no folder.
+
+use std::rc::Rc;
+
+use super::model::{join, normpath};
+
+pub(super) type Dir = Option<String>;
+
+/// One set of folders. The states below hold the same few sets many times over and this runs on every tool call, so a set
+/// is shared, and only a cd or a join that adds a folder makes a new one.
+type Set = Rc<Vec<Dir>>;
+
+/// Past this many folders a set is unknown: the reading stays linear in the text.
+const MOST: usize = 64;
+
+/// The folders one point of the text may be in.
+#[derive(Clone)]
+pub(super) struct Dirs {
+    /// Whichever cd failed. None: a folder that cannot be said, which stands for any.
+    pub(super) may: Set,
+    /// When every cd before it that ran succeeded. Empty where no command runs then (`cd A || here`).
+    reached: Set,
+}
+
+/// Whether a set of these folders says no more than "unknown".
+fn unknown(dirs: &[Dir]) -> bool {
+    dirs.len() > MOST || dirs.contains(&None)
+}
+
+fn union(a: &Set, b: &Set) -> Set {
+    let mut all = Rc::clone(a);
+    if !Rc::ptr_eq(a, b) {
+        for dir in b.iter().filter(|dir| !a.contains(dir)) {
+            Rc::make_mut(&mut all).push(dir.clone());
+        }
+    }
+    if all.len() > 1 && unknown(&all) {
+        return Rc::new(vec![None]);
+    }
+    all
+}
+
+/// Where a cd to `target` leads from `from`: a relative one from each folder of it.
+fn moved(from: &[Dir], target: Option<&str>) -> Set {
+    let to = |base: &Dir| {
+        let (base, t) = (base.as_deref(), target?);
+        match base {
+            _ if t.starts_with('/') => Some(normpath(t)),
+            Some(base) => Some(normpath(&join(if base.is_empty() { "/" } else { base }, t))),
+            None => None,
+        }
+    };
+    let mut at = Vec::with_capacity(from.len());
+    for dir in from.iter().map(to) {
+        if !at.contains(&dir) {
+            at.push(dir);
+        }
+    }
+    Rc::new(if unknown(&at) { vec![None] } else { at })
+}
+
+impl Dirs {
+    pub(super) fn of(may: Vec<Dir>) -> Self {
+        let may = Rc::new(may);
+        Self { reached: Rc::clone(&may), may }
+    }
+
+    fn or(&self, other: &Dirs) -> Self {
+        Self { may: union(&self.may, &other.may), reached: union(&self.reached, &other.reached) }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Then,
+    And,
+    Or,
+}
+
+/// The and-or list being read.
+struct List {
+    start: Dirs,
+    yes: Dirs,
+    no: Dirs,
+    op: Op,
+    /// The member just read, not yet joined: where it leaves the shell when it succeeds and when it fails.
+    last: Option<(Dirs, Dirs)>,
+    /// Where the pipeline being read started.
+    pipe: Option<Dirs>,
+    not: bool,
+}
+
+impl List {
+    fn new(start: &Dirs) -> Self {
+        Self { start: start.clone(), yes: start.clone(), no: start.clone(), op: Op::Then, last: None, pipe: None, not: false }
+    }
+
+    fn pending(&self) -> bool {
+        self.last.is_none() && (self.op != Op::Then || self.pipe.is_some())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Kind {
+    Subshell,
+    Brace,
+    If,
+    Loop,
+}
+
+struct Frame {
+    kind: Kind,
+    outer: List,
+    entry: Dirs,
+    /// Every folder a part of it already read may have left the shell in.
+    seen: Dirs,
+    first: usize,
+}
+
+pub(super) struct Folders {
+    /// Where the next command runs.
+    pub(super) here: Dirs,
+    pub(super) opaque: bool,
+    list: List,
+    frames: Vec<Frame>,
+    cd: Option<(Dirs, Dirs)>,
+    /// A `|` was just read: the `&` of a `|&` starts no background list.
+    bar: bool,
+}
+
+impl Folders {
+    pub(super) fn new(here: Dirs) -> Self {
+        Self { list: List::new(&here), here, opaque: false, frames: Vec::new(), cd: None, bar: false }
+    }
+
+    /// The simple command just read is a cd; `sure` when a cd that succeeds moved this shell (not `env cd A`).
+    /// Returns its target as far as every cd before it succeeded; where it runs only after one that failed, every target.
+    pub(super) fn cd(&mut self, target: Option<&str>, sure: bool) -> Vec<Dir> {
+        let at = moved(&self.here.may, target);
+        let reached = moved(&self.here.reached, target);
+        let needed = if reached.is_empty() { at.to_vec() } else { reached.to_vec() };
+        let yes = Dirs { may: at, reached };
+        self.cd = Some(if sure {
+            (yes, Dirs { may: self.here.may.clone(), reached: Set::default() })
+        } else {
+            (yes.or(&self.here), self.here.clone())
+        });
+        needed
+    }
+
+    /// A simple command ended (a compound's own redirections, after its close, are part of it).
+    pub(super) fn simple(&mut self) {
+        self.bar = false;
+        let member = self.cd.take();
+        if self.list.last.is_none() {
+            self.list.last = Some(member.unwrap_or_else(|| (self.here.clone(), self.here.clone())));
+        } else if member.is_some() {
+            self.opaque = true;
+        }
+    }
+
+    /// Join the member just read to its list; false when there is none.
+    fn settle(&mut self) -> bool {
+        let list = &mut self.list;
+        let Some((mut yes, mut no)) = list.last.take() else { return false };
+        if let Some(start) = list.pipe.take() {
+            // The last member runs in this shell under lastpipe, else in its own.
+            let any = start.or(&yes).or(&no);
+            (yes, no) = (any.clone(), any);
+        }
+        if std::mem::take(&mut list.not) {
+            let any = yes.or(&no);
+            (yes, no) = (any.clone(), any);
+        }
+        match list.op {
+            Op::Then => (list.yes, list.no) = (yes, no),
+            Op::And => {
+                list.yes = yes;
+                list.no = list.no.or(&no);
+            }
+            Op::Or => {
+                list.yes = list.yes.or(&yes);
+                list.no = no;
+            }
+        }
+        true
+    }
+
+    pub(super) fn and(&mut self) {
+        self.opaque |= !self.settle();
+        self.list.op = Op::And;
+        self.here = self.list.yes.clone();
+    }
+
+    pub(super) fn or(&mut self) {
+        self.opaque |= !self.settle();
+        self.list.op = Op::Or;
+        self.here = self.list.no.clone();
+    }
+
+    pub(super) fn pipe(&mut self) {
+        self.opaque |= self.list.last.take().is_none();
+        self.bar = true;
+        self.list.pipe.get_or_insert_with(|| self.here.clone());
+    }
+
+    /// `&`: the whole list ran in its own shell.
+    pub(super) fn background(&mut self) {
+        if std::mem::take(&mut self.bar) {
+            return;
+        }
+        self.opaque |= !self.settle();
+        self.here = self.list.start.clone();
+        self.list = List::new(&self.here);
+    }
+
+    /// `;`, a newline or the text's end. A newline after `&&`, `||` or `|` continues the list.
+    pub(super) fn end(&mut self, newline: bool) {
+        if self.settle() {
+            self.here = self.list.yes.or(&self.list.no);
+            self.list = List::new(&self.here);
+        } else if !newline && self.list.pending() {
+            self.opaque = true;
+        }
+    }
+
+    pub(super) fn finish(&mut self) {
+        self.end(false);
+        self.opaque |= !self.frames.is_empty();
+    }
+
+    pub(super) fn open(&mut self, kind: Kind, first: usize) {
+        self.opaque |= self.list.last.is_some();
+        self.bar = false;
+        let outer = std::mem::replace(&mut self.list, List::new(&self.here));
+        self.frames.push(Frame { kind, outer, entry: self.here.clone(), seen: self.here.clone(), first });
+    }
+
+    /// The part of `kind` read so far ended and another begins, in any folder a part before it may have left.
+    fn divide(&mut self, kind: Kind) {
+        self.opaque |= self.list.pending();
+        self.end(false);
+        match self.frames.last_mut() {
+            Some(frame) if frame.kind == kind => {
+                frame.seen = frame.seen.or(&self.here);
+                self.here = frame.seen.clone();
+                self.list = List::new(&self.here);
+            }
+            _ => self.opaque = true,
+        }
+    }
+
+    /// The construct closed. For a loop, the first command of its range: with a cd in it, a command before that cd runs
+    /// again after it, so the caller names no folder for any of them.
+    pub(super) fn close(&mut self, kind: Kind) -> Option<usize> {
+        self.opaque |= self.list.pending();
+        self.end(false);
+        let frame = match self.frames.pop() {
+            Some(frame) if frame.kind == kind => frame,
+            _ => {
+                self.opaque = true;
+                return None;
+            }
+        };
+        let after = match kind {
+            Kind::Subshell => frame.entry.clone(),
+            Kind::Brace => self.here.clone(),
+            Kind::If | Kind::Loop => frame.seen.or(&self.here),
+        };
+        let leaked = kind == Kind::Loop && after.may != frame.entry.may;
+        let after = if leaked { Dirs::of(vec![None]) } else { after };
+        self.list = frame.outer;
+        self.list.last = Some((after.clone(), after));
+        self.here = frame.entry;
+        (kind == Kind::Loop).then_some(frame.first)
+    }
+
+    /// A reserved word in command position, `at` the index of the next command. As [`Folders::close`] for a `done`.
+    pub(super) fn word(&mut self, word: &str, at: usize) -> Option<usize> {
+        match word {
+            "if" => self.open(Kind::If, at),
+            "while" | "until" | "for" => self.open(Kind::Loop, at),
+            "{" => self.open(Kind::Brace, at),
+            "then" | "elif" | "else" => self.divide(Kind::If),
+            "do" => self.divide(Kind::Loop),
+            "fi" => return self.close(Kind::If),
+            "}" => return self.close(Kind::Brace),
+            "done" => return self.close(Kind::Loop),
+            "!" => self.list.not = true,
+            "case" | "esac" | "select" | "function" | "coproc" => self.opaque = true,
+            _ => {}
+        }
+        None
+    }
+
+    /// The one folder this point is in when every cd before it ran, where some cd may have failed.
+    pub(super) fn reached(&self) -> Option<&str> {
+        match self.here.reached.as_slice() {
+            [Some(dir)] if self.here.may.len() > 1 => Some(dir),
+            _ => None,
+        }
+    }
+}

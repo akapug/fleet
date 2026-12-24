@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub const VERSION: i64 = 4;
 pub const RECEIPTS: &str = "gate-receipts.jsonl";
@@ -257,30 +257,6 @@ fn py_repr(s: &str) -> String {
     }
 }
 
-/// Python's str.splitlines boundaries.
-fn splitlines(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut chars = s.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if matches!(c, '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}') {
-            out.push(&s[start..i]);
-            let mut end = i + c.len_utf8();
-            if c == '\r' {
-                if let Some(&(j, '\n')) = chars.peek() {
-                    chars.next();
-                    end = j + 1;
-                }
-            }
-            start = end;
-        }
-    }
-    if start < s.len() {
-        out.push(&s[start..]);
-    }
-    out
-}
-
 fn leg_word(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
@@ -293,9 +269,7 @@ fn mtime(m: &fs::Metadata) -> f64 {
     m.mtime() as f64 + m.mtime_nsec() as f64 / 1e9
 }
 
-fn epoch_now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
+use fleetd_infra::time::now_epoch as epoch_now;
 
 /// A row as the ledger's readers hold it (serde_json), for the id recompute.
 fn to_value(v: &PyJson) -> Value {
@@ -387,7 +361,7 @@ pub fn tree_state(repo: &Path, own: &str) -> (Option<String>, Option<String>, bo
     let exclude = format!(":(exclude){own}");
     let (rc, status) = git(repo, &["status", "--porcelain", "--", ".", &exclude]);
     if rc != 0 || !status.is_empty() {
-        let lines: Vec<&str> = splitlines(&status).into_iter().take(20).collect();
+        let lines: Vec<&str> = fleetd_infra::attribution::py_splitlines(&status).into_iter().take(20).collect();
         eprintln!("fab-gate[node]: {} is dirty (git status rc {rc}): {}", repo.display(), lines.join("; "));
     }
     (Some(head.to_lowercase()), Some(tree.to_lowercase()), rc != 0 || !status.is_empty())
@@ -509,48 +483,6 @@ fn read_end(path: &Path, cap: usize) -> io::Result<(Vec<u8>, u64)> {
 
 // ------------------------------------------------------------------------------------------------ leg manifests and logs
 
-/// fnmatch for one name: `*`, `?`, `[seq]` and `[!seq]` (a `[` with no closing `]` is itself).
-fn fnmatch(pat: &[char], name: &[char]) -> bool {
-    match pat.first() {
-        None => name.is_empty(),
-        Some('*') => (0..=name.len()).any(|i| fnmatch(&pat[1..], &name[i..])),
-        Some('?') => !name.is_empty() && fnmatch(&pat[1..], &name[1..]),
-        Some('[') => {
-            let mut j = 1;
-            if pat.get(j) == Some(&'!') {
-                j += 1;
-            }
-            if pat.get(j) == Some(&']') {
-                j += 1;
-            }
-            while j < pat.len() && pat[j] != ']' {
-                j += 1;
-            }
-            if j >= pat.len() {
-                return name.first() == Some(&'[') && fnmatch(&pat[1..], &name[1..]);
-            }
-            let Some(&c) = name.first() else { return false };
-            let (negate, body) = match pat[1..j].split_first() {
-                Some(('!', rest)) => (true, rest),
-                _ => (false, &pat[1..j]),
-            };
-            let mut hit = false;
-            let mut k = 0;
-            while k < body.len() {
-                if k + 2 < body.len() && body[k + 1] == '-' {
-                    hit |= body[k] <= c && c <= body[k + 2];
-                    k += 3;
-                } else {
-                    hit |= body[k] == c;
-                    k += 1;
-                }
-            }
-            hit != negate && fnmatch(&pat[j + 1..], &name[1..])
-        }
-        Some(&p) => name.first() == Some(&p) && fnmatch(&pat[1..], &name[1..]),
-    }
-}
-
 fn magic(part: &str) -> bool {
     part.contains(['*', '?', '['])
 }
@@ -572,13 +504,12 @@ fn glob(base: &Path, pattern: &str) -> Vec<PathBuf> {
                 continue;
             }
             let Ok(entries) = fs::read_dir(dir) else { continue };
-            let pat: Vec<char> = part.chars().collect();
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.starts_with('.') && !part.starts_with('.') {
                     continue;
                 }
-                if !fnmatch(&pat, &name.chars().collect::<Vec<_>>()) {
+                if !fleetd_infra::glob::fnmatch_case(&name, part) {
                     continue;
                 }
                 let path = entry.path();
@@ -620,7 +551,7 @@ pub fn leg_manifests(repo: &Path, patterns: &[String], since: f64) -> Vec<(PathB
             let Ok(raw) = read_regular(&path) else { continue };
             let body = String::from_utf8_lossy(&raw);
             let mut legs: Vec<(String, LegRc)> = Vec::new();
-            for line in splitlines(&body) {
+            for line in fleetd_infra::attribution::py_splitlines(&body) {
                 let cells: Vec<&str> = line.split('\t').collect();
                 if cells.len() < 2 || !leg_word(cells[0]) {
                     continue;
@@ -846,6 +777,89 @@ fn leg_tree(table: &HashMap<i32, ProcRow>, log: (u64, u64), runner_output: Optio
     tree
 }
 
+/// One /proc/locks row: `held` is a granted lock, `!held` a still-waiting (`->`) request; `pid` names the holder or
+/// the waiter, `file` the lock's `maj:min:ino` — matched row to row, never resolved to a path.
+struct LockRow {
+    held: bool,
+    pid: i32,
+    file: String,
+}
+
+/// The kernel's lock table, granted rows and still-waiting ones; an unreadable table is no lock evidence.
+fn lock_rows() -> Vec<LockRow> {
+    // fail-open-allow: /proc/locks unreadable reads as no rows; the stall watch then ends as it did before this cure
+    let Ok((raw, _)) = read_no_follow(Path::new("/proc/locks"), 1 << 20, false) else { return Vec::new() };
+    parse_lock_rows(&String::from_utf8_lossy(&raw))
+}
+
+fn parse_lock_rows(text: &str) -> Vec<LockRow> {
+    text.lines()
+        .filter_map(|line| {
+            let t: Vec<&str> = line.split_whitespace().collect();
+            if !t.first().is_some_and(|id| id.ends_with(':')) {
+                return None;
+            }
+            let (held, base) = match t.get(1) {
+                Some(&"->") => (false, 2),
+                _ => (true, 1),
+            };
+            let pid = t.get(base + 3)?.parse().ok()?;
+            let file = t.get(base + 4)?;
+            file.contains(':').then(|| LockRow { held, pid, file: file.to_string() })
+        })
+        .collect()
+}
+
+/// `pid` is still the process `table` read — present and not a zombie, its start time unchanged: the same liveness
+/// `end_tree`'s signal set makes, for a lock holder the stall watch only reads.
+fn live(table: &HashMap<i32, ProcRow>, pid: i32) -> bool {
+    table.get(&pid).is_some_and(|row| {
+        stat_cells(pid).is_some_and(|c| c.first().map(String::as_str) != Some("Z") && c.get(19).and_then(|s| s.parse::<u64>().ok()) == Some(row.2))
+    })
+}
+
+/// `root` and every process under it in `table`: the gate job's own tree — the suite command the mint spawned, and
+/// every leg and every same-job lock holder descends from it.
+fn job_tree(table: &HashMap<i32, ProcRow>, root: i32) -> BTreeSet<i32> {
+    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
+    for (pid, row) in table {
+        children.entry(row.0).or_default().push(*pid);
+    }
+    let mut job = BTreeSet::from([root]);
+    let mut todo = vec![root];
+    while let Some(pid) = todo.pop() {
+        for child in children.get(&pid).into_iter().flatten() {
+            if job.insert(*child) {
+                todo.push(*child);
+            }
+        }
+    }
+    job
+}
+
+/// -> True when a process of `tree` is blocked on a file lock a live process of the same job (`job`) holds: the leg
+/// is waiting on it, not hung — the reported class, cargo parts sharing one target dir where the compiling part held
+/// the lock and the waiting parts went silent and idle and the gate ended them. A holder dead, a zombie, or outside
+/// the job does not count, and a wait with no granted row behind it does not either.
+fn waits_on_live_holder(table: &HashMap<i32, ProcRow>, job: &BTreeSet<i32>, tree: &BTreeSet<i32>, rows: &[LockRow]) -> bool {
+    let mut files = BTreeSet::new();
+    for row in rows.iter().filter(|r| !r.held) {
+        if tree.contains(&row.pid) {
+            files.insert(row.file.as_str());
+        }
+    }
+    !files.is_empty()
+        && files.iter().any(|file| rows.iter().any(|h| h.held && h.file == *file && job.contains(&h.pid) && live(table, h.pid)))
+}
+
+const LOCK_EXCUSE_STALLS: f64 = 4.0;
+
+/// The live-holder lock excuse is bounded: `excused` keeps the moment a leg's wait on a live job holder began; -> True
+/// while the wait is inside `excuse_s` of that moment (recording it on first sight), False once it is spent.
+fn lock_wait_excused(excused: &mut HashMap<PathBuf, f64>, path: &Path, moment: f64, excuse_s: f64) -> bool {
+    moment - *excused.entry(path.to_path_buf()).or_insert(moment) < excuse_s
+}
+
 pub fn stalled(seen: &mut HashMap<PathBuf, (u64, u64, f64)>, key: &Path, size: u64, ticks: u64, moment: f64, limit_s: f64, busy_ticks: f64) -> bool {
     match seen.get(key) {
         Some(&(last_size, last_ticks, at)) if last_size == size && ticks >= last_ticks && ((ticks - last_ticks) as f64) < busy_ticks => {
@@ -887,18 +901,29 @@ pub fn stall_reason(limit_s: f64) -> String {
     format!("no output and no CPU progress in its process tree for {}s (gate.leg_stall_s): stalled", limit_s as i64)
 }
 
+pub fn excuse_over_reason(limit_s: f64) -> String {
+    format!(
+        "no output and no CPU progress in its process tree for {}s (gate.leg_stall_s), and its wait on a lock a live job process held ran past {}s of excuse (gate.leg_stall_s x{}): stalled",
+        limit_s as i64,
+        (limit_s * LOCK_EXCUSE_STALLS) as i64,
+        LOCK_EXCUSE_STALLS as i64,
+    )
+}
 
-fn watch_legs(stop: mpsc::Receiver<()>, repo: PathBuf, spec: Spec, since: f64, stalls: Arc<Mutex<BTreeMap<String, String>>>, runner_output: PathBuf) {
+
+fn watch_legs(stop: mpsc::Receiver<()>, repo: PathBuf, spec: Spec, since: f64, stalls: Arc<Mutex<BTreeMap<String, String>>>, runner_output: PathBuf, suite: i32) {
     let Some(want) = spec.legs.clone() else { return };
     let limit = want.stall_s;
     if limit == 0.0 {
         return;
     }
+    let excuse_s = limit * LOCK_EXCUSE_STALLS;
     let busy = want.stall_cpu_s * clock_ticks().unwrap_or(100) as f64;
     let every = fleetd_infra::time::safe_duration_secs(want.stall_poll_s.max(0.001));
     let grace = if spec.grace_s > 0.0 { spec.grace_s } else { 0.0 };
     let began = Instant::now();
     let mut seen: HashMap<PathBuf, (u64, u64, f64)> = HashMap::new();
+    let mut excused: HashMap<PathBuf, f64> = HashMap::new();
     let mut ended: BTreeSet<PathBuf> = BTreeSet::new();
     while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(every) {
         let mut running = Vec::new();
@@ -918,24 +943,36 @@ fn watch_legs(stop: mpsc::Receiver<()>, repo: PathBuf, spec: Spec, since: f64, s
         let table = proc_table();
         let moment = began.elapsed().as_secs_f64();
         let runner = fs::metadata(&runner_output).ok().map(|m| (m.dev(), m.ino()));
+        let mut locks: Option<(BTreeSet<i32>, Vec<LockRow>)> = None;
         for (name, path, info) in running {
             let tree = leg_tree(&table, (info.dev(), info.ino()), runner);
             if tree.is_empty() {
                 seen.remove(&path);
+                excused.remove(&path);
                 continue;
             }
             let ticks = tree.iter().filter_map(|p| table.get(p)).map(|r| r.1).sum();
             if !stalled(&mut seen, &path, info.len(), ticks, moment, limit, busy) {
+                excused.remove(&path);
+                continue;
+            }
+            let held = locks.get_or_insert_with(|| (job_tree(&table, suite), lock_rows()));
+            let waiting = waits_on_live_holder(&table, &held.0, &tree, &held.1);
+            if waiting && lock_wait_excused(&mut excused, &path, moment, excuse_s) {
+                seen.insert(path.clone(), (info.len(), ticks, moment));
                 continue;
             }
             ended.insert(path.clone());
-            let line = format!("fab-gate[node]: leg {name} {}; fab ended its {} process(es)", stall_reason(limit), tree.len());
-            stalls.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), stall_reason(limit));
+            excused.remove(&path);
+            let reason = if waiting { excuse_over_reason(limit) } else { stall_reason(limit) };
+            let line = format!("fab-gate[node]: leg {name} {reason}; fab ended its {} process(es)", tree.len());
+            stalls.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), reason);
             let mut opts = OpenOptions::new();
             opts.append(true);
             // A courtesy copy in the leg's own log; the job's log and the receipt carry the line whatever this write does.
             if let Ok(mut f) = open_no_follow(&path, &mut opts, true) {
-                let _ = write!(f, "\n{line}\n");
+                let note = format!("\n{line}\n");
+                let _ = f.write_all(note.as_bytes());
             }
             eprintln!("{line}");
             end_tree(&table, &tree, grace);
@@ -1280,8 +1317,8 @@ pub fn mint(spec: &Spec, repo: &Path) -> io::Result<PyJson> {
             })
         };
         let watching = {
-            let (repo, spec, stalls, output) = (repo.to_path_buf(), spec.clone(), stalls.clone(), output_path.clone());
-            std::thread::spawn(move || watch_legs(watch_rx, repo, spec, since, stalls, output))
+            let (repo, spec, stalls, output, suite) = (repo.to_path_buf(), spec.clone(), stalls.clone(), output_path.clone(), child.id() as i32);
+            std::thread::spawn(move || watch_legs(watch_rx, repo, spec, since, stalls, output, suite))
         };
         let (code, was_stopped) = wait(&mut child, &stops);
         rc = code;
@@ -1694,9 +1731,6 @@ mod tests {
         );
         assert_eq!(running_legs(&found[0].0, &found[0].1), vec!["f".to_owned()]);
         assert!(leg_manifests(&root, &[".gate-runs/*/manifest.tsv".into()], epoch_now() + 60.0).is_empty(), "an old manifest is not this run's");
-        assert!(fnmatch(&"r[0-9]".chars().collect::<Vec<_>>(), &"r1".chars().collect::<Vec<_>>()));
-        assert!(!fnmatch(&"r[!0-9]".chars().collect::<Vec<_>>(), &"r1".chars().collect::<Vec<_>>()));
-        assert!(fnmatch(&"[x".chars().collect::<Vec<_>>(), &"[x".chars().collect::<Vec<_>>()));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1728,6 +1762,68 @@ mod tests {
         assert!(!stalled(&mut seen, key, 11, 140, 6.0, 5.0, 50.0), "its log grew");
         assert!(!stalled(&mut seen, key, 11, 200, 12.0, 5.0, 50.0), "it burned CPU");
         assert!(!stalled(&mut seen, key, 11, 10, 30.0, 5.0, 50.0), "it lost a process");
+    }
+
+    #[test]
+    fn lock_rows_parse_held_and_waiting() {
+        let rows = parse_lock_rows(
+            "1: FLOCK  ADVISORY  WRITE 100 00:2f:111 0 EOF\n\
+             2: -> FLOCK  ADVISORY  WRITE 200 00:2f:111 0 EOF\n\
+             3: POSIX  ADVISORY  READ 300 08:01:222 128 EOF\n\
+             not a row\n",
+        );
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].held && rows[0].pid == 100 && rows[0].file == "00:2f:111");
+        assert!(!rows[1].held && rows[1].pid == 200 && rows[1].file == "00:2f:111");
+        assert!(rows[2].held && rows[2].pid == 300 && rows[2].file == "08:01:222");
+    }
+
+    #[test]
+    fn job_tree_is_the_root_and_everything_under_it() {
+        let mut table = HashMap::new();
+        for (pid, ppid) in [(10, 1), (11, 10), (12, 11), (20, 10), (30, 99)] {
+            table.insert(pid, (ppid, 1, pid as u64, Vec::new()));
+        }
+        let job = job_tree(&table, 10);
+        assert_eq!(job, BTreeSet::from([10, 11, 12, 20]), "30 hangs off another root; a missing root still finds its children");
+        let job = job_tree(&table, 99);
+        assert_eq!(job, BTreeSet::from([99, 30]));
+    }
+
+    /// The live holder a leg's wait resolves to is this test process itself: present, not a zombie, the start time
+    /// `table` read. Every other shape — holder dead, holder outside the job, no granted row, a waiter outside the leg's
+    /// tree — is no progress.
+    #[test]
+    fn a_leg_waiting_on_a_lock_only_a_live_job_holder_excuses() {
+        let me = std::process::id() as i32;
+        let start = stat_cells(me).and_then(|c| c.get(19).and_then(|s| s.parse::<u64>().ok())).unwrap();
+        let mut table = HashMap::new();
+        table.insert(me, (1, 10, start, Vec::new()));
+        let wait = |pid: i32, held_pid: i32| {
+            vec![LockRow { held: false, pid, file: "00:2f:1".into() }, LockRow { held: true, pid: held_pid, file: "00:2f:1".into() }]
+        };
+        let job: BTreeSet<i32> = [10, me].into_iter().collect();
+        let tree: BTreeSet<i32> = [424242].into_iter().collect();
+        assert!(waits_on_live_holder(&table, &job, &tree, &wait(424242, me)), "a live in-job holder is progress");
+        assert!(!waits_on_live_holder(&table, &BTreeSet::new(), &tree, &wait(424242, me)), "a holder outside the job is not");
+        assert!(!waits_on_live_holder(&table, &job, &tree, &wait(424242, 31337)), "a holder the table does not hold is dead");
+        assert!(!waits_on_live_holder(&table, &job, &tree, &wait(424243, me)), "a waiter outside the leg's tree is not its wait");
+        assert!(!waits_on_live_holder(&table, &job, &tree, &[LockRow { held: false, pid: 424242, file: "00:2f:1".into() }]), "a wait with no granted row behind it is not");
+        assert!(!waits_on_live_holder(&table, &job, &tree, &[]), "no lock rows at all is not");
+    }
+
+    #[test]
+    fn a_lock_wait_excuse_is_bounded_in_time() {
+        let mut excused = HashMap::new();
+        let key = Path::new("leg.log");
+        assert!(lock_wait_excused(&mut excused, key, 0.0, 40.0), "the wait's first look opens its bound");
+        assert!(lock_wait_excused(&mut excused, key, 39.9, 40.0), "inside the bound still excuses");
+        assert!(!lock_wait_excused(&mut excused, key, 40.0, 40.0), "at the bound the excuse is spent");
+        assert!(!lock_wait_excused(&mut excused, key, 41.0, 40.0), "past it stays spent");
+        assert!(lock_wait_excused(&mut excused, Path::new("other.log"), 41.0, 40.0), "another leg's wait keeps its own bound");
+        let reason = excuse_over_reason(10.0);
+        assert!(reason.contains("40s of excuse"), "{reason}");
+        assert!(reason.contains("gate.leg_stall_s x4"), "{reason}");
     }
 
     #[test]

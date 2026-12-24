@@ -29,7 +29,6 @@ pub struct Knobs {
     pub verify_s: f64,
     /// freezeverb.py `deadman_grace` (255-260): `max(1, min(deadman_grace_s, overdue_grace_s - verify_s - 1))`.
     pub grace_s: f64,
-    pub thaw_retry_s: f64,
 }
 
 impl Knobs {
@@ -38,14 +37,12 @@ impl Knobs {
         let text = |k: &str, d: &str| get(k).and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty()).unwrap_or_else(|| d.to_owned());
         let verify_s = num("proxy.freeze_verify_s", 10.0).clamp(0.1, 86_400.0 * 365.0);
         let grace_s = num("proxy.freeze_deadman_grace_s", 120.0).min(num("seat_availability.overdue_grace_s", 300.0) - verify_s - 1.0).max(1.0);
-        let thaw_retry_s = num("proxy.freeze_thaw_retry_s", 1.0);
         Knobs {
             global: global.to_path_buf(),
             freeze_dir: text("proxy.freeze_record_dir", FREEZE_RECORD_DIR),
             cgroup_root: PathBuf::from(text("seat_availability.cgroup_root", "/sys/fs/cgroup")),
             verify_s,
             grace_s,
-            thaw_retry_s,
         }
     }
 

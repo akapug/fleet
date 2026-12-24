@@ -1,9 +1,8 @@
-//! - `events`: typed live event bus (`EventBus`), cadence ticks (`CadenceTick`), edge debounce (`EdgeLatch`),
-//!   and stat-keyed `FileTail` with rotation/truncation `source.gap`, `SkipLine` accounting, and fault retry.
+//! - `events`: the typed event row (`BusEvent`) and stat-keyed `FileTail` with rotation/truncation `source.gap`, `SkipLine` accounting, and fault retry.
 //! - `ratings`: self-healing loop outcome decoders, deduplication, horizon pruning, hand-remedy ownership join,
 //!   rating counts, `fleet heal judge`, and `fleet q loops`.
 //! - `latch`: LATCHED seat turn tracking (`LatchPoller`, `LatchState`, `ready`, `query`).
-//! - `pulse`: single-line state synthesis (`pulse_line`, `pulse_age`) and its projection `fleet q pulse` (`mount_pulse`).
+//! - `pulse`: single-line state synthesis (`pulse_line`) and its projection `fleet q pulse` (`mount_pulse`).
 //! - `live`: release artifact commit helper (`release_commit`).
 
 pub mod ratings;
@@ -14,33 +13,13 @@ use crate::kernel::{clock_hm, secs, Kernel, State};
 use crate::Bones;
 use fleetd_infra::tail::{stat_key, StatKey};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-
-pub const KNOWN_EVENT_TYPES: &[&str] = &[
-    "actuator.acted", "actuator.overridden", "actuator.demoted", "actuator.anomaly", "override.forced", "actuator.sensor_health",
-    "actuator.gate_reopened", "hook.tail", "land.pushed", "land.called", "keeper.record", "keeper.episode", "keeper.judged",
-    "follow.record", "place.outcome", "capacity.generation", "pool.ready", "pool.result", "pool.said", "seat.latched",
-    "seat.unlatched", "seat.turn", "seat.wall_park", "seat.wall_effect", "owner.push", "owner.card", "settings.duty",
-    "seat.model", "seat.lsp_cap", "seat.woken", "seat.width", "seat.affected", "seat.memory", "seat.reserve_parked",
-    "seat.family_rested", "seat.folded", "seat.session", "seat.idle", "seat.lanefill", "seat.laneslot", "seat.health",
-    "lane.ended", "release.flipped", "source.gap", "goal.read", "session.seen", "check.outcome", "check.fixed",
-    "rule.label", "rule.pinned", "land.cost", "seat.value_attribution", "seat.value_prices", "seat.value_mood",
-    "review.findings", "routes.counted", "inbox.row", "ask.posted", "ask.reply", "ask.rerouted", "ask.committed",
-    "ask.landed", "ask.unseen", "ask.readable", "act.posted", "outbound.asked", "outbound.answered", "act.closed",
-    "conflict.delivered", "conflict.closed", "conflict.on_main", "conflict.on_main_withdrawn", "conflict.on_main_rejected",
-    "bnw.row", "feedback.pain", "feedback.kudos", "loop.outcome", "loop.judged", "loop.hand", "promise.said",
-    "promise.started", "promise.due", "retro_complete.opened", "retro_complete.closed", "rule.fired",
-    "obligation.opened", "obligation.discharged", "obligation.breached", "obligation.retried", "obligation.reopened",
-];
-
-pub fn is_known_event_type(etype: &str) -> bool {
-    KNOWN_EVENT_TYPES.contains(&etype)
-}
 
 /// One raw event produced by a source before the bus numbers it.
 #[derive(Clone, Debug, PartialEq)]
@@ -107,7 +86,7 @@ pub type ColdSeeker = Box<dyn Fn(&mut std::fs::File, u64, f64) -> std::io::Resul
 /// A [`FileTail`]'s resume point at the one inode it last read (identity, byte offset, line and
 /// decode gap), captured before a poll so a rotation that lands while a multi-read tail is between
 /// its reads can still hand the exact position to the read the inode rotated into.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CursorMark {
     pub(crate) identity: (u64, u64),
     pub(crate) offset: u64,
@@ -128,6 +107,13 @@ pub struct FileTail {
     pub skip_why: Option<String>,
     decode_gap: Option<((u64, u64), u64)>,
     cold_seek: Option<ColdSeeker>,
+    /// A cursor a sibling read rotated onto this tail's path, staged by the multi-read hand-off
+    /// and consumed by the next poll: when the poll's own stat shows that inode here, the
+    /// identity-change reset resumes at the mark instead of byte 0. Staging (rather than
+    /// adopting up front) keeps the decision inside the same poll that observed the inode, so a
+    /// rotation landing between the hand-off's check and this poll cannot reset to byte 0 and
+    /// re-emit the file's already-read head.
+    pub(crate) rotation_donor: Option<CursorMark>,
 }
 
 impl FileTail {
@@ -145,6 +131,7 @@ impl FileTail {
             skip_why: None,
             decode_gap: None,
             cold_seek: None,
+            rotation_donor: None,
         }
     }
 
@@ -170,13 +157,6 @@ impl FileTail {
         })
     }
 
-    /// Adopt `mark` as this tail's cursor: the inode it names now lives at this tail's path.
-    pub fn adopt_mark(&mut self, mark: &CursorMark) {
-        (self.identity, self.offset, self.line, self.decode_gap) =
-            (Some(mark.identity), mark.offset, mark.line, mark.decode_gap);
-        self.why = None;
-    }
-
     pub fn poll<F: FnMut(&str, f64) -> DecodeAction>(&mut self, now: f64, decode_line: F) -> Vec<RawEvent> {
         self.poll_bounded(now, u64::MAX, decode_line).events
     }
@@ -184,7 +164,7 @@ impl FileTail {
     /// Poll at most `max_bytes` of complete lines past `self.offset`, always making forward progress of at least
     /// one complete line if a single line exceeds `max_bytes`. Stops cleanly on incomplete trailing lines and
     /// decode faults; sets `remaining_bytes > 0` only when stopped by `max_bytes` with more bytes on disk.
-    pub fn poll_bounded<F>(&mut self, now: f64, max_bytes: u64, mut decode_line: F) -> PollSlice
+    pub fn poll_bounded<F>(&mut self, now: f64, max_bytes: u64, decode_line: F) -> PollSlice
     where
         F: FnMut(&str, f64) -> DecodeAction,
     {
@@ -206,11 +186,31 @@ impl FileTail {
                 return PollSlice::default();
             }
         };
+        self.read_at(st, now, max_bytes, decode_line)
+    }
+
+    /// [`FileTail::poll_bounded`] once the path's stat said `st`. The path is opened again here, so a rotation in between
+    /// opens another file than the one the cursor counts in: nothing is read that round, and the next poll finds the tail
+    /// as this one did.
+    fn read_at<F>(&mut self, st: StatKey, now: f64, max_bytes: u64, mut decode_line: F) -> PollSlice
+    where
+        F: FnMut(&str, f64) -> DecodeAction,
+    {
         let ident = (st.dev, st.ino);
+        let before = (self.identity, self.offset, self.line, self.decode_gap, self.rotation_donor);
         let mut out = Vec::new();
         let mut need_cold_seek = false;
+        let staged = self.rotation_donor.take();
         if self.identity != Some(ident) || st.size < self.offset {
-            if self.identity.is_some() {
+            // The inode this path named rotated: a staged donor resumes the sibling read's
+            // cursor on it, so only its unread tail emits. Without one the reset is a real
+            // rotation/truncation and the gap is reported as before.
+            let donor = if self.identity != Some(ident) {
+                staged.filter(|m| m.identity == ident && st.size >= m.offset)
+            } else {
+                None
+            };
+            if donor.is_none() && self.identity.is_some() {
                 let why = if self.identity != Some(ident) {
                     "rotated".to_string()
                 } else {
@@ -224,10 +224,10 @@ impl FileTail {
                 });
             }
             self.identity = Some(ident);
-            self.offset = 0;
-            self.line = 0;
-            self.decode_gap = None;
-            need_cold_seek = self.cold_seek.is_some();
+            self.offset = donor.map_or(0, |m| m.offset);
+            self.line = donor.map_or(0, |m| m.line);
+            self.decode_gap = donor.and_then(|m| m.decode_gap);
+            need_cold_seek = donor.is_none() && self.cold_seek.is_some();
         }
         if st.size == self.offset {
             self.read_state = ReadState::Read;
@@ -246,10 +246,14 @@ impl FileTail {
                 return PollSlice { events: out, bytes_read: 0, remaining_bytes: 0 };
             }
         };
-        if !file.metadata().is_ok_and(|m| m.is_file()) {
+        let Some(opened) = file.metadata().ok().filter(|m| m.is_file()) else {
             self.read_state = ReadState::Unreadable;
             self.why = Some(format!("cannot read {}: not a regular file", self.path.display()));
             return PollSlice { events: out, bytes_read: 0, remaining_bytes: 0 };
+        };
+        if (opened.dev(), opened.ino()) != ident {
+            (self.identity, self.offset, self.line, self.decode_gap, self.rotation_donor) = before;
+            return PollSlice::default();
         }
         if need_cold_seek {
             if let Some(seeker) = self.cold_seek.as_ref() {
@@ -349,128 +353,6 @@ impl FileTail {
             0
         };
         PollSlice { events: out, bytes_read: slice_bytes, remaining_bytes }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct CadenceTick {
-    pub name: String,
-    pub every_s: f64,
-    pub next_at: Option<f64>,
-    pub own_clock: bool,
-    pub why: Option<String>,
-}
-
-impl CadenceTick {
-    pub fn new(name: impl Into<String>, every_s: f64, own_clock: bool) -> Self {
-        Self {
-            name: name.into(),
-            every_s: every_s.max(0.0),
-            next_at: None,
-            own_clock,
-            why: None,
-        }
-    }
-
-    pub fn due(&self, now: f64) -> bool {
-        self.next_at.is_none_or(|nxt| now >= nxt)
-    }
-
-    pub fn poll<F>(&mut self, now: f64, f: F) -> Vec<RawEvent>
-    where
-        F: FnOnce(f64) -> Result<Vec<RawEvent>, String>,
-    {
-        if !self.due(now) {
-            return Vec::new();
-        }
-        self.next_at = Some(now + self.every_s);
-        match f(now) {
-            Ok(evs) => {
-                self.why = None;
-                evs
-            }
-            Err(e) => {
-                self.why = Some(e);
-                Vec::new()
-            }
-        }
-    }
-
-    pub fn last_poll_at(&self) -> Option<f64> {
-        self.next_at.map(|nxt| nxt - self.every_s)
-    }
-}
-
-/// Edge-triggered key-change subscription with debounce (fires only when `key` changes to a new `Some`).
-#[derive(Clone, Debug, Default)]
-pub struct EdgeLatch {
-    last_key: Option<String>,
-    pub fires: u64,
-}
-
-impl EdgeLatch {
-    pub fn evaluate(&mut self, key: Option<String>) -> Option<String> {
-        if key == self.last_key {
-            return None;
-        }
-        self.last_key = key.clone();
-        if key.is_some() {
-            self.fires += 1;
-        }
-        key
-    }
-
-    pub fn current(&self) -> Option<&str> {
-        self.last_key.as_deref()
-    }
-}
-
-/// Bounded in-memory event bus validating `KNOWN_EVENT_TYPES` and assigning monotonic sequence numbers.
-#[derive(Clone, Debug)]
-pub struct EventBus {
-    cap: usize,
-    seq: u64,
-    ring: VecDeque<BusEvent>,
-}
-
-impl EventBus {
-    pub fn new(cap: usize) -> Self {
-        Self {
-            cap: cap.max(1),
-            seq: 0,
-            ring: VecDeque::new(),
-        }
-    }
-
-    pub fn emit(&mut self, source: &str, raw: RawEvent) -> Result<BusEvent, String> {
-        if !is_known_event_type(&raw.etype) {
-            return Err(format!("unknown event type: {}", raw.etype));
-        }
-        self.seq += 1;
-        let ev = BusEvent {
-            seq: self.seq,
-            etype: raw.etype,
-            at: raw.at,
-            key: raw.key,
-            data: raw.data,
-            source: source.to_string(),
-        };
-        self.ring.push_back(ev.clone());
-        while self.ring.len() > self.cap {
-            self.ring.pop_front();
-        }
-        Ok(ev)
-    }
-
-    pub fn since(&self, seq: u64, prefix: Option<&str>) -> Vec<&BusEvent> {
-        self.ring
-            .iter()
-            .filter(|e| e.seq > seq && prefix.is_none_or(|p| e.etype.starts_with(p)))
-            .collect()
-    }
-
-    pub fn seq(&self) -> u64 {
-        self.seq
     }
 }
 
@@ -721,15 +603,6 @@ impl LatchPoller {
 }
 
 
-pub fn pulse_age(seconds: f64) -> String {
-    let s = seconds.max(0.0) as u64;
-    if s < 3600 {
-        format!("{}m", s / 60)
-    } else {
-        format!("{}h", s / 3600)
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct PulseInput {
     pub main_clause: Option<String>,
@@ -881,5 +754,31 @@ mod hardening_w2_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(tail.read_state, ReadState::Unreadable, "FileTail must refuse symlink");
         assert!(slice.events.is_empty(), "FileTail must emit no events from symlink target");
+    }
+
+    #[test]
+    fn a_rotation_between_the_stat_and_the_open_tells_no_row_twice() {
+        let dir = std::env::temp_dir().join(format!("g5-loops-tail-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.jsonl");
+        let decode = |line: &str, at: f64| {
+            DecodeAction::Events(vec![RawEvent { etype: "row".into(), at, key: line.to_string(), data: json!({}) }])
+        };
+        let rows = |slice: &PollSlice| slice.events.iter().filter(|e| e.etype == "row").map(|e| e.key.clone()).collect::<Vec<_>>();
+        std::fs::write(&live, "a0\n").unwrap();
+        let mut tail = FileTail::new("swap-tail", &live);
+        assert_eq!(rows(&tail.poll_bounded(1.0, 4096, decode)), ["a0"]);
+        std::fs::write(&live, "a0\na1\n").unwrap();
+        let seen = stat_key(&live).unwrap().unwrap();
+        std::fs::rename(&live, dir.join("live.jsonl.1")).unwrap();
+        std::fs::write(&live, "b0\nb1\nb2\n").unwrap();
+        let cursor = tail.mark();
+        assert_eq!(tail.read_at(seen, 2.0, 4096, decode), PollSlice::default(), "another file was opened: nothing is read");
+        assert_eq!(tail.mark(), cursor, "the hand-off still finds where the old file's unread rows begin");
+        let next = tail.poll_bounded(3.0, 4096, decode);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(rows(&next), ["b0", "b1", "b2"]);
+        assert_eq!(next.events[0].etype, "source.gap", "the rotation is told once, by the poll that read past it");
     }
 }

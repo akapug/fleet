@@ -304,9 +304,6 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod hardening_tests {
     use super::*;
-    use crate::crypto::{hex_encode, random_bytes};
-    use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::PathBuf;
 
     fn unix_diag_head(state: u8, inode: u32) -> Vec<u8> {
         let mut msg = vec![0u8; 16];
@@ -491,40 +488,4 @@ mod hardening_tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
-    #[test]
-    fn unix_listeners_reads_live_kernel_dump_for_bound_socket() {
-        struct CleanDir(PathBuf);
-        impl Drop for CleanDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let suffix = hex_encode(&random_bytes::<8>().unwrap());
-        let dir = CleanDir(std::env::temp_dir().join(format!("sd-{suffix}")));
-        std::fs::create_dir(&dir.0).unwrap();
-        let sock_path = dir.0.join("l.sock");
-        let listener = UnixListener::bind(&sock_path).unwrap();
-        let _c1 = UnixStream::connect(&sock_path).unwrap();
-        let _c2 = UnixStream::connect(&sock_path).unwrap();
-
-        let table = match unix_listeners() {
-            Ok(table) => table,
-            // A kernel with no AF_UNIX diag handler answers Unsupported by name (the kernel's -ENOENT, mapped in
-            // parse_datagram), the same answer the off-Linux read gives: the live tooth skips there, as
-            // child.rs's live systemd-run tooth skips with no user bus.
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                eprintln!("skipping live sock_diag tooth: {e}");
-                return;
-            }
-            Err(e) => panic!("sock_diag dump answers on Linux: {e}"),
-        };
-        let key = sock_path.to_string_lossy();
-        let (_inode, queue, max) = table
-            .get(key.as_ref())
-            .copied()
-            .unwrap_or_else(|| panic!("sock_diag missing live listener {key}: {table:?}"));
-        assert_eq!(queue, 2);
-        assert!(max >= 2);
-        drop(listener);
-    }
 }

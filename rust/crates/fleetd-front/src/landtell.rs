@@ -3,11 +3,14 @@
 //! BNW watch (a marked row past its window wakes its holder, fleetd_bones::bnw) each write into the recipient's DM lane.
 //! The front owns every duty, so it is the one place that joins them.
 
+use fleetd_chat::error::ChatError;
 use fleetd_chat::store::{dm_room, ChatStore};
 use fleetd_gates::land::lander::Tell;
-use fleetd_gates::land::ports::RoomPost;
-use std::path::Path;
-use std::sync::Arc;
+use fleetd_gates::land::ports::{ActClose, RoomPost};
+use std::io::{Seek, SeekFrom};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The machine sender a land's conflict DM is written from (VERIFY).
 const LAND: &str = "auto-land";
@@ -21,6 +24,16 @@ pub(crate) const SILENT_DROP: &str = "silent-drop";
 /// Duty 10's account switch rows: (room, text, dm, key). A named `dm` writes into that seat's DM lane, else into `room`.
 pub type Say = Arc<dyn Fn(&str, &str, Option<&str>, Option<&str>) -> Result<(), String> + Send + Sync>;
 
+/// Whether a keyed row stands. The store refuses a written key with other words, which is right for a double post; a clock
+/// that begins again with an empty memory asks with words that have moved since, and its reader HAS the row: told.
+/// Every other refusal is a row nobody got.
+fn told<T>(answer: fleetd_chat::error::Result<T>) -> Result<(), String> {
+    match answer {
+        Ok(_) | Err(ChatError::KeyReused(_)) => Ok(()),
+        Err(why) => Err(why.to_string()),
+    }
+}
+
 struct MachineTell {
     store: ChatStore,
     sender: &'static str,
@@ -29,12 +42,22 @@ struct MachineTell {
 impl MachineTell {
     fn post_room(&self, room: &str, text: &str, key: Option<&str>) -> Result<(), String> {
         let seed = fleetd_chat::agreement::load_machine_seed(&self.store).map_err(|e| format!("the machine key does not read: {e}"))?;
-        fleetd_chat::post::machine_row(&self.store, room, self.sender, text, seed.as_ref(), key).map(|_| ()).map_err(|e| e.to_string())
+        told(fleetd_chat::post::machine_row(&self.store, room, self.sender, text, seed.as_ref(), key))
+    }
+
+    fn post_room_ambient(&self, room: &str, text: &str, key: Option<&str>) -> Result<(), String> {
+        let seed = fleetd_chat::agreement::load_machine_seed(&self.store).map_err(|e| format!("the machine key does not read: {e}"))?;
+        told(fleetd_chat::post::machine_row_sealed(&self.store, room, self.sender, text, seed.as_ref(), key, None, true))
     }
 
     fn post(&self, to: &str, text: &str, key: Option<&str>) -> Result<(), String> {
         let lane = self.store.resolve_dm_target(&dm_room(to)).map_err(|e| e.to_string())?;
         self.post_room(&lane, text, key)
+    }
+
+    fn post_ambient(&self, to: &str, text: &str, key: Option<&str>) -> Result<(), String> {
+        let lane = self.store.resolve_dm_target(&dm_room(to)).map_err(|e| e.to_string())?;
+        self.post_room_ambient(&lane, text, key)
     }
 }
 
@@ -43,15 +66,302 @@ pub fn tell(chat_dir: &Path, state_root: &Path) -> Arc<dyn Tell> {
     Arc::new(MachineTell { store: ChatStore::new(chat_dir, state_root), sender: LAND })
 }
 
+/// Signs orders for a standing land process with the key this front signs its agreements with.
+pub fn seal(state_root: &Path) -> Arc<fleetd_gates::land::stand::Seal> {
+    let root = state_root.to_path_buf();
+    Arc::new(move |text| {
+        let seed = fleetd_chat::machinekey::ensure(&root).map_err(|e| e.to_string())?;
+        Ok(fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::ed25519_sign(&seed, text)))
+    })
+}
+
 /// Duty 4's room post door for red-cap asks over the same chat store.
 pub fn room_post(chat_dir: &Path, state_root: &Path) -> Arc<dyn RoomPost> {
     Arc::new(MachineTell { store: ChatStore::new(chat_dir, state_root), sender: LAND })
+}
+
+/// Duty 9's close of a landed change's open [ACT] refusal rows, over the same chat store. Each open refusal row
+/// the engine posted for `lane` in `room` — `[ACT] @seat fleet land, project: not landed: <lane> (<tip>): ...`,
+/// sender [`LAND`] — is acked done with the landed sha through fleetd-chat's own ack op, the record
+/// `fleet chat ack ID done --sha SHA` writes: in-process, never a spawned program, never overwriting an existing
+/// ack by `seat`, and never touching another lane, another project, another sender, or TakenOut/Hunted alerts.
+pub fn act_close(chat_dir: &Path, state_root: &Path, global: &Path) -> Arc<dyn ActClose> {
+    Arc::new(ActCloseDoor { chat_dir: chat_dir.to_path_buf(), state_root: state_root.to_path_buf(), global: global.to_path_buf() })
+}
+
+const ACT_CLOSE_ROOM_CAP: usize = 32;
+const ACT_CLOSE_MAX_BYTES: usize = 4 << 20;
+const ACT_CLOSE_PROBE_BYTES: u64 = 64;
+
+#[derive(Clone)]
+struct LandActRow {
+    id: String,
+    seat: String,
+    text: String,
+}
+
+#[derive(Default)]
+struct CachedActRoom {
+    dev: u64,
+    ino: u64,
+    off: u64,
+    head_probe: Vec<u8>,
+    tail_probe: Vec<u8>,
+    rows: Vec<LandActRow>,
+    bytes: usize,
+}
+
+impl CachedActRoom {
+    fn recompute_bytes(&mut self, path_len: usize) {
+        let rows_b: usize = self
+            .rows
+            .iter()
+            .map(|r| std::mem::size_of::<LandActRow>() + r.id.capacity() + r.seat.capacity() + r.text.capacity())
+            .sum();
+        let slack_b = self.rows.capacity().saturating_sub(self.rows.len()) * std::mem::size_of::<LandActRow>();
+        self.bytes = std::mem::size_of::<Self>()
+            + path_len
+            + self.head_probe.capacity()
+            + self.tail_probe.capacity()
+            + rows_b
+            + slack_b;
+    }
+}
+
+#[derive(Default)]
+struct ActCloseCache {
+    /// Most-recently-used at the back; bounded by `ACT_CLOSE_ROOM_CAP` and `ACT_CLOSE_MAX_BYTES`.
+    rooms: Vec<(PathBuf, CachedActRoom)>,
+    total_bytes: usize,
+}
+
+impl ActCloseCache {
+    fn take(&mut self, path: &Path) -> Option<CachedActRoom> {
+        let idx = self.rooms.iter().position(|(p, _)| p == path)?;
+        let (_, room) = self.rooms.remove(idx);
+        self.total_bytes = self.total_bytes.saturating_sub(room.bytes);
+        Some(room)
+    }
+
+    fn put(&mut self, path: PathBuf, room: CachedActRoom) {
+        self.take(&path);
+        if room.bytes > ACT_CLOSE_MAX_BYTES {
+            return;
+        }
+        while self.rooms.len() >= ACT_CLOSE_ROOM_CAP
+            || self.total_bytes.saturating_add(room.bytes) > ACT_CLOSE_MAX_BYTES
+        {
+            let (_, evicted) = self.rooms.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(room.bytes);
+        self.rooms.push((path, room));
+    }
+}
+
+fn act_close_cache() -> &'static Arc<Mutex<ActCloseCache>> {
+    static CACHE: OnceLock<Arc<Mutex<ActCloseCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let inner = Arc::new(Mutex::new(ActCloseCache::default()));
+        let weak = Arc::downgrade(&inner);
+        fleetd_infra::heap::register(move || {
+            let cache = weak.upgrade()?;
+            Some(vec![fleetd_infra::heap::Reading::new(
+                "front.landtell.act_close",
+                "landtell.rs:ACT_CLOSE_CACHE",
+                "ACT_CLOSE_ROOM_CAP / ACT_CLOSE_MAX_BYTES",
+            )
+            .bound(ACT_CLOSE_ROOM_CAP)
+            .bound_bytes(ACT_CLOSE_MAX_BYTES as u64)
+            .read(&cache, |r, c| r.entries(c.rooms.len()).bytes(c.total_bytes as u64))])
+        });
+        inner
+    })
+}
+
+fn read_room_probes(file: &std::fs::File, off: u64) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let n = off.min(ACT_CLOSE_PROBE_BYTES) as usize;
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut head = vec![0u8; n];
+    file.read_exact_at(&mut head, 0)?;
+    if off <= ACT_CLOSE_PROBE_BYTES {
+        return Ok((head.clone(), head));
+    }
+    let mut tail = vec![0u8; n];
+    file.read_exact_at(&mut tail, off - n as u64)?;
+    Ok((head, tail))
+}
+
+fn parse_land_act_row(raw: &[u8]) -> Option<LandActRow> {
+    if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    if !raw.windows(LAND.len()).any(|w| w == LAND.as_bytes()) {
+        return None;
+    }
+    let text_line = std::str::from_utf8(raw).ok()?;
+    let row = serde_json::from_str::<fleetd_chat::types::ChatRow>(text_line).ok()?;
+    if row.from != LAND {
+        return None;
+    }
+    let text = row.text?;
+    if !text.starts_with("[ACT] ") {
+        return None;
+    }
+    let seat = addressed(&text)?.to_owned();
+    let id = row.id?;
+    Some(LandActRow { id, seat, text })
+}
+
+fn land_act_rows(store: &ChatStore, room: &str) -> Result<Vec<LandActRow>, String> {
+    let resolved = store.resolve_dm_target(room).map_err(|e| e.to_string())?;
+    let path = store.room_path(&resolved);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    let mut file = match fleetd_infra::fs::open_no_follow(&path, &mut opts, true) { // fail-open-allow: missing room file has no open [ACT] rows (matches fleetd_chat::read::open_room)
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            act_close_cache().lock().unwrap_or_else(|e| e.into_inner()).take(&path);
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    let prior = act_close_cache().lock().unwrap_or_else(|e| e.into_inner()).take(&path);
+    let mut cached = match prior {
+        Some(c) if (c.dev, c.ino) == (meta.dev(), meta.ino()) && c.off <= meta.len() => {
+            let (h, t) = read_room_probes(&file, c.off).map_err(|e| e.to_string())?;
+            if h == c.head_probe && t == c.tail_probe {
+                c
+            } else {
+                CachedActRoom { dev: meta.dev(), ino: meta.ino(), ..CachedActRoom::default() }
+            }
+        }
+        _ => CachedActRoom { dev: meta.dev(), ino: meta.ino(), ..CachedActRoom::default() },
+    };
+    let mut trailing = Vec::new();
+    if meta.len() > cached.off {
+        let start = cached.off;
+        file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+        let mut new_off = start;
+        fleetd_infra::lines::Lines::new(&file, start)
+            .for_each(|line| {
+                let long = if line.over_long {
+                    match fleetd_infra::lines::read_span(&file, line.at, line.len) {
+                        Ok(bytes) => Some(bytes),
+                        Err(_) => {
+                            if line.terminated {
+                                new_off = line.at + line.len;
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let raw = long.as_deref().map_or(line.bytes(), |b| b.strip_suffix(b"\n").unwrap_or(b));
+                if let Some(act) = parse_land_act_row(raw) {
+                    if line.terminated {
+                        cached.rows.push(act);
+                    } else {
+                        trailing.push(act);
+                    }
+                }
+                if line.terminated {
+                    new_off = line.at + line.len;
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        if new_off != cached.off {
+            let (head, tail) = read_room_probes(&file, new_off).map_err(|e| e.to_string())?;
+            cached.off = new_off;
+            cached.head_probe = head;
+            cached.tail_probe = tail;
+            cached.recompute_bytes(path.as_os_str().len());
+        }
+    }
+    let mut out = cached.rows.clone();
+    out.extend(trailing);
+    act_close_cache().lock().unwrap_or_else(|e| e.into_inner()).put(path, cached);
+    Ok(out)
+}
+
+struct ActCloseDoor {
+    chat_dir: PathBuf,
+    state_root: PathBuf,
+    global: PathBuf,
+}
+
+impl ActClose for ActCloseDoor {
+    fn close(&self, room: &str, project: &str, lane: &str, sha: &str) -> Result<(), String> {
+        let store = ChatStore::new(&self.chat_dir, &self.state_root).with_settings_root(&self.global);
+        let settings = fleetd_chat::settings::Settings::new(&self.global);
+        let rows = land_act_rows(&store, room)?;
+        let (acks, ack_fault) = fleetd_chat::pending::ack_map_shared(&store, room);
+        if let Some(why) = ack_fault {
+            return Err(why);
+        }
+        let acker = fleetd_chat::ackop::Acker { store: &store, settings: &settings };
+        let mark = format!("fleet land, {project}:");
+        let mut failed = Vec::new();
+        for row in rows {
+            let Some(after_mark) = row
+                .text
+                .strip_prefix("[ACT] @")
+                .and_then(|s| s.strip_prefix(&row.seat))
+                .map(str::trim_start)
+                .and_then(|s| s.strip_prefix(&mark))
+            else {
+                continue;
+            };
+            if !refusal_for_lane(after_mark, lane) { continue }
+            if already_acked(&store, &acks, &row.id, &row.seat) { continue }
+            let args = [row.id.clone(), "done".to_owned(), "--sha".to_owned(), sha.to_owned()];
+            let (_lines, notes, rc) = acker.render_with(&args, &row.seat, None, None, None, None);
+            if rc != 0 { failed.push(format!("{}: {}", row.id, notes.join(" "))) }
+        }
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+    }
+}
+
+/// The seat an `[ACT] @seat ...` row is for.
+fn addressed(text: &str) -> Option<&str> {
+    text.strip_prefix("[ACT] @")?.split_whitespace().next().filter(|s| !s.is_empty())
+}
+
+/// Whether the body after `fleet land, <project>:` is a refusal row whose subject lane is `lane`:
+/// `not landed: <lane> (<tip>): ...` (`words::say` / `words::say_replaced`). Never matches another
+/// lane's conflict tail `(changed there by <lane>)`, lookalike names (`lane~2`), or TakenOut/Hunted alerts.
+fn refusal_for_lane(after_mark: &str, lane: &str) -> bool {
+    if lane.is_empty() { return false }
+    let Some(rest) = after_mark.trim_start().strip_prefix("not landed: ") else { return false };
+    rest.strip_prefix(lane).is_some_and(|tail| tail.starts_with(" ("))
+}
+
+/// Whether `seat` (or any of its recut/rename aliases) has already recorded an ack on `id`.
+fn already_acked(store: &ChatStore, acks: &fleetd_chat::pending::AckMap, id: &str, seat: &str) -> bool {
+    let Some(toks) = acks.get(id) else { return false };
+    fleetd_chat::ackop::mine_names(store, seat)
+        .iter()
+        .any(|n| fleetd_chat::names::canonical(n).as_deref().is_some_and(|c| toks.contains_str(c)))
 }
 
 /// Duty 5's wake over the same store, from the `bones` sender.
 pub fn bones(chat_dir: &Path, state_root: &Path) -> fleetd_bones::bnw::Tell {
     let door = MachineTell { store: ChatStore::new(chat_dir, state_root), sender: BONES };
     Arc::new(move |to: &str, text: &str, key: &str| door.post(to, text, Some(key)))
+}
+
+/// Duty 5's quiet (record-only, non-waking) DM door over the same store, from the `bones` sender:
+/// writes the keyed machine row with `ambient: true` so it is recorded without waking the recipient.
+pub fn bones_quiet(chat_dir: &Path, state_root: &Path) -> fleetd_bones::bnw::Tell {
+    let door = MachineTell { store: ChatStore::new(chat_dir, state_root), sender: BONES };
+    Arc::new(move |to: &str, text: &str, key: &str| door.post_ambient(to, text, Some(key)))
 }
 
 pub fn bones_room(chat_dir: &Path, state_root: &Path) -> fleetd_seats::duty::RoomNotice {
@@ -72,7 +382,8 @@ pub(super) fn readiness_page(chat_dir: &Path, state_root: &Path, seats: Arc<flee
     })
 }
 
-/// The two release clocks share the keeper lag sender but require an acknowledged-inbox page.
+/// The two release clocks share the keeper lag sender but require an acknowledged-inbox page. A reused key stays a refusal
+/// here: the row that holds it can be a plain one, which no inbox keeps until it is acknowledged.
 pub fn release_page(chat_dir: &Path, state_root: &Path, to: &str, text: &str, key: &str) -> Result<(), String> {
     let store = ChatStore::new(chat_dir, state_root);
     let seed = fleetd_chat::agreement::load_machine_seed(&store).map_err(|e| format!("the machine key does not read: {e}"))?;
@@ -169,19 +480,36 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Driven through the recovery digest over a real store: the duty already told is told, the next one still goes
+    /// out, and a store that takes no row is still a failure. The store itself goes on refusing other words under a
+    /// written key.
     #[test]
-    fn a_key_already_written_with_other_words_errs_with_the_reused_label() {
+    fn a_key_already_said_with_other_words_is_told_and_the_next_still_goes_out() {
+        use fleetd_actuators::obligation_digest::{tick, RecoveryReader};
+        use fleetd_chat::store::{dm_room, ChatStore};
         let root = std::env::temp_dir().join(format!("g5-landtell-reused-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (chat, state) = (root.join("chat"), root.join("state"));
         std::fs::create_dir_all(&chat).unwrap();
         std::fs::create_dir_all(&state).unwrap();
+        let duties = |whys: &[(&str, &str)]| -> RecoveryReader {
+            let rows: Vec<_> = whys.iter().map(|(id, why)| serde_json::json!({"id": id, "owner": "seat-a", "why": why, "deadline": 1.0, "state": "breached"})).collect();
+            std::sync::Arc::new(move || Ok(rows.clone()))
+        };
         let tell = super::bones(&chat, &state);
-        let key = "bones/seat-memory/busy/seat-a/conv-a";
-        assert_eq!(tell("lead-a", "[ACT] @lead-a seat-a holds 16000 MB", key), Ok(()), "the first page is written");
-        assert_eq!(tell("lead-a", "[ACT] @lead-a seat-a holds 16000 MB", key), Ok(()), "the same words answer the row on disk");
-        let again = tell("lead-a", "[ACT] @lead-a seat-a holds 16100 MB", key).expect_err("other words under a written key");
-        assert!(again.starts_with(fleetd_bones::bnw::REUSED), "{again}");
+        // Each pass starts with an empty memory, as after a restart.
+        let pass = |whys: &[(&str, &str)]| tick(&duties(whys), &tell, &mut Default::default(), std::time::SystemTime::now(), 8);
+        assert_eq!(pass(&[("one", "P1, no first commit")]), Ok(1));
+        assert_eq!(pass(&[("one", "P2, no first commit"), ("two", "late")]), Ok(2));
+        let store = ChatStore::new(&chat, &state);
+        let said: Vec<_> = fleetd_chat::read::read_room_all(&store, &dm_room("seat-a")).unwrap().into_iter().map(|r| r.text).collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(format!("{said:?}").contains("P1") && !format!("{said:?}").contains("P2"), "the first words stand: {said:?}");
+        let other = fleetd_chat::post::machine_row(&store, &dm_room("seat-a"), super::BONES, "other words", None, Some("recovery/one"));
+        assert!(matches!(other, Err(fleetd_chat::error::ChatError::KeyReused(_))), "{other:?}");
+        std::fs::remove_dir_all(&chat).unwrap();
+        std::fs::write(&chat, "not a directory").unwrap();
+        pass(&[("three", "late")]).expect_err("a store that takes no row told nobody");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -202,6 +530,189 @@ mod tests {
         assert!(room.contains("could not start"), "the row is in the project room: {room:?}");
         let inbox = std::fs::read_to_string(store.room_path(&dm_room("proj-alpha"))).unwrap_or_default();
         assert!(inbox.is_empty(), "nothing was written into a like-named seat's inbox: {inbox:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn act_close_scans_room_incrementally_across_landings() {
+        use fleetd_chat::store::ChatStore;
+        use std::io::Write as _;
+
+        let root = std::env::temp_dir().join(format!("g5-landtell-actclose-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (chat, state) = (root.join("chat"), root.join("state"));
+        std::fs::create_dir_all(&chat).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(chat.join(".roster.json"), r#"{"seat-a":{}}"#).unwrap();
+
+        let store = ChatStore::new(&chat, &state).with_settings_root(&root);
+        let room_path = store.room_path("work-room");
+        let pad = "x".repeat(1200);
+        let append_act = |path: &std::path::Path, id: &str, lane: &str| {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+            let row = serde_json::json!({
+                "id": id,
+                "ts": "2026-12-23T12:00:00Z",
+                "from": super::LAND,
+                "text": format!("[ACT] @seat-a fleet land, demo: not landed: {lane} (11111111): conflict"),
+            });
+            writeln!(f, "{row}").unwrap();
+        };
+
+        {
+            let mut f = std::fs::File::create(&room_path).unwrap();
+            for i in 0..2500u64 {
+                let row = serde_json::json!({
+                    "id": format!("msg{i:05}"),
+                    "ts": "2026-12-23T11:00:00Z",
+                    "from": "seat-a",
+                    "text": format!("chatter {i} {pad}"),
+                });
+                writeln!(f, "{row}").unwrap();
+            }
+        }
+        append_act(&room_path, "act00001", "lane/alpha");
+        let file_len = std::fs::metadata(&room_path).unwrap().len();
+        assert!(file_len > 3_000_000, "fixture too small: {file_len}");
+
+        let door = super::act_close(&chat, &state, &root);
+        door.close("work-room", "demo", "lane/alpha", "1111111111111111111111111111111111111111")
+            .expect("cold close");
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for i in 1..=3 {
+            door.close("work-room", "demo", &format!("lane/unrelated-{i}"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .expect("warm unrelated close");
+        }
+        append_act(&room_path, "act00002", "lane/beta");
+        door.close("work-room", "demo", "lane/beta", "2222222222222222222222222222222222222222")
+            .expect("warm appended close");
+        door.close("work-room", "demo", "lane/unrelated-4", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .expect("warm post-append close");
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+
+        assert!(
+            warm_rchar < 512 * 1024,
+            "5 warm ActCloseDoor::close calls over {file_len}-byte room read {warm_rchar} B (must be < 512 KiB)"
+        );
+
+        let ack_log = std::fs::read_to_string(store.ack_path("work-room")).unwrap_or_default();
+        assert!(ack_log.contains("act00001"), "cold ACT row acked: {ack_log}");
+        assert!(ack_log.contains("act00002"), "appended ACT row acked: {ack_log}");
+
+        // Rewrite/truncation must drop stale cached ACT rows and see the new file cleanly.
+        std::fs::write(&room_path, "").unwrap();
+        append_act(&room_path, "act00003", "lane/gamma");
+        door.close("work-room", "demo", "lane/gamma", "3333333333333333333333333333333333333333")
+            .expect("post-truncate close");
+        let ack_after = std::fs::read_to_string(store.ack_path("work-room")).unwrap_or_default();
+        assert!(ack_after.contains("act00003"), "post-truncate ACT row acked: {ack_after}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn act_close_only_acks_open_refusals_for_the_landed_lane() {
+        use fleetd_chat::store::ChatStore;
+        let root = std::env::temp_dir().join(format!("g5-landtell-actclose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (chat, state, global) = (root.join("chat"), root.join("state"), root.join("global"));
+        std::fs::create_dir_all(&chat).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        fleetd_chat::machinekey::ensure(&state).unwrap();
+        std::fs::write(chat.join(".roster.json"), r#"{"ann":{},"bob":{}}"#).unwrap();
+
+        let room = "shop-room";
+        let poster = super::room_post(&chat, &state);
+        let post = |key: &str, text: &str| poster.post(room, text, key).unwrap();
+
+        post("k-conflict-b", "[ACT] @bob fleet land, shop: not landed: lane/b (11111111): it conflicts with main in a.rs (changed there by lane/a)\nnext: merge main into the branch, commit, and enter again");
+        post("k-taken-out", "[ACT] @ann fleet land, shop: lane/a went out of main by 22222222: dee: it is slow. Next: commit the cure on THE SAME branch lane/a and enter it: the door then brings the whole change back with it.");
+        post("k-hunted", "[ACT] @ann fleet land, shop: lane/a makes the test t/slow red and is still on main. Next: enter its cure, or fleet land undo lane/a WHY");
+        post("k-pre-blocked", "[ACT] @ann fleet land, shop: not landed: lane/a (33333333): the type check is red on the merged tree deadbeef\nnext: read fab job 1, cure it, commit, and enter again");
+        post("k-pre-done", "[ACT] @ann fleet land, shop: not landed: lane/a (44444444): the check behind main is red on the merged tree deadbeef\nnext: read fab job 2, cure it, commit, and enter again");
+        post("k-tilde", "[ACT] @ann fleet land, shop: not landed: lane/a~2 (55555555): its failure would be silent or permanent (guard)\nnext: read it first");
+        post("k-open-refusal", "[ACT] @ann fleet land, shop: not landed: lane/a (66666666): its failure would be silent or permanent (guard)\nnext: a seat of another family reads it");
+        post("k-open-replaced", "[ACT] @ann fleet land, shop: not landed: lane/a (77777777): a newer commit of this branch is handed in, and this one goes in no more");
+
+        let store = ChatStore::new(&chat, &state).with_settings_root(&global);
+        let rows = fleetd_chat::read::read_room_all(&store, room).unwrap();
+        let id_of = |needle: &str| -> String {
+            rows.iter()
+                .find(|r| r.text.as_deref().is_some_and(|t| t.contains(needle)))
+                .and_then(|r| r.id.clone())
+                .unwrap_or_else(|| panic!("missing row containing {needle}"))
+        };
+        let conflict_b = id_of("(11111111)");
+        let taken_out = id_of("went out of main by 22222222");
+        let hunted = id_of("makes the test t/slow red");
+        let pre_blocked = id_of("(33333333)");
+        let pre_done = id_of("(44444444)");
+        let tilde = id_of("(55555555)");
+        let open_refusal = id_of("(66666666)");
+        let open_replaced = id_of("(77777777)");
+
+        let settings = fleetd_chat::settings::Settings::new(&global);
+        let acker = fleetd_chat::ackop::Acker { store: &store, settings: &settings };
+        let (_, notes, rc) = acker.render_with(
+            &[pre_blocked.clone(), "blocked".into()],
+            "ann",
+            Some("waiting on rebase"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(rc, 0, "pre-ack blocked failed: {notes:?}");
+        let (_, notes, rc) = acker.render_with(
+            &[pre_done.clone(), "done".into(), "--task".into(), "task/99".into()],
+            "ann",
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(rc, 0, "pre-ack done --task failed: {notes:?}");
+
+        let door = super::act_close(&chat, &state, &global);
+        let sha1 = "abcdef1234567890";
+        door.close(room, "shop", "lane/a", sha1).unwrap();
+
+        let (acts, fault) = fleetd_chat::pending::ack_acts_shared(&store, room);
+        assert!(fault.is_none(), "unexpected ack fault: {fault:?}");
+        let acks_for = |rid: &str| -> Vec<&serde_json::Map<String, serde_json::Value>> {
+            acts.iter().filter(|a| a.get("ack").and_then(|v| v.as_str()) == Some(rid)).collect()
+        };
+
+        assert!(acks_for(&conflict_b).is_empty(), "conflict refusal for lane/b naming (changed there by lane/a) must NOT be acked: {:?}", acks_for(&conflict_b));
+        assert!(acks_for(&taken_out).is_empty(), "TakenOut alert for lane/a must NOT be acked: {:?}", acks_for(&taken_out));
+        assert!(acks_for(&hunted).is_empty(), "Hunted alert for lane/a must NOT be acked: {:?}", acks_for(&hunted));
+        assert!(acks_for(&tilde).is_empty(), "lane/a~2 refusal must NOT be acked when lane/a lands: {:?}", acks_for(&tilde));
+
+        let blocked_acks = acks_for(&pre_blocked);
+        assert_eq!(blocked_acks.len(), 1, "already-blocked refusal must NOT get a duplicate/overwriting ack: {blocked_acks:?}");
+        assert_eq!(blocked_acks[0].get("ackstate").and_then(|v| v.as_str()), Some("blocked"));
+
+        let pre_done_acks = acks_for(&pre_done);
+        assert_eq!(pre_done_acks.len(), 1, "already-done refusal must NOT get a duplicate/overwriting ack: {pre_done_acks:?}");
+        assert_eq!(pre_done_acks[0].get("evidence").and_then(|v| v.get("task")).and_then(|v| v.as_str()), Some("task/99"));
+
+        for (label, rid) in [("open refusal", &open_refusal), ("open say_replaced", &open_replaced)] {
+            let got = acks_for(rid);
+            assert_eq!(got.len(), 1, "{label} should be acked once: {got:?}");
+            assert_eq!(got[0].get("from").and_then(|v| v.as_str()), Some("ann"));
+            assert_eq!(got[0].get("ackstate").and_then(|v| v.as_str()), Some("done"));
+            assert_eq!(got[0].get("evidence").and_then(|v| v.get("sha")).and_then(|v| v.as_str()), Some(sha1));
+        }
+
+        // A second landing of the same lane must not duplicate/overwrite the first landing's acks.
+        let before_count = acts.len();
+        door.close(room, "shop", "lane/a", "fedcba0987654321").unwrap();
+        let (acts_after, fault_after) = fleetd_chat::pending::ack_acts_shared(&store, room);
+        assert!(fault_after.is_none(), "unexpected ack fault: {fault_after:?}");
+        assert_eq!(acts_after.len(), before_count, "second close must not append duplicate acks: {acts_after:?}");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

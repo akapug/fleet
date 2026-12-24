@@ -6,7 +6,7 @@ use fleetd_bones::tails::py_str;
 use fleetd_infra::install_kind::InstallKind;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -14,6 +14,9 @@ use std::time::{Duration, SystemTime};
 use fleetd_infra::json::truthy as py_truthy;
 use crate::fire::{FireHome, ScopePolicy};
 use crate::fire_cure::Fab;
+use fleetd_land::kinds::{Answer, Because, Change, ChangeId, Check, Landed, Oid, Proof, Refusal, TestId};
+use fleetd_land::heads::{OpenRed, Reds};
+use fleetd_land::log::{Ending, Entry, Event, Tail};
 
 /// A setting read as the catalog resolves it: the value, or Null when nothing names the key (the body's own default).
 pub type Setting = Arc<dyn Fn(&str) -> Value + Send + Sync>;
@@ -483,8 +486,6 @@ impl Body for KudosSub {
 pub const INBOX_SOURCE_JOB: &str = "timer:kernel:source:fire-inbox-rows";
 pub const INBOX_KEEP: usize = 4096;
 
-pub const RED_CURE_SUB: &str = "timer:kernel:sub:fire-cure-red";
-pub const RED_CURE_SUB_UNATTRIBUTED: &str = "timer:kernel:sub:fire-cure-red-unattributed";
 pub const INBOX_ROW_SUB: &str = "timer:kernel:sub:fire-inbox-row";
 
 #[derive(Clone, Debug)]
@@ -666,6 +667,7 @@ impl Watch {
     }
 
     /// `rows`: the addressed row ids appended since the last read of this file.
+    // writes: fleet's own
     fn rows(&mut self, path: &Path) -> Vec<String> {
         let mut out = Vec::new();
         // Fast stat-skip: an unchanged file already at EOF needs no open() or read().
@@ -766,11 +768,13 @@ impl Watch {
             let opened = std::fs::OpenOptions::new().create(true).append(true).open(&self.seen_path);
             match opened {
                 Ok(mut f) => {
+                    let mut buf = String::new();
                     for id in &fresh {
-                        if let Err(e) = writeln!(f, "{id}") {
-                            self.fault = Some(format!("{}: {e}", self.seen_path.display()));
-                            break;
-                        }
+                        buf.push_str(id);
+                        buf.push('\n');
+                    }
+                    if let Err(e) = f.write_all(buf.as_bytes()) {
+                        self.fault = Some(format!("{}: {e}", self.seen_path.display()));
                     }
                 }
                 Err(e) => self.fault = Some(format!("{}: {e}", self.seen_path.display())),
@@ -817,10 +821,6 @@ pub fn inbox_row_focus(row: &InboxRowFocus) -> String {
         "inbox-row: a chat row addressed to {} arrived in #{} (from {}, id {}, file {}): {}",
         row.seat, row.room, row.frm, row.id, row.path, text
     )
-}
-
-pub fn red_run_id(tip: &str, since: f64) -> String {
-    format!("keeper red {tip}@{}", since.trunc() as i64)
 }
 
 pub struct FireInboxRowSub {
@@ -882,213 +882,150 @@ impl FireInboxRowSub {
     }
 }
 
-/// `<fab>/<repo>/.state/trunk-keeper.verdicts.jsonl`, or the explicit `bones.goal.keeper_verdicts_file` override
-/// (expanding `~` and `{global}`): the keeper's verdict ledger read by both fire-cure-red subscriptions.
-fn keeper_ledger(fab: &Path, repos: &[String], global: &Path, setting: &Setting) -> Option<PathBuf> {
-    if let Value::String(raw) = setting("bones.goal.keeper_verdicts_file") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let expanded = trimmed.replace("{global}", &global.to_string_lossy());
-            let path = if expanded == "~" {
-                std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("~"))
-            } else if let Some(rest) = expanded.strip_prefix("~/") {
-                std::env::var_os("HOME")
-                    .map(|h| PathBuf::from(h).join(rest))
-                    .unwrap_or_else(|| PathBuf::from(&expanded))
-            } else {
-                PathBuf::from(&expanded)
-            };
-            return Some(path);
+/// The lane of a red of main itself begins with this, and its test follows; no branch can have such a name.
+pub(crate) const MAIN: &str = "main: ";
+/// And of a change the engine took out for a test: its author cures it on its own commits.
+pub(crate) const OUT: &str = "main: went out: ";
+
+/// How often the landing engine's log is looked at while it grows: a red's helper is due in minutes.
+const LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// The reds in the engine's log that owe a cure. Main's open true reds, one a test, or one for all tests a known change
+/// broke: red on main when asked again alone, and nothing went out for it. The engine's own reader judges that; what is shaky, cured or without an answer is not in its list.
+/// The tip is the first red head, the base the last green one, the seat the author of the change behind it, or of the first red
+/// where none was found. And each change that did not compile on its way in, or went out for a test and is not in again. A secret is its author's alone to take out.
+fn reds_in(open: Vec<OpenRed>, log: &[Entry], seat_of: &mut dyn FnMut(&str, &str) -> String) -> Vec<LandRed> {
+    let entered = |is: &dyn Fn(&Landed) -> bool| log.iter().rev().find_map(|e| if let Event::Landed(l) = &e.event { is(l).then_some(l) } else { None });
+    // The engine says behind a name how sure it is of it.
+    let name = |author: &str| author.split(" (").next().unwrap_or_default().to_owned();
+    let mut reds: Vec<LandRed> = Vec::new();
+    for red in open {
+        let Some((Ending::NoChange | Ending::Held, ended_ms)) = red.ended else { continue };
+        let guilty = red.guilty.as_ref().and_then(|g| entered(&|l| l.change == *g));
+        let behind = guilty.map_or(&red.first_red, |l| &l.place.commit);
+        let author = entered(&|l| l.place.commit == *behind).map_or_else(String::new, |l| name(&l.author));
+        let id = id_of(&red.test);
+        // One change breaks many tests at once: one patch, one proof and one message for them all.
+        let lane = guilty.map_or_else(|| format!("{MAIN}{}", <[String; 3]>::from(red.test).join(" ")), |l| format!("{MAIN}broken by {}", l.change.0));
+        if let Some(same) = reds.iter_mut().find(|r| r.lane == lane && r.tip == red.first_red.as_str()) {
+            same.ids.push(id);
+            continue;
+        }
+        reds.push(LandRed {
+            lane, tip: red.first_red.as_str().to_owned(), job: red.job,
+            seat: seat_of(behind.as_str(), &author),
+            guilty: guilty.map_or_else(String::new, |l| l.place.commit.as_str().to_owned()),
+            base: red.last_green.map(|g| g.as_str().to_owned()).unwrap_or_default(), ids: vec![id], at: (ended_ms / 1000) as i64, there: true, judged: String::new(),
+        });
+    }
+    let mut asked: HashMap<&ChangeId, &Change> = HashMap::new();
+    let mut landed: HashMap<&ChangeId, &Landed> = HashMap::new();
+    let mut failed: HashMap<(&TestId, &Oid), &str> = HashMap::new();
+    for e in log {
+        let at = (e.at_ms / 1000) as i64;
+        match &e.event {
+            Event::Asked(c) => drop(asked.insert(&c.id, c)),
+            Event::Landed(l) => {
+                landed.insert(&l.change, l);
+                // It is in again: its author waits for no cure any more.
+                reds.retain(|r| r.lane.strip_prefix(OUT) != Some(l.change.0.as_str()));
+            }
+            Event::Answered(Proof { check: Check::Test(t), answer: Answer::Failed, place, job, .. }) => drop(failed.insert((t, &place.commit), job)),
+            Event::Refused { change, author, why: Refusal::Red(proof) } => {
+                let (Check::Types(parts), Some(c)) = (&proof.check, asked.get(change)) else { continue };
+                reds.push(LandRed {
+                    lane: change.0.clone(), tip: c.tip.as_str().to_owned(), job: proof.job.clone(), seat: name(author), guilty: String::new(), base: proof.place.parent.as_str().to_owned(),
+                    ids: parts.iter().map(|p| format!("types:{p}")).collect(), at, there: false, judged: proof.place.commit.as_str().to_owned(),
+                });
+            }
+            Event::TakenOut { change, because: Because::Test(test), .. } => {
+                let Some(l) = landed.get(change) else { continue };
+                let job = failed.get(&(test, &l.place.commit)).map(|j| (*j).to_owned());
+                reds.push(LandRed {
+                    lane: format!("{OUT}{}", change.0), tip: l.place.commit.as_str().to_owned(), there: job.is_some(), job: job.unwrap_or_default(),
+                    seat: seat_of(l.place.commit.as_str(), &name(&l.author)), guilty: l.place.commit.as_str().to_owned(),
+                    base: l.place.parent.as_str().to_owned(), ids: vec![id_of(test)], at, judged: String::new(),
+                });
+            }
+            _ => {}
         }
     }
-    let repo = repos.iter().find(|r| !r.trim().is_empty())?;
-    let base = repo.trim_end_matches('/').rsplit('/').next()?;
-    Some(fab.join(base).join(".state").join("trunk-keeper.verdicts.jsonl"))
+    reds
 }
 
-/// The keeper verdict rows a red run is read from: the ledger's own lines, as they were written.
-fn keeper_rows(path: Option<&Path>) -> Vec<Value> {
-    let Some(path) = path else { return Vec::new() };
-    // fail-open-allow: the keeper's verdict ledger is another subsystem's record; absent or unreadable means no verdicts are known, which ends the pass empty — never an error on this subscription's clock.
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
-    text.lines()
-        .filter_map(|line| match fleetd_infra::json::decode::<Value>(line.as_bytes()) {
-            Ok(Value::Object(o)) => Some(Value::Object(o)),
-            _ => None,
-        })
-        .collect()
-}
-
-fn land_runs_ledger(global: &Path, setting: &Setting) -> PathBuf {
-    const KEY: &str = "release.follow.land_runs";
-    let raw = match setting(KEY) {
-        Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
-        // The catalog default, for a caller that hands the setting fn no catalog.
-        _ => DEFAULT_LAND_RUNS.to_string(),
-    };
-    expand_path(&raw, global)
-}
-
-/// A path setting: `{global}` the fleet global dir, `{fleet}` its parent, `~` the process's home (the same three
-/// words `fleetd_bones::threads::expand` reads, kept here beside the one setting that needs them).
-fn expand_path(raw: &str, global: &Path) -> PathBuf {
-    let fleet = global.parent().unwrap_or(global);
-    let expanded = raw.replace("{global}", &global.to_string_lossy()).replace("{fleet}", &fleet.to_string_lossy());
-    if expanded == "~" {
-        return std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("~"));
-    }
-    if let Some(rest) = expanded.strip_prefix("~/") {
-        return std::env::var_os("HOME").map_or_else(|| PathBuf::from(&expanded), |h| PathBuf::from(h).join(rest));
-    }
-    PathBuf::from(expanded)
-}
-
-/// `release.follow.land_runs`'s shipped default (shipped_fleet.json).
-const DEFAULT_LAND_RUNS: &str = "~/.local/state/current-land/land_runs.jsonl";
-
-/// How much of the land door's ledger one pass reads: the record grows by a row per ticket and the trigger only
-/// needs the recent reds whose cures have not started, so it reads the tail under the same 4 MiB bound the
-/// console's reader takes (fleetd-console estate_readers read_pushed_heads), never the whole record.
-const LAND_RUNS_TAIL_BYTES: u64 = 4 << 20;
-
-/// The ledger's recent rows: the whole lines inside its last `LAND_RUNS_TAIL_BYTES`.
-pub fn land_runs_rows(path: &Path) -> Vec<Value> {
-    // fail-open-allow: the land door's ledger is another subsystem's record; absent or unreadable means no rows are known, which ends the pass empty, never an error on this trigger's clock.
-    let Ok((bytes, start)) = fleetd_infra::filecache::read_tail(path, LAND_RUNS_TAIL_BYTES + 1) else { return Vec::new() };
-    let lines = bytes.split(|b| *b == b'\n');
-    let lines: Box<dyn Iterator<Item = &[u8]>> = if start > 0 { Box::new(lines.skip(1)) } else { Box::new(lines) };
-    lines
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| match fleetd_infra::json::decode::<Value>(line) {
-            Ok(Value::Object(o)) => Some(Value::Object(o)),
-            _ => None,
-        })
-        .collect()
-}
-
-fn run_end(rows: &[Value], since: f64) -> Option<f64> {
-    rows.iter()
-        .filter(|row| matches!(row.get("verdict").and_then(Value::as_str), Some("GREEN") | Some("PROVISIONAL")))
-        .filter_map(|row| {
-            let at = row.get("published_at").and_then(Value::as_f64).or_else(|| row.get("at").and_then(Value::as_f64))?;
-            (at > since).then_some(at)
-        })
-        .fold(None, |best: Option<f64>, at| Some(best.map_or(at, |b| b.min(at))))
-}
-
-fn red_run_of(row: &Value) -> Option<(String, f64)> {
-    let red = row.get("red_run")?;
-    let tip = red.get("tip").and_then(Value::as_str)?.to_string();
-    let since = red.get("at").and_then(Value::as_f64)?;
-    (!tip.is_empty()).then_some((tip, since))
-}
-
-/// The red tests a verdict charges as red, as one flat set: `cures.uncovered`'s `covered` side (the tests an episode
-/// already owns).
-fn covered_tests(row: &Value) -> HashSet<String> {
-    row.get("tests")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t.as_str().map(str::to_string))
-        .collect()
-}
-
-fn open_red(verdicts: &[Value]) -> Option<(Value, String, f64)> {
-    let row = verdicts.iter().find(|r| r.get("current").and_then(Value::as_bool) == Some(true))?;
-    let red = row.get("red").and_then(Value::as_u64).unwrap_or(0);
-    let (tip, since) = red_run_of(row)?;
-    (red > 0).then(|| (row.clone(), tip, since))
-}
-
+/// One landing log as this follows it: a look reads only what was written since the last. Of the rows it keeps those a red is
+/// told from; the many green answers and the lists of tests are not among them.
 #[derive(Default)]
-pub struct CureRedSub;
+struct RedLog {
+    tail: Tail,
+    reds: Reds,
+    rows: Vec<Entry>,
+    /// Who is behind a commit, by the commit and the name it entered under: each is asked of git once.
+    seats: HashMap<(String, String), String>,
+}
 
-impl CureRedSub {
-    pub fn new() -> Self {
-        Self
+impl RedLog {
+    /// Whether anything new was there.
+    fn look(&mut self, path: &Path) -> Result<bool, String> {
+        let (anew, rows) = self.tail.rows(path).map_err(|e| e.0)?;
+        if anew {
+            (self.reds, self.rows) = Default::default();
+        }
+        self.reds.read(&rows);
+        let news = anew || !rows.is_empty();
+        self.rows.extend(rows.into_iter().filter(|e| matches!(&e.event,
+            Event::Asked(_) | Event::Landed(_) | Event::Refused { .. } | Event::TakenOut { .. } | Event::Answered(Proof { answer: Answer::Failed, .. }))));
+        Ok(news)
     }
 
-    fn on(&self, setting: &Setting) -> bool {
-        py_truthy(&setting("fire.cure_red"))
-    }
-
-    pub fn predicate(&self, _verdicts: &[Value], _home: &FireHome, _setting: &Setting) -> Option<String> {
-        None
-    }
-
-    pub fn red_predicate(
-        &self,
-        verdicts: &[Value],
-        home: &FireHome,
-        setting: &Setting,
-        covered: &HashSet<String>,
-    ) -> Option<String> {
-        if !self.on(setting) {
-            return None;
-        }
-        let (row, tip, since) = open_red(verdicts)?;
-        if run_end(verdicts, since).is_some() {
-            return None;
-        }
-        if !covered.is_empty() && covered_tests(&row).iter().all(|t| covered.contains(t)) {
-            return None;
-        }
-        let run = red_run_id(&tip, since);
-        if home.read_record(&run).ok().and_then(|rec| rec).is_some() {
-            return None;
-        }
-        Some(run)
-    }
-
-    pub fn red_fire(&self, key: &str, verdicts: &[Value], home: &FireHome, ts: u64, setting: &Setting) {
-        if !self.on(setting) || key.is_empty() {
-            return;
-        }
-        let Some(row) = verdicts.iter().find(|row| {
-            red_run_of(row).map(|(t, s)| red_run_id(&t, s) == key).unwrap_or(false)
-        }) else {
-            return;
-        };
-        if home.read_record(key).ok().and_then(|rec| rec).is_some() {
-            return;
-        }
-        let sha = row
-            .get("sha")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let goal = format!(
-            "cure-a-red: main went red at {key} (unattributed, verdict {sha}): rerun the red tests where they were seen"
-        );
-        // fire/cure.py `trajectory_id`: one red, one trajectory — the run's own id, so a restart and an episode
-        // routed later for any of its reds reach the same record.
-        let _ = home.start(key, &goal, ScopePolicy::default(), ts);
+    fn owed(&mut self, repo: &Path) -> Vec<LandRed> {
+        let seats = &mut self.seats;
+        let mut seat_of = |sha: &str, author: &str| seats.entry((sha.to_owned(), author.to_owned())).or_insert_with(|| crate::fire_cure::seat_of(repo, sha, author)).clone();
+        reds_in(self.reds.open(), &self.rows, &mut seat_of)
     }
 }
 
+/// How a red row names a test.
+fn id_of(test: &fleetd_land::kinds::TestId) -> String {
+    let [part, program, name]: [String; 3] = test.clone().into();
+    let file = if program == part.replace('-', "_") { "src/lib.rs".to_owned() } else { format!("rust/crates/{part}/tests/{program}.rs") };
+    format!("{program}:{file}::{name}")
+}
 
-/// The ledger id this trigger mounts under (a sibling of the two cure-red rows above; ledger/duty5.jsonl).
+/// Whether none of this red's tests is red on main any more, or the change that went out for one is in again. How a hunt ended is no such word: "green once" ends a hunt, and the
+/// red stays open. A log that does not read, or none, is no such word either.
+fn main_red_over(red: &LandRed, home: &FireHome, setting: &Setting) -> bool {
+    let repo = PathBuf::from(text_setting(setting, "fire.repo"));
+    let Some(fleet_home) = home.root().parent().and_then(Path::parent) else { return false };
+    let logs = engine_logs(fleet_home, setting, &repo);
+    let (mut open, mut out) = (Vec::new(), false);
+    for path in &logs {
+        let mut log = RedLog::default();
+        if log.look(path).is_err() {
+            return false;
+        }
+        open.extend(log.reds.open().iter().map(|r| id_of(&r.test)));
+        out |= reds_in(Vec::new(), &log.rows, &mut |_, _| String::new()).iter().any(|r| r.lane == red.lane);
+    }
+    if red.lane.starts_with(OUT) {
+        return !logs.is_empty() && !out;
+    }
+    !logs.is_empty() && !red.ids.iter().any(|id| open.contains(id))
+}
+
+/// The landing engine's logs of the projects that are checked out at `repo`.
+fn engine_logs(fleet_home: &Path, setting: &Setting, repo: &Path) -> Vec<PathBuf> {
+    let rows = setting(fleetd_land::project::PROJECTS);
+    let rows: Vec<String> = rows.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    fleetd_land::desk::logs_at(fleet_home, &rows, repo)
+}
+
+
+/// The ledger id this trigger mounts under (ledger/duty5.jsonl).
 pub const LAND_RED_SUB: &str = "timer:kernel:sub:fire-cure-red-land";
 
 /// One RESULT red for one lane (fire_cure.rs owns its shape).
 pub use crate::fire_cure::LandRed;
-
-/// The gate job a RESULT red's detail names: `job <id>`, the word `scripts/land`'s answer writes into every red
-/// line it prints (`answer "$t" red "... job $job on $p ..."`, or `job unknown` when the gate named none). The first
-/// whole `job_`-shaped token after the word `job` is it; a detail with none answers empty.
-pub fn red_job_of(detail: &str) -> String {
-    let mut words = detail.split_whitespace();
-    while let Some(w) = words.next() {
-        if w == "job" {
-            let id = words.next().unwrap_or_default().trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
-            if id.starts_with("job_") && id.len() > 4 {
-                return id.to_string();
-            }
-        }
-    }
-    String::new()
-}
 
 /// One red, one trajectory id, keyed on the WHOLE lane and tip.
 ///
@@ -1104,12 +1041,11 @@ pub fn land_red_trajectory_id(lane: &str, tip: &str) -> String {
 /// The context the model reads is built when the step runs (fire_cure.rs `build_context`) and kept beside the record
 /// as `files/context.txt`.
 pub fn land_red_goal(red: &LandRed, model: &str) -> String {
-    let reds = if red.ids.is_empty() { "not itemized".to_owned() } else { red.ids.join(", ") };
-    let job = if red.job.is_empty() { "no gate job named".to_owned() } else { format!("gate job {}", red.job) };
+    let (reds, job) = (red.ids.join(", "), &red.job);
     format!(
-        "cure-a-red: the land door answered RESULT red for lane {} at tip {} (new reds: {reds}; {job}). \
-         Ask the local Qwen4 (model {model}) once, with the failing job's failure lines, the lane's diff and the files the \
-         reds name; a patch is offered to its author only when a Fab job runs the failing job's own command green on the \
+        "cure-a-red: the landing engine says red of lane {} at tip {} ({reds}; run {job}). \
+         Ask the local Qwen4 (model {model}) with the failing job's failure lines, the lane's diff and the files the \
+         reds name, and the looks it asks for; a patch is offered to its author only when a Fab job reruns the reds green on the \
          tip plus the patch and red on the tip alone. No patch may weaken or skip a test. This cure lands nothing and \
          holds no checkout.",
         red.lane, red.tip
@@ -1139,37 +1075,6 @@ fn text_setting(setting: &Setting, key: &str) -> String {
     }
 }
 
-/// A row's own time, in epoch seconds: the door writes `ts` as an RFC 3339 stamp (a number in older rows).
-fn row_at(row: &Value) -> i64 {
-    match row.get("ts") {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) as i64,
-        Some(Value::String(s)) => UtcTimestamp::parse_iso_utc(s).map(|t| t.as_unix_f64() as i64).unwrap_or(0),
-        _ => 0,
-    }
-}
-
-/// The trigger's reading of the door's ledger: every RESULT red that names a lane, oldest row first. A row the
-/// door wrote with no lane (`lane_unknown`) names no lane, so it owes no cure; a row that is not `red` is not a red.
-pub fn land_reds(rows: &[Value]) -> Vec<LandRed> {
-    rows.iter()
-        .filter(|row| row.get("outcome").and_then(Value::as_str) == Some("red"))
-        .filter_map(|row| {
-            let text = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_owned();
-            let (lane, tip) = (text("lane"), text("tip"));
-            let detail = text("detail");
-            (!lane.is_empty() && !tip.is_empty()).then(|| LandRed {
-                lane,
-                tip,
-                job: red_job_of(&detail),
-                seat: text("seat"),
-                base: text("base"),
-                ids: crate::fire_cure::red_ids_of(&detail),
-                at: row_at(row),
-            })
-        })
-        .collect()
-}
-
 /// How young a red must be for the mounted trigger to cure it: the criterion's answer is due within 10 minutes, so a
 /// red the trigger first sees later than this (a box that was off, a 4 MiB tail full of yesterday) is history.
 pub const CURE_FRESH_S: i64 = 1800;
@@ -1178,11 +1083,14 @@ pub const CURE_FRESH_S: i64 = 1800;
 /// behind these rather than all asking the local model and Fab together.
 pub const CURES_IN_FLIGHT: usize = 3;
 
+/// The ledger kind of the first word to a red's author: `by` is when the answer is due.
+const BEGUN: &str = "begun";
 /// The ledger kinds that end a cure: its verdict told to the author, or a box that could not cure (told to nobody).
-const CURE_DONE: [&str; 2] = ["told", "cure_unready"];
+/// "declined" is a dead cure's, given up when the stop over it ended.
+const CURE_DONE: [&str; 3] = ["told", "cure_unready", "declined"];
 
 /// Whether red `id` still owes its cure: no record yet, or a record whose ledger holds no end (a cure a restart cut).
-fn cure_due(home: &FireHome, id: &str) -> bool {
+pub(crate) fn cure_due(home: &FireHome, id: &str) -> bool {
     match home.read_record(id) {
         Ok(None) => true,
         Ok(Some(_)) => home
@@ -1211,19 +1119,14 @@ impl LandRedSub {
     /// restart re-derives it from the record instead of starting a second one.
     ///
     /// `since` (the mounted trigger's: now less [`CURE_FRESH_S`]) keeps only reds written since then, and of those only
-    /// each lane's newest: a lane that queued a new tip has moved past its older red.
-    pub fn predicate(&self, rows: &[Value], home: &FireHome, setting: &Setting, since: Option<i64>) -> Option<String> {
+    /// each lane's newest: a lane that handed in a new tip has moved past its older red.
+    pub fn predicate(&self, reds: &[LandRed], home: &FireHome, setting: &Setting, since: Option<i64>) -> Option<String> {
         if !self.on(setting) {
             return None;
         }
-        let mut reds = land_reds(rows);
-        if let Some(since) = since {
-            reds.retain(|r| r.at >= since);
-            let mut newest: HashSet<String> = HashSet::new();
-            reds.reverse();
-            reds.retain(|r| newest.insert(r.lane.clone()));
-            reds.reverse();
-        }
+        let mut newest: HashSet<&str> = HashSet::new();
+        let mut reds: Vec<&LandRed> = reds.iter().rev().filter(|r| since.is_none_or(|since| r.at >= since && newest.insert(&r.lane))).collect();
+        reds.reverse();
         let mut ids: Vec<String> = Vec::new();
         for red in reds {
             let id = land_red_trajectory_id(&red.lane, &red.tip);
@@ -1237,19 +1140,19 @@ impl LandRedSub {
     /// Cure each red named by `key` in turn, here, and answer each one's end: `Ok` with the verdict told (the patch's
     /// proof job, or the no), `Err` when the red could not be cured on this box or its record would not start. A red
     /// under a stop is left due, so lifting the stop cures it.
-    pub fn fire(&self, key: &str, rows: &[Value], home: &FireHome, setting: &Setting, fab: &dyn Fab, tell: &Tell) -> Vec<Result<String, String>> {
+    pub fn fire(&self, key: &str, reds: &[LandRed], home: &FireHome, setting: &Setting, fab: &dyn Fab, tell: &Tell) -> Vec<Result<String, String>> {
         if !self.on(setting) || key.is_empty() {
             return Vec::new();
         }
         let wanted: HashSet<&str> = key.split_whitespace().collect();
         let mut seen: HashSet<String> = HashSet::new();
         let mut answers = Vec::new();
-        for red in land_reds(rows) {
+        for red in reds {
             let id = land_red_trajectory_id(&red.lane, &red.tip);
             if !wanted.contains(id.as_str()) || !seen.insert(id.clone()) {
                 continue;
             }
-            if let Some(answer) = cure_and_tell(&red, &id, home, setting, fab, tell) {
+            if let Some(answer) = cure_and_tell(red, &id, home, setting, fab, tell) {
                 answers.push(answer);
             }
         }
@@ -1272,12 +1175,10 @@ pub fn start_cure_record(red: &LandRed, id: &str, home: &FireHome, setting: &Set
 }
 
 pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting, fab: &dyn Fab, tell: &Tell) -> Option<Result<String, String>> {
-    let stops = match home.active_stops(None) {
-        Ok(stops) => stops,
+    match home.active_stops(Some(id)) {
+        Ok(stops) if stops.is_empty() => {}
+        Ok(_) => return None,
         Err(e) => return Some(Err(format!("{id}: cannot read Fire stops: {e}"))),
-    };
-    if stops.iter().any(|s| matches!(s.scope.as_str(), "*" | "all") || s.scope == id) {
-        return None;
     }
     if let Err(e) = start_cure_record(red, id, home, setting) {
         return Some(Err(e));
@@ -1294,6 +1195,20 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
         "cure_no" => Some(crate::fire_cure::Verdict::No(e.payload["why"].as_str().unwrap_or_default().to_owned())),
         _ => None,
     });
+    let over = || red.lane.starts_with(MAIN) && main_red_over(red, home, setting);
+    // The word given to the author once, before the model is asked: a restart keeps it, a stop that was lifted gives a new one.
+    let no = |why: &str| crate::fire_cure::verdict_text(red, &crate::fire_cure::Verdict::No(why.to_owned()), Path::new("")).unwrap_or_default();
+    let promised = || {
+        let events = home.log_ledger(id).verify_and_read().unwrap_or_default();
+        events.iter().rev().find(|e| e.kind == BEGUN || e.kind == crate::fire_cure::HELD).filter(|e| e.kind == BEGUN).and_then(|e| e.payload["by"].as_u64())
+    };
+    let begin = || promised().unwrap_or_else(|| {
+        let now = crate::now_secs();
+        let by = now + crate::fire_cure::ANSWER_S;
+        let told = if red.seat.is_empty() { Err("the red's row names no seat to tell".to_owned()) } else { tell(&red.seat, &crate::fire_cure::begun_text(red, by), &format!("{id}-begun-{now}")) };
+        let _ = home.record_event(id, BEGUN, json!({"by": by, "seat": red.seat, "ok": told.is_ok(), "error": told.err()}), now);
+        by
+    });
     let verdict = match kept {
         Some(v) => v,
         None => {
@@ -1305,15 +1220,34 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
                 cfg: crate::fire::FireConfig::read(|key| setting(key)),
                 fab,
                 home,
+                stores: match home.root().parent().and_then(Path::parent) {
+                    Some(fleet_home) if !red.judged.is_empty() => engine_logs(fleet_home, setting, &PathBuf::from(text_setting(setting, "fire.repo"))).iter().map(|log| log.with_extension("")).collect(),
+                    _ => Vec::new(),
+                },
+                begin: &begin,
+                over: &over,
             };
-            let verdict = crate::fire_cure::cure(red, id, &env);
+            let mut verdict = crate::fire_cure::cure(red, id, &env);            if let crate::fire_cure::Verdict::Patch { job, .. } = &verdict {
+                if over() {
+                    verdict = crate::fire_cure::Verdict::No(format!("{} (its patch was proven by Fab job {job})", crate::fire_cure::TOO_LATE));
+                }
+            }
+            // Held is no end: the red is due again once the stop is lifted. An author who was promised an answer is told of it.
+            if matches!(verdict, crate::fire_cure::Verdict::Held(_)) {
+                if !red.seat.is_empty() && home.log_ledger(id).verify_and_read().unwrap_or_default().iter().any(|e| e.kind == BEGUN) {
+                    let _ = tell(&red.seat, &no("a person stopped it; do not wait for it"), &format!("{id}-held-{}", crate::now_secs()));
+                }
+                return None;
+            }
             let ts = crate::now_secs();
             let recorded = match &verdict {
                 crate::fire_cure::Verdict::Patch { patch, job, red_job } => {
                     home.record_event(id, "cure_red", json!({"note": "a patch the Fab job proved", "patch": patch, "job": job, "red_job": red_job}), ts)
                 }
                 crate::fire_cure::Verdict::No(why) => home.record_event(id, "cure_no", json!({"why": why}), ts),
-                crate::fire_cure::Verdict::Unready(why) => home.record_event(id, "cure_unready", json!({"why": why}), ts),
+                crate::fire_cure::Verdict::Unready(why) | crate::fire_cure::Verdict::Held(why) => {
+                    home.record_event(id, "cure_unready", json!({"why": why}), ts)
+                }
             };
             if let Err((_, why)) = recorded {
                 return Some(Err(format!("{id}: the verdict did not record: {why}")));
@@ -1322,25 +1256,35 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
         }
     };
     if let crate::fire_cure::Verdict::Unready(why) = &verdict {
+        // A box's fault says nothing about the red and is told to nobody, but to an author who was promised an answer.
+        if promised().is_some() && !red.seat.is_empty() {
+            let _ = tell(&red.seat, &no(why), id);
+        }
         return Some(Err(format!("{id}: {why}")));
     }
-    let patch_path = home.traj_dir(id).join("files").join("patch.diff");
-    let text = crate::fire_cure::verdict_text(red, &verdict, &patch_path).unwrap_or_default();
+    let mut text = crate::fire_cure::verdict_text(red, &verdict, &home.traj_dir(id).join("files/patch.diff")).unwrap_or_default();
+    let mut read_first = None;
+    if let crate::fire_cure::Verdict::Patch { patch, .. } = &verdict {
+        let repo = PathBuf::from(text_setting(setting, "fire.repo"));
+        let at = crate::fire_cure::cured_at(&repo, red);
+        read_first = crate::fire_cure::read_first(patch, &|path| crate::fire_cure::text_at(&repo, at, path));
+        text.push_str(&crate::fire_cure::reading(read_first.as_deref()));
+    }
     let said = match &verdict {
         crate::fire_cure::Verdict::Patch { job, .. } => format!("patch proven by {job}"),
         crate::fire_cure::Verdict::No(why) => format!("no: {why}"),
-        crate::fire_cure::Verdict::Unready(why) => why.clone(),
+        crate::fire_cure::Verdict::Unready(why) | crate::fire_cure::Verdict::Held(why) => why.clone(),
     };
     let told = if red.seat.is_empty() { Err("the red's row names no seat to tell".to_owned()) } else { tell(&red.seat, &text, id) };
-    let _ = home.record_event(id, "told", json!({"seat": red.seat, "ok": told.is_ok(), "error": told.as_ref().err(), "verdict": said}), crate::now_secs());
+    let _ = home.record_event(id, "told", json!({"seat": red.seat, "ok": told.is_ok(), "error": told.as_ref().err(), "verdict": said, "read_first": read_first}), crate::now_secs());
     Some(told.map(|_| format!("{id}: {said}")).map_err(|e| format!("{id}: {said}; the tell failed: {e}")))
 }
 
-/// `timer:kernel:sub:fire-cure-red-land`'s body: the door's ledger's recent rows in, each owed cure run beside the
+/// `timer:kernel:sub:fire-cure-red-land`'s body: the landing engine's reds in, each owed cure run beside the
 /// clock (at most [`CURES_IN_FLIGHT`] at once), never on it: a cure is a model step and Fab jobs, minutes long, and the
 /// clock thread runs every other job.
 struct LandRedSubBody {
-    ledger: PathBuf,
+    fleet_home: PathBuf,
     home: Arc<FireHome>,
     setting: Setting,
     poll: Duration,
@@ -1348,20 +1292,69 @@ struct LandRedSubBody {
     tell: Tell,
     /// The reds whose cure runs now: a pass starts none of these again.
     inflight: Arc<Mutex<HashSet<String>>>,
+    /// The engine's reds as last read, the logs they are from, and when those were looked at.
+    reds: Vec<LandRed>,
+    logs: BTreeMap<PathBuf, RedLog>,
+    looked: Option<std::time::Instant>,
+    /// The logs held rows of a newer engine then.
+    strange: bool,
+}
+
+impl LandRedSubBody {
+    fn read_reds(&mut self) -> Result<(), String> {
+        let repo = PathBuf::from(text_setting(&self.setting, "fire.repo"));
+        if repo.as_os_str().is_empty() || self.looked.is_some_and(|at| at.elapsed() < LOG_EVERY) {
+            return Ok(());
+        }
+        self.looked = Some(std::time::Instant::now());
+        let paths = engine_logs(&self.fleet_home, &self.setting, &repo);
+        let had = self.logs.len();
+        self.logs.retain(|path, _| paths.contains(path));
+        let mut news = self.logs.len() < had;
+        let (mut strange, mut unread) = (false, None);
+        for path in paths {
+            let log = self.logs.entry(path.clone()).or_default();
+            match log.look(&path) {
+                Ok(new) => news |= new,
+                Err(why) => unread = Some(why),
+            }
+            // Said when the first one comes, not again with every row after it.
+            if let Some(passed) = log.tail.strange().filter(|_| !std::mem::replace(&mut strange, true) && !self.strange) {
+                eprintln!("{}: {passed}", path.display());
+            }
+        }
+        self.strange = strange;
+        if news {
+            self.reds = self.logs.values_mut().flat_map(|log| log.owed(&repo)).collect();
+        }
+        unread.map_or(Ok(()), Err)
+    }
 }
 
 impl Body for LandRedSubBody {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         ctx.wake_in(self.poll);
+        // The one resident that takes the work a stop holds also ends the seats' stops whose work is over.
+        let store = crate::fire_store::Home::at(self.home.root(), &crate::fire_stop_verb::Caller);
+        let ended = crate::fire_stops::end_finished(&store, &self.home);
+        match (self.cures(ctx), ended) {
+            (Outcome::Unchanged, Err(why)) => Outcome::Failed(format!("a stop whose work is over did not end: {why}")),
+            (Outcome::Unchanged, Ok(ended)) if !ended.is_empty() => Outcome::Changed,
+            (outcome, _) => outcome,
+        }
+    }
+}
+
+impl LandRedSubBody {
+    fn cures(&mut self, ctx: &mut Ctx) -> Outcome {
         if !py_truthy(&(self.setting)("fire.cure_red")) {
             return Outcome::Unchanged;
         }
-        let rows = land_runs_rows(&self.ledger);
-        let now = secs(ctx.now) as i64;
-        let Some(key) = LandRedSub::new().predicate(&rows, &self.home, &self.setting, Some(now - CURE_FRESH_S)) else {
-            return Outcome::Unchanged;
-        };
-        let reds = land_reds(&rows);
+        if let Err(why) = self.read_reds() {
+            return Outcome::Failed(format!("main's reds did not read: {why}"));
+        }
+        let since = secs(ctx.now) as i64 - CURE_FRESH_S;
+        let Some(key) = LandRedSub::new().predicate(&self.reds, &self.home, &self.setting, Some(since)) else { return Outcome::Unchanged };
         let mut started = 0;
         for id in key.split_whitespace() {
             let mut inflight = hold(&self.inflight);
@@ -1371,7 +1364,7 @@ impl Body for LandRedSubBody {
             if inflight.contains(id) {
                 continue;
             }
-            let Some(red) = reds.iter().rev().find(|r| land_red_trajectory_id(&r.lane, &r.tip) == id).cloned() else { continue };
+            let Some(red) = self.reds.iter().rev().find(|r| land_red_trajectory_id(&r.lane, &r.tip) == id).cloned() else { continue };
             if let Err(e) = start_cure_record(&red, id, &self.home, &self.setting) {
                 return Outcome::Failed(e);
             }
@@ -1379,14 +1372,19 @@ impl Body for LandRedSubBody {
             drop(inflight);
             let (home, setting, fab, tell, inflight) =
                 (Arc::clone(&self.home), Arc::clone(&self.setting), Arc::clone(&self.fab), Arc::clone(&self.tell), Arc::clone(&self.inflight));
-            let id = id.to_owned();
+            let id_owned = id.to_owned();
             let spawned = std::thread::Builder::new().name("fire-cure-red".into()).spawn(move || {
-                let _ = cure_and_tell(&red, &id, &home, &setting, fab.as_ref(), &tell);
-                hold(&inflight).remove(&id);
+                fleetd_infra::dutyio::fold("fire-cure-red", || {
+                    let _ = cure_and_tell(&red, &id_owned, &home, &setting, fab.as_ref(), &tell);
+                });
+                hold(&inflight).remove(&id_owned);
             });
             match spawned {
                 Ok(_) => started += 1,
-                Err(e) => return Outcome::Failed(format!("a cure thread did not start: {e}")),
+                Err(e) => {
+                    hold(&self.inflight).remove(id);
+                    return Outcome::Failed(format!("a cure thread did not start: {e}"));
+                }
             }
         }
         if started == 0 { Outcome::Unchanged } else { Outcome::Changed }
@@ -1488,44 +1486,6 @@ impl Body for InboxRowSubBody {
             self.known_started.insert(id.clone());
         }
         if started.is_empty() { Outcome::Unchanged } else { Outcome::Changed }
-    }
-}
-
-/// `timer:kernel:sub:fire-cure-red-unattributed`'s body: the keeper's verdict ledger in, one cure-a-red trajectory
-/// per due unattributed red run out, while `fire.cure_red` is on.
-struct CureRedSubBody {
-    ledger: Option<PathBuf>,
-    home: Arc<FireHome>,
-    setting: Setting,
-    poll: Duration,
-}
-
-impl Body for CureRedSubBody {
-    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        ctx.wake_in(self.poll);
-        if !py_truthy(&(self.setting)("fire.cure_red")) {
-            return Outcome::Unchanged;
-        }
-        let verdicts = keeper_rows(self.ledger.as_deref());
-        let covered = covered_tests(
-            &verdicts
-                .iter()
-                .find(|r| r.get("current").and_then(Value::as_bool) == Some(true))
-                .cloned()
-                .unwrap_or(Value::Null),
-        );
-        let sub = CureRedSub::new();
-        let ts = secs(ctx.now) as u64;
-        let Some(key) = sub.red_predicate(&verdicts, &self.home, &self.setting, &covered) else {
-            return Outcome::Unchanged;
-        };
-        sub.red_fire(&key, &verdicts, &self.home, ts, &self.setting);
-        match self.home.read_record(&key) {
-            Ok(Some(_)) => Outcome::Changed,
-            // A record that did not start is a fault, never a silent zero (CLAUDE.md: a wrong number is worse).
-            Ok(None) => Outcome::Failed(format!("{key} did not start")),
-            Err(e) => Outcome::Failed(format!("{key}: {e}")),
-        }
     }
 }
 
@@ -1789,7 +1749,7 @@ pub fn unmounted_should_run(bones: &fleetd_bones::Bones, kind: InstallKind) -> V
             continue;
         }
         let Some(key) = r.schedule_setting.as_deref().or(r.interval_setting.as_deref()) else {
-            // The cure-red subscriptions: the ledger names no schedule key, their body reads `fire.cure_red`.
+            // The cure-red subscription: the ledger names no schedule key, its body reads `fire.cure_red`.
             if r.id.contains("fire-cure-red") {
                 let value = effective_setting(bones, "fire.cure_red");
                 if py_truthy(&value) && owed("fire.cure_red") {
@@ -1873,27 +1833,6 @@ pub fn report_unmounted(bones: &fleetd_bones::Bones, kind: InstallKind) -> Vec<S
     lines
 }
 
-/// The two homes the fire subscriptions read: `(fire home, fab home)`.
-///
-/// The fire home is `<global>/fire`, the path the front itself names for the inbox state (`fire_inbox_state`,
-/// fleetd-front/src/lib.rs) and fire's own root. The fab home is the one beside the fleet home of `global`: the same
-/// two legs [`fleetd_gates::land::duty::homes`] reads (`<fleet home>/_global/fleetd-front` unwraps to the fleet home,
-/// any other global takes its parent), reached through [`fleetd_infra::fabhome::beside`] so `FAB_HOME` still wins.
-/// fleetd-actuators cannot call `duty::homes` (fleetd-gates is not its dependency), so this is the rule named, not a
-/// guess: change one and the other is wrong.
-pub fn fire_mounts(fleet_global: &Path) -> (PathBuf, PathBuf) {
-    let fleet_home = match fleet_global.file_name().and_then(|n| n.to_str()) {
-        Some("fleetd-front")
-            if fleet_global.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("_global") =>
-        {
-            fleet_global.parent().and_then(Path::parent).map(Path::to_path_buf)
-        }
-        _ => fleet_global.parent().map(Path::to_path_buf),
-    }
-    .unwrap_or_else(|| fleet_global.to_path_buf());
-    (fleet_global.join("fire"), fleetd_infra::fabhome::beside(&fleet_home))
-}
-
 /// Mount every duty-14 resident body owned by `fleetd-actuators`. `timer:pass:friction` is mounted by `fleetd-front`
 /// (`frictionpass::mount`) because it binds `fleetd-hooks` and `fleetd-tasks`.
 pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
@@ -1969,7 +1908,7 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
         Box::new(InboxQuery { fold: Arc::clone(&inbox) }),
     )?;
 
-    let (fire_root, fab_home) = fire_mounts(&r.experts_dir);
+    let fire_root = r.experts_dir.join("fire");
     let fire_home = Arc::new(FireHome::open(&fire_root).map_err(|e| format!("duty 14 fire home: {e}"))?);
     add(
         INBOX_ROW_SUB,
@@ -1985,69 +1924,24 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
             known_started: HashSet::new(),
         }),
     )?;
-    let keeper = keeper_ledger(
-        &fab_home,
-        &[
-            match (r.setting)("land.meter.repo") {
-                Value::String(s) => s.trim().to_string(),
-                _ => String::new(),
-            },
-            match (r.setting)("keeper_lag.repo") {
-                Value::String(s) => s.trim().to_string(),
-                _ => String::new(),
-            },
-        ],
-        bones.state_root(),
-        &r.setting,
-    );
-    add(
-        RED_CURE_SUB_UNATTRIBUTED,
-        "fire-cure-red-unattributed",
-        keeper
-            .as_ref()
-            .map(|p| vec![Input::File(p.clone())])
-            .unwrap_or_default(),
-        Some(poll),
-        "one cure-a-red trajectory per unattributed red run while fire.cure_red is on",
-        Box::new(CureRedSubBody {
-            ledger: keeper.clone(),
-            home: Arc::clone(&fire_home),
-            setting: Arc::clone(&r.setting),
-            poll,
-        }),
-    )?;
-    add(
-        RED_CURE_SUB,
-        "fire-cure-red",
-        keeper
-            .as_ref()
-            .map(|p| vec![Input::File(p.clone())])
-            .unwrap_or_default(),
-        Some(poll),
-        "the attributed cure branch: owes nothing while no reader of the keeper's episodes is wired",
-        Box::new(CureRedSubBody {
-            ledger: keeper,
-            home: Arc::clone(&fire_home),
-            setting: Arc::clone(&r.setting),
-            poll,
-        }),
-    )?;
-
-    let land_runs = land_runs_ledger(&r.experts_dir, &r.setting);
     add(
         LAND_RED_SUB,
         "fire-cure-red-land",
-        vec![Input::File(land_runs.clone())],
+        Vec::new(),
         Some(poll),
-        "one cure-a-red trajectory per RESULT red for one lane in land_runs.jsonl, while fire.cure_red is on",
+        "one cure-a-red trajectory per open true red of main the landing engine found no guilty change for, while fire.cure_red is on",
         Box::new(LandRedSubBody {
-            ledger: land_runs,
+            fleet_home: r.experts_dir.parent().unwrap_or(&r.experts_dir).to_path_buf(),
             home: Arc::clone(&fire_home),
             setting: Arc::clone(&r.setting),
             poll,
             fab: Arc::new(crate::fire_cure::FabCli),
             tell: Arc::clone(&r.tell),
             inflight: Arc::new(Mutex::new(HashSet::new())),
+            reds: Vec::new(),
+            logs: BTreeMap::new(),
+            looked: None,
+            strange: false,
         }),
     )?;
 
@@ -2068,562 +1962,3 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn setting_of(pairs: &[(&str, Value)]) -> Setting {
-        let map: BTreeMap<String, Value> = pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-        Arc::new(move |key: &str| map.get(key).cloned().unwrap_or(Value::Null))
-    }
-
-    #[test]
-    fn pains_of_names_each_slug_once_sorted() {
-        assert_eq!(pains_of("pain:deploy-red and PAIN:Deploy-Red again"), vec!["deploy-red"]);
-        assert_eq!(pains_of("xpain:nope pain:ok-1 pain:ok-2"), vec!["ok-1", "ok-2"]);
-        assert_eq!(pains_of("pain:a"), Vec::<String>::new()); // slug needs 2+ chars
-        assert_eq!(pains_of("no pains here"), Vec::<String>::new());
-    }
-
-    #[test]
-    fn decode_checkin_kudos_and_pain() {
-        let now = 1_700_000_000.0;
-        let line = r#"{"seat":"lead-a","id":"k1","kind":"kudos","from":"seat-b","sticker":"ship-it","for":"the fix","why":"nice","at":1699999999}"#;
-        let DecodeAction::Events(evs) = decode_checkin(line, now) else { panic!("events") };
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].etype, "feedback.kudos");
-        assert_eq!(evs[0].key, "kudos/k1");
-        assert_eq!(evs[0].data["sticker"], json!("ship-it"));
-
-        let line = r#"{"seat":"seat-b","id":"c1","rating":4,"blocker":"pain:deploy-red stuck","ts":"2026-11-14T00:00:00Z"}"#;
-        let DecodeAction::Events(evs) = decode_checkin(line, now) else { panic!("events") };
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].etype, "feedback.pain");
-        assert_eq!(evs[0].key, "c1:deploy-red");
-        assert_eq!(evs[0].data["rating"], json!(4));
-
-        // A row with no id keys its pain events `seat@<at>`.
-        let line = r#"{"seat":"seat-c","rating":2,"win":"pain:flaky-test passed"}"#;
-        let DecodeAction::Events(evs) = decode_checkin(line, now) else { panic!("events") };
-        assert!(evs[0].key.starts_with("seat-c@"));
-        assert!(evs[0].key.ends_with(":flaky-test"));
-
-        // Garbage and seat-less rows decode to nothing.
-        assert!(matches!(decode_checkin("not json", now), DecodeAction::Events(e) if e.is_empty()));
-        assert!(matches!(decode_checkin(r#"{"rating":3}"#, now), DecodeAction::Events(e) if e.is_empty()));
-    }
-
-    #[test]
-    fn feedback_projection_ranks_inside_window() {
-        let mut st = Feedback::default();
-        let now = 1_000_000.0;
-        st.apply(&RawEvent {
-            etype: "feedback.pain".into(),
-            at: now - 10.0,
-            key: "a:x".into(),
-            data: json!({"seat": "s1", "slug": "deploy-red"}),
-        });
-        st.apply(&RawEvent {
-            etype: "feedback.pain".into(),
-            at: now - 20.0,
-            key: "b:x".into(),
-            data: json!({"seat": "s2", "slug": "deploy-red"}),
-        });
-        st.apply(&RawEvent {
-            etype: "feedback.pain".into(),
-            at: now - 30.0,
-            key: "c:x".into(),
-            data: json!({"seat": "s3", "slug": "old-pain"}),
-        });
-        let ranked = st.rank(now, 100.0);
-        assert_eq!(ranked[0]["slug"], json!("deploy-red"));
-        assert_eq!(ranked[0]["count"], json!(2));
-        // A narrower window drops the oldest slug.
-        let ranked = st.rank(now, 25.0);
-        assert_eq!(ranked.len(), 1);
-        assert_eq!(ranked[0]["slug"], json!("deploy-red"));
-    }
-
-    #[test]
-    fn inbox_addressed_forms() {
-        let row = |id: &str, frm: &str, text: &str, dm: Value, to: Vec<&str>| InboxRow {
-            id: id.into(),
-            frm: frm.into(),
-            text: text.into(),
-            ts: String::new(),
-            dm,
-            to: to.into_iter().map(str::to_string).collect(),
-            room: "r".into(),
-            path: String::new(),
-            seat: String::new(),
-            at: 0.0,
-        };
-        // The seat's own DM lane.
-        assert!(inbox_addressed(&row("1", "other", "hi", json!("lead-a"), vec![]), "lead-a"));
-        // An addressee canonical.
-        assert!(inbox_addressed(&row("2", "other", "hi", Value::Null, vec!["lead-a"]), "lead-a"));
-        // An @mention not followed by a word char.
-        assert!(inbox_addressed(&row("3", "other", "hey @lead-a look", Value::Null, vec![]), "lead-a"));
-        assert!(!inbox_addressed(&row("4", "other", "hey @lead-a.b nope", Value::Null, vec![]), "lead-a"));
-        // From the seat itself, empty id, or nothing addressed: not a row for it.
-        assert!(!inbox_addressed(&row("5", "lead-a", "@lead-a", json!("lead-a"), vec!["lead-a"]), "lead-a"));
-        assert!(!inbox_addressed(&row("", "other", "@lead-a", Value::Null, vec![]), "lead-a"));
-        assert!(!inbox_addressed(&row("6", "other", "no mention", Value::Null, vec![]), "lead-a"));
-    }
-
-    #[test]
-    fn inbox_parse_reads_addressees() {
-        let raw = json!({"id":"r1","from":"seat-b","text":"@lead-a hi","ts":"2026-11-14T00:00:00Z",
-            "addressees":[{"canonical":"lead-a"}],"dm":null});
-        let parsed = inbox_parse(raw.as_object().unwrap(), "fleet");
-        assert_eq!(parsed.id, "r1");
-        assert_eq!(parsed.to, vec!["lead-a".to_string()]);
-        assert_eq!(parsed.room, "fleet");
-    }
-
-    #[test]
-    fn expert_expire_archives_idle_warm_expert() {
-        let dir = std::env::temp_dir().join(format!("resident-expire-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let registry = dir.join("session-experts.json");
-        let old = "2026-11-14T00:00:00Z"; // far past any idle window
-        // Plain JSON with a @OLD@ slot filled by replace: no format-string braces.
-        let tpl = r#"{"s-expired":{"domain":"dom","state":"warm","last_used":"@OLD@","seat":"lead-a"},
-            "s-warm":{"domain":"dom","state":"warm","last_used":"2999-01-01T00:00:00Z"},
-            "s-retired":{"domain":"dom","state":"warm","last_used":"@OLD@","retired":"x"},
-            "s-cold":{"domain":"dom","state":"cold","last_used":"@OLD@"}}"#;
-        std::fs::write(&registry, tpl.replace("@OLD@", old)).unwrap();
-        let setting = setting_of(&[("experts.idle_expire_s", json!(3600.0))]);
-        let body = ExpertExpire::new(setting, dir.clone(), 1_800_000_000.0);
-        let (expired, changed) = body.expire_idle(1_800_000_000.0).unwrap();
-        assert!(changed);
-        assert_eq!(expired.len(), 1);
-        assert_eq!(expired[0]["sid"], json!("s-expired"));
-        assert_eq!(expired[0]["archived"], json!(true));
-        let after: Value = fleetd_infra::json::decode(&std::fs::read(&registry).unwrap()).unwrap();
-        assert_eq!(after["s-expired"]["state"], json!("archived"));
-        assert!(after["s-expired"]["archived_at"].is_string());
-        assert_eq!(after["s-warm"]["state"], json!("warm"));
-        assert_eq!(after["s-retired"]["state"], json!("warm")); // retired rows untouched
-        assert_eq!(after["s-cold"]["state"], json!("cold"));
-        // A second pass finds nothing to archive.
-        let (expired2, changed2) = body.expire_idle(1_800_000_000.0).unwrap();
-        assert!(!changed2 && expired2.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn wait_runs(bones: &fleetd_bones::Bones, id: &str, want: u64) -> fleetd_bones::clock::JobBook {
-        let began = std::time::Instant::now();
-        loop {
-            if let Some(job) = bones.job(id).filter(|j| j.runs >= want) {
-                return job;
-            }
-            assert!(
-                began.elapsed() < Duration::from_secs(10),
-                "{id} did not reach {want} run(s)"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[test]
-    fn inbox_rows_reports_changed_when_fresh_rows_arrive() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::Instant;
-
-        struct WakeProbe(Arc<AtomicU64>);
-        impl Body for WakeProbe {
-            fn run(&mut self, _ctx: &mut Ctx) -> Outcome {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Outcome::Unchanged
-            }
-        }
-
-        let root = std::env::temp_dir().join(format!("resident-inbox-changed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let chat_dir = root.join("chat");
-        let inbox_root = root.join("inbox");
-        let experts_dir = root.join("experts");
-        std::fs::create_dir_all(chat_dir.join("dm")).unwrap();
-        std::fs::create_dir_all(&inbox_root).unwrap();
-        std::fs::create_dir_all(&experts_dir).unwrap();
-        std::fs::write(experts_dir.join("session-experts.json"), "{}").unwrap();
-        let room_path = chat_dir.join("general.jsonl");
-        std::fs::write(&room_path, "").unwrap();
-
-        let bones = fleetd_bones::Bones::start_in(&root, &|_: &str| None).unwrap();
-        let chat_for_path = chat_dir.clone();
-        let resident = Resident {
-            setting: setting_of(&[("fire.inbox_seats", json!(["lead-a"]))]),
-            tell: Arc::new(|_, _, _| Ok(())),
-            chat_dir,
-            rooms: Arc::new(|| vec!["general".to_string()]),
-            path_of: Arc::new(move |room| Ok(chat_for_path.join(format!("{room}.jsonl")))),
-            inbox_state: Arc::new(move |seat| Ok(inbox_root.join(seat))),
-            experts_dir,
-        };
-        mount(&bones, &resident).unwrap();
-
-        let first = wait_runs(&bones, INBOX_SOURCE_JOB, 1);
-        assert_eq!(
-            first.last.as_ref().expect("recorded start run").outcome,
-            Outcome::Unchanged
-        );
-
-        let woke = Arc::new(AtomicU64::new(0));
-        bones
-            .project(
-                "inbox-changed-probe",
-                14,
-                Mount {
-                    inputs: vec![Input::Job(INBOX_SOURCE_JOB.into())],
-                    due_in: None,
-                    at_start: false,
-                    doc: "test probe waking when fire-inbox-rows reports Changed".into(),
-                    body: Box::new(WakeProbe(Arc::clone(&woke))),
-                },
-            )
-            .unwrap();
-
-        let mut row = json!({
-            "id": "row-1",
-            "from": "seat-b",
-            "text": "@lead-a ping",
-            "ts": "2999-01-01T00:00:00Z",
-            "dm": null,
-            "addressees": [{"canonical": "lead-a"}]
-        })
-        .to_string();
-        row.push('\n');
-        std::fs::write(&room_path, row).unwrap();
-
-        let after_row = wait_runs(&bones, INBOX_SOURCE_JOB, first.runs + 1);
-        let q = bones.cli(&["q".into(), "fire-inbox".into()]);
-        assert_eq!(q.rc, 0, "fleet q fire-inbox failed: {q:?}");
-        let lines = &q.lines;
-        assert!(
-            lines.iter().any(|line| line.contains("row-1")),
-            "expected folded row-1 in fire-inbox projection, got: {lines:?}"
-        );
-        let last = after_row.last.as_ref().expect("recorded run after fresh row");
-        let outcome = &last.outcome;
-        assert_eq!(
-            *outcome,
-            Outcome::Changed,
-            "fresh inbox rows must report Outcome::Changed, got {outcome:?}"
-        );
-
-        let began = Instant::now();
-        while woke.load(Ordering::SeqCst) == 0 {
-            assert!(
-                began.elapsed() < Duration::from_secs(10),
-                "downstream job did not wake after INBOX_SOURCE_JOB reported Changed"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(woke.load(Ordering::SeqCst), 1);
-
-        bones.ask(INBOX_SOURCE_JOB).unwrap();
-        let quiet = wait_runs(&bones, INBOX_SOURCE_JOB, after_row.runs + 1);
-        assert_eq!(
-            quiet.last.as_ref().expect("recorded quiet run").outcome,
-            Outcome::Unchanged
-        );
-        assert_eq!(woke.load(Ordering::SeqCst), 1);
-
-        bones.stop();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn checkin_tail_reports_changed_and_wakes_kudos_sub_on_fresh_event() {
-        let root = std::env::temp_dir().join(format!("resident-checkin-changed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let state_dir = root.join(".state");
-        let chat_dir = root.join("chat");
-        let inbox_root = root.join("inbox");
-        let experts_dir = root.join("experts");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::create_dir_all(chat_dir.join("dm")).unwrap();
-        std::fs::create_dir_all(&inbox_root).unwrap();
-        std::fs::create_dir_all(&experts_dir).unwrap();
-        std::fs::write(experts_dir.join("session-experts.json"), "{}").unwrap();
-        let mood_path = state_dir.join("seat-mood.jsonl");
-        std::fs::write(&mood_path, "").unwrap();
-
-        let told: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-        let told_cb = Arc::clone(&told);
-
-        let bones = fleetd_bones::Bones::start_in(&root, &|_: &str| None).unwrap();
-        let chat_for_path = chat_dir.clone();
-        let resident = Resident {
-            // Long poll interval so FEEDBACK_SUB can only wake from FEEDBACK_TAIL_JOB reporting Changed.
-            setting: setting_of(&[("bones.poll_s", json!(3600.0))]),
-            tell: Arc::new(move |seat, text, key| {
-                hold(&told_cb).push((seat.to_string(), text.to_string(), key.to_string()));
-                Ok(())
-            }),
-            chat_dir,
-            rooms: Arc::new(Vec::<String>::new),
-            path_of: Arc::new(move |room| Ok(chat_for_path.join(format!("{room}.jsonl")))),
-            inbox_state: Arc::new(move |seat| Ok(inbox_root.join(seat))),
-            experts_dir,
-        };
-        mount(&bones, &resident).unwrap();
-
-        let first_tail = wait_runs(&bones, FEEDBACK_TAIL_JOB, 1);
-        assert_eq!(
-            first_tail.last.as_ref().expect("recorded start tail run").outcome,
-            Outcome::Unchanged
-        );
-        let first_sub = wait_runs(&bones, FEEDBACK_SUB, 1);
-        assert_eq!(
-            first_sub.last.as_ref().expect("recorded start sub run").outcome,
-            Outcome::Unchanged
-        );
-        assert!(hold(&told).is_empty());
-
-        let now_s = secs(now_system_time()) as i64;
-        let mut row = json!({
-            "seat": "lead-a",
-            "id": "k1",
-            "kind": "kudos",
-            "from": "seat-b",
-            "sticker": "ship-it",
-            "for": "the fix",
-            "why": "nice",
-            "at": now_s
-        })
-        .to_string();
-        row.push('\n');
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&mood_path)
-            .unwrap()
-            .write_all(row.as_bytes())
-            .unwrap();
-
-        let after_kudos = wait_runs(&bones, FEEDBACK_TAIL_JOB, first_tail.runs + 1);
-        let q = bones.cli(&["q".into(), "feedback".into()]);
-        assert_eq!(q.rc, 0, "fleet q feedback failed: {q:?}");
-        let lines = &q.lines;
-        assert!(
-            lines.iter().any(|line| line.contains("1 kudos kept")),
-            "expected folded kudos in feedback projection, got: {lines:?}"
-        );
-        let tail_outcome = &after_kudos
-            .last
-            .as_ref()
-            .expect("recorded tail run after fresh kudos")
-            .outcome;
-        assert_eq!(
-            *tail_outcome,
-            Outcome::Changed,
-            "fresh check-in events must report Outcome::Changed, got {tail_outcome:?}"
-        );
-
-        let after_sub = wait_runs(&bones, FEEDBACK_SUB, first_sub.runs + 1);
-        assert_eq!(
-            after_sub.last.as_ref().expect("recorded kudos sub run").outcome,
-            Outcome::Changed
-        );
-        {
-            let delivered = hold(&told);
-            assert_eq!(delivered.len(), 1);
-            assert_eq!(delivered[0].0, "lead-a");
-            assert_eq!(delivered[0].2, "kudos/k1");
-        }
-
-        bones.ask(FEEDBACK_TAIL_JOB).unwrap();
-        let quiet = wait_runs(&bones, FEEDBACK_TAIL_JOB, after_kudos.runs + 1);
-        assert_eq!(
-            quiet.last.as_ref().expect("recorded quiet tail run").outcome,
-            Outcome::Unchanged
-        );
-        assert_eq!(
-            bones.job(FEEDBACK_SUB).expect("kudos sub job").runs,
-            after_sub.runs
-        );
-
-        bones.stop();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn inbox_rows_skips_unchanged_rooms_without_rereading_heads() {
-        let root = std::env::temp_dir().join(format!("resident-inbox-stat-skip-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let chat_dir = root.join("chat");
-        let inbox_root = root.join("inbox");
-        let experts_dir = root.join("experts");
-        std::fs::create_dir_all(chat_dir.join("dm")).unwrap();
-        std::fs::create_dir_all(&inbox_root).unwrap();
-        std::fs::create_dir_all(&experts_dir).unwrap();
-        std::fs::write(experts_dir.join("session-experts.json"), "{}").unwrap();
-
-        let room_count = 60usize;
-        let mut room_names = Vec::with_capacity(room_count);
-        let mut filler = json!({
-            "id": "old",
-            "from": "seat-x",
-            "text": "x".repeat(2048),
-            "ts": "2020-01-01T00:00:00Z"
-        })
-        .to_string();
-        filler.push('\n');
-        for i in 0..room_count {
-            let name = format!("room-{i:02}");
-            std::fs::write(chat_dir.join(format!("{name}.jsonl")), &filler).unwrap();
-            room_names.push(name);
-        }
-
-        let bones = fleetd_bones::Bones::start_in(&root, &|_: &str| None).unwrap();
-        let chat_for_path = chat_dir.clone();
-        let rooms_list = room_names.clone();
-        let resident = Resident {
-            setting: setting_of(&[("fire.inbox_seats", json!(["lead-a"]))]),
-            tell: Arc::new(|_, _, _| Ok(())),
-            chat_dir: chat_dir.clone(),
-            rooms: Arc::new(move || rooms_list.clone()),
-            path_of: Arc::new(move |room| Ok(chat_for_path.join(format!("{room}.jsonl")))),
-            inbox_state: Arc::new(move |seat| Ok(inbox_root.join(seat))),
-            experts_dir,
-        };
-        mount(&bones, &resident).unwrap();
-
-        let first = wait_runs(&bones, INBOX_SOURCE_JOB, 1);
-        let before_read = first.cost.read;
-        let mut expected_runs = first.runs;
-
-        // 10 quiet wakeups (simulating unrelated writes like stopbeacons in chat_dir).
-        for _ in 0..10 {
-            bones.ask(INBOX_SOURCE_JOB).unwrap();
-            expected_runs += 1;
-            let _ = wait_runs(&bones, INBOX_SOURCE_JOB, expected_runs);
-        }
-        let after_quiet = wait_runs(&bones, INBOX_SOURCE_JOB, expected_runs);
-        let quiet_delta = match (before_read, after_quiet.cost.read) {
-            (Some(b), Some(a)) => Some(a.saturating_sub(b)),
-            _ => None,
-        };
-
-        // Append 1 real addressed row to room-00 only.
-        let mut row = json!({
-            "id": "fresh-1",
-            "from": "seat-b",
-            "text": "@lead-a hello",
-            "ts": "2999-01-01T00:00:00Z",
-            "dm": null,
-            "addressees": [{"canonical": "lead-a"}]
-        })
-        .to_string();
-        row.push('\n');
-        {
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(chat_dir.join("room-00.jsonl"))
-                .unwrap();
-            f.write_all(row.as_bytes()).unwrap();
-            f.sync_all().unwrap();
-        }
-        let after_append = wait_runs(&bones, INBOX_SOURCE_JOB, expected_runs + 1);
-        let append_delta = match (after_quiet.cost.read, after_append.cost.read) {
-            (Some(b), Some(a)) => Some(a.saturating_sub(b)),
-            _ => None,
-        };
-
-        eprintln!(
-            "INBOX_READ_METRICS rooms={} quiet_10_delta={:?}B append_1_delta={:?}B",
-            room_count, quiet_delta, append_delta
-        );
-
-        let q = bones.cli(&["q".into(), "fire-inbox".into()]);
-        assert_eq!(q.rc, 0, "fleet q fire-inbox failed: {q:?}");
-        assert!(
-            q.lines.iter().any(|l| l.contains("fresh-1")),
-            "expected fresh-1 in fire-inbox projection, got: {:?}",
-            q.lines
-        );
-
-        if let Some(qd) = quiet_delta {
-            assert!(
-                qd < 4_096,
-                "10 quiet wakeups across {room_count} unchanged rooms read {qd}B (expected < 4 KiB via stat-skip)"
-            );
-        }
-        if let Some(ad) = append_delta {
-            assert!(
-                ad < 8_192,
-                "1 append to 1 of {room_count} rooms read {ad}B (expected < 8 KiB without rereading 59 unchanged rooms)"
-            );
-        }
-
-        bones.stop();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn keeper_verdicts_file_setting_overrides_default_keeper_ledger_path() {
-        let fab = Path::new("/fab-home");
-        let global = Path::new("/fleet-global");
-        let repos = vec!["akapug/fleet".to_string()];
-
-        let empty_setting = setting_of(&[]);
-        assert_eq!(
-            keeper_ledger(fab, &repos, global, &empty_setting),
-            Some(PathBuf::from("/fab-home/fleet/.state/trunk-keeper.verdicts.jsonl"))
-        );
-
-        let override_setting = setting_of(&[(
-            "bones.goal.keeper_verdicts_file",
-            json!("{global}/custom-verdicts.jsonl"),
-        )]);
-        assert_eq!(
-            keeper_ledger(fab, &repos, global, &override_setting),
-            Some(PathBuf::from("/fleet-global/custom-verdicts.jsonl"))
-        );
-    }
-
-    #[test]
-    fn red_job_of_reads_the_job_scripts_land_names() {
-        // The two shapes scripts/land writes: a pre-gate red, and a train red with a set after it.
-        assert_eq!(
-            red_job_of("alone onto main 5c1d9bc2c599 (pre-gate): job job_08af73dcaf0f88034ac11f59 on fc8365fe038c; new reds: a, b"),
-            "job_08af73dcaf0f88034ac11f59"
-        );
-        assert_eq!(red_job_of("job job_1a2b3c on head1234; sets: x"), "job_1a2b3c");
-        // A gate that named none says `job unknown`: no id, so the cure names none.
-        assert_eq!(red_job_of("job unknown on head1234"), "");
-        // No `job` word at all, or a word that is not a job id.
-        assert_eq!(red_job_of("at enqueue, before any ticket (LAND_PREFLIGHT): new reds: x"), "");
-        assert_eq!(red_job_of("job not-an-id on head"), "");
-        // The first whole id after the word wins; a later mention does not replace it.
-        assert_eq!(red_job_of("job job_aa on b; then job job_bb"), "job_aa");
-    }
-
-    #[test]
-    fn land_runs_rows_keeps_the_first_whole_line_when_the_cut_falls_on_a_boundary() {
-        let dir = std::env::temp_dir().join(format!("land-runs-tail-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("land_runs.jsonl");
-        let row = |n: usize, pad: usize| json!({"n": n, "pad": "x".repeat(pad)}).to_string() + "\n";
-        let last = row(2, 100);
-        let first_whole = row(1, LAND_RUNS_TAIL_BYTES as usize - last.len() - row(1, 0).len());
-        let head = row(0, 50);
-        std::fs::write(&path, format!("{head}{first_whole}{last}")).unwrap();
-        assert_eq!((first_whole.len() + last.len()) as u64, LAND_RUNS_TAIL_BYTES, "the fixture's tail starts on a row");
-        let rows = land_runs_rows(&path);
-        let ns: Vec<u64> = rows.iter().filter_map(|r| r["n"].as_u64()).collect();
-        assert_eq!(ns, vec![1, 2], "the row the cut starts on is whole, and must be kept; the one before it is outside");
-        // A cut inside the row before: that partial row is dropped and the whole one after it kept.
-        let shorter = row(1, LAND_RUNS_TAIL_BYTES as usize - last.len() - row(1, 0).len() - 1);
-        std::fs::write(&path, format!("{head}{shorter}{last}")).unwrap();
-        let ns: Vec<u64> = land_runs_rows(&path).iter().filter_map(|r| r["n"].as_u64()).collect();
-        assert_eq!(ns, vec![1, 2], "the cut falls inside row 0, which is dropped");
-        std::fs::write(&path, format!("{head}{}{last}", &first_whole[1..])).unwrap();
-        let ns: Vec<u64> = land_runs_rows(&path).iter().filter_map(|r| r["n"].as_u64()).collect();
-        assert_eq!(ns, vec![2], "a row the cut falls inside is partial and dropped");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}

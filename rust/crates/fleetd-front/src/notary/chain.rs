@@ -4,7 +4,9 @@
 //! reused for an unchanged file, or after hashing that prefix again on the same descriptor as the suffix. A tail
 //! match is not proof. An audit starts from byte zero, without the status budget, but never reads beyond its targets.
 //! Without a writer-backed generation, either check needs stable file metadata and chain membership through its
-//! final check; even growth during the read is ambiguous. No verdict adopts a generation observed after the read.
+//! final check, except append-only growth at the end of the open log, which keeps the checked prefix and verdict
+//! only after proving that same file's checked prefix bytes still hash unchanged under the same budget. Any other
+//! move stays UNKNOWN, and no verdict adopts bytes appended after open.
 //! The digest's held window uses its own (non-verdict) `Cursor` below.
 
 use fleetd_infra::crypto::{base64_decode, hex_decode_lower, hex_encode, Sha256Run};
@@ -205,6 +207,12 @@ pub(super) struct Snapshot {
     read: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stability {
+    Exact,
+    TailGrew,
+}
+
 impl Snapshot {
     pub(super) fn remaining_budget(&self) -> u64 {
         self.left
@@ -222,13 +230,53 @@ impl Snapshot {
         Ok(Self { path: path.to_path_buf(), files, left: budget.unwrap_or(u64::MAX), read: 0 })
     }
 
-    /// A change of any kind is ambiguous. A larger file is not evidence that old bytes stayed unchanged.
-    pub(super) fn stable(&self) -> io::Result<()> {
+    /// Classify whether the on-disk chain matches this snapshot exactly, grew only at the end of
+    /// the open log file (same inode, strictly longer, all closed segments unchanged), or moved
+    /// for any other reason (`Unproved::Moved`).
+    fn stability(&self) -> io::Result<Stability> {
         let now = chain_files(&self.path).map_err(moved_if_missing)?;
-        if now.len() != self.files.len() || now.iter().zip(&self.files).any(|((path, stamp), target)| path != &target.path || !same_stamp(stamp, &target.stamp)) {
+        if now.len() != self.files.len() {
             return Err(io::Error::other(Unproved::Moved));
         }
-        Ok(())
+        let mut tail_grew = false;
+        for (i, ((path, stamp), target)) in now.iter().zip(&self.files).enumerate() {
+            if path != &target.path {
+                return Err(io::Error::other(Unproved::Moved));
+            }
+            if same_stamp(stamp, &target.stamp) {
+                continue;
+            }
+            let is_open_tail = i + 1 == self.files.len() && target.path == self.path;
+            if is_open_tail && same_file(stamp, &target.stamp) && stamp.len() > target.stamp.len() {
+                tail_grew = true;
+            } else {
+                return Err(io::Error::other(Unproved::Moved));
+            }
+        }
+        Ok(if tail_grew { Stability::TailGrew } else { Stability::Exact })
+    }
+
+    /// A change of any kind is ambiguous without a prefix proof.
+    pub(super) fn stable(&self) -> io::Result<()> {
+        match self.stability()? {
+            Stability::Exact => Ok(()),
+            Stability::TailGrew => Err(io::Error::other(Unproved::Moved)),
+        }
+    }
+
+    /// Stream bytes `0..done` of file `i` through `Sha256Run` under this snapshot's byte budget.
+    fn hash_prefix(&mut self, i: usize, done: u64) -> io::Result<Sha256Run> {
+        let mut reader = self.reader(i, 0, done)?;
+        let mut run = Sha256Run::default();
+        let mut buf = [0u8; 64 << 10];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            run.update(&buf[..n]);
+        }
+        Ok(run)
     }
 
     fn reader(&mut self, i: usize, start: u64, end: u64) -> io::Result<LedgerRead<'_>> {
@@ -713,16 +761,73 @@ impl Checker {
     pub(super) fn refresh_target(&mut self, target: &mut Snapshot, rows: Option<&[PyJson]>, box_pk: &[u8], witness_pk: Option<&[u8]>, chunk: usize) -> io::Result<Report> {
         let mut mutated = false;
         let result = self.refresh_rows(target, rows, box_pk, witness_pk, chunk, &mut mutated);
-        self.read_bytes += target.read;
         // Check even on a failed feed: a short or unparsable read during a change is not a verdict.
-        match target.stable().and(result) {
-            Ok(report) => Ok(report),
-            Err(err) => {
+        let outcome = match (target.stability(), result) {
+            (Ok(Stability::Exact), Ok(report)) => Ok(report),
+            (Ok(Stability::TailGrew), Ok(report)) => self.prove_tail_growth(target, report),
+            (Err(err), _) => {
                 if mutated {
                     self.reset(); // a failed feed may have applied rows without advancing a cursor
                 }
-                unknown(&err).ok_or(err)
+                Err(err)
             }
+            (Ok(Stability::TailGrew), Err(err)) => {
+                if mutated {
+                    self.reset();
+                }
+                Err(if err.get_ref().is_some_and(|e| e.is::<Unproved>()) { err } else { moved_error() })
+            }
+            (Ok(Stability::Exact), Err(err)) => {
+                if mutated {
+                    self.reset();
+                }
+                Err(err)
+            }
+        };
+        self.read_bytes += target.read;
+        match outcome {
+            Ok(report) => Ok(report),
+            Err(err) => unknown(&err).ok_or(err),
+        }
+    }
+
+    /// When only the open tail file grew past its opened length during `refresh_rows`, keep the
+    /// checked state and verdict only after proving that `0..fed.done` on the same file is non-empty
+    /// and its bytes still hash to `fed.run` under the remaining byte budget.
+    fn prove_tail_growth(&mut self, target: &mut Snapshot, report: Report) -> io::Result<Report> {
+        let last = target.files.len() - 1;
+        let Some(fed) = self.fed.get(last) else {
+            self.reset();
+            return Err(moved_error());
+        };
+        if fed.done == 0 {
+            self.reset();
+            return Err(moved_error());
+        }
+        let done = fed.done;
+        let expected = fed.run.hex();
+        if done > target.left {
+            // `self.fed` is complete and consistent up to `done` with its SHA-256 (`fed.run`), so
+            // keep it for the next call instead of resetting; this call cannot re-prove within budget.
+            return Err(io::Error::other(Unproved::Budget));
+        }
+        let run = match target.hash_prefix(last, done) {
+            Ok(run) => run,
+            Err(err) => {
+                self.reset();
+                return Err(err);
+            }
+        };
+        if run.hex() != expected {
+            // An already-checked byte inside `0..done` changed during the read alongside growth at
+            // the end: discard cached state and fail closed so the next read runs a full check.
+            self.reset();
+            return Err(moved_error());
+        }
+        // Re-check file identity and closed-segment stamps after the prefix hash so a concurrent
+        // replacement, truncation, or closed-segment change cannot slip past the proof.
+        match target.stability()? {
+            Stability::Exact | Stability::TailGrew => Ok(report),
         }
     }
 
@@ -774,14 +879,7 @@ impl Checker {
         if !recut {
             for (i, old) in self.fed.iter().enumerate() {
                 if !same_stamp(&old.stamp, &target.files[i].stamp) {
-                    let mut reader = target.reader(i, 0, old.done)?;
-                    let mut run = Sha256Run::default();
-                    let mut buf = [0; 64 << 10];
-                    loop {
-                        let n = reader.read(&mut buf)?;
-                        if n == 0 { break; }
-                        run.update(&buf[..n]);
-                    }
+                    let run = target.hash_prefix(i, old.done)?;
                     if run.hex() != old.run.hex() {
                         recut = true;
                         break;

@@ -146,7 +146,7 @@ pub fn session_path(dir: &Path, session: &str) -> Option<PathBuf> {
     if session.is_empty() {
         return None;
     }
-    Some(dir.join(format!("{}.json", crate::settle::pk_slug(session))))
+    Some(dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60))))
 }
 
 fn load_from_disk(dir: &Path, session: &str) -> BTreeSet<String> {

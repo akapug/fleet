@@ -4,6 +4,7 @@
 //!   (2b) when any seat rates `mood.obligation_low_rating` or under, `mood-low/<seat>`, the same way;
 //!   (3)  when the cure for a named pain is in the live release, the seats that named it are asked once to check in again.
 
+use fleetd_infra::filecache::FileStamp;
 use crate::bodies::{num, on, text, words, Seams, Setting};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::kernel::{Answer, Breach, Obligation};
@@ -69,33 +70,11 @@ pub struct Report {
     pub lane: Option<String>,
 }
 
-const RACY_S: f64 = 2.0;
 const MOOD_FILE_CACHE_CAP: usize = 1024;
 const OWNED_CACHE_CAP: usize = 128;
 const FRICTION_CACHE_CAP: usize = 64;
 const FRICTION_PROOF_BYTES: usize = 64;
-type FileStamp = (u64, u64, u64, u32, i128, i128);
 type HistoryMap = BTreeMap<String, (Value, f64)>;
-
-fn file_stamp_of(m: &std::fs::Metadata) -> FileStamp {
-    use std::os::unix::fs::MetadataExt;
-    let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
-    let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
-    (m.dev(), m.ino(), m.len(), m.mode(), mtime_ns, ctime_ns)
-}
-
-fn file_stat(path: &Path) -> Option<(FileStamp, bool)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(path).ok()?;
-    if !m.is_file() {
-        return None;
-    }
-    let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
-    let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
-        .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-    let settled = now - changed >= RACY_S;
-    Some((file_stamp_of(&m), settled))
-}
 
 fn parse_checkins_bytes(bytes: &[u8], out: &mut HistoryMap) {
     for raw in bytes.split_inclusive(|b| *b == b'\n').filter(|l| l.ends_with(b"\n")) {
@@ -136,7 +115,7 @@ struct MoodCache {
 
 impl MoodCache {
     fn read_jsonl_slot(path: &Path, slot: &mut Option<(FileStamp, HistoryMap)>) -> (HistoryKey, Option<HistoryMap>) {
-        let before = file_stat(path);
+        let before = fleetd_infra::filecache::settled_file(path);
         if let Some((stamp, true)) = before {
             if slot.as_ref().is_some_and(|(s, _)| *s == stamp) {
                 return (HistoryKey::Stamp(stamp), None);
@@ -147,7 +126,7 @@ impl MoodCache {
                 let mut map = HistoryMap::new();
                 parse_checkins_bytes(&bytes, &mut map);
                 if let Some((stamp, true)) = before {
-                    if file_stat(path).is_some_and(|(after, settled)| settled && after == stamp) {
+                    if fleetd_infra::filecache::settled_file(path).is_some_and(|(after, settled)| settled && after == stamp) {
                         *slot = Some((stamp, map));
                         return (HistoryKey::Stamp(stamp), None);
                     }
@@ -224,7 +203,7 @@ impl MoodCache {
             return None;
         }
         let path = mdir.join(&fname);
-        let before = file_stat(&path);
+        let before = fleetd_infra::filecache::settled_file(&path);
         if let Some((stamp, true)) = before {
             if let Some((cached_stamp, cached_report)) = self.json_files.get(&fname) {
                 if *cached_stamp == stamp {
@@ -240,7 +219,7 @@ impl MoodCache {
             reading(&g, at, None).map(|r| (r, is_system))
         });
         if let Some((stamp, true)) = before {
-            if file_stat(&path).is_some_and(|(after, settled)| settled && after == stamp) {
+            if fleetd_infra::filecache::settled_file(&path).is_some_and(|(after, settled)| settled && after == stamp) {
                 self.json_files.insert(fname.clone(), (stamp, parsed.clone()));
             } else {
                 self.json_files.remove(&fname);
@@ -273,7 +252,7 @@ impl MoodCache {
             return None;
         }
         let path = mdir.join(&fname);
-        let before = file_stat(&path);
+        let before = fleetd_infra::filecache::settled_file(&path);
         if let Some((stamp, true)) = before {
             if let Some((cached_stamp, cached_val)) = self.measured_files.get(&fname) {
                 if *cached_stamp == stamp {
@@ -289,7 +268,7 @@ impl MoodCache {
             Some((state, at))
         });
         if let Some((stamp, true)) = before {
-            if file_stat(&path).is_some_and(|(after, settled)| settled && after == stamp) {
+            if fleetd_infra::filecache::settled_file(&path).is_some_and(|(after, settled)| settled && after == stamp) {
                 self.measured_files.insert(fname.clone(), (stamp, parsed.clone()));
             } else {
                 self.measured_files.remove(&fname);
@@ -308,7 +287,7 @@ impl MoodCache {
         }
         let fname = format!("{key}.json");
         let path = mdir.join(&fname);
-        let before = file_stat(&path);
+        let before = fleetd_infra::filecache::settled_file(&path);
         if let Some((stamp, true)) = before {
             if let Some((cached_stamp, cached_report)) = self.json_files.get(&fname) {
                 if *cached_stamp == stamp {
@@ -322,7 +301,7 @@ impl MoodCache {
             reading(&g, at, None).map(|r| (r, is_system))
         });
         if let Some((stamp, true)) = before {
-            if file_stat(&path).is_some_and(|(after, settled)| settled && after == stamp) {
+            if fleetd_infra::filecache::settled_file(&path).is_some_and(|(after, settled)| settled && after == stamp) {
                 if self.json_files.len() < MOOD_FILE_CACHE_CAP || self.json_files.contains_key(&fname) {
                     self.json_files.insert(fname, (stamp, parsed.clone()));
                 }
@@ -342,7 +321,7 @@ impl MoodCache {
         }
         let fname = format!("{key}{MEASURED}");
         let path = mdir.join(&fname);
-        let before = file_stat(&path);
+        let before = fleetd_infra::filecache::settled_file(&path);
         if let Some((stamp, true)) = before {
             if let Some((cached_stamp, cached_val)) = self.measured_files.get(&fname) {
                 if *cached_stamp == stamp {
@@ -356,7 +335,7 @@ impl MoodCache {
             Some((state, at))
         });
         if let Some((stamp, true)) = before {
-            if file_stat(&path).is_some_and(|(after, settled)| settled && after == stamp) {
+            if fleetd_infra::filecache::settled_file(&path).is_some_and(|(after, settled)| settled && after == stamp) {
                 if self.measured_files.len() < MOOD_FILE_CACHE_CAP || self.measured_files.contains_key(&fname) {
                     self.measured_files.insert(fname, (stamp, parsed.clone()));
                 }
@@ -380,7 +359,7 @@ impl MoodCache {
             return Vec::new();
         }
         let path = mdir.join(&fname);
-        let before = file_stat(&path);
+        let before = fleetd_infra::filecache::settled_file(&path);
         if let Some((stamp, true)) = before {
             if let Some((cached_stamp, cached_asks)) = self.asked_files.get(&fname) {
                 if *cached_stamp == stamp {
@@ -397,7 +376,7 @@ impl MoodCache {
                 .collect()
         });
         if let Some((stamp, true)) = before {
-            if file_stat(&path).is_some_and(|(after, settled)| settled && after == stamp) {
+            if fleetd_infra::filecache::settled_file(&path).is_some_and(|(after, settled)| settled && after == stamp) {
                 if self.asked_files.len() < MOOD_FILE_CACHE_CAP || self.asked_files.contains_key(&fname) {
                     self.asked_files.insert(fname, (stamp, parsed.clone()));
                 }
@@ -541,9 +520,11 @@ pub fn extract_pains(r: &Report, known: &[String]) -> Vec<String> {
 #[derive(Clone, Debug)]
 pub struct Low {
     pub seat: String,
+    pub at: f64,
     pub rating: i64,
     pub blocker: Option<String>,
     pub why: Option<String>,
+    pub pains: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -559,6 +540,7 @@ pub struct LiveRow {
 #[derive(Clone, Debug)]
 pub struct Flagged {
     pub seat: String,
+    pub at: f64,
     pub rating: Option<i64>,
     pub blocker: Option<String>,
     pub why: Option<String>,
@@ -570,6 +552,7 @@ pub struct Flagged {
 pub struct AskStale {
     pub seat: String,
     pub unanswered: usize,
+    pub occasion: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -659,11 +642,11 @@ fn refresh_with_cache(global: &Path, s: &Setting, now: f64, cache: &mut MoodCach
                 st.pain_seats.entry(slug.clone()).or_default().push(seat.clone());
             }
             if let Some(rating) = r.rating.filter(|x| *x <= low_bar) {
-                st.low_ratings.push(Low { seat: seat.clone(), rating, blocker: r.blocker.clone(), why: r.why.clone() });
+                st.low_ratings.push(Low { seat: seat.clone(), at: r.at, rating, blocker: r.blocker.clone(), why: r.why.clone(), pains: pains.clone() });
             }
         }
         if blocked {
-            st.flagged.push(Flagged { seat: seat.clone(), rating: r.rating, blocker: r.blocker.clone(),
+            st.flagged.push(Flagged { seat: seat.clone(), at: r.at, rating: r.rating, blocker: r.blocker.clone(),
                                       why: r.why.clone(), pains });
         }
     }
@@ -685,11 +668,13 @@ fn refresh_with_cache(global: &Path, s: &Setting, now: f64, cache: &mut MoodCach
     st.live.sort_by(|a, b| (a.checkin_at.is_some(), a.checkin_at.unwrap_or(0.0)).partial_cmp(&(b.checkin_at.is_some(), b.checkin_at.unwrap_or(0.0)))
         .unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.seat.cmp(&b.seat)));
     let ask_bar = num(s, "mood.obligation_unanswered_asks", 2.0).max(1.0) as usize;
-    for row in st.live.iter().filter(|r| r.stale) {
+    let seat_words = words(s, fleetd_infra::seatkeeps::KEY);
+    let asked_for_mood = |seat: &str| !fleetd_infra::seatkeeps::drops(seat_words.iter().map(String::as_str), seat, "mood");
+    for row in st.live.iter().filter(|r| r.stale && asked_for_mood(&r.seat) && !held_aside(global, &r.seat, now)) {
         let asks = cache.asked_times(&mdir, Some(&listed_set), &row.seat);
         let unanswered = asks.iter().filter(|a| row.checkin_at.is_none_or(|c| **a > c)).count();
         if unanswered >= ask_bar {
-            st.ask_stale.push(AskStale { seat: row.seat.clone(), unanswered });
+            st.ask_stale.push(AskStale { seat: row.seat.clone(), unanswered, occasion: row.checkin_at.unwrap_or(0.0) });
         }
     }
     st
@@ -796,15 +781,17 @@ pub fn owned_for_pain<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMa
 }
 
 pub fn owned_for_seat<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, R>, seat: &str) -> Option<(String, String)> {
+    owned_for_seat_where(rows, seat, |_| true)
+}
+
+/// [`owned_for_seat`] over only the rows `takes` accepts.
+fn owned_for_seat_where<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, R>, seat: &str, takes: impl Fn(&str) -> bool)
+    -> Option<(String, String)> {
     #[cfg(test)]
     OWNED_SEAT_SCAN_CALLS.with(|c| c.set(c.get() + 1));
-    let seat_ref = format!("seat:{seat}");
-    let mood_ref = format!("mood:{seat}");
-    let seat_lower = seat.to_lowercase();
-    open_owned(rows).find(|(_, r)| {
-        r.get("owner").and_then(Value::as_str) == Some(seat) || has_ref(r, &seat_ref)
-            || has_ref(r, &mood_ref) || title_contains_lower(r, &seat_lower)
-    }).map(|(id, r)| (id.clone(), r["owner"].as_str().unwrap_or("").to_owned()))
+    let (seat_ref, mood_ref) = (format!("seat:{seat}"), format!("mood:{seat}"));
+    open_owned(rows).find(|(id, r)| (has_ref(r, &seat_ref) || has_ref(r, &mood_ref)) && takes(id))
+        .map(|(id, r)| (id.clone(), r["owner"].as_str().unwrap_or("").to_owned()))
 }
 
 /// `mood.lead_seat`: the one seat that, when set, owns every mood obligation and gets the state-line clause.
@@ -920,13 +907,20 @@ fn phrase(shared: &Shared, seat: Option<&str>, now: f64) -> Option<String> {
 /// Duty 8's task union as the Rows seam hands it.
 type Union = Arc<BTreeMap<String, Arc<Map<String, Value>>>>;
 
+/// Which owned-row question an [`OwnedCache`] entry answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Owned {
+    Seat,
+    Pain,
+}
+
 /// Bounded per-union lookup cache keyed on a `Weak` pointer to the current `Union` `Arc`: holds zero strong
 /// references (never pins a superseded task union in RSS) and is ABA-proof because `upgrade()` succeeds only
 /// while the exact original `Arc` allocation is still live.
 #[derive(Default)]
 struct OwnedCache {
     union: std::sync::Weak<BTreeMap<String, Arc<Map<String, Value>>>>,
-    entries: BTreeMap<(bool, String), Option<(String, String)>>,
+    entries: BTreeMap<(Owned, String), Option<(String, String)>>,
     cured_release: Option<(String, u64)>,
     cured_entries: BTreeMap<String, bool>,
 }
@@ -944,12 +938,12 @@ impl OwnedCache {
     fn lookup(
         &mut self,
         rows: &Union,
-        is_pain: bool,
+        kind: Owned,
         key: &str,
         compute: impl FnOnce() -> Option<(String, String)>,
     ) -> Option<(String, String)> {
         self.ensure_union(rows);
-        let cache_key = (is_pain, key.to_owned());
+        let cache_key = (kind, key.to_owned());
         if let Some(hit) = self.entries.get(&cache_key) {
             return hit.clone();
         }
@@ -997,9 +991,93 @@ struct Shared {
     friction_cache: Mutex<FrictionCache>,
     asked_cures: Mutex<BTreeSet<String>>,
     last_shown: Mutex<BTreeMap<String, String>>,
+    /// Held over one read and write of [`ROUTES`].
+    routes: Mutex<()>,
+    /// When the rooms were last read for self-checks, and each seat's newest one ([`Shared::said_itself`]).
+    selfchecks: Mutex<Option<(f64, BTreeMap<String, f64>)>>,
+}
+
+/// Whether a chat row's own words, past its leading @names and [TAG]s, open a seat's self-check.
+fn is_selfcheck(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    loop {
+        if rest.starts_with("[self-check]") || rest.starts_with("self-check") {
+            return true;
+        }
+        let end = if rest.starts_with('@') { rest.find(char::is_whitespace) } else if rest.starts_with('[') { rest.find(']').map(|e| e + 1) } else { None };
+        let Some(end) = end else { return false };
+        rest = rest[end..].trim_start();
+    }
 }
 
 impl Shared {
+    /// The shared state `mount` and the sub tests build alike: every cache cold, the routes lock free.
+    fn new(global: &Path, state_root: &Path, chat_dir: Option<&Path>, seams: Seams) -> Shared {
+        Shared {
+            global: global.to_path_buf(),
+            state_root: state_root.to_path_buf(),
+            chat_dir: chat_dir.map(Path::to_path_buf),
+            selfchecks: Mutex::new(None),
+            seams,
+            state: Mutex::new(MoodState::default()),
+            cache: Mutex::new(MoodCache::default()),
+            owned_cache: Mutex::new(OwnedCache::default()),
+            friction_cache: Mutex::new(FrictionCache::default()),
+            asked_cures: Mutex::new(BTreeSet::new()),
+            last_shown: Mutex::new(BTreeMap::new()),
+            routes: Mutex::new(()),
+        }
+    }
+
+    fn route(&self, kind: &str, name: &str, words: &str, at: f64, to: &Result<String, String>, body: &str) -> Result<(), String> {
+        let (Ok(to), Some(tell)) = (to, &self.seams.tell) else { return Ok(()) };
+        let _held = hold(&self.routes);
+        let who = if kind == "pain" { format!("pain:{name}") } else { name.to_owned() };
+        let mut rows = read_rows(&self.global, ROUTES);
+        if rows.get(&who).and_then(|r| r["words"].as_str()) == Some(words) {
+            return Ok(());
+        }
+        let ms = (at * 1000.0) as i64;
+        tell(to, &format!("[ACT] @{to} seat mood: {body}"), &format!("mood/{kind}/{name}/{ms}"))?;
+        rows.insert(who, json!({"words": words, "at_ms": ms, "to": to}));
+        write_rows(&self.global, ROUTES, &rows)
+    }
+
+    /// Tell the seat, once per row, which row and owner has what it reported.
+    fn reply(&self, seat: &str, id: &str, owner: &str) -> Result<(), String> {
+        let Some(tell) = self.seams.tell.as_ref().filter(|_| owner != seat && on(&self.seams.setting, "alive.mood")) else { return Ok(()) };
+        let _held = hold(&self.routes);
+        let mut rows = read_rows(&self.global, ROUTES);
+        let Some(entry) = rows.get_mut(seat).filter(|r| r["row"] != id) else { return Ok(()) };
+        let words = entry["words"].as_str().unwrap_or_default();
+        tell(seat, &format!("[FYI] @{seat} what you reported ({words}) has an owner: {id} (@{owner})"),
+             &format!("mood/reply/{seat}/{}/{id}/{owner}", entry["at_ms"]))?;
+        entry["row"] = json!(id);
+        write_rows(&self.global, ROUTES, &rows)
+    }
+
+    /// Drop the routes of what no longer stands, so the same words met again are news.
+    fn forget_routes(&self, st: &MoodState) -> Result<(), String> {
+        let _held = hold(&self.routes);
+        let mut rows = read_rows(&self.global, ROUTES);
+        let before = rows.len();
+        rows.retain(|who, _| match who.strip_prefix("pain:") {
+            Some(slug) => st.pain_seats.contains_key(slug),
+            // What a row was routed with outlives the report: without it an old row would own the seat's next blocker.
+            None => who.starts_with(ROW_WORDS) || st.flagged.iter().any(|f| f.seat == *who) || st.low_ratings.iter().any(|l| l.seat == *who),
+        });
+        if rows.len() == before { Ok(()) } else { write_rows(&self.global, ROUTES, &rows) }
+    }
+
+    /// Who hears a seat's report: the owner of the row that already has it when that owner is another seat with a record
+    /// (never a person), else the obligation's own owner.
+    fn hearer(&self, found: &Result<Option<(String, String)>, String>, seat: &str, lead: &Result<String, String>) -> Result<String, String> {
+        match found {
+            Ok(Some((_, o))) if o != seat && matches!(crate::record::record_read(&self.state_root, o), Ok(Some(_))) => Ok(o.clone()),
+            _ => lead.clone(),
+        }
+    }
+
     fn refresh(&self, now: f64) -> MoodState {
         let st = {
             let mut cache = hold(&self.cache);
@@ -1010,11 +1088,43 @@ impl Shared {
     }
 
     fn owned_seat(&self, rows: &Union, seat: &str) -> Option<(String, String)> {
-        hold(&self.owned_cache).lookup(rows, false, seat, || owned_for_seat(rows, seat))
+        hold(&self.owned_cache).lookup(rows, Owned::Seat, seat, || owned_for_seat(rows, seat))
+    }
+
+    /// The seat's ref row for this report.
+    fn owned_seat_for(&self, rows: &Union, seat: &str, blocker: Option<&str>) -> Option<(String, String)> {
+        let first = self.owned_seat(rows, seat)?;
+        let Some(words) = blocker else { return Some(first) };
+        let _held = hold(&self.routes);
+        let mut kept = read_rows(&self.global, ROUTES);
+        let other = |id: &str| {
+            kept.get(&format!("{ROW_WORDS}{id}")).or_else(|| kept.get(seat).filter(|r| r["row"] == id))
+                .and_then(|r| r["words"].as_str()).is_some_and(|w| w != words)
+        };
+        let found = if other(&first.0) { owned_for_seat_where(rows, seat, |id| !other(id))? } else { first };
+        let key = format!("{ROW_WORDS}{}", found.0);
+        if !kept.contains_key(&key) {
+            kept.insert(key, json!({"words": words}));
+            // Unwritten, the row is owned as before; `route` reports the same file's failures.
+            let _ = write_rows(&self.global, ROUTES, &kept);
+        }
+        Some(found)
+    }
+
+    /// The blocker `seat` reports now, else the one its obligation opened with: an obligation still open is not opened
+    /// again for the next blocker, so what it opened with may be old.
+    fn blocker_now(&self, seat: &str, now: f64, then: Option<&str>) -> Option<String> {
+        self.seat_report_state(seat, now).and_then(|(r, _)| r.blocker).or_else(|| then.map(str::to_owned))
+    }
+
+    /// The row that owns a seat's own mood obligation (`mood-low`, `mood-blocker`): one on the seat, else one on a
+    /// pain its check-in names.
+    fn owned_mood(&self, rows: &Union, seat: &str, blocker: Option<&str>, pains: &[String]) -> Option<(String, String)> {
+        self.owned_seat_for(rows, seat, blocker).or_else(|| pains.iter().find_map(|p| self.owned_pain(rows, p)))
     }
 
     fn owned_pain(&self, rows: &Union, slug: &str) -> Option<(String, String)> {
-        hold(&self.owned_cache).lookup(rows, true, slug, || owned_for_pain(rows, slug))
+        hold(&self.owned_cache).lookup(rows, Owned::Pain, slug, || owned_for_pain(rows, slug))
     }
 
     fn cured_in_live_release(&self, rows: &Union, slug: &str, rel_commit: &str, rel_at: f64) -> Option<(String, f64)> {
@@ -1068,8 +1178,50 @@ impl Shared {
         })
     }
 
+    /// Whether `seat` posted a self-check in a room within `mood.selfcheck_answers_s`: it says how the seat is, so its mood
+    /// asks count as answered. The rooms are read at most once a minute, only for a seat that would be reported; a room that
+    /// does not read answers nothing, so the seat is reported.
+    fn said_itself(&self, seat: &str, now: f64) -> bool {
+        let span = num(&self.seams.setting, "mood.selfcheck_answers_s", 7200.0);
+        let Some(dir) = self.chat_dir.as_deref().filter(|_| span > 0.0) else { return false };
+        let mut held = hold(&self.selfchecks);
+        if held.as_ref().is_none_or(|(at, _)| (now - at).abs() >= 60.0) {
+            let mut seen: BTreeMap<String, f64> = BTreeMap::new();
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let quiet = entry.metadata().ok().and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).is_none_or(|t| now - t.as_secs_f64() > span);
+                if quiet || path.extension().is_none_or(|e| e != "jsonl") {
+                    continue;
+                }
+                let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&path, 1 << 20, true) else { continue };
+                for line in String::from_utf8_lossy(&bytes).lines().filter(|l| l.contains("self-check")) {
+                    let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
+                    let (Some(from), Some(text)) = (row["from"].as_str(), row["text"].as_str()) else { continue };
+                    let Some(at) = row["ts"].as_str().and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339) else { continue };
+                    if is_selfcheck(text) {
+                        let last = seen.entry(from.to_lowercase()).or_insert(0.0);
+                        *last = last.max(at.as_unix_f64());
+                    }
+                }
+            }
+            *held = Some((now, seen));
+        }
+        held.as_ref().and_then(|(_, seen)| seen.get(&seat.to_lowercase())).is_some_and(|at| now - at <= span)
+    }
+
+    /// Whether `seat` cannot answer a mood ask now, so its silence is no news to its lead: a hand's hold ([`ordered_hold`]), or
+    /// its process has ended. Its last measured reading stays fresh for `mood.checkin_stale_s` after either.
+    fn cannot_answer(&self, seat: &str, now: f64) -> bool {
+        ordered_hold(self, seat, now)
+            || matches!(crate::record::record_read(&self.state_root, seat), Ok(Some(rec)) if crate::duty::proven_ended(Path::new("/proc"), &rec))
+    }
+
     fn seat_is_ask_stale(&self, seat: &str, now: f64) -> bool {
+        if self.cannot_answer(seat, now) { return false; }
         let s = &self.seams.setting;
+        // A seat whose `inject.seat_keeps` word holds no mood is not asked, so an ask it was marked with is not owed.
+        if fleetd_infra::seatkeeps::drops(words(s, fleetd_infra::seatkeeps::KEY).iter().map(String::as_str), seat, "mood") { return false; }
         let stale_s = num(s, "mood.checkin_stale_s", 43_200.0);
         let ask_bar = num(s, "mood.obligation_unanswered_asks", 2.0).max(1.0) as usize;
         let levels = measured_levels(&words(s, "mood.measured_levels"));
@@ -1092,7 +1244,8 @@ impl Shared {
         }
         let asks = cache.asked_times(&mdir, None, seat);
         let unanswered = asks.iter().filter(|a| checkin_at.is_none_or(|c| **a > c)).count();
-        unanswered >= ask_bar
+        drop(cache);
+        unanswered >= ask_bar && !self.said_itself(seat, now)
     }
 
     fn rows(&self) -> Result<Union, String> {
@@ -1158,6 +1311,11 @@ struct KeyContext {
 }
 
 impl Sub {
+    /// Open a seat's own mood obligation.
+    fn open_for(&self, ob: Obligation, found: &Result<Option<(String, String)>, String>) -> Result<bool, String> {
+        if matches!(found, Ok(None)) { self.opener.obligate_over_discharged(ob) } else { self.opener.obligate(ob) }
+    }
+
     fn key_with_context(&self, st: &MoodState) -> KeyContext {
         let n = num(&self.shared.seams.setting, "mood.obligation_seats", 3.0) as usize;
         let pains: Vec<(String, usize)> = st.pain_seats.iter().filter(|(_, v)| v.len() >= n).map(|(k, v)| (k.clone(), v.len())).collect();
@@ -1166,7 +1324,7 @@ impl Sub {
         let mut flagged: Vec<(String, Vec<String>, Option<String>)> = st.flagged.iter()
             .map(|f| (f.seat.clone(), f.pains.clone(), f.blocker.clone().or_else(|| f.why.clone()))).collect();
         flagged.sort();
-        let mut asks: Vec<(String, usize)> = st.ask_stale.iter().map(|a| (a.seat.clone(), a.unanswered)).collect();
+        let mut asks: Vec<(String, usize, i64)> = st.ask_stale.iter().map(|a| (a.seat.clone(), a.unanswered, occasion_ms(a.occasion))).collect();
         asks.sort();
         let mut cured: Vec<(String, String)> = Vec::new();
         let mut rel_opt: Option<Option<(String, f64)>> = None;
@@ -1234,13 +1392,14 @@ impl Sub {
                                   Input::Dir(self.shared.global.join(".state").join("seat-mood"))];
         let deadline = at + Duration::from_secs(86_400);
         // The tell goes to the obligation's owner; an unowned obligation tells nobody and its why says so.
-        let tell = |owner: &Result<String, String>, text: String, key: String| {
-            if let (Ok(lead), Some(tell)) = (owner, &self.shared.seams.tell) {
-                let _ = tell(lead, &format!("[ACT] @{lead} seat mood: {text}"), &key);
-            }
-        };
+        if let Err(e) = self.shared.forget_routes(st) {
+            failed.push(format!("{ROUTES}: {e}"));
+        }
         let owner_name = |owner: &Result<String, String>| owner.clone().unwrap_or_else(|_| "unowned".into());
         let unowned_why = |owner: &Result<String, String>| owner.as_ref().err().map(|why| format!("; unowned: {why}")).unwrap_or_default();
+        let unowned_hint = |found: &Result<Option<(String, String)>, String>, seat: &str| {
+            if matches!(found, Ok(None)) { format!(" (a row with --ref mood:{seat} owns it)") } else { String::new() }
+        };
         for (slug, seats) in st.pain_seats.iter().filter(|(_, v)| v.len() >= n) {
             let found = match rows.as_ref() {
                 Some(Ok(r)) => Ok(self.shared.owned_pain(r, slug)),
@@ -1265,41 +1424,41 @@ impl Sub {
                     Ok((cur < n).then(|| format!("fewer than {n} seats name pain:{slug_d} ({cur} seats)")))
                 }),
             };
-            match self.opener.obligate(ob) {
-                Ok(true) => tell(&fleet, format!("pain:{slug} named by {} seats ({}); {info}. Obligation {PREFIX_PAIN}{slug}", seats.len(), sorted.join(", ")),
-                                 format!("mood/pain/{slug}")),
-                Ok(false) => {}
-                Err(e) => failed.push(format!("{PREFIX_PAIN}{slug}: {e}")),
+            let body = format!("pain:{slug} named by {} seats ({}); {info}. Obligation {PREFIX_PAIN}{slug}", seats.len(), sorted.join(", "));
+            if let Err(e) = self.opener.obligate(ob).and_then(|_| self.shared.route("pain", slug, slug, now, &fleet, &body)) {
+                failed.push(format!("{PREFIX_PAIN}{slug}: {e}"));
             }
         }
         for low in &st.low_ratings {
             let found = match rows.as_ref() {
-                Some(Ok(r)) => Ok(self.shared.owned_seat(r, &low.seat)),
+                Some(Ok(r)) => Ok(self.shared.owned_mood(r, &low.seat, low.blocker.as_deref(), &low.pains)),
                 Some(Err(e)) => Err(e.clone()),
                 None => Err("no task union is bound here".into()),
             };
-            let info = self.shared.owned_info(found);
+            let info = format!("{}{}", self.shared.owned_info(found.clone()), unowned_hint(&found, &low.seat));
             let reason = low.blocker.clone().or_else(|| low.why.clone()).unwrap_or_else(|| "no reason".into());
             let owner = self.shared.seat_owner(&low.seat, now);
+            let to = self.shared.hearer(&found, &low.seat, &owner);
             let why = format!("@{} rated {}/5 ({reason}); {info}{}", low.seat, low.rating, unowned_why(&owner));
-            let (shared, seat_d) = (Arc::clone(&self.shared), low.seat.clone());
+            let (shared, seat_d, pains_d) = (Arc::clone(&self.shared), low.seat.clone(), low.pains.clone());
+            let blocker_d = low.blocker.clone();
             let ob = Obligation {
                 id: format!("{PREFIX_LOW}{}", low.seat), owner: owner_name(&owner), deadline,
                 remedy: REMEDY.into(), args: json!({"seat": low.seat, "rating": low.rating, "lead": owner.as_ref().ok()}), why,
                 keep_breached: false, revisable: None, inputs: mood_inputs(),
                 discharge: Box::new(move |t| {
-                    if let Ok(Some((id, owner))) = shared.rows().map(|r| shared.owned_seat(&r, &seat_d)) {
+                    let words = shared.blocker_now(&seat_d, crate::bodies::epoch(t), blocker_d.as_deref());
+                    if let Ok(Some((id, owner))) = shared.rows().map(|r| shared.owned_mood(&r, &seat_d, words.as_deref(), &pains_d)) {
+                        shared.reply(&seat_d, &id, &owner)?;
                         return Ok(Some(format!("owned row exists: {id} (@{owner})")));
                     }
                     Ok((!shared.seat_is_low(&seat_d, crate::bodies::epoch(t)))
                         .then(|| format!("@{seat_d} no longer has an active low rating")))
                 }),
             };
-            match self.opener.obligate(ob) {
-                Ok(true) => tell(&owner, format!("@{} rated {}/5 ({reason}); {info}. Obligation {PREFIX_LOW}{}", low.seat, low.rating, low.seat),
-                                 format!("mood/low/{}", low.seat)),
-                Ok(false) => {}
-                Err(e) => failed.push(format!("{PREFIX_LOW}{}: {e}", low.seat)),
+            let body = format!("@{} rated {}/5 ({reason}); {info}. Obligation {PREFIX_LOW}{}", low.seat, low.rating, low.seat);
+            if let Err(e) = self.open_for(ob, &found).and_then(|_| self.shared.route("low", &low.seat, &reason, low.at, &to, &body)) {
+                failed.push(format!("{PREFIX_LOW}{}: {e}", low.seat));
             }
         }
         // A fresh check-in carrying a blocker or a pain slug opens an obligation on the lead even under the N-seat
@@ -1308,28 +1467,27 @@ impl Sub {
             let seat_d = f.seat.clone();
             let pains_d = f.pains.clone();
             let owned = match rows.as_ref() {
-                Some(Ok(r)) => Ok(self
-                    .shared
-                    .owned_seat(r, &seat_d)
-                    .or_else(|| pains_d.iter().find_map(|p| self.shared.owned_pain(r, p)))),
+                Some(Ok(r)) => Ok(self.shared.owned_mood(r, &seat_d, f.blocker.as_deref(), &pains_d)),
                 Some(Err(e)) => Err(e.clone()),
                 None => Err("no task union is bound here".into()),
             };
-            let info = self.shared.owned_info(owned);
+            let info = format!("{}{}", self.shared.owned_info(owned.clone()), unowned_hint(&owned, &seat_d));
             let reason = f.blocker.clone().or_else(|| f.why.clone()).unwrap_or_else(|| "no reason".into());
             let pain_txt = if f.pains.is_empty() { String::new() } else { format!("; {}", f.pains.iter().map(|p| format!("pain:{p}")).collect::<Vec<_>>().join(", ")) };
             let owner = self.shared.seat_owner(&f.seat, now);
+            let to = self.shared.hearer(&owned, &f.seat, &owner);
             let why = format!("@{} check-in carries a blocker or pain ({reason}{pain_txt}); {info}{}", f.seat, unowned_why(&owner));
             let shared = Arc::clone(&self.shared);
+            let blocker_d = f.blocker.clone();
             let ob = Obligation {
                 id: format!("{PREFIX_BLOCKER}{}", f.seat), owner: owner_name(&owner), deadline,
                 remedy: REMEDY.into(), args: json!({"seat": f.seat, "rating": f.rating, "pains": f.pains, "lead": owner.as_ref().ok()}), why: why.clone(),
                 keep_breached: false, revisable: None, inputs: mood_inputs(),
                 discharge: Box::new(move |t| {
                     if let Ok(rows) = shared.rows() {
-                        if let Some((id, owner)) = shared.owned_seat(&rows, &seat_d)
-                            .or_else(|| pains_d.iter().find_map(|p| shared.owned_pain(&rows, p)))
-                        {
+                        let words = shared.blocker_now(&seat_d, crate::bodies::epoch(t), blocker_d.as_deref());
+                        if let Some((id, owner)) = shared.owned_mood(&rows, &seat_d, words.as_deref(), &pains_d) {
+                            shared.reply(&seat_d, &id, &owner)?;
                             return Ok(Some(format!("owned row exists: {id} (@{owner})")));
                         }
                     }
@@ -1337,41 +1495,44 @@ impl Sub {
                         .then(|| format!("@{seat_d}'s check-in no longer carries a blocker or pain")))
                 }),
             };
-            match self.opener.obligate(ob) {
-                Ok(true) => tell(&owner, format!("@{} check-in carries a blocker or pain ({reason}{pain_txt}); {info}. Obligation {PREFIX_BLOCKER}{}", f.seat, f.seat),
-                                 format!("mood/blocker/{}", f.seat)),
-                Ok(false) => {}
-                Err(e) => failed.push(format!("{PREFIX_BLOCKER}{}: {e}", f.seat)),
+            let body = format!("@{} check-in carries a blocker or pain ({reason}{pain_txt}); {info}. Obligation {PREFIX_BLOCKER}{}", f.seat, f.seat);
+            if let Err(e) = self.open_for(ob, &owned).and_then(|_| self.shared.route("blocker", &f.seat, &reason, f.at, &to, &body)) {
+                failed.push(format!("{PREFIX_BLOCKER}{}: {e}", f.seat));
             }
         }
-        for a in &st.ask_stale {
+        let ask_stale: Vec<&AskStale> = st.ask_stale.iter()
+            .filter(|a| !self.shared.cannot_answer(&a.seat, now) && !self.shared.said_itself(&a.seat, now)).collect();
+        for a in &ask_stale {
             let seat_d = a.seat.clone();
             let owner = self.shared.seat_owner(&a.seat, now);
             let why = format!("@{} is live but its mood check-in is stale; {} asks went unanswered{}", a.seat, a.unanswered, unowned_why(&owner));
             let shared = Arc::clone(&self.shared);
+            let occasion = occasion_ms(a.occasion);
+            let ob_id = format!("{PREFIX_ASK}{}/{}", a.seat, occasion);
             let ob = Obligation {
-                id: format!("{PREFIX_ASK}{}", a.seat), owner: owner_name(&owner), deadline,
-                remedy: REMEDY.into(), args: json!({"seat": a.seat, "unanswered": a.unanswered, "lead": owner.as_ref().ok()}), why: why.clone(),
+                id: ob_id.clone(), owner: owner_name(&owner), deadline,
+                remedy: REMEDY.into(), args: json!({"seat": a.seat, "unanswered": a.unanswered, "occasion": occasion, "lead": owner.as_ref().ok()}), why: why.clone(),
                 keep_breached: false, revisable: None, inputs: vec![Input::Job(PROJECTION.into())],
                 discharge: Box::new(move |t| {
                     Ok((!shared.seat_is_ask_stale(&seat_d, crate::bodies::epoch(t)))
-                        .then(|| format!("@{seat_d} answered its asks or its check-in is fresh")))
+                        .then(|| format!("@{seat_d} answered its asks, its check-in is fresh, or it rests or is stopped")))
                 }),
             };
             match self.opener.obligate(ob) {
-                Ok(true) => tell(&owner, format!("{why}. Obligation {PREFIX_ASK}{}", a.seat), format!("mood/ask/{}", a.seat)),
+                // One obligation per seat per spell; a later spell is a later occasion and reaches the lead the same
+                // way, while the day-keyed ask row below still pages once a day for as long as it stands.
+                Ok(true) => if let (Ok(lead), Some(tell)) = (&owner, &self.shared.seams.tell) {
+                    let _ = tell(lead, &format!("[ACT] @{lead} seat mood: {why}. Obligation {ob_id}"), &format!("mood/ask/{}/{}", a.seat, occasion));
+                },
                 Ok(false) => {}
-                Err(e) => failed.push(format!("{PREFIX_ASK}{}: {e}", a.seat)),
+                Err(e) => failed.push(format!("{ob_id}: {e}")),
             }
         }
         let day = day_of(now);
-        let mut askrows = read_askrows(&self.shared.global);
+        let mut askrows = read_rows(&self.shared.global, ASKROWS);
         let mut askrows_dirty = false;
-        for a in &st.ask_stale {
+        for a in &ask_stale {
             if askrows.get(a.seat.as_str()).and_then(Value::as_str) == Some(day.as_str()) {
-                continue;
-            }
-            if ordered_hold(&self.shared, &a.seat, now) {
                 continue;
             }
             let Some(seat_lead) = self.shared.ask_lead(&a.seat, now).or_else(|| self.shared.seat_owner(&a.seat, now).ok()) else { continue };
@@ -1389,7 +1550,9 @@ impl Sub {
             }
         }
         if askrows_dirty {
-            write_askrows(&self.shared.global, &askrows);
+            if let Err(e) = write_rows(&self.shared.global, ASKROWS, &askrows) {
+                failed.push(e);
+            }
         }
         if let (Some((rel_commit, rel_at)), Some(Ok(rows)), Some(tell)) = (
             rel,
@@ -1430,7 +1593,12 @@ impl Sub {
             return Outcome::Changed;
         }
         let failed = self.fire_with_context(&st, now, at, ctx.rel, ctx.rows);
-        if failed.is_empty() { Outcome::Changed } else { Outcome::Failed(failed.join("; ")) }
+        if failed.is_empty() {
+            return Outcome::Changed;
+        }
+        // What did not reach its owner is tried again when the projection next moves.
+        self.last_key = None;
+        Outcome::Failed(failed.join("; "))
     }
 }
 
@@ -1481,18 +1649,7 @@ fn post(tell: Option<&fleetd_bones::bnw::Tell>, b: &Breach) -> Answer {
 /// `state_root` holds the seat records the per-seat lead resolution reads; `chat_dir` the roster its
 /// stand-in walk reads.
 pub fn mount(bones: &Bones, global: &Path, state_root: &Path, chat_dir: Option<&Path>, seams: Seams) -> Result<(), String> {
-    let shared = Arc::new(Shared {
-        global: global.to_path_buf(),
-        state_root: state_root.to_path_buf(),
-        chat_dir: chat_dir.map(Path::to_path_buf),
-        seams,
-        state: Mutex::new(MoodState::default()),
-        cache: Mutex::new(MoodCache::default()),
-        owned_cache: Mutex::new(OwnedCache::default()),
-        friction_cache: Mutex::new(FrictionCache::default()),
-        asked_cures: Mutex::new(BTreeSet::new()),
-        last_shown: Mutex::new(BTreeMap::new()),
-    });
+    let shared = Arc::new(Shared::new(global, state_root, chat_dir, seams));
     let mood_shared = Arc::clone(&shared);
     bones.bind_pulse_mood(Arc::new(move |seat, now| phrase(&mood_shared, seat, now)));
     let tell = shared.seams.tell.clone();
@@ -1520,22 +1677,29 @@ fn day_of(now: f64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// `<global>/.state/mood-askrows.json`: `{seat: "YYYY-MM-DD"}` — the day each seat last paged its lead.
-fn askrows_path(global: &Path) -> PathBuf {
-    global.join(".state").join("mood-askrows.json")
+fn occasion_ms(occasion: f64) -> i64 {
+    (occasion * 1000.0) as i64
 }
 
-fn read_askrows(global: &Path) -> Map<String, Value> {
-    read_json(&askrows_path(global))
+/// Under `<global>/.state`: `{seat: "YYYY-MM-DD"}`, the day each seat last paged its lead.
+const ASKROWS: &str = "mood-askrows.json";
+/// Under `<global>/.state`: `{seat or pain:<slug>: {words, at_ms, to, row}}`, what stands and whom it was told.
+const ROUTES: &str = "mood-routes.json";
+/// The [`ROUTES`] keys that keep the blocker words a ref row was first routed with.
+const ROW_WORDS: &str = "row:";
+
+fn read_rows(global: &Path, name: &str) -> Map<String, Value> {
+    read_json(&global.join(".state").join(name))
         .and_then(|d| d.get("rows").and_then(Value::as_object).cloned())
         .unwrap_or_default()
 }
 
-fn write_askrows(global: &Path, rows: &Map<String, Value>) {
-    let path = askrows_path(global);
+fn write_rows(global: &Path, name: &str, rows: &Map<String, Value>) -> Result<(), String> {
+    let dir = global.join(".state");
     let doc = json!({"v": 1, "rows": rows});
-    let _ = fleetd_infra::fs::create_private_dirs(path.parent().unwrap_or(path.as_path()));
-    let _ = fleetd_infra::fs::replace_atomic(&path, doc.to_string().as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
+    fleetd_infra::fs::create_private_dirs(&dir).map_err(|e| format!("{name}: {e}"))?;
+    fleetd_infra::fs::replace_atomic(&dir.join(name), doc.to_string().as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
+        .map(|_| ()).map_err(|e| format!("{name}: {e}"))
 }
 
 fn ask_facts(shared: &Shared, seat: &str, now: f64) -> String {
@@ -1578,7 +1742,7 @@ fn ask_facts(shared: &Shared, seat: &str, now: f64) -> String {
             bits.push(format!("wall-parked ({hold}) until {}", fleetd_infra::time::epoch_ts_f64(reset)));
         }
     }
-    match last_land(shared, seat, now) {
+    match last_land(shared, seat) {
         Some(at) => bits.push(format!("last land {} ago", ago(now - at))),
         None => bits.push("no land on record".into()),
     }
@@ -1688,10 +1852,10 @@ impl FrictionCache {
         if settled && entry.stamp == stamp {
             return Some(FrictionLookup::Exact(Arc::clone(&entry.rows)));
         }
-        if entry.cursor > 0 && entry.stamp.0 == stamp.0 && entry.stamp.1 == stamp.1 && stamp.2 > entry.cursor {
+        if entry.cursor > 0 && entry.stamp.dev == stamp.dev && entry.stamp.ino == stamp.ino && stamp.len > entry.cursor {
             return Some(FrictionLookup::Append {
-                dev: entry.stamp.0,
-                ino: entry.stamp.1,
+                dev: entry.stamp.dev,
+                ino: entry.stamp.ino,
                 cursor: entry.cursor,
                 proof: entry.proof.clone(),
                 rows: Arc::clone(&entry.rows),
@@ -1817,7 +1981,7 @@ fn load_friction_generation(
             hold(cache).evict(path);
             return None;
         }
-        Ok(_) => file_stat(path),
+        Ok(_) => fleetd_infra::filecache::settled_file(path),
     };
     let candidate = hold(cache).lookup(path, before, bypass_prefix, excluded);
     if let Some(FrictionLookup::Exact(rows)) = candidate {
@@ -1845,12 +2009,12 @@ fn load_friction_generation(
         hold(cache).evict(path);
         return None;
     }
-    let fstamp = file_stamp_of(&fmeta);
+    let fstamp = FileStamp::from_meta(&fmeta);
     let flen = fmeta.len();
 
     let (start_off, mut proof, mut rows) = match candidate {
         Some(FrictionLookup::Append { dev, ino, cursor, proof: prev_proof, rows: prev_rows })
-            if fstamp.0 == dev && fstamp.1 == ino && flen > cursor =>
+            if fstamp.dev == dev && fstamp.ino == ino && flen > cursor =>
         {
             let probe_len = prev_proof.len();
             let probe_ok = cursor.checked_sub(probe_len as u64).is_some_and(|off| {
@@ -1895,7 +2059,7 @@ fn load_friction_generation(
         fleetd_infra::fs::fadvise_dontneed(&file);
     }
     let arc = Arc::new(rows);
-    let still_same = file_stat(path).is_some_and(|(after_stamp, _)| after_stamp == fstamp);
+    let still_same = fleetd_infra::filecache::settled_file(path).is_some_and(|(after_stamp, _)| after_stamp == fstamp);
     if still_same {
         hold(cache).put(
             path.to_path_buf(),
@@ -1965,32 +2129,11 @@ fn friction_window(
     Some(FrictionFacts { count: n, helpers, top, last: newest.map(|(_, w)| w) })
 }
 
-/// The epoch of `seat`'s last `pushed` row in `release.follow.land_runs` (a `~`/`{global}` path
-/// setting), read as a bounded tail; None when the setting names no file or nothing pushed for the seat.
-fn last_land(shared: &Shared, seat: &str, now: f64) -> Option<f64> {
-    let mut raw = text(&shared.seams.setting, "release.follow.land_runs");
-    if raw.is_empty() {
-        raw = text(&shared.seams.setting, "release.follow.land_runs");
-    }
-    if raw.is_empty() {
-        return None;
-    }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let expanded = raw.replace("{global}", &shared.global.to_string_lossy())
-        .replace("~", &home);
-    let path = PathBuf::from(expanded);
-    let (bytes, _cut) = fleetd_infra::fs::read_no_follow(&path, 1 << 20, true).ok()?;
-    let _ = now;
-    String::from_utf8_lossy(&bytes).lines().rev().find_map(|line| {
-        let row: Value = serde_json::from_str(line).ok()?;
-        if row.get("outcome").and_then(Value::as_str) != Some("pushed") {
-            return None;
-        }
-        if !row.get("seat").and_then(Value::as_str).is_some_and(|x| x.eq_ignore_ascii_case(seat)) {
-            return None;
-        }
-        row.get("ts").and_then(Value::as_str).and_then(fleetd_infra::time::parse_ts_epoch)
-    })
+/// When `seat` last brought a change to main, by the landing's logs; None when they do not say.
+fn last_land(shared: &Shared, seat: &str) -> Option<f64> {
+    let (landed, _) = shared.seams.lands.as_ref()?();
+    let at = landed.iter().filter(|l| l.seat.eq_ignore_ascii_case(seat)).map(|l| l.at_ms).max()?;
+    Some(at as f64 / 1000.0)
 }
 
 #[cfg(test)]
@@ -2011,15 +2154,35 @@ mod sub_cache_tests {
         Arc::new(m)
     }
 
-    #[test]
-    fn sub_key_and_fire_cache_cured_and_owned_scans_and_invalidate_on_union_or_release_change() {
-        let uniq = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("moodsub-cache-{}-{uniq}", std::process::id()));
+    /// A scratch `<tmp>/moodsub-<tag>-<pid>` holding `global/.state/`; returns (root to remove, global).
+    fn workdir(tag: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("moodsub-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let global = root.join("global");
+        std::fs::create_dir_all(global.join(".state")).expect("mkdir");
+        (root, global)
+    }
+
+    /// The `Shared` the sub tests fire over: the scratch `global` as state root, no chat dir, the given seams.
+    fn test_shared(global: &Path, setting: Setting, tell: fleetd_bones::bnw::Tell, rows: Option<fleetd_bones::bnw::Rows>) -> Arc<Shared> {
+        Arc::new(Shared::new(global, global, None, Seams { setting, relaunch: None, tell: Some(tell), rows, lands: None }))
+    }
+
+    /// A tell that records every (to, body, key) it is asked to say.
+    #[allow(clippy::type_complexity)]
+    fn recorder() -> (Arc<Mutex<Vec<(String, String, String)>>>, fleetd_bones::bnw::Tell) {
+        let told = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        let t_ref = Arc::clone(&told);
+        let tell: fleetd_bones::bnw::Tell = Arc::new(move |to: &str, body: &str, key: &str| {
+            t_ref.lock().unwrap().push((to.to_owned(), body.to_owned(), key.to_owned()));
+            Ok(())
+        });
+        (told, tell)
+    }
+
+    #[test]
+    fn sub_key_and_fire_cache_cured_and_owned_scans_and_invalidate_on_union_or_release_change() {
+        let (root, global) = workdir("cache");
         let estate = root.join("estate");
         let sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let sha2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -2071,35 +2234,21 @@ mod sub_cache_tests {
             _ => Value::Null,
         });
 
-        let told = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
-        let t_ref = Arc::clone(&told);
-        let tell: fleetd_bones::bnw::Tell = Arc::new(move |to: &str, body: &str, key: &str| {
-            t_ref.lock().unwrap().push((to.to_owned(), body.to_owned(), key.to_owned()));
-            Ok(())
-        });
+        let (told, tell) = recorder();
 
         let bones = Bones::start(&global).expect("start bones");
-        let shared = Arc::new(Shared {
-            global: global.clone(),
-            state_root: global.clone(),
-            chat_dir: None,
-            seams: Seams { setting, relaunch: None, tell: Some(tell), rows: Some(rows_seam) },
-            state: Mutex::new(MoodState::default()),
-            cache: Mutex::new(MoodCache::default()),
-            owned_cache: Mutex::new(OwnedCache::default()),
-            friction_cache: Mutex::new(FrictionCache::default()),
-            asked_cures: Mutex::new(BTreeSet::new()),
-            last_shown: Mutex::new(BTreeMap::new()),
-        });
+        let shared = test_shared(&global, setting, tell, Some(rows_seam));
         let sub = Sub { shared: Arc::clone(&shared), opener: bones.opener(), last_key: None };
 
         let mut st = MoodState::default();
         st.pain_seats.insert("slow-land".to_owned(), vec!["seat-alpha".to_owned()]);
         st.low_ratings.push(Low {
             seat: "seat-alpha".to_owned(),
+            at: rel_at,
             rating: 1,
             why: Some("slow".into()),
             blocker: None,
+            pains: Vec::new(),
         });
 
         CURED_SCAN_CALLS.with(|c| c.set(0));
@@ -2170,6 +2319,42 @@ mod sub_cache_tests {
         );
         assert!(k_new_rel.contains(sha2), "key must reflect new live release commit {sha2}: {k_new_rel}");
 
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_second_unanswered_ask_spell_is_a_new_occasion_and_is_told() {
+        let (root, global) = workdir("occasion");
+
+        let setting: Setting = Arc::new(|k: &str| match k {
+            "alive.mood" => json!(true),
+            "mood.lead_seat" => json!("lead-1"),
+            "mood.obligation_unanswered_asks" => json!(2),
+            _ => Value::Null,
+        });
+        let (told, tell) = recorder();
+        let bones = Bones::start(&global).expect("start bones");
+        let shared = test_shared(&global, setting, tell, None);
+        let sub = Sub { shared, opener: bones.opener(), last_key: None };
+
+        let now = fleetd_bones::clock::now_utc().as_unix_f64();
+        // Spell one: the seat's check-in at c1 went unanswered. Spell two: it answered at c2 and went stale again —
+        // a new occasion even though the seat and the day are the same.
+        let (c1, c2) = (now - 300_000.0, now - 200_000.0);
+        let spell = |occasion: f64, unanswered: usize| {
+            let mut st = MoodState::default();
+            st.ask_stale.push(AskStale { seat: "a1".into(), unanswered, occasion });
+            st
+        };
+        assert!(sub.fire(&spell(c1, 3), now, instant(now)).is_empty(), "spell one fires clean");
+        assert!(sub.fire(&spell(c2, 2), now, instant(now)).is_empty(), "spell two fires clean");
+
+        let keys: Vec<String> = told.lock().unwrap().iter().map(|t| t.2.clone()).collect();
+        let (k1, k2) = (format!("mood/ask/a1/{}", occasion_ms(c1)), format!("mood/ask/a1/{}", occasion_ms(c2)));
+        assert!(keys.contains(&k1) && keys.contains(&k2), "each spell's tell names its occasion: {keys:?}");
+        assert!(bones.held(&format!("mood-ask/a1/{}", occasion_ms(c1))).is_some(), "spell one's obligation stands");
+        assert!(bones.held(&format!("mood-ask/a1/{}", occasion_ms(c2))).is_some(), "spell two's obligation stands");
         bones.stop();
         let _ = std::fs::remove_dir_all(&root);
     }

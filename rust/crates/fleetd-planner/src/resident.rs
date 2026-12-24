@@ -4,16 +4,15 @@
 use crate::capacity::Inputs;
 use crate::census::{Census, Knobs};
 use crate::facts;
-use crate::board::LiveReader;
+use crate::board::{HelpersReader, LiveReader};
 use crate::pace::{self, Pace};
 use crate::reading::{self, Room, MEMO_PREFIX};
 use crate::settings::{Settings, OVERRIDES};
-use fleetd_infra::time::UtcTimestamp;
 use fleetd_infra::wait::{Signal, Waiter, Waker};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -118,6 +117,23 @@ pub fn modes_sample_for_tick(
     reading::modes_sample_at(root, now)
 }
 
+/// The mode that rations `seat`'s family in `modes` (crate::modes `rationed`), its family and project off the held register;
+/// Err names what did not read.
+pub fn rationed(held: &Held, modes: &std::collections::BTreeMap<String, crate::modes::Mode>, seat: &str) -> Result<Option<crate::modes::Mode>, String> {
+    let settings = held.inputs.settings.as_ref().map_err(|why| format!("settings unread: {why}"))?;
+    let register = held.inputs.register.as_ref().map_err(|why| format!("the register did not read: {why}"))?;
+    let own = register.get(seat).ok_or_else(|| format!("the register names no {seat}"))?;
+    let family = own.family.as_deref().map_err(|why| why.to_string())?;
+    crate::modes::rationed(modes, family, own.project.as_deref(), seat, settings)
+}
+
+/// The mode that rations each of `seats` at `now`, as `fleet capacity` prints it (`SIP`): one modes sample for them all.
+pub fn rations(held: &Held, root: &Path, now: f64, seats: &[String]) -> std::collections::BTreeMap<String, Result<Option<String>, String>> {
+    let sample = modes_sample_for_tick(Some(held), root, now);
+    let read = |seat: &str| rationed(held, &sample.as_ref().map_err(Clone::clone)?.0, seat).map(|row| row.map(|r| r.mode));
+    seats.iter().map(|seat| (seat.clone(), read(seat))).collect()
+}
+
 /// What the resident's thread and its readers share.
 struct Shared {
     root: PathBuf,
@@ -132,6 +148,8 @@ struct Shared {
     program: Option<LiveReader>,
     /// Duty 2's seat verdicts (the front's `live` reader): each spawn-reading row's liveness word.
     verdicts: Option<LiveReader>,
+    /// Duty 2's count of the helpers fleet runs for a seat (None: none are started here).
+    helpers: OnceLock<HelpersReader>,
     native_writer: reading::NativeWriter,
 }
 
@@ -178,8 +196,67 @@ pub struct Resident {
     pub watch_why: Option<String>,
 }
 
-fn now() -> f64 {
-    UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
+use fleetd_infra::time::now_epoch as now;
+
+/// When a hook payload's `transcript_path` is absent or not an agy transcript (e.g. a `.db` path or
+/// unknown hook field) while a fresh slots memo for the same seat/session holds a canonical agy
+/// transcript, substitute that transcript path before running `Census::live` so the spawn hook
+/// counts live agy subagents identically to `[fleet state]`.
+fn canonical_census_payload<'a>(held: &Held, seat: &str, payload: &'a Value, at: f64) -> std::borrow::Cow<'a, Value> {
+    let raw = payload
+        .get("transcript_path")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("transcriptPath").and_then(Value::as_str));
+    if raw.is_some_and(|p| crate::census::agy_transcript_of(p).is_some()) {
+        return std::borrow::Cow::Borrowed(payload);
+    }
+    let sid = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("conversationId").and_then(Value::as_str))
+        .filter(|s| !s.is_empty());
+    let seat = if !seat.is_empty() {
+        seat
+    } else {
+        payload.get("seat").and_then(Value::as_str).unwrap_or_default()
+    };
+    let Ok(memos) = held.room.memos.as_ref() else {
+        return std::borrow::Cow::Borrowed(payload);
+    };
+    let max_age = held
+        .inputs
+        .settings
+        .as_ref()
+        .ok()
+        .and_then(|s| s.number("stopguard.slots_memo_s"))
+        .unwrap_or(300.0);
+    let matches_memo = |m: &reading::Memo| -> Option<String> {
+        if (at - m.at).abs() > max_age {
+            return None;
+        }
+        let tp = m.transcript_path.as_deref()?;
+        let norm = crate::census::agy_transcript_of(tp)?;
+        if let Some(sid) = sid {
+            if m.session_id.as_deref() != Some(sid) {
+                return None;
+            }
+        } else if seat.is_empty() || m.name != seat {
+            return None;
+        }
+        Some(norm)
+    };
+    let found = (!seat.is_empty())
+        .then(|| memos.iter().find(|m| m.name == seat).and_then(matches_memo))
+        .flatten()
+        .or_else(|| sid.and_then(|_| memos.iter().find_map(matches_memo)));
+    let Some(norm) = found else {
+        return std::borrow::Cow::Borrowed(payload);
+    };
+    let mut patched = payload.clone();
+    if let Value::Object(map) = &mut patched {
+        map.insert("transcript_path".into(), Value::String(norm));
+    }
+    std::borrow::Cow::Owned(patched)
 }
 
 impl Resident {
@@ -226,6 +303,7 @@ impl Resident {
             pace: Mutex::new(state),
             program,
             verdicts,
+            helpers: OnceLock::new(),
             native_writer: reading::NativeWriter::new(),
         });
         let (waker, thread, watch_why) = match waiter {
@@ -275,45 +353,89 @@ impl Resident {
         ) {
             return reading::read_native_capacity(Path::new(dir), s, now()).map(facts::capacity_note_read);
         }
-        let census = match held.inputs.settings.as_ref() {
-            Ok(s) => self.shared.census.lock().unwrap_or_else(|p| p.into_inner()).live(payload, None, now(), &Knobs::of(s)),
-            Err(why) => serde_json::json!({"live": null, "why": {"what": "the settings", "how": format!("did not read ({why})"),
-                                                                 "reader": "settings"}, "parts": {}}),
-        };
         let seat = args.as_str().unwrap_or_default();
+        let at = now();
+        let census = self.lanes_live(&held, seat, payload, None, at);
         Ok(facts::capacity_note_read(reading::read_for_capacity_note(
             &held.inputs,
             &held.room,
             &self.shared.root,
             seat,
             &census,
-            now(),
+            at,
         )))
+    }
+
+    /// Bind duty 2's count of the helpers fleet runs for a seat.
+    pub fn count_helpers(&self, read: HelpersReader) {
+        let _ = self.shared.helpers.set(read);
+    }
+
+    /// The helpers fleet itself runs for `seat` now. Each holds one of the seat's lanes as its own subagent does, and the
+    /// seat's session census cannot see it: whoever counts a seat's lanes adds this one number (the free-slots memo, so the
+    /// free-lanes hint and the capacity board; the spawn door's census; lane-fill's sample and its launch).
+    pub fn helpers(&self, seat: &str) -> Result<i64, String> {
+        self.shared.helpers.get().map_or(Ok(0), |read| read(seat))
+    }
+
+    /// The live census of the session `payload` names, with the helpers fleet runs for its seat (`_fleet_seat`, the hook
+    /// host's word, else the `seat` asked about). Settings or helpers that do not read count nothing (live UNKNOWN, said), never the defaults or a zero.
+    fn lanes_live(&self, held: &Held, seat: &str, payload: &Value, enough: Option<u64>, at: f64) -> Value {
+        let payload = canonical_census_payload(held, seat, payload, at);
+        let payload = payload.as_ref();
+        let unread = |reader: &str, what: &str, why: &str| json!({"live": null, "why": {"what": what, "how": format!("did not read ({why})"),
+                                                                                       "reader": reader}, "parts": {}});
+        let mut census = match held.inputs.settings.as_ref() {
+            Ok(s) => self.shared.census.lock().unwrap_or_else(|p| p.into_inner()).live(payload, enough, at, &Knobs::of(s)),
+            Err(why) => return unread("settings", "the settings", why),
+        };
+        let seat = payload.get("_fleet_seat").and_then(Value::as_str).unwrap_or(seat);
+        let Some(own) = census["live"].as_i64().filter(|_| !seat.is_empty()) else { return census };
+        match self.helpers(seat) {
+            Ok(0) => {}
+            Ok(helpers) => {
+                census["live"] = json!(own + helpers);
+                census["parts"]["helpers"] = json!(helpers);
+                if let Some(working) = census["parts"]["working"].as_i64() {
+                    census["parts"]["working"] = json!(working + helpers);
+                }
+            }
+            Err(why) => return unread("helpers", "the helpers fleet started", &why),
+        }
+        census
     }
 
     /// One door fact by name, from the held reading, with its age; the live census is counted at the call, for the
     /// session the call's `payload` names, with the held settings. None for a name this duty does not serve.
     pub fn fact(&self, name: &str, args: &Value, payload: &Value) -> Option<Result<Value, String>> {
+        if name == facts::PARENT {
+            return Some(Ok(crate::census::caller_parent(payload)));
+        }
         let held = self.held();
-        // The live census is counted under the held settings; settings that do not read count nothing (live UNKNOWN, said),
-        // never under the defaults.
-        let census = |enough: Option<u64>| match held.inputs.settings.as_ref() {
-            Ok(s) => self.shared.census.lock().unwrap_or_else(|p| p.into_inner()).live(payload, enough, now(), &Knobs::of(s)),
-            Err(why) => serde_json::json!({"live": null, "why": {"what": "the settings", "how": format!("did not read ({why})"),
-                                                                 "reader": "settings"}, "parts": {}}),
-        };
+        let at = now();
+        let seat = args
+            .as_str()
+            .or_else(|| args.get("seat").and_then(Value::as_str))
+            .unwrap_or_default();
+        let census = |enough: Option<u64>| self.lanes_live(&held, seat, payload, enough, at);
         if name == facts::CENSUS {
             return Some(Ok(census(args.get("enough").and_then(Value::as_u64))));
         }
-        let seat = args.as_str().unwrap_or_default();
         if name == facts::READ {
             if let (Some(s), Some(dir)) = (
                 args.get("seat").and_then(Value::as_str),
                 args.get("from_native").and_then(Value::as_str),
             ) {
-                return Some(reading::read_native_capacity(Path::new(dir), s, now()));
+                return Some(reading::read_native_capacity(Path::new(dir), s, at));
             }
-            return Some(Ok(reading::read(&held.inputs, &held.room, &self.shared.root, seat, &census(None), now())));
+            return Some(Ok(reading::read(&held.inputs, &held.room, &self.shared.root, seat, &census(None), at)));
+        }
+        if name == facts::RESUMES {
+            let payload = canonical_census_payload(&held, "", payload, at);
+            let wakes = held.inputs.settings.as_ref().is_ok_and(|s| {
+                self.shared.census.lock().unwrap_or_else(|p| p.into_inner()).resumes(payload.as_ref(), &Knobs::of(s))
+            });
+            return Some(Ok(wakes.into()));
         }
         let k = &held.knobs;
         let answer = match name {
@@ -324,37 +446,27 @@ impl Resident {
             facts::TOKENS => Value::from(pace::tokens(args)),
             facts::ERROR_PRESSURE => Value::from(pace::error_pressure(&args["own"], &args["tokens"], k)),
             facts::CAPACITY_LINE => Value::from(reading::line(args)),
-            facts::HOMED_WASTE => {
-                // The seat's own project's homed pool, directly from the held room's pool rows (no census,
-                // seat verdicts, or tokencost file reads) and the settings the rule reads off the args.
-                let entry = held.inputs.register.as_ref().ok().and_then(|r| r.get(seat).cloned());
-                let Some(entry) = entry else { return Some(Ok(Value::Null)) };
-                let rows = reading::pool_rooms(&held.room);
-                let mut args = args.clone();
-                if let Value::Object(m) = &mut args {
-                    m.insert("reading".into(), json!({"pools": {"rooms": rows}}));
-                    m.insert("now".into(), json!(now()));
-                }
-                Value::from(facts::homed_waste(&entry, Some(&args), &[]))
-            }
+            facts::HOMED_WASTE => facts::homed_waste_for(&held.inputs, &held.room, seat, now())
+                .map_or(Value::Null, Value::String),
             facts::SEAT_RECORD => held.inputs.register.as_ref().ok().and_then(|r| r.get(seat)?.record.clone()).unwrap_or_default(),
             _ => return facts::fact(&held.inputs, name, seat).map(|v| Ok(facts::aged(v, now() - held.at))),
         };
         Some(Ok(answer))
     }
 
-    /// The session's live subagents by the spawn door's own count (`subagents.live`, under the held settings), or None when
-    /// it did not read: what the free-slots memo writer recounts.
-    pub fn live_count(&self, payload: &Value) -> Option<i64> {
+    /// The session's live subagents by the spawn door's own count (`subagents.live`, under the held settings), and how
+    /// many of them only wait for a machine (`census::Census::live_split`), or None when it did not read: what the free-slots
+    /// memo writer recounts.
+    pub fn live_split(&self, payload: &Value) -> Option<crate::census::LiveSplit> {
         let held = self.held();
         let s = held.inputs.settings.as_ref().ok()?;
-        let got = self
-            .shared
+        let at = now();
+        let effective = canonical_census_payload(&held, "", payload, at);
+        self.shared
             .census
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .live(payload, None, now(), &Knobs::of(s).reserving(&self.shared.root));
-        got["live"].as_i64()
+            .live_split(effective.as_ref(), at, &Knobs::of(s).reserving(&self.shared.root))
     }
 
     /// The lane ledger's read for the session `payload` names (`census::Census::lanes`), or an UNKNOWN naming why the
@@ -375,6 +487,20 @@ impl Resident {
         let held = self.held();
         let s = held.inputs.settings.as_ref().map_err(|why| format!("settings unread ({why})"))?;
         self.shared.census.lock().unwrap_or_else(|p| p.into_inner()).running(payload, now, &Knobs::of(s))
+    }
+
+    /// Whose work `pid` in `room` is (`census::Census::name_pid`), over every session a lane memo counts.
+    pub fn name_pid(&self, state_dir: &std::path::Path, asker: &str, pid: i64, room: &str, now: f64) -> Option<String> {
+        let held = self.held();
+        let k = Knobs::of(held.inputs.settings.as_ref().ok()?);
+        let seats: Vec<(String, Value)> = std::fs::read_dir(state_dir)
+            .ok()?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(reading::MEMO_PREFIX))
+            .filter_map(|e| fleetd_infra::json::decode::<Value>(&fleetd_infra::fs::read_regular(&e.path()).ok()?).ok())
+            .filter_map(|memo| Some((memo["seat"].as_str()?.to_owned(), memo.get("subagents")?.clone())))
+            .collect();
+        self.shared.census.lock().unwrap_or_else(|p| p.into_inner()).name_pid(&seats, asker, pid, room, now, &k)
     }
 
     /// End the thread and wait for it.
@@ -543,10 +669,13 @@ fn watch(shared: &Shared, mut waiter: Waiter) {
         }
         if moved || paced || memo || timed_out {
             pending = None;
-            let fresh = shared.round();
-            // A settings change may move the register, the catalog or a plan-pace input to another directory;
-            // reuse the Settings already loaded by this round instead of re-reading settings.json 3x.
-            (dirs, pace_dirs, memo_dirs) = watch_sets(&shared.root, &fresh.inputs.settings);
+            let sets = fleetd_infra::dutyio::fold("planner-resident", || {
+                let fresh = shared.round();
+                // A settings change may move the register, the catalog or a plan-pace input to another directory;
+                // reuse the Settings already loaded by this round instead of re-reading settings.json 3x.
+                watch_sets(&shared.root, &fresh.inputs.settings)
+            });
+            (dirs, pace_dirs, memo_dirs) = sets;
         }
     }
 }
@@ -781,7 +910,7 @@ mod tests {
         // The shipped take life, so a slow walk never lets the take expire under the assertion.
         fs::write(root.join("settings.json"), fleetd_infra::json::encode(&json!({"subagent_cap.reservation_ttl_s": 120})).unwrap()).unwrap();
         let r = Resident::start(&root);
-        assert_eq!(r.live_count(&payload), Some(0), "nothing on disk, no take held");
+        assert_eq!(r.live_split(&payload).map(|n| n.live), Some(0), "nothing on disk, no take held");
         let path = fleetd_infra::spawnreserve::path(&root);
         let take = fleetd_infra::spawnreserve::Take {
             id: "toolu_r1".into(),
@@ -791,7 +920,19 @@ mod tests {
             root: None,
         };
         fleetd_infra::spawnreserve::under_lock(&path, |takes| takes.insert(take.id.clone(), take)).unwrap();
-        assert_eq!(r.live_count(&payload), Some(1), "the held take is a lane the census cannot see on disk yet");
+        assert_eq!(r.live_split(&payload).map(|n| (n.live, n.waiting)), Some((1, 0)), "the held take is a lane the census cannot see on disk yet");
+        // A helper fleet started for the seat holds a lane at the door too, and one that did not read is no zero.
+        let helpers = Arc::new(Mutex::new(Ok(1)));
+        let read = Arc::clone(&helpers);
+        r.count_helpers(Arc::new(move |seat: &str| if seat == "seat-a" { read.lock().unwrap().clone() } else { Ok(0) }));
+        let door = |seat: &str| {
+            let mut payload = payload.clone();
+            payload["_fleet_seat"] = json!(seat);
+            r.fact(facts::CENSUS, &json!({"enough": 4}), &payload).unwrap().unwrap()["live"].clone()
+        };
+        assert_eq!((door("seat-a"), door("seat-b")), (json!(1), json!(0)));
+        *helpers.lock().unwrap() = Err("the pane host did not read".to_owned());
+        assert_eq!(door("seat-a"), Value::Null);
         r.stop();
         let _ = fs::remove_dir_all(root);
     }

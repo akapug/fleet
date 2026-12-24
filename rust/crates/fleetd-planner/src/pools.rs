@@ -1,4 +1,5 @@
 
+use fleetd_infra::filecache::FileStamp;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -52,6 +53,11 @@ pub struct Pool {
     pub unread: Vec<(String, Option<String>)>,
     pub says: Option<String>,
     pub room: serde_json::Map<String, Value>,
+    /// The held weekly resets the modes count in this pool's room, each (pool points, expiry, whose): set only on the pool
+    /// as the mode conditions read it (`modes` `seen`), never on the published one. The owner presses a held reset on a
+    /// member whose week is spent; one still held at its expiry is lost with the room it would have opened
+    /// (`resets_expire_unspent>=N`).
+    pub held_expiring: Vec<(f64, f64, String)>,
 }
 
 fn num(v: &Value) -> Option<f64> {
@@ -266,7 +272,7 @@ pub(crate) fn single_meter_credit(pool: &Pool, p: &Value, now: f64, extra_credit
     let meter = json!({"key": "meter", "label": pool.name, "left_pct": left, "size": 1.0,
                        "next_reset_at": now + reset_h * HOUR, "credit_pct": pool.credit_pct.unwrap_or(0.0) + extra_credit});
     let rate = pool.burn_pct_h;
-    let walk = crate::publisher::fold::refill_walk(&[&meter], rate.unwrap_or(0.0), now, reset_h, 0.0, None, 0.0);
+    let walk = crate::publisher::fold::refill_walk(&[&meter], rate.unwrap_or(0.0), now, reset_h, 0.0, &std::collections::BTreeMap::new());
     let fc = Forecast {
         break_even: num(&walk["break_even_pct_per_h"]), dry_at: num(&walk["dry_at"]), through: num(&walk["through"]),
         known: walk["known"] == Value::Bool(true), why: text(&walk["why"]), adjustment_unread: false,
@@ -434,46 +440,19 @@ pub fn read_pools(path: &Path, now: f64, max_bytes: u64, vendor_max_age: f64, re
 
 /// Keep the record's freshness even for an empty list: a stale list cannot prove a family unmetered on the board.
 const PUB_CACHE_CAP: usize = 16;
-const PUB_RACY_S: f64 = 2.0;
-type PubFileStamp = (u64, u64, u64, u32, i128, i128);
-type PubCacheEntry = (PathBuf, u64, PubFileStamp, Arc<Value>);
-
-fn pub_file_stat(path: &Path) -> Option<(PubFileStamp, bool)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::symlink_metadata(path).ok()?;
-        if !m.is_file() {
-            return None;
-        }
-        let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
-        let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
-        let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
-        let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
-            .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
-        Some(((m.dev(), m.ino(), m.len(), m.mode(), mtime_ns, ctime_ns), now - changed >= PUB_RACY_S))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
-}
+type PubCacheEntry = (PathBuf, u64, FileStamp, Arc<Value>);
 
 fn read_publication_doc(path: &Path, max_bytes: u64) -> Result<Arc<Value>, String> {
     static CACHE: OnceLock<Mutex<Vec<PubCacheEntry>>> = OnceLock::new();
     let unread = |e: &dyn std::fmt::Display| format!("the capacity record {} did not read ({e})", path.display());
-    let before = pub_file_stat(path);
+    let before = fleetd_infra::filecache::settled_file(path);
     let cache = CACHE.get_or_init(Default::default);
     if let Some((stamp, true)) = before {
-        if stamp.2 <= max_bytes {
+        if stamp.len <= max_bytes {
             let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = held.iter().position(|(p, lim, s, _)| p == path && *lim == max_bytes && *s == stamp) {
                 let doc = Arc::clone(&held[pos].3);
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return Ok(doc);
             }
         }
@@ -487,7 +466,7 @@ fn read_publication_doc(path: &Path, max_bytes: u64) -> Result<Arc<Value>, Strin
             let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
             held.retain(|(p, _, _, _)| p != path);
             if let Some((stamp, true)) = before {
-                if pub_file_stat(path).is_some_and(|(after, settled)| settled && after == stamp) {
+                if fleetd_infra::filecache::settled_file(path).is_some_and(|(after, settled)| settled && after == stamp) {
                     while held.len() >= PUB_CACHE_CAP {
                         held.remove(0);
                     }
@@ -682,9 +661,82 @@ fn merge_layers(pane: Vec<Value>, vendor: Vec<Value>, stated: Vec<Value>, now: f
     base.iter().filter_map(|r| from_room(r, now)).collect()
 }
 
+/// What the switched Claude home's pool says beside `account`, refused at `since` ([`fleetd_seats::walldoor::PoolLook`]):
+/// the publisher's rule (`the pool is walled until the soonest of them lifts`) over the same record's accounts, asked for a
+/// seat instead of the pool. An account that cannot take a seat for another reason than a wall is none of its accounts. A
+/// stale record, or an account with no counted reading while no other has room, is `Err`: UNKNOWN, never "all walled".
+pub fn claude_wall_look(root: &Path, account: &str, since: f64, now: f64) -> Result<fleetd_seats::walldoor::PoolLook, String> {
+    let s = crate::settings::Settings::load(root)?;
+    let doc = crate::autoswitch::read_json(&s.path(root, "planner.pace_record"), s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64)
+        .map_err(|why| format!("the pace record: {why}"))?;
+    wall_look_of(&doc, account, since, now)
+}
+
+fn wall_look_of(doc: &Value, account: &str, since: f64, now: f64) -> Result<fleetd_seats::walldoor::PoolLook, String> {
+    use fleetd_seats::walldoor::PoolLook;
+    if num(&doc["ts"]).is_none_or(|at| at > now + 1.0) || num(&doc["fresh_until"]).is_none_or(|until| until < now) {
+        return Err("the pace record is stale".into());
+    }
+    let rows = doc["families"]["anthropic"]["fold"]["accounts"].as_array().filter(|rows| !rows.is_empty()).ok_or("the pace record names no Claude account")?;
+    let refused = crate::autoswitch::rule::measured_key(account);
+    let label = |row: &Value| row["label"].as_str().unwrap_or("an account").to_owned();
+    let (mut room, mut unread, mut soonest) = (None, Vec::new(), f64::INFINITY);
+    for row in rows {
+        let spent = row["meters"].as_array().into_iter().flatten().filter(|m| num(&m["used_pct"]).is_some_and(|used| used >= 100.0)).map(|m| num(&m["reset_at"]));
+        let week = (num(&row["left_pct"]).is_some_and(|left| left <= 0.0)).then(|| num(&row["reset_at"]));
+        let walls: Vec<Option<f64>> = spent.chain(week).collect();
+        let walled = row["state"] == "walled" || !walls.is_empty();
+        let has_room = !walled && row["excluded"].is_null() && row["takeable"] == true && matches!(row["state"].as_str(), Some("fresh" | "aged"));
+        if row["key"] == refused.as_str() {
+            if has_room && num(&row["read_at"]).is_some_and(|at| at > since) { return Ok(PoolLook::Active(label(row))); }
+            continue;
+        }
+        if walled {
+            let lifts = walls.into_iter().flatten().reduce(f64::max).or_else(|| num(&row["reset_at"]));
+            match lifts { Some(at) => soonest = soonest.min(at), None => unread.push(label(row)) }
+        } else if has_room {
+            room.get_or_insert_with(|| label(row));
+        } else if row["takeable"] != false {
+            unread.push(label(row));
+        }
+    }
+    match room {
+        Some(label) => Ok(PoolLook::Room(label)),
+        None if !unread.is_empty() => Err(format!("no reading of {}", unread.join(", "))),
+        None => Ok(PoolLook::Walled(soonest)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A seat's wall on the switched home is its pool's: another account's room, else the soonest account to lift. An account
+    /// with no reading makes it UNKNOWN, never "all walled", and the refused account counts only by a newer reading.
+    #[test]
+    fn a_pool_seats_wall_is_its_pools() {
+        use fleetd_seats::walldoor::PoolLook;
+        let (now, since) = (1_798_000_000.0, 1_797_999_000.0);
+        let key = crate::autoswitch::rule::measured_key;
+        let row = |name: &str, state: &str, take: Value, left: f64, reset: f64| json!({"key": key(name), "label": name, "state": state, "takeable": take,
+            "left_pct": left, "reset_at": reset, "read_at": since - 60.0, "excluded": null, "meters": []});
+        let doc = |rows: Vec<Value>| json!({"ts": now - 10.0, "fresh_until": now + 600.0, "families": {"anthropic": {"fold": {"accounts": rows}}}});
+        let look = |rows: Vec<Value>| wall_look_of(&doc(rows), "a@x", since, now);
+        let a = row("a@x", "fresh", json!(true), 40.0, now + 9e5);
+        let b = row("b@x", "walled", json!(false), 0.0, now + 7200.0);
+        let mut c = row("c@x", "walled", json!(true), 60.0, now + 5e5);
+        c["meters"] = json!([{"kind": "5h", "used_pct": 100.0, "reset_at": now + 3600.0}]);
+        assert_eq!(look(vec![a.clone(), b.clone(), c.clone()]), Ok(PoolLook::Walled(now + 3600.0)), "the soonest account that can work");
+        assert_eq!(look(vec![a.clone(), b.clone(), row("d@x", "fresh", json!(true), 90.0, now + 5e5)]), Ok(PoolLook::Room("d@x".into())));
+        assert!(look(vec![a.clone(), b.clone(), row("e@x", "unread", Value::Null, 0.5, now + 5e5)]).is_err(), "an unread account is UNKNOWN");
+        assert_eq!(look(vec![a.clone(), b.clone(), row("f@x", "fresh", json!(false), 90.0, now + 5e5)]), Ok(PoolLook::Walled(now + 7200.0)), "an account no seat may take is none of the pool's");
+        let mut newer = a.clone();
+        newer["read_at"] = json!(since + 60.0);
+        assert_eq!(look(vec![newer, b.clone()]), Ok(PoolLook::Active("a@x".into())));
+        let mut stale = doc(vec![a, b]);
+        stale["fresh_until"] = json!(now - 1.0);
+        assert!(wall_look_of(&stale, "a@x", since, now).is_err());
+    }
 
     #[test]
     fn a_folded_spent_pool_is_at_its_wall() {

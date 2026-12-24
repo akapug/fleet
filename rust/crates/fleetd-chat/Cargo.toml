@@ -17,5 +17,3 @@ serde_json = "=1.0.154"
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
 # The pane-reach teeth plant a Devin CLI session store (the shape fleetd-seats' devin store reader opens read-only).
 rusqlite = { version = "0.32", features = ["bundled"] }
-
-# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).

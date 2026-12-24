@@ -107,6 +107,11 @@ func cliCallText(socket string, words []string, readsStdin bool, text *string) (
 // cli.run verb used to read only the environment AND to forward --key-file to fleetd as a verb word, so an operator's own
 // --key-file was refused there as an unknown flag while the environment alone never had to be enough.
 func cliCallKey(socket string, words []string, readsStdin bool, text *string, keyPath string, timeout time.Duration) (cliAnswer, error) {
+	return cliCallKeyTo(socket, words, readsStdin, text, keyPath, timeout, nil)
+}
+
+// cliCallKeyTo is cliCallKey streaming paged lines to out when out is non-nil (PROTOCOL.md "Pages").
+func cliCallKeyTo(socket string, words []string, readsStdin bool, text *string, keyPath string, timeout time.Duration, out io.Writer) (cliAnswer, error) {
 	words = scheduledServiceWords(words)
 	var answer cliAnswer
 	if keyPath == "" {
@@ -167,7 +172,12 @@ func cliCallKey(socket string, words []string, readsStdin bool, text *string, ke
 			return answer, err
 		}
 		sent = true
-		resp, err := c.Call(proto.Request{Op: "cli.run", Fields: fields}, left)
+		var resp proto.Response
+		if out != nil {
+			resp, err = c.CallPaged(proto.Request{Op: "cli.run", Fields: fields}, left, out)
+		} else {
+			resp, err = c.Call(proto.Request{Op: "cli.run", Fields: fields}, left)
+		}
 		c.Close()
 		if err != nil {
 			if readsStdin {
@@ -355,7 +365,11 @@ func serveCLIText(text *string, verb ...string) func(args []string, call routeCa
 		}
 		timeout := cliTimeout(timeoutMs, call.timeout)
 		all := append(append([]string{}, verb...), forwarded...)
-		answer, err := cliCallKey(call.socket, all, readsStdin(all), text, keyPath, timeout)
+		var pageOut io.Writer = os.Stdout
+		if restoring && !asksHelp(forwarded) {
+			pageOut = nil // restore-launch --nul uses NUL-delimited lines, never newline-joined pages
+		}
+		answer, err := cliCallKeyTo(call.socket, all, readsStdin(all), text, keyPath, timeout, pageOut)
 		if errors.Is(err, errStdinSpent) || errors.Is(err, errStdinNotSent) || errors.Is(err, errStdinTimeout) {
 			fmt.Fprintln(os.Stderr, "fleet:", err)
 			return routeOutcome{served: true, exit: 2}

@@ -4,7 +4,6 @@ pub mod selection;
 
 use std::time::Instant;
 
-use fleetd_infra::json;
 use serde_json::Value;
 
 use self::selection::{AuthenticatedHook, SelectionError, ServerSelection, UnsettledSelection};
@@ -71,6 +70,9 @@ pub struct ComposeOptions {
     pub deferral: crate::deferral::DeferralPolicy,
     /// Resolved `classbrief.prior_art_sweep`: the command a refusal missing a PRIOR-ART line names; empty names none.
     pub prior_art_sweep: String,
+    /// Whether a brief that lacks class-brief lines is held (`classbrief.mode=refuse`, a choice a host makes) or, as shipped,
+    /// starts with those lines beside it as a note: nothing outside the author's own turn is at risk in a brief's form.
+    pub brief_lines_hold: bool,
     /// Resolved `judge.pa_equivalents`, `judge.pa_equivalent_rules` and `classbrief.pa_angle` ([`crate::pa_hint`]).
     pub pa: crate::pa_hint::PaHints,
 }
@@ -86,6 +88,7 @@ impl Default for ComposeOptions {
             apply_capacity_mutating_exceptions: true,
             deferral: crate::deferral::DeferralPolicy::from_settings(&Default::default()),
             prior_art_sweep: DEFAULT_PRIOR_ART_SWEEP.into(),
+            brief_lines_hold: false,
             pa: crate::pa_hint::PaHints::shipped(),
         }
     }
@@ -285,135 +288,6 @@ impl<'call> CheckedHostedBatch<'call> {
     }
 }
 
-/// Supplied by the trusted caller from the request and pinned snapshot, never derived from the reply.
-pub struct ExpectedBatch<'a> {
-    pub revision: u64,
-    pub rule_ids: &'a [&'a str],
-    pub coverage: Coverage,
-    /// Resolved `hub_cost.summary_chars`; zero disables a generated summary.
-    pub summary_chars: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Coverage {
-    HostedBatchOnly,
-    /// The caller has proved all required policy work for this call is covered, including checks outside the hosted batch, with no outstanding rewrites or effects.
-    WholeHook,
-}
-
-pub fn decode_judgment(
-    call: &Call,
-    expected: ExpectedBatch<'_>,
-    bytes: Option<&[u8]>,
-) -> Result<Judgment> {
-    let bytes = bytes
-        .filter(|bytes| !bytes.is_empty())
-        .ok_or_else(|| EvaluationError::Missing("no hosted response".into()))?;
-    let reply = json::decode_strict(bytes).map_err(|err| match err {
-        json::StrictDecodeError::DuplicateMember => malformed("duplicate object member"),
-        json::StrictDecodeError::Json(err) => {
-            EvaluationError::Failed(format!("hosted response: {err}"))
-        }
-    })?;
-    if let Some(error) = reply.get("error") {
-        shape(&reply, &["error"], &[], "host error")?;
-        return Err(EvaluationError::Failed(text(error, "error")?.into()));
-    }
-    let reply = shape(
-        &reply,
-        &["answers", "effects", "facts", "revision"],
-        &[],
-        "host result",
-    )?;
-    let revision = reply["revision"]
-        .as_u64()
-        .ok_or_else(|| malformed("revision"))?;
-    if revision != expected.revision {
-        return Err(EvaluationError::Uncertain(format!(
-            "host revision {revision} does not match {}",
-            expected.revision
-        )));
-    }
-    let answers = array(&reply["answers"], "answers")?;
-    if answers.is_empty() {
-        return Err(EvaluationError::Missing(
-            "host returned no rule answers".into(),
-        ));
-    }
-    let mut parsed_answers = Vec::with_capacity(answers.len());
-    let mut saw_refusal = false;
-    let mut row_effects = false;
-    for (at, answer) in answers.iter().enumerate() {
-        let row = shape(answer, &["id", "verdict", "effects"], &[], "answer")?;
-        let id = text(&row["id"], "answer.id")?;
-        if expected.rule_ids.get(at).copied() != Some(id) {
-            return Err(EvaluationError::Uncertain(format!(
-                "unexpected hosted rule {id:?} at position {at}"
-            )));
-        }
-        row_effects |= !array(&row["effects"], "answer.effects")?.is_empty();
-        let verdict = parse_verdict(&row["verdict"])?;
-        if matches!(verdict, RuleVerdict::Refuse { .. }) {
-            saw_refusal = true;
-            if at + 1 != answers.len() {
-                return Err(malformed("answers after terminal refusal"));
-            }
-        }
-        parsed_answers.push(RuleAnswer {
-            id: id.to_owned(),
-            verdict,
-            effects: Vec::new(),
-        });
-    }
-    let effects = &reply["effects"];
-    if effects.is_null() {
-        return Err(EvaluationError::Uncertain(
-            "host deferred the effect batch".into(),
-        ));
-    }
-    if !array(effects, "effects")?.is_empty() || row_effects {
-        return Err(EvaluationError::Uncertain(
-            "hosted effects require settlement".into(),
-        ));
-    }
-    for entry in array(&reply["facts"], "facts")? {
-        let fact = shape(entry, &["name", "args"], &["value", "error"], "fact")?;
-        let name = text(&fact["name"], "fact.name")?;
-        match (fact.get("value"), fact.get("error")) {
-            (Some(_), None) => {}
-            (None, Some(error)) => {
-                let why = text(error, "fact.error")?;
-                return Err(EvaluationError::Uncertain(format!("fact {name}: {why}")));
-            }
-            _ => return Err(malformed("fact must have exactly one of value or error")),
-        }
-    }
-    // The C ABI can stop at an explicit refusal. Every other response must
-    // exhaust the plan, regardless of what its last returned rung said.
-    if !saw_refusal && parsed_answers.len() != expected.rule_ids.len() {
-        return Err(EvaluationError::Missing(format!(
-            "missing hosted answer for {}",
-            expected.rule_ids[parsed_answers.len()]
-        )));
-    }
-    compose_answers(
-        call,
-        &parsed_answers,
-        &ComposeOptions {
-            summary_chars: expected.summary_chars,
-            refusal_max_chars: DEFAULT_REFUSAL_MAX_CHARS,
-            capacity_rungs: Vec::new(),
-            bypass_prefix: DEFAULT_BYPASS_PREFIX.into(),
-            whole_hook_coverage: expected.coverage == Coverage::WholeHook,
-            apply_capacity_mutating_exceptions: false,
-            deferral: crate::deferral::DeferralPolicy::default(),
-            prior_art_sweep: String::new(),
-            pa: crate::pa_hint::PaHints::default(),
-        },
-    )
-    .map(|(judgment, _)| judgment)
-}
-
 pub fn cap_refusal(text: &str, max_chars: usize) -> String {
     if max_chars == 0 || text.chars().count() <= max_chars {
         return text.to_owned();
@@ -462,6 +336,17 @@ pub fn compose_answers(
     comp.finish(call, options)
 }
 
+/// The rule whose missing lines are a note unless the host's `classbrief.mode` is `refuse`.
+pub(crate) const CLASS_BRIEF: &str = "class-brief";
+
+/// How a brief's missing lines are said: as the refusal, beside another rule's refusal, or as a note on a spawn that goes on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Said {
+    Refused,
+    BesideRefusal,
+    Noted,
+}
+
 #[derive(Default)]
 struct Composition {
     event: Option<Event>,
@@ -473,6 +358,8 @@ struct Composition {
     /// The refusals of listed collective protections that could not decide (`hooks.refuse_on_cannot_decide`).
     undecided: Vec<String>,
     missing: bool,
+    /// The lines a class-brief answer names while they do not hold the call ([`ComposeOptions::brief_lines_hold`]).
+    hinted: Option<Box<Composition>>,
     notes: Vec<String>,
     lines: Vec<Line>,
     also: Vec<String>,
@@ -507,15 +394,20 @@ impl Composition {
                 switches,
                 ..
             } => {
-                self.missing = true;
+                let owed = if answer.id == CLASS_BRIEF && !options.brief_lines_hold {
+                    self.hinted.get_or_insert_with(Box::default)
+                } else {
+                    self.missing = true;
+                    &mut *self
+                };
                 for line in lines {
-                    unique(&mut self.lines, line.clone());
+                    unique(&mut owed.lines, line.clone());
                 }
                 for item in also {
-                    unique(&mut self.also, item.clone());
+                    unique(&mut owed.also, item.clone());
                 }
                 for item in switches {
-                    unique(&mut self.switches, item.clone());
+                    unique(&mut owed.switches, item.clone());
                 }
             }
             RuleVerdict::Note { text } => {
@@ -610,6 +502,17 @@ impl Composition {
             (held, false) => Some(held.into_iter().chain(self.undecided.drain(..)).collect::<Vec<_>>().join("\n")),
         };
         self.notes.extend(self.deferred.iter().filter(|d| !d.refuses).map(crate::deferral::note));
+        if let Some(hinted) = self.hinted.take() {
+            if self.refusal.is_some() || self.missing {
+                // Another rule holds this spawn: the brief's lines ride its one retry, not a note on a helper that started.
+                self.missing = true;
+                hinted.lines.into_iter().for_each(|line| unique(&mut self.lines, line));
+                hinted.also.into_iter().for_each(|item| unique(&mut self.also, item));
+                hinted.switches.into_iter().for_each(|item| unique(&mut self.switches, item));
+            } else if deferral_refusal.is_none() {
+                self.notes.push(cap_refusal(&hinted.missing_reason(Said::Noted, call, options), options.refusal_max_chars));
+            }
+        }
         let mut rewrote = None;
         let verdict = if let Some(ref reason) = self.refusal {
             // A hub-heavy call's refusal names the configured pa call that does its job off the hub (crate::pa_hint).
@@ -625,7 +528,7 @@ impl Composition {
             let reason = if self.missing {
                 let full = format!(
                     "{reason}\n{}",
-                    self.missing_reason(true, call, options)
+                    self.missing_reason(Said::BesideRefusal, call, options)
                 );
                 cap_refusal(&full, options.refusal_max_chars)
             } else {
@@ -637,7 +540,7 @@ impl Composition {
             for line in &self.lines {
                 unique(&mut checks, line.check.clone());
             }
-            let reason = cap_refusal(&self.missing_reason(false, call, options), options.refusal_max_chars);
+            let reason = cap_refusal(&self.missing_reason(Said::Refused, call, options), options.refusal_max_chars);
             Verdict::Missing { reason, checks }
         } else if let Some(reason) = deferral_refusal {
             Verdict::Refuse { reason }
@@ -673,7 +576,8 @@ impl Composition {
         ))
     }
 
-    fn missing_reason(&self, beside_refusal: bool, call: &Call, options: &ComposeOptions) -> String {
+    fn missing_reason(&self, said: Said, call: &Call, options: &ComposeOptions) -> String {
+        let beside_refusal = said == Said::BesideRefusal;
         let sweep = options.prior_art_sweep.as_str();
         let owed = |check: &str| self.lines.iter().any(|line| line.check == check);
         let corrected = prior_art::correction(call.payload(), owed("prior-art"), owed("prior-art-history"));
@@ -691,11 +595,16 @@ impl Composition {
             .map(|line| line.check.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let opens = if beside_refusal { "Before that retry, " } else { "[fleet brief-lines] REFUSED before send: " };
+        let opens = match said {
+            Said::Refused => "[fleet brief-lines] REFUSED before send: ",
+            Said::BesideRefusal => "Before that retry, ",
+            Said::Noted => "[fleet brief-lines] NOTE, the helper started: ",
+        };
+        let ask = if said == Said::Noted { "in your next brief, or send it to this helper" } else { "and send once" };
         let mut parts = Vec::new();
         if let Some(fix) = &corrected {
             parts.push(format!(
-                "{opens}this brief has a PRIOR-ART line, but not in the accepted form: {}. Put this line in its place, fill each <...>, and send once:",
+                "{opens}this brief has a PRIOR-ART line, but not in the accepted form: {}. Put this line in its place, fill each <...>, {ask}:",
                 fix.wrong
             ));
             parts.push(fix.line.clone());
@@ -705,7 +614,7 @@ impl Composition {
         } else if beside_refusal {
             parts.push(format!("{opens}the brief also lacks:"));
         } else {
-            parts.push(format!("{opens}this brief lacks {n} line{suffix}: {names}. Paste {pronoun}, fill each <...>, and send once:"));
+            parts.push(format!("{opens}this brief lacks {n} line{suffix}: {names}. Paste {pronoun}, fill each <...>, {ask}:"));
         }
         parts.extend(lines.iter().map(|line| {
             if line.paste.is_empty() { line.check.clone() } else { line.paste.clone() }
@@ -765,7 +674,11 @@ impl Composition {
         } else {
             command.as_str()
         };
-        updated.insert("command".into(), Value::String(format!("{}{}{tail}", self.prefix, self.wrappers)));
+        // A field set on a call that has no command (a spawn's model) leaves it with none: the harness checks the input against
+        // the tool's own fields.
+        if has_prefix || self.command.is_some() || updated.contains_key("command") {
+            updated.insert("command".into(), Value::String(format!("{}{}{tail}", self.prefix, self.wrappers)));
+        }
         let has_desc = updated
             .get("description")
             .and_then(Value::as_str)
@@ -777,102 +690,6 @@ impl Composition {
             }
         }
         Ok(Some(updated))
-    }
-}
-
-fn parse_verdict(value: &Value) -> Result<RuleVerdict> {
-    let kind = value
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or_else(|| malformed("verdict.kind"))?;
-    let (required, optional): (&[&str], &[&str]) = match kind {
-        "abstain" => (&["kind"], &[]),
-        "refuse" => (&["kind", "reason"], &["name", "cell"]),
-        "missing" => (&["kind", "lines", "also", "switches"], &["name"]),
-        "note" | "prefix" => (&["kind", "text"], &[]),
-        "rewrite" => (
-            &["kind", "fields", "prefix", "prefix_takes_arg"],
-            &["command", "note"],
-        ),
-        "cannot_decide" => (&["kind", "why", "fault"], &[]),
-        _ => return Err(malformed("unknown verdict kind")),
-    };
-    let row = shape(value, required, optional, "verdict")?;
-    let name = optional_text(row, "name")?.map(str::to_owned);
-    match kind {
-        "abstain" => Ok(RuleVerdict::Abstain),
-        "refuse" => Ok(RuleVerdict::Refuse {
-            reason: text(&row["reason"], "reason")?.to_owned(),
-            name,
-            cell: optional_text(row, "cell")?.filter(|s| !s.is_empty()).map(str::to_owned),
-        }),
-        "missing" => {
-            let mut lines = Vec::new();
-            for item in array(&row["lines"], "lines")? {
-                let item = shape(item, &["check", "paste", "why"], &[], "missing line")?;
-                lines.push(Line {
-                    check: text(&item["check"], "line.check")?.to_owned(),
-                    paste: text(&item["paste"], "line.paste")?.to_owned(),
-                    why: text(&item["why"], "line.why")?.to_owned(),
-                });
-            }
-            Ok(RuleVerdict::Missing {
-                lines,
-                also: text_list(&row["also"], "also")?,
-                switches: text_list(&row["switches"], "switches")?,
-                name,
-            })
-        }
-        "note" => Ok(RuleVerdict::Note {
-            text: text(&row["text"], "note.text")?.to_owned(),
-        }),
-        "prefix" => Ok(RuleVerdict::Prefix {
-            text: text(&row["text"], "prefix.text")?.to_owned(),
-        }),
-        "rewrite" => {
-            let fields = row["fields"]
-                .as_object()
-                .ok_or_else(|| malformed("rewrite.fields"))?
-                .clone();
-            let command = optional_text(row, "command")?.map(str::to_owned);
-            let prefix = text(&row["prefix"], "rewrite.prefix")?.to_owned();
-            let prefix_takes_arg = row["prefix_takes_arg"]
-                .as_bool()
-                .ok_or_else(|| malformed("rewrite.prefix_takes_arg"))?;
-            let note = optional_text(row, "note")?.map(str::to_owned);
-            Ok(RuleVerdict::Rewrite {
-                fields,
-                command,
-                prefix,
-                note,
-                prefix_takes_arg,
-            })
-        }
-        "cannot_decide" => {
-            let why = text(&row["why"], "cannot_decide.why")?.to_owned();
-            let fault = parse_fault(text(&row["fault"], "cannot_decide.fault")?)?;
-            Ok(RuleVerdict::CannotDecide { why, fault })
-        }
-        _ => unreachable!("verdict kind checked above"),
-    }
-}
-
-fn parse_fault(name: &str) -> Result<Fault> {
-    match name {
-        "rule" => Ok(Fault::Rule),
-        "threw" => Ok(Fault::Threw),
-        "bad-verdict" => Ok(Fault::BadVerdict),
-        "missing-export" => Ok(Fault::MissingExport),
-        "undeclared-fact" => Ok(Fault::UndeclaredFact),
-        "fact-unresolved" => Ok(Fault::FactUnresolved),
-        "undeclared-effect" => Ok(Fault::UndeclaredEffect),
-        "wall" => Ok(Fault::Wall),
-        "steps" => Ok(Fault::Steps),
-        "memory" => Ok(Fault::Memory),
-        "stack" => Ok(Fault::Stack),
-        "engine" => Ok(Fault::Engine),
-        "unknown-rule" => Ok(Fault::UnknownRule),
-        _ => Err(malformed("unknown cannot_decide fault")),
     }
 }
 
@@ -916,40 +733,4 @@ fn unresolved(id: &str, fault: &str, why: &str) -> EvaluationError {
 
 fn malformed(what: &str) -> EvaluationError {
     EvaluationError::Failed(format!("malformed hosted result: {what}"))
-}
-
-fn shape<'a>(
-    value: &'a Value,
-    required: &[&str],
-    optional: &[&str],
-    label: &str,
-) -> Result<&'a Object> {
-    let object = value.as_object().ok_or_else(|| malformed(label))?;
-    if required.iter().any(|key| !object.contains_key(*key))
-        || object
-            .keys()
-            .any(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str()))
-    {
-        return Err(malformed(label));
-    }
-    Ok(object)
-}
-
-fn array<'a>(value: &'a Value, label: &str) -> Result<&'a [Value]> {
-    value
-        .as_array()
-        .map(Vec::as_slice)
-        .ok_or_else(|| malformed(label))
-}
-
-fn text<'a>(value: &'a Value, label: &str) -> Result<&'a str> {
-    value.as_str().ok_or_else(|| malformed(label))
-}
-
-fn text_list(value: &Value, label: &str) -> Result<Vec<String>> {
-    array(value, label)?.iter().map(|item| text(item, label).map(str::to_owned)).collect()
-}
-
-fn optional_text<'a>(obj: &'a Object, field: &str) -> Result<Option<&'a str>> {
-    obj.get(field).map(|value| text(value, field)).transpose()
 }

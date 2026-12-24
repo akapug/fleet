@@ -85,7 +85,14 @@
       "type": "text",
       "default": "{global}/artifacts/fleet/runtime/live/docs/fleet/CONSTITUTION.md",
       "empty_ok": true,
-      "doc": "the constitution the SessionStart join banner points a seat at, read the same way as chat.join_guide_path. {global} reads as <fleet home>/_global and ~ expands. A path with no file there, or empty, leaves the pointer out of the banner. The text is docs/fleet/CONSTITUTION.md (v4 draft)."
+      "doc": "the constitution the SessionStart join banner points a seat at, read the same way as chat.join_guide_path. {global} reads as <fleet home>/_global and ~ expands. A path with no file there, or empty, leaves the pointer out of the banner. The text is docs/fleet/CONSTITUTION.md."
+    },
+    "chat.join_constitution_chars": {
+      "type": "int",
+      "default": 5000,
+      "min": 0,
+      "max": 9000,
+      "doc": "the most characters of page one of the constitution (chat.join_constitution_path: its text up to the second `# ` heading) a seat's start prints whole, after the banner that names the file. It is never cut: a longer page, or 0, leaves the pointer alone. Startup and clear print it at once; a compaction dropped it, so it comes back whole in that start's answer when the owner words leave the room, else in the seat's second prompt answer; a resume still holds it and gets the pointer. A second hook call for the same start does not repeat it. Grok reads no context from its session start and OpenCode asks for none, so their seat guides hold the page. A helper gets one line with the path (fleetd-hooks sessionstart.rs page_one, fleetd-seats guide.rs constitution_page_one)"
     },
     "chat.dm_ask_words": {
       "type": "words",
@@ -366,40 +373,12 @@
       "max": 604800,
       "doc": "how long an ask to a seat waits with no answer before `chat pending` counts it owed"
     },
-    "chat.room_index_batch_bytes": {
+    "chat.owed_ask_seen_after_s": {
       "type": "int",
-      "default": 1048576,
-      "min": 65536,
-      "max": 268435456,
-      "doc": "One room index or search index write transaction folds at most this many bytes. A batch is held several times over while it folds (the bytes, their lines, the rows), by each keeper at once, so it is the resident's high-water mark while the keepers walk: 8 MiB put about 60 MB on fleetd-front's peak at every budget tier (wt/chatrows), and a commit per MiB costs the walk little."
-    },
-    "chat.room_index_caller_bytes": {
-      "type": "int",
-      "default": 1048576,
-      "min": 0,
-      "max": 268435456,
-      "doc": "what one caller folds itself; the rest reads behind and the keeper thread folds it"
-    },
-    "chat.room_index_busy_ms": {
-      "type": "int",
-      "default": 2000,
-      "min": 0,
-      "max": 60000,
-      "doc": "how long the room index waits on a write lock"
-    },
-    "chat.room_index_stale_tries": {
-      "type": "int",
-      "default": 3,
-      "min": 1,
-      "max": 20,
-      "doc": "how many times a room index question re-asks when a room moved under it"
-    },
-    "chat.room_index_wait_ms": {
-      "type": "int",
-      "default": 8000,
-      "min": 0,
-      "max": 120000,
-      "doc": "how long a room-index read waits out a busy write lock before it reads the room whole. The lock is held one fold batch at a time, so a lock still busy past chat.room_index_busy_ms is another fold's batch: waiting lands the read back on the index instead of Whole's whole-room scan, which under overlapping cold reads was the resident's memory peak. The mark is re-asked between tries, so a room the keeper finished meanwhile answers without the lock. 0 is the old answer-at-once Whole."
+      "default": 7200,
+      "min": 60,
+      "max": 604800,
+      "doc": "how long a SEEN ask waits with no answer before `chat pending` counts it owed when its seat has worked since reading it (a call or turn edge in the seat's hook record later than the row's ts); an unseen ask or a seat that stands still keeps chat.owed_ask_after_s. An ask naming its own due or a soft phrase ('no hurry', 'any time today') still owes from that instant instead."
     },
     "chat.shared_lock_wait_s": {
       "type": "number",
@@ -417,13 +396,6 @@
         "steers_nothing": "how often a take whose session fence was busy tries again when no release was heard; timing only: the fence still admits one consumer at a time, the authority recheck under it is unchanged, and it grants, admits and refuses nothing ('fence' matches)"
       },
       "doc": "The longest a chat consumer whose session fence was busy waits before it tries the fence again when no release was heard. A release by this fleetd wakes the waiting take at once; this bound is only for a holder in another process, whose release fleetd cannot hear. Each try is a worker job on the caller's lane: the live front's lane-wait threads used 6.5 CPU-s in 30 s while each contended take was resubmitted every 50 ms (a literal) for up to chat.shared_lock_wait_s. The whole wait still ends at chat.shared_lock_wait_s. Read per wait."
-    },
-    "chat.shared_lock_moved_retries": {
-      "type": "int",
-      "default": 8,
-      "min": 1,
-      "max": 100,
-      "doc": "how many times a shared lock is opened again when the file it took was moved off its name (gc's trash) before it refuses and writes nothing"
     },
     "chat.room_size_cap_bytes": {
       "type": "int",
@@ -473,6 +445,29 @@
       "empty_ok": true,
       "not_a_switch": "families capped to shorter chat read windows; empty gives every family the standard chat read budget",
       "doc": "the model families that read chat short unless they say --full: the old catalog's families denied tools for the context their schemas cost (seat_catalog.context_lean). It chooses a rendering and authorizes nothing"
+    },
+    "chat.only_rooms": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "not_a_switch": "empty holds no seat to a room",
+      "doc": "seat=room words: a seat named here posts only in that room (several words name several rooms), by post, reply, dm and meld alike, and the refusal names the room. For a seat on trial, whose rows would read as real orders elsewhere; end it with --until. Read at each post."
+    },
+    "chat.send_check": {
+      "type": "words",
+      "word_grammar": "engine_of",
+      "default": [],
+      "empty_ok": true,
+      "not_a_switch": "empty asks about no seat's posts",
+      "doc": "who=model@http://host:port words: before a post, reply, dm or meld line of such a seat goes out, that engine is asked once, with the owner's last typed line alone, whether he wants a message out now. HOLD, or no answer in 2 s, keeps the message as a draft and tells the seat to show it to him; once he says to send it, `fleet chat post --draft <id>` does. Who is a seat, a family, a tier or *, as in compaction.profile_of. Not asked: an answer (reply or room post) to a colleague's row newer than his line that touches neither the colleague nor the topic his line names, a row to the owner, and a line of one or two words that says no no (yes, send it). When the current session holds no line of his, falls back to session_prev within chat.send_check_prev_max_age_s. Each question leaves a row, with no word of the message, in .state/send-check.jsonl. For a small local model that sends what it was told not to send yet. Read at each post."
+    },
+    "chat.send_check_prev_max_age_s": {
+      "type": "int",
+      "default": 86400,
+      "min": 0,
+      "max": 31536000,
+      "not_a_switch": "how old the owner's last typed line in session_prev may be when a freshly started seat has none in its current session; 0 disables session_prev fallback",
+      "doc": "Seconds: when chat.send_check finds no owner line in a seat's current session (such as after a --fresh start), it falls back to the owner's last typed line in the seat record's session_prev if it is at most this many seconds old. Default 86400 (24 hours); 0 disables the session_prev fallback. Read at each post."
     },
     "chat.retired_rooms": {
       "type": "words",
@@ -526,16 +521,6 @@
       "type": "bool",
       "default": true,
       "doc": "the lean profile for chat: a bare read of a room too long to print prints its newest page rather than refusing, and friction reports never wake"
-    },
-    "chat.owner_presence_days": {
-      "type": "number",
-      "default": 7,
-      "min": 0,
-      "max": 365,
-      "doc": "Days a row the owner posted through one of his own doors (web, tui or telegram) still counts as him being present in chat. A post that @-names him is always SENT; only when no such row landed inside this window does the sender also get a note that his phone shout is what wakes him. Read by chatread/post.owner_presence_note, which asks the room index for his rows by stamp and reads no room.",
-      "authority": {
-        "steers_nothing": "days an owner-rail row still counts as him being present in chat; it only decides whether a sender of a post naming him also gets a note about his phone shout, the post is sent either way, and it grants, admits and refuses nothing ('owner' matches)"
-      }
     },
     "chat.owner_names": {
       "type": "words",
@@ -609,20 +594,6 @@
       "max": 1000,
       "doc": "rows the ring's one pull command names by id, the lead first and then the newest"
     },
-    "beacon_doorbell.named_rows": {
-      "type": "int",
-      "default": 8,
-      "min": 1,
-      "max": 100,
-      "doc": "rows to act on that a ring names one by one"
-    },
-    "beacon_doorbell.named_rooms": {
-      "type": "int",
-      "default": 8,
-      "min": 1,
-      "max": 100,
-      "doc": "rooms a ring names in its list of further rooms"
-    },
     "beacon_doorbell.lead_chars": {
       "type": "int",
       "default": 1200,
@@ -659,13 +630,6 @@
       ],
       "doc": "What `chat post` and `reply` do with a leading word that names an existing room: refuse and name both readings, or take it as the room."
     },
-    "chat.wake_drain_passes": {
-      "type": "int",
-      "default": 256,
-      "min": 1,
-      "max": 1000000,
-      "doc": "How many passes that found more one look of a wait spends before it hands the wait back; the wait goes on from the cursors."
-    },
     "chat.wake_answer_rooms": {
       "type": "int",
       "default": 4096,
@@ -680,25 +644,12 @@
       "max": 60.0,
       "doc": "The shortest a held wait sleeps before it looks again for a ring coming due."
     },
-    "chat.wake_look_budget_s": {
-      "type": "number",
-      "default": 1.0,
-      "min": 0.05,
-      "max": 600.0,
-      "doc": "How long one look of a wait walks rooms before it hands back and goes on where it stopped, so a row landing in a new seat's first walk rings in about this long and not when the walk ends."
-    },
     "chat.wake_walk_recent_s": {
       "type": "number",
       "default": 86400.0,
       "min": 0.0,
       "max": 31536000.0,
       "doc": "A wait's walk with nothing to start from reads the seat's own rooms and every room whose log was written within this many seconds, never every room: an older row in a room the session never looked at does not ring. A restarted fleetd resumes each session's settled look from its checkpoint and reads only the rooms written since. 0 walks every room."
-    },
-    "chat.lead_router_enabled": {
-      "type": "bool",
-      "default": true,
-      "node": false,
-      "doc": "When on, rows addressed to a lead seat pass through the live lead message router before waking its idle beacon: `program`-bucket rows (non-ACT machine/service traffic such as routine autofold, ask-close, capacity/model-switch notices, plus shared-room LANDED/claim/fab-share facts) are held on the wake cursor instead of ringing the lead's beacon, remaining written to chat and readable on demand or at the next tool boundary. Owner-rail rows and genuine [ACT]/P0/sealed-ask escalations always wake the lead immediately. False turns the router off so the lead wakes on every addressed row as before."
     },
     "beacon_doorbell.keep": {
       "type": "int",
@@ -736,34 +687,6 @@
       "min": 1,
       "max": 10,
       "doc": "Most message bodies a one-shot chat.wait delivers and offers for acknowledgment. A larger backlog stays pending for later waits. Follow beacons keep their single-line summary."
-    },
-    "beacon_doorbell.idle_owing_interval_s": {
-      "default": 300,
-      "doc": "seconds between a normal Doorbell waiter's own-seat idle-owing projection checks; the shipped default matches seat_idle.PASS_S. Unavailable evidence holds only this new counted act; never refreshes or folds the projection",
-      "max": 86400,
-      "min": 1,
-      "type": "int"
-    },
-    "beacon_doorbell.idle_owing_receipts": {
-      "default": 500,
-      "doc": "actual counted idle-owing emission receipts retained in the existing per-seat Doorbell state; the newest spent episode is always retained, including across empty/BUSY observations and re-arms",
-      "max": 10000,
-      "min": 1,
-      "type": "int"
-    },
-    "beacon_doorbell.resay_every": {
-      "default": 10,
-      "doc": "a doorbell waiter says every sentence of its instructions again on each Nth ring after its first, because what it told lives in the waiter process, which outlives the seat's context",
-      "max": 100000,
-      "min": 1,
-      "type": "int"
-    },
-    "beacon_doorbell.session_move_grace_s": {
-      "default": 60,
-      "doc": "seconds a follow waiter holds after its pane's native session moved to a new session before it stops with one line naming the admission error and the re-arm; within it the waiter waits for the SessionStart join to bind the new session to its seat, then rings as it (read by beacon_doorbell.session_move_grace_s at each tick of a moved waiter)",
-      "max": 3600,
-      "min": 0,
-      "type": "int"
     },
     "chat.broadcast_budget_bytes_by_seat": {
       "type": "words",
@@ -821,34 +744,6 @@
       "max": 1073741824,
       "type": "int"
     },
-    "chat.owed_history_batch_rows": {
-      "default": 128,
-      "doc": "How many rows the owed index's history pass folds under the index's lock at a time; between two batches a stop's or an inbox's read of the index takes the lock, and a write noted meanwhile pauses the pass. A whole read of chat.scan_cap_bytes held the lock about 85 ms a time (probe), and every read waited it out.",
-      "max": 1000000,
-      "min": 1,
-      "type": "int"
-    },
-    "chat.owed_index_checkpoint_s": {
-      "default": 300,
-      "doc": "Seconds between the resident's checkpoints of its owed index: one after its first build and history pass, then at most one per this many seconds while rooms are written, and one at stop. A start resumes from it and folds only what each room gained past its cursor; a room whose folded prefix no longer hashes the same folds from its tail. 0 writes none, so every start folds every room's history (legacy-tool's 106 MB held the interpreter for minutes after a flip).",
-      "max": 86400,
-      "min": 0,
-      "type": "int"
-    },
-    "chat.owed_index_sessions": {
-      "default": 2048,
-      "doc": "How many sessions the stop guard remembers which rooms held nothing for, at the index's mark. A session past it, the oldest first, reads its candidate rooms again once at its next stop.",
-      "max": 1000000,
-      "min": 1,
-      "type": "int"
-    },
-    "chat.owed_index_settle_ms": {
-      "default": 250,
-      "doc": "How long a stop waits for the resident's owed index to fold the rooms already written before it answers. Past it the stop goes to the old guard: an index still building after a restart, or one behind a burst of writes, is not read as a clean zero.",
-      "max": 10000,
-      "min": 0,
-      "type": "int"
-    },
     "chat.rest_held_sender_line": {
       "default": "fleet chat: addressee @{seat} is {reason}: its deliveries are held and its wait will not ring until `fleet seat rest {seat} --end`; the post was still written.",
       "doc": "The one stderr line `fleet chat post`/`reply`/`dm` prints for each addressee the owner has RESTED (fleet/chat.py warn_held_addressees): a rest holds every delivery and the seat's wait never rings, so a sender who saw only \"posted\" read a held row as a delivered one. {seat} is the addressee's canonical name and {reason} the rest's own rendering (seat_rest.phrase: RESTING, since, the owner's words, who recorded it). A warning, never a refusal: the row is written either way, and it delivers when the rest ends.",
@@ -870,36 +765,6 @@
       "max": 400,
       "min": 10,
       "type": "int"
-    },
-    "chat.search_index_path": {
-      "type": "text",
-      "default": "chatsearch/index.sqlite3",
-      "under_state_root": true,
-      "doc": "Where `fleet chat search`'s full-text index lives, relative to fleetd's state root: on disk, never /dev/shm, because a search is an on-demand read the page cache keeps warm, and the index is about half the size of the rooms' text (90 MB for 181 MB of text). It holds where each row is and its trigrams, never its text: delete it and the keeper builds it again from the room logs. Read per fold and per search, so a change starts a new index."
-    },
-    "chat.search_index_rebuild": {
-      "type": "choice",
-      "default": "auto",
-      "choices": [
-        "auto",
-        "never",
-        "off"
-      ],
-      "doc": "What fleetd does with `fleet chat search`'s index. auto: its keeper builds a missing index from the room logs once a search asks for it, resumes from each room's mark after a restart, and deletes and recreates one that will not open or answer as a database or carries another schema, while search reads whole whatever the index cannot answer. never: a healthy index is kept up, but a missing or broken one is left as it is and search reads every room whole. off: no keeper runs and search reads every room whole. Read at fleetd's start for off; per fold otherwise."
-    },
-    "chat.search_index_settle_ms": {
-      "type": "int",
-      "default": 500,
-      "min": 0,
-      "max": 60000,
-      "doc": "How long the search index keeper waits after the first room a search names (one it read past the index) before folding, so a burst of searches is one fold of each room's new rows. A search in between reads those rows from the log itself, so this delays cost, never an answer."
-    },
-    "chat.search_index_probe_rows": {
-      "type": "int",
-      "default": 4096,
-      "min": 1,
-      "max": 10000000,
-      "doc": "How many candidate rows one `fleet chat search` takes from its index in a single ask. A pattern with fewer candidates is answered from that one ask; a commoner one is asked room by room in the order search reads rooms, so chat.search_max_hits stops it early instead of every candidate being listed."
     },
     "chat.search_deadline_ms": {
       "default": 1500,
@@ -938,36 +803,15 @@
     },
     "chat.search_max_hits": {
       "default": 1000,
-      "doc": "The most hits ONE `fleet chat search` gathers before its scan stops. Past chat.search_max_rows and the two read budgets, a hit only adds to the 'more rows not printed' count, so this bounds the bytes a common pattern reads, not what prints: when it binds, the count reads 'at least N' and stderr names this setting. Read per search.",
+      "doc": "The most hits ONE `fleet chat search` keeps in hand: the newest ones. An older hit is counted among the rows not printed and its row is not read, so this bounds the rows a common pattern reads, not what prints. Read per search.",
       "max": 1000000,
       "min": 1,
       "type": "int"
     },
-    "chat.transport_deadline_ms": {
-      "default": 1500,
-      "doc": "How long ONE key census (`fleet chat transport status`, the console's signing page) may read rooms whole before it answers with what it read. A room touched inside the window is asked of the room index's stamp index, all rooms in one read, so a census costs the window's rows; only a room the index can't answer as it stands (not reached yet, behind its file, torn) is streamed whole, and a room not reached by this deadline is named unread, so the census reads UNKNOWN, never clean. While the room keeper's first walk runs, the verb says on stderr that its fold is warming. Under the front's 2000 ms call timeout (routes.json services.fleetd.timeout_ms), as chat.search_deadline_ms is. Read per census.",
-      "max": 600000,
-      "min": 50,
-      "type": "int"
-    },
-    "chat.verify_deadline_ms": {
-      "default": 1500,
-      "doc": "How long ONE `fleet chat verify` may judge rows before it answers with what it judged. Verify reads a room from its verify cursor, a small file under the chat store's state that keeps the counts and findings up to a byte, so a verify reads only the rows written since the last; a room judged from its start (no cursor, the room rewritten, or a key minted, retired or revoked since) that runs past this stops at a line's end, keeps what it judged, and answers UNKNOWN (exit 3) saying its fold is warming, so the next verify goes on from there. Under the front's 2000 ms call timeout (routes.json services.fleetd.timeout_ms). Read per verify.",
-      "max": 600000,
-      "min": 50,
-      "type": "int"
-    },
     "chat.search_max_rows": {
       "default": 200,
-      "doc": "The most rows ONE `fleet chat search <pattern>` prints (fleet/chat.py, _cmd_chat_search). Search walks the LIVE tmpfs rooms and then the flushed journal, and the read budget's second cap (chat.read_budget_bytes) stops the same output at a row boundary; whichever binds first names itself on the last line, so a truncated search is never silent. The default is high on purpose: a rendered row is about a hundred bytes, so the byte budget is what normally binds and this is the backstop for a room of very short rows — a cap low enough to bind every time would make the byte budget untested in practice. The rows it did not print were not SHOWN: a hit never printed whole is never delivered ('s bound — no discharge without the full id and body), so it stays owed, and it still leaves one address line under the section's own bound.",
+      "doc": "The most rows ONE `fleet chat search <pattern>` prints (fleet/chat.py, _cmd_chat_search). Search walks the LIVE tmpfs rooms and then the flushed journal, and the read budget's second cap (chat.read_budget_bytes) stops the same output at a row boundary; the newest matches are the ones printed, and whichever binds first names itself on the first line, so a truncated search is never silent. The default is high on purpose: a rendered row is about a hundred bytes, so the byte budget is what normally binds and this is the backstop for a room of very short rows — a cap low enough to bind every time would make the byte budget untested in practice. The rows it did not print were not SHOWN: a hit never printed whole is never delivered ('s bound — no discharge without the full id and body), so it stays owed, and it still leaves one address line under the section's own bound.",
       "max": 5000,
-      "min": 1,
-      "type": "int"
-    },
-    "chat.send_timeout_s": {
-      "default": 30,
-      "doc": "seconds for one launched signer send. The existing deadline is preserved as a named setting, not shortened to claim faster signed delivery. Timeout remains launched/outcome-unknown; only explicit pre-execution refusal may authorize the existing single recovery retry. Native receipt acknowledgment remains required.",
-      "max": 600,
       "min": 1,
       "type": "int"
     },
@@ -1017,13 +861,6 @@
       "type": "text",
       "default": ".chat-flush.lock",
       "doc": "Name of the lock file, beside the flush-state map in fleet's journal dir, that serializes the map's read-merge-write across processes: the timer's log_flush and boot's restore_journal both advance per-room marks in .chat-flush.json, and without one lock a writer could roll back a peer's mark. fleet/chat.py (_flush_state_lock_path, _flush_state_lock, _merge_flush_state) reads it. A name, not a path: the dir is always journal_dir."
-    },
-    "chat.journal_ambiguous_dm_named_cap": {
-      "type": "int",
-      "default": 20,
-      "min": 0,
-      "max": 1000,
-      "doc": "how many ambiguous DM-boundary journal records restore's meta NAMES (room, ts, file, line) under `ambiguous_dm_boundaries_named`; the exact COUNT in `ambiguous_dm_boundaries` is never capped, so 0 here reports the number and names none. A boundary is ambiguous when a record in a restorable (non-dm) room directly follows a DM lane record: that is the shape a DM body's header-looking continuation line takes in bytes written before the 6282 framing, so the record may be a private continuation promoted into a public room. The records are still read and restored as before — this only reports them as UNKNOWN (read by chat._journal_records)"
     },
     "chat.boot_restore_first_s": {
       "type": "int",
@@ -1094,21 +931,6 @@
       "min": 1,
       "max": 60000,
       "doc": "Milliseconds read lazily by signing_delivery_lease_s for the bounded hold/alarm delivery reservation. Positive catalog overrides may shorten, never extend, the original 60-second default. Existing FLEET_CHAT_SIGNING_DELIVERY_LEASE_S (legacy MELD alias) takes precedence for finite positive seconds, including fractions; absent or invalid env uses the effective catalog value. Episode/token checks and durable event-id dedup remain mandatory."
-    },
-    "chatnode.backend": {
-      "type": "choice",
-      "default": "none",
-      "choices": [
-        "none",
-        "dregg",
-        "mini"
-      ],
-      "doc": "which node, if any, a chat row is signed on. none (the default) uses no node: a row is signed only by the posting seat's own key (the per-row ksig the transport append writes from the seat's dregg profile, fleet/chatsig.py), so there is no /status preflight, bearer token, join --fund, revive, faucet top-up or HOLD wait, and nothing reaches the node or the dregg binary; `fleet chat node status`, doctor and the dependencies board read it as no node in use. dregg is the optional HTTP chat node: /status preflight, bearer token, join --fund, revive and faucet top-up, and a chain receipt on each row beside its key signature. mini is minidregg's `mini fleet-sign` over its Host's unix socket: no HTTP, no token, no faucet, decimal accounts, every turn pays the tariff. On dregg and mini the HOLD file gates sends the same way. Read by chat._chat_backend, chat.node_url, chat._held_send_failure, chat._sign_send, chat._signed_row, chat.transport_status, chatnode._status, doctor.check_chat_node and the depsboard chat_backend and chat_signed conditions",
-      "off_because": "doc: 'none (the default) uses no node: a row is signed only by the posting seat's own key... no /status preflight, bearer token, join --fund'; class site: none is the no-node install; dregg is the optional node a site that runs one selects (default-off sweep)",
-      "off_class": "site",
-      "flip_row": "task/22364",
-      "until": "2026-11-18",
-      "on_test": "OWED"
     },
     "meld.auto_open": {
       "default": true,
@@ -1516,6 +1338,13 @@
       "max": null,
       "doc": "Seconds a seat's own-right attendance (covered or standing, never the census timestamp) retains alarm-scope admission after its beat stops."
     },
+    "beacons.a2a_redeliver_s": {
+      "type": "int",
+      "default": 300,
+      "min": 0,
+      "max": 86400,
+      "doc": "Seconds an [ACT] or [ASK] that names a seat may stand seen and not answered before the resident's beacon pass types it into the seat's pane once more, at the first pass that finds the seat between turns with no helper calling. One line a row and seat, through the fleet seat type door (never into a person's draft, never to a resting or walled seat), latched in <state root>/.state/reach.json; it pages nobody, and the sender is told at bones.outbound.due_min as before. A review ask moves by chat.review_reroute_s instead. It rides the reach clock, so it is never under chat.reach_s, and it counts only asks posted since it was turned on. 0 turns it off."
+    },
     "beacons.pane_answer_s": {
       "type": "int",
       "default": 1800,
@@ -1577,13 +1406,6 @@
       "min": 60,
       "max": 86400,
       "doc": "Seconds between two attended beacon passes on fleetd's clock. A pass reads the resident's held process census, one roster read and one registry listing, so a quiet fleet costs a compare and posts nothing."
-    },
-    "beacons.pass_yield_budget_s": {
-      "type": "int",
-      "default": 60,
-      "min": 0,
-      "max": 3600,
-      "doc": "Seconds the attended beacon pass may spend, in all, giving way to hook bodies in flight and to a starved loop. Each give-way sleeps a bounded step, once a seat and once a room; on a loaded hub a hook body is nearly always in flight, and the first pass after a front start missed its 2 x beacons.pass_every_s bar on two releases. Past the budget the pass runs at full speed, one warm unit at a time. 60 s leaves the pass well inside a 300 s interval at any seat count."
     },
     "chat.wake_beaconless": {
       "type": "bool",
@@ -1703,12 +1525,143 @@
       "max": 86400,
       "doc": "Seconds a review ask may wait on its reviewer before it reads review-overdue in chat.pending and the resident's beacon pass reroutes it once to a reviewer of another family than its author's with a free lane (the fewest open review asks first), or tells its author none is free (owner feature ask, PLAN.md: review-wait is a first-class state with a clock and a visible queue position). The first pass a front runs takes the asks already overdue as its baseline. 0 turns it off."
     },
-    "chat.review_reroute_skip": {
-      "type": "words",
-      "default": [],
-      "empty_ok": true,
-      "not_a_switch": "empty skips nobody; listing seats excludes only those seats from review reroute candidates",
-      "doc": "Seats the review reroute never picks as a reviewer candidate (a seat name, matched case-insensitively): a seat listed here still receives its own asks but is passed over when a review ask past chat.review_reroute_s is rerouted to another family's seat. Empty (the default) skips nobody."
+    "chat.review_reroute_verdict_ends": {
+      "type": "bool",
+      "default": true,
+      "doc": "Whether a review dispatch verdict ends the review reroute's clock: a review ask whose dispatch row's chain (the rows it superseded and those that carried it on), or any review row of the same lane and tip, holds a verdict is latched and never rerouted, nothing posted, as is one whose exact tip a chat row gives a verdict word (AGREED, AGREE, CONCUR, REFUTE) from its named reader or a seat of another family than its authors', in the ask's room or a home room of its authors or reader. Off reroutes on the clock alone, as before."
+    },
+    "chat.read_ask_horizon_s": {
+      "type": "int",
+      "default": 21600,
+      "min": 0,
+      "max": 86400,
+      "doc": "Seconds a plain or [STANDING] chat row that asks a seat something is put to that seat through a rest for pace while it stands unanswered: put to the seat, and either a request for a read or a release, a question, or a commit named in a [STANDING] row or in one that asks by chat.dm_ask_words; a verdict, a report, an [FYI] and a row that needs no answer are none (fleetd-chat Pending::open_asks, pending waits_for_read). A row marked [ACT] or [ASK], a meld invite and a sealed <ask> count for chat.owed_ask_horizon_s instead. 0: a plain row never counts."
+    },
+    "chat.review_reroute_busy_s": {
+      "type": "int",
+      "default": 3600,
+      "min": 0,
+      "max": 86400,
+      "doc": "Seconds an earlier delivered review ask holds its reader at work: a review ask past chat.review_reroute_s is not rerouted while its dispatch row's reader, or a reader its chain was carried from, holds an earlier delivered, open review row of the same lane and tip younger than this, since that reader is reading the tip. The clock tries again on the next pass. 0 turns the rule off."
+    },
+    "chat.review_reroute_cross_project": {
+      "type": "bool",
+      "default": false,
+      "not_a_switch": "policy scope, not a disabled feature: false keeps review reroutes inside the ask's own project, and true widens candidate picks across every project",
+      "doc": "Whether the review reroute may pick a reviewer from another project: off (the default) picks only a seat whose register worktree is a checkout of the repository the ask's dispatch row names (one git common directory), or a seat that lends lanes to every project (custody.any_project_seats); never by a room or a register project label, and only a lender when that repository does not read (no dispatch row, no repo_root, or one that does not resolve). On picks from every project, as before."
+    },
+    "chat.review_reroute_none_to_lead": {
+      "type": "bool",
+      "default": true,
+      "doc": "Whether a review ask past chat.review_reroute_s that no allowed reader can take (none of another family, of its project or a lender, is live with a free lane) is told to the asker's lead (the asking seat's paging order) beside the asker, so the lead finds a reader of its project; the row stays with its reader, never carried to a seat of another project. Off tells the asker alone, as before."
+    },
+    "chat.rows_page_bytes": {
+      "type": "int",
+      "default": 262144,
+      "min": 4096,
+      "max": 16777216,
+      "doc": "default page size in bytes for reading room rows"
+    },
+    "chat.rows_page_floor_bytes": {
+      "type": "int",
+      "default": 4096,
+      "min": 512,
+      "max": 16777216,
+      "doc": "minimum page size in bytes for reading room rows"
+    },
+    "chat.rows_rooms_max": {
+      "type": "int",
+      "default": 512,
+      "min": 1,
+      "max": 65536,
+      "doc": "maximum number of rooms included in a single rows feed read"
+    },
+    "chat.lock_poll_ms": {
+      "type": "int",
+      "default": 10,
+      "min": 1,
+      "max": 1000,
+      "doc": "poll interval in milliseconds when waiting on a room try-lock"
+    },
+    "chat.wait_final_fence_reserve_ms": {
+      "type": "int",
+      "default": 1000,
+      "min": 1,
+      "max": 30000,
+      "doc": "time reserved at the end of a bound wait for its fenced final look"
+    },
+    "chat.wait_rings_max": {
+      "type": "int",
+      "default": 4096,
+      "min": 1,
+      "max": 1048576,
+      "doc": "maximum unrung rings held by the wait plane"
+    },
+    "chat.wake_marks_max": {
+      "type": "int",
+      "default": 4096,
+      "min": 1,
+      "max": 1048576,
+      "doc": "room files (device, inode) whose restore-marker offset one process keeps (crate::wake::mark); past it every kept offset is dropped and read again. A rotated room leaves its old inode's entry behind, so the count, not the rooms, bounds it"
+    },
+    "chat.ack_tails_max": {
+      "type": "int",
+      "default": 512,
+      "min": 1,
+      "max": 65536,
+      "doc": "rooms whose ack records one process keeps parsed with the offset it read them to (crate::pending::ack_acts_shared); past it the least-recently-used tail is evicted"
+    },
+    "chat.ack_tails_hold_bytes": {
+      "type": "int",
+      "default": 33554432,
+      "min": 0,
+      "max": 1073741824,
+      "doc": "ack-tail cache heap bytes one process keeps parsed between reads (crate::pending::ack_acts_shared), least recently read dropped first alongside chat.ack_tails_max and idle TTL; an ack file whose parsed heap exceeds it is read without caching"
+    },
+    "chat.rows_hold_bytes": {
+      "type": "int",
+      "default": 33554432,
+      "min": 0,
+      "max": 1073741824,
+      "doc": "room-log bytes one process keeps parsed between reads (crate::rows::read_checked), least recently read dropped first; a room larger than it is read whole every call"
+    },
+    "chat.room_summaries_held": {
+      "type": "int",
+      "default": 8192,
+      "min": 1,
+      "max": 1048576,
+      "doc": "rooms whose summary (row count, fault, newest row) one process keeps with the offset it summed each to (crate::rows::summary, used by the console Chat page, Home tile, and fleet chat rooms); past it the least recently read is dropped and summed again whole"
+    },
+    "chat.rowindex_hold_bytes": {
+      "type": "int",
+      "default": 16777216,
+      "min": 0,
+      "max": 1073741824,
+      "doc": "row-id index bytes one process keeps parsed with the offset it read each idx file to (crate::rowindex); past it every held parse is dropped and read again"
+    },
+    "beacons.census_rooms_from_index": {
+      "type": "int",
+      "default": 1,
+      "min": 0,
+      "max": 1,
+      "doc": "1 reads only the rooms the owed index files a row for the seat in (its names, a broadcast, its DM lane, an owner row in its home), its standing rooms and its pins; 0 falls back to scanning every recent room for every seat and session"
+    },
+    "fleetd.max_response_bytes": {
+      "type": "int",
+      "default": 16777216,
+      "min": 512,
+      "max": 16777216,
+      "doc": "the front's maximum response size in bytes, which a read fits its lines inside"
+    },
+    "fleetd.identity_enforcement": {
+      "type": "choice",
+      "default": "report",
+      "choices": [
+        "off",
+        "report",
+        "on"
+      ],
+      "doc": "off and report answer another seat's lane, on refuses it"
     }
   }
 }

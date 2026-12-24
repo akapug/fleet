@@ -1,0 +1,321 @@
+# How often a word stands in a work brief, per thousand briefs: counted once over some thousand briefs, words cut to their stem.
+# A word not listed is rare. A line that starts with = holds words that say the same thing in a brief.
+# A word is in it only when its stem is that of a word in a public English word list (american-english of the wordlist package), or it is
+# a programming word or the name of a program of this repository. Everything else a count brings goes, known or not: names of people,
+# agents, machines, projects and models stand in briefs, and no list knows them all. A new count passes the same rule before it ships.
+985 and
+940 read
+910 the
+857 with
+856 for
+854 only
+837 test
+825 git
+824 not
+737 fab
+733 that
+677 one
+673 line
+672 commit
+663 prior
+650 report
+632 git_config_global
+629 art
+626 name
+620 cure
+617 its
+612 from
+610 lane
+608 first
+601 work
+600 never
+599 file
+590 run
+588 chang
+584 what
+569 repo
+568 check
+551 clas
+539 you
+536 task
+534 land
+530 fleet
+527 are
+518 path
+511 then
+508 red
+503 own
+497 rust
+491 this
+485 job
+479 find
+477 live
+472 each
+471 exist
+469 push
+467 layer
+462 build
+459 origin
+457 row
+452 worktree
+448 guard
+440 seat
+436 log
+435 show
+431 before
+430 your
+425 under
+423 per
+421 history
+419 use
+400 exact ops
+393 any
+391 angl
+384 every
+382 probe
+380 same
+377 grep
+373 new user
+372 after
+370 earli main
+369 code
+368 sha
+367 claim
+355 change keep
+354 tip
+353 hub
+347 green
+344 does
+336 call
+334 word
+333 already rollback
+328 stopp
+327 other
+326 say
+324 touch
+323 attempt
+322 noth
+321 help
+318 need
+317 fix
+316 email
+312 com
+311 real
+310 script which
+309 edit write
+308 rule
+304 fail
+303 when
+301 count
+300 github sett
+298 record
+297 chat
+289 must
+288 has
+287 whole
+285
+284 where
+282 list
+278 queue
+277 cargo
+271 through wait
+270 none
+269 still
+267 all
+266 pass
+263 fleetd
+262 checkout
+260 once two was
+258 without
+256 measur
+255 them
+253 add
+248 gate
+247 how
+246 time
+241 both command
+240 via
+238 branch
+236 can diff
+235 evidence start
+229 lead make
+228 there
+227 wheth why
+223 full
+222 anoth owner
+221 local next plus
+219 box
+218 post
+217 against hold runs
+216 but
+215 room verdict
+212 rows
+211 jobs
+210 env
+205 answ named revert
+203 head
+202 over
+201 return
+200 fetch
+199 into shar
+197 review stop
+195 attribution bound writ
+193 now
+191 node
+190 refus
+187 loop
+185 bash
+184 merge
+181 runn step
+180 ids says state stay
+179 back miss
+176 batch core take text
+175 base most
+173 today
+172 source
+171 expert
+170 did
+169 json
+168 about
+167 would
+165 open out
+163 agent
+162 verify
+161 current old page part
+160 also cheap
+159 anyth found second
+158 default
+156 off
+155 whose
+154 plain
+153 tool
+151 numb result set
+149 proces
+148 print
+147 last they
+146 key their ticket
+142 than
+141 crate since
+136 wrong
+135 credential hand may
+134 end project unknown
+133 tree
+132 small
+131 follow give
+130 suite while
+127 outside
+125 item itself look
+124 block have message output those
+123 case docs door patch
+122 fami
+120 done home reason
+119 three until
+118 goes host limit
+117 parent
+116 actual comment crat move
+115 fold
+114 child delete leave
+113 queu table
+112 cmd
+111 data get
+110 fixture
+109 drop note prove stand
+107 confirm cost serv should target
+106 held refusal
+105 ask
+104 because release
+103 criterion mechanism store
+102 author dir
+101 cannot hook short
+100 alone oneline
+99 reach shell
+98 order remote turn
+97 cut instead more pre way
+96 these were
+95 place
+94 account clippy finish fresh match
+93 context field ledg
+92 close heavy inside restart see
+91 hour recursive unit
+89 free left mark scratch stale wall
+88 who
+87 front load model question
+86 dispatch except made search
+85 added built design fault like messag ref verbatim wire
+84 again our private switch
+83 carry copy python tooth
+82 clean cover else goal install long manifest proof root
+81 apply
+80 false input judge later production stag
+79 beside sweep unles yourself
+78 asks byte clock gets includ lost reuse window
+77 card function memory too written
+76 failure many measure silent smallest used uses
+75 background ran
+74 above console could filt right stat
+73 around carr min minut priority product side trace
+72 empty naming put refs send shape statu warn
+71 bare detach kept port scope
+70 allow assert delet identity let merg past
+69 control error fact service session
+68 clos decid direct event plann public token
+67 cause exit hard moved nobody skip subagent suit
+66 capacity driv keys remov repeat trail
+65 censu don point separate spawn within
+64 asked deploy disk format http machine rest
+63 final judg kind pick quote secret
+62 config cpu independent link plant prov stack train true yet
+61 break export non normal request reset
+60 compare down engine just memb person remove thread
+59 cap concur known lock
+58 behavior bind create fixed form size will
+57 acros assertion come mean tonight
+56 board cite date decide good half mode poll prompt receipt split unchang value want
+55 index isolat literal preflight slice
+54 brief conflict fabd ones rath single teeth top
+53 had jsonl rig section
+52 accept between busy constraint cros extend here idle plan readme replay twice type walk
+51 action adds days different fixtur flag owns restore src tell zero
+50 behind below budget client dead four harnes remain
+49 bar cache defect logs route sign timeout
+48 concrete correct expect frozen intent onto placement proven rout someth using verb
+47 alway apps arm audit behaviour day meld network publish python3 thing
+46 act agre cone contain doc dropp ends entry explicit five share slow
+45 bone book fit handl journal measurement method pattern pin pref shipp
+44 admission broken concise cured fast grant people pool regression retry scan sibl ssh
+43 api clear compil decision flake gener otherwise pinn preserve redirect string truth wide
+42 authoriz bug ground group owed seen system
+41 catalog fine quot reds strict version went
+40 answer compose duty eith gone implement join near resident resolve scop such verifi
+39 example floor leav narrow safe setup transcript workspace
+38 being candidate catch column few gap launch level lib login module older pair parity refuse resolv round said upstream wake
+37 content deleg meet pane present site stash stor temp tips total trunk upgrade
+36 argv beyond committ deadline duplicate inferr mast mesh unread watch
+35 cli copi deletion even external least native newest sentence sleep taken
+34 boxe compos fallback fixe focus know lose offline ready repository requir team web whatev width
+33 attack binary everyth forecast hunt program swept
+32 active belong big declar directory ended fall featur happen image label lack met newer ship skill some sparse tail timer update
+31 absent dang disable dry ever foreground kill map money pipe process rate synthetic trac valid valu weaken
+30 compar hit identical integr much pend plac prefix purpose quiet seam sees serve shown sure
+29 append common kernel manual mine premise retir snapshot sourc speed ten verific
+28 appear been consum contract draft drain invent meter pars proposal rank raw restor screen shas signal summary timing try typed unsure warm
+27 ancestor body carri due fire fork policy relevant replace stamp unrelat viz
+26 age avoid baseline best cleanup coverage determine dirs fake grow logic max oper peer phone produc recipe rename reply reus servic simplex slot support tab week yes
+25 admin archive bett clause equal extra gated hot include lever option parallel releas rend stall
+24 acces alarm based ceil compile creat deliv detail fill flight gaps glob hide hunk inspect minimal override parse proxy rebase recent research roll rustc several spec sudo suspect threshold tier tsv uncommitt wired
+23 app burn came cold compute custody document doing epoch feature freeze gues honest internal learn ordinary pack packag permission power problem race renam replac rerun retain saw select sensor sent six stage wrote
+22 address auto away bad bring cach citation credit depend dock early hardware minute neith object pins previou propos propose relay rewrite role saved semantic specific static tabl tick treat tried trust view worktre
+21 adding args blind boundary brows bundle children choose comput condition constant device environment fixer git_author_name high hookspath identify ignor inventory mcp original outcome pid range reserv sampl sample sets spend surviv swap truly
+20 addres arms cat clone compact cuts durable elsewhere entr establish failur game git_author_email git_committer_name hash his import keyed mail migr null offer prediction prob protocol reachable recovery registr relaunch save scenario schedul stuck submit supersed title togeth told took unproven visible
+19 admit affect bloat cwd debugg decode depth distinguish during effect fits forward git_committer_email harm hidden incident mount often platform possible recommend require rev score selection style wiring yield
+18 admitt auth beacon becom candidat chain cited climb comparison configur continue daemon deriv deterministic digest distinct far furth gain global hardcod hollow inject large lease leg mib modul net oldest park paste permanent positive prefill preserv profile quality repair resume runtime schema skipp someone systemd twin usage utc
+17 absolute available caus cherry complete dirty dont drive echo explain force genuine given gpu handle infra inherit largest lets mid observ partial pipeline play progres protect reference saying self think track undo weight
+16 adapt agree area boot cancel capp caught correctnes dev direction double download enough etc flow forev fully health inc introduc late layout lookup median mismatch moment notice package prose provid reclaim redo render rescue rost sits storage subject surface triage unreadable updat vendor wave well
+15 ahead argument bit button capture choice combin drift edge feed flaky hits html ignore mutation night organiz pnpm reserve shap sort stub toml understand whichev widen worth wrapp
+= guilty guilt culprit blame blamed attribution attributed misattributed misattribution misattributes
+= revert reverted reverts undo rollback
+= refused refuse refusal refuses blocked denied
+= helper subagent delegate
+= stale outdated
+= slow latency
+= lost dropped missing

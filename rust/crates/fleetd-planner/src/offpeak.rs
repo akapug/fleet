@@ -1098,12 +1098,8 @@ mod tests {
         assert_eq!(overridden.timeout_s, 7, "a settings write of 7 moves the HEAD bound to 7");
     }
 
-    /// One refused TCP port on this host: a read there fails, which is the unreachable arm.
     fn closed_port() -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        port
+        1
     }
 
     #[test]

@@ -32,7 +32,7 @@ func TestMain(m *testing.M) {
 
 // fakeSSH is ssh as the client drives it. ControlMaster=auto on a path with no master makes one there, on the route in
 // FAKE_ROUTE; on a path whose master was made on another route, or marked silent, it is a channel on a master whose peer
-// is gone: it accepts the bytes and says nothing, ever. -O exit ends a master. Every run is a line in FAKE_SSH_LOG.
+// is gone: it accepts the bytes and says nothing, ever. -O stop retires a master. Every run is a line in FAKE_SSH_LOG.
 func fakeSSH(args []string) int {
 	if os.Getenv("FAKE_SSH_CHECK_FDS") == "1" {
 		for fd := 3; fd < 256; fd++ {
@@ -59,7 +59,7 @@ func fakeSSH(args []string) int {
 				i++
 			}
 		case "-O":
-			exit = i+1 < len(args) && args[i+1] == "exit"
+			exit = i+1 < len(args) && args[i+1] == "stop"
 			i++
 		case "-F":
 			i++
@@ -75,7 +75,7 @@ func fakeSSH(args []string) int {
 	wd, _ := os.Getwd()
 	if logf, err := os.OpenFile(os.Getenv("FAKE_SSH_LOG"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
 		if exit {
-			fmt.Fprintf(logf, "exit cwd=%s %s\n", wd, path)
+			fmt.Fprintf(logf, "stop cwd=%s %s\n", wd, path)
 		} else {
 			fmt.Fprintf(logf, "dial pid=%d cwd=%s route=%s path=%s %s\n", os.Getpid(), wd, route, path, strings.Join(args, " "))
 		}
@@ -161,10 +161,10 @@ func newFakeDoor(t *testing.T, door map[string]any) *fakeDoor {
 	t.Setenv("FAKE_SSH_LOG", log)
 	t.Setenv("FAKE_FABD", s.Socket)
 	t.Setenv("FAKE_ROUTE", "wifi")
-	savedSSH, savedBase, savedRoute := sshPath, controlBase, routeSource
-	sshPath, controlBase = os.Args[0], base
+	savedSSH, savedBase, savedRoute, savedUnit := sshPath, controlBase, routeSource, masterUnit
+	sshPath, controlBase, masterUnit = os.Args[0], base, func() []string { return nil }
 	routeSource = func(host, port string) string { return os.Getenv("FAKE_ROUTE") }
-	t.Cleanup(func() { sshPath, controlBase, routeSource = savedSSH, savedBase, savedRoute })
+	t.Cleanup(func() { sshPath, controlBase, routeSource, masterUnit = savedSSH, savedBase, savedRoute, savedUnit })
 	b, err := Bind(root)
 	if err != nil {
 		t.Fatalf("Bind: %v", err)
@@ -292,7 +292,7 @@ func TestASilentSharedMasterIsDroppedAndTheCallRedials(t *testing.T) {
 	if took > 4*time.Second {
 		t.Fatalf("a call on a silent master took %s; mux_answer_s is 1", took)
 	}
-	exits := d.lines(t, "exit")
+	exits := d.lines(t, "stop")
 	if len(exits) != 1 || !strings.HasSuffix(exits[0], masters[0]) {
 		t.Fatalf("exits = %v, want one on %s", exits, masters[0])
 	}
@@ -344,7 +344,7 @@ func TestARouteChangeNeverReusesTheOldRoutesMaster(t *testing.T) {
 	if before == "" || before == after {
 		t.Fatalf("both routes share one master: %s and %s", before, after)
 	}
-	if exits := d.lines(t, "exit"); len(exits) != 0 {
+	if exits := d.lines(t, "stop"); len(exits) != 0 {
 		t.Fatalf("a route change dropped a master: %v", exits)
 	}
 	// transport.py's control_path names the same socket, so both clients share one master per route.

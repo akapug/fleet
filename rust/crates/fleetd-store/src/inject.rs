@@ -145,11 +145,3 @@ fn blocked(reason: &str) -> InjectResult {
         gate_blocked: Some(reason.to_string()),
     }
 }
-
-/// `fleet injectbudget` cut stub: returns exit code `2` with explanation.
-pub fn injectbudget_stub() -> (i32, &'static str) {
-    (
-        2,
-        "fleet injectbudget is retired; use `fleet inject --explain`",
-    )
-}

@@ -12,7 +12,6 @@ use fleetd_store::settings::products::Product;
 use serde_json::Value;
 
 use super::git::Repo;
-use crate::watch::lands::{model_id, valid_session};
 use fleetd_infra::{seat_name::valid_name, transcript};
 
 pub const RECORDS: &str = "fleet-commit-provenance";
@@ -40,6 +39,19 @@ pub fn private_repos_of<'a>(global: &'a Path, repo: &'a Repo) -> impl Fn() -> Re
         let v: Value = serde_json::from_str(&fleetd_infra::pyjson::dumps(&v)).map_err(|_| "ValueError")?;
         v.as_array().ok_or("TypeError")?.iter().map(|w| w.as_str().map(str::to_owned).ok_or_else(|| "TypeError".to_owned())).collect()
     }
+}
+
+fn valid_session(s: &str) -> bool {
+    let n = s.chars().count();
+    (1..=160).contains(&n) && !s.chars().any(|c| c.is_whitespace() || matches!(c, '=' | ':' | ';' | ','))
+}
+
+fn model_id(s: &str) -> bool {
+    let core = s.strip_suffix("[1m]").unwrap_or(s);
+    !core.is_empty()
+        && core.len() <= 100
+        && core.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && core.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-'))
 }
 
 fn session_of(repo: &Repo) -> Option<String> {
@@ -410,6 +422,7 @@ pub(crate) fn strip_fleet_trailers(raw: &[u8], reserved_only: bool) -> Vec<u8> {
     body
 }
 
+// writes: the message file of a commit in a guarded repository; asked fleetd commit-guard install --apply
 pub fn stamp_message(path: &Path, repo: &Repo, global: &Path, private: PrivateRepos, err: &mut dyn Write) -> Result<(), String> {
     let (enabled, why) = policy(repo, private)?;
     if let Some(why) = why {
@@ -481,6 +494,7 @@ fn is_sha40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+// writes: fleet's own
 pub fn record_optout(repo: &Repo, global: &Path, private: PrivateRepos, err: &mut dyn Write) -> Result<(), String> {
     if policy(repo, private)?.0 {
         return Ok(());

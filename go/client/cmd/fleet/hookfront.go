@@ -70,11 +70,11 @@ func (h *hookSource) handBack(reason string) {
 	h.publish()
 }
 
-// handbackReason is the native refusal's own reason: the not_moved reason, else its code (and detail), bounded.
+// handbackReason is the native refusal's own reason: the not_moved reason, else Response.Text(), bounded.
 func handbackReason(resp proto.Response) string {
 	reason, cut := strings.CutPrefix(resp.Detail, "not_moved:")
 	if !cut {
-		reason = strings.TrimSuffix(resp.Error+":"+resp.Detail, ":")
+		reason = resp.Text()
 	}
 	if len(reason) > 160 {
 		reason = reason[:160]

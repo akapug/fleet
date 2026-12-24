@@ -831,6 +831,7 @@ fn plugin_hook_bytes(global: &Path) -> usize {
 
 /// Export the selected (or named) culture as a multi-harness plugin folder (`fleet culture export --plugin DIR`),
 /// bounding the SessionStart hook's `fleet reflex` output at `culture.plugin_hook_bytes`.
+// writes: the folder the command names; asked fleet culture export --plugin
 fn export_plugin(
     global: &Path,
     release_root: Option<&Path>,

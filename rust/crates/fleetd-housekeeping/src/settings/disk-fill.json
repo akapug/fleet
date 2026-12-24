@@ -5,7 +5,7 @@
       "default": 24,
       "min": 0,
       "max": 720,
-      "doc": "Hours of the disk's own measured fill the trash root's filesystem must be able to absorb (fleetd-housekeeping disk_fill.rs). The trash reap's alarm bar is max(this many hours of the fill rate the gc loop measured over disk.fill.window_h, the largest single fill between two passes): free space under it makes the pass an EARLY ALARM pass, which deletes oldest-first past trash.min_age_h until the projected free space clears it. A number the disk's own writers set, not a percent. 0 turns the measured bar off, so trash.alarm_free_pct alone decides. While the fill is unmeasured (no history, a span under disk.fill.min_span_h, a history that will not read or write) trash.alarm_free_pct stands in, and the report says so."
+      "doc": "Hours of the disk's own measured fill the trash root's filesystem must be able to absorb (fleetd-housekeeping disk_fill.rs). The trash reap's alarm bar is max(this many hours of the fill rate the gc loop measured over disk.fill.window_h, the largest single fill between two passes, stack.hub.disk_free_min_pct of the filesystem): free space under it makes the pass an EARLY ALARM pass, which deletes oldest-first past trash.min_age_h until the projected free space clears it. A number the disk's own writers set, over the hub layer's floor. 0 turns the measured bar off, so trash.alarm_free_pct alone decides. While the fill is unmeasured (no history, a span under disk.fill.min_span_h, a history that will not read or write) trash.alarm_free_pct stands in, and the report says so."
     },
     "disk.fill.window_h": {
       "type": "number",

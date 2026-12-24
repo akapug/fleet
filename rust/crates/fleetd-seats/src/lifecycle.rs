@@ -1,6 +1,5 @@
-//! This module owns the DECISION half of the lifecycle verbs: the start gate (`may_start`), the stop
-//! set (`stop_plan`), the rebind verdict (`rebind_verdict`), the liveness state machine (`program`),
-//! the rest record and its hold, the freeze record read, the wall-park custody validation and
+//! This module owns the DECISION half of the lifecycle verbs: the stop set (`stop_plan`), the liveness state
+//! machine (`program`), the rest record and its hold, the freeze record read, the wall-park custody validation and
 //! admission, and the entry shim's session question. The mutating half of add/launch/relaunch/
 //! resume/park/thaw/freeze/stop/rehome/set/who/list — the process spawn, the pane, the cgroup freeze,
 //! the store writes — is `recipe`/`host`/`sessions`/`fold` and the store layer; each is named under
@@ -11,8 +10,7 @@
 //!
 //! **"This seat is not running" and "I could not determine whether this seat is running" are never
 //! the same answer.** [`Liveness`] carries `Running`, `NotRunning` and `Unknown(why)` as three
-//! distinct values; [`Start`] refuses a running seat, admits a not-running one, and refuses-as-
-//! unknown a seat it could not read. A pid absent from a census that did not read complete is
+//! distinct values. A pid absent from a census that did not read complete is
 //! [`Liveness::Unknown`], never [`Liveness::NotRunning`]. No `unwrap_or` turns an unreadable read
 //! into an ordinary one; the only way to ask "definitely not running" is to match `NotRunning`.
 //!
@@ -20,7 +18,7 @@
 //!
 //! ## Settings
 
-use crate::wake::rest::{describe_down, over, phrase, RestRecord};
+use crate::wake::rest::{over, RestRecord};
 use crate::{Fact, SeatRecord};
 use fleetd_infra::crypto::sha256_hex;
 use serde::Serialize;
@@ -158,14 +156,6 @@ impl StatSource for RealStat {
 }
 
 pub fn proc_identity(starttime: u64) -> String { format!("{PROC_PREFIX}{starttime}") }
-
-pub fn birth_identity(source: &dyn StatSource, pid: i64, expected: Option<u64>) -> Option<String> {
-    if pid <= 0 { return None; }
-    match source.stat(pid) {
-        StatRead::Read(birth) if expected.is_none_or(|want| want == birth.starttime) => Some(proc_identity(birth.starttime)),
-        _ => None,
-    }
-}
 
 /// `Some(true)` — a live process whose birth matches `identity`. `Some(false)` — proven gone (no entry, or a
 /// zombie). `None` — no way to say: the stat would not read, the pid is not a live pid, or the record names no
@@ -915,76 +905,6 @@ pub fn program(inputs: &ProgramInputs<'_>) -> Liveness {
 }
 
 
-/// The start gate's answer. `Admitted` is the ONLY value that starts a seat; every other value names
-/// what stopped it, and `Unknown` is distinct from `AlreadyRunning` and from `Held`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Start {
-    /// The seat may start.
-    Admitted {
-        /// The measured reason (a complete census found nothing running).
-        why: String,
-    },
-    /// A measured live process or pane holds the seat.
-    AlreadyRunning {
-        /// The measured reason.
-        why: String,
-    },
-    /// Could not be determined whether the seat runs; a start would risk a second process.
-    Unknown {
-        /// What could not be read.
-        why: String,
-    },
-    /// A policy hold stands (a park, a desired-down mark, a rest).
-    Held {
-        /// The hold, in words.
-        why: String,
-    },
-}
-
-/// Everything the start gate reads. Each field is current custody, read at the boundary.
-#[derive(Debug, Clone)]
-pub struct StartInputs<'a> {
-    /// The seat's record. A record that will not read refuses the start.
-    pub record: Result<&'a SeatRecord, String>,
-    /// The rest reading.
-    pub rest: &'a RestReading,
-    /// The wall-park admission reason (`Ok(None)` admits).
-    pub park: Result<Option<String>, String>,
-    /// The liveness answer.
-    pub liveness: Liveness,
-    /// `now`, for the rest horizon.
-    pub now: f64,
-}
-
-pub fn may_start(inputs: &StartInputs<'_>) -> Start {
-    let record = match &inputs.record {
-        Ok(record) => *record,
-        Err(why) => return Start::Unknown { why: format!("seat record UNKNOWN at launch boundary: {why}") },
-    };
-    match &inputs.park {
-        Ok(None) => {}
-        Ok(Some(reason)) => return Start::Held { why: reason.clone() },
-        Err(why) => return Start::Unknown { why: why.clone() },
-    }
-    let seat = record.seat.as_deref().unwrap_or_default();
-    if let Some(down) = down_of(record) {
-        return Start::Held { why: format!("{seat} is {}; `fleet seat up {seat}` clears it", describe_down(&down)) };
-    }
-    match inputs.rest {
-        RestReading::Unreadable(why) => return Start::Held { why: format!("the rest record for {seat} will not read ({why})") },
-        RestReading::Read(Some(rest)) if !over(rest, inputs.now) => {
-            return Start::Held { why: format!("{seat} is {}; `fleet seat rest {seat} --end` ends it", phrase(rest)) };
-        }
-        RestReading::Read(_) => {}
-    }
-    match &inputs.liveness {
-        Liveness::Running { why } => Start::AlreadyRunning { why: why.clone() },
-        Liveness::Unknown { why } => Start::Unknown { why: why.clone() },
-        Liveness::NotRunning { why } => Start::Admitted { why: why.clone() },
-    }
-}
-
-
 /// What a stop ends: the pids it proved are the seat's, and whether it had anything at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StopPlan {
@@ -1004,38 +924,6 @@ pub fn stop_plan(record: &SeatRecord, processes: &ProcessView, pane_live: bool) 
     }
     let mine = own_window(record, &processes.rows)?;
     Ok(StopPlan { had: pane_live || !mine.is_empty(), pids: mine })
-}
-
-
-/// What a rebind of a seat whose recorded handle is live should do.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Rebind {
-    /// The handle is live AND the recorded process is the same process (or none recorded).
-    Current {
-        /// The live handle.
-        handle: String,
-    },
-    /// The handle is live but the recorded process is gone: a stale process, NOT "current".
-    Stale {
-        /// The live handle.
-        handle: String,
-        /// Why the recorded process is not the seat's.
-        why: String,
-    },
-    /// The recorded process could not be judged; write nothing.
-    Unknown {
-        /// What could not be read.
-        why: String,
-    },
-}
-
-pub fn rebind_verdict(record: &SeatRecord, handle: &str, source: &dyn StatSource) -> Rebind {
-    let Some(pid) = record.session_pid else { return Rebind::Current { handle: handle.to_owned() }; };
-    match alive(source, pid, recorded_identity(record)) {
-        Some(true) => Rebind::Current { handle: handle.to_owned() },
-        None => Rebind::Unknown { why: format!("its recorded process {pid}'s stat would not read") },
-        Some(false) => Rebind::Stale { handle: handle.to_owned(), why: format!("its recorded process {pid} is gone") },
-    }
 }
 
 #[cfg(test)]

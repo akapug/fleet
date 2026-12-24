@@ -44,6 +44,14 @@ pub struct Context {
     pub blocking: Result<BTreeSet<String>, String>,
 }
 
+/// Whether a review ask is a READ FIRST, the read a land waits for (logins, release tools, deletes, money): its message opens
+/// with the words, after at most a task or an address. The land's routine ask ends "This does not replace READ FIRST.", so
+/// the words anywhere else say nothing.
+pub fn read_first(message: &str) -> bool {
+    let words: Vec<&str> = message.split_whitespace().take(4).map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric())).collect();
+    words.windows(2).any(|w| w == ["READ", "FIRST"])
+}
+
 fn key(seat: &str) -> Option<String> {
     crate::names::canonical(seat)
 }
@@ -126,12 +134,15 @@ fn availability(global_dir: &std::path::Path, seat: &str, record: Option<&SeatRe
     from_facts(&reading.facts, &reading.facts.classify())
 }
 
+/// Whether the seat stands at a rest for pace: it answers a review it is asked for, and is offered none.
+fn answers_only(facts: &state::Facts) -> bool { facts.details.get("paused").is_some_and(|why| fleetd_seats::wake::rest::says_answers(why)) }
+
 fn from_facts(facts: &state::Facts, verdict: &state::Verdict) -> Availability {
     let word = |f: &Fact, w: &str| matches!(f, Fact::Word(x) if x == w);
     let reachable = if word(&facts.program, state::NOT_RUNNING)
         || [state::RETIRED, state::ARCHIVED, state::PAUSED, state::UNATTENDED, state::FROZEN, state::CUT_OFF, state::NOT_LISTENING].contains(&verdict.state)
     {
-        Some(false)
+        Some(answers_only(facts) && verdict.state == state::PAUSED && !word(&facts.program, state::NOT_RUNNING))
     } else if verdict.state == state::LISTENING {
         Some(true)
     } else {
@@ -150,6 +161,14 @@ fn from_facts(facts: &state::Facts, verdict: &state::Verdict) -> Availability {
 
 fn on_bench(team: Option<&str>, project: Option<&str>, loose: bool) -> bool {
     team.is_none() || project == team || (loose && project.is_none())
+}
+
+/// Whether an automatic route may ask `seat` for a review: the `reviews` trait of its row, its recorded role's, or the
+/// default (fleetd_infra::role_traits; `rows` is [`Settings::role_traits`]). Off for one that plans only until its pool
+/// refills, or whose work lies elsewhere; it still takes the asks that name it.
+pub(crate) fn takes_reviews(rows: &[String], seat: &str, recorded: Option<&str>) -> bool {
+    use fleetd_infra::role_traits::{Traits, REVIEWS};
+    Traits::new(rows, seat, recorded).on(REVIEWS)
 }
 
 /// An authenticated preflight has a submitting author and an exact tip, not a
@@ -176,9 +195,11 @@ pub fn land_bench(settings: &Settings, readings: &[fleetd_seats::duty::SeatReadi
         author_family: Some(author_family.clone()), contributors: Some(BTreeSet::from([author.clone()])),
         availability: BTreeMap::new(), blocking: Ok(blocking(settings)?),
     };
+    let traits = settings.role_traits();
     let mut readers = Vec::new();
     for (name, reading) in records {
         let Ok((record, verdict, facts)) = &reading.read else { continue };
+        if !takes_reviews(&traits, &name, record.get("role").and_then(Value::as_str)) { continue; }
         let Some(family) = fleetd_seats::seatwords::registered_family(&name, record) else { continue };
         if name == author || family == author_family || record.get("project").and_then(Value::as_str) != Some(team) { continue; }
         let mut available = from_facts(facts, verdict);
@@ -189,7 +210,7 @@ pub fn land_bench(settings: &Settings, readings: &[fleetd_seats::duty::SeatReadi
             available.reachable = Some(true);
             available.busy = Some(true);
         }
-        if available.reachable != Some(true) { continue; }
+        if available.reachable != Some(true) || answers_only(facts) { continue; }
         if held.contains(&name) { available.busy = Some(true); }
         context.availability.insert(name.clone(), available);
         if project(&name, Some(family), &context, tip)["state"] == "eligible" {
@@ -269,6 +290,16 @@ mod tests {
             contributors: Some(["author".to_string()].into()),
             availability: available.iter().map(|(s, a)| (s.to_string(), *a)).collect(),
             blocking: Ok(blocking.iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    #[test]
+    fn only_a_message_that_opens_with_read_first_is_one() {
+        for yes in ["READ FIRST, since it loosens a guard", "task/23850 READ FIRST: silent wrong path", "[ACT] @demo-seat READ FIRST: it deletes data"] {
+            assert!(read_first(yes), "{yes}");
+        }
+        for no in ["Read 031517802e60 alongside preflight. This does not replace READ FIRST.", "Prior art, read first: task/4089", "read it", ""] {
+            assert!(!read_first(no), "{no}");
         }
     }
 

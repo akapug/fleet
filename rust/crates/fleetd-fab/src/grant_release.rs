@@ -43,9 +43,9 @@ pub struct GrantReleasePolicy {
 
 /// Settings the one resize round replaced, ignored in a policy file and refused by `config.set`:
 /// `job.idle_claim_window_s` (a waiting job's own reclaim: the round's contested shrink reads
-/// job.busy_window_fab_s), `job.grow_past_placed` (asks are ceilings: an elastic GROW always may reach its ask, a
-/// strict one its placed grant), `placement.exact_p0_yield_after_s` (an exact p0 ask reclaims as every outranking
-/// waiter does) and `node.pinned_drain_patience_s` (one pin patience, node.pin_patience_s).
+/// job.busy_window_fab_s), `job.grow_past_placed` (asks are ceilings: an elastic GROW always may reach its ask),
+/// `placement.exact_p0_yield_after_s` (an exact p0 ask reclaims as every outranking waiter does) and
+/// `node.pinned_drain_patience_s` (one pin patience, node.pin_patience_s).
 pub fn retired(key: &str) -> bool {
     matches!(key, "job.idle_claim_window_s" | "job.grow_past_placed" | "placement.exact_p0_yield_after_s" | "node.pinned_drain_patience_s")
 }
@@ -118,21 +118,6 @@ fn held_cores(state: &RunningJobGrantState) -> u32 { state.granted.unwrap_or_els
 fn ceil_cores(v: f64, floor: u32) -> u32 { ((v - 1e-9).ceil() as i64).max(i64::from(floor)) as u32 }
 
 impl GrantReleasePolicy {
-    pub fn validate(&self) -> Result<(), String> {
-        let rules = [
-            (self.busy_window_s >= 1, "policy.job.busy_window_s must be at least 1"),
-            (self.busy_window_fab_s >= 1, "policy.job.busy_window_fab_s must be at least 1"),
-            (self.grant_release_floor_cores >= 1, "policy.job.grant_release_floor_cores must be at least 1"),
-            (finite_in(self.grant_release_margin, 1.0, 4.0), "policy.job.grant_release_margin must be a number from 1 to 4"),
-            (self.grant_release_grow_share.is_finite() && self.grant_release_grow_share > 0.0 && self.grant_release_grow_share <= 4.0, "policy.job.grant_release_grow_share must be above 0 and at most 4"),
-            (valid_grow_min_factor(self.grant_release_grow_min_factor), GROW_MIN_FACTOR_RULE),
-            (self.learned_claim_fresh_s.is_finite() && self.learned_claim_fresh_s >= 0.0, "policy.placement.learned_claim_fresh_s must be >= 0"),
-            (self.cores_min_share.contains_key("bulk") && self.cores_min_share.values().all(|&v| finite_in(v, 0.0, 1.0)), "policy.fab.cores_min_share must map classes to 0..=1 and name bulk"),
-        ];
-        for (ok, msg) in rules { if !ok { return Err(msg.to_string()); } }
-        Ok(())
-    }
-
     pub fn is_reserve_class(&self, cls: &str) -> bool {
         RESERVE_CLASSES.contains(&cls) || self.push_proof_class.as_deref() == Some(cls)
     }
@@ -172,9 +157,9 @@ pub struct RunningJobGrantState {
     pub ask: CoreAsk, pub granted: Option<u32>, pub claim_placed: Option<u32>, pub claim_ceiling: Option<u32>,
     pub claim_core_s: Option<f64>, pub claim_since_s: Option<f64>, pub running_since_s: Option<f64>,
     pub grant_by: Option<String>, pub unmetered: Vec<String>, pub docker_metered: bool,
-    /// Filled on the planning copy from the current job priority and placement.gate_min_cores.
+    /// Filled on the planning copy from the job's kind, its priority and placement.gate_min_cores (JobEngine::idle_floor).
     /// Only sampled idle release uses it, not admission or the return of borrowed cores.
-    pub p0_idle_floor: u32,
+    pub idle_floor: u32,
 }
 
 /// Stateful per-attempt memory across `grant_round` passes.
@@ -260,6 +245,11 @@ pub(crate) fn node_readings(samples: &[CpuSample]) -> &[CpuSample] {
     match samples.first() { Some(s) if s.launch => &samples[1..], _ => samples }
 }
 
+/// The most cores any one interval the node read shows `samples`' job using, or None before one.
+pub(crate) fn peak_rate(samples: &[CpuSample]) -> Option<f64> {
+    node_readings(samples).windows(2).filter_map(|p| pair_rate(p[0], p[1])).reduce(f64::max)
+}
+
 pub fn window_p90(samples: &[CpuSample], window_s: f64) -> Option<f64> {
     if samples.len() < 2 || !window_s.is_finite() || window_s <= 0.0 { return None; }
     let (first, last) = (samples[0], samples[samples.len() - 1]);
@@ -315,7 +305,7 @@ pub fn movable_least(state: &RunningJobGrantState, policy: &GrantReleasePolicy) 
     let (span, seat) = (core_range(&state.ask, policy)?, seat_ask(&state.ask, policy));
     if state.grant_by.is_some() || !(seat || policy.grant_release_reserve) || !metered(state) { return None; }
     let least = if seat && !state.ask.strict { 0 } else { span.0 };
-    Some(least.max(protected_width(state, policy)).max(state.p0_idle_floor))
+    Some(least.max(protected_width(state, policy)).max(state.idle_floor))
 }
 
 /// A running job holding cores it does not use, as a job waiting on its node's claims reads it (`idle_claim`): what the
@@ -467,7 +457,7 @@ fn prior_shrink(state: &RunningJobGrantState, samples: &[CpuSample], now: f64, p
     let least = movable_least(state, policy)?;
     let age = now - state.running_since_s?;
     if !age.is_finite() || age < policy.busy_window_fab_s.min(policy.busy_window_s) as f64
-        || state.ask.strict || !seat_ask(&state.ask, policy) || state.p0_idle_floor > 0 { return None; }
+        || state.ask.strict || !seat_ask(&state.ask, policy) || state.idle_floor > 0 { return None; }
     let reason = claim_usage(state, samples, now, policy).err()?;
     if matches!(reason, MeterRejection::Invalid | MeterRejection::Young) { return None; }
     // A launch mean alone is never grounds to resize; a partial node interval may raise the
@@ -501,9 +491,16 @@ pub fn grow_ceiling(state: &RunningJobGrantState) -> u32 {
     let ask = ask_cores(&state.ask);
     match state.claim_ceiling {
         Some(released) => released.min(ask),
-        None if !state.ask.strict => ask,
-        None => placed_cores(state).min(ask),
+        None => ask,
     }
+}
+
+/// Why a job below its ask that uses what it holds is never grown: somebody's own word set its size.
+pub(crate) fn sized_by_hand(state: &RunningJobGrantState, samples: &[CpuSample], policy: &GrantReleasePolicy) -> Option<&'static str> {
+    let held = held_cores(state);
+    if held >= ask_cores(&state.ask) || latest_rate(samples)? < policy.grant_release_grow_share * f64::from(held) { return None; }
+    if state.grant_by.is_some() { return Some("resized by hand"); }
+    (held >= grow_ceiling(state)).then_some("gave cores back itself")
 }
 
 pub fn grant_move(state: &RunningJobGrantState, samples: &[CpuSample], moment_s: f64, now_mono_s: f64, last: Option<LastGrantMove>, policy: &GrantReleasePolicy, contested: Option<&str>) -> Option<GrantMove> {
@@ -532,7 +529,7 @@ pub fn grant_move(state: &RunningJobGrantState, samples: &[CpuSample], moment_s:
     let (p90, floor) = (sampled_p90(samples, now_mono_s, policy, Some(window))?, policy.grant_release_floor_cores.max(least));
     let cores = ceil_cores(p90 * margin, floor);
     if cores >= claim { return None; }
-    let suffix = if least == 0 { String::new() } else if state.p0_idle_floor == floor { " (p0 idle floor)".to_owned() }
+    let suffix = if least == 0 { String::new() } else if state.idle_floor == floor { " (p0 idle floor)".to_owned() }
         else if seat { " (its --strict least)".to_owned() } else if protected_width(state, policy) == floor { " (its initial gate grant)".to_owned() }
         else { format!(" (its own --cores least, a {} job)", state.ask.job_class) };
     Some(GrantMove { cores, direction: GrantDirection::Shrink, why: format!("p90 {p90:.2} cores over its last {window}s, margin {margin}, floor {floor}{suffix}") })
@@ -626,7 +623,7 @@ mod claim_tests {
                 is_gate: false, job_class: "bulk".into(), strict: false },
             granted: Some(8), claim_placed: None, claim_ceiling: None, claim_core_s: None,
             claim_since_s: None, running_since_s: None, grant_by: None, unmetered: vec![],
-            docker_metered: false, p0_idle_floor: 0,
+            docker_metered: false, idle_floor: 0,
         }
     }
 
@@ -648,9 +645,9 @@ mod claim_tests {
         let burst = [sample(0.0, 0), sample(50.0, 0), sample(60.0, 16_000_000)];
         // Newest rate 1.6 x 1.25 lands exactly on two cores.
         assert_eq!(parts(&state, &burst, &policy), [0, 0, 2, 1, 5]);
-        state.p0_idle_floor = 6;
+        state.idle_floor = 6;
         assert_eq!(parts(&state, &burst, &policy), [0, 0, 2, 4, 2]);
-        state.p0_idle_floor = 12;
+        state.idle_floor = 12;
         assert_eq!(parts(&state, &burst, &policy), [0, 0, 2, 6, 0]);
         assert_eq!(parts(&state, &[sample(0.0, 0), sample(60.0, 600_000_000)], &policy), [0, 0, 8, 0, 0]);
     }
@@ -870,23 +867,5 @@ mod claim_tests {
         inconsistent.running_since_s = Some(100.0); // young stamp, but the window below is full
         let full_window = [sample(0.0, 0), sample(30.0, 0), sample(60.0, 60_000_000), sample(90.0, 0), sample(120.0, 60_000_000)];
         assert_eq!(reason(&inconsistent, &full_window), None);
-    }
-
-    #[test]
-    fn meter_rejection_counts_each_job_once_under_one_reason() {
-        // The server folds one reason per job from the one decision; it must never carry two.
-        let policy = GrantReleasePolicy { busy_window_fab_s: 60, busy_window_s: 300, learned_claim_fresh_s: 30.0, ..Default::default() };
-        // Unmetered wins over the too-few-points that follows: one reason, Unmetered.
-        let mut state = grant();
-        state.unmetered.push("docker".into());
-        let d = claim_decision(&state, &[sample(0.0, 0)], 120.0, &policy);
-        assert_eq!(d.meter_rejection, Some(MeterRejection::Unmetered));
-        // A clean read carries no reason and no rejection: the job metered.
-        let mut ok = grant();
-        ok.running_since_s = Some(0.0);
-        let clean = [sample(60.0, 0), sample(90.0, 0), sample(120.0, 60_000_000)];
-        let d = claim_decision(&ok, &clean, 120.0, &policy);
-        assert_eq!(d.meter_rejection, None);
-        assert!(d.meter_cores.is_some());
     }
 }

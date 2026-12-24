@@ -62,7 +62,7 @@ pub(crate) fn collect_census(
         settings_blobs: collect_settings_blobs(fleet_global.as_deref())?,
         unit_blobs,
         unit_shas,
-        git_hook_blobs: collect_git_hook_blobs(fleet_global.as_deref())?,
+        git_hook_blobs: collect_git_hook_blobs(fleet_global.as_deref(), &roots)?,
         overlay_blobs: collect_overlay_blobs(fleet_global.as_deref())?,
         rollback_links: collect_rollback_links(fab_global.as_deref())?,
         seat_holds,
@@ -464,21 +464,31 @@ fn collect_unit_holds(settings: &DoorSettings) -> Result<(Vec<String>, BTreeSet<
     Ok((out, shas))
 }
 
-fn collect_git_hook_blobs(fleet_global: Option<&Path>) -> Result<Vec<String>, ReleaseError> {
+/// The hooks git runs in each registered project, and the guard hooks of every repository the installer recorded in one of the
+/// estates (fleetd-infra guardhooks.rs): a guard names its release by path, a clone it arms is in no registry, and behind a
+/// `core.hooksPath` git's own answer is not where the guard is.
+fn collect_git_hook_blobs(fleet_global: Option<&Path>, estates: &[&Path]) -> Result<Vec<String>, ReleaseError> {
+    let mut out = Vec::new();
+    for estate in estates {
+        for repo in fleetd_infra::guardhooks::recorded(estate).map_err(|e| census_err(format!("guard record of {}: {e}", estate.display())))? {
+            for venue in fleetd_infra::guardhooks::venues(&repo).map_err(|e| census_err(format!("{}: {e}", repo.display())))? {
+                hook_code(&venue, &mut out)?;
+            }
+        }
+    }
     let Some(fg) = fleet_global else {
-        return Ok(Vec::new());
+        return Ok(out);
     };
     // Through the front's file link when the fleet global is a front's root (fleetd_infra::fs::shared_target).
     let named = fg.join("registry.json");
     let reg_path = fleetd_infra::fs::shared_target(&named).map_err(|e| census_err(format!("registry {} won't resolve: {e}", named.display())))?;
     let Some(doc) = read_optional_json_object(&reg_path, "registry")? else {
-        return Ok(Vec::new());
+        return Ok(out);
     };
     let projects = doc
         .get("projects")
         .and_then(Value::as_object)
         .ok_or_else(|| census_err(format!("registry {} has no projects table", reg_path.display())))?;
-    let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for (name, rec) in projects {
         let Some(obj) = rec.as_object() else { continue };
@@ -511,18 +521,25 @@ fn collect_git_hook_blobs(fleet_global: Option<&Path>) -> Result<Vec<String>, Re
         if !seen.insert(real_hooks) {
             continue;
         }
-        for leaf in list_sorted_names(&hooks_dir)?.unwrap_or_default() {
-            let hook_path = hooks_dir.join(&leaf);
-            if leaf.ends_with(".sample") || !hook_path.is_file() {
-                continue;
-            }
-            if let Some(text) = read_census_text(&hook_path)? {
-                let code: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
-                out.push(code.join("\n"));
-            }
-        }
+        hook_code(&hooks_dir, &mut out)?;
     }
     Ok(out)
+}
+
+/// Each hook's lines in `dir` that are not comments; no such folder holds none.
+fn hook_code(dir: &Path, out: &mut Vec<String>) -> Result<(), ReleaseError> {
+    for leaf in list_sorted_names(dir)?.unwrap_or_default() {
+        let hook_path = dir.join(&leaf);
+        // A kept copy of a hook the installer replaced runs nothing, so it holds no release.
+        if leaf.ends_with(".sample") || Path::new(&leaf).extension().is_some_and(|e| e == fleetd_infra::guardhooks::REPLACED) || !hook_path.is_file() {
+            continue;
+        }
+        if let Some(text) = read_census_text(&hook_path)? {
+            let code: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+            out.push(code.join("\n"));
+        }
+    }
+    Ok(())
 }
 
 fn collect_overlay_blobs(fleet_global: Option<&Path>) -> Result<Vec<String>, ReleaseError> {

@@ -26,6 +26,8 @@ const K_WAIT = "saiddone.wait_pattern";
 const K_TIME = "saiddone.time_pattern";
 const K_OTHER = "saiddone.other_pattern";
 const K_PLAN = "saiddone.plan_pattern";
+const K_WAIT_ONLY = "saiddone.wait_only_pattern";
+const K_ACTORS = "saiddone.other_actors";
 const K_DELEGATE_TOOLS = "saiddone.delegate_tools";
 const K_DELEGATE_COMMANDS = "saiddone.delegate_commands";
 const K_DO_TOOLS = "saiddone.do_tools";
@@ -57,6 +59,8 @@ export const descriptor: RungDescriptor = {
     "setting:" + K_TIME,
     "setting:" + K_OTHER,
     "setting:" + K_PLAN,
+    "setting:" + K_WAIT_ONLY,
+    "setting:" + K_ACTORS,
     "setting:" + K_DELEGATE_TOOLS,
     "setting:" + K_DELEGATE_COMMANDS,
     "setting:" + K_DO_TOOLS,
@@ -75,6 +79,7 @@ export const descriptor: RungDescriptor = {
     "clock.time",
     "saiddone.turn",
     "saiddone.state",
+    "saiddone.clock_due_at",
     "path.read",
   ],
   effects: ["saiddone_record"],
@@ -188,7 +193,7 @@ function isDict(value: Json | undefined): value is { readonly [key: string]: Jso
 
 /** The JSON of a row as ledgerfile writes it: json.dumps(row, ensure_ascii=False, separators=(",", ":")), with the
  *  fields Python holds as floats (FLOATS) spelled as floats. */
-const FLOATS = new Set(["at"]);
+const FLOATS = new Set(["at", "due_at"]);
 function dumps(value: unknown, key?: string): string {
   if (value === null || value === undefined) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
@@ -484,6 +489,10 @@ const SEGMENT = pyRe(String.raw`[^a-z0-9]+`);
 const BODY_FILE = pyRe(String.raw`--body-file\s+(\S+)`);
 const BODY_SUBST = pyRe(String.raw`"\$\(\s*cat\s+([^)\s]+)\s*\)"|\`cat\s+([^\`\s]+)\``);
 const CHAT_BODY = pyRe(String.raw`\bfleet chat (?:post|reply|dm)\b`);
+/** The seat's own pronoun: a clause holding it is the seat's, whoever else it names. */
+const FIRST = pyRe(String.raw`\bI\b`);
+/** A clause's subject word: its first word, an @ and a possessive dropped (a seat name whole, hyphens and all). */
+const SUBJECT = pyRe(String.raw`\A[^\w@]*@?(\w(?:[\w.-]*\w)?)`);
 const CLAUSE = pyRe(String.raw`[;:]|,\s*(?=(?:(?:but|and|so|then|yet)\s+)?I\b)|\s+(?:but|and|so|then|yet)\s+(?=I\b)`);
 const AGY_DELIVERED = pyRe(String.raw`\[Message\]\s+timestamp=`);
 const AGY_TYPES = new Set(["USER_INPUT", "SYSTEM_MESSAGE", "PLANNER_RESPONSE", "GENERIC"]);
@@ -554,21 +563,79 @@ function sentences(t: string): string[] {
   return t.split(SPLIT).filter((s) => s !== undefined && s !== "" && strip(s) !== "").map((s) => strip(s));
 }
 
-function inScope(sentence: string, negation: RegExp | null): string {
+/** The sentence's clauses with quotes blanked and, in each, nothing from a negated future on. */
+function clauses(sentence: string, negation: RegExp | null): string[] {
   const bare = sentence.replace(QUOTED, " ");
-  if (negation === null) return bare;
+  if (negation === null) return [bare];
   const kept: string[] = [];
   for (const clause of bare.split(CLAUSE)) {
     const cut = search(negation, clause);
     kept.push(cut ? clause.slice(0, cut.index) : clause);
   }
-  return kept.join(" ; ");
+  return kept;
 }
 
-function said(t: string, pattern: RegExp, negation: RegExp | null): [string, string][] {
+/** The patterns that read a sentence's commitments, compiled once a call. */
+interface Reader {
+  readonly pattern: RegExp;
+  readonly negation: RegExp | null;
+  readonly waitOnly: RegExp;
+  readonly actors: Set<string>;
+}
+
+function reader(w: World): Reader {
+  const listed = w.get(K_ACTORS);
+  return {
+    pattern: compiled(w.get, K_PATTERN),
+    negation: compiled(w.get, K_NEGATION),
+    waitOnly: compiled(w.get, K_WAIT_ONLY, "g"),
+    actors: new Set(truthy(listed) ? (listed as readonly Json[]).map((x) => pyStr(x).toLowerCase()) : []),
+  };
+}
+
+/** What a sentence commits this seat to, clause by clause. A promise is a first-person commitment to start work this
+ *  seat owns: a clause with no "I" whose subject is another actor (saiddone.other_actors) reports their work and is no
+ *  commitment of the seat's; a clause whose every promise phrase is a first-person verb that only waits on another seat's
+ *  event (saiddone.wait_only_pattern: review, read, wait for, take when) is a wait, never a start. `own` holds the
+ *  clauses that commit the seat to start work, `waits` the waiting verbs, `kept` every clause not another actor's. */
+interface Commitments {
+  readonly own: string[];
+  readonly waits: string[];
+  readonly waiting: string[];
+  readonly kept: string[];
+}
+
+function commitments(sentence: string, r: Reader): Commitments {
+  const own: string[] = [];
+  const waits: string[] = [];
+  const kept: string[] = [];
+  const waiting: string[] = [];
+  for (const clause of clauses(sentence, r.negation)) {
+    if (search(FIRST, clause) === null) {
+      const subject = search(SUBJECT, clause);
+      const name = subject ? subject[1].toLowerCase() : "";
+      if (name && [name].concat(name.split(SEGMENT)).some((x) => r.actors.has(x))) continue;
+    }
+    kept.push(clause);
+    if (search(r.pattern, clause) === null) continue;
+    const found = findall(r.waitOnly, clause);
+    if (found.length && search(r.pattern, clause.replace(r.waitOnly, " ")) === null) {
+      for (const m of found) waits.push(strip(m[0]));
+      waiting.push(clause);
+    } else {
+      own.push(clause);
+    }
+  }
+  return { own, waits, waiting, kept };
+}
+
+function said(t: string, r: Reader): [string, string][] {
   const out: [string, string][] = [];
   const parts = sentences(t);
-  const hit = (s: string): boolean => search(pattern, inScope(s, negation)) !== null;
+  const hit = (s: string): boolean => {
+    const c = commitments(s, r);
+    return c.own.length > 0 || c.waits.length > 0;
+  };
   let i = 0;
   while (i < parts.length) {
     if (hit(parts[i])) {
@@ -752,18 +819,18 @@ function actLine(act: Act, shared: readonly string[]): string {
 }
 
 function read(final: string, turnActs: readonly Act[], prompt: string, w: World): Said[] {
-  const pattern = compiled(w.get, K_PATTERN);
+  const r = reader(w);
   const wait = compiled(w.get, K_WAIT);
   const other = compiled(w.get, K_OTHER);
   const timedRe = compiled(w.get, K_TIME);
-  const negation = compiled(w.get, K_NEGATION);
   const planned = prompt !== "" && search(compiled(w.get, K_PLAN), prompt) !== null;
   const handing = turnActs.filter((a) => a.kind === DELEGATE);
   const unread = sorted(new Set(handing.filter((a) => a.unread).map((a) => a.unread as string)));
   const out: Said[] = [];
-  for (const [sentence, context] of said(final, pattern, negation)) {
+  for (const [sentence, context] of said(final, r)) {
     if (search(other, sentence.replace(QUOTED, " "))) continue;
-    const bare = inScope(sentence, negation);
+    const c = commitments(sentence, r);
+    const bare = c.kept.join(" ; ");
     const row: Said = {
       sentence,
       context,
@@ -780,6 +847,10 @@ function read(final: string, turnActs: readonly Act[], prompt: string, w: World)
     } else if (found) {
       row.state = WAITING;
       row.event = strip((found.groups && found.groups.event) || found[0]);
+    } else if (c.own.length === 0 && search(timedRe, c.waiting.join(" ; ")) === null) {
+      // A waiting clause that names its own time ("I will read the readings at 11 PM") is a promise for that time.
+      row.state = WAITING;
+      row.event = c.waits.join("; ");
     } else {
       for (const act of handing) {
         const tie = link(sentence, context, act, w);
@@ -1038,7 +1109,16 @@ function judgeTurn(
       reminded.push(fp);
       reminded.splice(0, Math.max(0, reminded.length - REMINDED_MAX));
       item.reminded = now;
-      rows.push({ kind: "due", id: item.id, seat, at: now, sentence: item.sentence, turns: n - int(item.turn, "turn") });
+      const dueAt = w.host.fact("saiddone.clock_due_at", text(item.sentence));
+      rows.push({
+        kind: "due",
+        id: item.id,
+        seat,
+        at: now,
+        sentence: item.sentence,
+        turns: n - int(item.turn, "turn"),
+        ...(dueAt !== null && dueAt !== undefined ? { due_at: dueAt as number } : {}),
+      });
     }
   }
   state.open = still as unknown as Json;

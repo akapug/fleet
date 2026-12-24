@@ -1,0 +1,211 @@
+//! THE GUEST DOOR: a waiting row starts one session of a seat that runs on another person's machine, under their login.
+//!
+//! Such a seat has no pane, no process and no wait here, so nothing on this box could wake it: its rows stood until a
+//! person over there opened a window. The chat waker already offers a seat only its pane wakes each row once, at post
+//! time and on the beacon pass (fleetd-chat beaconpass.rs `Beacons::wake`); for a guest the front hands that offer to
+//! [`SeatsDuty::guest_start`] where a pane seat's line would be typed. No timer and no pass is added.
+//!
+//! The command (`seats.guest_wake_argv`, then the seat and its sessions a day) answers at once and never carries the
+//! row's words: the session reads its own inbox. Exit 0: a session started. Exit 75: not now (one runs, the person has the
+//! project open, the day is spent). The judge of "not now" is the machine the session runs on, which alone can see it.
+//! After any answer but 0 the row stays owed and the door is not knocked on again for `seats.guest_retry_s`.
+
+use super::*;
+use std::time::{Duration, Instant};
+
+/// `<seat>=<sessions a day>` words.
+pub const SESSIONS_KEY: &str = "seats.guest_sessions";
+pub const WAKE_ARGV_KEY: &str = "seats.guest_wake_argv";
+pub const RETRY_KEY: &str = "seats.guest_retry_s";
+/// The first words of a started session's receipt, which the waker says in place of its own typed-line words.
+pub const STARTED: &str = "started a session of";
+/// Under the 15 s a pane host call may take: the waker holds its lock for one knock.
+const KNOCK_LIMIT: Duration = Duration::from_secs(10);
+const NOT_NOW: i32 = 75;
+/// The most of the far machine's words one receipt or refusal carries.
+const WORDS_MAX: usize = 200;
+
+/// The `seats.guest_sessions` word that names `seat`: its name as written and its sessions a day.
+fn named_in(words: &Value, seat: &str) -> Option<(String, u32)> {
+    words.as_array()?.iter().filter_map(Value::as_str).find_map(|word| {
+        let (name, day) = word.split_once('=')?;
+        let canon = name.trim();
+        (!canon.is_empty() && canon.eq_ignore_ascii_case(seat))
+            .then(|| day.trim().parse().ok().map(|n| (canon.to_owned(), n)))?
+    })
+}
+
+/// The seat rule's fact that a guest runs on another computer, with when it was last heard from (its chat presence beat:
+/// a post or a call of its own). `names` are the seat's own and the one its record is bound to; `last_heard` is read for
+/// a guest only.
+pub(crate) fn elsewhere(facts: &mut crate::state::Facts, words: Option<Value>, names: &[&str], now: f64, last_heard: impl FnOnce() -> Result<Option<f64>, String>) {
+    if !words.is_some_and(|w| names.iter().any(|seat| named_in(&w, seat).is_some())) {
+        return;
+    }
+    let heard = match last_heard() {
+        Ok(Some(at)) => format!("last heard from {} ago", fleetd_infra::time::age_m_hm(now - at)),
+        Ok(None) => "when it was last heard from is not known (no chat beat of it is recorded)".to_owned(),
+        Err(why) => format!("when it was last heard from is not known ({why})"),
+    };
+    facts.elsewhere = crate::Fact::Bool(true);
+    facts.details.insert("elsewhere".into(), format!("runs on another computer; {heard}"));
+}
+
+/// When each guest's door last said no, and its words.
+pub(super) type Refusals = std::sync::Mutex<BTreeMap<String, (Instant, String)>>;
+
+impl SeatsDuty {
+    fn guest_setting(&self, key: &str) -> Option<Value> {
+        use crate::host::Settings as _;
+        settings::DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }.get(key).ok()
+    }
+
+    fn guest_entry(&self, seat: &str) -> Option<(String, u32)> {
+        named_in(&self.guest_setting(SESSIONS_KEY)?, seat)
+    }
+
+    /// How many sessions a day a waiting row may start for `seat`; None when it is no guest (or its word names no number).
+    pub fn guest_sessions(&self, seat: &str) -> Option<u32> {
+        self.guest_entry(seat).map(|(_, day)| day)
+    }
+
+    /// Ask `seat`'s own machine to start one session, unless the seat is held or said no a moment ago.
+    pub fn guest_start(&self, seat: &str) -> TypeAs {
+        use crate::host::Holds as _;
+        let Some((canon, day)) = self.guest_entry(seat) else {
+            return TypeAs::Refused(format!("{seat} is no guest seat ({SESSIONS_KEY} does not name it)"));
+        };
+        let register = self.register();
+        match (DutyHolds { duty: self, register: &register, waking: None, asking: None }).hold_episode(&canon) {
+            Ok((None, _)) => {}
+            Ok((Some(why), _)) => return TypeAs::Held(why),
+            Err(e) => return TypeAs::Held(format!("its hold did not read: {e}")),
+        }
+        let argv: Vec<String> = self.guest_setting(WAKE_ARGV_KEY)
+            .and_then(|v| v.as_array().map(|words| words.iter().filter_map(Value::as_str).map(str::to_owned).collect())).unwrap_or_default();
+        let Some((program, args)) = argv.split_first() else {
+            return TypeAs::Refused(format!("{WAKE_ARGV_KEY} names no command that starts {canon}"));
+        };
+        // Held across the knock, so two rows posted together knock once.
+        let key = canon.to_ascii_lowercase();
+        let mut refusals = self.guest_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let retry_s = self.guest_setting(RETRY_KEY).and_then(|v| v.as_f64()).unwrap_or(900.0);
+        if let Some((at, why)) = refusals.get(&key) {
+            let left = retry_s - at.elapsed().as_secs_f64();
+            if left > 0.0 {
+                return TypeAs::Refused(format!("{why}; asked again in {} s", left.ceil() as i64));
+            }
+        }
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args).arg(&canon).arg(day.to_string());
+        let why = match fleetd_infra::child::bounded(&mut cmd, None, KNOCK_LIMIT) {
+            Ok(done) if done.ok() => {
+                refusals.remove(&key);
+                return TypeAs::Sent(format!("{STARTED} {canon} on its own machine ({})", last_line(&done.out_text())));
+            }
+            Ok(done) => match done.status.and_then(|s| s.code()) {
+                Some(NOT_NOW) => format!("{canon} starts no session now ({})", last_line(&done.err_text())),
+                Some(rc) => format!("{canon}'s machine did not start a session: exit {rc} ({})", last_line(&done.err_text())),
+                None => format!("{canon}'s machine gave no answer within {} s", KNOCK_LIMIT.as_secs()),
+            },
+            Err(e) => format!("the command that starts {canon} did not run ({e})"),
+        };
+        refusals.insert(key, (Instant::now(), why.clone()));
+        TypeAs::Refused(why)
+    }
+}
+
+fn last_line(text: &str) -> String {
+    text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("no words").chars().take(WORDS_MAX).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Estate { root: PathBuf, duty: SeatsDuty }
+    impl Drop for Estate {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); }
+    }
+    impl Estate {
+        /// A guest seat `far` (5 a day) whose command notes its words and exits as `<root>/rc` says.
+        fn new(tag: &str, retry_s: u64) -> Estate {
+            let root = std::env::temp_dir().join(format!("guest-door-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("seats")).unwrap();
+            let knock = root.join("knock");
+            std::fs::write(&knock, format!("#!/bin/sh\necho \"$*\" >> {0}/calls\necho up\necho busy there >&2\nexit $(cat {0}/rc)\n", root.display())).unwrap();
+            std::fs::set_permissions(&knock, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(root.join("settings.json"), json!({SESSIONS_KEY: ["far=5", "broken=x"], WAKE_ARGV_KEY: [knock, "--go"], RETRY_KEY: retry_s}).to_string()).unwrap();
+            let e = Estate { duty: SeatsDuty::new(&root, &root, None), root };
+            for seat in ["far", "near"] {
+                e.records(json!({"seat": seat, "harness": "vendor-cli", "family": "claude"}));
+            }
+            e
+        }
+        fn records(&self, record: Value) {
+            let Value::Object(mut map) = record else { unreachable!("a record is an object") };
+            let seat = map["seat"].as_str().unwrap().to_owned();
+            record::put_map(&self.duty.register(), &seat, &mut map).unwrap();
+        }
+        fn answers(&self, rc: i32) { std::fs::write(self.root.join("rc"), rc.to_string()).unwrap(); }
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.root.join("calls")).unwrap_or_default().lines().map(str::to_owned).collect()
+        }
+    }
+
+    #[test]
+    fn a_waiting_row_starts_one_session_with_the_seat_and_its_day_and_only_for_a_guest() {
+        let e = Estate::new("start", 900);
+        e.answers(0);
+        assert_eq!((e.duty.guest_sessions("FAR"), e.duty.guest_sessions("near"), e.duty.guest_sessions("broken")), (Some(5), None, None));
+        assert_eq!(e.duty.guest_start("far"), TypeAs::Sent("started a session of far on its own machine (up)".into()));
+        assert!(matches!(e.duty.guest_start("near"), TypeAs::Refused(ref w) if w.contains("no guest seat")));
+        assert_eq!(e.calls(), vec!["--go far 5"], "the row's words never travel; near starts nothing");
+    }
+
+    #[test]
+    fn a_machine_that_says_not_now_is_left_alone_until_the_retry() {
+        let e = Estate::new("later", 900);
+        e.answers(75);
+        assert!(matches!(e.duty.guest_start("far"), TypeAs::Refused(ref w) if w.contains("starts no session now (busy there)")));
+        e.answers(0);
+        assert!(matches!(e.duty.guest_start("far"), TypeAs::Refused(ref w) if w.contains("asked again in")));
+        assert_eq!(e.calls().len(), 1, "one knock inside the retry: {:?}", e.calls());
+
+        // Control: with no wait between knocks the same second row does start one.
+        let e = Estate::new("at-once", 0);
+        e.answers(75);
+        assert!(matches!(e.duty.guest_start("far"), TypeAs::Refused(_)));
+        e.answers(0);
+        assert!(matches!(e.duty.guest_start("far"), TypeAs::Sent(_)));
+        assert_eq!(e.calls().len(), 2);
+    }
+
+    #[test]
+    fn a_held_guest_is_not_started() {
+        let e = Estate::new("held", 900);
+        e.answers(0);
+        e.records(json!({"seat": "far", "harness": "vendor-cli", "desired_down": {"by": "lead"}}));
+        assert!(matches!(e.duty.guest_start("far"), TypeAs::Held(_)));
+        assert!(e.calls().is_empty(), "{:?}", e.calls());
+    }
+
+    #[test]
+    fn guest_start_canonicalizes_seat_for_cooldown_and_command_argv() {
+        let e = Estate::new("case", 900);
+        e.answers(75);
+        assert!(matches!(e.duty.guest_start("far"), TypeAs::Refused(ref w) if w.contains("starts no session now")));
+        e.answers(0);
+        // Case variant must share the same refusal cooldown and must not bypass seats.guest_retry_s.
+        assert!(matches!(e.duty.guest_start("FAR"), TypeAs::Refused(ref w) if w.contains("asked again in")));
+        assert_eq!(e.calls(), vec!["--go far 5"], "case variant must not bypass retry cooldown: {:?}", e.calls());
+
+        // Starting via an uppercase variant passes the configured canonical seat name to guest_wake_argv.
+        let e2 = Estate::new("case-argv", 900);
+        e2.answers(0);
+        assert_eq!(e2.duty.guest_start("FAR"), TypeAs::Sent("started a session of far on its own machine (up)".into()));
+        assert_eq!(e2.calls(), vec!["--go far 5"], "argv must carry canonical seat name: {:?}", e2.calls());
+    }
+}

@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-const SHIPPED_PIECES_JSON: &str = include_str!("shipped_pieces.json");
+fn shipped_pieces_json() -> &'static str {
+    fleetd_infra::tree_text!(include_str!("shipped_pieces.json"))
+}
 const DIR: &str = "pieces";
 const OFF: &str = "off.json";
 const REMOVED: &str = "removed";
@@ -98,7 +100,7 @@ enum PiecesErr {
 
 fn shipped_table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
-    TABLE.get_or_init(|| serde_json::from_str(SHIPPED_PIECES_JSON).expect("shipped_pieces.json"))
+    TABLE.get_or_init(|| serde_json::from_str(shipped_pieces_json()).expect("shipped_pieces.json"))
 }
 
 fn prefixes_of(row: &PieceRow) -> Vec<String> {
@@ -159,9 +161,10 @@ fn append_journal(bundle: &Path, step: usize, phase: &str) -> Result<(), PiecesE
     let mut row = Map::new();
     row.insert("step".into(), json!(step));
     row.insert(phase.into(), json!(true));
-    let line = serde_json::to_string(&Value::Object(row)).map_err(val_err)?;
+    let mut line = serde_json::to_string(&Value::Object(row)).map_err(val_err)?;
+    line.push('\n');
     let mut file = open_no_follow(&bundle.join(JOURNAL), OpenOptions::new().create(true).append(true), true).map_err(os_err)?;
-    writeln!(file, "{line}").map_err(os_err)?;
+    file.write_all(line.as_bytes()).map_err(os_err)?;
     file.sync_all().map_err(os_err)
 }
 

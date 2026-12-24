@@ -143,6 +143,13 @@ pub fn charge(p: &Profile, mem_need: u64) -> u64 {
     if mem_need > 0 { mem_need } else { p.job_memory_max_bytes }
 }
 
+/// A job's known memory need, as a light node reads it: 0, unknown, when only job.kinds memory_gb set it. That
+/// default keeps room on a build node for work nothing measured; here job_memory_gb_max already stands for the unknown,
+/// and the job runs under it.
+pub fn known_need(mem_need: u64, family: Option<&str>) -> u64 {
+    if family == Some(crate::compiler_use::MEMORY_UNSEEN) { 0 } else { mem_need }
+}
+
 /// Why a light node refuses this ask, or None. `rust_toolchain`: the node's probe found a Rust toolchain.
 pub fn refusal(p: &Profile, node: &NodeRecord, ask: &Ask<'_>, rust_toolchain: bool, now: u64, max_age_ms: u64) -> Option<String> {
     let host = &node.host;

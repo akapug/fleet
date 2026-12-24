@@ -8,6 +8,7 @@ use crate::backing::{
 use crate::seat_walk::{ChildCensus, RosterSources};
 use fleetd_chat::store::{seat_key, ChatStore};
 use fleetd_infra::time::UtcTimestamp;
+use fleetd_infra::transcript;
 use fleetd_seats::census::{Census, Row as ProcRow};
 use fleetd_seats::host::Settings as SeatSettings;
 use fleetd_seats::recipe::{Lookup, Settings as RecipeSettings};
@@ -18,7 +19,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 const STALE_TURN_S: f64 = 3600.0;
 const RECENT_UNANSWERED_S: u64 = 3600;
@@ -37,7 +38,7 @@ const MEMO_SLOTS_DIR_CACHE_MAX: usize = 32;
 const MEMO_SLOT_FILE_CACHE_MAX: usize = 512;
 const STOP_SLOTS_MAX_FILES: usize = 512;
 
-fn now_s() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
+use fleetd_infra::time::now_epoch as now_s;
 fn age_since(now: f64, at: f64) -> u64 { if now.is_finite() && at.is_finite() { (now - at).max(0.0) as u64 } else { 0 } }
 fn non_empty<'a>(obj: &'a Map<String, Value>, k: &str) -> Option<&'a str> { obj.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) }
 fn non_empty_any<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> { keys.iter().find_map(|&k| non_empty(obj, k)) }
@@ -83,24 +84,6 @@ fn to_base36(mut n: u64) -> String {
     let mut out = Vec::new();
     while n > 0 { out.push(DIGITS[(n % 36) as usize] as char); n /= 36; }
     out.into_iter().rev().collect()
-}
-
-/// The session's transcript under a Claude config home when the cwd's project folder is not where Claude wrote it: a seat resumed after its checkout moved keeps its transcript under the folder of the cwd the session STARTED in, while the process cwd is the new one.
-fn transcript_in_projects(home: &str, sid: &str) -> Option<PathBuf> {
-    if sid.is_empty() || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
-        return None;
-    }
-    let fname = format!("{sid}.jsonl");
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    for d in fs::read_dir(Path::new(home).join("projects")).ok()?.flatten() {
-        let cand = d.path().join(&fname);
-        let Some(meta) = fs::symlink_metadata(&cand).ok().filter(|m| m.file_type().is_file()) else { continue };
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
-            best = Some((mtime, cand));
-        }
-    }
-    best.map(|(_, p)| p)
 }
 
 fn build_proc_node(pid: i32, by_pid: &HashMap<i32, &ProcRow>, children_of: &HashMap<i32, Vec<i32>>, depth: usize) -> Value {
@@ -426,12 +409,12 @@ pub(crate) fn enrich_team(
                         let sid = root.session.as_deref().unwrap_or("").to_owned();
                         let expected = claude_project(home, cwd).join(format!("{sid}.jsonl"));
                         // A resume after the checkout moved (or a process whose cwd no longer matches the project folder its
-                        // session was written under) still has its transcript under the SAME config home: look there by
-                        // session id before calling the transcript missing.
-                        let path = if expected.is_file() {
+                        // session was written under) still has its transcript under the SAME config home, and an idle
+                        // session's may be packed: look there by session id before calling the transcript missing.
+                        let path = if expected.is_file() || !transcript::session_id(&sid) {
                             expected
                         } else {
-                            transcript_in_projects(home, &sid).unwrap_or(expected)
+                            transcript::newest_transcript(home, &sid).unwrap_or(expected)
                         };
                         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                         by_canonical.entry(canon).or_default().push(seat.clone());
@@ -1222,7 +1205,7 @@ pub(crate) fn enrich_roster(
         });
         let can_work = walled.unwrap_or_else(|| match fleetd_seats::wake::read::rest_record_in(&rest_dir, &seat) {
             fleetd_seats::wake::Reader::Read(rec) if !fleetd_seats::wake::rest::over(&rec, now) => {
-                json!({"verdict": "resting", "text": "rested"})
+                json!({"verdict": "resting", "text": fleetd_seats::wake::rest::answers_words(&rec).unwrap_or_else(|| "rested".into())})
             }
             fleetd_seats::wake::Reader::Read(_) | fleetd_seats::wake::Reader::Absent => {
                 json!({"verdict": "ok", "text": "can work now"})
@@ -1391,7 +1374,7 @@ mod rules_cache_tests {
 
     #[test]
     fn rules_cache_zero_reread_at_rest_exact_delta_on_append_and_heap_census() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("roster-rules-unit-{}-{nanos}", std::process::id()));
         let state_root = root.join("state");
         let global_dir = root.join("global");
@@ -1399,7 +1382,7 @@ mod rules_cache_tests {
         fs::create_dir_all(&state_root).unwrap();
         fs::create_dir_all(&wf_dir).unwrap();
 
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
         let p = wf_dir.join("unit-seat.jsonl");
         let mut initial = format!("{}\n", json!({"t": now - RULES_WINDOW_S + 100.0, "fired": ["expiring"]}));
         for i in 0..49 {
@@ -1465,8 +1448,7 @@ mod rules_cache_tests {
         assert_eq!(m5.cache_hits, 1);
 
         // Heap census registration
-        let reading = rules_cache_census();
-        assert_eq!(reading.owner, "console.roster.rules_cache");
+        let reading = crate::census_row::of("console.roster.rules_cache", || vec![rules_cache_census()]);
         assert_eq!(reading.bound, Some(RULES_CACHE_MAX_FILES));
         assert_eq!(reading.bound_bytes, Some(RULES_CACHE_MAX_BYTES as u64));
         assert!(reading.entries >= 2);

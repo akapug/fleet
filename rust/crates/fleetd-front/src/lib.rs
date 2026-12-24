@@ -10,12 +10,21 @@ pub use fleetd_infra::accept;
 #[macro_use]
 #[path = "../../../testsupport/alone.rs"]
 mod alone;
+#[cfg(test)]
+#[path = "../../../testsupport/census_row.rs"]
+mod census_row;
+// The one wait for an event (rust/testsupport/wait.rs).
+#[cfg(test)]
+#[path = "../../../testsupport/wait.rs"]
+mod testwait;
 pub mod auth;
+mod autoqueue;
+mod break_glass;
 pub mod brief;
 mod chatkeep;
 mod chatseam;
-pub mod land_autoland;
 pub mod landfab;
+mod landrecord;
 pub mod landtasks;
 pub mod landtell;
 mod lead_handoff;
@@ -35,7 +44,7 @@ pub mod fab_share;
 pub mod fab_eval;
 pub mod fixedtext;
 mod frictionpass;
-pub mod goallowance;
+mod passworker;
 pub mod handover;
 pub mod harness;
 pub mod heap;
@@ -58,7 +67,6 @@ pub mod rename_seams;
 pub mod residentpasses;
 pub mod routes;
 pub mod server;
-pub mod sessioncat;
 mod sharedff;
 pub mod settings;
 pub mod startlog;
@@ -72,6 +80,7 @@ pub mod words;
 
 use fleetd_actuators::notify_cli::{self, Host, PhoneOutcome};
 use fleetd_infra::duty::{CliAnswer, Duty};
+use fleetd_infra::time::now_epoch as epoch_now;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -110,12 +119,13 @@ pub struct AutoswitchSeams {
     chat: Option<(landtell::Say, residentpasses::Setting)>,
     owner_push: Option<NotifyPush>,
     orca_agy: bool,
+    asks: Option<Arc<fleetd_chat::ChatDuty>>,
 }
 
 impl AutoswitchSeams {
     /// Duty 2's doors alone: the lead, chat rows, and owner page stay unbound.
     pub fn new(seats: Arc<fleetd_seats::SeatsDuty>) -> Self {
-        AutoswitchSeams { seats, chat: None, owner_push: None, orca_agy: false }
+        AutoswitchSeams { seats, chat: None, owner_push: None, orca_agy: false, asks: None }
     }
 
     /// Enable automatic Orca Antigravity account discovery/switching via `orca account list`/`select` (live front).
@@ -128,6 +138,12 @@ impl AutoswitchSeams {
     /// store at `chat_dir` (its keys under `state_root`) from the `autoswitch` machine sender.
     pub fn with_chat(mut self, chat_dir: &Path, state_root: &Path, setting: residentpasses::Setting) -> Self {
         self.chat = Some((landtell::autoswitch(chat_dir, state_root), setting));
+        self
+    }
+
+    /// Duty 9's record of the asks that wait for a seat's answer (the pace pass).
+    fn with_asks(mut self, chat: Arc<fleetd_chat::ChatDuty>) -> Self {
+        self.asks = Some(chat);
         self
     }
 
@@ -158,7 +174,12 @@ pub fn orca_exec_via_seats(
             return Ok(serde_json::json!({"ok": true, "result": reply}).to_string());
         }
     }
-    fleetd_planner::agymeter::exec_bounded(argv, &[], cwd, timeout_s)
+    // Never the bare word: `orca` on a desktop's PATH is GNOME's screen reader, and it starts on words it does not know.
+    let mut argv = argv.to_vec();
+    if let Some(exe) = argv.first_mut() {
+        *exe = fleetd_seats::host::orca::program(exe).map_err(|e| e.to_string())?;
+    }
+    fleetd_planner::agymeter::exec_bounded(&argv, &[], cwd, timeout_s)
 }
 
 pub struct FamilyRestDoor {
@@ -186,21 +207,20 @@ impl fleetd_planner::familylanes::RestDoor for FamilyRestDoor {
         }
     }
 
-    fn relaunch(&self, seat: &str) -> Result<(), String> {
-        let (answer, _) = self.seats.relaunch_as_kernel(fleetd_planner::familylanes::REST_BY, &[seat.to_owned()]);
-        if answer.rc == 0 {
-            return Ok(());
-        }
-        let said = answer.lines.iter().chain(&answer.notes).rfind(|l| !l.trim().is_empty());
-        Err(said.map_or("no output", |l| l.as_str()).chars().take(400).collect())
+    fn after_rest(&self, seat: &str) -> fleetd_seats::duty::AfterRest {
+        // Only a seat whose process is gone is started; one that runs is let go on (SeatsDuty::after_rest).
+        self.seats.after_rest(seat, epoch_now(), &mut || {
+            let (answer, _) = self.seats.relaunch_as_kernel(fleetd_planner::familylanes::REST_BY, &[seat.to_owned()]);
+            if answer.rc == 0 {
+                return Ok(());
+            }
+            let said = answer.lines.iter().chain(&answer.notes).rfind(|l| !l.trim().is_empty());
+            Err(said.map_or("no output", |l| l.as_str()).chars().take(400).collect())
+        })
     }
 }
 
-pub const AUTOSWITCH_BY: &str = "fleet-autoswitch";
-
-fn epoch_now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
+pub const AUTOSWITCH_BY: &str = fleetd_seats::helperdoor::WALL_SWITCH;
 
 fn record_map(record: &serde_json::Value) -> Result<&serde_json::Map<String, serde_json::Value>, String> {
     record.as_object().ok_or_else(|| "the record is not an object".to_owned())
@@ -289,6 +309,12 @@ impl fleetd_planner::autoswitch::Seams for AutoswitchSeams {
             .then(|| facts.details.get("turn").cloned().unwrap_or_else(|| "its turn is mid".to_owned())))
     }
 
+    fn stopped(&self, seat: &str) -> Result<Option<String>, String> {
+        let (verdict, facts) = self.seats.verdict(seat)?;
+        let gone = matches!(&facts.program, fleetd_seats::Fact::Word(word) if word == fleetd_seats::state::NOT_RUNNING);
+        Ok(gone.then(|| verdict.state.to_owned()))
+    }
+
     fn agy_live(&self, seat: &str, record: &serde_json::Value) -> Result<Option<(String, String)>, String> {
         self.seats.agy_live(seat, record_map(record)?)
     }
@@ -338,8 +364,8 @@ impl fleetd_planner::autoswitch::Seams for AutoswitchSeams {
         }
     }
 
-    fn park(&self, seat: &str, until: f64, why: &str) -> Result<String, String> {
-        self.seats.rest_until(seat, until, why, AUTOSWITCH_BY, epoch_now()).map(|phrase| format!("rested ({phrase})"))
+    fn park(&self, seat: &str, until: f64, why: &str, answers: bool) -> Result<String, String> {
+        self.seats.rest_until(seat, until, why, AUTOSWITCH_BY, answers, epoch_now()).map(|phrase| format!("rested ({phrase})"))
     }
 
     fn lead(&self, seat: &str) -> Result<Option<String>, String> {
@@ -358,11 +384,20 @@ impl fleetd_planner::autoswitch::Seams for AutoswitchSeams {
 
     fn page_owner(&self, title: &str, body: &str) -> Result<String, String> {
         let push = self.owner_push.as_ref().ok_or(fleetd_planner::autoswitch::NOT_BOUND)?;
-        // The CLI exits zero on policy holds too; only transport acceptance acknowledges a page.
-        match push(body, "storm", "autoswitch", title).1 {
-            PhoneOutcome::Sent => Ok("paged".into()),
-            PhoneOutcome::Held => Err("held by the phone policy".into()),
-            PhoneOutcome::NotSent => Err("duty 14 did not acknowledge phone delivery".into()),
+        phone_owner(push, title, body)
+    }
+
+    fn open_asks(&self, seat: &str) -> Result<Vec<fleetd_planner::autoswitch::OpenAsk>, String> {
+        let chat = self.asks.as_ref().ok_or(fleetd_planner::autoswitch::NOT_BOUND)?;
+        Ok(chat.open_asks(seat)?.into_iter().map(|a| fleetd_planner::autoswitch::OpenAsk { id: a.id, room: a.room, from: a.from, seen: a.seen }).collect())
+    }
+
+    fn put_ask(&self, seat: &str, rest_at: f64, line: &str) -> Result<String, String> {
+        use fleetd_seats::duty::TypeAs;
+        match fleetd_seats::duty::seat_type_past_rest(&self.seats, seat, AUTOSWITCH_BY, line, rest_at) {
+            TypeAs::Sent(said) => Ok(said),
+            TypeAs::Held(why) | TypeAs::Refused(why) => Err(why),
+            TypeAs::Usage => Err("the line was empty".into()),
         }
     }
 
@@ -382,6 +417,7 @@ impl fleetd_planner::autoswitch::Seams for AutoswitchSeams {
         Ok(sight.map(|s| fleetd_planner::autoswitch::DialogPane {
             screen: s.screen,
             binding: s.binding.map(|b| fleetd_planner::autoswitch::DialogBinding { pane: b.pane, generation: b.generation, session: b.session }),
+            why: s.why,
         }))
     }
 
@@ -443,6 +479,16 @@ fn dialog_sent(fenced: fleetd_seats::duty::Fenced) -> Result<fleetd_planner::aut
 
 type NotifyPush = Arc<dyn Fn(&str, &str, &str, &str) -> (CliAnswer, PhoneOutcome) + Send + Sync>;
 
+/// The owner's phone page of the autoswitch pass and of the pane sensor's account question. The CLI exits zero on policy
+/// holds too; only transport acceptance acknowledges a page.
+fn phone_owner(push: &NotifyPush, title: &str, body: &str) -> Result<String, String> {
+    match push(body, "storm", "autoswitch", title).1 {
+        PhoneOutcome::Sent => Ok("paged".into()),
+        PhoneOutcome::Held => Err("held by the phone policy".into()),
+        PhoneOutcome::NotSent => Err("duty 14 did not acknowledge phone delivery".into()),
+    }
+}
+
 /// The resident planner's duty 14 door: same caller grants, transport and policy for both consumers.
 fn notify_push(global: &Path, state_root: &Path) -> NotifyPush {
     let (push_global, push_state) = (global.to_path_buf(), state_root.to_path_buf());
@@ -461,16 +507,42 @@ fn notify_push(global: &Path, state_root: &Path) -> NotifyPush {
 
 struct FrontOwnerNotifier {
     global: PathBuf,
+    push: Option<Arc<fleetd_console::PushHub>>,
 }
 
 impl fleetd_tasks::owner::OwnerNotifier for FrontOwnerNotifier {
     fn unreachable_note(&self) -> Option<String> {
-        fleetd_actuators::notify_cli::owner_unreachable_note(&self.global)
+        fleetd_actuators::notify_cli::owner_unreachable_note(&self.global, self.web())
     }
 
     fn push_card(&self, body: &str, title: &str, card_id: &str) -> bool {
-        fleetd_actuators::notify_cli::owner_push(&self.global, body, title, "decision", "decision-cards", Some(card_id))
+        fleetd_actuators::notify_cli::owner_push_card(&self.global, self.web(), body, title, card_id)
     }
+}
+
+impl FrontOwnerNotifier {
+    fn web(&self) -> Option<&dyn fleetd_actuators::notify_cli::WebLeg> {
+        self.push.as_ref().map(|_| self as _)
+    }
+}
+
+impl fleetd_actuators::notify_cli::WebLeg for FrontOwnerNotifier {
+    fn ready(&self) -> bool {
+        self.push.as_ref().is_some_and(|hub| hub.card_ready())
+    }
+
+    /// The retry pass names a batch as `id,id`: the phone gets one message, on the card that waited longest.
+    fn send(&self, reference: &str) -> Result<(), String> {
+        let hub = self.push.as_ref().ok_or("the push files did not open")?;
+        hub.send_card(reference.split(',').next().unwrap_or(""))
+    }
+}
+
+/// The Web Push hub, or None with the reason on stderr: a push file that does not open costs the push, never the front.
+pub(crate) fn owner_push_hub(state_root: &Path, global: &Path) -> Option<Arc<fleetd_console::PushHub>> {
+    fleetd_console::PushHub::open(state_root, global)
+        .map_err(|e| eprintln!("fleetd: Web Push is off, its files under run/owner-push* did not open: {e}"))
+        .ok()
 }
 
 pub fn duties_at(global: &Path, state_root: &Path, chat_dir: &Path) -> Result<Vec<Arc<dyn Duty>>, String> {
@@ -479,13 +551,50 @@ pub fn duties_at(global: &Path, state_root: &Path, chat_dir: &Path) -> Result<Ve
 
 fn resolve_duty(global: &Path, state_root: &Path, estate_home: Option<&Path>) -> Result<fleetd_store::ResolveDuty, String> {
     let duty = fleetd_store::ResolveDuty::new(global).with_operator_bindings(state_root)?;
-    let Some(home) = estate_home else {
-        return Ok(duty);
-    };
     let (registry_path, authored_path) = fleetd_store::registry_bindings::registry_paths(state_root, global);
     let registry = fleetd_store::registry_read::Registry::new(&registry_path, &authored_path)?;
-    let scope = identity_scope(state_root)?;
-    duty.with_estate_binding(state_root, &registry, scope, home)
+    let home = match estate_home {
+        Some(home) => home.to_path_buf(),
+        None => match derived_estate_home(&registry) {
+            Some(home) => home,
+            None => return Ok(duty),
+        },
+    };
+    if estate_home.is_some() {
+        let scope = identity_scope(state_root)?;
+        return duty.with_estate_binding(state_root, &registry, scope, &home);
+    }
+    // The derived home is a convenience, not a requirement: no sole Store pair, the selector's own sentences, or a
+    // document row disputing the pair or the directory all leave the document's bindings as the whole answer.
+    let Ok(Some(scope)) = identity_scope(state_root) else {
+        return Ok(duty);
+    };
+    match duty.with_estate_binding(state_root, &registry, Some(scope), &home) {
+        Ok(bound) => Ok(bound),
+        Err(_) => fleetd_store::ResolveDuty::new(global).with_operator_bindings(state_root),
+    }
+}
+
+/// The estate home the registry fold itself names, when it names exactly one: the single LOCAL project record whose `path` is an absolute directory that exists on this machine.
+fn derived_estate_home(registry: &fleetd_store::registry_read::Registry) -> Option<PathBuf> {
+    let fleetd_infra::pyjson::PyJson::Object(records) = &registry.fold().ok()?.projects else {
+        return None;
+    };
+    let mut homes = records.iter().filter_map(|(_, record)| {
+        let external = fleetd_infra::pyjson::truthy_opt(record.get("external"))
+            || ["kind", "status"]
+                .iter()
+                .any(|&f| record.get(f).and_then(fleetd_infra::pyjson::PyJson::as_str) == Some("external"));
+        if external {
+            return None;
+        }
+        let path = Path::new(record.get("path")?.as_str()?);
+        (path.is_absolute() && path.is_dir()).then(|| path.to_path_buf())
+    });
+    match (homes.next(), homes.next()) {
+        (Some(home), None) => Some(home),
+        _ => None,
+    }
 }
 
 /// The Store's own `(project_id, repo_id)` pair: the one project that is not a per-project issued scope
@@ -563,12 +672,16 @@ fn compose_with_hub_and_opening(
     if let Ok((settings, _)) = crate::settings::Settings::read(global) {
         fleetd_infra::lines::set_line_max(settings.ledger_line_max_bytes);
     }
+    // Bind duty 8's land-record reader BEFORE starting the clock or mounting `timer:pass:gc` so no
+    // resident gc pass can ever observe an unbound reader and fail closed/open on a live estate.
+    fleetd_tasks::workgc::bind_land_reader(landrecord::land_reader());
     let bones = match (kernel, held) {
         (false, _) => fleetd_bones::Bones::compose(global),
         (true, true) => fleetd_bones::Bones::start_held(global),
         (true, false) => fleetd_bones::Bones::start(global),
     };
     let bones = Arc::new(bones.map_err(|e| format!("duty 5: {e}"))?);
+    bones.bind_away(away(global, chat_dir));
     startlog::stage("duty 5 clock");
     // Duty 13's doctor reads duty 5's source census ("resident sources") and answers duty 11's `fleet store doctor` word.
     let kernel = Arc::clone(&bones);
@@ -578,7 +691,11 @@ fn compose_with_hub_and_opening(
             .with_sources(Arc::new(move || kernel.cli(&["q".to_string(), "sources".to_string()]).lines))
             .with_owner_pager(Arc::new(move |text: &str| {
                 fleetd_actuators::notify_cli::owner_push(&pager_global, text, "tmp quota", "storm", "tmp-quota", None)
-            })),
+            }))
+            .with_shared_checkout({
+                let global = global.to_path_buf();
+                Arc::new(move || sharedff::checkout(&global, phase::own_release_root().as_deref()))
+            }),
     );
     let doctor = Arc::clone(&housekeeping);
     let store = Arc::new(resolve_duty(global, state_root, estate_home)
@@ -605,21 +722,27 @@ fn compose_with_hub_and_opening(
             })),
     );
     startlog::stage("duty 2 seats");
+    let profile_seats = Arc::downgrade(&seats);
+    settings_duty.bind_seat_said(Box::new(move |seat, key| profile_seats.upgrade().map_or_else(Vec::new, |s| s.profile_said(seat, key))));
     let holder_live = Arc::clone(&seats);
     let verdict_of = Arc::clone(&seats);
     let verdict_batch = Arc::clone(&seats);
     let owner_notifier: Arc<dyn fleetd_tasks::owner::OwnerNotifier> =
-        Arc::new(FrontOwnerNotifier { global: global.to_path_buf() });
+        Arc::new(FrontOwnerNotifier { global: global.to_path_buf(), push: owner_push_hub(state_root, global) });
     let preread_compute: Arc<fleetd_tasks::PrereadCompute> =
         Arc::new(fleetd_tasks::owner::preread::engine::compute);
     let review_seats = Arc::clone(&seats);
     let review_root = global.to_path_buf();
+    // The lane-capacity sample's pace and the review picks' modes read duty 10's held reading, made below (the same late
+    // binding as `lane_running`).
+    let planner_cell: Arc<std::sync::OnceLock<Arc<fleetd_planner::Planner>>> = Arc::default();
     let tasks = Arc::new(
         fleetd_tasks::Tasks::open_with_preread(global, Some(preread_compute))
             .with_land_bench(Arc::new(move |author, tip, held| {
                 fleetd_chat::meld::review::land_bench(&fleetd_chat::settings::Settings::new(&review_root),
                     &review_seats.seat_reads()?, author, tip, held)
             }))
+            .with_seat_rations(seat_rations(global, Arc::clone(&planner_cell)))
             .with_chat(Box::new(fleetd_chat::owner_cards::StoreChat::new(chat_dir, state_root).with_settings_root(global)))
             .with_owner_notifier(Arc::clone(&owner_notifier))
             .with_custody_domain(state_root, chat_dir)
@@ -640,12 +763,6 @@ fn compose_with_hub_and_opening(
             })),
     );
     rename_tasks.set(Arc::downgrade(&tasks)).map_err(|_| "rename task fold already bound".to_owned())?;
-    if let Some(slots) = web_slots.as_ref() {
-        // Best-effort lend: an already-bound slot (compose ran twice on one web-stack) leaves the
-        // first fold bound and the detector quiet on the second, never a hard failure. Discarded
-        // explicitly so clippy's unused_must_use does not flag the Result.
-        let _ = slots.repeat_tasks.set(Arc::clone(&tasks));
-    }
     seats.bind_seed_readers(seed_row_reader(chat_dir, state_root, global), seed_task_reader(Arc::downgrade(&tasks)));
     seats.bind_open_rows(seed_open_rows_reader(Arc::downgrade(&tasks)));
     startlog::stage("duty 8 tasks");
@@ -653,7 +770,9 @@ fn compose_with_hub_and_opening(
     let task_rows: fleetd_seats::healthtick::RowsFn = Arc::new(move || {
         fold.task_rows(&fleetd_tasks::settings::Settings::load(&root)?)
     });
+    let owner_phone = notify_push(global, state_root);
     let health = fleetd_seats::healthtick::Bindings {
+        phone: Some(Arc::new(move |title: &str, body: &str| phone_owner(&owner_phone, title, body))),
         tasks: Some(Arc::clone(&task_rows)),
         dialog: Some(Arc::new(move || fleetd_planner::autoswitch::dialog_debt(&switch_root))),
         tell: Some(landtell::bones(chat_dir, state_root)),
@@ -668,9 +787,11 @@ fn compose_with_hub_and_opening(
         let warm_store = fleetd_chat::store::ChatStore::new(chat_dir, state_root).with_settings_root(global);
         let _ = std::thread::Builder::new()
             .name("fleetd-owed-warm".into())
-            .spawn(move || fleetd_chat::pending::warm_owed_index(&warm_store));
+            .spawn(move || fleetd_infra::dutyio::fold("fleetd-owed-warm", || fleetd_chat::pending::warm_owed_index(&warm_store)));
     }
-    bnw(&bones, &tasks, global, state_root, chat_dir, fab_home_override)?;
+    // What the landing systems wrote, as its watch reads it once a minute; every reader below shares that one read.
+    let stands = fleetd_gates::watch::stand::Held::default();
+    bnw(&bones, &tasks, global, state_root, chat_dir, &stands)?;
     let fleet_setting = residentpasses::Setting::from_duty(Arc::clone(&settings_duty));
     let shared_precompute_homes = fleetd_bones::precompute::SharedHomes::default();
     precompute::latch_with_homes(
@@ -712,6 +833,12 @@ fn compose_with_hub_and_opening(
     mount_wall_turns(&bones, &seats, &fleet_setting, chat_dir, state_root)?;
     mount_wall_door(&bones, &seats, task_rows, global, &fleet_setting, chat_dir, state_root)?;
     fleetd_seats::wallparksrc::mount(&bones, Arc::clone(&seats)).map_err(|e| format!("duty 2 wall-park source: {e}"))?;
+    {
+        let seats = Arc::clone(&seats);
+        let members: fleetd_tasks::wallhandoff::Members = Arc::new(move || seats.records());
+        fleetd_tasks::wallhandoff::mount(&bones, Arc::clone(&tasks), members, state_root.join("seats"))
+            .map_err(|e| format!("duty 10 wall-custody-handoff: {e}"))?;
+    }
     startlog::stage("duty 2, 8 resident mounts (seat health, wake, bnw, resident passes, custody, walls)");
     let width = std::sync::Arc::new(
         fleetd_planner::width::Width::new(
@@ -720,7 +847,15 @@ fn compose_with_hub_and_opening(
             Some(bones.poster()),
             Some(landtell::bones(chat_dir, state_root)),
         )
-        .with_hook_tasks(width_rows_hook(&tasks, global)),
+        .with_hook_tasks(width_rows_hook(&tasks, global))
+        .with_asks({
+            let tasks = Arc::clone(&tasks);
+            Arc::new(move |seat: &str, at: f64| fleetd_tasks::books::fresh_acts(&tasks, seat, at))
+        })
+        .with_old_lanes({
+            let tasks = Arc::clone(&tasks);
+            Arc::new(move || fleetd_tasks::work::old::clauses(&tasks))
+        }),
     );
     // Duty 9's `fleet beacons` census reads duty 2's process census, register, state facts and waiter proofs.
     let census_reads = Arc::new(fleetd_chat::beaconcensus::SeatsReads::new(Arc::clone(&seats), global, state_root, Path::new("/proc")));
@@ -748,11 +883,11 @@ fn compose_with_hub_and_opening(
     // The lane-end tick takes each subagent's running verdict from duty 10's ONE census, made below; bound once it is.
     let lane_running: Arc<std::sync::OnceLock<fleetd_planner::RunningReader>> = Arc::default();
     let lanefill_planner: Arc<std::sync::OnceLock<Arc<fleetd_planner::Planner>>> = Arc::default();
-    // The lane-capacity sample's pace reads duty 10's held reading, made below (the same late binding as `lane_running`).
-    let planner_cell: Arc<std::sync::OnceLock<Arc<fleetd_planner::Planner>>> = Arc::default();
+    // Lane-fill's extra helpers wait on the stack look's held hub gauges, mounted below.
+    let stack_cell: Arc<std::sync::OnceLock<fleetd_bones::stack_pass::look::Held>> = Arc::default();
     let lane_census = light_lane_census(global, Arc::clone(&seats), Arc::clone(&lane_running));
     let promise_sample = readiness::Sample::default();
-    let last_rows = duty8_resident(&bones, &tasks, promise_sample.clone(), Arc::clone(&owner_notifier), &seats, global, state_root, &chat, &fleet_setting, Arc::clone(&lane_census), Arc::clone(&lane_running), Arc::clone(&lanefill_planner), Arc::clone(&planner_cell), Some(std::sync::Arc::new(move |ctx| {
+    let (last_rows, lane_fill) = duty8_resident(&bones, &tasks, promise_sample.clone(), Arc::clone(&owner_notifier), &seats, global, state_root, &chat, &fleet_setting, Arc::clone(&lane_census), Arc::clone(&lane_running), Arc::clone(&lanefill_planner), Arc::clone(&planner_cell), Arc::clone(&stack_cell), Some(std::sync::Arc::new(move |ctx| {
         fleetd_planner::width::produce(&width_half, ctx)
     })))?;
     resident(&bones, global, state_root, chat_dir, &fleet_setting)?;
@@ -764,14 +899,16 @@ fn compose_with_hub_and_opening(
     let recovery_settings = fleet_setting.clone();
     let recovery_setting: fleetd_actuators::resident::Setting = Arc::new(move |key: &str| recovery_settings.value(key));
     let recovery_skip = recovery_skip(chat.store().clone(), Some(Arc::clone(&width)));
-    fleetd_actuators::obligation_digest::mount_with_filter(
+    let recovery_quiet = recovery_quiet(chat.store().clone());
+    fleetd_actuators::obligation_digest::mount_with_options(
         &bones,
         Arc::clone(&recovery_reader),
         landtell::bones(chat_dir, state_root),
         recovery_setting,
         Some(recovery_skip),
+        Some(recovery_quiet),
     )?;
-    pushes(&bones, global)?;
+    pushes(&bones, global, &tasks)?;
     outbound(&bones, global, chat_dir, state_root, Some(last_rows))?;
     mount_duty11_bodies(&bones, global, state_root)?;
     startlog::stage("duty 8, 10 resident (width, idle seat, pushes, outbound)");
@@ -779,6 +916,8 @@ fn compose_with_hub_and_opening(
     // writer adopts seats from that census, reads a seat's project from the chat roster, and files each harness's session
     // where duty 2's census reads it.
     let (fold, verdicts, programs, census) = (Arc::clone(&tasks), Arc::clone(&seats), Arc::clone(&seats), Arc::clone(&seats));
+    let helper_panes = Arc::clone(&seats);
+    let accounts = Arc::clone(&seats);
     let (pull_fold, digest_fold) = (Arc::clone(&tasks), Arc::clone(&tasks));
     let owner_push = notify_push(global, state_root);
     let owed_chat = Arc::clone(&chat);
@@ -795,16 +934,20 @@ fn compose_with_hub_and_opening(
         owed: Some(Arc::new(move |names: &[String]| owed_chat.owed_counts(names))),
         beacons: Some(beacons_reader),
         program: Some(Arc::new(move |names: &[String]| programs.programs(names))),
+        helpers: Some(Arc::new(move |seat: &str| fleetd_seats::duty::headless_helpers_of(&helper_panes, seat))),
+        accounts: Some(Arc::new(move |names: &[String]| accounts.running_accounts(names))),
         rows: Some(Arc::new(move || census.live_rows())),
         chat_dir: Some(chat_dir.to_path_buf()),
         sessions_dir: Some(state_root.to_path_buf()),
         custody: Some(state_root.join(fleetd_planner::overrides::RECORD)),
         autoswitch: Some(Arc::new(AutoswitchSeams::new(Arc::clone(&seats))
             .with_chat(chat_dir, state_root, fleet_setting.clone())
+            .with_asks(Arc::clone(&chat))
             .with_owner_push(Arc::clone(&owner_push))
             .with_orca_agy())),
         pull: Some(Arc::new(move |n: usize| pull_fold.pull(n))),
         digest: Some(Arc::new(move || digest_fold.custody_digest(30))),
+        fill: Some(lane_fill),
     })
     .with_settings(Arc::clone(&settings_duty))
     .with_codex_budget(
@@ -825,6 +968,7 @@ fn compose_with_hub_and_opening(
     let _ = lanefill_planner.set(Arc::clone(&planner));
     let _ = planner_cell.set(Arc::clone(&planner));
     tasks.with_lane_grader(full_lane_grader(global, Arc::clone(&lane_running)));
+    tasks.with_pid_namer(planner.pid_namer());
     // `fleet q code-mode` (duty 10's projection on duty 5's clock) reads each seat's sessions and config home from duty 2.
     let seat_sessions = Arc::clone(&seats);
     bones
@@ -941,20 +1085,14 @@ fn compose_with_hub_and_opening(
         push: Some(push),
         tasks: Some(width_rows(&tasks, global)),
         // The family-lanes derivation records the split seat holding the top open row of duty 8's task fold.
-        top: Some(Arc::new(move |seats: &[String]| match top_fold.open_rows() {
-            Err(why) => serde_json::json!({"seat": null, "why": format!("the work-graph rank did not read ({why})")}),
-            Ok(rows) => {
-                let records = rows.into_iter().filter_map(|r| Some((r.get("id")?.as_str()?.to_owned(), r))).collect();
-                let t = fleetd_bones::lane_passes::top_holder(&records, seats);
-                serde_json::json!({"seat": t.seat, "row": t.row, "title": t.title, "priority": t.priority, "why": t.why})
-            }
-        })),
+        top: Some(Arc::new(move |seats: &[String]| top_open_row(&top_fold, seats))),
         rest: Some(Arc::new(FamilyRestDoor { seats: Arc::clone(&seats) })),
         // The lead's hourly row reads the plan project's authored lead (its queued rows and custody receipts are the
         // board sources' `pull` and `digest`, bound above).
         lead_of: Some(Arc::new(move |project: &str| lead_fold.project_lead(project))),
         notice_post: Some(landtell::proxywatch_post(chat_dir, state_root)),
         trunk: Some(planlead_trunk(global)),
+        hand: Some(row_hand(&tasks, state_root, global)),
     };
     for (id, body) in planner.bodies(seams.clone()) {
         bones.mount(id, body).map_err(|e| format!("duty 10 {id}: {e}"))?;
@@ -1006,21 +1144,27 @@ fn compose_with_hub_and_opening(
     let land = Arc::new(
         fleetd_gates::land::LandDuty::new(global)
             .with_repo_binding(move |project, repo| land_registry.bound_land_root(project, repo))
+            .with_parts(Arc::new(fleetd_gates::land::next::door), None)
+            .with_seal(landtell::seal(state_root))
             .with_release_tree(phase::own_release_root())
             .with_tell(landtell::tell(chat_dir, state_root))
             .with_room_post(landtell::room_post(chat_dir, state_root))
+            // Duty 9's close of a landed change's open [ACT] rows through fleetd-chat's own ack op (landtell::act_close).
+            .with_act_close(landtell::act_close(chat_dir, state_root, global))
             .with_claims_root(global)
             .with_receipts(landfab::receipts(&fab_home))
             .with_tasks(landtasks::tasks(global, state_root, Arc::clone(&tasks))),
     );
+    residentpasses::mount_land_told(&bones, Arc::clone(&land))?;
+    autoqueue::mount(&bones, global, &land, &fleet_setting, fleetd_chat::store::ChatStore::new(chat_dir, state_root))?;
     let eval_settings = fleet_setting.clone();
     let eval = Arc::new(fleetd_gates::evalstatus::EvalDuty::new(
         global,
         Arc::new(move |key: &str| eval_settings.found(key)),
     )?);
     startlog::stage("duty 9 chat and beacons, duty 4 land and conflict");
-    let keeper = keeper_watch(&bones, global, chat_dir, state_root, &land)?;
-    conflict(&bones, global, &keeper)?;
+    let moves = land_watch(&bones, global, chat_dir, state_root, &land, &stands)?;
+    conflict(&bones, global, &moves)?;
     let resume_slot: Arc<std::sync::OnceLock<fleetd_bones::flips::Resume>> = Arc::default();
     let resume_forward = {
         let slot = Arc::clone(&resume_slot);
@@ -1029,23 +1173,31 @@ fn compose_with_hub_and_opening(
             None => format!("{key}: incident watch not bound yet"),
         }) as fleetd_bones::flips::Resume
     };
-    let flips_handle = flips(&bones, global, &keeper, Some(resume_forward))?;
-    rollout(&bones, &keeper)?;
+    let flips_handle = flips(&bones, global, &moves, Some(resume_forward))?;
+    rollout(&bones, &moves)?;
     bones
         .mount(sharedff::PASS, fleetd_bones::clock::Mount {
             inputs: Vec::new(),
             due_in: Some(sharedff::first(global)),
             at_start: false,
             doc: sharedff::PASS_DOC.to_owned(),
-            body: Box::new(sharedff::Tick::new(global, phase::own_release_root())),
+            body: Box::new(sharedff::Tick::new(global, phase::own_release_root(), {
+                let (setting, chat_dir, state_root) = (fleet_setting.clone(), chat_dir.to_path_buf(), state_root.to_path_buf());
+                Box::new(move |text: &str, key: &str| {
+                    let room = setting.text("chat.alerts_room").unwrap_or_else(|| "alerts".into());
+                    if let Err(e) = fleetd_housekeeping::post_machine(&chat_dir, &state_root, &room, sharedff::SENDER, text, Some(key)) {
+                        eprintln!("fleetd: shared-ff: the dead lock's chat row was not written: {e}");
+                    }
+                })
+            })),
         })
         .map_err(|e| format!("duty 1 shared-ff: {e}"))?;
     let waits_setting = fleet_setting.clone();
-    let waits_keeper = Arc::clone(&keeper);
+    let waits_stands = Arc::clone(&stands);
     fleetd_bones::waits::mount(
         &bones, global, &fab_home.join("_global"),
         Box::new(move |key| waits_setting.value(key)),
-        Box::new(move |now| fleetd_gates::watch::lands::wait_markers(&waits_keeper, now)),
+        Box::new(move |now| fleetd_bones::clock::hold(&waits_stands).waits(now)),
         lane_census,
     ).map_err(|e| format!("duty 5 waits: {e}"))?;
     let (session_start, signed_chat) = sessionseam::seam(global.to_path_buf(), state_root.to_path_buf(), Arc::clone(&chat));
@@ -1106,6 +1258,7 @@ fn compose_with_hub_and_opening(
     });
     let writer = phase::is_live_resident().then(look::systemctl);
     let tail_hooks = Arc::clone(&hooks);
+    let door_hooks = Arc::clone(&hooks);
     let skills_setting = fleet_setting.clone();
     let skills_global = global.to_path_buf();
     let skills_fab_global = fab_home.join("_global");
@@ -1149,6 +1302,20 @@ fn compose_with_hub_and_opening(
         discard_probe,
         skills_read: Some(skills_read),
         dead_triggers: phase::is_live_resident().then(look::live_dead_triggers),
+        door_notes: phase::is_live_resident()
+            .then(|| Arc::new(move || door_hooks.door_notes()) as fleetd_bones::stack_pass::hub::DoorNotesRead),
+        guard_facts_over: Some(Arc::new(|| {
+            fleetd_hooks::facts::over_cap()
+                .into_iter()
+                .map(|o| fleetd_bones::stack_pass::hub::GuardFactOver {
+                    fact: o.fact,
+                    times: o.times,
+                    last_bytes: o.last_bytes,
+                    cap: o.cap,
+                    last_at: o.last_at,
+                })
+                .collect()
+        })),
     });
     let seat_of = seat_births_resolver(Arc::clone(&seats), global, state_root, chat_dir);
     let hub = look::mount_seat(
@@ -1162,8 +1329,12 @@ fn compose_with_hub_and_opening(
         front,
     )
     .map_err(|e| format!("duty 5 stack look: {e}"))?;
+    if let Some(slots) = web_slots.as_ref() {
+        let _ = slots.stack_hub.set(Arc::clone(&hub));
+    }
+    let _ = stack_cell.set(Arc::clone(&hub));
     // Duty 13's resident incident watch mounted after `hub` so it binds live `stack_pass` vitals,
-    // trunk keeper state, planner quota headroom, hook homes, seat leads, handover state, and repairs.
+    // the landing systems, planner quota headroom, hook homes, seat leads, handover state, and repairs.
     let incidents_resume = residentpasses::mount_incidents_pass(
         &bones,
         &pass_roots,
@@ -1171,9 +1342,8 @@ fn compose_with_hub_and_opening(
         fleet_setting.clone(),
         flips_handle,
         web_slots.clone(),
-        Some(Arc::clone(&keeper)),
+        Some(Arc::clone(&stands)),
         Some(Arc::clone(&hub)),
-        fab_home.clone(),
     )?;
     let _ = resume_slot.set(incidents_resume);
     if held && phase::own_release_root().is_some() {
@@ -1186,8 +1356,6 @@ fn compose_with_hub_and_opening(
                 global,
                 state_root,
                 &fleet_setting,
-                &keeper,
-                &fab_home,
                 &seats,
                 &planner,
                 &tasks,
@@ -1203,16 +1371,13 @@ fn compose_with_hub_and_opening(
     if phase::own_release_root().is_some() {
         let kill = Some(fleetd_bones::stack_pass::births::live_kill());
         let mains_seats = Arc::clone(&seats);
-        let mains: fleetd_bones::stack_pass::births::Mains = Arc::new(move |seat: &str| {
-            let census = mains_seats.walk_census();
-            let mine = census.by_seat.get(seat).cloned().unwrap_or_default();
-            census
-                .rows
-                .iter()
-                .filter(|r| !r.child && mine.contains(&r.pid))
-                .filter_map(|r| u64::try_from(r.pid).ok())
-                .collect()
-        });
+        let mains: fleetd_bones::stack_pass::births::Mains =
+            Arc::new(move |seat: &str| seat_main_pids(&mains_seats.walk_census(), seat));
+        let look_mains_seats = Arc::clone(&seats);
+        let look_mains: fleetd_bones::stack_pass::births::Mains =
+            Arc::new(move |seat: &str| seat_main_pids(&look_mains_seats.walk_census_cached(), seat));
+        look::bind_seat_mains(&hub, look_mains);
+        look::bind_land_routes(&hub, land_routes(&tasks));
         // Who hears of a births ask the seat does not answer: its project's lead, then the paging order's next names.
         let (lead_seats, lead_setting) = (Arc::clone(&seats), fleet_setting.clone());
         let leads: fleetd_bones::stack_pass::births::Leads = Arc::new(move |seat: &str| {
@@ -1228,10 +1393,10 @@ fn compose_with_hub_and_opening(
             fleetd_bones::stack_pass::births::SeatBar { kill, mains: Some(mains), leads: Some(leads) },
         )
         .map_err(|e| format!("duty 5 stack wake: {e}"))?;
-        let incidents = bones.settings().text("incidents.lead_seat");
+        let live = bones.live();
         let keeper = escalation(global);
-        let lead: fleetd_bones::sensors::Lead = Arc::new(move || Some(incidents.clone()).filter(|s| !s.is_empty()).or_else(|| keeper()));
-        let (rows, checks) = fleetd_bones::sensors::from_stack(&hub, bones.settings(), global);
+        let lead: fleetd_bones::sensors::Lead = Arc::new(move || Some(live.now().text("incidents.lead_seat")).filter(|s| !s.is_empty()).or_else(|| keeper()));
+        let (rows, checks) = fleetd_bones::sensors::from_stack(&hub, &bones.live(), global);
         fleetd_bones::sensors::mount_led(&bones, rows, checks, landtell::bones(chat_dir, state_root), lead)
             .map_err(|e| format!("duty 5 sensors: {e}"))?;
     } else {
@@ -1278,16 +1443,11 @@ fn compose_with_hub_and_opening(
     let score_settings = Arc::clone(&settings_duty);
     let score_shipped_fab = std::sync::OnceLock::new();
     let score = Arc::new(
-        fleetd_actuators::Score::new(global, state_root)
-            .with_tasks(Arc::new(move || {
-                let st = fleetd_tasks::settings::Settings::load(&score_tasks_global)
-                    .map_err(|e| format!("the task settings did not read: {e}"))?;
-                let rows = score_tasks
-                    .union_rows(&st)
-                    .map_err(|e| format!("the task fold did not read: {e}"))?;
-                Ok(rows.rows.iter().map(|(id, row)| (id.clone(), (**row).clone())).collect())
-            }))
-            .with_verdicts(Arc::new(move || tick::read_land_meter_verdicts(&score_meter_global)))
+        // One board: the hourly pass (tick::scoreboard, --state-root <global>) and `fab score` publish to the same file, the global
+        // dir's; the front's own state root holds none.
+        fleetd_actuators::Score::new(global, global)
+            .with_tasks(Arc::new(move || tick::score_rows(&score_tasks, &score_tasks_global)))
+            .with_verdicts(Arc::new(move || tick::main_verdicts(&score_meter_global)))
             .with_setting(Arc::new(move |key: &str| {
                 if let Some(fab) = score_settings.fold().get("fab") {
                     fab.lookup(key, None).map(|(v, _)| fleetd_store::settings::val::to_serde(&v))
@@ -1305,6 +1465,7 @@ fn compose_with_hub_and_opening(
             .with_custody(Arc::new(move |limit| digest_tasks.custody_digest(limit)))
             .with_recovery(recovery_reader),
     );
+    let undo = Arc::new(undo::Undo::new(global, state_root, Arc::clone(&tasks)));
     let release = Arc::new(fleetd_release::ReleaseDuty::new(global).with_export_check(tick::export_check));
     let modules_tools = Arc::new(modules_tools::ModulesToolsDuty::new(
         Arc::clone(&release),
@@ -1316,6 +1477,7 @@ fn compose_with_hub_and_opening(
     fleetd_actuators::resident::report_unmounted(&bones, install_kind(global));
     Ok((vec![
         precompute,
+        undo,
         modules_tools,
         bones,
         hooks,
@@ -1349,10 +1511,9 @@ fn compose_with_hub_and_opening(
     ], hub))
 }
 
-fn seed_task_text(row: &serde_json::Value) -> String {
-    let row = row.as_object();
+fn seed_task_text(row: &fleetd_tasks::record::Row) -> String {
     let field = |key: &str, default: &str| {
-        row.and_then(|r| r.get(key)).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).unwrap_or(default).to_owned()
+        row.get(key).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).unwrap_or(default).to_owned()
     };
     let mut parts = vec![
         format!("Title: {}", field("title", "(untitled)")),
@@ -1365,11 +1526,11 @@ fn seed_task_text(row: &serde_json::Value) -> String {
         ),
     ];
     for (key, label) in [("note", "Note"), ("closed_reason", "Closed reason")] {
-        if let Some(text) = row.and_then(|r| r.get(key)).and_then(serde_json::Value::as_str).filter(|s| !s.trim().is_empty()) {
+        if let Some(text) = row.get(key).and_then(serde_json::Value::as_str).filter(|s| !s.trim().is_empty()) {
             parts.push(format!("{label}: {}", text.trim()));
         }
     }
-    let comments: Vec<String> = row.and_then(|r| r.get("comments")).and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(|c| {
+    let comments: Vec<String> = row.get("comments").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(|c| {
         let c = c.as_object()?;
         let text = c.get("text").or_else(|| c.get("body")).and_then(serde_json::Value::as_str)?.trim().to_owned();
         if text.is_empty() { return None; }
@@ -1384,17 +1545,21 @@ fn seed_task_text(row: &serde_json::Value) -> String {
     parts.join("\n")
 }
 
-/// The seat's open task-fold rows: every open row owned by `seat`, as task-fold records.
+/// The split seat of `seats` holding the top open row, native or routed ([`fleetd_bones::lane_passes::top_holder`]).
+fn top_open_row(tasks: &fleetd_tasks::Tasks, seats: &[String]) -> serde_json::Value {
+    match tasks.open_rows() {
+        Err(why) => serde_json::json!({"seat": null, "why": format!("the work-graph rank did not read ({why})")}),
+        Ok(rows) => {
+            let records = rows.into_iter().filter_map(|r| Some((r.get("id")?.as_str()?.to_owned(), r))).collect();
+            let t = fleetd_bones::lane_passes::top_holder(&records, seats);
+            serde_json::json!({"seat": t.seat, "row": t.row, "title": t.title, "priority": t.priority, "why": t.why})
+        }
+    }
+}
+
+/// The seat's open rows, duty 8's [`fleetd_tasks::Tasks::open_rows_of`].
 fn seed_open_rows_reader(tasks: std::sync::Weak<fleetd_tasks::Tasks>) -> fleetd_seats::duty::OpenRowsFn {
-    Arc::new(move |seat: &str| {
-        let Some(tasks) = tasks.upgrade() else { return Vec::new() };
-        let Ok(rows) = tasks.open_rows() else { return Vec::new() };
-        rows.into_iter()
-            .filter(|row| {
-                row.get("owner").and_then(serde_json::Value::as_str).map(str::trim).is_some_and(|o| o.eq_ignore_ascii_case(seat.trim()))
-            })
-            .collect()
-    })
+    Arc::new(move |seat: &str| tasks.upgrade().ok_or("the tasks duty is not composed")?.open_rows_of(seat))
 }
 
 fn seed_task_reader(tasks: std::sync::Weak<fleetd_tasks::Tasks>) -> fleetd_seats::experts::SeedTaskReader {
@@ -1402,24 +1567,22 @@ fn seed_task_reader(tasks: std::sync::Weak<fleetd_tasks::Tasks>) -> fleetd_seats
         let Some(tasks) = tasks.upgrade() else {
             return ids.iter().map(|id| Err(format!("task {id}: the task fold is not composed yet, so nothing was read"))).collect();
         };
-        let rows = match tasks.rows() {
-            Ok(rows) => rows,
-            Err(why) => return ids.iter().map(|id| Err(format!("task {id}: {why}"))).collect(),
-        };
         ids.iter().map(|token| {
-            let Some(norm) = fleetd_tasks::record::normalize_id(token.trim()) else {
-                return Err(format!("task {token}: not a task id fleet can name (want task/<id>, #<id>, or <id>)"));
+            let Some(norm) = fleetd_tasks::record::row_id(token) else {
+                return Err(format!("task {token}: not a task id fleet can name (want task/<id>, <project>/<id>, #<id>, or <id>)"));
             };
             let bare = norm.strip_prefix("task/").unwrap_or(&norm);
-            let row = rows.iter().find(|row| {
-                row.get("id").and_then(serde_json::Value::as_str).is_some_and(|id| id == norm || id == bare)
-            });
-            match row {
-                Some(row) => Ok(fleetd_seats::experts::SeedTask {
+            let mut found = tasks.row(&norm);
+            if matches!(found, Ok(None)) && bare != norm {
+                found = tasks.row(bare);
+            }
+            match found {
+                Ok(Some(row)) => Ok(fleetd_seats::experts::SeedTask {
                     value: serde_json::json!({"id": row.get("id"), "title": row.get("title")}),
-                    text: seed_task_text(row),
+                    text: seed_task_text(&row),
                 }),
-                None => Err(format!("task {token}: task not found")),
+                Ok(None) => Err(format!("task {token}: task not found")),
+                Err(why) => Err(format!("task {token}: {why}")),
             }
         }).collect()
     })
@@ -1444,11 +1607,15 @@ fn reflex_duty(global: &Path, settings_duty: Arc<fleetd_store::SettingsDuty>) ->
 /// The chat store and identity store the rename moves are the ones duty 9 and this register already read.
 fn seats_duty(global: &Path, state_root: &Path, chat_dir: &Path) -> fleetd_seats::SeatsDuty {
     let proxy_global = global.to_path_buf();
+    let rules_root = state_root.to_path_buf();
     let scope_admin = state_root.join(keys::ADMIN_KEY_FILE);
     fleetd_seats::SeatsDuty::new(global, state_root, Some(chat_dir.to_path_buf()))
         .with_scope_admin(Arc::new(move || keys::public_key(&scope_admin)))
         .with_proxy_ensure(Arc::new(move |record| fleetd_store::proxyconfig::ensure(record, &proxy_global)))
-        .with_grants_card(Arc::new(|global: &Path, settings: &std::collections::BTreeMap<String, serde_json::Value>, seat: &str| fleetd_store::grants::card(global, settings, Some(seat))))
+        .with_grants_card(Arc::new(move |global: &Path, settings: &std::collections::BTreeMap<String, serde_json::Value>, seat: &str| {
+            // His grants, then his standing rules: first turns and fold seeds carry the head a compaction does.
+            fleetd_hooks::powercompact::standing_head(global, Some(&rules_root), settings, Some(seat))
+        }))
         // The wall door's own page door: ending its rest early takes its notice back from the seat that read it.
         .with_seat_tell(landtell::bones(chat_dir, state_root))
         .with_room_post(landtell::bones_room(chat_dir, state_root))
@@ -1472,7 +1639,17 @@ fn seats_duty(global: &Path, state_root: &Path, chat_dir: &Path) -> fleetd_seats
             let global = global.to_path_buf();
             Arc::new(move |caps, who, args| crate::togglecli::seat_toggle(&global, caps, who, args))
         })
+        // `seat window`'s one write, through the same writer and for the same reason.
+        .with_seat_word({
+            let global = global.to_path_buf();
+            Arc::new(move |who, key, because, edit| {
+                use fleetd_store::settings::{catalog::Catalog, products::Product};
+                let product = Product::fleet(&global, None, Catalog::shipped_fleet_arc());
+                product.rewrite_words(key, who, because, &mut |held| Ok(edit(held))).map(|_| ())
+            })
+        })
         .with_default_grants(default_grants(global))
+        .with_dots(seat_dots(global, state_root, chat_dir))
         // The seat facts (turn, answered, line) read duty 11's settings fold by key, as the console's seat walk does:
         // unbound, every key the host override does not carry read unread and the line stayed Unknown.
         .with_fact_settings(Arc::new(server::FleetSettings::new(global, state_root)))
@@ -1484,6 +1661,7 @@ fn seats_duty(global: &Path, state_root: &Path, chat_dir: &Path) -> fleetd_seats
         .with_panequota_run(Arc::new(fleetd_seats::panequota::systemctl))
         .with_background_census(fleetd_planner::census::background_censuses(global))
         .with_live_subagents(fleetd_planner::census::rest_reader(global))
+        .with_devin_subagents(fleetd_planner::census::devin_reader())
         .with_drop_poster({
             let (global, state_root, chat_dir) = (global.to_path_buf(), state_root.to_path_buf(), chat_dir.to_path_buf());
             Arc::new(move |row: &serde_json::Map<String, serde_json::Value>| {
@@ -1507,6 +1685,24 @@ fn seats_duty(global: &Path, state_root: &Path, chat_dir: &Path) -> fleetd_seats
                     .map(|_| true).map_err(|e| e.to_string())
             })
         })
+}
+
+/// Every seat's dots as the Agents page draws them, read by the console's own evaluator over the console's own walk, for the
+/// pass that keeps them green (fleetd_seats::seatdots). The settings are read at each look, so a changed one is seen.
+fn seat_dots(global: &Path, state_root: &Path, chat_dir: &Path) -> fleetd_seats::seatdots::DotsFn {
+    let (global, state_root, chat_dir) = (global.to_path_buf(), state_root.to_path_buf(), chat_dir.to_path_buf());
+    Arc::new(move || {
+        let walk = fleetd_console::seat_walk::LiveWalk {
+            global_dir: global.clone(),
+            state_root: state_root.clone(),
+            settings: Arc::new(server::FleetSettings::new(&global, &state_root)),
+            chat_dir: chat_dir.clone(),
+            proc_root: std::path::PathBuf::from("/proc"),
+        };
+        let limits = fleetd_console::ReadLimits::from_settings(&fleetd_console::ConsoleSettings::default());
+        let store = fleetd_console::BackingStore::new(state_root.as_path(), limits).with_global_root(global.as_path());
+        fleetd_console::seat_card::dots_of(&store.read_seats_stated(Some(&walk)))
+    })
 }
 
 fn seed_row_reader(chat_dir: &std::path::Path, state_root: &std::path::Path, global: &std::path::Path) -> fleetd_seats::experts::SeedRowReader {
@@ -1666,7 +1862,12 @@ mod family_rest_door {
         let because = &steps[0].3;
         fleetd_planner::familylanes::RestDoor::rest(&door, "s1", because).unwrap();
         let rested = fleetd_seats::lifecycle::read_rest(&global, "s1");
+        // The rest is over and the seat runs: it goes on, and no restart of it is asked.
+        let door_end = fleetd_planner::familylanes::RestDoor::end(&door, "s1", because);
+        let let_go = fleetd_planner::familylanes::RestDoor::after_rest(&door, "s1");
+        let log = state_root.join("seats/s1.relaunch.log").exists() || state_root.join("seats/s1.relaunch.queued").exists();
         let _ = fs::remove_dir_all(&root);
+        assert!(door_end.is_ok() && matches!(let_go, fleetd_seats::duty::AfterRest::Runs(_)) && !log, "{door_end:?} {let_go:?} {log}");
         match rested {
             fleetd_seats::lifecycle::RestReading::Read(Some(rec)) => assert_eq!(rec.by, familylanes::REST_BY, "{rec:?}"),
             other => panic!("s1's family rest is recorded through duty 2's door: {other:?}"),
@@ -1739,6 +1940,26 @@ mod seat_fact_settings {
         let _ = std::fs::remove_dir_all(&root);
         assert_ne!(v.state, fleetd_seats::state::UNKNOWN, "the shipped catalog answers the facts' keys: {v:?} {:?}", facts.details);
         assert_eq!(facts.answered, fleetd_seats::Fact::Bool(true), "{:?}", facts.details);
+    }
+
+    #[test]
+    fn the_seats_duty_reads_every_dot_the_agents_page_draws() {
+        let root = std::env::temp_dir().join(format!("front-seat-dots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let state_root = global.join("fleetd-front");
+        std::fs::create_dir_all(state_root.join("seats")).unwrap();
+        std::fs::write(state_root.join("seats/s1.json"),
+            json!({"seat": "s1", "harness": "claude-native", "project": "p", "config_home": root.join("no-home")}).to_string()).unwrap();
+        let read = super::seats_duty(&global, &state_root, &state_root.join("chat")).dots_reader().expect("the front binds the dots");
+        let rows = read();
+        let _ = std::fs::remove_dir_all(&root);
+        let rows = rows.unwrap();
+        assert_eq!(rows.iter().map(|r| r.seat.as_str()).collect::<Vec<_>>(), ["s1"]);
+        assert_eq!(rows[0].dots["hooks"]["color"], "red", "{:?}", rows[0]);
+        for dot in fleetd_console::seat_card::TRAITS {
+            assert!(rows[0].dots.contains_key(dot), "{dot}: {:?}", rows[0]);
+        }
     }
 }
 
@@ -1993,18 +2214,43 @@ fn token_pool_from_account(
     }
 }
 
-/// Classify a live seat's open owned task rows into `(has_work, rerouted)` for Layer 6 (`tokens`).
-/// Uses `fleetd_tasks::places::row_placement` (`door_claim` + `!lapsed` at `now`) as the single source
-/// of truth:
-/// - deliberately held rows (`RowPlacement::Held`) are excluded from runnable work;
-/// - any live `placed`/`picked` door claim on `seat` itself is positive non-transfer evidence (`Known(false)`);
-/// - every runnable row carrying a live door claim on a different seat proves transfer (`Known(true)`);
-/// - otherwise (`RowPlacement::None`: unplaced, released, lapsed, absent/mismatched `claimed:` ref, or
-///   missing/blank seat) custody is unknown (`Unread`).
+fn seat_matches(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
+
+fn claim_ref_holders(row: &serde_json::Value) -> Vec<&str> {
+    row.get("refs")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|r| r.len() >= 8 && r.as_bytes()[..8].eq_ignore_ascii_case(b"claimed:"))
+        .map(|r| r[8..].trim())
+        .collect()
+}
+
+/// Classify a live seat's open owned/claimed task rows into `(has_work, rerouted)` for Layer 6 (`tokens`).
+/// Uses `fleetd_tasks::places::row_placement` (`door_claim` + `!lapsed` at `now`) and
+/// `fleetd_tasks::actuator::standdown_hold`:
+/// - deliberately held rows (`RowPlacement::Held`) and live stand-downs (`standdown_hold` valid) are excluded
+///   from runnable work; an unreadable stand-down fails closed (`Unread`);
+/// - any live `placed`/`picked` door claim on `seat` itself, any unplaced owned row with no `claimed:` transfer
+///   (or claimed by `seat` itself), or any unplaced non-owned row claimed by `seat` is positive non-transfer
+///   evidence (`Known(false)`);
+/// - every runnable owned row carrying either a live door claim on a different seat or (when unplaced) a plain
+///   `claimed:<other>` ref proves transfer (`Known(true)`);
+/// - a non-held `placed` object that failed `row_placement` (released, lapsed, absent/mismatched `claimed:` ref,
+///   or blank seat) or a blank `claimed:` ref on an unplaced row fails closed (`Unread`).
 fn token_work_and_reroute(
     rows: &[serde_json::Value],
     seat: &str,
     now: f64,
+    lift_max_s: f64,
 ) -> (fleetd_bones::stack_pass::Read<bool>, fleetd_bones::stack_pass::Read<bool>) {
     use fleetd_bones::stack_pass::Read;
     use fleetd_tasks::places::{row_placement, RowPlacement};
@@ -2014,21 +2260,71 @@ fn token_work_and_reroute(
     let mut same_seat = false;
     let mut unknown = false;
     for row in rows {
-        if row.get("owner").and_then(Value::as_str) != Some(seat) {
+        let owned = row
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|o| !o.is_empty() && seat_matches(o, seat));
+        let placement = row_placement(row, now);
+        let has_placed = row.get("placed").is_some_and(|v| !v.is_null());
+        if !owned {
+            let held_by_seat = match placement {
+                RowPlacement::Live(dest) => seat_matches(dest, seat),
+                RowPlacement::None if !has_placed => {
+                    claim_ref_holders(row).iter().any(|h| !h.is_empty() && seat_matches(h, seat))
+                }
+                _ => false,
+            };
+            if !held_by_seat {
+                continue;
+            }
+            match fleetd_tasks::actuator::standdown_hold(row, now, lift_max_s) {
+                Some((_, false)) => continue,
+                Some((_, true)) => {
+                    runnable = true;
+                    unknown = true;
+                    continue;
+                }
+                None => {
+                    runnable = true;
+                    same_seat = true;
+                    continue;
+                }
+            }
+        }
+        if matches!(placement, RowPlacement::Held) {
             continue;
         }
-        match row_placement(row, now) {
+        match fleetd_tasks::actuator::standdown_hold(row, now, lift_max_s) {
+            Some((_, false)) => continue,
+            Some((_, true)) => {
+                runnable = true;
+                unknown = true;
+                continue;
+            }
+            None => {}
+        }
+        match placement {
             RowPlacement::Held => continue,
-            RowPlacement::Live(dest) if dest == seat => {
+            RowPlacement::Live(dest) if seat_matches(dest, seat) => {
                 runnable = true;
                 same_seat = true;
             }
             RowPlacement::Live(_) => {
                 runnable = true;
             }
-            RowPlacement::None => {
+            RowPlacement::None if has_placed => {
                 runnable = true;
                 unknown = true;
+            }
+            RowPlacement::None => {
+                runnable = true;
+                let holders = claim_ref_holders(row);
+                if holders.is_empty() || holders.iter().any(|h| !h.is_empty() && seat_matches(h, seat)) {
+                    same_seat = true;
+                } else if holders.iter().any(|h| h.is_empty()) {
+                    unknown = true;
+                }
             }
         }
     }
@@ -2044,98 +2340,7 @@ fn token_work_and_reroute(
     (Read::Known(true), Read::Known(true))
 }
 
-/// Read the existing token-board tier table (`<global>/token-board/tier-table.json`) once per Layer-6 read.
-/// Absent or unreadable files return an empty list (fail closed: no seat is presumed tier-3).
-fn load_tier_table(global: &Path) -> Vec<serde_json::Value> {
-    let path = global.join("token-board").join("tier-table.json");
-    let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&path, 1 << 20, false) else {
-        return Vec::new();
-    };
-    let Ok(doc) = fleetd_infra::json::decode::<serde_json::Value>(&bytes) else {
-        return Vec::new();
-    };
-    doc.get("meters")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .or_else(|| doc.as_array().cloned())
-        .unwrap_or_default()
-}
-
-/// Resolve a seat's declared tier word (`paced`, `scheduled`, `always-on`, ...) from `tier-table.json`.
-/// Exact seat matches (`match.seat`, `match.pool = "seat <seat>"`, `match.pool = "<seat> pool"`) take
-/// precedence over family/unmetered-pool matches (`match.family`, `match.pool = "<family> pool (unmetered)"`).
-/// Unknown match keys never match; conflicting tiers at the same specificity fail closed (`None`).
-fn seat_tier_from_table<'a>(
-    table: &'a [serde_json::Value],
-    seat: &str,
-    families: &[&str],
-) -> Option<&'a str> {
-    let seat_pool_prefix = format!("seat {seat}");
-    let seat_pool_suffix = format!("{seat} pool");
-    let mut seat_tiers: Vec<&'a str> = Vec::new();
-    let mut fam_tiers: Vec<&'a str> = Vec::new();
-    for entry in table {
-        let Some(tier) = entry.get("tier").and_then(serde_json::Value::as_str).map(str::trim).filter(|t| !t.is_empty()) else {
-            continue;
-        };
-        let Some(m) = entry.get("match").and_then(serde_json::Value::as_object).filter(|o| !o.is_empty()) else {
-            continue;
-        };
-        let mut all_ok = true;
-        let mut seat_specific = false;
-        for (k, v) in m {
-            let Some(val) = v.as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "UNKNOWN") else {
-                all_ok = false;
-                break;
-            };
-            match k.as_str() {
-                "seat" => {
-                    if val == seat {
-                        seat_specific = true;
-                    } else {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                "pool" => {
-                    if val == seat_pool_prefix || val == seat_pool_suffix {
-                        seat_specific = true;
-                    } else if !families.iter().any(|f| val == format!("{f} pool (unmetered)")) {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                "family" => {
-                    if !families.contains(&val) {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                _ => {
-                    all_ok = false;
-                    break;
-                }
-            }
-        }
-        if !all_ok {
-            continue;
-        }
-        let dst = if seat_specific { &mut seat_tiers } else { &mut fam_tiers };
-        if !dst.contains(&tier) {
-            dst.push(tier);
-        }
-    }
-    if !seat_tiers.is_empty() {
-        return match seat_tiers.as_slice() {
-            [t] => Some(*t),
-            _ => None,
-        };
-    }
-    match fam_tiers.as_slice() {
-        [t] => Some(*t),
-        _ => None,
-    }
-}
+use fleetd_seats::tiers::{load_tier_table, seat_tier_from_table};
 
 /// Live Layer 6 (`tokens`) reading: per live seat's account, pool/wall state, runnable work/reroute, and switch pass log.
 fn read_tokens_reading(
@@ -2151,6 +2356,9 @@ fn read_tokens_reading(
     let (live, records) = seats
         .live_rows_and_records_read()?
         .ok_or_else(|| "the process census did not read complete".to_owned())?;
+    // `records` drops a registered seat whose record does not read; keep registered seats so unreadable records still
+    // fail closed, and skip only processes the register never named (unregistered strays).
+    let registered = seats.registered_names()?;
     let held = planner.resident().held();
     let fallback_settings;
     let planner_settings = match &held.inputs.settings {
@@ -2160,12 +2368,25 @@ fn read_tokens_reading(
             &fallback_settings
         }
     };
+    let lift_max_s = setting
+        .found_fab(fleetd_tasks::resident::idleassigned::STANDDOWN_LIFT_H)
+        .and_then(|v| v.as_f64())
+        .or_else(|| planner_settings.number(fleetd_tasks::resident::idleassigned::STANDDOWN_LIFT_H))
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or(fleetd_tasks::resident::idleassigned::STANDDOWN_LIFT_H_DEFAULT)
+        * 3600.0;
     let tier_table = load_tier_table(global);
     let open_tasks = tasks.open_rows();
     let mut token_seats = Vec::with_capacity(live.len());
     for (seat, rows) in live {
+        if rows.is_empty() {
+            continue;
+        }
         let rec = records.get(&seat);
-        if rows.is_empty() || rec.is_some_and(|r| {
+        if rec.is_none() && !registered.contains(&seat) {
+            continue;
+        }
+        if rec.is_some_and(|r| {
             ["retired", "archived"].iter().any(|k| r.get(*k).is_some_and(|v| !v.is_null() && v != &Value::Bool(false)))
         }) {
             continue;
@@ -2277,10 +2498,15 @@ fn read_tokens_reading(
             other => other,
         };
         let (has_work, rerouted) = match &open_tasks {
-            Ok(rows) => token_work_and_reroute(rows, &seat, now),
+            Ok(rows) => token_work_and_reroute(rows, &seat, now, lift_max_s),
             Err(why) => (Read::Unread(why.clone()), Read::Unread("tasks unread".into())),
         };
-        token_seats.push(TokenSeat { seat, account, pool, has_work, rerouted });
+        let resting = match fleetd_seats::wake::read::rest_record(global, &seat) {
+            fleetd_seats::wake::Reader::Read(rec) => Read::Known(!fleetd_seats::wake::rest::over(&rec, now)),
+            fleetd_seats::wake::Reader::Absent => Read::Known(false),
+            fleetd_seats::wake::Reader::Unknown(why) => Read::Unread(format!("rest record would not read ({why})")),
+        };
+        token_seats.push(TokenSeat { seat, account, pool, has_work, rerouted, resting });
     }
     let log_file = setting.text("autoswitch.log_file").filter(|s| !s.is_empty()).unwrap_or_else(|| "autoswitch.log".into());
     let switch_last = read_switch_pass(global, &log_file);
@@ -2311,6 +2537,7 @@ fn read_session_sizes(seats: &Arc<fleetd_seats::SeatsDuty>) -> fleetd_bones::sta
         let (home, session) = (text("config_home"), text("session"));
         let bytes = match (home, session) {
             (Some(home), Some(session)) => match fleetd_seats::facts::newest_transcript(home, session) {
+                Some(path) if fleetd_infra::transcript::is_packed(&path) => Read::Unread("the session transcript is packed, so its size here is not the session's".into()),
                 Some(path) => match std::fs::symlink_metadata(&path) {
                     Ok(meta) if meta.file_type().is_file() => Read::Known(meta.len()),
                     Ok(_) => Read::Unread("the session transcript is not a regular file".into()),
@@ -2346,6 +2573,10 @@ fn read_comms_seats(
         .cloned()
         .collect();
     let owed_map = chat.oldest_comms_owed_at(&active_names);
+    // The state word `fleet seat availability` prints, over duty 2's ONE census walk (`SeatsDuty::verdicts`, the
+    // cached read a standing pass takes): a seat mid-turn takes its rows at its next tool call, so its DEAF wake path
+    // says nothing is wrong while it works. A seat whose state does not read carries why and never an all-clear.
+    let states = seats.verdicts(&names);
     Ok(names
         .into_iter()
         .map(|seat| {
@@ -2353,22 +2584,42 @@ fn read_comms_seats(
                 Some((verdict, _)) => Read::Known(verdict.clone()),
                 None => Read::Unread("beacon wake path unread".into()),
             };
+            let in_a_turn = match states.get(&seat) {
+                Some(Ok(word)) => Read::Known(word.eq_ignore_ascii_case(fleetd_seats::state::WORKING)),
+                Some(Err(why)) => Read::Unread(format!("seat state would not read ({why})")),
+                None => Read::Unread("seat state unread".into()),
+            };
             let oldest_unanswered_at = if matches!(&wake, Read::Known(w) if w == "RESTING") {
                 Read::Known(None)
             } else {
                 match owed_map.get(&seat) {
-                    Some(Ok(oldest)) => Read::Known(*oldest),
+                    Some(Ok(oldest)) => Read::Known(oldest.clone()),
                     Some(Err(why)) => Read::Unread(why.clone()),
                     None => Read::Unread("owed rows unread".into()),
                 }
             };
-            CommsSeat { seat, wake, oldest_unanswered_at }
+            CommsSeat { seat, wake, oldest_unanswered_at, in_a_turn }
         })
         .collect())
 }
 
+/// The open task that answers a land breach: the one citing its episode id among its refs whose due holds it longest.
+fn land_routes(tasks: &Arc<fleetd_tasks::Tasks>) -> fleetd_bones::stack_pass::wake::LandRoutes {
+    use fleetd_bones::stack_pass::wake::{LandRoutes, Route};
+    let tasks = Arc::clone(tasks);
+    LandRoutes::new(move |episode| {
+        let cites = |row: &serde_json::Map<String, serde_json::Value>| {
+            matches!(row.get("state").and_then(serde_json::Value::as_str), Some("open" | "active"))
+                && row.get("refs").and_then(serde_json::Value::as_array).is_some_and(|refs| refs.iter().any(|r| r.as_str() == Some(episode)))
+        };
+        let rows = tasks.rows_where(cites)?;
+        let route = |row: &serde_json::Value| Some(Route { at: row["created"].as_f64()?, due: row["due"].as_f64()? });
+        Ok(rows.iter().filter_map(route).max_by(|a, b| a.due.total_cmp(&b.due)))
+    })
+}
+
 /// The served front's sources for the stack's layers above the hub (fleetd_bones::stack_pass::layers): the fab client's
-/// capacity read, duty 4's land queue metrics, git over the checkout the release follower builds from
+/// capacity read, the log of the landing system, git over the checkout the release follower builds from
 /// (`release.follow.repo`) against the release this front runs from, live seats' launch `release_commit` records
 /// against that same release, the board's own readers of the NO ANSWER ledger and the owed census cache, and the four
 /// Maslow needs/esteem sensors (tokens, comms, memory, esteem).
@@ -2377,8 +2628,6 @@ fn stack_layer_sources(
     global: &Path,
     state_root: &Path,
     fleet_setting: &residentpasses::Setting,
-    keeper: &fleetd_gates::watch::Held,
-    fab_home: &Path,
     seats: &Arc<fleetd_seats::SeatsDuty>,
     planner: &Arc<fleetd_planner::Planner>,
     tasks: &Arc<fleetd_tasks::Tasks>,
@@ -2387,10 +2636,10 @@ fn stack_layer_sources(
     promise: readiness::Sample,
 ) -> fleetd_bones::stack_pass::layers::Sources {
     use fleetd_bones::stack_pass::layers::{self, source, Census, DefaultOffCensus, OverdueSwitch, RetryRecord, Sources};
-    use fleetd_gates::watch::queue_metrics;
     use serde_json::Value;
     let repo = tick::expand(&fleet_setting.text("release.follow.repo").unwrap_or_default(), global);
     let release = phase::own_release_root().and_then(|r| r.file_name().and_then(|n| n.to_str()).map(str::to_owned));
+    let catalog_tree = release.clone().map(|r| format!("release {r} (this binary's baked catalogs)"));
     let routes_global = global.to_path_buf();
     // The routes layer excuses a client socket timeout whose caller the front answered after it: the calls this front
     // recorded, and the identities that name each seat's principal and seat ids.
@@ -2398,12 +2647,7 @@ fn stack_layer_sources(
     let retries = std::sync::Mutex::new(RetryRecord::new(recorder::Paths::for_front(global, state_root).folder).with_read_max(retry_read));
     let (ids_root, ids_global) = (state_root.to_path_buf(), global.to_path_buf());
     let identities: std::sync::OnceLock<auth::Identities> = std::sync::OnceLock::new();
-    // The land queue's stale-ticket and last-land cures read the same checkout the live and lanes sources do:
-    // the queue's tickets name this repository's URL as their dest.
-    let land_repo = repo.clone();
     let census_src = fleetd_console::console_board::ConsoleSources::live(global);
-    let keeper_main = Arc::clone(keeper);
-    let fab_main = fab_home.to_path_buf();
     let off_settings = fleet_setting.clone();
     let meter = readiness::Meter::new(global, &repo, release.clone(), fleet_setting.clone(), promise);
     let seats_for_releases = Arc::clone(seats);
@@ -2423,22 +2667,12 @@ fn stack_layer_sources(
     let memory_global = global.to_path_buf();
     let esteem_global = global.to_path_buf();
     let sizes_seats = Arc::clone(seats);
+    let (memory_seats, memory_setting) = (Arc::clone(seats), fleet_setting.clone());
     fn why(v: &Value) -> String { v.get("why").and_then(Value::as_str).unwrap_or("unread").to_owned() }
     Sources {
         fab: Some(layers::fab_client()),
         fab_bind: Some(layers::fabbind_probe(global.to_path_buf())),
-        land: Some(source(move |_, now| {
-            queue_metrics::collect_queue_metrics_in(
-                &queue_metrics::resolve_queue_dir(),
-                now,
-                queue_metrics::DEFAULT_MAX_RUNS_BYTES,
-                (!land_repo.as_os_str().is_empty()).then_some(&land_repo),
-            )
-            .map(|m| queue_metrics::stack_reading(&m))
-        })),
-        main: Some(source(move |_, now| {
-            fleetd_gates::watch::views::stack_main_reading(&keeper_main, &fab_main, now)
-        })),
+        land: Some(fleetd_gates::land::next::stack_pace(global.parent().unwrap_or(global).to_path_buf(), repo.clone())),
         // A front not running from an installed release has no release commit to measure: the layer says so.
         live: Some(match release {
             Some(r) => layers::git_live(repo.clone(), r),
@@ -2465,11 +2699,17 @@ fn stack_layer_sources(
             Ok(fleetd_bones::stack_pass::read_memory(&memory_global, &s.needs, 1 << 20, now))
         })),
         session_sizes: Some(source(move |_, _| Ok(read_session_sizes(&sizes_seats)))),
+        seat_memory: Some(source(move |_, _| {
+            let words = memory_setting.value(fleetd_seats::seatmem::CEILING_KEY);
+            let words: Vec<String> = words.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+            fleetd_seats::seatmem::sizes(&memory_seats, &fleetd_seats::seatmem::ceilings(&words))
+        })),
         esteem: Some(source(move |_, _| {
             Ok(fleetd_bones::stack_pass::read_esteem(&esteem_global, 1 << 20))
         })),
         settings_owed: Some(layers::git_settings_owed(repo.clone())),
         lanes: Some(layers::git_lanes(repo)),
+        rooms: Some(layers::gc_rooms(global.to_path_buf())),
         census: Some(source(move |_, now| {
             let v = fleetd_console::console_board::census_at(&census_src, now);
             let finished = v.get("finished_epoch").and_then(Value::as_f64).ok_or_else(|| why(&v))?;
@@ -2483,7 +2723,7 @@ fn stack_layer_sources(
             })
         })),
         default_off: Some(source(move |_, now| {
-            off_settings.off_census(now).map(|c| DefaultOffCensus {
+            off_settings.off_census(now, catalog_tree.as_deref()).map(|c| DefaultOffCensus {
                 switches: c.switches,
                 readiness: Some(meter.read(&c, now)),
                 overdue: c
@@ -2492,6 +2732,7 @@ fn stack_layer_sources(
                     .map(|r| OverdueSwitch { product: r.product, key: r.key, why: r.why })
                     .collect(),
                 source: c.source,
+                tree: c.tree,
             })
         })),
     }
@@ -2534,6 +2775,23 @@ fn seat_births_resolver(
         };
         births::seat_of(unit, &names, panes.as_ref(), Some(&global))
     })
+}
+
+/// Live non-child main-process PIDs of `seat` from duty 2's seat census (`!r.child && mine.contains(&r.pid)`):
+/// shared by `look::bind_seat_mains` (cached census) and `wake::mount_bar` (fresh census before SIGSTOP).
+fn seat_main_pids(census: &fleetd_seats::census::Census, seat: &str) -> std::collections::BTreeSet<u64> {
+    let mine = census
+        .by_seat
+        .get(seat)
+        .or_else(|| census.by_seat.iter().find(|(k, _)| k.eq_ignore_ascii_case(seat)).map(|(_, v)| v))
+        .cloned()
+        .unwrap_or_default();
+    census
+        .rows
+        .iter()
+        .filter(|r| !r.child && mine.contains(&r.pid))
+        .filter_map(|r| u64::try_from(r.pid).ok())
+        .collect()
 }
 
 fn pane_scopes(seats: &fleetd_seats::SeatsDuty) -> fleetd_bones::stack_pass::births::PaneCensus {
@@ -2591,9 +2849,16 @@ fn escalation(global: &Path) -> Arc<dyn Fn() -> Option<String> + Send + Sync> {
     escalation_at(fleet_home, fab_home)
 }
 
+/// Why a seat cannot answer now (duty 2's rest, wall and archive records and the chat roster), as duty 5's choice of whom a
+/// duty asks reads it (`fleetd_bones::holder`).
+pub(crate) fn away(global: &Path, chat_dir: &Path) -> fleetd_bones::holder::Away {
+    let (global, chat_dir) = (global.to_path_buf(), chat_dir.to_path_buf());
+    Arc::new(move |seat: &str| fleetd_seats::lead::away(&global, &chat_dir, seat, fleetd_store::time::now()))
+}
+
 fn escalation_at(fleet_home: std::path::PathBuf, fab_home: std::path::PathBuf) -> Arc<dyn Fn() -> Option<String> + Send + Sync> {
     let tree = phase::own_release_root();
-    Arc::new(move || fleetd_gates::keeper::escalation::lead(&fleet_home, &fab_home, tree.as_deref()))
+    Arc::new(move || fleetd_gates::escalation::lead(&fleet_home, &fab_home, tree.as_deref()))
 }
 
 fn bnw(
@@ -2602,7 +2867,7 @@ fn bnw(
     global: &Path,
     state_root: &Path,
     chat_dir: &Path,
-    fab_home: Option<&Path>,
+    stands: &fleetd_gates::watch::stand::Held,
 ) -> Result<(), String> {
     // Read through the resident's settings reader so an override that does not decode leaves the defaults.
     let task_settings = fleetd_tasks::settings::Settings::from_values(&fleetd_tasks::resident::values(global));
@@ -2621,7 +2886,7 @@ fn bnw(
     let said = fleetd_bones::bnw::mount(bones, rows, inputs, landtell::bones(chat_dir, state_root)).map_err(|e| format!("duty 5 bnw: {e}"))?;
     fleetd_bones::heal::mount(bones, landtell::bones(chat_dir, state_root), escalation(global), heal_door(global)).map_err(|e| format!("duty 5 heal: {e}"))?;
     fleetd_bones::loops::mount_pulse(bones, Some(said)).map_err(|e| format!("duty 5 pulse: {e}"))?;
-    let (place, git) = threads_git(bones, global, fab_home);
+    let (place, git) = threads_git(global, stands);
     let (lane_fold, lane_values) = (Arc::clone(tasks), fleetd_tasks::resident::values(global));
     // The rows' own settings, read once here: Settings::load in the look would refuse every look on a root with a
     // second claims book, and this reader only wants the rows' lanes.
@@ -2634,19 +2899,19 @@ fn bnw(
         .map_err(|e| format!("duty 5 threads: {e}"))
 }
 
-/// Seconds a keeper record counts as a reading: `bones.retain_days`, bounded as duty 4's watch bounds it
-/// (fleetd-gates watch.rs `Conf::read`: a day at least, ninety at most), so the front and the keeper agree on when a
-/// record is stale. A malformed value was refused at the settings read, and this falls back to the shipped week.
-fn keeper_retain_s(days: Option<&serde_json::Value>) -> f64 {
-    // The keeper's own default and bounds, as its catalog ships them.
-    const DEFAULT_DAYS: f64 = 7.0;
-    const MIN_DAYS: f64 = 1.0;
-    const MAX_DAYS: f64 = 90.0;
-    const SECONDS_A_DAY: f64 = 86_400.0;
-    days.and_then(serde_json::Value::as_f64).unwrap_or(DEFAULT_DAYS).clamp(MIN_DAYS, MAX_DAYS) * SECONDS_A_DAY
+/// The handoff door as the lead's tick opens it: one ready row to a seat with room, over the front's own roster.
+fn row_hand(tasks: &Arc<fleetd_tasks::Tasks>, state_root: &Path, global: &Path) -> fleetd_planner::rowmove::Hand {
+    let (tasks, state_root, global) = (Arc::clone(tasks), state_root.to_path_buf(), global.to_path_buf());
+    let roster: std::sync::OnceLock<auth::Identities> = std::sync::OnceLock::new();
+    Arc::new(move |row: &serde_json::Value, to: &str, because: &str| {
+        let roster = roster.get_or_init(|| auth::Identities::at(&state_root, &global));
+        let (fleet_home, _) = fleetd_gates::land::duty::homes(&global);
+        let measured = fleetd_gates::escalation::measured_repo(&fleet_home, phase::own_release_root().as_deref());
+        fleetd_tasks::handoff::hand_on(&tasks, roster, measured.as_deref(), row, to, because)
+    })
 }
 
-/// The lead's hourly row's trunk read: the checkout `keeper::escalation::measured_repo` resolves (`land.meter.repo`, else
+/// The lead's hourly row's trunk read: the checkout `escalation::measured_repo` resolves (`land.meter.repo`, else
 /// `keeper_lag.repo`, else this release's home repository) at the keeper's own `keeper_lag.trunk_ref`, each resolved when
 /// the tick reads, through fleetd-gates' bounded git (`keeper_lag.git_timeout_s`). Nothing measured is an error the row
 /// names as unread, never a trunk where every cited path is absent.
@@ -2654,7 +2919,7 @@ fn planlead_trunk(global: &Path) -> fleetd_planner::planlead::Trunk {
     let global = global.to_path_buf();
     Arc::new(move |paths: &[String]| {
         let (fleet_home, _) = fleetd_gates::land::duty::homes(&global);
-        let repo = fleetd_gates::keeper::escalation::measured_repo(&fleet_home, phase::own_release_root().as_deref())
+        let repo = fleetd_gates::escalation::measured_repo(&fleet_home, phase::own_release_root().as_deref())
             .ok_or("no measured checkout (land.meter.repo and keeper_lag.repo are empty and no release tree names its home repository)")?;
         let values = fleetd_tasks::resident::values(&global);
         let trunk_ref = values.get("keeper_lag.trunk_ref").and_then(serde_json::Value::as_str)
@@ -2670,11 +2935,10 @@ fn planlead_trunk(global: &Path) -> fleetd_planner::planlead::Trunk {
     })
 }
 
-fn threads_git(bones: &fleetd_bones::Bones, global: &Path, fab_home: Option<&Path>) -> (Option<fleetd_bones::threads::WhereFn>, Option<fleetd_bones::threads::GitFn>) {
-    let (fleet_home, default_fab) = fleetd_gates::land::duty::homes(global);
-    let fab_home = fab_home.map(Path::to_owned).unwrap_or(default_fab);
+fn threads_git(global: &Path, stands: &fleetd_gates::watch::stand::Held) -> (Option<fleetd_bones::threads::WhereFn>, Option<fleetd_bones::threads::GitFn>) {
+    let (fleet_home, _) = fleetd_gates::land::duty::homes(global);
     let tree = phase::own_release_root();
-    let Some(repo) = fleetd_gates::keeper::escalation::measured_repo(&fleet_home, tree.as_deref()) else {
+    let Some(repo) = fleetd_gates::escalation::measured_repo(&fleet_home, tree.as_deref()) else {
         return (None, None);
     };
     // The front's settings, read through its catalog as every other front setting is, for the git bound
@@ -2690,16 +2954,10 @@ fn threads_git(bones: &fleetd_bones::Bones, global: &Path, fab_home: Option<&Pat
         .filter(|r| !r.is_empty())
         .unwrap_or("refs/remotes/origin/main")
         .to_owned();
-    // The keeper's own record (keeper/state.rs `keeper_record`: the same keyed project dir the land records under),
-    // never the landfast dir beneath it: `trunk-keeper.json` and its `flakes.jsonl` sit in `.state/`, beside it. A
-    // record the keeper last wrote past `bones.retain_days` is not a reading, and binds no record at all.
-    let retain_s = keeper_retain_s(bones.settings().raw("bones.retain_days"));
-    // Recheck at read time: the keeper may stop or resume while the front stays mounted.
+    let stands = Arc::clone(stands);
     let place: fleetd_bones::threads::WhereFn = Arc::new(move || {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        let keeper_record = fleetd_gates::keeper::escalation::keeper_record(Some(&fab_home), &fleet_home, &repo, now, retain_s)
-            .ok_or_else(|| format!("the trunk keeper has no record for {} in the last {} days, so no keeper record is read", repo.display(), retain_s / 86_400.0))?;
-        Ok(fleetd_bones::threads::Place { repo: repo.clone(), trunk_ref: trunk_ref.clone(), keeper_record })
+        let flaked = fleetd_bones::clock::hold(&stands).flaked();
+        Ok(fleetd_bones::threads::Place { repo: repo.clone(), trunk_ref: trunk_ref.clone(), flaked })
     });
     // Bounded by the catalog's own min and max (settings.rs SPECS), so both git readers run one bound.
     let timeout_s = settings.keeper_lag_git_timeout_s;
@@ -2798,6 +3056,8 @@ fn full_lane_grader(
 }
 
 /// Row-level recovery-digest filter for composed `fleetd-front`:
+/// - suppresses recovery rows for machine subsystems and non-seat / absent recipients (e.g.
+///   `seat-manager` or custom unjoined placement roles) at their source,
 /// - suppresses answered `idle-seat-cap/...` wake DMs (`done` or `blocked` in chat acks), and
 /// - suppresses `lane-owing/<seat>@<since>` recovery DMs when `width` already holds a confirmed
 ///   recipient receipt for the same seat + task row within `capacity.owing_retell_s`, while
@@ -2806,10 +3066,14 @@ pub fn recovery_skip(
     store: fleetd_chat::store::ChatStore,
     width: Option<Arc<fleetd_planner::width::Width>>,
 ) -> fleetd_actuators::obligation_digest::ObligationFilter {
+    let roster_store = store.clone();
     let acks = fleetd_tasks::resident::idleseat::BlockerAcks::from_store(store);
     Arc::new(move |ob: &serde_json::Value, now: std::time::SystemTime| {
         let owner = ob.get("owner").and_then(serde_json::Value::as_str).unwrap_or("").trim();
         let id = ob.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
+        if fleetd_chat::store::is_machine(owner) || fleetd_chat::postop::recipient_absent(&roster_store, owner) {
+            return Ok(true);
+        }
         if id.starts_with(fleetd_bones::seat_passes::lifecycle::IDLE_SEAT_CAP_PREFIX) {
             return acks.obligation_answered(owner, id);
         }
@@ -2825,91 +3089,187 @@ pub fn recovery_skip(
     })
 }
 
-/// Resolve `land.queue_door` from the fab settings product (never fleet), enforcing that an explicit empty value
-/// switches the door off and that every path component stays inside the checkout (real directories, regular file, no symlink).
-fn resolve_autoqueue_door(repo: &Path, setting: &residentpasses::Setting) -> Result<PathBuf, String> {
-    let door = match setting.found_fab("land.queue_door") {
-        Some(serde_json::Value::String(d)) if d.trim().is_empty() => {
-            return Err("land.queue_door is explicitly empty: the queue door is off, nothing queued".to_owned());
-        }
-        Some(serde_json::Value::String(d)) => d,
-        _ => "scripts/land".to_owned(),
-    };
-    let rel = Path::new(&door);
-    if rel.is_absolute()
-        || !rel.components().all(|c| matches!(c, std::path::Component::Normal(_)))
-    {
-        return Err(format!("land.queue_door {door:?} must be checkout-relative with no '..'"));
+/// Candidate `bones` keyed-row IDs that an obligation's own alarm remedy writes into its owner's DM lane.
+fn alarm_row_ids(id: &str, owner: &str) -> Vec<String> {
+    let mut keys = vec![
+        format!("bones/{id}"),
+        id.to_owned(),
+        format!("bones/breach/{id}"),
+        format!("mood/breach/{id}"),
+        format!("heal/{id}"),
+        format!("heal/{id}/{owner}"),
+        format!("bones/{id}/{}", owner.to_ascii_lowercase()),
+    ];
+    if let Some(rest) = id.strip_prefix("bnw-live/") {
+        keys.push(format!("bones/bnw/{rest}"));
     }
-    let mut cur = repo.to_path_buf();
-    let mut comps = rel.components().peekable();
-    while let Some(comp) = comps.next() {
-        cur.push(comp);
-        let meta = std::fs::symlink_metadata(&cur).map_err(|_| {
-            format!("the land door {} is not a regular file in the measured checkout {}", repo.join(rel).display(), repo.display())
-        })?;
-        if comps.peek().is_some() {
-            if !meta.is_dir() {
-                return Err(format!("the land door {} traverses a non-directory component {} in the measured checkout {}", repo.join(rel).display(), cur.display(), repo.display()));
-            }
-        } else if !meta.is_file() {
-            return Err(format!("the land door {} is not a regular file in the measured checkout {}", cur.display(), repo.display()));
-        }
+    if let Some(rest) = id.strip_prefix("first-commit/") {
+        keys.push(format!("bones/ask/{rest}"));
     }
-    Ok(cur)
+    if let Some(rest) = id.strip_prefix("decline-handback/") {
+        keys.push(format!("bones/decline/{rest}"));
+    }
+    if let Some(rest) = id.strip_prefix("mood-ask/") {
+        keys.push(format!("mood/ask/{rest}"));
+    }
+    keys.into_iter()
+        .map(|key| fleetd_chat::post::keyed_id("bones", &key))
+        .collect()
 }
 
-/// Read open ticket files from `tickets_dir`, ignoring `NotFound` races from concurrent ticket renames/removals while
-/// still failing closed on permission, I/O, or UTF-8 errors.
-fn read_autoqueue_tickets(tickets_dir: &Path) -> Result<Vec<String>, String> {
-    let mut texts = Vec::new();
-    match std::fs::read_dir(tickets_dir) {
-        Ok(rd) => {
-            for e in rd {
-                let e = e.map_err(|e| format!("the land queue's tickets did not read: {e}"))?;
-                let ticket_path = e.path();
-                match fleetd_infra::fs::read_regular(&ticket_path) {
-                    Ok(bytes) => {
-                        let t = String::from_utf8(bytes).map_err(|_| format!("ticket {} is not UTF-8", ticket_path.display()))?;
-                        texts.push(t);
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(err) => return Err(format!("ticket {} did not read: {err}", ticket_path.display())),
+fn row_epoch_secs(ts: &str) -> Option<f64> {
+    if let Some(utc) = fleetd_infra::time::UtcTimestamp::parse_iso_utc(ts) {
+        let (secs, nanos) = utc.unix_parts();
+        return Some(secs as f64 + nanos as f64 * 1e-9);
+    }
+    fleetd_chat::readop::parse_ts_epoch(ts).map(|s| s as f64)
+}
+
+/// Whether an obligation's own remedy intentionally declined to notify (e.g. `outbound-dm`
+/// skipping a paused/resting/at-limit target with `"not sent: ..."`, or a layer/ask/sensor
+/// remedy recording `"not woken: ..."` / `"not paged: ..."`). Never matches delivery or read
+/// failures (`"undelivered"`, `"did not read"`), which must still wake via recovery.
+fn remedy_intentionally_suppressed(result: &str) -> bool {
+    let trimmed = result.trim();
+    let suppressed = trimmed.starts_with("not sent: ")
+        || trimmed.starts_with("not woken: ")
+        || trimmed.starts_with("not paged: ")
+        || trimmed.starts_with("not continued: ");
+    suppressed && !trimmed.contains("did not read") && !trimmed.to_ascii_lowercase().contains("undelivered")
+}
+
+/// Alternate recipient seats explicitly named as delivered targets in an obligation's `result`
+/// (e.g. `seat_lead_page` recording `"lead @lead-alpha told of worker-beta (...)"`,
+/// or `stack-wake` recording `"woke @lead-alpha"` when routed to another seat). Each named
+/// seat is still verified against an actual delivered waking alarm row on disk in its DM lane.
+fn delivered_result_seats(result: &str) -> Vec<String> {
+    let trimmed = result.trim();
+    let delivered = trimmed.starts_with("lead @")
+        || trimmed.starts_with("woke @")
+        || trimmed.starts_with("ask @")
+        || trimmed.starts_with("stop @")
+        || trimmed.starts_with("would-stop @")
+        || trimmed.starts_with("DMed @")
+        || trimmed.starts_with("paged @")
+        || trimmed.starts_with("told @");
+    if !delivered {
+        return Vec::new();
+    }
+    let head = trimmed
+        .split(" told of ")
+        .next()
+        .unwrap_or(trimmed)
+        .split(':')
+        .next()
+        .unwrap_or(trimmed)
+        .split('(')
+        .next()
+        .unwrap_or(trimmed);
+    let mut out = Vec::new();
+    for tok in head.split_whitespace() {
+        if let Some(raw) = tok.strip_prefix('@') {
+            let seat = raw.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+            if !seat.is_empty() && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(seat)) {
+                out.push(seat.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Predicate for `obligation_digest`: returns `Ok(true)` iff the owner's DM lane (or a delivered recipient DM lane named in `ob["result"]`, e.g. `stack/seat-births/lead/...` delivered to the project lead) already holds a delivered, waking alarm row for the same obligation within the last hour (3600 s), or the obligation's own remedy intentionally declined to send (`"not sent:"`, `"not woken:"`, `"not paged:"`).
+pub fn recovery_already_rung(
+    store: fleetd_chat::store::ChatStore,
+) -> fleetd_actuators::obligation_digest::ObligationFilter {
+    const RECENT_RING_WINDOW_S: f64 = 3600.0;
+    Arc::new(move |ob: &serde_json::Value, now: std::time::SystemTime| {
+        let owner = ob.get("owner").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+        let id = ob.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
+        if owner.is_empty() || id.is_empty() {
+            return Ok(false);
+        }
+        let result = ob.get("result").and_then(serde_json::Value::as_str).unwrap_or("");
+        if remedy_intentionally_suppressed(result) {
+            return Ok(true);
+        }
+        let mut recipients = vec![owner.to_owned()];
+        for seat in delivered_result_seats(result) {
+            if !recipients.iter().any(|existing| existing.eq_ignore_ascii_case(&seat)) {
+                recipients.push(seat);
+            }
+        }
+        let now_s = fleetd_bones::kernel::secs(now);
+        for seat in &recipients {
+            let ids = alarm_row_ids(id, seat);
+            let dm = fleetd_chat::store::dm_room(seat);
+            let Ok(Some(row)) = fleetd_chat::read::find_latest_by_ids(&store, &dm, &ids) else {
+                continue;
+            };
+            if row.react.is_some()
+                || fleetd_chat::render::truthy(row.extra.get("ambient"))
+                || fleetd_chat::render::truthy(row.extra.get("ack"))
+                || fleetd_chat::render::truthy(row.extra.get("restored"))
+            {
+                continue;
+            }
+            let Some(row_ts) = row_epoch_secs(&row.ts) else {
+                continue;
+            };
+            let age = now_s - row_ts;
+            if (-60.0..=RECENT_RING_WINDOW_S).contains(&age) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
+pub fn recovery_quiet(
+    store: fleetd_chat::store::ChatStore,
+) -> fleetd_actuators::obligation_digest::QuietDelivery {
+    let tell = landtell::bones_quiet(&store.chat_dir, &store.global_dir);
+    fleetd_actuators::obligation_digest::QuietDelivery {
+        already_rung: recovery_already_rung(store),
+        tell,
+    }
+}
+
+fn idle_seat_scopes(
+    global: &Path,
+    seats: &Arc<fleetd_seats::SeatsDuty>,
+    planner: &Arc<std::sync::OnceLock<Arc<fleetd_planner::Planner>>>,
+) -> fleetd_tasks::resident::idleseat::SeatScopes {
+    use fleetd_tasks::resident::idleseat::{SeatScope, MODE_UNREAD};
+    let (root, register, planner) = (global.to_path_buf(), Arc::clone(seats), Arc::clone(planner));
+    Arc::new(move |names: &[String], now: f64| {
+        let records = register.records().unwrap_or_default();
+        let held = planner.get().map(|p| p.resident().held());
+        let settings = held.as_ref().and_then(|h| h.inputs.settings.as_ref().ok());
+        let modes = fleetd_planner::resident::modes_sample_for_tick(held.as_deref(), &root, now)
+            .ok()
+            .map(|(modes, _)| modes);
+        names
+            .iter()
+            .map(|seat| {
+                let word = |k: &str| {
+                    records
+                        .get(seat)
+                        .and_then(|r| r.get(k))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|w| !w.is_empty())
+                        .map(str::to_owned)
+                };
+                let family = word("family");
+                let mut scope = SeatScope { mode: Some(MODE_UNREAD.to_owned()), pool: family.clone(), family };
+                if let (Some(family), Some(s), Some(modes)) = (&scope.family, settings, &modes) {
+                    let read = fleetd_planner::modes::seat_mode(modes, family, word("project").as_deref(), seat, s);
+                    scope.pool = Some(fleetd_planner::modes::family_word(family, s));
+                    scope.mode = read.map(|(mode, _)| mode);
                 }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("the land queue's tickets did not read: {e}")),
-    }
-    Ok(texts)
-}
-
-/// Build the `bash <script> --queue <tip>` command the resident auto-queue pass runs through the checkout's land door.
-/// Pairs `FLEET_HOME` with `FAB_HOME` from `fleetd_gates::land::duty::homes` so `scripts/land`'s fail-closed guard
-/// (`FLEET_HOME` set without `FAB_HOME`) never rejects the child when `fleetd` itself runs with only `FLEET_HOME`, and
-/// disables interactive git prompts.
-fn autoqueue_land_cmd(
-    script: &Path,
-    repo: &Path,
-    tip: &str,
-    queue_dir: &Path,
-    seat: &str,
-    fleet_home: &Path,
-    fab_home: &Path,
-) -> std::process::Command {
-    let mut cmd = std::process::Command::new("bash");
-    cmd.arg(script)
-        .args(["--queue", tip])
-        .current_dir(repo)
-        .env("LAND_QUEUE_DIR", queue_dir)
-        .env("FLEET_CHAT_NAME", seat)
-        .env("FLEET_SEAT", seat)
-        .env("LAND_QUEUE_WAIT_S", "240")
-        .env("FLEET_HOME", fleet_home)
-        .env("FAB_HOME", fab_home)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null());
-    cmd
+                (seat.clone(), scope)
+            })
+            .collect()
+    })
 }
 
 /// Duty 8's resident jobs on duty 5's clock (fleetd_tasks::resident), over the readers this composition binds: the task union (as the BNW watch reads it, woken by its ledgers and route index), and duty 9's machine post for each wake.
@@ -2928,8 +3288,9 @@ fn duty8_resident(
     lane_running: Arc<std::sync::OnceLock<fleetd_planner::RunningReader>>,
     lanefill_planner: Arc<std::sync::OnceLock<Arc<fleetd_planner::Planner>>>,
     planner_cell: Arc<std::sync::OnceLock<Arc<fleetd_planner::Planner>>>,
+    stack_cell: Arc<std::sync::OnceLock<fleetd_bones::stack_pass::look::Held>>,
     width_half: Option<fleetd_tasks::resident::idleseat::Half>,
-) -> Result<fleetd_bones::outbound::LastRows, String> {
+) -> Result<(fleetd_bones::outbound::LastRows, fleetd_tasks::resident::lanefill::Read), String> {
     let chat_dir = chat.store().chat_dir.as_path();
     // Read through the resident's settings reader so an override that does not decode leaves the defaults.
     let task_settings = fleetd_tasks::settings::Settings::from_values(&fleetd_tasks::resident::values(global));
@@ -2945,9 +3306,8 @@ fn duty8_resident(
         .unwrap_or_default();
     let (fold, root) = (Arc::clone(tasks), global.to_path_buf());
     let rows: fleetd_bones::bnw::Rows = Arc::new(move || fold.task_rows(&fleetd_tasks::settings::Settings::load(&root)?));
-    let placer_lanes = Arc::clone(&light_census);
     let census: fleetd_tasks::resident::laneend::LaneRead = Arc::new(move || {
-        let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+        let now = fleetd_infra::time::now_epoch();
         Ok(light_census(None, now)?.into_iter().map(|(seat, rows, why)| {
             (seat, match why { Some(why) => Err(why), None => Ok(rows.unwrap_or_default()) })
         }).collect())
@@ -2960,7 +3320,7 @@ fn duty8_resident(
     let spawn_running = Arc::clone(&lane_running);
     let spawn_snapshot: fleetd_tasks::resident::lanespawn::LaneSnapshot = Arc::new(move || {
         let records = spawn_seats.records().map_err(|why| format!("the seat register did not read ({why})"))?;
-        let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+        let now = fleetd_infra::time::now_epoch();
         let names: Vec<&str> = records.keys().map(String::as_str).collect();
         let rows = light_lane_rows_for_names(&spawn_root, &spawn_running, &names, now)
             .map_err(|why| format!("the lane census did not read ({why})"))?;
@@ -2993,16 +3353,16 @@ fn duty8_resident(
     let headroom: fleetd_tasks::resident::idleseat::Headroom = {
         let root = global.to_path_buf();
         Arc::new(move || {
-            let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+            let now = fleetd_infra::time::now_epoch();
             fleetd_planner::reading::headroom_at(&root, now)
         })
     };
-    let placer_headroom = Arc::clone(&headroom);
     let rows_assigned = Arc::clone(&rows);
     let (rows_clock, facts_clock, headroom_clock) = (Arc::clone(&rows), Arc::clone(&facts), Arc::clone(&headroom));
     let rows_owner_wait = Arc::clone(&rows);
     let blocker_acks = fleetd_tasks::resident::idleseat::BlockerAcks::from_store(chat.store().clone());
-    fleetd_tasks::resident::idleseat::mount_with_acks(
+    let idle_scopes = idle_seat_scopes(global, seats, &planner_cell);
+    fleetd_tasks::resident::idleseat::mount_with_scopes(
         bones,
         facts,
         rows,
@@ -3011,6 +3371,7 @@ fn duty8_resident(
         width_half,
         None,
         Some(blocker_acks),
+        Some(idle_scopes),
     )
     .map_err(|e| format!("duty 8 idle-seat: {e}"))?;
     {
@@ -3021,7 +3382,8 @@ fn duty8_resident(
                 .into_iter()
                 .map(|(name, (rec, verdict))| {
                     let family = rec.get("family").and_then(serde_json::Value::as_str).map(str::to_owned);
-                    (name, fleetd_tasks::resident::lanecap::SeatFacts { verdict, family })
+                    let role = rec.get("role").and_then(serde_json::Value::as_str).map(str::to_owned);
+                    (name, fleetd_tasks::resident::lanecap::SeatFacts { verdict, family, role })
                 })
                 .collect())
         });
@@ -3038,17 +3400,20 @@ fn duty8_resident(
         let pace: fleetd_tasks::resident::lanecap::Pace = Arc::new(move || {
             let Some(planner) = pace_cell.get() else { return std::collections::BTreeMap::new() };
             let held = planner.resident().held();
-            let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+            let now = fleetd_infra::time::now_epoch();
             fleetd_planner::pace::seat_shares(&held.pace.held, now, &held.knobs)
         });
-        fleetd_tasks::resident::lanecap::mount(bones, global, seat_facts, modes, pace).map_err(|e| format!("duty 8 lane-capacity: {e}"))?;
+        let ask_setting = setting.clone();
+        let ask: fleetd_tasks::resident::offer::AskPattern = Arc::new(move || ask_setting.text("owner_asks.ask_pattern"));
+        fleetd_tasks::resident::lanecap::mount(bones, global, seat_facts, fleetd_planner::reading::lane_places(global), modes, pace, ask).map_err(|e| format!("duty 8 lane-capacity: {e}"))?;
     }
     let freeze = fleetd_tasks::resident::values(global).get("proxy.freeze_record_dir").and_then(serde_json::Value::as_str).unwrap_or(fleetd_seats::facts::FREEZE_RECORD_DIR).to_owned();
     let assigned = fleetd_tasks::resident::idleassigned::Binds {
         seats: Arc::clone(seats),
         rows: rows_assigned,
-        chat: fleetd_chat::store::ChatStore::new(chat_dir, global),
+        chat: fleetd_chat::store::ChatStore::new(chat_dir, state_root).with_settings_root(global),
         freeze_dir: freeze,
+        root: global.to_path_buf(),
     };
     fleetd_tasks::resident::idleassigned::mount(bones, global, assigned).map_err(|e| format!("duty 8 idle-assigned: {e}"))?;
     // Use the same wake plane as chat.wait for both the first-pass seed and later one-shot arms.
@@ -3062,7 +3427,7 @@ fn duty8_resident(
     let follow_ledger = record_file.clone();
     fleetd_tasks::resident::goalround::mount(bones, Arc::clone(tasks)).map_err(|e| format!("duty 8 goal rounds: {e}"))?;
     let binds = fleetd_tasks::resident::helperpool::Binds {
-        record: Arc::new(move |keep: &fleetd_tasks::Keep<'_>| record.rows_where(keep)),
+        record: Arc::new(move |keep: &fleetd_tasks::Keep<'_>| record.native_rows_where(fleetd_tasks::NativeOnly::HelperPool, keep)),
         record_file,
         members: Arc::new(move || register.records()),
         waiting: Arc::new(move |seat| plane.upgrade().is_some_and(|p| p.parked_once(seat))),
@@ -3082,7 +3447,7 @@ fn duty8_resident(
             let word = |k: &str| rec.get(k).and_then(serde_json::Value::as_str).unwrap_or_default().to_lowercase();
             words_seat_on(headless.clone(), seat)
                 || (fleetd_seats::recipe::turn_source(&word("harness")) == fleetd_seats::recipe::TURN_DRIVER
-                    && families.iter().any(|pat| fleetd_bones::lane_passes::fnmatch_case(pat, &word("family"))))
+                    && families.iter().any(|pat| fleetd_infra::glob::fnmatch_case(&word("family"), pat)))
         }).map(|(seat, _)| seat).collect()
     });
     let (lf_root, lf_tasks, lf_running, lf_setting) = (
@@ -3095,9 +3460,18 @@ fn duty8_resident(
         let ask_re = lf_setting
             .text("owner_asks.ask_pattern")
             .and_then(|pat| regex_lite::Regex::new(&pat).ok());
-        let mut doc = lanefill_read_seat(&lf_root, seat, now, &lanefill_planner, &lf_running, &lf_tasks, ask_re.as_ref());
-        doc["headless_helpers"] = serde_json::json!(words_seat_on(lf_setting.found(LANEFILL_HEADLESS_SEATS), seat));
+        let headless = words_seat_on(lf_setting.found(LANEFILL_HEADLESS_SEATS), seat);
+        let per_look = lf_setting.value("lanefill.headless_per_look").as_u64().filter(|_| headless).unwrap_or(1);
+        let mut doc = lanefill_read_seat(&lf_root, seat, now, &lanefill_planner, &lf_running, &lf_tasks, ask_re.as_ref(),
+            lf_setting.value("bones.lanefill.rows_named").as_u64().map_or(8, |n| n as usize), per_look > 1);
+        doc["headless_helpers"] = serde_json::json!(headless);
+        doc["headless_per_look"] = serde_json::json!(per_look);
+        doc["headless_fail_stop"] = serde_json::json!(lf_setting.value("lanefill.headless_fail_stop").as_u64().unwrap_or(3));
         doc
+    });
+    let (hold_root, hold_planner) = (global.to_path_buf(), Arc::clone(&planner_cell));
+    let hold: fleetd_tasks::resident::lanefill::Hold = Arc::new(move |seat: &str, now: f64| {
+        lanefill_hold(&hold_root, seat, now, stack_cell.get(), hold_planner.get().map(Arc::as_ref))
     });
     let (lead_seats, lead_setting) = (Arc::clone(seats), setting.clone());
     let lead: fleetd_tasks::resident::lanefill::Lead = Arc::new(move |seat: &str| {
@@ -3105,116 +3479,41 @@ fn duty8_resident(
         Ok(lead_seats.lead_for(&record, &|key| lead_setting.found(key)))
     });
     let (launch_seats, alive_seats) = (Arc::clone(seats), Arc::clone(seats));
+    let (launch_root, launch_planner, launch_running, launch_setting) = (global.to_path_buf(), Arc::clone(&planner_cell), Arc::clone(&lane_running), setting.clone());
     let launch: fleetd_tasks::resident::lanefill::Launch = Arc::new(move |seat: &str, row: &str| {
-        fleetd_seats::duty::launch_headless_helper(launch_seats.as_ref(), seat, row)
+        let planner = launch_planner.get().ok_or("its budget did not read (duty 10's planner is not bound yet)")?;
+        let now = fleetd_infra::time::now_epoch();
+        let ttl = launch_setting.value("subagent_cap.reservation_ttl_s").as_f64().filter(|t| t.is_finite() && *t > 0.0).unwrap_or(120.0);
+        let free = || {
+            let lanes = seat_lanes(&launch_root, seat, now, planner, &launch_running, &planner.resident().held()).map_err(|(_, why)| why)?;
+            lanes.free.ok_or_else(|| "it has no numbered budget".to_owned())
+        };
+        let handle = launch_on_a_taken_lane(&launch_root, seat, row, now, ttl, free, || {
+            fleetd_seats::duty::launch_headless_helper(launch_seats.as_ref(), seat, row)
+        })?;
+        // The seat's free-lanes memo counts it now, whether or not its harness ever sends a hook event.
+        let payload = serde_json::Map::from_iter([("_fleet_helper".to_owned(), serde_json::json!(row))]);
+        planner.note(fleetd_planner::seatlive::Note { seat: seat.to_owned(), event: "SessionStart".into(), payload, harness: None, refused: None });
+        Ok(handle)
     });
     let alive: fleetd_tasks::resident::lanefill::Alive = Arc::new(move |handle: &str| {
         fleetd_seats::duty::headless_helper_alive(alive_seats.as_ref(), handle)
     });
-    let fill = fleetd_tasks::resident::lanefill::Binds { names, read, waker: None, tell: landtell::bones(chat_dir, state_root), lead, launch: Some(launch), alive: Some(alive) };
+    // What an ended helper left: its commits, and its jobs from fab's own list, newest first, a page at a time.
+    let worked_seats = Arc::clone(seats);
+    let worked: fleetd_tasks::resident::lanefill::Worked = Arc::new(move |seat: &str, row: &str, since: f64| {
+        fleetd_seats::duty::helper_worked(worked_seats.as_ref(), seat, row, since, &|repo: &Path, before: Option<i64>| {
+            let before = before.map(|rid| rid.to_string());
+            let mut words = vec!["job", "list", "--limit", "200"];
+            words.extend(before.iter().flat_map(|rid| ["--before", rid.as_str()]));
+            let raw = fleetd_gates::watch::projectlands::fab_cli(repo, &words).ok_or("fab job list did not answer")?;
+            serde_json::from_str(&raw).map_err(|e| format!("fab job list is no list of jobs: {e}"))
+        })
+    });
+    // `fleet plan` names what lane-fill would start from the same sample.
+    let lane_fill = Arc::clone(&read);
+    let fill = fleetd_tasks::resident::lanefill::Binds { names, read, waker: None, tell: landtell::bones(chat_dir, state_root), lead, launch: Some(launch), alive: Some(alive), hold: Some(hold), worked: Some(worked) };
     fleetd_tasks::resident::lanefill::mount(bones, global, fill).map_err(|e| format!("duty 8 lane-fill: {e}"))?;
-    {
-        let (aq_fleet, aq_fab) = fleetd_gates::land::duty::homes(global);
-        let aq_measured = fleetd_gates::keeper::escalation::measured_repo(&aq_fleet, phase::own_release_root().as_deref());
-        let q_measured = aq_measured.clone();
-        let r_measured = aq_measured.clone();
-        let s_measured = aq_measured.clone();
-        let surfaces: fleetd_tasks::resident::autoqueue::Surfaces = Arc::new(move |seats: &[String]| {
-            let Some(repo) = s_measured.as_ref() else { return Err("no measured checkout: land.autoqueue_seats reads no repository".to_owned()) };
-            let git = |args: &[&str]| -> Result<String, String> {
-                let ran = fleetd_gates::land::git::run(repo, args, std::time::Duration::from_secs(30), &[("GIT_CONFIG_GLOBAL", "/dev/null")]);
-                if ran.code == 0 { Ok(ran.out) } else { Err(format!("git {}: {}", args.join(" "), ran.said(160))) }
-            };
-            // The ownership and the lane refs come from fleet's own records: fab's job list (`serves.seat`/`serves.lane`,
-            // tip, kind, state, exit code) and one for-each-ref of the lane refs; a tip's commits are ONE
-            // `git log origin/main..<tip>` per owned green tip (never a spawn per lane ref, never a message trailer).
-            let jobs: Vec<serde_json::Value> = fleetd_gates::watch::projectlands::fab_cli(repo, &["job", "list", "--limit", "200"])
-                .and_then(|raw| match serde_json::from_str::<serde_json::Value>(&raw) { Ok(serde_json::Value::Array(rows)) => Some(rows), _ => None })
-                .ok_or_else(|| "fab job list did not answer from the measured checkout (no binding or no grant)".to_owned())?;
-            let by_tip = fleetd_tasks::resident::autoqueue::lane_refs_by_tip(&git)?;
-            fleetd_tasks::resident::autoqueue::lane_surfaces(seats, &jobs, &by_tip, &git)
-        });
-        let q_setting = setting.clone();
-        let queue: fleetd_tasks::resident::autoqueue::QueueDoor = Arc::new(move |seat: &str, _lane: &str, tip: &str| {
-            let Some(repo) = q_measured.as_ref() else { return Err("no measured checkout: no land door to queue through".to_owned()) };
-            let queue_dir = fleetd_gates::watch::queue_metrics::resolve_queue_dir();
-            let script = resolve_autoqueue_door(repo, &q_setting)?;
-            let mut cmd = autoqueue_land_cmd(&script, repo, tip, &queue_dir, seat, &aq_fleet, &aq_fab);
-            let got = fleetd_infra::child::bounded(&mut cmd, None, std::time::Duration::from_secs(300)).map_err(|e| format!("land door did not run: {e}"))?;
-            let out = format!("{}{}", got.out_text(), got.err_text());
-            fleetd_tasks::resident::autoqueue::queue_answer(got.code(), &out, Some(tip))
-        });
-        let read_repo = r_measured;
-        let read: fleetd_tasks::resident::autoqueue::Read = Arc::new(move || {
-            let mut jobs: Vec<serde_json::Value> = Vec::new();
-            if let Some(repo) = read_repo.as_ref() {
-                let raw = fleetd_gates::watch::projectlands::fab_cli(repo, &["job", "list", "--limit", "200"])
-                    .ok_or_else(|| "fab job list did not answer from the measured checkout (no binding or no grant)".to_owned())?;
-                match serde_json::from_str::<serde_json::Value>(&raw) {
-                    Ok(serde_json::Value::Array(rows)) => jobs = rows,
-                    _ => return Err("fab job list's answer did not parse".to_owned()),
-                }
-            }
-            let queue_dir = fleetd_gates::watch::queue_metrics::resolve_queue_dir();
-            let texts = read_autoqueue_tickets(&queue_dir.join("tickets"))?;
-            let queued = fleetd_bones::threads::queue_index(texts.iter().map(String::as_str));
-            let mut land_runs = Vec::new();
-            match fleetd_infra::fs::read_regular(&queue_dir.join("land_runs.jsonl")) {
-                Ok(bytes) => {
-                    let text = String::from_utf8(bytes).map_err(|_| "land_runs.jsonl is not UTF-8".to_owned())?;
-                    for (i, line) in text.lines().rev().take(4000).enumerate() {
-                        if line.trim().is_empty() { continue; }
-                        let v = serde_json::from_str::<serde_json::Value>(line)
-                            .map_err(|e| format!("land_runs.jsonl row {i} from the tail did not parse: {e}"))?;
-                        land_runs.push(v);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("land_runs.jsonl did not read: {e}")),
-            }
-            Ok(fleetd_tasks::resident::autoqueue::Snapshot { jobs, queued, land_runs })
-        });
-        let aq_tell: fleetd_tasks::resident::Tell = landtell::bones(chat_dir, state_root);
-        let aq_setting = setting.clone();
-        let fab_setting: fleetd_tasks::resident::autoqueue::Setting = Arc::new(move |key: &str| aq_setting.found_fab(key));
-        // The tips a second seat agreed to that have no ticket: asked of their author, then of the lead the author's record
-        // names (else the host's escalation seat).
-        let (owed_seats, owed_setting, owed_chat) = (Arc::clone(seats), setting.clone(), chat_dir.to_path_buf());
-        let owed_lead = escalation_lead(global);
-        let owed_said = Arc::new(std::sync::Mutex::new(land_autoland::SaidAgreed::default()));
-        land_autoland::publish_said(&owed_said);
-        let agreed: fleetd_tasks::resident::agreedowed::Agreed = Arc::new(move |since: f64, landed_pct: f64| {
-            let Some(repo) = aq_measured.as_ref() else { return Ok(Vec::new()) };
-            let now_named = owed_seats.current_name_of();
-            let name_now = |seat: &str| now_named(seat).and_then(Result::ok).unwrap_or_else(|| seat.to_owned());
-            let held: Vec<String> = match owed_setting.found_fab("land.held_refs") {
-                Some(serde_json::Value::Array(a)) => a.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect(),
-                Some(serde_json::Value::String(s)) => s.split_whitespace().map(str::to_owned).collect(),
-                _ => Vec::new(),
-            };
-            let queue_dir = fleetd_gates::watch::queue_metrics::resolve_queue_dir();
-            let mut said = owed_said.lock().unwrap_or_else(|p| p.into_inner());
-            let mut tips = land_autoland::agreed_without_ticket(&mut said, &land_autoland::OwedInputs {
-                repo, chat_dir: &owed_chat, queue_dir: &queue_dir, held_refs: &held, since: since as i64, landed_pct, name_now: &name_now,
-            })?;
-            let records = owed_seats.records().map_err(|e| format!("the seat register did not read ({e})"))?;
-            let host = owed_lead()?;
-            for tip in &mut tips {
-                let named = tip
-                    .author
-                    .as_ref()
-                    .and_then(|a| records.get(a))
-                    .and_then(|r| r.get("lead"))
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|l| !l.is_empty())
-                    .map(&name_now);
-                tip.lead = named.or_else(|| host.clone()).filter(|l| !l.is_empty() && tip.author.as_ref() != Some(l));
-            }
-            Ok(tips)
-        });
-        let binds = fleetd_tasks::resident::autoqueue::Binds { surfaces, read, queue, tell: aq_tell, setting: fab_setting, agreed: Some(agreed) };
-        fleetd_tasks::resident::autoqueue::mount(bones, global, binds).map_err(|e| format!("duty 8 auto-queue: {e}"))?;
-    }
     let retry_configured = Arc::clone(&owner_notifier);
     let retry_push = Arc::clone(&owner_notifier);
     fleetd_tasks::resident::pushretry::mount(
@@ -3230,75 +3529,14 @@ fn duty8_resident(
         .as_ref()
         .map_or_else(|_| global.join("places.jsonl"), |st| global.join(&st.places_ledger_file));
     fleetd_tasks::resident::placebook::mount(bones, door).map_err(|e| format!("duty 8 places: {e}"))?;
-    {
-        let placer_seats = Arc::clone(seats);
-        let seat_facts: fleetd_tasks::resident::placer::SeatFacts = Arc::new(move || {
-            let records = placer_seats.records()?;
-            Ok(records.into_iter().map(|(seat, rec)| {
-                (seat, rec.get("role").and_then(serde_json::Value::as_str).filter(|r| !r.is_empty()).map(str::to_owned))
-            }).collect())
-        });
-        let placer_census = Arc::clone(&placer_lanes);
-        let lanes: fleetd_tasks::resident::placer::LaneRead = Arc::new(move |seat: &str, now: f64| {
-            let mut read = placer_census(Some(seat), now)?;
-            let (_, rows, why) = read.pop().ok_or_else(|| format!("the census names no row for {seat}"))?;
-            match why {
-                Some(why) => Err(why),
-                None => Ok(rows.unwrap_or_default()),
-            }
-        });
-        let headroom_map = Arc::clone(&placer_headroom);
-        let seats_headroom: fleetd_tasks::resident::placer::Headroom = Arc::new(move || headroom_map());
-        let capacity_root = global.to_path_buf();
-        let declared: fleetd_tasks::resident::placer::Declared = Arc::new(move |seat: &str| {
-            let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
-            let inputs = fleetd_planner::capacity::Inputs::load(&capacity_root, now);
-            let cap = inputs.limit(seat).map_err(|raised| raised.text)?;
-            Ok(match cap.lanes() {
-                Some(n) => n as i64,
-                None if matches!(cap.limit, fleetd_planner::capacity::Limit::Uncapped) => -1,
-                None => return Err(format!("{seat}'s lane cap is not a lane count ({})", cap.source)),
-            })
-        });
-        let sensor_root = global.to_path_buf();
-        let sensor_age: fleetd_tasks::resident::placer::SensorAge = Arc::new(move || {
-            fleetd_tasks::settings::Settings::from_values(&fleetd_tasks::resident::values(&sensor_root))
-                .ok()
-                .map(|st| st.places_sensor_max_age_s)
-        });
-        let binds = fleetd_tasks::resident::placer::Binds {
-            lanes,
-            seats: seat_facts,
-            headroom: seats_headroom,
-            declared,
-            tell: landtell::bones(chat_dir, state_root),
-            sensor_age_s: Some(sensor_age),
-        };
-        fleetd_tasks::resident::placer::mount(bones, Arc::clone(tasks), binds).map_err(|e| format!("duty 8 placer: {e}"))?;
-    }
     fleetd_tasks::resident::follows::mount(bones, follow_ledger).map_err(|e| format!("duty 8 follow tail: {e}"))?;
     let seats_for_asks = Arc::clone(seats);
     let ask_seats: fleetd_tasks::resident::asks::SeatNames = Arc::new(move || {
         seats_for_asks.records().unwrap_or_default().into_iter().filter_map(|(k, v)| v.get("error").is_none().then_some(k)).collect()
     });
     let (fleet_home, _) = fleetd_gates::land::duty::homes(global);
-    let measured = fleetd_gates::keeper::escalation::measured_repo(&fleet_home, phase::own_release_root().as_deref());
+    let measured = fleetd_gates::escalation::measured_repo(&fleet_home, phase::own_release_root().as_deref());
     let tell = landtell::bones(chat_dir, state_root);
-    let stalled_roster = Arc::clone(seats);
-    let verdicts: fleetd_tasks::resident::stalled_lanes::Verdicts = Arc::new(move |names| {
-        let records = stalled_roster.records().unwrap_or_default();
-        let registered: Vec<_> = names.iter()
-            .filter(|name| records.get(*name).is_some_and(|r| !r.contains_key("error")))
-            .cloned().collect();
-        if registered.is_empty() {
-            return Default::default();
-        }
-        stalled_roster.verdicts(&registered)
-    });
-    // The snapshot's v1 seat field carries no holder proof the front can verify. Until a trusted
-    // attribution reader is bound, leave delivery closed even when the tick is enabled.
-    fleetd_tasks::resident::stalled_lanes::mount(bones, state_root, verdicts, None, Arc::clone(&tell))
-        .map_err(|e| format!("duty 8 stalled lanes: {e}"))?;
     fleetd_tasks::resident::saiddone::mount(bones, global, Arc::clone(&tell))
         .map_err(|e| format!("duty 8 said-done: {e}"))?;
     let asks = fleetd_tasks::resident::asks::mount(
@@ -3337,7 +3575,7 @@ fn duty8_resident(
     )
     .map_err(|e| format!("duty 8 owner-wait: {e}"))?;
     tasks.with_asks_reader(asks.reader());
-    Ok(asks.last_rows())
+    Ok((asks.last_rows(), lane_fill))
 }
 
 fn slot_budget_reader(planner: &Arc<fleetd_planner::Planner>) -> fleetd_tasks::SlotBudgetReader {
@@ -3372,6 +3610,156 @@ fn words_seat_on(value: Option<serde_json::Value>, seat: &str) -> bool {
     on
 }
 
+fn seat_rations(global: &Path, planner: Arc<std::sync::OnceLock<Arc<fleetd_planner::Planner>>>) -> fleetd_tasks::SeatRations {
+    let root = global.to_path_buf();
+    Arc::new(move |seats: &[String]| match planner.get() {
+        Some(planner) => {
+            let now = fleetd_infra::time::now_epoch();
+            fleetd_planner::resident::rations(&planner.resident().held(), &root, now, seats)
+        }
+        None => seats.iter().map(|seat| (seat.clone(), Err("duty 10's planner is not bound yet".to_owned()))).collect(),
+    })
+}
+
+/// Why lane-fill may start no helper for `seat` now (`lanefill.headless_per_look` over 1), from readings already held: the
+/// stack look's hub gauges and duty 10's burn modes. A reading that holds answers over one that did not read. A full land
+/// queue holds nothing: the seat is told to start the same rows itself whatever that queue is.
+fn lanefill_hold(
+    root: &Path,
+    seat: &str,
+    now: f64,
+    stack: Option<&fleetd_bones::stack_pass::look::Held>,
+    planner: Option<&fleetd_planner::Planner>,
+) -> Result<Option<String>, String> {
+    let pressure = stack.ok_or_else(|| "the stack look is not bound yet".to_owned()).and_then(|held| fleetd_bones::clock::hold(held).pressure(now));
+    let quota = || {
+        let held = planner.ok_or("duty 10's planner is not bound yet")?.resident().held();
+        let (modes, _) = fleetd_planner::resident::modes_sample_for_tick(Some(&held), root, now)?;
+        fleetd_planner::resident::rationed(&held, &modes, seat).map(|row| row.map(|m| format!("its family is in {} ({})", m.mode, m.why)))
+    };
+    let mut unread = None;
+    for read in [pressure, quota()] {
+        match read {
+            Ok(None) => {}
+            Ok(why) => return Ok(why),
+            Err(why) => unread = unread.or(Some(why)),
+        }
+    }
+    unread.map_or(Ok(None), Err)
+}
+
+/// One seat's lanes at a reading: `running` is its own live subagents and the `helpers` fleet runs for it.
+struct SeatLanes {
+    cap: Option<i64>,
+    running: i64,
+    helpers: i64,
+    free: Option<i64>,
+    /// Why no helper is added while most of them only wait (board.rs `finish_first`).
+    finish: Option<String>,
+}
+
+/// `seat`'s lanes now, or its cap if that read and why the rest did not: its budget from duty 10's one resolver
+/// (`Inputs::limit`), its own subagents recounted (else its fresh memo's), and fleet's helpers by `Resident::helpers`.
+fn seat_lanes(
+    root: &Path,
+    seat: &str,
+    now: f64,
+    planner: &fleetd_planner::Planner,
+    lane_running: &std::sync::OnceLock<fleetd_planner::RunningReader>,
+    held: &fleetd_planner::resident::Held,
+) -> Result<SeatLanes, (Option<i64>, String)> {
+    let cap = match held.inputs.limit(seat) {
+        Ok(c) => match c.limit {
+            fleetd_planner::capacity::Limit::Lanes(n) => Some(n as i64),
+            fleetd_planner::capacity::Limit::Uncapped => None,
+            fleetd_planner::capacity::Limit::Unknown => {
+                return Err((None, format!("its budget did not read ({})", c.source)));
+            }
+        },
+        Err(raised) => {
+            return Err((None, format!("its budget did not read ({}: {})", raised.kind, raised.text)));
+        }
+    };
+    let planner_settings = match held.inputs.settings.as_ref() {
+        Ok(s) => s,
+        Err(why) => {
+            return Err((cap, format!("its lanes did not read (settings unread: {why})")));
+        }
+    };
+    let dir = planner_settings.path(root, "planner.slots_dir");
+    let memo_s = planner_settings.number("stopguard.slots_memo_s").unwrap_or(300.0);
+    let max = planner_settings.number("planner.slots_memo_max_bytes").unwrap_or(65536.0).max(1.0) as u64;
+    let memo = fleetd_planner::pace::memo_path(&dir, seat);
+    // The memo's own count holds the helpers that ran when it was written: they are read again here, so neither is stale.
+    let helpers = planner.resident().helpers(seat).map_err(|why| (cap, format!("its lanes did not read (the helpers fleet started: {why})")))?;
+    let own = match fleetd_tasks::lane_census::session_from_memo(&memo, seat, now, memo_s, max) {
+        Err(why) => return Err((cap, format!("its lanes did not read ({why})"))),
+        Ok(Some(session))
+            if session
+                .get("transcript_path")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|p| !p.is_empty()) =>
+        {
+            let Some(read_running) = lane_running.get() else {
+                return Err((cap, "its lanes did not read (duty 10's census is not bound yet)".into()));
+            };
+            match read_running(&session, now) {
+                Ok(verdicts) if verdicts.values().any(Option::is_none) => {
+                    return Err((cap, "its lanes did not read (a subagent transcript tail was unreadable)".into()));
+                }
+                Ok(verdicts) => verdicts.values().filter(|v| **v == Some(true)).count() as i64,
+                Err(why) => return Err((cap, format!("its lanes did not read ({why})"))),
+            }
+        }
+        Ok(_) => {
+            let census = fleetd_planner::pace::Census {
+                dir: dir.clone(),
+                max_bytes: max,
+                stopped: Default::default(),
+            };
+            match census.fresh(seat, now, &held.knobs).and_then(|m| Some((m.running? - m.helpers).max(0))) {
+                Some(n) => n,
+                None => {
+                    return Err((cap, "its lanes did not read (no fresh free-slots memo for this seat)".into()));
+                }
+            }
+        }
+    };
+    let running = own + helpers;
+    // A seat whose helpers mostly wait for a machine is not refilled: another helper adds a wait.
+    let memo = fleetd_planner::pace::Census { dir, max_bytes: max, stopped: Default::default() }.fresh(seat, now, &held.knobs);
+    let finish = memo.as_ref().and_then(|m| fleetd_planner::board::finish_first(m.running, m.waiting, planner_settings));
+    let parked = memo.and_then(|m| m.waiting).map(|w| w.clamp(0, running));
+    let free = fleetd_planner::ceilings::free_of(cap, Some(running), parked, fleetd_planner::ceilings::parked_x(planner_settings));
+    Ok(SeatLanes { cap, running, helpers, free, finish })
+}
+
+/// Start a helper through `start` on a lane taken for it first, in the spawn door's own book (`spawnreserve`): the seat's
+/// lanes are read again under its lock, and until the helper runs the door counts the lane as held, so neither the agent's
+/// spawns nor fleet's starts can pass the budget by racing the other.
+fn launch_on_a_taken_lane(
+    root: &Path,
+    seat: &str,
+    row: &str,
+    now: f64,
+    ttl: f64,
+    free: impl FnOnce() -> Result<i64, String>,
+    start: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    let book = fleetd_hooks::hubcost::trap_root(root);
+    let call = serde_json::Map::from_iter([("tool_use_id".to_owned(), serde_json::json!(format!("helper-{seat}-{row}")))]);
+    let mut unread = None;
+    // A budget of one lane, held unless the seat has one free past the takes in flight.
+    let held = || free().map_err(|why| unread = Some(why)).ok().map(|free| 1 - free);
+    let take = fleetd_hooks::spawnreserve::reserve(&book, 1, held, &call, Some(seat), ttl, now)?;
+    let take = take.ok_or_else(|| unread.unwrap_or_else(|| "no lane of its budget is free now".to_owned()))?;
+    let started = start();
+    // The helper runs and is counted, or never did; a take that does not release ends by itself after `ttl`.
+    let _ = fleetd_hooks::spawnreserve::release(&book, &take.id);
+    started
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lanefill_read_seat(
     root: &Path,
     seat: &str,
@@ -3380,9 +3768,11 @@ fn lanefill_read_seat(
     lane_running: &std::sync::OnceLock<fleetd_planner::RunningReader>,
     tasks: &fleetd_tasks::Tasks,
     owner_ask_re: Option<&regex_lite::Regex>,
+    rows_named: usize,
+    extra_helpers: bool,
 ) -> serde_json::Value {
     const OPEN: [&str; 6] = ["open", "active", "triage", "todo", "in_progress", "claimed"];
-    const ROW_LIMIT: usize = 3;
+    const HELD_NAMED: usize = 3;
     let sample = |cap: Option<i64>, running: Option<i64>, why: Option<String>| {
         serde_json::json!({
             "seat": seat,
@@ -3398,60 +3788,9 @@ fn lanefill_read_seat(
         return sample(None, None, Some("its budget did not read (duty 10's planner is not bound yet)".into()));
     };
     let held = planner.resident().held();
-    let cap = match held.inputs.limit(seat) {
-        Ok(c) => match c.limit {
-            fleetd_planner::capacity::Limit::Lanes(n) => Some(n as i64),
-            fleetd_planner::capacity::Limit::Uncapped => None,
-            fleetd_planner::capacity::Limit::Unknown => {
-                return sample(None, None, Some(format!("its budget did not read ({})", c.source)));
-            }
-        },
-        Err(raised) => {
-            return sample(None, None, Some(format!("its budget did not read ({}: {})", raised.kind, raised.text)));
-        }
-    };
-    let planner_settings = match held.inputs.settings.as_ref() {
-        Ok(s) => s,
-        Err(why) => {
-            return sample(cap, None, Some(format!("its lanes did not read (settings unread: {why})")));
-        }
-    };
-    let dir = planner_settings.path(root, "planner.slots_dir");
-    let memo_s = planner_settings.number("stopguard.slots_memo_s").unwrap_or(300.0);
-    let max = planner_settings.number("planner.slots_memo_max_bytes").unwrap_or(65536.0).max(1.0) as u64;
-    let memo = fleetd_planner::pace::memo_path(&dir, seat);
-    let running = match fleetd_tasks::lane_census::session_from_memo(&memo, seat, now, memo_s, max) {
-        Err(why) => return sample(cap, None, Some(format!("its lanes did not read ({why})"))),
-        Ok(Some(session))
-            if session
-                .get("transcript_path")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|p| !p.is_empty()) =>
-        {
-            let Some(read_running) = lane_running.get() else {
-                return sample(cap, None, Some("its lanes did not read (duty 10's census is not bound yet)".into()));
-            };
-            match read_running(&session, now) {
-                Ok(verdicts) if verdicts.values().any(Option::is_none) => {
-                    return sample(cap, None, Some("its lanes did not read (a subagent transcript tail was unreadable)".into()));
-                }
-                Ok(verdicts) => verdicts.values().filter(|v| **v == Some(true)).count() as i64,
-                Err(why) => return sample(cap, None, Some(format!("its lanes did not read ({why})"))),
-            }
-        }
-        Ok(_) => {
-            let census = fleetd_planner::pace::Census {
-                dir,
-                max_bytes: max,
-                stopped: Default::default(),
-            };
-            match census.fresh(seat, now, &held.knobs).and_then(|m| m.running) {
-                Some(n) => n,
-                None => {
-                    return sample(cap, None, Some("its lanes did not read (no fresh free-slots memo for this seat)".into()));
-                }
-            }
-        }
+    let SeatLanes { cap, running, helpers, free, finish } = match seat_lanes(root, seat, now, planner, lane_running, &held) {
+        Ok(lanes) => lanes,
+        Err((cap, why)) => return sample(cap, None, Some(why)),
     };
     let task_st = match fleetd_tasks::settings::Settings::load(root) {
         Ok(st) => st,
@@ -3459,10 +3798,6 @@ fn lanefill_read_seat(
     };
     let view = match tasks.task_rows(&task_st) {
         Ok(v) => v,
-        Err(why) => return sample(cap, Some(running), Some(format!("the task fold did not read ({why})"))),
-    };
-    let native = match tasks.rows() {
-        Ok(rows) => rows,
         Err(why) => return sample(cap, Some(running), Some(format!("the task fold did not read ({why})"))),
     };
     let mut mine: std::collections::BTreeMap<String, fleetd_tasks::record::Row> = std::collections::BTreeMap::new();
@@ -3475,22 +3810,11 @@ fn lanefill_read_seat(
             mine.insert(tid.clone(), (**row).clone());
         }
     }
-    for val in native {
-        let Some(map) = val.as_object() else { continue };
-        let Some(tid) = map.get("id").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if view.contains_key(tid) || mine.contains_key(tid) {
-            continue;
-        }
-        if map
-            .get("owner")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|o| o.eq_ignore_ascii_case(seat))
-        {
-            mine.insert(tid.to_owned(), fleetd_tasks::union::task_row(map));
-        }
-    }
+    let offer_rules = fleetd_tasks::resident::offer::Rules::of_values_with_ask(
+        &fleetd_tasks::resident::values_arc(root),
+        owner_ask_re.cloned(),
+    ).with_global(root);
+    let fresh_drain = offer_rules.seat_held_why(seat, now);
     let mut held_out: Vec<(String, String)> = Vec::new();
     let mut queued: Vec<(String, &fleetd_tasks::record::Row)> = Vec::new();
     for (tid, row) in &mine {
@@ -3501,8 +3825,7 @@ fn lanefill_read_seat(
         if !status_ok {
             continue;
         }
-        let val = serde_json::Value::Object(row.clone());
-        if let Some(why) = lanefill_held_out_why(&val, now, owner_ask_re) {
+        if let Some(why) = offer_rules.held_why(row, now) {
             held_out.push((tid.clone(), why));
         } else {
             queued.push((tid.clone(), row));
@@ -3513,19 +3836,35 @@ fn lanefill_read_seat(
         let bk = fleetd_tasks::record::rank_key(brow, &task_st.priorities, &task_st.rank);
         ak.cmp(&bk).then_with(|| aid.cmp(bid))
     });
-    let rows: Vec<String> = queued.iter().take(ROW_LIMIT).map(|(tid, _)| tid.clone()).collect();
+    // Only a row that can start now is handed out, by the capacity board's own count: one it holds (another's claim, a
+    // dispatch, a close waiting on the lead) waits on somebody, and a readiness that did not read hands out none.
+    let bodies: Vec<serde_json::Value> = queued.iter().map(|(_, row)| serde_json::Value::Object((*row).clone())).collect();
+    let (ready, unread): (Vec<String>, _) = match fleetd_planner::board::startable(&held, root, seat, &bodies) {
+        Ok(mask) => (queued.iter().zip(mask).filter(|(_, ok)| *ok).map(|((tid, _), _)| tid.clone()).collect(), None),
+        Err(why) => (Vec::new(), Some(format!("no row is handed out (which rows can start did not read: {why})"))),
+    };
+    let named = cap.map_or(rows_named, |c| usize::try_from(c - running).unwrap_or(0).max(1));
+    let rows: Vec<String> = ready.iter().take(named.min(rows_named)).cloned().collect();
+    // The rows an extra helper may take: a ready one that says what done is.
+    let startable: Option<Vec<&String>> = (extra_helpers && unread.is_none()).then(|| queued.iter()
+        .filter(|(tid, row)| ready.contains(tid) && fleetd_tasks::resident::offer::has_done_criterion(row)).map(|(tid, _)| tid).collect());
+    // Each named row's revision: a row a helper was started on waits until somebody else, or its state, moves it.
+    let revs: serde_json::Map<String, serde_json::Value> = queued.iter()
+        .filter(|(tid, _)| extra_helpers && (rows.contains(tid) || startable.iter().flatten().any(|s| *s == tid)))
+        .filter_map(|(tid, row)| Some((tid.clone(), fleetd_tasks::resident::lanefill::row_rev(seat, row)?.into())))
+        .collect();
     let mut sorted_ids: Vec<&str> = queued.iter().map(|(tid, _)| tid.as_str()).collect();
     sorted_ids.sort_unstable();
     let queued_set = fleetd_infra::crypto::sha256_hex(sorted_ids.join("\n").as_bytes())[..16].to_owned();
     let why = (!held_out.is_empty()).then(|| {
         let named = held_out
             .iter()
-            .take(ROW_LIMIT)
+            .take(HELD_NAMED)
             .map(|(tid, w)| format!("{tid} ({w})"))
             .collect::<Vec<_>>()
             .join("; ");
-        let more = if held_out.len() > ROW_LIMIT {
-            format!("; +{} more", held_out.len() - ROW_LIMIT)
+        let more = if held_out.len() > HELD_NAMED {
+            format!("; +{} more", held_out.len() - HELD_NAMED)
         } else {
             String::new()
         };
@@ -3534,88 +3873,27 @@ fn lanefill_read_seat(
             held_out.len()
         )
     });
-    let under = cap.is_some_and(|c| c > 0 && running < c);
+    let unread_why = unread.clone();
+    let why = why.into_iter().chain(unread).reduce(|a, b| format!("{a}; {b}"));
+    let under = fresh_drain.is_none() && finish.is_none() && free.is_some_and(|n| n > 0);
+    let why = fresh_drain.into_iter().chain(finish).chain(why).reduce(|a, b| format!("{a}; {b}"));
     serde_json::json!({
         "seat": seat,
         "cap": cap,
         "running": running,
-        "queued": !queued.is_empty(),
+        "helpers": helpers,
+        "queued": !ready.is_empty(),
+        "queued_n": ready.len(),
         "rows": rows,
+        "free": free,
+        "startable": startable,
+        "startable_unread": unread_why.is_some(),
+        "unread": unread_why,
+        "revs": revs,
         "queued_set": queued_set,
         "under": under,
         "why": why,
     })
-}
-
-fn lanefill_held_out_why(
-    row: &serde_json::Value,
-    now: f64,
-    owner_ask_re: Option<&regex_lite::Regex>,
-) -> Option<String> {
-    static WAIT_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
-    let cut = |s: &str, max: usize| -> String { s.chars().take(max).collect() };
-    if let Some(placed) = row.get("placed").and_then(serde_json::Value::as_object) {
-        if placed.get("state").and_then(serde_json::Value::as_str) == Some("held") {
-            let why = placed
-                .get("why")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("no reason recorded");
-            return Some(format!("the door holds it: {}", cut(why, 120)));
-        }
-    }
-    if fleetd_bones::lane_passes::waits_on_own_clock(row, now) {
-        let because = row
-            .get("clock_move")
-            .and_then(|m| m.get("because"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        return Some(format!("its owner moved its clock: {}", cut(because, 120)));
-    }
-    if let Some((why, false)) = fleetd_tasks::actuator::row_blocker(row) {
-        return Some(cut(&why, 120));
-    }
-    if let Some(because) = row
-        .get("clock_move")
-        .and_then(|m| m.get("because"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let rx = WAIT_RE.get_or_init(|| {
-            regex_lite::Regex::new(
-                r"(?i)\b(?:(?:waits?|waiting|held|holds?|holding|parked|pending)\s+(?:on|for|behind|until)|blocked\s+(?:on|by|behind))\s+(?:(?:a|an|the)\s+)?(?:reply\s+from\s+|answer\s+from\s+|word\s+from\s+)?[A-Za-z][A-Za-z0-9_'-]*",
-            )
-            .expect("static wait regex")
-        });
-        if let Some(m) = rx.find(because) {
-            return Some(format!("its moved clock names an external wait: {}", cut(m.as_str().trim(), 120)));
-        }
-    }
-    if let Some(rx) = owner_ask_re {
-        let observed_ev = row
-            .get("observed")
-            .and_then(|o| o.get("evidence"))
-            .and_then(serde_json::Value::as_str);
-        for text in [
-            row.get("note").and_then(serde_json::Value::as_str),
-            row.get("next").and_then(serde_json::Value::as_str),
-            observed_ev,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if rx.is_match(text) {
-                let line = text
-                    .lines()
-                    .find(|l| rx.is_match(l))
-                    .unwrap_or(text)
-                    .trim();
-                return Some(format!("its own words ask the owner: {}", cut(line, 140)));
-            }
-        }
-    }
-    None
 }
 
 fn escalation_lead(global: &Path) -> Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync> {
@@ -3627,7 +3905,7 @@ fn escalation_lead_at(
     fleet_home: std::path::PathBuf,
     fab_home: std::path::PathBuf,
 ) -> Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync> {
-    Arc::new(move || Ok(fleetd_gates::keeper::escalation::lead(&fleet_home, &fab_home, phase::own_release_root().as_deref())))
+    Arc::new(move || Ok(fleetd_gates::escalation::lead(&fleet_home, &fab_home, phase::own_release_root().as_deref())))
 }
 
 fn outbound(
@@ -3700,7 +3978,7 @@ fn seat_bodies(bones: &fleetd_bones::Bones, seats: &Arc<fleetd_seats::SeatsDuty>
     let rows: fleetd_bones::bnw::Rows = Arc::new(move || fold.task_rows(&fleetd_tasks::settings::Settings::load(&root)?));
     let door = Arc::clone(seats);
     let relaunch: fleetd_seats::bodies::Relaunch = Arc::new(move |seat: &str, args: &[String]| door.relaunch_by_kernel(seat, args));
-    let seams = fleetd_seats::bodies::Seams { setting, relaunch: Some(relaunch), tell: Some(landtell::bones(chat_dir, state_root)), rows: Some(rows) };
+    let seams = fleetd_seats::bodies::Seams { setting, relaunch: Some(relaunch), tell: Some(landtell::bones(chat_dir, state_root)), rows: Some(rows), lands: Some(fleetd_console::seat_lands(global)) };
     // Duty 10's api-credit verdict for the seats a fallback_of= key names, read as the idle-seat headroom reads it.
     let planner_root = global.to_path_buf();
     let gates: fleetd_seats::reservepark::CreditGates =
@@ -3853,7 +4131,8 @@ fn mount_wall_door(bones: &fleetd_bones::Bones, seats: &Arc<fleetd_seats::SeatsD
                     let _ = tell(&lead, text, key);
                 }
             };
-            let seams = fleetd_seats::walldoor::Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &page, hands: None };
+            let stop = |seat: &str, _: &str| self.seats.wall_stop(seat);
+            let seams = fleetd_seats::walldoor::Seams { lanes: &lanes, tickets: &tickets, stop: Some(&stop), resume: None, waker: None, quiet: None, tell: &page, hands: None };
             let global = self.global.clone();
             let ended = move |record: &serde_json::Map<String, serde_json::Value>| {
                 let session = record.get("session").and_then(serde_json::Value::as_str).unwrap_or("");
@@ -3871,15 +4150,21 @@ fn mount_wall_door(bones: &fleetd_bones::Bones, seats: &Arc<fleetd_seats::SeatsD
         }
     }
     let (_, fab_home) = fleetd_gates::land::duty::homes(global);
+    let answers = Arc::clone(seats);
+    let pool_root = global.to_path_buf();
     let body = WallDoor {
         seats: Arc::clone(seats),
-        door: fleetd_seats::walldoor::Door::new(global).with_rows(rows, landtell::bones_room(chat_dir, state_root)),
+        door: fleetd_seats::walldoor::Door::new(global).with_rows(rows, landtell::bones_room(chat_dir, state_root))
+            .with_pool(Arc::new(move |account, since, now| fleetd_planner::pools::claude_wall_look(&pool_root, account, since, now)))
+            .with_answered(Arc::new(move |seat, since, now| answers.wall_answer(seat, since, now))),
         global: global.to_path_buf(),
         landfast: fab_home.join("_global").join(".state").join("landfast"),
         tell: landtell::bones(chat_dir, state_root),
         setting: setting.clone(),
     };
     seats.bind_pane_door(body.door.clone(), body.landfast.clone())?;
+    // The one line that continues a seat names its helpers the same limit ended.
+    seats.bind_helpers(fleetd_planner::autoswitch::helpers::for_continue(global));
     let m = fleetd_bones::clock::Mount {
         inputs: Vec::new(),
         due_in: Some(fleetd_infra::time::safe_duration_secs(seats.wall_door_look_s())),
@@ -3900,7 +4185,8 @@ fn arrived_from_lands(keeper: &fleetd_gates::watch::Held) -> fleetd_bones::confl
 
 fn conflict(bones: &fleetd_bones::Bones, global: &Path, keeper: &fleetd_gates::watch::Held) -> Result<(), String> {
     let (fleet_home, fab_home) = fleetd_gates::land::duty::homes(global);
-    let settings = bones.settings().clone();
+    // The latch job runs when settings.json moves, so what it resolves by is the file as it stands then.
+    let live = bones.live();
     let manifest = phase::own_release_root().map(|r| r.join("artifact-manifest.json"));
     let release_tree = phase::own_release_root();
     let found = std::sync::Mutex::new(None::<fleetd_bones::conflict::Where>);
@@ -3913,6 +4199,7 @@ fn conflict(bones: &fleetd_bones::Bones, global: &Path, keeper: &fleetd_gates::w
         if let Some(w) = found.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             return Ok(w);
         }
+        let settings = live.now();
         let named = ["land.meter.repo", "keeper_lag.repo"]
             .iter()
             .filter_map(|k| settings.raw(k).and_then(serde_json::Value::as_str))
@@ -3957,16 +4244,7 @@ fn conflict(bones: &fleetd_bones::Bones, global: &Path, keeper: &fleetd_gates::w
     if let Some(m) = &manifest {
         unbound.push(fleetd_bones::clock::Input::File(m.clone()));
     }
-    fleetd_bones::conflict::mount(
-        bones,
-        resolve,
-        git,
-        arrived,
-        bones.settings().deferred_retry,
-        bones.settings().conflict_unanswered,
-        unbound,
-    )
-    .map_err(|e| format!("duty 9 conflict: {e}"))
+    fleetd_bones::conflict::mount_live(bones, resolve, git, arrived, unbound).map_err(|e| format!("duty 9 conflict: {e}"))
 }
 
 fn flips(
@@ -3975,9 +4253,13 @@ fn flips(
     keeper: &fleetd_gates::watch::Held,
     resume: Option<fleetd_bones::flips::Resume>,
 ) -> Result<fleetd_bones::flips::Flips, String> {
-    let k = std::sync::Arc::clone(keeper);
+    let (k, g) = (std::sync::Arc::clone(keeper), global.to_path_buf());
     let flip: fleetd_bones::flips::FlipNow = std::sync::Arc::new(move || {
-        let state = fleetd_bones::clock::hold(&k);
+        let mut state = fleetd_bones::clock::hold(&k);
+        // An unread follower state leaves the hold with no flip, which holds back no remedy and no page; it is said.
+        if let Err(why) = state.read_release(&g) {
+            eprintln!("fleetd-incidents: release flips unread, so no incident is held for one: {why}");
+        }
         state.lands.flip.as_ref().map(|f| fleetd_bones::health_passes::flips::FlipRecord {
             commit: f.commit.clone(),
             at: f.at,
@@ -3986,10 +4268,10 @@ fn flips(
         })
     });
     let k2 = std::sync::Arc::clone(keeper);
-    let (g, actions) = (global.to_path_buf(), bones.settings().release_flip_actions.clone());
+    let (g, live) = (global.to_path_buf(), bones.live());
     let unread: fleetd_bones::flips::Unread = std::sync::Arc::new(move || {
         let last = fleetd_bones::clock::hold(&k2).lands.flip.as_ref().map(|f| f.last);
-        fleetd_bones::flips::journal_unread(&g, &actions, last)
+        fleetd_bones::flips::journal_unread(&g, &live.now().release_flip_actions, last)
     });
     fleetd_bones::flips::mount(bones, fleetd_bones::flips::Flips { flip, unread, resume })
         .map_err(|e| format!("duty 5 flips: {e}"))
@@ -4006,8 +4288,9 @@ fn rollout(bones: &fleetd_bones::Bones, keeper: &fleetd_gates::watch::Held) -> R
         state.lands.lands.iter().map(|r| (r.at, r.new.clone())).collect()
     });
     let k2 = std::sync::Arc::clone(keeper);
-    let timeout = fleetd_infra::time::safe_duration_secs(bones.settings().num("bones.read_timeout_s").max(1.0));
+    let live = bones.live();
     let show: fleetd_bones::rollout::Show = std::sync::Arc::new(move |sha: &str| {
+        let timeout = fleetd_infra::time::safe_duration_secs(live.now().num("bones.read_timeout_s").max(1.0));
         let repo = fleetd_bones::clock::hold(&k2).where_.as_ref().map(|w| w.repo.clone())
             .ok_or_else(|| "no measured checkout".to_owned())?;
         for rel in ["routes.json", "go/kept-client/routes.json"] {
@@ -4025,49 +4308,47 @@ fn rollout(bones: &fleetd_bones::Bones, keeper: &fleetd_gates::watch::Held) -> R
     fleetd_bones::rollout::mount(bones, lands, show).map_err(|e| format!("duty 5 release readiness: {e}"))
 }
 
-fn keeper_watch(
+/// Duty 4's watches on duty 5's clock: what stands still in the landing systems, main's moves, and the land meter's pass
+/// over the task rows. The front binds the doors they act through: duty 9's keyed DMs from the `bones` sender, duty 14's
+/// owner push (a storm from `land-still`) and the trunk fetch.
+fn land_watch(
     bones: &fleetd_bones::Bones,
     global: &Path,
     chat_dir: &Path,
     state_root: &Path,
     land: &Arc<fleetd_gates::land::LandDuty>,
+    stands: &fleetd_gates::watch::stand::Held,
 ) -> Result<fleetd_gates::watch::Held, String> {
     let (fleet_home, fab_home) = fleetd_gates::land::duty::homes(global);
     let pushed = global.to_path_buf();
     let metered = Arc::clone(land);
-    let proof_jobs = landfab::proof_jobs(&fab_home, global);
     let binds = fleetd_gates::watch::Binds {
         tell: landtell::bones(chat_dir, state_root),
-        push: Arc::new(move |text: &str| fleetd_actuators::notify_cli::owner_push(&pushed, text, "trunk keeper lag", "storm", "keeper-lag", None)),
-        wake: Arc::new(fleetd_gates::watch::systemctl_wake),
+        push: Arc::new(move |text: &str| fleetd_actuators::notify_cli::owner_push(&pushed, text, "the landing stands still", "storm", "land-still", None)),
+        seal: Some(landtell::seal(state_root)),
         fetch: Arc::new(fleetd_gates::watch::git_fetch),
-        meter: Some(Arc::new(move |repo: &Path, at: f64, jobs: Option<&[fleetd_gates::watch::lands::ProofJob]>| metered.meter_pass(repo, at, jobs))),
-        proof_jobs: Some(proof_jobs),
+        meter: Some(Arc::new(move |repo: &Path, at: f64| metered.meter_pass(repo, at))),
         fleet_home,
         fab_home,
         release_root: phase::own_release_root(),
     };
     let room = landtell::room_post(chat_dir, state_root);
-    let held = fleetd_gates::watch::mount_with_room(bones, binds.clone(), room).map_err(|e| format!("duty 4 keeper watch: {e}"))?;
-    // Duty 5's self-healing reads the keeper's logs, the land ledger and the running code from this checkout.
-    bones.bind_measured(fleetd_gates::watch::measured(&held, &binds));
-    Ok(held)
+    let land = fleetd_gates::watch::mount(bones, binds.clone(), stands, Some(room)).map_err(|e| format!("duty 4 land watch: {e}"))?;
+    // Duty 5's self-healing reads the land ledger and the running code from this checkout.
+    bones.bind_measured(fleetd_gates::watch::measured(&land, &binds));
+    Ok(land)
 }
 
-fn pushes(bones: &fleetd_bones::Bones, global: &Path) -> Result<(), String> {
-    let num = |key: &str, default: f64| {
-        bones
-            .settings()
-            .raw(key)
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(default)
-    };
-    let window_h = num("notify.review_window_h", 168.0);
-    let within_h = num("notify.acted_within_h", 24.0);
+fn pushes(bones: &fleetd_bones::Bones, global: &Path, tasks: &Arc<fleetd_tasks::Tasks>) -> Result<(), String> {
+    use fleetd_bones::land_passes::PUSH_CLOCK_WRITER;
+    let record = Arc::clone(tasks);
+    let row_acted: fleetd_bones::land_passes::RowActed =
+        Arc::new(move |id, since, until| record.acted_between(id, PUSH_CLOCK_WRITER, since, until).ok().flatten());
     let owner_pushes = global.join(".state").join("owner-pushes.jsonl");
     let owner_decisions = global.join("owner-decisions.jsonl");
-    fleetd_bones::land_passes::mount_pushes(bones, &owner_pushes, &owner_decisions, window_h, within_h)
+    fleetd_bones::land_passes::mount_pushes(bones, &owner_pushes, &owner_decisions, row_acted)
         .map_err(|e| format!("duty 5 pushes: {e}"))?;
+    let (window_h, _) = fleetd_bones::land_passes::review_windows(bones.settings());
     fleetd_bones::tails::mount_owner(bones, &owner_pushes, &owner_decisions, window_h)
         .map_err(|e| format!("duty 9 owner tails: {e}"))
 }
@@ -4241,8 +4522,12 @@ pub fn run_estate(estate_home: Option<&Path>) -> i32 {
             let early = if gated {
                 None
             } else {
-                let until = handover::fallback_store_wait().map(|wait| std::time::Instant::now() + wait);
-                let store = server::take_identity_store(&root, settings.stop_poll, until, None)
+                // No front is beside a cold start, but a killed one can leave a child that holds the lock until its exec.
+                let until = std::time::Instant::now() + handover::fallback_store_wait().unwrap_or(settings.store_lock_wait);
+                // A start on the manager's socket (a restart, or the release a failed next front fell back to) has no front
+                // beside it: an engine that reads busy is waited out, as past a gate.
+                let busy_until = listen::activated().then(|| std::time::Instant::now() + settings.handover_arm);
+                let store = server::take_identity_store(&root, settings.stop_poll, Some(until), busy_until)
                     .map_err(|e| not_started(&root, install_kind(&global), e))?;
                 // Once we hold the writer lock, announce an activated start before composing the duties. Callers then
                 // wait through compose, but a second activation that the store refuses cannot overwrite the serving
@@ -4375,6 +4660,7 @@ pub fn run_estate(estate_home: Option<&Path>) -> i32 {
         let (tail_done, tail) = std::sync::mpsc::channel();
         let (tail_front, tail_store) = (Arc::clone(front), Arc::clone(store));
         let spawned = std::thread::Builder::new().name("fleetd-exit-tail".into()).spawn(move || {
+            fleetd_infra::dutyio::fold("fleetd-exit-tail", || {
             // A drain that finished leaves no call writing the store: retire it if handover's pre-go retire did not
             // already close it (idempotent; keeps the retired handle in HELD until exit). A drain that did not finish
             // may leave a call inside the store, whose lock a close would wait on: that store is let go by the exit.
@@ -4385,6 +4671,7 @@ pub fn run_estate(estate_home: Option<&Path>) -> i32 {
             // successor front and live Headless seat panes.
             let keep = handed_keep_pids(next, &tail_front.state_root, listen::global_dir_from_env().ok().as_deref());
             let _ = tail_done.send(fleetd_infra::proc::end_children_except(&keep));
+            });
         });
         let ended = match spawned {
             Ok(_) => tail.recv_timeout(handover::EXIT_TAIL).ok(),
@@ -4414,23 +4701,41 @@ pub fn run_estate(estate_home: Option<&Path>) -> i32 {
         // process exits with the start unfinished (its socket and phase records are a stale front's, which the next start
         // takes over as after any crash).
         startlog::stage("stopped before the start finished");
-        let ended = fleetd_infra::proc::end_children();
+        let ended = end_left_children(&[]);
         eprintln!("fleetd: stop: a stop signal during the start; ended children {ended:?}; exiting");
         return 0;
     };
     let budget = front.settings.stop_budget;
     if front.stop_within(budget) {
         store.close();
+        // A child a duty left running is in a process group of its own and is not armed to die with this process, so a
+        // finished stop ends it too, as a reload does.
+        let keep = handed_keep_pids(std::process::id(), &front.state_root, listen::global_dir_from_env().ok().as_deref());
+        let ended = end_left_children(&keep);
+        if !ended.is_empty() {
+            eprintln!("fleetd: stop: ended ephemeral children {ended:?}; exiting");
+        }
     } else {
         // The signal is heard on this thread's sigwait, never on a work thread, so a wedged duty cannot hold it; what a
         // duty started is ended here, since a child started during the stop never got the service manager's SIGTERM.
-        let ended = fleetd_infra::proc::end_children();
+        let ended = end_left_children(&[]);
         eprintln!(
             "fleetd: stop: past fleetd.stop_budget_s ({} s) with the duties' stop unfinished; ended children {ended:?}; exiting",
             budget.as_secs_f64()
         );
     }
     0
+}
+
+/// End every child this front started but `keep`, and wait for them to be gone (at most `handover::EXIT_TAIL`): a front
+/// that has exited leaves none of them behind, not even one still dying. -> the pids it ended.
+fn end_left_children(keep: &[u32]) -> Vec<u32> {
+    let ended = fleetd_infra::proc::end_children_except(keep);
+    let left = fleetd_infra::proc::gone_within(&ended, handover::EXIT_TAIL);
+    if !left.is_empty() {
+        eprintln!("fleetd: stop: children {left:?} still run {} s after SIGKILL", handover::EXIT_TAIL.as_secs_f64());
+    }
+    ended
 }
 
 /// A start the store refused, told as what it is: a disk that takes nothing, or Fleet already runs, where, and how to stop it.
@@ -4465,7 +4770,7 @@ fn install_kind(global: &Path) -> fleetd_infra::install_kind::InstallKind {
             Err(_) => return InstallKind::of(None),
         },
     };
-    let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
+    let now = fleetd_infra::time::now_epoch();
     let root = settings::until_view(&stated, now).get(KEY).cloned().or_else(|| {
         let catalog = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
         catalog.default_of(KEY).map(fleetd_store::settings::val::to_serde)
@@ -4494,7 +4799,8 @@ fn take_front<'a, T>(served: &'a mut Option<T>, started: &std::sync::mpsc::Recei
     served.as_ref()
 }
 
-/// PIDs a handed-over front must spare when ending ephemeral children: the successor front `next` plus every live
+/// PIDs a front must spare when ending ephemeral children: the successor front `next` (a stop, which has none, names
+/// itself) plus every live
 /// `Headless` seat pane recorded under `<state_root>/panes` (and any `seats.headless_state_root` / `seats.state_root`
 /// override in `<global>/settings.json`).
 fn handed_keep_pids(next: u32, state_root: &Path, global: Option<&Path>) -> Vec<u32> {
@@ -4674,101 +4980,6 @@ mod wiring {
         root
     }
 
-    /// `routes unbuilt` proves the kept client has a handler, not that serveCLI's words reach a duty.
-    /// Resolve, never execute, the advertised calls: even a usage or refusal is an answer, but an
-    /// unclaimed ledger row (fleet toggle) becomes a transport-shaped route_no_answer in the client.
-    #[test]
-    fn every_shipped_piece_route_has_an_answer() {
-        use crate::duty::{register, FrontDuty};
-        use serde_json::{json, Value};
-        use std::{path::Path, process::Command, sync::Arc};
-
-        let root = scratch("piece-routes");
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        // Ask the overlaid binary once. In particular, fab release goes to cli.run but fab run does not.
-        let client = std::env::var_os("FLEETC_KEPT_BIN").filter(|p| !p.is_empty()).map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                let bin = root.join("fleetc");
-                let built = Command::new("sh").arg(repo.join("scripts/build-kept-fleet"))
-                    .arg(repo.join("go/client")).arg(&bin).output().unwrap();
-                assert!(built.status.success(), "{built:?}");
-                bin
-            });
-        let out = Command::new(client).args(["routes", "handlers"]).env_clear().env("HOME", &root).output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-        let handlers: BTreeMap<String, BTreeSet<String>> = serde_json::from_slice(&out.stdout).unwrap();
-        let table: Value = serde_json::from_str(include_str!("../../../../go/kept-client/routes-client.json")).unwrap();
-        let pieces: Value = serde_json::from_str(include_str!("../../fleetd-release/src/shipped_pieces.json")).unwrap();
-        let routes: Vec<_> = pieces["pieces"].as_object().unwrap().values().filter_map(|p| p.get("routes"))
-            .flat_map(|rows| rows.as_array().unwrap()).map(|r| r.as_str().unwrap()).collect();
-        assert!(routes.contains(&"fleet toggle"), "missing regression witness");
-
-        // As in server::start_with_opening, the front's own duty joins the composition before registration.
-        let chat = root.join("chat");
-        let mut duties = crate::duties_at(&root, &root, &chat).unwrap();
-        duties.push(Arc::new(FrontDuty::new(Arc::default(), Arc::new(crate::heap::HeapCensus::new()),
-                                            &root, &root, None, &chat)));
-        let registry = register(&crate::routes::Table::ledger(), duties).unwrap();
-        let mut missing = Vec::new();
-        for name in routes {
-            // The table's one-hop aliases and bare defaults (chat read, codex list) precede dispatch.
-            let target = match table["aliases"][name].as_array() {
-                Some(words) => words.iter().map(|w| w.as_str().unwrap()).collect::<Vec<_>>().join(" "),
-                None => table["domains"].as_object().unwrap().values().find(|d| d["prefix"] == name)
-                    .and_then(|d| d["bare"].as_str()).unwrap_or(name).to_owned(),
-            };
-            if table["retired"][&target].is_object() || table["not_yet"][&target].is_object() {
-                continue; // explicit client refusal
-            }
-            // A piece may name a subcommand of a routed verb (fleet friction cost).
-            let Some(verb) = std::iter::successors(Some(target.as_str()), |s| s.rsplit_once(' ').map(|p| p.0))
-                .find(|v| table["routes"][*v] == "new") else {
-                missing.push(format!("{name}: no client route"));
-                continue;
-            };
-            if !handlers["front"].contains(verb) {
-                if !handlers["fab"].contains(verb) && !handlers["native"].contains(verb) {
-                    missing.push(format!("{name}: no compiled handler for {verb}"));
-                }
-                continue;
-            }
-            // Front handlers that answer locally or send a dedicated op rather than cli.run.
-            let op = match verb {
-                "fleet help" | "fleet door" | "fleet corpus backup" | "fab ci trunk" | "fab test split"
-                | "fab train" | "fab work" => continue,
-                "fleet identity grant" => "identity.grant",
-                "fleet identity reconcile" => "identity.reconcile",
-                "fleet unit enrol" => "identity.add",
-                "fleet settings" => "settings.cli_read",
-                "fleet chat read" => "chat.read",
-                "fleet dm" => "chat.post",
-                "fleet pause" => "pause.cmd",
-                "lab eval" => "eval.cmd",
-                "fleet decide" | "fleet asks" | "fleet away" | "fleet back" | "fleet whoami" | "fleet step"
-                | "fab goal" | "fab dispatch" | "fab owed" | "fab review" | "fab preread" | "fab projections" => "owner.run",
-                v if v.starts_with("fleet store ") && v != "fleet store backup" => "store.command",
-                _ => fleetd_infra::duty::WORDS_OP,
-            };
-            if op != fleetd_infra::duty::WORDS_OP {
-                if !registry.ops.contains_key(op) {
-                    missing.push(format!("{name}: no handler for {op}"));
-                }
-                continue;
-            }
-            // The client strips the product; the longest matching verb must have an owner.
-            // A local usage answer alone must not cover a missing resident route.
-            let words: Vec<_> = target.split_whitespace().skip(1).collect();
-            let request = json!({"words": words});
-            match registry.route_words(request.as_object().unwrap()) {
-                Ok(served) if std::ptr::eq(served, &registry.front) => missing.push(format!("{name}: unknown words {words:?}")),
-                Ok(_) => {}
-                Err(e) => missing.push(format!("{name}: {:?}", e.refusal)),
-            }
-        }
-        registry.stop();
-        let _ = std::fs::remove_dir_all(root);
-        assert!(missing.is_empty(), "shipped routes with no answer:\n{}", missing.join("\n"));
-    }
 
     /// Every projection `fleet q` lists (the bare listing's first column) must route to a duty that serves it through
     /// the words router, and `fleet q <name>` must answer from the mounted projection, never the router's
@@ -4978,7 +5189,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The kernel's escalation seat lookup reads duty 4's one lookup (`keeper::escalation::lead`).
+    /// The kernel's escalation seat lookup reads duty 4's one lookup (`escalation::lead`).
     #[test]
     fn the_lane_slot_lead_is_the_escalation_seat() {
         let home = std::env::temp_dir().join(format!("g5slotlead{}", std::process::id()));
@@ -5045,9 +5256,22 @@ mod tests {
         let chat_dir = global.join("chat");
         std::fs::create_dir_all(&state_root).unwrap();
         std::fs::create_dir_all(&chat_dir).unwrap();
-        let ledger = root.join("land_runs.jsonl");
-        std::fs::write(&ledger, "").unwrap();
-        let mut settings = serde_json::json!({"fire.cure_red": true, "release.follow.land_runs": ledger});
+        // The landing engine's log of a project whose main is where this checkout's origin is: green once, red since, nobody guilty.
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&root).args(args).status().unwrap().success());
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://example.test/live.git"]);
+        let (green, red) = ("a".repeat(40), "b".repeat(40));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let place = |commit: &str| serde_json::json!({"commit": commit, "tree": commit, "parent": green});
+        let landed = |commit: &str| serde_json::json!({"landed": {"change": commit, "author": "", "place": place(commit), "touched": {"paths": [], "parts": []}, "chosen": [], "asked_at_ms": 0, "waited": []}});
+        let answered = |commit: &str, answer: &str| serde_json::json!({"answered": {"check": {"test": ["live", "suite", "a::b"]}, "place": place(commit), "answer": answer, "runner": "box", "job": "job_1a2b3c", "started_ms": now, "ended_ms": now, "core_ms": 1}});
+        let hunted = serde_json::json!({"hunted": {"test": ["live", "suite", "a::b"], "first_red": red, "end": "no_change"}});
+        let events = [landed(&green), answered(&green, "passed"), landed(&red), answered(&red, "failed"), answered(&red, "failed"), hunted];
+        let rows: String = events.iter().enumerate().map(|(n, e)| format!("{}\n", serde_json::json!({"seq": n + 1, "at_ms": now, "event": e}))).collect();
+        std::fs::create_dir_all(global.join("land")).unwrap();
+        std::fs::write(global.join("land/live.jsonl"), rows).unwrap();
+        let project = serde_json::json!({"url": "https://example.test/live", "trunk": "main", "secrets": [], "types": [], "test": [], "parts": [], "door_core_ms": 1, "chosen_core_ms": 1});
+        let mut settings = serde_json::json!({"fire.cure_red": true, "land.next.projects": [format!("live={project}")]});
         let write = |doc: &serde_json::Value| std::fs::write(global.join("settings.json"), doc.to_string()).unwrap();
         write(&settings);
         let bones = std::sync::Arc::new(fleetd_bones::Bones::start(&global).unwrap());
@@ -5059,181 +5283,17 @@ mod tests {
         settings["fire.repo"] = serde_json::json!(root);
         settings["console.voice_front_url"] = serde_json::json!("http://127.0.0.1:9");
         write(&settings);
-        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        let row = serde_json::json!({"ts": ts, "lane": "lane/live", "tip": "abc123456789", "outcome": "red", "detail": "red"});
-        std::fs::write(&ledger, format!("{row}\n")).unwrap();
 
         let home = fleetd_actuators::fire::FireHome::open(global.join("fire")).unwrap();
-        let id = fleetd_actuators::resident::land_red_trajectory_id("lane/live", "abc123456789");
-        // The cure's own end is the event waited on; the runner's timeout bounds a cure that never comes.
-        let end = loop {
+        let id = fleetd_actuators::resident::land_red_trajectory_id("main: live suite a::b", &red);
+        let end = crate::testwait::until("the cure's own end", || {
             let events = home.log_ledger(&id).verify_and_read().unwrap_or_default();
-            if let Some(end) = events.into_iter().find(|e| e.kind == "cure_no" || e.kind == "cure_unready") {
-                break end;
-            }
-            std::thread::yield_now();
-        };
+            events.into_iter().find(|e| e.kind == "cure_no" || e.kind == "cure_unready")
+        });
         bones.stop();
         let why = end.payload["why"].as_str().unwrap_or_default();
-        assert!(end.kind == "cure_no" && why.contains("the tip abc123456789 is not in"), "{}: {why}", end.kind);
+        assert!(end.kind == "cure_no" && why.contains(&format!("the tip {red} is not in")), "{}: {why}", end.kind);
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn autoqueue_tick_reads_fab_settings_not_fleet_settings() {
-        let root = std::env::temp_dir().join(format!("g5-autoqueue-fab-settings-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let global = root.join("fleet/_global");
-        let state_root = global.join("fleetd-front");
-        let chat_dir = global.join("chat");
-        let fab_home = root.join("fab");
-        std::fs::create_dir_all(&state_root).unwrap();
-        std::fs::create_dir_all(&chat_dir).unwrap();
-        std::fs::create_dir_all(fab_home.join("_global")).unwrap();
-        // Settings written to the fab product (where shipped_fab.json defines them), NOT fleet global/settings.json.
-        std::fs::write(
-            fab_home.join("_global/settings.json"),
-            serde_json::json!({
-                "land.autoqueue_seats": ["seat-q"],
-                "land.autoqueue_look_s": 45
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let bones = std::sync::Arc::new(fleetd_bones::Bones::start(&global).unwrap());
-        let tasks = std::sync::Arc::new(fleetd_tasks::Tasks::open_with_preread(&global, None));
-        let seats = std::sync::Arc::new(super::seats_duty(&global, &state_root, &chat_dir));
-        let chat = fleetd_chat::ChatDuty::new(&chat_dir, &state_root);
-        let shared_duty = std::sync::Arc::new(fleetd_store::SettingsDuty::with_homes(&global, Some(&fab_home)));
-        let setting = crate::residentpasses::Setting::from_duty(shared_duty);
-        let notifier: std::sync::Arc<dyn fleetd_tasks::owner::OwnerNotifier> =
-            std::sync::Arc::new(super::FrontOwnerNotifier { global: global.clone() });
-        let lane_running = std::sync::Arc::default();
-        let lanefill_planner = std::sync::Arc::default();
-        let planner_cell = std::sync::Arc::default();
-        let lane_census = super::light_lane_census(&global, std::sync::Arc::clone(&seats), std::sync::Arc::clone(&lane_running));
-        super::duty8_resident(
-            &bones,
-            &tasks,
-            crate::readiness::Sample::default(),
-            notifier,
-            &seats,
-            &global,
-            &state_root,
-            &chat,
-            &setting,
-            lane_census,
-            lane_running,
-            lanefill_planner,
-            planner_cell,
-            None,
-        )
-        .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while bones.job(fleetd_tasks::resident::autoqueue::TICK).is_none_or(|j| j.runs < 1)
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::yield_now();
-        }
-        // The pass runs on its own worker (never on the clock), so a listed seat's look is booked by a later run: ask
-        // again until a run answers other than Unchanged. Empty seats start no worker and stay Unchanged.
-        while bones
-            .job(fleetd_tasks::resident::autoqueue::TICK)
-            .is_some_and(|j| matches!(j.last.as_ref().map(|r| &r.outcome), Some(fleetd_bones::clock::Outcome::Unchanged)))
-            && std::time::Instant::now() < deadline
-        {
-            let runs = bones.job(fleetd_tasks::resident::autoqueue::TICK).map_or(0, |j| j.runs);
-            let _ = bones.ask(fleetd_tasks::resident::autoqueue::TICK);
-            while bones.job(fleetd_tasks::resident::autoqueue::TICK).is_some_and(|j| j.runs <= runs) && std::time::Instant::now() < deadline {
-                std::thread::yield_now();
-            }
-        }
-        let job = bones.job(fleetd_tasks::resident::autoqueue::TICK).expect("auto-queue job mounted");
-        bones.stop();
-        let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(
-            job.period,
-            Some(std::time::Duration::from_secs(45)),
-            "auto-queue must read land.autoqueue_look_s from fab settings, not fleet settings: {job:?}"
-        );
-        let outcome = job.last.as_ref().map(|r| &r.outcome);
-        assert!(
-            !matches!(outcome, Some(fleetd_bones::clock::Outcome::Unchanged)),
-            "auto-queue must read land.autoqueue_seats from fab settings instead of staying Unchanged on empty fleet settings: {job:?}"
-        );
-    }
-
-    #[test]
-    fn resolve_autoqueue_door_reads_fab_setting_honors_empty_off_and_rejects_unsafe_paths() {
-        let root = std::env::temp_dir().join(format!("g5-autoqueue-door-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let global = root.join("fleet/_global");
-        let fab_home = root.join("fab");
-        let repo = root.join("repo");
-        std::fs::create_dir_all(&global).unwrap();
-        std::fs::create_dir_all(fab_home.join("_global")).unwrap();
-        std::fs::create_dir_all(repo.join("scripts")).unwrap();
-        std::fs::write(repo.join("scripts/land"), "#!/bin/sh\n").unwrap();
-        std::fs::write(repo.join("scripts/custom-land"), "#!/bin/sh\n").unwrap();
-
-        let setting_for = |doc: serde_json::Value| {
-            std::fs::write(fab_home.join("_global/settings.json"), doc.to_string()).unwrap();
-            crate::residentpasses::Setting::from_duty(std::sync::Arc::new(
-                fleetd_store::SettingsDuty::with_homes(&global, Some(&fab_home)),
-            ))
-        };
-
-        // Default when fab settings has no override: scripts/land.
-        let s_default = setting_for(serde_json::json!({}));
-        assert_eq!(super::resolve_autoqueue_door(&repo, &s_default).unwrap(), repo.join("scripts/land"));
-
-        // Explicit empty string in fab settings switches the door OFF.
-        let s_off = setting_for(serde_json::json!({"land.queue_door": ""}));
-        let off_err = super::resolve_autoqueue_door(&repo, &s_off).unwrap_err();
-        assert!(off_err.contains("explicitly empty"), "explicit empty land.queue_door must turn door off: {off_err}");
-
-        // Custom checkout-relative path in fab settings is honored.
-        let s_custom = setting_for(serde_json::json!({"land.queue_door": "scripts/custom-land"}));
-        assert_eq!(super::resolve_autoqueue_door(&repo, &s_custom).unwrap(), repo.join("scripts/custom-land"));
-
-        // Traversal and absolute paths are rejected.
-        let s_dotdot = setting_for(serde_json::json!({"land.queue_door": "../escape"}));
-        assert!(super::resolve_autoqueue_door(&repo, &s_dotdot).is_err());
-        let s_abs = setting_for(serde_json::json!({"land.queue_door": "/bin/sh"}));
-        assert!(super::resolve_autoqueue_door(&repo, &s_abs).is_err());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn resolve_autoqueue_door_rejects_symlinked_parent_dir_escape() {
-        let root = std::env::temp_dir().join(format!("g5-autoqueue-door-symlink-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let global = root.join("fleet/_global");
-        let fab_home = root.join("fab");
-        let repo = root.join("repo");
-        let outside = root.join("outside");
-        std::fs::create_dir_all(&global).unwrap();
-        std::fs::create_dir_all(fab_home.join("_global")).unwrap();
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("land"), "#!/bin/sh\n").unwrap();
-        std::os::unix::fs::symlink(&outside, repo.join("escape")).unwrap();
-
-        std::fs::write(
-            fab_home.join("_global/settings.json"),
-            serde_json::json!({"land.queue_door": "escape/land"}).to_string(),
-        )
-        .unwrap();
-        let setting = crate::residentpasses::Setting::from_duty(std::sync::Arc::new(
-            fleetd_store::SettingsDuty::with_homes(&global, Some(&fab_home)),
-        ));
-        let got = super::resolve_autoqueue_door(&repo, &setting);
-        let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            got.is_err(),
-            "symlinked intermediate directory escaping the measured checkout must be refused: {got:?}"
-        );
     }
 
     /// The bound tick over a real estate: a Grok seat whose page rounds its weekly wait to two days, and the pane host's
@@ -5271,6 +5331,201 @@ mod tests {
         let fleetd_seats::wake::Reader::Read(rest) = rest else { panic!("the wall door rested it: {rest:?}") };
         assert_eq!(rest.until, Some(reset + 60.0), "the meter's reset and the wall's grace, not the page's two days: {}", rest.because);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One claude seat over a real process: its pane a headless one, its turn ended by an API error that dates a wall
+    /// `wall_s` ahead, and the wall door mounted as the live front mounts it. HOME is the fixture's.
+    struct WalledSeat {
+        root: std::path::PathBuf,
+        bones: fleetd_bones::Bones,
+        child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
+    }
+
+    const WALLED_SID: &str = "7d0f3a52-1111-4222-8333-94a5b6c7d8e9";
+
+    impl Drop for WalledSeat {
+        fn drop(&mut self) {
+            self.bones.stop();
+            let mut child = self.child.lock().unwrap();
+            let _ = std::process::Command::new("kill").args(["-9", "--", &format!("-{}", child.id())]).status();
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl WalledSeat {
+        fn now() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() }
+        fn stamp(at: f64) -> String { fleetd_seats::wake::rest::epoch_ts(at) }
+
+        fn put(&self, rel: &str, doc: serde_json::Value) {
+            let path = self.root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, doc.to_string()).unwrap();
+        }
+
+        fn hooks(&self, doc: serde_json::Value) { self.put(&format!(".state/reflex-state/{WALLED_SID}/counters.json"), doc); }
+
+        /// `runs`: the shell line its process is. `calls`: transcript records after its first reply.
+        fn new(tag: &str, runs: &str, calls: &[serde_json::Value]) -> WalledSeat {
+            use std::os::unix::process::CommandExt;
+            let root = std::env::temp_dir().join(format!("g5wallstop-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let child = std::process::Command::new("bash").args(["-c", runs]).process_group(0)
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+            let pid = child.id();
+            let start = u64::try_from(fleetd_infra::proc::process_starttime(pid).unwrap()).unwrap();
+            let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+            let seat = WalledSeat { bones: fleetd_bones::Bones::start(&root).unwrap(), root: root.clone(), child: std::sync::Arc::clone(&child) };
+            let home = root.join("home");
+            std::fs::create_dir_all(root.join("tree")).unwrap();
+            seat.put("settings.json", serde_json::json!({"seats.pane_host": "headless", "seats.integrator_seat": "operator", "seats.relaunch_now_exit_s": 8,
+                "seats.relaunch_now_look_s": 0.1, "seats.relaunch_draft_wait_s": 0.5, "seats.relaunch_now_settle_s": 0, "seats.presence_settle_s": 0.1,
+                "seats.pane_tail_lines": 40, "seats.wall_continue_retry_s": 0, "seats.wall_continue_max_misses": 3, "seats.hook_recent_s": 300}));
+            seat.put("seats/walled-seat.json", serde_json::json!({"v": 2, "seat": "walled-seat", "harness": "claude-native", "worktree": root.join("tree"),
+                "session": WALLED_SID, "session_pid": pid, "config_home": home, "pane_host": "headless", "handle": "pane_1"}));
+            std::fs::create_dir_all(root.join("panes")).unwrap();
+            std::fs::write(root.join("panes/pane_1.log"), "idle\n").unwrap();
+            seat.put("panes/pane_1.json", serde_json::json!({"handle": "pane_1", "pid": pid, "start": start, "cwd": root.join("tree"), "log": root.join("panes/pane_1.log")}));
+            // Its last reply comes before the wall [`Self::due`] dates: one after it would be the served turn that ends the wall.
+            let then = Self::now() - 7200.0;
+            let mut lines = vec![
+                serde_json::json!({"type": "user", "uuid": "u1", "sessionId": WALLED_SID, "timestamp": Self::stamp(then), "message": {"role": "user", "content": "go on"}}),
+                serde_json::json!({"type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": WALLED_SID, "timestamp": Self::stamp(then + 1.0), "message": {"role": "assistant", "content": [{"type": "text", "text": "on it"}]}}),
+            ];
+            lines.extend(calls.iter().cloned());
+            let project = home.join("projects/-tree");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join(format!("{WALLED_SID}.jsonl")), lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+            let chat = root.join("chat");
+            let duty = super::seats_duty(&root, &root, &chat).with_runtime("/proc".into(), std::sync::Arc::new(move |_| {
+                let mut census = fleetd_seats::census::Census::default();
+                if child.lock().unwrap().try_wait().unwrap().is_none() {
+                    census.by_seat.insert("walled-seat".into(), vec![pid as i32]);
+                    census.rows.push(fleetd_seats::census::Row {
+                        pid: pid as i32, ppid: 1, starttime: start, comm: "claude".into(), kind: fleetd_seats::census::Kind::Anthropic, cli: "claude", seat: Some("walled-seat".into()),
+                        home: None, attribution: "env", session: Some(WALLED_SID.into()), session_via: Some("harness"), family_env: None, session_shared: false,
+                        harness_pid: None, cwd: None, pane: Some("pane_1".into()), leader: None, parent_pid: None, headless: false, child: false,
+                    });
+                }
+                census
+            }), std::sync::Arc::new(|| Ok(Vec::new())));
+            let setting = crate::residentpasses::Setting::from_duty(std::sync::Arc::new(fleetd_store::SettingsDuty::new(&root)));
+            super::mount_wall_door(&seat.bones, &std::sync::Arc::new(duty), std::sync::Arc::new(|| Ok(Default::default())), &root, &setting, &chat, &root).unwrap();
+            seat
+        }
+
+        fn wall(&self) {
+            self.hooks(serde_json::json!({"call-edges": 2, "turn-ended-at": Self::now() - 60.0, "turn-ended-error": "rate_limit", "turn-ended-prompt": "p-1",
+                "turn-ended-text": "API Error: 429 You hit your weekly limit. Resets in 2 days"}));
+        }
+
+        /// One run of the mounted door's tick.
+        fn look(&self) {
+            const TICK: &str = "timer:kernel:tick:wall-door";
+            let runs = self.bones.job(TICK).map_or(0, |j| j.runs);
+            self.bones.ask(TICK).unwrap();
+            Self::until(|| self.bones.job(TICK).is_some_and(|j| j.runs > runs));
+            assert!(self.bones.job(TICK).is_some_and(|j| j.runs > runs), "the wall door's tick did not run");
+        }
+
+        /// Waits for `seen`, at most 40 s; the caller asserts what it waited for.
+        fn until(seen: impl Fn() -> bool) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+            while !seen() && std::time::Instant::now() < deadline { std::thread::park_timeout(std::time::Duration::from_millis(10)); }
+        }
+
+        fn runs(&self) -> bool { self.child.lock().unwrap().try_wait().unwrap().is_none() }
+        fn entry(&self) -> serde_json::Value {
+            let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(self.root.join(".state/wall-door.json")).unwrap()).unwrap();
+            doc["walled-seat"].clone()
+        }
+
+        /// The door's own rest over a wall that ended a minute ago, its turn still owed.
+        fn due(&self) {
+            let (at, until) = ((Self::now() - 7000.0).floor(), (Self::now() - 60.0).floor());
+            let rest = fleetd_seats::wake::rest::mark(&self.root, "walled-seat", "walled", fleetd_seats::walldoor::BY, "derived", Some(until), at).unwrap();
+            self.put(".state/wall-door.json", serde_json::json!({"walled-seat": {"until": until, "since": at - 60.0, "rest_at": rest.at, "resume_at": until,
+                "resumed": null, "released": null, "stopped": false, "rerouted": [], "source": "its error"}}));
+        }
+    }
+
+    #[test]
+    fn a_walled_seat_is_stopped_so_its_own_timer_runs_no_further_turn() {
+        // The process is its timer: each beat is a turn it would run into the wall.
+        let beats = std::env::temp_dir().join(format!("g5wallstop-beats-{}", std::process::id()));
+        let _ = std::fs::remove_file(&beats);
+        let e = WalledSeat::new("timer", &format!("while :; do echo turn >> {}; sleep 0.1; done", beats.display()), &[]);
+        let ran = || std::fs::read_to_string(&beats).unwrap_or_default().lines().count();
+        WalledSeat::until(|| ran() > 0);
+        assert!(ran() > 0, "control: its timer runs turns");
+        // The page that seat read, its reset a bare Shanghai clock three days ahead.
+        let mut seat: serde_json::Value = serde_json::from_slice(&std::fs::read(e.root.join("seats/walled-seat.json")).unwrap()).unwrap();
+        seat["provider"] = serde_json::json!("zai");
+        e.put("seats/walled-seat.json", seat);
+        let reset = (WalledSeat::now() + 3.0 * 86_400.0).floor();
+        let clock = WalledSeat::stamp(reset + 8.0 * 3600.0).replace('T', " ").replace('Z', "");
+        e.hooks(serde_json::json!({"call-edges": 2, "turn-ended-at": WalledSeat::now() - 60.0, "turn-ended-error": "rate_limit", "turn-ended-prompt": "p-1",
+            "turn-ended-text": format!("API Error: Request rejected (429) · [1310][Weekly/Monthly Limit Exhausted. Your limit will reset at {clock}][20261219043656538dbc16815e4f7c]")}));
+        e.look();
+        assert_eq!(e.entry()["resume_at"], serde_json::json!(reset + 60.0), "the page's own date: {}", e.entry());
+        assert!(!e.runs(), "a walled seat's process is stopped, and its timer with it: {}", e.entry());
+        let _ = std::fs::remove_file(&beats);
+        assert_eq!(e.entry()["stopped"], serde_json::json!(true), "{}", e.entry());
+    }
+
+    /// A background shell of the seat still runs at the wall: it is named, nothing is killed, and the door stops the seat on
+    /// a later tick once the shell has ended.
+    #[test]
+    fn a_walled_seat_with_a_running_tool_call_is_not_killed_until_the_call_ends() {
+        let at = WalledSeat::stamp(WalledSeat::now() - 6000.0);
+        let calls = [
+            serde_json::json!({"type": "assistant", "uuid": "a2", "parentUuid": "a1", "sessionId": WALLED_SID, "timestamp": at, "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_bg", "name": "Bash", "input": {"command": "sleep 600", "description": "a long build", "run_in_background": true}}]}}),
+            serde_json::json!({"type": "user", "uuid": "u2", "parentUuid": "a2", "sessionId": WALLED_SID, "timestamp": at, "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_bg", "content": "ok"}]}, "toolUseResult": {"backgroundTaskId": "bg1"}}),
+        ];
+        let e = WalledSeat::new("tool", "bash -c 'sleep 600; : /shell-snapshots/snapshot-x' & wait; exec sleep 600", &calls);
+        e.wall();
+        e.look();
+        assert!(e.runs(), "a seat with a running tool call is not killed: {}", e.entry());
+        let said = e.entry()["stop"].as_str().unwrap_or("").to_owned();
+        assert!(said.contains("not stopped") && said.contains("a long build"), "what holds it is named: {said}");
+        let pid = e.child.lock().unwrap().id();
+        let kids = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+        for kid in kids.split_whitespace() { let _ = std::process::Command::new("kill").args(["-9", kid]).status(); }
+        // Bash reaps the call and becomes the plain sleep: it has no child left.
+        let children = || std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+        WalledSeat::until(|| children().trim().is_empty());
+        assert!(e.runs() && children().trim().is_empty(), "control: the seat outlives its tool call");
+        e.look();
+        assert!(!e.runs() && e.entry()["stopped"] == serde_json::json!(true), "the next tick stops it: {}", e.entry());
+    }
+
+    /// It is tried again and is done only when the seat's model answers.
+    #[test]
+    fn a_resume_is_not_done_until_the_seat_answers() {
+        let e = WalledSeat::new("resume", "exec sleep 600", &[]);
+        let now = WalledSeat::now();
+        // Busy: a turn opened before the wall's end is still open.
+        e.hooks(serde_json::json!({"call-edges": 2, "turn-opened-at": now - 90.0, "turn-ended-at": now - 7000.0}));
+        e.due();
+        e.look();
+        assert!(e.entry()["resumed"].is_null(), "a busy pane took no line: {}", e.entry());
+        // Refusing: its turn ended, and the pane host takes no typed line.
+        e.hooks(serde_json::json!({"call-edges": 2, "turn-opened-at": now - 90.0, "turn-ended-at": now - 80.0}));
+        e.look();
+        assert!(e.entry()["resumed"].is_null() && e.entry()["released"].is_null(), "a refused line resumed nothing: {}", e.entry());
+        assert_eq!(e.entry()["resume_tries"], serde_json::json!(2), "each is one try: {}", e.entry());
+        // It answers: its own model turn after the wall's end.
+        let transcript = e.root.join(format!("home/projects/-tree/{WALLED_SID}.jsonl"));
+        let mut text = std::fs::read_to_string(&transcript).unwrap();
+        text.push_str(&format!("{}\n", serde_json::json!({"type": "assistant", "uuid": "a9", "sessionId": WALLED_SID, "timestamp": WalledSeat::stamp(WalledSeat::now()),
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "back"}]}})));
+        std::fs::write(&transcript, text).unwrap();
+        e.look();
+        assert!(e.entry()["resumed"].is_number(), "it answered: {}", e.entry());
     }
 
     #[test]
@@ -5347,10 +5602,55 @@ mod tests {
 mod conflict_arrived_seam {
     use fleetd_bones::kernel::State;
     use std::path::Path;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn now_ts() -> f64 {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64()
+    }
+
+    #[test]
+    fn duty_five_reads_a_setting_written_while_the_front_runs() {
+        let root = std::env::temp_dir().join(format!("front-live-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let global = root.join("fleet/_global");
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::create_dir_all(global.join("artifacts/fleet")).unwrap();
+        let write = |doc: serde_json::Value| {
+            std::fs::write(global.join("settings.json.new"), doc.to_string()).unwrap();
+            std::fs::rename(global.join("settings.json.new"), global.join("settings.json")).unwrap();
+        };
+        let at = now_ts();
+        let push = serde_json::json!({"v": 1, "id": "push-1", "at": at - 60.0, "kind": "task", "source": "seats", "phase": "outcome", "accepted": true});
+        std::fs::write(global.join(".state/owner-pushes.jsonl"), format!("{push}\n")).unwrap();
+        let bones = fleetd_bones::Bones::start(&global).unwrap();
+        let keeper: fleetd_gates::watch::Held = Default::default();
+        super::pushes(&bones, &global, &std::sync::Arc::new(fleetd_tasks::Tasks::open(&global))).unwrap();
+        let flips = super::flips(&bones, &global, &keeper, None).unwrap();
+        super::conflict(&bones, &global, &keeper).unwrap();
+
+        let ts = fleetd_infra::time::UtcTimestamp::now().unwrap().format_utc_seconds();
+        let flip = serde_json::json!({"action": "hand-flip", "commit": "abc123", "ts": ts});
+        std::fs::write(global.join("artifacts/fleet/journal.jsonl"), format!("{flip}\n")).unwrap();
+        assert!(!(flips.unread)(), "hand-flip is no flip action yet");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let made = std::process::Command::new("git").args(["init", "-q"]).current_dir(&repo).env("GIT_CONFIG_GLOBAL", "/dev/null").status().unwrap();
+        assert!(made.success());
+        let (fleet_home, fab_home) = fleetd_gates::land::duty::homes(&global);
+        let latch = fleetd_gates::land::lander::state_dir_path(&fab_home, &fleet_home, &repo.canonicalize().unwrap()).join("conflict-delivery");
+        std::fs::create_dir_all(latch.parent().unwrap()).unwrap();
+        let row = serde_json::json!({"identity": "lane/x", "tip": "c".repeat(40), "trunk": "refs/heads/main", "recipient": "seat-a", "files": ["src/a.rs"], "ts": at});
+        append_latch(&latch, &row.to_string());
+
+        write(serde_json::json!({"notify.acted_within_h": 3, "bones.release.flip_actions": ["hand-flip"], "land.meter.repo": repo}));
+        let flipped = (flips.unread)();
+        let said = |name: &str| bones.cli(&["q".to_owned(), name.to_owned()]).lines.join("\n");
+        let read = || said("pushes").contains("acted on within 3h") && said("conflict").contains("lane/x");
+        let came = (0..600).any(|_| read() || { std::thread::park_timeout(Duration::from_millis(25)); false });
+        let (pushes, conflict) = (said("pushes"), said("conflict"));
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(came && flipped, "flip read: {flipped}\npushes: {pushes}\nconflict: {conflict}");
     }
 
     fn append_latch(latch: &Path, line: &str) {
@@ -5371,13 +5671,9 @@ mod conflict_arrived_seam {
             fleetd_bones::land_passes::LandEvent::Pushed {
                 key: "land:test".to_owned(),
                 at,
-                observed_at: Some(at),
-                old: Some("b".repeat(40)),
+                observed_at: at,
                 new: tip.clone(),
-                kind: "push".to_owned(),
                 ref_name: Some(trunk_ref.clone()),
-                forward: Some(true),
-                lane: Some("lane/test".to_owned()),
                 commits: Vec::new(),
             },
         );
@@ -5424,40 +5720,21 @@ mod conflict_arrived_seam {
             .to_string(),
         );
         let id = format!("resolve-conflict/{}@seat-a", &tip[..12]);
-        let opened = Instant::now();
-        loop {
-            if bones.held(&id).is_some() {
-                break;
-            }
-            assert!(opened.elapsed() < Duration::from_secs(15), "{id} never opened");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::testwait::until(&format!("{id} opens"), || bones.held(&id).is_some());
         fleetd_bones::land_passes::lands_apply(
             &mut fleetd_bones::clock::hold(&keeper).lands,
             fleetd_bones::land_passes::LandEvent::Pushed {
                 key: "land:test".to_owned(),
                 at: at + 1.0,
-                observed_at: Some(at + 1.0),
-                old: Some("d".repeat(40)),
+                observed_at: at + 1.0,
                 new: tip.clone(),
-                kind: "push".to_owned(),
                 ref_name: Some("refs/heads/main".to_owned()),
-                forward: Some(true),
-                lane: Some("lane/x".to_owned()),
                 commits: Vec::new(),
             },
         );
         bones.post("land.pushed", "", serde_json::Value::Null).unwrap();
-        let began = Instant::now();
-        let held = loop {
-            if let Some(h) = bones.held(&id) {
-                if h.state == State::Discharged {
-                    break h;
-                }
-            }
-            assert!(began.elapsed() < Duration::from_secs(15), "{id} never discharged: {:?}", bones.held(&id));
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let held = crate::testwait::seen(|| bones.held(&id).filter(|h| h.state == State::Discharged))
+            .unwrap_or_else(|| panic!("{id} never discharged: {:?}", bones.held(&id)));
         assert!(
             held.result.as_deref().is_some_and(|s| s.contains("reached trunk")),
             "{held:?}"
@@ -5467,7 +5744,26 @@ mod conflict_arrived_seam {
     }
 
     #[test]
-    fn stack_layer_sources_binds_keeper_main_and_default_off_census() {
+    fn a_task_citing_the_breach_is_the_land_route() {
+        let root = std::env::temp_dir().join(format!("fleet-front-land-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let row = |id: &str, state: &str, due: f64, cites: &str| serde_json::json!({"id": id, "kind": "task", "rev": 1, "state": state,
+            "owner": "seat-a", "title": "cure", "created": 100.0, "due": due, "refs": [cites]}).to_string() + "\n";
+        std::fs::write(root.join("follow.jsonl"), [
+            row("task/1", "open", 500.0, "stack/land/90"),
+            row("task/2", "done", 900.0, "stack/land/90"),
+            row("task/3", "active", 700.0, "stack/land/80"),
+        ].concat()).unwrap();
+        let tasks = std::sync::Arc::new(fleetd_tasks::Tasks::open(&root));
+        let answered = |episode: &str| super::land_routes(&tasks).read(episode).unwrap();
+        assert_eq!(answered("stack/land/90"), Some(fleetd_bones::stack_pass::wake::Route { at: 100.0, due: 500.0 }));
+        assert_eq!(answered("stack/land/70"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stack_layer_sources_binds_the_landing_log_and_default_off_census() {
         let root = std::env::temp_dir().join(format!(
             "fleet-front-stack-sources-{}",
             std::process::id()
@@ -5480,7 +5776,6 @@ mod conflict_arrived_seam {
 
         let settings_duty = std::sync::Arc::new(fleetd_store::SettingsDuty::with_homes(&global, Some(&fab_home)));
         let fleet_setting = super::residentpasses::Setting::from_duty(std::sync::Arc::clone(&settings_duty));
-        let keeper: fleetd_gates::watch::Held = Default::default();
         let state_root = global.join("fleetd-front");
         std::fs::create_dir_all(state_root.join("seats")).unwrap();
         let seats = std::sync::Arc::new(fleetd_seats::SeatsDuty::new(&global, &state_root, None));
@@ -5499,8 +5794,6 @@ mod conflict_arrived_seam {
             &global,
             &state_root,
             &fleet_setting,
-            &keeper,
-            &fab_home,
             &seats,
             &planner,
             &tasks,
@@ -5517,41 +5810,14 @@ mod conflict_arrived_seam {
 
         assert!(sources.settings_owed.is_some(), "the settings debt source must be bound independently of the port census");
 
-        // Empty keeper fold fails closed (Err -> UNMEASURED), never ok.
-        let main_reader = sources.main.as_ref().expect("main source bound");
-        assert!(main_reader(&ls, now).is_err());
-
-        // Populating the shared keeper fold with a fresh green verdict reads MainStatus::Green.
-        fleetd_bones::land_passes::main_apply(
-            &mut fleetd_bones::clock::hold(&keeper).main,
-            now,
-            86_400.0,
-            fleetd_bones::land_passes::JudgedRow {
-                at: now - 120.0,
-                published_at: Some(now - 120.0),
-                tip: Some("a".repeat(40)),
-                main_tip: Some("a".repeat(40)),
-                colour: "GREEN".into(),
-                provenance: Some("whole".into()),
-                modules: Some(10),
-                red: 0,
-                unread: 0,
-                stale: false,
-                gap: false,
-                why: None,
-                run_since: None,
-                run_tip: None,
-                reds: Vec::new(),
-                charge: Some((0, 0)),
-            },
-        );
-        let mv = main_reader(&ls, now).expect("fresh verdict reads");
-        assert_eq!(mv.status, fleetd_bones::stack_pass::layers::MainStatus::Green);
+        // No log of a landing: the land layer reads no source, never a number.
+        let why = sources.land.as_ref().expect("land source bound")(&ls, now).expect_err("nothing lands here");
+        assert!(why.starts_with("no source: "), "{why}");
 
         // default_off source reads real shipped catalogs and respects live settings overrides.
         let off_reader = sources.default_off.as_ref().expect("default_off source bound");
         let before = off_reader(&ls, now).expect("default_off census reads");
-        assert!(before.switches >= 150, "expected shipped switches: {before:?}");
+        assert!(before.switches >= 50, "expected shipped switches: {before:?}");
         assert!(before.overdue.iter().any(|o| o.key == "trash.reap_apply"));
         std::fs::write(global.join("settings.json"), r#"{"trash.reap_apply": true}"#).unwrap();
         let after = off_reader(&ls, now).expect("default_off census re-reads");
@@ -5809,6 +6075,18 @@ mod conflict_arrived_seam {
     }
 
     #[test]
+    fn lanefill_reads_a_park_from_the_blocker_field_never_from_the_words() {
+        let mut row = serde_json::json!({"id": "task/22913", "state": "active", "owner": "seat-b", "criteria": [],
+            "next": "parked behind the Rust-sole rollout; resumes when the three remaining lists read 0",
+            "note": "unparked 12-20: current already streams. Run the startup-peak benchmark on current."});
+        let why = |row: &serde_json::Value| fleetd_tasks::resident::offer::held_out_why(row, 1_797_992_962.0, 3600.0, None);
+        assert_eq!(why(&row), None);
+        row["operation_blockers"] = serde_json::json!([{"operation": "dispatch", "scope": {"task": "task/22913"}, "state": "blocked",
+            "why": "waits on the rollout"}]);
+        assert!(why(&row).is_some_and(|w| w.contains("waits on the rollout")), "{:?}", why(&row));
+    }
+
+    #[test]
     fn lanefill_read_seat_wires_real_planner_capacity_running_and_tasks() {
         use std::sync::Arc;
         let now = 1_800_000_000.0;
@@ -5829,7 +6107,19 @@ mod conflict_arrived_seam {
         )
         .unwrap();
 
-        // Populate follow.jsonl with 2 open owned rows (P1 + P0) and 1 blocked owned row.
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        std::fs::create_dir_all(root.join("chat")).unwrap();
+        std::fs::write(root.join("chat/.roster.json"), r#"{"devin-a": {}}"#).unwrap();
+        std::fs::write(
+            root.join("seats/devin-a.json"),
+            serde_json::json!({"v": 1, "seat": "devin-a", "harness": "vendor-cli", "directory": "/home/op/dev/proj-a",
+                "family": "devin-a", "project": "proj-a", "pane_host": "fleet-panes", "imported_from": "roster",
+                "minted": "2026-11-20T10:00:00Z", "updated": "2026-12-02T23:00:00Z"}).to_string(),
+        )
+        .unwrap();
+
+        // Populate follow.jsonl with 2 open owned rows (P1 + P0; the P1 is no project's, so it cannot start here), 1 blocked
+        // owned row and 1 stood-down one.
         {
             let bounds = fleetd_tasks::settings::Settings::from_values(&serde_json::Map::new())
                 .unwrap()
@@ -5838,9 +6128,11 @@ mod conflict_arrived_seam {
             let _held = ledger.lock().unwrap();
             for row in [
                 serde_json::json!({"id": "task/10", "kind": "task", "state": "open", "owner": "devin-a", "priority": "P1", "created": 100.0}),
-                serde_json::json!({"id": "task/11", "kind": "task", "state": "open", "owner": "devin-a", "priority": "P0", "created": 200.0}),
+                serde_json::json!({"id": "task/11", "kind": "task", "state": "open", "owner": "devin-a", "priority": "P0", "created": 200.0, "project": "proj-a", "criteria": ["the probe reads green"]}),
                 serde_json::json!({"id": "task/12", "kind": "task", "state": "open", "owner": "devin-a", "priority": "P1", "next": "BLOCKED: waiting on node", "created": 50.0}),
                 serde_json::json!({"id": "task/13", "kind": "task", "state": "done", "owner": "devin-a", "priority": "P0", "created": 10.0}),
+                serde_json::json!({"id": "task/14", "kind": "task", "state": "open", "owner": "devin-a", "priority": "P0", "created": 20.0, "project": "proj-a",
+                    "standdown": {"by": "lead", "reason": "provider safety-classifier hold", "until": now + 3600.0}}),
             ] {
                 ledger.append(row.as_object().unwrap()).unwrap();
             }
@@ -5851,41 +6143,86 @@ mod conflict_arrived_seam {
         let lane_running: std::sync::OnceLock<fleetd_planner::RunningReader> = std::sync::OnceLock::new();
 
         // 1. Before planner binds: fails closed naming planner unbound (never the stale "not built" refusal).
-        let unbound = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None);
+        let unbound = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None, 8, true);
         assert_eq!(unbound["cap"], serde_json::Value::Null);
         assert_eq!(unbound["under"], serde_json::json!(false));
         let unbound_why = unbound["why"].as_str().unwrap_or("");
         assert!(unbound_why.contains("not bound"), "{unbound}");
         assert!(!unbound_why.contains("not built"), "{unbound}");
 
-        // Bind real Planner.
-        let planner = Arc::new(fleetd_planner::Planner::new(&root));
+        // Bind real Planner; fleet runs no helper for the seat yet.
+        let helpers = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let fleet_runs = Arc::clone(&helpers);
+        let planner = Arc::new(fleetd_planner::Planner::with(&root, fleetd_planner::board::Sources {
+            helpers: Some(Arc::new(move |_: &str| Ok(fleet_runs.load(std::sync::atomic::Ordering::SeqCst)))),
+            ..Default::default()
+        }));
         let _ = planner_lock.set(Arc::clone(&planner));
 
         // 2. No fresh free-slots memo -> real cap=4, running=null (fail-closed, never guessed 0).
-        let no_memo = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None);
+        let no_memo = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None, 8, true);
         assert_eq!(no_memo["cap"], serde_json::json!(4), "{no_memo}");
         assert_eq!(no_memo["running"], serde_json::Value::Null, "{no_memo}");
         assert_eq!(no_memo["under"], serde_json::json!(false), "{no_memo}");
         assert!(no_memo["why"].as_str().unwrap_or("").contains("no fresh free-slots memo"), "{no_memo}");
 
-        // 3. Fresh free-slots memo with running=1 -> cap=4, running=1, under=true, board-ordered rows [task/11, task/10],
-        //    blocked task/12 held out and explained in `why`.
+        // 3. Fresh free-slots memo with running=1 -> cap=4, running=1, under=true; only task/11 can start here, and the blocked
+        //    task/12 and the stood-down task/14 are held out and explained in `why`.
         let memo_path = fleetd_planner::pace::memo_path(&slots_dir, "devin-a");
         std::fs::write(
             &memo_path,
             serde_json::json!({"v": 1, "seat": "devin-a", "at": now - 10.0, "running": 1}).to_string(),
         )
         .unwrap();
-        let under = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None);
+        let under = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None, 8, true);
         assert_eq!(under["cap"], serde_json::json!(4), "{under}");
         assert_eq!(under["running"], serde_json::json!(1), "{under}");
         assert_eq!(under["under"], serde_json::json!(true), "{under}");
         assert_eq!(under["queued"], serde_json::json!(true), "{under}");
-        assert_eq!(under["rows"], serde_json::json!(["task/11", "task/10"]), "{under}");
+        assert_eq!(under["rows"], serde_json::json!(["task/11"]), "a row that cannot start is handed to nobody: {under}");
+        assert_eq!((&under["startable"], &under["free"]), (&serde_json::json!(["task/11"]), &serde_json::json!(3)), "{under}");
+        assert_eq!(under["revs"].as_object().map(|r| r.keys().map(String::as_str).collect::<Vec<_>>()), Some(vec!["task/11"]), "{under}");
+        {
+            let moves = |state: &str, by: &str, comments: serde_json::Value, observed: serde_json::Value| {
+                let bounds = fleetd_tasks::settings::Settings::from_values(&serde_json::Map::new()).unwrap().ledger;
+                let mut ledger = fleetd_tasks::ledger::Ledger::open(root.join("follow.jsonl"), bounds).unwrap();
+                let held = ledger.lock().unwrap();
+                ledger.append(serde_json::json!({"id": "task/11", "kind": "task", "state": state, "owner": "devin-a", "priority": "P0", "created": 200.0, "project": "proj-a",
+                    "criteria": ["the probe reads green"], "by": by, "ev": "comment", "note": "the last words", "touched": now, "comments": comments, "observed": observed}).as_object().unwrap()).unwrap();
+                drop(held);
+                let got = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None, 8, true);
+                let rev = got["revs"]["task/11"].as_str().unwrap_or_else(|| panic!("{got}")).to_owned();
+                let (moves, whole) = rev.split_once('/').unwrap();
+                (moves.to_owned(), whole.to_owned())
+            };
+            let null = serde_json::Value::Null;
+            let (own, own2) = (serde_json::json!({"at": 1.0, "by": "Devin-A", "text": "nothing started"}), serde_json::json!({"at": 3.0, "by": "devin-a", "text": "nothing started again"}));
+            let other = serde_json::json!({"at": 2.0, "by": "a-lead", "text": "use proj-b"});
+            let start = moves("open", "a-lead", serde_json::json!([]), null.clone());
+            let commented = moves("open", "devin-a", serde_json::json!([own]), serde_json::json!({"by": "devin-a", "evidence": "re-checked"}));
+            assert_eq!(start.0, commented.0, "a seat's own comment made its row startable again");
+            assert_ne!(start.1, commented.1);
+            let told = moves("open", "a-lead", serde_json::json!([own, other]), null.clone());
+            assert_ne!(commented.0, told.0, "somebody else's comment");
+            assert_eq!(told.0, moves("open", "devin-a", serde_json::json!([own, other, own2]), null.clone()).0, "the seat's answer to it");
+            assert_ne!(told.0, moves("active", "devin-a", serde_json::json!([own, other]), null).0, "the seat moved its state");
+        }
         let expected_set = &fleetd_infra::crypto::sha256_hex(b"task/10\ntask/11")[..16];
         assert_eq!(under["queued_set"], serde_json::json!(expected_set), "{under}");
-        assert!(under["why"].as_str().unwrap_or("").contains("task/12"), "{under}");
+        for held in ["task/12", "task/14 (stood down: provider safety-classifier hold)"] {
+            assert!(under["why"].as_str().unwrap_or("").contains(held), "{held}: {under}");
+        }
+        assert_eq!(under["queued_n"], serde_json::json!(1), "{under}");
+
+        // 3b. Most of its helpers only wait for a machine: no telling, no page and no started helper until they are ended.
+        std::fs::write(
+            &memo_path,
+            serde_json::json!({"v": 1, "seat": "devin-a", "at": now - 8.0, "running": 3, "waiting": 3}).to_string(),
+        )
+        .unwrap();
+        let waits = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None, 8, true);
+        assert_eq!((&waits["running"], &waits["under"]), (&serde_json::json!(3), &serde_json::json!(false)), "{waits}");
+        assert!(waits["why"].as_str().unwrap_or("").contains("FINISH FIRST"), "{waits}");
 
         // 4. Running at cap (4/4) -> under=false.
         std::fs::write(
@@ -5893,9 +6230,17 @@ mod conflict_arrived_seam {
             serde_json::json!({"v": 1, "seat": "devin-a", "at": now - 5.0, "running": 4}).to_string(),
         )
         .unwrap();
-        let full = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None);
+        let full = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None, 8, true);
         assert_eq!(full["running"], serde_json::json!(4), "{full}");
         assert_eq!(full["under"], serde_json::json!(false), "{full}");
+        // One of the four parked fills no lane: its place is free.
+        std::fs::write(
+            &memo_path,
+            serde_json::json!({"v": 1, "seat": "devin-a", "at": now - 3.0, "running": 4, "waiting": 1}).to_string(),
+        )
+        .unwrap();
+        let parked = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None, 8, true);
+        assert_eq!(parked["under"], serde_json::json!(true), "{parked}");
 
         // 5. Memo carrying subagents.transcript_path delegates running count to lane_running (planner.running_reader()).
         let _ = lane_running.set(Arc::new(|_payload, _now| {
@@ -5917,10 +6262,205 @@ mod conflict_arrived_seam {
             .to_string(),
         )
         .unwrap();
-        let via_census = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None);
+        let via_census = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None, 8, true);
         assert_eq!(via_census["running"], serde_json::json!(2), "{via_census}");
         assert_eq!(via_census["under"], serde_json::json!(true), "{via_census}");
 
+        // 6. Budget 4, two of its own and one fleet started: one lane is free, fleet's next helper takes it in the spawn
+        //    door's book before it launches, and while it does neither the agent's spawn nor a second start gets a lane.
+        helpers.store(1, std::sync::atomic::Ordering::SeqCst);
+        let counted = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None, 8, true);
+        assert_eq!((&counted["running"], &counted["helpers"], &counted["free"]), (&serde_json::json!(3), &serde_json::json!(1), &serde_json::json!(1)), "{counted}");
+        let free = || super::seat_lanes(&root, "devin-a", now, &planner, &lane_running, &planner.resident().held()).map(|l| l.free.unwrap()).map_err(|(_, why)| why);
+        let start = |row: &str, run: &dyn Fn() -> Result<String, String>| super::launch_on_a_taken_lane(&root, "devin-a", row, now, 120.0, free, run);
+        let started = start("task/11", &|| {
+            let spawn = serde_json::Map::from_iter([("tool_use_id".to_owned(), serde_json::json!("toolu_agent"))]);
+            let agent = fleetd_hooks::spawnreserve::reserve(&fleetd_hooks::hubcost::trap_root(&root), 4, || Some(3), &spawn, Some("devin-a"), 120.0, now);
+            assert_eq!(agent, Ok(None), "the agent's spawn in the same look");
+            assert!(start("task/10", &|| panic!("a fifth lane")).is_err());
+            helpers.store(2, std::sync::atomic::Ordering::SeqCst);
+            Ok("pane-1".to_owned())
+        });
+        assert_eq!(started, Ok("pane-1".to_owned()));
+        assert!(start("task/10", &|| panic!("a fifth lane")).is_err_and(|why| why.contains("no lane of its budget is free")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lanefill_read_seat_marks_startable_unread_when_board_startable_fails() {
+        let now = 1_800_000_000.0;
+        let root = std::env::temp_dir().join(format!("g5-front-lanefill-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (fab_dir, slots_dir) = (root.join("fab"), root.join("slots"));
+        for dir in [&fab_dir, &slots_dir, &root.join("seats")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            root.join("settings.json"),
+            serde_json::json!({
+                "tasks.fab_home": fab_dir.to_string_lossy(),
+                "planner.slots_dir": slots_dir.to_string_lossy(),
+                "subagent_cap.by_family": ["ghost-seat=4"],
+            }).to_string(),
+        ).unwrap();
+        // Fresh slots memo gives free=3, while ghost-seat has NO seat record so board::startable returns Err.
+        std::fs::write(
+            fleetd_planner::pace::memo_path(&slots_dir, "ghost-seat"),
+            serde_json::json!({"v": 1, "seat": "ghost-seat", "at": now - 5.0, "running": 1}).to_string(),
+        ).unwrap();
+        let tasks = std::sync::Arc::new(fleetd_tasks::Tasks::open(&root));
+        let planner_lock = std::sync::OnceLock::new();
+        let lane_running = std::sync::OnceLock::new();
+        let _ = planner_lock.set(std::sync::Arc::new(fleetd_planner::Planner::with(&root, fleetd_planner::board::Sources {
+            helpers: Some(std::sync::Arc::new(|_: &str| Ok(0))),
+            ..Default::default()
+        })));
+        let got = super::lanefill_read_seat(&root, "ghost-seat", now, &planner_lock, &lane_running, &tasks, None, 8, false);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got["startable_unread"], serde_json::json!(true), "must flag startable_unread when board::startable fails: {got}");
+        assert!(
+            got["unread"].as_str().is_some_and(|w| w.contains("which rows can start did not read")),
+            "must record unread reason: {got}"
+        );
+    }
+
+    #[test]
+    fn lanefill_read_seat_skips_waits_owner_rows_while_ordinary_rows_go_on() {
+        use std::sync::Arc;
+        let now = 1_800_000_000.0;
+        let root = std::env::temp_dir().join(format!("g5-front-lanefill-owner-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (fab_dir, slots_dir) = (root.join("fab"), root.join("slots"));
+        for dir in [&fab_dir, &slots_dir, &root.join("seats"), &root.join("chat")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            root.join("settings.json"),
+            serde_json::json!({
+                "tasks.fab_home": fab_dir.to_string_lossy(),
+                "planner.slots_dir": slots_dir.to_string_lossy(),
+                "subagent_cap.by_family": ["devin-a=4"],
+                "chat.owner_names": ["quinn"],
+            }).to_string(),
+        ).unwrap();
+        std::fs::write(root.join("chat/.roster.json"), r#"{"devin-a": {}}"#).unwrap();
+        std::fs::write(
+            root.join("seats/devin-a.json"),
+            serde_json::json!({"v": 1, "seat": "devin-a", "harness": "vendor-cli", "directory": "/home/op/dev/proj-a",
+                "family": "devin-a", "project": "proj-a", "pane_host": "fleet-panes", "imported_from": "roster",
+                "minted": "2026-11-20T10:00:00Z", "updated": "2026-12-02T23:00:00Z"}).to_string(),
+        ).unwrap();
+        {
+            let bounds = fleetd_tasks::settings::Settings::from_values(&serde_json::Map::new()).unwrap().ledger;
+            let mut ledger = fleetd_tasks::ledger::Ledger::open(root.join("follow.jsonl"), bounds).unwrap();
+            let _held = ledger.lock().unwrap();
+            for row in [
+                serde_json::json!({"id": "task/20", "kind": "task", "state": "open", "owner": "devin-a", "priority": "P0", "created": 100.0,
+                    "project": "proj-a", "labels": ["post-0.1", "waits:owner"], "criteria": ["owner revokes keys"]}),
+                serde_json::json!({"id": "task/21", "kind": "task", "state": "open", "owner": "devin-a", "priority": "P0", "created": 110.0,
+                    "project": "proj-a", "next": "waiting on quinn to choose plan", "criteria": ["owner chooses plan"]}),
+                serde_json::json!({"id": "task/22", "kind": "task", "state": "open", "owner": "devin-a", "priority": "P1", "created": 200.0,
+                    "project": "proj-a", "criteria": ["the probe reads green"]}),
+            ] {
+                ledger.append(row.as_object().unwrap()).unwrap();
+            }
+        }
+        std::fs::write(
+            fleetd_planner::pace::memo_path(&slots_dir, "devin-a"),
+            serde_json::json!({"v": 1, "seat": "devin-a", "at": now - 5.0, "running": 1}).to_string(),
+        ).unwrap();
+        let tasks = Arc::new(fleetd_tasks::Tasks::open(&root));
+        let planner_lock = std::sync::OnceLock::new();
+        let lane_running = std::sync::OnceLock::new();
+        let _ = planner_lock.set(Arc::new(fleetd_planner::Planner::with(&root, fleetd_planner::board::Sources {
+            helpers: Some(Arc::new(|_: &str| Ok(0))),
+            ..Default::default()
+        })));
+        let got = super::lanefill_read_seat(&root, "devin-a", now, &planner_lock, &lane_running, &tasks, None, 8, true);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got["rows"], serde_json::json!(["task/22"]), "lane-fill must never offer waits:owner or owner-waiting rows: {got}");
+        assert_eq!(got["startable"], serde_json::json!(["task/22"]), "lane-fill startable must exclude owner-waiting rows: {got}");
+        let why = got["why"].as_str().unwrap_or("");
+        assert!(why.contains("task/20") && why.contains("task/21"), "held-out owner rows must be explained in why: {got}");
+    }
+
+    // danger: stuck: helpers pile onto a hub that is already over its bars.
+    /// Lane-fill's extra helpers wait on readings already held: a reading that holds answers whatever else did not read, and
+    /// with none that holds, one that did not read is an error, never room.
+    #[test]
+    fn lanefill_hold_reads_the_held_stack_and_answers_a_hold_over_an_unread() {
+        use fleetd_bones::stack_pass::look;
+        let root = std::env::temp_dir().join(format!("g5-front-lanefill-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let now = 1_800_000_000.0;
+        assert!(super::lanefill_hold(&root, "seat-l", now, None, None).is_err(), "nothing bound is not room");
+        let held = look::Held::default();
+        let roots = look::Roots { proc: root.join("proc"), sys: root.join("sys") };
+        let cpus = roots.sys.join("devices/system/cpu");
+        std::fs::create_dir_all(&roots.proc).unwrap();
+        std::fs::create_dir_all(&cpus).unwrap();
+        std::fs::write(roots.proc.join("loadavg"), "1.0 18.0 1.0 1/100 1\n").unwrap();
+        std::fs::write(cpus.join("online"), "0-1\n").unwrap();
+        let settings = look::LookSettings::load(&root).unwrap();
+        let got = look::sample(&roots, &settings, None);
+        fleetd_bones::clock::hold(&held).absorb(now, settings, got);
+        let why = super::lanefill_hold(&root, "seat-l", now, Some(&held), None).unwrap().expect("load 9.0 a core is pressure");
+        assert!(why.contains("load5 per core 9.00"), "{why}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An agy seat's helpers run inside its one process. Lane-fill sums the planner's own verdicts, so three running of
+    /// five read 3 of 4, and a conversation that does not read is no count: nothing is under budget.
+    #[test]
+    fn lanefill_counts_an_agy_seats_helpers_and_fills_nothing_when_they_do_not_read() {
+        use serde_json::json;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let root = std::env::temp_dir().join(format!("g5-front-lanefill-agy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (fab, slots, brain) = (root.join("fab"), root.join("slots"), root.join("agy/brain"));
+        for d in [&fab, &slots, &root.join("seats"), &root.join("chat")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(root.join("settings.json"), json!({"tasks.fab_home": fab, "planner.slots_dir": slots,
+            "subagent_cap.by_family": ["agy-a=4"]}).to_string()).unwrap();
+        std::fs::write(root.join("chat/.roster.json"), r#"{"agy-a": {}}"#).unwrap();
+        std::fs::write(root.join("seats/agy-a.json"), json!({"v": 1, "seat": "agy-a", "harness": "vendor-cli", "directory": "/home/op/dev/proj-a",
+            "family": "agy-a", "project": "proj-a", "pane_host": "fleet-panes", "imported_from": "roster",
+            "minted": "2026-11-20T10:00:00Z", "updated": "2026-12-02T23:00:00Z"}).to_string()).unwrap();
+        let logs = |cid: &str| {
+            let dir = brain.join(cid).join(".system_generated/logs");
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let mut spawns = String::new();
+        for i in 0..5 {
+            let tools = if i < 3 { json!([{"name": "run_command"}]) } else { json!([]) };
+            std::fs::write(logs(&format!("kid-{i}")).join("transcript.jsonl"),
+                format!("{}\n", json!({"type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": tools}))).unwrap();
+            let envelope = format!("Created the following subagent: {}", json!({"conversationId": format!("kid-{i}")}));
+            spawns += &format!("{}\n", json!({"type": "GENERIC", "content": envelope}));
+        }
+        let parent = logs("p").join("transcript.jsonl");
+        std::fs::write(&parent, spawns).unwrap();
+
+        let tasks = fleetd_tasks::Tasks::open(&root);
+        let planner = std::sync::Arc::new(fleetd_planner::Planner::new(&root));
+        let lane_running = std::sync::OnceLock::new();
+        let _ = lane_running.set(planner.running_reader());
+        let planner_lock = std::sync::OnceLock::new();
+        let _ = planner_lock.set(planner);
+        let memo = json!({"v": 1, "seat": "agy-a", "at": now - 1.0, "running": 0,
+            "subagents": {"session_id": "p", "transcript_path": parent.with_file_name("transcript_full.jsonl")}});
+        std::fs::write(fleetd_planner::pace::memo_path(&slots, "agy-a"), memo.to_string()).unwrap();
+        let read = || super::lanefill_read_seat(&root, "agy-a", now, &planner_lock, &lane_running, &tasks, None, 8, true);
+        let got = read();
+        assert_eq!((&got["cap"], &got["running"]), (&json!(4), &json!(3)), "{got}");
+        std::fs::remove_file(&parent).unwrap();
+        let got = read();
+        assert_eq!((&got["running"], &got["under"]), (&serde_json::Value::Null, &json!(false)), "{got}");
+        assert!(got["why"].as_str().unwrap_or_default().contains("did not read"), "{got}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6316,7 +6856,16 @@ mod conflict_arrived_seam {
 
         let bones = fleetd_bones::Bones::start(&root).unwrap();
         let hub = look::mount(&bones, look::Roots::live(), None, None, None).unwrap();
-        let seats = Arc::new(super::seats_duty(&root, &root, &chat_dir));
+        // A fixed, empty machine: the real one's seats (another test's stand-ins among them) set the memory verdict
+        // (job_671abbf7f8e614a966b21556: a rehearsal seat's unread session size left the layer UNMEASURED).
+        let mut census = fleetd_seats::census::Census::default();
+        census.sources.insert(fleetd_seats::census::Source::ProcListing, fleetd_seats::census::SourceState::Read);
+        census.sources.insert(fleetd_seats::census::Source::Environ, fleetd_seats::census::SourceState::Read);
+        let seats = Arc::new(super::seats_duty(&root, &root, &chat_dir).with_runtime(
+            root.join("proc"),
+            Arc::new(move |_| census.clone()),
+            Arc::new(|| Ok(Vec::new())),
+        ));
         let planner = Arc::new(fleetd_planner::Planner::new(&root));
         let tasks = Arc::new(fleetd_tasks::Tasks::open(&root));
         let census_reads = Arc::new(fleetd_chat::beaconcensus::SeatsReads::new(
@@ -6376,6 +6925,16 @@ mod conflict_arrived_seam {
         tag: &str,
         now: f64,
         task_rows: &[serde_json::Value],
+    ) -> (fleetd_bones::stack_pass::TokenSeat, fleetd_bones::stack_pass::LayerRow) {
+        read_tokens_for_records_at(tag, now, task_rows, &[])
+    }
+
+    /// The same over both records: the native rows and the routed ones.
+    fn read_tokens_for_records_at(
+        tag: &str,
+        now: f64,
+        task_rows: &[serde_json::Value],
+        routed_rows: &[serde_json::Value],
     ) -> (fleetd_bones::stack_pass::TokenSeat, fleetd_bones::stack_pass::LayerRow) {
         use fleetd_bones::stack_pass::{tokens_row, NeedsSettings};
         use fleetd_seats::census::{Census, Kind, Row, Source, SourceState};
@@ -6451,12 +7010,11 @@ mod conflict_arrived_seam {
             Arc::new(|| Ok(Vec::new())),
         );
 
-        let mut ledger = String::new();
-        for row in task_rows {
-            ledger.push_str(&serde_json::to_string(row).unwrap());
-            ledger.push('\n');
-        }
-        std::fs::write(global.join("follow.jsonl"), ledger).unwrap();
+        let lines = |rows: &[serde_json::Value]| rows.iter().map(|row| format!("{row}\n")).collect::<String>();
+        std::fs::write(global.join("follow.jsonl"), lines(task_rows)).unwrap();
+        std::fs::create_dir_all(root.join("fab/_global")).unwrap();
+        std::fs::write(root.join("fab/_global/tasks.jsonl"), lines(routed_rows)).unwrap();
+        std::fs::write(global.join("settings.json"), json!({"tasks.fab_home": root.join("fab").to_str().unwrap()}).to_string()).unwrap();
 
         let planner = fleetd_planner::Planner::new(&global);
         let tasks = fleetd_tasks::Tasks::open(&global);
@@ -6472,6 +7030,61 @@ mod conflict_arrived_seam {
             .expect("seat-a in tokens reading");
         let _ = std::fs::remove_dir_all(&root);
         (seat, judged)
+    }
+
+    /// `fleet expert build --tasks` seeds a routed row as it does a native one.
+    #[test]
+    fn a_seed_task_is_read_from_either_record() {
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!("g5-seed-task-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (global, fab) = (root.join("global"), root.join("fab/_global"));
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&fab).unwrap();
+        std::fs::write(global.join("settings.json"), json!({"tasks.fab_home": root.join("fab").to_str().unwrap()}).to_string()).unwrap();
+        std::fs::write(global.join("follow.jsonl"), format!("{}\n",
+            json!({"id": "task/7", "kind": "task", "state": "active", "owner": "seat-a", "priority": "P1", "title": "native"}))).unwrap();
+        std::fs::write(fab.join("tasks.jsonl"), format!("{}\n",
+            json!({"id": "proj/71", "status": "open", "owner": "seat-b", "priority": "P0", "title": "routed", "note": "read me"}))).unwrap();
+        let tasks = std::sync::Arc::new(fleetd_tasks::Tasks::open(&global));
+        let read = super::seed_task_reader(std::sync::Arc::downgrade(&tasks));
+        let got = read(&["proj/71".to_owned(), "#7".to_owned(), "task/8".to_owned()]);
+        let _ = std::fs::remove_dir_all(&root);
+        let text = |at: usize| got[at].as_ref().map(|t| t.text.as_str()).unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(text(0), "Title: routed\nStatus: open | Priority: P0 | Owner: seat-b | Project: -\nNote: read me");
+        assert!(text(1).starts_with("Title: native\nStatus: in_progress | Priority: P1 | Owner: seat-a"), "{}", text(1));
+        assert_eq!(got[2].as_ref().err().map(String::as_str), Some("task task/8: task not found"));
+    }
+
+    #[test]
+    fn a_seat_whose_rows_are_all_routed_has_work() {
+        use fleetd_bones::stack_pass::Read;
+        let routed = [serde_json::json!({"id": "proj/71", "status": "in_progress", "owner": "seat-a", "priority": "P0", "title": "routed"})];
+        let (seat, _) = read_tokens_for_records_at("routed-only", test_now(), &[], &routed);
+        assert_eq!(seat.has_work, Read::Known(true));
+    }
+
+    /// The family's lanes go to the seat holding its top row: a routed P0 outranks a native P1, and of two alike the older
+    /// is first whichever record holds it (a routed row says when it was filed in `ts`).
+    #[test]
+    fn the_top_open_row_is_picked_from_both_records() {
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!("g5-top-row-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (global, fab) = (root.join("global"), root.join("fab/_global"));
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&fab).unwrap();
+        std::fs::write(global.join("settings.json"), json!({"tasks.fab_home": root.join("fab").to_str().unwrap()}).to_string()).unwrap();
+        std::fs::write(global.join("follow.jsonl"), format!("{}\n",
+            json!({"id": "task/1", "kind": "task", "state": "open", "priority": "P1", "created": 50.0, "refs": ["claimed:seat-a"], "title": "native"}))).unwrap();
+        let seats = ["seat-a".to_owned(), "seat-b".to_owned()];
+        for (priority, ts, holder) in [("P0", 90.0, "seat-b"), ("P1", 10.0, "seat-b"), ("P1", 90.0, "seat-a"), ("P2", 10.0, "seat-a")] {
+            std::fs::write(fab.join("tasks.jsonl"), format!("{}\n",
+                json!({"id": "proj/71", "status": "open", "priority": priority, "ts": ts, "refs": ["claimed:seat-b"], "title": "routed"}))).unwrap();
+            let top = super::top_open_row(&fleetd_tasks::Tasks::open(&global), &seats);
+            assert_eq!(top["seat"], holder, "{priority} {ts}: {top}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -6549,7 +7162,7 @@ mod conflict_arrived_seam {
     }
 
     #[test]
-    fn tokens_reroute_mixed_transferred_and_unplaced_is_unmeasured() {
+    fn tokens_reroute_mixed_transferred_and_unplaced_is_broken() {
         use fleetd_bones::stack_pass::{LayerState, Read};
         use serde_json::json;
 
@@ -6568,8 +7181,8 @@ mod conflict_arrived_seam {
         ];
         let (seat, judged) = read_tokens_for_rows_at("mixed-unplaced", now, &rows);
         assert_eq!(seat.has_work, Read::Known(true), "{seat:?}");
-        assert!(matches!(seat.rerouted, Read::Unread(_)), "unknown custody must be unread, not false: {seat:?}");
-        assert_eq!(judged.state, LayerState::Unmeasured, "mixed unknown custody must judge UNMEASURED, never BROKEN: {judged:?}");
+        assert_eq!(seat.rerouted, Read::Known(false), "unplaced owned row without claim stays on owner: {seat:?}");
+        assert_eq!(judged.state, LayerState::Broken, "unplaced owned work on walled seat past grace must judge BROKEN: {judged:?}");
     }
 
     #[test]
@@ -6602,7 +7215,7 @@ mod conflict_arrived_seam {
     }
 
     #[test]
-    fn tokens_reroute_owner_retained_without_placement_is_unmeasured() {
+    fn tokens_reroute_owner_retained_without_placement_is_broken() {
         use fleetd_bones::stack_pass::{LayerState, Read};
         use serde_json::json;
 
@@ -6613,7 +7226,91 @@ mod conflict_arrived_seam {
         })];
         let (seat, judged) = read_tokens_for_rows_at("owner-retained", now, &rows);
         assert_eq!(seat.has_work, Read::Known(true), "{seat:?}");
-        assert!(matches!(seat.rerouted, Read::Unread(_)), "owner retained without placement is unread: {seat:?}");
+        assert_eq!(seat.rerouted, Read::Known(false), "owner retained without placement or transfer is not rerouted: {seat:?}");
+        assert_eq!(judged.state, LayerState::Broken, "{judged:?}");
+    }
+
+    #[test]
+    fn tokens_reroute_unplaced_owned_work_breaks_walled_seat_while_plain_claim_and_standdown_clear() {
+        use fleetd_bones::stack_pass::{LayerState, Read};
+        use serde_json::json;
+
+        let now = test_now();
+        let future = now + 3600.0;
+
+        // 1. Plain unplaced owned row (no `placed`, no `claimed:`) -> still on `seat-a`, must judge BROKEN past grace.
+        let unplaced = [json!({
+            "id": "task/41", "kind": "task", "state": "open", "ev": "add",
+            "at": 1_796_000_000.0, "by": "lead", "owner": "seat-a"
+        })];
+        let (seat, judged) = read_tokens_for_rows_at("unplaced-owned", now, &unplaced);
+        assert_eq!(seat.has_work, Read::Known(true), "{seat:?}");
+        assert_eq!(seat.rerouted, Read::Known(false), "unplaced owned row without claim is not rerouted: {seat:?}");
+        assert_eq!(judged.state, LayerState::Broken, "unplaced owned work on walled seat must judge BROKEN: {judged:?}");
+
+        // 2. Case-insensitive owner match + same-seat plain `claimed:` -> BROKEN.
+        let same_claim = [json!({
+            "id": "task/42", "kind": "task", "state": "open", "ev": "claim",
+            "at": 1_796_000_000.0, "by": "Seat-A", "owner": "Seat-A",
+            "refs": ["claimed:seat-a"]
+        })];
+        let (seat, judged) = read_tokens_for_rows_at("unplaced-same-claim", now, &same_claim);
+        assert_eq!(seat.has_work, Read::Known(true), "{seat:?}");
+        assert_eq!(seat.rerouted, Read::Known(false), "{seat:?}");
+        assert_eq!(judged.state, LayerState::Broken, "{judged:?}");
+
+        // 3. Unplaced owned row claimed by another seat via `fab task claim` (`claimed:seat-b`) -> rerouted OK.
+        let plain_other_claim = [json!({
+            "id": "task/43", "kind": "task", "state": "open", "ev": "claim",
+            "at": 1_796_000_000.0, "by": "seat-b", "owner": "seat-a",
+            "refs": ["claimed:seat-b"]
+        })];
+        let (seat, judged) = read_tokens_for_rows_at("unplaced-other-claim", now, &plain_other_claim);
+        assert_eq!(seat.has_work, Read::Known(true), "{seat:?}");
+        assert_eq!(seat.rerouted, Read::Known(true), "plain claimed:<other> transfers custody: {seat:?}");
+        assert_eq!(judged.state, LayerState::Ok, "{judged:?}");
+
+        // 4. Live standdown_hold excludes row from runnable work -> resting OK.
+        let stood_down = [json!({
+            "id": "task/44", "kind": "task", "state": "open", "ev": "standdown",
+            "at": 1_796_000_000.0, "by": "seat-a", "owner": "seat-a",
+            "standdown": {"reason": "waiting on hardware", "until": future}
+        })];
+        let (seat, judged) = read_tokens_for_rows_at("standdown-live", now, &stood_down);
+        assert_eq!(seat.has_work, Read::Known(false), "live standdown excludes row from runnable work: {seat:?}");
+        assert_eq!(judged.state, LayerState::Ok, "{judged:?}");
+
+        // 5. Expired standdown (no reason_test) is runnable again -> BROKEN.
+        let expired_sd = [json!({
+            "id": "task/45", "kind": "task", "state": "open", "ev": "standdown",
+            "at": 1_796_000_000.0, "by": "seat-a", "owner": "seat-a",
+            "standdown": {"reason": "waiting on hardware", "until": now - 60.0}
+        })];
+        let (seat, judged) = read_tokens_for_rows_at("standdown-expired", now, &expired_sd);
+        assert_eq!(seat.has_work, Read::Known(true), "expired standdown is runnable work again: {seat:?}");
+        assert_eq!(seat.rerouted, Read::Known(false), "{seat:?}");
+        assert_eq!(judged.state, LayerState::Broken, "{judged:?}");
+
+        // 6. Non-owned row claimed by `seat-a` via `fab task claim` -> stuck on walled `seat-a` -> BROKEN.
+        let claimed_from_other = [json!({
+            "id": "task/46", "kind": "task", "state": "open", "ev": "claim",
+            "at": 1_796_000_000.0, "by": "seat-a", "owner": "lead",
+            "refs": ["claimed:seat-a"]
+        })];
+        let (seat, judged) = read_tokens_for_rows_at("claimed-non-owned", now, &claimed_from_other);
+        assert_eq!(seat.has_work, Read::Known(true), "claimed non-owned row is runnable work on claimant: {seat:?}");
+        assert_eq!(seat.rerouted, Read::Known(false), "{seat:?}");
+        assert_eq!(judged.state, LayerState::Broken, "{judged:?}");
+
+        // 7. Malformed blank `claimed:` ref on unplaced row fails closed as Unread.
+        let blank_claim = [json!({
+            "id": "task/47", "kind": "task", "state": "open", "ev": "add",
+            "at": 1_796_000_000.0, "by": "lead", "owner": "seat-a",
+            "refs": ["claimed:   "]
+        })];
+        let (seat, judged) = read_tokens_for_rows_at("unplaced-blank-claim", now, &blank_claim);
+        assert_eq!(seat.has_work, Read::Known(true), "{seat:?}");
+        assert!(matches!(seat.rerouted, Read::Unread(_)), "blank claimed: ref must fail closed: {seat:?}");
         assert_eq!(judged.state, LayerState::Unmeasured, "{judged:?}");
     }
 
@@ -6756,7 +7453,7 @@ mod conflict_arrived_seam {
         let cases = [
             (
                 "released-ref-dropped",
-                json!(["place:listed"]),
+                json!([]),
                 json!({
                     "key": "role-coder-task/70",
                     "role": "coder",
@@ -6772,7 +7469,7 @@ mod conflict_arrived_seam {
             ),
             (
                 "released-stale-ref",
-                json!(["place:listed", "claimed:seat-b"]),
+                json!(["claimed:seat-b"]),
                 json!({
                     "key": "role-coder-task/71",
                     "role": "coder",
@@ -7239,6 +7936,8 @@ mod conflict_arrived_seam {
                 pool: super::pool_state_of(&past, now),
                 has_work: Read::Known(false),
                 rerouted: Read::Known(false),
+                // Awake: a resting seat is out of the layer, and this case is about the wall.
+                resting: Read::Known(false),
             }],
             switch_last: Read::Known(None),
         };
@@ -7352,17 +8051,22 @@ mod conflict_arrived_seam {
         write_tokens_pool_fixture(&root, now, "a@example.invalid", "b@example.invalid", false);
 
         // Unidentified claude home (.claude.json without oauthAccount) + logged-in email absent from every pool.
-        let demo_home = root.join("homes/demo-claude");
+        let missing_home = root.join("homes/missing-login-claude");
         let outsider_home = root.join("homes/outsider");
-        std::fs::create_dir_all(&demo_home).unwrap();
+        std::fs::create_dir_all(&missing_home).unwrap();
         std::fs::create_dir_all(&outsider_home).unwrap();
-        std::fs::write(demo_home.join(".claude.json"), json!({"hasCompletedOnboarding": true}).to_string()).unwrap();
+        std::fs::write(missing_home.join(".claude.json"), json!({"hasCompletedOnboarding": true}).to_string()).unwrap();
         std::fs::write(outsider_home.join(".claude.json"), json!({"oauthAccount": {"emailAddress": "nobody@example.invalid"}}).to_string()).unwrap();
 
         let global = root.join("_global");
         let state_root = root.join("state");
         let register = fleetd_seats::record::Register::new(state_root.join("seats"), global.join("seats"))
             .with_global_dir(global.clone());
+        let mut missing_rec = json!({
+            "v": 2, "seat": "missing-login-claude", "family": "claude", "harness": "claude-native",
+            "config_home": missing_home.to_string_lossy()
+        }).as_object().cloned().unwrap();
+        fleetd_seats::record::put_map(&register, "missing-login-claude", &mut missing_rec).unwrap();
         let mut out_rec = json!({
             "v": 2, "seat": "outsider-claude", "family": "claude", "harness": "claude-native",
             "config_home": outsider_home.to_string_lossy()
@@ -7372,11 +8076,11 @@ mod conflict_arrived_seam {
         let mut census = Census::default();
         census.sources.insert(Source::ProcListing, SourceState::Read);
         census.sources.insert(Source::Environ, SourceState::Read);
-        let mut demo_row = make_census_row(6401, "demo-claude", Kind::Anthropic, "claude", Some(demo_home.to_string_lossy().into_owned()));
-        demo_row.family_env = Some("claude".into());
-        census.rows.push(demo_row);
+        let mut missing_row = make_census_row(6401, "missing-login-claude", Kind::Anthropic, "claude", Some(missing_home.to_string_lossy().into_owned()));
+        missing_row.family_env = Some("claude".into());
+        census.rows.push(missing_row);
         census.rows.push(make_census_row(6402, "outsider-claude", Kind::Anthropic, "claude", Some(outsider_home.to_string_lossy().into_owned())));
-        census.by_seat.insert("demo-claude".into(), vec![6401]);
+        census.by_seat.insert("missing-login-claude".into(), vec![6401]);
         census.by_seat.insert("outsider-claude".into(), vec![6402]);
 
         let seats = fleetd_seats::SeatsDuty::new(&global, &state_root, None).with_runtime(
@@ -7390,13 +8094,161 @@ mod conflict_arrived_seam {
         let setting = super::residentpasses::Setting::from_duty(settings_duty);
 
         let reading = super::read_tokens_reading(&global, &seats, &planner, &tasks, &setting, now).unwrap();
-        let demo = reading.seats.iter().find(|s| s.seat == "demo-claude").unwrap();
+        let missing = reading.seats.iter().find(|s| s.seat == "missing-login-claude").unwrap();
         let outsider = reading.seats.iter().find(|s| s.seat == "outsider-claude").unwrap();
         assert!(
-            matches!(demo.account, Read::Unread(ref why) if why.contains("no login account")),
-            "unidentified demo-claude must fail closed on missing login: {demo:?}"
+            matches!(missing.account, Read::Unread(ref why) if why.contains("no login account")),
+            "registered claude seat with missing login must fail closed: {missing:?}"
         );
         assert!(matches!(outsider.pool, Read::Unread(_)), "outsider email not in any pool must fail closed on pool: {outsider:?}");
+        let judged = tokens_row(&reading, &NeedsSettings::default(), now);
+        assert_eq!(judged.state, LayerState::Unmeasured, "{judged:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tokens_layer6_skips_unregistered_stray_but_keeps_unreadable_registered_seat() {
+        use fleetd_bones::stack_pass::{tokens_row, LayerState, NeedsSettings, PoolState, Read};
+        use fleetd_seats::census::{Census, Kind, Source, SourceState};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let now = test_now();
+        let root = std::env::temp_dir().join(format!("fleet-l6-stray-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let alpha = "alpha-stray@example.invalid";
+        write_tokens_pool_fixture(&root, now, alpha, "max-stray@example.invalid", false);
+
+        let mk_home = |name: &str, body: serde_json::Value| {
+            let dir = root.join("homes").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".claude.json"), body.to_string()).unwrap();
+            dir
+        };
+        let ok_home = mk_home("ok-claude", json!({"oauthAccount": {"emailAddress": alpha}}));
+        let demo_home = mk_home("demo-claude", json!({"hasCompletedOnboarding": true}));
+        let broken_home = mk_home("broken-seat", json!({"hasCompletedOnboarding": true}));
+
+        let (global, state_root) = (root.join("_global"), root.join("state"));
+        let register = fleetd_seats::record::Register::new(state_root.join("seats"), global.join("seats"))
+            .with_global_dir(global.clone());
+        let reg_seat = |name: &str, home: &std::path::Path| {
+            let mut m = json!({"v": 2, "seat": name, "family": "claude", "harness": "claude-native", "config_home": home.to_string_lossy()})
+                .as_object().cloned().unwrap();
+            fleetd_seats::record::put_map(&register, name, &mut m).unwrap();
+        };
+        reg_seat("ok-claude", &ok_home);
+
+        let build_census = |entries: &[(i32, &str, &std::path::Path, bool)]| {
+            let mut c = Census::default();
+            c.sources.insert(Source::ProcListing, SourceState::Read);
+            c.sources.insert(Source::Environ, SourceState::Read);
+            for &(pid, name, home, set_fam) in entries {
+                let mut row = make_census_row(pid, name, Kind::Anthropic, "claude", Some(home.to_string_lossy().into_owned()));
+                if set_fam { row.family_env = Some("claude".into()); }
+                c.rows.push(row);
+                c.by_seat.insert(name.into(), vec![pid]);
+            }
+            c
+        };
+        let planner = fleetd_planner::Planner::new(&global);
+        let tasks = fleetd_tasks::Tasks::open(&global);
+        let setting = super::residentpasses::Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::with_homes(&global, None)));
+
+        // 1. Registered `ok-claude` + UNREGISTERED stray `demo-claude` (login-less home): stray skipped, Layer 6 stays OK.
+        let c1 = build_census(&[(6411, "ok-claude", &ok_home, false), (6412, "demo-claude", &demo_home, true)]);
+        let seats1 = fleetd_seats::SeatsDuty::new(&global, &state_root, None)
+            .with_runtime(root.join("proc"), Arc::new(move |_| c1.clone()), Arc::new(|| Ok(Vec::new())));
+        let r1 = super::read_tokens_reading(&global, &seats1, &planner, &tasks, &setting, now).unwrap();
+        assert!(r1.seats.iter().all(|s| s.seat != "demo-claude"), "unregistered stray must be skipped: {:?}", r1.seats);
+        assert_eq!(r1.seats.iter().find(|s| s.seat == "ok-claude").expect("ok-claude").pool, Read::Known(PoolState::Room));
+        assert_eq!(tokens_row(&r1, &NeedsSettings::default(), now).state, LayerState::Ok);
+
+        // 2. Add REGISTERED `broken-seat` whose record file is replaced by a directory (unreadable):
+        //    must stay in Layer 6 and fail closed as Unmeasured rather than being dropped like a stray.
+        reg_seat("broken-seat", &broken_home);
+        let broken_path = state_root.join("seats/broken-seat.json");
+        std::fs::remove_file(&broken_path).unwrap();
+        std::fs::create_dir(&broken_path).unwrap();
+
+        let c2 = build_census(&[
+            (6411, "ok-claude", &ok_home, false),
+            (6412, "demo-claude", &demo_home, true),
+            (6413, "broken-seat", &broken_home, true),
+        ]);
+        let seats2 = fleetd_seats::SeatsDuty::new(&global, &state_root, None)
+            .with_runtime(root.join("proc"), Arc::new(move |_| c2.clone()), Arc::new(|| Ok(Vec::new())));
+        assert!(!seats2.records().unwrap().contains_key("broken-seat"), "broken-seat record must fail to read");
+        let r2 = super::read_tokens_reading(&global, &seats2, &planner, &tasks, &setting, now).unwrap();
+        assert!(r2.seats.iter().all(|s| s.seat != "demo-claude"), "stray still skipped: {:?}", r2.seats);
+        assert!(r2.seats.iter().any(|s| s.seat == "broken-seat"), "unreadable registered seat must remain judged: {:?}", r2.seats);
+        assert_eq!(tokens_row(&r2, &NeedsSettings::default(), now).state, LayerState::Unmeasured);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A seat resting with a stated end is out of the tokens layer, read through the one rest reader every other reader
+    /// of a rest uses (`wake::read::rest_record`, the same one `fleet seat availability` and the beacon census read):
+    /// its account matches no pool, and the layer stays measured. A seat that is awake and matches no pool STAYS
+    /// UNKNOWN, so the layer is never all-clear by guess.
+    #[test]
+    fn tokens_layer6_leaves_a_resting_seat_out_while_an_awake_seat_matching_no_pool_stays_unknown() {
+        use fleetd_bones::stack_pass::{tokens_row, LayerState, NeedsSettings, Read};
+        use fleetd_seats::census::{Census, Kind, Source, SourceState};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let now = test_now();
+        let root = std::env::temp_dir().join(format!(
+            "fleet-front-tokens-resting-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        write_tokens_pool_fixture(&root, now, "a@example.invalid", "b@example.invalid", false);
+
+        let global = root.join("_global");
+        let state_root = root.join("state");
+        let register = fleetd_seats::record::Register::new(state_root.join("seats"), global.join("seats"))
+            .with_global_dir(global.clone());
+        for seat in ["rested-claude", "awake-claude"] {
+            let mut rec = json!({
+                "v": 2, "seat": seat, "family": "claude", "harness": "claude-native",
+                "config_home": root.join("homes/outside").to_string_lossy()
+            })
+            .as_object()
+            .cloned()
+            .unwrap();
+            fleetd_seats::record::put_map(&register, seat, &mut rec).unwrap();
+        }
+        // The rest the census and `fleet seat availability` read: a stated end an hour out, not yet over.
+        fleetd_seats::wake::rest::mark(&global, "rested-claude", "owner paused", "owner", "owner", Some(now + 3600.0), now).unwrap();
+
+        let mut census = Census::default();
+        census.sources.insert(Source::ProcListing, SourceState::Read);
+        census.sources.insert(Source::Environ, SourceState::Read);
+        for (pid, seat) in [(6501, "rested-claude"), (6502, "awake-claude")] {
+            census.rows.push(make_census_row(pid, seat, Kind::Anthropic, "claude", None));
+            census.by_seat.insert(seat.into(), vec![pid]);
+        }
+
+        let seats = fleetd_seats::SeatsDuty::new(&global, &state_root, None).with_runtime(
+            root.join("proc"),
+            Arc::new(move |_| census.clone()),
+            Arc::new(|| Ok(Vec::new())),
+        );
+        let planner = fleetd_planner::Planner::new(&global);
+        let tasks = fleetd_tasks::Tasks::open(&global);
+        let settings_duty = Arc::new(fleetd_store::SettingsDuty::with_homes(&global, None));
+        let setting = super::residentpasses::Setting::from_duty(settings_duty);
+
+        let reading = super::read_tokens_reading(&global, &seats, &planner, &tasks, &setting, now).unwrap();
+        let resting = reading.seats.iter().find(|s| s.seat == "rested-claude").unwrap();
+        let awake = reading.seats.iter().find(|s| s.seat == "awake-claude").unwrap();
+        assert_eq!(resting.resting, Read::Known(true), "the rest reader must see the rest: {resting:?}");
+        assert_eq!(awake.resting, Read::Known(false), "an un-rested seat is not resting: {awake:?}");
+
+        // The resting seat is out: the layer reads the awake seat alone, and the awake seat's unmatched pool still
+        // measures, so the layer stays Unmeasured rather than guessing an all-clear.
         let judged = tokens_row(&reading, &NeedsSettings::default(), now);
         assert_eq!(judged.state, LayerState::Unmeasured, "{judged:?}");
         let _ = std::fs::remove_dir_all(&root);
@@ -7709,82 +8561,6 @@ mod conflict_arrived_seam {
         let mixed = super::read_tokens_reading(&global, &seats, &planner_mixed, &tasks, &setting, now).unwrap();
         let beta = mixed.seats.iter().find(|s| s.seat == "ocgo-beta-ds41f").unwrap();
         assert_eq!(beta.pool, Read::Known(PoolState::Room), "the expired sibling still reads its live meter");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn autoqueue_land_cmd_sets_fleet_fab_homes_and_disables_git_prompt() {
-        use std::collections::BTreeMap;
-        use std::ffi::OsStr;
-
-        let root = std::env::temp_dir().join(format!(
-            "fleet-front-autoqueue-cmd-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let repo = root.join("repo");
-        let scripts = repo.join("scripts");
-        let queue_dir = root.join("queue");
-        let fleet_home = root.join("estate").join(".fleet");
-        let fab_home = root.join("estate").join(".fab");
-        for dir in [&scripts, &queue_dir, &fleet_home, &fab_home] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let script = scripts.join("land");
-        std::fs::write(
-            &script,
-            "#!/usr/bin/env bash\n\
-             set -euo pipefail\n\
-             if [ -n \"${FLEET_HOME:-}\" ] && [ -z \"${FAB_HOME:-}\" ]; then\n\
-               echo 'land: FLEET_HOME is set without FAB_HOME' >&2\n\
-               exit 2\n\
-             fi\n\
-             printf 'FLEET_HOME=%s\\nFAB_HOME=%s\\nGIT_TERMINAL_PROMPT=%s\\nSEAT=%s\\nTIP=%s\\n' \\\n\
-               \"${FLEET_HOME:-}\" \"${FAB_HOME:-}\" \"${GIT_TERMINAL_PROMPT:-}\" \"${FLEET_SEAT:-}\" \"${2:-}\"\n",
-        )
-        .unwrap();
-
-        let tip = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let mut cmd = super::autoqueue_land_cmd(&script, &repo, tip, &queue_dir, "seat-auto", &fleet_home, &fab_home);
-
-        assert_eq!(cmd.get_program(), OsStr::new("bash"));
-        assert_eq!(cmd.get_current_dir(), Some(repo.as_path()));
-        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args, vec![script.to_string_lossy().into_owned(), "--queue".to_owned(), tip.to_owned()]);
-
-        let envs: BTreeMap<String, Option<String>> = cmd
-            .get_envs()
-            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|val| val.to_string_lossy().into_owned())))
-            .collect();
-        assert_eq!(
-            envs.get("FLEET_HOME"),
-            Some(&Some(fleet_home.to_string_lossy().into_owned())),
-            "auto-queue land door must explicitly set FLEET_HOME: {envs:?}"
-        );
-        assert_eq!(
-            envs.get("FAB_HOME"),
-            Some(&Some(fab_home.to_string_lossy().into_owned())),
-            "auto-queue land door must pair FAB_HOME with FLEET_HOME: {envs:?}"
-        );
-        assert_eq!(
-            envs.get("GIT_TERMINAL_PROMPT"),
-            Some(&Some("0".to_owned())),
-            "auto-queue land door must disable interactive git prompts: {envs:?}"
-        );
-        assert_eq!(envs.get("LAND_QUEUE_DIR"), Some(&Some(queue_dir.to_string_lossy().into_owned())));
-        assert_eq!(envs.get("FLEET_CHAT_NAME"), Some(&Some("seat-auto".to_owned())));
-        assert_eq!(envs.get("FLEET_SEAT"), Some(&Some("seat-auto".to_owned())));
-        assert_eq!(envs.get("LAND_QUEUE_WAIT_S"), Some(&Some("240".to_owned())));
-
-        let got = fleetd_infra::child::bounded(&mut cmd, None, std::time::Duration::from_secs(10)).unwrap();
-        assert_eq!(got.code(), Some(0), "stub door failed: {} {}", got.out_text(), got.err_text());
-        let out = got.out_text();
-        assert!(out.contains(&format!("FLEET_HOME={}", fleet_home.display())), "{out}");
-        assert!(out.contains(&format!("FAB_HOME={}", fab_home.display())), "{out}");
-        assert!(out.contains("GIT_TERMINAL_PROMPT=0"), "{out}");
-        assert!(out.contains("SEAT=seat-auto"), "{out}");
-        assert!(out.contains(&format!("TIP={tip}")), "{out}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

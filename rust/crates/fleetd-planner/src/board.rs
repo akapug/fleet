@@ -16,7 +16,10 @@ pub(crate) type GoSlot = Arc<crate::goallowance::FoldSlot>;
 
 /// A word per seat from duty 2 over one census walk: its verdict (`fleet seat state`'s), or its program fact (running or
 /// gone); Err names why a seat's did not read.
+pub type AccountReader = Arc<dyn Fn(&[String]) -> BTreeMap<String, Result<(String, String), String>> + Send + Sync>;
 pub type LiveReader = Arc<dyn Fn(&[String]) -> BTreeMap<String, Result<String, String>> + Send + Sync>;
+/// How many helpers fleet itself runs for one seat now (duty 2 `headless_helpers_of`), or why it did not read.
+pub type HelpersReader = Arc<dyn Fn(&str) -> Result<i64, String> + Send + Sync>;
 pub type TaskReader = Arc<dyn Fn(&fleetd_tasks::Select<'_>) -> Result<Vec<Value>, String> + Send + Sync>;
 /// Each seat's owed inbox row count from duty 9 (`None` per seat when reading its inbox hit a fault).
 pub type OwedReader = Arc<dyn Fn(&[String]) -> BTreeMap<String, Option<i64>> + Send + Sync>;
@@ -29,6 +32,8 @@ pub type DispatchReader = Arc<dyn Fn() -> Result<Vec<Value>, String> + Send + Sy
 /// The other duties' readers the board reads; None is not bound (UNKNOWN on the board, said).
 #[derive(Clone, Default)]
 pub struct Sources {
+    /// How many helpers fleet itself runs for a seat (duty 2's headless pane host), beside the seat's own subagents.
+    pub helpers: Option<HelpersReader>,
     /// Each seat's verdict word (the board's live column).
     pub live: Option<LiveReader>,
     pub tasks: Option<TaskReader>,
@@ -39,6 +44,9 @@ pub struct Sources {
     /// None means not bound on this front (the board says BEACON_UNREAD).
     pub beacons: Option<BeaconReader>,
     pub program: Option<LiveReader>,
+    /// The account each seat's running process is proven to spend, and how (duty 2's `running_accounts`): seat-facts.json's
+    /// `account`. None means not bound on this front, so each reads UNKNOWN.
+    pub accounts: Option<AccountReader>,
     /// Each seat's live main processes (duty 2's census): the free-slots memo writer adopts a seat no hook reached from it.
     pub rows: Option<crate::seatlive::RowsReader>,
     /// The chat store, whose roster names the project a seat's memo carries.
@@ -50,18 +58,35 @@ pub struct Sources {
     pub autoswitch: Option<crate::autoswitch::Bound>,
     pub pull: Option<crate::planlead::Pull>,
     pub digest: Option<crate::planlead::Digest>,
+    /// Lane-fill's own sample of a seat (fleetd-tasks resident/lanefill.rs `Read`): its free lanes and the rows of its own a
+    /// helper could start on, so `fleet plan` names what lane-fill starts. None means not bound on this front (the picks say
+    /// UNKNOWN).
+    pub fill: Option<fleetd_tasks::resident::lanefill::Read>,
 }
 
 const HEAD: &str = "fleet capacity board (basic) — per project, per seat: family, role, live subagents of authorized cap, held rows, \
 load verdict; not read here: launch caps, lands, dispatch rows, lane leases, walls";
 pub const UNPLACED: &str = "(unplaced)";
-const LOAD_WORDS: [&str; 7] = ["OVERLOADED", "NEEDS WORK", "IDLE LANES", "OK", "STALLED", "PARKED", "UNKNOWN"];
+const LOAD_WORDS: [&str; 8] = ["OVERLOADED", "NEEDS WORK", "IDLE LANES", "OK", "STALLED", "PARKED", ANSWERS, "UNKNOWN"];
+/// The load of a seat at a rest for pace: no work, but it answers asks.
+const ANSWERS: &str = "ANSWERS ONLY";
 const HIDDEN: [&str; 7] = ["gone", "crashed", "retired", "archived", "unattended", "asleep", "saved only"];
 const SEAT_COL: usize = 24;
 const SOURCE_COL: usize = 34;
 const SHARED: &str = "shared";
 /// The ceiling of a seat the ceilings were not read for: a gone seat `--all` lists shares no pool's lanes.
 const CEILING_GONE: &str = "the seat is gone or retired: it shares no pool's lanes";
+
+/// Why a seat the ceilings leave out has none, by its own verdict word: a sleeping seat is not gone, and a seat whose
+/// state did not read is not known to be.
+fn no_ceiling(word: Option<&str>) -> String {
+    match word.map(|w| w.trim().to_lowercase()).as_deref() {
+        Some("asleep" | "saved only") => "the seat is asleep: it takes no lanes until it is woken".into(),
+        Some("gone" | "retired" | "archived") => CEILING_GONE.into(),
+        None | Some("" | "unknown") => "what the seat is doing did not read, so its share of the pool's lanes is not known".into(),
+        Some(other) => format!("the seat reads {other}: it shares no pool's lanes"),
+    }
+}
 const BEACON_UNREAD: &str = "beacon unread: the beacon verdict did not read, and the seat-reachability column owes this seat's";
 const NOT_BOUND: &str = "not bound on this front";
 
@@ -113,9 +138,7 @@ pub enum Bounded {
 /// How a running compute names the stage it is in (for the stale and warming answers).
 pub(crate) type Stage<'a> = &'a dyn Fn(&str);
 
-fn unix_now() -> f64 {
-    fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64())
-}
+use fleetd_infra::time::now_epoch as unix_now;
 
 pub(crate) fn board_budget_s(s: &Settings) -> f64 {
     const BOARD_BUDGET_MAX_S: f64 = 25.0;
@@ -159,7 +182,7 @@ impl Budget {
                         let stage: Stage<'_> = &set_stage;
                         // A panic inside the board read must never leave this shape's flight unfinished (no
                         // later call could ever start a worker for it again): turn it into the board's refusal.
-                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compute(stage)))
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold("capacity-board", || compute(stage))))
                             .unwrap_or_else(|_| Err("the capacity board worker panicked".to_owned()));
                         if let Ok(ref got) = res {
                             let mut last = inner.last.lock().unwrap_or_else(|e| e.into_inner());
@@ -288,6 +311,28 @@ fn hookless_row_stale_factor(s: &Settings) -> i64 {
         .as_i64()
         .filter(|n| *n >= 1)
         .unwrap_or(fleetd_bones::seat_passes::hookless::ROW_STALE_FACTOR)
+}
+
+/// The configured assistant call (`assistant.command`) the hooks count a pa call against (fleetd-hooks
+/// `settle::record::mix`), read once per board. The board's own `Settings` answer a key's override or its shipped
+/// default and carry no culture layer; `assistant.command`'s shipped default is empty and only a culture names it, so
+/// this reads it through the one layered reader the settings door serves (project, host override, sibling cross-read,
+/// culture, default). A settings that does not read is not a reason to refuse a board: the clause then names no
+/// configured call, which is what a host that names none reads as.
+fn assistant_call(state_root: &std::path::Path) -> Vec<String> {
+    use fleetd_store::settings::{catalog::Catalog, products::Product, val};
+    let words = Product::fleet(state_root, None, Catalog::shipped_fleet_arc()).lookup("assistant.command", None);
+    val::as_list(&words.map(|(value, _)| value).unwrap_or(fleetd_store::settings::val::Value::Null))
+        .map_or(Vec::new(), |xs| {
+            xs.iter()
+                .filter_map(|w| match w {
+                    fleetd_store::settings::val::Value::Str(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .filter(|w| !w.trim().is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
 }
 
 /// Count live resources by holder in the same global claims book the tasks duty reads.
@@ -487,7 +532,7 @@ fn board(
     }
     // The modes and the pools, over the round's one read.
     let refused: Vec<Option<String>> = memos.iter().map(|m| reading::refused_of(inputs, &m.name)).collect();
-    let spenders = reading::spenders(&memos, &refused);
+    let spenders = reading::spenders(&memos, &refused, s);
     let pools: &[crate::pools::Pool] = room.pools.as_deref().unwrap_or_default();
     let roster = fresh.is_ok().then(|| reading::spend_roster(inputs, &room, s)).flatten();
     let modes = modes::modes_with_lanes(pools, &spenders, roster.as_deref(), room.prev.as_ref().map_err(String::as_str), &inputs.budgets, Some(room.lane_samples.as_ref()), s, now);
@@ -523,11 +568,15 @@ fn board(
         }
         _ => Vec::new(),
     };
-    let th = thresholds(s);
+    let (th, burst_th) = (thresholds(s), burst_thresholds(s));
     // Each seat's tool mix and mood clause (fleetd_seats::toolmix, mood::ask_reads): over the seat-tools window, read
     // once per board, the mood history in one read for every seat.
     let tool_knobs = fleetd_seats::toolmix::Knobs::new(Some(&s.text(fleetd_seats::toolmix::DIR_KEY)),
         s.number(fleetd_seats::toolmix::WINDOW_KEY), s.number(fleetd_seats::toolmix::BUCKET_KEY));
+    // The configured assistant call the hooks count a pa call against (settle/record.rs mix), read once per board through
+    // the layered settings the hooks' own engine reads: this duty's flat overrides do not carry the culture layer, where
+    // `assistant.command` is answered for the cultures that name one. A zero the board prints says which of the two it is.
+    let assistant = assistant_call(call.state_root);
     let (mood_asks, mood_why) = fleetd_seats::mood::ask_reads(&call.state_root.join(".state"), &names, now - tool_knobs.window_s, now);
     if let Some(why) = mood_why {
         unread.push(format!("mood history: {why}"));
@@ -565,6 +614,17 @@ fn board(
     let spenders: Vec<&crate::capacity::Seat> = chat_roster.keys()
         .filter_map(|n| register.and_then(|r| r.get(n)).or_else(|| unrecorded.iter().find(|x| &x.name == n)))
         .filter(|x| x.gone.is_none() && !room.gone.contains(&x.name)).collect();
+    // What each seat's work asks for: the helpers it ran over the last hour (the lane-capacity ledger the modes are paced
+    // by) and the ready rows it holds. Either one unread leaves the need unread.
+    let ready_words = s.words("capacity.width_ready_statuses");
+    // The share each seat was last given, and the one a step is measured from, held for one dwell.
+    let given = crate::usagefold::published_shares(call.state_root, now);
+    let dwell = s.number("capacity.mode_min_dwell_s").unwrap_or_default().max(0.0);
+    let lane_step = s.number("capacity.lane_step_max")
+        .or_else(|| Settings::empty().number("capacity.lane_step_max"))
+        .filter(|n| *n >= 1.0)
+        .map(|n| n as i64);
+    let mut steps: BTreeMap<String, (i64, f64)> = BTreeMap::new();
     let mut owned = Vec::with_capacity(spenders.len());
     for x in &spenders {
         let memo = memos.iter().find(|m| m.name.eq_ignore_ascii_case(&x.name));
@@ -575,14 +635,32 @@ fn board(
         let stopped = live.as_ref().and_then(|l| l.get(x.name.as_str())).and_then(|w| w.as_ref().ok())
             .is_some_and(|w| HIDDEN.contains(&w.trim().to_lowercase().as_str()));
         let parked = rested || stopped || reading::refused_of(inputs, &x.name).is_some();
+        let ran = room.seat_helpers.get(&x.name).and_then(|points| {
+            let hour: Vec<f64> = points.iter().filter(|(at, _)| *at >= now - 3600.0).map(|(_, n)| *n).collect();
+            (!hour.is_empty()).then(|| (hour.iter().sum::<f64>() / hour.len() as f64).ceil() as i64)
+        });
+        // Counted only for a seat that will take a share: a memo and hours of samples, not parked.
+        let asks = ran.is_some() && !parked && memo.and_then(|m| m.running).is_some();
+        let ready = open.as_ref().ok().filter(|_| asks).map(|rows| {
+            let project = resolver.place(x, &memos);
+            startable_rows(rows, &x.name, &project, &mut resolver, &ready_words)
+        });
+        let need = ran.zip(ready).map(|(ran, rows)| ran + rows);
+        let word = inputs.own_word(&x.name).is_some();
+        let step = given.get(&x.name).filter(|_| need.is_some() && !word)
+            .map(|(had, from)| step_anchor(*had, *from, dwell, now));
+        if let Some(step) = step {
+            steps.insert(x.name.clone(), step);
+        }
         owned.push((x.name.clone(), memo.and_then(|m| m.family.clone()).or_else(|| x.family.clone().ok()),
                     memo.and_then(|m| m.project.clone()).or_else(|| x.project.clone()),
-                    x.record.as_ref().and_then(|r| r["role"].as_str().map(str::to_owned)), limit, memo.and_then(|m| m.running), parked));
+                    x.record.as_ref().and_then(|r| r["role"].as_str().map(str::to_owned)), limit, memo.and_then(|m| m.running), parked,
+                    need, word));
     }
-    let ceiling_seats: Vec<crate::ceilings::Seat<'_>> = owned.iter().map(|(name, family, project, role, limit, running, parked)| crate::ceilings::Seat {
+    let ceiling_seats: Vec<crate::ceilings::Seat<'_>> = owned.iter().map(|(name, family, project, role, limit, running, parked, need, word)| crate::ceilings::Seat {
         name: name.as_str(), family: family.as_deref(), project: project.as_deref(), role: role.as_deref(),
         cap: match limit { Limit::Lanes(n) => i64::try_from(*n).ok(), _ => None }, uncapped: matches!(limit, Limit::Uncapped), running: *running,
-        parked: *parked,
+        parked: *parked, need: *need, word: *word, step_from: steps.get(name).map(|(from, _)| *from),
     }).collect();
     let publication = room.pools.as_ref().err().or(publication_why.as_ref()).map_or(Ok(()), |why| Err(why.as_str()));
     // A local seat's ceiling follows its engine's per-lane speed (crate::localmeter) where its meter file names it. The
@@ -596,6 +674,9 @@ fn board(
         .flatten();
     let mut seat_models: BTreeMap<String, String> = BTreeMap::new();
     let hookless = std::cell::OnceCell::new();
+    let front_seats = s.path(call.state_root, "planner.front_seats_dir");
+    let drain_h = s.number(fleetd_seats::relaunchqueue::FRESH_START_DRAIN_H)
+        .unwrap_or(fleetd_seats::relaunchqueue::FRESH_START_DRAIN_DEFAULT_H);
     for (seat, word, live_why) in visible {
         let name = seat.name.as_str();
         let memo = memos.iter().find(|m| m.name.eq_ignore_ascii_case(name));
@@ -644,13 +725,15 @@ fn board(
         let held = mine.as_ref().map(|m| m.len() as i64);
         let rested = match fleetd_seats::wake::read::rest_record(call.state_root, name) {
             fleetd_seats::wake::Reader::Read(rec) if !fleetd_seats::wake::rest::over(&rec, now) => {
-                Some(fleetd_seats::wake::rest::phrase(&rec))
+                Some(fleetd_seats::wake::rest::phrase_named(&rec, &fleetd_seats::wake::rest::owner_names(call.state_root)))
             }
             _ => None,
         };
         let ceiling = ceilings.get(name).cloned()
-            .unwrap_or_else(|| crate::ceilings::Ceiling { why: Some(CEILING_GONE.to_owned()), ..Default::default() });
-        let available = crate::ceilings::free_of(ceiling.cap, running);
+            .unwrap_or_else(|| crate::ceilings::Ceiling { why: Some(no_ceiling(word.as_deref())), ..Default::default() });
+        let parked = memo.and_then(|m| m.waiting);
+        let parked_x = crate::ceilings::parked_x(s);
+        let available = crate::ceilings::free_of(ceiling.cap, running, parked, parked_x);
         let uncapped = ceiling.fallback && lanes.is_none() && cap_why.is_none();
         let stalled: Option<String> = match &rested {
             Some(_) => None,
@@ -662,10 +745,27 @@ fn board(
         let seat_project = resolver.place(seat, &memos);
         let ready: ReadyRows = open.as_ref().ok()
             .map(|rows| startable_rows(rows, name, &seat_project, &mut resolver, &s.words("capacity.width_ready_statuses")));
+        let fresh_drain = fleetd_seats::relaunchqueue::fresh_start_drain(&front_seats, name, now, drain_h);
         let (load, load_why, load_more) = match &rested {
-            Some(r) => ("PARKED".to_owned(), r.clone(), None),
+            Some(r) => (if fleetd_seats::wake::rest::says_answers(r) { ANSWERS } else { "PARKED" }.to_owned(), r.clone(), None),
             None if stalled.is_some() => ("STALLED".to_owned(), stalled.clone().unwrap_or_default(), None),
-            None => load_verdict_ready(running, available, held, &th, uncapped, ceiling.cap, ready),
+            None => match &fresh_drain {
+                Some(fleetd_seats::relaunchqueue::FreshStartDrain::Draining { why, .. }) => ("OK".to_owned(), why.clone(), None),
+                other => {
+                    let (word, mut why, more) = match finish_first(running, parked, s) {
+                        Some(why) => ("OK".to_owned(), why, None),
+                        None => {
+                            let role = seat.record.as_ref().and_then(|r| r["role"].as_str());
+                            let th = if bursts(family.as_deref(), role, s) { &burst_th } else { &th };
+                            load_verdict_ready(running, available, held, th, uncapped, ceiling.cap, ready)
+                        }
+                    };
+                    if let Some(fleetd_seats::relaunchqueue::FreshStartDrain::Expired { why: expired, .. }) = other {
+                        why = format!("{why}; {expired}");
+                    }
+                    (word, why, more)
+                }
+            },
         };
         let reached_429 = match proxy_status.get(name) {
             Some(Ok(Some(why))) => crate::proxy429::no_proxy_value(name, why.as_str(), window_min),
@@ -677,15 +777,31 @@ fn board(
             "role": seat.record.as_ref().map(|r| r["role"].clone()),
             "upstream_model": seat.record.as_ref().map(|r| r["upstream_model"].clone()),
             "live": word, "live_why": live_why, "klass": klass(family.as_deref(), lanes, cap_why.is_some(), inputs, &modes, s),
-            "running": running, "cap": lanes, "cap_source": cap_source, "cap_share": cap_share, "cap_why": cap_why,
+            "running": running, "parked": parked, "alive_limit": ceiling.cap.map(|c| crate::ceilings::alive_limit(c, parked_x)), "cap": lanes, "cap_source": cap_source, "cap_share": cap_share, "cap_why": cap_why,
             "qualification": qualification, "width_evidence": width_evidence,
             "authorized_uncapped": lanes.is_none() && cap_why.is_none(), "effective_cap": ceiling.cap, "effective_why": ceiling.why,
             "effective_cap_evidence": ceiling.to_json(running), "available": available,
-            "overcommitted": crate::ceilings::over_of(ceiling.cap, running), "reached_429": reached_429,
+            "overcommitted": crate::ceilings::over_of(ceiling.cap, running, parked, parked_x), "reached_429": reached_429,
             "held_rows": held, "held_ids": mine, "memo_age_s": memo.map(|m| ((now - m.at) * 10.0).round() / 10.0),
             "load": load, "load_why": load_why, "load_more": load_more,
         });
         row["cap_provenance"] = json!(cap_provenance(&row));
+        if let Some(drain) = &fresh_drain {
+            row["fresh_start_drain"] = match drain {
+                fleetd_seats::relaunchqueue::FreshStartDrain::Draining { why, since, bound_h } => {
+                    json!({"state": "draining", "why": why, "since": since, "bound_h": bound_h})
+                }
+                fleetd_seats::relaunchqueue::FreshStartDrain::Expired { why, since, bound_h } => {
+                    json!({"state": "expired", "why": why, "since": since, "bound_h": bound_h})
+                }
+            };
+        }
+        if let Some(would) = ceiling.would {
+            row["planner_would_give"] = json!(would);
+        }
+        if let Some((from, at)) = steps.get(name).and_then(|anchor| persist_step(ceiling.cap, *anchor, lane_step)) {
+            (row["step_from"], row["step_at"]) = (json!(from), json!(at));
+        }
         // A cap that fell because a time-bounded word ended says which word and when (capexpiry.rs); the cap itself is
         // the one the door enforces now, so this is a note beside it, never an unread cap (cap_why).
         // Present only when a word ended, so a board with no ended word answers byte for byte as before.
@@ -731,7 +847,7 @@ fn board(
             }
         }
         row["tools"] = fleetd_seats::toolmix::read(call.state_root, &tool_knobs, name, now);
-        row["tools_words"] = json!(fleetd_seats::toolmix::words(&tool_knobs, &row["tools"]));
+        row["tools_words"] = json!(fleetd_seats::toolmix::words(&tool_knobs, &row["tools"], &assistant));
         row["mood_asks"] = mood_asks.get(name).cloned().unwrap_or(Value::Null);
         projects.entry(seat_project).or_default().push(row);
     }
@@ -748,7 +864,9 @@ fn board(
         rows.sort_by(|a, b| a["seat"].as_str().cmp(&b["seat"].as_str()));
         let totals = totals(&rows);
         let counts: Map<String, Value> =
-            LOAD_WORDS.iter().map(|w| ((*w).to_owned(), json!(rows.iter().filter(|r| r["load"] == *w).count()))).collect();
+            LOAD_WORDS.iter().map(|w| ((*w).to_owned(), rows.iter().filter(|r| r["load"] == *w).count()))
+                // Counted only where one stands, so a board with none answers as before.
+                .filter(|(w, n)| *n > 0 || w != ANSWERS).map(|(w, n)| (w, json!(n))).collect();
         let needs: Vec<Value> = rows.iter().filter(|r| r["load"] == "NEEDS WORK" && !r["load_more"].is_null())
             .map(|r| json!({"seat": r["seat"], "more": r["load_more"]})).collect();
         let mine = by_project.get(&key).map_or(&[][..], Vec::as_slice);
@@ -855,12 +973,21 @@ break-even is {even} (the raw reading's verdict stays beside it)", m.family, cra
         doc["accounts_seen"] = json!(room.unused_accounts);
     }
     if let Some(uf) = usage_fold { doc["usage_fold"] = uf; }
+    let fold = fleetd_seats::toolmix::fold(call.state_root, &tool_knobs, &names, &assistant, now);
+    let fold_lines: Vec<Value> = fold["off_board"].as_array().map_or_else(Vec::new, |rows| rows.iter()
+        .filter_map(|r| (r["seat"].as_str().zip(r["words"].as_str())).map(|(seat, w)| (seat.to_owned(), w.to_owned())))
+        .map(|(seat, w)| json!(format!("  seat tools, counted but not listed here: {seat} {w}"))).collect());
+    if !fold_lines.is_empty() {
+        let mut o = fold.as_object().cloned().unwrap_or_default();
+        o.insert("lines".into(), json!(fold_lines));
+        doc["seat_tools_fold"] = Value::Object(o);
+    }
     // Present only when a RED or lapsed seat word names a seat the board does not show: a board with none answers as before.
     if !exemptions_elsewhere.is_empty() {
         doc["exemptions_elsewhere"] = json!(exemptions_elsewhere);
     }
     if want.is_none() && !all {
-        crate::usagefold::publish_seat_facts(call.state_root, &doc, now, s, &|name| seat_models.get(name).cloned());
+        crate::usagefold::publish_seat_facts(call.state_root, &doc, now, s, &|name| seat_models.get(name).cloned(), call.sources.accounts.as_ref());
     }
     Ok(doc)
 }
@@ -876,6 +1003,25 @@ fn door_of(inputs: &Inputs, name: &str) -> Door {
         }
         Err(raised) => (crate::capacity::Cap { limit: Limit::Unknown, source: raised.text }, None, Value::Null, Value::Null),
     }
+}
+
+/// The `(step_from, step_at)` anchor for a follower seat: keep an active step-down hold only while inside one dwell
+/// and the last published share is strictly between 0 and `from` (neither wiped by a wall nor risen past `from`).
+fn step_anchor(had: i64, prev: Option<(i64, f64)>, dwell: f64, now: f64) -> (i64, f64) {
+    match prev {
+        Some((from, at)) if now - at < dwell && had > 0 && had < from => (from, at),
+        _ => (had, now),
+    }
+}
+
+/// Persist `(step_from, step_at)` onto `seat-facts.json` only when this pass actually cut the seat to a positive share
+/// (`0 < cap < from`), clamped to `cap + step` so a budget-bounded drop cannot bounce back up if lanes rise inside the
+/// dwell. A wall (`cap == 0`) or a non-cut (`cap >= from`) clears any stale hold.
+fn persist_step(cap: Option<i64>, anchor: (i64, f64), step: Option<i64>) -> Option<(i64, f64)> {
+    let (from, at) = anchor;
+    let c = cap.filter(|&c| c > 0 && c < from)?;
+    let clamped = step.map_or(from, |s| from.min(c.saturating_add(s)));
+    Some((clamped, at))
 }
 
 fn no_proxy(seat: &crate::capacity::Seat) -> Result<Option<String>, String> {
@@ -929,19 +1075,27 @@ fn go_usage(root: &std::path::Path, s: &Settings, now: f64, go_slot: Option<&cra
     let fold = |slot: &mut Option<(fleetd_infra::ledger_resume::LedgerCursor, crate::goallowance::AllowanceFold)>| {
         crate::goallowance::read_board(root, s, now, &months, slot)
     };
-    let (folded, why) = match go_slot {
+    let (folded, why, census) = match go_slot {
         Some(held) => fold(&mut held.lock().unwrap_or_else(|e| e.into_inner())),
         None => fold(&mut local),
     };
-    let mut keys = serde_json::Map::new();
-    for (key, models) in folded.unwrap_or_default() {
-        let mut ms = serde_json::Map::new();
-        for (model, wins) in models {
-            ms.insert(model, crate::goallowance::windows_json(&wins));
+    go_usage_json(folded, why, &census)
+}
+
+/// The board's `go_usage` JSON: `[{key: {model: windows}} | null, why, {seat: [with, without]}]`.
+pub(crate) fn go_usage_json(folded: Option<crate::goallowance::Folded>, why: Option<String>, census: &crate::goallowance::Census) -> Value {
+    let keys = folded.map(|folded| {
+        let mut keys = serde_json::Map::new();
+        for (key, models) in folded {
+            let mut ms = serde_json::Map::new();
+            for (model, wins) in models {
+                ms.insert(model, crate::goallowance::windows_json(&wins));
+            }
+            keys.insert(key, Value::Object(ms));
         }
-        keys.insert(key, Value::Object(ms));
-    }
-    json!([keys, why])
+        Value::Object(keys)
+    });
+    json!([keys, why, census])
 }
 
 pub fn cap_provenance(row: &Value) -> String {
@@ -1098,6 +1252,20 @@ pub fn thresholds(s: &Settings) -> Thresholds {
     }
 }
 
+/// Whether `capacity.burst_seats` (`FAMILY/ROLE` words) names a seat of this family and role: its helper places are a limit it
+/// bursts into, never a number it owes. No line then counts them as idle; what its work needs is the seat's own judgment.
+pub fn bursts(family: Option<&str>, role: Option<&str>, s: &Settings) -> bool {
+    let (Some(family), Some(role)) = (family, role.map(str::trim)) else { return false };
+    let family = crate::modes::family_word(family, s);
+    s.words("capacity.burst_seats").iter().filter_map(|w| w.split_once('/'))
+        .any(|(f, r)| crate::modes::family_word(f.trim(), s) == family && r.trim().eq_ignore_ascii_case(role))
+}
+
+/// The thresholds of a seat that owes no helper ([`bursts`]): no count of waiting rows makes its free places IDLE LANES.
+pub fn burst_thresholds(s: &Settings) -> Thresholds {
+    Thresholds { idle: Some(i64::MAX), ..thresholds(s) }
+}
+
 pub fn load_verdict(running: Option<i64>, available: Option<i64>, held: Option<i64>, th: &Thresholds, uncapped: bool,
                     effective: Option<i64>) -> (String, String, Option<i64>) {
     load_verdict_ready(running, available, held, th, uncapped, effective, None)
@@ -1105,8 +1273,24 @@ pub fn load_verdict(running: Option<i64>, available: Option<i64>, held: Option<i
 
 /// The held rows `seat` could start now, over the open rows the board already read: owned, in the seat's project, in a ready status (`capacity.width_ready_statuses`), with no open close proposal waiting on the lead and nothing `row_reason` names (another's claim, a dispatch, a lane, a blocker).
 fn startable_rows(rows: &[Value], seat: &str, seat_project: &str, resolver: &mut ProjectResolver<'_>, ready_statuses: &[String]) -> i64 {
+    startable_mask(rows, seat, seat_project, resolver, ready_statuses).into_iter().filter(|ok| *ok).count() as i64
+}
+
+/// Which of `rows` `seat` could start now, in their order, for a caller that hands them out (lane-fill): the board's own
+/// count, over the held reading's project, memos and settings. Err names what did not read.
+pub fn startable(held: &crate::resident::Held, root: &std::path::Path, seat: &str, rows: &[Value]) -> Result<Vec<bool>, String> {
+    let settings = held.inputs.settings.as_ref().map_err(|why| format!("settings unread: {why}"))?;
+    let register = held.inputs.register.as_ref().map_err(|why| format!("the register did not read: {why}"))?;
+    let own = register.get(seat).ok_or_else(|| format!("the register names no {seat}"))?;
+    let memos: Vec<&reading::Memo> = held.room.memos.as_ref().map_or_else(|_| Vec::new(), |m| m.iter().collect());
+    let mut resolver = ProjectResolver::new(root);
+    let project = resolver.place(own, &memos);
+    Ok(startable_mask(rows, seat, &project, &mut resolver, &settings.words("capacity.width_ready_statuses")))
+}
+
+fn startable_mask(rows: &[Value], seat: &str, seat_project: &str, resolver: &mut ProjectResolver<'_>, ready_statuses: &[String]) -> Vec<bool> {
     let seat_aliases = fleetd_seats::record::current_names(resolver.root);
-    rows.iter().filter(|r| {
+    rows.iter().map(|r| {
         let Some(row) = r.as_object() else { return false };
         let owned = row.get("owner").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case(seat));
         fleetd_tasks::record::work_status(row).is_some_and(|st| ready_statuses.iter().any(|w| w == st))
@@ -1119,7 +1303,7 @@ fn startable_rows(rows: &[Value], seat: &str, seat_project: &str, resolver: &mut
                 |p| p == seat_project || resolver.canonical(p) == seat_project,
             )
             && fleetd_tasks::actuator::row_reason(r, seat).is_ok_and(|why| why.is_none())
-    }).count() as i64
+    }).collect()
 }
 
 /// The words for a start offer of zero: what the raw custody count was made of, so the reader sees why nothing starts.
@@ -1208,6 +1392,19 @@ pub fn load_verdict_ready(running: Option<i64>, available: Option<i64>, held: Op
         return ("NEEDS WORK".into(), format!("holds {held} of {} it could run; give it {room} more{basis}", held + room), Some(room));
     }
     ("OK".into(), format!("holds {held}, runs at most {can_run}{basis}"), None)
+}
+
+/// What a seat hears in place of a free-lane verdict while its helpers mostly wait for a machine: at least
+/// `capacity.finish_first_waiting` of them and that share of all. Its next piece of work is to end those waits; another helper
+/// would add one. None: under the line, or no count of them.
+pub fn finish_first(running: Option<i64>, waiting: Option<i64>, s: &Settings) -> Option<String> {
+    let (running, waiting) = (running?, waiting?);
+    let least = s.number("capacity.finish_first_waiting").filter(|n| *n >= 1.0)?;
+    let share = s.number("capacity.finish_first_share")?;
+    (waiting as f64 >= least && waiting as f64 >= share * running as f64).then(|| format!(
+        "{waiting} of {running} helpers only wait for a machine: FINISH FIRST. Give their job ids to one helper that keeps them all \
+         and end the rest; new work comes after that"
+    ))
 }
 
 fn totals(rows: &[Value]) -> Value {
@@ -1387,7 +1584,7 @@ fn lines(got: &Value, s: &Settings) -> Vec<String> {
                          total_text(totals, "available"), total_text(totals, "overcommitted"), totals["unknown"]));
         let counts: Vec<String> = LOAD_WORDS.iter().filter_map(|w| {
             let c = group["counts"][*w].as_i64().unwrap_or(0);
-            (c > 0 || *w != "UNKNOWN").then(|| format!("{c} {w}"))
+            (c > 0 || !matches!(*w, "UNKNOWN" | ANSWERS)).then(|| format!("{c} {w}"))
         }).collect();
         out.push(format!("  load: {}", counts.join(", ")));
         let needs: Vec<String> = group["needs_work"].as_array().into_iter().flatten().map(|x| format!("{} +{}", py(&x["seat"]), x["more"])).collect();
@@ -1419,7 +1616,11 @@ fn lines(got: &Value, s: &Settings) -> Vec<String> {
             let name = seat(r);
             let cap = if !r["cap_why"].is_null() { "UNKNOWN".into() } else if r["cap"].is_null() { "uncapped".into() } else { py(&r["cap"]) };
             let source = title(&py_or(if r["cap_why"].is_null() { &r["cap_source"] } else { &r["cap_why"] }, "UNKNOWN"), SOURCE_COL);
-            let run = r["running"].as_i64().map_or_else(|| "UNKNOWN".into(), |c| format!("{c} observed"));
+            let run = match (r["running"].as_i64(), r["parked"].as_i64()) {
+                (None, _) => "UNKNOWN".into(),
+                (Some(c), Some(p)) if p > 0 => fleetd_bones::lane_passes::lanes_text(Some(c), r["effective_cap"].as_i64(), Some(p), r["alive_limit"].as_i64()),
+                (Some(c), _) => format!("{c} observed"),
+            };
             let held = match r["held_rows"].as_i64() {
                 None => "UNKNOWN rows".into(),
                 Some(0) => "-".into(),
@@ -1438,7 +1639,8 @@ fn lines(got: &Value, s: &Settings) -> Vec<String> {
             // Each binding width word with its age and its because (capacity.rs width_door), so a stale word reads stale.
             let words = r["qualification"]["words"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect::<Vec<_>>())
                 .filter(|w| !w.is_empty()).map_or_else(String::new, |w| format!(" [{}]", w.join("; ")));
-            out.push(format!("    {name} qualified {}{words}; measured ceiling {}{from}", n(&r["qualification"]["count"]), n(&r["effective_cap"])));
+            let would = r["planner_would_give"].as_i64().map_or_else(String::new, |w| format!("; planner would give {w}"));
+            out.push(format!("    {name} qualified {}{words}; measured ceiling {}{would}{from}", n(&r["qualification"]["count"]), n(&r["effective_cap"])));
             let reached = &r["reached_429"];
             let saw = match reached["state"].as_str() {
                 Some("measured") => format!("{} / {} requests over the last {} min", n(&reached["reached"]), n(&reached["requests"]), n(&reached["window_min"])),
@@ -1470,6 +1672,9 @@ fn lines(got: &Value, s: &Settings) -> Vec<String> {
                 }
             }
         }
+    }
+    if let Some(lines) = got["seat_tools_fold"]["lines"].as_array() {
+        out.extend(lines.iter().filter_map(Value::as_str).map(str::to_owned));
     }
     let hidden = got["hidden"].as_object().cloned().unwrap_or_default();
     let total: i64 = hidden.values().filter_map(Value::as_i64).fold(0i64, i64::saturating_add);
@@ -1785,5 +1990,38 @@ mod wave3_hardening_tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod no_ceiling_tests {
+    use super::{no_ceiling, persist_step, step_anchor};
+
+    #[test]
+    fn a_sleeping_or_unread_seat_is_never_called_gone() {
+        assert!(no_ceiling(Some("Archived")).contains("gone or retired"));
+        for word in [Some("Asleep"), Some("Unknown"), Some("Crashed"), None] {
+            assert!(!no_ceiling(word).contains("gone or retired"), "{word:?}: {}", no_ceiling(word));
+        }
+        assert!(no_ceiling(Some("Asleep")).contains("asleep"));
+    }
+
+    #[test]
+    fn step_hold_clears_across_a_wall_non_cut_or_rise_and_clamps_budget_drops() {
+        let dwell = 3600.0;
+        let t0 = 1_800_000_000.0;
+        // Normal cut 10 -> 8 persists (10, t0), and the next pass inside the dwell keeps it.
+        assert_eq!(persist_step(Some(8), (10, t0), Some(2)), Some((10, t0)));
+        assert_eq!(step_anchor(8, Some((10, t0)), dwell, t0 + 300.0), (10, t0));
+        // Past the dwell it advances to the reduced share.
+        assert_eq!(step_anchor(8, Some((10, t0)), dwell, t0 + dwell), (8, t0 + dwell));
+        // A wall (cap == 0) clears the hold so un-walling never carries pre-wall step_from=10.
+        assert_eq!(persist_step(Some(0), (10, t0), Some(2)), None);
+        assert_eq!(step_anchor(0, Some((10, t0)), dwell, t0 + 300.0), (0, t0 + 300.0));
+        // Steady share (cap == 10) or a rise (cap > 10) does not lock an aging step_at clock.
+        assert_eq!(persist_step(Some(10), (10, t0), Some(2)), None);
+        assert_eq!(step_anchor(12, Some((10, t0)), dwell, t0 + 300.0), (12, t0 + 300.0));
+        // A budget-bounded drop (10 -> 2 under lanes=6) clamps persisted step_from to 2 + 2 = 4.
+        assert_eq!(persist_step(Some(2), (10, t0), Some(2)), Some((4, t0)));
     }
 }

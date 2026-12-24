@@ -3,30 +3,15 @@ ledger/divergences.jsonl merge=jsonl-keyed jsonl-key=id
 ledger/routes-duty1.jsonl merge=jsonl-keyed jsonl-key=op
 ledger/tests/inventory.jsonl merge=jsonl-keyed jsonl-key=module
 # Settings parity allow-lists (fleetd-store settings_prior_parity.rs) and HARM-1 deny-path denominator:
-# one JSON object row per key/id, merged row-by-row via scripts/land --merge-jsonl so disjoint additions
-# compose cleanly without train bounce conflicts while same-key/id edits still fail closed.
+# one JSON object row per key/id, merged row by row by that driver, so disjoint additions
+# compose cleanly while same-key/id edits still fail closed.
 rust/crates/fleetd-store/tests/oracle/*-allowed-*.jsonl merge=jsonl-keyed jsonl-key=key
 go/replay/harm1/deny-paths.jsonl merge=jsonl-keyed jsonl-key=id
 ledger/manifest.json land-regen land-regen-pin=prior_commit fleet-bulk=ok
 ledger/rows.jsonl land-regen fleet-bulk=ok
 ledger/SUMMARY.md land-regen fleet-bulk=ok
-ledger/OWNER-REVIEW.md land-regen fleet-bulk=ok
 # The carry log (ledger/carry.py at prior_carry.json's judged_to, the hand-moved pin) is regenerated the same way.
 ledger/prior_carry_log.jsonl land-regen fleet-bulk=ok
-# The row verdicts (scripts/ledger-regen: ledger/verdicts.py over the named cargo test targets it runs on the tree): every
-# lane that regenerates them writes its own job and sha into verdict_inputs.json, so a train regenerates all three over
-# the composed tree (the train's ledger-regen --write-for-train runs the tests there too) and two such lanes never conflict.
-ledger/verdict_inputs.json land-regen fleet-bulk=ok
-ledger/verdicts.json land-regen fleet-bulk=ok
-ledger/OWED.md land-regen fleet-bulk=ok
-# TestExportLedgerCopies projects these same-named ledger sources in row order. A keyed author merge can join
-# appends, but only the final projection follows the train's source order and applies the reviewed substitutions.
-# Every copy of a keyed ledger is keyed too.
-export/rows.jsonl land-regen=ledger-copy fleet-bulk=ok
-export/divergences.jsonl land-regen=ledger-copy merge=jsonl-keyed jsonl-key=id
-export/duty5.jsonl land-regen=ledger-copy merge=jsonl-keyed jsonl-key=id
-export/duty7.jsonl land-regen=ledger-copy merge=jsonl-keyed jsonl-key=id
-export/duty10.jsonl land-regen=ledger-copy merge=jsonl-keyed jsonl-key=id
 # The porting ratchet has no committed baseline: checks/run's porting check classifies the base commit's own tree,
 # so ledger/port_state.json is neither committed nor regenerated (settings generated.never_tracked keeps it out).
 # Third-party source carried whole: rquickjs-sys 0.14.0's QuickJS engine, patched in place (rust/Cargo.toml
@@ -45,3 +30,7 @@ rust/vendor/windows_x86_64_msvc/lib/windows.0.52.0.lib fleet-bulk=ok
 # windows-sys 0.52.0's SystemServices module is upstream's one 1.3 MiB generated source file; splitting it is
 # upstream's call, not ours, so it is declared, not split (the quickjs.c precedent above).
 rust/vendor/windows-sys/src/Windows/Wdk/System/SystemServices/mod.rs fleet-bulk=ok
+# Copies from elsewhere: nobody here writes them, so no search for what stands twice reads them (fleetd twice).
+rust/vendor/** linguist-vendored
+rust/patched/** linguist-vendored
+go/client/** linguist-vendored

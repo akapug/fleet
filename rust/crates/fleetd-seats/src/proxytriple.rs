@@ -13,11 +13,98 @@ pub struct Triple {
     pub token_file: String,
 }
 
+/// What a direct-endpoint Claude start (`claude-native` with `endpoint`/`base_url`, no local proxy) adds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectEndpoint {
+    pub base_url: String,
+    pub token_file: Option<String>,
+}
+
 impl Triple {
     /// `/bin/sh -c TOKEN_EXEC <token file> <words...>`: claude's words run with the bearer exported.
     pub fn wrap(&self, words: Vec<String>) -> Vec<String> {
         ["/bin/sh".to_owned(), "-c".to_owned(), TOKEN_EXEC.to_owned(), self.token_file.clone()].into_iter().chain(words).collect()
     }
+}
+
+/// The direct vendor URL a Claude seat record names (`endpoint`, else `base_url`), if non-empty.
+pub fn direct_endpoint(record: &Map<String, Value>) -> Option<&str> {
+    text(record, "endpoint").or_else(|| text(record, "base_url"))
+}
+
+/// Validate a direct-endpoint base URL: `https://` or `http://`, non-empty host, no userinfo/backslash/whitespace/control chars.
+pub fn valid_endpoint_url(url: &str) -> Result<&str, String> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| format!("endpoint {url:?} must start with https:// or http://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.starts_with(':') || host.contains('@') || url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
+        return Err(format!("endpoint {url:?} is not a valid http(s) URL (no credentials, backslashes, or whitespace)"));
+    }
+    Ok(url)
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && !port.starts_with('0') && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else { return false };
+        if !after.is_empty() && !after.strip_prefix(':').is_some_and(valid_port) {
+            return false;
+        }
+        return addr == "::1";
+    } else if authority.contains('[') || authority.contains(']') {
+        return false;
+    } else if let Some((h, port)) = authority.split_once(':') {
+        if !valid_port(port) { return false; }
+        h
+    } else {
+        authority
+    };
+    host == "127.0.0.1" || host == "localhost"
+}
+
+/// Whether URL is plain `http://` to this machine: a local proxy or gate, never a vendor.
+pub fn on_loopback(url: &str) -> bool {
+    url.strip_prefix("http://").is_some_and(|rest| is_loopback_authority(rest.split(['/', '?', '#']).next().unwrap_or("")))
+}
+
+/// Validate a direct-endpoint base URL when a bearer `token_file` is attached: requires `https://` or an exact
+/// loopback `http://` authority (`127.0.0.1`, `localhost`, or `[::1]`, with optional valid `:port`).
+pub fn valid_token_endpoint_url(url: &str) -> Result<&str, String> {
+    let url = valid_endpoint_url(url)?;
+    if url.starts_with("https://") {
+        return Ok(url);
+    }
+    if on_loopback(url) {
+        return Ok(url);
+    }
+    Err(format!(
+        "endpoint {url:?} with token_file must use https:// or a loopback http:// address (127.0.0.1, localhost, or [::1])"
+    ))
+}
+
+/// Direct-endpoint launch configuration for a non-proxy Claude seat, or `Ok(None)` for a plain Anthropic seat.
+/// Fails closed if `endpoint`/`base_url` is malformed, if `token_file` is not absolute or lacks an endpoint, or if
+/// `token_file` is paired with a non-loopback plain `http://` endpoint.
+pub fn direct_triple(seat: &str, record: &Map<String, Value>) -> Result<Option<DirectEndpoint>, String> {
+    let raw_ep = direct_endpoint(record);
+    let raw_tok = text(record, "token_file");
+    let Some(raw_ep) = raw_ep else {
+        if raw_tok.is_some() {
+            return Err(format!("{seat} names token_file without endpoint or base_url"));
+        }
+        return Ok(None);
+    };
+    let checked = if raw_tok.is_some() { valid_token_endpoint_url(raw_ep) } else { valid_endpoint_url(raw_ep) };
+    let base_url = checked.map_err(|why| format!("{seat}: {why}"))?.to_owned();
+    let token_file = match raw_tok {
+        Some(path) if Path::new(path).is_absolute() && !path.chars().any(char::is_control) => Some(path.to_owned()),
+        Some(path) => return Err(format!("{seat}: token_file {path:?} must be an absolute path")),
+        None => None,
+    };
+    Ok(Some(DirectEndpoint { base_url, token_file }))
 }
 
 /// One wall-front health probe: the JSON its `GET <path>` answers with status 200 inside `timeout_s`, else why not.

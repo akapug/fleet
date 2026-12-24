@@ -32,7 +32,6 @@ document.addEventListener('click', async ev => {
   if (!b || b.disabled) return;
   const row = b.closest('[data-actuator]');
   const body = {action: b.dataset.toggle, name: row.dataset.actuator, because: 'actuators console switch'};
-  if (b.dataset.kind) { body.kind = 'mode'; body.id = row.dataset.actuator; body.action = row.querySelector('select[data-kind="level"]').value; delete body.name; }
   b.disabled = true; say('…');
   let ok = false, unknown = false, message;
   try {

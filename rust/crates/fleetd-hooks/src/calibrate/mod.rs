@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const LABELS: [&str; 5] = ["helped", "ignored", "overridden-legitimately", "harmful-miss", "unknown"];
 pub(crate) const WHISPER: &str = "whisper";
@@ -82,7 +81,7 @@ impl Cfg {
     pub(crate) fn state_path(&self, name: &str) -> PathBuf { self.state_dir().join(name) }
 }
 
-pub(crate) fn now_epoch_f64() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) }
+pub(crate) use fleetd_infra::time::now_epoch as now_epoch_f64;
 pub(crate) fn sha256_hex(text: &str) -> String { fleetd_infra::crypto::sha256_hex(text.as_bytes()) }
 pub(crate) fn epoch_iso(epoch: i64) -> String {
     UtcTimestamp::from_unix_parts(epoch, 0).map(|t| t.format_utc_seconds()).unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())

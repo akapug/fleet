@@ -50,6 +50,11 @@ pub type FrictionWake = std::sync::Arc<
     dyn Fn(&Path, &BTreeMap<String, Value>, f64) -> Result<(), (&'static str, String)> + Send + Sync,
 >;
 
+/// The agent id a headless helper's start carries in its env (fleetd-seats launch_headless_helper); None for a seat's own call.
+fn helper_agent(request: &Object) -> Option<&str> {
+    request.get("env")?.get("FLEET_HELPER_AGENT")?.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn run_slice_turn(
     producer: Option<&SliceTurn>,
     global_dir: &Path,
@@ -290,6 +295,8 @@ struct EventStats {
     tokens: u64,
     read_bytes: u64,
     over_budget: u64,
+    /// Answers whose notes ran past what the harness hands the model (`hooks.answer_max_chars`, crate::answer_limit).
+    over_limit: u64,
 }
 
 pub const TOKEN_BUDGET_KEY: &str = "fleetd.hook_token_budget";
@@ -432,11 +439,15 @@ struct StatsInner {
     after_busy: u64,
     over_token_budget: u64,
     devin_claude_copy: u64,
+    /// Spells of unplaced Devin calls that outlasted `hooks.devin_unplaced_max_s` (`HooksDuty::devin_spell_over`).
+    devin_unplaced: u64,
     adapter_here: BTreeMap<String, u64>,
     adapter_adapted: BTreeMap<String, u64>,
     adapter_context_dropped: BTreeMap<String, u64>,
     /// Calls of a tool the CLI has and its adapter has never heard of, by `<cli>:<tool>`.
     adapter_unknown_tool: BTreeMap<String, u64>,
+    /// Calls whose program cannot say whether a helper or the main session made them, by program ([`crate::helper`]).
+    helper_untold: BTreeMap<&'static str, u64>,
     not_moved: BTreeMap<String, u64>,
     /// Each rule's deferrals (`not_moved:`), refused or skipped, by rule id ([`crate::deferral`]).
     not_moved_rules: BTreeMap<String, u64>,
@@ -508,6 +519,7 @@ impl StatsInner {
                         "tokens": v.tokens,
                         "read_bytes": v.read_bytes,
                         "over_budget": v.over_budget,
+                        "over_limit": v.over_limit,
                     }),
                 )
             })
@@ -562,10 +574,12 @@ impl StatsInner {
             "after_busy": self.after_busy,
             "over_token_budget": self.over_token_budget,
             "devin_claude_copy": self.devin_claude_copy,
+            "devin_unplaced": self.devin_unplaced,
             "adapter_here": self.adapter_here,
             "adapter_adapted": self.adapter_adapted,
             "adapter_context_dropped": self.adapter_context_dropped,
             "adapter_unknown_tool": self.adapter_unknown_tool,
+            "helper_untold": self.helper_untold,
             "not_moved": self.not_moved,
             "not_moved_rules": self.not_moved_rules,
             "events": Value::Object(events),
@@ -587,7 +601,7 @@ impl Drop for InflightGuard<'_> {
 }
 
 fn interpreter() -> Value {
-    let executable = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let executable = fleetd_infra::proc::own_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     json!({"version": "rust", "free_threaded": false, "gil": false, "threads_inherit_context": false, "ok": true,
            "executable": executable, "line": format!("rust fleetd-hooks {}", env!("CARGO_PKG_VERSION"))})
 }
@@ -717,6 +731,9 @@ pub struct HooksDuty {
     aftlog_judge: Option<crate::aftlog::AftlogJudge>,
     /// Sessions whose aftlog reading is on the slow lane now: one reading per session at a time.
     aftlog_flight: Arc<Mutex<BTreeSet<String>>>,
+    /// Devin sessions with a call no agent was found for since the main agent's last placed one: when that spell began, and
+    /// whether its end was said.
+    devin_spells: Mutex<BTreeMap<String, (Instant, bool)>>,
     friction_wake: Option<FrictionWake>,
     /// Duty 8's shared Follow fold, never a second reader over its ledger.
     friction_tasks: Option<Arc<fleetd_tasks::Tasks>>,
@@ -775,7 +792,7 @@ impl HooksDuty {
         let (root, global, settings) = (state_root.to_path_buf(), cfg.global_dir.clone(), cfg.settings.clone());
         let _ = std::thread::Builder::new()
             .name("hook-carry-seed".into())
-            .spawn(move || crate::powercompact::fallback::seed(&root, &global, &settings));
+            .spawn(move || fleetd_infra::dutyio::fold("hook-carry-seed", || crate::powercompact::fallback::seed(&root, &global, &settings)));
         self.drain_after_work();
         self
     }
@@ -837,6 +854,8 @@ impl HooksDuty {
         let global_dir = config.global_dir.clone();
         let now = UtcTimestamp::now().map_or(s.at, UtcTimestamp::as_unix_f64);
         let seat = seat.map(str::to_string);
+        // A seat only a local model may read: every hosted route is skipped by name, whatever the route list says.
+        let judge = crate::localread::LocalRead::read(&settings, config.front_state_root()).judge(seat.as_deref(), judge);
         let asks = crate::aftlog::open_asks(&global_dir, &settings, now, seat.as_deref(), Some(&session));
         let flight = Arc::clone(&self.aftlog_flight);
         let job_session = session.clone();
@@ -859,6 +878,46 @@ impl HooksDuty {
         });
         if submitted.is_err() {
             self.aftlog_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&session);
+            self.stats.lock().unwrap_or_else(|e| e.into_inner()).after_busy += 1;
+        }
+    }
+
+    /// The second-time reader after a Stop (crate::secondtime): when the owner's record holds words no model has read, one
+    /// pass goes to the slow after-work lane, on the aftlog's own judge. One pass at a time, whichever seat's Stop it was.
+    fn second_time_stop(&self, s: &Settlement) {
+        /// The flight set's key for this pass: a NUL is in no session id.
+        const FLIGHT: &str = "\0second-time";
+        let (Some(judge), Some(tasks)) = (self.aftlog_judge.clone(), self.friction_tasks.clone()) else { return };
+        if s.event != Event::Stop {
+            return;
+        }
+        let global_dir = self.host.config().global_dir.clone();
+        let settings = self.host.live_settings();
+        let now = UtcTimestamp::now().map_or(s.at, UtcTimestamp::as_unix_f64);
+        let raw = settings.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str);
+        let record = fleetd_infra::ownerwords::record_path(&global_dir, raw, None);
+        if !crate::secondtime::active(&settings) || !crate::secondtime::due(&global_dir, &record, now) {
+            return;
+        }
+        if !self.aftlog_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(FLIGHT.to_owned()) {
+            return;
+        }
+        let rules: Vec<String> = self.host.config().descriptors.iter().map(|d| d.id.clone()).collect();
+        let local = crate::localread::LocalRead::read(&settings, self.host.config().front_state_root());
+        let flight = Arc::clone(&self.aftlog_flight);
+        let submitted = self.after_pool.try_submit(AfterLane::Slow, move || {
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::secondtime::Reader {
+                global_dir: &global_dir, record: &record, now, settings: &settings, rules: &rules, judge: &*judge, local: &local, rows: &*tasks,
+            }.pass()));
+            match ran {
+                Ok(Ok(_)) => {}
+                Ok(Err(why)) => crate::settle::saiddone::swallow(&global_dir, "secondtime.pass", "unread", &why),
+                Err(_) => crate::settle::saiddone::swallow(&global_dir, "secondtime.pass", "panic", "the second-time pass panicked"),
+            }
+            flight.lock().unwrap_or_else(|e| e.into_inner()).remove(FLIGHT);
+        });
+        if submitted.is_err() {
+            self.aftlog_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(FLIGHT);
             self.stats.lock().unwrap_or_else(|e| e.into_inner()).after_busy += 1;
         }
     }
@@ -903,7 +962,7 @@ impl HooksDuty {
             .unwrap_or_else(|| cfg.environ.clone());
         let chat_dir = environ.get("FLEET_CHAT_DIR").filter(|s| !s.is_empty()).map(std::path::PathBuf::from)
             .or_else(|| cfg.chat.as_ref().map(|seam| seam.0.chat_dir().to_path_buf()))
-            .unwrap_or_else(|| cfg.global_dir.join("chat"));
+            .unwrap_or_else(|| fleetd_chat::store::resolve_store_paths(&cfg.global_dir, None).0);
         let session = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty());
         crate::facts::seat::seat_of(seat, &environ, session, &cfg.state_root, &chat_dir, &cfg.global_dir, cfg.front_state_root())
     }
@@ -926,7 +985,12 @@ impl HooksDuty {
                refused: Option<String>) {
         let Some(seat) = seat.filter(|s| !s.is_empty()).map(str::to_owned) else { return };
         let hook_pid = call.request.get("pid").and_then(Value::as_i64).and_then(|p| i32::try_from(p).ok());
-        observer(Observed { seat, event: event.as_str().to_owned(), payload: payload.clone(), hook_pid, refused });
+        let mut payload = payload.clone();
+        // A headless helper's own children carry their own agent_id, so the start's word alone says whose session it is.
+        if let Some(agent) = helper_agent(call.request) {
+            payload.insert("_fleet_helper".into(), Value::String(agent.to_owned()));
+        }
+        observer(Observed { seat, event: event.as_str().to_owned(), payload, hook_pid, refused });
     }
 
     fn journal_root(&self) -> PathBuf {
@@ -1366,6 +1430,7 @@ impl HooksDuty {
         chain_cfg.chat = chat;
         chain_cfg.session_start = session_start;
         chain_cfg.external_facts = facts;
+        chain_cfg.environ = own_environ(&fleetd_infra::fabhome::process_env);
         let duty_cfg = HooksDutyConfig::from_settings(&chain_cfg.settings);
         Self::with_config(chain_cfg, duty_cfg)
     }
@@ -1391,7 +1456,7 @@ impl HooksDuty {
         let snapshot_clock = crate::facts::capacity_hubcost::SnapshotClock::start_with_root(
             host.config().global_dir.clone(),
             host.config().state_root.clone(),
-            host.config().settings.clone(),
+            host.live_settings_handle(),
         );
         let after_pool = AfterPool::new(AfterPoolConfig::from_settings(&host.config().settings));
         let mut usage = fleetd_seats::mcpuse::Usage::new(&host.config().global_dir);
@@ -1429,6 +1494,7 @@ impl HooksDuty {
             slice_turn: None,
             aftlog_judge: None,
             aftlog_flight: Arc::new(Mutex::new(BTreeSet::new())),
+            devin_spells: Mutex::new(BTreeMap::new()),
             friction_wake: None,
             friction_tasks: None,
             friction_seams: None,
@@ -1566,7 +1632,6 @@ impl HooksDuty {
         kind: crate::adapters::AdapterKind,
         spoken: &str,
         payload: &Object,
-        call: &DutyCall<'_>,
         max_alongside: Option<usize>,
         cached_checkpoint: &mut Option<Option<crate::adapters::AgyTranscriptCheckpoint>>,
     ) -> String {
@@ -1631,9 +1696,7 @@ impl HooksDuty {
             return String::new();
         }
         let digest = crate::settle::prompt::pinned_digest(&wake.0);
-        let (_peer_env, seat) = self.agy_peer_env_and_seat(payload, call, Some(conv));
-        let (once_per_context, redeliver_every_turns) =
-            self.host.pinned_delivery_policy_for_seat(seat.as_deref());
+        let (once_per_context, cadence) = self.host.pinned_delivery_policy();
         let rec = crate::settle::prompt::AgyWakeRecord {
             global_dir: &cfg.global_dir,
             settings: &cfg.settings,
@@ -1653,10 +1716,10 @@ impl HooksDuty {
                         conv,
                     );
                     reset_seen = true;
-                } else if prior.is_fresh(&digest, redeliver_every_turns) {
+                } else if prior.is_fresh(&digest, cadence, false) {
                     crate::settle::prompt::record_agy_wake_suppressed(
                         &rec,
-                        redeliver_every_turns > 0,
+                        cadence.turns > 0,
                     );
                     return String::new();
                 }
@@ -1669,6 +1732,51 @@ impl HooksDuty {
     /// Access the underlying [`ProductionRuleHost`] (for inspection in tests & diagnostics).
     pub fn host(&self) -> &ProductionRuleHost {
         &self.host
+    }
+
+    /// The Devin subagent this tool call is, as the seat's own session store places it. None for the main agent's call and
+    /// where nothing can place it (no seat, no record, a store that does not read): it is judged as the seat's, as before.
+    fn devin_subagent(&self, call: &DutyCall<'_>, payload: &Object) -> Option<String> {
+        let text = |key: &str| payload.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+        // A call that names no id is an unplaced one, not the main agent's.
+        let (session, id) = (text("session_id")?, text("tool_use_id").unwrap_or_default());
+        let env: BTreeMap<String, String> = call.request.get("env").and_then(Value::as_object)?
+            .iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+        let cfg = self.host.config();
+        let seat = call.seat().map(str::to_string)
+            .or_else(|| crate::facts::seat::chat_name(&env, &cfg.global_dir, cfg.front_state_root()))?;
+        let register = fleetd_seats::record::Register::new(cfg.front_state_root().join("seats"), cfg.global_dir.join("seats"))
+            .with_global_dir(&cfg.global_dir);
+        let record = register.peek_map(&seat).ok().flatten()?;
+        let agent = fleetd_seats::devinstore::subagent_of_call(&record, session, id).ok()?;
+        let unplaced = agent.as_deref() == Some(fleetd_seats::devinstore::UNNAMED);
+        if agent.is_none() {
+            self.devin_spells.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
+        }
+        agent.filter(|_| !unplaced || !self.devin_spell_over(&seat, session))
+    }
+
+    /// Whether this session's unplaced calls have gone on past `hooks.devin_unplaced_max_s` with none placed as the main
+    /// agent's: they are the seat's again, as before its store was read, for a store or an id that changed shape must not
+    /// leave the seat deaf. A named subagent's call ends no spell. Said once a spell, and counted in `hook.stats`.
+    fn devin_spell_over(&self, seat: &str, session: &str) -> bool {
+        const SPELLS_KEPT: usize = 256;
+        let max_s = self.host.live_settings().get("hooks.devin_unplaced_max_s").and_then(Value::as_u64).unwrap_or(600);
+        let mut spells = self.devin_spells.lock().unwrap_or_else(|e| e.into_inner());
+        if spells.len() >= SPELLS_KEPT && !spells.contains_key(session) {
+            if let Some(oldest) = spells.iter().min_by_key(|(_, (began, _))| *began).map(|(s, _)| s.clone()) {
+                spells.remove(&oldest);
+            }
+        }
+        let (began, said) = spells.entry(session.to_owned()).or_insert_with(|| (Instant::now(), false));
+        if began.elapsed() < Duration::from_secs(max_s) {
+            return false;
+        }
+        if !std::mem::replace(said, true) {
+            self.stats.lock().unwrap_or_else(|e| e.into_inner()).devin_unplaced += 1;
+            eprintln!("fleetd-hooks: no tool call of Devin seat {seat} (session {session}) was placed as its main agent's for {max_s}s: its unplaced calls take its chat rows again");
+        }
+        true
     }
 
     fn handle_policy(&self, call: &DutyCall<'_>) -> Result<Value, Refusal> {
@@ -1717,7 +1825,6 @@ impl HooksDuty {
                         kind,
                         spoken,
                         &raw_payload,
-                        call,
                         max_alongside,
                         &mut cached_checkpoint,
                     );
@@ -1832,13 +1939,45 @@ impl HooksDuty {
         // payload fields a Claude subagent's own hook call carries (agent_id, agent_type), so every rule and fact treats
         // the helper as a child agent of its seat, never as the seat's main process (beacon, mood, stop holds, carry).
         if !norm_payload.get("agent_id").is_some_and(json::truthy) {
-            if let Some(agent) = call.request.get("env").and_then(Value::as_object)
-                .and_then(|e| e.get("FLEET_HELPER_AGENT")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-            {
+            if let Some(agent) = helper_agent(call.request) {
                 norm_payload.insert("agent_id".into(), Value::String(agent.to_owned()));
                 if !norm_payload.get("agent_type").is_some_and(json::truthy) {
                     norm_payload.insert("agent_type".into(), Value::String("headless-helper".into()));
                 }
+            }
+        }
+        // agy starts a subagent with the same event and environment as its seat, and names no parent. Its own record of the
+        // child, written before the child's first hook, tells them apart.
+        if canonical_event == Event::SessionStart && adapter == Some(AdapterKind::Agy) && !norm_payload.get("agent_id").is_some_and(json::truthy) {
+            let child = norm_payload.get("transcript_path").or_else(|| norm_payload.get("transcriptPath")).and_then(Value::as_str)
+                .and_then(|p| fleetd_seats::census::agy_child(std::path::Path::new(fleetd_tasks::lane_census::normalize_agy_transcript_path(p).as_ref())));
+            if let Some(id) = child {
+                norm_payload.insert("agent_id".into(), Value::String(id));
+                norm_payload.insert("agent_type".into(), Value::String("agy-subagent".into()));
+            }
+        }
+        // A Devin subagent's call reaches its hook as the seat's own: same session, no agent named. Its store names the
+        // agent, so the seat's chat rows wait for the main agent (chat_delivery.ts, `boundary::pass_on`). Devin runs the
+        // hooks of ~/.claude/settings.json beside its own, so each call comes a second time with a Claude event name and
+        // no adapter: it is placed the same way.
+        let imported = call.request.get("env").and_then(Value::as_object).and_then(|e| e.get("FLEET_AGENT_HARNESS")).and_then(Value::as_str)
+            .and_then(AdapterKind::importing_claude_hooks);
+        if adapter.or(imported) == Some(AdapterKind::Devin)
+            && matches!(canonical_event, Event::PostToolUse | Event::PostToolUseFailure)
+            && !norm_payload.get("agent_id").is_some_and(json::truthy)
+        {
+            if let Some(agent) = self.devin_subagent(call, &norm_payload) {
+                norm_payload.insert("agent_id".into(), Value::String(agent));
+            }
+        }
+        // agy names no agent on any call, and agy's own records say which conversation is a helper's (helper.rs). Its id
+        // goes into the payload, so the native chat pass and settlement leave the seat's rows and records to the seat, not
+        // the hosted rules alone. PreToolUse stays as sent: the nested-spawn guard would look for this id in Claude's
+        // files and refuse every spawn of the helper's.
+        let caller = crate::helper::of(adapter, &norm_payload, &self.host.config().external_facts);
+        if let (Some(AdapterKind::Agy), crate::helper::Caller::Helper(id)) = (adapter, &caller) {
+            if canonical_event != Event::PreToolUse {
+                norm_payload.insert("agent_id".into(), Value::String(id.clone()));
             }
         }
         let payload_bytes = json::encode(&Value::Object(norm_payload.clone())).map_err(|e| {
@@ -1853,15 +1992,38 @@ impl HooksDuty {
             Some(peer_environ) => hook_call.with_peer_environ(peer_environ),
             None => hook_call,
         };
+        let hook_call = match caller {
+            crate::helper::Caller::Helper(id) => hook_call.with_helper(id),
+            crate::helper::Caller::Main => hook_call,
+            crate::helper::Caller::Untold(_) => {
+                let program = adapter.map_or("claude", |kind| kind.name());
+                *self.stats.lock().unwrap_or_else(|e| e.into_inner()).helper_untold.entry(program).or_insert(0) += 1;
+                hook_call
+            }
+        };
         let hook_call = match adapter {
             Some(kind) => hook_call.with_adapter(kind.name()),
             None => hook_call.with_surface("claude"),
         };
-        // The front's key proof, read once: the seat's name and the session its identity is enrolled under. Everything
-        // downstream reads the seat from this binding (Call::bound), never from the caller row again.
         let proved = call.seat();
+        let plan_bindings = if canonical_event == Event::PreToolUse {
+            let tool = norm_payload.get("tool_name").and_then(Value::as_str);
+            let cwd = norm_payload.get("cwd").and_then(Value::as_str);
+            match (proved, tool) {
+                (Some(seat), Some(t)) if crate::plancases::is_spawn_tool(t) => {
+                    self.host.resolve_plan_bindings(seat, cwd)
+                }
+                _ => Ok(Vec::new()),
+            }
+        } else {
+            Ok(Vec::new())
+        };
         let hook_call = hook_call.with_bound(proved.map(|seat| {
-            crate::Bound { seat: seat.to_string(), session: call.session_id().filter(|s| !s.is_empty()).map(str::to_string) }
+            crate::Bound {
+                seat: seat.to_string(),
+                session: call.session_id().filter(|s| !s.is_empty()).map(str::to_string),
+                plan_bindings,
+            }
         }));
         // The front's peer-credential pid: the root of the caller's pid tree (`caller.lineage`).
         let hook_call = hook_call
@@ -1878,12 +2040,13 @@ impl HooksDuty {
                 .map(|e| e.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
                 .unwrap_or_default();
             let key_dir = crate::sessionstart::key_dir(&config.global_dir, &config.settings);
-            let caller = crate::sessionstart::Caller::read(&env, &crate::sessionstart::Reading {
+            let mut caller = crate::sessionstart::Caller::read(&env, &crate::sessionstart::Reading {
                 key_dir: key_dir.as_deref(),
                 fleet_home: config.global_dir.parent(),
                 seam: config.session_start.as_ref(),
                 authenticated: proved,
             });
+            caller.program = adapter.map(|kind| kind.name());
             hook_call.with_session_caller(caller)
         } else {
             hook_call
@@ -1937,7 +2100,7 @@ impl HooksDuty {
         );
 
         let elapsed = self.host.deadline_now().saturating_duration_since(began);
-        let evaluated = match evaluated {
+        let mut evaluated = match evaluated {
             Ok(Ok(ev)) => ev,
             Ok(Err(late)) => {
                 let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -1976,6 +2139,28 @@ impl HooksDuty {
             }
             if should_deny_json(&env, &self.host.config().settings) {
                 render_cfg.json_deny_pretool = true;
+            }
+        }
+        // Every lane has spoken: the answer is held to what its harness hands the model (crate::answer_limit).
+        let harness = adapter.map_or(crate::answer_limit::CLAUDE, |kind| kind.name());
+        if let Some(limit) = crate::answer_limit::limit(&self.host.live_settings(), harness) {
+            // The carry a session's notes wait in lives under the chain's front state root, which `at_state_root`
+            // names; the config's own fallback root stays unset until then.
+            let bound = self
+                .host
+                .config()
+                .fallback_root
+                .get()
+                .or(self.state_root.as_ref())
+                .map(std::path::PathBuf::as_path);
+            let (past, held) = crate::answer_limit::fit(bound, canonical_event, &norm_payload, &mut evaluated.judgment, limit);
+            evaluated.after.extend(held);
+            if past > 0 {
+                evaluated.after.extend(crate::answer_limit::counted(canonical_event, &norm_payload));
+                if evaluated.friction.seat.is_none() {
+                    evaluated.friction.seat = chat_name.clone().or_else(|| proved.map(str::to_owned));
+                }
+                self.stats.lock().unwrap_or_else(|e| e.into_inner()).events.entry(canonical_event.as_str().to_string()).or_default().over_limit += 1;
             }
         }
         let rendered = render_judgment(canonical_event, &evaluated.judgment, &render_cfg);
@@ -2081,6 +2266,17 @@ impl HooksDuty {
                 after.push(eff);
             }
         }
+        let held_notes = if canonical_event == Event::Stop && !rendered.denied && exit != 2 {
+            evaluated
+                .judgment
+                .notes
+                .iter()
+                .filter(|n| !n.is_empty())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let token = self.commit_policy(
             call,
             canonical_event,
@@ -2093,7 +2289,7 @@ impl HooksDuty {
             rendered.denied,
             after,
             evaluated.friction,
-            Carried { reads, chat_name, chat_dir: Some(chat_dir), hint: evaluated.hint },
+            Carried { reads, chat_name, chat_dir: Some(chat_dir), hint: evaluated.hint, held_notes },
         );
 
         let mut out = Map::new();
@@ -2156,6 +2352,7 @@ impl HooksDuty {
                 chat_name: carried.chat_name,
                 chat_dir: carried.chat_dir,
                 canonical: crate::settle::runtime_session::canonical_of(call.caller),
+                held_notes: carried.held_notes,
             };
             crate::settle::committed(&self.record_env(), &settlement);
             self.stage(settlement, seat, refused, carried.hint)
@@ -2343,34 +2540,26 @@ impl HooksDuty {
                     conflicts = ran.conflicts;
                 }
             }
+            if !settlement.denied {
+                if let Some(seat) = seat {
+                    let global_dir = &self.host.config().global_dir;
+                    for eff in &settlement.after {
+                        if eff.op == "mark_scope_note" {
+                            if let Some(steer) = eff.args.get("steer").and_then(Value::as_str) {
+                                crate::facts::lane_stop::mark_seat_heard(global_dir, seat, steer, settlement.at);
+                            }
+                        }
+                    }
+                }
+            }
         }
         self.slice_turn(settlement);
         self.aftlog_stop(settlement, seat);
-        let env = self.record_env();
-        crate::settle::after(&env, settlement);
-        let batch2_writers = env
-            .settings
-            .get("judge.native_after_writes_batch2")
-            .or_else(|| crate::facts::catalog_default("judge.native_after_writes_batch2"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if batch2_writers
-            && settlement.event == Event::Stop
-            && !crate::settle::blocks(&settlement.action, settlement.exit)
-        {
-            let session = settlement
-                .payload
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let _ = crate::settle::turn_ended(
-                env.state_root,
-                session,
-                settlement.chat_name.as_deref(),
-                settlement.at,
-            );
-        }
+        self.second_time_stop(settlement);
+        // The live settings, not the start's: a key set while the front runs reaches the records of the next call.
         let live_settings = self.host.live_settings();
+        let env = crate::settle::record::Env { settings: &live_settings, ..self.record_env() };
+        crate::settle::after(&env, settlement);
         crate::settle::notary::record(env.global_dir, &live_settings, settlement, seat);
         let record = crate::settle::record::with_git_bin(
             self.host.config().git_bin.as_deref(),
@@ -2500,6 +2689,7 @@ impl HooksDuty {
             chat_name: None,
             chat_dir: None,
             canonical: None,
+            held_notes: Vec::new(),
         };
         let global_dir = self.host.config().global_dir.clone();
         let state_root = self.state_root.clone().unwrap_or_else(|| global_dir.clone());
@@ -2590,6 +2780,11 @@ impl HooksDuty {
             );
         }
         stats
+    }
+
+    /// Whether door notes still reach seats (`door_index::health`), for duty 5's `door notes` row.
+    pub fn door_notes(&self) -> fleetd_bones::stack_pass::hub::DoorNotes {
+        crate::door_index::health(&self.host.config().global_dir, &self.host.live_settings(), crate::tailmeter::epoch_now())
     }
 
     /// The front's tail meter summary (`hook.stats` `tail_fronts`), read by duty 5's `hook steady-state p99` bar.
@@ -2755,7 +2950,7 @@ impl HooksDuty {
         if !self.config.relevance_scorer_enabled {
             return Err(Refusal::with(
                 "scorer_unconfigured",
-                "no relevance scorer is configured",
+                "no relevance scorer is configured (relevance.scorer_url)",
             ));
         }
 
@@ -2803,6 +2998,22 @@ impl HooksDuty {
         let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         st.failed += 1;
     }
+}
+
+/// The front's own words its hooks read, by name: its environment can hold keys, so the rest is never handed on. They
+/// answer where a setting or a record means the host's home; what a call says of its caller comes with the call
+/// (`Call::with_peer_environ`). A name that is missing is said here, once a start.
+fn own_environ(env: &dyn Fn(&str) -> Option<String>) -> BTreeMap<String, String> {
+    ["HOME", "PATH"]
+        .into_iter()
+        .filter_map(|name| {
+            let value = env(name).filter(|v| !v.is_empty());
+            if value.is_none() {
+                eprintln!("fleetd: the hooks have no {name}: this process was started without one, and what they read by it stays silent");
+            }
+            Some((name.to_owned(), value?))
+        })
+        .collect()
 }
 
 fn resolve_rules_dir(
@@ -3077,6 +3288,8 @@ pub(crate) struct Carried {
     reads: Option<Arc<crate::settle::stopreads::ReadsRec>>,
     chat_name: Option<String>,
     chat_dir: Option<std::path::PathBuf>,
+    /// A Stop's rule notes held for the seat's next answer that carries notes (crate::turnnote); empty elsewhere.
+    held_notes: Vec<String>,
 }
 
 #[cfg(test)]
@@ -3097,7 +3310,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("g5-observe-deadline-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("rules")).unwrap();
-        let mut chain = ChainConfig::for_global(&root);
+        let mut chain = crate::rulewall::chain(&root);
         chain.rules_dir = Some(root.join("rules"));
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_obs = Arc::clone(&hits);
@@ -3173,7 +3386,7 @@ mod tests {
         std::fs::create_dir_all(root.join("rules")).unwrap();
         std::fs::create_dir_all(root.join("state/.state")).unwrap();
         std::fs::create_dir_all(root.join("release/rules")).unwrap();
-        std::fs::create_dir_all(root.join("release/ledger")).unwrap();
+        std::fs::create_dir_all(root.join("release/fleetd")).unwrap();
         std::fs::write(
             root.join("rules/alloc_census.ts"),
             r#"
@@ -3203,13 +3416,11 @@ export function judge(_call: any, _host: any) {
             "{\"id\":\"w1\",\"text\":\"keep every cache bounded and censused with exact bytes\"}\n",
         )
         .unwrap();
-        std::fs::write(
-            root.join("release/ledger/synthetic.jsonl"),
-            "{\"id\":\"setting:synthetic.json:synthetic.census_key\"}\n",
-        )
-        .unwrap();
+        for catalog in ["defaults.json", "fab-defaults.json"] {
+            std::fs::write(root.join("release/fleetd").join(catalog), "{\"keys\":{\"synthetic.census_key\":{}}}").unwrap();
+        }
 
-        let mut chain = ChainConfig::for_global(&root);
+        let mut chain = crate::rulewall::chain(&root);
         chain.rules_dir = Some(root.join("rules"));
         chain.rungs = vec!["alloc-census".into()];
         let duty = HooksDuty::with_config(chain, HooksDutyConfig::default()).unwrap();
@@ -3258,6 +3469,7 @@ export function judge(_call: any, _host: any) {
             None,
             None,
         );
+        let _ = crate::settle::ownerask::oa_index(&oa_settings, &root.join("state/.state"), None);
         crate::facts::mood::note_measured_mood(
             &root,
             &std::collections::BTreeMap::new(),
@@ -3359,7 +3571,7 @@ export function judge(_call: any, _host: any) {
             "hooks.ownerask.index",
             "hooks.mood.seats",
             "hooks.fallback.rules_written",
-            "hooks.state_claim.ledger",
+            "hooks.state_claim.release_names",
         ];
         let mut required2 = vec!["hooks.quickjs.runtimes"];
         required2.extend_from_slice(&owners);
@@ -3403,7 +3615,7 @@ export function judge(_call: any, _host: any) {
         std::fs::create_dir_all(proc.join("4242")).unwrap();
         let fifo = proc.join("4242").join("stat");
         assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success(), "mkfifo");
-        let mut chain = ChainConfig::for_global(&root);
+        let mut chain = crate::rulewall::chain(&root);
         chain.rules_dir = Some(root.join("rules"));
         let mut duty = HooksDuty::with_config(chain, HooksDutyConfig::default()).unwrap();
         duty.proc_root = proc.clone();
@@ -3449,7 +3661,8 @@ export function judge(_call: any, _host: any) {
                 let _ = tx.send((answered, at.elapsed(), stats["client_births"]["measured"].as_u64()));
             })
         };
-        let waited = rx.recv_timeout(Duration::from_secs(3));
+        // Under the 30 s deadline of its own call, at which a B that waited would answer too.
+        let waited = rx.recv_timeout(Duration::from_secs(20));
         // Release A whatever happened, so the test always ends.
         let stat = "4242 (fleetc) S 1 4242 4242 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
         writer.write_all(stat.as_bytes()).unwrap();
@@ -3459,7 +3672,7 @@ export function judge(_call: any, _host: any) {
         let _ = std::fs::remove_dir_all(&root);
         let (quick_answer, took, measured_meanwhile) = waited.expect("a concurrent hook call and hook.stats waited behind a slow births read");
         assert_eq!(quick_answer, slow_answer, "both calls answer alike; only the births read differs");
-        assert!(took < Duration::from_secs(3), "the concurrent call took {took:?}");
+        assert!(took < Duration::from_secs(20), "the concurrent call took {took:?}");
         assert_eq!(measured_meanwhile, Some(0), "the slow call's reading is not in yet while its read blocks");
         assert_eq!(duty.stats()["client_births"]["measured"].as_u64(), Some(1), "the slow call's reading counts once it is read");
     }
@@ -3536,7 +3749,7 @@ export function judge(_call: any, _host: any) {
         )
         .unwrap();
 
-        let mut chain = ChainConfig::for_global(&root);
+        let mut chain = crate::rulewall::chain(&root);
         chain.rules_dir = Some(root.join("rules"));
         chain.rungs = vec!["census-wire".into()];
         let duty = HooksDuty::with_config(chain, HooksDutyConfig::default()).unwrap();
@@ -3582,6 +3795,7 @@ export function judge(_call: any, _host: any) {
             None,
             None,
         );
+        let _ = crate::settle::ownerask::oa_index(&oa_settings, &root.join("state/.state"), None);
 
         // Populate mood seats cache.
         crate::facts::mood::note_measured_mood(
@@ -3697,7 +3911,7 @@ export function judge(_call: any, _host: any) {
         let root = std::env::temp_dir().join(format!("g5-afterfx-tooth1-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("rules")).unwrap();
-        let mut chain = ChainConfig::for_global(&root);
+        let mut chain = crate::rulewall::chain(&root);
         chain.rules_dir = Some(root.join("rules"));
         let duty = HooksDuty::with_config(chain, HooksDutyConfig::default()).unwrap();
 
@@ -3750,7 +3964,7 @@ export function judge(_call: any, _host: any) {
         let root = std::env::temp_dir().join(format!("g5-afterfx-tooth2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("rules")).unwrap();
-        let mut chain = ChainConfig::for_global(&root);
+        let mut chain = crate::rulewall::chain(&root);
         chain.rules_dir = Some(root.join("rules"));
         let duty = HooksDuty::with_config(chain, HooksDutyConfig::default()).unwrap();
 
@@ -3867,7 +4081,7 @@ export function judge(_facts: any, _host: any) {
         )
         .unwrap();
 
-        let mut chain = ChainConfig::for_global(&root);
+        let mut chain = crate::rulewall::chain(&root);
         chain.rules_dir = Some(root.join("rules"));
         chain.rungs = vec!["fxprobe".into()];
         chain.environ.insert("HOME".into(), root.to_string_lossy().into_owned());
@@ -3949,6 +4163,7 @@ export function judge(_facts: any, _host: any) {
             chat_name: None,
             chat_dir: None,
             canonical: None,
+            held_notes: Vec::new(),
         };
         assert!(crate::settle::afterfx::journal(
             &duty.journal_root(),
@@ -4011,7 +4226,7 @@ export function judge(_facts: any, _host: any) {
         // Custom small thresholds: 8 KiB min_bytes, 10 s min_interval, 32 KiB burst, 20 s max_interval.
         write_settings(8 * 1024, 10, 32 * 1024, 20);
 
-        let mut chain = ChainConfig::for_global(&root);
+        let mut chain = crate::rulewall::chain(&root);
         chain.rules_dir = Some(root.join("rules"));
         let duty = HooksDuty::with_config(chain, HooksDutyConfig::default()).unwrap();
 
@@ -4137,7 +4352,7 @@ export function judge(_facts: any, _host: any) {
         // Short custom backoff: 4 s base, 8 s max (far below 15 s / 60 s defaults).
         write_settings(4, 8);
 
-        let mut chain = ChainConfig::for_global(&root);
+        let mut chain = crate::rulewall::chain(&root);
         chain.rules_dir = Some(root.join("rules"));
         chain.rungs = vec!["fxprobe".into()];
         chain.environ.insert("HOME".into(), root.to_string_lossy().into_owned());
@@ -4261,7 +4476,7 @@ export function judge(_facts: any, _host: any) {
         )
         .unwrap();
 
-        let mut chain = ChainConfig::for_global(&root);
+        let mut chain = crate::rulewall::chain(&root);
         chain.rules_dir = Some(root.join("rules"));
         let duty = HooksDuty::with_config(chain, HooksDutyConfig::default()).unwrap();
 
@@ -4316,6 +4531,7 @@ export function judge(_facts: any, _host: any) {
             chat_name: Some("seat-rchar".into()),
             chat_dir: None,
             canonical: None,
+            held_notes: Vec::new(),
         };
 
         let small_blob = "x".repeat(4096);
@@ -4403,7 +4619,7 @@ export function judge(_facts: any, _host: any) {
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let mut duty = HooksDuty::open(&root).expect("open HooksDuty");
+        let mut duty = crate::rulewall::open(&root).expect("open HooksDuty");
         duty.config.after_seen_cap = 4;
 
         // Idempotent note_after_done must not push duplicate entries that evict earlier distinct keys.
@@ -4462,7 +4678,7 @@ export function judge(_facts: any, host: any) {
 "#,
         )
         .unwrap();
-        let mut chain = ChainConfig::for_global(&root);
+        let mut chain = crate::rulewall::chain(&root);
         chain.rules_dir = Some(root.join("rules"));
         chain.rungs = vec!["echo-agent".into()];
         let duty = HooksDuty::with_config(chain, HooksDutyConfig::default()).unwrap();

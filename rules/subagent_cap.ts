@@ -169,12 +169,27 @@ function capZeroRefusal(seat: string, reason: string): Verdict {
   };
 }
 
+/** What the rule calls a message that wakes a finished helper. It is told, never refused: the helper's warm context is
+ * already paid for, so a wake past the width gets one line and the call goes on. */
+const WAKE = "resume a finished subagent";
+
+function wakeNote(cap: number, live: number, parts: Map): Verdict {
+  const working = num(Object.prototype.hasOwnProperty.call(parts, "working") ? parts["working"] : live, "working");
+  const next = d((working >= cap ? working : live) + 1, "live") + (truthy(parts["partial"]) ? " or more" : "");
+  return {
+    kind: "note",
+    text: "[fleet argv-guard] NOTE: this wakes helper " + next + " of " + d(cap, "cap") +
+      ": let one finish first, or hand it to one that runs.",
+  };
+}
+
 function judgeCount(host: Host, seat: string, act: string, cap: number, source: string, q: Map | null,
   held: string | null = null): Verdict {
   const census: LiveCensus = host.fact("subagents.live", { enough: cap });
   const parts = census.parts;
   if (census.live === null) return unreadCount(host, seat, cap, act, census.why, "the live count");
   const live = census.live;
+  if (act === WAKE) return over(host, cap, live, parts) ? wakeNote(cap, live, parts) : ABSTAIN;
   if (!over(host, cap, live, parts)) {
     if (live >= cap) {
       return {
@@ -235,7 +250,7 @@ function unmeasured(host: Host, seat: string, act: string, q: Map, evidence: Map
       "the cap");
   }
   const held = heldBy(evidence, binds);
-  if (limit === 0) {
+  if (limit === 0 && act !== WAKE) {
     return capZeroRefusal(seat,
       "subagent cap (" + act + "): seat " + seat + " is main-agent-only, cap 0 [" + unmeasuredSource(said, q) +
       "]. Drain existing children through land; kill none. " + raiseText(host, seat, 0, 0, {}, null, held));
@@ -249,7 +264,7 @@ export function judge(facts: Facts, host: Host): Verdict {
   if ("not_moved" in of) return { kind: "cannot_decide", why: "not_moved:" + of.not_moved };
   const seat = of.seat;
   if (!seat) return ABSTAIN;
-  const act = facts.tool === "SendMessage" ? "resume a finished subagent" : facts.tool === "Workflow" ? "start a workflow" : "spawn";
+  const act = facts.tool === "SendMessage" ? WAKE : facts.tool === "Workflow" ? "start a workflow" : "spawn";
   const got = host.fact("subagent_cap.qualification", seat);
   if ("raised" in got) {
     if (got.raised === "FamilyUnknown") {
@@ -273,7 +288,7 @@ export function judge(facts: Facts, host: Host): Verdict {
   if (truthy(evidence["ceiling_word"])) source += "; " + s(evidence["ceiling_word"]) + " caps it";
   const held = heldBy(evidence, binds);
   const cap = got.cap;
-  if (cap === 0) {
+  if (cap === 0 && act !== WAKE) {
     return capZeroRefusal(seat,
       "subagent cap (" + act + "): seat " + seat + " is main-agent-only, cap 0 [" + source + "]. Drain existing " +
       "children through land; kill none. " + raiseText(host, seat, 0, 0, {}, q, held));

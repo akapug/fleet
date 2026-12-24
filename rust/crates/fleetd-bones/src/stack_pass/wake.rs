@@ -1,7 +1,8 @@
 //! THE WAKE. A layer below the work that reads broken has an onset (its first broken look, kept in `.state/stack-onsets.json`
 //! so a restart keeps one id and wakes no one twice). Each new set of broken layers opens `stack/<layer>/<onset>` on the
-//! lead seat (`stack.lead_seat`, else `seats.integrator_seat`, else `tasks.trunk_keeper.escalation_seat`),
-//! except land, which prefers its path owner then the meter seat before the lead. Each wake is due
+//! seat that holds `layer:<layer>` (holder.rs) while it can answer, land's path owner then meter seat standing in where none
+//! is named, else on the lead (`stack.lead_seat`, else `seats.integrator_seat`, else
+//! `tasks.trunk_keeper.escalation_seat`), told why. The seat is chosen again as each page goes. Each wake is due
 //! `stack.wake_min` after the onset and discharged when the layer no longer reads broken. Its remedy pages the seat ONCE:
 //! the layer, how long it has been broken and its broken items, then the frame card (`framecard::for_items`): each broken
 //! item's number by its own parts, then FRAME. A hub obligation takes the front's thread read as it opens
@@ -14,9 +15,11 @@
 
 use super::births::{self, BirthsSettings, SeatBar, SeatRun, Storm};
 use super::framecard::{for_items, sample, Facts, FrameCardSettings, FrontRead, Sample};
+use super::layers::P50_LEG;
 use super::look::{safe_duration_secs, Held as Hub, LookSettings, LOOK};
 use super::{broken_reading, layer_index, legs_phrase, view, LayerRow, LayerState, LAYERS};
 use crate::bnw::Tell;
+use crate::holder::{choose, Asked, Away, Holders};
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::{clock_hm, secs, Answer, Breach, Obligation};
 use crate::settings::file_values;
@@ -33,6 +36,13 @@ pub const SUB: &str = "timer:kernel:sub:stack-wake";
 const REMEDY: &str = "stack-wake";
 pub const ONSET_FILE: &str = "stack-onsets.json";
 const ONSET_MAX_BYTES: u64 = 4 << 20;
+/// Seconds in the units the `stack.breach.*` and `stack.wake_min` settings are written in.
+const MINUTE_S: f64 = 60.0;
+const HOUR_S: f64 = 3600.0;
+/// How many times what its last notice said a measured leg reads before the breach is worse: half as much again, a step a
+/// share or a median does not take between two looks by its own noise.
+const WORSE_X: f64 = 1.5;
+
 fn safe_epoch_time(epoch_s: f64) -> SystemTime {
     crate::clock::safe_system_time(epoch_s)
 }
@@ -43,8 +53,150 @@ pub struct WakeSettings {
     pub wake_min: f64,
     /// The wake's seat, in order: `stack.lead_seat`, `seats.integrator_seat`, `tasks.trunk_keeper.escalation_seat`.
     pub seats: [String; 3],
+    pub holders: Holders,
+    /// `land.late.path_seat`, else `land.meter.seat`: who holds land where `holders` names nobody.
     pub land_owner: Option<String>,
+    /// `stack.land.p50_page_min` (60, 0..10080): minutes the typical wait to main stands over its bar before it is told.
+    pub p50_page_min: f64,
+    pub breach: BreachSettings,
     pub card: FrameCardSettings,
+}
+
+/// `stack.breach.*` over a land breach's notices, each at its shipped default.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BreachSettings {
+    /// `stack.breach.repeat_min` (360, 1..10080): minutes to the next notice of a breach that gets no worse.
+    pub repeat_min: f64,
+    /// `stack.breach.escalate_after_repeats` (3, 2..12): the notice that first goes above the owner.
+    pub escalate_after: usize,
+    /// `stack.breach.escalation_chain`: seats after the lead, in order.
+    pub chain: Vec<String>,
+    /// `stack.breach.act_grace_min` (30, 0..10080): minutes a routed cure holds the next notice at least.
+    pub act_grace_min: f64,
+    /// `stack.breach.task_grace_max_h` (24, 0..720): the longest a cited task holds it, up to the task's own due.
+    pub task_grace_max_h: f64,
+}
+
+impl BreachSettings {
+    fn from_values(values: &Map<String, Value>) -> Self {
+        let num = |key: &str, default: f64, lo: f64, hi: f64| {
+            values.get(key).and_then(Value::as_f64).filter(|v| (lo..=hi).contains(v)).unwrap_or(default)
+        };
+        let chain = values.get("stack.breach.escalation_chain").and_then(Value::as_array);
+        Self {
+            repeat_min: num("stack.breach.repeat_min", 360.0, 1.0, 10080.0),
+            escalate_after: num("stack.breach.escalate_after_repeats", 3.0, 2.0, 12.0) as usize,
+            chain: chain.into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
+            act_grace_min: num("stack.breach.act_grace_min", 30.0, 0.0, 10080.0),
+            task_grace_max_h: num("stack.breach.task_grace_max_h", 24.0, 0.0, 720.0),
+        }
+    }
+}
+
+fn norm_seat(s: &str) -> String {
+    s.trim().trim_start_matches('@').to_ascii_lowercase()
+}
+
+/// A task that answers a breach: when it was routed and when it is due, in seconds since the epoch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Route {
+    pub at: f64,
+    pub due: f64,
+}
+
+/// The open task citing an episode id among its refs, if any (duty 8's record; an unread record holds nothing).
+#[derive(Clone)]
+pub struct LandRoutes(Arc<RouteOf>);
+
+type RouteOf = dyn Fn(&str) -> Result<Option<Route>, String> + Send + Sync;
+
+impl LandRoutes {
+    pub fn new(f: impl Fn(&str) -> Result<Option<Route>, String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn read(&self, episode: &str) -> Result<Option<Route>, String> {
+        (self.0)(episode)
+    }
+}
+
+impl std::fmt::Debug for LandRoutes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LandRoutes(..)")
+    }
+}
+
+/// The land breach at `at`: its notices as sent (how many, when the last went, who above the owner was told), the legs its
+/// latest broken look read broken, and each leg a notice named with its measure then (0: none).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct LandPages {
+    at: i64,
+    sent: u64,
+    last: f64,
+    told: Vec<String>,
+    legs: Vec<String>,
+    #[serde(default)]
+    named: BTreeMap<String, f64>,
+    /// When `P50_LEG` first read broken; a look that does not read it keeps this, one that reads it ok ends it.
+    #[serde(default)]
+    p50_since: Option<f64>,
+    /// `P50_LEG` is broken for less than `stack.land.p50_page_min`: judged at each look, so never kept in the file.
+    #[serde(skip)]
+    p50_young: bool,
+    /// The latest look's `layers::land_measures`: read again at each look, so never kept in the file.
+    #[serde(skip)]
+    measured: BTreeMap<String, f64>,
+}
+
+impl LandPages {
+    /// When the next notice is due: `stack.wake_min` after the onset, then `stack.breach.repeat_min` after each one, or at
+    /// once when the breach is worse than the last one said.
+    fn due(&self, s: &WakeSettings) -> f64 {
+        if self.sent == 0 { self.at as f64 + s.wake_min * MINUTE_S }
+        else if self.worse() { self.last }
+        else { self.last + s.breach.repeat_min * MINUTE_S }
+    }
+
+    /// The broken legs a notice may name now: all but a typical wait not over its bar long enough yet.
+    fn owed(&self) -> impl Iterator<Item = &String> {
+        self.legs.iter().filter(|leg| !(self.p50_young && *leg == P50_LEG))
+    }
+
+    /// Whether a leg broke that no notice of this breach named, or a named leg's measure grew by [`WORSE_X`]. A wait that
+    /// only grew older with the clock is no worse.
+    fn worse(&self) -> bool {
+        self.sent > 0 && !self.named.is_empty() && self.owed().any(|leg| match self.named.get(leg) {
+            None => true,
+            Some(was) => *was > 0.0 && self.measured.get(leg).is_some_and(|now| *now >= was * WORSE_X),
+        })
+    }
+
+    /// Notice `n` went at `now` and named every leg that reads broken.
+    fn went(&mut self, n: u64, now: f64) {
+        (self.sent, self.last) = (n, now);
+        let named: Vec<_> = self.owed().map(|leg| (leg.clone(), self.measured.get(leg).copied().unwrap_or(0.0))).collect();
+        self.named.extend(named);
+    }
+
+    /// Seconds until the next notice may go, with why; None: now. A routed cure holds it, asked again within
+    /// `stack.breach.act_grace_min`, so a task closed with land still broken stops holding. It never holds the first
+    /// notice, which would leave no number to be worse than, nor a worse one: the task answered the breach as it was.
+    fn wait(&self, s: &WakeSettings, route: Option<Route>, now: f64) -> Option<(f64, String)> {
+        let due = self.due(s);
+        if now < due {
+            return Some((due - now, "inside stack.breach.repeat_min of the last notice".into()));
+        }
+        let route = route.filter(|_| self.sent > 0 && !self.worse())?;
+        let from = route.at.max(self.at as f64);
+        let until = (from + s.breach.act_grace_min * MINUTE_S).max(route.due.min(from + s.breach.task_grace_max_h * HOUR_S));
+        (now < until).then(|| ((until - now).min(s.breach.act_grace_min.max(1.0).min(s.breach.repeat_min) * MINUTE_S), "a task routed for this breach holds it".into()))
+    }
+
+    /// Whether `row` ends the breach: every leg that broke it reads ok. A leg that no longer reads ends nothing.
+    fn over(&self, row: &LayerRow) -> bool {
+        let ok = |leg: &String| row.items.iter().any(|i| i.item == *leg && i.state == LayerState::Ok);
+        row.state == LayerState::Ok || (row.state != LayerState::Broken && !self.legs.is_empty() && self.legs.iter().all(ok))
+    }
 }
 
 impl WakeSettings {
@@ -59,7 +211,10 @@ impl WakeSettings {
         Self {
             wake_min: wake_min.unwrap_or(10.0),
             seats: [text("stack.lead_seat"), text("seats.integrator_seat"), text("tasks.trunk_keeper.escalation_seat")],
-            land_owner: super::watch::land_owner(&text("land.late.path_seat"), &text("land.meter.seat")),
+            holders: Holders::read(values, now),
+            land_owner: [text("land.late.path_seat"), text("land.meter.seat")].iter().map(|s| norm_seat(s)).find(|s| !s.is_empty()),
+            p50_page_min: values.get("stack.land.p50_page_min").and_then(Value::as_f64).filter(|v| (0.0..=10080.0).contains(v)).unwrap_or(60.0),
+            breach: BreachSettings::from_values(values),
             card: FrameCardSettings::from_values(values),
         }
     }
@@ -69,9 +224,38 @@ impl WakeSettings {
         Self::from_values(&file_values(state_root))
     }
 
-    /// Who the stack wakes; None: no seat is named, and no wake goes.
+    /// Who a page about `layer` asks (holder.rs); None: no seat is named, and no wake goes.
+    pub fn ask(&self, layer: &str, away: &Away) -> Option<Asked> {
+        let duty = format!("layer:{layer}");
+        let named = self.holders.named(&duty).or(self.land_owner.as_deref().filter(|_| layer == "land"));
+        choose(&duty, named, away, || self.seat().map(str::to_owned))
+    }
+
+    /// Who an obligation of this remedy asks as its page goes; None: the seat it was opened on (a seat's own births, a
+    /// clear to the seat that was told, no seat named).
+    fn asks_now(&self, args: &Value, away: &Away) -> Option<Asked> {
+        if args.get("settings_rise").is_some() { return self.ask("work", away) }
+        if args.get("births_rise").is_some() { return self.ask("hub", away) }
+        let asked = self.ask(args["layer"].as_str()?, away)?;
+        if args["layer"] != "land" { return Some(asked) }
+        let round = self.land_notices(away);
+        let seat = round.get((args["notice"].as_u64()?.checked_sub(1)? as usize).checked_rem(round.len())?)?;
+        Some(if *seat == asked.seat { asked } else { Asked { seat: seat.clone(), why: None } })
+    }
+
+    /// The lead: who the stack wakes for a layer nobody holds. None: no seat is named.
     pub fn seat(&self) -> Option<&str> {
         self.seats.iter().map(String::as_str).find(|s| !s.is_empty())
+    }
+
+    /// Who one round of a land breach's notices goes to, first to last: the land owner until the escalation, then the
+    /// lead and the chain, each once. Empty: no seat is named.
+    fn land_notices(&self, away: &Away) -> Vec<String> {
+        let Some(Asked { seat: owner, .. }) = self.ask("land", away) else { return Vec::new() };
+        let mut out = vec![owner.clone(); self.breach.escalate_after - 1];
+        let mut told = std::collections::BTreeSet::from([norm_seat(&owner), String::new()]);
+        out.extend(self.seat().into_iter().chain(self.breach.chain.iter().map(String::as_str)).filter(|s| told.insert(norm_seat(s))).map(norm_seat));
+        out
     }
 }
 
@@ -112,6 +296,9 @@ const COUNTERS: [&str; 2] = ["owed", "overdue"];
 struct Episodes {
     onsets: BTreeMap<String, i64>,
     debt: [Debt; 2],
+    land: Option<LandPages>,
+    /// The clears a recovered land breach still owes: `stack/land/<onset>/clear/<seat>` to its seat.
+    land_clears: BTreeMap<String, String>,
     onset_path: PathBuf,
     /// The subscription's last key: the broken layers with their onsets, `hub@1794400690 land@...`.
     key: Option<String>,
@@ -133,6 +320,8 @@ impl Episodes {
             .get("storm")
             .and_then(|s| serde_json::from_value::<Storm>(s.clone()).ok())
             .filter(|s| s.seen.is_finite());
+        self.land = doc.get("land_pages").and_then(|p| serde_json::from_value(p.clone()).ok());
+        self.land_clears = doc.get("land_clears").and_then(|c| serde_json::from_value(c.clone()).ok()).unwrap_or_default();
         let Some(rows) = doc.get("onsets").and_then(Value::as_object).filter(|_| doc.get("v") == Some(&json!(1))) else {
             return Some("onset file has no v1 onsets mapping; current breaks start in memory".into());
         };
@@ -172,6 +361,23 @@ impl Episodes {
         obs
     }
 
+    /// The clear each seat told above a now recovered land breach's owner is owed.
+    fn land_clear_obligations(&self, deadline: SystemTime) -> Vec<Obligation> {
+        let clear = |(id, seat): (&String, &String)| Obligation {
+            id: id.clone(),
+            owner: seat.clone(),
+            deadline,
+            remedy: REMEDY.into(),
+            args: json!({"land_clear": true}),
+            why: "land no longer reads broken".into(),
+            keep_breached: false,
+            revisable: None,
+            inputs: Vec::new(),
+            discharge: Box::new(|_| Ok(None)),
+        };
+        self.land_clears.iter().map(clear).collect()
+    }
+
     /// One write per transition: the file keeps the CURRENT episodes, not an event log. A failed write keeps the id in
     /// memory and says so on `fleet q stack`.
     fn save_onsets(&self) -> Option<String> {
@@ -181,6 +387,12 @@ impl Episodes {
         }
         if let Some(storm) = &self.storm {
             doc["storm"] = json!(storm);
+        }
+        if let Some(land) = &self.land {
+            doc["land_pages"] = json!(land);
+        }
+        if !self.land_clears.is_empty() {
+            doc["land_clears"] = json!(self.land_clears);
         }
         self.onset_path
             .parent()
@@ -200,6 +412,7 @@ impl Episodes {
 struct Front {
     pid: u32,
     proc_root: PathBuf,
+    away: Away,
 }
 
 struct Wake {
@@ -238,59 +451,73 @@ impl Body for Wake {
         let before = ep.onsets.clone();
         for row in &rows {
             if row.state == LayerState::Broken {
-                ep.onsets.entry(row.layer.clone()).or_insert(now as i64);
-            } else if recovered(row) {
+                let at = *ep.onsets.entry(row.layer.clone()).or_insert(now as i64);
+                if row.layer == "land" {
+                    let mut pages = ep.land.take().filter(|p| p.at == at).unwrap_or(LandPages { at, ..LandPages::default() });
+                    let legs: Vec<String> = row.items.iter().filter(|i| i.state == LayerState::Broken).map(|i| i.item.clone()).collect();
+                    moved |= pages.legs != legs;
+                    pages.legs = legs;
+                    let p50 = row.items.iter().find(|i| i.item == P50_LEG).map(|i| i.state);
+                    let since = match p50 {
+                        Some(LayerState::Broken) => Some(pages.p50_since.filter(|t| *t <= now).unwrap_or(now)),
+                        Some(LayerState::Ok) => None,
+                        _ => pages.p50_since,
+                    };
+                    moved |= pages.p50_since != since;
+                    pages.p50_since = since;
+                    pages.p50_young = since.is_some_and(|t| now - t < settings.p50_page_min * MINUTE_S);
+                    pages.measured = hold(&self.hub).land_measures();
+                    ep.land = Some(pages);
+                }
+            } else if ep.land.as_ref().filter(|_| row.layer == "land").map_or_else(|| recovered(row), |p| p.over(row)) {
                 ep.onsets.remove(&row.layer);
             }
         }
-        if moved || before != ep.onsets || backlog {
+        let over = if ep.onsets.contains_key("land") { None } else { ep.land.take() };
+        if let Some(over) = over {
+            for seat in over.told {
+                ep.land_clears.insert(format!("stack/land/{}/clear/{seat}", over.at), seat);
+            }
+            moved = true;
+        }
+        // The open pages read the onsets: a break that began or ended runs them.
+        let turned = before != ep.onsets;
+        if moved || turned || backlog {
             let said = ep.save_onsets();
             hold(&self.hub).wake_error = said.or_else(|| backlog.then(|| "settings rise backlog full; check the stack lead and delivery".into()));
         }
         let broken: Vec<(String, i64)> =
             rows.iter().filter(|r| r.state == LayerState::Broken).map(|r| (r.layer.clone(), ep.onsets[&r.layer])).collect();
         let key = (!broken.is_empty()).then(|| broken.iter().map(|(n, at)| format!("{n}@{at}")).collect::<Vec<_>>().join(" "));
-        let lead = settings.seat();
-        let mut obs = ep.settings_rises(lead, ctx.now);
+        let away = &self.front.away;
+        let work = settings.ask("work", away);
+        let mut obs = ep.settings_rises(work.as_ref().map(|a| a.seat.as_str()), ctx.now);
+        obs.extend(ep.land_clear_obligations(ctx.now));
+        if broken.iter().any(|(name, _)| name == "land") {
+            obs.extend(ep.land.iter().flat_map(|pages| self.land_notices(&settings, pages)));
+        }
+        for (name, at) in broken.iter().filter(|(name, _)| name != "land") {
+            if let Some(asked) = settings.ask(name, away) { self.opener.follow(&format!("stack/{name}/{at}"), &asked.seat) }
+        }
         if key.is_none() || key == ep.key {
             ep.key = key;
             drop(ep);
-            return self.open(obs, stormed, false);
+            return self.open(obs, stormed, turned);
         }
         ep.key = key;
         let open: Vec<String> = broken.iter().map(|(n, at)| format!("stack/{n}/{at}")).collect();
         ep.threads.retain(|id, _| open.contains(id));
         for (name, at) in broken {
-            let layer_owner = rows.iter().find(|r| r.layer == name).map(|r| r.owner.as_str()).filter(|o| !o.is_empty());
-            let target = if name == "land" { settings.land_owner.as_deref().or(lead) } else { layer_owner.or(lead) };
-            let Some(seat) = target else { continue };
+            if name == "land" { continue }
+            let Some(asked) = settings.ask(&name, away) else { continue };
             let id = format!("stack/{name}/{at}");
             if name == "hub" && settings.card.enabled && !ep.threads.contains_key(&id) {
                 // The first half of the card's front CPU parts, read once as the episode's obligation opens: the page
                 // reads the second half when sent, so the parts span the breach and no call waits.
                 ep.threads.insert(id.clone(), sample(self.front.pid, &self.front.proc_root, now));
             }
-            let index = layer_index(&name).unwrap_or(0) + 1;
-            let (ground, layer) = (Arc::clone(&self.hub), name.clone());
             let due = at as f64 + settings.wake_min * 60.0;
-            obs.push(Obligation {
-                id,
-                owner: seat.to_owned(),
-                deadline: safe_epoch_time(due),
-                remedy: REMEDY.into(),
-                args: json!({"seat": seat, "layer": name, "at": at}),
-                why: format!("layer {index} {name} broken since {}; discharged when it reads not broken", clock_hm(Some(at as f64))),
-                keep_breached: false,
-                revisable: None,
-                inputs: vec![Input::Job(LOOK.into())],
-                discharge: Box::new(move |_| {
-                    let now = secs(SystemTime::now());
-                    Ok(page_rows(&ground, now)
-                        .into_iter()
-                        .find(|r| r.layer == layer && r.state != LayerState::Broken)
-                        .map(|r| format!("{layer} reads {} again", r.state.as_str())))
-                }),
-            });
+            obs.push(self.page(id, &asked.seat, &name, at, due, 1));
         }
         drop(ep);
         self.open(obs, stormed, true)
@@ -298,13 +525,54 @@ impl Body for Wake {
 }
 
 impl Wake {
+    /// The obligation to page `seat` at `due` that `layer` is broken, discharged when that break is over: its onset gone.
+    /// A look that does not read `layer` discharges nothing, since a closed id is never opened again.
+    fn page(&self, id: String, seat: &str, layer: &str, at: i64, due: f64, notice: u64) -> Obligation {
+        let index = layer_index(layer).unwrap_or(0) + 1;
+        let (ground, episodes, name) = (Arc::clone(&self.hub), Arc::clone(&self.episodes), layer.to_owned());
+        Obligation {
+            id,
+            owner: seat.to_owned(),
+            deadline: safe_epoch_time(due),
+            remedy: REMEDY.into(),
+            args: json!({"seat": seat, "layer": layer, "at": at, "notice": notice}),
+            why: format!("layer {index} {layer} broken since {}; discharged when it reads not broken", clock_hm(Some(at as f64))),
+            keep_breached: false,
+            revisable: None,
+            inputs: vec![Input::Job(LOOK.into()), Input::Job(SUB.into())],
+            discharge: Box::new(move |_| {
+                if hold(&episodes).onsets.get(&name) == Some(&at) {
+                    return Ok(None);
+                }
+                let page = page_rows(&ground, secs(SystemTime::now()));
+                let state = page.iter().find(|r| r.layer == name).map_or("unread", |r| r.state.as_str());
+                Ok(Some(format!("{name} reads {state} again")))
+            }),
+        }
+    }
+
+    /// The land breach's next notice, and beside it the same one now when the breach got worse: an open obligation keeps
+    /// its deadline, and whichever goes first leaves the other no longer the next. Empty: no seat is named, or no broken
+    /// leg may be told yet.
+    fn land_notices(&self, settings: &WakeSettings, pages: &LandPages) -> Vec<Obligation> {
+        if pages.owed().next().is_none() { return Vec::new() }
+        let round = settings.land_notices(&self.front.away);
+        let Some(seat) = (pages.sent as usize).checked_rem(round.len()).and_then(|i| round.get(i)) else { return Vec::new() };
+        let n = pages.sent + 1;
+        let open = |id: String, due: f64| self.page(id, seat, "land", pages.at, due, n);
+        let id = format!("stack/land/{}/{n}", pages.at);
+        if !pages.worse() { return vec![open(id, pages.due(settings))] }
+        vec![open(format!("{id}/worse"), pages.due(settings)), open(id, pages.last + settings.breach.repeat_min * MINUTE_S)]
+    }
+
     fn open(&self, obs: Vec<Obligation>, stormed: Outcome, mut changed: bool) -> Outcome {
         let failed: Vec<String> = obs
             .into_iter()
             .filter_map(|ob| {
-                let id = ob.id.clone();
+                let (id, owner) = (ob.id.clone(), ob.owner.clone());
                 match self.opener.obligate(ob) {
-                    Ok(opened) => { changed |= opened; None }
+                    Ok(true) => { changed = true; None }
+                    Ok(false) => { self.opener.follow(&id, &owner); None }
                     Err(e) => Some(format!("{id}: {e}")),
                 }
             })
@@ -329,7 +597,7 @@ impl Wake {
             hold(&self.hub).wake_error = said;
         }
         let Some(held) = storm.filter(|s| !s.paged && ep.opened != Some(s.at)) else { return Outcome::Unchanged };
-        let Some(seat) = settings.seat().map(str::to_owned) else { return Outcome::Unchanged };
+        let Some(Asked { seat, .. }) = settings.ask("hub", &self.front.away) else { return Outcome::Unchanged };
         ep.opened = Some(held.at);
         drop(ep);
         // What the look read at the storm's first look; a storm held over a restart has only what reads now.
@@ -440,7 +708,7 @@ fn wake(
     b: &Breach,
 ) -> Answer {
     if b.args.get("seat_births").is_some() {
-        return seat_births_page(state_root, front, tell, bar, b);
+        return seat_births_page(hub, state_root, front, tell, bar, b);
     }
     if let Some(kind) = b.args["settings_rise"].as_str() {
         let seat = b.owner;
@@ -462,6 +730,19 @@ fn wake(
     if let Some(kind) = b.args["births_rise"].as_str() {
         return births_rise_page(state_root, tell, kind, b);
     }
+    if b.args["land_clear"].as_bool() == Some(true) {
+        let episode = b.id.split("/clear/").next().unwrap_or(b.id);
+        let text = format!("@{} {episode} cleared: {}. fleet q stack", b.owner, b.why);
+        if let Err(why) = tell_once(tell, b.owner, &text, b.id) {
+            return undelivered(state_root, &why);
+        }
+        let mut ep = hold(episodes);
+        ep.land_clears.remove(b.id);
+        let said = ep.save_onsets();
+        drop(ep);
+        hold(hub).wake_error = said;
+        return Answer::Done(format!("told @{} land cleared", b.owner));
+    }
     let (Some(seat), Some(layer), Some(at)) = (b.args["seat"].as_str(), b.args["layer"].as_str(), b.args["at"].as_i64()) else {
         return Answer::Done("not woken: the obligation names no seat, layer or onset".into());
     };
@@ -472,10 +753,25 @@ fn wake(
     let page = page_rows(hub, now);
     let Some(row) = page.iter().find(|r| r.layer == layer && r.state == LayerState::Broken) else {
         let state = page.iter().find(|r| r.layer == layer).map_or("unread", |r| r.state.as_str());
+        if hold(episodes).onsets.get(layer) == Some(&at) {
+            return owed_still(state_root, format!("{layer} reads {state} and its break is not over"));
+        }
         return Answer::Done(format!("not woken: {layer} reads {state}"));
     };
-    let baseline = hold(episodes).threads.remove(b.id);
     let settings = WakeSettings::load(state_root);
+    let (notice, episode) = (b.args["notice"].as_u64().unwrap_or(1), format!("stack/{layer}/{at}"));
+    if layer == "land" {
+        // Read outside both locks: the routes are duty 8's record. One that does not read holds nothing.
+        let routes = hold(hub).land_routes.clone();
+        let route = routes.and_then(|r| r.read(&episode).ok().flatten());
+        let Some(pages) = hold(episodes).land.clone().filter(|p| p.at == at && p.sent + 1 == notice) else {
+            return Answer::Done(format!("not woken: notice {notice} is not the next one"));
+        };
+        if let Some((after, why)) = pages.wait(&settings, route, now) {
+            return Answer::Retry { why, after: safe_duration_secs(after) };
+        }
+    }
+    let baseline = hold(episodes).threads.remove(b.id);
     let facts = Facts {
         pid: front.pid,
         proc_root: &front.proc_root,
@@ -487,7 +783,7 @@ fn wake(
     };
     let index = layer_index(layer).unwrap_or(0) + 1;
     let mut text = format!(
-        "@{seat} layer {index} {layer} has been broken {}, {}: {}. Everything above it rests on it: put a fixer on it before \
+        "layer {index} {layer} has been broken {}, {}: {}. Everything above it rests on it: put a fixer on it before \
          new work starts there (a spawn brief states `LAYER: {layer}` to serve it). fleet q stack",
         pk_span(now - at as f64),
         legs_phrase(row, LayerState::Broken),
@@ -497,13 +793,70 @@ fn wake(
         text.push('\n');
         text.push_str(&line);
     }
-    match tell(seat, &text, &format!("bones/stack/{layer}/{at}")) {
-        Ok(()) => Answer::Done(format!("woke @{seat}")),
-        Err(e) => Answer::Done(format!("wake undelivered: {e}")),
+    if layer != "land" {
+        return match tell(seat, &format!("@{seat} {text}"), &format!("bones/{}", b.id)) {
+            Ok(()) => Answer::Done(format!("woke @{seat}")),
+            Err(e) => Answer::Done(format!("wake undelivered: {e}")),
+        };
+    }
+    // The typical wait is the owner's and the lead's both: a round that names one seat a notice told the lead a day late.
+    let held_by = settings.ask("land", &front.away).map(|a| a.seat);
+    let owner = held_by.as_deref();
+    let typical = hold(episodes).land.as_ref().is_some_and(|p| p.owed().any(|leg| leg == P50_LEG));
+    let mut told: Vec<&str> = vec![seat];
+    for also in [owner, settings.seat()].into_iter().flatten().filter(|_| typical) {
+        if !told.iter().any(|s| norm_seat(s) == norm_seat(also)) { told.push(also) }
+    }
+    let above = |to: &str| owner.filter(|owner| norm_seat(owner) != norm_seat(to));
+    let notice_words = |to: &str| format!(
+        "@{to} {text}\nNotice {notice}{}. Route a named cure: `fab task add \"<cure>\" --act \"<next step>\" --due <when> --owner <seat> \
+         --ref {episode}`; while that task is open and not yet due, the next notice waits unless land gets worse.",
+        above(to).map_or(String::new(), |owner| format!(", escalated from @{owner}"))
+    );
+    for to in &told {
+        let id = if *to == seat { b.id.to_owned() } else { format!("{}/{}", b.id, norm_seat(to)) };
+        if let Err(why) = tell_once(tell, to, &notice_words(to), &id) {
+            return undelivered(state_root, &why);
+        }
+    }
+    let mut ep = hold(episodes);
+    let before = ep.land.clone();
+    if let Some(pages) = ep.land.as_mut().filter(|p| p.at == at) {
+        pages.went(notice, now);
+        for to in told.iter().filter(|to| above(to).is_some()).map(|to| norm_seat(to)) {
+            if !pages.told.contains(&to) { pages.told.push(to) }
+        }
+    }
+    let said = ep.save_onsets();
+    if said.is_some() {
+        // Not on record: the same key again at the next look, or a restart would find this notice done and not counted.
+        ep.land = before;
+    }
+    drop(ep);
+    hold(hub).wake_error = said.clone();
+    said.map_or_else(|| Answer::Done(format!("woke @{}", told.join(" and @"))), |why| undelivered(state_root, &why))
+}
+
+/// One keyed page. A key that already holds a row was sent before a restart, its words having moved since: it went.
+fn tell_once(tell: &Tell, seat: &str, text: &str, id: &str) -> Result<(), String> {
+    match tell(seat, text, &format!("bones/{id}")) {
+        Err(why) if why.starts_with(crate::bnw::REUSED) => Ok(()),
+        told => told,
     }
 }
 
+/// A page the DM lane refused, or one the file does not hold, is owed still: the same obligation and key, again at the next look.
+fn undelivered(state_root: &Path, why: &str) -> Answer {
+    owed_still(state_root, format!("wake undelivered: {why}"))
+}
+
+fn owed_still(state_root: &Path, why: String) -> Answer {
+    let look_s = LookSettings::load(state_root).unwrap_or_else(|_| LookSettings::defaults()).look_s;
+    Answer::Retry { why, after: safe_duration_secs(look_s) }
+}
+
 fn seat_births_page(
+    hub: &Hub,
     state_root: &Path,
     front: &Front,
     tell: &Tell,
@@ -525,8 +878,43 @@ fn seat_births_page(
     if step == "lead" {
         return seat_lead_page(state_root, tell, bar, b, &s, &run);
     }
+    if run.is_parent_bar(&s) && matches!(step, "ask" | "would-stop") {
+        let seat_mains = run
+            .seat
+            .as_deref()
+            .and_then(|name| bar.mains.as_ref().map(|m| m(name)))
+            .unwrap_or_default();
+        if seat_mains.contains(&run.read.spawner) {
+            return Answer::Done(format!("not woken: pid {} is the seat's own main process", run.read.spawner));
+        }
+    }
     let (text, did) = if step == "ask" {
         (births::ask_text(&s, &run, stop_on), String::new())
+    } else if step == "would-stop" {
+        let (would, why) = births::would_stop_tree(
+            &s,
+            &run,
+            &front.proc_root,
+            bar.mains.as_ref(),
+            u64::from(front.pid),
+        );
+        let did = match &why {
+            Some(why) => format!(": would not have stopped: {why}"),
+            None => {
+                let count = {
+                    let mut h = hold(hub);
+                    h.parent_would_stop += 1;
+                    h.parent_would_stop
+                };
+                format!(
+                    ": would have stopped {} pid(s) (pid {} `{}`, count={count})",
+                    would.len(),
+                    run.read.spawner,
+                    run.read.spawner_argv.as_deref().unwrap_or("argv unread"),
+                )
+            }
+        };
+        (births::would_stop_text(&s, &run, &would, why.as_deref()), did)
     } else {
         let (stopped, why) = births::stop_tree(
             &s,
@@ -597,11 +985,19 @@ pub fn mount_bar(bones: &Bones, tell: Tell, hub: &Hub, proc_root: &Path, pid: u3
         }
     }
     let episodes = Arc::new(Mutex::new(held));
-    let front = Front { pid, proc_root: proc_root.to_path_buf() };
-    let (ground, eps, root, wake_front, bar) =
-        (Arc::clone(hub), Arc::clone(&episodes), state_root.clone(), front.clone(), bar);
+    let front = Front { pid, proc_root: proc_root.to_path_buf(), away: bones.duties().away };
+    let (ground, eps, root, wake_front, bar, opener) =
+        (Arc::clone(hub), Arc::clone(&episodes), state_root.clone(), front.clone(), bar, bones.opener());
     bones.remedy(REMEDY, true, Box::new(move |b: &Breach| {
-        wake(&ground, &eps, &root, &wake_front, &tell, &bar, b)
+        let Some(asked) = WakeSettings::load(&root).asks_now(b.args, &wake_front.away) else {
+            return wake(&ground, &eps, &root, &wake_front, &tell, &bar, b);
+        };
+        if asked.seat != b.owner { opener.reown(b.id, &asked.seat) }
+        let mut args = b.args.clone();
+        if args.get("seat").is_some() { args["seat"] = json!(asked.seat) }
+        let (send, to) = (Arc::clone(&tell), asked.clone());
+        let tell: Tell = Arc::new(move |seat: &str, text: &str, key: &str| send(seat, &to.say(text), key));
+        wake(&ground, &eps, &root, &wake_front, &tell, &bar, &Breach { id: b.id, owner: &asked.seat, args: &args, why: b.why })
     }))?;
     // A missing lead can become available without either look changing.
     let routing = Input::File(state_root.join("settings.json"));
@@ -612,7 +1008,7 @@ pub fn mount_bar(bones: &Bones, tell: Tell, hub: &Hub, proc_root: &Path, pid: u3
             inputs: vec![Input::Job(LOOK.into()), Input::Job(super::layers::LOOK.into()), routing],
             due_in: None,
             at_start: false,
-            doc: "each broken layer opens stack/<layer>/<onset> on the lead; land prefers its path then meter seat".into(),
+            doc: "each broken layer opens stack/<layer>/<onset> on the seat that holds it, else the lead".into(),
             body: Box::new(body),
         },
     )?;
@@ -668,7 +1064,7 @@ mod rise_tests {
             assert!(!restored.debt[0].observe(Some(1), 101.0));
             let ob = restored.settings_rises(Some("lead"), SystemTime::UNIX_EPOCH).pop().unwrap();
             let breach = Breach { id: &ob.id, owner: &ob.owner, args: &ob.args, why: &ob.why };
-            let front = Front { pid: 1, proc_root: dir.clone() };
+            let front = Front { pid: 1, proc_root: dir.clone(), away: Arc::new(|_| None) };
             let bar = SeatBar::default();
             wake(&Hub::default(), &Mutex::new(restored), &dir, &front, &tell, &bar, &breach)
         };
@@ -769,6 +1165,7 @@ mod hardening_w2_tests {
             front: Front {
                 pid: std::process::id(),
                 proc_root: dir.join("proc"),
+                away: Arc::new(|_| None),
             },
         };
         let mut ctx = Ctx::for_test(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));

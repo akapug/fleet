@@ -26,17 +26,8 @@ const MAX_PROC_STAT_BYTES: u64 = 256 * 1024;
 const CULTURE_LABEL: &str = "every live seat carries its full fleet culture";
 const CULTURE_SWEEP: &str = "found: rust/crates/fleetd-console/src/seat_card.rs:22";
 
-/// Live seat states, matching `fleetd-chat/src/beaconcensus.rs:980` and `currentgates.py::LIVE_SEAT_STATES`.
-const LIVE_SEAT_STATES: &[&str] = &[
-    "Listening",
-    "Working",
-    "Paused",
-    "Unattended",
-    "Frozen",
-    "Not listening",
-    "Stuck",
-    "Cut off",
-];
+/// The live seat states: the mending pass's own list, so the gate and the pass go over one.
+use fleetd_seats::seatdots::LIVE_SEAT_STATES;
 
 fn clip_str(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
@@ -732,6 +723,7 @@ pub(crate) fn read_seat_culture(seats_page: Option<&PageData>) -> Value {
     let mut live_n = 0usize;
     let mut red_lines = Vec::new();
     let mut red_seats = Vec::new();
+    let mut yellow_lines = Vec::new();
     let mut bare = Vec::new();
 
     for rec in records {
@@ -751,14 +743,22 @@ pub(crate) fn read_seat_culture(seats_page: Option<&PageData>) -> Value {
         keys.sort();
         let mut bad = Vec::new();
         let mut bad_names = Vec::new();
+        let mut yellow = Vec::new();
         for key in keys {
             if let Some(v) = traits.get(key).and_then(Value::as_object) {
-                if v.get("color").and_then(Value::as_str) == Some("red") {
-                    let detail = v.get("detail").and_then(Value::as_str).unwrap_or("");
-                    bad.push(format!("{key} ({})", clip_str(detail, 80)));
-                    bad_names.push(key.clone());
+                let said = || format!("{key} ({})", clip_str(v.get("detail").and_then(Value::as_str).unwrap_or(""), 80));
+                match v.get("color").and_then(Value::as_str) {
+                    Some("red") => {
+                        bad.push(said());
+                        bad_names.push(key.clone());
+                    }
+                    Some("yellow") => yellow.push(said()),
+                    _ => {}
                 }
             }
+        }
+        if !yellow.is_empty() {
+            yellow_lines.push(format!("{seat} [{state}, {family}]: {}", yellow.join("; ")));
         }
         if !bad.is_empty() {
             red_lines.push(format!("{seat} [{state}, {family}]: {}", bad.join("; ")));
@@ -783,13 +783,19 @@ pub(crate) fn read_seat_culture(seats_page: Option<&PageData>) -> Value {
 
     let (verdict, ok, why) = (verdict, ok, why.map(|w| clean_word(&w)));
     let mut summary = format!(
-        "{live_n} live seats of {total}: {} with a red badge{}",
+        "{live_n} live seats of {total}: {} with a red badge, {} with a yellow badge{}",
         red_lines.len(),
+        yellow_lines.len(),
         if bare.is_empty() { String::new() } else { format!("; {} without badges", bare.len()) }
     );
     if !red_lines.is_empty() {
         summary.push_str(". RED: ");
         summary.push_str(&clip_str(&clean_word(&red_lines.join(" | ")), 900));
+    }
+    // Yellow is said and never fails the leg: a name its owner keeps is yellow for good.
+    if !yellow_lines.is_empty() {
+        summary.push_str(". YELLOW: ");
+        summary.push_str(&clip_str(&clean_word(&yellow_lines.join(" | ")), 900));
     }
 
     let mut out = json!({
@@ -798,6 +804,7 @@ pub(crate) fn read_seat_culture(seats_page: Option<&PageData>) -> Value {
         "total_seats": total,
         "live_seats": live_n,
         "red_count": red_lines.len(),
+        "yellow_count": yellow_lines.len(),
         "bare_count": bare.len(),
         "red_seats": red_seats,
         "bare_seats": bare,
@@ -810,9 +817,141 @@ pub(crate) fn read_seat_culture(seats_page: Option<&PageData>) -> Value {
     out
 }
 
+/// A badge's `age_s` as the board's compact age ("2h", "35m", "40s"); empty when the badge carries none.
+fn carry_age(age_s: Option<u64>) -> String {
+    match age_s {
+        Some(s) if s >= 3600 => format!("{}h", s / 3600),
+        Some(s) if s >= 60 => format!("{}m", (s + 30) / 60),
+        Some(s) => format!("{s}s"),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn read_seat_carry(seats_page: Option<&PageData>) -> Value {
+    let basis = "in-process console seat cards (BackingStore::read_seats_stated; carry badge from seat_carry::eval_carry)";
+    let unread = |why: &str| json!({"state": "UNKNOWN", "why": why, "basis": basis});
+    let Some(page) = seats_page else {
+        return unread("console seat cards not read this pass");
+    };
+    if page.state != "ok" {
+        let why = page
+            .sources
+            .iter()
+            .find_map(|s| s.why.as_deref())
+            .filter(|w| !w.is_empty())
+            .unwrap_or("console seat cards unread");
+        return unread(why);
+    }
+    let Some(records) = page.facts.get("records").and_then(Value::as_array) else {
+        return unread("console seat cards missing records array");
+    };
+
+    let mut live_n = 0usize;
+    let mut badged = 0usize;
+    let mut red: Vec<(String, String, Option<u64>)> = Vec::new();
+    let mut amber: Vec<String> = Vec::new();
+    let mut green_n = 0usize;
+    let mut unjudged = 0usize;
+    for rec in records {
+        let Some(obj) = rec.as_object() else { continue };
+        let state = obj.get("state").and_then(Value::as_str).unwrap_or("");
+        if !LIVE_SEAT_STATES.contains(&state) {
+            continue;
+        }
+        live_n += 1;
+        let seat = obj.get("seat").and_then(Value::as_str).unwrap_or("?");
+        let Some(carry) = obj.get("traits").and_then(|t| t.get("carry")).and_then(Value::as_object) else {
+            unjudged += 1;
+            continue;
+        };
+        badged += 1;
+        match carry.get("color").and_then(Value::as_str).unwrap_or("") {
+            "red" => red.push((
+                seat.to_owned(),
+                carry.get("detail").and_then(Value::as_str).unwrap_or("").to_owned(),
+                carry.get("age_s").and_then(Value::as_u64),
+            )),
+            "yellow" => amber.push(seat.to_owned()),
+            "green" => green_n += 1,
+            _ => unjudged += 1,
+        }
+    }
+    if live_n == 0 {
+        return unread("the console lists no live seat");
+    }
+    if badged == 0 {
+        return unread("no carry badge read on any live seat");
+    }
+
+    let mut red_names: Vec<&str> = red.iter().map(|(s, _, _)| s.as_str()).collect();
+    red_names.sort_unstable();
+    let mut amber_names = amber.clone();
+    amber_names.sort_unstable();
+    let red_list = clip_str(&red_names.join(", "), 400);
+    let amber_list = clip_str(&amber_names.join(", "), 400);
+    let judged = red.len() + amber.len() + green_n;
+    let (verdict, mut summary) = if !red.is_empty() {
+        // Worst evidence first: a red badge with no age never produced carry evidence; else the oldest age.
+        let worst = red
+            .iter()
+            .max_by(|a, b| (a.2.is_none(), a.2.unwrap_or(0)).cmp(&(b.2.is_none(), b.2.unwrap_or(0))).then_with(|| b.0.cmp(&a.0)))
+            .expect("red non-empty");
+        let age = carry_age(worst.2);
+        let age_txt = if age.is_empty() { String::new() } else { format!(" ({age})") };
+        (
+            "red",
+            format!(
+                "RED: {} of {} live seats carry a red badge ({red_list}); worst {}{age_txt}: {}",
+                red.len(),
+                live_n,
+                worst.0,
+                clip_str(&worst.1, 140)
+            ),
+        )
+    } else if !amber.is_empty() {
+        (
+            "amber",
+            format!("AMBER: {} of {} live seats carry a yellow badge ({amber_list})", amber.len(), live_n),
+        )
+    } else if green_n > 0 {
+        (
+            "green",
+            if unjudged == 0 {
+                format!("GREEN: all {live_n} live seats carry a green badge")
+            } else {
+                format!("GREEN: {green_n} of {live_n} live seats carry a green badge")
+            },
+        )
+    } else {
+        ("grey", format!("GREY: {live_n} live seats, none judged yet"))
+    };
+    if unjudged > 0 && verdict != "grey" {
+        summary.push_str(&format!("; {unjudged} without a carry verdict"));
+    }
+    // The page's words are neutral: a badge detail or seat name carrying the migration word never reaches the page.
+    let summary = clean_word(&summary);
+
+    json!({
+        "verdict": verdict,
+        "live_seats": live_n,
+        "judged": judged,
+        "red": red.len(),
+        "amber": amber.len(),
+        "green": green_n,
+        "unjudged": unjudged,
+        "red_seats": red_names,
+        "amber_seats": amber_names,
+        "worst": red.iter()
+            .max_by(|a, b| (a.2.is_none(), a.2.unwrap_or(0)).cmp(&(b.2.is_none(), b.2.unwrap_or(0))).then_with(|| b.0.cmp(&a.0)))
+            .map(|(seat, detail, age)| json!({"seat": seat, "detail": detail, "age_s": age})),
+        "summary": summary,
+        "basis": basis,
+    })
+}
+
 pub(crate) fn gate10_culture_reading(sc: &Value) -> Value {
     let bar = format!(
-        "no red seat-card badge on a live seat (console /seats: {}; waiter has no badge of its own, the assistant tool counts under mcps)",
+        "no red seat-card badge on a live seat; a yellow one is said and fails nothing (console /seats: {}; waiter has no badge of its own, the assistant tool counts under mcps)",
         crate::seat_card::TRAITS.join(", ")
     );
     let basis = sc.get("basis").and_then(Value::as_str).unwrap_or("");
@@ -840,6 +979,7 @@ pub(crate) fn attach_with_proc(page: &mut PageData, global: &Path, seats: Option
     let nd = read_node_drain(global);
     let br = read_boot_ready(global, proc_root);
     let sc = read_seat_culture(seats);
+    let cr = read_seat_carry(seats);
     let drain_r = gate10_drain_reading(&hd, &nd);
     let boot_ready_r = gate10_boot_ready_reading(&br);
     let culture_r = gate10_culture_reading(&sc);
@@ -848,6 +988,7 @@ pub(crate) fn attach_with_proc(page: &mut PageData, global: &Path, seats: Option
     page.facts.insert("node_drain".into(), nd);
     page.facts.insert("boot_ready".into(), br);
     page.facts.insert("seat_culture".into(), sc);
+    page.facts.insert("carry".into(), cr);
 
     if let Some(rows) = page
         .facts
@@ -863,6 +1004,113 @@ pub(crate) fn attach_with_proc(page: &mut PageData, global: &Path, seats: Option
             }
         }
     }
+}
+
+/// Where a release's boot in a virtual machine is filed (fleetd-release `export::follow::VM_BOOT_DIR`).
+const VM_BOOT_DIR: &str = ".state/release-vm-boot";
+const VM_BOOT_MAX_BYTES: u64 = 256 * 1024;
+pub(crate) const VM_BOOT_MAX_AGE_KEY: &str = "goal.bar.vm_boot_max_age_h";
+
+/// The newest finished boot in a virtual machine (scripts/release-vm-boot) that speaks for the live release. The export
+/// follow's timer starts one per release once it is live, but releases can follow each other faster than one runs, so a
+/// receipt of a release the live one descends from (`under`) counts too, for [`VM_BOOT_MAX_AGE_KEY`] hours. The live
+/// release's own green has no age: nothing boots it a second time. A red counts at any age until a newer green. A receipt
+/// that does not read, or whose release cannot be placed, is no proof and hides the older ones.
+pub(crate) fn read_vm_boot(global: &Path, live: Option<&str>, max_age_h: f64, now: f64, under: &dyn Fn(&str, &str) -> Result<bool, String>) -> Value {
+    let dir = global.join(VM_BOOT_DIR);
+    let unread = |path: &Path, why: String| json!({"state": "UNKNOWN", "path": path.display().to_string(), "why": why});
+    let is_sha = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let Some(live) = live.filter(|s| is_sha(s)) else {
+        return unread(&dir, "no_sensor: the live release does not read".into());
+    };
+    let names = match std::fs::read_dir(&dir).and_then(|d| d.map(|e| e.map(|e| e.path())).collect::<Result<Vec<_>, _>>()) {
+        Ok(names) => names,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return unread(&dir, format!("{}: {e}", dir.display())),
+    };
+    let mut receipts: Vec<(f64, String, std::path::PathBuf, Result<Value, String>)> = names.into_iter().filter_map(|path| {
+        let sha = path.file_name()?.to_str()?.strip_suffix(".json").filter(|s| is_sha(s))?.to_owned();
+        let doc = read_no_follow(&path, VM_BOOT_MAX_BYTES, false).map_err(|e| e.to_string())
+            .and_then(|(bytes, _)| serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("parse error: {e}")))
+            .and_then(|doc| match doc["at"].as_f64().filter(|at| *at <= now + 60.0) {
+                Some(_) if doc["schema_version"] == json!(1) && doc["release"] == json!(sha) => Ok(doc),
+                _ => Err("parse error: not that release's receipt (schema_version 1) with an end that is past".into()),
+            });
+        // The file is written when the run ends, so one that does not read stands at its own time.
+        let written = || std::fs::symlink_metadata(&path).and_then(|m| m.modified()).ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(f64::INFINITY, |d| d.as_secs_f64());
+        let at = doc.as_ref().ok().and_then(|d| d["at"].as_f64()).unwrap_or_else(written);
+        Some((at, sha, path, doc))
+    }).collect();
+    receipts.sort_by(|x, y| y.0.total_cmp(&x.0).then_with(|| x.1.cmp(&y.1)));
+    let (mut too_old, mut elsewhere): (Option<Value>, usize) = (None, 0);
+    for (at, sha, path, doc) in receipts {
+        match if sha == live { Ok(true) } else { under(&sha, live) } {
+            Ok(true) => {}
+            Ok(false) => { elsewhere += 1; continue }
+            Err(e) => return too_old.unwrap_or_else(|| unread(&path, format!("whether release {live:.12} descends from {sha:.12}, booted last, is not read: {e}"))),
+        }
+        let mut said = match doc {
+            Ok(doc) => judge_vm_boot(&doc),
+            Err(why) => return too_old.unwrap_or_else(|| unread(&path, format!("{}: {why}", path.display()))),
+        };
+        let age_h = (now - at).max(0.0) / 3600.0;
+        said["path"] = json!(path.display().to_string());
+        said["age_h"] = json!(age_h);
+        said["live"] = json!(live);
+        if said["ok"] != json!(true) {
+            return too_old.unwrap_or(said);
+        }
+        if sha == live || age_h <= max_age_h {
+            return said;
+        }
+        if too_old.is_none() {
+            said["ok"] = json!(false);
+            said["verdict"] = json!("OLD");
+            said["issues"] = json!([format!("no boot in time: the newest green one ended {age_h:.1} h ago, over {max_age_h} h")]);
+            too_old = Some(said);
+        }
+    }
+    too_old.unwrap_or_else(|| unread(&dir, format!(
+        "no_sensor: neither release {live:.12} nor one it descends from has a boot in a virtual machine on file yet, {elsewhere} of other releases left out (journalctl --user -u fleet-release-vm-boot)")))
+}
+
+/// One receipt's own verdict. One whose planted broken unit did not turn it red is no proof.
+fn judge_vm_boot(doc: &Value) -> Value {
+    let starts = doc["starts"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let back = |name: &str| starts.iter().any(|s| s["start"] == json!(name) && s["back"] == json!(true));
+    let mut issues: Vec<String> = doc["error"].as_str().map(|e| format!("it stopped: {}", clip_str(e, 300))).into_iter().collect();
+    for start in starts.iter().filter(|s| s["back"] != json!(true)) {
+        let errors: Vec<&str> = start["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).take(3).collect();
+        issues.push(format!("after {} it did not come back: {}", start["start"].as_str().unwrap_or("a start"), clip_str(&errors.join("; "), 300)));
+    }
+    issues.extend(["reboot", "power"].iter().filter(|n| !starts.iter().any(|s| s["start"] == json!(n))).map(|n| format!("no {n} start on file")));
+    if doc["planted"]["red"] != json!(true) {
+        issues.push("the broken unit planted last did not turn it red, so its greens say nothing".into());
+    }
+    let ok = doc["ok"] == json!(true) && issues.is_empty() && back("reboot") && back("power");
+    json!({"verdict": if ok { "PASS" } else { "FAIL" }, "ok": ok, "release": doc["release"], "job": doc["job"], "at": doc["at"],
+        "seats": doc["seats"], "not_shown": doc["not_shown"], "issues": issues})
+}
+
+pub(crate) fn vm_boot_reading(v: &Value, max_age_h: f64) -> Value {
+    const LABEL: &str = "the release boots in a virtual machine";
+    const BAR: &str = "scripts/release-vm-boot: on a machine with nothing but this release and made-up seats, the server and every seat are back by themselves after a reboot and after a power cut, and a broken unit planted last turns it red; the newest finished run counts, of the live release or of one it descends from and then at most goal.bar.vm_boot_max_age_h old";
+    const SWEEP: &str = "found: scripts/release-vm-boot";
+    let path = v["path"].as_str().unwrap_or("");
+    let keyed = |r: Value| crate::goal::keyed(r, VM_BOOT_MAX_AGE_KEY, json!(max_age_h));
+    if v["verdict"].is_null() {
+        return keyed(make_reading(LABEL, Value::Null, Value::Null, path, Some(v["why"].as_str().unwrap_or("no_sensor: unread").to_owned()), BAR, SWEEP));
+    }
+    let words = |key: &str| v[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
+    let (release, live) = (v["release"].as_str().unwrap_or("?"), v["live"].as_str().unwrap_or("?"));
+    let whose = if release == live { "the live one".to_owned() } else { format!("which live {live:.12} descends from") };
+    let of = format!("release {release:.12}, {whose}, ended {:.1} h ago, {}", v["age_h"].as_f64().unwrap_or(f64::NAN), v["job"].as_str().unwrap_or("no job named"));
+    if v["ok"] == json!(true) {
+        let value = format!("PASS: it came back after a reboot and after a power cut ({of}). A virtual machine does not show: {}", words("not_shown"));
+        return keyed(make_reading(LABEL, json!(value), json!(true), path, None, BAR, SWEEP));
+    }
+    keyed(make_reading(LABEL, json!(format!("FAIL: {} ({of})", words("issues"))), json!(false), path, Some(words("issues")), BAR, SWEEP))
 }
 
 pub(crate) fn fallback_gate10_row(readings: Vec<Value>) -> Value {
@@ -903,16 +1151,23 @@ pub(crate) fn draw_culture_summary(v: &Value) -> String {
     }
 }
 
+/// The carry fact's line body: the summary already carries its verdict word (RED/AMBER/GREEN/GREY).
+pub(crate) fn draw_carry_summary(v: &Value) -> String {
+    match v.get("summary").and_then(Value::as_str) {
+        Some(s) => s.to_owned(),
+        None => v.get("verdict").and_then(Value::as_str).unwrap_or("UNKNOWN").to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::backing::PageData;
-    use crate::door::{BackendOutcome, OwnerDoor, OwnerDoorBackend};
     use crate::console_board::{ConsoleBoard, ConsoleSources, CONFIG_FILE, PAGE as BOARD_PAGE};
     use crate::http::{Console, DomainWrite, WriteError, WriteOutcome};
     use crate::listen::ListenerKind;
     use crate::seat_card::TRAITS;
     use crate::seat_walk::{Culture, SeatWalk, WalkResult};
-    use crate::settings::{ConsoleSettings, OwnerDoorSettings};
+    use crate::settings::ConsoleSettings;
     use fleetd_seats::fleetdrain;
     use fleetd_seats::nodedrain::{self, Manifest, Member, DRAINED, FAILED, MANIFEST_V, RETURNED};
     use serde_json::{json, Map, Value};
@@ -987,7 +1242,6 @@ mod tests {
             proc_self: ps,
             cgroup_root: root.join("cg"),
             home: Some(root.join("home")),
-            state_home: None,
         }
     }
 
@@ -1206,6 +1460,115 @@ mod tests {
         (leg, doc)
     }
 
+    const VM_NOW: f64 = 1_800_000_000.0;
+
+    fn vm_start(name: &str, back: bool) -> Value {
+        json!({"start": name, "back": back, "errors": if back { json!([]) } else { json!(["a failed unit: x"]) }})
+    }
+
+    /// A receipt of `release` that ended `h` hours before [`VM_NOW`].
+    fn vm_receipt(release: &str, h: f64, green: bool) -> Value {
+        json!({"schema_version": 1, "release": release, "job": "job_1", "ok": green, "error": null, "at": VM_NOW - h * 3600.0,
+            "starts": [vm_start("reboot", true), vm_start("power", green)], "planted": {"red": true}, "not_shown": ["its firmware"]})
+    }
+
+    fn vm_file(root: &Path, receipt: &Value) -> PathBuf {
+        let path = root.join(super::VM_BOOT_DIR).join(format!("{}.json", receipt["release"].as_str().unwrap()));
+        put(&path, &receipt.to_string());
+        path
+    }
+
+    /// Live is `b…`; it descends from `a…` and `c…`, not from `d…`; git does not answer for `e…`.
+    fn vm_read(root: &Path) -> Value {
+        let under = |sha: &str, _: &str| match &sha[..1] { "a" | "c" => Ok(true), "d" => Ok(false), _ => Err("git: no such commit".to_owned()) };
+        super::vm_boot_reading(&super::read_vm_boot(root, Some(&"b".repeat(40)), 6.0, VM_NOW, &under), 6.0)
+    }
+
+    // danger: false-green: a boot of long ago says nothing of the release that is live now.
+    #[test]
+    fn gate10_vm_boot_of_an_earlier_release_counts_for_six_hours_and_not_longer() {
+        let root = tmp("vm-boot-age");
+        vm_file(&root, &vm_receipt(&"a".repeat(40), 5.9, true));
+        let r = vm_read(&root);
+        assert!(r["ok"] == json!(true) && r["value"].as_str().unwrap().contains("descends from"), "{r}");
+        vm_file(&root, &vm_receipt(&"a".repeat(40), 6.1, true));
+        let r = vm_read(&root);
+        assert!(r["ok"] == json!(false) && r["why"].as_str().unwrap().contains("ended 6.1 h ago"), "{r}");
+        // The live release's own green, older still, is about exactly what is live.
+        vm_file(&root, &vm_receipt(&"b".repeat(40), 9.0, true));
+        assert_eq!(vm_read(&root)["ok"], json!(true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: false-green: a release the live one does not hold says nothing of it.
+    #[test]
+    fn gate10_vm_boot_of_a_release_the_live_one_does_not_descend_from_counts_for_nothing() {
+        let root = tmp("vm-boot-elsewhere");
+        let other = vm_file(&root, &vm_receipt(&"d".repeat(40), 0.5, true));
+        let r = vm_read(&root);
+        assert!(r["ok"].is_null() && r["why"].as_str().unwrap().contains("1 of other releases left out"), "{r}");
+        vm_file(&root, &vm_receipt(&"a".repeat(40), 1.0, true));
+        assert_eq!(vm_read(&root)["ok"], json!(true));
+        // Its red is no news of the live one either, and one that git cannot place hides what is older.
+        put(&other, &vm_receipt(&"d".repeat(40), 0.5, false).to_string());
+        assert_eq!(vm_read(&root)["ok"], json!(true));
+        vm_file(&root, &vm_receipt(&"e".repeat(40), 0.5, true));
+        let r = vm_read(&root);
+        assert!(r["ok"].is_null() && r["why"].as_str().unwrap().contains("no such commit"), "{r}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: false-green: an older green would hide the release that did not come back.
+    #[test]
+    fn gate10_vm_boot_red_counts_at_once_and_stands_until_a_newer_green() {
+        let root = tmp("vm-boot-red");
+        vm_file(&root, &vm_receipt(&"a".repeat(40), 3.0, true));
+        vm_file(&root, &vm_receipt(&"c".repeat(40), 2.0, false));
+        let r = vm_read(&root);
+        assert!(r["ok"] == json!(false) && r["why"].as_str().unwrap().contains("after power it did not come back"), "{r}");
+        vm_file(&root, &vm_receipt(&"a".repeat(40), 40.0, true));
+        vm_file(&root, &vm_receipt(&"c".repeat(40), 30.0, false));
+        assert_eq!(vm_read(&root)["ok"], json!(false), "a red has no age");
+        vm_file(&root, &vm_receipt(&"b".repeat(40), 31.0, true));
+        assert_eq!(vm_read(&root)["ok"], json!(false), "the live release's own green is older than the red");
+        vm_file(&root, &vm_receipt(&"b".repeat(40), 1.0, true));
+        assert_eq!(vm_read(&root)["ok"], json!(true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: false-green: a run that did not end well, or did not catch the planted fault, is no proof.
+    #[test]
+    fn gate10_vm_boot_passes_only_with_both_starts_back_and_the_planted_fault_red() {
+        let root = tmp("vm-boot");
+        let read = || vm_read(&root);
+        let missing = read();
+        assert!(missing["ok"].is_null() && missing["why"].as_str().unwrap().contains("on file yet"), "{missing}");
+        let (start, good) = (vm_start, vm_receipt(&"b".repeat(40), 1.0, true));
+        let path = vm_file(&root, &good);
+        let r = read();
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert!(["job_1", "does not show: its firmware"].iter().all(|w| r["value"].as_str().unwrap().contains(w)), "{r}");
+        for (key, value, says) in [
+            ("starts", json!([start("reboot", true)]), "no power start"),
+            ("starts", json!([start("reboot", true), start("power", false)]), "after power it did not come back: a failed unit: x"),
+            ("planted", json!({"red": false}), "did not turn it red"),
+            ("planted", Value::Null, "did not turn it red"),
+            ("error", json!("no machine"), "it stopped: no machine"),
+            ("ok", json!(false), ""),
+        ] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            put(&path, &bad.to_string());
+            let r = read();
+            assert!(r["ok"] == json!(false) && r["why"].as_str().unwrap().contains(says), "{key} {says}: {r}");
+        }
+        let mut other = good.clone();
+        other["release"] = json!("a".repeat(40));
+        put(&path, &other.to_string());
+        assert!(read()["ok"].is_null(), "another release's receipt under this one's name");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn gate10_hub_drain_before_last_power_down_passes_and_names_the_hub() {
         let root = tmp("hub-drain-pass");
@@ -1402,22 +1765,111 @@ mod tests {
             r["value"].as_str().unwrap_or("").contains("2 live seats of 3: 0 with a red badge"),
             "{r}"
         );
+        // A yellow badge is said by seat, badge and reason, and fails nothing.
+        let v = r["value"].as_str().unwrap_or("");
+        assert!(v.contains("1 with a yellow badge") && v.contains("fleet-beta") && v.contains("astool on PATH"), "{r}");
         assert_eq!(d["seat_culture"]["verdict"], json!("PASS"), "{}", d["seat_culture"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn carry_banner_red_names_seats_and_worst_detail() {
+        let root = tmp("carry-red");
+        let src = plant_board(&root, false);
+        let board = ConsoleBoard::new(src, false);
+
+        let sp = seats_page(vec![
+            json!({"seat": "fleet-alpha", "state": "Listening", "family": "anthropic",
+                   "traits": {"carry": {"color": "red", "detail": "last compaction missed: score dropped, owner words 3/10", "age_s": 7200}}}),
+            json!({"seat": "fleet-beta", "state": "Working", "family": "codex",
+                   "traits": {"carry": {"color": "red", "detail": "not opted in to memory carry (missing from optin-seats.json)"}}}),
+            json!({"seat": "fleet-gamma", "state": "Paused", "family": "anthropic",
+                   "traits": {"carry": {"color": "yellow", "detail": "one path only: hook delivered"}}}),
+            json!({"seat": "fleet-delta", "state": "Unattended", "family": "codex",
+                   "traits": {"carry": {"color": "green", "detail": "last compaction delivered"}}}),
+            json!({"seat": "old-seat", "state": "Retired", "family": "anthropic",
+                   "traits": {"carry": {"color": "red", "detail": "retired seat ignored"}}}),
+        ]);
+        let page = board.read_at_with_seats(&ok_health(), None, Some(&sp), 1_797_200_100.0, true);
+        let d = Value::Object(page.facts.clone());
+        let c = &d["carry"];
+        assert_eq!(c["verdict"], json!("red"), "{c}");
+        assert_eq!(c["live_seats"], json!(4), "retired seat not counted: {c}");
+        assert_eq!(c["red"], json!(2));
+        assert_eq!(c["amber"], json!(1));
+        assert_eq!(c["green"], json!(1));
+        assert_eq!(c["unjudged"], json!(0));
+        assert_eq!(c["red_seats"], json!(["fleet-alpha", "fleet-beta"]));
+        // Worst: the red badge with no age (never carried) outranks the aged missed compaction.
+        assert_eq!(c["worst"]["seat"], json!("fleet-beta"), "{c}");
+        let s = c["summary"].as_str().unwrap();
+        assert!(s.contains("RED: 2 of 4 live seats carry a red badge (fleet-alpha, fleet-beta)"), "{s}");
+        assert!(s.contains("worst fleet-beta: not opted in to memory carry"), "{s}");
+        assert!(!s.contains("old-seat"), "retired seat never reaches the banner: {s}");
+
+        // The page draws the banner as the digest's first row, ahead of `main`.
+        let html = crate::console_board::draw(&page);
+        let carry_at = html.find("<th>carry</th>").expect("carry row drawn");
+        let main_at = html.find("<th>main</th>").expect("main row drawn");
+        assert!(carry_at < main_at, "banner above main: {html}");
+        assert!(html.contains("RED: 2 of 4 live seats carry a red badge"), "{html}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn carry_banner_amber_green_grey_and_unread() {
+        let root = tmp("carry-shades");
+        let src = plant_board(&root, false);
+        let board = ConsoleBoard::new(src, false);
+
+        // Amber: one path only, no red.
+        let sp = seats_page(vec![
+            json!({"seat": "fleet-alpha", "state": "Listening", "traits": {"carry": {"color": "yellow", "detail": "one path only"}}}),
+            json!({"seat": "fleet-beta", "state": "Working", "traits": {"carry": {"color": "green", "detail": "delivered"}}}),
+        ]);
+        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, Some(&sp), 1_797_200_100.0, true).facts);
+        assert_eq!(d["carry"]["verdict"], json!("amber"), "{}", d["carry"]);
+        assert!(d["carry"]["summary"].as_str().unwrap().contains("AMBER: 1 of 2 live seats carry a yellow badge (fleet-alpha)"), "{}", d["carry"]);
+
+        // Green with unjudged seats (an unknown-colored badge and a seat with no traits at all).
+        let sp = seats_page(vec![
+            json!({"seat": "fleet-alpha", "state": "Listening", "traits": {"carry": {"color": "green", "detail": "delivered"}}}),
+            json!({"seat": "fleet-beta", "state": "Working", "traits": {"carry": {"color": "unknown", "detail": "harness has no memory carry mechanism"}}}),
+            json!({"seat": "fleet-gamma", "state": "Paused"}),
+        ]);
+        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, Some(&sp), 1_797_200_100.0, true).facts);
+        assert_eq!(d["carry"]["verdict"], json!("green"), "{}", d["carry"]);
+        assert_eq!(d["carry"]["unjudged"], json!(2), "{}", d["carry"]);
+        assert!(d["carry"]["summary"].as_str().unwrap().contains("GREEN: 1 of 3 live seats carry a green badge; 2 without a carry verdict"), "{}", d["carry"]);
+
+        // Grey: badges read but none judged (every live seat's carry is unknown-colored).
+        let sp = seats_page(vec![
+            json!({"seat": "fleet-alpha", "state": "Listening", "traits": {"carry": {"color": "unknown", "detail": "not read: power-compact store absent"}}}),
+        ]);
+        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, Some(&sp), 1_797_200_100.0, true).facts);
+        assert_eq!(d["carry"]["verdict"], json!("grey"), "{}", d["carry"]);
+        assert!(d["carry"]["summary"].as_str().unwrap().contains("GREY:"), "{}", d["carry"]);
+
+        // Unread: no seats page -> UNKNOWN fact drawn with its why; live seats with no carry badge -> UNKNOWN.
+        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, None, 1_797_200_100.0, true).facts);
+        assert_eq!(d["carry"]["state"], json!("UNKNOWN"), "{}", d["carry"]);
+        assert!(d["carry"]["why"].as_str().unwrap().contains("console seat cards not read"), "{}", d["carry"]);
+        let html = crate::console_board::draw(&PageData { state: "ok".into(), sources: Vec::new(), facts: d.as_object().cloned().unwrap() });
+        assert!(html.contains("<th>carry</th>"), "{html}");
+        assert!(html.contains("UNKNOWN: console seat cards not read this pass"), "{html}");
+
+        let sp = seats_page(vec![json!({"seat": "fleet-bare", "state": "Listening"})]);
+        let d = Value::Object(board.read_at_with_seats(&ok_health(), None, Some(&sp), 1_797_200_100.0, true).facts);
+        assert_eq!(d["carry"]["state"], json!("UNKNOWN"), "{}", d["carry"]);
+        assert!(d["carry"]["why"].as_str().unwrap().contains("no carry badge"), "{}", d["carry"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     // ---- end-to-end HTTP /progress?format=json with real Console + BackingStore::read_seats_stated
 
-    struct NoBackend;
-    impl OwnerDoorBackend for NoBackend {
-        fn read_api(&self, path: &str, _param: &str) -> Result<Value, (u16, String)> {
-            Err((503, format!("{path} unbound")))
-        }
-        fn write_api(&self, path: &str, _payload: Value) -> BackendOutcome {
-            BackendOutcome::Unknown(format!("{path} unbound"))
-        }
-    }
 
     struct NoWriter;
     impl DomainWrite for NoWriter {
@@ -1474,7 +1926,7 @@ mod tests {
     }
 
     fn http_get(console: &Console, path: &str) -> (u16, String) {
-        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:7433\r\n\r\n");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:7433\r\nCookie: fleet_owner=owner\r\n\r\n");
         let mut s = Stream { input: Cursor::new(req.into_bytes()), output: Vec::new() };
         console
             .handle_stream(&mut s, IpAddr::V4(Ipv4Addr::LOCALHOST), ListenerKind::Loopback)
@@ -1544,14 +1996,7 @@ mod tests {
             waiters,
         });
         let make_console = || {
-            let door = Arc::new(
-                OwnerDoor::new_unpublished(
-                    OwnerDoorSettings { state_root: global.clone(), ..Default::default() },
-                    Arc::new(NoBackend),
-                )
-                .unwrap(),
-            );
-            Console::try_new(global.clone(), ConsoleSettings::default(), None, door, Arc::new(NoWriter))
+            Console::try_new(global.clone(), ConsoleSettings::default(), None, Arc::new(crate::signed::SignedIn), Arc::new(NoWriter))
                 .unwrap()
                 .with_global_root(global.clone())
                 .with_seat_walk(walk.clone())
@@ -1604,8 +2049,7 @@ mod tests {
                       {"gate": 6, "name": "big asks", "verdict": "NOT STARTED", "tips": []}]}).to_string());
         // No hub drain record: gate 10's drain leg reads FAIL, the planted red.
         let make_console = || {
-            let door = Arc::new(OwnerDoor::new_unpublished(OwnerDoorSettings { state_root: global.clone(), ..Default::default() }, Arc::new(NoBackend)).unwrap());
-            Arc::new(Console::try_new(global.clone(), ConsoleSettings::default(), None, door, Arc::new(NoWriter)).unwrap().with_global_root(global.clone()))
+            Arc::new(Console::try_new(global.clone(), ConsoleSettings::default(), None, Arc::new(crate::signed::SignedIn), Arc::new(NoWriter)).unwrap().with_global_root(global.clone()))
         };
         let verdicts = |gates: &Value| -> BTreeMap<u64, String> {
             gates.as_array().unwrap().iter().map(|g| (g["gate"].as_u64().unwrap(), g["verdict"].as_str().unwrap().to_owned())).collect()
@@ -1623,8 +2067,8 @@ mod tests {
             assert_eq!(verdicts(&card["gates"]), page_verdicts, "the card and the page grade alike: {card}");
             let duty = crate::ConsoleDuty::new(&global, &global, &root.join("chat"));
             let c = Arc::clone(&console);
-            duty.bind_goal(Arc::new(move || c.goal_card()));
-            let answer = duty.goal_answer(&["q", "compat", "fleet", "q", "goal", "--json"].map(String::from));
+            duty.bind_boards(Arc::new(move |name| c.board(name)));
+            let answer = duty.answer(&["q", "compat", "fleet", "q", "goal", "--json"].map(String::from));
             assert_eq!(answer.rc, 0, "{:?}", answer.notes);
             let verb: Value = serde_json::from_str(&answer.lines[0]).unwrap();
             assert_eq!(verdicts(&verb["gates"]), page_verdicts, "fleet q goal --json and the page grade alike");

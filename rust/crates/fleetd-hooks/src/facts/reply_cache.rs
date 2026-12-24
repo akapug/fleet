@@ -67,20 +67,6 @@ struct HeldCensus {
     val: Arc<ParsedCensus>,
 }
 
-pub(crate) fn lru_touch<T>(held: &mut Vec<T>, pos: usize) {
-    if pos + 1 < held.len() {
-        let hit = held.remove(pos);
-        held.push(hit);
-    }
-}
-
-pub(crate) fn lru_push<T>(held: &mut Vec<T>, cap: usize, item: T) {
-    while held.len() >= cap {
-        held.remove(0);
-    }
-    held.push(item);
-}
-
 pub(crate) fn empty_census_value() -> Value {
     let mut map = Map::with_capacity(2);
     map.insert("turns".into(), Value::from(0));
@@ -97,7 +83,7 @@ pub(crate) fn cached_stop_reply_file(global_dir: &Path, now_epoch: f64) -> Optio
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held.iter().position(|h| h.sig == sig) {
             let doc = held[pos].doc.as_ref().map(Arc::clone);
-            lru_touch(&mut held, pos);
+            fleetd_infra::filecache::touch(&mut held, pos);
             return doc.filter(|d| d.next_expiry.is_none_or(|exp| exp > now_epoch));
         }
     }
@@ -116,11 +102,11 @@ pub(crate) fn cached_stop_reply_file(global_dir: &Path, now_epoch: f64) -> Optio
     if wall - sig.file.changed_s() >= racy && ReplyFileSig::at(&path).as_ref() == Some(&sig) {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         held.retain(|h| h.sig.file.path() != path.as_path());
-        lru_push(
+        fleetd_infra::filecache::hold_newest(
             &mut held,
             REPLY_FILE_CACHE_CAP,
             HeldReplyFile { sig, doc: parsed.as_ref().map(Arc::clone) },
-        );
+            |_, _| false);
     }
     parsed.filter(|d| d.next_expiry.is_none_or(|exp| exp > now_epoch))
 }
@@ -137,7 +123,7 @@ pub(crate) fn cached_prompt_census(global_dir: &Path, now_epoch: f64) -> Arc<Par
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held.iter().position(|h| h.path == path && h.sig == sig) {
             let val = Arc::clone(&held[pos].val);
-            lru_touch(&mut held, pos);
+            fleetd_infra::filecache::touch(&mut held, pos);
             return val;
         }
     }
@@ -160,7 +146,7 @@ pub(crate) fn cached_prompt_census(global_dir: &Path, now_epoch: f64) -> Arc<Par
     if wall - sig.changed_s() >= racy && file_sig(path.clone()).as_ref() == Some(&sig) {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         held.retain(|h| h.path != path);
-        lru_push(&mut held, CENSUS_CACHE_CAP, HeldCensus { path, sig, val: Arc::clone(&val) });
+        fleetd_infra::filecache::hold_newest(&mut held, CENSUS_CACHE_CAP, HeldCensus { path, sig, val: Arc::clone(&val) }, |_, _| false);
     }
     val
 }

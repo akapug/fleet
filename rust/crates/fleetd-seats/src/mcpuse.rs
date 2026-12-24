@@ -10,7 +10,6 @@ use rusqlite::{Connection, OpenFlags};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// One server's use of one seat: the last observation and the lifetime count.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,7 +58,7 @@ impl Usage {
     pub fn new(root: &Path) -> Usage {
         Usage {
             root: root.to_path_buf(), db: None, uses: BTreeMap::new(), since: BTreeMap::new(),
-            wall: now(), tick: monotonic_now(), loaded: false, clock: now, monotonic: monotonic_now,
+            wall: crate::record::now_epoch(), tick: monotonic_now(), loaded: false, clock: crate::record::now_epoch, monotonic: monotonic_now,
         }
     }
 
@@ -212,10 +211,6 @@ pub fn projection_included(inventory: &[String], evidence: &Evidence, keep: &[St
     };
     included.retain(|name| available.contains(name.as_str()));
     Ok(included.into_iter().collect())
-}
-
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
 fn monotonic_now() -> f64 {

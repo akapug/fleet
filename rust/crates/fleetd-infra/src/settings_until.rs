@@ -26,6 +26,51 @@ pub fn parse_until_value(v: &Value) -> Option<f64> {
     }
 }
 
+/// Parse `--until` (`30m`, `2h`, `1d`, `90s`, or RFC3339/ISO UTC timestamp) into `(unix_secs, canonical_iso)`.
+pub fn parse_until(raw: &str, now: f64) -> Result<(f64, String), String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("until must be non-empty".to_string());
+    }
+    if let Some(secs) = parse_duration(text) {
+        if secs <= 0.0 {
+            return Err(format!("until {text:?} must be in the future"));
+        }
+        let target = (now + secs).floor();
+        let iso = format_until_iso(target).ok_or_else(|| format!("until {text:?} is out of range"))?;
+        return Ok((target, iso));
+    }
+    if let Some(ts) = UtcTimestamp::parse_rfc3339(text).or_else(|| UtcTimestamp::parse_iso_utc(text)) {
+        let target = ts.as_unix_f64();
+        if target <= now {
+            return Err(format!("until {text:?} is not in the future"));
+        }
+        let iso = format_until_iso(target).ok_or_else(|| format!("until {text:?} is out of range"))?;
+        return Ok((target, iso));
+    }
+    Err(format!(
+        "until {text:?} is not a duration (30m, 2h, 1d) or ISO UTC instant"
+    ))
+}
+
+fn parse_duration(text: &str) -> Option<f64> {
+    let (num_s, mult) = if let Some(s) = text.strip_suffix('s') {
+        (s, 1.0)
+    } else if let Some(s) = text.strip_suffix('m') {
+        (s, 60.0)
+    } else if let Some(s) = text.strip_suffix('h') {
+        (s, 3600.0)
+    } else {
+        let s = text.strip_suffix('d')?;
+        (s, 86400.0)
+    };
+    if num_s.is_empty() || !num_s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: f64 = num_s.parse().ok()?;
+    Some(n * mult)
+}
+
 /// Format a unix-seconds deadline as canonical UTC RFC3339 seconds (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn format_until_iso(epoch: f64) -> Option<String> {
     if !epoch.is_finite() {
@@ -87,6 +132,16 @@ pub fn restore_prior(rec: &Map<String, Value>) -> Option<Value> {
         return truthy(pp).then(|| rec.get("prior").cloned().unwrap_or(Value::Null));
     }
     rec.get("was").filter(|w| !w.is_null()).cloned()
+}
+
+/// The baseline a new timed write of `key` ends on: the value held, or, while that value is itself a timed write (live or
+/// lapsed), the one its own end restores (fleetd-store's `timed::standing_prior` is the same rule on its own value type).
+pub fn standing_prior(doc: &Map<String, Value>, key: &str) -> Option<Value> {
+    let held = doc.get(key)?;
+    match doc.get(RECORDS).and_then(|r| r.get(key)).and_then(Value::as_object) {
+        Some(rec) if rec.get("value").is_some_and(|v| same_value(v, held)) => restore_prior(rec),
+        _ => Some(held.clone()),
+    }
 }
 
 /// Borrowed prior lookup for callers returning `Option<&Value>`.

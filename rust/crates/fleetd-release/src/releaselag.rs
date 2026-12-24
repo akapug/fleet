@@ -1,117 +1,43 @@
+//! The follower's clock counts from the last release that stood its watch, never the commits live is behind: on a main that
+//! lands every minute any count is reached in the normal state. The count is said, it pages nobody.
+//!
+//! The trunk keeper's pass is no input here. This follower flips onto main's newest quiet or built commit and never waits on
+//! the keeper, so the keeper's work would only mute a real stall. What it does wait for (its build, its trial, the watch) is
+//! what the bar is made of.
 
 use crate::follow::FollowSettings;
 use fleetd_infra::fs::read_regular;
 use fleetd_infra::time::UtcTimestamp;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-pub const PASS_WALLS: usize = 8;
 pub const FOLLOW_ENABLED_KEY: &str = "release.follow_enabled";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LagSettings {
-    pub lag_page_after_secs: u64, pub lag_keeper_pass_secs: u64,
+    pub lag_page_after_secs: u64,
     pub min_interval_secs: u64, pub follower_tick_secs: u64,
-    /// The count backstop (`release.lag_page_after_commits`): live more than this many commits behind main breaches like the time backstop, whatever the oldest arrival's age.
-    #[serde(default)] pub lag_page_after_commits: u64,
 }
 
 impl LagSettings {
     pub const DEFAULT_LAG_PAGE_AFTER_SECS: u64 = 1200;
-    pub const DEFAULT_LAG_KEEPER_PASS_SECS: u64 = 1500;
     pub const DEFAULT_MIN_INTERVAL_SECS: u64 = FollowSettings::DEFAULT_MIN_INTERVAL_SECS;
     pub const DEFAULT_FOLLOWER_TICK_SECS: u64 = 60;
-    pub const DEFAULT_LAG_PAGE_AFTER_COMMITS: u64 = 0;
     pub fn stuck_after_secs(&self) -> u64 { self.min_interval_secs.saturating_add(self.follower_tick_secs) }
     pub fn page_after_secs(&self) -> u64 { self.lag_page_after_secs }
 }
 
 impl Default for LagSettings {
-    fn default() -> Self { Self { lag_page_after_secs: Self::DEFAULT_LAG_PAGE_AFTER_SECS, lag_keeper_pass_secs: Self::DEFAULT_LAG_KEEPER_PASS_SECS, min_interval_secs: Self::DEFAULT_MIN_INTERVAL_SECS, follower_tick_secs: Self::DEFAULT_FOLLOWER_TICK_SECS, lag_page_after_commits: Self::DEFAULT_LAG_PAGE_AFTER_COMMITS } }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeeperVerdict { #[serde(default)] pub sha: Option<String>, pub at: i64, pub published_at: i64, #[serde(default)] pub whole: bool }
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum VerdictRow { Wrapped { release_verdict: KeeperVerdict }, Direct(KeeperVerdict) }
-
-fn deserialize_whole_green<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<KeeperVerdict>, D::Error> {
-    Ok(Vec::<VerdictRow>::deserialize(deserializer)?.into_iter().map(|row| match row { VerdictRow::Wrapped { release_verdict } | VerdictRow::Direct(release_verdict) => release_verdict }).collect())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeeperRunning { pub sha: String, pub at: i64 }
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeeperRecord { #[serde(default, deserialize_with = "deserialize_whole_green")] pub whole_green: Vec<KeeperVerdict>, #[serde(default)] pub judged: Option<KeeperVerdict>, #[serde(default)] pub running: Option<KeeperRunning> }
-
-fn lenient_epoch(v: &Value) -> i64 {
-    v.as_f64().filter(|n| n.is_finite()).map(|n| n.floor() as i64).unwrap_or(0)
-}
-
-fn lenient_verdict(j: &Value) -> KeeperVerdict {
-    KeeperVerdict {
-        sha: j.get("sha").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
-        at: j.get("at").map(lenient_epoch).unwrap_or(0),
-        published_at: j.get("published_at").map(lenient_epoch).unwrap_or(0),
-        whole: j.get("whole").and_then(Value::as_bool).unwrap_or(false),
-    }
-}
-
-pub fn home_repo(estate_root: &Path, live: &str, door_settings: &crate::door::DoorSettings) -> Option<PathBuf> {
-    if live.is_empty() || live == "." || live == ".." || live.contains(['/', '\\', '\0']) { return None; }
-    let manifest = crate::door::Channel::Prod.releases_root(estate_root, door_settings)
-        .join(live).join(&door_settings.manifest_filename);
-    let bytes = read_regular(&manifest).ok()?;
-    let doc: Value = serde_json::from_slice(&bytes).ok()?;
-    let repo = doc.get("home_repo").and_then(Value::as_str).filter(|s| !s.is_empty())?;
-    Some(PathBuf::from(repo))
-}
-
-pub fn repo_state_dir(fab: &Path, root: &Path) -> PathBuf {
-    let base = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let ident = fleetd_infra::routeread::project_identity(root);
-    let keyed = fab.join(format!("{base}-{}", &fleetd_infra::crypto::sha256_hex(ident.as_bytes())[..8]));
-    let legacy = fab.join(&base);
-    if keyed.is_dir() || !legacy.is_dir() { return keyed; }
-    match read_regular(&legacy.join(".repo-id")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => legacy,
-        Ok(b) if String::from_utf8_lossy(&b).trim() == ident => legacy,
-        _ => keyed,
-    }
-}
-
-pub fn keeper_record_for(fab_home: Option<&Path>, home: Option<&Path>) -> Option<KeeperRecord> {
-    let fab = fab_home.map(Path::to_path_buf).or_else(fleetd_infra::fabhome::fab_home)?;
-    read_keeper_record(&repo_state_dir(&fab, home?).join(".state/trunk-keeper.json"))
-}
-
-/// The trunk keeper's own record as [`KeeperRecord`], read leniently: the keeper writes its timestamps as floats and carries keys this port does not model, so serde's `i64` fields would not parse the real `trunk-keeper.json`.
-pub fn read_keeper_record(path: &Path) -> Option<KeeperRecord> {
-    let bytes = read_regular(path).ok()?;
-    let doc: Value = serde_json::from_slice(&bytes).ok()?;
-    let judged = doc.get("judged").filter(|j| j.is_object()).map(lenient_verdict);
-    let running = doc.get("running").filter(|r| r.is_object()).map(|r| KeeperRunning {
-        sha: r.get("sha").and_then(Value::as_str).unwrap_or_default().to_owned(),
-        at: r.get("at").map(lenient_epoch).unwrap_or(0),
-    });
-    // `whole_green` rows arrive wrapped in `{"release_verdict": {...}}` or bare (`deserialize_whole_green`); both feed
-    // the keeper-at-work pass walls, so reading them here leniently is the same rule serde's `i64` fields could not do.
-    let whole_green = doc.get("whole_green").and_then(Value::as_array).map(|rows| rows.iter().filter_map(|row| {
-        let j = row.get("release_verdict").filter(|v| v.is_object()).unwrap_or(row);
-        j.is_object().then(|| lenient_verdict(j))
-    }).collect()).unwrap_or_default();
-    Some(KeeperRecord { whole_green, judged, running })
+    fn default() -> Self { Self { lag_page_after_secs: Self::DEFAULT_LAG_PAGE_AFTER_SECS, min_interval_secs: Self::DEFAULT_MIN_INTERVAL_SECS, follower_tick_secs: Self::DEFAULT_FOLLOWER_TICK_SECS } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub enum FollowFact {
-    Wait { wait_left_s: Option<i64>, why: Option<String> },
+    Wait { why: Option<String> },
+    /// The follower says nothing: it left no record, or no tick of it has ended since `since`. It pages whatever the clock says.
+    Silent { since: Option<u64>, why: String },
     Busy { held_s: Option<i64>, why: Option<String> },
     Follow { candidate: Option<String>, result: String, step: Option<String>, reason: Option<String>, why: Option<String> },
     None { candidate: Option<String>, live: Option<String>, why: Option<String> },
@@ -143,7 +69,10 @@ fn parse_opt_deadline(row: &Value, key: &str) -> Option<Option<i64>> {
 }
 
 /// Read the latest declared `release.follow_enabled=false` settings-door ledger row across `ledgers`.
-pub fn read_declared_follow_pause(ledgers: &[&Path]) -> Result<Option<DeclaredPause>, String> {
+pub fn read_declared_follow_pause(ledgers: &[&Path]) -> Result<Option<DeclaredPause>, String> { read_declared_pause(ledgers, FOLLOW_ENABLED_KEY) }
+
+/// Who turned the switch `key` off, why and since when: its newest settings-door ledger row across `ledgers`, when that sets it off.
+pub fn read_declared_pause(ledgers: &[&Path], key: &str) -> Result<Option<DeclaredPause>, String> {
     let mut newest: Option<(i64, Value)> = None;
     for path in ledgers {
         let raw = match read_regular(path) {
@@ -152,9 +81,9 @@ pub fn read_declared_follow_pause(ledgers: &[&Path]) -> Result<Option<DeclaredPa
             Err(e) => return Err(format!("read {}: {e}", path.display())),
         };
         let text = String::from_utf8(raw).map_err(|e| format!("decode {}: {e}", path.display()))?;
-        for line in text.lines().filter(|l| l.contains(FOLLOW_ENABLED_KEY)) {
+        for line in text.lines().filter(|l| l.contains(key)) {
             let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
-            if row.get("key").and_then(Value::as_str) != Some(FOLLOW_ENABLED_KEY) { continue; }
+            if row.get("key").and_then(Value::as_str) != Some(key) { continue; }
             if let Some(at) = row.get("ts").or_else(|| row.get("since")).and_then(parse_ts_secs) {
                 if newest.as_ref().is_none_or(|(prev, _)| at >= *prev) { newest = Some((at, row)); }
             }
@@ -170,9 +99,8 @@ pub fn read_declared_follow_pause(ledgers: &[&Path]) -> Result<Option<DeclaredPa
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LagInput {
-    pub live: String, pub arrival_at: Option<i64>, pub newest_at: Option<i64>, pub now: i64, pub facts: FollowFact, pub keeper_lock_began: Option<i64>, pub keeper_record: Option<KeeperRecord>,
-    #[serde(default)] pub decided_at: Option<i64>,
-    /// Commits live runs behind main (`git rev-list --count live..main`), for the count backstop; None unread.
+    pub live: String, pub arrival_at: Option<i64>, pub newest_at: Option<i64>, pub now: i64, pub facts: FollowFact,
+    /// Commits live runs behind main (`git rev-list --count live..main`), for the page's text; None unread.
     #[serde(default)] pub behind: Option<u64>,
 }
 
@@ -181,39 +109,21 @@ pub struct LagRecord {
     pub state: LagState, pub release: String, pub arrival_at: Option<i64>, pub age_s: i64, pub newest_age_s: i64, pub stuck_after_s: u64, pub page_after_s: u64,
     #[serde(skip_serializing_if = "Option::is_none")] pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")] pub held_line: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub keeper_pass_s: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub keeper_pass_bound_s: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub keeper_due_s: Option<i64>,
-    /// Why the run's cause was not paged: the keeper published a newer verdict after the run decided ([`stale_cause`]).
-    #[serde(skip_serializing_if = "Option::is_none")] pub stale_cause: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub behind: Option<u64>,
-    #[serde(default, skip_serializing_if = "is_zero")] pub page_after_commits: u64,
+    /// Seconds main has waited for a release that stands ([`Waiting`]); the arrival's age where no release is watched.
+    #[serde(default)] pub waiting_s: i64,
+    /// What one page covers, and the key it is posted under (empty when nothing pages).
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub episode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub key: String,
 }
 
-fn is_zero(v: &u64) -> bool { *v == 0 }
+/// The follower's time backstop: since when main has waited for a release that stands its watch (None: nothing waits), the
+/// release that stood last, and the bar in words.
+#[derive(Debug, Clone, Copy)]
+pub struct Waiting<'a> { pub since: Option<i64>, pub stood: Option<&'a str>, pub bar: &'a str }
 
 impl LagRecord {
     pub fn should_page(&self) -> bool { matches!(self.state, LagState::Stuck | LagState::Breach) }
-}
-
-pub fn keeper_pass_bound(settings: &LagSettings, record: Option<&KeeperRecord>) -> u64 {
-    let floor = settings.lag_keeper_pass_secs;
-    let Some(record) = record else { return floor };
-    if floor == 0 { return 0; }
-    let passes: BTreeMap<(i64, Option<&str>), u64> = record.whole_green.iter().chain(record.judged.iter()).filter(|v| v.whole && v.published_at > v.at).map(|v| ((v.at, v.sha.as_deref()), v.published_at.abs_diff(v.at))).collect();
-    if passes.is_empty() { return floor; }
-    let mut walls: Vec<u64> = passes.values().skip(passes.len().saturating_sub(PASS_WALLS)).copied().collect();
-    walls.sort_unstable();
-    floor.max(if walls.len() > 1 { walls[walls.len() - 2] } else { walls[0] })
-}
-
-pub fn target_start(lock_began: Option<i64>, running: Option<&KeeperRunning>, now: i64) -> Option<i64> {
-    let began = lock_began?;
-    Some(match running { Some(r) if r.at <= now => began.max(r.at), _ => began })
-}
-
-pub fn keeper_wait(arrival: i64, began: i64, pass_bound: u64, tick: u64) -> i64 {
-    2i64.saturating_mul(sat_i64(pass_bound)).saturating_add(sat_i64(tick)).saturating_sub(arrival.saturating_sub(began).max(0))
 }
 
 fn cause(facts: &FollowFact, stuck_after_s: u64) -> Option<String> {
@@ -228,49 +138,27 @@ fn cause(facts: &FollowFact, stuck_after_s: u64) -> Option<String> {
             Some(format!("the deploy of {short} {result} at step {}: {}", step.as_deref().unwrap_or("None"), reason.as_deref().unwrap_or("")))
         }
         FollowFact::None { candidate, live, why } => (!candidate.as_deref().is_some_and(|c| !c.is_empty() && Some(c) == live.as_deref())).then(|| format!("next is none: {}", why_or(why))),
+        FollowFact::Silent { why, .. } => Some(why.clone()),
         FollowFact::Other { name, why } => Some(format!("next is {name}: {}", why_or(why))),
     }
-}
-
-fn is_full_sha(s: &str) -> bool { s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) }
-
-pub fn stale_cause(input: &LagInput) -> Option<String> {
-    let decided = input.decided_at?;
-    let judged = input.keeper_record.as_ref()?.judged.as_ref()?;
-    let sha = judged.sha.as_deref().filter(|s| is_full_sha(s) && *s != input.live)?;
-    (judged.published_at > decided).then(|| format!(
-        "the keeper published main {} at {}, after this run decided at {} from what it had read; the next run decides from that verdict",
-        &sha[..12], fleetd_infra::time::epoch_ts(judged.published_at), fleetd_infra::time::epoch_ts(decided)))
 }
 
 pub fn evaluate_lag(input: &LagInput, settings: &LagSettings) -> LagRecord { evaluate_lag_with_pause(input, settings, true, None) }
 
 pub fn evaluate_lag_with_pause(input: &LagInput, settings: &LagSettings, follow_enabled: bool, pause: Option<&DeclaredPause>) -> LagRecord {
-    evaluate_lag_after_allowance(input, settings, follow_enabled, pause, None)
+    evaluate(input, settings, follow_enabled, pause, None)
 }
 
-/// `allowed_at` is when this follower was first allowed to flip (watch end plus one tick). The time
-/// backstop counts from the later of the land and that allowance. No unreleased arrival means no
-/// time-backstop age, whatever `allowed_at` says: a quiet main is not a stall. A cause still counts
-/// from the land, so a failed deploy is not given the watch's wait. None keeps the land clock: no
-/// mandatory watch, follow switched off, a future arm, or a build that has already missed its own
-/// deadline. An allowance still in the future adds no time-backstop age. The record's `age_s` stays
-/// the land's age. The count backstop is separate and still speaks with no arrival.
-pub fn evaluate_lag_after_allowance(input: &LagInput, settings: &LagSettings, follow_enabled: bool, pause: Option<&DeclaredPause>, allowed_at: Option<i64>) -> LagRecord {
+/// The follower's reading: its time backstop counts from `waiting`, a cause from the land.
+pub fn evaluate_lag_waiting(input: &LagInput, settings: &LagSettings, waiting: Waiting<'_>) -> LagRecord { evaluate(input, settings, true, None, Some(waiting)) }
+
+fn evaluate(input: &LagInput, settings: &LagSettings, follow_enabled: bool, pause: Option<&DeclaredPause>, waiting: Option<Waiting<'_>>) -> LagRecord {
     let (stuck_after, page_after) = (settings.stuck_after_secs(), settings.page_after_secs());
     let (stuck_i, page_i) = (sat_i64(stuck_after), sat_i64(page_after));
     let (age, newest_age) = (input.arrival_at.map_or(0, |a| input.now.saturating_sub(a)), input.newest_at.map_or(0, |n| input.now.saturating_sub(n)));
-    // Not yet allowed: the land can already be older than the bar, and that is the watch, not a stall.
-    // Nothing waiting to release is not an age, even after the watch's allowance has passed.
-    let backstop_age = match (allowed_at, input.arrival_at) {
-        (Some(allowed), _) if allowed > input.now => 0,
-        (_, None) => 0,
-        (Some(allowed), Some(arrival)) => input.now.saturating_sub(arrival.max(allowed)),
-        (None, Some(_)) => age,
-    };
-    let mut out = LagRecord { state: LagState::Ok, release: input.live.clone(), arrival_at: input.arrival_at, age_s: age, newest_age_s: newest_age, stuck_after_s: stuck_after, page_after_s: page_after, reason: None, held_line: None, keeper_pass_s: None, keeper_pass_bound_s: None, keeper_due_s: None, stale_cause: None, behind: input.behind, page_after_commits: settings.lag_page_after_commits };
-    let over_count = settings.lag_page_after_commits > 0 && input.behind.is_some_and(|b| b > settings.lag_page_after_commits);
-    let backstop = backstop_age > page_i || over_count;
+    let since = waiting.map_or(input.arrival_at, |w| w.since);
+    let waiting_s = since.map_or(0, |at| input.now.saturating_sub(at));
+    let mut out = LagRecord { state: LagState::Ok, release: input.live.clone(), arrival_at: input.arrival_at, age_s: age, newest_age_s: newest_age, stuck_after_s: stuck_after, page_after_s: page_after, reason: None, held_line: None, behind: input.behind, waiting_s, episode: String::new(), key: String::new() };
     if !follow_enabled {
         match pause.filter(|p| p.is_active(input.now)) {
             Some(p) => { let l = p.held_line(); (out.state, out.reason, out.held_line) = (LagState::Held, Some(l.clone()), Some(l)); }
@@ -278,25 +166,28 @@ pub fn evaluate_lag_after_allowance(input: &LagInput, settings: &LagSettings, fo
         }
         return out;
     }
-    let mut why = cause(&input.facts, stuck_after);
-    if why.is_some() && matches!(input.facts, FollowFact::None { .. }) {
-        if let Some(stale) = stale_cause(input) { (why, out.stale_cause) = (None, Some(stale)); }
-    }
-    let (scheduled, deploying) = (matches!(input.facts, FollowFact::Wait { wait_left_s: Some(left), .. } if (0..=stuck_i).contains(&left)), why.is_none() && matches!(input.facts, FollowFact::Busy { .. } | FollowFact::Follow { .. }));
-    let lock_began = if (why.is_some() && age > stuck_i) || backstop { input.keeper_lock_began } else { None };
-    let record = lock_began.and(input.keeper_record.as_ref());
-    let began = target_start(lock_began, record.and_then(|r| r.running.as_ref()), input.now);
-    let (held, pass_bound) = (began.map(|b| input.now.saturating_sub(b)).filter(|&h| h >= 0), keeper_pass_bound(settings, record));
-    let due = held.and(input.arrival_at).zip(began).map(|(a, b)| keeper_wait(a, b, pass_bound, settings.follower_tick_secs));
-    let covered = pass_bound > 0 && due.is_some_and(|d| age <= d);
-    if why.is_some() && matches!(input.facts, FollowFact::None { .. }) && covered { why = None; }
-    out.state = if why.is_some() && age > stuck_i { LagState::Stuck } else if backstop && !scheduled && !deploying && !covered { LagState::Breach } else { LagState::Ok };
-    if out.state != LagState::Ok {
-        out.reason = Some(why.unwrap_or_else(|| if backstop_age > page_i { format!("over the backstop release.lag_page_after_s={page_after}") } else {
-            format!("over the backstop release.lag_page_after_commits={}: live is {} commits behind main", settings.lag_page_after_commits, input.behind.unwrap_or(0))
-        }));
-        if let Some(h) = held { (out.keeper_pass_s, out.keeper_pass_bound_s, out.keeper_due_s) = (Some(h), Some(pass_bound), due); }
-    }
+    let silent = matches!(input.facts, FollowFact::Silent { .. });
+    let why = cause(&input.facts, stuck_after).filter(|_| silent || age > stuck_i);
+    let over = waiting_s > page_i;
+    if why.is_none() && !over { return out; }
+    out.state = if why.is_some() { LagState::Stuck } else { LagState::Breach };
+    let twelve = |sha: &str| sha.get(..12).unwrap_or(sha).to_owned();
+    // The time backstop is an episode of its own: a cause told and healed on the way does not use up its page, and a release
+    // that goes out and does not stand opens no new one.
+    (out.episode, out.key) = if let FollowFact::Silent { since, .. } = &input.facts {
+        let since = since.unwrap_or(0);
+        (format!("silent@{since}"), format!("release-lag/{}-silent-{since}", twelve(&input.live)))
+    } else if over {
+        let (stood, since) = (waiting.map_or(Some(input.live.as_str()), |w| w.stood).map_or_else(|| "unproven".to_owned(), twelve), since.unwrap_or(0));
+        (format!("{stood}@{since}"), format!("release-lag/{stood}-{since}"))
+    } else {
+        let arrival = input.arrival_at.unwrap_or(0);
+        (format!("cause:{}@{arrival}", input.live), format!("release-lag/{}-{arrival}-cause", twelve(&input.live)))
+    };
+    out.reason = Some(why.unwrap_or_else(|| match waiting {
+        Some(w) => format!("no release has stood its watch for {} min while main waited, over {} min ({})", waiting_s / 60, page_after / 60, w.bar),
+        None => format!("over the backstop release.lag_page_after_s={page_after}"),
+    }));
     out
 }
 
@@ -332,23 +223,27 @@ pub enum PageStep {
     Send { key: String, episode: String, escalated: bool, first_at: i64, retry_text: Option<String> },
 }
 
+/// How long main has waited when one episode is paged a second and last time: release.lag_escalate_x times the time bar.
 pub fn escalate_after(page_after_s: u64, escalate_x: f64) -> i64 {
     let x = if escalate_x.is_finite() { escalate_x.max(1.0) } else { 1.0 };
     let v = x * page_after_s as f64;
     if v >= i64::MAX as f64 { i64::MAX } else { v as i64 }
 }
 
+/// ONE PAGE AN EPISODE: the time backstop since one standing release, one stuck cause of one live release, or one silence. It
+/// is paged once, and once more when main has waited `escalate_after_s`. A page not known delivered is retried under its own
+/// key with its first text (the chat post is idempotent on the key, so a delivered page is never delivered twice).
 pub fn plan_page(lag: &LagRecord, last: Option<&PageMemory>, now: i64, recipient: &str, escalate_after_s: i64) -> PageStep {
     if !lag.should_page() { return PageStep::Quiet; }
     if recipient.trim().is_empty() { return PageStep::NoRecipient; }
-    let episode = format!("{}@{}", lag.release, lag.arrival_at.map_or_else(|| "none".to_owned(), |a| a.to_string()));
+    let episode = lag.episode.clone();
     let mine = last.filter(|l| l.episode.as_deref() == Some(episode.as_str()));
     let (escalated, retry) = match mine {
         Some(l) if l.delivered => {
-            if l.escalated || lag.age_s < escalate_after_s {
+            if l.escalated || lag.waiting_s < escalate_after_s {
                 return PageStep::Held(format!("paged this episode {}s ago; {}", now.saturating_sub(l.at),
                     if l.escalated { "and its one escalation".to_owned() } else {
-                        format!("it pages once more when the oldest arrival passes {escalate_after_s}s (release.lag_escalate_x times release.lag_page_after_s={})", lag.page_after_s)
+                        format!("it pages once more when main has waited {escalate_after_s}s (release.lag_escalate_x times {}s)", lag.page_after_s)
                     }));
             }
             (true, None)
@@ -359,7 +254,7 @@ pub fn plan_page(lag: &LagRecord, last: Option<&PageMemory>, now: i64, recipient
     match retry {
         Some((key, at, text)) => PageStep::Send { key, episode, escalated, first_at: at, retry_text: Some(text) },
         None => {
-            let key = format!("release-lag/{}-{}{}", lag.release.get(..12).unwrap_or(&lag.release), lag.arrival_at.unwrap_or(0), if escalated { "-x" } else { "" });
+            let key = format!("{}{}", lag.key, if escalated { "-x" } else { "" });
             PageStep::Send { key, episode, escalated, first_at: now, retry_text: None }
         }
     }
@@ -398,74 +293,7 @@ mod hardening_tests {
     use serde_json::json;
 
     #[test]
-    fn read_keeper_record_reads_the_keepers_float_timestamps_and_reads_none_on_nothing_to_read() {
-        let dir = std::env::temp_dir().join(format!("g5-353545-read-keeper-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let path = dir.join("trunk-keeper.json");
-
-        assert!(read_keeper_record(&path).is_none(), "no record reads None");
-        std::fs::write(&path, b"{not json").expect("write");
-        assert!(read_keeper_record(&path).is_none(), "a malformed record reads None");
-        std::fs::write(&path, br#"{"judged": null}"#).expect("write");
-        assert!(read_keeper_record(&path).and_then(|r| r.judged).is_none(), "a record with no judged verdict carries no evidence");
-
-        std::fs::write(&path, serde_json::to_vec(&json!({
-            "v": 2, "running": {"sha": "aafc1b5375260000000000000000000000000000", "at": 1796900000.5},
-            "judged": {"sha": "aafc1b5375260000000000000000000000000000", "at": 1796899700.25, "published_at": 1796900300.75, "whole": true, "stray": "x"},
-        })).unwrap()).expect("write");
-        let rec = read_keeper_record(&path).expect("the keeper's real shape reads");
-        let judged = rec.judged.as_ref().expect("judged");
-        assert_eq!(judged.sha.as_deref(), Some("aafc1b5375260000000000000000000000000000"));
-        assert_eq!((judged.at, judged.published_at), (1796899700, 1796900300), "float timestamps floor to whole seconds");
-        assert!(judged.whole);
-        let running = rec.running.as_ref().expect("running");
-        assert_eq!(running.at, 1796900000);
-
-        std::fs::write(&path, serde_json::to_vec(&json!({
-            "whole_green": [
-                {"release_verdict": {"sha": "1".repeat(40), "at": 1000.5, "published_at": 3000.25, "whole": true}},
-                {"sha": "2".repeat(40), "at": 2000, "published_at": 4500, "whole": true},
-                "not a row",
-            ],
-        })).unwrap()).expect("write");
-        let rec = read_keeper_record(&path).expect("a record of whole_green rows reads");
-        assert_eq!(rec.whole_green.len(), 2, "a row that is not an object is dropped");
-        assert_eq!(rec.whole_green[0].published_at, 3000, "a wrapped row's floats read whole");
-        assert_eq!(rec.whole_green[1].sha.as_deref(), Some("2".repeat(40).as_str()), "a bare row reads");
-
-        // A sha this port cannot use is absent, not empty: `stale_cause` requires a full sha, so a blank one never
-        // quiets a page.
-        std::fs::write(&path, br#"{"judged": {"sha": "", "published_at": 1796900300}}"#).expect("write");
-        let rec = read_keeper_record(&path).expect("a record with a blank sha still reads");
-        assert!(rec.judged.as_ref().expect("judged").sha.is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn keeper_pass_bound_large_span_does_not_overflow() {
-        let rec = KeeperRecord {
-            whole_green: vec![KeeperVerdict {
-                sha: None,
-                at: i64::MIN,
-                published_at: 10,
-                whole: true,
-            }],
-            judged: None,
-            running: None,
-        };
-        assert_eq!(
-            keeper_pass_bound(&LagSettings::default(), Some(&rec)),
-            10i64.abs_diff(i64::MIN)
-        );
-    }
-
-    #[test]
     fn u64_settings_above_i64_max_do_not_wrap_negative() {
-        assert_eq!(keeper_wait(1000, 1000, u64::MAX, 60), i64::MAX);
-        assert_eq!(keeper_wait(1000, 1000, 0, u64::MAX), i64::MAX);
-
         let huge = LagSettings {
             lag_page_after_secs: u64::MAX,
             min_interval_secs: u64::MAX,
@@ -478,8 +306,7 @@ mod hardening_tests {
                 newest_at: Some(1000),
                 now: 1000,
                 facts: FollowFact::Busy { held_s: Some(0), why: None },
-                keeper_lock_began: None,
-                keeper_record: None, decided_at: None, behind: None,
+                behind: None,
             },
             &huge,
         );
@@ -496,8 +323,7 @@ mod hardening_tests {
                     live: Some("a".into()),
                     why: None,
                 },
-                keeper_lock_began: None,
-                keeper_record: None, decided_at: None, behind: None,
+                behind: None,
             },
             &huge,
         );
@@ -517,15 +343,13 @@ mod hardening_tests {
                     live: Some("a".into()),
                     why: Some("no verdict".into()),
                 },
-                keeper_lock_began: Some(i64::MIN),
-                keeper_record: None, decided_at: None, behind: None,
+                behind: None,
             },
             &LagSettings::default(),
         );
         assert_eq!(res.age_s, i64::MAX);
         assert_eq!(res.newest_age_s, i64::MAX);
         assert_eq!(res.state, LagState::Stuck);
-        assert_eq!(res.keeper_pass_s, Some(i64::MAX));
     }
 
     #[test]

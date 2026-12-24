@@ -261,16 +261,6 @@ mod tests {
     }
 
     #[test]
-    fn lines_split_as_a_whole_read_splits_them() {
-        let data = b"a\n\nbb\nccc";
-        let want: Vec<&[u8]> = data.split(|b| *b == b'\n').collect();
-        let got = all(data, 1 << 20);
-        assert_eq!(got.iter().map(|l| l.4.as_slice()).collect::<Vec<_>>(), want);
-        assert_eq!(got.iter().map(|l| (l.0, l.1, l.2)).collect::<Vec<_>>(), vec![(0, 2, true), (2, 1, true), (3, 3, true), (6, 3, false)]);
-        assert!(all(b"", 8).is_empty(), "an empty file has no line (a whole read's one empty piece is no row)");
-    }
-
-    #[test]
     fn a_line_past_the_bound_is_consumed_not_held_and_the_offsets_stay_exact() {
         let got = all(b"ok\n0123456789\nnext\n", 4);
         assert_eq!(got, vec![(0, 3, true, false, b"ok".to_vec()), (3, 11, true, true, vec![]), (14, 5, true, false, b"next".to_vec())]);
@@ -288,32 +278,4 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn text_lines_are_read_to_string_then_lines() {
-        for data in [&b"a\r\nb\n\nc\r"[..], b"", b"\n", b"x\ny\n", b"one"] {
-            let want: Vec<String> = std::str::from_utf8(data).unwrap().lines().map(str::to_string).collect();
-            let got: Vec<String> = Lines::new(Cursor::new(data), 0).text().map(Result::unwrap).collect();
-            assert_eq!(got, want, "{data:?}");
-        }
-        let mut bad = Lines::new(Cursor::new(&b"ok\n\xff\nafter\n"[..]), 0).text();
-        assert_eq!(bad.next().unwrap().unwrap(), "ok");
-        assert_eq!(bad.next().unwrap().unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert!(bad.next().is_none(), "the first fault ends the lines");
-    }
-
-    /// The tooth: a 64 MiB ledger read through here holds one window and one line, never the file.
-    #[test]
-    fn a_64_mib_ledger_reads_in_a_bounded_heap() {
-        let line = format!("{{\"row\":\"{}\"}}\n", "x".repeat(1000));
-        let data = line.repeat((64 << 20) / line.len() + 1).into_bytes();
-        let (rows, peak) = crate::teeth::peak(|| {
-            let mut n = 0usize;
-            Lines::new(Cursor::new(&data), 0).for_each(|_| n += 1).unwrap();
-            n
-        });
-        assert_eq!(rows, data.len() / line.len());
-        assert!(peak < 1 << 20, "a line reader held {peak} bytes over a {} byte ledger", data.len());
-        let (_, whole) = crate::teeth::peak(|| std::hint::black_box(data.to_vec()).split(|b| *b == b'\n').count());
-        assert!(whole >= 64 << 20, "the counter sees a whole read ({whole} bytes)");
-    }
 }

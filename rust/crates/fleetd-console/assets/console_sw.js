@@ -1,0 +1,30 @@
+const CARD = /^[A-Za-z0-9_.:-]{1,128}$/;
+const target = (card) => (typeof card === "string" && CARD.test(card) ? "/on-you?card=" + encodeURIComponent(card) : "/on-you");
+
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
+
+self.addEventListener("push", (event) => {
+  // Always show something: a push that shows nothing costs the phone's trust in this subscription.
+  let sent = {};
+  try { sent = event.data?.json() ?? {}; } catch { /* not ours to read: the default text below is shown */ }
+  const card = typeof sent?.card === "string" && CARD.test(sent.card) ? sent.card : null;
+  event.waitUntil(self.registration.showNotification("fleet", {
+    body: sent?.kind === "test" ? "Test: this device gets fleet's messages." : "A card is waiting on you.",
+    icon: "/icon-192.png",
+    badge: "/icon-192.png",
+    tag: card ? "card:" + card : "fleet",
+    renotify: true,
+    data: { card },
+  }));
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const url = new URL(target(event.notification.data?.card), self.location.origin).href;
+  event.waitUntil((async () => {
+    // Only a page already on this very card is brought forward. Any other console page is left alone: it may hold a draft.
+    const open = (await self.clients.matchAll({ type: "window", includeUncontrolled: true })).find((c) => c.url === url);
+    return open ? open.focus() : self.clients.openWindow(url);
+  })());
+});

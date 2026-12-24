@@ -184,6 +184,29 @@ fn argv_overrides_ssh(argv: &[String]) -> bool {
 /// `Include`s) contains any `Match ... exec` / `!exec` line. Fail-closed (returns true) on unreadable or symlinked
 /// files, directory wildcards, bracket globs, `~otheruser` includes, quoted paths split across tokens, or depth/file caps.
 pub fn config_has_match_exec(roots: &[(std::path::PathBuf, std::path::PathBuf)], home: &std::path::Path) -> bool {
+    config_has_match_exec_by(roots, home, (0, std::path::Path::new("/")))
+}
+
+/// The file a symlinked ssh config names, when `owner` (root, for the real check) alone could have made that link and could
+/// change what it names: every folder from `under` (`/`) down to the link, and down to the target, is a real folder of
+/// `owner`'s that no one else may write, so no symlink on either way can be turned after this read; the link is `owner`'s and
+/// the target its closed plain file, one hop away. A distribution ships such links (systemd's
+/// `/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf`), ssh follows them, and refusing them read every ssh push as UNKNOWN.
+fn owned_link_target(link: &std::path::Path, (owner, under): (u32, &std::path::Path)) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let stat = |p: &std::path::Path| std::fs::symlink_metadata(p).ok().filter(|m| m.uid() == owner);
+    let closed = |m: &std::fs::Metadata| m.mode() & 0o022 == 0;
+    let way_ok = |p: &std::path::Path| {
+        p.starts_with(under) && p.ancestors().skip(1).take_while(|a| a.starts_with(under)).all(|a| stat(a).is_some_and(|m| m.is_dir() && closed(&m)))
+    };
+    if !way_ok(link) || !stat(link)?.file_type().is_symlink() {
+        return None;
+    }
+    let target = link.parent()?.join(std::fs::read_link(link).ok()?);
+    (way_ok(&target) && stat(&target).is_some_and(|m| m.is_file() && closed(&m))).then_some(target)
+}
+
+fn config_has_match_exec_by(roots: &[(std::path::PathBuf, std::path::PathBuf)], home: &std::path::Path, trust: (u32, &std::path::Path)) -> bool {
     use std::path::PathBuf;
     fn wild(pat: &[u8], name: &[u8]) -> bool {
         match (pat.first(), name.first()) {
@@ -203,7 +226,8 @@ pub fn config_has_match_exec(roots: &[(std::path::PathBuf, std::path::PathBuf)],
         if !seen.insert(file.clone()) {
             continue;
         }
-        let text = match fleetd_infra::fs::read_regular(&file) {
+        let real = owned_link_target(&file, trust);
+        let text = match fleetd_infra::fs::read_regular(real.as_deref().unwrap_or(&file)) {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return true,
@@ -460,35 +484,125 @@ fn count_matches(re: &Regex, blob: &[u8]) -> BTreeMap<String, usize> {
     counts
 }
 
-fn host_paths(repo: &Repo, blobs: &[(String, String, usize)], base: &[String]) -> Result<Vec<(String, String)>, String> {
-    let re = hostpath_re();
-    let oids = blobs.iter().map(|b| b.0.clone()).collect();
-    let read = super::git::batch_blobs(repo, &oids)?;
-    let mut hits = Vec::new();
-    for (sha, path, _) in blobs {
-        let blob = read.get(sha).ok_or("object read failed")?;
-        let found = count_matches(&re, blob);
-        if found.is_empty() {
+/// One host path in an outgoing blob: the blob, the file and line it stands on.
+struct Hit {
+    blob: String,
+    path: String,
+    line: usize,
+}
+
+/// Resolve `{b}:{path}` across every advertised `base` tip in ONE `cat-file --batch-check`, deduplicate
+/// held blob OIDs, fetch any not already in `already_read` in at most ONE `cat-file --batch`, and return
+/// `path -> (match -> max count across base tips)`.
+fn held_allowed(
+    repo: &Repo,
+    paths: &BTreeSet<&str>,
+    base: &[String],
+    already_read: &BTreeMap<String, Vec<u8>>,
+    re: &Regex,
+) -> Result<BTreeMap<String, BTreeMap<String, usize>>, String> {
+    let mut allowed_by_path: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    if paths.is_empty() || base.is_empty() {
+        return Ok(allowed_by_path);
+    }
+    let mut specs: Vec<&str> = Vec::with_capacity(paths.len() * base.len());
+    let mut feed = String::new();
+    for &path in paths {
+        // A path containing CR/LF cannot sit safely on one line-delimited batch-check record; skip it
+        // fail-closed so its allowed count stays 0 rather than misaligning the batch output.
+        if path.contains(['\n', '\r']) {
             continue;
         }
-        let mut allowed: BTreeMap<String, usize> = BTreeMap::new();
         for b in base {
-            if let Some(held) = super::git::blob(repo, &format!("{b}:{path}")) {
-                for (text, n) in count_matches(&re, &held) {
-                    let e = allowed.entry(text).or_insert(0);
+            specs.push(path);
+            feed.push_str(b);
+            feed.push(':');
+            feed.push_str(path);
+            feed.push('\n');
+        }
+    }
+    if specs.is_empty() {
+        return Ok(allowed_by_path);
+    }
+    let o = repo.git_in(&["cat-file", "--batch-check=%(objectname) %(objecttype)"], Some(feed.as_bytes()));
+    if !o.ok() {
+        return Err("object listing failed".into());
+    }
+    if !o.out.ends_with(b"\n") {
+        return Err("unreadable object listing".into());
+    }
+    let lines: Vec<&[u8]> = o.out[..o.out.len() - 1].split(|&b| b == b'\n').collect();
+    if lines.len() != specs.len() {
+        return Err("unreadable object listing".into());
+    }
+    let mut path_oids: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut needed_oids: BTreeSet<String> = BTreeSet::new();
+    for (&path, line) in specs.iter().zip(lines) {
+        if let Some((oid, "blob")) = std::str::from_utf8(line).ok().and_then(|s| s.split_once(' ')) {
+            if is_sha(oid) {
+                if !already_read.contains_key(oid) {
+                    needed_oids.insert(oid.to_owned());
+                }
+                path_oids.entry(path).or_default().insert(oid.to_owned());
+            }
+        }
+    }
+    let held_read = super::git::batch_blobs(repo, &needed_oids)?;
+    let mut oid_counts: BTreeMap<&str, BTreeMap<String, usize>> = BTreeMap::new();
+    for oids in path_oids.values() {
+        for oid in oids {
+            if oid_counts.contains_key(oid.as_str()) {
+                continue;
+            }
+            let blob = held_read.get(oid).or_else(|| already_read.get(oid)).ok_or("object read failed")?;
+            oid_counts.insert(oid.as_str(), count_matches(re, blob));
+        }
+    }
+    for (&path, oids) in &path_oids {
+        let entry = allowed_by_path.entry(path.to_owned()).or_default();
+        for oid in oids {
+            if let Some(counts) = oid_counts.get(oid.as_str()) {
+                for (text, &n) in counts {
+                    let e = entry.entry(text.clone()).or_insert(0);
                     *e = (*e).max(n);
                 }
             }
         }
+    }
+    Ok(allowed_by_path)
+}
+
+fn host_paths(repo: &Repo, blobs: &[(String, String, usize)], base: &[String]) -> Result<Vec<Hit>, String> {
+    let re = hostpath_re();
+    let oids = blobs.iter().map(|b| b.0.clone()).collect();
+    let read = super::git::batch_blobs(repo, &oids)?;
+    let mut candidates: Vec<(&str, &str, &[u8])> = Vec::new();
+    let mut matching_paths: BTreeSet<&str> = BTreeSet::new();
+    for (sha, path, _) in blobs {
+        let blob = read.get(sha).ok_or("object read failed")?;
+        if re.is_match(&String::from_utf8_lossy(blob)) {
+            candidates.push((sha.as_str(), path.as_str(), blob.as_slice()));
+            matching_paths.insert(path.as_str());
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let allowed_by_path = held_allowed(repo, &matching_paths, base, &read, &re)?;
+    let mut hits = Vec::new();
+    for (sha, path, blob) in candidates {
+        let allowed = allowed_by_path.get(path);
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-        for m in re.find_iter(&String::from_utf8_lossy(blob)) {
+        let body = String::from_utf8_lossy(blob);
+        for m in re.find_iter(&body) {
             let text = m.as_str().to_owned();
             let n = seen.entry(text.clone()).or_insert(0);
             *n += 1;
-            if *n <= allowed.get(&text).copied().unwrap_or(0) {
+            if *n <= allowed.and_then(|a| a.get(&text)).copied().unwrap_or(0) {
                 continue;
             }
-            hits.push((path.clone(), text));
+            let line = body[..m.start()].matches('\n').count() + 1;
+            hits.push(Hit { blob: sha.to_owned(), path: path.to_owned(), line });
             if hits.len() >= 20 {
                 return Ok(hits);
             }
@@ -497,15 +611,46 @@ fn host_paths(repo: &Repo, blobs: &[(String, String, usize)], base: &[String]) -
     Ok(hits)
 }
 
+/// The command that sends the push once the path is out of the file: an amend when the pushed tip brought the blob, else a
+/// fixup folded into the outgoing commit that did, since a later commit leaves the path in the history it pushes.
+fn cure(repo: &Repo, tip: &str, base: &[String], blob: &str) -> String {
+    let feed: String = base.iter().map(|s| format!("^{s}\n")).collect();
+    let o = repo.git_in(&["log", "--reverse", "--format=%H", &format!("--find-object={blob}"), "--stdin", tip], Some(feed.as_bytes()));
+    let text = o.text();
+    match text.lines().next().filter(|c| o.ok() && is_sha(c) && *c != tip) {
+        Some(c) => {
+            let c = &c[..12];
+            let from = if repo.git(&["rev-parse", "-q", "--verify", &format!("{c}^")]).ok() { format!("{c}^") } else { "--root".to_owned() };
+            format!("git commit -a --fixup={c} && GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash {from} && git push")
+        }
+        None => "git commit -a --amend --no-edit && git push".to_owned(),
+    }
+}
+
 fn clip(s: &str) -> String {
     if s.chars().count() <= HIT_CLIP { s.to_owned() } else { format!("{}...", s.chars().take(HIT_CLIP).collect::<String>()) }
 }
 
-/// `fleetd commit-guard hostpath --pre-push [remote [url]]`, the pre-push ref lines on stdin.
+/// The address a push goes to, and who can read it. The remote's name is not given back: in a push by address it is the
+/// address, which can hold a name or a login, and what this rung says is pasted into rooms.
+fn readers(args: &[String], repo: &Repo) -> (Option<String>, &'static str, String) {
+    let remote = args.get(1).cloned().or_else(|| repo.var("FAB_HOSTPATH_REMOTE")).unwrap_or_else(|| "origin".into());
+    let url = args.get(2).cloned().or_else(|| remote_push_url(repo, &remote));
+    let (state, why) = visibility_in(repo, url.as_deref());
+    (url, state, why)
+}
+
+/// `fleetd commit-guard hostpath --pre-push [remote [url]]`, the pre-push ref lines on stdin. `--readers [remote [url]]` says
+/// this rung's answer alone, for the push's other scan (hooks.rs PUSH): PRIVATE, PUBLIC, or "UNKNOWN: why".
 pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Write) -> i32 {
     let repo = &repo.original_objects();
+    if args.first().map(String::as_str) == Some("--readers") && args.len() <= 3 {
+        let (_, state, why) = readers(args, repo);
+        let _ = if why.is_empty() { writeln!(err, "{state}") } else { writeln!(err, "{state}: {why}") };
+        return 0;
+    }
     if args.first().map(String::as_str) != Some("--pre-push") || args.len() > 3 {
-        let _ = writeln!(err, "usage: fleetd commit-guard hostpath --pre-push [remote [url]]  (run by the fab pre-push guard; stdin = git pre-push ref lines)");
+        let _ = writeln!(err, "usage: fleetd commit-guard hostpath --pre-push|--readers [remote [url]]  (run by the fab pre-push guard; stdin = git pre-push ref lines)");
         return 2;
     }
     let mut raw = String::new();
@@ -537,17 +682,16 @@ pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Wr
     if tips.is_empty() {
         return 0;
     }
-    let remote = args.get(1).cloned().or_else(|| repo.var("FAB_HOSTPATH_REMOTE")).unwrap_or_else(|| "origin".into());
-    let url = args.get(2).cloned().or_else(|| remote_push_url(repo, &remote));
-    let (state, why) = visibility_in(repo, url.as_deref());
-    let evidence = format!("remote {remote}: visibility {state}");
+    let (url, state, why) = readers(args, repo);
+    let evidence = format!("the remote you named: visibility {state}");
     if state == "PRIVATE" {
-        let _ = writeln!(err, "{TAG} remote {remote} is private — host-path scan skipped");
+        let _ = writeln!(err, "{TAG} the remote you named is private — host-path scan skipped");
         let _ = writeln!(err, "{TAG} {evidence}");
         return 0;
     }
     let (base, base_why) = advertised_base(repo, url.as_deref());
-    let mut hits = Vec::new();
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut from_tip = None;
     let mut scanned = 0;
     for tip in &tips {
         let blobs = match outgoing_blobs(repo, tip, &base) {
@@ -559,7 +703,12 @@ pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Wr
         };
         scanned += blobs.len();
         match host_paths(repo, &blobs, &base) {
-            Ok(h) => hits.extend(h),
+            Ok(h) => {
+                if !h.is_empty() {
+                    from_tip.get_or_insert(tip);
+                }
+                hits.extend(h);
+            }
             Err(e) => {
                 let _ = writeln!(err, "{TAG} REFUSED: push scan failed — {e}");
                 return 2;
@@ -567,7 +716,7 @@ pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Wr
         }
     }
     if let Some(w) = base_why {
-        let _ = writeln!(err, "{TAG} note: full scan: {remote}: {w} — every blob reachable from the pushed tips is read");
+        let _ = writeln!(err, "{TAG} note: full scan: {w} — every blob reachable from the pushed tips is read");
     }
     let _ = writeln!(err, "{TAG} {evidence}");
     if hits.is_empty() {
@@ -576,11 +725,18 @@ pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Wr
     }
     let n = hits.len();
     let more = if n > NAMED_N { format!(" — +{} more match{}", n - NAMED_N, if n - NAMED_N != 1 { "es" } else { "" }) } else { String::new() };
-    let _ = writeln!(err, "{TAG} REFUSED: {n} host-path match{} in outgoing push{more}", if n != 1 { "es" } else { "" });
-    for (rel, m) in hits.iter().take(NAMED_N) {
-        let _ = writeln!(err, "{TAG}   {}: {}", clip(rel), clip(m));
+    // Pasted into rooms: the file as it may be shown, its line, and nothing of what stands there.
+    let mask = super::rail_private_name::Mask::of(repo);
+    let path_re = hostpath_re();
+    let at = |h: &Hit| format!("{}:{}", clip(&super::git::show(path_re.replace_all(&mask.shown(&h.path), "<host-path>").as_bytes())), h.line);
+    // The friction ledger keeps this first line, so the file, the line and the command stand on it.
+    let way = cure(repo, from_tip.map_or("HEAD", String::as_str), &base, &hits[0].blob);
+    let _ = writeln!(err, "{TAG} REFUSED: {n} host-path match{} in outgoing push{more}; {}: take the path out, then `{way}`",
+        if n != 1 { "es" } else { "" }, at(&hits[0]));
+    for h in hits.iter().take(NAMED_N) {
+        let _ = writeln!(err, "{TAG}   {}: a host path", at(h));
     }
-    let dest = if state == "PUBLIC" { "a PUBLIC remote".to_owned() } else { format!("{remote}: visibility UNKNOWN ({why}), treated as public") };
+    let dest = if state == "PUBLIC" { "a PUBLIC remote".to_owned() } else { format!("the remote you named: visibility UNKNOWN ({why}), treated as public") };
     let _ = writeln!(err, "{TAG} these match a host filesystem-path pattern and must not be pushed to {dest}");
     let _ = writeln!(err, "{TAG} false positive? {SKIP_ENV}=1 skips this scan for one push, honoured only under the bypass lease naming it (land.bnw_lease skips=)");
     1
@@ -700,11 +856,45 @@ mod tests {
         w(root.join("etc/ssh_config"), "");
         assert!(!config_has_match_exec(&roots, &home));
 
-        // Symlinked config file fails closed (read_regular refuses symlinks).
-        let target = root.join("real.conf");
-        w(target.clone(), "Host github.com\n  Hostname github.com\n");
-        std::os::unix::fs::symlink(&target, user.join("config.d/link.conf")).unwrap();
-        assert!(config_has_match_exec(&roots, &home));
+        // A symlinked config file is read only when its owner is the trusted one, on a closed folder and target; else it
+        // fails closed (read_regular refuses symlinks). What it names is scanned like any other file.
+        use std::os::unix::fs::PermissionsExt;
+        let me = (fleetd_infra::fs::current_uid(), root.as_path());
+        let mode = |p: &std::path::Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let (vendor, dropin) = (root.join("vendor"), user.join("config.d"));
+        std::fs::create_dir_all(&vendor).unwrap();
+        let target = vendor.join("real.conf");
+        w(target.clone(), "Host unix/*\n  ProxyCommand /usr/lib/proxy %h\n");
+        std::os::unix::fs::symlink(&target, dropin.join("link.conf")).unwrap();
+        for dir in [&root, &home, &user, &dropin, &vendor] {
+            mode(dir, 0o755);
+        }
+        mode(&target, 0o644);
+        assert!(config_has_match_exec_by(&roots, &home, (me.0 + 1, me.1)), "a link of another owner fails closed");
+        assert!(!config_has_match_exec_by(&roots, &home, me), "a closed link of the trusted owner is read");
+        w(target.clone(), "Match host github.com exec true\n");
+        assert!(config_has_match_exec_by(&roots, &home, me), "what the link names is scanned");
+        w(target.clone(), "Host github.com\n");
+        for open in [&vendor, &dropin, &target, &user, &root] {
+            let was = std::fs::metadata(open).unwrap().permissions();
+            mode(open, was.mode() & 0o777 | 0o022);
+            assert!(config_has_match_exec_by(&roots, &home, me), "others may write {}", open.display());
+            std::fs::set_permissions(open, was).unwrap();
+        }
+        assert!(!config_has_match_exec_by(&roots, &home, me));
+        // A symlink higher on either way could be turned between this read and ssh's own: the way in, then the way to the target.
+        std::os::unix::fs::symlink(&dropin, root.join("door")).unwrap();
+        w(root.join("etc/ssh_config"), &format!("Include {}\n", root.join("door/link.conf").display()));
+        assert!(config_has_match_exec_by(&roots, &home, me), "a link reached through a symlinked folder fails closed");
+        w(root.join("etc/ssh_config"), "");
+        assert!(!config_has_match_exec_by(&roots, &home, me));
+        std::os::unix::fs::symlink(&vendor, root.join("vendor-door")).unwrap();
+        std::os::unix::fs::symlink(root.join("vendor-door/real.conf"), dropin.join("far.conf")).unwrap();
+        assert!(config_has_match_exec_by(&roots, &home, me), "a target reached through a symlinked folder fails closed");
+        std::fs::remove_file(dropin.join("far.conf")).unwrap();
+        assert!(!config_has_match_exec_by(&roots, &home, me));
+        std::os::unix::fs::symlink(dropin.join("link.conf"), dropin.join("two-hops.conf")).unwrap();
+        assert!(config_has_match_exec_by(&roots, &home, me), "a link to a link fails closed");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -795,6 +985,129 @@ mod tests {
         assert_eq!(remote_push_url(&repo, "origin"), None);
         assert_eq!(remote_push_url(&repo, "missing"), None);
         assert_eq!(remote_push_url(&repo, "--all"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_push_batches_held_blob_reads_and_refuses_last_of_many_files() {
+        let root = std::env::temp_dir().join(format!("hostpath-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (remote, work, trace) = (root.join("remote.git"), root.join("work"), root.join("trace.jsonl"));
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        let make_repo = |dir: &std::path::Path| {
+            let mut r = Repo::at(dir);
+            r.env.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
+            r.env.push(("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()));
+            r
+        };
+        let r_remote = make_repo(&remote);
+        assert!(r_remote.git(&["init", "-q", "--bare", "-b", "main"]).ok());
+        let mut repo = make_repo(&work);
+        let git = |r: &Repo, args: &[&str]| {
+            let o = r.git(&[&["-c", "user.name=Ann", "-c", "user.email=ann@example.com"], args].concat());
+            assert!(o.ok(), "git {:?} failed: {}", args, o.err_text());
+            o.text()
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        let remote_url = remote.to_string_lossy().into_owned();
+        git(&repo, &["remote", "add", "origin", &remote_url]);
+
+        let hp = |top: &str, who: &str, tail: &str| format!("/{top}/{who}/{tail}");
+        let existing = hp("home", "existing", "dir/");
+        let existing_bin = hp("home", "existing", "bin/");
+        let planted_match = hp("Users", "planted", "");
+        let planted = hp("Users", "planted", "secret/");
+
+        // Seed 35 files on remote across 3 advertised base branches:
+        // - 32 regular files + 1 path with spaces + 1 binary/CRLF file + 1 last file with spaces & colon.
+        let put = |rel: &str, bytes: &[u8]| {
+            let p = work.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, bytes).unwrap();
+        };
+        for i in 0..32 {
+            put(&format!("f{i:02}.txt"), format!("base {existing}\n").as_bytes());
+        }
+        put("dir with space/sp file.txt", format!("space {existing}\n").as_bytes());
+        let mut bin_base = b"\x00\xff\xfe\r\n".to_vec();
+        bin_base.extend_from_slice(format!("{existing_bin}\r\n").as_bytes());
+        put("bin.dat", &bin_base);
+        let last_path = "z_last_dir/z last:file.txt";
+        put(last_path, format!("pre {existing}\n").as_bytes());
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+
+        // Second advertised branch deletes `last_path` (exercises `<spec> missing` with spaces & colon).
+        git(&repo, &["checkout", "-q", "-b", "b1"]);
+        git(&repo, &["rm", "-q", last_path]);
+        git(&repo, &["commit", "-q", "-m", "drop last"]);
+        git(&repo, &["push", "-q", "origin", "b1"]);
+
+        // Third advertised branch replaces `bin.dat` with an empty blob (`size == 0`).
+        git(&repo, &["checkout", "-q", "-b", "b2", "main"]);
+        put("bin.dat", b"");
+        git(&repo, &["add", "bin.dat"]);
+        git(&repo, &["commit", "-q", "-m", "empty bin"]);
+        git(&repo, &["push", "-q", "origin", "b2"]);
+
+        // Outgoing commit on main modifies all 35 files (keeping only pre-existing allowed paths on 0..33,
+        // adding a brand-new empty file, and planting a NEW host path in the 35th/last file on line 3).
+        git(&repo, &["checkout", "-q", "main"]);
+        for i in 0..32 {
+            put(&format!("f{i:02}.txt"), format!("base {existing}\nharmless {i}\n").as_bytes());
+        }
+        put("dir with space/sp file.txt", format!("space {existing}\nmore\n").as_bytes());
+        let mut bin_out = bin_base.clone();
+        bin_out.extend_from_slice(b"tail\r\n");
+        put("bin.dat", &bin_out);
+        put("new_empty.txt", b"");
+        let mut last_out = format!("pre {existing}\r\n").into_bytes();
+        last_out.extend_from_slice(b"\x00\xff\r\n");
+        last_out.extend_from_slice(format!("leak {planted}\r\n").as_bytes());
+        put(last_path, &last_out);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "outgoing"]);
+
+        let new_tip = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+        let old_tip = git(&repo, &["rev-parse", "HEAD~1"]).trim().to_owned();
+        let stdin_lines = format!("refs/heads/main {new_tip} refs/heads/main {old_tip}\n");
+
+        repo.env.push(("GIT_TRACE2_EVENT".into(), trace.to_string_lossy().into_owned()));
+        let _ = std::fs::remove_file(&trace);
+        let args: Vec<String> = ["--pre-push", "origin", &remote_url].iter().map(|s| (*s).to_owned()).collect();
+        let mut err = Vec::new();
+        let rc = main(&args, &repo, &mut stdin_lines.as_bytes(), &mut err);
+        let err_text = String::from_utf8_lossy(&err);
+
+        // 1. Last of 35+ files must still be refused with the exact finding.
+        assert_eq!(rc, 1, "expected refusal on last file: {err_text}");
+        assert!(err_text.contains("[fab hostpath] REFUSED: 1 host-path match in outgoing push"), "{err_text}");
+        assert!(err_text.contains(&format!("{last_path}:3")), "{err_text}");
+        assert!(!err_text.contains(&planted_match), "{err_text}");
+
+        // 2. Parse GIT_TRACE2_EVENT start events and prove 0 `git cat-file blob` spawns and bounded `--batch`.
+        let trace_raw = std::fs::read_to_string(&trace).expect("trace2 log");
+        let mut starts: Vec<Vec<String>> = Vec::new();
+        for line in trace_raw.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            if v.get("event").and_then(|e| e.as_str()) == Some("start") {
+                if let Some(argv) = v.get("argv").and_then(|a| a.as_array()) {
+                    starts.push(argv.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect());
+                }
+            }
+        }
+        let cat_file_blob = starts.iter().filter(|a| a.iter().any(|x| x == "cat-file") && a.iter().any(|x| x == "blob")).count();
+        let cat_file_batch = starts.iter().filter(|a| a.iter().any(|x| x == "cat-file") && a.iter().any(|x| x == "--batch")).count();
+        let cat_file_total = starts.iter().filter(|a| a.iter().any(|x| x == "cat-file")).count();
+        assert_eq!(cat_file_blob, 0, "must spawn 0 `git cat-file blob` processes, saw {cat_file_blob} (total cat-file={cat_file_total})");
+        assert!((1..=2).contains(&cat_file_batch), "expected 1..=2 `git cat-file --batch` spawns, saw {cat_file_batch}");
+        assert!(cat_file_total <= 5, "expected O(1) cat-file spawns (<=5), saw {cat_file_total}");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

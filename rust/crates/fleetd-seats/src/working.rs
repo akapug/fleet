@@ -52,17 +52,8 @@ pub(crate) fn in_flight_with_counters(
     bars: Bars,
     preloaded_counters: Option<&Map<String, Value>>,
 ) -> Option<String> {
-    let home = record.get("config_home").and_then(Value::as_str).filter(|h| !h.is_empty());
-    let transcript = home.and_then(|h| crate::facts::newest_transcript(h, session));
-    if let Some(path) = &transcript {
-        // Only a mid-turn record dated after the turn end: a fold or a resume writes a prompt or a tool result the seat
-        // never answers, and such a record is older than the turn end its hooks recorded since.
-        if let Some(Ending::Mid(what, Some(at))) = ending(path, bars.tail_bytes) {
-            if at > ended {
-                return Some(format!("its transcript's newest record, {} ago, is mid-turn ({what})", age((now - at).max(0.0))));
-            }
-        }
-    }
+    let transcript = transcript_of(record, session);
+    if let Some(why) = transcript.as_deref().and_then(|p| goes_on(p, ended, now, bars.tail_bytes)) { return Some(why); }
     if bars.write_s > 0.0 {
         if let Some(why) = hook_call_after(global, session, ended, now, bars.write_s, preloaded_counters) {
             return Some(why);
@@ -81,6 +72,47 @@ pub(crate) fn in_flight_with_counters(
         }
     }
     tool_process(proc_root, pid).map(|(child, head)| format!("a live tool process of its own runs (pid {child}: {head})"))
+}
+
+fn transcript_of(record: &Map<String, Value>, session: &str) -> Option<PathBuf> {
+    let home = record.get("config_home").and_then(Value::as_str).filter(|h| !h.is_empty())?;
+    crate::facts::newest_transcript(home, session)
+}
+
+/// Signal 1: the seat's own conversation went on after the turn end its hooks recorded.
+fn goes_on(transcript: &Path, ended: f64, now: f64, tail_bytes: u64) -> Option<String> {
+    // Only a mid-turn record dated after the turn end: a fold or a resume writes a prompt or a tool result the seat
+    // never answers, and such a record is older than the turn end its hooks recorded since.
+    match ending(transcript, tail_bytes)? {
+        Ending::Mid(what, Some(at)) if at > ended => Some(format!("its transcript's newest record, {} ago, is mid-turn ({what})", age(now.max(at) - at))),
+        _ => None,
+    }
+}
+
+/// Whether the seat's own conversation, helpers and background work aside, ran on after the turn end at `ended`.
+pub(crate) fn own_work_after(record: &Map<String, Value>, session: &str, counters: &Map<String, Value>, ended: f64, now: f64, bars: Bars) -> bool {
+    counters.get("call-at").and_then(Value::as_f64).is_some_and(|at| at > ended && now - at <= bars.write_s)
+        || transcript_of(record, session).is_some_and(|p| goes_on(&p, ended, now, bars.tail_bytes).is_some())
+}
+
+/// Whether a turn of the seat ENDED after `after`, by the one record its family keeps: Claude Code's transcript
+/// where the seat has one, else the turn end fleet's own hooks dated (agy, Devin:
+/// [`crate::gather::hook_turn_ended`]). Neither read: None, which clears nothing. In a transcript, a main-chain
+/// reply that stopped as a turn does, its own timestamp later than `after`; an API error ends a turn without
+/// completing one, and a helper's reply is not the seat's.
+pub(crate) fn turn_completed_after(global: &Path, record: &Map<String, Value>, session: &str, after: f64, now: f64, tail_bytes: u64) -> Option<f64> {
+    let Some(transcript) = transcript_of(record, session) else {
+        return crate::gather::hook_turn_ended(global, session, now).filter(|at| *at > after);
+    };
+    let lines = crate::gather::tail_lines(&transcript, tail_bytes)?;
+    lines.iter().rev().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find_map(|rec| {
+        let flag = |k: &str| rec.get(k).and_then(Value::as_bool).unwrap_or(false);
+        if rec.get("type").and_then(Value::as_str) != Some("assistant") || flag("isSidechain") || flag("isApiErrorMessage") { return None; }
+        let stop = rec.get("message").and_then(|m| m.get("stop_reason")).and_then(Value::as_str);
+        if !matches!(stop, Some("end_turn" | "stop_sequence" | "max_tokens")) { return None; }
+        let at = rec.get("timestamp").and_then(Value::as_str).and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339)?.as_unix_f64();
+        (at > after).then_some(at)
+    })
 }
 
 
@@ -212,7 +244,8 @@ fn hook_call_after(
 
 /// A subagent transcript (`<project>/<session>/subagents/*.jsonl`) written after the turn end and within `window`.
 fn subagent_write_after(transcript: &Path, ended: f64, now: f64, window: f64) -> Option<String> {
-    let folder = transcript.with_extension("").join("subagents");
+    let session = transcript.file_name()?.to_str().and_then(fleetd_infra::transcript::stem)?;
+    let folder = transcript.with_file_name(session).join("subagents");
     let mut newest: Option<(f64, String)> = None;
     for entry in std::fs::read_dir(&folder).ok()?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -439,6 +472,24 @@ fn argv(proc_root: &Path, pid: i64) -> Vec<String> {
 /// a `call_<hex>.sh` or `repl_<uuid>.sh` script.
 fn tool_shell(command: &str) -> bool {
     command.contains("/shell-snapshots/snapshot-") || command.contains("/hub-cost/scripts/") || crate::wake::waiters::wrapper_end(command).is_some()
+}
+
+/// Every tool shell under `pid` and each process below it, with its start time. Claude Code ends them itself on /exit and
+/// SIGTERM; a SIGKILL of it leaves them running with nobody to read them (scripts/helper-resume-toy).
+pub fn tool_trees(proc_root: &Path, pid: i64) -> Vec<(i32, u64)> {
+    let (mut todo, mut seen, mut found) = (vec![(pid, false)], BTreeSet::from([pid]), Vec::new());
+    while let Some((at, inside)) = todo.pop() {
+        if seen.len() > TREE_MAX { break; }
+        for child in children(proc_root, at) {
+            if !seen.insert(child) { continue; }
+            let inside = inside || tool_shell(&argv(proc_root, child).join(" "));
+            if let (true, Ok(pid)) = (inside, i32::try_from(child)) {
+                if let Ok((_, born)) = crate::wake::relaunch::stat_info(proc_root, pid) { found.push((pid, born)); }
+            }
+            todo.push((child, inside));
+        }
+    }
+    found
 }
 
 /// The first live tool process under any of `pids` (the seat's processes), or Err when one of them is not in the process

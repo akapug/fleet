@@ -10,7 +10,11 @@
 // The common capacity record's pool rows are one json! each (publisher::kernel), past the default macro depth.
 #![recursion_limit = "256"]
 
+#[cfg(test)]
+#[path = "../../../testsupport/census_row.rs"]
+mod census_row;
 mod agentcost;
+mod helperresults;
 pub mod accounts;
 pub mod apicredit;
 pub mod agymeter;
@@ -35,6 +39,7 @@ pub mod costplan;
 pub mod creds;
 pub(crate) mod devin;
 pub mod facts;
+mod gz;
 mod key429;
 pub mod familyboard;
 pub mod familylanes;
@@ -63,8 +68,10 @@ mod modetell;
 mod probe;
 pub mod publisher;
 pub mod reading;
+mod machinewait;
 pub mod resident;
 pub mod rooms;
+pub mod rowmove;
 pub mod seatlive;
 pub(crate) mod settingends;
 pub mod settings;
@@ -142,6 +149,8 @@ pub struct Seams {
     pub lead_of: Option<planlead::LeadOf>,
     /// The measured checkout's trunk, read for the paths the lead's hourly row's offered rows cite.
     pub trunk: Option<planlead::Trunk>,
+    /// Duty 8's handoff door, by which the lead's tick moves a ready row to a seat with room.
+    pub hand: Option<rowmove::Hand>,
 }
 
 /// Duty 10 on the front's seam, serving one state root, with its resident reading.
@@ -180,6 +189,9 @@ impl Planner {
     /// verdicts and task fold, and the process census the resident's plan-pace family census asks from round 0.
     pub fn with(state_root: &Path, sources: board::Sources) -> Planner {
         let resident = Arc::new(resident::Resident::start_full(state_root, sources.program.clone(), sources.live.clone()));
+        if let Some(helpers) = sources.helpers.clone() {
+            resident.count_helpers(helpers);
+        }
         let memos = seatlive::Clock::start(seatlive::SeatLive::new(seatlive::Wired {
             resident: Arc::clone(&resident),
             root: state_root.to_path_buf(),
@@ -296,6 +308,8 @@ impl Planner {
                     rows: self.sources.tasks.clone(),
                     seats: Some(seats_read),
                     trunk: seams.trunk.clone(),
+                    fill: self.sources.fill.clone(),
+                    hand: seams.hand.clone(),
                 })),
             }),
             (key429::alarm::PASS_ID, Mount {
@@ -321,7 +335,7 @@ impl Planner {
                     .with_notice_doors(seams.push.clone(), seams.notice_post.clone())),
             }),
             (usagefold::FACTS_PASS_ID, Mount {
-                inputs: Vec::new(),
+                inputs: usagefold::FactsPass::inputs(root),
                 due_in: Some(usagefold::FactsPass::first(root)),
                 at_start: false,
                 doc: usagefold::FACTS_PASS_DOC.to_owned(),
@@ -368,6 +382,16 @@ impl Planner {
         Arc::new(move |payload: &Value, now: f64| resident.running(payload, now))
     }
 
+    /// Whose helper a pid found in a room is, for the doors that refuse an occupied room (`Tasks::with_pid_namer`).
+    pub fn pid_namer(&self) -> fleetd_tasks::PidNamer {
+        let resident = Arc::clone(&self.resident);
+        let state_dir = self.state_root.join(".state");
+        Arc::new(move |asker, pid, room| {
+            let now = UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64);
+            resident.name_pid(&state_dir, asker, pid, room, now)
+        })
+    }
+
     /// The door's facts, by name, for duty 6's rule host (wired by the front's composition): each reads the held reading.
     /// `width.notes` reads the mounted width sensor (none mounted: no clause).
     pub fn facts(&self) -> Vec<(String, FactReader)> {
@@ -397,6 +421,12 @@ impl Planner {
         });
         out.push((width::NOTES_FACT.to_string(), notes));
         let held = self.width.get().cloned();
+        let room: FactReader = Arc::new(move |args: &Value, _: &Value| {
+            let now = UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
+            Ok(held.as_ref().map_or(Value::Null, |w| w.room(args.as_str().unwrap_or_default(), now)))
+        });
+        out.push((width::ROOM_FACT.to_string(), room));
+        let held = self.width.get().cloned();
         let owing: FactReader = Arc::new(move |_: &Value, _: &Value| {
             let now = UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
             Ok(Value::from(held.as_ref().map(|w| w.owing(now)).unwrap_or_default()))
@@ -413,6 +443,7 @@ impl Duty for Planner {
         let mut out = vec![
             Reading::new("planner.agentcost.fold", "agentcost.rs:Reading::fold", "agentcost retain_s").read(&self.agentcost, |_, r| r.census()),
             Reading::new("planner.contextcost.fold", "contextcost.rs:Reading::fold", "contextcost retain_s").read(&self.contextcost, |_, r| r.census()),
+            moneyread::gz_cache_census(),
         ];
         match peek(&*self.usage_fold) {
             Ok(held) => out.extend(held.as_ref().map(|(_, fold)| fold.census())),
@@ -451,7 +482,14 @@ impl Duty for Planner {
         let words = call.words();
         let answer = match words.first().map(String::as_str) {
             Some("accounts") => accounts::serve(&verb, &words[1..]),
-            Some("autoswitch") => autoswitch::serve(&verb, &words[1..]),
+            Some("autoswitch") => {
+                let answer = autoswitch::serve(&verb, &words[1..]);
+                if let Some(seams) = self.sources.autoswitch.clone().filter(|_| stated_or_set(call.request)) {
+                    self.kicker.watch_wall(&self.state_root, seams.clone());
+                    self.kicker.follow_pass(&self.state_root, seams, autoswitch::FOLLOW_PASS);
+                }
+                answer
+            }
             Some("burn") => burn::serve(&verb, &words[1..], &self.burn_fold),
             Some("capacity") if words.len() == 1 || words.get(1).map(String::as_str) == Some("board") => {
                 let held = self.resident.held();
@@ -484,7 +522,7 @@ impl Duty for Planner {
                 self.plan.compat(&self.state_root, &self.sources, &words[4..], now)
             }
             Some("q") if words.get(1).map(String::as_str) == Some("width") => match self.width.get() {
-                Some(w) => fleetd_infra::duty::CliAnswer::out(0, w.query(now)),
+                Some(w) => fleetd_infra::duty::CliAnswer::out(0, w.lines(&words[2..], now)),
                 None => fleetd_infra::duty::CliAnswer::refuse(1, "fleet q width: the width sensor is not mounted on this front; nothing was read".into()),
             },
             Some("q") if words.get(1).map(String::as_str) == Some("cost") => {
@@ -655,6 +693,11 @@ mod caller_seat_tests {
         assert_eq!((unit.seat.as_deref(), unit.who()), (None, "unit-key"));
     }
 }
+
+// The one wait for an event (rust/testsupport/wait.rs).
+#[cfg(test)]
+#[path = "../../../testsupport/wait.rs"]
+mod testwait;
 
 /// The unit tests' allocator: System's, counting each thread's heap high water for the ledger-stream memory teeth.
 #[cfg(test)]

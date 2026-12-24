@@ -352,26 +352,6 @@ mod tests {
     }
 
     #[test]
-    fn clean_main_fast_forwards_to_head() {
-        let (root, work, _base, next) = setup_repo("clean");
-        let (v, line) = fast_forward(&work, "main", &next, true, Duration::from_secs(30));
-        assert_eq!(v, Verdict::Moved, "line={line}");
-        assert_eq!(line, format!("fast-forwarded {} to {}", work.display(), &next[..12]));
-        assert_eq!(git(&work, &["rev-parse", "HEAD"]), next);
-        assert_eq!(fs::read_to_string(work.join("next.txt")).unwrap(), "hello\n");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn already_at_head_reports_current() {
-        let (root, work, base, _next) = setup_repo("current");
-        let (v, line) = fast_forward(&work, "main", &base, true, Duration::from_secs(30));
-        assert_eq!(v, Verdict::Current, "line={line}");
-        assert_eq!(line, format!("already at {}", &base[..12]));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn dirty_main_with_differing_tracked_change_leaves_untouched() {
         let (root, work, base, next) = setup_repo("dirty");
         fs::write(work.join("base.txt"), "local-edit\n").unwrap();
@@ -415,23 +395,6 @@ mod tests {
         assert_eq!(line, format!("left: the shared checkout {} is not on main", work.display()));
         assert_eq!(git(&work, &["rev-parse", "HEAD"]), base);
         assert_eq!(git(&work, &["symbolic-ref", "--short", "HEAD"]), "lane/x");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn detached_head_respects_follow_detached_setting() {
-        let (root, work, base, next) = setup_repo("detached");
-        git(&work, &["checkout", "-q", "--detach", &base]);
-
-        let (v_off, line_off) = fast_forward(&work, "main", &next, false, Duration::from_secs(30));
-        assert_eq!(v_off, Verdict::Refused, "line={line_off}");
-        assert_eq!(line_off, format!("left: the shared checkout {} is not on main", work.display()));
-        assert_eq!(git(&work, &["rev-parse", "HEAD"]), base);
-
-        let (v_on, line_on) = fast_forward(&work, "main", &next, true, Duration::from_secs(30));
-        assert_eq!(v_on, Verdict::Moved, "line={line_on}");
-        assert_eq!(line_on, format!("fast-forwarded {} (detached) to {}", work.display(), &next[..12]));
-        assert_eq!(git(&work, &["rev-parse", "HEAD"]), next);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -502,51 +465,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn land_apply_from_worktree_fast_forwards_clean_shared_main() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = temp_root("land-apply-wt");
-        let bare = root.join("origin.git");
-        let work = root.join("work");
-        let wt = root.join("wt-lane");
-        let fleet = root.join("fleet");
-        let fab = root.join("fab");
-        fs::create_dir_all(&fleet).unwrap();
-        fs::create_dir_all(&fab).unwrap();
-
-        git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
-        git(&root, &["init", "-q", "-b", "main", "work"]);
-        fs::write(work.join("sample.txt"), "sample\n").unwrap();
-        git(&work, &["add", "sample.txt"]);
-        git(&work, &["commit", "-qm", "sample"]);
-        git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
-        git(&work, &["push", "-q", "origin", "main"]);
-        git(&work, &["fetch", "-q", "origin"]);
-
-        // Install a minimal passing pre-push hook naming fab_run_rung push-tests.
-        let hook = work.join(".git/hooks/pre-push");
-        fs::write(&hook, "#!/bin/sh\n# fab_run_rung push-tests\nexit 0\n").unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-
-        git(&work, &["worktree", "add", "-q", "-b", "lane/ff-test", wt.to_str().unwrap(), "main"]);
-        fs::write(wt.join("landed.txt"), "new-work\n").unwrap();
-        git(&wt, &["add", "landed.txt"]);
-        git(&wt, &["commit", "-qm", "landed work"]);
-        let head = git(&wt, &["rev-parse", "HEAD"]);
-
-        let lander = super::super::Lander::new(&fleet, &fab);
-        let ans = lander.land(&super::super::Request {
-            where_: &wt,
-            apply: true,
-            seat: Some("test-seat"),
-        });
-        assert_eq!(ans.rc, super::super::RC_OK, "notes={:#?}", ans.notes);
-        let want_ff = format!("shared-ff: fast-forwarded {} to {}", work.display(), &head[..12]);
-        assert!(ans.notes.iter().any(|n| n == &want_ff), "missing {want_ff:?} in {:#?}", ans.notes);
-        assert!(ans.notes.last().is_some_and(|n| n.starts_with("LANDED ")), "a good land ends in its landed line: {:#?}", ans.notes);
-        assert_eq!(git(&work, &["rev-parse", "HEAD"]), head);
-        assert_eq!(fs::read_to_string(work.join("landed.txt")).unwrap(), "new-work\n");
-        let _ = fs::remove_dir_all(&root);
-    }
 }

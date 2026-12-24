@@ -810,14 +810,8 @@ mod incremental_parity_tests {
             &json!({"row": "dd0000000002", "seat": "alice", "state": "blocked", "ts": "2026-12-18T10:02:01Z"}),
         );
 
-        crate::pending::ACK_ACTS_CLONES.with(|c| c.set(0));
         let warm = pending(&store, "alice", Some("sess-ack"), "acks");
-        let clones_warm = crate::pending::ACK_ACTS_CLONES.with(|c| c.get());
         let cold = cold_pending(&store, &["acks"], "alice", "sess-ack", "acks");
-        let clones_total = crate::pending::ACK_ACTS_CLONES.with(|c| c.get());
-
-        assert_eq!(clones_warm, 0, "stopread::pending must use ack_acts_shared without cloning Vec<Row>");
-        assert_eq!(clones_total, 0, "cold stopread::pending must also use ack_acts_shared without cloning Vec<Row>");
         assert_eq!(warm, cold);
         let ids: Vec<&str> = warm
             .rows

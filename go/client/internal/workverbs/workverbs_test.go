@@ -71,6 +71,22 @@ var indexCures = [][2]string{
 		"\n  claim <lane> [--ttl N] [--lease ID] [--task task/N --whole|--part]",
 		"\n  claim <lane> [--ttl N] [--lease ID] [--task task/N [--whole|--part]]",
 	},
+	{
+		"\n  claim <lane> [--ttl N] [--lease ID] [--task task/N [--whole|--part]]",
+		"\n  claim <lane> [--ttl N] [--lease ID] [--task task/N [--whole|--part]] [--at SHA]",
+	},
+	// And the gloss that goes with it: --at is not a flag a reader of the index can infer, so the row says what it
+	// cuts and where.
+	{
+		"\n" + indent + "a lease and a private room <repo>-wt/<lane> on lane/<lane>",
+		"\n" + indent + "a lease and a private room <repo>-wt/<lane> on lane/<lane>; --at SHA cuts a NEW room on a commit that is not the trunk's tip",
+	},
+	{
+		"\n  install-guard [--apply] [--profile leak|rail] [--registered] [--restore]\n" + indent +
+			"the repository's commit and push guards",
+		"\n  install-guard [--apply] [--profile leak|rail] [--registered] [--restore] [--downgrade-push-tests]\n" + indent +
+			"the repository's commit and push guards",
+	},
 }
 
 // indent is where a row's gloss starts, on the row or on the continuation line beneath a row too long for the column.
@@ -106,6 +122,13 @@ var helpCures = [][2]string{
 	{
 		"claim LANE [--ttl N] [--lease ID] [--task task/N --whole|--part]",
 		"claim LANE [--ttl N] [--lease ID] [--task task/N [--whole|--part]]",
+	},
+	// A room that must stand on a commit that is not the trunk's tip was one `git reset --hard` away, which the guard
+	// refuses; the claim now takes the commit itself, so the usage page names it or teaches the refusal's cure as a
+	// flag that does not exist.
+	{
+		"claim LANE [--ttl N] [--lease ID] [--task task/N [--whole|--part]]",
+		"claim LANE [--ttl N] [--lease ID] [--task task/N [--whole|--part]] [--at SHA]",
 	},
 }
 

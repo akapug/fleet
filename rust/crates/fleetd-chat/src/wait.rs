@@ -17,8 +17,9 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// How many room writes the plane remembers for `since`; a wait whose token is older reads "any room may have moved".
-const WRITTEN_KEPT: usize = 4096;
+/// Maximum entries retained in `WakeState::scan_progress` across all seats/sessions/rooms.
+/// Evicted one-by-one LRU (unparked seats/sessions first), never cleared whole.
+const MAX_SCAN_PROGRESS: usize = 16_384;
 
 const MAX_REAP_MARKS: usize = 1024;
 
@@ -143,7 +144,7 @@ pub fn caught_up(
         None => crate::wake::scan_rooms(store, &primary, seat, sc.home.as_deref(), None),
     };
     let canonical_sid: Option<String> = {
-        let rows = crate::roster::load_roster_doc(store);
+        let rows = crate::roster::load_roster_shared(store);
         crate::roster::seat_row(seat, &rows)
             .and_then(|r| r.get("session").and_then(Value::as_str))
             .filter(|s| !s.is_empty() && Some(*s) != session)
@@ -300,7 +301,12 @@ struct OfferedPos {
     skip: Option<String>,
 }
 
-fn is_addressed_to_row(store: &ChatStore, room: &str, row: &Map<String, Value>, my_names: &BTreeSet<String>) -> bool {
+fn is_addressed_to_row(
+    settings: &crate::settings::Settings,
+    room: &str,
+    row: &Map<String, Value>,
+    my_names: &BTreeSet<String>,
+) -> bool {
     let from = row.get("from").and_then(Value::as_str).unwrap_or("");
     if let Some(owner) = room.strip_prefix(DM_PREFIX) {
         if my_names.iter().any(|m| slug(m) == owner || crate::store::seat_key(m) == owner)
@@ -316,13 +322,12 @@ fn is_addressed_to_row(store: &ChatStore, room: &str, row: &Map<String, Value>, 
     }
     let text = row.get("text").and_then(Value::as_str).unwrap_or("");
     let name_vec: Vec<String> = my_names.iter().cloned().collect();
-    let settings = store.settings();
     // A pair's standing room is a conversation (chat.pair_room_addressed): the partner's row is addressed to this seat, @ or
     // not, as deliverable::deliverable reads it for the boundary; without it a --room wait stayed quiet on a meld turn.
-    if crate::address::mentions_any(text, &name_vec) || crate::deliverable::pair_row(&settings, row, room, &name_vec) {
+    if crate::address::mentions_any(text, &name_vec) || crate::deliverable::pair_row(settings, row, room, &name_vec) {
         return true;
     }
-    let owner = crate::needs_act::owner_message(row, &settings);
+    let owner = crate::needs_act::owner_message(row, settings);
     crate::address::broadcast(text, settings.flag("wake.broadcast_lead_only"), owner)
 }
 
@@ -384,6 +389,7 @@ struct ScanProgress {
     ct: Option<i64>,
     rid: Option<String>,
     skip: Option<String>,
+    seq: u64,
 }
 
 type ScanKey = (String, Option<String>, bool, String);
@@ -418,7 +424,13 @@ struct WakeState {
     rings_max: usize,
     written: std::collections::VecDeque<(u64, String)>,
     forgot: u64,
+    /// [`forgot`](Self::forgot) for one seat alone: its own act (an ack, a join, a catch-up) moved what it is owed in any room.
+    seat_forgot: BTreeMap<String, u64>,
+    /// How many room writes `written` keeps (chat.wake_answer_rooms); a wait whose token is older reads "any room may have
+    /// moved". The plane starts at the shipped value and takes the setting's at each wait.
+    answer_rooms: usize,
     scan_progress: BTreeMap<ScanKey, ScanProgress>,
+    scan_progress_seq: u64,
     held_rooms: BTreeMap<HeldKey, BTreeSet<String>>,
     rang: BTreeMap<String, f64>,
     /// The rooms each seat's last scans could not read past (`UnreadScan::blind`): a parked wait of that seat is no wake path for rows there, and the beacon census reads it so.
@@ -560,9 +572,12 @@ impl WakeState {
             self.carried.remove(&s);
         }
     }
-    fn rooms_since_token(&self, instance: &str, token: Option<&str>) -> Option<BTreeSet<String>> {
+    fn forgot_for(&self, seat_lower: &str) -> u64 {
+        self.forgot.max(self.seat_forgot.get(seat_lower).copied().unwrap_or(0))
+    }
+    fn rooms_since_token(&self, instance: &str, token: Option<&str>, seat_lower: &str) -> Option<BTreeSet<String>> {
         let (gen, partial) = parse_token_gen(instance, token)?;
-        if partial || gen > self.generation || gen < self.forgot { return None; }
+        if partial || gen > self.generation || gen < self.forgot_for(seat_lower) { return None; }
         Some(self.written.iter().filter(|(g, _)| *g > gen).map(|(_, r)| r.clone()).collect())
     }
     fn hold(&mut self, id: String, mut ring: PendingRing, max: usize) {
@@ -580,6 +595,39 @@ impl WakeState {
         if rooms.is_empty() { self.held_rooms.remove(&key); return; }
         if self.held_rooms.len() > 4096 { self.held_rooms.clear(); }
         self.held_rooms.insert(key, rooms);
+    }
+    fn set_scan_progress(&mut self, key: ScanKey, upd: Option<ScanProgress>, cap: usize) {
+        let Some(mut prog) = upd else {
+            self.scan_progress.remove(&key);
+            return;
+        };
+        self.scan_progress_seq = self.scan_progress_seq.wrapping_add(1);
+        prog.seq = self.scan_progress_seq;
+        if !self.scan_progress.contains_key(&key) {
+            let limit = cap.max(1);
+            while self.scan_progress.len() >= limit {
+                let unparked = self
+                    .scan_progress
+                    .iter()
+                    .filter(|((s, sess, _, _), _)| {
+                        !self
+                            .waiters
+                            .values()
+                            .any(|w| !w.retired && w.seat_lower == *s && w.session == *sess)
+                    })
+                    .min_by_key(|(_, p)| p.seq)
+                    .map(|(k, _)| k.clone());
+                let victim = unparked.or_else(|| {
+                    self.scan_progress
+                        .iter()
+                        .min_by_key(|(_, p)| p.seq)
+                        .map(|(k, _)| k.clone())
+                });
+                let Some(v) = victim else { break };
+                self.scan_progress.remove(&v);
+            }
+        }
+        self.scan_progress.insert(key, prog);
     }
 }
 
@@ -600,7 +648,8 @@ impl Default for WakePlane {
 impl WakePlane {
     pub fn new() -> Self {
         let instance = crypto::hex_encode(&crypto::random_bytes::<16>().unwrap_or([0u8; 16]));
-        Self { instance, state: Mutex::new(WakeState::default()), cond: Condvar::new() }
+        let state = WakeState { answer_rooms: crate::settings::shipped_usize("chat.wake_answer_rooms"), ..WakeState::default() };
+        Self { instance, state: Mutex::new(state), cond: Condvar::new() }
     }
 
     /// Bind the front's one-shot arm listener. It runs synchronously outside the plane lock.
@@ -655,6 +704,22 @@ impl WakePlane {
             .filter(|at| *at > 0.0)
     }
 
+    /// A seat's own act changed what it is owed: its waits look through every room again, everybody else's through
+    /// none. Under [`notify`](Self::notify) every ack sent each parked seat through all rooms.
+    pub(crate) fn notify_seat(&self, names: BTreeSet<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.generation = guard.generation.saturating_add(1);
+            let generation = guard.generation;
+            if guard.seat_forgot.len() + names.len() > MAX_WAKE_SEAT_MAP {
+                guard.seat_forgot.clear();
+                guard.forgot = generation;
+            }
+            guard.seat_forgot.extend(names.into_iter().map(|n| (n, generation)));
+            self.cond.notify_all();
+        }
+    }
+
+    /// Something moved and nothing says what: every wait looks through every room.
     pub fn notify(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.generation = guard.generation.saturating_add(1);
@@ -799,8 +864,8 @@ impl WakePlane {
         Ok(usize::from(removed_mem || removed_disk))
     }
 
-    pub(crate) fn carries_token(&self, token: Option<&str>) -> bool {
-        token.is_some() && self.state.lock().is_ok_and(|g| g.rooms_since_token(&self.instance, token).is_some())
+    pub(crate) fn carries_token(&self, token: Option<&str>, seat: &str) -> bool {
+        token.is_some() && self.state.lock().is_ok_and(|g| g.rooms_since_token(&self.instance, token, &seat.trim().to_lowercase()).is_some())
     }
 
     /// Park on `Condvar` until a matching room write (`notify_room` / `RoomWatch`), retire/takeover/carry,
@@ -837,8 +902,10 @@ impl WakePlane {
         };
         let end = park_until.min(start + fleetd_infra::time::safe_duration_secs(req.hold_ms as f64 / 1000.0));
 
+        let answer_rooms = store.settings().usize("chat.wake_answer_rooms");
         let (waiter_id, mark) = {
             let mut guard = self.state.lock().map_err(|_| map_err(ChatError::UnknownStorage("wake plane lock poisoned".into())))?;
+            guard.answer_rooms = answer_rooms;
             guard.clear_stale_reap_mark(&seat_lower, &req.kind, req.pid, req.start);
             if guard.is_reaped(&seat_lower, &req.kind, req.pid, req.start) {
                 let tok = format!("{}:{}", self.instance, guard.generation);
@@ -895,10 +962,11 @@ impl WakePlane {
         let mut final_guard = None;
         let held_key: HeldKey = (seat_lower.to_string(), req.session.clone(), req.ambient);
         let (mut catch_up, mut held_rooms) = self.state.lock().map(|g| (
-            g.rooms_since_token(&self.instance, req.token.as_deref()).is_none(),
+            g.rooms_since_token(&self.instance, req.token.as_deref(), seat_lower).is_none(),
             g.held_rooms.get(&held_key).cloned().unwrap_or_default(),
         )).unwrap_or_else(|_| (true, BTreeSet::new()));
         let mut recheck_at: Option<Instant> = None;
+        let mut pending_more: BTreeSet<String> = BTreeSet::new();
         let mut once = req.pid.filter(|&pid| pid > 0 && !req.follow).zip(req.start);
 
         loop {
@@ -940,14 +1008,21 @@ impl WakePlane {
                         continue; // Recheck in case the listener itself retired this wait.
                     }
                 }
-                let prog: BTreeMap<String, ScanProgress> = guard.scan_progress.iter()
-                    .filter(|((s, sess, amb, _), _)| s == seat_lower && *sess == req.session && *amb == req.ambient)
-                    .map(|((_, _, _, r), p)| (r.clone(), p.clone()))
-                    .collect();
-                (guard.generation, guard.rooms_since_token(&self.instance, base_token.as_deref()), prog)
+                let mut prog: BTreeMap<String, ScanProgress> = BTreeMap::new();
+                let mut touched_seq = guard.scan_progress_seq;
+                for ((s, sess, amb, r), p) in guard.scan_progress.iter_mut() {
+                    if s == seat_lower && *sess == req.session && *amb == req.ambient {
+                        touched_seq = touched_seq.wrapping_add(1);
+                        p.seq = touched_seq;
+                        prog.insert(r.clone(), p.clone());
+                    }
+                }
+                guard.scan_progress_seq = touched_seq;
+                (guard.generation, guard.rooms_since_token(&self.instance, base_token.as_deref(), seat_lower), prog)
             };
             let mut hint = hint.map(|mut h| {
                 h.extend(held_rooms.iter().cloned());
+                h.extend(pending_more.iter().cloned());
                 h
             });
             if let Some(h) = hint.as_mut() {
@@ -996,13 +1071,9 @@ impl WakePlane {
                 }
                 if !scan.progress_updates.is_empty() {
                     if let Ok(mut guard) = self.state.lock() {
-                        if guard.scan_progress.len() > 4096 { guard.scan_progress.clear(); }
                         for (room, upd) in std::mem::take(&mut scan.progress_updates) {
                             let key = (seat_lower.to_string(), req.session.clone(), req.ambient, room);
-                            match upd {
-                                Some(p) => { guard.scan_progress.insert(key, p); }
-                                None => { guard.scan_progress.remove(&key); }
-                            }
+                            guard.set_scan_progress(key, upd, MAX_SCAN_PROGRESS);
                         }
                     }
                 }
@@ -1053,8 +1124,13 @@ impl WakePlane {
                     if instant_now() >= end && (fence.is_none() || final_guard.is_some()) {
                         return Ok(WaitOutcome::empty(format!("{tok}:more"), self.instance.clone(), false, None, true));
                     }
+                    // Narrow the next chunk pass to the truncated/reset rooms plus any rooms
+                    // written concurrently since `tok`, instead of re-walking every room.
+                    base_token = Some(tok.clone());
+                    pending_more = scan.more_rooms;
                     continue;
                 }
+                pending_more.clear();
             }
 
             base_token = Some(tok.clone());
@@ -1165,7 +1241,7 @@ impl WakePlane {
             guard.generation = guard.generation.saturating_add(1);
             let generation = guard.generation;
             guard.written.push_back((generation, room.to_string()));
-            while guard.written.len() > WRITTEN_KEPT {
+            while guard.written.len() > guard.answer_rooms {
                 if let Some((gone, _)) = guard.written.pop_front() { guard.forgot = gone; }
             }
             self.cond.notify_all();
@@ -1184,9 +1260,9 @@ impl WakePlane {
     /// A boundary can use the retained notifications even on a first look or after a gap.
     /// Snapshot the generation with the rooms so a concurrent append cannot fall between them.
     /// The caller still checks standing rooms on an incomplete history and pins its own DM.
-    pub(crate) fn boundary_since(&self, token: Option<u64>) -> (Option<u64>, bool, BTreeSet<String>) {
+    pub(crate) fn boundary_since(&self, token: Option<u64>, seat: &str) -> (Option<u64>, bool, BTreeSet<String>) {
         let Ok(state) = self.state.lock() else { return (None, true, BTreeSet::new()) };
-        let gap = token.is_none_or(|t| t < state.forgot || t > state.generation);
+        let gap = token.is_none_or(|t| t < state.forgot_for(&seat.trim().to_lowercase()) || t > state.generation);
         let after = token.filter(|t| *t <= state.generation).unwrap_or(0);
         let rooms = state.written.iter().rev().take_while(|(g, _)| *g > after)
             .filter(|(_, r)| !r.starts_with(DM_PREFIX)).map(|(_, r)| r.clone()).collect();
@@ -1455,15 +1531,34 @@ pub(crate) fn seen_through(store: &ChatStore, room: &str, seat: &str) -> Option<
     Some((cur.get("dev")?.as_u64()?, cur.get("ino")?.as_u64()?, cur.get("off")?.as_u64()?))
 }
 
-fn room_quiet(store: &ChatStore, room: &str, seat: &str, session: Option<&str>) -> bool {
+fn room_quiet(
+    store: &ChatStore,
+    room: &str,
+    seat: &str,
+    session: Option<&str>,
+    progress: Option<&ScanProgress>,
+) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(st) = fs::metadata(store.room_path(room)) else { return false };
+    let size = st.size();
+    if let Some(p) = progress {
+        if p.skip.is_none()
+            && (p.dev, p.ino) == (st.dev(), st.ino())
+            && p.off == size
+            && p.off > 0
+        {
+            let live_ct = st.ctime() * 1_000_000_000 + st.ctime_nsec();
+            if p.ct.is_none_or(|ct| ct == live_ct) {
+                return true;
+            }
+        }
+    }
     furthest_seen_cursor(store, room, seat, session, &st)
         .and_then(|c| c.get("off").and_then(Value::as_u64))
-        .is_some_and(|off| off >= st.size())
+        .is_some_and(|off| off >= size)
 }
 
-fn is_service_sender(settings: &crate::settings::Settings, row: &Map<String, Value>) -> bool {
+pub(crate) fn is_service_sender(settings: &crate::settings::Settings, row: &Map<String, Value>) -> bool {
     let from = row.get("from").and_then(Value::as_str).unwrap_or("").trim();
     if from.is_empty() {
         return false;
@@ -1542,6 +1637,8 @@ struct UnreadScan {
     found: Vec<([u64; 3], u64)>,
     positions: BTreeMap<String, OfferedPos>,
     has_more: bool,
+    /// Rooms whose window was truncated or reset and must be revisited on the next `has_more` pass.
+    more_rooms: BTreeSet<String>,
     omitted: usize,
     partial: bool,
     digest: Option<String>,
@@ -1663,6 +1760,12 @@ struct RoomScan {
     reset: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rooms this thread's waits have looked into.
+    static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_unread_for_wait(
     store: &ChatStore, seat: &str, session: Option<&str>, primary: &str,
@@ -1691,8 +1794,10 @@ fn scan_unread_for_wait(
     // blind verdict an earlier pass left on it ends here (a read or a hook delivery caught the cursor up).
     let mut caught_up: Vec<String> = Vec::new();
     for r in rooms {
+        #[cfg(test)]
+        WALKED.with(|n| n.set(n.get() + 1));
         crate::cursor::check_cutoff(cutoff)?;
-        if room_quiet(store, &r, seat, session) {
+        if room_quiet(store, &r, seat, session, saved_progress.get(&r)) {
             caught_up.push(r);
             continue;
         }
@@ -1727,18 +1832,28 @@ fn scan_unread_for_wait(
         let Some(win) = crate::delivery::window(store, &r, &scan_cur, None)? else { caught_up.push(r); continue; };
         let file_size = win.file_size.unwrap_or(0);
         let (Some(dev), Some(ino)) = (win.dev, win.ino) else { continue; };
-        let acked = crate::delivery::recorded(store, &r, seat, &crate::delivery::SessionKey::Every);
+        let seat_canon = crate::names::canonical(seat);
+        let ack_map = (!win.entries.is_empty()).then(|| crate::pending::ack_map_shared(store, &r).0);
         let next_off = win.entries.last().map(|(_, _, end)| *end).unwrap_or(win.base);
         let mut had_non_wake = false;
         for (maybe_row, start, end) in win.entries {
             let Some(row) = maybe_row else { continue; };
-            if crate::render::truthy(row.get("ack")) { continue; }
-            let rid = row.get("id").and_then(Value::as_str).map(str::to_string);
-            if rid.as_deref().is_some_and(|id| acked.contains(id)) { continue; }
+            if crate::render::truthy(row.get("ack"))
+                || crate::render::truthy(row.get("ambient"))
+                || crate::render::truthy(row.get("restored"))
+            {
+                continue;
+            }
             let from = row.get("from").and_then(Value::as_str).unwrap_or("");
             if my_names.iter().any(|m| m.eq_ignore_ascii_case(from)) { continue; }
-            let addressed = is_addressed_to_row(store, &r, &row, my_names);
+            let addressed = is_addressed_to_row(&settings, &r, &row, my_names);
             if !(ambient || addressed) { continue; }
+            let rid = row.get("id").and_then(Value::as_str).map(str::to_string);
+            if let (Some(id), Some(map), Some(canon)) = (rid.as_deref(), ack_map.as_ref(), seat_canon.as_deref()) {
+                if map.get(id).is_some_and(|set| set.contains_str(canon)) {
+                    continue;
+                }
+            }
             let sender = if from.trim().is_empty() { "?".to_string() } else { from.trim().to_string() };
             if !wake_kind_allowed(&settings, &r, &row, &names_vec) {
                 if is_arm {
@@ -1754,7 +1869,7 @@ fn scan_unread_for_wait(
                 wake_cands.push(WakeCand { keep, room: r.clone(), row, chat_row, pos, at: ([dev, ino, end], start), sender });
             }
         }
-        let end_prog = ScanProgress { dev, ino, off: next_off, ct: win.ct, rid: win.ground.clone(), skip: win.skip.clone() };
+        let end_prog = ScanProgress { dev, ino, off: next_off, ct: win.ct, rid: win.ground.clone(), skip: win.skip.clone(), seq: 0 };
         room_metas.push(RoomScan { room: r, cur_off, start_off, end_prog, truncated: win.truncated, had_non_wake, file_size, reset: win.reset });
     }
 
@@ -1789,6 +1904,7 @@ fn scan_unread_for_wait(
         let matched = matched_rooms.contains(&rm.room);
         if rm.reset && !matched {
             scan.blind.insert(rm.room.clone(), false);
+            scan.more_rooms.insert(rm.room.clone());
             scan.progress_updates.insert(rm.room, Some(ScanProgress { off: 0, rid: None, skip: None, ..rm.end_prog }));
             scan.has_more = true;
             continue;
@@ -1796,13 +1912,19 @@ fn scan_unread_for_wait(
         scan.blind.insert(rm.room.clone(), !matched && rm.start_off < rm.file_size && rm.end_prog.off <= rm.start_off && rm.end_prog.off < rm.file_size);
         if matched {
             scan.partial |= max_rows.is_some() && rm.truncated;
-            scan.has_more |= rm.truncated;
+            if rm.truncated {
+                scan.has_more = true;
+                scan.more_rooms.insert(rm.room.clone());
+            }
             if rm.start_off <= rm.cur_off {
                 scan.progress_updates.insert(rm.room, None);
             }
         } else if rm.end_prog.off > rm.start_off {
+            if rm.truncated {
+                scan.has_more = true;
+                scan.more_rooms.insert(rm.room.clone());
+            }
             scan.progress_updates.insert(rm.room, Some(rm.end_prog));
-            scan.has_more |= rm.truncated;
         }
     }
     if is_arm && !backlog_by_sender.is_empty() {
@@ -1834,9 +1956,13 @@ impl WakePlane {
             Reading::new("chat.wake.rings", "wait.rs:WakeState::rings", "rings_max")
                 .of(s.rings.len(), &s.rings)
                 .bound(s.rings_max),
-            Reading::new("chat.wake.scan_progress", "wait.rs:WakeState::scan_progress", "4096, cleared whole")
+            Reading::new(
+                "chat.wake.scan_progress",
+                "wait.rs:WakeState::scan_progress",
+                "MAX_SCAN_PROGRESS, LRU (unparked first)",
+            )
                 .of(s.scan_progress.len(), &s.scan_progress)
-                .bound(4096),
+                .bound(MAX_SCAN_PROGRESS),
             Reading::new("chat.wake.written", "wait.rs:WakeState::written", "written ring")
                 .entries(s.written.len() + s.evicted.len())
                 .bytes(bytes_of(&s.written) + bytes_of(&s.evicted)),
@@ -1862,6 +1988,23 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn test_wait_req(seat: &str, primary: &str, follow: bool, kind: Option<&str>) -> WaitRequest {
+        WaitRequest {
+            seat: seat.into(),
+            session: None,
+            primary: primary.into(),
+            ambient: false,
+            follow,
+            kind: kind.map(str::to_owned),
+            token: None,
+            release: None,
+            hold_ms: 0,
+            pid: None,
+            start: None,
+            rings_max: 64,
+        }
+    }
+
     #[test]
     fn rename_during_final_follow_scan_times_out_without_skipping_the_row() {
         let dir = std::env::temp_dir().join(format!("fleetd-rename-follow-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
@@ -1869,10 +2012,7 @@ mod tests {
         store.ensure_dirs().unwrap();
         crate::roster::join(&store, "alice", "main").unwrap();
         let plane = WakePlane::new();
-        let mut req = WaitRequest {
-            seat: "alice".into(), session: None, primary: "main".into(), ambient: false, follow: true,
-            kind: Some("follow".into()), token: None, release: None, hold_ms: 0, pid: None, start: None, rings_max: 64,
-        };
+        let mut req = test_wait_req("alice", "main", true, Some("follow"));
         plane.state.lock().unwrap().record_arm(req.seat.clone(), req.kind.clone(), 1, crate::readop::now_epoch_f64());
         let row = json!({"id":"aaaa00000001", "ts":"2026-12-19T05:20:00Z", "from":"lead",
             "addressees":[{"canonical":"bob", "raw":"bob"}], "text":"@bob your row"});
@@ -1889,6 +2029,96 @@ mod tests {
         req.token = Some(out.token);
         let next = plane.wait(&store, &req, Instant::now() + Duration::from_secs(5), None).unwrap();
         assert_eq!(next.rows.len(), 1, "the next wait must still see the row: {next:?}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rows_a_rest_holds_all_ring_when_it_ends() {
+        let dir = std::env::temp_dir().join(format!("fleetd-held-once-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        store.ensure_dirs().unwrap();
+        fs::write(dir.join("settings.json"), r#"{"beacon_doorbell.debounce_s": 0}"#).unwrap();
+        for seat in ["alice", "bob"] { crate::roster::join(&store, seat, "main").unwrap(); }
+        let plane = WakePlane::new();
+        let mut req = WaitRequest {
+            seat: "alice".into(), session: None, primary: "main".into(), ambient: false, follow: false, kind: None,
+            token: None, release: None, hold_ms: 0, pid: None, start: None, rings_max: 64,
+        };
+        let mut n = 0;
+        let mut post = |to: &str| {
+            use std::io::Write;
+            n += 1;
+            let row = json!({"id": format!("{n:012x}"), "ts": "2026-12-23T23:00:00Z", "from": "lead", "text": format!("@{to} row {n}")});
+            let mut f = fs::OpenOptions::new().create(true).append(true).open(store.room_path("main")).unwrap();
+            writeln!(f, "{row}").unwrap();
+            plane.notify_room("main");
+        };
+        let mut wait = || {
+            let out = plane.wait(&store, &req, Instant::now() + Duration::from_secs(5), None).unwrap();
+            req.token = Some(out.token.clone());
+            out
+        };
+        assert!(wait().timed_out);
+        let rest = dir.join(".state/seat-rest/alice.json");
+        fs::create_dir_all(rest.parent().unwrap()).unwrap();
+        let now = crate::readop::now_epoch_f64();
+        fs::write(&rest, json!({"v": 1, "seat": "alice", "by": "owner", "because": "pace", "at": now - 10.0, "until": now + 3600.0}).to_string()).unwrap();
+        for _ in 0..20 { post("alice"); }
+        assert!(wait().timed_out, "the rest holds them");
+        for _ in 0..3 {
+            post("bob");
+            assert!(wait().timed_out);
+        }
+        post("alice");
+        assert!(wait().timed_out);
+        fs::remove_file(&rest).unwrap();
+        let (mut out, mut rang) = (wait(), Vec::new());
+        while let Some(ring) = out.ring.take() {
+            rang.extend(out.rows.iter().filter_map(|r| r.id.clone()));
+            assert_eq!(plane.rung(&store, "alice", &ring).unwrap(), 1);
+            out = wait();
+        }
+        assert_eq!((rang.len(), rang.iter().collect::<BTreeSet<_>>().len()), (21, 21), "every held row rings, each once: {rang:?}");
+        assert!(wait().rows.is_empty(), "what rang is not held");
+        post("alice");
+        assert_eq!(wait().rows.len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_seats_act_sends_no_other_seat_through_the_rooms() {
+        let dir = std::env::temp_dir().join(format!("fleetd-seat-act-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        store.ensure_dirs().unwrap();
+        fs::write(dir.join("settings.json"), r#"{"beacon_doorbell.debounce_s": 0}"#).unwrap();
+        for seat in ["alice", "bob"] { crate::roster::join(&store, seat, "main").unwrap(); }
+        for n in 0..30 { fs::write(store.room_path(&format!("side-{n}")), "").unwrap(); }
+        let plane = Arc::new(WakePlane::new());
+        let watch = crate::wake::RoomWatch::new(&store.chat_dir, Arc::new(crate::wake::PlaneSink(Arc::clone(&plane))));
+        assert!(watch.start());
+        let mut token: BTreeMap<&str, String> = BTreeMap::new();
+        let mut walked = |seat: &'static str| {
+            let req = WaitRequest {
+                seat: seat.into(), session: None, primary: "main".into(), ambient: false, follow: false, kind: None,
+                token: token.get(seat).cloned(), release: None, hold_ms: 0, pid: None, start: None, rings_max: 64,
+            };
+            WALKED.with(|n| n.set(0));
+            let out = plane.wait(&store, &req, Instant::now() + Duration::from_secs(5), Some(&watch)).unwrap();
+            token.insert(seat, out.token.clone());
+            (WALKED.with(std::cell::Cell::get), out.rows.len())
+        };
+        for seat in ["alice", "bob"] { assert!(walked(seat).0 > 30, "a first look reads every room"); }
+        for _ in 0..50 { plane.notify_seat(BTreeSet::from(["bob".to_string()])); }
+        assert_eq!(walked("alice").0, 0, "bob's acts are not hers");
+        assert!(walked("bob").0 > 30, "his own act sends him through every room");
+        let row = json!({"id": "00000000000a", "ts": "2026-12-23T23:00:00Z", "from": "lead", "text": "@alice now"});
+        fs::write(store.room_path("side-7"), format!("{row}\n")).unwrap();
+        plane.notify_room("side-7");
+        plane.notify_seat(BTreeSet::from(["bob".to_string()]));
+        assert_eq!(walked("alice").1, 1, "a row for her beside his act still rings");
+        plane.notify();
+        assert!(walked("alice").0 > 30, "a lost watch still sends everybody through every room");
+        drop(watch);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1933,6 +2163,28 @@ mod tests {
         assert_eq!(plane.rung(&store, "alice", "offer").unwrap(), 1);
         assert_eq!(shown(), json!(["000000000001"]));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_wait_sets_how_many_written_rooms_the_plane_remembers() {
+        let dir = std::env::temp_dir().join(format!("fleetd-chat-answer-rooms-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        std::fs::create_dir_all(dir.join("chat")).unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"chat.wake_answer_rooms": 2}"#).unwrap();
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        let plane = WakePlane::new();
+        for n in 0..5 { plane.notify_room(&format!("before-{n}")); }
+        assert_eq!(plane.state.lock().unwrap().written.len(), 5, "the shipped count holds until a wait reads the setting");
+        let req = WaitRequest {
+            seat: "alice".into(), session: None, primary: "main".into(), ambient: false, follow: false, kind: None,
+            token: None, release: None, hold_ms: 1, pid: None, start: None, rings_max: 8,
+        };
+        plane.wait(&store, &req, Instant::now() + Duration::from_millis(400), None).unwrap();
+        plane.notify_room("after");
+        let guard = plane.state.lock().unwrap();
+        assert_eq!(guard.written.iter().map(|(_, r)| r.as_str()).collect::<Vec<_>>(), ["before-4", "after"]);
+        assert_eq!(guard.forgot, 4, "a token older than what is remembered must read every room");
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2299,5 +2551,107 @@ mod tests {
             "passed must refuse a symlinked room file fail-closed: by={by:?} addressed={addressed} complete={complete}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ambient_machine_dm_row_does_not_wake_waiter_while_non_ambient_does() {
+        let tag = crypto::hex_encode(&crypto::random_bytes::<6>().unwrap());
+        let dir = std::env::temp_dir().join(format!("fleetd-wait-ambient-dm-{tag}"));
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        store.ensure_dirs().unwrap();
+        let seed = crate::machinekey::ensure(&store.global_dir).unwrap();
+        crate::roster::join(&store, "alice", "ops").unwrap();
+        let dm = crate::store::dm_room("alice");
+        let plane = WakePlane::new();
+        let mut req = test_wait_req("alice", "ops", false, None);
+        let arm = plane.wait(&store, &req, Instant::now() + Duration::from_millis(50), None).unwrap();
+        assert!(arm.timed_out);
+        req.token = Some(arm.token);
+
+        crate::post::machine_row_sealed(
+            &store,
+            &dm,
+            "bones",
+            "recovery: obligation stack/hub/100 is overdue (layer 1 hub broken)",
+            Some(&seed),
+            Some("recovery/stack/hub/100"),
+            None,
+            true,
+        )
+        .unwrap();
+        plane.notify_room(&dm);
+        let quiet = plane.wait(&store, &req, Instant::now() + Duration::from_millis(120), None).unwrap();
+        assert!(
+            quiet.timed_out && quiet.rows.is_empty(),
+            "ambient:true recovery row in DM lane must not wake waiter: {quiet:?}"
+        );
+        req.token = Some(quiet.token);
+
+        crate::post::machine_row(
+            &store,
+            &dm,
+            "bones",
+            "recovery: obligation stack/routes/200 is overdue (first ring never delivered)",
+            Some(&seed),
+            Some("recovery/stack/routes/200"),
+        )
+        .unwrap();
+        plane.notify_room(&dm);
+        let woke = plane.wait(&store, &req, Instant::now() + Duration::from_secs(2), None).unwrap();
+        assert!(
+            !woke.timed_out && woke.rows.len() == 1,
+            "non-ambient recovery row must still wake waiter: {woke:?}"
+        );
+        assert!(woke.rows[0].text.as_deref().unwrap_or("").contains("stack/routes/200"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_progress_lru_evicts_unparked_first_and_never_clears_whole() {
+        let mut st = WakeState::default();
+        st.waiters.insert(
+            1,
+            ParkedWaiter {
+                seat_lower: "alice".into(),
+                session: Some("s-live".into()),
+                kind: None,
+                room: "main".into(),
+                ambient: false,
+                pid: None,
+                start: None,
+                retired: false,
+                once_mark: None,
+                carry_release: None,
+            },
+        );
+        let mk = |off: u64| ScanProgress { dev: 1, ino: 2, off, ct: None, rid: None, skip: None, seq: 0 };
+        let k_live_1 = ("alice".into(), Some("s-live".into()), false, "r1".into());
+        let k_live_2 = ("alice".into(), Some("s-live".into()), false, "r2".into());
+        let k_old_1 = ("bob".into(), Some("s-dead".into()), false, "r1".into());
+        let k_old_2 = ("alice".into(), Some("s-old".into()), false, "r3".into());
+        let k_live_3 = ("alice".into(), Some("s-live".into()), false, "r4".into());
+
+        // Insert active waiter entries first (lowest seq), then unparked entries.
+        st.set_scan_progress(k_live_1.clone(), Some(mk(100)), 4);
+        st.set_scan_progress(k_live_2.clone(), Some(mk(200)), 4);
+        st.set_scan_progress(k_old_1.clone(), Some(mk(300)), 4);
+        st.set_scan_progress(k_old_2.clone(), Some(mk(400)), 4);
+        assert_eq!(st.scan_progress.len(), 4);
+
+        // Inserting a 5th entry at cap=4 must evict ONLY the oldest unparked entry (k_old_1),
+        // keeping all active parked waiter entries intact (never clearing whole).
+        st.set_scan_progress(k_live_3.clone(), Some(mk(500)), 4);
+        assert_eq!(st.scan_progress.len(), 4);
+        assert!(st.scan_progress.contains_key(&k_live_1));
+        assert!(st.scan_progress.contains_key(&k_live_2));
+        assert!(st.scan_progress.contains_key(&k_live_3));
+        assert!(!st.scan_progress.contains_key(&k_old_1));
+        assert!(st.scan_progress.contains_key(&k_old_2));
+
+        // Census must report the bounded MAX_SCAN_PROGRESS cap.
+        let plane = WakePlane::new();
+        let readings = plane.census();
+        let sp = readings.iter().find(|r| r.owner == "chat.wake.scan_progress").expect("scan_progress reading");
+        assert_eq!(sp.bound, Some(MAX_SCAN_PROGRESS));
     }
 }

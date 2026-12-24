@@ -3,7 +3,7 @@
 //! cell, the fabd route, and the after-land report past the LANDED line. A batch's train of several lanes is lander/batch.rs.
 
 use super::git::{self, is_oid, short, Repo};
-use super::ports::{LaneReceipts, RoomPost, TaskDoor};
+use super::ports::{ActClose, LaneReceipts, RoomPost, TaskDoor};
 use fleetd_infra::tail::StatKey;
 use fleetd_infra::text::repr as py_repr;
 use serde_json::{json, Map, Value};
@@ -20,15 +20,15 @@ pub mod derived;
 mod effectcell;
 pub(crate) mod github_pr;
 mod homework;
+mod lead;
 pub mod meter;
 mod onmain;
 pub mod readycost;
 pub mod cureproof;
-pub(crate) mod redcap;
-pub(crate) mod redread;
 pub(crate) mod repogate;
 pub(crate) mod revert;
 mod revert_books;
+mod room;
 mod shared_ff;
 mod width;
 mod withdraw;
@@ -52,6 +52,7 @@ pub use batch::{Batch, BatchMember};
 pub use check::GUARDS as CHECK_GUARDS;
 pub use conflict::{Tell, LATCH};
 pub use onmain::OnMain;
+pub use lead::land_lead;
 pub use revert::Revert;
 pub use withdraw::Withdraw;
 
@@ -99,10 +100,7 @@ pub struct Settings {
     pub effect_cell: bool,
     pub effect_keep_days: i64,
     pub effect_infra_retries: u32,
-    pub queue_door: String,
     pub own_driver_remotes: Vec<String>,
-    /// `push.fix_focused` (default true): whether a `--fix` land uses focused open-episode test selection.
-    pub fix_focused: bool,
 }
 
 impl Default for Settings {
@@ -136,15 +134,13 @@ impl Default for Settings {
             effect_cell: false,
             effect_keep_days: 7,
             effect_infra_retries: 2,
-            queue_door: QUEUE_DOOR.to_owned(),
             own_driver_remotes: vec![DEFAULT_OWN_DRIVER_REMOTE.to_owned()],
-            fix_focused: true,
         }
     }
 }
 
 pub const OWN_DRIVER_KEY: &str = "land.own_driver_remotes";
-const DEFAULT_OWN_DRIVER_REMOTE: &str = "https://github.com/akapug/fleet=scripts/land";
+const DEFAULT_OWN_DRIVER_REMOTE: &str = "https://github.com/akapug/fleet=fleet land enter";
 
 fn sh_quote_simple(s: &str) -> String {
     if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"@%_+=:,./-".contains(&b)) {
@@ -152,41 +148,6 @@ fn sh_quote_simple(s: &str) -> String {
     } else {
         format!("'{}'", s.replace('\'', "'\"'\"'"))
     }
-}
-
-pub const QUEUE_DOOR_KEY: &str = "land.queue_door";
-pub const QUEUE_DOOR: &str = "scripts/land";
-
-/// A `land.queue_door` value the land takes: empty (off), or a relative path that stays inside the checkout.
-fn queue_door_ok(door: &str) -> bool {
-    let path = Path::new(door);
-    door.is_empty()
-        || (path.is_relative() && path.components().all(|c| matches!(c, std::path::Component::Normal(_))))
-}
-
-/// True when `door` is a non-empty, checkout-contained relative path whose intermediate components are real directories
-/// and whose target under `top` is a non-empty, executable regular file (read via `symlink_metadata`, so symlinks,
-/// directories, empty files, non-executables, and escaping paths are all refused). Shared by `queue_door_of` across
-/// `check.rs` and `duty.rs` (`door_exec` / `door_refusal`).
-fn is_real_queue_door(top: &Path, door: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    if door.is_empty() || !queue_door_ok(door) {
-        return false;
-    }
-    let mut cur = top.to_path_buf();
-    let mut comps = Path::new(door).components().peekable();
-    while let Some(comp) = comps.next() {
-        cur.push(comp);
-        let Ok(meta) = std::fs::symlink_metadata(&cur) else { return false };
-        if comps.peek().is_some() {
-            if !meta.is_dir() {
-                return false;
-            }
-            continue;
-        }
-        return meta.is_file() && meta.len() > 0 && (meta.permissions().mode() & 0o111) != 0;
-    }
-    false
 }
 
 impl Settings {
@@ -285,16 +246,10 @@ impl Settings {
         if let Some(n) = int(effectcell::INFRA_KEY, 0, 10) {
             s.effect_infra_retries = n as u32;
         }
-        if let Some(door) = over(&doc, QUEUE_DOOR_KEY, at).and_then(Value::as_str).map(str::trim).filter(|d| queue_door_ok(d)) {
-            s.queue_door = door.to_owned();
-        }
         if let Some(rows) = over(&doc, OWN_DRIVER_KEY, at).and_then(Value::as_array) {
             if rows.iter().all(|v| v.is_string()) {
                 s.own_driver_remotes = rows.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             }
-        }
-        if let Some(on) = over(&doc, "push.fix_focused", at).and_then(Value::as_bool) {
-            s.fix_focused = on;
         }
         let next = fleetd_infra::settings_until::next_deadline(&doc, at);
         (s, next)
@@ -330,13 +285,18 @@ pub struct Answer {
 }
 
 #[derive(Debug)]
-struct Stop {
+pub(super) struct Stop {
     stage: &'static str,
     why: String,
     witness: Value,
 }
 
 impl Stop {
+    /// The line a refused land says.
+    pub(super) fn said(&self) -> String {
+        format!("fleet land: REFUSED at {} — {}", self.stage, self.why)
+    }
+
     fn new(stage: &'static str, why: impl Into<String>) -> Stop {
         let why = why.into();
         let witness = refusal(stage, &why, &[], None, None, &[]);
@@ -454,51 +414,73 @@ impl Line {
 
 const ATTACH_POLL: Duration = Duration::from_millis(200);
 
-fn land_record_rows(dir: &Path) -> Vec<Value> {
-    let Ok(bytes) = fleetd_infra::fs::read_regular(&dir.join(LEDGER)) else { return Vec::new() };
-    let Ok(body) = String::from_utf8(bytes) else { return Vec::new() };
-    body.lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(Value::is_object)
-        .collect()
+enum AttachedRow {
+    Skip,
+    Refused(String, String),
+    Cleared,
 }
 
+fn attached_row(row: &Value, pre: &Preflight, holder_attempt: &str, since: f64) -> AttachedRow {
+    if !row.is_object() || row.get("apply").and_then(Value::as_bool) == Some(false) {
+        return AttachedRow::Skip;
+    }
+    let row_attempt = row.get("attempt").and_then(Value::as_str).filter(|s| !s.is_empty());
+    if let Some(a) = row_attempt {
+        if !holder_attempt.is_empty() && a != holder_attempt {
+            return AttachedRow::Skip;
+        }
+    } else {
+        let ts = row.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
+        if ts < since - 5.0 {
+            return AttachedRow::Skip;
+        }
+    }
+    let tip = row.get("tip").and_then(Value::as_str).unwrap_or("");
+    let lane = row.get("lane").and_then(Value::as_str).unwrap_or("");
+    if tip != pre.tip && (pre.lane.is_empty() || lane != pre.lane) {
+        return AttachedRow::Skip;
+    }
+    let Some(outcome) = row.get("outcome").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return AttachedRow::Skip;
+    };
+    if outcome == "dry-run" {
+        return AttachedRow::Skip;
+    }
+    if outcome.starts_with("refused:") && outcome != "refused:interrupted" {
+        let why = row.get("why").and_then(Value::as_str).unwrap_or("").to_string();
+        AttachedRow::Refused(outcome.to_string(), why)
+    } else {
+        AttachedRow::Cleared
+    }
+}
+
+#[cfg(test)]
 fn attached_refusal(rows: &[Value], pre: &Preflight, holder_attempt: &str, since: f64) -> Option<(String, String)> {
     let mut ended = None;
     for row in rows {
-        if row.get("apply").and_then(Value::as_bool) == Some(false) {
-            continue;
-        }
-        let row_attempt = row.get("attempt").and_then(Value::as_str).filter(|s| !s.is_empty());
-        if let Some(a) = row_attempt {
-            if !holder_attempt.is_empty() && a != holder_attempt {
-                continue;
-            }
-        } else {
-            let ts = row.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
-            if ts < since - 5.0 {
-                continue;
-            }
-        }
-        let tip = row.get("tip").and_then(Value::as_str).unwrap_or("");
-        let lane = row.get("lane").and_then(Value::as_str).unwrap_or("");
-        if tip != pre.tip && (pre.lane.is_empty() || lane != pre.lane) {
-            continue;
-        }
-        let Some(outcome) = row.get("outcome").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if outcome == "dry-run" {
-            continue;
-        }
-        if outcome.starts_with("refused:") && outcome != "refused:interrupted" {
-            let why = row.get("why").and_then(Value::as_str).unwrap_or("").to_string();
-            ended = Some((outcome.to_string(), why));
-        } else {
-            ended = None;
+        match attached_row(row, pre, holder_attempt, since) {
+            AttachedRow::Skip => {}
+            AttachedRow::Refused(outcome, why) => ended = Some((outcome, why)),
+            AttachedRow::Cleared => ended = None,
         }
     }
     ended
+}
+
+fn attached_refusal_in(dir: &Path, pre: &Preflight, holder_attempt: &str, since: f64) -> Option<(String, String)> {
+    let mut answer = None;
+    let _ = fleetd_infra::tail::lines_rev(&dir.join(LEDGER), |line| {
+        let Ok(row) = serde_json::from_slice::<Value>(line) else { return false };
+        match attached_row(&row, pre, holder_attempt, since) {
+            AttachedRow::Skip => false,
+            AttachedRow::Refused(outcome, why) => {
+                answer = Some((outcome, why));
+                true
+            }
+            AttachedRow::Cleared => true,
+        }
+    });
+    answer
 }
 
 #[derive(Default)]
@@ -518,7 +500,7 @@ struct Waiter {
     lane: String,
 }
 
-type ReleaseFollowCache = (Option<StatKey>, Option<StatKey>, PathBuf, PathBuf, PathBuf);
+type ReleaseFollowCache = (Option<StatKey>, Option<StatKey>, PathBuf, PathBuf);
 
 /// The resident land service.
 pub struct Lander {
@@ -535,6 +517,8 @@ pub struct Lander {
     receipts: Option<Arc<dyn LaneReceipts>>,
     tasks: Option<Arc<dyn TaskDoor>>,
     room_post: Option<Arc<dyn RoomPost>>,
+    /// Duty 9's close of a landed change's open [ACT] rows (ports::ActClose), bound by the front.
+    act_close: Option<Arc<dyn ActClose>>,
     /// The global dir whose custody book answers who holds a lane (lander/redread.rs, lander/check_guards.rs).
     claims_root: PathBuf,
     /// One land meter pass at a time (lander/meter.rs): its state file has one writer, this service.
@@ -542,7 +526,7 @@ pub struct Lander {
     /// Last successful dead-seat sweep epoch on the resident clock pass (`meter_pass_clock`), so the 2-minute meter tick
     /// does not walk `/proc` + full seat verdicts every 120 s while CLI `fleet land meter` still sweeps on demand.
     last_dead_sweep: Mutex<Option<f64>>,
-    /// Stat-keyed memo of the three `release.follow.*` paths (`runs`, `follow`, `followed`) so `follower_records`
+    /// Stat-keyed memo of the two `release.follow.*` paths (`follow`, `followed`) so `release_records`
     /// avoids cloning `Catalog::shipped_fleet()` and re-reading both `settings.json` files every pass.
     current_follow: Mutex<Option<ReleaseFollowCache>>,
     /// Regeneration job runner for `land.regen_cmd` (lander/derived.rs); defaults to `Lander::default_fab_regen`.
@@ -555,7 +539,7 @@ pub struct Lander {
     wait_signal: Arc<(Mutex<u64>, Condvar)>,
 }
 
-fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     fleetd_infra::time::unix_now_ns()
         .map(|ns| (ns as f64) / 1e9)
         .unwrap_or(0.0)
@@ -580,6 +564,7 @@ impl Lander {
             receipts: None,
             tasks: None,
             room_post: None,
+            act_close: None,
             claims_root: fleet_home.join("_global"),
             meter_turn: Mutex::new(()),
             last_dead_sweep: Mutex::new(None),
@@ -657,10 +642,24 @@ impl Lander {
         self
     }
 
-    /// The service posting red-cap asks to the resolved project lead's room through duty 9 (lander/redcap.rs).
+    /// The service posting a landed row's go-live step to its room through duty 9 (lander/lead.rs).
     pub fn with_room_post(mut self, room_post: Arc<dyn RoomPost>) -> Lander {
         self.room_post = Some(room_post);
         self
+    }
+
+    /// The service closing a landed change's open [ACT] rows through duty 9's ack op (ports::ActClose).
+    pub fn with_act_close(mut self, act_close: Arc<dyn ActClose>) -> Lander {
+        self.act_close = Some(act_close);
+        self
+    }
+
+    /// The room's open [ACT] rows of `lane`'s change closed as done with `sha`. None bound: nothing to close with.
+    pub(in crate::land) fn close_acts(&self, room: &str, project: &str, lane: &str, sha: &str) -> Result<(), String> {
+        match &self.act_close {
+            Some(close) => close.close(room, project, lane, sha),
+            None => Ok(()),
+        }
     }
 
     /// Read leases from the custody book of `global`, a front's own global dir, where that is not `<fleet home>/_global`.
@@ -756,39 +755,20 @@ impl Lander {
         None
     }
 
-    fn refuse_own_driver(&self, where_: &Path, lane: Option<&str>) -> Result<(), Stop> {
+    pub(super) fn refuse_own_driver(&self, where_: &Path) -> Result<(), Stop> {
         let Ok((remote, _branch)) = trunk_of(where_) else {
             return Ok(());
         };
         let Some((url, driver)) = self.own_driver(where_, &remote) else {
             return Ok(());
         };
-        let lane = lane
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .or_else(|| current_branch(where_))
-            .unwrap_or_else(|| "HEAD".to_owned());
-        let quoted_lane = sh_quote_simple(&lane);
-        let command = format!("{driver} {quoted_lane} -m '<message>'");
+        let command = format!("{driver} --repo {}", sh_quote_simple(&realpath(where_).to_string_lossy()));
         let why = format!(
             "{url} lands through its own driver, not `fleet land` ({OWN_DRIVER_KEY} names it): this land would push to its trunk past that driver's gate. Nothing was fetched or pushed. Run it from this worktree ({}): {command}",
             realpath(where_).display()
         );
         let witness = refusal("own-driver", &why, &[], None, Some(command), &[]);
         Err(Stop::with("own-driver", why, witness))
-    }
-
-    /// The checkout top holding `where_` and the land queue door it carries (`land.queue_door`, a checkout-contained,
-    /// non-empty, executable regular file at that path under the top, never a symlink), when it carries one: that
-    /// checkout lands through its door (`duty.rs` `door_exec`), not through this service.
-    pub fn queue_door_of(&self, where_: &Path) -> Option<(PathBuf, String)> {
-        git::with_env(&self.git_env, || {
-            let door = self.settings().queue_door;
-            if door.is_empty() || !queue_door_ok(&door) {
-                return None;
-            }
-            checkout_root(where_).filter(|top| is_real_queue_door(top, &door)).map(|top| (top, door))
-        })
     }
 
     /// The repository at `dir`, with its helpers, kept for the next land of it.
@@ -1019,42 +999,9 @@ impl Lander {
         began: Instant,
         out: &mut Answer,
     ) -> Option<Result<Option<End>, Stop>> {
-        if req.apply && self.red_cap_active() {
-            if let Some(why) = self.red_cap_halt(root, Some(row)) {
-                let tip = self.repo(&checkout_root(where_).unwrap_or_else(|| where_.to_owned()))
-                    .resolve_commit("HEAD")
-                    .ok()
-                    .flatten()
-                    .filter(|tip| is_oid(tip));
-                if let Some(tip) = tip {
-                    let lane = current_branch(where_).unwrap_or_else(|| short(&tip).to_owned());
-                    let checkout = checkout_root(where_).unwrap_or_else(|| where_.to_owned());
-                    match self.hold_at_red_cap(root, &checkout, &tip, &lane, &why) {
-                        Some(id) => {
-                            row.insert("tip".into(), json!(tip));
-                            row.insert("lane".into(), json!(lane));
-                            if let Ok((remote, branch)) = trunk_of(where_) {
-                                row.insert("trunk_ref".into(), json!(format!("refs/heads/{branch}")));
-                                row.insert("trunk_remote".into(), json!(remote));
-                            }
-                            row.insert("held".into(), json!({"ticket": id, "by": "red cap"}));
-                            out.notes.push(format!(
-                                "fleet land: HELD at red-cap — this run did not land; its ticket {id} stays queued (held: red \
-                                 cap) and boards on its own once the cap opens: the resident driver reads the meter each pass, \
-                                 then proves and lands it, so nothing needs running again: {tip}"
-                            ));
-                        }
-                        None => out.notes.push("fleet land: the held ticket did not write, so this land stays refused".to_owned()),
-                    }
-                }
-                return Some(Err(Stop::new("red-cap", why)));
-            }
-        }
-        if let Err(stop) = self.refuse_own_driver(where_, None) {
+        if let Err(stop) = self.refuse_own_driver(where_) {
             return Some(Err(stop));
         }
-        self.board_held(root, out);
-        self.announce_held(root, out);
         let pre = match self.preflight(where_, row, &mut out.notes) {
             Ok(Preflighted::Ready(pre)) => pre,
             Ok(Preflighted::End(end)) => return Some(Ok(Some(end))),
@@ -1131,8 +1078,7 @@ impl Lander {
         while station.has_attempt(&holder.attempt) {
             std::thread::sleep(ATTACH_POLL);
         }
-        let rows = land_record_rows(&self.state_dir(root));
-        match attached_refusal(&rows, pre, &holder.attempt, since) {
+        match attached_refusal_in(&self.state_dir(root), pre, &holder.attempt, since) {
             Some((outcome, why)) => Some(Stop::new(
                 "attached",
                 format!(
@@ -1264,13 +1210,6 @@ impl Lander {
         if let Some(why) = held {
             return Err(Stop::new("held", why));
         }
-        if self.red_cap_active() {
-            let t = Instant::now();
-            let trunk_ref = format!("refs/heads/{branch}");
-            let res = self.red_cap_check(where_, root, &base, &trunk_ref, &changed, false, row, say);
-            Self::phase(row, "red-cap", t, ());
-            res?;
-        }
         let top = checkout_root(where_).unwrap_or_else(|| where_.to_owned());
         // A project whose proof is its trusted gate (`land.gate_cmd`) runs that gate before its push, never a pre-push
         // hook rung: a dry run names the hook refusal only when no trusted gate is the proof, and an unreadable policy
@@ -1295,6 +1234,12 @@ impl Lander {
                 return Err(no_test_rung(missing, root));
             }
             self.gate_receipt_missing(where_, &repo, &remote, &branch, &base, &tip)?;
+        }
+        // The merge below composes the checkout's HEAD: a commit made since the preflight (a land waits for its turn in
+        // between) was judged by nothing above, so it never rides in the tip's place.
+        let now_head = read(repo.resolve_commit("HEAD"), "HEAD")?;
+        if now_head != tip {
+            return Err(Stop::new("compose", format!("the lane HEAD moved from {tip} to {now_head} since this land read it; run `fleet land` again to land the new tip")));
         }
         let t = Instant::now();
         let (prospective, regenerated) = if req.apply {
@@ -1409,7 +1354,7 @@ impl Lander {
             }
             let lease = format!("--force-with-lease=refs/heads/{branch}:{base}");
             self.andon(p.train.unwrap_or(std::slice::from_ref(&p.tip)))?;
-            let pushed = pinned_push_with_fix(where_, p.url, &format!("{head}:refs/heads/{branch}"), &[lease.as_str()], p.seat, p.train.is_some(), s.fix_focused, queue, s.push_timeout);
+            let pushed = pinned_push(where_, p.url, &format!("{head}:refs/heads/{branch}"), &[lease.as_str()], p.seat, p.train.is_some(), queue, s.push_timeout);
             Self::phase(row, if spent == 0 { "push" } else { "requalify" }, t, ());
             row.insert("push_rc".into(), json!(pushed.code));
             say.extend(pushed.lines.iter().cloned());
@@ -1420,12 +1365,7 @@ impl Lander {
                 row.insert("unplaced".into(), json!(true));
             }
             let timed_out = pushed.expired.map(|clock| {
-                super::rung::push_timeout_line(
-                    clock,
-                    queue.as_secs(),
-                    s.push_timeout.as_secs(),
-                    &pushed.lines,
-                ) + &hook_was(&pushed.lines, s.hook_was_chars)
+                super::rung::push_timeout_line(clock, queue.as_secs(), s.push_timeout.as_secs()) + &hook_was(&pushed.lines, s.hook_was_chars)
             });
             if let Some(line) = &timed_out {
                 say.push(line.clone());
@@ -2380,18 +2320,9 @@ pub(crate) fn git_config_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
 /// Run `git push` pinned to the single resolved `url` so push, readback, and lock cannot diverge across `pushInsteadOf`, `insteadOf`, worktree/include config, or edits: the push names a fresh alias (a '/' in it, so no remote section or remotes file can name it) that this call's environment maps WHOLE to `url` by one `url.<url>.insteadOf`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pinned_push(where_: &Path, url: &str, refspec: &str, extra_args: &[&str], seat: Option<&str>, train: bool, queue: Duration, wall: Duration) -> git::Pushed {
-    pinned_push_with_fix(where_, url, refspec, extra_args, seat, train, true, queue, wall)
-}
-
-/// `pinned_push` carrying `push.fix_focused`: off names `FAB_PUSH_FIX=` empty so an inherited value cannot arm the fix door.
-#[allow(clippy::too_many_arguments)]
-fn pinned_push_with_fix(where_: &Path, url: &str, refspec: &str, extra_args: &[&str], seat: Option<&str>, train: bool, fix_focused: bool, queue: Duration, wall: Duration) -> git::Pushed {
     let alias = format!("fleet-lander-push/{}", fleetd_infra::crypto::hex_encode(&random16()));
     let instead_key = format!("url.{url}.insteadOf");
     let mut owned: Vec<(String, String)> = land_push_env(seat, train).into_iter().map(|(k, v)| (k.into(), v.into())).collect();
-    if !fix_focused {
-        owned.push(("FAB_PUSH_FIX".into(), String::new()));
-    }
     owned.extend(git_config_env(&[(&instead_key, &alias)]));
     let env: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let mut args = vec!["push"];
@@ -2447,7 +2378,7 @@ fn no_test_rung(missing: &NoRung, root: &Path) -> Stop {
         let cure = format!("fab work install-guard --apply --profile rail --repo {quoted}");
         (
             format!(
-                "{}, so the push would run no test; `fab work install-guard --apply` rewrites that same hook, so restore pre-push v19 through the rail profile, whose pre-push runs it: `{cure}` (it restores a leak chain from its reviewed kept pre-push.v18, and says why when it cannot)",
+                "{}, so the push would run no test; `fab work install-guard --apply` rewrites that same hook, so restore pre-push v19 through the rail profile, whose pre-push runs it: `{cure}` (it restores a leak chain from its reviewed kept pre-push.v18; a fresh leak checkout with nothing kept is declared a rail first, `git config fab.guard.profile rail` and `git config fab.audience LOCAL|TEAM|WORLD`, its leak hooks pinned by sha256 in rail-reviewed-predecessors.json, and it says why when it cannot)",
                 missing.why
             ),
             cure,
@@ -3372,7 +3303,7 @@ pub(crate) fn normalize_remote(url: &str) -> String {
     u.strip_suffix(".git").unwrap_or(u).to_lowercase()
 }
 
-pub(crate) fn project_identity(root: &Path) -> String {
+pub fn project_identity(root: &Path) -> String {
     let real = realpath(root);
     match common_gitdir(&real) {
         Some(common) => {
@@ -3496,9 +3427,9 @@ impl Lander {
 #[cfg(test)]
 mod tests {
     use super::{
-        attached_refusal, canonical_destination, git_anonymized, json, project_identity, push_attribution, push_reported_destination,
-        ref_told, repo_state_dir, station_key, Arc, Instant, MutexGuard, Path, Preflight, PushAttribution::*, Repo,
-        Ride, Station, Ticket, Told,
+        attached_refusal, attached_refusal_in, canonical_destination, git_anonymized, json, project_identity, push_attribution,
+        push_reported_destination, ref_told, repo_state_dir, station_key, Arc, Instant, MutexGuard, Path, Preflight, PushAttribution::*,
+        Repo, Ride, Station, Ticket, Told, Value, LEDGER,
     };
 
     #[test]
@@ -3761,6 +3692,106 @@ mod tests {
             None,
             "a different attempt's refusal must not be attributed to holder"
         );
+    }
+
+    #[test]
+    fn attached_refusal_in_reads_the_same_answer_off_the_ledger() {
+        let pre = Preflight {
+            t: Instant::now(),
+            repo: Arc::new(Repo::new(Path::new("/tmp"))),
+            remote: "origin".into(),
+            branch: "main".into(),
+            url: "/tmp/origin.git".into(),
+            tip: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            lane: "lane/x".into(),
+            base: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        };
+        let since = 1_700_000_000.0;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("lander-attached-in-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = dir.join(LEDGER);
+
+        // Rows that never match: other attempts, dry runs, other tips and lanes, rows without an outcome.
+        let mut padding = Vec::new();
+        for i in 0..3000 {
+            padding.push(json!({
+                "ts": since - 1000.0 + i as f64,
+                "tip": format!("{:040x}", i),
+                "lane": format!("lane/{i}"),
+                "apply": true,
+                "attempt": format!("attempt-other-{i}"),
+                "outcome": "refused:push",
+                "why": "not the holder's",
+            }));
+        }
+        let mut body = String::new();
+        let mut put = |row: &Value| {
+            body.push_str(&fleetd_infra::pyjson::dumps_value(row, None, true));
+            body.push('\n');
+        };
+        // Deep in the file: the holder's refusal, then its landing — the landing clears it.
+        put(&json!({"ts": since - 2.0, "tip": pre.tip, "lane": pre.lane, "apply": true,
+                    "attempt": "attempt-holder", "outcome": "refused:push", "why": "holder push failed"}));
+        for row in &padding {
+            put(row);
+        }
+        put(&json!({"ts": since + 1.0, "tip": pre.tip, "lane": pre.lane, "apply": true,
+                    "attempt": "attempt-holder", "outcome": "landed"}));
+        for row in padding.iter().take(500) {
+            put(row);
+        }
+        // A torn last line, unterminated, changes nothing.
+        body.push_str("{\"outcome\":\"refused:push\",\"tip\":\"");
+        std::fs::write(&ledger, &body).unwrap();
+
+        // The whole-file read's answer over the same bytes.
+        let text = std::fs::read_to_string(&ledger).unwrap();
+        let rows: Vec<Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(Value::is_object)
+            .collect();
+        assert_eq!(
+            attached_refusal_in(&dir, &pre, "attempt-holder", since),
+            attached_refusal(&rows, &pre, "attempt-holder", since),
+            "the backward scan answers what the whole-file read answered"
+        );
+        assert_eq!(attached_refusal_in(&dir, &pre, "attempt-holder", since), None, "the holder's landing cleared its refusal");
+
+        // A newer attempt-less row for the tip and lane, inside the skew window, is the last match: its refusal stands.
+        let mut body2 = body.clone();
+        body2.push('\n');
+        body2.push_str(&fleetd_infra::pyjson::dumps_value(
+            &json!({"ts": since + 2.0, "tip": pre.tip, "lane": pre.lane, "apply": true,
+                    "outcome": "refused:push", "why": "legacy row"}),
+            None,
+            true,
+        ));
+        body2.push('\n');
+        std::fs::write(&ledger, &body2).unwrap();
+        let rows2: Vec<Value> = body2
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(Value::is_object)
+            .collect();
+        assert_eq!(
+            attached_refusal_in(&dir, &pre, "attempt-holder", since),
+            attached_refusal(&rows2, &pre, "attempt-holder", since),
+        );
+        assert_eq!(
+            attached_refusal_in(&dir, &pre, "attempt-holder", since),
+            Some(("refused:push".to_owned(), "legacy row".to_owned())),
+            "the newest matching row decides"
+        );
+
+        // No ledger at all is no rows.
+        std::fs::remove_file(&ledger).unwrap();
+        assert_eq!(attached_refusal_in(&dir, &pre, "attempt-holder", since), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4091,48 +4122,4 @@ mod unshallow_helper_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn active_claim_handles_multibyte_utf8_lease_without_panicking() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!("lander-redread-utf8-{}-{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let fleet = root.join("fleet");
-        let fab = root.join("fab");
-        let repo = root.join("repo");
-        std::fs::create_dir_all(&fleet).unwrap();
-        std::fs::create_dir_all(&fab).unwrap();
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        // 'a' (1 byte) + 4x 'é' (2 bytes each) => byte 8 falls mid-character of the 4th 'é'.
-        let lease = "aéééé-tail";
-        let lease_prefix: String = lease.chars().take(8).collect();
-        std::fs::write(
-            repo.join(".git").join("config"),
-            format!("[branch \"lane/utf8-lane\"]\n\tfabLeaseHolder = seat-a\n\tfabLeaseId = {lease_prefix}\n\tfabLeaseGeneration = 1\n"),
-        )
-        .unwrap();
-        let lander = Lander::new(&fleet, &fab);
-        let claims_path = lander.claims_file().unwrap();
-        std::fs::create_dir_all(claims_path.parent().unwrap()).unwrap();
-        let common = common_gitdir(&repo).unwrap();
-        let claims = json!({
-            "worktree:repo:utf8-lane": {
-                "exp_wall": now() + 3600.0,
-                "repo": common.display().to_string(),
-                "holder": "seat-a",
-                "lease": lease,
-                "generation": 1,
-                "fence": 1
-            }
-        });
-        std::fs::write(&claims_path, serde_json::to_vec(&claims).unwrap()).unwrap();
-        assert_eq!(
-            redread::active_claim(&lander, &repo, "utf8-lane"),
-            Some(("seat-a".to_owned(), "utf8-lane".to_owned())),
-            "active_claim must compare char-safe lease prefix without panicking on multibyte UTF-8"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

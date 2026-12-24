@@ -1,6 +1,7 @@
 
 use crate::events::receipts;
-use crate::store_cmd_argv::{header_end, split_pipe, ParsedArgs};
+use crate::store_cmd_argv::{header_end, project_flag, split_pipe, ParsedArgs};
+use fleetd_infra::shell::quote;
 use crate::store_cmd_read::{find_typed, kw_list, merge_csv};
 use crate::store_model::{
     cells, load_all_rows, lock_dir, parse_entry, publish_entry, read_host_generic_words,
@@ -453,7 +454,7 @@ pub(crate) fn cmd_add(
     }
 
     let ts = time::iso_utc(now).unwrap_or_default();
-    let pflag = project.map(|p| format!(" --project {p}")).unwrap_or_default();
+    let pflag = project_flag(project);
 
     // Supersede-not-duplicate guard for LIVE entries
     let mut existing_on_disk = false;
@@ -658,7 +659,8 @@ pub(crate) fn cmd_add(
             }
             PremiseWarrantMode::Report => {
                 extra.push(format!(
-                    "  note: premise '{eid}' carries no warrant (source '{src}') — record one with `fleet store warrant {eid} \"<who, when: their words>\"` (store.premise_warrant=report)"
+                    "  note: premise '{eid}' carries no warrant (source '{src}') — record one with `fleet store warrant {}{pflag} \"<who, when: their words>\"` (store.premise_warrant=report)",
+                    quote(eid)
                 ));
             }
         }
@@ -862,7 +864,11 @@ pub(crate) fn cmd_add(
     let mut out = String::new();
     if opts.candidate {
         let _ = writeln!(out, "fleet store: CANDIDATE '{eid}' [{label}] - {statement}");
-        let _ = writeln!(out, "  excluded from inject until confirmed: fleet store confirm {eid}");
+        let _ = writeln!(
+            out,
+            "  excluded from inject until confirmed: fleet store confirm {}{pflag}",
+            quote(eid)
+        );
     } else {
         let _ = writeln!(out, "fleet store: LIVE '{eid}' [{conf_tag}] - {statement}");
     }
@@ -958,6 +964,7 @@ fn near_duplicate_notes(
         }
     }
     let new_set: BTreeSet<&str> = new_cells.iter().map(String::as_str).collect();
+    let pflag = project_flag(project);
     let mut notes = Vec::new();
     for existing in &rows {
         if existing.entry_type != canonical_type
@@ -987,8 +994,8 @@ fn near_duplicate_notes(
         let rank_leg = top_cells >= min_top_cells;
         if shared_words >= min_words && (overlap_leg || rank_leg) {
             notes.push(format!(
-                "  note: near-duplicate of '{}' ({shared_probes} shared probes, {shared_words} words, {top_cells} top cells) — consider `fleet store revise {}`",
-                existing.id, existing.id
+                "  note: near-duplicate of '{}' ({shared_probes} shared probes, {shared_words} words, {top_cells} top cells) — consider `fleet store revise {}{pflag}`",
+                existing.id, quote(&existing.id)
             ));
         }
     }
@@ -1016,6 +1023,7 @@ fn cmd_lifecycle_inner(
     is_owner: bool,
 ) -> Result<String, (String, String, u8)> {
     let ts = time::iso_utc(ctx.now).unwrap_or_default();
+    let pflag = project_flag(ctx.project);
     match cmd {
         "revise" => {
             let eid = ns.at(0);
@@ -1024,7 +1032,7 @@ fn cmd_lifecycle_inner(
             if eid.is_empty() || (stmt.is_empty() && !record_existing) {
                 return Err(err_out(
                     2,
-                    "usage: fleet store revise <id> <corrected statement...> [--type T] [--record-existing]\n  Stages a correction to a LIVE entry; it keeps serving its current statement until `fleet store confirm <id>`. --record-existing takes NO statement: it stages the entry's CURRENT body as the revision.\n",
+                    "usage: fleet store revise <id> <corrected statement...> [--type T] [--record-existing] [--project P]\n  Stages a correction to a LIVE entry; it keeps serving its current statement until `fleet store confirm <id> [--project P]`. --record-existing takes NO statement: it stages the entry's CURRENT body as the revision.\n  <id> accepts bare id or <type>:<id>; a premise written by `add premise` is stored as prior (use prior:<id>, premise:<id>, or --type prior|premise).\n",
                 ));
             }
             ctx.mutate("revise", eid, ns.get("--type"), |e| {
@@ -1055,13 +1063,18 @@ fn cmd_lifecycle_inner(
                 Ok(())
             })?;
             record_event(ctx.state_root, actor, "store.revise", eid, "staged revision", ctx.now);
+            let qid = quote(eid);
+            let tflag = ns
+                .get("--type")
+                .map(|t| format!(" --type {}", quote(t)))
+                .unwrap_or_default();
             Ok(if record_existing {
                 format!(
-                    "fleet store: EXISTING BODY STAGED AS THE REVISION on '{eid}' — the entry already serves this text and keeps serving it; nothing is rewritten. Land the receipt with:\n  fleet store confirm {eid}\n"
+                    "fleet store: EXISTING BODY STAGED AS THE REVISION on '{eid}' — the entry already serves this text and keeps serving it; nothing is rewritten. Land the receipt with:\n  fleet store confirm {qid}{tflag}{pflag}\n"
                 )
             } else {
                 format!(
-                    "fleet store: REVISION STAGED on '{eid}' — the live entry is UNCHANGED and still firing. Land it with:\n  fleet store confirm {eid}\n"
+                    "fleet store: REVISION STAGED on '{eid}' — the live entry is UNCHANGED and still firing. Land it with:\n  fleet store confirm {qid}{tflag}{pflag}\n"
                 )
             })
         }
@@ -1397,7 +1410,8 @@ fn cmd_lifecycle_inner(
                 format!(" (recorded by {})", e.display.retracted_by)
             };
             Ok(format!(
-                "fleet store: RETRACTED '{eid}' — the owner withdrew it{by_part}; the entry keeps its text and no longer answers as live. Read it: fleet store get {eid}\n"
+                "fleet store: RETRACTED '{eid}' — the owner withdrew it{by_part}; the entry keeps its text and no longer answers as live. Read it: fleet store get {}{pflag}\n",
+                quote(eid)
             ))
         }
         "pin" | "demote" => {
@@ -1418,9 +1432,10 @@ fn cmd_lifecycle_inner(
                 Ok(())
             })?;
             let typed = format!("{}:{}", e.entry_type, e.id);
+            let qtyped = quote(&typed);
             Ok(if cmd == "pin" {
                 format!(
-                    "fleet store: PINNED '{}' -> always (receipt carries the prior state; restore: fleet store demote {typed} <reason...>)\n",
+                    "fleet store: PINNED '{}' -> always (receipt carries the prior state; restore: fleet store demote {qtyped}{pflag} <reason...>)\n",
                     e.id
                 )
             } else if undo {
@@ -1430,7 +1445,7 @@ fn cmd_lifecycle_inner(
                 )
             } else {
                 format!(
-                    "fleet store: DEMOTED '{}' always -> jit (receipt carries the prior state; restore: fleet store demote {typed} --undo <reason...>)\n",
+                    "fleet store: DEMOTED '{}' always -> jit (receipt carries the prior state; restore: fleet store demote {qtyped} --undo{pflag} <reason...>)\n",
                     e.id
                 )
             })
@@ -1487,9 +1502,9 @@ fn cmd_practice(ctx: &WriteCtx<'_>, ns: &ParsedArgs) -> Result<String, (String, 
         let base_dir = default_path
             .parent()
             .ok_or_else(|| err_out(1, "fleet store practice: invalid constitution.practice_path\n"))?;
-        let norm_root = lexical_clean(ctx.state_root);
-        let norm_base = lexical_clean(base_dir);
-        let norm_target = lexical_clean(&target_path);
+        let norm_root = fleetd_infra::fs::normalize_lexical(ctx.state_root);
+        let norm_base = fleetd_infra::fs::normalize_lexical(base_dir);
+        let norm_target = fleetd_infra::fs::normalize_lexical(&target_path);
         if !norm_base.starts_with(&norm_root) || !norm_target.starts_with(&norm_base) || !norm_target.starts_with(&norm_root) {
             return Err(err_out(
                 1,
@@ -1548,21 +1563,6 @@ fn read_practice_path_setting(state_root: &Path) -> String {
 
 fn expand_practice_path(state_root: &Path, raw: &str) -> PathBuf {
     PathBuf::from(raw.replace("{global}", &state_root.display().to_string()))
-}
-
-fn lexical_clean(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 pub(crate) fn cmd_gates_write(

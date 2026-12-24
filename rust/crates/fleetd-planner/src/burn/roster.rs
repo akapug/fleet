@@ -18,25 +18,10 @@ fn fmt_iso_hm(epoch: Option<f64>) -> String {
         .map_or_else(|| "?".to_string(), |u| format!("{}Z", &u.format_utc_seconds()[..16]))
 }
 
-/// `pk.py slug(s, cap=60)`: `re.sub(r"[^A-Za-z0-9_-]", "-", s).strip("-").lower()[:60] or "default"`.
-fn pk_slug(text: &str) -> String {
-    let replaced: String = text
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
-        .collect();
-    let trimmed = replaced.trim_matches('-').to_ascii_lowercase();
-    let capped: String = trimmed.chars().take(60).collect();
-    if capped.is_empty() {
-        "default".to_string()
-    } else {
-        capped
-    }
-}
-
 /// `chatread/cursor.py _sid8(session)`: `pk.slug(session)[:8]`.
 fn session_key(session: Option<&str>) -> Option<String> {
     let s = session.filter(|v| !v.is_empty())?;
-    Some(pk_slug(s).chars().take(8).collect())
+    Some(fleetd_infra::text::pk_slug(s, 60).chars().take(8).collect())
 }
 
 /// Delegate the duration-or-instant grammar (`Ns`, `Nm`, `Nh`, `Nd`, or ISO-8601 UTC instant,
@@ -318,7 +303,7 @@ pub(super) fn serve_certify(call: &Verb, args: &[String], now: f64) -> Read {
     }
     let mine = register.get(by).and_then(registered_family);
     let theirs = register.get(seat.as_str()).and_then(registered_family);
-    // Two words can name one trainer (`devindsflash`, `devindspro`): the naming canon's own table says which.
+    // Two words can name one trainer (`demojb`, `demolb`): the naming canon's own table says which.
     // A keyed setting: its override names the words it changes, the shipped ones stay under it.
     let mut words = fleetd_seats::record::name_families_of(None);
     words.extend(fleetd_seats::record::name_families_of(Some(&settings.get(fleetd_seats::record::NAME_FAMILIES_KEY))));
@@ -477,7 +462,8 @@ fn verdict_state(word: &str) -> &'static str {
         "archived" => "Archived",
         "paused" => "Paused",
         "unattended" => "Unattended",
-        "unknown" => "Unknown",
+        // Whether a seat on another computer runs is not known here.
+        "unknown" | "on another computer" => "Unknown",
         _ => "Live",
     }
 }
@@ -581,7 +567,7 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
         } else if let Some(rrec) = rested.as_ref().filter(|r| !fleetd_seats::wake::rest::over(r, now)) {
             state_str = "DRYDOCK";
             wall_val = Some("rest");
-            why_str = format!("resting: {}", fleetd_seats::wake::rest::phrase(rrec));
+            why_str = format!("resting: {}", fleetd_seats::wake::rest::phrase_named(rrec, &fleetd_seats::wake::rest::owner_names(call.state_root)));
             reset_val = Some("when the operator brings it back".to_string());
         } else if verdict.as_ref().is_some_and(|v| v.0 == "Parked") {
             state_str = "DRYDOCK";

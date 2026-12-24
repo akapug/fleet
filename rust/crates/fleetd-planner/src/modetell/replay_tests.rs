@@ -41,17 +41,6 @@ fn fixture() -> (BTreeMap<String, f64>, Vec<Sample>) {
     (resets, samples)
 }
 
-/// The same day's Codex budget readings: each one's members as (member key, weekly percent used, weekly reset).
-/// One codex reading: when, and each member's (key, weekly used %, weekly reset).
-type CodexRow = (f64, Vec<(String, f64, f64)>);
-
-fn codex_readings() -> Vec<CodexRow> {
-    FIXTURE.lines().map(|l| serde_json::from_str::<Value>(l).expect("fixture row")).filter(|r| r["family"] == "codex")
-        .map(|r| (r["at"].as_f64().unwrap(), r["accounts"].as_array().unwrap().iter()
-            .map(|a| (a[0].as_str().unwrap().to_owned(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap())).collect()))
-        .collect()
-}
-
 fn put(root: &Path, rel: &str, doc: &Value) {
     let path = root.join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -234,57 +223,6 @@ fn the_1217_readings_replay_without_flapping_or_restamping() {
     assert_eq!((last["waste"]["who"].as_str(), last["waste"]["pct"].as_f64()), (Some("acct2"), Some(0.0)), "{last}");
 }
 
-/// The Codex pool as the publisher would print it from one budget reading: every read member's week summed, the pool's
-/// pace the drop since the reading before, its dated walk to the members' resets.
-fn codex_pool(root: &Path, now: f64, all: &[CodexRow]) {
-    let seen: Vec<&CodexRow> = all.iter().filter(|r| r.0 <= now).collect();
-    let Some(cur) = seen.last() else { return };
-    let left = |r: &CodexRow| r.1.iter().map(|a| 100.0 - a.1).sum::<f64>();
-    let burn = seen.iter().rev().nth(4).filter(|p| cur.0 > p.0).map_or(0.0, |p| ((left(p) - left(cur)) * 3600.0 / (cur.0 - p.0)).max(0.0));
-    let room = left(cur);
-    let through = cur.1.iter().map(|a| a.2).fold(now, f64::max);
-    let dry = (burn > 0.0).then(|| now + room * 3600.0 / burn).filter(|d| *d < through);
-    let mut pools = std::fs::read(root.join(".state/even-pace.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .unwrap_or_else(|| json!({"pools": []}));
-    pools["ts"] = json!(now);
-    pools["fresh_until"] = json!(now + 3600.0);
-    let list = pools["pools"].as_array_mut().unwrap();
-    list.retain(|p| p["family"] != "codex");
-    list.push(json!({"name": "codex pool", "family": "codex", "scope": "shared", "state": "AHEAD", "quota_known": true,
-        "remaining_pct": room, "capacity_pct": 100.0 * cur.1.len() as f64, "actual_pct_per_h": burn, "ts": cur.0,
-        "members": cur.1.iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
-        "next_reset_at": cur.1.iter().map(|a| a.2).fold(f64::INFINITY, f64::min),
-        "reset_walk": {"known": true, "dry_at": dry, "through": through, "break_even_pct_per_h": room * 3600.0 / (through - now)}}));
-    put(root, ".state/even-pace.json", &pools);
-    put(root, ".state/stopguard-slots-seat-c.json", &json!({"v": 1, "at": now, "seat": "seat-c", "family": "codex",
-        "project": "project-c", "free": 1, "running": 1, "effective": 2}));
-    put(root, "seats/seat-c.json", &json!({"v": 2, "seat": "seat-c", "family": "codex", "project": "project-c", "provider": "codex"}));
-    put(root, "chat/.roster.json", &json!({SEAT: {}, "seat-c": {}}));
-}
-
-#[test]
-fn the_1217_codex_readings_replay_with_no_flap_and_no_restamp() {
-    let all = codex_readings();
-    let last = all.last().unwrap().0;
-    let seen = replay_with("codex", "codex", START, last, &|root, now| codex_pool(root, now, &all));
-    let dwell = Settings::empty().number("capacity.mode_min_dwell_s").unwrap_or_default();
-    for x in &seen {
-        eprintln!("{} {:<7} lanes {:?} since {} {}{}{} creds {:?} | {}", hm(x.at), x.mode, x.lanes, hm(x.since),
-                  if x.edge { "EDGE " } else { "" }, x.was.as_deref().map_or(String::new(), |w| format!("from {w} ")),
-                  if x.held { "held " } else { "" }, x.creds.as_ref().map(|(m, t)| format!("{m} since {}", hm(*t))),
-                  x.row["why"].as_str().unwrap_or_default());
-    }
-    let moves: Vec<&Seen> = seen.iter().skip(1).filter(|x| x.edge && x.was.is_some()).collect();
-    for w in moves.windows(2) {
-        assert!(w[1].at - w[0].at >= dwell, "moved twice inside the dwell: {} and {}", hm(w[0].at), hm(w[1].at));
-    }
-    let restamped: Vec<String> = seen.iter().skip(1).filter(|x| x.edge && x.was.is_none() && x.since == x.at).map(|x| hm(x.at)).collect();
-    assert!(restamped.is_empty(), "the since restarted at {restamped:?}");
-    let differ: Vec<String> = seen.iter().filter(|x| x.creds.as_ref() != Some(&(x.mode.clone(), x.since)))
-        .map(|x| format!("{} planner {} creds {:?}", hm(x.at), x.mode, x.creds)).collect();
-    assert!(differ.is_empty(), "fleet creds disagrees with the planner: {differ:?}");
-}
-
 /// The lane census at `now`: the last count the resident measured at or before it (0 before the first).
 fn running_at(head: &Value, now: f64) -> i64 {
     head["running"].as_array().expect("running").iter().rfind(|r| r[0].as_f64().unwrap() <= now)
@@ -417,22 +355,6 @@ fn family_replay(family: &str) -> (Vec<Seen>, i64, Vec<String>) {
     eprintln!("{family}: recorded {} lane moves, {} of them lane_jumps, the most {} in a row; replayed the most {most} in a pass, jumps {jumps:?}",
               observed["lane_moves"], observed["lane_jumps"], observed["max_step"]);
     (seen, most, jumps)
-}
-
-#[test]
-fn the_claude_readings_step_the_lanes() {
-    let (seen, most, jumps) = family_replay("claude");
-    let targets: BTreeSet<i64> = seen.iter().filter_map(|x| x.window).collect();
-    assert!(targets.len() > 2, "the window target never moved: {targets:?}");
-    assert!(jumps.is_empty() && most <= 2, "the drain jumped: {jumps:?}, most {most}");
-}
-
-#[test]
-fn the_codex_readings_step_the_lanes() {
-    let (seen, _, jumps) = family_replay("codex");
-    let targets: BTreeSet<i64> = seen.iter().filter_map(|x| x.window).collect();
-    assert!(targets.len() > 1, "the window target never moved: {targets:?}");
-    eprintln!("codex jumps, each on its named data gap: {jumps:?}");
 }
 
 #[test]

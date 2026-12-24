@@ -450,16 +450,25 @@ fn outgoing_fleet_line(repo: &Repo, tips: &[String], held: &[String]) -> Result<
     Ok(None)
 }
 
-fn trailer_refusal(label: &str, evidence: Result<Option<String>, String>, visibility: impl FnOnce() -> &'static str) -> Option<String> {
+fn trailer_refusal(label: &str, evidence: Result<Option<String>, String>, visibility: impl FnOnce() -> (&'static str, String)) -> Option<String> {
     let sha = match evidence {
         Ok(Some(sha)) => sha,
         Ok(None) => return None,
         Err(why) => return Some(format!("{TRAILERS} REFUSED: {why}")),
     };
     let why = match visibility() {
-        "PRIVATE" => return None,
-        "PUBLIC" => "is PUBLIC",
-        _ => "is not proven private",
+        ("PRIVATE", _) => return None,
+        ("PUBLIC", _) => "is PUBLIC".to_owned(),
+        (_, cause) => {
+            let next = if cause.contains("gh repo view") {
+                "; the read failed, not your commits: run the same `git push` again and rewrite nothing (if it stays so, `gh auth status`)"
+            } else if cause == hostpath::NOT_GITHUB {
+                "; push the lane to its private GitHub origin, then on that box: `git fetch origin <branch>`"
+            } else {
+                ""
+            };
+            format!("is not proven private ({cause}){next}")
+        }
     };
     Some(format!("{TRAILERS} REFUSED: outgoing commit {} carries a Fleet-* line; {label} {why}", short(&sha)))
 }
@@ -471,7 +480,7 @@ fn guard_trailers(repo: &Repo, url: Option<&str>, label: &str, tips: &[String], 
     if url.and_then(|u| super::provenance::local_path(u, &repo.root)).and_then(|p| std::fs::canonicalize(p).ok()).is_some_and(|p| p.is_dir()) {
         return verdict;
     }
-    if let Some(line) = trailer_refusal(label, outgoing_fleet_line(repo, tips, held), || hostpath::visibility_in(repo, url).0) {
+    if let Some(line) = trailer_refusal(label, outgoing_fleet_line(repo, tips, held), || hostpath::visibility_in(repo, url)) {
         verdict.0 = true;
         verdict.1.push(line);
     }
@@ -834,9 +843,13 @@ mod tests {
     #[test]
     fn private_message_lines_need_current_private_visibility() {
         let tagged = || Ok(Some("1".repeat(40)));
-        assert!(trailer_refusal("origin", tagged(), || "PUBLIC").unwrap().contains("is PUBLIC"));
-        assert!(trailer_refusal("origin", tagged(), || "UNKNOWN").unwrap().contains("not proven private"));
-        assert!(trailer_refusal("origin", tagged(), || "PRIVATE").is_none());
+        let said = |state, why: &str| trailer_refusal("origin", tagged(), || (state, why.to_owned()));
+        assert!(said("PUBLIC", "").unwrap().contains("is PUBLIC"));
+        let failed = said("UNKNOWN", "gh repo view timed out after 30s, twice").unwrap();
+        assert!(failed.contains("not proven private (gh repo view timed out after 30s, twice)") && failed.contains("same `git push` again"), "{failed}");
+        let elsewhere = said("UNKNOWN", hostpath::NOT_GITHUB).unwrap();
+        assert!(elsewhere.contains("not proven private") && elsewhere.contains("`git fetch origin <branch>`"), "{elsewhere}");
+        assert!(said("PRIVATE", "").is_none());
         let unexpected = || panic!("visibility should not be queried without a positive message finding");
         assert!(trailer_refusal("origin", Ok(None), unexpected).is_none());
         assert!(trailer_refusal("origin", Err("message is unreadable".into()), unexpected).unwrap().contains("REFUSED: message is unreadable"));

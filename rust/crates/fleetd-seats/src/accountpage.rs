@@ -14,15 +14,28 @@
 //! wherever an address is.
 
 use crate::host::Settings;
-use serde_json::{Map, Value};
-use std::path::Path;
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
 
 /// The setting.
 pub const KEY: &str = "seats.account_question_pages";
 /// What a page's words carry where the account goes.
 pub const EMAIL: &str = "<email>";
-/// The owner's list of seats and projects whose question fleet answers for nobody.
+/// The owner's list of seats, projects and login addresses whose question fleet answers for nobody.
 pub const NEVER_KEY: &str = "autoswitch.account_copy_never";
+/// The lists that keep an account or a seat out of the copy, each with what it names.
+const REFUSING_LISTS: [(&str, &str); 4] = [(ORDER_KEY, "the owner's burn order"), ("switchrule.excluded_homes", "excluded accounts"), ("capacity.homed_pools", "accounts homed to a project"),
+    (NEVER_KEY, "seats, projects and accounts fleet answers for nobody")];
+/// Accounts the switch may be told not to pick (`switchrule.excluded_homes`) whose conversations the owner shares all the same.
+pub const SHARED_KEY: &str = "autoswitch.account_copy_shared";
+/// The seat that fronts the owner: a question fleet leaves standing is told to it beside the seat's lead.
+pub const FRONT_KEY: &str = "console.voice_front_lead";
+/// The owner's burn order: the accounts he spends as his own.
+const ORDER_KEY: &str = "switchrule.fallback_order";
+/// Why an account the owner names nowhere is closed: the one reason he can end himself, by naming it.
+pub const UNNAMED: &str = "is named neither in switchrule.fallback_order nor in autoswitch.account_copy_shared";
+/// The family a Claude Code account's pool is listed under in capacity.homed_pools.
+const CLAUDE_FAMILY: &str = "anthropic";
 /// Why a page is refused for how it is drawn, whatever its cursor: kept with the rows that were seen ([`drawn`]).
 pub const NOT_WHOLE: &str = "its question does not read whole";
 pub const NOT_KNOWN: &str = "its options are not the ones fleet knows, row for row";
@@ -125,6 +138,41 @@ impl Pages {
             return Err(format!("the confirm page's question names {EMAIL}"));
         }
         Ok(Pages { choose, confirm })
+    }
+
+    /// Whether a row of `screen` opens one of the pages, however the rest of it is drawn.
+    pub fn shows(&self, screen: &str) -> bool {
+        !self.choose.question.is_empty() && screen.lines().map(row).any(|(_, t)| squash(t).starts_with(&self.choose.question) || opens(&self.confirm.question, t).is_some())
+    }
+
+    /// Whether `text` (a `seats.blocking_prompts` row) is one of this account question's own markers
+    /// (`choose.question`, `confirm.question` prefix, or a non-pick option of `confirm` such as `"Go Back"`).
+    pub fn is_own_prompt(&self, text: &str) -> bool {
+        let t = squash(text);
+        if t.is_empty() || self.choose.question.is_empty() {
+            return false;
+        }
+        let confirm_head = self.confirm.question.split_once(EMAIL).map_or("", |(h, _)| h).trim();
+        t.eq_ignore_ascii_case(&self.choose.question)
+            || (!confirm_head.is_empty() && t.eq_ignore_ascii_case(confirm_head))
+            || self.confirm.options.iter().enumerate().any(|(i, o)| i != self.confirm.pick && t.eq_ignore_ascii_case(o))
+    }
+
+    /// Whether `screen` still waits on one of the pages: a row opens it and no live Claude input box is drawn under that row.
+    /// A heading quoted earlier in conversation output sits above the live input box and is not active.
+    pub fn shows_active(&self, screen: &str) -> bool {
+        if self.choose.question.is_empty() {
+            return false;
+        }
+        let lines: Vec<&str> = screen.lines().collect();
+        let Some(head) = lines.iter().rposition(|line| {
+            let plain = crate::health::strip_ansi(line);
+            let (_, t) = row(&plain);
+            squash(t).starts_with(&self.choose.question) || opens(&self.confirm.question, t).is_some()
+        }) else {
+            return false;
+        };
+        !crate::host::claude_box_live(&lines[head + 1..].join("\n"))
     }
 
     /// The pages as shipped (fleetd-store shipped_fleet.json).
@@ -302,6 +350,86 @@ pub fn drawn(screen: &str, last_rows: usize, max: usize, pages: &Pages) -> Vec<S
     rows[head..=head + at].iter().take(max).map(|(cursor, text)| format!("{}{}", if *cursor { "> " } else { "" }, mask(text))).collect()
 }
 
+/// A page of Claude Code's own that offers a choice about an account and is none fleet knows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unknown {
+    /// Its first plain words ([`crate::host::heading_of`]), which name no path or address; empty when it opens with none.
+    pub heading: String,
+    /// Its rows as [`drawn`] keeps a known page's, under the edge it is drawn with: this reader reads them back.
+    pub rows: Vec<String>,
+}
+
+/// Whether `text` names an email address (e.g. `dev@example.invalid`), never a bare `@mention` (`@seat`, `@scope/pkg`) or `user@host`.
+fn has_email(text: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | ',' | ';' | '"' | '\''))
+        .any(|tok| {
+            let tok = tok.trim_end_matches(['.', '?', '!', ':']);
+            let Some((local, domain)) = tok.split_once('@') else { return false };
+            !local.is_empty()
+                && !local.starts_with('.')
+                && !local.ends_with('.')
+                && local.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+                && domain.contains('.')
+                && domain.split('.').all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                && domain.rsplit('.').next().is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+        })
+}
+
+/// Claude Code's built-in interactive slash-command pages a person opens (`/config`, `/status`, `/usage`, `/resume`,
+/// `/permissions`, `/agents`, `/mcp`, `/hooks`, `/memory`, `/tasks`, `/plugin`, `/model`, `/help`), never an account question.
+const PERSON_MENU_HEADS: [&str; 12] = [
+    "settings", "resume session", "permissions", "agents", "manage mcp", "mcp servers",
+    "hooks", "memory", "background tasks", "plugins", "select model", "help",
+];
+
+fn is_person_menu(body: &[(bool, &str)]) -> bool {
+    let head = squash(body[0].1).to_lowercase();
+    if head.contains("tab to cycle") {
+        return true;
+    }
+    if PERSON_MENU_HEADS.iter().any(|p| head == *p || head.strip_prefix(p).is_some_and(|r| r.starts_with([' ', ':']))) {
+        return true;
+    }
+    body.last().is_some_and(|(_, t)| squash(t).to_lowercase().contains("enter to resume"))
+}
+
+pub fn unknown(screen: &str, max: usize, pages: &Pages, known: &[crate::cliprompt::Prompt]) -> Option<Unknown> {
+    let plain: Vec<String> = screen.lines().map(crate::health::strip_ansi).collect();
+    let clean = plain.join("\n");
+    let non_account: Vec<_> = known.iter().filter(|p| !pages.is_own_prompt(&p.text)).cloned().collect();
+    let look = crate::health::PaneSettings { prompts: non_account, ..Default::default() };
+    if crate::host::claude_box_live(&clean) || crate::health::pane_mark(&clean, &look).is_none_or(|(kind, _)| kind != "frozen") {
+        return None;
+    }
+    let lines: Vec<&str> = plain.iter().map(String::as_str).collect();
+    let account = |t: &str| has_email(t) || t.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == "account" || w == "accounts");
+    // The lowest edge with a cursor under it: a page may draw a rule over its footer too.
+    let cursor = lines.iter().rposition(|l| row(l).0 && !row(l).1.is_empty())?;
+    let edge = lines[..cursor].iter().rposition(|l| crate::host::page_edge(l))?;
+    let under = lines[edge + 1..].join("\n");
+    let body: Vec<(bool, &str)> = lines[edge + 1..].iter().map(|l| row(l)).filter(|(cursor, text)| *cursor || !text.is_empty()).collect();
+    if body.len() < 3 || body[0].0 || body.iter().filter(|(c, _)| *c).count() != 1 || is_person_menu(&body) {
+        return None;
+    }
+    // A known account page under the edge is `read()`'s to handle, not `unknown()`'s; a page quoted in scrollback above the
+    // edge, or one whose options drifted so `read()` returns None, still reads here.
+    if read(&under, body.len(), pages).is_some() || !body.iter().any(|(_, t)| account(t)) {
+        return None;
+    }
+    let mut rows: Vec<String> = body.iter().take(max).map(|(cursor, text)| format!("{}{}", if *cursor { "> " } else { "" }, mask(text))).collect();
+    if !rows.is_empty() { rows.insert(0, "\u{2594}".repeat(8)); }
+    Some(Unknown { heading: crate::host::heading_of(&lines[edge + 1..]).unwrap_or_default(), rows })
+}
+
+/// Whether the autoswitch pass told of the unknown page `seat` stands at, by `state`, its own state file: `binding`'s process and
+/// session are the seat's own. The pane sensor says nothing beside it.
+pub fn unknown_told(state: &Path, seat: &str, session: Option<&str>) -> bool {
+    // fail-open-allow: an unread state file only lets the pane sensor page as it always did
+    let doc = std::fs::read(state).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).unwrap_or_default();
+    let told = &doc["account_question"][seat]["unknown"];
+    told["kind"] == "told" && session.is_some_and(|s| told["binding"]["session"] == s)
+}
+
 /// `text` with the local part of every address replaced by `<acct>`; the domain and every run of spaces stay, since a
 /// column's padding is part of how a page is drawn.
 fn mask(text: &str) -> String {
@@ -318,6 +446,184 @@ fn mask(text: &str) -> String {
         .collect()
 }
 
+/// What the owner's phone says of `seat`'s question. It names no account or path.
+pub fn phone_words(seat: &str) -> String {
+    format!("{seat} is stopped at Claude Code's account question, and fleet pressed nothing: its pane needs a person. Copy only if its conversation may be shared with the account its pane names.")
+}
+
+/// What it says of a page fleet does not know. It names no account or path.
+pub fn phone_words_unknown(seat: &str) -> String {
+    format!("{seat} stands at a page of Claude Code fleet does not know, after an account switch, and fleet pressed nothing: its pane needs a person.")
+}
+
+/// Where the telling of a standing question is kept, a file a seat, under the fleet global dir.
+const TOLD_DIR: &str = ".state/account-question-told";
+
+fn told_file(global: &Path, seat: &str) -> PathBuf {
+    global.join(TOLD_DIR).join(format!("{seat}.json"))
+}
+
+/// Where the first sight of a question the pane sensor holds back is kept: a file of its own, as the pass writes the telling's.
+const SEEN_DIR: &str = ".state/account-question-seen";
+
+fn seen_file(global: &Path, seat: &str) -> PathBuf {
+    global.join(SEEN_DIR).join(format!("{seat}.json"))
+}
+
+/// The pane sensor's name in such a note.
+pub const SENSOR: &str = "the pane sensor";
+
+/// ONE STANDING QUESTION IS TOLD ONCE. Its two tellers, the autoswitch pass and the pane sensor, each note here
+/// that somebody other than the seat was told, and of which question ([`question_id`]), and neither tells what the
+/// other has.
+// writes: fleet's own
+pub fn note_told(global: &Path, seat: &str, by: &str, id: &Value, now: f64) -> Result<(), String> {
+    crate::wake::write_atomic_json(&told_file(global, seat), &json!({"by": by, "question": id, "at": now}))
+}
+
+/// Who told of the question `id` that `seat` stands at, or None: nobody, another question, or a note that does not read, which is
+/// told again rather than never.
+pub fn told_by(global: &Path, seat: &str, id: &Value) -> Option<String> {
+    // fail-open-allow: a note that does not read is told once more, and never keeps a question from being told
+    let bytes = std::fs::read(told_file(global, seat)).ok()?;
+    let note = serde_json::from_slice::<Value>(&bytes).ok()?;
+    note["by"].as_str().filter(|_| same_question(&note["question"], id)).map(str::to_owned)
+}
+
+/// When the question `id` was first seen at `seat`: each redraw of the page is a new episode to the pane
+/// sensor, and a question it holds back must not start its time anew with every one, or with a new front. The question
+/// gone, [`forget_told`] ends it.
+// writes: fleet's own
+pub fn first_sight(global: &Path, seat: &str, id: &Value, at: f64) -> f64 {
+    let file = seen_file(global, seat);
+    // fail-open-allow: a note that does not read starts the time at this sight, and the question is told that much later
+    let seen = std::fs::read(&file).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|note| same_question(&note["question"], id)).and_then(|note| note["seen"].as_f64()).filter(|seen| *seen <= at);
+    seen.unwrap_or_else(|| {
+        let _ = crate::wake::write_atomic_json(&file, &json!({"question": id, "seen": at}));
+        at
+    })
+}
+
+/// What the autoswitch pass filed of the question `id` in `state`, its own state file: "told" or "stuck", the two after which it
+/// presses nothing more. None: no pass met it, or one answered it, or the file does not read (the sensor's own time ends then).
+pub fn pass_gave_up(state: &Path, seat: &str, id: &Value) -> Option<String> {
+    // fail-open-allow: an unread state file leaves the question to the end of the sensor's wait, never untold
+    let doc = serde_json::from_slice::<Value>(&std::fs::read(state).ok()?).ok()?;
+    let row = &doc["account_question"][seat];
+    row["kind"].as_str().filter(|kind| ["told", "stuck"].contains(kind) && same_question(&row["question"], id)).map(str::to_owned)
+}
+
+/// WHICH QUESTION A SEAT STANDS AT, as both tellers can name it: the start its record names (pane, session, home, when) and the account the page offers, null where the page did not read.
+pub fn question_id(record: &Map<String, Value>, email: Option<&str>) -> Value {
+    let of = |k: &str| record.get(k).cloned().unwrap_or(Value::Null);
+    json!({"handle": of("handle"), "session": of("session"), "config_home": of("config_home"), "started_at": of("started_at"), "email": email})
+}
+
+/// Whether two [`question_id`]s are one question; an account no page named agrees with any.
+pub fn same_question(a: &Value, b: &Value) -> bool {
+    ["handle", "session", "config_home", "started_at"].iter().all(|k| a.get(k).is_some() && a[k] == b[k]) && (a["email"].is_null() || b["email"].is_null() || a["email"] == b["email"])
+}
+
+/// A look at `seat`'s pane showed no question: the next one is a new one.
+// writes: fleet's own
+pub fn forget_told(global: &Path, seat: &str) {
+    let _ = std::fs::remove_file(told_file(global, seat));
+    let _ = std::fs::remove_file(seen_file(global, seat));
+}
+
+/// Whether a words setting reads: a list of nothing but strings.
+pub fn words_read(value: &Value) -> bool {
+    value.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+}
+
+/// Why nothing may be copied, or Ok: a list that keeps an account or a seat out of the copy is set to something that does
+/// not read. Its readers take such a value as an empty list, and an account it holds out would then read as shared. An
+/// unset list (`get` answers None) refuses nothing here.
+pub fn lists_read(get: impl Fn(&str) -> Option<Value>) -> Result<(), String> {
+    match REFUSING_LISTS.iter().find(|(key, _)| get(key).is_some_and(|v| !words_read(&v))) {
+        Some((key, what)) => Err(format!("the list of {what} did not read ({key}); nothing copied")),
+        None => Ok(()),
+    }
+}
+
+/// Whose account a start would spend ([`Closed::start_on`]): the seat's own project's or a shared one, somebody else's (in
+/// words), or not known (why). No word here carries a login address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartOn { Open, Foreign(String), NotKnown(String) }
+
+/// WHOSE CONVERSATIONS MAY BE COPIED, the one rule of the autoswitch pass that answers the question and of the
+/// render that turns it off in a home. An account is open only when the owner names it: in his burn order
+/// (`switchrule.fallback_order`), or in `autoswitch.account_copy_shared`. Every other one is closed, known or new,
+/// on the pool's plan or not: it may be somebody else's, and a copy cannot be taken back where a refusal costs one
+/// page. An account Claude pools home to a project (`capacity.homed_pools`) and one `autoswitch.account_copy_never`
+/// names stay closed whatever names them open. An address is matched whole, in any case.
+#[derive(Debug, Clone, Default)]
+pub struct Closed {
+    open: Vec<String>,
+    excluded: Vec<String>,
+    never: Vec<String>,
+    homed: Vec<(String, String, String)>,
+}
+
+impl Closed {
+    /// [`lists_read`], then the rule, over the settings `get` reads by key (None: unset).
+    pub fn of(get: impl Fn(&str) -> Option<Value>) -> Result<Closed, String> {
+        lists_read(&get)?;
+        Ok(Closed::read(|key| get(key).and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())).unwrap_or_default()))
+    }
+
+    /// The rule over the settings `words` reads by key; a list that does not read is [`lists_read`]'s to refuse first.
+    pub fn read(words: impl Fn(&str) -> Vec<String>) -> Closed {
+        let homed = crate::rehome::homed_owners(Some(&json!(words("capacity.homed_pools"))));
+        Closed { open: [words(ORDER_KEY), words(SHARED_KEY)].concat(), excluded: words("switchrule.excluded_homes"), never: words(NEVER_KEY), homed }
+    }
+
+    /// The projects Claude pools home `email` to, by its address or its m- measured key; another vendor's pool says nothing.
+    pub fn homed_to(&self, email: &str) -> Vec<&str> {
+        let key = crate::rehome::measured_key(email);
+        self.homed.iter().filter(|(family, a, _)| family == CLAUDE_FAMILY && (*a == key || crate::rehome::measured_key(a) == key)).map(|(_, _, p)| p.as_str()).collect()
+    }
+
+    /// Whether these settings name no account at all: nothing to hold a start against.
+    pub fn names_nobody(&self) -> bool { self.open.is_empty() && self.never.is_empty() && self.homed.is_empty() }
+
+    /// Whether a seat of `project` may start on `email`: on its own project's account always (an address in
+    /// `autoswitch.account_copy_never` keeps its conversations at home, and its own project IS its home), else on one the
+    /// owner shares. One homed to another project, or named by `autoswitch.account_copy_never`, is somebody else's. One no
+    /// setting names is nobody's known: never refused on a guess.
+    pub fn start_on(&self, project: Option<&str>, email: &str) -> StartOn {
+        let folder = |p: &str| Path::new(p.trim()).file_name().and_then(|n| n.to_str()).unwrap_or_default().to_lowercase();
+        let own = project.map(folder).filter(|p| !p.is_empty());
+        let owners: Vec<&str> = self.homed_to(email).into_iter().filter(|p| !folder(p).is_empty()).collect();
+        if own.is_some_and(|own| owners.iter().any(|p| folder(p) == own)) { return StartOn::Open; }
+        if !owners.is_empty() { return StartOn::Foreign(format!("the account of project {}", owners.join(" and "))); }
+        if named(&self.never, email) { return StartOn::Foreign(format!("an account {NEVER_KEY} keeps apart, whose project no setting names")); }
+        // `capacity.homed_pools` homes it and leaves the project blank: whose it is does not read, shared or not.
+        if !self.homed_to(email).is_empty() { return StartOn::NotKnown("capacity.homed_pools homes its account to a project it does not name".into()); }
+        if named(&self.open, email) { return StartOn::Open; }
+        StartOn::NotKnown(format!("its account {UNNAMED}, and capacity.homed_pools homes it to no project"))
+    }
+
+    /// Why no conversation of `email` is copied and none goes to it, or None.
+    pub fn why(&self, email: &str) -> Option<String> {
+        if named(&self.never, email) { return Some(format!("{NEVER_KEY} names {email}")); }
+        if !self.homed_to(email).is_empty() { return Some(format!("{email} is a project's own account (capacity.homed_pools)")); }
+        (!named(&self.open, email)).then(|| format!("{email} {UNNAMED}"))
+    }
+
+    /// Why a seat living on `email` keeps its whole project's conversations to itself, or None: the switch holds that account out
+    /// or fleet answers for it never, and it is closed.
+    pub fn keeps_project(&self, email: &str) -> Option<String> {
+        self.why(email).filter(|_| named(&self.excluded, email) || named(&self.never, email))
+    }
+}
+
+/// Whether `list` names the login address `email`, whole and in any case.
+fn named(list: &[String], email: &str) -> bool {
+    list.iter().any(|w| w.trim().eq_ignore_ascii_case(email.trim()))
+}
+
 /// The word of `never` (`autoswitch.account_copy_never`) that names `seat`, its record's `project` or that project's last
 /// path part, in any case.
 pub fn never_names<'a>(seat: &str, project: Option<&str>, never: &'a [String]) -> Option<&'a String> {
@@ -328,18 +634,16 @@ pub fn never_names<'a>(seat: &str, project: Option<&str>, never: &'a [String]) -
 
 /// Why a start may not choose the copy `question` offers, or Ok. Fleet's own rehome is what made the question: the record
 /// the start read names the home it moved from (`rehomed_from`, which the rehome writes when it carries the session), and
-/// the page offers, and says it is logged in as, the account of the home the record names now. `never`, the owner's
-/// `autoswitch.account_copy_never`, keeps the question for a person whatever moved it.
-pub fn start_may_copy(seat: &str, record: &Map<String, Value>, never: &[String], question: &Question) -> Result<(), String> {
+/// the page offers, and says it is logged in as, the account of the home the record names now. A rehome proves neither
+/// account the owner's, since his burn order only sorts the homes it picks from, so `closed` answers for both.
+pub fn start_may_copy(seat: &str, record: &Map<String, Value>, closed: &Closed, question: &Question) -> Result<(), String> {
     let text = |k: &str| record.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let home = text("config_home").ok_or("its record names no config_home")?;
     if text("rehomed_from").is_none_or(|from| from == home) {
         return Err("its record names no home a rehome moved it from, so which account it goes on is the autoswitch pass's to decide".into());
     }
-    if let Some(word) = never_names(seat, text("project"), never) {
-        return Err(format!("{NEVER_KEY} names {word}"));
-    }
     let account = crate::rehome::account_of(Path::new(home)).ok_or_else(|| format!("the account of its config home {home} does not read"))?;
+    copy_joins(seat, record, closed, &account)?;
     if question.email != account {
         return Err(format!("it offers {}, and its config home {home} is on {account}", question.email));
     }
@@ -347,6 +651,32 @@ pub fn start_may_copy(seat: &str, record: &Map<String, Value>, never: &[String],
         Some(signed) if signed == account => Ok(()),
         signed => Err(format!("it says the seat is logged in as {}, and its config home {home} is on {account}", signed.unwrap_or("no account it names"))),
     }
+}
+
+/// Why `seat`'s conversation may not go on with `account`, or Ok: fleet answers for that seat never, `account` is closed, or
+/// the account of the home a rehome moved the seat from is closed or does not read.
+fn copy_joins(seat: &str, record: &Map<String, Value>, closed: &Closed, account: &str) -> Result<(), String> {
+    let text = |k: &str| record.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    if let Some(word) = never_names(seat, text("project"), &closed.never) { return Err(format!("{NEVER_KEY} names {word}")); }
+    if let Some(why) = closed.why(account) { return Err(why); }
+    if let Some(from) = text("rehomed_from").filter(|from| text("config_home") != Some(*from)) {
+        let left = crate::rehome::account_of(Path::new(from)).ok_or_else(|| format!("the account of the home it was moved from, {from}, does not read"))?;
+        if let Some(why) = closed.why(&left) { return Err(why); }
+    }
+    Ok(())
+}
+
+/// Why `fleet seat key SEAT enter` may not go into `screen`, or Ok: Enter there would choose the copy, or may, and
+/// [`copy_joins`] refuses it. `row` is the option the cursor is on as the pane's reader sees it. An option that copies nothing
+/// ("Exit Claude Code", "Go Back") takes its Enter; a page that does not read whole has no other option fleet can vouch for.
+pub fn enter_may_go(seat: &str, record: &Map<String, Value>, rule: Result<Closed, String>, screen: &str, row: Option<&str>, last_rows: usize, pages: &Pages) -> Result<(), String> {
+    let question = read(screen, last_rows, pages);
+    if question.is_none() && !pages.shows_active(screen) { return Ok(()); }
+    let row = question.as_ref().and_then(|q| q.cursor.is_ok().then(|| q.at())).or(row);
+    let harmless = [&pages.choose, &pages.confirm].into_iter().flat_map(|p| p.options.iter().enumerate().filter(|(i, _)| *i != p.pick)).any(|(_, o)| row.is_some_and(|r| squash(r) == *o));
+    if harmless { return Ok(()); }
+    let question = question.ok_or("the account it offers does not read")?;
+    copy_joins(seat, record, &rule?, &question.email)
 }
 
 /// ANSWER THE QUESTION `now` SHOWS, one key at a time (the start's watch): the key toward the page's pick, then reads of
@@ -546,11 +876,23 @@ pub(crate) mod tests {
         std::fs::write(home.join(".claude.json"), serde_json::json!({"oauthAccount": {"emailAddress": EMAIL_X}}).to_string()).unwrap();
         let pages = Pages::shipped();
         let q = read(&choose_354(EMAIL_X, 0), 6, &pages).unwrap();
-        assert_eq!(start_may_copy("s", &record(true, &home, "p"), &[], &q), Ok(()));
-        assert!(start_may_copy("s", &record(false, &home, "p"), &[], &q).is_err_and(|e| e.contains("no home a rehome moved it from")));
-        assert!(start_may_copy("s", &record(true, &home, "dev/p"), &["P".into()], &q).is_err_and(|e| e.contains("account_copy_never names P")));
+        let closed = |order: &[&str], never: &[&str]| Closed::of(|key| match key { ORDER_KEY => Some(json!(order)), NEVER_KEY => Some(json!(never)), _ => None }).unwrap();
+        let both = [EMAIL_X, "left@example.org"];
+        let left = home.join("left");
+        std::fs::create_dir_all(&left).unwrap();
+        let mut moved = record(true, &home, "dev/p");
+        moved.insert("rehomed_from".into(), json!(left.to_string_lossy()));
+        let refused = |order: &[&str], never: &[&str]| start_may_copy("s", &moved, &closed(order, never), &q).err().unwrap_or_default();
+        assert!(refused(&both, &[]).contains("does not read"), "{}", refused(&both, &[]));
+        std::fs::write(left.join(".claude.json"), json!({"oauthAccount": {"emailAddress": "left@example.org"}}).to_string()).unwrap();
+        assert_eq!(refused(&both, &["z@example.org"]), "");
+        // Named nowhere: the account it goes on, and the one it left.
+        assert!(refused(&both[1..], &[]).contains(&format!("{EMAIL_X} {UNNAMED}")) && refused(&both[..1], &[]).contains(&format!("left@example.org {UNNAMED}")));
+        assert!(refused(&both, &["Left@example.org"]).contains("account_copy_never names left@example.org") && refused(&both, &[&EMAIL_X.to_uppercase()]).contains("account_copy_never names"));
+        assert!(refused(&both, &["P"]).contains("account_copy_never names P"));
+        assert!(start_may_copy("s", &record(false, &home, "p"), &closed(&both, &[]), &q).is_err_and(|e| e.contains("no home a rehome moved it from")));
         let other = read(&choose_354("seat-y@example.com", 0), 6, &pages).unwrap();
-        assert!(start_may_copy("s", &record(true, &home, "p"), &[], &other).is_err_and(|e| e.contains("its config home")));
+        assert!(start_may_copy("s", &moved, &closed(&both, &[]), &other).is_err_and(|e| e.contains("its config home")));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

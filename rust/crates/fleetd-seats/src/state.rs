@@ -18,6 +18,8 @@ pub const RETIRED: &str = "Retired";
 pub const PARKED: &str = "Parked";
 pub const ARCHIVED: &str = "Archived";
 pub const UNATTENDED: &str = "Unattended";
+/// A guest seat: it runs on another person's machine (`seats.guest_sessions`), so no process of it here is not a fault.
+pub const ELSEWHERE: &str = "On another computer";
 
 pub fn proven_stopped(state: &str) -> bool {
     [GONE, ASLEEP, SAVED_ONLY, CRASHED].iter().any(|word| word.eq_ignore_ascii_case(state.trim()))
@@ -35,9 +37,6 @@ pub const LISTENER_ARMED: &str = "armed";
 pub const LISTENER_NONE: &str = "none";
 pub const SETTINGS_KEPT: &str = "kept";
 pub const SETTINGS_MISSING: &str = "missing";
-pub const HARNESS_CURRENT: &str = "current";
-pub const HARNESS_PENDING: &str = "update pending";
-
 pub const UNKNOWN_WHY_CHARS: usize = 200;
 
 pub const PROVIDER_FAILURE_PREFIX: &str = "its last turn stopped on provider error ";
@@ -165,6 +164,8 @@ pub struct Facts {
     pub hookless: Fact,
     pub archived: Fact,
     pub coordinator: Fact,
+    /// It runs on another computer (crate::duty::elsewhere), so this box's census says nothing about it.
+    pub elsewhere: Fact,
     /// One line per fact whose reason a verdict may carry.
     pub details: BTreeMap<String, String>,
 }
@@ -190,6 +191,7 @@ impl Default for Facts {
             hookless: Fact::Bool(false),
             archived: Fact::Bool(false),
             coordinator: Fact::Bool(false),
+            elsewhere: Fact::Bool(false),
             details: BTreeMap::new(),
         }
     }
@@ -316,6 +318,11 @@ impl Facts {
                     .unwrap_or_else(|| "a seat wall park holds it".to_owned())
             );
         }
+        // Before the program fact: an absent or unread process here is no news about a seat that runs elsewhere.
+        if self.elsewhere.truthy() && !is_word(&self.program, RUNNING) {
+            take(&mut seen, "elsewhere", &self.elsewhere);
+            return at!(ELSEWHERE, det.get("elsewhere").cloned().unwrap_or_else(|| "it runs on another computer".to_owned()));
+        }
         if unread(take(&mut seen, "program", &self.program)) {
             return unresolved!("program");
         }
@@ -345,6 +352,11 @@ impl Facts {
             }
             if unread(take(&mut seen, "settings", &self.settings)) {
                 return unresolved!("settings");
+            }
+            // The seat's folder is gone: a start refuses it (duty/start.rs `folder_gone`), whatever is saved.
+            if let Some(why) = det.get("folder") {
+                let kept = is_word(&self.settings, SETTINGS_KEPT);
+                return at!(if kept { ASLEEP } else { SAVED_ONLY }, format!("saved, but {why}"));
             }
             if is_word(&self.settings, SETTINGS_KEPT) {
                 return at!(
@@ -505,6 +517,9 @@ impl Facts {
 }
 
 fn wake_note(facts: &Facts) -> String {
+    if let Some(why) = facts.details.get("folder").filter(|_| is_true(&facts.saved)) {
+        return format!("; saved, but {why}");
+    }
     if is_true(&facts.saved) && is_word(&facts.settings, SETTINGS_KEPT) {
         return "; saved with its settings kept, so a wake restores it exactly".to_owned();
     }

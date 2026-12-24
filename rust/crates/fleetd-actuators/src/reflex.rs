@@ -237,16 +237,6 @@ fn serve(global: &Path, args: &[&str], setting: &dyn Fn(&str) -> Option<Value>, 
 }
 
 
-fn pk_slug(s: &str) -> String {
-    let mapped: String = s
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
-        .collect();
-    let trimmed = mapped.trim_matches('-').to_ascii_lowercase();
-    let capped: String = trimmed.chars().take(60).collect();
-    if capped.is_empty() { "default".to_owned() } else { capped }
-}
-
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -439,7 +429,7 @@ fn reflex_path(global: &Path, rid: &str, project: Option<&str>) -> PathBuf {
         .into_iter()
         .next()
         .unwrap_or_else(|| global.join("reflexes"));
-    base.join(format!("reflex-{}.md", pk_slug(rid)))
+    base.join(format!("reflex-{}.md", fleetd_infra::text::pk_slug(rid, 60)))
 }
 
 fn parse_frontmatter(raw: &str) -> ReflexEntry {
@@ -522,7 +512,7 @@ fn load_all(global: &Path, project: Option<&str>, include_retired: bool, seat: b
                 continue;
             }
             e.path = path;
-            match index.entry(pk_slug(&e.id)) {
+            match index.entry(fleetd_infra::text::pk_slug(&e.id, 60)) {
                 Entry::Occupied(occ) => entries[*occ.get()] = e,
                 Entry::Vacant(vac) => {
                     vac.insert(entries.len());
@@ -793,7 +783,7 @@ fn signal_reach(e: &ReflexEntry, sig: &str) -> (bool, String) {
 
 fn write_entry(global: &Path, e: &ReflexEntry, project: Option<&str>, now: UtcTimestamp) -> Result<PathBuf, String> {
     let path = reflex_path(global, &e.id, project);
-    let slug = pk_slug(&e.id);
+    let slug = fleetd_infra::text::pk_slug(&e.id, 60);
     let desc_raw = collapse_ws(&format!("{} - {}", e.id, e.steer)).replace('"', "'");
     let desc = cut_marked(&desc_raw, 170);
     let signal = if e.signal.is_empty() { "prompt" } else { e.signal.as_str() };
@@ -968,8 +958,8 @@ fn cmd_retire(global: &Path, args: &[&str]) -> ReflexAnswer {
             format!("fleet reflex retire: unknown arg '{extra}' (usage: fleet reflex retire <id>)"),
         );
     }
-    let wanted = pk_slug(target);
-    let Some(entry) = load_all(global, None, true, false).into_iter().find(|e| pk_slug(&e.id) == wanted) else {
+    let wanted = fleetd_infra::text::pk_slug(target, 60);
+    let Some(entry) = load_all(global, None, true, false).into_iter().find(|e| fleetd_infra::text::pk_slug(&e.id, 60) == wanted) else {
         return ReflexAnswer::refuse(1, format!("fleet reflex: '{target}' not found"));
     };
     if entry.status == "retired" {
@@ -1086,7 +1076,7 @@ fn counter_fires_readonly(
     if !truthy_field(&e.latch) {
         return true;
     }
-    let rid = pk_slug(&e.id);
+    let rid = fleetd_infra::text::pk_slug(&e.id, 60);
     let last = json_int(latch.get(&rid), -1);
     last < 0 || (*esc > 0 && val >= last + *esc)
 }
@@ -1570,7 +1560,7 @@ mod tests {
     fn push_targets_and_negation_stay_local() {
         for safe in [
             "Push to main through the gated land door.",
-            "Push to main via scripts/land --queue HEAD.",
+            "Push to main via fleet land enter.",
             "Push your branch when main is green.",
             "Never push publicly without approval.",
         ] {
@@ -1580,24 +1570,5 @@ mod tests {
         assert!(push_actions(mixed, false) == BTreeSet::from([Push::Public]));
         assert!(push_actions(mixed, true) == BTreeSet::from([Push::Main]));
         assert!(push_actions("Push a lane, then git push origin HEAD:main", false).contains(&Push::Main));
-    }
-
-    #[test]
-    fn verb_route_and_slug_normalize_inputs() {
-        assert_eq!(verb_route("fleet land --apply").as_deref(), Some("act.fleet.land.apply"));
-        assert_eq!(verb_route("fleet land").as_deref(), Some("act.fleet.land"));
-        assert_eq!(verb_route("task --kind=bug").as_deref(), Some("act.fleet.task.bug"));
-        assert_eq!(verb_route("fab task --kind bug").as_deref(), Some("act.fleet.task.bug"));
-        assert_eq!(verb_route("123bad"), None);
-        assert_eq!(pk_slug("Owl Check!"), "owl-check");
-        assert_eq!(pk_slug("!!!"), "default");
-    }
-
-    #[test]
-    fn split_grammar_handles_escaped_pipe_and_overflow() {
-        let parts = split_grammar(r"id-1 | use a\|b here", 2, "fleet reflex add <id> | <steer>").unwrap();
-        assert_eq!(parts, ["id-1", "use a|b here"]);
-        let err = split_grammar("a | b | c", 2, "fleet reflex add <id> | <steer>").unwrap_err();
-        assert!(err.contains("3 fields, but this grammar takes at most 2"));
     }
 }

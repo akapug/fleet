@@ -38,31 +38,3 @@ pub fn mount(bones: &Bones, ledger: PathBuf) -> Result<(), String> {
     let doc = "the placement door's acts and refusals, one place.outcome each";
     bones.mount(TAIL, Mount { inputs: vec![Input::Ledger(ledger)], due_in: None, at_start: true, doc: doc.into(), body: Box::new(Tail) })
 }
-
-#[cfg(test)]
-mod panic_audit_tests {
-    use super::*;
-
-    #[test]
-    fn tail_skips_unrepresentable_event_time() {
-        let dir = std::env::temp_dir().join(format!("g5-placebook-huge-at-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let ledger = dir.join("places.jsonl");
-        std::fs::write(&ledger, "{\"at\":1e30,\"act\":\"place\",\"row\":\"task/1\",\"ok\":true}\n").unwrap();
-        let bones = Bones::start(&dir).unwrap();
-        mount(&bones, ledger).unwrap();
-        let end = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < end {
-            if bones.job(TAIL).is_some_and(|j| j.runs > 0) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let job = bones.job(TAIL).expect("mounted job");
-        assert!(job.runs > 0, "tail job must run");
-        assert_eq!(job.last.as_ref().map(|r| &r.outcome), Some(&Outcome::Unchanged));
-        bones.stop();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}

@@ -12,9 +12,7 @@ use std::path::Path;
 
 const LIGHTS: &[&str] = &["red", "orange", "yellow", "green"];
 
-fn now_s() -> f64 {
-    UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
-}
+use fleetd_infra::time::now_epoch as now_s;
 
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
@@ -70,6 +68,65 @@ fn light_value(row: &Value, entry: Option<&Map<String, Value>>) -> Value {
         "reason": text("reason"), "by": text("by"),
         "ts": said.and_then(|s| s.get("ts")).cloned().unwrap_or(Value::Null),
     })
+}
+
+/// Home's Projects tile counts (`green`, `active`, `total`) over the registry document, applying the same
+/// `registry-authored.json` overlay for `light` and `retired` that `/projects` uses without running per-card
+/// worktree, land, claims, or task scans.
+pub(crate) fn home_counts(store: &BackingStore, doc: &Value) -> Value {
+    let rows = doc
+        .get("rows")
+        .and_then(Value::as_array)
+        .or_else(|| doc.get("projects").and_then(Value::as_array))
+        .map_or(&[][..], Vec::as_slice);
+    let global = store.global_dir();
+    let limit = store.limits().max_json_document_bytes;
+    let authored_doc = read_json_document(&fleetd_seats::team::authored_path(&global), limit)
+        .ok()
+        .and_then(|(v, _)| v.as_object().cloned());
+    let authored_projects = authored_doc
+        .as_ref()
+        .and_then(|d| d.get("projects"))
+        .and_then(Value::as_object);
+    let (mut green, mut active, mut total) = (0usize, 0usize, 0usize);
+    for r in rows {
+        let key = [str_of(r, "project"), str_of(r, "name")]
+            .into_iter()
+            .find(|k| !k.is_empty())
+            .unwrap_or("");
+        let path = str_of(r, "path");
+        let entry = authored_projects.and_then(|p| authored_for(p, key, path));
+        let retired = match r.get("retired") {
+            Some(v) => fleetd_infra::json::truthy(v),
+            None => entry
+                .and_then(|e| e.get("retired"))
+                .is_some_and(fleetd_infra::json::truthy),
+        };
+        if retired || str_of(r, "status") == "shelf" {
+            continue;
+        }
+        total += 1;
+        if str_of(r, "status") == "active" {
+            active += 1;
+        }
+        let is_green = if r.get("light").is_some_and(|v| !v.is_null()) {
+            crate::pages_ops_supply::proj_light(r).0 == "green"
+        } else if let Some(c) = entry
+            .and_then(|e| e.get("state"))
+            .and_then(Value::as_object)
+            .and_then(|s| s.get("colour"))
+            .and_then(Value::as_str)
+            .filter(|c| LIGHTS.contains(c))
+        {
+            c == "green"
+        } else {
+            crate::pages_ops_supply::proj_light(r).0 == "green"
+        };
+        if is_green {
+            green += 1;
+        }
+    }
+    json!({"state": "ok", "green": green, "active": active, "total": total})
 }
 
 fn ship_record(project: &str, raw: &Value, now: f64) -> Option<Value> {
@@ -166,10 +223,7 @@ fn open_work(tasks: Option<&TaskRows>, live: &LiveSources) -> Option<Work> {
             for r in &rows {
                 let project = str_of(r, "project");
                 let key = if project.is_empty() { "no project" } else { project };
-                let stage = match r.get("stage").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    Some(s) => s.to_owned(),
-                    None => "todo".to_owned(),
-                };
+                let stage = str_of(r, "stage").to_owned();
                 let entry = counts.entry(key.to_owned()).or_insert_with(|| {
                     ["todo", "building", "review", "landed"].into_iter().map(|k| (k.to_owned(), 0)).collect()
                 });

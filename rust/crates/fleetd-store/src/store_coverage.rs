@@ -74,13 +74,15 @@ fn setting_strings(settings: &SettingsEngine, key: &str, now: f64) -> Vec<String
         .unwrap_or_default()
 }
 
-fn default_paths(settings: &SettingsEngine, now: f64) -> Vec<String> {
+/// `store.coverage_files`, those that are there and those that are not. `{repo}` is the checkout the caller stands in, or
+/// its directory outside one.
+fn default_paths(settings: &SettingsEngine, cwd: &str, now: f64) -> (Vec<String>, Vec<String>) {
     let home = store_obs::home_dir().unwrap_or_default();
-    let repo = std::env::var("FLEET_REPO_ROOT").unwrap_or_default();
+    let checkout = Path::new(cwd).ancestors().find(|d| d.join(".git").exists()).unwrap_or(Path::new(cwd));
     setting_strings(settings, "store.coverage_files", now)
         .into_iter()
-        .map(|p| p.replace("{home}", &home).replace("{repo}", &repo))
-        .collect()
+        .map(|p| p.replace("{home}", &home).replace("{repo}", &checkout.to_string_lossy()))
+        .partition(|p| std::fs::symlink_metadata(p).is_ok())
 }
 
 fn checked_path(path: &str) -> Result<PathBuf, Refusal> {
@@ -453,6 +455,8 @@ struct ClauseReport {
     hit_score: f64,
     clip_chars: usize,
     files: Vec<FileReport>,
+    /// The files of `store.coverage_files` that are not there.
+    absent: Vec<String>,
     totals: BTreeMap<String, i64>,
 }
 
@@ -462,12 +466,13 @@ fn coverage(
     registry: &RegistryLens,
     paths: &[String],
     project: Option<&str>,
+    cwd: &str,
     now: f64,
 ) -> Result<ClauseReport, Refusal> {
-    let paths = if paths.is_empty() {
-        default_paths(settings, now)
+    let (paths, absent) = if paths.is_empty() {
+        default_paths(settings, cwd, now)
     } else {
-        paths.to_vec()
+        (paths.iter().map(|p| Path::new(cwd).join(p).to_string_lossy().into_owned()).collect(), Vec::new())
     };
     let width = get_usize(settings, "store.coverage_clip_chars", now, 60);
     let hit = get_f64(settings, "store.coverage_hit_score", now, 1.0);
@@ -515,7 +520,7 @@ fn coverage(
         }
         report_files.push(FileReport { path: path.clone(), project: lens, clauses: rows });
     }
-    Ok(ClauseReport { hit_score: hit, clip_chars: width, files: report_files, totals })
+    Ok(ClauseReport { hit_score: hit, clip_chars: width, files: report_files, absent, totals })
 }
 
 fn vstr<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -535,6 +540,10 @@ fn render(report: &ClauseReport) -> String {
         "fleet store coverage: HIT = best firing entry scores >= {} (store.coverage_hit_score), WEAK = fires below it, MISS = nothing fires. A PROXY: an entry that fires shares vocabulary with the clause; it is not proof it states the same rule; confirm each id with `fleet store get <id>`.",
         store_obs::py_g(report.hit_score)
     )];
+    for path in &report.absent {
+        out.push(String::new());
+        out.push(format!("{path}  is not there (store.coverage_files). Name another: `fleet store coverage PATH`"));
+    }
     for f in &report.files {
         out.push(String::new());
         out.push(format!("{}  [lens: {}, {} clauses]", f.path, f.project.as_deref().unwrap_or("global"), f.clauses.len()));
@@ -731,7 +740,37 @@ fn entry_class(e: &StoreEntry, now: f64) -> (&'static str, String) {
     (REACHABLE_JIT, "a JIT candidate: reaches its scope's seats on a turn whose words hit it".to_string())
 }
 
-fn store_coverage(state_root: &Path, now: f64) -> Result<Value, Refusal> {
+/// The act-bound rules nothing says at their act (door_rules.rs), as rows.
+fn door_silent(rows: &[StoreEntry], state_root: &Path, settings: &SettingsEngine, now: f64) -> Value {
+    let listed: BTreeSet<String> = setting_strings(settings, "door.rules", now)
+        .into_iter()
+        .chain(crate::door_rules::local_rules(state_root))
+        .collect();
+    let meld_first = setting_strings(settings, "judge.rungs", now).iter().any(|r| r == "meld-first");
+    crate::door_rules::silent(rows, &listed, meld_first, now)
+        .iter()
+        .map(|s| json!({"id": typed_id(s.entry), "project": s.entry.project_owner(), "routes": s.routes, "unmatchable": s.unmatchable}))
+        .collect()
+}
+
+/// One line that counts the silent bindings, and with `named` each of them.
+fn render_silent(silent: &Value, named: bool) -> Vec<String> {
+    let rows = silent.as_array().map(Vec::as_slice).unwrap_or_default();
+    let dead = rows.iter().filter(|r| vbool(r, "unmatchable")).count();
+    let more = if named || rows.is_empty() { "." } else { "; `fleet store coverage --store` names them." };
+    let mut out = vec![format!(
+        "SILENT AT ITS ACT {}: rules bound to an act (route:act.*) that nothing says there, {dead} of them bound to an act no call can match. They still come up by their words. List one in door.rules, or take the binding off with `fleet store keywords ID --remove CELL`{more}",
+        rows.len()
+    )];
+    for r in rows.iter().filter(|_| named) {
+        let routes: Vec<&str> = r.get("routes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        let note = if vbool(r, "unmatchable") { " (no call matches)" } else { "" };
+        out.push(format!("  {} [scope {}] {}{note}", vstr(r, "id"), vstr(r, "project"), routes.join(" ")));
+    }
+    out
+}
+
+fn store_coverage(state_root: &Path, settings: &SettingsEngine, now: f64) -> Result<Value, Refusal> {
     let mut sorted = population(state_root, now)?;
     sorted.sort_by(|a, b| a.entry_type.cmp(&b.entry_type).then(typed_id(a).cmp(&typed_id(b))));
     let mut rows = Vec::with_capacity(sorted.len());
@@ -761,6 +800,7 @@ fn store_coverage(state_root: &Path, now: f64) -> Result<Value, Refusal> {
         "unreachable": UNREACHABLE.iter().map(|k| totals[k]).sum::<i64>(),
         "totals": totals.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<Map<_, _>>(),
         "rows": rows,
+        "door_silent": door_silent(&sorted, state_root, settings, now),
     }))
 }
 
@@ -792,13 +832,15 @@ fn render_store(report: &Value) -> String {
         .collect();
     if unreached.is_empty() {
         out.push("Every store RULE reaches a seat.".to_string());
-        return out.join("\n");
+    } else {
+        out.push(String::new());
+        out.push(format!("UNREACHABLE rules, by name ({}) — each reaches no seat:", unreached.len()));
+        for r in unreached {
+            out.push(format!("  {:<28} {} [scope {}] — {}", vstr(r, "class"), vstr(r, "id"), vstr(r, "project"), vstr(r, "why")));
+        }
     }
     out.push(String::new());
-    out.push(format!("UNREACHABLE rules, by name ({}) — each reaches no seat:", unreached.len()));
-    for r in unreached {
-        out.push(format!("  {:<28} {} [scope {}] — {}", vstr(r, "class"), vstr(r, "id"), vstr(r, "project"), vstr(r, "why")));
-    }
+    out.extend(render_silent(&report["door_silent"], true));
     out.join("\n")
 }
 
@@ -809,11 +851,12 @@ pub fn cmd_coverage(
     registry: &RegistryLens,
     ns: &ParsedArgs,
     project: Option<&str>,
+    cwd: &str,
     now: f64,
 ) -> (String, String, u8) {
     let as_json = ns.has("--json");
     let result = if ns.has("--store") {
-        store_coverage(state_root, now).map(|report| {
+        store_coverage(state_root, settings, now).map(|report| {
             if as_json {
                 fleetd_infra::pyjson::dumps_value(&report, Some(1), false)
             } else {
@@ -821,7 +864,9 @@ pub fn cmd_coverage(
             }
         })
     } else {
-        coverage(state_root, settings, registry, &ns.pos, project, now).map(|report| {
+        coverage(state_root, settings, registry, &ns.pos, project, cwd, now)
+            .and_then(|report| Ok((report, door_silent(&population(state_root, now)?, state_root, settings, now))))
+            .map(|(report, silent)| {
             if as_json {
                 let value = json!({
                     "hit_score": report.hit_score,
@@ -832,11 +877,13 @@ pub fn cmd_coverage(
                         "clauses": f.clauses,
                     })).collect::<Vec<_>>(),
                     "totals": report.totals.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<Map<_,_>>(),
+                    "absent": report.absent,
+                    "door_silent": silent,
                     "proxy": "an entry that fires shares vocabulary with the clause; it is not proof it states the same rule",
                 });
                 fleetd_infra::pyjson::dumps_value(&value, Some(1), false)
             } else {
-                render(&report)
+                format!("{}\n{}", render(&report), render_silent(&silent, false).join("\n"))
             }
         })
     };

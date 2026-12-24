@@ -20,11 +20,10 @@ const BYPASS: &str = "bypass:";
 const LEASE_KEY: &str = "land.bnw_lease";
 const LEASE_FIELDS: [&str; 4] = ["seat", "fix", "granted_by", "expires"];
 const SKIPS_FIELD: &str = "skips";
-const SKIPS: [&str; 7] = ["FAB_HOSTPATH_SKIP", "FAB_SECRET_SKIP", "FAB_CONFLICT_MARKER_SKIP", "FAB_NEVER_TRACK_SKIP", "FAB_IDENTITY_SKIP",
-    "FAB_EDIT_CHECKS_SKIP", "FLEET_REVERT_TREE_OVERRIDE"];
+const SKIPS: &[&str] = &fleetd_store::settings::rungs::LEASE_SKIPS;
 const EXAMPLE: &str = "seat=SEAT; fix=FIX; granted_by=WHO; expires=2026-11-21T08:00Z";
 const SKIP_RUNG: &str = "[fleet bypass-lease]";
-const USAGE: &str = "usage: native friction record [-h] [--reason REASON] [--lease] [--tip TIP] guard";
+const USAGE: &str = "usage: native friction record [-h] [--reason REASON] [--checks CHECKS] [--lease] [--tip TIP] guard";
 
 /// What one call brings: the fleet's dirs and settings, the proved caller's name, and the client's session and cwd.
 pub struct Call<'a> {
@@ -40,12 +39,13 @@ pub struct Call<'a> {
 struct Args {
     guard: String,
     reason: Option<String>,
+    checks: Option<String>,
     lease: bool,
     tip: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
-    let (mut guard, mut reason, mut lease, mut tip) = (None, None, false, None);
+    let (mut guard, mut reason, mut checks, mut lease, mut tip) = (None, None, None, false, None);
     let mut rest = args.iter();
     while let Some(word) = rest.next() {
         let (flag, inline) = match word.split_once('=') {
@@ -54,13 +54,17 @@ fn parse(args: &[String]) -> Result<Args, String> {
         };
         match flag {
             "--lease" if inline.is_none() => lease = true,
-            "--reason" | "--tip" => {
+            "--reason" | "--tip" | "--checks" => {
                 let value = match inline {
                     Some(v) => v,
                     None => rest.next().filter(|v| !v.starts_with('-') || v.len() == 1).cloned()
                         .ok_or_else(|| format!("argument {flag}: expected one argument"))?,
                 };
-                if flag == "--reason" { reason = Some(value) } else { tip = Some(value) }
+                match flag {
+                    "--reason" => reason = Some(value),
+                    "--tip" => tip = Some(value),
+                    _ => checks = Some(value),
+                }
             }
             _ if !word.starts_with('-') || word == "-" => match guard {
                 None => guard = Some(word.clone()),
@@ -70,7 +74,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         }
     }
     let guard = guard.ok_or("the following arguments are required: guard")?;
-    Ok(Args { guard, reason, lease, tip })
+    Ok(Args { guard, reason, checks, lease, tip })
 }
 
 /// `fleet friction record ARGS`: the words after `record`.
@@ -103,6 +107,11 @@ pub fn serve(call: &Call<'_>, args: &[String]) -> CliAnswer {
             facts.push(("repeat".into(), PyJson::Int(n.to_string())));
         }
         repeat = n;
+        // The check names the door's checker printed, in the same `facts.checks` field the argv-guard rows carry
+        // (dot-joined). A value that is no ledger token loses the label, never the count.
+        if let Some(c) = args.checks.as_deref().and_then(checks_fact) {
+            facts.push(("checks".into(), PyJson::str(&c)));
+        }
     }
     let _ = PUSH_REASON; // facts.push: FLOOR (module doc), so a pre-push refusal is counted without it.
     let row = Counted { guard: &args.guard, reason: args.reason.as_deref(), session, seat: seat.as_deref(), rawcwd: call.cwd, facts, hit: Vec::new(), why };
@@ -124,6 +133,24 @@ fn seat_of(call: &Call<'_>, session: Option<&str>) -> Option<String> {
 
 fn text<'a>(map: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a str> {
     map.get(key).and_then(Value::as_str)
+}
+
+/// `--checks`' dot-joined names as the census's `facts.checks` reads them: the leading run of names whose join is
+/// still one ledger token (`token`'s 64-char bound), so a long list loses its tail, never the row's count. A first
+/// name that is no token answers None — the row is written without a label, as before this flag.
+fn checks_fact(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for name in raw.split('.') {
+        if !token(name) {
+            break;
+        }
+        let next = if out.is_empty() { name.to_owned() } else { format!("{out}.{name}") };
+        if !token(&next) {
+            break;
+        }
+        out = next;
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn number(map: &BTreeMap<String, Value>, key: &str, default: f64) -> f64 {
@@ -623,6 +650,44 @@ mod hardening_w3_tests {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(count, Some(1));
         assert!(fp.as_deref().is_some_and(|s| s.starts_with("blake2b:")));
+    }
+
+    #[test]
+    fn checks_fact_keeps_the_leading_names_that_fit_one_token() {
+        assert_eq!(checks_fact("wallclock.test-globals").as_deref(), Some("wallclock.test-globals"));
+        assert_eq!(checks_fact("leak").as_deref(), Some("leak"));
+        assert_eq!(checks_fact(""), None);
+        assert_eq!(checks_fact("not a token!"), None);
+        // Past token's 64 chars the tail drops, the head stays: the row keeps a label, never the whole list.
+        let head = "a".repeat(60);
+        let long = format!("{head}.{}", "b".repeat(60));
+        assert_eq!(checks_fact(&long).as_deref(), Some(head.as_str()));
+    }
+
+    #[test]
+    fn serve_writes_the_named_checks_into_facts_checks() {
+        let dir = fresh_dir("checks");
+        let chat = dir.join("chat");
+        let settings = BTreeMap::new();
+        let cwd = dir.to_string_lossy().into_owned();
+        let call = Call {
+            global_dir: &dir,
+            chat_dir: &chat,
+            settings: &settings,
+            name: Some("alpha"),
+            session: Some("sess-1"),
+            cwd: Some(&cwd),
+            now: 1_700_000_000.0,
+        };
+        let args = ["edit-checks".to_owned(), "--reason".to_owned(), "pre-commit".to_owned(),
+                    "--checks".to_owned(), "wallclock.test-globals".to_owned()];
+        let answered = serve(&call, &args);
+        assert_eq!(answered.rc, 0, "{answered:?}");
+        let log = fs::read_to_string(dir.join(".state/friction.jsonl")).unwrap();
+        let doc: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        assert_eq!(doc["guard"], "edit-checks");
+        assert_eq!(doc["facts"]["checks"], "wallclock.test-globals", "{doc}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

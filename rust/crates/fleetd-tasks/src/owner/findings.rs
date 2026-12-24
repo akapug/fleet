@@ -164,8 +164,11 @@ mod tests {
     use std::fs;
 
     fn fixture(test: impl FnOnce(&Tasks, Value, Value)) {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("findings-{}-{nanos}", std::process::id()));
+        // Counted, not told by the clock: two of these tests can read one nanosecond, and then they wrote one record.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("findings-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
         let fab = root.join("fab");
         fs::create_dir_all(fab.join("_global")).unwrap();
         fs::write(root.join("settings.json"), json!({"tasks.fab_home":fab}).to_string()).unwrap();

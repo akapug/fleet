@@ -2,8 +2,8 @@
 //! for Fire homes whose ledgers carry `.chain` sidecars.
 
 use crate::fire::{
-    is_racy_clean, ledger_stat_key, now_unix_ns, LedgerStatKey, LiftRecord, StopRecord,
-    TamperError, EXIT_NOT_FOUND, EXIT_TAMPERED,
+    is_racy_clean, ledger_stat_key, now_unix_ns, LedgerStatKey, StopRecord,
+    TamperError,
 };
 use crate::fire_stops;
 use crate::fire_store::{Home as StoreHome, Machine};
@@ -11,13 +11,15 @@ use fleetd_infra::fs::{chain, open_no_follow, read_regular};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const FLCHAIN2_CACHE_MAX: usize = 64;
+const FLCHAIN2_PROBE_BYTES: usize = 64;
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 const LOCK_POLL: Duration = Duration::from_millis(5);
 
@@ -32,6 +34,9 @@ struct Flchain2Memo {
     ledger_stat: LedgerStatKey,
     chain_stat: LedgerStatKey,
     racy_clean: bool,
+    locked_append_verified: bool,
+    ledger_head: Vec<u8>,
+    ledger_tail: Vec<u8>,
     verdict: CachedFlchain2Verdict,
 }
 
@@ -100,11 +105,42 @@ fn lookup_cache(
     }
 }
 
+fn lookup_valid_seal_for_append(
+    path: &Path,
+    ledger_stat: LedgerStatKey,
+    chain_stat: LedgerStatKey,
+) -> Option<(chain::Seal, Vec<u8>, Vec<u8>)> {
+    let cache = FLCHAIN2_CACHE.get()?;
+    let mut guard = cache.lock().ok()?;
+    let tick = guard.clock.wrapping_add(1);
+    guard.clock = tick;
+    let memo = guard.entries.get_mut(path)?;
+    if memo.ledger_stat != ledger_stat
+        || memo.chain_stat != chain_stat
+        || !(memo.racy_clean || memo.locked_append_verified)
+    {
+        return None;
+    }
+    let CachedFlchain2Verdict::Valid(seal) = &memo.verdict else {
+        return None;
+    };
+    memo.used = tick;
+    Some((
+        seal.clone(),
+        memo.ledger_head.clone(),
+        memo.ledger_tail.clone(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn store_cache(
     path: &Path,
     ledger_stat: LedgerStatKey,
     chain_stat: LedgerStatKey,
     racy_clean: bool,
+    locked_append_verified: bool,
+    ledger_head: Vec<u8>,
+    ledger_tail: Vec<u8>,
     verdict: CachedFlchain2Verdict,
 ) {
     let cache = FLCHAIN2_CACHE.get_or_init(|| Mutex::new(Flchain2Cache::default()));
@@ -132,9 +168,50 @@ fn store_cache(
             ledger_stat,
             chain_stat,
             racy_clean,
+            locked_append_verified,
+            ledger_head,
+            ledger_tail,
             verdict,
         },
     );
+}
+
+fn read_ledger_probes(file: &File, len: u64) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let probe_len = (len as usize).min(FLCHAIN2_PROBE_BYTES);
+    let mut head = vec![0u8; probe_len];
+    let mut tail = vec![0u8; probe_len];
+    if probe_len > 0 {
+        file.read_exact_at(&mut head, 0)?;
+        file.read_exact_at(&mut tail, len - probe_len as u64)?;
+    }
+    Ok((head, tail))
+}
+
+fn chain_tail_matches(cfile: &File, chain_len: u64, seal: &chain::Seal) -> bool {
+    let min_chain = (chain::MAGIC.len() + chain::RECORD) as u64;
+    let record_bytes = chain_len.saturating_sub(chain::MAGIC.len() as u64);
+    if chain_len < min_chain || !record_bytes.is_multiple_of(chain::RECORD as u64) {
+        return false;
+    }
+    let mut rec = [0u8; chain::RECORD];
+    if cfile
+        .read_exact_at(&mut rec, chain_len - chain::RECORD as u64)
+        .is_err()
+    {
+        return false;
+    }
+    const WORD_BYTES: usize = std::mem::size_of::<u64>();
+    let word = |k: usize| {
+        u64::from_le_bytes(
+            rec[k * WORD_BYTES..k * WORD_BYTES + WORD_BYTES]
+                .try_into()
+                .expect("8 bytes"),
+        )
+    };
+    word(0) == seal.dev
+        && word(1) == seal.ino
+        && word(3) == seal.end
+        && rec[64..96] == seal.mark
 }
 
 /// Whether `path` carries a `.chain` sidecar. An uncheckable path fails closed as tampered.
@@ -207,9 +284,18 @@ fn verify_flchain2_at(
     }
     let opened_lstat = ledger_stat_key(&lopened);
     let racy_clean = is_racy_clean(&opened_lstat, now_ns) && is_racy_clean(&opened_cstat, now_ns);
-    let record_verdict = |verdict: CachedFlchain2Verdict| {
+    let record_verdict = |verdict: CachedFlchain2Verdict, head: Vec<u8>, tail: Vec<u8>| {
         if use_cache {
-            store_cache(path, opened_lstat, opened_cstat, racy_clean, verdict);
+            store_cache(
+                path,
+                opened_lstat,
+                opened_cstat,
+                racy_clean,
+                false,
+                head,
+                tail,
+                verdict,
+            );
         } else {
             evict_cache(path);
         }
@@ -219,29 +305,34 @@ fn verify_flchain2_at(
     let record_bytes = copened.len().saturating_sub(chain::MAGIC.len() as u64);
     if copened.len() < min_chain || !record_bytes.is_multiple_of(chain::RECORD as u64) {
         let err = tamper(&cp, "FLCHAIN2 chain truncated or misaligned");
-        record_verdict(CachedFlchain2Verdict::Tampered(err.clone()));
+        record_verdict(CachedFlchain2Verdict::Tampered(err.clone()), Vec::new(), Vec::new());
         return Err(err);
     }
     let mut magic = [0u8; 8];
     if let Err(e) = cfile.read_exact(&mut magic) {
         let err = tamper(&cp, format!("FLCHAIN2 chain header read failed: {e}"));
-        record_verdict(CachedFlchain2Verdict::Tampered(err.clone()));
+        record_verdict(CachedFlchain2Verdict::Tampered(err.clone()), Vec::new(), Vec::new());
         return Err(err);
     }
     if &magic != chain::MAGIC {
         let err = tamper(&cp, "FLCHAIN2 chain header mismatch");
-        record_verdict(CachedFlchain2Verdict::Tampered(err.clone()));
+        record_verdict(CachedFlchain2Verdict::Tampered(err.clone()), Vec::new(), Vec::new());
         return Err(err);
     }
 
     match chain::verify(&lfile, path, &cp) {
         Ok(seal) => {
-            record_verdict(CachedFlchain2Verdict::Valid(seal.clone()));
+            let (head, tail) = if use_cache {
+                read_ledger_probes(&lfile, lopened.len()).unwrap_or_default()
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            record_verdict(CachedFlchain2Verdict::Valid(seal.clone()), head, tail);
             Ok(seal)
         }
         Err(why) => {
             let err = tamper(path, format!("FLCHAIN2 verification failed: {why}"));
-            record_verdict(CachedFlchain2Verdict::Tampered(err.clone()));
+            record_verdict(CachedFlchain2Verdict::Tampered(err.clone()), Vec::new(), Vec::new());
             Err(err)
         }
     }
@@ -255,176 +346,161 @@ fn verify_flchain2_uncached(path: &Path) -> Result<chain::Seal, TamperError> {
     verify_flchain2_at(path, now_unix_ns(), false)
 }
 
-/// Verify an existing `FLCHAIN2` ledger under its writer lock (bypassing the stat cache) and
-/// append one JSON line.
+struct LockedPair {
+    lfile: File,
+    lmeta: fs::Metadata,
+    lstat: LedgerStatKey,
+    cfile: File,
+    cmeta: fs::Metadata,
+    cstat: LedgerStatKey,
+}
+
+fn open_locked_pair(path: &Path, cp: &Path) -> Result<LockedPair, ()> {
+    let mut ro = OpenOptions::new();
+    ro.read(true);
+    let lfile = open_no_follow(path, &mut ro, true).map_err(|_| ())?;
+    let lmeta = lfile.metadata().map_err(|_| ())?;
+    if !lmeta.is_file() {
+        return Err(());
+    }
+    let lstat = ledger_stat_key(&lmeta);
+    let path_lmeta = fs::symlink_metadata(path).map_err(|_| ())?;
+    if !path_lmeta.file_type().is_file() || ledger_stat_key(&path_lmeta) != lstat {
+        return Err(());
+    }
+
+    let cfile = open_no_follow(cp, &mut ro, true).map_err(|_| ())?;
+    let cmeta = cfile.metadata().map_err(|_| ())?;
+    if !cmeta.is_file() {
+        return Err(());
+    }
+    let cstat = ledger_stat_key(&cmeta);
+    let path_cmeta = fs::symlink_metadata(cp).map_err(|_| ())?;
+    if !path_cmeta.file_type().is_file() || ledger_stat_key(&path_cmeta) != cstat {
+        return Err(());
+    }
+    Ok(LockedPair {
+        lfile,
+        lmeta,
+        lstat,
+        cfile,
+        cmeta,
+        cstat,
+    })
+}
+
+fn cached_seal_under_lock(path: &Path, pair: &LockedPair) -> Option<chain::Seal> {
+    let (seal, cached_head, cached_tail) =
+        lookup_valid_seal_for_append(path, pair.lstat, pair.cstat)?;
+    if !seal.holds(&pair.lmeta)
+        || seal.dev != pair.lstat.dev
+        || seal.ino != pair.lstat.ino
+        || seal.end != pair.lmeta.len()
+        || !chain_tail_matches(&pair.cfile, pair.cmeta.len(), &seal)
+    {
+        return None;
+    }
+    if pair.lmeta.len() > 0 && (cached_head.is_empty() || cached_tail.is_empty()) {
+        return None;
+    }
+    let Ok((head, tail)) = read_ledger_probes(&pair.lfile, pair.lmeta.len()) else {
+        return None;
+    };
+    (head == cached_head && tail == cached_tail).then_some(seal)
+}
+
+fn cache_post_append_seal(
+    path: &Path,
+    cp: &Path,
+    lfile: &File,
+    cfile: &File,
+    new_seal: chain::Seal,
+) -> bool {
+    let Ok(post_lmeta) = lfile.metadata() else {
+        return false;
+    };
+    let Ok(post_cmeta) = cfile.metadata() else {
+        return false;
+    };
+    if !post_lmeta.is_file() || !post_cmeta.is_file() {
+        return false;
+    }
+    let post_lstat = ledger_stat_key(&post_lmeta);
+    let post_cstat = ledger_stat_key(&post_cmeta);
+    let Ok(path_lmeta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(path_cmeta) = fs::symlink_metadata(cp) else {
+        return false;
+    };
+    if !path_lmeta.file_type().is_file()
+        || ledger_stat_key(&path_lmeta) != post_lstat
+        || !path_cmeta.file_type().is_file()
+        || ledger_stat_key(&path_cmeta) != post_cstat
+    {
+        return false;
+    }
+    if !new_seal.holds(&post_lmeta)
+        || new_seal.dev != post_lstat.dev
+        || new_seal.ino != post_lstat.ino
+        || new_seal.end != post_lmeta.len()
+        || !chain_tail_matches(cfile, post_cmeta.len(), &new_seal)
+    {
+        return false;
+    }
+    let Ok((head, tail)) = read_ledger_probes(lfile, post_lmeta.len()) else {
+        return false;
+    };
+    let now_ns = now_unix_ns();
+    let racy_clean = is_racy_clean(&post_lstat, now_ns) && is_racy_clean(&post_cstat, now_ns);
+    store_cache(
+        path,
+        post_lstat,
+        post_cstat,
+        racy_clean,
+        true,
+        head,
+        tail,
+        CachedFlchain2Verdict::Valid(new_seal),
+    );
+    true
+}
+
+/// Verify an existing `FLCHAIN2` ledger under its writer lock — reusing a verified cached
+/// `Valid(seal)` only on exact opened-fd stat, seal-identity, ledger-probe, and `.chain`-tail
+/// match, otherwise running full uncached verification — and append one JSON line.
 pub(crate) fn append_flchain2(path: &Path, row: &Value) -> Result<(), TamperError> {
     let mut bytes =
         serde_json::to_vec(row).map_err(|e| tamper(path, format!("FLCHAIN2 encode error: {e}")))?;
     bytes.push(b'\n');
     let _guard = chain::lock(path, Instant::now() + LOCK_WAIT, LOCK_POLL)
         .map_err(|e| tamper(path, format!("FLCHAIN2 lock error: {e}")))?;
-    evict_cache(path);
-    let verified = verify_flchain2_uncached(path)?;
+    let cp = chain::chain_path(path);
+    let opened = open_locked_pair(path, &cp).ok();
+    let cached_seal = opened
+        .as_ref()
+        .and_then(|pair| cached_seal_under_lock(path, pair));
+    let verified = match cached_seal {
+        Some(seal) => seal,
+        None => {
+            evict_cache(path);
+            verify_flchain2_uncached(path)?
+        }
+    };
     let mut seal = Some(verified);
     chain::append_bytes(path, &mut seal, &bytes).map_err(|e| {
         evict_cache(path);
         tamper(path, format!("FLCHAIN2 append failed: {e}"))
     })?;
-    evict_cache(path);
-    Ok(())
-}
-
-fn valid_stop_id(stop_id: &str) -> bool {
-    !stop_id.is_empty()
-        && !stop_id.starts_with('.')
-        && !stop_id.contains(['/', '\\', '\0'])
-        && !stop_id.contains("..")
-}
-
-/// Record a stop on a `FLCHAIN2` Fire home: verify `stops/ledger.jsonl` uncached under lock,
-/// write `stops/active/<stop_id>.json`, and append the sealed stop row to `stops/ledger.jsonl`.
-pub(crate) fn add_stop_flchain2(root: &Path, stop: &StopRecord) -> Result<(), TamperError> {
-    let ledger = root.join("stops").join("ledger.jsonl");
-    if !valid_stop_id(&stop.stop_id) {
-        return Err(tamper(&ledger, format!("invalid stop id: {}", stop.stop_id)));
-    }
-    let is_global = matches!(stop.scope.as_str(), "*" | "all" | "");
-    let mut rec = Map::new();
-    rec.insert("id".into(), Value::String(stop.stop_id.clone()));
-    rec.insert(
-        "scope".into(),
-        Value::String(if is_global { "all" } else { "one" }.into()),
-    );
-    rec.insert(
-        "target".into(),
-        if is_global {
-            Value::Null
-        } else {
-            Value::String(stop.scope.clone())
-        },
-    );
-    rec.insert("by".into(), Value::String(stop.actor.clone()));
-    rec.insert("why".into(), Value::String(stop.reason.clone()));
-    rec.insert(
-        "at".into(),
-        Value::String(crate::fire_store::stamp(stop.ts as f64)),
-    );
-
-    let mut row = rec.clone();
-    row.insert("kind".into(), Value::String("stop".into()));
-    let mut bytes = serde_json::to_vec(&Value::Object(row))
-        .map_err(|e| tamper(&ledger, format!("FLCHAIN2 stop encode error: {e}")))?;
-    bytes.push(b'\n');
-
-    let _guard = chain::lock(&ledger, Instant::now() + LOCK_WAIT, LOCK_POLL)
-        .map_err(|e| tamper(&ledger, format!("FLCHAIN2 lock error: {e}")))?;
-    evict_cache(&ledger);
-    let verified = verify_flchain2_uncached(&ledger)?;
-
-    let store = StoreHome::at(root, &ReadOnlyMachine);
-    let (active_dir, _) = fire_stops::dirs(&store).map_err(|e| tamper(&ledger, e))?;
-    let active_path = active_dir.join(format!("{}.json", stop.stop_id));
-    crate::fire_store::write_private_json(&active_path, &rec, "the stop")
-        .map_err(|e| tamper(&active_path, e))?;
-
-    let mut seal = Some(verified);
-    chain::append_bytes(&ledger, &mut seal, &bytes).map_err(|e| {
-        evict_cache(&ledger);
-        tamper(&ledger, format!("FLCHAIN2 stop append failed: {e}"))
-    })?;
-    evict_cache(&ledger);
-    Ok(())
-}
-
-/// Lift an active stop on a `FLCHAIN2` Fire home: verify `stops/ledger.jsonl` uncached under lock,
-/// move `stops/active/<stop_id>.json` into `stops/lifted/`, and append the sealed lift row.
-pub(crate) fn lift_stop_flchain2(root: &Path, lift: &LiftRecord) -> Result<(), (i32, String)> {
-    let ledger = root.join("stops").join("ledger.jsonl");
-    if !valid_stop_id(&lift.stop_id) {
-        return Err((EXIT_NOT_FOUND, format!("invalid stop id: {}", lift.stop_id)));
-    }
-    let at = crate::fire_store::stamp(lift.ts as f64);
-    let mut row = Map::new();
-    row.insert("kind".into(), Value::String("lift".into()));
-    row.insert("id".into(), Value::String(lift.stop_id.clone()));
-    row.insert("by".into(), Value::String(lift.actor.clone()));
-    row.insert("why".into(), Value::String(lift.reason.clone()));
-    row.insert("at".into(), Value::String(at.clone()));
-    let mut bytes = serde_json::to_vec(&Value::Object(row))
-        .map_err(|e| (EXIT_TAMPERED, format!("FLCHAIN2 lift encode error: {e}")))?;
-    bytes.push(b'\n');
-
-    let _guard = chain::lock(&ledger, Instant::now() + LOCK_WAIT, LOCK_POLL)
-        .map_err(|e| (EXIT_TAMPERED, format!("FLCHAIN2 lock error: {e}")))?;
-    evict_cache(&ledger);
-    let verified =
-        verify_flchain2_uncached(&ledger).map_err(|e| (EXIT_TAMPERED, e.to_string()))?;
-
-    let store = StoreHome::at(root, &ReadOnlyMachine);
-    let (active_dir, lifted_dir) =
-        fire_stops::dirs(&store).map_err(|e| (EXIT_TAMPERED, e))?;
-    let src = active_dir.join(format!("{}.json", lift.stop_id));
-    match fs::symlink_metadata(&src) {
-        Ok(m) if m.file_type().is_file() => {}
-        Ok(_) => {
-            return Err((
-                EXIT_TAMPERED,
-                format!("active stop is not a regular file: {}", src.display()),
-            ));
+    let cached = match (seal, opened.as_ref()) {
+        (Some(new_seal), Some(pair)) => {
+            cache_post_append_seal(path, &cp, &pair.lfile, &pair.cfile, new_seal)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err((EXIT_NOT_FOUND, format!("active stop not found: {}", lift.stop_id)));
-        }
-        Err(e) => {
-            return Err((
-                EXIT_TAMPERED,
-                format!("cannot check active stop {}: {e}", src.display()),
-            ));
-        }
+        _ => false,
+    };
+    if !cached {
+        evict_cache(path);
     }
-
-    let mut lifted = read_regular(&src)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_else(|| {
-            let mut m = Map::new();
-            m.insert("id".into(), Value::String(lift.stop_id.clone()));
-            m.insert("scope".into(), Value::String("all".into()));
-            m.insert("why".into(), Value::String("unreadable stop file lifted".into()));
-            m
-        });
-    lifted.insert("lifted_by".into(), Value::String(lift.actor.clone()));
-    lifted.insert("lifted_why".into(), Value::String(lift.reason.clone()));
-    lifted.insert("lifted_at".into(), Value::String(at));
-    crate::fire_store::write_private_json(
-        &lifted_dir.join(format!("{}.json", lift.stop_id)),
-        &lifted,
-        "the stop",
-    )
-    .map_err(|e| (EXIT_TAMPERED, e))?;
-
-    let moved = lifted_dir.join(format!("{}.json.moved", lift.stop_id));
-    fs::rename(&src, &moved).map_err(|e| {
-        (
-            EXIT_TAMPERED,
-            format!("the stop file did not move out of active ({e})"),
-        )
-    })?;
-
-    let mut seal = Some(verified);
-    if let Err(e) = chain::append_bytes(&ledger, &mut seal, &bytes) {
-        let rollback = match fs::rename(&moved, &src) {
-            Ok(()) => String::new(),
-            Err(re) => format!(" (rollback rename failed: {re})"),
-        };
-        evict_cache(&ledger);
-        return Err((
-            EXIT_TAMPERED,
-            format!("FLCHAIN2 lift append failed: {e}{rollback}"),
-        ));
-    }
-    evict_cache(&ledger);
     Ok(())
 }
 
@@ -661,7 +737,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let root = std::env::temp_dir().join(format!(
-            "fire-flchain2-append-uncached-{}-{nanos}",
+            "fire-flchain2-append-cache-{}-{nanos}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -691,12 +767,16 @@ mod tests {
         let cstat = ledger_stat_key(&fs::symlink_metadata(&chain_file).unwrap());
 
         // 1. Poison FLCHAIN2_CACHE with a stale racy-clean Tampered entry on a valid ledger:
-        //    append_flchain2 must bypass the cache, verify uncached on disk, and succeed.
+        //    append_flchain2 must never reuse a cached Tampered verdict, verify uncached on disk,
+        //    and succeed.
         store_cache(
             &ledger,
             lstat,
             cstat,
             true,
+            false,
+            Vec::new(),
+            Vec::new(),
             CachedFlchain2Verdict::Tampered(tamper(&ledger, "stale cached tamper")),
         );
         assert!(
@@ -707,46 +787,39 @@ mod tests {
             &ledger,
             &serde_json::json!({"kind": "admission", "go": true, "step": 1}),
         )
-        .expect("append_flchain2 must verify uncached on disk instead of trusting stale cache");
+        .expect("append_flchain2 must verify uncached instead of trusting stale Tampered cache");
 
-        // 2. Prime FLCHAIN2_CACHE as racy-clean Valid on the ~260 KiB ledger. Read-only verify
-        //    hits the cache (~0 bytes), while append_flchain2 must still read & hash the whole
-        //    ledger uncached under its lock.
-        let lstat2 = ledger_stat_key(&fs::symlink_metadata(&ledger).unwrap());
-        let cstat2 = ledger_stat_key(&fs::symlink_metadata(&chain_file).unwrap());
-        let future_ns2 = lstat2
-            .mtime_ns
-            .max(lstat2.ctime_ns)
-            .max(cstat2.mtime_ns)
-            .max(cstat2.ctime_ns)
-            + 5_000_000_000;
-        verify_flchain2_at(&ledger, future_ns2, true).unwrap();
-        assert!(
-            matches!(lookup_cache(&ledger, lstat2, cstat2), Some(Ok(_))),
-            "racy-clean Valid cache entry must be active before append_flchain2"
-        );
-
-        let len_before = fs::metadata(&ledger).unwrap().len();
+        // 2. Back-to-back append_flchain2 calls reuse the verified locked-append cache in O(1)
+        //    bytes instead of re-reading & re-hashing the whole ~260 KiB ledger.
         let r0 = fleetd_infra::proc::thread_read_bytes();
         append_flchain2(
             &ledger,
             &serde_json::json!({"kind": "admission", "go": true, "step": 2}),
         )
-        .expect("append_flchain2 should succeed on valid ledger");
+        .expect("append_flchain2 should reuse verified post-append cache");
+        append_flchain2(
+            &ledger,
+            &serde_json::json!({"kind": "admission", "go": true, "step": 3}),
+        )
+        .expect("second back-to-back append_flchain2 should also hit cache");
         if let Some(delta) = r0
             .zip(fleetd_infra::proc::thread_read_bytes())
             .map(|(a, b)| b.saturating_sub(a))
         {
             assert!(
-                delta >= len_before,
-                "append_flchain2 must verify full ledger uncached (delta={delta}, expected >= {len_before})"
+                delta < 64 * 1024,
+                "back-to-back append_flchain2 must read O(1) bytes (delta={delta}, expected < 64 KiB)"
             );
         }
 
         // 3. Corrupt 1 byte of `.chain`, then plant a poisoned racy-clean Valid(seal) entry for
-        //    the corrupted file's exact stat keys: append_flchain2 must reject during verification,
-        //    leave ledger size unchanged, and evict the poisoned cache entry.
+        //    the corrupted file's exact stat keys: append_flchain2 must bypass the poisoned cache
+        //    entry, reject during uncached verification, leave ledger size unchanged, and evict
+        //    the poisoned entry.
         let valid_seal = verify_flchain2(&ledger).unwrap();
+        let (head3, tail3) =
+            read_ledger_probes(&File::open(&ledger).unwrap(), fs::metadata(&ledger).unwrap().len())
+                .unwrap();
         let mut raw_chain = fs::read(&chain_file).unwrap();
         let last = raw_chain.len() - 1;
         raw_chain[last] ^= 0x01;
@@ -759,6 +832,9 @@ mod tests {
             lstat3,
             cstat3,
             true,
+            true,
+            head3,
+            tail3,
             CachedFlchain2Verdict::Valid(valid_seal),
         );
         assert!(
@@ -769,7 +845,7 @@ mod tests {
         let len_corrupt = fs::metadata(&ledger).unwrap().len();
         let err = append_flchain2(
             &ledger,
-            &serde_json::json!({"kind": "admission", "go": true, "step": 3}),
+            &serde_json::json!({"kind": "admission", "go": true, "step": 4}),
         )
         .expect_err("append_flchain2 must refuse a corrupted .chain even when cached Valid");
         assert!(

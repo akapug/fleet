@@ -1,8 +1,9 @@
 
 use crate::verbs::asks_help;
 use fleetd_infra::pyjson::{self, PyJson};
-use fleetd_store::registry_read::{authored_entry, merge, py_error_name};
+use fleetd_store::registry_read::{authored_entry, merge};
 use fleetd_infra::duty::Refusal;
+use fleetd_infra::time::now_epoch as now;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -76,11 +77,6 @@ fn list(layers: &Layers, global: &Path, args: &[String]) -> Value {
         Ok(rows) => json!({"lines": listing(&rows, rest.iter().any(|w| w == "--json")), "notes": [], "rc": 0}),
         Err(why) => json!({"lines": [], "notes": [format!("fleet projects list: the registry did not read ({why})")], "rc": 2}),
     }
-}
-
-/// The clock the board's ages are read against.
-fn now() -> f64 {
-    fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64)
 }
 
 fn board(layers: &Layers, args: &[String], now: f64) -> Value {
@@ -318,8 +314,8 @@ fn os_error(e: &std::io::Error, path: &Path) -> String {
     let text = e.to_string();
     let strerror = text.split(" (os error").next().unwrap_or(&text);
     match e.raw_os_error() {
-        Some(n) => format!("{}: [Errno {n}] {strerror}: {}", py_error_name(e), crate::settings::py_str(&path.to_string_lossy())),
-        None => format!("{}: {strerror}", py_error_name(e)),
+        Some(n) => format!("{}: [Errno {n}] {strerror}: {}", fleetd_infra::unit_census::io_class(e), crate::settings::py_str(&path.to_string_lossy())),
+        None => format!("{}: {strerror}", fleetd_infra::unit_census::io_class(e)),
     }
 }
 

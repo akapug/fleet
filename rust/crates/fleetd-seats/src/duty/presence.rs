@@ -51,8 +51,10 @@ pub(super) fn face(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAns
         Err(why) => return CliAnswer::refuse(1, format!("fleet seat face: {why}")),
     };
     let (glyph, session) = (words.join(" "), call.request.get("session").and_then(Value::as_str));
+    let names_now = || duty.names_now();
+    let names = identity::Names { mine: &name, now: &names_now };
     if flags.contains("--rechoose") {
-        return match identity::rechoose(&state_dir, key, &name, &glyph, &rules, now, session) {
+        return match identity::rechoose(&state_dir, key, &names, &glyph, &rules, now, session) {
             Ok(row) => {
                 mirror_face(&duty.register(), &name, &row);
                 let mut answer = CliAnswer::out(0, vec![format!("{name} re-chose {}, was {}", row.face.as_deref().unwrap_or("one"), row.previous_face.as_deref().filter(|f| !f.is_empty()).unwrap_or("one"))]);
@@ -62,7 +64,7 @@ pub(super) fn face(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAns
             Err(err) => CliAnswer::refuse(1, rechoose_refusal(&name, &err, current_face(&state_dir, key).as_ref())),
         };
     }
-    match identity::claim(&state_dir, key, &name, &glyph, &rules, now, session) {
+    match identity::claim(&state_dir, key, &names, &glyph, &rules, now, session) {
         Ok(row) => {
             mirror_face(&duty.register(), &name, &row);
             let mut answer = CliAnswer::out(0, vec![format!("{name} wears {}", row.face.as_deref().unwrap_or(""))]);
@@ -77,6 +79,7 @@ fn claim_refusal(name: &str, err: &FaceError, row: Option<&identity::FaceRow>) -
     match err {
         FaceError::Immutable => format!("fleet seat face: a face is claimed once; {name} already wears {}", worn(row, true)),
         FaceError::Taken { namespace, holder } => taken_line(namespace, holder.as_deref()),
+        FaceError::NamesUnread(why) => names_unread_line(why),
         other => format!("fleet seat face: {}", other.word()),
     }
 }
@@ -87,6 +90,10 @@ fn taken_line(namespace: &str, holder: Option<&str>) -> String {
         Some(holder) => format!("fleet seat face: that face is already claimed in {namespace} by {holder}, a name that looks like yours"),
         None => format!("fleet seat face: that face is already claimed in {namespace}"),
     }
+}
+
+fn names_unread_line(why: &str) -> String {
+    format!("fleet seat face: another seat wears that face, and whether its name looks like yours is not known ({why}); nothing was written, claim it again")
 }
 
 fn worn(row: Option<&identity::FaceRow>, face: bool) -> String {
@@ -100,6 +107,7 @@ fn rechoose_refusal(name: &str, err: &FaceError, row: Option<&identity::FaceRow>
         FaceError::RechooseSame => format!("fleet seat face --rechoose: {name} already wears {}; name a different face to re-choose", worn(row, true)),
         FaceError::NoFace => format!("fleet seat face --rechoose: {name} wears no face yet; claim one with `fleet seat face <glyph>`"),
         FaceError::Taken { namespace, holder } => taken_line(namespace, holder.as_deref()),
+        FaceError::NamesUnread(why) => names_unread_line(why),
         other => format!("fleet seat face: {}", other.word()),
     }
 }
@@ -118,7 +126,7 @@ fn mirror_face(register: &Register, seat: &str, row: &identity::FaceRow) {
 }
 
 /// The face claim's settings (`identity::FaceRules`), each read as [`fleet_setting`] reads it.
-fn face_rules(global: &Path, state_root: &Path) -> Result<identity::FaceRules, String> {
+pub(crate) fn face_rules(global: &Path, state_root: &Path) -> Result<identity::FaceRules, String> {
     let file = read_settings_map(global)?;
     identity::FaceRules::read(&|key| fleet_setting(&file, key, state_root))
 }
@@ -222,14 +230,31 @@ fn agentmint_face(duty: &SeatsDuty, seat: &str, face: Option<&str>, answer: &mut
         Ok(record) => record.unwrap_or_default(),
         Err(e) => return answer.notes.push(not_sent(format!("its record does not read ({e})"))),
     };
-    match agentmint_knobs(duty) {
-        Ok(knobs) => match crate::agentmint::mirror_face(&duty.global_dir, seat, &record, &face, &knobs) {
-            None => {}
-            Some(Ok(line)) => answer.lines.push(line),
-            Some(Err(why)) => answer.notes.push(format!("{why}; `fleet seat agent-mint --faces {seat}` sends it again")),
-        },
-        Err(why) => answer.notes.push(not_sent(why)),
-    }
+    let knobs = match agentmint_knobs(duty) { Ok(knobs) => knobs, Err(why) => return answer.notes.push(not_sent(why)) };
+    let unsent = match crate::agentmint::mirror_face(&duty.global_dir, seat, &record, &face, &knobs) {
+        None => None,
+        Some(Ok(line)) => { answer.lines.push(line); None }
+        Some(Err(crate::agentmint::Unsent::ForGood(why))) => { answer.notes.push(why); None }
+        Some(Err(crate::agentmint::Unsent::ForNow(why))) => {
+            answer.notes.push(format!("{why}. It is sent again every {} s by itself (agentmint.face_retry_s), or now with `fleet seat agent-mint --faces {seat}`", knobs.face_retry_s));
+            Some(json!({"face": face, "why": why}))
+        }
+    };
+    if let Err(why) = keep_unsent(&duty.register(), seat, unsent) { answer.notes.push(format!("agentmint: {why}, so only `fleet seat agent-mint --faces {seat}` sends it again")); }
+}
+
+/// Keep a face the agent service refused for now in the seat's record ([`crate::agentmint::UNSENT_FIELD`]) for the next try,
+/// or take the field out once there is none to send. A seat with no record keeps nothing, and a record that already reads so
+/// is not written.
+fn keep_unsent(register: &Register, seat: &str, unsent: Option<Value>) -> Result<(), String> {
+    use crate::agentmint::UNSENT_FIELD;
+    let Some(mut map) = register.get_map(seat).map_err(|e| format!("{seat}'s record does not read ({e})"))? else { return Ok(()) };
+    if map.get(UNSENT_FIELD) == unsent.as_ref() { return Ok(()); }
+    match unsent {
+        Some(row) => map.insert(UNSENT_FIELD.into(), row),
+        None => map.remove(UNSENT_FIELD),
+    };
+    record::put_map(register, seat, &mut map).map_err(|e| format!("{seat}'s record did not take what is still to send ({e})"))
 }
 
 /// The face each seat wears, by the name it has now (lowercased): its claim ([`SeatsDuty::faces_now`]), else its record's
@@ -363,21 +388,77 @@ impl SeatsDuty {
     pub(super) fn faces_now(&self) -> (FacesRead, Option<String>) {
         let mut read = identity::faces_read(&identity::path_for(&self.faces_state_dir()));
         let FacesRead::Read(rows) = &mut read else { return (read, None) };
+        match self.names_now() {
+            Ok(names) => for (key, name) in names { if let Some(row) = rows.get_mut(&key) { row.name = Some(name); } },
+            Err(why) => return (read, Some(why)),
+        }
+        (read, None)
+    }
+
+    /// Each claimed face whose seat was renamed since the claim gets the name its seat has now, there and in the seat's record: what is said of each.
+    pub(crate) fn keep_face_names(&self) -> Result<Vec<(String, String)>, String> {
+        let state_dir = self.faces_state_dir();
+        let FacesRead::Read(rows) = identity::faces_read(&identity::path_for(&state_dir)) else { return Ok(Vec::new()) };
+        let held: std::collections::BTreeSet<&str> = rows.values().filter_map(|row| row.name.as_deref()).collect();
+        // A name another claim already reads by is left: moving this one there would hide one of the two.
+        let late: Vec<(String, String)> = self.names_now()?.into_iter()
+            .filter(|(key, name)| rows.get(key).is_some_and(|row| row.name.as_deref() != Some(name.as_str())) && !held.contains(name.as_str()))
+            .collect();
+        if late.is_empty() { return Ok(Vec::new()); }
+        let rules = face_rules(&self.global_dir, &self.state_root)?;
+        let names_now = || self.names_now();
+        Ok(late.into_iter().filter_map(|(key, name)| {
+            let said = match identity::rename(&state_dir, &key, &identity::Names { mine: &name, now: &names_now }, &rules) {
+                Ok(row) => {
+                    let row = row?;
+                    mirror_face(&self.register(), &name, &row);
+                    format!("its face {} reads by its name again; the claim still said {}", row.face.as_deref().unwrap_or("?"), row.name.as_deref().unwrap_or("nobody"))
+                }
+                Err(err) => format!("its face keeps the old name: {}", err.word()),
+            };
+            Some((name, said))
+        }).collect())
+    }
+
+    /// The face the seat's key wears now, by the name it has now; Err when a claim could be hidden.
+    pub(crate) fn face_worn(&self, seat: &str) -> Result<Option<String>, String> {
+        match self.faces_now() {
+            (_, Some(why)) => Err(why),
+            (FacesRead::Read(rows), None) => Ok(rows.into_values().find(|row| row.name.as_deref() == Some(seat)).and_then(|row| row.face)),
+            (FacesRead::Absent, None) => Ok(None),
+            _ => Err("the faces file does not read".to_owned()),
+        }
+    }
+
+    /// The name each enrolled key (hex) has now, or why the identity store did not say.
+    pub(super) fn names_now(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
         let Some(store) = identity::store::shared::held_at(&self.state_root) else {
             // No store on this estate is nobody enrolled, so nobody renamed; one that is there and not open is unread.
             let there = std::fs::symlink_metadata(self.state_root.join("state.sqlite3")).is_ok();
-            return (read, there.then(|| "the identity store is not open in this process".to_owned()));
+            return if there { Err("the identity store is not open in this process".to_owned()) } else { Ok(Default::default()) };
         };
-        let keys = match store.read(|opened| opened.identities()) {
-            Ok(keys) => keys,
-            Err(err) => return (read, Some(format!("the identity store did not read ({})", err.text()))),
-        };
-        for key in &keys {
-            let text = |i: usize| key.get(i).and_then(identity::store::Sql::as_text);
-            if let (Some(row), Some(name)) = (text(0).and_then(|k| rows.get_mut(k)), text(1)) {
-                row.name = Some(name.to_owned());
-            }
+        let keys = store.read(|opened| opened.identities()).map_err(|err| format!("the identity store did not read ({})", err.text()))?;
+        let text = |key: &[identity::store::Sql], i: usize| key.get(i).and_then(identity::store::Sql::as_text).map(str::to_owned);
+        Ok(keys.iter().filter_map(|key| Some((text(key, 0)?, text(key, 1)?))).collect())
+    }
+
+    /// Send each face the agent service refused for now again (crate::facemirror): what changed, a line each. A refusal in
+    /// the words already said is not said again, and nothing is asked while `agentmint.face_mirror` is off.
+    pub fn resend_faces(&self) -> Result<Vec<(String, String)>, String> {
+        if !agentmint_knobs(self)?.face_mirror { return Ok(Vec::new()); }
+        let register = self.register();
+        let names = register.names().map_err(|e| format!("the seat register did not read: {e}"))?;
+        let kept = |seat: &str| register.get_map(seat).ok().flatten().filter(|record| record.contains_key(crate::agentmint::UNSENT_FIELD));
+        let owed: Vec<_> = names.into_iter().filter_map(|seat| kept(&seat).map(|record| (seat, record))).collect();
+        if owed.is_empty() { return Ok(Vec::new()); }
+        let faces = worn_faces(self).0;
+        let mut said = Vec::new();
+        for (seat, record) in owed {
+            let mut answer = CliAnswer::out(0, Vec::new());
+            agentmint_face(self, &seat, face_worn(&faces, &seat, &record), &mut answer);
+            let same = kept(&seat).is_some_and(|now| now.get(crate::agentmint::UNSENT_FIELD) == record.get(crate::agentmint::UNSENT_FIELD));
+            if !same { said.extend(answer.lines.into_iter().chain(answer.notes).map(|line| (seat.clone(), line))); }
         }
-        (read, None)
+        Ok(said)
     }
 }

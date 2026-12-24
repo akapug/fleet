@@ -501,16 +501,23 @@ function tokens(sentence: string): Tok[] {
 }
 
 /** The claim's target: the nearest code span, task id or sha before the verb; else the phrase from the last subject
- *  word to the verb. `has no` names its target after the verb instead (the row's spec.trigger). */
+ *  word to the verb. `has no` names its target after the verb instead (the row's spec.trigger). `command` is true for
+ *  a token, or the fallback's phrase when that phrase is one joined word (`state-claim`, `rule-host`) and so names a
+ *  table's own row. False for a MULTI-WORD phrase, which is prose and is never looked up in the tables. */
 function targetOf(
   sentence: string,
   hit: Hit,
   getSubjectRe: () => RegExp | null,
   toks: readonly Tok[],
-): string | null {
+): { readonly text: string; readonly command: boolean } | null {
+  // A token is the command form: the words the sentence wrote as one word, or inside a code span.
+  const token = (tok: Tok, text: string): { readonly text: string; readonly command: boolean } => ({
+    text,
+    command: true,
+  });
   if (hit.hasNo) {
     const after = toks.filter((t) => t.start >= hit.end);
-    return after.length > 0 ? after[0].text : null;
+    return after.length > 0 ? token(after[0], after[0].text) : null;
   }
   const before = toks.filter((t) => t.end <= hit.start);
   const prefix = sentence.slice(0, hit.start);
@@ -518,14 +525,20 @@ function targetOf(
     const bareRef = lastBareRef(prefix);
     const tok = before.length > 0 ? before[before.length - 1] : null;
     if (bareRef !== null && (tok === null || bareRef.end > tok.end)) {
-      return bareRef.text;
+      return token(bareRef, bareRef.text);
     }
     if (tok !== null) {
       const candidate = tok.text.trim();
-      return isValidGitRev(candidate) ? candidate : null;
+      return isValidGitRev(candidate) ? token(tok, candidate) : null;
     }
   } else if (before.length > 0) {
-    return before[before.length - 1].text;
+    const tok = before[before.length - 1];
+    const text = tok.text;
+    // A release table names rules, verbs, settings and facts: never a path, a ref, a task, a glob or another program's command.
+    if (hit.read === "live" || hit.read === "exists") {
+      return namesATable(text) || (hit.read === "live" && isSha(text)) ? token(tok, text) : null;
+    }
+    return token(tok, text);
   }
   const subjectRe = getSubjectRe();
   if (subjectRe === null) return null;
@@ -546,10 +559,30 @@ function targetOf(
     }
     if (landedTailPunctRe === null) landedTailPunctRe = /[\s,;:!?)\]]+$/;
     const phrase = sentence.slice(lastIndex, hit.start).replace(landedTailPunctRe, "").trim();
-    return isValidGitRev(phrase) && hasRevStructure(phrase) ? phrase : null;
+    return isValidGitRev(phrase) && hasRevStructure(phrase) ? { text: phrase, command: false } : null;
   }
   const phrase = sentence.slice(lastIndex, hit.start).replace(TAIL_PUNCT, "").trim();
-  return phrase === "" ? null : phrase;
+  // A task is owned by its id, never by a phrase about it.
+  if (hit.read === "assigned") return null;
+  if (hit.read === "live" || hit.read === "exists") {
+    return JOINED_WORD.test(phrase) ? { text: phrase, command: true } : null;
+  }
+  return phrase === "" ? null : { text: phrase, command: false };
+}
+
+/** One joined word a release table can hold as its own row: `state-claim`, `judge.mode`, `rule-host`. */
+const JOINED_WORD = /^[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)+$/;
+
+/** The product verb a release's route table ships: a root (`fleet`, `fab`, `lab`, `fleetd`) plus space-joined words. */
+const PRODUCT_VERB = /^(?:fleet|fab|lab|fleetd)(?: [A-Za-z0-9-][A-Za-z0-9_.-]*)+$/i;
+
+function isSha(text: string): boolean {
+  return /^[0-9a-fA-F]{7,40}$/.test(text);
+}
+
+function namesATable(text: string): boolean {
+  if (PRODUCT_VERB.test(text)) return true;
+  return /^[A-Za-z][A-Za-z0-9_.-]*$/.test(text) && !isSha(text);
 }
 
 /** `assigned`'s object: the first word after the verb, trailing punctuation dropped. */
@@ -717,9 +750,15 @@ export function judge(facts: Facts, host: Host): Verdict {
     const toks = tokens(sentence);
     for (const hit of hits) {
       if (reads >= getMost()) break;
-      const subject = targetOf(masked, hit, getSubjectRe, toks);
+      const target = targetOf(masked, hit, getSubjectRe, toks);
       // An empty target (an empty code span) or one shaped as an option (a leading -) is no fleet target: never read.
-      if (subject === null || subject.trim() === "" || subject.trim().startsWith("-")) continue;
+      if (target === null || target.text.trim() === "" || target.text.trim().startsWith("-")) continue;
+      // Plain words naming a fleet thing are a mention, never a claim about the release: nothing is read, and a true
+      // sentence about a running process stands. Only the command form is looked up there — a token the sentence
+      // wrote: a code span's own words, a task id, a sha.
+      const read = hit.read === "live" || hit.read === "exists";
+      if (read && !target.command) continue;
+      const subject = target.text;
       const object = hit.read === "assigned" ? objectAfter(masked, hit) : null;
       if (hit.read === "assigned" && object === null) continue;
       // Once per distinct claim per context, as quote-check: the sentence's latch id, skipped when door.said says it

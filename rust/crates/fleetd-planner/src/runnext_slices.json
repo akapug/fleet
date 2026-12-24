@@ -22,7 +22,7 @@
       ],
       "lines": "106-365",
       "state": "open",
-      "why": "The core: turn the raw pool projections into ranked work, with each seat's room, yield and mood deciding who takes it. It reads the settings this module owns (runnext.cores_per_lane, runnext.prefer, runnext.yield_basis, runnext.mood_unhappy_at, runnext.pain_days, runnext.pain_lift) and nothing else."
+      "why": "The core: turn the raw pool projections into ranked work, with each seat's room, yield and mood deciding who takes it. It reads the settings this module owns and nothing else."
     },
     {
       "name": "inputs",
@@ -95,7 +95,7 @@
       ],
       "lines": "950-1189",
       "state": "open",
-      "why": "The staged burst queue (runnext.stage, burst.max_items, burst.readers and the claim words). `burst.title_chars` is the only queue.json key read today."
+      "why": "The staged burst queue. `burst.title_chars` is the only queue.json key read today."
     }
   ]
 }

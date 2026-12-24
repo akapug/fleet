@@ -203,32 +203,84 @@ pub fn parents_or_head(repo: &Repo) -> Vec<String> {
     if p.is_empty() { vec!["HEAD".to_owned()] } else { p }
 }
 
+const PUBLISHED_REFS: [&str; 2] = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main"];
+
+fn published_trunk(repo: &Repo) -> Option<(String, String)> {
+    for r in PUBLISHED_REFS {
+        let o = repo.git(&["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")]);
+        let t = o.text().trim().to_owned();
+        if o.ok() && !t.is_empty() {
+            return Some((r["refs/remotes/".len()..].to_owned(), t));
+        }
+    }
+    None
+}
+
+pub fn trunk_credit(repo: &Repo, parents: &[String]) -> Vec<(String, String)> {
+    let Some((label, oid)) = published_trunk(repo) else { return Vec::new() };
+    let mut credit = Vec::new();
+    for r in parents.iter().skip(1) {
+        if *r != oid && repo.git(&["merge-base", "--is-ancestor", r, &oid]).ok() {
+            credit.push((r.clone(), format!("parent {}, which {label} contains", &r[..r.len().min(12)])));
+        }
+    }
+    credit.push((oid, label));
+    credit
+}
+
+/// The staged changes that are this commit's own. A merge stages every file its other parents bring, and a file whose blob and
+/// mode one of them already holds adds no line: [`diff_ranges`] credits each of its lines to that parent, so a scan of added
+/// lines reads only what differs from every parent and answers the same. Any other commit's staged changes are all its own.
+pub fn own_entries(repo: &Repo, mut entries: Vec<Entry>, parents: &[String]) -> Result<Vec<Entry>, String> {
+    for p in parents.iter().skip(1) {
+        let o = repo.git(&["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", p, "--"]);
+        if !o.ok() {
+            return Err(format!("git diff --cached {p} failed: {}", show(o.err_text().as_bytes())));
+        }
+        let differs: BTreeSet<&[u8]> = o.out.split(|b| *b == 0).collect();
+        entries.retain(|e| differs.contains(e.path.as_slice()));
+    }
+    Ok(entries)
+}
+
+fn parse_batch_blobs(out: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut found = BTreeMap::new();
+    let mut at = 0usize;
+    while at < out.len() {
+        let nl = out[at..].iter().position(|b| *b == b'\n').map(|p| at + p)
+            .ok_or_else(|| "truncated git cat-file header".to_owned())?;
+        let head: Vec<&[u8]> = out[at..nl].split(|b| *b == b' ').collect();
+        at = nl + 1;
+        if head.len() == 2 && head[1] == b"missing" {
+            continue;
+        }
+        if head.len() != 3 {
+            continue;
+        }
+        let size: usize = String::from_utf8_lossy(head[2]).parse().map_err(|_| "git cat-file named no size".to_owned())?;
+        let end = at.checked_add(size).ok_or_else(|| "git cat-file size overflow".to_owned())?;
+        if out.get(end) != Some(&b'\n') {
+            return Err("truncated git cat-file body".to_owned());
+        }
+        if head[1] == b"blob" {
+            found.insert(String::from_utf8_lossy(head[0]).into_owned(), out[at..end].to_vec());
+        }
+        at = end + 1;
+    }
+    Ok(found)
+}
+
 /// `git cat-file --batch` over `oids`: oid -> bytes, for each blob it found.
 pub fn batch_blobs(repo: &Repo, oids: &BTreeSet<String>) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let mut found = BTreeMap::new();
     if oids.is_empty() {
-        return Ok(found);
+        return Ok(BTreeMap::new());
     }
     let input: String = oids.iter().map(|o| format!("{o}\n")).collect();
     let o = repo.git_in(&["cat-file", "--batch"], Some(input.as_bytes()));
     if !o.ok() {
         return Err(format!("git cat-file failed: {}", o.err_text()));
     }
-    let (out, mut at) = (&o.out, 0usize);
-    while at < out.len() {
-        let Some(nl) = out[at..].iter().position(|b| *b == b'\n').map(|p| at + p) else { break };
-        let head: Vec<&[u8]> = out[at..nl].split(|b| *b == b' ').collect();
-        at = nl + 1;
-        if head.len() != 3 {
-            continue;
-        }
-        let size: usize = String::from_utf8_lossy(head[2]).parse().map_err(|_| "git cat-file named no size".to_owned())?;
-        if head[1] == b"blob" {
-            found.insert(String::from_utf8_lossy(head[0]).into_owned(), out[at..(at + size).min(out.len())].to_vec());
-        }
-        at += size + 1;
-    }
-    Ok(found)
+    parse_batch_blobs(&o.out)
 }
 
 /// One blob by oid (`git cat-file blob`), or None.
@@ -310,6 +362,45 @@ pub fn diff_ranges(repo: &Repo, e: &Entry, parents: &[String]) -> Result<Option<
     Ok(merged)
 }
 
+/// The `-U0` patch of the staged change to `paths` against `base` (empty: HEAD).
+pub fn staged_patch(repo: &Repo, base: &str, paths: &[&str]) -> Result<Vec<u8>, String> {
+    let mut args = vec!["--literal-pathspecs", "diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/"];
+    if !base.is_empty() {
+        args.push(base);
+    }
+    args.push("--");
+    args.extend(paths);
+    let o = repo.git(&args);
+    if o.ok() { Ok(o.out) } else { Err(format!("git diff --cached failed for {} path(s): {}", paths.len(), o.err_text())) }
+}
+
+/// Each path's patch, as [`staged_patch`] of that path alone gives it.
+pub type Patches = BTreeMap<String, Vec<u8>>;
+
+/// How many paths one git is handed: far below what an argument list holds.
+const PATHS_PER_GIT: usize = 500;
+
+/// [`staged_patch`] of many paths, taken apart by file. A line of a hunk starts with `+`, `-`, a space or `\`, so a line that
+/// starts `diff --git ` opens a file, and with no renames its two names are one. A path git writes any other way (quoted) is
+/// not in the answer: the caller reads that one alone.
+pub fn staged_patches(repo: &Repo, base: &str, paths: &[&str]) -> Result<Patches, String> {
+    let mut out = Patches::new();
+    for some in paths.chunks(PATHS_PER_GIT) {
+        let wanted: BTreeMap<Vec<u8>, &str> = some.iter().map(|p| (format!("diff --git a/{p} b/{p}\n").into_bytes(), *p)).collect();
+        let patch = staged_patch(repo, base, some)?;
+        let mut at: Option<&str> = None;
+        for line in patch.split_inclusive(|b| *b == b'\n') {
+            if line.starts_with(b"diff --git ") {
+                at = wanted.get(line).copied();
+            }
+            if let Some(p) = at {
+                out.entry(p.to_owned()).or_default().extend_from_slice(line);
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn parse_added(out: &[u8]) -> Option<Vec<u8>> {
     let (mut added, mut in_hunk): (Vec<&[u8]>, bool) = (Vec::new(), false);
     for line in out.split(|b| *b == b'\n') {
@@ -364,4 +455,156 @@ pub fn rel(p: &[u8]) -> String {
 
 pub fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new repository, whose git calls are counted in `trace`; `f` names what it is for.
+    fn repo(f: &str) -> (Repo, PathBuf) {
+        let root = std::env::temp_dir().join(format!("commit-git-{f}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        std::fs::write(root.join("needles"), "madeup-needle\n").unwrap();
+        let mut repo = Repo { root: root.join("work"), env: vec![("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()), ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("FAB_PRIVATE_NEEDLES".into(), root.join("needles").to_string_lossy().into_owned())] };
+        assert!(repo.git(&["init", "-q"]).ok());
+        let trace = root.join("trace");
+        repo.env.push(("GIT_TRACE2_EVENT".into(), trace.to_string_lossy().into_owned()));
+        (repo, trace)
+    }
+
+    fn commit(repo: &Repo) {
+        assert!(repo.git(&["-c", "user.name=Ann", "-c", "user.email=ann@example.com", "commit", "-q", "-m", "c"]).ok());
+    }
+
+    /// The staged scans ask git by the commit, not by the file.
+    #[test]
+    fn the_staged_scans_start_as_many_gits_for_sixty_files_as_for_two() {
+        let (repo, trace) = repo("count");
+        let starts = |files: usize| {
+            for n in 0..files {
+                std::fs::write(repo.root.join(format!("f{n}.rs")), format!("// file {n} of {files}\n")).unwrap();
+            }
+            assert!(repo.git(&["add", "-A"]).ok());
+            let _ = std::fs::remove_file(&trace);
+            assert!(super::super::conflict::scan_staged(&repo).unwrap().0.is_empty());
+            assert!(super::super::secret::staged_hits(&repo, &fleetd_infra::regex::secret_patterns_default()).unwrap().is_empty());
+            assert!(super::super::nevertrack::scan(&repo).unwrap().violations.is_empty());
+            let n = std::fs::read_to_string(&trace).unwrap().matches("\"event\":\"version\"").count();
+            assert!(n > 5, "the trace counted {n}");
+            commit(&repo);
+            n
+        };
+        starts(1);
+        assert_eq!(starts(2), starts(60));
+        let _ = std::fs::remove_dir_all(repo.root.parent().unwrap());
+    }
+
+    /// The never-track scan does not read what main holds at the same path; a byte more, a lane's own file in the
+    /// merge, or no main to compare with, and it does. The secret scan takes no word from the local copy of main: it
+    /// leaves out only what a merged parent holds.
+    // danger: secret: a token or private word that rides in beside main's files must still be refused.
+    #[test]
+    fn never_track_leaves_out_what_the_trunk_holds_and_the_secret_scan_does_not() {
+        let (repo, _) = repo("trunk");
+        let git = |args: &[&str]| assert!(repo.git(&[&["-c", "user.name=Ann", "-c", "user.email=ann@example.com"], args].concat()).ok(), "{args:?}");
+        let planted = |of: &str| format!("madeup-needle\n{}\n", fleetd_infra::crypto::sha256_hex(of.as_bytes()));
+        let put = |name: &str, text: &str| {
+            std::fs::write(repo.root.join(name), text).unwrap();
+            git(&["add", name]);
+        };
+        let refused = || -> (Vec<String>, Vec<String>) {
+            let secret = super::super::secret::staged_hits(&repo, &fleetd_infra::regex::secret_patterns_default()).unwrap();
+            let secret: BTreeSet<String> = secret.into_iter().map(|(path, ..)| path).collect();
+            let never: BTreeSet<String> = super::super::nevertrack::scan(&repo).unwrap().violations.iter().map(|v| v.split(':').next().unwrap().to_owned()).collect();
+            (secret.into_iter().collect(), never.into_iter().collect())
+        };
+        let both = |names: &[&str]| -> (Vec<String>, Vec<String>) { let n: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect(); (n.clone(), n) };
+        put("base", "base\n");
+        commit(&repo);
+        git(&["branch", "lane"]);
+        put("held", &planted("held"));
+        commit(&repo);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["checkout", "-q", "-B", "trunk"]);
+        git(&["checkout", "-q", "lane"]);
+        git(&["checkout", "trunk", "--", "held"]);
+        assert_eq!(refused(), (vec!["held".to_owned()], vec![]), "main's file as main holds it, outside a merge");
+        put("held", &format!("{}\n", planted("held")));
+        put("elsewhere", &planted("held"));
+        assert_eq!(refused(), both(&["elsewhere", "held"]), "a byte more, and the same text at another path");
+        git(&["reset", "-q", "--hard"]);
+        git(&["checkout", "trunk", "--", "held"]);
+        git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+        assert_eq!(refused(), both(&["held"]), "no main to compare with");
+        git(&["update-ref", "refs/remotes/origin/main", "trunk"]);
+        git(&["reset", "-q", "--hard"]);
+        put("lane", "lane\n");
+        commit(&repo);
+        git(&["merge", "-q", "--no-commit", "--no-ff", "trunk"]);
+        put("own", &planted("own"));
+        assert_eq!(refused(), both(&["own"]), "a lane file inside the merge of main");
+        let _ = std::fs::remove_dir_all(repo.root.parent().unwrap());
+    }
+
+    /// One patch taken apart is the patch of each path alone; a name git quotes is left for the caller to read alone.
+    #[test]
+    fn many_paths_patches_are_each_paths_own() {
+        let (repo, _) = repo("patches");
+        let put = |name: &str, text: &[u8]| std::fs::write(repo.root.join(name), text).unwrap();
+        let names = ["plain.rs", "with space.rs", "sp b/plain", "bin", "gone-lines", "kind", "new", "tab\there", "caf\u{e9}"];
+        std::fs::create_dir(repo.root.join("sp b")).unwrap();
+        for n in names.iter().filter(|n| **n != "new") {
+            put(n, b"one\ntwo\n");
+        }
+        assert!(repo.git(&["add", "-A"]).ok());
+        commit(&repo);
+        for n in names {
+            put(n, b"one\ndiff --git a/plain.rs b/plain.rs\nthree");
+        }
+        put("bin", b"\0\x01");
+        put("gone-lines", b"one\n");
+        std::fs::remove_file(repo.root.join("kind")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", repo.root.join("kind")).unwrap();
+        assert!(repo.git(&["add", "-A"]).ok());
+        let got = staged_patches(&repo, "", &names).unwrap();
+        for n in names {
+            let alone = staged_patch(&repo, "", &[n]).unwrap();
+            assert!(!alone.is_empty(), "{n}");
+            match got.get(n) {
+                Some(p) => assert_eq!(String::from_utf8_lossy(p), String::from_utf8_lossy(&alone), "{n}"),
+                None => assert!(["tab\there", "caf\u{e9}"].contains(&n), "{n} is missing"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(repo.root.parent().unwrap());
+    }
+
+    #[test]
+    fn batch_blobs_framing_handles_empty_binary_missing_and_rejects_truncation() {
+        let oid_empty = "1".repeat(40);
+        let oid_bin = "2".repeat(40);
+        let oid_miss = "3".repeat(40);
+        let oid_tree = "4".repeat(40);
+        let bin: &[u8] = b"\x00\xff\xfe\r\nline2\n";
+        let mut raw = Vec::new();
+        raw.extend_from_slice(format!("{oid_empty} blob 0\n\n").as_bytes());
+        raw.extend_from_slice(format!("{oid_miss} missing\n").as_bytes());
+        raw.extend_from_slice(format!("{oid_tree} tree 3\nabc\n").as_bytes());
+        raw.extend_from_slice(format!("{oid_bin} blob {}\n", bin.len()).as_bytes());
+        raw.extend_from_slice(bin);
+        raw.push(b'\n');
+
+        let parsed = parse_batch_blobs(&raw).expect("valid batch stream");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.get(&oid_empty).map(Vec::as_slice), Some(&b""[..]));
+        assert_eq!(parsed.get(&oid_bin).map(Vec::as_slice), Some(bin));
+        assert!(!parsed.contains_key(&oid_miss));
+        assert!(!parsed.contains_key(&oid_tree));
+
+        assert!(parse_batch_blobs(format!("{oid_bin} blob 5").as_bytes()).is_err(), "truncated header");
+        assert!(parse_batch_blobs(format!("{oid_bin} blob 5\nabc").as_bytes()).is_err(), "short body");
+        assert!(parse_batch_blobs(format!("{oid_bin} blob 3\nabcX").as_bytes()).is_err(), "missing trailing LF");
+    }
 }

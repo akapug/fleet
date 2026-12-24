@@ -4,10 +4,11 @@
 //! whose words start with TEXT, the screen read after each arrow key, and Enter pressed only on a screen that shows
 //! the cursor there; a bare Enter takes whatever a release draws first (Claude Code 2.1.347 draws "No, exit" first
 //! on its folder-trust page). The question matches a line of the pane's bottom screen window (wrapped over up to
-//! [`WRAPS`] rows) that STARTS with it, so a seat quoting the question mid-sentence is not read blocked. An empty
-//! list turns both off (the rollback). Claude Code's folder-trust dialog keeps its own guard (crate::trustdialog: a
-//! start refuses at it, and the line reads refusing), because its answer is a person's trust decision, never a
-//! typed default.
+//! [`WRAPS`] rows, a word broken at a narrow pane's edge too: [`wrapped`]) that STARTS with it, so a seat quoting
+//! the question mid-sentence is not read blocked. An empty list turns both off (the rollback). A start whose new
+//! pane asks a question no row answers says which one and what ends it ([`waits`]), and a seat at a trust page
+//! reads Cut off ([`trust_page`]): its answer is a person's, never a typed default.
+
 
 use crate::host::Settings;
 use std::thread::{self, JoinHandle};
@@ -17,10 +18,11 @@ use std::time::{Duration, Instant};
 pub const KEY: &str = "seats.blocking_prompts";
 /// How long a start watches its new pane for a question it answers.
 pub const WATCH_KEY: &str = "seats.blocking_prompt_watch_s";
-/// The bottom screen window a question is looked for in (non-blank lines), as crate::trustdialog reads its dialog.
+/// The bottom screen window a question is looked for in (non-blank lines).
 const WINDOW: usize = 30;
-/// The most rows one question is read across: a narrow pane wraps it.
-const WRAPS: usize = 4;
+/// The most non-blank rows one question or option is read across: a narrow pane wraps it (Claude Code 2.1.355's exit
+/// dialog at 13 columns draws "Move to background and exit" over six rows).
+const WRAPS: usize = 12;
 /// The refusal code of a send that met a question ([`asking`]): nothing was typed, so what it carried is still owed.
 pub const ASKING: &str = "cli_prompt";
 /// The head of an answer that names its option.
@@ -29,6 +31,14 @@ const OPTION: &str = "option:";
 pub(crate) const DOWN: &str = "\x1b[B";
 pub(crate) const UP: &str = "\x1b[A";
 pub(crate) const ENTER: &str = "\r";
+
+/// The last lines Devin draws under a helper's page: one that has finished, one still running, and the list of helpers. Each is
+/// the whole last line. They ship in the code, as a hub that wrote its own table would not get a new row.
+pub const HELPER_PAGES: [&str; 3] = ["esc back", "f foreground \u{b7} x cancel \u{b7} esc back", HELPER_LIST];
+/// The list of helpers, where Esc on a finished helper's page lands (on a running one's it lands in the chat).
+pub const HELPER_LIST: &str = "\u{2191}\u{2193} select \u{b7} \u{21b5} view \u{b7} esc close \u{b7} \u{2190}\u{2192} switch tab";
+/// The most pages one walk back leaves, one Esc each: a helper's, then the list.
+const PAGES_BACK: usize = 2;
 
 /// How a row's question is answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +77,21 @@ impl Prompt {
         };
         Some(Prompt { text: text.to_owned(), answer, spelled })
     }
+
+    /// Whether this row is one of [`HELPER_PAGES`], no question: only Esc belongs there.
+    pub fn helper_page(&self) -> bool {
+        HELPER_PAGES.contains(&self.text.as_str())
+    }
+}
+
+/// `rows` with [`HELPER_PAGES`] ahead of them: a page is the pane's last line, truer than a question higher up in the chat
+/// it covers. An empty table stays empty (the rollback).
+fn with_pages(rows: Vec<Prompt>) -> Vec<Prompt> {
+    if rows.is_empty() {
+        return rows;
+    }
+    let page = |text: &&str| Prompt { text: (*text).to_owned(), answer: Some(Answer::Keys(crate::relaunchstop::ESCAPE.to_owned())), spelled: "esc".to_owned() };
+    HELPER_PAGES.iter().map(page).chain(rows).collect()
 }
 
 /// KEYS' bytes: a `fleet seat key` name's bytes, else the word as typed; None when empty or a word holds a control byte.
@@ -84,7 +109,7 @@ fn keys(spelled: &str) -> Option<String> {
 
 /// The table `settings` names. Unset, unreadable or empty: no rows (nothing is read blocked, nothing answered).
 pub fn table(settings: &dyn Settings) -> Vec<Prompt> {
-    settings.words(KEY).unwrap_or_default().iter().filter_map(|row| Prompt::parse(row)).collect()
+    with_pages(settings.words(KEY).unwrap_or_default().iter().filter_map(|row| Prompt::parse(row)).collect())
 }
 
 /// The table a typed send is guarded by: [`table`], and the shipped rows when the setting does not read, since a settings
@@ -94,7 +119,7 @@ pub fn guarding(settings: &dyn Settings) -> Vec<Prompt> {
         return table(settings);
     }
     let shipped = crate::duty::shipped_defaults().get(KEY).and_then(serde_json::Value::as_array);
-    shipped.into_iter().flatten().filter_map(serde_json::Value::as_str).filter_map(Prompt::parse).collect()
+    with_pages(shipped.into_iter().flatten().filter_map(serde_json::Value::as_str).filter_map(Prompt::parse).collect())
 }
 
 /// `line` without what a CLI draws before its words: padding, box-drawing strokes and block elements
@@ -175,22 +200,33 @@ fn words(row: &str) -> String {
 /// longer vendor line therefore never matches: name the line's words whole. A row that ends in "?" is a whole sentence, and
 /// another may follow it (2.1.347's trust page: "... or one you trust? (Like your own code, ...").
 fn question_at(rows: &[String], at: usize, q: &str) -> Option<usize> {
-    let (mut said, mut end) = (words(&rows[at]), at);
-    while !said.starts_with(q) {
-        let wrapped = !said.is_empty() && q.strip_prefix(said.as_str()).is_some_and(|rest| rest.starts_with(' '));
-        if !wrapped || end + 1 - at >= WRAPS {
-            return None;
-        }
-        end += 1;
-        said = format!("{said} {}", words(rows.get(end)?));
-    }
+    let (end, said) = wrapped(rows, at, q, words(&rows[at]))?;
     let rest = &said[q.len()..];
     let sentence = q.ends_with('?') && !rest.starts_with(char::is_alphanumeric);
     (sentence || rest.chars().all(|c| !c.is_alphanumeric())).then_some(end)
 }
 
+/// WORDS A PANE WRAPPED: `want` (lower case) read from `first`, row `at`'s words, on through the next non-blank rows of `rows` while they go on saying it, at most [`WRAPS`] of them.
+fn wrapped(rows: &[String], at: usize, want: &str, first: String) -> Option<(usize, String)> {
+    let (mut said, mut end) = (first, at);
+    for _ in 1..WRAPS {
+        if said.starts_with(want) {
+            return Some((end, said));
+        }
+        let rest = want.strip_prefix(said.as_str()).filter(|_| !said.is_empty())?;
+        let gap = &rest[..rest.len() - rest.trim_start_matches(' ').len()];
+        end += 1 + rows.get(end + 1..)?.iter().position(|row| !words(row).is_empty())?;
+        said = format!("{said}{gap}{}", words(&rows[end]));
+    }
+    said.starts_with(want).then_some((end, said))
+}
+
 /// The last row of `prompt`'s question where `rows` show it lowest, else None.
+/// A helper's page is its last line whole, nothing else on it and nothing under it.
 fn asked_at(rows: &[String], prompt: &Prompt) -> Option<usize> {
+    if prompt.helper_page() {
+        return rows.iter().rposition(|row| !row.trim().is_empty()).filter(|&at| rows[at].trim() == prompt.text);
+    }
     let q = prompt.text.to_lowercase();
     (0..rows.len()).rev().find_map(|at| question_at(rows, at, &q))
 }
@@ -206,8 +242,24 @@ pub fn asking<'a>(screen: &str, rows: &'a [Prompt]) -> Option<&'a Prompt> {
     rows.iter().find(|row| asked_at(&seen, row).is_some_and(|end| !crate::host::shows_input_box(&seen[end + 1..].join("\n"))))
 }
 
+/// What a start says when the pane it made asks a question no row answers, in place of "started". Nothing is
+/// pressed.
+pub fn waits(screen: &str, rows: &[Prompt], seat: &str, handle: &str) -> Option<String> {
+    let page = asking(screen, rows).filter(|p| p.answer.is_none() && !p.helper_page())?;
+    Some(format!("WAITS at its CLI's page {:?} in pane {handle} and takes no turn until a person answers it there. Its process is left running and nothing was pressed; \
+`fleet seat close {seat} --force --because TEXT` ends it instead", page.text))
+}
+
+/// Whether `screen` waits at a CLI's trust page: a row of the table that asks for trust.
+pub fn trust_page(screen: &str, rows: &[Prompt]) -> bool {
+    asking(screen, rows).is_some_and(|p| p.text.to_lowercase().contains("trust"))
+}
+
 /// Why a send that met `prompt` typed nothing.
 pub fn unsent(prompt: &Prompt) -> String {
+    if prompt.helper_page() {
+        return format!("its pane stands in a helper's page (its last line is {:?}), where a typed letter is a key of the page and `x` cancels the helper, so nothing was typed; `fleet seat key <seat> esc` goes back one page and the line can go in at the input box", prompt.text);
+    }
     format!("its pane is at its CLI's own question {:?} (seats.blocking_prompts), where a typed Enter picks an option, so nothing was typed; answer it in the pane and the line can go in", prompt.text)
 }
 
@@ -246,6 +298,9 @@ pub type Asked = (String, Result<String, String>);
 /// looked for in the unbroken run of rows it stands in, among radio rows alone when it is one.
 pub fn cursor(screen: &str, rows: &[Prompt]) -> Option<Asked> {
     let prompt = asking(screen, rows)?;
+    if prompt.helper_page() {
+        return Some((prompt.text.clone(), Err("a helper's page asks nothing; `esc` goes back one page".to_owned())));
+    }
     let seen = window(screen);
     let end = asked_at(&seen, prompt)?;
     let mut cursors: Vec<usize> = (end + 1..seen.len()).filter(|&at| selected(&seen[at])).collect();
@@ -284,6 +339,107 @@ fn option_words(row: &str) -> String {
     if rest.len() < words.len() && numbered.starts_with(' ') { numbered.trim_start().to_owned() } else { words }
 }
 
+/// A numbered option row's leading 1-based number and separator (`.`, `)` or `None` for space-only like Devin's `1 ...`),
+/// after stripping leading padding, box strokes and one selector glyph (`❯`, `❭`, `›`, `>`). Bullet items (`· 1 shell:`)
+/// and Grok radio rows (`2 (●) `) return `None`.
+fn option_number(row: &str) -> Option<(usize, Option<char>)> {
+    let raw = unboxed(row);
+    if radio_row(raw).is_some() {
+        return None;
+    }
+    let trimmed = raw
+        .strip_prefix(['\u{276f}', '\u{276d}', '\u{203a}', '>'])
+        .map_or(raw, str::trim_start);
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    let num: usize = trimmed.get(..digits)?.parse().ok()?;
+    let after = &trimmed[digits..];
+    let (delim, rest) = match after.as_bytes().first() {
+        Some(b'.') => (Some('.'), &after[1..]),
+        Some(b')') => (Some(')'), &after[1..]),
+        _ => (None, after),
+    };
+    (num >= 1 && rest.starts_with(' ') && !shown(rest).is_empty()).then_some((num, delim))
+}
+
+/// The rows of `seen` in `under` an option starts on, each with the end of the rows its words may wrap over: when the menu
+/// numbers its options (2.1.355's exit dialog: "❯ 1. Exit and stop tasks"), only the sequential numbered option starts
+/// matching the menu's separator, so a wrapped option's later rows ("and exit" at 30 columns, or a continuation starting
+/// with a count like "2 tasks") are never an option of their own, and a digit-led body line ("· 1 shell:") never drops an
+/// unnumbered or radio menu's options; else every row, each wrapping to the window's end.
+fn option_rows(seen: &[String], under: std::ops::Range<usize>) -> Vec<(usize, usize)> {
+    let cursors: Vec<usize> = under.clone().filter(|&at| selected(&seen[at])).collect();
+    let starts: Vec<usize> = match cursors.as_slice() {
+        [cursor] => {
+            let Some((cursor_num, delim)) = option_number(&seen[*cursor]) else {
+                return under.map(|at| (at, seen.len())).collect();
+            };
+            let mut before = Vec::new();
+            let mut want = cursor_num.saturating_sub(1);
+            for (offset, row) in seen[under.start..*cursor].iter().enumerate().rev() {
+                if want == 0 {
+                    break;
+                }
+                if option_number(row) == Some((want, delim)) {
+                    before.push(under.start + offset);
+                    want -= 1;
+                }
+            }
+            before.reverse();
+            let mut starts = before;
+            starts.push(*cursor);
+            let mut want = cursor_num.checked_add(1);
+            for (offset, row) in seen[*cursor + 1..under.end].iter().enumerate() {
+                let Some(next) = want else { break };
+                if option_number(row) == Some((next, delim)) {
+                    starts.push(*cursor + 1 + offset);
+                    want = next.checked_add(1);
+                }
+            }
+            starts
+        }
+        _ => {
+            let numbered: Vec<(usize, usize, Option<char>)> = under
+                .clone()
+                .filter_map(|at| option_number(&seen[at]).map(|(n, d)| (at, n, d)))
+                .collect();
+            let best = [Some('.'), Some(')'), None].into_iter().find_map(|delim| {
+                let mut run = Vec::new();
+                let mut want = Some(1usize);
+                for &(at, n, d) in &numbered {
+                    if d != delim {
+                        continue;
+                    }
+                    if Some(n) == want {
+                        run.push(at);
+                        want = n.checked_add(1);
+                    } else if n == 1 && run.len() == 1 {
+                        run[0] = at;
+                    }
+                }
+                (run.len() >= 2).then_some(run)
+            });
+            match best {
+                Some(run) => run,
+                None => return under.map(|at| (at, seen.len())).collect(),
+            }
+        }
+    };
+    starts.iter().enumerate().map(|(i, &at)| (at, starts.get(i + 1).copied().unwrap_or(seen.len()))).collect()
+}
+
+/// The options in `under` whose words, read across the rows they wrap over ([`wrapped`]), are `want` (lower case) or start
+/// with it as whole words: each one's first row, the one its cursor is drawn on, and whether its words are `want` whole.
+fn options_named(seen: &[String], under: std::ops::Range<usize>, want: &str) -> Vec<(usize, bool)> {
+    if want.is_empty() {
+        return Vec::new();
+    }
+    option_rows(seen, under).into_iter().filter_map(|(at, to)| {
+        let (_, said) = wrapped(&seen[..to], at, want, option_words(&seen[at]))?;
+        let rest = &said[want.len()..];
+        (!rest.starts_with(char::is_alphanumeric)).then_some((at, rest.is_empty()))
+    }).collect()
+}
+
 /// Read the menu under `prompt`'s question on `screen`: the one row the cursor is on, and the one option whose words are
 /// `option`, else the one whose words start with it. Anything else is an Err that says what the screen shows.
 fn menu(screen: &str, prompt: &Prompt, option: &str) -> Result<Menu, String> {
@@ -293,11 +449,7 @@ fn menu(screen: &str, prompt: &Prompt, option: &str) -> Result<Menu, String> {
     let seen = window(screen);
     let under = asked_at(&seen, prompt).map_or(seen.len(), |end| end + 1)..seen.len();
     let cursors: Vec<usize> = under.clone().filter(|&at| selected(&seen[at])).collect();
-    let want = option.to_lowercase();
-    let named: Vec<(usize, bool)> = under.filter_map(|at| {
-        let words = option_words(&seen[at]);
-        words.strip_prefix(&want).filter(|rest| !rest.starts_with(char::is_alphanumeric)).map(|rest| (at, rest.is_empty()))
-    }).collect();
+    let named = options_named(&seen, under, &option.to_lowercase());
     let whole: Vec<usize> = named.iter().filter(|(_, whole)| *whole).map(|(at, _)| *at).collect();
     let option = match (whole.as_slice(), named.as_slice()) {
         ([at], _) | ([], [(at, _)]) => *at,
@@ -313,8 +465,7 @@ fn menu(screen: &str, prompt: &Prompt, option: &str) -> Result<Menu, String> {
 pub fn draws_option(screen: &str, prompt: &Prompt, option: &str) -> bool {
     let seen = window(screen);
     let Some(end) = asked_at(&seen, prompt) else { return false };
-    let want = option.to_lowercase();
-    !want.is_empty() && seen[end + 1..].iter().any(|row| option_words(row).strip_prefix(&want).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric)))
+    !options_named(&seen, end + 1..seen.len(), &option.to_lowercase()).is_empty()
 }
 
 /// Type `prompt`'s answer: an option by its name ([`choose`]), or its keys as written. Keys that are Enter alone are not pressed
@@ -324,6 +475,7 @@ pub fn draws_option(screen: &str, prompt: &Prompt, option: &str) -> bool {
 pub fn answer(prompt: &Prompt, step_s: f64, read: &dyn Fn() -> Result<String, String>, send: &dyn Fn(&str) -> Result<(), String>, sleep: &mut dyn FnMut(f64)) -> Result<(), String> {
     match &prompt.answer {
         None => Err("the row carries no answer".to_owned()),
+        Some(_) if prompt.helper_page() => leave_pages(&prompt.text, step_s, read, send, sleep),
         Some(Answer::Option(option)) => choose(prompt, option, step_s, read, send, sleep),
         Some(Answer::Keys(keys)) => {
             if keys.contains('\u{1b}') {
@@ -395,13 +547,66 @@ pub fn markers_for(words: &[String], cli: Option<&str>) -> Vec<String> {
 /// The one empty-prompt reader, fleetd_bones' (the turn reader here and both seat-health pane readers ask it).
 pub use fleetd_bones::seat_passes::at_idle_prompt;
 
+/// The status bars a CLI draws under its input box (`seats.pane_chrome_patterns`, fleetd_bones [`PaneChrome`]): the file,
+/// else the shipped default; a table that does not read keeps the shipped bars. The empty-prompt reader and the pane sensor
+/// read the same table.
+pub fn chrome(settings: &dyn Settings) -> fleetd_bones::seat_passes::PaneChrome {
+    match settings.words(fleetd_bones::seat_passes::PANE_CHROME_KEY) {
+        Ok(patterns) => fleetd_bones::seat_passes::PaneChrome::new(&patterns),
+        Err(_) => fleetd_bones::seat_passes::PaneChrome::default(),
+    }
+}
+
 /// The turn reader's words for a pane at its CLI's empty prompt (`hit`, the marker's match).
 pub fn idle(hit: &str) -> String {
     format!("between turns: its screen shows its CLI's empty prompt {hit:?} (seats.vendor_cli_idle_marker)")
 }
 
+/// Which of [`HELPER_PAGES`] `screen` ends with.
+fn page_on(screen: &str) -> Option<&'static str> {
+    let last = screen.lines().rev().map(crate::health::strip_ansi).find(|row| !row.trim().is_empty())?;
+    HELPER_PAGES.into_iter().find(|page| *page == last.trim())
+}
+
+/// BACK TO THE CHAT FROM A HELPER'S PAGE, ONE ESC A PAGE, AT MOST [`PAGES_BACK`]. The screen is read right before each Esc, and
+/// the second goes in only while it ends with the list's line, never into the chat, where Esc ends a turn. No other key is
+/// ever sent. Ok once the input box is drawn; Err says how many went in and what the screen shows.
+fn leave_pages(first: &str, step_s: f64, read: &dyn Fn() -> Result<String, String>, send: &dyn Fn(&str) -> Result<(), String>, sleep: &mut dyn FnMut(f64)) -> Result<(), String> {
+    let look_s = crate::host::KEY_SETTLE_S.min(step_s).max(0.001);
+    let mut at = first;
+    for pressed in 0..PAGES_BACK {
+        let said = |why: &str| format!("{why}; esc was pressed {pressed} time(s)");
+        if page_on(&read().map_err(|why| said(&why))?) != Some(at) {
+            return Err(said("the helper's page left the screen"));
+        }
+        send(crate::relaunchstop::ESCAPE).map_err(|why| said(&why))?;
+        let said = |why: &str| format!("{why}; esc was pressed {} time(s) and no more", pressed + 1);
+        let mut waited = 0.0;
+        loop {
+            sleep(look_s);
+            waited += look_s;
+            let screen = read().map_err(|why| said(&why))?;
+            let page = page_on(&screen);
+            if page.is_none() && crate::host::shows_input_box(&window(&screen).join("\n")) {
+                return Ok(());
+            }
+            if page == Some(HELPER_LIST) && at != HELPER_LIST && pressed + 1 < PAGES_BACK {
+                at = HELPER_LIST;
+                break;
+            }
+            if waited >= step_s {
+                return Err(said(&format!("its input box is not back ({})", page.map_or_else(|| "no page fleet knows is on the screen".to_owned(), |page| format!("the screen ends {page:?}")))));
+            }
+        }
+    }
+    Err(format!("its input box is not back; esc was pressed {PAGES_BACK} time(s) and no more"))
+}
+
 /// The turn reader's words for a pane at `prompt`.
 pub fn blocked(prompt: &Prompt) -> String {
+    if prompt.helper_page() {
+        return format!("stands in a helper's page: its last line is {:?} and no input box shows, so no line reaches it. The seat-health sensor presses esc once the same screen has stood seats.frame_stale_s, for a seat with rows owed and no turn running; `fleet seat key <seat> esc` goes back one page now", prompt.text);
+    }
     let next = match &prompt.answer {
         Some(_) => format!("a start's watch or the seat-health sensor answers it `{}` once per dialog appearance (seats.blocking_prompts, seats.blocking_prompt_repeat_s)", prompt.spelled),
         None => "no row answers it (seats.blocking_prompts): a person answers it in its pane".to_owned(),
@@ -431,11 +636,15 @@ where
     B: Fn() -> bool + Send + 'static,
     D: FnOnce(String) + Send + 'static,
 {
+    // A page of helpers is no question of a start: nothing is pressed on it here.
+    let rows: Vec<Prompt> = rows.into_iter().filter(|row| !row.helper_page()).collect();
     if deadline.is_zero() || (account.is_none() && !rows.iter().any(|r| r.answer.is_some())) {
         return None;
     }
     let step = poll.max(Duration::from_millis(5));
-    thread::Builder::new().name(format!("cli-prompt-{seat}")).spawn(move || {
+    let duty = format!("cli-prompt-{seat}");
+    thread::Builder::new().name(duty.clone()).spawn(move || {
+        fleetd_infra::dutyio::fold(&duty, || {
         let until = Instant::now() + deadline;
         let said = loop {
             if !bound() {
@@ -454,7 +663,9 @@ where
                 };
             }
             if let Some(prompt) = screen.as_deref().and_then(|t| asking(t, &rows)) {
-                let sent = prompt.answer.as_ref().map(|_| answer(prompt, step.as_secs_f64(), &tail, &send, &mut |s| thread::sleep(fleetd_infra::time::safe_duration_secs(s))));
+                // A row's own answer never goes into an account page this start could not read or may not answer.
+                let its_row = screen.as_deref().is_none_or(|t| !account.as_ref().is_some_and(|a| a.pages.shows(t)));
+                let sent = prompt.answer.as_ref().filter(|_| its_row).map(|_| answer(prompt, step.as_secs_f64(), &tail, &send, &mut |s| thread::sleep(fleetd_infra::time::safe_duration_secs(s))));
                 break match sent {
                     Some(sent) => match sent {
                         Ok(()) => format!("its pane asked {:?}; answered `{}`", prompt.text, prompt.spelled),
@@ -470,6 +681,7 @@ where
             thread::sleep(step.min(until - now));
         };
         done(said);
+        })
     }).ok()
 }
 
@@ -547,11 +759,11 @@ pub(crate) mod tests {
         assert_eq!(idle_markers(&Keys, None).len(), 2, "an unknown CLI tries every word");
         let devin = idle_markers(&Keys, Some("devin"));
         let screen = "\u{276d} Ask Devin to build features\n\u{2500}\u{2500}\u{2500}\nSWE-2.1 Medium\n";
-        assert_eq!(at_idle_prompt(screen, &devin).as_deref(), Some("\u{276d} Ask Devin"));
+        assert_eq!(at_idle_prompt(screen, &devin, fleetd_bones::seat_passes::PaneChrome::shipped()).as_deref(), Some("\u{276d} Ask Devin"));
         let quoted = format!("{screen}{}", "work line\n".repeat(4));
-        assert!(at_idle_prompt(&quoted, &devin).is_none(), "a prompt above the bottom rows is not the CLI's own");
-        assert!(at_idle_prompt("\u{276d} Guide Devin while it works\n", &devin).is_none(), "a running turn's composer");
-        assert!(at_idle_prompt(screen, &["(".to_owned()]).is_none(), "a marker that does not compile matches nothing");
+        assert!(at_idle_prompt(&quoted, &devin, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "a prompt above the bottom rows is not the CLI's own");
+        assert!(at_idle_prompt("\u{276d} Guide Devin while it works\n", &devin, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "a running turn's composer");
+        assert!(at_idle_prompt(screen, &["(".to_owned()], fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "a marker that does not compile matches nothing");
     }
 
     /// A real OpenCode pane's bottom rows, read from the pane: at its empty prompt and mid-turn, at 89 and 148 columns,
@@ -590,16 +802,16 @@ pub(crate) mod tests {
         }
         let words = idle_markers(&Shipped, Some("opencode"));
         assert!(!words.is_empty(), "opencode ships no seats.vendor_cli_idle_marker word: its idle pane is never read between turns");
-        assert!(at_idle_prompt(OPENCODE_IDLE, &words).is_some(), "its empty prompt, 89 columns");
-        assert!(at_idle_prompt(OPENCODE_IDLE_WIDE, &words).is_some(), "its empty prompt, 148 columns");
-        assert!(at_idle_prompt(OPENCODE_TURN, &words).is_none(), "a turn in flight is not between turns");
-        assert!(at_idle_prompt(OPENCODE_TURN_WIDE, &words).is_none(), "a turn in flight is not between turns");
-        assert!(at_idle_prompt(OPENCODE_TURN_SEAT, &words).is_none(), "a seat pane's turn in flight is not between turns");
-        assert!(at_idle_prompt(OPENCODE_PLACEHOLDER, &words).is_some(), "a fresh pane's placeholder is its empty prompt");
-        assert!(at_idle_prompt(OPENCODE_TYPED, &words).is_none(), "a half-typed word is not an idle prompt, 89 columns");
-        assert!(at_idle_prompt(OPENCODE_TYPED_WIDE, &words).is_none(), "a half-typed word is not an idle prompt, 148 columns");
-        assert!(at_idle_prompt(OPENCODE_TYPED_TWO_ROWS, &words).is_none(), "a two-row typed line is not an idle prompt");
-        assert!(at_idle_prompt(OPENCODE_FRESH_SEAT_48, &words).is_none(), "at 48 columns with no hint on the last row the word stays conservative");
+        assert!(at_idle_prompt(OPENCODE_IDLE, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_some(), "its empty prompt, 89 columns");
+        assert!(at_idle_prompt(OPENCODE_IDLE_WIDE, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_some(), "its empty prompt, 148 columns");
+        assert!(at_idle_prompt(OPENCODE_TURN, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "a turn in flight is not between turns");
+        assert!(at_idle_prompt(OPENCODE_TURN_WIDE, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "a turn in flight is not between turns");
+        assert!(at_idle_prompt(OPENCODE_TURN_SEAT, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "a seat pane's turn in flight is not between turns");
+        assert!(at_idle_prompt(OPENCODE_PLACEHOLDER, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_some(), "a fresh pane's placeholder is its empty prompt");
+        assert!(at_idle_prompt(OPENCODE_TYPED, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "a half-typed word is not an idle prompt, 89 columns");
+        assert!(at_idle_prompt(OPENCODE_TYPED_WIDE, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "a half-typed word is not an idle prompt, 148 columns");
+        assert!(at_idle_prompt(OPENCODE_TYPED_TWO_ROWS, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "a two-row typed line is not an idle prompt");
+        assert!(at_idle_prompt(OPENCODE_FRESH_SEAT_48, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "at 48 columns with no hint on the last row the word stays conservative");
     }
 
     /// Real Apple Silicon Mac capture of OpenCode 2.5.1 in tmux 3.8a: empty composer box (` ┃` x3 + ` ┃ Build auto ·
@@ -653,21 +865,21 @@ pub(crate) mod tests {
             }
         }
         let words = idle_markers(&Shipped, Some("opencode"));
-        assert!(at_idle_prompt(OPENCODE_251_IDLE, &words).is_some(), "OpenCode 2.5.1 local-provider idle prompt must be recognized");
-        assert!(at_idle_prompt(OPENCODE_251_IDLE_ANSI, &words).is_some(), "OpenCode 2.5.1 ANSI-escaped idle prompt must be recognized");
+        assert!(at_idle_prompt(OPENCODE_251_IDLE, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_some(), "OpenCode 2.5.1 local-provider idle prompt must be recognized");
+        assert!(at_idle_prompt(OPENCODE_251_IDLE_ANSI, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_some(), "OpenCode 2.5.1 ANSI-escaped idle prompt must be recognized");
         // Short turn: previous user prompt box (`  ┃  hi`) is within the bottom 12 non-blank rows.
         let short_turn = format!("  \u{2503}\n  \u{2503}  hi\n  \u{2503}\n     Hello!\n     Build \u{b7} Qwen4 local \u{b7} 1.2s\n{}", &OPENCODE_251_IDLE[OPENCODE_251_IDLE.rfind("\n\n  \u{2503}\n").unwrap()..]);
-        assert!(at_idle_prompt(&short_turn, &words).is_some(), "short turn with prior prompt box inside 12 rows is still idle");
+        assert!(at_idle_prompt(&short_turn, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_some(), "short turn with prior prompt box inside 12 rows is still idle");
         // Negative teeth: typed draft inside the composer box must NOT read as idle.
         let typed = OPENCODE_251_IDLE.replacen("  \u{2503}\n  \u{2503}\n  \u{2503}\n  \u{2503}  Build auto", "  \u{2503}\n  \u{2503}  hello draft\n  \u{2503}\n  \u{2503}  Build auto", 1);
-        assert!(at_idle_prompt(&typed, &words).is_none(), "typed draft in OpenCode 2.5.1 box must NOT read as idle");
+        assert!(at_idle_prompt(&typed, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "typed draft in OpenCode 2.5.1 box must NOT read as idle");
         let model_like_draft = OPENCODE_251_IDLE.replacen("  \u{2503}\n  \u{2503}\n  \u{2503}\n  \u{2503}  Build auto", "  \u{2503}\n  \u{2503}  Build \u{b7} fake draft\n  \u{2503}\n  \u{2503}  Build auto", 1);
-        assert!(at_idle_prompt(&model_like_draft, &words).is_none(), "draft containing middle dot above model row must NOT read as idle");
+        assert!(at_idle_prompt(&model_like_draft, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "draft containing middle dot above model row must NOT read as idle");
         // Negative teeth: active streaming/working turn (even with workspace path still in right sidebar) must NOT read as idle.
         let streaming = OPENCODE_251_IDLE.replacen("  /private/tmp/fl/demo:main ", "  \u{2b1d}\u{2b1d}\u{25a0}\u{25a0}\u{25a0}\u{25a0}\u{25a0}\u{25a0}  esc interrupt ", 1);
-        assert!(at_idle_prompt(&streaming, &words).is_none(), "actively streaming OpenCode 2.5.1 turn must NOT read as idle");
+        assert!(at_idle_prompt(&streaming, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "actively streaming OpenCode 2.5.1 turn must NOT read as idle");
         let subagents = OPENCODE_251_IDLE.replacen("6.6K (5%)", "\u{2193} 2 subagents \u{b7} 6.6K (5%)", 1);
-        assert!(at_idle_prompt(&subagents, &words).is_none(), "OpenCode 2.5.1 with running subagents must NOT read as idle");
+        assert!(at_idle_prompt(&subagents, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "OpenCode 2.5.1 with running subagents must NOT read as idle");
     }
 
     /// The folder-trust dialog as Claude Code 2.1.346 draws it: the heading and option texts are the binary's own
@@ -679,6 +891,9 @@ pub(crate) mod tests {
         \u{2502} \u{276f} 1. Yes, I trust this folder and its repository                        \u{2502}\n \
         \u{2502}   2. No                                                                      \u{2502}\n \
         \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}\n";
+
+    pub(crate) const CLAUDE_TRUST_357: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\n Trust this folder?\n /srv/acme\n Files here can run code without asking. Learn more\n \u{276f} No, exit\n   Yes, I trust this folder\n enter to confirm \u{b7} esc to cancel\n";
+    pub(crate) const CLAUDE_TRUST_357_LINKED: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\n Trust this repository?\n /srv/acme\n Opened from /srv/acme-wt\n Files here can run code without asking. Learn more\n \u{276f} No, exit\n   Yes, I trust this repository\n enter to confirm \u{b7} esc to cancel\n";
 
     /// The session-account dialog as Claude Code 2.1.346 words it ("This session belongs to another account. Send a
     /// message to see your options." is the binary's string verbatim), boxed the same way.
@@ -733,7 +948,7 @@ pub(crate) mod tests {
             "an ordinary working screen is not the menu");
     }
 
-    /// TOOTH: the shipped table carries Claude Code's folder-trust question in both its wordings and the bypass-permissions
+    /// TOOTH: the shipped table carries Claude Code's folder-trust question in all its wordings and the bypass-permissions
     /// warning NAMED ONLY (a permission is granted by an approved start's seed, never by a typed key), the account, login and
     /// API-key pages named only, and answers only the two first-run PREFERENCE pages (theme, terminal setup), each on its option and
     /// never by a bare Enter. The 2.1.346 wording reads through the bordered panel it draws (the captured screen above).
@@ -743,6 +958,8 @@ pub(crate) mod tests {
         for (question, answer) in [
             ("Do you trust the files in this folder?", None),
             ("Quick safety check: Is this a project you created or one you trust?", None),
+            ("Trust this folder?", None),
+            ("Trust this repository?", None),
             ("WARNING: Claude Code running in Bypass Permissions mode", None),
             ("This session belongs to another account", None),
             ("Select login method", None),
@@ -760,6 +977,8 @@ pub(crate) mod tests {
         let old_boxed = "\u{2502} Do you trust the files in this folder? \u{2502}\n";
         assert_eq!(asking(old_boxed, &rows).map(|p| p.text.as_str()), Some("Do you trust the files in this folder?"),
             "the older wording is read too");
+        assert_eq!(asking(CLAUDE_TRUST_357_LINKED, &rows).map(|p| p.text.as_str()), Some("Trust this repository?"));
+        assert_eq!(asking(CLAUDE_TRUST_357, &rows).map(|p| p.text.as_str()), Some("Trust this folder?"));
     }
 
     /// TOOTH: the shipped table names it, NAMED ONLY, so a pane at it reads asking (every typed line refused, the seat
@@ -780,6 +999,124 @@ pub(crate) mod tests {
         assert!(menu.keys.is_empty() && menu.chose.is_none(), "no key is sent: {said} ({:?})", menu.keys);
     }
 
+    /// Claude Code 2.1.355's exit dialog, CAPTURED: its options are numbered and a third, "Stay", is drawn; below about
+    /// 30 columns an option wraps under its label's column, and below about 15 a word breaks where the row ends
+    /// ("Backgroun" / "d work is").
+    const CLAUDE_EXIT_DIALOG_355: &str = include_str!("../tests/fixtures/claude-exit-dialog-2.1.355.txt");
+
+    /// Each width's capture in [`CLAUDE_EXIT_DIALOG_355`]: its columns and its rows.
+    fn exit_dialog_355() -> Vec<(usize, String)> {
+        let mut pages: Vec<(usize, String)> = Vec::new();
+        for line in CLAUDE_EXIT_DIALOG_355.lines() {
+            match line.strip_prefix("=== ").and_then(|w| w.strip_suffix(" columns")) {
+                Some(width) => pages.push((width.parse().expect("a width"), String::new())),
+                None => { let page = &mut pages.last_mut().expect("a width first").1; page.push_str(line); page.push('\n'); }
+            }
+        }
+        pages
+    }
+
+    /// TOOTH: the page is read and answered BY NAME at every width it is drawn at, its question and its option each read across the rows the pane wrapped it over, mid-word too; and a wrapped option's later rows are never an option of their own.
+    #[test]
+    fn the_exit_dialog_is_read_and_answered_by_name_at_every_pane_width() {
+        let rows = shipped();
+        let pages = exit_dialog_355();
+        assert_eq!(pages.iter().map(|(w, _)| *w).collect::<Vec<_>>(), vec![100, 80, 60, 40, 30, 20, 13], "every captured width");
+        for (width, page) in &pages {
+            let read = crate::relaunchstop::exit_dialog(page, &rows, "Exit and stop tasks").map(|(p, is)| (p.text.clone(), is));
+            assert_eq!(read, Some(("Background work is running".to_owned(), true)), "{width} columns:\n{page}");
+            let row = asking(page, &rows).expect("asking");
+            for option in ["Exit and stop tasks", "Move to background and exit", "Stay"] {
+                assert!(draws_option(page, row, option), "{width} columns draws {option:?}");
+            }
+            assert!(!draws_option(page, row, "and exit"), "{width} columns: a wrapped option's last row is not an option");
+            // The cursor on option 1, as drawn; Ink moves its glyph to option 2 on Down.
+            let below = page.replacen("\u{276f} 1.", "  1.", 1).replacen("  2.", "\u{276f} 2.", 1);
+            let screens = std::cell::RefCell::new(vec![page.clone(), below]);
+            let sent = std::cell::RefCell::new(Vec::<String>::new());
+            let read = || Ok(screens.borrow()[0].clone());
+            let send = |k: &str| { sent.borrow_mut().push(k.to_owned()); if k == DOWN { screens.borrow_mut().remove(0); } Ok(()) };
+            let exit = crate::relaunchstop::exit_dialog_answer(row, Answer::Option("Exit and stop tasks".into()));
+            answer(&exit, 0.01, &read, &send, &mut |_| {}).unwrap_or_else(|e| panic!("{width} columns: {e}"));
+            assert_eq!(*sent.borrow(), vec![ENTER.to_owned()], "{width} columns: Enter on the option the cursor is on");
+            sent.borrow_mut().clear();
+            let background = crate::relaunchstop::exit_dialog_answer(row, Answer::Option("Move to background and exit".into()));
+            answer(&background, 0.01, &read, &send, &mut |_| {}).unwrap_or_else(|e| panic!("{width} columns: {e}"));
+            assert_eq!(*sent.borrow(), vec![DOWN.to_owned(), ENTER.to_owned()], "{width} columns: walked to the option by its name");
+        }
+    }
+
+    /// Review tooth: a digit-led body line (such as `· 1 shell: ...` in an unnumbered exit dialog or a digit-led command
+    /// in a radio menu) must never classify an unnumbered/radio menu as numbered and drop its unselected options; and in
+    /// a numbered menu, a wrapped continuation row that happens to start with `<digits> ` must stay part of its option.
+    #[test]
+    fn digit_led_body_or_continuation_rows_do_not_break_option_reading() {
+        let rows = shipped();
+        let exit_row = asking(CLAUDE_EXIT_DIALOG, &rows).expect("unnumbered exit dialog");
+        assert!(draws_option(CLAUDE_EXIT_DIALOG, exit_row, "Move to background and exit"),
+            "a bulleted `· 1 shell:` body line must not drop unselected unnumbered options");
+        let cursor_on_two = CLAUDE_EXIT_DIALOG
+            .replacen("\u{276f} Exit and stop tasks", "  Exit and stop tasks", 1)
+            .replacen("  Move to background and exit", "\u{276f} Move to background and exit", 1);
+        assert_eq!(
+            crate::relaunchstop::exit_dialog(&cursor_on_two, &rows, "Exit and stop tasks").map(|(p, is)| (p.text.clone(), is)),
+            Some(("Background work is running".to_owned(), true)),
+            "unnumbered exit dialog with cursor on option 2 still draws option 1"
+        );
+        let screens = std::cell::RefCell::new(vec![cursor_on_two, CLAUDE_EXIT_DIALOG.to_owned()]);
+        let sent = std::cell::RefCell::new(Vec::<String>::new());
+        let read = || Ok(screens.borrow()[0].clone());
+        let send = |k: &str| { sent.borrow_mut().push(k.to_owned()); if k == UP { screens.borrow_mut().remove(0); } Ok(()) };
+        let pick_exit = crate::relaunchstop::exit_dialog_answer(exit_row, Answer::Option("Exit and stop tasks".into()));
+        answer(&pick_exit, 0.01, &read, &send, &mut |_| {}).expect("walks up to option 1");
+        assert_eq!(*sent.borrow(), vec![UP.to_owned(), ENTER.to_owned()]);
+
+        let grok_digit_body = GROK_PERMISSION.replacen("rm -rf ./scratch-out", "2 files to remove", 1);
+        let grok_row = Prompt::parse("Run a command\u{2026} => option: Yes, and don't ask again").unwrap();
+        assert!(draws_option(&grok_digit_body, &grok_row, "Yes, and don't ask again"),
+            "a digit-led body line must not drop unselected radio options");
+        assert!(draws_option(&grok_digit_body, &grok_row, "No, and tell Grok"),
+            "all unselected radio options remain visible");
+
+        let wrapped_digit_opt = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\
+            \x20 Background work is running\n\
+            \n\
+            \x20 \u{276f} 1. Stop\n\
+            \x20      2 tasks\n\
+            \x20   2. Move to\n\
+            \x20      background\n\
+            \x20      and exit\n\
+            \x20   3. Stay\n\
+            \n\
+            \x20 enter to confirm \u{b7} esc to cancel\n";
+        let narrow_row = asking(wrapped_digit_opt, &rows).expect("narrow numbered dialog");
+        assert!(draws_option(wrapped_digit_opt, narrow_row, "Stop 2 tasks"),
+            "a continuation row starting with `<digits> ` stays part of its numbered option");
+        assert!(!draws_option(wrapped_digit_opt, narrow_row, "tasks"),
+            "a continuation row starting with `<digits> ` is not an option of its own");
+        assert!(draws_option(wrapped_digit_opt, narrow_row, "Move to background and exit"));
+        assert!(!draws_option(wrapped_digit_opt, narrow_row, "and exit"));
+
+        let stray_body_num = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\
+            \x20 Background work is running\n\
+            \x20   1. shell task\n\
+            \n\
+            \x20   1. Exit and stop tasks\n\
+            \x20 \u{276f} 2. Move to background and exit\n\
+            \x20   3. Stay\n";
+        let stray_row = asking(stray_body_num, &rows).expect("stray body num dialog");
+        assert!(draws_option(stray_body_num, stray_row, "Exit and stop tasks"));
+        assert!(!draws_option(stray_body_num, stray_row, "shell task"),
+            "a stray `1.` in the body above the menu is not mistaken for option 1");
+
+        let double_space_wrapped = "\u{2191}\u{2193} select\nenter submit  esc dismiss\n";
+        assert_eq!(
+            asking(double_space_wrapped, &rows).map(|p| p.text.as_str()),
+            Some("select  enter submit  esc dismiss"),
+            "a prompt wrapped at a multi-space gap still reads"
+        );
+    }
+
     /// Review tooth: an Escape answer must re-read the screen right before sending so a dialog that left the screen
     /// (dismissed by a person or replaced by a live turn during presence settle) never receives a stray Escape.
     #[test]
@@ -797,6 +1134,58 @@ pub(crate) mod tests {
         assert!(sent.borrow().is_empty(), "no stray Escape sent when screen is unreadable: {:?}", sent.borrow());
         answer(&esc, 0.05, &|| Ok(CLAUDE_EXIT_DIALOG.to_owned()), &send, &mut |_| {}).expect("sends while dialog still shows");
         assert_eq!(*sent.borrow(), vec!["\u{1b}".to_owned()]);
+    }
+
+    /// A Devin pane in a helper's page: the last two lines of each page as Devin 3000.15.14 draws them, and the chat's
+    /// input box. `then` is where each Esc lands, `keys` what was pressed.
+    #[derive(Default)]
+    pub(crate) struct HelperPane { pub at: String, pub then: Vec<String>, pub keys: Vec<String> }
+    impl HelperPane {
+        pub(crate) fn finished() -> String { format!("{}\nesc back\n", "\u{2500}".repeat(120)) }
+        pub(crate) fn running() -> String { format!("{}\nf foreground \u{b7} x cancel \u{b7} esc back\n", "\u{2500}".repeat(120)) }
+        pub(crate) fn list() -> String { "     General \u{b7} 4m 3s \u{b7} 2 tools \u{b7} SWE-2 Flash Medium\n\n\n\n\n\u{2191}\u{2193} select \u{b7} \u{21b5} view \u{b7} esc close \u{b7} \u{2190}\u{2192} switch tab\n".to_owned() }
+        pub(crate) fn chat() -> String {
+            let rule = "\u{2500}".repeat(120);
+            format!("{rule}\n\u{276d} Ask Devin to build features, fix bugs, or work on your code\n{rule}\nSWE-2 Flash Medium \u{b7} bypass \u{b7} 1 subagent \u{2193}\n")
+        }
+        pub(crate) fn new(at: String, then: Vec<String>) -> Self { HelperPane { at, then, keys: Vec::new() } }
+        pub(crate) fn press(&mut self, key: &str) {
+            self.keys.push(key.to_owned());
+            if !self.then.is_empty() { self.at = self.then.remove(0); }
+        }
+    }
+
+    // danger: stuck: a seat stands in its helper's page for good, or an Esc past the helper's pages lands in the chat, where it ends the running turn.
+    /// One Esc a page, two at most, the second only on the list of helpers; none once the page is gone.
+    #[test]
+    fn a_helpers_page_is_left_by_one_esc_a_page_and_never_a_third() {
+        let rows = shipped();
+        let (finished, running, list, chat) = (HelperPane::finished(), HelperPane::running(), HelperPane::list(), HelperPane::chat());
+        for (name, at, then, presses, said) in [
+            ("finished", &finished, vec![&list, &chat], 2, ""),
+            ("running", &running, vec![&chat], 1, ""),
+            ("the list", &list, vec![&chat], 1, ""),
+            ("a list that stays", &finished, vec![&list, &list, &chat], 2, "input box is not back"),
+            ("a page that stays", &finished, vec![&finished, &list, &chat], 1, "input box is not back"),
+            ("a page back in a helper's", &list, vec![&finished, &chat], 1, "input box is not back"),
+            ("a page fleet does not know", &finished, vec![&"something else\n".to_owned(), &chat], 1, "no page fleet knows"),
+        ] {
+            let page = asking(at, &rows).unwrap_or_else(|| panic!("{name}: not read"));
+            assert!(page.helper_page() && blocked(page).starts_with("stands in a helper's page"), "{name}");
+            let pane = std::cell::RefCell::new(HelperPane::new(at.clone(), then.into_iter().cloned().collect()));
+            let left = answer(page, 1.0, &|| Ok(pane.borrow().at.clone()), &|key| { pane.borrow_mut().press(key); Ok(()) }, &mut |_| {});
+            assert_eq!(pane.borrow().keys, vec!["\u{1b}".to_owned(); presses], "{name}: {left:?}");
+            assert_eq!(left.is_ok(), said.is_empty(), "{name}: {left:?}");
+            assert!(left.is_ok() || left.as_ref().unwrap_err().contains(said), "{name}: {left:?}");
+        }
+        let page = asking(&finished, &rows).unwrap();
+        let none = |_: &str| -> Result<(), String> { panic!("a key went into the chat") };
+        assert!(answer(page, 1.0, &|| Ok(chat.clone()), &none, &mut |_| {}).unwrap_err().contains("0 time(s)"));
+        // The whole last line and nothing else: words under it, more on it, or the chat's box are no page.
+        for other in [chat.clone(), format!("{finished}{chat}"), format!("{finished}work line\n"), "press esc back\n".to_owned(), "esc back to the list\n".to_owned()] {
+            assert!(asking(&other, &rows).is_none(), "{other}");
+        }
+        assert!(asking(&finished, &with_pages(Vec::new())).is_none(), "an empty table reads no page");
     }
 
     /// TOOTH (the SHIPPED table, not a hand-built one): a pane at either folder-trust wording or the bypass-permissions warning
@@ -928,8 +1317,8 @@ pub(crate) mod tests {
         \x20enter to confirm \u{b7} esc to cancel\n";
 
     fn shipped() -> Vec<Prompt> {
-        crate::duty::shipped_defaults()[KEY].as_array().expect("a words default").iter()
-            .filter_map(|row| row.as_str()).filter_map(Prompt::parse).collect()
+        with_pages(crate::duty::shipped_defaults()[KEY].as_array().expect("a words default").iter()
+            .filter_map(|row| row.as_str()).filter_map(Prompt::parse).collect())
     }
 
     /// A menu a CLI draws: `text` over its options, the cursor moved by the arrow keys unless it is `stuck`, and the option

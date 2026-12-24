@@ -86,7 +86,7 @@ pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn stamp_of(raw: &[u8]) -> Option<f64> {
+pub(crate) fn stamp_of(raw: &[u8]) -> Option<f64> {
     let rest = &raw[find(raw, b"\"timestamp\":")? + 12..];
     let rest = &rest[rest.iter().position(|b| !b.is_ascii_whitespace())?..];
     let body = rest.strip_prefix(b"\"")?;

@@ -250,17 +250,28 @@ fn row_epoch(row: &Map<String, Value>) -> Option<i64> {
 /// One AGREED block fleetd heard, as `extract_room_holds` reads it: (seat, unix seconds it was heard).
 pub struct HeardAgreed { pub seat: String, pub at: Option<i64> }
 
-/// `extract_room_holds`: the review and STOP holds of a meld room's rows since its newest seed. An ADVICE: STOP and a review
-/// [HOLD] (an explicit class, or a body opening HOLD:) count; a turn's HOLDING, a seed and a sealed diagnosis do not. A later
-/// DONE that agrees clears that seat's blocking hold, as does an AGREED block fleetd heard after it; a follow-up stays.
-pub fn extract_room_holds(rows: &[Map<String, Value>], heard: &[HeardAgreed]) -> Vec<Hold> {
-    let text_of = |r: &Map<String, Value>| r.get("text").map(crate::render::py_str).unwrap_or_default();
-    let start = rows.iter().rposition(|r| opens_with(&text_of(r).chars().collect::<Vec<_>>(), "PROBLEM:")).map_or(0, |i| i + 1);
-    let (mut blocking, mut follow_ups): (Vec<(String, Hold)>, Vec<Hold>) = (Vec::new(), Vec::new());
-    for row in &rows[start..] {
-        let text = text_of(row);
+#[derive(Clone, Debug, Default)]
+pub struct RoomHoldsState {
+    blocking: Vec<(String, Hold)>,
+    follow_ups: Vec<Hold>,
+}
+
+impl RoomHoldsState {
+    /// Fold one room row in order, resetting on a new `PROBLEM:` seed.
+    pub fn feed_row(&mut self, row: &Map<String, Value>) {
+        let text = row.get("text").map(crate::render::py_str).unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
         let cs: Vec<char> = text.chars().collect();
-        if text.is_empty() || opens_with(&cs, "PROBLEM:") || opens_with(&cs, "DIAGNOSIS SEALED:") { continue; }
+        if opens_with(&cs, "PROBLEM:") {
+            self.blocking.clear();
+            self.follow_ups.clear();
+            return;
+        }
+        if opens_with(&cs, "DIAGNOSIS SEALED:") {
+            return;
+        }
         let frm_raw = row.get("from").or_else(|| row.get("seat")).map(crate::render::py_str).unwrap_or_default();
         let frm = py_trim(&frm_raw);
         let frm_cf = frm.to_lowercase();
@@ -275,27 +286,57 @@ pub fn extract_room_holds(rows: &[Map<String, Value>], heard: &[HeardAgreed]) ->
             let mut rec = classify_hold(body, explicit, Some(frm));
             rec.at = row_epoch(row);
             if rec.blocking {
-                let key = if frm_cf.is_empty() { format!("row:{}", blocking.len()) } else { frm_cf };
-                match blocking.iter_mut().find(|(k, _)| *k == key) {
+                let key = if frm_cf.is_empty() { format!("row:{}", self.blocking.len()) } else { frm_cf };
+                match self.blocking.iter_mut().find(|(k, _)| *k == key) {
                     Some(slot) => slot.1 = rec,
-                    None => blocking.push((key, rec)),
+                    None => self.blocking.push((key, rec)),
                 }
             } else {
-                follow_ups.push(rec);
+                self.follow_ups.push(rec);
             }
         } else if marker == Some("DONE") && agreed_line(&bc) && !frm_cf.is_empty() {
-            blocking.retain(|(k, _)| *k != frm_cf);
+            self.blocking.retain(|(k, _)| *k != frm_cf);
         }
     }
-    for h in heard {
-        let seat = py_trim(&h.seat).to_lowercase();
-        if let Some(pos) = blocking.iter().position(|(k, _)| *k == seat)
-            .filter(|&p| blocking[p].1.at.zip(h.at).is_some_and(|(hold_at, at)| at > hold_at))
-        {
-            blocking.remove(pos);
+
+    /// Apply heard AGREED blocks (clearing any seat's blocking hold older than its heard AGREED) and return active holds.
+    pub fn finish(&self, heard: &[HeardAgreed]) -> Vec<Hold> {
+        let mut blocking = self.blocking.clone();
+        for h in heard {
+            let seat = py_trim(&h.seat).to_lowercase();
+            if let Some(pos) = blocking.iter().position(|(k, _)| *k == seat)
+                .filter(|&p| blocking[p].1.at.zip(h.at).is_some_and(|(hold_at, at)| at > hold_at))
+            {
+                blocking.remove(pos);
+            }
         }
+        blocking.into_iter().map(|(_, h)| h).chain(self.follow_ups.iter().cloned()).collect()
     }
-    blocking.into_iter().map(|(_, h)| h).chain(follow_ups).collect()
+
+    /// Approximate heap bytes occupied by this folded hold state.
+    pub fn approx_bytes(&self) -> usize {
+        let hold_bytes = |h: &Hold| {
+            std::mem::size_of::<Hold>()
+                + h.hold_class.capacity()
+                + h.text.capacity()
+                + h.seat.as_ref().map_or(0, String::capacity)
+        };
+        let b: usize = self.blocking.iter().map(|(k, h)| k.capacity() + hold_bytes(h)).sum();
+        let f: usize = self.follow_ups.iter().map(hold_bytes).sum();
+        std::mem::size_of::<Self>() + b + f
+    }
+}
+
+/// `extract_room_holds`: the review and STOP holds of a meld room's rows since its newest seed. An ADVICE: STOP and a review
+/// [HOLD] (an explicit class, or a body opening HOLD:) count; a turn's HOLDING, a seed and a sealed diagnosis do not. A later
+/// DONE that agrees clears that seat's blocking hold, as does an AGREED block fleetd heard after it; a follow-up stays.
+#[cfg(test)]
+fn extract_room_holds(rows: &[Map<String, Value>], heard: &[HeardAgreed]) -> Vec<Hold> {
+    let mut state = RoomHoldsState::default();
+    for row in rows {
+        state.feed_row(row);
+    }
+    state.finish(heard)
 }
 
 /// Holds by class, for a summary line.

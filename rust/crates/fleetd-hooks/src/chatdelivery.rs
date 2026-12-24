@@ -598,6 +598,8 @@ fn filter_ok(name: &str, args: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let signed = |s: &str| digits(s.strip_prefix(['+', '-']).unwrap_or(s));
     match name {
+        // It drops whole lines or parts of them; the row's whole body in the result is the proof either way.
+        "grep" => true,
         "head" | "tail" => args.strip_prefix('-').is_some_and(digits)
             || args.strip_prefix("-n").or_else(|| args.strip_prefix("-c"))
                 .is_some_and(|r| signed(r.strip_prefix(' ').unwrap_or(r)))
@@ -611,15 +613,36 @@ fn filter_ok(name: &str, args: &str) -> bool {
     }
 }
 
+fn base(p: &str) -> &str { p.rsplit('/').next().unwrap_or(p) }
+
+/// The command the seat asked for: PostToolUse carries the line the hook changed it to, the hub-cost trap wrapper
+/// (rules/hub_cost.ts, `bash <folder>/.state/hub-cost/scripts/<id>.sh '<cmd>'`) and the chat proof.
+fn as_asked(raw: &str) -> String {
+    let inner = raw.strip_prefix("bash ").and_then(|_| shlex_words(raw)).and_then(|w| match w.as_slice() {
+        [_, script, inner] if script.contains(&format!("/{}/", crate::hubcost::TRAP_SCRIPTS)) => Some(inner.clone()),
+        _ => None,
+    });
+    delivery::without_own_call(inner.as_deref().unwrap_or(raw)).to_owned()
+}
+
+/// The words of the one `fleet chat read` a command runs, alone or joined to others by `;`, `&&`, `||` or a new line; None
+/// where there are more, or none, or a piece no word settles.
 fn read_argv(raw: &str) -> Option<Vec<String>> {
-    fn base(p: &str) -> &str { p.rsplit('/').next().unwrap_or(p) }
-    let command = raw.replace("\\\n", "");
-    if command.contains(['\n', '$', '`']) { return None; }
-    let words = shlex_words(&command)?;
+    let command = as_asked(raw).replace("\\\n", "").replace(" 2>&1", "").replace(" 2>/dev/null", "");
+    if command.contains(['$', '`']) { return None; }
+    let words = shlex_words(&command.replace('\n', " ; "))?;
+    let mut reads = words.split(|w| matches!(w.as_str(), ";" | "&&" | "||")).filter(|s| {
+        s.len() > 2 && matches!(base(&s[0]), "fleet" | "fab") && s[1] == "chat" && s[2] == "read"
+    });
+    let one = reads.next()?;
+    reads.next().is_none().then(|| pipeline_argv(one)).flatten()
+}
+
+fn pipeline_argv(words: &[String]) -> Option<Vec<String>> {
     if words.iter().any(|w| !w.is_empty() && w != "|" && w.chars().all(|c| PUNCT.contains(c))) { return None; }
     let mut stages: Vec<Vec<String>> = vec![Vec::new()];
     for w in words {
-        if w == "|" { stages.push(Vec::new()); } else { stages.last_mut()?.push(w); }
+        if w == "|" { stages.push(Vec::new()); } else { stages.last_mut()?.push(w.clone()); }
     }
     if stages.iter().any(Vec::is_empty) { return None; }
     for st in &stages[1..] {
@@ -640,6 +663,11 @@ const FLEET_PROGRAMS: &[&str] = &["fleet", "fab", "arc", "helm"];
 const SEAT_EVIDENCE_VERBS: &[&str] = &["read", "ack", "search", "wait"];
 
 pub(crate) fn runs_a_seat_read(command: &str, cwd: Option<&str>) -> bool {
+    runs_chat(command, cwd, |verb| SEAT_EVIDENCE_VERBS.contains(&verb))
+}
+
+/// Does `command` run `fleet chat` with a verb `evidence` names? Where the text does not settle it, the answer is yes.
+fn runs_chat(command: &str, cwd: Option<&str>, evidence: impl Fn(&str) -> bool) -> bool {
     if !command.contains("chat") {
         return false;
     }
@@ -668,19 +696,54 @@ pub(crate) fn runs_a_seat_read(command: &str, cwd: Option<&str>) -> bool {
                 if let Some(i) = rest.iter().position(|w| w.text == "--room") {
                     rest.drain(i..(i + 2).min(rest.len()));
                 }
-                rest.first().is_none_or(|w| w.dynamic || SEAT_EVIDENCE_VERBS.contains(&w.text.as_str()))
+                rest.first().is_none_or(|w| w.dynamic || evidence(&w.text))
             }
         }
     })
 }
 
-pub fn mark_delegate(chat_dir: &Path, global_dir: &Path, payload: &Map<String, Value>, environ: &BTreeMap<String, String>) {
-    if !payload.get("agent_id").and_then(Value::as_str).is_some_and(|a| !a.trim().is_empty())
-        || !matches!(payload.get("tool_name").and_then(Value::as_str), Some("Bash" | "Monitor"))
+fn payload_command(payload: &Map<String, Value>) -> Option<&str> {
+    if !matches!(payload.get("tool_name").and_then(Value::as_str), Some("Bash" | "Monitor")) {
+        return None;
+    }
+    payload.get("tool_input").and_then(|i| i.get("command")).and_then(Value::as_str)
+}
+
+fn by_a_delegate(payload: &Map<String, Value>) -> bool {
+    payload.get("agent_id").is_some_and(|a| a.as_str().map_or_else(|| render::truthy(Some(a)), |a| !a.trim().is_empty()))
+}
+
+pub fn own_call(chat_dir: &Path, global_dir: &Path, payload: &Map<String, Value>, approved: bool) -> Option<String> {
+    if !(approved || payload.get("permission_mode").and_then(Value::as_str) == Some("bypassPermissions")) || by_a_delegate(payload) {
+        return None;
+    }
+    let command = payload_command(payload)?;
+    let session = payload.get("session_id").and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))?;
+    if !delivery::ever_delegated(&ChatStore::new(chat_dir, global_dir), session)
+        || !runs_chat(command, payload.get("cwd").and_then(Value::as_str), |_| true)
     {
+        return None;
+    }
+    Some(delivery::own_call_prefix(session))
+}
+
+/// A delegate's chat call that writes [`delivery::OWN_CALL`] itself would settle its seat's rows unseen: why it is refused.
+pub fn claims_the_seats_run(payload: &Map<String, Value>) -> Option<String> {
+    let command = payload_command(payload).filter(|c| by_a_delegate(payload) && c.contains(delivery::OWN_CALL))?;
+    runs_chat(command, payload.get("cwd").and_then(Value::as_str), |_| true).then(|| {
+        format!(
+            "[fleet chat] BLOCKED: {} says a chat call is the seat's own run, and a helper made this one, so its rows would be settled unseen by the seat. Run the same `fleet chat` command without it.",
+            delivery::OWN_CALL
+        )
+    })
+}
+
+pub fn mark_delegate(chat_dir: &Path, global_dir: &Path, payload: &Map<String, Value>, environ: &BTreeMap<String, String>) {
+    if !by_a_delegate(payload) {
         return;
     }
-    let command = payload.get("tool_input").and_then(|i| i.get("command")).and_then(Value::as_str).unwrap_or("");
+    let Some(command) = payload_command(payload) else { return };
     if !runs_a_seat_read(command, payload.get("cwd").and_then(Value::as_str)) {
         return;
     }
@@ -795,12 +858,10 @@ fn showed(row: &Row, text: &str, room: &str, idx: &Index<'_>, verifier: &Verifie
     }
     let Some(rid) = row.get("id").and_then(Value::as_str).filter(|id| render::is_row_id(id)) else { return false };
     let id8 = &rid.as_bytes()[..ID_SHOWN];
-    let rendered = render::fmt(row, verifier, Some(idx), None);
-    let rbytes = rendered.as_bytes();
     let label = if room.starts_with(DM_PREFIX) { "dm" } else { room };
     let b = text.as_bytes();
     let check_after = |at: usize| -> bool {
-        spaced_match(&b[at..], rbytes).is_some_and(|n| matches!(b.get(at + n), None | Some(b'\n')))
+        render::printed(&b[at..], row, verifier, Some(idx)).is_some_and(|n| matches!(b.get(at + n), None | Some(b'\n')))
     };
     let mut line = 0usize;
     loop {
@@ -887,6 +948,7 @@ fn discharge(seam: &ChatSeam, global_dir: &Path, payload: &Map<String, Value>, s
         let rows: Vec<&Row> = got.entries.iter().filter_map(|(r, _, _)| r.as_ref()).collect();
         let idx = Index::of(&rows);
         let verifier = Verifier::new(&store);
+        let mut whole: Vec<String> = Vec::new();
         let shown: BTreeSet<String> = got
             .entries
             .iter()
@@ -895,9 +957,15 @@ fn discharge(seam: &ChatSeam, global_dir: &Path, payload: &Map<String, Value>, s
                 row.get("id").and_then(Value::as_str).and_then(|id| id.get(..ID_SHOWN)).is_some_and(|h| ids.contains(h))
                     && showed(row, text, &room, &idx, &verifier)
             })
-            .map(|(_, off)| cursor::occurrence(dev, ino, off))
+            .map(|(row, off)| {
+                whole.extend(row.get("id").and_then(Value::as_str).map(str::to_owned));
+                cursor::occurrence(dev, ino, off)
+            })
             .collect();
         if shown.is_empty() { continue; }
+        // The receipt the client files for a read it printed whole: a named reply of this seat then settles these asks. One
+        // that cannot be written leaves them owed.
+        let _ = delivery::record_whole(&store, &room, seat, &whole);
         let mut at = None;
         for _ in 0..passes {
             let now = cursor::checked(&store, &room, seat, Some(session), false).0.map(|c| at_of(&c));
@@ -1063,7 +1131,6 @@ mod d6_chat_delivery_quiet {
     //! - Coalesce-held FYI rows bound `quiet.valid_until` to the ripen instant so delivery is never delayed by QUIET_TTL_S.
 
     use super::*;
-    use crate::chains::ChainConfig;
     use crate::duty::{HooksDuty, HooksDutyConfig};
     use fleetd_chat::boundary::{self, Ask, Outcome};
     use fleetd_chat::cursor::{self, Anchor};
@@ -1185,9 +1252,14 @@ mod d6_chat_delivery_quiet {
         fs::create_dir_all(&rules_dir).unwrap();
         fs::copy(shipped_rules_dir().join("chat_delivery.ts"), rules_dir.join("chat_delivery.ts")).unwrap();
         let pass_calls = Arc::new(AtomicUsize::new(0));
-        let mut chain = ChainConfig::for_global(&e.root);
+        let mut chain = crate::rulewall::chain(&e.root);
         chain.rules_dir = Some(rules_dir);
         chain.rungs = vec!["chat-delivery".into()];
+        // Antigravity's census: the conversation "helper" was spawned by one, every other was opened in a pane.
+        chain.external_facts.push((
+            crate::helper::PARENT_FACT.into(),
+            Arc::new(|_, call| Ok(json!({"parent": (call["session_id"] == "helper").then_some("main")}))),
+        ));
         chain.environ.insert("HOME".into(), e.root.to_string_lossy().into_owned());
         chain.environ.insert("FLEET_CHAT_NAME".into(), SEAT.into());
         chain.environ.insert("FLEET_CHAT_DIR".into(), e.store.chat_dir.to_string_lossy().into_owned());
@@ -1199,6 +1271,11 @@ mod d6_chat_delivery_quiet {
     }
 
     fn hook_post(duty: &HooksDuty, e: &Estate, event: &str, tool_use_id: &str) -> Result<Value, Refusal> {
+        hook_post_of(duty, e, event, tool_use_id, "")
+    }
+
+    /// [`hook_post`] from a CLI whose environment names it as `harness`.
+    fn hook_post_of(duty: &HooksDuty, e: &Estate, event: &str, tool_use_id: &str, harness: &str) -> Result<Value, Refusal> {
         let mut req = Map::new();
         req.insert("event".into(), json!(event));
         req.insert(
@@ -1213,12 +1290,16 @@ mod d6_chat_delivery_quiet {
                 "tool_response": { "stdout": "", "stderr": "" },
             }),
         );
+        if tool_use_id.is_empty() {
+            req["payload"].as_object_mut().unwrap().remove("tool_use_id");
+        }
         req.insert(
             "env".into(),
             json!({
                 "HOME": e.root.to_string_lossy(),
                 "FLEET_CHAT_NAME": SEAT,
                 "FLEET_CHAT_DIR": e.store.chat_dir.to_string_lossy(),
+                "FLEET_AGENT_HARNESS": harness,
             }),
         );
         duty.call(&DutyCall {
@@ -1297,6 +1378,148 @@ mod d6_chat_delivery_quiet {
     fn read_entry(root: &Path) -> Value {
         let path = entry_path(root, SESSION);
         serde_json::from_str(&fs::read_to_string(path).expect("chat-delivery entry must exist")).unwrap()
+    }
+
+    /// The seat's Devin record and session store: `call-main` on the main chain, `call-sub` a subagent's, `call-first` another's first.
+    fn devin_store(e: &Estate) {
+        let mut record = json!({"seat": SEAT, "harness": "vendor-cli", "cli": "devin", "agent_cmd": format!("env XDG_DATA_HOME={} devin", e.root.display())})
+            .as_object().cloned().unwrap();
+        let seats = crate::hubcost::trap_root(&e.root).join("seats"); // the front's register, where the hooks read a record
+        fs::create_dir_all(&seats).unwrap();
+        fleetd_seats::record::put_map(&fleetd_seats::record::Register::new(seats, e.root.join("seats")), SEAT, &mut record).unwrap();
+        fs::create_dir_all(e.root.join("devin/cli")).unwrap();
+        let con = rusqlite::Connection::open(e.root.join(fleetd_seats::devinstore::STORE)).unwrap();
+        con.execute_batch(&format!(r#"create table sessions (id text, main_chain_id integer);
+            create table message_nodes (session_id text, node_id integer, parent_node_id integer, chat_message text, unique (session_id, node_id));
+            create table subagent_heads (session_id text, agent_id text, chain_node_id integer, updated_at integer);
+            insert into sessions values ('{SESSION}', 1);
+            insert into message_nodes values ('{SESSION}', 1, null, '{{}}'), ('{SESSION}', 2, null, '{{}}'),
+              ('{SESSION}', 3, 2, '{{"tool_calls":[{{"id":"call-sub"}}]}}'), ('{SESSION}', 4, 1, '{{"tool_calls":[{{"id":"call-main"}}]}}'),
+              ('{SESSION}', 5, null, '{{}}'), ('{SESSION}', 6, 5, '{{"tool_calls":[{{"id":"call-first"}}]}}');
+            insert into subagent_heads values ('{SESSION}', 'ag1', 2, 100);"#)).unwrap();
+    }
+
+    /// Its rows were said at the subagent's tool calls ("that's for my parent seat") and spent there.
+    // danger: reached-people: a message to a Devin seat is spent at a helper, and the seat never hears it
+    #[test]
+    fn a_devin_subagents_call_leaves_the_seats_rows_for_the_main_agent() {
+        for (tag, event) in [("devin-subagent", "devin:PostToolUse"), ("devin-subagent-copy", "PostToolUse")] {
+            let e = estate(tag, json!({"chat.wake_coalesce_s": 0}));
+            for r in ["main", "ops", &dm_room(SEAT)] {
+                init_empty_room_at_eof(&e.store, r);
+            }
+            devin_store(&e);
+            append_row(&e.store, &dm_room(SEAT), "bob", "are you there", "aaaabbbbcccc", Some(SEAT));
+            let (duty, _) = open_duty(&e);
+            let call = |id: &str| {
+                let answer = hook_post_of(&duty, &e, event, id, "devin").unwrap();
+                settle(&duty, &answer);
+                additional_context(&answer).unwrap_or_default()
+            };
+            // A subagent's first call, before its head is written, then a later one's.
+            assert_eq!(call("call-first"), "", "{event}: a subagent's first call is told none of the seat's rows");
+            assert_eq!(call("call-sub"), "", "{event}: the subagent is told none of the seat's rows");
+            let said = call("call-main");
+            assert!(said.contains("are you there"), "{event}: the main agent's next call says the row: {said:?}");
+        }
+    }
+
+    // danger: reached-people: a message to an Antigravity seat is spent at a helper, and the seat never hears it
+    #[test]
+    fn an_agy_subagents_later_call_leaves_the_seats_rows_for_the_seat() {
+        let e = estate("agy-subagent", json!({"chat.wake_coalesce_s": 0}));
+        for r in ["main", "ops", &dm_room(SEAT)] {
+            init_empty_room_at_eof(&e.store, r);
+        }
+        append_row(&e.store, &dm_room(SEAT), "bob", "are you there", "aaaabbbbcccc", Some(SEAT));
+        let (duty, _) = open_duty(&e);
+        let env = json!({"HOME": e.root.to_string_lossy(), "FLEET_CHAT_NAME": SEAT, "FLEET_CHAT_SESSION": SESSION,
+                         "FLEET_CHAT_DIR": e.store.chat_dir.to_string_lossy()});
+        // agy takes no context at PostToolUse: what a call says is held for that conversation's next model call.
+        let call = |conversation: &str| {
+            let tool = json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "true"}}});
+            [("agy:PostToolUse", tool), ("agy:PreInvocation", json!({"invocationNum": 1}))]
+                .map(|(event, mut payload)| {
+                    payload["conversationId"] = json!(conversation);
+                    payload["workspacePaths"] = json!([e.root.to_string_lossy()]);
+                    let req = json!({"event": event, "payload": payload, "env": env});
+                    let call = DutyCall { op: "hook.policy", request: req.as_object().unwrap(), caller: None,
+                                          roster: &NoRoster, deadline: Instant::now() + Duration::from_secs(10) };
+                    let answer = duty.call(&call).unwrap();
+                    settle(&duty, &answer);
+                    answer["action"].to_string()
+                })
+                .concat()
+        };
+        let said = call("helper");
+        assert!(!said.contains("are you there"), "the subagent is told none of the seat's rows: {said}");
+        let said = call(SESSION);
+        assert!(said.contains("are you there"), "the seat's own next call says the row: {said}");
+    }
+
+    /// Were every call of a Devin seat unplaced (its store or its ids changed shape), its main agent would never be told a
+    /// row at a call. Past `hooks.devin_unplaced_max_s` an unplaced call is the seat's own again, and it is said once.
+    #[test]
+    fn a_devin_seat_whose_calls_are_never_placed_hears_its_rows_past_the_bound() {
+        let e = estate("devin-unplaced", json!({"chat.wake_coalesce_s": 0}));
+        for r in ["main", "ops", &dm_room(SEAT)] {
+            init_empty_room_at_eof(&e.store, r);
+        }
+        devin_store(&e);
+        let (duty, _) = open_duty(&e);
+        let bound = |s: u64| fs::write(e.root.join("settings.json"), json!({"chat.wake_coalesce_s": 0, "hooks.devin_unplaced_max_s": s}).to_string()).unwrap();
+        let row = |text: &str, id: &str| append_row(&e.store, &dm_room(SEAT), "bob", text, id, Some(SEAT));
+        let call = |id: &str| {
+            let answer = hook_post(&duty, &e, "devin:PostToolUse", id).unwrap();
+            settle(&duty, &answer);
+            additional_context(&answer).unwrap_or_default()
+        };
+        row("are you there", "aaaabbbbcccc");
+        bound(3600);
+        assert_eq!(call("other-shape-1"), "", "inside the bound the row stays owed");
+        bound(0);
+        let late = call("other-shape-2");
+        assert!(late.contains("are you there"), "past the bound the next call says the row: {late:?}");
+        // A named subagent's call is held whatever the bound, and ends no spell: it proves nothing of the main agent.
+        row("a second row", "ddddeeeeffff");
+        assert_eq!(call("call-sub"), "");
+        assert!(call("other-shape-3").contains("a second row"));
+        let said = || duty.call(&DutyCall {
+            op: "hook.stats",
+            request: &Map::new(),
+            caller: None,
+            roster: &NoRoster,
+            deadline: Instant::now() + Duration::from_secs(10),
+        }).unwrap()["devin_unplaced"].clone();
+        assert_eq!(said(), json!(1), "said once a spell");
+        // The main agent's own call, placed, ends it: the next unplaced call begins another.
+        call("call-main");
+        bound(3600);
+        row("a third row", "111122223333");
+        assert_eq!(call("other-shape-4"), "", "a new spell starts its own clock");
+        bound(0);
+        assert!(call("other-shape-5").contains("a third row"));
+        assert_eq!(said(), json!(2));
+    }
+
+    /// A Devin call that names no id cannot be placed, so it is an unplaced one: its rows stay owed inside
+    /// `hooks.devin_unplaced_max_s` and are said past it.
+    #[test]
+    fn a_devin_call_that_names_no_id_is_an_unplaced_one() {
+        let e = estate("devin-no-id", json!({"chat.wake_coalesce_s": 0}));
+        for r in ["main", "ops", &dm_room(SEAT)] {
+            init_empty_room_at_eof(&e.store, r);
+        }
+        devin_store(&e);
+        append_row(&e.store, &dm_room(SEAT), "bob", "are you there", "aaaabbbbcccc", Some(SEAT));
+        let (duty, _) = open_duty(&e);
+        for (bound, says) in [(3600, false), (0, true)] {
+            fs::write(e.root.join("settings.json"), json!({"chat.wake_coalesce_s": 0, "hooks.devin_unplaced_max_s": bound}).to_string()).unwrap();
+            let answer = hook_post(&duty, &e, "devin:PostToolUse", "").unwrap();
+            settle(&duty, &answer);
+            let said = additional_context(&answer).unwrap_or_default();
+            assert_eq!(said.contains("are you there"), says, "bound {bound}: {said:?}");
+        }
     }
 
     #[test]
@@ -1460,17 +1683,26 @@ mod d6_chat_delivery_quiet {
 
     #[test]
     fn coalesce_held_fyi_bounds_quiet_valid_until_and_delivers_when_ripe() {
-        // chat.wake_coalesce_s is 10 s here, not 2: append_row writes `ts` with format_utc_seconds (whole seconds, truncated),
-        // so a boundary pass that runs a second or more after the append saw a 2 s window already run out and delivered the
-        // young row instead of holding it (5 land-gate reds: job_b9edfc73a97334c231475dda, job_e96b49dafbfa9b4fd04fca51, ...).
-        // The tight window bound is pinned against the test's OWN clock through boundary::hold_until below; the e2e window
-        // stays well under QUIET_TTL_S (30 s), so valid_until still names the ripen instant and never the TTL.
+        // append_row dates the row by the real clock and the pass judges its age by it, so a look a busy box holds back past
+        // the window asks about a row that is ripe by then, and delivers it (land-gate reds job_b9edfc73a97334c231475dda,
+        // job_e96b49dafbfa9b4fd04fca51). The look below counts only when it ended while the row was still young. The tight
+        // window bound is pinned against the test's OWN clock through boundary::hold_until; the e2e window stays well under
+        // QUIET_TTL_S (30 s), so valid_until still names the ripen instant and never the TTL.
         const WINDOW_S: i64 = 10;
-        let e = estate("coalesce-ripe", json!({"chat.wake_coalesce_s": WINDOW_S}));
-        init_empty_room_at_eof(&e.store, "main");
-        init_empty_room_at_eof(&e.store, "ops");
-        append_row(&e.store, "ops", "bob", "[FYI] deploy finished smoothly", "cc0000000001", None);
-        set_cursors_at(&e.store, "ops", 0);
+        let young_look = || {
+            let e = estate("coalesce-ripe", json!({"chat.wake_coalesce_s": WINDOW_S}));
+            init_empty_room_at_eof(&e.store, "main");
+            init_empty_room_at_eof(&e.store, "ops");
+            // Whole seconds, truncated, as the row's ts is: read before the append, so the row is never older than this.
+            let dated = fleetd_infra::time::UtcTimestamp::now().unwrap().unix_parts().0;
+            append_row(&e.store, "ops", "bob", "[FYI] deploy finished smoothly", "cc0000000001", None);
+            set_cursors_at(&e.store, "ops", 0);
+            let (duty, _pass_calls) = open_duty(&e);
+            let ans = hook_post(&duty, &e, "PostToolUse", "toolu_coal_1").unwrap();
+            let young = fleetd_infra::time::UtcTimestamp::now().unwrap().unix_parts().0 < dated + WINDOW_S;
+            young.then_some((e, duty, ans))
+        };
+        let (e, duty, ans1) = (0..10).find_map(|_| young_look()).expect("one look in ten ends while its row is young");
 
         // The window itself, no real-clock race: a row 1 s old is held until it leaves the window; a row past the window
         // is not held. `hold_until` is the predicate the pass judges with (fleetd-chat boundary.rs).
@@ -1496,9 +1728,6 @@ mod d6_chat_delivery_quiet {
             "a row past chat.wake_coalesce_s is not held"
         );
 
-        let (duty, _pass_calls) = open_duty(&e);
-
-        let ans1 = hook_post(&duty, &e, "PostToolUse", "toolu_coal_1").unwrap();
         assert_eq!(additional_context(&ans1), None, "young FYI row should be coalesce-held");
         settle(&duty, &ans1);
 

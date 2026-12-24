@@ -108,6 +108,7 @@ fn json_str_list(arr: &[Value]) -> Vec<String> {
 pub struct SettingsCatalog {
     keys: BTreeMap<String, KeySpec>,
     aliases: HashMap<String, String>,
+    entry_warnings: Vec<String>,
 }
 
 impl SettingsCatalog {
@@ -144,6 +145,12 @@ impl SettingsCatalog {
     pub fn load_json_str(&mut self, source_file: &str, raw: &str) -> Result<(), CatalogError> {
         let parse_err = |msg: String| CatalogError::Parse(format!("{source_file}: {msg}"));
         let doc: Value = serde_json::from_str(raw).map_err(|e| parse_err(e.to_string()))?;
+        self.load_doc(source_file, &doc)
+    }
+
+    /// As [`Self::load_json_str`], for a document already read ([`fleetd_infra::json::compiled_in`]).
+    pub fn load_doc(&mut self, source_file: &str, doc: &Value) -> Result<(), CatalogError> {
+        let parse_err = |msg: String| CatalogError::Parse(format!("{source_file}: {msg}"));
         let Some(keys_obj) = doc.get("keys").and_then(Value::as_object) else {
             return Err(parse_err("missing top-level `keys` object".into()));
         };
@@ -221,6 +228,13 @@ impl SettingsCatalog {
                 source_file: source_file.to_string(),
             };
             Self::validate_spec_value(&spec, &spec.default)?;
+            if let Some(why) =
+                crate::settings::catalog::entry_error(name, &crate::settings::val::from_serde(spec_val))
+            {
+                let msg = format!("{source_file}: {why}");
+                eprintln!("fleetd-store: settings catalog entry warning: {msg}");
+                self.entry_warnings.push(msg);
+            }
             for old in was {
                 self.aliases.insert(old, name.clone());
             }
@@ -251,6 +265,11 @@ impl SettingsCatalog {
 
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
+    }
+
+    /// Non-fatal `catalog::entry_error` warnings recorded during load.
+    pub fn entry_warnings(&self) -> &[String] {
+        &self.entry_warnings
     }
 
     /// Validate a candidate value against the catalog's 7-type schema and bounds.

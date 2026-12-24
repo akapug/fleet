@@ -844,6 +844,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testsupport/thread_io.rs"));
     use std::mem::size_of;
 
     fn table_bytes(cap: usize, slot: usize) -> usize {
@@ -1083,13 +1084,6 @@ mod tests {
         let jpath = txn_pointer(&store, "ops");
         assert!(jpath.exists(), "commit must leave a committed room journal");
 
-        let thread_io = || -> (u64, u64) {
-            let text = fs::read_to_string("/proc/thread-self/io").expect("/proc/thread-self/io");
-            let get = |k: &str| -> u64 {
-                text.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().parse().ok()).expect(k)
-            };
-            (get("rchar:"), get("syscr:"))
-        };
 
         // Immediately after our own commit (write-through!), 50x lock_room should do 0 journal file reads!
         let (r0, s0) = thread_io();

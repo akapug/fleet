@@ -264,8 +264,12 @@ pub(crate) fn fold_minutes(root: &Path, s: &Settings, now: f64, slot: &mut Optio
                 "excluded": excluded, "measured": measured, "why": why}))
 }
 
-pub(crate) fn publish_seat_facts(root: &Path, board: &Value, now: f64, s: &Settings, model_of: &dyn Fn(&str) -> Option<String>) {
+pub(crate) fn publish_seat_facts(root: &Path, board: &Value, now: f64, s: &Settings, model_of: &dyn Fn(&str) -> Option<String>, accounts: Option<&crate::board::AccountReader>) {
     if !root.join(".state").is_dir() { return; }
+    let names: Vec<String> = board["projects"].as_object().into_iter().flatten().flat_map(|(_, v)| v["seats"].as_array().into_iter().flatten())
+        .filter_map(|r| r["seat"].as_str().map(str::to_owned)).collect();
+    let on = accounts.map(|read| read(&names)).unwrap_or_default();
+    let weeks = on.values().any(Result::is_ok).then(|| crate::autoswitch::read_json(&s.path(root, "planner.pace_record"), s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64).ok()).flatten();
     let mut seats = Map::new();
     let offs = crate::offboard::entries(s);
     for rows in board["projects"].as_object().into_iter().flatten().map(|(_, v)| v) {
@@ -281,8 +285,17 @@ pub(crate) fn publish_seat_facts(root: &Path, board: &Value, now: f64, s: &Setti
                 let off = r["family"].as_str().and_then(|f| crate::offboard::hit(&offs, &[f]));
                 let mut row = json!({"family": if off.is_some() { json!("offboarded") } else { r["family"].clone() }, "model": model, "project": r["project"], "role": r["role"], "live": r["live"], "lanes_cap": r["cap"], "lanes_used": r["running"],
                     "lanes_ceiling": measured, "ceiling_source": if measured.is_some() { ev["source"].clone() } else { Value::Null }});
+                row["account"] = match on.get(name) {
+                    Some(Ok((account, how))) => account_fact(weeks.as_ref(), account, how, now),
+                    Some(Err(why)) => json!({"unknown": why}),
+                    None => json!({"unknown": "no reader of its login is bound on this front"}),
+                };
                 if let Some(o) = off {
                     row["offboarded"] = json!({"meter": o.meter, "why": o.why, "was_family": r["family"]});
+                }
+                if r["step_at"].is_number() {
+                    row["step_from"] = r["step_from"].clone();
+                    row["step_at"] = r["step_at"].clone();
                 }
                 seats.insert(name.into(), row);
             }
@@ -291,20 +304,45 @@ pub(crate) fn publish_seat_facts(root: &Path, board: &Value, now: f64, s: &Setti
     write_seat_facts(root, seats, Map::new(), None, now, now);
 }
 
+/// A seat's `account` as published: the pace record's own shortened label (the address itself is never written), when and how
+/// it was verified, and what is left of its week, null when the pace record has no fresh reading of it.
+fn account_fact(pace: Option<&Value>, account: &str, how: &str, now: f64) -> Value {
+    let key = crate::autoswitch::rule::measured_key(account);
+    let row = pace.and_then(|doc| doc["families"]["anthropic"]["fold"]["accounts"].as_array()).and_then(|rows| rows.iter().find(|row| row["key"] == key.as_str()));
+    let fresh = pace.is_some_and(|doc| doc["fresh_until"].as_f64().is_some_and(|until| until >= now));
+    let label = row.and_then(|row| row["label"].as_str()).map_or_else(|| {
+        let (name, domain) = account.split_once('@').unwrap_or((account, "UNKNOWN"));
+        format!("{}…@{domain}", name.chars().take(1).collect::<String>())
+    }, str::to_owned);
+    json!({"label": label, "how": how, "verified_at": now, "week_left_pct": row.filter(|row| fresh && row["state"] != "unread").map_or(Value::Null, |row| row["left_pct"].clone())})
+}
+
 /// Each seat's published measured ceiling (`lanes_ceiling`, `ceiling_source`) while the file is within its own
 /// `max_age_s` of `now`; empty when it is missing, unreadable or stale, so an old reading never bounds a spawn.
 pub(crate) fn published_ceilings(root: &Path, now: f64) -> BTreeMap<String, (u64, String)> {
-    let path = root.join(".state/rulehost/seat-facts.json");
-    let Ok((bytes, _)) = read_no_follow(&path, 8 << 20, false) else { return BTreeMap::new() };
-    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else { return BTreeMap::new() };
-    let fresh = doc["at"].as_f64().zip(doc["max_age_s"].as_f64()).is_some_and(|(at, max)| (0.0..=max).contains(&(now - at)));
-    if !fresh {
-        return BTreeMap::new();
-    }
-    doc["seats"].as_object().into_iter().flatten().filter_map(|(name, f)| {
+    fresh_seat_facts(root, now).iter().filter_map(|(name, f)| {
         let lanes = f["lanes_ceiling"].as_u64()?;
         Some((name.clone(), (lanes, f["ceiling_source"].as_str().unwrap_or("the board's measured ceiling").to_owned())))
     }).collect()
+}
+
+/// Each seat's share as the last board gave it, and the one a `capacity.lane_step_max` cut is measured from with its
+/// instant: {seat: (given, from, at)}, from the same fresh file. A seat no board gave a share has none.
+pub(crate) fn published_shares(root: &Path, now: f64) -> BTreeMap<String, (i64, Option<(i64, f64)>)> {
+    fresh_seat_facts(root, now).iter().filter_map(|(name, f)| {
+        let given = f["lanes_ceiling"].as_i64()?;
+        Some((name.clone(), (given, f["step_from"].as_i64().zip(f["step_at"].as_f64()))))
+    }).collect()
+}
+
+/// The seats of seat-facts.json while it is within its own `max_age_s` of `now`; empty when it is missing, unreadable or
+/// stale.
+fn fresh_seat_facts(root: &Path, now: f64) -> Map<String, Value> {
+    let path = root.join(".state/rulehost/seat-facts.json");
+    let Ok((bytes, _)) = read_no_follow(&path, 8 << 20, false) else { return Map::new() };
+    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else { return Map::new() };
+    let fresh = doc["at"].as_f64().zip(doc["max_age_s"].as_f64()).is_some_and(|(at, max)| (0.0..=max).contains(&(now - at)));
+    doc["seats"].as_object().filter(|_| fresh).cloned().unwrap_or_default()
 }
 
 pub(crate) fn publish_seat_facts_error(root: &Path, reason: &str, now: f64) {
@@ -330,7 +368,15 @@ fn write_seat_facts(root: &Path, seats: Map<String, Value>, groups: Map<String, 
     let path = root.join(".state/rulehost/seat-facts.json");
     if let Ok((bytes, _)) = read_no_follow(&path, 8 << 20, false) {
         if let Ok(prev) = fleetd_infra::json::decode::<Value>(&bytes) {
-            if prev["seats"] == next["seats"] && prev["groups"] == next["groups"] && prev["last_error"] == next["last_error"] && prev["at"].as_f64().is_some_and(|a| now - a < 450.0) { return; }
+            // A login verified again at a later minute is no change of a fact.
+            let timeless = |doc: &Value| {
+                let mut seats = doc["seats"].clone();
+                for row in seats.as_object_mut().into_iter().flatten().map(|(_, row)| row) {
+                    if let Some(account) = row["account"].as_object_mut() { account.remove("verified_at"); }
+                }
+                seats
+            };
+            if timeless(&prev) == timeless(&next) && prev["groups"] == next["groups"] && prev["last_error"] == next["last_error"] && prev["at"].as_f64().is_some_and(|a| now - a < 450.0) { return; }
         }
     }
     if let Some(parent) = path.parent() { let _ = fleetd_infra::fs::create_private_dirs(parent); }
@@ -344,6 +390,32 @@ pub const FACTS_PASS_DOC: &str = "the seat-facts publisher: the unfiltered capac
 
 type FoldSlot = Arc<Mutex<Option<(LedgerCursor, MinutesFold)>>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LinkMark {
+    Absent,
+    Symlink {
+        target: PathBuf,
+        resolved: Option<(u64, u64)>,
+    },
+    Other(Option<fleetd_infra::tail::StatKey>),
+}
+
+impl LinkMark {
+    fn of(path: &Path) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(path).unwrap_or_default();
+                let resolved = std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+                Self::Symlink { target, resolved }
+            }
+            Ok(_) => Self::Other(fleetd_infra::tail::stat_key(path).ok().flatten()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::Absent,
+            Err(_) => Self::Other(None),
+        }
+    }
+}
+
 pub(crate) struct FactsPass {
     root: PathBuf,
     sources: crate::board::Sources,
@@ -351,6 +423,7 @@ pub(crate) struct FactsPass {
     go_fold: Arc<crate::goallowance::FoldSlot>,
     resident: Arc<crate::resident::Resident>,
     worker: Option<std::thread::JoinHandle<()>>,
+    watched_link: Option<(PathBuf, LinkMark)>,
 }
 
 impl FactsPass {
@@ -360,14 +433,45 @@ impl FactsPass {
         fleetd_infra::time::safe_duration_secs(Settings::load(root).ok().and_then(|s| s.number("seats.facts_publish_s")).unwrap_or(300.0).clamp(10.0, 900.0))
     }
 
+    fn fleet_home_path(root: &Path) -> Option<PathBuf> {
+        let s = Settings::load(root).ok()?;
+        fleetd_seats::rehome::fleet_home(Some(&json!(s.text("accounts.fleet_home_path"))), root)
+    }
+
+    /// The switched fleet home's link: a switch of its account runs the pass at once, so no seat's facts name the account
+    /// before it for a whole cadence.
+    pub(crate) fn inputs(root: &Path) -> Vec<fleetd_bones::clock::Input> {
+        Self::fleet_home_path(root).into_iter().map(fleetd_bones::clock::Input::File).collect()
+    }
+
     pub(crate) fn new(root: &Path, sources: crate::board::Sources, fold: FoldSlot, go_fold: Arc<crate::goallowance::FoldSlot>, resident: Arc<crate::resident::Resident>) -> Self {
-        Self { root: root.to_path_buf(), sources, fold, go_fold, resident, worker: None }
+        let watched_link = Self::fleet_home_path(root).map(|p| {
+            let mark = LinkMark::of(&p);
+            (p, mark)
+        });
+        Self { root: root.to_path_buf(), sources, fold, go_fold, resident, worker: None, watched_link }
     }
 }
 
 impl Body for FactsPass {
+    fn wants(&mut self, trigger: &str) -> bool {
+        let Some(raw) = trigger.strip_prefix("file:") else {
+            return true;
+        };
+        let path = Path::new(raw);
+        let now = LinkMark::of(path);
+        if self.watched_link.as_ref().is_some_and(|(p, prev)| p == path && *prev == now) {
+            return false;
+        }
+        self.watched_link = Some((path.to_path_buf(), now));
+        true
+    }
+
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         ctx.wake_in(Self::first(&self.root));
+        if let Some((path, mark)) = &mut self.watched_link {
+            *mark = LinkMark::of(path);
+        }
         if self.worker.as_ref().is_some_and(|w| !w.is_finished()) {
             return Outcome::Failed("the last seat-facts board pass is still running; none started".into());
         }
@@ -376,10 +480,12 @@ impl Body for FactsPass {
         }
         let (root, sources, fold, go_fold, resident) = (self.root.clone(), self.sources.clone(), Arc::clone(&self.fold), Arc::clone(&self.go_fold), Arc::clone(&self.resident));
         let spawned = std::thread::Builder::new().name("seat-facts".into()).spawn(move || {
-            let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
-            let verb = crate::Verb { state_root: &root, caller: crate::Caller::default(), stdin: None, now, sources: &sources, deadline: None };
-            let held = resident.held();
-            let _ = crate::board::serve_held(&verb, &["--json".to_owned()], Some(Arc::clone(&fold)), Some(held.pace.held.clone()), Some(Arc::clone(&go_fold)), None);
+            fleetd_infra::dutyio::fold("seat-facts", || {
+                let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
+                let verb = crate::Verb { state_root: &root, caller: crate::Caller::default(), stdin: None, now, sources: &sources, deadline: None };
+                let held = resident.held();
+                let _ = crate::board::serve_held(&verb, &["--json".to_owned()], Some(Arc::clone(&fold)), Some(held.pace.held.clone()), Some(Arc::clone(&go_fold)), None);
+            });
         });
         match spawned {
             Ok(w) => {
@@ -417,13 +523,38 @@ mod audit18_fail_open_state_tests {
             {"seat": "q", "cap": 4, "running": 1, "effective_cap": 4,
              "effective_cap_evidence": {"source": "authorized cap 4", "fallback": true}},
             {"seat": "u", "cap": 3, "running": 0, "effective_cap": null, "effective_cap_evidence": {"source": null}}]}}});
-        publish_seat_facts(&dir, &board, now, &Settings::from_doc(Map::new()), &|_| None);
+        publish_seat_facts(&dir, &board, now, &Settings::from_doc(Map::new()), &|_| None, None);
         let read = published_ceilings(&dir, now + 60.0);
         let stale = published_ceilings(&dir, now + 3600.0);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(read.get("h"), Some(&(2, "mode claude SIP: 12 lanes for 6 seats".to_owned())), "{read:?}");
         assert!(!read.contains_key("q") && !read.contains_key("u"), "a fallback or unread ceiling is not a measured one: {read:?}");
         assert!(stale.is_empty(), "a publication past its max_age_s bounds nothing: {stale:?}");
+    }
+
+    /// Each seat's own account is published by its label, when and how it was verified, with what is left of its week; one
+    /// that is not proven is UNKNOWN with why. The address never reaches the file.
+    #[test]
+    fn a_seats_verified_account_is_published_by_label_and_an_unproven_one_is_unknown() {
+        let dir = std::env::temp_dir().join(format!("usagefold-account-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let (now, s) = (1_700_000_000.0, Settings::load(&dir).unwrap());
+        let key = crate::autoswitch::rule::measured_key("someone@example.com");
+        std::fs::write(s.path(&dir, "planner.pace_record"), json!({"ts": now, "fresh_until": now + 60.0, "families": {"anthropic": {"fold": {"accounts": [
+            {"key": key, "label": "s…@example.com", "state": "fresh", "left_pct": 37.0}]}}}}).to_string()).unwrap();
+        let board = json!({"projects": {"p": {"seats": [{"seat": "a", "cap": 1}, {"seat": "b", "cap": 1}]}}});
+        let read: crate::board::AccountReader = Arc::new(|_: &[String]| BTreeMap::from([
+            ("a".to_owned(), Ok(("someone@example.com".to_owned(), "its process started after its home moved".to_owned()))),
+            ("b".to_owned(), Err("its process started before that".to_owned())),
+        ]));
+        publish_seat_facts(&dir, &board, now, &s, &|_| None, Some(&read));
+        let raw = std::fs::read_to_string(dir.join(".state/rulehost/seat-facts.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(doc["seats"]["a"]["account"], json!({"label": "s…@example.com", "how": "its process started after its home moved", "verified_at": now, "week_left_pct": 37.0}));
+        assert_eq!(doc["seats"]["b"]["account"], json!({"unknown": "its process started before that"}));
+        assert!(!raw.contains("someone@"), "{raw}");
     }
 
     #[test]
@@ -442,5 +573,68 @@ mod audit18_fail_open_state_tests {
             after, "{corrupt-seat-facts",
             "publish_seat_facts_error must not wipe corrupt/unreadable seat-facts.json with empty seats"
         );
+    }
+
+    #[test]
+    fn facts_pass_ignores_target_dir_writes_but_wakes_on_symlink_retarget() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!(
+            "usagefold-link-wants-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let profile_a = dir.join("profile-a");
+        let profile_b = dir.join("profile-b");
+        std::fs::create_dir_all(&profile_a).unwrap();
+        std::fs::create_dir_all(&profile_b).unwrap();
+        let link = dir.join("fleet-claude-home");
+        symlink(&profile_a, &link).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({ "accounts.fleet_home_path": link.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+
+        let fold: FoldSlot = Arc::new(Mutex::new(None));
+        let go_fold: Arc<crate::goallowance::FoldSlot> = Arc::new(Mutex::new(None));
+        let resident = Arc::new(crate::resident::Resident::start(&dir));
+        let mut pass = FactsPass::new(&dir, crate::board::Sources::default(), fold, go_fold, resident);
+        let trigger = format!("file:{}", link.display());
+
+        // Routine Claude write inside profile-a changes the target dir's mtime/ctime/size, NOT the symlink.
+        std::fs::write(profile_a.join(".claude.json"), r#"{"numStartups":1}"#).unwrap();
+        assert!(
+            !pass.wants(&trigger),
+            "writes inside the symlink target dir must not trigger seat-facts on 30s revalidate"
+        );
+        // Repeated revalidate wakes stay suppressed.
+        std::fs::write(profile_a.join(".claude.json.2"), r#"{"numStartups":2}"#).unwrap();
+        assert!(!pass.wants(&trigger), "repeated writes inside target dir must stay suppressed");
+
+        // Non-file triggers (deadline / asked) always run.
+        assert!(pass.wants("deadline"));
+        assert!(pass.wants("asked"));
+
+        // Actual account switch: atomically retarget the symlink to profile-b -> MUST wake immediately.
+        let tmp_link = dir.join(".fleet-claude-home.tmp");
+        symlink(&profile_b, &tmp_link).unwrap();
+        std::fs::rename(&tmp_link, &link).unwrap();
+        assert!(
+            pass.wants(&trigger),
+            "retargeting fleet-claude-home to another profile dir must wake seat-facts immediately"
+        );
+        // Once observed, further writes inside profile-b are suppressed again.
+        std::fs::write(profile_b.join(".claude.json"), r#"{"numStartups":1}"#).unwrap();
+        assert!(
+            !pass.wants(&trigger),
+            "writes inside the new target dir must not re-trigger seat-facts"
+        );
+
+        // Unlinking the symlink must also wake.
+        std::fs::remove_file(&link).unwrap();
+        assert!(pass.wants(&trigger), "unlinking fleet-claude-home must wake seat-facts");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,6 +9,7 @@ pub mod follow;
 pub mod graph;
 pub mod land;
 pub(crate) mod picture;
+pub mod project;
 pub mod public_copy;
 pub(crate) mod review;
 pub mod scrub;
@@ -58,6 +59,13 @@ pub struct ReplaceRule {
     pub from: String,
     pub why: String,
     #[serde(default)] pub edits: Vec<ReplaceEdit>,
+    /// The file is JSONL, held as itself, and only these fields of its rows ship.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub project: Option<project::RowProjection>,
+}
+
+impl ReplaceRule {
+    /// Whether the shipped bytes are made here, not another tracked file's as they stand.
+    fn makes_bytes(&self) -> bool { self.project.is_some() || !self.edits.is_empty() }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,8 +151,11 @@ impl ExportManifest {
         if m.replace.iter().any(|r| r.edits.iter().any(|e| e.count.is_none() || e.find == e.replace)) {
             return Err(ReleaseError::ManifestInvalid(format!("{MANIFEST_PATH}: replace edits require a count and must change bytes")));
         }
-        if m.replace.iter().any(|r| r.path == r.from && r.edits.is_empty()) {
-            return Err(ReleaseError::ManifestInvalid(format!("{MANIFEST_PATH}: same-path replacements require at least one edit")));
+        if m.replace.iter().any(|r| r.path == r.from && !r.makes_bytes()) {
+            return Err(ReleaseError::ManifestInvalid(format!("{MANIFEST_PATH}: same-path replacements require at least one edit or a projection")));
+        }
+        if m.replace.iter().any(|r| r.project.as_ref().is_some_and(|p| !r.edits.is_empty() || !p.valid())) {
+            return Err(ReleaseError::ManifestInvalid(format!("{MANIFEST_PATH}: a projection requires fields to keep, marks on kept fields with a lowercase SHA-256 and start < end, and no edits")));
         }
         if m.gated_omissions.iter().any(|r| r.path.is_empty() || r.key.is_empty() || r.expected || r.why.trim().is_empty()) {
             return Err(ReleaseError::ManifestInvalid(format!(r#"{MANIFEST_PATH}: "gated_omissions" must be [{{"path", "key", "expected": false, "why"}}]"#)));
@@ -372,7 +383,33 @@ pub fn validate_local_bare_target(target: &str, source_repo: &Path) -> Result<Pa
 }
 
 pub(crate) fn rule_covers(rule: &str, path: &str) -> bool {
-    if rule.ends_with('/') { path.starts_with(rule) } else { path == rule || crate::export_pieces::rule_matches(rule, path) }
+    if rule.ends_with('/') { path.starts_with(rule) } else { path == rule || glob_match(rule.as_bytes(), path.as_bytes()) }
+}
+
+/// `*` matches any run of characters, slashes too, and `?` one byte.
+fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == b'?' || pat[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star_p = Some(p);
+            star_t = t;
+            p += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
 }
 
 /// Evaluate manifest rules: most specific (longest pattern) wins; exclude wins ties.
@@ -542,7 +579,7 @@ fn collect_pre_replace_oids(
         }
     };
     for row in &manifest.replace {
-        if !row.edits.is_empty() {
+        if row.makes_bytes() {
             if let Some(entry) = by_path.get(&row.from) {
                 add(entry);
             }
@@ -1053,7 +1090,7 @@ where
                 let included = decided.get(&row.from).map(|(kept, _)| *kept);
                 let stale = |detail: &str| ScrubFinding::new(ScrubClass::StaleRule,
                     scrub::mask_sensitive(&row.path, lists.names_slice(), lists.needles_slice()), detail);
-                if row.path == row.from {
+                if row.path == row.from && row.project.is_none() {
                     if included != Some(true) {
                         refusals.push(stale("same-path replacement requires an included file"));
                         continue;
@@ -1062,12 +1099,16 @@ where
                     refusals.push(ScrubFinding::new(ScrubClass::ReplaceShipsSource, &row.from, format!("is shipped at {}, so it must be excluded as itself", row.path)));
                     continue;
                 }
-                if row.edits.is_empty() {
+                if !row.makes_bytes() {
                     kept.insert(row.path.clone(), src_entry.clone());
                 } else if src_entry.kind != "blob" || !matches!(src_entry.mode.as_str(), "100644" | "100755") {
                     refusals.push(stale("replace edits require a regular file"));
                 } else if let Some(body) = blobs.get(&src_entry.oid) {
-                    match apply_replace_edits(row, body, manifest.max_file_bytes) {
+                    let made = match &row.project {
+                        Some(rows) => rows.apply(body, manifest.max_file_bytes),
+                        None => apply_replace_edits(row, body, manifest.max_file_bytes),
+                    };
+                    match made {
                         Ok(edited) => replacement_synth.push((row.path.clone(), src_entry.mode.clone(), edited)),
                         Err(err) => refusals.push(stale(&err)),
                     }
@@ -1147,7 +1188,7 @@ where
         warnings.push(format!("dropped {targets_dropped} [[test]] target(s) whose path the export does not ship from {shown}; what ships declares only the test files it carries"));
     }
 
-    let private_policy = !manifest.reviewed_name_spans.is_empty() || manifest.replace.iter().any(|r| !r.edits.is_empty());
+    let private_policy = !manifest.reviewed_name_spans.is_empty() || manifest.replace.iter().any(ReplaceRule::makes_bytes);
     if private_policy && kept.values().any(|entry| entry.oid == manifest_entry.oid) {
         return Err(ReleaseError::ManifestInvalid(format!("{MANIFEST_PATH}: source-only review policy would ship")));
     }
@@ -1335,6 +1376,7 @@ mod tests {
                 ReplaceEdit { find: "alpha-next".to_owned(), replace: "ops-next".to_owned(), count: Some(1) },
                 ReplaceEdit { find: "alpha".to_owned(), replace: "ops".to_owned(), count: Some(1) },
             ],
+            project: None,
         };
         assert_eq!(apply_replace_edits(&row, b"alpha-next alpha", 16).unwrap(), b"ops-next ops");
         let missing = ReplaceRule { edits: vec![ReplaceEdit { find: "absent".to_owned(), replace: "x".to_owned(), count: None }], ..row };
@@ -1353,6 +1395,7 @@ mod tests {
             edits: [name, &upper].into_iter().map(|s| ReplaceEdit {
                 find: s.into(), replace: "node".into(), count: Some(1),
             }).collect(),
+            project: None,
         };
         let input = format!("{file} {name} {upper}_X {upper} pre_{name} {name}2 é{name} {name}λ");
         let expected = format!("{file} node {upper}_X node pre_{name} {name}2 é{name} {name}λ");
@@ -1367,6 +1410,7 @@ mod tests {
                 ReplaceEdit { find: "a".into(), replace: "bb".into(), count: Some(2) },
                 ReplaceEdit { find: "bb".into(), replace: "a".into(), count: Some(2) },
             ],
+            project: None,
         };
         assert!(apply_replace_edits(&row, b"a a", 4).unwrap_err().contains("size limit"));
         assert!(apply_replace_edits(&row, b"a a", 5).unwrap_err().contains("unchanged"));

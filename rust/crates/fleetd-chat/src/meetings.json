@@ -10,7 +10,7 @@
     },
     "meeting.quote_rule": {
       "default": true,
-      "doc": "whether a meeting opened on one commit (`invite --tip SHA`) throws out a numbered finding that quotes no line of that change in backticks before it posts, and says how many it dropped. Moved from fab preread's citation check: it is what made cheap readers' findings usable. A meeting with no tip is never checked. Stamped into the seed; a team sets its own (scope project). Read by fleetd.meeting at invite; docs/meetings.md",
+      "doc": "whether a meeting opened on one commit (`invite --tip SHA`) marks a numbered finding that quotes no line of that change in backticks in the row it posts, cutting nothing, and tells the writer how many. Moved from fab preread's citation check: it is what made cheap readers' findings usable. A meeting with no tip is never checked. Stamped into the seed; a team sets its own (scope project). Read by fleetd.meeting at invite; docs/meetings.md",
       "scope": "project",
       "type": "bool"
     },
@@ -57,7 +57,7 @@
     },
     "meeting.stall_wakes": {
       "default": 2,
-      "doc": "how many wakes one stall gets from fleetd's timer before the meeting is left to read abandoned. The first @-wakes the seat whose move it is (or, when it is resting or has no live beacon, the other side, saying so); each later one invites one live seat with room from the capacity memos. 0 turns the wakes off; `recv` and `status` still read the stall (read by fleetd.chatread.stallwake at each pass; docs/meetings.md)",
+      "doc": "how many wakes one stall gets from fleetd's timer before the meeting is left to read abandoned. The first @-wakes the seat whose move it is (or, when it is resting or has no live beacon, the other side, saying so); each later one invites one live seat with room from the capacity memos, only of the meeting's own project (none readable: nobody is asked and the row says so); a machine sender is never waited for. 0 turns the wakes off; `recv` and `status` still read the stall (read by fleetd.chatread.stallwake at each pass; docs/meetings.md)",
       "max": 10,
       "min": 0,
       "type": "int"

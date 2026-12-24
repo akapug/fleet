@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use fleetd_infra::fs::configwrite::expand_path;
 use fleetd_infra::fs::open_no_follow;
+use fleetd_seats::state::{self, Facts, Verdict};
+use fleetd_seats::Fact;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -76,110 +78,98 @@ impl Check {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SeatFacts {
-    #[serde(default)]
-    pub retired: bool,
-    #[serde(default)]
-    pub archived: bool,
-    #[serde(default)]
-    pub program: String,
-    #[serde(default)]
-    pub listener: Option<String>,
-    #[serde(default)]
-    pub listener_detail: Option<String>,
-    #[serde(default)]
-    pub hookless: bool,
-    #[serde(default)]
-    pub turn: Option<String>,
-    #[serde(default)]
-    pub turn_detail: Option<String>,
-    #[serde(default)]
-    pub answered: Option<String>,
-    #[serde(default)]
-    pub answered_detail: Option<String>,
-    #[serde(default)]
-    pub worktree: Option<String>,
-    #[serde(default)]
-    pub state: Option<String>,
-    #[serde(default)]
-    pub state_reason: Option<String>,
-}
+/// The remedy a seat with no waiter answers, whatever ended its last turn: one class, its text naming the seat's own arm.
+const WAITER_REMEDY: &str = "waiter re-arm";
 
-pub fn seat_waiter_check(facts: &SeatFacts) -> Check {
-    let program_read = !facts.retired && !facts.archived;
-    let turn = facts.turn.as_deref();
-    if program_read && facts.program == UNKNOWN {
-        Check::say("waiter", UNKNOWN, "its program did not read")
-    } else if facts.program != "running" {
-        Check::say("waiter", NA, "not running")
-    } else if facts.listener.as_deref() == Some("armed") {
-        Check::say("waiter", OK, facts.listener_detail.as_deref().unwrap_or("armed"))
-    } else if facts.listener.as_deref() == Some(UNKNOWN) {
-        Check::say("waiter", UNKNOWN, facts.listener_detail.as_deref().unwrap_or("the waiter census did not read"))
-    } else if facts.hookless {
-        Check::say("waiter", NA, "no hook: woken only by a pane line, so no waiter is owed")
-    } else if turn == Some("mid") {
-        Check::say("waiter", NA, format!("no waiter while it takes a turn ({})", facts.turn_detail.as_deref().unwrap_or("mid-turn")))
-    } else if matches!(turn, Some("between" | "errored")) {
-        Check::new("waiter", FAULT, "between turns with no armed waiter", "relaunch or wake the seat so its waiter re-arms", None)
-    } else {
-        Check::say("waiter", UNKNOWN, format!("no live waiter, and whether it is between turns does not read ({})", facts.turn_detail.as_deref().unwrap_or("turn unread")))
+pub fn program_checks(seat: &str, read: &Result<(Verdict, Facts), String>, arm: &str) -> Vec<Check> {
+    match read {
+        Ok((verdict, facts)) => vec![state_check(seat, verdict), waiter_check(facts, arm), hooks_check(seat, facts)],
+        Err(why) => ["state", "waiter", "hooks"].into_iter().map(|name| Check::unknown(name, why.as_str())).collect(),
     }
 }
 
-/// Evaluate all checks for one seat from its `SeatFacts`.
-pub fn check_seat(seat: &str, facts: &SeatFacts) -> Vec<Check> {
-    let mut out = Vec::new();
-    let state_word = facts.state.as_deref().unwrap_or(if facts.retired {
-        "Retired"
-    } else if facts.archived {
-        "Archived"
-    } else if facts.program == "running" {
-        "Idle"
-    } else if facts.program == UNKNOWN {
-        UNKNOWN
-    } else {
-        "Stopped"
-    });
-    let state_reason = facts.state_reason.as_deref().unwrap_or(if state_word == UNKNOWN { "program unread" } else { "measured" });
-    let state_detail = format!("{state_word}: {state_reason}");
-    out.push(match state_word {
-        "Crashed" => Check::new("state", FAULT, state_detail, "resume it on its session", Some(format!("fleet seat resume {seat}"))),
-        UNKNOWN => Check::new("state", UNKNOWN, state_detail, format!("`fleet seat state {seat}` names the fact that did not read"), None),
-        _ => Check::say("state", OK, state_detail),
-    });
+fn state_check(seat: &str, verdict: &Verdict) -> Check {
+    const NAME: &str = "state";
+    let detail = format!("{}: {}", verdict.state, verdict.reason);
+    match verdict.state {
+        state::CRASHED => Check::new(NAME, FAULT, detail, "resume it on its session", Some(format!("fleet seat resume {seat}"))),
+        state::UNKNOWN => Check::new(NAME, UNKNOWN, detail, format!("`fleet seat state {seat}` names the fact that did not read"), None),
+        _ => Check::say(NAME, OK, detail),
+    }
+}
 
-    out.push(seat_waiter_check(facts));
+/// Whether the seat's program did not read.
+fn program_unread(facts: &Facts) -> bool {
+    let set = |fact: &Fact| fact.is_read() && fact.truthy();
+    !facts.program.is_read() && !set(&facts.retired) && !set(&facts.archived)
+}
 
-    out.push(if facts.program != "running" {
-        Check::say("hooks", NA, "not running")
-    } else if facts.hookless {
-        Check::say("hooks", NA, "no hook: its harness installs no fleet hook host")
-    } else if facts.turn.as_deref() != Some("mid") {
-        if matches!(facts.turn.as_deref(), Some("between" | "errored")) {
-            Check::say("hooks", NA, "between turns: an idle seat makes no calls to see")
-        } else {
-            Check::say("hooks", UNKNOWN, format!("whether it is in a turn does not read ({})", facts.turn_detail.as_deref().unwrap_or("turn unread")))
+/// Whether a wake can reach the seat between its turns. A seat held on purpose owes no waiter.
+fn waiter_check(facts: &Facts, arm: &str) -> Check {
+    const NAME: &str = "waiter";
+    let set = |fact: &Fact| fact.is_read() && fact.truthy();
+    let detail = |key: &str| facts.details.get(key).map(String::as_str);
+    let running = facts.program.as_word() == Some(state::RUNNING);
+    let listener = facts.listener.as_word();
+    if !(running && listener == Some(state::LISTENER_ARMED)) {
+        let holds = [("paused", &facts.paused), ("frozen", &facts.frozen), ("park", &facts.park)];
+        if let Some((key, _)) = holds.into_iter().find(|(_, fact)| set(fact)) {
+            return Check::say(NAME, NA, format!("held on purpose: {}", detail(key).unwrap_or(key)));
         }
-    } else {
-        let detail = facts.answered_detail.as_deref();
-        match facts.answered.as_deref() {
-            Some("true") => Check::say("hooks", OK, detail.unwrap_or("its hooks saw a call")),
-            Some(UNKNOWN) | None => Check::say("hooks", UNKNOWN, detail.unwrap_or("its hook record does not read")),
-            _ => Check::new(
-                "hooks",
-                FAULT,
-                format!("in a turn and its hooks are not answering: {}", detail.unwrap_or("no recent call")),
-                "`fleet hooks status` names the wiring; a relaunch re-binds its hooks",
-                Some(format!("fleet seat relaunch {seat}")),
-            ),
-        }
-    });
+    }
+    if program_unread(facts) {
+        return Check::unknown(NAME, "its program did not read");
+    }
+    if !running {
+        return Check::say(NAME, NA, "not running");
+    }
+    if set(&facts.hookless) {
+        return Check::say(NAME, NA, "no hook: woken only by a pane line, so no waiter is owed");
+    }
+    match listener {
+        Some(state::LISTENER_ARMED) => return Check::say(NAME, OK, detail("listener").unwrap_or("armed")),
+        Some(state::LISTENER_NONE) => {}
+        _ => return Check::unknown(NAME, detail("listener").unwrap_or("the waiter census did not read")),
+    }
+    let why = match facts.turn.as_word() {
+        Some(state::TURN_MID) => return Check::say(NAME, NA, "no live waiter while it takes a turn"),
+        Some(state::TURN_BETWEEN) => "no live waiter between turns".to_owned(),
+        Some(state::TURN_JAMMED) => "no live waiter; the turn is jammed".to_owned(),
+        Some(state::TURN_ERRORED) => format!("no live waiter; {}", detail("turn").unwrap_or("the last turn ended on an error")),
+        _ => return Check::unknown(NAME, format!("no live waiter, and whether it is between turns does not read ({})", detail("turn").unwrap_or("turn unread"))),
+    };
+    Check::new(NAME, FAULT, why, format!("from the seat's top-level conversation, re-arm with {arm}"), None).remedy_class(WAITER_REMEDY)
+}
 
-    out.push(worktree_check(seat, facts.worktree.as_deref()));
-
-    guard_check_names(out)
+/// Whether the seat's hooks answer in a turn: a guard whose hook is dead refuses nothing.
+fn hooks_check(seat: &str, facts: &Facts) -> Check {
+    const NAME: &str = "hooks";
+    let detail = |key: &str| facts.details.get(key).map(String::as_str);
+    if program_unread(facts) {
+        return Check::unknown(NAME, "its program did not read");
+    }
+    if facts.program.as_word() != Some(state::RUNNING) {
+        return Check::say(NAME, NA, "not running");
+    }
+    if facts.hookless.is_read() && facts.hookless.truthy() {
+        return Check::say(NAME, NA, "no hook: its harness installs no fleet hook host");
+    }
+    match facts.turn.as_word() {
+        Some(state::TURN_MID) => {}
+        Some(turn) if state::ENDED_TURNS.contains(&turn) => return Check::say(NAME, NA, "between turns: an idle seat makes no calls to see"),
+        _ => return Check::unknown(NAME, format!("whether it is in a turn does not read ({})", detail("turn").unwrap_or("turn unread"))),
+    }
+    match facts.answered {
+        Fact::Bool(true) => Check::say(NAME, OK, detail("answered").unwrap_or("its hooks saw a call")),
+        Fact::Unknown => Check::unknown(NAME, detail("answered").unwrap_or("its hook record does not read")),
+        _ => Check::new(
+            NAME,
+            FAULT,
+            format!("in a turn and its hooks are not answering: {}", detail("answered").unwrap_or("no recent call")),
+            "`fleet hooks status` names the wiring; a relaunch re-binds its hooks",
+            Some(format!("fleet seat relaunch {seat}")),
+        ),
+    }
 }
 
 pub fn worktree_check(seat: &str, tree: Option<&str>) -> Check {
@@ -217,8 +207,8 @@ pub fn wall_park_check(seat: &str, record: &Map<String, Value>) -> Check {
     }
 }
 
-pub const UNBUILT_SEAT_CHECKS: [&str; 17] = [
-    "state", "boot brief", "waiter", "hooks", "roster", "launch env", "proxy", "hook pin", "mcp", "hook paths",
+pub const UNBUILT_SEAT_CHECKS: [&str; 14] = [
+    "boot brief", "roster", "launch env", "proxy", "hook pin", "mcp", "hook paths",
     "permission rules", "settings", "permission mode", "unanswered hooks", "skills", "saved session", "harness",
 ];
 
@@ -462,7 +452,7 @@ pub fn project_check(seat: &str, record: &Map<String, Value>, running: &dyn Fn()
     let word = |key: &str| record.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let (project, tree) = (word("project"), word("worktree"));
     let Some(project) = project else {
-        if !fleetd_bones::idleseat::build_slot(record.get("role")) || !running() {
+        if !fleetd_bones::seat_passes::is_build_slot(record.get("role").and_then(Value::as_str)) || !running() {
             return Check::say(NAME, NA, "its record names no project");
         }
         let derived = tree.filter(|_| projects.is_ok()).and_then(derive);

@@ -2,7 +2,7 @@
 use crate::fold::{assistant_texts, content, goal_evidence, is_human, is_kept_note, is_midturn, owned_goal, MARK};
 use fleetd_infra::json::truthy_opt as truthy;
 use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
@@ -102,11 +102,28 @@ pub fn verify_with_condensed(
     condensed_replies: &BTreeSet<String>,
     condensed_owners: &BTreeSet<String>,
 ) -> Result<(Counts, Vec<Violation>), String> {
-    verify_windowed(path, 0, size, fold, w, condensed_replies, condensed_owners)
+    verify_windowed(path, 0, size, fold, w, condensed_replies, condensed_owners, &BTreeMap::new())
 }
 
-/// Like [`verify_with_condensed`], over the bytes `[start, end)` of `path`: the tail window an over-bound fold read
-/// (foldprocess::snapshot_tail). Every reported line number counts from 1 within the window.
+/// The tombstone a source record's fold must carry verbatim, when the fold's withdrawal pass
+/// (crate::foldwithdraw) replaced its text: looked up by the same ids the pass matched — `uuid`,
+/// `promptId`, and a mid-turn delivery's `attachment.delivery_id` (the id an owner-words row is
+/// named by).
+fn withdrawn_tombstone<'a>(s: &Value, withdrawn: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    for key in ["uuid", "promptId"] {
+        if let Some(t) = str_of(s, key).and_then(|id| withdrawn.get(id)) {
+            return Some(t.as_str());
+        }
+    }
+    s.get("attachment")
+        .and_then(|a| a.get("delivery_id"))
+        .and_then(Value::as_str)
+        .and_then(|id| withdrawn.get(id))
+        .map(String::as_str)
+}
+
+/// Like [`verify_with_condensed`], over the bytes `[start, end)` of `path`: the tail window an over-bound fold read (foldprocess::snapshot_tail).
+#[allow(clippy::too_many_arguments)]
 pub fn verify_windowed(
     path: &Path,
     start: u64,
@@ -115,6 +132,7 @@ pub fn verify_windowed(
     w: &Walked<'_>,
     condensed_replies: &BTreeSet<String>,
     condensed_owners: &BTreeSet<String>,
+    withdrawn: &BTreeMap<String, String>,
 ) -> Result<(Counts, Vec<Violation>), String> {
     let by: HashMap<&str, &Value> = fold.iter().filter_map(|d| str_of(d, "uuid").filter(|u| !u.is_empty()).map(|u| (u, d))).collect();
     let (mut n, mut bad, mut texts, mut goals) = (Counts::default(), Vec::new(), Vec::new(), Vec::new());
@@ -130,7 +148,12 @@ pub fn verify_windowed(
             if is_human(s) || is_kept_note(s) {
                 let note = is_kept_note(s);
                 if note { n.notes += 1 } else { n.human += 1 }
-                if !note && u.is_some_and(|id| condensed_owners.contains(id)) {
+                if !note && withdrawn_tombstone(s, withdrawn).is_some() {
+                    let tomb = withdrawn_tombstone(s, withdrawn).unwrap();
+                    if f.is_none_or(|f| content(f).and_then(Value::as_str) != Some(tomb)) {
+                        bad.push(("human".to_owned(), Value::from(line)));
+                    }
+                } else if !note && u.is_some_and(|id| condensed_owners.contains(id)) {
                     let id = u.unwrap();
                     if f.is_none_or(|f| !valid_condensed_marker(content(f).and_then(Value::as_str), w.source_id, id)) {
                         bad.push(("human".to_owned(), Value::from(line)));
@@ -140,7 +163,21 @@ pub fn verify_windowed(
                 }
             } else if is_midturn(s) {
                 n.midturn += 1;
-                if u.is_some_and(|id| condensed_owners.contains(id)) {
+                if let Some(tomb) = withdrawn_tombstone(s, withdrawn) {
+                    let ok = f.is_some_and(|f| {
+                        let mut want_att = s.get("attachment").cloned().unwrap_or(Value::Null);
+                        if let Some(a) = want_att.as_object_mut() {
+                            a.insert("prompt".into(), Value::String(tomb.to_owned()));
+                        }
+                        f.get("attachment") == Some(&want_att)
+                            && f.get("rendered").and_then(Value::as_array).is_some_and(|a| {
+                                a.len() == 1 && a[0].get("content").and_then(Value::as_str) == Some(tomb)
+                            })
+                    });
+                    if !ok {
+                        bad.push(("midturn".to_owned(), Value::from(line)));
+                    }
+                } else if u.is_some_and(|id| condensed_owners.contains(id)) {
                     let id = u.unwrap();
                     let ok = f.is_some_and(|f| {
                         f.get("attachment") == s.get("attachment")
@@ -182,7 +219,15 @@ pub fn verify_windowed(
             return;
         }
         n.assistant_text += 1;
-        if condensed_replies.contains(u) {
+        if let Some(tomb) = withdrawn_tombstone(s, withdrawn) {
+            let ok = f.is_some_and(|f| {
+                let blocks = assistant_texts(f);
+                blocks.len() == 1 && blocks[0].get("text").and_then(Value::as_str) == Some(tomb)
+            });
+            if !ok {
+                texts.push(("assistant text".to_owned(), Value::from(line)));
+            }
+        } else if condensed_replies.contains(u) {
             let ok = f.is_some_and(|f| {
                 let blocks = assistant_texts(f);
                 blocks.len() == 1 && valid_condensed_marker(blocks[0].get("text").and_then(Value::as_str), w.source_id, u)

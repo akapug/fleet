@@ -138,9 +138,34 @@ func chatValidFabTargetName(s string) bool {
 	return true
 }
 
+// chatMeldVerb returns the first meld subcommand word in args, skipping leading
+// transport and common meld flags (--sock, --key-file, --timeout, --body-file,
+// --seat, --room, --stdin). Returns "" if none precedes `--` or another flag.
+func chatMeldVerb(args []string) string {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--":
+			return ""
+		case "--sock", "--key-file", "--timeout", "--body-file", "--seat", "--room":
+			i++
+			continue
+		case "--stdin":
+			continue
+		}
+		if strings.HasPrefix(args[i], "-") {
+			return ""
+		}
+		return args[i]
+	}
+	return ""
+}
+
 // chatMeldTarget extracts explicit local foreign-repository target flags (--project, --fabd-repo)
-// before any `--` literal separator, leaving all other words untouched.
+// before any `--` literal separator, leaving all other words untouched. On `meld cases`, `--project`
+// is a server-side filter flag rather than a foreign fab target binding, so it passes through
+// untouched while `--fabd-repo` is still extracted (and refused).
 func chatMeldTarget(args []string) ([]string, chatFabScope, error) {
+	keepProject := chatMeldVerb(args) == "cases"
 	kept := make([]string, 0, len(args))
 	var scope chatFabScope
 	var sawProject, sawRepo bool
@@ -152,14 +177,21 @@ func chatMeldTarget(args []string) ([]string, chatFabScope, error) {
 		}
 		var flagName, val string
 		switch {
-		case word == "--project":
+		case !keepProject && word == "--project":
 			if i+1 >= len(args) {
 				return nil, chatFabScope{}, fmt.Errorf("--project wants a project name")
 			}
 			i++
 			flagName, val = "--project", args[i]
-		case strings.HasPrefix(word, "--project="):
+		case !keepProject && strings.HasPrefix(word, "--project="):
 			flagName, val = "--project", strings.TrimPrefix(word, "--project=")
+		case keepProject && word == "--project":
+			kept = append(kept, word)
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+				kept = append(kept, args[i])
+			}
+			continue
 		case word == "--fabd-repo":
 			if i+1 >= len(args) {
 				return nil, chatFabScope{}, fmt.Errorf("--fabd-repo wants a repository name")

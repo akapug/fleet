@@ -121,6 +121,7 @@ impl Image {
 
 // Publish a complete file without replacing a racing writer. Only our own
 // scratch name is ever removed on a failed publish.
+// writes: fleet's own
 pub(super) fn publish(path: &Path, bytes: &[u8], mode: u32) -> io::Result<Image> {
     let (_dir, child) = pinned(path)?;
     let temp = child.with_file_name(format!(".rename-{}", record::hex_token_pub(16)));
@@ -140,6 +141,7 @@ pub(super) fn publish(path: &Path, bytes: &[u8], mode: u32) -> io::Result<Image>
 
 // Claim the entry before deleting it. If a writer won the interval between
 // verification and rename, put its entry back without replacing another one.
+// writes: fleet's own
 fn remove(path: &Path, expected: &Image) -> Result<(), String> {
     expected.verify(path)?;
     let err = |e| format!("{}: {e}", path.display());

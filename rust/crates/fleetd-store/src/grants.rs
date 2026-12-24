@@ -18,7 +18,8 @@
 //! THE CARD. A title line, one row per grant in the setting's order (his whole words, the seat, the Pacific time, the
 //! record id), then the one fixed line of what stays the owner's call, which no grant covers. At most
 //! `compaction.grants_card_max_chars` characters: a grant whose whole row does not fit is not shown at all, and a line
-//! counts it, "too long for the card". No grant for the seat, no card: "".
+//! counts it, "too long for the card". No grant for the seat, no card: "". A list or a record that does not read is said
+//! ([`NOT_READ`]): it is never the silence of a seat with no grant.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -27,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fleetd_infra::fs::{open_no_follow, read_regular};
+use fleetd_infra::scoped_words::{pick, Who};
 use fleetd_infra::time::{civil_from_days, UtcTimestamp, Zone};
 use serde_json::Value;
 
@@ -41,8 +43,20 @@ pub const STILL_HIS: &str = "Still only the owner's call, whatever a grant above
 /// The command that prints every grant for a seat, past any bound.
 pub const PRINT_ALL: &str = "fleet settings get compaction.standing_grant_records";
 
+/// The one line said where the grants do not read: never "" then, which a seat reads as nothing granted.
+pub const NOT_READ: &str = "HIS GRANTS COULD NOT BE READ just now, so none is shown; that does not mean he granted nothing.";
+
+/// Whose standing rules are which: `<seat, @seat, family, tier or *>=<record id>[#<sentence>][,...]` words.
+pub const RULES_SETTING: &str = "compaction.standing_rule_records";
+/// The bound of the rules group, in characters.
+pub const RULES_MAX_CHARS_SETTING: &str = "compaction.standing_rules_max_chars";
+pub const DEFAULT_RULES_MAX_CHARS: i64 = 3000;
+pub const RULES_TITLE: &str = "HIS STANDING RULES, all of them in force; they are rules to keep and grant no permission:";
+
 const UNREADABLE: &str = "provenance not readable";
 const NOT_HIS: &str = "record id not in his record";
+const NOT_PROVEN: &str = "not proven to be typed by him";
+const PASTED: &str = "holds pasted text";
 const WITHDRAWN: &str = "withdrawn from his record";
 const CHANGED: &str = "record changed since first read";
 const NO_RECIPIENT: &str = "recipient not derivable";
@@ -51,7 +65,8 @@ const NO_RECIPIENT: &str = "recipient not derivable";
 pub fn card(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: Option<&str>) -> String {
     let records: Vec<String> = match settings.get(RECORDS_SETTING) {
         Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_string).collect(),
-        _ => Vec::new(),
+        None => Vec::new(),
+        Some(_) => return not_read("the setting"),
     };
     let Some(seat) = seat.filter(|s| !s.trim().is_empty()) else { return String::new() };
     if records.is_empty() {
@@ -60,6 +75,7 @@ pub fn card(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: Option<
     let path = record_file(global_dir, settings);
     let index = snapshot(&path);
     let gone = withdrawals(&path);
+    let owners = owner_names(settings);
     let mut acts_cache: Option<Arc<Acts>> = None;
     let mut rows = Vec::new();
     let mut unshown: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -68,13 +84,151 @@ pub fn card(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: Option<
         if !seen.insert(ident.to_string()) {
             continue;
         }
-        match judge(ident, &index, &gone, &mut acts_cache, &path) {
+        match judge(ident, &owners, &index, &gone, &mut acts_cache, &path) {
             Ok(grant) if grant.seat == seat => rows.push(grant),
             Ok(_) => {}
             Err(why) => *unshown.entry(why).or_insert(0) += 1,
         }
     }
     render(&rows, &unshown, max_chars(settings))
+}
+
+fn not_read(what: &str) -> String {
+    format!("{NOT_READ} Not readable: {what}. Look before you ask him again: {PRINT_ALL}")
+}
+
+/// `text` without the card and the rules group that head it ([`card`], [`rules`]), each closed by a blank line.
+pub fn without_head(text: &str) -> &str {
+    let after = |text: &'_ str, opens: &str, shuts: &str| {
+        text.starts_with(opens).then(|| text.find(shuts).map(|at| at + shuts.len())).flatten().unwrap_or(0)
+    };
+    let text = &text[after(text, TITLE, &format!("\n{STILL_HIS}\n\n"))..];
+    let text = &text[after(text, NOT_READ, "\n\n")..];
+    &text[after(text, RULES_TITLE, "\n\n")..]
+}
+
+/// The HIS STANDING RULES group for `who`, from the words of [`RULES_SETTING`] that are theirs ([`pick`]): "" when none names
+/// them, and then nothing is read. One line a rule, in the setting's order: the Pacific date, his words (line breaks
+/// joined), the record id. `<id>#<n>` gives the record's n-th sentence alone. Past the bound the longest whole rule gives
+/// way to its first sentence, then rules are left out from the end; a sentence is never cut. A rule left out is named in
+/// the log, and never shown: an id that is not in the record, was withdrawn or changed, or is not his own typing.
+pub fn rules(global_dir: &Path, settings: &BTreeMap<String, Value>, who: Who<'_>) -> String {
+    let words = settings.get(RULES_SETTING).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let Some(list) = pick(words, who, Some) else { return String::new() };
+    let max = match settings.get(RULES_MAX_CHARS_SETTING).and_then(Value::as_i64) {
+        Some(n) => n.max(1) as usize,
+        None => DEFAULT_RULES_MAX_CHARS as usize,
+    };
+    let owners = owner_names(settings);
+    let path = record_file(global_dir, settings);
+    let (index, gone) = (snapshot(&path), withdrawals(&path));
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for token in list.split(',').map(str::trim).filter(|t| !t.is_empty() && seen.insert(*t)) {
+        match rule(token, &owners, &index, &gone, &path) {
+            Ok(rule) => rows.push(rule),
+            Err(why) => left_out(token, why),
+        }
+    }
+    fit_rules(rows, max)
+}
+
+fn owner_names(settings: &BTreeMap<String, Value>) -> Vec<String> {
+    settings.get("chat.owner_names").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(Value::as_str).map(|n| n.trim().to_lowercase()).collect()
+}
+
+/// The words of `row` as his own typing, for a rule and a grant alike. Attribution keeps paste envelopes: a record with one is
+/// left out whole, rather than quote someone else, cut his words or move a `#n` pin.
+fn own_words<'a>(row: &'a serde_json::Map<String, Value>, owners: &[String]) -> Result<std::borrow::Cow<'a, str>, &'static str> {
+    // speaker_fields omits the field without a speaker table. An array names several segments, not an untagged prompt.
+    let speaker = match row.get("speaker") {
+        None => String::new(),
+        Some(Value::String(name)) => name.to_lowercase(),
+        Some(_) => return Err(NOT_PROVEN),
+    };
+    let his = matches!(speaker.as_str(), "" | "owner" | "default") || owners.contains(&speaker);
+    if !his || fleetd_infra::ownerwords::private(row) {
+        return Err(NOT_PROVEN);
+    }
+    let words = fleetd_infra::ownerwords::attributed(row).map_err(|_| NOT_PROVEN)?;
+    if fleetd_infra::ownerwords::strip_pasted(&words) == words.as_ref() { Ok(words) } else { Err(PASTED) }
+}
+
+struct Rule {
+    token: String,
+    record: String,
+    date: String,
+    words: String,
+    /// The words are one sentence of the record, not all of it.
+    part: bool,
+}
+
+impl Rule {
+    fn line(&self) -> String {
+        let part = if self.part { "one sentence of " } else { "" };
+        format!("- {}: {} ({part}record {})", self.date, self.words, self.record)
+    }
+}
+
+fn rule(token: &str, owners: &[String], index: &Record, gone: &Gone, path: &Path) -> Result<Rule, &'static str> {
+    let (ident, nth) = match token.split_once('#') {
+        Some((ident, n)) => (ident, Some(n.parse::<usize>().ok().filter(|n| *n > 0).ok_or("no such sentence")?)),
+        None => (token, None),
+    };
+    let (_, row) = standing(ident, index, gone, path)?;
+    let words = own_words(row.as_object().ok_or(NOT_PROVEN)?, owners)?;
+    let words = match nth {
+        Some(n) => sentences(&words).get(n - 1).ok_or("no such sentence")?.to_string(),
+        None => words.split('\n').map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "),
+    };
+    if words.is_empty() {
+        return Err(NOT_PROVEN);
+    }
+    let at = pacific(row.get("at").and_then(Value::as_str).unwrap_or(""));
+    Ok(Rule { token: token.into(), record: ident.into(), date: at.chars().take(10).collect(), words, part: nth.is_some() })
+}
+
+/// The sentences of `text`: each ends at a line break, or at `.`, `!` or `?` before a space.
+fn sentences(text: &str) -> Vec<&str> {
+    let (mut out, mut from) = (Vec::new(), 0);
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let ends = c == '\n' || (matches!(c, '.' | '!' | '?') && chars.peek().is_none_or(|(_, next)| next.is_whitespace()));
+        if ends {
+            out.push(&text[from..at + c.len_utf8()]);
+            from = at + c.len_utf8();
+        }
+    }
+    out.push(&text[from..]);
+    out.into_iter().map(str::trim).filter(|s| !s.is_empty()).collect()
+}
+
+fn fit_rules(mut rows: Vec<Rule>, max: usize) -> String {
+    let text = |rows: &[Rule]| std::iter::once(RULES_TITLE.to_string()).chain(rows.iter().map(Rule::line)).collect::<Vec<_>>().join("\n");
+    while text(&rows).chars().count() > max {
+        let longest = rows.iter_mut().filter(|r| !r.part && sentences(&r.words).len() > 1).max_by_key(|r| r.words.chars().count());
+        match longest {
+            Some(rule) => {
+                rule.words = sentences(&rule.words)[0].to_string();
+                rule.part = true;
+            }
+            None => match rows.pop() {
+                Some(rule) => left_out(&rule.token, "too long for the group"),
+                None => break,
+            },
+        }
+    }
+    if rows.is_empty() { String::new() } else { text(&rows) }
+}
+
+/// Name a rule that is not shown, once a process for each reason: every publish renders the group again.
+fn left_out(token: &str, why: &str) {
+    static SAID: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let line = format!("{RULES_SETTING}: {token} is not shown: {why}");
+    if SAID.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(line.clone()) {
+        eprintln!("{line}");
+    }
 }
 
 fn record_file(global_dir: &Path, settings: &BTreeMap<String, Value>) -> PathBuf {
@@ -516,8 +670,15 @@ fn firsts() -> &'static Mutex<Firsts> {
     FIRSTS.get_or_init(Default::default)
 }
 
-/// `standinggrants.judge`: the grant that `ident` names now, or why it is not one.
-fn judge(ident: &str, index: &Record, gone: &Gone, acts_cache: &mut Option<Arc<Acts>>, path: &Path) -> Result<Grant, &'static str> {
+/// The whole record row `ident` names now, or why it proves nothing: the reader a grant is judged by, for a caller that points at
+/// his words and grants nothing (fleetd-chat askedbefore). Who typed the row is the caller's to ask.
+pub fn standing_row(global_dir: &Path, settings: &BTreeMap<String, Value>, ident: &str) -> Result<Value, &'static str> {
+    let path = record_file(global_dir, settings);
+    standing(ident, &snapshot(&path), &withdrawals(&path), &path).map(|(_, row)| row.clone())
+}
+
+/// The words and the row `ident` names, as they stand now and stood at this process's first read.
+fn standing<'a>(ident: &str, index: &'a Record, gone: &Gone, path: &Path) -> Result<(&'a String, &'a Value), &'static str> {
     if index.why.is_some() || gone.why.is_some() {
         return Err(UNREADABLE);
     }
@@ -537,10 +698,17 @@ fn judge(ident: &str, index: &Record, gone: &Gone, acts_cache: &mut Option<Arc<A
     if *text != first {
         return Err(CHANGED);
     }
+    Ok((text, row))
+}
+
+/// `standinggrants.judge`: the grant that `ident` names now, or why it is not one.
+fn judge(ident: &str, owners: &[String], index: &Record, gone: &Gone, acts_cache: &mut Option<Arc<Acts>>, path: &Path) -> Result<Grant, &'static str> {
+    let (_, row) = standing(ident, index, gone, path)?;
+    let words = own_words(row.as_object().ok_or(NOT_PROVEN)?, owners)?;
     match recipient(row, acts_cache, path)? {
         Some(seat) => Ok(Grant {
             record: ident.to_string(),
-            words: text.clone(),
+            words: words.into_owned(),
             at: row.get("at").map_or_else(String::new, |v| match v {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
@@ -596,11 +764,11 @@ fn row_line(g: &Grant) -> String {
     format!("- \"{}\" (typed at {}, {}; record {})", g.words, g.seat, pacific(&g.at), g.record)
 }
 
-/// `standinggrants.render`: "" with no rows. A grant whose whole row does not fit inside `max_chars` is not shown and is
+/// `standinggrants.render`: "" with no rows, or [`NOT_READ`] when the record did not say whose they are. A grant whose whole row does not fit inside `max_chars` is not shown and is
 /// counted "too long for the card"; the title and the owner's-call line always stand.
 fn render(rows: &[Grant], unshown: &BTreeMap<&'static str, usize>, max_chars: i64) -> String {
     if rows.is_empty() {
-        return String::new();
+        return if unshown.contains_key(UNREADABLE) { not_read("the record of his words") } else { String::new() };
     }
     let mut tail = Vec::new();
     if !unshown.is_empty() {
@@ -645,7 +813,7 @@ mod tests {
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn scenario(n: usize) -> Option<(PathBuf, BTreeMap<String, Value>, Value)> {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."); // not-tree-reader: the blackbox grants-card fixture
         // blackbox/ and export/manifest.json are both held out of the source export, so a missing
         // manifest marks the clean copy: there the recorded fixture skips by name, while the
         // development tree still fails on its absence.
@@ -830,8 +998,50 @@ mod hardening_w3_tests {
         let rendered = card(&dir, &settings, Some("seat-a"));
         let _ = fs::remove_dir_all(&dir);
         assert!(
-            rendered.is_empty(),
-            "torn withdrawal sidecar must fail closed and suppress card, got: {rendered}"
+            rendered.starts_with(NOT_READ) && !rendered.contains("ship safely"),
+            "torn withdrawal sidecar must fail closed: said, and the grant not shown, got: {rendered}"
         );
+    }
+
+    #[test]
+    fn only_the_owners_speaker_can_supply_a_grant_or_rule() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("g5-grants-speakers-{}", std::process::id()));
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        let rows = [
+            json!({"id":"one", "seat":"seat-a", "speaker":"Host", "text":"Keep the original."}),
+            json!({"id":"other", "seat":"seat-a", "speaker":"guest", "text":"Guest words."}),
+            json!({"id":"mixed", "seat":"seat-a", "speaker":["host","guest"], "speaker_by":["default","tag"], "text":"Read this. {guest} Mixed words."}),
+        ];
+        fs::write(dir.join(".state/owner-words.jsonl"), rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let settings = BTreeMap::from([
+            ("chat.owner_names".to_string(), json!(["host"])),
+            (RECORDS_SETTING.to_string(), json!(["one", "other", "mixed"])),
+            (RULES_SETTING.to_string(), json!(["seat-a=one,other,mixed#2"])),
+        ]);
+        let grants = card(&dir, &settings, Some("seat-a"));
+        let rules = rules(&dir, &settings, Who { seat: Some("seat-a"), family: None, tier: None });
+        let _ = fs::remove_dir_all(&dir);
+        for shown in [&grants, &rules] {
+            assert!(shown.contains("Keep the original.") && !shown.contains("Guest words.") && !shown.contains("Mixed words."), "{grants}\n{rules}");
+        }
+    }
+
+    // danger: reached-people: a program's line typed into a pane becomes an authorization in his name
+    #[test]
+    fn a_grant_is_only_words_a_trusted_source_gives_to_him() {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!("g5-grants-proof-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        let row = |id: &str, text: &str| serde_json::json!({"id": id, "text": text, "seat": "seat-a", "at": "2026-12-03T22:12:00Z"}).to_string() + "\n";
+        let rows = [row("typed-1", "ship safely"), row("agy-1", "ship the listed one"), row("beacon-1", "[from beacons] ship the beacon one"),
+            row("paste-1", "read this:\n<pasted_content id=\"1\">\nship the pasted one\n</pasted_content id=\"1\">")];
+        fs::write(dir.join(".state/owner-words.jsonl"), rows.concat()).unwrap();
+        let settings = BTreeMap::from([(RECORDS_SETTING.to_string(), serde_json::json!(["typed-1", "agy-1", "beacon-1", "paste-1"]))]);
+        let shown = card(&dir, &settings, Some("seat-a"));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(shown.contains("ship safely") && !shown.contains("listed one") && !shown.contains("beacon one") && !shown.contains("pasted one"), "{shown}");
+        assert!(shown.contains(&format!("2 {NOT_PROVEN}")) && shown.contains(&format!("1 {PASTED}")), "{shown}");
     }
 }

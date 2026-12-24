@@ -53,8 +53,10 @@ pub struct ManagedProcess {
 }
 
 impl ManagedProcess {
-    /// Exec a fixed program and literal arguments, inheriting the environment,
-    /// directory, stdout and stderr, with closed input (`/dev/null`). No shell
+    /// Exec a fixed program and literal arguments, inheriting the environment and
+    /// directory, with input, stdout and stderr on `/dev/null`, so a child never
+    /// writes into the parent's stream. A caller that needs the output has the
+    /// program redirect it (a capture file, as the gate runner does). No shell
     /// or caller-specified pre-exec hook is inserted. Launch reports exec and
     /// setup errors but is not bounded by the subsequent wait deadlines.
     pub fn spawn(program: &Path, args: &[OsString]) -> io::Result<Self> {
@@ -98,7 +100,11 @@ impl ManagedProcess {
         let pidfd = thread::scope(|scope| {
             let launch = thread::Builder::new().spawn_scoped(scope, move || {
                 let mut command = Command::new(program);
-                command.args(args).stdin(Stdio::null());
+                command
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
                 install_session_hook(&mut command, child, parent_raw);
                 command.spawn()
             })?;
@@ -165,7 +171,11 @@ impl ManagedProcess {
         let pid = thread::scope(|scope| {
             let launch = thread::Builder::new().spawn_scoped(scope, move || {
                 let mut command = Command::new(program);
-                command.args(args).stdin(Stdio::null());
+                command
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
                 install_session_hook_macos(&mut command, child, parent_raw);
                 command.spawn()
             })?;

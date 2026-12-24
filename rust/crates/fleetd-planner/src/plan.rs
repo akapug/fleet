@@ -115,11 +115,7 @@ impl Plan {
         let doc = read(root, sources, s, project, now);
         if ttl > 0.0 {
             let mut hold = self.hold.lock().unwrap_or_else(|e| e.into_inner());
-            hold.retain(|(p, _, _)| p.as_deref() != project);
-            while hold.len() >= HOLD_MAX {
-                hold.remove(0);
-            }
-            hold.push((project.map(str::to_owned), now, doc.clone()));
+            fleetd_infra::filecache::hold_newest(&mut hold, HOLD_MAX, (project.map(str::to_owned), now, doc.clone()), |a, b| a.0 == b.0);
         }
         doc
     }
@@ -138,7 +134,7 @@ pub fn read(root: &Path, sources: &Sources, s: &Settings, project: Option<&str>,
         .map_or_else(|| json!({"state": "UNKNOWN", "why": "actuator receipts are not bound", "items": null}), |d| d());
     for (key, value) in [
         ("headroom", headroom(root, s, &seats, &register, now)),
-        ("picks", picks(sources, s, &seats, &register, project, now)),
+        ("picks", picks(sources, root, &seats, &register, project, now)),
         ("big_asks", json!({"state": "UNKNOWN", "why": GOAL_UNREAD, "records": null})),
         ("gates", json!({"state": "UNKNOWN", "why": GOAL_UNREAD, "items": [], "source": null})),
         ("custody", custody),
@@ -268,88 +264,38 @@ fn seat_lane(seat: &str, head: Option<&crate::reading::SeatHeadroom>) -> Value {
            "why": free.is_none().then_some("no free-lane reading (the resident's slots memo did not read)")})
 }
 
-fn picks(sources: &Sources, s: &Settings, seats: &Seats, register: &Register, project: Option<&str>, now: f64) -> Value {
-    let unknown = |why: String| json!({"state": "UNKNOWN", "why": why, "items": null, "unpicked": null, "unswitched": null});
+fn picks(sources: &Sources, root: &Path, seats: &Seats, register: &Register, project: Option<&str>, now: f64) -> Value {
+    let unknown = |why: String| json!({"state": "UNKNOWN", "why": why, "items": null, "unpicked": null});
     let (memos, head) = match seats {
         Ok((memos, head)) => (memos, head),
         Err(why) => return unknown(format!("no seat's free lanes read ({why})")),
     };
-    let Some(read) = sources.tasks.as_ref() else { return unknown("no task fold is bound".into()) };
-    let rows = match crate::familyboard::rank_rows(read) {
-        Ok(rows) => rows,
-        Err(why) => return unknown(format!("the task fold did not read ({why})")),
-    };
-    let rank = fleetd_tasks::placer::FoldRank::new(&rows, now);
-    let (on, _) = fleetd_tasks::placer::switched_on(&s.words("places.projects"));
-    let title = |id: &str| rows.iter().find(|r| r["id"].as_str() == Some(id)).map_or(Value::Null, |r| r["title"].clone());
+    let Some(fill) = sources.fill.as_ref() else { return unknown("lane-fill's reading of a seat is not bound on this front".into()) };
     let seat_project = |seat: &str| {
         memos.iter().find(|m| m.name == seat).and_then(|m| m.project.as_deref())
             .or_else(|| register.as_ref().ok().and_then(|r| r.get(seat)).and_then(|x| x.project.as_deref()))
     };
-    let (mut taken, mut items, mut unpicked, mut unswitched) = (std::collections::BTreeSet::new(), Vec::new(), Vec::new(), Vec::new());
-    struct PickSeat<'a> {
-        seat: &'a str,
-        free: i64,
-        pos: (usize, usize),
-        projects: Vec<String>,
-    }
-    let mut candidates: Vec<PickSeat<'_>> = Vec::new();
-    for (seat, h) in head {
-        let Some(free) = h.free_lanes.filter(|f| *f > 0) else { continue };
-        let matched: Vec<(usize, usize, String)> = on.iter().enumerate()
-            .filter_map(|(pi, (p, names))| names.iter().position(|n| n == seat).map(|si| (pi, si, p.clone())))
-            .collect();
-        if matched.is_empty() {
-            if project.is_none_or(|want| seat_project(seat).is_none_or(|p| p == want)) {
-                unswitched.push(json!({"seat": seat, "free": free}));
-            }
-            continue;
-        }
-        let scoped: Vec<(usize, usize, String)> = matched.into_iter()
-            .filter(|(_, _, p)| project.is_none_or(|want| want == p.as_str()))
-            .collect();
-        let Some(&(pi, si, _)) = scoped.first() else { continue };
-        let projects: Vec<String> = scoped.into_iter().map(|(_, _, p)| p).collect();
-        candidates.push(PickSeat { seat: seat.as_str(), free, pos: (pi, si), projects });
-    }
-    // Match Placer::order: seats with the most free lanes first, ties broken by `places.projects` word order.
-    candidates.sort_by(|a, b| b.free.cmp(&a.free).then(a.pos.cmp(&b.pos)).then(a.seat.cmp(b.seat)));
-    for PickSeat { seat, free, projects, .. } in candidates {
-        // The placer's role test (placer.rs `role_eligible`): an unread register record or role, or a non-worker role,
-        // fails closed and is never a build slot.
-        let role = match register {
-            Err(why) => Err(format!("its role did not read (the register: {why})")),
-            Ok(reg) => match reg.get(seat) {
-                None => Err("its role did not read (no register record)".to_owned()),
-                Some(entry) => match entry.record.as_ref().and_then(Value::as_object) {
-                    None => Err("its role did not read (the register record did not read)".to_owned()),
-                    Some(rec) => match rec.get("role") {
-                        None | Some(Value::Null) => Ok(String::new()),
-                        Some(Value::String(r)) => Ok(r.trim().to_owned()),
-                        Some(other) => Err(format!("its role did not read (role is not text: {other})")),
-                    },
-                },
-            },
-        };
-        let why = match role {
-            Err(why) => Some(why),
-            Ok(role) if !(role.is_empty() || role.eq_ignore_ascii_case("worker")) => Some(format!("its role is {role}, not a worker's (not a build slot)")),
-            Ok(_) => None,
-        };
-        if let Some(why) = why {
-            unpicked.push(json!({"seat": seat, "free": free, "why": why}));
-            continue;
-        }
-        match rank.next_up(seat, &projects).into_iter().find(|id| !taken.contains(id)) {
-            Some(id) => {
-                items.push(json!({"row": id, "seat": seat, "title": title(&id), "free": free}));
-                taken.insert(id);
-            }
-            None => unpicked.push(json!({"seat": seat, "free": free,
-                "why": format!("no listed row: no open place:listed row of {} is feasible for it and untaken", projects.join(", "))})),
+    let mut free: Vec<(&String, i64)> = head.iter()
+        .filter_map(|(seat, h)| Some((seat, h.free_lanes.filter(|f| *f > 0)?)))
+        .filter(|(seat, _)| project.is_none_or(|want| seat_project(seat) == Some(want)))
+        .collect();
+    free.sort_by(|(a, af), (b, bf)| bf.cmp(af).then(a.cmp(b)));
+    let (mut picked, mut unpicked) = (Vec::new(), Vec::new());
+    for (seat, lanes) in free {
+        let sample = fill(seat, now);
+        // The recount lane-fill starts by, where it read one.
+        let lanes = sample["free"].as_i64().unwrap_or(lanes);
+        match fleetd_tasks::resident::lanefill::startable_now(root, &sample) {
+            Ok(rows) => picked.extend(rows.into_iter().next().map(|row| (row, seat, lanes))),
+            Err(why) => unpicked.push(json!({"seat": seat, "free": lanes, "why": why})),
         }
     }
-    json!({"state": "OK", "why": null, "items": items, "unpicked": unpicked, "unswitched": unswitched})
+    let named = |r: &Map<String, Value>| r.get("id").and_then(Value::as_str).is_some_and(|id| picked.iter().any(|(row, ..)| row == id));
+    let rows = sources.tasks.as_ref().filter(|_| !picked.is_empty()).and_then(|read| read(&|pick| pick(&named)).ok()).unwrap_or_default();
+    let title = |id: &str| rows.iter().find(|r| r["id"].as_str() == Some(id)).map_or(Value::Null, |r| r["title"].clone());
+    let items: Vec<Value> = picked.iter()
+        .map(|(row, seat, lanes)| json!({"row": row, "seat": seat, "title": title(row), "free": lanes})).collect();
+    json!({"state": "OK", "why": null, "items": items, "unpicked": unpicked})
 }
 
 fn num(v: Option<&Value>) -> Option<f64> {
@@ -462,10 +408,9 @@ fn lane_text(lane: &Value) -> String {
 
 fn pick_lines(picks: &Value) -> Vec<String> {
     if picks["state"] != "OK" {
-        return vec![format!("Picks (the placer's claim): UNKNOWN: {}", say(picks.get("why")))];
+        return vec![format!("Picks (what lane-fill starts next): UNKNOWN: {}", say(picks.get("why")))];
     }
-    let mut out = vec!["Picks (the placer's claim: one listed row per seat with free lanes, in its rank; it places each at its next \
-                        pass where places.projects switches the seat on):".to_owned()];
+    let mut out = vec!["Picks (what lane-fill starts next: per seat with free lanes, the first row it holds that a helper could start on):".to_owned()];
     let items = picks["items"].as_array().cloned().unwrap_or_default();
     for p in &items {
         let title = p["title"].as_str().map_or(String::new(), |t| cut(t, 70));
@@ -476,11 +421,6 @@ fn pick_lines(picks: &Value) -> Vec<String> {
     }
     for u in picks["unpicked"].as_array().into_iter().flatten() {
         out.push(format!("  {}: {} free, no pick: {}", say(u.get("seat")), say(u.get("free")), say(u.get("why"))));
-    }
-    let off: Vec<String> = picks["unswitched"].as_array().into_iter().flatten()
-        .map(|u| format!("{} ({})", say(u.get("seat")), say(u.get("free")))).collect();
-    if !off.is_empty() {
-        out.push(format!("  free lanes on seats places.projects does not switch on: {}", off.join(", ")));
     }
     out
 }

@@ -1695,11 +1695,7 @@ pub struct WitnessPassReport {
     pub errors: Vec<(String, String)>,
 }
 
-fn now_epoch_f64() -> f64 {
-    fleetd_infra::time::UtcTimestamp::now()
-        .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
-        .unwrap_or(0.0)
-}
+use fleetd_infra::time::now_epoch as now_epoch_f64;
 
 fn maybe_sign_head(seats_dir: &Path, seat: &str) -> Result<Option<i64>, String> {
     let Some(global_dir) = seats_dir
@@ -1740,11 +1736,28 @@ enum WarmAttempt {
     FallbackCold,
 }
 
+/// Maximum seats tracked in `SeatWitnessLoop::refused`.
+const REFUSED_GAP_CAP: usize = 512;
+
+/// Permanent missing-segment refusal on a rotated `notary.jsonl` (`first_entry_seq > witness_latest + 1`):
+/// appending more entries to the same inode can never supply the missing prior segment, so subsequent
+/// passes probe `witness.heads` (zero local file bytes) until either the witness catches up or the log
+/// rotates/shrinks.
+#[derive(Clone)]
+struct RefusedGap {
+    ino: u64,
+    scanned_end: u64,
+    log_id: String,
+    first_entry_seq: i64,
+    why: String,
+}
+
 /// Stateful periodic watcher that countersigns hook-recorded non-proxy seats listed in `notary.seats`
 /// whenever their local log head `seq` advances past the last witnessed `seq`.
 #[derive(Default)]
 pub struct SeatWitnessLoop {
     seen: HashMap<String, WitnessCursor>,
+    refused: HashMap<String, RefusedGap>,
 }
 
 impl SeatWitnessLoop {
@@ -1913,6 +1926,7 @@ impl SeatWitnessLoop {
         };
         match submit_witness_batches(fabd, log_path, &scan, None, timeout, MAX_WITNESS_SEAT_BATCHES) {
             Ok((_, witnessed_seq)) => {
+                self.refused.remove(seat);
                 let next_offset = next_cursor_offset(&scan, witnessed_seq);
                 if next_offset > 0 {
                     if let Ok(tail_sha256) = read_tail_sha256(&mut file, next_offset) {
@@ -1936,6 +1950,28 @@ impl SeatWitnessLoop {
             }
             Err(why) => {
                 self.seen.remove(seat);
+                if why.starts_with("WITNESS_REFUSED:") {
+                    if let Some(first_entry_seq) = scan.entries.first().map(|e| e.seq).filter(|&s| s > 1) {
+                        if matches!(
+                            query_witness_latest(fabd, &scan.log_id, first_entry_seq, timeout),
+                            Ok(Some(k)) if k.saturating_add(1) < first_entry_seq
+                        ) {
+                            if !self.refused.contains_key(seat) && self.refused.len() >= REFUSED_GAP_CAP {
+                                self.refused.clear();
+                            }
+                            self.refused.insert(
+                                seat.to_owned(),
+                                RefusedGap {
+                                    ino: scan.ino,
+                                    scanned_end: scan.scanned_end,
+                                    log_id: scan.log_id,
+                                    first_entry_seq,
+                                    why: why.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
                 SeatOutcome::Error(why)
             }
         }
@@ -1971,11 +2007,13 @@ impl SeatWitnessLoop {
                 Ok(m) if m.file_type().is_file() && m.len() > 0 => m,
                 Ok(m) if m.file_type().is_file() => {
                     self.seen.remove(seat);
+                    self.refused.remove(seat);
                     report.skipped += 1;
                     continue;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     self.seen.remove(seat);
+                    self.refused.remove(seat);
                     report.skipped += 1;
                     continue;
                 }
@@ -1996,6 +2034,19 @@ impl SeatWitnessLoop {
             if self.seen.get(seat).is_some_and(|c| c.ino == ino && c.len == len) {
                 report.skipped += 1;
                 continue;
+            }
+            if let Some(gap) = self.refused.get(seat).cloned() {
+                if gap.ino == ino
+                    && len >= gap.scanned_end
+                    && matches!(
+                        query_witness_latest(fabd, &gap.log_id, gap.first_entry_seq, timeout),
+                        Ok(Some(k)) if k.saturating_add(1) < gap.first_entry_seq
+                    )
+                {
+                    report.errors.push((seat.clone(), gap.why));
+                    continue;
+                }
+                self.refused.remove(seat);
             }
             let outcome = if let Some(cursor) = self.seen.get(seat).cloned() {
                 match self.process_seat_warm(seats_dir, seat, &log_path, &cursor, fabd, timeout) {

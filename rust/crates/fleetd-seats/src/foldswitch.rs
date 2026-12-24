@@ -258,7 +258,8 @@ fn notices(text: &str) -> Vec<BTreeMap<&'static str, String>> {
 }
 
 fn sidecar(path: &Path) -> Option<PathBuf> {
-    let s = path.to_str()?;
+    let plain = fleetd_infra::transcript::plain_name(path);
+    let s = plain.to_str()?;
     s.strip_suffix(".jsonl").map(|stem| PathBuf::from(format!("{stem}.rewind.json")))
 }
 
@@ -339,6 +340,12 @@ struct CallInfo {
     what: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Transcript bytes this thread's scans decoded into whole JSON values: the part of a scan that costs CPU.
+    static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Default)]
 struct BgScanState {
     calls: BTreeMap<String, CallInfo>,
@@ -350,6 +357,8 @@ struct BgScanState {
     unresolved: Vec<String>,
     inherited_agents: BTreeMap<String, Option<String>>,
     waiting_hold: BTreeSet<String>,
+    // Each SendMessage to an agent whose answer is not read yet: {its own call: the agent's launch}.
+    sends: BTreeMap<String, String>,
     born: BTreeMap<String, f64>,
     uncertain: bool,
     number: i64,
@@ -373,7 +382,7 @@ impl BgScanState {
             .map(|(k, v)| k.len() + v.as_ref().map_or(0, String::len) + 64)
             .sum();
         let waiting_b: usize = self.waiting_hold.iter().map(|s| s.len() + 48).sum();
-        let born_b: usize = self.born.keys().map(|k| k.len() + 56).sum();
+        let born_b: usize = self.born.keys().map(|k| k.len() + 56).sum::<usize>() + self.sends.iter().map(|(k, v)| k.len() + v.len() + 64).sum::<usize>();
         calls_b
             + map_str_overhead(self.launched.len())
             + map_str_overhead(self.state.len())
@@ -407,16 +416,57 @@ impl BgScanState {
         }
     }
 
+    fn end(&mut self, call: &str) {
+        self.state.insert(call.to_owned(), "ended");
+        self.waiting_hold.remove(call);
+        self.sends.retain(|_, to| to != call);
+    }
+
     fn feed_line(&mut self, raw: &[u8], inherited: i64) {
         self.number += 1;
         let number = self.number;
-        if number > inherited && !line_may_affect_bg(raw) {
-            return;
+        if number > inherited {
+            match line_may_affect_bg(raw) {
+                Affects::Nothing => return,
+                Affects::Calls if self.feed_plain_result(raw) => return,
+                _ => {}
+            }
         }
+        self.feed_record(raw, inherited);
+    }
+
+    /// A line past the copied prefix that names no launch and no notice changes the scan in one way when it is a tool
+    /// result: the calls it answers launched nothing and are forgotten. Read for those ids alone, since the output beside
+    /// them is most of what a lead session's tool lines hold. False for any other line, or one of another shape:
+    /// [`Self::feed_record`] decodes that whole.
+    fn feed_plain_result(&mut self, raw: &[u8]) -> bool {
+        let Ok(line) = serde_json::from_slice::<ToolLine>(raw) else { return false };
+        match line.kind.as_deref() {
+            Some("assistant") => return false,
+            Some("user") => {}
+            _ => return true,
+        }
+        let blocks = line.message.and_then(|m| m.content).unwrap_or_default();
+        // The answer to a message says whether it reached its agent ([`send_refused`]), so it is read whole.
+        if blocks.iter().filter_map(|b| b.tool_use_id.as_deref()).any(|id| self.sends.contains_key(id)) { return false; }
+        for block in blocks {
+            if let Some(id) = block.tool_use_id.filter(|id| !id.is_empty()) {
+                if !self.launched.contains_key(id.as_ref()) && !self.unresolved.iter().any(|u| *u == id) {
+                    self.calls.remove(id.as_ref());
+                }
+            }
+        }
+        true
+    }
+
+    fn feed_record(&mut self, raw: &[u8], inherited: i64) {
+        let number = self.number;
+        #[cfg(test)]
+        DECODED.with(|d| d.set(d.get() + raw.len()));
         let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(raw) else { return };
         let kind = rec.get("type").and_then(Value::as_str).unwrap_or_default();
         // A notice counts only where the harness DELIVERS one, never in a record that replays history.
-        if raw.windows(19).any(|w| w == b"<task-notification>")
+        if std::str::from_utf8(raw).is_ok_and(|s| s.contains("<task-notification>"))
             && matches!(kind, "user" | "attachment" | "queue-operation")
             && !truthy(rec.get("isCompactSummary"))
         {
@@ -430,8 +480,7 @@ impl BgScanState {
                         self.state.insert(call.clone(), "alive");
                         self.waiting_hold.insert(call);
                     } else {
-                        self.state.insert(call.clone(), "ended");
-                        self.waiting_hold.remove(&call);
+                        self.end(&call);
                     }
                 }
             }
@@ -468,16 +517,14 @@ impl BgScanState {
                     Some("TaskStop") => {
                         let key = word("task_id").or_else(|| word("shell_id")).unwrap_or_default();
                         if let Some(call) = self.by_any(&key) {
-                            self.state.insert(call.clone(), "ended");
-                            self.waiting_hold.remove(&call);
+                            self.end(&call);
                         }
                     }
                     Some("SendMessage") => {
                         let key = word("to").or_else(|| word("agent_id")).unwrap_or_default();
                         if let Some(call) = self.by_any(&key) {
                             if self.launched.get(&call) == Some(&"agent") {
-                                self.state.insert(call.clone(), "alive");
-                                self.waiting_hold.remove(&call);
+                                self.sends.insert(py_str(id), call);
                             }
                         }
                     }
@@ -511,6 +558,13 @@ impl BgScanState {
             return;
         }
         let Some(Value::Array(blocks)) = content else { return };
+        for block in blocks {
+            let Some(call) = block.get("tool_use_id").map(py_str).and_then(|id| self.sends.remove(&id)) else { continue };
+            if !send_refused(result, block) {
+                self.state.insert(call.clone(), "alive");
+                self.waiting_hold.remove(&call);
+            }
+        }
         let Some(Value::Object(result)) = result else {
             // Non-object toolUseResult (MCP content array, "Error: ..." string, or absent) never launches background
             // work; forget its completed tool_use_ids so MCP/error-heavy sessions stay inside BG_SCAN_ENTRY_MAX_BYTES.
@@ -581,17 +635,56 @@ impl BgScanState {
     }
 }
 
+/// A MESSAGE WAKES AN AGENT ONLY WHEN IT REACHED ONE: the harness answers a send it could not deliver ("could not
+/// be resumed: No transcript found for agent ID") with `success: false` and no error flag. Read as a resume at the
+/// call, six agents that had ended counted as running for ever and held their seat's restart.
+fn send_refused(result: Option<&Value>, block: &Value) -> bool {
+    result.and_then(|r| r.get("success")).and_then(Value::as_bool) == Some(false) || truthy(block.get("is_error"))
+}
+
+/// What a transcript line past the copied prefix can change in the scan.
+#[derive(PartialEq, Eq, Debug)]
+enum Affects {
+    Nothing,
+    /// Its calls alone: it names a tool call or its result, and no launch or notice.
+    Calls,
+    Anything,
+}
+
 /// Fast ASCII prefilter for transcript lines past the copied prefix (`number > inherited`):
 /// every reachable state transition past the prefix requires at least one of these five tokens.
-fn line_may_affect_bg(raw: &[u8]) -> bool {
+fn line_may_affect_bg(raw: &[u8]) -> Affects {
     let Ok(s) = std::str::from_utf8(raw) else {
-        return true;
+        return Affects::Anything;
     };
-    s.contains("<task-notification>")
-        || s.contains("tool_use")
-        || s.contains("isAsync")
-        || s.contains("async_launched")
-        || s.contains("backgroundTaskId")
+    if ["<task-notification>", "isAsync", "async_launched", "backgroundTaskId"].iter().any(|t| s.contains(t)) {
+        Affects::Anything
+    } else if s.contains("tool_use") {
+        Affects::Calls
+    } else {
+        Affects::Nothing
+    }
+}
+
+/// The parts of a tool result's line [`BgScanState::feed_plain_result`] reads; every other value is skipped undecoded.
+#[derive(serde::Deserialize)]
+struct ToolLine<'a> {
+    #[serde(rename = "type", borrow, default)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow, default)]
+    message: Option<ToolMessage<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ToolMessage<'a> {
+    #[serde(borrow, default)]
+    content: Option<Vec<ToolBlock<'a>>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ToolBlock<'a> {
+    #[serde(borrow, default)]
+    tool_use_id: Option<std::borrow::Cow<'a, str>>,
 }
 
 fn push_tail_sample(tail: &mut Vec<u8>, chunk: &[u8]) {
@@ -788,7 +881,7 @@ fn scan_transcript_cached(path: &Path, inherited: i64) -> Result<BgScanState, St
         return Ok(state);
     }
 
-    let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
+    let mut file = fleetd_infra::transcript::open_own(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let fd_meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
     let (fd_dev, fd_ino, fd_size, fd_mtime_ns, fd_ctime_ns, _) = file_meta_stamp(&fd_meta);
@@ -883,11 +976,17 @@ pub fn running_background_with(path: &Path, alive: Option<Alive<'_>>, settle: Op
         mut lineage,
         mut unresolved,
         inherited_agents,
-        waiting_hold,
+        mut waiting_hold,
+        sends,
         born,
         uncertain,
         ..
     } = scan_transcript_cached(path, inherited)?;
+    // A message not answered yet may wake its agent.
+    for call in sends.into_values() {
+        waiting_hold.remove(&call);
+        state.insert(call, "alive");
+    }
     let mut prefix_live: Vec<String> = Vec::new();
     let agent_map: BTreeMap<String, String> =
         ids.iter().filter(|(_, t)| launched.get(t) == Some(&"agent")).map(|(k, t)| (t.clone(), k.clone())).collect();
@@ -911,7 +1010,7 @@ pub fn running_background_with(path: &Path, alive: Option<Alive<'_>>, settle: Op
     if uncertain {
         let Some(settle) = settle else { return Ok(None) };
         lineage.extend(copied_sources(path));
-        if let Some(own) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".jsonl")) {
+        if let Some(own) = path.file_name().and_then(|n| n.to_str()).and_then(fleetd_infra::transcript::stem) {
             lineage.insert(own.to_owned());
         }
         match settle(&lineage) {
@@ -1014,16 +1113,11 @@ fn read_no_follow_json(path: &Path, max_bytes: u64) -> Result<Option<MetaDoc>, S
     Ok(Some(MetaDoc { doc, stat }))
 }
 
-fn read_child_binding(path: &Path, expected_session: &str, expected_agent: &str, expected_worktree: &str) -> Result<Option<std::fs::Metadata>, String> {
-    let file = match fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("{}: {err}", path.display())),
-    };
-    let meta = file.metadata().map_err(|err| format!("{}: {err}", path.display()))?;
-    if !meta.is_file() {
-        return Ok(None);
-    }
+/// The transcript of `expected_agent` in `dir`, plain or packed by a cold-file cleaner: its file's own stat (the bytes of a
+/// packed one open as a new file, whose time is now), when it agrees with this session, agent and worktree.
+fn read_child_binding(dir: &Path, expected_session: &str, expected_agent: &str, expected_worktree: &str) -> Result<Option<std::fs::Metadata>, String> {
+    let Some((path, meta)) = fleetd_infra::transcript::in_folder(dir, &format!("agent-{expected_agent}")) else { return Ok(None) };
+    let file = fleetd_infra::transcript::open_own(&path).map_err(|err| format!("{}: {err}", path.display()))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut raw = Vec::new();
     let mut saw_record = false;
@@ -1071,13 +1165,13 @@ pub fn live_isolated_of(path: &Path, censuses: Option<&Censuses>) -> Result<Vec<
     let Some(session) = path
         .file_name()
         .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_suffix(".jsonl"))
+        .and_then(fleetd_infra::transcript::stem)
         .filter(|s| !s.is_empty())
     else {
         return Ok(Vec::new());
     };
     let Ok(inherited) = copied_lines(path) else { return Ok(Vec::new()) };
-    let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
+    let file = fleetd_infra::transcript::open_own(path)
         .map_err(|err| format!("{}: {err}", path.display()))?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut raw = Vec::new();
@@ -1089,6 +1183,7 @@ pub fn live_isolated_of(path: &Path, censuses: Option<&Censuses>) -> Result<Vec<
     let mut state: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut ids: Vec<(String, String)> = Vec::new();
     let mut order: Vec<String> = Vec::new();
+    let mut sends: BTreeMap<String, String> = BTreeMap::new();
     let id_of = |ids: &[(String, String)], key: &str| ids.iter().find(|(k, _)| k == key).map(|(_, t)| t.clone());
 
     loop {
@@ -1118,6 +1213,7 @@ pub fn live_isolated_of(path: &Path, censuses: Option<&Censuses>) -> Result<Vec<
                 let get = |k: &str| fields.get(k).map(String::as_str).unwrap_or_default();
                 if let Some(call) = by_any(&launched, &ids, get("tool-use-id")).or_else(|| by_any(&launched, &ids, get("task-id"))) {
                     let waiting = WAITING_WORDS.iter().any(|w| get("summary").contains(w));
+                    if !waiting { sends.retain(|_, to| *to != call); }
                     state.insert(call, if waiting { "alive" } else { "ended" });
                 }
             }
@@ -1141,13 +1237,14 @@ pub fn live_isolated_of(path: &Path, censuses: Option<&Censuses>) -> Result<Vec<
                     Some("TaskStop") => {
                         let key = word("task_id").or_else(|| word("shell_id")).unwrap_or_default();
                         if let Some(call) = by_any(&launched, &ids, &key) {
+                            sends.retain(|_, to| *to != call);
                             state.insert(call, "ended");
                         }
                     }
                     Some("SendMessage") => {
                         let key = word("to").or_else(|| word("agent_id")).unwrap_or_default();
                         if let Some(call) = by_any(&launched, &ids, &key) {
-                            state.insert(call, "alive");
+                            sends.insert(py_str(id), call);
                         }
                     }
                     _ => {}
@@ -1155,6 +1252,12 @@ pub fn live_isolated_of(path: &Path, censuses: Option<&Censuses>) -> Result<Vec<
                 if number > inherited && same_parent {
                     calls.insert(py_str(id), IsolatedCall { name, description: word("description"), isolation: word("isolation") });
                 }
+            }
+        }
+        if kind == "user" {
+            for block in content.and_then(Value::as_array).into_iter().flatten() {
+                let Some(call) = block.get("tool_use_id").map(py_str).and_then(|id| sends.remove(&id)) else { continue };
+                if !send_refused(rec.get("toolUseResult"), block) { state.insert(call, "alive"); }
             }
         }
         if number <= inherited || !same_parent || kind != "user" {
@@ -1183,7 +1286,9 @@ pub fn live_isolated_of(path: &Path, censuses: Option<&Censuses>) -> Result<Vec<
         order.push(tool_id);
     }
 
-    let subagents_dir = path.with_extension("").join("subagents");
+    state.extend(sends.into_values().map(|call| (call, "alive")));
+
+    let subagents_dir = path.with_file_name(session).join("subagents");
     let mut last_wt_owner: BTreeMap<PathBuf, String> = BTreeMap::new();
     for tool_id in &order {
         let Some(agent_id) = launched.get(tool_id) else { continue };
@@ -1243,8 +1348,7 @@ pub fn live_isolated_of(path: &Path, censuses: Option<&Censuses>) -> Result<Vec<
         if last_wt_owner.get(&normalize_path(meta_wt)).map(String::as_str) != Some(agent_id.as_str()) {
             continue;
         }
-        let child_path = subagents_dir.join(format!("agent-{agent_id}.jsonl"));
-        let Ok(Some(child_stat)) = read_child_binding(&child_path, session, agent_id, meta_wt) else { continue };
+        let Ok(Some(child_stat)) = read_child_binding(&subagents_dir, session, agent_id, meta_wt) else { continue };
         if meta.get("finished") == Some(&Value::Bool(true)) {
             let resumed_after = match (modified_secs(&child_stat), modified_secs(&meta_stat)) {
                 (Some(child_t), Some(meta_t)) => child_t > meta_t + META_SLACK_S,
@@ -1427,6 +1531,81 @@ mod hardening_tests {
             assert!(read < appended.len() as u64 + 4096, "the second scan read {read} bytes of a {} byte transcript", text.len());
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A result that launched nothing is read for its call ids alone, so what a scan decodes does not grow with them.
+    #[test]
+    fn a_first_scan_does_not_decode_the_tool_results_a_session_holds() {
+        let root = std::env::temp_dir().join(format!("foldswitch-bgscan-decode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let decoded = |out: usize| {
+            let path = root.join(format!("lead-{out}.jsonl"));
+            let mut text = String::new();
+            let agent = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_lane", "name": "Agent", "input": {"description": "a builder lane"}}]}});
+            let started = json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_lane", "content": "ok"}]}, "toolUseResult": {"isAsync": true, "status": "async_launched"}});
+            text.push_str(&format!("{agent}\n{started}\n"));
+            let body = "a \"quoted\" line of output\n".repeat(out);
+            for n in 0..200 {
+                let id = format!("toolu_{n:06}");
+                let call = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": "ls"}}]}});
+                let done = json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": body}]}, "toolUseResult": {"stdout": body}});
+                text.push_str(&format!("{call}\n{done}\n"));
+            }
+            std::fs::write(&path, &text).unwrap();
+            let (from, at) = (DECODED.with(std::cell::Cell::get), std::time::Instant::now());
+            let live = running_background(&path, None, None).unwrap().unwrap();
+            let took = DECODED.with(std::cell::Cell::get) - from;
+            eprintln!("METRIC bg scan: {} bytes, {took} decoded, {:.1} ms", text.len(), at.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(live.iter().map(|r| r.what.as_str()).collect::<Vec<_>>(), vec!["a builder lane"]);
+            took
+        };
+        let (short, long) = (decoded(1), decoded(1000));
+        assert!(long <= short + 4096, "a scan decoded {long} bytes over long tool results and {short} over short ones");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A tool result read for its ids alone leaves the scan as the whole record does, for each shape a result takes.
+    #[test]
+    fn a_tool_result_read_for_its_ids_alone_leaves_the_scan_as_its_whole_record_does() {
+        let text = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": "ok \"tool_use_id\":\"c3\""});
+        let lines = [
+            json!({"type": "user", "message": {"content": [text("c1")]}, "toolUseResult": {"stdout": "x", "tool_use_id": "c4"}}),
+            json!({"type": "user", "message": {"content": [text("c1"), {"type": "text", "text": "tool_use"}, text("c2")]}, "toolUseResult": [{"type": "text"}]}),
+            json!({"type": "user", "message": {"content": [text("agent"), text("c2")]}, "toolUseResult": "Error: boom"}),
+            json!({"type": "user", "message": {"content": [text("copied")]}}),
+            json!({"type": "user", "message": {"content": [text("sent")]}, "toolUseResult": {"success": true}}),
+            json!({"type": "user", "message": {"content": [text("sent")]}, "toolUseResult": {"success": false}}),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": null}, {"tool_use_id": ""}]}, "toolUseResult": {}}),
+            json!({"type": "user", "message": {"content": "a person writes tool_use_id c1"}}),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": 7}]}, "toolUseResult": {}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "new", "name": "Bash", "input": {"command": "ls"}}]}}),
+            json!({"type": "attachment", "attachment": {"tool_use_id": "c1"}, "message": {"content": [text("c1")]}}),
+            json!(["tool_use"]),
+        ];
+        let start = || {
+            let mut s = BgScanState::default();
+            for id in ["c1", "c2", "c3", "c4", "agent", "copied", "7"] {
+                s.calls.insert(id.to_owned(), CallInfo { ignored: false, what: None });
+            }
+            s.launched.insert("agent".into(), "agent");
+            s.state.insert("agent".into(), "ended");
+            s.sends.insert("sent".into(), "agent".into());
+            s.unresolved.push("copied".into());
+            s.number = 9;
+            s
+        };
+        for line in lines {
+            let raw = line.to_string();
+            assert_eq!(line_may_affect_bg(raw.as_bytes()), Affects::Calls, "{raw}");
+            let (mut by_ids, mut whole) = (start(), start());
+            by_ids.feed_line(raw.as_bytes(), 0);
+            whole.number += 1;
+            whole.feed_record(raw.as_bytes(), 0);
+            let calls = |s: &BgScanState| s.calls.keys().cloned().collect::<Vec<_>>();
+            assert_eq!(calls(&by_ids), calls(&whole), "{raw}");
+            assert_eq!((by_ids.launched, by_ids.state, by_ids.sends, by_ids.order, by_ids.uncertain), (whole.launched, whole.state, whole.sends, whole.order, whole.uncertain), "{raw}");
+        }
     }
 
     #[test]

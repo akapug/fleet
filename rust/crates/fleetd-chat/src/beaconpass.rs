@@ -116,9 +116,7 @@ fn num(v: Option<&Value>) -> Option<f64> {
     v.filter(|v| !v.is_boolean()).and_then(Value::as_f64).filter(|f| f.is_finite())
 }
 
-fn now_epoch() -> f64 {
-    fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64)
-}
+use fleetd_infra::time::now_epoch;
 
 pub fn alarm_line(seat: &str, att: &Value, now: f64, recipes: &[String], seats: Option<&dyn SeatSide>) -> String {
     let reference = num(att.get("covered")).filter(|v| *v != 0.0).or_else(|| num(att.get("seen")));
@@ -142,6 +140,7 @@ pub fn edge_body(fresh: &[Transition], rep: &Map<String, Value>, now: f64, leads
         }
         let what = match field(att, "state") {
             "covered" => "answers again".to_owned(),
+            "RESTING" if fleetd_seats::wake::rest::says_answers(field(att, "why")) => format!("rests for pace: {}", field(att, "why")),
             "RESTING" => format!("is RESTING ({}), and nothing is typed into it", att.get("why").and_then(Value::as_str).unwrap_or("None")),
             other => format!("is no longer PROVEN unreachable ({other})"),
         };
@@ -415,10 +414,11 @@ impl Beacons {
         }
         // The door marks the line `[from beacons]`, so the nag's own `[fleet]` mark would say the source twice.
         let line = p.line.strip_prefix("[fleet] ").unwrap_or(p.line);
-        match if p.in_turn { side.type_in_turn(p.seat, line) } else { side.type_line(p.seat, line) } {
-            TypeAs::Sent(_) => {
+        let receipt = match if p.in_turn { side.type_in_turn(p.seat, line) } else { side.type_line(p.seat, line) } {
+            TypeAs::Sent(receipt) => {
                 held.box_since.remove(p.seat);
                 held.box_told.remove(p.seat);
+                receipt
             }
             TypeAs::Held(why) => return Some(("held-seat", why)),
             TypeAs::Refused(why) if why.contains(fleetd_seats::host::PERSONS_LINE) => {
@@ -434,7 +434,7 @@ impl Beacons {
             TypeAs::Refused(why) if why.contains(fleetd_seats::duty::HOLDS_TEXT) || why.contains("present") => return Some(("held", why)),
             TypeAs::Refused(why) => return Some(("skipped", why)),
             TypeAs::Usage => return Some(("skipped", "the line was empty".to_owned())),
-        }
+        };
         held.last_wake.insert(p.seat.to_owned(), at);
         if p.beaconless {
             held.last_attention.insert(p.seat.to_owned(), at);
@@ -446,12 +446,16 @@ impl Beacons {
         if let Some(typed) = p.typed {
             typed();
         }
+        // A guest seat has no pane: its row started a session (fleetd-seats guestdoor.rs), and the receipt says so.
+        if receipt.starts_with(fleetd_seats::duty::GUEST_STARTED) {
+            return Some(("sent", receipt));
+        }
         Some(("sent", format!("typed {} into {}'s pane: {line}", p.what, p.seat)))
     }
 
     pub(crate) fn wake(&self, side: &dyn PaneSide, seat: &str, row: &Offer, room: Option<&str>) -> Status {
         let record = side.record(seat)?;
-        let rearm = !self.seats.hookless(&record);
+        let rearm = !self.seats.guest(seat) && !self.seats.hookless(&record);
         let arm = rearm.then(|| own_arm(&self.settings, &record, seat).said());
         let line = wake_line(seat, Some(&row_of(row)), room, arm.as_deref(), true)?;
         if rearm && !side.setting("chat.wake_beaconless").as_bool().unwrap_or(true) {
@@ -478,7 +482,7 @@ impl Beacons {
 
     fn nag(&self, side: &dyn PaneSide, seat: &str, ask: &NagAsk<'_>) -> Status {
         let record = side.record(seat)?;
-        if self.seats.hookless(&record) {
+        if self.seats.guest(seat) || self.seats.hookless(&record) {
             // A seat only its pane wakes has no wait to arm: it is typed its rows' reads, never this.
             return Some(("skipped", "only its pane wakes it, so there is no wait to re-arm".to_owned()));
         }
@@ -582,7 +586,7 @@ impl Beacons {
         }
         let lock = path.with_file_name(format!("{CARDINALITY_STATE}.lock"));
         let _held = fleetd_infra::fs::LockGuard::exclusive_until(&lock, std::time::Instant::now() + std::time::Duration::from_secs(10), std::time::Duration::from_millis(5))
-            .map_err(|_| "beacon cardinality episode lock refused".to_owned())?;
+            .map_err(|e| fleetd_infra::fs::lock_refusal(&lock, &e, "beacon cardinality episode lock refused"))?;
         let state = match read_doc(&path) {
             Ok(None) => Map::new(),
             Ok(Some(Value::Object(m))) => m,
@@ -666,6 +670,10 @@ impl Beacons {
             if seat.is_empty() {
                 continue;
             }
+            let guest = truthy(unread.get("guest"));
+            if guest && field(row, "verdict") == "RESTING" {
+                continue;
+            }
             let mark = match unread.get("wake") { Some(Value::String(w)) if !w.is_empty() => w.clone(), _ => "ledger".to_owned() };
             if said.get(seat).and_then(Value::as_str) == Some(mark.as_str()) {
                 continue;
@@ -678,8 +686,16 @@ impl Beacons {
             };
             let why = unread.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or("?");
             let text = format!("{mention}beacons: PANE REACH UNREAD — seat {seat}: {what}, and whether it answered cannot be read: {why}. Only its pane wakes it, so look at the pane (`fleet seat where {seat}`).");
+            let text = if guest {
+                format!("{mention}beacons: A GUEST GAVE NO ANSWER — seat {seat}: {why}. The row still waits in its inbox and starts nothing more by itself. Look at the log of its sessions on its own machine.")
+            } else {
+                text
+            };
             if !self.machine_post(&text, &format!("pane-unread:{seat}:{mark}")).unwrap_or(false) {
                 continue;
+            }
+            if guest {
+                self.record_typed(seat, &format!("{}{mark}", crate::beaconcensus::GUEST_TOLD));
             }
             said.insert(seat.to_owned(), json!(mark));
             told.push(seat.to_owned());
@@ -702,12 +718,46 @@ impl Beacons {
         self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).seen.insert(seat.to_owned(), newest);
     }
 
+    /// WHICH ROW MAY START A GUEST'S SESSION (each costs one of the few its person's machine gives a day): one in its own
+    /// project's room, from another seat of that project or the project's lead, never a machine's and never an [FYI]. Any
+    /// other row that names it waits in its inbox, which its next session reads.
+    pub(crate) fn guest_row(&self, seat: &str, row: &Map<String, Value>, room: Option<&str>) -> bool {
+        let text = |m: &Map<String, Value>, k: &str| m.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        let guest = self.seats.record(seat);
+        let (Some(own), Some(project), Some(from)) = (text(&guest, "room"), text(&guest, "project"), text(row, "from")) else { return false };
+        if room != Some(own.as_str()) || from.eq_ignore_ascii_case(seat) || crate::wait::is_service_sender(&self.settings, row)
+            || crate::address::declared_fyi(&text(row, "text").unwrap_or_default()) {
+            return false;
+        }
+        text(&self.seats.record(&from), "project").as_deref() == Some(project.as_str())
+            || self.seats.project_lead(&project).ok().flatten().is_some_and(|lead| lead.eq_ignore_ascii_case(&from))
+    }
+
+    /// Whether `seat` is a guest a post's row starts no session of ([`Self::guest_row`]).
+    pub(crate) fn guest_keeps(&self, seat: &str, row: &Map<String, Value>, room: Option<&str>) -> bool {
+        self.seats.guest(seat) && !self.guest_row(seat, row, room)
+    }
+
+    /// One more session for a row whose first gave no answer. -> it started, and the row's ledger holds both starts.
+    fn guest_again(&self, side: &dyn PaneSide, seat: &str, id: &str) -> bool {
+        let mut held = self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(side.type_line(seat, "read your inbox"), TypeAs::Sent(_)) {
+            return false;
+        }
+        let at = held.origin.elapsed().as_secs_f64();
+        held.last_wake.insert(seat.to_owned(), at);
+        self.record_typed(seat, id);
+        self.record_typed(seat, &format!("{}{id}", crate::beaconcensus::GUEST_AGAIN));
+        true
+    }
+
     /// A seat only its pane wakes is offered the newest row its own inbox lists UNREAD (`Pending::newest_unread`, the
     /// `fleet chat read --dm` reader) and not offered yet. The backlog census's owed rows (`owed_offer`) need the
     /// seat's session bound, and a pane seat whose main files none (a Devin main) reads "session binding UNKNOWN" there
     /// once its one-shot wait has exited.
     fn inbox_offer(&self, seat: &str) -> Option<((Offer, Option<String>), f64)> {
-        let (row, room, at) = crate::pending::Pending { store: &self.store, settings: &self.settings }.newest_unread(seat)?;
+        let may = |row: &Map<String, Value>, room: Option<&str>| !self.guest_keeps(seat, row, room);
+        let (row, room, at) = crate::pending::Pending { store: &self.store, settings: &self.settings }.newest_unread(seat, &may)?;
         if at <= self.seen(seat).unwrap_or(0.0) {
             return None;
         }
@@ -739,10 +789,18 @@ impl Beacons {
                 continue;
             }
             let image = images.get(seat).filter(|i| i.is_object());
+            if let Some(id) = row.get("guest_again").and_then(Value::as_str) {
+                if self.guest_again(side, seat, id) {
+                    typed.push(seat.to_owned());
+                }
+                continue;
+            }
             if pane {
                 if let Some(((o, room), newest)) = self.inbox_offer(seat) {
                     let status = self.wake(side, seat, &o, room.as_deref()).map(|s| s.0);
-                    if matches!(status, Some("sent" | "queued" | "cooldown" | "already")) {
+                    let covered = matches!(status, Some("sent" | "queued" | "already"))
+                        || (status == Some("cooldown") && !self.seats.guest(seat));
+                    if covered {
                         self.mark_seen(seat, newest);
                     }
                     if matches!(status, Some("sent" | "queued")) {

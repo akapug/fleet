@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use fleetd_infra::json::truthy_opt as truthy;
 
 pub const LATCH_JOB: &str = "timer:kernel:deferred:conflict-latch";
@@ -97,21 +97,6 @@ fn lstat_sig(path: &Path) -> Option<Lstat> {
     Some((st.dev(), st.ino(), st.size(), st.mtime(), st.mtime_nsec()))
 }
 
-/// Python's `os.path.normpath` for the relative gitdir paths `_common_gitdir` joins (lexical, no fs).
-fn normpath(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 fn common_gitdir(repo: &Path) -> Option<PathBuf> {
     let dotgit = repo.join(".git");
     let gitdir = if dotgit.is_dir() {
@@ -126,7 +111,7 @@ fn common_gitdir(repo: &Path) -> Option<PathBuf> {
             return None;
         }
         let p = PathBuf::from(rel);
-        normpath(&if p.is_absolute() { p } else { repo.join(p) })
+        fleetd_infra::fs::normalize_lexical(&if p.is_absolute() { p } else { repo.join(p) })
     };
     let commondir = fleetd_infra::fs::read_regular(&gitdir.join("commondir"))
         .ok()
@@ -138,7 +123,7 @@ fn common_gitdir(repo: &Path) -> Option<PathBuf> {
                 Some(gitdir)
             } else {
                 let p = PathBuf::from(rel);
-                Some(normpath(&if p.is_absolute() { p } else { gitdir.join(p) }))
+                Some(fleetd_infra::fs::normalize_lexical(&if p.is_absolute() { p } else { gitdir.join(p) }))
             }
         }
         None => Some(gitdir),
@@ -730,17 +715,13 @@ fn git_inputs(core: &Core, lane: &str) -> Vec<Input> {
     out
 }
 
-fn instant(at: f64) -> SystemTime {
-    crate::clock::safe_system_time(at)
-}
-
 // -- the bodies ---------------------------------------------------------------------------------------------------------------
 
 struct Latch {
     core: Arc<Core>,
     shared: Arc<Shared>,
     tail: Option<FileTail>,
-    retry: Duration,
+    bounds: Bounds,
     asked_inputs: bool,
 }
 
@@ -762,7 +743,7 @@ impl Body for Latch {
                     self.tail = Some(FileTail::new(SOURCE, latch));
                 }
                 Err(why) => {
-                    ctx.wake_in(self.retry);
+                    ctx.wake_in((self.bounds)().0);
                     return Outcome::Failed(why);
                 }
             }
@@ -770,7 +751,7 @@ impl Body for Latch {
         let Some(tail) = &mut self.tail else { return Outcome::Unchanged };
         let mut polled: Vec<RawEvent> = Vec::new();
         let mut faults = Vec::new();
-        let slice = tail.poll_bounded(now, self.shared.settings.ledger_read_max_bytes, decode);
+        let slice = tail.poll_bounded(now, ctx.settings().ledger_read_max_bytes, decode);
         if slice.has_more() {
             ctx.more(format!("tail {SOURCE}: {} bytes past bones.ledger_read_max_bytes", slice.remaining_bytes));
         }
@@ -786,7 +767,7 @@ impl Body for Latch {
             }
         }
         for e in polled {
-            ctx.emit_at(&e.etype, &e.key, e.data, instant(e.at));
+            ctx.emit_at(&e.etype, &e.key, e.data, crate::clock::safe_system_time(e.at));
         }
         match (faults.is_empty(), moved) {
             (false, _) => Outcome::Failed(faults.join("; ")),
@@ -800,7 +781,7 @@ struct Sub {
     core: Arc<Core>,
     opener: Opener,
     shared: Arc<Shared>,
-    window: Duration,
+    bounds: Bounds,
     inputs_asked: bool,
     last_sig: Option<(u64, Marks, u64)>,
 }
@@ -862,7 +843,7 @@ impl Body for Sub {
             let delivered_at = at_of_row(&row);
             let recipient = row.get("recipient").and_then(Value::as_str).unwrap_or_default().to_owned();
             let files = row.get("files").cloned().unwrap_or_else(|| json!([]));
-            let deadline = instant(delivered_at + self.window.as_secs_f64());
+            let deadline = crate::clock::safe_system_time(delivered_at + (self.bounds)().1.as_secs_f64());
             let discharge_core = Arc::clone(&core);
             let (dlane, dtip) = (lane.clone(), tip.clone());
             let discharge: crate::kernel::Discharge = Box::new(move |_| {
@@ -955,6 +936,24 @@ pub fn mount(
     window: Duration,
     unbound: Vec<Input>,
 ) -> Result<(), String> {
+    mount_bounded(bones, resolve, git, arrived, Arc::new(move || (retry, window)), unbound)
+}
+
+/// `mount` under the settings as they stand at each run: `bones.deferred_retry_s` and `bones.conflict.unanswered_min`. An
+/// obligation already open keeps the deadline it was opened with.
+pub fn mount_live(bones: &Bones, resolve: Resolve, git: Git, arrived: Arrived, unbound: Vec<Input>) -> Result<(), String> {
+    let live = bones.live();
+    let bounds = move || {
+        let s = live.now();
+        (s.deferred_retry, s.conflict_unanswered)
+    };
+    mount_bounded(bones, resolve, git, arrived, Arc::new(bounds), unbound)
+}
+
+/// The latch's unbound retry and the sub's unanswered window, read at each run.
+type Bounds = Arc<dyn Fn() -> (Duration, Duration) + Send + Sync>;
+
+fn mount_bounded(bones: &Bones, resolve: Resolve, git: Git, arrived: Arrived, bounds: Bounds, unbound: Vec<Input>) -> Result<(), String> {
     let core = Arc::new(Core {
         resolve,
         git,
@@ -980,7 +979,7 @@ pub fn mount(
         core: Arc::clone(&core),
         opener: bones.opener(),
         shared: Arc::clone(&bones.shared),
-        window,
+        bounds: Arc::clone(&bounds),
         inputs_asked: false,
         last_sig: None,
     };
@@ -998,7 +997,7 @@ pub fn mount(
         core,
         shared: Arc::clone(&bones.shared),
         tail: None,
-        retry,
+        bounds,
         asked_inputs: false,
     };
     // Unbound the job retries on what resolution reads (the front names them); bound it watches the latch itself.
@@ -1148,15 +1147,5 @@ mod hardening_tests {
             lane_rels("refs/heads/lane/foo", &members),
             vec!["refs/heads/lane/foo".to_owned()]
         );
-    }
-
-    #[test]
-    fn instant_does_not_panic_on_huge_or_non_finite_epochs() {
-        for bad in [1e30_f64, 1e19_f64, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -10.0] {
-            let _ = instant(bad);
-        }
-        assert_eq!(instant(f64::NAN), std::time::UNIX_EPOCH);
-        assert_eq!(instant(-10.0), std::time::UNIX_EPOCH);
-        assert!(instant(1_700_000_000.0) > std::time::UNIX_EPOCH);
     }
 }

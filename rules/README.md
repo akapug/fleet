@@ -14,7 +14,7 @@ Examples:
 
 The server, `fleetd`, runs the rules inside itself with an embedded JavaScript engine (QuickJS). You do not need Node. A rule cannot read files, use the network or look at the clock. It asks the server for named facts, such as the current branch, and returns a verdict. [host.d.ts](host.d.ts) describes everything a rule can ask and answer.
 
-If a rule cannot decide, the action goes ahead and the agent gets a note. The exception is a rule that guards against lost work: it refuses. A rule that takes too long is stopped.
+If a rule cannot decide, the action goes ahead and the agent gets a note. The exceptions are the rules on forced pushes, on pushes to a public repository and on reading sign-in files: they refuse (`hooks.refuse_on_cannot_decide`). A rule that takes too long is stopped.
 
 Some rules are on by default. Others are opt-in. `fleet pieces` lists every part of Fleet and marks the inactive ones. `fleet hooks` shows which events the server answers and how long they take.
 

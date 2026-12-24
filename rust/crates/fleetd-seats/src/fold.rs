@@ -6,6 +6,11 @@
 //! `fold_session` is not.
 //!
 //! # MAP cut (a finding, for the coordinator — budget is too small)
+//!
+//! Every reader in this module that can fail returns a named-unknown answer:
+//! `Known(w)` vs `Unknown(why)` for a value, [`Trust`] (`Trusted`/`Untrusted`/`Absent`/`Unreadable`)
+//! for a provenance, [`Hold`] (`Held`/`NotHeld`/`Unreadable`) for a hold. An unreadable source is
+//! `Unknown`/`Unreadable`, never an empty or benign default, and the two never compare equal.
 
 use crate::pytext::truthy;
 use crate::Error;
@@ -16,12 +21,87 @@ use std::fmt;
 
 /// The marker a fold writes at the head of anything it replaced.
 pub const MARK: &str = "[folded ";
+const COLLAPSE_HINT_MAX_LINES: usize = 20;
+/// The most characters the `| calls: …` hint segment of one collapse marker may hold; the oldest
+/// hints drop first until it fits, still inside the marker's one line.
+const COLLAPSE_HINT_MAX_CHARS: usize = 2048;
+
+fn collapse_hint_segment(mut listed: Vec<String>) -> Option<String> {
+    if listed.is_empty() {
+        return None;
+    }
+    let all = listed.len();
+    if listed.len() > COLLAPSE_HINT_MAX_LINES {
+        listed.drain(0..listed.len() - COLLAPSE_HINT_MAX_LINES);
+    }
+    while listed.len() > 1 && listed.join("; ").len() > COLLAPSE_HINT_MAX_CHARS {
+        listed.remove(0);
+    }
+    let hidden = all - listed.len();
+    Some(if hidden > 0 {
+        format!("… {hidden} earlier calls: {}", listed.join("; "))
+    } else {
+        listed.join("; ")
+    })
+}
+
+fn tool_use_labels(d: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(Value::Array(blocks)) = content(d) else { return out };
+    for b in blocks {
+        if get_str(b, "type") != Some("tool_use") {
+            continue;
+        }
+        let Some(id) = get_str(b, "id") else { continue };
+        let name = get_str(b, "name").unwrap_or("");
+        let label = fleetd_infra::toolhint::summarize_tool_use(name, get(b, "input"));
+        out.push((id.to_owned(), if label.is_empty() { name.to_owned() } else { label }));
+    }
+    out
+}
+
+fn tool_result_hints(d: &Value, labels: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(Value::Array(blocks)) = content(d) else { return out };
+    let results: Vec<&Value> = blocks
+        .iter()
+        .filter(|b| is_obj(b) && get_str(b, "type") == Some("tool_result"))
+        .collect();
+    if results.is_empty() {
+        return out;
+    }
+    let single = results.len() == 1 && blocks.len() == 1;
+    let rec_map = d.as_object();
+    for b in results {
+        let Some(tid) = get_str(b, "tool_use_id") else { continue };
+        let mut raw = text_of(get(b, "content").unwrap_or(&Value::Null));
+        if raw.trim().is_empty() && single {
+            raw = rec_map.map(fleetd_infra::toolhint::tool_result_fallback_output).unwrap_or_default();
+        }
+        let is_error = get(b, "is_error").map(truthy).unwrap_or(false)
+            || (single && rec_map.map(fleetd_infra::toolhint::tool_result_interrupted).unwrap_or(false));
+        let mut exit_code = if single { rec_map.and_then(fleetd_infra::toolhint::extract_exit_code) } else { None };
+        if exit_code.is_none()
+            && !is_error
+            && fleetd_infra::toolhint::is_shell_command(labels.get(tid).map(String::as_str))
+        {
+            exit_code = Some(0);
+        }
+        let outcome = fleetd_infra::toolhint::extract_tool_outcome_hint_with_meta(&raw, exit_code, is_error);
+        let condensed = fleetd_infra::toolhint::format_condensed_tool_call(
+            labels.get(tid).map(String::as_str),
+            raw.len(),
+            &outcome,
+        );
+        out.push((tid.to_owned(), condensed));
+    }
+    out
+}
+
 /// The marker a fold's own notice record starts with.
 pub const NOTICE: &str = "[fleet fold ";
 /// Tokens per sent char the fold prices with when it cannot fit a rate.
 pub const COEF: f64 = 0.4004;
-/// Tokens per reasoning-signature char, the fitted fallback.
-pub const SIG_COEF: f64 = 0.25;
 /// How long the lean recipe keeps a reply whole.
 pub const LEAN_REPLY_WHOLE_HOURS: i64 = 24;
 /// The arithmetic ceiling on any size a fold or its record names.
@@ -40,12 +120,6 @@ pub const REPEATED: [&str; 16] = [
 ];
 /// Hook attachments a fold may replace with a pointer.
 pub const HOOK_FOLD: [&str; 3] = ["hook_success", "hook_additional_context", "hook_non_blocking_error"];
-/// Standing-style attachments Lean keeps newest wherever they sit.
-pub const STANDING_STYLE: [&str; 2] = ["output_style", "output_style_instructions"];
-/// Per-turn status reminders only the newest copy is true.
-pub const PER_TURN_STATUS: [&str; 1] = ["total_tokens_reminder"];
-/// A harmless Bash command's input keys, per tool.
-pub const INPUT_KEYS_AGENT: [&str; 1] = ["prompt"];
 /// A beacon wake's ending that says nothing.
 pub fn passive(text: &str) -> bool {
     text.chars().all(|c| c.is_whitespace() || c == '.' || c == '\u{2026}' || c == '\u{00b7}')
@@ -73,29 +147,6 @@ pub const WAKE_ATTACHMENTS: [&str; 20] = [
     "environment", "silent_turn_reminder", "session_context", "date", "model", "credential_org",
     "auto_mode", "command_permissions", "nested_memory", "output_style",
     "output_style_instructions", "task_status",
-];
-/// Non-human harness attachments Lean folds outside the recency tail.
-pub const LEAN_EXTRA_ATTACHMENTS: [&str; 9] = [
-    "edited_text_file", "advisor_tool", "file", "skill_mention", "repl_mcp_servers",
-    "thinking_drop", "prompt_snapshot", "deferred_tools_record", "compact_file_reference",
-];
-/// The lean recipe's omission-policy defaults.
-pub const LEAN_OPTIONS: [(&str, f64); 15] = [
-    ("pointer_merge_s", 3600.0),
-    ("recent_hook_dedup", 1.0),
-    ("notice_lines", 1.0),
-    ("status_endings_s", 3600.0),
-    ("poll_events", 1.0),
-    ("typed_notes", 1.0),
-    ("owner_recall", 1.0),
-    ("recall_budget_tokens", 16000.0),
-    ("non_human_recall_budget_tokens", 12000.0),
-    ("lookback_hours", 24.0),
-    ("lookback_turns", 50.0),
-    ("trim_owner_pastes", 1.0),
-    ("whole_turns", 1.0),
-    ("recent_verbatim_share", 0.5),
-    ("tail_result_chars", 3000.0),
 ];
 pub const LOOKBACK_TURNS_SETTING: &str = "fold.lookback_turns";
 pub const LOOKBACK_MIN_TURNS: i64 = 1;
@@ -256,27 +307,6 @@ pub(crate) fn expert_pack_max_bytes(setting: &dyn Fn(&str) -> Option<Value>) -> 
     setting_i64(setting, EXPERT_PACK_MAX_BYTES_SETTING, DEFAULT_EXPERT_PACK_MAX_BYTES as i64, 1024, 4_000_000) as usize
 }
 
-#[allow(dead_code)]
-pub(crate) fn clip_expert_pack(pack: &str, max_bytes: usize, topic: &str) -> String {
-    if pack.len() <= max_bytes {
-        return pack.to_owned();
-    }
-    let marker = format!(
-        "\n[expert pack cut at {max_bytes} of {} bytes | cv pack {topic}]",
-        pack.len()
-    );
-    let keep = max_bytes.saturating_sub(marker.len());
-    let mut end = keep.min(pack.len());
-    while end > 0 && !pack.is_char_boundary(end) {
-        end -= 1;
-    }
-    let slice = &pack[..end];
-    let line_end = slice.rfind('\n').unwrap_or(end);
-    format!("{}{marker}", &pack[..line_end])
-}
-
-/// Structured envelope key for a Lean typed note.
-pub const TYPED_NOTE_KEY: &str = "fleetTypedNote";
 /// Structured envelope key for a grouped pointer record.
 pub const POINTER_GROUP_KEY: &str = "fleetFoldPointerGroup";
 /// Structured envelope key for a range pointer record.
@@ -313,9 +343,6 @@ pub enum Known<T> {
 }
 
 impl<T> Known<T> {
-    pub fn is_known(&self) -> bool {
-        matches!(self, Known::Known(_))
-    }
 
     pub fn known(self) -> Option<T> {
         match self {
@@ -525,30 +552,6 @@ pub fn is_kept_note(d: &Value) -> bool {
     head.starts_with(NOTICE) || head.contains("mement-no")
 }
 
-/// A harness-injected skill body or tool-call companion.
-pub fn is_injected_skill_body(d: &Value) -> bool {
-    if get_str(d, "type") != Some("user") || get(d, "isMeta") != Some(&Value::Bool(true)) {
-        return false;
-    }
-    if get(d, "origin").is_some() || get(d, "humanTurn") == Some(&Value::Bool(true)) {
-        return false;
-    }
-    if is_human(d) || is_midturn(d) || is_kept_note(d) || goal_evidence(d) {
-        return false;
-    }
-    let txt = block_text(content(d).unwrap_or(&Value::Null));
-    let txt = txt.trim_start();
-    if txt.is_empty() {
-        return false;
-    }
-    if get(d, "turnCompanion") == Some(&Value::Bool(true)) && get_str(d, "sourceToolUseID").is_some() {
-        return true;
-    }
-    txt.starts_with("Base directory for this skill:")
-        || (txt.starts_with("(Re-invocation of /")
-            && txt.chars().take(240).collect::<String>().contains("skill instructions were previously loaded"))
-}
-
 /// `_block_text(content)` — a string, or the newline-join of its text blocks.
 pub fn block_text(c: &Value) -> String {
     match c {
@@ -569,94 +572,9 @@ pub fn goal_evidence(d: &Value) -> bool {
             .unwrap_or(false)
 }
 
-/// An assistant record of text alone: a reply, protected inside the recent window.
-pub fn pure_reply(d: &Value) -> bool {
-    if get_str(d, "type") != Some("assistant") {
-        return false;
-    }
-    let Some(Value::Array(blocks)) = content(d) else { return false };
-    if assistant_texts(d).is_empty() {
-        return false;
-    }
-    !blocks
-        .iter()
-        .any(|b| matches!(get_str(b, "type"), Some("tool_use") | Some("tool_result")))
-}
-
-/// A Stop hook's feedback row.
-pub fn stop_feedback(d: &Value) -> bool {
-    get_str(d, "type") == Some("user")
-        && truthy(get(d, "isMeta").unwrap_or(&Value::Null))
-        && matches!(content(d), Some(Value::String(c)) if c.starts_with("Stop hook feedback"))
-}
-
-/// A machine prompt by its positive native stamps.
-pub fn machine_prompt(d: &Value) -> bool {
-    let kind = origin_kind(d);
-    let turn = get_str(d, "turnOrigin");
-    let source = get_str(d, "promptSource");
-    if get_str(d, "type") != Some("user")
-        || is_kept_note(d)
-        || !matches!(content(d), Some(Value::String(_)))
-        || truthy(get(d, "humanTurn").unwrap_or(&Value::Null))
-        || turn == Some("human")
-        || !matches!(source, None | Some("system"))
-    {
-        return false;
-    }
-    let native = |k: &str| match k {
-        "task-notification" => Some("task_notification"),
-        "peer" => Some("peer"),
-        "auto-continuation" => Some("auto_continuation"),
-        _ => None,
-    };
-    if let Some(kind) = kind {
-        if let Some(native) = native(kind) {
-            return turn.is_none() || turn == Some(native);
-        }
-    }
-    if get(d, "origin").is_some() {
-        return false;
-    }
-    (turn == Some("scheduled") && get_str(d, "scheduledTaskId").is_some() && get_str(d, "scheduledFireId").is_some())
-        || (turn == Some("system") && source == Some("system") && get(d, "isMeta") == Some(&Value::Bool(true)))
-}
-
-/// A Stop hook's feedback row, by its native stamp or its absent turn stamps.
-pub fn lean_status(d: &Value) -> bool {
-    if !stop_feedback(d) || get(d, "origin").is_some() {
-        return false;
-    }
-    if get_str(d, "rowSource") == Some("hook") && get(d, "hookText") == Some(&Value::Bool(true)) {
-        return true;
-    }
-    !["promptId", "turnOrigin", "humanTurn", "promptSource"]
-        .iter()
-        .any(|k| truthy(get(d, k).unwrap_or(&Value::Null)))
-}
-
 /// On the tight rung one pointer stands for a whole stretch of omissions.
 pub fn tight_joins(d: &Value) -> bool {
     !(is_human(d) || is_midturn(d) || is_kept_note(d) || truthy(get(d, "isCompactSummary").unwrap_or(&Value::Null)))
-}
-
-/// A machine queued delivery the lean recipe folds.
-pub fn lean_delivery(a: &Value) -> bool {
-    if get_str(a, "type") != Some("queued_command") || truthy(get(a, "humanTurn").unwrap_or(&Value::Null)) {
-        return false;
-    }
-    if get_str(a, "commandMode") == Some("task-notification") && get(a, "origin").is_none() {
-        return true;
-    }
-    matches!(get_str(a, "commandMode"), Some("prompt") | Some("task-notification"))
-        && matches!(origin_kind(a), Some("task-notification") | Some("peer") | Some("auto-continuation"))
-}
-
-/// Positive human authorship, not a generic user record.
-pub fn lean_owner(d: &Value) -> bool {
-    origin_kind(d) == Some("human")
-        && matches!(get_str(d, "turnOrigin"), None | Some("human"))
-        && matches!(get_str(d, "promptSource"), None | Some("typed") | Some("queued") | Some("suggestion_accepted"))
 }
 
 
@@ -749,11 +667,6 @@ pub fn py_json_len(v: &Value) -> usize {
                 + o.len().saturating_sub(1)
         }
     }
-}
-
-/// The UTF-16 length of a compact JSON encoding, for one value. Test-facing shorthand for [`py_json_len`].
-pub fn json_compact_len(v: &Value) -> usize {
-    py_json_len(v)
 }
 
 /// The UTF-16 length of `json.dumps(value, ensure_ascii=False)` with Python's DEFAULT separators (`", "` between items, `": "` after a key) — the encoding `_without_cancelled_crons` measures to count the chars it drops.
@@ -1097,7 +1010,7 @@ pub fn harness_size(
 
 /// `resumable` — (size, refuses at, source of the number) for the session file at `path`, read from its last `tail_bytes`; size is None when the tail holds no counted request and the file is longer than the tail.
 pub fn resumable(path: &str, tail_bytes: u64, window: f64) -> Result<(Option<i64>, i64, String), Error> {
-    let (raw, cut) = fleetd_infra::fs::read_no_follow(std::path::Path::new(path), tail_bytes, true)
+    let (raw, cut) = fleetd_infra::transcript::tail(std::path::Path::new(path), tail_bytes)
         .map_err(|e| Error::unreadable(format!("{path}: {e}")))?;
     let whole = !cut;
     let lines: Vec<&[u8]> = {
@@ -1278,6 +1191,7 @@ impl FoldKnobs {
 }
 pub const STAT_REPLIES_CONDENSED: &str = "assistant replies condensed (over bound)";
 pub const STAT_OWNERS_CONDENSED: &str = "owner words condensed (over bound)";
+pub const STAT_WITHDRAWN: &str = "statements withdrawn (tombstoned)";
 /// Maximum characters kept in the one-line head of a condensed over-bound reply or owner message.
 const OWNER_SHED_HEAD_CHARS: usize = 120;
 pub const MAKE_WINDOW: f64 = 1_000_000.0;
@@ -1337,7 +1251,7 @@ fn assistant_joined_text(d: &Value) -> String {
 /// Replace all `type == "text"` blocks in an assistant record's `message.content` array with one
 /// `{"type": "text", "text": line}` block at the first text block's position, preserving every
 /// non-text block (`tool_use`, `thinking`, `redacted_thinking`, etc.) in order.
-fn set_assistant_text(d: &mut Value, line: &str) {
+pub(crate) fn set_assistant_text(d: &mut Value, line: &str) {
     let Some(Value::Array(blocks)) = d
         .get_mut("message")
         .and_then(Value::as_object_mut)
@@ -1801,87 +1715,60 @@ pub fn provider_answer(d: &Value) -> bool {
 /// `refusal_code` — the proxy's typed content-refusal code, or None.
 pub use fleetd_bones::seat_passes::health::refusal_code;
 
-/// The report `withhold_refused_turn` returns.
-#[derive(Debug, Clone, PartialEq)]
+/// The report `withhold_refused_turn` returns: the code and the lines, never the text.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct WithholdReport {
     pub code: String,
     pub error_line: i64,
     pub lines: Vec<i64>,
 }
 
-/// `withhold_refused_turn` — the session with the turn a provider REFUSED withheld, and what was withheld (None when the newest answer is not a content refusal).
-pub fn withhold_refused_turn(recs: &[(i64, Value)]) -> (Vec<(i64, Value)>, Option<WithholdReport>) {
-    let mut refusal_at: Option<usize> = None;
-    let mut code: Option<String> = None;
-    for k in (0..recs.len()).rev() {
-        let d = &recs[k].1;
+/// `withhold_refused_turn` — withholds, in place, the turn a provider REFUSED and says what was withheld (None when the newest answer is not a content refusal).
+pub fn withhold_refused_turn(recs: &mut [(i64, Value)]) -> Option<WithholdReport> {
+    let mut refusal = None;
+    for (k, (_, d)) in recs.iter().enumerate().rev() {
         if get_str(d, "type") != Some("assistant") {
             continue;
         }
         if provider_answer(d) {
-            return (recs.to_vec(), None);
+            return None;
         }
         if !truthy(get(d, "isApiErrorMessage").unwrap_or(&Value::Null)) {
             continue;
         }
-        if let Some(c) = refusal_code(&text_of(content(d).unwrap_or(&Value::Null))) {
-            refusal_at = Some(k);
-            code = Some(c);
+        if let Some(code) = refusal_code(&text_of(content(d).unwrap_or(&Value::Null))) {
+            refusal = Some((k, code));
             break;
         }
     }
-    let Some(refusal_at) = refusal_at else { return (recs.to_vec(), None) };
-    let code = code.unwrap();
-    let start = (0..refusal_at)
-        .rev()
-        .find(|&k| provider_answer(&recs[k].1))
-        .map(|k| k + 1)
-        .unwrap_or(0);
-    let mut out = recs.to_vec();
-    let mut lines = Vec::new();
-    for k in start..refusal_at {
-        let (line, d) = &recs[k];
-        let Some(c) = content(d) else { continue };
-        let is_user = get_str(d, "type") == Some("user");
-        if !is_user || is_human(d) || !c.is_array() {
-            continue;
-        }
-        let blocks = c.as_array().unwrap();
-        if !blocks
-            .iter()
-            .any(|b| get_str(b, "type") == Some("tool_result"))
-        {
-            continue;
-        }
-        let replaced = withheld_result(&code);
-        let new_blocks: Vec<Value> = blocks
-            .iter()
-            .map(|b| {
-                if get_str(b, "type") == Some("tool_result") {
-                    let mut nb = b.clone();
-                    if let Some(o) = nb.as_object_mut() {
-                        o.insert("content".to_owned(), Value::String(replaced.clone()));
-                    }
-                    nb
-                } else {
-                    b.clone()
-                }
-            })
-            .collect();
-        let mut changed = d.clone();
-        if let Some(o) = changed.as_object_mut() {
-            o.remove("toolUseResult");
-            if let Some(msg) = o.get_mut("message").and_then(|m| m.as_object_mut()) {
-                msg.insert("content".to_owned(), Value::Array(new_blocks));
-            }
-        }
-        out[k] = (*line, changed);
-        lines.push(*line);
+    let (refusal_at, code) = refusal?;
+    let message_id = |k: usize| get(&recs[k].1, "message").and_then(|m| get_str(m, "id"));
+    let mut answers = (0..refusal_at).rev().filter(|&k| provider_answer(&recs[k].1));
+    let mut start = 0;
+    if let Some(last) = answers.next() {
+        let id = message_id(last);
+        start = answers.take_while(|&k| id.is_some() && message_id(k) == id).last().unwrap_or(last) + 1;
     }
-    (
-        out,
-        Some(WithholdReport { code, error_line: recs[refusal_at].0, lines }),
-    )
+    let error_line = recs[refusal_at].0;
+    let mut lines = Vec::new();
+    for (line, d) in &mut recs[start..refusal_at] {
+        if get_str(d, "type") != Some("user") || is_human(d) {
+            continue;
+        }
+        let Some(blocks) = d.pointer_mut("/message/content").and_then(Value::as_array_mut) else { continue };
+        let mut withheld = false;
+        for b in blocks.iter_mut().filter(|b| get_str(b, "type") == Some("tool_result")) {
+            b["content"] = Value::String(withheld_result(&code));
+            withheld = true;
+        }
+        if withheld {
+            if let Some(o) = d.as_object_mut() {
+                o.remove("toolUseResult");
+            }
+            lines.push(*line);
+        }
+    }
+    Some(WithholdReport { code, error_line, lines })
 }
 
 
@@ -2243,41 +2130,6 @@ fn history_positions(recs: &[(i64, Value)], source_id: Option<&str>) -> Result<(
 }
 
 
-/// `_line_spans` — sorted lines as compact ranges ('3, 7-9, 12'); the whole min-max span past `cap` ranges.
-pub fn line_spans(lines: &[i64], cap: usize) -> String {
-    let mut ordered: Vec<i64> = lines.to_vec();
-    ordered.sort_unstable();
-    ordered.dedup();
-    let mut spans: Vec<(i64, i64)> = Vec::new();
-    let mut start: Option<i64> = None;
-    let mut prev = 0i64;
-    for n in &ordered {
-        match start {
-            None => {
-                start = Some(*n);
-                prev = *n;
-            }
-            Some(_) if *n == prev + 1 => prev = *n,
-            Some(s) => {
-                spans.push((s, prev));
-                start = Some(*n);
-                prev = *n;
-            }
-        }
-    }
-    if let Some(s) = start {
-        spans.push((s, prev));
-    }
-    if spans.len() > cap {
-        return format!("{}-{}", ordered[0], ordered[ordered.len() - 1]);
-    }
-    spans
-        .iter()
-        .map(|(a, b)| if a == b { a.to_string() } else { format!("{a}-{b}") })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// `_parse_line_ranges` — '3, 7-9, 12' -> [(3,3),(7,9),(12,12)], or None when malformed.
 pub fn parse_line_ranges(spec: &str) -> Result<Option<Vec<(i64, i64)>>, Error> {
     let mut out = Vec::new();
@@ -2351,11 +2203,6 @@ fn format_ranges(ranges: &[(i64, i64)], sep: &str) -> String {
 /// `compact_pointer_text` — compact aliased pointer text.
 pub fn compact_pointer_text(alias: &str, ranges: &[(i64, i64)]) -> String {
     format!("{MARK}{alias}:L{}]", format_compact_ranges(ranges))
-}
-
-/// `compact_reply_pointer_text` — compact aliased trimmed-reply pointer.
-pub fn compact_reply_pointer_text(alias: &str, line: i64) -> String {
-    format!("{MARK}reply {alias}:L{line}]")
 }
 
 /// `grouped_pointer_text` — canonical grouped pointer text: compact alias form when `alias` is set, else full-session.
@@ -2576,64 +2423,6 @@ fn consume_ranges_list(text: &str, start: usize) -> Option<usize> {
         }
         return Some(i);
     }
-}
-
-/// `parse_alias_legend` — extract `{alias: session_id}` from fold notice legend lines (newest wins).
-pub fn parse_alias_legend(records: &[Value]) -> AliasMap {
-    let mut mapping = AliasMap::new();
-    for d in records {
-        if !is_obj(d) || !is_kept_note(d) {
-            continue;
-        }
-        let Some(Value::String(c)) = content(d) else { continue };
-        if !c.contains("Fold pointer aliases:") {
-            continue;
-        }
-        for line in c.split('\n') {
-            if !line.contains("Fold pointer aliases:") {
-                continue;
-            }
-            for (alias, sid) in find_alias_legend(line) {
-                mapping.insert(alias, sid);
-            }
-        }
-    }
-    mapping
-}
-
-/// `_ALIAS_LEGEND_RE` — `(\$S[1-9]\d*)=(uuid36|uuid8)\b`, findAll.
-fn find_alias_legend(line: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let b = line.as_bytes();
-    let mut i = 0;
-    while i + 3 <= b.len() {
-        if b[i] == b'$' && b[i + 1] == b'S' {
-            let start = i;
-            let mut p = i + 2;
-            if p < b.len() && b[p].is_ascii_digit() && b[p] != b'0' {
-                p += 1;
-                while p < b.len() && b[p].is_ascii_digit() {
-                    p += 1;
-                }
-                if p < b.len() && b[p] == b'=' {
-                    let alias = line[start..p].to_owned();
-                    let sid_start = p + 1;
-                    let mut q = sid_start;
-                    while q < b.len() && (b[q].is_ascii_hexdigit() || b[q] == b'-') {
-                        q += 1;
-                    }
-                    let sid = &line[sid_start..q];
-                    if source_uuid_ok(sid) {
-                        out.push((alias, sid.to_owned()));
-                        i = q;
-                        continue;
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    out
 }
 
 /// `parse_pointer_marker` — parse a standalone single-line fold pointer record, or None.
@@ -2919,10 +2708,6 @@ fn is_h2(s: &str) -> bool {
     s.starts_with("##") && s.as_bytes().get(2).map(|c| c.is_ascii_whitespace()).unwrap_or(false)
 }
 
-
-pub fn is_marker_opt(text: Option<&str>) -> Option<bool> {
-    text.map(is_marker)
-}
 
 
 /// `_epoch_ms` — a timestamp's epoch milliseconds, or 0.
@@ -3432,75 +3217,144 @@ pub struct ArmedTimer {
     pub cron: String,
     pub prompt: String,
     pub recurring: bool,
+    /// A one-shot whose moment passed unfired as the process ended: it will not fire again.
+    pub missed: bool,
+}
+
+/// How long before the newest carry a one-shot's unfired moment still counts as lost to the restart: a busy seat holds a
+/// due one-shot until its turn ends.
+const MISSED_GRACE_MS: i64 = 10 * 60 * 1000;
+
+/// Whether the cron field `spec` (`*`, lists, ranges, steps) names `v`; None when it does not parse.
+fn cron_field(spec: &str, v: i64, min: i64) -> Option<bool> {
+    let mut named = false;
+    for part in spec.split(',') {
+        let (range, step) = match part.split_once('/') {
+            Some((range, step)) => (range, Some(step.parse::<i64>().ok().filter(|s| *s > 0)?)),
+            None => (part, None),
+        };
+        let (low, high) = match (range, range.split_once('-')) {
+            ("*", _) => (min, i64::MAX),
+            (_, Some((a, b))) => (a.parse().ok()?, b.parse().ok()?),
+            _ => {
+                let at = range.parse().ok()?;
+                (at, if step.is_some() { i64::MAX } else { at })
+            }
+        };
+        named |= v >= low && v <= high && (v - low) % step.unwrap_or(1) == 0;
+    }
+    Some(named)
+}
+
+/// The first Unix second at or after `from` that the five-field `cron` names on `zone`'s wall clock (the CronCreate tool
+/// reads its fields as local time), within a year and a day.
+fn cron_first(cron: &str, from: i64, zone: &fleetd_infra::time::Zone) -> Option<i64> {
+    let f: Vec<&str> = cron.split_whitespace().collect();
+    let [minute, hour, dom, month, dow] = f[..] else { return None };
+    let start = from.saturating_add(zone.offset_at(from)).div_euclid(86_400);
+    for day in start..start.saturating_add(367) {
+        let (_, m, d) = fleetd_infra::time::civil_from_days(day);
+        let weekday = day.saturating_add(4).rem_euclid(7); // 1970-01-01 was a Thursday
+        let in_month = cron_field(month, m, 1)?;
+        let (by_date, by_day) = (cron_field(dom, d, 1)?, cron_field(dow, weekday, 0)? || (weekday == 0 && cron_field(dow, 7, 0)?));
+        // Cron's own rule: with both day fields restricted, either one names the day.
+        let on_day = if dom != "*" && dow != "*" { by_date || by_day } else { by_date && by_day };
+        if !in_month || !on_day { continue; }
+        for h in 0..24 {
+            if !cron_field(hour, h, 0)? { continue; }
+            for min in 0..60 {
+                if !cron_field(minute, min, 0)? { continue; }
+                let at = zone.wall_to_utc(day * 86_400 + h * 3_600 + min * 60);
+                if at >= from { return Some(at); }
+            }
+        }
+    }
+    None
 }
 
 /// The session timers (CronCreate jobs) still armed at the end of `hist`, a Claude Code transcript's records in order, for a relaunch to name (crate::duty::relaunch `stopped_timers`).
 ///
-/// Claude Code's own `session_cron_carry` attachment, written at every compaction, after a CronCreate and at the exit,
-/// lists the jobs live when it was written (`{id, cron, prompt, recurring, createdAt, maxAgeMs}`). The newest one is the
-/// base; after it a CronCreate's result arms a job (its `toolUseResult.id`, else the id in its text), a CronDelete ends
-/// it, and a fire (`scheduled_task_fire`, a `turnOrigin: scheduled` turn) spends a one-shot (`recurring: false`). With
-/// no carry the whole of `hist` is walked. A durable job (`durable: true`) lives in the project's
-/// .claude/scheduled_tasks.json and survives a restart, so it is never named; a recurring job past its `maxAgeMs` from
-/// its `createdAt` (`now_ms`; 0 = never) has ended by Claude Code's own age bound and is not named either.
+/// Claude Code's own `session_cron_carry` attachment, written at every compaction, after a CronCreate and at the
+/// exit, lists jobs as `{id, cron, prompt, recurring, createdAt, maxAgeMs}`. THE EXIT'S CARRY LISTS THE RECURRING
+/// JOBS ONLY, so a carry that omits a job ends it only when it is recurring. A one-shot ends by its fire
+/// (`scheduled_task_fire`, a `turnOrigin: scheduled` turn) or a CronDelete's non-error result, and a CronCreate's
+/// result arms a job (its `toolUseResult.id`, else the id in its text). An ended id stays ended (compaction copies
+/// old records forward), and a job armed again with the same cron and prompt replaces the old one. A durable job
+/// (`durable: true`) lives in the project's.claude/scheduled_tasks.json and survives a restart, so it is never
+/// named; a recurring job past its `maxAgeMs` from its `createdAt` has ended by Claude Code's own age bound. A
+/// one-shot whose moment passed is left out, or, when it passed no earlier than the newest carry (less
+/// [`MISSED_GRACE_MS`]), named `missed`. `now_ms` 0: no time bound.
 pub fn armed_timers(hist: &[(i64, Value)], now_ms: i64) -> Vec<ArmedTimer> {
     let number = |v: Option<&Value>| v.and_then(Value::as_f64).map_or(0, |n| n as i64);
-    let carried = |d: &Value| -> Option<Vec<Value>> {
-        let a = get(d, "attachment").filter(|_| get_str(d, "type") == Some("attachment"))?;
-        match (get_str(a, "type"), get(a, "tasks")) {
-            (Some("session_cron_carry"), Some(Value::Array(tasks))) => Some(tasks.clone()),
-            _ => None,
-        }
-    };
     // (the timer, its createdAt ms, its maxAgeMs)
     let mut jobs: Vec<(ArmedTimer, i64, i64)> = Vec::new();
-    let base = hist.iter().rposition(|(_, d)| carried(d).is_some());
-    for t in base.and_then(|at| carried(&hist[at].1)).unwrap_or_default() {
-        let (Some(id), Some(cron)) = (get_str(&t, "id"), get_str(&t, "cron")) else { continue };
-        if get(&t, "durable") == Some(&Value::Bool(true)) {
-            continue;
+    let mut ended: HashSet<String> = HashSet::new();
+    let mut carried_at = 0i64;
+    let arm = |jobs: &mut Vec<(ArmedTimer, i64, i64)>, ended: &mut HashSet<String>, job: (ArmedTimer, i64, i64)| {
+        if ended.contains(&job.0.id) { return; }
+        jobs.retain(|(j, _, _)| {
+            let twin = j.id != job.0.id && j.cron == job.0.cron && j.prompt == job.0.prompt;
+            if twin { ended.insert(j.id.clone()); }
+            !twin && j.id != job.0.id
+        });
+        jobs.push(job);
+    };
+    // Neither a request nor a refused tool call changes the armed set. Match by tool id, not job id.
+    let mut pending = HashMap::new();
+    for (_, d) in hist {
+        let carry = get(d, "attachment").filter(|a| get_str(d, "type") == Some("attachment") && get_str(a, "type") == Some("session_cron_carry"));
+        if let Some(Value::Array(tasks)) = carry.and_then(|a| get(a, "tasks")) {
+            carried_at = carried_at.max(epoch_ms(get_str(d, "timestamp")));
+            jobs.retain(|(j, _, _)| !j.recurring || tasks.iter().any(|t| get_str(t, "id") == Some(j.id.as_str())));
+            for t in tasks {
+                let (Some(id), Some(cron)) = (get_str(t, "id"), get_str(t, "cron")) else { continue };
+                if get(t, "durable") == Some(&Value::Bool(true)) {
+                    continue;
+                }
+                let timer = ArmedTimer {
+                    id: id.to_owned(),
+                    cron: cron.to_owned(),
+                    prompt: get_str(t, "prompt").unwrap_or("").to_owned(),
+                    recurring: get(t, "recurring") != Some(&Value::Bool(false)),
+                    missed: false,
+                };
+                arm(&mut jobs, &mut ended, (timer, number(get(t, "createdAt")), number(get(t, "maxAgeMs"))));
+            }
         }
-        let timer = ArmedTimer {
-            id: id.to_owned(),
-            cron: cron.to_owned(),
-            prompt: get_str(&t, "prompt").unwrap_or("").to_owned(),
-            recurring: get(&t, "recurring") != Some(&Value::Bool(false)),
-        };
-        jobs.push((timer, number(get(&t, "createdAt")), number(get(&t, "maxAgeMs"))));
-    }
-    let mut creates: HashMap<String, Value> = HashMap::new();
-    for (_, d) in &hist[base.map_or(0, |at| at + 1)..] {
         if let Some(Value::Array(c)) = content(d) {
             for b in c {
                 match (get_str(b, "type"), get_str(b, "name")) {
-                    (Some("tool_use"), Some("CronCreate")) => {
-                        if let Some(id) = get_str(b, "id") {
-                            creates.insert(id.to_owned(), get(b, "input").cloned().unwrap_or(Value::Null));
-                        }
-                    }
-                    (Some("tool_use"), Some("CronDelete")) => {
-                        if let Some(jid) = get(b, "input").and_then(|i| get_str(i, "id")) {
-                            jobs.retain(|(j, _, _)| j.id != jid);
+                    (Some("tool_use"), Some(name @ ("CronCreate" | "CronDelete"))) => {
+                        if let (Some(id), Some(input)) = (get_str(b, "id"), get(b, "input")) {
+                            pending.insert(id, (name, input));
                         }
                     }
                     (Some("tool_result"), _) => {
-                        let Some(inp) = get_str(b, "tool_use_id").and_then(|t| creates.remove(t)) else { continue };
+                        let Some((name, inp)) = get_str(b, "tool_use_id").and_then(|t| pending.remove(t)) else { continue };
+                        if get(b, "is_error") == Some(&Value::Bool(true)) { continue; }
+                        if name == "CronDelete" {
+                            if let Some(jid) = get_str(inp, "id") {
+                                jobs.retain(|(j, _, _)| j.id != jid);
+                                ended.insert(jid.to_owned());
+                            }
+                            continue;
+                        }
                         let tur = get(d, "toolUseResult").filter(|t| is_obj(t));
-                        let field = |k: &str| tur.and_then(|t| get(t, k)).or_else(|| get(&inp, k));
+                        let field = |k: &str| tur.and_then(|t| get(t, k)).or_else(|| get(inp, k));
                         if field("durable") == Some(&Value::Bool(true)) {
                             continue;
                         }
                         let job = tur.and_then(|t| get_str(t, "id")).map(str::to_owned)
                             .or_else(|| scheduled_job_id(&text_of(get(b, "content").unwrap_or(&Value::Null))));
-                        let (Some(id), Some(cron)) = (job, get_str(&inp, "cron")) else { continue };
-                        jobs.retain(|(j, _, _)| j.id != id);
+                        let (Some(id), Some(cron)) = (job, get_str(inp, "cron")) else { continue };
                         let timer = ArmedTimer {
                             id,
                             cron: cron.to_owned(),
-                            prompt: get_str(&inp, "prompt").unwrap_or("").to_owned(),
+                            prompt: get_str(inp, "prompt").unwrap_or("").to_owned(),
                             recurring: field("recurring") != Some(&Value::Bool(false)),
+                            missed: false,
                         };
-                        jobs.push((timer, epoch_ms(get_str(d, "timestamp")), number(tur.and_then(|t| get(t, "maxAgeMs")))));
+                        arm(&mut jobs, &mut ended, (timer, epoch_ms(get_str(d, "timestamp")), number(tur.and_then(|t| get(t, "maxAgeMs")))));
                     }
                     _ => {}
                 }
@@ -3512,12 +3366,25 @@ pub fn armed_timers(hist: &[(i64, Value)], now_ms: i64) -> Vec<ArmedTimer> {
             _ => None,
         };
         if let Some(fired) = fired {
-            jobs.retain(|(j, _, _)| j.recurring || j.id != fired);
+            jobs.retain(|(j, _, _)| {
+                let spent = !j.recurring && j.id == fired;
+                if spent { ended.insert(j.id.clone()); }
+                !spent
+            });
         }
     }
+    let zone = fleetd_infra::time::Zone::local();
     jobs.into_iter()
         .filter(|(_, born, max_age)| *max_age <= 0 || *born <= 0 || born.saturating_add(*max_age) > now_ms)
-        .map(|(t, _, _)| t)
+        .filter_map(|(mut t, born, _)| {
+            if !t.recurring && born > 0 && now_ms > 0 {
+                if let Some(due) = cron_first(&t.cron, born / 1000, &zone).map(|s| s.saturating_mul(1000)).filter(|due| *due <= now_ms) {
+                    if due < carried_at.saturating_sub(MISSED_GRACE_MS) { return None; }
+                    t.missed = true;
+                }
+            }
+            Some(t)
+        })
         .collect()
 }
 
@@ -3826,30 +3693,6 @@ pub struct Estimate {
     pub cal: Calibration,
 }
 
-impl Estimate {
-    /// The `cal` dict `estimate` returns (rounded rates, signature char totals).
-    pub fn cal_dict(&self, src_sig: i64, fold_sig: i64) -> Value {
-        let mut m = serde_json::Map::new();
-        m.insert("per_char".into(), round4(self.cal.per_char));
-        m.insert("per_signature_char".into(), round4(self.cal.per_sig));
-        m.insert("requests".into(), Value::from(self.cal.requests));
-        m.insert(
-            "worst_error".into(),
-            match self.cal.worst {
-                Some(w) => Value::from(w),
-                None => Value::Null,
-            },
-        );
-        m.insert("source_signature_chars".into(), Value::from(src_sig));
-        m.insert("fold_signature_chars".into(), Value::from(fold_sig));
-        Value::Object(m)
-    }
-}
-
-fn round4(x: f64) -> Value {
-    Value::from((x * 10_000.0).round() / 10_000.0)
-}
-
 /// `estimate` — the source's last real request plus the fitted cost of the difference the fold makes.
 pub fn estimate(
     src_recs: &[(i64, Value)],
@@ -3996,24 +3839,10 @@ pub fn set_usage(
 pub const AUTO: &str = "compaction.fold_auto";
 /// `compaction.fold_seat_words`.
 pub const SEAT_WORDS: &str = "compaction.fold_seat_words";
-/// `compaction.fold_skip_harnesses`.
-pub const SKIP_HARNESSES: &str = "compaction.fold_skip_harnesses";
-/// `compaction.fold_off_max_s`.
-pub const OFF_MAX: &str = "compaction.fold_off_max_s";
 /// The keys that may carry an off-window sidecar.
 pub const OFF_KEYS: [&str; 2] = [AUTO, SEAT_WORDS];
 /// The sidecar within the same override document.
 pub const OFF_RECORDS: &str = "_autofold_off";
-/// The settings keys the `KNOBS` dict maps each word name to.
-pub const KNOB_AUTO: &str = AUTO;
-pub const KNOB_TRIGGER_SHARE: &str = "compaction.fold_trigger_share";
-pub const KNOB_TARGET_TOKENS: &str = "compaction.fold_target_tokens";
-/// The seat-only knob names.
-pub const OPTIONAL_KNOBS: [&str; 1] = ["range_tokens"];
-pub const MIN_RANGE_TOKENS: i64 = 20000;
-/// Harness name aliases.
-pub const HARNESS_ALIASES: [(&str, &str); 1] = [("claude-code", "claude-native")];
-
 /// `_off_word` — a `<seat>:auto=off|false` word.
 fn off_word(word: &Value) -> bool {
     let Some(w) = word.as_str() else { return false };
@@ -4095,267 +3924,6 @@ pub fn effective(
     (out, format!(" (off expired at {text})"))
 }
 
-/// `_normalize_harness` — a harness word, casefolded with its alias.
-fn normalize_harness(word: Option<&str>) -> String {
-    let cleaned = word.unwrap_or("").trim().to_lowercase();
-    HARNESS_ALIASES
-        .iter()
-        .find(|(k, _)| *k == cleaned)
-        .map(|(_, v)| (*v).to_owned())
-        .unwrap_or(cleaned)
-}
-
-/// `powercompact_hooks_installed` — `config_home/settings.json` installs fleet hooks for PreCompact and SessionStart(compact).
-pub fn powercompact_hooks_installed(config_home: Option<&str>) -> bool {
-    let Some(home) = config_home.filter(|h| !h.is_empty()) else { return false };
-    let path = std::path::Path::new(home).join("settings.json");
-    let Ok(bytes) = fleetd_infra::fs::read_regular(&path) else { return false };
-    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else { return false };
-    let Some(hooks) = get(&doc, "hooks").filter(|h| is_obj(h)) else { return false };
-    let group_hooks = |rows: &[Value]| -> Vec<Value> {
-        let mut out = Vec::new();
-        for group in rows {
-            if !is_obj(group) {
-                continue;
-            }
-            if let Some(Value::Array(hs)) = get(group, "hooks") {
-                out.extend(hs.iter().cloned());
-            }
-        }
-        out
-    };
-    let is_fleet_hook = |hook: &Value| -> bool {
-        let Some(text) = get_str(hook, "command") else { return false };
-        text.starts_with(": fleet move_seat front-seats;")
-            || hook_wrapper(text)
-            || hook_fleet_cmd(text)
-            || text.contains("/bin/fleet-hook") && !following_word_char(text, "/bin/fleet-hook")
-    };
-    let has_pre = match get(hooks, "PreCompact") {
-        Some(Value::Array(rows)) => group_hooks(rows).iter().any(is_fleet_hook),
-        _ => false,
-    };
-    if !has_pre {
-        return false;
-    }
-    let matcher_matches_compact = |m: Option<&Value>| -> bool {
-        match m {
-            None => true,
-            Some(Value::String(s)) if s.is_empty() || s == "*" => true,
-            Some(Value::String(s)) => substring_present(s, "compact"),
-            _ => false,
-        }
-    };
-    match get(hooks, "SessionStart") {
-        Some(Value::Array(rows)) => rows.iter().any(|group| {
-            is_obj(group)
-                && matcher_matches_compact(get(group, "matcher"))
-                && group_hooks(std::slice::from_ref(group)).iter().any(is_fleet_hook)
-        }),
-        _ => false,
-    }
-}
-
-fn following_word_char(text: &str, needle: &str) -> bool {
-    // True when a word char immediately follows `needle` (so the (?![\w-]) lookahead fails).
-    if let Some(at) = text.find(needle) {
-        let after = at + needle.len();
-        return text[after..].chars().next().map(|c| c.is_alphanumeric() || c == '_' || c == '-').unwrap_or(false);
-    }
-    false
-}
-
-fn substring_present(haystack: &str, needle: &str) -> bool {
-    haystack.contains(needle)
-}
-
-/// `^: fleet move_seat front-seats;` is the marker, checked above.
-fn hook_wrapper(text: &str) -> bool {
-    // Strip leading `NAME=value ` assignments, then require `<path>/bin/fleet-seat-hook` then whitespace or end.
-    let rest = strip_env_assignments(text);
-    let r = rest.trim_start();
-    let trimmed = if (r.starts_with('\'') && r.contains("'/bin/fleet-seat-hook'")) || r.contains("/bin/fleet-seat-hook") {
-        r
-    } else {
-        return false;
-    };
-    // The quoted form: '<...>/bin/fleet-seat-hook' followed by whitespace/end.
-    if let Some(inner) = trimmed.strip_prefix('\'') {
-        if let Some(end) = inner.find("'/bin/fleet-seat-hook'") {
-            let after = &inner[end + "'/bin/fleet-seat-hook'".len()..];
-            return after.is_empty() || after.starts_with(char::is_whitespace);
-        }
-    }
-    // The bare form: a non-space path ending in /bin/fleet-seat-hook, then whitespace/end.
-    if let Some(at) = trimmed.find("/bin/fleet-seat-hook") {
-        let before = &trimmed[..at];
-        let path_ok = !before.contains(char::is_whitespace) && (before.ends_with('/') || before.is_empty() || before.contains('/'));
-        let after = &trimmed[at + "/bin/fleet-seat-hook".len()..];
-        return path_ok && (after.is_empty() || after.starts_with(char::is_whitespace));
-    }
-    false
-}
-
-/// `_HOOK_FLEET_CMD`: env assignments then `exec <path>/bin/(fleet-hook|fleetc) `.
-fn hook_fleet_cmd(text: &str) -> bool {
-    let rest = strip_env_assignments(text);
-    let Some(body) = rest.strip_prefix("exec ") else { return false };
-    if body.contains(char::is_whitespace) {
-        for cmd in ["/bin/fleet-hook", "/bin/fleetc"] {
-            if let Some(at) = body.find(cmd) {
-                let path = &body[..at];
-                let no_space = !path.trim_end().contains(char::is_whitespace);
-                let after = &body[at + cmd.len()..];
-                if no_space && after.starts_with(' ') {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn strip_env_assignments(text: &str) -> &str {
-    let mut rest = text;
-    loop {
-        let trimmed = rest;
-        let Some(sp) = trimmed.find(' ') else { return trimmed };
-        let word = &trimmed[..sp];
-        if let Some(eq) = word.find('=') {
-            let (name, val) = (&word[..eq], &word[eq + 1..]);
-            let name_ok = !name.is_empty()
-                && name.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if name_ok && !val.is_empty() && !val.contains(char::is_whitespace) {
-                rest = &trimmed[sp + 1..];
-                continue;
-            }
-        }
-        return trimmed;
-    }
-}
-
-/// `harness_skipped` — the seat's harness is in `compaction.fold_skip_harnesses` and its config home has both hooks.
-pub fn harness_skipped(record: Option<&Value>, setting: &dyn Fn(&str) -> Option<Value>) -> bool {
-    let Some(record) = record.filter(|r| is_obj(r)) else { return false };
-    let raw = setting(SKIP_HARNESSES);
-    let Some(raw) = raw else { return false };
-    let skip: HashSet<String> = match &raw {
-        Value::Array(items) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|w| !w.trim().is_empty())
-            .map(|w| normalize_harness(Some(w)))
-            .collect(),
-        _ => HashSet::new(),
-    };
-    if skip.is_empty() {
-        return false;
-    }
-    let harness = normalize_harness(get_str(record, "harness"));
-    if harness.is_empty() || !skip.contains(&harness) {
-        return false;
-    }
-    powercompact_hooks_installed(get_str(record, "config_home"))
-}
-
-/// One seat's fold knobs.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SeatKnobs {
-    pub auto: Value,
-    pub trigger_share: Value,
-    pub target_tokens: Value,
-    pub range_tokens: Value,
-    pub powercompact: bool,
-    pub duty_held: bool,
-    pub bad: Vec<Value>,
-}
-
-impl SeatKnobs {
-    pub fn as_value(&self) -> Value {
-        let mut m = serde_json::Map::new();
-        m.insert("auto".into(), self.auto.clone());
-        m.insert("trigger_share".into(), self.trigger_share.clone());
-        m.insert("target_tokens".into(), self.target_tokens.clone());
-        m.insert("range_tokens".into(), self.range_tokens.clone());
-        m.insert("bad".into(), Value::Array(self.bad.clone()));
-        m.insert("powercompact".into(), Value::Bool(self.powercompact));
-        m.insert("duty_held".into(), Value::Bool(self.duty_held));
-        Value::Object(m)
-    }
-}
-
-/// `seat_knobs` — the settings with this seat's `compaction.fold_seat_words` laid over them.
-pub fn seat_knobs(setting: &dyn Fn(&str) -> Option<Value>, seat: &str, record: Option<&Value>) -> SeatKnobs {
-    let value_or = |key: &str| setting(key).unwrap_or(Value::Null);
-    let mut out = SeatKnobs {
-        auto: value_or(KNOB_AUTO),
-        trigger_share: value_or(KNOB_TRIGGER_SHARE),
-        target_tokens: value_or(KNOB_TARGET_TOKENS),
-        range_tokens: Value::Null,
-        powercompact: false,
-        duty_held: false,
-        bad: Vec::new(),
-    };
-    let mut auto_explicit = false;
-    let words = setting(SEAT_WORDS);
-    let words = match words {
-        Some(Value::Array(a)) => a,
-        _ => Vec::new(),
-    };
-    for word in &words {
-        let w = scalar_word(word);
-        let (who, rest) = match w.split_once(':') {
-            Some(x) => x,
-            None => (w.as_str(), ""),
-        };
-        let colon = w.contains(':');
-        let (name, value) = match rest.split_once('=') {
-            Some(x) => x,
-            None => (rest, ""),
-        };
-        let eq = rest.contains('=');
-        if who != seat {
-            continue;
-        }
-        let known = matches!(name, "auto" | "trigger_share" | "target_tokens") || OPTIONAL_KNOBS.contains(&name);
-        if !(colon && eq) || !known {
-            out.bad.push(word.clone());
-            continue;
-        }
-        match name {
-            "auto" => {
-                let lv = value.to_ascii_lowercase();
-                if !matches!(lv.as_str(), "on" | "off" | "true" | "false") {
-                    out.bad.push(word.clone());
-                } else {
-                    out.auto = Value::Bool(matches!(lv.as_str(), "on" | "true"));
-                    auto_explicit = true;
-                }
-            }
-            "trigger_share" => match value.parse::<f64>() {
-                Ok(share) if (0.1..=0.95).contains(&share) => out.trigger_share = Value::from(share),
-                _ => out.bad.push(word.clone()),
-            },
-            "range_tokens" => match value.parse::<i64>() {
-                Ok(tokens) if tokens >= MIN_RANGE_TOKENS => out.range_tokens = Value::from(tokens),
-                _ => out.bad.push(word.clone()),
-            },
-            _ => match value.parse::<i64>() {
-                Ok(tokens) if tokens >= 50000 => out.target_tokens = Value::from(tokens),
-                _ => out.bad.push(word.clone()),
-            },
-        }
-    }
-    let pc = harness_skipped(record, setting);
-    if pc && !auto_explicit {
-        out.auto = Value::Bool(false);
-    }
-    out.powercompact = pc;
-    out.duty_held = truthy(&out.auto) || pc;
-    out
-}
-
 /// Python `str(word)` for a knob word (a string as-is; other scalars rendered).
 fn scalar_word(word: &Value) -> String {
     match word {
@@ -4367,51 +3935,9 @@ fn scalar_word(word: &Value) -> String {
 }
 
 
-/// What the gate answers when it cannot name either side's pool.
-pub const UNKNOWN_POOL: &str = "<unknown>";
-
-/// `same_pool` — whether two seats' routes are the same pool.
-pub fn same_pool(mine: Option<&str>, other: Option<&str>) -> bool {
-    let a = mine.filter(|s| !s.is_empty());
-    let b = other.filter(|s| !s.is_empty());
-    match (a, b) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    }
-}
-
-/// `gap_holds` — why the gap holds a seat, else `None`.
-pub fn gap_holds(
-    now: i64,
-    since: Option<i64>,
-    gap_s: i64,
-    mine: Option<&str>,
-    other: Option<&str>,
-    over_trigger: bool,
-) -> Option<String> {
-    if over_trigger {
-        return None;
-    }
-    let since = since.filter(|s| *s != 0)?;
-    if now - since >= gap_s {
-        return None;
-    }
-    if !same_pool(mine, other) {
-        return None;
-    }
-    Some(format!(
-        "gap: the last move was {} s ago (compaction.fold_gap_s {}), same pool",
-        now - since,
-        gap_s
-    ))
-}
-
 
 /// `seats.rescuer`.
 pub const RESCUER: &str = "seats.rescuer";
-/// `seats.breakglass_fold_seats`.
-pub const INFRA: &str = "seats.breakglass_fold_seats";
-
 pub use crate::record::valid_name;
 
 /// `rescuer_for` — the exact rescuer for `seat`, or None.
@@ -4436,36 +3962,7 @@ pub fn rescuer_for(value: &Value, seat: &str) -> Option<String> {
     table.get(seat).cloned()
 }
 
-/// `infra_seats` — the seats `seats.breakglass_fold_seats` names; a malformed word grants nothing.
-pub fn infra_seats(setting: &dyn Fn(&str) -> Option<Value>) -> BTreeSet<String> {
-    let Some(words) = setting(INFRA) else { return BTreeSet::new() };
-    let Some(list) = words.as_array() else { return BTreeSet::new() };
-    list.iter()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|w| valid_name(w))
-        .map(str::to_owned)
-        .collect()
-}
 
-
-
-/// What to do when the stand-down/freeze record cannot be read.
-pub fn fold_action_for_unreadable_freeze(why: &str) -> bool {
-    let _ = why;
-    true // treat as resting: do not fold
-}
-
-/// What to do when a seat's pool cannot be named.
-pub fn fold_action_for_unreadable_capacity(why: &str) -> bool {
-    let _ = why;
-    true // same pool: the gap holds
-}
-
-/// What to do when the caller's selection cannot be resolved.
-pub fn fold_action_for_unreadable_selection(why: &str) -> Result<(), Error> {
-    Err(refused(format!("the fold selection could not be resolved: {why}")))
-}
 
 
 /// A random v4 UUID, as Python's `str(uuid.uuid4())`. Mirrors `uuid.uuid4()`.
@@ -4895,6 +4392,7 @@ pub struct Fold {
     pub beacon_patterns: Vec<String>,
     pub narration: bool,
     pub target: i64,
+    pub outcome_hints: bool,
     // derived during run()
     pub recipe: Option<String>,
     pub topic: Option<String>,
@@ -4936,6 +4434,7 @@ impl Default for Fold {
             beacon_patterns: Vec::new(),
             narration: false,
             target: 0,
+            outcome_hints: false,
             recipe: None,
             topic: None,
             keep_lines: HashSet::new(),
@@ -5278,7 +4777,6 @@ impl Fold {
         records.push(Value::Object(m));
         records
     }
-
 
     /// `_legacy` — the whole pre-lean fold walk.
     fn legacy(&mut self, hist: Vec<(i64, Value)>, end: f64) -> Result<Vec<Value>, Error> {
@@ -5807,33 +5305,65 @@ impl Fold {
             return records.into_iter().map(|(_, d)| d).collect();
         }
         let mut out: Vec<Option<Value>> = Vec::new();
-        let mut run: Vec<(i64, usize, Option<String>)> = Vec::new();
+        struct RunSeg {
+            line: i64,
+            calls: usize,
+            ts: Option<String>,
+            calls_detail: Vec<(String, String)>,
+        }
+        impl RunSeg {
+            fn plain(line: i64, ts: Option<String>) -> RunSeg {
+                RunSeg { line, calls: 0, ts, calls_detail: Vec::new() }
+            }
+        }
+        let mut run: Vec<RunSeg> = Vec::new();
         let mut gone: HashSet<String> = HashSet::new();
         let mut emitted: HashSet<Vec<i64>> = HashSet::new();
         let mut slot: Vec<usize> = Vec::new();
         let tight = self.tight;
+        let outcome_hints = self.outcome_hints;
         let src = self.src.clone();
         let mut stats = std::mem::take(&mut self.stats);
+        // tool_use_id -> condensed command label, and -> the marker's per-call hint once its folded
+        // result is read. Filled only under `outcome_hints`; ids are unique per session.
+        let mut call_labels: HashMap<String, String> = HashMap::new();
+        let mut call_hints: HashMap<String, String> = HashMap::new();
 
-        let flush = |run: &mut Vec<(i64, usize, Option<String>)>,
+        let flush = |run: &mut Vec<RunSeg>,
                      out: &mut Vec<Option<Value>>,
                      slot: &mut Vec<usize>,
-                     stats: &mut FoldStats| {
+                     stats: &mut FoldStats,
+                     call_hints: &HashMap<String, String>| {
             if run.is_empty() {
                 return;
             }
-            let lines: Vec<i64> = run.iter().map(|x| x.0).collect();
-            let calls: usize = run.iter().map(|x| x.1).sum();
+            let lines: Vec<i64> = run.iter().map(|x| x.line).collect();
+            let calls: usize = run.iter().map(|x| x.calls).sum();
             let mut marker = None;
             if calls > 0 {
-                let ts: Vec<&String> = run.iter().filter_map(|x| x.2.as_ref()).collect();
+                let ts: Vec<&String> = run.iter().filter_map(|x| x.ts.as_ref()).collect();
                 let first = ts.first().map(|s| s.get(11..16).unwrap_or("?")).unwrap_or("?");
                 let last = ts.last().map(|s| s.get(11..16).unwrap_or("?")).unwrap_or("?");
-                let text = format!(
+                let mut text = format!(
                     "{MARK}{calls} tool calls and their results, {first}Z to {last}Z, source lines {}-{} of {src} | each call: cv cat {src} <tool_use_id>]",
                     lines.iter().min().copied().unwrap_or(0),
                     lines.iter().max().copied().unwrap_or(0)
                 );
+                if outcome_hints {
+                    let mut listed: Vec<String> = Vec::new();
+                    for seg in run.iter() {
+                        for (id, label) in &seg.calls_detail {
+                            listed.push(call_hints.get(id).cloned().unwrap_or_else(|| format!("{id}: {label}")));
+                        }
+                    }
+                    if let Some(segment) = collapse_hint_segment(listed) {
+                        text = format!(
+                            "{MARK}{calls} tool calls and their results, {first}Z to {last}Z, source lines {}-{} of {src} | calls: {segment} | each call: cv cat {src} <tool_use_id>]",
+                            lines.iter().min().copied().unwrap_or(0),
+                            lines.iter().max().copied().unwrap_or(0)
+                        );
+                    }
+                }
                 let stamp = if !slot.is_empty() {
                     ts.first().map(|s| (*s).clone()).unwrap_or_default()
                 } else {
@@ -5875,12 +5405,12 @@ impl Fold {
                         slot.push(out.len());
                         out.push(None);
                     }
-                    run.push((line, 0, get_str(&d, "timestamp").map(str::to_owned)));
+                    run.push(RunSeg::plain(line, get_str(&d, "timestamp").map(str::to_owned)));
                     continue;
                 }
             }
             if selected.contains(&line) {
-                flush(&mut run, &mut out, &mut slot, &mut stats);
+                flush(&mut run, &mut out, &mut slot, &mut stats, &call_hints);
                 let group = self.pointer_groups.iter().find(|g| g.contains(&line)).cloned();
                 if let Some(group) = group {
                     let mut sorted: Vec<i64> = group.iter().copied().collect();
@@ -5907,11 +5437,23 @@ impl Fold {
                     gone.extend(ids.iter().cloned());
                     add_stat(&mut stats, "collapsed: tool calls", n, 0);
                     let calls = c.as_array().map(|a| a.len()).unwrap_or(0);
+                    let mut seg = RunSeg {
+                        line,
+                        calls,
+                        ts: get_str(&d, "timestamp").map(str::to_owned),
+                        calls_detail: Vec::new(),
+                    };
+                    if outcome_hints {
+                        for (id, label) in tool_use_labels(&d) {
+                            call_labels.insert(id.clone(), label.clone());
+                            seg.calls_detail.push((id, label));
+                        }
+                    }
                     if tight && run.is_empty() {
                         slot.push(out.len());
                         out.push(None);
                     }
-                    run.push((line, calls, get_str(&d, "timestamp").map(str::to_owned)));
+                    run.push(seg);
                     continue;
                 }
             }
@@ -5926,7 +5468,12 @@ impl Fold {
                     slot.push(out.len());
                     out.push(None);
                 }
-                run.push((line, 0, get_str(&d, "timestamp").map(str::to_owned)));
+                if outcome_hints {
+                    for (tid, condensed) in tool_result_hints(&d, &call_labels) {
+                        call_hints.insert(tid.clone(), format!("{tid}: {condensed}"));
+                    }
+                }
+                run.push(RunSeg::plain(line, get_str(&d, "timestamp").map(str::to_owned)));
                 continue;
             }
             let ty_attach = attachment(&d).and_then(|a| get_str(a, "type")).unwrap_or("");
@@ -5938,12 +5485,12 @@ impl Fold {
             let joins = tight_joins(&d);
             let close_here = if tight { !joins } else { matches!(t, "user" | "assistant") };
             if close_here {
-                flush(&mut run, &mut out, &mut slot, &mut stats);
+                flush(&mut run, &mut out, &mut slot, &mut stats, &call_hints);
             }
             let _ = d.as_object_mut().map(|o| o.remove("_line"));
             out.push(Some(d));
         }
-        flush(&mut run, &mut out, &mut slot, &mut stats);
+        flush(&mut run, &mut out, &mut slot, &mut stats, &call_hints);
         self.recs = hist;
         self.stats = stats;
         let flat: Vec<Value> = out.into_iter().flatten().collect();
@@ -5976,7 +5523,14 @@ impl Fold {
         };
         let min = group.iter().min().copied().unwrap_or(0);
         let max = group.iter().max().copied().unwrap_or(0);
-        let text = format!("{MARK}{grammar}, selected by the caller, source lines {min}-{max} of {} | cv cat {} <tool_use_id>]", self.src, self.src);
+        let calls = if self.outcome_hints {
+            collapse_hint_segment(self.pointer_hints(group, hist))
+                .map(|s| format!(" | calls: {s}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let text = format!("{MARK}{grammar}, selected by the caller, source lines {min}-{max} of {}{calls} | cv cat {} <tool_use_id>]", self.src, self.src);
         let ts = hist
             .iter()
             .find(|(l, _)| *l == min)
@@ -5993,6 +5547,37 @@ impl Fold {
         msg.insert("content".into(), Value::String(text));
         m.insert("message".into(), Value::Object(msg));
         Value::Object(m)
+    }
+
+    fn pointer_hints(&self, group: &HashSet<i64>, hist: &[(i64, Value)]) -> Vec<String> {
+        let mut labels: HashMap<String, String> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        for (line, d) in hist {
+            if !group.contains(line) {
+                continue;
+            }
+            for (id, label) in tool_use_labels(d) {
+                if labels.insert(id.clone(), label).is_none() {
+                    order.push(id);
+                }
+            }
+        }
+        let mut hints: HashMap<String, String> = HashMap::new();
+        for (line, d) in hist {
+            if !group.contains(line) {
+                continue;
+            }
+            for (tid, condensed) in tool_result_hints(d, &labels) {
+                hints.insert(tid, condensed);
+            }
+        }
+        order
+            .iter()
+            .map(|id| match hints.get(id) {
+                Some(h) => format!("{id}: {h}"),
+                None => format!("{id}: {}", labels.get(id).map(String::as_str).unwrap_or("")),
+            })
+            .collect()
     }
 
     /// `_narration_plan` — the uuids of narration records that go with their message's collapsed tool calls.
@@ -6079,7 +5664,7 @@ fn basename(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_owned()
 }
 
-fn set_message_content(d: &mut Value, text: &str) {
+pub(crate) fn set_message_content(d: &mut Value, text: &str) {
     if let Some(msg) = d.get_mut("message").and_then(|m| m.as_object_mut()) {
         msg.insert("content".into(), Value::String(text.to_owned()));
     }
@@ -6097,7 +5682,7 @@ fn set_block_content(d: &mut Value, tid: &str, text: &str) {
     }
 }
 
-fn set_rendered(d: &mut Value, text: &str) {
+pub(crate) fn set_rendered(d: &mut Value, text: &str) {
     let mut row = serde_json::Map::new();
     row.insert("content".into(), Value::String(text.to_owned()));
     if let Some(obj) = d.as_object_mut() {
@@ -6450,29 +6035,6 @@ mod len_unit_sweep_tooth {
         assert!(
             resumable(link_sess.to_str().unwrap(), 65_536, 200_000.0).is_err(),
             "resumable must refuse a symlinked session file"
-        );
-
-        // 2. powercompact_hooks_installed must refuse a symlinked settings.json.
-        let hooks_json = serde_json::json!({
-            "hooks": {
-                "PreCompact": [{"hooks": [{"command": "/usr/local/bin/fleet-hook"}]}],
-                "SessionStart": [{"matcher": "compact", "hooks": [{"command": "/usr/local/bin/fleet-hook"}]}]
-            }
-        })
-        .to_string();
-        let reg_home = dir.join("reg-home");
-        let sym_home = dir.join("sym-home");
-        std::fs::create_dir_all(&reg_home).unwrap();
-        std::fs::create_dir_all(&sym_home).unwrap();
-        std::fs::write(reg_home.join("settings.json"), &hooks_json).unwrap();
-        std::os::unix::fs::symlink(reg_home.join("settings.json"), sym_home.join("settings.json")).unwrap();
-        assert!(
-            powercompact_hooks_installed(Some(reg_home.to_str().unwrap())),
-            "regular settings.json with fleet hooks must return true"
-        );
-        assert!(
-            !powercompact_hooks_installed(Some(sym_home.to_str().unwrap())),
-            "powercompact_hooks_installed must refuse a symlinked settings.json"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -58,6 +58,10 @@ pub const REGEXP_CACHE_KEY: &str = "hooks.rulehost.regexp_cache_max";
 pub const CAP_SETTLE_KEY: &str = "hooks.rulehost.cap_settle_ms";
 /// How far ahead of a call's cap QuickJS's interrupt stops a rule ([`QuickJsLimits::js_interrupt_lead_ms`]); 0 is a value.
 pub const INTERRUPT_LEAD_KEY: &str = "hooks.rulehost.js_interrupt_lead_ms";
+/// Milliseconds of CPU one rule file may take to load when the server starts ([`QuickJsLimits::start_load_us`]).
+pub const START_LOAD_KEY: &str = "hooks.rulehost.start_load_cpu_ms";
+/// How the error of a load its CPU limit stopped begins: the host tries such a load once more, and no other failed load.
+pub const LOAD_PAST_WALL: &str = "the load was stopped: past its wall budget";
 /// The bytes one fact answer may take inside the rule's runtime before the rule parses it (`fact_weight`); unset or 0
 /// is half the runtime's `memory_bytes` ([`QuickJsLimits::fact_weight_cap`]).
 pub const FACT_WEIGHT_KEY: &str = "hooks.rulehost.fact_weight_bytes";
@@ -77,6 +81,9 @@ pub struct QuickJsLimits {
     pub compile_wall_multiplier: u64,
     /// Floor (in microseconds) for rule compilation wall time.
     pub compile_min_wall_us: u64,
+    /// CPU microseconds one rule file may take to load at the server's start ([`START_LOAD_KEY`]), on the clock of the
+    /// thread that loads it; never less than a load at any other time gets.
+    pub start_load_us: u64,
     /// Maximum serialized JSON byte length of a single fact answer.
     pub max_fact_json_bytes: usize,
     /// Bytes one fact answer may take in the runtime as QuickJS holds it plus the UTF-8 copy the prelude's `JSON.parse`
@@ -110,6 +117,7 @@ impl Default for QuickJsLimits {
             steps: 0,
             compile_wall_multiplier: 20,
             compile_min_wall_us: 100_000,
+            start_load_us: 15_000_000,
             max_fact_json_bytes: 4 << 20,
             fact_weight_bytes: 0,
             command_bytes: 2 << 20,
@@ -151,6 +159,7 @@ impl QuickJsLimits {
             memory_bytes: size(MEMORY_LIMIT_KEY, self.memory_bytes),
             stack_bytes: size(STACK_LIMIT_KEY, self.stack_bytes),
             steps: read(STEP_BUDGET_KEY, self.steps),
+            start_load_us: read(START_LOAD_KEY, self.start_load_us / 1000).saturating_mul(1000),
             command_bytes: size(COMMAND_CAP_KEY, self.command_bytes),
             grace_us: read(GRACE_KEY, self.grace_us),
             max_abandoned: read(MAX_ABANDONED_KEY, self.max_abandoned),
@@ -347,7 +356,7 @@ pub(crate) fn hooks_heap_census(engine: QuickJsHeapCensus) -> Value {
     map.insert("hooks.mood.seats".into(), crate::facts::mood::cache_census());
     map.insert("hooks.fallback.rules_written".into(), fb_rules);
     map.insert("hooks.fallback.seen".into(), fb_seen);
-    map.insert("hooks.state_claim.ledger".into(), crate::facts::state_claim::cache_census());
+    map.insert("hooks.state_claim.release_names".into(), crate::facts::state_claim::cache_census());
     Value::Object(map)
 }
 
@@ -2018,81 +2027,15 @@ impl Engine for QuickJsEngine {
     }
 
     fn compile(&self, file: &str, source: &str) -> Result<Compiled, String> {
-        let wall_us = compile_wall_us(&self.config.limits);
-        let def = QuickJsLimits::default();
-        let use_cache = !file.contains('\0')
-            && self.config.limits.memory_bytes >= def.memory_bytes
-            && self.config.limits.stack_bytes >= def.stack_bytes
-            && wall_us >= compile_wall_us(&def)
-            && self.config.limits.steps == 0;
-        let cache_key = use_cache.then(|| {
-            (crate::host::content_digest(source.as_bytes()), self.config.intrinsics)
-        });
-        if let Some(ref key) = cache_key {
-            if let Some(cache) = COMPILE_CACHE.get() {
-                let hit = cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(key)
-                    .map(|(desc, code)| (desc.clone(), code.to_vec()));
-                if let Some((descriptor, bytecode)) = hit {
-                    let mut modules = self
-                        .modules
-                        .write()
-                        .map_err(|_| "QuickJsEngine module table lock poisoned".to_string())?;
-                    modules.insert(
-                        descriptor.id.clone(),
-                        Arc::new(CompiledModule {
-                            serial: NEXT_MODULE.fetch_add(1, Ordering::Relaxed),
-                            file: file.to_string(),
-                            bytecode,
-                        }),
-                    );
-                    return Ok(Compiled { descriptor });
-                }
-            }
-        }
-        let stripped = strip::strip(source)?;
-        let rt = Runtime::new_for(&self.config.limits, self.id)?;
-        rt.arm(Duration::from_micros(wall_us), None)?;
-        let built = (|| -> Result<(Descriptor, Vec<u8>), String> {
-            let code = compile_to_bytecode(&rt, file, &stripped, true)?;
-            let mut world = World::new(&rt, self.config.intrinsics, &self.config.limits)?;
-            let json = world.descriptor_of(file, &code)?;
-            drop(world);
-            let descriptor = parse_descriptor(&json)?;
-            Ok((descriptor, code))
-        })();
-        let bound = rt.bound();
-        rt.disarm();
-        let (descriptor, bytecode) = match (built, bound) {
-            (_, Some((_, why))) => return Err(format!("the load was {why}")),
-            (Ok(pair), None) => pair,
-            (Err(err), None) => return Err(err),
-        };
-        if let Some(key) = cache_key {
-            let mut cache = COMPILE_CACHE
-                .get_or_init(|| Mutex::new(HashMap::new()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if cache.len() >= COMPILE_CACHE_CAP && !cache.contains_key(&key) {
-                cache.clear();
-            }
-            cache.insert(key, (descriptor.clone(), Arc::from(bytecode.as_slice())));
-        }
-        let mut modules = self
-            .modules
-            .write()
-            .map_err(|_| "QuickJsEngine module table lock poisoned".to_string())?;
-        modules.insert(
-            descriptor.id.clone(),
-            Arc::new(CompiledModule {
-                serial: NEXT_MODULE.fetch_add(1, Ordering::Relaxed),
-                file: file.to_string(),
-                bytecode,
-            }),
-        );
-        Ok(Compiled { descriptor })
+        self.compile_within(file, source, compile_wall_us(&self.config.limits))
+    }
+
+    fn compile_at_start(&self, file: &str, source: &str) -> Result<Compiled, String> {
+        let wall_us = self.config.limits.start_load_us.max(compile_wall_us(&self.config.limits));
+        self.compile_within(file, source, wall_us).map_err(|why| match why.strip_prefix(LOAD_PAST_WALL) {
+            Some(_) => format!("{LOAD_PAST_WALL} of {} ms of CPU ({START_LOAD_KEY})", wall_us / 1000),
+            None => why,
+        })
     }
 
     #[allow(unsafe_code, reason = "resets the runtime's stack top and frees the judge value through the C API")]
@@ -2154,6 +2097,86 @@ impl Engine for QuickJsEngine {
 }
 
 impl QuickJsEngine {
+    /// Load one rule file within `wall_us` of this thread's CPU time: compile it, then read its descriptor in a world of
+    /// its own (the process's first load compiles the prelude too, on the same clock).
+    fn compile_within(&self, file: &str, source: &str, wall_us: u64) -> Result<Compiled, String> {
+        let def = QuickJsLimits::default();
+        let use_cache = !file.contains('\0')
+            && self.config.limits.memory_bytes >= def.memory_bytes
+            && self.config.limits.stack_bytes >= def.stack_bytes
+            && wall_us >= compile_wall_us(&def)
+            && self.config.limits.steps == 0;
+        let cache_key = use_cache.then(|| {
+            (crate::host::content_digest(source.as_bytes()), self.config.intrinsics)
+        });
+        if let Some(ref key) = cache_key {
+            if let Some(cache) = COMPILE_CACHE.get() {
+                let hit = cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(key)
+                    .map(|(desc, code)| (desc.clone(), code.to_vec()));
+                if let Some((descriptor, bytecode)) = hit {
+                    let mut modules = self
+                        .modules
+                        .write()
+                        .map_err(|_| "QuickJsEngine module table lock poisoned".to_string())?;
+                    modules.insert(
+                        descriptor.id.clone(),
+                        Arc::new(CompiledModule {
+                            serial: NEXT_MODULE.fetch_add(1, Ordering::Relaxed),
+                            file: file.to_string(),
+                            bytecode,
+                        }),
+                    );
+                    return Ok(Compiled { descriptor });
+                }
+            }
+        }
+        let stripped = strip::strip(source)?;
+        let rt = Runtime::new_for(&self.config.limits, self.id)?;
+        rt.arm(Duration::from_micros(wall_us), None)?;
+        let built = (|| -> Result<(Descriptor, Vec<u8>), String> {
+            let code = compile_to_bytecode(&rt, file, &stripped, true)?;
+            let mut world = World::new(&rt, self.config.intrinsics, &self.config.limits)?;
+            let json = world.descriptor_of(file, &code)?;
+            drop(world);
+            let descriptor = parse_descriptor(&json)?;
+            Ok((descriptor, code))
+        })();
+        let bound = rt.bound();
+        rt.disarm();
+        let (descriptor, bytecode) = match (built, bound) {
+            (_, Some((Fault::Wall, _))) => return Err(LOAD_PAST_WALL.to_string()),
+            (_, Some((_, why))) => return Err(format!("the load was {why}")),
+            (Ok(pair), None) => pair,
+            (Err(err), None) => return Err(err),
+        };
+        if let Some(key) = cache_key {
+            let mut cache = COMPILE_CACHE
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= COMPILE_CACHE_CAP && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.insert(key, (descriptor.clone(), Arc::from(bytecode.as_slice())));
+        }
+        let mut modules = self
+            .modules
+            .write()
+            .map_err(|_| "QuickJsEngine module table lock poisoned".to_string())?;
+        modules.insert(
+            descriptor.id.clone(),
+            Arc::new(CompiledModule {
+                serial: NEXT_MODULE.fetch_add(1, Ordering::Relaxed),
+                file: file.to_string(),
+                bytecode,
+            }),
+        );
+        Ok(Compiled { descriptor })
+    }
+
     /// One rule in this thread's kept world, making the runtime and the world when there are none. The flag is false
     /// when the runtime must not serve again (a bound was hit, a job is left pending, or it could not be made).
     #[allow(clippy::too_many_arguments)]

@@ -229,6 +229,9 @@ func TestRow1FabTestCoresMaxParity(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("cores 2:8 + cores-max 8 exit=%d stderr=%q", code, stderr)
 	}
+	if _, attached := submits[0]["attached"]; attached {
+		t.Fatal("a --detach submit says attached: fabd would end a job nobody meant to follow")
+	}
 	res0, _ := submits[0]["resources"].(map[string]any)
 	if fabclient.NumInt(res0["cpu_min_millicores"]) != 2000 || fabclient.NumInt(res0["cpu_millicores"]) != 8000 || fabclient.NumInt(submits[0]["threads_max"]) != 8 {
 		t.Fatalf("case 1 got resources=%v threads_max=%v", res0, submits[0]["threads_max"])
@@ -948,6 +951,44 @@ func TestRow1FabHelpParity(t *testing.T) {
 		argv, _ := submits[idx]["argv"].([]any)
 		if len(argv) != 2 || argv[0] != "cmd" || argv[1] != tc.flag {
 			t.Fatalf("%s -- cmd %s: submitted argv=%#v, want [cmd %s]", tc.verb, tc.flag, submits[idx]["argv"], tc.flag)
+		}
+	}
+}
+
+// `fab test --work-kind KIND` names the job's row of job.kinds, and a fabd without the table gets the job without the word.
+func TestWorkKindReachesOnlyAFabdWithTheTable(t *testing.T) {
+	t.Setenv("FAB_HOME", t.TempDir())
+	t.Setenv("FLEET_CHAT_NAME", "")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	repoDir, tree := initGitBranchRepo(t, "main")
+	for _, tc := range []struct {
+		name     string
+		features []string
+		want     any
+	}{{"with", []string{fabclient.WorkKinds}, "browser"}, {"without", []string{}, nil}} {
+		var submit map[string]any
+		root := filepath.Join(t.TempDir(), "root-"+tc.name)
+		startFakeServerWithFeatures(t, root, "demo", "repo", tc.features, func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+			switch req["op"] {
+			case "source.check":
+				return map[string]any{"ok": true, "held": true, "tree": tree}, true
+			case "job.submit":
+				submit = req
+				return map[string]any{"ok": true, "job": "job_kind_1", "project_id": "demo", "state": "ACCEPTED"}, true
+			default:
+				return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION"}, true
+			}
+		})
+		code, _, stderr := captureRun([]string{
+			"test", "--client-root", root, "--repo", repoDir, "--no-snapshot",
+			"--work-kind", "browser", "--detach", "--quiet", "--", "true",
+		})
+		if code != 0 {
+			t.Fatalf("%s: exit=%d stderr=%q", tc.name, code, stderr)
+		}
+		placement, _ := submit["placement"].(map[string]any)
+		if placement["work_kind"] != tc.want {
+			t.Fatalf("%s: placement.work_kind = %#v, want %#v", tc.name, placement["work_kind"], tc.want)
 		}
 	}
 }

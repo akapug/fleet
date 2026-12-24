@@ -240,11 +240,12 @@ pub fn start_waiter(cfg: T3WaiterConfig) -> Result<HostWaiterHandle, HostError> 
     let stop = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicBool::new(true));
     let (s, r) = (Arc::clone(&stop), Arc::clone(&running));
+    let duty_name = format!("t3-waiter-{}", cfg.seat);
     let handle = thread::Builder::new()
-        .name(format!("t3-waiter-{}", cfg.seat))
+        .name(duty_name.clone())
         .spawn(move || {
             while !s.load(Ordering::SeqCst) {
-                match wait_once(&cfg, &s) {
+                match fleetd_infra::dutyio::fold(&duty_name, || wait_once(&cfg, &s)) {
                     Ok(Some(raw_row)) => {
                         let msg = format_wake(&cfg.seat, &raw_row);
                         if deliver_to_thread(&cfg, &msg).is_err() {

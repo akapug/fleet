@@ -32,15 +32,18 @@ fn dot(word: &str) -> &'static str {
         "reachable" => "\u{1f535}",
         "online" => "\u{1f7e3}",
         "resting" => "\u{1f4a4}",
+        "elsewhere" => "\u{1f310}",
         "unknown" => "\u{2754}",
         _ => "\u{26ab}",
     }
 }
 
-fn presence(word: &str, state: &str) -> &'static str {
+fn presence(word: &str, state: &str, reason: &str) -> &'static str {
     match state {
+        "Paused" if fleetd_seats::wake::rest::says_answers(reason) => return "reachable",
         "Paused" => return "resting",
         "Unattended" => return "unattended",
+        fleetd_seats::state::ELSEWHERE => return "elsewhere",
         _ => {}
     }
     match word {
@@ -278,7 +281,7 @@ pub fn serve_seats(
                 }
             }
         };
-        let p = presence(word, &state);
+        let p = presence(word, &state, &reason);
         if p == "absent" && !show_all {
             hidden += 1;
             continue;
@@ -549,6 +552,8 @@ pub fn serve_claims(
     }
 
     let mut board: Vec<ClaimRow> = Vec::new();
+    let mut liveness_pass = seats_side.map(SeatSide::holder_liveness_pass);
+    let mut liveness_seen: std::collections::HashMap<(String, Option<String>), String> = std::collections::HashMap::new();
     for (resource, val) in &raw {
         if resource == "_fence" {
             continue;
@@ -564,9 +569,18 @@ pub fn serve_claims(
         let holder = grant.get("holder").and_then(Value::as_str).unwrap_or("").to_owned();
         let session = grant.get("session").and_then(Value::as_str);
         let fence = grant.get("fence").and_then(Value::as_u64).unwrap_or(0);
-        let liveness = match seats_side {
-            Some(side) if !holder.is_empty() => side.holder_liveness(&holder, session),
-            _ => "unknown".to_owned(),
+        let liveness = if !holder.is_empty() {
+            if let Some(check) = liveness_pass.as_mut() {
+                let key = (holder.clone(), session.map(str::to_owned));
+                liveness_seen
+                    .entry(key)
+                    .or_insert_with(|| check(&holder, session))
+                    .clone()
+            } else {
+                "unknown".to_owned()
+            }
+        } else {
+            "unknown".to_owned()
         };
         let listed = listedness((!holder.is_empty()).then_some(holder.as_str()), &roster_rows, roster_failed);
         let own_lease = actor
@@ -693,7 +707,8 @@ mod tests {
             dir.join(".roster.json"),
             json!({
                 "good-seat": {"project": "fleet", "home_room": "ops", "last_seen": now},
-                "bad-seat": {"project": "fleet", "home_room": "ops", "last_seen": now}
+                "bad-seat": {"project": "fleet", "home_room": "ops", "last_seen": now},
+                "away-seat": {"project": "fleet", "home_room": "ops", "last_seen": 1}
             })
             .to_string(),
         )
@@ -701,6 +716,7 @@ mod tests {
         let mut verdicts = BTreeMap::new();
         verdicts.insert("good-seat".into(), Ok(("Listening".into(), "live".into())));
         verdicts.insert("bad-seat".into(), Err("proc unreadable".into()));
+        verdicts.insert("away-seat".into(), Ok((fleetd_seats::state::ELSEWHERE.into(), "runs on another computer".into())));
         let side = FakeSide { verdicts, liveness: BTreeMap::new() };
 
         let a = serve_seats(&store, &settings, Some(&side), &[]);
@@ -709,6 +725,7 @@ mod tests {
         assert!(joined.contains("good-seat"), "{joined}");
         assert!(joined.contains("bad-seat"), "{joined}");
         assert!(joined.contains("Unknown — proc unreadable"), "{joined}");
+        assert!(a.lines.iter().any(|l| l.contains("away-seat") && l.contains("elsewhere")), "a seat on another computer is neither unknown nor hidden: {joined}");
 
         let bad_flag = serve_seats(&store, &settings, Some(&side), &w(&["--json"]));
         assert_eq!(bad_flag.rc, 2);

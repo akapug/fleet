@@ -476,11 +476,10 @@ fn lane_base(repo: &Repo, top: &Path, remote: &str, lines: &[Push], s: &Settings
         };
         if count > allowed {
             let source = tracking.as_deref().map_or("FETCH_HEAD".to_owned(), |t| t.trim_start_matches("refs/remotes/").to_owned());
-            let cure = format!("git fetch {remote} {branch} && git merge {source}");
+            let (trunk_at, lane_at) = (&tip[..12.min(tip.len())], &new[..12.min(new.len())]);
             say(err, &format!(
-                "{BASE_RUNG} REFUSED: {} is {count} commit{} behind {remote}'s {branch} ({}), so against {branch} it reads as reverting them; cure: run `{cure}`, then push again.\n  A rebase onto {source} pushed with --force-with-lease passes too; allowed lag {BASE_MAX_KEY}={allowed}; off: fab settings set {BASE_ON_KEY} false --because WHY",
-                rref.trim_start_matches("refs/heads/"), if count == 1 { "" } else { "s" }, &tip[..12.min(tip.len())]));
-            return 1;
+                "{BASE_RUNG} NOTE: {} is {count} commit{} behind {remote}'s {branch} ({trunk_at}); this rung lets the push go on. Before it lands: `git fetch {remote} {branch} && git merge {source}`. To read only the lane's own work: `git diff {trunk_at}...{lane_at}` (three dots; two would show {branch}'s newer work as reverted)",
+                rref.trim_start_matches("refs/heads/"), if count == 1 { "" } else { "s" }));
         }
     }
     0

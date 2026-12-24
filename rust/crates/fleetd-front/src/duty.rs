@@ -17,9 +17,9 @@ use std::sync::{Arc, OnceLock};
 
 /// The handlers the front answers itself.
 pub const FRONT_OPS: [&str; 2] = ["ops.stats", "session.whoami"];
-const FRONT_VERBS: [&str; 27] = [
+const FRONT_VERBS: [&str; 25] = [
     "capabilities", "capsule", "claude-changes", "cmd", "costprobe", "fixedtext", "fleet", "harness", "index", "launch", "loop",
-    "models", "now", "proc", "projects", "search", "shared-ff", "ship", "throughput", "transcript", "tuning", "undo", "utilization", "who",
+    "models", "now", "proc", "projects", "search", "shared-ff", "ship", "transcript", "tuning", "utilization", "who",
     "slice-limits", "w0 validate", "w0 dry-round",
 ];
 
@@ -65,7 +65,7 @@ fn never_writes(_request: &Map<String, Value>) -> bool {
 /// `shared-ff` writes only with --apply; `utilization run` writes (its ring row and overflow state) unless
 /// --dry-run; `ship` writes only as `ship mode set` (fleetd_store::settings::shipmode::writes); `launch` as a start does
 /// (fleetd_seats::start_writes); `now` as `now capture` (crate::now::writes); `models` as a lifecycle, proposal or tree
-/// write (fleetd_store::settings::models::writes); `throughput` as `throughput expect`; `projects` as `add`, `state` or
+/// write (fleetd_store::settings::models::writes); `projects` as `add`, `state` or
 /// `repoint` with --apply; `who`, `fleet`, `tuning`, `costprobe`, `transcript`, `search`, `fixedtext`, `loop` and
 /// `claude-changes` never write.
 fn front_words_write(request: &Map<String, Value>) -> bool {
@@ -81,11 +81,9 @@ fn front_words_write(request: &Map<String, Value>) -> bool {
         Some(&"launch") => fleetd_seats::start_writes(&words[1..]),
         Some(&"now") => crate::now::writes(&words),
         Some(&"models") => fleetd_store::settings::models::writes(&words[1..]),
-        Some(&"throughput") => fleetd_hooks::throughput::writes(&words[1..]),
         // `projects add|state|repoint` write only with --apply (fleetd_store::registry_write); every other word reads.
         Some(&"projects") => words.contains(&"--apply"),
         Some(&"harness") => crate::harness::writes(&words[1..]),
-        Some(&"undo") => crate::undo::writes(&words[1..]),
         Some(&"fleet") => fleetd_seats::fleet::writes(&words[1..]),
         Some(&"who" | &"tuning" | &"costprobe" | &"transcript" | &"search" | &"capabilities" | &"fixedtext" | &"loop" | &"claude-changes" | &"capsule" | &"cmd" | &"proc") => false,
         _ => words.contains(&"--apply"),
@@ -99,7 +97,7 @@ pub struct FrontDuty {
     state_root: PathBuf,
     /// The chat store's directory: `fleet fixedtext` and `fleet loop` read its roster.
     chat_dir: PathBuf,
-    /// The release the front runs from: `fleet claude-changes` reads its writer modules, routes and shim.
+    /// The release the front runs from: `fleet claude-changes` reads its routes and shim.
     release_root: Option<PathBuf>,
     loops: Arc<crate::contextloop::LoopMount>,
     sharedff: Arc<crate::sharedff::SharedFfPass>,
@@ -200,7 +198,13 @@ impl FrontDuty {
                 }),
             );
             obj.insert("heap_census".into(), json!(self.heap.snapshot()));
-            obj.insert("heap_census_latest".into(), self.heap.latest().unwrap_or(Value::Null));
+            let latest = self.heap.latest().unwrap_or(Value::Null);
+            // The memory row's named / unnamed / kept split, as of the census line (`at`): readings are walked only there.
+            if let Some(memory) = obj.get_mut("memory").and_then(Value::as_object_mut) {
+                memory.insert("parts".into(), latest["parts"].clone());
+                memory.insert("parts_at".into(), latest["at"].clone());
+            }
+            obj.insert("heap_census_latest".into(), latest);
             obj.insert("orca".into(), fleetd_seats::host::orca::spawn_report());
         }
         report
@@ -270,10 +274,6 @@ impl Duty for FrontDuty {
                     }
                     Some("costprobe") => return Ok(crate::verbs::costprobe(rest).to_value()),
                     Some("models") => return Ok(self.models(rest, call.caller).to_value()),
-                    Some("throughput") => {
-                        let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
-                        return Ok(fleetd_hooks::throughput::serve(&self.state_root, rest, now).to_value());
-                    }
                     Some("capabilities") => {
                         let env: std::collections::BTreeMap<String, String> = call.request.get("env").and_then(Value::as_object)
                             .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect()).unwrap_or_default();
@@ -314,9 +314,6 @@ impl Duty for FrontDuty {
                             rest,
                         )
                         .to_value());
-                    }
-                    Some("undo") => {
-                        return Ok(crate::undo::serve(&self.global, &self.state_root, call.caller, rest).to_value())
                     }
                     Some("transcript") => return Ok(crate::verbs::transcript(rest).to_value()),
                     Some("search") => return Ok(crate::verbs::search(rest).to_value()),

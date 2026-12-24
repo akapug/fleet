@@ -1,7 +1,9 @@
 //! - Leg 1 (**export follow**): reads `export-follow/last-decision.json` and `export-follow/state.json`
 //!   (`fab_home()/_global/.state/export-follow/`, fallback `<global>/.state/export-follow/`). Fail-closed on
 //!   missing/corrupt/symlink state, `action == "off"` or `export.follow_enabled == false`, scanner refusals,
-//!   or stale `last_exported_source` vs target (`bones.goal.candidate` -> live release -> `origin/main`).
+//!   or stale `last_exported_source` vs target (`bones.goal.candidate` -> live release -> `origin/main`). While the
+//!   release follower's own record holds the live release behind an open flip or post-flip watch, the target is the
+//!   newest release whose watch passed, the one the export takes ([`held_target`]).
 //! - Leg 2 (**naive-agent review**): reads `bones.goal.naive_review_file` (default
 //!   `<global>/artifacts/fleet/naive-review.json`). Fail-closed on missing/corrupt/symlink receipt,
 //!   `majors_open > 0` (or failed major checks/findings), export follow off, or stale `agent_loop.export.main`
@@ -24,6 +26,12 @@ const NAIVE_REVIEW_DEFAULT: &str = "artifacts/fleet/naive-review.json";
 const CANDIDATE_KEY: &str = "bones.goal.candidate";
 const EXPORT_MAX_COMMITS_BEHIND_KEY: &str = "bones.goal.export_max_commits_behind";
 const FOLLOW_ENABLED_KEY: &str = "export.follow_enabled";
+const RELEASE_ESTATE_KEY: &str = "release.follow.estate_root";
+const RELEASE_WATCH_KEY: &str = "release.follow.watch_s";
+const RELEASE_STATE_FILE: &str = "follow-state.json";
+const RELEASE_ACTIVATION_FILE: &str = "follow-activation.json";
+/// How far ahead of this clock a hold's start may read before it is no start at all.
+const HOLD_FUTURE_SKEW_S: f64 = 300.0;
 
 const EXPORT_LABEL: &str = "export follow";
 const EXPORT_BAR: &str = "written to the clean export repo with 0 scanner refusals";
@@ -84,6 +92,19 @@ struct G9Settings {
     export_max_commits_behind: u64,
     naive_review_path: PathBuf,
     naive_review_source: String,
+    release_estate: Option<PathBuf>,
+    release_watch_s: u64,
+}
+
+/// `key` as the settings view holds it, under its own name or a former one, else its shipped default.
+fn setting_or_shipped(view: &Map<String, Value>, key: &str) -> Option<Value> {
+    let catalog = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
+    let former = catalog.keys.get(key).and_then(|e| e.get("was")).map(fleetd_store::settings::val::to_serde);
+    let former = former.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    std::iter::once(key)
+        .chain(former)
+        .find_map(|k| view.get(k).filter(|v| !v.is_null()).cloned())
+        .or_else(|| catalog.default_of(key).map(fleetd_store::settings::val::to_serde))
 }
 
 fn read_g9_settings(
@@ -141,7 +162,13 @@ fn read_g9_settings(
         .get(EXPORT_MAX_COMMITS_BEHIND_KEY)
         .and_then(|v| v.as_u64().or_else(|| v.as_i64().and_then(|x| u64::try_from(x).ok())))
         .unwrap_or(0);
+    let release_estate = setting_or_shipped(&view, RELEASE_ESTATE_KEY)
+        .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| expand_path(s, src)))
+        .map(|p| if p.is_absolute() { p } else { src.global.join(p) });
+    let release_watch_s = setting_or_shipped(&view, RELEASE_WATCH_KEY).and_then(|v| v.as_u64()).unwrap_or(0);
     Ok(G9Settings {
+        release_estate,
+        release_watch_s,
         follow_enabled,
         candidate,
         export_max_commits_behind,
@@ -235,12 +262,48 @@ fn commits_behind_in_recent(recent_commits: &[String], source: &str, target: &st
     (src_idx >= tgt_idx).then_some((src_idx - tgt_idx) as u64)
 }
 
+/// The release the export owes while the release follower holds `live` behind an open flip (`follow-activation.json`) or
+/// post-flip watch (`follow-state.json` `watch`): the newest one whose latest watch passed and that is not marked tried,
+/// the choice the export follow makes. None when neither is open on `live`, a record does not read, or the hold has stood
+/// for twice the watch window or starts in the future: a hold nobody closes does not excuse the lag, and the live release is
+/// the target again.
+fn held_target(settings: &G9Settings, live: &str, now: f64) -> Option<String> {
+    let estate = settings.release_estate.as_deref()?;
+    let read = |name: &str| match read_json_object(&estate.join(name)) {
+        JsonFile::Present(m) => Some(m),
+        JsonFile::Missing | JsonFile::Err(_) => None,
+    };
+    let bound = settings.release_watch_s.saturating_mul(2) as f64;
+    let holds = |sha: Option<&Value>, since: Option<&Value>| {
+        sha.and_then(Value::as_str).is_some_and(|s| sha_matches(s, live))
+            && since.and_then(Value::as_f64).is_some_and(|at| (-HOLD_FUTURE_SKEW_S..=bound).contains(&(now - at)))
+    };
+    let state = read(RELEASE_STATE_FILE)?;
+    let watched = state.get("watch").and_then(Value::as_object).is_some_and(|w| holds(w.get("sha"), w.get("armed_at")));
+    if !watched && !read(RELEASE_ACTIVATION_FILE).is_some_and(|a| holds(a.get("to"), a.get("at"))) {
+        return None;
+    }
+    let tried: Vec<&str> = state.get("tried").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let mut seen: Vec<&str> = Vec::new();
+    for end in state.get("watch_ends").and_then(Value::as_array)?.iter().rev() {
+        let sha = end.get("sha").and_then(Value::as_str).filter(|s| is_hex(s, 40, 40))?;
+        let latest = !seen.contains(&sha);
+        seen.push(sha);
+        let passed = end.get("outcome").and_then(Value::as_str) == Some("passed");
+        if latest && passed && !tried.contains(&sha) && !sha_matches(sha, live) {
+            return Some(sha.to_owned());
+        }
+    }
+    None
+}
+
 fn read_export_follow(
     src: &ConsoleSources,
     settings: &Result<G9Settings, String>,
     live_release: Option<&str>,
     main_sha: Option<&str>,
     recent_commits: &[String],
+    now: f64,
 ) -> Value {
     let (state_dir, dir_source) = resolve_export_follow_dir(src);
     let decision_path = state_dir.join(LAST_DECISION_FILE);
@@ -254,9 +317,14 @@ fn read_export_follow(
         }
     };
 
+    let live = live_release.map(str::trim).filter(|s| is_hex(s, 7, 40));
+    let held = live.filter(|_| settings.candidate.is_none()).and_then(|l| held_target(settings, l, now));
+    let held_release = live.filter(|_| held.is_some());
     let (target_sha, target_kind) = if let Some(cand) = settings.candidate.as_deref() {
         (Some(cand.to_owned()), Some("candidate"))
-    } else if let Some(live) = live_release.map(str::trim).filter(|s| is_hex(s, 7, 40)) {
+    } else if held.is_some() {
+        (held, Some("newest_passed_release"))
+    } else if let Some(live) = live {
         (Some(live.to_owned()), Some("live_release"))
     } else if let Some(main) = main_sha.map(str::trim).filter(|s| is_hex(s, 7, 40)) {
         (Some(main.to_owned()), Some("main"))
@@ -292,6 +360,9 @@ fn read_export_follow(
         json!({"state": "UNKNOWN", "verdict": "UNKNOWN", "path": state_dir.display().to_string(),
             "why": why, "basis": basis})
     };
+    // The release the pass says is the export already, with the open hold the one thing it waits for; every other deferral
+    // (settings or a record that does not read, a check still running) names none.
+    let waits_with = decision.as_ref().and_then(|m| m.get("held_current")).and_then(Value::as_str);
     let (action, decision_why, decision_at, decision_refusals) = match &decision {
         Some(m) => {
             let action = match opt_string_field(m, "action", &decision_path) {
@@ -352,6 +423,9 @@ fn read_export_follow(
     };
     let refusals_n = cursor_refusals.len().max(decision_refusals.len()) as u64;
 
+    let held_current = held_release.is_some()
+        && matches!((last_source.as_deref(), waits_with, target_sha.as_deref()),
+            (Some(exp), Some(with), Some(tgt)) if sha_matches(exp, tgt) && sha_matches(with, tgt));
     let mut issues: Vec<String> = Vec::new();
     if action.as_deref() == Some("off") {
         match decision_why.as_deref() {
@@ -360,6 +434,9 @@ fn read_export_follow(
         }
     } else if settings.follow_enabled == Some(false) {
         issues.push(format!("{FOLLOW_ENABLED_KEY} is false in settings.json"));
+    } else if held_current && action.as_deref() == Some("deferred") {
+        // The pass has nothing to write until the held release's watch closes: the export already is the one it owes, and
+        // the pass itself says that hold is all it waits for.
     } else if let Some(act) = action.as_deref().filter(|a| !matches!(*a, "exported" | "none")) {
         match decision_why.as_deref() {
             Some(w) => issues.push(format!("last pass action={act}: {}", clip(w, 160))),
@@ -450,6 +527,7 @@ fn read_export_follow(
         "refusals": refusals_sample,
         "target_sha": target_sha,
         "target_kind": target_kind,
+        "held_release": held_release,
         "matches_target": matches_target,
         "stale_vs_target": stale_vs_target,
         "issues": issues,
@@ -661,7 +739,7 @@ pub(crate) fn read_gate9(
     now: f64,
 ) -> (Value, Value) {
     let settings = read_g9_settings(src, repo, journal, now);
-    let export = read_export_follow(src, &settings, live_release, main_sha, recent_commits);
+    let export = read_export_follow(src, &settings, live_release, main_sha, recent_commits, now);
     let naive_review = read_naive_review(&settings, &export);
     (export, naive_review)
 }
@@ -696,8 +774,12 @@ pub(crate) fn gate9_readings(r: &Map<String, Value>) -> Vec<Value> {
         let files = ex.get("last_file_count").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_else(|| "?".into());
         let ref_n = ex.get("refusals_n").and_then(Value::as_u64).unwrap_or(0);
         let why = ex.get("why").and_then(Value::as_str);
+        let held = match ex.get("held_release").and_then(Value::as_str) {
+            Some(live) => format!("; the newest release whose watch passed, while live {} is held by its flip or watch", clip(live, 12)),
+            None => String::new(),
+        };
         let summary = match verdict {
-            "PASS" => format!("PASS: action={act}, source {src12} -> export {com12} ({files} files, 0 refusals)"),
+            "PASS" => format!("PASS: action={act}, source {src12} -> export {com12} ({files} files, 0 refusals{held})"),
             "STALE" => format!("STALE: {} (action={act}, export {com12})", why.unwrap_or("export behind target")),
             _ => format!("FAIL: {} (action={act}, {ref_n} refusals)", why.unwrap_or("export follow failed")),
         };
@@ -708,7 +790,7 @@ pub(crate) fn gate9_readings(r: &Map<String, Value>) -> Vec<Value> {
         if let Some(obj) = row.as_object_mut() {
             for k in [
                 "verdict", "action", "last_exported_source", "last_exported_commit", "last_exported_at",
-                "last_file_count", "refusals_n", "target_sha", "target_kind", "matches_target", "stale_vs_target",
+                "last_file_count", "refusals_n", "target_sha", "target_kind", "held_release", "matches_target", "stale_vs_target",
             ] {
                 obj.insert(k.into(), ex.get(k).cloned().unwrap_or(Value::Null));
             }
@@ -791,26 +873,16 @@ pub(crate) fn draw_naive_review_summary(x: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use crate::backing::PageData;
-    use crate::door::{BackendOutcome, OwnerDoor, OwnerDoorBackend};
     use crate::console_board::{CONFIG_FILE, ConsoleBoard, ConsoleSources};
     use crate::http::{Console, DomainWrite, WriteError, WriteOutcome};
     use crate::listen::ListenerKind;
-    use crate::settings::{ConsoleSettings, OwnerDoorSettings};
+    use crate::settings::ConsoleSettings;
     use serde_json::{json, Value};
     use std::io::Cursor;
     use std::net::{IpAddr, Ipv4Addr};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    struct NoBackend;
-    impl OwnerDoorBackend for NoBackend {
-        fn read_api(&self, path: &str, _param: &str) -> Result<Value, (u16, String)> {
-            Err((503, format!("{path} unbound in test")))
-        }
-        fn write_api(&self, path: &str, _payload: Value) -> BackendOutcome {
-            BackendOutcome::Unknown(format!("{path} unbound in test"))
-        }
-    }
 
     struct NoWriter;
     impl DomainWrite for NoWriter {
@@ -907,7 +979,6 @@ mod tests {
             proc_self: ps,
             cgroup_root: root.join("cg"),
             home: Some(root.join("home")),
-            state_home: None,
         }
     }
 
@@ -931,7 +1002,7 @@ mod tests {
     }
 
     fn http_get(console: &Console, path: &str) -> (u16, String) {
-        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:7433\r\n\r\n");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:7433\r\nCookie: fleet_owner=owner\r\n\r\n");
         let mut s = MemStream { input: Cursor::new(req.into_bytes()), output: Vec::new() };
         console
             .handle_stream(&mut s, IpAddr::V4(Ipv4Addr::LOCALHOST), ListenerKind::Loopback)
@@ -1022,14 +1093,7 @@ mod tests {
             .to_string(),
         );
 
-        let door = Arc::new(
-            OwnerDoor::new_unpublished(
-                OwnerDoorSettings { state_root: g.clone(), ..Default::default() },
-                Arc::new(NoBackend),
-            )
-            .unwrap(),
-        );
-        let c = Console::try_new(g.clone(), ConsoleSettings::default(), None, door, Arc::new(NoWriter))
+        let c = Console::try_new(g.clone(), ConsoleSettings::default(), None, Arc::new(crate::signed::SignedIn), Arc::new(NoWriter))
             .unwrap()
             .with_global_root(g.clone());
 
@@ -1375,7 +1439,6 @@ mod tests {
             proc_self: ps,
             cgroup_root: root.join("cg"),
             home: Some(home),
-            state_home: None,
         };
         let board = ConsoleBoard::new(src, false);
         let d = Value::Object(board.read(&ok_health(), None).facts);
@@ -1443,6 +1506,106 @@ mod tests {
         let (ex2, _) = super::read_gate9(&src, None, None, Some(c_new), Some(c_new), &recent, 1797200100.0);
         assert_eq!(ex2["verdict"], json!("STALE"), "{ex2}");
         assert_eq!(ex2["commits_behind"], json!(2), "{ex2}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// While the release follower holds a new live release behind its post-flip watch, the export's target is the newest
+    /// release whose watch passed; once the watch is over, or its bound is past, the target is the live release again.
+    #[test]
+    fn export_target_is_the_newest_passed_release_while_a_flip_or_watch_is_open() {
+        let root = tmp("open-watch");
+        let live = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let passed = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let older = "cccccccccccccccccccccccccccccccccccccccc";
+        let commit = "dddddddddddddddddddddddddddddddddddddddd";
+        let src = plant_gate9(&root, None);
+        let estate = root.join("estate");
+        put(
+            &src.global.join("settings.json"),
+            &json!({"export.follow_enabled": true, "release.follow.estate_root": estate, "release.follow.watch_s": 1200}).to_string(),
+        );
+        let exported = |source: &str| {
+            put(
+                &src.global.join(".state/export-follow/state.json"),
+                &json!({"last_exported_source": source, "last_exported_commit": commit, "last_exported_at": 9_000u64,
+                    "last_file_count": 100, "last_refusals": []})
+                .to_string(),
+            );
+        };
+        let wrote = |row: Value| put(&src.global.join(".state/export-follow/last-decision.json"), &row.to_string());
+        // The export follow names the release it waits with when the open hold is all it waits for.
+        let decided = |action: &str| match action {
+            "deferred" => wrote(json!({"action": action, "at": 10_100u64, "why": "held", "held_current": passed})),
+            _ => wrote(json!({"action": action, "at": 10_100u64, "why": "held"})),
+        };
+        let ended = |sha: &str, at: u64, outcome: &str| json!({"sha": sha, "armed_at": at - 1200, "ended_at": at, "outcome": outcome});
+        let state = |watch: Value, tried: Value, ends: Vec<Value>| {
+            put(
+                &estate.join("follow-state.json"),
+                &json!({"watch": watch, "tried": tried, "watch_ends": ends}).to_string(),
+            );
+        };
+        let read = |now: f64| super::read_gate9(&src, None, None, Some(live), Some(live), &[], now).0;
+        let ends = || vec![ended(older, 7_000, "passed"), ended(passed, 8_000, "passed")];
+        let watch = json!({"sha": live, "armed_at": 10_000u64});
+        exported(passed);
+        decided("deferred");
+
+        // An open watch on the live release: the export of the newest passed release is current.
+        state(watch.clone(), json!([]), ends());
+        let ex = read(10_200.0);
+        assert_eq!(ex["verdict"], json!("PASS"), "{ex}");
+        assert_eq!(ex["target_sha"], json!(passed), "{ex}");
+        assert_eq!(ex["held_release"], json!(live), "{ex}");
+        // A pass that ran before the flip recorded no deferral: the same target holds.
+        decided("none");
+        assert_eq!(read(10_200.0)["verdict"], json!("PASS"));
+        decided("deferred");
+
+        // A pass put off for any other reason is red, the hold open or not: the export's own trouble must show.
+        for why in ["fleet settings unreadable: parse error", "release follow state unreadable (io)", "waiting for HARM-1"] {
+            wrote(json!({"action": "deferred", "at": 10_100u64, "why": why}));
+            let ex = read(10_200.0);
+            assert_eq!(ex["ok"], json!(false), "{why}: {ex}");
+            assert!(ex["why"].as_str().unwrap().contains(why), "{ex}");
+        }
+        wrote(json!({"action": "deferred", "at": 10_100u64, "why": "held", "held_current": older}));
+        assert_eq!(read(10_200.0)["ok"], json!(false), "it waited with another release than the one owed");
+        decided("deferred");
+        // A hold that starts in the future is a clock or a record gone wrong.
+        assert_eq!(read(9_000.0)["ok"], json!(false));
+
+        // The export of an older passed release is behind, watch or not.
+        exported(older);
+        assert_eq!(read(10_200.0)["ok"], json!(false));
+        exported(passed);
+        // A later watch of the same release that was cut, or a release marked tried, is no target.
+        state(watch.clone(), json!([]), [ends(), vec![ended(passed, 9_000, "cut")]].concat());
+        assert_eq!(read(10_200.0)["ok"], json!(false));
+        state(watch.clone(), json!([passed]), ends());
+        assert_eq!(read(10_200.0)["ok"], json!(false));
+        // A refusal is red whatever the follower holds.
+        state(watch.clone(), json!([]), ends());
+        decided("refused");
+        assert_eq!(read(10_200.0)["ok"], json!(false));
+        decided("deferred");
+        // A watch no follower closes stops excusing the lag at twice its window.
+        assert_eq!(read(12_401.0)["ok"], json!(false));
+        // A watch on another release, an ended watch and an unreadable record excuse nothing.
+        state(json!({"sha": older, "armed_at": 10_000u64}), json!([]), ends());
+        assert_eq!(read(10_200.0)["ok"], json!(false));
+        state(Value::Null, json!([]), ends());
+        assert_eq!(read(10_200.0)["ok"], json!(false));
+        put(&estate.join("follow-state.json"), "{not json");
+        assert_eq!(read(10_200.0)["ok"], json!(false));
+
+        // An activation to the live release holds it before its watch is armed, within the same bound.
+        state(Value::Null, json!([]), ends());
+        put(&estate.join("follow-activation.json"), &json!({"from": passed, "to": live, "at": 10_000u64}).to_string());
+        assert_eq!(read(10_100.0)["verdict"], json!("PASS"));
+        assert_eq!(read(12_401.0)["ok"], json!(false));
+        put(&estate.join("follow-activation.json"), "null");
+        assert_eq!(read(10_100.0)["ok"], json!(false));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

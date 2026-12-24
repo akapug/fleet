@@ -233,7 +233,7 @@ fn decide(store: &ChatStore, ctx: &Context, req: &Request, rows: &Map<String, Va
     Ok(Decided { joined: Joined { seat: key.clone(), session: sid, room }, key, row })
 }
 
-fn now() -> f64 { fleetd_infra::time::UtcTimestamp::now().map(fleetd_infra::time::UtcTimestamp::as_unix_f64).unwrap_or(0.0) }
+use fleetd_infra::time::now_epoch as now;
 
 /// The join's read: what [`join`] would answer on the roster as it stands, or the refusal it would make. Writes nothing.
 pub fn plan(store: &ChatStore, ctx: &Context, req: &Request, enrolled: &dyn Fn(&str) -> bool) -> Result<Joined, String> {

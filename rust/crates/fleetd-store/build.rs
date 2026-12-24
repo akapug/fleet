@@ -8,8 +8,10 @@ const CATALOGS: [&str; 2] = ["src/settings/shipped_fleet.json", "src/settings/sh
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=FLEET_SETTINGS_CASES");
+    let catalogs = if env::var_os("FLEET_SETTINGS_CASES").is_some() { &CATALOGS[..] } else { &[] };
     let mut cases: BTreeMap<String, String> = BTreeMap::new();
-    for rel in CATALOGS {
+    for rel in catalogs {
         println!("cargo:rerun-if-changed={rel}");
         let raw = fs::read_to_string(rel).unwrap_or_else(|e| panic!("{rel}: {e}")); // fail-open-allow: a build script, no fleetd-infra; an unreadable catalog stops the build
         let doc: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{rel}: {e}"));
@@ -24,7 +26,8 @@ fn main() {
             }
         }
     }
-    let mut out = String::new();
+    // A build without cases still names what they call, or every helper of theirs is dead code to it.
+    let mut out = String::from("const _: fn(&str) = case;\n");
     for (name, key) in &cases {
         out.push_str(&format!(
             "#[test]\n#[ignore = \"verdict-only\"]\n#[allow(non_snake_case)]\nfn {name}() {{\n    case({key:?});\n}}\n"
@@ -35,7 +38,8 @@ fn main() {
 }
 
 /// The case for a key: its `.` written `__`, which ledger/row_checks.py reverses. A key that would not round-trip (an
-/// uppercase or other character, a leading digit, a `__` of its own) stops the build naming it.
+/// uppercase or other character, a leading digit, a `__` of its own) stops the build naming it; the test
+/// `every_shipped_key_has_a_case_name` says so in every run.
 fn case_name(key: &str) -> String {
     let ok = key.starts_with(|c: char| c.is_ascii_lowercase())
         && key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.')

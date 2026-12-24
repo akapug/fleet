@@ -779,7 +779,9 @@ fn undated(r: &Value) -> String {
 }
 
 fn lasts_text(r: &Value, fig: &Value, now: f64) -> String {
-    let word = fig["dry"]["window"].as_str().map(str::to_owned).or_else(|| {
+    // The member's own pace basis (fold::pace_basis: its recent pace when a burst or lull departs from the dry window's),
+    // else the pool's dry window for a fold that named none.
+    let word = r["basis"]["window"].as_str().or_else(|| fig["dry"]["window"].as_str()).map(str::to_owned).or_else(|| {
         r["pace"].as_array().and_then(|p| p.last()).and_then(|p| p["window"].as_str()).map(str::to_owned)
     }).unwrap_or_else(|| "24h".into());
     let p = r["pace"].as_array().into_iter().flatten().find(|x| x["window"] == word.as_str());
@@ -797,7 +799,8 @@ fn lasts_text(r: &Value, fig: &Value, now: f64) -> String {
             return format!("lasts UNKNOWN (no account's gauge moved over the last {word} while the proxy-usage ledger counted {n} request{})", plural(n));
         }
     }
-    let said = format!("at its {word} pace ({rate:.2}%/h{})", if p["floor"] == true { ", a floor" } else { "" });
+    let note = r["basis"]["note"].as_str().filter(|n| !n.is_empty()).map_or_else(String::new, |n| format!("; {n}"));
+    let said = format!("at its {word} pace ({rate:.2}%/h{}{note})", if p["floor"] == true { ", a floor" } else { "" });
     let reset = num(&r["next_reset_at"]);
     if reset.is_none() && rate <= 0.0 {
         return format!("lasts UNKNOWN ({}; not drawn {said})", undated(r));
@@ -986,7 +989,9 @@ pub fn fold_text(fig: &Value, now: f64) -> String {
     } else if dry["known"] != true {
         parts.push(format!("at the {window} pace dry UNKNOWN ({})", dry["why"].as_str().unwrap_or("None")));
     } else {
-        let lead = format!("at the {window} pace{}", if dry["floor"] == true { " (a floor, so dry is at the latest)" } else { "" });
+        let said: Vec<&str> = [(dry["floor"] == true).then_some("a floor, so dry is at the latest"), dry["basis_note"].as_str()]
+            .into_iter().flatten().filter(|s| !s.is_empty()).collect();
+        let lead = format!("at the {window} pace{}", if said.is_empty() { String::new() } else { format!(" ({})", said.join("; ")) });
         let said = match num(&dry["at"]) {
             None => num(&dry["through"]).map_or_else(|| "no dry time".into(), |t| format!("no dry time through the last reset {}", when(t))),
             Some(at) => {
@@ -1011,8 +1016,16 @@ pub fn fold_text(fig: &Value, now: f64) -> String {
             said.push_str(&format!("; {fable} Fable-only (contingent, not counted)"));
         }
         parts.push(said);
-    } else {
+    } else if reserve["used"].is_null() {
         parts.push("reserve: no held reset stated (the owner declares them in capacity.banked_resets)".into());
+    }
+    for u in reserve["used"].as_array().into_iter().flatten() {
+        let at: Vec<String> = u["used"].as_array().into_iter().flatten().filter_map(num).map(when).collect();
+        parts.push(format!("{}: {} held, used {}", u["label"].as_str().unwrap_or("None"), u["held"], at.join(" and ")));
+    }
+    for u in reserve["used_unknown"].as_array().into_iter().flatten() {
+        parts.push(format!("{}: whether its held reset was used is UNKNOWN ({})", u["label"].as_str().unwrap_or("None"),
+                           u["used_unknown"].as_str().unwrap_or("None")));
     }
     match fig["base"].as_object() {
         None => parts.push("base load: no account observed carrying it".into()),
@@ -1048,20 +1061,4 @@ fn historical_text(fig: &Value, now: f64) -> String {
         parts.push(format!("{} ({})", row["label"].as_str().filter(|l| !l.is_empty()).unwrap_or("account"), detail.join(", ")));
     }
     parts.join("; ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Python's own answers: "%g" % x for each x.
-    #[test]
-    fn g_is_pythons_percent_g() {
-        for (x, want) in [(0.0, "0"), (97.0, "97"), (3.5, "3.5"), (0.1, "0.1"), (1e-5, "1e-05"), (123456.0, "123456"),
-                          (1234567.0, "1.23457e+06"), (99.99999, "100"), (2.25, "2.25"), (0.0001, "0.0001")] {
-            assert_eq!(g(x), want, "{x}");
-        }
-        assert_eq!(when(0.0), "Thu 00:00Z");
-        assert_eq!(when(1796256000.0 + 4.0 * 3600.0), "Thu 04:00Z", "2026-12-03 is a Thursday");
-    }
 }

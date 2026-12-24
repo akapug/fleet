@@ -2,8 +2,7 @@
 /* One compact search surface in the shell's own tokens; ordinary links work with keyboard, pointer and touch. */
 #palette-open,#palette button{font:inherit;color:var(--fg);background:var(--elev);border:1px solid var(--line2);border-radius:6px;padding:8px 10px;cursor:pointer}
 #palette-open{white-space:nowrap}
-#palette{width:min(34rem,calc(100% - 32px));max-height:calc(100dvh - 32px);overflow:auto;background:var(--card);color:var(--fg);border:1px solid var(--line2);border-radius:9px;padding:16px;color-scheme:dark}
-@media(prefers-color-scheme:light){#palette{color-scheme:light}}
+#palette{width:min(34rem,calc(100% - 32px));max-height:calc(100dvh - 32px);overflow:auto;background:var(--card);color:var(--fg);border:1px solid var(--line2);border-radius:9px;padding:16px}
 #palette::backdrop{background:var(--bg);opacity:.75}
 #palette h2{margin:0 0 12px;font-size:18px}
 #palette label{display:block;margin-bottom:6px}

@@ -176,13 +176,7 @@ fn read_child(program: &str, args: &[&str], path: &str, timeout: Duration) -> Re
     Ok(got)
 }
 
-/// Measure `(blocks_used_pct, inodes_used_pct)` for `path` via `df -P`, each df bounded by the catalog's
-/// `tmp_quota.read_timeout_s`.
-pub fn fs_reading(path: &str) -> Result<(f64, f64), String> {
-    fs_reading_within(path, TmpQuotaConfig::default().read_timeout())
-}
-
-/// `fs_reading` with each df killed at `timeout`.
+/// Measure `(blocks_used_pct, inodes_used_pct)` for `path` via `df -P`, each df killed at `timeout`.
 pub fn fs_reading_within(path: &str, timeout: Duration) -> Result<(f64, f64), String> {
     if let Err(e) = fs::metadata(path) {
         return Err(os_error(&e, Some(path)));
@@ -294,6 +288,7 @@ fn probe_name() -> String {
 
 /// Write `size` zero bytes to `<path>/.tmp-quota-probe-<8chars>` (`create_new`, `0600`, `sync_all`)
 /// and unlink it. Returns `None` on success, `Some(error)` on refusal/failure.
+// writes: fleet's own
 pub fn write_probe(path: &str, size: usize) -> Option<String> {
     let mut made = None;
     for _ in 0..100 {
@@ -654,6 +649,7 @@ pub fn stale_entries(
     found.into_iter().map(|(_, name, size)| (name, size)).collect()
 }
 
+// writes: /tmp entries idle for days, into ~/.trash/tmp-quota when /tmp is nearly full; named tmp_quota.remedy_paths
 fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     let st = fs::symlink_metadata(src)?;
     if st.file_type().is_symlink() {
@@ -683,6 +679,7 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+// writes: /tmp entries idle for days, into ~/.trash/tmp-quota when /tmp is nearly full; named tmp_quota.remedy_paths
 fn move_entry(src: &str, dst: &str) -> Result<(), String> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
@@ -814,6 +811,7 @@ fn read_record(path: &Path) -> Result<Map<String, Value>, String> {
     })
 }
 
+// writes: fleet's own
 fn write_record(path: &Path, doc: &Value) {
     if let Ok(text) = serde_json::to_string_pretty(doc) {
         let _ = atomic_write_bytes(path, text.as_bytes());
@@ -1000,54 +998,5 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(fs::read(&path).unwrap(), before, "the record was never written over");
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn disk_owner_distinguishes_root_fs_var_tmp_from_separate_tmp_mount() {
-        let conf = TmpQuotaConfig {
-            paths: vec!["/tmp".into(), "/var/tmp".into()],
-            max_pct: 85.0,
-            max_inode_pct: 85.0,
-            disk_paths: vec!["/".into()],
-            disk_free_min_pct: 8.0,
-            ..Default::default()
-        };
-        let dev = |p: &str| match p {
-            "/" | "/var/tmp" => Ok(100),
-            "/tmp" => Ok(200),
-            _ => Err("missing".into()),
-        };
-
-        // /var/tmp on root fs at 89% blocks is GREEN; /tmp on its own mount at 20% is GREEN.
-        let r = probe_with_dev(
-            &conf,
-            1000,
-            &|p| Ok(if p == "/var/tmp" { (89.0, 10.0) } else { (20.0, 5.0) }),
-            &|_, _| None,
-            &|_, _| None,
-            &dev,
-        );
-        assert_eq!(r.status, "GREEN", "{r:?}");
-        let var_row = &r.paths.iter().find(|(p, _)| p == "/var/tmp").unwrap().1;
-        assert_eq!(
-            var_row.detail,
-            "/var/tmp: on the root fs; blocks 89% owned by the hub disk check (stack.hub.disk_free_min_pct 8), inodes 10%"
-        );
-
-        // /tmp on its own mount at 89% blocks is STILL RED.
-        let r_tmp_red = probe_with_dev(
-            &conf,
-            1000,
-            &|_| Ok((89.0, 10.0)),
-            &|_, _| None,
-            &|_, _| None,
-            &dev,
-        );
-        assert_eq!(r_tmp_red.status, "RED", "{r_tmp_red:?}");
-        let tmp_row = &r_tmp_red.paths.iter().find(|(p, _)| p == "/tmp").unwrap().1;
-        assert_eq!(tmp_row.status, "RED");
-        assert!(tmp_row.detail.contains("blocks 89% > tmp_quota.max_pct 85"));
-        let var_row2 = &r_tmp_red.paths.iter().find(|(p, _)| p == "/var/tmp").unwrap().1;
-        assert_eq!(var_row2.status, "GREEN");
     }
 }

@@ -59,7 +59,7 @@ fn expand(pattern: &Path) -> Vec<PathBuf> {
             if word.contains(['*', '?', '[']) {
                 let Ok(dir) = std::fs::read_dir(base) else { continue };
                 let mut names: Vec<String> = dir.flatten().map(|e| e.file_name().to_string_lossy().into_owned())
-                    .filter(|n| (!n.starts_with('.') || word.starts_with('.')) && crate::steps::glob_matches(n, &word)).collect();
+                    .filter(|n| (!n.starts_with('.') || word.starts_with('.')) && fleetd_infra::glob::glob_matches(n, &word)).collect();
                 names.sort();
                 next.extend(names.into_iter().map(|n| base.join(n)));
             } else {
@@ -101,7 +101,7 @@ fn resolve_pattern(pattern: &str) -> String {
 fn covered(path: &str, real: &str, forms: &[String]) -> bool {
     [path, real].iter().any(|p| {
         let p_slash = format!("{}/", p.trim_end_matches('/'));
-        forms.iter().any(|f| crate::docker_gc::fnmatch_case(&p_slash, &format!("{f}/*")) || format!("{f}/").starts_with(&p_slash))
+        forms.iter().any(|f| fleetd_infra::glob::fnmatch_case(&p_slash, &format!("{f}/*")) || format!("{f}/").starts_with(&p_slash))
     })
 }
 

@@ -1,6 +1,7 @@
 
 use crate::events::receipts;
-use crate::store_cmd_argv::ParsedArgs;
+use crate::store_cmd_argv::{project_flag, ParsedArgs};
+use fleetd_infra::shell::quote;
 use crate::store_model::{
     expired, load_all_rows, recency, slug, split_gate, StoreEntry, STATUS_CANDIDATE, STATUS_LIVE,
     STATUS_PROVISIONAL, TYPE_ORDER,
@@ -104,8 +105,11 @@ pub(crate) fn find_typed(
     now: f64,
 ) -> Option<StoreEntry> {
     let (want_type, want_slug) = parse_typed_id(eid);
+    fn canonical(t: &str) -> &str {
+        if t == "premise" { "prior" } else { t }
+    }
     if let (Some(wt), Some(allowed)) = (want_type, types_filter) {
-        if !allowed.contains(&wt) {
+        if !allowed.iter().any(|t| canonical(t) == wt) {
             return None;
         }
     }
@@ -117,7 +121,7 @@ pub(crate) fn find_typed(
             }
         }
         if let Some(allowed) = types_filter {
-            if !allowed.contains(&e.entry_type.as_str()) {
+            if !allowed.iter().any(|t| canonical(t) == e.entry_type.as_str()) {
                 return false;
             }
         }
@@ -164,15 +168,6 @@ fn hooktext_from_store_id(eid: &str) -> Option<String> {
             "dispatch work it holds stalls. Run the arm as a harness background task, not a detached shell or a redirect ",
             "to /dev/null: the task's exit delivers the wake, and it has no time cap (a Monitor ends at the harness's 30-min ",
             "cap). This blocks once per unchanged missing state."
-        ),
-        "paused" => concat!(
-            "A row you called paused on capacity has an idle capable seat: move it, or say what actually blocks it. A re-stop ",
-            "passes. ",
-            "The claim is false when the row's own holder is in a dry family (capacity `dry_mode`: WALLED, or a ",
-            "table mode whose pace rule is zero; SIP is not dry, it recovers room) AND a seat of a family that can still ",
-            "take work has idle lanes. A line that names no row, a row whose holder is not dry, or a row with no idle ",
-            "capable seat passes; a row whose holder's family or the idle reading did not read is UNKNOWN and passes. The ",
-            "same line never blocks twice."
         ),
         "doorbell" => concat!(
             "A ring names the first row whole, then `+N waiting, M new` and the pull command. Pull exactly those rows with ",
@@ -281,10 +276,11 @@ pub(crate) fn cmd_get(
         let _ = writeln!(out, "    owner said: {}", nonempty_or(&e.owner_said, "?"));
     }
     if !e.display.pending_revision_statement.is_empty() {
+        let pflag = project_flag(project);
         let _ = writeln!(
             out,
-            "  STAGED REVISION — `fleet store confirm {}` installs this under the SAME id:",
-            e.id
+            "  STAGED REVISION — `fleet store confirm {}{pflag}` installs this under the SAME id:",
+            quote(&e.id)
         );
         let _ = writeln!(out, "    {}", e.display.pending_revision_statement);
         let ts = nonempty_or(&e.display.pending_revision_ts, "at an unrecorded time");
@@ -331,6 +327,7 @@ pub(crate) fn cmd_list(
             "fleet store list --candidates ({} — excluded from inject until confirmed):\n",
             cs.len()
         );
+        let pflag = project_flag(project);
         for e in &cs {
             let dq = if by_slug.get(&slug(&e.id)).copied().unwrap_or(0) > 1 {
                 format!(" --type {}", e.entry_type)
@@ -339,6 +336,7 @@ pub(crate) fn cmd_list(
             };
             let src = nonempty_or(&e.display.source, "?");
             let stmt: String = e.statement.chars().take(100).collect();
+            let qid = quote(&e.id);
             let _ = writeln!(
                 out,
                 "  ? {} [{} src={} {}]: {}",
@@ -350,8 +348,7 @@ pub(crate) fn cmd_list(
             );
             let _ = writeln!(
                 out,
-                "      confirm: fleet store confirm {}{}   reject: fleet store reject {}{}",
-                e.id, dq, e.id, dq
+                "      confirm: fleet store confirm {qid}{dq}{pflag}   reject: fleet store reject {qid}{dq}{pflag}"
             );
         }
         return (out, String::new(), 0);
@@ -522,9 +519,10 @@ pub(crate) fn cmd_pinned(
                 always.len()
             );
             let _ = writeln!(out, "  {}", cannot.join(", "));
+            let pflag = project_flag(project);
             let _ = writeln!(
                 out,
-                "  shorten an entry ahead of them, or: fleet store demote <id> <reason...>"
+                "  shorten an entry ahead of them, or: fleet store demote <id>{pflag} <reason...>"
             );
         }
         let _ = writeln!(

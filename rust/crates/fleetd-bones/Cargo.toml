@@ -6,7 +6,6 @@ license.workspace = true
 description = "Duty 5: bones kernel + timers."
 autotests = false
 
-# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
 serde = { version = "1", features = ["derive"] }

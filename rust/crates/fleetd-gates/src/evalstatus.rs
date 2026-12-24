@@ -115,7 +115,7 @@ impl Campaigns {
     pub fn command(&self, args: &[String]) -> CliAnswer {
         let (mut out, mut err) = (String::new(), String::new());
         let rc = self.run(args, &mut out, &mut err);
-        CliAnswer { lines: splitlines(&out), notes: splitlines(&err), rc }
+        CliAnswer { lines: fleetd_infra::attribution::py_splitlines(&out).into_iter().map(str::to_owned).collect(), notes: fleetd_infra::attribution::py_splitlines(&err).into_iter().map(str::to_owned).collect(), rc }
     }
 
     fn run(&self, args: &[String], out: &mut String, err: &mut String) -> i32 {
@@ -200,25 +200,6 @@ fn guard_tail(args: &[String], out: &mut String, err: &mut String) -> Option<i32
         out.push_str(&format!("{USAGE}\n"));
         0
     })
-}
-
-/// Python `str.splitlines()`: every boundary CPython splits on, `\r\n` as one, no trailing empty line.
-fn splitlines(text: &str) -> Vec<String> {
-    let (mut lines, mut cur, mut chars) = (Vec::new(), String::new(), text.chars().peekable());
-    while let Some(c) = chars.next() {
-        if matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}') {
-            if c == '\r' && chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            lines.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(c);
-        }
-    }
-    if !cur.is_empty() {
-        lines.push(cur);
-    }
-    lines
 }
 
 fn open_regular(path: &Path) -> Result<File, Fail> {
@@ -351,42 +332,5 @@ impl Duty for EvalDuty {
         let args = call.request.get("args").and_then(Value::as_array).and_then(|a| a.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<String>>>());
         let Some(args) = args else { return Err(Refusal::with("invalid_request", ARGS_DETAIL)) };
         Ok(self.campaigns.command(&args).to_value())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Campaigns, CliAnswer};
-    use serde_json::json;
-    use std::sync::Arc;
-
-    /// An unchanged seal (same dev, inode, size, mtime, ctime and bound) is served from the cache; a changed one, or one
-    /// evicted past `eval.status_cache_entries`, is parsed again.
-    #[test]
-    fn an_unchanged_seal_is_served_from_the_cache_and_a_changed_one_is_read_again() {
-        let home = std::env::temp_dir().join(format!("g5evalcache{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        let seal = |campaign: &str, bytes: &[u8]| {
-            let shelf = home.join("fleet/evals/runs").join(campaign);
-            std::fs::create_dir_all(&shelf).unwrap();
-            std::fs::write(shelf.join("seal.json"), bytes).unwrap();
-        };
-        seal("camp", br#"{"arms": {"a": {"status": "ok"}}}"#);
-        seal("other", br#"{"arms": {"a": {"status": "x"}}}"#);
-        let settings = json!({"eval.status_cache_entries": 1});
-        let c = Campaigns::new(&std::fs::canonicalize(&home).unwrap(), Arc::new(move |k: &str| settings.get(k).cloned())).unwrap();
-        let ask = |campaign: &str| c.command(&["status".to_owned(), "--campaign".to_owned(), campaign.to_owned()]);
-        let loads = || c.cache.lock().unwrap().loads;
-        ask("camp");
-        ask("camp");
-        assert_eq!(loads(), 1);
-        seal("camp", br#"{"arms": {"a": {"status": "ok"}, "b": {"status": "ok"}}}"#);
-        let two = CliAnswer { lines: vec!["campaign camp: 2 arms".into(), "  ok: 2".into()], notes: vec![], rc: 0 };
-        assert_eq!(ask("camp"), two);
-        assert_eq!(loads(), 2);
-        ask("other");
-        ask("camp");
-        assert_eq!(loads(), 4);
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

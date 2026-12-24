@@ -87,17 +87,7 @@ pub fn outcome_tip(value: Option<&str>) -> Option<String> {
     (tip == "design" || is_project_row(&tip) || full_sha(&tip)).then_some(tip)
 }
 
-/// `shlex.quote` (POSIX mode): safe strings pass; the rest single-quote with
-/// the `'"'"'` close/reopen idiom.
-pub fn shlex_quote(s: &str) -> String {
-    let safe = !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
-    if safe {
-        return s.to_string();
-    }
-    format!("'{}'", s.replace('\'', "'\"'\"'"))
-}
+pub use fleetd_infra::shell::quote as shlex_quote;
 
 /// `review_next(reviewers, tip)`.
 fn review_next(reviewers: &[String], tip: &str) -> String {

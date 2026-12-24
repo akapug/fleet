@@ -6,6 +6,20 @@ use crate::store::ChatStore;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The row `id` names and the key of the room that holds it, for a caller that quotes it whole. None when no one row
+/// answers to the id or its lane does not read.
+pub fn row_by_id(store: &ChatStore, id: &str) -> Option<(String, crate::render::Row)> {
+    let (id, room) = locate_rows(store, &[id.to_owned()], "read --id").pop()?.ok()?;
+    let room = crate::store::slug(&room);
+    let path = store.room_key_path(&room);
+    if let Ok(Some(Some(view))) = crate::span_index::read_single_row_for_display_path(&path, &id) {
+        return Some((room, view.row));
+    }
+    let read = crate::rows::read_checked_path(store, &path);
+    let row = read.rows.iter().find(|m| m.get("id").and_then(Value::as_str) == Some(id.as_str()))?.clone();
+    Some((room, row))
+}
+
 /// pendingview.py NO_MATCH.
 fn no_match(tid: &str) -> String {
     format!("no message matches id {}", py_quote(tid))

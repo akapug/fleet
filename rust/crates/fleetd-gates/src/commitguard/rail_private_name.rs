@@ -1,15 +1,26 @@
+//! A CONFIRMED FINDING TOO, WHEN THE WORD IS NAMED: with a pass word, a change whose lines name private things is not
+//! refused; each finding is written to a record and said on stderr, so a passed wrong answer is auditable after. The
+//! record is `<common dir>/private-name-passes.jsonl`, one JSON line per finding, appended (never the name):
+//! `{"at": "<UTC ts>", "who": "<the committing identity>", "word": "<the pass word>", "path": "<the masked path>",
+//! "line": <n>, "kind": "<the kind a refusal prints>", "head": "<HEAD's sha>"}`. Without the word, a finding still
+//! refuses, as before.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::git::{self, show, Repo, GITLINK};
+use crate::patch_lines::{self, Row};
 
 const TAG: &str = "[fab private-name]";
 pub const SKIP_ENV: &str = "FAB_PRIVATE_NAME_SKIP";
 pub const AUDIENCES: [&str; 3] = ["LOCAL", "TEAM", "WORLD"];
 pub const AUDIENCE_KEY: &str = "fab.audience";
 pub const LEGACY_AUDIENCE_KEY: &str = "fleet.audience";
+/// The repository's own git config key naming its allow file on this host (checks/pushed.go reads the same key).
+pub const HOST_ALLOW_KEY: &str = "fab.privateNamesAllow";
+/// `--change` and `--range` say why, and never drop the flag: a caller that says LOCAL would take a refusal for a name.
+const NO_AUDIENCE: &str = "this rung takes no --audience: the repository's own setting decides who reads it (git config fab.audience LOCAL|TEAM|WORLD), so run it again without the flag";
 pub const ADMIT_FILE: &str = ".fab/private-names-admit";
 const LEGACY_ADMIT_FILE: &str = ".fleet/private-names-admit";
 const FAB_PACKAGE_ROOT: &str = "fab/__init__.py";
@@ -41,17 +52,20 @@ pub fn names_path(repo: &Repo) -> PathBuf {
 }
 
 /// The `private-names` entries with original trimmed casing preserved (used for case-sensitive matching of short
-/// entries in prose/docs paths); empty for an absent or ill-shaped file.
-fn raw_names(repo: &Repo) -> Vec<String> {
-    let Ok(raw) = fleetd_infra::fs::shared_target(&names_path(repo))
-        .and_then(|path| fleetd_infra::fs::read_regular(&path)) else { return Vec::new() };
-    let Ok(serde_json::Value::Object(table)) = serde_json::from_slice::<serde_json::Value>(&raw) else { return Vec::new() };
-    let Some(serde_json::Value::Array(list)) = table.get("private-names") else { return Vec::new() };
-    list.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()
+/// entries in prose/docs paths); empty when the file states none, and why when it does not read.
+fn raw_names(repo: &Repo) -> Result<Vec<String>, String> {
+    let path = names_path(repo);
+    let raw = fleetd_infra::reading::read(&path, 0.0, None, |p| fleetd_infra::fs::read_regular(&fleetd_infra::fs::shared_target(p)?))?;
+    let Ok(serde_json::Value::Object(table)) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Err(format!("unreadable: {} is not a JSON object", path.display()));
+    };
+    let Some(serde_json::Value::Array(list)) = table.get("private-names") else { return Ok(Vec::new()) };
+    Ok(list.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
 }
 
 pub fn names(repo: &Repo) -> Vec<String> {
-    raw_names(repo).into_iter().map(|s| s.to_lowercase()).collect()
+    // fail-open-allow: the callers that judge say an unread list themselves (refuse_with_min_len); this is the plain list.
+    raw_names(repo).unwrap_or_default().into_iter().map(|s| s.to_lowercase()).collect()
 }
 
 /// Whether a repo-relative path is a prose or docs file where entries shorter than `min_len_in_code` are still judged
@@ -487,13 +501,14 @@ fn quote(s: &str) -> String {
 
 /// `fleetd commit-guard private-name --staged [--audience LOCAL|TEAM|WORLD] [--admit-file PATH] [--admit-id-len N] [--min-len-in-code N]`.
 pub fn main(args: &[String], repo: &Repo, err: &mut dyn Write) -> i32 {
-    let (mut staged, mut change, mut pass, mut audience, mut admit_file, mut id_len, mut min_len_in_code) =
-        (false, false, None, "WORLD".to_owned(), None, Some(ADMIT_ID_LEN), Some(MIN_LEN_IN_CODE));
+    let (mut staged, mut change, mut range, mut pass, mut audience, mut admit_file, mut id_len, mut min_len_in_code) =
+        (false, false, Vec::new(), None, "WORLD".to_owned(), None, Some(ADMIT_ID_LEN), Some(MIN_LEN_IN_CODE));
     let (mut it, mut stray) = (args.iter(), false);
     while let Some(w) = it.next() {
         match w.as_str() {
             "--staged" => staged = true,
             "--change" => change = true,
+            "--range" => range = [it.next(), it.next()].into_iter().flatten().cloned().collect(),
             "--pass" => pass = it.next().cloned().filter(|p| !p.trim().is_empty()),
             "--audience" => audience = it.next().map(|a| a.to_uppercase()).unwrap_or_default(),
             "--admit-file" => admit_file = it.next().cloned().filter(|a| !a.is_empty()),
@@ -502,16 +517,31 @@ pub fn main(args: &[String], repo: &Repo, err: &mut dyn Write) -> i32 {
             _ => stray = true,
         }
     }
+    if (change || !range.is_empty()) && !staged && args.iter().any(|a| a == "--audience") {
+        let _ = writeln!(err, "{TAG} NOT JUDGED: {NO_AUDIENCE}");
+        return 2;
+    }
+    if !range.is_empty() {
+        let [base, tip] = range.as_slice() else {
+            let _ = writeln!(err, "usage: fleetd commit-guard private-name --range BASE TIP [--pass WORD] (full commit ids, cwd inside the repo)");
+            return 2;
+        };
+        if staged || change || stray {
+            let _ = writeln!(err, "usage: fleetd commit-guard private-name --range BASE TIP [--pass WORD] (full commit ids, cwd inside the repo)");
+            return 2;
+        }
+        return range_refuse(repo, base, tip, pass.as_deref(), err);
+    }
     if change && !staged {
-        if stray || !AUDIENCES.contains(&audience.as_str()) {
-            let _ = writeln!(err, "usage: fleetd commit-guard private-name --change [--pass WORD] [--audience LOCAL|TEAM|WORLD] (run by the fab commit guard; cwd inside the repo)");
+        if stray {
+            let _ = writeln!(err, "usage: fleetd commit-guard private-name --change [--pass WORD] (run by the fab commit guard; cwd inside the repo)");
             return 2;
         }
         let Some(top) = repo.toplevel() else {
             let _ = writeln!(err, "{TAG} REFUSED: not inside a git work tree");
             return 2;
         };
-        return change_refuse(&Repo { root: top, env: repo.env.clone() }, &audience, pass.as_deref(), err);
+        return change_refuse(&Repo { root: top, env: repo.env.clone() }, pass.as_deref(), err);
     }
     let Some((id_len, min_len_in_code)) = id_len.zip(min_len_in_code).filter(|_| staged && !stray && AUDIENCES.contains(&audience.as_str())) else {
         let _ = writeln!(err, "usage: fleetd commit-guard private-name --staged [--audience LOCAL|TEAM|WORLD] [--admit-file PATH] [--admit-id-len N] [--min-len-in-code N] (run by the fab pre-commit guard; cwd inside the repo)");
@@ -542,11 +572,19 @@ fn refuse_with_min_len(repo: &Repo, audience: &str, admit_file: Option<&str>, id
         let _ = writeln!(err, "{TAG} REFUSED: staged private-name scan is UNKNOWN — this repository carries the list audit {}, whose land-gated scan (the account's list and the release omit list) has no native port; the commit is not judged, so it is refused rather than passed. One-commit owner override: {SKIP_ENV}=1", show(audit.as_bytes()));
         return 2;
     }
-    let raw = raw_names(repo);
+    let raw = match raw_names(repo) {
+        Ok(raw) => {
+            if raw.is_empty() {
+                let _ = writeln!(err, "{TAG} WARNING: this host's local-names file lists no private names (its 'private-names' key is unset or empty) — the rung scans nothing, and an empty list is not a clean scan");
+            }
+            raw
+        }
+        Err(why) => {
+            let _ = writeln!(err, "{TAG} UNREAD: this host's private names are {why} — the rung scans NOTHING, and this commit is NOT checked for them");
+            Vec::new()
+        }
+    };
     let names: Vec<String> = raw.iter().map(|s| s.to_lowercase()).collect();
-    if names.is_empty() {
-        let _ = writeln!(err, "{TAG} WARNING: this host's local-names file lists no private names (the 'private-names' key is unset or the file is unreadable) — the rung scans nothing, and an empty list is not a clean scan");
-    }
     let found = match violations(repo, &raw, &names, min_len_in_code) {
         Ok(f) => f,
         Err(e) => {
@@ -628,45 +666,35 @@ pub const CHANGE_PASS_ENV: &str = "FAB_PRIVATE_NAME_CHANGE_PASS";
 pub const CHANGE_TIME_ENV: &str = "FAB_PRIVATE_NAME_CHANGE_TIME_S";
 /// The settings a change rung reads its policy from (checks/settings.json's leak section) and the allow rows beside it.
 pub const POLICY_FILE: &str = "checks/settings.json";
+/// Fleet's own [`POLICY_FILE`], as this binary was built with it: the policy of a project whose commit holds none.
+const SHIPPED_POLICY: &str = include_str!("../../../../../checks/settings.json");
 
 struct ChangePolicy {
     names_keys: Vec<String>,
     allow_file: String,
     id_len: usize,
     unscanned_dirs: Vec<String>,
+    /// Fleet's defaults judged: the project's commit holds no [`POLICY_FILE`].
+    shipped: bool,
 }
 
-fn policy(repo: &Repo) -> Result<ChangePolicy, String> {
-    let raw = git::blob(repo, &format!("HEAD:{POLICY_FILE}")).ok_or_else(|| format!("HEAD holds no {POLICY_FILE}"))?;
-    let doc: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| format!("{POLICY_FILE} does not parse"))?;
-    let leak = doc.get("leak").ok_or_else(|| format!("{POLICY_FILE} names no leak section"))?;
-    let strings = |v: Option<&serde_json::Value>| -> Vec<String> {
-        v.and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default()
-    };
-    let names_keys = strings(leak.get("names_keys"));
-    let allow_file = leak.get("allow_file").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-    if names_keys.is_empty() || allow_file.is_empty() {
-        return Err(format!("{POLICY_FILE}'s leak section names no names_keys or allow_file"));
+impl ChangePolicy {
+    /// Says whose settings judged, when they are not the project's own.
+    fn say_judge(&self, err: &mut dyn Write) {
+        if self.shipped {
+            let _ = writeln!(err, "{TAG} judged by fleet's defaults, this project has none ({POLICY_FILE})");
+        }
     }
-    Ok(ChangePolicy { names_keys, allow_file, id_len: leak.get("id_len").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-        unscanned_dirs: strings(doc.get("unscanned_dirs")) })
 }
 
-/// The allow rows at HEAD: {code, path, token|id, why} each, admitted by an id (the first `id_len` hex of the sha256 of
-/// the lower-cased token) as export::land admits at the land. A malformed row admits nothing.
-fn allow_rows(repo: &Repo, p: &ChangePolicy) -> Vec<serde_json::Value> {
-    git::blob(repo, &format!("HEAD:{}", p.allow_file)).and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
-        .and_then(|doc| doc.get("rows").and_then(|r| r.as_array()).cloned()).unwrap_or_default()
-}
-
-fn admitted(rows: &[serde_json::Value], path: &str, token: &str, id_len: usize) -> bool {
+fn admitted(rows: &[serde_json::Value], wanted: &str, path: &str, token: &str, id_len: usize) -> bool {
     let want = fleetd_infra::crypto::sha256_hex(token.to_ascii_lowercase().as_bytes());
     let len = id_len.max(8);
     rows.iter().any(|a| {
         let field = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("");
         let (code, apath) = (field("code"), field("path"));
         let covers = apath == path || (apath.ends_with('/') && path.starts_with(apath));
-        if code != "PRIVATE_NAME" || !covers { return false; }
+        if code != wanted || !covers { return false; }
         let token_ok = !field("token").is_empty() && field("token").eq_ignore_ascii_case(token);
         let id = field("id").to_ascii_lowercase();
         token_ok || (!id.is_empty() && id.len() >= len && want.starts_with(&id))
@@ -690,20 +718,84 @@ fn own_address(repo: &Repo) -> String {
         .map(|(a, _)| a.trim().to_lowercase()).unwrap_or_default()
 }
 
-/// The path with each name and needle written as its number, so a refusal may be pasted anywhere.
-fn shown(path: &str, names: &[String], needles: &[String]) -> String {
-    let mut out = path.to_owned();
-    let mut spans = spans_in(path, names);
-    spans.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
-    for (start, end, _) in spans {
-        out.replace_range(start..end, &format!("<private-name {}>", entry(&out[start..end], names)));
+/// The record a passed confirmed finding is written to, under the repository's common dir (as provenance's records are):
+/// one JSON line per finding, appended.
+pub const PASS_RECORD: &str = "private-name-passes.jsonl";
+
+/// The record line for one passed finding: who committed, the word that passed it, the masked path and line, the kind, and
+/// HEAD. Never the name. None when the repository's common dir cannot be read (the pass is then said, but not recorded).
+fn pass_record_line(repo: &Repo, word: &str, path: &str, line: usize, kind: &str) -> Option<(PathBuf, String)> {
+    let common = repo.git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    if !common.ok() {
+        return None;
     }
+    let common = PathBuf::from(common.text().trim_end_matches('\n'));
+    if !common.is_absolute() {
+        return None;
+    }
+    let head = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let who = repo.git(&["var", "GIT_COMMITTER_IDENT"]).text().trim_end_matches('\n').to_owned();
+    let row = serde_json::json!({"at": fleetd_infra::time::epoch_ts(now), "who": who, "word": word, "path": path,
+        "line": line, "kind": kind, "head": head});
+    Some((common.join(PASS_RECORD), row.to_string()))
+}
+
+/// Append one line to a file, creating it owner-only. Err when it cannot be written.
+fn append_record(path: &Path, line: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    // fail-open-allow: a record file that cannot be opened is refused by the caller (it returns 1 rather than a pass), so the error is carried out, never swallowed.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true).create(true);
+    let mut file = fleetd_infra::fs::open_no_follow(path, &mut opts, false).map_err(|e| e.to_string())?;
+    writeln!(file, "{line}").map_err(|e| e.to_string())
+}
+
+/// The path with each name and needle written as its number, so a refusal may be pasted anywhere. Where two overlap the
+/// first one's number stands for both.
+fn shown(path: &str, names: &[String], needles: &[String]) -> String {
+    use fleetd_release::export::scrub::{name_parts, word_name_spans};
+    let mut spans: Vec<(usize, usize, String)> = word_name_spans(path.as_bytes(), &name_parts(names)).into_iter()
+        .map(|(start, end, entry)| (start, end, format!("<private-name {entry}>"))).collect();
+    let folded = path.to_ascii_lowercase();
     for (number, needle) in needles.iter().enumerate() {
-        while let Some(at) = out.to_lowercase().find(needle) {
-            out.replace_range(at..at + needle.len(), &format!("<needle {}>", number + 1));
+        spans.extend(folded.match_indices(needle.as_str()).map(|(at, hit)| (at, at + hit.len(), format!("<needle {}>", number + 1))));
+    }
+    spans.sort();
+    let (mut out, mut done) = (String::new(), 0);
+    for (start, end, kind) in spans {
+        if start >= done {
+            out.push_str(&path[done..start]);
+            out.push_str(&kind);
+        }
+        done = done.max(end);
+    }
+    out + &path[done..]
+}
+
+/// What a push's refusal may say of a path: [`shown`], and its addresses masked too. A list this host does not have masks nothing.
+pub(super) struct Mask {
+    names: Vec<String>,
+    needles: Vec<String>,
+    addresses: Option<Addresses>,
+}
+
+impl Mask {
+    pub(super) fn of(repo: &Repo) -> Mask {
+        let keys = parse_policy(SHIPPED_POLICY.as_bytes(), true).map(|p| p.names_keys).unwrap_or_default();
+        Mask { names: change_names(repo, &keys).unwrap_or_default(), needles: needles(repo).unwrap_or_default(), addresses: Addresses::shipped().ok() }
+    }
+
+    pub(super) fn shown(&self, path: &str) -> String {
+        let seen = shown(path, &self.names, &self.needles);
+        match &self.addresses {
+            Some(addresses) => addresses.masked(path, seen),
+            None => seen,
         }
     }
-    out
 }
 
 /// One line's findings: (kind, the name's entry number or 0, the needle's number or 0) per distinct hit.
@@ -734,33 +826,63 @@ fn kind_of_hit(kind: &str, entry: usize, needle: usize, needles: &[String]) -> S
     format!("{kind} ({named}, entry {entry})")
 }
 
-/// The change's added lines: (path, line number, text) of the staged tree against HEAD, the lines the commit about to be
-/// made adds (the pre-commit and pre-merge-commit doors, where a refusal still stops it). A path in unscanned_dirs is
-/// skipped; a binary change is named so the caller refuses it as unreadable.
-fn added_lines(repo: &Repo, unscanned: &[String]) -> Result<Vec<(String, usize, String)>, String> {
-    let diff = repo.git(&["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-renames", "--text", "-U0", "--cached", "HEAD"]);
+/// What a commit's lines are read against: HEAD, or the empty tree for a repository's first commit. A HEAD that is there and
+/// does not resolve reads the same here, and git itself makes no commit on one.
+fn change_base(repo: &Repo) -> Result<String, String> {
+    if !git::commit_parents(repo).is_empty() {
+        return Ok("HEAD".to_owned());
+    }
+    let empty = repo.git_in(&["hash-object", "-t", "tree", "--stdin"], Some(b""));
+    if empty.ok() { Ok(empty.text().trim().to_owned()) } else { Err("there is no HEAD, and git names no empty tree".to_owned()) }
+}
+
+/// The change's added lines: (path, line number, text) of the staged tree against `base` ([`change_base`]), the lines the commit about to be
+/// made adds (the pre-commit door, where a refusal still stops it). In a merge a line main already has is not brought in by
+/// it: a line stays only when the staged tree also adds it to each commit of [`git::trunk_credit`]. A path in unscanned_dirs
+/// is skipped; a binary change is named so the caller refuses it as unreadable.
+fn added_lines(repo: &Repo, base: &str, unscanned: &[String]) -> Result<Vec<(String, usize, String)>, String> {
+    let mut out = added_cached(repo, base, unscanned)?;
+    let parents = git::commit_parents(repo);
+    if parents.len() > 1 {
+        for (oid, _) in git::trunk_credit(repo, &parents) {
+            // A commit that cannot be compared takes no line off.
+            let Ok(new) = added_cached(repo, &oid, unscanned) else { continue };
+            let new: BTreeSet<(String, usize)> = new.into_iter().map(|(path, at, _)| (path, at)).collect();
+            out.retain(|(path, at, _)| new.contains(&(path.clone(), *at)));
+        }
+    }
+    Ok(out)
+}
+
+/// The staged tree against one commit (`git diff --cached <base>`): the pre-commit door's own change, and each
+/// trunk-credit comparison's.
+fn added_cached(repo: &Repo, base: &str, unscanned: &[String]) -> Result<Vec<(String, usize, String)>, String> {
+    let diff = repo.git(&["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-renames", "--text", "-U0", "--cached", base]);
+    added_rows(&diff, unscanned)
+}
+
+/// `added_lines` for a lane's whole range: `base` is the diff's revision arguments (`BASE TIP` for `--range`), a
+/// tree-to-tree diff with no `--cached` (the range is read between two commits, not the index).
+fn added_lines_against(repo: &Repo, unscanned: &[String], base: &[&str]) -> Result<Vec<(String, usize, String)>, String> {
+    let mut args = vec!["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-renames", "--text", "-U0"];
+    args.extend_from_slice(base);
+    let diff = repo.git(&args);
+    added_rows(&diff, unscanned)
+}
+
+/// The added lines of one diff's output: (path, line number, text), a path in unscanned_dirs skipped; a binary change
+/// is named so the caller refuses it as unreadable.
+fn added_rows(diff: &git::Out, unscanned: &[String]) -> Result<Vec<(String, usize, String)>, String> {
     if !diff.ok() {
         return Err(format!("the change cannot be read: {}", show(diff.err_text().as_bytes())));
     }
-    let (mut path, mut at, mut out) = (String::new(), 0usize, Vec::new());
-    for raw in diff.out.split(|b| *b == b'\n') {
-        if let Some(p) = raw.strip_prefix(b"+++ ") {
-            let p = String::from_utf8_lossy(p).into_owned();
-            path = p.strip_prefix("b/").unwrap_or(&p).to_owned();
-            continue;
+    let (mut path, mut out) = (String::new(), Vec::new());
+    for row in patch_lines::added(&diff.out).map_err(|why| format!("the change cannot be read: {why}"))? {
+        match row {
+            Row::File(p) => path = p,
+            Row::Binary => return Err(format!("the change to {} is binary: the rung reads text lines only", shown(&path, &[], &[]))),
+            Row::Line(at, line) => if !in_any(&path, unscanned) { out.push((path.clone(), at, String::from_utf8_lossy(line).into_owned())) },
         }
-        if raw.starts_with(b"@@ ") {
-            let text = String::from_utf8_lossy(raw);
-            at = text.split(' ').find_map(|w| w.strip_prefix('+')).and_then(|w| w.split(',').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
-            continue;
-        }
-        if raw.starts_with(b"Binary files ") || raw.starts_with(b"GIT binary patch") {
-            return Err(format!("the change to {} is binary: the rung reads text lines only", shown(&path, &[], &[])));
-        }
-        let Some(line) = raw.strip_prefix(b"+") else { continue };
-        if path.is_empty() || path == "/dev/null" || in_any(&path, unscanned) { at += 1; continue; }
-        out.push((path.clone(), at, String::from_utf8_lossy(line).into_owned()));
-        at += 1;
     }
     Ok(out)
 }
@@ -800,15 +922,114 @@ fn change_names(repo: &Repo, keys: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// The e-mail addresses in a line or a path that the push refuses (checks/leak.go leakHitsCore, class EMAIL). The pattern and
+/// the synthetic endings are fleet's own, as they are for the push, whatever settings the project holds.
+struct Addresses {
+    patterns: Vec<fleetd_infra::regex::Regex>,
+    synthetic: Vec<String>,
+}
+
+impl Addresses {
+    fn shipped() -> Result<Addresses, String> {
+        let doc: serde_json::Value = serde_json::from_str(SHIPPED_POLICY).map_err(|e| e.to_string())?;
+        let list = |v: &serde_json::Value| v.as_array().cloned().unwrap_or_default();
+        let patterns = list(&doc["leak"]["patterns"]).iter().filter(|p| p["class"] == "EMAIL")
+            .map(|p| fleetd_infra::regex::python(p["regex"].as_str().unwrap_or_default())).collect::<Result<_, _>>()?;
+        let synthetic = list(&doc["leak"]["synthetic"]["EMAIL"]).iter().filter_map(|s| s.as_str()).map(str::to_lowercase).collect();
+        Ok(Addresses { patterns, synthetic })
+    }
+
+    fn in_text<'t>(&self, text: &'t str) -> Vec<&'t str> {
+        if !text.contains('@') {
+            return Vec::new();
+        }
+        self.patterns.iter().flat_map(|re| re.captures_iter(text)).filter_map(|c| c.get(1).or(c.get(0))).map(|m| m.as_str())
+            .filter(|token| !self.is_synthetic(token) && !systemd_unit(token)).collect()
+    }
+
+    /// `seen`, the path as [`shown`] has it, with the path's addresses masked.
+    fn masked(&self, path: &str, seen: String) -> String {
+        self.in_text(path).into_iter().fold(seen, |seen, token| seen.replace(token, "<address>"))
+    }
+
+    fn is_synthetic(&self, token: &str) -> bool {
+        let token = token.to_lowercase();
+        self.synthetic.iter().any(|s| token == *s || s.strip_prefix('*').is_some_and(|end| token.ends_with(end)))
+    }
+}
+
+/// `<name>@<instance>.<unit type>`, or its drop-in folder ending in `.d` (checks/leak.go systemdUnit).
+fn systemd_unit(token: &str) -> bool {
+    let mut parts: Vec<&str> = token.rsplit('@').next().unwrap_or_default().split('.').collect();
+    if parts.len() > 2 && parts.last() == Some(&"d") {
+        parts.pop();
+    }
+    parts.len() > 1 && matches!(parts.last(), Some(&("service" | "socket" | "timer" | "target" | "mount" | "automount" | "path"
+        | "slice" | "scope" | "device" | "swap")))
+}
+
+/// The findings of a change's or a range's added lines, and what is said of each admitted one. An address is only said: the
+/// push refuses it, and honest commits hold them (the author line of a patch file, a git remote).
+fn judge(lines: &[(String, usize, String)], names: &[String], needles: &[String], rows: &AllowRows, p: &ChangePolicy,
+    err: &mut dyn Write) -> (Vec<Finding>, Vec<String>) {
+    let (mut refused, mut admitted_hits, mut addressed) = (Vec::new(), Vec::new(), Vec::new());
+    let parts = fleetd_release::export::scrub::name_parts(names);
+    let addresses = Addresses::shipped().unwrap_or_else(|why| {
+        let _ = writeln!(err, "{TAG} e-mail addresses were not looked for: fleet's own pattern does not read ({why})");
+        Addresses { patterns: Vec::new(), synthetic: Vec::new() }
+    });
+    // The allow file holds the addresses its rows admit.
+    let open = |path: &str, text: &str| path != p.allow_file
+        && addresses.in_text(text).iter().any(|token| !admitted(&rows.judged, "EMAIL", path, token, p.id_len));
+    let mut last = "";
+    for (path, n, text) in lines {
+        let seen = addresses.masked(path, shown(path, names, needles));
+        if path != last && open(path, path) {
+            addressed.push(format!("{seen} (its name)"));
+        }
+        last = path;
+        if open(path, text) {
+            addressed.push(format!("{seen}:{n}"));
+        }
+        // The names this line hits, read by the land's own span reader (scrub::word_name_spans over name_parts): any
+        // number of a name's words joined by one '-', '.' or '_', where this rung's spans_in knows only '-'. So a name
+        // written 'a.b' or 'a_b' is refused here, not at the land door. Once listed, a hit is refused unless an allow
+        // row admits it (said, not refused, as the staged rung says it).
+        let entries: BTreeSet<usize> = fleetd_release::export::scrub::word_name_spans(text.as_bytes(), &parts)
+            .iter().map(|(_, _, entry)| *entry).collect();
+        // A needle is the rung's own hit, as at the land, which reads needles for the export's other classes.
+        let needles_hit = line_hits(text, names, needles).into_iter().filter(|(_, _, needle)| *needle > 0);
+        for (kind, entry, needle) in entries.into_iter().map(|entry| ("private name", entry, 0)).chain(needles_hit) {
+            let token = if needle > 0 { &needles[needle - 1] } else { &names[entry - 1] };
+            let kind = kind_of_hit(kind, entry, needle, needles);
+            let say = format!("{TAG} {seen}:{n} carries a {kind}");
+            if let Some(by) = rows.admit(path, token, p.id_len).filter(|_| needle == 0) {
+                admitted_hits.push(format!("{TAG} admitted, not refused: {say}{by}"));
+                continue;
+            }
+            refused.push(Finding { path: seen.clone(), line: *n, kind, said: format!("{TAG} REFUSED: {say}") });
+        }
+    }
+    if !addressed.is_empty() {
+        let more = if addressed.len() > ADDRESSES_SAID { format!(" and {} more", addressed.len() - ADDRESSES_SAID) } else { String::new() };
+        let _ = writeln!(err, "{TAG} WARNING, not refused here: an e-mail address in {}{more}. A release with a push scan (checks --pushed) refuses it at the push: write someone@example.invalid, or admit it by an EMAIL row in {} with why",
+            addressed[..addressed.len().min(ADDRESSES_SAID)].join(", "), p.allow_file);
+    }
+    (refused, admitted_hits)
+}
+
+/// How many places the warning of an address names; the rest are counted.
+const ADDRESSES_SAID: usize = 10;
+
 /// `--change`: 0 clean or passed, 1 refused, 2 UNKNOWN.
-pub fn change_refuse(repo: &Repo, audience: &str, pass: Option<&str>, err: &mut dyn Write) -> i32 {
+pub fn change_refuse(repo: &Repo, pass: Option<&str>, err: &mut dyn Write) -> i32 {
     let mut pass = pass.map(str::to_owned);
     if pass.is_none() {
         pass = repo.var(CHANGE_PASS_ENV).map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
     }
     let unknown = |why: String, err: &mut dyn Write| -> i32 {
         match pass.as_deref() {
-            Some(word) if word.chars().all(|c| c.is_ascii_alphabetic()) => {
+            Some(word) if valid_pass(word) => {
                 let _ = writeln!(err, "{TAG} PASSED by {CHANGE_PASS_ENV}={word}: the change scan could not judge this commit ({why})");
                 0
             }
@@ -822,12 +1043,8 @@ pub fn change_refuse(repo: &Repo, audience: &str, pass: Option<&str>, err: &mut 
             }
         }
     };
-    let audience = audience.to_uppercase();
-    if audience != "WORLD" && repo.git(&["config", "--get", AUDIENCE_KEY]).ok() {
-        return 0;
-    }
-    let p = match policy(repo) {
-        Ok(p) => p,
+    let (base, p) = match change_base(repo).and_then(|base| policy_at(repo, &base).map(|p| (base, p))) {
+        Ok(got) => got,
         Err(why) => return unknown(why, err),
     };
     let names = match change_names(repo, &p.names_keys) {
@@ -841,25 +1058,13 @@ pub fn change_refuse(repo: &Repo, audience: &str, pass: Option<&str>, err: &mut 
     };
     let own = own_address(repo);
     let needles: Vec<String> = needles.into_iter().filter(|n| *n != own).collect();
-    let rows = allow_rows(repo, &p);
-    let lines = match added_lines(repo, &p.unscanned_dirs) {
+    let rows = allow_rows_at(repo, &base, "", &p, |s| shown(s, &names, &needles), err);
+    let lines = match added_lines(repo, &base, &p.unscanned_dirs) {
         Ok(l) => l,
         Err(why) => return unknown(why, err),
     };
-    let mut refused = Vec::new();
-    let mut admitted_hits = Vec::new();
-    for (path, n, text) in &lines {
-        let seen = shown(path, &names, &needles);
-        for (kind, entry, needle) in line_hits(text, &names, &needles) {
-            let token = if needle > 0 { needles[needle - 1].clone() } else { names[entry - 1].clone() };
-            let say = format!("{TAG} {seen}:{n} carries a {}", kind_of_hit(kind, entry, needle, &needles));
-            if needle == 0 && admitted(&rows, path, &token, p.id_len) {
-                admitted_hits.push(format!("{TAG} admitted, not refused: {say}"));
-                continue;
-            }
-            refused.push(format!("{TAG} REFUSED: {say}"));
-        }
-    }
+    p.say_judge(err);
+    let (refused, admitted_hits) = judge(&lines, &names, &needles, &rows, &p, err);
     // An admitted hit is said, as the staged rung says it, so a reader knows why the commit went on.
     if refused.is_empty() {
         for line in &admitted_hits {
@@ -867,19 +1072,330 @@ pub fn change_refuse(repo: &Repo, audience: &str, pass: Option<&str>, err: &mut 
         }
         return 0;
     }
-    let _ = writeln!(err, "{TAG} the lines this change adds name private things ({CHANGE_PASS_ENV}=<word> passes only an unreadable change, never a finding):");
-    for line in admitted_hits.iter().chain(refused.iter()) {
+    if let Some(why) = only_named(repo, &p) {
+        return say_named(why, &refused, &admitted_hits, err);
+    }
+    // A confirmed finding is passed only by a named pass word, and each pass is written to the record first, so a passed
+    // wrong answer is auditable after. A word that is no word of letters passes nothing. A record that cannot be written
+    // refuses: a pass nobody can audit is not a pass.
+    if let Some(word) = pass.as_deref().filter(|w| valid_pass(w)) {
+        let mut unrecorded = 0;
+        for f in &refused {
+            match pass_record_line(repo, word, &f.path, f.line, &f.kind) {
+                Some((path, row)) => match append_record(&path, &row) {
+                    Ok(()) => { let _ = writeln!(err, "{TAG} PASSED by {CHANGE_PASS_ENV}={word}, recorded in {}: {}:{} carries a {}", path.display(), f.path, f.line, f.kind); }
+                    Err(why) => { let _ = writeln!(err, "{TAG} the pass was not recorded ({} {why}): {}", path.display(), f.said); unrecorded += 1; }
+                },
+                None => { let _ = writeln!(err, "{TAG} the pass was not recorded (the repository's common dir does not read): {}", f.said); unrecorded += 1; }
+            }
+        }
+        for line in &admitted_hits {
+            let _ = writeln!(err, "{line}");
+        }
+        if unrecorded == 0 {
+            return 0;
+        }
+        return 1;
+    }
+    let _ = writeln!(err, "{TAG} the lines this change adds name private things ({CHANGE_PASS_ENV}=<word> passes an unreadable change, or a finding it records):");
+    for line in admitted_hits.iter().chain(refused.iter().map(|f| &f.said)) {
         let _ = writeln!(err, "{line}");
     }
     let _ = writeln!(err, "{TAG} write a stand-in ('a sibling project', 'the operator's host', 'a teammate', node-a, project-b); the name is never printed here so this refusal can be pasted anywhere");
     1
 }
 
+/// `--range BASE TIP [--pass WORD]`: the change rung over a lane's whole range, asked before the queue instead of at it.
+/// It reads the same lists, needles, allow rows and span reader as `--change`, over the lines BASE..TIP adds, and the
+/// policy and allow rows at BASE (the tip merged onto BASE is judged there, so a lane's own edit to them is not what
+/// admits its own line). 0 clean or passed, 1 refused, 2 UNKNOWN. A refusal names the (masked) path, the line and the
+/// kind, never the name.
+pub fn range_refuse(repo: &Repo, base: &str, tip: &str, pass: Option<&str>, err: &mut dyn Write) -> i32 {
+    let mut pass = pass.map(str::to_owned);
+    if pass.is_none() {
+        pass = repo.var(CHANGE_PASS_ENV).map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
+    }
+    let unknown = |why: String, err: &mut dyn Write| -> i32 {
+        match pass.as_deref() {
+            Some(word) if valid_pass(word) => {
+                let _ = writeln!(err, "{TAG} PASSED by {CHANGE_PASS_ENV}={word}: the range scan could not judge this lane ({why})");
+                0
+            }
+            Some(_) => {
+                let _ = writeln!(err, "{TAG} REFUSED: the pass word is not a word of letters; it passes nothing. The range scan could not judge this lane ({why})");
+                2
+            }
+            None => {
+                let _ = writeln!(err, "{TAG} REFUSED: the range scan could not judge this lane ({why}). Set {CHANGE_PASS_ENV}=<word> only if you know it is clean");
+                2
+            }
+        }
+    };
+    let hex = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    if !hex(base) || !hex(tip) {
+        let _ = writeln!(err, "usage: fleetd commit-guard private-name --range BASE TIP [--pass WORD] (full commit ids, cwd inside the repo)");
+        return 2;
+    }
+    let Some(top) = repo.toplevel() else {
+        let _ = writeln!(err, "{TAG} REFUSED: not inside a git work tree");
+        return 2;
+    };
+    let repo = Repo { root: top, env: repo.env.clone() };
+    let at = |rev: &str| -> Result<(), String> {
+        // fail-open-allow: an unreadable id is a read that failed, so it is refused as UNKNOWN (the Err), never taken as clean.
+        let o = repo.git(&["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]);
+        match o.text().trim() {
+            t if o.ok() && t == rev => Ok(()),
+            _ => Err(format!("{rev} names no commit")),
+        }
+    };
+    if let Err(why) = at(base).and_then(|()| at(tip)) {
+        return unknown(why, err);
+    }
+    let p = match policy_at(&repo, base) {
+        Ok(p) => p,
+        Err(why) => return unknown(why, err),
+    };
+    let names = match change_names(&repo, &p.names_keys) {
+        Ok(n) if n.is_empty() => return unknown(format!("the names table lists no name under {}", p.names_keys.join(" or ")), err),
+        Ok(n) => n,
+        Err(why) => return unknown(why, err),
+    };
+    let needles = match needles(&repo) {
+        Ok(n) => n,
+        Err(why) => return unknown(why, err),
+    };
+    let own = own_address(&repo);
+    let needles: Vec<String> = needles.into_iter().filter(|n| *n != own).collect();
+    let rows = allow_rows_at(&repo, base, tip, &p, |s| shown(s, &names, &needles), err);
+    let lines = match added_lines_against(&repo, &p.unscanned_dirs, &[base, tip]) {
+        Ok(l) => l,
+        Err(why) => return unknown(why, err),
+    };
+    p.say_judge(err);
+    let (refused, admitted_hits) = judge(&lines, &names, &needles, &rows, &p, err);
+    if refused.is_empty() {
+        for line in &admitted_hits {
+            let _ = writeln!(err, "{line}");
+        }
+        return 0;
+    }
+    if let Some(why) = only_named(&repo, &p) {
+        return say_named(why, &refused, &admitted_hits, err);
+    }
+    if let Some(word) = pass.as_deref().filter(|w| valid_pass(w)) {
+        let mut unrecorded = 0;
+        for f in &refused {
+            match pass_record_line(&repo, word, &f.path, f.line, &f.kind) {
+                Some((path, row)) => match append_record(&path, &row) {
+                    Ok(()) => { let _ = writeln!(err, "{TAG} PASSED by {CHANGE_PASS_ENV}={word}, recorded in {}: {}:{} carries a {}", path.display(), f.path, f.line, f.kind); }
+                    Err(why) => { let _ = writeln!(err, "{TAG} the pass was not recorded ({} {why}): {}", path.display(), f.said); unrecorded += 1; }
+                },
+                None => { let _ = writeln!(err, "{TAG} the pass was not recorded (the repository's common dir does not read): {}", f.said); unrecorded += 1; }
+            }
+        }
+        for line in &admitted_hits {
+            let _ = writeln!(err, "{line}");
+        }
+        return if unrecorded == 0 { 0 } else { 1 };
+    }
+    let _ = writeln!(err, "{TAG} the lines {base}..{tip} add name private things ({CHANGE_PASS_ENV}=<word> passes an unreadable range, or a finding it records):");
+    for line in admitted_hits.iter().chain(refused.iter().map(|f| &f.said)) {
+        let _ = writeln!(err, "{line}");
+    }
+    let _ = writeln!(err, "{TAG} write a stand-in ('a sibling project', 'the operator's host', 'a teammate', node-a, project-b); the name is never printed here so this refusal can be pasted anywhere");
+    1
+}
+
+/// What the repository's own git config says for `key`, None when it says nothing. A user-wide setting, `git -c` and GIT_CONFIG_*
+/// are not its own; GIT_CONFIG, which turns `--local` into an error git gives every key, is dropped.
+fn own_setting(repo: &Repo, key: &str) -> Result<Option<String>, String> {
+    let said = repo.git_read(&["config", "--local", "--get", key], None, &["GIT_CONFIG"], usize::MAX);
+    match said.rc {
+        Some(0) => Ok(Some(said.text().trim_end_matches('\n').to_owned())),
+        Some(1) => Ok(None),
+        _ => Err("the repository's git config cannot be read".to_owned()),
+    }
+}
+
+/// Why this project's findings are named and not refused, None when they refuse. Only a project fleet's defaults judged can
+/// be: one with a settings file of its own, at the commit judged or on any trunk, is judged by that file alone, and
+/// no git config loosens it. Its own `fab.audience` decides (LOCAL names, any other word refuses; a user-wide or one-command
+/// setting is not read), and without one a repository that has no remote is read by nobody else.
+fn only_named(repo: &Repo, p: &ChangePolicy) -> Option<&'static str> {
+    if !p.shipped || a_trunk_holds_policy(repo) {
+        return None;
+    }
+    if let Some(declared) = own_setting(repo, AUDIENCE_KEY).ok()? {
+        return declared.trim().eq_ignore_ascii_case("LOCAL").then_some("its fab.audience is LOCAL");
+    }
+    let remotes = repo.git(&["remote"]);
+    (remotes.ok() && remotes.text().trim().is_empty()).then_some("this repository has no remote")
+}
+
+/// The findings of a project that is only named: how many and in which (masked) files. The commit goes on.
+fn say_named(why: &str, found: &[Finding], admitted: &[String], err: &mut dyn Write) -> i32 {
+    for line in admitted {
+        let _ = writeln!(err, "{line}");
+    }
+    let files: BTreeSet<&str> = found.iter().map(|f| f.path.as_str()).collect();
+    let _ = writeln!(err, "{TAG} named, not refused: {why}: {} in {}", found.len(), files.into_iter().collect::<Vec<_>>().join(", "));
+    0
+}
+
+/// Whether any trunk here, the repository's own or a remote's of any name, holds a [`POLICY_FILE`]. Refs or a tree that do not
+/// read count as holding one: git only warns of a ref it cannot read, so a warning is no answer either.
+fn a_trunk_holds_policy(repo: &Repo) -> bool {
+    let refs = repo.git(&["for-each-ref", "--format=%(objectname)", "refs/heads/main", "refs/heads/master",
+        "refs/remotes/**/HEAD", "refs/remotes/**/main", "refs/remotes/**/master"]);
+    let trunks: BTreeSet<String> = refs.text().lines().map(str::to_owned).collect();
+    !refs.ok() || !refs.err_text().trim().is_empty() || trunks.iter().any(|trunk| holds_policy(repo, trunk) != Ok(false))
+}
+
+/// Whether the tree at `rev` holds a [`POLICY_FILE`].
+fn holds_policy(repo: &Repo, rev: &str) -> Result<bool, String> {
+    let listed = repo.git(&["ls-tree", "-z", "--full-tree", "--end-of-options", rev, POLICY_FILE]);
+    if listed.ok() { Ok(!listed.out.is_empty()) } else { Err(format!("{rev} cannot be read for its {POLICY_FILE}")) }
+}
+
+/// The policy at `rev` (HEAD for a commit, the base for a range, so a lane's own edit to the policy is not what judges it).
+/// A tree that holds no [`POLICY_FILE`] is judged by fleet's own: outside fleet no land door judges the commit later. One
+/// that cannot be listed, or whose file does not read or lacks a key, stays an Err: a policy nobody read passes nothing.
+fn policy_at(repo: &Repo, rev: &str) -> Result<ChangePolicy, String> {
+    if !holds_policy(repo, rev)? {
+        return parse_policy(SHIPPED_POLICY.as_bytes(), true);
+    }
+    parse_policy(&git::blob(repo, &format!("{rev}:{POLICY_FILE}")).ok_or_else(|| format!("{rev}'s {POLICY_FILE} cannot be read"))?, false)
+}
+
+fn parse_policy(raw: &[u8], shipped: bool) -> Result<ChangePolicy, String> {
+    let doc: serde_json::Value = serde_json::from_slice(raw).map_err(|_| format!("{POLICY_FILE} does not parse"))?;
+    let leak = doc.get("leak").ok_or_else(|| format!("{POLICY_FILE} names no leak section"))?;
+    let strings = |v: Option<&serde_json::Value>| -> Vec<String> {
+        v.and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+    };
+    let names_keys = strings(leak.get("names_keys"));
+    let allow_file = leak.get("allow_file").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    if names_keys.is_empty() || allow_file.is_empty() {
+        return Err(format!("{POLICY_FILE}'s leak section names no names_keys or allow_file"));
+    }
+    Ok(ChangePolicy { names_keys, allow_file, id_len: leak.get("id_len").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        unscanned_dirs: strings(doc.get("unscanned_dirs")), shipped })
+}
+
+/// The rows that admit a name: the project's tracked ones, and those of the host file its own git config names.
+struct AllowRows {
+    tracked: Vec<serde_json::Value>,
+    /// The tracked rows of the tree judged, which admit an address: the push reads its tip's, so a row may come with its line.
+    judged: Vec<serde_json::Value>,
+    host: Vec<serde_json::Value>,
+    /// What an admission by a host row adds to its line: the (masked) file.
+    by_host: String,
+}
+
+impl AllowRows {
+    /// What the line of an admitted name ends in, None when no row admits it.
+    fn admit(&self, path: &str, token: &str, id_len: usize) -> Option<&str> {
+        if admitted(&self.tracked, "PRIVATE_NAME", path, token, id_len) { return Some(""); }
+        admitted(&self.host, "PRIVATE_NAME", path, token, id_len).then_some(self.by_host.as_str())
+    }
+}
+
+/// The allow rows a change or a range is judged with: {code, path, token|id, why} each, admitted by an id (the first `id_len`
+/// hex of the sha256 of the lower-cased token) as export::land admits at the land. A malformed row admits nothing. The
+/// tracked rows are `rev`'s, those for an address `tip`'s ("" is the index); a host file that cannot be used, or a row of it, is said here, through `mask`.
+fn allow_rows_at(repo: &Repo, rev: &str, tip: &str, p: &ChangePolicy, mask: impl Fn(&str) -> String, err: &mut dyn Write) -> AllowRows {
+    // fail-open-allow: an allow file that does not read (or is absent, as it may be) admits nothing, so every hit stays
+    // refused: the default is the strict side, never a pass.
+    let rows_of = |rev: &str| git::blob(repo, &format!("{rev}:{}", p.allow_file)).and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|doc| doc.get("rows").and_then(|r| r.as_array()).cloned()).unwrap_or_default();
+    let mut rows = AllowRows { tracked: rows_of(rev), judged: rows_of(tip), host: Vec::new(), by_host: String::new() };
+    let (file, read) = match own_setting(repo, HOST_ALLOW_KEY) {
+        Ok(None) => return rows,
+        Ok(Some(file)) => { let read = host_rows(repo, Path::new(&file)); (file, read) }
+        Err(why) => (String::new(), Err(why)),
+    };
+    let at = show(mask(&file).as_bytes());
+    match read {
+        Ok(found) => {
+            let all = found.len();
+            rows.host = found.iter().filter_map(|row| host_row(row, p.id_len)).collect();
+            rows.by_host = format!(" (by {at})");
+            if rows.host.len() < all {
+                let _ = writeln!(err, "{TAG} {} row(s) of {at} ({HOST_ALLOW_KEY}) admit nothing: each needs code PRIVATE_NAME, id (or token), path and why", all - rows.host.len());
+            }
+        }
+        Err(why) => { let _ = writeln!(err, "{TAG} the allow file {at} ({HOST_ALLOW_KEY}) admits nothing: {why}"); }
+    }
+    rows
+}
+
+/// The rows of a host allow file, or why it cannot be used. A file in any work tree of the repository, a link's either end
+/// included, is one a commit can publish.
+fn host_rows(repo: &Repo, file: &Path) -> Result<Vec<serde_json::Value>, String> {
+    if !file.is_absolute() {
+        return Err("it is not an absolute path".to_owned());
+    }
+    let real = std::fs::canonicalize(file).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "it is missing".to_owned(),
+        _ => "it cannot be read".to_owned(),
+    })?;
+    let linked = file.parent().and_then(|dir| std::fs::canonicalize(dir).ok()).ok_or("it cannot be read")?;
+    let listed = repo.git(&["worktree", "list", "--porcelain", "-z"]);
+    if !listed.ok() {
+        return Err("the repository's work trees cannot be listed".to_owned());
+    }
+    let text = listed.text();
+    let trees = text.split('\0').filter_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from).chain([repo.root.clone()]);
+    for tree in trees {
+        // A listed tree whose folder is gone holds no file.
+        let Ok(tree) = std::fs::canonicalize(tree) else { continue };
+        if real.starts_with(&tree) || linked.starts_with(&tree) {
+            return Err("it is inside this repository's work tree, where a commit can publish it".to_owned());
+        }
+    }
+    let raw = fleetd_infra::fs::read_regular(&real).map_err(|_| "it cannot be read")?;
+    let doc: Option<serde_json::Value> = serde_json::from_slice(&raw).ok();
+    doc.as_ref().and_then(|d| d.get("rows")?.as_array().cloned()).ok_or_else(|| "it is malformed: it is not {\"rows\": [...]}".to_owned())
+}
+
+/// A host row as [`admitted`] matches it, None when it admits nothing: the code exactly, a why, a path, and the name's id
+/// (hex, `id_len` and at least 8 to 64 long). A token counts only where no id stands. No field is repaired: one with blanks
+/// around it, or that is no text, is not it. A token's ASCII letters match in either case, any other only itself; a path is
+/// the file, or a folder ending in '/', case and all. checks/pushed.go hostRow is the same rule; one table tests both.
+fn host_row(row: &serde_json::Value, id_len: usize) -> Option<serde_json::Value> {
+    let text = |k: &str| row.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let whole = |s: &str| !s.is_empty() && s == s.trim();
+    let (code, path, id, token) = (text("code"), text("path"), text("id"), text("token"));
+    if code != "PRIVATE_NAME" || !whole(path) || text("why").trim().is_empty() {
+        return None;
+    }
+    if row.get("id").is_none() {
+        return whole(token).then(|| serde_json::json!({"code": code, "path": path, "token": token}));
+    }
+    ((id_len.max(8)..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| serde_json::json!({"code": code, "path": path, "id": id}))
+}
+
+/// A pass word: the same rule for a finding as for an unreadable change, a word of ASCII letters, so it can never be the
+/// name itself.
+fn valid_pass(word: &str) -> bool {
+    !word.is_empty() && word.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// One refused hit the change made: the masked path, its line, the kind a refusal prints.
+struct Finding {
+    path: String,
+    line: usize,
+    kind: String,
+    said: String,
+}
+
 /// How long the commit's change rung may run before it says CANNOT TELL: measured 0.02-0.10 s on a one-file change of
 /// this repository, and up to ~15 s on the land's own commit (the whole fleet tree, all 2,724 tracked files, every name
 /// key and the needle file), so this is the cut for a stuck git (a lock, a cold disk), never a wait. A timeout is never a
-/// pass: the commit goes on and the land door still judges it. A run that sets `FAB_PRIVATE_NAME_CHANGE_TIME_S` (the land's
-/// own commit does) gets its bound, a whole number of seconds, capped at `CHANGE_TIMEOUT_MAX_S`.
+/// pass: the commit goes on, and a project with a land door is judged there. A run that sets
+/// `FAB_PRIVATE_NAME_CHANGE_TIME_S` (the land's own commit does) gets its bound, a whole number of seconds, capped at `CHANGE_TIMEOUT_MAX_S`.
 pub const CHANGE_TIMEOUT_S: u64 = 25;
 /// The cap on a caller's `FAB_PRIVATE_NAME_CHANGE_TIME_S`: minutes of a stuck git is the most a commit waits.
 pub const CHANGE_TIMEOUT_MAX_S: u64 = 300;
@@ -913,6 +1429,27 @@ mod tests {
         assert_eq!(shape("see ~/zorbl/x", 6, 11, &names), "path");
         assert_eq!(shape("MY_zorbl = 1", 3, 8, &names), "identifier");
         assert_eq!(shape("@zorbl hi", 1, 6, &names), "seat handle");
+    }
+
+    /// The scan is still nothing, and it says so by cause.
+    #[test]
+    fn an_unread_list_says_so_by_cause_and_an_empty_one_differently() {
+        let (root, mut repo) = scratch("unread", &[], &[("a.md", "text\n")]);
+        let list = root.join("local-names.json");
+        repo.env.push(("FAB_PRIVATE_NAMES_FILE".into(), list.to_string_lossy().into_owned()));
+        let ask = |repo: &Repo| {
+            let mut err = Vec::new();
+            let rc = refuse(repo, "WORLD", None, ADMIT_ID_LEN, &mut err);
+            (rc, String::from_utf8(err).unwrap())
+        };
+        let (rc, said) = ask(&repo);
+        assert!(rc == 0 && said.contains("WARNING: this host's local-names file lists no private names"), "{rc} {said}");
+        std::fs::remove_file(&list).unwrap();
+        let (rc, said) = ask(&repo);
+        assert!(rc == 0 && said.contains("UNREAD: this host's private names are absent: no file at") && said.contains("NOT checked"), "{rc} {said}");
+        std::fs::write(&list, "[]").unwrap();
+        assert!(ask(&repo).1.contains("UNREAD: this host's private names are unreadable"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A scratch repository: the policy, an allow file, one commit, and `files` staged on top of it (what a commit
@@ -962,6 +1499,70 @@ mod tests {
         (rc, String::from_utf8(err).unwrap())
     }
 
+    fn run_range(repo: &Repo, base: &str, tip: &str, extra: &[&str]) -> (i32, String) {
+        let mut argv = vec!["--range".to_owned(), base.to_owned(), tip.to_owned()];
+        argv.extend(extra.iter().map(|s| (*s).to_owned()));
+        let mut err: Vec<u8> = Vec::new();
+        let rc = main(&argv, repo, &mut err);
+        (rc, String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn the_range_rung_names_a_planted_name_at_its_commit_and_never_prints_it() {
+        let name = "zorbl".to_owned() + "ex";
+        let (root, repo) = scratch("range", &[&name], &[]);
+        let base = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}\n// the host zorblex builds\n").unwrap();
+        assert!(repo.git(&["add", "-A"]).ok());
+        assert!(repo.git(&["commit", "-qm", "two"]).ok());
+        let tip = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        let (rc, said) = run_range(&repo, &base, &tip, &[]);
+        assert_eq!(rc, 1, "{said}");
+        assert!(said.contains("src/a.rs:2 carries a private name"), "{said}");
+        assert!(!said.contains(&name), "the refusal never prints the name: {said}");
+        // The same range with the line unwritten is clean and silent.
+        assert!(repo.git(&["reset", "-q", "--hard", &base]).ok());
+        let (rc, said) = run_range(&repo, &base, &base, &[]);
+        assert_eq!((rc, said.as_str()), (0, ""), "an empty range is clean: {said}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A name planted after BASE and removed again is not in the range: the rung reads the diff, not the tip's tree.
+    #[test]
+    fn the_range_rung_reads_only_the_lines_the_range_adds() {
+        let name = "zorbl".to_owned() + "ex";
+        let (root, repo) = scratch("rangemid", &[&name], &[]);
+        let base = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        std::fs::write(root.join("note.md"), format!("the host {name} builds\n")).unwrap();
+        assert!(repo.git(&["add", "-A"]).ok());
+        assert!(repo.git(&["commit", "-qm", "two"]).ok());
+        let tip = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        assert!(repo.git(&["reset", "-q", "--hard", &base]).ok());
+        let (rc, said) = run_range(&repo, &base, &tip, &[]);
+        assert_eq!(rc, 1, "{said}");
+        assert!(said.contains("note.md:1") && !said.contains(&name), "{said}");
+        // BASE already carrying the line: the range adds nothing, so nothing refuses.
+        assert!(repo.git(&["reset", "-q", "--hard", &tip]).ok());
+        let (rc, said) = run_range(&repo, &tip, &tip, &[]);
+        assert_eq!((rc, said.as_str()), (0, ""), "{said}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The export's measure counts any number of a name's words; this rung reads the same measure, so a two-word name is
+    /// a hit here too, written with any one separator (this rung's own spans know only '-').
+    #[test]
+    fn a_multi_word_name_the_land_counts_is_a_hit_here() {
+        for (tag, sep) in [("dash", "-"), ("dot", "."), ("under", "_")] {
+            let name = format!("zorbl{sep}ex");
+            let (root, repo) = scratch(tag, &[&name], &[("src/a.rs", "// the host zorbl_ex builds\n")]);
+            let (rc, said) = run_change(&repo, &[]);
+            assert_eq!(rc, 1, "{name}: the land's own measure counts a multi-word name: {said}");
+            assert!(said.contains("src/a.rs:1") && !said.contains(&name), "{said}");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
     #[test]
     fn the_change_rung_names_file_line_and_kind_but_never_the_name() {
         let name = "zorbl".to_owned() + "ex";
@@ -977,6 +1578,153 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    fn merging(tag: &str, lane: &str) -> (std::path::PathBuf, Repo) {
+        let name = "zorbl".to_owned() + "ex";
+        let base = "fn a() {}\n\n\n\n\nfn b() {}\n";
+        let (root, repo) = scratch(tag, &[&name], &[("src/a.rs", base)]);
+        let run = |args: &[&str]| assert!(repo.git(args).ok(), "git {args:?}: {}", repo.git(args).err_text());
+        run(&["commit", "-qm", "two"]);
+        run(&["branch", "lane"]);
+        std::fs::write(root.join("src/a.rs"), format!("// the host {name} builds\n{base}")).unwrap();
+        run(&["commit", "-qam", "main's own line"]);
+        run(&["update-ref", "refs/remotes/origin/main", "main"]);
+        run(&["switch", "-q", "lane"]);
+        std::fs::write(root.join("b.md"), "lane\n").unwrap();
+        run(&["add", "b.md"]);
+        run(&["commit", "-qm", "three"]);
+        run(&["merge", "-q", "--no-commit", "main"]);
+        let merged = std::fs::read_to_string(root.join("src/a.rs")).unwrap();
+        std::fs::write(root.join("src/a.rs"), format!("{merged}{lane}")).unwrap();
+        run(&["add", "src/a.rs"]);
+        (root, repo)
+    }
+
+    #[test]
+    fn a_line_main_already_has_is_not_brought_in_by_its_merge() {
+        let (root, repo) = merging("main-line", "// the lane's own word\n");
+        let (rc, said) = run_change(&repo, &[]);
+        assert_eq!((rc, said.as_str()), (0, ""));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: secret: a private name written while main is merged in must still be refused.
+    #[test]
+    fn a_new_line_in_a_merge_of_main_is_still_refused() {
+        let (root, repo) = merging("new-line", &format!("// ask {} first\n", "zorbl".to_owned() + "ex"));
+        let (rc, said) = run_change(&repo, &[]);
+        assert_eq!(rc, 1, "{said}");
+        assert_eq!(said.matches("REFUSED:").count(), 1, "main's own line is not in the refusal: {said}");
+        assert!(said.contains("src/a.rs:8 carries a private name"), "{said}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn every_added_line_is_read_under_its_own_path_by_both_scans() {
+        let name = "zorbl".to_owned() + "ex";
+        for header in ["/dev/null", "b/elsewhere.rs"] {
+            let text = format!("one\n{} {header}\nthe host {name} builds\n", "+".repeat(2));
+            let (root, repo) = scratch("hunk", &[&name], &[("src/a.rs", &text)]);
+            let (rc, said) = run_change(&repo, &[]);
+            assert_eq!(rc, 1, "{header}: {said}");
+            assert!(said.contains("src/a.rs:3 ") && !said.contains(&name), "{header}: {said}");
+            assert!(repo.git(&["commit", "-qm", "two"]).ok());
+            let global = root.join("lists");
+            std::fs::create_dir_all(&global).unwrap();
+            std::fs::copy(root.join("local-names.json"), global.join("local-names.json")).unwrap();
+            std::fs::write(global.join("private-needles.txt"), "").unwrap();
+            let lists = crate::land::pushhook::export::ExportLists::load(&global, None);
+            let found = crate::land::pushhook::export::scan_lines(&root, Some("HEAD~1"), "HEAD", &lists, Default::default()).unwrap();
+            assert!(found.iter().any(|f| f.starts_with("PRIVATE_NAME: src/a.rs:3 ")), "{header}: {found:?}");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    /// No settings file: fleet's shipped defaults judge, and the rung says so. A file that is there and does not say
+    /// what it must is still UNKNOWN. The name sits under the last key those defaults list, so they are what found it.
+    #[test]
+    fn a_project_without_settings_is_judged_by_fleets_defaults_and_a_broken_file_is_still_unknown() {
+        let name = "zorbl".to_owned() + "ex";
+        let (root, repo) = scratch("nosettings", &[], &[]);
+        let shipped: serde_json::Value = serde_json::from_str(SHIPPED_POLICY).unwrap();
+        let key = shipped["leak"]["names_keys"].as_array().unwrap().last().unwrap().as_str().unwrap();
+        std::fs::write(root.join("local-names.json"), serde_json::json!({key: [&name]}).to_string()).unwrap();
+        let git = |args: &[&str]| assert!(repo.git(args).ok(), "git {args:?}: {}", repo.git(args).err_text());
+        let stage = |path: &str, text: &str| {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+            git(&["add", path]);
+        };
+        let says = "judged by fleet's defaults, this project has none";
+        git(&["rm", "-q", "-r", "checks"]);
+        git(&["commit", "-qm", "no settings"]);
+        let base = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        stage("src/a.rs", "fn a() {}\n");
+        let (rc, said) = run_change(&repo, &[]);
+        assert!(rc == 0 && said.contains(says), "a clean change passes: {rc} {said}");
+        stage("src/a.rs", &format!("fn a() {{}}\n// the host {name} builds\n"));
+        // Who can read it decides: no remote, or a declared LOCAL, and the finding is named and the commit goes on.
+        let named = |(rc, said): (i32, String), why: &str| assert!(rc == 0 && said.contains(&format!("named, not refused: {why}: 1 in src/a.rs"))
+            && !said.contains(&name), "{rc} {said}");
+        named(run_change(&repo, &[]), "this repository has no remote");
+        git(&["config", "fab.audience", "WORLD"]);
+        assert_eq!(run_change(&repo, &[]).0, 1, "a declared WORLD refuses with no remote");
+        git(&["remote", "add", "origin", "https://example.invalid/x.git"]);
+        git(&["config", "fab.audience", "LOCAL"]);
+        named(run_change(&repo, &[]), "its fab.audience is LOCAL");
+        git(&["config", "--unset", "fab.audience"]);
+        let (rc, said) = run_change(&repo, &[]);
+        assert!(rc == 1 && said.contains("src/a.rs:2 carries a private name") && said.contains(says) && !said.contains(&name), "{rc} {said}");
+        git(&["commit", "-qm", "planted"]);
+        let tip = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        let (rc, said) = run_range(&repo, &base, &tip, &[]);
+        assert!(rc == 1 && said.contains("src/a.rs:2") && said.contains(says) && !said.contains(&name), "{rc} {said}");
+        // The first commit of all has no HEAD: every line it stages is its own.
+        git(&["checkout", "-q", "--orphan", "first"]);
+        let (rc, said) = run_change(&repo, &[]);
+        assert!(rc == 1 && said.contains("src/a.rs:2 carries a private name") && said.contains(says) && !said.contains(&name), "{rc} {said}");
+        // From here both ways out are open, and a project with a settings file of its own takes neither.
+        git(&["config", "fab.audience", "LOCAL"]);
+        git(&["remote", "remove", "origin"]);
+        for (broken, why) in [("{", "does not parse"), ("{}", "names no leak section"), (r#"{"leak": {"id_len": 12}}"#, "names no names_keys or allow_file")] {
+            stage("checks/settings.json", broken);
+            git(&["commit", "-qm", "broken settings"]);
+            let (rc, said) = run_change(&repo, &[]);
+            assert!(rc == 2 && said.contains(why) && !said.contains(says), "{broken}: {rc} {said}");
+        }
+        stage("checks/settings.json", &serde_json::json!({"leak": {"names_keys": [key], "allow_file": "checks/leak-allow.json"}}).to_string());
+        git(&["commit", "-qm", "its own settings"]);
+        let base = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        let refuses = |(rc, said): (i32, String), at: &str| assert!(rc == 1 && said.contains(&format!("REFUSED: [fab private-name] {at} carries a private name"))
+            && !said.contains("named, not refused") && !said.contains(&name), "{rc} {said}");
+        stage("src/b.rs", &format!("// {name}\n"));
+        refuses(run_change(&repo, &[]), "src/b.rs:1");
+        git(&["commit", "-qm", "planted again"]);
+        let tip = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        refuses(run_range(&repo, &base, &tip, &[]), "src/b.rs:1");
+        // Nor does a branch that took the file out while a trunk holds it, whatever the remote is called and with none at all.
+        git(&["update-ref", "refs/remotes/origin/main", &base]);
+        git(&["remote", "add", "origin", "https://example.invalid/x.git"]);
+        git(&["rm", "-q", "checks/settings.json"]);
+        git(&["commit", "-qm", "settings gone on the branch"]);
+        stage("src/c.rs", &format!("// {name}\n"));
+        refuses(run_change(&repo, &[]), "src/c.rs:1");
+        git(&["remote", "rename", "origin", "upstream"]);
+        refuses(run_change(&repo, &[]), "src/c.rs:1");
+        git(&["remote", "remove", "upstream"]);
+        for trunk in ["refs/heads/main", "refs/heads/master"] {
+            git(&["update-ref", trunk, &base]);
+            refuses(run_change(&repo, &[]), "src/c.rs:1");
+            git(&["update-ref", "-d", trunk]);
+        }
+        // A trunk that does not read counts as one that holds the file; with no trunk at all the project has none.
+        let broken = root.join(".git/refs/heads/master");
+        std::fs::write(&broken, "junk\n").unwrap();
+        refuses(run_change(&repo, &[]), "src/c.rs:1");
+        std::fs::remove_file(&broken).unwrap();
+        assert!(run_change(&repo, &[]).1.contains("named, not refused: its fab.audience is LOCAL"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn a_planted_needle_refuses_and_the_pass_word_is_recorded() {
         let name = "zorbl".to_owned() + "ex";
@@ -984,10 +1732,10 @@ mod tests {
         let (rc, said) = run_change(&repo, &[]);
         assert_eq!(rc, 1, "{said}");
         assert!(said.contains("README:2") && !said.contains(&name), "{said}");
-        // An unreadable change (no policy) is UNKNOWN, and the pass word says so on stderr rather than passing silently.
-        std::fs::remove_file(repo.root.join("checks/settings.json")).unwrap();
+        // An unreadable change (a broken policy) is UNKNOWN, and the pass word says so on stderr rather than passing silently.
+        std::fs::write(repo.root.join("checks/settings.json"), "{").unwrap();
         assert!(repo.git(&["add", "-A"]).ok());
-        assert!(repo.git(&["commit", "-qm", "no policy"]).ok());
+        assert!(repo.git(&["commit", "-qm", "broken policy"]).ok());
         let (rc, said) = run_change(&repo, &[]);
         assert_eq!(rc, 2, "{said}");
         let (rc, said) = run_change(&repo, &["--pass", "substrate"]);
@@ -995,6 +1743,45 @@ mod tests {
         assert!(said.contains("PASSED by FAB_PRIVATE_NAME_CHANGE_PASS=substrate"), "{said}");
         let (rc, said) = run_change(&repo, &["--pass", "notaword!"]);
         assert_eq!(rc, 2, "{said}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A confirmed finding is passed only by a named word, and the pass is recorded (who, the word, the masked path:line,
+    /// the kind, HEAD), never the name; without the word it still refuses.
+    #[test]
+    fn a_confirmed_finding_passes_with_the_word_and_the_pass_is_recorded() {
+        let name = "zorbl".to_owned() + "ex";
+        let (root, mut repo) = scratch("passhit", &[&name], &[("src/a.rs", "fn a() {}\n// the host zorblex builds\n")]);
+        // No word: refused, as before.
+        let (rc, said) = run_change(&repo, &[]);
+        assert_eq!(rc, 1, "{said}");
+        assert!(!repo.root.join(".git").join(PASS_RECORD).exists(), "a refusal records nothing");
+        // A word that is no word of letters passes nothing.
+        let (rc, said) = run_change(&repo, &["--pass", "notaword!"]);
+        assert_eq!(rc, 1, "{said}");
+        // The word: passed, and the record says which path, line, kind, word, identity and HEAD.
+        let (rc, said) = run_change(&repo, &["--pass", "substrate"]);
+        assert_eq!(rc, 0, "{said}");
+        assert!(said.contains("PASSED by FAB_PRIVATE_NAME_CHANGE_PASS=substrate") && said.contains("src/a.rs:2") && !said.contains(&name), "{said}");
+        let record = repo.root.join(".git").join(PASS_RECORD);
+        let text = std::fs::read_to_string(&record).unwrap_or_default();
+        let rows: Vec<serde_json::Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        assert_eq!(rows.len(), 1, "one recorded row: {text}");
+        let row = &rows[0];
+        let field = |k: &str| row.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let head = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        assert_eq!(field("word"), "substrate");
+        assert_eq!(field("path"), "src/a.rs");
+        assert_eq!(row.get("line").and_then(|v| v.as_u64()), Some(2));
+        assert!(field("kind").starts_with("private name"), "{text}");
+        assert!(field("who").contains("fixture") && field("at").ends_with('Z') && field("head") == head, "{text}");
+        assert!(!text.contains(&name), "the record never prints the name: {text}");
+        // A second pass appends, and the environment word passes too (the hook's own route).
+        repo.env.push((CHANGE_PASS_ENV.into(), "substrate".into()));
+        let (rc, said) = run_change(&repo, &[]);
+        assert_eq!(rc, 0, "{said}");
+        let text = std::fs::read_to_string(&record).unwrap_or_default();
+        assert_eq!(text.lines().count(), 2, "{text}");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1015,6 +1802,220 @@ mod tests {
         // The line itself is the doubly prefixed one the rung's own messages make; the hit after it is the one said admitted.
         let why = format!("rc {rc}: {said:?}");
         assert!(said.contains("admitted, not refused:") && said.contains("README:1 carries a private name") && !said.contains(&name), "{why}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The host file's fixture: a published project with no settings file, `text` staged as notes/a.md, and a folder outside
+    /// the work tree for the allow file.
+    fn host_scratch(tag: &str, text: &str) -> (std::path::PathBuf, std::path::PathBuf, Repo) {
+        let (root, repo) = scratch(tag, &["zorblex"], &[]);
+        let git = |args: &[&str]| assert!(repo.git(args).ok(), "git {args:?}: {}", repo.git(args).err_text());
+        git(&["rm", "-q", "-r", "checks"]);
+        git(&["commit", "-qm", "no settings"]);
+        git(&["config", "fab.audience", "WORLD"]);
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/a.md"), text).unwrap();
+        git(&["add", "notes/a.md"]);
+        let host = root.with_extension("host");
+        std::fs::create_dir_all(&host).unwrap();
+        (root, host.join("allow.json"), repo)
+    }
+
+    fn host_row(why: &str) -> serde_json::Value {
+        let id = fleetd_infra::crypto::sha256_hex(b"zorblex")[..12].to_owned();
+        serde_json::json!({"code": "PRIVATE_NAME", "id": id, "path": "notes/", "why": why})
+    }
+
+    fn put_rows(file: &Path, rows: &[serde_json::Value]) {
+        std::fs::write(file, serde_json::json!({"rows": rows}).to_string()).unwrap();
+    }
+
+    fn name_host_file(repo: &Repo, file: &Path) {
+        assert!(repo.git(&["config", "--local", "fab.privateNamesAllow", &file.to_string_lossy()]).ok());
+    }
+
+    fn clear(root: &Path) {
+        let _ = std::fs::remove_dir_all(root.with_extension("host"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The row comes from the host's file its own git config names, for a commit and for a range, and is said.
+    #[test]
+    fn a_host_allow_file_admits_a_name_and_says_which_file_did() {
+        let (root, file, repo) = host_scratch("hostok", "about zorblex\n");
+        let base = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        put_rows(&file, &[host_row("the project's public subject")]);
+        assert_eq!(run_change(&repo, &[]).0, 1, "a file no config names admits nothing");
+        name_host_file(&repo, &file);
+        let admitted = |(rc, said): (i32, String)| {
+            assert!(rc == 0 && said.contains("admitted, not refused:") && said.contains("notes/a.md:1 carries a private name"), "{rc} {said}");
+            assert!(said.contains(&*file.to_string_lossy()) && !said.contains("zorblex"), "{said}");
+        };
+        admitted(run_change(&repo, &[]));
+        // A row that does not say why admits nothing, and neither does one for another path; the scan stays whole.
+        let mut elsewhere = host_row("another folder");
+        elsewhere["path"] = "docs/".into();
+        for row in [host_row(" "), elsewhere] {
+            put_rows(&file, &[row]);
+            let (rc, said) = run_change(&repo, &[]);
+            assert!(rc == 1 && said.contains("REFUSED:") && !said.contains("zorblex"), "{rc} {said}");
+        }
+        put_rows(&file, &[host_row("the project's public subject")]);
+        assert!(repo.git(&["commit", "-qm", "two"]).ok());
+        let tip = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        admitted(run_range(&repo, &base, &tip, &[]));
+        clear(&root);
+    }
+
+    /// One table for the two readers of a host row: TestPushedReadsTheHostsAllowFile (checks/pushed_test.go) reads it too. A
+    /// `broken` row is said to admit nothing; one that is neither admitted nor broken is for another name or path.
+    #[test]
+    fn a_host_row_admits_what_the_shared_table_says() {
+        let table: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/commitguard/host-allow-rows.json")).unwrap();
+        let name = table["name"].as_str().unwrap();
+        let (root, file, repo) = host_scratch("hosttable", &format!("about {name}\n"));
+        std::fs::write(root.join("local-names.json"), serde_json::json!({"private-names": [name]}).to_string()).unwrap();
+        name_host_file(&repo, &file);
+        let mut wrong = Vec::new();
+        for case in table["rows"].as_array().unwrap() {
+            put_rows(&file, &[case["row"].clone()]);
+            let (rc, said) = run_change(&repo, &[]);
+            assert!(rc == i32::from(!said.contains("admitted, not refused")) && !said.contains(name), "{}: {rc} {said}", case["what"]);
+            if (rc == 0) != case["admit"].as_bool().unwrap() || case["broken"].as_bool().unwrap() != said.contains("1 row(s) of") {
+                wrong.push(format!("{case}: exit {rc}, said: {said}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        clear(&root);
+    }
+
+    /// The commit and the push judge a line alike: TestPushedJudgesALineAsTheSharedTableSays (checks/pushed_test.go) reads this
+    /// table too. A needle refuses at both; an address is refused at the push and said here.
+    #[test]
+    fn the_commit_judges_a_line_as_the_shared_table_says() {
+        let text = include_str!("../../tests/fixtures/commitguard/scan-lines.json").replace("{at}", "@");
+        let table: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let (root, mut repo) = scratch("lines", &["quokkazzz"], &[]);
+        let git = |repo: &Repo, args: &[&str]| assert!(repo.git(args).ok(), "git {args:?}: {}", repo.git(args).err_text());
+        // Stand-ins for the host's files, out of the tree this test stages.
+        git(&repo, &["rm", "-q", "--cached", "local-names.json", "needles.txt"]);
+        std::fs::write(root.join(".git/info/exclude"), "/local-names.json\n/needles.txt\n").unwrap();
+        std::fs::write(root.join("checks/leak-allow.json"), table["allow"].to_string()).unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "two"]);
+        let needles: Vec<&str> = table["needles"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+        std::fs::write(root.join("needles.txt"), needles.join("\n")).unwrap();
+        repo.env.push(("GIT_AUTHOR_EMAIL".into(), table["own"].as_str().unwrap().into()));
+        let mut wrong = Vec::new();
+        for case in table["lines"].as_array().unwrap() {
+            let file = root.join(case["path"].as_str().unwrap_or("notes/a.md"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, format!("{}\n", case["line"].as_str().unwrap())).unwrap();
+            git(&repo, &["add", "-A"]);
+            let (rc, said) = run_change(&repo, &[]);
+            let (needle, address) = (case["needle"].as_bool().unwrap(), case["address"].as_bool().unwrap());
+            if rc != i32::from(needle) || said.contains("carries a private needle") != needle || said.contains("e-mail address") != address
+                || said.to_lowercase().contains("frob@") {
+                wrong.push(format!("{}: exit {rc}, said: {said}", case["what"]));
+            }
+            git(&repo, &["reset", "-q", "--hard"]);
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        clear(&root);
+    }
+
+    #[test]
+    fn a_host_allow_file_that_is_missing_or_malformed_admits_nothing_and_is_said() {
+        let (root, file, repo) = host_scratch("hostbad", "about zorblex\n");
+        let refused = |why: &str| {
+            let (rc, said) = run_change(&repo, &[]);
+            assert!(rc == 1 && said.contains("admits nothing") && said.contains(why) && !said.contains("zorblex"), "{why}: {rc} {said}");
+        };
+        name_host_file(&repo, &file);
+        refused("missing");
+        for broken in ["{", "[]", r#"{"rows": 1}"#] {
+            std::fs::write(&file, broken).unwrap();
+            refused("malformed");
+        }
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        refused("cannot be read");
+        name_host_file(&repo, Path::new("allow.json"));
+        refused("absolute");
+        clear(&root);
+    }
+
+    /// A row file any work tree of the repository holds is one a commit can carry out, a link's either end included.
+    #[test]
+    fn a_host_allow_file_inside_a_work_tree_admits_nothing() {
+        let (root, file, repo) = host_scratch("hostin", "about zorblex\n");
+        let side = file.with_file_name("side");
+        assert!(repo.git(&["worktree", "add", "-q", "--detach", &side.to_string_lossy()]).ok());
+        put_rows(&file, &[host_row("the project's public subject")]);
+        let (inside, link_in, link_out) = (root.join("allow.json"), root.join("link.json"), file.with_file_name("link.json"));
+        for at in [&inside, &side.join("allow.json"), &root.join(".git/allow.json")] {
+            put_rows(at, &[host_row("the project's public subject")]);
+        }
+        std::os::unix::fs::symlink(&file, &link_in).unwrap();
+        std::os::unix::fs::symlink(&inside, &link_out).unwrap();
+        for at in [inside, side.join("allow.json"), root.join(".git/allow.json"), link_in, link_out] {
+            name_host_file(&repo, &at);
+            let (rc, said) = run_change(&repo, &[]);
+            assert!(rc == 1 && said.contains("inside this repository") && !said.contains("zorblex"), "{}: {rc} {said}", at.display());
+        }
+        clear(&root);
+    }
+
+    #[test]
+    fn a_host_allow_file_never_admits_a_needle() {
+        let (root, file, repo) = host_scratch("hostneedle", "about zorblex\nmail frob@example.invalid\n");
+        std::fs::write(root.join("needles.txt"), "frob@example.invalid\n").unwrap();
+        let needle = serde_json::json!({"code": "PRIVATE_NAME", "token": "frob@example.invalid", "path": "notes/a.md", "why": "try it"});
+        put_rows(&file, &[host_row("the project's public subject"), needle]);
+        name_host_file(&repo, &file);
+        let (rc, said) = run_change(&repo, &[]);
+        assert!(rc == 1 && said.contains("notes/a.md:2 carries a private needle"), "{rc} {said}");
+        assert!(said.contains("admitted, not refused: [fab private-name] notes/a.md:1") && !said.contains("REFUSED: [fab private-name] notes/a.md:1"), "{said}");
+        assert!(!said.contains("frob@"), "{said}");
+        clear(&root);
+    }
+
+    /// One command cannot bring its own allow file: `git -c` (GIT_CONFIG_PARAMETERS to a hook), GIT_CONFIG_COUNT, GIT_CONFIG
+    /// and a user-wide config are not the repository's own.
+    #[test]
+    fn only_the_repositorys_own_config_names_a_host_allow_file() {
+        let (root, file, repo) = host_scratch("hostc", "about zorblex\n");
+        put_rows(&file, &[host_row("the project's public subject")]);
+        let (at, conf) = (file.to_string_lossy().into_owned(), file.with_file_name("conf").to_string_lossy().into_owned());
+        std::fs::write(&conf, format!("[fab]\n\tprivateNamesAllow = {at}\n")).unwrap();
+        let ways: [&[(&str, &str)]; 4] = [
+            &[("GIT_CONFIG_PARAMETERS", &format!("'fab.privatenamesallow'='{at}'"))],
+            &[("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "fab.privateNamesAllow"), ("GIT_CONFIG_VALUE_0", &at)],
+            &[("GIT_CONFIG_GLOBAL", &conf)],
+            &[("GIT_CONFIG", &conf)],
+        ];
+        for way in ways {
+            let mut once = repo.clone();
+            once.env.extend(way.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+            if way[0].0 != "GIT_CONFIG" {
+                assert_eq!(once.git(&["config", "--get", "fab.privateNamesAllow"]).text().trim(), at, "the way sets it for git: {way:?}");
+            }
+            let (rc, said) = run_change(&once, &[]);
+            assert!(rc == 1 && !said.contains("admitted, not refused"), "{way:?}: {rc} {said}");
+        }
+        name_host_file(&repo, &file);
+        assert_eq!(run_change(&repo, &[]).0, 0, "the control: the repository's own config does name it");
+        clear(&root);
+    }
+
+    /// The repository's own config says who reads it, so an audience one command names is refused with the reason, not dropped.
+    #[test]
+    fn the_change_and_range_rungs_say_why_they_take_no_audience() {
+        let (root, repo) = scratch("audience", &["zorblex"], &[("README", "one zorblex\n")]);
+        let head = repo.git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        for (rc, said) in [run_change(&repo, &["--audience", "LOCAL"]), run_range(&repo, &head, &head, &["--audience", "LOCAL"])] {
+            assert!(rc == 2 && said.contains("takes no --audience") && said.contains("git config fab.audience"), "{rc} {said}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

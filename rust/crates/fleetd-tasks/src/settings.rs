@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use std::path::Path;
 use std::time::Duration;
 
-const NEEDS_COMMAND_WORDS: [&str; 15] = [
+const NEEDS_COMMAND_WORDS: [&str; 20] = [
     "git",
     "fleet",
     "systemctl",
@@ -20,6 +20,11 @@ const NEEDS_COMMAND_WORDS: [&str; 15] = [
     "cd",
     "bash",
     "sh",
+    "cp",
+    "mv",
+    "ln",
+    "chmod",
+    "chown",
 ];
 const NEEDS_COMMAND_VERBS: [&str; 29] = [
     "abort",
@@ -71,6 +76,8 @@ pub struct Retire {
     pub regenerable_suffixes: Vec<String>,
     /// `work.gc_rescue_namespace`: where every root is pinned before a room goes (below refs/rescue/).
     pub rescue_namespace: String,
+    /// `work.spare_rooms`: how many landed lanes' clean files are kept for the next claims.
+    pub spare_rooms: usize,
     /// `work.gc_intent_dir`: the intent journal's directory beneath the state root.
     pub intent_dir: String,
     /// `work.peek_hold_ttl_s`: how long an unreadable hold keeps its peek room from its file's mtime.
@@ -106,8 +113,12 @@ pub struct Board {
     /// `work.board_reply_margin_ms`: how long before work.list's deadline a read stops waiting for its own walk and
     /// answers from what the resident holds (crate::boardgate).
     pub reply_margin: Duration,
+    /// `work.board_kept_s`: how long after its walk began a board answers as it is; past it the kept board is still
+    /// served at once, marked STALE, while one background walk refreshes it (crate::boardgate).
+    pub fresh_for: Duration,
     /// `work.board_kept_s` plus `work.board_stale_max_s`: how long after its walk began the last board a question
-    /// was answered is still served, marked STALE, to a read whose own walk did not end in time.
+    /// was answered is still served, marked STALE; past it the board is never served, and a read whose question it
+    /// answered waits for its own walk inside its budget before answering the warming line.
     pub stale_for: Duration,
 }
 
@@ -176,6 +187,10 @@ pub struct AutoMeld {
     pub cv_exe: String,
 }
 
+/// The key and named default of [`Settings::close_hold_h`].
+pub const CLOSE_HOLD_H: &str = "tasks.close_hold_h";
+pub const CLOSE_HOLD_H_DEFAULT: f64 = 24.0;
+
 /// The key and named default of [`Settings::stopped_seat_rows_h`] (the dead-seat sweep's stopped-seat half).
 pub const STOPPED_SEAT_ROWS_H: &str = "tasks.stopped_seat_rows_h";
 pub const STOPPED_SEAT_ROWS_H_DEFAULT: f64 = 24.0;
@@ -200,9 +215,8 @@ pub struct Settings {
     pub field_max: usize,
     /// `follow.recheck_min_s`: the shortest `--recheck` a record takes.
     pub recheck_min_s: u64,
-    /// `follow.page_retry_s` and `follow.page_tries`: an undelivered page's retry clock, which a deadline names.
+    /// `follow.page_retry_s`: how long a goal round that did not record waits before the clock tries it again.
     pub page_retry_s: f64,
-    pub page_tries: u64,
     /// `tasks.priorities`: the ranks a row may carry, highest first.
     pub priorities: Vec<String>,
     pub work_default: String,
@@ -233,16 +247,24 @@ pub struct Settings {
     /// `tasks.stopped_seat_rows_h`: hours a seat may read proven stopped (Asleep, Crashed, Saved only) with no live harness
     /// before the dead-seat sweep hands its open rows to their project lead (`handoff::dead_seat_sweep`); 0 turns that off.
     pub stopped_seat_rows_h: f64,
+    /// `tasks.close_hold_h`: hours a proposed close keeps its row off the proposing seat's lists while nobody answers it.
+    /// 0: the seat's own next comment puts the row back, as before.
+    pub close_hold_h: f64,
     pub exception_priorities: Vec<String>,
     pub gc_trash_dir: String,
-    /// Advisory `stalled_lanes.*` knobs. An invalid value leaves advice UNKNOWN, not task settings unread.
-    pub(crate) stalled_prior_art: Option<crate::work::prior_art::Policy>,
+    /// `stalled_lanes.idle_hours`: hours a pushed lane whose lease ended stands untouched before its last holder is told of it.
+    pub stalled_idle_h: u64,
     pub gc_per_pass: usize,
     /// `work.gc_trash_keep`: report collected entries above this threshold per trash (0 disables
     /// reporting). Never authorizes removal: only trash-reap with a reviewed manifest can do that.
     pub gc_trash_keep: usize,
-    /// `work.gc_land_record`: the land record a pass reads to know a lane ENDED (scripts/land's `land_runs.jsonl`, its `pushed` rows).
+    /// `work.gc_land_record`: the folder of the landing logs (fleetd-land `desk::DIR` under the fleet home), which say that a lane ENDED.
     pub gc_land_record: String,
+    /// `work.gc_names_since`: from when a landed lane's branch goes with its room (an ISO time; empty keeps every name).
+    pub gc_names_since: String,
+    /// `work.gc_names_remotes`: the remote URLs whose lane names the pass keeps (an idle lane's commits pushed, a landed
+    /// lane's branch deleted). Empty writes to none.
+    pub gc_names_remotes: Vec<String>,
     pub gc_landed_idle_s: i64,
     pub gc_idle_s: i64,
     /// `work.reap.abandon_days`: days an unpushed branch-held room or gone record waits before abandonment (0 off).
@@ -252,13 +274,13 @@ pub struct Settings {
     /// `work.claim_leave_out`: `<checkout folder name>=<folder in it>` rows; a new lane room of that checkout starts without
     /// the folder (git sparse checkout).
     pub claim_leave_out: Vec<String>,
+    /// `work.old_lane_h`: hours nothing moved in a landed or pushed lane before its holder hears it is old. 0: never.
+    pub old_lane_h: f64,
     pub reap_kinds: Vec<String>,
     pub reap_min_idle_h: u64,
     pub reap_max_per_pass: usize,
     pub trash_mount_dir: String,
     pub trash_copy_out_fstypes: Vec<String>,
-    /// `trash.size_audit_every_s`: cadence in seconds for rare full-tree trash size audits (0 = manifest-only).
-    pub trash_size_audit_every_s: u64,
     pub ledger: Bounds,
     /// Default lookback for `fab dispatch melds` when `--hours` is absent.
     pub melds_window_h: u64,
@@ -267,13 +289,15 @@ pub struct Settings {
     pub owner_names: Vec<String>,
     pub needs_command_words: Vec<String>,
     pub needs_command_verbs: Vec<String>,
+    /// `asks.refuse_pasted_command`: whether an ask whose text, --do or --where hands the owner a command to paste is
+    /// refused.
+    pub refuse_pasted_command: bool,
     pub citations: bool,
     pub citation_due_h: u64,
     pub max_options: usize,
     pub decide_room: String,
     pub push_retry_s: u64,
     pub claims_file: String,
-    pub custody_mode: String,
     pub custody_store_file: String,
     pub custody_trust: String,
     pub actuators_enabled: bool,
@@ -310,14 +334,8 @@ pub struct Settings {
     pub places_briefs: Vec<String>,
     pub strong_families: Vec<String>,
     pub places_ledger_file: String,
-    pub places_placer_role: String,
+    /// `places.book_refusals`: how many of the door's latest refusals `fleet q places` keeps.
     pub places_book_refusals: usize,
-    pub places_placer_window_s: f64,
-    pub places_placer_rows: i64,
-    pub places_sensor_max_age_s: f64,
-    /// `places.pickup_s` (`seat=N`, else `hooked=N`/`hookless=N`): seconds a placement waits for its seat to pick it up
-    /// before it lapses and holds no room (crate::places).
-    pub places_pickup_s: Vec<String>,
     pub lanecap_claim_tip_after_s: u64,
     pub lanecap_alert_repeat_s: u64,
     pub note_file: String,
@@ -331,6 +349,8 @@ pub struct Settings {
     pub note_summary_width: usize,
     pub note_summary_max: usize,
     pub union_fab_home: String,
+    /// The projects `land.next.projects` names, this file's rows over the shipped ones.
+    pub landed_projects: Vec<String>,
     pub union_ledger: String,
     pub union_routes: String,
     pub union_checkpoint_s: u64,
@@ -339,6 +359,7 @@ pub struct Settings {
     pub stale_untouched_after_s: u64,
     pub stale_repropose_s: u64,
     pub stale_file: String,
+    pub stale_due_after_s: u64,
     pub alerts_room: String,
     pub pause_registry_file: String,
     pub pause_default_due_h: u64,
@@ -349,13 +370,7 @@ pub struct Settings {
     pub identity_scope_hold_budget_ms: u64,
     /// `runnext.owner_first`: within each priority rank, owner-origin rows lead agents' rows when true (default true).
     pub(crate) owner_first: bool,
-    pub(crate) follow_absent_states: Vec<String>,
-    pub(crate) follow_escalate_to_lead: bool,
     pub(crate) follow_fold_checkpoint_tail_bytes: u64,
-    pub(crate) follow_lead_page_grace_s: u64,
-    pub(crate) follow_notice_targets: Vec<String>,
-    pub(crate) follow_phone_page_grace_s: u64,
-    pub(crate) follow_phone_priorities: Vec<String>,
     pub(crate) follow_read_lock_wait_ms: u64,
     /// `meld.auto_open*`: auto-opened blind converge melds for P0/P1 fleet task work.
     pub auto_meld: AutoMeld,
@@ -371,7 +386,9 @@ const HOOK_HOMES: [&str; 4] = [
     "{fleet_home}/_global/seats/*/instances/*/claude",
 ];
 
-pub const WORK_GC_FAB_KEYS: [&str; 12] = [
+pub const WORK_GC_FAB_KEYS: [&str; 14] = [
+    "work.gc_names_remotes",
+    "work.gc_names_since",
     "work.gc_idle_s",
     "work.gc_landed_idle_s",
     "work.gc_trash_dir",
@@ -467,10 +484,7 @@ impl Settings {
             let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = held.iter().position(|(p, s, st)| p == &path && s.0 == stamp && fab_stamp(&fab_file(&st.union_fab_home)) == Some(s.1)) {
                 let st = held[pos].2.clone();
-                if pos + 1 < held.len() {
-                    let hit = held.remove(pos);
-                    held.push(hit);
-                }
+                fleetd_infra::filecache::touch(&mut held, pos);
                 return Ok(st);
             }
         }
@@ -487,11 +501,7 @@ impl Settings {
         let parsed = Settings::from_values(&values)?;
         if let (Some((stamp, true)), Some(fab_stat)) = (stat, fab_stat) {
             let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-            held.retain(|(p, _, _)| p != &path);
-            while held.len() >= 16 {
-                held.remove(0);
-            }
-            held.push((path, (stamp, fab_stat), parsed.clone()));
+            fleetd_infra::filecache::hold_newest(&mut held, 16, (path, (stamp, fab_stat), parsed.clone()), |a, b| a.0 == b.0);
         }
         Ok(parsed)
     }
@@ -501,12 +511,11 @@ impl Settings {
         if ledger_file.is_empty() || ledger_file.contains('/') || ledger_file.starts_with('.') {
             return Err("follow.ledger_file names a file beneath the state root".into());
         }
-        let fleetd_infra::claimsbook::Place { chat_dir, file: claims_file, mode: custody_mode } = fleetd_infra::claimsbook::place(v)?;
+        let fleetd_infra::claimsbook::Place { chat_dir, file: claims_file, mode: _custody_mode } = fleetd_infra::claimsbook::place(v)?;
         Ok(Settings {
             ledger_file,
             claims_file,
-            stalled_prior_art: crate::work::prior_art::Policy::from_values(|key| v.get(key)),
-            custody_mode,
+            stalled_idle_h: count(v, "stalled_lanes.idle_hours", 6, 0, 720)?,
             custody_store_file: file_name(v, "custody.store_file", "custody.json")?,
             custody_trust: text(v, "custody.trust", "propose")?,
             actuators_enabled: switch(v, "actuators.enabled", true)?,
@@ -538,9 +547,10 @@ impl Settings {
                 output_bytes: count(v, "work.proposal_output_bytes", 1 << 20, 1, 16 << 20)?,
                 index_entry_cap: count(v, "work.proposal_index_entry_cap", 1 << 20, 1, 16 << 20)?,
                 reflog_cap: count(v, "work.reflog_only_cap", 4096, 1, 200_000)?,
-                regenerable: list(v, "work.regenerable_ignored", &["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "target", "node_modules", ".venv"])?,
+                regenerable: list(v, "work.regenerable_ignored", &["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "target", "node_modules", ".venv", ".fab-artifacts", ".land-likeliest-reds.jsonl", ".land-likeliest-reds.tsv"])?,
                 regenerable_suffixes: list(v, "work.regenerable_suffixes", &[".pyc"])?,
                 rescue_namespace: text(v, "work.gc_rescue_namespace", "refs/rescue/worktree")?,
+                spare_rooms: count(v, "work.spare_rooms", 12, 0, 200)? as usize,
                 intent_dir: file_name(v, "work.gc_intent_dir", "worktree-retirement")?,
                 hold_ttl_s: count(v, "work.peek_hold_ttl_s", 21_600, 300, 604_800)?,
                 reason_max: count(v, "work.superseded_reason_max", 256, 1, 4096)? as usize,
@@ -563,7 +573,8 @@ impl Settings {
                     count(v, "tasks.fold_warm_wait_ms", 1000, 0, 600_000)?.min(count(v, "tasks.fold_read_budget_ms", 2000, 100, 600_000)? / 2),
                 ),
                 reply_margin: Duration::from_millis(count(v, "work.board_reply_margin_ms", 100, 0, 600_000)?),
-                stale_for: Duration::from_secs(count(v, "work.board_kept_s", 60, 0, 86_400)? + count(v, "work.board_stale_max_s", 600, 0, 86_400)?),
+                fresh_for: Duration::from_secs(count(v, "work.board_kept_s", 900, 0, 86_400)?),
+                stale_for: Duration::from_secs(count(v, "work.board_kept_s", 900, 0, 86_400)? + count(v, "work.board_stale_max_s", 600, 0, 86_400)?),
             },
             show_comment_count: count(v, "follow.show_comment_count", 5, 0, 100)? as usize,
             ledger_seat_projects: list(v, "follow.ledger_seat_projects", &["fleet", "arc", "fabric"])?,
@@ -579,9 +590,8 @@ impl Settings {
             field_max: count(v, "tasks.field_max", 600, 1, 16_000)? as usize,
             recheck_min_s: count(v, "follow.recheck_min_s", 300, 1, 86_400)?,
             page_retry_s: count(v, "follow.page_retry_s", 600, 10, 86_400)? as f64,
-            page_tries: count(v, "follow.page_tries", 3, 1, 20)?,
             priorities: words(v, "tasks.priorities", &["P0", "P1", "P2", "P3"])?,
-            work_default: choice(v, "tasks.work_default", "work", &["work", "scale"])?,
+            work_default: choice(v, "tasks.work_default", "probe", &INTENT_WORDS)?,
             work_uses_threshold: count(v, "tasks.work_uses_threshold", 5, 1, 1_000_000)?,
             work_days_threshold: count(v, "tasks.work_days_threshold", 3, 1, 1_000_000)?,
             rank: Rank {
@@ -608,28 +618,27 @@ impl Settings {
             integrator_seat: text(v, "seats.integrator_seat", "")?,
             rest_rows_to: text(v, fleetd_seats::duty::ROWS_TO_KEY, fleetd_seats::duty::ROWS_TO_DEFAULT)?,
             stopped_seat_rows_h: number(v, STOPPED_SEAT_ROWS_H, STOPPED_SEAT_ROWS_H_DEFAULT, 0.0, 8760.0)?,
+            close_hold_h: number(v, CLOSE_HOLD_H, CLOSE_HOLD_H_DEFAULT, 0.0, 720.0)?,
             exception_priorities: list(v, "bones.goal.ledger_exception_priorities", &["P3"])?,
             gc_trash_dir: text(v, "work.gc_trash_dir", "~/.fleet/_global/.state/work-trash")?,
             gc_per_pass: count(v, "work.gc_per_pass", 32, 0, 10_000)? as usize,
             gc_trash_keep: count(v, "work.gc_trash_keep", 256, 0, 1_000_000)? as usize,
-            gc_land_record: text(
-                v,
-                "work.gc_land_record",
-                &format!("~/.local/state/{}/land_runs.jsonl", crate::retire::LAND_QUEUE_NAME),
-            )?,
+            gc_land_record: text(v, "work.gc_land_record", "~/.fleet/_global/land")?,
+            gc_names_since: text(v, "work.gc_names_since", "")?,
+            gc_names_remotes: list(v, "work.gc_names_remotes", &[])?,
             gc_landed_idle_s: count(v, "work.gc_landed_idle_s", 3_600, 0, 30 * 86_400)? as i64,
             gc_idle_s: count(v, "work.gc_idle_s", 259_200, 0, 365 * 86_400)? as i64,
             reap_abandon_days: count(v, "work.reap.abandon_days", 14, 0, 365)?,
             reap_enabled: choice(v, "work.reap.enabled", "on", &["off", "report", "on"])?,
             reap_alarm_rooms: count(v, "work.reap.alarm_rooms", 900, 0, 1_000_000)? as usize,
             claim_leave_out: list(v, "work.claim_leave_out", &[])?,
+            old_lane_h: number(v, "work.old_lane_h", 2.0, 0.0, 720.0)?,
             reap_kinds: list(v, "work.reap.kinds", &["lane/*", "detached", "pool/*", "xc/*", "review/*", "land/*",
                 "inkling-step*/*", "inkling-single/*", "pi-autofold/*", "worktree-agent-*"])?,
             reap_min_idle_h: count(v, "work.reap.min_idle_h", 6, 1, 2160)?,
             reap_max_per_pass: count(v, "work.reap.max_per_pass", 128, 1, 4096)? as usize,
             trash_mount_dir: text(v, "trash.mount_dir", ".fleet-trash")?,
             trash_copy_out_fstypes: list(v, "trash.copy_out_fstypes", &["tmpfs", "ramfs"])?,
-            trash_size_audit_every_s: count(v, "trash.size_audit_every_s", 604_800, 0, 31_536_000)?,
             melds_window_h: count(v, "review.melds_window_h", 168, 1, 8760)?,
             ledger: Bounds {
                 lock_wait: Duration::from_secs(count(v, "ledger.lock_wait_s", 30, 1, 600)?),
@@ -642,6 +651,7 @@ impl Settings {
             owner_names: list(v, "chat.owner_names", &[])?,
             needs_command_words: list(v, "asks.needs_command_words", &NEEDS_COMMAND_WORDS)?,
             needs_command_verbs: list(v, "asks.needs_command_verbs", &NEEDS_COMMAND_VERBS)?,
+            refuse_pasted_command: switch(v, "asks.refuse_pasted_command", true)?,
             citations: switch(v, "owner_asks.enabled", true)?,
             citation_due_h: count(v, "owner_asks.update_due_h", 24, 1, 8760)?,
             max_options: count(v, "decide.max_options", 9, 2, 50)? as usize,
@@ -681,12 +691,7 @@ impl Settings {
             places_briefs: list(v, "places.briefs", &[])?,
             strong_families: list(v, "places.strong_families", &["claude", "codex"])?,
             places_ledger_file: file_name(v, "places.ledger_file", "places.jsonl")?,
-            places_placer_role: text(v, "places.placer_role", "seat-manager")?,
             places_book_refusals: count(v, "places.book_refusals", 40, 1, 1000)? as usize,
-            places_placer_window_s: number(v, "places.placer_window_s", 900.0, 60.0, 86_400.0)?,
-            places_placer_rows: count(v, "places.placer_rows", 3, 0, 50)? as i64,
-            places_sensor_max_age_s: number(v, "places.sensor_max_age_s", 120.0, 1.0, 86_400.0)?,
-            places_pickup_s: words(v, "places.pickup_s", &["hooked=600", "hookless=1500"])?,
             lanecap_claim_tip_after_s: count(
                 v,
                 "bones.lanecap.claim_tip_after_s",
@@ -706,6 +711,7 @@ impl Settings {
             note_summary_width: count(v, "note.summary_width", 200, 1, 1 << 20)? as usize,
             note_summary_max: count(v, "note.summary_max", 4000, 1, 1 << 20)? as usize,
             union_fab_home: home_or_empty(v, "tasks.fab_home")?,
+            landed_projects: landed_projects(v)?,
             union_ledger: beneath(v, "tasks.union_ledger", "_global/tasks.jsonl")?,
             union_routes: beneath(v, "tasks.union_routes", "_global/ledger-routes.json")?,
             union_checkpoint_s: count(v, "tasks.fold_checkpoint_s", 300, 1, 86_400)?,
@@ -714,6 +720,7 @@ impl Settings {
             stale_untouched_after_s: count(v, "stale.untouched_after_s", 259_200, 3600, 2_592_000)?,
             stale_repropose_s: count(v, "stale.repropose_s", 86_400, 3600, 2_592_000)?,
             stale_file: text(v, "stale.file", "{global}/.state/stale/sweep.json")?,
+            stale_due_after_s: count(v, "stale.due_after_s", 604_800, 3600, 2_592_000)?,
             alerts_room: text(v, "chat.alerts_room", "alerts")?,
             pause_registry_file: file_name(v, "pause.registry_file", "pauses.jsonl")?,
             pause_default_due_h: count(v, "pause.default_due_h", 24, 1, 720)?,
@@ -722,12 +729,6 @@ impl Settings {
             commit_proof_lane_repos: list(v, "tasks.commit_proof.lane_repos", &[])?,
             identity_scope_hold_budget_ms: count(v, "fleetd.identity_scope_hold_budget_ms", 1000, 100, 30_000)?,
             owner_first: switch(v, "runnext.owner_first", true)?,
-            follow_absent_states: list(
-                v,
-                "follow.absent_states",
-                &["Asleep", "Saved only", "Crashed", "Gone", "Retired", "Parked"],
-            )?,
-            follow_escalate_to_lead: switch(v, "follow.escalate_to_lead", true)?,
             follow_fold_checkpoint_tail_bytes: count(
                 v,
                 "follow.fold_checkpoint_tail_bytes",
@@ -735,10 +736,6 @@ impl Settings {
                 0,
                 16 << 30,
             )?,
-            follow_lead_page_grace_s: count(v, "follow.lead_page_grace_s", 3600, 0, 86_400)?,
-            follow_notice_targets: list(v, "follow.notice_targets", &[])?,
-            follow_phone_page_grace_s: count(v, "follow.phone_page_grace_s", 14_400, 0, 604_800)?,
-            follow_phone_priorities: list(v, "follow.phone_priorities", &["P0", "P1"])?,
             follow_read_lock_wait_ms: count(v, "follow.read_lock_wait_ms", 1000, 0, 60_000)?,
             auto_meld: AutoMeld {
                 enabled: switch(v, "meld.auto_open", true)?,
@@ -898,6 +895,9 @@ pub(crate) fn text(v: &Map<String, Value>, key: &str, default: &str) -> Result<S
     }
 }
 
+/// The words `tasks.work_default` takes: the stages [`fleetd_infra::intent::INTENTS`] names, plus the old word `work`, which reads as `probe`.
+const INTENT_WORDS: [&str; 3] = ["probe", "scale", "work"];
+
 fn choice(v: &Map<String, Value>, key: &str, default: &str, allowed: &[&str]) -> Result<String, String> {
     let val = text(v, key, default)?;
     if allowed.contains(&val.as_str()) {
@@ -905,6 +905,15 @@ fn choice(v: &Map<String, Value>, key: &str, default: &str, allowed: &[&str]) ->
     } else {
         Err(format!("{key} wants one of {}", allowed.join(", ")))
     }
+}
+
+/// The names of `land.next.projects`' rows: the merged list [`by_word`] left in `v`, else the shipped one.
+fn landed_projects(v: &Map<String, Value>) -> Result<Vec<String>, String> {
+    const KEY: &str = "land.next.projects";
+    let shipped = || fleetd_store::settings::catalog::Catalog::shipped_merged_arcs().0.default_of(KEY).map(fleetd_store::settings::val::to_serde);
+    let rows = v.get(KEY).cloned().or_else(shipped).unwrap_or_default();
+    let rows = rows.as_array().ok_or_else(|| format!("{KEY} wants a list of words"))?;
+    Ok(rows.iter().filter_map(Value::as_str).filter_map(|r| r.split_once('=')).map(|(name, _)| name.trim().to_owned()).collect())
 }
 
 pub(crate) fn words(v: &Map<String, Value>, key: &str, default: &[&str]) -> Result<Vec<String>, String> {

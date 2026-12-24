@@ -12,15 +12,51 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+/// A held page read. Every draw shares the one the cache holds: `clone` copies a pointer, and only a draw that
+/// writes to its data (a request's own controls) copies the read.
+#[derive(Clone, Debug)]
+pub struct Held(Arc<PageData>);
+
+impl Held {
+    /// The read itself, copied only while another holder shares it.
+    pub fn into_inner(self) -> PageData { Arc::unwrap_or_clone(self.0) }
+
+    /// Whether two handles share the exact same underlying cached `PageData` allocation.
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+
+impl From<PageData> for Held {
+    fn from(data: PageData) -> Self { Self(Arc::new(data)) }
+}
+
+impl Serialize for Held {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { self.0.as_ref().serialize(s) }
+}
+
+impl std::ops::Deref for Held {
+    type Target = PageData;
+    fn deref(&self) -> &PageData { &self.0 }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut PageData { Arc::make_mut(&mut self.0) }
+}
+
 #[derive(Clone, Debug)]
 struct MemoEntry {
     key: String,
-    data: PageData,
+    data: Held,
+    hidden: Option<Held>,
     filled_at: Instant,
     read_at: Option<UtcTimestamp>,
     approx_bytes: usize,
+    hidden_bytes: usize,
     reread: bool,
     generation: u64,
+}
+
+impl MemoEntry {
+    fn total_bytes(&self) -> usize { self.approx_bytes.saturating_add(self.hidden_bytes) }
 }
 
 #[derive(Clone, Debug)]
@@ -33,7 +69,7 @@ struct JsonCacheEntry {
 
 struct ColdFlight {
     waiters: AtomicUsize,
-    result: Mutex<Option<Option<(PageData, u64)>>>,
+    result: Mutex<Option<Option<(Held, u64)>>>,
     cond: Condvar,
 }
 
@@ -46,7 +82,7 @@ impl ColdFlight {
         }
     }
 
-    fn finish(&self, outcome: Option<(PageData, u64)>) {
+    fn finish(&self, outcome: Option<(Held, u64)>) {
         let mut res = lock(&self.result);
         if res.is_none() {
             *res = Some(outcome);
@@ -74,8 +110,9 @@ pub(crate) struct ColdFillGuard<'a> {
 impl ColdFillGuard<'_> {
     /// Atomically publish `data` into the cache (unless invalidated while in flight), clear the in-flight
     /// marker, and wake every waiter that coalesced onto this cold miss.
-    pub(crate) fn commit(mut self, data: PageData) -> u64 {
+    pub(crate) fn commit(mut self, data: impl Into<Held>) -> u64 {
         let Some(slot) = self.slot.take() else { return 0; };
+        let data = data.into();
         let (approx_bytes, kept) = (estimate_page_bytes(&self.key, &data).max(64), self.cache.is_kept(&self.key));
         let published = {
             let mut st = lock(&self.cache.state);
@@ -122,10 +159,10 @@ struct CacheState {
 /// Outcome of looking up a held page in [`PageCache`] with cold-miss single-flight coalescing.
 pub(crate) enum ColdLookup<'a> {
     /// Entry is present and within TTL (or resolved by joining a concurrent cold leader).
-    Fresh(PageData, u64),
+    Fresh(Held, u64),
     /// Entry is present past TTL; serve immediately and refresh off-request when `claim` is `Some`.
     Stale {
-        data: PageData,
+        data: Held,
         generation: u64,
         claim: Option<u64>,
     },
@@ -138,10 +175,10 @@ pub(crate) enum ColdLookup<'a> {
 /// Outcome of looking up a held page in [`PageCache`] for stale-while-revalidate serving.
 pub enum CacheLookup {
     /// Entry is present and within TTL; serve immediately with no fill.
-    Fresh(PageData, u64),
+    Fresh(Held, u64),
     /// Entry is present past TTL; serve immediately and refresh off-request when `claim` is `Some`.
     Stale {
-        data: PageData,
+        data: Held,
         generation: u64,
         claim: Option<u64>,
     },
@@ -167,7 +204,15 @@ fn key_matches(key: &str, wanted: &BTreeSet<&str>) -> bool {
 }
 
 impl CacheState {
-    fn promote_memo(&mut self, pos: usize) -> Option<(PageData, u64)> {
+    fn claim(&mut self, key: &str) -> Option<u64> {
+        if self.inflight.contains_key(key) { return None; }
+        let id = self.next_claim;
+        self.next_claim = id.saturating_add(1);
+        self.inflight.insert(key.to_owned(), id);
+        Some(id)
+    }
+
+    fn promote_memo(&mut self, pos: usize) -> Option<(Held, u64)> {
         let mut entry = self.memo.remove(pos)?;
         entry.reread = true;
         let out = (entry.data.clone(), entry.generation);
@@ -177,7 +222,7 @@ impl CacheState {
 
     fn remove_memo_at(&mut self, pos: usize) -> Option<MemoEntry> {
         let old = self.memo.remove(pos)?;
-        self.memo_bytes = self.memo_bytes.saturating_sub(old.approx_bytes);
+        self.memo_bytes = self.memo_bytes.saturating_sub(old.total_bytes());
         Some(old)
     }
 
@@ -185,7 +230,7 @@ impl CacheState {
         let bytes = &mut self.memo_bytes;
         self.memo.retain(|e| {
             if pred(e) {
-                *bytes = bytes.saturating_sub(e.approx_bytes);
+                *bytes = bytes.saturating_sub(e.total_bytes());
                 false
             } else {
                 true
@@ -227,9 +272,9 @@ impl PageCache {
         }
     }
 
-    /// Return a cached `(PageData, generation)` if present and within `ttl_s`.
+    /// Return a cached `(Held, generation)` if present and within `ttl_s`.
     /// A hit marks the entry as `reread` and moves it to the MRU end.
-    pub fn get(&self, key: &str, ttl_s: f64) -> Option<(PageData, u64)> {
+    pub fn get(&self, key: &str, ttl_s: f64) -> Option<(Held, u64)> {
         if ttl_s <= 0.0 { return None; }
         let ttl = fleetd_infra::time::safe_duration_secs(ttl_s);
         let mut st = self.state.lock().ok()?;
@@ -246,12 +291,7 @@ impl PageCache {
         let fresh = st.memo[pos].filled_at.elapsed() <= ttl;
         let Some((data, generation)) = st.promote_memo(pos) else { return CacheLookup::Miss; };
         if fresh { return CacheLookup::Fresh(data, generation); }
-        let claim = (!st.inflight.contains_key(key)).then(|| {
-            let id = st.next_claim;
-            st.next_claim = st.next_claim.saturating_add(1);
-            st.inflight.insert(key.to_owned(), id);
-            id
-        });
+        let claim = st.claim(key);
         CacheLookup::Stale { data, generation, claim }
     }
 
@@ -274,12 +314,7 @@ impl PageCache {
                     let fresh = st.memo[pos].filled_at.elapsed() <= ttl;
                     if let Some((data, generation)) = st.promote_memo(pos) {
                         if fresh { return ColdLookup::Fresh(data, generation); }
-                        let claim = (!st.inflight.contains_key(key)).then(|| {
-                            let id = st.next_claim;
-                            st.next_claim = st.next_claim.saturating_add(1);
-                            st.inflight.insert(key.to_owned(), id);
-                            id
-                        });
+                        let claim = st.claim(key);
                         return ColdLookup::Stale { data, generation, claim };
                     }
                 }
@@ -314,14 +349,76 @@ impl PageCache {
     }
 
     /// Commit an off-request background fill if its claim was not superseded by a write invalidation.
-    pub fn finish_fill(&self, key: String, claim: u64, data: PageData) -> bool {
+    pub fn finish_fill(&self, key: String, claim: u64, data: impl Into<Held>) -> bool {
+        self.finish_fill_with_hidden(key, claim, data, None)
+    }
+
+    /// Whether `key` currently holds a cached unsigned (word-stripped) view. Used by background SWR
+    /// refills so unsigned/gauge pages never pay `signed::hide` synchronously after a refresh.
+    pub(crate) fn has_hidden(&self, key: &str) -> bool {
+        lock(&self.state).memo.iter().any(|e| e.key == key && e.hidden.is_some())
+    }
+
+    /// Commit an off-request background fill together with its precomputed unsigned view.
+    pub(crate) fn finish_fill_with_hidden(
+        &self,
+        key: String,
+        claim: u64,
+        data: impl Into<Held>,
+        hidden: Option<(Held, bool)>,
+    ) -> bool {
+        let data = data.into();
         let (approx_bytes, kept) = (estimate_page_bytes(&key, &data).max(64), self.is_kept(&key));
+        let hidden = hidden.map(|(h, changed)| {
+            let bytes = if changed { estimate_page_bytes(&key, &h).max(64) } else { 0 };
+            (h, bytes)
+        });
         let mut st = lock(&self.state);
         if st.inflight.get(&key) != Some(&claim) { return false; }
         st.inflight.remove(&key);
-        self.put_locked(&mut st, key, data, approx_bytes, kept);
+        self.put_locked_with_hidden(&mut st, key, data, approx_bytes, hidden, kept);
         true
     }
+
+    /// Return the cached unsigned (word-stripped, stream-cleared) view of `data` when `data` is
+    /// still the exact `Held` stored under `(key, generation)`. Computes it once outside the lock
+    /// on first unsigned draw of that generation; subsequent unsigned draws clone the `Arc` in O(1).
+    pub(crate) fn hidden_for<F>(&self, key: &str, generation: u64, data: &Held, hide: F) -> Held
+    where
+        F: FnOnce(&Held) -> (Held, bool),
+    {
+        if generation == 0 {
+            return hide(data).0;
+        }
+        {
+            let st = lock(&self.state);
+            let Some(entry) = st.memo.iter().find(|e| e.key == key && e.generation == generation && e.data.ptr_eq(data)) else {
+                drop(st);
+                return hide(data).0;
+            };
+            if let Some(h) = &entry.hidden {
+                return h.clone();
+            }
+        }
+        let (hidden, changed) = hide(data);
+        let hidden_bytes = if changed { estimate_page_bytes(key, &hidden).max(64) } else { 0 };
+        let mut st = lock(&self.state);
+        if let Some(pos) = st.memo.iter().position(|e| e.key == key && e.generation == generation && e.data.ptr_eq(data)) {
+            if let Some(existing) = &st.memo[pos].hidden {
+                return existing.clone();
+            }
+            if st.memo[pos].approx_bytes.saturating_add(hidden_bytes) <= self.max_memo_bytes {
+                st.memo[pos].hidden = Some(hidden.clone());
+                st.memo[pos].hidden_bytes = hidden_bytes;
+                st.memo_bytes = st.memo_bytes.saturating_add(hidden_bytes);
+                self.evict_memo_except_locked(&mut st, key);
+            }
+        }
+        hidden
+    }
+
+    /// Claim the off-request fill of `key`; `None` while another holds it.
+    pub(crate) fn claim_fill(&self, key: &str) -> Option<u64> { lock(&self.state).claim(key) }
 
     /// Release an in-flight fill claim on cancellation or unwind without replacing the held entry.
     pub fn cancel_fill(&self, key: &str, claim: u64) {
@@ -330,7 +427,8 @@ impl PageCache {
     }
 
     /// Insert or replace a cached page read, enforcing entry and byte bounds.
-    pub fn put(&self, key: String, data: PageData) -> u64 {
+    pub fn put(&self, key: String, data: impl Into<Held>) -> u64 {
+        let data = data.into();
         let (approx_bytes, kept) = (estimate_page_bytes(&key, &data).max(64), self.is_kept(&key));
         let (gen, superseded) = {
             let mut st = lock(&self.state);
@@ -351,14 +449,34 @@ impl PageCache {
 
     fn is_kept(&self, key: &str) -> bool { self.kept_prefixes.iter().any(|p| key.starts_with(p)) }
 
-    fn put_locked(&self, st: &mut CacheState, key: String, data: PageData, approx_bytes: usize, kept: bool) -> u64 {
+    fn put_locked(&self, st: &mut CacheState, key: String, data: Held, approx_bytes: usize, kept: bool) -> u64 {
+        self.put_locked_with_hidden(st, key, data, approx_bytes, None, kept)
+    }
+
+    fn put_locked_with_hidden(
+        &self,
+        st: &mut CacheState,
+        key: String,
+        data: Held,
+        approx_bytes: usize,
+        hidden: Option<(Held, usize)>,
+        kept: bool,
+    ) -> u64 {
         if let Some(pos) = st.memo.iter().position(|e| e.key == key) {
             st.remove_memo_at(pos);
         }
+        let (hidden, hidden_bytes) = match hidden {
+            Some((h, b)) if approx_bytes.saturating_add(b) <= self.max_memo_bytes => (Some(h), b),
+            _ => (None, 0),
+        };
         let gen = st.next_gen;
         st.next_gen = st.next_gen.saturating_add(1);
-        st.memo.push_back(MemoEntry { key, data, filled_at: Instant::now(), read_at: UtcTimestamp::now(), approx_bytes, reread: kept, generation: gen });
-        st.memo_bytes = st.memo_bytes.saturating_add(approx_bytes);
+        let total = approx_bytes.saturating_add(hidden_bytes);
+        st.memo.push_back(MemoEntry {
+            key, data, hidden, filled_at: Instant::now(), read_at: UtcTimestamp::now(),
+            approx_bytes, hidden_bytes, reread: kept, generation: gen,
+        });
+        st.memo_bytes = st.memo_bytes.saturating_add(total);
         self.evict_memo_locked(st);
         gen
     }
@@ -446,11 +564,37 @@ impl PageCache {
         if ACTUATOR_ROUTES.contains(&path) { self.forget(&["actuators", "actuators-state", "actuators-digest", "deps-switches", "health"]); }
         if CHAT_ROUTES.contains(&path) { self.forget_chat(); }
         if DECIDE_ROUTES.contains(&path) { self.forget(&["on-you", "home"]); }
+        // The presses that stand on a held page: the page read after one shows what it changed, not the read before it.
+        self.forget(match path {
+            "/api/owner/seat" | "/api/owner/seat/rename" | "/api/owner/kudos" | "/api/owner/launch" | "/api/owner/cwd" | "/api/owner/furlough/recall" =>
+                &["seats", "team", "roster", "capacity", "home"],
+            "/api/owner/capacity/set" | "/api/owner/accounts" | "/api/owner/homes" | "/api/owner/burn/declare" | "/api/owner/codex-reset" =>
+                &["capacity", "quota", "home"],
+            "/api/owner/projects/state" | "/api/owner/projects/team" => &["projects", "home"],
+            "/api/owner/inject/act" => &["whispers"],
+            "/api/owner/prune" => &["sessions"],
+            "/api/owner/task/comment" | "/api/owner/force-move" => &["work", "home"],
+            "/api/owner/node" => &["nodes", "capacity", "home"],
+            _ => return,
+        });
     }
 
     fn evict_memo_locked(&self, st: &mut CacheState) {
         while st.memo.len() > self.max_entries || st.memo_bytes > self.max_memo_bytes {
             let victim = st.memo.iter().position(|e| !e.reread).unwrap_or(0);
+            let Some(old) = st.remove_memo_at(victim) else { break; };
+            st.drop_json(|e| e.generation == old.generation);
+        }
+    }
+
+    fn evict_memo_except_locked(&self, st: &mut CacheState, keep_key: &str) {
+        while st.memo.len() > self.max_entries || st.memo_bytes > self.max_memo_bytes {
+            let victim = st
+                .memo
+                .iter()
+                .position(|e| e.key != keep_key && !e.reread)
+                .or_else(|| st.memo.iter().position(|e| e.key != keep_key));
+            let Some(victim) = victim else { break; };
             let Some(old) = st.remove_memo_at(victim) else { break; };
             st.drop_json(|e| e.generation == old.generation);
         }
@@ -491,7 +635,7 @@ impl FillPool {
                         while q.jobs.is_empty() && !q.closed { q = cvar.wait(q).unwrap_or_else(|p| p.into_inner()); }
                         match q.jobs.pop_front() { Some(j) => j, None => break }
                     };
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold("fleetd-console-fill", task)));
                 }) { q.handles.push(h); }
             }
             if q.handles.is_empty() { q.started = false; return false; }
@@ -832,6 +976,13 @@ pub fn over_budget(
         .collect()
 }
 
+fn shell_asset(value: &str) -> bool {
+    matches!(
+        value,
+        "/console_push.js" | "/sw.js" | "/manifest.webmanifest" | "/icon-192.png" | "/icon-512.png"
+    )
+}
+
 fn scan_html_tags(lower: &str) -> (usize, bool, usize) {
     let (mut linked, mut has_icon, mut parts, mut pos) = (0usize, false, 0usize, 0usize);
     let bytes = lower.as_bytes();
@@ -841,9 +992,9 @@ fn scan_html_tags(lower: &str) -> (usize, bool, usize) {
                 let tag = &lower[pos + 1..pos + end];
                 let tag_name = tag.split(|c: char| c.is_ascii_whitespace() || c == '/').next().unwrap_or("");
                 if matches!(tag_name, "script" | "img" | "iframe" | "source" | "audio" | "video") {
-                    if attr_value(tag, "src").is_some_and(|v| !v.starts_with("data:")) { linked += 1; }
+                    if attr_value(tag, "src").is_some_and(|v| !v.starts_with("data:") && !shell_asset(v)) { linked += 1; }
                 } else if tag_name == "link" {
-                    if attr_value(tag, "href").is_some_and(|v| !v.starts_with("data:")) { linked += 1; }
+                    if attr_value(tag, "href").is_some_and(|v| !v.starts_with("data:") && !shell_asset(v)) { linked += 1; }
                     if attr_value(tag, "rel").is_some_and(|v| v.split_ascii_whitespace().any(|w| w == "icon")) {
                         has_icon = true;
                     }
@@ -941,9 +1092,7 @@ fn pct(samples: &[f64], q: f64) -> Option<f64> {
 
 fn round1(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
 
-pub(crate) fn now_unix_s() -> f64 {
-    UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
-}
+pub(crate) use fleetd_infra::time::now_epoch as now_unix_s;
 
 impl PageCache {
     /// The page memo and the encoded JSON payloads, bounded by their own byte budgets (measured by the cache itself).
@@ -996,6 +1145,22 @@ mod heap_census_tests {
         assert_eq!((bounded.entries, bounded.bytes, bounded.bound_bytes), (6, Some(60_000), Some(64 * 1024)));
         cache.forget(&[]);
         assert_eq!((json(&cache).entries, json(&cache).bytes), (0, Some(0)));
+    }
+
+    /// A press on an agent, an account or a project is followed by a read of its own page, which must not be the old one.
+    #[test]
+    fn a_press_drops_the_held_read_of_the_page_it_stands_on() {
+        for (route, page, other) in [
+            ("/api/owner/seat", "seats", "projects"), ("/api/owner/seat/rename", "seats", "projects"), ("/api/owner/accounts", "capacity", "seats"),
+            ("/api/owner/projects/team", "projects", "seats"), ("/api/owner/inject/act", "whispers", "seats"), ("/api/owner/prune", "sessions", "seats"),
+            ("/api/owner/task/comment", "work", "seats"),
+        ] {
+            let cache = Arc::new(PageCache::from_settings(&ConsoleSettings::default()));
+            for key in [page, other] { cache.put(key.to_owned(), page_v(1)); }
+            drop(PostWriteInvalidator::new(Arc::clone(&cache), route));
+            assert!(cache.get(page, 30.0).is_none(), "{route} leaves the old {page} page held");
+            assert!(cache.get(other, 30.0).is_some(), "{route} dropped {other}, which it does not change");
+        }
     }
 
     fn page_v(v: u64) -> PageData {
@@ -1051,6 +1216,13 @@ mod heap_census_tests {
         assert_eq!(old_guard.commit(page_v(999)), 0);
         let (held, _) = cache.get("seats", 30.0).expect("post-write entry preserved");
         assert_eq!(held.facts["v"].as_u64(), Some(2));
+
+        // A warm draw takes the held read itself, never a copy of its rows.
+        let (again, _) = cache.get("seats", 30.0).expect("held");
+        assert!(std::ptr::eq(&*held, &*again), "two draws of one held read must share it");
+        let mut own = again.clone();
+        own.facts.insert("v".into(), serde_json::Value::from(7));
+        assert_eq!(held.facts["v"].as_u64(), Some(2), "a draw's own write must not reach the held read");
 
         // 3. Dropping ColdFillGuard without commit (e.g. unwind) wakes waiters cleanly.
         cache.forget(&["seats"]);
@@ -1147,5 +1319,78 @@ mod heap_census_tests {
             tight_memo.entries, 0,
             "entry whose parsed Value tree ({tree_bytes} B) exceeds budget ({tiny_budget} B) must not stay cached: {tight_memo:?}"
         );
+    }
+
+    #[test]
+    fn hidden_view_reuses_arc_accounts_bytes_and_invalidates_on_replace() {
+        let cache = PageCache::from_settings(&ConsoleSettings {
+            memo_max_bytes: 1_048_576,
+            ..ConsoleSettings::default()
+        });
+        let memo_bytes = |c: &PageCache| {
+            c.census()
+                .into_iter()
+                .find(|r| r.owner == "console.page_cache.memo")
+                .and_then(|r| r.bytes)
+                .unwrap_or(0)
+        };
+        let make = |text: &str| PageData {
+            state: "ok".into(),
+            sources: Vec::new(),
+            facts: serde_json::Map::from_iter([
+                ("rows".into(), serde_json::json!([{"fired": [text]}])),
+            ]),
+        };
+
+        let first_gen = cache.put("whispers".into(), make("secret two words"));
+        let (held1, g1) = cache.get("whispers", 60.0).unwrap();
+        assert_eq!(g1, first_gen);
+        let bytes_before = memo_bytes(&cache);
+        let hide_calls = AtomicUsize::new(0);
+        let run_hide = |h: &Held| {
+            hide_calls.fetch_add(1, Ordering::SeqCst);
+            let mut copy = PageData::clone(h);
+            let changed = crate::signed::hide(&mut copy);
+            if changed { (Held::from(copy), true) } else { (h.clone(), false) }
+        };
+
+        // Six unsigned draws of the same generation invoke `hide` exactly once and share one Arc.
+        let mut prev: Option<Held> = None;
+        for _ in 0..6 {
+            let got = cache.hidden_for("whispers", g1, &held1, run_hide);
+            assert_eq!(got.facts.get("hidden"), Some(&serde_json::Value::Bool(true)));
+            if let Some(p) = &prev {
+                assert!(got.ptr_eq(p), "warm unsigned draws must share cached hidden Arc");
+            }
+            prev = Some(got);
+        }
+        assert_eq!(hide_calls.load(Ordering::SeqCst), 1);
+        assert!(cache.has_hidden("whispers"));
+        assert!(memo_bytes(&cache) > bytes_before, "changed hidden view must be accounted in memo_bytes");
+
+        // Replacing the entry immediately drops the old hidden view (never stale).
+        let second_gen = cache.put("whispers".into(), make("clean-id"));
+        assert!(!cache.has_hidden("whispers"));
+        let (held2, g2) = cache.get("whispers", 60.0).unwrap();
+        assert_eq!(g2, second_gen);
+        let bytes_clean_before = memo_bytes(&cache);
+        let clean = cache.hidden_for("whispers", g2, &held2, run_hide);
+        assert!(clean.ptr_eq(&held2), "unchanged hidden view must share original Arc");
+        assert_eq!(memo_bytes(&cache), bytes_clean_before, "unchanged hidden view must add 0 bytes");
+        assert_eq!(hide_calls.load(Ordering::SeqCst), 2);
+
+        // Background SWR fill with precomputed hidden view serves unsigned hits with 0 foreground hides.
+        let claim = cache.claim_fill("whispers").expect("claim fill");
+        let fresh = Held::from(make("fresh two words"));
+        let pre = run_hide(&fresh);
+        assert!(cache.finish_fill_with_hidden("whispers".into(), claim, fresh, Some(pre)));
+        let (held3, g3) = cache.get("whispers", 60.0).unwrap();
+        let served = cache.hidden_for("whispers", g3, &held3, run_hide);
+        assert_eq!(served.facts.get("hidden"), Some(&serde_json::Value::Bool(true)));
+        assert_eq!(hide_calls.load(Ordering::SeqCst), 3, "precomputed SWR hidden view must not re-run hide on draw");
+
+        // Forgetting drops both primary and hidden bytes back to 0.
+        cache.forget(&["whispers"]);
+        assert_eq!(memo_bytes(&cache), 0);
     }
 }

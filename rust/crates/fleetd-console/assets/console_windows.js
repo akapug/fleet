@@ -1,16 +1,19 @@
-// Imported on a press or to resume this tab. Only the wait for an approval counts down; no network polling.
+// Imported on a press, to resume this tab, or to offer it the browser's approved window. Only the wait for an approval counts down; no network polling.
+// The approval is kept in the browser, so closing the tab does not lose it. A tab writes with it only once it is in that
+// tab's own store: from its own request, or by the press on "Use my approved window here". Agents open tabs in this browser too.
 const byId=id=>document.getElementById(id), slot="fleet.approved.window";
-const hub=byId("hub-window"), ask=byId("ask-window"), check=byId("check-window");
-const when=until=>new Date(until*1000).toLocaleString();
+const hub=byId("hub-window"), ask=byId("ask-window"), check=byId("check-window"), use=byId("use-window");
+const kept=()=>{try{return localStorage.getItem(slot)}catch{return null}};
+// An end time, or the word the server writes where only he ends it.
+const signOut="sign-out", when=until=>until===signOut?"you sign out":new Date(until*1000).toLocaleString();
+const lives=until=>until===signOut||+until>Date.now()/1000;
 let token, timer, busy=false;
 
 async function post(action,headers,data={}){
   const response=await fetch("/api/window/"+action,{method:"POST",mode:"same-origin",redirect:"error",
     headers:{"Content-Type":"application/json",...headers},body:JSON.stringify(data)});
-  if(!response.ok){
-    if(response.status===403&&headers["X-Fleet-Window"]&&token)forget();
-    throw Error();
-  }
+  // Only a refusal that says what to do is shown in its own words.
+  if(!response.ok)throw Object.assign(Error(),{said:response.status===409&&(await response.json().catch(()=>({}))).error});
   return response;
 }
 
@@ -19,9 +22,10 @@ async function list(panel,action,id){
   const rows=panel.querySelector('[role="status"]'), page={"X-Fleet-Page":document.body.dataset.key};
   rows.textContent="Checking windows…";
   try{
-    if(action)await post(action,page,{id});
+    let refused="";
+    if(action)await post(action,page,{id}).catch(e=>{if(!e.said)throw e;refused=e.said});
     const {pending,active}=await (await post("list",page)).json();
-    rows.textContent=pending||active?"":"No windows waiting or approved.";
+    rows.textContent=refused||(pending||active.length?"":"No windows waiting or approved.");
     function row(item,label,choices){
       const p=document.createElement("p");
       p.textContent=`${label} · ${item.address} · until ${when(item.until)} `;
@@ -35,7 +39,7 @@ async function list(panel,action,id){
       rows.append(p);
     }
     if(pending)row(pending,"Code: "+pending.code,["Approve","Decline"]);
-    if(active)row(active,"Approved",["End"]);
+    for(const one of active)row(one,one.approved?"Approved "+when(one.approved):"Approved",["End"]);
   }catch{rows.textContent="Could not confirm window status. Refresh windows to check."}
 }
 
@@ -49,24 +53,33 @@ function countdown(node,until,expired){
   }
   tick();
 }
-function forget(){
+// A browser timer holds 24.8 days and fires at once past that, so a longer wait is taken in pieces.
+function endAt(until){
   clearTimeout(timer);
+  if(until===signOut)return;
+  const left=until*1000-Date.now();
+  if(left>0)timer=setTimeout(endAt,Math.min(left,2**31-1),until);else forget();
+}
+// Only for an approval that has ended: its token leaves both stores. No answer is not an end.
+function forget(wait){
+  clearTimeout(timer);
+  if(kept()===(token||sessionStorage.getItem(slot)))try{localStorage.removeItem(slot)}catch{}
   token=null;
   sessionStorage.removeItem(slot);
   sessionStorage.removeItem(slot+".label");
   if(win){
     delete document.body.dataset.key;
     document.querySelector("main").inert=true;
-    // One unsigned navigation after revocation, never a reload to gain approval.
-    location.reload();
+    // One unsigned navigation after revocation, never a reload to gain approval. A press waits until its words are read.
+    setTimeout(()=>location.reload(),wait);
   }else{
     ask.hidden=false;
-    check.hidden=true;
+    check.hidden=use.hidden=true;
     hub.querySelector("p").textContent="Approval ended, expired or declined.";
   }
 }
 function waiting(until){
-  ask.hidden=true;
+  ask.hidden=use.hidden=true;
   check.hidden=false;
   hub.querySelector("p").textContent=sessionStorage.getItem(slot+".label")||"Check approval to continue.";
   countdown(hub.querySelector(".remaining"),until,()=>{
@@ -74,10 +87,32 @@ function waiting(until){
   });
 }
 function headers(){
-  if(!token||token!==sessionStorage.getItem(slot)||!(+byId("approved-window")?.dataset.until>Date.now()/1000)){
-    forget();throw Error();
+  if(!token||token!==sessionStorage.getItem(slot)||!lives(byId("approved-window")?.dataset.until)){
+    forget(5000);throw Object.assign(Error(),{said:"This window's approval has ended. Nothing was recorded."});
   }
   return {"X-Fleet-Window":token};
+}
+// An EventSource sends no header, so an approved window reads the same change stream with its token.
+function follow(url){
+  const stop=new AbortController(), heard={};
+  (async()=>{
+    while(!stop.signal.aborted){
+      let sent;
+      try{sent=headers()}catch{return}
+      try{
+        const res=await fetch(url,{mode:"same-origin",redirect:"error",cache:"no-store",headers:sent,signal:stop.signal});
+        if(!res.ok)return;
+        const from=res.body.pipeThrough(new TextDecoderStream()).getReader();
+        for(let text="",part;!(part=await from.read()).done;){
+          const said=(text+part.value).split("\n\n");
+          text=said.pop();
+          for(const one of said){const [,name,data]=/event: (.*)\ndata: (.*)/.exec(one)||[];heard[name]?.({data})}
+        }
+      }catch{}
+      await new Promise(go=>setTimeout(go,5000));
+    }
+  })();
+  return {addEventListener:(name,f)=>{heard[name]=f},close:()=>stop.abort()};
 }
 // Keep console.js's swap, including its draft and scroll restoration. Never run fetched scripts.
 async function approvedPage(){
@@ -88,21 +123,31 @@ async function approvedPage(){
     const page=new DOMParser().parseFromString(await res.text(),"text/html");
     if(token!==current)return;
     const main=page.querySelector("main"), line=main?.querySelector("#approved-window");
-    if(!res.ok||!(+line?.dataset.until>Date.now()/1000)||main.dataset.page!==document.querySelector("main").dataset.page)return forget();
+    if(!res.ok||!lives(line?.dataset.until)||main.dataset.page!==document.querySelector("main").dataset.page){
+      if((await (await post("status",{"X-Fleet-Window":current})).json()).state==="ended")return forget();
+      throw Error();
+    }
+    try{localStorage.setItem(slot,current)}catch{}
     const key=page.body.dataset.key, body=document.body.dataset;
     if(key)body.key=key;else delete body.key;
     if(page.body.hasAttribute("data-readonly"))body.readonly="1";else delete body.readonly;
-    win={refresh:approvedPage,headers};
+    win={refresh:approvedPage,headers,follow};
     hub.closest(".signin")?.remove();
     swap(page);
     // The line says until when; nothing ticks in front of the reader. The time is checked again before every request.
-    clearTimeout(timer);
-    timer=setTimeout(forget,line.dataset.until*1000-Date.now());
+    endAt(line.dataset.until);
     // Chat already has its read listeners. Its swapped handler installs writes once.
     if(key&&main.dataset.page==="on-you")await import("/console_decide.js");
   }catch{
-    if(win)forget();else hub.querySelector("p").textContent="Could not load the approved page. Check again.";
+    unsure();
   }
+}
+
+// The server did not answer, or could not look up the device that approved: the approval stands until it says otherwise.
+function unsure(text="Could not confirm approval. Try again."){
+  const line=byId("approved-window")?.querySelector('[role="status"]');
+  (line||hub.querySelector("p")).textContent=text;
+  if(!line)ask.hidden=check.hidden=false;
 }
 
 export async function open(b){
@@ -127,7 +172,14 @@ export async function open(b){
   if(b)b.disabled=true;
   try{
     token=sessionStorage.getItem(slot);
-    if(b===ask&&!token){
+    if(!b&&!token&&kept()){
+      ask.hidden=true;
+      use.hidden=false;
+      hub.querySelector("p").textContent="You approved a window in this browser. This tab only reads until you press the button.";
+      return;
+    }
+    if(use&&b===use&&(token=kept()))sessionStorage.setItem(slot,token);
+    if(ask&&b===ask){
       const result=await (await post("request",{"X-Fleet-Window":"request"})).json();
       if(!result.window||!result.code||!result.address)throw Error();
       sessionStorage.setItem(slot+".label",`Code ${result.code}. On your phone or laptop open ${result.address}/on-you, then Windows. Approve if the code and ${result.address} match, then press Check approval.`);
@@ -141,14 +193,14 @@ export async function open(b){
       await post("end",headers());
       return forget();
     }
-    ask.hidden=true;
+    ask.hidden=use.hidden=true;
     check.hidden=false;
     const result=await (await post("status",{"X-Fleet-Window":token})).json();
     if(result.state==="waiting")waiting(result.until);
     else if(result.state==="approved")await approvedPage();
     else forget();
   }catch{
-    const msg=byId("approved-window")?.querySelector('[role="status"]')||hub.querySelector("p");
-    msg.textContent="Could not confirm approval. Try again.";
+    if(b===ask&&!token)hub.querySelector("p").textContent="Could not ask for approval. Try again.";
+    else unsure(b?.id==="end-window"?"Could not sign out. Try again, or end it on your phone.":undefined);
   }finally{busy=false;if(b)b.disabled=false}
 }

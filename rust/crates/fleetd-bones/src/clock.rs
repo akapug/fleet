@@ -57,13 +57,13 @@ pub(crate) fn safe_system_time(epoch_s: f64) -> SystemTime {
     fleetd_infra::time::safe_system_time(epoch_s)
 }
 
-fn add_instant(base: Instant, dur: Duration) -> Instant {
+pub(crate) fn add_instant(base: Instant, dur: Duration) -> Instant {
     base.checked_add(dur)
         .or_else(|| base.checked_add(MAX_ARM))
         .unwrap_or(base)
 }
 
-fn add_system_time(base: SystemTime, dur: Duration) -> SystemTime {
+pub(crate) fn add_system_time(base: SystemTime, dur: Duration) -> SystemTime {
     base.checked_add(dur)
         .or_else(|| base.checked_add(MAX_ARM))
         .unwrap_or(base)
@@ -172,10 +172,18 @@ pub struct Ctx {
     events: Vec<(String, String, Value, Option<SystemTime>)>,
     more: Option<String>,
     revalidate: bool,
+    worker: Option<Spent>,
+    reads: Vec<(String, u64)>,
     pub job_budget_until: Option<Instant>,
+    live: crate::settings::Live,
 }
 
 impl Ctx {
+    /// The settings as the file stands at this run.
+    pub fn settings(&self) -> Arc<Settings> {
+        self.live.now()
+    }
+
     pub fn revalidate(&mut self) {
         self.revalidate = true;
     }
@@ -192,6 +200,16 @@ impl Ctx {
 
     pub fn events(&self) -> &[Event] {
         &self.heard
+    }
+
+    /// What a pass this body ran on a thread of its own spent: booked as the job's `JobBook::worker`, beside its cost and
+    /// never in it, since the clock did not wait on it.
+    pub fn worker_spent(&mut self, spent: Spent) {
+        self.worker = Some(spent);
+    }
+
+    pub fn note_read(&mut self, name: &str, bytes: u64) {
+        self.reads.push((name.to_owned(), bytes));
     }
 
     /// An event into the ring, handed to every other job that declared its kind (`Input::Event`), which then runs.
@@ -225,7 +243,10 @@ impl Ctx {
             events: Vec::new(),
             more: None,
             revalidate: false,
+            worker: None,
+            reads: Vec::new(),
             job_budget_until: None,
+            live: crate::settings::Live::new(Path::new("/nonexistent"), &Settings::defaults()),
         }
     }
 }
@@ -274,6 +295,8 @@ pub struct PassRecord {
     pub name: String,
     pub read_bytes: Option<u64>,
     pub millis: f64,
+    /// (piece name, bytes it read on the pass's thread), in the order the body noted them.
+    pub reads: Vec<(String, u64)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -286,6 +309,50 @@ pub struct Cost {
     pub wall: Duration,
     pub calls: u64,
     pub read: Option<u64>,
+}
+
+impl Cost {
+    fn book(&mut self, spent: &Spent) {
+        self.cpu += spent.cpu;
+        self.last = spent.cpu;
+        self.max = self.max.max(spent.cpu);
+        self.wall += spent.wall;
+        self.calls += 1;
+        if self.calls == 1 {
+            self.first = spent.cpu;
+        }
+        self.read = match (self.read, spent.read) {
+            (Some(a), Some(b)) => Some(a + b),
+            (None, Some(b)) if self.calls == 1 => Some(b),
+            _ => None,
+        };
+    }
+}
+
+/// What one piece of work spent on the thread that ran it.
+#[derive(Clone, Debug, Default)]
+pub struct Spent {
+    pub cpu: Duration,
+    pub wall: Duration,
+    /// None while procfs cannot say.
+    pub read: Option<u64>,
+}
+
+impl Spent {
+    /// Run `work` on this thread and say what it spent.
+    pub fn of<T>(work: impl FnOnce() -> T) -> (T, Spent) {
+        let (cpu0, read0, wall0) = (proc::thread_cpu(), proc::thread_read_bytes(), Instant::now());
+        let out = work();
+        let cpu = match (cpu0, proc::thread_cpu()) {
+            (Some(a), Some(b)) => b.saturating_sub(a),
+            _ => Duration::ZERO,
+        };
+        let read = match (read0, proc::thread_read_bytes()) {
+            (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+            _ => None,
+        };
+        (out, Spent { cpu, wall: wall0.elapsed(), read })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -307,6 +374,9 @@ pub struct JobBook {
     pub runs: u64,
     pub last: Option<Run>,
     pub cost: Cost,
+    /// What its passes on a thread of their own spent, off the clock (`Ctx::worker_spent`): no part of `cost`, which is
+    /// what the clock's own bars judge.
+    pub worker: Cost,
     pub due: Option<SystemTime>,
     /// The armed interval (`ctx.wake_in` / `due_in`), kept while a periodic job is scheduled or mid-run.
     pub period: Option<Duration>,
@@ -411,6 +481,8 @@ pub(crate) enum Command {
 /// What the clock thread and its readers share.
 pub struct Shared {
     pub settings: Settings,
+    /// The settings as the file stands now, for every read after the start (`settings::Live`).
+    pub live: crate::settings::Live,
     pub book: Mutex<Book>,
     /// Rung when a run ends, for a reader waiting on that job.
     pub idle: Condvar,
@@ -496,6 +568,7 @@ impl Shared {
 /// Start the clock thread over a book that already lists every registration.
 pub(crate) fn start(
     settings: Settings,
+    live: crate::settings::Live,
     book: Book,
     held: bool,
 ) -> Result<(Arc<Shared>, std::thread::JoinHandle<()>), String> {
@@ -503,6 +576,7 @@ pub(crate) fn start(
         Waiter::new(settings.inotify_buffer_bytes).map_err(|e| format!("bones clock: {e}"))?;
     let shared = Arc::new(Shared {
         settings,
+        live,
         book: Mutex::new(book),
         idle: Condvar::new(),
         bodies: Mutex::new(HashMap::new()),
@@ -561,11 +635,12 @@ pub(crate) fn start(
     Ok((shared, thread))
 }
 
-pub(crate) fn compose(settings: Settings, book: Book) -> Result<Arc<Shared>, String> {
+pub(crate) fn compose(settings: Settings, live: crate::settings::Live, book: Book) -> Result<Arc<Shared>, String> {
     let waiter =
         Waiter::new(settings.inotify_buffer_bytes).map_err(|e| format!("bones clock: {e}"))?;
     Ok(Arc::new(Shared {
         settings,
+        live,
         book: Mutex::new(book),
         idle: Condvar::new(),
         bodies: Mutex::new(HashMap::new()),
@@ -1228,7 +1303,7 @@ impl Clock {
             .filter(|(j, _)| j == job)
             .map(|(_, p)| p.clone())
             .collect();
-        let max = self.shared.settings.ledger_read_max_bytes;
+        let max = self.shared.live.now().ledger_read_max_bytes;
         let mut left = None;
         let tail_read0 = (!ledgers.is_empty()).then(proc::thread_read_bytes).flatten();
         for path in ledgers {
@@ -1261,7 +1336,7 @@ impl Clock {
             _ => None,
         };
         let began = Instant::now();
-        let budget = self.shared.settings.job_budget;
+        let budget = self.shared.live.now().job_budget;
         let budget_until = (budget > Duration::ZERO).then(|| began + budget);
         let said = trigger.clone();
         let ran = run_body(&self.shared, job, trigger, deltas, heard, Before { failed, left, budget_until, tail_read });
@@ -1441,11 +1516,6 @@ fn run_body(
         return Ran { outcome, wake: None, retire: false, more: false, revalidate: false, said: Vec::new() };
     };
     hold(&shared.book).running.insert(job.to_string());
-    let (cpu0, read0, wall0) = (
-        proc::thread_cpu(),
-        proc::thread_read_bytes(),
-        Instant::now(),
-    );
     let mut ctx = Ctx {
         trigger: trigger.clone(),
         now: now_system_time(),
@@ -1456,38 +1526,33 @@ fn run_body(
         events: Vec::new(),
         more: None,
         revalidate: false,
+        worker: None,
+        reads: Vec::new(),
         job_budget_until: before.budget_until,
+        live: shared.live.clone(),
     };
     if let Some(why) = before.left {
         ctx.more(why);
     }
-    let outcome = match before.failed {
+    let (outcome, mut spent) = Spent::of(|| match before.failed {
         Some(why) => Outcome::Failed(why),
         None => catch_unwind(AssertUnwindSafe(|| hold(&cell).run(&mut ctx)))
             .unwrap_or_else(|_| Outcome::Failed("the body panicked".into())),
-    };
-    let spent = match (cpu0, proc::thread_cpu()) {
-        (Some(a), Some(b)) => b.saturating_sub(a),
-        _ => Duration::ZERO,
-    };
-    let body_read = match (read0, proc::thread_read_bytes()) {
-        (Some(a), Some(b)) => Some(b.saturating_sub(a)),
-        _ => None,
-    };
-    let read = match (before.tail_read, body_read) {
+    });
+    spent.read = match (before.tail_read, spent.read) {
         (Some(t), Some(b)) => Some(t.saturating_add(b)),
         (Some(t), None) => Some(t),
         (None, b) => b,
     };
-    let wall = wall0.elapsed();
     // The per-pass counter (batch 70): one record per pass of a timer or duty — its name, the bytes its thread read
     // during the pass, and the pass's milliseconds. Bounded: the oldest fall off the front.
     {
         let mut records = hold(&shared.pass_records);
         records.push_back(PassRecord {
             name: job.to_string(),
-            read_bytes: read,
-            millis: wall.as_secs_f64() * 1000.0,
+            read_bytes: spent.read,
+            millis: spent.wall.as_secs_f64() * 1000.0,
+            reads: std::mem::take(&mut ctx.reads),
         });
         while records.len() > PASS_RECORDS_MAX {
             records.pop_front();
@@ -1505,20 +1570,10 @@ fn run_body(
             outcome: outcome.clone(),
         });
         j.more = ctx.more.clone();
-        let c = &mut j.cost;
-        c.cpu += spent;
-        c.last = spent;
-        c.max = c.max.max(spent);
-        c.wall += wall;
-        c.calls += 1;
-        if c.calls == 1 {
-            c.first = spent;
+        j.cost.book(&spent);
+        if let Some(worker) = &ctx.worker {
+            j.worker.book(worker);
         }
-        c.read = match (c.read, read) {
-            (Some(a), Some(b)) => Some(a + b),
-            (None, Some(b)) if c.calls == 1 => Some(b),
-            _ => None,
-        };
         if ctx.retire {
             j.mounted = false;
             j.inputs.clear();
@@ -1717,12 +1772,12 @@ impl JsonlCursor {
 
 pub const FILE_WATCH: &str = "timer:pass:file-watch";
 
-struct FileWatch(Duration);
+struct FileWatch;
 
 impl Body for FileWatch {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         ctx.revalidate();
-        ctx.wake_in(self.0);
+        ctx.wake_in(ctx.settings().secs("fleetd.watch_revalidate_s"));
         Outcome::Unchanged
     }
 }
@@ -1730,7 +1785,7 @@ impl Body for FileWatch {
 /// The file-watch pass, mounted by the kernel itself on its own clock, first due one interval after start.
 pub(crate) fn file_watch(every: Duration) -> Mount {
     let doc = "re-stats each watched file for a move no inotify event reports".into();
-    Mount { inputs: Vec::new(), due_in: Some(every), at_start: false, doc, body: Box::new(FileWatch(every)) }
+    Mount { inputs: Vec::new(), due_in: Some(every), at_start: false, doc, body: Box::new(FileWatch) }
 }
 
 /// What the one clock hands the look clock.
@@ -1890,6 +1945,7 @@ mod tests {
         let waiter = Waiter::new(4096).unwrap();
         let shared = Arc::new(Shared {
             settings: Settings::defaults(),
+            live: crate::settings::Live::new(Path::new("/nonexistent"), &Settings::defaults()),
             book: Mutex::new(Book {
                 jobs: BTreeMap::new(),
                 inputs: BTreeMap::new(),
@@ -1975,6 +2031,7 @@ mod tests {
                     runs: 0,
                     last: None,
                     cost: Cost::default(),
+                    worker: Cost::default(),
                     due: None,
                     period: None,
                     mounted_at: None,
@@ -1987,6 +2044,7 @@ mod tests {
         }
         let shared = Arc::new(Shared {
             settings: Settings::defaults(),
+            live: crate::settings::Live::new(Path::new("/nonexistent"), &Settings::defaults()),
             book: Mutex::new(Book {
                 jobs,
                 inputs: BTreeMap::new(),
@@ -2119,6 +2177,7 @@ mod hardening_tests {
         let waiter = Waiter::new(4096).unwrap();
         let shared = Arc::new(Shared {
             settings: Settings::defaults(),
+            live: crate::settings::Live::new(Path::new("/nonexistent"), &Settings::defaults()),
             book: Mutex::new(Book {
                 jobs: BTreeMap::new(),
                 inputs: BTreeMap::new(),

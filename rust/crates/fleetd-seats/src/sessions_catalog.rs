@@ -65,7 +65,7 @@ fn tmpdir_text(settings: &dyn Settings) -> String {
 }
 
 /// catalog.py `seat_claude_roots`: every minted seat's Claude projects root, realpathed, sorted.
-fn seat_claude_roots(global: &Path) -> Vec<String> {
+pub(crate) fn seat_claude_roots(global: &Path) -> Vec<String> {
     let root = global.join("seats");
     let Ok(entries) = std::fs::read_dir(&root) else {
         return Vec::new();
@@ -92,7 +92,7 @@ fn seat_claude_roots(global: &Path) -> Vec<String> {
 
 /// catalog.py `cv_env`'s two rewrites: the caller's own roots first, then every seat's transcript root (deduped in
 /// first-seen order); `TMPDIR` to `sessions.cv_tmpdir` only when that is a directory here.
-fn apply_cv_env(cmd: &mut Command, global: &Path, tmpdir: &str) {
+pub(crate) fn apply_cv_env(cmd: &mut Command, global: &Path, tmpdir: &str) {
     let mut roots: Vec<String> = std::env::var("CLUSTERVISION_CLAUDE_ROOTS")
         .unwrap_or_default()
         .split(':')
@@ -112,17 +112,8 @@ fn apply_cv_env(cmd: &mut Command, global: &Path, tmpdir: &str) {
     }
 }
 
-/// Python's exception class name for an OSError a spawn raised.
-fn os_error_class(e: &std::io::Error) -> &'static str {
-    match e.kind() {
-        std::io::ErrorKind::NotFound => "FileNotFoundError",
-        std::io::ErrorKind::PermissionDenied => "PermissionError",
-        _ => "OSError",
-    }
-}
-
 /// Python's `%g` of the timeout bound, for the timeout sentence.
-fn bound_g(bound: f64) -> String {
+pub(crate) fn bound_g(bound: f64) -> String {
     if bound.fract() == 0.0 && bound.abs() < 1e15 {
         format!("{}", bound as i64)
     } else {
@@ -162,7 +153,7 @@ fn cv_rows(settings: &dyn Settings, global: &Path, whole: bool) -> Rows {
     ) {
         Ok(got) => got,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Rows::Why(CV_ABSENT.to_string()),
-        Err(e) => return Rows::Why(format!("cv ls: {}", os_error_class(&e))),
+        Err(e) => return Rows::Why(format!("cv ls: {}", fleetd_infra::unit_census::io_class(&e))),
     };
     if !got.finished() {
         return Rows::Why(format!(
@@ -249,21 +240,7 @@ pub fn cv_why(why: &str) -> &str {
     }
 }
 
-/// Python `shlex.quote`.
-pub fn shlex_quote(s: &str) -> String {
-    if s.is_empty() {
-        return "''".to_string();
-    }
-    let safe = s.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(b, b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')
-    });
-    if safe {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\"'\"'"))
-    }
-}
+pub use fleetd_infra::shell::quote as shlex_quote;
 
 /// catalog.py `resume_line(row, model)`: the pasteable resume line for a session's own harness.
 pub fn resume_line(row: &Value, model: Option<&str>) -> String {
@@ -368,49 +345,4 @@ pub fn resume_line_in(row: &Value, model: Option<&str>, home: Option<&Path>) -> 
 
 pub fn defer(verb: &str, why: &str) -> CliAnswer {
     CliAnswer::refuse(2, format!("fleet {verb}: not served in fleet 0.1 yet ({why})"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn shlex_quote_matches_python() {
-        assert_eq!(shlex_quote("plain-1.2/x"), "plain-1.2/x");
-        assert_eq!(shlex_quote(""), "''");
-        assert_eq!(shlex_quote("a b"), "'a b'");
-        assert_eq!(shlex_quote("it's"), "'it'\"'\"'s'");
-    }
-
-    #[test]
-    fn resume_line_matches_catalog() {
-        let unset = "env -u CLAUDE_CODE_CHILD_SESSION -u CLAUDE_CODE_SESSION_ID \
-                    -u CLAUDE_CODE_BRIDGE_SESSION_ID -u ANTHROPIC_BASE_URL \
-                    -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY ";
-        let claude = json!({"id":"abcdef12-3456","harness":"claude","cwd":"/nonexistent-dir-xyz"});
-        assert_eq!(resume_line(&claude, None), format!("{unset}claude --resume abcdef12-3456"));
-        assert_eq!(
-            resume_line(&claude, Some("claude-opus-4-6")),
-            format!("{unset}claude --model claude-opus-4-6 --resume abcdef12-3456")
-        );
-        let codex = json!({"id":"abcdef12","harness":"codex"});
-        assert_eq!(resume_line(&codex, Some("gpt-5")), format!("{unset}codex resume abcdef12"));
-    }
-
-    #[test]
-    fn a_short_sid_never_reaches_cv() {
-        // The resolve's own floor fires before any settings read, so a temp dir with no settings answers it.
-        let dir = std::env::temp_dir();
-        let settings = NoSettings;
-        match resolve(&settings, &dir, "abc") {
-            Res::Why(why) => assert!(why.contains("6+ chars")),
-            _ => panic!("expected the length refusal"),
-        }
-    }
-
-    struct NoSettings;
-    impl Settings for NoSettings {
-        fn get(&self, key: &str) -> Result<Value, String> { Err(format!("{key} unset")) }
-    }
 }

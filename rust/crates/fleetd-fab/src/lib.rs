@@ -7,27 +7,33 @@
 #[macro_use]
 #[path = "../../../testsupport/alone.rs"]
 mod alone;
+// The one wait for an event (rust/testsupport/wait.rs).
+#[cfg(test)]
+#[path = "../../../testsupport/wait.rs"]
+mod testwait;
 
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
 pub const DUTY: &str = "fab: jobs, nodes, placement, execution";
 
-pub mod accepts; pub mod client_cli; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon;
+pub mod accepts; pub mod client_cli; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon; mod job_feed;
 pub mod write_rate;
-pub mod docker_gc; pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod jobmeter; pub mod kind_identity;
+pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod incremental; pub mod job_tmp; pub mod jobmeter; pub mod kind_identity; pub mod programs;
 pub mod measured_speed;
 mod node_defaults;
+mod own_cores;
 pub mod node_gc;
 pub mod node_gc_classes;
-pub mod event_ledger; pub mod failures; pub mod finished_history; pub mod gate_calm; pub mod grant_release; pub mod reserves; pub mod light_node; pub mod land_bridge;
+pub mod event_ledger; pub mod gate_calm; pub mod job_kinds; pub mod grant_release; pub mod reserves; pub mod light_node; pub mod land_bridge;
 pub mod pass_overs;
 pub mod queue_waits;
-mod admission;
 pub mod resource_meter;
+pub mod retention; pub mod rows; pub mod spec_text;
 mod requirements;
-pub mod node_drain; pub mod node_lifecycle; pub mod node_power; pub mod node_runner; pub mod mirror; pub mod placement_health; pub mod policy; pub mod probe;
-pub mod policy_file; pub mod relay; pub mod route_read; pub mod scoreboard; pub mod scoreboard_follow; pub mod server; pub mod sources; pub mod sqlite_store;
-pub mod steps; pub mod storage; pub mod store; pub mod test_options; pub mod wire; pub mod worktree;
+pub mod node_contact; pub mod node_drain; pub mod node_lifecycle; pub mod node_power; pub mod node_runner; pub mod mirror; pub mod placement_health; pub mod policy; pub mod probe;
+pub mod policy_file; pub mod project_config; pub mod site_settings; pub mod relay; pub mod route_read; pub mod scoreboard; pub mod server; pub mod sources; pub mod sqlite_store;
+pub mod start_use; pub mod steps; pub mod storage; pub mod store; pub mod test_options; pub mod wire; pub mod worktree;
 
+pub use fleetd_infra::crypto::base64_encode;
 use crate::engine::{Executor, JobEngine, LocalProcessExecutor};
 pub use crate::land_bridge::GateLandBridge;
 use crate::policy::PolicyEngine;
@@ -39,7 +45,7 @@ use crate::sqlite_store::SqliteStore;
 use crate::store::FabStore;
 use crate::wire::{
     handle_connection, is_resend_safe, HelloRequest, HelloResponse, WireConfig,
-    WireFrameError, SERVER_BANNER,
+    WireFrameError, WireStream, SERVER_BANNER,
 };
 use crate::worktree::WorktreeBroker;
 use fleetd_infra::accept::{AcceptLimits, Acceptor, AdmissionSlot, Peer};
@@ -48,7 +54,6 @@ use fleetd_infra::duty::{Call, Duty, Refusal, Writes, WORDS_OP};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -71,8 +76,10 @@ pub const DEFAULT_CLIENT_LOST_GRACE_S: u64 = 1800; pub const DEFAULT_CLIENT_KEEP
 pub const DEFAULT_TARGET_SLOTS_RESERVE: u32 = 1; pub const DEFAULT_DISK_CLAIMS_ENABLED: bool = true;
 pub const DEFAULT_LEARNED_SCRATCH_ENABLED: bool = true; pub const DEFAULT_JOB_PRIORITY: &str = "normal";
 pub const DEFAULT_JOB_MIN_CORES: u32 = 1; pub const DEFAULT_JOB_MAX_CORES: u32 = 64;
+/// `dispatch.unasked_max_cores`: the most cores a job that names none may grow to (JobEngine::unasked_ceiling).
+pub const DEFAULT_UNASKED_MAX_CORES: u32 = 16;
 pub const DEFAULT_JOB_MAX_ATTEMPTS: u32 = 3; pub const DEFAULT_JOB_TIMEOUT_SECS: u64 = 1800;
-pub const DEFAULT_JOB_WAIT_POLL_MS: u64 = 20; pub const DEFAULT_JOB_WAIT_DEFAULT_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_JOB_WAIT_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_BOOKING_TTL_SECS: u64 = 3600;
 /// Maximum time a booking may wait in DRAINING before ending (`node.book_drain_max_hours`, 12 h).
 pub const DEFAULT_BOOKING_DRAIN_MAX_SECS: u64 = 12 * 3600; pub const DEFAULT_STATE_LEASE_TTL_SECS: u64 = 300;
@@ -86,6 +93,7 @@ pub const DEFAULT_DRAIN_POLL_MS: u64 = 25; pub const DEFAULT_DRAIN_WAIT_S: u64 =
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128; pub const DEFAULT_MAX_CONNECTIONS_PER_PRINCIPAL: usize = 64;
 pub const WAIT_MUX_OP: &str = "job.wait.mux"; pub const WAIT_MUX_FEATURE: &str = "job-wait-mux/1";
 pub const WAIT_MUX_FOLLOW_FEATURE: &str = "job-wait-mux-follow/1";
+pub const WAIT_MUX_HELD_FEATURE: &str = "job-wait-mux-held/1";
 pub const DEFAULT_MAX_WAITS: usize = 64; pub const DEFAULT_CONN_STACK_BYTES: usize = 2 << 20;
 pub const DEFAULT_STOP_DRAIN_FRACTION: f64 = 1.0;
 /// service.stop_drain_s: one release-stop window for both listeners, as in the node's restart budget.
@@ -254,68 +262,9 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let (b0, b1, b2) = (chunk[0] as u32, chunk.get(1).copied().unwrap_or(0) as u32, chunk.get(2).copied().unwrap_or(0) as u32);
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] as char } else { '=' });
-    }
-    out
-}
-
-/// `base64_encode`'s inverse: padded standard base64 and nothing else (no whitespace, no stray low bits).
+/// Padded standard base64 and nothing else (no whitespace, no stray low bits).
 pub(crate) fn base64_decode_strict(input: &str) -> Result<Vec<u8>, FabError> {
-    let bad = || FabError::bad_request("not strict base64");
-    let bytes = input.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
-        return Err(bad());
-    }
-    let decode_char = |b: u8| -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let total_chunks = bytes.len() / 4;
-    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = idx + 1 == total_chunks;
-        let pad = chunk.iter().rev().take_while(|&&b| b == b'=').count();
-        if pad > 2 || (pad > 0 && !is_last) {
-            return Err(bad());
-        }
-        let v0 = decode_char(chunk[0]).ok_or_else(bad)?;
-        let v1 = decode_char(chunk[1]).ok_or_else(bad)?;
-        out.push((v0 << 2) | (v1 >> 4));
-        if pad == 2 {
-            if chunk[2] != b'=' || (v1 & 0x0f) != 0 {
-                return Err(bad());
-            }
-        } else {
-            let v2 =
-                decode_char(chunk[2]).ok_or_else(bad)?;
-            out.push((v1 << 4) | (v2 >> 2));
-            if pad == 1 {
-                if (v2 & 0x03) != 0 {
-                    return Err(bad());
-                }
-            } else {
-                let v3 = decode_char(chunk[3])
-                    .ok_or_else(bad)?;
-                out.push((v2 << 6) | v3);
-            }
-        }
-    }
-    Ok(out)
+    fleetd_infra::crypto::base64_decode(input).ok_or_else(|| FabError::bad_request("not strict base64"))
 }
 
 // ---------------------------------------------------------------------------
@@ -338,7 +287,7 @@ pub struct FabConfig {
     pub node_min_free_gb: u64, pub disk_claims: bool, pub learned_scratch: bool,
     pub target_slots_reserve: u32, pub default_min_cores: u32, pub default_max_cores: u32,
     pub max_job_attempts: u32, pub default_job_timeout_secs: u64,
-    pub job_wait_poll_ms: u64, pub job_wait_default_timeout_ms: u64,
+    pub job_wait_default_timeout_ms: u64,
     pub default_booking_ttl_secs: u64, pub booking_drain_max_secs: u64, pub default_state_lease_ttl_secs: u64,
     pub input_blob_store_max_bytes: u64, pub input_max_bytes: u64, pub input_retention_min: u64, pub input_store_min_free_gb: u64, pub scratch_max_bytes: u64,
     pub drain_poll_ms: u64, pub drain_wait_s: u64,
@@ -361,7 +310,7 @@ pub struct FabConfig {
     /// placement.admit_overcommit_max in force. 1.0 admits nothing past those free threads.
     pub pin_hold_overcommit: Option<f64>,
     /// placement.gate_min_cores: the most of a running land gate's grant its node guarantees (JobEngine::guaranteed_of),
-    /// and the idle-resize floor for a non-strict p0 job, up to its ask (JobEngine::p0_idle_floor).
+    /// and the idle-resize floor for a non-strict p0 job, up to its ask (JobEngine::idle_floor).
     pub gate_min_cores: u32,
     pub rank_by_finish_all: bool, pub finish_wait_max_s: u64, pub finish_runs_min: usize,
     pub pack_first: bool,
@@ -401,11 +350,17 @@ pub struct FabConfig {
     pub restart_requeue: bool,
     pub node_exit_watch: bool, pub node_watch_calls: bool,
     #[serde(skip)] pub node_ssh_config: Option<PathBuf>,
+    /// Which nodes fabd may dial; every clone of this config shares it.
+    #[serde(skip)] pub node_contact: Arc<node_contact::NodeContact>,
     /// The fab settings ledger a service-wide config.set writes its row to (policy_file); `fabd serve` sets it under the
     /// fab home. None: no row.
     #[serde(skip)] pub settings_ledger: Option<PathBuf>,
+    /// Make the service with no dispatch, watchdog or power thread yet: `FabService::open_ready` starts them.
+    #[serde(skip)] pub(crate) rounds_wait: bool,
     /// fabd's `--settings` file, read over fabd.json at each start: config.set refuses a key it names (policy_file).
     #[serde(skip)] pub settings_overlay: Option<PathBuf>,
+    /// The fab settings file a person writes (crate::site_settings); None: none is read.
+    #[serde(skip)] pub site_settings: Option<PathBuf>,
     /// The fleet's settings file, whose device map a new node must be in (server::enrol_refusal); `fabd serve` sets it.
     /// None: a service no console reads.
     #[serde(skip)] pub fleet_settings: Option<PathBuf>,
@@ -453,7 +408,7 @@ impl Default for FabConfig {
             learned_scratch: DEFAULT_LEARNED_SCRATCH_ENABLED, target_slots_reserve: DEFAULT_TARGET_SLOTS_RESERVE,
             default_min_cores: DEFAULT_JOB_MIN_CORES, default_max_cores: DEFAULT_JOB_MAX_CORES,
             max_job_attempts: DEFAULT_JOB_MAX_ATTEMPTS, default_job_timeout_secs: DEFAULT_JOB_TIMEOUT_SECS,
-            job_wait_poll_ms: DEFAULT_JOB_WAIT_POLL_MS, job_wait_default_timeout_ms: DEFAULT_JOB_WAIT_DEFAULT_TIMEOUT_MS,
+            job_wait_default_timeout_ms: DEFAULT_JOB_WAIT_DEFAULT_TIMEOUT_MS,
             default_booking_ttl_secs: DEFAULT_BOOKING_TTL_SECS, booking_drain_max_secs: DEFAULT_BOOKING_DRAIN_MAX_SECS, default_state_lease_ttl_secs: DEFAULT_STATE_LEASE_TTL_SECS,
             input_blob_store_max_bytes: DEFAULT_INPUT_BLOB_STORE_MAX_BYTES, input_max_bytes: DEFAULT_INPUT_MAX_BYTES, input_retention_min: DEFAULT_INPUT_RETENTION_MIN, input_store_min_free_gb: DEFAULT_INPUT_STORE_MIN_FREE_GB, scratch_max_bytes: DEFAULT_SCRATCH_MAX_BYTES,
             drain_poll_ms: DEFAULT_DRAIN_POLL_MS, drain_wait_s: DEFAULT_DRAIN_WAIT_S,
@@ -488,11 +443,12 @@ impl Default for FabConfig {
             dispatch_caps: grant_release::DispatchCaps { max_inflight: usize::MAX, max_inflight_per_project: usize::MAX, max_inflight_per_caller: usize::MAX, launch_workers: usize::MAX / 2 },
             compute_memory_percent: 90.0,
             shell_compiler_use: compiler_use::ShellCompilerUse::None, compiler_use_default: compiler_use::CompilerUseDefault::Auto, target_slot_max_gb: 0,
-            dispatch_class_first: vec!["push-proof".to_owned(), "keeper".to_owned()], push_proof_key_prefix: "push-proof-".to_owned(),
+            dispatch_class_first: vec!["release-build".to_owned(), "push-proof".to_owned(), "keeper".to_owned()], push_proof_key_prefix: "push-proof-".to_owned(),
             admit_io_pressure_max_pct: 5.0, stall_psi_scope: "fab".to_owned(), host_io_pressure_max_pct: crate::probe::DEFAULT_HOST_IO_BAR,
             job_tmp_min_mb: node_runner::DEFAULT_JOB_TMP_MIN_MB, disk_full_requeue: true, restart_requeue: true,
             node_exit_watch: true, node_watch_calls: node_runner::NODE_WATCH_CALLS_DEFAULT_OFF.default,
-            node_ssh_config: None, settings_ledger: None, settings_overlay: None, fleet_settings: None,
+            node_ssh_config: None, node_contact: Arc::default(), settings_ledger: None, rounds_wait: false, settings_overlay: None,
+            site_settings: None, fleet_settings: None,
             reboot_refuse_transient_listeners: true,
             reboot_drop_ok: Vec::new(), reboot_listeners_back_s: 600,
             wait_mux_max_jobs: 0, max_connections_per_principal: DEFAULT_MAX_CONNECTIONS_PER_PRINCIPAL,
@@ -545,9 +501,6 @@ impl FabConfig {
     }
     pub fn effective_client_kept_wall_ms(&self) -> u64 {
         self.extra.get("client.kept_wall_ms").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(self.client_kept_wall_ms)
-    }
-    pub fn effective_client_lost_grace_s(&self) -> u64 {
-        self.extra.get("client.lost_grace_s").and_then(Value::as_u64).unwrap_or(self.client_lost_grace_s)
     }
     pub fn effective_client_keep_kinds(&self) -> Vec<String> {
         self.extra.get("client.keep_kinds").and_then(Value::as_array)
@@ -643,6 +596,15 @@ pub struct FabError {
     #[serde(skip_serializing_if = "Option::is_none")] pub details: Option<Value>,
 }
 
+/// How many hex characters a job id holds after `job_` (engine `new_id`, 12 bytes).
+const JOB_ID_HEX: usize = 24;
+
+/// The hex characters of a job id that lost its last ones; None for a whole id, and for what is no job id.
+pub(crate) fn cut_job_id(id: &str) -> Option<usize> {
+    let hex = id.strip_prefix("job_")?;
+    (hex.len() >= 8 && hex.len() < JOB_ID_HEX && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(hex.len())
+}
+
 impl FabError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self { Self { code, message: message.into(), details: None } }
     pub fn with_details(code: ErrorCode, message: impl Into<String>, details: Value) -> Self { Self { code, message: message.into(), details: Some(details) } }
@@ -650,6 +612,11 @@ impl FabError {
     pub fn unauthorized(msg: impl Into<String>) -> Self { Self::new(ErrorCode::Unauthorized, msg) }
     pub fn forbidden(msg: impl Into<String>) -> Self { Self::new(ErrorCode::Forbidden, msg) }
     pub fn not_found(msg: impl Into<String>) -> Self { Self::new(ErrorCode::NotFound, msg) }
+    /// No such job. An id that lost its last characters says so: "not found" alone was read as lost evidence.
+    pub fn no_job(job_id: &str) -> Self {
+        let cut = match cut_job_id(job_id) { Some(n) => format!(": the id is cut, it has {n} of {JOB_ID_HEX} characters after job_"), None => String::new() };
+        Self::not_found(format!("job '{job_id}' not found{cut}"))
+    }
     pub fn conflict(msg: impl Into<String>) -> Self { Self::new(ErrorCode::Conflict, msg) }
     pub fn payload_conflict(msg: impl Into<String>) -> Self { Self::new(ErrorCode::PayloadConflict, msg) }
     pub fn draining(op: &str, resend_safe: bool) -> Self { Self::with_details(ErrorCode::Draining, format!("service is draining; refusing op '{op}'"), json!({ "op": op, "resend_safe": resend_safe })) }
@@ -775,7 +742,7 @@ pub struct FabService {
     admission_closed: Arc<AtomicBool>, admission_reason: Arc<Mutex<Option<String>>>,
     acceptor: Mutex<Option<Arc<Acceptor>>>, bridge_acceptor: Mutex<Option<Arc<Acceptor>>>,
     gateway: Mutex<Option<Arc<door_bridge::GatewayDaemon>>>,
-    conn_accounting: Arc<Mutex<ConnAccounting>>, idempotency_gate: Mutex<()>,
+    conn_accounting: Arc<Mutex<ConnAccounting>>, writes_under_way: server::WritesUnderWay,
     /// The dispatch round's thread, joined on drop so the store closes with the service.
     dispatch: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// The silence watchdog's thread, off `fabd-dispatch` so dead-host probes never stall placement.
@@ -784,7 +751,7 @@ pub struct FabService {
     node_power: Option<Arc<node_power::NodePower>>,
     power: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Node GC duty state (`<state_root>/node-gc.json`) and its periodic `fabd-node-gc` thread.
-    node_gc: Arc<node_gc::NodeGcBook>,
+    node_gc: Arc<node_gc::NodeGcBook>, retention: Arc<retention::Retention>,
     node_gc_loop: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -826,6 +793,16 @@ impl FabService {
         let store = SqliteStore::open(&config)?;
         config.domain_id = store.snapshot().domain_id.clone();
         Self::with_store(config, Box::new(store))
+    }
+
+    /// `open`, with `ready` run before the first round. A node's row holds no cores, so `fabd serve` gives the nodes their
+    /// facts here: a round before that read a retry's finish for one core and failed it for good.
+    pub fn open_ready(mut config: FabConfig, ready: impl FnOnce(&Self) -> Result<(), FabError>) -> Result<Self, FabError> {
+        config.rounds_wait = true;
+        let svc = Self::open(config)?;
+        ready(&svc)?;
+        svc.start_rounds()?;
+        Ok(svc)
     }
 
     pub fn with_store(config: FabConfig, store: Box<dyn FabStore>) -> Result<Self, FabError> {
@@ -873,15 +850,8 @@ impl FabService {
             engine.recover_orphans()?;
             engine.rebook_queued()?;
         }
-        let (dispatch, watchdog) = if config.effective_scheduler_role() != SchedulerRole::Worker {
-            let rounds = Arc::downgrade(&engine);
-            let d = std::thread::Builder::new().name("fabd-dispatch".to_owned()).spawn(move || JobEngine::run_dispatch_loop(rounds)).map_err(|e| FabError::internal(format!("dispatch thread: {e}")))?;
-            let w_rounds = Arc::downgrade(&engine);
-            let w = std::thread::Builder::new().name("fabd-watchdog".to_owned()).spawn(move || JobEngine::run_watchdog_loop(w_rounds)).map_err(|e| FabError::internal(format!("watchdog thread: {e}")))?;
-            (Some(d), Some(w))
-        } else { (None, None) };
         let policy = Arc::new(PolicyEngine::new(config.clone()));
-        let node_runner = Arc::new(node_runner::NodeRunner::new(node_runner::NodeRunnerConfig::from_fab_config(&config)));
+        let node_runner = Arc::new(node_runner::NodeRunner::for_config(&config));
         let probe_runner = Arc::new(NodeProbeRunner::new(Arc::clone(&store_arc), Arc::clone(&engine), prober, &config)
             .with_remote(Arc::clone(&node_runner)));
         let node_power = (config.effective_scheduler_role() != SchedulerRole::Worker).then(|| {
@@ -889,23 +859,38 @@ impl FabService {
             node_power::NodePower::from_config(&config, Arc::clone(&store_arc), &engine, transport)
         }).flatten().map(Arc::new);
         let node_gc = Arc::new(node_gc::NodeGcBook::new(&config));
-        let svc = Self {
+        let retention = Arc::new(retention::Retention::new(&config, Arc::clone(&store_arc), Arc::clone(&sources), fleetd_infra::time::clock_synced));
+        let mut svc = Self {
             config, store: store_arc, policy, engine, sources, storage, worktree, land_bridge, probe_runner, node_runner,
             draining: Arc::new(AtomicBool::new(false)), draining_refusals: Arc::new((Mutex::new(0), Condvar::new())),
             inventory_error: Mutex::new(None),
             admission_closed: Arc::new(AtomicBool::new(false)), admission_reason: Arc::new(Mutex::new(None)),
             acceptor: Mutex::new(None), bridge_acceptor: Mutex::new(None), gateway: Mutex::new(None),
             conn_accounting: Arc::new(Mutex::new(ConnAccounting { principal_conns: BTreeMap::new(), job_waits: BTreeMap::new() })),
-            idempotency_gate: Mutex::new(()), dispatch: Mutex::new(dispatch), watchdog: Mutex::new(watchdog),
-            node_power: None, power: Mutex::new(None), node_gc, node_gc_loop: Mutex::new(None),
+            writes_under_way: Default::default(), dispatch: Mutex::new(None), watchdog: Mutex::new(None),
+            node_power: None, power: Mutex::new(None), node_gc, retention, node_gc_loop: Mutex::new(None),
         };
-        let Some(owner) = node_power else { return Ok(svc) };
-        let svc = Self::with_node_power(svc, Arc::clone(&owner));
-        let round = node_power::NodePower::spawn(&owner).map_err(|e| FabError::internal(format!("power thread: {e}")))?;
-        if let Ok(mut slot) = svc.power.lock() {
-            *slot = Some(round);
-        }
+        if let Some(owner) = node_power { svc = svc.with_node_power(owner); }
+        if !svc.config.rounds_wait { svc.start_rounds()?; }
         Ok(svc)
+    }
+
+    /// Start the dispatch, watchdog and node power threads (none on a worker).
+    fn start_rounds(&self) -> Result<(), FabError> {
+        if self.config.effective_scheduler_role() == SchedulerRole::Worker { return Ok(()); }
+        fn keep(slot: &Mutex<Option<std::thread::JoinHandle<()>>>, what: &str, thread: std::io::Result<std::thread::JoinHandle<()>>) -> Result<(), FabError> {
+            let thread = thread.map_err(|e| FabError::internal(format!("{what} thread: {e}")))?;
+            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(thread);
+            Ok(())
+        }
+        let rounds = Arc::downgrade(&self.engine);
+        keep(&self.dispatch, "dispatch", std::thread::Builder::new().name("fabd-dispatch".to_owned()).spawn(move || JobEngine::run_dispatch_loop(rounds)))?;
+        let rounds = Arc::downgrade(&self.engine);
+        keep(&self.watchdog, "watchdog", std::thread::Builder::new().name("fabd-watchdog".to_owned()).spawn(move || JobEngine::run_watchdog_loop(rounds)))?;
+        match &self.node_power {
+            Some(owner) => keep(&self.power, "power", node_power::NodePower::spawn(owner)),
+            None => Ok(()),
+        }
     }
 
     /// Start the bounded background node probe loop and runner probe pool (idempotent).
@@ -922,13 +907,13 @@ impl FabService {
         self.node_runner.close_watches();
     }
 
-    /// Start the periodic `fabd-node-gc` loop when a remote SSH executor is configured and
-    /// `node.gc_every_s > 0` (idempotent; never spawns SSH work in local-only unit tests).
+    /// Start the periodic `fabd-node-gc` loop: node passes when a remote SSH executor is configured and
+    /// `node.gc_every_s > 0` (never SSH work in local-only unit tests), the state root's retention round always (idempotent).
     pub fn start_node_gc_loop(&self) {
         let book = self.node_gc();
+        let nodes = self.node_runner.is_remote_enabled() && book.policy().gc_every_s > 0;
         if self.config.effective_scheduler_role() == SchedulerRole::Worker
-            || !self.node_runner.is_remote_enabled()
-            || book.policy().gc_every_s == 0 || book.is_stopped() || self.is_draining()
+            || book.is_stopped() || self.is_draining()
         {
             return;
         }
@@ -943,6 +928,7 @@ impl FabService {
             Arc::clone(&self.store),
             Arc::clone(&self.node_runner),
             self.node_power.as_ref().map(Arc::downgrade),
+            nodes, Arc::clone(&self.retention),
         ) {
             *slot = Some(handle);
         }
@@ -973,9 +959,46 @@ impl FabService {
         }
     }
 
+    /// `NodeProbeRunner::fence_left`.
+    pub(crate) fn fence_left_nodes(&self) -> Result<Vec<String>, FabError> { self.probe_runner.fence_left() }
+
     /// Run one bounded parallel probe sweep across all registered handled nodes.
     pub fn probe_once(&self) { self.probe_runner.probe_once(); }
     pub fn config(&self) -> &FabConfig { &self.config }
+
+    fn rpc_context<'a>(&'a self, gateway: Option<&'a Arc<crate::door_bridge::GatewayDaemon>>) -> RpcContext<'a> {
+        RpcContext {
+            config: &self.config,
+            store: &self.store,
+            policy: &self.policy,
+            engine: &self.engine,
+            sources: &self.sources,
+            storage: &self.storage,
+            worktree: &self.worktree,
+            land_bridge: self.land_bridge.as_ref(),
+            conn_accounting: &self.conn_accounting,
+            writes_under_way: &self.writes_under_way,
+            admission_closed: &self.admission_closed,
+            inventory_error: &self.inventory_error,
+            admission_reason: &self.admission_reason,
+            gateway,
+            node_power: self.node_power.as_ref(),
+            node_gc: &self.node_gc,
+            node_runner: &self.node_runner,
+        }
+    }
+
+    /// A value the fab settings file holds put in force as config.set's is (crate::site_settings); None: nothing sets the key any
+    /// more, so what reads it live reads its default.
+    pub(crate) fn put_site_setting(&self, key: &str, value: Option<Value>) -> Result<(), String> {
+        let Some(value) = value else {
+            let mut guard = self.store.lock().map_err(|_| "store lock poisoned".to_owned())?;
+            // Null, not absent: a live reader falls back from an absent key to the value this start read (live_setting).
+            guard.snapshot_mut().settings.insert(key.to_owned(), Value::Null);
+            return guard.commit().map_err(|e| e.message);
+        };
+        RpcDispatcher::put_setting(&self.rpc_context(None), key, value, None).map(|_| ()).map_err(|e| e.message)
+    }
     pub fn store(&self) -> Arc<Mutex<Box<dyn FabStore>>> { Arc::clone(&self.store) }
     pub fn engine(&self) -> Arc<JobEngine> { Arc::clone(&self.engine) }
     /// Install `owner` as this service's node power: `fab sleep`, `fab down`, `fab up` and `fab wake` answer through it.
@@ -1159,15 +1182,16 @@ impl FabService {
 
     /// Re-verify a connection's authenticating bridged key or bearer token on every RPC / mux call.
     fn verify_conn_cred(&self, cred: Option<&ConnCred>) -> Result<Option<String>, FabError> {
+        if cred.is_none() { return Ok(None); }
+        Self::cred_principal(self.store.lock().map_err(|_| FabError::internal("store lock poisoned"))?.as_ref(), cred)
+    }
+
+    fn cred_principal(store: &dyn FabStore, cred: Option<&ConnCred>) -> Result<Option<String>, FabError> {
         match cred {
-            Some(ConnCred::BridgedKey(kid)) => self
-                .principal_for_key_id(kid)?
-                .ok_or_else(|| FabError::unauthorized("this key is revoked"))
-                .map(Some),
-            Some(ConnCred::BearerToken(digest)) => self
-                .principal_for_token_sha256(digest)?
-                .ok_or_else(|| FabError::unauthorized("unknown or revoked credential"))
-                .map(Some),
+            Some(ConnCred::BridgedKey(kid)) => store.principal_for_key_id(kid).map(|p| Some(p.name.clone()))
+                .ok_or_else(|| FabError::unauthorized("this key is revoked")),
+            Some(ConnCred::BearerToken(digest)) => store.principal_for_token_sha256(digest).map(|p| Some(p.name.clone()))
+                .ok_or_else(|| FabError::unauthorized("unknown or revoked credential")),
             None => Ok(None),
         }
     }
@@ -1195,30 +1219,12 @@ impl FabService {
             return Err(FabError::draining(op, is_resend_safe(op, has_idempotency)));
         }
         let gw_ref = self.gateway.lock().ok().and_then(|g| g.clone());
-        let ctx = RpcContext {
-            config: &self.config,
-            store: &self.store,
-            policy: &self.policy,
-            engine: &self.engine,
-            sources: &self.sources,
-            storage: &self.storage,
-            worktree: &self.worktree,
-            land_bridge: self.land_bridge.as_ref(),
-            conn_accounting: &self.conn_accounting,
-            idempotency_gate: &self.idempotency_gate,
-            admission_closed: &self.admission_closed,
-            inventory_error: &self.inventory_error,
-            admission_reason: &self.admission_reason,
-            gateway: gw_ref.as_ref(),
-            node_power: self.node_power.as_ref(),
-            node_gc: &self.node_gc,
-            node_runner: &self.node_runner,
-        };
+        let ctx = self.rpc_context(gw_ref.as_ref());
         RpcDispatcher::dispatch_with_raw(&ctx, actor, op, params, raw_bytes)
     }
 
     /// Serve a single framed connection (1 `hello` + 1 `op` over `u32` BE frames).
-    pub fn serve_stream<S: Read + Write>(&self, stream: &mut S) -> Result<(), FabError> {
+    pub fn serve_stream<S: WireStream>(&self, stream: &mut S) -> Result<(), FabError> {
         self.serve_stream_with_slot(stream, None)
     }
 
@@ -1243,7 +1249,7 @@ impl FabService {
         Ok(actor)
     }
 
-    fn serve_wait_mux<S: Read + Write>(&self, stream: &mut S, actor: &str, cred: Option<&ConnCred>, params: Value, slot: Option<&AdmissionSlot>, principal_guard: &std::cell::RefCell<Option<BucketGuard>>) -> Result<(), FabError> {
+    fn serve_wait_mux<S: WireStream>(&self, stream: &mut S, actor: &str, cred: Option<&ConnCred>, params: Value, slot: Option<&AdmissionSlot>, principal_guard: &std::cell::RefCell<Option<BucketGuard>>) -> Result<(), FabError> {
         let (width, max_frame) = (self.config.wait_mux_max_jobs, self.config.max_frame_bytes);
         let conn_limit = self.config.max_connections_per_principal.min(self.config.max_connections.saturating_sub(1).max(1));
         if width == 0 { return Err(FabError::bad_request("job.wait.mux is disabled")); }
@@ -1261,68 +1267,123 @@ impl FabService {
             project.to_owned()
         };
         drop(principal_guard.borrow_mut().take());
-        if let Some(s) = slot { if !s.park() { return Err(stream_full()); } }
+        if let Some(s) = slot { if !s.park() { return Err(stream_full("waits", self.config.max_waits)); } }
         wire::write_frame(stream, &json!({"ok": true, "max_jobs": width}), max_frame)?;
-        while !self.is_draining() {
-            let Ok(frame) = wire::read_frame::<_, Value>(stream, 4096) else { break };
-            let op = frame.get("op").and_then(Value::as_str).unwrap_or("");
-            let Some(id) = frame.get("id").and_then(Value::as_u64).filter(|i| *i > 0) else { break };
-            if op == "cancel" { continue; }
-            if op != "wait" { break; }
-            if let Err(e) = self.verify_conn_cred(cred) {
-                let _ = wire::write_frame(stream, &json!({"id": id, "ok": false, "error": e.code.as_str(), "detail": e.message}), max_frame);
-                break;
+        let waiter = self.engine.job_feed().open();
+        let (inbox, mut reads) = (waiter.inbox(), stream.reader()?);
+        let reader = std::thread::Builder::new().name("fabd-wait-mux".to_owned()).spawn(move || {
+            while let Ok(frame) = wire::read_frame::<_, Value>(&mut reads, 4096) {
+                if !inbox.push(frame, width) { break; }
             }
-            let Some(job_id) = frame.get("job").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-                let _ = wire::write_frame(stream, &json!({"id": id, "ok": false, "error": "BAD_REQUEST", "detail": "missing job"}), max_frame);
-                continue;
-            };
-            // A job the mux's project cannot read, or no job at all, is DENIED here; a finished job past the store's load
-            // window is read from the store (policy authorize_job) and answered at once, as a loaded finished job is.
-            let auth = self.store.lock().map_err(|_| FabError::internal("store lock poisoned")).and_then(|g| {
-                self.policy.authorize_job(g.as_ref(), actor, "job.read", job_id, Some(&project))
-                    .map_err(|e| if e.code == ErrorCode::NotFound { FabError::forbidden("DENIED") } else { e })
-            });
-            let beyond = match auth {
-                Ok(beyond) => beyond,
-                Err(e) => { let _ = wire::write_frame(stream, &json!({"id": id, "ok": false, "error": e.code.as_str(), "detail": e.message}), max_frame); continue; }
-            };
-            if let Some(job) = beyond.and_then(|mut b| b.jobs.remove(job_id)) {
-                if wire::write_frame(stream, &json!({"id": id, "ok": true, "job": crate::server::job_doc(&job)}), max_frame).is_err() { break; }
-                continue;
+            inbox.end();
+        })?;
+        let served = self.hold_waits(stream, waiter, actor, cred, &project, conn_limit);
+        stream.end_reads();
+        let _ = reader.join();
+        served
+    }
+
+    /// The waits of one `job.wait.mux` stream, all held at once. Each turn takes the store lock once for all it has to
+    /// read, and between turns the stream sleeps: a waiting job costs a turn when it is asked for, when it changes and
+    /// when its timeout ends. Each turn judges the caller's key and standing again, and a change to them is a turn of its
+    /// own: a credential revoked ends the waits it holds. The stream ends with its caller, at a drain, or after `wait.max_ms` with no wait on it.
+    fn hold_waits<S: WireStream>(&self, stream: &mut S, mut waiter: job_feed::Waiter, actor: &str, cred: Option<&ConnCred>, project: &str, conn_limit: usize) -> Result<(), FabError> {
+        // Naming a job makes nobody its follower: `follower` comes with the first look that finds the caller may read it.
+        struct Member<'a> { job: String, seen: Option<u64>, until: Instant, follower: Option<engine::FollowerGuard<'a>>, _charge: BucketGuard }
+        let (width, max_frame, idle) = (self.config.wait_mux_max_jobs, self.config.max_frame_bytes, Duration::from_millis(self.config.job_wait_max_ms));
+        let mut members: BTreeMap<u64, Member<'_>> = BTreeMap::new();
+        let mut idle_until = Instant::now() + idle;
+        waiter.vouch(self.engine.lock_store()?.snapshot(), actor);
+        loop {
+            let turn = waiter.take(members.values().map(|m| m.until).min().unwrap_or(idle_until));
+            let now = Instant::now();
+            if turn.over || self.is_draining() || (members.is_empty() && turn.frames.is_empty() && now >= idle_until) { return Ok(()); }
+            let mut look: std::collections::BTreeSet<u64> = members.iter().filter(|(id, m)| m.until <= now || turn.ready.contains(*id)).map(|(id, _)| *id).collect();
+            let mut answers: Vec<(u64, Result<crate::store::JobRecord, FabError>)> = Vec::new();
+            for frame in turn.frames {
+                let Some(id) = frame.get("id").and_then(Value::as_u64).filter(|i| *i > 0) else { return Ok(()) };
+                match frame.get("op").and_then(Value::as_str) {
+                    Some("cancel") => { waiter.unwatch(id); members.remove(&id); look.remove(&id); }
+                    Some("wait") if !members.contains_key(&id) => {
+                        let Some(job) = frame.get("job").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                            answers.push((id, Err(FabError::bad_request("missing job"))));
+                            continue;
+                        };
+                        if members.len() >= width {
+                            answers.push((id, Err(FabError::new(ErrorCode::Backpressure, "wait.mux_max_jobs"))));
+                            continue;
+                        }
+                        let charge = match acquire_bucket(&self.conn_accounting, actor, Some(job), conn_limit) {
+                            Ok(g) => g,
+                            Err(e) => { answers.push((id, Err(e))); continue; }
+                        };
+                        let seen = frame.get("seen_revision").and_then(Value::as_u64);
+                        let timeout_ms = frame.get("timeout_ms").and_then(Value::as_u64).unwrap_or(self.config.job_wait_default_timeout_ms).min(self.config.job_wait_max_ms);
+                        members.insert(id, Member { job: job.to_owned(), seen, until: now + Duration::from_millis(timeout_ms), follower: None, _charge: charge });
+                        look.insert(id);
+                    }
+                    _ => return Ok(()),
+                }
             }
-            let wait_guard = match acquire_bucket(&self.conn_accounting, actor, Some(job_id), conn_limit) {
-                Ok(g) => g,
-                Err(e) => { let _ = wire::write_frame(stream, &json!({"id": id, "ok": false, "error": e.code.as_str(), "detail": e.message}), max_frame); continue; }
-            };
-            let seen = frame.get("seen_revision").and_then(Value::as_u64);
-            let timeout_ms = frame.get("timeout_ms").and_then(Value::as_u64).unwrap_or(self.config.job_wait_default_timeout_ms).min(self.config.job_wait_max_ms);
-            let res = self.engine.wait_job(job_id, seen, timeout_ms);
-            drop(wait_guard);
-            let reply = match res.and_then(|rec| {
-                self.verify_conn_cred(cred)?;
-                self.store.lock().map_err(|_| FabError::internal("store lock poisoned"))
-                    .and_then(|g| self.policy.ensure_credential_stands(g.as_ref(), actor))
-                    .map(|()| rec)
-            }) {
-                Ok(rec) => json!({"id": id, "ok": true, "job": crate::server::job_doc(&rec)}),
-                Err(e) => json!({"id": id, "ok": false, "error": e.code.as_str(), "detail": e.message}),
-            };
-            if wire::write_frame(stream, &reply, max_frame).is_err() { break; }
+            let mut stands = Ok(());
+            if !look.is_empty() || turn.ready.contains(&job_feed::CALLER) {
+                let guard = self.engine.lock_store()?;
+                stands = Self::cred_principal(guard.as_ref(), cred).and_then(|_| self.policy.ensure_credential_stands(guard.as_ref(), actor));
+                if stands.is_err() { look = members.keys().copied().collect(); } // a caller cut off loses every wait, and the stream
+                for id in look {
+                    let Some(m) = members.get_mut(&id) else { continue };
+                    let job_id = m.job.as_str();
+                    // A job the mux's project cannot read, or no job at all, is DENIED here; a finished job past the
+                    // store's load window is read from the store (policy authorize_job), as a loaded finished job is.
+                    let read = stands.clone().and_then(|()| self.policy.authorize_job(guard.as_ref(), actor, "job.read", job_id, Some(project)))
+                        .map_err(|e| if e.code == ErrorCode::NotFound { FabError::forbidden("DENIED") } else { e });
+                    let answer = match read {
+                        Err(e) => Err(e),
+                        Ok(beyond) => {
+                            match beyond.as_ref().unwrap_or(guard.snapshot()).jobs.get(job_id) {
+                                None => Err(FabError::forbidden("DENIED")),
+                                Some(job) if job.state.is_terminal() => {
+                                    if let Some(follower) = &mut m.follower { follower.terminal = true; }
+                                    Ok(job.clone())
+                                }
+                                Some(job) => {
+                                    m.follower.get_or_insert_with(|| self.engine.follow(job_id));
+                                    if m.seen == Some(job.revision) && m.until > now {
+                                        waiter.watch(guard.snapshot(), id, job_id, m.seen);
+                                        continue;
+                                    }
+                                    Ok(job.clone())
+                                }
+                            }
+                        }
+                    };
+                    answers.push((id, answer));
+                }
+            }
+            for (id, answer) in answers {
+                waiter.unwatch(id);
+                members.remove(&id);
+                let reply = match answer {
+                    Ok(job) => json!({"id": id, "ok": true, "job": crate::server::job_doc(&job)}),
+                    Err(e) => json!({"id": id, "ok": false, "error": e.code.as_str(), "detail": e.message}),
+                };
+                if wire::write_frame(stream, &reply, max_frame).is_err() { return Ok(()); }
+            }
+            if stands.is_err() { return Ok(()); }
+            if members.is_empty() { idle_until = Instant::now() + idle; }
         }
-        Ok(())
     }
 
     /// Serve a single framed connection with an optional shared accept-loop [`AdmissionSlot`].
     /// Long-poll ops (`job.wait`) park their slot in the wait pool so they never starve fast ops.
-    pub fn serve_stream_with_slot<S: Read + Write>(&self, stream: &mut S, slot: Option<&AdmissionSlot>) -> Result<(), FabError> {
+    pub fn serve_stream_with_slot<S: WireStream>(&self, stream: &mut S, slot: Option<&AdmissionSlot>) -> Result<(), FabError> {
         self.serve_stream_inner(stream, slot, None)
     }
 
     /// Serve a single bridged connection from `bridge.sock`: reads the forced-command handshake
     /// frame `{"op": "bridge", "key": "<key_id>"}` first, resolves and re-verifies the principal
     /// by `key_id` on hello and every op, ignoring caller-supplied `hello.token` and `request.auth`.
-    pub fn serve_bridge_stream_with_slot<S: Read + Write>(&self, stream: &mut S, slot: Option<&AdmissionSlot>) -> Result<(), FabError> {
+    pub fn serve_bridge_stream_with_slot<S: WireStream>(&self, stream: &mut S, slot: Option<&AdmissionSlot>) -> Result<(), FabError> {
         let frame: Value = wire::read_frame(stream, self.config.max_frame_bytes)?;
         let bridged_key = if frame.get("op").and_then(Value::as_str) == Some("bridge") {
             frame.get("key").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
@@ -1332,13 +1393,14 @@ impl FabService {
         self.serve_stream_inner(stream, slot, Some(bridged_key))
     }
 
-    fn serve_stream_inner<S: Read + Write>(&self, stream: &mut S, slot: Option<&AdmissionSlot>, bridged_key: Option<Option<String>>) -> Result<(), FabError> {
+    fn serve_stream_inner<S: WireStream>(&self, stream: &mut S, slot: Option<&AdmissionSlot>, bridged_key: Option<Option<String>>) -> Result<(), FabError> {
         let is_bridged = bridged_key.is_some();
         let (wire_cfg, writer_epoch, draining) = (self.config.wire_config(), self.writer_epoch()?, self.is_draining());
         let conn_limit = self.config.max_connections_per_principal.min(self.config.max_connections.saturating_sub(1).max(1));
         let mut features = vec!["proto:1".into(), "idempotency:fabd-canon/1".into(), "raw-streams".into(), "relay".into()];
-        if self.config.wait_mux_max_jobs > 0 { features.extend([WAIT_MUX_FEATURE.into(), WAIT_MUX_FOLLOW_FEATURE.into()]); }
+        if self.config.wait_mux_max_jobs > 0 { features.extend([WAIT_MUX_FEATURE.into(), WAIT_MUX_FOLLOW_FEATURE.into(), WAIT_MUX_HELD_FEATURE.into()]); }
         features.push(gate_calm::PLACEMENT_QUIET_FEATURE.into());
+        features.push(job_kinds::FEATURE.into());
         features.push(server::SUBMIT_FIELDS_CLOSED_FEATURE.into());
         if draining { features.push("draining".into()); }
         let mut refused_draining = false;
@@ -1388,7 +1450,7 @@ impl FabService {
                 let eff_proved = if is_bridged { None } else { proved_key };
                 let actor = self.resolve_wire_actor(eff_proved, eff_hello, claimed_actor)?;
                 if op == "job.wait" {
-                    if let Some(s) = slot { if !s.park() { return Err(stream_full()); } }
+                    if let Some(s) = slot { if !s.park() { return Err(stream_full("waits", self.config.max_waits)); } }
                     drop(principal_guard.borrow_mut().take());
                     if let Some(jid) = params.get("job").or_else(|| params.get("job_id")).and_then(Value::as_str) {
                         *principal_guard.borrow_mut() = Some(acquire_bucket(&self.conn_accounting, &actor, Some(jid), conn_limit)?);
@@ -1427,6 +1489,7 @@ impl FabService {
         let io = Some(Duration::from_millis(self.config.conn_io_timeout_ms));
         let full_io = Some(Duration::from_millis(self.config.full_refusal_timeout_ms));
         let max_frame = self.config.max_frame_bytes;
+        let max_calls = self.config.max_connections;
         let served = acceptor.serve_draining(
             move |slot, mut stream| {
                 if stream.set_read_timeout(io).is_err() || stream.set_write_timeout(io).is_err() || slot.peer() != Peer::Same { return; }
@@ -1435,7 +1498,7 @@ impl FabService {
             move |mut stream| {
                 if stream.set_read_timeout(full_io).is_err() || stream.set_write_timeout(full_io).is_err() { return; }
                 if wire::read_frame::<_, Value>(&mut stream, max_frame).is_ok() && wire::read_frame::<_, Value>(&mut stream, max_frame).is_ok() {
-                    let _ = wire::write_frame(&mut stream, &stream_full().to_wire_json(), max_frame);
+                    let _ = wire::write_frame(&mut stream, &stream_full("calls", max_calls).to_wire_json(), max_frame);
                 }
             },
             move |mut stream, peer, remaining| {
@@ -1484,6 +1547,7 @@ impl FabService {
         let io = Some(Duration::from_millis(self.config.conn_io_timeout_ms));
         let full_io = Some(Duration::from_millis(self.config.full_refusal_timeout_ms));
         let max_frame = self.config.max_frame_bytes;
+        let max_calls = self.config.max_connections;
         let served = acceptor.serve_draining(
             move |slot, mut stream| {
                 if stream.set_read_timeout(io).is_err() || stream.set_write_timeout(io).is_err() {
@@ -1504,7 +1568,7 @@ impl FabService {
                 }
                 if wire::read_frame::<_, Value>(&mut stream, max_frame).is_ok() {
                     let _ =
-                        wire::write_frame(&mut stream, &stream_full().to_wire_json(), max_frame);
+                        wire::write_frame(&mut stream, &stream_full("calls", max_calls).to_wire_json(), max_frame);
                 }
             },
             move |mut stream, peer, remaining| {
@@ -1564,8 +1628,11 @@ impl Drop for FabService {
     }
 }
 
-fn stream_full() -> FabError {
-    FabError::new(ErrorCode::Backpressure, "stream.max_connections")
+fn stream_full(pool: &str, limit: usize) -> FabError {
+    // The refused slot saw a full pool. A later counter read can race a release.
+    // Keep the exact detail: older clients match it to decide whether to retry.
+    FabError::with_details(ErrorCode::Backpressure, "stream.max_connections",
+        json!({ "pool": pool, "held": limit, "limit": limit }))
 }
 
 fn drain_wait_s(remaining: Duration) -> u64 {

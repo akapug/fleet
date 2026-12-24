@@ -220,11 +220,12 @@ checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
 name = "fleetd-actuators"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64ct",
  "fleetd-bones",
  "fleetd-infra",
+ "fleetd-land",
  "fleetd-seats",
  "fleetd-store",
  "rusqlite",
@@ -234,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-bones"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fleetd-infra",
  "serde",
@@ -243,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-chat"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fleetd-infra",
  "fleetd-seats",
@@ -255,10 +256,12 @@ dependencies = [
 
 [[package]]
 name = "fleetd-console"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
+ "fleetd-bones",
  "fleetd-chat",
  "fleetd-infra",
+ "fleetd-land",
  "fleetd-seats",
  "fleetd-store",
  "fleetd-tasks",
@@ -270,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-fab"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fleetd-infra",
  "fleetd-judge",
@@ -283,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-front"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fleetd-actuators",
  "fleetd-bones",
@@ -295,6 +298,7 @@ dependencies = [
  "fleetd-housekeeping",
  "fleetd-infra",
  "fleetd-judge",
+ "fleetd-land",
  "fleetd-planner",
  "fleetd-release",
  "fleetd-seats",
@@ -310,11 +314,12 @@ dependencies = [
 
 [[package]]
 name = "fleetd-gates"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fleetd-bones",
  "fleetd-infra",
  "fleetd-judge",
+ "fleetd-land",
  "fleetd-release",
  "fleetd-store",
  "fleetd-tasks",
@@ -324,24 +329,24 @@ dependencies = [
 
 [[package]]
 name = "fleetd-hooks"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
- "fleetd-gates",
- "fleetd-housekeeping",
  "fleetd-infra",
+ "fleetd-land",
  "fleetd-seats",
  "fleetd-store",
  "fleetd-tasks",
  "rquickjs-sys",
+ "rusqlite",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "fleetd-housekeeping"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -355,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-infra"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64ct",
  "blake3",
@@ -363,6 +368,8 @@ dependencies = [
  "fleetd-infra",
  "libc",
  "regex-lite",
+ "ring",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2",
@@ -373,19 +380,30 @@ dependencies = [
 
 [[package]]
 name = "fleetd-judge"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fleetd-infra",
  "serde_json",
 ]
 
 [[package]]
+name = "fleetd-land"
+version = "0.1.5"
+dependencies = [
+ "fleetd-infra",
+ "fleetd-store",
+ "proc-macro2",
+ "ruzstd",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fleetd-planner"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
- "fleetd-front",
  "fleetd-infra",
  "fleetd-seats",
  "fleetd-store",
@@ -397,11 +415,13 @@ dependencies = [
 
 [[package]]
 name = "fleetd-release"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fleetd-bones",
+ "fleetd-chat",
  "fleetd-console",
  "fleetd-infra",
+ "fleetd-land",
  "fleetd-seats",
  "fleetd-store",
  "serde",
@@ -410,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-seats"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fleetd-bones",
  "fleetd-infra",
@@ -425,13 +445,10 @@ dependencies = [
 
 [[package]]
 name = "fleetd-store"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64ct",
- "fleetd-bones",
- "fleetd-fab",
  "fleetd-infra",
- "fleetd-seats",
  "once_cell",
  "rusqlite",
  "serde",
@@ -440,15 +457,15 @@ dependencies = [
 
 [[package]]
 name = "fleetd-tasks"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
- "fleetd-front",
  "fleetd-infra",
  "fleetd-planner",
  "fleetd-seats",
  "fleetd-store",
+ "fleetd-tasks",
  "serde",
  "serde_json",
 ]
@@ -678,6 +695,12 @@ dependencies = [
  "rustls-pki-types",
  "untrusted",
 ]
+
+[[package]]
+name = "ruzstd"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
 
 [[package]]
 name = "semver"

@@ -8,7 +8,9 @@ For a [source build](#what-you-need), skip the release installer.
 - **Without a network, or from a private page.** Put `install` and your platform's archive (`fleet-linux-x86_64.tar.gz` or `fleet-darwin-arm64.tar.gz`) in one folder and run `sh install` there.
 - **Start at login (Linux only).** `sh install --service` writes two systemd user units. It doesn't start them. For the quickstart, save the printed `systemctl` command for later: step 5 needs you to restart the server in the practice checkout. If you already started the Fleet service, stop it with `systemctl --user stop` and the unit name the installer printed before section 4. After the demo, with the foreground server stopped, run the saved command to enable the services.
 
-  The service doesn't know your project, so `fleet land` is refused. Run `systemctl --user edit fleet-fleetd-current.service`, add the lines below with your checkout's full path, then run `systemctl --user restart fleet-fleetd-current.service`.
+  With one registered project the service needs no edit. After `fleet projects add`, run `systemctl --user restart fleet-fleetd-current.service`: the server finds that project when it starts, and `fleet land` works there.
+
+  With more than one registered project, name the one whose changes the server lands; until you do, `fleet land` is refused with `binding absent`. Run `systemctl --user edit fleet-fleetd-current.service`, add the lines below with that checkout's full path, then run `systemctl --user restart fleet-fleetd-current.service`.
 
   ```ini
   [Service]
@@ -16,7 +18,7 @@ For a [source build](#what-you-need), skip the release installer.
   ExecStart=%h/.fleet/_global/artifacts/fleet/runtime/live/bin/fleetd --registry-binding-home /full/path/to/checkout
   ```
 
-  Keep the empty `ExecStart=` line: without it systemd refuses the service. We tested this command line and had systemd check the file, but we have not run the finished service.
+  Keep the empty `ExecStart=` line: without it systemd refuses the service.
 
 Paste the three printed `export` lines into **both terminals**. Start at [section 4](#4-start-the-server).
 
@@ -24,7 +26,7 @@ Paste the three printed `export` lines into **both terminals**. Start at [sectio
 
 Fleet doesn't look for new releases by itself. `fleet --version` says which one you have and [the release page](https://github.com/akapug/fleet/releases) lists them all.
 
-1. Run `fleet-upgrade` for the newest release. You can leave `fleetd` and Fab running. If the shell can't find it, paste the three `export` lines from [section 3](#3-set-up-your-shell) first.
+1. Run `fleet-upgrade` for the newest release. You can leave `fleetd` and Fab running. If the shell can't find it, paste the three `export` lines from [section 3](#3-set-up-your-shell) first. A Fleet built from source has no `fleet-upgrade`: in your clone, run `git pull` and `sh scripts/install` instead, then go on with step 2.
 2. Restart the server. Press Ctrl-C in its terminal and start it again with the same command as before. If you use the login service, run `systemctl --user restart fleet-fleetd-current.service`.
 3. Restart Fab once its jobs have ended. Stop its process as [Remove it](#remove-it) shows, then run `fab init-local` in your project.
 4. Run `fleet-upgrade` once more. It changes nothing now, and it names the server or Fab if one still runs the old release.
@@ -61,7 +63,7 @@ Run `cv index` again every 15 to 30 minutes (a systemd user timer or cron entry)
 
 ### macOS notes
 
-We ran 0.1.4 on one Mac (Apple silicon, macOS 27.0.1): the installer, the server, the console, chat and one local Fab job. We didn't run it on an Intel (`x86_64`) Mac or in a Fab network with a Mac in it. The rest is the same program as on Linux: tasks, lanes, hook rules, melds, landing and the list of running agents. To start an agent, install Orca, tmux or herdr first: macOS comes with none of them, and the only agent setup tested on a Mac so far is OpenCode in tmux. The installer uses macOS's built-in `shasum -a 256` when `sha256sum` is absent.
+We ran 0.1.5 on one Mac (Apple silicon, macOS 27.0.1): the installer, the server, the console, chat, one local Fab job and the update from 0.1.4. We have also run OpenCode in tmux and a single Claude Code seat on Apple silicon (hooks, chat, `headless` print-mode turns and live agent tracking). We haven't run any release on an Intel (`x86_64`) Mac or in a Fab network with a Mac in it. The rest is the same program as on Linux. For interactive agent windows, install Orca, tmux or herdr first: macOS comes with none of them (`headless` runs non-interactive print-mode turns without one). Everything else works without one. The installer uses macOS's built-in `shasum -a 256` when `sha256sum` is absent.
 
 These limitations apply on macOS:
 
@@ -69,6 +71,7 @@ These limitations apply on macOS:
 - Fab jobs on a Mac run without memory or CPU limits and without a sandbox. A command that needs one of these Linux features answers `Unsupported` and names it.
 - Fleet can't read how loaded a Mac is. `fleet seat list`, `status`, `where` and `relaunch` still work there.
 - `tmux` is not preinstalled on stock macOS (`brew install tmux` if you are not using Orca or herdr).
+- Claude Code's native macOS installer puts `claude` in `~/.local/bin/claude`, which is not in macOS's default `PATH`; add `~/.local/bin` to `PATH` or point `seats.claude_exe` at the installed binary. The `headless` window host closes standard input, so use it for print-mode (`-p`) turns and use Orca, tmux or herdr for interactive Claude Code sessions.
 - Keep Fleet's folders in a short path: the full path of its socket file can have at most 103 bytes. Use real paths without links for `FLEET_HOME` and `--config-home`, for example `/private/tmp`, not `/tmp`.
 - To check the sign-in of `agy`, `devin`, `grok` or `opencode`, Fleet needs the `timeout` program. Install it with `brew install coreutils`.
 
@@ -82,10 +85,12 @@ git clone https://github.com/akapug/fleet.git && cd fleet
 
 **Recommended:** run `sh scripts/install` here. It builds and stages Fleet and prints the three lines in [section 3](#3-set-up-your-shell). Paste them into both terminals, then go to [section 4](#4-start-the-server).
 
+**Fleet looks after this clone.** A server built from source fetches the clone's remote every 5 minutes and moves its `main` forward. If the clone has no changes and its branch is already on the remote, Fleet also switches the clone back to `main`. Work you haven't committed or pushed stays as it is. To stop this: `fleet settings set shared_ff.interval_s 0 --because "I update it myself"`.
+
 **By hand instead:** from the same checkout, run:
 
 ```sh
-( cd rust && cargo build --locked -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+( cd rust && cargo build --locked --features fleetd-infra/text-compiled-in -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
 ```
 
 The first build downloads Rust packages from crates.io. It takes two to four minutes on a large machine and longer on a laptop. The Go command line needs no downloads.
@@ -115,7 +120,7 @@ Keep this layout: `live` points to `releases/<full commit>`, with `bin/fleetd` a
 
 `stage-fleetd` builds the command line and copies it, the server, Fab, the hook rules and the guides into a temporary folder. If staging fails, stop here. The block leaves `live` alone and never replaces an existing release.
 
-The messages `this release ships no lander` and `this release ships no bin/fab-gate-mint` refer to optional tools for building Fleet itself. They are expected here. You can still test and push your changes with `fleet land`.
+A message that `bin/fab-gate-mint` is missing refers to an optional tool for building Fleet itself. It is expected here. You can still test and push your changes with `fleet land`.
 
 To upgrade, pull, build and run this step again, then restart the server. To go back, point `live` at the earlier folder and restart.
 
@@ -137,9 +142,8 @@ Start the server in **terminal 1** and leave it running:
 fleetd
 ```
 
-**Wait for this line in terminal 1** before you type in terminal 2: `fleetd: console http://fleet-HOST.localhost:7433/`, with your computer's name for HOST. The first start creates the administrator key. It can take a minute on a slow machine. If you type too early, commands stop with `Fleet has not run here yet: start fleetd first`. Your install is fine: wait for the line and run the command again. The screen stays short: everything else `fleetd` says is in `~/.fleet/_global/fleetd-front/fleetd.log`, and the run before it is kept beside it.
-
-Open the address in that line to see the console. If the port is busy, the line says `fleetd: console not served` and the server still runs without the console. In terminal 2, choose a free port, for example `fleet settings set console.port 7434 --because "7433 is busy"`. Restart `fleetd` and use the new port.
+**Wait for this line in terminal 1** before you type in terminal 2: `fleetd: console http://fleet-HOST.localhost:7433/`, with your computer's name for HOST. The first start creates the administrator key. It can take a minute on a slow machine, and shows nothing until it is ready. It then also names its log, `~/.fleet/_global/fleetd-front/fleetd.log`, where every other line goes; the run before it is kept beside it. If you type too early, commands stop with `Fleet has not run here yet: start fleetd first`. Your install is fine: wait for the line and run the command again.
+Open the address in that line to see the console. If the port is busy, the line says `fleetd: console not served` and the server still runs without the console. In terminal 2, choose a free port, for example `fleet settings set console.port 7434 --because "7433 is busy"`. Restart `fleetd` and use the new port. To choose the port before the very first start, when `fleet settings` can't answer yet, write it into the settings file yourself: `mkdir -p ~/.fleet/_global && [ ! -e ~/.fleet/_global/settings.json ] && echo '{"console.port": 7434}' > ~/.fleet/_global/settings.json`.
 
 **To try a reviewed change**, go to [quickstart step 2](../README.md#quickstart) in **terminal 2**. Start with the chat commands, not a second `fleetd`. Steps 3–4 create a practice project and run a local Fab job without an agent. In step 5 two agents change the README, review it, then test and push the change to the practice project's `main` branch. Fleet calls that last step *landing*. You do not need to add the same seats or set up Fab again below.
 
@@ -150,6 +154,8 @@ For a single agent, install one of these window hosts and choose where the windo
 - [Orca IDE](https://github.com/stablyai/orca): the default. Open it and enable its `orca-ide` shell launcher. No Fleet setting is needed.
 - [tmux](https://github.com/tmux/tmux): `fleet settings set seats.pane_host tmux --because "I use tmux"`.
 - [herdr](https://github.com/herdrdev/herdr): start herdr first, then run `fleet settings set seats.pane_host herdr --because "I use herdr"`.
+
+To compare running everything on one laptop against connecting a thin client to an always-on box (each with Orca, herdr, or tmux) and see the memory budgets for each side, read [Thin client, always-on box, and laptop-only setups](thin-client-and-box.md).
 
 Install [Claude Code](https://code.claude.com/docs/en/setup) and read [Security and privacy](../README.md#security-and-privacy) first: agents start with permission prompts off. In terminal 2, work inside the project you want the agent to change, **not the Fleet source checkout**. It needs a Git remote and a commit. Skip the first line if you already registered the practice project. `fleet projects add` is an authenticated call: it proves with the key `FLEETD_KEY_FILE` names (the export from step 3, `~/.fleet/_global/fleetd-front/admin-key.json`, created when `fleetd` first starts). In a script or any shell without a terminal that does not read your shell profile, export `FLEETD_KEY_FILE` first or pass `--key-file PATH`; otherwise the client stops before any call with `no seat key (pass --key-file or set FLEETD_KEY_FILE)`, and a key that does not prove itself stops with `authentication_required: this call needs a seat key`:
 
@@ -224,15 +230,17 @@ unset FABD_SOCKET FABD_TOKEN_FILE
 fab test -- sh -c 'echo hello from fab; ls'
 ```
 
-The last line ends with `hello from fab`, your files and `exit=0`. Agents in this project can now use `fab test` too.
+The last line ends with `hello from fab`, your files and `exit=0`. The path after `LOG:` is in Fab's own folder on the machine that ran the job: read the log with `fab logs JOB`. Agents in this project can now use `fab test` too.
 
 ## 7. Set up landing
 
 For the practice project, [quickstart step 5](../README.md#quickstart) takes you from a passing Fab job to checking the change on `origin/main`.
 
-For your own project, restart `fleetd` with `--registry-binding-home "$PWD"` from the registered main checkout. If you use the login service, [give it the checkout's path](#other-ways-to-install) instead. The server must be able to push without a prompt. [Set the test command, test files and reviewed commit](landing.md#set-it-up-once) before landing. Review changes to the test files: the lane's copies run.
+For your own project, restart `fleetd` with `--registry-binding-home "$PWD"` from the registered main checkout. If you use the login service, [give it the checkout's path](#other-ways-to-install) instead. The server must be able to push without a prompt. [Set the test command, test files and reviewed commit](landing.md#set-it-up-once) before landing. Review changes to the test files: with that test command, the lane's copies run.
 
 From a lane with committed work, preview with `fleet land`. Run `fleet land --apply` to test and push to `main` on success. Look for `REPO GATE PASS` (or `REPO GATE REUSED` for an earlier passing result), then `LANDED`.
+
+**Optional: a guard on commits and pushes.** `fab work install-guard --apply`, run in the project's main folder, adds Git hooks that refuse a commit holding one of your private strings, a key or token they recognize, a conflict marker, or another author than the one Git is set to now. After each commit of an agent they add a local Git note that names its session (`work.commit_notes`). Before you run it, create `~/.fleet/_global/private-needles.txt` with one private string per line, or point `FAB_PRIVATE_NEEDLES` at your list. A missing file blocks commits; leave it empty only if you have no private strings to check. `CANNOT TELL (exit 2)` about a names table is expected, and the commit goes on. A push isn't searched for these. [Take the hooks out](#remove-it) before you remove Fleet.
 
 ## Pack your own release
 
@@ -287,11 +295,26 @@ systemctl --user daemon-reload
 | `~/.gemini/config/hooks.json` | an agent of that program is added or starts | delete the entry named `fleet` |
 | `~/.gemini/config/rules/fleet-seat-guide.md` | an agent of that program starts, and at each upgrade | `rm ~/.gemini/config/rules/fleet-seat-guide.md` |
 | `~/.grok/rules/fleet-seat-guide.md` | an agent of that program starts, and at each upgrade | `rm ~/.grok/rules/fleet-seat-guide.md` |
-| `~/.gemini/antigravity-cli/settings.json` | an agent of that program is added or starts: its project folder is marked as trusted | delete your agents' folders from the list |
-| `~/.grok/trusted_folders.toml` | an agent of that program is added or starts: its project folder is marked as trusted | delete your agents' folders from the list |
+| `~/.gemini/antigravity-cli/settings.json` | an agent of that program starts: its project folder is marked as trusted | delete your agents' folders from the list |
+| `~/.grok/trusted_folders.toml` | an agent of that program starts: its project folder is marked as trusted | delete your agents' folders from the list |
 | `~/.gemini/config/skills` | an agent of that program starts, and at each upgrade, only where you have no `skills` there: a link to Fleet's skills | `rm ~/.gemini/config/skills` if it is a link into `~/.fleet` |
 | `~/.claude/skills` | an agent of that program starts, and at each upgrade, only where you have no `skills` there: a link to Fleet's skills | `rm ~/.claude/skills` if it is a link into `~/.fleet` |
-| `<project>/.git/config` | `fleet projects add --apply` | `git config --unset fab.trunkRef; git config --unset fab.trunkRemote` in the project |
-| `~/.trash` | cleanup moves old logs and finished work here and deletes nothing | look through `gcloop`, `work-gc` and `fleet-disk` in it, then delete them (to stop it: `gcloop.enabled`) |
+| `<project>/.git/config` | `fleet projects add --apply`, and each lane an agent claims | `git config --unset fab.trunkRef; git config --unset fab.trunkRemote` in the project; `git branch -D lane/NAME` takes a lane's lines out with its branch |
+| `~/.config/orca/claude-profiles/*` | only once you turn `precompute.force_all_homes` on, then every few minutes, in each Claude account Orca keeps, also one that no agent of yours uses: one flag in its `.claude.json` | nothing: it is Claude Code's own cache, and Claude Code fetches it again (to stop it: `precompute.force_all_homes`) |
+| `~/.trash` | cleanup moves old logs and finished work here and deletes nothing | look through `gcloop`, `work-gc` and `fleet-disk` in it, then delete them; the setting stops the server's own cleanup, not a `fab work gc --apply` you run (to stop it: `gcloop.enabled`) |
+| `<mount>/.fleet-trash` | the same cleanup, for a file on another disk or mount: the folder is at the top of that mount | look through it, then delete it (to stop it: `gcloop.enabled`) |
+| `~/corpus-archive` | only when you run `fleet corpus backup`: copies of your agents' transcripts and your own | delete it if you do not want the copies |
+| `~/.cache/fleet/config-backups` | Fleet changes a settings file of an agent program: copies of the file as it was before | delete it if you do not want the copies |
+| `~/.local/bin/agent` | only when it is a broken link into `~/.grok`: it then leads to Grok's own `agent` again | nothing: it is Grok's link (to stop it: `incidents.effects_enabled`) |
 
-**Uninstalling?** Back up anything you need first. If Fleet's hooks are in your own Claude Code settings (0.1.2 could add them, and so does a folder you list in `door.hook_homes`), take them out while the server still runs: `fleet seat supervise --remove-hooks ~/.claude` shows what would go, and `--apply` at the end does it. Your own hooks stay. A `settings.json.fleet-backup` beside the file is a copy Fleet made before it wrote there; 0.1.2 made none. Removing `~/.fleet`, `~/.fab` and `~/.local/share/fabd` erases chat, tasks and keys. Also remove the command line's cache folder: `~/.cache/fleet` on Linux (`$XDG_CACHE_HOME/fleet` if you set `XDG_CACHE_HOME`) or `~/Library/Caches/fleet` on macOS. Remove unwanted Git worktrees in `<project>-wt` with `git worktree remove` and remove the three `export` lines from your shell profile.
+In Orca, Fleet can leave a workspace for `~/.fleet/orca-panes` and a short note under a project's name: remove both in Orca. `fleet land --apply` also keeps the test results of what it pushed in the project's `.git/fleet-push-verdicts`. You can delete that folder.
+
+**Uninstalling?** Back up anything you need first. If Fleet's hooks are in your own Claude Code settings (0.1.2 could add them, and so does a folder you list in `door.hook_homes`), take them out while the server still runs: `fleet seat supervise --remove-hooks ~/.claude` shows what would go, and `--apply` at the end does it. Your own hooks stay. A `settings.json.fleet-backup` beside the file is a copy Fleet made before it wrote there; 0.1.2 made none. Removing `~/.fleet`, `~/.fab` and `~/.local/share/fabd` erases chat, tasks and keys. Take any config backup you still need out of the folder named above. Then remove the command line's cache folder: `~/.cache/fleet` on Linux (`$XDG_CACHE_HOME/fleet` if you set `XDG_CACHE_HOME`) or `~/Library/Caches/fleet` on macOS. Fleet locks the folder of each lane in `<project>-wt`: copy out what you still need, then `git worktree remove -f -f FOLDER` deletes it with every change you did not commit. Remove the three `export` lines from your shell profile.
+
+**Did you arm the guard with `fab work install-guard`?** Its hooks stay in the project, and without Fleet they refuse every commit and push. In each such project's main folder, take them out. Hooks of your own that the guard kept come back:
+
+```sh
+( cd .git/hooks && chmod u+w . && grep -l '^# fab work managed hook:' * | xargs rm -f
+  for f in *.fab-user; do [ ! -e "$f" ] || mv "$f" "${f%.fab-user}"; done )
+git config --unset fab.guard.profile
+```

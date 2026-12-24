@@ -42,14 +42,20 @@ pub struct ShellMeta<'a> {
     /// Only for pages served directly over HTTP on the tailnet listener.
     pub tailnet_http: bool,
     pub hub_https: Option<&'a str>,
+    /// Why there is no `hub_https`, in a few words after "HTTPS is off:" on the plaintext tailnet page.
+    pub https_off: &'a str,
     pub stamp: Option<Stamp>,
     pub beacon: Option<&'a str>,
     pub mentions: usize,
     pub badges: &'a [(&'a str, &'a str)],
+    /// The theme chosen in this browser; empty: `console.theme`.
+    pub theme: &'a str,
+    /// Why a signed-in owner's buttons are not all here, and what to do.
+    pub missing: Option<&'a str>,
     /// Present only on a console with an approving device lookup.
     pub window_ttl: Option<u64>,
-    /// Approving device name and the window's original expiry.
-    pub approved_window: Option<(&'a str, u64)>,
+    /// Approving device name and the window's original expiry; no expiry: until he signs out.
+    pub approved_window: Option<(&'a str, Option<u64>)>,
 }
 
 /// Options controlling one HTML page render.
@@ -65,6 +71,8 @@ pub struct RenderOptions<'a> {
     /// Unread and @mention totals: `data-unread`, the `<title>(n in chat) ` beacon and the mention favicon dot.
     pub beacon: (u64, u64),
     pub extras: &'a [&'a Page],
+    pub push_key: Option<&'a str>,
+    pub card: Option<&'a str>,
 }
 
 /// A count as people read it: past 99 it is only "many".
@@ -101,33 +109,36 @@ fn break_url(s: &str) -> String {
     out
 }
 
+fn hub_on_you(base: &str, card: Option<&str>) -> String {
+    match card {
+        Some(card) => format!("{base}/on-you?card={card}"),
+        None => format!("{base}/on-you"),
+    }
+}
+
+/// What a reader on a device nobody added can do next.
+const ANSWER_FROM: &str = "To answer, open this page on a phone or laptop that is already added, in its own browser. To answer from this device, ask an agent to add it as yours.";
+
 /// The card above a page for a reader who is not signed in: what signing in allows, and the one way to do it from here.
-pub(crate) fn sign_in_card(entry: Entry<'_>) -> String {
+pub(crate) fn sign_in_card(entry: Entry<'_>, card: Option<&str>) -> String {
     let body = match entry {
         Entry::Device => "<h2>Sign in to answer</h2><p>You can look around, and nothing here changes until you do. Signing in lets this device answer questions and change settings.</p>\
             <button type=\"button\" data-win id=\"owner-device-sign-in\">Sign in on this device</button><noscript><p class=\"sub\">The button needs JavaScript, which is off in this browser.</p></noscript>".to_owned(),
-        Entry::Viewer => return r#"<section class="signin compact"><p><strong>You can look around here, but not answer.</strong> Open this page in an added laptop or phone’s own browser to answer.</p></section>"#.to_owned(),
-        Entry::Unidentified(why) => return format!(r#"<section class="signin compact"><p><strong>You can look around here, but not answer.</strong></p><details><summary>Why</summary><p>Fleet could not identify this device on the tailnet: {}.</p></details></section>"#, esc(why)),
+        Entry::Viewer => return format!(r#"<section class="signin compact"><p><strong>You can look around here, but not answer.</strong> {ANSWER_FROM}</p></section>"#),
+        Entry::Unidentified(why) => return format!(r#"<section class="signin compact"><p><strong>You can look around here, but not answer.</strong> {ANSWER_FROM}</p><details><summary>Why</summary><p>Fleet could not identify this device on the tailnet: {}.</p></details></section>"#, esc(why)),
         Entry::Unproven(worker) => return format!(r#"<section class="signin compact"><p><strong>You can look around here, but not answer.</strong></p><details><summary>How to fix it</summary><p>Fleet cannot yet tell this device from one of its worker machines. Reading only: Fleet can’t rule out that this device is the Fab worker <code>{}</code>. Reload after its Tailscale ID is verified and listed in <code>console.worker_devices</code>.</p></details></section>"#, esc(worker)),
         Entry::Hub(base, None) => {
-            let url = format!("{base}/on-you");
+            let url = hub_on_you(base, card);
             let (href, text) = (esc(&url), break_url(&url));
             format!(r#"<h2>Sign in to answer</h2><p>This window is drawn on the hub, the computer fleet runs on, so it only reads. Open <a href="{href}" rel="noreferrer">{text}</a> in your laptop’s or phone’s own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there.</p>"#)
         }
         Entry::Hub(base, Some(ttl)) => {
-            let url = format!("{base}/on-you");
+            let url = hub_on_you(base, card);
             let (href, text) = (esc(&url), break_url(&url));
-            let duration = match ttl {
-                3600 => "1 hour".to_owned(),
-                n if n % 3600 == 0 => format!("{} hours", n / 3600),
-                60 => "1 minute".to_owned(),
-                n if n % 60 == 0 => format!("{} minutes", n / 60),
-                1 => "1 second".to_owned(),
-                n => format!("{n} seconds"),
-            };
+            let span = match ttl { 0 => window_span(0), n => format!("for {}", window_span(n)) };
             // One line and its button, above every page: what happens after the press is said after the press.
-            return format!(r#"<section class="signin window"><div class="windows" id="hub-window"><p role="status">Approve this window from your phone or laptop to write here for {duration}.</p>
-                <button type="button" data-win id="ask-window">Request approval</button><button type="button" data-win id="check-window" hidden>Check approval</button><span class="remaining"></span>
+            return format!(r#"<section class="signin window"><div class="windows" id="hub-window"><p role="status">Press <strong>Request approval</strong>, then approve this window from your phone or laptop to write here {span}.</p>
+                <button type="button" data-win id="ask-window">Request approval</button><button type="button" data-win id="use-window" hidden>Use my approved window here</button><button type="button" data-win id="check-window" hidden>Check approval</button><span class="remaining"></span>
                 <details><summary>How it works</summary><p>This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="{href}" rel="noreferrer">{text}</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
         }
         Entry::Here => r#"<h2>Sign in to answer</h2><p>You can look around, and nothing here changes until you do. Run <code>fleet door</code> <button type="button" data-win id="copy-door">Copy command</button> in a terminal on this computer and open the private link it prints in this browser. Anyone with that link can sign in, so don’t share it.</p>"#.to_owned(),
@@ -135,16 +146,45 @@ pub(crate) fn sign_in_card(entry: Entry<'_>) -> String {
     format!("<section class=\"signin\">{body}</section>")
 }
 
+/// How long an approved window may write, in words; 0 is no time at all.
+pub(crate) fn window_span(ttl: u64) -> String {
+    match ttl {
+        0 => "until you sign out".to_owned(),
+        3600 => "1 hour".to_owned(),
+        n if n > 86_400 && n % 86_400 == 0 => format!("{} days", n / 86_400),
+        n if n % 3600 == 0 => format!("{} hours", n / 3600),
+        60 => "1 minute".to_owned(),
+        n if n % 60 == 0 => format!("{} minutes", n / 60),
+        1 => "1 second".to_owned(),
+        n => format!("{n} seconds"),
+    }
+}
+
+/// Said to the owner's own device alone: the workers whose device nobody stated, which it was admitted beside.
+pub(crate) fn unmapped_note(workers: &[String]) -> String {
+    if workers.is_empty() { return String::new(); }
+    let names: Vec<String> = workers.iter().map(|w| format!("<code>{}</code>", esc(w))).collect();
+    format!("<details class=\"sub\"><summary>A worker machine is not identified</summary><p>Fleet does not know which device is the Fab worker {}, so it refuses only a device of that name. List its Tailscale ID in <code>console.worker_devices</code>.</p></details>", names.join(", "))
+}
+
 /// The line that says this browser is signed in, on what, and the way out. `device` is the device's network name; without
 /// one the reader is on the computer fleet runs on, and `controls` is the page that signs out.
-pub(crate) fn signed_in_line(device: Option<&str>, controls: Option<&str>) -> String {
+pub(crate) fn signed_in_line(device: Option<&str>, away: Option<&str>) -> String {
     let name = device.map_or_else(|| "this computer".to_owned(), |d| esc(d.split('.').next().unwrap_or(d)));
     let mut out = format!("<p class=\"me\">Signed in on <b>{name}</b>. You can answer and change things here.");
-    if device.is_some() { out.push_str(" <button type=\"button\" id=\"owner-sign-out\">Sign out</button>"); }
-    if let Some(href) = controls {
-        let _ = write!(out, " <a href=\"{}\">{}</a>", esc(href), if device.is_some() { "More controls" } else { "Controls and sign out" });
-    }
     out.push_str("</p>");
+    if let Some(state) = away.filter(|s| matches!(*s, "away" | "present")) {
+        let (says, to, word) = if state == "away" {
+            ("You are here. Agents still work as if you were away.", "back", "Tell them I’m back")
+        } else {
+            ("You are here, and agents know it.", "away", "I’m going away")
+        };
+        let _ = write!(
+            out,
+            r#"{}<span>{says}</span> <button name="action" value="{to}" data-busy="Saving…">{word}</button>{}"#,
+            crate::press::form("/api/owner/posture", "posture", &serde_json::json!({})), crate::press::END,
+        );
+    }
     if device.is_some() {
         out.push_str(r#"<details class="windows" id="device-windows"><summary data-win>Windows</summary>
             <p>Compare the code and address with the window on the hub. Decline if either differs or you didn’t ask.</p>
@@ -154,13 +194,37 @@ pub(crate) fn signed_in_line(device: Option<&str>, controls: Option<&str>) -> St
     out
 }
 
-fn window_line(device: &str, until: u64, zone: &Zone) -> String {
-    let time_html = UtcTimestamp::from_unix_parts(until as i64, 0)
-        .map_or_else(|| "<time class=\"unknown\">UNKNOWN</time>".to_owned(), |ts| local_time_tag(ts, zone));
+pub(crate) fn sign_out_line(device: bool, door: Option<&str>) -> String {
+    if device { return r#"<p class="me out"><button type="button" id="owner-sign-out">Sign out</button></p>"#.to_owned(); }
+    door.map_or_else(String::new, |d| format!(r#"<p class="me out"><a href="{}?out=1">Sign out</a></p>"#, esc(d)))
+}
+
+pub(crate) fn door_shell(title: &str, console: &str, main: &str) -> String {
+    let mut html = String::new();
+    let _ = write!(
+        html,
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <base href=\"{}\"><link rel=\"icon\" href=\"{ICON}\"><title>{} - fleet</title><style>{}{}{}</style></head><body class=\"basic\">\
+         <header class=\"bar\"><a class=\"brand\" href=\"{}\">fleet</a><input type=\"checkbox\" id=\"menu\" aria-label=\"Menu\"><label for=\"menu\">Menu</label><nav>",
+        esc(if console.is_empty() { "/" } else { console }), esc(title), CSS.as_str(), column_css(&ConsoleSettings::default()), DOOR_CSS.as_str(),
+        crate::navplan::ROWS[0].path(false),
+    );
+    nav_into(&crate::due_truth::PAGE, &[], false, &mut html);
+    let _ = write!(html, "</nav></header><main data-page=\"door\"><div class=\"sheet\">{main}</div></main></body></html>");
+    html
+}
+
+fn window_line(device: &str, until: Option<u64>, zone: &Zone) -> String {
+    let (end, time_html, ends) = match until {
+        None => ("sign-out".to_owned(), "you sign out".to_owned(), "It has no end of its own: sign out here, end it under Windows on your phone or laptop, or sign out on the device that approved it. It also ends if that device is taken off your list."),
+        Some(at) => (at.to_string(), UtcTimestamp::from_unix_parts(at as i64, 0)
+            .map_or_else(|| "<time class=\"unknown\">UNKNOWN</time>".to_owned(), |ts| local_time_tag(ts, zone)),
+            "When the time is up this window only reads again, until you approve it once more. Sign out ends it sooner."),
+    };
     let name = esc(device.split('.').next().unwrap_or(device));
-    format!(r#"<div class="me windows" id="approved-window" data-until="{until}"><p>You can write here until {time_html}.</p>
-        <button type="button" data-win id="end-window">End</button> <span role="status"></span>
-        <details><summary>How it works</summary><p>Approved from <b>{name}</b>, for chat and everyday answers only, no grants. When the time is up this window only reads again, until you approve it once more.</p></details></div>"#)
+    format!(r#"<div class="me windows" id="approved-window" data-until="{end}"><p>You can write here until {time_html}.</p>
+        <button type="button" data-win id="end-window">Sign out</button> <span role="status"></span>
+        <details><summary>How it works</summary><p>Approved from <b>{name}</b>, for chat and everyday answers only, no grants. {ends} Closing the tab does not end it: open a new one here and press Use my approved window here.</p></details></div>"#)
 }
 
 pub fn make_read_only(data: &mut PageData) {
@@ -183,8 +247,9 @@ pub fn draw_view(
     data: &PageData,
     door: Option<&str>,
     query: &serde_json::Map<String, Value>,
+    work_default: &str,
 ) -> Option<String> {
-    crate::pages_b2::draw(page_key, data, door, query)
+    crate::pages_b2::draw(page_key, data, door, query, work_default)
 }
 
 pub fn render_html_with_meta(
@@ -198,21 +263,28 @@ pub fn render_html_with_meta(
     let mentions = meta.mentions.max(opts.beacon.1 as usize);
     let unread = meta.beacon.map_or_else(|| opts.beacon.0.to_string(), esc);
     let icon = if mentions > 0 { ICON_MENTION } else { ICON };
-    let _ = write!(html, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" href=\"{icon}\"><title>");
+    let theme = [meta.theme, settings.theme.as_str()].into_iter().find_map(|name| THEMES.iter().find(|t| t.key == name)).unwrap_or(&THEMES[0]);
+    let worn = if theme.css.is_empty() { String::new() } else { format!(" data-theme=\"{}\"", esc(&theme.key)) };
+    let _ = write!(html, "<!doctype html><html lang=\"en\"{worn}><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" href=\"{icon}\">\
+         <link rel=\"manifest\" href=\"/manifest.webmanifest\"><link rel=\"apple-touch-icon\" href=\"/icon-192.png\">\
+         <meta name=\"theme-color\" content=\"#0a0a0f\"><title>");
     if mentions > 0 { let _ = write!(html, "({} in chat) ", capped(mentions)); }
     let home_css = if page.key == "home" && opts.style.is_empty() { HOME_CSS } else { "" };
     let mode = if opts.advanced { "advanced" } else { "basic" };
-    let _ = write!(html, "{} - fleet</title><style>{}{}{}{}{home_css}</style></head><body class=\"{mode}\" data-mentions=\"{mentions}\" data-unread=\"{unread}\"",
-        esc(page.title), CSS.as_str(), column_css(settings), PALETTE_CSS.as_str(), opts.style);
+    let _ = write!(html, "{} - fleet</title><style>{}{}{}{}{home_css}{}</style></head><body class=\"{mode}\" data-mentions=\"{mentions}\" data-unread=\"{unread}\"",
+        esc(page.title), CSS.as_str(), column_css(settings), PALETTE_CSS.as_str(), opts.style, theme.css);
     if let Some(token) = opts.write_token { let _ = write!(html, " data-key=\"{}\"", esc(token)); }
     if opts.read_only { html.push_str(" data-readonly=\"1\""); }
-    html.push_str("><header class=\"bar\"><a class=\"brand\" href=\"/\">fleet</a>");
+    html.push_str("><header class=\"bar\">");
+    let brand = &crate::navplan::ROWS[0];
+    let _ = write!(html, "<a class=\"brand{}\" href=\"{}\">fleet</a>", if brand.holds(page.key) { " on" } else { "" }, brand.path(false));
     html.push_str("<input type=\"checkbox\" id=\"menu\" aria-label=\"Menu\"><label for=\"menu\">Menu</label><nav>");
-    nav_into(page, opts.advanced, meta.badges, opts.extras, &mut html);
+    let board = !opts.extras.is_empty();
+    nav_into(page, meta.badges, board, &mut html);
     let _ = write!(
         html,
-        "</nav><a class=\"adv-toggle{}\" href=\"?advanced={}\" aria-pressed=\"{}\">Advanced: {}</a>\
+        "<a class=\"adv-toggle{}\" href=\"?advanced={}\" aria-pressed=\"{}\">Advanced: {}</a></nav>\
          <button type=\"button\" id=\"palette-open\" aria-haspopup=\"dialog\" aria-controls=\"palette\" \
          aria-keyshortcuts=\"Control+k Meta+k\">Find</button><span class=\"asof\">as of ",
         if opts.advanced { " on" } else { "" },
@@ -220,28 +292,48 @@ pub fn render_html_with_meta(
         if opts.advanced { "true" } else { "false" },
         if opts.advanced { "on" } else { "off" },
     );
+    // The themes stand between the menu and Find.
+    let mut themes = String::new();
+    themes_into(theme, &mut themes);
+    html.insert_str(html.rfind("<button type=\"button\" id=\"palette-open\"").unwrap_or(html.len()), &themes);
     let stamp = meta.stamp.unwrap_or_else(|| Stamp::from_page_data(data, None, UtcTimestamp::now()));
     let zone = display_zone(settings);
     stamp_into(&stamp, &zone, &mut html);
     html.push_str("</span></header>");
+    if let Some(key) = opts.push_key {
+        let _ = write!(html, "<div id=\"push\" data-push-key=\"{}\"><button type=\"button\"></button> <span role=\"status\"></span></div>", esc(key));
+    }
+    let hub_https = meta.hub_https.filter(|s| s.starts_with("https://") && s.len() > "https://".len());
     if meta.tailnet_http {
-        html.push_str(r#"<p class="sub">Tailscale encrypts this connection, but this page uses HTTP, not HTTPS.</p>"#);
+        html.push_str(r#"<p class="sub">Tailscale encrypts this connection, but this page uses HTTP, not HTTPS."#);
+        if let Some(base) = hub_https {
+            let url = format!("{base}{}", page.path);
+            let _ = write!(html, r#" With HTTPS: <a href="{}" rel="noreferrer">{}</a>"#, esc(&url), break_url(&url));
+        } else if !meta.https_off.is_empty() {
+            let _ = write!(html, " HTTPS is off: {}.", esc(meta.https_off));
+        }
+        html.push_str("</p>");
     }
     if opts.reading_only_notice {
         let door = crate::listen::validate_tailnet_door(&settings.tailnet_bind, &settings.tailnet_peers).ok().flatten();
         let plain = door.map(|d| format!("http://{}", std::net::SocketAddr::new(d.bind_ip, settings.port)));
-        let hub_https = meta
-            .hub_https
-            .filter(|s| s.starts_with("https://") && s.len() > "https://".len())
-            .map(str::to_owned);
-        let base = hub_https.or(plain);
-        html.push_str(&sign_in_card(base.as_deref().map_or(Entry::Here, |b| Entry::Hub(b, meta.window_ttl))));
+        let base = hub_https.map(str::to_owned).or(plain);
+        html.push_str(&sign_in_card(base.as_deref().map_or(Entry::Here, |b| Entry::Hub(b, meta.window_ttl)), opts.card));
     }
+    if let Some(why) = meta.missing { let _ = write!(html, "<aside class=\"notice warn\">{}</aside>", esc(why)); }
     if !settings.notice.is_empty() { let _ = write!(html, "<aside class=\"notice\">{}</aside>", esc(&settings.notice)); }
     let _ = write!(html, "<main data-page=\"{}\">", esc(page.key));
+    // A page that draws its own strip but was given nothing to draw still has the way out of it.
+    if opts.main.is_none() || !crate::navplan::draws_own_strip(page.key) {
+        html.push_str(&crate::navplan::strip(page.key, page.path, &serde_json::Map::new(), board));
+    }
     if let Some((device, until)) = meta.approved_window { html.push_str(&window_line(device, until, &zone)); }
     if let Some(main) = opts.main {
-        html.push_str(main);
+        // A page that draws its own strip draws its own frame (crate::look::sheet); every other page but Chat gets the same one.
+        let framed = page.key != "chat" && !crate::navplan::draws_own_strip(page.key);
+        if framed { html.push_str("<div class=\"sheet\">"); }
+        html.push_str(&label_cells(main));
+        if framed { html.push_str("</div>"); }
         close_page(page, opts, &mut html);
         return html;
     }
@@ -256,13 +348,68 @@ pub fn render_html_with_meta(
     html
 }
 
+/// Every cell after a row's first carries its column's name (`data-l`), which the sheet draws where a table is folded into
+/// blocks and its headings are gone. Done once here for every page's body: a page that wrote its own names keeps them, and
+/// a table with no row of headings, or one that stays a table on a phone (`.act`, `.boxes`), is left as it is.
+pub(crate) fn label_cells(main: &str) -> String {
+    let mut out = String::with_capacity(main.len() + main.len() / 8);
+    let mut rest = main;
+    while let Some(at) = rest.find("<table") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(end) = rest.find("</table>") else { break };
+        let (table, after) = rest.split_at(end);
+        rest = after;
+        let tag = &table[..table.find('>').unwrap_or(0)];
+        if table[1..].contains("<table") || tag.contains("class=\"act") || tag.contains("class=\"boxes") { out.push_str(table); } else { label_table(table, &mut out); }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn label_table(table: &str, out: &mut String) {
+    let mut heads: Vec<String> = Vec::new();
+    for (i, row) in table.split("<tr").enumerate() {
+        if i == 0 { out.push_str(row); continue; }
+        out.push_str("<tr");
+        let ths = row.split("<th").skip(1).filter(|c| c.starts_with(['>', ' ']));
+        if heads.is_empty() && !row.contains("<td") {
+            heads = ths.map(|c| plain_words(c.split_once('>').map_or("", |(_, t)| t.split("</th>").next().unwrap_or("")))).collect();
+            out.push_str(row);
+            continue;
+        }
+        let mut col = ths.count();
+        for (k, cell) in row.split("<td").enumerate() {
+            if k == 0 { out.push_str(cell); continue; }
+            out.push_str("<td");
+            let tag = cell.split('>').next().unwrap_or("");
+            if let Some(name) = heads.get(col).filter(|h| col > 0 && !h.is_empty() && !tag.contains("data-l=")) {
+                let _ = write!(out, " data-l=\"{name}\"");
+            }
+            col += tag.split_once("colspan=\"").and_then(|(_, n)| n.split('"').next()).and_then(|n| n.parse().ok()).unwrap_or(1);
+            out.push_str(cell);
+        }
+    }
+}
+
+/// A heading's words without its marks and without the arrow that says how the table is sorted. The text stays escaped.
+fn plain_words(html: &str) -> String {
+    let mut out = String::new();
+    for (i, part) in html.split('<').enumerate() { out.push_str(if i == 0 { part } else { part.split_once('>').map_or("", |(_, t)| t) }); }
+    out.replace("&#9662;", "").replace('"', "&quot;").trim().to_owned()
+}
+
 /// Render an HTML fragment for `?part=<name>` (e.g. `/signing?part=receipts`).
 pub fn render_part_html(page: &Page, part: &str, data: &PageData, settings: &ConsoleSettings) -> String {
     let p = esc(part);
     let mut html = format!("<section id=\"part-{p}\" class=\"part-body\" data-page=\"{}\" data-part=\"{p}\" data-state=\"{}\">",
         esc(page.key), esc(&data.state));
-    sources_into(data, &mut html);
-    facts_into(data, settings.compact_fact_chars, &mut html);
+    if page.key == "signing" {
+        html.push_str(&crate::pages_tail::receipts_part(data));
+    } else {
+        sources_into(data, &mut html);
+        facts_into(data, settings.compact_fact_chars, &mut html);
+    }
     html.push_str("</section>");
     html
 }
@@ -272,50 +419,68 @@ fn column_css(settings: &ConsoleSettings) -> String {
         settings.column_id_ch, settings.column_seat_ch, settings.column_project_ch, settings.table_stack_px)
 }
 
-fn link_into(page: &Page, current: &Page, badges: &[(&str, &str)], out: &mut String) {
-    let cls = if page.key == current.key { " class=\"on\"" } else { "" };
-    let suffix = if page.state == "not moved" { " <small>not moved</small>" } else { "" };
-    let _ = write!(out, "<a href=\"{}\"{cls}>{}{suffix}", esc(page.path), esc(page.title));
-    if let Some((_, badge)) = badges.iter().find(|(k, v)| *k == page.key && !v.is_empty()) {
+fn link_into(path: &str, label: &str, on: bool, badge: &str, out: &mut String) {
+    let cls = if on { " class=\"on\"" } else { "" };
+    let _ = write!(out, "<a href=\"{}\"{cls}>{}", esc(path), esc(label));
+    if !badge.is_empty() {
         let _ = write!(out, " <span class=\"pill warn\">{}</span>", esc(badge));
     }
     out.push_str("</a>");
 }
 
-fn nav_into(current: &Page, advanced: bool, badges: &[(&str, &str)], extras: &[&Page], out: &mut String) {
-    for page in PAGES.iter().filter(|p| p.group.is_empty()) { link_into(page, current, badges, out); }
-    let experimental_open = current.group == "Experimental";
-    for group in crate::navplan::GROUPS.iter().filter(|g| **g != "Experimental") {
-        let members: Vec<&Page> = PAGES.iter().filter(|p| p.group == *group).collect();
-        if members.is_empty() { continue; }
-        let on = if members.iter().any(|p| p.key == current.key) { " on" } else { "" };
-        let _ = write!(out, "<div class=\"group{on}\"><span tabindex=\"0\">{}</span><div class=\"drop\">", esc(group));
-        for (state, label) in [("stable", ""), ("experimental", "Experimental"), ("not moved", "Not moved yet")] {
-            let rows: Vec<&&Page> = members.iter().filter(|p| p.state == state).collect();
-            if rows.is_empty() || (state == "experimental" && !advanced) { continue; }
-            if !label.is_empty() { let _ = write!(out, "<hr><small class=\"sect\">{label}</small>"); }
-            for row in rows { link_into(row, current, badges, out); }
-        }
-        out.push_str("</div></div>");
+/// One theme of console_themes.css: its key, its name, and its part of the sheet.
+struct Theme { key: String, name: String, css: String }
+
+/// The themes, first the one console.css itself holds.
+static THEMES: std::sync::LazyLock<Vec<Theme>> = std::sync::LazyLock::new(|| {
+    const START: &str = "html[data-theme=";
+    let sheet = shipped_css(&[include_str!("../assets/console_themes.css")]);
+    let mut all = vec![Theme { key: "cream".into(), name: "Cream and green".into(), css: String::new() }];
+    let starts: Vec<usize> = sheet.match_indices(START).map(|(at, _)| at).filter(|&at| sheet[at..].split('{').nth(1).is_some_and(|b| b.starts_with("--name:"))).collect();
+    for (i, &at) in starts.iter().enumerate() {
+        let css = &sheet[at..starts.get(i + 1).copied().unwrap_or(sheet.len())];
+        let (key, name) = (css[START.len()..].split(']').next().unwrap_or(""), css.split('"').nth(1).unwrap_or(""));
+        all.push(Theme { key: key.into(), name: name.into(), css: css.into() });
     }
-    let members: Vec<&Page> = PAGES.iter().filter(|p| p.group == "Experimental").collect();
-    if !members.is_empty() {
-        let _ = write!(out, "<details class=\"group experimental\"{}><summary>Experimental</summary><div class=\"drop\">",
-            if experimental_open { " open" } else { "" });
-        for row in &members {
-            link_into(row, current, badges, out);
+    all
+});
+
+/// The key of the theme called `name`, if there is one.
+pub(crate) fn theme_key(name: &str) -> Option<&'static str> {
+    THEMES.iter().find(|t| t.key == name).map(|t| t.key.as_str())
+}
+
+/// The themes in the menu, each a link the server answers with a cookie (crate::http), as it does for Advanced: no script,
+/// and the page is drawn in its theme from the first frame.
+fn themes_into(now: &Theme, out: &mut String) {
+    out.push_str("<details class=\"group themes\"><summary>Theme</summary><div class=\"drop\">");
+    for t in THEMES.iter() {
+        let _ = write!(out, "<a{} href=\"?theme={}\">{}</a>", if t.key == now.key { " class=\"on\"" } else { "" }, esc(&t.key), esc(&t.name));
+    }
+    out.push_str("</div></details>");
+}
+
+fn nav_into(current: &Page, badges: &[(&str, &str)], board: bool, out: &mut String) {
+    let badge = |key: &str| badges.iter().find(|(k, _)| *k == key).map_or("", |(_, v)| *v);
+    for row in &crate::navplan::ROWS[1..] {
+        let on = row.holds(current.key);
+        if row.label != crate::navplan::EXPERIMENTAL {
+            link_into(row.path(board), row.label, on, badge(row.page), out);
+            continue;
         }
-        for row in extras {
-            link_into(row, current, badges, out);
+        let _ = write!(out, "<details class=\"group experimental\"{}><summary>{}</summary><div class=\"drop\">", if on { " open" } else { "" }, esc(row.label));
+        for page in row.pages() {
+            link_into(page.path, page.title, page.key == current.key, badge(page.key), out);
         }
         out.push_str("</div></details>");
     }
 }
 
-fn palette_into(advanced: bool, out: &mut String) {
+fn palette_into(advanced: bool, extras: &[&Page], out: &mut String) {
     out.push_str("<dialog id=\"palette\" aria-labelledby=\"palette-title\" aria-describedby=\"palette-help\"><h2 id=\"palette-title\">Find a view or address</h2><form method=\"get\" action=\"/map\"><label for=\"palette-query\">Search views and map addresses</label><input id=\"palette-query\" name=\"q\" type=\"text\" role=\"searchbox\" inputmode=\"search\" maxlength=\"200\" autocomplete=\"off\" autofocus><div class=\"palette-views\" role=\"navigation\" aria-label=\"Matching views\">");
-    for page in PAGES.iter().filter(|p| advanced || p.state != "experimental") {
-        let mut label = vec![page.group];
+    for page in PAGES.iter().chain(extras.iter().copied()).filter(|p| advanced || p.state != "experimental") {
+        let mut label = vec![page.group()];
+        if label[0] == page.title { label.clear(); }
         if page.state != "stable" { label.push(page.state); }
         label.push(page.path);
         if advanced { label.push(page.cli); }
@@ -328,9 +493,9 @@ fn palette_into(advanced: bool, out: &mut String) {
 
 fn close_page(page: &Page, opts: RenderOptions<'_>, html: &mut String) {
     html.push_str("</main>");
-    palette_into(opts.advanced, html);
+    palette_into(opts.advanced, opts.extras, html);
     let home = if page.key == "home" && opts.script.is_empty() { HOME_JS.as_str() } else { "" };
-    let _ = write!(html, "<script>{}{home}{}</script></body></html>", opts.script, PALETTE_JS.as_str());
+    let _ = write!(html, "<script>{}{home}{}</script><script src=\"/console_push.js\"></script></body></html>", opts.script, PALETTE_JS.as_str());
 }
 
 pub(crate) fn display_zone(settings: &ConsoleSettings) -> fleetd_infra::time::Zone {
@@ -353,16 +518,12 @@ pub(crate) fn display_zone(settings: &ConsoleSettings) -> fleetd_infra::time::Zo
 /// `02:28 AM` in UTC so hosts without a local zone never stamp raw `UTC` into human prose).
 pub(crate) fn local_clock_12h(ts: UtcTimestamp, zone: &fleetd_infra::time::Zone) -> String {
     let t = ts.unix_parts().0;
-    let local = t.saturating_add(zone.offset_at(t));
-    let day_s = local.rem_euclid(86_400);
-    let (h24, min) = ((day_s / 3600) as u32, ((day_s / 60) % 60) as u32);
-    let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 };
-    let ampm = if h24 < 12 { "AM" } else { "PM" };
+    let clock = zone.clock_12h(t);
     let abbr = zone.abbr_at(t);
     if abbr.is_empty() || abbr == "UTC" {
-        format!("{h12:02}:{min:02} {ampm}")
+        format!("{clock:0>8}")
     } else {
-        format!("{h12}:{min:02} {ampm} {abbr}")
+        format!("{clock} {abbr}")
     }
 }
 
@@ -486,6 +647,7 @@ const ICON_MENTION: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2
 const HOME_CSS: &str = include_str!("../assets/console_homegrid.css");
 static HOME_JS: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_homegrid.js")]));
 
+static DOOR_CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console_look.css"), crate::press::CSS, include_str!("../assets/console_door.css")]));
 static CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console.css")]));
 static PALETTE_CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console_palette.css")]));
 static PALETTE_JS: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console_palette.js")]));
@@ -565,7 +727,20 @@ mod tests {
     /// or space beside `{`, `}`, `;` or `,` outside a quoted string — while keeping every space CSS needs: between
     /// values (`margin:18px 0 8px`), around `+` in `calc()`, in grid track lists, before a descendant selector
     /// (`main.say`, `table.cols:is(th,td)`) and inside quoted strings. The seats page hovered at 81,920 B on the live
-    /// estate; 193 B is the headroom this returns.
+    /// estate; 193 B is the headroom this returns. The folded rows of a phone read "15, 5h ago, 284, 16, not checked":
+    /// numbers with no names.
+    #[test]
+    fn every_cell_after_the_first_names_its_column_once() {
+        let html = r##"<p>a</p><table class="cols"><thead><tr><th>Seat</th><th class="num">Turns</th><th><a href="?s=x">Fired &#9662;</a></th><th></th></tr></thead><tbody><tr><td>one</td><td class="n">15</td><td data-l="Own">4</td><td>x</td></tr><tr><td colspan="2">wide</td><td>9</td></tr></tbody></table><table><tr><th>Key</th><td>v</td></tr></table>"##;
+        let got = label_cells(html);
+        assert!(got.contains(r#"<td>one</td><td data-l="Turns" class="n">15</td><td data-l="Own">4</td><td>x</td>"#), "{got}");
+        assert!(got.contains(r#"<td colspan="2">wide</td><td data-l="Fired">9</td>"#), "a wide cell counts the columns it covers: {got}");
+        assert!(got.ends_with("<table><tr><th>Key</th><td>v</td></tr></table>"), "a table with no row of headings stays: {got}");
+        assert_eq!(label_cells(&got), got, "a second pass adds nothing");
+        assert_eq!(label_cells("<table class=\"act\"><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>").matches("data-l").count(), 0);
+        assert_eq!(label_cells("no table, <b>bold</b>"), "no table, <b>bold</b>");
+    }
+
     #[test]
     fn shipped_css_drops_only_delimiter_whitespace_and_keeps_every_needed_space() {
         let got = shipped_css(&[
@@ -594,8 +769,8 @@ mod tests {
     #[test]
     fn sign_in_door_url_breaks_at_its_separators_and_never_mid_word() {
         for card in [
-            sign_in_card(Entry::Hub("https://hub.example.com:7443", None)),
-            sign_in_card(Entry::Hub("https://hub.example.com:7443", Some(3600))),
+            sign_in_card(Entry::Hub("https://hub.example.com:7443", None), None),
+            sign_in_card(Entry::Hub("https://hub.example.com:7443", Some(3600)), None),
         ] {
             let url = "https://hub.example.com:7443/on-you";
             // The href is the address, whole — no break hint inside the attribute.

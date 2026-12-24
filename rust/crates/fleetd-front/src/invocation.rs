@@ -15,6 +15,8 @@ pub const VERBS: &[&str] = &[
     "fab-eval",
     "fab-alarm",
     "fab-share-check",
+    "twice",
+    "fire",
     "interview",
     "watch",
     "desktop-wake",
@@ -33,7 +35,7 @@ pub const USAGE: &str = "usage: fleetd                          serve the front:
                                        manifest's home_repo); an operator registry-bindings.json stays
                                        authoritative for every pair it names
        fleetd tick NAME [ARGS...]      run one timer pass
-       fleetd land-door ARGS...        the land door
+       fleetd land-door ARGS...        what git asks of a land: merge-file, push-hook, report-fab-home
        fleetd commit-guard VERB ARGS...
                                        the commit doors' native leak guard: its rungs and its installer
        fleetd brief-budget ARGS...     the brief budget
@@ -49,6 +51,11 @@ pub const USAGE: &str = "usage: fleetd                          serve the front:
                                        one pass of the fab queue alarm (fab-queue-alarm-native timer)
        fleetd fab-share-check [--json] [--state PATH] [--post] [--room ROOM] [--owner SEAT]
                                        one spot check of every fab node and fabd's queue (fab-share-check timer)
+       fleetd twice WORDS FILE         what the changed lines of FILE hold that stands elsewhere in its checkout already
+                                       (a line per copy, for the after-edit check)
+       fleetd fire --global DIR stop|lift ARGS...
+                                       a person's stop on Fire's steps, or its lift, in the caller's terminal (exec'd by
+                                       fleet fire stop|lift)
        fleetd interview --global DIR [--questions] [--redo]
                                        the know-your-user interview in the caller's terminal (exec'd by fleet interview)
        fleetd watch --global DIR [--to SEAT] [--dry-run] -- COMMAND [ARGS...] | --pane HANDLE [--host NAME]
@@ -173,6 +180,7 @@ mod tests {
         assert_eq!(read(&["commit-guard", "--help"]), Invocation::Verb("commit-guard"));
         assert_eq!(read(&["fab-share-check", "--json"]), Invocation::Verb("fab-share-check"));
         assert_eq!(read(&["box-weight", "--dry-run"]), Invocation::Verb("box-weight"));
+        assert_eq!(read(&["fire", "--global", "/srv/global", "lift", "s1"]), Invocation::Verb("fire"));
         assert_eq!(read(&["interview", "--global", "/srv/global", "--questions"]), Invocation::Verb("interview"));
         assert_eq!(read(&["watch", "--global", "/srv/global", "--", "cargo", "--help"]), Invocation::Verb("watch"));
         assert_eq!(read(&["desktop-wake", "--here", "--state-root", "/srv/global"]), Invocation::Verb("desktop-wake"));

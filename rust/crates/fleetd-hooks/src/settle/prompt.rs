@@ -26,6 +26,7 @@ pub const HARNESS_WORDS: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "PI_CODING_AGENT_DIR",
+    "FLEET_MODEL_ID",
     "FLEET_MODEL_FAMILY",
 ];
 
@@ -110,6 +111,20 @@ fn envelopes(prompt: &str) -> (Vec<&str>, &str) {
         }
     }
     (bodies, rest)
+}
+
+/// How many rows the seat's inbox Monitor brought before the timeout this prompt reports; None for any other prompt, and
+/// for a watch whose command wrote to stderr (the harness says it may have failed, which is no quiet window).
+pub(crate) fn beacon_timeout_rows(prompt: &str) -> Option<usize> {
+    let summary = format!("<summary>Monitor event: \"{}\"</summary>", fleetd_seats::wake::waiters::BEACON_DESCRIPTION);
+    envelopes(prompt).0.into_iter().filter(|body| body.contains(&summary)).find_map(|body| {
+        let said = body.split_once("<event>[Monitor expired after ")?.1.split_once(" with ")?.1;
+        let (count, rest) = said.split_once(' ')?;
+        if !rest.starts_with("event") || rest.contains("wrote to stderr") {
+            return None;
+        }
+        if count == "no" { Some(0) } else { count.parse().ok() }
+    })
 }
 
 fn native_handback(prompt: &str) -> bool {
@@ -369,6 +384,27 @@ fn wake_rows(prompt: &str) -> (Vec<String>, Vec<Option<String>>, usize, bool) {
     (authors, stamps, other, has_waiting_tail(prompt))
 }
 
+/// The chat rows a monitor's notification delivers, one per line: the sender and the line's body, without the head and
+/// the "(+N waiting)" tail. A body the store cut still ends with the command that reads its row.
+pub(crate) fn woken_rows(prompt: &str) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for body in envelopes(prompt).0 {
+        for (tag, inner) in extract_tag_bodies(body) {
+            if tag != "event" {
+                continue;
+            }
+            for line in inner.lines().map(str::trim) {
+                let Some((_, author)) = parse_wake_line(line) else { continue };
+                let said = strip_wake_tail(strip_wake_head(line));
+                if let Some((_, text)) = said.split_once(':') {
+                    rows.push((author, text.trim_start().to_owned()));
+                }
+            }
+        }
+    }
+    rows
+}
+
 fn bg_failed(prompt: &str) -> bool {
     if let Some((_, rest)) = prompt.split_once("<status>") {
         if let Some((st, _)) = rest.split_once("</status>") {
@@ -596,6 +632,8 @@ struct SeenState {
     pinned_turn: Option<i64>,
     pinned_checkpoint: Option<i64>,
     pinned_step: Option<i64>,
+    /// Of the turns since `pinned_turn`, how many were machine notices.
+    pinned_notices: i64,
     pinned_lines: Vec<String>,
     nudges: Map<String, Value>,
     lines: BTreeMap<String, (i64, i64)>,
@@ -603,6 +641,12 @@ struct SeenState {
     who: Option<String>,
     subs: Vec<String>,
     posture: Option<Map<String, Value>>,
+    /// The standing owner posture notice (`owner-notice`) this context last heard (digest, turn).
+    posture_notice: Option<(String, i64)>,
+    /// Of the turns since `posture_notice`'s turn, how many were machine notices.
+    posture_notice_notices: i64,
+    /// The open owner directives this context last heard (their digest) and the turn that said them.
+    directives: Option<(String, i64)>,
     fleet_phase: Option<Value>,
     pace5h: Option<String>,
     pace7dhomed: Option<String>,
@@ -619,6 +663,7 @@ impl SeenState {
             pinned_turn: None,
             pinned_checkpoint: None,
             pinned_step: None,
+            pinned_notices: 0,
             pinned_lines: Vec::new(),
             nudges: Map::new(),
             lines: BTreeMap::new(),
@@ -626,6 +671,9 @@ impl SeenState {
             who: None,
             subs: Vec::new(),
             posture: None,
+            posture_notice: None,
+            posture_notice_notices: 0,
+            directives: None,
             fleet_phase: None,
             pace5h: None,
             pace7dhomed: None,
@@ -669,7 +717,7 @@ fn lock(path: &Path) -> Option<LockGuard> {
 }
 
 fn seen_load(seen_dir: &Path, session: &str) -> SeenState {
-    let slug = super::pk_slug(session);
+    let slug = fleetd_infra::text::pk_slug(session, 60);
     let path = seen_dir.join(format!("{slug}.json"));
     let fresh = || {
         let mut s = SeenState::fresh();
@@ -743,6 +791,7 @@ fn seen_load(seen_dir: &Path, session: &str) -> SeenState {
         pinned_turn: d.get("pinned_turn").and_then(Value::as_i64).filter(|t| *t > 0),
         pinned_checkpoint: d.get("pinned_checkpoint").and_then(Value::as_i64).filter(|t| *t > 0),
         pinned_step: d.get("pinned_step").and_then(Value::as_i64).filter(|t| *t >= 0),
+        pinned_notices: pinned_notices(&d),
         pinned_lines: strings(d.get("pinned_lines")),
         nudges: str_entries(d.get("nudges")),
         lines,
@@ -750,6 +799,9 @@ fn seen_load(seen_dir: &Path, session: &str) -> SeenState {
         who: text(d.get("who")),
         subs: strings(d.get("subs")),
         posture,
+        posture_notice: said_at(d.get("posture_notice")),
+        posture_notice_notices: count_field(&d, "posture_notice_notices"),
+        directives: said_at(d.get("directives")),
         fleet_phase,
         pace5h: text(d.get("pace5h")),
         pace7dhomed: text(d.get("pace7dhomed")),
@@ -759,9 +811,9 @@ fn seen_load(seen_dir: &Path, session: &str) -> SeenState {
 
 // Failure hints share the prompt ledger's nudge map and its context reset. Store only
 // fingerprints, not output or test names. The lookup runs only for a named failure.
-fn test_hint_key(payload: &Map<String, Value>, test: &str) -> String {
+fn test_hint_key(payload: &Map<String, Value>, note: &str) -> String {
     let agent = payload.get("agent_id").and_then(Value::as_str).unwrap_or_default();
-    format!("test:{}", pinned_digest(&format!("{agent}\0{test}")))
+    format!("test:{}", pinned_digest(&format!("{agent}\0{note}")))
 }
 
 /// Only evaluations and staged answers own reservations. A deadline, eviction or failed
@@ -782,10 +834,10 @@ impl Drop for HintReservation {
 }
 
 impl PendingHints {
-    pub(crate) fn reserve(&self, dir: &Path, payload: &Map<String, Value>, test: &str) -> Option<HintReservation> {
+    pub(crate) fn reserve(&self, dir: &Path, payload: &Map<String, Value>, note: &str) -> Option<HintReservation> {
         let sid = payload.get("session_id")?.as_str().filter(|s| !s.is_empty())?;
-        let slug = super::pk_slug(sid);
-        let nudge = test_hint_key(payload, test);
+        let slug = fleetd_infra::text::pk_slug(sid, 60);
+        let nudge = test_hint_key(payload, note);
         let key = format!("{slug}:{nudge}");
         if !self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
             return None;
@@ -802,25 +854,11 @@ impl PendingHints {
 
 /// Spend only an actually delivered note. Update just its key under the session lock,
 /// without a turn increment or the per-prompt stale-sibling sweep.
-/// Whether an answer carries the failed-test hint for `test`. The hint ends at the test name (no `--show <expr>`
-/// placeholder), so the name must be the whole selector, never a prefix of a longer test named beside it.
-fn hint_delivered(action: &str, test: &str) -> bool {
-    let needle = format!("debug --test {test}");
-    action.match_indices(&needle).any(|(at, _)| {
-        action[at + needle.len()..]
-            .chars()
-            .next()
-            .is_none_or(|c| !(c.is_ascii_alphanumeric() || "_:/.-".contains(c)))
-    })
-}
-
 pub(crate) fn record_test_hint(env: &Env<'_>, s: &Settlement) {
-    let trap_root = crate::hubcost::trap_root(env.global_dir);
-    let Some(test) = crate::pa_hint::test_failure::selector(&s.payload, s.event == crate::Event::PostToolUseFailure, &trap_root) else { return };
-    if !hint_delivered(&s.action, &test) { return; }
+    let Some(note) = delivered_note(&s.action) else { return };
     let Some(sid) = s.payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
     let dir = super::inject_seen_dir(env.global_dir, env.settings, env.home);
-    let slug = super::pk_slug(sid);
+    let slug = fleetd_infra::text::pk_slug(sid, 60);
     if fs::create_dir_all(&dir).is_err() { return; }
     let Some(_held) = lock(&dir.join(format!("{slug}.json.lock"))) else { return };
     let path = dir.join(format!("{slug}.json"));
@@ -830,8 +868,31 @@ pub(crate) fn record_test_hint(env: &Env<'_>, s: &Settlement) {
         _ => return,
     };
     let Some(nudges) = doc.entry("nudges").or_insert_with(|| json!({})).as_object_mut() else { return };
-    nudges.insert(test_hint_key(&s.payload, &test), json!("shown"));
+    nudges.insert(test_hint_key(&s.payload, &note), json!("shown"));
     write(&path, &pyjson::PyJson::from(&Value::Object(doc)));
+}
+
+/// The failed-test note an answer carried, whole: a rerun that prints other values is a new note.
+fn delivered_note(action: &str) -> Option<String> {
+    let doc: Value = serde_json::from_str(action).ok()?;
+    crate::pa_hint::test_failure::delivered(doc["hookSpecificOutput"]["additionalContext"].as_str()?)
+}
+
+/// A non-negative counter field in the seen file (defaults to 0 when absent).
+fn count_field(d: &Map<String, Value>, key: &str) -> i64 {
+    d.get(key).and_then(Value::as_i64).unwrap_or(0).max(0)
+}
+
+/// The machine notices since the pinned advice was last said; a seen file without the count (written before it) says 0, so
+/// each of its turns counts as one and the advice comes no later than it did.
+fn pinned_notices(d: &Map<String, Value>) -> i64 {
+    count_field(d, "pinned_notices")
+}
+
+/// A `[digest, turn]` pair of the seen file.
+fn said_at(v: Option<&Value>) -> Option<(String, i64)> {
+    let a = v?.as_array().filter(|a| a.len() == 2)?;
+    Some((a[0].as_str()?.to_string(), a[1].as_i64().filter(|t| *t > 0)?))
 }
 
 fn ending_pair(v: &Value) -> bool {
@@ -851,30 +912,59 @@ pub(crate) struct HeardPinned {
     pinned_turn: Option<i64>,
     pinned_checkpoint: Option<i64>,
     pinned_step: Option<i64>,
+    pinned_notices: i64,
+}
+
+/// When unchanged pinned advice is said again: after `turns` prompts that are no machine notice
+/// (`inject.pinned_redeliver_every_turns`), at the latest after `notices` machine notices
+/// (`inject.pinned_redeliver_every_notices`), so a seat that lives on notices alone still hears it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cadence {
+    pub(crate) turns: usize,
+    pub(crate) notices: usize,
+}
+
+/// Shared once-per-context cadence check for unchanged advice blocks (pinned rules and owner posture notice):
+/// - digest mismatch -> `false` (content changed, deliver immediately)
+/// - `cadence.turns == 0` -> `true` (hold for entire context until boundary or change)
+/// - else `true` only while both non-notice turns and machine notices since `last_turn` (this turn included)
+///   remain under their cadence; missing/invalid `last_turn` fails safe (`false`).
+fn cadence_is_fresh(
+    heard_digest: &str,
+    digest: &str,
+    turn: i64,
+    last_turn: Option<i64>,
+    since_notices: i64,
+    cadence: Cadence,
+    notice: bool,
+) -> bool {
+    if heard_digest != digest {
+        return false;
+    }
+    if cadence.turns == 0 {
+        return true;
+    }
+    let Some(last_turn) = last_turn else {
+        return false;
+    };
+    let next_turn = turn.saturating_add(1);
+    if last_turn <= 0 || next_turn < last_turn {
+        return false;
+    }
+    let within = |n: i64, every: usize| n < i64::try_from(every).unwrap_or(i64::MAX);
+    let notices = since_notices.saturating_add(i64::from(notice));
+    within(next_turn.saturating_sub(last_turn).saturating_sub(notices), cadence.turns)
+        && within(notices, cadence.notices.max(1))
 }
 
 impl HeardPinned {
-    /// Whether `digest` is still fresh in this context under `redeliver_every_turns`:
+    /// Whether `digest` is still fresh in this context under `cadence`, on a turn that is a machine `notice` or not:
     /// - digest mismatch -> `false` (store changed, deliver immediately)
-    /// - `redeliver_every_turns == 0` -> `true` (hold for entire context until boundary or store change)
-    /// - `redeliver_every_turns > 0` -> `true` only while `(turn + 1) - pinned_turn < redeliver_every_turns`;
+    /// - `cadence.turns == 0` -> `true` (hold for entire context until boundary or store change)
+    /// - else `true` only while both counts since `pinned_turn`, this turn included, are under their cadence;
     ///   missing or invalid `pinned_turn` fails safe (`false`) so legacy seen files re-deliver and stamp it.
-    pub(crate) fn is_fresh(&self, digest: &str, redeliver_every_turns: usize) -> bool {
-        if self.digest != digest {
-            return false;
-        }
-        if redeliver_every_turns == 0 {
-            return true;
-        }
-        let Some(last_turn) = self.pinned_turn else {
-            return false;
-        };
-        let next_turn = self.turn.saturating_add(1);
-        if last_turn <= 0 || next_turn < last_turn {
-            return false;
-        }
-        let cadence = i64::try_from(redeliver_every_turns).unwrap_or(i64::MAX);
-        next_turn.saturating_sub(last_turn) < cadence
+    pub(crate) fn is_fresh(&self, digest: &str, cadence: Cadence, notice: bool) -> bool {
+        cadence_is_fresh(&self.digest, digest, self.turn, self.pinned_turn, self.pinned_notices, cadence, notice)
     }
 
     /// Whether this seen record already reflects a pinned delivery at or after `checkpoint_step`.
@@ -921,7 +1011,7 @@ pub(crate) fn heard_pinned(seen_dir: &Path, session: &str) -> Result<Option<Hear
     if session.is_empty() {
         return Ok(None);
     }
-    let path = seen_dir.join(format!("{}.json", super::pk_slug(session)));
+    let path = seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)));
     if crate::sessionstart::reset_pending(&path) {
         return Ok(None);
     }
@@ -948,6 +1038,7 @@ pub(crate) fn heard_pinned(seen_dir: &Path, session: &str) -> Result<Option<Hear
         pinned_turn,
         pinned_checkpoint,
         pinned_step,
+        pinned_notices: pinned_notices(&d),
     }))
 }
 
@@ -956,7 +1047,7 @@ pub(crate) fn heard_pinned(seen_dir: &Path, session: &str) -> Result<Option<Hear
 /// Ok(None): no seen file (a fresh context; the SessionStart boundary drops it) or no pair in it yet. Err: a seen file
 /// that is there but does not read, which the lane answers by saying its line (never by staying silent).
 pub(crate) fn heard_ending(seen_dir: &Path, session: &str) -> Result<Option<Value>, String> {
-    let path = seen_dir.join(format!("{}.json", super::pk_slug(session)));
+    let path = seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)));
     if crate::sessionstart::reset_pending(&path) {
         return Ok(None);
     }
@@ -971,13 +1062,51 @@ pub(crate) fn heard_ending(seen_dir: &Path, session: &str) -> Result<Option<Valu
     Ok(d.get("posture").and_then(|p| p.get("ending")).filter(|v| ending_pair(v)).cloned())
 }
 
+pub(crate) fn heard_posture_notice(
+    seen_dir: &Path,
+    session: &str,
+    digest: &str,
+    cadence: Cadence,
+    notice: bool,
+) -> bool {
+    if session.is_empty() {
+        return false;
+    }
+    let path = seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)));
+    if crate::sessionstart::reset_pending(&path) {
+        return false;
+    }
+    let Some(Value::Object(d)) = read_doc(&path) else { return false };
+    let (Some((heard_digest, at)), Some(turn)) = (
+        said_at(d.get("posture_notice")),
+        d.get("turn").and_then(Value::as_i64).filter(|t| *t >= 0),
+    ) else {
+        return false;
+    };
+    let since_notices = count_field(&d, "posture_notice_notices");
+    cadence_is_fresh(&heard_digest, digest, turn, Some(at), since_notices, cadence, notice)
+}
+
+/// Whether this context heard `said` (the open directives, crate::facts::ownerwords::directives_in) fewer than `every`
+/// prompt events ago. No seen file, one that does not read, or a changed list answers false: the lines are said.
+pub(crate) fn heard_directives(seen_dir: &Path, session: &str, said: &str, every: usize) -> bool {
+    let path = seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)));
+    if session.is_empty() || crate::sessionstart::reset_pending(&path) {
+        return false;
+    }
+    let Some(Value::Object(d)) = read_doc(&path) else { return false };
+    let (Some((digest, at)), Some(turn)) = (said_at(d.get("directives")), d.get("turn").and_then(Value::as_i64)) else { return false };
+    let since = turn.saturating_add(1).saturating_sub(at);
+    digest == pinned_digest(said) && since > 0 && since < i64::try_from(every).unwrap_or(i64::MAX)
+}
+
 /// Previously fired JIT entries in this context: `typed_id -> (last_score, content_fp)`.
 /// Unreadable or absent seen file returns an empty map (fail-open: render whole).
 pub(crate) fn seen_jit(seen_dir: &Path, session: &str) -> BTreeMap<String, (f64, Option<String>)> {
     if session.is_empty() {
         return BTreeMap::new();
     }
-    let path = seen_dir.join(format!("{}.json", super::pk_slug(session)));
+    let path = seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)));
     if crate::sessionstart::reset_pending(&path) {
         return BTreeMap::new();
     }
@@ -1008,6 +1137,7 @@ fn seen_save(seen_dir: &Path, session: &str, seen: &SeenState, ts: &str) {
     seen_save_with_reset(seen_dir, session, seen, ts, false);
 }
 
+// writes: fleet's own
 fn seen_save_with_reset(seen_dir: &Path, session: &str, seen: &SeenState, ts: &str, clear_reset: bool) {
     let lines: Map<String, Value> = seen
         .lines
@@ -1029,10 +1159,20 @@ fn seen_save_with_reset(seen_dir: &Path, session: &str, seen: &SeenState, ts: &s
         "who": seen.who,
         "subs": subs,
         "posture": seen.posture,
+        "directives": seen.directives,
         "fleet_phase": seen.fleet_phase,
     });
+    if let Some(ref pn) = seen.posture_notice {
+        out["posture_notice"] = json!(pn);
+    }
+    if seen.posture_notice_notices > 0 {
+        out["posture_notice_notices"] = json!(seen.posture_notice_notices);
+    }
     if let Some(t) = seen.pinned_turn {
         out["pinned_turn"] = json!(t);
+    }
+    if seen.pinned_notices > 0 {
+        out["pinned_notices"] = json!(seen.pinned_notices);
     }
     if let Some(cp) = seen.pinned_checkpoint {
         out["pinned_checkpoint"] = json!(cp);
@@ -1048,7 +1188,7 @@ fn seen_save_with_reset(seen_dir: &Path, session: &str, seen: &SeenState, ts: &s
     let Some(doc) = pyjson::loads(&out.to_string()) else {
         return;
     };
-    let slug = super::pk_slug(session);
+    let slug = fleetd_infra::text::pk_slug(session, 60);
     let target = seen_dir.join(format!("{slug}.json"));
     if target.is_dir() || fs::create_dir_all(seen_dir).is_err() {
         return;
@@ -1234,6 +1374,12 @@ pub struct Rendered {
     pub withheld_cooled: Vec<String>,
     pub in_context: usize,
     pub posture_ending: Option<Value>,
+    /// The passive ending as this answer says it, for the background budget to leave alone (never settled).
+    pub(crate) ending: Option<String>,
+    /// The digest of the owner posture notice (`owner-notice`) this answer says, settled once the answer has left.
+    pub(crate) posture_notice: Option<String>,
+    /// The digest of the open owner directives this answer says, written into the seen file once the answer has left.
+    pub(crate) directives: Option<String>,
     /// Characters the passive-ending posture line ran past `hooktext.posture_line_chars`, if any (never truncates).
     pub posture_over_budget: Option<usize>,
     /// Delivered JIT entries `(typed_id, score, content_fp)` recorded into `seen.fired` / `seen.fps` after the answer leaves.
@@ -1243,6 +1389,10 @@ pub struct Rendered {
     /// The digest of the first-turn message after a compaction (crate::powercompact::practices) this answer carried,
     /// removed once the answer has left with it.
     pub(crate) first_turn: Option<String>,
+    /// The guard this answer named to its seat (crate::refusaltell), latched once the answer has left with it.
+    pub(crate) refusal_tell: Option<String>,
+    /// How this prompt's `inject.seat_lookup` run ended (crate::lookup), counted per seat in the inject ledger.
+    pub(crate) lookup: Option<String>,
 }
 
 impl Rendered {
@@ -1284,9 +1434,13 @@ impl Rendered {
                     "withheld_cooled": self.withheld_cooled,
                     "in_context": self.in_context,
                     "posture_ending": self.posture_ending,
+                    "posture_notice": self.posture_notice,
+                    "directives": self.directives,
                     "jit_delivered": jit_delivered,
                     "ghost_tip": self.ghost_tip,
                     "first_turn": self.first_turn,
+                    "refusal_tell": self.refusal_tell,
+                    "lookup": self.lookup,
                 },
             },
         }))
@@ -1360,9 +1514,14 @@ impl Rendered {
             in_context: n("in_context"),
             posture_ending: r.get("posture_ending").filter(|v| ending_pair(v)).cloned(),
             posture_over_budget: None,
+            ending: None,
+            posture_notice: text(r.get("posture_notice")),
+            directives: text(r.get("directives")),
             jit_delivered,
             ghost_tip: r.get("ghost_tip").filter(|v| v.is_object()).cloned(),
             first_turn: text(r.get("first_turn")),
+            refusal_tell: text(r.get("refusal_tell")),
+            lookup: text(r.get("lookup")),
         })
     }
 }
@@ -1396,6 +1555,7 @@ fn delivered_bytes(action: &str) -> usize {
 // ---------- the appends ----------
 
 /// One line appended under the ledger's writer lock, rotating to `.1` first when it would pass `max`.
+// writes: fleet's own
 fn append_rotating(path: &Path, data: &[u8], max: u64, lock_path: Option<&Path>) {
     let Some(parent) = path.parent() else {
         return;
@@ -1591,11 +1751,7 @@ fn put_prompt_census_cache(
         .saturating_add(df_bytes)
         .saturating_add(std::mem::size_of::<PromptCensusEntry>());
     let mut held = prompt_census_cache().lock().unwrap_or_else(|e| e.into_inner());
-    held.retain(|(p, _)| p != &path);
-    while held.len() >= PROMPT_CENSUS_CACHE_CAP {
-        held.remove(0);
-    }
-    held.push((
+    fleetd_infra::filecache::hold_newest(&mut held, PROMPT_CENSUS_CACHE_CAP, (
         path,
         PromptCensusEntry {
             stamp,
@@ -1607,7 +1763,7 @@ fn put_prompt_census_cache(
             df,
             approx_bytes,
         },
-    ));
+    ), |a, b| a.0 == b.0);
 }
 
 /// Process-wide heap census reading for the bounded stat-keyed `prompt-census.json` cache.
@@ -1839,6 +1995,9 @@ pub(crate) fn record_observed(
         row.insert("silent".into(), json!(true));
     }
     row.insert("cap".into(), json!(cap));
+    if let Some(outcome) = rendered.lookup.as_deref() {
+        row.insert("lookup".into(), json!({"seat": rendered.seat, "outcome": outcome}));
+    }
     if is_notice(prompt) {
         row.insert("notice".into(), json!(true));
     }
@@ -1896,12 +2055,15 @@ pub(crate) fn record_observed(
         if rendered.pinned_block.is_some() {
             seen.pinned = rendered.pinned_block.clone();
             seen.pinned_turn = Some(turn);
+            seen.pinned_notices = 0;
             if let Some(cp) = rendered.pinned_checkpoint {
                 seen.pinned_checkpoint = Some(cp);
             }
             if let Some(step) = rendered.pinned_step {
                 seen.pinned_step = Some(step);
             }
+        } else if super::owner_provenance::opens_a_machine_envelope(prompt) {
+            seen.pinned_notices = seen.pinned_notices.saturating_add(1);
         }
         for (id, score, fp) in &rendered.jit_delivered {
             seen.fired.insert(id.clone(), json!([turn, score]));
@@ -1911,6 +2073,15 @@ pub(crate) fn record_observed(
         }
         if let Some(pair) = rendered.posture_ending.clone() {
             seen.posture.get_or_insert_with(Map::new).insert("ending".into(), pair);
+        }
+        if let Some(digest) = rendered.posture_notice.clone() {
+            seen.posture_notice = Some((digest, turn));
+            seen.posture_notice_notices = 0;
+        } else if seen.posture_notice.is_some() && super::owner_provenance::opens_a_machine_envelope(prompt) {
+            seen.posture_notice_notices = seen.posture_notice_notices.saturating_add(1);
+        }
+        if let Some(digest) = rendered.directives.clone() {
+            seen.directives = Some((digest, turn));
         }
         seen_save(&seen_dir, session, &seen, &ts);
     }
@@ -1927,6 +2098,10 @@ pub(crate) fn record_observed(
     // 2a. The aftlog line this answer carried is said once: marked delivered only when the answer left with it.
     if let Some(id) = rendered.aftlog.as_deref().filter(|_| !s.denied && bytes > 0 && !session.is_empty()) {
         crate::aftlog::delivered(env.global_dir, session, id, &ts);
+    }
+
+    if let (Some(guard), Some(seat)) = (rendered.refusal_tell.as_deref().filter(|_| !s.denied && bytes > 0), rendered.seat.as_deref()) {
+        crate::refusaltell::delivered(env.global_dir, seat, guard, &ts);
     }
 
     if !s.denied {
@@ -2039,6 +2214,7 @@ pub(crate) fn record_agy_wake(
         seen.turn = seen.turn.saturating_add(1);
         seen.pinned = Some(digest.to_string());
         seen.pinned_turn = Some(seen.turn);
+        seen.pinned_notices = 0;
         if let Some(crate::adapters::AgyTranscriptCheckpoint::Read {
             latest_checkpoint,
             latest_step,
@@ -2152,7 +2328,7 @@ mod hardening_w4_tests {
         st.lines.insert("fp1".to_string(), (0, i64::MIN));
         seen_save(&seen_dir, "overflow-lines", &st, "2026-12-10T00:00:00Z");
 
-        let max_path = seen_dir.join(format!("{}.json", super::super::pk_slug("max-turn-sess")));
+        let max_path = seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug("max-turn-sess", 60)));
         let doc = json!({ "v": 1, "turn": i64::MAX, "fired": {} });
         fs::write(&max_path, doc.to_string()).unwrap();
 
@@ -2177,6 +2353,7 @@ mod hardening_w4_tests {
             chat_name: None,
             chat_dir: None,
             canonical: None,
+            held_notes: Vec::new(),
         };
         record(&env, &settlement);
         assert_eq!(seen_load(&seen_dir, "max-turn-sess").turn, i64::MAX);
@@ -2200,13 +2377,14 @@ mod hardening_w4_tests {
     }
 
     #[test]
-    fn a_hint_counts_delivered_only_for_the_whole_test_name_not_a_longer_tests_prefix() {
-        let action = r#"{"hookSpecificOutput":{"additionalContext":"see why: fixture-tool inspect debug --test module::same_extra","hookEventName":"PostToolUse"}}"#;
-        assert!(hint_delivered(action, "module::same_extra"));
-        assert!(!hint_delivered(action, "module::same"), "a longer test name must not spend a shorter one's hint");
-        let new = r#"{"hookSpecificOutput":{"additionalContext":"see why: fixture-tool inspect debug --test module::name\n","hookEventName":"PostToolUse"}}"#;
-        assert!(hint_delivered(new, "module::name"));
-        assert!(hint_delivered(r#"..."debug --test module::name""#, "module::name"));
+    fn a_delivered_note_is_read_back_whole_from_its_answer() {
+        let note = "red: module::same at a.rs:1:2\n  left: 1\n  right: 2";
+        let action = |context: &str| json!({"hookSpecificOutput": {"additionalContext": context, "hookEventName": "PostToolUse"}}).to_string();
+        for context in [note.to_string(), format!("[fleet] another note\n{note}\n[fleet] and one after it")] {
+            assert_eq!(delivered_note(&action(&context)).as_deref(), Some(note));
+        }
+        assert_eq!(delivered_note(&action("[fleet] no failure, though red: is said here")), None);
+        assert_eq!(delivered_note("red: not an answer"), None);
     }
 
     #[test]
@@ -2219,7 +2397,7 @@ mod hardening_w4_tests {
         let mut settings = BTreeMap::new();
         settings.insert("inject.seen_dir".into(), json!(seen_dir.to_string_lossy()));
         let sid = "agy-reset-unit";
-        let slug = super::super::pk_slug(sid);
+        let slug = fleetd_infra::text::pk_slug(sid, 60);
         let seen_path = seen_dir.join(format!("{slug}.json"));
         let reset_path = seen_path.with_extension("json.reset");
 
@@ -2277,7 +2455,7 @@ mod hardening_w4_tests {
         let heard = heard_pinned(&seen_dir, sid)
             .expect("heard_pinned must read freshly saved seen file")
             .expect("heard_pinned must not be suppressed by an orphaned .json.reset");
-        assert!(heard.is_fresh("newdigest1234567", 0));
+        assert!(heard.is_fresh("newdigest1234567", Cadence { turns: 0, notices: 24 }, false));
         assert!(heard.pinned_checkpoint_covered(20));
 
         // 2. Slow-writer race guard (reset_seen == false / seen_save): a pending .json.reset dropped after

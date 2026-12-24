@@ -1,9 +1,16 @@
-//! Only a named failure from the runner that was actually invoked, or from a fab job's log read back by its job id
-//! (`fab tail`, `fab job log`, a grep or script over the attempt log), can supply a debug selector.
-use std::path::Path;
+//! After a red test run the seat's next context holds the red itself: test, file:line, message, both values. What its
+//! command filtered away is read from the fab job's own log on this host. A run whose output already shows it stays silent.
+//! Only a failure from the runner that was actually invoked, or from a fab job's log read back by its job id
+//! (`fab tail`, `fab job log`, a grep or script over the attempt log), counts.
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use fleetd_infra::shell;
 use serde_json::{Map, Value};
+
+use super::red;
 
 // Bound both the error text lowercased for exit detection and each output tail searched for a name.
 const OUTPUT_WINDOW_BYTES: usize = 64 * 1024;
@@ -17,39 +24,212 @@ const MAX_SCRIPT_NESTING: usize = 2;
 const SIGINT_EXIT: i64 = 130;
 // Keep the inline hint short without truncating the selector into a different test name.
 const MAX_SELECTOR_BYTES: usize = 256;
+// A job log is read head (fab's checkout line) and tail (the runners' failure sections), in pieces, and dropped whole
+// once the time is up, all of a call's logs together: the answer waits for them, so a slow disk costs the note, never the call.
+const LOG_HEAD_BYTES: u64 = 8 * 1024;
+// Shared by all of a call's logs: it bounds the parse as the time bounds the read. In 110 replayed calls no red
+// told from a log stood more than 100 KB from its end.
+const LOG_TAIL_BYTES: u64 = 256 * 1024;
+const LOG_PIECE_BYTES: usize = 128 * 1024;
+const LOG_BUDGET: Duration = Duration::from_millis(40);
+// A command to run again is copied whole or not at all; a longer one is named by its filter.
+const MAX_AGAIN_BYTES: usize = 400;
+// A command can name many jobs; the note tells one red.
+const MAX_JOBS: usize = 4;
+/// The note's first word. Its other lines are indented, so the settled answer can find the whole note again.
+pub(crate) const NOTE: &str = "red: ";
+const WHOSE: &str = "  whose red: ";
+/// The line a red fab test job ends with: the command that runs its red tests alone (fleetd-fab's failure_debug.sh). The note
+/// carries it, for the reader who cut the end of the log off.
+const ONLY_RED: &str = "[fab.test.command] only the red again";
+const AGAIN: &str = "  only the red again";
 
-/// Advice only. The answer adapter decides whether the note reaches this harness.
+/// Advice only. `caller` is the call's own environment (`Call::peer_environ`). The answer adapter decides whether the note reaches
+/// this harness.
 pub(crate) fn note(
     config: &crate::chains::ChainConfig,
+    caller: &BTreeMap<String, String>,
     assistant: &[String],
     payload: &Map<String, Value>,
     failure_event: bool,
     pending: &crate::settle::prompt::PendingHints,
 ) -> Option<(String, crate::settle::prompt::HintReservation)> {
-    if assistant.is_empty()
-        || !config
-            .settings
-            .get("assistant.test_failure_hint")
-            .or_else(|| crate::facts::catalog_default("assistant.test_failure_hint"))?
-            .as_bool()?
+    if !config
+        .settings
+        .get("assistant.test_failure_hint")
+        .or_else(|| crate::facts::catalog_default("assistant.test_failure_hint"))?
+        .as_bool()?
     {
         return None;
     }
-    let test = selector(payload, failure_event, &config.state_root)?;
-    if assistant
-        .iter()
-        .any(|word| word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./+-".contains(&b)))
-    {
-        return None;
-    }
+    let run = run(payload, failure_event, &config.state_root)?;
     let home = config.environ.get("HOME").map(String::as_str);
+    let results = || crate::settle::expand_dir(&config.global_dir, &config.settings, home, "fabd_node.root", None).join("state/results");
+    let word = |w: &String| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./+-".contains(&b));
+    let debugger = (!assistant.is_empty() && assistant.iter().all(word)).then(|| assistant.join(" "));
+    let (mut names, mut job) = (Vec::new(), None);
+    let told = run.tell(results, debugger.as_deref(), &mut names, &mut job);
     let dir = crate::settle::inject_seen_dir(&config.global_dir, &config.settings, home);
-    let hold = pending.reserve(&dir, payload, &test)?;
-    Some((format!("see why: {} debug --test {test}", assistant.join(" ")), hold))
+    // Of a red the output already shows whole, only its name stands above the line that says whose it is.
+    let note = told.clone().or_else(|| Some(head(names.first()?, "", names.len())))?;
+    let hold = pending.reserve(&dir, payload, &note)?;
+    let whose = super::whose_red::line(config, caller, payload, &names, run.jobs.is_empty(), job.as_deref()).map(|l| format!("\n{WHOSE}{l}"));
+    let again = run.again(results, job.as_deref()).map(|l| format!("\n{AGAIN}{l}"));
+    (told.is_some() || whose.is_some() || again.is_some()).then(|| (format!("{note}{}{}", whose.unwrap_or_default(), again.unwrap_or_default()), hold))
+}
+
+fn head(test: &str, place: &str, count: usize) -> String {
+    let of = if count > 1 { format!(" (1 of {count} red)") } else { String::new() };
+    format!("{NOTE}{test}{place}{of}")
+}
+
+/// The whole note in a delivered answer's context: its first line and the indented lines under it, but for the line that says
+/// whose red it is, whose ages change with every run, and the one with the command.
+pub(crate) fn delivered(context: &str) -> Option<String> {
+    let mut lines = context.lines().skip_while(|l| !l.starts_with(NOTE));
+    let head = lines.next()?;
+    Some(std::iter::once(head).chain(lines.take_while(|l| l.starts_with("  ")).filter(|l| !l.starts_with(WHOSE) && !l.starts_with(AGAIN))).collect::<Vec<_>>().join("\n"))
+}
+
+struct Run<'a> {
+    /// The answer's own texts, without colour codes.
+    texts: Vec<String>,
+    /// The runner's failure is proved by its exit or its own summary. Unproved, the job's log has to show it.
+    proved: bool,
+    jobs: Vec<String>,
+    /// The command that ran, read through the trap wrapper, and whether it ran the job itself or only read its log.
+    command: std::borrow::Cow<'a, str>,
+    ran: bool,
+}
+
+impl Run<'_> {
+    /// What the output leaves out of the first failure; `names` gets every test this run is proved to have failed, and `of` the
+    /// job that failed them: the one whose log says so, else the only one named.
+    fn tell(&self, results: impl Fn() -> PathBuf, debugger: Option<&str>, names: &mut Vec<String>, of: &mut Option<String>) -> Option<String> {
+        *of = self.jobs.first().filter(|_| self.jobs.len() == 1).cloned();
+        let mut seen: Vec<red::Reds> = self.texts.iter().map(|t| red::read(tail(t))).collect();
+        let told = seen.iter().find_map(|r| r.told()).cloned();
+        let mut shown: Vec<String> = Vec::new();
+        for name in seen.iter().flat_map(|r| &r.names) {
+            if !shown.contains(name) {
+                shown.push(name.clone());
+            }
+        }
+        if self.proved {
+            names.clone_from(&shown);
+        }
+        if told.as_ref().is_some_and(red::Red::valued) {
+            return None;
+        }
+        let by = Instant::now() + LOG_BUDGET;
+        let logs = || self.jobs.iter().map_while(|job| (Instant::now() < by).then(|| job_log(&results().join(job), LOG_TAIL_BYTES / self.jobs.len() as u64, by).map(|log| (job, log)))).flatten().map(|(job, log)| (red::read(&log), log, job));
+        // Of several jobs, the one whose failure the output names; else the first that is red.
+        let mut red_logs: Vec<_> = logs().filter(|(r, log, _)| !r.names.is_empty() && (self.proved || window(log).any(|l| Runner::JobLog.failed(l)))).collect();
+        let at = red_logs.iter().position(|(r, ..)| r.names.iter().any(|n| shown.iter().any(|s| red::same(n, s)))).unwrap_or(0);
+        let log = (at < red_logs.len()).then(|| red_logs.swap_remove(at)).map(|(red, _, job)| {
+            *of = Some(job.clone());
+            red
+        });
+        if log.is_none() && !self.proved {
+            return None;
+        }
+        if let Some(log) = &log {
+            names.clone_from(&log.names);
+        }
+        let count = names.len();
+        let from_log = log.is_some();
+        seen.splice(0..0, log);
+        let mut red = seen.iter().filter(|r| r.told().is_some()).chain(&seen).find_map(red::Reds::first)?;
+        let known = told.is_some();
+        // Nothing the output did not say already is worth a line.
+        let again = seen.iter().skip(usize::from(from_log)).find_map(red::Reds::first).is_some_and(|r| r.place == red.place && r.message == red.message);
+        if let Some(told) = told {
+            // The output shows the failure but no values: only the values are news.
+            if !red.valued() || !red::same(&red.test, &told.test) {
+                red = red::Red { message: Vec::new(), ..told };
+            }
+        }
+        // The message is nowhere: the command's own filter cut it, in the job too. The whole text is one run away.
+        let cut = (!known && !red.has_message()).then(|| self.cut(from_log)).flatten();
+        let ask = debugger.filter(|_| cut.is_none() && !red.valued()).and_then(|d| Some(format!("  values: {d} debug --test {}", selector(&seen, &red.test)?)));
+        if ask.is_none() && cut.is_none() && (again || red.message.is_empty() && (known || red.place.is_none())) {
+            return None;
+        }
+        let place = red.place.map(|p| format!(" at {p}")).unwrap_or_default();
+        Some(std::iter::once(head(&red.test, &place, count)).chain(red.message.iter().map(|l| format!("  {l}"))).chain(cut).chain(ask).collect::<Vec<_>>().join("\n"))
+    }
+
+    // What the job's last lines say after ONLY_RED, from the output or else from the end of the job's log.
+    fn again(&self, results: impl Fn() -> PathBuf, job: Option<&str>) -> Option<String> {
+        let said = |text: &str| window(text).filter_map(|l| l.strip_prefix(ONLY_RED)).last().map(str::to_owned);
+        self.texts.iter().find_map(|t| said(t)).or_else(|| said(&job_log(&results().join(job?), OUTPUT_WINDOW_BYTES as u64, Instant::now() + LOG_BUDGET)?))
+    }
+
+    // One line that says why no message is here, with the run that shows it. A job's log not on this host may hold it.
+    fn cut(&self, from_log: bool) -> Option<String> {
+        if !self.ran {
+            return from_log.then(|| "  no message in the job's log either: run that job again without the filter in its command".to_owned());
+        }
+        if !from_log && !self.jobs.is_empty() {
+            return None;
+        }
+        let (whole, filter) = super::unfilter::unfiltered(&self.command)?;
+        Some(if whole.len() <= MAX_AGAIN_BYTES && !whole.contains('\n') {
+            format!("  its message was cut by this command's own filter; run: {whole}")
+        } else {
+            let filter: String = filter.chars().take(80).filter(|c| *c != '\n').collect();
+            format!("  its message was cut by this command's own `{filter}`; run it again without that")
+        })
+    }
+}
+
+// The test as the debugger takes it, one shell word: fab's own selector line for it, else the runner's name. Vitest's
+// holds spaces and needs quotes.
+fn selector(seen: &[red::Reds], test: &str) -> Option<String> {
+    let ids = seen.iter().filter_map(|r| r.id.as_deref()).filter(|id| red::same(id, test));
+    ids.chain([test]).find_map(quoted)
+}
+
+fn quoted(test: &str) -> Option<String> {
+    let vitest = test.len() <= MAX_SELECTOR_BYTES && !test.starts_with('-') && !test.contains('\n') && (test.contains(".test.") || test.contains(".spec."));
+    safe(test).map(str::to_owned).or_else(|| vitest.then(|| format!("'{}'", test.replace('\'', r"'\''"))))
+}
+
+// The newest attempt's log of one job, where fabd keeps it on this host; on another host there is none to read.
+fn job_log(dir: &Path, tail: u64, by: Instant) -> Option<String> {
+    // fail-open-allow: the note is advice; a log that cannot be read is the same as a job run elsewhere
+    let logs = std::fs::read_dir(dir).ok()?.filter_map(|e| {
+        let e = e.ok()?;
+        let name = e.file_name();
+        let named = name.to_str().is_some_and(|n| n.starts_with("att_") && n.ends_with(".log"));
+        let meta = e.metadata().ok().filter(|m| named && m.is_file())?;
+        Some((meta.modified().ok()?, meta.len(), e.path()))
+    });
+    let (_, len, path) = logs.max()?;
+    // fail-open-allow: as above
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut text = Vec::new();
+    let start = len.saturating_sub(tail);
+    if start > 0 {
+        file.by_ref().take(LOG_HEAD_BYTES.min(start)).read_to_end(&mut text).ok()?;
+        text.push(b'\n');
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut piece = vec![0; LOG_PIECE_BYTES];
+    let mut rest = file.take(tail);
+    loop {
+        match rest.read(&mut piece).ok()? {
+            0 => return Some(red::plain(&String::from_utf8_lossy(&text))),
+            n => text.extend_from_slice(&piece[..n]),
+        }
+        if Instant::now() > by {
+            return None;
+        }
+    }
 }
 
 /// `trap_root`: the hook chain's state root, whose hub-cost trap wrapper hides the seat's command (crate::hubcost).
-pub(crate) fn selector(payload: &Map<String, Value>, failure_event: bool, trap_root: &Path) -> Option<String> {
+fn run<'a>(payload: &'a Map<String, Value>, failure_event: bool, trap_root: &Path) -> Option<Run<'a>> {
     if payload.get("tool_name")? != "Bash" {
         return None;
     }
@@ -84,11 +264,6 @@ pub(crate) fn selector(payload: &Map<String, Value>, failure_event: bool, trap_r
     if command.len() > MAX_COMMAND_BYTES {
         return None;
     }
-    let (runner, own_exit) = runner(command, trap_root)?;
-    // The runner's own exit decides when the command returns it; a success is never overridden.
-    if own_exit && exit == 0 {
-        return None;
-    }
     let fields = [
         resp,
         &resp["stdout"],
@@ -97,23 +272,41 @@ pub(crate) fn selector(payload: &Map<String, Value>, failure_event: bool, trap_r
         &resp["error"],
         payload.get("error").unwrap_or(&Value::Null),
     ];
-    let texts: Vec<&str> = fields.into_iter().filter_map(Value::as_str).collect();
-    // A hidden exit counts as failed only on the runner's own failure summary, never on a name line alone.
-    if !(own_exit && exit > 0) && !texts.iter().flat_map(|t| window(t)).any(|line| runner.failed(line)) {
+    let texts: Vec<String> = fields.into_iter().filter_map(Value::as_str).map(red::plain).collect();
+    // fab names its own job in the run's output, whatever script ran in it.
+    let own: Vec<&str> = texts.iter().flat_map(|t| window(t)).filter_map(|l| job_ids(l.strip_prefix("fab: job ")?).next()).collect();
+    let (runner, own_exit) = runner(command, trap_root).or_else(|| (!own.is_empty()).then_some((Runner::JobLog, false)))?;
+    // The runner's own exit decides when the command returns it; a success is never overridden.
+    if own_exit && exit == 0 {
         return None;
     }
-    // fab's own selector line names the test as the debugger takes it; else the runner's first named failure.
-    texts.iter().find_map(|t| debug_id(t)).map(str::to_owned).or_else(|| texts.iter().find_map(|t| runner.first_name(t)))
+    // A hidden exit counts as failed only on the runner's own failure summary, never on a name line alone.
+    let proved = own_exit && exit > 0 || texts.iter().flat_map(|t| window(t)).any(|line| runner.failed(line));
+    let ran = !own.is_empty() || !names_a_job(command);
+    let mut jobs: Vec<String> = Vec::new();
+    for job in own.into_iter().chain(job_ids(command)) {
+        if jobs.len() < MAX_JOBS && !jobs.iter().any(|j| j == job) {
+            jobs.push(job.to_owned());
+        }
+    }
+    // Unproved, a job's log is worth reading only for a sign of red, or for a command that reads the job itself.
+    let reads = || ["fab log ", "fab tail ", "fab job log ", "fab job wait ", "results/job_"].iter().any(|w| command.contains(w));
+    let sign = |l: &str| l.contains("panicked at ") || l.ends_with(" ... FAILED") || l.starts_with("fab: job ") && l.contains(": FAILED");
+    (proved || !jobs.is_empty() && (reads() || texts.iter().flat_map(|t| window(t)).any(sign))).then_some(Run {
+        texts,
+        proved,
+        jobs,
+        command: crate::hubcost::trap_payload(trap_root, command).map_or(command.into(), Into::into),
+        ran,
+    })
 }
 
-// fleetd-fab's failure_debug.sh prints the first failing test as `pa debug --test` takes it: `[fab.test.failure_debug] <id>`.
-fn debug_id(text: &str) -> Option<&str> {
-    window(text).find_map(|line| safe(line.strip_prefix("[fab.test.failure_debug] ")?))
-}
-
-// Go names a failed test's package after all its failures, in the first `FAIL\t<import path>\t<time>` line after it.
-fn go_package(line: &str) -> Option<&str> {
-    line.strip_prefix("FAIL\t")?.split_once('\t').map(|(pkg, _)| pkg)
+fn tail(text: &str) -> &str {
+    let mut start = text.len().saturating_sub(OUTPUT_WINDOW_BYTES);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
 }
 
 // The trimmed lines of a text's tail. Failures are usually at the end. Never turn a clipped line into a name.
@@ -131,7 +324,8 @@ enum Runner {
     Go,
     Pytest,
     Workspace,
-    /// A fab job's log read back after the run: any runner's shapes, and its exit is never the runner's.
+    Vitest,
+    /// A fab job's log, or a fab script that calls no runner by name: any runner's shapes, and its exit is never the runner's.
     JobLog,
 }
 
@@ -143,17 +337,22 @@ fn runner(command: &str, trap_root: &Path) -> Option<(Runner, bool)> {
     runner_in(command, MAX_SCRIPT_NESTING).or_else(|| names_a_job(command).then_some((Runner::JobLog, false)))
 }
 
-// Whether the command names a fab job id (`job_` and 24 hex digits, fleetd-fab's `job.submit`), the one word every
+fn names_a_job(command: &str) -> bool {
+    job_ids(command).next().is_some()
+}
+
+// The fab job ids in a text (`job_` and 24 hex digits, fleetd-fab's `job.submit`), the one word every
 // read of a job's log carries: `fab tail NODE JOB`, `fab job log JOB`, a grep or a script over `results/JOB/att_*.log`.
 // The command's text is searched whole, so a heredoc script's words count too.
-fn names_a_job(command: &str) -> bool {
+fn job_ids(command: &str) -> impl Iterator<Item = &str> {
     const HEX: usize = 24;
     let bytes = command.as_bytes();
-    command.match_indices("job_").any(|(at, _)| {
+    command.match_indices("job_").filter_map(move |(at, _)| {
         let end = at + 4 + HEX;
-        (at == 0 || !is_word(bytes[at - 1]))
+        ((at == 0 || !is_word(bytes[at - 1]))
             && bytes.get(at + 4..end).is_some_and(|id| id.iter().all(|b| b.is_ascii_hexdigit()))
-            && bytes.get(end).is_none_or(|&b| !is_word(b))
+            && bytes.get(end).is_none_or(|&b| !is_word(b)))
+        .then(|| &command[at..end])
     })
 }
 
@@ -214,6 +413,8 @@ fn classify(words: &[shell::Word]) -> Option<Runner> {
         "cargo" if args.find(|s| !s.starts_with('+')) == Some("test") => Some(Runner::Cargo),
         "go" if args.next() == Some("test") => Some(Runner::Go),
         "pytest" => Some(Runner::Pytest),
+        "vitest" => Some(Runner::Vitest),
+        "npx" | "pnpm" | "npm" | "yarn" if args.any(|s| s == "vitest") => Some(Runner::Vitest),
         "python" | "python3" if args.next() == Some("-m") && args.next() == Some("pytest") => Some(Runner::Pytest),
         "test-workspace" if exe.text == "scripts/test-workspace" || exe.text.ends_with("/scripts/test-workspace") => {
             Some(Runner::Workspace)
@@ -238,57 +439,20 @@ impl Runner {
             Self::Cargo => cargo,
             Self::Go => go,
             Self::Workspace => cargo || go,
-            Self::JobLog => cargo || go || Self::Pytest.failed(line),
+            Self::JobLog => cargo || go || Self::Pytest.failed(line) || Self::Vitest.failed(line),
+            Self::Vitest => red::vitest(line).is_some(),
             // `1 failed, 2 passed in 0.12s`, with or without the `=` rule around it.
             Self::Pytest => {
                 let mut count = false;
                 line.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).any(|w| {
                     let hit = count && w == "failed";
-                    count = w.bytes().all(|b| b.is_ascii_digit());
+                    count = w != "0" && w.bytes().all(|b| b.is_ascii_digit());
                     hit
                 })
             }
         }
     }
 
-    // The first failing test the text names. Cargo names one three ways: its `test X ... FAILED` line, the
-    // `---- X stdout ----` header of its panic, and the closing `failures:` list, which is all a `| tail` may keep.
-    // A Go test is qualified by its package, `<import path>::<Test>`, as a name alone is ambiguous across packages.
-    fn first_name(self, text: &str) -> Option<String> {
-        let mut after_failures = false;
-        let mut lines = window(text);
-        let (name, go) = lines.by_ref().find_map(|line| {
-            let listed = after_failures && self.cargo();
-            after_failures = line == "failures:";
-            let go = line.starts_with("--- FAIL: ");
-            listed.then(|| safe(line)).flatten().map(|n| (n, false)).or_else(|| Some((self.name(line)?, go)))
-        })?;
-        let qualified = go.then(|| lines.find_map(go_package)).flatten().map(|pkg| format!("{pkg}::{name}"));
-        Some(qualified.filter(|id| safe(id).is_some()).unwrap_or_else(|| name.to_owned()))
-    }
-
-    fn cargo(self) -> bool {
-        matches!(self, Self::Cargo | Self::Workspace | Self::JobLog)
-    }
-
-    fn name(self, line: &str) -> Option<&str> {
-        let name = if self.cargo() && line.starts_with("test ") {
-            line.strip_prefix("test ")?.strip_suffix(" ... FAILED")?
-        } else if self.cargo() && line.starts_with("---- ") {
-            line.strip_prefix("---- ")?.strip_suffix(" stdout ----")?
-        } else if matches!(self, Self::Go | Self::Workspace | Self::JobLog) && line.starts_with("--- FAIL: ") {
-            let rest = line.strip_prefix("--- FAIL: ")?;
-            rest.split_once(" (").map_or(rest, |(name, _)| name)
-        } else if matches!(self, Self::Pytest | Self::JobLog) {
-            let rest = line.strip_prefix("FAILED ")?;
-            let node = rest.split_once(" - ").map_or(rest, |(node, _)| node);
-            node.split_once(".py::").filter(|(_, test)| !test.is_empty())?;
-            node
-        } else {
-            return None;
-        };
-        safe(name)
-    }
 }
 
 // One literal shell word, never an option, glob, traversal or fragment of a quoted name.
@@ -304,6 +468,13 @@ fn safe(name: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The test a proved failure's output names first, as the debugger takes it.
+    fn selector(payload: &Map<String, Value>, failure_event: bool, trap_root: &Path) -> Option<String> {
+        let run = run(payload, failure_event, trap_root).filter(|r| r.proved)?;
+        let seen: Vec<_> = run.texts.iter().map(|t| red::read(tail(t))).collect();
+        super::selector(&seen, seen.iter().find_map(|r| r.names.first())?)
+    }
 
     #[test]
     fn named_failures_only() {

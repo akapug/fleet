@@ -6,17 +6,17 @@
 //!   background waiter thread (`ownerwords-wait`, bounded to `RECORD_WAITS_MAX` entries and `RECORD_WAIT` deadline)
 //!   that re-reads only when the transcript grows.
 
+use fleetd_infra::filecache::FileStamp;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fleetd_infra::fs::{create_private_dirs, open_no_follow, read_regular, LockGuard};
 use fleetd_infra::heap::Reading;
-use fleetd_infra::pyjson::{self, PyJson};
 use serde_json::{json, Map, Value};
 
 use super::owner_provenance::Ledgers;
@@ -240,16 +240,9 @@ fn find_prompt_in_tail(
 const OWNER_IDS_CACHE_CAP: usize = 32;
 const OWNER_IDS_PROBE_BYTES: usize = 64;
 
-type OwnerIdsStamp = (u64, u64, u64, i128, i128, u32);
-
-fn owner_ids_stamp(meta: &fs::Metadata) -> OwnerIdsStamp {
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-    (meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns, meta.mode())
-}
 
 struct OwnerIdsEntry {
-    stamp: OwnerIdsStamp,
+    stamp: FileStamp,
     parsed_end: u64,
     tail_probe: Vec<u8>,
     ids: HashSet<String>,
@@ -329,7 +322,7 @@ enum IdsAppend {
 
 fn try_append_owner_ids(
     path: &Path,
-    prev_stamp: OwnerIdsStamp,
+    prev_stamp: FileStamp,
     prev_parsed_end: u64,
     prev_probe: &[u8],
     prev_ids: &HashSet<String>,
@@ -346,7 +339,7 @@ fn try_append_owner_ids(
     if !fmeta.is_file() {
         return Err(());
     }
-    if fmeta.dev() != prev_stamp.0 || fmeta.ino() != prev_stamp.1 || fmeta.len() <= prev_stamp.2 || fmeta.len() < prev_parsed_end {
+    if fmeta.dev() != prev_stamp.dev || fmeta.ino() != prev_stamp.ino || fmeta.len() <= prev_stamp.len || fmeta.len() < prev_parsed_end {
         return Ok(IdsAppend::Fallback);
     }
     let probe_len = prev_probe.len();
@@ -389,8 +382,8 @@ fn try_append_owner_ids(
         (prev_parsed_end, prev_probe.to_vec())
     };
     let found = ids.contains(row_id) || trailing_id.as_deref() == Some(row_id);
-    let after_stamp = owner_ids_stamp(&fmeta);
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && owner_ids_stamp(&m) == after_stamp) {
+    let after_stamp = FileStamp::from_meta(&fmeta);
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && FileStamp::from_meta(&m) == after_stamp) {
         let approx = approx_ids_bytes(path, &ids, trailing_id.as_ref());
         let mut held = owner_ids_cache().lock().unwrap_or_else(|e| e.into_inner());
         lru_put_ids(
@@ -421,7 +414,7 @@ fn id_already_recorded(path: &Path, row_id: &str) -> Result<bool, ()> {
             return Err(());
         }
     };
-    let stamp = owner_ids_stamp(&meta);
+    let stamp = FileStamp::from_meta(&meta);
     let append_candidate = {
         let mut held = owner_ids_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = held.iter().position(|(p, _)| p == path) {
@@ -434,7 +427,7 @@ fn id_already_recorded(path: &Path, row_id: &str) -> Result<bool, ()> {
                 return Ok(hit_found);
             }
             let e = &held[pos].1;
-            if e.stamp.0 == stamp.0 && e.stamp.1 == stamp.1 && stamp.2 > e.stamp.2 && e.parsed_end <= stamp.2 {
+            if e.stamp.dev == stamp.dev && e.stamp.ino == stamp.ino && stamp.len > e.stamp.len && e.parsed_end <= stamp.len {
                 Some((e.stamp, e.parsed_end, e.tail_probe.clone(), e.ids.clone()))
             } else {
                 held.remove(pos);
@@ -484,7 +477,7 @@ fn id_already_recorded(path: &Path, row_id: &str) -> Result<bool, ()> {
     };
     let found = ids.contains(row_id) || trailing_id.as_deref() == Some(row_id);
     if let Ok(post) = fs::symlink_metadata(path) {
-        if post.file_type().is_file() && owner_ids_stamp(&post) == stamp {
+        if post.file_type().is_file() && FileStamp::from_meta(&post) == stamp {
             let keep = OWNER_IDS_PROBE_BYTES.min(end);
             let tail_probe = bytes[end - keep..end].to_vec();
             let approx = approx_ids_bytes(path, &ids, trailing_id.as_ref());
@@ -556,14 +549,8 @@ fn write_if_owner(
         Ok(false) => {}
         Ok(true) | Err(()) => return,
     }
-    let body = pyjson::dumps_spaced_utf8(&PyJson::from(&Value::Object(row))) + "\n";
-    let mut opts = OpenOptions::new();
-    opts.append(true).create(true).mode(0o600);
-    let Ok(mut fh) = open_no_follow(&path, &mut opts, true) else {
-        return;
-    };
-    if fh.metadata().is_ok_and(|m| m.is_file()) {
-        let _ = fh.write_all(body.as_bytes());
+    if let Err(e) = fleetd_infra::ownerwords::append_rows(&path, &[Value::Object(row)]) {
+        eprintln!("owner words: a prompt was not recorded: {e}");
     }
 }
 
@@ -741,11 +728,11 @@ impl Waits {
             };
             let mut keep = Vec::new();
             for mut job in held {
-                match job.look() {
+                fleetd_infra::dutyio::fold("ownerwords-wait", || match job.look() {
                     Look::Ready(rec, offset) => job.finish(rec, offset),
                     Look::Gone => {}
                     Look::Wait => keep.push(job),
-                }
+                });
             }
             let mut jobs = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let waiting = !keep.is_empty();

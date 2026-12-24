@@ -354,6 +354,12 @@ fn is_safe_rel_ref(name: &str) -> bool {
 fn read_bounded_no_follow(path: &Path, cap: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     // fail-open-allow: best-effort git metadata probe (.git/commondir/packed-refs/loose ref/config); absent or unreadable file returns None for fallback
+    match fleetd_infra::filecache::read_bounded(path, cap) {
+        Ok(bytes) => return Some(bytes.to_vec()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+        Err(_) => return None,
+    }
+    // fail-open-allow: oversized git metadata fallback (> cap); unreadable or non-regular file returns None
     let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;

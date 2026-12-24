@@ -92,14 +92,18 @@ impl Digest {
         let goal = unmounted_goal();
         let recovery = recovery_view(self.recovery.as_ref());
         let obligations = recovery.get("obligations").cloned().unwrap_or(Value::Null);
-        Ok(json!({
+        let mut doc = json!({
             "actuators": actuators,
             "custody": custody,
             "goal": goal,
             "learned": learned,
             "obligations": obligations,
             "recovery": recovery,
-        }))
+        });
+        if let Some(ending) = ending_part(&self.global) {
+            doc["ending"] = ending;
+        }
+        Ok(doc)
     }
 }
 
@@ -238,21 +242,29 @@ fn actuator_rows(state_root: &Path, caller: &str) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
+/// The setting overrides about to end and fall back (fleetd-store `SettingsDuty::ending`); absent when none is. A store
+/// that does not read says so here and leaves the rest of the digest standing.
+fn ending_part(global: &Path) -> Option<Value> {
+    match fleetd_store::SettingsDuty::new(global).ending(fleetd_store::settings::products::Product::now_secs()) {
+        Ok((_, rows)) if rows.is_empty() => None,
+        Ok((hours, rows)) => Some(json!({
+            "within_h": hours,
+            "rows": rows.iter().map(|r| json!({
+                "product": r.product, "project": r.project, "key": r.key,
+                "value": fleetd_store::settings::val::to_serde(&r.value),
+                "falls_to": fleetd_store::settings::val::to_serde(&r.falls_to),
+                "until": r.until, "who": r.who, "why": r.why,
+            })).collect::<Vec<_>>(),
+        })),
+        Err(why) => Some(json!({"state": "UNKNOWN", "why": why})),
+    }
+}
+
 fn custody_part(reader: Option<&CustodyReader>) -> Value {
-    let mut doc = match reader {
+    match reader {
         Some(f) => f(CUSTODY_LIMIT),
         None => json!({"items": [], "state": "OK", "why": Value::Null}),
-    };
-    if let Some(items) = doc.get_mut("items").and_then(Value::as_array_mut) {
-        for item in items.iter_mut() {
-            if let Some(obj) = item.as_object_mut() {
-                if let Some(id) = obj.get("id").and_then(Value::as_str).map(str::to_owned) {
-                    obj.insert("undo".into(), Value::String(format!("fleet undo custody:{id}")));
-                }
-            }
-        }
     }
-    doc
 }
 
 fn learned_part(global: &Path) -> Result<Value, String> {
@@ -405,31 +417,6 @@ mod tests {
                 r#"{"actuators": [], "custody": {"items": [], "state": "OK", "why": null}, "goal": {"changes": [{"item": "a", "to": "lead"}], "headline": "h", "held": [{"item": "b", "since": 5.0, "slowed": null, "state": "FAIL", "title": "B"}], "state": "OK"}, "learned": [], "obligations": null, "recovery": {"obligations": null, "state": "UNKNOWN", "why": "no recovery oversight is mounted"}}"#
             ]
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn argv_law_and_custody_undo_enrichment() {
-        let dir = scratch("argv");
-        let duty = Digest::new(&dir, &dir).with_custody(Arc::new(|_limit| {
-            json!({
-                "state": "OK",
-                "why": null,
-                "items": [{"id": "rcpt-42", "state": "committed"}]
-            })
-        }));
-
-        let help = duty.serve("a", &words("--help"));
-        assert_eq!(help, CliAnswer::out(0, vec![USAGE.to_owned()]));
-
-        let bad = duty.serve("a", &words("extra"));
-        assert_eq!(bad, CliAnswer::refuse(2, USAGE.to_owned()));
-
-        let ok = duty.serve("a", &[]);
-        assert_eq!(ok.rc, 0);
-        let doc: Value = serde_json::from_str(&ok.lines[0]).unwrap();
-        assert_eq!(doc["custody"]["items"][0]["undo"], json!("fleet undo custody:rcpt-42"));
-        assert_eq!(doc["goal"]["state"], json!("UNKNOWN"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

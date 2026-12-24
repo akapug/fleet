@@ -5,7 +5,7 @@
 
 use super::keeperlogs::{declared_owner, git_out, git_show, holds, module_file, slug_pattern};
 use super::pytop::PyTop;
-use super::{Fold, HealSettings};
+use super::{Fold, HealNow};
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::land_passes::{Checkout, GitRun, Measured};
 use crate::tails;
@@ -355,9 +355,7 @@ pub struct DeferredHeal {
     measured: Arc<Mutex<Option<Measured>>>,
     presence: Arc<Presence>,
     fold: Fold,
-    s: HealSettings,
-    /// `bones.ledger_read_max_bytes`, read at mount for the land-cost tail.
-    max_bytes: u64,
+    now: HealNow,
     /// State root whose `settings.json` `heal-presence` watches for setting changes.
     state_root: PathBuf,
     mounted: bool,
@@ -369,11 +367,10 @@ impl DeferredHeal {
         measured: Arc<Mutex<Option<Measured>>>,
         presence: Arc<Presence>,
         fold: Fold,
-        s: HealSettings,
-        max_bytes: u64,
+        now: HealNow,
         state_root: PathBuf,
     ) -> DeferredHeal {
-        DeferredHeal { mounter, measured, presence, fold, s, max_bytes, state_root, mounted: false }
+        DeferredHeal { mounter, measured, presence, fold, now, state_root, mounted: false }
     }
 }
 
@@ -391,10 +388,10 @@ impl Body for DeferredHeal {
             Err(_) => return Outcome::Unchanged,
         };
         hold(&self.fold).presence = Some(Arc::clone(&self.presence));
+        let s = (self.now)();
         // Presence binds the checkout's git at the commit whose code runs, over heal.guard_source_paths.
-        self.presence.bind(checkout.git.clone(), &checkout.present_ref, self.s.guard_source_paths.clone());
-        let s = &self.s;
-        if let Err(e) = tails::mount_land_cost(&self.mounter, &checkout.land_ledger, &self.fold, s.window_days, self.max_bytes) {
+        self.presence.bind(checkout.git.clone(), &checkout.present_ref, s.guard_source_paths.clone());
+        if let Err(e) = tails::mount_land_cost(&self.mounter, &checkout.land_ledger, &self.fold, s.window_days) {
             return Outcome::Failed(format!("land-cost: {e}"));
         }
         // keeper-logs: the judge logs under the checkout's state.
@@ -406,7 +403,7 @@ impl Body for DeferredHeal {
             s.log_settle_s,
             s.drift_paths.clone(),
             s.product_paths.clone(),
-        ));
+        ).reading(Arc::clone(&self.now)));
         let inputs = vec![Input::Dir(checkout.keeper_logs.clone())];
         let m = Mount { inputs, due_in: None, at_start: true, doc: "the keeper's judge logs, as check.outcome and check.fixed".into(), body };
         if let Err(e) = self.mounter.mount("timer:kernel:source:keeper-logs", m) {
@@ -435,20 +432,18 @@ impl Body for DeferredHeal {
     }
 }
 
-pub fn mount_deferred(bones: &Bones, presence: Arc<Presence>, fold: &Fold, s: &HealSettings) -> Result<(), String> {
+pub fn mount_deferred(bones: &Bones, presence: Arc<Presence>, fold: &Fold, now: &HealNow) -> Result<(), String> {
     let body = Box::new(DeferredHeal::new(
         bones.mounter(),
         bones.measured_cell(),
         Arc::clone(&presence),
         Arc::clone(fold),
-        s.clone(),
-        bones.settings().ledger_read_max_bytes,
+        Arc::clone(now),
         bones.state_root().to_path_buf(),
     ));
     let inputs = vec![
         Input::File(bones.state_root().join("settings.json")),
         Input::Job("timer:kernel:deferred:land".into()),
-        Input::Job("timer:kernel:deferred:lag".into()),
     ];
     let doc = "resolve the measured checkout, then mount heal's presence, keeper-logs and land-cost".into();
     bones.mount("timer:kernel:deferred:heal", Mount { inputs, due_in: None, at_start: true, doc, body })

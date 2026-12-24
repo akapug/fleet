@@ -3,8 +3,6 @@
 #![forbid(unsafe_code)]
 
 use super::{clock_day_hm, clock_hm, compact_text, format_span};
-use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::json;
 use fleetd_infra::regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,87 +16,8 @@ use std::sync::OnceLock;
 pub const SENSORS: [&str; 5] = ["api", "pane", "fold", "hang", "write"];
 pub const SPINNER_SAYS: &str = "its pane shows a busy spinner: ";
 pub const OVERSIZE_CLASS: &str = "request over its cap";
-pub const ROWS_PER_SEAT: usize = 512;
-
-/// Settings for seat-health sensors and remedies (no hardcodes).
-#[derive(Clone, Debug)]
-pub struct SeatHealthConfig {
-    pub enabled: bool,
-    pub look_s: f64,
-    pub api_window_s: f64,
-    pub api_errors: usize,
-    pub api_no_success_s: f64,
-    pub overload_broken_after_s: f64,
-    pub pane_min: f64,
-    pub errored_min: f64,
-    pub transient_resume_after_s: f64,
-    pub fold_share: f64,
-    pub fold_target_tokens: i64,
-    pub fold_bound_tokens: i64,
-    pub fold_window_s: f64,
-    pub reread_s: f64,
-    pub continues_per_hour: usize,
-}
-
-impl Default for SeatHealthConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            look_s: 60.0,
-            api_window_s: 1800.0,
-            api_errors: 3,
-            api_no_success_s: 600.0,
-            overload_broken_after_s: 180.0,
-            pane_min: 10.0,
-            errored_min: 5.0,
-            transient_resume_after_s: 300.0,
-            fold_share: 0.5,
-            fold_target_tokens: 300_000,
-            fold_bound_tokens: 400_000,
-            fold_window_s: 1800.0,
-            reread_s: 900.0,
-            continues_per_hour: 2,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PaneKind {
-    Error,
-    Busy,
-    Frozen,
-}
-
-impl PaneKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PaneKind::Error => "error",
-            PaneKind::Busy => "busy",
-            PaneKind::Frozen => "frozen",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PaneMark {
-    pub kind: PaneKind,
-    pub words: String,
-}
 
 struct HealthRegexes {
-    error_screens: Vec<(&'static str, Regex)>,
-    composer: Regex,
-    busy: Regex,
-    spinner_tokens: Regex,
-    spinner_prefix: Regex,
-    spinner_mid: Regex,
-    shell: Regex,
-    agent_selector: Regex,
-    agent_entry: Regex,
-    agent_more: Regex,
-    overlay: Regex,
-    ids: Regex,
-    context_text: Regex,
     turn_auth_or_proxy: Regex,
     turn_overload_or_rate: Regex,
 }
@@ -106,27 +25,7 @@ struct HealthRegexes {
 fn health_rx() -> &'static HealthRegexes {
     static RX: OnceLock<HealthRegexes> = OnceLock::new();
     RX.get_or_init(|| {
-        let elapsed = r"(?:[0-9]+h(?:\s+[0-9]+m)?(?:\s+[0-9]+s)?|[0-9]+m(?:\s+[0-9]+s)?|[0-9]+s)";
         HealthRegexes {
-            error_screens: vec![
-                ("api error", Regex::new(r"(?i)API Error:\s*\S").unwrap()),
-                ("login prompt", Regex::new(r"(?i)Please run /login|Invalid API key|Select login method").unwrap()),
-                ("connection error", Regex::new(r"(?i)Connection error|ECONNREFUSED|ENOTFOUND|socket hang up").unwrap()),
-                ("crash", Regex::new(r"(?i)Segmentation fault|Traceback \(most recent call last\)|panicked at|FATAL ERROR").unwrap()),
-                ("out of context", Regex::new(r"(?i)context (?:window|length) (?:exceeded|is full)|Prompt is too long").unwrap()),
-            ],
-            composer: Regex::new(r"(?:^|\s)[❯>]\s*$|│\s*>\s*│|⏵⏵|bypass permissions on|accept edits on|plan mode on").unwrap(),
-            busy: Regex::new(r"(?i)esc to interrupt|· \d+ tokens|⎿|Running…|Thinking…").unwrap(),
-            spinner_tokens: Regex::new(r"·\s*[↓↑]\s*[0-9][0-9.,]*[kKmM]?\s+tokens").unwrap(),
-            spinner_prefix: Regex::new(&format!(r"[…(]\s*{elapsed}\b")).unwrap(),
-            spinner_mid: Regex::new(&format!(r"(?:^|[^A-Za-z0-9_.]){elapsed}\s+·")).unwrap(),
-            shell: Regex::new(r"(?:^|\s)(?:\$|%|#)\s*$|[\w.@-]+@[\w.-]+:[^$#%]*[$#%]\s*$").unwrap(),
-            agent_selector: Regex::new(r"^\s*(?:←\s*\d+\s+agents?\b|●\s+main\b)").unwrap(),
-            agent_entry: Regex::new(r"^\s*[●◯○]\s+\S").unwrap(),
-            agent_more: Regex::new(r"^\s*↓\s+\d+\s+more\s*$").unwrap(),
-            overlay: Regex::new(r"(?i)expanded subagent list|expanded builder list|subagent panel").unwrap(),
-            ids: Regex::new(r#"(?:request_id|trace_id|id)["':= ]+[A-Za-z0-9_.:-]+|\b[0-9a-f]{8}-[0-9a-f-]{27,}\b|\bgw-[0-9a-f-]+\b"#).unwrap(),
-            context_text: Regex::new(r"(?i)prompt is too long|context[ _](?:window|length)|too many tokens|maximum context").unwrap(),
             turn_auth_or_proxy: Regex::new(
                 r"(?i)\b(?:401|403|unauthenticated|unauthorized|forbidden|authentication[ _](?:error|failed)|permission[ _](?:error|denied)|login[ _]required|invalid[ _]api[ _]key|not logged in|please run /login|select login method|invalid credential|expired token|token expired|econnrefused|connection refused|enotfound|proxy (?:error|refused|unreachable|auth|authentication|connect))\b"
             ).unwrap(),
@@ -185,6 +84,13 @@ pub fn is_box_edge(line: &str) -> bool {
     line.trim().trim_matches('─').is_empty()
 }
 
+/// A rule over a box, plain or with a session's name written into it, as Claude Code 2.x writes a named session's (every
+/// fleet seat): three rule marks at least, and one at its end. THE ONE READER of it, for the box reader (fleetd-seats
+/// `host::claude_box_live`) and the pane reader (fleetd-seats `health::pane_mark`).
+pub fn rules_off(row: &str) -> bool {
+    row.trim().starts_with("\u{2500}\u{2500}\u{2500}") && row.trim().ends_with('\u{2500}')
+}
+
 /// A composer row inside its input box: led by [`COMPOSER_LEAD`], the box's edge right under it. A `❭` row no edge closes
 /// is a past turn's echo or a menu's cursor row (Devin's resume question draws `❭ 1 Session's original directory`), never
 /// the composer.
@@ -195,6 +101,9 @@ pub fn boxed_composer(row: &str, below: Option<&str>) -> bool {
 /// The bottom non-blank rows an empty prompt is looked for in: a CLI's composer and the rule and footer rows around it
 /// (Devin: title rule, `❭` row, rule, model footer). A prompt quoted higher on the screen is not the CLI's own.
 const IDLE_WINDOW: usize = 4;
+/// A prompt cut at the pane's edge is read as its CLI's prompt only when at least this many of its chars show: the same
+/// floor the composer reader holds a placeholder cut with an ellipsis to (fleetd-seats host.rs `box_text`).
+const CUT_MIN: usize = 8;
 /// The rows a word that ends in `\Z` is read against: it holds itself to the screen's last row, so it may name rows above
 /// the composer. Grok's composer and footer read the same idle and mid-turn; the row over them says which.
 const ANCHORED_WINDOW: usize = 12;
@@ -221,107 +130,50 @@ pub fn strip_ansi(line: &str) -> String {
 /// word that ends in `\Z`; ANSI stripped), else None. The turn reader and both pane readers ([`pane_mark_with`],
 /// fleetd-seats health `pane_mark`) ask it, so a pane at its CLI's empty prompt is between turns whatever bar the
 /// CLI draws under it. A marker that does not compile matches nothing.
-pub fn at_idle_prompt(tail: &str, markers: &[String]) -> Option<String> {
+///
+/// A NARROW PANE: the rows under the box's bottom edge that, joined, are one `chrome` row ([`PaneChrome`],
+/// `seats.pane_chrome_patterns`) count as the one bar row they are on a wide pane, however many rows a narrow one
+/// wraps it onto, so the composer stays in the window; and a composer row cut at the pane's edge ([`cut_prompt`])
+/// is the prompt it starts.
+pub fn at_idle_prompt(tail: &str, markers: &[String], chrome: &PaneChrome) -> Option<String> {
     if markers.is_empty() {
         return None;
     }
     let mut rows: Vec<String> = tail.lines().rev().map(strip_ansi).filter(|l| !l.trim().is_empty()).take(ANCHORED_WINDOW).collect();
     rows.reverse();
+    let end = rows.iter().rposition(|r| is_box_edge(r)).filter(|&edge| edge + 1 < rows.len() && chrome.is_chrome(&rows[edge + 1..].join(" "))).map_or(rows.len(), |edge| edge + 2);
+    let cols = screen_cols(tail);
     markers.iter().find_map(|m| {
-        let window = if m.ends_with("\\Z") { ANCHORED_WINDOW } else { IDLE_WINDOW };
-        let bottom = rows[rows.len().saturating_sub(window)..].join("\n");
-        let hit = fleetd_infra::regex::python(m).ok()?.find(&bottom)?.as_str().lines().next().unwrap_or_default().trim().to_owned();
-        Some(hit)
+        let from = if m.ends_with("\\Z") { rows.len().saturating_sub(ANCHORED_WINDOW) } else { end.saturating_sub(IDLE_WINDOW) };
+        let window = &rows[from..];
+        let found = fleetd_infra::regex::python(m).ok()?.find(&window.join("\n")).map(|hit| hit.as_str().lines().next().unwrap_or_default().trim().to_owned());
+        found.or_else(|| cut_prompt(window, m, cols))
     })
 }
 
-fn pane_status<'a>(lines: &[&'a str], chrome: &PaneChrome) -> Option<&'a str> {
-    let rx = health_rx();
-    let chrome_tail = lines.last().is_some_and(|l| chrome.is_chrome(l));
-    let mut selector = false;
-    let mut saw_list = false;
-    let mut errored = false;
-    let mut found: Option<(usize, &'a str)> = None;
-    for (at, &line) in lines.iter().enumerate().rev() {
-        if rx.agent_selector.is_match(line) {
-            selector = true;
-            saw_list = true;
-            continue;
-        }
-        let is_entry = rx.agent_entry.is_match(line) || rx.agent_more.is_match(line);
-        if is_entry || chrome.is_chrome(line) {
-            saw_list |= is_entry;
-            errored |= rx.error_screens.iter().any(|(_, p)| p.is_match(line));
-            continue;
-        }
-        found = Some((at, line));
-        break;
-    }
-    if let Some((at, line)) = found {
-        if !errored && boxed_composer(line, lines.get(at + 1).copied()) {
-            return None;
-        }
-        return Some(if selector || (saw_list && !errored && rx.composer.is_match(line)) || chrome_tail {
-            line
-        } else {
-            lines.last().copied().unwrap_or(line)
-        });
-    }
-    if saw_list { None } else { lines.last().copied() }
+/// The pane's width as its own screen draws it: the input box's edge ([`is_box_edge`]) runs the whole width of the
+/// panes fleet reads (Claude Code's and Devin's box), so the longest such row is the width; a screen with none:
+/// None, never a guess from its text. Orca's `terminal read`, `show` and `list` carry no geometry, so the screen is
+/// the one source.
+pub fn screen_cols(tail: &str) -> Option<usize> {
+    tail.lines().map(strip_ansi).filter(|l| !l.trim().is_empty() && is_box_edge(l)).map(|l| l.trim_end().chars().count()).max()
 }
 
-/// Classify a pane tail into error, busy-spinner, frozen, or healthy (`None`), the shipped chrome skipped.
-pub fn pane_mark(tail: &str) -> Option<PaneMark> {
-    pane_mark_with(tail, PaneChrome::shipped(), &[])
-}
-
-/// [`pane_mark`] with the chrome `seats.pane_chrome_patterns` names and the seat's CLI's `seats.vendor_cli_idle_marker`
-/// patterns: a tail at that empty prompt ([`at_idle_prompt`]) is healthy before any row is weighed.
-fn pane_mark_with(tail: &str, chrome: &PaneChrome, idle: &[String]) -> Option<PaneMark> {
-    let lines: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.is_empty() || at_idle_prompt(tail, idle).is_some() {
+/// The row of `rows` that is `marker`'s prompt cut at the pane's edge: it ends in an ellipsis or runs the screen's whole
+/// width (`cols`), and the text before the cut, at least [`CUT_MIN`] chars, starts the marker. Only a literal marker (no
+/// regex syntax) has a text to be cut; a pattern's own match decides alone.
+fn cut_prompt(rows: &[String], marker: &str, cols: Option<usize>) -> Option<String> {
+    if marker.chars().any(|c| "\\.^$|?*+()[]{}".contains(c)) {
         return None;
     }
-    let last = pane_status(&lines, chrome)?;
-    let rx = health_rx();
-    for (name, pat) in &rx.error_screens {
-        if pat.is_match(last) {
-            return Some(PaneMark {
-                kind: PaneKind::Error,
-                words: format!("its pane shows {name}: {}", compact_text(last, 120)),
-            });
-        }
-    }
-    if rx.composer.is_match(last) {
-        return None;
-    }
-    if rx.spinner_tokens.is_match(last)
-        || rx.spinner_prefix.is_match(last)
-        || rx.spinner_mid.is_match(last)
-    {
-        return Some(PaneMark {
-            kind: PaneKind::Busy,
-            words: format!("{SPINNER_SAYS}{}", compact_text(last, 120)),
-        });
-    }
-    if rx.busy.is_match(last) {
-        return None;
-    }
-    if rx.shell.is_match(last) {
-        return Some(PaneMark {
-            kind: PaneKind::Error,
-            words: format!(
-                "its pane shows a shell prompt, so the CLI is gone: {}",
-                compact_text(last, 120)
-            ),
-        });
-    }
-    if rx.overlay.is_match(tail) {
-        return None;
-    }
-    Some(PaneMark {
-        kind: PaneKind::Frozen,
-        words: format!("its pane shows no prompt: {}", compact_text(last, 120)),
+    rows.iter().find_map(|row| {
+        let shown = row.trim_end();
+        let cut = match shown.strip_suffix('\u{2026}') {
+            Some(cut) => cut.trim(),
+            None if cols.is_some_and(|w| shown.chars().count() >= w) => shown.trim(),
+            None => return None,
+        };
+        (cut.chars().count() >= CUT_MIN && marker.starts_with(cut)).then(|| row.trim().to_owned())
     })
 }
 
@@ -330,17 +182,6 @@ pub fn spinner_stale(words: &str, minutes: i64) -> String {
     let rest = words.strip_prefix(SPINNER_SAYS).unwrap_or(words);
     format!("its spinner has not moved for {minutes} min (stale read or hung subagent): {rest}")
 }
-
-const KNOWN_ERROR_CLASSES: [&str; 8] = [
-    "invalid_request_error",
-    "authentication_error",
-    "permission_error",
-    "not_found_error",
-    "request_too_large",
-    "rate_limit_error",
-    "api_error",
-    "overloaded_error",
-];
 
 /// `refusal_code` - the proxy's typed content-refusal code, or None.
 pub fn refusal_code(text: &str) -> Option<String> {
@@ -373,79 +214,6 @@ fn valid_refusal_code(code: &str) -> bool {
     b[1..].iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'.' || *c == b'-')
 }
 
-/// Extract a bounded, safe error class from an upstream error body.
-pub fn error_class(body: &str) -> String {
-    if let Some(code) = refusal_code(body) {
-        return format!("content refusal ({code})");
-    }
-    if let Ok(doc) = json::decode::<Value>(body.as_bytes()) {
-        let err_type = doc.get("error").and_then(|e| e.get("type")).and_then(Value::as_str);
-        let top_type = doc.get("type").and_then(Value::as_str);
-        for cand in [err_type, top_type].into_iter().flatten() {
-            if KNOWN_ERROR_CLASSES.contains(&cand) {
-                return cand.to_string();
-            }
-        }
-    }
-    if health_rx().context_text.is_match(body) {
-        return "request_too_large".to_string();
-    }
-    "unparsed".to_string()
-}
-
-fn response_header<'a>(row: &'a Value, name: &str) -> Option<&'a str> {
-    let headers = row.get("response_headers")?.as_object()?;
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case(name) {
-            return match v {
-                Value::String(s) => Some(s.as_str()),
-                Value::Array(arr) => arr.first().and_then(Value::as_str),
-                _ => None,
-            };
-        }
-    }
-    None
-}
-
-/// True when a failed ledger row is fleet's own gate refusing a request for its size.
-fn is_oversize_row(row: &Value) -> bool {
-    if !row.get("failed").and_then(Value::as_bool).unwrap_or(false) {
-        return false;
-    }
-    if let Some(hdr) = response_header(row, "X-Fleet-Keygate") {
-        if hdr.to_ascii_lowercase().contains("oversize") {
-            return true;
-        }
-    }
-    let body = row
-        .get("fail")
-        .and_then(|f| f.get("body"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    body.contains("[fleet proxy: request over the")
-}
-
-/// Stable `<status> <class> #<sha256[:16]>` signature for a failed request row.
-pub fn error_sign(row: &Value) -> Option<String> {
-    let fail = row.get("fail").and_then(Value::as_object);
-    let status_val = fail.and_then(|f| f.get("status_code"));
-    let body = fail.and_then(|f| f.get("body")).and_then(Value::as_str).unwrap_or("");
-    if status_val.is_none() && body.is_empty() {
-        return None;
-    }
-    let status = match status_val.and_then(Value::as_i64) {
-        Some(n) if (100..=599).contains(&n) => n.to_string(),
-        _ => "unknown-status".to_string(),
-    };
-    if is_oversize_row(row) {
-        let digest = sha256_hex(b"oversize");
-        return Some(format!("{status} {OVERSIZE_CLASS} #{}", &digest[..16]));
-    }
-    let normalized = health_rx().ids.replace_all(body, "<id>");
-    let digest = sha256_hex(normalized.as_bytes());
-    Some(format!("{status} {} #{}", error_class(body), &digest[..16]))
-}
-
 pub fn oversize_of(sign: &str) -> bool {
     sign.contains(&format!(" {OVERSIZE_CLASS} #"))
 }
@@ -463,34 +231,6 @@ pub fn is_upstream_overload(sign: &str) -> bool {
     let head = sign.split_once(" #").map_or(sign, |(h, _)| h);
     let (status, cls) = head.split_once(' ').unwrap_or((head, ""));
     matches!(status, "429" | "529" | "503") || matches!(cls, "rate_limit_error" | "overloaded_error")
-}
-
-pub fn sign_remedy(sign: &str) -> Option<&'static str> {
-    if sign.is_empty() {
-        return None;
-    }
-    if oversize_of(sign) || refusal_of(sign).is_some() {
-        return Some("fold");
-    }
-    let head = sign.split_once(" #").map_or(sign, |(h, _)| h);
-    let (status, cls) = head.split_once(' ').unwrap_or((head, ""));
-    if status == "413" || cls == "request_too_large" || (status == "400" && cls == "invalid_request_error") {
-        return Some("fold");
-    }
-    if is_upstream_overload(sign) {
-        return Some("wait");
-    }
-    None
-}
-
-// Turn-ending classification (`turn_remedy` / `ending_remedy`) lives canonically in
-// `fleetd_seats::health` (covered by `fleetd-seats/tests/health_parity.rs::turn_and_ending_remedy_parity`).
-pub fn remedy_target(fold_share: f64, fold_target_tokens: i64, size: i64) -> Option<i64> {
-    if size <= 0 {
-        return None;
-    }
-    let scaled = (size as f64 * fold_share) as i64;
-    Some(scaled.min(fold_target_tokens))
 }
 
 pub fn foldable_cause(cause: &str) -> bool {
@@ -804,6 +544,16 @@ fn turn_error_snippet(reading: &str) -> &str {
     body.split_once("; ").map_or(body, |(head, _)| head)
 }
 
+/// THE ONE SENTENCE that stands where a relaunch would be advised while helpers of the seat run (or while their count is
+/// unknown): every row that would advise one says this and what to look at instead.
+pub fn keep_up(helpers: Option<usize>) -> String {
+    match helpers {
+        Some(n) => format!("leave its process up, since {n} helper(s) of it run and ending it cuts them"),
+        None => "leave its process up, since whether helpers of it run is unknown (ask it or look at its pane first; ending it cuts them)".to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn seathealth_page_text(
     seat: &str,
     sensor: &str,
@@ -812,7 +562,14 @@ pub fn seathealth_page_text(
     which: &str,
     undo: &str,
     screen: Option<&str>,
+    helpers: Option<usize>,
 ) -> String {
+    // NO ROW ADVISES A RELAUNCH OVER RUNNING HELPERS.
+    let put_back = if helpers == Some(0) {
+        format!("put it back with `fleet seat relaunch {seat}`")
+    } else {
+        format!("{}: look at `fleet seat state {seat}` and its transcript", keep_up(helpers))
+    };
     let head = format!(
         "[ACT] @{seat} is broken: {sensor} since {} ({which}). {reading}",
         clock_hm(since_us as f64 / 1e6)
@@ -822,13 +579,13 @@ pub fn seathealth_page_text(
     }
     if sensor == "hang" {
         return format!(
-            "{head}. Fleet typed nothing into it: a hung CLI does not read its input, and keys typed now land when it wakes. Read the screen below; if it is still hung, interrupt it yourself (Esc in its pane) or put it back with `fleet seat relaunch {seat}`. `fleet q seat-health` names every broken seat.\nIts screen when the hang was confirmed:\n{}",
+            "{head}. Fleet typed nothing into it: a hung CLI does not read its input, and keys typed now land when it wakes. Read the screen below; if it is still hung, interrupt it yourself (Esc in its pane) or {put_back}. `fleet q seat-health` names every broken seat.\nIts screen when the hang was confirmed:\n{}",
             screen.unwrap_or("(its screen was not read)")
         );
     }
     if sensor == "write" {
         return format!(
-            "{head}. Its CLI is writing disk above `seats.write_mbps_max`; do not poke it as an idle pane. Inspect what the PID is writing (e.g. `/proc/<pid>/fd` or `lsof -p <pid>`) and interrupt it or put it back with `fleet seat relaunch {seat}`. `fleet q seat-health` names every broken seat."
+            "{head}. Its CLI is writing disk above `seats.write_mbps_max`; do not poke it as an idle pane. Inspect what the PID is writing (e.g. `/proc/<pid>/fd` or `lsof -p <pid>`) and interrupt it or {put_back}. `fleet q seat-health` names every broken seat."
         );
     }
     if sensor == "api" && reading.contains("content refusal (") {
@@ -866,142 +623,31 @@ pub fn seathealth_page_text(
         );
     }
     format!(
-        "{head} Rows are owed to it and its pane will not take a turn: wake it with a row addressed to it, or put it back with `fleet seat relaunch {seat}`. `fleet q seat-health` names every broken seat."
+        "{head} Rows are owed to it and its pane will not take a turn: wake it with a row addressed to it, or {put_back}. `fleet q seat-health` names every broken seat."
     )
-}
-
-/// Sliding-window API request ledger fold (`seathealthread._Api`).
-#[derive(Clone, Debug)]
-pub struct ApiRow {
-    pub at: f64,
-    pub failed: bool,
-    pub sign: Option<String>,
-    pub size: Option<i64>,
-    pub session: Option<String>,
-    pub held: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct ApiRun {
-    pub count: usize,
-    pub since: Option<f64>,
-    pub sign: Option<String>,
-    pub held: usize,
-    pub gates: Vec<String>,
-    pub trying_since: Option<f64>,
-    pub trying_last: Option<f64>,
-    pub source_session: Option<String>,
-    pub last_ok: Option<f64>,
-    pub last_ok_size: Option<i64>,
-    pub last_ok_session: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ApiWindow {
-    pub window_s: f64,
-    pub seats: BTreeMap<String, Vec<ApiRow>>,
-    pub retry: BTreeMap<String, f64>,
-    pub retry_s: BTreeMap<String, u64>,
-}
-
-impl ApiWindow {
-    pub fn new(window_s: f64) -> Self {
-        Self {
-            window_s,
-            seats: BTreeMap::new(),
-            retry: BTreeMap::new(),
-            retry_s: BTreeMap::new(),
-        }
-    }
-
-    pub fn add(&mut self, seat: &str, row: ApiRow) {
-        let list = self.seats.entry(seat.to_string()).or_default();
-        list.push(row);
-        if list.len() > ROWS_PER_SEAT {
-            let excess = list.len() - ROWS_PER_SEAT;
-            list.drain(0..excess);
-        }
-    }
-
-    pub fn prune(&mut self, floor: f64) {
-        self.seats.retain(|_, rows| {
-            rows.retain(|r| r.at >= floor);
-            !rows.is_empty()
-        });
-        let expired: Vec<String> = self
-            .retry
-            .iter()
-            .filter(|&(_, &until)| until < floor)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for s in expired {
-            self.retry.remove(&s);
-            self.retry_s.remove(&s);
-        }
-    }
-
-    pub fn run(&self, seat: &str, floor: f64, main_session: Option<&str>) -> ApiRun {
-        let mut out = ApiRun::default();
-        let Some(rows) = self.seats.get(seat) else {
-            return out;
-        };
-        let mut signs: BTreeSet<Option<String>> = BTreeSet::new();
-        let mut sessions: BTreeSet<Option<String>> = BTreeSet::new();
-        let mut gates: BTreeSet<String> = BTreeSet::new();
-        for row in rows.iter().rev() {
-            if row.at < floor {
-                continue;
-            }
-            if let Some(m) = main_session {
-                if row.session.as_deref() != Some(m) {
-                    continue;
-                }
-            }
-            if row.held {
-                out.held += 1;
-                out.trying_since = Some(out.trying_since.map_or(row.at, |t| t.min(row.at)));
-                out.trying_last = Some(out.trying_last.map_or(row.at, |t| t.max(row.at)));
-                if let Some(ref g) = row.sign {
-                    gates.insert(g.clone());
-                }
-                continue;
-            }
-            if !row.failed {
-                out.last_ok = Some(row.at);
-                out.last_ok_size = row.size;
-                out.last_ok_session = row.session.clone();
-                break;
-            }
-            out.count += 1;
-            out.trying_since = Some(out.trying_since.map_or(row.at, |t| t.min(row.at)));
-            out.trying_last = Some(out.trying_last.map_or(row.at, |t| t.max(row.at)));
-            signs.insert(row.sign.clone());
-            sessions.insert(row.session.clone());
-        }
-        out.since = out.trying_since;
-        if signs.len() == 1 {
-            out.sign = signs.into_iter().next().flatten();
-        }
-        if sessions.len() == 1 {
-            out.source_session = sessions
-                .into_iter()
-                .next()
-                .flatten()
-                .filter(|s| !s.trim().is_empty());
-        }
-        out.gates = gates.into_iter().collect();
-        out
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{at_idle_prompt, pane_mark, pane_mark_with, seathealth_page_text, PaneChrome};
+    use super::seathealth_page_text;
+
+    // danger: refusal: a relaunch advised over running helpers cuts their work.
+    #[test]
+    fn no_page_advises_a_relaunch_while_helpers_of_the_seat_run() {
+        for sensor in ["pane", "hang", "write"] {
+            let idle = seathealth_page_text("neon", sensor, "its pane shows no prompt: x", 900_000_000, "its rescuer", "", None, Some(0));
+            assert!(idle.contains("fleet seat relaunch neon"), "{idle}");
+            let busy = seathealth_page_text("neon", sensor, "its pane shows no prompt: x", 900_000_000, "its rescuer", "", None, Some(2));
+            assert!(!busy.contains("seat relaunch") && busy.contains("2 helper(s) of it run") && busy.contains("fleet seat state neon"), "{busy}");
+            let unknown = seathealth_page_text("neon", sensor, "its pane shows no prompt: x", 900_000_000, "its rescuer", "", None, None);
+            assert!(!unknown.contains("relaunch") && unknown.contains("unknown") && unknown.contains("ask it or look at its pane first") && unknown.contains("fleet seat state neon"), "{unknown}");
+        }
+    }
 
     #[test]
     fn seathealth_page_text_write_sensor_guides_disk_write_not_idle_pane() {
         let reading = "WRITING: its CLI (pid 7101) wrote 22.9 MB/s to disk over 20s (write_bytes of its own threads; seats.write_mbps_max 10)";
-        let msg = seathealth_page_text("neon", "write", reading, 900_000_000, "its rescuer", "", None);
+        let msg = seathealth_page_text("neon", "write", reading, 900_000_000, "its rescuer", "", None, Some(0));
         assert!(
             msg.starts_with("[ACT] @neon is broken: write since 00:15Z (its rescuer). WRITING: its CLI (pid 7101) wrote 22.9 MB/s to disk over 20s (write_bytes of its own threads; seats.write_mbps_max 10). "),
             "{msg}"
@@ -1011,78 +657,5 @@ mod tests {
         assert!(msg.ends_with("`fleet q seat-health` names every broken seat."), "{msg}");
         assert!(!msg.contains("Rows are owed to it"), "write page fell through to pane default: {msg}");
         assert!(!msg.contains("pane will not take a turn"), "write page fell through to pane default: {msg}");
-    }
-
-    const DEVIN_TITLE: &str = "──────── Rearm fleet seat, check inbox and tasks… ─";
-    const DEVIN_EDGE: &str = "───────────────────────────────────────────────────";
-    const DEVIN_BAR: &str = "SWE-2.1 Medium · bypass · 176 subagents ↓  ctrl+o …";
-
-    /// TOOTH: the bar under the input box is chrome, as the box edge is; the composer row above it decides, and a tail
-    /// of only the bar and an edge is frozen.
-    #[test]
-    fn a_cli_status_bar_under_the_input_box_is_chrome_and_the_composer_decides() {
-        let idle = format!("● …/some/worktree/path\n{DEVIN_TITLE}\n❭ Ask Devin to build features, fix bugs, or work …\n{DEVIN_EDGE}\n{DEVIN_BAR}\n");
-        assert_eq!(pane_mark(&idle), None, "a Devin pane between turns at its composer is healthy");
-        let working = format!("⠀⣠ Running tools · 50s (esc twice to interrupt)\n{DEVIN_TITLE}\n❭ Guide Devin while it works\n{DEVIN_EDGE}\n{DEVIN_BAR}\n");
-        let busy = pane_mark(&working);
-        assert!(busy.is_none() || busy.as_ref().is_some_and(|m| m.kind.as_str() == "busy"), "a working Devin pane reads busy or healthy: {busy:?}");
-        let bare = format!("{DEVIN_EDGE}\n{DEVIN_BAR}\n");
-        assert!(pane_mark(&bare).is_some_and(|m| m.kind.as_str() == "frozen"), "only the bar and an edge is still frozen");
-        let echo = format!("❭ continue\n{DEVIN_BAR}\n");
-        assert!(pane_mark(&echo).is_some_and(|m| m.kind.as_str() == "frozen"), "a `❭` row no box edge closes is not the composer");
-    }
-
-    const DEVIN_IDLE_1219: &str = concat!(
-        " ● ~/dev/example/worktrees/seats/devin-seat\n",
-        "────────────────────────── Initialize fleet seat and report reposi… ─\n",
-        "❭ Ask Devin to build features, fix bugs, or work on your code\n",
-        "──────────────────────────────────────────────────────────────────────\n",
-        "SWE-2 Flash High · bypass                                  ctrl+o to expand edits\n",
-    );
-    /// The same pane mid-turn: Devin's composer reads `❭ Guide Devin while it works`, never its empty prompt.
-    const DEVIN_TURN_1219: &str = concat!(
-        " ● Reading shell 3b3c33\n",
-        "⠋⠀ Thinking · 12s (esc twice to interrupt)\n",
-        "──────────────────────────────────────────────────────────────────────\n",
-        "❭ Guide Devin while it works\n",
-        "──────────────────────────────────────────────────────────────────────\n",
-        "SWE-2 Flash High · bypass                                  ctrl+o to expand edits\n",
-    );
-    /// A pane whose last row above the bar is no prompt at all: still frozen.
-    const DEVIN_STALE_1219: &str = "some output that stopped\nSWE-2 Flash High · bypass                                  ctrl+o to expand edits\n";
-
-    /// TOOTH.
-    #[test]
-    fn a_devin_pane_at_its_empty_prompt_reads_between_turns_whatever_bar_is_under_it() {
-        assert_eq!(pane_mark(DEVIN_IDLE_1219), None, "a Devin pane at its empty prompt is between turns");
-        let turn = pane_mark(DEVIN_TURN_1219);
-        assert!(turn.as_ref().is_none_or(|m| m.kind.as_str() == "busy"), "a working Devin pane reads busy or healthy, never frozen: {turn:?}");
-        assert!(pane_mark(DEVIN_STALE_1219).is_some_and(|m| m.kind.as_str() == "frozen"), "a pane with no prompt above its bar is still frozen");
-        // The class: at the empty prompt the bar's shape no longer decides.
-        let devin = ["\u{276d} Ask Devin".to_owned()];
-        let unset = PaneChrome::new(&[] as &[&str]);
-        assert_eq!(pane_mark_with(DEVIN_IDLE_1219, &unset, &devin), None, "the empty prompt decides, whatever bar is under it");
-        assert!(pane_mark_with(DEVIN_IDLE_1219, &unset, &[]).is_some_and(|m| m.kind.as_str() == "frozen"), "no marker and no chrome: the bar is the row found");
-        assert!(at_idle_prompt(DEVIN_TURN_1219, &devin).is_none(), "a turn in flight is never the empty prompt");
-        assert!(pane_mark_with(DEVIN_STALE_1219, &unset, &devin).is_some_and(|m| m.kind.as_str() == "frozen"), "no prompt, still frozen");
-    }
-
-    /// TOOTH: a working seat's pane tail is a spinner line, the composer `❯`, then the input box's bottom edge — and the box edge is the last non-empty row, so `pane_status` fell back to `lines.last()` and the seat paged as frozen with no prompt while it was taking turns.
-    #[test]
-    fn a_pane_ending_at_the_input_box_edge_is_judged_by_the_row_found_not_the_edge() {
-        let spinner = "✻ Pondering… (4m 32s · ↓ 114.0k tokens)";
-        let edge = "─".repeat(40);
-        let tail = format!("{spinner}\n❯\n{edge}");
-        let mark = pane_mark(&tail);
-        assert!(mark.is_none(), "the pane ends at its composer with the input box edge under it, so it is healthy: {mark:?}");
-        // The same tail WITHOUT the composer — genuinely frozen — still pages: the edge is chrome, not the cure.
-        let frozen_tail = format!("{edge}\n{edge}");
-        let frozen = pane_mark(&frozen_tail);
-        assert!(frozen.is_some(), "a pane that is only the input box edge is still frozen: {frozen:?}");
-        // A frozen row ABOVE a real spinner is still busy — the fallback must not resurrect a stale last row.
-        let busy_tail = format!("Error: something broke\n{spinner}\n❯\n{edge}");
-        let busy = pane_mark(&busy_tail);
-        assert!(busy.is_none() || busy.as_ref().is_some_and(|m| m.kind.as_str() == "busy"),
-            "the spinner under the composer reads busy or healthy, never frozen: {busy:?}");
     }
 }

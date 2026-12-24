@@ -27,7 +27,7 @@ pub(crate) fn resolve<'a>(rows: &'a Rows, prefix: &str) -> Result<&'a Value, Str
 const ROW_FIELDS: &[&str] = &[
     "id", "ts", "recipient", "lane", "slot", "tip", "kind", "sender", "deadline_s", "supersedes", "chain_root",
     "repo_id", "repo_root", "task", "status", "superseded_by", "polarity", "verdict_ref", "reviewed_tip",
-    "land_ticket", "author_family", "reviewer_family",
+    "land_ticket", "author_family", "reviewer_family", "plan_cases", "plan_rev", "plan_part",
     "delivery_ref", "patch_tip", "operation_key", "unit_parent", "unit_key", "unit_caller", "unit_address",
 ];
 
@@ -207,6 +207,15 @@ pub(crate) fn apply_event(rows: &mut Rows, ev: &Value) {
         }
         if truthy(&ev["message_hash"]) {
             row["message_hash"] = ev["message_hash"].clone();
+        }
+        // The fold keeps no message body, so a READ FIRST is read here, once: its standing and the row that carries it on
+        // say so from the row alone.
+        if let Some(body) = ev["message_body"].as_str() {
+            if fleetd_chat::meld::review::read_first(body) {
+                row["read_first"] = true.into();
+            } else {
+                row.as_object_mut().unwrap().remove("read_first");
+            }
         }
         if event != "dispatch" {
             if truthy(&ev["status"]) {

@@ -272,73 +272,6 @@ func TestRealFabdQualification(t *testing.T) {
 		t.Fatalf("same-key recovery failed: #1=%+v #2=%+v", sub1, sub2)
 	}
 
-	repoRoot, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pubDir := filepath.Join(base, "pub")
-	if err := os.MkdirAll(pubDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	headTip, err := fabclient.Git(repoRoot, "rev-parse", "HEAD")
-	if err != nil {
-		t.Fatal(err)
-	}
-	headTree, err := fabclient.Git(repoRoot, "rev-parse", "HEAD^{tree}")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(pubDir, "publication.json"), []byte(`{"commit":"`+headTip+`","tree":"`+headTree+`"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(pubDir, "bundle.tar"), []byte("dummy-release-bundle"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	launchPath := filepath.Join(repoRoot, "go", "staging", "launch.sh")
-	holdKey := "fab-hold-request-0123456789abcdef0123456789abcdef"
-	holdCmd := exec.Command("sh", launchPath, "hold",
-		"--publication", pubDir,
-		"--request", holdKey,
-		"--owner", "0123456789abcdef0123456789abcdef",
-		"--commit", headTip,
-		"--tree", headTree,
-	)
-	holdCmd.Dir = repoRoot
-	holdCmd.Env = append(os.Environ(),
-		"FABD_CLIENT_ROOT="+clientDir,
-		"STAGING_FAB_CLIENT=current",
-		"STAGING_FAB_CLIENT_BIN="+cliBin,
-		"FAB_EXCLUDE_HOSTS=other-node",
-		"STAGING_HOLD_DETACH=1",
-	)
-	var holdOut, holdErr bytes.Buffer
-	holdCmd.Stdout, holdCmd.Stderr = &holdOut, &holdErr
-	if err := holdCmd.Run(); err != nil {
-		t.Fatalf("launch.sh hold (STAGING_FAB_CLIENT=current) failed: %v\nstdout=%q\nstderr=%q", err, holdOut.String(), holdErr.String())
-	}
-	// Verify the hold job was admitted by real fabd with launch.sh's own hard hub exclusion
-	// (FAB_EXCLUDE_HOSTS=<hub node>, strict=a-staging-fleet-never-runs-on-the-hub) and exact tree!
-	holdList, err := fabclient.JobList(b, "p", false, 5, nil, "test-fleet/neon-test")
-	if err != nil {
-		t.Fatalf("JobList after launch.sh hold: %v", err)
-	}
-	foundHold := false
-	for _, rawJ := range holdList["jobs"].([]any) {
-		jm, _ := rawJ.(map[string]any)
-		pl, _ := jm["placement"].(map[string]any)
-		ex, _ := pl["exclude_hosts"].([]any)
-		if len(ex) >= 1 && fabclient.Str(pl["strict"]) == "a-staging-fleet-never-runs-on-the-hub" && fabclient.Str(jm["tree"]) == headTree {
-			foundHold = true
-			if id := fabclient.Str(jm["job_id"]); id != "" {
-				_, _ = fabclient.JobCancel(b, "p", id, "", "test cleanup")
-			}
-			break
-		}
-	}
-	if !foundHold {
-		t.Fatalf("launch.sh hold job with hard hub exclusion not found in fabd job.list: %+v", holdList["jobs"])
-	}
-
 	// 7. job.get + job.list (--submitted-by + --limit 1 + --before + --json cursor paging) + job.cancel!
 	gotDoc, err := fabclient.JobGet(b, "p", jobID)
 	if err != nil || fabclient.Str(gotDoc["job_id"]) != jobID {
@@ -617,7 +550,7 @@ func (r *realFabd) cli(t *testing.T, env []string, args ...string) (string, stri
 	return outBuf.String(), errBuf.String(), code
 }
 
-// landReceipt is scripts/land's reading of a red's job (gate_once): the submission's receipt line, the last one.
+// landReceipt is a land's reading of a red's job: the submission's receipt line, the last one.
 var landReceipt = regexp.MustCompile(`(?m)^fab: job (job_[A-Za-z0-9]+) [^ ]+ \(receipt [^,]+, commit [0-9]+\)`)
 
 func TestRealFabdLandVerbs(t *testing.T) {

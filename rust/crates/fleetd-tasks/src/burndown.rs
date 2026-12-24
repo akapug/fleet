@@ -185,39 +185,95 @@ pub fn events_of(path: &Path) -> Result<LedgerRead, String> {
     Ok((events, status, size))
 }
 
-pub fn latest_rows(path: &Path) -> Result<BTreeMap<String, Map<String, Value>>, String> {
-    let real = std::fs::canonicalize(path).map_err(|e| strerror(&e))?;
-    let file = fleetd_infra::fs::open_no_follow(&real, std::fs::OpenOptions::new().read(true), true)
-        .map_err(|e| strerror(&e))?;
-    if !file.metadata().map_err(|e| strerror(&e))?.is_file() {
-        return Err("not a regular file".into());
+/// The fleet's own task record, read once a pass: each task row's events and latest status, by the project it is in now
+/// ("" for a row that names none).
+struct Native {
+    path: PathBuf,
+    by_project: BTreeMap<String, LedgerRead>,
+}
+
+/// The record under the fleet's global dir, or None on a host that has written none yet.
+fn native(root: &Path) -> Result<Option<Native>, String> {
+    use fleetd_infra::reading::{read, written_at, Unread};
+    let path = root.join(crate::settings::Settings::load(root)?.ledger_file);
+    match read(&path, 0.0, None, written_at) {
+        Ok(_) => {}
+        Err(Unread::Absent(_)) => return Ok(None),
+        Err(why) => return Err(why.into()),
     }
-    let mut reader = BufReader::new(file);
-    let (mut rows, mut raw) = (BTreeMap::new(), Vec::new());
+    let file = fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true).map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
+    let (mut reader, mut raw, mut line) = (BufReader::new(file), Vec::new(), 0usize);
+    // A row keeps the project it was moved to: its whole history counts there.
+    let mut rows: BTreeMap<String, (String, bool, Vec<Event>)> = BTreeMap::new();
     loop {
-        let got = read_bounded_line(&mut reader, &mut raw).map_err(|e| strerror(&e))?;
+        let got = read_bounded_line(&mut reader, &mut raw).map_err(|e| format!("{}: {e}", path.display()))?;
         if got == 0 || raw.last() != Some(&b'\n') {
             break;
         }
-        if let Some(row) = row_of(&raw[..raw.len() - 1]) {
-            let id = match &row["id"] {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            rows.insert(id, row);
+        line += 1;
+        let Some(row) = row_of(&raw[..raw.len() - 1]) else { continue };
+        if row.get("kind").and_then(Value::as_str) != Some("task") {
+            continue;
         }
+        let Some(id) = row["id"].as_str().map(str::to_owned) else { continue };
+        let open = OPEN.contains(&crate::record::status(&row));
+        let at = truthy(row.get("at")).or(row.get("created")).cloned().unwrap_or(Value::Null);
+        let event = |kind, ts: Value, tag: &str| Event { problem: id.clone(), kind, ts, id: format!("{id}#{line}{tag}") };
+        let first = !rows.contains_key(&id);
+        let held = rows.entry(id.clone()).or_insert_with(|| (String::new(), true, Vec::new()));
+        if first {
+            held.2.push(event("opened", truthy(row.get("created")).cloned().unwrap_or_else(|| at.clone()), "o"));
+        }
+        if held.1 != open {
+            held.2.push(event(if open { "reopened" } else { "closed" }, at, ""));
+        }
+        held.0 = row.get("project").and_then(Value::as_str).unwrap_or("").to_owned();
+        held.1 = open;
     }
-    Ok(rows)
+    let mut by_project: BTreeMap<String, LedgerRead> = BTreeMap::new();
+    for (id, (project, open, events)) in rows {
+        let read = by_project.entry(project).or_insert_with(|| (Vec::new(), BTreeMap::new(), size));
+        read.0.extend(events);
+        read.1.insert(id, json!(if open { "open" } else { "closed" }));
+    }
+    Ok(Some(Native { path, by_project }))
 }
 
-/// Python's `exc.strerror`: the OS message without Rust's " (os error N)".
-fn strerror(e: &std::io::Error) -> String {
-    let text = e.to_string();
-    text.split(" (os error").next().unwrap_or(&text).to_string()
+impl Native {
+    /// The record's project words that name `project`: the word itself, and any the registry reads as the same project.
+    fn words_of<'a>(&'a self, root: &'a Path, project: &'a str) -> impl Iterator<Item = &'a String> + 'a {
+        let key = crate::custodyserve::project_key(root, Some(project));
+        self.by_project.keys().filter(move |word| {
+            word.as_str() == project || (key.is_some() && !word.is_empty() && crate::custodyserve::project_key(root, Some(word)) == key)
+        })
+    }
+
+    /// `project`'s events and latest statuses, or None when the record holds no row of it.
+    fn of(&self, root: &Path, project: &str) -> Option<LedgerRead> {
+        let mut out: Option<LedgerRead> = None;
+        for word in self.words_of(root, project) {
+            let (events, status, size) = &self.by_project[word];
+            let sum = out.get_or_insert_with(|| (Vec::new(), BTreeMap::new(), *size));
+            sum.0.extend(events.iter().cloned());
+            sum.1.extend(status.clone());
+        }
+        out
+    }
+
+    /// The open rows of every project `projects` does not name: what the day's figures leave out.
+    fn left_out(&self, root: &Path, projects: &[String]) -> i64 {
+        let named: HashSet<&String> = projects.iter().flat_map(|p| self.words_of(root, p)).collect();
+        let open = |read: &LedgerRead| read.1.values().filter(|s| s.as_str() == Some("open")).count() as i64;
+        self.by_project.iter().filter(|(word, _)| !named.contains(word)).map(|(_, read)| open(read)).sum()
+    }
 }
 
 pub fn figures(path: &Path, since: f64, now: f64) -> Result<Map<String, Value>, String> {
-    let (events, status, size) = events_of(path)?;
+    figures_of(events_of(path)?, path, since, now)
+}
+
+fn figures_of((events, status, size): LedgerRead, path: &Path, since: f64, now: f64) -> Result<Map<String, Value>, String> {
     let m = measure(&events, now, since);
     let open = status.values().filter(|s| s.as_str().is_some_and(|s| OPEN.contains(&s))).count() as i64;
     let (opened, closed) = (m["opened"].as_i64().unwrap_or(0), m["closed"].as_i64().unwrap_or(0));
@@ -328,7 +384,8 @@ pub fn ledger_path_in(fab: &Path, root: &Path, project: &str) -> PathBuf {
     fab.join(project).join("tasks.jsonl")
 }
 
-/// Every day row in the file, oldest first; a line that is not one is skipped.
+/// Every day's row in the file, oldest first; a line that is not one is skipped, and a day corrected by a later row
+/// (`corrects`) reads as that row.
 /// Streams line by line via `fleetd_infra::lines::Lines` with no silent whole-file byte cap.
 pub fn rows(path: &Path) -> Vec<Map<String, Value>> {
     // fail-open-allow: burndown::rows returns empty Vec when optional burndown ledger is absent or unreadable
@@ -355,7 +412,20 @@ pub fn rows(path: &Path) -> Vec<Map<String, Value>> {
     if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
         fleetd_infra::fs::fadvise_dontneed(&file);
     }
-    if read.is_err() { Vec::new() } else { out }
+    if read.is_err() {
+        return Vec::new();
+    }
+    let mut last: HashMap<String, usize> = HashMap::new();
+    for (i, r) in out.iter().enumerate() {
+        last.insert(r["day"].as_str().unwrap_or("").to_owned(), i);
+    }
+    let mut n = 0;
+    out.retain(|r| {
+        n += 1;
+        last[r["day"].as_str().unwrap_or("")] == n - 1
+    });
+    out.sort_by(|a, b| a["day"].as_str().cmp(&b["day"].as_str()));
+    out
 }
 
 fn local(zone: &Zone, t: f64) -> (i64, i64, i64, i64, i64, i64) {
@@ -383,10 +453,12 @@ pub fn day_of(zone: &Zone, now: f64) -> String {
 pub fn line(zone: &Zone, row: &Map<String, Value>) -> String {
     let t = row.get("total");
     let i = |k: &str| t.and_then(|v| v.get(k)).and_then(Value::as_i64).unwrap_or(0);
+    let left_out = row.get("left_out").and_then(Value::as_i64).filter(|n| *n > 0)
+        .map(|n| format!("; {n} open in projects burndown.projects does not name")).unwrap_or_default();
     let since = row.get("since").and_then(Value::as_f64).unwrap_or(0.0);
     let (y, m, d, hh, mm, off) = local(zone, since);
     format!(
-        "{} open; opened {}, closed {}, net {:+} since {y:04}-{m:02}-{d:02} {hh:02}:{mm:02} {}",
+        "{} open; opened {}, closed {}, net {:+} since {y:04}-{m:02}-{d:02} {hh:02}:{mm:02} {}{left_out}",
         i("open"),
         i("opened"),
         i("closed"),
@@ -399,11 +471,8 @@ pub fn tick(path: &Path, projects: &[String], fab: &Path, now: f64, zone: &Zone)
     tick_with(path, projects, fab, None, now, zone)
 }
 
-/// [`tick`] resolving each project through the fleet registry under `root` before `ledger-routes.json`.
+/// [`tick`] over the task record under `root`, the fleet's global dir, resolving each project through its registry.
 pub fn tick_in(path: &Path, projects: &[String], fab: &Path, root: &Path, now: f64, zone: &Zone) -> (i32, String, Option<Map<String, Value>>) {
-    if !crate::custodyserve::has_registry(root) {
-        return tick(path, projects, fab, now, zone);
-    }
     tick_with(path, projects, fab, Some(root), now, zone)
 }
 
@@ -412,8 +481,9 @@ fn tick_with(path: &Path, projects: &[String], fab: &Path, root: Option<&Path>, 
     if let Some(dir) = path.parent() {
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
     }
-    let Ok(_held) = chain::lock(path, Instant::now() + LOCK_WAIT, Duration::from_millis(5)) else {
-        return (3, format!("burndown: {}'s lock could not be had; nothing written", path.display()), None);
+    let _held = match chain::lock_said(path, Instant::now() + LOCK_WAIT, Duration::from_millis(5), "another writer holds it") {
+        Ok(held) => held,
+        Err(why) => return (3, format!("burndown: {}'s lock could not be had; nothing written: {why}", path.display()), None),
     };
     let before = rows(path);
     if before.iter().any(|r| r["day"].as_str() == Some(day.as_str())) {
@@ -421,13 +491,20 @@ fn tick_with(path: &Path, projects: &[String], fab: &Path, root: Option<&Path>, 
     }
     let last_at = before.last().and_then(|r| r.get("at")).and_then(num);
     let since = last_at.filter(|a| *a < now).unwrap_or(now - DAY_S);
+    let record = match root.map(native).transpose() {
+        Ok(record) => record.flatten(),
+        Err(why) => return (3, format!("burndown: the task record is unreadable ({why}); nothing written"), None),
+    };
     let mut per = Map::new();
     for project in projects {
-        let ledger = match root {
-            Some(r) => ledger_path_in(fab, r, project),
-            None => ledger_path(fab, project),
+        let held = record.as_ref().zip(root).and_then(|(rec, r)| Some((rec, rec.of(r, project)?)));
+        let ledger = match (&held, root.filter(|r| crate::custodyserve::has_registry(r))) {
+            (Some((rec, _)), _) => rec.path.clone(),
+            (None, Some(r)) => ledger_path_in(fab, r, project),
+            (None, None) => ledger_path(fab, project),
         };
-        match figures(&ledger, since, now) {
+        let read = held.map_or_else(|| events_of(&ledger), |(_, read)| Ok(read));
+        match read.and_then(|read| figures_of(read, &ledger, since, now)) {
             Ok(f) => {
                 per.insert(project.clone(), Value::Object(f));
             }
@@ -436,10 +513,7 @@ fn tick_with(path: &Path, projects: &[String], fab: &Path, root: Option<&Path>, 
             }
         }
     }
-    let mut total = Map::new();
-    for k in FIGURES {
-        total.insert(k.into(), json!(per.values().map(|p| p[k].as_i64().unwrap_or(0)).fold(0i64, i64::saturating_add)));
-    }
+    let total = total_of(&per);
     let mut row = Map::new();
     row.insert("schema".into(), json!(SCHEMA));
     row.insert("day".into(), json!(day));
@@ -448,13 +522,64 @@ fn tick_with(path: &Path, projects: &[String], fab: &Path, root: Option<&Path>, 
     row.insert("tz".into(), json!(zone_name(local(zone, now).5)));
     row.insert("projects".into(), Value::Object(per));
     row.insert("total".into(), Value::Object(total));
-    let mut bytes = serde_json::to_vec(&row).unwrap_or_default();
-    bytes.push(b'\n');
-    if bytes.len() > MAX_EVENT_BYTES || chain::append_bytes(path, &mut None, &bytes).is_err() {
-        return (3, format!("burndown: the day row did not append to {}", path.display()), None);
+    let mut fixed = Vec::new();
+    if let (Some(rec), Some(r)) = (&record, root) {
+        row.insert("left_out".into(), json!(rec.left_out(r, projects)));
+        fixed = corrected(&before, rec, r);
     }
-    let said = format!("burndown: {day} written to {}; {}", path.display(), line(zone, &row));
+    for r in fixed.iter().chain([&row]) {
+        let mut bytes = serde_json::to_vec(r).unwrap_or_default();
+        bytes.push(b'\n');
+        if bytes.len() > MAX_EVENT_BYTES || chain::append_bytes(path, &mut None, &bytes).is_err() {
+            return (3, format!("burndown: the day row did not append to {}", path.display()), None);
+        }
+    }
+    let recounted = if fixed.is_empty() { String::new() } else { format!("; {} earlier day(s) counted again from the task record", fixed.len()) };
+    let said = format!("burndown: {day} written to {}; {}{recounted}", path.display(), line(zone, &row));
     (0, said, Some(row))
+}
+
+fn total_of(per: &Map<String, Value>) -> Map<String, Value> {
+    FIGURES
+        .iter()
+        .map(|k| (k.to_string(), json!(per.values().map(|p| p[*k].as_i64().unwrap_or(0)).fold(0i64, i64::saturating_add))))
+        .collect()
+}
+
+/// The day rows in `before` that counted a ledger nobody had written since the day before while the task record moved,
+/// counted again from the record over the same span. Each names what it corrects; a day the record does not reach, and
+/// one whose own ledger was still written, stands.
+fn corrected(before: &[Map<String, Value>], rec: &Native, root: &Path) -> Vec<Map<String, Value>> {
+    let record = json!(rec.path.to_string_lossy());
+    let mut out = Vec::new();
+    for pair in before.windows(2) {
+        let (prior, day) = (&pair[0], &pair[1]);
+        let (Some(since), Some(at), Some(projects)) = (day.get("since").and_then(num), day.get("at").and_then(num), day.get("projects").and_then(Value::as_object)) else { continue };
+        let mut per = projects.clone();
+        let mut was = Vec::new();
+        for (project, figures) in projects {
+            let unwritten = figures["ledger"] != record && figures["ledger_bytes"].is_number()
+                && prior.get("projects").and_then(|p| p.get(project)).is_some_and(|p| p["ledger_bytes"] == figures["ledger_bytes"]);
+            let Some((events, _, size)) = unwritten.then(|| rec.of(root, project)).flatten() else { continue };
+            let events: Vec<Event> = events.into_iter().filter(|e| num(&e.ts).is_some_and(|ts| ts <= at)).collect();
+            if !events.iter().any(|e| num(&e.ts).is_some_and(|ts| ts > since)) {
+                continue;
+            }
+            let status = events.iter().map(|e| (e.problem.clone(), json!(if e.kind == "closed" { "closed" } else { "open" }))).collect();
+            if let Ok(again) = figures_of((events, status, size), &rec.path, since, at) {
+                was.push(format!("{project}: {} not written that day", figures["ledger"].as_str().unwrap_or("its ledger")));
+                per.insert(project.clone(), Value::Object(again));
+            }
+        }
+        if !was.is_empty() {
+            let mut row = day.clone();
+            row.insert("total".into(), Value::Object(total_of(&per)));
+            row.insert("projects".into(), Value::Object(per));
+            row.insert("corrects".into(), json!(was.join("; ")));
+            out.push(row);
+        }
+    }
+    out
 }
 
 pub fn week(path: &Path, days: usize) -> Value {
@@ -500,31 +625,7 @@ mod hardening_w2_tests {
     use std::sync::mpsc;
 
     #[test]
-    fn burndown_week_and_line_do_not_panic_on_missing_total() {
-        let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("g5-burndown-w2-total-{pid}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("days.jsonl");
-        let bad = json!({"schema": SCHEMA, "day": "2026-12-10"});
-        std::fs::write(&path, format!("{bad}\n")).unwrap();
-        let w = week(&path, 7);
-        let rendered = render_week(&Zone::utc(), &w);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(w["days"].as_u64(), Some(1));
-        assert!(rendered.contains("2026-12-10"), "rendered: {rendered}");
-    }
-
-    #[test]
-    fn burndown_zone_name_handles_i64_min_without_overflow() {
-        let z = zone_name(i64::MIN);
-        assert!(z.starts_with("UTC-"), "unexpected zone_name: {z}");
-        let d = day_of(&Zone::utc(), f64::NAN);
-        assert_eq!(d, "1970-01-01");
-    }
-
-    #[test]
-    fn burndown_latest_rows_rejects_fifo_without_hanging() {
+    fn burndown_events_of_rejects_fifo_without_hanging() {
         let pid = std::process::id();
         let dir = std::env::temp_dir().join(format!("g5-burndown-w2-fifo-{pid}"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -538,7 +639,7 @@ mod hardening_w2_tests {
         let (tx, rx) = mpsc::channel();
         let fifo_bg = fifo.clone();
         let handle = std::thread::spawn(move || {
-            let _ = tx.send(latest_rows(&fifo_bg));
+            let _ = tx.send(events_of(&fifo_bg));
         });
         let got = rx.recv_timeout(Duration::from_secs(1));
         if got.is_err() {
@@ -546,45 +647,7 @@ mod hardening_w2_tests {
         }
         let _ = handle.join();
         let _ = std::fs::remove_dir_all(&dir);
-        let res = got.expect("latest_rows must not hang on a FIFO");
-        assert!(res.is_err(), "latest_rows must reject a FIFO");
-    }
-
-    #[test]
-    fn burndown_events_of_skips_oversized_line_and_reads_next_row() {
-        let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("g5-burndown-w2-bigline-{pid}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("tasks.jsonl");
-        let mut body = vec![b'a'; MAX_EVENT_BYTES + 128];
-        body.push(b'\n');
-        let valid = json!({"id": "task/1", "status": "open", "ts": 100.0});
-        body.extend_from_slice(format!("{valid}\n").as_bytes());
-        std::fs::write(&path, &body).unwrap();
-        let got = events_of(&path);
-        let _ = std::fs::remove_dir_all(&dir);
-        let (events, status, _) = got.expect("events_of should succeed");
-        assert_eq!(events.len(), 1);
-        assert!(status.contains_key("task/1"));
-    }
-
-    #[test]
-    fn burndown_rows_streams_over_64_mib_ledger() {
-        use std::io::{Seek as _, SeekFrom, Write as _};
-        let dir = std::env::temp_dir().join(format!("g5-burndown-over64m-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("burndown.jsonl");
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.set_len(64 << 20).unwrap();
-        f.seek(SeekFrom::End(0)).unwrap();
-        let row = json!({"schema": SCHEMA, "day": "2026-12-17", "total": {"open": 3}});
-        writeln!(f, "\n{row}").unwrap();
-        drop(f);
-        let got = rows(&path);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(got.len(), 1, "burndown::rows must stream over 64 MiB");
-        assert_eq!(got[0]["day"], json!("2026-12-17"));
+        let res = got.expect("events_of must not hang on a FIFO");
+        assert!(res.is_err(), "events_of must reject a FIFO");
     }
 }

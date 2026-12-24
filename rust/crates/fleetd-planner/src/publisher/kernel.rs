@@ -629,12 +629,20 @@ fn earned_weekly_resets(cfg: &Cfg, family: &str, members: &[Value], hours: f64, 
         })
 }
 
-fn limit_resets(cfg: &Cfg, family: &str, members: &[Value], now: f64, owner: Option<&Value>) -> Value {
+fn limit_resets(cfg: &Cfg, family: &str, members: &[Value], now: f64, owner: Option<&Value>, scope: &str) -> Value {
     let (mut accounts, mut totals) = (Vec::new(), Map::new());
     let usable: Vec<&Value> = members.iter().filter(|m| m["usable"] == true).collect();
+    let excluded: BTreeSet<String> = if scope == SHARED {
+        cfg.settings.words("switchrule.excluded_homes").iter()
+            .map(|e| super::measured_key(e.split('#').next().unwrap_or_default())).collect()
+    } else { BTreeSet::new() };
+    let holders: Vec<&Value> = members.iter()
+        .filter(|m| m["usable"] == true || (m["usable"] == false && (m["assumed"] == WALLED || wall_only(&m["unusable_why"], &Value::Null))))
+        .filter(|m| !excluded.contains(&key(m)))
+        .collect();
     for (kind, field) in [("weekly", "count"), ("fable", "fable_count")] {
         let mut readings = Vec::new();
-        for m in &usable {
+        for m in &holders {
             let rec = &m["limit_resets"];
             let (count, at) = (rec[field].as_i64().filter(|c| *c >= 0 && rec[field].is_u64()), n(&rec["observed_at"]));
             match (rec["basis"] == "provider", count, at) {
@@ -693,7 +701,7 @@ pub fn pool_pace(cfg: &Cfg, a: PoolArgs, members: &[Value], now: f64) -> Value {
     let stamped: Vec<f64> = members.iter().filter_map(|m| n(&m["evidence_until"])).collect();
     let mut ends: Vec<f64> = stamped.iter().cloned().filter(|t| *t > now).collect();
     if ends.is_empty() { ends = stamped }
-    let resets = limit_resets(cfg, a.family, &members, now, a.owner_resets.as_ref());
+    let resets = limit_resets(cfg, a.family, &members, now, a.owner_resets.as_ref(), a.scope);
     ends.extend(resets["accounts"].as_array().into_iter().flatten().filter_map(|r| n(&r["valid_until"])));
     let mut plans: Vec<String> = members.iter().map(|m| m["plan"].as_str().filter(|p| !p.is_empty()).unwrap_or("?").to_owned()).collect();
     plans.sort();
@@ -1195,6 +1203,39 @@ mod hardening_tests {
         assert_eq!(label_hours(&json!("24—")), None);
         assert_eq!(label_hours(&json!("5h")), Some(5.0));
         assert_eq!(label_hours(&json!("free-limit")), Some(1.0));
+    }
+
+    /// A member walled by its week holds its reset (the owner presses it there); one unusable for another reason holds
+    /// none.
+    #[test]
+    fn a_member_walled_by_its_week_keeps_its_held_reset() {
+        let now = 1_797_938_340.0;
+        let until = 1_798_185_540.0;
+        let mut cfg = Cfg::of(&crate::settings::Settings::empty());
+        for k in ["m-open", "m-walled", "m-assumed", "m-gone"] {
+            cfg.banked_resets.insert(format!("anthropic:{k}:weekly"), (1, until));
+        }
+        let members = vec![
+            json!({"key": "m-open", "usable": true}),
+            json!({"key": "m-walled", "usable": false, "unusable_why": "weekly_all 100%"}),
+            json!({"key": "m-assumed", "usable": false, "unusable_why": "assumed: walled until its recorded reset", "assumed": WALLED}),
+            json!({"key": "m-gone", "usable": false, "unusable_why": "last proven unswitchable: its host copy has no live refresh chain"}),
+        ];
+        let got = limit_resets(&cfg, "anthropic", &members, now, None, SHARED);
+        let held: Vec<&str> = got["accounts"].as_array().unwrap().iter().filter(|a| a["kind"] == "weekly")
+            .map(|a| a["key"].as_str().unwrap()).collect();
+        assert_eq!(held, ["m-open", "m-walled", "m-assumed"], "{got}");
+        assert_eq!(got["count"], 3, "{got}");
+        // No seat of the shared pool switches to an account switchrule.excluded_homes names: its reset is no room there,
+        // and stays its own (a homed pool's) where the scope is not shared.
+        let home = super::super::measured_key("home@example.org");
+        let mut doc = Map::new();
+        doc.insert("switchrule.excluded_homes".to_owned(), json!(["home@example.org"]));
+        let mut cfg = Cfg::of(&crate::settings::Settings::from_doc(doc));
+        cfg.banked_resets.insert(format!("anthropic:{home}:weekly"), (1, until));
+        let members = vec![json!({"key": home, "usable": true})];
+        assert_eq!(limit_resets(&cfg, "anthropic", &members, now, None, SHARED)["count"], 0);
+        assert_eq!(limit_resets(&cfg, "anthropic", &members, now, None, DETAIL)["count"], 1);
     }
 
     #[test]

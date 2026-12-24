@@ -1,13 +1,11 @@
 //! A seat's land share: of the tickets the land door decided for it over a window, how many landed.
 //!
-//! The rows are the land door's ledger as [`crate::estate_readers::read_land_runs`] reads it, the reader Landed uses;
-//! nothing here parses the file a second time. A ticket counts once per `(seat, lane, tip)`: landed when the door
-//! answered `pushed` or `already`, not landed when it answered `red`, `conflict` or `refused`. Every other answer
-//! (`withdrawn`, `superseded`, the door's own `error`, `expired`, `moved`, ...) decides nothing about the tip and
-//! is not counted, and a second decided ticket for a tip already counted is a re-submission, counted apart.
+//! The rows are the landing's logs as [`crate::estate_readers::read_land_runs`] reads them, the reader Landed uses. A tip
+//! counts once per `(seat, lane, tip)`: landed when it came to main, not landed when it was sent back. A second answer for
+//! a tip already counted is a re-submission, counted apart.
 //!
 //! Three settings steer it (shipped_fleet.json): [`WINDOW_KEY`], [`READ_FIRST_BELOW_KEY`] and [`MIN_DECIDED_KEY`].
-//! The card shows the share; `fleet seat land-rate <seat>` prints the one line scripts/land shows at `--queue`.
+//! The card shows the share; `fleet seat land-rate <seat>` prints the one line.
 
 use crate::backing::BackingStore;
 use crate::estate_readers::{read_land_runs, EstateSettings, LandRun};
@@ -73,43 +71,22 @@ impl Policy {
     }
 }
 
-enum Verdict {
-    Landed,
-    NotLanded,
-}
-
-fn verdict(outcome: &str) -> Option<Verdict> {
-    match outcome {
-        "pushed" | "already" => Some(Verdict::Landed),
-        "red" | "conflict" | "refused" => Some(Verdict::NotLanded),
-        _ => None,
-    }
-}
-
-/// Every seat's share over `(now - window_s, now]`, from the ledger's rows. A row with no seat names nobody and is
-/// skipped; a row with no tip is keyed by its ticket, so it is never merged with another.
+/// Every seat's share over `(now - window_s, now]`, from the landing's rows. A row with no seat names nobody and is skipped.
 pub(crate) fn fold(rows: &[LandRun], now: i64, window_s: u64) -> BTreeMap<String, LandShare> {
     let since = now.saturating_sub(i64::try_from(window_s).unwrap_or(i64::MAX));
-    let mut timed: Vec<(i64, &LandRun)> = rows.iter()
-        .filter(|r| !r.seat.trim().is_empty())
-        .filter_map(|r| r.at().filter(|at| (since + 1..=now).contains(at)).map(|at| (at, r)))
-        .collect();
-    // The first decided ticket for a tip is the one that counts; settle time orders them, file order breaks ties.
-    timed.sort_by_key(|(at, _)| *at);
+    let mut timed: Vec<&LandRun> = rows.iter().filter(|r| !r.seat.trim().is_empty() && (since + 1..=now).contains(&r.at)).collect();
+    // The first answer for a tip is the one that counts.
+    timed.sort_by_key(|r| r.at);
     let mut seen = BTreeSet::new();
     let mut shares: BTreeMap<String, LandShare> = BTreeMap::new();
-    for (_, row) in timed {
-        let Some(verdict) = verdict(&row.outcome) else { continue };
-        let seat = row.seat.trim();
-        let tip = if row.tip.trim().is_empty() { row.ticket.trim() } else { row.tip.trim() };
-        let share = shares.entry(seat.to_owned()).or_default();
-        if !seen.insert((seat, row.lane.trim(), tip)) {
+    for row in timed {
+        let share = shares.entry(row.seat.trim().to_owned()).or_default();
+        if !row.tip.is_empty() && !seen.insert((row.seat.trim(), row.lane.as_str(), row.tip.as_str())) {
             share.resubmitted += 1;
-            continue;
-        }
-        match verdict {
-            Verdict::Landed => share.landed += 1,
-            Verdict::NotLanded => share.not_landed += 1,
+        } else if row.landed {
+            share.landed += 1;
+        } else {
+            share.not_landed += 1;
         }
     }
     shares
@@ -133,7 +110,7 @@ pub fn asks_read(share: Option<&LandShare>, policy: &Policy) -> bool {
     share.is_some_and(|s| s.decided() >= policy.min_decided && s.share().is_some_and(|f| f < policy.read_first_below))
 }
 
-/// The one line `fleet seat land-rate <seat>` prints for scripts/land at `--queue`: informational at or above the bar
+/// The one line `fleet seat land-rate <seat>` prints: informational at or above the bar
 /// or with too few decided tickets, and under it the ask. A nudge with a measure, never a block.
 pub fn queue_line(seat: &str, share: Option<&LandShare>, policy: &Policy) -> String {
     let card = card_text(share, policy);
@@ -154,7 +131,7 @@ pub fn read_shares(store: &BackingStore) -> Result<(Policy, BTreeMap<String, Lan
     let why = |report: crate::backing::SourceReport| report.why.unwrap_or_else(|| "land ledger unread".into());
     let settings = EstateSettings::read(store).map_err(why)?;
     let policy = Policy::read(&settings);
-    let rows = read_land_runs(store, &settings).map_err(why)?.map(|runs| runs.rows).unwrap_or_default();
+    let rows = read_land_runs(store).map_err(why)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let shares = fold(&rows, i64::try_from(now).unwrap_or(i64::MAX), policy.window_s);
     Ok((policy, shares))
@@ -195,31 +172,25 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000;
 
-    fn run(age: i64, seat: &str, lane: &str, tip: &str, ticket: &str, outcome: &str) -> LandRun {
-        let ts = fleetd_infra::time::UtcTimestamp::from_unix_parts(NOW - age, 0).unwrap().format_utc_seconds();
-        serde_json::from_value(json!({"ts": ts, "seat": seat, "lane": lane, "tip": tip, "ticket": ticket, "outcome": outcome})).unwrap()
+    fn run(age: i64, seat: &str, lane: &str, tip: &str, landed: bool) -> LandRun {
+        LandRun { landed, at: NOW - age, lane: lane.into(), seat: seat.into(), tip: tip.into() }
     }
 
-    /// The reader on a synthetic ledger: mixed outcomes, the same tip queued twice, a withdrawn ticket, a row past the
-    /// window, a row with no seat and another seat's tickets. Only the first decided ticket per (seat, lane, tip) counts.
+    /// Both answers, the same tip handed in twice, a row past the window, one with no seat and another seat's rows. Only the
+    /// first answer per (seat, lane, tip) counts.
     #[test]
     fn a_seat_share_counts_each_decided_tip_once() {
         let rows = vec![
-            run(40_000, "seat-a", "lane/one", "t1", "k1", "red"),
-            // The same tip queued again after its red: a re-submission, not a second decision.
-            run(39_000, "seat-a", "lane/one", "t1", "k2", "pushed"),
-            run(30_000, "seat-a", "lane/two", "t2", "k3", "pushed"),
-            run(20_000, "seat-a", "lane/three", "t3", "k4", "conflict"),
-            // Withdrawn decides nothing, and does not use up its tip: the later decided ticket counts.
-            run(15_000, "seat-a", "lane/four", "t4", "k5", "withdrawn"),
-            run(14_000, "seat-a", "lane/four", "t4", "k6", "already"),
-            run(10_000, "seat-a", "lane/five", "t5", "k7", "refused"),
-            run(9_000, "seat-a", "lane/six", "t6", "k8", "superseded"),
-            run(8_000, "seat-a", "lane/seven", "t7", "k9", "error"),
-            // Past the 12 h window, and a row naming no seat.
-            run(50_000, "seat-a", "lane/old", "t0", "k0", "red"),
-            run(100, "", "lane/x", "tx", "kx", "red"),
-            run(100, "seat-b", "lane/b", "tb", "kb", "pushed"),
+            run(40_000, "seat-a", "lane/one", "t1", false),
+            // The same tip handed in again after its red: a re-submission, not a second decision.
+            run(39_000, "seat-a", "lane/one", "t1", true),
+            run(30_000, "seat-a", "lane/two", "t2", true),
+            run(20_000, "seat-a", "lane/three", "t3", false),
+            run(14_000, "seat-a", "lane/four", "t4", true),
+            run(10_000, "seat-a", "lane/five", "t5", false),
+            run(50_000, "seat-a", "lane/old", "t0", false),
+            run(100, "", "lane/x", "tx", false),
+            run(100, "seat-b", "lane/b", "tb", true),
         ];
         let shares = fold(&rows, NOW, 43_200);
         let a = &shares["seat-a"];

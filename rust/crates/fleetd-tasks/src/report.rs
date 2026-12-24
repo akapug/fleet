@@ -1,15 +1,15 @@
 
-use crate::record::{closed, s, Expect, Record};
+use crate::record::{closed, s, Expect, Record, Row};
 use crate::text::field;
 use crate::union::Rows;
 use crate::verbs::{admit, said, stamp, task_number, Say};
-use crate::Caller;
+use crate::{Caller, Tasks};
 use fleetd_infra::duty::Roster;
 use fleetd_infra::pyjson;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
-pub(crate) const OPTS: [crate::argv::Opt; 12] = {
+pub(crate) const OPTS: [crate::argv::Opt; 13] = {
     use crate::argv::Opt;
     [
         Opt("--producer", "producer", false, true),
@@ -24,6 +24,7 @@ pub(crate) const OPTS: [crate::argv::Opt; 12] = {
         Opt("--due", "due", true, false),
         Opt("--recheck", "recheck", true, false),
         Opt("--ref", "ref", true, false),
+        Opt("--intent", "intent", true, false),
     ]
 };
 
@@ -33,6 +34,7 @@ fn compact(value: &Value) -> String {
 }
 
 pub(crate) fn command(
+    t: &Tasks,
     record: &mut Record,
     mut say: Say,
     args: &[String],
@@ -41,29 +43,60 @@ pub(crate) fn command(
     union: Option<&Result<Arc<Rows>, String>>,
 ) -> Say {
     match report(record, args, caller, roster, union) {
-        Ok((message, true)) => say.out(&message),
-        Ok((message, false)) => say.out(&said("fab task report", &message)),
+        Ok((message, changed, tell)) => {
+            if changed {
+                say.out(&message);
+            } else {
+                say.out(&said("fab task report", &message));
+            }
+            // The owner's DM leaves after the record's own lock is released (report's `locked` has returned);
+            // a chat that cannot take it never unfiles the row — the line says so, as a handoff's does.
+            if let Some((owner, text)) = tell {
+                say.out(&format!(
+                    "  {}",
+                    crate::handoff::post_with(t, &owner, &text)
+                ));
+            }
+        }
         Err(why) => return say.fail(2, &format!("fab task report: {why}")),
     }
     say
 }
 
-/// (message, changed) or the refusal.
+/// (message, changed, tell): `tell` is the (owner, DM text) a new filing owes its owner, posted once the record's
+/// own lock is released.
+type Answer = (String, bool, Option<(String, String)>);
+
+/// `Answer` or the refusal.
 fn report(
     record: &mut Record,
     args: &[String],
     caller: &Caller,
     roster: &dyn Roster,
     union: Option<&Result<Arc<Rows>, String>>,
-) -> Result<(String, bool), String> {
+) -> Result<Answer, String> {
     let parsed = crate::argv::parse_titled(args, &OPTS, &["ref"])?;
     let text = |k: &str| parsed.opts.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    let stated = match parsed.opts.get("intent").and_then(Value::as_str).map(str::trim) {
+        Some("") => None,
+        Some(word) => {
+            let w = crate::text::collapse(word).to_lowercase();
+            match fleetd_infra::intent::refused_choice(&w) {
+                None => Some(w),
+                Some(why) => return Err(why),
+            }
+        }
+        None => None,
+    };
     let mut got = Map::new();
     for dest in OPTS.iter().map(|o| o.1) {
         let value = match dest {
             "producer" => Value::Bool(true),
             "ref" => parsed.opts.get("ref").cloned().unwrap_or(json!([])),
             "note" | "kind" | "owner" => Value::from(text(dest)),
+            // The stated stage, not the raw flag: a reported row holds `probe`/`scale` exactly as `add --intent`
+            // does, so every surface reads it the same way.
+            "intent" => stated.clone().map_or(Value::Null, Value::from),
             _ => parsed.opts.get(dest).cloned().unwrap_or(Value::Null),
         };
         got.insert(dest.into(), value);
@@ -84,6 +117,7 @@ fn report(
     let (cause, project) = (text("cause"), text("project"));
     let scope = caller.project_id.map_or(Value::Null, Value::from);
     let key = compact(&json!([scope, caller.principal_id, project, text("event_id")]));
+    let stated_intent = got.get("intent").cloned().unwrap_or(Value::Null);
     let digest = fleetd_infra::crypto::sha256_hex(compact(&Value::Object(got)).as_bytes());
     let now = crate::clock::now();
     record.locked(|r| {
@@ -91,13 +125,16 @@ fn report(
             if request != digest {
                 return Err("event id already names a different report request".into());
             }
-            return Ok((format!("replayed {id}"), false));
+            return Ok((format!("replayed {id}"), false, None));
         }
         let existing = r.records().find(|row| s(row, "kind") == "task" && !closed(row) && s(row, "cause") == cause
             && s(row, "project") == project && row.get("scope").unwrap_or(&Value::Null) == &scope).cloned();
         let (mut row, outcome, event) = match &existing {
             Some(open) => {
                 let mut row = open.clone();
+                if stated.is_some() {
+                    row.insert("intent".into(), stated_intent.clone());
+                }
                 let held = ranks.iter().position(|p| p == s(&row, "priority"));
                 let reported = ranks.iter().position(|p| *p == priority);
                 if held.is_none_or(|h| reported.is_some_and(|n| n < h)) {
@@ -131,6 +168,9 @@ fn report(
                     ("refs", json!(refs)), ("report_kind", Value::from(text("kind")))] {
                     row.insert(k.into(), v);
                 }
+                if stated.is_some() {
+                    row.insert("intent".into(), stated_intent.clone());
+                }
                 (row, "filed ", "report-add")
             }
         };
@@ -150,9 +190,27 @@ fn report(
             row.insert("touched".into(), Value::from(now));
         }
         let id = s(&row, "id").to_owned();
+        let tell = if event == "report-add" { filed_tell(by, &row, &cause) } else { None };
         r.publish(row, existing.as_ref().map_or(Expect::Absent, Expect::Row))?;
-        Ok((format!("{outcome}{id}"), true))
+        Ok((format!("{outcome}{id}"), true, tell))
     })
+}
+
+/// The DM a report's new owner reads and the name it goes to, when the filing named a seat other than the filer:
+/// the filer itself and `unowned` tell nobody (a handoff's own rule, handoff::tell_new_owner).
+fn filed_tell(by: &str, row: &Row, cause: &str) -> Option<(String, String)> {
+    let owner = s(row, "owner");
+    if owner.eq_ignore_ascii_case(by) || owner.eq_ignore_ascii_case("unowned") {
+        return None;
+    }
+    let id = s(row, "id");
+    Some((
+        owner.to_owned(),
+        format!(
+            "[ACT] {id} is yours now: {by} reported it to you ({cause}). {id} ({})",
+            crate::handoff::sentence(row)
+        ),
+    ))
 }
 
 /// A field `admit` reads, from what the report parsed.

@@ -6,6 +6,7 @@
 //! `seat:<seat>:<model>` (that seat's own local proxy, as superfan's router key seat), `router[:model]` (superfan's
 //! router). A route of the seat's own family is skipped by name, and so is every route when the transcript names no
 //! model: the family is then unknown and the reading fails closed. A same-family reader refines, it does not refute.
+//! For a seat `inject.local_readers_only` names, a route not shown to end at a local model is skipped too (crate::localread).
 //! Every reading records which route answered.
 //!
 //! Files: `<global>/.state/aftlog/<slug(session)>.json` (stop count, the pending line, the last reading's outcome) and
@@ -104,19 +105,7 @@ impl Knobs {
     }
 }
 
-/// A model name's family: the word a vendor's names share (claude, gpt, gemini, deepseek, qwen, ...).
-pub fn family(model: &str) -> String {
-    let low = model.trim().to_ascii_lowercase();
-    let low = low.rsplit('/').next().unwrap_or(&low);
-    const CLAUDE: [&str; 6] = ["claude", "anthropic", "opus", "sonnet", "haiku", "fable"];
-    if CLAUDE.iter().any(|w| low.contains(w)) {
-        return "claude".into();
-    }
-    if low.starts_with("gpt") || low.contains("codex") || low.starts_with("o1") || low.starts_with("o3") || low.starts_with("o4") {
-        return "openai".into();
-    }
-    low.split(|c: char| !c.is_ascii_alphabetic()).find(|w| !w.is_empty()).unwrap_or("").to_string()
-}
+pub use fleetd_seats::record::vendor_word as family;
 
 /// The family of the model a route reaches, or None when the route does not say (a reading then skips it).
 pub fn route_family(route: &str, router_model: &str) -> Option<String> {
@@ -360,7 +349,7 @@ fn dir(global_dir: &Path) -> PathBuf {
 }
 
 fn state_path(global_dir: &Path, session: &str) -> PathBuf {
-    dir(global_dir).join(format!("{}.json", crate::settle::pk_slug(session)))
+    dir(global_dir).join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)))
 }
 
 /// The ledger of what readings named as slipped, one row per item.
@@ -498,7 +487,7 @@ pub fn produce(ask: &Ask<'_>, judge: &dyn Fn(&str, &str) -> Result<String, Strin
         rows.push_str(&json!({"v": 1, "ts": ask.at, "session": ask.session, "seat": ask.seat, "id": id, "route": route, "item": item}).to_string());
         rows.push('\n');
     }
-    append_cuts(ask.global_dir, rows.as_bytes());
+    append_bounded(&cuts_path(ask.global_dir), rows.as_bytes());
     done("named", &route, Some(pending));
     Ok(Some(reading))
 }
@@ -527,17 +516,17 @@ fn remember(global_dir: &Path, session: &str, k: usize, items: &[String]) -> Has
     .unwrap_or_default()
 }
 
-fn append_cuts(global_dir: &Path, data: &[u8]) {
-    let path = cuts_path(global_dir);
-    if fleetd_infra::fs::create_private_dirs(path.parent().unwrap_or(global_dir)).is_err() {
+/// Append to a private ledger in the state dir, rolled to `.1` at its size bound.
+pub(crate) fn append_bounded(path: &Path, data: &[u8]) {
+    if fleetd_infra::fs::create_private_dirs(path.parent().unwrap_or(path)).is_err() {
         return;
     }
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len().saturating_add(data.len() as u64) > CUTS_MAX_BYTES) {
-        let _ = fs::rename(&path, format!("{}.1", path.display()));
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len().saturating_add(data.len() as u64) > CUTS_MAX_BYTES) {
+        let _ = fs::rename(path, format!("{}.1", path.display()));
     }
     let mut options = OpenOptions::new();
     options.append(true).create(true).mode(0o600);
-    if let Ok(mut f) = open_no_follow(&path, &mut options, true) {
+    if let Ok(mut f) = open_no_follow(path, &mut options, true) {
         if f.metadata().is_ok_and(|m| m.is_file()) {
             let _ = f.write_all(data);
         }

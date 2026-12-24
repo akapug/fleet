@@ -6,11 +6,11 @@ license.workspace = true
 description = "Current Duty 14: fire trajectories, actuators, secrets/notify, clarity, and superfan."
 autotests = false
 
-# build.rs writes the suite's module list from tests/*.rs (tests/suite.rs's top says how to add a test).
 [dependencies]
 base64ct = { version = "=1.8.3", features = ["alloc"] }
 fleetd-bones = { path = "../fleetd-bones" }
 fleetd-infra = { path = "../fleetd-infra" }
+fleetd-land = { path = "../fleetd-land" }
 # `fleet elder` (elder.rs): duty 2's config-home expansion, duty 11's settings and registry lens.
 fleetd-seats = { path = "../fleetd-seats" }
 fleetd-store = { path = "../fleetd-store" }

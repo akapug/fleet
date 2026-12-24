@@ -92,7 +92,6 @@ var retiredFallbackNotYet = []string{
 	"fleet sessions resume-brief",
 	"fleet swap",
 	"fleet sweep",
-	"fleet team",
 	"fleet tidy",
 	"fleet todos",
 	"fleet toolsignal",
@@ -105,6 +104,7 @@ var retiredFallbackNotYet = []string{
 
 var retiredFallbackRouted = []string{
 	"fleet sessions resume",
+	"fleet team",
 }
 
 func TestRetiredFallback93(t *testing.T) {

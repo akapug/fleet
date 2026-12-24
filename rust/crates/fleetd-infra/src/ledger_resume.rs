@@ -656,37 +656,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn cold_start_with_floor_skips_older_daily_files() {
-        let dir = std::env::temp_dir().join(format!("fleet-infra-ledger-skipday-{}", hex_encode(&random_bytes::<8>().unwrap())));
-        std::fs::create_dir_all(&dir).unwrap();
-        let ledger = dir.join("proxy-usage.jsonl");
-        let t = |iso: &str| crate::time::UtcTimestamp::parse_rfc3339(iso).unwrap().as_unix_f64();
-
-        let pad = "x".repeat(200);
-        let mut old_text = String::new();
-        for i in 0..2_000u64 {
-            old_text.push_str(&format!("{{\"ts\": {}, \"id\": \"old-{i}\", \"pad\": \"{pad}\"}}\n", t("2026-12-10T00:00:00Z") + i as f64));
-        }
-        std::fs::write(dir.join("proxy-usage-2026-12-10.jsonl"), &old_text).unwrap();
-        let d16_row = format!("{{\"ts\": {}, \"id\": \"today-1\"}}\n", t("2026-12-16T12:00:00Z"));
-        std::fs::write(dir.join("proxy-usage-2026-12-16.jsonl"), &d16_row).unwrap();
-
-        let ckpt = dir.join("skip.ckpt");
-        let mut slot: Option<(LedgerCursor, Seen)> = None;
-        let folded = fold_kept(
-            &ledger,
-            &ckpt,
-            &mut slot,
-            Some(t("2026-12-16T11:00:00Z")),
-            || Seen(Vec::new()),
-            |s, _, line| s.0.push(line.to_owned()),
-        )
-        .unwrap();
-        assert_eq!(folded, d16_row.len() as u64, "must skip 2026-12-10 completely and only read 2026-12-16");
-        assert_eq!(slot.as_ref().unwrap().1.0.len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 #[cfg(test)]

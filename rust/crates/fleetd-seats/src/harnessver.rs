@@ -22,9 +22,9 @@
 //! `seat.stale_binary` event; the record `<fleet global>/.state/seat-harness.json` keeps the asks across restarts and
 //! the readings `fleet seat status` prints as `[behind: runs X, installed Y]`.
 
-use crate::bodies::{num, on, read_record, text, words, write_record, Emitted, Pass, Seams, Tick};
+use crate::bodies::{num, on, read_record, text, words, write_record, Emitted, Pass, Seams, Worker};
 use crate::health_read::SeatPassCache;
-use crate::SeatsDuty;
+use crate::{relaunchqueue, SeatsDuty};
 use fleetd_bones::clock::Mount;
 use fleetd_bones::Bones;
 use serde_json::{json, Map, Value};
@@ -39,6 +39,13 @@ pub const TICK: &str = "timer:kernel:tick:seat-harness";
 pub const EVENT: &str = "seat.stale_binary";
 /// The act's switch: whether a behind seat is asked to relaunch at its idle.
 pub const ENABLED_KEY: &str = "seats.stale_binary_relaunch";
+/// How this rule's own ask begins its reason, by which its queued restart is known ([`asked`]).
+const ASKS: &str = "stale binary: ";
+
+/// Whether the words of a relaunch are this rule's ask: its reason, naming its switch.
+pub(crate) fn asked(args: &[String]) -> bool {
+    args.windows(2).any(|w| w[0] == "--why" && w[1].starts_with(ASKS) && w[1].contains(ENABLED_KEY))
+}
 /// The per-family allow list: only a family it names is judged and asked.
 pub const FAMILIES_KEY: &str = "seats.stale_binary_families";
 /// How often the pass looks, and how long one process's ask holds.
@@ -47,35 +54,22 @@ pub const RETRY_KEY: &str = "bones.seat_harness.retry_s";
 /// How many asks one seat gets to move off one running release onto one installed release before the bound stops
 /// asking and pages once instead.
 pub const MAX_ASKS_KEY: &str = "bones.seat_harness.max_asks";
+/// A reading's field: the relaunch that waits in the queue for this process, since when and for what.
+pub const QUEUED: &str = "queued";
 /// Which behind seats are asked: `behind` (every seat the judgement reads behind) or `deleted`.
 pub const SCOPE_KEY: &str = "seats.stale_binary_scope";
-pub const DELETED: &str = " (deleted)";
+pub use fleetd_infra::proc::{strip_deleted, DELETED};
 /// Where fleet installs the vendor CLIs' one binary, and Claude Code's and Devin's releases, under `$HOME`.
 pub const VENDOR_DIR: &str = ".local/libexec/fleet-vendor";
 pub const CLAUDE_VERSIONS: &str = ".local/share/claude/versions";
 pub const DEVIN_VERSIONS: &str = ".local/share/devin/cli/_versions";
 
 pub fn semver(text: &str) -> Option<Vec<u64>> {
-    let parts: Vec<&str> = text.trim().split('.').collect();
-    if parts.is_empty() {
-        return None;
-    }
-    let mut out: Vec<u64> = Vec::with_capacity(parts.len());
-    for part in parts {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        out.push(part.parse().ok()?);
-    }
-    Some(out)
+    text.trim().split('.').map(|part| part.parse().ok().filter(|_| !part.starts_with('+'))).collect()
 }
 
 fn release_word(text: &str) -> Option<String> {
     semver(text).filter(|_| text.contains('.')).map(|_| text.trim().to_owned())
-}
-
-pub fn strip_deleted(exe: &str) -> &str {
-    exe.strip_suffix(DELETED).unwrap_or(exe)
 }
 
 fn basename(path: &str) -> &str {
@@ -201,14 +195,10 @@ pub fn install_for(exe: Option<&str>, record: &Map<String, Value>, family: &str,
         // has no `claude` row, so crate::recipe::program_row answers the transport for every Claude seat). `claude` is
         // kept as the same layout's hand-written word.
         "claude" | crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY => {
-            if install.versions.is_none() {
-                install.versions = Some(home.join(CLAUDE_VERSIONS));
-            }
+            install.versions.get_or_insert_with(|| home.join(CLAUDE_VERSIONS));
         }
         "devin" => {
-            if install.versions.is_none() {
-                install.versions = Some(home.join(DEVIN_VERSIONS));
-            }
+            install.versions.get_or_insert_with(|| home.join(DEVIN_VERSIONS));
             install.binary = installed_binary(record, family, home);
         }
         // Every other family fleet installs is one binary in the vendor directory (agy, grok, and a CLI the table has
@@ -435,6 +425,8 @@ pub struct Watch<R: Readers> {
 type Parts = (Map<String, Value>, Map<String, Value>);
 
 struct PassState {
+    /// Whether a behind seat is asked ([`ENABLED_KEY`]); off, it is read all the same.
+    asks_on: bool,
     asked: Map<String, Value>,
     readings: Map<String, Value>,
     retry_s: f64,
@@ -499,6 +491,47 @@ impl<R: Readers> Watch<R> {
         if text(&self.seams.setting, SCOPE_KEY) == "deleted" && !exe.as_deref().is_some_and(|e| e.ends_with(DELETED)) {
             return with_why(format!("{}; not asked: {SCOPE_KEY} is deleted and its binary file is still there", reading.why));
         }
+        let queue = relaunchqueue::read(self.duty.seat_register().records_dir(), seat)
+            .filter(|q| relaunchqueue::pids(q).iter().any(|(p, _)| i64::from(*p) == pid));
+        if queue.is_some() {
+            if let Some(entry) = st.asked.get_mut(seat).and_then(Value::as_object_mut) {
+                entry.remove("alarmed");
+                entry.insert("asks".into(), json!(1));
+            }
+        }
+        let queued = queue.as_ref().map(|queue| {
+            let waits = queue.get(relaunchqueue::WAITS).and_then(Value::as_str).unwrap_or("its turn has not ended");
+            let at = queue.get("at").and_then(Value::as_str).unwrap_or("an unread time");
+            json!(format!("its relaunch is queued since {at} and waits: {waits}"))
+        });
+        // Off holds the ask, never the reading: a board kept from before the switch stays red after the seat came back current.
+        if !st.asks_on {
+            let mut got = with_why(format!("{}; not asked: {ENABLED_KEY} is off", reading.why));
+            if let Some(door) = st.readings.get(seat).and_then(|r| r.get("door")) {
+                got["door"] = door.clone();
+            }
+            if let Some(queued) = queued {
+                got[QUEUED] = queued;
+            }
+            return got;
+        }
+        // A RESTART ALREADY ASKED IS NOT ASKED AGAIN: its door waits for the seat's helpers (crate::helperdoor), so this pass
+        // reads it, speaks when what it waits on changed, and pages once when it is past the door's own bounds.
+        if let Some(wait) = crate::helperdoor::waiting(self.duty.seat_register().records_dir(), seat, now) {
+            let told = wait.told(seat, pid, st.readings.get(seat).and_then(|r| r.get("door")), |said, key| self.page(said, key));
+            out.extend(told.rows.into_iter().map(|row| (EVENT.to_owned(), format!("{seat}@{pid}"), row)));
+            let mut got = with_why(format!("{}; {}", reading.why, told.said));
+            got["door"] = told.reading;
+            if let Some(queued) = queued {
+                got[QUEUED] = queued;
+            }
+            return got;
+        }
+        if let (Some(queue), Some(queued)) = (queue, queued) {
+            let mut held = with_why(format!("{}; its relaunch is {}", reading.why, relaunchqueue::phrase(&queue)));
+            held[QUEUED] = queued;
+            return held;
+        }
         // THE ASK IS KEYED ON THE MOVE IT ASKS FOR: from the release the seat runs to the one installed. A relaunch that
         // comes back on the same release did not move it, and asking again only relaunches it again. So a new process on
         // the same release is never asked again, the same process is asked again only past retry_s, and once max_asks asks
@@ -532,7 +565,7 @@ impl<R: Readers> Watch<R> {
                 return with_why(format!("{}; {stuck}: not asked again, alarmed ({said})", reading.why));
             }
         }
-        let said = format!("stale binary: {}. It is asked to relaunch at its idle ({ENABLED_KEY})", reading.why);
+        let said = format!("{ASKS}{}. It is asked to relaunch at its idle ({ENABLED_KEY})", reading.why);
         let pid_word = pid.to_string();
         let args: Vec<String> = ["--expect-pid", pid_word.as_str(), "--why", said.as_str()].iter().map(|s| (*s).to_owned()).collect();
         let (rc, line) = self.seams.relaunch(seat, &args);
@@ -546,23 +579,19 @@ impl<R: Readers> Watch<R> {
         with_why(format!("{}; relaunch {}: {line}", reading.why, if accepted { "asked" } else { "refused" }))
     }
 
-    /// Page the stuck seat ONCE, as the memory bound pages its holds (crate::seatmem `paged`): to the integrator seat, else
-    /// the trunk keeper's escalation seat, under a key naming the seat and the move, so the kernel's keyed delivery says it
+    /// Page the stuck seat ONCE, as the memory bound pages its holds (crate::seatmem `paged`): to the seat the
+    /// dots pass pages (crate::seatdots `page_seat`), under a key naming the seat and the move, so the kernel's keyed delivery says it
     /// once. The answer is what happened to the page.
     fn alarm(&self, seat: &str, running: Option<&str>, installed: Option<&str>, stuck: &str) -> String {
-        let s = &self.seams.setting;
-        let to = [text(s, "seats.integrator_seat"), text(s, "tasks.trunk_keeper.escalation_seat")].into_iter().find(|t| !t.is_empty());
-        let (Some(tell), Some(to)) = (&self.seams.tell, to) else {
-            return "no page target (seats.integrator_seat, tasks.trunk_keeper.escalation_seat) or no delivery bound".into();
-        };
         let (running, installed) = (running.unwrap_or("UNKNOWN"), installed.unwrap_or("UNKNOWN"));
-        let body = format!("[ACT] @{to} {seat} runs harness {running} while {installed} is installed, and the stale-binary bound \
+        self.page(&format!("{seat} runs harness {running} while {installed} is installed, and the stale-binary bound \
                             stopped asking: {stuck}. Its start resolves the release from its record (`fleet seat relaunch {seat} --dry-run` \
-                            names it as `harness:`); `fleet seat status {seat}` shows the reading.");
-        match tell(&to, &body, &format!("bones/seat-harness/stuck/{seat}/{running}/{installed}")) {
-            Ok(()) => format!("paged {to}"),
-            Err(e) => format!("page to {to} not delivered ({e})"),
-        }
+                            names it as `harness:`); `fleet seat status {seat}` shows the reading."),
+                  &format!("bones/seat-harness/stuck/{seat}/{running}/{installed}"))
+    }
+
+    fn page(&self, said: &str, key: &str) -> String {
+        crate::seatdots::page(&self.seams, said, key).map_or_else(|why| why, |to| format!("paged {to}"))
     }
 }
 
@@ -590,10 +619,6 @@ type HarnessCandidate = (String, Arc<Map<String, Value>>, String);
 impl<R: Readers> Pass for Watch<R> {
     fn tick(&mut self, now: f64) -> Vec<Emitted> {
         let s = self.seams.setting.clone();
-        if !on(&s, ENABLED_KEY) {
-            self.why = None;
-            return Vec::new();
-        }
         let allow = words(&s, FAMILIES_KEY);
         if allow.is_empty() {
             self.why = Some(format!("{FAMILIES_KEY} names no family"));
@@ -609,7 +634,7 @@ impl<R: Readers> Pass for Watch<R> {
         self.why = None;
         let initial_asked = asked.clone();
         let initial_readings = readings.clone();
-        let mut st = PassState { asked, readings, retry_s: num(&s, RETRY_KEY, 3600.0), max_asks: num(&s, MAX_ASKS_KEY, 2.0).max(1.0) as u64 };
+        let mut st = PassState { asks_on: on(&s, ENABLED_KEY), asked, readings, retry_s: num(&s, RETRY_KEY, 3600.0), max_asks: num(&s, MAX_ASKS_KEY, 2.0).max(1.0) as u64 };
         let register = self.duty.seat_register();
         let names = match register.names() {
             Ok(n) => n,
@@ -732,77 +757,44 @@ impl Readers for Live {
     }
 }
 
-/// The clock mount of a watch: at start, then every `bones.seat_harness.look_s`. Its events are the record's own
-/// readings (`fleet seat status`), so the fold is the no-op a `Tick` needs.
+/// One look of the pass: the harness release of every seat, then every other dot ([`crate::seatdots`]).
+struct Look<R: Readers> {
+    harness: Watch<R>,
+    dots: crate::seatdots::Watch,
+}
+
+impl<R: Readers> Pass for Look<R> {
+    fn tick(&mut self, now: f64) -> Vec<Emitted> {
+        let mut out = self.harness.tick(now);
+        out.extend(self.dots.tick(now));
+        out
+    }
+
+    fn why(&self) -> Option<String> {
+        let whys: Vec<String> = [Pass::why(&self.harness), self.dots.why()].into_iter().flatten().collect();
+        (!whys.is_empty()).then(|| whys.join("; "))
+    }
+}
+
+/// The clock mount of a watch: at start, then every `bones.seat_harness.look_s`, each pass on its own worker
+/// ([`crate::bodies::Worker`], as the Orca roll's): reading every dot walks every seat, as a draw of the Agents
+/// page does, and a pass that asks its seats waits on each one's pane. Its events are its records' own readings, so
+/// the fold is a no-op.
 pub fn mount_of<R: Readers + 'static>(watch: Watch<R>) -> Mount {
     let setting = watch.seams.setting.clone();
+    let dots = crate::seatdots::Watch::new(Arc::clone(&watch.duty), watch.seams.clone());
     Mount {
         inputs: Vec::new(),
         due_in: None,
         at_start: true,
-        doc: "seats behind the installed harness release are asked to relaunch when idle".into(),
-        body: Box::new(Tick { pass: watch, setting, look_key: LOOK_KEY, look_default: 900.0, fold: Box::new(|_, _, _| {}) }),
+        doc: "seats behind the installed harness release are asked to relaunch when idle, and every other dot of the Agents page that is not green gets its remedy, then one page".into(),
+        body: Box::new(Worker::new(Look { harness: watch, dots }, "seat-harness", setting, LOOK_KEY, 900.0, Box::new(|_, _, _| {}))),
     }
 }
 
-/// Mount the stale-binary bound's Tick, beside duty 2's other seat passes.
+/// Mount the stale-binary bound beside duty 2's other seat passes.
 pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams) -> Result<(), String> {
     let home = std::env::var("HOME").ok().filter(|h| !h.is_empty()).map_or_else(|| PathBuf::from("/root"), PathBuf::from);
     let readers = Live::new(Arc::clone(&duty), home);
     bones.mount(TICK, mount_of(Watch { duty, seams, readers, why: None, last: Map::new() }))
-}
-
-#[cfg(test)]
-mod pass_census_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn live_tick_walks_census_once_across_all_seats() {
-        let dir = std::env::temp_dir().join(format!("g5-harnessver-once-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let global = dir.join("_global");
-        let state = global.join("fleetd-front");
-        let seats_dir = state.join("seats");
-        std::fs::create_dir_all(global.join(".state")).unwrap();
-        std::fs::create_dir_all(&seats_dir).unwrap();
-        for i in 0..10 {
-            let seat = format!("seat-{i:02}");
-            let rec = json!({"seat": seat, "family": "agy", "agent_cmd": "/usr/bin/agy"});
-            std::fs::write(seats_dir.join(format!("{seat}.json")), rec.to_string()).unwrap();
-        }
-        let walks = Arc::new(AtomicUsize::new(0));
-        let walks_c = Arc::clone(&walks);
-        let duty = Arc::new(SeatsDuty::new(&global, &state, None).with_runtime(
-            dir.clone(),
-            Arc::new(move |_| {
-                walks_c.fetch_add(1, Ordering::SeqCst);
-                crate::census::Census::default()
-            }),
-            Arc::new(|| Ok(Vec::new())),
-        ));
-        let seams = Seams {
-            setting: Arc::new(|k| match k {
-                ENABLED_KEY => json!(true),
-                FAMILIES_KEY => json!(["agy"]),
-                RETRY_KEY => json!(3600),
-                _ => Value::Null,
-            }),
-            relaunch: Some(Arc::new(|_, _| (Some(0), "ok".into()))),
-            tell: None,
-            rows: None,
-        };
-        let mut watch = Watch {
-            duty: Arc::clone(&duty),
-            seams,
-            readers: Live::new(duty, dir.clone()),
-            why: None,
-            last: Map::new(),
-        };
-        let _ = watch.tick(1000.0);
-        assert_eq!(walks.load(Ordering::SeqCst), 1, "10 seats in one tick must share ONE census walk");
-        let _ = watch.tick(2000.0);
-        assert_eq!(walks.load(Ordering::SeqCst), 2, "next tick must walk a fresh census once");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

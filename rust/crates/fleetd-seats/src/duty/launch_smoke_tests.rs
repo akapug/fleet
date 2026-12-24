@@ -199,6 +199,42 @@ fn every_launch_rendering_family_starts_in_the_estate_layout() {
 }
 
 
+/// A start refuses a home whose entry is a link out of the home and of fleet's folders, before it writes anything
+/// there, and says where the link leads and the way on.
+// danger: refusal: a planted link would have the seat's config written to, and read from, a folder that is not the seat's
+#[test]
+fn a_start_refuses_a_home_whose_entry_links_out_of_fleets_folders() {
+    // Each entry, and whether its link has something behind it.
+    for (entry, there) in [("skills", true), ("agents", true), ("agents", false), ("settings.json", true), ("CLAUDE.md", true), (".claude.json", true)] {
+        let e = Estate::new("arc");
+        let (home, outside) = (e.global.join("seats/codex/claude"), e.user.join("elsewhere").join(entry));
+        fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        if there && entry.contains('.') { fs::write(&outside, "{}").unwrap(); } else if there { fs::create_dir(&outside).unwrap(); }
+        let link = home.join(entry);
+        if fs::symlink_metadata(&link).is_ok() { fs::remove_file(&link).unwrap(); }
+        symlink(&outside, &link).unwrap();
+        let before = tree(&e.user.join("elsewhere"));
+        let held = tree(&home);
+        let (rc, text) = e.start("codex");
+        assert_eq!((rc, e.host.starts.lock().unwrap().len()), (1, 0), "{entry} there={there}: {text}");
+        for word in [link.to_str().unwrap(), outside.to_str().unwrap(), "or remove", "No session was started"] {
+            assert!(text.contains(word), "{entry} there={there} does not say {word:?}: {text}");
+        }
+        assert!(tree(&e.user.join("elsewhere")) == before && tree(&home) == held, "{entry} there={there}: a refused start writes nothing");
+    }
+}
+
+/// The hub's shared home links its `agents` into the user's own `~/.claude`, outside fleet's folders, on purpose: it starts.
+#[test]
+fn a_home_whose_agents_link_into_the_users_own_claude_folder_starts() {
+    let e = Estate::new("arc");
+    let users = e.user.join(".claude/agents");
+    fs::create_dir(&users).unwrap();
+    symlink(&users, e.profile.join("agents")).unwrap();
+    let (rc, text) = e.start("demo-expert");
+    assert_eq!((rc, e.host.starts.lock().unwrap().len()), (0, 1), "{text}");
+}
+
 #[test]
 fn seed_keeps_the_import_when_the_old_guide_is_replaced() {
     let e = Estate::new("arc");
@@ -843,4 +879,61 @@ fn paid_refusal_gates_served_seat_start_paths() {
     let (rc, text) = e.start("vendor-devin-a");
     assert_ne!(rc, 0, "corrupt seat.metered_families must fail closed: {text}");
     assert_eq!(e.host.starts.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_walled_seat_rested_by_hand_with_its_folder_gone_is_resumed_by_one_wall_door_pass() {
+    use crate::wake::{read, rest, Reader};
+    use crate::walldoor;
+    let mut e = Estate::new("arc");
+    e.duty.program_path = Some("/bin:/usr/bin".into());
+    let seat = PREFLIGHT_SEAT;
+    let repo = e.user.join("dev/repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "trunk"]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let room = e.user.join("dev/repo-wt/seats").join(seat);
+    trust(&e.profile, &room);
+    let register = e.duty.register();
+    let mut rec = register.get_map(seat).unwrap().unwrap();
+    rec.insert("worktree".into(), json!(room));
+    rec.insert("session".into(), json!("0f5c1d2e-7a3b-4c4d-9e8f-walled00grok"));
+    record::put_map(&register, seat, &mut rec).unwrap();
+
+    // The wall door's own wall: its dated rest and its open entry, an hour ahead.
+    let now = record::now_epoch();
+    let end = now + 3600.0;
+    let derived = rest::mark(&e.global, seat, "walled until the weekly reset by its error's stated wait", walldoor::BY, walldoor::ROLE, Some(end), now - 60.0).unwrap();
+    fs::write(e.global.join(".state").join(walldoor::RECORD), json!({seat: {"until": end, "since": now - 120.0, "rest_at": derived.at,
+        "resume_at": end, "resumed": null, "released": null, "stopped": false, "rerouted": [], "source": "its error"}}).to_string()).unwrap();
+    // A hand rests it open-ended over that wall and gives no reason. (A reason that names no wall is that reason's rest and
+    // stays: hand_wall_tests a_later_rest_for_another_reason_over_a_wall_rest_is_no_wall_rest.)
+    let (rc, said) = e.words(&["seat", "rest", seat]);
+    assert_eq!(rc, 0, "{said}");
+
+    // One wall door pass past the wall's end: the pool's meter reads clear, the door's own resume door is bound, and the
+    // pane waker finds no pane (its pane was closed), on any node whether or not a pane host is present there.
+    struct NoPane;
+    impl crate::wallturn::Waker for NoPane {
+        fn resume(&self, _: &str, _: &str, _: &str) -> Result<Option<(String, String)>, String> { Ok(None) }
+        fn typed_rows(&self, _: &str) -> std::collections::BTreeMap<String, Value> { std::collections::BTreeMap::new() }
+    }
+    let (lanes, tickets, tell) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None), |_: &str, _: &str, _: &str| {});
+    let seams = walldoor::Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: Some(&NoPane), quiet: None, tell: &tell, hands: None };
+    let meter = |_: &str, window: &str, _: f64| -> Result<f64, String> { Err(format!("its {window} window reads 10% used")) };
+    let lines = e.duty.wall_door_turn(&walldoor::Door::new(&e.global), &seams, &|_| None, &meter, end + 1.0);
+    assert!(room.is_dir(), "its gone room is made again: {lines:?}\n{said}");
+    let starts = e.host.starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 1, "it is resumed once, nobody acting: {lines:?}\n{said}");
+    assert_eq!(starts[0].seat, seat);
+    match read::rest_record(&e.global, seat) {
+        Reader::Read(r) => assert!(rest::over(&r, end + 1.0), "its rest is over: {r:?}"),
+        other => panic!("its rest record does not read: {other:?}"),
+    }
 }

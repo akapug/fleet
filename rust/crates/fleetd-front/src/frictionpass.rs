@@ -9,6 +9,7 @@
 //! pass via `fleetd_hooks::friction::run_autopilot_tick` on a dedicated 1-in-flight worker thread
 //! (`fleetd-friction-pass`) so multi-second ledger scans never stall sibling jobs on the clock thread.
 
+use crate::passworker::PassWorker;
 use crate::residentpasses::Setting;
 use fleetd_bones::clock::{Body, Ctx, Mount, Outcome};
 use fleetd_hooks::friction::{
@@ -17,50 +18,11 @@ use fleetd_hooks::friction::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 /// Registry job id in `ledger/duty5.jsonl`.
 pub const PASS: &str = "timer:pass:friction";
-
-#[derive(Default)]
-struct WorkerState {
-    pending: Option<f64>,
-    running: bool,
-    stop: bool,
-    last_failure: Option<String>,
-}
-
-struct FrictionWorker {
-    shared: Arc<(Mutex<WorkerState>, Condvar)>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Default for FrictionWorker {
-    fn default() -> Self {
-        Self {
-            shared: Arc::new((Mutex::new(WorkerState::default()), Condvar::new())),
-            handle: None,
-        }
-    }
-}
-
-impl Drop for FrictionWorker {
-    fn drop(&mut self) {
-        {
-            let mut st = hold(&self.shared.0);
-            st.stop = true;
-        }
-        self.shared.1.notify_all();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn hold<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 fn pass_every_s(setting: &Setting) -> f64 {
     setting
@@ -114,7 +76,7 @@ struct FrictionPass {
     setting: Setting,
     tasks: Arc<fleetd_tasks::Tasks>,
     seams: FrictionSeams,
-    worker: FrictionWorker,
+    worker: PassWorker,
 }
 
 impl Body for FrictionPass {
@@ -148,68 +110,11 @@ impl Body for FrictionPass {
                 Outcome::Changed
             };
         }
-        let prior_failure = {
-            let mut st = hold(&self.worker.shared.0);
-            let err = st.last_failure.take();
-            if st.pending.is_some() {
-                return err.map_or(Outcome::Unchanged, Outcome::Failed);
-            }
-            st.pending = Some(now);
-            if st.running {
-                return err.map_or(Outcome::Unchanged, Outcome::Failed);
-            }
-            err
-        };
-        if self.worker.handle.is_none() {
-            let shared = Arc::clone(&self.worker.shared);
-            let global = self.global.clone();
-            let setting = self.setting.clone();
-            let tasks = Arc::clone(&self.tasks);
-            let seams = self.seams.clone();
-            match std::thread::Builder::new()
-                .name("fleetd-friction-pass".into())
-                .spawn(move || loop {
-                    let tick_now = {
-                        let mut st = hold(&shared.0);
-                        while st.pending.is_none() && !st.stop {
-                            st = shared.1.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
-                        }
-                        if st.stop {
-                            return;
-                        }
-                        let Some(at) = st.pending.take() else {
-                            continue;
-                        };
-                        st.running = true;
-                        at
-                    };
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_friction_pass_once(&global, &setting, &tasks, &seams, tick_now)
-                    }));
-                    let mut st = hold(&shared.0);
-                    st.running = false;
-                    match res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(why)) => st.last_failure = Some(why),
-                        Err(payload) => {
-                            let detail = payload
-                                .downcast_ref::<&str>()
-                                .copied()
-                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                                .unwrap_or("unknown panic payload");
-                            st.last_failure = Some(format!("friction-pass worker panicked: {detail}"));
-                        }
-                    }
-                }) {
-                Ok(handle) => self.worker.handle = Some(handle),
-                Err(e) => {
-                    hold(&self.worker.shared.0).pending = None;
-                    return Outcome::Failed(format!("friction-pass worker spawn: {e}"));
-                }
-            }
-        }
-        self.worker.shared.1.notify_one();
-        prior_failure.map_or(Outcome::Changed, Outcome::Failed)
+        let FrictionPass { global, setting, tasks, seams, worker } = self;
+        worker.turn(now, || {
+            let (global, setting, tasks, seams) = (global.clone(), setting.clone(), Arc::clone(tasks), seams.clone());
+            move |at| run_friction_pass_once(&global, &setting, &tasks, &seams, at)
+        })
     }
 }
 
@@ -259,7 +164,7 @@ fn mount_with_seams(
                     setting,
                     tasks,
                     seams,
-                    worker: FrictionWorker::default(),
+                    worker: PassWorker::new("friction-pass"),
                 }),
             },
         )
@@ -269,6 +174,8 @@ fn mount_with_seams(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleetd_infra::heap::locked as hold;
+    use std::sync::Mutex;
     use fleetd_infra::time::epoch_ts_f64;
     use serde_json::json;
 
@@ -351,9 +258,7 @@ mod tests {
         };
         mount_with_seams(&bones, &root, tasks, setting, seams, Some(Duration::from_secs(900))).unwrap();
         bones.ask(PASS).unwrap();
-        while bones.job(PASS).map_or(0, |j| j.runs) == 0 {
-            std::hint::spin_loop();
-        }
+        crate::testwait::until("the pass ran", || bones.job(PASS).is_some_and(|j| j.runs > 0));
         assert!(
             !root.join(".state/friction-autopilot.json").exists(),
             "disabled autopilot must not write friction-autopilot.json"

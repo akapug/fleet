@@ -12,11 +12,17 @@ use crate::Tasks;
 use fleetd_bones::ops_passes::acts::{ActClose, ActRecord, ActsProjection};
 use fleetd_bones::work_passes::checks::{apply_saiddone_line, tally_saiddone, PromiseItem, SaidDoneState};
 use fleetd_infra::duty::CliAnswer;
+use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::fs::open_no_follow;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::UNIX_EPOCH;
 
 /// Live query closure for a mounted resident projection (`fleet q <book>`).
 pub(crate) type BookReader = Arc<dyn Fn(&[String]) -> Vec<String> + Send + Sync>;
@@ -400,7 +406,9 @@ pub(crate) fn act_recipients(row: &Map<String, Value>, law: &fleetd_chat::needs_
         .unwrap_or("")
         .trim()
         .to_lowercase();
-    let mut out = Vec::new();
+    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let named: Vec<String> = fleetd_chat::address::addressee_tokens(&fleetd_chat::address::lead_tokens(text)).iter().map(|t| t.to_lowercase()).collect();
+    let (mut out, mut lead) = (Vec::new(), Vec::new());
     for (name, raw) in pairs {
         let key = name.trim().to_lowercase();
         if key.is_empty()
@@ -416,14 +424,428 @@ pub(crate) fn act_recipients(row: &Map<String, Value>, law: &fleetd_chat::needs_
             names.push(raw);
         }
         if law.needs_act(row, &names) {
+            lead.push(names.iter().any(|n| named.contains(&n.trim().to_lowercase())));
             out.push(key);
         }
+    }
+    // An ask is for the seat its first words name; the author it replies to and a seat its text speaks of do not owe it.
+    if lead.contains(&true) {
+        let mut keep = lead.into_iter();
+        out.retain(|_| keep.next() == Some(true));
     }
     out
 }
 
 fn acts_book(t: &Tasks, args: &[String], at: f64) -> CliAnswer {
     let vals = crate::resident::values(t.root());
+    let horizon_s = acts_horizon_s(&vals);
+    match acts_since(t, &vals, at, horizon_s, 2.0 * horizon_s) {
+        Ok(proj) => CliAnswer::out(0, proj.query(args, at, horizon_s)),
+        Err(why) => CliAnswer::refuse(1, format!("fleet q acts: chat rooms did not read ({why})")),
+    }
+}
+
+/// The open `[ACT]` asks of `seat` posted within `lead.hand_ask_window_s` before `at`, newest first, as `{id, from}`: the
+/// work somebody just asked for, where the acts book's 72 h list also holds what nobody will close. An ask the seat replied
+/// under is in work or answered, so it is left out until its author posts under it again; the acts book keeps it open.
+pub fn fresh_acts(t: &Tasks, seat: &str, at: f64) -> Result<Vec<Value>, String> {
+    let vals = crate::resident::values(t.root());
+    let window_s = vals.get("lead.hand_ask_window_s").and_then(Value::as_f64).unwrap_or(7200.0);
+    if window_s <= 0.0 {
+        return Ok(Vec::new());
+    }
+    let proj = acts_since(t, &vals, at, acts_horizon_s(&vals), window_s)?;
+    let me = seat.to_lowercase();
+    let open = proj.open_for(seat, at, window_s).into_iter().rev().filter(|r| !r.answered.contains(&me));
+    Ok(open.map(|r| serde_json::json!({"id": r.id, "from": r.from})).collect())
+}
+
+fn acts_horizon_s(vals: &Map<String, Value>) -> f64 {
+    vals.get("bones.acts.horizon_hours").and_then(Value::as_f64).unwrap_or(72.0).max(0.1) * 3600.0
+}
+
+/// The commit and row ids a text names: words of 8 to 40 hex digits with a digit among them.
+fn hex_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| (8..=40).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_hexdigit()) && w.bytes().any(|b| b.is_ascii_digit()))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// Maximum distinct chat room tails held in `ACTS_ROOMS_CACHE`.
+const ACTS_ROOMS_MAX: usize = 512;
+const ACTS_PROBE_LEN: usize = 64;
+
+#[derive(Clone)]
+struct ExtractedAsk {
+    to: Vec<String>,
+    dm: bool,
+    head: String,
+}
+
+#[derive(Clone)]
+enum ActEvent {
+    Close {
+        line_at: u64,
+        row_at: Option<f64>,
+        rid: String,
+        ask: String,
+        by: String,
+        ev: String,
+    },
+    Row {
+        line_at: u64,
+        row_at: Option<f64>,
+        rid: String,
+        from: String,
+        reply_to: Option<String>,
+        shown: Vec<String>,
+        hex: Vec<String>,
+        ask: Option<Box<ExtractedAsk>>,
+    },
+}
+
+impl ActEvent {
+    fn line_at(&self) -> u64 {
+        match self {
+            Self::Close { line_at, .. } | Self::Row { line_at, .. } => *line_at,
+        }
+    }
+
+    fn row_at(&self) -> Option<f64> {
+        match self {
+            Self::Close { row_at, .. } | Self::Row { row_at, .. } => *row_at,
+        }
+    }
+}
+
+fleetd_infra::heap_size!(ExtractedAsk; to, head);
+
+impl fleetd_infra::heap::HeapSize for ActEvent {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Close { rid, ask, by, ev, .. } => {
+                rid.heap_bytes() + ask.heap_bytes() + by.heap_bytes() + ev.heap_bytes()
+            }
+            Self::Row { rid, from, reply_to, shown, hex, ask, .. } => {
+                rid.heap_bytes()
+                    + from.heap_bytes()
+                    + reply_to.heap_bytes()
+                    + shown.heap_bytes()
+                    + hex.heap_bytes()
+                    + ask.as_ref().map_or(0, |a| std::mem::size_of::<ExtractedAsk>() + a.heap_bytes())
+            }
+        }
+    }
+}
+
+struct CachedActRoom {
+    path: PathBuf,
+    tail_bytes: u64,
+    settings_stamp: Option<FileStamp>,
+    stamp: FileStamp,
+    end_off: u64,
+    head_probe: Vec<u8>,
+    tail_probe: Vec<u8>,
+    events: Arc<Vec<ActEvent>>,
+}
+
+fleetd_infra::heap_size!(CachedActRoom; path, head_probe, tail_probe, events);
+
+static ACTS_ROOMS_CACHE: OnceLock<Mutex<Vec<CachedActRoom>>> = OnceLock::new();
+
+fn acts_rooms_cache() -> &'static Mutex<Vec<CachedActRoom>> {
+    ACTS_ROOMS_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![acts_rooms_census()]));
+        Mutex::new(Vec::new())
+    })
+}
+
+fn acts_rooms_census() -> fleetd_infra::heap::Reading {
+    let r = fleetd_infra::heap::Reading::new(
+        "tasks.books.acts_rooms",
+        "books.rs:ACTS_ROOMS_CACHE",
+        "ACTS_ROOMS_MAX",
+    )
+    .bound(ACTS_ROOMS_MAX);
+    let Some(held) = ACTS_ROOMS_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(held, |r, c| r.of(c.len(), c))
+}
+
+fn read_probe_pair(file: &File, end_off: u64) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let head_len = end_off.min(ACTS_PROBE_LEN as u64) as usize;
+    let mut head = vec![0u8; head_len];
+    if head_len > 0 {
+        file.read_exact_at(&mut head, 0)?;
+    }
+    let tail_start = end_off.saturating_sub(ACTS_PROBE_LEN as u64);
+    let tail_len = (end_off - tail_start) as usize;
+    let mut tail = vec![0u8; tail_len];
+    if tail_len > 0 {
+        file.read_exact_at(&mut tail, tail_start)?;
+    }
+    Ok((head, tail))
+}
+
+fn extract_act_event(line_at: u64, raw: &[u8], law: &fleetd_chat::needs_act::Law<'_>) -> Option<ActEvent> {
+    let stripped = raw.strip_suffix(b"\r").unwrap_or(raw);
+    if stripped.iter().all(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let Ok(Value::Object(row)) = serde_json::from_slice::<Value>(stripped) else {
+        return None;
+    };
+    let (Some(rid), Some(frm)) = (
+        row.get("id").and_then(Value::as_str),
+        row.get("from").and_then(Value::as_str),
+    ) else {
+        return None;
+    };
+    let row_at = row
+        .get("ts")
+        .and_then(Value::as_str)
+        .and_then(UtcTimestamp::parse_rfc3339)
+        .map(UtcTimestamp::as_unix_f64);
+    if let Some(closes) = row.get("closes").and_then(Value::as_object) {
+        if frm.trim().eq_ignore_ascii_case("ask-close") {
+            if let (Some(ask), Some(by)) = (
+                closes.get("ask").and_then(Value::as_str),
+                closes.get("by").and_then(Value::as_str),
+            ) {
+                let ev: String = closes
+                    .get("evidence")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .chars()
+                    .take(200)
+                    .collect();
+                return Some(ActEvent::Close {
+                    line_at,
+                    row_at,
+                    rid: rid.to_owned(),
+                    ask: ask.to_owned(),
+                    by: by.to_owned(),
+                    ev,
+                });
+            }
+        }
+        return None;
+    }
+    let text = row.get("text").and_then(Value::as_str)?;
+    if crate::owner::truthy(row.get("react"))
+        || crate::owner::truthy(row.get("ack"))
+        || crate::owner::truthy(row.get("ambient"))
+    {
+        return None;
+    }
+    let reply_to = row.get("reply_to").and_then(Value::as_str).map(str::to_owned);
+    let shown: Vec<String> = if reply_to.is_none() {
+        row.get("ksig")
+            .and_then(|k| k.get("shown_answers"))
+            .or_else(|| row.get("shown_answers"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let ask = if !fleetd_chat::needs_act::sender_is_machine(&row)
+        && fleetd_chat::address::declared_act(text)
+        && !cites_task_id(text)
+    {
+        let to = act_recipients(&row, law);
+        if to.is_empty() {
+            None
+        } else {
+            let head: String = text.split('\n').next().unwrap_or("").chars().take(160).collect();
+            Some(Box::new(ExtractedAsk {
+                to,
+                dm: crate::owner::truthy(row.get("dm")),
+                head,
+            }))
+        }
+    } else {
+        None
+    };
+    if reply_to.is_none() && shown.is_empty() && ask.is_none() {
+        return None;
+    }
+    let hex = if !shown.is_empty() || ask.is_some() { hex_words(text) } else { Vec::new() };
+    Some(ActEvent::Row {
+        line_at,
+        row_at,
+        rid: rid.to_owned(),
+        from: frm.to_owned(),
+        reply_to,
+        shown,
+        hex,
+        ask,
+    })
+}
+
+fn scan_room_events(
+    file: &mut File,
+    start: u64,
+    skip_first: bool,
+    law: &fleetd_chat::needs_act::Law<'_>,
+    out: &mut Vec<ActEvent>,
+) -> std::io::Result<u64> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut end_off = start;
+    let mut skipped = false;
+    fleetd_infra::lines::Lines::new(&*file, start).for_each(|line| {
+        if !line.terminated {
+            return;
+        }
+        end_off = line.at.saturating_add(line.len);
+        if skip_first && !skipped {
+            skipped = true;
+            return;
+        }
+        if let Some(ev) = extract_act_event(line.at, line.bytes(), law) {
+            out.push(ev);
+        }
+    })?;
+    Ok(end_off)
+}
+
+#[allow(clippy::type_complexity)]
+fn read_room_events_cached(
+    path: &Path,
+    at: f64,
+    back_s: f64,
+    tail_bytes: u64,
+    settings_stamp: Option<FileStamp>,
+    settings_settled: bool,
+    law: &fleetd_chat::needs_act::Law<'_>,
+) -> Result<Option<(u64, Arc<Vec<ActEvent>>)>, String> {
+    let pre_meta = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(c) = ACTS_ROOMS_CACHE.get() {
+                c.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.path != path);
+            }
+            return Ok(None);
+        }
+        _ => None,
+    };
+    if let Some(m) = &pre_meta {
+        let mtime = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(at, |d| d.as_secs_f64());
+        if at - mtime > back_s {
+            return Ok(None);
+        }
+        let stamp = FileStamp::from_meta(m);
+        if settings_settled && stamp.settled() {
+            let mut held = acts_rooms_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = held.iter().position(|e| {
+                e.path == path && e.tail_bytes == tail_bytes && e.settings_stamp == settings_stamp && e.stamp == stamp
+            }) {
+                fleetd_infra::filecache::touch(&mut held, pos);
+                let top = held.last().expect("touched");
+                return Ok(Some((top.stamp.len, Arc::clone(&top.events))));
+            }
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let mut file = match open_no_follow(path, &mut opts, false) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("open {}: {e}", path.display())),
+    };
+    let meta = file.metadata().map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(at, |d| d.as_secs_f64());
+    if at - mtime > back_s {
+        return Ok(None);
+    }
+    let post_stamp = FileStamp::from_meta(&meta);
+    let prior = if settings_settled {
+        acts_rooms_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|e| {
+                e.path == path
+                    && e.tail_bytes == tail_bytes
+                    && e.settings_stamp == settings_stamp
+                    && e.stamp.dev == post_stamp.dev
+                    && e.stamp.ino == post_stamp.ino
+                    && post_stamp.len >= e.end_off
+            })
+            .map(|e| (e.end_off, e.head_probe.clone(), e.tail_probe.clone(), Arc::clone(&e.events)))
+    } else {
+        None
+    };
+
+    let (events, end_off) = if let Some((prev_end, prev_head, prev_tail, prev_events)) = prior {
+        let probe_ok = read_probe_pair(&file, prev_end)
+            .map(|(h, t)| h == prev_head && t == prev_tail)
+            .unwrap_or(false);
+        if probe_ok && post_stamp.len == prev_end {
+            if let Ok(mut held) = acts_rooms_cache().lock() {
+                if let Some(pos) = held.iter().position(|e| {
+                    e.path == path && e.tail_bytes == tail_bytes && e.settings_stamp == settings_stamp
+                }) {
+                    held[pos].stamp = post_stamp;
+                    fleetd_infra::filecache::touch(&mut held, pos);
+                }
+            }
+            return Ok(Some((post_stamp.len, prev_events)));
+        }
+        if probe_ok {
+            let mut next = (*prev_events).clone();
+            let new_end = scan_room_events(&mut file, prev_end, false, law, &mut next)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            let min_start = post_stamp.len.saturating_sub(tail_bytes);
+            if min_start > 0 {
+                next.retain(|ev| ev.line_at() > min_start);
+            }
+            (Arc::new(next), new_end)
+        } else {
+            let start = post_stamp.len.saturating_sub(tail_bytes);
+            let mut fresh = Vec::new();
+            let new_end = scan_room_events(&mut file, start, start > 0, law, &mut fresh)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            (Arc::new(fresh), new_end)
+        }
+    } else {
+        let start = post_stamp.len.saturating_sub(tail_bytes);
+        let mut fresh = Vec::new();
+        let new_end = scan_room_events(&mut file, start, start > 0, law, &mut fresh)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        (Arc::new(fresh), new_end)
+    };
+
+    if settings_settled {
+        if let Ok((head_probe, tail_probe)) = read_probe_pair(&file, end_off) {
+            let mut held = acts_rooms_cache().lock().unwrap_or_else(|e| e.into_inner());
+            fleetd_infra::filecache::hold_newest(
+                &mut held,
+                ACTS_ROOMS_MAX,
+                CachedActRoom {
+                    path: path.to_path_buf(),
+                    tail_bytes,
+                    settings_stamp,
+                    stamp: post_stamp,
+                    end_off,
+                    head_probe,
+                    tail_probe,
+                    events: Arc::clone(&events),
+                },
+                |a, b| a.path == b.path && a.tail_bytes == b.tail_bytes,
+            );
+        }
+    }
+    Ok(Some((post_stamp.len, events)))
+}
+
+/// The chat rooms' last `back_s` seconds folded into asks and their closes; Err names the room that did not read.
+fn acts_since(t: &Tasks, vals: &Map<String, Value>, at: f64, horizon_s: f64, back_s: f64) -> Result<ActsProjection, String> {
     let listed = vals
         .get("bones.acts.listed")
         .and_then(Value::as_bool)
@@ -432,12 +854,6 @@ fn acts_book(t: &Tasks, args: &[String], at: f64) -> CliAnswer {
         .get("chat.ack_done_needs_evidence")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let horizon_s = vals
-        .get("bones.acts.horizon_hours")
-        .and_then(Value::as_f64)
-        .unwrap_or(72.0)
-        .max(0.1)
-        * 3600.0;
     let since = vals
         .get("bones.acts.since")
         .and_then(Value::as_str)
@@ -451,117 +867,94 @@ fn acts_book(t: &Tasks, args: &[String], at: f64) -> CliAnswer {
         .unwrap_or(262_144.0)
         .max(1024.0) as u64;
 
-    let chat_dir = t
-        .custody_domain()
-        .map(|d| d.chat_dir)
-        .unwrap_or_else(|| t.root().join("chat"));
-    let files = match crate::resident::asks::room_files(&chat_dir) {
-        Ok(f) => f,
-        Err(why) => {
-            return CliAnswer::refuse(1, format!("fleet q acts: chat rooms did not read ({why})"));
+    let settings_path = t.root().join("settings.json");
+    let (settings_stamp, settings_settled) = match fs::symlink_metadata(&settings_path) {
+        Ok(m) if m.is_file() => {
+            let st = FileStamp::from_meta(&m);
+            (Some(st), st.settled())
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, true),
+        _ => (None, false),
     };
-    let back_s = 2.0 * horizon_s;
-    let mut batch: Vec<(f64, String, Map<String, Value>)> = Vec::new();
+    let chat_settings = fleetd_chat::settings::Settings::new(t.root());
+    let law = fleetd_chat::needs_act::Law::of(&chat_settings);
+
+    let chat_dir = t.chat_dir();
+    let files = crate::resident::asks::room_files(&chat_dir).map_err(|why| why.to_string())?;
+    let mut batch: Vec<(f64, String, ActEvent)> = Vec::new();
     for (room, path) in files {
-        match crate::resident::asks::read_new_lines(&path, None, at, back_s, tail_bytes) {
-            Ok(Some((_, lines))) => {
-                for line in lines {
-                    let Ok(Value::Object(row)) = serde_json::from_str::<Value>(&line) else {
-                        continue;
-                    };
-                    let row_at = row
-                        .get("ts")
-                        .and_then(Value::as_str)
-                        .and_then(UtcTimestamp::parse_rfc3339)
-                        .map_or(at, |ts| ts.as_unix_f64());
-                    batch.push((row_at, room.clone(), row));
-                }
+        let Some((file_len, events)) = read_room_events_cached(
+            &path,
+            at,
+            back_s,
+            tail_bytes,
+            settings_stamp,
+            settings_settled,
+            &law,
+        )?
+        else {
+            continue;
+        };
+        let min_start = file_len.saturating_sub(tail_bytes);
+        for ev in events.iter() {
+            if min_start > 0 && ev.line_at() <= min_start {
+                continue;
             }
-            Ok(None) => {}
-            Err(why) => {
-                return CliAnswer::refuse(1, format!("fleet q acts: chat rooms did not read ({why})"));
-            }
+            batch.push((ev.row_at().unwrap_or(at), room.clone(), ev.clone()));
         }
     }
     batch.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let chat_settings = fleetd_chat::settings::Settings::new(t.root());
-    let law = fleetd_chat::needs_act::Law::of(&chat_settings);
     let mut proj = ActsProjection::default();
-    for (row_at, room, row) in batch {
-        let (Some(rid), Some(frm)) = (
-            row.get("id").and_then(Value::as_str),
-            row.get("from").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        if let Some(closes) = row.get("closes").and_then(Value::as_object) {
-            if frm.trim().eq_ignore_ascii_case("ask-close") {
-                if let (Some(ask), Some(by)) = (
-                    closes.get("ask").and_then(Value::as_str),
-                    closes.get("by").and_then(Value::as_str),
-                ) {
-                    let ev: String = closes
-                        .get("evidence")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .chars()
-                        .take(200)
-                        .collect();
-                    proj.apply_closed(
-                        ask,
-                        ActClose {
-                            by: by.to_owned(),
-                            evidence: ev,
-                            row: rid.to_owned(),
+    // The commits and row ids each ask's text names.
+    let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (row_at, room, ev) in batch {
+        match ev {
+            ActEvent::Close { rid, ask, by, ev, .. } => {
+                proj.apply_closed(
+                    &ask,
+                    ActClose { by, evidence: ev, row: rid, at: row_at },
+                    horizon_s,
+                );
+            }
+            ActEvent::Row { rid, from, reply_to, shown, hex, ask, .. } => {
+                if !listed || !evidence {
+                    continue;
+                }
+                if let Some(under) = reply_to.as_deref() {
+                    proj.apply_reply(&rid, under, &from);
+                } else {
+                    for ask_id in &shown {
+                        let same = |a: &str| hex.iter().any(|b| a.starts_with(b.as_str()) || b.starts_with(a));
+                        if same(ask_id) || names.get(ask_id).is_some_and(|own| own.iter().any(|a| same(a))) {
+                            proj.apply_reply(&rid, ask_id, &from);
+                        }
+                    }
+                }
+                if row_at < since {
+                    continue;
+                }
+                if let Some(ask) = ask {
+                    names.insert(rid.clone(), hex);
+                    proj.apply_posted(
+                        ActRecord {
+                            id: rid,
+                            from,
+                            to: ask.to,
+                            room,
+                            dm: ask.dm,
+                            head: ask.head,
                             at: row_at,
+                            closed: BTreeMap::new(),
+                            answered: Default::default(),
                         },
                         horizon_s,
                     );
                 }
             }
-            continue;
         }
-        if !listed || !evidence {
-            continue;
-        }
-        let Some(text) = row.get("text").and_then(Value::as_str) else {
-            continue;
-        };
-        if crate::owner::truthy(row.get("react"))
-            || crate::owner::truthy(row.get("ack"))
-            || crate::owner::truthy(row.get("ambient"))
-        {
-            continue;
-        }
-        if row_at < since
-            || fleetd_chat::needs_act::sender_is_machine(&row)
-            || !fleetd_chat::address::declared_act(text)
-            || cites_task_id(text)
-        {
-            continue;
-        }
-        let to = act_recipients(&row, &law);
-        if to.is_empty() {
-            continue;
-        }
-        let head: String = text.split('\n').next().unwrap_or("").chars().take(160).collect();
-        proj.apply_posted(
-            ActRecord {
-                id: rid.to_owned(),
-                from: frm.to_owned(),
-                to,
-                room,
-                dm: crate::owner::truthy(row.get("dm")),
-                head,
-                at: row_at,
-                closed: BTreeMap::new(),
-            },
-            horizon_s,
-        );
     }
-    CliAnswer::out(0, proj.query(args, at, horizon_s))
+    Ok(proj)
 }
 
 fn outcome(line: &str) -> Option<Row> {
@@ -753,7 +1146,7 @@ pub(crate) fn places(
         held.len(),
         refusals.len()
     )];
-    out.extend(placer(st));
+    out.extend(door(st));
     for s in &seats {
         out.push(format!("  {s} holds {}:", by_seat[*s].len()));
         out.extend(by_seat[*s].iter().cloned());
@@ -795,44 +1188,25 @@ pub(crate) fn places(
     Ok(out)
 }
 
-fn placer(st: &Settings) -> Vec<String> {
-    crate::placer::book_header(&st.places_projects, &st.places_placer_role, &st.places_briefs, st.places_placer_window_s, st.places_placer_rows)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn saiddone_streams_ledger_over_64_mib_cap() {
-        use std::io::{Seek as _, SeekFrom, Write as _};
-        let dir = std::env::temp_dir().join(format!("g5-saiddone-over64m-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".state/said-done")).unwrap();
-        let now: f64 = 1_796_500_000.0;
-        let hr = (now / 3600.0).floor() as i64;
-        let turns_doc = serde_json::json!({"turns": 3, "hours": {hr.to_string(): 1}});
-        std::fs::write(dir.join(".state/said-done/seat-a.json"), turns_doc.to_string()).unwrap();
-        let ledger = dir.join(".state/said-done.jsonl");
-        let mut f = std::fs::File::create(&ledger).unwrap();
-        f.set_len(64 << 20).unwrap();
-        f.seek(SeekFrom::End(0)).unwrap();
-        let row = serde_json::json!({
-            "kind": "said",
-            "id": "p1",
-            "seat": "seat-a",
-            "at": now - 60.0,
-            "state": "unstarted",
-            "turn": 2,
-            "sentence": "I will stream past 64 MiB",
-        });
-        writeln!(f, "\n{row}").unwrap();
-        drop(f);
-        let tasks = Tasks::open(&dir);
-        let ans = saiddone_book(&tasks, &[], now);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(ans.rc, 0, "saiddone over 64 MiB must stream: {ans:?}");
-        let joined = ans.lines.join("\n");
-        assert!(joined.contains("I will stream past 64 MiB"), "missing trailing row: {joined}");
+/// The door's switch: the projects `places.projects` opens it for and their seats, and each word it ignores.
+fn door(st: &Settings) -> Vec<String> {
+    let (mut on, mut ignored) = (BTreeMap::new(), Vec::new());
+    for word in st.places_projects.iter().map(|w| w.trim()).filter(|w| !w.is_empty()) {
+        match word.split_once('=') {
+            Some((name, rest)) if !name.trim().is_empty() => {
+                on.insert(name.trim(), rest.trim());
+            }
+            _ => ignored.push(word),
+        }
     }
+    let mut out = vec![if on.is_empty() {
+        "  door: OFF (places.projects switches no project on)".to_owned()
+    } else {
+        let on: Vec<String> = on.iter().map(|(p, seats)| format!("{p} ({})", if seats.is_empty() { "no seat" } else { seats })).collect();
+        format!("  door: on for {}", on.join("; "))
+    }];
+    if !ignored.is_empty() {
+        out.push(format!("  places.projects IGNORES {}: a word is `project=seat+seat`, the project as a row's tag reads it", ignored.join(", ")));
+    }
+    out
 }

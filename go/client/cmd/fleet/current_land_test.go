@@ -1,7 +1,11 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestALandIsAskedForUntilTheServiceAnswersWithOneAttempt(t *testing.T) {
@@ -53,5 +57,82 @@ func TestLandCheckGoesToTheService(t *testing.T) {
 	}
 	if landServiceServes([]string{"report"}) || landServiceServes([]string{"--json"}) {
 		t.Fatal("report or a --json land left the release's lander")
+	}
+}
+
+func TestALandWhoseFrontGoesAwayIsAskedOfTheNextFront(t *testing.T) {
+	answers := []map[string]any{
+		{"drop": true},
+		{"ok": false, "error": "authentication_required", "detail": "starting"},
+		{"ok": true, "data": map[string]any{"lines": []string{"landed 502d1b6db8 on main"}, "notes": []string{}, "rc": 0}},
+	}
+	path, requests := attemptFront(t, answers)
+	t.Setenv("FLEETD_KEY_FILE", writeSeatKey(t))
+	t.Setenv("FLEETD_SOCK", path)
+	if out := serveLandService([]string{"enter"}, routeCall{verb: "fleet land", socket: path}); out.exit != 0 {
+		t.Fatalf("the change is on main and the exit was %d", out.exit)
+	}
+	if len(requests) != len(answers) {
+		t.Fatalf("asked %d times, want %d", len(requests), len(answers))
+	}
+}
+
+// An undo asked twice could take out the next landing of its lane: it is sent once, and the log of the landings says the rest.
+func TestAnUndoWhoseFrontGoesAwayIsReadFromTheLogAndNeverSentAgain(t *testing.T) {
+	path, requests := attemptFront(t, []map[string]any{{"drop": true}, {"ok": true, "data": map[string]any{"rc": 7}}})
+	home := t.TempDir()
+	t.Setenv("FLEET_HOME", home)
+	t.Setenv("FLEETD_KEY_FILE", writeSeatKey(t))
+	t.Setenv("FLEETD_SOCK", path)
+	log := filepath.Join(home, "_global", "land", "toy.jsonl")
+	row := func(why, change string) string {
+		return `{"seq":1,"at_ms":1,"event":{"taken_out":{"change":"` + change + `","commit":"91545c8a24","because":{"word":{"by":"s","why":"` + why + `"}}}}}` + "\n"
+	}
+	if err := os.MkdirAll(filepath.Dir(log), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// An older undo with the very same words is not this one's answer.
+	if err := os.WriteFile(log, []byte(row("it broke it", "lane/older")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		if f, err := os.OpenFile(log, os.O_APPEND|os.O_WRONLY, 0); err == nil {
+			f.WriteString(row("another", "lane/b") + row("it broke it", "lane/a"))
+			f.Close()
+		}
+	}()
+	if out := serveLandService([]string{"undo", "lane/a", "it", "broke", "it"}, routeCall{verb: "fleet land", socket: path}); out.exit != 0 {
+		t.Fatalf("the change is out and the exit was %d", out.exit)
+	}
+	if len(requests) != 1 {
+		t.Fatalf("the undo was sent %d times", len(requests))
+	}
+}
+
+// Where no front comes back the answer is "no answer yet", with its own exit code, and never the old service's words.
+func TestALandNobodyAnswersIsNoRefusal(t *testing.T) {
+	lostFor, pause := landLostFor, landLostPause
+	landLostFor, landLostPause = 200*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() { landLostFor, landLostPause = lostFor, pause })
+	t.Setenv("FLEET_HOME", t.TempDir())
+	t.Setenv("FLEETD_KEY_FILE", writeSeatKey(t))
+	for _, args := range [][]string{{"enter"}, {"read", "abcdef1"}, {"undo", "lane/a", "why"}} {
+		drops := make([]map[string]any, 50)
+		for i := range drops {
+			drops[i] = map[string]any{"drop": true}
+		}
+		path, requests := attemptFront(t, drops)
+		t.Setenv("FLEETD_SOCK", path)
+		if out := serveLandService(args, routeCall{verb: "fleet land", socket: path}); out.exit != 3 {
+			t.Fatalf("%v: exit %d, want 3", args, out.exit)
+		}
+		if n := len(requests); (args[0] == "undo") != (n == 1) {
+			t.Fatalf("%v was sent %d times", args, n)
+		}
+		said := (&landLost{word: args[0], err: os.ErrClosed}).say()
+		if !strings.Contains(said, "no answer yet: ") || strings.Contains(said, "REFUSED") || strings.Contains(said, "land report") {
+			t.Fatalf("%v says %q", args, said)
+		}
 	}
 }

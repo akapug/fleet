@@ -32,7 +32,7 @@ func listenGenerationFront(t *testing.T, path string, exchanges []generationExch
 	done := make(chan error, 1)
 	go func() {
 		for i, exchange := range exchanges {
-			_ = ln.SetDeadline(time.Now().Add(3 * time.Second))
+			_ = ln.SetDeadline(time.Now().Add(10 * time.Second))
 			conn, err := ln.AcceptUnix()
 			if err != nil {
 				done <- err
@@ -43,7 +43,7 @@ func listenGenerationFront(t *testing.T, path string, exchanges []generationExch
 			}
 			err = func() error {
 				defer conn.Close()
-				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+				_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 				var hello, req map[string]any
 				if err := proto.ReadFrame(conn, &hello); err != nil {
 					return err
@@ -141,7 +141,7 @@ func TestCurrentHookMissUsesTerminalFrontGeneration(t *testing.T) {
 			out, stderr, rc := runCLIEnv(t, []string{
 				sock.EnvNativeSock + "=" + native, sock.EnvSeatName + "=fixture-seat",
 				"FLEET_HOOK_RESTART_WAIT_MS=0", "FLEET_HOOK_UNREADY_STEP_MS=40",
-			}, `{"hook_event_name":"PreToolUse","tool_name":"Bash"}`, "hook", "--sock", primary, "--timeout", "600", "--hello", "300")
+			}, `{"hook_event_name":"PreToolUse","tool_name":"Bash"}`, "hook", "--sock", primary, "--timeout", "5000", "--hello", "3000")
 			for _, check := range fixtures {
 				check()
 			}

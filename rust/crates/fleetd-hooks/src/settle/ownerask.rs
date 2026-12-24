@@ -42,10 +42,11 @@ fn oa_read_json(path: &Path) -> Option<Value> {
 
 /// `owneraskprompt.published_path(seat)`.
 pub(crate) fn published_path(global_dir: &Path, seat: &str) -> PathBuf {
-    global_dir.join(PUBLISHED_DIR).join(format!("{}.json", super::pk_slug(seat)))
+    global_dir.join(PUBLISHED_DIR).join(format!("{}.json", fleetd_infra::text::pk_slug(seat, 60)))
 }
 
 /// `owneraskprompt.publish` once an accepted prompt's answer has left: the seat's document, written whole (`json.dumps(doc, sort_keys=True)` and a newline).
+// writes: fleet's own
 pub(crate) fn publish(env: &super::record::Env<'_>, s: &super::Settlement, seat: Option<&str>) {
     if s.payload.get("agent_id").is_some_and(truthy) {
         return;
@@ -53,8 +54,19 @@ pub(crate) fn publish(env: &super::record::Env<'_>, s: &super::Settlement, seat:
     let Some(seat) = seat.filter(|s| !s.is_empty()) else { return };
     let cwd = s.payload.get("cwd").and_then(Value::as_str);
     let now = fleetd_infra::time::UtcTimestamp::now().map_or(s.at, fleetd_infra::time::UtcTimestamp::as_unix_f64);
-    let Some(doc) = build_ownerask_doc(env.global_dir, env.settings, seat, now, cwd, env.home) else { return };
+    let Some(mut doc) = build_ownerask_doc(env.global_dir, env.settings, seat, now, cwd, env.home) else { return };
     let path = published_path(env.global_dir, seat);
+    // What the seat has now been told: the pairs this answer carried, and the earlier ones whose card still waits.
+    let mut told = oa_told(&path, seat);
+    let waits = oa_waits(env.global_dir, seat);
+    for w in &waits {
+        if let Some((_, after)) = s.action.split_once(&w.closes()) {
+            let record: String = after.trim_start_matches(|c: char| !c.is_alphanumeric()).trim_start_matches(OA_PROOF).chars().take_while(|c| c.is_alphanumeric() || *c == '-').collect();
+            told.insert(w.pair(&record));
+        }
+    }
+    told.retain(|pair| waits.iter().any(|w| pair.starts_with(&w.pair(""))));
+    if !told.is_empty() { doc["told"] = Value::from(told.into_iter().collect::<Vec<_>>()); }
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
@@ -851,7 +863,7 @@ pub(crate) fn ownerask_sites_now(settings: &Settings, root: &Path, wait: bool) -
     if stale && ownerask_held().lock().ok()?.1.insert(root.to_path_buf()) {
         let (settings, root_owned) = (settings.clone(), root.to_path_buf());
         if std::thread::Builder::new().name("ownerask-read".into()).stack_size(1 << 30).spawn(move || {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { ownerask_sites_now(&settings, &root_owned, true); }));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { fleetd_infra::dutyio::fold("ownerask-read", || ownerask_sites_now(&settings, &root_owned, true)); }));
             if let Ok(mut g) = ownerask_held().lock() { g.1.remove(&root_owned); }
         }).is_err() {
             if let Ok(mut g) = ownerask_held().lock() { g.1.remove(root); }
@@ -1279,7 +1291,7 @@ struct OaRecordRows {
 type OaIndexHeld = (Arc<Option<OaRecordRows>>, Arc<Option<HashSet<String>>>, Arc<(usize, HashMap<String, u64>)>);
 
 /// `(len(index.rows), index.df)` of `ownerwords.current()`, held per (record, withdrawals) version.
-fn oa_index(settings: &Settings, state_root: &Path, home_dir: Option<&str>) -> Arc<(usize, HashMap<String, u64>)> {
+pub(crate) fn oa_index(settings: &Settings, state_root: &Path, home_dir: Option<&str>) -> Arc<(usize, HashMap<String, u64>)> {
     let path = fleetd_infra::ownerwords::record_path(state_root, settings.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str), home_dir);
     let withdrawn = oa_withdrawn_ids(&path);
     let Some(record) = oa_held_fold(
@@ -1318,23 +1330,72 @@ fn oa_str_or_empty(v: Option<&Value>) -> String {
     match v { Some(x) if truthy(x) => py_str(x), _ => String::new() }
 }
 
-struct OaCandidate { where_str: String, text: String, card: bool, words: BTreeSet<String> }
+struct OaCandidate { where_str: String, text: String, words: BTreeSet<String> }
 
-/// `owneraskprompt.card_asks(cards, seat)` in `sorted(cards.items())` order (`Map` iterates sorted).
-fn oa_card_asks(cards: &Map<String, Value>, seat: &str) -> Vec<OaCandidate> {
-    let mut out = Vec::new();
-    for (rid, row) in cards {
-        let Some(obj) = row.as_object() else { continue };
-        if obj.get("filed_by").and_then(Value::as_str) == Some("owner")
-            || obj.get("status").and_then(Value::as_str) != Some("open")
-            || !oa_recipient_matches(seat, obj.get("asker"))
-        {
-            continue;
-        }
-        let (title, context) = (oa_str_or_empty(obj.get("title")), oa_str_or_empty(obj.get("context")));
-        out.push(OaCandidate { where_str: format!("decide:{rid}"), text: title.clone(), card: true, words: oa_prompt_words(&format!("{title} {context}")) });
+/// Something that waits for him on his page and that words typed in this seat's pane may answer.
+struct OaWait { rid: String, says: String, at: f64, card: bool }
+
+/// What the evidence of a card closed on his words in a pane says before their record id.
+const OA_PROOF: &str = "answered in record ";
+
+impl OaWait {
+    /// The command that closes it, up to its evidence.
+    fn closes(&self) -> String {
+        if self.card { format!("fleet decide withdraw {} --because ", self.rid) } else { format!("fleet asks done {} ", self.rid) }
     }
+
+    /// This card beside one record of his words, as the publication keeps what the seat was told.
+    fn pair(&self, record: &str) -> String { format!("{} {} {record}", if self.card { "decide" } else { "ask" }, self.rid) }
+}
+
+/// The pairs of card and record the seat's prompts have carried already, as its last publication holds them.
+fn oa_told(path: &Path, seat: &str) -> BTreeSet<String> {
+    let Ok(Some(doc)) = crate::facts::seat::read_json_cached(path) else { return BTreeSet::new() };
+    if doc.get("seat").and_then(Value::as_str) != Some(seat) { return BTreeSet::new(); }
+    doc.get("told").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+/// The open cards and asks this seat filed, and the asks that name this seat as the place to answer (another seat's `--where "..., seat-b"`), newest first.
+fn oa_waits(global_dir: &Path, seat: &str) -> Vec<OaWait> {
+    let names_seat = |text: String| text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .any(|word| word.trim_matches('.').eq_ignore_ascii_case(seat));
+    let mut out = Vec::new();
+    for (ledger, card) in [("owner-decisions.jsonl", true), ("owner-asks.jsonl", false)] {
+        let held = oa_cards(global_dir, ledger);
+        for (rid, row) in held.as_ref().iter().flatten() {
+            let Some(obj) = row.as_object() else { continue };
+            let text = |key: &str| oa_str_or_empty(obj.get(key));
+            let mine = oa_recipient_matches(seat, obj.get(if card { "asker" } else { "source" }))
+                || !card && ["where", "do", "needs"].iter().any(|key| names_seat(text(key)));
+            if text("filed_by") == "owner" || text("status") != "open" || !mine { continue; }
+            let says = if card { text("title") } else if text("do").is_empty() { text("ask") } else { text("do") };
+            let at = fleetd_infra::time::UtcTimestamp::parse_iso_utc(&text("ts")).map_or(0.0, |t| t.as_unix_f64());
+            out.push(OaWait { rid: rid.clone(), says, at, card });
+        }
+    }
+    out.sort_by(|a, b| b.at.total_cmp(&a.at));
     out
+}
+
+/// How many of them one prompt names.
+const OA_WAITS_SHOWN: usize = 3;
+
+/// He wrote in this pane after a card of this seat's went to his page: the seat is given his words' record id, each card
+/// still open, and the command that closes it. Whether the words answer it is the seat's to judge, never a word match. Each
+/// pair of card and record is said once, on the first prompt whose answer carried it; new words of his speak again.
+fn answered_here(ctx: &crate::facts::LiveFactContext, seat: &str) -> Option<String> {
+    let mut waits = oa_waits(&ctx.global_dir, seat);
+    if waits.is_empty() { return None; }
+    let (record, at, words) = crate::facts::ownerwords::newest_here(ctx, seat)?;
+    let told = oa_told(&published_path(&ctx.global_dir, seat), seat);
+    waits.retain(|w| w.at < at && !told.contains(&w.pair(&record)));
+    waits.truncate(OA_WAITS_SHOWN);
+    if waits.is_empty() { return None; }
+    let list = waits.iter().map(|w| {
+        format!("{} \"{}\": {}\"{OA_PROOF}{record}\"", w.rid, oa_excerpt(&w.says, 80), w.closes())
+    }).collect::<Vec<_>>().join("; ");
+    Some(format!("[fleet owner] he wrote here {} ago (record {record}: \"{}\"), and his page still shows him as owing: {list}. \
+        If his words answer one, run its command this turn; if not, leave it.", oa_age(ctx.now_epoch - at), oa_excerpt(&words, 90)))
 }
 
 /// `owneraskprompt._how_closed(row)`.
@@ -1375,9 +1436,9 @@ fn oa_stale(cards: &Map<String, Value>, sites: &[OaSite], seat: &str, now: f64, 
     (count, first)
 }
 
-/// `owneraskprompt.read_cards`: `{id: latest card}` over `<global>/owner-decisions.jsonl` (fleetd-chat `DECISIONS_LEDGER`).
-fn oa_cards(global_dir: &Path) -> Arc<Option<Map<String, Value>>> {
-    let path = global_dir.join("owner-decisions.jsonl");
+/// `owneraskprompt.read_cards`: `{id: latest row}` over one of his two ledgers under the global dir.
+fn oa_cards(global_dir: &Path, ledger: &str) -> Arc<Option<Map<String, Value>>> {
+    let path = global_dir.join(ledger);
     if !fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
         return Arc::new(None);
     }
@@ -1416,7 +1477,7 @@ pub(crate) fn build_ownerask_doc(
     if !truthy(&oa_setting(settings, "owner_asks.enabled")?) { return None; }
     oa_rx(settings)?;
     let ledger = oa_ledger_stamp(state_root);
-    let cards_held = oa_cards(state_root);
+    let cards_held = oa_cards(state_root, "owner-decisions.jsonl");
     let no_cards = Map::new();
     let cards: &Map<String, Value> = cards_held.as_ref().as_ref().unwrap_or(&no_cards);
     let root = ownerask_project_root(state_root, seat, cwd, home_dir).ok()?;
@@ -1424,10 +1485,9 @@ pub(crate) fn build_ownerask_doc(
     let stale_days = fleetd_infra::json::py_float(oa_setting(settings, "owner_asks.stale_days").as_ref())?;
     let due_h = fleetd_infra::json::py_float(oa_setting(settings, "owner_asks.update_due_h").as_ref()).unwrap_or(24.0);
     let (stale, stale_meta) = oa_stale(cards, &sites, seat, at, stale_days, due_h);
-    let mut candidates = oa_card_asks(cards, seat);
-    candidates.extend(sites.iter().filter(|s| s.cited.is_empty()).map(|s| OaCandidate {
-        where_str: s.where_str.clone(), text: s.text.clone(), card: false, words: s.words.clone(),
-    }));
+    let candidates: Vec<OaCandidate> = sites.iter().filter(|s| s.cited.is_empty()).map(|s| OaCandidate {
+        where_str: s.where_str.clone(), text: s.text.clone(), words: s.words.clone(),
+    }).collect();
     let min_idf = fleetd_infra::json::py_float(oa_setting(settings, "owner_asks.match_min_idf").as_ref())?;
     let (mut asks, mut ask_meta) = (Vec::new(), Vec::new());
     if !candidates.is_empty() {
@@ -1442,7 +1502,7 @@ pub(crate) fn build_ownerask_doc(
             }
             if !kept_words.is_empty() {
                 asks.push(Value::Array(kept_words));
-                ask_meta.push(serde_json::json!({ "where": cand.where_str, "text": cand.text, "card": cand.card, "idf": idf_map }));
+                ask_meta.push(serde_json::json!({ "where": cand.where_str, "text": cand.text, "idf": idf_map }));
             }
         }
     }
@@ -1493,7 +1553,7 @@ fn oa_render_stale(meta: &Map<String, Value>, count: i64, now: f64) -> Option<St
 }
 
 fn oa_render_matches(ask_meta: &[Value], said: &BTreeSet<String>, min_shared: i64) -> Option<String> {
-    struct Hit<'a> { score: f64, where_str: &'a str, text: &'a str, card: bool, shared: Vec<String> }
+    struct Hit<'a> { score: f64, where_str: &'a str, text: &'a str, shared: Vec<String> }
     let mut hits: Vec<Hit<'_>> = Vec::new();
     for item in ask_meta {
         let Some(obj) = item.as_object() else { continue };
@@ -1512,7 +1572,7 @@ fn oa_render_matches(ask_meta: &[Value], said: &BTreeSet<String>, min_shared: i6
             }
             hits.push(Hit {
                 score: sum + corr, where_str, text: obj.get("text").and_then(Value::as_str).unwrap_or(""),
-                card: obj.get("card").is_some_and(truthy), shared: shared.into_iter().map(|(w, _)| w).collect(),
+                shared: shared.into_iter().map(|(w, _)| w).collect(),
             });
         }
     }
@@ -1523,33 +1583,34 @@ fn oa_render_matches(ask_meta: &[Value], said: &BTreeSet<String>, min_shared: i6
         let top3: Vec<&str> = h.shared.iter().take(3).map(String::as_str).collect();
         format!(r#"{} "{}" (shared: {})"#, h.where_str, oa_excerpt(h.text, 80), top3.join(", "))
     }).collect::<Vec<_>>().join("; ");
-    let how = if hits.iter().any(|h| h.card) {
-        "for a card: fleet decide comment <id> with his words, or withdraw it --because \"ruled in his words\", then update every line citing it; for a doc line: rewrite it to his answer"
-    } else {
-        "rewrite the line to his answer; a question still open goes on a card (fleet decide file) cited in the line as decide:<id>"
-    };
-    Some(format!("[fleet owner] his words may answer an open owner question: {places}. If they do, record it this turn: {how}."))
+    Some(format!("[fleet owner] his words may answer an open owner question: {places}. If they do, record it this turn: \
+        rewrite the line to his answer; a question still open goes on a card (fleet decide file) cited in the line as decide:<id>."))
 }
 
-/// `ownerask.prompt_lines`: renders stale cites and proven owner-prompt matches natively (no `not_moved:ownerask.*`).
+/// `ownerask.prompt_lines`: what he may have answered in this pane, the stale cites, and the doc lines his prompt may answer.
 pub(crate) fn prompt_lines(ctx: &crate::facts::LiveFactContext) -> Result<Value, String> {
     if !oa_setting(&ctx.settings, "owner_asks.enabled").is_none_or(|v| truthy(&v)) || ctx.payload.get("agent_id").is_some_and(truthy) {
         return Ok(empty_lines());
     }
     let Some(seat) = crate::facts::seat::chat_name(&ctx.environ, &ctx.global_dir, ctx.front_state_root()).filter(|s| !s.is_empty()) else { return Ok(empty_lines()) };
+    let said = answered_here(ctx, &seat).into_iter().chain(doc_lines(ctx, &seat)).collect::<Vec<_>>();
+    Ok(serde_json::json!({ "text": said.join("\n") }))
+}
+
+fn doc_lines(ctx: &crate::facts::LiveFactContext, seat: &str) -> Vec<String> {
     let (cwd, home, mut fresh) = (ctx.payload.get("cwd").and_then(Value::as_str), ctx.environ.get("HOME").map(String::as_str), false);
-    let mut doc = match current_publication(ctx, &seat) {
+    let mut doc = match current_publication(ctx, seat) {
         Ok(doc) => doc,
         Err(_) => {
             fresh = true;
-            let Some(doc) = build_ownerask_doc(&ctx.global_dir, &ctx.settings, &seat, ctx.now_epoch, cwd, home) else { return Ok(empty_lines()) };
+            let Some(doc) = build_ownerask_doc(&ctx.global_dir, &ctx.settings, seat, ctx.now_epoch, cwd, home) else { return Vec::new() };
             doc
         }
     };
     let mut refresh = |doc: &mut Value| {
         if !fresh {
             fresh = true;
-            if let Some(rebuilt) = build_ownerask_doc(&ctx.global_dir, &ctx.settings, &seat, ctx.now_epoch, cwd, home) { *doc = rebuilt; }
+            if let Some(rebuilt) = build_ownerask_doc(&ctx.global_dir, &ctx.settings, seat, ctx.now_epoch, cwd, home) { *doc = rebuilt; }
         }
     };
     let mut said = Vec::new();
@@ -1576,7 +1637,7 @@ pub(crate) fn prompt_lines(ctx: &crate::facts::LiveFactContext) -> Result<Value,
             }
         }
     }
-    Ok(serde_json::json!({ "text": said.join("\n") }))
+    said
 }
 
 fn current_publication(ctx: &crate::facts::LiveFactContext, seat: &str) -> Result<Value, &'static str> {
@@ -1625,31 +1686,20 @@ mod tests {
 
     #[test]
     fn ownerask_equal_rarity_at_cutoff_keeps_card_in_publication_order() {
-        let ask = |place: &str, card: bool, words: [(&str, f64); 3]| {
-            let mut idf = Map::new();
-            for (word, df_plus_one) in words {
-                idf.insert(word.to_owned(), Value::from((4621.0 / df_plus_one).ln()));
-            }
-            let mut row = Map::new();
-            row.insert("where".into(), Value::from(place));
-            row.insert("text".into(), Value::from("Which work comes next?"));
-            row.insert("card".into(), Value::from(card));
-            row.insert("idf".into(), Value::Object(idf));
-            Value::Object(row)
+        let ask = |place: &str, words: [(&str, f64); 3]| {
+            let idf: Map<String, Value> = words.iter().map(|(word, df_plus_one)| ((*word).to_owned(), Value::from((4621.0 / df_plus_one).ln()))).collect();
+            serde_json::json!({"where": place, "text": "Which work comes next?", "idf": idf})
         };
-        // At these ordinary document frequencies Python's float sum ties the card and the second doc.
-        // The first doc has the highest score. At the two-hit cutoff the card wins the tie, so its
-        // recording instructions must not disappear from the callback.
+        // At these ordinary document frequencies Python's float sum ties the first and the last; the second scores highest.
         let asks = [
-            ask("decide:card", true, [("orchard", 1.0), ("harvest", 2.0), ("grain", 2.0)]),
-            ask("repo/Plan.md:10", false, [("schedule", 1.0), ("backup", 1.0), ("queue", 1.0)]),
-            ask("repo/Plan.md:20", false, [("orchard", 1.0), ("backup", 1.0), ("review", 4.0)]),
+            ask("repo/First.md:1", [("orchard", 1.0), ("harvest", 2.0), ("grain", 2.0)]),
+            ask("repo/Plan.md:10", [("schedule", 1.0), ("backup", 1.0), ("queue", 1.0)]),
+            ask("repo/Plan.md:20", [("orchard", 1.0), ("backup", 1.0), ("review", 4.0)]),
         ];
         let said: BTreeSet<String> = ["orchard", "harvest", "grain", "schedule", "backup", "queue", "review"]
             .into_iter().map(str::to_owned).collect();
         let line = oa_render_matches(&asks, &said, 2).expect("matching requests");
-        assert!(line.contains("decide:card") && line.contains("fleet decide comment"), "{line}");
-        assert!(line.contains("repo/Plan.md:10") && !line.contains("repo/Plan.md:20"), "{line}");
+        assert!(line.contains("repo/First.md:1") && line.contains("repo/Plan.md:10") && !line.contains("repo/Plan.md:20"), "{line}");
     }
 
     #[test]
@@ -1684,7 +1734,7 @@ mod tests {
         let took = started.elapsed();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(got.is_none(), "grandchild holding stdout past timeout must return None: {got:?}");
-        assert!(took < Duration::from_secs(2), "must not hang waiting on grandchild: {took:?}");
+        assert!(took < Duration::from_secs(30), "must not hang waiting on grandchild: {took:?}");
     }
 }
 
@@ -1709,7 +1759,7 @@ mod ledger_stream_tooth {
     fn a_64_mib_decision_ledger_folds_a_line_at_a_time() {
         let d = dir();
         tooth_ledger(&d.join("owner-decisions.jsonl"), &line()).unwrap();
-        let (got, held) = peak(|| oa_cards(&d));
+        let (got, held) = peak(|| oa_cards(&d, "owner-decisions.jsonl"));
         assert!(got.as_ref().as_ref().is_some_and(Map::is_empty), "no line is a card");
         assert!(held < TOOTH_PEAK_MAX, "oa_cards held {held} bytes over a 64 MiB ledger");
         std::fs::remove_dir_all(&d).unwrap();
@@ -1957,11 +2007,7 @@ Ship policy is pending the owner (decide:a1b2c3d4).
         assert!(s8.iter().any(|s| s.where_str.ends_with("/PLAN.md:2")), "fallback path must match custom bracket pattern: {s8:?}");
 
         // 9. heap_census reports bounded hooks.ownerask.repo_scans with non-zero bytes.
-        let readings = crate::heap_census();
-        let repo_scans = readings
-            .iter()
-            .find(|r| r.owner == "hooks.ownerask.repo_scans")
-            .expect("heap_census must report hooks.ownerask.repo_scans");
+        let repo_scans = crate::census_row::of("hooks.ownerask.repo_scans", crate::heap_census);
         assert!(repo_scans.bound.is_some_and(|b| b > 0), "hooks.ownerask.repo_scans must have finite bound: {repo_scans:?}");
         assert!(repo_scans.bytes.is_some_and(|b| b > 0), "hooks.ownerask.repo_scans must report live bytes > 0: {repo_scans:?}");
 

@@ -95,6 +95,32 @@ func runTestSignalCancellation(t *testing.T, useFlag bool) {
 	}
 }
 
+// The caller of a bounded client may be gone, its end of the client's stderr closed: the client's own word that it cancels
+// must not end it by SIGPIPE before the cancel is sent. The client is this test binary run again (cancelMark in its
+// environment); the mark is written where the cancel starts.
+func TestACancelOutlivesTheReaderOfItsWords(t *testing.T) {
+	const cancelMark = "FABC_TEST_CANCEL_MARK"
+	if mark := os.Getenv(cancelMark); mark != "" {
+		endShared = func() { os.Exit(map[bool]int{true: 0, false: 9}[os.WriteFile(mark, nil, 0o600) == nil]) }
+		h := &heldJob{stop: make(chan struct{}), sigs: make(chan os.Signal, 1), cancelOnExit: true}
+		h.sigs <- syscall.SIGTERM
+		h.watch(nil, "p", "job_lost", "key", io.Discard)
+	}
+	reader, stderr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.Close()
+	mark := t.TempDir() + "/cancels"
+	client := exec.Command(os.Args[0], "-test.run=^TestACancelOutlivesTheReaderOfItsWords$")
+	client.Env, client.Stderr = append(os.Environ(), cancelMark+"="+mark), stderr
+	end := client.Run()
+	stderr.Close()
+	if _, err := os.Stat(mark); err != nil {
+		t.Fatalf("the client ended (%v) before it sent its cancel; the job waits for nobody", end)
+	}
+}
+
 func TestClientLossKeepsCanonicalJobWithoutCancelRPC(t *testing.T) {
 	for _, sig := range []os.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
 		t.Run(sig.String(), func(t *testing.T) {
@@ -167,17 +193,24 @@ func gitOut(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// A following client marks its submit attached, so fabd reaps the job once that client is gone client.lost_grace_s; a
+// --detach submit is durable on purpose and never carries it. A bounded caller (--cancel-on-exit) follows too: it leaves
+// keep_on_loss out and is still attached, because a client killed outright sends no cancel.
 func TestFollowingSubmitIsAttachedAndDetachedIsNot(t *testing.T) {
-	for _, detach := range []bool{false, true} {
+	for _, row := range []struct {
+		flags           []string
+		attached, keeps bool
+	}{
+		{nil, true, true},
+		{[]string{"--detach"}, false, true},
+		{[]string{"--cancel-on-exit"}, true, false},
+		{[]string{"--cancel-on-exit", "--detach"}, false, false},
+	} {
 		repo := makeGitRepo(t)
 		c := &canned{t: t, jobID: "job_custody", project: "proj_env"}
 		s := setupEnv(t, c.handle)
-		argv := []string{"test", "--repo", repo, "--quiet"}
-		if detach {
-			argv = append(argv, "--detach")
-		}
-		if code := run(append(argv, "--", "true")); code != 0 {
-			t.Fatalf("detach=%v exit=%d", detach, code)
+		if code := run(append(append([]string{"test", "--repo", repo, "--quiet"}, row.flags...), "--", "true")); code != 0 {
+			t.Fatalf("%v exit=%d", row.flags, code)
 		}
 		found := false
 		for _, r := range s.Seen() {
@@ -185,15 +218,14 @@ func TestFollowingSubmitIsAttachedAndDetachedIsNot(t *testing.T) {
 				continue
 			}
 			found = true
-			if r.Fields["keep_on_loss"] != true {
-				t.Fatalf("detach=%v: keep_on_loss=%v", detach, r.Fields["keep_on_loss"])
-			}
-			if attached, present := r.Fields["attached"]; present == detach || (present && attached != true) {
-				t.Fatalf("detach=%v: attached=%v present=%v", detach, attached, present)
+			for field, want := range map[string]bool{"attached": row.attached, "keep_on_loss": row.keeps} {
+				if got, present := r.Fields[field]; present != want || (present && got != true) {
+					t.Fatalf("%v: %s=%v present=%v, want present=%v", row.flags, field, got, present, want)
+				}
 			}
 		}
 		if !found {
-			t.Fatalf("detach=%v: no native submit", detach)
+			t.Fatalf("%v: no native submit", row.flags)
 		}
 	}
 }

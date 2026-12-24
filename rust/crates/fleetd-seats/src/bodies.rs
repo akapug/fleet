@@ -1,16 +1,29 @@
 
 use crate::SeatsDuty;
-use fleetd_bones::clock::{hold, Body, Ctx, Mount, Outcome};
+use fleetd_bones::clock::{hold, Body, Ctx, Mount, Outcome, Spent};
 use fleetd_bones::Bones;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use fleetd_bones::bnw::{Rows, Tell};
 
 /// One setting's value as the fleet catalog resolves it (the settings file over the shipped default); Null when unknown.
 pub type Setting = Arc<dyn Fn(&str) -> Value + Send + Sync>;
 pub type Relaunch = Arc<dyn Fn(&str, &[String]) -> (Option<i32>, String) + Send + Sync>;
+
+/// One change that came to main: the seat that brought it, the commit it handed in (the one on main when it went past the
+/// landing) and when.
+#[derive(Debug, Clone)]
+pub struct Land {
+    pub seat: String,
+    pub tip: String,
+    pub at_ms: u64,
+}
+
+/// "What landed", as the landing's logs say it: every change, a project's oldest first, and why some or all of it is UNKNOWN.
+/// The reader is the landing engine's and is handed in (fleetd-console `seat_lands`), so this crate does not build against it.
+pub type Lands = Arc<dyn Fn() -> (Vec<Land>, Option<String>) + Send + Sync>;
 
 /// What the front binds for these bodies. `None` is a seam this server does not bind; each body says so.
 #[derive(Clone)]
@@ -19,6 +32,7 @@ pub struct Seams {
     pub relaunch: Option<Relaunch>,
     pub tell: Option<Tell>,
     pub rows: Option<Rows>,
+    pub lands: Option<Lands>,
 }
 
 impl Seams {
@@ -27,6 +41,39 @@ impl Seams {
             Some(f) => f(seat, words),
             None => (None, "no relaunch is bound here".into()),
         }
+    }
+
+    /// A seat whose rest this pass has ended ([`SeatsDuty::after_rest`]), started through this relaunch if it is gone; one that
+    /// may be down is said on `whys`.
+    pub(crate) fn let_go(&self, duty: &SeatsDuty, seat: &str, now: f64, whys: &mut Vec<String>) -> crate::duty::AfterRest {
+        let done = duty.after_rest(seat, now, &mut || match self.relaunch(seat, &[]) {
+            (Some(rc), line) if rc != 0 => Err(line),
+            _ => Ok(()),
+        });
+        whys.extend(done.left_down().map(|why| format!("{seat} {why}")));
+        done
+    }
+
+    /// THE SECOND LOOK at the seats of a pass's record that did not read when their rest ended (`wake`): taken out of the
+    /// record before the pass plans, so no step of its plan starts one, and asked again after its steps ([`Seams::look_again`]).
+    pub(crate) fn unread(record: &mut serde_json::Map<String, Value>) -> Vec<(String, Value)> {
+        let waiting: Vec<(String, Value)> = record.iter().filter(|(_, e)| e.get("wake").is_some()).map(|(seat, e)| (seat.clone(), e.clone())).collect();
+        for (seat, _) in &waiting { record.remove(seat); }
+        waiting
+    }
+
+    /// Ask again for each of `waiting` that no step of this pass took up. One that still does not read goes back into the
+    /// record. -> the seats that were settled.
+    pub(crate) fn look_again(&self, duty: &SeatsDuty, waiting: Vec<(String, Value)>, record: &mut serde_json::Map<String, Value>, now: f64, whys: &mut Vec<String>) -> Vec<String> {
+        let mut settled = Vec::new();
+        for (seat, entry) in waiting {
+            if !record.contains_key(&seat) && self.let_go(duty, &seat, now, whys).unread() {
+                record.insert(seat, entry);
+            } else {
+                settled.push(seat);
+            }
+        }
+        settled
     }
 }
 
@@ -118,8 +165,12 @@ impl<P: Pass> Body for Tick<P> {
     }
 }
 
-/// One finished pass on a [`Worker`]: its events, and why it read or acted short.
-type Answer = (Vec<Emitted>, Option<String>);
+/// One finished pass on a [`Worker`]: its events, why it read or acted short, and what it spent.
+struct Answer {
+    out: Vec<Emitted>,
+    why: Option<String>,
+    spent: Spent,
+}
 
 pub(crate) struct Worker<P: Pass + 'static> {
     pass: Arc<Mutex<P>>,
@@ -128,13 +179,14 @@ pub(crate) struct Worker<P: Pass + 'static> {
     look_key: &'static str,
     look_default: f64,
     fold: Fold,
-    busy: Arc<std::sync::atomic::AtomicBool>,
+    /// When the pass now running began; None while none runs.
+    since: Arc<Mutex<Option<Instant>>>,
     last: Arc<Mutex<Option<Answer>>>,
 }
 
 impl<P: Pass + 'static> Worker<P> {
     pub(crate) fn new(pass: P, name: &'static str, setting: Setting, look_key: &'static str, look_default: f64, fold: Fold) -> Self {
-        Worker { pass: Arc::new(Mutex::new(pass)), name, setting, look_key, look_default, fold, busy: Arc::default(), last: Arc::default() }
+        Worker { pass: Arc::new(Mutex::new(pass)), name, setting, look_key, look_default, fold, since: Arc::default(), last: Arc::default() }
     }
 
     /// The last finished pass's answer, taken once.
@@ -142,40 +194,43 @@ impl<P: Pass + 'static> Worker<P> {
         hold(&self.last).take()
     }
 
+    /// How long the pass now running has run.
+    fn running(&self) -> Option<Duration> {
+        hold(&self.since).map(|at| at.elapsed())
+    }
+
     /// Ok(false) while a pass runs or its answer has not yet been booked.
     fn start(&self, now: f64) -> Result<bool, String> {
-        use std::sync::atomic::Ordering;
-        if self.busy.swap(true, Ordering::SeqCst) {
+        let mut since = hold(&self.since);
+        // A finished pass publishes its answer before it clears `since`, so no unbooked answer is missed here.
+        if since.is_some() || hold(&self.last).is_some() {
             return Ok(false);
         }
-        // The previous worker may have published between run's take and our claim of busy.
-        if hold(&self.last).is_some() {
-            self.busy.store(false, Ordering::SeqCst);
-            return Ok(false);
-        }
-        let (pass, busy, last, name) = (Arc::clone(&self.pass), Arc::clone(&self.busy), Arc::clone(&self.last), self.name);
-        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
-            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (pass, running, last, name) = (Arc::clone(&self.pass), Arc::clone(&self.since), Arc::clone(&self.last), self.name);
+        std::thread::Builder::new().name(name.into()).spawn(move || {
+            let (answer, spent) = Spent::of(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut pass = hold(&pass);
                 let out = pass.tick(now);
                 (out, pass.why())
-            })).unwrap_or_else(|_| (Vec::new(), Some(format!("the {name} worker panicked"))));
-            *hold(&last) = Some(answer);
-            busy.store(false, Ordering::SeqCst);
-        });
-        spawned.map(|_| true).map_err(|e| {
-            self.busy.store(false, Ordering::SeqCst);
-            format!("the {name} worker did not start: {e}")
-        })
+            })));
+            let (out, why) = answer.unwrap_or_else(|_| (Vec::new(), Some(format!("the {name} worker panicked"))));
+            *hold(&last) = Some(Answer { out, why, spent });
+            *hold(&running) = None;
+        }).map_err(|e| format!("the {name} worker did not start: {e}"))?;
+        // Set under the lock taken above: the worker clears it only after this.
+        *since = Some(Instant::now());
+        Ok(true)
     }
 }
 
 impl<P: Pass + 'static> Body for Worker<P> {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        ctx.wake_in(fleetd_infra::time::safe_duration_secs(num(&self.setting, self.look_key, self.look_default).max(1.0)));
+        let look = fleetd_infra::time::safe_duration_secs(num(&self.setting, self.look_key, self.look_default).max(1.0));
+        ctx.wake_in(look);
         let now = epoch(ctx.now);
         let outcome = match self.take() {
-            Some((out, why)) => {
+            Some(Answer { out, why, spent }) => {
+                ctx.worker_spent(spent);
                 for (etype, key, data) in &out {
                     (self.fold)(etype, now, data);
                     ctx.emit(etype, key, data.clone());
@@ -186,7 +241,11 @@ impl<P: Pass + 'static> Body for Worker<P> {
                     (None, false) => Outcome::Changed,
                 }
             }
-            None => Outcome::Unchanged,
+            None => match self.running() {
+                Some(ran) if ran >= look => Outcome::Failed(format!("the {} worker has run for {:.0} s, past its look ({} {:.0} s); no second pass starts while it runs",
+                                                                   self.name, ran.as_secs_f64(), self.look_key, look.as_secs_f64())),
+                _ => Outcome::Unchanged,
+            },
         };
         match self.start(now) {
             Ok(_) => outcome,
@@ -266,9 +325,8 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams, gates: Option<cr
     crate::seatmem::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-memory: {e}"))?;
     crate::harnessver::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-harness: {e}"))?;
     crate::orcaroll::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 orca-roll: {e}"))?;
-    let land_runs = duty.fold_setting(crate::seatvalue::LAND_RUNS_KEY);
-    let land_runs = crate::seatvalue::land_runs_path(land_runs.as_ref().and_then(serde_json::Value::as_str), duty.fleet_global());
-    crate::seatvalue::mount(bones, duty.fleet_global(), &land_runs).map_err(|e| format!("duty 2 seat-value: {e}"))?;
+    crate::facemirror::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 face-mirror: {e}"))?;
+    crate::seatvalue::mount(bones, duty.fleet_global(), seams.lands.clone()).map_err(|e| format!("duty 2 seat-value: {e}"))?;
     crate::moodsub::mount(bones, duty.fleet_global(), duty.state_root(), duty.chat_dir(), seams).map_err(|e| format!("duty 2 mood: {e}"))
 }
 
@@ -276,7 +334,6 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams, gates: Option<cr
 mod worker_tests {
     use super::*;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     /// A pass that holds until released, as the Orca roll's report and asks did (26-46 s a look).
     struct Slow {
@@ -306,10 +363,7 @@ mod worker_tests {
         let second = w.start(130.0);
         let booked_while_running = w.take();
         release_tx.send(()).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while w.busy.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            std::thread::yield_now();
-        }
+        crate::testwait::until("the slow pass's worker ends", || w.running().is_none().then_some(()));
         // The worker finished after the look's empty take but before its start. Its answer still owns the slot.
         assert_eq!(w.start(140.0), Ok(false), "a second pass could overwrite the unbooked answer");
         let booked = w.take();
@@ -317,8 +371,86 @@ mod worker_tests {
         assert!(in_pass, "the look returned while its pass still runs on the worker");
         assert_eq!(second, Ok(false), "a look while the pass runs starts no second one");
         assert!(booked_while_running.is_none(), "nothing is booked before the pass answers");
-        let (out, why) = booked.expect("the pass's answer is booked");
+        let Answer { out, why, .. } = booked.expect("the pass's answer is booked");
         assert_eq!((out.len(), out[0].0.as_str(), why), (1, "seat.slow", None));
         assert!(w.take().is_none(), "an answer is booked once");
+    }
+
+    const JOB: &str = "q:worker-under-test";
+
+    /// A clock that looks at `pass` every second.
+    fn clock_over(tag: &str, pass: impl Pass + 'static) -> (Bones, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("fleet-worker-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        let bones = Bones::start(&root).expect("bones");
+        let setting: Setting = Arc::new(|_: &str| Value::Null);
+        let body = Box::new(Worker::new(pass, "worker-under-test", setting, "bones.under_test.look_s", 1.0, Box::new(|_, _, _| {})));
+        bones.project("worker-under-test", 2, Mount { inputs: Vec::new(), due_in: None, at_start: true, doc: "a pass on a worker".into(), body }).expect("mount");
+        (bones, root)
+    }
+
+    /// The first look that answers as `want` says; None when none did before the wait's end.
+    fn look_that(bones: &Bones, want: impl Fn(&Outcome) -> bool) -> Option<Outcome> {
+        crate::testwait::seen(|| bones.job(JOB).and_then(|j| j.last).filter(|r| want(&r.outcome)).map(|run| run.outcome))
+    }
+
+    /// Its worker's CPU and bytes stand on the job's own row of `fleet q clock`, and never in the clock's cost, whose
+    /// bars judge what the clock waited on.
+    #[test]
+    fn a_workers_cost_is_shown_on_its_job_and_not_as_the_clocks() {
+        const BYTES: usize = 8 << 20;
+        struct Reads(std::path::PathBuf);
+        impl Pass for Reads {
+            fn tick(&mut self, _: f64) -> Vec<Emitted> {
+                let read = std::fs::read(&self.0).map_or(0, |b| b.len());
+                vec![("seat.read".to_owned(), "k".to_owned(), serde_json::json!({"read": read}))]
+            }
+            fn why(&self) -> Option<String> {
+                None
+            }
+        }
+        let big = std::env::temp_dir().join(format!("fleet-worker-big-{}", std::process::id()));
+        std::fs::write(&big, vec![b'x'; BYTES]).expect("big");
+        let (bones, root) = clock_over("cost", Reads(big.clone()));
+        let booked = look_that(&bones, |o| matches!(o, Outcome::Changed));
+        let said = bones.cli(&["q", "clock", "--top", "500"].map(String::from)).lines;
+        let clock_read = bones.job(JOB).and_then(|j| j.cost.read);
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_file(&big);
+        assert!(booked.is_some(), "no look booked the pass");
+        let row = said.iter().find(|l| l.starts_with(JOB)).expect("the job's row");
+        let worker = row.split_once("worker (off the clock) ").map(|(_, w)| w).unwrap_or_else(|| panic!("the worker's cost is not shown: {row}"));
+        #[cfg(target_os = "linux")]
+        {
+            let mb: f64 = worker.split_once("read ").and_then(|(_, r)| r.split_once("MB")).and_then(|(n, _)| n.parse().ok()).unwrap_or_else(|| panic!("{row}"));
+            assert!(mb >= 8.0, "the worker read {BYTES} bytes: {row}");
+            assert!(clock_read.is_some_and(|r| r < BYTES as u64), "the worker's bytes were booked as the clock's: {clock_read:?}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (worker, clock_read);
+    }
+
+    /// Once it is past its look each look fails, naming the worker, and starts no second pass; when it ends its answer
+    /// is booked and the job reads well again.
+    #[test]
+    fn a_pass_still_running_at_its_next_look_fails_until_it_ends() {
+        let (entered_tx, entered) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        let (bones, root) = clock_over("late", Slow { entered: entered_tx, release });
+        let began = entered.recv_timeout(Duration::from_secs(60)).is_ok();
+        let late = look_that(&bones, |o| matches!(o, Outcome::Failed(_)));
+        let second = entered.try_recv().is_ok();
+        // Every pass answers from here on.
+        drop(release_tx);
+        let ended = look_that(&bones, |o| matches!(o, Outcome::Changed));
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(began, "the first look started a pass");
+        let Some(Outcome::Failed(why)) = late else { panic!("no look failed while the pass ran on") };
+        assert!(why.contains("worker-under-test") && why.contains("bones.under_test.look_s"), "{why}");
+        assert!(!second, "a second pass started beside the late one");
+        assert!(ended.is_some(), "the late pass's answer was never booked");
     }
 }

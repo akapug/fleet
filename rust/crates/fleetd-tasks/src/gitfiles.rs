@@ -48,7 +48,7 @@ const ZERO: &str = "0000000000000000000000000000000000000000";
 /// git's answer to `git -C cwd ARGS` read from the repository's files, or None to let git answer. `cap` bounds every
 /// file read (`work.git_file_bytes`).
 pub fn answer(cwd: &Path, args: &[&str], how: How, cap: usize) -> Option<Ran> {
-    if cap == 0 || how.stdin.is_some() || STEERING_ENV.iter().any(|k| std::env::var_os(k).is_some() && !how.unset.contains(k)) {
+    if cap == 0 || how.stdin.is_some() || has_steering_env(how) {
         return None;
     }
     if let ["check-ref-format", name] = args {
@@ -61,10 +61,15 @@ pub fn answer(cwd: &Path, args: &[&str], how: How, cap: usize) -> Option<Ran> {
             err: String::new(),
         });
     }
+    if let ["config", "--file", file, rest @ ..] = args {
+        let (code, out) = answer_config_file(cwd, file, rest, cap)?;
+        let out = if how.raw { out } else { out.trim().to_owned() };
+        return Some(Ran { code, out, err: String::new() });
+    }
     let repo = Repo::open(cwd, cap)?;
     let (code, out) = match args {
         ["worktree", "list", "--porcelain", "-z"] => (0, repo.worktrees()?),
-        ["config", "--local", "-z", "--list"] => (0, repo.config_list()),
+        ["config", ..] => answer_local_config(&repo, args, how)?,
         ["rev-parse", "--verify", "-q", name] if name.starts_with("refs/") => match repo.resolve(name)? {
             Some(sha) => (0, format!("{sha}\n")),
             None => (1, String::new()),
@@ -79,12 +84,245 @@ pub fn answer(cwd: &Path, args: &[&str], how: How, cap: usize) -> Option<Ran> {
             // Unlike --quiet, a missing ref is fatal and Git supplies the diagnostic.
             _ => return None,
         },
-        ["remote"] => (0, repo.remotes()?),
-        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", name] if name.starts_with("refs/") => (0, format!("{}\n", repo.abbrev(name)?)),
+        ["remote"] => (0, repo.remotes(how)?),
+        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", name] if name.starts_with("refs/") => (0, format!("{}\n", repo.abbrev(name, how)?)),
         _ => return None,
     };
     let out = if how.raw { out } else { out.trim().to_owned() };
     Some(Ran { code, out, err: String::new() })
+}
+
+const LANES_RECORD_PATTERN: &str = r"^branch\.lane/(.+)\.(fabtask|fleettask|fabtaskcorrection|fleettaskcorrection)$";
+const RETIRE_FILTER_ATTR_PATTERN: &str = r"^(filter\.(lfs\.|.*\.(clean|process|required)$)|core\.attributesfile$)$";
+const RETIRE_FILTER_ATTR_PATTERN_LEGACY: &str = r"^(filter\.(lfs\.|.*\.(clean|process|required)$)|core\.attributesfile$)";
+
+fn has_steering_env(how: How) -> bool {
+    STEERING_ENV.iter().any(|k| {
+        how.env.iter().any(|(ek, _)| ek == k)
+            || (std::env::var_os(k).is_some() && !how.unset.contains(k))
+    })
+}
+
+fn effective_env_os(name: &str, how: How) -> Option<std::ffi::OsString> {
+    if let Some((_, v)) = how.env.iter().rev().find(|(k, _)| *k == name) {
+        return Some(std::ffi::OsString::from(v));
+    }
+    if how.unset.contains(&name) {
+        return None;
+    }
+    std::env::var_os(name)
+}
+
+/// Canonical git config key folding: section (before first `.`) and variable name (after last `.`)
+/// are ASCII-lowercased; any subsection in between keeps its exact case.
+fn fold_config_key(key: &str) -> Option<String> {
+    if key.is_empty() || key.starts_with('-') {
+        return None;
+    }
+    let first = key.find('.')?;
+    let last = key.rfind('.')?;
+    let section = &key[..first];
+    let var = &key[last + 1..];
+    if section.is_empty() || var.is_empty() {
+        return None;
+    }
+    if first == last {
+        Some(format!("{}.{}", section.to_ascii_lowercase(), var.to_ascii_lowercase()))
+    } else {
+        Some(format!(
+            "{}.{}.{}",
+            section.to_ascii_lowercase(),
+            &key[first + 1..last],
+            var.to_ascii_lowercase()
+        ))
+    }
+}
+
+fn has_include_entry(entries: &Entries) -> bool {
+    entries
+        .iter()
+        .any(|(k, _)| k.starts_with("include.") || k.starts_with("includeif."))
+}
+
+fn format_config_list(entries: &Entries) -> String {
+    entries
+        .iter()
+        .map(|(k, v)| match v {
+            Some(v) => format!("{k}\n{v}\0"),
+            None => format!("{k}\0"),
+        })
+        .collect()
+}
+
+fn answer_config_file(cwd: &Path, file: &str, rest: &[&str], cap: usize) -> Option<(i32, String)> {
+    if file.is_empty() || file.starts_with('-') || !std::fs::metadata(cwd).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let path = {
+        let p = Path::new(file);
+        if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) }
+    };
+    let entries = load_config(&path, cap)?;
+    match rest {
+        ["--no-includes", "-z" | "--null", "--list"] => Some((0, format_config_list(&entries))),
+        ["-z" | "--null", "--list"] => {
+            if has_include_entry(&entries) {
+                return None;
+            }
+            Some((0, format_config_list(&entries)))
+        }
+        ["--get-regexp", pattern] if *pattern == LANES_RECORD_PATTERN => {
+            if has_include_entry(&entries) {
+                return None;
+            }
+            let mut out = String::new();
+            let mut matched = false;
+            for (k, v) in entries.iter() {
+                if k.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("branch.lane/")) {
+                    if !k.starts_with("branch.lane/") {
+                        // Decline mixed-case `branch.LANE/` so git's REG_ICASE rules decide.
+                        return None;
+                    }
+                    let rest = &k[12..];
+                    let Some((name, kind)) = rest.rsplit_once('.') else { continue };
+                    if name.is_empty()
+                        || !matches!(kind, "fabtask" | "fleettask" | "fabtaskcorrection" | "fleettaskcorrection")
+                    {
+                        continue;
+                    }
+                    let val = v.as_deref()?;
+                    out.push_str(k);
+                    out.push(' ');
+                    out.push_str(val);
+                    out.push('\n');
+                    matched = true;
+                }
+            }
+            Some((if matched { 0 } else { 1 }, out))
+        }
+        _ => None,
+    }
+}
+
+fn parse_git_bool(val: Option<&str>) -> Option<&'static str> {
+    match val {
+        None => Some("true\n"),
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Some("true\n"),
+            "false" | "no" | "off" | "0" | "" => Some("false\n"),
+            _ => None,
+        },
+    }
+}
+
+fn answer_local_config(repo: &Repo, args: &[&str], how: How) -> Option<(i32, String)> {
+    match args {
+        ["config", "--local", "-z" | "--null", "--list"] => Some((0, format_config_list(&repo.config))),
+        ["config", "--local", "--get-all", key] => {
+            let want = fold_config_key(key)?;
+            let mut out = String::new();
+            let mut matched = false;
+            for (k, v) in repo.config.iter() {
+                if *k == want {
+                    out.push_str(v.as_deref()?);
+                    out.push('\n');
+                    matched = true;
+                }
+            }
+            Some((if matched { 0 } else { 1 }, out))
+        }
+        ["config", "--local", "--get", key] => {
+            let want = fold_config_key(key)?;
+            let mut last: Option<&Option<String>> = None;
+            for (k, v) in repo.config.iter() {
+                if *k == want {
+                    last = Some(v);
+                }
+            }
+            match last {
+                None => Some((1, String::new())),
+                Some(v) => Some((0, format!("{}\n", v.as_deref()?))),
+            }
+        }
+        ["config", "--local", "--type=bool", "--get", key] => {
+            let want = fold_config_key(key)?;
+            let mut last: Option<&Option<String>> = None;
+            for (k, v) in repo.config.iter() {
+                if *k == want {
+                    last = Some(v);
+                }
+            }
+            match last {
+                None => Some((1, String::new())),
+                Some(v) => Some((0, parse_git_bool(v.as_deref())?.to_owned())),
+            }
+        }
+        ["config", "--name-only", "--get-regexp", pattern]
+            if *pattern == RETIRE_FILTER_ATTR_PATTERN || *pattern == RETIRE_FILTER_ATTR_PATTERN_LEGACY =>
+        {
+            let global_dev_null = effective_env_os("GIT_CONFIG_GLOBAL", how)
+                .is_some_and(|v| v == std::ffi::OsStr::new("/dev/null"));
+            let no_system = effective_env_os("GIT_CONFIG_NOSYSTEM", how).is_some();
+            if !global_dev_null || !no_system {
+                return None;
+            }
+            let mut out = String::new();
+            let mut matched = false;
+            for (k, _) in repo.config.iter() {
+                if k.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("filter.lfs.")) && !k.starts_with("filter.lfs.") {
+                    return None;
+                }
+                let hit = k == "core.attributesfile"
+                    || k.starts_with("filter.lfs.")
+                    || (k.starts_with("filter.")
+                        && k.matches('.').count() >= 2
+                        && (k.ends_with(".clean") || k.ends_with(".process") || k.ends_with(".required")));
+                if hit {
+                    out.push_str(k);
+                    out.push('\n');
+                    matched = true;
+                }
+            }
+            Some((if matched { 0 } else { 1 }, out))
+        }
+        _ => None,
+    }
+}
+
+/// Answer plain `git config --get KEY` or `git config --get-all KEY` in-process when global/system
+/// config carries neither includes nor an entry for `KEY`, failing closed to real `git` otherwise.
+pub(crate) fn answer_config_get(cwd: &Path, args: &[&str], cap: usize) -> Option<Ran> {
+    if cap == 0 || crate::git::has_git_bin_override() || has_steering_env(How::default()) {
+        return None;
+    }
+    let (all, key) = match args {
+        ["config", "--get-all", key] => (true, *key),
+        ["config", "--get", key] => (false, *key),
+        _ => return None,
+    };
+    let want = fold_config_key(key)?;
+    let repo = Repo::open(cwd, cap)?;
+    let globals = global_configs(How::default())?;
+    for entries in &globals {
+        if has_include_entry(entries) || entries.iter().any(|(k, _)| *k == want) {
+            return None;
+        }
+    }
+    let mut vals = Vec::new();
+    for (k, v) in repo.config.iter() {
+        if *k == want {
+            vals.push(v.as_deref()?);
+        }
+    }
+    if vals.is_empty() {
+        return Some(Ran { code: 1, out: String::new(), err: String::new() });
+    }
+    let out = if all {
+        vals.join("\n").trim().to_owned()
+    } else {
+        vals.last()?.trim().to_owned()
+    };
+    Some(Ran { code: 0, out, err: String::new() })
 }
 
 /// One file's bytes, read without following a link and only when it is a regular file within `cap`: Ok(None) when it
@@ -346,6 +584,19 @@ fn load_packed_refs(path: &Path, cap: usize) -> Option<Option<Arc<PackedMap>>> {
     Some(Some(arc))
 }
 
+/// Load and parse a config file through the bounded settled-stat cache; `Some(None)` when absent, `None` on decline.
+fn load_config_opt(path: &Path, cap: usize) -> Option<Option<Arc<Entries>>> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            if let Ok(mut g) = config_cache().lock() {
+                g.remove(path);
+            }
+            Some(None)
+        }
+        _ => load_config(path, cap).map(Some),
+    }
+}
+
 /// Load and parse `<common>/config` through the bounded settled-stat cache; None declines fail-closed.
 fn load_config(path: &Path, cap: usize) -> Option<Arc<Entries>> {
     let pre = match std::fs::symlink_metadata(path) {
@@ -465,15 +716,6 @@ impl Repo {
         Some(Repo { gitdir, common, top, config, cap, packed_refs: OnceCell::new() })
     }
 
-    /// git config --local -z --list: `key`, a newline and `value`, NUL-ended, or `key` NUL-ended for a key with no value, in
-    /// file order.
-    fn config_list(&self) -> String {
-        self.config.iter().map(|(k, v)| match v {
-            Some(v) => format!("{k}\n{v}\0"),
-            None => format!("{k}\0"),
-        }).collect()
-    }
-
     /// A ref's object name, following symbolic refs: Some(None) when it does not exist, None to decline (a broken or
     /// unreadable ref, a per-worktree ref).
     fn resolve(&self, name: &str) -> Option<Option<String>> {
@@ -533,11 +775,11 @@ impl Repo {
 
     /// git rev-parse --abbrev-ref --symbolic-full-name for a full ref that exists and is no symbolic ref: git's
     /// shortest spelling no other rule reads as another ref (strict, core.warnAmbiguousRefs' default).
-    fn abbrev(&self, name: &str) -> Option<String> {
+    fn abbrev(&self, name: &str, how: How) -> Option<String> {
         if !name.starts_with("refs/") || !refname_ok(name.as_bytes()) {
             return None;
         }
-        quiet_globals()?;
+        quiet_globals(how)?;
         match text(&self.common.join(name), self.cap) {
             Ok(Some(body)) if body.starts_with("ref:") => return None,
             Err(()) => return None,
@@ -588,8 +830,8 @@ impl Repo {
     }
 
     /// git remote: the names the repository's config gives a remote, sorted, each once.
-    fn remotes(&self) -> Option<String> {
-        quiet_globals()?;
+    fn remotes(&self, how: How) -> Option<String> {
+        quiet_globals(how)?;
         let names: BTreeSet<&str> = self.config.iter().filter_map(|(k, _)| {
             let rest = k.strip_prefix("remote.")?;
             let (name, _key) = rest.rsplit_once('.')?;
@@ -661,33 +903,43 @@ impl Repo {
 
 /// Some(()) when the global and system config name no remote, include or ambiguity setting, the keys that would change
 /// an answer read from the repository alone.
-fn quiet_globals() -> Option<()> {
-    let loud = global_configs()?.iter().flatten().any(|(k, _)| k.starts_with("remote.") || k.starts_with("include") || k == "core.warnambiguousrefs");
+fn quiet_globals(how: How) -> Option<()> {
+    let loud = global_configs(how)?
+        .iter()
+        .flat_map(|entries| entries.iter())
+        .any(|(k, _)| k.starts_with("remote.") || k.starts_with("include") || k == "core.warnambiguousrefs");
     (!loud).then_some(())
 }
 
-/// The global and system config files git reads beside the repository's (none when the environment names none).
-fn global_configs() -> Option<Vec<Entries>> {
+/// The global and system config files git reads beside the repository's (none when the environment names none),
+/// cached in `CONFIG_CACHE` by settled stat stamp.
+fn global_configs(how: How) -> Option<Vec<Arc<Entries>>> {
     let mut files = Vec::new();
-    match std::env::var_os("GIT_CONFIG_GLOBAL") {
+    match effective_env_os("GIT_CONFIG_GLOBAL", how) {
         Some(p) => files.push(PathBuf::from(p)),
         None => {
-            let home = std::env::var_os("HOME").map(PathBuf::from)?;
-            let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+            let home = effective_env_os("HOME", how).map(PathBuf::from)?;
+            let xdg = effective_env_os("XDG_CONFIG_HOME", how)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
             files.push(xdg.join("git/config"));
             files.push(home.join(".gitconfig"));
         }
     }
-    if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
-        files.push(std::env::var_os("GIT_CONFIG_SYSTEM").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/etc/gitconfig")));
+    if effective_env_os("GIT_CONFIG_NOSYSTEM", how).is_none() {
+        files.push(
+            effective_env_os("GIT_CONFIG_SYSTEM", how)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/etc/gitconfig")),
+        );
     }
     let mut out = Vec::new();
     for f in files {
         if f == Path::new("/dev/null") {
             continue;
         }
-        if let Some(body) = text(&f, 1 << 20).ok()? {
-            out.push(parse_config(&body)?);
+        if let Some(entries) = load_config_opt(&f, 1 << 20)? {
+            out.push(entries);
         }
     }
     Some(out)

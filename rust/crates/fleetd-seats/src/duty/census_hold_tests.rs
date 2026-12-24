@@ -74,6 +74,24 @@ fn a_census_ttl_of_zero_holds_no_pass() {
     assert!(!seen(&duty, "alpha"), "with seats.census_ttl_s 0 the next walk sees the ended harness gone, never a held pass");
 }
 
+/// A caller that acts on the answer (a cleaner about to remove a file no live session may hold) asks for a walk of its own.
+#[test]
+fn who_now_lists_a_process_the_held_pass_lacks() {
+    let estate = Estate::new("now");
+    estate.harness(4300, "gamma");
+    let duty = estate.duty();
+    let pids = |words: &[&str]| {
+        let answer = duty.who(&words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>());
+        assert_eq!(answer.rc, 0, "{answer:?}");
+        let doc: serde_json::Value = serde_json::from_str(&answer.lines.join("\n")).unwrap();
+        doc["rows"].as_array().unwrap().iter().map(|row| row["pid"].as_i64().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(pids(&["--json"]), [4300]);
+    estate.harness(4301, "gamma");
+    assert_eq!(pids(&["--json"]), [4300], "a list may be as old as the hold");
+    assert_eq!(pids(&["--json", "--now"]), [4300, 4301]);
+}
+
 #[test]
 fn the_shipped_census_ttl_holds_the_pass() {
     let estate = Estate::new("held");

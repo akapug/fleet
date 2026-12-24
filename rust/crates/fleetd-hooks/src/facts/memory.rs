@@ -5,7 +5,7 @@
 //! O(change) reads, O(folder) stats. The score and its bar are the rule's; only the pairs at or past the bar come
 //! back.
 //!
-//! What a sibling is, as the rule read it: a name ending .md that is not an index (`memory_gc::is_index`), not
+//! What a sibling is, as the rule read it: a name ending .md that is not an index (`notes::is_index`), not
 //! `only` (the file written, whose text the rule hands over), an lstat'd regular file with one link, at most the
 //! reader's `path_read_max_bytes`, valid UTF-8. A folder that will not list, or lists more than `cap` entries,
 //! answers `{ok: false}` and the rule scores no sibling.
@@ -17,7 +17,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use fleetd_housekeeping::memory_gc::{is_index, visit_telling_words};
+use fleetd_store::notes::{is_index, visit_telling_words};
 use serde_json::{json, Value};
 
 use super::{LiveFactContext, LiveReader};
@@ -611,7 +611,7 @@ mod tests {
 
     #[test]
     fn words_of_into_matches_telling_words_across_reused_scratch() {
-        use fleetd_housekeeping::memory_gc::telling_words;
+        use fleetd_store::notes::telling_words;
 
         let a = "---\nname: Alpha Note\ndescription: Shared Context\n---\nFoo_bar baz-123 repeated foo_bar the memory\n";
         let b = "---\nmetadata:\n  name: alpha note\n  description: shared context\n---\nFOO_BAR baz-123 extra_token\n";

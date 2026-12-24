@@ -1,4 +1,5 @@
 
+use fleetd_infra::filecache::FileStamp;
 use crate::meters::{MeterCatalog, MeterRow, Price};
 use crate::settings::Settings;
 use fleetd_infra::fs::{open_no_follow, read_no_follow, replace_atomic, ReplaceOptions};
@@ -7,7 +8,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -18,12 +18,11 @@ const SCAN_PROOF_BYTES: usize = 64;
 #[derive(Clone)]
 struct Usage { cred: String, send: String, group: String, unc: u64, cached: u64, cw: u64, out: u64, cutoff: bool }
 
-type LogStamp = (u64, u64, u64, i64, i64, i64, i64);
 
 #[derive(Clone)]
 struct LogScan {
     seq: u64,
-    stamp: LogStamp,
+    stamp: FileStamp,
     offset: u64,
     proof: Vec<u8>,
     /// Lowest timestamp retained when this scan was built (a colder `min_keep` resets to read older rows).
@@ -38,18 +37,6 @@ struct KeyspendCache {
 }
 
 static KEYSPEND_SCANS: LazyLock<Mutex<KeyspendCache>> = LazyLock::new(|| Mutex::new(KeyspendCache::default()));
-
-fn log_stamp(meta: &std::fs::Metadata) -> LogStamp {
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-    )
-}
 
 fn read_proof(file: &mut std::fs::File, offset: u64, len: usize) -> Option<Vec<u8>> {
     if len == 0 || offset < len as u64 {
@@ -91,8 +78,8 @@ fn read_source_events(path: &Path, min_keep: f64) -> Result<Vec<(f64, Usage)>, s
     if !meta.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
     }
-    let stamp = log_stamp(&meta);
-    let file_len = stamp.2;
+    let stamp = FileStamp::from_meta(&meta);
+    let file_len = stamp.len;
     let keep_floor = (min_keep - DAY).max(0.0);
 
     let prior = {
@@ -112,8 +99,8 @@ fn read_source_events(path: &Path, min_keep: f64) -> Result<Vec<(f64, Usage)>, s
 
     let (mut events, start_offset, retained_from) = match prior {
         Some(entry)
-            if entry.stamp.0 == stamp.0
-                && entry.stamp.1 == stamp.1
+            if entry.stamp.dev == stamp.dev
+                && entry.stamp.ino == stamp.ino
                 && file_len >= entry.offset
                 && entry.retained_from <= min_keep
                 && read_proof(&mut file, entry.offset, entry.proof.len()).as_deref() == Some(entry.proof.as_slice()) =>
